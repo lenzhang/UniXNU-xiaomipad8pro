@@ -85,6 +85,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import layout_pad2  # noqa: E402
+import layout_plan  # noqa: E402
 import localnet  # noqa: E402
 import boot_hook  # noqa: E402
 import slot_mark  # noqa: E402
@@ -425,6 +426,18 @@ def require_shim(binary):
     if path is None or not (Path(path).resolve().parent / SHIM_MARKER).is_file():
         raise Stop(f'PIANO_TEST_NO_REAL_DEVICE=1: {binary} at {path or "no binary on PATH"} is not a fake shim '
                    f'(no {SHIM_MARKER} marker beside it): a rehearsal never runs a real fastboot/adb')
+
+
+def atomic_write_bytes(path, data):
+    fd, staged = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+    finally:
+        Path(staged).unlink(missing_ok=True)
 
 
 def atomic_write_text(path, text):
@@ -2755,6 +2768,73 @@ def gpt_back(s):
     s.shell(f'sgdisk -v /dev/{lun0}; sgdisk -p /dev/{lun0} | tail -3')
     if s.execute:
         s.save(gpt_state='old', gpt_writing=None)
+
+
+@step('nvram-part', 'maintenance, WRITE LUN 0 GPT: adds macos_nvram behind the last partition, nothing when it is there',
+      writes='LUN 0 LBA 0-5 and the last 5 LBAs')
+def nvram_part(s):
+    """The boot guard's macos_nvram (8 MiB) for a unit whose table was made without it: one entry behind the last partition, in the
+    tail no table of ours uses. Every other entry stays byte for byte, so no partition moves. The new tables become gpt.json's, with
+    the hashes of those they were made from; backup copy first, then the primary, each read back."""
+    mapped = map_nodes(s)
+    lun0 = s.nodes['lun0']
+    if not s.execute:
+        s.require_backup('lun0-gpt-primary')
+        s.require_backup('lun0-gpt-backup')
+        s.write(f'macos_nvram as one more entry of both GPT copies of /dev/{lun0}, unless the table has it')
+        return
+    s.need(mapped.get('lun0_block_size') == str(B) and mapped.get('lun0_bytes') == str(s.layout.lun0_bytes) and mapped.get('mounted') == '0',
+           'LUN 0 is unmounted and has the expected geometry')
+    head, tail = region_bytes(s, 'lun0-head-now', lun0, 0, 6), region_bytes(s, 'lun0-tail-now', lun0, s.layout.tail_lba, 5)
+    names = ('gpt-head.bin', 'gpt-tail.bin')
+    now = [hashlib.sha256(data).hexdigest() for data in (head, tail)]
+    want = [(s.gpt or {}).get(name, {}).get('sha256') for name in names]
+    before = (s.gpt or {}).get('before') or {}
+    half = bool(before) and s.state.get('gpt_writing') and now != want and gpt_state_of(s, *now) != 'unknown'
+    if not half:
+        try:
+            table = layout_plan.read_gpt(head, tail)
+            layout_plan.validate(table)
+            new = layout_plan.with_nvram(table)
+        except ValueError as exc:
+            raise Stop(f'the partition table of this tablet: {exc}') from None
+        if table.has(layout_pad2.NVRAM_NAME):
+            s.log('  ok    the table has macos_nvram: nothing to write')
+            return
+        s.need(new is not table, 'the end of the disk has 8 MiB free for macos_nvram')
+        for key, sha in zip(('lun0-gpt-primary', 'lun0-gpt-backup'), now):
+            s.require_backup(key, sha)
+        for name, data in zip(names, layout_plan.render(new, head, tail)):
+            atomic_write_bytes(OUT / name, data)
+        want = [common.sha(OUT / name) for name in names]
+        s.gpt = {**(s.gpt or {}), **{name: {'sha256': sha} for name, sha in zip(names, want)}, 'before': dict(zip(names, now))}
+        atomic_write_text(OUT / 'gpt.json', json.dumps(s.gpt, indent=2) + '\n')
+    write_lun0_tables(s, lun0, *(OUT / name for name in names), *want)
+    reread_lun0(s, lun0)
+    place = map_nodes(s).get(layout_pad2.NVRAM_NAME, 'none')
+    s.need(place != 'none', f'macos_nvram is /dev/{place} (512-byte units)')
+    s.save(gpt_state='new', gpt_head=want[0], gpt_tail=want[1])
+
+
+@rollback('nvram-part')
+def nvram_part_back(s):
+    """The tables nvram-part found, from this set's backup, and gpt.json with them."""
+    map_nodes(s)
+    lun0, before = s.nodes['lun0'], (s.gpt or {}).get('before')
+    if s.execute and not before:
+        raise Stop('gpt.json records no tables from before nvram-part')
+    if s.execute:
+        s.save(gpt_writing=True)
+    for key, name in (('lun0-gpt-backup', 'gpt-tail.bin'), ('lun0-gpt-primary', 'gpt-head.bin')):
+        entry = s.require_backup(key, before[name] if s.execute else None)
+        s.restore(key, lun0, 0 if name == 'gpt-head.bin' else s.layout.tail_lba, B)
+        if s.execute:
+            atomic_write_bytes(OUT / name, (s.backup_root() / s.state['backup_name'] / entry['file']).read_bytes())
+    reread_lun0(s, lun0)
+    if s.execute:
+        s.gpt = {**{k: v for k, v in s.gpt.items() if k != 'before'}, **{name: {'sha256': sha} for name, sha in before.items()}}
+        atomic_write_text(OUT / 'gpt.json', json.dumps(s.gpt, indent=2) + '\n')
+        s.save(gpt_state='new', gpt_writing=None)
 
 
 def profile_store_part(s):

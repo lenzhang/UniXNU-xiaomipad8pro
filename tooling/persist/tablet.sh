@@ -79,7 +79,7 @@ map)
 	echo "lun0_bytes=$(blockdev --getsize64 /dev/$l)"
 	echo "mounted=$(grep -c '^/dev/sd' /proc/mounts)"
 	for n in boot_a boot_b vendor_boot_a init_boot_a linux_rootfs linux_data macos_root macos_data esp \
-		macos_root_a macos_root_b macos_store linux_area userdata shared_data; do
+		macos_root_a macos_root_b macos_store macos_nvram linux_area userdata shared_data; do
 		case $n in linux_*|macos_*|esp|userdata) disk=$l ;; *) disk= ;; esac   # LUN 0's own entries only on LUN 0
 		set -- $(part_by_name "$n" $disk)
 		[ $# -eq 0 ] && { echo "$n=none"; continue; }
