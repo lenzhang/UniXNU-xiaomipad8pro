@@ -20,7 +20,7 @@ from fileset_kc import Kernelcache, MACH_HEADER, SYMBOL, load_commands
 import kc_layout
 from kc_layout import PAGE, dependency_closure, kernel_segments, prelink_info, round_page
 from kc_native import NativeKext, SEGMENTS, LinkError, align, branch, signed
-from kc_prelink import native_uuid, normalize_bluetooth, rebuild
+from kc_prelink import native_uuid, normalize_codeless, rebuild
 
 AMFI = 'com.apple.driver.AppleMobileFileIntegrity'
 PAGE_SHIFT = '_PAGE_SHIFT_CONST'
@@ -278,7 +278,7 @@ class CollectionLink:
         self.top = segment_map({'segments': kc.segments})
         self.entries = {name: kc.macho(name) for name in kc.entries}
         self.info = prelink_info(kc)
-        normalize_bluetooth(self.info, kc.entries)
+        normalize_codeless(self.info, kc.entries)
         self.natives = [spec for spec in specs if 'objects' in spec]
         self.codeless = [spec for spec in specs if 'objects' not in spec]
         self.stand_ins = {bundle: spec for spec in self.natives for bundle in spec.get('stands_in_for', ())}

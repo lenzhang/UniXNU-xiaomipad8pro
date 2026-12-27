@@ -10,29 +10,23 @@ import uuid
 import kc_emit
 from kc_native import SEGMENTS, signed
 
-USB_INTERFACE = 'com.apple.driver.usb.AppleUSBHostPlatformProperties'
+# XNU's kOSKextCodelessKextLoadAddr: the address of a bundle that has personalities but no executable.
 SENTINEL = (1 << 63) - 1
 EXECUTABLE_ADDRESSES = ('_PrelinkExecutableLoadAddr', '_PrelinkExecutableSourceAddr')
 
 
-def normalize_bluetooth(info, filesets):
-    rows = [r for r in info['_PrelinkInfoDictionary'] if r['CFBundleIdentifier'] == USB_INTERFACE]
-    if not rows:
-        return False
-    if len(rows) != 1 or USB_INTERFACE in filesets:
-        raise ValueError('codeless interface layout differs')
-    row = rows[0]
-    load, source = EXECUTABLE_ADDRESSES
-    if load not in row:
-        return False
-    if row[load] != SENTINEL:
-        raise ValueError('unexpected executable address on interface')
-    if row.get(source) != SENTINEL or row.get('OSBundleLibraries') != {
-        'com.apple.driver.AppleUSBHostMergeProperties': '1.2', 'com.apple.kpi.iokit': '23.0.0'
-    }:
-        raise ValueError('codeless interface dependencies or sentinel differ')
-    del row[load], row[source]
-    return True
+def normalize_codeless(info, filesets):
+    """Give the personality-only bundles of a stock collection the form rebuild() keeps: no executable address.
+
+    They carry the matching rules of accessories (Magic Trackpad, Mouse and Keyboard in AppleTopCaseDriverV2, the exceptions of
+    USB disks) for drivers in other bundles. Returns the names of the bundles changed."""
+    changed = []
+    for row in info['_PrelinkInfoDictionary']:
+        if row['CFBundleIdentifier'] not in filesets and row.get(EXECUTABLE_ADDRESSES[0]) == SENTINEL:
+            for address in EXECUTABLE_ADDRESSES:
+                row.pop(address, None)
+            changed.append(row['CFBundleIdentifier'])
+    return changed
 
 
 def xml_bytes(info):

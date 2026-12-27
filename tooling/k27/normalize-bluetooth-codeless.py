@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-"""Normalize one 27.3 codeless interface in a private copy of the KC input.
+"""Normalize the 27.3 personality-only bundles in a private copy of the KC input.
 
 The stock metadata uses INT64_MAX for executable addresses, without a fileset
-entry. The collection linker recognizes codeless bundles by absent address keys.
-Keep its real library identity and gated properties; do not invent an executable.
+entry. The legacy collection linker recognizes codeless bundles by absent address
+keys. kc-build.py does this itself (kc_prelink.normalize_codeless).
 """
 import os
 import plistlib
@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kc'))
-from kc_prelink import normalize_bluetooth, xml_bytes
+from kc_prelink import normalize_codeless, xml_bytes
 
 
 def normalize(source, output):
@@ -39,7 +39,7 @@ def normalize(source, output):
         raise ValueError('no prelink metadata')
     offset, length = section
     info = plistlib.loads(bytes(data[offset:offset + length]).split(b'\0')[0])
-    changed = normalize_bluetooth(info, filesets)
+    changed = normalize_codeless(info, filesets)
     if changed:
         blob = xml_bytes(info)
         if len(blob) > length:
@@ -49,7 +49,7 @@ def normalize(source, output):
     temporary = output.with_name(output.name + '.new')
     temporary.write_bytes(data)
     os.replace(temporary, output)
-    print(f'Bluetooth codeless interface: {"normalized sentinel" if changed else "already represented"}; input unchanged')
+    print(f'personality-only bundles normalized: {len(changed)}; input unchanged')
 
 
 if __name__ == '__main__':
