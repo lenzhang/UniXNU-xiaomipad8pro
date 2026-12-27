@@ -1,0 +1,27 @@
+{
+  "SMB client file system": {
+    "entry": "com.apple.filesystems.smbfs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_smbfs_module_start"]
+  },
+  "NFS client file system": {
+    "entry": "com.apple.filesystems.nfs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_nfs_kext_start"]
+  },
+  "Automounter file system": {
+    "entry": "com.apple.filesystems.autofs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_auto_start", "_autofs_start"]
+  },
+  "Mount triggers, the library of the three": {
+    "entry": "com.apple.kext.triggers",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_triggers_start"]
+  },
+  "Compression, a library of SMB": {
+    "entry": "com.apple.kec.Compression",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_compression_kext_start"]
+  }
+}
