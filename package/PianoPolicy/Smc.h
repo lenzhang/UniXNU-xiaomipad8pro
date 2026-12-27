@@ -27,7 +27,7 @@
 //
 // The 27.3 charge-limit trio (the private evidence notes, AppleSmartBatteryManager's readShippingChargeLimitData /
 // writeShippingChargeLimitSystemStatus): 'BSEC' ui8 (bit0 ShipChargeLimitSupported | bit1 Enabled | bit2 Compliant, bit3 pending:
-// 0x7 engaged at the hold, 0x1 supported-off), 'BSCL' ui8 (ShipChargeLimitStatus: 1 off / 2 engaged; the trio’s writable key: a write
+// 0x7 engaged at the hold, 0x1 supported-off), 'BSCL' ui8 (ShipChargeLimitStatus: 1 off / 2 engaged; the trio's writable key: a write
 // is forwarded into PianoPower's validated, revision-checked charge-limit transaction, byte 1 off, anything else on at 80/75) and
 // 'BSEI' ui8 (ShipChargeLimitUiSoc, the applied stop SoC: answered only while the limit is engaged, never the byte 0). The keys
 // mirror PianoPower's applied state, read through its registry node before the call (the shared contract; no new user-client

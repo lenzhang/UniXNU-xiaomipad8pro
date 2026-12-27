@@ -27,9 +27,10 @@ def smc_source():
     client = re.sub(r'^#include .*$', '', (policy / 'AppleSmc.cpp').read_text(), flags=re.M)
     worker_fields = between(worker, '  IOLock *fConfigLock', '  uint32_t fStatusSeq')
     methods = between(worker, 'IOReturn PianoPower::setProperties', '// Same worker and pin ownership')
+    bench = between((here.parent / "chargerdata_acsync_host.cpp").read_text(), "struct Policy {", "static BatteryValues onPower")
     return (model[:model.index('// ---- PianoPower as')].replace('//@APPLE_SMC@', client)
             + between(model, 'struct Reply {', 'int main()')
-            + (here / 'chls.cpp.in').read_text().replace('// FIELDS', worker_fields).replace('// METHODS', methods))
+            + (here / 'chls.cpp.in').read_text().replace('// FIELDS', worker_fields).replace('// METHODS', methods + bench))
 
 
 def run(*args):
@@ -54,4 +55,6 @@ with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix='.full-stats-') as direc
         src.write_text(body)
         run('clang++', '-std=c++20', *flags, '-I', here, src, *objects, '-o', out / name)
         failed |= subprocess.run([out / name]).returncode != 0
+    run('clang++', '-std=c++20', *flags, here / 'smc.cpp', '-I', here.parents[1], '-o', out / 'smc')
+    run(out / 'smc')
     sys.exit(int(failed))
