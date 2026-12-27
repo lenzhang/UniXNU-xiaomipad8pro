@@ -36,6 +36,7 @@ echo '4. the app against a live daemon'
 xcrun clang -DPIANO_PS_HOST_TEST -O1 -g ../../piano-power-settings.c -framework IOKit -framework CoreFoundation -o "$out/pps"
 mkdir -p "$out/sc"
 for n in lid_sleep_batt powerkey_action display_sleep_served; do echo 0 > "$out/sc/machdep.piano_policy_$n"; done
+echo 1 > "$out/sc/machdep.piano_policy_lid_sleep_batt"   # the kernel's default: without a choice the daemon shows what is in force
 S=com.unixnu.test.panehost.svc.$$ L=com.unixnu.test.panehost.$$
 cat > "$out/job.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
