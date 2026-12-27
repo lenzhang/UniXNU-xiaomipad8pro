@@ -286,11 +286,10 @@ class State(unittest.TestCase):
         self.assertEqual(self.run_state('me').returncode, 64)
 
     def test_no_policy_of_ours_turns_off_an_install_job(self):
-        # Every com.apple label in the lists of our quiet policy, but the ones it gives back.
-        source = (HERE.parent / 'piano-boot-quiet.sh').read_text()
-        lists = dict(re.findall(r"^([A-Z0-9_]+)='\n(.*?)'", source, re.M | re.S))
-        off = {label for name, text in lists.items() if not re.match('R[0-9]', name) for label in text.split()}
-        self.assertIn('com.apple.prngseedd', off)
+        # Every com.apple label in the list of our quiet policy.
+        text = re.sub('#.*', '', (HERE.parent / 'services/disabled-jobs').read_text())
+        off = {line.split()[0].removeprefix('gui/') for line in text.splitlines() if line.strip()}
+        self.assertIn('com.apple.lskdd', off)
         self.assertEqual(off & {*self.labels['SYSTEM'], *self.labels['AGENTS']}, set())
 
 

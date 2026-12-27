@@ -135,7 +135,21 @@ def manifest_tests(tmp):
     plan = stage.load_manifest(D / 'configs/userland.toml')
     names = {u['name']: u for u in plan['units']}
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
-                         'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-keepawake', 'piano-swap-vm'}, 'configs/userland.toml: the expected units')
+                         'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-job-lists', 'piano-keepawake',
+                         'piano-swap-vm'}, 'configs/userland.toml: the expected units')
+    quiet = dict(plan, units=[names['piano-boot-quiet'], names['piano-job-lists']])
+    tree = stage.staging_tree(quiet, stage.build_all(quiet, tmp / 'quiet'))
+    rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines() if line and not line.startswith('#')]
+    staged = {r[8]: (r[0], r[2], r[3], r[7]) for r in rows}
+    reads = dict(re.findall(r'^(JOBS|RESTORED)=\$R(\S+)$', (HERE / 'piano-boot-quiet.sh').read_text(), re.M))
+    check(reads == {'JOBS': '/usr/local/libexec/piano-disabled-jobs', 'RESTORED': '/usr/local/libexec/piano-restored-jobs'}
+          and staged == {
+              '/usr/local/libexec/piano-boot-quiet.sh': ('piano-boot-quiet', '1', '0755', 'files/piano-boot-quiet/piano-boot-quiet.sh'),
+              '/usr/local/libexec/piano-disabled-jobs': ('piano-job-lists', '1', '0644', 'files/piano-job-lists/piano-disabled-jobs'),
+              '/usr/local/libexec/piano-restored-jobs': ('piano-job-lists', '1', '0644', 'files/piano-job-lists/piano-restored-jobs')}
+          and tree['files/piano-job-lists/piano-disabled-jobs'] == ((HERE / 'services/disabled-jobs').read_bytes(), 0o644)
+          and tree['files/piano-job-lists/piano-restored-jobs'] == ((HERE / 'services/restored-jobs').read_bytes(), 0o644),
+          'piano-job-lists: the unit stages the two lists at the exact paths piano-boot-quiet.sh reads at boot')
     scoped = dict(plan, units=[names['piano-spotlight-scope']])
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
     staged = 'files/piano-spotlight-scope/'
