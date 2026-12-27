@@ -1,0 +1,6 @@
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+userland/torch/{erhai-torch.c,erhai-torch-args.h,tests/args_host.c} -> piano-torch.c, piano-torch-client.h,
+piano-torch-args.h and tests/args_host.c. Keep Piano's decimal saturation, 400 mA pair and service names.
+boards/erhai/status-profile.json5 -> TorchPanel.swift, adapted to the Piano Monitor popover.
+Upstream parts BSD-2-Clause-Patent. See package/PianoTorch/{LICENSE.project-upstream,LICENSE.torch-upstream,
+NOTICE.full-torch-1227.md}. Local parts GPL-2.0-or-later.

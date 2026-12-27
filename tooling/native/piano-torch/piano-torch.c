@@ -1,8 +1,10 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// piano-torch: the rear torch from the tablet's macOS (docs/drivers/torch.md section 5). Talks to the PianoTorch kext (kernel boot
-// argument piano-torch=2) through its IORegistry properties; the kext checks the caller is an administrator (run with sudo, or
-// from the root shell of pianousb-shell) and does every hardware check itself (limits, read-back, time limit, temperatures).
-//   piano-torch on [MA [SECONDS]]   on at MA mA (default: the kext's piano-torch-ma) for SECONDS s (default: piano-torch-timeout)
+// piano-torch: the rear torch from the tablet's macOS. Talks to the PianoTorch kext through its IORegistry properties; the kext
+// checks the caller is root or the console user and does every hardware check itself (limits, read-back, time limit, the module's faults).
+//   piano-torch on [MA [SECONDS]]   on at MA mA (default: 400 mA total) for SECONDS s (default: until turned off)
 //   piano-torch off
 //   piano-torch toggle
 //   piano-torch status              (also without arguments)
@@ -10,7 +12,7 @@
 // Build on the Mac (arm64, ad-hoc signed by the linker):
 //   cc -O2 -Wall -Wextra -o piano-torch piano-torch.c -framework IOKit -framework CoreFoundation
 #include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
+#include "piano-torch-client.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -41,10 +43,11 @@ static int lit(io_service_t s)
   return property(s, "piano-torch-lit", v, sizeof v) && strcmp(v, "true") == 0;
 }
 
-static int reached(io_service_t s, int want)
+static int reached(io_service_t s, int want, long long ma)
 {
   if (lit(s) != want) return 0;
-  if (want) return 1;
+  // A level change starts with lit already true. Wait for the two 5 mA steps to read back.
+  if (want) return pianoTorchLevel(s) == (ma < 0 ? 400 : ma < 10 ? 10 : ma / 10 * 10);
   char state[160];
   return property(s, "piano-torch-state", state, sizeof state) &&
          (strcmp(state, "off") == 0 || strncmp(state, "off (", 5) == 0);
@@ -60,53 +63,34 @@ static void show(io_service_t s)
   if (survey[0]) printf("survey: %s\n", survey);
 }
 
-static kern_return_t request(io_service_t s, long long ma, long long seconds)
-{
-  CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  if (ma < 0) {
-    CFDictionarySetValue(d, CFSTR("piano-torch-set"), kCFBooleanTrue);   // the kext's default current
-  } else {
-    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &ma);
-    CFDictionarySetValue(d, CFSTR("piano-torch-set"), n);
-    CFRelease(n);
-  }
-  if (seconds > 0) {
-    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &seconds);
-    CFDictionarySetValue(d, CFSTR("piano-torch-seconds"), n);
-    CFRelease(n);
-  }
-  const kern_return_t r = IORegistryEntrySetCFProperties(s, d);
-  CFRelease(d);
-  return r;
-}
-
 int main(int argc, char **argv)
 {
+  const char *prog = torch_program_name(argc > 0 ? argv[0] : NULL);
   struct arguments args;
   if (!parse_arguments(argc, argv, &args)) {
-    fprintf(stderr, "usage: piano-torch [on [MA [SECONDS]] | off | toggle | status]\n");
+    fprintf(stderr, "usage: %s [on [MA [SECONDS]] | off | toggle | status]\n", prog);
     return 2;
   }
-  io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTorch"));
+  io_service_t s = pianoTorchOpen();
   if (!s) {
-    fprintf(stderr, "piano-torch: no PianoTorch service (boot with piano-torch=2)\n");
+    fprintf(stderr, "%s: no PianoTorch service\n", prog);
     return 2;
   }
   const int want = args.command == STATUS ? -1 : args.command == TOGGLE ? !lit(s) : args.command == ON;
   if (want >= 0) {
-    const kern_return_t r = request(s, want ? args.ma : 0, args.seconds);
+    const kern_return_t r = pianoTorchSet(s, want ? args.ma : 0, args.seconds);
     if (r != KERN_SUCCESS) {
-      fprintf(stderr, "piano-torch: the kext refused the request: %#x%s\n", r,
-              r == kIOReturnNotPrivileged ? " (not an administrator: use sudo)"
+      fprintf(stderr, "%s: the kext refused the request: %#x%s\n", prog, r,
+              r == kIOReturnNotPrivileged ? " (only root and the console user control it)"
               : r == kIOReturnUnsupported ? " (piano-torch=1: read-only)"
               : r == kIOReturnNotReady ? " (control is not up: see the status)" : "");
       IOObjectRelease(s);
       return 1;
     }
-    for (int i = 0; i < 20 && !reached(s, want); ++i) usleep(100000);
+    for (int i = 0; i < 20 && !reached(s, want, args.ma); ++i) usleep(100000);
   }
   show(s);
-  const int ok = want < 0 || reached(s, want);
+  const int ok = want < 0 || reached(s, want, args.ma);
   IOObjectRelease(s);
   return ok ? 0 : 1;
 }

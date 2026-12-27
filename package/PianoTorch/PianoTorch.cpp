@@ -14,6 +14,7 @@
 #include <libkern/c++/OSCollectionIterator.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <PianoPowerContract.h>
@@ -130,9 +131,18 @@ struct Request {
   bool pending;
   unsigned ma, seconds;
   char source[48];
+  task_t console;   // retained for a console ON only
 };
 IOLock *gLock;
 Request gReq;
+task_t gOwner;   // the active console request, independent of a pending replacement
+
+void releaseTask(task_t &task)
+{
+  if (task) task_deallocate(task);
+  task = nullptr;
+}
+
 Torch gTorch;          // under gLock
 bool gReady;           // level 2 control is up (under gLock)
 bool gPowerJoined;
@@ -285,7 +295,7 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
   }
 }
 
-void publishState(IOService *self)
+void publishState(IOService *self, bool reportState = false)
 {
   IOLockLock(gLock);
   self->setProperty(kPropertyState, gState);
@@ -295,10 +305,16 @@ void publishState(IOService *self)
   gPublishedMa = gTorch.ma();
   IOLockUnlock(gLock);
   if (changed) self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kPropertyMa));
+  else if (reportState) self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kPropertyState));
 }
 
-void queueLocked(unsigned ma, unsigned seconds, const char *source)
+void queueLocked(unsigned ma, unsigned seconds, const char *source, task_t console = nullptr)
 {
+  releaseTask(gReq.console);
+  if (console && ma) {
+    task_reference(console);
+    gReq.console = console;
+  }
   gReq.pending = true;
   gReq.ma = ma;
   gReq.seconds = seconds;
@@ -487,7 +503,7 @@ void PianoTorch::run()
   IOLockUnlock(gLock);
   note("control: channels 1+2, up to %u mA total, PPID %#x", kHardMaxMa, kPpid);
   if (o.reason == Reason::bootFoundOn) logOutcome("it was lit when the driver started", o, 0);
-  publishState(this);
+  publishState(this, true);
   serve();
 }
 
@@ -520,17 +536,30 @@ void PianoTorch::serve()
     const Temperatures t = readTemperatures(nowMs());
     IOLockLock(gLock);
     const uint64_t now = nowMs();
-    const Request r = gReq;
-    gReq.pending = false;
+    Request r = gReq;
+    gReq = {};
+    // The console can switch between setProperties and this wake, or with no request pending.
+    // Recheck the originating task, never the worker. An accepted OFF always runs.
+    if (r.console && callerPrivilege(r.console) != CallerPrivilege::Console) r.pending = false;
     Torch::Outcome o;
     bool acted = false, polled = false;
     if (r.pending && gTorch.operational()) {
       o = gTorch.request(now, r.ma, r.seconds, t);
+      releaseTask(gOwner);
+      if (o.lit) {
+        gOwner = r.console;
+        r.console = nullptr;
+      }
       acted = true;
     } else if (gTorch.operational() && (gTorch.lit() || gTorch.needsOff())) {
-      o = gTorch.poll(now, t);
+      if (gOwner && callerPrivilege(gOwner) != CallerPrivilege::Console)
+        o = gTorch.turnOff(now, Reason::consoleChanged);
+      else
+        o = gTorch.poll(now, t);
       polled = true;
     }
+    releaseTask(r.console);
+    if (!gTorch.lit()) releaseTask(gOwner);
     gTorch.describe(now, gState, sizeof gState);
     char state[sizeof gState];
     strlcpy(state, gState, sizeof state);
@@ -561,7 +590,7 @@ void PianoTorch::serve()
         lastStatus[2] = o.live.status3;
       }
     }
-    publishState(this);
+    publishState(this, !o.lit && (acted || (polled && o.steps.ok)));
   }
 }
 
@@ -571,6 +600,8 @@ void PianoTorch::offNow(Reason why, const char *what)
   if (!gLock) return;
   IOLockLock(gLock);
   gReq.pending = false;
+  releaseTask(gReq.console);
+  releaseTask(gOwner);
   const bool act = gReady && (gTorch.lit() || gTorch.needsOff());
   const Torch::Outcome o = gTorch.quiesce(nowMs(), why);
   if (act) gTorch.describe(nowMs(), gState, sizeof gState);
@@ -630,7 +661,7 @@ void PianoTorch::free()
 }
 
 // A request from root or the console user (IORegistryEntrySetCFProperties): "piano-torch-set" = mA (0 off) or a boolean, "piano-torch-seconds"
-// optional. Queued for the thread; the result is in "piano-torch-state".
+// optional. ON is queued for the thread, OFF completes synchronously; the result is in "piano-torch-state".
 IOReturn PianoTorch::setProperties(OSObject *properties)
 {
   OSDictionary *d = OSDynamicCast(OSDictionary, properties);
@@ -638,7 +669,8 @@ IOReturn PianoTorch::setProperties(OSObject *properties)
   OSObject *set = d->getObject(kPropertySet);
   if (!set) return kIOReturnUnsupported;
   if (gArgs.level < 2 || !gLock) return kIOReturnUnsupported;
-  if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
+  const auto privilege = callerPrivilege(current_task());
+  if (privilege == CallerPrivilege::None) return kIOReturnNotPrivileged;
   unsigned ma;
   if (OSNumber *n = OSDynamicCast(OSNumber, set)) ma = boundedRequest(n->unsigned64BitValue(), kHardMaxMa);
   else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? kOnMa : 0;
@@ -648,7 +680,23 @@ IOReturn PianoTorch::setProperties(OSObject *properties)
   if (duration && !seconds) return kIOReturnBadArgument;
   IOLockLock(gLock);
   const bool ready = gReady && gTorch.operational();
-  if (ready) queueLocked(ma, seconds ? boundedRequest(seconds->unsigned64BitValue(), UINT32_MAX) : 0, "setProperties");
+  if (ready && !ma) {
+    // A second level change can replace an unconsumed request. Finish OFF before accepting another level.
+    gReq.pending = false;
+    releaseTask(gReq.console);
+    releaseTask(gOwner);
+    const uint64_t now = nowMs();
+    const auto off = gTorch.request(now, 0, 0);
+    gTorch.describe(now, gState, sizeof gState);
+    if (!off.steps.ok) IOLockWakeup(gLock, &gReq, false);
+    IOLockUnlock(gLock);
+    logOutcome("setProperties", off, 0);
+    publishState(this, true);
+    return off.steps.ok ? kIOReturnSuccess : kIOReturnIOError;
+  }
+  if (ready)
+    queueLocked(ma, seconds ? boundedRequest(seconds->unsigned64BitValue(), UINT32_MAX) : 0, "setProperties",
+                privilege == CallerPrivilege::Console ? current_task() : nullptr);
   IOLockUnlock(gLock);
   return ready ? kIOReturnSuccess : kIOReturnNotReady;
 }

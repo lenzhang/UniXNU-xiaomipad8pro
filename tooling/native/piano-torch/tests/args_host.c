@@ -1,3 +1,6 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../piano-torch-args.h"
 #include <assert.h>
@@ -27,18 +30,18 @@ int main(void)
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", "400", "1800"}, &args) &&
          args.ma == 400 && args.seconds == 1800);
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", "401", "1801"}, &args) &&
-         args.ma == 400 && args.seconds == 1800);
+         args.ma == 400 && args.seconds == 1801);
   char oversized[] = "184467440737095516160";
   long long number = 0;
   assert(decimal(oversized, LLONG_MAX, &number) && number == LLONG_MAX);
   assert(!decimal(NULL, LLONG_MAX, &number) && !decimal("1", -1, &number) && !decimal("1", 1, NULL));
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", oversized, oversized}, &args) &&
-         args.ma == 400 && args.seconds == 1800);
+         args.ma == 400 && args.seconds == 4294967295LL);
   char digits[4097];
   memset(digits, '9', sizeof digits - 1);
   digits[sizeof digits - 1] = '\0';
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", digits, digits}, &args) &&
-         args.ma == 400 && args.seconds == 1800);
+         args.ma == 400 && args.seconds == 4294967295LL);
   digits[sizeof digits - 2] = 'x';
   assert(!parse_arguments(3, (char *[]){"piano-torch", "on", digits}, &args));
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", digits}, &args));
@@ -58,5 +61,11 @@ int main(void)
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", ""}, &args));
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", "-1"}, &args));
   assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "50", "9999999999999s"}, &args));
+  assert(strcmp(torch_program_name("piano-torch"), "piano-torch") == 0);
+  assert(strcmp(torch_program_name("/usr/local/bin/piano-torch"), "piano-torch") == 0);
+  assert(strcmp(torch_program_name("/opt/piano/bin/piano-torch"), "piano-torch") == 0);
+  assert(strcmp(torch_program_name(NULL), "piano-torch") == 0);
+  assert(strcmp(torch_program_name(""), "piano-torch") == 0);
+  assert(strcmp(torch_program_name("/"), "piano-torch") == 0);
   return 0;
 }

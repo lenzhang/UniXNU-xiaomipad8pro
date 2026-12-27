@@ -1,3 +1,6 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #ifndef PIANO_TORCH_ARGS_H
 #define PIANO_TORCH_ARGS_H
@@ -34,7 +37,7 @@ static inline bool parse_arguments(int argc, char *const argv[], struct argument
   if (strcmp(argv[1], "on") == 0) {
     args->command = ON;
     return argc <= 4 && (argc < 3 || (decimal(argv[2], 400, &args->ma) && args->ma > 0)) &&
-           (argc < 4 || decimal(argv[3], 1800, &args->seconds));
+           (argc < 4 || decimal(argv[3], 4294967295LL, &args->seconds));
   }
   if (argc != 2) return false;
   if (strcmp(argv[1], "off") == 0) {
@@ -46,6 +49,14 @@ static inline bool parse_arguments(int argc, char *const argv[], struct argument
     return false;
   }
   return true;
+}
+
+static inline const char *torch_program_name(const char *argv0)
+{
+  if (!argv0 || !argv0[0]) return "piano-torch";
+  const char *slash = strrchr(argv0, '/');
+  const char *base = slash ? slash + 1 : argv0;
+  return base[0] ? base : "piano-torch";
 }
 
 #endif
