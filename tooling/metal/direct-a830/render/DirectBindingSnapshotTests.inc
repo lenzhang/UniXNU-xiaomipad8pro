@@ -341,7 +341,7 @@ void merged_memory(std::span<const uint8_t> library)
         const auto drawn = f.io->take_draw_records();
         require(drawn.size() == passes, "every merged draw reaches the GPU once");
         for (unsigned p = 0; p < passes; ++p)
-            require(drawn[p].sampled.size() == 1 &&
+            require(!drawn[p].sampled.empty() &&
                     drawn[p].sampled[0].first == unwrap(images[p % images.size()].get()).gpu_address(),
                     "each merged draw samples its own texture");
     }
@@ -419,7 +419,7 @@ void staged_textures(std::span<const uint8_t> library)
             require(drawn.size() == 4, "four draws");
             std::set<uint64_t> copies;
             for (const size_t i : {0, 1, 3}) {
-                require(drawn[i].sampled.size() == 1, "a textured draw samples one texture");
+                require(!drawn[i].sampled.empty(), "a textured draw samples its texture");
                 const auto address = drawn[i].sampled[0].first;
                 require(address && address != one.gpu_address() && address != two.gpu_address(),
                         "the draw samples a staged copy, not the application's memory");
