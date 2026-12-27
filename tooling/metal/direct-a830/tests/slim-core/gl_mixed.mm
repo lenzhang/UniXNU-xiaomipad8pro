@@ -43,6 +43,7 @@ template<class Fn> static Fn symbol(const char* name)
 #include "metal4_client.inc"
 #include "compared_samplers.inc"
 #include "parallel_encoders.inc"
+#include "viewport_arrays.inc"
 #include "local_imports.inc"
 
 @interface NSObject (SlimCorePrincipal)
@@ -69,6 +70,7 @@ int main(int argc, char** argv)
                 failures += metal4Client::run(device);
             failures += comparedSamplers::run(device);
             failures += parallelEncoders::run(device);
+            failures += viewportArrays::run(device);
             failures += localImports::run(device, getenv("PIANO_MIPMAP_METALLIB"));
             require(!failures, "gl_mixed");
             return 0;
