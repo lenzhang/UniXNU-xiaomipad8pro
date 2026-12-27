@@ -46,6 +46,18 @@ def stage(board):
     memory.write_text(source)
 
 
+def stage_sec(module):
+    """The SEC caller directly consumes pianoPkg's MemoryMapLib."""
+    inf = module / 'Sec.inf'
+    text = inf.read_bytes()
+    if re.search(rb'(?m)^[ \t]*MemoryMapLib\b', text):
+        return
+    header = re.search(rb'(?im)^\[LibraryClasses\][ \t]*(\r?\n)', text)
+    if not header:
+        raise ValueError(f'Missing SEC library class section in {inf}')
+    inf.write_bytes(text[:header.end()] + b'  MemoryMapLib' + header[1] + text[header.end():])
+
+
 def stage_loader(driver):
     """Install after DarwinBoot's numbered patches in the fresh private copy."""
     source = driver / 'DarwinBoot.c'
@@ -65,4 +77,4 @@ def stage_loader(driver):
 
 
 if __name__ == '__main__':
-    {'board': stage, 'loader': stage_loader}[sys.argv[1]](Path(sys.argv[2]))
+    {'board': stage, 'sec': stage_sec, 'loader': stage_loader}[sys.argv[1]](Path(sys.argv[2]))

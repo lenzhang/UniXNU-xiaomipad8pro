@@ -134,7 +134,13 @@ def compile_host(root):
     include.mkdir()
     dxe = include / 'DXE.inc'
     dxe.write_text(fdf.read_text())
-    stage = runpy.run_path(str(SOURCE / 'stage.py'))['stage']
+    staging = runpy.run_path(str(SOURCE / 'stage.py'))
+    sec = root / 'Sec.inf'
+    sec.write_bytes(b'[LibraryClasses]\r\n  ArmLib\r\n')
+    staging['stage_sec'](root)
+    staging['stage_sec'](root)
+    assert sec.read_bytes() == b'[LibraryClasses]\r\n  MemoryMapLib\r\n  ArmLib\r\n'
+    stage = staging['stage']
     stage(board)
     stage(board)
     assert fdf.read_text() == dxe.read_text() == '  INF Other.inf\n'
