@@ -6,11 +6,11 @@ Legacy/static mode (the default, including build-time old-ADT checks):
     check-ram-window.py --adt ADT --kc KC [--fd FD] [--unit-run-top HEX]
 This is DarwinBoot's old L2 request/DarwinWindowFit path and the current 48-page bootstrap table.
 
-Live-plan simulation (a universal ADT with the 0006 placeholders):
+Live-plan simulation (the loader prepares /chosen and /pram):
     check-ram-window.py --adt ADT --kc KC --fdt LIVE.dtb --efi-map MAP.json [--fd FD]
-    check-ram-window.py --adt ADT --kc KC --efi-map MAP.json       # missing FDT -> L1
+    check-ram-window.py --adt ADT --kc KC --efi-map MAP.json       # missing FDT stops the check
 MAP.json is {"map":[{"base": HEX, "size": HEX, "type": 7, "attribute": HEX}, ...]}. The tool compiles and calls the
-production MemoryPlan.h from patch 0006, never a Python SKU table. KC+ADT+optional payload sizes give the real Used input.
+production firmware/memory/MemoryPlan.h, never a Python SKU table. KC+ADT+optional payload sizes give the real Used input.
 """
 import argparse
 import importlib.util
@@ -105,10 +105,10 @@ def kc_span(kc_path):
     return min(s for s, _ in segments), max(e for _, e in segments)
 
 
-def used_bytes(adt, kc_base, kc_end, args):
+def used_bytes(tree_size, kc_base, kc_end, args):
     virtual_base = kc_base - (kc_base & (BLOCK - 1))
     tree = align(kc_end - virtual_base, 0x4000) + 0x1000
-    ramdisk = align(tree + Path(adt).stat().st_size, 0x1000)
+    ramdisk = align(tree + tree_size, 0x1000)
     trust = ramdisk + align(args.ramdisk_bytes, 0x1000)
     addon = align(trust + args.trustcache_bytes, 0x4000)
     policy = align(addon + args.addon_bytes, 0x4000)
@@ -144,18 +144,16 @@ def fd_plan_version(fd):
     return int(fields[1], 0) if len(fields) == 2 and fields[0] == common.sha(fd) else None
 
 
-def run_plan(a, c, kc_base, kc_end):
-    if not c['universal']:
-        raise ValueError('--fdt/--efi-map needs a universal ADT; an old ADT selects L2 instead')
+def run_plan(a, kc_base, kc_end):
     memory = load('memory_plan', DEVICE / 'tooling/adt/memory_plan.py')
     mp = memory.MemoryPlan()
     fdt = a.fdt.read_bytes() if a.fdt else None
     descriptors = efi_map(a.efi_map)
-    used = used_bytes(a.adt, kc_base, kc_end, a)
+    used = used_bytes(mp.prepared_size(a.adt.read_bytes()), kc_base, kc_end, a)
     plan = mp.build(fdt, a.fdt_address, descriptors, used, kc_base & (BLOCK - 1))
     problems = []
     if plan.level == 255:
-        problems.append('no window: MemoryPlan refuses every L0/L1 run of at least 3 GiB')
+        problems.append('no live window from the FDT and EFI grants')
     version = fd_plan_version(a.fd)
     if a.fd and version != 1:
         problems.append(f'{a.fd}: no matching memory-plan v1 stamp for the live plan')
@@ -241,7 +239,7 @@ def run_legacy(a, c, base, end, pram_reg):
           f'{BOOTSTRAP_PAGES_L2} bootstrap table pages; the console line to expect: NativeRamBlock: RAM window '
           f'{start:#x}..{start + window:#x} ({window >> 20} MiB)')
     if c['universal']:
-        print('static simulation only: the universal ADT selects this L2 path only with an old FD; use --fdt/--efi-map for L0/L1')
+        print('static simulation only: the universal ADT selects this L2 path only with an old FD; use --fdt/--efi-map for the live plan')
     for problem in problems:
         print('PROBLEM: ' + problem)
     return 1 if problems else 0
@@ -253,7 +251,7 @@ def main():
     p.add_argument('--kc', type=Path, required=True)
     p.add_argument('--fd', type=Path)
     p.add_argument('--unit-run-top', type=lambda v: int(v, 0))
-    p.add_argument('--fdt', type=Path, help='live ABL FDT; with --efi-map, simulate L0 (missing -> L1)')
+    p.add_argument('--fdt', type=Path, help='live ABL FDT; with --efi-map, simulate live placement')
     p.add_argument('--fdt-address', type=lambda v: int(v, 0), default=0x81a00000)
     p.add_argument('--efi-map', type=Path, help='JSON phase-A UEFI descriptors, required for live-plan simulation')
     p.add_argument('--ramdisk-bytes', type=lambda v: int(v, 0), default=0)
@@ -264,12 +262,10 @@ def main():
     if a.fdt and not a.efi_map:
         p.error('--fdt needs --efi-map (the phase-A UEFI descriptors)')
     try:
-        c = chosen(a.adt)
         base, end = kc_span(a.kc)
-        pram_reg = pram(a.adt)
         if a.efi_map:
-            return run_plan(a, c, base, end)
-        return run_legacy(a, c, base, end, pram_reg)
+            return run_plan(a, base, end)
+        return run_legacy(a, chosen(a.adt), base, end, pram(a.adt))
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.exit(str(error))
 

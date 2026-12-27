@@ -38,8 +38,6 @@ PY
   [ "$head" = "$pin" ] || echo "tooling/unixnu.sh: $R/DarwinBoot is at $head, unixnu.lock pins $pin" >&2
   rm -rf "$db.new"; mkdir -p "$db.new"
   (cd "$R/DarwinBoot" && tar --exclude .git -cf - .) | tar -xf - -C "$db.new"
-  # The numbered series only (0001..): pianoPkg-memory-map-boot-services.patch lives in the same directory but is
-  # applied by tooling/firmware/build-fd.sh to the separate piano-uefi checkout, never to DarwinBoot.
   patches=("$D"/firmware/patches/darwinboot/[0-9][0-9][0-9][0-9]-*.patch)
   if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
     patches+=("$D"/firmware/patches/darwinboot-audit/0003-DarwinBoot-audit-the-successful-EFI-map.patch)
@@ -48,6 +46,7 @@ PY
     [ -e "$p" ] || continue
     patch -p1 -s -N -d "$db.new" -i "$p" || { echo "tooling/unixnu.sh: $p does not apply to DarwinBoot $head" >&2; exit 1; }
   done
+  python3 "$D/firmware/memory/stage.py" loader "$db.new/DarwinBootPkg/Driver"
   cp "$D"/firmware/bootmenu/guard/{PianoInventory,PianoSession,BootHandoff,stage0_handoff,boot_guard}.h "$db.new/DarwinBootPkg/Driver/"
   # One copy of the format and security filter serves DarwinBoot and NativeUfs.
   cp "$D"/package/include/PianoNvram{,Disk}.h "$D"/firmware/nvram/PianoNvram{Boot,Efi}.h "$db.new/DarwinBootPkg/Driver/"

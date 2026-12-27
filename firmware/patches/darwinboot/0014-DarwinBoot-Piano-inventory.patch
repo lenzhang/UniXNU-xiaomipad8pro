@@ -1,11 +1,11 @@
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -28,4 +28,5 @@
+@@ -27,5 +27,6 @@
  #include "MemoryPlan.h"
+ #include "PianoMemoryAdt.inc"
  #include "PianoNvramEfi.h"
 +#include "PianoInventory.h"
--
-+
+ 
  extern EFI_GUID gSiliciumEntryArgHobGuid;
 @@ -1268,6 +1269,20 @@
    // optional restore leaves the configured proxy as it was.

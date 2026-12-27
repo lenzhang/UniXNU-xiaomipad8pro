@@ -1065,7 +1065,21 @@ printf '\nBOOT_LOGO_END\n'
                                       and not re.search(r"^\d\d:\d\d:\d\d ESP_WRITE_STARTED$", log, re.M))
         return result
 
+    def check_live_memory(self):
+        # Same framed, non-logging transfer as the maintenance mailbox reader.
+        result = self.ms("/bin/busybox base64 < /sys/firmware/fdt", sensitive=True)
+        require(result.returncode == 0, "Cannot read the maintenance FDT before ESP installation")
+        memory = load_module(self.repo / "tooling/adt/memory_plan.py", "piano_live_memory")
+        try:
+            blob = base64.b64decode("".join(result.stdout.split()), validate=True)
+            plan = memory.MemoryPlan().preflight(blob)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            raise Stop(f"Live memory preflight failed before ESP installation ({error})") from error
+        self.log(f"Live Piano DRAM {plan.dram_size:#x}, {plan.bank_count} banks, "
+                 f"{plan.excluded_count} high holes, panic store {plan.pram_base:#x}")
+
     def write_esp(self, image, sha, expect):
+        self.check_live_memory()
         backup_dir = image.parent / f"backup-before-{self.run.name}"
         backup_dir.mkdir(mode=0o700)
         argv = ["--new", image, "--new-sha", sha, "--backup-dir", backup_dir]

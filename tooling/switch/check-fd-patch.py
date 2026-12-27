@@ -275,7 +275,8 @@ def main():
         checks.extend((f'action: {action}\0'.encode() in volume, f'built FD contains menu dispatch for {action}')
                       for action in ACTIONS)
         checks.extend([(b'config: volume %s' in volume, 'built FD contains RAM payload precedence'),
-                       ('taken (largest run)'.encode('utf-16le') in volume, 'built FD contains the extended DarwinBoot window'),
+                       (any(marker in volume for marker in MEMORY_PLAN_MARKERS) or UTF16('taken (largest run)') in volume,
+                        'built FD contains the live plan or legacy extended window'),
                        (GUARD_ARM_FD_MARKER in volume, 'built FD contains the guard arm line (DEBUG, no ConOut)')])
         if args.require_picker or args.private_picker:
             flavor, other = ('private', 'neutral') if args.private_picker else ('neutral', 'private')

@@ -3,7 +3,7 @@
 # FD A (out/fd/piano-uefi-A-bundled.fd) with every delta of firmware/patches/: tooling/firmware/setup-mu.sh, then
 # tooling/unixnu.sh build firmware (DarwinBoot from out/deps/DarwinBoot with firmware/patches/darwinboot/), checked and stamped:
 #   <fd>.ram-payload-first   its SHA-256: UniXNU.efi has firmware/patches/unixnu/0001 (a boot image's RAM payload wins over the ESP)
-#   <fd>.ram-window          its SHA-256 and DarwinBoot's legacy L2 parser bound (13 GiB); the boot-probed L0/L1 plan is not
+#   <fd>.ram-window          its SHA-256 and DarwinBoot's legacy ADT compatibility stamp (13 GiB); the live plan is not
 #                            a per-SKU window request. tooling/bootimg/build-ram-images.py uses this only for old-ADT compatibility.
 #   <fd>.memory-plan         its SHA-256 and plan version 1: DarwinBoot.efi has firmware/patches/darwinboot/0006 (FDT/UEFI probe).
 # The previous FD is kept as <fd>.prev (with its stamps): the rollback when the new one does not boot.
@@ -47,12 +47,6 @@ mkdir -p "$FD_DIR"
 # Fast fail before the long build: a DEBUG/Print statement in a patch that does not close its parentheses (12-17, 7d554b70b).
 python3 tooling/firmware/check-patch-debug-parens.py || exit 1
 tooling/firmware/setup-mu.sh
-# pianoPkg is a separate checkout from DarwinBoot. Keep this WP2 patch under the allowed darwinboot directory and apply it
-# explicitly; setup-mu.sh's DarwinBoot series must not try to apply a pianoPkg patch. Safe to rerun.
-pkg_patch=firmware/patches/darwinboot/pianoPkg-memory-map-boot-services.patch
-if ! git -C "$R/piano-uefi-UniXNU-piano" apply --reverse --check "$D/$pkg_patch" 2>/dev/null; then
-  git -C "$R/piano-uefi-UniXNU-piano" apply "$D/$pkg_patch"
-fi
 ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 build_args=(firmware --skip-preflight -j "${JOBS:-10}")
 picker_check=(--require-picker)
@@ -99,10 +93,6 @@ log=$FD_DIR/build-A-bundled.log
 tooling/unixnu.sh build "${build_args[@]}" > "$log" 2>&1 || { tail -20 "$log"; exit 1; }
 strings -a "$B/AARCH64/UniXNU.efi" | grep -F 'config: volume %s' >/dev/null \
   || { echo "UniXNU.efi lacks firmware/patches/unixnu/0001 (config: volume)" >&2; exit 1; }
-python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks firmware/patches/darwinboot/0001" >&2; exit 1; }
-import sys
-sys.exit(0 if 'taken (largest run)'.encode('utf-16-le') in open(sys.argv[1], 'rb').read() else 1)
-EOF
 python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks firmware/patches/darwinboot/0006" >&2; exit 1; }
 import sys
 # 0006 logs its plan line through DEBUG (ASCII) since D1; older 0006 used Print (UTF-16). The AsciiStrCmp key literal is

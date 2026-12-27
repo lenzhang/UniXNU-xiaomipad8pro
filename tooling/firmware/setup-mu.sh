@@ -78,8 +78,10 @@ apply_series() {
   done
 }
 apply_series "$P" "$D"/firmware/patches/*.patch
+python3 "$D/firmware/memory/stage.py" board "$P/uefi/pianoPkg"
 # Mu-Silicium deltas (SEC keeps the boot loader's x0 = DT in the entry-argument HOB UniXNURamDiskDxe reads).
 apply_series "$M" "$D"/firmware/patches/mu-silicium/*.patch
+python3 "$D/firmware/memory/stage.py" sec "$M/Silicon/Silicium/SiliciumPkg/Sec"
 # UniXNU core deltas (UniXNULib: a boot image's RAM payload wins over a FAT ESP on UFS; docs/persistent-boot.md).
 guard_patch="$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker/guard/board.patch"
 if [ -s "$guard_patch" ]; then
