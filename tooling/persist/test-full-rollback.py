@@ -718,6 +718,12 @@ class RestoreAndroid(Case):
             tp.write_at(unit.lun4, tp.LUN4['init_boot_a'][1], b'ANDROID! another init_boot')
             self.every_cut(unit, ('restore-android',), ('--android-set', unit.stock), regions, lun4, None)
 
+    def test_a_wiped_first_table_header(self):
+        unit = self.unit('alone', 'installed')
+        tp.write_at(unit.lun0, B, bytes(B))
+        self.ok(unit, 'restore-android', options=('--android-set', unit.stock))
+        self.assertEqual(unit.tables(), SHOTS['alone', 'stock'].tables())
+
     def test_a_set_with_ubuntu_beside_android_keeps_ubuntu(self):
         unit = self.unit('three', 'installed')
         head, tail = (ti.read_at(unit.stock / f'sda-gpt-{end}.bin', *place) for end, place in (('head', (0, 6 * B)), ('tail', (B, 5 * B))))
