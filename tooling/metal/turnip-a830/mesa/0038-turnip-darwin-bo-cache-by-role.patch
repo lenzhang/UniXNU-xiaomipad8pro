@@ -1,0 +1,39 @@
+SPDX-License-Identifier: MIT
+Origin: yzddmr6/onepluspad-2pro-macos 7fd66320b63c6c791483ddff833c9c91682cc322 (0039-turnip-darwin-bo-cache-panel-budget.patch), MIT; adapted: the
+kernel's flag is NativeAdrenoDeviceRenderServer = 8 on Piano (4 is ray tracing).
+
+turnip: the BO cache's budget follows what the kernel says the connection is, not the size of its GPU window
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1006,12 +1006,12 @@ darwin_size_class(uint64_t size)
+  * 64 MiB blocks it frees took most of the shared budget, so the small BOs of command streams and descriptors went almost as soon
+  * as they were cached: 35 % of 20480 allocations reused, 11090 evictions, the misses' new BOs stalling Settings' opening, the app
+  * switcher and Spotlight 100-270 ms each. */
+-/* 0009: the defaults follow the connection's GPU window (piano's kernel gives the render server 3.5 GiB, a large client 768 MiB, a
+- * small one 320 MiB): the render server (2 GiB or more, or a VM's virtio GPU) keeps 96 MiB and 16 MiB of small BOs as before, a large
+- * client 32 and 8, a small one 16 and 4. Nineteen GPU processes at 112 MiB each could have held 2 GiB of wired memory cached. */
++/* 0009, 0038: the defaults follow what the kernel says the connection is (NativeAdrenoDeviceRenderServer), not its GPU window, which is
++ * 10 GiB or more for every process: with the window as the measure each of nineteen GPU processes could have kept the render server's
++ * 178 MiB. A VM's virtio GPU has the render server's: one connection there serves the whole guest. */
+ /* 0018: the full-screen budgets follow the board's panel surface instead of fixed MiB (TU_DARWIN_SURFACE_BYTES, given by the
+  * build from the board description; the fallback is the piano panel at 4 bytes a pixel, 26 MiB on 3200x2136): the render server
+- * keeps six surfaces and 16 MiB of small BOs, a large client three and 8, a small one two and 4, where the fixed 96, 32 and 16
++ * keeps six surfaces and 16 MiB of small BOs, every other client two and 4, where the fixed 96, 32 and 16
+  * MiB kept the render server about three surfaces and a small client none. The age (TU_DARWIN_BO_CACHE_AGE_MS) gives back
+  * whatever an idle process cached, so a budget costs wired memory only while its client allocates. */
+ #ifndef TU_DARWIN_SURFACE_BYTES
+@@ -1020,11 +1020,9 @@ darwin_size_class(uint64_t size)
+ static uint64_t
+ darwin_cache_default_mb(bool small)
+ {
+-   const uint64_t window = dw.info.va_size, surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20;
+-   if (dw.virtgpu || !window || window >= ((uint64_t)2 << 30))
++   const uint64_t surface_mb = ((uint64_t)TU_DARWIN_SURFACE_BYTES + (1u << 20) - 1) >> 20;
++   if (dw.virtgpu || (dw.info.flags & NativeAdrenoDeviceRenderServer))
+       return small ? 16 : 6 * surface_mb;
+-   if (window >= ((uint64_t)512 << 20))
+-      return small ? 8 : 3 * surface_mb;
+    return small ? 4 : 2 * surface_mb;
+ }
+ 

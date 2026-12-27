@@ -27,7 +27,7 @@ enum tu_bo_alloc_flags {TU_BO_ALLOC_NO_FLAGS=0, TU_BO_ALLOC_ALLOW_DUMP=1<<0,
                        TU_BO_ALLOC_GPU_READ_ONLY=1<<1, TU_BO_ALLOC_REPLAYABLE=1<<2,
                        TU_BO_ALLOC_INTERNAL_RESOURCE=1<<3, TU_BO_ALLOC_DMABUF=1<<4, TU_BO_ALLOC_SHAREABLE=1<<5,
                        TU_BO_ALLOC_IMPLICIT_SYNC=1<<6,
-                       TU_BO_ALLOC_GPU_PRIVATE=1<<7};
+                       TU_BO_ALLOC_GPU_PRIVATE=1<<7, TU_BO_ALLOC_NO_32B_ROLLOVER=1<<8};
 enum {NativeAdrenoMethodBoAlloc=1, NativeAdrenoMethodBoImport=2, NativeAdrenoMethodBoMap=3,
       NativeAdrenoMethodBoFree=4, NativeAdrenoParamsHostImport=1,
       NativeAdrenoParamsGpuPrivate=4, NativeAdrenoBoAllocGpuPrivate=4};
@@ -94,7 +94,7 @@ static bool purgeable_capable=false;
 static bool tu_darwin_purgeable_available(){return purgeable_capable && !dw.virtgpu;}
 #ifdef TEST_NATIVE_ASYNC_CACHE
 #ifdef TEST_NATIVE_RESIDENT_CACHE
-static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,bool,darwin_cached_bo *){return false;}
+static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,bool,bool,darwin_cached_bo *){return false;}
 #else
 static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,bool,darwin_cached_bo *){return false;}
 #endif
@@ -107,12 +107,13 @@ static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,darwin_cac
 #endif
 // The recovery peer keeps the optional command-stream reserve disabled.
 [[maybe_unused]] static bool darwin_cs_enabled(){return false;}
-[[maybe_unused]] static bool darwin_cs_get(darwin_retire_state *,uint64_t,darwin_cached_bo *){return false;}
+[[maybe_unused]] static bool darwin_cs_get(darwin_retire_state *,uint64_t,bool,darwin_cached_bo *){return false;}
 [[maybe_unused]] static bool darwin_bo_note_due(uint32_t){return false;}
 [[maybe_unused]] static void darwin_bo_note(const char *,...){}
 static const char *tu_debug_bos_add(tu_device *,uint64_t,const char *n){return n;}
 static void tu_dump_bo_init(tu_device *,tu_bo *){}
 static void darwin_note_large_bo(tu_device *,uint64_t){}
+[[maybe_unused]] static void darwin_writes_add(uint64_t,uint64_t){}   /* 0034's write manifest */
 
 static uint64_t nowNs=2000000000ull,waitUs=0,vaUsed=0,nextId=1;
 static unsigned notifyCount=0,reapCount=0,flushCount=0,nativeCalls[5]={};

@@ -1,0 +1,75 @@
+SPDX-License-Identifier: MIT
+Origin: yzddmr6/onepluspad-2pro-macos bf8be2257466d5e4fda7397f15ea78685550da9c (userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch), MIT;
+adapted: the page is Piano's version 3 (package/PianoA830/adreno830/NativeAdrenoABI.h), which names the last reset's fences in place of
+an epoch per connection, because a connection outlives a reset here; NativeAdrenoAbiFencePoll is the kernel header's.
+
+turnip: read the kernel's page of completed fences instead of a WaitFence call that would not wait
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -52,6 +52,7 @@
+  * process state rather than per tu_device state. */
+ static struct {
+    io_connect_t conn;
++   const struct NativeAdrenoAbiFencePage *fence_page;   /* read only; NULL: WaitFence answers every question */
+    bool open;
+    pthread_mutex_t lock;
+    /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). */
+@@ -487,6 +488,23 @@ dw_open_virtgpu(struct tu_instance *instance)
+    return VK_SUCCESS;
+ }
+ 
++/* The kernel's page of completed fences. A kernel without it refuses the type; another version is not read. */
++static void
++dw_map_fence_page(void)
++{
++   mach_vm_address_t address = 0;
++   mach_vm_size_t length = 0;
++   if (dw.virtgpu || IOConnectMapMemory64(dw.conn, NativeAdrenoFencePageType, mach_task_self(), &address, &length,
++                                          kIOMapAnywhere | kIOMapReadOnly) != KERN_SUCCESS)
++      return;
++   const struct NativeAdrenoAbiFencePage *page = (const struct NativeAdrenoAbiFencePage *)(uintptr_t)address;
++   if (length >= sizeof(*page) && __atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) == NativeAdrenoFencePageMagic &&
++       page->version == NativeAdrenoFencePageVersion)
++      dw.fence_page = page;
++   else
++      IOConnectUnmapMemory64(dw.conn, NativeAdrenoFencePageType, mach_task_self(), address);
++}
++
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
+@@ -547,6 +565,7 @@ dw_open_connection(struct tu_instance *instance)
+    dw.open = true;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   dw_map_fence_page();
+    return VK_SUCCESS;
+ }
+ 
+@@ -554,6 +573,11 @@ static void
+ dw_close_connection(void)
+ {
+    if (dw.open) {
++      if (dw.fence_page) {
++         IOConnectUnmapMemory64(dw.conn, NativeAdrenoFencePageType, mach_task_self(),
++                                (mach_vm_address_t)(uintptr_t)dw.fence_page);
++         dw.fence_page = NULL;
++      }
+       if (dw.virtgpu)
+          dwv_close();
+       else
+@@ -601,6 +625,13 @@ dw_status_to_vk(struct tu_device *dev, kern_return_t kr, const char *what)
+ static VkResult
+ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
++   /* Most questions are whether a fence is done already: the page answers them without a call. The kernel decides the rest
++    * (a lost or recovering GPU, a fence from before the last reset) and sleeps where there is time to wait. */
++   const int done = NativeAdrenoAbiFencePoll(dw.fence_page, fence);
++   if (done > 0)
++      return VK_SUCCESS;
++   if (!done && (!abs_timeout_ns || (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)))
++      return VK_TIMEOUT;
+    for (;;) {
+       uint64_t now = os_time_get_nano();
+       /* The rest of the wait, at most 100 ms a call: the kernel sleeps between fence interrupts until the fence or the

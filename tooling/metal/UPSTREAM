@@ -115,6 +115,18 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   GPU fence, and pins those imports in the same record.
   0035-turnip-darwin-a830-degenerate-primitives.patch (MIT): native Piano A830 uses LINES for PC degenerate handling
   in triangle mode, following Mesa e9532f4a05d0dc39de45772451b53e654d2616a7. See Direct's ROP state below.
+  0036-turnip-darwin-retired-fence-page.patch (MIT): a question whether a fence is done reads the kernel's read-only page and makes
+  no WaitFence call; the kernel still answers when it is lost or recovering, when the fence is older than the last reset, and every real wait.
+  After https://github.com/yzddmr6/onepluspad-2pro-macos bf8be2257466d5e4fda7397f15ea78685550da9c,
+  patch 0050 of its userland/turnip/patches (MIT).
+  0037-turnip-darwin-gpu-addresses.patch (MIT): BOs of 1 MiB or less come from the top of the GPU window, so they do not split the
+  hole a freed surface leaves; a command buffer's BO keeps inside one 4 GiB block (TU_BO_ALLOC_NO_32B_ROLLOVER). Same repository,
+  fbae2d542824ecd0d2bc533a4a2ece05d6efcfff (its patch 0055) and
+  30a2e3383ed49047d34c86ab3fd6be699324c478 (its patch 0056), MIT. Host check: check-capacity-recovery-host.py
+  (turnip-a830/va_host.cpp, after 30a2e3383ed49047d34c86ab3fd6be699324c478 tests/turnip/test_va_segregation.cpp).
+  0038-turnip-darwin-bo-cache-by-role.patch (MIT): the render server's BO cache budget goes to the connection the kernel flags
+  (NativeAdrenoDeviceRenderServer), not to every window of 2 GiB or more. Same repository,
+  7fd66320b63c6c791483ddff833c9c91682cc322 (its patch 0039), MIT.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.
   The standalone Direct compiler (direct-a830/build.sh) applies the pristine pin, direct-a830/mesa-build.patch and then
   direct-a830/mesa-ir3/0001..0020 (MIT, src/freedreno/ir3 only): upstream https://gitlab.freedesktop.org/mesa/mesa commits

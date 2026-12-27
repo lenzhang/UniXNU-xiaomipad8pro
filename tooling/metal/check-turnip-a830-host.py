@@ -47,7 +47,7 @@ Runs, each must pass:
      503, '420v' as 500); with 16 KiB and 4 KiB pages, in a small slot's window (HOSTSIM_SLOT=4), and with the device's connection in
      another slot than the enumeration probe's (HOSTSIM_SLOT_REOPEN=5: Turnip 0006 takes the device's own window; without it every
      BoMap is BadArgument, run attend4). Then the same over the kernel as piano's kext builds it (-DADRENO830_MACOS, 2026-11-12: the
-     per-object limit is the place's, the VM's 524288 table ranges) with its 48-bit input and places (the render server's 10.5 GiB
+     per-object limit is the place's, the VM's 524288 table ranges) with its 48-bit input and places (the render server's 63.5 GiB
      window): plugin_host-macos (the 16384x16384 textures made: a 1 GiB BO and a 1 GiB import), -macos-scatter
      (HOSTSIM_SCATTER=1: every BO one page per span, as outside the BO pool on the tablet: the 1 GiB BO is 262144 table ranges),
      -macos-slot4 (an ordinary client's 10 GiB window, 1 GiB an object).

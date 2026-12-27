@@ -98,7 +98,8 @@ def main():
         if result:
             declarations.append(result[0])
         (output / 'cache_declarations.inc').write_text('\n'.join(declarations) + '\n')
-        names = ['darwin_cache_evict', 'darwin_cache_evict_unlocked', 'darwin_cache_put',
+        # 0037: a cached BO that crosses a multiple of 4 GiB is not a command buffer's.
+        names = ['darwin_va_spans_4g', 'darwin_cache_evict', 'darwin_cache_evict_unlocked', 'darwin_cache_put',
                  'darwin_cache_get', 'darwin_reap_locked']
         if cs_retirement:
             names[3:3] = ['darwin_cs_evict', 'darwin_cs_put', 'darwin_cs_get', 'darwin_cs_reclaim',
@@ -120,6 +121,13 @@ def main():
              *(['-DTEST_NATIVE_CS_RETIREMENT'] if cs_retirement else []),
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
              '-I', str(output), str(test), '-o', str(executable)])
+    # 0037: the GPU address allocator as it is, from its first function to the one that gives an address back.
+    start = backend.index('static int\ndarwin_va_cmp_address(')
+    (output / 'tu_va_slice.inc').write_text(backend[start:backend.index('\nstatic void\ndarwin_free_iova(', start)])
+    executable = output / 'va_host'
+    executables.append(executable)
+    run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+         '-fno-sanitize-recover=all', '-I', str(output), str(ROOT / 'tooling/metal/turnip-a830/va_host.cpp'), '-o', str(executable)])
     failed = False
     runs = [(executable, None) for executable in executables]
     if async_cache:
