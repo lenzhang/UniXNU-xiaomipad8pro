@@ -31,7 +31,7 @@ WATCHED = ('native-kexts', 'k27', 'firmware')
 NOT_INPUTS = {'PIANO_KC_ONLY', 'PIANO_KC_OUT', 'PIANO_STOP_AFTER', 'PIANO_KEXT_CACHE', 'PIANO_PIPELINE_CONFIG', 'K27_KERNEL',
               'PIANO_KEXT_LIST', 'PIANO_TEST_NO_REAL_DEVICE', 'K27_BUILD_ROOT'}
 PATH = re.compile(r'(?:package|tooling|configs|firmware|patches|data|scripts)/[\w.+/-]+')
-INCLUDE = re.compile(r'^\s*#\s*(?:include|import)\s*"([^"]+)"', re.M)
+INCLUDE = re.compile(r'^\s*#\s*(?:include|import)\s*["<]([^">]+)[">]', re.M)
 SOURCE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.inc', '.m', '.mm', '.s', '.S', '.def'}
 
 
@@ -91,6 +91,17 @@ def shared():
     return {n for n in names if n and not re.search(r'/(test[-_]|build-native-(?!kext\.py)|check-native|tests?/|kext/)|\.md$', n)}
 
 
+def listing(folder):
+    """Every file below FOLDER by name, size and time: an SDK made again is another SDK."""
+    found = []
+    for top, folders, files in os.walk(folder):
+        folders.sort()
+        for name in sorted(files):
+            info = os.lstat(os.path.join(top, name))
+            found.append(f'{os.path.relpath(top, folder)}/{name} {info.st_size} {info.st_mtime_ns}')
+    return '\n'.join(found)
+
+
 def environment():
     for name, value in sorted(os.environ.items()):
         if name in NOT_INPUTS or name.endswith('_SERIAL') or not name.startswith(('PIANO_', 'K27_', 'K273_', 'KC_', 'IOMFB_')):
@@ -99,7 +110,7 @@ def environment():
         if path and path.is_file():
             value = sha256(path)
         elif path and path.is_dir():
-            value = ' '.join(f'{p.name}:{p.stat().st_size if p.is_file() else "/"}' for p in sorted(path.iterdir()))
+            value = listing(path)
         yield f'env {name} {digest_of(value)[:16]}'     # the record names no private value
 
 
