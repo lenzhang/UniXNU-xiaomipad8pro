@@ -11,6 +11,7 @@ check: index $(BUILD)/test_expect $(BUILD)/test_runner $(BUILD)/test_registry
 	$(BUILD)/test_expect
 	$(BUILD)/test_runner
 	$(BUILD)/test_registry
+	python3 -B -m unittest discover -s host
 
 index:
 	python3 -B index.py

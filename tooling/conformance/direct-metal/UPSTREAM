@@ -35,3 +35,7 @@ Capabilities.mm additionally checks dynamic imports by dispatch and tensor
 storage by readback. Mesh and tile probes distinguish an explicit positive
 answer from an optional refusal. Functions.mm uses a fresh sandbox probe
 path. Metal4.mm separates a missing object from bad returned properties.
+
+host/offline.py re-expresses the four destructive cases only as portable
+queue and feedback contracts. Its timings are synthetic boundary inputs
+from Faults.mm and Metal4.mm. There is no live fault implementation.
