@@ -15,7 +15,7 @@ names its source; the licence texts are in `LICENSES/`.
 | `setup_server.py` | `tools/installer/setup_server.py` | BSD-2-Clause-Patent | network and progress are `network.py` and `progress.py`; Shared among the parts |
 | `tablet.py` | `tools/installer/tablet.py`, `tools/installer/main.py` | BSD-2-Clause-Patent AND GPL-2.0-only | one class; this board's partitions, ESP and first backup |
 | `assembly.py` | `tools/build-support/tablet.py` | BSD-2-Clause-Patent | this repository's payload folder, volumes and programs; vendor images from the tablet's own Android |
-| `layout.py` | `tools/installer/layout.py` | GPL-2.0-only | this tablet's table and names, Shared |
+| `layout.py` | `tools/installer/layout.py` | GPL-2.0-only | this tablet's table and names, Shared; `macos_nvram` last, in the free tail |
 | `identity.py`, `boot_slot.py`, `sensors.py` | the same names in `tools/installer/` | BSD-2-Clause-Patent; `sensors.py` GPL-2.0-only | this repository's identity and sensor pack |
 | `local.py` | `tools/installer/transport.py` (`LocalSerial`, `LocalFastboot`), `tools/installer/sparse.py` (`write`) | BSD-2-Clause-Patent | raw partition images |
 | `account_recipe.py` | `tools/installer/tablet.py` (`REGIONS`, `recipe`), `tools/build-support/desktop.py` (`save_private`) | BSD-2-Clause-Patent | this repository's default account |

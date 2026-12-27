@@ -38,8 +38,8 @@ import device_tree
 import environment
 from environment import DIR, Environment
 import identity
-from layout import CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, MACOS_NAME, SHARED_NAME, Partition, Table, commands, mkfs_esp, need, \
-    parse, plan, pool, shares, show, stock, validate
+from layout import CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, MACOS_NAME, NVRAM_NAME, SHARED_NAME, Partition, Table, commands, mkfs_esp, \
+    need, parse, plan, pool, shares, show, stock, validate, with_nvram
 from local import LocalFastboot, LocalSerial
 import macos_release
 import menu_config
@@ -643,7 +643,7 @@ class TabletInstaller(Environment):
             self.state['completed'] = [key for key in self.state['completed'] if key not in again]
             self.save_state()
         else:
-            new = self.table if keep else plan(self.table, self.args.layout, self.args.sizes)
+            new = with_nvram(self.table) if keep else plan(self.table, self.args.layout, self.args.sizes)
             cmd = commands(self.table, new)
             pool(new.part(MACOS_NAME))   # room for a system, before anything is written
             if keep:
@@ -662,6 +662,8 @@ class TabletInstaller(Environment):
             # Reserved for Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
             if 'linux' in LAYOUT_SYSTEMS[self.args.layout]:
                 actions.append(('partition', 'erase', 'linux_rootfs'))
+        if new.has(NVRAM_NAME):
+            actions.append(('partition', 'flash', NVRAM_NAME))
         actions += [('download', 'environment', ESP_NAME), ('download', 'assemble', MACOS_NAME), ('boot', 'files', ESP_NAME),
                     ('boot', 'boot', 'boot_a')]
         original = self.table
@@ -670,6 +672,7 @@ class TabletInstaller(Environment):
             format=lambda name: self.format_esp(new, keep),
             erase=self.fb.erase,
             share=lambda name: self.format_shared(new),
+            flash=lambda name: self.flash_nvram(new),
             environment=lambda name: self.fetch_env(new),
             assemble=lambda name: self.assemble(new, keep),
             files=lambda name: self.write_esp_files(new),
@@ -709,6 +712,12 @@ class TabletInstaller(Environment):
         """Shared as every system here reads it (tooling/persist/maint-session.py's recipe): HFS+, case-sensitive, not journaled."""
         self.fb.erase(SHARED_NAME)
         self.channel.run(f'mkfs.hfsplus -s -v Shared {self.device(SHARED_NAME, table)}')
+
+    def flash_nvram(self, table):
+        """The boot guard starts counting at nothing."""
+        image = self.work / 'nvram-init.img'
+        image.write_bytes(bytes(table.part(NVRAM_NAME).size))
+        self.fb.flash(NVRAM_NAME, image)
 
     def assemble(self, table, keep):
         with self.esp(table=table) as root:
@@ -809,6 +818,12 @@ class TabletInstaller(Environment):
             has_pack = (root / sensors.PACK).is_file()
         if not has_pack:
             self.sensor_pack()
+        # A tablet from before the boot guard gets its partition, behind the last one.
+        new = with_nvram(self.table)
+        if cmd := commands(self.table, new):
+            self.write_table(self.table, new, cmd)
+            self.table = new
+            self.flash_nvram(new)
         self.events.step('download')
         self.fetch_env(self.table)
         with self.esp() as root:

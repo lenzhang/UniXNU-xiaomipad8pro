@@ -3,7 +3,8 @@
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/layout.py, itself from
 # https://github.com/yzddmr6/onepluspad-2pro-mainline 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, tools/prepare-dualboot.py (adapted).
 # Changed: this tablet's table and partition names (board.py, tooling/persist/layout_pad2.py), macOS between the ESP and Linux, Shared
-# as a part of its own, and macOS taking what the others leave.
+# as a part of its own, macOS taking what the others leave, and macos_nvram last, in the tail every Piano table leaves free, so that an
+# installed table takes it without moving a partition.
 """Read sgdisk reports and plan the supported board layouts. No device IO."""
 import re
 from dataclasses import dataclass, replace
@@ -17,6 +18,8 @@ MIB = 1024 ** 2
 ALIGN = pad.ALIGN
 KEPT = len(board.PROTECTED)   # the entries before userdata
 ESP_NAME, MACOS_NAME, LINUX_NAME, SHARED_NAME = 'esp', 'macos_data', 'linux_rootfs', 'shared_data'
+# The boot guard's counters: two 4 KiB slots in the 8 MiB the partition grid gives. The boot menu finds it by this type and name.
+NVRAM_NAME, NVRAM_TYPE, NVRAM_BLOCKS = 'macos_nvram', '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B', ALIGN
 LEGACY_LINUX = 'linux_data'   # of the layouts before the single pool; an installation replaces it with everything else
 # The systems of each layout, in the order of the boot menu.
 LAYOUT_SYSTEMS = {'macos': ('macos',), 'android-macos': ('macos', 'android'), 'linux-macos': ('macos', 'linux'),
@@ -27,7 +30,7 @@ LAYOUTS = tuple(LAYOUT_SYSTEMS)
 PARTITIONS = {'android': ('userdata',), 'linux': (LINUX_NAME, LEGACY_LINUX), 'shared': (SHARED_NAME,), 'macos': (MACOS_NAME,)}
 LEAST_GIB = board.LEAST_GIB
 TYPES = {'userdata': pad.USERDATA_TYPE, ESP_NAME: pad.ESP_TYPE, MACOS_NAME: pad.MACOS_DATA_TYPE, LINUX_NAME: pad.LINUX_TYPE,
-         LEGACY_LINUX: pad.LINUX_TYPE, SHARED_NAME: pad.SHARED_TYPE}
+         LEGACY_LINUX: pad.LINUX_TYPE, SHARED_NAME: pad.SHARED_TYPE, NVRAM_NAME: NVRAM_TYPE}
 CFG = dict(disk=board.DISK)
 
 
@@ -121,10 +124,11 @@ def validate(table):
     need(differs is None, f'Protected partition {differs} differs from the supported layout; nothing was written')
     data = table.part('userdata')
     need((data.number, data.first, data.kind) == (KEPT + 1, pad.USERDATA_FIRST, TYPES['userdata']), 'userdata identity or start differs')
-    for a, b in zip(table.parts, table.parts[1:]):
-        need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
-    last = table.parts[-1]
-    need(last.first <= last.last, 'Overlapping or out-of-order partitions')
+    placed = sorted(table.parts, key=lambda p: p.first)
+    for a, b in zip(placed, placed[1:]):
+        need(a.first <= a.last < b.first, 'Overlapping partitions')
+    last = placed[-1]
+    need(last.first <= last.last, 'Overlapping partitions')
     need(last.last <= table.last, 'Partition exceeds the disk')
     tail = table.parts[KEPT + 1:]
     for part in tail:
@@ -145,6 +149,18 @@ def default_gib(table, layout):
         entries = {e['name']: e['blocks'] for e in pad.triple_os(spec)['entries']}
         sizes.update(linux=spec['linux_rootfs_gib'], shared=entries[SHARED_NAME] // pad.GIB)
     return sizes
+
+
+def made(table, number, first, blocks, name):
+    return Partition(number, first, first + blocks - 1, name, TYPES[name], str(pad.unique_guid(table.guid, name, number)).upper())
+
+
+def with_nvram(table):
+    """TABLE with macos_nvram after everything else on the disk; unchanged when it has one or nothing is free there."""
+    first = pad.align8(max(p.last for p in table.parts) + 1)
+    if table.has(NVRAM_NAME) or first + NVRAM_BLOCKS - 1 > table.last:
+        return table
+    return replace(table, parts=[*table.parts, made(table, table.parts[-1].number + 1, first, NVRAM_BLOCKS, NVRAM_NAME)])
 
 
 def plan(table, layout, sizes=None):
@@ -169,11 +185,9 @@ def plan(table, layout, sizes=None):
     for name, blocks in ((ESP_NAME, board.ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks), (LINUX_NAME, wanted.get('linux', 0) * pad.GIB),
                          (SHARED_NAME, wanted.get('shared', 0) * pad.GIB)):
         if blocks:
-            number = len(parts) + 1
-            parts.append(Partition(number, cursor, cursor + blocks - 1, name, TYPES[name],
-                                   str(pad.unique_guid(table.guid, name, number)).upper()))
+            parts.append(made(table, len(parts) + 1, cursor, blocks, name))
             cursor += blocks
-    return Table(table.sectors, table.last, table.guid, parts)
+    return with_nvram(replace(table, parts=parts))
 
 
 def shares(table, layout):

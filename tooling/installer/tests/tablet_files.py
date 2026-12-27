@@ -115,6 +115,8 @@ class Tablet:
             if name in ('userdata', 'macos_data', 'linux_rootfs', 'metadata') and not store.exists():
                 with store.open('wb') as stream:
                     stream.truncate(8 << 20)
+            if name == 'macos_nvram' and not store.exists():
+                store.write_bytes(b'left' * (2 << 20))   # what was in the place before
             for link in (internal / f'internal{part["number"]}', self.root / f'dev/sda{part["number"]}'):
                 link.unlink(missing_ok=True)
                 link.symlink_to(store)
@@ -250,6 +252,8 @@ class Fastboot(LocalFastboot):
     def flash(self, name, path):
         """Half the partition, then the whole: a cut leaves neither image."""
         data, target = Path(path).read_bytes(), self.shell.t.root / 'dev/disk/by-partlabel' / name
+        if name == 'macos_nvram':
+            target = self.shell.t.data(name)
         self.shell.t.change('flash')
         target.write_bytes(data[:len(data) // 2] + target.read_bytes()[len(data) // 2:])
         self.shell.t.change('flash')

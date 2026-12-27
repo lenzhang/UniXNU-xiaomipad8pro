@@ -7,6 +7,7 @@ import json
 import unittest
 
 from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
+import disks
 import menu_config
 
 NEW = dict(version='0.3.0')
@@ -19,7 +20,7 @@ class Transactions(Case):
         """The tablet is one whole installation of LAYOUT: what boots, what it boots, and nothing of a stopped run."""
         esp = t.files()
         self.assertEqual(set(t.parts) - {p[1] for p in tablet.board.PROTECTED} - {'userdata', 'esp', 'macos_data', 'shared_data'},
-                         {'linux_rootfs'} if 'linux' in layout else set())
+                         {'linux_rootfs', 'macos_nvram'} if 'linux' in layout else {'macos_nvram'})
         menu = menu_config.parse(esp[tablet.MENU].decode())
         folder = menu_config.folder(menu['macos'])
         self.assertTrue(folder.startswith(f'EFI/UniXNU/Payloads/v-{version}-'), folder)
@@ -88,7 +89,8 @@ class Transactions(Case):
                 t = self.installed(layout)
                 self.check(t, layout)
                 flashes = [e[1] for e in t.log if e[0] == 'flash']
-                self.assertEqual(flashes, ['boot_a'])
+                self.assertEqual(flashes, ['macos_nvram', 'boot_a'])
+                self.assertEqual(t.data('macos_nvram').read_bytes(), bytes(8 << 20))
                 self.assertLess(t.log.index(('assemble', tablet.CFG['disk'] + '36')), t.log.index(('flash', 'boot_a')))
                 self.assertIn(('erase', 'userdata'), t.log)
 
@@ -124,6 +126,7 @@ class Transactions(Case):
             t = self.installed()
             t.data('userdata').write_bytes(b'photos')
             t.data('linux_rootfs').write_bytes(b'ubuntu')
+            t.data('macos_nvram').write_bytes(b'counted' * 9)
             esp = t.data('esp')
             (esp / 'EFI/UniXNU/Ubuntu').mkdir()
             (esp / 'EFI/UniXNU/Ubuntu/Image').write_bytes(b'linux')
@@ -137,6 +140,7 @@ class Transactions(Case):
             esp = self.check(t, 'android-linux-macos')
             self.assertEqual((t.data('userdata').read_bytes(), t.data('linux_rootfs').read_bytes()), (b'photos', b'ubuntu'))
             self.assertEqual((esp[identity.FILE], esp['EFI/UniXNU/Ubuntu/Image'], t.parts), (t.identity, b'linux', t.before))
+            self.assertEqual(t.data('macos_nvram').read_bytes(), bytes(8 << 20))
             self.assertIn(mine, esp[tablet.MENU].decode())
             self.assertIn('kt_fixed_zones=99', esp[tablet.MENU].decode())
         self.cuts(prepare, lambda t: self.app(t, 'reinstall-macos'), check, every=3)
@@ -147,10 +151,15 @@ class Transactions(Case):
             t.data('userdata').write_bytes(b'photos')
             t.before = menu_config.macos_folder(t.files()[tablet.MENU].decode())
             t.identity = t.files()[identity.FILE]
+            t.before_parts = {name: part for name, part in t.parts.items() if name != 'macos_nvram'}
+            t.data('macos_nvram').unlink()   # a tablet from before the boot guard
+            disks.Gpt(t.disk).sgdisk(f'--delete={t.parts["macos_nvram"]["number"]}')
+            t.table = None
             return t
 
         def check(t):
             esp = self.check(t, 'android-macos', '0.3.0')
+            self.assertEqual({name: part for name, part in t.parts.items() if name != 'macos_nvram'}, t.before_parts)
             self.assertEqual(menu_config.folder(menu_config.parse(esp[tablet.MENU].decode())['macos-rollback']), t.before)
             self.assertEqual((t.data('userdata').read_bytes(), esp[identity.FILE]), (b'photos', t.identity))
             shared = t.files('shared_data')

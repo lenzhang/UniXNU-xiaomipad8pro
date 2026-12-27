@@ -3,7 +3,7 @@
 # Copyright (c) 2026 yzddmr6
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/installer/device.
 # Changed: this tablet is known by the device tree's compatible, and its boot request is tooling/switch/bootflag.sh. What the donor's
-# installer on a computer asks (version, clear-boot-state, android-archive) and macos_nvram's guard are not here: this board has neither.
+# installer on a computer asks (version, clear-boot-state, android-archive, the boot guard's record) is not here.
 # Read-only inspection helpers for the installation transaction.
 set -eu
 . /etc/installer-board

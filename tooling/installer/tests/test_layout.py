@@ -40,7 +40,7 @@ class Layouts(unittest.TestCase):
                 new = self.apply(name)
                 self.assertEqual(layout.validate(new), kind)
                 self.assertEqual([p.name for p in new.parts[33:]], ['userdata', 'esp', 'macos_data', *(['linux_rootfs'] if 'linux' in name
-                                                                    else []), 'shared_data'])
+                                                                    else []), 'shared_data', 'macos_nvram'])
                 self.assertEqual(new.parts[:33], layout.stock(new).parts[:33])
                 first, pages = layout.pool(new.part('macos_data'))
                 macos = new.part('macos_data')
@@ -54,6 +54,24 @@ class Layouts(unittest.TestCase):
         disks.Gpt(self.disk).sgdisk(*layout.commands(old, layout.stock(old))[1:-1])
         self.assertEqual([(p.first, p.last, p.name, p.kind) for p in self.table().parts],
                          [(p.first, p.last, p.name, p.kind) for p in before.parts])
+
+    def test_an_older_table_gets_the_boot_guards_partition(self):
+        whole = self.apply('android-linux-macos')
+        disks.Gpt(self.disk).sgdisk(f'--delete={whole.parts[-1].number}')
+        old = self.table()
+        self.assertEqual(layout.validate(old), 'linux-macos')
+        new = layout.with_nvram(old)
+        self.assertEqual((new, layout.with_nvram(new)), (whole, whole))
+        self.assertEqual(len([word for word in layout.commands(old, new) if word.startswith(('--delete', '--new'))]), 1)
+
+    def test_a_table_whose_entries_are_not_in_disk_order(self):
+        new = self.apply('android-macos')
+        parts = {p.name: p for p in new.parts}
+        a, b = parts['esp'], parts['macos_data']
+        swapped = [layout.replace(b, number=a.number) if p is a else layout.replace(a, number=b.number) if p is b else p for p in new.parts]
+        table = layout.replace(new, parts=swapped)
+        self.assertEqual(layout.validate(table), 'macos')
+        self.assertIs(layout.with_nvram(table), table)
 
     def test_sizes_the_user_chose(self):
         new = self.apply('android-linux-macos', dict(android=100, linux=64, shared=8))
