@@ -206,9 +206,9 @@ inline bool parseVp9(const uint8_t *p, uint32_t n, Config &c) {
   c.s.codedWidth = c.vp9.width; c.s.codedHeight = c.vp9.height;
   c.s.profile = c.vp9.profile; c.s.level = c.vp9.hfiLevel(); return true;
 }
-inline bool parseAv1(const uint8_t *p, uint32_t n, Config &c) {
+inline bool parseAv1(const uint8_t *p, uint32_t n, Config &c, const char **why = nullptr) {
   memset(&c, 0, sizeof(c)); c.av1Mode = true; c.depth = 8;
-  if (!av1::parseAv1C(p, n, c.av1)) return false;
+  if (!av1::parseAv1C(p, n, c.av1, why)) return false;
   c.depth = c.av1.bitDepth;
   c.s.rangeStated = c.av1.rangeStated;
   c.s.color = c.av1.color; c.s.maxDpb = 11;
