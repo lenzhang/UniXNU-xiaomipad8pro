@@ -59,11 +59,13 @@ def write_with_mtime(path, text, mtime):
 
 def rewrite_script(stub, root, console_path):
     text = SCRIPT.read_text(encoding='utf-8')
+    text = text.replace('clock_gettime(CLOCK_MONOTONIC)', '($::clock // 0)')
     sleep_stmt = 'sleep($next - $now);'
     assert sleep_stmt in text, 'sleep statement not found in piano-state.pl'
     text = text.replace(
         sleep_stmt,
-        'die "busy loop" unless $next > $now; ++$::test_pass; exit 0 if $ENV{STUB_MAX_PASSES} && $::test_pass >= $ENV{STUB_MAX_PASSES};',
+        'die "wrong poll interval" unless $next - $now == 15; $::clock = $next; '
+        'exit 75 if ++$::test_pass >= $ENV{STUB_MAX_PASSES};',
         1,
     )
 
@@ -220,7 +222,7 @@ if [ "$n" -eq 2 ]; then
 fi
 {HEALTHY_PS}
 '''
-            rc, err, out = run_reporter(root, ps_script, max_passes=3)
+            rc, err, out = run_reporter(root, ps_script, max_passes=5)
             self.assertEqual(rc, 0, err)
             self.assertEqual(out.count('PIANO-CRASH process=PendingApp'), 1)
 
@@ -257,7 +259,7 @@ fi
             new_ws = root / 'lib-diag/WindowServer-new.ips'
             write_with_mtime(old_ws, make_crash_ips('WindowServer', signal='SIGABRT'), BOOT_TIME - 3600)
             write_with_mtime(new_ws, make_crash_ips('WindowServer', signal='SIGBUS'), BOOT_TIME + 10)
-            rc, err, out = run_reporter(root, HEALTHY_PS, max_passes=1)
+            rc, err, out = run_reporter(root, HEALTHY_PS, max_passes=5)
             self.assertEqual(rc, 0, err)
             self.assertNotIn('signal=SIGABRT', out)
             self.assertIn('PIANO-CRASH process=WindowServer', out)
@@ -329,7 +331,7 @@ cat <<EOF
 EOF
 '''
             rc, err, out = run_reporter(root, ps_script, max_passes=7)
-            self.assertEqual(rc, 0, err)
+            self.assertEqual(rc, 75, err)
             self.assertNotIn('PIANO-STATE settled', out)
             self.assertEqual(out.count('PIANO-WS-EXIT'), 3)
 
@@ -383,7 +385,7 @@ fi
             rc, err, out = run_reporter(
                 root, HEALTHY_PS.replace('/Finder', '/Missing'), max_passes=4,
             )
-            self.assertEqual(rc, 0, err)
+            self.assertEqual(rc, 75, err)
             self.assertIn('PIANO-CRASH process=LegacyApp', out)
             self.assertNotIn('PIANO-STATE settled', out)
             self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 4)
@@ -414,6 +416,52 @@ fi
             self.assertEqual(out.count('PIANO-STATE uptime_s='), 4)
             self.assertEqual(out.count('PIANO-CRASH process=AfterNtpStep'), 1)
             self.assertIn('PIANO-STATE settled', out)
+
+    def test_first_boot_time_unavailable_cannot_consume_a_retired_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_with_mtime(root / 'db/Retired/Finder.ips', make_crash_ips('Finder', signal='OLD'), BOOT_TIME - 1)
+            write_with_mtime(root / 'db/Finder.ips', make_crash_ips('Finder', signal='NEW'), BOOT_TIME)
+            # The first sample has no usable boot boundary.
+            ps = f'''
+if [ -e "$STUB_ROOT/attempted" ]; then
+    echo {BOOT_TIME} > "$STUB_ROOT/boot_time"
+else
+    touch "$STUB_ROOT/attempted"
+fi
+''' + HEALTHY_PS
+            rc, err, out = run_reporter(root, ps, boot_time='unavailable')
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn('signal=OLD', out)
+            self.assertEqual(out.count('signal=NEW'), 1)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 4)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+
+    def test_reserve_space_for_late_windowserver_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fill the normal 6144 - 1792 byte allowance on the first pass.
+            for i in range(40):
+                name = f'Worker{i}'
+                write_with_mtime(root / f'db/{name}.ips', make_crash_ips(name), BOOT_TIME + i)
+            late = root / 'db/WindowServer-2.ips'
+            ps = f'''
+if [ -e "$STUB_ROOT/attempted" ]; then
+    cat <<'CRASH' > "{late}"
+{make_crash_ips('WindowServer')}CRASH
+else
+    touch "$STUB_ROOT/attempted"
+fi
+{HEALTHY_PS}
+'''
+            rc, err, out = run_reporter(root, ps)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count('PIANO-CRASH process=WindowServer'), 1)
+            self.assertIn('00 WindowServer+0x10 main+4', out)
+            crash = ''.join(line for line in out.splitlines(True) if line.startswith(('PIANO-CRASH', '  ')))
+            self.assertLessEqual(len(crash), 6144)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 4)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
 
     def test_orderly_shutdown_is_not_a_crash_or_a_guard_vote(self):
         with tempfile.TemporaryDirectory() as tmp:

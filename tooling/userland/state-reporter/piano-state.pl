@@ -133,6 +133,9 @@ sub new_reports {
     # XNU moves kern.boottime with wall-clock corrections. Poll on monotonic time.
     my $bt = read_boot_time();
     $boot_time = $bt if $bt;
+    # An unavailable first sample must not let a retired file consume the
+    # only notification for that process. Leave the scan pending.
+    return undef unless $boot_time;
     my @roots = grep { -d $_ } ('/Library/Logs/DiagnosticReports', '/private/var/db',
         '/private/var/mobile/Library/Logs/CrashReporter', glob('/Users/*/Library/Logs/DiagnosticReports'));
     my (@paths, %modified, %stamp);
@@ -146,7 +149,7 @@ sub new_reports {
             return unless $p =~ /\.ips\z/i && !$read_file{$p} && !-l $p;
             my @st = stat($p);
             return unless @st && -f _;
-            if ($boot_time && $st[9] < $boot_time) {
+            if ($st[9] < $boot_time) {
                 $read_file{$p} = 1;
                 return;
             }
@@ -271,7 +274,7 @@ while (1) {
     }
     my $reported_now = new_reports();
     if ($sampled && $running{WindowServer} && $running{Dock} && $running{Finder} && $running{SystemUIServer}
-        && !$window_exited && !$reported_now && !%incomplete) {
+        && !$window_exited && defined $reported_now && !$reported_now && !%incomplete) {
         ++$healthy_passes;
         if ($healthy_passes >= 2) {
             # Sampling the desktop never clears the guard's attempt counter.

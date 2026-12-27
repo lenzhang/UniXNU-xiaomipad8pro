@@ -42,8 +42,12 @@ int main(int argc, char **argv)
     assert(!waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT));
     reap(directory, "boot", &task, &child, false);
     assert(!child.pid && next_start(&child) == UINT64_MAX);
-    if (!already_finished(directory, "boot", &task, &child))
-        return 1;
+    if (info.si_code != CLD_EXITED || info.si_status != 0) {
+        assert(!already_finished(directory, "boot", &task, &child));
+        close(directory);
+        return info.si_code == CLD_EXITED ? info.si_status : 1;
+    }
+    assert(already_finished(directory, "boot", &task, &child));
     assert(!already_finished(directory, "next-boot", &task, &child));
     close(directory);
     return 0;
