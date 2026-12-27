@@ -38,7 +38,7 @@ class ControlSocket(unittest.TestCase):
             net.CTRL = Path(tmp)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             server.bind(str(net.CTRL / 'wlan0'))
-            replies = {'STATUS': 'wpa_state=COMPLETED\nssid=home\nip_address=10.0.0.2\n'}
+            replies = {'STATUS': 'wpa_state=COMPLETED\nssid=home\nip_address=192.0.2.2\n'}
 
             def answer():
                 for _ in replies:
@@ -47,7 +47,7 @@ class ControlSocket(unittest.TestCase):
             thread = threading.Thread(target=answer, daemon=True)
             thread.start()
             wpa = net.Supplicant('wlan0')
-            self.assertEqual(wpa.status(), {'wpa_state': 'COMPLETED', 'ssid': 'home', 'ip_address': '10.0.0.2'})
+            self.assertEqual(wpa.status(), {'wpa_state': 'COMPLETED', 'ssid': 'home', 'ip_address': '192.0.2.2'})
             thread.join(5)
             server.close()
 
@@ -55,7 +55,7 @@ class ControlSocket(unittest.TestCase):
 class Names(unittest.TestCase):
     def test_a_lease_without_dns_needs_a_proxy_given_by_address(self):
         net = load()
-        cases = [('', None, 'dns'), ('', 'http://proxy.lan:7890', 'dns'), ('', 'http://192.0.2.2:7890', None),
+        cases = [('', None, 'dns'), ('', 'http://proxy.example:7890', 'dns'), ('', 'http://192.0.2.2:7890', None),
                  ('', 'http://[fd00::2]:7890', None), ('nameserver 192.0.2.1\n', None, None)]
         with tempfile.TemporaryDirectory() as tmp:
             net.RESOLV = Path(tmp) / 'resolv.conf'
@@ -117,13 +117,26 @@ class Address(unittest.TestCase):
 
     def test_stock_androids_file_is_read_and_the_partition_only_read(self):
         address, calls = self.address('wlan0=02AABBCCDDEE\nwlan1=02AABBCCDDEF\n')
-        self.assertEqual(address, '02:aa:bb:cc:dd:ee')
+        self.assertEqual(address, bytes.fromhex('02AABBCCDDEE').hex(':'))
         self.assertEqual(calls, [['mount', '-t', 'ext4', '-o', 'ro,noload', '/dev/disk/by-partlabel/persist'], ['umount']])
 
     def test_without_one_the_driver_keeps_its_own(self):
         self.assertIsNone(self.address('wlan0=02AABB\n')[0])
         self.assertIsNone(self.address(None)[0])
         self.assertEqual(self.address('', mounts=False), (None, [['mount', '-t', 'ext4', '-o', 'ro,noload', '/dev/disk/by-partlabel/persist']]))
+
+    def test_the_radio_gets_it_before_it_comes_up(self):
+        for address, first in ((bytes(range(2, 8)).hex(':'), 'address'), (None, 'up')):
+            net, calls = load(), []
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(net, 'CTRL', Path(folder) / 'ctrl'), \
+                    mock.patch.object(net, 'CONF', Path(folder) / 'run/conf'), mock.patch.object(net.time, 'sleep'), \
+                    mock.patch.object(net.socket, 'socket'), mock.patch.object(net.socket, 'AF_UNIX', 1, create=True), \
+                    mock.patch.object(net, 'unit_address', lambda: address), \
+                    mock.patch.object(net.subprocess, 'run', lambda command, **options: calls.append(command)):
+                net.Supplicant('wlan0')
+            self.assertEqual([c[4] for c in calls if c[0] == 'ip'], ['address', 'up'] if address else ['up'])
+            self.assertEqual(([c[5] for c in calls if c[4] == 'address'], calls[0][4], calls[-1][0]),
+                             ([address] if address else [], first, 'wpa_supplicant'))
 
 
 class Supplicant:

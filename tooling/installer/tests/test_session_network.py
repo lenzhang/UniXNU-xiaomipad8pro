@@ -212,7 +212,7 @@ class ReleaseCheck(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         state = Path(folder.name) / 'state'
-        state.write_text('{"state":"COMPLETED","ip":"10.0.0.2"}' if online else '{"state":"DISCONNECTED"}')
+        state.write_text('{"state":"COMPLETED","ip":"192.0.2.2"}' if online else '{"state":"DISCONNECTED"}')
         net = Path(folder.name) / 'piano-net'
         net.write_text(f'#!/bin/sh\n[ "$1" != status ] || cat {shlex.quote(str(state))}\n')
         net.chmod(0o755)

@@ -90,7 +90,7 @@ class Asset(http.server.BaseHTTPRequestHandler):
             end = min(end, last + 1)
         server.asked.append(at)
         time.sleep(server.silent)
-        if len(server.asked) > server.answers:
+        if len(server.asked) > server.answers or len(server.asked) <= server.busy:
             self.send_error(503)
             return
         if server.refuse or at >= len(server.content):
@@ -115,6 +115,7 @@ class ReleaseAssets(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Asset)
         self.server.content, self.server.each, self.server.ranges, self.server.sized = os.urandom(1 << 20), 1 << 30, True, True
         self.server.refuse, self.server.asked, self.server.silent, self.server.answers = None, [], 0, 1 << 30
+        self.server.busy = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -152,6 +153,10 @@ class ReleaseAssets(unittest.TestCase):
     def test_a_connection_that_always_closes_soon_still_gets_there(self):
         self.server.each = (1 << 20) // (3 * apple_aea.RETRIES)
         self.assertEqual(self.get().read_bytes(), self.server.content)
+
+    def test_a_server_that_cannot_answer_yet_is_asked_again(self):
+        self.server.busy = 2
+        self.fetched([0, 0, 0])
 
     def test_a_later_attempt_takes_up_what_an_earlier_one_left(self):
         (self.dir / 'asset.part').write_bytes(self.server.content[:4096])
@@ -250,6 +255,11 @@ class ReleaseAssets(unittest.TestCase):
         step = screen.message()['steps'][-1]
         self.assertEqual((step['done_bytes'], step['total_bytes'], (self.dir / 'asset').stat().st_size), (size, size, size))
         self.assertEqual((percents, percents[-1]), (sorted(percents), 100))
+        # The archives' size is an estimate until they are here: more than that does not run past the end.
+        self.signs = []
+        (self.dir / 'asset').unlink()
+        transfer.get(self.url, self.dir / 'asset', transfer.Progress(lambda *a: self.signs.append(a), 'download', size // 2))
+        self.assertEqual(max(done for _, done, _ in self.signs), size // 2)
 
     def test_a_file_that_is_already_there_under_another_path_is_left_alone(self):
         real, link = self.dir / 'real', self.dir / 'link'
@@ -393,6 +403,12 @@ class MemberDownload(unittest.TestCase):
         self.requested = []
         self.assertEqual(self.download().read_bytes(), self.content)
         self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
+
+    def test_a_whole_member_that_is_not_the_pinned_one_is_not_kept(self):
+        self.member['sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'm.bin: SHA-256 .*, pinned 0000'):
+            self.download()
+        self.assertEqual(list(self.directory.iterdir()), [])
 
     # Piano: a member's place comes from the server.
 
