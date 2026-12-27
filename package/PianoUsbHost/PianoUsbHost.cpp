@@ -1,47 +1,23 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// PianoUsbHost: USB host mode and the Type-C port of piano (SM8750: the DWC3 at usb@a600000 as an xHCI, the QMP USB3/DP combo PHY,
-// the DIO4485 SBU/orientation switch, the PMIH010x Type-C block, the DSP's UCSI and port notifications) for macOS 27, native at EL1.
-// Design, the macOS-side verdict, the ladder and the test plan: docs/drivers/usb-host.md. Facts and their sources: UsbHostHw.h.
-// This is level 1 only, separate from PianoDwc3 (the device-mode debug console, which keeps the controller):
-//   piano-usbhost=1  a read-only survey, logged as "PianoUsbHost: ..." lines: the Type-C state (PMIC Type-C block and the eUSB2
-//                    repeater over the SPMI observer channel, the orientation line gpio61, the DIO4485's bus pins), the USB power
-//                    domains and clocks, the DWC3 role (GCTL.PRTCAPDIR), PHY and glue words, the xHCI capability words (only with
-//                    the core powered and clocked), the xHCI operational/port words and extended capabilities (only in host/OTG
-//                    mode), the QMP PHY's Type-C mux and PCS words (only with its power domain and clocks on), and the role the
-//                    policy of docs/drivers/usb-host.md section 6 would choose
-//   piano-usbhost=2  the same, then a watch: the Type-C state, gpio61, the core's role and the PHY's mux re-read every
-//                    piano-usbhost-period ms for piano-usbhost-watch s; a line for every change (plug, unplug, orientation)
-// Levels 1 and 2 write nothing: every MMIO access is a load (UsbHostSurvey.h has no store); the only store is the SPMI observer
-// channel's read command (package/PianoPower/SpmiObserver.h), as PianoPower's level 1. Not read: the DIO4485 (an I2C transaction
-// needs the pins and the QUP engine set up), the DSP (UCSI and port notifications need PianoPower's level 2), the M31 PHY
-// (PianoDwc3's probe reads it). Without piano-usbhost the driver declines in probe() and maps nothing.
-//   piano-usbhost=6  the host role with Apple's AppleUSBXHCI
-//                    on our PianoUsbHostNub (QcomDwc3's nub: usb-host0, the core's first 32 KiB, bus-number 0, interrupt source 0
-//                    over SPI 133) through the codeless personality of tooling/k27/kext/PianoUsbHostStack.json, with the
-//                    stream 0x40 identity-mapped write-back (SmmuIdentity.h) for coherency; the host stack's resource gate
-//                    PianoUsbHostStack published first (the stack is linked only with PIANO_USBHOST_STACK=1, and its
-//                    IOResources personalities wait for that gate). With piano-usbhost-a2=1 the client is **our own**
-//                    PianoXhciHost instead (path A2: package/PianoXhciHost, four overrides of the collection's AppleUSBXHCI -
-//                    always-on power, the isochronous hand-over, and the 64-bit register read/write pair a DWC3 needs; linked with PIANO_USBHOST_A2=1,
-//                    whose collection has no A1 personality, so only one client can ever match the nub).
-// Standalone level 6 requires the controller to be free from PianoDwc3.
-// piano-usbhost-back=S bounds the standalone host session. The host stack
-// attaches through piano-usbhost-attach and selects its controller with piano-usbhost-a2.
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent AND GPL-2.0-only
+// PianoUsbHost: the one owner of piano's USB-C port, and the port's USB host mode (SM8750: the DWC3 at usb@a600000 as an xHCI), native
+// at EL1. One thread follows the DSP's port notifications and connector status, sets the DIO4485 (what the SBU pair carries), runs the
+// external display's pass (PianoUsbcPort.h), and borrows the controller from PianoDwc3 while the partner is a peripheral, a hub or a
+// dock: switched to host mode, our subclass of Apple's AppleUSBXHCI (PianoXhciHost) runs it on PianoUsbHostNub: usb-host0, the core's
+// first 32 KiB, interrupt source 0 over SPI 133, with the SMMU stream 0x40 on PianoDwc3's identity map. USB 3 and the display share the
+// QMP combo PHY through gpl-2.0-only/ComboPhy.h. docs/drivers/usb-host.md has the design and the tests.
 //
-// The real path (level 4 with piano-usbhost-handoff=6, no piano-usbhost-test-loan; U1, the first real-device session): a fresh UCSI snapshot that says a
-// UFP partner (a device, a hub, a dock's data side) lends the controller to Apple's xHCI for at most piano-usbhost-back s; the unplug,
-// a role change, a stale snapshot or the deadline gives it back to PianoDwc3. By default only while we source VBUS (an OTG adapter, a
-// bus-powered device); piano-usbhost-sinkhost=1 also while the partner powers the bus (a PD pass-through hub after its data-role
-// swap). Nothing here sources VBUS: the DSP's firmware does that by itself on a sink's Rd (usb-host.md section 6.4).
+// Origin: https://github.com/yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+// drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp, BSD-2-Clause-Patent: the port's thread, the session, the hand-off, the nub,
+// the two long waits and the sleep acknowledgement, in the revisions package/PianoUsbHost/UPSTREAM lists. Piano's own (GPL-2.0-or-later):
+// the DIO4485 on its I2C bus, the eUSB2 repeater's board tuning, the port power holds, the combo PHY's supplies read and not voted,
+// the completion line borrowed as a UsbCompletionLine, and the connector status through PianoUsbcContract.h.
 #include "../include/PianoHaltTrace.h"
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
-#include <PianoPowerContract.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -52,125 +28,35 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <sys/sysctl.h>
-#include "ControllerLoan.h"
+#include "gpl-2.0-only/ComboPhy.h"
+#include "Dio4485.h"
 #include "Eusb2Repeater.h"
-#include "UsbDomain.h"
-#include "UsbHostLog.h"
-#include "UsbHostSurvey.h"
-#include "XhciHost.h"
-#include "QmpPhy.h"           // the default QMP USB3 bring-up (piano-usbhost-qmp-init=1)
-#include "SmmuIdentity.h"
-#include "NubIrqGate.h"
-#include "PortPowerHold.h"    // why Apple's ports suspend under their devices here, and the hold against it
-#include "AppleDmaReadback.h"
-#include "SmmuStream.h"
-#include "ChargerPmic.h"
+#include "HostTrace.h"
+#include "NubInterrupt.h"
+#include "PortNotification.h"
+#include "PortPowerHold.h"        // why Apple's ports suspend under their devices here, and the hold against it
+#include "PortRole.h"
+#include "SpmiObserver.h"
 #include "../common/UsbCompletionIrq.h"
-#include "PortRole.h"         // the witnesses and the role switch
-#include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
-#include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
-#include <PianoUsbcArbiter.h>    // PianoPower's connector plan and the live switches machdep.piano_usbc.* (stage C0)
-#include <PianoUsbComboLease.h>  // the board port's lease word: USB2HOST locks PIPE=UTMI beside DP
-#include <PianoAdspContract.h>   // PianoPower's USB-C port events (the port notifications, read only)
-
-SYSCTL_DECL(_kern);
+#include "UsbDomain.h"
+#include "UsbHandoff.h"           // PianoDwc3's side of the hand-off
+#include "XhciHost.h"
+#include <PianoPowerContract.h>
+#include <PianoUsbcContract.h>   // PianoPower's connector status
+#include <PianoUsbcPort.h>
+#include <PianoAdspContract.h>   // and the DSP's port notifications
 
 using namespace pianousbhost;
 using pianopower::Window;
 
-extern "C" {
-// Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
-volatile int32_t piano_usbhost_stage = 0;
-}
+extern "C" volatile uint32_t sm8750_gcc_vote_owner;   // PianoA830's: who changes the GCC vote words now
+
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h).
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
 
 namespace {
 
-struct Args {
-  uint32_t level, delay, xhci, qmp, spmi, watch, period;
-  uint32_t back, csr, utmi, smmu, attach, a2;                       // level 6 (a2: our own subclass, path A2)
-  uint32_t handoff, debounce;                                    // levels 3 and 4
-  uint32_t sinkHost;                                                  // the real path: host also while we sink (a PD hub)
-  bool strictGate, repeater, testLoan, sourcePermit, nopan;
-  bool qmpInit;                                                       // QMP USB3 (SuperSpeed) bring-up, default enabled
-};
-Args gArgs;
-
-// The live switches (machdep.piano_usbc.*, PianoPower's policy store), read at the top of every port-manager pass. Unset = the boot
-// arguments above (today's behaviour). The port manager is the only reader and the only thread that starts or ends a loan.
-struct LiveSwitches {
-  unsigned host = 0;        // 0 off, 1 bounded loan, 2 attach-scoped
-  uint32_t back = 0;        // the bounded loan's budget, s
-  bool strict = false, sinkHost = false, repeater = false, source = false, nopan = false, expired = false;
-  uint32_t serial = 0;
-};
-LiveSwitches gSw;
-bool gStrict;               // gSw.strict, for the loan entry/exit helpers
-uint64_t gHostDeadline;
-bool gSleepRequested, gSleepUnsafe, gSleepWork;
-uintptr_t gSleepRef;
-IONotifier *gSleepInterest;
-bool hostSleeping() { return __atomic_load_n(&gSleepRequested, __ATOMIC_ACQUIRE); }
-
-uint32_t bootArg(const char *name, uint32_t fallback)
-{
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
-}
-
-void readArgs()
-{
-  gArgs.level = bootArg("piano-usbhost", pianoboot::kDefaultUsbHostLevel);
-  gArgs.delay = bootArg("piano-usbhost-delay", 0);
-  if (gArgs.delay > 600) gArgs.delay = 600;
-  gArgs.xhci = bootArg("piano-usbhost-xhci", 1);
-  if (gArgs.xhci > 2) gArgs.xhci = 2;
-  gArgs.qmp = bootArg("piano-usbhost-qmp", 1);
-  // piano-usbhost-qmp-init=1: bring the QMP USB3 PHY up natively for a host session (5 Gbit/s SuperSpeed): GDSC/clocks/BCRs, the
-  // DP_COM sequence with the orientation port-select, the sm8750 word lists, the PCS start and its PHYSTATUS poll, then the real
-  // PIPE (pipe mux 0x39070 -> the PHY, the UTMI selects off, EXTRA_INP 0x1e4 SS_DISABLE clear). Default 0: the UTMI-as-PIPE loan
-  // byte-identical to before (QmpPhy.h). A PHY that fails its ready poll unwinds to the plain UTMI loan.
-  gArgs.qmpInit = bootArg("piano-usbhost-qmp-init", 1) != 0;
-  gArgs.spmi = bootArg("piano-usbhost-spmi", bootArg("piano-power", pianoboot::kDefaultPowerLevel) ? 0 : 1);
-  gArgs.watch = bootArg("piano-usbhost-watch", 300);
-  if (gArgs.watch > 3600) gArgs.watch = 3600;
-  gArgs.period = bootArg("piano-usbhost-period", 1000);
-  if (gArgs.period < 100) gArgs.period = 100;
-  if (gArgs.period > 60000) gArgs.period = 60000;
-  gArgs.csr = bootArg("piano-usbhost-csr", 2);
-  if (gArgs.csr > 2) gArgs.csr = 2;
-  gArgs.utmi = bootArg("piano-usbhost-utmi", 1) != 0;
-  gArgs.smmu = bootArg("piano-usbhost-smmu", gArgs.level == 6 ? 2 : 1);
-  if (gArgs.smmu > 2) gArgs.smmu = 2;
-  gArgs.attach = bootArg("piano-usbhost-attach", 1);   // 0 nub only, 1 the personality, 2 an allocation by name, 3 one then the other
-  if (gArgs.attach > 3) gArgs.attach = 1;
-  // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: four overrides of the collection's
-  // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
-  gArgs.a2 = bootArg("piano-usbhost-a2", 1) != 0;
-  gArgs.handoff = bootArg("piano-usbhost-handoff", 6);   // levels 3/4: 0 the decision only, 6 with Apple's xHCI
-  gArgs.back = bootArg("piano-usbhost-back", gArgs.handoff == 6 ? 3600 : 0);
-  if (gArgs.back > 3600) gArgs.back = 3600;
-  if (gArgs.handoff != 6) gArgs.handoff = 0;
-  gArgs.debounce = bootArg("piano-usbhost-debounce", 1000);
-  if (gArgs.debounce > 10000) gArgs.debounce = 10000;
-  // the real path's host gate (PortRole.h hostGate): 0 (default) host only while we source VBUS; 1 also while the partner powers
-  // the bus (a hub or dock with PD pass-through after its data-role swap: we sink, the partner is a UFP)
-  gArgs.sinkHost = bootArg("piano-usbhost-sinkhost", 1) != 0;
-  gArgs.strictGate = bootArg("piano-usbhost-strict-gate", 1) == 1;
-  // The strict gate's no-PAN branch (USBHOST-GATE.md §5): for a UTMI host a PAN contributes only SS-lane mux policy and a second
-  // orientation opinion — neither is a hazard for a no-altmode connector whose PAN this firmware never sends; the default admits.
-  gArgs.nopan = bootArg("piano-usbhost-nopan", 1) != 0;
-  gArgs.repeater = bootArg("piano-usbhost-repeater", 1) == 1;
-  gArgs.testLoan = bootArg("piano-usbhost-test-loan", 0) != 0;
-  if (gArgs.handoff && (gArgs.level == 3 || gArgs.level == 4)) {
-    gArgs.smmu = bootArg("piano-usbhost-smmu", 2);
-    if (gArgs.smmu > 2) gArgs.smmu = 2;
-  }
-}
-// Unknown levels run the read-only watch.
-uint32_t runLevel(uint32_t level) { return (level >= 1 && level <= 4) || level == 6 ? level : 2; }
-
+// One log line. IOLog keeps 255 bytes with the prefix, the continuation marker and the newline: a longer one goes out in pieces.
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
@@ -179,9 +65,8 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  // IOLog's limit includes the prefix, continuation marker and newline.
-  constexpr char continued[] = "> ";
-  constexpr size_t limit = kUsbHostLogLimit - sizeof kUsbHostLogPrefix - (sizeof continued - 1);
+  constexpr char prefix[] = "PianoUsbHost: ", continued[] = "> ";
+  constexpr size_t limit = 255 - sizeof prefix - (sizeof continued - 1);
   const char *marker = "";
   for (char *part = line; ; marker = continued) {
     size_t count = strlen(part);
@@ -192,17 +77,11 @@ void note(const char *fmt, ...)
     }
     const char tail = part[count];
     part[count] = '\0';
-    IOLog("%s%s%s\n", kUsbHostLogPrefix, marker, part);
+    IOLog("%s%s%s\n", prefix, marker, part);
     part[count] = tail;
     part += count + (tail == ' ');
     if (!*part) break;
   }
-}
-
-void stage(int32_t value, const char *what)
-{
-  piano_usbhost_stage = value;
-  note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
 uint64_t nowMs()
@@ -212,8 +91,7 @@ uint64_t nowMs()
   return ns / 1000000;
 }
 
-// Explicit ldr/str, as the other piano kexts (a store's value always in a register, never the zero register: Qualcomm's trapped
-// MMIO). At levels 1 and 2 the only str is the SPMI observer command (ioWr below); level 6 stores through store().
+// Explicit ldr/str (a store's value always in a register, never the zero register: Qualcomm's trapped MMIO).
 inline uint32_t rd32(uintptr_t a)
 {
   uint32_t v;
@@ -224,8 +102,6 @@ inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
-// The survey decides which addresses it loads (UsbHostSurvey.h, host-tested); a page is mapped the first time one of its words is
-// loaded (PianoAudio's scheme).
 struct Page {
   uint64_t pa;
   IOMemoryMap *map;
@@ -233,8 +109,7 @@ struct Page {
 };
 constexpr unsigned kMaxPages = 32;
 Page gPages[kMaxPages];
-unsigned gPageCount, gMapFailures;
-uint64_t gLoads, gStores;
+unsigned gPageCount;
 
 uintptr_t pageVa(uint64_t pa)
 {
@@ -253,33 +128,18 @@ uintptr_t pageVa(uint64_t pa)
 uint32_t load(uint64_t pa)
 {
   const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return 0xffffffffu;
-  }
-  ++gLoads;
-  return rd32(va + uintptr_t(pa & 0xfff));
+  return va ? rd32(va + uintptr_t(pa & 0xfff)) : 0xffffffffu;
 }
-// Host sessions only (XhciHost.h decides what and when), each store followed by a dsb.
+// Each store followed by a dsb.
 void store(uint64_t pa, uint32_t v)
 {
   const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return;
-  }
-  ++gStores;
+  if (!va) return;
   wr32(va + uintptr_t(pa & 0xfff), v);
   dsb();
 }
 
-void unmapAll()
-{
-  for (unsigned i = 0; i < gPageCount; ++i) gPages[i].map->release();
-  gPageCount = 0;
-}
-
-// ------------------------------------------------------------------------------------------------------------ SPMI
+// ------------------------------------------------------------------------------------- SPMI (the repeater, and the PHY's supplies)
 struct Region {
   IOMemoryMap *map;
   uintptr_t va;
@@ -312,14 +172,6 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
 void ioDelay(void *, unsigned us) { IODelay(us); }
 const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
-struct Spmi {
-  bool up = false;
-  pianopower::Arbiter arbiter;
-  pianopower::ChargerLayout charger;
-  int repeaterApid = -1;
-};
-Spmi gSpmi;
-
 bool spmiByte(int apid, uint8_t reg, uint8_t &value)
 {
   return pianopower::spmiRead(gIo, apid, reg, &value, 1) == pianopower::ReadResult::ok;
@@ -336,29 +188,7 @@ bool spmiMapWindows()
   return true;
 }
 
-bool spmiUp()
-{
-  using namespace pianopower;
-  if (!spmiMapWindows()) return false;
-  gSpmi.arbiter = spmiArbiter(gIo);
-  if (!gSpmi.arbiter.v7) {
-    note("spmi: arbiter version %#x, %u APIDs: not the v7 layout, not read", gSpmi.arbiter.version, gSpmi.arbiter.count);
-    return false;
-  }
-  gSpmi.charger = discoverCharger(gIo, gSpmi.arbiter);
-  if (!gSpmi.charger.found) {
-    note("spmi: charger PMIC: %s", gSpmi.charger.why);
-    return false;
-  }
-  gSpmi.repeaterApid = spmiFindApid(gIo, gSpmi.arbiter, uint16_t(pianohw::kRepeaterPpid)).apid;
-  note("spmi: arbiter %#x, %u APIDs; PMIH010x model %#x, charger %#x (subtype %#x), Type-C block %#x (APID %d, owner EE %u); "
-       "eUSB2 repeater APID %d",
-       gSpmi.arbiter.version, gSpmi.arbiter.count, gSpmi.charger.model, gSpmi.charger.charger.address, gSpmi.charger.subtype,
-       gSpmi.charger.typec.address, gSpmi.charger.typec.apid, gSpmi.charger.typec.owner, gSpmi.repeaterApid);
-  return true;
-}
-
-// Only used by an opted-in live loan after PianoDwc3 releases the controller.
+// The eUSB2 repeater between the high-speed PHY and the connector (Eusb2Repeater.h), written only during a loan.
 struct RepeaterSpmi {
   Region channel = {};
   int apid = -1;
@@ -384,207 +214,29 @@ struct RepeaterSpmi {
   void close()
   {
     unmapRegion(channel);
-    unmapRegion(gCore);
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
     apid = -1;
   }
 };
 
-Typec readTypec()
+// The combo PHY's supplies, Linux's vdda-pll and vdda-phy: shared with the M31 and DSI PHYs, whose drivers vote them. Read, not voted: an
+// LDO (type 4) that is on, at 0.88 V and at 1.2 V, on either PMIC the board may have them on.
+bool phySupplies()
 {
-  Typec t;
-  if (!gSpmi.up) return t;
-  const int a = gSpmi.charger.typec.apid;
-  uint8_t six[6] = {};
-  if (pianopower::spmiRead(gIo, a, kTcSnkStatus, six, 6) != pianopower::ReadResult::ok) return t;
-  t.snk = six[0];
-  t.src = six[2];
-  t.smState = six[3];
-  t.smStatus = six[4];
-  t.misc = six[5];
-  t.ok = spmiByte(a, kTcLegacy, t.legacy) && spmiByte(a, kTcUusb, t.uusb) && spmiByte(a, kTcRtStatus, t.rt) &&
-         spmiByte(a, kTcModeCfg, t.mode) && spmiByte(a, kTcVconn, t.vconn) && spmiByte(a, kTcCcout, t.ccout);
-  return t;
+  using namespace pianopower;
+  if (!spmiMapWindows()) return false;
+  const Arbiter arbiter = spmiArbiter(gIo);
+  const auto ready = [&arbiter](uint16_t ppid, unsigned low, unsigned high) {
+    const auto apid = spmiFindApid(gIo, arbiter, ppid).apid;
+    uint8_t type = 0, status = 0, setpoint[7] = {};
+    if (!spmiByte(apid, 4, type) || type != 4 || !spmiByte(apid, 8, status) ||
+        spmiRead(gIo, apid, 0x40, setpoint, sizeof setpoint) != ReadResult::ok) return false;
+    const unsigned mv = setpoint[0] | unsigned(setpoint[1]) << 8;
+    return (status & setpoint[6] & 0x80) && mv >= low && mv <= high;
+  };
+  return arbiter.v7 && (ready(0x3c2, 880, 912) || ready(0x341, 880, 912)) && (ready(0x6c3, 1200, 1256) || ready(0x642, 1200, 1256));
 }
 
-// ------------------------------------------------------------------------------------------------------------- the report
-void reportPins(const Pins &p)
-{
-  const PinWords *words[3] = {&p.orientation, &p.sda, &p.scl};
-  const char *names[3] = {"orientation (pmic-glink orientation-gpios)", "DIO4485 SDA (i2c@a8c000)", "DIO4485 SCL (i2c@a8c000)"};
-  const unsigned gpios[3] = {kGpioOrientation, kGpioMuxSda, kGpioMuxScl};
-  for (unsigned i = 0; i < 3; ++i) {
-    const PinDecode d = decodePin(words[i]->cfg, words[i]->io);
-    note("pin gpio%u %s: cfg %08x io %08x: function %u pull %s %u mA output %s, in %u", gpios[i], names[i], words[i]->cfg,
-         words[i]->io, d.function, pullName(d.pull), d.driveMa, d.outputEnable ? "enabled" : "disabled", d.in);
-  }
-}
-
-void reportClocks(const Clocks &c)
-{
-  note("GCC usb30 gdsc %08x master %08x sleep %08x mock_utmi %08x cfg_noc_axi %08x aggre_axi %08x: core %s", c.usb30Gdsc, c.master,
-       c.sleep, c.mockUtmi, c.cfgNoc, c.aggre, c.coreOn ? "powered and clocked" : "NOT powered/clocked (its registers are not loaded)");
-  note("GCC usb3 phy gdsc %08x aux %08x com_aux %08x pipe %08x (mux %08x: %s); TCSR clkref usb2 %08x usb3 %08x: QMP PHY %s", c.phyGdsc,
-       c.aux, c.comAux, c.pipe, c.pipeMux, pipeMuxName(c.pipeMux), c.clkrefUsb2, c.clkrefUsb3,
-       c.phyOn ? "powered and clocked" : "NOT powered/clocked (not loaded)");
-}
-
-void reportCore(const Core &k)
-{
-  if (!k.read) {
-    note("DWC3: not read (the core is not powered/clocked)");
-    return;
-  }
-  note("DWC3 %s GSNPSID %08x GVERSION %08x: GCTL %08x PRTCAPDIR %u = %s%s, GSTS %08x (current mode %s)", ipName(k.gsnpsid), k.gsnpsid,
-       k.gversion, k.gctl, prtcap(k.gctl), prtcapName(prtcap(k.gctl)), (k.gctl & kGctlCoreSoftReset) ? ", core soft reset held" : "",
-       k.gsts, (k.gsts & kGstsCurmodMask) == 1 ? "host" : (k.gsts & kGstsCurmodMask) == 0 ? "device" : "other");
-  note("DWC3 GUSB2PHYCFG %08x (susphy %u enblslpm %u) GUSB3PIPECTL %08x (susphy %u ux_exit_px %u dis_rxdet_inp3 %u) GUCTL %08x "
-       "GSBUSCFG0 %08x; device DCTL %08x DSTS %08x",
-       k.gusb2phycfg, (k.gusb2phycfg & kGusb2PhySusphy) != 0, (k.gusb2phycfg & kGusb2PhyEnblslpm) != 0, k.gusb3pipectl,
-       (k.gusb3pipectl & kGusb3PipeSusphy) != 0, (k.gusb3pipectl & kGusb3PipeUxExitPx) != 0,
-       (k.gusb3pipectl & kGusb3PipeDisRxDetInP3) != 0, k.guctl, k.gsbuscfg0, k.dctl, k.dsts);
-  note("QSCRATCH general %08x (UTMI clock as PIPE clock: %s) hs_phy %08x ss_phy %08x extra_inp %08x (SS_DISABLE %u): VBUS/session "
-       "override %u of 3 bits (%s)",
-       k.qsGeneral, utmiAsPipe(k) ? "yes" : "no", k.qsHsPhy, k.qsSsPhy, k.qsExtraInp, unsigned(ssDisabled(k.qsExtraInp)),
-       vbusOverride(k), vbusOverride(k) == 3 ? "device role" : vbusOverride(k) == 0 ? "host role or untouched" : "mixed");
-}
-
-void reportXhci(const Xhci &x)
-{
-  if (!x.caps) {
-    note("xHCI: not read (%s)", x.why);
-    return;
-  }
-  note("xHCI caps %08x %08x %08x %08x %08x %08x %08x %08x: %s", x.cap[0], x.cap[1], x.cap[2], x.cap[3], x.cap[4], x.cap[5],
-       x.cap[6], x.cap[7], x.sane ? "an xHCI" : "NOT an xHCI's (nothing followed)");
-  if (!x.sane) return;
-  note("xHCI version %x.%02x, caplength %#x, %u slots, %u interrupters, %u ports, AC64 %u CSZ %u PPC %u, xECP %#x, doorbells %#x, "
-       "runtime %#x",
-       x.hciVersion >> 8, x.hciVersion & 0xff, x.capLength, x.maxSlots, x.maxIntrs, x.maxPorts, x.ac64, x.csz, x.ppc, x.xecp * 4,
-       x.dbOff, x.rtsOff);
-  if (!x.walked) {
-    note("xHCI: operational and port registers not read (%s)", x.why);
-    return;
-  }
-  note("xHCI USBCMD %08x USBSTS %08x (%s%s%s) PAGESIZE %08x CONFIG %08x", x.usbCmd, x.usbSts, (x.usbSts & kUsbStsHalted) ? "halted" : "running",
-       (x.usbSts & kUsbStsCnr) ? ", not ready" : "", (x.usbSts & kUsbStsHce) ? ", host controller error" : "", x.pageSize, x.config);
-  char ids[160];
-  size_t n = 0;
-  ids[0] = 0;
-  for (unsigned i = 0; i < x.xcapCount && n < sizeof ids; ++i)
-    n += size_t(snprintf(ids + n, sizeof ids - n, "%s%u %s", i ? ", " : "", x.xcapIds[i], xcapName(x.xcapIds[i])));
-  note("xHCI extended capabilities: %s%s%s", ids, *x.why ? "; " : "", x.why);
-  for (unsigned i = 0; i < x.protocolCount; ++i) {
-    const Protocol &p = x.protocols[i];
-    char ids[160];
-    size_t n = 0;
-    ids[0] = 0;
-    for (unsigned e = 0; e < p.speedIdCount && n < sizeof ids; ++e) {
-      const SpeedId &s = p.speedIds[e];
-      const uint32_t mbps = speedIdMbps(s);
-      if (mbps) n += size_t(snprintf(ids + n, sizeof ids - n, "%sPSID %u = %u Mb/s", e ? ", " : "", s.psid, mbps));
-      else n += size_t(snprintf(ids + n, sizeof ids - n, "%sPSID %u (PSIV %u)", e ? ", " : "", s.psid, s.psiv));
-    }
-    note("xHCI protocol USB %x.%02x (name %08x): ports %u..%u%s%s%s", p.major, p.minor, p.name, p.portOffset,
-         p.portCount ? p.portOffset + p.portCount - 1 : p.portOffset, p.speedIdCount ? ", speed IDs: " : "", ids,
-         !p.speedIdCount ? " (the five default IDs: 4 = SuperSpeed)" : "");
-  }
-  for (unsigned i = 0; i < x.portCount; ++i) {
-    const uint32_t v = x.portsc[i];
-    note("xHCI port %u PORTSC %08x: connected %u enabled %u power %u reset %u over-current %u, link state %u, speed %s", i + 1, v,
-         (v & kPortCcs) != 0, (v & kPortPed) != 0, (v & kPortPp) != 0, (v & kPortPr) != 0, (v & kPortOca) != 0, portLinkState(v),
-         speedName(portSpeed(v)));
-  }
-}
-
-void reportQmp(const Qmp &q, const Clocks &c)
-{
-  if (!q.read) {
-    note("QMP combo PHY: not read (%s)", gArgs.qmp ? (c.phyOn ? "?" : "its power domain or clocks are off") : "piano-usbhost-qmp=0");
-    return;
-  }
-  note("QMP DP_COM mode %08x (%s) sw_reset %08x power_down %08x swi %08x typec %08x (%s, %s) typec_pwrdn %08x reset_ovrd %08x",
-       q.phyMode, qmpModeName(q.phyMode), q.swReset, q.powerDown, q.swi, q.typec,
-       (q.typec & kTypecPortSelectMux) ? "software lane select" : "lane select from the PHY's own input",
-       orientationName(qmpOrientation(q.typec)), q.typecPwrdn, q.resetOvrd);
-  note("QMP USB3 PCS sw_reset %08x status1 %08x (%s) power_down %08x start %08x; DP PHY pd_ctl %08x mode %08x", q.pcsSwReset,
-       q.pcsStatus1, (q.pcsStatus1 & kPcsPhyStatus) ? "PHY not ready" : "PHY ready", q.pcsPowerDown, q.pcsStart, q.dpPdCtl, q.dpMode);
-}
-
-void reportTypec(const Typec &t, const TypecView &v)
-{
-  if (!t.ok) {
-    note("Type-C: not read (%s)", gArgs.spmi ? "the SPMI read failed" : "piano-usbhost-spmi=0");
-    return;
-  }
-  note("Type-C snk %02x src %02x sm_state %02x sm_status %02x misc %02x legacy %02x u_usb %02x rt %02x mode %02x (%s) vconn %02x ccout %02x",
-       t.snk, t.src, t.smState, t.smStatus, t.misc, t.legacy, t.uusb, t.rt, t.mode, portModeName(t.mode), t.vconn, t.ccout);
-  if (!v.attached) {
-    note("Type-C: nothing attached%s%s", v.vbus ? " (VBUS detected)" : "", v.water ? ", water detected" : "");
-    return;
-  }
-  note("Type-C: attached on CC%u, %s: %s%s; VBUS %s%s%s", v.cc, v.sourceMode ? "we are the source" : "we are the sink",
-       partnerName(v.partner), v.rpMa ? (v.rpMa == 3000 ? ", Rp 3.0 A" : v.rpMa == 1500 ? ", Rp 1.5 A" : ", Rp default USB") : "",
-       v.vbus ? "detected" : "absent", (t.smStatus & kSmVsafe5v) ? " (vSafe5V)" : "", v.vbusError ? ", VBUS error" : "");
-}
-
-void reportRepeater()
-{
-  if (!gSpmi.up || gSpmi.repeaterApid < 0) {
-    note("eUSB2 repeater: not read");
-    return;
-  }
-  uint8_t st = 0, en = 0, fe = 0, fv = 0, tune[4] = {};
-  const int a = gSpmi.repeaterApid;
-  bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
-  for (unsigned i = 0; i < 4 && ok; ++i) ok = spmiByte(a, kRepTune[i], tune[i]);
-  if (!ok) {
-    note("eUSB2 repeater: a read failed");
-    return;
-  }
-  note("eUSB2 repeater status %02x enable %02x force_en_5 %02x force_val_5 %02x (%s), tune [51] %02x [54] %02x [56] %02x [57] %02x",
-       st, en, fe, fv, ((fe & kRepForce19p2) && (fv & kRepForce19p2)) ? "host: 19.2 MHz forced" : "device setting", tune[0], tune[1],
-       tune[2], tune[3]);
-}
-
-// One compact line: the summary property and the watch's comparison.
-void summary(const TypecView &v, bool typecOk, const Pins &p, const Clocks &c, const Core &k, const Qmp &q, const RoleDecision &r,
-             char *line, size_t size)
-{
-  const Orientation o = orientation(v, p, q);
-  char tc[96];
-  if (!typecOk) snprintf(tc, sizeof tc, "typec unread");
-  else if (!v.attached) snprintf(tc, sizeof tc, "typec detached vbus %u", v.vbus);
-  else
-    snprintf(tc, sizeof tc, "typec cc%u %s %s vbus %u", v.cc, v.sourceMode ? "source" : "sink",
-             v.partner == Partner::source ? "rp" : v.partner == Partner::usbDevice ? "rd" : v.partner == Partner::audio ? "audio" : "other",
-             v.vbus);
-  snprintf(line, size, "%s | gpio61 %u | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc,
-           decodePin(p.orientation.cfg, p.orientation.io).in, c.coreOn ? "on " : "off", c.coreOn && k.read ? prtcapName(prtcap(k.gctl)) : "",
-           c.coreOn && k.read ? (vbusOverride(k) == 3 ? " override" : "") : "", c.phyOn ? "on " : "off",
-           q.read ? qmpModeName(q.phyMode) : "", o.known ? orientationName(o.pmic ? o.pmic : o.gpio ? o.gpio : o.qmp) : "-",
-           o.known && !o.agree ? " (witnesses DISAGREE)" : "", roleName(r.role));
-}
-
-// ------------------------------------------------------------------------------------------- host hardware
-void cleanToPoc(const void *start, size_t length)
-{
-  uint64_t ctr = 0;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15);
-  for (uintptr_t a = uintptr_t(start) & ~(line - 1); a < uintptr_t(start) + length; a += line) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
-  dsb();
-}
-
-template <class Read> bool usbGlueClocked(Read read)
-{
-  using namespace pianohw;
-  return gdscOn(read(kGccUsb30Gdsc)) && branchOn(read(kGccUsb30Master)) && branchOn(read(kGccUsb30Sleep)) &&
-         branchOn(read(kGccCfgNocUsb3Axi)) && branchOn(read(kGccAggreUsb3Axi));
-}
-
-// XhciHost.h's Hal: MMIO through the on-demand pages (load/store).
+// XhciHost.h's Hal, with ComboPhy.h's rails() and Dio4485.h's lock.
 struct KernelHal {
   uint32_t rd(uint64_t pa) { return load(pa); }
   void wr(uint64_t pa, uint32_t v) { store(pa, v); }
@@ -593,225 +245,67 @@ struct KernelHal {
   // The USB30 GDSC and the four branch clocks of the core and its glue, re-read now (the QSCRATCH store gate, K:7dffd78b342d).
   bool glueClocked()
   {
-    return usbGlueClocked([](uint32_t offset) { return load(pianohw::kGcc + offset); });
+    using namespace pianohw;
+    return gdscOn(load(kGcc + kGccUsb30Gdsc)) && branchOn(load(kGcc + kGccUsb30Master)) && branchOn(load(kGcc + kGccUsb30Sleep)) &&
+           branchOn(load(kGcc + kGccCfgNocUsb3Axi)) && branchOn(load(kGcc + kGccAggreUsb3Axi));
   }
+  bool rails() { return phySupplies(); }
+  // GCC's vote words: one writer at a time across the drivers.
+  bool gccLock()
+  {
+    for (unsigned i = 0; i < 500; ++i) {
+      uint32_t none = 0;
+      if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &none, 0x55534248u /* USBH */, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+      IODelay(10);
+    }
+    return false;
+  }
+  void gccUnlock() { __atomic_store_n(&sm8750_gcc_vote_owner, 0u, __ATOMIC_RELEASE); }
 };
 KernelHal gHal;
+ComboPhy<KernelHal> gPhy(gHal);
+dio4485::Switch<KernelHal> gSbu(gHal);
 
-// The SMMU stream 0x40: 1 a bypass bank (PianoDwc3's SmmuStream.h: fine for our non-cacheable rings), 2 an identity-mapped stage 1
-// bank, write-back (SmmuIdentity.h: coherent, for Apple's xHCI). In start(), on the matching thread, as PianoDwc3 does (the
-// stream-match registers are not touched later from another thread).
-Region gSmmu;
-IOBufferMemoryDescriptor *gSmmuTable;
-uint32_t smmuRd(uint32_t off) { return rd32(gSmmu.va + off); }
-void smmuWr(uint32_t off, uint32_t v)
+bool hostSwitchLogged(SwitchResult &sw, bool usb3)
 {
-  wr32(gSmmu.va + off, v);
-  dsb();
-}
-bool smmuSetup(uint32_t mode)
-{
-  using namespace pianohw;
-  if (!mapRegion(gSmmu, kSmmu, kSmmuBytes)) {
-    note("smmu: the apps SMMU does not map: stream %#x left alone", kUsbStream);
-    return false;
-  }
-  const uint64_t deadline = nowMs() + 100;
-  const auto expired = [deadline] { return nowMs() >= deadline; };
-  if (mode == 1) {
-    const pianousb::SmmuPlan p = pianousb::planSmmuStream(kUsbStream, kSmmuBytes, smmuRd);
-    const char *failure = pianousb::applySmmuStream(p, kUsbStream, smmuRd, smmuWr, expired);
-    note("smmu: stream %#x: %s (groups %u banks %u; slot %u bank %u%s; smr %08x s2cr %08x)", kUsbStream,
-         failure ? failure : p.keep ? "kept: it already bypasses" : "through a bypass bank (non-coherent: our rings are non-cacheable)",
-         p.groups, p.banks, p.slot, p.bank, p.reuse ? ", the existing entry" : "", p.slot < 128 ? smmuRd(0x800 + 4 * p.slot) : 0,
-         p.slot < 128 ? smmuRd(0xc00 + 4 * p.slot) : 0);
-    return failure == nullptr;
-  }
-  gSmmuTable = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), 4096, 0x0000000ffffff000ull);
-  if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) {
-    note("smmu: no page for the identity table: stream %#x left alone", kUsbStream);
-    return false;
-  }
-  uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
-  const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-  bzero(table, 4096);
-  identityTable([table](unsigned i, uint64_t d) { table[i] = d; });
-  cleanToPoc(table, 4096);
-  const IdentityPlan p = planSmmuIdentity(kUsbStream, kSmmuBytes, smmuRd);
-  IdentityTxn tx;
-  const char *failure = applySmmuIdentity(p, kUsbStream, tablePa, smmuRd, smmuWr, expired, tx,
-      [](uint32_t o, uint32_t w, uint32_t g, uint32_t m) { note("usb-a2b S1 off %x want %08x got %08x mask %08x", o, w, g, m); });
-  if (failure && tx.bank) {
-    const uint64_t end = nowMs() + 100;
-    note("usb-a2b standalone unwind %u", unwindSmmuIdentity(p, smmuRd, smmuWr, [end] { return nowMs() >= end; }, tx));
-  }
-  const uint32_t cb = (p.pages + p.bank) * 4096;
-  note("smmu: stream %#x: %s (groups %u banks %u; slot %u bank %u%s; table %#llx; sctlr %08x fsr %08x)", kUsbStream,
-       failure ? failure : "identity map of DRAM from 2 GiB, write-back inner shareable (coherent)", p.groups, p.banks, p.slot, p.bank,
-       p.reuse ? ", the existing entry redirected" : "", (unsigned long long)tablePa, p.bank < 128 ? smmuRd(cb + kCbSctlr) : 0,
-       p.bank < 128 ? smmuRd(cb + kCbFsr) : 0);
-  return failure == nullptr;
-}
-
-// ------------------------------------------------------------------------------------------------- host steps
-HostPolicy policy()
-{
-  HostPolicy p;
-  p.coreSoftReset = gArgs.csr;
-  p.utmiAsPipe = gArgs.utmi != 0;
-  return p;
-}
-
-// What the switch did about GUCTL1.RESUME_OPMODE_HS_HOST (a setting of the loan, read back; not a gate).
-const char *resumeHsWord(const SwitchResult &sw, const HostPolicy &policy)
-{
-  if (!policy.resumeHsTerminations) return "off (policy)";
-  if (!sw.resumeHsSet) return (sw.found.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set as found (kept)" : "not set";
-  return (sw.now.guctl1 & kGuctl1ResumeOpmodeHsHost) ? "set for the loan (clear as found)" : "stored, does not read back";
-}
-// What the switch did about GCTL.DSBLCLKGTNG (Linux's STAR 4846132 rule for a DWC_usb31 2.00a; a setting of the loan, read back).
-const char *clkGatingWord(const SwitchResult &sw, const HostPolicy &policy)
-{
-  if (!policy.clockGatingOff) return "off (policy)";
-  if (!sw.clkGatingRule) return "not by the rule";
-  if (!sw.clkGatingSet) return (sw.now.gctl & kGctlDsblClkGtng) ? "set as found (kept)" : "not set";
-  return (sw.now.gctl & kGctlDsblClkGtng) ? "set for the loan (clear before)" : "stored, does not read back";
-}
-
-// What the switch did about GUCTL1[23:21] (Android dwc3-msm host value 1; REA-android-usbhost-dock-1213.md; gated as Android gates it).
-const char *hostFieldWord(const SwitchResult &sw, const HostPolicy &policy)
-{
-  if (!policy.hostField) return "off (policy)";
-  if (!sw.hostFieldRule) return "not by the gate (family/version)";
-  if (!sw.hostFieldSet) return ((sw.now.guctl1 & kGuctl1HostFieldMask) == kGuctl1HostFieldValue) ? "1 as found (kept)" : "not set";
-  return ((sw.now.guctl1 & kGuctl1HostFieldMask) == kGuctl1HostFieldValue) ? "set to 1 for the loan" : "stored, does not read back";
-}
-
-bool hostSwitchLogged(SwitchResult &sw)
-{
-  if (!gHostDeadline || nowMs() >= gHostDeadline) {
-    stage(-10, "host switch refused without a live deadline");
-    return false;
-  }
-  stage(10, "host switch: the device controller stopped, the glue (override off, UTMI as PIPE), soft reset, PRTCAPDIR host");
-  sw = hostSwitch(gHal, policy());
+  sw = hostSwitch(gHal, usb3);
   const CoreWords &f = sw.found, &n = sw.now;
-  note("host switch: %s GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
-       "%08x, GUCTL %08x, GUCTL1 %08x, GHWPARAMS0 %08x 1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
-       ipName(sw.gsnpsid), sw.gsnpsid, sw.gversion, f.gctl, prtcap(f.gctl), f.dctl, sw.wasRunning, sw.devHalted, sw.haltUs, f.gevntsiz,
-       f.guctl, f.guctl1, sw.ghwparams0, sw.ghwparams1,
+  note("host switch: GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
+       "%08x, override %u of 3, PIPE clock from %s; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
+       sw.gsnpsid, sw.gversion, f.gctl, prtcap(f.gctl), f.dctl, sw.wasRunning, sw.devHalted, sw.haltUs, f.gevntsiz,
        unsigned((f.qsHs & pianohw::kQsUtmiOtgVbusValid) != 0) + unsigned((f.qsHs & pianohw::kQsSwSessvldSel) != 0) +
            unsigned((f.qsSs & pianohw::kQsLane0PwrPresent) != 0),
-       unsigned(utmiAsPipeBits(f.qsGeneral)), sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
-  note("host switch: now GCTL %08x (PRTCAPDIR %u) GSTS %08x (CURMOD %u after %u us) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x "
-       "GUCTL1 %08x GUCTL3 %08x; QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
-       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.guctl1, n.guctl3, n.qsGeneral, n.qsHs, n.qsSs,
-       sw.stores, sw.glueStores, sw.ok ? "host mode" : sw.why);
-  note("host switch: GUCTL1.RESUME_OPMODE_HS_HOST %s; GUCTL1[23:21] %s; GCTL.DSBLCLKGTNG %s", resumeHsWord(sw, policy()),
-       hostFieldWord(sw, policy()), clkGatingWord(sw, policy()));
-  if (!sw.ok) stage(-10, sw.why);
+       utmiAsPipeBits(n.qsGeneral) ? "UTMI" : "the USB 3 PHY", sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
+  note("host switch: now GCTL %08x (PRTCAPDIR %u) GSTS %08x (CURMOD %u after %u us) GUSB2PHYCFG %08x GUSB3PIPECTL %08x; "
+       "QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
+       n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.qsGeneral, n.qsHs, n.qsSs, sw.stores,
+       sw.glueStores, sw.ok ? "host mode" : sw.why);
+  note("host switch: GCTL clock gating %s%s, GUCTL1 %08x (RESUME_OPMODE_HS_HOST %u), GUSB2PHYCFG SUSPHY %u ENBLSLPM %u",
+       (n.gctl & kGctlDsblClkGtng) ? "off" : "ON", sw.clockGatingOff ? " (turned off here)" : "", n.guctl1,
+       (n.guctl1 & kGuctl1ResumeOpmodeHsHost) != 0, (n.gusb2 & kGusb2PhySusphy) != 0, (n.gusb2 & kGusb2PhyEnblslpm) != 0);
   return sw.ok;
 }
 
-Xhci readHostCaps()
+// The core back in the device role, for PianoDwc3's takeover.
+void deviceRole(const SwitchResult &sw)
 {
-  const Clocks clocks = surveyClocks(load);
-  return surveyXhci(clocks, surveyCore(clocks, load), 1, load);
-}
-
-void portLine(const Xhci &x, unsigned port, uint32_t v, const char *what)
-{
-  note("port %u (USB %u)%s%s PORTSC %08x: connected %u enabled %u power %u reset %u over-current %u, link state %u, speed %s (ID %u), changes %03x",
-       port, portMajor(x, port), *what ? " " : "", what, v, (v & kPortCcs) != 0, (v & kPortPed) != 0, (v & kPortPp) != 0, (v & kPortPr) != 0,
-       (v & kPortOca) != 0, portLinkState(v), speedName(portSpeed(v)), portSpeed(v), (v & kPortChangeBits) >> 17);
-}
-
-// Restore the device role after the controller has stopped.
-bool hostEnd(const SwitchResult &sw)
-{
-  stage(20, "back to device mode (piano-usbhost-back)");
-  const BackResult b = backToDevice(gHal, sw, policy());
-  note("back: GCTL %08x (PRTCAPDIR %u) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x GUCTL1 %08x QSCRATCH hs %08x ss %08x; GCTL soft "
-       "reset %u, override restored %u, the loan's host bits as found %u; %u stores: %s",
-       b.now.gctl, prtcap(b.now.gctl), b.now.gusb2, b.now.gusb3, b.now.guctl, b.now.guctl1, b.now.qsHs, b.now.qsSs, b.gctlReset,
-       b.overrideRestored, unsigned(b.hostBitsRestored), b.stores,
-       b.ok ? "device role (PianoDwc3's takeover programs the rest)" : b.why);
-  if (!b.ok) stage(-20, b.why);
-  return b.ok;
-}
-
-// -------------------------------------------------------------------------------------------- the opt-in QMP bring-up (H7)
-// The session-scoped state of the QMP USB3 PHY (piano-usbhost-qmp-init=1, QmpPhy.h): tried = the PHY was programmed (the caller
-// owes qmpDown before the device reclaim), locked = its ready poll passed (false: unwound, the session went on on UTMI),
-// leased = the lease word's USB3 route held for the session.
-struct QmpSession {
-  bool tried = false, locked = false, leased = false, flipped = false;
-  QmpUpResult up;
-  QmpDownResult down;
-};
-// gpio61 (the pmic-glink orientation line): high = reverse (LNX ucsi_glink's reading).
-bool gpio61High()
-{
-  const Pins p = surveyPins(load);
-  return decodePin(p.orientation.cfg, p.orientation.io).in;
-}
-bool qmpUpLogged(QmpSession &q, bool flipped)
-{
-  q.flipped = flipped;
-  q.up = qmpUp(gHal, flipped);
-  q.tried = q.up.tried;
-  q.locked = q.up.ok;
-  note("qmp: bring-up %s: gdsc was off %u, aux %u, com_aux %u, clkref %u; BCRs pulsed %u; DP_COM mode %08x typec %08x (%s)",
-       q.up.ok ? "started" : q.up.fallback ? "FAILED (unwound)" : "REFUSED", unsigned(q.up.gdscWasOff), unsigned(q.up.auxWasOff),
-       unsigned(q.up.comAuxWasOff), unsigned(q.up.refWasOff), unsigned(q.up.bcrPulsed), q.up.phyMode, q.up.typec,
-       flipped ? "reverse" : "normal");
-  note("qmp: %u stores (%u on QSCRATCH), %u word-list entries; PCS_STATUS1 %08x, PHYSTATUS %s after %u us", q.up.stores,
-       q.up.glueStores, q.up.tableWords, q.up.pcsStatus1, q.up.ok ? "clear" : "stuck", q.up.lockUs);
-  if (q.up.ok)
-    note("qmp: pipe mux %u (%s), pipe branch %08x, QSCRATCH general %08x, extra_inp %08x: the real PIPE is the QMP's",
-         q.up.pipeMux, pipeMuxName(q.up.pipeMux), q.up.pipeBranch, q.up.qsGeneral, q.up.extraInp);
-  else
-    note("qmp: %s: %s", q.up.fallback ? "unwound to the UTMI loan (the session goes on at high speed)" : "nothing written", q.up.why);
-  return q.up.ok;
-}
-void qmpDownLogged(QmpSession &q)
-{
-  if (!q.tried) return;
-  q.down = qmpDown(gHal, &q.up);
-  if (q.down.ok) q.tried = false;   // a refused teardown keeps tried: the controller stays held and qmpDown is still owed
-  note("qmp: down: PCS start %08x power_down %08x; pipe mux %u, QSCRATCH general %08x (UTMI as PIPE), extra_inp %08x (SS_DISABLE "
-       "%u); %u stores: %s",
-       q.down.pcsStart, q.down.pcsPowerDown, q.down.pipeMux, q.down.qsGeneral, q.down.extraInp,
-       unsigned((q.down.extraInp & kQscratchSsDisable) != 0), q.down.stores,
-       q.down.ok ? "the core back on the UTMI loan's footing" : q.down.why);
-  if (!q.down.ok) note("qmp: the teardown did not confirm: the controller is held for its boot guard");
-}
-// The caller has stopped xHCI or has yet to start it. A DP pin or an
-// unconfirmed PHY teardown holds the controller and bars device reclaim.
-bool hostEndWithQmp(QmpSession &q, const SwitchResult &sw)
-{
-  if (!q.tried) return hostEnd(sw);
-  if (!piano_usbc_combo_lease.retireUsb3(q.flipped)) {
-    stage(-20, "QMP retirement pending: a DP claim pins the USB3 route");
-    return false;
-  }
-  qmpDownLogged(q);
-  if (!q.down.ok) {
-    stage(-20, "the QMP teardown did not confirm: the device reclaim is forbidden");
-    return false;
-  }
-  return hostEnd(sw);
+  const BackResult b = backToDevice(gHal, sw);
+  note("back: GCTL %08x GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL1 %08x QSCRATCH hs %08x ss %08x; GCTL soft reset %u, "
+       "override restored %u; %u stores: %s",
+       b.now.gctl, b.now.gusb2, b.now.gusb3, b.now.guctl1, b.now.qsHs, b.now.qsSs, b.gctlReset, b.overrideRestored,
+       b.stores, b.ok ? "device role (PianoDwc3's takeover programs the rest)" : b.why);
 }
 
 }  // namespace
 
-// --------------------------------------------------------------------------------------------- level 6: PianoUsbHostNub (A1)
-// The provider Apple's AppleUSBXHCI gets instead of a PCI device, after QcomDwc3's QcomDwc3Nub (BSD-2-Clause-Patent; facts and
+// -------------------------------------------------------------------------------------------------------------- PianoUsbHostNub
+// The provider the xHCI driver gets instead of a PCI device, after QcomDwc3's QcomDwc3Nub (BSD-2-Clause-Patent; facts and
 // shape, written anew): the core's first 32 KiB as device memory 0, the name usb-host0, a 4-byte bus-number 0, and interrupt
-// source 0 in the IOService terms an IOInterruptEventSource uses (type, register, enable, disable). The line is SPI 133 through
-// ArmCpu attaches once. The nub masks SPI 133 at the distributor while
-// Apple's work loop owns the event ring or the controller is being retired.
+// source 0 in the IOService terms an IOInterruptEventSource uses (type, register, enable, disable). The line is SPI 133, lent by
+// PianoDwc3 with the controller (UsbCompletionIrq.h); enable/disable are the distributor's set-enable / clear-enable bits. After a storm
+// (20000 entries in 100 ms: the line off for good), a thread calls the handler every millisecond while the source is enabled, with
+// interrupts off as a primary handler would run, and is parked otherwise. The source itself (register, unregister, enable, disable,
+// the deliveries in flight) is NubInterrupt.h.
 class PianoUsbHostNub : public IOService {
   OSDeclareDefaultStructors(PianoUsbHostNub)
 
@@ -828,269 +322,110 @@ namespace {
 
 constexpr const char *kStackGate = "PianoUsbHostStack";   // the IOResources gate of the stack's resource personalities
 struct NubIrq {
-  IOInterruptAction action;
-  OSObject *target;
-  void *refCon;
-  PianoUsbHostNub *nub;
-  pianousbhost::NubIrqGate gate;
-  pianoirq::Waiter watchdogWake;
-  bool watchdogThread, watchdogParked, delivering, shared;
-  pianousb::UsbCompletionLine *line;
+  pianousbhost::NubSource<IOInterruptAction, OSObject, IOService> src;
+  volatile bool polled, pollThread;
+  pianousb::UsbCompletionLine *volatile line;   // PianoDwc3's, while its entries come here
+  volatile bool stormed;
   pianoirq::StormGuard storm;
-  volatile uint64_t entries, strays, rescues, stalls, watchdogs, registers, enables, disables;
-  uint32_t session, interruptEpoch, portChanges;
-  uintptr_t clockPage, cmd, status, iman, ports;
-  unsigned portCount, faultPortCount;
-  uint32_t overcurrent;
-  uint32_t lastPort[16];
+  pianoirq::Waiter pollWake;
+  volatile uint64_t entries, strays, polls;
+  unsigned logged;   // registrations logged (the first few of a boot)
 };
 NubIrq gNubIrq;
-pianousb::UsbCompletionLine gStandaloneLine;   // the boot-time Level 6 session has no gadget lender
 
-pianoirq::Waiter gPortWake;
-void kickPortWorker();
-void portWait(uint32_t seen, uint64_t deadline);
 void nubPrimary();
-IOService *gDwc3;
-void dwc3Find();
-
-auto nubLine() { return __atomic_load_n(&gNubIrq.line, __ATOMIC_ACQUIRE); }
-
-bool nubClocked(const NubIrq &q)
+// The distributor's enable bit as the source stands: read under the line's lock, so that the last of two calls wins with the truth.
+void lineSync()
 {
-  const uintptr_t page = q.clockPage;
-  return page && usbGlueClocked([page](uint32_t offset) { return rd32(page + (offset & 0xfff)); });
+  if (pianousb::UsbCompletionLine *line = gNubIrq.line) line->update(nubPrimary, [] { return !gNubIrq.stormed && gNubIrq.src.live(); });
 }
-
-void nubBindCompletion()
+// For a handler that is about to come or go.
+void lineOff()
+{
+  if (pianousb::UsbCompletionLine *line = gNubIrq.line) line->update(nubPrimary, [] { return false; });
+}
+void nubSleep(unsigned ms) { IOSleep(ms); }
+// The session closed (enables are refused until appleUp opens the next one), nothing in flight, the line masked and PianoDwc3's
+// again. Apple's own unregisterInterrupt never closes it: its work loop registers source 0 again within the same session.
+bool nubClose()
 {
   NubIrq &q = gNubIrq;
-  pianousb::UsbCompletionLine *line = nullptr;
-  if (q.shared) {
-    pianousb::CompletionHandler handler = nubPrimary;
-    if (gDwc3) gDwc3->callPlatformFunction(pianousb::kUsbCompletionIrqFunction, false, &handler, &line, nullptr, nullptr);
-  } else if (gStandaloneLine.attach() && gStandaloneLine.bind(nubPrimary, [] { return true; })) {
-    line = &gStandaloneLine;
-  }
-  if (line) {
-    __atomic_store_n(&q.line, line, __ATOMIC_RELEASE);
-    note("xHCI IRQ: SPI 133 host attached (level), readback %#x", line->readback());
-  }
-}
-
-void configureNubCompletion(const Xhci &x, bool shared)
-{
-  NubIrq &q = gNubIrq;
-  const uintptr_t page = pageVa(kXhci);
-  const uint64_t iman = xhciAt(x).rt + kRtIr0 + kIrIman;
-  const uintptr_t rt = pageVa(iman);
-  q.cmd = page ? page + x.capLength + kOpUsbCmd : 0;
-  q.status = page ? page + x.capLength + kOpUsbSts : 0;
-  q.iman = rt ? rt + (iman & 0xfff) : 0;
-  // The existing caps check keeps all PORTSC words in this page.
-  q.ports = page ? page + x.capLength + kOpPortBase : 0;
-  q.portCount = x.maxPorts;
-  q.shared = shared;
-  __atomic_store_n(&q.faultPortCount, shared && gStrict ? x.maxPorts : 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&q.overcurrent, 0u, __ATOMIC_RELAXED);
-  memset(q.lastPort, 0, sizeof q.lastPort);
-  uint64_t window = 0;
-  nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &window);
-  q.storm = pianoirq::stormGuard(window, 20000);
-  __atomic_add_fetch(&q.session, 1u, __ATOMIC_RELEASE);
-
-  if (shared) dwc3Find();
-  if (q.clockPage) nubBindCompletion();
-  if (!nubLine()) note("xHCI IRQ: SPI 133 host unavailable; watchdog will check pending interrupts");
-}
-
-bool nubMayArm()
-{
-  return gNubIrq.gate.enabled() && nubClocked(gNubIrq);
-}
-
-// Reconcile the current state under the line lock, including when the
-// watchdog sees the glue clocks come back after a wake.
-void nubUpdateLine()
-{
-  if (auto *line = nubLine()) line->update(nubPrimary, nubMayArm);
-}
-
-void nubSyncLine()
-{
-  __atomic_add_fetch(&gNubIrq.interruptEpoch, 1u, __ATOMIC_RELEASE);
-  nubUpdateLine();
-}
-
-void nubSamplePorts(NubIrq &q, bool portEvent)
-{
-  const unsigned faultCount = __atomic_load_n(&q.overcurrent, __ATOMIC_ACQUIRE) ? 0 :
-                              __atomic_load_n(&q.faultPortCount, __ATOMIC_ACQUIRE);
-  const unsigned count = portEvent ? q.portCount : faultCount;
-  bool changed = false;
-  uint32_t overcurrent = 0;
-  for (unsigned i = 0; i < count; ++i) {
-    const uint32_t v = rd32(q.ports + i * kOpPortStride);
-    if (v == ~0u) continue;
-    if (i < faultCount) overcurrent |= portOvercurrentBits(v);
-    if (portEvent) {
-      changed |= portStatusChanged(q.lastPort[i], v);
-      q.lastPort[i] = v;
-    }
-  }
-  if (overcurrent) {
-    __atomic_store_n(&q.overcurrent, overcurrent, __ATOMIC_RELEASE);
-    changed = true;
-  }
-  if (changed) {
-    __atomic_add_fetch(&q.portChanges, 1u, __ATOMIC_RELEASE);
-    kickPortWorker();
-  }
-}
-
-bool nubDeliver(bool primary)
-{
-  NubIrq &q = gNubIrq;
-  bool delivered = false;
-  if (q.gate.enter()) {
-    const auto action = __atomic_load_n(&q.action, __ATOMIC_ACQUIRE);
-    if (action && nubClocked(q) && !__atomic_exchange_n(&q.delivering, true, __ATOMIC_ACQUIRE)) {
-      // Capture OCC and the root-port witness before Apple's work loop can
-      // acknowledge them. Apple retains ownership of the xHCI event ring.
-      const uint32_t status = q.status ? rd32(q.status) : 0;
-      if (q.ports) nubSamplePorts(q, !primary || (status != ~0u && (status & kUsbStsPcd)));
-      if (primary) __atomic_add_fetch(&q.interruptEpoch, 1u, __ATOMIC_RELEASE);
-      action(q.target, q.refCon, q.nub, 0);
-      __atomic_store_n(&q.delivering, false, __ATOMIC_RELEASE);
-      delivered = true;
-    }
-  }
-  q.gate.leave();
-  return delivered;
-}
-
-bool nubPending(const NubIrq &q)
-{
-  return q.cmd && q.status && q.iman && nubClocked(q) &&
-         xhciCompletionPending(rd32(q.cmd), rd32(q.status), rd32(q.iman));
-}
-
-bool nubUnregisterDrain()
-{
+  const bool idle = q.src.close(nubSleep, 1000);
+  pianousb::UsbCompletionLine *line = q.line;
+  if (!line) return idle;
   const auto now = [] { return nowMs(); };
-  const auto sleep = [] { IOSleep(1); };
-  if (!gNubIrq.gate.unregisterDrain(nubSyncLine, now, sleep)) return false;
-  return pianousb::waitForCompletionDrain([] {
-    auto *line = nubLine();
-    return !line || line->quiesce(nubPrimary);
-  }, now, sleep, 1000);
+  const bool back = pianousb::waitForCompletionDrain([line] { return line->drain(nubPrimary); }, now, [] { IOSleep(1); }, 1000);
+  q.line = nullptr;
+  return idle && back;
 }
 
-bool nubRouteDrained()
-{
-  if (auto *line = nubLine()) {
-    if (!line->drain(nubPrimary)) return false;
-    __atomic_store_n(&gNubIrq.line, static_cast<pianousb::UsbCompletionLine *>(nullptr), __ATOMIC_RELEASE);
-  }
-  return true;
-}
-
-// Primary context: Apple's filter can mask source 0 until its work loop
-// runs. The router drops its lock before invoking this callback.
-void nubTrip()
-{
-  if (auto *line = nubLine()) line->trip(nubPrimary);
-  gNubIrq.watchdogWake.kick();
-}
-
+// Primary interrupt context (ArmCpu's handler, before the EOI): Apple's filter runs here and disables the source until its work
+// loop has run (IOFilterInterruptEventSource's disableInterruptOccurred calls disableInterrupt below).
 void nubPrimary()
 {
   NubIrq &q = gNubIrq;
   pianoirq::bump(q.entries);
-  if (!q.gate.enabled()) {
-    pianoirq::bump(q.strays);
-    nubSyncLine();
-    return;
-  }
-  if (!xhciPrimaryClocked(nubClocked(q), nubTrip)) return;
-  if (!nubDeliver(true) && !xhciPrimaryClocked(nubClocked(q), nubTrip)) return;
-  if (!q.gate.enabled()) {
-    q.storm.count = 0;   // the filter deasserted the route for its work loop
-  } else if (q.storm.stray(mach_absolute_time())) {
-    if (auto *line = nubLine()) line->tripStorm(nubPrimary, nowMs());
-    q.watchdogWake.kick();
-  }
-}
-
-// The gate pins the session and mapped registers through the sample and any
-// one-shot call into Apple's filter. The route stays masked through that call.
-void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionStall &stall, XhciStallLog &log)
-{
-  NubIrq &q = gNubIrq;
-  if (!q.gate.enter() || __atomic_load_n(&q.session, __ATOMIC_ACQUIRE) != session) {
-    stall.sample(false);
-    q.gate.leave();
-    return;
-  }
-  auto *line = nubLine();
-  const bool pending = nubPending(q);
-  const auto unchanged = [&] { return __atomic_load_n(&q.interruptEpoch, __ATOMIC_ACQUIRE) == epoch; };
-  const bool stalled = stall.sample(pending && unchanged());
-  if (stalled) {
-    if (line) line->trip(nubPrimary);
-    if ((!line || line->quiesce(nubPrimary)) && unchanged() && nubPending(q)) {
-      const boolean_t was = ml_set_interrupts_enabled(FALSE);
-      if (nubDeliver(false)) pianoirq::bump(q.rescues);
-      ml_set_interrupts_enabled(was);
+  if (q.storm.stray(mach_absolute_time())) {
+    // A line that does not stop: off at the distributor for good (on every entry, in case an enable re-enabled it while the guard
+    // tripped), and the poll thread takes the source over.
+    const bool first = !q.stormed;
+    q.stormed = true;
+    lineSync();
+    if (first) {
+      q.polled = true;
+      q.pollWake.kick();
     }
-    if (!line) nubBindCompletion();
+    return;
   }
-  const uint32_t parked = line && nubClocked(q)
-      ? line->recover(nubPrimary, nowMs(), nubMayArm, [&] { q.storm.count = 0; q.storm.tripped = false; }) : 0;
-  nubUpdateLine();
-  q.gate.leave();
-  if (parked) note("xHCI IRQ: SPI 133 storm, %u trips; using the stall watchdog until the line is quiet", parked);
-  const uint64_t logTotal = stalled ? log.record(nowMs(), q.stalls) : 0;
-  if (logTotal)
-    note("xHCI IRQ: stall %llu; enabled events stayed pending for %u watchdog periods",
-         (unsigned long long)logTotal, pianousb::CompletionStall::kPeriods);
+  if (!q.src.deliver()) {
+    pianoirq::bump(q.strays);
+    lineSync();
+  }
 }
-
-void nubWatchdog(void *, wait_result_t)
+void nubPoll(void *, wait_result_t)
 {
-  thread_set_thread_name(current_thread(), "piano-usbhost-completion");
+  thread_set_thread_name(current_thread(), "piano-usbhost-poll");
   NubIrq &q = gNubIrq;
-  pianousb::CompletionStall stall;
-  XhciStallLog log;
-  uint32_t lastEpoch = 0;
   for (;;) {
-    const uint32_t seen = q.watchdogWake.now();
-    if (!q.gate.enabled()) {
-      stall.sample(false);
-      __atomic_store_n(&q.watchdogParked, true, __ATOMIC_SEQ_CST);
-      if (!q.gate.enabled()) q.watchdogWake.wait(seen);
-      __atomic_store_n(&q.watchdogParked, false, __ATOMIC_SEQ_CST);
+    const uint32_t seen = q.pollWake.now();
+    if (!q.polled || !q.src.live()) {   // parked until an enable (or the storm fallback) kicks it
+      q.pollWake.wait(seen);
       continue;
     }
-    const uint32_t session = __atomic_load_n(&q.session, __ATOMIC_ACQUIRE);
-    const uint32_t epoch = __atomic_load_n(&q.interruptEpoch, __ATOMIC_ACQUIRE);
-    if (epoch != lastEpoch) stall.sample(false);
-    lastEpoch = epoch;
-    if (q.watchdogWake.wait(seen, pianousb::CompletionStall::kPeriodMs, false)) continue;
-    pianoirq::bump(q.watchdogs);
-    nubServiceWatchdog(session, epoch, stall, log);
+    IOSleep(1);
+    const boolean_t was = ml_set_interrupts_enabled(FALSE);
+    const bool ran = q.src.deliver();
+    ml_set_interrupts_enabled(was);
+    if (ran) pianoirq::bump(q.polls);
   }
 }
-
-bool startNubWorker()
+void startPollThread()
 {
   NubIrq &q = gNubIrq;
-  if (q.watchdogThread) return true;
+  if (q.pollThread) return;
   thread_t t = nullptr;
-  if (kernel_thread_start(nubWatchdog, nullptr, &t) != KERN_SUCCESS) return false;
-  thread_deallocate(t);
-  q.watchdogThread = true;
-  return true;
+  if (kernel_thread_start(nubPoll, nullptr, &t) == KERN_SUCCESS) {
+    thread_deallocate(t);
+    q.pollThread = true;
+  } else {
+    note("nub: no poll thread: a polled source would never be delivered");
+  }
+}
+const char *nubPath()
+{
+  const NubIrq &q = gNubIrq;
+  return !q.polled ? "SPI 133" : q.stormed ? "polled (SPI 133 stormed)" : "polled (no SPI 133)";
+}
+
+IOService *gDwc3;   // PianoDwc3, once dwc3Find() saw it
+// The line's entries come here from now on, masked until enableInterrupt.
+bool takeLine()
+{
+  pianousb::CompletionHandler handler = nubPrimary;
+  pianousb::UsbCompletionLine *line = nullptr;
+  if (gDwc3) gDwc3->callPlatformFunction(pianousb::kUsbCompletionIrqFunction, false, &handler, &line, nullptr, nullptr);
+  gNubIrq.line = line;
+  return line != nullptr;
 }
 
 }  // namespace
@@ -1102,18 +437,28 @@ IOReturn PianoUsbHostNub::getInterruptType(int source, int *interruptType)
   return kIOReturnSuccess;
 }
 
+// IOInterruptController's rule: a source starts disabled; enableInterrupt delivers. Called at every IOInterruptEventSource creation
+// and every time one is added to a work loop again.
 IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
 {
   NubIrq &q = gNubIrq;
   if (source != 0 || !handler) return kIOReturnNoInterrupt;
-  if (__atomic_load_n(&q.action, __ATOMIC_ACQUIRE)) return kIOReturnNoResources;
-  q.target = target;
-  q.refCon = refCon;
-  q.nub = this;
-  q.gate.disable(nubSyncLine);
-  pianoirq::bump(q.registers);
-  __atomic_store_n(&q.action, handler, __ATOMIC_RELEASE);
-  q.gate.registered();
+  if (q.src.registered()) return kIOReturnNoResources;
+  if (!q.line) {
+    uint64_t window = 0;
+    nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
+    q.storm = pianoirq::stormGuard(window, 20000);
+    if (!takeLine()) note("nub: SPI %u not to be had: polled every 1 ms", pianoirq::kSpiDwc3);
+  }
+  lineOff();   // registered disabled: until enableInterrupt
+  q.polled = !q.line || q.stormed;
+  startPollThread();
+  if (!q.src.install(target, handler, refCon, this)) return kIOReturnNoResources;
+  if (q.logged < 8) {
+    q.logged++;
+    note("nub: interrupt 0 registered (%llu, %llu unregistered) by %s: %s", (unsigned long long)q.src.registers,
+         (unsigned long long)q.src.unregisters, target ? target->getMetaClass()->getClassName() : "?", nubPath());
+  }
   return kIOReturnSuccess;
 }
 
@@ -1121,20 +466,18 @@ IOReturn PianoUsbHostNub::unregisterInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
   if (source != 0) return kIOReturnNoInterrupt;
-  if (!nubUnregisterDrain()) return kIOReturnBusy;
-  q.target = nullptr;
-  q.refCon = nullptr;
-  __atomic_store_n(&q.action, IOInterruptAction(nullptr), __ATOMIC_RELEASE);
-  return kIOReturnSuccess;
+  if (q.src.foreign(this)) return kIOReturnSuccess;   // an earlier session's event source, freed late
+  lineOff();
+  return q.src.remove(this, nubSleep, 1000) ? kIOReturnSuccess : kIOReturnBusy;
 }
 
 IOReturn PianoUsbHostNub::enableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
   if (source != 0) return kIOReturnNoInterrupt;
-  pianoirq::bump(q.enables);
-  if (!__atomic_load_n(&q.action, __ATOMIC_ACQUIRE) || !q.gate.enable(nubSyncLine)) return kIOReturnNotReady;
-  if (__atomic_load_n(&q.watchdogParked, __ATOMIC_SEQ_CST)) q.watchdogWake.kick();
+  if (!q.src.enable(this)) return q.src.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
+  if (q.polled) q.pollWake.kick();
+  else lineSync();
   return kIOReturnSuccess;
 }
 
@@ -1142,8 +485,9 @@ IOReturn PianoUsbHostNub::disableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
   if (source != 0) return kIOReturnNoInterrupt;
-  pianoirq::bump(q.disables);
-  q.gate.disable(nubSyncLine);
+  if (q.src.foreign(this)) return kIOReturnSuccess;
+  q.src.disable(this);
+  lineSync();
   return kIOReturnSuccess;
 }
 
@@ -1185,7 +529,6 @@ struct PortHolds {
   IONotifier *notifier = nullptr;
   bool open = false;
   pianousbhost::PortHoldTable<IOService *, PianoUsbPortHold *> table;
-  unsigned publishedHeld = 0; // diagnostic snapshot that never waits behind PMstop()
 } gPortHolds;
 
 void portHoldDrop(IOService *port, PianoUsbPortHold *hold)
@@ -1220,7 +563,7 @@ void portHoldAdd(IOService *port)
   }
   port->retain();
   t.commit(slot, port, hold);
-  note("port power hold: %s (%s) kept On by a power child, %u held [PianoUsbPortHoldV1]", port->getName(),
+  note("port power hold: %s (%s) kept On by a power child, %u held", port->getName(),
        port->getMetaClass()->getClassName(), t.held);
 }
 
@@ -1230,7 +573,6 @@ bool portPublished(void *, void *, IOService *port, IONotifier *)
   bool ours = false;
   for (IORegistryEntry *e = port; gPortHolds.open && gNub && e && !ours; e = e->getParentEntry(gIOServicePlane)) ours = e == gNub;
   if (ours) portHoldAdd(port);
-  __atomic_store_n(&gPortHolds.publishedHeld, gPortHolds.table.held, __ATOMIC_RELAXED);
   IOLockUnlock(gPortHolds.lock);
   return true;
 }
@@ -1272,15 +614,9 @@ void portHoldEnd()
   IOLockLock(h.lock);
   const unsigned total = h.table.total, refused = h.table.refused;
   const unsigned dropped = h.table.release([](IOService *, PianoUsbPortHold *) { return true; }, portHoldDrop);
-  __atomic_store_n(&h.publishedHeld, h.table.held, __ATOMIC_RELAXED);
   h.table.total = h.table.refused = 0;
   IOLockUnlock(h.lock);
   if (total || refused) note("port power hold: released %u (%u ports held in this session, %u without room)", dropped, total, refused);
-}
-
-unsigned portHoldsHeld()
-{
-  return __atomic_load_n(&gPortHolds.publishedHeld, __ATOMIC_RELAXED);
 }
 
 // The nub, attached to the platform expert as QcomDwc3 does (the provider chain Apple's family sees above a PCI controller ends
@@ -1297,7 +633,6 @@ PianoUsbHostNub *makeNub()
     nub->setDeviceMemory(ranges);
     nub->setName("usb-host0");
     nub->setProperty("bus-number", zero);
-    nub->setProperty("piano-usbhost-nub", "DWC3 usb@a600000 xHCI window, SPI 133 (docs/drivers/usb-host.md H6)");
     ok = nub->attach(IOService::getPlatform());
   }
   OSSafeReleaseNULL(ranges);
@@ -1343,115 +678,62 @@ unsigned usbDevices(uint32_t *vidPid)
   return count;
 }
 
-// The controller class level 6 attaches to the nub: Apple's own (path A1) or our four-override subclass (path A2,
-// piano-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
-const char *controllerClass() { return gArgs.a2 ? "PianoXhciHost" : "AppleUSBXHCI"; }
-const char *controllerKext() { return gArgs.a2 ? "com.unixnu.driver.PianoXhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }
+// ---- the hand-off's steps and their times (HostTrace.h), for the registry
+trace::Trace gTrace;
+uint64_t gTraceFastUntil;   // root ports sampled every 20 ms until a device enumerated or this time
+void traceStep(trace::Step s) { gTrace.advance(s, nowMs()); }
+// The loan just ended: its steps with their times, why it ended and how it came back, in the registry, where a reader finds them after
+// the return (the log has lost the loan's first lines by then).
+void publishLoan(IOService *self, const char *end, const char *result)
+{
+  char line[512];
+  const size_t n = trace::loanLine(line, sizeof line, gTrace);
+  snprintf(line + n, sizeof line - n, "; END %s; RETURN %s", end, result);
+  self->setProperty("piano-usbhost-last-loan", line);
+}
+// What Apple's driver does with the attached device, from our side: the root ports' state and the enumerated devices (reads only).
+void traceSample(const Xhci &x)
+{
+  using namespace trace;
+  const uint64_t now = nowMs();
+  for (unsigned i = 1; i <= x.maxPorts && i <= 16; ++i) {
+    const uint32_t v = gHal.rd(portscAt(x, i));
+    if (v & kPortCcs) gTrace.advance((v & kPortPr) ? kPortReset : (v & kPortPed) ? kPortEnabled : kPortConnect, now);
+  }
+  uint32_t vidPid = 0;
+  if ((gTrace.step) >= kPortEnabled && usbDevices(&vidPid)) gTrace.advance(kDevice, now);
+}
 
-// The controller class's kext and metaclass: Apple's is loaded on demand (its libraries: IOUSBHostFamily, IOAccessoryManager,
-// IOPortFamily, ...); ours is in the collection and loaded at boot (it names those libraries itself), so the load is a no-op.
+// The driver on the nub, in the collection and loaded at boot. Whether its class is there: a missing one must not cost the gadget.
+constexpr const char *kControllerClass = "PianoXhciHost", *kControllerKext = "com.unixnu.driver.PianoXhciHost";
 bool controllerClassPresent()
 {
-  const OSReturn loaded = OSKextLoadKextWithIdentifier(controllerKext());
-  const OSSymbol *name = OSSymbol::withCString(controllerClass());
-  const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
-  if (name) name->release();
-  note("%s: kext load %#x, class %s (instance size %u)%s", controllerClass(), loaded, meta ? "registered" : "NOT registered",
-       meta ? meta->getClassSize() : 0,
-       meta ? (gArgs.a2 ? " (path A2: our subclass of the collection's AppleUSBXHCI; 3976 = 0xf88 is the original's size)" : "")
-            : (gArgs.a2 ? ": this collection has no PianoXhciHost (PIANO_USBHOST_A2=1 links it)"
-                        : ": the host stack is not in this kernel collection (PIANO_USBHOST_STACK=1)"));
-  return meta != nullptr;
+  const OSReturn loaded = OSKextLoadKextWithIdentifier(kControllerKext);
+  const OSSymbol *name = OSSymbol::withCString(kControllerClass);
+  const bool present = name && OSMetaClass::getMetaClassWithName(name);
+  OSSafeReleaseNULL(name);
+  if (!present) note("%s: kext load %#x, class NOT registered", kControllerClass, loaded);
+  return present;
 }
 
-// piano-usbhost-attach=2: the class by name, as QcomDwc3 starts its subclass (init, attach, start), without one.
-IOService *attachDirect(PianoUsbHostNub *nub)
-{
-  OSObject *object = OSMetaClass::allocClassWithName(controllerClass());
-  IOService *driver = OSDynamicCast(IOService, object);
-  if (!driver) {
-    note("attach: allocClassWithName(%s) gave %s: an abstract class?%s", controllerClass(), object ? "no IOService" : "nothing",
-         gArgs.a2 ? " (our own subclass is concrete: a missing class means it is not in this collection)"
-                  : " (A1 cannot work then; path A2 gives a concrete subclass: piano-usbhost-a2=1)");
-    OSSafeReleaseNULL(object);
-    return nullptr;
-  }
-  OSDictionary *table = OSDictionary::withCapacity(4);
-  if (table) {
-    const char *const pairs[3][2] = {{"IOClass", controllerClass()}, {"IOProviderClass", "PianoUsbHostNub"},
-                                     {"CFBundleIdentifier", controllerKext()}};
-    for (const auto &pair : pairs) {
-      const OSSymbol *value = OSSymbol::withCStringNoCopy(pair[1]);
-      if (value) {
-        table->setObject(pair[0], value);
-        value->release();
-      }
-    }
-  }
-  const bool initialised = driver->init(table);
-  OSSafeReleaseNULL(table);
-  bool started = false;
-  if (initialised && driver->attach(nub)) {
-    started = driver->start(nub);
-    if (!started) driver->detach(nub);
-  }
-  note("attach: %s allocated (%u bytes), init %u, start %s", controllerClass(), driver->getMetaClass()->getClassSize(), initialised,
-       started ? "true" : "FALSE");
-  if (!started) {
-    driver->release();
-    return nullptr;
-  }
-  driver->registerService();
-  return driver;   // retained (allocation reference)
-}
-
-struct AppleState {
-  uint32_t usbcmd, usbsts, portsc[4], power, devices, vidPid, holds;
-  uint64_t dcbaap, erstba, erdp;
-};
-AppleState appleState(const Xhci &x)
-{
-  AppleState s = {};
-  const XhciAt at = xhciAt(x);
-  s.usbcmd = load(at.op + kOpUsbCmd);
-  s.usbsts = load(at.op + kOpUsbSts);
-  for (unsigned i = 0; i < 4 && i < x.maxPorts; ++i) s.portsc[i] = load(portscAt(x, i + 1));
-  s.dcbaap = rd64(gHal, at.op + kOpDcbaap);
-  s.erstba = rd64(gHal, at.rt + kRtIr0 + kIrErstba);
-  s.erdp = rd64(gHal, at.rt + kRtIr0 + kIrErdp) & ~0xfull;
-  s.power = gAppleXhci ? uint32_t(gAppleXhci->getPowerState()) : ~0u;
-  s.devices = usbDevices(&s.vidPid);
-  s.holds = portHoldsHeld();
-  return s;
-}
-void appleLine(const char *when, const AppleState &s)
+// The controller as Apple's stack runs it, from our side: registers, interrupt counts, the devices it enumerated (reads only).
+void appleLine(const Xhci &x, const char *when)
 {
   const NubIrq &q = gNubIrq;
-  note("Apple xHCI %s: USBCMD %08x USBSTS %08x PORTSC %08x %08x DCBAAP %#llx ERSTBA %#llx ERDP %#llx; power state %d; "
-       "USB devices %u (last %04x:%04x); port power holds %u",
-       when, s.usbcmd, s.usbsts, s.portsc[0], s.portsc[1], (unsigned long long)s.dcbaap, (unsigned long long)s.erstba,
-       (unsigned long long)s.erdp, int(s.power), s.devices, s.vidPid >> 16, s.vidPid & 0xffff, s.holds);
-  note("xHCI IRQ %s: %s; interrupt %s: %llu entries %llu strays %llu stalls %llu rescues, %llu watchdogs, %llu enables %llu disables",
-       when, ((s.dcbaap | s.erstba | s.erdp) >> 32) ? "64-bit addresses: the write order matters" : "below 4 GiB",
-       nubLine() ? "SPI 133" : "watchdog awaiting route",
-       (unsigned long long)__atomic_load_n(&q.entries, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.strays, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.stalls, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.rescues, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.watchdogs, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.enables, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.disables, __ATOMIC_RELAXED));
+  uint32_t vidPid = 0;
+  const unsigned devices = usbDevices(&vidPid);
+  note("Apple xHCI %s: USBCMD %08x USBSTS %08x PORTSC %08x %08x; power state %d; USB devices %u (last %04x:%04x); interrupt %s: %llu "
+       "entries %llu strays %llu delivered, %llu registered",
+       when, load(opAt(x) + kOpUsbCmd), load(opAt(x) + kOpUsbSts), load(portscAt(x, 1)), x.maxPorts > 1 ? load(portscAt(x, 2)) : 0,
+       gAppleXhci ? int(gAppleXhci->getPowerState()) : -1, devices, vidPid >> 16, vidPid & 0xffff,
+       q.src.registers ? nubPath() : "not registered", (unsigned long long)q.entries, (unsigned long long)q.strays,
+       (unsigned long long)q.src.delivered, (unsigned long long)q.src.registers);
 }
 
-// Level 6 after the switch: the gate, the nub, Apple's xHCI on it (stages 30..32); appleTick is one sample of the watch (stage 33).
+// The host stack's resource gate, the nub, and the driver on it.
 bool appleUp()
 {
-  if (!startNubWorker()) {
-    note("xHCI IRQ: completion watchdog worker could not start");
-    if (!nubLine()) return false;
-  }
-  gNubIrq.gate.reopen();
-  stage(30, "the host stack's gate resource PianoUsbHostStack (IOUSBHostFamily's and IOUSBMassStorageDriver's resource personalities)");
+  gNubIrq.src.open();
   IOService::publishResource(kStackGate);
   // AppleUSBHostResources and AppleUSBHostResourcesTypeC share one match category on IOResources: one of them starts.
   IOService *resources = nullptr;
@@ -1461,464 +743,193 @@ bool appleUp()
     resources = match ? IOService::waitForMatchingService(match, (i ? 1ull : 10ull) * kSecondScale) : nullptr;
     OSSafeReleaseNULL(match);
   }
-  note("stack: %s %s", resources ? resources->getMetaClass()->getClassName() : "AppleUSBHostResources",
-       resources ? "up (IOUSBHostFamily loaded through the gate)" :
-                   "not up within 11 s (no IOUSBHostFamily in this kernel collection: PIANO_USBHOST_STACK=1, or its personality's gate)");
-  const bool resourcesReady = resources != nullptr;
-  OSSafeReleaseNULL(resources);
-  if (!resourcesReady || !controllerClassPresent()) return false;
-  const OSObject *cable = IOService::getResourceService()->getProperty("AppleUSBCableType");
-  const OSString *cableName = OSDynamicCast(OSString, cable);   // an OSSymbol too
-  note("stack: resource AppleUSBCableType %s", cableName ? cableName->getCStringNoCopy() : cable ? "(not a string)" : "(none)");
-  const bool present = controllerClassPresent();
-  stage(31, "PianoUsbHostNub: usb-host0, the core's first 32 KiB, bus-number 0, interrupt source 0");
-  gNub = makeNub();
-  if (!gNub) {
-    stage(-31, "the nub could not be made or attached");
+  if (!resources) {
+    note("stack: AppleUSBHostResources not up within 11 s");
     return false;
   }
-  note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s)", gNub->getName(), (unsigned long long)kXhci,
-       kXhciBytes, nubLine() ? "SPI 133 through ArmCpu" : "watchdog awaiting route");
-  char what[160] = "nub only (piano-usbhost-attach=0)";
-  if (gArgs.attach == 1)
-    snprintf(what, sizeof what, "%s through its personality (registerService)", controllerClass());
-  else if (gArgs.attach == 2)
-    snprintf(what, sizeof what, "%s allocated by name, init/attach/start (no personality)", controllerClass());
-  else if (gArgs.attach == 3)
-    snprintf(what, sizeof what, "%s through its personality, then allocated by name if no client matched (one boot answers both)",
-             controllerClass());
-  stage(32, what);
-  if (gArgs.attach) portHoldBegin();
-  if (gArgs.attach == 0) {
-    note("attach: none (piano-usbhost-attach=0): the nub is not registered");
-  } else if (!present) {
-    note("attach: skipped: no %s class", controllerClass());
-  } else if (gArgs.attach == 2) {
-    gAppleXhci = attachDirect(gNub);
-  } else {
-    gNub->registerService();
-    for (unsigned i = 0; i < 100 && !gAppleXhci; ++i) {
-      IOSleep(100);
-      gAppleXhci = copyClient(gNub);
-    }
-    note("attach: %s", gAppleXhci ? "a client on the nub" :
-         gArgs.attach == 3 ? "no client within 10 s (the personality did not match, or its start failed): allocating the class by "
-                             "name now (piano-usbhost-attach=3)"
-                           : "no client within 10 s (the personality did not match, or its start failed: "
-                             "piano-usbhost-attach=2 logs the allocation and start)");
-    // piano-usbhost-attach=3: one boot answers both questions - did IOKit matching find our personality, and does the class's
-    // start() accept this nub at all (the matching path keeps IOKit's own reasons out of sight).
-    if (!gAppleXhci && gArgs.attach == 3) note("attach: no direct fallback while asynchronous matching may still own the nub");
+  OSSafeReleaseNULL(resources);
+  gNub = makeNub();
+  if (!gNub) {
+    note("nub: could not be made or attached");
+    return false;
   }
-  if (gAppleXhci)
-    note("attach: client %s, power state %u", gAppleXhci->getMetaClass()->getClassName(), unsigned(gAppleXhci->getPowerState()));
-  if (!gAppleXhci) return false;
-  return strcmp(gAppleXhci->getMetaClass()->getClassName(), controllerClass()) == 0;
+  // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
+  gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+  portHoldBegin();
+  gNub->registerService();
+  for (unsigned i = 0; i < 100 && !gAppleXhci; ++i) {
+    IOSleep(100);
+    gAppleXhci = copyClient(gNub);
+  }
+  const char *client = gAppleXhci ? gAppleXhci->getMetaClass()->getClassName() : "none within 10 s";
+  note("nub: client %s", client);
+  return !strcmp(client, kControllerClass);
 }
+
+PortPins portSwitch();   // with the port, below: the two long waits of a session go on serving the firmware
 
 volatile uint32_t gAppleStarted;
 void appleStartThread(void *, wait_result_t)
 {
   const bool ok = appleUp();
   __atomic_store_n(&gAppleStarted, ok ? 1u : 2u, __ATOMIC_RELEASE);
-  kickPortWorker();
 }
-// Returns -1 while a start is still executing: caller must retain the controller.
-int appleUpBounded(uint64_t deadline, bool (*keep)(void *) = nullptr, void *context = nullptr)
+// appleUp() with the root ports traced meanwhile: Apple's driver resets and enumerates an attached device as soon as it runs. It is
+// waited for to its own end (its two waits take 21 s at most): a start left behind would put Apple's driver on a returned controller.
+bool appleUpTraced(const Xhci &x)
 {
   __atomic_store_n(&gAppleStarted, 0u, __ATOMIC_RELEASE);
   thread_t t = nullptr;
-  if (kernel_thread_start(appleStartThread, nullptr, &t) != KERN_SUCCESS) return 0;
+  if (kernel_thread_start(appleStartThread, nullptr, &t) != KERN_SUCCESS) return false;
   thread_deallocate(t);
-  const uint64_t local = nowMs() + 25000;
-  const uint64_t end = deadline < local ? deadline : local;
-  AppleStartWait wait{end};
-  for (;;) {
-    const uint32_t seen = gPortWake.now();
-    const uint64_t now = nowMs();
-    if (__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) || now >= wait.until ||
-        !wait.pending(now, !hostSleeping() && (!keep || keep(context)))) break;
-    portWait(seen, wait.until - now < 10 ? wait.until : now + 10);
+  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE)) {
+    IOSleep(10);
+    traceSample(x);
+    portSwitch();
   }
-  const uint32_t result = __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE);
-  return result == 1 ? 1 : result == 2 ? 0 : -1;
+  return __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) == 1;
 }
 
-struct AppleWatch {
-  AppleState last;
-  uint64_t start, lastLine;
-};
-void appleWatchBegin(const Xhci &x, AppleWatch &w)
-{
-  stage(33, "watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)");
-  w.last = appleState(x);
-  appleLine("+0 s", w.last);
-  w.start = w.lastLine = nowMs();
-}
-// One sample: a line when something changed, or every 30 s.
-void appleTick(const Xhci &x, AppleWatch &w)
-{
-  startNubWorker();   // retry a failed watchdog allocation without interrupting an attached controller
-  const AppleState s = appleState(x);
-  const AppleState &last = w.last;
-  const bool changed = s.usbcmd != last.usbcmd || (s.usbsts & ~kUsbStsEint) != (last.usbsts & ~kUsbStsEint) || s.portsc[0] != last.portsc[0] ||
-                       s.portsc[1] != last.portsc[1] || s.dcbaap != last.dcbaap || s.erstba != last.erstba || s.power != last.power ||
-                       s.devices != last.devices || s.vidPid != last.vidPid || s.holds != last.holds;
-  // The fault the port power hold removes, should it ever show again: an enabled root port whose link is in U3.
-  for (unsigned i = 0; i < 2 && i < x.maxPorts; ++i)
-    if (pianousbhost::portSuspendedUnderDevice(s.portsc[i]) && !pianousbhost::portSuspendedUnderDevice(last.portsc[i]))
-      note("root port %u: enabled and in U3 (PORTSC %08x): SUSPENDED under its device, %u port power holds [PianoUsbPortHoldV1]",
-           i + 1, s.portsc[i], s.holds);
-  if (changed || nowMs() - w.lastLine >= 30000) {
-    char when[32];
-    const uint64_t at = nowMs() - w.start;
-    snprintf(when, sizeof when, "+%llu.%01llu s", (unsigned long long)(at / 1000), (unsigned long long)(at % 1000 / 100));
-    appleLine(when, s);
-    w.lastLine = nowMs();
-  }
-  w.last = s;
-}
 // The end of Apple's session: the nub terminated (Apple's family stops its devices and the controller), then halted and reset.
-bool loanMediaPresent();
 volatile uint32_t gAppleTerminated;
-bool gAppleForceStop;
-enum class TerminateCheckpoint : uint32_t { queued, media, holds, terminate, done };
-uint32_t gAppleTerminateCheckpoint;
-TerminateResult appleTerminateResult()
-{
-  return TerminateResult(__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE));
-}
-
-ServiceRetirement serviceRetirement(IOService *service)
-{
-  return service ? ServiceRetirement{service->isInactive(), service->getClient() != nullptr,
-                                     service->getProvider() != nullptr} : ServiceRetirement{};
-}
-
+// How long Apple's stack gets to let its devices go; neither the gadget nor a display is served meanwhile. A choice: no stop took it.
+constexpr uint32_t kAppleStopMs = 5000;
 void appleTerminate(void *arg, wait_result_t)
 {
-  thread_set_thread_name(current_thread(), "piano-usbhost-terminate");
   auto *nub = static_cast<PianoUsbHostNub *>(arg);
-  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::media), __ATOMIC_RELEASE);
-  TerminateResult result = TerminateResult::mediaDeferred;
-  if (gAppleForceStop || !loanMediaPresent()) {
-    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::holds), __ATOMIC_RELEASE);
-    portHoldEnd();   // a deferred session keeps its ports held
-    const IOOptionBits options = kIOServiceSynchronous | (gAppleForceStop ? kIOServiceRequired : 0);
-    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::terminate), __ATOMIC_RELEASE);
-    result = nub->terminate(options) ? TerminateResult::accepted : TerminateResult::refused;
-  }
+  portHoldEnd();   // a stopping port lowers as freely as with its devices gone
+  const bool ok = nub->terminate(kIOServiceSynchronous);
+  __atomic_store_n(&gAppleTerminated, ok ? 1u : 2u, __ATOMIC_RELEASE);
   nub->release();
-  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::done), __ATOMIC_RELEASE);
-  __atomic_store_n(&gAppleTerminated, uint32_t(result), __ATOMIC_RELEASE);
-  kickPortWorker();
 }
-
-bool startAppleTerminate(bool force)
+// Whether Apple's stack let the last session's nub go; no session starts before it did.
+bool appleGone()
 {
-  gAppleForceStop = force;
-  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(gNub ? TerminateCheckpoint::queued : TerminateCheckpoint::done), __ATOMIC_RELEASE);
-  __atomic_store_n(&gAppleTerminated, uint32_t(gNub ? TerminateResult::pending : TerminateResult::accepted), __ATOMIC_RELEASE);
   if (!gNub) return true;
-  thread_t thread = nullptr;
-  gNub->retain();
-  if (kernel_thread_start(appleTerminate, gNub, &thread) != KERN_SUCCESS) {
-    gNub->release();
-    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::done), __ATOMIC_RELEASE);
-    __atomic_store_n(&gAppleTerminated, uint32_t(TerminateResult::startFailed), __ATOMIC_RELEASE);
-    return false;
-  }
-  thread_deallocate(thread);
+  if (__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) != 1) return false;
+  OSSafeReleaseNULL(gAppleXhci);
+  OSSafeReleaseNULL(gNub);
   return true;
 }
-
-bool appleTerminateBounded(uint32_t waitMs)
+// Apple's driver is stopped with its interrupt still delivered (a device's slots and endpoints are torn down with commands whose
+// completions are events), and the session's delivery is closed after it. The controller is halted and reset whatever Apple's stack
+// answers: the port goes back to the device role in any case.
+void appleDown(const Xhci &x)
 {
-  if (!startAppleTerminate(true)) return false;
-  const uint64_t end = nowMs() + waitMs;
-  for (;;) {
-    const auto result = appleTerminateResult();
-    if (result != TerminateResult::pending && result != TerminateResult::accepted) return false;
-    // IOKit can accept termination while a client still has deferred stop.
-    if (result == TerminateResult::accepted &&
-        serviceRetirement(gNub).retired() && serviceRetirement(gAppleXhci).retired())
-      return true;
-    if (nowMs() >= end) return false;
-    IOSleep(10);
+  if (gNub) {
+    __atomic_store_n(&gAppleTerminated, 0u, __ATOMIC_RELEASE);
+    thread_t thread = nullptr;
+    gNub->retain();
+    if (kernel_thread_start(appleTerminate, gNub, &thread) == KERN_SUCCESS) {
+      thread_deallocate(thread);
+      const uint64_t end = nowMs() + kAppleStopMs;
+      while (!__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) && nowMs() < end) {
+        IOSleep(10);
+        portSwitch();
+      }
+    } else {
+      gNub->release();
+    }
+    note("usb-a2b Apple's stack %s", appleGone() ? "stopped" : "did NOT stop: the controller is taken from it");
   }
-}
-
-bool appleStop(const Xhci &x)
-{
-  __atomic_store_n(&gNubIrq.faultPortCount, 0u, __ATOMIC_RELEASE);
+  if (!nubClose()) note("usb-a2b interrupt delivery drain unconfirmed");
   const StopResult st = xhciStop(gHal, x);
   note("xHCI stop: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
-  if (!st.ok) return false;
-  portHoldEnd();
-  if (gNub) {
-    note("usb-a2b nub terminated: Apple stop completed");
-    OSSafeReleaseNULL(gNub);
+}
+
+// --------------------------------------------------------------------------------------------------------------- the port
+struct Port {
+  IOSimpleLock *lock;
+  PortPins pins;               // under the lock, as the next three
+  uint32_t answer;             // the notification whose switches the firmware waits for; 0: none
+  bool asleep, sleepPending;   // sleepPending: the power tree waits for the thread's answer
+  volatile bool stale;         // the port changed since the pass began
+  pianoirq::Waiter wake;
+  void (*display)(void *context, const PianoPortDisplay *port);
+  void *displayContext;
+};
+Port gPort;
+
+void portKick(bool stale)
+{
+  if (stale) __atomic_store_n(&gPort.stale, true, __ATOMIC_RELEASE);
+  gPort.wake.kick();
+}
+
+// PianoPower's port notifications (PianoAdspContract.h), on its thread. An interrupt alone moves no switch; anything else is claimed,
+// so the firmware gets its answer once the switch stands.
+void portEvent(void *, const PianoPortEvent *event)
+{
+  PortNotification n;
+  if (!decodePort(event->data, event->length, n)) return;
+  IOSimpleLockLock(gPort.lock);
+  const bool changed = gPort.pins.take(n);
+  if (changed) {
+    gPort.answer = event->sequence;
+    piano_port_route_claim(event->sequence);
   }
-  OSSafeReleaseNULL(gAppleXhci);
+  IOSimpleLockUnlock(gPort.lock);
+  portKick(changed);
+}
+
+// The connector status PianoPower commits, as the presence word (UsbcPresence.h): counted here, at the commit, so that an unplug counts
+// however long the port's thread is in a session's start or stop.
+IOLock *gPresenceLock;
+pianousb::UsbcPort *gPresence;   // on IOResources for the rest of the boot
+void presenceUpdate()
+{
+  IOLockLock(gPresenceLock);
+  PianoUsbcObservation observed = {};
+  piano_usbc_observation(&observed);
+  gPresence->publish(presenceNext(gPresence->read(), observed, nowMs()));
+  IOLockUnlock(gPresenceLock);
+}
+void usbcWake()
+{
+  presenceUpdate();
+  portKick(false);
+}
+bool presencePublish()
+{
+  const pianousb::UsbcPort empty = {};
+  OSData *data = OSData::withBytes(&empty, sizeof empty);
+  if (!data) return false;
+  gPresence = static_cast<pianousb::UsbcPort *>(const_cast<void *>(data->getBytesNoCopy()));
+  IOService::publishResource(pianousb::UsbcPresence::kResource, data);
+  data->release();   // IOResources holds it
   return true;
 }
 
-bool nubDrain()
+// The port's facts, with the SBU switch set to them and the firmware answered: its port state machine stands until then. The boot leaves
+// the pair open, which is what a port without a display needs: the first notification sets the switch.
+PortPins portSwitch()
 {
-  const uint64_t end = nowMs() + 1000;
-  do {
-    if (gNubIrq.gate.teardownDrained(nubSyncLine) && nubRouteDrained()) return true;
-    IOSleep(1);
-  } while (nowMs() < end);
-  return false;
+  using dio4485::Aux;
+  static bool routed;   // sbu is what the switch has
+  static Aux sbu;
+  IOSimpleLockLock(gPort.lock);
+  const PortPins pins = gPort.pins;
+  const uint32_t answer = gPort.answer;
+  gPort.answer = 0;
+  IOSimpleLockUnlock(gPort.lock);
+  const PianoPortDisplay shown = pins.display(true);
+  const Aux aux = !shown.lanes ? Aux::off : shown.orientation ? Aux::reverse : Aux::normal;
+  if ((!routed && answer) || aux != sbu) {
+    const char *failure = gSbu.route(aux);
+    if (failure) note("the SBU switch: %s", failure);
+    routed = !failure;
+    sbu = aux;
+  }
+  if (answer) piano_port_route_done(answer, routed);
+  return pins;
 }
 
-bool appleDown(const Xhci &x)
-{
-  if (!gHal.glueClocked()) {
-    nubDrain();
-    note("usb-a2b clocks unavailable during retirement; controller held");
-    return false;
-  }
-  const AppleDownResult result = appleDownOrder(nubDrain, appleTerminateBounded);
-  if (result == AppleDownResult::drainUnconfirmed) {
-    note("usb-a2b completion callback drain unconfirmed; controller held");
-    return false;
-  }
-  if (result == AppleDownResult::terminationUnconfirmed) {
-    note("usb-a2b Apple termination unconfirmed; controller/DMA held for boot guard");
-    return false;
-  }
-  return appleStop(x);
-}
-
-void appleStack(const Xhci &x, uint32_t seconds, const QmpSession &qmp)
-{
-  gNubIrq.clockPage = pageVa(pianohw::kGcc + pianohw::kGccUsb30Gdsc);
-  configureNubCompletion(x, false);
-  if (appleUp() && qmp.locked && gHal.glueClocked() &&
-      !(gHal.rd(xhciAt(x).op + kOpUsbSts) & kUsbStsHalted))
-    piano_usbc_combo_lease.publishUsb3(qmp.flipped);
-  AppleWatch w;
-  appleWatchBegin(x, w);
-  const uint64_t end = gHostDeadline ? gHostDeadline : w.start + uint64_t(seconds) * 1000;
-  while (nowMs() < end) {
-    IOSleep(gArgs.period);
-    appleTick(x, w);
-  }
-}
-
-// Levels 5 and 6 after the survey: one host session; *line gets its one-line summary (the piano-usbhost-host property).
-void hostSession(char *line, size_t size)
-{
-  const uint32_t session = gArgs.back;
-  gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
-  QmpSession qmp;
-  bool usb2Lease = false;   // the UTMI fallback's own claim: a session never switches the PIPE without holding the lease word
-  if (gArgs.qmpInit) {   // claim the USB3 route first. When DP4 or another USB3 session holds it,
-    qmp.flipped = gpio61High();   // fall back to the UTMI loan if we can claim USB2HOST
-    if ((qmp.leased = piano_usbc_combo_lease.claimUsb3(qmp.flipped)))
-      note("qmp: the lease word holds the USB3 route (%s)", qmp.flipped ? "flipped" : "normal");
-    else if ((usb2Lease = piano_usbc_combo_lease.claimUsb2Host()))
-      note("qmp: the lease word refuses USB3 (word %#x): the UTMI loan holds USB2HOST, no QMP bring-up", piano_usbc_combo_lease.word());
-    else {
-      note("qmp: the lease word refuses USB3 and USB2HOST (word %#x): the session is refused, the PIPE untouched",
-           piano_usbc_combo_lease.word());
-      snprintf(line, size, "switch not started (the lease word refuses the PIPE)");
-      return;
-    }
-  } else if (!(usb2Lease = piano_usbc_combo_lease.claimUsb2Host())) {
-    snprintf(line, size, "switch not started (the lease word refuses UTMI)");
-    return;
-  }
-  // The session's claims go back only when the session really ended (a held controller keeps its route for the boot guard;
-  // the USB2HOST bit the same).
-  const auto giveBack = [&](bool ended) {
-    if (ended && qmp.leased && piano_usbc_combo_lease.releaseUsb3(qmp.flipped)) {
-      qmp.leased = false;
-    }
-    if (ended && usb2Lease) {
-      piano_usbc_combo_lease.releaseUsb2Host();
-      usb2Lease = false;
-    }
-  };
-  SwitchResult sw;
-  if (!hostSwitchLogged(sw)) {
-    giveBack(true);
-    snprintf(line, size, "switch FAILED (%s)", sw.why);
-    if (gArgs.back && sw.stores) hostEnd(sw);
-    return;
-  }
-  if (qmp.leased) qmpUpLogged(qmp, qmp.flipped);
-  if (qmp.leased && !qmpXhciAllowed(qmp.up)) {
-    // Neither a locked PHY nor a verified UTMI unwind: no xHCI start (the session aborts; a programmed-but-unconfirmed
-    // PHY still owes its teardown, and hostEndWithQmp holds the controller when that does not confirm either).
-    stage(-20, "the QMP bring-up neither locked nor verified its UTMI unwind: no xHCI start");
-    snprintf(line, size, "switch ok | qmp %s | held", qmp.up.fallback ? "unwound" : "refused");
-    giveBack(gArgs.back != 0 && hostEndWithQmp(qmp, sw));
-    return;
-  }
-  if (qmp.leased && qmp.up.fallback) {
-    if (!piano_usbc_combo_lease.fallbackToUsb2(qmp.flipped)) {
-      giveBack(gArgs.back != 0 && hostEndWithQmp(qmp, sw));
-      snprintf(line, size, "switch ok | UTMI lease conversion refused");
-      return;
-    }
-    qmp.leased = false;
-    usb2Lease = true;
-  }
-  const Xhci x = readCaps(gHal);
-  if (!x.sane) {
-    stage(-11, "the capability words are not an xHCI's");
-    snprintf(line, size, "switch ok | xHCI capability words not sane");
-    if (gArgs.back) giveBack(hostEndWithQmp(qmp, sw));
-    return;
-  }
-  appleStack(x, session, qmp);
-  uint32_t vidPid = 0;
-  const unsigned devices = usbDevices(&vidPid);
-  const bool nubUp = gNub != nullptr, attached = gAppleXhci != nullptr;
-  const char *irq = nubLine() ? "SPI 133" : "-";
-  bool returned = false;
-  if (gArgs.back) {
-    const uint64_t until = nowMs() + 2000;
-    while (qmp.locked && !piano_usbc_combo_lease.retireUsb3(qmp.flipped) && nowMs() < until) IOSleep(20);
-    if ((!qmp.locked || piano_usbc_combo_lease.retireUsb3(qmp.flipped)) && appleDown(x))
-      returned = hostEndWithQmp(qmp, sw);
-  }
-  giveBack(returned);
-  const char *qmpField = gArgs.qmpInit ? (qmp.locked ? " | qmp ss" : " | qmp utmi") : "";
-  snprintf(line, size, "switch ok | nub %s | %s %s | USB devices %u (last %04x:%04x) | interrupt %s%s | %s",
-           nubUp ? "up" : "none", controllerClass(), attached ? "attached" : "not attached", devices, vidPid >> 16,
-           vidPid & 0xffff, irq, qmpField, returned ? "back to device" : gArgs.back ? "held" : "host kept");
-}
-
-// ------------------------------------------------------------------------------------- levels 3 and 4: the port manager (H3/H4)
-// Level 3 observes port notifications. Level 4 also reads PianoPower's
-// connector snapshots and may borrow the controller for Apple's xHCI.
-struct RelayMessage {
-  uint32_t length;
-  uint8_t data[PIANO_PORT_EVENT_MAX];
-};
-constexpr unsigned kRelayRing = 8;
-struct RelayRx {
-  IOSimpleLock *lock;
-  RelayMessage ring[kRelayRing];
-  unsigned head, count, dropped;
-  PanWitness pan;
-};
-RelayRx gRx;
-void kickPortWorker() { gPortWake.kick(); }
-
-void rxPush(const uint8_t *data, uint32_t length, const PanWitness *pan = nullptr)
-{
-  if (!gRx.lock || length > PIANO_PORT_EVENT_MAX) return;
-  IOSimpleLockLock(gRx.lock);
-  if (pan) gRx.pan = *pan;
-  if (gRx.count < kRelayRing) {
-    RelayMessage &m = gRx.ring[(gRx.head + gRx.count) % kRelayRing];
-    m.length = length;
-    memcpy(m.data, data, length);
-    gRx.count++;
-  } else {
-    gRx.dropped++;
-  }
-  IOSimpleLockUnlock(gRx.lock);
-  gPortWake.kick();
-}
-bool rxPop(RelayMessage &out)
-{
-  IOSimpleLockLock(gRx.lock);
-  const bool any = gRx.count != 0;
-  if (any) {
-    out = gRx.ring[gRx.head];
-    gRx.head = (gRx.head + 1) % kRelayRing;
-    gRx.count--;
-  }
-  IOSimpleLockUnlock(gRx.lock);
-  return any;
-}
-// PianoPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
-void portEvent(void *, const PianoPortEvent *e)
-{
-  const uint32_t kept = e->length < PIANO_PORT_EVENT_MAX ? e->length : PIANO_PORT_EVENT_MAX;
-  if (kept < 13 || e->data[12] == 0) {   // the PAN witness is kept always: machdep.piano_usbc.strict is live
-    PianoUsbcObservation observed = {};
-    piano_usbc_observation(&observed);
-    const PanWitness pan = receivePan(e->data, e->length, observed.generation, nowMs());
-    rxPush(e->data, kept, &pan);
-    return;
-  }
-  rxPush(e->data, kept);
-}
-
-// The lease-word bits this worker holds (PianoUsbComboLease.h: USB3 normal 1, reverse 2, USB2HOST 8).
-uint32_t ownLeaseBits(const QmpLoanLease &l)
-{
-  return (l.usb3 ? (l.flipped == 2 ? 2u : 1u) : 0u) | (l.usb2 ? 8u : 0u);
-}
-
-bool liveStrictGate(bool fresh, PortWitnesses w, bool sinkHost, uint32_t generation, uint64_t panAfter,
-                    HostRoute *route = nullptr, bool loanActive = false, bool *noPanAdmit = nullptr, uint32_t ownLease = 0)
-{
-  // Sample GPIO and the latest PAN again after release, including frames received
-  // while this thread waited for the gadget or while the log queue was full.
-  const uint32_t gpio = load(tlmmIo(kGpioOrientation));
-  w.gpioRead = gpio != ~0u;
-  w.gpioHigh = (gpio & 1u) != 0;
-  IOSimpleLockLock(gRx.lock);
-  PanWitness pan = gRx.pan;
-  IOSimpleLockUnlock(gRx.lock);
-  // The arbiter's plan: an epoch-committed PAN needs no receipt age, and the route carries the connector epoch. Without any PAN of
-  // this generation the same plan can admit the host directly (the strict gate's no-PAN branch, machdep.piano_usbc.nopan).
-  PianoUsbcPlan plan{};
-  piano_usbc_plan(&plan);
-  plan = planWithoutOwnLease(plan, ownLease);
-  pan = selectHostPan(plan, pan, generation, panAfter);
-  if (!pan.port.full) w.panSeen = false;
-  const bool committed = planCommitsPan(plan, pan, generation);
-  return strictHostGate(fresh, w, sinkHost, pan, generation, nowMs(), panAfter, route, loanActive, committed,
-                        plan.version == PIANO_USBC_PLAN_VERSION ? plan.epoch : 0, gSw.nopan, &plan, noPanAdmit);
-}
-
-// The port-manager pass's view of the live switches. Structural limits stay: host needs a booted hand-off, source the boot reverse-VBUS
-// arm (PianoPower's gate), and strict stays on while a source permit can be requested (the boot rule of the real loan).
-void readSwitches()
-{
-  PianoUsbcPolicy p{};
-  piano_usbc_policy(&p);
-  using pianousbc::policyGet;
-  LiveSwitches n;
-  n.host = gArgs.handoff ? unsigned(policyGet(p, PIANO_USBC_SW_HOST, 1)) : 0;
-  const int32_t back = policyGet(p, PIANO_USBC_SW_HOST_DEADLINE_S, int32_t(gArgs.back));
-  n.back = gArgs.back ? uint32_t(back < 1 ? 1 : back > 3600 ? 3600 : back) : 0;
-  n.sinkHost = policyGet(p, PIANO_USBC_SW_SINKHOST, gArgs.sinkHost) != 0;
-  n.repeater = policyGet(p, PIANO_USBC_SW_REPEATER, gArgs.repeater) != 0;
-  n.source = gArgs.sourcePermit && policyGet(p, PIANO_USBC_SW_SOURCE, 1) != 0;
-  n.strict = policyGet(p, PIANO_USBC_SW_STRICT, gArgs.strictGate) != 0 || n.source;
-  n.nopan = policyGet(p, PIANO_USBC_SW_NOPAN, gArgs.nopan ? 1 : 0) != 0;
-  n.expired = p.expired != 0;
-  n.serial = p.serial;
-  // One line per effective change (a renewal alone bumps the serial and is not logged).
-  static bool logged;
-  if (!logged || n.host != gSw.host || n.strict != gSw.strict || n.sinkHost != gSw.sinkHost || n.source != gSw.source ||
-      n.repeater != gSw.repeater || n.back != gSw.back || n.nopan != gSw.nopan || n.expired != gSw.expired)
-    note("usbc live: host %u deadline-s %u strict %u sinkhost %u repeater %u source %u nopan %u%s (policy serial %u) [PianoUsbcLiveV1]", n.host,
-         n.back, n.strict, n.sinkHost, n.repeater, n.source, n.nopan, n.expired ? " DEAD-MAN EXPIRED" : "", n.serial);
-  logged = true;
-  gSw = n;
-  gStrict = n.strict;
-}
-
-// Sleeps until woken or the deadline (ms since boot; 0: no timeout at all).
+// Sleeps until woken or the deadline (ms since boot; 0: none), and ten minutes at most: nothing is lost by looking again.
 void portWait(uint32_t seen, uint64_t deadline)
 {
-  if (deadline) {
-    const uint64_t now = nowMs();
-    gPortWake.wait(seen, deadline > now ? uint32_t(deadline - now < 600000 ? deadline - now : 600000) : 1, false);
-    return;
-  }
-  gPortWake.wait(seen);
+  constexpr uint64_t kMost = 600000;
+  const uint64_t now = nowMs();
+  gPort.wake.wait(seen, uint32_t(!deadline || deadline > now + kMost ? kMost : deadline > now ? deadline - now : 1));
 }
 
 // ---- PianoDwc3 (UsbHandoff.h)
@@ -1932,1220 +943,252 @@ void dwc3Find()
     }
   }
 }
-uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs, pianousb::CompletionHandler wake = nullptr)
+uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs)
 {
   dwc3Find();
   if (!gDwc3) return pianousb::kHoOff;
   uint32_t state = pianousb::kHoOff;
   const IOReturn r = gDwc3->callPlatformFunction(pianousb::kHandoffFunction, false, reinterpret_cast<void *>(uintptr_t(ask)), &state,
-                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), wake ? &wake : nullptr);
+                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), nullptr);
   return r == kIOReturnSuccess ? state : uint32_t(pianousb::kHoOff);
 }
 
-bool sharedDomain(bool baseline)
+bool sharedDomain()
 {
   dwc3Find();
   pianousb::DomainInfo info;
   const bool ok = gDwc3 && gDwc3->callPlatformFunction(pianousb::kDomainFunction, false, &info, nullptr, nullptr, nullptr) == kIOReturnSuccess;
-  note("usb-a2b borrower domain %s bank %u ASID %u CDC %u net %u baseline-required %u", ok ? "ready" : "NOT ready",
-       info.bank, info.asid, info.configured, info.net, baseline);
-  note("usb-a2b domain fault raw %08x fault_bits %08x", info.fsr, info.fsr & kFsrFaults);
-  return loanDomainReady(ok, baseline, info.configured, info.net);
-}
-
-bool loanDmaReady()
-{
-  using namespace pianohw;
-  if (gArgs.smmu == 2) return sharedDomain(false);
-  if (!gArgs.smmu) return true;
-  if (!mapRegion(gSmmu, kSmmu, kSmmuBytes)) return false;
-  const auto p = pianousb::planSmmuStream(kUsbStream, kSmmuBytes, smmuRd);
-  return !p.error && p.keep;
-}
-
-volatile uint32_t gLoanRequest;
-uint64_t gLoanRequestAt;
-int loanSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-  int value = int(__atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE));
-  const int err = sysctl_handle_int(oidp, &value, 0, req);
-  if (err || !req->newptr) return err;
-  if (value != 1 || gArgs.handoff != 6 || !gArgs.back || !gArgs.testLoan) return EINVAL;
-  __atomic_store_n(&gLoanRequestAt, nowMs() + 2000, __ATOMIC_RELEASE);
-  uint32_t expected = 0;
-  if (!__atomic_compare_exchange_n(&gLoanRequest, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
-  gPortWake.kick();
-  return 0;
-}
-struct sysctl_oid gLoanOid;
-void registerLoanSysctl()
-{
-  gLoanOid.oid_parent = &sysctl__kern_children;
-  gLoanOid.oid_number = OID_AUTO;
-  gLoanOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gLoanOid.oid_name = "piano_usbhost_loan";
-  gLoanOid.oid_handler = loanSysctl;
-  gLoanOid.oid_fmt = "I";
-  gLoanOid.oid_descr = "Request one bounded USB diagnostic loan";
-  gLoanOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gLoanOid);
-}
-uint64_t gReleaseState; // loan session in the high bits, release request in bit 0
-struct sysctl_oid gReleaseOid;
-int releaseSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  uint64_t session = __atomic_load_n(&gReleaseState, __ATOMIC_ACQUIRE);
-  int value = int(session & 1u);
-  const int error = sysctl_handle_int(oid, &value, 0, req);
-  if (error || !req->newptr) return error;
-  if (value != 1) return EINVAL;
-  if (!session || !__atomic_compare_exchange_n(&gReleaseState, &session, session | 1u, false,
-                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
-  gPortWake.kick();
-  return 0;
-}
-void registerReleaseSysctl()
-{
-  gReleaseOid.oid_parent = &sysctl__kern_children;
-  gReleaseOid.oid_number = OID_AUTO;
-  gReleaseOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gReleaseOid.oid_name = "piano_usbhost_release";
-  gReleaseOid.oid_handler = releaseSysctl;
-  gReleaseOid.oid_fmt = "I";
-  gReleaseOid.oid_descr = "Release the USB host loan after ejecting its media";
-  gReleaseOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gReleaseOid);
-}
-
-bool loanMediaPresent()
-{
-  if (!gNub) return false;
-  auto *children = IORegistryIterator::iterateOver(gNub, gIOServicePlane, kIORegistryIterateRecursively);
-  if (!children) return true;
-  bool busy = false;
-  while (auto *child = children->getNextObject()) {
-    IOService *media = OSDynamicCast(IOService, child);
-    // A published disk can be opened after isOpen() and before IOKit starts
-    // termination. Ejection removes its media before the voluntary handoff.
-    if (media && media->metaCast("IOMedia") && (!media->isInactive() || media->isOpen())) {
-      busy = true;
-      break;
-    }
-  }
-  busy |= !children->isValid();
-  children->release();
-  return busy;
-}
-
-IOReturn hostSleepInterest(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t)
-{
-  if (message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) piano_halt_stage(PH_USBHOST);
-  if (message == kIOMessageSystemWillSleep) {
-    __atomic_store_n(&gSleepRequested, true, __ATOMIC_SEQ_CST);
-    if (argument && __atomic_load_n(&gSleepWork, __ATOMIC_SEQ_CST)) {
-      auto *notice = static_cast<IOPowerStateChangeNotification *>(argument);
-      notice->returnValue = 15 * 1000 * 1000;
-      __atomic_store_n(&gSleepRef, reinterpret_cast<uintptr_t>(notice->powerRef), __ATOMIC_RELEASE);
-    }
-    gPortWake.kick();
-  } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
-    __atomic_store_n(&gSleepRequested, false, __ATOMIC_RELEASE);
-    gPortWake.kick();
-  }
-  return kIOReturnSuccess;
-}
-
-void acknowledgeHostSleep(bool unsafe)
-{
-  __atomic_store_n(&gSleepUnsafe, unsafe, __ATOMIC_RELEASE);
-  if (uintptr_t ref = __atomic_exchange_n(&gSleepRef, uintptr_t(0), __ATOMIC_ACQ_REL))
-    acknowledgeSleepWakeNotification(reinterpret_cast<void *>(ref));
-}
-
-struct SourceLease {
-  uint32_t ticket = 0, nextTicket = 0, generation = 0;
-  uint64_t until = 0, renewedUntil = 0;
-  bool revoking = false;
-  bool begin(uint32_t owner, uint64_t now)
-  {
-    ticket = ++nextTicket;
-    generation = owner;
-    revoking = false;
-    renewedUntil = 0;
-    until = now + 10000;  // admission budget, before releasing DWC3
-    if (renew(now)) return true;
-    ticket = 0;
-    return false;
-  }
-  bool renew(uint64_t now)
-  {
-    if (renewedUntil > now + 7000) return true;
-    if (!piano_usbc_source_request(generation, ticket, now + 8000)) return false;
-    renewedUntil = now + 8000;
-    return true;
-  }
-  bool check()
-  {
-    if (!ticket) return true;
-    PianoUsbcObservation observed = {};
-    piano_usbc_observation(&observed);
-    const uint64_t now = nowMs();
-    if (valid(observed, now) && renew(now)) return true;
-    revoke();
-    return false;
-  }
-  bool valid(const PianoUsbcObservation &observed, uint64_t now) const
-  {
-    return generation == observed.generation && piano_usbc_source_valid(&observed, ticket, now);
-  }
-  void revoke()
-  {
-    if (ticket && !revoking) revoking = piano_usbc_source_request(generation, ticket, 0) != 0;
-  }
-  bool confirmRetired()
-  {
-    if (!ticket) return true;
-    PianoUsbcObservation observed = {};
-    piano_usbc_observation(&observed);
-    if (observed.source_retired != ticket) return false;
-    ticket = 0;
-    return true;
-  }
-  bool retire()
-  {
-    if (!ticket) return true;
-    revoke();
-    const uint64_t end = nowMs() + 2000;
-    do {
-      if (confirmRetired()) return true;
-      IOSleep(20);
-    } while (nowMs() < end);
-    return false;
-  }
-};
-
-ControllerLoan gLoan;
-bool gReturnSafe = true;
-const char *gLoanFailure = "none";
-
-struct HostStartWitness {
-  SourceLease &source;
-  QmpLoanLease &lease;
-  const HostRoute &route;
-  uint64_t panAfter;
-  bool sinkHost, required;
-
-  bool current()
-  {
-    if (hostSleeping() || !source.check()) return false;
-    if (!required) return true;
-    PianoUsbcObservation observed{};
-    piano_usbc_observation(&observed);
-    PortWitnesses witness;
-    const uint64_t now = nowMs();
-    if (!observePort(witness, observed, now) || !observedHostPowerReady(observed, now)) return false;
-    const PortView view = portView(witness);
-    if (!hostGate(true, view, sinkHost)) return false;
-    PianoUsbcPlan plan{};
-    piano_usbc_plan(&plan);
-    HostRoute latest{observed.generation, view.vbus, 0, plan.mux,
-                     plan.version == PIANO_USBC_PLAN_VERSION ? plan.epoch : 0};
-    if (gSw.strict && !liveStrictGate(true, witness, sinkHost, observed.generation, panAfter,
-                                     &latest, false, nullptr, ownLeaseBits(lease))) return false;
-    if (!gSw.strict && lease.usb3) latest.orientation = view.orientation;
-    return route.matches(latest) && (!lease.usb3 || latest.mux != pianoucsi::kMuxDp4);
-  }
-};
-
-void loanFailure(const char *step)
-{
-  gLoanFailure = step;
-  note("usb-a2d loan FAIL step=%s stage=%d now-ms=%llu deadline-ms=%llu [PianoUsbLoanA2d]", step,
-       piano_usbhost_stage, (unsigned long long)nowMs(), (unsigned long long)gLoan.deadline);
+  if (!ok) note("the SMMU domain of PianoDwc3 is not ready (bank %u ASID %u fault %08x)", info.bank, info.asid, info.fsr);
+  return ok;
 }
 
 // ---- the live host session (the switch's "host")
 struct LiveHost {
   bool active = false;
-  bool needsAppleReturn = false;
-  bool appleStartPending = false;
-  SwitchResult sw;
-  Xhci x;
-  AppleWatch apple;
-  uint64_t nextWatch = 0, nextSafety = 0;
-  unsigned sessions = 0;
+  bool usb3 = false;   // on the combo PHY's USB 3 half as well
   Eusb2Repeater repeater;
   RepeaterSpmi repeaterBus;
-  bool repeaterArmed = false;   // machdep.piano_usbc.repeater as the loan began (its exit restores what its entry forced)
-  QmpSession qmp;               // the session's SuperSpeed bring-up (piano-usbhost-qmp-init=1; empty otherwise)
+  SwitchResult sw;
+  Xhci x;
+  uint64_t start = 0;
+  unsigned sessions = 0;
+  bool returned = true;   // the last one's controller runs the gadget again
 };
 LiveHost gLive;
 
-// What the loan's repeater pass left behind (the clock force, the board's tuning): what restore must undo.
-void noteRepeaterState(const Eusb2Repeater &rep)
+// The eUSB2 repeater as the board's host mode has it (Linux's tuning for piano, and its clock forced), and as found after the session.
+// A session without it still enumerates full and high speed devices with a shorter eye: no reason to have none.
+void repeaterHost(LiveHost &h, bool host)
 {
-  if (!rep.pending()) {
-    note("eUSB2 repeater: nothing owed");
-    return;
-  }
-  char line[128];
-  size_t n = size_t(snprintf(line, sizeof line, "eUSB2 repeater: as found %u register(s) owed:", unsigned(rep.readCount())));
-  for (unsigned i = 0; i < kRepHostTuneCount && n < sizeof line; ++i) {
-    const auto t = rep.tuned(i);
-    if (!t.stored) continue;
-    const size_t left = sizeof line - n;
-    if (left > 1 + 11) n += size_t(snprintf(line + n, left, " [%02x] %02x>%02x", t.reg, t.found, t.value));
-  }
-  note("%s", line);
-}
-
-bool liveRestoreRepeater(LiveHost &h)
-{
-  if (!h.repeaterArmed) return true;
-  if (!h.repeater.restore(h.repeaterBus)) {
-    note("eUSB2 repeater: pre-loan clock force or tuning unconfirmed; device reclaim forbidden");
-    return false;
-  }
+  const char *failure = nullptr;
+  if (!host && !h.repeater.pending()) return h.repeaterBus.close();
+  if (!h.repeaterBus.open()) failure = "its bus";
+  else if (!host) failure = h.repeater.restore(h.repeaterBus) ? nullptr : "not as found";
+  else if (!h.repeater.enter(true, h.repeaterBus)) failure = "its clock";
+  else if (!h.repeater.tune(h.repeaterBus)) failure = "its tuning";
+  if (failure) note("eUSB2 repeater, %s: %s", host ? "host" : "back", failure);
   h.repeaterBus.close();
-  return true;
 }
 
-bool liveHostEnd(LiveHost &h)
+// The core in the device role on the UTMI clock, and then nothing needs the USB 3 PHY.
+void liveBack(LiveHost &h)
 {
-  return hostEndWithQmp(h.qmp, h.sw) && liveRestoreRepeater(h);
+  if (h.sw.stores) deviceRole(h.sw);
+  gPhy.off(kPhyUsb3);
+  h.usb3 = false;
+  repeaterHost(h, false);
 }
 
-// Switch to host mode and start Apple's xHCI.
-// orientation: the loan route's Type-C witness (1 normal, 2 reverse, 0 unknown): a SuperSpeed loan brings the QMP USB3 PHY up
-// with it (piano-usbhost-qmp-init=1); anything else is the plain UTMI loan, byte-identical to before.
-bool liveUp(LiveHost &h, HostStartWitness &witness)
+// Host mode now: the PHY, the switch, then Apple's xHCI on the nub. Null, or what did not work; the controller is stopped then.
+// orientation: the plug's when USB 3 may have two lanes; -1 without. High speed needs no PHY of ours, so it remains when that fails.
+const char *liveUp(LiveHost &h, int orientation)
 {
-  SourceLease &source = witness.source;
-  const unsigned orientation = witness.lease.usb3 ? witness.route.orientation : 0;
-  h.qmp = {};
   h.sessions++;
-  gReturnSafe = true;
-  if (hostSleeping() || !gLoan.deadline || nowMs() >= gLoan.deadline) { loanFailure("loan-deadline"); return false; }
-  if (!loanDmaReady()) { loanFailure("shared-domain"); return false; }
-  if (!controllerClassPresent()) { loanFailure("apple-class"); return false; }
-  note("hand-off: host session %u: switch, then Apple's xHCI on the nub", h.sessions);
-  gHostDeadline = gLoan.deadline;
-  h.repeaterArmed = gSw.repeater;
-  if (h.repeaterArmed && (!h.repeaterBus.open() || !h.repeater.enter(true, h.repeaterBus))) {
-    loanFailure("repeater-host-force");
-    gReturnSafe = liveRestoreRepeater(h);
-    return false;
+  h.usb3 = orientation >= 0 && gPhy.on(kPhyUsb3, false, orientation == 1);
+  note("host session %u: %s%s", h.sessions, h.usb3 ? orientation ? "USB 3, reverse" : "USB 3, normal" : "high speed: ",
+       h.usb3 ? "" : orientation < 0 ? "no lanes for USB 3" : gPhy.failure);
+  traceStep(trace::kSwitch);
+  repeaterHost(h, true);
+  if (!hostSwitchLogged(h.sw, h.usb3)) {
+    liveBack(h);
+    return "the role switch";
   }
-  if (h.repeaterArmed && !h.repeater.tune(h.repeaterBus)) {
-    // The board's host tuning is a setting of the loan, not a gate: what was stored is owed its as-found value, and an
-    // unconfirmed restore (not this) is what holds the loan.
-    loanFailure("repeater-host-tune");
-    noteRepeaterState(h.repeater);
-    gReturnSafe = liveRestoreRepeater(h);
-    return false;
-  }
-  if (h.repeaterArmed) noteRepeaterState(h.repeater);
-  if (!hostSwitchLogged(h.sw)) {
-    loanFailure("dwc3-role-switch");
-    gReturnSafe = h.sw.stores ? liveHostEnd(h) : liveRestoreRepeater(h);
-    return false;
-  }
-  if (orientation && gArgs.qmpInit) {
-    // The SuperSpeed loan: the PHY brought up on the loan route's orientation. The xHCI starts only on a locked PHY or a
-    // verified UTMI unwind (a failed ready poll that really read back on UTMI): anything else aborts the session here -
-    // a programmed-but-unconfirmed PHY must not start xHCI, and it still owes its teardown (liveHostEnd runs it; when the
-    // teardown does not confirm either, the controller is held for its boot guard).
-    h.qmp.locked = qmpUpLogged(h.qmp, orientation == 2);
-    if (!qmpXhciAllowed(h.qmp.up)) {
-      loanFailure("qmp-bring-up");
-      gReturnSafe = liveHostEnd(h);
-      return false;
-    }
-    if (h.qmp.up.fallback && !witness.lease.fallbackToUsb2(piano_usbc_combo_lease)) {
-      loanFailure("qmp-utmi-lease");
-      gReturnSafe = liveHostEnd(h);
-      return false;
-    }
-  }
-  h.x = readHostCaps();
+  const char *failure = nullptr;
+  h.x = readCaps(gHal);
   if (!h.x.sane) {
-    stage(-11, "the capability words are not an xHCI's");
-    loanFailure("xhci-capabilities");
-    gReturnSafe = liveHostEnd(h);
-    return false;
+    failure = "the capability words are not an xHCI's";
+  } else {
+    traceStep(trace::kApple);
+    if (!appleUpTraced(h.x)) failure = "Apple's driver did not start";
+    const uint64_t op = opAt(h.x), readyEnd = nowMs() + 1000;
+    while (!failure && (gHal.rd(op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd) IOSleep(10);
+    bool powered = true;
+    for (unsigned i = 1; i <= h.x.maxPorts && !failure; ++i) powered &= !h.x.ppc || (gHal.rd(portscAt(h.x, i)) & kPortPp);
+    if (!failure && (gHal.rd(op + kOpUsbSts) & kUsbStsHalted)) failure = "the controller does not run";
+    if (!failure && !powered) failure = "a root port has no power";
+    appleLine(h.x, failure ? "not ready" : "ready");
+    if (failure) appleDown(h.x);
   }
-  gNubIrq.clockPage = pageVa(pianohw::kGcc + pianohw::kGccUsb30Gdsc);
-  if (!gNubIrq.clockPage || (gStrict && !pageVa(kXhci))) {
-    loanFailure("xhci-overcurrent-watch");
-    gReturnSafe = liveHostEnd(h);
-    return false;
+  if (failure) {
+    liveBack(h);
+    return failure;
   }
-  if (!witness.current()) {
-    loanFailure("role-witness-before-apple");
-    gReturnSafe = liveHostEnd(h);
-    return false;
-  }
-  configureNubCompletion(h.x, true);
-  const int started = nowMs() >= gLoan.deadline ? 0 : appleUpBounded(gLoan.deadline,
-      [](void *context) { return static_cast<HostStartWitness *>(context)->current(); }, &witness);
-  h.needsAppleReturn = true;
-  if (started != 1) {
-    loanFailure(started < 0 ? "apple-start-unconfirmed" : "apple-start");
-    source.revoke();
-    h.appleStartPending = started < 0;
-    return false;
-  }
-  const XhciAt at = xhciAt(h.x);
-  const uint64_t readyEnd = nowMs() + 1000;
-  while ((gHal.rd(at.op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd && nowMs() < gLoan.deadline) IOSleep(10);
-  bool portsPowered = h.x.maxPorts != 0;
-  for (unsigned i = 1; i <= h.x.maxPorts; ++i) {
-    const uint32_t port = gHal.rd(portscAt(h.x, i));
-    portsPowered &= !h.x.ppc || (port & kPortPp);
-    portLine(h.x, i, port, "Apple root port:");
-  }
-  const uint32_t cmd = gHal.rd(at.op + kOpUsbCmd), sts = gHal.rd(at.op + kOpUsbSts);
-  const char *notReady = !witness.current() ? "role-witness-after-apple" :
-                        (sts & (kUsbStsHce | kUsbStsHse | kUsbStsCnr)) ? "apple-usbsts" :
-                        !(cmd & kUsbCmdRun) ? "apple-run" : (sts & kUsbStsHalted) ? "apple-halted" :
-                        !portsPowered ? "apple-root-power" : nowMs() >= gLoan.deadline ? "apple-ready-deadline" : nullptr;
-  if (notReady) {
-    note("usb-a2d Apple ready USBCMD %08x USBSTS %08x ports %u PPC %u powered %u", cmd, sts, h.x.maxPorts, h.x.ppc, portsPowered);
-    loanFailure(notReady);
-    source.revoke();
-    return false;
-  }
-  const AppleDmaReadback dma = appleDmaReadback(gHal, h.x);
-  const char *dmaFailure = dma.failure(h.x);
-  note("usb-a2d Apple DMA readable-covered %u DCBAAP %#llx ERSTBA %#llx ERDP %#llx CRCR-raw %#llx (pointer read-as-zero; not an address) [PianoUsbDmaReadbackA2d]",
-       !dmaFailure, (unsigned long long)dma.dcbaap, (unsigned long long)dma.erstba, (unsigned long long)dma.erdp, (unsigned long long)dma.crcr);
-  if (dmaFailure) {
-    loanFailure(dmaFailure);
-    source.revoke();
-    return false;
-  }
-  appleWatchBegin(h.x, h.apple);
-  if (!witness.current() || (h.qmp.locked && !piano_usbc_combo_lease.publishUsb3(h.qmp.flipped))) {
-    loanFailure("role-witness-before-publication");
-    source.revoke();
-    return false;
-  }
+  traceStep(trace::kAppleUp);
+  gTraceFastUntil = nowMs() + 10000;
   h.active = true;
-  gLoan.started();
-  note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
-  const uint64_t start = nowMs();
-  h.nextWatch = start + gArgs.period;
-  h.nextSafety = start + 100;
-  return true;
+  h.start = nowMs();
+  return nullptr;
 }
 
-const char *returnCheckpointName(ReturnCheckpoint checkpoint)
+void liveDown(LiveHost &h)
 {
-  constexpr const char *names[] = {"apple-start", "dp-release", "terminate-launch", "terminate",
-                                  "iokit-retire", "irq-drain", "xhci-stop", "qmp-down", "device-role/repeater",
-                                  "source-retire", "dwc3-reclaim", "dwc3-completion", "lease-release", "complete"};
-  return names[static_cast<unsigned>(checkpoint)];
+  if (!h.active) return;
+  h.active = false;
+  traceStep(trace::kReturn);
+  note("host session %u ends after %llu s", h.sessions, (unsigned long long)((nowMs() - h.start) / 1000));
+  appleLine(h.x, "at the end");
+  appleDown(h.x);
+  liveBack(h);
 }
 
-struct ReturnDiagnostics {
-  uint32_t serial = 0;
-  uint32_t dwc3State = pianousb::kHoReleased;
-  uint64_t terminateAt = 0;
-  ReturnCheckpoint last = ReturnCheckpoint::complete;
-  ReturnMilestones jobMarks, terminateMarks;
-
-  void begin(IOService *self)
-  {
-    const uint32_t next = serial + 1;
-    *this = {};
-    serial = next;
-    self->setProperty("piano-usbhost-return-apple", "terminate not issued");
-    self->setProperty("piano-usbhost-return-hardware", "awaiting return readback");
-  }
-
-  uint64_t deadline(const ControllerReturn &job) const
-  {
-    if (!job.pending()) return 0;
-    const uint64_t total = jobMarks.deadline(job.began, kReturnMilestonesMs);
-    if (!terminateAt || job.checkpoint > ReturnCheckpoint::retired) return total;
-    const uint64_t apple = terminateMarks.deadline(terminateAt, kTerminateMilestonesMs);
-    return apple && (!total || apple < total) ? apple : total;
-  }
-};
-
-void publishReturnApple(IOService *self, uint32_t job, bool objectsLive)
+// The controller given back to PianoDwc3. Whether the gadget runs again.
+bool giveBack()
 {
-  constexpr const char *checkpoints[] = {"queued", "media-check", "portHoldEnd", "IOService::terminate", "done"};
-  constexpr const char *results[] = {"pending", "accepted", "refused", "media-deferred", "launch-failed"};
-  const auto result = appleTerminateResult();
-  const unsigned worker = __atomic_load_n(&gAppleTerminateCheckpoint, __ATOMIC_ACQUIRE);
-  char line[340];
-  if (objectsLive) {
-    const ServiceRetirement nub = serviceRetirement(gNub), xhci = serviceRetirement(gAppleXhci);
-    snprintf(line, sizeof line,
-             "job %u result %u/%s worker %s nub-id %#llx inactive %u client %u provider %u xhci-id %#llx inactive %u client %u provider %u",
-             job, unsigned(result), results[unsigned(result)], checkpoints[worker],
-             gNub ? gNub->getRegistryEntryID() : 0ULL, nub.inactive, nub.client, nub.provider,
-             gAppleXhci ? gAppleXhci->getRegistryEntryID() : 0ULL, xhci.inactive, xhci.client, xhci.provider);
-    self->setProperty("piano-usbhost-return-apple", line);
-    note("usb-a2b return Apple %s", line);
-  }
-  const auto &irq = gNubIrq;
-  note("usb-a2b return job %u IRQ enabled %u inflight %u quiescing %u entries %llu rescues %llu holds-last %u",
-       job, irq.gate.enabled(), __atomic_load_n(&irq.gate.inFlight, __ATOMIC_SEQ_CST), irq.gate.quiescing(),
-       (unsigned long long)__atomic_load_n(&irq.entries, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&irq.rescues, __ATOMIC_RELAXED), portHoldsHeld());
+  gLive.returned = dwc3Ask(pianousb::kAskReclaim, 5000) == pianousb::kHoDevice;
+  if (gLive.returned) gTrace.end();
+  return gLive.returned;
 }
 
-void publishReturnHardware(IOService *self, const ControllerReturn &job, const ReturnDiagnostics &diag, bool allowMmio)
+// The controller borrowed from PianoDwc3 and run as a host.
+enum class Start : uint8_t { host, failed, busy };   // failed: not again on this connection; busy: ask again
+Start hostStart(IOService *self, int orientation)
 {
-  using namespace pianohw;
-  const auto read = [allowMmio](uint64_t address, bool phy = false) {
-    uint32_t word = 0;
-    return allowMmio && qmpGatedRead(gHal, address, word, phy) ? word : UINT32_MAX;
-  };
-  const uint32_t gctl = read(kDwc3 + kGctl), gsts = read(kDwc3 + kGsts);
-  const uint32_t qgeneral = read(kQscratch + kQsGeneralCfg);
-  const uint32_t extra = read(kQscratch + kQscratchExtraInp);
-  const uint32_t hs = read(kQscratch + kQsHsPhyCtrl), ss = read(kQscratch + kQsSsPhyCtrl);
-  const uint32_t pipe = read(kGcc + kGccUsb3PhyPipeMux);
-  const uint32_t mode = read(kQmp + kDpComPhyMode, true), typec = read(kQmp + kDpComTypec, true);
-  const uint32_t pcs = read(kQmp + kPcs + kPcsStatus1, true);
-  const uint32_t pcsStart = read(kQmp + kPcs + kPcsStart, true), pcsPower = read(kQmp + kPcs + kPcsPowerDown, true);
-  char line[340];
-  snprintf(line, sizeof line, "job %u %s GCTL %08x GSTS %08x QS general/HS/SS/extra %08x/%08x/%08x/%08x "
-           "PIPE %08x QMP mode/TypeC/PCS/start/power %08x/%08x/%08x/%08x/%08x",
-           diag.serial, returnCheckpointName(job.checkpoint), gctl, gsts, qgeneral, hs, ss, extra, pipe,
-           mode, typec, pcs, pcsStart, pcsPower);
-  self->setProperty("piano-usbhost-return-hardware", line);
-  note("usb-a2b return readback %s", line);
-  if (gctl == UINT32_MAX || prtcap(gctl) != kPrtcapHost || !gLive.x.sane) return;
-  const XhciAt at = xhciAt(gLive.x);
-  const auto pointer = [&read](uint64_t address) {
-    const uint32_t low = read(address), high = read(address + 4);
-    return ((unsigned long long)high << 32) | low;
-  };
-  note("usb-a2b return job %u xHCI USBCMD %08x USBSTS %08x DCBAAP %#llx ERSTBA %#llx ERDP %#llx CRCR-raw %#llx",
-       diag.serial, read(at.op + kOpUsbCmd), read(at.op + kOpUsbSts), pointer(at.op + kOpDcbaap),
-       pointer(at.rt + kRtIr0 + kIrErstba), pointer(at.rt + kRtIr0 + kIrErdp), pointer(at.op + kOpCrcr));
+  using namespace pianousb;
+  if (!sharedDomain() || !appleGone()) return Start::busy;   // XNU ends a terminate after 15 s at most
+  gTrace.begin(nowMs());
+  gTraceFastUntil = 0;
+  traceStep(trace::kRelease);
+  uint32_t st = dwc3Ask(kAskRelease, 2000);
+  // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent (or reclaimed
+  // below when the start fails), never left parked.
+  if (st == kHoDevice || st == kHoReleasing) st = dwc3Ask(kAskCancel, 5000);
+  if (st == kHoDevice || st == kHoStarting || st == kHoReclaiming) {
+    gTrace.end();
+    note("no host session yet: %s", handoffStateName(st));
+    return Start::busy;
+  }
+  const bool lent = handoffCoreFree(true, st);
+  const char *failure = lent ? nullptr : handoffStateName(st);
+  if (!failure) {
+    traceStep(trace::kReleased);
+    failure = liveUp(gLive, orientation);
+  }
+  if (!failure) return Start::host;
+  const char *role = giveBack() ? "device" : "no role";
+  note("host session %u FAILED: %s; %s", gLive.sessions, failure, role);
+  publishLoan(self, "failed", role);
+  // Never lent: PianoDwc3 itself had failed, which the return has just repaired.
+  return !lent && gLive.returned ? Start::busy : Start::failed;
 }
 
-void publishReturn(IOService *self, const ControllerReturn &job, const ReturnDiagnostics &diag, const SourceLease &source,
-                   const char *event, unsigned threshold = 0)
+bool hostStop(IOService *self, const char *end)
 {
-  PianoUsbcPlan plan{};
-  PianoUsbcObservation observed{};
-  PianoUsbcDpObservation dpObserved{};
-  piano_usbc_plan(&plan);
-  piano_usbc_observation(&observed);
-  piano_usbc_dp_observation(&dpObserved);
-  const uint64_t now = nowMs();
-  const char *state = job.pending() ? "returning" : job.outcome == ReturnStep::held ? "held" :
-                      job.outcome == ReturnStep::deferred ? "media-deferred" : "device";
-  char line[356];
-  snprintf(line, sizeof line, "job %u host-session %u %s %s checkpoint %s at-ms %llu elapsed-ms %llu threshold-ms %u "
-           "end %s forced %u lease %#x dwc3 %u terminate-ms %llu source-owned/permit/retired %u/%u/%u",
-           diag.serial, gLive.sessions, state, event, returnCheckpointName(job.checkpoint), (unsigned long long)now,
-           (unsigned long long)(now - job.began), threshold, loanEndName(job.end), job.force, piano_usbc_combo_lease.word(),
-           diag.dwc3State, (unsigned long long)(diag.terminateAt ? now - diag.terminateAt : 0),
-           source.ticket, observed.source_ticket, observed.source_retired);
-  self->setProperty("piano-usbhost-return", line);
-  note("usb-a2b return %s", line);
-  note("usb-a2b return job %u at-ms %llu PAN %u plan-seq %u mux %u epoch %llu UCSI gen %u seq %u request %llu/%llu partner %u data %u power %u",
-       diag.serial, (unsigned long long)now, plan.pans, plan.seq, plan.mux, (unsigned long long)plan.epoch,
-       observed.generation, observed.seq, (unsigned long long)dpObserved.status_request,
-       (unsigned long long)dpObserved.committed_status_request, plan.partner, plan.data, plan.power);
+  liveDown(gLive);
+  const char *role = giveBack() ? "device" : "no role";
+  note("host session %u: END %s, %s", gLive.sessions, end, role);
+  publishLoan(self, end, role);
+  return gLive.returned;
 }
 
-void reportReturnWait(IOService *self, const ControllerReturn &job, ReturnDiagnostics &diag, const SourceLease &source, bool allowMmio)
+// The plug's side for USB 3's two lanes: 0, 1, or -1 when a display has all four or nobody knows. The firmware tells it with an
+// alternate mode only; the orientation line says it for any plug.
+int usb3Orientation(const PortPins &pins)
 {
-  const uint64_t now = nowMs();
-  while (const auto threshold = diag.jobMarks.due(now - job.began, kReturnMilestonesMs)) {
-    publishReturn(self, job, diag, source, "pending", threshold);
-    if (diag.terminateAt) publishReturnApple(self, diag.serial, job.checkpoint <= ReturnCheckpoint::stop);
-    publishReturnHardware(self, job, diag, allowMmio);
-  }
-  if (diag.terminateAt && job.checkpoint <= ReturnCheckpoint::retired) {
-    while (const auto threshold = diag.terminateMarks.due(now - diag.terminateAt, kTerminateMilestonesMs)) {
-      publishReturn(self, job, diag, source, "apple-pending", threshold);
-      publishReturnApple(self, diag.serial, true);
-    }
-  }
+  const uint8_t lanes = pins.displayLanes();
+  if (lanes) return lanes == 4 ? -1 : pins.now.orientation;
+  const uint32_t level = load(tlmmIo(kGpioOrientation));
+  return level == UINT32_MAX ? -1 : int(level & 1);
 }
 
-// Executed on the port worker. Apple termination and DWC3 reclaim have their
-// own completion owners. Waiting here leaves the connector event loop running.
-ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, ReturnDiagnostics &diag, LiveHost &h,
-                          SourceLease &source, QmpLoanLease &lease)
-{
-  constexpr auto pending = ReturnStep::pending, passed = ReturnStep::passed, held = ReturnStep::held;
-  switch (checkpoint) {
-  case ReturnCheckpoint::appleStart:
-    if (h.appleStartPending && !__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE)) return pending;
-    h.appleStartPending = false;
-    return passed;
-  case ReturnCheckpoint::dp:
-    // Set changing before inspecting DP's pin. This also bars a fresh DP2 user.
-    return !lease.usb3 || piano_usbc_combo_lease.retireUsb3(lease.flipped == 2) ? passed : pending;
-  case ReturnCheckpoint::launch:
-    if (!gHal.glueClocked()) return pending;
-    diag.terminateAt = nowMs();
-    return startAppleTerminate(job.force) ? passed : held;
-  case ReturnCheckpoint::terminate:
-    switch (appleTerminateResult()) {
-    case TerminateResult::pending: return pending;
-    case TerminateResult::accepted: return passed;
-    case TerminateResult::mediaDeferred: return ReturnStep::deferred;
-    default: return held;
-    }
-  case ReturnCheckpoint::retired:
-    return serviceRetirement(gNub).retired() && serviceRetirement(gAppleXhci).retired() ? passed : pending;
-  case ReturnCheckpoint::drain:
-    return gNubIrq.gate.teardownDrained(nubSyncLine) && nubRouteDrained() ? passed : pending;
-  case ReturnCheckpoint::stop:
-    if (!gHal.glueClocked()) return pending;
-    if (!appleStop(h.x)) return held;
-    h.active = false;
-    return passed;
-  case ReturnCheckpoint::phy:
-    qmpDownLogged(h.qmp);
-    return h.qmp.tried ? held : passed;
-  case ReturnCheckpoint::role:
-    return hostEnd(h.sw) && liveRestoreRepeater(h) ? passed : held;
-  case ReturnCheckpoint::source:
-    source.revoke();
-    return source.confirmRetired() ? passed : pending;
-  case ReturnCheckpoint::reclaim: {
-    if (hostSleeping()) return pending;
-    const auto ask = job.faultReclaim ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-    const uint32_t state = diag.dwc3State = dwc3Ask(ask, 0, kickPortWorker);
-    return state == pianousb::kHoDevice || state == pianousb::kHoReclaiming ? passed : held;
-  }
-  case ReturnCheckpoint::waitReclaim: {
-    const uint32_t state = diag.dwc3State = dwc3Ask(pianousb::kAskState, 0);
-    if (state == pianousb::kHoReclaiming) return pending;
-    return state == pianousb::kHoDevice ? passed : held;
-  }
-  case ReturnCheckpoint::lease:
-    lease.releaseUsb2Host(piano_usbc_combo_lease);
-    return lease.releaseUsb3(piano_usbc_combo_lease) ? passed : pending;
-  case ReturnCheckpoint::complete:
-    return passed;
-  }
-  return held;
-}
-
-void advanceReturn(IOService *self, ControllerReturn &job, ReturnDiagnostics &diag, SourceLease &source,
-                   QmpLoanLease &lease, RoleSwitch &rs, bool detached, const HostRoute &loanRoute, const HostRoute &currentRoute)
-{
-  job.detached |= detached;
-  if (job.detached || loanRoute.generation != currentRoute.generation || loanRoute.epoch != currentRoute.epoch ||
-      __atomic_load_n(&gNubIrq.overcurrent, __ATOMIC_ACQUIRE)) job.force = true;
-  if (job.force) source.revoke();
-  else if (job.checkpoint <= ReturnCheckpoint::stop && source.ticket && (!gHal.glueClocked() || !source.check())) {
-    job.force = true;
-    source.revoke();
-  }
-  reportReturnWait(self, job, diag, source, true);
-  job.advance([&](ReturnCheckpoint checkpoint) {
-    const bool entering = checkpoint != diag.last;
-    if (entering) {
-      diag.last = checkpoint;
-      publishReturn(self, job, diag, source, "checkpoint");
-      if (diag.terminateAt && checkpoint >= ReturnCheckpoint::terminate && checkpoint <= ReturnCheckpoint::stop)
-        publishReturnApple(self, diag.serial, true);
-      if (checkpoint == ReturnCheckpoint::dp || checkpoint == ReturnCheckpoint::launch || checkpoint == ReturnCheckpoint::source)
-        publishReturnHardware(self, job, diag, true);
-    }
-    const auto result = liveReturnStep(checkpoint, job, diag, gLive, source, lease);
-    if (entering && checkpoint == ReturnCheckpoint::dp && result == ReturnStep::pending)
-      publishReturn(self, job, diag, source, "waiting-for-dp");
-    return result;
-  });
-  if (job.pending()) return;
-  publishReturn(self, job, diag, source, "finished");
-  if (diag.terminateAt && job.checkpoint <= ReturnCheckpoint::stop) publishReturnApple(self, diag.serial, true);
-  publishReturnHardware(self, job, diag, true);
-  if (job.outcome == ReturnStep::deferred) {
-    if (gLive.qmp.locked) piano_usbc_combo_lease.publishUsb3(gLive.qmp.flipped);
-    gLoan.deferReturn();  // the worker found media before releasing holds or invoking terminate
-    return;
-  }
-  __atomic_store_n(&gReleaseState, 0u, __ATOMIC_RELEASE);
-  const bool reclaimed = job.outcome == ReturnStep::passed;
-  if (!reclaimed) source.revoke();
-  gLoan.returned(reclaimed, reclaimed, reclaimed);
-  if (!job.failedStart) {
-    rs.done(SwitchAction::toDevice, reclaimed);
-    rs.failedThisConnection = loanEndBars(job.end, gLoan.diagnostic) && !job.detached;
-  }
-  if (reclaimed) {
-    if (job.end == LoanEnd::role || job.end == LoanEnd::relay) {
-      rs.rearm(nowMs());
-      gLoan.retryAdmission();
-    } else if (job.failedStart && !rs.failedThisConnection) gLoan.retryAdmission();
-    piano_usbc_combo_lease.hostReturned();
-    kickPortWorker();  // Re-evaluate the current connector after releasing the old loan.
-  }
-  note("usb-a2b loan RETURN %s", reclaimed ? "device" : "FAILED held for boot guard");
-}
-
-// ---- the published view
-const char *orientationWord(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
-
-const char *controllerReadout(const RoleSwitch &rs)
-{
-  switch (gLoan.phase) {
-  case LoanPhase::returning: return "returning";
-  case LoanPhase::parked: return "parked";
-  case LoanPhase::held: return "held";
-  default: return roleName(rs.current);
-  }
-}
-
-void publishHandoff(IOService *self, const RoleSwitch &rs)
-{
-  char hand[120];
-  if (!rs.enabled && gLoan.phase == LoanPhase::idle)
-    snprintf(hand, sizeof hand, "off (piano-usbhost-handoff=0)");
-  else
-    snprintf(hand, sizeof hand, "Apple's xHCI: controller %s, %u to host, %u to device, %u failed",
-             controllerReadout(rs), rs.toHost, rs.toDevice, rs.failures);
-  self->setProperty("piano-usbhost-handoff", hand);
-}
-
-void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const PortView &v,
-                 const RoleSwitch &rs, char *line, size_t size)
+// What the port's facts say, in the log and the registry when it changed.
+void portLine(IOService *self, const pianoucsi::ConnectorStatus *s, const PortPins &pins, bool hosting)
 {
   using namespace pianoucsi;
-  char ucsi[200];
-  if (!ucsiOn) snprintf(ucsi, sizeof ucsi, "off (level 3: port notifications only)");
-  else
-    snprintf(ucsi, sizeof ucsi, "PianoPower owns UCSI: %s [PianoUsbUcsiSharedA2c]", w.ucsiReady ? "fresh" : "waiting/stale");
-  self->setProperty("piano-usbhost-ucsi", ucsi);
-  char port[220];
-  if (!v.known) snprintf(port, sizeof port, "unknown (no witness yet)");
-  else if (!v.connected) snprintf(port, sizeof port, "nothing attached");
-  else
-    snprintf(port, sizeof port, "%s%s%s, %s, %s", w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "a partner",
-             w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagUsb) ? " (USB)" : "", w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagAltMode) ? " (alt mode)" : "",
-             v.vbus == 1 ? "we source VBUS" : v.vbus == 0 ? "we sink" : "power direction unknown",
-             w.ucsiReady ? powerModeName(w.ucsi.powerMode) : w.panSeen ? muxName(w.pan.mux) : "-");
-  self->setProperty("piano-usbhost-port", port);
-  char orient[160];
-  snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, gpio61 %s, PMIC %s)%s", orientationWord(v.orientation),
-           !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
-           orientationWord(v.gpioO), orientationWord(v.pmicO), v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
-  self->setProperty("piano-usbhost-orientation", orient);
-  self->setProperty("piano-usbhost-role", roleName(v.role.role));
-  self->setProperty("piano-usbhost-role-why", v.role.why);
-  self->setProperty("piano-usbhost-vbus", v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-");
-  publishHandoff(self, rs);
-  snprintf(line, size, "ucsi %s | port %s | orientation %s%s | vbus %s | role %s | hand-off %s",
-           !ucsiOn ? "off" : w.ucsiReady ? "shared fresh" : "shared waiting/stale",
-           !v.known ? "?" : !v.connected ? "empty" : w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "connected",
-           orientationWord(v.orientation), v.orientationKnown && !v.agree ? " (DISAGREE)" : "",
-           v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-", roleName(v.role.role),
-           !rs.enabled && gLoan.phase == LoanPhase::idle ? "off" : controllerReadout(rs));
-  self->setProperty("piano-usbhost-summary", line);
+  static char last[240];
+  if (!s && last[0]) return;   // the status is being read again after a notification: the next pass has it
+  char line[sizeof last], partner[96] = "status not known", display[48] = "";
+  if (s && !s->connected) strlcpy(partner, "empty", sizeof partner);
+  else if (s)
+    snprintf(partner, sizeof partner, "%s%s%s, %s, %s", partnerTypeName(s->partnerType), s->partnerFlags & kPartnerFlagUsb ? " (USB)" : "",
+             s->partnerFlags & kPartnerFlagAltMode ? " (alt mode)" : "", s->provider ? "we source" : "we sink", powerModeName(s->powerMode));
+  if (pins.now.pin) snprintf(display, sizeof display, ", DisplayPort pin %c%s", '@' + (pins.now.pin & 7), pins.hpd ? ", HPD" : "");
+  snprintf(line, sizeof line, "%s; pins: %s%s%s; controller: %s", partner, muxName(pins.now.mux),
+           pins.now.orientation == 0 ? ", normal" : pins.now.orientation == 1 ? ", reverse" : "", display,
+           !hosting ? "device" : gLive.usb3 ? "USB 3 host" : "high-speed host");
+  if (!strcmp(line, last)) return;
+  strlcpy(last, line, sizeof last);
+  note("port: %s", line);
+  self->setProperty("piano-usbhost-port", line);
 }
 
-// The USB-C presence word for PianoDwc3 (package/PianoDwc3/UsbcPresence.h), on IOResources: created once, then written in place by
-// the port manager alone (word, then the validity deadline with release; PianoDwc3 loads the deadline, then the word, with acquire).
-void publishPresence(uint32_t word, uint64_t now)
+// Runs for the rest of the boot. A pass takes the facts, then sets the switch, then the display, then the USB session, whose start and
+// stop take seconds: a display never waits for one that has not begun.
+void portThread(IOService *self)
 {
-  static pianousb::UsbcPresenceBlock *block;
-  if (!block) {
-    const pianousb::UsbcPresenceBlock first = {pianousb::UsbcPresence::kVersion, 0, 0};
-    OSData *d = OSData::withBytes(&first, sizeof first);
-    if (!d) return;
-    void *bytes = const_cast<void *>(d->getBytesNoCopy());
-    if (!bytes || (reinterpret_cast<uintptr_t>(bytes) & 7u)) {
-      d->release();
-      return;
-    }
-    block = static_cast<pianousb::UsbcPresenceBlock *>(bytes);
-    IOService::publishResource(pianousb::UsbcPresence::kResource, d);
-    d->release();   // IOResources holds it for the boot
-  }
-  __atomic_store_n(&block->word, word, __ATOMIC_RELAXED);
-  __atomic_store_n(&block->validUntilMs, now + pianousb::UsbcPresenceTracker::kTtlMs, __ATOMIC_RELEASE);
-}
-
-// Levels 3 and 4: runs for the rest of the boot.
-void portManager(IOService *self)
-{
-  using namespace pianoucsi;
-  const bool ucsiOn = gArgs.level == 4;
-  const bool testLoan = gArgs.testLoan;
-  const bool realAppleLoan = gArgs.handoff == 6 && !testLoan;
-  stage(40, ucsiOn ? "port manager: connector snapshots and port events from PianoPower"
-                   : "port manager: port notifications from PianoPower");
-  gRx.lock = IOSimpleLockAlloc();
-  if (!gRx.lock) {
-    stage(-40, "could not allocate the port notification lock");
-    return;
-  }
-  if (ucsiOn) piano_usbc_watch_host(kickPortWorker);
-  static const PianoPortClient portClient = {portEvent};
-  const int portSlot = piano_port_events(&portClient, nullptr);
-  note("port: PianoPower port events %s (%u seen before), controller loan %s",
-       portSlot >= 0 ? "registered" : "no slot", piano_port_seen(), gArgs.handoff ? "enabled" : "off");
-  RoleSwitch rs;
-  PortSession session;                      // what a live loan's end follows (PortRole.h)
-  pianousb::UsbcPresenceTracker presence;   // the confirmed detaches, published for PianoDwc3 (levels 4 only: UCSI)
-  uint32_t presenceLogged = ~0u;
-  readSwitches();
-  rs.enabled = gArgs.handoff != 0 && gSw.host != 0;
-  rs.debounceMs = gArgs.debounce;
-  static RelayMessage msg;
-  PortWitnesses w;
-  PortView v;
-  bool ready = false;
-  int lastGateWhy = 0;
-  bool lastSettleWait = false;
-  uint32_t loggedFailures = 0;
-  uint32_t panLogged = 0;
-  uint8_t lastPan[3] = {0xff, 0xff, 0xff};
-  char line[400], lastLine[400] = "";
-  if (realAppleLoan) registerReleaseSysctl();
-  if (gArgs.handoff == 6) {
-    // Resolve the real library closure while CDC still runs. A missing class
-    // must never consume a controller loan or erase its own failure evidence.
-    if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
-    if (testLoan) {
-      registerLoanSysctl();
-      note("usb-host2: real loan OFF (piano-usbhost-test-loan=1: diagnostic sysctl only); piano-usbhost-back=%u s; "
-           "piano-usbhost-sinkhost=%u; no VBUS write [PianoUsbHost2V1]", gArgs.back, gArgs.sinkHost);
-    } else {
-      note(kRealLoanArmedFormat, gArgs.back, gArgs.sinkHost);
-    }
-  }
-  PianoUsbcObservation previous = {};
-  HostRoute loanRoute;
-  QmpLoanLease lease;              // this worker's claim on the lease word: the USB2HOST bit (PIPE=UTMI locked) or, with
-                                   // piano-usbhost-qmp-init=1, the USB3 route (the SuperSpeed PIPE, orientation recorded at
-                                   // claim time; a refused release keeps the claim for the next pass)
-  bool usb3ReleaseStuck = false;   // the release is refused while a DP claim pins the route: noted once, retried every pass
-  LoanEndLog endLog;               // one END line per loan and reason while media defers a voluntary return
-  ControllerReturn job;
-  ReturnDiagnostics returnDiag;
-  uint32_t reportedHost = ~0u;
-  uint64_t reportedEpoch = ~0ull;
-  SourceLease source;
-  bool slept = false;
-  uint64_t panAfter = 0, wakeAt = 0;
-  uint32_t portChangesSeen = 0;
-  stage(41, "port manager: running (event-driven)");
-  bool first = true;   // the properties from the start ("waiting for PianoPower's DSP channel")
+  static const PianoPortClient client = {portEvent};
+  if (piano_port_events(&client, nullptr) < 0) note("no port notifications: PianoPower has no slot left");
+  piano_usbc_watch_host(usbcWake);
+  presenceUpdate();
+  // Resolved while the gadget still runs: a missing class must never cost it.
+  const bool hostable = controllerClassPresent();
+  PortSession session;
   for (;;) {
-    const uint32_t seen = gPortWake.now();
-    const uint32_t portChanges = __atomic_load_n(&gNubIrq.portChanges, __ATOMIC_ACQUIRE);
-    const uint64_t now = nowMs();
-    const bool sleeping = hostSleeping();
-    const LoanPhase oldPhase = gLoan.phase;
-    readSwitches();
-    rs.enabled = gArgs.handoff != 0 && gSw.host != 0;
-    PianoUsbcPlan plan{};
-    piano_usbc_plan(&plan);
-    const uint64_t planEpoch = plan.version == PIANO_USBC_PLAN_VERSION ? plan.epoch : 0;
-    if (sleeping && slept) {
-      // The priority notification was acknowledged. Wait for the full power-on
-      // notification before accessing the controller or refreshing a role.
-      acknowledgeHostSleep(__atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE));
-      if (job.pending()) reportReturnWait(self, job, returnDiag, source, false);
-      portWait(seen, returnDiag.deadline(job));
-      continue;
+    const uint32_t seen = gPort.wake.now();
+    __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
+    IOSimpleLockLock(gPort.lock);
+    const bool asleep = gPort.asleep, sleeping = gPort.sleepPending;
+    gPort.sleepPending = false;
+    IOSimpleLockUnlock(gPort.lock);
+
+    const PortPins pins = portSwitch();
+    const PianoPortDisplay shown = pins.display(!asleep);
+    // A display on lanes a USB 3 session has, or on the other side of the plug: the session ends first, and begins again without them.
+    if (gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
+      session.done(PortSession::Step::stop, hostStop(self, "the display's lanes"));
+      session.later(nowMs());
     }
-    if (!sleeping && slept) {
-      slept = false;
-      __atomic_store_n(&gSleepUnsafe, false, __ATOMIC_RELEASE);
-      if (!gLive.active) wakeAt = panAfter = now;
-      if (gLoan.phase == LoanPhase::parked) {
-        const auto reclaim = gSw.strict ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-        const bool reclaimed = dwc3Ask(reclaim, 5000) == pianousb::kHoDevice;
-        gLoan.returned(true, true, reclaimed);
-        if (reclaimed) {
-          gLoan.retryAdmission();
-          rs.rearm(nowMs());
-        }
-        note("USB host wake: %s", reclaimed ? "PianoDwc3 reclaimed" : "controller held");
-      }
+    if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
+    if (sleeping) {
+      session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
+      self->acknowledgeSetPowerState();
     }
-    bool viewDirty = first;
-    first = false;
-    while (rxPop(msg)) {
-      const PortNotification p = decodePort(msg.data, msg.length);
-      if (!p.ok || p.port != 0) continue;
-      w.panSeen = true;
-      w.pan = p;
-      viewDirty = true;
-      if ((p.orientation != lastPan[0] || p.mux != lastPan[1] || uint8_t(p.svid) != lastPan[2]) || panLogged < 4) {
-        panLogged++;
-        note("port: notification: port %u, orientation %u (%s), mux %u (%s), SVID %#06x%s, %u bytes", p.port, p.orientation,
-             portOrientation(p.orientation) == 0 ? "normal" : portOrientation(p.orientation) == 1 ? "reverse" : "none", p.mux, muxName(p.mux),
-             p.svid, p.svid == kSvidDp ? " (DisplayPort: B8)" : "", msg.length);
-        lastPan[0] = p.orientation;
-        lastPan[1] = p.mux;
-        lastPan[2] = uint8_t(p.svid);
-      }
-    }
-    if (ucsiOn) {
+
+    if (!asleep && !piano_port_stale()) {
+      const uint64_t now = nowMs();
       PianoUsbcObservation observed = {};
       piano_usbc_observation(&observed);
-      const bool fresh = observed.updated_ms >= wakeAt && observePort(w, observed, nowMs());
-      if (!fresh) w.ucsiReady = false;
-      if (gSw.strict && fresh && !w.ucsi.connected && observed.updated_ms >= panAfter) panAfter = observed.updated_ms + 1;
-      if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
-        if (observed.generation != previous.generation) w.panSeen = false;
-        ready = fresh;
-        viewDirty = true;
-        note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [PianoUsbUcsiSharedA2c]",
-             fresh, observed.owned, observed.ready, observed.generation, observed.seq, observed.connector,
-             w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
+      const pianoucsi::ConnectorStatus read = pianoucsi::decodeStatus(observed.status, observed.status_bytes);
+      const pianoucsi::ConnectorStatus *status = piano_usbc_observation_fresh(&observed, now) ? &read : nullptr;
+      const uint32_t presence = gPresence->read();
+      const PortSession::Step step = hostable ? session.step(status, &presence, now) : PortSession::Step::none;
+      if (step == PortSession::Step::start) {
+        const Start started = hostStart(self, usb3Orientation(pins));
+        if (started == Start::busy) session.later(nowMs() + 2000);
+        else session.done(step, started == Start::host);
+      } else if (step == PortSession::Step::stop) {
+        session.done(step, hostStop(self, session.ended ? "unplug" : "role"));
+      } else if (session.ended && !gLive.returned) {
+        note("the controller asked back again: %s", giveBack() ? "device" : "no role");
       }
-      previous = observed;
+      portLine(self, status, pins, session.hosting);
     }
-    // The presence word (UsbcPresence.h) from the committed status only: fresh, and not the prior status PianoPower holds while an
-    // indication resolves. A detach is an empty port that stood kConfirmMs; PianoDwc3 ends its device session on it.
-    if (ucsiOn) {
-      const bool committed = ready && w.ucsiReady && !(previous.host_flags & PIANO_USBC_HOST_STATUS_HELD);
-      const uint32_t word = presence.step(committed, w.ucsi.connected, now);
-      publishPresence(word, nowMs());
-      if (word != presenceLogged) {
-        note("usb-c presence: %s, %u confirmed detaches (for PianoDwc3's device session)", pianousb::UsbcPresence::stateName(word),
-             pianousb::UsbcPresence::detaches(word));
-        presenceLogged = word;
-      }
+
+    // The start of an attached device, sampled for the trace.
+    while (gLive.active && gPort.wake.now() == seen && nowMs() < gTraceFastUntil && gTrace.step < trace::kDevice) {
+      traceSample(gLive.x);
+      gPort.wake.wait(seen, 20);
     }
-    if (viewDirty) {
-      // gpio61 at each status, as ucsi_glink reads it (meaningful with a cable in).
-      const Pins pins = surveyPins(load);
-      w.gpioRead = true;
-      w.gpioHigh = decodePin(pins.orientation.cfg, pins.orientation.io).in;
-      const PortView nv = portView(w);
-      if (nv.role.role != v.role.role || nv.connected != v.connected || nv.known != v.known)
-        note("role: %s: %s%s", roleName(nv.role.role), nv.role.why,
-             !rs.enabled && nv.role.role == Role::host ? " (would switch to host: piano-usbhost-handoff=0)" : "");
-      v = nv;
-      publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
-      if (strcmp(line, lastLine)) {
-        note("port: %s", line);
-        strlcpy(lastLine, line, sizeof lastLine);
-      }
-    }
-    // A diagnostic request is allowed once only after CDC + ssh baseline;
-    // it does not claim to have negotiated VBUS or a Type-C host partner.
-    const bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
-    const bool sinkHost = gArgs.handoff == 6 && gSw.sinkHost;
-    const bool ucsiFresh = ready && w.ucsiReady;
-    const uint32_t portGeneration = previous.generation;
-    const bool roleWitness = hostGate(ucsiFresh, v, sinkHost);
-    const bool powerReady = !realAppleLoan || observedHostPowerReady(previous, nowMs());
-    HostRoute route{portGeneration, v.vbus, 0, 0, planEpoch};
-    const bool needsSource = realAppleLoan && v.vbus == 1;
-    const bool wantsUsb3 = gArgs.qmpInit && v.orientation && (!plan.pan || plan.mux != pianoucsi::kMuxDp4);
-    // G3 (P7): a source loan proceeds only while PianoPower publishes the charging-settled flag: the daily CP/MiPPS
-    // stack stands down for the loan and the reverse gate may arm the boost. Until then the role decision stands but
-    // the ticket waits — charging is never refused, it finishes its stand-down first.
-    const bool powerSettled = !needsSource || sourcePowerSettled(previous, nowMs());
-    const bool holdingStatus = previous.host_flags & PIANO_USBC_HOST_STATUS_HELD;
-    bool noPanAdmit = false;
-    const bool hostWitness = roleWitness && (!needsSource || gSw.source) &&
-        powerReady && (!gSw.strict || liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &route, gLive.active,
-                                                     &noPanAdmit, ownLeaseBits(lease)));
-    // Only a confirmed detach rearms a loan: a fresh status that reads the port empty, or the presence word's count (PortSession).
-    const uint32_t presenceWord = presence.word();
-    const bool presenceDetach = session.follow(ucsiFresh, hostWitness, v.connected, ucsiOn ? &presenceWord : nullptr, now);
-    if (presenceDetach) {
-      rs.detached(now);
-      note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
-    }
-    const bool detached = (ucsiFresh && !w.ucsi.connected) || presenceDetach;
-    if (sleeping || !hostWitness || !wantsUsb3 || !rs.enabled) lease.cancelRequest(piano_usbc_combo_lease);
-    // A UFP partner the gate keeps in device mode (we sink without piano-usbhost-sinkhost=1, or an unknown direction): once per change.
-    const int gateWhy = gArgs.handoff != 6 || !ready || !v.connected || v.role.role != Role::host ? 0 :
-        hostWitness ? 1 : !powerReady ? 5 : needsSource && !gSw.source ? 6 : roleWitness ? 4 : v.vbus == 0 ? 2 : 3;
-    if (gateWhy != lastGateWhy) {
-      if (gateWhy == 1 && noPanAdmit) {
-        PianoUsbcPlan admitPlan{};
-        piano_usbc_plan(&admitPlan);
-        note("usb-host2: no-PAN host admit (plan epoch %llu, partner %s, orientation %s) [PianoUsbHost2V1]",
-             (unsigned long long)route.epoch, partnerTypeName(admitPlan.partner), route.orientation == 2 ? "reverse" : "normal");
-      } else if (gateWhy == 1) note("usb-host2: host gate open: partner UFP, %s [PianoUsbHost2V1]", powerName(v.vbus));
-      else if (gateWhy == 2) note("usb-host2: host gate closed: partner UFP but we sink (the partner powers the bus): device mode kept "
-                                  "(piano-usbhost-sinkhost=0) [PianoUsbHost2V1]");
-      else if (gateWhy == 3) note("usb-host2: host gate closed: partner UFP, power direction unknown: device mode kept [PianoUsbHost2V1]");
-      else if (gateWhy == 4) note("usb-host2: strict host gate closed: PAN, orientation or USB data witness rejected");
-      else if (gateWhy == 5) note("usb-host2: host gate closed: shared OTG board ACK or own-bus guard missing");
-      else if (gateWhy == 6) note("usb-host2: source host requires the strict A2 profile and machdep.piano_usbc.source=1");
-      lastGateWhy = gateWhy;
-    }
-    // G3 (P7): one line per settle wait and its release (the attended observation for the charging coexistence).
-    if (needsSource && hostWitness && !powerSettled && !lastSettleWait) {
-      note("usb-host2: source host waits for PianoPower: charging not settled (cp/mipps stand-down) [PianoUsbHost2V1]");
-      lastSettleWait = true;
-    } else if (needsSource && hostWitness && powerSettled && lastSettleWait) {
-      note("usb-host2: charging settled: the source loan may proceed [PianoUsbHost2V1]");
-      lastSettleWait = false;
-    }
-    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, !detached, now);
-    LoanEnd ending = LoanEnd::none;
-    if (source.ticket && gLoan.canBegin() && (sleeping || !hostWitness || !needsSource ||
-                                               now >= source.until || previous.source_retired == source.ticket)) {
-      if (!source.retire()) gLoan.parked(false);
-      if (!sleeping) rs.done(SwitchAction::toHost, false, nowMs());
-      a = SwitchAction::none;
-    }
-    if (sleeping && !gLive.active) a = SwitchAction::none;
-    if (detached && !diagnostic) gLoan.disconnected();
-    if (testLoan) a = SwitchAction::none;
-    if (diagnostic && gSw.host && ucsiFresh && (!gSw.strict || hostWitness) && gLoan.phase == LoanPhase::idle &&
-        !sleeping && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
-    bool present = false;
-    if (gLoan.phase == LoanPhase::host && gLive.active) {
-      const uint32_t sts = gHal.glueClocked() ? gHal.rd(xhciAt(gLive.x).op + kOpUsbSts) : kUsbStsCnr;
-      const bool fault = (sts & (kUsbStsHse | kUsbStsHce | kUsbStsHalted | kUsbStsCnr)) != 0;
-      LoanFaults liveFaults;
-      if (!fault || (gSw.strict && !(sts & kUsbStsCnr))) {
-        for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) {
-          const uint32_t port = gHal.rd(portscAt(gLive.x, i));
-          present |= (port & kPortCcs) != 0;
-          if (gSw.strict) liveFaults.portsc |= portOvercurrentBits(port);
-        }
-      }
-      if (gSw.strict) {
-        if (gArgs.handoff == 6) liveFaults.portsc |= __atomic_load_n(&gNubIrq.overcurrent, __ATOMIC_ACQUIRE);
-        if (gArgs.smmu == 2)
-          liveFaults.domainUnavailable = gDwc3->callPlatformFunction(pianousb::kDomainFsrFunction, false, &liveFaults.fsr,
-                                                                     nullptr, nullptr, nullptr) != kIOReturnSuccess;
-      }
-      const bool sourceOK = !source.ticket || (source.valid(previous, nowMs()) && source.renew(nowMs()));
-      // machdep.piano_usbc.host=0 (or the dead-man timer) ends the loan as a voluntary release (open media defers it).
-      const LoanEnd requested = sleeping ? LoanEnd::suspend :
-          (__atomic_load_n(&gReleaseState, __ATOMIC_ACQUIRE) & 1u) || !gSw.host ? LoanEnd::release : LoanEnd::none;
-      const bool lanesAvailable = !gLive.qmp.locked || !plan.pan || plan.mux != pianoucsi::kMuxDp4;
-      // The session's view (PortRole.h loanView): a pass without a fresh status leaves a sink-side loan standing for at most
-      // PortSession::kHoldMs (no teardown per pending UCSI indication); the source permit (sourceOK: a fresh, verified lease), the
-      // lanes, the arbiter's epoch and the faults are checked every pass all the same.
-      const LoanView lv = loanView(session, ucsiFresh, hostWitness && loanRoute.matches(route),
-                                   loanRoute.epoch == planEpoch && loanRoute.generation == portGeneration, presenceDetach, now);
-      ending = gLoan.end(nowMs(), lv.relay, lv.connected, lv.hostRole && sourceOK && lanesAvailable, present, fault,
-                         gSw.strict, liveFaults, requested);
-      if (loanEndVoluntary(ending) && realAppleLoan && loanMediaPresent()) {
-        if (sleeping) note("usb-a2b sleep deferred: USB storage still published");
-        ending = LoanEnd::none;
-      }
-      if (ending == LoanEnd::none && gSw.host == 2 && gLoan.phase == LoanPhase::host) {
-        // Attach-scoped (machdep.piano_usbc.host=2): the budget is renewed every pass; the loan ends on unplug, role, epoch,
-        // fault, release, host=0 or the dead-man timer, not on a deadline.
-        gLoan.deadline = gHostDeadline = nowMs() + uint64_t(gSw.back ? gSw.back : 60) * 1000;
-      }
-      if (ending != LoanEnd::none) {
-        if (endLog.admit(ending)) {
-          note("usb-a2b loan END reason %s present %u USBSTS %08x", loanEndName(ending), present, sts);
-          if (gSw.strict) note("usb-a2b strict loan end: PORTSC overcurrent bits %08x SMMU FSR %08x", liveFaults.portsc, liveFaults.fsr);
-        }
-        a = SwitchAction::toDevice;
-      } else a = SwitchAction::none;
-    }
-    if (a == SwitchAction::toHost && gLoan.canBegin() && !holdingStatus) {
-      __atomic_store_n(&gSleepWork, true, __ATOMIC_SEQ_CST);
-      if (hostSleeping()) {
-        a = SwitchAction::none;
-      } else if (gArgs.handoff == 6 && !sharedDomain(diagnostic)) {
-        rs.defer(nowMs() + 2000);
-      } else if (!diagnostic && RoleSwitch::deviceBusy(dwc3Ask(pianousb::kAskState, 0))) {
-        // No release while the device worker is taking or returning ownership.
-        rs.defer(nowMs() + 2000);
-      } else if (needsSource && !source.valid(previous, nowMs()) && !powerSettled) {
-        // G3 (P7): PianoPower is quiescing the daily charging stack (the pump exits LOAN, MiPPS drains its cleanup):
-        // hold or renew the ticket and wait; the loan begins once the settled flag is fresh, so the admission budget
-        // is spent on the loan, not on the settle wait.
-        if (!hostSleeping() && source.ticket) source.renew(nowMs());
-        rs.defer(nowMs() + 100);
-      } else if (needsSource && !source.valid(previous, nowMs())) {
-        if (!hostSleeping() && (source.ticket ? source.renew(nowMs()) : source.begin(route.generation, nowMs())))
-          rs.defer(nowMs() + 100);
-        else if (!hostSleeping()) rs.done(a, false, nowMs());
-      } else if (wantsUsb3 && route.orientation && !lease.usb3 &&
-                 !lease.claimUsb3(piano_usbc_combo_lease, route.orientation == 2)) {
-        // The SuperSpeed loan's route (piano-usbhost-qmp-init=1): the USB3 claim refuses while DP4 holds the PHY or another USB3
-        // route exists (the lease word's contract; a DP2 dock pins this same route, never overlaps it). Try again later. The
-        // claim's orientation is recorded the moment it lands, and the pass never falls through to a second claim: the next
-        // else-if sees the route held and goes straight to the loan's begin.
-        note("usb-a2b loan deferred: lease word %#x refuses USB3 (%s orientation)", piano_usbc_combo_lease.word(),
-             route.orientation == 2 ? "reverse" : "normal");
-        rs.defer(nowMs() + 2000);
-      } else if (!lease.claimUsb2Host(piano_usbc_combo_lease)) {
-        // A USB3 route holds the PIPE (or a second loan): the lease word refuses the UTMI host. Try again later. (A claim that does
-        // not lead to a loan is returned at the end of this pass: the bit is held only from idle/device to the reclaim.)
-        note("usb-a2b loan deferred: lease word %#x refuses USB2HOST (a USB3 route holds the PIPE)", piano_usbc_combo_lease.word());
-        rs.defer(nowMs() + 2000);
-      } else if (!hostSleeping() && gLoan.begin(nowMs(), gSw.back * 1000, diagnostic)) {
-        loanRoute = route;
-        endLog.settle();   // a new loan logs its own END
-        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d power %s sinkhost %u host %u lease %#x epoch %llu mux %u "
-             "[PianoUsbHost2V1]", gSw.back, diagnostic, v.vbus, powerName(v.vbus), gSw.sinkHost, gSw.host,
-             piano_usbc_combo_lease.word(), (unsigned long long)route.epoch, route.mux);
-        __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
-        uint32_t st = dwc3Ask(pianousb::kAskRelease, 2000);
-        const bool free = pianousb::handoffCoreFree(true, st);
-        if (st == pianousb::kHoDevice) st = dwc3Ask(pianousb::kAskState, 0);
-        const bool lateRelease = st == pianousb::kHoReleasing;
-        if (lateRelease) {
-          // A late halt can park the gadget, but only device reclaim may use it.
-          const uint64_t end = nowMs() + 5000;
-          do {
-            IOSleep(10);
-            st = dwc3Ask(pianousb::kAskState, 0);
-          } while (st == pianousb::kHoReleasing && nowMs() < end);
-        }
-        note("hand-off: release: %s", pianousb::handoffStateName(st));
-        gLoanFailure = "none";
-        gReturnSafe = true;
-        bool stillEligible = true;
-        if (free) {
-          PianoUsbcObservation latest = {};
-          piano_usbc_observation(&latest);
-          PortWitnesses witness;
-          const uint64_t checkedAt = nowMs();
-          stillEligible = latest.generation == previous.generation && observePort(witness, latest, checkedAt) &&
-                          !(latest.host_flags & PIANO_USBC_HOST_STATUS_HELD) &&
-                          (!realAppleLoan || observedHostPowerReady(latest, checkedAt)) &&
-                          (!needsSource || source.valid(latest, checkedAt)) &&
-                          (!needsSource || sourcePowerSettled(latest, checkedAt));
-          if (stillEligible) {
-            const PortView latestView = portView(witness);
-            PianoUsbcPlan latestPlan{};
-            piano_usbc_plan(&latestPlan);
-            HostRoute latestRoute{latest.generation, latestView.vbus, 0, 0,
-                                  latestPlan.version == PIANO_USBC_PLAN_VERSION ? latestPlan.epoch : 0};
-            stillEligible = gSw.strict ? liveStrictGate(true, witness, sinkHost, latest.generation, panAfter, &latestRoute, false,
-                                                        nullptr, ownLeaseBits(lease)) &&
-                                                loanRoute.matches(latestRoute) :
-                            diagnostic || (hostGate(true, latestView, sinkHost) && loanRoute.matches(latestRoute));
-          }
-        }
-        if (!free) loanFailure(lateRelease ? "gadget-release-timeout" : "gadget-release");
-        else if (!stillEligible) loanFailure("role-witness-changed");
-        HostStartWitness witness{source, lease, loanRoute, panAfter, sinkHost, realAppleLoan};
-        gLive.needsAppleReturn = false;
-        const bool ok = free && stillEligible && !hostSleeping() && liveUp(gLive, witness);
-        if (ok && realAppleLoan) __atomic_store_n(&gReleaseState, uint64_t(gLive.sessions) << 1, __ATOMIC_RELEASE);
-        if (!ok && gLive.needsAppleReturn) {
-          gLoan.returning();
-          job.begin(nowMs(), LoanEnd::failure, true, detached, gSw.strict && gArgs.smmu == 2);
-        } else if (!ok) {
-          gLoan.returning();
-          const bool safe = source.retire() && gReturnSafe;
-          bool reclaimed = st == pianousb::kHoDevice;
-          if (safe && hostSleeping() && st == pianousb::kHoReleased) gLoan.parked(true);
-          else {
-            if (safe && !hostSleeping() && (st == pianousb::kHoReleased || st == pianousb::kHoUnsafe))
-              reclaimed = dwc3Ask(pianousb::kAskReclaim, 5000) == pianousb::kHoDevice;
-            gLoan.returned(safe, safe, reclaimed);
-          }
-          note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
-        }
-        const bool deviceReturned = !diagnostic && gLoan.phase == LoanPhase::device;
-        rs.admission(ok, free, deviceReturned, nowMs());
-        if (!ok && !free && deviceReturned)
-          note("usb-a2b gen %u epoch %llu release cancelled or repaired, device confirmed, retry after 2 s",
-               route.generation, (unsigned long long)route.epoch);
-        if (!ok && !rs.failedThisConnection) gLoan.retryAdmission();   // the RoleSwitch retry may begin a new loan on this cable
-      }
-    } else if (a == SwitchAction::toDevice && gLoan.returning())
-      job.begin(nowMs(), ending, false, detached, gSw.strict && gArgs.smmu == 2);
-    if (job.pending()) {
-      if (oldPhase != LoanPhase::returning) {
-        returnDiag.begin(self);
-        publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
-      }
-      advanceReturn(self, job, returnDiag, source, lease, rs, detached, loanRoute, route);
-      if (job.outcome == ReturnStep::deferred && endLog.deferred()) note("usb-a2b loan return deferred: USB storage still published");
-    }
-    if (gLoan.phase != oldPhase) publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
-    // The USB2HOST lease covers a loan from before PianoDwc3's release until the device reclaim (a held controller keeps it);
-    // the USB3 route (the SuperSpeed loan) the same, released with its recorded orientation bit - and only really released: a
-    // word that refuses (a DP claim still pins the route) keeps the worker's claim, the next pass retries.
-    if (lease.usb2 && (gLoan.phase == LoanPhase::idle || gLoan.phase == LoanPhase::device)) lease.releaseUsb2Host(piano_usbc_combo_lease);
-    if (lease.usb3 && (gLoan.phase == LoanPhase::idle || gLoan.phase == LoanPhase::device)) {
-      if (lease.releaseUsb3(piano_usbc_combo_lease)) usb3ReleaseStuck = false;
-      else if (!usb3ReleaseStuck) {
-        usb3ReleaseStuck = true;
-        note("usb-a2b lease word %#x keeps our USB3 route (%s): a DP claim pins it; the release is retried",
-             piano_usbc_combo_lease.word(), lease.flipped == 2 ? "reverse" : "normal");
-      }
-    }
-    {
-      const uint32_t state = !gArgs.handoff ? PIANO_USBC_HOLDER_STRUCTURAL : gLoan.phase == LoanPhase::held ? PIANO_USBC_HOLDER_HELD :
-                             gLive.active || job.pending() ? PIANO_USBC_HOLDER_RUNNING : !gSw.host ? PIANO_USBC_HOLDER_OFF :
-                             v.connected && v.role.role == Role::host && !hostWitness ? PIANO_USBC_HOLDER_REFUSED : PIANO_USBC_HOLDER_WAITING;
-      const uint32_t word = state << 8 | gSw.host;
-      if (word != reportedHost || planEpoch != reportedEpoch) {
-        reportedHost = word;
-        reportedEpoch = planEpoch;
-        piano_usbc_plan_report(PIANO_USBC_FN_USB2HOST, planEpoch, state, gSw.host);
-      }
-    }
-    if (rs.failures != loggedFailures) {
-      loggedFailures = rs.failures;
-      note("usb-host2: a hand-off failed (host attempts failed on this connection %u, failures in all %u): %s [PianoUsbHost2V1]", rs.connectionFailures,
-           rs.failures, gLoan.phase == LoanPhase::held ? "controller still held" :
-           rs.failedThisConnection ? "no further try until the partner is unplugged" : "retry in 5 s");
-    }
-    // Before the reclaim request, a fully stopped and restored controller can
-    // stay parked across sleep with its loan still reserved for the same job.
-    const bool unsafeSleep = gLive.active || source.ticket || gLoan.phase == LoanPhase::held ||
-                             (job.pending() && job.checkpoint != ReturnCheckpoint::reclaim);
-    __atomic_store_n(&gSleepWork, unsafeSleep, __ATOMIC_SEQ_CST);
-    if (hostSleeping()) {
-      if (!sleeping && unsafeSleep) continue; // process a request received during a start
-      if (job.pending() && unsafeSleep && nowMs() < job.began + kReturnConfirmationMs) {
-        portWait(seen, nowMs() + 10);
-        continue;
-      }
-      slept = true;
-      acknowledgeHostSleep(unsafeSleep);
-      portWait(seen, returnDiag.deadline(job));
-      continue;
-    }
-    const bool watchingHost = gLoan.phase == LoanPhase::host && gLive.active;
-    if (watchingHost) {
-      const uint64_t checkedAt = nowMs();
-      const uint32_t interval = realAppleLoan ? 30000 : gArgs.period;
-      if (portChanges != portChangesSeen || checkedAt >= gLive.nextWatch) {
-        appleTick(gLive.x, gLive.apple);
-        gLive.nextWatch = nowMs() + interval;
-      }
-      // Keep the SMMU/clock/power safety bound even when firmware or xHCI
-      // reports no change. An early event does not move this watchdog.
-      if (checkedAt >= gLive.nextSafety) gLive.nextSafety = checkedAt + 100;
-    }
-    portChangesSeen = portChanges;
-    // Sleep until woken or the next deadline (none: no timer at all).
-    uint64_t deadline = 0;
-    const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
-    if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
-    if (ready && previous.expires_ms < UINT64_MAX) earliest(previous.expires_ms + 1);
-    if (source.ticket && gLoan.canBegin()) earliest(source.until);
-    if (ucsiOn) earliest(presence.deadline(nowMs()));   // a detach's confirmation, the empty port's refresh
-    if (job.pending()) {
-      const uint64_t checkedAt = nowMs();
-      earliest(checkedAt + returnWatchdogMs(job.checkpoint, checkedAt - job.began));
-      earliest(returnDiag.deadline(job));
-    }
-    if (watchingHost) {
-      earliest(gLive.nextWatch);
-      if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);
-      if (gSw.strict || realAppleLoan) earliest(gLive.nextSafety);
-    }
-    if (diagnostic && gLoan.phase == LoanPhase::idle) {
-      const uint64_t at = __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE);
-      earliest(at > nowMs() ? at : nowMs() + 2000);
-    }
-    portWait(seen, deadline);
+    portWait(seen, asleep ? 0 : session.deadline());
   }
 }
 
@@ -3154,238 +1197,90 @@ void portManager(IOService *self)
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoUsbHost : public IOService {
   OSDeclareDefaultStructors(PianoUsbHost)
-  void run();
-  void survey();
   static void thread(void *self, wait_result_t);
+  static bool usbPublished(void *self, void *, IOService *usb, IONotifier *);
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
-  IOReturn setPowerState(unsigned long state, IOService *) override;
+  IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
 OSDefineMetaClassAndStructors(PianoUsbHost, IOService)
 
+void piano_port_display(void (*pass)(void *context, const PianoPortDisplay *port), void *context)
+{
+  gPort.displayContext = context;
+  __atomic_store_n(&gPort.display, pass, __ATOMIC_RELEASE);
+  portKick(false);
+}
+void piano_port_kick() { portKick(false); }
+bool piano_port_stale() { return __atomic_load_n(&gPort.stale, __ATOMIC_ACQUIRE); }
+bool piano_port_phy(bool on, uint8_t lanes, uint8_t orientation)
+{
+  if (!on) gPhy.off(kPhyDisplay);
+  else if (!gPhy.on(kPhyDisplay, lanes == 4, orientation == 1)) note("the display's PHY: %s", gPhy.failure);
+  else return true;
+  return !on;
+}
+
+// An orderly restart or power-off while the port is in host mode: the mark in the reset's trace (PianoHaltTrace.h).
+IOReturn hostHalting(void *, void *, UInt32 message, IOService *, void *, vm_size_t)
+{
+  if (message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) piano_halt_stage(PH_USBHOST);
+  return kIOReturnSuccess;
+}
+
 IOService *PianoUsbHost::probe(IOService *provider, SInt32 *score)
 {
-  readArgs();
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  uint32_t on = pianoboot::kDefaultUsbHostLevel;
+  (void)PE_parse_boot_argn("piano-usbhost", &on, sizeof on);
+  if (!on || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool PianoUsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: piano-usbhost=%u delay=%u xhci=%u qmp=%u spmi=%u watch=%u period=%u (DWC3 %#llx, QMP %#llx, orientation gpio%u)",
-       gArgs.level, gArgs.delay, gArgs.xhci, gArgs.qmp, gArgs.spmi, gArgs.watch, gArgs.period, (unsigned long long)kXhci,
-       (unsigned long long)kQmp, kGpioOrientation);
-  if (gArgs.qmpInit)
-    note("qmp: piano-usbhost-qmp-init=1: a host session brings the QMP USB3 PHY up natively (SuperSpeed; the ready poll is bounded "
-         "and a failure unwinds to the plain UTMI loan)");
-  const uint32_t asked = gArgs.level;
-  gArgs.level = runLevel(asked);
-  if (gArgs.level != asked)
-    note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/usb-host.md section 8); running 2", asked);
-  const uint32_t usb = bootArg("piano-usb", pianoboot::kDefaultUsbLevel);
-  if (gArgs.level == 6 && usb >= 2) {
-    note("piano-usbhost=6 refused: PianoDwc3 owns the controller (piano-usb=%u); running the level 1 survey", usb);
-    gArgs.level = 1;
-  }
-  // Live hand-offs borrow the controller and DMA route from PianoDwc3.
-  if ((gArgs.level == 3 || gArgs.level == 4) && gArgs.handoff &&
-      (gArgs.level != 4 || usb < 2 || !bootArg("piano-usb-handoff", 1))) {
-    note("piano-usbhost-handoff=%u refused: requires level 4 and PianoDwc3 with piano-usb-handoff=1 (piano-usb=%u)",
-         gArgs.handoff, usb);
-    gArgs.handoff = 0;
-  }
-  if (gArgs.level == 3 || gArgs.level == 4) {
-    note("level %u: %s from PianoPower; role switch %s (debounce %u ms)",
-         gArgs.level, gArgs.level == 4 ? "connector snapshots and port notifications" : "port notifications",
-         gArgs.handoff ? "ON with Apple's xHCI (piano-usbhost-handoff=6)" : "off", gArgs.debounce);
-    if (!bootArg("piano-power", pianoboot::kDefaultPowerLevel)) note("level %u: piano-power is not set: the DSP does not run, nothing will be ready", gArgs.level);
-    if (gArgs.handoff == 6) {
-      note("usb-a2b shared domain: PianoDwc3 is the sole initializer; borrower waits for ready");
-      if (!gArgs.back || gArgs.smmu != 2) { note("usb-a2b loan refused: requires nonzero back and shared S1"); gArgs.handoff = 0; }
-      if (!gArgs.testLoan && gArgs.handoff && !gArgs.utmi) {
-        note("usb-a2b real loan refused: requires UTMI-as-PIPE for USB 2");
-        gArgs.handoff = 0;
-      }
-    }
-  } else if (gArgs.level <= 2) {
-    note("level %u: loads only, nothing written (the SPMI observer's read command is the only store)", gArgs.level);
-  } else {
-    note("level 6: %s; back=%u csr=%u utmi=%u smmu=%u attach=%u",
-         gArgs.a2 ? "PianoXhciHost on PianoUsbHostNub (A2)" : "AppleUSBXHCI on PianoUsbHostNub (A1)",
-         gArgs.back, gArgs.csr, gArgs.utmi, gArgs.smmu, gArgs.attach);
-    if (gArgs.smmu) {
-      stage(9, gArgs.smmu == 2 ? "SMMU: stream 0x40 through an identity-mapped write-back context bank" : "SMMU: stream 0x40 through a bypass bank");
-      if (!smmuSetup(gArgs.smmu)) {
-        stage(-9, "SMMU: no route for stream 0x40: host mode not tried (piano-usbhost-smmu=0 leaves the SMMU as the firmware left it)");
-        gArgs.level = 1;
-      }
-    } else {
-      note("smmu: stream %#x left as the firmware left it (piano-usbhost-smmu=0)", pianohw::kUsbStream);
-    }
-  }
-  if (gArgs.level == 6 || (gArgs.level == 4 && gArgs.handoff == 6 && gArgs.testLoan)) {
-    if (pianopower::join(this) != kIOReturnSuccess) note("USB host: power tree registration failed");
-  }
-  if (gArgs.level == 4 && gArgs.handoff == 6 && !gArgs.testLoan) {
-    const bool sleepCancel = !bootArg("piano-sleep", 0) || bootArg("piano-sleep-cancel", 0) == 1;
-    if (sleepCancel)
-      gSleepInterest = registerPrioritySleepWakeInterest(hostSleepInterest, this);
-    const bool sleepWatching = gSleepInterest && pianopower::join(this) == kIOReturnSuccess;
-    const bool sourceProfile = gArgs.strictGate && gArgs.a2 && gArgs.attach == 1;
-    // A source host (we power the partner: an OTG adapter, a bus-powered hub) needs the strict A2 profile. Its VBUS permit
-    // is PianoPower's, from the firmware-sourced VBUS (PianoPower/FirmwareSource.h); piano-power-reverse-vbus no longer gates it
-    // (it gates only PianoPower's own SC8541 writes).
-    gArgs.sourcePermit = sourceProfile;
-    if (!sleepWatching) {
-      note("real USB host loan refused: requires sleep coordination");
-      gArgs.handoff = 0;
-    }
-  }
-  setProperty("piano-usbhost", gArgs.level, 32);
+  gPort.lock = IOSimpleLockAlloc();
+  gPresenceLock = IOLockAlloc();
+  if (!gPort.lock || !gPresenceLock || !presencePublish()) return false;
+  (void)registerPrioritySleepWakeInterest(hostHalting, this);
   thread_t t = nullptr;
-  if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
-    stage(-1, "no thread");
-    return true;
-  }
+  if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) return false;
   thread_deallocate(t);
+  pianopower::join(this);
+  if (OSDictionary *usb = serviceMatching("PianoDwc3")) {
+    addMatchingNotification(gIOPublishNotification, usb, usbPublished, this);
+    usb->release();
+  }
+  registerService();
   return true;
 }
 
-IOReturn PianoUsbHost::setPowerState(unsigned long state, IOService *)
+// PianoDwc3 gates the PHY's clocks when the system sleeps: a power child has acknowledged its own way down before that.
+bool PianoUsbHost::usbPublished(void *self, void *, IOService *usb, IONotifier *)
 {
-  if (state == pianopower::kOff) {
-    gNubIrq.gate.suspend(nubSyncLine);
-    const bool drained = pianousb::waitForCompletionDrain([] {
-      auto *line = nubLine();
-      const bool routeDrained = !line || line->quiesce(nubPrimary);
-      return routeDrained && gNubIrq.gate.drained();
-    }, [] { return nowMs(); }, [] { IOSleep(1); }, 500);
-    if (!drained || __atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE) || __atomic_load_n(&gSleepWork, __ATOMIC_ACQUIRE)) {
-      const auto result = pianopower::cancelSystemSleep("PianoUsbHost", "USB storage, IRQ drain or controller retirement pending");
-      if (result != kIOReturnSuccess) note("USB host sleep cancellation refused (%#x)", result);
-    }
-  } else {
-    gNubIrq.gate.resume(nubSyncLine);
-    gNubIrq.watchdogWake.kick();
-  }
-  return kIOPMAckImplied;
+  usb->addPowerChild(static_cast<PianoUsbHost *>(self));
+  return true;
 }
 
-// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
-// variable was a private copy in every translation unit, so the kext's counts would have been split between them).
-constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+// The display lets go of the port's PHY before the system sleeps. The thread may be in a session's start or stop.
+IOReturn PianoUsbHost::setPowerState(unsigned long state, IOService *)
+{
+  constexpr IOReturn kWorstUs = 30000000;
+  const bool asleep = state == pianopower::kOff;
+  IOSimpleLockLock(gPort.lock);
+  const bool changed = asleep != gPort.asleep;
+  gPort.asleep = asleep;
+  if (changed) gPort.sleepPending = asleep;
+  IOSimpleLockUnlock(gPort.lock);
+  if (changed) portKick(true);
+  return changed && asleep ? kWorstUs : pianopower::kAckNow;
+}
 
 void PianoUsbHost::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-usbhost");
-  static_cast<PianoUsbHost *>(self)->run();
-}
-
-void PianoUsbHost::run()
-{
-  if (gArgs.delay) {
-    note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
-  survey();
-  if (gArgs.level == 3 || gArgs.level == 4) {
-    unmapRegion(gCore);   // the repeater opt-in maps its SPMI windows on loan entry
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
-    portManager(this);
-  }
-  stage(7, "done");
-  note("done: %llu MMIO loads, %llu MMIO stores; %u pages mapped, %u map failures", (unsigned long long)gLoads, (unsigned long long)gStores,
-       gPageCount, gMapFailures);
-  unmapAll();
-  unmapRegion(gCore);
-  unmapRegion(gCnfg);
-  unmapRegion(gObsv);
-}
-
-__attribute__((noinline)) void PianoUsbHost::survey()
-{
-  stage(1, "Type-C: the PMIC's Type-C block and the eUSB2 repeater over SPMI (read only)");
-  if (gArgs.spmi) gSpmi.up = spmiUp();
-  else note("spmi: skipped (piano-usbhost-spmi=0%s)", bootArg("piano-power", pianoboot::kDefaultPowerLevel) ? ", the default with piano-power set" : "");
-  Typec t = readTypec();
-  TypecView v = decodeTypec(t);
-  reportTypec(t, v);
-  reportRepeater();
-
-  stage(2, "TLMM: the orientation line and the DIO4485's bus pins (read only)");
-  Pins p = surveyPins(load);
-  reportPins(p);
-
-  stage(3, "GCC: the USB power domains and clocks (read only)");
-  Clocks c = surveyClocks(load);
-  reportClocks(c);
-
-  stage(4, "DWC3: role, PHY and glue words; xHCI capability words (only if powered and clocked)");
-  Core k = surveyCore(c, load);
-  reportCore(k);
-  const Xhci x = surveyXhci(c, k, gArgs.xhci, load);
-  reportXhci(x);
-
-  stage(5, "QMP combo PHY: the Type-C mux and PCS words (only if powered and clocked)");
-  Qmp q = surveyQmp(c, gArgs.qmp != 0, load);
-  reportQmp(q, c);
-
-  const Orientation o = orientation(v, p, q);
-  note("orientation: PMIC %s, gpio61 %s, PHY %s: %s", orientationName(o.pmic), orientationName(o.gpio), orientationName(o.qmp),
-       !o.known ? "no cable (nothing to compare)" : o.agree ? "the witnesses agree" : "the witnesses DISAGREE");
-  RoleInput in;
-  in.typecValid = t.ok;
-  in.typec = v;
-  const RoleDecision r = decideRole(in);
-  note("role: the policy would choose %s: %s (%s)", roleName(r.role), r.why,
-       gArgs.level == 6 ? "level 6 takes the host role whatever the cable says" : "level 1 changes nothing");
-  char line[240];
-  summary(v, t.ok, p, c, k, q, r, line, sizeof line);
-  setProperty("piano-usbhost-survey", line);
-  note("summary: %s", line);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
-    char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
-    note("%s", lockLine);
-  }
-
-  if (gArgs.level == 6) {
-    char host[200];
-    hostSession(host, sizeof host);
-    setProperty("piano-usbhost-host", host);
-    note("host summary: %s", host);
-  }
-  if (gArgs.level == 2 && gArgs.watch) {
-    stage(6, "watch: the port, the orientation line, the core's role and the PHY's mux, re-read (read only)");
-    const uint64_t start = nowMs(), end = start + uint64_t(gArgs.watch) * 1000;
-    unsigned changes = 0, samples = 0;
-    char last[240];
-    strlcpy(last, line, sizeof last);
-    while (nowMs() < end) {
-      IOSleep(gArgs.period);
-      t = readTypec();
-      v = decodeTypec(t);
-      p = surveyPins(load);
-      c = surveyClocks(load);
-      k = surveyCore(c, load);
-      q = surveyQmp(c, gArgs.qmp != 0, load);
-      in.typecValid = t.ok;
-      in.typec = v;
-      summary(v, t.ok, p, c, k, q, decideRole(in), line, sizeof line);
-      ++samples;
-      if (strcmp(line, last) != 0) {
-        ++changes;
-        const uint64_t at = nowMs() - start;
-        note("change +%llu.%01llu s: %s", (unsigned long long)(at / 1000), (unsigned long long)(at % 1000 / 100), line);
-        if (t.ok) note("change: Type-C snk %02x src %02x misc %02x sm_status %02x mode %02x", t.snk, t.src, t.misc, t.smStatus, t.mode);
-        strlcpy(last, line, sizeof last);
-      }
-    }
-    note("watch done: %u samples, %u changes in %u s", samples, changes, gArgs.watch);
-  }
+  portThread(static_cast<PianoUsbHost *>(self));
 }

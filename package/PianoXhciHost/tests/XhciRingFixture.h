@@ -24,6 +24,10 @@ struct RingLayout {
 };
 constexpr uint32_t kMaxScratchpads = 256;   // the array's room (0x3040..0x3840)
 constexpr uint32_t kRegionAlign = 0x10000;
+// HCSPARAMS1 7:0 the device slots, HCSPARAMS2 25:21 and 31:27 the scratchpad buffers, high part first.
+inline uint32_t hcsSlots(uint32_t hcs1) { return hcs1 & 0xffu; }
+inline uint32_t hcsScratchpads(uint32_t hcs2) { return ((hcs2 >> 21) & 0x1fu) << 5 | ((hcs2 >> 27) & 0x1fu); }
+inline uint64_t doorbells(const Xhci &x) { return kXhci + x.dbOff; }
 inline RingLayout ringLayout(const Xhci &x, unsigned wantSlots)
 {
   RingLayout l;
@@ -31,7 +35,7 @@ inline RingLayout ringLayout(const Xhci &x, unsigned wantSlots)
     l.error = "the capability words are not an xHCI's";
     return l;
   }
-  l.slots = x.maxSlots < wantSlots ? x.maxSlots : wantSlots;
+  l.slots = hcsSlots(x.cap[1]) < wantSlots ? hcsSlots(x.cap[1]) : wantSlots;
   if (!l.slots) {
     l.error = "the xHCI has no device slots";
     return l;
@@ -163,7 +167,7 @@ template <class Hal> uint32_t submitCommand(Hal &h, const Xhci &x, Rings &r, uin
     r.cmdCycle = !r.cmdCycle;
   }
   h.memBarrier();
-  h.wr(xhciAt(x).db, 0);   // doorbell 0, target 0: the command ring
+  h.wr(doorbells(x), 0);   // doorbell 0, target 0: the command ring
   return off;
 }
 

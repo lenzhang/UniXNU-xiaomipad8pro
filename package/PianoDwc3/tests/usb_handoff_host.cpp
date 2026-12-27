@@ -53,8 +53,12 @@ static void testReleaseCancellation()
   CHECK(!handoffReplaceAsk(pending, kAskRelease, kAskState));
   CHECK(handoffReportedState(pending, state) == kHoReleasing);
   CHECK(!handoffCoreFree(true, handoffReportedState(pending, state)));
+  // The cancel waits a claimed release out, and answers at once when there is none.
+  CHECK(!handoffSettled(kAskCancel, handoffReportedState(pending, state)));
   state = kHoReleased;
   CHECK(handoffReportedState(pending, state) == kHoReleased);
+  CHECK(handoffSettled(kAskCancel, handoffReportedState(pending, state)) && handoffSettled(kAskCancel, kHoDevice));
+  CHECK(handoffDecide(kHoReleased, kAskCancel) == HandoffDo::nothing);
   // A reclaim posted immediately after release publication survives worker cleanup.
   pending = kAskReclaim;
   CHECK(!handoffReplaceAsk(pending, kReleaseInFlight, kAskState));

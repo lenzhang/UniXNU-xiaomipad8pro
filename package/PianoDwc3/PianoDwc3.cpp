@@ -3438,6 +3438,10 @@ bool PianoDwc3::start(IOService *provider)
     IOService::addMatchingNotification(gIOPublishNotification, matching, usbcPublished, nullptr);
     matching->release();
   }
+  if (OSDictionary *matching = IOService::resourceMatching(UsbcPresence::kResource)) {
+    IOService::addMatchingNotification(gIOPublishNotification, matching, usbcPublished, nullptr);
+    matching->release();
+  }
   if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
   thread_deallocate(thread);
   note("system sleep: in the power tree (%#x): a soft disconnect and the USB clocks off at every sleep, a full restore at the wake",

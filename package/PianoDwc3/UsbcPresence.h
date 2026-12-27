@@ -1,27 +1,34 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// The USB-C port as UCSI confirms it, for PianoDwc3's device session (and PianoUsbHost's host session): one word PianoUsbHost's port
-// manager publishes on IOResources (kResource) from the committed connector status it already follows, and PianoDwc3 reads without
-// linking against PianoUsbHost or PianoPower. Without PianoUsbHost's UCSI path (piano-usbhost < 4, no relay, UCSI never ready) the
-// word is absent or reads "unknown", and every follower here does nothing: the VBUS/session override stays the takeover's alone.
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// The USB-C port as UCSI last confirmed it, for PianoDwc3's device session and PianoUsbHost's host session: one word on IOResources,
+// written by PianoUsbHost (the port's owner) for every connector status PianoPower commits, read by PianoDwc3's USB thread, which it
+// wakes at each change. No link dependency either way; without PianoUsbHost nothing is published and nothing follows it.
 //
-// Adapted from onepluspad-2pro-macos 3a7ddf2 "end the device session at a UCSI-confirmed detach" and 9a47cd2 (UsbcWake.h
-// UsbcPresence, Dwc3Gadget.h followPort; BSD-2-Clause-Patent, see UPSTREAM). Differences, each a guard for the debug channel
-// (piano-usb=3, the NCM link en2, the usb-console):
-//   - a detach is counted only once an empty port has stood for kConfirmMs on committed status (a bouncing read counts nothing);
-//   - the publication carries a validity deadline: a word its writer stopped refreshing reads "unknown" (the override comes back);
-//   - the follower clears the override only while the port reads empty NOW (a detach seen late, after a partner came back, only
-//     gives the budgets back) and never while a host drives the bus (configured, link ON): a stale detach cannot end a live session.
-// Portable, no I/O (tests/usbc_presence_host.cpp, tests/usb_gadget_host.cpp).
+// Origin: https://github.com/yzddmr6/onepluspad-2pro-macos, 3a7ddf2408b37ff7f88eb4326f3cd632ec3bdf7a, 9a47cd20c9 and
+// a5be2fe9ae5f8631f6e310b462d865e67bbb52b4, drivers/soc/power/UsbcWake.h (UsbcPresence, UsbcPort) and drivers/soc/usb/Sm8750Dwc3/
+// Dwc3Gadget.h (followPort); BSD-2-Clause-Patent. Here the port's owner publishes the word, not the DSP's (its status comes by
+// PianoUsbcContract.h), and the follower keeps one guard of the debug channel (piano-usb=3, the NCM link en2, usb-console): it clears
+// the session override only while the port reads empty now, and never while a host drives the bus (configured, link ON).
+// Portable (tests/usbc_presence_host.cpp, tests/usb_gadget_host.cpp).
 #pragma once
 #include <stdint.h>
+#ifdef KERNEL
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
+#include <kern/sched_prim.h>
+#endif
 
 namespace pianousb {
 
-// The word: bits 1:0 the port's state, bits 31:2 the detaches UCSI confirmed since PianoUsbHost started.
+// Bits 1:0 the state, bits 31:2 the detaches, each a port read empty after a partner or after not knowing. Known: a committed connector
+// status stands (no failure, link change or change indication since). A refresh or a repeated status changes nothing.
 struct UsbcPresence {
   static constexpr const char *kResource = "PianoUsbcPresence";
-  static constexpr uint32_t kVersion = 1;
   static constexpr uint32_t kUnknown = 0, kEmpty = 1, kPartner = 2;
+  static constexpr uint32_t next(uint32_t word, bool known, bool connected)
+  {
+    const uint32_t state = !known ? kUnknown : connected ? kPartner : kEmpty;
+    return ((word & ~3u) + (state == kEmpty && (word & 3u) != kEmpty ? 4u : 0u)) | state;
+  }
   static constexpr uint32_t state(uint32_t word) { return word & 3u; }
   static constexpr uint32_t detaches(uint32_t word) { return word >> 2; }
   static constexpr bool empty(uint32_t word) { return state(word) == kEmpty; }
@@ -31,65 +38,37 @@ struct UsbcPresence {
   }
 };
 
-// The published block (an OSData of exactly this size on IOResources). The writer stores word, then validUntilMs (release); the
-// reader loads validUntilMs, then word (acquire). A reader that sees an old deadline treats the word as unknown.
-struct UsbcPresenceBlock {
-  uint32_t version;
-  uint32_t word;
-  uint64_t validUntilMs;   // mach_absolute_time in ms (both kexts' nowMs)
-};
-static_assert(sizeof(UsbcPresenceBlock) == 16, "the published layout");
+struct UsbcPort {
+  volatile uint32_t word;               // UsbcPresence
+  volatile uint32_t *volatile waiter;   // PianoDwc3's wake-up word: moved and woken after each change of `word`
 
-// The reader's view of one block: the word if the block is current, else unknown (the count is kept: no detach is made up).
-inline bool presenceCurrent(const UsbcPresenceBlock &b, uint64_t nowMs)
-{
-  return b.version == UsbcPresence::kVersion && nowMs <= b.validUntilMs;
-}
-
-// The writer's side (PianoUsbHost's port manager, one pass at a time). known: a committed connector status stands (fresh, not the
-// prior status PianoPower holds while an indication resolves); connected: its connected bit. A refresh, a repeated status or a
-// notification changes nothing; a port read empty after a partner, or after not knowing, is a detach once it stood kConfirmMs.
-class UsbcPresenceTracker {
-public:
-  static constexpr uint64_t kConfirmMs = 500;    // an empty read must stand this long, on every pass, before it is a detach
-  static constexpr uint64_t kTtlMs = 5000;       // a publication older than this reads unknown
-  static constexpr uint64_t kRefreshMs = 2000;   // the writer publishes at least this often while the port reads empty
-
-  uint32_t word() const { return word_; }
-  bool confirming() const { return pending_; }
-
-  // One pass. Returns the word to publish.
-  uint32_t step(bool known, bool connected, uint64_t now)
+  uint32_t read() const { return __atomic_load_n(&word, __ATOMIC_ACQUIRE); }
+  // The reader that sleeps: with its word registered before it reads, no change goes unseen.
+  void follow(volatile uint32_t *wake) { __atomic_store_n(&waiter, wake, __ATOMIC_SEQ_CST); }
+  template <class Wakeup> void publish(uint32_t next, Wakeup wakeup)
   {
-    if (!known) {
-      pending_ = false;
-      word_ = (word_ & ~3u) | UsbcPresence::kUnknown;
-    } else if (connected) {
-      pending_ = false;
-      word_ = (word_ & ~3u) | UsbcPresence::kPartner;
-    } else if (!UsbcPresence::empty(word_)) {
-      if (!pending_) {
-        pending_ = true;
-        emptySince_ = now;
-      }
-      if (now - emptySince_ >= kConfirmMs) {
-        pending_ = false;
-        word_ = ((word_ & ~3u) + 4u) | UsbcPresence::kEmpty;
-      }
+    if (next == word) return;
+    __atomic_store_n(&word, next, __ATOMIC_SEQ_CST);
+    if (volatile uint32_t *wake = __atomic_load_n(&waiter, __ATOMIC_SEQ_CST)) {
+      __atomic_add_fetch(wake, 1, __ATOMIC_RELEASE);
+      wakeup(wake);
     }
-    return word_;
   }
-  // When the writer must run again on its own (a confirmation due, the refresh of an empty port); 0 none.
-  uint64_t deadline(uint64_t now) const
+#ifdef KERNEL
+  // Published once PianoUsbHost starts, for the rest of the boot; null until then.
+  static UsbcPort *find()
   {
-    if (pending_) return emptySince_ + kConfirmMs;
-    return UsbcPresence::empty(word_) ? now + kRefreshMs : 0;
+    static UsbcPort *published;
+    if (!published)
+      if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource)))
+        if (d->getLength() == sizeof(UsbcPort)) published = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
+    return published;
   }
-
-private:
-  uint32_t word_ = 0;
-  bool pending_ = false;
-  uint64_t emptySince_ = 0;
+  void publish(uint32_t next)
+  {
+    publish(next, [](volatile uint32_t *wake) { thread_wakeup((event_t)(uintptr_t)wake); });
+  }
+#endif
 };
 
 // QSCRATCH's VBUS/session override (PianoUsbHw.h): HS_PHY_CTRL UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL and SS_PHY_CTRL
@@ -117,14 +96,14 @@ inline const char *followName(FollowDo d) { return d == FollowDo::clear ? "clear
 
 struct UsbcFollow {
   bool enabled = true;          // piano-usb-ucsi-detach (default 1); 0: nothing follows the word
-  bool counted = false;         // a current word was seen (its count is the baseline: detaches before it are not acted on)
+  bool counted = false;         // a published word was seen (its count is the baseline: detaches before it are not acted on)
   uint32_t seen = 0;            // the detaches acted on (or found already over)
   bool cleared = false;         // this follower cleared the override, and no takeover set it since
   bool deferredLogged = false;  // the live-session deferral of the current detach was noted
   // counters (the monitor's `usb`)
   uint32_t ended = 0, stale = 0, deferred = 0, rearmed = 0;
 
-  // current: the block is current (presenceCurrent); word: its word. live: a host drives the bus now (Gadget::sessionLive: the
+  // current: the word is published; word: it. live: a host drives the bus now (Gadget::sessionLive: the
   // device configured, the link ON). writable: awake, the glue clocked, the controller the gadget's (not lent, not parked).
   // budgets: set when a detach is over (the reconnect watchdog's and the recovery's budgets come back, whatever is written).
   FollowDo step(bool current, uint32_t word, bool live, bool writable, bool *budgets)

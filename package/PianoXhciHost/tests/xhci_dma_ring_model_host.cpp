@@ -2,7 +2,6 @@
 // B7 offline model for split MMIO, DMA layout, and controller loan teardown.
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoUsbHost -I../../PianoDwc3 xhci_dma_ring_model_host.cpp -o /tmp/xhci_dma_ring_model_host && /tmp/xhci_dma_ring_model_host
 #include "Reg64.h"
-#include "ControllerLoan.h"
 #include "XhciRingFixture.h"
 
 #include <algorithm>
@@ -29,13 +28,14 @@ using namespace xhcitest;
 const Xhci kCaps = [] {
   Xhci x{};
   x.sane = true;
-  x.maxSlots = 8;
+  x.cap[1] = 8;
   x.capLength = 0x40;
   x.rtsOff = 0x1000;
   x.dbOff = 0x2000;
   return x;
 }();
 const XhciAt kAt = xhciAt(kCaps);
+const uint64_t kDoorbell = doorbells(kCaps);
 const uint64_t kCrcr = kAt.op + kOpCrcr;
 const uint64_t kDcbaap = kAt.op + kOpDcbaap;
 const uint64_t kErstba = kAt.rt + kRtIr0 + kIrErstba;
@@ -246,7 +246,7 @@ enum class Fault { none, preCnr, halt, reset, postCnr, stalePointer };
 struct Controller {
   static constexpr uint32_t never = UINT32_MAX;
   Fault fault;
-  ControllerLoan loan;
+  bool lent = false;   // while Apple's driver runs it
   uint32_t command = 0, status = kUsbStsHalted;
   uint32_t elapsed = 0, haltAt = never, resetAt = never, readyAt = never;
   unsigned haltWrites = 0, resetWrites = 0, refusedResets = 0;
@@ -289,7 +289,7 @@ struct Controller {
 
   void ringDoorbell()
   {
-    if (loan.phase == LoanPhase::host && (command & kUsbCmdRun) && !(status & (kUsbStsHalted | kUsbStsCnr))) {
+    if (lent && (command & kUsbCmdRun) && !(status & (kUsbStsHalted | kUsbStsCnr))) {
       ++doorbells;
     } else {
       ++rejectedDoorbells;
@@ -298,7 +298,7 @@ struct Controller {
 
   void wr(uint64_t offset, uint32_t value)
   {
-    if (offset == kAt.db) {
+    if (offset == kDoorbell) {
       ringDoorbell();
       return;
     }
@@ -360,12 +360,11 @@ struct Controller {
 
 void startController(Controller &c, Rings &rings)
 {
-  CHECK(c.loan.begin(0, 60'000, false));
   const auto init = xhciInit(c, kCaps, rings);
   CHECK(init.ok && init.dcbaap == kBus + kLayout.dcbaa && init.erstba == kBus + kLayout.erst);
   CHECK(init.crcr == kCrcrRcs && init.erdp == kBus + kLayout.evt);
   CHECK(xhciRun(c, kCaps).ok);
-  c.loan.started();
+  c.lent = true;
 }
 
 void testRingWrap()
@@ -425,7 +424,7 @@ void testRingWrap()
 }
 
 // Fault injection and the DMA/doorbell gates are model policy. The actual stop
-// polling and the loan phase transitions come from XhciHost.h and ControllerLoan.h.
+// polling is XhciHost.h's.
 void testLoanReturn()
 {
   struct Scenario {
@@ -452,11 +451,11 @@ void testLoanReturn()
     c.wr(kAt.op + kOpUsbCmd, kUsbCmdHcrst);
     CHECK(c.refusedResets == 1 && c.resetWrites == 0 && c.command == kUsbCmdRun);
     CHECK(!(c.status & kUsbStsHalted) && c.registers == pointers);
-    c.wr(kAt.db, 0);
+    c.wr(kDoorbell, 0);
     CHECK(c.doorbells == 1 && c.rejectedDoorbells == 0);
 
-    CHECK(c.loan.returning());
-    c.wr(kAt.db, 0);
+    c.lent = false;
+    c.wr(kDoorbell, 0);
     if (s.fault == Fault::none || s.fault == Fault::stalePointer || s.fault == Fault::preCnr) {
       c.status |= kUsbStsCnr;
       if (s.fault != Fault::preCnr) c.readyAt = 2000;
@@ -469,10 +468,8 @@ void testLoanReturn()
       CHECK(c.command == 0 && (c.status & (kUsbStsHalted | kUsbStsCnr)) == kUsbStsHalted);
     }
 
-    const bool canReclaim = stopped.ok && c.dmaIdle();
-    c.loan.returned(stopped.ok, canReclaim, canReclaim);
-    CHECK(c.loan.phase == (s.fault == Fault::none ? LoanPhase::device : LoanPhase::held));
-    c.wr(kAt.db, 0);
+    CHECK((stopped.ok && c.dmaIdle()) == (s.fault == Fault::none));
+    c.wr(kDoorbell, 0);
     CHECK(c.doorbells == 1 && c.rejectedDoorbells == 2 + s.halts + s.resets);
   }
 }

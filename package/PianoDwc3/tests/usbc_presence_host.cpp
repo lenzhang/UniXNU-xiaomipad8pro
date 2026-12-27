@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host test of UsbcPresence.h: the USB-C presence word PianoUsbHost publishes (the tracker: a detach only once an empty port stood
-// kConfirmMs on committed status, a bouncing or held read counts nothing), its publication's validity, the override words, and the
-// device-side follower's safety properties over random sequences: never a clear without a current word that reads empty now, never
-// while a host drives the bus, never while not writable, at most one clear per detach, the override set again as soon as the port
-// is in use or not known. The gadget-level scenarios (the NCM link live, the re-arm, the budgets) are in usb_gadget_host.cpp.
+// Host test of UsbcPresence.h: the USB-C presence word PianoUsbHost publishes (a detach is counted once per empty port, a repeated
+// status changes nothing, not knowing keeps the count), its reader's wake-up at each change and at no other time, the override words,
+// and the device-side follower's safety properties: never a clear without a published word that reads empty now, never while a host
+// drives the bus, never while not writable, at most one clear per detach, the override set again as soon as the port is in use or not
+// known. The gadget-level scenarios (the NCM link live, the re-arm, the budgets) are in usb_gadget_host.cpp.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usbc_presence_host.cpp -o /tmp/usbc_presence_host
 #include "UsbcPresence.h"
 #include <cstdio>
@@ -21,10 +21,6 @@ static void testWord()
   CHECK(P::state(0) == P::kUnknown && P::detaches(0) == 0 && !P::empty(0));
   CHECK(P::empty(7u << 2 | P::kEmpty) && P::detaches(7u << 2 | P::kEmpty) == 7);
   CHECK(!P::empty(7u << 2 | P::kPartner) && !P::empty(7u << 2 | P::kUnknown));
-  UsbcPresenceBlock b{P::kVersion, 1u << 2 | P::kEmpty, 1000};
-  CHECK(presenceCurrent(b, 0) && presenceCurrent(b, 1000) && !presenceCurrent(b, 1001));
-  b.version = 2;
-  CHECK(!presenceCurrent(b, 0));   // another layout is not read
   const SessionWords on = sessionWords(0x00010000u, 0x00000100u, true);
   CHECK(on.hs == (0x00010000u | 1u << 20 | 1u << 28) && on.ss == (0x00000100u | 1u << 24) && sessionOverrideOn(on.hs, on.ss));
   const SessionWords off = sessionWords(on.hs, on.ss, false);
@@ -32,50 +28,43 @@ static void testWord()
   CHECK(!sessionOverrideOn(on.hs, off.ss) && !sessionOverrideOn(off.hs, on.ss));
 }
 
-static void testTracker()
+static void testNext()
 {
-  const uint64_t C = UsbcPresenceTracker::kConfirmMs;
-  {   // boot: nothing known, then a partner: no detach
-    UsbcPresenceTracker t;
-    CHECK(t.step(false, false, 0) == P::kUnknown && t.deadline(0) == 0);
-    CHECK(t.step(true, true, 10) == P::kPartner);
-    CHECK(t.step(true, true, 5000) == P::kPartner && t.deadline(5000) == 0);   // a refresh changes nothing
-  }
-  {   // a partner gone: counted once the empty port stood kConfirmMs, on every pass
-    UsbcPresenceTracker t;
-    t.step(true, true, 0);
-    CHECK(t.step(true, false, 100) == P::kPartner && t.confirming() && t.deadline(100) == 100 + C);
-    CHECK(t.step(true, false, 100 + C - 1) == P::kPartner);
-    CHECK(t.step(true, false, 100 + C) == (1u << 2 | P::kEmpty) && !t.confirming());
-    CHECK(t.deadline(700) == 700 + UsbcPresenceTracker::kRefreshMs);   // an empty port is refreshed
-    for (uint64_t now = 700; now < 60000; now += 333) CHECK(t.step(true, false, now) == (1u << 2 | P::kEmpty));   // once
-    CHECK(t.step(true, true, 60000) == (1u << 2 | P::kPartner));
-    t.step(true, false, 61000);
-    CHECK(t.step(true, false, 61000 + C) == (2u << 2 | P::kEmpty));
-  }
-  {   // bouncing: an empty read that does not stand counts nothing, however often it comes
-    UsbcPresenceTracker t;
-    t.step(true, true, 0);
-    uint64_t now = 0;
-    for (unsigned i = 0; i < 200; ++i) {
-      CHECK(P::detaches(t.step(true, false, now += C / 3)) == 0);
-      CHECK(P::detaches(t.step(true, false, now += C / 3)) == 0);
-      CHECK(t.step(true, true, now += 10) == P::kPartner);
-    }
-    for (unsigned i = 0; i < 200; ++i) {   // a held indication (not committed) in between restarts the confirmation
-      CHECK(P::detaches(t.step(true, false, now += C - 1)) == 0);
-      CHECK(t.step(false, false, now += 1) == P::kUnknown);
-    }
-    CHECK(P::detaches(t.word()) == 0);
-  }
-  {   // after not knowing: an empty port is a detach (a partner may have come and gone while UCSI was away)
-    UsbcPresenceTracker t;
-    t.step(true, true, 0);
-    t.step(false, false, 10);
-    t.step(true, false, 20);
-    CHECK(t.step(true, false, 20 + C) == (1u << 2 | P::kEmpty));
-    CHECK(t.step(false, false, 30 + C) == (1u << 2 | P::kUnknown));   // the count is kept through unknown
-  }
+  uint32_t w = 0;
+  const auto step = [&w](bool known, bool connected) { return w = P::next(w, known, connected); };
+  CHECK(step(false, false) == P::kUnknown);
+  CHECK(step(true, true) == P::kPartner);
+  CHECK(step(true, true) == P::kPartner);
+  CHECK(step(true, false) == (1u << 2 | P::kEmpty));   // counted at the first committed empty status
+  CHECK(step(true, false) == (1u << 2 | P::kEmpty));   // once
+  CHECK(step(true, true) == (1u << 2 | P::kPartner));
+  CHECK(step(false, false) == (1u << 2 | P::kUnknown));   // the count is kept through not knowing
+  CHECK(step(true, true) == (1u << 2 | P::kPartner));     // the same partner is back: no detach
+  CHECK(step(false, true) == (1u << 2 | P::kUnknown));
+  CHECK(step(true, false) == (2u << 2 | P::kEmpty));   // a partner may have come and gone meanwhile: a detach
+}
+
+// The reader that sleeps on its own word: moved and woken after each change, and only then.
+static void testWaiter()
+{
+  UsbcPort port{};
+  volatile uint32_t wake = 7;
+  unsigned wakeups = 0;
+  uint32_t seenAtWake = ~0u;
+  const auto publish = [&](uint32_t next) {
+    port.publish(next, [&](volatile uint32_t *w) {
+      CHECK(w == &wake);
+      seenAtWake = port.read();   // the new word is there before the wake-up
+      ++wakeups;
+    });
+  };
+  publish(P::kPartner);   // nobody follows yet
+  CHECK(port.read() == P::kPartner && wakeups == 0 && wake == 7);
+  port.follow(&wake);
+  publish(P::kPartner);   // a repeated status wakes nobody: no periodic refresh
+  CHECK(wakeups == 0 && wake == 7);
+  publish(1u << 2 | P::kEmpty);
+  CHECK(wakeups == 1 && wake == 8 && seenAtWake == (1u << 2 | P::kEmpty));
 }
 
 // The follower's safety over random sequences: whatever the word, the link and the writability do.
@@ -125,9 +114,10 @@ static void testFollowerProperties()
 int main()
 {
   testWord();
-  testTracker();
+  testNext();
+  testWaiter();
   testFollowerProperties();
-  std::printf("usbc_presence_host: the word and its publication, the tracker (confirmation, bounce, held, after unknown), the "
+  std::printf("usbc_presence_host: the word, one count per detach, the reader's wake-ups, the "
               "follower's safety over random sequences: %u checks, %d failure(s)\n", checks, failures);
   return failures ? 1 : 0;
 }

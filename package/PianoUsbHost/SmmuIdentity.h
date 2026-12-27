@@ -10,7 +10,7 @@
 
 namespace pianousbhost {
 constexpr uint32_t kCbSctlr=0, kCbTcr2=0x10, kCbTtbr0=0x20, kCbTtbr1=0x28, kCbTcr=0x30,
-  kCbContextIdr=0x34, kCbMair0=0x38, kCbMair1=0x3c, kCbFsr=0x58,
+  kCbContextIdr=0x34, kCbMair0=0x38, kCbMair1=0x3c, kCbFsr=0x58, kCbFar=0x60, kCbFsynr0=0x68,
   kCbTlbiAll=0x618, kCbTlbSync=0x7f0, kCbTlbStatus=0x7f4;
 constexpr uint32_t kSctlrIdentity=0x1027, kSctlrRequired=0x27, kCbarStage1=0x1f300,
   kTcr2Identity=0x38001, kTcr2Fields=0x3801f, kTcrIdentity=0x80351c,

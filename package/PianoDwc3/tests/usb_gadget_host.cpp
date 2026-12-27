@@ -7,7 +7,8 @@
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp ../UsbIdentity.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3FakeHal.h"
-#include "../../PianoUsbHost/ControllerLoan.h"
+#include "../../PianoUsbHost/PortRole.h"
+#include "../../PianoUsbHost/UsbHostHw.h"
 #include "UsbHandoff.h"
 #include "UsbIdle.h"
 #include "UsbcPresence.h"
@@ -1911,7 +1912,7 @@ static void ucsiDetach()
   }
 }
 
-static void lateHostReturn()
+static void hostReturn()
 {
   using namespace pianousbhost;
   FakeHal h;
@@ -1937,47 +1938,40 @@ static void lateHostReturn()
   };
   takeover();
   macEnumerates(5);
-  ControllerLoan loan;
-  CHECK(loan.begin(10, 60000, false) && g.quiesceForHandoff());
-  loan.started();
+  // The port's side as PianoUsbHost runs it (PortSession, the hand-off's words) against this gadget: the dock leaves in the middle of a
+  // host session, the controller comes back, and the computer's console enumerates again on the same port.
+  constexpr pianoucsi::ConnectorStatus dock{.partnerType = pianoucsi::kPartnerUfp, .connected = true}, none{};
+  PortSession port;
+  using Step = PortSession::Step;
+  volatile uint32_t state = kHoDevice;
+  uint32_t word = UsbcPresence::next(0, true, true);
+  CHECK(port.step(&dock, &word, 10) == Step::none);
+  uint64_t now = port.deadline();
+  CHECK(now && port.step(&dock, &word, now) == Step::start);
+  CHECK(handoffDecide(state, kAskRelease) == HandoffDo::release && g.quiesceForHandoff());
+  state = kHoReleased;
   h.regs[GCTL] = kPrtcapHost << kGctlPrtcapShift;
-  CHECK(!g.netLinkUp() && !h.linkUp && !(h.regs[DCTL] & DCTL_RUN_STOP));
-  loan.disconnected();
-  CHECK(loan.returning());
-  ControllerReturn job;
-  job.begin(100, LoanEnd::unplug, false, true, false);
-  volatile uint32_t state = kHoReleased;
-  uint64_t now = job.began;
-  unsigned launches = 0, reclaims = 0;
-  const auto checkpoint = [&](ReturnCheckpoint cp) {
-    if (cp == ReturnCheckpoint::launch) ++launches;
-    if (cp == ReturnCheckpoint::terminate && now - job.began < 3500) return ReturnStep::pending;
-    if (cp == ReturnCheckpoint::role) h.regs[GCTL] = GCTL_PRTCAP_DEVICE;
-    if (cp == ReturnCheckpoint::reclaim) {
-      CHECK(roleOf(h.regs[GCTL]) == ROLE_DEVICE && handoffClaimReclaim(state, kHoReleased, kAskReclaim));
-      ++reclaims;
-    }
-    if (cp == ReturnCheckpoint::waitReclaim && state != kHoDevice) return ReturnStep::pending;
-    return ReturnStep::passed;
-  };
-  job.advance(checkpoint);
-  now += kReturnConfirmationMs;
-  job.advance(checkpoint);
-  CHECK(job.checkpoint == ReturnCheckpoint::terminate && launches == 1 && reclaims == 0 && !loan.canBegin());
-  CHECK(state == kHoReleased && roleOf(h.regs[GCTL]) == ROLE_HOST && !h.linkUp);
-  now = job.began + 3500;
-  job.advance(checkpoint);
-  CHECK(job.checkpoint == ReturnCheckpoint::waitReclaim && launches == 1 && reclaims == 1 && !loan.canBegin());
+  CHECK(!g.netLinkUp() && !h.linkUp && !(h.regs[DCTL] & DCTL_RUN_STOP) && handoffCoreFree(true, state));
+  port.done(Step::start, true);
+  CHECK(!port.deadline() && port.step(&dock, &word, now + 3600000) == Step::none);   // as long as the dock is there
+
+  word = UsbcPresence::next(word, true, false);
+  CHECK(port.step(&none, &word, now + 3600001) == Step::stop && port.ended);
+  h.regs[GCTL] = GCTL_PRTCAP_DEVICE;
+  CHECK(handoffClaimReclaim(state, kHoReleased, kAskReclaim));
   CHECK(handoffDecide(state, kAskReclaim) == HandoffDo::reclaim && !handoffSettled(kAskReclaim, state));
   takeover();
   state = kHoDevice;
-  job.advance(checkpoint);
-  CHECK(job.outcome == ReturnStep::passed && handoffSettled(kAskReclaim, state));
-  loan.returned(true, true, true);
+  CHECK(handoffSettled(kAskReclaim, state));
+  port.done(Step::stop, true);
+  CHECK(!port.hosting && !port.barred && !port.deadline());
   macEnumerates(6);
-  CHECK(loan.canBegin() && loan.begin(now + 1000, 60000, false));
+
+  // The next dock, without a pass in between that saw the port empty.
+  word = UsbcPresence::next(word, true, true);
+  CHECK(port.step(&dock, &word, now + 3700000) == Step::none && port.step(&dock, &word, port.deadline()) == Step::start);
   CHECK(handoffDecide(state, kAskRelease) == HandoffDo::release && g.quiesceForHandoff() && !h.linkUp);
-  std::puts("late host return: debug CDC-NCM enumerated again and the next loan released");
+  std::puts("host return: debug CDC-NCM enumerated again and the next session released");
 }
 
 int main(int argc, char **argv)
@@ -1987,7 +1981,7 @@ int main(int argc, char **argv)
   sleepCycle(false, argc < 2);
   sleepCycle(true, argc < 2);
   silentCompletionRescue();
-  lateHostReturn();
+  hostReturn();
   wedgeScenarios(argc < 2);
   busSuspend(3);
   busSuspend(5);

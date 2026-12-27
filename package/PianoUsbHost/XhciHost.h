@@ -1,13 +1,38 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// DWC3 role switch and confirmed xHCI shutdown. The portable register model
-// in tests/xhcihost_host.cpp checks the glue clock and DMA retirement guards.
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// The DWC3 from its device role to host mode and back, and the xHCI's capability words and stop. Portable (host tests in
+// tests/xhcihost_host.cpp against a register model of the core, the glue and the xHCI): every access goes through the Hal.
+// The specification is behaviour only: Linux drivers/usb/dwc3/{core.c,drd.c,host.c,dwc3-qcom.c} and drivers/usb/host/xhci*.c
+// (GPL-2.0, read, nothing copied) and the xHCI 1.2 specification's programming model.
+//
+// Origin: https://github.com/yzddmr6/onepluspad-2pro-macos, 387a5fbac7e0f191c4e71a40f6877f4610c178c8 (USB 3 on the PHY the port shares
+// with the display), as it stands at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/usb/host/Sm8750UsbHost/XhciHost.h;
+// BSD-2-Clause-Patent. Piano's own: the two clock-gating words of Linux's STAR 4846132 rule, Android's GUCTL1[23:21] host value,
+// QSCRATCH EXTRA_INP's SuperSpeed disable, the device role and the override read back, and the xHCI stop that confirms its DMA
+// registers reset.
+//
+// The Hal (the kext's KernelHal, the tests' model):
+//   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v)   32-bit MMIO; the kernel's wr is followed by a dsb
+//   void delayUs(uint32_t us); void sleepMs(uint32_t ms)
+//   bool glueClocked()     the USB30 GDSC and its four branch clocks (master, sleep, cfg_noc AXI, aggre AXI) re-read, all on: the
+//                          gate of every QSCRATCH store (Ubuntu's K:7dffd78b342d: a VBUS-override store with the glue clocks off
+//                          reset the SoC) and of the whole switch
+//
+// Rules this file keeps (and the tests check): nothing is stored unless glueClocked() read true first; a QSCRATCH store only right
+// after glueClocked() read true again; no xHCI register is stored before GCTL.PRTCAPDIR reads host; HCRST only while halted.
 #pragma once
 #include <stdint.h>
-#include <stddef.h>
-#include "UsbHostSurvey.h"
+#include "UsbHostSurvey.h"   // gdscOn, branchOn
 
 namespace pianousbhost {
 
+// ------------------------------------------------------------------------------------------------------------- helpers
+template <class Hal> uint64_t rd64(Hal &h, uint64_t pa)
+{
+  const uint32_t low = h.rd(pa);
+  const uint32_t high = h.rd(pa + 4);
+  return uint64_t(low) | uint64_t(high) << 32;
+}
+// Poll pa until (value & mask) == want, every stepUs, for at most timeoutUs; *waited gets the time spent. True when it matched.
 template <class Hal> bool waitBits(Hal &h, uint64_t pa, uint32_t mask, uint32_t want, uint32_t timeoutUs, uint32_t stepUs, uint32_t *waited)
 {
   uint32_t t = 0;
@@ -24,27 +49,12 @@ template <class Hal> bool waitBits(Hal &h, uint64_t pa, uint32_t mask, uint32_t 
   if (waited) *waited = t;
   return false;
 }
-
-template <class Hal> uint64_t rd64(Hal &h, uint64_t pa)
-{
-  const uint32_t low = h.rd(pa);
-  const uint32_t high = h.rd(pa + 4);
-  return uint64_t(low) | uint64_t(high) << 32;
-}
-inline bool utmiAsPipeBits(uint32_t general)
-{
-  return (general & pianohw::kQsPipeUtmiClkSel) && (general & pianohw::kQsPipe3PhystatusSw);
-}
+inline uint32_t prtcap(uint32_t gctl) { return (gctl & kGctlPrtcapMask) >> kGctlPrtcapShift; }
+// The UTMI clock stands in for the PIPE clock: high speed only, no SuperSpeed PHY needed.
+constexpr uint32_t kUtmiAsPipe = pianohw::kQsPipeUtmiClkSel | pianohw::kQsPipe3PhystatusSw;
+inline bool utmiAsPipeBits(uint32_t general) { return (general & kUtmiAsPipe) == kUtmiAsPipe; }
 
 // ---------------------------------------------------------------------------------------------- DWC3: device -> host -> device
-struct HostPolicy {
-  unsigned coreSoftReset = 2;   // GCTL.CORESOFTRESET on the role change: 0 never, 1 always, 2 as Linux (DWC_usb3, DWC_usb31 < 1.90a)
-  bool utmiAsPipe = true;       // QSCRATCH: the UTMI clock as the PIPE clock (high speed only; the QMP PHY stays off: H7)
-  bool autoRetry = true;        // GUCTL.HSTINAUTORETRY (SUN's host session, after mainline dwc3's host/OTG init)
-  bool resumeHsTerminations = true;   // GUCTL1.RESUME_OPMODE_HS_HOST for the loan (the board's snps,resume-hs-terminations)
-  bool hostField = true;              // GUCTL1[23:21] := 1 for the loan (Android dwc3-msm host value), for a DWC_usb31 above 1.70a
-  bool clockGatingOff = true;         // GCTL.DSBLCLKGTNG for the loan when Linux's STAR 4846132 rule holds for this core
-};
 inline bool needsGctlSoftReset(uint32_t gsnpsid, uint32_t gversion)
 {
   const uint32_t ip = gsnpsid >> 16;
@@ -62,12 +72,11 @@ inline bool needsGuctl1HostField(uint32_t gsnpsid, uint32_t gversion)
 {
   return (gsnpsid >> 16) == kIpDwc31 && gversion > kDwc31Version170a;
 }
-// The word the host switch stores into GUCTL1: the loan's RESUME_OPMODE_HS_HOST bit when wanted, and GUCTL1[23:21] := 1 when the
-// gate holds; every other bit as read.
-inline uint32_t guctl1HostWord(uint32_t before, bool resumeBit, bool hostField)
+// The word the host switch stores into GUCTL1: RESUME_OPMODE_HS_HOST, and GUCTL1[23:21] := 1 when the gate holds; every other bit as
+// read.
+inline uint32_t guctl1HostWord(uint32_t before, bool hostField)
 {
-  uint32_t v = before;
-  if (resumeBit) v |= kGuctl1ResumeOpmodeHsHost;
+  uint32_t v = before | kGuctl1ResumeOpmodeHsHost;
   if (hostField) v = (v & ~kGuctl1HostFieldMask) | kGuctl1HostFieldValue;
   return v;
 }
@@ -77,21 +86,9 @@ inline bool knownIp(uint32_t gsnpsid)
   return ip == kIpDwc3 || ip == kIpDwc31 || ip == kIpDwc32;
 }
 
-// A bit of a global register that a host loan wants set. The loan stores it only when it reads clear (a word that reads all
-// ones, a bus fault, has it set: nothing is stored). It is a setting, not a gate: a bit that does not read back is reported by
-// the caller, never a reason to refuse a role. The return writes the word as the switch found it (the GUCTL rule next to it).
-template <class Hal> bool setLoanBit(Hal &h, uint32_t off, uint32_t bit, unsigned &stores)
-{
-  const uint32_t before = h.rd(pianohw::kDwc3 + off);
-  if (before & bit) return false;
-  h.wr(pianohw::kDwc3 + off, before | bit);
-  ++stores;
-  return true;
-}
-
 struct CoreWords {
-  uint32_t gctl = 0, gsts = 0, guctl = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
-  uint32_t guctl1 = 0, guctl3 = 0;
+  uint32_t gctl = 0, gsts = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0,
+           qsExtra = 0;
 };
 template <class Hal> CoreWords readCoreWords(Hal &h)
 {
@@ -99,9 +96,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   CoreWords w;
   w.gctl = h.rd(kDwc3 + kGctl);
   w.gsts = h.rd(kDwc3 + kGsts);
-  w.guctl = h.rd(kDwc3 + kGuctl);
   w.guctl1 = h.rd(kDwc3 + kGuctl1);
-  w.guctl3 = h.rd(kDwc3 + kGuctl3);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
@@ -110,6 +105,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.qsGeneral = h.rd(kQscratch + kQsGeneralCfg);
   w.qsHs = h.rd(kQscratch + kQsHsPhyCtrl);
   w.qsSs = h.rd(kQscratch + kQsSsPhyCtrl);
+  w.qsExtra = h.rd(kQscratch + kQscratchExtraInp);
   return w;
 }
 constexpr uint32_t kOverrideHs = pianohw::kQsUtmiOtgVbusValid | pianohw::kQsSwSessvldSel, kOverrideSs = pianohw::kQsLane0PwrPresent;
@@ -120,13 +116,8 @@ struct SwitchResult {
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
   bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, hostMode = false;
-  bool ssOverrideCleared = false, hsOverrideCleared = false, utmiSelected = false, utmiPartial = false;
-  bool resumeHsSet = false;      // GUCTL1.RESUME_OPMODE_HS_HOST read clear as found and was stored for the loan
-  bool hostFieldRule = false;    // GUCTL1[23:21]: Android's gate (DWC_usb31, GVERSION > 1.70a) holds for the words this core answered
-  bool hostFieldSet = false;     // ... and the switch stored the field (the return gives the whole word as found)
-  bool clkGatingRule = false;    // GCTL.DSBLCLKGTNG: Linux's STAR 4846132 rule holds for the words this core answered
-  bool clkGatingSet = false;     // ... and the switch stored the bit with the host role (the return gives the bit as found)
-  uint32_t ghwparams0 = 0, ghwparams1 = 0;
+  bool ssOverrideCleared = false, hsOverrideCleared = false;
+  bool clockGatingOff = false;   // GCTL.DSBLCLKGTNG set by the switch (it was found clear)
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
 };
@@ -140,26 +131,31 @@ template <class Hal> bool glueStore(Hal &h, uint32_t off, uint32_t v, unsigned &
   ++glueStores;
   return true;
 }
-// The UTMI clock as the PIPE clock (dwc3-qcom's sequence: the PIPE clock off, both selects, the PIPE clock on, 100 us each).
-template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &glueStores)
+// The core's PIPE clock: the USB 3 PHY's, or the UTMI clock in its place (dwc3-qcom's sequence: the PIPE clock off, both selects, the
+// PIPE clock on, 100 us each), with SuperSpeed training stopped while there is no USB 3 PHY behind it.
+template <class Hal> bool selectPipeClock(Hal &h, bool usb3, unsigned &stores, unsigned &glueStores)
 {
   using namespace pianohw;
-  const uint64_t cfg = kQscratch + kQsGeneralCfg;
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
-  h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkSel | kQsPipe3PhystatusSw, stores, glueStores)) return false;
-  h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
-  return true;
+  const uint64_t cfg = kQscratch + kQsGeneralCfg, extra = kQscratch + kQscratchExtraInp;
+  const uint32_t selects = usb3 ? 0 : kUtmiAsPipe, training = usb3 ? 0 : kQscratchSsDisable;
+  if ((h.rd(cfg) & (kUtmiAsPipe | kQsPipeUtmiClkDis)) != selects) {
+    if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
+    h.delayUs(100);
+    if (!glueStore(h, kQsGeneralCfg, (h.rd(cfg) & ~kUtmiAsPipe) | selects, stores, glueStores)) return false;
+    h.delayUs(100);
+    if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  }
+  if ((h.rd(extra) & kQscratchSsDisable) == training) return true;
+  return glueStore(h, kQscratchExtraInp, (h.rd(extra) & ~kQscratchSsDisable) | training, stores, glueStores);
 }
 
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
-// interrupt masked; the glue (VBUS/session override off: the host role; the UTMI clock as PIPE clock, before the soft reset so the
-// PIPE domain has a clock); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
-// by the policy; the PHY suspend bits off; PRTCAPDIR = host (one GCTL write, with GCTL.DSBLCLKGTNG when Linux's STAR 4846132 rule
-// holds for this core: clear again at the return, where Linux's stays set for both roles) and HSTINAUTORETRY; GUCTL1.
-// RESUME_OPMODE_HS_HOST (the loan's bit, the same) and GUCTL1[23:21] := 1 (Android's host value; one GUCTL1 store); GSTS.CURMOD read back as host.
-template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
+// interrupt masked; the glue (VBUS/session override off: the host role; the PIPE clock, from the USB 3 PHY when it runs, before the
+// soft reset, which needs it); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
+// by Linux's rule; the PHY suspend bits off; PRTCAPDIR = host (with the clock gating off where Linux's STAR 4846132 rule holds) and
+// GUCTL1's host words; GSTS.CURMOD read back as host. GUCTL.HSTINAUTORETRY stays as it is: Linux took it out of its host setup
+// (734ae15ab95a), a retry the xHCI cannot see leaves the endpoint stuck.
+template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
 {
   using namespace pianohw;
   SwitchResult r;
@@ -179,10 +175,6 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     return r;
   }
   r.found = readCoreWords(h);
-  // The words of the clock-gating rule (STAR 4846132): static parameters of the core, read once.
-  r.ghwparams0 = rd(kGhwparams0);
-  r.ghwparams1 = rd(kGhwparams1);
-  r.clkGatingRule = needsDsblClkGtng(r.gsnpsid, r.gversion, r.ghwparams0, r.ghwparams1);
   const uint32_t mode = prtcap(r.found.gctl);
   if (mode != kPrtcapHost) {
     wr(kGevntSiz, r.found.gevntsiz | kGevntSizIntMask);
@@ -211,15 +203,10 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     r.now = readCoreWords(h);
     return r;
   }
-  if (policy.utmiAsPipe && (!utmiAsPipeBits(r.found.qsGeneral) || (r.found.qsGeneral & kQsPipeUtmiClkDis))) {
-    const unsigned before = r.glueStores;
-    if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
-      r.utmiPartial = r.glueStores != before;
-      r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
-      return r;
-    }
-    r.utmiSelected = true;
+  if (!selectPipeClock(h, usb3, r.stores, r.glueStores)) {
+    r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
+    r.now = readCoreWords(h);
+    return r;
   }
   if (mode != kPrtcapHost) {
     wr(kDctl, (rd(kDctl) & ~(kDctlRunStop | kDctlUlstChngReqMask)) | kDctlCsftrst);
@@ -231,35 +218,18 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     }
     h.sleepMs(50);   // the PHY-domain synchronisation DWC_usb31 1.80a and before need after the soft reset; harmless later
   }
-  if (policy.coreSoftReset == 1 || (policy.coreSoftReset == 2 && mode != kPrtcapHost && needsGctlSoftReset(r.gsnpsid, r.gversion))) {
+  if (mode != kPrtcapHost && needsGctlSoftReset(r.gsnpsid, r.gversion)) {
     wr(kGctl, rd(kGctl) | kGctlCoreSoftReset);
     h.sleepMs(100);
     wr(kGctl, rd(kGctl) & ~kGctlCoreSoftReset);
     r.gctlReset = true;
   }
   wr(kGusb2PhyCfg, rd(kGusb2PhyCfg) & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
-  wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~kGusb3PipeSusphy);
-  // GCTL: the host role, and in the same write the clock-gating bit the loan wants when the rule holds and it reads clear now
-  // (a core reset above may have taken a bit the firmware had set).
-  const uint32_t gctl = rd(kGctl);
-  r.clkGatingSet = r.clkGatingRule && policy.clockGatingOff && !(gctl & kGctlDsblClkGtng);
-  wr(kGctl, (gctl & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | (r.clkGatingSet ? kGctlDsblClkGtng : 0));
-  if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
-  // After both soft resets (a core reset gives GUCTL1 its reset value) and with the core in the host role. One store carries the
-  // loan's RESUME_OPMODE_HS_HOST bit and Android's GUCTL1[23:21] := 1 (a word that reads all ones, a bus fault, is never stored).
-  r.hostFieldRule = needsGuctl1HostField(r.gsnpsid, r.gversion);
-  {
-    const uint32_t before = rd(kGuctl1);
-    if (before != ~0u) {
-      const bool wantBit = policy.resumeHsTerminations && !(before & kGuctl1ResumeOpmodeHsHost);
-      const bool wantField = policy.hostField && r.hostFieldRule && (before & kGuctl1HostFieldMask) != kGuctl1HostFieldValue;
-      if (wantBit || wantField) {
-        wr(kGuctl1, guctl1HostWord(before, wantBit, wantField));
-        r.resumeHsSet = wantBit;
-        r.hostFieldSet = wantField;
-      }
-    }
-  }
+  wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~(kGusb3PipeSusphy | kGusb3PipeUxExitPx));   // dwc3_ss_phy_setup
+  const uint32_t gating = needsDsblClkGtng(r.gsnpsid, r.gversion, rd(kGhwparams0), rd(kGhwparams1)) ? kGctlDsblClkGtng : 0;
+  r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
+  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
+  wr(kGuctl1, guctl1HostWord(rd(kGuctl1), needsGuctl1HostField(r.gsnpsid, r.gversion)));
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -278,15 +248,14 @@ struct BackResult {
   bool ok = false;
   const char *why = "";
   bool gctlReset = false, overrideRestored = false;
-  bool hostBitsRestored = false;   // the loan's GUCTL1 word and GCTL.DSBLCLKGTNG read as the switch found them (a miss is reported, not fatal)
   CoreWords now;
   unsigned stores = 0, glueStores = 0;
 };
-// Host -> device, the xHCI halted first (xhciStop): GCTL.CORESOFTRESET by the policy, PRTCAPDIR = device (in the same GCTL write
-// the loan's DSBLCLKGTNG bit as found), the PHY and GUCTL words and the VBUS/session override as the switch found them (the glue
-// store behind its gate), GUCTL1 as found. The UTMI-as-PIPE selection stays (PianoDwc3 selects it for its device mode too).
+// Host -> device, the xHCI halted first (xhciStop): GCTL.CORESOFTRESET by Linux's rule, PRTCAPDIR = device, the PHY and GUCTL words,
+// the clock gating and the VBUS/session override as the switch found them (the glue store behind its gate). First the UTMI clock as the
+// PIPE clock, PianoDwc3's choice too: the USB 3 PHY may stop after this, and the core's registers read 0 without either.
 // PianoDwc3's takeover then resets and programs the device side itself.
-template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, const HostPolicy &policy)
+template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw)
 {
   using namespace pianohw;
   BackResult b;
@@ -299,30 +268,21 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
     b.why = "the core is not powered/clocked: nothing written";
     return b;
   }
-  if (sw.utmiPartial) {
-    constexpr uint32_t mask = kQsPipeUtmiClkDis | kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
-    const uint32_t cfg = h.rd(kQscratch + kQsGeneralCfg);
-    if (!glueStore(h, kQsGeneralCfg, (cfg & ~mask) | (sw.found.qsGeneral & mask), b.stores, b.glueStores) ||
-        ((h.rd(kQscratch + kQsGeneralCfg) ^ sw.found.qsGeneral) & mask)) {
-      b.why = "the PIPE clock configuration was not restored";
-      return b;
-    }
+  if (!selectPipeClock(h, false, b.stores, b.glueStores)) {
+    b.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
+    return b;
   }
-  if (policy.coreSoftReset == 1 || (policy.coreSoftReset == 2 && needsGctlSoftReset(sw.gsnpsid, sw.gversion))) {
+  if (needsGctlSoftReset(sw.gsnpsid, sw.gversion)) {
     wr(kGctl, rd(kGctl) | kGctlCoreSoftReset);
     h.sleepMs(100);
     wr(kGctl, rd(kGctl) & ~kGctlCoreSoftReset);
     b.gctlReset = true;
   }
-  // GCTL: the device role, and in the same write the loan's clock-gating bit as found (clock gating stays off while the core
-  // is a host: STAR 4846132).
-  uint32_t gctl = rd(kGctl) & ~kGctlPrtcapMask;
-  if (sw.clkGatingSet) gctl = (gctl & ~kGctlDsblClkGtng) | (sw.found.gctl & kGctlDsblClkGtng);
-  wr(kGctl, gctl | kPrtcapDevice << kGctlPrtcapShift);
+  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapDevice << kGctlPrtcapShift);
   wr(kGusb2PhyCfg, sw.found.gusb2);
   wr(kGusb3PipeCtl, sw.found.gusb3);
-  wr(kGuctl, sw.found.guctl);
-  if (sw.resumeHsSet || sw.hostFieldSet) wr(kGuctl1, sw.found.guctl1);
+  wr(kGuctl1, sw.found.guctl1);
+  if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (prtcap(rd(kGctl)) != kPrtcapDevice || !waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 0, 10000, 100, nullptr)) {
     b.why = "GCTL.PRTCAPDIR or GSTS.CURMOD does not read the device role";
     b.now = readCoreWords(h);
@@ -345,38 +305,39 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
     return b;
   }
   b.overrideRestored = sw.ssOverrideCleared || sw.hsOverrideCleared;
-  // The loan's two bits read as the switch found them (GUCTL1 as a whole word: the return wrote it; all ones never matches).
-  b.hostBitsRestored = b.now.guctl1 == sw.found.guctl1 && ((b.now.gctl ^ sw.found.gctl) & kGctlDsblClkGtng) == 0;
   b.ok = true;
   return b;
 }
 
-// ---------------------------------------------------------------------------------------------------------- xHCI registers
-struct XhciAt {
-  uint64_t op = 0, rt = 0, db = 0;
+// ------------------------------------------------------------------------------------------------------------------ the xHCI
+struct Xhci {
+  bool sane = false;
+  uint32_t cap[8] = {};
+  uint32_t capLength = 0, hciVersion = 0, maxPorts = 0, dbOff = 0, rtsOff = 0;
+  bool ppc = false;   // port power control: a root port has power only when PORTSC.PP says so
 };
-inline XhciAt xhciAt(const Xhci &x) { return {kXhci + x.capLength, kXhci + x.rtsOff, kXhci + x.dbOff}; }
-
-// The capability words, loaded and checked (the survey's decoder).
+// The capability words are checked before an offset in them is followed (a window full of zeroes or ones is not an xHCI).
 template <class Hal> Xhci readCaps(Hal &h)
 {
   Xhci x;
   for (unsigned i = 0; i < 8; ++i) x.cap[i] = h.rd(kXhci + 4 * i);
-  x.caps = true;
-  decodeCaps(x);
+  x.capLength = x.cap[0] & 0xffu;
+  x.hciVersion = x.cap[0] >> 16;
+  x.maxPorts = x.cap[1] >> 24;
+  x.ppc = (x.cap[4] >> 3) & 1u;
+  x.dbOff = x.cap[5] & ~3u;
+  x.rtsOff = x.cap[6] & ~0x1fu;
+  x.sane = x.capLength >= 0x20 && !(x.capLength & 3) && x.hciVersion >= 0x0090 && x.hciVersion <= 0x0120 && x.maxPorts >= 1 &&
+           x.maxPorts <= 16 && x.dbOff && x.dbOff < kXhciBytes && x.rtsOff && x.rtsOff < kXhciBytes;
   return x;
 }
+inline uint64_t opAt(const Xhci &x) { return kXhci + x.capLength; }
+inline uint64_t portscAt(const Xhci &x, unsigned port /* 1-based */) { return opAt(x) + kOpPortBase + kOpPortStride * (port - 1); }
 
-inline uint64_t portscAt(const Xhci &x, unsigned port /* 1-based */) { return xhciAt(x).op + kOpPortBase + kOpPortStride * (port - 1); }
-// The protocol of a port from the survey's walk (0 unknown, else the major revision).
-inline unsigned portMajor(const Xhci &x, unsigned port)
-{
-  for (unsigned i = 0; i < x.protocolCount; ++i) {
-    const Protocol &p = x.protocols[i];
-    if (p.portCount && port >= p.portOffset && port < unsigned(p.portOffset) + p.portCount) return p.major;
-  }
-  return 0;
-}
+struct XhciAt {
+  uint64_t op = 0, rt = 0;
+};
+inline XhciAt xhciAt(const Xhci &x) { return {opAt(x), kXhci + x.rtsOff}; }
 struct StopResult {
   bool ok = false;
   const char *why = "";

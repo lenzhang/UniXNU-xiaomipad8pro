@@ -7,7 +7,10 @@
 // ask: release (PianoDwc3 masks its event interrupt, stops the device controller and retires its transfers, then parks its USB thread;
 // the console rings keep filling and are replayed later; only while awake) or reclaim (PianoDwc3 waits out a sleep, re-reads the core's
 // power domain and clocks and, only when they read on, runs its whole takeover again: halt, soft reset, device mode, the VBUS/session
-// override through its sleep guard, run), or state (which also withdraws a release the worker has yet to claim). It
+// override through its sleep guard, run), or state (which also withdraws a release the worker has yet to claim), or cancel (a release
+// not done in time: withdrawn if the USB thread has not taken it, else waited out until it is released or the device's again, so the
+// caller lends or reclaims; from https://github.com/yzddmr6/onepluspad-2pro-macos da02c87dd5d2f6e75dbdc932b9545e97f0d58128,
+// drivers/soc/usb/PianoDwc3/UsbHandoff.h, BSD-2-Clause-Patent). It
 // returns kIOReturnSuccess with *state once the USB thread has done it (or the state as it is after timeoutMs, at most 5 s),
 // kIOReturnUnsupported when the switch is off. The caller (PianoUsbHost) returns the core to device mode (PRTCAPDIR, the override as
 // it found it, each glue store behind its clock gate) before it asks for the reclaim. Portable (host-tested by
@@ -18,11 +21,8 @@
 namespace pianousb {
 
 constexpr const char *kHandoffFunction = "piano-usb-handoff";
-// ReclaimFault additionally permits the shared-domain owner to acknowledge
-// latched context faults after the borrower confirms xHCI stopped and reset.
-enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskReclaimFault = 3 };
+enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
 constexpr uint32_t kReleaseInFlight = 4; // private worker token, never a platform request
-inline bool handoffIsReclaim(uint32_t ask) { return ask == kAskReclaim || ask == kAskReclaimFault; }
 enum HandoffState : uint32_t {
   kHoOff = 0,        // piano-usb-handoff=0: never released
   kHoStarting = 1,   // before (or during) PianoDwc3's takeover: ask again later
@@ -66,7 +66,6 @@ enum class HandoffDo : uint8_t { nothing, release, reclaim };
 inline HandoffDo handoffDecide(uint32_t state, uint32_t ask)
 {
   if (ask == kAskRelease && state == kHoDevice) return HandoffDo::release;
-  if (ask == kAskReclaimFault && (state == kHoReleased || state == kHoReclaiming)) return HandoffDo::reclaim;
   if (ask == kAskReclaim && (state == kHoReleased || state == kHoFailed || state == kHoUnsafe || state == kHoReclaiming)) return HandoffDo::reclaim;
   return HandoffDo::nothing;
 }
@@ -79,7 +78,8 @@ inline bool handoffClaimReclaim(volatile uint32_t &state, uint32_t expected, uin
 inline bool handoffSettled(uint32_t ask, uint32_t state)
 {
   if (ask == kAskRelease) return state == kHoReleased || state == kHoFailed || state == kHoUnsafe || state == kHoOff;
-  if (handoffIsReclaim(ask)) return state == kHoDevice || state == kHoFailed || state == kHoOff;
+  if (ask == kAskReclaim) return state == kHoDevice || state == kHoFailed || state == kHoOff;
+  if (ask == kAskCancel) return state != kHoReleasing;
   return true;
 }
 // The caller's view: may the core be switched to host now? (PianoDwc3 absent: yes; present: confirmed released only.)
