@@ -293,11 +293,25 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s, bool allowFu
   return parameterEnd(b);
 }
 struct Pps {
+  // Same tile grid as the non-COMV reservation in HevcGeometry. Only
+  // internal boundaries are needed, in coded CTBs.
+  static constexpr unsigned MaxColumns = 20, MaxRows = 22;
+  uint16_t column[MaxColumns - 1] = {}, row[MaxRows - 1] = {};
   uint32_t id = 0, spsId = 0, extraBits = 0, refsL0 = 0, refsL1 = 0, tileColumns = 1, tileRows = 1;
   int32_t qp = 0, cbQp = 0, crQp = 0;
   bool dependent = false, outputFlag = false, cabac = false, chromaQp = false, weighted = false, weightedBi = false;
   bool tiles = false, wpp = false, loopAcross = false, deblockOverride = false, deblockDisabled = false;
   bool listsMod = false, headerExtension = false;
+  // slice_segment_address is raster ordered. Decode all CTBs in a tile
+  // before advancing to the next tile, even when the address decreases.
+  uint32_t tileIndex(uint32_t address, uint32_t width) const {
+    if (!tiles) return 0;
+    const uint32_t x = address % width, y = address / width;
+    uint32_t i = 0, j = 0;
+    while (i + 1 < tileColumns && x >= column[i]) ++i;
+    while (j + 1 < tileRows && y >= row[j]) ++j;
+    return j * tileColumns + i;
+  }
 };
 inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   Nal h; if (n > MaxParameter || !ebsp(p, n) || !header(p, n, h) || h.type != 34) return false;
@@ -309,14 +323,19 @@ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
   v.cbQp = b.se(-12, 12); v.crQp = b.se(-12, 12); v.chromaQp = b.read(1);
   v.weighted = b.read(1); v.weightedBi = b.read(1); b.read(1); v.tiles = b.read(1); v.wpp = b.read(1);
   if (v.tiles) {
-    v.tileColumns = b.ue(19) + 1; v.tileRows = b.ue(21) + 1;
+    v.tileColumns = b.ue(Pps::MaxColumns - 1) + 1; v.tileRows = b.ue(Pps::MaxRows - 1) + 1;
     if (!b.good || v.tileColumns > s.ctbWidth() || v.tileRows > s.ctbHeight()) return false;
-    if (!b.read(1)) {
-      uint32_t width = 0, height = 0;
-      for (uint32_t i = 1; i < v.tileColumns; ++i) width += b.ue(s.ctbWidth() - 1) + 1;
-      for (uint32_t i = 1; i < v.tileRows; ++i) height += b.ue(s.ctbHeight() - 1) + 1;
-      if (width >= s.ctbWidth() || height >= s.ctbHeight()) return false;
-    }
+    const bool uniform = b.read(1);
+    const auto boundaries = [&](uint16_t *out, uint32_t count, uint32_t extent) {
+      uint32_t edge = 0;
+      for (uint32_t i = 1; i < count; ++i) {
+        edge = uniform ? i * extent / count : edge + b.ue(extent - 1) + 1;
+        if (!b.good || edge >= extent) return false;
+        out[i - 1] = uint16_t(edge);
+      }
+      return true;
+    };
+    if (!boundaries(v.column, v.tileColumns, s.ctbWidth()) || !boundaries(v.row, v.tileRows, s.ctbHeight())) return false;
     b.read(1);
   }
   v.loopAcross = b.read(1);
@@ -463,10 +482,18 @@ inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
   }
   uint64_t entryExtent = 0;
   if (c.p.tiles || c.p.wpp) {
-    const uint32_t entries = b.ue(c.s.ctbs() - 1); if (!b.good || entries > 8192) return false;
+    const uint32_t entries = b.ue(c.s.ctbs() - 1); if (!b.good) return false;
     if (entries) {
       const uint32_t bits = b.ue(31) + 1;
-      for (uint32_t i = 0; i < entries; ++i) { entryExtent += uint64_t(b.read(bits)) + 1; if (entryExtent > n) return false; }
+      // Each entry needs its offset field and at least one data byte.
+      // Allow for byte_alignment() and the final substream. Escaping can
+      // only consume more bytes, so still check each read and the final EBSP extent.
+      const uint64_t tableBits = b.bit + uint64_t(entries) * bits;
+      if (!b.good || tableBits / 8 + 1 + entries + 1 > b.n - b.byte) return false;
+      for (uint32_t i = 0; i < entries; ++i) {
+        entryExtent += uint64_t(b.read(bits)) + 1;
+        if (!b.good || entryExtent >= b.n - b.byte) return false;
+      }
     }
   }
   if (c.p.headerExtension) { const uint32_t bytes = b.ue(256); if (!b.good) return false; for (uint32_t i = 0; i < bytes; ++i) b.read(8); }
@@ -479,15 +506,15 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
   // Reserve the initial sets against the session AU limit. A small
   // output-only buffer can still hold an unprefixed access unit.
   if (!annexB && cap >= c.parameterBytes() && n > cap - c.parameterBytes()) return false;
-  uint32_t at = 0, previous = 0; bool have = false, terminal = false; Picture first;
+  uint32_t at = 0, previous = 0, previousTile = 0; bool have = false, terminal = false; Picture first;
   while (at != n) {
     if (n - at < 7) return false;
     uint32_t length;
     if (annexB) {
       if (p[at] || p[at + 1] || p[at + 2] || p[at + 3] != 1) return false;
       const uint32_t begin = at + 4; uint32_t end = begin;
-      while (end + 4 <= n && (p[end] || p[end + 1] || p[end + 2] || p[end + 3] != 1)) ++end;
-      if (end + 4 > n) end = n; length = end - begin;
+      while (n - end >= 4 && (p[end] || p[end + 1] || p[end + 2] || p[end + 3] != 1)) ++end;
+      if (n - end < 4) end = n; length = end - begin;
     } else length = nal::be32(p + at);
     at += 4; Nal h;
     if (length > n - at || !unitHeader(p + at, length)) return false;
@@ -497,9 +524,11 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
     if (!ebsp(p + at, length) || !header(p + at, length, h) || h.temporalId >= c.s.subLayers) return false;
     if (h.type <= 31) {
       Picture current; if (terminal || !slice(p + at, length, c, current)) return false;
+      const uint32_t tile = c.p.tileIndex(current.address, c.s.ctbWidth());
       if (!have) { if (!current.first || current.dependent) return false; first = current; have = true; }
-      else if (current.first || !first.same(current) || current.address <= previous) return false;
-      previous = current.address;
+      else if (current.first || !first.same(current) || tile < previousTile ||
+               (tile == previousTile && current.address <= previous)) return false;
+      previous = current.address; previousTile = tile;
     } else if (h.type >= 32 && h.type <= 34) {
       const uint8_t *expected = h.type == 32 ? c.vps : h.type == 33 ? c.sps : c.pps;
       const uint32_t bytes = h.type == 32 ? c.vpsBytes : h.type == 33 ? c.spsBytes : c.ppsBytes;
