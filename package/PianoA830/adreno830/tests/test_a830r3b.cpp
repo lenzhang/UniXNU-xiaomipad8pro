@@ -138,7 +138,7 @@ static void bootFull(uint8_t top=14,uint32_t mhz=1100) {
     CHECK(qual.softFloorLevel()==3);qual.setSoftFloorLevel(13);
     CHECK(qual.noBandTop()==14);
     A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=top;c.maxMhz=mhz;c.maxGiven=true;c.acd=true;
-    c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
+    c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFault;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshot;
     CHECK(dcvs.init(c,kTable14,gIo,gPowerEnv,o,&power,&recovery,&tsens)==0);CHECK(dcvs.start()==0);
 }

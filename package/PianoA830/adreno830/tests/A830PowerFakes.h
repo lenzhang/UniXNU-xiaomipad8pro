@@ -152,6 +152,8 @@ struct FakeOps {
     std::map<std::string,IOReturn> fail;          /* op name -> result to return (once per entry, unless sticky) */
     std::map<std::string,bool> sticky;
     uint32_t lastSubmitted=0,retired=0;
+    std::map<uint32_t,std::pair<uint64_t,uint64_t>> runs;   /* ran: fence -> since, done (A830Fence::ran) */
+    uint32_t panelHz=120;
     uint32_t warnings=0;                          /* cxPowerOff */
     uint16_t failStep=0;                          /* *step reported by a failing gmuStart/cpStart/secureResume */
     A830GmuStartArgs lastArgs{};
@@ -289,11 +291,23 @@ static void opQueue(void *)
     gOps.queueAwake.push_back(gQueuePower && gQueuePower->phase()==A830PowerActive);
     gOps.queueOrder.emplace_back(gStatus.memory.size(),gStatus.dcvs.size());
 }
+static bool opRan(void *,uint32_t fence,uint64_t *since,uint64_t *done)
+{
+    const auto run=gOps.runs.find(fence);
+    if(run==gOps.runs.end())return false;
+    *since=run->second.first;*done=run->second.second;
+    return true;
+}
+static uint32_t opPanelHz(void *) {return gOps.panelHz;}
+static const A830DcvsOps gDcvsOps=[] {
 #ifdef ADRENO830_MACOS
-static const A830DcvsOps gDcvsOps={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue,nullptr};   /* UniXNU-piano: no idleTick */
+    A830DcvsOps ops={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue,nullptr};   /* UniXNU-piano: no idleTick */
 #else
-static const A830DcvsOps gDcvsOps={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue};
+    A830DcvsOps ops={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue};
 #endif
+    ops.ran=opRan;ops.panelHz=opPanelHz;
+    return ops;
+}();
 
 static void resetAll()
 {
