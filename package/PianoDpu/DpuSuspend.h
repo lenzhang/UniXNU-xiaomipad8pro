@@ -59,6 +59,7 @@ struct Suspend {
     if (!off.ok) {
       why = off.failed;
       const Report undo = powerOn(io, image, off.reached);
+      io.reportHosts(undo);
       phase = undo.ok ? dark : fault;
       if (!undo.ok) {
         step = undo.step;
@@ -91,6 +92,7 @@ struct Suspend {
       if (!io.mmcxActive()) return fail("vote did not complete");
       if (!displayBusReady([&](uint64_t a) { return io.rd(a); }, true)) return fail("GCC AHB closed");
       const Report on = powerOn(io, image, kMdssDepth);
+      io.reportHosts(on);
       step = on.step;
       stores = on.stores;
       us = on.us;

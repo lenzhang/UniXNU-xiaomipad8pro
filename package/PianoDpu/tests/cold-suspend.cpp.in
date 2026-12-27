@@ -30,6 +30,7 @@ struct Rig {
   Model m;
   Fault fault;
   bool awake = false, full = false, paused = false, touch = false, armed = false;
+  gopcompose::PanelPower *power = nullptr;
   unsigned starts = 0, hz = 0, lit = 0, actions = 0, active = 0;
   uint64_t late = 0;
   Boot saved;
@@ -73,7 +74,7 @@ IOLock *flipTransactionLock() { return &flipLock; }
 bool flipPanelPaused() { return rig->paused; }
 void flipPanelEnd(bool paused)
 {
-  if (!paused && rig->full && rig->active) CHECK(gPccApplies && rig->lamps.bothDark());
+  if (!paused && rig->full && rig->active && rig->fault != superseded) CHECK(gPccApplies && rig->lamps.bothDark());
   rig->paused = paused;
 }
 bool flipPresentationQuarantined() { return false; }
@@ -303,6 +304,11 @@ IOReturn IOService::callPlatformFunction(const char *s, bool, void *p1, void *p2
     return 0;
   }
   if (s == "PianoDpuPanelWanted"sv) return 0;
+  if (p1 && rig->fault == superseded) {
+    // A new display-off arrives while setPanelPower has dropped the copy lock.
+    CHECK(!copyLock.held && rig->power->request(false));
+    gS.nightShiftPower = 0;
+  }
   return transition(p1 != nullptr) ? 0 : -1;
 }
 
@@ -320,6 +326,7 @@ void scenario(Fault f)
   rig = &r;
   auto &m = r.m;
   gCold = {};
+  gS.nightShiftPower = -1;
   gAsleep = gPanelUnsafe = gEnginesStopped = gPanelBroken = gDisplayOff = false;
   gPccBroken = false;
   gPccApplies = gPccFailures = 0;
@@ -372,6 +379,7 @@ void scenario(Fault f)
   install(&dpu);
   CHECK(r.actions == 2);
   NativeGopDisplay display;
+  r.power = &display.fPanelPower;
   if (f != blank) {
     r.lamps.display(false, 0, 0);
     r.bus.reg[0][kRegEn] |= kEnBacklight;
@@ -455,7 +463,7 @@ void scenario(Fault f)
   CHECK(display.fPanelPower.request(true));
   display.copy();
   if (f == superseded) {
-    CHECK(display.fPanelPower.request(false));
+    CHECK(!gPanelBroken && !gPanelUnsafe);
     CHECK(!display.fPanelPower.wakeComplete && !display.fPanelPower.canPresent() && !r.lit);
     return;
   }

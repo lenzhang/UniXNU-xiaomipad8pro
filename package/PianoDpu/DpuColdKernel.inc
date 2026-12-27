@@ -88,6 +88,19 @@ struct ColdIo {
     return ok;
   }
 
+  void reportHosts(const cold::Report &on)
+  {
+    if (!on.dsiChecked) return;
+    note("cold #%u: DSI TPG at reset %08x/%08x, words rebuilt %u/%u, readback differences %u/%u, DCS sent %u",
+         gCold.scan.seq, on.tpgFound[0], on.tpgFound[1], on.resetDiffer[0], on.resetDiffer[1],
+         on.dsiDiffer[0], on.dsiDiffer[1], on.dcsSent);
+    for (unsigned k = 0; k < on.diffs; ++k) {
+      const auto &d = on.diff[k];
+      note("cold #%u: DSI%u+%03x %08x -> %08x", gCold.scan.seq, d.link, d.off, d.was, d.now);
+    }
+    if (on.dcsFailed) note("cold #%u: DCS %02x %s", gCold.scan.seq, on.lastDcs, on.dcsWhy);
+  }
+
   bool resources()
   {
     auto *db = static_cast<Sm8750CmdDb *>(IOMallocData(sizeof(Sm8750CmdDb)));
