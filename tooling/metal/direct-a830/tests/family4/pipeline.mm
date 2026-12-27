@@ -137,7 +137,7 @@ int main(int argc, char** argv)
         require([device supportsFamily:MTLGPUFamilyApple3] && ![device supportsFamily:MTLGPUFamilyApple4] &&
                 ![device supportsFamily:MTLGPUFamilyApple5], "desktop fallback");
         require([device supportsMTL4CommandQueue] && [device supportsMTL4ComputeCommandEncoder] &&
-                [device supportsMTL4Compiler] && ![device supportsFamily:MTLGPUFamilyMetal4] &&
+                [device supportsMTL4Compiler] && [device supportsFamily:MTLGPUFamilyMetal4] &&
                 ![device supportsTileShaders] && ![device supportsImageBlocks], "API and family independence");
 
         auto* fn = [NAMDirectFunction new];

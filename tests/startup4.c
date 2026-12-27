@@ -123,6 +123,8 @@ static void once(void)
         const struct Task *task = &tasks[i];
         if (!(task->flags & ONLY_ONCE) && !(task->scope == AQUA && run_once(task)))
             continue;
+        if (!strcmp(task->label, LABEL "store-apps"))
+            continue;   // one pass a login; a failed one waits for the next login
         struct Child child = {.pending = true};
         // A child can handle the helper's SIGTERM and return zero.
         child.pid = 42;

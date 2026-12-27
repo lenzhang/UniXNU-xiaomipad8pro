@@ -8,6 +8,7 @@ mkdir bin
 export PATH="$PWD/bin:/usr/bin:/bin"
 printf '%s\n' '#!/bin/sh' 'echo 501' > bin/id
 printf '%s\n' '#!/bin/sh' 'exit 0' > bin/logger
+printf '%s\n' '#!/bin/sh' > bin/ioreg   # no AppleKeyStore: Wallet's service stays held
 cat > bin/launchctl <<'STUB'
 #!/bin/sh
 case "$1 $2" in

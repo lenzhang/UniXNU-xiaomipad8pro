@@ -34,8 +34,10 @@ static struct {
     {.program = "piano-passd-policy"},
     {.program = "piano-rotated"},
     {.program = "notifyutil"},
+    {.program = "piano-icloud"},
+    {.program = "piano-store-apps"},
 };
-enum { CAMERA, OSK, POLICY, ROTATION, LOGIN };
+enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE };
 
 static int state(char *identity, size_t size)
 {
@@ -71,12 +73,12 @@ static int launch(pid_t *pid, const char *path)
         i++;
     assert(i < sizeof(runs) / sizeof(*runs) && !runs[i].pid && !exiting);
     assert(user || i == OSK || i == ROTATION);
-    assert(!opt_out || i == LOGIN);
+    assert(!opt_out || i >= LOGIN);
     assert(++runs[i].calls < 20);  // a looping retry must fail the fixture
     if (late && i == CAMERA && runs[i].calls == 1)
         return EAGAIN;
     *pid = runs[i].pid = (pid_t)i + 40;
-    const unsigned seconds[] = {11, 61, 16, 62, 0};
+    const unsigned seconds[] = {11, 61, 16, 62, 0, 30, 0};
     if (late && now < seconds[i] * UINT64_C(1000000000))
         runs[i].status = i == ROTATION ? SIGABRT : 1 << 8;
     else {
@@ -96,7 +98,7 @@ static int terminate(pid_t pid, int sig)
 
 static pid_t collect(pid_t pid, int *status, int flags)
 {
-    assert(flags == WNOHANG && pid >= 40 && pid <= 40 + LOGIN);
+    assert(flags == WNOHANG && pid >= 40 && pid <= 40 + STORE);
     assert(runs[pid - 40].pid == pid);
     if (runs[pid - 40].status < 0)
         return 0;
@@ -160,9 +162,10 @@ static void session(uid_t uid, int slow, int restart)
     assert(supervise(user ? AQUA : LOGINWINDOW) == 0 && exiting);
     for (size_t i = 0; i < COUNT(runs); i++) {
         bool daemon = i == ROTATION || i == OSK;
-        bool expected = opt_out ? i == LOGIN : daemon || (user && !restart);
+        bool every_session = i == CLOUD;  // its receipt is the account state, not the helper record
+        bool expected = opt_out ? i >= LOGIN : daemon || (user && (!restart || every_session));
         assert(!runs[i].pid && runs[i].successes == (unsigned)expected);
-        if (slow && expected && i != LOGIN)
+        if (slow && expected && i != LOGIN && i != STORE)
             assert(runs[i].calls > 1);
         else
             assert(runs[i].calls == (unsigned)expected);
