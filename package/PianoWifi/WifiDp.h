@@ -1469,7 +1469,8 @@ struct DpRxAssociation {
   uint32_t peerId;
   bool peerMapped;
 
-  bool accepts(const uint8_t *va, const uint8_t *frame) const
+  // The MPDU, by its first MSDU's buffer: only there does the hardware write mpdu_start.
+  bool acceptsMpdu(const uint8_t *va) const
   {
     using namespace dpdetail;
     constexpr uint32_t required = kRxDescFrameCtrlValid | kRxDescAddr1Valid | kRxDescAddr2Valid;
@@ -1478,9 +1479,13 @@ struct DpRxAssociation {
         memcmp(va + kRxDescAddr2, bssid, 6)) return false;
     if (peerMapped && (!(get16(va + kRxDescMpduInfo3) & kRxDescAstValid) ||
                        get16(va + kRxDescPeerId) != peerId)) return false;
-    // An AP also transmits to other stations. Check both RA and the decapped
-    // DA (which can come from an A-MSDU subframe) before learning a dedup key.
-    if (!(va[kRxDescAddr1] & 1) && memcmp(va + kRxDescAddr1, own, 6)) return false;
+    // An AP also transmits to other stations.
+    return (va[kRxDescAddr1] & 1) || !memcmp(va + kRxDescAddr1, own, 6);
+  }
+
+  // One MSDU of it, by the decapped addresses.
+  bool acceptsFrame(const uint8_t *frame) const
+  {
     if (!(frame[0] & 1) && memcmp(frame, own, 6)) return false;
     return frame[12] != 0x88 || frame[13] != 0x8e || !memcmp(frame + 6, bssid, 6);
   }
@@ -1545,11 +1550,17 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
   }
   const uint32_t releaseHead = release.ours;
 
-  auto inspectAndRecycle = [&](const uint8_t *info, bool complete, bool routed) {
+  // An entry names a whole MPDU: `first` is its first buffer, `lone` its only one. What its first MSDU settles for the later
+  // ones is in mpdu, open as on the other rings (DpRxMpdu).
+  DpRxMpdu mpdu;
+  auto inspectAndRecycle = [&](const uint8_t *info, bool complete, bool routed, bool first, bool lone) {
+    DpRxMpdu now = mpdu;
+    mpdu.open = false;
     const uint64_t bus = addrOf(info);
     if (!bus) return;
     const uint32_t cookie = cookieOf(info);
     const uint32_t index = httRefillIndex(cookie);
+    if (!complete && !first) mpdu.open = now.open;
     if (!httRefillOwns(*rx, cookie, bus)) {
       ++st.errBadCookie;
       return;
@@ -1588,11 +1599,23 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
                  !(info13 & kRxDescNullData) && length >= 14) {
         buffer.syncThrough(kRxDescBytes + pad + length);
         const uint8_t *frame = va + kRxDescBytes + pad;
-        if (!en0->accepts(va, frame)) {
+        const bool amsdu = !lone || (get32(va + kRxDescMpduInfo6) & kRxDescAmsduPresent);
+        if (first) {
+          beginMpdu(now, va);
+          if (amsdu) now.begin(frame, info13);
+          else now.open = true;
+          now.open = now.open && en0->acceptsMpdu(va);
+        }
+        if (amsdu && (info13 & kRxDescParserError)) now.open = false;
+        mpdu = now;
+        const bool forUs = now.open && en0->acceptsFrame(frame) && (!amsdu || now.forUs(frame, info13));
+        if (!now.open || (lone && !forUs)) {   // a lone MSDU for another station teaches the dedup nothing
           ++st.errDropped;
         } else if (en0Dedup && rxDuplicate(*en0Dedup, va, info5, nowUs / 1000,
                                           en0Dedup->amsduActiveMo, en0Dedup->amsduDropMo)) {
           ++st.errEn0DedupDropped;
+        } else if (!forUs) {
+          ++st.errDropped;
         } else {
           const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
           dp.rxDeliveryBuffer = index;
@@ -1654,10 +1677,11 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     // Only routing instruction (1) is delivery, never error (0) or flush (2).
     const bool routed = (get32(e + 24) & 3u) == 1u;
     if (!isLink) {
-      inspectAndRecycle(e, true, routed);
+      inspectAndRecycle(e, true, routed, true, true);
       continue;
     }
-    bool chained = false;
+    bool chained = false, first = true;
+    const bool lone = buffers == 1;
     ref = e;
     for (uint32_t i = 0; i < links; ++i) {
       ++st.errLinks;
@@ -1665,8 +1689,9 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
       for (uint32_t m = 0; buffers && m < kDpMsdusPerLink; ++m, --buffers) {
         const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
         const bool more = get32(info + 8) & kDpMsduContinuation;
-        inspectAndRecycle(info, !chained && !more, routed);
+        inspectAndRecycle(info, !chained && !more, routed, first, lone);
         chained = more;
+        first = false;
       }
       uint8_t *command = release.va + release.ours * release.words * 4;
       put32(command, get32(ref));

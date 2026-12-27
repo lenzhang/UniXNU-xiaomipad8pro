@@ -154,6 +154,27 @@ struct Rig {
     httdetail::putBuffer(e, l.bus, rx.rbm, l.cookie);
     put(e + 8, why);
   }
+  // One MPDU on the RXDMA error ring, its MSDUs in a link descriptor.
+  void monitorOther(const std::vector<Msdu> &mpdu, uint32_t link)
+  {
+    uint8_t *l = dp.linkVa + link * kDpLinkDescBytes;
+    std::memset(l, 0, kDpLinkDescBytes);
+    for (size_t i = 0; i < mpdu.size(); ++i) {
+      const Lease b = receive(mpdu[i]);
+      uint8_t *info = l + kDpLinkMsduAt + i * kDpLinkMsduBytes;
+      httdetail::putBuffer(info, b.bus, rx.rbm, b.cookie);
+      put(info + 8, mpdu[i].place);
+    }
+    HttRing &r = rx.ring[kHttErrDst];
+    const uint32_t slot = *r.head / r.entryWords;
+    uint8_t *e = r.va + slot * r.entryWords * 4;
+    std::memset(e, 0, r.entryWords * 4);
+    httdetail::putBuffer(e, dp.linkBus + link * kDpLinkDescBytes, kDpRbmIdleDescDev0, link);
+    put(e + 8, uint32_t(mpdu.size()));
+    put(e + 24, 1);
+    *r.head = (slot + 1) % r.entries * r.entryWords;
+  }
+
   template <class Deliver>
   uint32_t poll(Deliver deliver)
   {
@@ -247,6 +268,47 @@ static void testAmsduRules()
     rig.poll(deliver);
     CHECK((got == std::vector<Bytes>{a.frame, arp.frame, c.frame}));
   }
+}
+
+// ---- the RXDMA error ring's MPDUs (AWDL's monitor path up): en0's frames come back through the same rules, and the later
+// subframes by their first one's addresses, never by what their own buffers hold
+static void testMonitorOther()
+{
+  Rig rig;
+  rig.rx.moOwned = true;
+  DpRxDedup dedup;
+  DpAwdlMoStats stats;
+  const DpRxAssociation en0{kAp, kOwn, 11, true};
+  uint32_t link = 0;
+  uint64_t now = 1000000;
+  auto run = [&](const std::vector<Msdu> &mpdu, std::vector<unsigned> wanted) {
+    std::vector<Bytes> got, want;
+    for (unsigned i : wanted) want.push_back(mpdu[i].frame);
+    rig.monitorOther(mpdu, link++);
+    dpPollAwdlMo(rig.dp, rig.io, stats, false, &en0, 5745, now, &dedup,
+                 [](auto...) { return false; }, [](auto...) { return false; },
+                 [&](uint32_t, const uint8_t *f, uint32_t n) { got.emplace_back(f, f + n); });
+    rig.inFlight.clear();
+    CHECK(got == want);
+  };
+  const Msdu a{.frame = frameTo(kOwn, 100, 1), .place = kFirst, .seq = 0x100},
+             b{.frame = frameTo(kOwn, 1400, 2), .place = 0, .seq = 0x100},
+             c{.frame = frameTo(kOwn, 46, 3), .place = kLast, .seq = 0x100};
+  auto change = [](Msdu m, const uint8_t *da, uint16_t seq, const uint8_t *ra = kOwn) {
+    std::memcpy(m.frame.data(), da, 6);
+    m.seq = seq;
+    m.ra = ra;
+    return m;
+  };
+  run({a, b, c}, {0, 1, 2});
+  run({a, b, c}, {});                                                                       // the same MPDU again
+  run({change(a, kLlc, 0x110), b, c}, {});
+  run({change(a, kOwn, 0x120, kOther), b, c}, {});                                           // sent to another station
+  run({change(a, kOwn, 0x130), change(b, kOther, 0), c}, {0, 2});
+  run({change(a, kOther, 0x140), b, c}, {1, 2});
+  run({change(a, kOther, 0x140), b, c}, {});                                                 // its key was learned all the same
+  run({Msdu{.frame = frameTo(kOwn, 80, 5), .seq = 0x150}}, {0});
+  CHECK(stats.errLinksReturned == link && stats.errRecycled == stats.errMsdus && !stats.errBadCookie);
 }
 
 // ---- a station transfer
@@ -520,6 +582,7 @@ static void testTransmit()
 int main()
 {
   testAmsduRules();
+  testMonitorOther();
   testTransfer(false);
   testTransfer(true);
   testTransmit();
