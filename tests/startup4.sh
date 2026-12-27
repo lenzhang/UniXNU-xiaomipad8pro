@@ -8,11 +8,18 @@ trap 'rm -rf "$dir"' EXIT
 export TMPDIR="$dir"
 jobs=tooling/userland/startup-jobs
 clang -Wall -Wextra -Werror -I "$jobs" tests/startup4.c -o "$dir/test"
+sed '/^static int session_directory(/,/^}/d; s/session_directory(scope, session, sizeof(session))/state(session, sizeof(session))/' \
+    "$jobs/PianoHelper.c" > "$dir/session-helper.c"
+clang -Wall -Wextra -Werror -I "$dir" -I "$jobs" tests/startup4-session.c -o "$dir/session"
 cd "$dir"
 ulimit -c 0
 failed=0
 for case_name in choices once; do
     printf '%s ' "$case_name"
     ./test "$case_name" || failed=1
+done
+for case_name in autologin handoff opt-out; do
+    printf '%s ' "$case_name"
+    ./session "$case_name" || failed=1
 done
 exit "$failed"
