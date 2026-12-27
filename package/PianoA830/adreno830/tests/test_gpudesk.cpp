@@ -4,11 +4,10 @@
  * the frames shown, the clock over time, idle and resume, votes the GMU refuses, the boosts and the ceilings. Cases of
  * yzddmr6/onepluspad-2pro-macos drivers/soc/gpu/tests/opp-policy.cpp (NOTICE.md); Piano's own are the bin 2 table, the display's reports
  * (what they cost, the ones that say nothing, other refresh rates), video rates, compute beside the desk and the ceilings. */
-#ifndef ADRENO830_MACOS   /* the ceilings are the macOS build's (adreno830_dcvs_set_ceiling), the only one that ships */
-#include <cstdio>
-int main() {std::puts("PASS: nothing to run without ADRENO830_MACOS");}
-#else
 #include "GpuDesk.h"
+#ifndef ADRENO830_MACOS   /* the ceilings are the macOS build's (adreno830_dcvs_set_ceiling), the only one that ships */
+int main() {resetAll();std::puts("PASS: nothing to run without ADRENO830_MACOS");}
+#else
 #include "A830Profile.h"
 #include "../../board/PianoGpuInputs.h"
 
