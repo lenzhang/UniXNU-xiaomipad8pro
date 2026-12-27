@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Tablet only. Sign the ready trunk tip for this unit and ask the installed updater to restart."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def handoff(site, commit, publish, key):
+    # Match pipeline/build's commit directory, never the newest by mtime.
+    ready = site.ready / commit[:9]
+    with tempfile.TemporaryDirectory(dir=site.work) as tmp:
+        package = Path(tmp) / 'update.tar'
+        subprocess.run([sys.executable, publish, ready, '--store', Path(tmp) / 'store',
+                        '--key', key, '--tar', package], check=True)
+        # The updater copies the file to Shared before requesting maintenance.
+        subprocess.run(['sudo', '/usr/local/bin/piano-update', 'install', '--from', package], check=True)
+
+
+if __name__ == '__main__':
+    from pipelib import HERE, Site, commit_of
+
+    site = Site()
+    key = os.environ.get('PIANO_UPDATE_SIGNING_KEY')
+    if not key:
+        sys.exit('Set PIANO_UPDATE_SIGNING_KEY to the private counterpart of the installed update key.')
+    handoff(site, commit_of(site.repo, f'refs/heads/{site.trunk}'), HERE / 'publish', key)

@@ -172,6 +172,21 @@ class Bootstrap(unittest.TestCase):
                         'test', script], env=dict(DEVELOPER_DIR='selected', LLVM_AS='assembler', LLVM_BIN='llvm',
                                                   CARGO_HOME='cargo', PATH='bin'), check=True)
 
+    def test_local_update_hands_off_only_a_successful_publish(self):
+        handoff = runpy.run_path(str(HERE / 'update-local'))['handoff']
+        site = mock.Mock(ready=self.root / 'ready', work=self.root)
+        with mock.patch.object(subprocess, 'run') as run:
+            handoff(site, '123456789abcdef', 'publish', 'signing-key')
+            publish, install = (c.args[0] for c in run.call_args_list)
+            self.assertEqual(publish[2], site.ready / '123456789')
+            self.assertEqual(publish[-2], '--tar')
+            self.assertEqual(install, ['sudo', '/usr/local/bin/piano-update', 'install', '--from', publish[-1]])
+            run.reset_mock()
+            run.side_effect = subprocess.CalledProcessError(1, 'publish')
+            with self.assertRaises(subprocess.CalledProcessError):
+                handoff(site, '123456789abcdef', 'publish', 'signing-key')
+            run.assert_called_once()
+
     def test_upstream_recipes(self):
         with mock.patch.object(self.setup, 'run') as run:
             self.setup.upstreams(self.root)
