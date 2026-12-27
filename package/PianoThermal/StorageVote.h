@@ -21,10 +21,10 @@ class Floor {
   // The thermal pass: whether boosts are allowed at all, and the level of a cluster (0: none).
   void permit(bool allowed) { __atomic_store_n(&permitted_, allowed ? 1u : 0u, __ATOMIC_RELEASE); }
   void allow(unsigned domain, unsigned level) { __atomic_store_n(&level_[domain], level, __ATOMIC_RELEASE); }
-  // What the cluster's demand is raised to.
-  unsigned level(unsigned domain) const
+  // Input and outstanding storage share one permitted OPP, with independent lifetimes.
+  unsigned level(unsigned domain, bool input = false) const
   {
-    return __atomic_load_n(&busy_, __ATOMIC_ACQUIRE) && __atomic_load_n(&permitted_, __ATOMIC_ACQUIRE)
+    return (input || __atomic_load_n(&busy_, __ATOMIC_ACQUIRE)) && __atomic_load_n(&permitted_, __ATOMIC_ACQUIRE)
         ? __atomic_load_n(&level_[domain], __ATOMIC_ACQUIRE) : 0;
   }
 };
