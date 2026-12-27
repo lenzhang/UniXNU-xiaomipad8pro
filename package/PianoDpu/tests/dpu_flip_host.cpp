@@ -507,6 +507,7 @@ struct HostHw {
   std::function<void()> beforeFrame{}, afterFrame{};
   std::function<void(uint32_t)> delivered{};
   std::function<void(uint64_t, uint32_t)> observeWrite{};
+  std::function<uint32_t(uint64_t, uint32_t)> observeRead{};
   uint32_t clientBits = 0;
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
@@ -535,7 +536,8 @@ struct HostHw {
   uint32_t rd(uint64_t pa)
   {
     ++reads;
-    return dpu.rd(pa);
+    const uint32_t v = dpu.rd(pa);
+    return observeRead ? observeRead(pa, v) : v;
   }
   void wr(uint64_t pa, uint32_t v)
   {

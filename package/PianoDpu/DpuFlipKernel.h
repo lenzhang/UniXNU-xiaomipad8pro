@@ -38,6 +38,8 @@ bool prepareStillTiming(unsigned ctl, unsigned hz);
 void flipActivity();
 IOReturn steadyFunction(bool on);
 bool flipStillActive();
+void flipStillAllow(bool on);   // piano-dpu-still, before the first resume
+void flipStillExits(uint32_t (&words)[6]);   // starts, late, boundary, most reads, the two lines
 
 // The MM0 bandwidth vote with the fullscreen video's fetch added (DpuSlices.cpp; the flip engine's Config::videoVote).
 bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps);

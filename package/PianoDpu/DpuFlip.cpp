@@ -919,6 +919,15 @@ IOReturn steadyFunction(bool on)
 
 bool flipStillActive() { return gFlipper.still.longFrame(); }
 bool flipStillHold() { return gFlipper.still.hold(); }
+void flipStillAllow(bool on) { gFlipper.still.allowed = on; }
+void flipStillExits(uint32_t (&words)[6])
+{
+  gHw.withIntrLock([&] {
+    const auto &x = gFlipper.still.exits;
+    const uint32_t now[6] = {x.starts, x.late, x.boundary, x.maxReads, x.line[0], x.line[1]};
+    memcpy(words, now, sizeof now);
+  });
+}
 
 void flipStillResume(unsigned hz)
 {

@@ -295,6 +295,43 @@ void boundaries()
   VERIFY(p.enters == 4);
 }
 
+// pad1, 12-27: at the interrupt a counter still reads the total of the long
+// frame, on either link or both, for less than one line.
+void lineBoundary()
+{
+  for (unsigned links = 1; links <= 3; ++links) {
+    Panel p;
+    p.start(120);
+    p.advance(12);
+    VERIFY(p.longScan());
+    unsigned left[2] = {};
+    p.hw.observeRead = [&](uint64_t pa, uint32_t v) {
+      for (unsigned l = 0; l < 2; ++l)
+        if (pa == intfReg(l + 1, kIntfLineCount) && left[l]) {
+          --left[l];
+          return p.longClocks / p.h;
+        }
+      return v;
+    };
+    p.line(5000);
+    p.input();
+    for (unsigned l = 0; l < 2; ++l) left[l] = links >> l & 1 ? 5 : 0;
+    p.advance(1);
+    VERIFY(p.normal() && p.leaves == 2 && !p.cuts);
+    VERIFY(p.f.still.exits.boundary == 1 && !p.f.still.exits.late && p.f.still.exits.maxReads == 6);
+    p.advance(12);
+    VERIFY(p.longScan());
+    for (unsigned l = 0; l < 2; ++l) left[l] = links >> l & 1 ? 5 : 0;
+    VERIFY(p.f.still.hold() && p.normal() && !p.cuts);
+  }
+  Panel off;
+  off.f.still.allowed = false;
+  off.start(120);
+  off.advance(40);
+  VERIFY(off.normal() && !off.enters && !off.f.still.prepared);
+  VERIFY(off.f.still.hold());
+}
+
 void unavailable()
 {
   for (unsigned problem = 0; problem < 5; ++problem) {
@@ -329,5 +366,6 @@ static void testFullStill()
   run("video", video);
   run("pen and resume", penAndResume);
   run("boundaries", boundaries);
+  run("line boundary", lineBoundary);
   run("unavailable", unavailable);
 }

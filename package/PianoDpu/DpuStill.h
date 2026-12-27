@@ -103,6 +103,12 @@ struct Still {
   bool prepared = false;  // common period across all Piano modes, replay after panel reset
   bool stretches = false, stretched = false, leaving = false, steady = false;
 
+  bool allowed = true;    // piano-dpu-still=0 keeps every frame at the selected rate
+  // Frame starts seen while a long frame had to end, for machdep.piano_dpu_idle_state (written under the IRQ gate).
+  struct Exits {
+    uint32_t starts = 0, late = 0, boundary = 0, maxReads = 0, line[2] = {};   // line: the last first reading that was not in the new frame
+  } exits;
+
   bool longFrame() const { return __atomic_load_n(&stretched, __ATOMIC_ACQUIRE); }
 
   void storeVsync(bool on)
@@ -137,7 +143,7 @@ struct Still {
   void resume(unsigned hz, Prepare prepare)
   {
     mode = hz;
-    const bool live = compatible(hz) && e.hw.irqLive() && !e.quarantined();
+    const bool live = allowed && compatible(hz) && e.hw.irqLive() && !e.quarantined();
     if (live && !prepared) prepared = prepare(unsigned(e.path.ctl), hz);
     e.hw.withIntrLock([&] {
       stretches = live && prepared && e.hw.irqLive();
@@ -189,10 +195,27 @@ struct Still {
   // AVR_CONTROL=0 starts a frame immediately in the extended porch. The
   // touch scan there must finish. Even a delayed interrupt must arrive in
   // the new frame before its porch, on both halves.
+  // At the frame boundary itself a counter still reads the total of the
+  // frame that ended (Flipper::bondedDirect), and the interrupt can be read
+  // within that line. Read on for a few lines, or the long frames never end.
+  static constexpr unsigned kBoundaryReads = 64;
   bool beforePorch()
   {
-    return e.intf(1, kIntfLineCount) < slices::kVActiveEnd &&
-           e.intf(2, kIntfLineCount) < slices::kVActiveEnd;
+    for (unsigned n = 1; n <= kBoundaryReads; ++n) {
+      const uint32_t a = e.intf(1, kIntfLineCount), b = e.intf(2, kIntfLineCount);
+      if (n == 1) ++exits.starts;
+      if (a < slices::kVActiveEnd && b < slices::kVActiveEnd) {
+        if (n > exits.maxReads) exits.maxReads = n;
+        return true;
+      }
+      if (n == 1) {
+        ++exits.boundary;
+        exits.line[0] = a;
+        exits.line[1] = b;
+      }
+    }
+    ++exits.late;
+    return false;
   }
   void frameStarted()
   {

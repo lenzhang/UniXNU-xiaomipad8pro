@@ -31,6 +31,7 @@
 //                                        machdep.piano_dpu_panel_state reads the gate, the counts and the last transition
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
 //   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. Lit still frames are automatic (DpuStill.h).
+//   piano-dpu-still=0                    no lit still frames: every frame at the selected rate (default 1)
 //   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown (also the idle refresh's frame event)
@@ -1426,6 +1427,10 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gIdleRefusal ? "refused" : gS.idle.broken() ? "broken" : still ? "still" : "lit", s.bits,
         still ? idle::kStillHz : gS.idle.hz(), d.hz, gS.idle.hz(), unsigned(still), idle::kStillHz, s.darkHz, s.idleMs,
         gS.idle.displayOn() ? "on" : "off", unsigned(gS.idle.armed()));
+    uint32_t exits[6];
+    flipStillExits(exits);
+    add(" still_allowed=%u still_exits=%u late=%u boundary=%u max_reads=%u lines=%u/%u", gA.still, exits[0], exits[1], exits[2], exits[3],
+        exits[4], exits[5]);
     add(" initial_window_retries=%u", __atomic_load_n(&gInitialWindowRetries, __ATOMIC_RELAXED));
     add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (capped at 66)
     add(" dark_idle=%u", unsigned(gS.idle.darkIdle()));   // piano-dark-idle bit 0 holds (machdep.piano_dark_idle_state)
@@ -2125,6 +2130,7 @@ void worker(void *, wait_result_t)
       note("mode: panel ID unavailable; switching off");
     }
   }
+  flipStillAllow(gA.still);
   if (gA.modesEnabled()) {
     gIdleRefusal = !modeReady ? "the M3 mode path is not ready (no panel ID)" : gA.idleRefusal();
     IOLockLock(gLock);
