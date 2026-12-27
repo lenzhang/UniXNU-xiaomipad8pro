@@ -525,6 +525,11 @@ static void freesHeld()
     CHECK(!c.core.cpuMap(&cpu,&view));
     const NativeAdrenoAbiBoFree free{leased.handle};NativeAdrenoAbiBoFreeReply reply{};
     CHECK(c.core.freeBo(&free,&reply)==kIOReturnBusy && !reply.sequence && c.core.mapped(leased.handle));
+    /* Taken before a job was issued, it outlasts that job: completion ends no CPU view. */
+    const uint32_t under=c.submit();
+    r.complete(under);
+    retire(r);
+    CHECK(c.succeeded(under) && c.core.freeBo(&free,&reply)==kIOReturnBusy && !reply.sequence && c.core.mapped(leased.handle));
     const NativeAdrenoAbiBoCpuUnmap unmap{leased.handle,view.token,0};
     CHECK(!c.core.cpuUnmap(&unmap) && !give(c,leased.handle));
     /* The display's last use: kept until its lease ends, and a later free keeps its place in the order. */
