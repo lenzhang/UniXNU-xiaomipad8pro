@@ -53,6 +53,7 @@ int main() {
     };
     publish(0);
     CHECK(!owner.child && !gBattery);
+    CHECK(owner.getProperty("TelemetryValid") == kOSBooleanFalse && !owner.getProperty("LastValidSampleUptimeMS"));
     for (auto &p : packs) {
         p.ok = true;
         p.cycles = 0xffff;

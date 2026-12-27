@@ -423,6 +423,7 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
 {
   if (!v.known || !v.installed) {
     gReserve.draining = false; // a gap is not evidence of uninterrupted drain
+    if (!gBattery && owner) owner->setProperty("TelemetryValid", kOSBooleanFalse);
     pianoBatteryInvalidate();
     return gBattery != nullptr;
   }
