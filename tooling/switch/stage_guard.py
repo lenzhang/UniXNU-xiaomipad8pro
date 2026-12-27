@@ -131,10 +131,16 @@ IsRamPayloadVolume (""")
 }""")
         sub(r"^STATIC\nVOID\nHoldPogoFailure \(.*?^UniXNUMenuRun \(.*?^\}",
             '#include "PianoPicker/guard/PianoFullMenu.inc"')
-        sub(r"^  //\n  // The pre-UEFI selector .*?^  Available = ", """  if (Preferred == PICKER_OPTIONS || PianoIdleTarget (Config) >= Config->EntryCount ||
+        # PianoChoose applies the record's OS preference. Its once-maintenance
+        # request (patch 0014, the updater's restart) is still answered here.
+        sub(r"^    Preferred = uefi_picker_preferred_from_record \(.*?^  Available = ", """  }
+
+  if (Preferred == PICKER_OPTIONS || PianoIdleTarget (Config) >= Config->EntryCount ||
       Config->Timeout < 0 || Ui->Notice[0]) return FALSE;
   uefi_picker_set_idle (PianoIdleSeconds ());
   Available = """)
+        sub(r" A\n  // record fresh for this boot .*? as it is\.\n",
+            "\n  // PianoChoose has already applied the OS it names.\n")
         change("case UniXNUActionAndroid:  Action", """case UniXNUActionFastboot: Action = PICKER_FASTBOOT; break;
         case UniXNUActionAndroid:  Action""")
         sub(r'\} else if \(\(AsciiStrCmp \(Entry->Id, "ubuntu"\).*?Action = PICKER_BOOT_UBUNTU;\n        \}',

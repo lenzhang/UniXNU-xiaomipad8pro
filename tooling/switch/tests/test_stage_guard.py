@@ -67,6 +67,10 @@ class StageGuard(unittest.TestCase):
     def test_whole_series_stages(self):
         self.assertTrue(list(STAGE["delta"](ROOT)))
 
+    def test_once_maintenance_precedes_the_automatic_target(self):
+        text = STAGE["edit"]("Menu.c", (ROOT / STAGE["LIB"] / "Menu.c").read_text())
+        self.assertLess(text.index("uefi_picker_record_wants_maint ("), text.index("PianoIdleTarget (Config) >="))
+
     def test_grub_ubuntu_stays_beside_the_direct_boot_candidate(self):
         text = STAGE["edit"]("Config.c", (ROOT / STAGE["LIB"] / "Config.c").read_text())
         body = re.search(r"^STATIC\nVOID\nAddUbuntuLoader \(.*?^}", text, re.M | re.S).group()
