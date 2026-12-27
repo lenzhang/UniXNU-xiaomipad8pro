@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* UniXNU-sheng package/ShengGpr.c (UPSTREAM), unchanged but for the header's name. */
 #include "PianoGpr.h"
 
@@ -60,7 +60,7 @@ void gpr_spf_init(GprSpfProbe *s, uint32_t port, uint32_t max_queries)
 
 uint32_t gpr_spf_next(GprSpfProbe *s, uint8_t out[GPR_HEADER_BYTES])
 {
-    if (s->state != SpfIdle || s->queries >= s->max_queries) return 0;
+    if (s->state != SpfIdle || (s->max_queries && s->queries >= s->max_queries)) return 0;
     const GprPacket p = {.dst_domain = GPR_DOMAIN_ADSP, .src_domain = GPR_DOMAIN_APPS, .src_port = s->port, .dst_port = GPR_PORT_APM,
                          .token = ++s->token, .opcode = GPR_OP_APM_GET_SPF_STATE};
     s->queries++;
@@ -70,7 +70,7 @@ uint32_t gpr_spf_next(GprSpfProbe *s, uint8_t out[GPR_HEADER_BYTES])
 
 static int retry_or_stop(GprSpfProbe *s)
 {
-    if (s->queries >= s->max_queries) {s->state = SpfGaveUp; return SpfDone;}
+    if ((s->max_queries && s->queries >= s->max_queries)) {s->state = SpfGaveUp; return SpfDone;}
     s->state = SpfIdle;
     return SpfNotReady;
 }

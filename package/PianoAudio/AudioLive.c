@@ -1061,7 +1061,7 @@ static void amp_note(AudioLive *l)
  * starting: a speaker start waits for them. Returns 1 when one was made (its caller comes back at once for the next). */
 static int amp_recover_allowed(const AudioLive *l)
 {
-    return l->spk_state == LiveDown && path_idle(l->mic_state) && !mic_wanted(l->sh) && !plan_busy(&l->hplan) && !l->hold_mask &&
+    return l->spk_state == LiveDown && path_idle(l->mic_state) && (!mic_wanted(l->sh) || (load(&l->sh->want_out) && l->amp_epoch_pending)) && !plan_busy(&l->hplan) && !l->hold_mask &&
            !l->sleeping && !l->held && !l->aborting && !l->off && !l->sleep_failed && !l->amp_transition.phase;
 }
 
@@ -2797,6 +2797,80 @@ static void finish(AudioLive *l, uint32_t now)
     l->finished = 1;
 }
 
+/* The owner and the allocations survive channel loss. Never undo the old
+ * graph through a new channel or touch VA registers after losing clocks. */
+unsigned audio_live_channel(AudioLive *l, AudioLink *link, AudioInbox *inbox, uint32_t channel,
+                            AdgObservation *o, uint32_t now)
+{
+    const unsigned events = audio_link_observe(link, channel, o);
+    if (events & AudioLinkLost) {
+        store(&l->sh->accepting, 0);
+        store(&l->sh->input_fault, 1);
+        capture_down(l);
+        probe_close(l, "DSP lost");
+        mic_window_end(l, "DSP lost", now);
+        live_amps_hold(l);
+        plan_drop(&l->splan);
+        plan_drop(&l->mplan);
+        plan_drop(&l->xplan);
+        plan_drop(&l->hplan);
+        if (l->va_on) {
+            (void)l->ops.va_mic(l->ops.ctx, AudioMicAbandon, 0, &l->va_ready_us);
+            l->va_on = 0;
+        }
+        l->splan.active = l->mplan.active = l->xplan.active = l->hplan.active = 0;
+        l->unmuted = l->ns_running = l->ns_restart = l->prot_active = l->mip_active = 0;
+        l->stream_unsent = l->cap_unsent = l->hold_mask = l->hold_demand = 0;
+        l->spk_state = l->mic_state = LiveOff;
+        l->held = 1;
+        LOG(l, "live: DSP lost, awaiting a new adsp_apps channel");
+    }
+    if (events) {
+        /* Drop exactly the old inbox snapshot. No new query has gone out yet. */
+        __atomic_store_n(&inbox->tail, __atomic_load_n(&inbox->head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    }
+    if (!link->online) return events;
+    if (link->state == AlReady) {
+        /* The shared charger can restart independently. Respect its quiet
+         * window without attributing its GLINK generation to adsp_apps. */
+        if (o->charger_pd != ADG_CHARGER_UP) o->quiet = 1;
+        link->guard.charger0 = o->charger_generation;
+        link->guard.link0 = o->link_generation;
+        return events;
+    }
+
+    uint8_t packet[AUDIO_INBOX_BYTES], q[GPR_HEADER_BYTES];
+    for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
+        const uint32_t n = audio_inbox_get(inbox, packet, sizeof packet);
+        if (!n) break;
+        audio_link_receive(link, packet, n, now);
+    }
+    const uint32_t n = audio_link_tick(link, o, now, q);
+    if (n && l->ops.send(l->ops.ctx, q, n)) {
+        audio_link_unsent(link);
+        l->queue_full++;
+    }
+    if (link->state == AlReady) {
+        /* Only the replacement DSP's SPF answer retires old DMA ownership.
+         * Keep token generators and client intent across the rebuild. */
+        zero(&l->splan, sizeof l->splan);
+        zero(&l->mplan, sizeof l->mplan);
+        zero(&l->xplan, sizeof l->xplan);
+        zero(&l->hplan, sizeof l->hplan);
+        zero(&l->pump, sizeof l->pump);
+        zero(&l->cap, sizeof l->cap);
+        l->hold_failed = l->mic_held = l->spk_wait_mic = l->spk_plan_fails = 0;
+        l->late_stops = l->mic_late_stops = l->prot_fallback = 0;
+        l->mip_failed = l->prot_failed = l->ns_failed = 0;
+        l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
+        if (!l->amp_reset_unconfirmed) l->spk_state = LiveDown;
+        l->mic_state = LiveDown;
+        if (l->cfg.mic) __atomic_fetch_or(&l->sh->mic_control, MicGraphReleased, __ATOMIC_RELEASE);
+        LOG(l, "live: replacement DSP ready, restoring requested paths");
+    }
+    return events;
+}
+
 /* PianoPower's health turned the guard off: no DSP command any more; the amplifiers down and held now. */
 static void go_off(AudioLive *l, uint32_t now)
 {
@@ -2923,7 +2997,7 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
  * notification for queue space. Quiet is also observed through read-only
  * health because PianoPower does not signal its charger-quiet flag. */
 #define AUDIO_LIVE_RETRY_US 2000u
-#define AUDIO_LIVE_QUIET_HEALTH_US 50000u
+
 
 static uint32_t sooner(uint32_t a, uint32_t b) {return a < b ? a : b;}
 
@@ -3064,6 +3138,10 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     if (l->held != l->was_held)
         LOG(l, l->held ? "live: dsp: PianoPower asks for quiet: nothing new goes to the DSP until it ends" : "live: dsp: quiet over");
     l->was_held = l->held;
+    /* Re-establish the reset group before a returning capture acquires
+     * clocks. The per-slot probe sleeps and cannot run alongside capture. */
+    if (out && l->amp_epoch_pending && mic_wanted(l->sh) &&
+        l->spk_state == LiveDown && l->mic_state == LiveDown && amp_recover_tick(l, 1)) return 1;
     if (l->ops.late) audio_board_refresh(l, mic_wanted(l->sh));
     int hold_retry = 0;
     if (l->sleeping && l->held) {

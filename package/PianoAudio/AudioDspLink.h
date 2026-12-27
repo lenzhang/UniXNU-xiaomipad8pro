@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* PianoAudio's side of the shared DSP (docs/drivers/audio.md 10.1; PianoPower owns the DSP, package/include/PianoAdspContract.h):
  *   the guard      when audio may send anything at all: the DSP up with its charger domain up and settled, PianoPower not asking for
  *                  quiet; and off for the rest of the boot at the first sign of trouble (the fatal bit or a fatal report, a crash
@@ -62,10 +62,13 @@ const char *adg_reason(int reason);
 typedef struct {
     uint8_t data[AUDIO_INBOX_SLOTS][AUDIO_INBOX_BYTES];
     uint32_t length[AUDIO_INBOX_SLOTS];
+    uint64_t received[AUDIO_INBOX_SLOTS];
     uint32_t head, tail;
     uint32_t dropped, too_long, taken;
 } AudioInbox;
 void audio_inbox_init(AudioInbox *b);
+int audio_inbox_put_at(AudioInbox *b, const uint8_t *data, uint32_t length, uint64_t received);
+uint32_t audio_inbox_get_at(AudioInbox *b, uint8_t *out, uint32_t capacity, uint64_t *received);
 int audio_inbox_put(AudioInbox *b, const uint8_t *data, uint32_t length);   /* 0, or -1 (full or too long: counted) */
 uint32_t audio_inbox_get(AudioInbox *b, uint8_t *out, uint32_t capacity);  /* a packet's length, or 0 */
 /* On the producer after a put, or the owner when it checks for remaining work. */
@@ -96,6 +99,8 @@ const AudioPorts *audio_ports(int set);
 enum {AlWaiting = 0, AlQuerying, AlReady, AlGaveUp, AlOff};
 typedef struct {
     AudioDspGuard guard;
+    uint32_t downs, fatals;
+    int primed, online, wait_channel;
     GprSpfProbe spf;
     int state;
     uint32_t answer_ms, retry_ms;        /* 1000, 500 */
@@ -111,8 +116,14 @@ void audio_link_init(AudioLink *l, uint32_t port, uint32_t max_queries, uint32_t
  * refusal: nobody listens on that port), the next set of try_mask after the current one (each once) takes over. An answer of any
  * kind (ready, not ready, refused) keeps the set. */
 void audio_link_init_ports(AudioLink *l, int set, uint32_t try_mask, uint32_t max_queries, uint32_t settle_ms);
-/* Re-arm an exhausted readiness probe after silence or an SPF not-ready response. */
-int audio_link_retry_pending(AudioLink *l, uint32_t now_ms);
+/* One producer on PianoPower's thread. Bit zero is the level. The upper
+ * bits count falling edges, including a down/up between owner passes. */
+static inline uint32_t audio_channel_state(uint32_t previous, int up)
+{
+    return up ? previous | 1u : previous + (previous & 1u);
+}
+enum { AudioLinkLost = 1, AudioLinkBack = 2 };
+unsigned audio_link_observe(AudioLink *l, uint32_t channel, AdgObservation *o);
 /* One tick: returns the packet to queue now (out holds it), or 0. */
 uint32_t audio_link_tick(AudioLink *l, const AdgObservation *o, uint32_t now_ms, uint8_t out[GPR_HEADER_BYTES]);
 /* The packet the tick returned was refused by the queue: it is asked again at a later tick. */

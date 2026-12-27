@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+#define main link_suite_main
+#include <dsplink_host.c>
+#undef main
+
+static void generations(void);
+int main(void)
+{
+    AudioLink link;
+    uint8_t q[GPR_HEADER_BYTES], a[GPR_MAX_PACKET];
+    AdgObservation o = healthy();
+    audio_link_init(&link, GPR_PORT_APM, 0, ADG_SETTLE_MS);
+    for (unsigned i = 0; i < 1000; i++) {
+        CHECK(audio_link_tick(&link, &o, 2000*i, q) == sizeof q);
+        CHECK(!audio_link_tick(&link, &o, 2000*i+1000, q));
+        CHECK(link.spf.state == SpfIdle);
+    }
+    CHECK(audio_link_tick(&link, &o, 2000000, q));
+    audio_link_receive(&link, a, apm_answer(q, a, 1, 0), 2000001);
+    CHECK(link.state == AlReady);
+    generations();
+    printf("SPF: PASS (%u checks)\n", checks);
+}
+
+static void generations(void)
+{
+    AudioLink l;
+    AdgObservation o = healthy();
+    audio_link_init(&l, GPR_PORT_APM, 0, ADG_SETTLE_MS);
+    o.fatal_reports = 3;
+    uint32_t channel = 0;
+    CHECK(!audio_link_observe(&l, channel, &o));
+    channel = audio_channel_state(channel, 1);
+    CHECK(audio_link_observe(&l, channel, &o) == AudioLinkBack);
+    channel = audio_channel_state(audio_channel_state(channel, 0), 1);
+    CHECK(audio_link_observe(&l, channel, &o) == (AudioLinkLost | AudioLinkBack));
+    o.fatal_reports++;
+    CHECK(audio_link_observe(&l, channel, &o) == AudioLinkLost);
+    CHECK(!audio_link_observe(&l, channel, &o) && !l.online);
+    channel = audio_channel_state(channel, 0);
+    CHECK(!audio_link_observe(&l, channel, &o));
+    o.fatal = 1;
+    channel = audio_channel_state(channel, 1);
+    CHECK(!audio_link_observe(&l, channel, &o) && !l.online);
+    o.fatal = 0;
+    o.crash = "last fatal";
+    CHECK(audio_link_observe(&l, channel, &o) == AudioLinkBack && !o.crash);
+
+    AudioInbox inbox;
+    audio_inbox_init(&inbox);
+    uint8_t b = 7;
+    for (unsigned i = 0; i <= AUDIO_INBOX_SLOTS; ++i)
+        CHECK((audio_inbox_put_at(&inbox, &b, 1, i+10) == 0) == (i < AUDIO_INBOX_SLOTS));
+    CHECK(inbox.dropped == 1 && l.online);
+    uint64_t rx;
+    CHECK(audio_inbox_get_at(&inbox, &b, 1, &rx) == 1 && rx == 10);
+    CHECK(!audio_inbox_put_at(&inbox, &b, 1, 999));
+    for (unsigned i = 1; i <= AUDIO_INBOX_SLOTS; ++i) {
+        CHECK(audio_inbox_get_at(&inbox, &b, 1, &rx) == 1);
+        CHECK(rx == (i < AUDIO_INBOX_SLOTS ? i + 10 : 999));
+    }
+}

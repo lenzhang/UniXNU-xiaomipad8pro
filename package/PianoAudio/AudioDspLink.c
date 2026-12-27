@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 #include "AudioDspLink.h"
 
 static void zero(void *p, unsigned n) {for (unsigned i = 0; i < n; ++i) ((uint8_t *)p)[i] = 0;}
@@ -27,7 +27,7 @@ int adg_observe(AudioDspGuard *g, const AdgObservation *o, uint32_t now_ms)
     if (o->crash && o->crash[0]) {adg_trip(g, AdgReasonCrash); return AdgOff;}
     if (g->started) {
         if (o->link_generation != g->link0) {adg_trip(g, AdgReasonLink); return AdgOff;}
-        if (o->charger_generation != g->charger0 || o->charger_pd != ADG_CHARGER_UP) {adg_trip(g, AdgReasonCharger); return AdgOff;}
+        if (o->charger_generation != g->charger0 || (!o->quiet && o->charger_pd != ADG_CHARGER_UP)) {adg_trip(g, AdgReasonCharger); return AdgOff;}
         if (!o->dsp_up || !o->channel_up) {adg_trip(g, AdgReasonLink); return AdgOff;}
         if (o->quiet) {g->holds++; g->state = AdgWait; return AdgWait;}
         g->state = AdgRun;
@@ -63,6 +63,11 @@ void audio_inbox_init(AudioInbox *b) {b->head = b->tail = 0; b->dropped = b->too
 
 int audio_inbox_put(AudioInbox *b, const uint8_t *data, uint32_t length)
 {
+    return audio_inbox_put_at(b, data, length, 0);
+}
+
+int audio_inbox_put_at(AudioInbox *b, const uint8_t *data, uint32_t length, uint64_t received)
+{
     if (!length) return -1;
     if (length > AUDIO_INBOX_BYTES) {__atomic_fetch_add(&b->too_long, 1, __ATOMIC_RELAXED); return -1;}
     const uint32_t head = b->head, tail = __atomic_load_n(&b->tail, __ATOMIC_ACQUIRE);
@@ -70,11 +75,17 @@ int audio_inbox_put(AudioInbox *b, const uint8_t *data, uint32_t length)
     const uint32_t slot = head % AUDIO_INBOX_SLOTS;
     for (uint32_t i = 0; i < length; ++i) b->data[slot][i] = data[i];
     b->length[slot] = length;
+    b->received[slot] = received;
     __atomic_store_n(&b->head, head + 1, __ATOMIC_RELEASE);
     return 0;
 }
 
 uint32_t audio_inbox_get(AudioInbox *b, uint8_t *out, uint32_t capacity)
+{
+    return audio_inbox_get_at(b, out, capacity, 0);
+}
+
+uint32_t audio_inbox_get_at(AudioInbox *b, uint8_t *out, uint32_t capacity, uint64_t *received)
 {
     const uint32_t tail = b->tail, head = __atomic_load_n(&b->head, __ATOMIC_ACQUIRE);
     if (head == tail) return 0;
@@ -82,6 +93,7 @@ uint32_t audio_inbox_get(AudioInbox *b, uint8_t *out, uint32_t capacity)
     uint32_t n = b->length[slot];
     if (n > capacity) n = capacity;
     for (uint32_t i = 0; i < n; ++i) out[i] = b->data[slot][i];
+    if (received) *received = b->received[slot];
     b->taken++;
     __atomic_store_n(&b->tail, tail + 1, __ATOMIC_RELEASE);
     return n;
@@ -134,18 +146,46 @@ static int next_set(AudioLink *l)
     return 0;
 }
 
-int audio_link_retry_pending(AudioLink *l, uint32_t now_ms)
+/* AudioRecovery.h DspSession, with the adsp_apps edge count separate
+ * from PianoPower's global generation (any GLINK client can change it). */
+unsigned audio_link_observe(AudioLink *l, uint32_t channel, AdgObservation *o)
 {
-    if (l->state != AlGaveUp || l->guard.state == AdgOff ||
-        l->spf.state != SpfGaveUp || l->spf.errors) return 0;
-    // Continue on the selected port, preserving the guard, counters and token.
-    // Slow down after the initial probes and keep only one request in flight.
-    l->spf.state = SpfIdle;
-    l->spf.max_queries = l->spf.queries + 1;
-    l->state = AlWaiting;
-    l->retry_at = now_ms + 5000;
-    l->retry_armed = 1;
-    return 1;
+    unsigned events = 0;
+    o->channel_up = channel & 1u;
+    const uint32_t downs = channel >> 1;
+    if (!l->primed) {
+        l->primed = 1;
+        l->downs = downs;
+        l->fatals = o->fatal_reports;
+    }
+    int lost = o->fatal || !o->channel_up;
+    if (o->fatal_reports != l->fatals) {
+        l->fatals = o->fatal_reports;
+        l->wait_channel = lost = 1;
+    }
+    if (l->online && !o->dsp_up) l->wait_channel = lost = 1;
+    if (downs != l->downs) {
+        l->downs = downs;
+        l->wait_channel = 0;
+        lost = 1;
+    }
+    if (lost && l->online) {
+        l->online = 0;
+        events |= AudioLinkLost;
+        l->state = AlWaiting;
+        adg_init(&l->guard, l->guard.settle_ms);
+    }
+    if (!l->online && o->channel_up && o->dsp_up && !o->fatal && !l->wait_channel) {
+        l->online = 1;
+        events |= AudioLinkBack;
+        const uint32_t token = l->spf.token;
+        gpr_spf_init(&l->spf, l->spf.port, l->max_queries);
+        l->spf.token = token;
+        l->retry_armed = 0;
+    }
+    /* SMEM 423 is the last fatal's text, retained across a restart. */
+    if (l->online && l->fatals) o->crash = 0;
+    return events;
 }
 
 static int finished(const AudioLink *l) {return l->state == AlReady || l->state == AlGaveUp || l->state == AlOff;}

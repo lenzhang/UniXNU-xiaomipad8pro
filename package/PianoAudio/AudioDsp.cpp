@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
 // PianoAudio level 2: the DSP link over PianoPower's client contract (package/include/PianoAdspContract.h, docs/drivers/charging.md
 // section 9). The channel "adsp_apps" is registered (the DSP opens it: we answer; 20 receive intents of 512 bytes, the DT's
 // qcom,intents), PianoPower's health is watched through AudioDspLink.h's guard, and one question goes to the DSP's graph manager:
@@ -42,7 +42,7 @@ namespace {
 AudioInbox gInbox;
 AudioLink gLink;
 PianoAdspChannel *gChannel;
-int gChannelUp;
+uint32_t gChannelState;
 
 uint32_t gOwnerEvents;
 uint64_t gRxAtUs;
@@ -55,22 +55,18 @@ void ownerSignal(uint32_t reason, bool mayBatch = false)
 
 void onState(void *, int up)
 {
-    __atomic_store_n(&gChannelUp, up ? 1 : 0, __ATOMIC_RELEASE);
+    const uint32_t old = __atomic_load_n(&gChannelState, __ATOMIC_RELAXED);
+    __atomic_store_n(&gChannelState, audio_channel_state(old, up), __ATOMIC_RELEASE);
     ownerSignal(AudioWakeState);
 }
 
 // On PianoPower's DSP thread: one inbox copy and a coalesced wake.
 void onReceive(void *, const uint8_t *data, uint32_t length)
 {
-    (void)audio_inbox_put(&gInbox, data, length);
-    GprPacket header;
-    const bool mayBatch = audio_inbox_pending(&gInbox) < AUDIO_WAKE_INBOX_WATERMARK &&
-                          !gpr_decode(data, length, &header) && header.opcode == AR_OP_WRITE_DONE;
-    if (!mayBatch || !(__atomic_load_n(&gOwnerEvents, __ATOMIC_ACQUIRE) & AudioWakeBatch)) {
-        uint64_t empty = 0;
-        __atomic_compare_exchange_n(&gRxAtUs, &empty, nowUs(nullptr), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-    }
-    ownerSignal(AudioWakeRx, mayBatch);
+    (void)audio_inbox_put_at(&gInbox, data, length, mach_absolute_time());
+    uint64_t empty = 0;
+    __atomic_compare_exchange_n(&gRxAtUs, &empty, nowUs(nullptr), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    ownerSignal(AudioWakeRx);
 }
 
 const PianoAdspClient kClient = {onState, onReceive};
@@ -99,8 +95,8 @@ void observe(AdgObservation &o, const PianoAdspHealth &h)
     o.charger_pd = h.charger_pd;
     o.charger_generation = h.charger_generation;
     o.quiet = h.quiet;
-    o.crash = h.crash;
-    o.channel_up = __atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE);
+    o.crash = h.fatal_reports && !h.fatal ? nullptr : h.crash;
+    o.channel_up = (__atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE) & 1u);
 }
 
 }  // namespace
@@ -109,7 +105,7 @@ void observe(AdgObservation &o, const PianoAdspHealth &h)
 extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int ports, int try_ports, char *summary, size_t size)
 {
     audio_inbox_init(&gInbox);
-    audio_link_init_ports(&gLink, ports, try_ports ? (1u << AUDIO_PORT_SETS) - 1u : 0u, 10, settle_ms);
+    audio_link_init_ports(&gLink, ports, try_ports ? (1u << AUDIO_PORT_SETS) - 1u : 0u, wait_s == UINT32_MAX && !try_ports ? 0 : 10, settle_ms);
     const AudioPorts *set = audio_ports(gLink.set);
     piano_audio_log("dsp: GPR ports: set %d (%s: %s): APM from %#x, PRM from %#x, data from %#x%s", gLink.set, set->name, set->source,
                     set->apm, set->prm, set->data, try_ports ? "; the others are tried while nobody answers" : "");
@@ -133,11 +129,17 @@ extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int por
         bzero(&h, sizeof h);
         piano_adsp_health(&h);
         observe(o, h);
+        audio_link_observe(&gLink, __atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE), &o);
+        if (!gLink.online) { IOSleep(250); continue; }
         for (uint32_t n; (n = audio_inbox_get(&gInbox, in, sizeof in)) != 0;) audio_link_receive(&gLink, in, n, now);
         const uint32_t n = audio_link_tick(&gLink, &o, now, q);
         if (n && piano_adsp_send(gChannel, q, n)) audio_link_unsent(&gLink);   // the queue is full: asked again at the next tick
-        if (wait_s == UINT32_MAX && gLink.state == AlGaveUp)
-            audio_link_retry_pending(&gLink, now);
+        if (wait_s == UINT32_MAX && gLink.state == AlGaveUp) {
+            // Diagnostic port walk exhausted. Keep probing the selected port.
+            gLink.max_queries = gLink.spf.max_queries = 0;
+            gLink.spf.state = SpfIdle;
+            gLink.state = AlWaiting;
+        }
         if (o.channel_up != lastChannel) {
             piano_audio_log("dsp: channel adsp_apps %s (PianoPower stage %d, dsp_up %u, charger_pd %#x gen %u, link gen %u, quiet %#x)",
                             o.channel_up ? "up" : "not up", h.stage, h.dsp_up, h.charger_pd, h.charger_generation, h.link_generation, h.quiet);
@@ -198,7 +200,7 @@ void sessionLog(void *, const char *fmt, ...)
 int sessionSend(void *, const uint8_t *packet, uint32_t length)
 {
     // A burst can span a PianoPower quiet transition between owner ticks.
-    if (!gChannel || piano_adsp_quiet() || !__atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE)) return -1;
+    if (!gChannel || piano_adsp_quiet() || __atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE) != (gLink.downs << 1 | 1u)) return -1;
     return piano_adsp_send(gChannel, packet, length) == 0 ? 0 : -1;
 }
 
@@ -1021,12 +1023,22 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     if (piano_audio_log_start()) piano_audio_log("live: no log thread: the DSP owner prints its lines itself");
     pianoaudio::boardBusMeasure();
     pianoaudio::displayStart(liveWake, sessionSend);
-    int channelUp = 0;
+    gLink.max_queries = 0;
     while (!gLive->finished) {
         const uint64_t passStart = mach_absolute_time();
         ownerCount(audio_owner_take(&gOwnerEvents));
         const uint32_t now = nowMs();
         bzero(&h,sizeof h); piano_adsp_health(&h); observe(o,h);
+        const uint32_t channel = __atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE);
+        const unsigned events = audio_live_channel(gLive, &gLink, &gInbox, channel, &o, now);
+        if (events & AudioLinkLost) pianoaudio::displayDspDown(now);
+        if (gLink.state != AlReady) {
+            piano_audio_dsp_word = uint32_t(gLink.state) | gLink.spf.queries << 16;
+            liveSleep(AUDIO_LIVE_QUIET_HEALTH_US, false);
+            continue;
+        }
+        if (events || piano_audio_dsp_word != (uint32_t(AlReady) | gLink.spf.queries << 16))
+            piano_audio_dsp_word = uint32_t(AlReady) | gLink.spf.queries << 16;
         const uint32_t request=__atomic_load_n(&gPmRequest,__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&gPmFailed,__ATOMIC_ACQUIRE)) gLive->sleep_failed=1;
         if (request!=handled && !gLive->sleep_failed) {
@@ -1051,8 +1063,6 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
             if (!n) break;
             if (!pianoaudio::displayReceive(in, n)) audio_live_receive(gLive, in, n, now);
         }
-        if (channelUp && !o.channel_up) pianoaudio::displayDspDown(now);
-        channelUp = o.channel_up;
         gLive->display_busy = pianoaudio::displayWaiting();
         const uint32_t slices = gLive->status_slices;
         const bool playing = gLive->unmuted;

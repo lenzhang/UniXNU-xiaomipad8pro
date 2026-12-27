@@ -76,6 +76,7 @@ extern "C" {
 #define AUDIO_LIVE_MIC_BATCH_BIAS ((AUDIO_LIVE_MIC_DEPTH - 1u) * AUDIO_PERIOD_FRAMES / 2u)
 #define AUDIO_LIVE_MIC_TARGET (AUDIO_LIVE_MIC_RESERVE + AUDIO_LIVE_SLIP_BAND + AUDIO_LIVE_MIC_BATCH_BIAS)
 #define AUDIO_VOLUME_STEP 1024           /* Q15 per 10 ms period: the master volume's ramp (a full swing in 0.32 s) */
+#define AUDIO_LIVE_QUIET_HEALTH_US 50000u
 #define AUDIO_LIVE_IDLE_TICK_MS 2000u    /* the tick with both paths down (the transport wakes the owner sooner) */
 /* The latency the transport adds, for the devices' registry (AudioPcm.h output_latency/input_latency). */
 #define AUDIO_LIVE_OUTPUT_LATENCY (AUDIO_LIVE_DEPTH * AUDIO_PERIOD_FRAMES + AUDIO_LIVE_TARGET)
@@ -454,6 +455,9 @@ typedef struct {
 /* After audio_session_tick finished with the hardware kept (audio_session_kept): the session's amplifiers, ops, guard and ports.
  * 0, or -1 (nothing set) when the session did not hand over. */
 int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *session, AudioLiveShared *sh);
+/* Before draining graph replies, retire the previous DSP and probe its replacement. */
+unsigned audio_live_channel(AudioLive *l, AudioLink *link, AudioInbox *inbox, uint32_t channel,
+                            AdgObservation *o, uint32_t now_ms);
 /* Service the owner with the latest health observation (null keeps the guard
  * state). Returns the next delay in µs, or 0 on terminal exit. */
 uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms);

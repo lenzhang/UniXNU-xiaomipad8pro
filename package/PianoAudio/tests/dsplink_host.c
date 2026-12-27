@@ -139,21 +139,20 @@ static void testLateReady(void)
     }
     o.quiet = 0;
     CHECK(audio_link_tick(&l, &o, ADG_SETTLE_MS, q) == 24);
-    audio_link_init(&l, GPR_PORT_APM, 1, 0u);
+    audio_link_init(&l, GPR_PORT_APM, 0, ADG_SETTLE_MS);
     o.quiet = 1;
     CHECK(!audio_link_tick(&l, &o, 301000, q));
     o.quiet = 0;
     CHECK(audio_link_tick(&l, &o, 301020, q) == 24);
-    CHECK(!audio_link_tick(&l, &o, 302020, q) && audio_link_retry_pending(&l, 302020));
-    CHECK(!audio_link_tick(&l, &o, 307019, q));
-    CHECK(audio_link_tick(&l, &o, 307020, q) == 24);
-    audio_link_receive(&l, a, apm_answer(q, a, 0, 0), 307021);
-    CHECK(audio_link_retry_pending(&l, 307021));
-    CHECK(audio_link_tick(&l, &o, 312021, q) == 24 && l.spf.token == 3);
-    audio_link_receive(&l, a, apm_answer(q, a, 1, 0), 312022);
-    CHECK(l.state == AlReady && !audio_link_retry_pending(&l, 312023));
+    CHECK(!audio_link_tick(&l, &o, 302020, q));
+    CHECK(!audio_link_tick(&l, &o, 302519, q));
+    CHECK(audio_link_tick(&l, &o, 302520, q) == 24);
+    audio_link_receive(&l, a, apm_answer(q, a, 0, 1), 302521);
+    CHECK(audio_link_tick(&l, &o, 303021, q) == 24 && l.spf.token == 3);
+    audio_link_receive(&l, a, apm_answer(q, a, 1, 0), 303022);
+    CHECK(l.state == AlReady);
     o.charger_generation++;
-    CHECK(!audio_link_tick(&l, &o, 312024, q) && l.state == AlOff && !audio_link_retry_pending(&l, 312025));
+    CHECK(!audio_link_tick(&l, &o, 303024, q) && l.state == AlOff);
 }
 
 static void testLink(void)

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* The audio DSP's packet router (GPR) on the GLINK channel "adsp_apps": every packet starts with a 24-byte header (version and header
  * size in words, total size, destination and source domain, source and destination port, token, opcode) followed by the payload. This
  * is the codec and the first exchange an audio client makes: asking the DSP's audio framework manager (APM) whether the framework is
@@ -39,7 +39,7 @@ int gpr_decode(const uint8_t *in, uint32_t length, GprPacket *p);
 int gpr_basic_result(const GprPacket *p, uint32_t *opcode, uint32_t *status);
 
 /* Asking the APM whether the framework is ready: one query in flight; a "not ready" answer or a timeout lets the owner ask again after
- * its retry pause, up to max_queries. */
+ * its retry pause, up to max_queries (zero probes until ready). */
 enum {SpfIdle, SpfWaiting, SpfReady, SpfGaveUp};
 enum {SpfIgnored = 0, SpfNotReady = 1, SpfIsReady = 2, SpfError = 3, SpfDone = 4};
 typedef struct {
