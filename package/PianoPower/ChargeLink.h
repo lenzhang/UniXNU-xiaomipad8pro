@@ -541,7 +541,7 @@ class ChargeLink {
       if (st.volt_want_prop == PIANO_CHG_PPS || cfg.hv_caps || m.source_aicl) cancelQueued(m);
       if (!pdNoted_) {pdNoted_ = true; o.waitingPd = true;}
       if (handover) o.handoverReady = !st.disabled && !st.pending && !(cfg.writes && cfg.limit);
-      hold = false;
+      hold = naming_ = false;
       return;
     }
     pdNoted_ = false;
@@ -599,6 +599,7 @@ class ChargeLink {
       hold = false;
       return;
     }
+    if (in.physical_detach || plan.own_bus || ((in.valid & PIANO_CHG_IN_BUS) && (!st.attached || st.type >= 0))) naming_ = false;
     for (unsigned i = 0; i < plan.writes; ++i) {
       const PianoChargeWrite &w = plan.write[i];
       const int r = piano_mca_queue(&m, w.property, w.value, w.bytes);
@@ -620,6 +621,17 @@ class ChargeLink {
   }
 
   void requestDecision() {force_ = true;}
+
+  // The system woke because external power came or went. The wake relinks the codec, and until its next answers there is no source
+  // for keepAwake() to follow: it holds until a decision knows what is plugged in, or that nothing is.
+  void plugged() {naming_ = true;}
+  // The system must stay up, its cover closed too: a charge is supervised here, asleep nothing ends it at full or follows the
+  // temperatures; or the plug is not named yet. A computer port, a full battery and a held one do not need it.
+  bool keepAwake() const
+  {
+    return naming_ || (hold && plan.why_off != PIANO_CHG_OFF_FULL && plan.why_off != PIANO_CHG_OFF_LIMIT &&
+                       plan.why_off != PIANO_CHG_OFF_ADMIN && plan.why_off != PIANO_CHG_OFF_PAUSE);
+  }
 
   // Check before sending, and on every UCSI reply during mode 2 PPS. A
   // notification and its CCI read can arrive before the next decision.
@@ -850,6 +862,7 @@ class ChargeLink {
   bool ucsiReplug_ = false;
   int8_t online_ = -1;   // the last bus-online sample: -1 unknown, 0 below, 1 at/above the policy's 4 V attach term (ChargePolicy.c ONLINE_MV)
   bool lastHandover_ = false, pdNoted_ = false, boardNoted_ = false;
+  bool naming_ = false;
   SourceOffer offer_;
   Pending rb_[3];
   Shown shown_;
