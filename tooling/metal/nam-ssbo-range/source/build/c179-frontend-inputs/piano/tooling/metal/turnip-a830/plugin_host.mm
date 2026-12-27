@@ -29,6 +29,8 @@
 #endif
 #endif
 #include <dlfcn.h>
+#include <objc/message.h>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,32 +278,64 @@ int main(int argc, char **argv)
                 [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [re endEncoding];
                 finish(cb, "a 4x MSAA pass resolved");
+                md.storageMode = MTLStorageModeMemoryless;
+                id<MTLTexture> transient = [device newTextureWithDescriptor:md];
+                CHECK(transient && !transient.allocatedSize && transient.storageMode == MTLStorageModeMemoryless,
+                      "memoryless MSAA target");
+                pass.colorAttachments[0].texture = transient;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                cb = [queue commandBuffer];
+                re = [cb renderCommandEncoderWithDescriptor:pass];
+                CHECK(re, "memoryless resolve encoder");
+                [re setRenderPipelineState:render4];
+                [re setVertexBytes:positions length:sizeof positions atIndex:0];
+                [re setVertexBytes:colors length:sizeof colors atIndex:1];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [re endEncoding];
+                finish(cb, "memoryless MSAA resolve into persistent BGRA8");
             }
         } else
             printf("note: the device reports no 4x MSAA\n");
-        // WindowServer's forward composite makes its second render target on the fly: a memoryless RGBA16Float texture of the
-        // panel's size with RenderTarget|ShaderRead usage (SkyLight MetalContext::AddMemorylessTarget, MetalContext.mm:983, the
-        // 2800x1840 iPad panel). The device must make it — arm64 macOS assumes memoryless exists on every Apple GPU and does not
-        // check — report it Memoryless, and take a pass with load/store DontCare (its contents are undefined across passes; 0014
-        // backs it as private).
-        {
-            MTLTextureDescriptor *memless = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                              width:2800 height:1840 mipmapped:NO];
-            memless.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            memless.storageMode = MTLStorageModeMemoryless;
-            id<MTLTexture> composite = [device newTextureWithDescriptor:memless];
-            CHECK(composite, "a memoryless RGBA16Float 2800x1840 RenderTarget|ShaderRead texture");
-            CHECK(composite.storageMode == MTLStorageModeMemoryless, "the memoryless composite target reports storageMode %ld",
-                  (long)composite.storageMode);
-            if (composite) {
-                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                pass.colorAttachments[0].texture = composite;
-                pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
-                cb = [queue commandBuffer];
-                [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
-                finish(cb, "a composite pass into the memoryless target");
-            }
+        // Piano composite targets. The runtime owns the transient backing.
+        // Sample real device bytes and the hostsim's cumulative allocation
+        // counter separately, including the interval before retirement.
+        SEL memoryless = sel_registerName("supportsMemorylessRenderTargets");
+        CHECK([device respondsToSelector:memoryless] && ((BOOL (*)(id, SEL))objc_msgSend)(device, memoryless),
+              "memoryless render targets are supported");
+        auto allocated = (Bytes)dlsym(RTLD_DEFAULT, "host_gpu_alloc_bytes");
+        const NSUInteger baseline = device.currentAllocatedSize;
+        NSUInteger peak = baseline;
+        for (unsigned frame = 0; frame < 4; ++frame) @autoreleasepool {
+            uint64_t before = allocated ? allocated() : 0;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                       width:3200 height:2136 mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModeMemoryless;
+            const NSUInteger used = heap.usedSize;
+            id<MTLTexture> texture = (frame == 3 && heap) ? [heap newTextureWithDescriptor:d] : [device newTextureWithDescriptor:d];
+            CHECK(texture && texture.storageMode == MTLStorageModeMemoryless && texture.allocatedSize == 0 &&
+                  texture.usage == d.usage && heap.usedSize == used, "composite target %u has no persistent allocation", frame);
+            if (!texture) continue;
+            peak = std::max(peak, device.currentAllocatedSize);
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            auto color = pass.colorAttachments[0];
+            color.texture = texture;
+            color.loadAction = frame == 0 ? MTLLoadActionDontCare : frame == 2 ? MTLLoadActionLoad : MTLLoadActionClear;
+            color.storeAction = frame == 1 ? MTLStoreActionUnknown : frame == 2 ? MTLStoreActionStore : MTLStoreActionDontCare;
+            cb = [queue commandBuffer];
+            auto encoder = [cb renderCommandEncoderWithDescriptor:pass];
+            CHECK(encoder, "memoryless render encoder %u", frame);
+            if (frame == 1) [encoder setColorStoreAction:MTLStoreActionStore atIndex:0];
+            [encoder endEncoding];
+            color.texture = nil;
+            texture = nil;
+            peak = std::max(peak, device.currentAllocatedSize);
+            finish(cb, "transient attachment");
+            peak = std::max(peak, device.currentAllocatedSize);
+            printf("transient frame %u device baseline %lu sampled peak %lu after %lu", frame, (unsigned long)baseline,
+                   (unsigned long)peak, (unsigned long)device.currentAllocatedSize);
+            if (allocated) printf(" host allocation delta %llu", (unsigned long long)(allocated() - before));
+            printf("\n");
         }
         cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> concurrent = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
