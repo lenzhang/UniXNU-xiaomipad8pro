@@ -22,19 +22,13 @@ class NativeAdrenoPagedAliases final {
     struct Directory { AliasBucket *buckets[512]; };
     struct Region { Directory *dirs[512]; };
     Region *regions_[512]{};
-    size_t allocations_=0;
-    // Bound the sparse case too. Fall back to the original span checks on OOM.
-    static constexpr size_t maxNodes=16384; // 64 MiB, 32 GiB densely mapped
     static_assert(sizeof(AliasBucket)==4096, "one 4 KiB leaf");
-
 
     template<class T> T *ensure(T *&link) {
         if(auto *p=__atomic_load_n(&link,__ATOMIC_ACQUIRE))return p;
-        if(allocations_>=maxNodes)return nullptr;
         T *p=IONew(T,1);
         if(!p)return nullptr;
         memset(p,0,sizeof(T));
-        ++allocations_;
         __atomic_store_n(&link,p,__ATOMIC_RELEASE);
         return p;
     }
@@ -66,7 +60,8 @@ public:
         }
         return true;
     }
-    bool compatible(const NativeAdrenoMemory &mem,unsigned cls) const {
+    // conflict: the first page another class maps.
+    bool compatible(const NativeAdrenoMemory &mem,unsigned cls,uint64_t *conflict=nullptr) const {
         for(size_t i=0;i<mem.spanCount();++i) {
             const auto &s=mem.spans()[i];
             const uint64_t end=(s.physical+s.bytes)>>12;
@@ -74,7 +69,10 @@ public:
                 auto *b=lookup(p);
                 if(!b)continue;
                 const Entry word=b->page[p&511];
-                if(word && (word&7)!=cls)return false;
+                if(word && (word&7)!=cls) {
+                    if(conflict)*conflict=p<<12;
+                    return false;
+                }
             }
         }
         return true;
@@ -108,6 +106,5 @@ public:
             IODelete(r,Region,1);
             r=nullptr;
         }
-        allocations_=0;
     }
 };

@@ -231,3 +231,11 @@ Data (facts, not code):
 Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
 layout and ISLAND1's entry behind board/PianoLlccIsland.h, the facts in docs/ubuntu-history/kernel.md §2.2). Adreno830's A830Regs.h
 and the generated A830HwInit.h are register facts as upstream ships them; nothing was added from GPL sources.
+
+No alias scratch beside a paged GPU address space (2026-12-27): adapted from yzddmr6/onepluspad-2pro-macos at
+bcad1b02565f74cd5fadb0d6820e4971c113016a ("gpu: allocate the alias scratch only for the non-paged table", by yzddmr6), MIT.
+  drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoGpuContext.cpp -> adreno830/NativeAdrenoGpuContext.cpp/.h (the 2 MiB sort scratch is
+    allocated in the flat branch alone).
+  drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoVm.cpp/.h -> the same files here (a paged VM has no scratch and no scan of its own: the
+    per-page index of 980a235be2d7aead2b41c31e1ddccb0ecab1e97c is its one alias check).
+Changed: a map whose index cannot grow is refused with VM_REFUSE's record and commits nothing.

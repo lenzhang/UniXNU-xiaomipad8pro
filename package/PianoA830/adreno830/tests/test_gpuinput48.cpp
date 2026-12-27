@@ -57,7 +57,7 @@ static void kitStartLevels()
         pool.used=0;
         ArmSmmu4KPagedSpace space{};
         const ArmSmmu4KPagedConfig config={row.bits,36,0,0};
-        const ArmSmmu4KPagedPages pages={&pool,poolAllocate,poolRelease,poolCpu,poolPublish,nullptr};
+        const ArmSmmu4KPagedPages pages={&pool,poolAllocate,poolRelease,poolCpu,poolPublish,nullptr,nullptr};
         CHECK(ArmSmmu4KPagedInit(&space,&config,&pages)==ArmSmmu4KSuccess);
         CHECK(space.start_level==row.level && space.root_entries==row.entries);
         CHECK(ArmSmmu4KPagedTeardown(&space)==ArmSmmu4KSuccess);
@@ -70,7 +70,7 @@ static NativeAdrenoGpuContext *gpu;
 static void leaves()
 {
     const NativeAdrenoPlaceMap places(gpu->apertureBytes());
-    CHECK(places.count()==26213);
+    CHECK(places.count()==26208);
     NativeAdrenoVm *vm=gpu->vm();
     NativeAdrenoMemory bo;
     constexpr uint64_t bytes=0x4000;
@@ -79,7 +79,7 @@ static void leaves()
     CHECK(!vm->auditTables());
     std::vector<uint64_t> handles;
     std::vector<uint64_t> addresses;
-    for(unsigned place:{0u,1u,49u,50u,places.count()-1})
+    for(unsigned place:{0u,1u,44u,45u,46u,places.count()-1})
         for(bool top:{false,true}) {
             const NativeAdrenoClientWindow w=places.window(place);
             const uint64_t at=top?w.start+w.bytes-bytes:w.start;
@@ -93,7 +93,7 @@ static void leaves()
             CHECK(vm->handleAt(addresses[i]+page)==handles[i]);
         }
     /* an address above 2^39 is not its low bits */
-    CHECK(!vm->pagedLeaf(places.window(50).start&((UINT64_C(1)<<39)-1)) && !vm->pagedLeaf(places.windowsEnd()));
+    CHECK(!vm->pagedLeaf(places.window(46).start&((UINT64_C(1)<<39)-1)) && !vm->pagedLeaf(places.windowsEnd()));
     uint64_t refused=0;
     CHECK(vm->map(&bo,0,UINT64_C(1)<<48,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the input */
     CHECK(!vm->auditTables());
@@ -101,8 +101,10 @@ static void leaves()
     CHECK(!vm->auditTables() && !vm->trimTables() && !vm->auditTables() && !vm->poisoned() && !bo.release());
 }
 #endif
+/* The flat table's alias sort scratch, 1<<19 entries: a paged context has the per-page index and must not hold it. */
+static constexpr size_t AliasScratchBytes=(size_t(1)<<19)*4;
 /* One GPU context over a fresh model: the input it opens, the aperture and the TCR written. */
-struct Built {IOReturn status;uint64_t aperture;unsigned input_bits;uint32_t tcr,table_pages;bool paged;};
+struct Built {IOReturn status;uint64_t aperture;unsigned input_bits;uint32_t tcr,table_pages;bool paged;unsigned scratch;};
 static Built build(uint32_t aperture_gib,bool paged,unsigned ubs_code=5,void (*use)()=nullptr)
 {
     model.boot(400+aperture_gib+(paged?1:0)+ubs_code,0x2,false);
@@ -119,8 +121,10 @@ static Built build(uint32_t aperture_gib,bool paged,unsigned ubs_code=5,void (*u
     NativeAdrenoGmuContextReport report;
     NativeAdrenoGpuContextConfig config{&programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,paged};
     Built built{};
+    const unsigned scratch=fixture.metadata_requests[AliasScratchBytes];
     built.status=gpu->bringUp(config,nullptr,&report);
     built.aperture=gpu->apertureBytes();built.input_bits=gpu->inputBits();built.paged=gpu->paged();built.table_pages=report.table_pages;
+    built.scratch=fixture.metadata_requests[AliasScratchBytes]-scratch;
     built.tcr=model.at(A830SmmuModel::cb(0)+0x30);
     if(!built.status)CHECK(gpu->ready() && gpu->vm());
     if(use)use();   /* the SMMU object behind the context lives to here */
@@ -138,13 +142,13 @@ int main()
     const Built wide=build(16,true);
 #endif
     CHECK(wide.status==kIOReturnSuccess && wide.paged && wide.aperture==UINT64_C(1)<<48 && wide.input_bits==48 && wide.tcr==0x00803510u &&
-          wide.table_pages<16+4*8);   /* four records, each seven or eight tables of 2 MiB */
+          wide.table_pages<16+4*8 && !wide.scratch);   /* four records, each seven or eight tables of 2 MiB */
     CHECK(build(0,true).aperture==wide.aperture && build(512,true).aperture==wide.aperture);
     const struct {unsigned code,bits;uint32_t tcr;} inputs[]={{0,32,0x00803519u},{1,36,0x00803519u},{2,40,0x00803518u},{3,42,0x00803516u},
                                                               {4,44,0x00803514u},{5,48,0x00803510u}};
     for(const auto &row:inputs) {
         const Built b=build(16,true,row.code);
-        CHECK(b.status==kIOReturnSuccess && b.paged && b.input_bits==row.bits && b.aperture==UINT64_C(1)<<row.bits && b.tcr==row.tcr);
+        CHECK(b.status==kIOReturnSuccess && b.paged && b.input_bits==row.bits && b.aperture==UINT64_C(1)<<row.bits && b.tcr==row.tcr && !b.scratch);
     }
     /* Without paged mode: the preallocated 2, 4 and 16 GiB tables, 16 GiB on a 32-bit input the 4 GiB one; nothing else. */
     const struct {uint32_t gib;unsigned code;uint64_t aperture;unsigned bits;uint32_t pages;} flat[]={
@@ -152,7 +156,7 @@ int main()
     for(const auto &row:flat) {
         const Built b=build(row.gib,false,row.code);
         CHECK(b.status==kIOReturnSuccess && !b.paged && b.aperture==row.aperture && b.input_bits==row.bits && b.table_pages==row.pages &&
-              b.tcr==0x00803519u);
+              b.tcr==0x00803519u && b.scratch==1);
     }
     for(uint32_t none:{0u,8u,64u,128u,256u,512u,1024u})CHECK(build(none,false).status==kIOReturnBadArgument);
     delete gpu;gpu=nullptr;

@@ -76,7 +76,6 @@ struct Paged {
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     uint64_t root=0;
-    std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
 };
 static IOReturn up(Paged &p)
 {
@@ -85,7 +84,6 @@ static IOReturn up(Paged &p)
     programmer={nullptr,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable};
     NativeAdrenoVmPagedConfig c;
     c.input_bits=36;c.output_bits=36;c.aperture=UINT64_C(64)<<30;
-    c.alias_scratch=p.scratch.data();c.alias_scratch_entries=p.scratch.size();
     IOReturn status=p.vm.preparePaged(c,&p.root);
     if(status)return status;
     const size_t leaves=std::min(size_t(c.aperture/4096),size_t(NativeAdrenoSmmuContext::MaxLeaves));

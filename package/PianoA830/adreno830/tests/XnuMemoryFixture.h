@@ -8,6 +8,7 @@
 #include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <vector>
 using IOReturn=int;
@@ -79,6 +80,7 @@ struct MemoryFixture {
     std::vector<IOBufferMemoryDescriptor *> live;
     std::vector<IOMemoryDescriptor *> import_descriptors;
     std::vector<void *> metadata;
+    std::map<size_t,unsigned> metadata_requests;   /* by size */
     std::vector<unsigned> cache_operations;
 };
 inline MemoryFixture fixture;
@@ -94,6 +96,7 @@ inline void task_deallocate(task_t) {std::lock_guard<std::recursive_mutex> guard
 inline void *fixtureMetadata(size_t bytes) {
     std::lock_guard<std::recursive_mutex> guard(fixtureLock());
     if(fixture.metadata_fail)return nullptr;
+    ++fixture.metadata_requests[bytes];
     void *p=std::calloc(1,bytes);if(p)fixture.metadata.push_back(p);return p;
 }
 inline void fixtureMetadataFree(void *p) {

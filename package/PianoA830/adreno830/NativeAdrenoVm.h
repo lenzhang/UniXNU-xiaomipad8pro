@@ -99,7 +99,6 @@ struct NativeAdrenoVmPagedConfig {
     unsigned input_bits=48,output_bits=40;   /* the context's */
     uint64_t aperture=0;                     /* the space is [0, aperture) */
     size_t table_cap_pages=NativeAdrenoVmPagedTableCap;
-    uint32_t *alias_scratch=nullptr;size_t alias_scratch_entries=0;   /* the cross-class alias index of imports */
 };
 /* machdep.piano_gpu_pt and the `gpu pt:` line (a copy under the VM lock). */
 struct NativeAdrenoVmPagedStats {
@@ -253,6 +252,7 @@ class NativeAdrenoVm final {
     bool onTables(uint64_t physical,uint64_t bytes) const;
     IOReturn addChunk(size_t bytes);
     IOReturn preflightPaged(const NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned) const;
+    uint64_t findConflictIova(uint64_t physical,unsigned mine) const;
     IOReturn mapPagedLocked(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *);
     IOReturn mapPaged(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,
         NativeAdrenoVmRefusal *refusal);

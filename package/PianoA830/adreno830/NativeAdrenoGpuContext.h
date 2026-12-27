@@ -52,8 +52,9 @@ class NativeAdrenoGpuContext final {
     uint64_t handles_[GpuBufferCount]{};
     NativeAdrenoSmmuContext smmu_;
     NativeAdrenoVm vm_;
-    /* The alias checks' sort scratch: one entry per range of the smaller compared side, which is never more than the VM's 262144
-     * table ranges: AliasScratchEntries whatever the aperture (half the 4 GiB aperture's leaves, an eighth of the 16 GiB one's). */
+    /* The flat table's alias checks sort here; a paged space has its per-page index and never allocates it. One entry per range of the
+     * smaller compared side, which is never more than the VM's 262144 table ranges: AliasScratchEntries whatever the aperture (half
+     * the 4 GiB aperture's leaves, an eighth of the 16 GiB one's). */
     uint32_t *alias_scratch_=nullptr;
     uint64_t aperture_=0;
     unsigned output_bits_=0,input_bits_=0;

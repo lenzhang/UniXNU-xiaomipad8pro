@@ -947,7 +947,7 @@ IOReturn NativeAdrenoVm::finishUnmap(Mapping &record,size_t spans)
     }
     if(record.handle)return fail(ArmSmmu4KStateMismatch);
     if(paged_) {
-        if(!phys_index_degraded_ && !(record.permissions&ArmSmmu4KPrivileged))
+        if(!(record.permissions&ArmSmmu4KPrivileged))
             pg_->aliases.change(*record.memory,uint32_t(&record-mappings_),0,false);
     } else if(trackPhysicalMappings())unindexMapping(record);
     if(!paged_ && (record.memory->imported() || record.memory->scanout()))
@@ -1489,8 +1489,7 @@ IOReturn NativeAdrenoVm::preparePaged(const NativeAdrenoVmPagedConfig &config,ui
     if(attached_ || ranges_ || poisoned_ || paged_)return kIOReturnBusy;
     if(config.input_bits<32 || config.input_bits>48 || config.output_bits<32 || config.output_bits>48 || !config.aperture ||
         (config.aperture&4095) || config.aperture>(UINT64_C(1)<<config.input_bits) || !config.table_cap_pages ||
-        config.table_cap_pages>size_t(NativeAdrenoVmPagedMaxChunks)*512 ||
-        (config.alias_scratch && !config.alias_scratch_entries))
+        config.table_cap_pages>size_t(NativeAdrenoVmPagedMaxChunks)*512)
         return kIOReturnBadArgument;
     if(!locksAlloc(lock_,records_lock_))return kIOReturnNoMemory;
     if(!grow_lock_ && !(grow_lock_=growLockAlloc()))return kIOReturnNoMemory;
@@ -1588,18 +1587,17 @@ IOReturn NativeAdrenoVm::preflightPaged(const NativeAdrenoMemory *memory,uint64_
     if(!other)return kIOReturnSuccess;
     // Own buffers can also be imported by another connection. Check both orders.
     const bool meter=NativeAdrenoKoptOn(NativeAdrenoKoptImportPreflight) && (memory->imported() || memory->scanout());
-    if(!phys_index_degraded_ && pg_->aliases.compatible(*memory,mine)) {
+    uint64_t conflict=0;
+    if(pg_->aliases.compatible(*memory,mine,&conflict)) {
         if(meter)NativeAdrenoP0bAdd(&native_adreno_import_preflight.indexed,1);
         return kIOReturnSuccess;
     }
-    // Keep the original physical address and IOVA diagnostics for a real
-    // conflict, and the full safety check when metadata allocation failed.
     if(meter)NativeAdrenoP0bAdd(&native_adreno_import_preflight.fallback,1);
-    const size_t n=memory->spanCount();
-    uint32_t *order=pg_->config.alias_scratch;
-    const bool indexed=order && n<=pg_->config.alias_scratch_entries;
-    if(indexed)for(size_t i=0;i<n;++i)order[i]=uint32_t(i);
-    NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),order,indexed?n:0);
+    return VM_REFUSE(Alias,kIOReturnBadArgument,conflict,findConflictIova(conflict,mine),mine,memory);
+}
+/* The refusal's detail: the first mapping of another class that holds the page (onepluspad-2pro-macos bcad1b02). */
+uint64_t NativeAdrenoVm::findConflictIova(uint64_t physical,unsigned mine) const
+{
     for(size_t s=0;s<high_;++s) {
         const Mapping &m=mappings_[s];
         if(!m.memory)continue;
@@ -1607,13 +1605,10 @@ IOReturn NativeAdrenoVm::preflightPaged(const NativeAdrenoMemory *memory,uint64_
         if(cls==mine || (cls&8))continue;
         for(size_t a=0;a<m.memory->spanCount();++a) {
             const auto &theirs=m.memory->spans()[a];
-            bool hit=false;
-            if(indexed)hit=index.overlaps(theirs.physical,theirs.bytes);
-            else for(size_t b=0;b<n && !hit;++b)hit=overlap(theirs.physical,theirs.bytes,memory->spans()[b].physical,memory->spans()[b].bytes);
-            if(hit)return VM_REFUSE(Alias,kIOReturnBadArgument,theirs.physical,m.iova,mine,memory);
+            if(overlap(theirs.physical,theirs.bytes,physical,4096))return m.iova;
         }
     }
-    return kIOReturnSuccess;
+    return 0;
 }
 IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
     unsigned shareability,uint64_t *handle)
@@ -1630,7 +1625,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     IOReturn checked=preflightPaged(memory,iova,permissions,writeback,shareability);if(checked)return checked;
     if(displayBackingBusy(*memory))return VM_REFUSE(Hold,kIOReturnBusy,0,0,0,memory);
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
-    if(!phys_index_degraded_ && !(permissions&ArmSmmu4KPrivileged) && !pg_->aliases.ready(*memory)) {
+    if(!(permissions&ArmSmmu4KPrivileged) && !pg_->aliases.ready(*memory)) {
         pg_->short_alias=true;
         return kIOReturnNoResources;
     }
@@ -1685,7 +1680,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     const size_t slot=size_t(record-mappings_);
     ranges_[spanCount()]={iova,uint64_t(slot),bytes,permissions,writeback,shareability};
     insert(1,0);record->mapped_spans=1;result_.completed_spans=memory->spanCount();
-    if(!phys_index_degraded_ && !(permissions&ArmSmmu4KPrivileged))
+    if(!(permissions&ArmSmmu4KPrivileged))
         pg_->aliases.change(*memory,uint32_t(slot),aliasClass(permissions,writeback,shareability),true);
     clock.lap(0,4);clock.done(0,bytes);
     {
@@ -1739,8 +1734,14 @@ IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsig
         growLockDrop(grow_lock_);
         if(!ready) {
             VM_LOCKED;
-            if(!phys_index_degraded_)NativeAdrenoP0bAdd(&native_adreno_import_preflight.degraded,1);
-            phys_index_degraded_=true;
+            const IOReturn status=VM_REFUSE(Tables,kIOReturnNoMemory,0,pg_->free_pages,pg_->config.table_cap_pages,memory);
+#ifdef ADRENO830_MACOS
+            if(refusal) {
+                *refusal=refusal_;
+                refusal->objects=objects_;refusal->spans=spanCount();refusal->capacity=capacity_;refusal->bytes=bytes_;
+            }
+#endif
+            return status;
         }
     }
 }

@@ -44,7 +44,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 {CHECK(physical && bytes && !((physical|bytes)&4095) && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
 
 #ifdef ADRENO830_MACOS
-constexpr unsigned InputBits=48,Crowd=500;     /* 26213 places */
+constexpr unsigned InputBits=48,Crowd=500;     /* 26208 places */
 constexpr char Process[]="System Settings",Server[]="WindowServer";
 #else
 constexpr unsigned InputBits=34,Crowd=31;      /* the 16 GiB table: 31 for a listed process, slot 0 the render server's */
@@ -92,7 +92,6 @@ struct Shell {
     Places places;
     NativeAdrenoTableBudget budget;   /* the shell's gTables: 256 MiB, as with 16 GiB of memory */
     std::atomic<unsigned> waits{0},reaped{0};   /* submits that found the job pool full; orphans that released everything */
-    std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
     NativeAdrenoSubmitLocks locks{submitLocks,[](void *c,NativeAdrenoSubmitLock which) {static_cast<std::recursive_mutex *>(c)[which].lock();},
         [](void *c,NativeAdrenoSubmitLock which) {static_cast<std::recursive_mutex *>(c)[which].unlock();}};
 
@@ -120,7 +119,6 @@ struct Shell {
             [](void *,unsigned) -> IOReturn {return kIOReturnUnsupported;}};
         NativeAdrenoVmPagedConfig config;
         config.input_bits=InputBits;config.output_bits=36;config.aperture=UINT64_C(1)<<InputBits;
-        config.alias_scratch=scratch.data();config.alias_scratch_entries=scratch.size();
         uint64_t root=0;
         CHECK(!vm.preparePaged(config,&root));
         CHECK(!smmu.preparePaged(root,config.aperture,NativeAdrenoSmmuContext::MaxLeaves,0,1,4000,36,InputBits));
@@ -187,9 +185,6 @@ struct Shell {
         if(status)return status;   /* kIOReturnNoResources: the table budget */
         CHECK(!box->core.attachStatus(&box->status));
         status=box->core.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes);
-#ifdef ADRENO830_MACOS
-        if(!status)status=box->core.setObjectLimit(places.map().objectLimit(place));
-#endif
         CHECK(!status);
         box->core.setRenderServer(c.server);
         c.box=box.release();c.place=place;c.submits=0;c.closing=false;
@@ -592,7 +587,7 @@ static void tableBudget()
     const auto failures=[&](Connection &c,unsigned count) {
         std::lock_guard<std::mutex> own(c.lock);
         NativeAdrenoUserClient &core=c.box->core;
-        const NativeAdrenoAbiBoImport import{0x20000000,2*Page};
+        const NativeAdrenoAbiBoImport import{0x20000000,2*Page,0};
         const NativeAdrenoAbiBoAlloc request{Page,12,0};
         for(unsigned i=0;i<count;++i) {
             NativeAdrenoAbiBoAllocReply reply{};
