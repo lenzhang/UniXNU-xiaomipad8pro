@@ -4,7 +4,7 @@ Adapted from **yzddmr6/onepluspad-2pro-macos** at
 `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, BSD-2-Clause-Patent.
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 Copyright (c) 2026, Leo Zhang. All rights reserved.
-See `package/PianoDpu/penrate/LICENSE`, `LICENSE.Dpu` and
+See `package/PianoDpu/penrate/LICENSE`, `LICENSE.Dpu`, `LICENSE.Touch` and
 `tooling/native/piano-pen/LICENSE.penrate`.
 
 - `drivers/common/include/Sm8750DpuSteady.h`, `drivers/board/erhai/touch/Nt36536.cpp`,
