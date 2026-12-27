@@ -27,6 +27,7 @@
 #include "ChargePolicy.h"
 #include "PianoMca.h"
 #include "ChargeContract.h"
+#include "ChargeSource.h"
 
 namespace pianopower {
 
@@ -505,6 +506,7 @@ class ChargeLink {
       cableVbus_ = online;
     }
     if (restart) {
+      offer_.replaced();
       ucsiSink_ = -1;
       requestDecision();
     }
@@ -573,6 +575,7 @@ class ChargeLink {
     m.cp_buck_owned = v.cpBuckOwned;
     const bool wasOwnBus = (in.valid & PIANO_CHG_IN_OWN_BUS) != 0;
     fill(in, m, v, cfg.own_bus || cfg.hv_caps, cfg.hv == 2 || m.pd_buck);
+    offer_.settle(in);
     in.pps_contract_revoked = ppsContractRevoked_;
     ppsContractRevoked_ = false;
     if (!wasOwnBus && (in.valid & PIANO_CHG_IN_OWN_BUS)) cancelQueued(m);
@@ -846,6 +849,7 @@ class ChargeLink {
   bool ucsiReplug_ = false;
   int8_t online_ = -1;   // the last bus-online sample: -1 unknown, 0 below, 1 at/above the policy's 4 V attach term (ChargePolicy.c ONLINE_MV)
   bool lastHandover_ = false, pdNoted_ = false, boardNoted_ = false;
+  SourceOffer offer_;
   Pending rb_[3];
   Shown shown_;
 

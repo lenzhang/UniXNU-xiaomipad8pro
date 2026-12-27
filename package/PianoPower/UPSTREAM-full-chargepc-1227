@@ -1,0 +1,26 @@
+Charging from a computer and through a dock (2026-12-27), https://github.com/yzddmr6/onepluspad-2pro-macos at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent (LICENSE).
+
+  drivers/soc/power/ChargeFacts.h (classify, peripheralPartner), drivers/soc/power/ChargeSupply.h (portUA) and
+  drivers/soc/power/PowerSourceMap.h (classifyAdapter) -> ChargeSource.h, on Piano's type codes, UCSI snapshot and
+  input rows; its calls in ChargeLink.h and PianoPower.cpp.
+  drivers/soc/power/ErhaiPower.cpp (keepAwake and its two callers) -> keepAwake in PianoPower.cpp, ChargeLink::plugged and
+  ChargeLink::keepAwake: the CPU assertion of a supervised charge, and of a plug that is not named yet.
+  Scenarios of drivers/soc/power/tests/charge.cpp ("Computer port", "A dock that charges the tablet") -> tests/charge_source_host.cpp,
+  rewritten for Piano's worker, firmware and gadget.
+    bf587a795bea7fddea0913980cc49eb57ce881d2  the port's state: what the source advertises, by reading and not by event
+    631852a84be95ea6c56735ab7eef3d8b253e1ea4  one classification of the source for the policy and for what is shown; the system stays up while it
+                                              supervises a charge
+    1b47b35b78d94c1631eb02b5663097209abb6301  the source's kind and current shown to macOS
+    b000ba78bae8b5237c602ec6c85a51dd477d94fb  the same, for a source without a PD contract
+    80a6c6f8b36d453f4765455aa36a05b443164c34  the contract scenarios as host tests
+    bd3bb736c66d36b762778b0e094ea8671dd58d09  a dock is no DCP or QC charger; no voltage request over its D+/D-
+    ed6635a0fcc485d1387d453623e7bc2c740db95f  a charger plugged in asleep: the CPU stays up until the source is known
+    e0e7631983377c90e70867ac62e3b29bb1d68ae6  a computer port's Type-C current; no hold on sleep for a computer
+  In the tree before, by other records: 4a3d40fb64a20c787805637f96000017b3855684 (the presence word, ../PianoDwc3/UsbcPresence.h) and
+  85505357a899834d96e0d67b8fab71c2ac33dfdf (the notification's answer, PianoMca.c and PortEvents.c). Not taken:
+  d46583378349a2010e50444a0def4e48c51325b9 (a sleep noticed by the clock: Piano's worker is told of it by the power handover).
+
+  Not here: the donor's battery manager codes, charge currents and wattages, cell tables and firmware. The donor's lower bound from the
+  firmware's own maximum (USB_CURR_MAX, 900 mA on a computer) has no counterpart among the properties Piano's firmware is known to
+  answer, so a computer that advertises no more than the USB default stays at the stock 500 mA.
