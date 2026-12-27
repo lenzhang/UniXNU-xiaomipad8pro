@@ -310,9 +310,9 @@ int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, const PfWireArg *arg
     PfProcess *const from = memory(m);
     uint8_t *const payload = from->view + m->offset;
     const uint64_t address = arenaDsp(from, m->offset);
-    pf_dma_zero(payload, m->bytes);
     const int64_t used = pf_wire_build(payload, m->bytes, address, args, n, sc);
     if (used < 0) return EINVAL;
+    pf_dma_zero(payload + used, m->bytes - (uint64_t)used);  // page tail, after the builder filled metadata, gaps and body
     uint8_t wire[PF_MSG_BYTES];
     const uint32_t to = m->driver ? 0 : m->process->id;
     pf_msg_pack(wire, to, pf_wire_tid(to, m->slot), m->reply.context, handle, sc, address,

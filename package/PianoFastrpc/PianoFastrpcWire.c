@@ -28,8 +28,8 @@ static uint64_t meta_bytes(uint32_t n) {
     return (uint64_t)n * (16 + 8 + 16) + 8ull * PF_FDLIST_MAX + 4ull * PF_CRCLIST_MAX + 4;
 }
 
-int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, const PfWireArg *args, uint32_t n,
-                      uint32_t sc) {
+static int64_t build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, const PfWireArg *args, uint32_t n,
+                     uint32_t sc, PfWireArg *slots) {
     if (!payload || !args || n > 32) return -1;
     if (pf_sc_inhandles(sc) || pf_sc_outhandles(sc)) return -5;
     if ((uint32_t)pf_sc_inbufs(sc) + (uint32_t)pf_sc_outbufs(sc) != n) return -1;
@@ -55,11 +55,14 @@ int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp,
             continue;
         }
         if (a->length) {
-            if (!a->output && !a->bytes) return -1;
+            if (!slots && !a->output && !a->bytes) return -1;
             const uint64_t start = (at + PF_ALIGN - 1) & ~(uint64_t)(PF_ALIGN - 1);
             if (start > capacity || a->length > capacity - start) return -2;
+            /* Zero every exposed byte once, except the inputs filled by the caller or here. */
+            if (start != at) pf_dma_zero(payload + (size_t)at, (size_t)(start - at));
+            if (slots) slots[i].bytes = payload + (size_t)start;
             if (a->output) pf_dma_zero(payload + (size_t)start, (size_t)a->length);   /* the DSP's space */
-            else if (a->bytes) pf_dma_write(payload + (size_t)start, a->bytes, (size_t)a->length);
+            else if (!slots) pf_dma_write(payload + (size_t)start, a->bytes, (size_t)a->length);
             const uint64_t dsp = payload_dsp + start;
             pf_put64(rpra + (size_t)i * 16, dsp);
             pf_put64(rpra + (size_t)i * 16 + 8, a->length);
@@ -74,6 +77,16 @@ int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp,
         }
     }
     return (int64_t)at;
+}
+
+int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, const PfWireArg *args, uint32_t n,
+                      uint32_t sc) {
+    return build(payload, capacity, payload_dsp, args, n, sc, NULL);
+}
+
+int64_t pf_wire_layout(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, PfWireArg *args, uint32_t n,
+                       uint32_t sc) {
+    return build(payload, capacity, payload_dsp, args, n, sc, args);
 }
 
 int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n) {

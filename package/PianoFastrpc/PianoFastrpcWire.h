@@ -15,7 +15,7 @@
 // entry describes that span. For a MAPPED scalar (a pool buffer: the shell ELF at INIT_CREATE, rpcmem buffers)
 // the bytes stay in place: pv and the page entry carry the buffer's DSP address (bank << 32 | physical), the way
 // the sensors' arena is presented. Outputs the same way; inline outputs are copied back after the invoke.
-// Overlapping inline args are refused (the reference driver walks them sorted; we reject instead).
+// Inline args get separate slots even if the caller aliases their sources.
 // Dma-handle scalars (args beyond the buffer counts, sc's handle nibbles) are not supported: -5.
 #ifndef PIANO_FASTRPC_WIRE_H
 #define PIANO_FASTRPC_WIRE_H
@@ -42,11 +42,16 @@ typedef struct {
  * buffer scalars. Returns the bytes used (the invoke message's size, before the page rounding), or:
  *   -1 bad arguments (null, counts disagree with sc, length 0 with bytes for an inline input)
  *   -2 the payload does not fit the capacity
- *   -3 two inline scalars overlap
  *   -4 a mapped scalar's length does not fit its span or the DSP address is 0
  *   -5 a handle scalar requested (sc's in/out-handle nibbles nonzero): not supported */
 int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, const PfWireArg *args, uint32_t n,
                       uint32_t sc);
+
+/* Same wire layout, but set each nonempty inline arg's bytes to its slot in the owned payload. The caller
+ * fills all inputs before publishing and reads outputs from these saved slots only after completion. Both
+ * builders zero the metadata, gaps and outputs. The sender must zero the page tail after the used bytes. */
+int64_t pf_wire_layout(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, PfWireArg *args, uint32_t n,
+                       uint32_t sc);
 
 /* Copies the inline output scalars' bytes back from the payload. 0 ok, -1 bad arguments. */
 int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
