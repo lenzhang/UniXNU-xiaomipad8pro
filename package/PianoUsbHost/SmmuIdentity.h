@@ -15,15 +15,9 @@ constexpr uint32_t kCbSctlr=0, kCbTcr2=0x10, kCbTtbr0=0x20, kCbTtbr1=0x28, kCbTc
 constexpr uint32_t kSctlrIdentity=0x1027, kSctlrRequired=0x27, kCbarStage1=0x1f300,
   kTcr2Identity=0x38001, kTcr2Fields=0x3801f, kTcrIdentity=0x80351c,
   kFsrFaults=0xc00001fe, kS2crFields=0x300ff;
-constexpr unsigned kIdentityEntries=64, kIdentityFirstGiB=2;
-constexpr uint64_t identityBlock(uint64_t gib) {
-  return pianosmmu::stage1Block(gib<<30, pianosmmu::kLeafReadWrite|pianosmmu::kLeafInnerShareable);
-}
+// What the 36-bit walk can reach; the table (package/PianoDwc3/DramStage1.h) maps the memory XNU manages in it and nothing else.
 constexpr bool identityRange(uint64_t pa, uint64_t bytes) {
   return bytes && pa >= (2ull<<30) && pa < (1ull<<36) && bytes <= (1ull<<36)-pa;
-}
-template<class Put> void identityTable(Put put) {
-  for(unsigned i=0;i<kIdentityEntries;++i) put(i,i>=kIdentityFirstGiB?identityBlock(i):0);
 }
 struct IdentityPlan {
   unsigned groups=0,banks=0,pages=0,slot=~0u,bank=~0u,asid=0;

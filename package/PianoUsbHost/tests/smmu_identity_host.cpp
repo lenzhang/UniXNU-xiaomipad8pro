@@ -98,9 +98,6 @@ int main(){
   }
   for(uint32_t bit:{1u,0x10u,0x100u}) {Model m;m.r[0x28]&=~bit;CHECK(planSmmuIdentity(0x40,0x100000,m.rd()).error);}
   CHECK(identityRange(table,4096)&&!identityRange(1ull<<36,4096)&&!identityRange((1ull<<36)-4096,8192));
-  uint64_t entries[64]={};identityTable([&](unsigned i,uint64_t d){entries[i]=d;});CHECK(!entries[1]&&entries[2]==0x80000f41ull&&entries[63]==(63ull<<30|0xf41));
-  // Every block is not-global: the 62 GiB identity covers the input addresses of every other bank on this SMMU.
-  for(unsigned i=2;i<64;++i)CHECK(entries[i]>>11&1);
   { // There is no initialize request on the borrower contract, nor a retry into a live domain.
     pianousb::DomainOwner owner;CHECK(!owner.borrow()&&owner.begin()&&!owner.begin());
     owner.finish(true,false);CHECK(owner.borrow()&&!owner.begin());
