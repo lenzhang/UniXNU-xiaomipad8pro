@@ -477,6 +477,7 @@ static void test_bytes(void)
 {
     SsConfig cfg;
     ss_defaults(&cfg);
+    cfg.accel_batch_ms = 0;   // explicit unbatched wire vector
     fresh(&cfg);
     bring_up(0);
     conditions(1, 1, 1, 1, 0);
@@ -529,8 +530,8 @@ static void test_bytes(void)
     wr16(want + 8, w - message + 2);
     wr16(want + 10, w - message);
     CHECK(same_bytes(last_req[SS_LIGHT], last_req_length[SS_LIGHT], want, w));
-    // batching (piano-sensors-accel-batch=200): request {batching 1 {batch_period 1 = 200000 us}, payload 2}
-    cfg.accel_batch_ms = 200;
+    // Daily rotation request {batching 1 {batch_period 1 = 200000 us}, payload 2}.
+    ss_defaults(&cfg);
     fresh(&cfg);
     bring_up(0);
     conditions(0, 1, 1, 1, 0);
@@ -759,6 +760,7 @@ static void test_accel(int sample_time)
     SsConfig cfg;
     ss_defaults(&cfg);
     CHECK(cfg.accel_sample_time == 0);
+    cfg.accel_batch_ms = 0;
     cfg.accel_sample_time = sample_time;
     fresh(&cfg);
     bring_up(0);
@@ -810,6 +812,7 @@ static void test_accel_sample_time(int sample_time)
 {
     SsConfig cfg;
     ss_defaults(&cfg);
+    cfg.accel_batch_ms = 0;
     cfg.accel_sample_time = sample_time;
     const float left[3] = {0, 9.81f, 0};
     const float top[3] = {9.81f, 0, 0};
@@ -857,6 +860,52 @@ static void test_accel_sample_time(int sample_time)
     CHECK(out.edge == PS_EDGE_LEFT && out.seq == seq);
     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
     printf("PASS accel sample time: batched dwell, gap boundary, missing, duplicate and backwards timestamps\n");
+}
+
+// The hub holds each half-open 200 ms interval and delivers it in one report.
+// Change pose inside a report. The first changed sample must start the dwell.
+static void test_rotation_batch(unsigned period)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 1, 1, 1, 0);
+    ss_tick(&eng);
+    HubPort *h = &hub[SS_ACCEL];
+    CHECK(h->pending && h->rate_bits == fb(10) && h->batch_us == 200000);
+    const HubEvent top = sensor_event((float[]){9.81f, 0, 0}, 3, 3, 0);
+    const HubEvent left = sensor_event((float[]){0, 9.81f, 0, 42}, 4, 3, 1);
+    const unsigned turn = 900 / period * period;
+    unsigned next = 0, lag = 0;
+    for (unsigned end = 200; end <= 2000; end += 200) {
+        HubEvent events[3];
+        uint64_t ms[3];
+        unsigned n = 0;
+        for (; next < end; next += period) {
+            CHECK(n < 3);
+            ms[n] = 1000 + next;
+            events[n++] = next < turn ? top : left;
+        }
+        clock_ms = 1000 + end;
+        report_at(SS_ACCEL, &kAccel, events, n, ms);
+        if (h->pending) {                     // first report overtakes the enable response
+            CHECK(eng.accel.got_event && eng.orient.since == 1000 * 19200ull);
+            h->pending = 0;
+            respond(SS_ACCEL, h->txn, 1);
+        }
+        CHECK(eng.last_accel_ticks == ms[n - 1] * 19200);
+        if (end == 1000) CHECK(eng.orient.since == (1000 + turn) * 19200ull);
+        if (out.edge == PS_EDGE_LEFT && !lag) lag = end - turn;
+        ss_tick(&eng);
+    }
+    const SsChannel *ch = &eng.ch[SS_ACCEL];
+    CHECK(edge_count == 2 && edges[0] == PS_EDGE_TOP && edges[1] == PS_EDGE_LEFT);
+    CHECK(lag == ((SNO_HOLD_MS + period - 1) / period) * period + 200);
+    CHECK(ch->reports == 10 && ch->samples == 2000 / period && !ch->dropped && !ch->malformed);
+    CHECK(h->requests == 1 && !clean() && !motions);
+    printf("PASS rotation batch: %u ms samples, %u samples in %u reports, edge lag %u ms, zero drops\n",
+           period, ch->samples, ch->reports, lag);
 }
 
 static void test_accel_tick_boundaries(void)
@@ -1772,6 +1821,8 @@ int main(int argc, char **argv)
     test_accel(1);
     test_accel_sample_time(0);
     test_accel_sample_time(1);
+    test_rotation_batch(100);
+    test_rotation_batch(80);
     test_accel_tick_boundaries();
     test_accel_wake_sample_time();
     test_accel_ten_sleep_cycles();

@@ -24,8 +24,8 @@
 // metadata page with every invoke, 2 Linux's ctx numbering, 4 a thread id of its own; 0 PaganiSensors' framing, the 2026-11-14 control),
 // -rpc-ladder=0 (an init2 answered with an error is not tried with the next framing), -rpc-deadline=S (15: the attach -> listening at
 // most, then the session is released; 5..45); level 4: -als=0|1|2 (1: follow PianoBacklight's automatic mode; 2: always; 0:
-// never), -rotate=0|1|2 (1: follow piano-rotate; 2: always; 0: never), -accel-hz=N (10), -accel-batch=MS (0), -axes=a.. (a+y+x+z).
-// piano-sensors-accel-sample-time=1 times the orientation hold with SSC timestamps (default 0).
+// never), -rotate=0|1|2 (1: follow piano-rotate; 2: always; 0: never), -accel-hz=N (10), -accel-batch=MS (200), -axes=a.. (a+y+x+z).
+// Batched dwell uses SSC time. -accel-sample-time=1 also selects it unbatched and enables per-session traces.
 // piano-sensors-extra=1 enables magnetometer and proximity telemetry at level 4 (default 0).
 // piano-sensors-amd=1 enables the raise-to-wake stream (level 4): the "amd" data type is looked up at level 3 regardless (its SUID
 //                    logged, the stack never failing when absent); with the argument an on-change AMD stream on its own QRTR port is
@@ -137,7 +137,7 @@ void readArgs()
   gArgs.accelCover = bootArg("piano-sensors-accel-cover", 1) == 1 && gArgs.rotate >= 2;
   gArgs.accelHz = bootArg("piano-sensors-accel-hz", SS_ACCEL_HZ);
   if (gArgs.accelHz < 1 || gArgs.accelHz > 100) gArgs.accelHz = SS_ACCEL_HZ;
-  gArgs.accelBatch = bootArg("piano-sensors-accel-batch", 0);
+  gArgs.accelBatch = bootArg("piano-sensors-accel-batch", SS_ACCEL_BATCH_MS);
   if (gArgs.accelBatch > 1000) gArgs.accelBatch = 1000;
   gArgs.accelSampleTime = bootArg("piano-sensors-accel-sample-time", 0) == 1;
   gArgs.conditionTrace = bootArg("piano-sensors-condition-trace", 0);

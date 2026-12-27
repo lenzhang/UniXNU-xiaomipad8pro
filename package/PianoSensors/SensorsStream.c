@@ -74,7 +74,7 @@ void ss_defaults(SsConfig *c)
 {
     SfxAxes gyro, mag;
     c->accel_hz = SS_ACCEL_HZ;
-    c->accel_batch_ms = 0;
+    c->accel_batch_ms = SS_ACCEL_BATCH_MS;
     c->accel_sample_time = 0;
     c->extra = 0;
     c->amd = 0;
@@ -688,7 +688,9 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
         emit(e, i, &t, at, e->cfg.accel_sample_time);
     }
     int state;
-    if (e->cfg.accel_sample_time) {
+    /* Events in one report share an arrival time. Keep the first motion sample and
+     * its full dwell even if the hub changes how many samples it packs together. */
+    if (e->cfg.accel_batch_ms || e->cfg.accel_sample_time) {
         const uint64_t ticks_per_ms = 19200;   /* SSC's 19.2 MHz QTimer */
         const uint64_t max_gap = 2 * 1000 * ticks_per_ms / e->cfg.accel_hz;
         const uint64_t last = e->last_accel_ticks;
@@ -966,7 +968,10 @@ void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
         snt_str(&t, " Hz asked");
     }
     if (ch->hub_rate_milli) snt_km(&t, " hub Hz", ch->hub_rate_milli);
-    if (i == SS_ACCEL && e->cfg.accel_sample_time) snt_kx(&t, "qtimer", e->last_accel_ticks);
+    if (i == SS_ACCEL && (e->cfg.accel_batch_ms || e->cfg.accel_sample_time)) {
+        snt_kd(&t, "batch_ms", e->cfg.accel_batch_ms);
+        snt_kx(&t, "qtimer", e->last_accel_ticks);
+    }
     if (i == SS_AMD) {
         snt_ks(&t, "motion", e->amd_state < 0 ? "unknown" : e->amd_state ? "moving" : "stationary");
         snt_kd(&t, "wakes", e->amd_wakes);

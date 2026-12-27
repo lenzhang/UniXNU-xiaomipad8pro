@@ -9,7 +9,7 @@
  *          hysteresis, a fresh start after every off/on) into the outputs lux and target (permille).
  *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
  *          the display is on and the keyboard cover is detached. Each sample (event 1025, data[0..2] = m/s^2) goes through
- *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
+ *          ps_accel_sample_at on its own SSC clock into the output edge (ps_edge_of). Batching changes delivery, not sampling.
  *   amd    the default "amd" sensor on change (request 514, no payload; the absolute motion detector's stationary/moving states,
  *          event 1025 data[0] = 0 stationary, nonzero moving), only behind the engine's amd flag (piano-sensors-amd=1) and wanted
  *          while the display is known off and the cover detached, the system awake: each moving edge, at most one per
@@ -47,6 +47,7 @@ extern "C" {
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_AMD = 2, SS_STREAMS = 3, SS_GYRO = SS_STREAMS, SS_MAG = 4, SS_PROX = 5, SS_TOTAL_STREAMS = 6};
 enum {SS_OUT_LUX = 1, SS_OUT_TARGET = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
+#define SS_ACCEL_BATCH_MS 200u           /* two requested periods, shorter than the orientation hold */
 #define SS_LUX_MS 250u                   /* the lux output moves at most this often between targets */
 #define SS_AMD_WAKE_MS 3000u             /* at most one motion wake per 3 s (the hold-off of a bouncing AMD) */
 #define SS_GYRO_LOG_SAMPLES 10u          /* the gyro log's one burst, then the stream goes off for the boot */
@@ -89,7 +90,7 @@ typedef struct {
 typedef struct {
     uint32_t accel_hz;                   /* SS_ACCEL_HZ (piano-sensors-accel-hz) */
     uint32_t accel_batch_ms;             /* 0: no batching (as libssc); else the hub may hold samples this long */
-    int accel_sample_time;               /* 1: use SSC sample time for orientation dwell, 0: use receive time */
+    int accel_sample_time;               /* request SSC timing even unbatched, with per-session traces */
     int extra;                           /* 1: mag and proximity telemetry, 0 by default */
     int amd;                             /* 1: the AMD stream exists (piano-sensors-amd=1), 0 by default */
     int gyro_log;                        /* 1: the gyro log's one burst (piano-sensors-gyro-log=1), 0 by default */
