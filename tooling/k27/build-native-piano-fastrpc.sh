@@ -12,7 +12,7 @@
 #                PIANO_FASTRPC_CALCULATOR_ELF (optional 4880-byte stream test fixture)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 P=$D/package/PianoFastrpc
 W=$D/package/PianoPower
 C=$D/package/PianoCdsp
@@ -25,6 +25,7 @@ T=$D/out/native-kexts/PianoFastrpc/host-tests; mkdir -p "$T"
 # scratch now lives in heap/session buffers. The guard compiles here (host) and in the kext build below, scoped
 # to this kext's own TUs (--extra-flag-for "PianoFastrpc*"): the shared FatVolume.c (PianoPower) and
 # NativeKextGlue.cpp are linked here but their frames are not this kext's to shrink.
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 FRAME='-Wframe-larger-than=384 -Werror'
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPlan.c" -o "$T/Plan.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
@@ -40,6 +41,9 @@ FRAME='-Wframe-larger-than=384 -Werror'
   || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
 # check-kext-imports.py --collection comments out the process-suite line above (its object step skips host tests): no PID then
 [ -z "${processes:-}" ] || wait "$processes" || { echo "Error: PianoFastrpc process tests failed (logs in $T/process)" >&2; exit 1; }
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   "$P/PianoFastrpc.cpp" "$P/PianoFastrpcProcess.cpp" "$P/PianoFastrpcDma.cpp" "$P/PianoFastrpcUserClient.cpp" \
   "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \

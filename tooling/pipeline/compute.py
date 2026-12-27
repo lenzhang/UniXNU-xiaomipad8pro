@@ -16,4 +16,5 @@ def elsewhere(command, ins=(), outs=()):
     if where != 'build':
         sys.exit(f'PIANO_COMPUTE is build or mac, not {where}')
     options = [word for flag, paths in (('--in', ins), ('--out', outs)) for path in paths for word in (flag, str(path))]
-    return subprocess.run([str(REMOTE), 'run', '--tree', str(REMOTE.parents[2]), *options, '--', *map(str, command)]).returncode
+    env = {name: value for name, value in os.environ.items() if not name.startswith(('PIANO_K27_', 'K27_'))}   # as in compute.sh
+    return subprocess.run([str(REMOTE), 'run', '--tree', str(REMOTE.parents[2]), *options, '--', *map(str, command)], env=env).returncode

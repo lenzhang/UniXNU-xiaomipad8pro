@@ -9,11 +9,12 @@
 #                CC/CXX (host compilers for the tests, default cc/c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 P=$D/package/PianoCdsp
 W=$D/package/PianoPower
 A=$D/package/PianoA830/adreno830/platform/sm8750
 T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -I "$W" -c "$P/PianoCdspPlan.c" -o "$T/PianoCdspPlan.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$W/QcomRpmh.c" -o "$T/QcomRpmh.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$W/QcomGlink.c" -o "$T/QcomGlink.o"
@@ -26,6 +27,9 @@ T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$A" -I "$W" -I "$D/package/include" "$P/tests/rpmh_host.cpp" \
   "$T/Sm8750Rpmh.o" "$T/QcomRpmh.o" -o "$T/rpmh_host"
 "$T/rpmh_host"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/PianoCdspPlan.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$W/Sm8750Scm.c" "$W/QcomSmem.c" "$W/QcomSmp2p.c" "$W/QcomGlink.c" "$W/QcomQmp.c" "$W/QcomRpmh.c" "$W/QcomMdt.c" \
   -I "$P" -I "$W" -I "$A" -I "$D/package/common" --obj "${K27_OBJ:-k27-native-obj}"

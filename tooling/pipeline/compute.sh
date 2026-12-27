@@ -14,7 +14,8 @@ elsewhere() {
   local script=$1
   shift
   case $script in /*) ;; *) script=$PWD/$script ;; esac
-  "$D/tooling/pipeline/remote" run --tree "$D" -- bash "$script" "$@" || exit
+  # The kext SDK stays here and these steps do not read it: its paths would keep them here.
+  (unset ${!PIANO_K27_@} ${!K27_@}; exec "$D/tooling/pipeline/remote" run --tree "$D" -- bash "$script" "$@") || exit
 }
 
 # host_tests_here SCRIPT ARGS...: for a kext builder. 0: run the host tests now. 1: they passed on the build machine, which ran

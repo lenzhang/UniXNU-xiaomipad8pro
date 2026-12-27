@@ -40,6 +40,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tooling/pipeline'))
+from compute import elsewhere
+
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
@@ -325,6 +328,9 @@ def main():
     suites = ('wire', 'fixed', 'orient', 'extra', 'persist', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel')
     parser.add_argument('--only', action='append', default=[], choices=suites)
     args = parser.parse_args()
+    done = elsewhere(['python3', 'package/PianoSensors/tests/run-host-tests.py', *(f'--only={name}' for name in args.only)])
+    if done is not None:
+        sys.exit(done)
     want = set(args.only) or set(suites)
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
