@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "Buttons.h"
+#include "SpmiObserver.h"
+#include "PowerKey.h"
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+using namespace pianoinput;
+namespace model {
+constexpr uint8_t kSetType=0x11, kLatchedClr=0x14, kEnSet=0x15, kEnClr=0x16;
+constexpr uint32_t kAccEnable=0x100, kIrqStatus=0x104, kIrqClear=0x108;
+@MODEL@
+}
+struct Channel {
+  model::Model pmic;
+  uint32_t data=0, result=1, observer=0;
+  unsigned proofs=0;
+};
+struct Run {
+  Channel ch[2]={{model::Model(0)},{model::Model(1)}};
+  uint64_t ms=0;
+  unsigned accumulatorReads=0, idleTimers=0, untimed=0, parks=0, attachments=0;
+  bool masked=true, silent=false, before=false, during=false, failed=false, injected=false;
+  bool failedAck=false, failReport=false, slept=false;
+  unsigned readsToFail=0, writesToFail=0;
+  uint32_t pin=0x20, level=2;
+  void (*handler)(void *)=nullptr;
+  void *context=nullptr;
+  std::vector<uint8_t> hid;
+  std::vector<uint64_t> times;
+  void deliver() {
+    if (!masked && !silent && (ch[0].pmic.line() || ch[1].pmic.line())) handler(context);
+  }
+} run;
+using wait_result_t=int;
+constexpr int kIOReturnSuccess=0, THREAD_UNINT=0;
+uint64_t nowMs() { return run.ms; }
+int armcpu_spi_mask(uint32_t id, bool masked) {
+  assert(id==778);
+  run.masked=masked;
+  run.deliver();
+  return 0;
+}
+void note(const char *, ...) {}
+void IODelay(unsigned) {}
+struct Region { uintptr_t va; };
+bool mapRegion(Region &r, uint64_t pa, uint64_t) { r.va=pa; return true; }
+constexpr uintptr_t pin=pianoirq::kPdc+pianoirq::pdcIrqCfg(1);
+constexpr uintptr_t level=pianoirq::kPdcSpiCfg+4*(746/32);
+constexpr uintptr_t channels=0xc500000;
+uint32_t rd32(uintptr_t a) {
+  if (a==pin) return run.pin;
+  if (a==level) return run.level;
+  auto &c=run.ch[(a-channels)/0x1000];
+  switch (a%0x1000) {
+    case 8: return c.result;
+    case 0x100: return c.pmic.accEnable;
+    case 0x104: ++run.accumulatorReads; return c.pmic.status;
+    default: assert(false);
+  }
+}
+void wr32(uintptr_t a, uint32_t v) {
+  if (a==pin) {run.pin=v; return;}
+  if (a==level) {run.level=v; return;}
+  auto &c=run.ch[(a-channels)/0x1000];
+  auto &m=c.pmic;
+  if (a%0x1000==0x10) c.data=v;
+  else if (a%0x1000==0) {
+    uint8_t reg=uint8_t(v>>4);
+    c.result=1;
+    if (reg==0x14 && run.writesToFail) {
+      --run.writesToFail;
+      c.result=9;
+      return;
+    }
+    assert(m.write(0,reg,reinterpret_cast<uint8_t*>(&c.data),(v&7)+1));
+    if (m.enabled && (m.enabled & ~m.edge)) ++c.proofs;
+    if (run.during && &c==run.ch && (m.enabled & m.edge & 0x80)) {
+      run.before=true;run.during=false;
+      m.set(0x80);
+    }
+  } else m.arbiterWrite(0,a%0x1000,v);
+}
+void ioWr(void*,Window,uint32_t offset,uint32_t cmd) {
+  auto &c=run.ch[offset/32];
+  c.observer=cmd;
+}
+uint32_t ioRd(void*,Window,uint32_t offset) {
+  auto &c=run.ch[offset/32];
+  auto &m=c.pmic;
+  if (offset%32==8) {
+    if (run.readsToFail) {--run.readsToFail; return 9;}
+    return 1;
+  }
+  assert(offset%32==24);
+  switch (uint8_t(c.observer>>4)) {
+    case 0x10: return m.level;
+    case 0x11: return m.edge | uint32_t(m.high)<<8 | uint32_t(m.low)<<16;
+    case 0x12: return m.high;
+    case 0x13: return m.low;
+    case 0x15: return m.enabled;
+    case 0x18: return m.latched;
+    default: assert(false);
+  }
+}
+const Io gIo={nullptr,ioRd,ioWr,[](void*,unsigned){}};
+@BUS@
+struct End {};
+namespace pianoirq {
+struct Waiter {
+  uint32_t gen=0;
+  uint32_t now() const { return gen; }
+  void kick() { ++gen; }
+  bool wait(uint32_t seen,uint32_t ms,bool=false);
+  void wait(uint32_t seen) { wait(seen,0); }
+};
+uint32_t wakeLogMs() { return 0; }
+struct SpiLine {
+  uint32_t id=0;
+  bool up=false,tripped=false;
+  bool live() const { return up && !tripped; }
+  int attach(uint32_t i,bool edge,void (*handler)(void*),void *context) {
+    assert(!edge);
+    ++run.attachments;
+    up=true; id=i; run.handler=handler; run.context=context;
+    return armcpu_spi_mask(id,false);
+  }
+  void disable(){tripped=true; armcpu_spi_mask(id,true);}
+  void enable(){tripped=false; armcpu_spi_mask(id,false);}
+  bool stray(){return false;}
+};
+}
+pianoirq::Waiter gInputKick;
+uint32_t gSimPending=0;
+uint8_t simHeld(uint64_t){return 0;}
+void simReset(){}
+struct {uint32_t mask=kKeysAll;} gArgs;
+struct IOService {void callPlatformFunction(const char*,bool,bool*,void*,void*,void*){}};
+using IOLock=int;
+void IOLockLock(int*){}
+void IOLockUnlock(int*){}
+void IOLockWakeup(int*,bool*,bool){}
+void IOLockSleep(int*,bool* wanted,int) {
+  if (run.masked && run.pin==0x20 && run.level==2 && !run.ch[0].pmic.enabled && !run.ch[1].pmic.enabled) ++run.parks;
+  *wanted=false;
+}
+struct PianoInput {
+@CLASS@
+};
+void PianoInput::describe(uint64_t) {}
+void PianoInput::send(uint8_t keys) {
+  if (run.failReport && !keys) {run.failReport=false;return;}
+  run.hid.push_back(keys);run.times.push_back(run.ms);fSent=keys;
+}
+IOService *PianoInput::policy(){return nullptr;}
+void PianoInput::askPolicy(uint32_t,uint8_t){assert(false);}
+@METHODS@
+bool pianoirq::Waiter::wait(uint32_t seen,uint32_t ms,bool) {
+  if (seen!=gen) return true;
+  auto &p=*static_cast<PianoInput*>(run.context);
+  if (run.ms>2000) throw End{};
+  if (!ms) ++run.untimed;
+  if (ms>=40) ++run.idleTimers;
+
+  if (run.silent && run.ms>=80) throw End{};
+  if (run.ms>=80 && run.ch[0].pmic.level) {
+    run.ch[0].pmic.set(0);
+    run.deliver();
+    if (seen!=gen) return true;
+  }
+  if (run.ms+ms>=180 && !run.ch[1].pmic.level) {
+    run.ms=180;
+    run.ch[1].pmic.set(1);
+    run.deliver();
+    if (seen!=gen) return true;
+  }
+  if (!run.injected && !run.silent && !run.before && (ms==0 || run.ms+ms>=100)) {
+    run.ms=100;
+    run.injected=true;
+    if (run.slept) {p.fSleepWanted=true;kick();return true;}
+    run.ch[1].pmic.set(0);
+    if (run.failed) run.readsToFail=1;
+    if (run.failedAck) run.writesToFail=5;
+    run.deliver();
+    if (seen!=gen) return true;
+  }
+  if (ms) {run.ms+=ms;return false;}
+  throw End{};
+}
+int main() {
+  int failures=0;
+  for (const char *name: {"idle","silent","before","during","read","ack","hid","sleep","storm"}) {
+    run=Run{};gInputKick={};
+    auto is=[&](const char *s){return !strcmp(s,name);};
+    run.silent=is("silent");
+    if (is("storm")) {run.ch[0].pmic.status=8;run.injected=true;}
+    run.before=is("before");
+    if (run.before) run.ch[0].pmic.set(0x80);
+    run.during=is("during");run.failed=is("read");run.failedAck=is("ack");
+    run.failReport=is("hid");run.slept=is("sleep");
+    PianoInput p{};
+    p.fOwnKeys=true;p.fPonApid=0;p.fGpioApid=1;
+    try {PianoInput::pollThread(&p,0);} catch (End&) {}
+    bool ok=run.attachments==1 && run.ch[0].proofs && run.ch[1].proofs;
+    if (is("storm")) ok &= run.ch[0].pmic.status==8;
+    if (run.silent || is("storm")) ok &= !p.fIrqLive && run.masked && run.pin==0x20 && !run.ch[0].pmic.enabled;
+    else {
+      ok &= run.untimed>=1 && !run.idleTimers && p.fIrqLive && (run.pin&15)==12 && (run.level&(1u<<10));
+      if (run.slept) ok &= run.parks==1 && run.ch[0].proofs==2 && run.ch[1].proofs==2;
+      else if (is("before") || is("during")) ok &= run.hid.empty() && run.ms>=112;
+      else ok &= run.hid==std::vector<uint8_t>{kKeyVolumeUp,0} && run.times[0]==(run.failed?142:132) &&
+                 run.times[1]==(is("hid")?222:212) && !run.ch[1].pmic.latched;
+    }
+    printf("key %-7s proof %u/%u idle timers %u untimed %u reports %zu %s\n",name,run.ch[0].proofs,
+           run.ch[1].proofs,run.idleTimers,run.untimed,run.hid.size(),ok?"PASS":"FAIL");
+    failures+=!ok;
+  }
+  return failures!=0;
+}
