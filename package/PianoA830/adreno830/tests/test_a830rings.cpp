@@ -204,8 +204,10 @@ void arrivals()
     rings.enter(2,0);
     CHECK(rings.used(2) && rings.used(2)+2*A830Rings::AheadNs>=rings.used(1));
     rings.enter(3,rings.used(1)+2*A830Rings::AheadNs);
+    const unsigned changes=cp.changes;
     CHECK(!put(cp,High,20) && !put(cp,3,30) && !put(cp,2,31));
     cp.run();
+    CHECK(cp.changes==changes+3);                      /* chosen right at once, not put right by a switch more */
     CHECK(done(cp,{20,31,30}));
 }
 
