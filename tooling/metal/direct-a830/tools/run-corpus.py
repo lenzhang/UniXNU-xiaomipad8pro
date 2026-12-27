@@ -21,7 +21,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "corpus"))
 from inventory import arguments, digest, encode, inventory
-from score import HEADER, NON_STAGE, differences, reconcile, stage, totals
+from score import HEADER, NON_STAGE, accounting, differences, first_failure, reconcile, stage, totals
 
 
 def shard(driver, path, options, index, count, timeout):
@@ -33,7 +33,7 @@ def shard(driver, path, options, index, count, timeout):
     rows, faults = [], []
     # emit() flushes after each row. Time the intervals at the pipe, not
     # a guessed fraction of the library's wall time. Includes driver work.
-    start = previous = time.monotonic_ns()
+    start = time.monotonic_ns()
     with subprocess.Popen(["nice", "-n", "19", driver, path, "/dev/stdout"], env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         header = child.stdout.readline().decode(errors="replace").rstrip("\n")
@@ -109,9 +109,10 @@ def measure(args, manifest, compiler):
                 no_stage = all(stage(kind) in NON_STAGE for _, kind in lib["entries"])
                 if lib["no_stage"] != no_stage:
                     faults.append('marked "no-stage" but has stages' if lib["no_stage"] else "nothing compiles")
-            meta["tables"][name] = dict(shards=shards, faults=faults, expected=len(records),
-                                        observed=len(lines), intervals_ns=times)
-            print(name, "expected", len(records), "rows", len(lines), dict(totals(records)["categories"]), flush=True)
+            expected, observed = accounting(lib, alternate, lines)
+            meta["tables"][name] = dict(shards=shards, faults=faults, expected=expected, observed=observed,
+                                        first_failure=first_failure(lines, records, faults), intervals_ns=times)
+            print(name, "expected", expected, "rows", observed, dict(totals(records)["categories"]), flush=True)
             target = out / (name + ".tsv")
             if faults:
                 issues.append([name, " / ".join(faults)])
@@ -122,7 +123,6 @@ def measure(args, manifest, compiler):
 
     meta["wall_ns"] = time.monotonic_ns() - started
     meta["issues"] = issues
-    (out / "run.json").write_bytes(encode(meta))
     with (out / "results.jsonl").open("wb") as file:
         for row in all_rows:
             file.write(encode(dict(row, compiler=compiler)))
@@ -138,12 +138,30 @@ def measure(args, manifest, compiler):
         print(group, json.dumps(summary[group], sort_keys=True))
         summary[group]["families"] = {key: totals(rows) for key, rows in by_family.items()}
     (out / "summary.json").write_bytes(encode(summary))
+    (out / "run.json").write_bytes(encode(meta))
     for name, reason in issues:
         print(f"CORPUS FAIL {name}: {reason}")
     if issues:
         return 1
     print(f"CORPUS PASS {len(libs)} libraries, {summary['default']['raw']} directory entries reconciled")
     return 0
+
+
+def clear_previous(out):
+    # An aborted rescan must not leave a comparable old run at the requested
+    # destination. Only retire tables recorded by this runner.
+    marker = out / "run.json"
+    if marker.exists() and (out / "manifest.json").exists():
+        previous = json.loads(marker.read_bytes())
+        if "manifest" not in previous or "tables" not in previous:
+            return
+        marker.unlink()
+        for name in previous["tables"]:
+            if Path(name).name == name:
+                for directory in (out, out / "incomplete"):
+                    (directory / (name + ".tsv")).unlink(missing_ok=True)
+        for result in ("summary.json", "results.jsonl", "inputs.txt"):
+            (out / result).unlink(missing_ok=True)
 
 
 def main():
@@ -156,6 +174,7 @@ def main():
     args = parser.parse_args()
     args.root = args.root.resolve()
     args.driver = args.driver.resolve()
+    clear_previous(args.out)
     manifest = inventory(args.root, args.options, args.libraries, args.names)
     if args.manifest:
         frozen = json.loads(args.manifest.read_bytes())
@@ -171,7 +190,6 @@ def main():
         compiler["engine_sha256"] = digest(engine.read_bytes())
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    (out / "run.json").unlink(missing_ok=True)
     (out / "manifest.json").write_bytes(encode(manifest))
     (out / "inputs.txt").write_text("".join(
         f"{lib['table']}\t{lib['sha256']}\t{lib['count']}\t{lib['path']}\n" for lib in manifest["libraries"]))

@@ -144,3 +144,22 @@ def totals(records):
                 categories=Counter(r["category"] for r in records),
                 layers=Counter(r["layer"] for r in records if r["layer"]),
                 stages=Counter(r["stage"] for r in records))
+
+
+def accounting(lib, alternate, lines):
+    # The batch driver emits a (file) diagnostic instead of functions if it
+    # cannot enumerate. Keep the independent count even if the tags broke.
+    want = len(lib["options"]) if alternate else lib["count"]
+    return want, sum(not line.startswith("(file)\t") for line in lines)
+
+
+def first_failure(lines, records, faults):
+    for line in lines:
+        if line.startswith("(file)\t"):
+            fields = line.split("\t")
+            if len(fields) >= 5:
+                return dict(category="parse-loss", layer=fields[3], reason=fields[4])
+    for record in records:
+        if record["category"] not in ("pass", "non-stage", "skipped"):
+            return {k: record[k] for k in ("ordinal", "symbol", "stage", "option", "category", "layer", "reason")}
+    return dict(category="incomplete", reason=faults[0]) if faults else None

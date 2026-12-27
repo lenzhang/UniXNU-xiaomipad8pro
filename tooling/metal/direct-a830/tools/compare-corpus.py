@@ -10,7 +10,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "corpus"))
 from inventory import DEFAULT, RT, digest, encode
-from score import COLUMNS, HEADER, differences, reconcile, totals
+from score import COLUMNS, HEADER, accounting, differences, reconcile, totals
 
 
 def load(directory, manifest):
@@ -47,7 +47,7 @@ def load(directory, manifest):
                 faults.append(f"{name} missing table or bad header")
             rows, issues = reconcile(lib, alternate, lines[1:], absence=absence)
             faults.extend(f"{name} {issue}" for issue in issues)
-            if table and (table["expected"] != len(rows) or table["observed"] != len(lines) - 1):
+            if table and (table["expected"], table["observed"]) != accounting(lib, alternate, lines[1:]):
                 faults.append(f"{name} inconsistent row count")
             for r in rows:
                 functions[name, r["ordinal"], r["option"]] = r

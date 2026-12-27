@@ -164,6 +164,10 @@ class System(unittest.TestCase):
         summary = json.loads((self.work / "incomplete/summary.json").read_text())
         self.assertEqual(summary["states"], {"missing": 1, "ok": 1, "parse-loss": 1})
         self.assertEqual(summary["unresolved_entries"], 4)
+        run = json.loads((self.work / "incomplete/run.json").read_text())
+        self.assertEqual(run["tables"]["bad"]["expected"], 4)
+        self.assertEqual(run["tables"]["bad"]["observed"], 0)
+        self.assertEqual(run["tables"]["bad"]["first_failure"]["reason"], "unreadable")
         self.assertEqual(summary["default"]["passed"], 3)
         self.assertFalse(summary["complete"])
         self.assertTrue((self.work / "incomplete/default.tsv").is_file())
@@ -227,6 +231,42 @@ class System(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n")
         (self.work / "before/default+options.tsv").unlink()
         self.assertIn("default+options", self.compare("before", "before", status=1))
+
+    def test_reused_output(self):
+        self.prepare_batch()
+        self.batch("same")
+        self.sets.unlink()
+        self.batch("same", "--manifest", self.fixed, status=1)
+        self.compare("same", status=1)
+        self.batch("same")
+        self.compare("same")
+        self.assertFalse((self.work / "same/default+options.tsv").exists())
+
+    def test_sharded_options(self):
+        self.prepare_batch()
+        # Same label for different sets. Each shard's nth output is not
+        # the nth input, and a label alone cannot identify an option.
+        self.sets.write_text("".join(f"repair\tset\t125:33:{i:02x}000000\n" for i in range(17)))
+        self.driver.write_text(self.driver.read_text().replace('for line in Path(',
+            '.replace("hash=ab", "hash=" + line.split(":")[-1]) for line in Path('))
+        self.batch("shards")
+        path = self.work / "shards"
+        records = [json.loads(line) for line in (path / "results.jsonl").read_text().splitlines()]
+        options = [r for r in records if r["specialization"] == "alternate"]
+        self.assertEqual([r["option"] for r in options], list(range(17)))
+        for r in options:
+            self.assertEqual(r["variants"]["cs"]["hash"], r["constants"].split(":")[-1])
+        tables = json.loads((path / "run.json").read_text())["tables"]
+        self.assertGreater(len(tables["default+options"]["shards"]), 1)
+        self.assertEqual(tables["default"]["first_failure"]["reason"], "translation")
+        self.assertEqual(tables["default"]["first_failure"]["ordinal"], 3)
+        self.assertIn("alternate raw=17 eligible=17 passed=17", self.compare("shards"))
+
+    def test_malformed_options(self):
+        self.prepare_batch()
+        self.sets.write_text("repair\tmissing-column\n")
+        self.assertIn("option", self.batch("invalid", status=1))
+        self.compare("invalid", status=1)
 
 
 def ok(name, stage, code="ab"):

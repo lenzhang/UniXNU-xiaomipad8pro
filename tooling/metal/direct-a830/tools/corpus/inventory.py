@@ -148,8 +148,9 @@ def inventory(root, options, libraries=None, names=()):
         lib["table"] = table
         sets = options / f"{table}.options.tsv"
         lib["options"] = [line.split("\t", 2) for line in lines(sets)] if sets.is_file() else []
-        if sets.is_file() and not lib["options"]:
-            errors.append([lib["path"], "empty options table"])
+        if sets.is_file() and (not lib["options"] or any(len(row) < 3 for row in lib["options"])):
+            errors.append([lib["path"], f"empty or malformed option sets {digest(sets.read_bytes())}"])
+            lib["options"] = []
 
     version = root / "System/Library/CoreServices/SystemVersion.plist"
     system = {}
