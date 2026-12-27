@@ -44,7 +44,7 @@ uint32_t input(uint32_t ctl)
            ((ctl & (1u << 11)) ? 1u << 12 : 0);
 }
 
-void claim(PanelBus &bus)
+void claim(PanelBus &bus, bool resume)
 {
     for (unsigned i = kMiso; i <= kIrq; ++i) {
         auto *pin = bus.page[i];
@@ -63,7 +63,7 @@ void claim(PanelBus &bus)
     auto *irq = bus.page[kIrq];
     s.intr = irq[2];
     irq[2] = (s.intr & ~(0x1fu | (7u << 8))) | (3u << 8) | 0x16u;
-    irq[3] = 0;
+    if (!resume) irq[3] = 0;
     bus.barrier();
 }
 
@@ -281,9 +281,26 @@ panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
 }
 } // namespace
 
-int panel_open(int portrait, uint32_t *max_x, uint32_t *max_y)
+int panel_open(int portrait, int resume, uint32_t *max_x, uint32_t *max_y)
 {
     auto &bus = pianoPanel();
+    *max_x = (portrait ? kPanelH : kPanelW) - 1;
+    *max_y = (portrait ? kPanelW : kPanelH) - 1;
+    // Only the confirmation belonging to this picker can still rely on
+    // the image and matrix reference. An intervening loader can reset the
+    // panel. Never replay the finger that selected the entry.
+    if (resume && s.phase == Scan) {
+        s.bus = &bus;
+        s.portrait = portrait;
+        if (s.last.contact != PANEL_UP) s.last.contact = PANEL_CONFLICT;
+        // The new wait starts its elapsed clock at zero. Tracker::lastMs
+        // otherwise rejects every early confirmation as an old scan.
+        trackerReset(tracker, {});
+        s.stall = {};
+        s.recovery = {};
+        claim(bus, true);
+        return 1;
+    }
     auto *id = bus.page[kLcdId];
     const uint32_t saved = id[0];
     id[0] = input(saved);
@@ -302,15 +319,13 @@ int panel_open(int portrait, uint32_t *max_x, uint32_t *max_y)
     s.config.flipX = axes.flipX;
     s.config.flipY = axes.flipY;
     s.portrait = portrait;
-    *max_x = (portrait ? kPanelH : kPanelW) - 1;
-    *max_y = (portrait ? kPanelW : kPanelH) - 1;
     s.chip.bus = {nullptr, bus.transfer, nullptr, writeWindow, kMaxFrame - 2};
     s.chip.tx = tx;
     s.chip.rx = rx;
     s.chip.txBytes = sizeof tx;
     s.chip.rxBytes = sizeof rx;
     s.bus = &bus;
-    claim(bus);
+    claim(bus, false);
     return 1;
 }
 

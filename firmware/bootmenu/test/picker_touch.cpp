@@ -5,6 +5,7 @@
 #include "picker_controller.h"
 extern "C" {
 #include "uefi_picker_glue.h"
+#include "touch/confirm.h"
 #include "piano_gh_wdt.h"
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -17,13 +18,15 @@ extern "C" {
 enum Scenario {
     tap, portrait, csot, invert, drag, silent, corrupt, multiple, simultaneous,
     edge, slow, absent, expired, earlyKey, noEvent, badImage, crcFail, watchdog,
-    stalled, keyError, noKeyboard, count
+    stalled, keyError, noKeyboard, insideEdge, outsideEdge, confirmLeft,
+    confirmMiddle, confirmRight, confirmCancel, confirmTimeout, count
 };
 static const char *names[] = {
     "tap", "portrait", "csot", "invert", "drag-return", "silence", "checksum",
     "multiple", "key-on-lift", "outside", "slow-trim", "absent", "expired",
     "key-in-upload", "event-failure", "bad-image", "crc-failure", "watchdog",
-    "stall-error", "key-error", "no-keyboard"
+    "stall-error", "key-error", "no-keyboard", "inside-edge", "outside-edge",
+    "previous", "confirm", "next", "cancel", "idle-cancel"
 };
 
 static Scenario scenario;
@@ -82,6 +85,14 @@ static void announce()
         }
         if (scenario == drag && step >= 9 && step <= 11) x = 11;
         if (scenario == edge) x = y = 0;
+        // First card begins at design X=56. Column centres straddle it.
+        if (scenario == insideEdge) x = 2;
+        if (scenario == outsideEdge) x = 1;
+        if (opens == 2) {
+            if (scenario == confirmTimeout) return;
+            if (scenario == confirmMiddle) x = 29;
+            if (scenario == confirmRight) x = 52;
+        }
         chip.produce(3, [&](int row, int col) {
             if (scenario == multiple && step == 10 && col == 40 && row == 10) return 600;
             return step >= 8 && step < 14 && col == x && row == y ? 600 : 0;
@@ -199,8 +210,30 @@ static bool replay(Scenario which)
     unsigned limit = which == expired ? 30 : 1400;
     const auto status = uefi_picker_run_with_sm8750(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL,
                                                     0, limit, &action, nullptr);
+    if (which >= confirmLeft) {
+        if (status != EFI_SUCCESS || action != PICKER_BOOT_MACOS || frames != 17) {
+            printf("FAIL %s did not reach confirmation by touch\n", names[which]);
+            return false;
+        }
+        frames = announced = signals = 0;
+        piano_confirm_begin(&gop, 1);
+        assert(piano_confirm_active());
+        EFI_INPUT_KEY answer{};
+        const bool got = piano_confirm_wait(&answer, which != confirmCancel,
+            [](EFI_INPUT_KEY *, BOOLEAN *) -> BOOLEAN { return 0; },
+            []() -> BOOLEAN { return 0; });
+        piano_confirm_end();
+        assert(!piano_confirm_active() && opens == 2 && closes == 2 && chip.bootChecks == 1);
+        assert(got == (which != confirmTimeout));
+        if (which == confirmLeft) assert(answer.ScanCode == SCAN_UP);
+        if (which == confirmRight) assert(answer.ScanCode == SCAN_DOWN);
+        if (which == confirmMiddle) assert(answer.UnicodeChar == '\r');
+        if (which == confirmCancel) assert(answer.ScanCode == SCAN_ESC);
+        printf("PASS %s no second upload, %u frames, %u changes\n", names[which], frames, signals);
+        return true;
+    }
     const bool error = which == stalled || which == keyError;
-    const bool selects = which <= invert || which == slow || which == watchdog || which == noKeyboard;
+    const bool selects = which <= invert || which == slow || which == watchdog || which == noKeyboard || which == insideEdge;
     const auto expected = error ? PICKER_NO_ACTION : selects ? PICKER_BOOT_MACOS :
                           which == simultaneous ? PICKER_BOOT_UBUNTU : PICKER_BOOT_ANDROID;
     bool ok = opens == 1 && closes == (which != noEvent) && !memcmp(saved, pins, sizeof pins) &&

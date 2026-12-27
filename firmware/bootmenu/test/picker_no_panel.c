@@ -3,9 +3,10 @@
  * services. Fail if the menu calls the controller in those fixtures. */
 #include "touch/controller.h"
 #include <stdlib.h>
-int panel_open(int portrait, uint32_t *x, uint32_t *y)
+int panel_open(int portrait, int resume, uint32_t *x, uint32_t *y)
 {
     (void)portrait;
+    (void)resume;
     (void)x;
     (void)y;
     abort();

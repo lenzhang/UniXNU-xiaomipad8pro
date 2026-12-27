@@ -45,7 +45,7 @@ static EFI_STATUS EFIAPI reset(EFI_ABSOLUTE_POINTER_PROTOCOL *self, BOOLEAN exte
 
 static EFI_ABSOLUTE_POINTER_PROTOCOL pointer = {reset, get_state, NULL, &mode};
 
-EFI_ABSOLUTE_POINTER_PROTOCOL *piano_pointer_open(bool portrait)
+EFI_ABSOLUTE_POINTER_PROTOCOL *piano_pointer_open(bool portrait, bool resume)
 {
     uint32_t x, y;
     if (!gBS->CreateEventEx || !gBS->SignalEvent || !gBS->CloseEvent || !gBS->CheckEvent)
@@ -53,7 +53,7 @@ EFI_ABSOLUTE_POINTER_PROTOCOL *piano_pointer_open(bool portrait)
     if (gBS->CreateEventEx(EVT_NOTIFY_WAIT, TPL_CALLBACK, notify, NULL, NULL,
                            &pointer.WaitForInput) != EFI_SUCCESS)
         return NULL;
-    if (!panel_open(portrait, &x, &y)) {
+    if (!panel_open(portrait, resume, &x, &y)) {
         piano_pointer_close();
         return NULL;
     }
