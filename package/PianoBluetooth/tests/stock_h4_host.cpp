@@ -465,7 +465,7 @@ static void sessions()
   Port p;
   BtTtySession tty{};
   tty.open = true;
-  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(!bt_tty_session_attach(&tty));
   for (unsigned i = 0; i < 10; ++i) {
     CHECK(p.send({1,0x29}).empty());
     CHECK(bt_tty_session_close(&tty));
@@ -473,7 +473,7 @@ static void sessions()
     p.reset();
     CHECK(bt_tty_session_request_on(&tty, true));
     tty.open = true;
-    CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, i + 1));
+    CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
     CHECK(p.send(command(0xfe29, {1,2,1})) == command(0x2042, {1,1,0,0,0,0}));
     p.reply(answer(0x2042));
     CHECK(p.host == answer(0xfe29));
@@ -483,17 +483,18 @@ static void sessions()
     CHECK(!bt_tty_session_status(&tty, tty.generation));
   }
   CHECK(p.send(command(0xffff)).empty());
-  CHECK(bt_tty_session_fault(&tty, EIO, 100) && bt_tty_session_fault_finished(&tty));
+  CHECK(bt_tty_session_fault(&tty, EIO) && bt_tty_session_fault_finished(&tty));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == ESTALE);
   p.reset();
   CHECK(!bt_tty_session_close(&tty));
   tty.open = true;
   CHECK(bt_tty_session_request_on(&tty,true) && bt_tty_session_result(&tty,0));
-  CHECK(!bt_tty_session_attach(&tty,101));
+  CHECK(!bt_tty_session_attach(&tty));
   p.reply();
   CHECK(p.host.empty() && p.send(command(0x0c03)) == command(0x0c03));
-  CHECK(bt_tty_session_fault(&tty,EIO,102) && !bt_tty_session_fault_finished(&tty));
-  CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
+  // A second fault right after the first is no different.
+  CHECK(bt_tty_session_fault(&tty, EIO) && bt_tty_session_read_status(&tty, tty.generation, false) == EAGAIN);
+  CHECK(bt_tty_session_fault_finished(&tty) && bt_tty_session_read_status(&tty, tty.generation, false) == ESTALE);
 }
 
 static void interruptedFile()
@@ -507,7 +508,7 @@ static void interruptedFile()
     for (size_t cut = 0; cut <= frame.size(); ++cut) {
       BtTtySession s{};
       s.open = true;
-      CHECK(!bt_tty_session_attach(&s, 1));
+      CHECK(!bt_tty_session_attach(&s));
       auto &cursor = frame.front() == 4 ? s.rx : s.tx;
       bt_h4_track(&cursor, frame.data(), frame.size());
       for (size_t i = 0; i < cut; ++i) bt_h4_track(&cursor, &frame[i], 1);
@@ -519,7 +520,7 @@ static void interruptedFile()
         CHECK(bt_tty_session_read_status(&s, s.generation, false) == ESTALE);
         CHECK(!bt_tty_session_close(&s));
         s.open = true;
-        CHECK(!bt_tty_session_attach(&s, 2));
+        CHECK(!bt_tty_session_attach(&s));
         CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held);
       }
     }

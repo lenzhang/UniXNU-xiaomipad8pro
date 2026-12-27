@@ -507,7 +507,7 @@ static void testRuntimeRecovery()
       };
       climb();
       tty.open = true;
-      CHECK(!bt_tty_session_attach(&tty, 0));
+      CHECK(!bt_tty_session_attach(&tty));
       const auto old = tty.generation;
       uint8_t tx[128] = {kH4Acl, 1, 0x20, 123, 0};
       size_t bytes = sizeof tx;
@@ -538,9 +538,9 @@ static void testRuntimeRecovery()
       if (race == Race::suspendFirst) {
         b.sleepPending = true;
         CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && tty.held);
-        CHECK(!bt_tty_session_fault(&tty, EIO, 1));
+        CHECK(!bt_tty_session_fault(&tty, EIO));
       } else {
-        CHECK(bt_tty_session_fault(&tty, EIO, 1));
+        CHECK(bt_tty_session_fault(&tty, EIO));
         CHECK(bt_tty_session_status(&tty, old) == EIO && bt_tty_session_read_status(&tty, old, true) == EAGAIN);
         b.sleepOnBtPadRead = race == Race::suspendDuringPark;
         safeOff(gB, hw, o);
@@ -563,7 +563,7 @@ static void testRuntimeRecovery()
       CHECK(tty.boot > 0 && bt_tty_session_request_on(&tty, true) && tty.boot < 0);
       b.rtsStuck = false;
       climb();
-      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 100));
+      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
       CHECK(bt_tty_session_status(&tty, old) == EIO && !bt_tty_session_status(&tty, tty.generation));
       CHECK(service.scan.hostTxReady() && !service.scan.hasSaved() && !service.scan.needsReplay(true));
       service.delivered.clear();

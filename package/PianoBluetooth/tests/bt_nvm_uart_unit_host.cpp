@@ -598,7 +598,7 @@ void testConnectedSleepAndCoexistence()
   const auto open = [&] {
     CHECK(!tty.open);
     tty.open = true;
-    CHECK(!bt_tty_session_attach(&tty, 0));
+    CHECK(!bt_tty_session_attach(&tty));
     return tty.generation;
   };
 
@@ -699,7 +699,7 @@ void testWakeReadHandoff()
     BtTtySession tty{};
     tty.open = true;
     const uint64_t oldFile = tty.generation;
-    CHECK(!bt_tty_session_attach(&tty, 0));
+    CHECK(!bt_tty_session_attach(&tty));
     CHECK(bt_tty_session_read_ready(&tty, true) && !bt_tty_session_read_ready(&tty, false));
     // Another reader or an input flush can consume the data before read.
     CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
@@ -710,7 +710,7 @@ void testWakeReadHandoff()
     CHECK(bt_tty_session_resume(&tty));
     CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
     CHECK(!bt_tty_session_result(&tty, 0) && !bt_tty_session_result(&tty, EIO));
-    CHECK(!bt_tty_session_fault(&tty, EIO, 0));
+    CHECK(!bt_tty_session_fault(&tty, EIO));
     CHECK(tty.boot == ENETDOWN && bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
     CHECK(!bt_tty_session_read_ready(&tty, true) && !bt_tty_session_read_ready(&tty, false));
     CHECK(bt_tty_session_status(&tty, oldFile) == EAGAIN);   // A held write blocks (EAGAIN); it does not fail (that was the EIO bug).
@@ -748,15 +748,15 @@ void testWakeReadHandoff()
     CHECK(bt_tty_session_read_status(&tty, oldFile, false) == ENXIO);
     tty.open = true;
     if (wakeResult == 0) {
-      CHECK(bt_tty_session_attach(&tty, 0) == EAGAIN);
+      CHECK(bt_tty_session_attach(&tty) == EAGAIN);
       bt_tty_session_closed(&tty, 0);
-      CHECK(bt_tty_session_attach(&tty, 0) == ENETDOWN);
+      CHECK(bt_tty_session_attach(&tty) == ENETDOWN);
       CHECK(bt_tty_session_request_on(&tty, true) && bt_tty_session_result(&tty, 0));
-      CHECK(!bt_tty_session_attach(&tty, 0));
+      CHECK(!bt_tty_session_attach(&tty));
     } else {
       CHECK(!tty.closing && !tty.user_off);
-      CHECK(bt_tty_session_attach(&tty, 0) == wakeResult);   // The restart path: the new open fails with the climb's error.
-      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
+      CHECK(bt_tty_session_attach(&tty) == wakeResult);   // The restart path: the new open fails with the climb's error.
+      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
     }
     CHECK(!bt_tty_session_read_status(&tty, tty.generation, true));
     CHECK(bt_tty_session_read_status(&tty, oldFile, true) == EIO);
@@ -764,17 +764,17 @@ void testWakeReadHandoff()
 
   BtTtySession tty{};
   tty.open = true;
-  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(!bt_tty_session_attach(&tty));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtyShuttingDown));  // Shutdown during sleep retires the held file as before.
   CHECK(!bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(!bt_tty_session_resume(&tty) && !bt_tty_session_result(&tty, 0));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
-  CHECK(bt_tty_session_attach(&tty, 0) == ENETDOWN);
+  CHECK(bt_tty_session_attach(&tty) == ENETDOWN);
 
   BtTtySession closing{};
   closing.open = true;
-  CHECK(!bt_tty_session_attach(&closing, 0));
+  CHECK(!bt_tty_session_attach(&closing));
   CHECK(bt_tty_session_close(&closing) && closing.user_off);
   CHECK(bt_tty_session_off(&closing, ENETDOWN, kBtTtySuspended));
   CHECK(bt_tty_session_resume(&closing) && closing.boot == ENETDOWN);
@@ -788,7 +788,7 @@ void testCloseDuringSleepEntry()
   for (const bool wakeBeforeCloseCompletes : {false, true}) {
     BtTtySession tty{};
     tty.open = true;
-    CHECK(!bt_tty_session_attach(&tty, 0));
+    CHECK(!bt_tty_session_attach(&tty));
     const uint64_t file = tty.generation;
     CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
     CHECK(tty.held && tty.attached);
@@ -830,7 +830,7 @@ void testCloseDuringWakeDownload()
 
   CHECK(bringUp(bt, hw, options, fw, scratch.data(), scratch.size()) == kBtOk);
   tty.open = true;
-  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(!bt_tty_session_attach(&tty));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   safeOff(bt, hw, options, PowerOff::sleep);
   CHECK(bt_tty_session_resume(&tty) && tty.held && !tty.user_off);
@@ -863,7 +863,7 @@ void testSleepHoldsFile()
   BtTtySession tty{};
   tty.open = true;
   const uint64_t file = tty.generation;
-  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(!bt_tty_session_attach(&tty));
   CHECK(!bt_tty_session_status(&tty, file) && tty.attached);
   // Sleep entry: the file is kept (attached, same generation, no wake churn), I/O reports EAGAIN while held.
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
@@ -895,7 +895,7 @@ void testSleepHoldsFile()
   BtTtySession slow{};
   slow.open = true;
   const uint64_t slowFile = slow.generation;
-  CHECK(!bt_tty_session_attach(&slow, 0));
+  CHECK(!bt_tty_session_attach(&slow));
   CHECK(bt_tty_session_off(&slow, ENETDOWN, kBtTtySuspended) && slow.held);
   CHECK(bt_tty_session_resume(&slow));
   CHECK(bt_tty_session_hold_expire(&slow, EIO));
@@ -910,20 +910,20 @@ void testSleepHoldsFile()
   // A runtime fault while held retires at once — real faults never hold (the fault relaunch path is unchanged).
   BtTtySession flaky{};
   flaky.open = true;
-  CHECK(!bt_tty_session_attach(&flaky, 0));
+  CHECK(!bt_tty_session_attach(&flaky));
   const uint64_t flakyFile = flaky.generation;
   CHECK(bt_tty_session_off(&flaky, ENETDOWN, kBtTtySuspended) && flaky.held);
   CHECK(bt_tty_session_resume(&flaky));
-  CHECK(bt_tty_session_fault(&flaky, EIO, 1));
+  CHECK(bt_tty_session_fault(&flaky, EIO));
   CHECK(!flaky.held && !flaky.attached && flaky.wake == kBtTtyWakePending && flaky.boot == EIO);
   CHECK(bt_tty_session_status(&flaky, flakyFile) == EIO);              // EIO at once, no hold
-  CHECK(bt_tty_session_fault_finished(&flaky) && flaky.fault_relaunched);
+  CHECK(bt_tty_session_fault_finished(&flaky));
   CHECK(bt_tty_session_read_status(&flaky, flakyFile, true) == ESTALE);
 
   // A shutdown while held retires at once as before (no reopen, the daemon dies with the system).
   BtTtySession off{};
   off.open = true;
-  CHECK(!bt_tty_session_attach(&off, 0));
+  CHECK(!bt_tty_session_attach(&off));
   const uint64_t offFile = off.generation;
   CHECK(bt_tty_session_off(&off, ENETDOWN, kBtTtySuspended) && off.held);
   CHECK(bt_tty_session_off(&off, ENETDOWN, kBtTtyShuttingDown));
@@ -937,27 +937,27 @@ void testRuntimeFaultReadHandoff()
   for (bool sleep_before_reopen : {false, true}) {
     BtTtySession tty{};
     tty.open = true;
-    CHECK(!bt_tty_session_attach(&tty, 0));
+    CHECK(!bt_tty_session_attach(&tty));
     const uint64_t oldFile = tty.generation;
     CHECK(!bt_tty_session_read_ready(&tty, false));
-    CHECK(bt_tty_session_fault(&tty, EIO, 0));
+    CHECK(bt_tty_session_fault(&tty, EIO));
     CHECK(tty.boot == EIO && !bt_tty_session_read_ready(&tty, false));
     CHECK(bt_tty_session_read_status(&tty, oldFile, true) == EAGAIN);
     CHECK(bt_tty_session_status(&tty, oldFile) == EIO);
     if (sleep_before_reopen) {
       CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-      CHECK(!bt_tty_session_fault_finished(&tty) && !tty.fault_relaunched);
-      CHECK(!bt_tty_session_fault(&tty, EIO, 0));
+      CHECK(!bt_tty_session_fault_finished(&tty));
+      CHECK(!bt_tty_session_fault(&tty, EIO));
       CHECK(tty.boot == ENETDOWN && bt_tty_session_read_status(&tty, oldFile, true) == EAGAIN);
       CHECK(bt_tty_session_resume(&tty) && bt_tty_session_result(&tty, 0));
     } else {
-      CHECK(bt_tty_session_fault_finished(&tty) && tty.fault_relaunched);
+      CHECK(bt_tty_session_fault_finished(&tty));
     }
     CHECK(bt_tty_session_read_ready(&tty, false) && bt_tty_session_read_status(&tty, oldFile, false) == ESTALE);
     CHECK(!bt_tty_session_close(&tty));
     tty.open = true;
-    CHECK(bt_tty_session_attach(&tty, 0) == (sleep_before_reopen ? 0 : EIO));
-    CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
+    CHECK(bt_tty_session_attach(&tty) == (sleep_before_reopen ? 0 : EIO));
+    CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
     CHECK(bt_tty_session_status(&tty, oldFile) == EIO);
     CHECK(bt_tty_session_read_status(&tty, oldFile, true) == EIO);
     CHECK(!bt_tty_session_read_status(&tty, tty.generation, true));
@@ -965,16 +965,16 @@ void testRuntimeFaultReadHandoff()
 
   BtTtySession tty{};
   tty.open = true;
-  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(!bt_tty_session_attach(&tty));
   CHECK(bt_tty_session_close(&tty));   // Native close won before the fault was reported.
   tty.open = true;              // Open is waiting for setup, with no H4 reader yet.
-  CHECK(bt_tty_session_attach(&tty, 0) == EAGAIN);
-  CHECK(!bt_tty_session_fault(&tty, EIO, 0));
+  CHECK(bt_tty_session_attach(&tty) == EAGAIN);
+  CHECK(!bt_tty_session_fault(&tty, EIO));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
   bt_tty_session_closed(&tty, 0);
   CHECK(bt_tty_session_request_on(&tty, true));
-  CHECK(bt_tty_session_result(&tty, EIO) && bt_tty_session_attach(&tty, 0) == EIO);
-  CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
+  CHECK(bt_tty_session_result(&tty, EIO) && bt_tty_session_attach(&tty) == EIO);
+  CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
 }
 
 void testRuntimeFaultRecovery()
@@ -991,40 +991,39 @@ void testRuntimeFaultRecovery()
     std::array<uint8_t, Board::kRxBytes> staging{};
     const Bytes command = {kH4Command, 3, 0x0c, 0};
     const Bytes event = complete(kOpReset);
-    const auto open = [&](uint64_t now) {
+    const auto open = [&] {
       CHECK(bringUp(bt, hw, options, fw, nvm.data(), nvm.size()) == kBtOk);
       bt.port.raw = staging.data();
       bt.port.rawCap = staging.size();
       CHECK(!bt.port.rawHave && !bt.port.rxOverrun && board.rxFifo.empty());
       tty.open = true;
-      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, now));
+      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty));
       return tty.generation;
     };
-    const auto fail = [&](uint64_t file, uint64_t now, int readError) {
+    const auto fail = [&](uint64_t file) {
       board.rtsStuck = true;
       if (fault == kBtRxOverrun) board.sIrq |= kSRxFifoWriteError;
       CHECK(portSend(bt.port, command.data(), command.size(), 2) == fault);
-      CHECK(bt_tty_session_fault(&tty, EIO, now));
-      CHECK(bt_tty_session_read_status(&tty, file, true) == (readError == ESTALE ? EAGAIN : readError));
+      CHECK(bt_tty_session_fault(&tty, EIO));
+      CHECK(bt_tty_session_read_status(&tty, file, true) == EAGAIN);
       CHECK(bt_tty_session_status(&tty, file) == EIO);
       safeOff(bt, hw, options);
-      CHECK(bt_tty_session_fault_finished(&tty) == (readError == ESTALE));
-      CHECK(bt_tty_session_read_status(&tty, file, true) == readError);
+      CHECK(bt_tty_session_fault_finished(&tty));
+      CHECK(bt_tty_session_read_status(&tty, file, true) == ESTALE);
       CHECK(!board.powered && !board.sActive && !board.mActive && !bt.port.rawHave);
       board.rtsStuck = false;
       CHECK(!bt_tty_session_close(&tty));
     };
 
-    const uint64_t old = open(0);
-    fail(old, 1, ESTALE);
-    const uint64_t retry = open(100);
+    const uint64_t old = open();
+    fail(old);
+    const uint64_t retry = open();
     CHECK(board.poweredAt >= bt.btEnLowSince + options.btEnLowMs * 1000);
     CHECK(bt_tty_session_read_status(&tty, old, true) == EIO);
     CHECK(portSend(bt.port, command.data(), command.size(), 2) == kBtOk);
     CHECK(portPoll(bt.port) == event.size() && std::equal(event.begin(), event.end(), staging.begin()));
-    fail(retry, 30099, EIO);
-    const uint64_t manual = open(31000);
-    fail(manual, 61000, ESTALE);
+    fail(retry);
+    fail(open());
     CHECK(board.bt.puts == 3 && !board.bt.put_unbalanced);
   }
 }
@@ -1054,7 +1053,7 @@ void testFaultSleepRailHandoff()
       std::array<uint8_t, kNvmMaxBytes> nvm{};
       CHECK(piano_wcn_rails_get(&board.wifi, PIANO_WCN_WLAN) == PianoWcnOk);
       CHECK(bringUp(bt, hw, options, fwFor(board), nvm.data(), nvm.size()) == kBtOk);
-      CHECK(!bt_tty_session_attach(&tty, 0));
+      CHECK(!bt_tty_session_attach(&tty));
       if (wifiSleeping) {
         CHECK(piano_wcn_rails_put(&board.wifi, PIANO_WCN_WLAN | PIANO_WCN_RELEASE | PIANO_WCN_DEFER_WLAN_RELEASE) == PIANO_WCN_BT);
         CHECK(board.railState & PIANO_WCN_WLAN_PARKED);
@@ -1065,7 +1064,7 @@ void testFaultSleepRailHandoff()
       };
       if (sleepAt == SleepAt::beforeFault) sleep();
       if (sleepAt == SleepAt::whileParking) board.sleepOnBtPadRead = true;
-      if (bt_tty_session_fault(&tty, EIO, 1)) {
+      if (bt_tty_session_fault(&tty, EIO)) {
         safeOff(bt, hw, options);
         if (!cancelled(hw)) CHECK(bt_tty_session_fault_finished(&tty));
       }

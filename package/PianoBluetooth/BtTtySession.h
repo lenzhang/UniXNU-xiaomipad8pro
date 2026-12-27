@@ -27,9 +27,8 @@ typedef enum {
  * file, while attached says whether its HCI session still exists. */
 typedef struct {
     uint64_t generation;
-    uint64_t attached_at_ms;
     int boot;  /* -1 pending, 0 ready, else errno */
-    bool open, attached, closing, fault_relaunched;
+    bool open, attached, closing;
     bool user_off;  /* Keep the controller off across PM transitions until startup is requested. */
     /* Down for a plain system sleep: the open file is KEPT (attached and its
      * generation unchanged) and I/O blocks until the wake climb reports. The
@@ -68,13 +67,12 @@ static inline bool bt_tty_session_read_ready(const BtTtySession *s, bool has_dat
     return bt_tty_session_read_status(s, s->generation, has_data) != EAGAIN;
 }
 
-static inline int bt_tty_session_attach(BtTtySession *s, uint64_t now_ms)
+static inline int bt_tty_session_attach(BtTtySession *s)
 {
     if (s->boot) return s->boot < 0 ? EAGAIN : s->boot;
     s->tx.have = s->rx.have = 0;
     s->tx.left = s->rx.left = 0;
     s->attached = true;
-    s->attached_at_ms = now_ms;
     return 0;
 }
 
@@ -168,21 +166,19 @@ static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower pow
     return true;
 }
 
-static inline bool bt_tty_session_fault(BtTtySession *s, int error, uint64_t now_ms)
+static inline bool bt_tty_session_fault(BtTtySession *s, int error)
 {
-    /* A controller that fails again during daemon startup gets one automatic
-     * restart. Rearm after a replacement file has stayed attached for 30 s. */
-    const bool relaunch = s->attached &&
-        (!s->fault_relaunched || now_ms - s->attached_at_ms >= 30000);
+    /* The reader parks until the teardown is done, at every fault: the daemon
+     * then reopens, and launchd paces one that restarts. */
+    const bool attached = s->attached;
     if (!bt_tty_session_off(s, error, kBtTtyRunning)) return false;
-    if (relaunch) s->wake = kBtTtyWakePending;
+    if (attached) s->wake = kBtTtyWakePending;
     return true;
 }
 
 static inline bool bt_tty_session_fault_finished(BtTtySession *s)
 {
     if (s->power != kBtTtyRunning || s->boot <= 0 || s->wake != kBtTtyWakePending) return false;
-    s->fault_relaunched = true;
     s->wake = kBtTtyWakeFinished;
     return true;
 }

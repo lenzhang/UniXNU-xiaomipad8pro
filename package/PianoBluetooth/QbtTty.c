@@ -108,7 +108,17 @@ static void bt_tty_termios_default(void)
 /* Called with the lock held. */
 static void bt_tty_wake_readers(void)
 {
+    wakeup(&bt_tty.rx_len);
     if(bt_tty.rsel_used){bt_tty.rsel_used=false;selwakeup(&bt_tty.rsel);}
+}
+/* Input the client throws away. It still counts for the position in the H4 stream, whose next byte may be inside a packet. */
+static void bt_tty_flush_input(void)
+{
+    while(bt_tty.rx_len) {
+        uint8_t byte;
+        bt_tty_fifo_get(bt_tty.rx,&bt_tty.rx_head,&bt_tty.rx_len,&byte,1);
+        bt_h4_track(&bt_tty.session.rx,&byte,1);
+    }
 }
 static void bt_tty_wake_writers(void)
 {
@@ -250,7 +260,7 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
         error=bt_tty_power_on();
         lck_mtx_lock(&bt_tty_lock);
     }
-    if(!error)error=bt_tty_session_attach(&bt_tty.session,qbt_bt_uptime_ms());
+    if(!error)error=bt_tty_session_attach(&bt_tty.session);
     if(error)bt_tty_session_close(&bt_tty.session);
     lck_mtx_unlock(&bt_tty_lock);
     bt_tty_count(2);
@@ -285,16 +295,19 @@ static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unus
     bt_kick();
     return error;
 }
-static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag __unused)
+static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 {
     if(!uio_resid(uio)) return 0;
     uint8_t chunk[512];
     lck_mtx_lock(&bt_tty_lock);
     const uint64_t generation=bt_tty.session.generation;
-    /* Darwin drains vnode reads before d_close and has no vnode drain callback.
-     * Wait in select so close can interrupt the wait even if a flush emptied
-     * the FIFO after select reported readiness. */
-    int error=bt_tty_session_read_status(&bt_tty.session,generation,bt_tty.rx_len!=0);
+    /* A sleep or a flush can empty the FIFO after select reported data. The stock receive loop ends on anything but data, so a
+     * read of a file without O_NONBLOCK waits, as on any other serial device. */
+    int error;
+    while((error=bt_tty_session_read_status(&bt_tty.session,generation,bt_tty.rx_len!=0))==EAGAIN && !(ioflag&IO_NDELAY)) {
+        error=msleep(&bt_tty.rx_len,&bt_tty_lock,PZERO|PCATCH,"btread",NULL);
+        if(error)break;
+    }
     if(error){lck_mtx_unlock(&bt_tty_lock);return error;}
     bool taken=false;
     while(bt_tty.rx_len && uio_resid(uio)>0 && !bt_tty_session_status(&bt_tty.session,generation)) {
@@ -424,7 +437,9 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
         memcpy(data,&bt_tty.termios,sizeof(bt_tty.termios));break;
     case BT_TIOCSETA: case BT_TIOCSETAW: case BT_TIOCSETAF:
         /* Recorded for the next TIOCGETA. The line is fixed at 8N1 with RTS/CTS at the speed of the bring-up. */
-        memcpy(&bt_tty.termios,data,sizeof(bt_tty.termios));break;
+        memcpy(&bt_tty.termios,data,sizeof(bt_tty.termios));
+        if((uint32_t)cmd==BT_TIOCSETAF)bt_tty_flush_input();
+        break;
     case BT_IOSSIOSPEED: {
         uint64_t speed;memcpy(&speed,data,sizeof(speed));
         bt_tty.termios.ispeed=bt_tty.termios.ospeed=speed;
@@ -434,7 +449,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     }
     case BT_TIOCFLUSH: {
         int what;memcpy(&what,data,sizeof(what));
-        if(!what || (what&FREAD)) bt_tty.rx_head=bt_tty.rx_len=0;
+        if(!what || (what&FREAD)) bt_tty_flush_input();
         break;
     }
     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}
@@ -445,7 +460,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
         const uint64_t generation=bt_tty.session.generation;
         while((bt_tty.tx_len || bt_tty.tx_busy) && !error && !(error=bt_tty_session_status(&bt_tty.session,generation)))
             error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btdrain",&timeout);
-        if(error==EWOULDBLOCK) error=ETIMEDOUT;
+        if(error==EWOULDBLOCK) error=0;   /* the rest goes out later; the stock transport gives up on an error here */
         break;
     }
     case BT_TIOCEXCL: case BT_TIOCNXCL: case BT_TIOCMSET: case BT_TIOCMBIS: case BT_TIOCMBIC: case BT_TIOCSDTR: case BT_TIOCCDTR:
@@ -813,7 +828,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     const bool held_result=enabled && bt_tty.session.held;
     bool accepted;
     if(enabled) accepted=bt_tty_session_result(&bt_tty.session,boot);
-    else if(power==kBtTtyRunning) accepted=bt_tty_session_fault(&bt_tty.session,boot,qbt_bt_uptime_ms());
+    else if(power==kBtTtyRunning) accepted=bt_tty_session_fault(&bt_tty.session,boot);
     else accepted=bt_tty_session_off(&bt_tty.session,boot,power);
     if(!accepted) {
         lck_mtx_unlock(&bt_tty_lock);
