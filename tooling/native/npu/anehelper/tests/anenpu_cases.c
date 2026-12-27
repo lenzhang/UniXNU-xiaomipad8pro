@@ -278,9 +278,10 @@ int main(int argc, char **argv)
         memset(&m, 0, sizeof m);
         g_kind[k].make(&m);
         ANPlan *p = np_build(d, am_done(&m), &no_memory, err, sizeof err);
-        // What is wrong must show: the tolerance here is far below the helper's.
-        if (p) result = np_check(p, &m.g, i & 1 ? kNPInTurn : kNPPatches, 0.004, 0.004, &worst, err, sizeof err);
-        const int is_wrong = p && (worst > 0.004 || strstr(err, "not a number"));
+        // What is wrong must show: the tolerance here is a third of the helper's. (Not less: inputs with holes and a rectifier
+        // can leave one small element of an output, and what a sum in float16 rounds away is then 0.9 % of its size.)
+        if (p) result = np_check(p, &m.g, i & 1 ? kNPInTurn : kNPPatches, 0.01, 0.01, &worst, err, sizeof err);
+        const int is_wrong = p && (worst > 0.01 || strstr(err, "not a number"));
         if (result) {
             printf("%s %d %s: %s |", argv[1], i, is_wrong ? "WRONG" : "refused", err);
             for (int j = 0; j < m.g.n_in + m.g.n_const + m.g.n_units; j++) {

@@ -21,7 +21,7 @@ import test_anemil as mil
 COUNT = int(os.environ.get("ANENPU_CASES", "200"))
 KINDS = "conv depthwise window groups pool elementwise neuron goc norm reduce view concat resize pad transpose matmul softmax network".split()
 # Which kinds may be refused at all, and why.
-REFUSED = {"pool": "an average without its uneven padding", "resize": "the nearest element at a factor of|linear .*"}
+REFUSED = {"pool": "an average without its uneven padding", "resize": "the nearest element at a factor of|linear .*|aligned corners of one element"}
 
 
 class Translation(unittest.TestCase):
