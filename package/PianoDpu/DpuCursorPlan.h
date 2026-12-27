@@ -4,6 +4,12 @@
 
 namespace pianodpu::overlay {
 
+// Adapted from yzddmr6/onepluspad-2pro-macos drivers/soc/display/Sm8750Dpu/DpuCursor.h
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 yzddMr6 and contributors. See NativeGopDisplay/full-cursor-1227.
+// WindowServer stores straight BGRA. Select FG_PIXEL on both inputs, invert
+// the background factor and enable v12 COLOR_OUT3 on both mixers.
+constexpr uint32_t kCursorCoverage = 0x40000602u;
 constexpr uint32_t kCursorFormat = 0x000237ff, kCursorUnpack = 0x03020001, kCursorOpMode = 1u << 31;
 constexpr uint64_t kCursorSspp = kMdp + kPipes[kCursorPipe].base;
 constexpr uint32_t kCursorPixelExt[] = {0x100, 0x110, 0x120}; // C0, C1/C2, C3
@@ -34,7 +40,7 @@ inline void addCursorStage(Plan &base)
   base.fetchActive |= kCursorFetch;
   base.pipeActive |= kCursorFetch;
   for (auto &lm : base.lm)
-    lm.fg[kCursorStage] = {kCursorSource, kCursorBlend, kFullForegroundAlpha};
+    lm.fg[kCursorStage] = {kCursorSource, kCursorCoverage, kFullForegroundAlpha};
 }
 
 // Writes what changed from shown to next and reads those words back: true when the pipe holds them. The others were read back when
@@ -49,6 +55,20 @@ bool cursorPipe(Io &io, const CursorTarget &shown, const CursorTarget &next)
     return io.rd(pipe + reg) == value;
   };
   const bool start = !shown.visible();
+  if (start) {
+    // Linux SM8750 linear QoS, CDP_PRELOAD_AHEAD_64 | CDP_ENABLE. As in
+    // DpuCursor::capable, inherit the live VIG0 fetch and QoS controls.
+    const uint64_t vig = kMdp + kPipes[0].base;
+    io.wr(pipe + kConstColor, 0);
+    io.wr(pipe + kFetchConfig, io.rd(vig + kFetchConfig));
+    io.wr(pipe + 0x60, 0x0003ffffu);  // DANGER_LUT
+    io.wr(pipe + 0x64, 0x0000fe00u);  // SAFE_LUT
+    io.wr(pipe + 0x74, 0x22335777u);  // CREQ_LUT_0
+    io.wr(pipe + 0x78, 0x00112222u);  // CREQ_LUT_1
+    io.wr(pipe + 0x134, 0x09);        // CDP_CNTL
+    io.wr(pipe + kQosCtrl, io.rd(vig + kQosCtrl));
+    io.wr(pipe + kUbwcError, 1u << 31);
+  }
   bool ok = set(kSrc0Addr, next.addr, start || shown.addr != next.addr);
   ok &= set(kSrc1Addr, 0, start);
   ok &= set(kSrc2Addr, 0, start);
@@ -65,9 +85,9 @@ bool cursorPipe(Io &io, const CursorTarget &shown, const CursorTarget &next)
     ok &= set(ext + 8, next.rect.srcSize(), start || shown.rect.srcSize() != next.rect.srcSize());
   }
   ok &= set(kMultirect, 0, start);
-  ok &= set(kSrcFormat, kCursorFormat, start);
-  ok &= set(kUnpack, kCursorUnpack, start);
-  ok &= set(kOpMode, kCursorOpMode, start);
+  ok &= set(pianodpu::kSrcFormat, kCursorFormat, start);
+  ok &= set(pianodpu::kUnpack, kCursorUnpack, start);
+  ok &= set(pianodpu::kOpMode, kCursorOpMode, start);
   return ok;
 }
 
@@ -90,7 +110,7 @@ void cursorStage(Io &io, uint64_t ctl, bool show)
   for (uint64_t stage : stages) {
     if (show) {
       io.wr(stage + kLmConstAlpha, kFullForegroundAlpha);
-      io.wr(stage + kLmBlendOp, kCursorBlend);
+      io.wr(stage + kLmBlendOp, kCursorCoverage);
     } else {
       const uint32_t source = io.rd(stage + kLmFgSrcSel);
       io.wr(stage + kLmFgSrcSel, withoutCursor(source));
@@ -112,7 +132,7 @@ bool cursorStageReads(Io &io, uint64_t ctl, bool show)
     const uint32_t source = io.rd(stage + kLmFgSrcSel);
     if (!show) {
       if (source != withoutCursor(source) || source == UINT32_MAX) return false;
-    } else if (source != kCursorSource || io.rd(stage + kLmBlendOp) != kCursorBlend ||
+    } else if (source != kCursorSource || io.rd(stage + kLmBlendOp) != kCursorCoverage ||
                io.rd(stage + kLmConstAlpha) != kFullForegroundAlpha) {
       return false;
     }
