@@ -812,7 +812,8 @@ void checkBootDefaults()
   assert(setup.find("dirty=writeBack&&queueRequest!=1?") != std::string::npos);
   assert(setup.find("if(arm&&splitRequest>=2&&splitRequest<=DirectSplit::kMaxLanes){") != std::string::npos);
   assert(ram.find("batchWrite=writeBack&&batch.armed()&&write&&!cachedWrite;") != std::string::npos);
-  assert(ram.find("constboolsplit=splitLanes>1&&slot>=0&&!request.exclusive&&(!write||cachedWrite||batchWrite)&&!asyncEnabled&&") != std::string::npos);
+  assert(ram.find("constboolmaySplit=splitLanes>1&&slot>=0&&!request.exclusive&&!asyncEnabled&&DirectSplit::worthwhile(offset,bytes,runPages,splitLanes);") != std::string::npos);
+  assert(ram.find("constboolsplit=maySplit&&(!write||cachedWrite||batchWrite)&&(splitIndex=splitPreset>=0?splitPreset:splitTake())>=0;") != std::string::npos);
   const auto ufs = source(dir / "../../NativeUfs/NativeUfs.cpp");
   assert(ufs.find(R"(value=0;if(!PE_parse_boot_argn("data-persist",&value,sizeof(value))||value>2)value=0;)") != std::string::npos);
 }

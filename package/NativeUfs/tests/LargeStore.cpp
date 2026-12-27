@@ -652,8 +652,27 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
   }
   if (smallAdmission) buffers[0].pages = kDirectStagePages;
   if (smallExtra) buffers[1].pages = kDirectStagePages;
-  const uint32_t extraPages = DirectSplit::lanePages (buffers + 1, laneCount - 1, kDirectLargeStagePages);
-  const uint32_t pages = DirectSplit::runPagesFor (DirectSplit::lanePages (buffers, 1, extraPages),
+  // Fixed per-lane buffers, the shape before the shared stage pool: the run size is the smallest lane's capacity.
+  auto lanePages = [](const Stage *stages, unsigned count, uint32_t pages) {
+    for (unsigned k = 0; k < count; ++k)
+      if (stages[k].pages < pages) pages = stages[k].pages;
+    return pages;
+  };
+  struct TestStages {
+    uint8_t *lanes[DirectSplit::kMaxLanes];
+    const Stage *buffers;
+    uint8_t *take (unsigned lane, uint32_t *pages, bool) {
+      if (!lanes[lane]) return nullptr;
+      if (*pages > buffers[lane].pages) *pages = buffers[lane].pages;
+      return lanes[lane];
+    }
+    uint8_t *data (unsigned lane) const { return lanes[lane]; }
+    void give (unsigned, bool) {}
+  } stages;
+  for (unsigned k = 0; k < DirectSplit::kMaxLanes; ++k) stages.lanes[k] = k < laneCount ? lanes[k] : nullptr;
+  stages.buffers = buffers;
+  const uint32_t extraPages = lanePages (buffers + 1, laneCount - 1, kDirectLargeStagePages);
+  const uint32_t pages = DirectSplit::runPagesFor (lanePages (buffers, 1, extraPages),
                                                     uint64_t (requestPages) * kBlock, laneCount);
   const unsigned commands = requestPages / pages;
   assert (pages * commands == requestPages);
@@ -665,7 +684,7 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
   const uint64_t start = (kBitmapPages - requestPages / 2) * uint64_t (kBlock);   // across the bitmap block boundary
   const unsigned writesBefore = medium.writes;
   gSlotsPeak = gSlotsBusy;
-  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, true, start, source.data.size (), source, &error, touched) ==
+  assert (DirectSplit::run (seed, overlay, store, stages, laneCount, pages, true, start, source.data.size (), source, &error, touched) ==
           source.data.size () && !error && !store.live);
   assert (store.started == commands);
   assert (medium.writes == writesBefore + commands);
@@ -677,7 +696,7 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
   Buffer back (source.data.size ());
   CachedOverwrite<SplitStore> view{overlay, store};
   store.started = 0;
-  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, false, start, back.data.size (), back, &error, view) ==
+  assert (DirectSplit::run (seed, overlay, store, stages, laneCount, pages, false, start, back.data.size (), back, &error, view) ==
           back.data.size () && !error && store.started == commands && back.data == source.data);
   // The fence: one cache sync, then the two bitmap blocks with FUA.
   const unsigned writes = medium.writes;
@@ -687,7 +706,7 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
           !memcmp (medium.stable.at (kFirst + 2).data (), bits.data () + kBlock, kBlock));
   // An overwrite of the same range: cached, split, no bitmap traffic.
   source.fill (0x77);
-  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, true, start, source.data.size (), source, &error, view) ==
+  assert (DirectSplit::run (seed, overlay, store, stages, laneCount, pages, true, start, source.data.size (), source, &error, view) ==
           source.data.size () && !error && medium.writes == writes + 2 + commands && !store.state.unpublishedBits ());
   medium.checkGuards ();
 }

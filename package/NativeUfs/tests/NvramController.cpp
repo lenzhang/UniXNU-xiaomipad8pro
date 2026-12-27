@@ -2,6 +2,7 @@
 // Exercise the production controller, queue, lease and UFS command path.
 // IOKit property storage and the delayed call are synchronous test doubles.
 #include "UfsModel.h"
+#include "../../../firmware/bootmenu/guard/boot_guard.h"   // BOOT_GUARD_SLOTS, as NativeUfs.cpp's PianoStore.h brings it in
 #include "../../include/PianoNvramDisk.h"
 
 constexpr unsigned kLogReserveBlocks = 32 * 256, kExportBlocks = 256 * 256, kSecondScale = 1000000;

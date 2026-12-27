@@ -22,7 +22,7 @@ serial_hash=3ef1a172ffcdd70afaa4999ebf9b4bdedd5492505dff900f08169be9707c88b1
 for mode in plain san; do
   extra=(-O2)
   [ "$mode" = san ] && extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
-  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split stagepool pipeline depth dataio daily log-quiet serial-parity; do
+  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split stagepool pipeline depth dataio daily log-quiet serial-parity async-snapshot; do
     if ! clang++ -std=c++17 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I "$T/.." \
          -Wframe-larger-than=2048 -pthread "${extra[@]}" -o "$B/$t" "$T/$t.cpp"; then
       echo "FAIL $t ($mode): does not build"
