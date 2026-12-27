@@ -1,0 +1,627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:20:32 +0800
+Subject: [PATCH] k27: allow Piano idle at launchd and keep levels through pending wakes
+
+Origin: yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+UPSTREAM: 8727b9f83790c17efee6e24e270600c3bd9c0354 and afa79040fdaec9a2fbef19bb718f8410ef0c78a8
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: APSL-2.0
+
+Apply after 0186. Keep Piano's shared sleep mode, wake guard and phase
+records. Both clusters can report P. Use the MPIDR to pick DT timings.
+Only INVALID_PARAMETERS retires a state for this CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1293,6 +1293,11 @@ bsdinit_task(void)
+
+ 	vm_init_before_launchd();
+
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	extern void piano_cpuidle_start(void);
++	piano_cpuidle_start();
++#endif
++
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+ 	result = bsd_do_post();
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2284,11 +2284,6 @@
+ 	vm_page_lockspin_queues();
+ 	vm_page_wire_count_on_boot = vm_page_wire_count;
+ 	vm_page_unlock_queues();
+-
+-#if defined(__arm64__) && defined(XNU_VM_GUEST)
+-	extern void piano_idle_launchd(void);
+-	piano_idle_launchd();
+-#endif
+
+ 	int64_t enabled = 1;
+ 	PE_parse_boot_argn("piano-mem-row", &enabled, sizeof(enabled));
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -23,10 +23,10 @@
+  * The domain states go to PSCI as Linux sends them (cpuidle-psci-domain, read as the specification): a cluster's state only
+  * from the last CPU of the cluster to idle, the system's only from the last CPU of all, the domain's param in place of the
+  * CPU's (not ORed), in OS-initiated mode, which Linux switches to at boot when PSCI_FEATURES(CPU_SUSPEND) has bit 0 (Gunyah's
+- * HLOS gets 3). Here: OSI is set at boot (PSCI_SET_SUSPEND_MODE from the boot CPU before any CPU_SUSPEND) for N >= 2 unless
++ * HLOS gets 3). Here: OSI is requested just before launchd for retention and domain states unless
+  * piano-cpuidle-pc=1; this CPU's next timer deadline and its cluster's (or every CPU's) must leave the state's min-residency;
+  * a DENIED (another CPU woke) falls back to the CPU state at once. Level 3 needs the LLCC island slice reserved
+- * (piano_llcc_island_ok). A state PSCI rejects as invalid 16 times in a row is disabled for that CPU.
++ * (piano_llcc_island_ok). Only INVALID_PARAMETERS disables a level for this CPU.
+  *
+  * Choice: the deepest enabled level up to piano-cpuidle=N whose min-residency fits before the CPU's next timer deadline
+  * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency fits every latency hold
+@@ -64,11 +64,9 @@
+ #include <arm64/piano_sleep_next_policy.h>   /* k27 0082 */
+ #include <arm64/piano_rpmh_sleep_policy.h>   /* k27 0086 */
+ #include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
+-#include <arm64/piano_cpuidle_gate_policy.h>  /* k27 0140 */
+ #include <arm64/piano_idle_phase.h>            /* k27 0185 */
+ #include <arm64/piano_guard_dump.h>            /* k27 0141 */
+ #include <arm64/piano_cpuidle_wake_policy.h>   /* k27 0150 */
+-#include <arm64/piano_cpuidle_prime_policy.h>  /* k27 0182 */
+ #include <kern/piano_prime_idle.h>             /* k27 0182: piano_is_prime_affinity */
+
+ #if defined(XNU_VM_GUEST)
+@@ -83,7 +81,6 @@
+ #define PSCI_SYSTEM_SUSPEND64   0xC400000EULL
+ #define PSCI_SET_SUSPEND_MODE   0x8400000FULL
+ #define PSCI_STAT_COUNT64       0xC4000011ULL
+-#define PSCI_E_INVALID          (-2)
+ #define PSCI_E_DENIED           (-3)
+
+ /* A PSCI or vendor-hypervisor call through the conduit; SMCCC lets the callee clobber x0-x17. */
+@@ -125,8 +122,6 @@
+ 	uint64_t ticks[PIANO_IDLE_LEVELS];      /* time in the state, counter ticks */
+ 	uint64_t rejected[PIANO_IDLE_LEVELS];
+ 	uint64_t denied[PIANO_IDLE_LEVELS];
+-	uint32_t consecutive[PIANO_IDLE_LEVELS];
+-	uint32_t quick[PIANO_IDLE_LEVELS];      /* returns in a row too quick to have suspended */
+ 	uint8_t  disabled[PIANO_IDLE_LEVELS];
+ 	int64_t  last_error;
+ 	uint64_t reset_resumes;
+@@ -138,7 +133,6 @@
+ 	uint64_t pd_t0;
+ 	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
+ 	bool     ready;
+-	bool     prime;                         /* k27 0182: cpu6-7, by affinity (both clusters have type P) */
+ } __attribute__((aligned(128)));
+
+ static struct piano_idle_cpu piano_idle[MAX_CPUS];
+@@ -168,20 +162,17 @@
+
+ bool piano_cpuidle_on;                     /* the idle loop calls piano_cpuidle_enter() */
+ static int piano_cpuidle_max;              /* the deepest level allowed on any CPU */
+-static int piano_cpuidle_arg;              /* k27 0182: piano-cpuidle=N, the deepest level of the CPUs that are not prime */
+ static _Atomic int piano_cpuidle_cur;      /* the level in force (machdep.piano_cpuidle_level) */
+ static bool piano_cpuidle_pd;              /* piano-cpuidle-pd=1 */
+ static uint32_t piano_cpuidle_period = 60; /* piano-cpuidle-period=S */
+ static uint64_t piano_resume_pa;           /* the entry point for a power-down: the reset vector */
+ static uint64_t piano_quick_ticks = 192;   /* 10 us of the 19.2 MHz counter (set from CNTFRQ at boot) */
+ static thread_call_t piano_cpuidle_call;
+-static thread_call_t piano_idle_gate_call;   /* k27 0140: the one-shot that ends the WFI-only bring-up */
+-static struct piano_idle_gate piano_idle_gate;
+ static bool piano_osi_wanted;
+ static _Atomic bool piano_idle_ready;
+ static SIMPLE_LOCK_DECLARE(piano_idle_level_lock, 0);
+ static int piano_idle_wanted;
+-void piano_idle_launchd(void);
++void piano_cpuidle_start(void);
+ static _Atomic bool piano_cpuidle_by_sysctl;   /* k27 0140: machdep.piano_cpuidle_level was written before the gate decided */
+
+ /* The domains: the CPUs in a PSCI state (or about to enter one), their next deadlines, and the CPUs of each cluster. */
+@@ -430,7 +421,7 @@
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	pc->table = cdp->cpu_cluster_type == CLUSTER_TYPE_P ? piano_pm_states_p : piano_pm_states_e;
++	pc->table = piano_is_prime_affinity(cdp->cpu_phys_id) ? piano_pm_states_p : piano_pm_states_e;
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+@@ -441,7 +432,6 @@
+ 			pc->cluster_mask |= 1u << t->cpus[i].cpu_id;
+ 		}
+ 	}
+-	pc->prime = piano_is_prime_affinity(cdp->cpu_phys_id);
+ 	pc->seen_at = piano_counter();
+ 	pc->ready = true;
+ }
+@@ -517,7 +507,6 @@
+ 		}
+ 		struct piano_idle_stamp *stamp = piano_hb_idle_state(cdp, level, param,
+ 		    (param & PIANO_PM_POWER_DOWN) != 0, !allow_pd, armed);
+-		uint64_t called = piano_counter();
+ 		piano_idle_publish(stamp, PI_CALL, 0);
+ 		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 		piano_idle_publish(stamp, PI_RETURN, r);
+@@ -527,7 +516,6 @@
+ 			level = 1;
+ 			param = pc->table[1].param;
+ 			stamp = piano_hb_idle_state(cdp, level, param, false, !allow_pd, armed);
+-			called = piano_counter();
+ 			piano_idle_publish(stamp, PI_CALL, 0);
+ 			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 			piano_idle_publish(stamp, PI_RETURN, r);
+@@ -541,24 +529,13 @@
+ 		if (r != 0) {
+ 			pc->rejected[level]++;
+ 			pc->last_error = r;
+-			if (r == PSCI_E_INVALID && ++pc->consecutive[level] >= 16) {
++			if (piano_pm_level_off(r)) {
+ 				pc->disabled[level] = 1;
+ 			}
+ 			piano_idle_publish(stamp, PI_ERROR_WFI, r);
+ 			__builtin_arm_dsb(DSB_SY);
+ 			__builtin_arm_wfi();
+ 			level = 0;
+-		} else if (piano_counter() - called < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
+-			/* Back at once with nothing pending: a CPU_SUSPEND that did not suspend would turn the idle loop into a spin
+-			 * of SMCs, so 64 of these in a row turn the level off for this CPU (WFI blocks until an interrupt). */
+-			pc->consecutive[level] = 0;
+-			if (++pc->quick[level] >= 64) {
+-				pc->disabled[level] = 1;
+-				pc->last_error = 1;   /* "quick": shown in the summary as last error 1 */
+-			}
+-		} else {
+-			pc->consecutive[level] = 0;
+-			pc->quick[level] = 0;
+ 		}
+ 	} else {
+ 		piano_idle_publish(piano_hb_idle_state(cdp, 0, 0, false, !allow_pd, armed), PI_WFI, 0);
+@@ -591,17 +568,6 @@
+ 	os_atomic_thread_fence(acquire);
+ 	return (int)current_processor()->state != PROCESSOR_IDLE ||
+ 	       ((uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed) & ~(uint32_t)SIGPdisabled) != 0;
+-}
+-
+-static bool piano_idle_gate_every_cpu_up(uint32_t *down_mask);
+-
+-/* A CPU can drop out after bring-up. Only recheck candidates for ordinary
+- * suspend. System sleep parks its peers separately and shares the OSI barrier. */
+-static int
+-piano_idle_live_level(int selected)
+-{
+-	uint32_t down;
+-	return selected && os_atomic_load(&piano_idle_ready, acquire) && piano_idle_gate_every_cpu_up(&down) ? selected : 0;
+ }
+
+ void
+@@ -619,13 +585,12 @@
+ 	struct piano_iw_cpu *w = &piano_iw[cpu];
+ 	const uint32_t mode = os_atomic_load(&piano_iw_mode_cur, relaxed);
+ 	const uint64_t idle_from = mach_absolute_time();
+-	/* k27 0182: the prime cores idle in ret whatever the boot argument says, the others up to its level */
+-	const int cur = piano_idle_cpu_level(os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_arg, pc->prime);
++	const int cur = piano_cpuidle_level();
+ 	const int max = piano_iw_max_level(cur, mode, piano_iw_bursty(&w->history, os_atomic_load(&piano_iw_burst_cur, relaxed)));
+ 	if (max < cur) {
+ 		w->burst_wfi++;
+ 	}
+-	int level = piano_idle_pick(pc, cpu, piano_idle_live_level(max), idle_from, cdp->rtcPop, &param);
++	int level = piano_idle_pick(pc, cpu, max, idle_from, cdp->rtcPop, &param);
+ 	uint64_t ceiling = 0, ceiling_full = 0;   /* armed for this entry; the configured one it was cut from (k27 0182) */
+ 	if (level > 0) {
+ 		const int gate = (mode & PIANO_IDLEWAKE_GATE) != 0 ? piano_iw_gate_now(cdp) : PIANO_IW_CLEAR;
+@@ -792,7 +757,8 @@
+ 		printf("piano-cpuidle: %s\n", line);
+ 	}
+ 	piano_rpmh_line(line, sizeof(line));
+-	printf("piano-cpuidle: RPMh sleep %s\n", line);
++	printf("piano-cpuidle: level %d, %s; RPMh sleep %s\n", piano_cpuidle_level(),
++	    piano_osi ? "OS-initiated" : "platform-coordinated", line);
+ 	piano_llcc_live_log("piano-cpuidle");   /* k27 0064 */
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(piano_cpuidle_period, NSEC_PER_SEC, &deadline);
+@@ -804,8 +770,8 @@
+ {
+ 	const int cur = piano_cpuidle_level();
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d (prime cores %d, others %d), %s mode%s, latency limit %u us; psci version "
+-	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, piano_idle_cpu_level(cur, piano_cpuidle_arg, true),
+-	    piano_idle_cpu_level(cur, piano_cpuidle_arg, false), piano_osi ? "OS-initiated" : "platform-coordinated",
++	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, cur, cur,
++	    piano_osi ? "OS-initiated" : "platform-coordinated",
+ 	    piano_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&piano_latency_us, relaxed), piano_psci_version, piano_psci_suspend_features);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
+@@ -827,7 +793,7 @@
+ int
+ piano_cpuidle_level(void)
+ {
+-	return piano_idle_live_level(os_atomic_load(&piano_cpuidle_cur, relaxed));
++	return os_atomic_load(&piano_cpuidle_cur, acquire);
+ }
+
+ int
+@@ -844,7 +810,7 @@
+ 		os_atomic_store(&piano_cpuidle_cur, level, relaxed);
+ 	}
+ 	simple_unlock(&piano_idle_level_lock);
+-	printf("piano-cpuidle: level %d (machdep.piano_cpuidle_level)%s\n", level, ready ? "" : " pending bring-up");
++	printf("piano-cpuidle: level %d (machdep.piano_cpuidle_level)%s\n", level, ready ? "" : " pending launchd");
+ 	return 0;
+ }
+
+@@ -970,7 +936,7 @@
+ 	piano_quick_ticks = __builtin_arm_rsr64("CNTFRQ_EL0") / 100000;
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("piano-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+-	if (!piano_idle_osi_wanted(deepest, pc_mode == 1) || piano_osi_wanted) {
++	if (deepest < 1 || pc_mode == 1 || piano_osi_wanted) {
+ 		return;
+ 	}
+ 	if (!piano_pm_osi_supported(piano_psci_suspend_features) || piano_psci_set_mode < 0) {
+@@ -995,97 +961,21 @@
+ 	    "refused, platform-coordinated votes");
+ }
+
+-/* k27 0140: the clock of the gate, in ms from boot (the arming and the checks) */
+-static uint64_t
+-piano_idle_gate_now_ms(void)
+-{
+-	uint64_t ns;
+-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-	return ns / NSEC_PER_MSEC;
+-}
+-
+-/* Check every CPU, including the one executing the thread call. */
+-static bool
+-piano_idle_gate_every_cpu_up(uint32_t *down_mask)
+-{
+-	const ml_topology_info_t *t = ml_get_topology_info();
+-	uint32_t down = 0;
+-	for (unsigned i = 0; i < t->num_cpus; i++) {
+-		const int id = t->cpus[i].cpu_id;
+-		if (id < 0 || id >= MAX_CPUS || id >= 32) {
+-			down |= 1u << (i & 31);
+-			continue;
+-		}
+-		cpu_data_t *cdp = cpu_datap(id);
+-		processor_t proc = cdp != NULL ? cpu_to_processor(id) : PROCESSOR_NULL;
+-		const bool up = piano_idle_gate_cpu_up(proc != PROCESSOR_NULL, proc != PROCESSOR_NULL ? (int)proc->state : 0,
+-		    PROCESSOR_IDLE, cdp != NULL ? (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed) : 0, InitState | StartedState,
+-		    cdp != NULL ? (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed) : SIGPdisabled, SIGPdisabled);
+-		if (!up) {
+-			down |= 1u << id;
+-		}
+-	}
+-	*down_mask = down;
+-	return down == 0 && t->num_cpus != 0;
+-}
+-
+-/* A timeout is diagnostic only. Keep the consecutive count across the deadline,
+- * including when the first healthy reading is the one at the deadline. */
+-static void
+-piano_idle_gate_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+-{
+-	uint32_t down = 0;
+-	const uint64_t now = piano_idle_gate_now_ms();
+-	const bool all_up = piano_idle_gate_every_cpu_up(&down);
+-	const int answer = piano_idle_gate_check(&piano_idle_gate, now, all_up);
+-	if (answer == PIANO_GATE_DONE) {
+-		return;
+-	}
+-	if (answer == PIANO_GATE_WARN) {
+-		printf("piano-cpuidle: readiness timeout (down %#x), still WFI\n", down);
+-	}
+-	if (answer == PIANO_GATE_RAISE_UP) {
+-		/* Neither path can suspend while firmware owns the call. Recheck after it returns. */
+-		piano_idle_start_mode();
+-		if (!piano_idle_gate_every_cpu_up(&down)) {
+-			piano_idle_gate.decided = false;
+-			piano_idle_gate.up_checks = 0;
+-		}
+-	}
+-	if (!piano_idle_gate.decided) {
+-		uint64_t deadline;
+-		clock_interval_to_deadline(PIANO_IDLE_GATE_PERIOD_MS, NSEC_PER_MSEC, &deadline);
+-		thread_call_enter_delayed(piano_idle_gate_call, deadline);
+-		return;
+-	}
++/*
++ * bsdinit_task, after vm_init_before_launchd. The firmware can lose a wake
++ * during CPU_ON. Keep both idle and system sleep in WFI through the mode call.
++ * Sleep can request OSI even when ordinary idle is off.
++ */
++void
++piano_cpuidle_start(void)
++{
++	piano_idle_start_mode();
+ 	simple_lock(&piano_idle_level_lock, LCK_GRP_NULL);
+-	const bool by_sysctl = os_atomic_load(&piano_cpuidle_by_sysctl, relaxed);
+-	const int level = piano_idle_gate_level(piano_idle_wanted, piano_cpuidle_max, answer, by_sysctl);
+-	os_atomic_store(&piano_cpuidle_cur, level, relaxed);
++	const int level = os_atomic_load(&piano_cpuidle_by_sysctl, relaxed) ? piano_idle_wanted : piano_cpuidle_max;
+ 	os_atomic_store(&piano_idle_ready, true, release);
++	os_atomic_store(&piano_cpuidle_cur, level, release);
+ 	simple_unlock(&piano_idle_level_lock);
+-	printf("piano-cpuidle: level %d in force after SMP bring-up (%u checks, %llu ms after launchd gate)\n",
+-	    level, piano_idle_gate.up_checks, (unsigned long long)(now - piano_idle_gate.armed_ms));
+-}
+-
+-/* Called once at the VM checkpoint, after dropping the page queue lock.
+- * Sleep can request OSI even with ordinary idle set to WFI. */
+-void
+-piano_idle_launchd(void)
+-{
+-	if (piano_all_mask == 0 || piano_idle_gate_call != NULL) {
+-		return;
+-	}
+-	piano_idle_gate_arm(&piano_idle_gate, piano_idle_gate_now_ms());
+-	piano_idle_gate_call = thread_call_allocate_with_options(piano_idle_gate_tick, NULL, THREAD_CALL_PRIORITY_KERNEL,
+-	    THREAD_CALL_OPTIONS_ONCE);
+-	if (piano_idle_gate_call != NULL) {
+-		uint64_t gate_deadline;
+-		clock_interval_to_deadline(PIANO_IDLE_GATE_PERIOD_MS, NSEC_PER_MSEC, &gate_deadline);
+-		thread_call_enter_delayed(piano_idle_gate_call, gate_deadline);
+-	} else {
+-		printf("piano-cpuidle: no readiness call, still WFI\n");
+-	}
++	printf("piano-cpuidle: level %d allowed, %s\n", level, piano_osi ? "OS-initiated" : "platform-coordinated");
+ }
+
+ /* k27 0141: the gate for the boot guard's dump of a hung CPU. Read only, no lock. */
+@@ -1097,22 +987,6 @@
+ 	v->by_sysctl = os_atomic_load(&piano_cpuidle_by_sysctl, relaxed);
+ 	v->level = v->decided ? os_atomic_load(&piano_cpuidle_cur, relaxed) : 0;
+ 	v->max = piano_cpuidle_max;
+-	v->up_checks = piano_idle_gate.up_checks;
+-	v->checks = piano_idle_gate.checks;
+-	v->armed_ms = piano_idle_gate.armed_ms;
+-	v->now_ms = piano_idle_gate_now_ms();
+-}
+-
+-/* k27 0182: the prime cores of the topology (0 where there are none) */
+-static unsigned
+-piano_idle_primes(void)
+-{
+-	const ml_topology_info_t *t = ml_get_topology_info();
+-	unsigned n = 0;
+-	for (unsigned i = 0; i < t->num_cpus; i++) {
+-		n += piano_is_prime_affinity(t->cpus[i].phys_id);
+-	}
+-	return n;
+ }
+
+ static void
+@@ -1121,8 +995,7 @@
+ 	uint32_t level = 0, probe = 0, pd = 0;
+ 	PE_parse_boot_argn("piano-cpuidle", &level, sizeof(level));
+ 	PE_parse_boot_argn("piano-pm-probe", &probe, sizeof(probe));
+-	const unsigned primes = piano_idle_primes();
+-	if (piano_idle_prime_level((int)level, primes) == 0 && probe == 0) {
++	if (level == 0 && probe == 0) {
+ 		return;
+ 	}
+ 	if (ml_psci_conduit != PIANO_CONDUIT_SMC) {
+@@ -1134,7 +1007,7 @@
+ 		(void)piano_llcc_island_ok();
+ 	}
+ 	piano_llcc_live_init();   /* k27 0064 */
+-	if (piano_idle_prime_level((int)level, primes) == 0) {
++	if (level == 0) {
+ 		return;
+ 	}
+ 	if (piano_psci_suspend_features < 0) {
+@@ -1171,13 +1044,9 @@
+ 		    os_atomic_load(&piano_iw_ceiling_ms_cur, relaxed), (m & PIANO_IDLEWAKE_BURST) ? "on" : "off",
+ 		    os_atomic_load(&piano_iw_burst_cur, relaxed), PIANO_IDLEWAKE_HISTORY);
+ 	}
+-	piano_cpuidle_arg = (int)level;                              /* k27 0182: every CPU but the prime cores */
+-	level = (uint32_t)piano_idle_prime_level((int)level, primes);
+ 	piano_pm_domains_setup((int)level);
+ 	piano_cpuidle_max = (int)level;
+-	os_atomic_store(&piano_cpuidle_cur, piano_idle_gate_initial_level((int)level), relaxed);   /* k27 0140: WFI until the gate */
+-	printf("piano-cpuidle: WFI until launchd and CPU readiness (prime max %u, others %d)%s; summary every %u s\n",
+-	    level, piano_cpuidle_arg,
++	printf("piano-cpuidle: level %u from launchd on%s; summary every %u s\n", level,
+ 	    piano_cpuidle_pd ? "; ret requested as power-down (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
+ 	__builtin_arm_dmb(DMB_ISH);
+ 	piano_cpuidle_on = true;
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -35,8 +35,7 @@
+ #endif /* MACH_KERNEL_PRIVATE */
+
+ __BEGIN_DECLS
+-/* machdep.piano_cpuidle (string) and machdep.piano_cpuidle_level (int, read-write up to the boot argument's level;
+- * k27 0182: at least 1, ret on the prime cores, while the other CPUs stay at the argument's) */
++/* machdep.piano_cpuidle (string) and machdep.piano_cpuidle_level (int, read-write up to the boot argument's level) */
+ size_t piano_cpuidle_format(char *buf, size_t len);
+ int piano_cpuidle_level(void);
+ int piano_cpuidle_set_level(int level);
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -45,6 +45,19 @@
+ 	uint64_t cluster_until, all_until;   /* the earliest deadline of the cluster's CPUs, of all CPUs (when they are all idle) */
+ 	bool     ss3_ok;                /* the LLCC island is reserved (or overridden) */
+ };
++
++/*
++ * After CPU_SUSPEND returned R for a level: whether the level goes off for this CPU. Only INVALID_PARAMETERS (PSCI DEN0022 5.4.2):
++ * the firmware refuses the level's power_state, a constant of the DT, so every later call gets the same answer. DENIED (OS-initiated
++ * coordination) and a return at once (a pending wakeup: a retention state returns on any wakeup event) keep it, as in Linux, whose
++ * cpuidle core only counts a rejected entry.
++ */
++#define PIANO_PSCI_INVALID_PARAMETERS   (-2)
++static inline bool
++piano_pm_level_off(int64_t r)
++{
++	return r == PIANO_PSCI_INVALID_PARAMETERS;
++}
+
+ static inline bool
+ piano_pm_fits(uint64_t now, uint64_t until, uint64_t residency)
+diff --git a/osfmk/arm64/piano_guard_dump.h b/osfmk/arm64/piano_guard_dump.h
+--- a/osfmk/arm64/piano_guard_dump.h
++++ b/osfmk/arm64/piano_guard_dump.h
+@@ -61,8 +61,6 @@
+ 	bool     idle_on;                   /* piano-cpuidle is on */
+ 	bool     decided, by_sysctl;
+ 	int      level, max;                /* the level in force, the boot argument's */
+-	uint32_t up_checks, checks;
+-	uint64_t armed_ms, now_ms;
+ };
+
+ struct piano_hb_spmi_view {             /* piano_spmi_words, read only */
+@@ -173,10 +171,8 @@
+ 	if (!g->idle_on) {
+ 		return (size_t)snprintf(buf, len, "piano-boot-guard: dump: gate: piano-cpuidle off (WFI only, no gate)");
+ 	}
+-	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: gate: level %d of %d, in force %s (%s), %u checks, %u up in a row, "
+-	    "armed at %llu ms, now %llu ms%s", g->level, g->max, g->decided ? "y" : "n",
+-	    g->decided ? (g->level == 0 ? "decided, level stays 0" : "raised after SMP bring-up") : "the gate is still waiting: WFI only",
+-	    g->checks, g->up_checks, (unsigned long long)g->armed_ms, (unsigned long long)g->now_ms,
++	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: gate: level %d of %d, in force %s (%s)%s",
++	    g->level, g->max, g->decided ? "y" : "n", g->decided ? "launchd" : "before launchd: WFI only",
+ 	    g->by_sysctl ? ", level set by machdep.piano_cpuidle_level" : "");
+ }
+
+diff --git a/osfmk/arm64/piano_cpuidle_gate_policy.h b/osfmk/arm64/piano_cpuidle_gate_policy.h
+deleted file mode 100644
+--- a/osfmk/arm64/piano_cpuidle_gate_policy.h
++++ /dev/null
+@@ -1,88 +0,0 @@
+-/*
+- * piano (k27 0140): the gate that keeps piano-cpuidle's PSCI states out of the secondary CPUs' bring-up, as plain inline C so that
+- * it is host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_cpuidle_gate_policy.c). No kernel
+- * headers.
+- *
+- * piano_cpuidle_init runs at EARLY_BOOT, before the secondary CPUs are started with PSCI CPU_ON. A secondary that took a
+- * CPU_SUSPEND while its siblings were still in CPU_ON was, on the tablet, never resumed (REA-stuck-cpu: "CPU N took no interrupt
+- * across 2 ticks", always at the guard's first possible tick). Linux's cpuidle-psci registers after smp_init, so only WFI runs
+- * during bring-up there. So the level in force stays 0 (WFI) until a one-shot thread call, armed just before launchd,
+- * observes every CPU up on consecutive checks. The timeout warns once and never authorizes a suspend.
+- */
+-#ifndef PIANO_CPUIDLE_GATE_POLICY_H
+-#define PIANO_CPUIDLE_GATE_POLICY_H
+-
+-#include <stdbool.h>
+-#include <stdint.h>
+-
+-#define PIANO_IDLE_GATE_CHECKS       2u       /* consecutive checks with every CPU up */
+-#define PIANO_IDLE_GATE_PERIOD_MS    1000u    /* between two checks (the first one too, from the arming) */
+-#define PIANO_IDLE_GATE_LIMIT_MS     30000u   /* from the arming: warn if still waiting */
+-
+-/* piano_idle_gate_check's answers */
+-#define PIANO_GATE_WAIT      0   /* level stays 0, check again after PERIOD_MS */
+-#define PIANO_GATE_RAISE_UP  1   /* every CPU up on CHECKS checks in a row: raise to the boot argument's level */
+-#define PIANO_GATE_WARN 2 /* still WFI, check again */
+-#define PIANO_GATE_DONE      3   /* the gate has decided already: nothing to do (a second call changes nothing) */
+-
+-struct piano_idle_gate {
+-	uint64_t armed_ms;     /* the caller's clock at the arming */
+-	uint32_t up_checks;    /* consecutive checks that found every CPU up */
+-	uint32_t checks;       /* checks made */
+-	bool     decided, warned;
+-};
+-
+-static inline void
+-piano_idle_gate_arm(struct piano_idle_gate *g, uint64_t now_ms)
+-{
+-	g->armed_ms = now_ms;
+-	g->up_checks = 0;
+-	g->checks = 0;
+-	g->decided = g->warned = false;
+-}
+-
+-/* One CPU of the topology counts as up when its cpu_data exists, its processor has left START (state >= the idle state), InitState
+- * and StartedState are both set (flags & need == need) and SIGPdisabled is clear: it has taken its first IPI and can be poked. */
+-static inline bool
+-piano_idle_gate_cpu_up(bool present, int state, int state_idle, uint32_t flags, uint32_t need, uint32_t signal, uint32_t sigp_disabled)
+-{
+-	return present && state >= state_idle && (flags & need) == need && (signal & sigp_disabled) == 0;
+-}
+-
+-/* One check at the caller's clock now_ms, every_cpu_up the result of piano_idle_gate_cpu_up over the topology. */
+-static inline int
+-piano_idle_gate_check(struct piano_idle_gate *g, uint64_t now_ms, bool every_cpu_up)
+-{
+-	if (g->decided) {
+-		return PIANO_GATE_DONE;
+-	}
+-	g->checks++;
+-	g->up_checks = every_cpu_up ? g->up_checks + 1 : 0;
+-	if (g->up_checks >= PIANO_IDLE_GATE_CHECKS) {
+-		g->decided = true;
+-		return PIANO_GATE_RAISE_UP;
+-	}
+-	if (!g->warned && now_ms - g->armed_ms >= PIANO_IDLE_GATE_LIMIT_MS) {
+-		g->warned = true;
+-		return PIANO_GATE_WARN;
+-	}
+-	return PIANO_GATE_WAIT;
+-}
+-
+-/* The level in force from piano_cpuidle_init until the gate decides: WFI, whatever the boot argument asked for (the argument's level
+- * is piano_cpuidle_max, the ceiling machdep.piano_cpuidle_level and the gate's raise use). */
+-static inline int
+-piano_idle_gate_initial_level(int max)
+-{
+-	(void)max;
+-	return 0;
+-}
+-
+-/* A pending sysctl value wins at release, never before it. */
+-static inline int
+-piano_idle_gate_level(int wanted, int max, int answer, bool set_by_sysctl)
+-{
+-	return answer == PIANO_GATE_RAISE_UP && !set_by_sysctl ? max : wanted;
+-}
+-
+-#endif /* PIANO_CPUIDLE_GATE_POLICY_H */
+diff --git a/osfmk/arm64/piano_cpuidle_prime_policy.h b/osfmk/arm64/piano_cpuidle_prime_policy.h
+deleted file mode 100644
+--- a/osfmk/arm64/piano_cpuidle_prime_policy.h
++++ /dev/null
+@@ -1,38 +0,0 @@
+-/*
+- * piano (k27 0182): which idle level a CPU may use, as plain inline C so that it is host-tested (UniXNU-piano tooling/k27/piano-pm:
+- * this file byte for byte, and test_piano_cpuidle_prime_policy.c). No kernel headers.
+- *
+- * The installed line keeps CPU0-5 in WFI. Identify CPU6-7 by the existing
+- * Piano affinity rule. They may use retention once bring-up has completed.
+- */
+-#ifndef PIANO_CPUIDLE_PRIME_POLICY_H
+-#define PIANO_CPUIDLE_PRIME_POLICY_H
+-
+-#include <stdbool.h>
+-
+-/* The deepest level of the prime cores: the boot argument's (after its own refusals), at least ret. No prime cores (another
+- * topology): the argument's alone, so that 0 stays off. */
+-static inline int
+-piano_idle_prime_level(int argument, unsigned primes)
+-{
+-	return primes != 0 && argument < 1 ? 1 : argument;
+-}
+-
+-/* The level in force for one CPU: CUR is the one of the whole system (0 until the bring-up gate, then the deepest of any CPU, or
+- * what machdep.piano_cpuidle_level set), which a CPU that is not a prime core takes only up to the boot argument's level. */
+-static inline int
+-piano_idle_cpu_level(int cur, int argument, bool prime)
+-{
+-	return prime || cur < argument ? cur : argument;
+-}
+-
+-/* k27 0183: ask PSCI for OS-initiated mode. Any CPU_SUSPEND state is reason enough, not only the domain states of level 2: Linux and
+- * Android run ret in that mode on this Gunyah, and every wake ret lost here was lost in the other one. PC_ARGUMENT:
+- * piano-cpuidle-pc=1 keeps the platform-coordinated mode. */
+-static inline bool
+-piano_idle_osi_wanted(int deepest, bool pc_argument)
+-{
+-	return deepest >= 1 && !pc_argument;
+-}
+-
+-#endif /* PIANO_CPUIDLE_PRIME_POLICY_H */
