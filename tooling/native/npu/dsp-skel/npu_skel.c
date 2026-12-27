@@ -607,14 +607,14 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
                 for (; n + 2u <= n1; n += 2u) {
                     const __fp16 *br0 = B + (size_t)(n + 0u) * K;
                     const __fp16 *br1 = B + (size_t)(n + 1u) * K;
-                    HVX_Vector ae00 = Q6_V_vzero(), ao00 = Q6_V_vzero();
-                    HVX_Vector ae10 = Q6_V_vzero(), ao10 = Q6_V_vzero();
-                    HVX_Vector ae20 = Q6_V_vzero(), ao20 = Q6_V_vzero();
-                    HVX_Vector ae30 = Q6_V_vzero(), ao30 = Q6_V_vzero();
-                    HVX_Vector ae01 = Q6_V_vzero(), ao01 = Q6_V_vzero();
-                    HVX_Vector ae11 = Q6_V_vzero(), ao11 = Q6_V_vzero();
-                    HVX_Vector ae21 = Q6_V_vzero(), ao21 = Q6_V_vzero();
-                    HVX_Vector ae31 = Q6_V_vzero(), ao31 = Q6_V_vzero();
+                    HVX_Vector ae00 = npu_qf32_start(), ao00 = npu_qf32_start();
+                    HVX_Vector ae10 = npu_qf32_start(), ao10 = npu_qf32_start();
+                    HVX_Vector ae20 = npu_qf32_start(), ao20 = npu_qf32_start();
+                    HVX_Vector ae30 = npu_qf32_start(), ao30 = npu_qf32_start();
+                    HVX_Vector ae01 = npu_qf32_start(), ao01 = npu_qf32_start();
+                    HVX_Vector ae11 = npu_qf32_start(), ao11 = npu_qf32_start();
+                    HVX_Vector ae21 = npu_qf32_start(), ao21 = npu_qf32_start();
+                    HVX_Vector ae31 = npu_qf32_start(), ao31 = npu_qf32_start();
                     uint32_t k = 0u;
                     for (; k + 64u <= K; k += 64u) {
                         HVX_Vector vb0 = hvx_loadu(br0 + k);
@@ -669,10 +669,10 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
                 }
                 for (; n < n1; ++n) {
                     const __fp16 *br = B + (size_t)n * K;
-                    HVX_Vector ae0 = Q6_V_vzero(), ao0 = Q6_V_vzero();
-                    HVX_Vector ae1 = Q6_V_vzero(), ao1 = Q6_V_vzero();
-                    HVX_Vector ae2 = Q6_V_vzero(), ao2 = Q6_V_vzero();
-                    HVX_Vector ae3 = Q6_V_vzero(), ao3 = Q6_V_vzero();
+                    HVX_Vector ae0 = npu_qf32_start(), ao0 = npu_qf32_start();
+                    HVX_Vector ae1 = npu_qf32_start(), ao1 = npu_qf32_start();
+                    HVX_Vector ae2 = npu_qf32_start(), ao2 = npu_qf32_start();
+                    HVX_Vector ae3 = npu_qf32_start(), ao3 = npu_qf32_start();
                     uint32_t k = 0u;
                     for (; k + 64u <= K; k += 64u) {
                         HVX_Vector vb = hvx_loadu(br + k);
@@ -715,10 +715,10 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
                     const __fp16 *br1 = B + (size_t)(n + 1u) * K;
                     const __fp16 *br2 = B + (size_t)(n + 2u) * K;
                     const __fp16 *br3 = B + (size_t)(n + 3u) * K;
-                    HVX_Vector ae0 = Q6_V_vzero(), ao0 = Q6_V_vzero();
-                    HVX_Vector ae1 = Q6_V_vzero(), ao1 = Q6_V_vzero();
-                    HVX_Vector ae2 = Q6_V_vzero(), ao2 = Q6_V_vzero();
-                    HVX_Vector ae3 = Q6_V_vzero(), ao3 = Q6_V_vzero();
+                    HVX_Vector ae0 = npu_qf32_start(), ao0 = npu_qf32_start();
+                    HVX_Vector ae1 = npu_qf32_start(), ao1 = npu_qf32_start();
+                    HVX_Vector ae2 = npu_qf32_start(), ao2 = npu_qf32_start();
+                    HVX_Vector ae3 = npu_qf32_start(), ao3 = npu_qf32_start();
                     uint32_t k = 0u;
                     for (; k + 64u <= K; k += 64u) {
                         HVX_Vector va = hvx_loadu(ar + k);
@@ -759,8 +759,8 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
                 float acc = 0.0f;
 #if ENABLE_HVX_COMPUTE
                 if (hvx_ok && K >= 64u) {
-                    HVX_Vector acc_even = Q6_V_vzero();
-                    HVX_Vector acc_odd  = Q6_V_vzero();
+                    HVX_Vector acc_even = npu_qf32_start();
+                    HVX_Vector acc_odd  = npu_qf32_start();
                     for (; k + 64u <= K; k += 64u) {
                         HVX_Vector va = hvx_loadu(ar + k);
                         HVX_Vector vb = hvx_loadu(br + k);
@@ -798,10 +798,10 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
             __fp16 *cr3 = C + (size_t)(m + 3u) * N;
             uint32_t n = 0u;
             for (; n + 64u <= N; n += 64u) {
-                HVX_Vector ae0 = Q6_V_vzero(), ao0 = Q6_V_vzero();
-                HVX_Vector ae1 = Q6_V_vzero(), ao1 = Q6_V_vzero();
-                HVX_Vector ae2 = Q6_V_vzero(), ao2 = Q6_V_vzero();
-                HVX_Vector ae3 = Q6_V_vzero(), ao3 = Q6_V_vzero();
+                HVX_Vector ae0 = npu_qf32_start(), ao0 = npu_qf32_start();
+                HVX_Vector ae1 = npu_qf32_start(), ao1 = npu_qf32_start();
+                HVX_Vector ae2 = npu_qf32_start(), ao2 = npu_qf32_start();
+                HVX_Vector ae3 = npu_qf32_start(), ao3 = npu_qf32_start();
                 const __fp16 *bp = B + n;
                 uint32_t k = 0u;
                 for (; k + 2u <= K; k += 2u, bp += 2u * N) {
@@ -878,8 +878,8 @@ static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uin
 #if ENABLE_HVX_COMPUTE
         if (hvx_ok) {
             for (; n + 64u <= N; n += 64u) {
-                HVX_Vector acc_e = Q6_V_vzero();
-                HVX_Vector acc_o = Q6_V_vzero();
+                HVX_Vector acc_e = npu_qf32_start();
+                HVX_Vector acc_o = npu_qf32_start();
                 const __fp16 *bp = B + n;
                 for (uint32_t k = 0u; k < K; ++k, bp += N) {
                     HVX_Vector va = hvx_splat_f16_ptr(&ar[k]);
@@ -1153,8 +1153,8 @@ static __attribute__((noinline, minsize)) void conv2d_f16_worker(uint32_t tid, u
                 const HVX_Vector vbias = p->bias ? hvx_splat_f16_ptr(&b_h) : Q6_V_vzero();
                 const HVX_Vector v1    = hvx_splat_u16(0x3C00u); /* FP16 1.0 */
                 for (; ow + 64u <= hvx_lim; ow += 64u) {
-                    HVX_Vector acc_e = Q6_V_vzero();
-                    HVX_Vector acc_o = Q6_V_vzero();
+                    HVX_Vector acc_e = npu_qf32_start();
+                    HVX_Vector acc_o = npu_qf32_start();
                     if (p->bias) {
                         HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                         acc_e = Q6_V_lo_W(bp);
@@ -1254,8 +1254,8 @@ static void dwconv3_worker(uint32_t tid, uint32_t nt, void *vctx) {
                 const HVX_Vector vbias = p->bias ? hvx_splat_f16_ptr(&b_h) : Q6_V_vzero();
                 const HVX_Vector v1    = hvx_splat_u16(0x3C00u);
                 for (; ow + 64u <= hvx_lim; ow += 64u) {
-                    HVX_Vector acc_e = Q6_V_vzero();
-                    HVX_Vector acc_o = Q6_V_vzero();
+                    HVX_Vector acc_e = npu_qf32_start();
+                    HVX_Vector acc_o = npu_qf32_start();
                     if (p->bias) {
                         HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                         acc_e = Q6_V_lo_W(bp);

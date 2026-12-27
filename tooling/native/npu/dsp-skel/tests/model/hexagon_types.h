@@ -8,6 +8,15 @@
  * What it is not: the hardware's rounding. The DSP's own "qfloat" formats keep a few more bits than IEEE; here a qfloat
  * element is an IEEE float with its bits rotated by one. The rotation changes nothing in a computation, but an element
  * read in the wrong format is then plainly wrong here too, as it is on the DSP (all-zero bits are zero in both).
+ *
+ * One property of the hardware's 32-bit format is here on purpose. A vector register holds its exponent with more bits than
+ * the format has. All-zero bits are a zero with the lowest exponent there is; a zero added to it is normalised to an
+ * exponent below that, which only the register can hold: a conversion straight from the register gives 0, but once the
+ * compiler has copied or spilled the register the exponent has wrapped round and the element is about 2^106 (measured on
+ * the tablet's V79 DSP, 2026-12-27). Where the compiler copies is not to be seen in the source, so here such an element is
+ * always 2^106: a sum that starts from Q6_V_vzero() and adds nothing but zeros fails the tests. Sums start from
+ * npu_qf32_start() (npu_port.h). The sum of two IEEE zeros is such a zero too. Every other one has a higher exponent; its
+ * bits here are those of -0.
  */
 #ifndef NPU_MODEL_HEXAGON_TYPES_H
 #define NPU_MODEL_HEXAGON_TYPES_H
@@ -29,7 +38,8 @@ M_ MVec m_v(HVX_Vector v) { MVec m; m.v = v; return m; }
 M_ MVec m_q(HVX_VectorPred q) { MVec m; m.q = q; return m; }
 
 M_ float m_qf32(uint32_t bits) { const uint32_t u = bits >> 1 | bits << 31; float f; memcpy(&f, &u, 4); return f; }
-M_ uint32_t m_to_qf32(float f) { uint32_t u; memcpy(&u, &f, 4); return u << 1 | u >> 31; }
+M_ uint32_t m_to_qf32(float f) { uint32_t u; memcpy(&u, &f, 4); return f == 0 ? 1u : u << 1 | u >> 31; }
+M_ uint32_t m_add_qf32(uint32_t a, uint32_t b) { const float f = m_qf32(a) + m_qf32(b); return f == 0 && (!a || !b) ? m_to_qf32(0x1p106f) : m_to_qf32(f); }
 M_ float m_qf16(uint16_t bits) { const uint16_t u = (uint16_t)(bits >> 1 | bits << 15); __fp16 f; memcpy(&f, &u, 2); return f; }
 M_ uint16_t m_to_qf16(float f) { const __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 2); return (uint16_t)(u << 1 | u >> 15); }
 
@@ -118,16 +128,16 @@ M_SHIFT(Q6_Vub_vlsr_VubR, ub, 128, (uint8_t)(x.ub[i] >> (r & 7u)))
 M_ HVX_Vector Q6_Vuh_vcl0_Vuh(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(64) d.uh[i] = (uint16_t)(x.uh[i] ? __builtin_clz(x.uh[i]) - 16 : 16); return d.v; }
 
 /* ---- floating point ---- */
-M_BINARY(Q6_Vqf32_vadd_Vqf32Vqf32, uw, 32, m_to_qf32(m_qf32(x.uw[i]) + m_qf32(y.uw[i])))
-M_BINARY(Q6_Vqf32_vadd_VsfVsf, uw, 32, m_to_qf32(x.sf[i] + y.sf[i]))
-M_BINARY(Q6_Vqf32_vsub_VsfVsf, uw, 32, m_to_qf32(x.sf[i] - y.sf[i]))
+M_BINARY(Q6_Vqf32_vadd_Vqf32Vqf32, uw, 32, m_add_qf32(x.uw[i], y.uw[i]))
+M_BINARY(Q6_Vqf32_vadd_VsfVsf, uw, 32, x.sf[i] == 0 && y.sf[i] == 0 ? 0 : m_to_qf32(x.sf[i] + y.sf[i]))
+M_BINARY(Q6_Vqf32_vsub_VsfVsf, uw, 32, x.sf[i] == 0 && y.sf[i] == 0 ? 0 : m_to_qf32(x.sf[i] - y.sf[i]))
 M_BINARY(Q6_Vqf32_vmpy_VsfVsf, uw, 32, m_to_qf32(x.sf[i] * y.sf[i]))
 M_BINARY(Q6_Vqf16_vadd_VhfVhf, uh, 64, m_to_qf16((float)x.hf[i] + (float)y.hf[i]))
 M_BINARY(Q6_Vsf_vmax_VsfVsf, sf, 32, x.sf[i] > y.sf[i] ? x.sf[i] : y.sf[i])
 M_BINARY(Q6_Vsf_vmin_VsfVsf, sf, 32, x.sf[i] < y.sf[i] ? x.sf[i] : y.sf[i])
 M_BINARY(Q6_Vhf_vmax_VhfVhf, hf, 64, x.hf[i] > y.hf[i] ? x.hf[i] : y.hf[i])
 M_BINARY(Q6_Vhf_vmin_VhfVhf, hf, 64, x.hf[i] < y.hf[i] ? x.hf[i] : y.hf[i])
-M_ HVX_Vector Q6_Vsf_equals_Vqf32(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(32) d.sf[i] = m_qf32(x.uw[i]); return d.v; }
+M_ HVX_Vector Q6_Vsf_equals_Vqf32(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(32) d.sf[i] = m_qf32(x.uw[i]) + 0.f; return d.v; }
 M_ HVX_Vector Q6_Vhf_equals_Vqf16(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(64) d.hf[i] = (__fp16)m_qf16(x.uh[i]); return d.v; }
 M_ HVX_Vector Q6_Vsf_equals_Vw(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(32) d.sf[i] = (float)x.w[i]; return d.v; }
 M_ HVX_Vector Q6_Vhf_equals_Vh(HVX_Vector a) { const MVec x = m_v(a); MVec d; M_EACH(64) d.hf[i] = (__fp16)x.h[i]; return d.v; }
@@ -141,7 +151,7 @@ M_ HVX_VectorPair Q6_Wqf32_vmpy_VhfVhf(HVX_Vector a, HVX_Vector b)
 M_ HVX_Vector Q6_Vhf_equals_Wqf32(HVX_VectorPair p)
 {
     const MVec even = m_v(Q6_V_lo_W(p)), odd = m_v(Q6_V_hi_W(p)); MVec d;
-    M_EACH(32) { d.hf[2 * i] = (__fp16)m_qf32(even.uw[i]); d.hf[2 * i + 1] = (__fp16)m_qf32(odd.uw[i]); }
+    M_EACH(32) { d.hf[2 * i] = (__fp16)(m_qf32(even.uw[i]) + 0.f); d.hf[2 * i + 1] = (__fp16)(m_qf32(odd.uw[i]) + 0.f); }
     return d.v;
 }
 

@@ -2313,7 +2313,7 @@ static __attribute__((noinline)) void x1e_conv1x1_nchw_small_worker(uint32_t tid
             const uint32_t co = wi % C_out;
             const __fp16 *in_n = p->in + (size_t)nb * in_n_stride;
             const __fp16 *w = p->wt + (size_t)co * C_in;
-            HVX_Vector alo = vzero, ahi = vzero;
+            HVX_Vector alo = npu_qf32_start(), ahi = npu_qf32_start();
             for (uint32_t ci = 0u; ci < C_in; ci += 64u) {
                 const uint32_t n = (C_in - ci < 64u) ? (C_in - ci) : 64u;
                 HVX_Vector vx = (n == 64u) ? (*(const HVX_UVector *)(in_n + ci)) : x1e_ld_span_f16(in_n + ci, n);
@@ -2366,8 +2366,8 @@ static __attribute__((noinline)) void x1e_conv1x1_nchw_small_worker(uint32_t tid
                     const __fp16 *w1p = p->wt + (size_t)(co_base + 1u) * C_in;
                     const __fp16 *w2p = p->wt + (size_t)(co_base + 2u) * C_in;
                     const __fp16 *w3p = p->wt + (size_t)(co_base + 3u) * C_in;
-                    HVX_Vector bl0 = vzero, bh0 = vzero, bl1 = vzero, bh1 = vzero;
-                    HVX_Vector bl2 = vzero, bh2 = vzero, bl3 = vzero, bh3 = vzero;
+                    HVX_Vector bl0 = npu_qf32_start(), bh0 = npu_qf32_start(), bl1 = npu_qf32_start(), bh1 = npu_qf32_start();
+                    HVX_Vector bl2 = npu_qf32_start(), bh2 = npu_qf32_start(), bl3 = npu_qf32_start(), bh3 = npu_qf32_start();
                     if (p->bias) {
                         uint16_t bu0, bu1, bu2, bu3;
                         __builtin_memcpy(&bu0, &p->bias[co_base + 0u], 2u);
@@ -2466,7 +2466,7 @@ static __attribute__((noinline)) void x1e_conv1x1_nchw_small_worker(uint32_t tid
                 } else {
                     for (uint32_t co = co_base; co < co_base + co_cnt; ++co) {
                         const __fp16 *w = p->wt + (size_t)co * C_in;
-                        HVX_Vector bl = vzero, bh = vzero;
+                        HVX_Vector bl = npu_qf32_start(), bh = npu_qf32_start();
                         if (p->bias) {
                             uint16_t bu;
                             __builtin_memcpy(&bu, &p->bias[co], 2u);
@@ -2571,8 +2571,8 @@ static __attribute__((noinline)) void x1e_conv3x3_nchw_qf32_worker(uint32_t tid,
                     const __fp16 *wt1 = wt0 + (size_t)p->C_in * 9u;
                     const __fp16 *wt2 = wt1 + (size_t)p->C_in * 9u;
                     const __fp16 *wt3 = wt2 + (size_t)p->C_in * 9u;
-                    HVX_Vector alo0 = vzero, ahi0 = vzero, alo1 = vzero, ahi1 = vzero;
-                    HVX_Vector alo2 = vzero, ahi2 = vzero, alo3 = vzero, ahi3 = vzero;
+                    HVX_Vector alo0 = npu_qf32_start(), ahi0 = npu_qf32_start(), alo1 = npu_qf32_start(), ahi1 = npu_qf32_start();
+                    HVX_Vector alo2 = npu_qf32_start(), ahi2 = npu_qf32_start(), alo3 = npu_qf32_start(), ahi3 = npu_qf32_start();
                     if (p->bias) {
                         uint16_t bu0, bu1, bu2, bu3;
                         __builtin_memcpy(&bu0, &p->bias[co + 0u], 2u);
@@ -2649,7 +2649,7 @@ static __attribute__((noinline)) void x1e_conv3x3_nchw_qf32_worker(uint32_t tid,
                 const __fp16 *wt1 = has_co1 ? (wt0 + (size_t)p->C_in * 9u) : NULL;
                 __fp16 *out0 = out_n + (size_t)co0 * hw_out;
                 __fp16 *out1 = has_co1 ? (out0 + hw_out) : NULL;
-                HVX_Vector bl0 = vzero, bh0 = vzero, bl1 = vzero, bh1 = vzero;
+                HVX_Vector bl0 = npu_qf32_start(), bh0 = npu_qf32_start(), bl1 = npu_qf32_start(), bh1 = npu_qf32_start();
                 if (p->bias) {
                     uint16_t bu0;
                     __builtin_memcpy(&bu0, &p->bias[co0], 2u);
@@ -2780,7 +2780,7 @@ static __attribute__((noinline, minsize)) void x1e_conv1x1_s2_qf32_worker(uint32
                 const __fp16 *wt1 = has_co1 ? (wt0 + p->C_in) : NULL;
                 __fp16 *out0 = out_n + (size_t)co0 * hw_out;
                 __fp16 *out1 = has_co1 ? (out0 + hw_out) : NULL;
-                HVX_Vector bl0 = vzero, bh0 = vzero, bl1 = vzero, bh1 = vzero;
+                HVX_Vector bl0 = npu_qf32_start(), bh0 = npu_qf32_start(), bl1 = npu_qf32_start(), bh1 = npu_qf32_start();
                 if (p->bias) {
                     uint16_t bu0;
                     __builtin_memcpy(&bu0, &p->bias[co0], 2u);

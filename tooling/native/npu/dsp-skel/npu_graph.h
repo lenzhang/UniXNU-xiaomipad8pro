@@ -64,8 +64,8 @@ static __attribute__((noinline, minsize)) void dwconv3_v2_nhwc_worker(
                 const __fp16 *in_b = p->in + (size_t)nb * HW_in * p->C;
                 __fp16 *out_px = p->out + (size_t)gp * p->C + c;
 
-                HVX_Vector ae = p->bias ? be : Q6_V_vzero();
-                HVX_Vector ao = p->bias ? bo : Q6_V_vzero();
+                HVX_Vector ae = p->bias ? be : npu_qf32_start();
+                HVX_Vector ao = p->bias ? bo : npu_qf32_start();
                 for (uint32_t kh = 0u; kh < 3u; ++kh) {
                     const int32_t ih = (int32_t)(oh * p->stride + kh) - (int32_t)p->pad;
                     if (ih < 0 || (uint32_t)ih >= p->H) continue;
@@ -255,7 +255,7 @@ static __attribute__((noinline)) void dwconv3_staged_worker(uint32_t tid, uint32
             __builtin_memcpy(&wu, &w_c[k], 2u);
             vw[k] = Q6_V_vsplat_R(((uint32_t)wu << 16) | wu);
         }
-        HVX_Vector b_lo = vzero, b_hi = vzero;
+        HVX_Vector b_lo = npu_qf32_start(), b_hi = npu_qf32_start();
         if (p->bias) {
             const uint16_t b_u16 = ((const uint16_t *)p->bias)[ch % p->C];
             HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(Q6_V_vsplat_R(((uint32_t)b_u16 << 16) | b_u16), v1);
@@ -425,7 +425,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
                 __builtin_memcpy(&wu, &w_c[k], 2u);
                 vw[k] = Q6_V_vsplat_R(((uint32_t)wu << 16) | wu);
             }
-            HVX_Vector b_lo = vzero, b_hi = vzero;
+            HVX_Vector b_lo = npu_qf32_start(), b_hi = npu_qf32_start();
             if (p->bias) {
                 const uint16_t b_u16 = ((const uint16_t *)p->bias)[ch % p->C];
                 const HVX_Vector vb = Q6_V_vsplat_R(((uint32_t)b_u16 << 16) | b_u16);
@@ -503,7 +503,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
                 __builtin_memcpy(&wu, &w_c[k], 2u);
                 vw[k] = Q6_V_vsplat_R(((uint32_t)wu << 16) | wu);
             }
-            HVX_Vector b_lo = vzero, b_hi = vzero;
+            HVX_Vector b_lo = npu_qf32_start(), b_hi = npu_qf32_start();
             if (p->bias) {
                 const uint16_t b_u16 = ((const uint16_t *)p->bias)[ch % p->C];
                 const HVX_Vector vb = Q6_V_vsplat_R(((uint32_t)b_u16 << 16) | b_u16);
@@ -588,7 +588,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             for (uint32_t ow0 = 0u; ow0 < p->W_out; ow0 += 64u) {
                 const uint32_t step = (p->W_out - ow0 < 64u) ? (p->W_out - ow0) : 64u;
                 const uint32_t in_base = ow0 * 2u;
-                HVX_Vector ae = vzero, ao = vzero;
+                HVX_Vector ae = npu_qf32_start(), ao = npu_qf32_start();
                 if (p->bias) {
                     HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                     ae = Q6_V_lo_W(bp); ao = Q6_V_hi_W(bp);
@@ -641,7 +641,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             const uint32_t W = p->W;
             const HVX_Vector vzero = Q6_V_vzero();
             const HVX_VectorPred qw = Q6_Q_vsetq_R(2u * W);
-            HVX_Vector alo0 = vzero, ahi0 = vzero, alo1 = vzero, ahi1 = vzero;
+            HVX_Vector alo0 = npu_qf32_start(), ahi0 = npu_qf32_start(), alo1 = npu_qf32_start(), ahi1 = npu_qf32_start();
             if (p->bias) {
                 HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                 alo0 = alo1 = Q6_V_lo_W(bp);
@@ -693,7 +693,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             const uint32_t W = p->W;
             const HVX_Vector vzero = Q6_V_vzero();
             const HVX_VectorPred qw = Q6_Q_vsetq_R(2u * W);
-            HVX_Vector alo = vzero, ahi = vzero;
+            HVX_Vector alo = npu_qf32_start(), ahi = npu_qf32_start();
             if (p->bias) {
                 HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                 alo = Q6_V_lo_W(bp); ahi = Q6_V_hi_W(bp);
@@ -732,7 +732,7 @@ static void dwconv3_v2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             const uint32_t avail = (base >= 0 && (uint32_t)base < p->W) ? (p->W - (uint32_t)base) : 0u;
             const uint32_t n_c = (avail < 64u) ? avail : 64u;
             const HVX_VectorPred qn = (n_c < 64u) ? Q6_Q_vsetq_R(2u * n_c) : Q6_Q_vsetq_R(128u);
-            HVX_Vector ae = vzero, ao = vzero;
+            HVX_Vector ae = npu_qf32_start(), ao = npu_qf32_start();
             if (p->bias) {
                 HVX_VectorPair bp = Q6_Wqf32_vmpy_VhfVhf(vbias, v1);
                 ae = Q6_V_lo_W(bp); ao = Q6_V_hi_W(bp);
@@ -1918,7 +1918,7 @@ static __attribute__((noinline, minsize)) void x1e_layernorm_worker(uint32_t tid
         __fp16 *orow = p->out + (size_t)r * D;
         float mean = 0.0f;
         if (p->is_layer) {
-            HVX_Vector acc_e = vzero, acc_o = vzero;
+            HVX_Vector acc_e = npu_qf32_start(), acc_o = npu_qf32_start();
             for (uint32_t d = 0u; d < D; d += 64u) {
                 const uint32_t n = (D - d < 64u) ? (D - d) : 64u;
                 HVX_Vector vx = x1e_hvx_load_part_f16(row + d, n);
@@ -1933,7 +1933,7 @@ static __attribute__((noinline, minsize)) void x1e_layernorm_worker(uint32_t tid
             mean = sum / (float)D;
         }
         const HVX_Vector vmean_sf = Q6_V_vsplat_R(x1e_f32_to_u32(mean));
-        HVX_Vector vac_e = vzero, vac_o = vzero;
+        HVX_Vector vac_e = npu_qf32_start(), vac_o = npu_qf32_start();
         for (uint32_t d = 0u; d < D; d += 64u) {
             const uint32_t n = (D - d < 64u) ? (D - d) : 64u;
             HVX_Vector vx = x1e_hvx_load_part_f16(row + d, n);
@@ -2221,7 +2221,7 @@ static __attribute__((noinline, minsize)) void x1e_tile_nc_rsum_worker(uint32_t 
         for (uint32_t v = 0u; v < 16u; ++v) {
             const uint32_t ch0 = ch_base + 2u * v, ch1 = ch0 + 1u;
             if (ch0 >= p->C) break;
-            HVX_Vector alo = vzero, ahi = vzero;
+            HVX_Vector alo = npu_qf32_start(), ahi = npu_qf32_start();
             for (uint32_t nt = 0u; nt < p->n_nt; ++nt) {
                 const HVX_Vector x = ((const HVX_Vector *)(p->in + ((size_t)nt * p->n_ct + ct) * X1E_HMX_TILE_ELMS))[v];
                 const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(x, v1);
@@ -2256,7 +2256,7 @@ static void x1e_rsum_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const HVX_Vector vzero = Q6_V_vzero();
     for (uint32_t o = o0; o < o1; ++o) {
         const __fp16 *row = p->in + (size_t)o * p->red;
-        HVX_Vector acc_lo = vzero, acc_hi = vzero;
+        HVX_Vector acc_lo = npu_qf32_start(), acc_hi = npu_qf32_start();
         for (uint32_t k = 0u; k < p->red; k += 64u) {
             const uint32_t n = (p->red - k < 64u) ? (p->red - k) : 64u;
             HVX_Vector v = x1e_ld_span_f16(row + k, n);
@@ -2326,7 +2326,7 @@ static __attribute__((noinline, minsize)) void x1e_softmax_axis_worker(uint32_t 
         HVX_Vector smax_e = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wmax));
         HVX_Vector smax_o = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wmax));
 
-        HVX_Vector sum_e = Q6_V_vzero(), sum_o = Q6_V_vzero();
+        HVX_Vector sum_e = npu_qf32_start(), sum_o = npu_qf32_start();
         for (uint32_t d = 0u; d < D; ++d) {
             HVX_Vector vx = x1e_ld_span_f16(src + base + (size_t)d * inner, n);
             HVX_VectorPair wx = Q6_Wqf32_vmpy_VhfVhf(vx, v1);
@@ -2442,7 +2442,7 @@ static __attribute__((noinline, minsize)) void x1e_softmax_worker(uint32_t tid, 
             }
             const HVX_Vector vsmax = Q6_V_vsplat_R(x1e_f32_to_u32(mx));
 
-            HVX_Vector sum_e = vzero, sum_o = vzero;
+            HVX_Vector sum_e = npu_qf32_start(), sum_o = npu_qf32_start();
             float tail_sum = 0.0f;
             for (uint32_t d = 0u; d < D; d += 64u) {
                 const uint32_t n = (D - d < 64u) ? (D - d) : 64u;
@@ -2752,7 +2752,7 @@ static void x1e_dwconv1d_worker(uint32_t tid, uint32_t nt, void *vctx) {
         const __fp16 *xrow = p->in + ((size_t)nb * p->C + c) * p->Wi;
         __fp16 *orow = p->out + ((size_t)nb * p->C + c) * p->Wo;
         const __fp16 *wrow = p->wt + (size_t)c * p->KW_stride;
-        HVX_Vector b_lo = vzero, b_hi = vzero;
+        HVX_Vector b_lo = npu_qf32_start(), b_hi = npu_qf32_start();
         if (p->bias) {
             uint16_t bu;
             __builtin_memcpy(&bu, &p->bias[c], 2u);

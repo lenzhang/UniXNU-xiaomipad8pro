@@ -21,5 +21,6 @@ static inline void npu_model_read(const void *p, uint32_t bytes)
     for (uint32_t i = 0; i < bytes; i += 8) (void)at[i];
     (void)at[bytes - 1];
 }
+#define npu_qf32_start() Q6_V_vsplat_R((int32_t)m_to_qf32(0x1p-60f))
 __attribute__((noinline, no_sanitize("address"))) static HVX_Vector npu_load_around(const HVX_Vector *p) { return *p; }
 #endif

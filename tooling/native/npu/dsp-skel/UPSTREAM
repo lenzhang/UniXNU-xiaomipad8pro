@@ -16,7 +16,14 @@ headers say BSD-2-Clause-Patent). Its own origins: the tile layout and the matri
         uneven; it is now taken only when both heights are the same;
       . the concatenation of 4-byte pieces stored a word at an odd 2-byte address (a fault on the DSP);
       . exp() shifted a negative number left (undefined; the result is the same);
-      . two address masks were 32 bits wide (no difference on the DSP).
+      . two address masks were 32 bits wide (no difference on the DSP);
+    - a sixth one the tablet found (2026-12-27): a sum of nothing but zeros could be infinity. The sums in the vector unit's
+      32-bit format (qfloat) started from all-zero bits. A zero added to those is normalised to an exponent below the
+      format's 8 bits. The register holds it, and converting it gives 0; but after a copy or a spill, which the compiler
+      makes where it likes, the exponent has wrapped round (0xe9) and the element is 2^106. It showed in every second row of
+      the depthwise 3 x 3 path with one load per row wherever a window was all zeros (30 x 30, 64 x 64; at a width of 16 or
+      32 another path runs). All such sums now start from 2^-60 (npu_qf32_start in npu_port.h), which stays what it is when
+      zeros are added and is 0 in float16. tests/model/hexagon_types.h makes the un-started sum wrong on the host too.
   npu_skel_abi.h: the numbers and structures of x1e_npu.h that the skeleton and its caller share, reduced to those.
 
 Not taken: libcdsprpc.c, the server (npud), the engine bridge and the installer: this repository has its own FastRPC port
