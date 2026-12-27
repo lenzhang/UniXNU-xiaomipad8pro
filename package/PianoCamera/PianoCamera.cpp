@@ -1985,10 +1985,12 @@ void PianoCamera::serveLive(uint32_t sensor, uint32_t antiBandingHz)
   // A pixel-path failure before its first frame switches the boot to RAW. A frame allocation failure can be retried.
   const bool pixFell = result && !gPixFailed && pixelModeFailed(*result, gLiveStatus.produced != 0);
   if (pixFell) gPixFailed = true;
-  note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d",
+  note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
+       "sof=%u bufdone=%u drained=%u targets=%u",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
        (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
-       (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep));
+       (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep),
+       result ? result->sof : 0, result ? result->bufDone : 0, result ? result->liveDrained : 0, result ? result->liveTargets : 0);
   IOBufferMemoryDescriptor *mem = gLiveMemory;
   gLiveMemory = nullptr;
   gLiveRing.active = false;
@@ -2369,8 +2371,8 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
         break;
       }
     }
-    // An old connection superseded by a camera switch must never take the pipeline back.
-    if (rc == kIOReturnNotOpen && !closed_ && token_ == gLiveToken && token_ == gSleepToken) rc = kIOReturnAborted;
+    // Wait may return after wake. Only the interrupted owner should reopen.
+    if (rc == kIOReturnNotOpen && !closed_ && token_ == gLiveToken && token_ == gSleepToken) rc = kIOReturnOffline;
     break;
   }
   case kPianoCameraLiveRelease:
@@ -2454,7 +2456,7 @@ IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMeth
   if (selector >= kPianoCameraLiveStart && selector <= kPianoCameraLiveRelease) return liveMethod(selector, a);
   if (selector == kPianoCameraLiveMode) {
     if (a->structureInputSize || !a->structureOutput || a->structureOutputSize != sizeof(PianoCameraLiveMode)) return kIOReturnBadArgument;
-    PianoCameraLiveMode mode = {kPianoCameraLiveVersion, 0, 0, 0, 0, 15, 0, 0};
+    PianoCameraLiveMode mode = {kPianoCameraLiveVersion, 0, 0, 0, 0, 30, 0, 0};
     IOLockLock(gServeLock);
     const bool closed = closed_, pixel = gArgs.pix && !gPixFailed;
     IOLockUnlock(gServeLock);

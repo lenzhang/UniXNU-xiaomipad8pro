@@ -332,6 +332,7 @@ struct StreamResult {
   uint32_t csidVersion = 0, tfeVersion = 0, phyVersion = 0;
   uint8_t settle = 0;
   unsigned tableWrites = 0, controlWrites = 0, phyWritten = 0, phySkipped = 0;
+  unsigned liveTargets = 0, liveDrained = 0;
   unsigned bufDone = 0, sof = 0, eof = 0, rupDone = 0, lateFrames = 0, staleBufDone = 0;
   // The interrupt and the stall detector: stalls found, streams restarted, status found set that no interrupt reported, frames with
   // error bits (of those, the ones not delivered: badFrames).
@@ -419,6 +420,24 @@ inline bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
   const uint32_t payload = uint32_t(stride * height);
   const uint32_t arena = (payload + guard + kIovaBlockBytes - 1) & ~(kIovaBlockBytes - 1);
   layout = {uint32_t(packed), uint32_t(stride), payload, arena};
+  return true;
+}
+
+// adapted live DMA pair and frame handling
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// Two independent guards as in frameLayout. Piano wires scatter pages on demand
+// for the whole window. The 16 MiB ABI slot bound applies to one payload.
+struct PairLayout {
+  uint32_t second = 0, arena = 0;
+};
+inline bool pairLayout(const FrameLayout &f, PairLayout &p)
+{
+  constexpr uint32_t guard = 256u << 10, page = iova::kPageBytes;
+  const uint64_t second = (uint64_t(f.payload) + guard + page - 1) & ~uint64_t(page - 1);
+  const uint64_t arena = (second + f.payload + guard + kIovaBlockBytes - 1) & ~uint64_t(kIovaBlockBytes - 1);
+  if (arena > iova::kWindowEnd - kIovaWindowBase) return false;
+  p = {uint32_t(second), uint32_t(arena)};
   return true;
 }
 
@@ -648,6 +667,7 @@ class Stream {
     liveGuardIntact_ = true;
     targetPending_ = quarantined_ = false;
     guardBadValue_ = 0xa5;
+    second_ = armedOffset_ = doneOffset_ = 0;
     irqOn_ = stalled_ = metering_ = frameBad_ = false;
     lateSof_ = sofAtUs_ = 0;
     errSince_ = 0;
@@ -983,6 +1003,13 @@ class Stream {
                                                                 : "the mode does not fit the guarded RAW10 window");
     r_.frameBytes = layout.payload;
     r_.bytes = layout.arena;
+    if (opt.live && !pixOn()) {
+      PairLayout pair;
+      if (!pairLayout(layout, pair)) return fail(kStepL3Memory, StreamFailure::memory, "RAW pair exceeds SMMU window");
+      second_ = pair.second;
+      r_.bytes = pair.arena;
+      r_.liveTargets = 2;
+    }
     const uint32_t privateOffset = pixOn() && opt.directRing ? kLiveRingBytes : 0;
     const uint32_t privateBytes = uint32_t(r_.bytes) - privateOffset;
     const bool allocated = privateOffset ? ops.dmaAllocDirect(privateBytes, uint32_t(r_.bytes), d_)
@@ -1006,7 +1033,11 @@ class Stream {
       r_.pa = iova::translate(w, kIovaWindowBase);
       const uint32_t guard = r_.frameBytes - privateOffset;
       memset(d_.cpu, 0, guard);
-      memset(d_.cpu + guard, 0xa5, privateBytes - guard);
+      memset(d_.cpu + guard, 0xa5, (second_ ? second_ : privateBytes) - guard);
+      if (second_) {
+        memset(d_.cpu + second_, 0, guard);
+        memset(d_.cpu + second_ + guard, 0xa5, privateBytes - second_ - guard);
+      }
       ops.cacheClean(d_.cpu, privateBytes);
       if (privateOffset)
         for (unsigned slot = 0; slot < kPianoCameraSlots; ++slot)
@@ -1077,6 +1108,7 @@ class Stream {
     put(c + kCsidRxMask, 0, "CSID CSI2 RX IRQ mask: 0 (its status is only read)");
     put(c + kCsidRdiMask, kRdiMaskL3, "CSID RDI0 IRQ mask: SOF/EOF/RUP_DONE/errors (read at buffer done)");
     if (opt.live) {
+      armedOffset_ = 0;
       // Queue exactly one target. Repeating the AUP would permit hardware to
       // write the same address again while CPU consumption is in progress.
       put(c + kCsidRupAup, kCsidAupRdi0, "CSID RUP_AUP: single private DMA target");
@@ -1438,15 +1470,17 @@ class Stream {
  private:
   enum class Turn : uint8_t { frame, idle, end };
   bool bounded() const { return !opt.live || opt.liveProbeFrames; }
+  // Stop, or a failed exposure write: no target is queued any more.
+  bool liveEnding() const { return opt.live && (ops.liveCancelled() || r_.failedStep); }
 
   Turn turn()
   {
     for (;;) {
-      // Cancellation revokes future submissions, not the RAW path's in-flight target: that one is drained to its BUF_DONE first,
+      // The end revokes future submissions, not the RAW path's in-flight target: that one is drained to its BUF_DONE first,
       // under the same deadline.
-      const bool cancelled = opt.live && ops.liveCancelled();
-      if (cancelled && (pixOn() || !targetPending_)) return Turn::end;
-      focusOn_ = !cancelled && focusRunning();
+      const bool ending = liveEnding();
+      if (ending && (pixOn() || !targetPending_)) return Turn::end;
+      focusOn_ = !ending && focusRunning();
       if (focusOn_) pumpFocus(ops.nowUs());
       if (lateSof_) {
         frameStart(lateSof_, ops.ticksUs(lateSof_));
@@ -1481,10 +1515,10 @@ class Stream {
   {
     const uint64_t frames = sofAtUs_ && us > sofAtUs_ ? (us - sofAtUs_ + periodUs_ / 2) / periodUs_ : 1;
     sequence_ += frames ? frames : 1;
-    sofAtUs_ = captureUs_ = us;
+    sofAtUs_ = us;
     sofTicks_ = ticks;
     if (opt.live && aeOn())
-      banding_.observe(ops, captureUs_, sequence_, rear_ ? mode_->b : mode_->c, opt.antiBandingHz);
+      banding_.observe(ops, us, sequence_, rear_ ? mode_->b : mode_->c, opt.antiBandingHz);
   }
 
   // One interrupt event. True at a BUF_DONE of our path at least opt.staleUs after stream-on and after the previous frame.
@@ -1540,6 +1574,10 @@ class Stream {
     frameBad_ = errSince_ & irq_->fatal;
     if (frameBad_) ++r_.badFrames;
     targetPending_ = false;
+    if (second_ && liveEnding()) {
+      ++r_.liveDrained;
+      return true;
+    }
     if (metering_) {
       ++r_.aeFrames;
     } else {
@@ -1584,7 +1622,13 @@ class Stream {
     ops.note("stream stall sensor=%u n=%u frames=%u top=%08x buf=%08x path=%08x rx=%08x seen top=%08x path=%08x sof=%u irq-lost=%u "
              "pending=%u", rear_ ? 1 : 2, r_.stalls, r_.bufDone, top, buf, path, r_.rxOr, r_.topOr, r_.rdiOr, r_.sof, lost, targetPending_);
     if (!checkLiveDma(kStepL3Stream)) return false;
-    if (opt.live && ops.liveCancelled()) return false;   // (the RAW path's last target never came: the stop confirms it is dead)
+    if (opt.live && ops.liveCancelled()) {
+      if (second_ && targetPending_) {
+        quarantineDma();
+        return fail(kStepL3Stream, StreamFailure::frameTimeout, "RAW drain timed out; resources quarantined");
+      }
+      return false;
+    }
     if (r_.bufDone >= restartAt_ + kSteadyFrames) restartRun_ = 0;
     if (bounded() || !r_.bufDone || restartRun_ == kRestartRun)
       return fail(kStepL3Stream, r_.bufDone || r_.aeFrames ? StreamFailure::frameTimeout : StreamFailure::noFrame,
@@ -1616,13 +1660,19 @@ class Stream {
 
   bool guardIntact()
   {
+    if (second_) return guardRange(r_.frameBytes, second_) && guardRange(second_ + r_.frameBytes, uint32_t(r_.bytes));
     const uint32_t privateOffset = d_.sharedCpu ? kLiveRingBytes : 0;
-    const uint8_t *guard = d_.cpu + (r_.frameBytes - privateOffset);
-    const uint32_t bytes = uint32_t(r_.bytes - r_.frameBytes);
+    return guardRange(r_.frameBytes - privateOffset, uint32_t(r_.bytes) - privateOffset);
+  }
+
+  bool guardRange(uint32_t from, uint32_t to)
+  {
+    const uint8_t *guard = d_.cpu + from;
+    const uint32_t bytes = to - from;
     ops.cacheInvalidate(guard, bytes);
     for (uint32_t i = 0; i < bytes; ++i)
       if (guard[i] != 0xa5) {
-        r_.stats.guardFirstBad = i;
+        r_.stats.guardFirstBad = i + (second_ && from > second_ ? second_ : 0);
         guardBadValue_ = guard[i];
         return false;
       }
@@ -1695,7 +1745,6 @@ class Stream {
 
   void liveBegin()
   {
-    nextPublish_ = 0;
     meter_ = {};
     nextAe_ = r_.bufDone + 1;
     ops.note("abi2 live %s mode %ux%u RAW10 stride %u", f_->name, r_.width, r_.height, r_.frameBytes / r_.height);
@@ -1705,30 +1754,34 @@ class Stream {
     if (!s.focusPowered()) ops.note("gt9764: focus unavailable, requires CCI0 M1 and verified VAF-before-VIO rails");
   }
 
-  // One frame of the RAW path. False: the stream ends.
+  uint8_t *frameCpu() const { return d_.cpu + doneOffset_; }
+
+  // Linux camss-vfe-gen4.c vfe_wm_update and camss-csid-980.c __csid_aup_update:
+  // WM IMAGE_ADDR and AUP latch at SOF. Queue just the opposite address before
+  // the guard scan, cache synchronization, ring copy or metering of this one.
   bool liveFrameDone()
   {
-    // BUF_DONE consumed the single queued address. The private DMA target
-    // stays unarmed during cache synchronization, copy and AE sampling.
-    if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) return false;
+    doneOffset_ = armedOffset_;
+    if (r_.liveDrained || ops.liveCancelled()) return false;
+    const bool lastProbe = opt.liveProbeFrames && r_.bufDone >= opt.liveProbeFrames;
+    if (opt.liveProbeFrames && !lastProbe && ops.nowUs() >= deadline_)
+      return fail(kStepL3Stream, StreamFailure::frameTimeout, "bounded live stream deadline");
+    if (!lastProbe) {
+      armedOffset_ = doneOffset_ ? 0 : second_;
+      putQuiet(kTfeLite0 + kWm0 + kWmImageAddr, uint32_t((r_.busAddr + armedOffset_) >> 8));
+      putQuiet(kCsidLite0 + kCsidRupAup, kCsidAupRdi0);
+      targetPending_ = true;
+    }
+    if (!checkLiveDma(kStepL3Stream)) return false;
     if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
-    if (opt.liveProbeFrames && r_.bufDone >= opt.liveProbeFrames) return false;
+    if (lastProbe) return false;
     const bool deliver = !opt.liveProbeFrames && sofTicks_ && sequence_ > completedSequence_;
-    const bool publish = deliver && (!nextPublish_ || captureUs_ + 2000 >= nextPublish_);
     if (s.opt.rearFocus) focusFrame();
     const bool score = s.opt.rearFocus && focus_.needsScore(ops.nowUs(), r_.bufDone);
     const bool sample = aeOn() && r_.bufDone >= nextAe_ && s.sensorBusReady() && !focus_.scanning();
-    // The one RAW target stays unarmed through publication, focus and AE.
-    if (publish || score || sample) ops.cacheInvalidate(d_.cpu, r_.frameBytes);
+    if (deliver || score || sample) ops.cacheInvalidate(frameCpu(), r_.frameBytes);
     if (deliver) {
-      const uint64_t missing = sequence_ - completedSequence_ - 1;
-      if (publish) {
-        if (!nextPublish_ || captureUs_ > nextPublish_ + 66667) nextPublish_ = captureUs_;
-        nextPublish_ += 66667;
-        ops.liveFrame(d_.cpu, r_, sequence_, sofTicks_, missing);
-      } else {
-        ops.livePaced(missing);
-      }
+      ops.liveFrame(frameCpu(), r_, sequence_, sofTicks_, sequence_ - completedSequence_ - 1);
       completedSequence_ = sequence_;
     } else if (!opt.liveProbeFrames) {
       ops.livePaced(1);
@@ -1738,15 +1791,10 @@ class Stream {
     if (!s.sensorBusReady() || focus_.scanning()) {
       meter_ = {};
     } else if (sample && liveExposure(banding_.grid, meter_)) {
-      if (r_.aeVerdict == AeVerdict::failed) return false;
       nextAe_ = r_.bufDone + 6;
     }
-    if (ops.liveCancelled()) return false;
-    if (opt.liveProbeFrames && ops.nowUs() >= deadline_)
-      return fail(kStepL3Stream, StreamFailure::frameTimeout, "bounded live stream deadline");
-    putQuiet(kTfeLite0 + kWm0 + kWmImageAddr, uint32_t(r_.busAddr >> 8));
-    putQuiet(kCsidLite0 + kCsidRupAup, kCsidAupRdi0);
-    targetPending_ = true;
+    // Even if Stop arrived during publication or an exposure write failed,
+    // turn() must drain the queued target under frameDeadline_ before teardown.
     return true;
   }
 
@@ -1754,17 +1802,14 @@ class Stream {
   // not after the last frame: only that one is analysed.
   bool finiteFrameDone()
   {
-    if (metering_ || r_.bufDone < opt.frames) {
+    if (metering_ && !--aeWait_) {
+      ops.cacheInvalidate(frameCpu(), r_.frameBytes);
+      metering_ = aeSampled();
+    }
+    if (r_.bufDone < opt.frames) {
       putQuiet(kTfeLite0 + kWm0 + kWmImageAddr, uint32_t(r_.busAddr >> 8));
       rup_ |= kCsidAupRdi0;
       putQuiet(kCsidLite0 + kCsidRupAup, rup_);
-    }
-    if (metering_) {
-      if (!--aeWait_) {
-        ops.cacheInvalidate(d_.cpu, r_.frameBytes);
-        metering_ = aeSampled();
-      }
-      return true;
     }
     return r_.bufDone < opt.frames;
   }
@@ -1802,7 +1847,7 @@ class Stream {
     uint64_t sum = 0;
     unsigned pairs = 0;
     for (unsigned y = top; y + 2 < bottom; y += 8) {
-      const uint8_t *row = d_.cpu + uint64_t(y) * stride, *below = row + 2 * stride;
+      const uint8_t *row = frameCpu() + uint64_t(y) * stride, *below = row + 2 * stride;
       for (unsigned x = left; x + 3 < right; x += 8) {
         const uint8_t *a = row + x / 4 * 5, *b = below + x / 4 * 5;
         const uint32_t green = uint32_t(a[0]) << 2 | (a[4] & 3u);
@@ -1854,7 +1899,7 @@ class Stream {
       const uint64_t from = r_.frameBytes > 65536 ? r_.frameBytes - 65536 : 0;
       uint64_t last = 0;
       for (uint64_t i = r_.frameBytes; i-- > from;)
-        if (d_.cpu[i]) {
+        if (frameCpu()[i]) {
           last = i + 1;
           break;
         }
@@ -1874,7 +1919,7 @@ class Stream {
       for (unsigned dy = 0; dy < 2; ++dy) {
         const unsigned y = y0 + dy;
         if (uint64_t(y) * stride + bpl > r_.frameBytes) break;
-        const uint8_t *line = d_.cpu + uint64_t(y) * stride;
+        const uint8_t *line = frameCpu() + uint64_t(y) * stride;
         for (unsigned x = 0; x + 3 < r_.width; x += 4) {
           const uint8_t *g = line + x / 4 * 5;
           for (unsigned j = 0; j < 4; ++j) {
@@ -2809,7 +2854,7 @@ class Stream {
   unsigned afWaitUntil_ = 0, afScanFrame_ = 0, afNotes_ = 0, aeMovedFrame_ = 0;
   const CameraTableMode *mode_ = nullptr;
   uint32_t aeStride_ = 0;
-  uint64_t sofTicks_ = 0, captureUs_ = 0, sequence_ = 0, completedSequence_ = 0;
+  uint64_t sofTicks_ = 0, sequence_ = 0, completedSequence_ = 0;
   bool liveGuardIntact_ = true;
   bool targetPending_ = false, quarantined_ = false;
   uint8_t guardBadValue_ = 0xa5;
@@ -2828,11 +2873,11 @@ class Stream {
   bool metering_ = false;
   unsigned aeWait_ = 0, aeStep_ = 0;
   AeV2State aeV2_;
-  // live metering and pacing
+  // Live RAW DMA targets and metering
   LiveBanding banding_{};
   LiveAeMeter meter_;
   unsigned nextAe_ = 1;
-  uint64_t nextPublish_ = 0;
+  uint32_t second_ = 0, armedOffset_ = 0, doneOffset_ = 0;
   // the stream's clock and its per-frame bookkeeping (frameEvent)
   uint64_t t0_ = 0, deadline_ = 0, frameDeadline_ = 0, last_ = 0;
   uint32_t rdiSince_ = 0, rxSince_ = 0;

@@ -14,7 +14,7 @@ using IOOptionBits = unsigned;
 using IOReturn = int;
 using task_t = const char *;
 enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnBadArgument, kIOReturnNotReady, kIOReturnNotPrivileged,
-       kIOReturnNotOpen, kIOReturnAborted, kIOReturnNoMemory, kIOReturnTimeout, kIOReturnUnsupported,
+       kIOReturnNotOpen, kIOReturnAborted, kIOReturnOffline, kIOReturnNoMemory, kIOReturnTimeout, kIOReturnUnsupported,
        kIOClientPrivilegeAdministrator, kIODirectionInOut, kIOMemoryKernelUserShared, kIOMemoryMapperNone,
        kMillisecondScale, THREAD_AWAKENED, THREAD_UNINT, THREAD_ABORTSAFE, THREAD_TIMED_OUT };
 struct OSObject { virtual ~OSObject() = default; void release() {} };
@@ -144,7 +144,7 @@ int main()
   IOExternalMethodArguments wait{nullptr, 0, &frame, sizeof frame};
   CHECK(first.liveMethod(kPianoCameraLiveWait, &wait) == kIOReturnNotOpen);
   camera.setPowerState(0, nullptr);
-  CHECK(gLiveStop && second.liveMethod(kPianoCameraLiveWait, &wait) == kIOReturnAborted);
+  CHECK(gLiveStop && second.liveMethod(kPianoCameraLiveWait, &wait) == kIOReturnOffline);
   done();
   caller = a;
   onSleep = [&] { closed.clientClose(); };

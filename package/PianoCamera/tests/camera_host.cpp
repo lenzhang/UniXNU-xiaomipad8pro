@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // Host tests of PianoCamera's portable parts against a board model:
 //   - the clock controllers and CAMSS with their gates (a load or store to CAMCC without GCC's camera AHB, to the MCLK controller
 //     without its AHB, to CCI0 or a CSID/TFE without TITAN_TOP and their clocks, to QUP2 SE1 without its clocks: a "stall", a
@@ -183,6 +184,7 @@ struct Board {
   unsigned loads = 0, stores = 0, quietStores = 0, cciStarts = 0;
   // injections
   bool titanStuck = false, rearAbsent = false, frontAbsent = false, sdaStuck = false, pllNoLock = false;
+  bool ignoreMclkRcgN = false;   // the 24 MHz MCLK RCG's ~(N-M) store does not hold
   bool requireMxc = false, mxcVoted = false;   // CAMCC stalls without MXC (the tablet's case is unknown: the strict model)
   uint16_t rearId = 0x38e1, frontId = 0x5632;
   int vrmFail = -1, vrmEnableTimeout = -1, vrmDisableFailure = -1, wrongMv = -1;
@@ -733,6 +735,7 @@ struct Board {
       r[kMclkCc + kMclkPll] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
       return;
     }
+    if (ignoreMclkRcgN && pa == kMclkCc + mclkRcg(1) + kRcgN) return;
     r[pa] = value;
   }
   bool isCbcr(uint64_t pa) const
@@ -1649,10 +1652,16 @@ struct TestOps {
            (cancelStep && !steps.empty() && steps.back() >= cancelStep);
   }
   void livePaced(uint64_t missing) { liveSkips += 1 + missing; }
-  void liveFrame(const uint8_t *, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
+  void liveFrame(const uint8_t *frame, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
   {
     CHECK(seq > liveSequence && sof > liveSOF);
-    CHECK((missing == 0 || expectMissing) && b.aupFifo.empty());
+    CHECK(missing == 0 || expectMissing);
+    CHECK(b.aupFifo.size() == 1);
+    if (!b.aupFifo.empty()) {
+      const uint64_t next = (uint64_t(b.aupFifo.front()) << 8) - kIovaWindowBase;
+      CHECK(next + result.frameBytes <= result.bytes);
+      CHECK((next == 0) != (frame == b.mem.data()));
+    }
     pixMissing += missing;
     liveSequence = seq;
     liveSOF = sof;
@@ -1968,6 +1977,11 @@ static void testRearMclk24()
   CHECK(!f.idOk && f.failure == Failure::pll && f.failedStep == -kStepMclk && f.cleanOff);
   for (unsigned i = 0; i < kRailCount; ++i) CHECK(r2.b.ldo[i].en == before2.at(0xf000000000ull + i) >> 8);
   CHECK(r2.b.v(kMclkCc + mclkRcg(1) + 4) == 0 && !(r2.b.v(kMclkCc + mclkBranch(1)) & kCbcrEnable));
+  // An RCG M/N store that does not read back as written fails the clock step: the RCG is verified, not assumed.
+  Rig r3;
+  r3.b.ignoreMclkRcgN = true;
+  const SensorResult bad = r3.run(Sensor::rear, po);
+  CHECK(!bad.idOk && bad.failure == Failure::rcg && bad.failedStep == -kStepMclk);
 }
 
 static void testFront()
@@ -2240,7 +2254,7 @@ static void testAllowlist()
   CHECK(!s.writable(kGcc + kGccQup2Vote) && !s.writable(kGcc + kGccCameraHfAxi) && !s.writable(tlmmCfg(16)) && !s.writable(tlmmCfg(8)));
   CHECK(!s.writable(kCamCc + kGdscTfe0) && !s.writable(kCamCc + kCcCsid) && !s.writable(kMclkCc + mclkBranch(0)));
   CHECK(!s.writable(kBlocks[0].pa) && !s.writable(kSmmu) && !s.writable(kCci0 + 0x1000) && !s.writable(kCci0 + 2));
-  CHECK(!s.writable(kCmdDb) && !s.writable(kRscDrv2));
+  CHECK(!s.writable(kCmdDb));
 }
 
 // The CCI master alone: packing, a 4-byte read, NACK recovery, a queue that never finishes.
@@ -2297,6 +2311,50 @@ static void testCci()
   CHECK(c.readReg(0x11, 0x0000, 2, out, 2) == CciResult::nack && c.resets == resets + 1);
   CHECK(c.readReg(0x10, 0x0000, 2, out, 2) == CciResult::ok && out[0] == 0x38);
   CHECK(c.write(0x10, w, 12) == CciResult::tooLong);
+}
+
+static void testCciWaitPastErrors()
+{
+  // An error can precede a halt/reset acknowledgement and remain set when it arrives.
+  struct DelayedAck {
+    uint32_t irq = 0, pending = 0;
+    unsigned halts = 0, resets = 0;
+    static uint32_t rd(void *ctx, uint32_t off)
+    {
+      return off == kCciIrqStatus ? static_cast<DelayedAck *>(ctx)->irq : 0;
+    }
+    static void wr(void *ctx, uint32_t off, uint32_t value, const char *)
+    {
+      auto &f = *static_cast<DelayedAck *>(ctx);
+      if (off == kCciIrqClear) {
+        CHECK(!f.pending);
+        f.irq &= ~value;
+      } else if (off == kCciQueueStart) {
+        f.irq |= cciNack(kCciMaster, 0) | cciQReport(kCciMaster, 0);
+      } else if (off == kCciHaltReq || off == kCciResetCmd) {
+        CHECK(!f.pending);
+        f.irq |= cciErrors(kCciMaster);
+        f.pending = off == kCciHaltReq ? cciHaltAck(kCciMaster) : kCciRstDone;
+      }
+    }
+    static void delay(void *ctx, unsigned)
+    {
+      auto &f = *static_cast<DelayedAck *>(ctx);
+      if (f.pending == cciHaltAck(kCciMaster)) ++f.halts;
+      if (f.pending == kCciRstDone) ++f.resets;
+      f.irq |= f.pending;
+      f.pending = 0;
+    }
+  } f;
+  CciMaster c(CciIo{&f, DelayedAck::rd, DelayedAck::wr, DelayedAck::delay});
+  CHECK(c.init(kCciXo400k) == CciResult::ok && f.resets == 1 && !f.irq);
+  const uint8_t bytes[] = {0x01, 0x00, 0x00};
+  CHECK(c.write(0x10, bytes, sizeof bytes) == CciResult::nack);
+  CHECK(f.halts == 1 && f.resets == 2 && !f.irq && (c.lastStatus & cciNack(kCciMaster, 0)));
+  f.irq = cciQReport(0, 0);   // the other master's interrupt survives auxiliary recovery
+  uint8_t out;
+  CHECK(c.readAuxReg(0x0c, 0x03, &out, 1) == CciResult::nack);
+  CHECK(f.halts == 2 && f.resets == 3 && f.irq == cciQReport(0, 0) && c.ready);
 }
 
 static void testCciAuxDeadline()
@@ -3121,7 +3179,7 @@ static void testAeV2Stream()
 
   L3Rig live;
   setScene(live);
-  live.ops.liveLimit = 12;
+  live.ops.liveLimit = 2 * 12;  // Same highlight settling time at native publication rate.
   options.live = true;
   const auto streaming = live.run(Sensor::front, options);
   CHECK(streaming.ok && streaming.cleanOff && streaming.aeVerdict == AeVerdict::converged && streaming.aeCount >= 2);
@@ -3249,7 +3307,7 @@ static void testLiveExposureSteps()
     const unsigned si = sensor == Sensor::rear ? 0 : 1;
     r.b.scene[si] = 20;
     unsigned phase = 0, phaseFrames = 0, lastAe = 0;
-    r.ops.liveLimit = 70;  // A failed transition remains bounded in the model.
+    r.ops.liveLimit = 2 * 70;  // Same exposure settling time as 70 publications at half rate.
     r.ops.liveHook = [&](const StreamResult &result) {
       const auto &facts = sensor == Sensor::rear ? kRearExposure : kFrontExposure;
       CHECK(result.exposure >= facts.eMin && result.exposure <= (si ? 2808u : 4266u));
@@ -3353,7 +3411,7 @@ static void testLiveFocus()
   opt.live = opt.rearFocus = true;
   opt.pattern = false;
   r.ops.focusRequest = 1023;
-  r.ops.liveLimit = 14;
+  r.ops.liveLimit = 2 * 14;  // Same lens travel time at 30 instead of 15 publications/s.
   const auto res = r.run(Sensor::rear, opt);
   CHECK(res.ok && res.cleanOff && res.bufferFreed && res.aeCount >= 3 && r.b.violations.empty());
   CHECK(r.b.focusWrites.size() == 5 + 1 + 64);
@@ -3386,9 +3444,9 @@ static void testFocusFailSoft()
     L3Rig r;
     r.b.focusFault = fault;
     r.ops.focusRequest = 700;
-    r.ops.liveLimit = 13;
+    r.ops.liveLimit = 2 * 13;  // Cover the same actuator timeout at full rate.
     const auto res = r.run(Sensor::rear, opt);
-    CHECK(res.ok && res.cleanOff && res.bufferFreed && r.ops.liveFrames == 13 && !r.b.smmuFaults && r.b.violations.empty());
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && r.ops.liveFrames == 2 * 13 && !r.b.smmuFaults && r.b.violations.empty());
     const bool wedged = fault == Board::FocusFault::noReset, moved = fault == Board::FocusFault::moveTimeout;
     CHECK(r.b.focusTraffic == (moved ? 7u + 44u : 1u));
     CHECK(r.b.focusRecoveries == 1 && (r.b.sensorAfterFocusFault != 0) == !wedged);
@@ -3570,8 +3628,59 @@ static void testIsp()
   }
 }
 
-// The private DMA address is consumed before copying; cancellation still
-// tears down the SMMU and rails. AE continues measuring after convergence.
+// adapted live target tests
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+static void testNativeRawTargets()
+{
+  StreamOptions opt;
+  opt.live = opt.ae = true;
+  opt.pattern = false;
+  for (Sensor sensor : {Sensor::front, Sensor::rear}) {
+    L3Rig r;
+    r.ops.liveLimit = 8; // Includes the next AE sample.
+    const unsigned bytes = sensor == Sensor::front ? 4080 * 1836 : 5104 * 3072;
+    const unsigned second = (bytes + (256u << 10) + 4095u) & ~4095u;
+    unsigned payloads = 0, partial = 0;
+    r.ops.invalidateHook = [&](const void *p, uint64_t n) {
+      const auto offset = static_cast<const uint8_t *>(p) - r.b.mem.data();
+      if (n == bytes) {
+        CHECK(offset == (payloads % 2 ? second : 0));
+        CHECK(payloads == r.ops.liveFrames && r.b.aupFifo.size() == 1);
+        ++payloads;
+      } else if (offset < bytes || (offset >= second && offset < second + bytes)) ++partial;
+    };
+    const auto res = r.run(sensor, opt);
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && !r.ops.liveSkips);
+    CHECK(res.liveTargets == 2 && res.bufDone == 8 && res.liveDrained == 1);
+    CHECK(payloads == 8 && !partial && res.aeCount >= 2);
+    CHECK(r.b.framesWritten == 9 && r.b.aupFifo.empty() && r.b.violations.empty());
+    CHECK(r.ops.liveSequence == 8);
+  }
+}
+
+static void testNativeRawFence()
+{
+  StreamOptions opt;
+  opt.live = true;
+  for (unsigned which : {0u, 1u}) {
+    L3Rig r;
+    r.ops.liveLimit = 3;
+    const unsigned bytes = 4080 * 1836, second = (bytes + (256u << 10) + 4095u) & ~4095u;
+    r.ops.invalidateHook = [&](const void *p, uint64_t) {
+      const unsigned at = which * second + bytes;
+      if (at < r.b.mem.size() && p == r.b.mem.data() + at) r.b.mem[at] = 0;
+    };
+    const auto res = r.run(Sensor::front, opt);
+    CHECK(res.failure == StreamFailure::guard && !res.bufferFreed && !res.cleanOff && !r.ops.liveFrames);
+  }
+  L3Rig r;
+  r.ops.liveLimit = 1;
+  r.ops.liveHook = [&](const StreamResult &) { r.b.sensorMute = true; };
+  const auto res = r.run(Sensor::front, opt);
+  CHECK(res.failure == StreamFailure::frameTimeout && !res.bufferFreed && !res.cleanOff && res.wmStopped);
+}
+
 static void testLiveStream()
 {
   L3Rig r;
@@ -3582,14 +3691,14 @@ static void testLiveStream()
   opt.aeTarget = 236;
   const auto result = r.run(Sensor::front, opt);
   CHECK(result.ok && result.cleanOff && result.bufferFreed);
-  CHECK(r.ops.liveFrames == 8 && r.ops.liveSkips >= 6 && result.aeCount >= 2);
+  CHECK(r.ops.liveFrames == 8 && !r.ops.liveSkips && result.aeCount >= 2);
   CHECK(result.aeVerdict == AeVerdict::converged && r.b.smmuFaults == 0 && r.b.violations.empty());
   // Cross avf5's frame/AE counts and run the complete reporting path under the
   // host sanitizers as well; the old finite log arrays must remain bounded.
   L3Rig longRun;
-  longRun.ops.liveLimit = 80;
+  longRun.ops.liveLimit = 160;
   const auto longResult = longRun.run(Sensor::front, opt);
-  CHECK(longResult.ok && longResult.bufDone >= 151 && longResult.aeCount >= 26);
+  CHECK(longResult.ok && longResult.bufDone == 160 && longResult.aeCount >= 26);
   CHECK(longRun.ops.logIndex("csiphy4 status 0-10 at the end:") >= 0 && longRun.b.violations.empty());
 }
 
@@ -3665,7 +3774,7 @@ static void testStreamDmaLifetime()
     const auto result = r.run(sensor, opt);
     CHECK(result.ok && result.cleanOff && result.bufferFreed);
     CHECK(r.ops.liveFrames == 3 && result.pa == r.b.memPa);
-    CHECK(result.bytes == (sensor == Sensor::rear ? 16u << 20 : 8u << 20) && r.b.mem.size() == result.bytes);
+    CHECK(result.bytes == (sensor == Sensor::rear ? 32u << 20 : 16u << 20) && r.b.mem.size() == result.bytes);
     CHECK(r.b.allocs == ++streams && r.b.frees == streams && r.b.violations.empty());
     // This is the one-boot evidence contract consumed by the tablet spec.
     // A missing completion marker must fail here, before spending a boot.
@@ -3736,7 +3845,7 @@ static void testLiveDmaFence()
     L3Rig r;
     r.ops.cancelDelayUs = 10000;   // cancellation before the first 33 ms completion
     const auto result = r.run(Sensor::front, opt);
-    CHECK(result.ok && result.cleanOff && result.bufDone == 1 && r.ops.liveFrames == 0);
+    CHECK(result.ok && result.cleanOff && result.bufDone == 0 && result.liveDrained == 1 && r.ops.liveFrames == 0);
     CHECK(result.streamUs > r.ops.cancelDelayUs && result.streamUs < 1000000 && r.b.violations.empty());
   }
   for (bool stuck : {false, true}) {
@@ -4154,7 +4263,6 @@ static void testPllStandbyReopen()
 {
   for (const auto sensor : {Sensor::rear, Sensor::front}) {
     L3Rig r;
-    r.ops.reserveDma();
     const bool rear = sensor == Sensor::rear;
     const uint64_t m = kMclkCc + kMclkPll, c = kCamCc + kCcPll0, t = kCamCc + pix::kTfe[rear ? 0 : 1].pll;
     r.b.r[m + 0x18] = 0x12345678;
@@ -4209,17 +4317,22 @@ static void testAntiBanding()
 
 static void testLiveControlFailure()
 {
-  for (bool pixel : {false, true}) {
+  // The RAW path has queued the opposite target when the write fails: drained by its frame, or, with a sensor that went silent,
+  // ended by the ordinary stop.
+  for (unsigned kind : {0u, 1u, 2u}) {
+    const bool pixel = kind == 1, silent = kind == 2;
     L3Rig r;
     auto opt = pixOptions();
     opt.pix = pixel;
     r.ops.liveLimit = 12;
     r.b.scene[0] = 20;
+    r.ops.liveHook = [&](const StreamResult &) { r.b.sensorMute = silent; };
     r.ops.stepHook = [&](int step) { if (step == kStepL3Stream) r.b.rejectLiveControl = true; };
     const auto res = r.run(Sensor::rear, opt);
     CHECK(!r.b.rejectLiveControl && res.sensor.sensorWriteFailures == 1);
     CHECK(!res.ok && res.aeVerdict == AeVerdict::failed && res.failedStep == -kStepL3Stream && res.failure == StreamFailure::table);
     CHECK(res.cleanOff && res.bufferFreed && r.b.violations.empty() && !r.b.smmuFaults);
+    CHECK(res.liveDrained == (kind == 0) && (pixel || r.ops.liveFrames == 1));
   }
 }
 
@@ -4234,7 +4347,7 @@ static void testMainsReplay()
     r.b.mains = hz;
     r.b.kFrameUs = 31884; // donor off-nominal cadence
     r.b.scene[rear ? 0 : 1] = 20;
-    r.ops.liveLimit = pixel ? 60 : 30;
+    r.ops.liveLimit = 60;
     const auto &facts = rear ? kRearExposure : kFrontExposure;
     uint32_t before = 0;
     double residual = 0;
@@ -4273,8 +4386,9 @@ static void testMeterInvalidation()
     unsigned partial = 0, full = 0, last = 0;
     r.ops.invalidateHook = [&](const void *p, uint64_t bytes) {
       const auto offset = uintptr_t(p) - uintptr_t(r.b.mem.data());
-      if (offset >= 5104 * 3072 || r.ops.steps.back() != kStepL3Stream) return;
-      if (offset || bytes != 5104 * 3072) ++partial;
+      constexpr uintptr_t payload = 5104 * 3072, second = (payload + (256u << 10) + 4095u) & ~uintptr_t(4095);
+      if (r.ops.steps.back() != kStepL3Stream || (offset >= payload && (!live || offset < second || offset >= second + payload))) return;
+      if ((offset && offset != second) || bytes != payload) ++partial;
       else {
         CHECK(last != r.b.framesWritten);
         last = r.b.framesWritten;
@@ -4283,7 +4397,7 @@ static void testMeterInvalidation()
     };
     const auto res = r.run(Sensor::rear, opt);
     CHECK(res.ok && res.cleanOff && res.aeCount && !partial);
-    CHECK(live ? full >= r.ops.liveFrames && full <= r.ops.liveFrames + res.aeCount : full == res.aeCount);
+    CHECK(full == (live ? r.ops.liveFrames : res.aeCount));
   }
 }
 
@@ -4760,58 +4874,35 @@ static void testPixFallback()
   }
 }
 
-// The RSC transaction itself (CameraRpmh.h, which the board model's vrm callbacks run), over a register model like
-// bt_bringup_host.cpp's: completion is the TCS's own IRQ_STATUS bit only (GH6 a, PianoRpmhIrqOnly.h) — a stale CMD_STATUS
-// (every command reads kCmdCompleted, the IRQ bit clear) is polled to the deadline and never believed, the TCS is left and
-// skipped afterwards; rsc.irqOnly=0 (piano-rpmh-irq-only=0, the A/B's old side) still takes it; an IRQ bit that sets
-// completes at once and is cleared again by the reclaim.
-struct RpmhModel {
-  std::map<uint32_t, uint32_t> regs;
-  pianokeyboard::RscLayout l = pianokeyboard::rscLayout(0x00030000);
-  bool complete = true;
-  bool staleCmdStatus = false;
-  unsigned triggers = 0, sleeps = 0;
-};
-
+// One camera request is one batch of the kernel's RPMh transport (PianoRpmhVote.h; the transport's own test is
+// tooling/k27/test-piano-suspend.py): full addresses, every word waited for, its answer the caller's.
+static std::vector<piano_rpmh_cmd> gBatch;
+static unsigned gBatches;
+static int gKernReturn;
+extern "C" int piano_rpmh_write_batch(uint32_t state, const piano_rpmh_cmd *cmds, uint32_t count)
+{
+  ++gBatches;
+  CHECK(state == 0);
+  gBatch.assign(cmds, cmds + count);
+  return gKernReturn;
+}
 static void testRpmh()
 {
-  RpmhModel m;
-  for (unsigned t = 0; t < 3; ++t) m.regs[m.l.tcsStride * t + m.l.status] = 1;
-  RscIo io;
-  io.ctx = &m;
-  io.rd = [](void *c, uint32_t off) {
-    RpmhModel *x = static_cast<RpmhModel *>(c);
-    auto it = x->regs.find(off);
-    return it == x->regs.end() ? 0u : it->second;
-  };
-  io.wr = [](void *c, uint32_t off, uint32_t v) {
-    RpmhModel *x = static_cast<RpmhModel *>(c);
-    x->regs[off] = v;
-    for (unsigned t = 0; t < 3; ++t) {
-      const uint32_t at = x->l.tcsStride * t;
-      if (off == at + x->l.control && v == (kAmcEnable | kAmcTrigger)) {
-        ++x->triggers;
-        x->regs[at + x->l.status] = x->complete;
-        if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
-        if (x->staleCmdStatus) x->regs[at + x->l.cmdData + 4] = kCmdCompleted;
-      }
-      if (off == x->l.irqClear) x->regs[x->l.irqStatus] &= ~v;
-    }
-  };
-  io.sleepMs = [](void *c, unsigned) { ++static_cast<RpmhModel *>(c)->sleeps; };
-  Rsc rsc;
-  rsc.layout = m.l;
-  VrmResult res;
-  const RpmhCmd cmd = {0x30104, 1};
-  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == 0 && res.tcs == 2 && res.done && m.triggers == 1 && (res.irq & 4u));
-  CHECK(m.regs[m.l.tcsStride * 2 + m.l.cmdAddr] == 0x30104 && !(m.regs[m.l.irqStatus] & 4u));   // reclaimed, IRQ bit cleared
-  m.complete = false;
-  m.staleCmdStatus = true;
-  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == -60 && res.tcs == 2 && rsc.stuck[2] && !res.done && res.irq == 0);
-  CHECK(res.waited == kTcsPollMs && res.status[0] == kCmdCompleted && m.sleeps == kTcsPollMs);   // the stale word never believed
-  rsc.irqOnly = 0;
-  CHECK(rpmhSend(rsc, io, &cmd, 1, res) == 0 && res.tcs == 1 && res.done && res.irq == 0);   // the old OR rule takes it
-  CHECK(vrmSend(rsc, io, 0x30100, nullptr, 0, res) == -22 && rpmhSend(rsc, io, nullptr, 1, res) == -22);
+  const VrmCmd rail[2] = {{0, 1800}, {4, 1}};
+  CHECK(vrmSend(0x40100, rail, 2) == 0 && gBatches == 1 && gBatch.size() == 2);
+  CHECK(gBatch[0].addr == 0x40100 && gBatch[0].data == 1800 && gBatch[0].wait && gBatch[1].addr == 0x40104 && gBatch[1].data == 1 &&
+        gBatch[1].wait);
+  const RpmhCmd arc[2] = {{0x30040, 4}, {0x50044, 0x60000001}};
+  CHECK(rpmhSend(arc, 2) == 0 && gBatches == 2 && gBatch[0].addr == 0x30040 && gBatch[1].data == 0x60000001);
+  gKernReturn = 49;
+  CHECK(rpmhSend(arc, 2) == -60);
+  gKernReturn = 6;
+  CHECK(rpmhSend(arc, 1) == -16);
+  gKernReturn = 0;
+  const unsigned sent = gBatches;
+  const RpmhCmd none = {0, 1};
+  CHECK(vrmSend(0x40100, nullptr, 0) == -22 && vrmSend(0, rail, 1) == -22 && rpmhSend(nullptr, 1) == -22 && rpmhSend(&none, 1) == -22 &&
+        gBatches == sent);
 }
 
 static void testPlan()
@@ -4919,7 +5010,7 @@ static void testIrqFrames()
     const StreamResult res = irqRun(r, k, 40);
     CHECK(res.ok && irqClean(r, res) && r.ops.liveFrames == 40);
     // One buffer-done interrupt a frame, all delivered; nothing lost, late or stalled.
-    CHECK(res.irq.done == res.bufDone + res.lateFrames && res.stalls == 0 && res.restarts == 0 && res.irqLost == 0);
+    CHECK(res.irq.done == res.bufDone + res.liveDrained + res.lateFrames && res.stalls == 0 && res.restarts == 0 && res.irqLost == 0);
     CHECK(res.irq.empty == 0 && res.irq.offClock == 0 && res.irq.dropped == 0 && res.errorFrames == 0 && res.badFrames == 0);
     CHECK(r.b.irqEdges[k.line] == res.irq.interrupts);
     for (unsigned n = 0; n < kCsidIrqCount; ++n) CHECK(n == k.line || r.b.irqEdges[n] == 0);
@@ -4999,11 +5090,13 @@ static void testIrqStall()
     CHECK(irqRun(r, k, 3).ok);
     // A guard changed while no frame came is found at the stall, before anything is restarted.
     L3Rig bad;
-    atFrame(bad, 10, [&] {
+    auto damage = [&](const StreamResult &result) {
+      if (bad.ops.liveFrames != 10) return;
       bad.b.sensorMute = true;
-      std::fill(bad.b.mem.end() - 65536, bad.b.mem.end(), uint8_t(0x19));
-      std::fill(bad.b.mem.begin() + (8 << 20) - 65536, bad.b.mem.begin() + (8 << 20), uint8_t(0x19));
-    });
+      bad.b.mem.at(result.frameBytes) = 0x19;
+    };
+    bad.ops.liveHook = damage;
+    bad.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &res) { damage(res); };
     const StreamResult hurt = irqRun(bad, k, 20);
     CHECK(!hurt.ok && hurt.failure == StreamFailure::guard && hurt.restarts == 0 && !hurt.bufferFreed && bad.b.allocs == bad.b.frees + 1);
   }
@@ -5096,12 +5189,12 @@ int main(int argc, char **argv)
   static const Test tests[] = {
   T(testInvalidWindow), T(testUnsafeDiagnosticStop), T(testRpmh), T(testModeLayouts), T(testStartUnwind), T(testSurvey),
   T(testRearCci), T(testRearGpio), T(testRearMclk24), T(testFront), T(testFrontCamss), T(testFailures), T(testTabletC1),
-  T(testAllowlist), T(testCci), T(testCciAuxDeadline), T(testTables), T(testFrameStats), T(testL3Allowlist), T(testL3Rear),
+  T(testAllowlist), T(testCci), T(testCciWaitPastErrors), T(testCciAuxDeadline), T(testTables), T(testFrameStats), T(testL3Allowlist), T(testL3Rear),
   T(testL3Variants), T(testL3Failures), T(testL3Stops), T(testSmmuRules), T(testSmmuOasGate), T(testL3Teardown),
   T(testL3Diagnostics), T(testExposureLoop), T(testAeHighlightBoundary), T(testAeV2Highlights), T(testAeV2Damping),
   T(testAeV2Bounds), T(testAeV2Stream), T(testLiveShutterGrid), T(testLiveHighlightMeter), T(testExposureSwitchReset),
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
-  T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testStreamDmaLifetime),
+  T(testNativeRawTargets), T(testNativeRawFence), T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testStreamDmaLifetime),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
   T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),

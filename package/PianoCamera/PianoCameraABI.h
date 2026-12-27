@@ -93,7 +93,7 @@ typedef struct {
   uint64_t produced, dropped, paced;
 } PianoCameraLiveStatus;
 
-// What Wait will deliver, asked before Start on any open connection (no stream needed): `pix` 0 = RAW10 at about 15 frames a
+// What Wait will deliver, asked before Start on any open connection (no stream needed): `pix` 0 = RAW10 at about 30 frames a
 // second (the layouts above), 1 = NV12 width x height at `fps` from the hardware ISP. A kext without this selector answers
 // kIOReturnUnsupported or kIOReturnNotPrivileged: RAW. The answer can change from 1 to 0 once per boot (the pixel path failed to
 // start: the kext falls back to RAW for the rest of the boot); a provider that advertised formats for the other answer restarts.

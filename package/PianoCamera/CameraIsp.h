@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoCamera's first software ISP (docs/drivers/camera.md section 4.4, its first version): one RAW10 MIPI-packed frame to 8-bit
-// sRGB at a reduced size, on the CPU, in user space (tooling/native/piano-camera-grab; later the camera extension). Plain C (C99 and
+// sRGB at a reduced size, on the CPU, in user space (tooling/native/piano-camera-grab; the extension shares the sRGB table). Plain C (C99 and
 // C++), no allocation: the caller gives the work buffer (3 floats per output pixel).
 //   each 2x2 Bayer quad is one pixel (R, the mean of its two G, B), `scale` x `scale` quads averaged into one output pixel; the
 //   black level subtracted; grey-world white balance (each channel's mean brought to green's, the gains within 1/4..4); a digital
@@ -8,6 +8,7 @@
 //   sRGB transfer curve. Output w = width / 2 / scale, h = height / 2 / scale, RGB bytes row by row.
 #pragma once
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -40,6 +41,27 @@ static inline uint8_t pianoSrgb8(float v)
   if (v >= 1.f) return 255;
   const float s = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.f / 2.4f) - 0.055f;
   return (uint8_t)(s * 255.f + 0.5f);
+}
+
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// IEC 61966-2-1 sRGB max slope is 12.92 * 255 = 3294.6 codes/unit on [0, 0.0031308];
+// 4096 steps cap nearest-entry input error at 1/8192 (~0.402 code), guaranteeing <= 1 LSB.
+enum { kPianoSrgbSteps = 4096 };
+static uint8_t pianoSrgbLut[kPianoSrgbSteps + 1];
+static inline void pianoSrgbInit(void)
+{
+  for (uint32_t i = 0; i <= kPianoSrgbSteps; ++i) pianoSrgbLut[i] = pianoSrgb8((float)i / (float)kPianoSrgbSteps);
+}
+static inline const uint8_t *pianoSrgbTable(void)
+{
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, pianoSrgbInit);
+  return pianoSrgbLut;
+}
+static inline uint32_t pianoSrgbIndex(float v)  // NaN and negatives map to 0, >= 1 to kPianoSrgbSteps.
+{
+  return !(v > 0.f) ? 0u : v >= 1.f ? (uint32_t)kPianoSrgbSteps : (uint32_t)(v * (float)kPianoSrgbSteps + 0.5f);
 }
 
 typedef struct {
@@ -125,8 +147,10 @@ static inline int pianoIsp(const uint8_t *raw, size_t rawBytes, uint32_t width, 
     }
   float k = 0.92f * 1023.f / (float)(p99 + 1);
   st->digital = k < 1.f ? 1.f : k > 16.f ? 16.f : k;
+  const uint8_t *lut = pianoSrgbTable();
   for (uint64_t i = 0; i < n; ++i)
-    for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = pianoSrgb8(work[i * 3 + ch] * st->gain[ch] * st->digital / full);
+    for (int ch = 0; ch < 3; ++ch)
+      rgb[i * 3 + ch] = lut[pianoSrgbIndex(work[i * 3 + ch] * st->gain[ch] * st->digital / full)];
   st->width = ow;
   st->height = oh;
   return 0;
