@@ -5,7 +5,7 @@ Terms in LICENSE.full-still-1227. Local GPL-2.0-or-later headers remain in place
 
 drivers/soc/display/Sm8750Dpu/ to package/PianoDpu/
 DpuTiming.h, DpuHw.h, DpuCold.h -> DpuStill.h and the guarded timing words.
-DpuFlip.h/.cpp, DpuFlipKernel.h, Sm8750DpuFlipClient.h -> DpuStill.h,
+DpuFlip.h/.cpp, DpuFlipKernel.h, Sm8750DpuFlipClient.h, Sm8750Dpu.cpp -> DpuStill.h,
 DpuFlip.h/.cpp, DpuFlipKernel.h, DpuSlices.cpp and PianoDpu.cpp.
 tests/dpu_flip_host.cpp and tests/dpu_refresh_host.cpp -> tests/full_still_1227.h.
 drivers/common/include/Sm8750DpuSteady.h -> package/include/PianoDpuSteady.h.
