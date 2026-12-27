@@ -287,12 +287,64 @@ pixel_reads(const char *path)
    return wrong;
 }
 
+/* Halves and bytes stored to threadgroup memory: every byte a store names, and no other, whoever
+ * stores the rest of the word, and no atomic on the way. */
+static unsigned
+tile_fields(const char *path)
+{
+   static struct model m;
+   const uint32_t local[3] = {8, 1, 1};
+   unsigned wrong = 0;
+   for (unsigned run = 0; run < 6; ++run) {
+      const struct kernel k = build(path, "tile_fields", local, run & 1 ? UINT32_MAX : 0, 0, NULL, 0);
+      uint32_t step = run / 2, out[72], want[72];
+      uint8_t in[32];
+      for (unsigned i = 0; i < ARRAY_SIZE(in); ++i)
+         in[i] = 0x35 + 0x4b * i;
+      memset(want, 0xa5, 64 * 4);
+      memset(want + 64, 0x5a, 8 * 4);
+      uint16_t *const shorts = (uint16_t *)want;
+      uint8_t *const bytes = (uint8_t *)want;
+      for (unsigned lane = 0; lane < 8; ++lane) {
+         for (unsigned i = 0; i < 2; ++i) {
+            shorts[lane * 16 + i * 2] = _mesa_float_to_half(in[lane * 4 + i] & 15);
+            shorts[lane * 16 + i * 2 + 1] = _mesa_float_to_half((in[lane * 4 + i] >> 4) * 0.5f);
+         }
+         for (unsigned i = 0; i < 3; ++i)
+            shorts[lane * 16 + 4 + i * step] = in[lane * 4 + i] * 257 + i;
+         for (unsigned i = 0; i < 4; ++i)
+            bytes[lane * 32 + 20 + ((i * 3 + lane) & 7)] = in[lane * 4 + i];
+         shorts[lane * 16 + 14 + (lane & 1)] = 0;
+         shorts[128 + lane] = 0x1100 * lane + 7;
+         bytes[272 + lane] = 0x30 + lane;
+      }
+      memset(out, 0xff, sizeof(out));
+      model_begin(&m, received, k.subgroup, k.views);
+      model_buffer(&m, 0, in, sizeof(in));
+      model_buffer(&m, 1, out, sizeof(out));
+      model_buffer(&m, 2, &step, sizeof(step));
+      model_group(&m, 0, 0, 0);
+      model_end(&m);
+      for (unsigned i = 0; i < ARRAY_SIZE(out); ++i)
+         if (out[i] != want[i]) {
+            fprintf(stderr, "tile-fields: step %u, word %u is %08x, not %08x\n", step, i, out[i], want[i]);
+            wrong++;
+         }
+      if (m.atomics) {
+         fprintf(stderr, "tile-fields: %llu atomics\n", (unsigned long long)m.atomics);
+         wrong++;
+      }
+   }
+   return wrong;
+}
+
 int
 main(int argc, char **argv)
 {
    CHECK(argc == 3);
    glsl_type_singleton_init_or_ref();
-   const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) : pixel_reads(argv[2]);
+   const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) :
+                          !strcmp(argv[1], "tile-fields") ? tile_fields(argv[2]) : pixel_reads(argv[2]);
    ralloc_free(received);
    glsl_type_singleton_decref();
    printf("%s: %u wrong\n", argv[1], wrong);

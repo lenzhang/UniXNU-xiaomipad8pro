@@ -72,7 +72,7 @@ struct model {
    uint8_t view[PIANO_DIRECT_BINDINGS];              /* bindless buffer view -> slot */
    struct model_texture *heap[MODEL_HEAP];           /* texture, and its sampler one above */
    int ulps;                                         /* added to every inexact reciprocal; 0: as measured */
-   uint64_t instructions, samples, stores;
+   uint64_t instructions, samples, stores, atomics;
 };
 
 static uint64_t
@@ -363,6 +363,7 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       memcpy(p, &next, 4);
       out->c[0] = old;
       m->stores++;
+      m->atomics += shared;
       return;
    }
    case nir_intrinsic_load_ssbo: {
@@ -387,6 +388,7 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       const unsigned size = in->src[0].ssa->bit_size / 8;
       const uint32_t at = b->c[0].u32 + nir_intrinsic_base(in);
       MODEL_CHECK(at + in->src[0].ssa->num_components * size <= MODEL_SHARED);
+      MODEL_CHECK(!(at % size));
       u_foreach_bit(i, nir_intrinsic_write_mask(in))
          memcpy(m->shared + at + i * size, &a->c[i], size);
       return;
