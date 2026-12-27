@@ -22,6 +22,7 @@
 API_AVAILABLE_BEGIN(macos(26.0))
 
 #include "DirectMetal4Tensor.inc"
+#include "DirectMetal4TensorBlit.inc"
 
 namespace {
 
@@ -1053,17 +1054,20 @@ struct Direct4Replay {
 { DIRECT4_COPY(copyIndirectCommandBuffer:source sourceRange:range destination:destination destinationIndex:index) }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
 { DIRECT4_COPY(optimizeIndirectCommandBuffer:buffer withRange:range) }
-#undef DIRECT4_COPY
-
-// This device has no tensors, and builds acceleration structures from Metal 3 descriptors only.
-#define DIRECT4_REFUSED(what) { [self fail:@"Metal 4 " what " is not supported"]; }
 - (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents*)from sourceDimensions:(MTLTensorExtents*)size
               toTensor:(id<MTLTensor>)destination destinationOrigin:(MTLTensorExtents*)to
- destinationDimensions:(MTLTensorExtents*)extent DIRECT4_REFUSED("tensor copy")
+ destinationDimensions:(MTLTensorExtents*)extent
+{ DIRECT4_COPY(copyFromTensor:source sourceOrigin:from sourceDimensions:size toTensor:destination
+               destinationOrigin:to destinationDimensions:extent) }
 - (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents*)from sourceDimensions:(MTLTensorExtents*)size
            sourcePlane:(MTLTensorPlaneType)sourcePlane toTensor:(id<MTLTensor>)destination destinationOrigin:(MTLTensorExtents*)to
  destinationDimensions:(MTLTensorExtents*)extent destinationPlane:(MTLTensorPlaneType)plane
-    API_AVAILABLE(macos(27.0)) DIRECT4_REFUSED("tensor copy")
+    API_AVAILABLE(macos(27.0))
+{ DIRECT4_COPY(copyFromTensor:source sourceOrigin:from sourceDimensions:size sourcePlane:sourcePlane toTensor:destination
+               destinationOrigin:to destinationDimensions:extent destinationPlane:plane) }
+#undef DIRECT4_COPY
+
+#define DIRECT4_REFUSED(what) { [self fail:@"Metal 4 " what " is not supported"]; }
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)structure descriptor:(MTL4AccelerationStructureDescriptor*)descriptor
                      scratchBuffer:(MTL4BufferRange)scratch DIRECT4_REFUSED("acceleration structure build")
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source descriptor:(MTL4AccelerationStructureDescriptor*)descriptor

@@ -2,6 +2,8 @@
 // Host buffers only. No Metal device, allocation service or queue.
 #import <Metal/Metal.h>
 #include <array>
+#include <deque>
+#include "DirectCommandArena.hpp"
 #include <cassert>
 #include <stdexcept>
 #include <vector>
@@ -12,8 +14,12 @@ namespace native = piano::a830;
 static unsigned failures;
 void piano::direct::record_failure(FailureReason, const char*) noexcept { ++failures; }
 struct DirectRange {
+    uintptr_t allocation;
     size_t offset, length;
-    DirectRange region(size_t start, size_t size) const { return {start, size}; }
+    bool overlaps(DirectRange other) const {
+        return allocation == other.allocation && offset < other.offset + other.length && other.offset < offset + length;
+    }
+    DirectRange region(size_t start, size_t size) const { return {allocation, start, size}; }
 };
 @interface NAMDirectResource : NSObject
 @property(strong) id<MTLDevice> device;
@@ -27,10 +33,25 @@ struct DirectRange {
 - (DirectRange)directRange { return {}; }
 @end
 
+namespace render {
+struct BufferView { NSMutableData* data; size_t offset, length; };
+struct Blit {
+    BufferView source, destination;
+    uint32_t row_bytes, rows, source_pitch, destination_pitch;
+    uint8_t fill;
+    bool byte_granular;
+};
+}
 @interface NAMDirectBuffer : NAMDirectResource <MTLBuffer>
 @property(strong) NSMutableData* bytes;
 @end
 @implementation NAMDirectBuffer
+- (DirectRange)directRange { return {uintptr_t(self.bytes.mutableBytes), 0, self.length}; }
+- (render::BufferView)viewAt:(NSUInteger)start length:(NSUInteger)length
+{
+    assert(start < self.length && length <= self.length - start);
+    return {self.bytes, start, length};
+}
 - (NSUInteger)length { return self.bytes.length; }
 - (void*)contents { return self.resourceOptions & MTLResourceStorageModePrivate ? nullptr : self.bytes.mutableBytes; }
 @end
@@ -55,10 +76,103 @@ static MTLTensorExtents* ext(std::initializer_list<NSInteger> values)
     return [[MTLTensorExtents alloc] initWithRank:values.size() values:values.begin()];
 }
 
+@interface NAMDirectBlitEncoder : NSObject {
+@public
+    std::vector<render::Blit> ops;
+}
+@property(strong) id<MTLDevice> device;
+@property bool ended;
+@property bool failed;
+@end
+@implementation NAMDirectBlitEncoder
+- (void)fail:(NSString*)why { self.failed = true; }
+- (void)recordBlit:(const render::Blit&)op source:(id)src destination:(id)dst
+{
+    assert(src && dst && op.byte_granular && op.source.length == op.row_bytes + (op.rows - 1) * op.source_pitch);
+    ops.push_back(op);
+}
+- (void)execute
+{
+    assert(!self.failed);
+    for (const auto& op : ops)
+        for (size_t i = 0; i < op.rows; ++i)
+            memcpy(static_cast<char*>(op.destination.data.mutableBytes) + op.destination.offset + i * op.destination_pitch,
+                   static_cast<const char*>(op.source.data.bytes) + op.source.offset + i * op.source_pitch, op.row_bytes);
+    ops.clear();
+}
+@end
+#include "DirectMetal4TensorBlit.inc"
+@class NAMDirectTable, NAMDirectTexture, NAMDirectSampler, NAMDirectCounterHeap;
+enum class DirectSamplePoint {};
+struct Direct4Replay {
+    NAMDirectBlitEncoder* target;
+    NAMDirectBlitEncoder* copies() { return target; }
+};
+#include "record.inc"
+@interface Recording : NSObject {
+@public
+    Direct4Recording* _recording;
+    Direct4Part* _part;
+    MTLStages _stages;
+}
+@end
+@implementation Recording
+- (bool)records { return true; }
+#include "copies.inc"
+@end
+
+static void copies(Device* device)
+{
+    auto* d = [MTLTensorDescriptor new];
+    d.dataType = MTLTensorDataTypeUInt8;
+    d.usage = MTLTensorUsageCompute;
+    d.dimensions = ext({3, 2});
+    d.strides = ext({1, 5});
+    auto b = [device newBufferWithLength:12 options:MTLResourceStorageModeShared];
+    auto c = [device newBufferWithLength:12 options:MTLResourceStorageModeShared];
+    auto src = [b newTensorWithDescriptor:d offset:1 error:nil];
+    auto mid = [c newTensorWithDescriptor:d offset:2 error:nil];
+    d.dimensions = ext({6});
+    d.strides = nil;
+    auto dst = [device newTensorWithDescriptor:d error:nil];
+    auto* blit = [NAMDirectBlitEncoder new];
+    blit.device = device;
+    Direct4Recording recording;
+    auto* encoder = [Recording new];
+    encoder->_recording = &recording;
+    encoder->_part = &recording.parts.emplace_back();
+    [encoder copyFromTensor:src sourceOrigin:ext({0, 0}) sourceDimensions:ext({3, 2}) toTensor:mid
+          destinationOrigin:ext({0, 0}) destinationDimensions:ext({3, 2})];
+    [encoder copyFromTensor:mid sourceOrigin:ext({0, 0}) sourceDimensions:ext({3, 2}) sourcePlane:MTLTensorPlaneTypeData
+                   toTensor:dst destinationOrigin:ext({0}) destinationDimensions:ext({6}) destinationPlane:MTLTensorPlaneTypeData];
+    assert(encoder->_stages == MTLStageBlit && blit->ops.empty());
+    Direct4Replay replay{blit};
+    for (auto* op = encoder->_part->first; op; op = op->next)
+        op->run(op, replay);
+    assert(blit->ops.size() == 3 && blit->ops.front().rows == 2);
+    // Simulate an earlier producer writing only after recording and replay.
+    memcpy(b.contents, ".abc..def...", 12);
+    [blit execute];
+    char out[6];
+    [dst getBytes:out strides:ext({1}) fromSliceOrigin:ext({0}) sliceDimensions:ext({6})];
+    assert(!memcmp(c.contents, "\0\0abc\0\0def\0\0", 12) && !memcmp(out, "abcdef", 6));
+    [blit copyFromTensor:dst sourceOrigin:ext({0}) sourceDimensions:ext({5}) toTensor:dst
+       destinationOrigin:ext({1}) destinationDimensions:ext({5})];
+    assert(blit->ops.size() == 2);
+    [blit execute];
+    [dst getBytes:out strides:ext({1}) fromSliceOrigin:ext({0}) sliceDimensions:ext({6})];
+    assert(!memcmp(out, "aabcde", 6));
+    [blit copyFromTensor:dst sourceOrigin:ext({0}) sourceDimensions:ext({4}) toTensor:dst
+       destinationOrigin:ext({1}) destinationDimensions:ext({5})];
+    assert(blit.failed && blit->ops.empty());
+    puts("recorded copies=2 pitched+reshape=abcdef overlap=aabcde rejected=1");
+}
+
 int main()
 {
     @autoreleasepool {
         auto* device = [Device new];
+        copies(device);
         auto* d = [MTLTensorDescriptor new];
         d.dataType = MTLTensorDataTypeUInt16;
         d.dimensions = ext({4, 3, 2});
