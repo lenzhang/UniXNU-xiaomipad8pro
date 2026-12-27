@@ -94,7 +94,7 @@
     ],
     "entry": "com.unixnu.driver.PianoPower",
     "hex": [
-      "698645f96a8e45f93f010aeb8900005416008052"
+      "69 ?? ?? f9 6a ?? ?? f9 3f 01 0a eb 89 00 00 54 16 00 80 52"
     ],
     "section": [
       "__TEXT_EXEC",
@@ -243,7 +243,7 @@
       "__cstring"
     ],
     "strings": [
-      "terminal Demt session %u token %llu request %llu unacknowledged"
+      "terminal %s session %u token %llu request %llu unacknowledged"
     ]
   },
   "RAM Data split I/O": {
