@@ -110,6 +110,10 @@ static int piano_pm_call(int fn, unsigned state, uint64_t pa, unsigned cpu)
 	++calls;
 	return retry_ok && state == 4 ? 0 : rc;
 }
+#define ml_get_max_cpu_number() (MAX_CPUS - 1)
+#define piano_rpmh_line(buf,len) 0
+#define piano_llcc_line(buf,len) 0
+static uint64_t piano_psci_version = 0x10001;
 #include "entry.inc"
 
 static void enter(unsigned cpu, unsigned us, unsigned want)
@@ -174,6 +178,11 @@ int main(int argc, char **argv)
 		    (unsigned long long)piano_idle[i].residency_abs[1], piano_idle[i].table[1].exit_us, param, arm);
 		CHECK(piano_idle[i].table[1].exit_us == (i < 6 ? 129u : 130u));
 	}
+	char status[4096];
+	size_t bytes = piano_cpuidle_format(status, sizeof(status));
+	CHECK(bytes < sizeof(status) && bytes == strlen(status));
+	CHECK(strstr(status, "level 1 of 1 (prime cores 1, others 1), OS-initiated mode") == status);
+	printf("%s", status);
 	piano_latency_us = 129;
 	enter(2, 1000, 4);
 	enter(6, 1000, 0);

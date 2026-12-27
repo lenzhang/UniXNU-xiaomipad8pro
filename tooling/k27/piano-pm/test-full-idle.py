@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='full-idle-') as tmp:
     names = ['piano_cpuidle_level', 'piano_cpuidle_set_level', 'piano_iw_set_ceiling', 'piano_pm_domains_setup',
              'piano_idle_start_mode', 'piano_cpuidle_start', 'piano_cpuidle_init', 'piano_idle_cpu_setup',
              'piano_domain_until', 'piano_idle_pick', 'piano_idle_do', 'piano_iw_gate_now', 'piano_iw_work_waiting',
-             'piano_cpuidle_enter']
+             'piano_cpuidle_enter', 'piano_cpuidle_line', 'piano_cpuidle_format']
     pre = ''
     if '\npiano_cpuidle_start(' not in pm:
         # Replay the predecessor's real timer callback as well, to isolate verdict and timing bugs.
