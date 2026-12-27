@@ -344,14 +344,15 @@ void loss_during_replay()
 // Any number of queues: an id is leased for as long as its queue has work.
 void many_queues()
 {
-    Process p;
+    constexpr unsigned Ids = 7; // a kernel with fewer than the queues in flight
+    Process p(Ids);
     for (unsigned i = 0; i < 300; ++i) {
         Buffer4 buffer(p, queue(), uint8_t(i | 1));
         buffer.blit();
         buffer.in([&] { p.renderer.drain(); });
         require(buffer.ran() && p.kernel->issued.back().queue, "each has an id of its own");
     }
-    require(p.kernel->creates == NativeAdrenoAbiMaxQueues && p.kernel->closes == 0, "seven ids serve them, NoResources is asked for once");
+    require(p.kernel->creates == Ids + 1 && p.kernel->closes == 0, "seven ids serve them, NoResources is asked for once");
 
     // More queues with work in flight than ids: the rest shares the connection's queue, nobody is refused.
     std::vector<std::unique_ptr<Buffer4>> busy;
@@ -363,11 +364,11 @@ void many_queues()
     std::set<uint64_t> ids;
     for (const auto& job : p.kernel->issued)
         ids.insert(job.queue);
-    require(p.kernel->issued.size() == 9 && ids.size() == NativeAdrenoAbiMaxQueues, "seven leases and the shared queue");
+    require(p.kernel->issued.size() == 9 && ids.size() == Ids + 1, "seven leases and the shared queue");
     p.renderer.drain();
     for (const auto& buffer : busy)
         require(buffer->ran(), "all nine complete");
-    require(p.kernel->creates == NativeAdrenoAbiMaxQueues, "and no kernel call before each job");
+    require(p.kernel->creates == Ids + 1, "and no kernel call before each job");
 }
 
 // A Metal queue released with a job in flight: no kernel call, no wait, and nobody else gets the id before the job is over.

@@ -90,8 +90,9 @@ struct A830RecoveryOps {
     bool (*cancelledJobs)(void *context)=nullptr;
     bool (*cxAccessible)(void *context)=nullptr;       // hardware preflight for CX-aperture access
     void (*retryResult)(void *context,IOReturn result)=nullptr;
-    /* A switch between rings failed or is not done in time (A830Rings::failed, overdue). */
-    bool (*overdue)(void *context)=nullptr;
+    /* A switch between rings failed or is not done in time (A830Rings::failed, overdue). quiet: how long the CP has stood where it is,
+     * for a job it cannot leave in the middle makes room only at its end. */
+    bool (*overdue)(void *context,uint64_t quiet)=nullptr;
 };
 
 struct A830RecoveryConfig {
@@ -218,7 +219,8 @@ private:
     void (*unsafe_)(void *,A830ExitOrigin)=nullptr;
     void *unsafeContext_=nullptr;
     /* watchdog */
-    uint64_t wdBusy_=0;                 /* when the CP last moved or something behind it was busy */
+    uint64_t wdMoved_=0;                /* when the CP last moved, */
+    uint64_t wdBusy_=0;                 /* or something behind it was busy */
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
     uint64_t wdIb1_=0;
     uint32_t wdProgress_=0;

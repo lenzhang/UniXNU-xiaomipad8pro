@@ -17,10 +17,12 @@ IOReturn put(FakeCp &cp,unsigned ring,std::initializer_list<uint32_t> tags,uint3
     uint32_t words[64],number=0;
     size_t n=0;
     for(const uint32_t tag:tags) {
-        if(n && !(tag&FakeCp::Continued))n+=cp.rings[ring].between(words+n);
+        if(!n)n=cp.rings[ring].between(words,NativeAdrenoRingStart);
+        else if(!(tag&FakeCp::Continued))n+=cp.rings[ring].between(words+n,NativeAdrenoRingStop|NativeAdrenoRingSync|NativeAdrenoRingStart);
         CHECK(AdrenoPM4Type7(A8XX_PM4_CP_INDIRECT_BUFFER,3,words+n)==AdrenoPM4Success);
         words[n+1]=uint32_t(cp.iova(tag));words[n+2]=uint32_t(cp.iova(tag)>>32);words[n+3]=16;n+=4;
     }
+    n+=cp.rings[ring].between(words+n,NativeAdrenoRingStop);
     cp.rings[ring].useContext(100+ring);
     const IOReturn status=cp.rings[ring].submitFramed(words,n,&number);
     if(seq)*seq=number;

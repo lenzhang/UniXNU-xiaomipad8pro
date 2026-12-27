@@ -165,9 +165,9 @@ struct World {
             return native_adreno_recovery_plan(blame,replayed,gRecovery.snapshot().clientExitFaultFence());
         };
         recovery.cancelledJobs=[](void *c) {return self(c).rig.submit->hasCancelledJobs();};
-        recovery.overdue=[](void *c) {
+        recovery.overdue=[](void *c,uint64_t quiet) {
             const A830Rings &rings=self(c).rig.cp.rings;
-            return rings.failed() || rings.overdue(a830Now());
+            return rings.failed() || (quiet>=A830Rings::SwitchNs && rings.overdue(a830Now()));
         };
         CHECK(!gPower.init(A830PowerConfig{},gIo,gPowerEnv,ops) && !gRecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,ops,recovery,&gPower));
         gPower.start(4,3);
@@ -206,6 +206,8 @@ void oneQueuePays()
     w.rig.cp.run();
     CHECK(w.answer(WS,frame)==kIOReturnTimeout);
     w.rig.cp.pass(A830Rings::SwitchNs);
+    CHECK(!w.found(1));                                /* late, but the CP may still get on with a job it leaves only at its end */
+    gEnv.now+=A830Rings::SwitchNs;
     CHECK(w.found(1) && gRecovery.pending());
     gOps.during=[&](const std::string &op) {
         /* From the gate to its opening nobody's wait ends and no job reaches a ring; the plan comes when the GPU is off. */

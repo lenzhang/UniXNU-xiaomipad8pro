@@ -22,7 +22,7 @@ public:
     IOBufferMemoryDescriptor *share(NativeAdrenoStatus &status,IOOptionBits *options)
     {
         if(!memory_) {
-            memory_=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionOut|kIOMemoryKernelUserShared,PAGE_SIZE,PAGE_SIZE);
+            memory_=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,IOOptionBits(kIODirectionOut)|IOOptionBits(kIOMemoryKernelUserShared),PAGE_SIZE,PAGE_SIZE);
             if(!memory_)return nullptr;
             static uint64_t generations;
             void *page=memory_->getBytesNoCopy();

@@ -4,6 +4,7 @@
  * project's (drivers/soc/gpu/tests/gpu-device.cpp).
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "SubmitRig.h"
+#include "../../../../tooling/metal/direct-a830/tiler/DirectStreams.h"   /* what Direct submits; its own test keeps it up to date */
 #include <algorithm>
 
 namespace {
@@ -152,7 +153,7 @@ void across()
     enum : uint32_t {More=0x100};
     const auto several=[&](bool marked) {
         NativeAdrenoSubmitBuffer ibs[4];
-        for(uint32_t i=0;i<4;++i)ibs[i]={rig.handle,SubmitRig::Va+(20+i)*256,64,marked && i!=1};
+        for(uint32_t i=0;i<4;++i)ibs[i]={rig.handle,SubmitRig::Va+(20+i)*256,64,marked && i!=1,true};
         uint32_t fence=0;
         CHECK(!rig.submit->submit(ibs,4,1*NativeAdrenoSubmitRangeQueues,&fence,nullptr,101,NativeAdrenoRingSourceExternal));
         return fence;
@@ -210,6 +211,181 @@ void lostInterrupt()
     CHECK(!rig.cp.rings.failed());CHECK(rig.ok(heavy));CHECK(rig.settled());
 }
 
+/* Direct's own command stream: a long job of dispatches that wait for each other, and another program's job in the middle of the first. It
+ * is not kept until all the long job's dispatches are over, as it was when the CP read on past each wait. */
+uint64_t beside(const uint32_t (*steps)[2],size_t count,unsigned dispatches)
+{
+    SubmitRig rig;
+    rig.cp.streams[SubmitRig::Tag+1]={steps,count,200*Ms};
+    const uint32_t heavy=rig.job(1,0,1);
+    rig.cp.work(20*Ms);
+    uint64_t longest=0;
+    for(uint32_t i=0;i<3;++i) {                        /* it goes on where it was left, however often */
+        lasts(rig,10+i,160000);
+        const uint64_t came=a830Now();
+        const uint32_t light=rig.job(i==1?0:2,0,10+i);
+        while(rig.open(light) && a830Now()-came<20000*Ms)rig.cp.work(Ms/10);
+        CHECK(rig.ok(light));
+        longest=std::max(longest,a830Now()-came);
+        rig.cp.work(20*Ms);
+    }
+    CHECK(rig.open(heavy)==(longest<200*Ms));
+    rig.cp.work();
+    CHECK(rig.ok(heavy) && rig.cp.worked[SubmitRig::Tag+1]==dispatches && rig.cp.bare.empty() && rig.settled());
+    return longest;
+}
+void directCompute()
+{
+    constexpr size_t Count=sizeof DirectComputeStream/sizeof *DirectComputeStream;
+    const uint64_t now=beside(DirectComputeStream,Count,4);
+    static uint32_t reads[Count][2];                   /* the same without the waits for the ME */
+    size_t n=0;
+    for(const auto &step:DirectComputeStream)if(step[0]!=0x13) {reads[n][0]=step[0];reads[n++][1]=step[1];}
+    const uint64_t before=beside(reads,n,4);
+    std::printf("beside four dispatches of 200 ms: %llu us; when the CP reads on: %llu us\n",(unsigned long long)now/1000,
+                (unsigned long long)before/1000);
+    CHECK(now<=4400000 && before>=500*Ms);
+}
+
+/* Direct's render pass: its tiles need the registers set once in front of them, and no bin preamble sets them again. So the CP leaves such
+ * a job at its end only, and what is dispatched before or behind the pass in the same job as anywhere. */
+void directTiled()
+{
+    constexpr size_t Count=sizeof DirectTiledStream/sizeof *DirectTiledStream;
+    const auto run=[](bool marked) {
+        SubmitRig rig;
+        rig.cp.streams[SubmitRig::Tag+1]={DirectTiledStream,Count,20*Ms};
+        if(!marked)rig.whole={1};
+        const uint32_t pass=rig.job(1,0,1);
+        rig.cp.work(30*Ms);
+        const uint32_t desktop=rig.job(0,0,2),app=rig.job(2,0,3);
+        rig.cp.work();
+        CHECK(rig.ok(pass) && rig.ok(desktop) && rig.ok(app) && rig.cp.worked[SubmitRig::Tag+1]>=2 && rig.settled());
+        CHECK(marked || (ran(rig)==Tags{1,2,3}));
+        return rig.cp.bare.size();
+    };
+    CHECK(run(true));                                  /* what a wrong mark does */
+    CHECK(!run(false));
+
+    SubmitRig rig;
+    constexpr size_t Dispatches=sizeof DirectComputeStream/sizeof *DirectComputeStream;
+    rig.cp.streams[SubmitRig::Tag+20]=rig.cp.streams[SubmitRig::Tag+22]={DirectComputeStream,Dispatches,5*Ms};
+    rig.cp.streams[SubmitRig::Tag+21]={DirectTiledStream,Count,20*Ms};
+    NativeAdrenoSubmitBuffer ibs[3];
+    for(uint32_t i=0;i<3;++i)ibs[i]={rig.handle,SubmitRig::Va+(20+i)*256,64,true,i!=1};
+    uint32_t fence=0;
+    CHECK(!rig.submit->submit(ibs,3,1*NativeAdrenoSubmitRangeQueues,&fence,nullptr,101,NativeAdrenoRingSourceExternal));
+    Tags beginning;
+    const auto desktop=[&](uint32_t n,unsigned done) {   /* what was over when it came, and what of the job when it was */
+        rig.job(0,0,n);
+        while(!rig.ran(n))if(!rig.cp.stepped())rig.cp.pass(100000);
+        CHECK(rig.open(fence) && rig.ran(20)+rig.ran(21)+rig.ran(22)==done);
+    };
+    rig.cp.work(8*Ms);
+    desktop(1,0);
+    while(!rig.ran(20))if(!rig.cp.stepped())rig.cp.pass(100000);
+    rig.cp.work(5*Ms);
+    desktop(2,2);                                      /* it came in the pass, and waited for its end */
+    rig.cp.work(5*Ms);
+    desktop(3,2);
+    rig.cp.work();
+    CHECK(rig.ok(fence) && rig.cp.bare.empty() && rig.cp.worked[SubmitRig::Tag+20]==4 && rig.cp.worked[SubmitRig::Tag+22]==4 && rig.settled());
+}
+
+/* A recovery while Direct's job lies in the middle: nothing of it counts, and it runs again from its beginning. */
+void directReset()
+{
+    SubmitRig rig;
+    rig.cp.streams[SubmitRig::Tag+1]={DirectComputeStream,sizeof DirectComputeStream/sizeof *DirectComputeStream,10*Ms};
+    const uint32_t heavy=rig.job(1,0,1);
+    rig.cp.work(25*Ms);
+    const unsigned done=rig.cp.worked[SubmitRig::Tag+1];
+    rig.hangAt(2);
+    const uint32_t bad=rig.job(0,0,2);
+    rig.cp.work(20*Ms);
+    CHECK(done>=1 && done<4 && rig.cp.loaded()==A830Rings::Desktop && rig.open(heavy) && rig.open(bad));
+    CHECK(rig.recover(true).culprit_fence==bad && rig.gone(bad) && rig.open(heavy) && rig.object.deviceReferences()>rig.idle);
+    rig.cp.work();
+    CHECK(rig.ok(heavy) && rig.cp.worked[SubmitRig::Tag+1]==done+4 && rig.settled());
+}
+
+/* A process is one, however many connections it has: it has one ring and one account. */
+void processes()
+{
+    constexpr uint64_t One=3|1<<8,Two=4|2<<8;
+    {   /* its long jobs do not take every ring, so another's short one gets in at once */
+        SubmitRig rig;
+        NativeAdrenoStatus many[3],other;
+        for(const NativeAdrenoStatus &status:many)status.setProcess(One);
+        other.setProcess(Two);
+        uint32_t heavy[3];
+        for(uint32_t i=0;i<3;++i) {lasts(rig,1+i,500*Ms);heavy[i]=rig.job(1+i,0,1+i,&many[i]);}
+        rig.cp.work(20*Ms);
+        lasts(rig,10,160000);
+        const uint64_t came=a830Now();
+        const uint32_t light=rig.job(4,0,10,&other);
+        while(rig.open(light) && a830Now()-came<2000*Ms)rig.cp.work(Ms/10);
+        CHECK(rig.ok(light) && a830Now()-came<=4400000);
+        rig.cp.work();
+        for(const uint32_t fence:heavy)CHECK(rig.ok(fence));
+        CHECK((ran(rig)==Tags{10,1,2,3}) && rig.settled());
+    }
+    /* Both always have work. What the CP did says who had how much: the time in their jobs, and a switch for each time it was taken from
+     * the other for them. The two never differ by more than one gets ahead before the other's turn, one switch and the two jobs of the
+     * ring that are charged at their end. */
+    SubmitRig rig;
+    NativeAdrenoStatus of[4];
+    for(unsigned i=0;i<3;++i)of[i].setProcess(One);
+    of[3].setProcess(Two);
+    std::vector<Program> all;
+    for(uint32_t i=0;i<4;++i) {
+        all.push_back({1+i,{},&of[i]});
+        for(uint32_t n=0;n<(i<3?20u:60u);++n) {all[i].jobs.push_back(100+100*i+n);lasts(rig,100+100*i+n,(1+(n+i)%5)*Ms);}
+    }
+    const uint64_t began=a830Now();
+    uint64_t one=0,two=0;
+    while(a830Now()-began<150*Ms) {
+        feed(rig,all);
+        if(!rig.cp.stepped())rig.cp.pass(100000);
+        one=of[0].gpuNs()+of[1].gpuNs()+of[2].gpuNs();two=of[3].gpuNs();
+        const uint64_t mine=one+rig.cp.handed[1]*A830Rings::InterruptNs,theirs=two+rig.cp.handed[2]*A830Rings::InterruptNs;
+        CHECK((mine>theirs?mine-theirs:theirs-mine)<=A830Rings::AheadNs+A830Rings::InterruptNs+2*5*Ms && !rig.cp.handed[3]);
+    }
+    CHECK(one+two>=110*Ms);
+    work(rig,all);
+    CHECK(rig.settled());
+    /* Its next connection goes on with what it has had. The process goes, and another gets its row, but does not owe that. */
+    const auto had=[&](uint32_t context,uint32_t n,const NativeAdrenoStatus &owner) {
+        lasts(rig,n,50*Ms);
+        rig.job(context,0,n,&owner);
+        const uint64_t at=rig.cp.rings.used(rig.cp.loaded());
+        rig.cp.work();
+        CHECK(rig.cp.rings.used(rig.cp.loaded())>=at+45*Ms && rig.settled());
+        return at;
+    };
+    (void)had(1,600,of[0]);
+    const uint64_t used=rig.cp.rings.used(rig.cp.loaded());
+    CHECK(had(2,601,of[1])==used);
+    NativeAdrenoStatus next;
+    next.setProcess(3|3<<8);
+    const uint64_t left=rig.cp.rings.used(rig.cp.loaded());
+    CHECK(had(7,602,next)+A830Rings::AheadNs<=left);
+}
+
+/* One connection of a process closes: its jobs go, the other's on the same ring and behind it stay. */
+void closes()
+{
+    SubmitRig rig;
+    NativeAdrenoStatus a,b;
+    a.setProcess(3|1<<8);b.setProcess(3|1<<8);
+    lasts(rig,1,20*Ms);
+    const uint32_t runs=rig.job(1,0,1,&a),stays=rig.job(2,0,2,&b),line=rig.job(1,0,3,&a),last=rig.job(2,0,4,&b);
+    CHECK(rig.cp.onRing()==2 && !rig.cp.step());
+    CHECK(rig.submit->cancelContext(101));
+    rig.cp.work();
+    CHECK(rig.ok(stays) && rig.ok(last) && !rig.open(runs) && rig.gone(line) && !rig.ran(3) && rig.ran(4)==1 && rig.settled());
+}
+
 /* The caches hold what another ring's job replaced: the first job after one on another ring gets the barrier, the next does not. */
 void caches()
 {
@@ -231,7 +407,8 @@ void caches()
 int main()
 {
     shortFirst();fairness();shares();desktop();awaited();across();asleep();lostInterrupt();caches();
+    directCompute();directTiled();directReset();processes();closes();
     std::printf("PASS: a short job ends before the long dispatch it interrupts; shares, desktop, order, command buffers, sleep, lost interrupt, "
-                "cache barrier, GPU time\n");
+                "cache barrier, GPU time; Direct's dispatches and tiles; a process is one\n");
     return 0;
 }

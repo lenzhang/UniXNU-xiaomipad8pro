@@ -547,12 +547,13 @@ bool A830Recovery::watchdogTick(uint64_t now)
     A830IbState ibs;
     readIbs(A8XX_PIPE_BR,&ibs);
     power_->accessEnd(true);
-    if(rops_.overdue && rops_.overdue(rops_.context)) {
+    const bool moved=!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ibs.ib1Base!=wdIb1_ || ibs.ib1Rem!=wdIb1Rem_;
+    if(moved)wdMoved_=now;
+    if(rops_.overdue && rops_.overdue(rops_.context,now-wdMoved_)) {
         wdArmed_=false;
         report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
         return true;
     }
-    const bool moved=!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ibs.ib1Base!=wdIb1_ || ibs.ib1Rem!=wdIb1Rem_;
     if(moved || shading)__atomic_fetch_add(&wdProgress_,1u,__ATOMIC_RELAXED);
     if(moved) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ibs.ib1Base;wdIb1Rem_=ibs.ib1Rem;

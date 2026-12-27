@@ -46,7 +46,7 @@ struct NativeAdrenoRingIo {
 struct NativeAdrenoRingSwitch {
     uint64_t record=0,postamble=0;                       /* where it keeps the ring's state; what it runs when it leaves */
     uint32_t postamble_words=0;
-    bool anywhere=false;                                 /* in the middle of a submission too, not only after one */
+    bool anywhere=false;                                 /* in the middle of a submission too, where that says so (between) */
 };
 struct NativeAdrenoRingCache {
     void *cookie;
@@ -132,8 +132,9 @@ struct NativeAdrenoRingWakeStats {
 enum : uint32_t {
     NativeAdrenoRingSwitchWords = 17,        /* CP_SET_PSEUDO_REG and CP_SET_AMBLE (a6xx_emit_set_pseudo_reg) */
     NativeAdrenoRingYieldWords = 5,          /* CP_CONTEXT_SWITCH_YIELD (a6xx_flush_yield) */
-    NativeAdrenoRingMarkerWords = 2,         /* before and after the user words the CP may leave in the middle */
+    NativeAdrenoRingMarkerWords = 2,         /* from here on the CP may leave the user words in the middle, or no more */
     NativeAdrenoRingBetweenWords = 8,        /* two markers and two CP_THREAD_CONTROL */
+    NativeAdrenoRingStop = 1,NativeAdrenoRingSync = 2,NativeAdrenoRingStart = 4,   /* between() */
     NativeAdrenoRingPrologueWords = 6,       /* thread selection and IFPC marker */
     NativeAdrenoRingBarrierWords = 5,        /* cache flush, invalidate and wait for idle */
     NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
@@ -159,6 +160,11 @@ class NativeAdrenoRing final {
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0,timing_iova_=0;   /* timing: the CP-side timing slots' base IOVA (A830CpTiming.h), 0: none */
     NativeAdrenoRingSwitch switch_{};
+    /* A submission's packets before they go into the ring (emitPrologue, emitFramedFence): the submitter's, and too many for its stack. */
+    uint32_t emitted_[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords+NativeAdrenoRingTimingWords+
+        NativeAdrenoRingSwitchWords]={};
+    static_assert(sizeof emitted_>=4*(NativeAdrenoRingFramedFenceWords+NativeAdrenoRingTimingWords+
+        NativeAdrenoRingYieldWords),"a framed fence fits as well");
     uint32_t next_=0,given_=0,rptr_shadow_=0,completed_=0,submissions_=0;   /* given_: the write pointer the CP has */
     uint64_t prologue_skips_=0;
     uint64_t issued_=0;   /* low word is the ring's own fence, high word counts wraps */
@@ -223,8 +229,10 @@ public:
      * ticket: the driver's number for the job (NativeAdrenoFenceLine.h), which the stamp and the timing slot go by; 0: the ring's own. */
     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,
         bool barrier=false,uint32_t ticket=0);
-    /* For the user words, in front of an IB that begins a command buffer and is not the first; returns how many words it wrote. */
-    size_t between(uint32_t *words) const;
+    /* For the user words, between two IBs, in this order: Stop, the CP may not leave them any more; Sync, both threads wait for each
+     * other; Start, it may from here on. They begin and have to end stopped. Returns how many words it wrote: none on a ring that is left
+     * only after a submission. */
+    size_t between(uint32_t *words,uint32_t steps) const;
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);

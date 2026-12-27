@@ -384,18 +384,24 @@ static void testWatchdogShader()
     CHECK(gRecovery.watchdogTick(gEnv.now) && gRecovery.pending());
 }
 
-/* A switch between rings that is not done in time ends the wait at once, whatever the cores do; the next look starts afresh. */
+/* A switch between rings that is not done in time ends the wait at once, whatever the cores do; the next look starts afresh. But a CP that
+ * gets on with a job it cannot leave in the middle, a render pass of Direct's, makes room at its end, however long that takes. */
 static void testWatchdogSwitch()
 {
     static bool overdue;
     A830RecoveryOps ops=gRecoveryOps;
-    ops.overdue=[](void *) {return overdue;};
+    ops.overdue=[](void *,uint64_t quiet) {return overdue && quiet>=UINT64_C(5000000000);};   /* A830Rings::SwitchNs, as the shell has it */
     overdue=false;
     boot(A830RecoveryConfig{},A830PowerConfig{},ops);
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
     CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());
     overdue=true;
-    CHECK(gRecovery.watchdogTick(gEnv.now+1) && gRecovery.pending());
+    for(unsigned i=1;i<=40;++i) {
+        gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0x400-i;
+        gEnv.now+=250000000ull;
+        CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());
+    }
+    CHECK(!gRecovery.watchdogTick(gEnv.now+4999999999ull) && gRecovery.watchdogTick(gEnv.now+5000000000ull) && gRecovery.pending());
     overdue=false;
     CHECK(gRecovery.runPending()==kIOReturnSuccess && gOps.blamed==std::vector<bool>{true});
     CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());

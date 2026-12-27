@@ -8,6 +8,7 @@
 #include "Adreno830Status.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
@@ -73,6 +74,7 @@ struct SubmitRig {
     uint64_t handle=0;
     std::recursive_mutex locks[3];
     unsigned placed=0;                                 /* times the governor heard of work */
+    std::vector<uint32_t> whole;                       /* jobs whose buffer does not say that the CP may leave it */
     size_t idle=0;                                     /* the object's device references without a job */
 
     SubmitRig()
@@ -100,7 +102,7 @@ struct SubmitRig {
     IOReturn trySubmit(uint32_t context,uint32_t queue,uint32_t n,uint32_t *fence,const NativeAdrenoStatus *owner=nullptr,
         std::vector<uint32_t> after={})
     {
-        const NativeAdrenoSubmitBuffer ib={handle,Va+n*256,64};
+        const NativeAdrenoSubmitBuffer ib={handle,Va+n*256,64,false,std::find(whole.begin(),whole.end(),n)==whole.end()};
         uint64_t pin=handle;
         NativeAdrenoSubmitHandles *none=nullptr;
         const NativeAdrenoSubmit::Pins pins={&pin,1,none,after.data(),uint32_t(after.size())};

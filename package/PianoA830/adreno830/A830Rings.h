@@ -21,7 +21,8 @@ public:
      * switch in the middle of a job costs the GPU 0.6 ms on the tablet, there and back; whoever it is made for pays, or a program that
      * waits for each of its small jobs would leave the others nothing. */
     static constexpr uint64_t AheadNs=4000000,InterruptNs=1000000;
-    /* What does not make room in that time is hung. One workgroup can need seconds: MLX finds the largest of 2 GiB in one. */
+    /* What does not make room in that time, and does not get on with a job that is left only at its end either (A830Recovery), is hung.
+     * One workgroup can need seconds: MLX finds the largest of 2 GiB in one. */
     static constexpr uint64_t SwitchNs=5000000000;
 
     /* buffers: NativeAdrenoGpuContext's. ttbr0: what its context bank has. */

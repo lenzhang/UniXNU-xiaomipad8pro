@@ -213,12 +213,11 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
 IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool barrier,uint32_t waitFor,uint32_t ticket,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords+NativeAdrenoRingTimingWords+
-        NativeAdrenoRingSwitchWords+NativeAdrenoRingMarkerWords]={0};
+    auto &words=emitted_;
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,
-        marker=A830_CP_SET_MARKER_IFPC_DISABLE,start=A830_CP_SET_MARKER_IB1LIST_START;
+        marker=A830_CP_SET_MARKER_IFPC_DISABLE;
     const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+
-                         (switch_.record?NativeAdrenoRingSwitchWords:0)+(switch_.anywhere?NativeAdrenoRingMarkerWords:0)+
+                         (switch_.record?NativeAdrenoRingSwitchWords:0)+
                          (barrier?NativeAdrenoRingBarrierWords:0)+(timing_iova_?a830cptiming::PrologueWords:0);
     size_t n=packet(words,0,RingThreadControl,&br,1);
     if(reset) {
@@ -250,7 +249,6 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool barrier,uint
     if(n && timing_iova_)n=a830cptiming::Stamp(words,sizeof words/sizeof words[0],n,timingSlot(ticket)+a830cptiming::StartWord*4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
-    if(n && switch_.anywhere)n=packet(words,n,RingSetMarker,&start,1);
     if(n!=count)return poison();
     for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+count)&mask;return kIOReturnSuccess;
@@ -277,13 +275,11 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
 IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t ticket,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingFramedFenceWords+NativeAdrenoRingTimingWords+NativeAdrenoRingMarkerWords+NativeAdrenoRingYieldWords]={0};
-    const uint32_t stop=A830_CP_SET_MARKER_IB1LIST_END;
-    size_t n=switch_.anywhere?packet(words,0,RingSetMarker,&stop,1):0;
-    const uint32_t count=uint32_t(n)+NativeAdrenoRingFramedFenceWords+(timing_iova_?uint32_t(a830cptiming::FenceWords):0u)+
+    auto &words=emitted_;
+    const uint32_t count=NativeAdrenoRingFramedFenceWords+(timing_iova_?uint32_t(a830cptiming::FenceWords):0u)+
                          (switch_.record?uint32_t(NativeAdrenoRingYieldWords):0u);
-    if(AdrenoPM4Type4(regs_.scratch,1,&words[n])!=AdrenoPM4Success)return poison();
-    words[n+1]=seqno;
+    if(AdrenoPM4Type4(regs_.scratch,1,&words[0])!=AdrenoPM4Success)return poison();
+    words[1]=seqno;
     const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE,bv=fence_iova_+NativeAdrenoRingFenceBvOffset;
     /* the CP-side timing's second and third stamps and the tag (A830CpTiming.h), all on the BR thread the framed fence selects */
     const uint64_t slot=timing_iova_?timingSlot(ticket):0;
@@ -292,7 +288,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t t
     const uint32_t bvWrite[4]={RingFenceEvent|RingFenceEnable,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
-    n=packet(words,n+2,RingThreadControl,&br,1);
+    size_t n=packet(words,2,RingThreadControl,&br,1);
     /* "end": the user words are issued (to the microengine), before the fence's drain. */
     if(n && slot)n=a830cptiming::Stamp(words,sizeof words/sizeof words[0],n,slot+a830cptiming::EndWord*4);
     if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
@@ -363,8 +359,7 @@ IOReturn NativeAdrenoRing::detach()
 uint32_t NativeAdrenoRing::extraWords(bool framed,bool reset,bool barrier) const
 {
     if(!framed)return NativeAdrenoRingFenceWords;
-    return framedWords(0,reset,barrier)+timingWords()+(switch_.record?NativeAdrenoRingSwitchWords+NativeAdrenoRingYieldWords:0)+
-           (switch_.anywhere?2*NativeAdrenoRingMarkerWords:0);
+    return framedWords(0,reset,barrier)+timingWords()+(switch_.record?NativeAdrenoRingSwitchWords+NativeAdrenoRingYieldWords:0);
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)
 {
@@ -533,14 +528,17 @@ IOReturn NativeAdrenoRing::waitForSpace(size_t word_count,bool framed,const Nati
 /* A command buffer of Turnip's turns concurrent binning on and off again, and BR and BV meet each time. BV gets there while BR still works on
  * the command buffer before, and only while BV waits on the ring, not in an IB, does the SQE let BR leave (CP_THREAD_CONTROL in the BV half
  * of gen80000_sqe.fw). So they meet here first, outside the list of IBs, as between two submissions. */
-size_t NativeAdrenoRing::between(uint32_t *words) const
+size_t NativeAdrenoRing::between(uint32_t *words,uint32_t steps) const
 {
     if(!switch_.anywhere)return 0;
     const uint32_t stop=A830_CP_SET_MARKER_IB1LIST_END,br=RingSyncThreads|RingThreadBr,both=RingThreadBoth,start=A830_CP_SET_MARKER_IB1LIST_START;
-    size_t n=packet(words,0,RingSetMarker,&stop,1);
-    if(n)n=packet(words,n,RingThreadControl,&br,1);
-    if(n)n=packet(words,n,RingThreadControl,&both,1);
-    return n?packet(words,n,RingSetMarker,&start,1):0;
+    size_t n=0;
+    if(steps&NativeAdrenoRingStop)n=packet(words,n,RingSetMarker,&stop,1);
+    if(steps&NativeAdrenoRingSync) {
+        n=packet(words,n,RingThreadControl,&br,1);
+        n=packet(words,n,RingThreadControl,&both,1);
+    }
+    return steps&NativeAdrenoRingStart?packet(words,n,RingSetMarker,&start,1):n;
 }
 IOReturn NativeAdrenoRing::begin()
 {

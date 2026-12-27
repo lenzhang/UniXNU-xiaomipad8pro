@@ -17,7 +17,7 @@ class Transport;
 // A connection gets NativeAdrenoAbiMaxQueues - 1 ids and a process may make any number of Metal queues, so an id is leased for as
 // long as a queue has unretired jobs, not for the queue's life. An external client has at most six jobs in flight
 // (NativeAdrenoSubmitMaxExtInflight) and needs no more ids than that. The ids stay with the connection, and a queue gets the one it
-// had again unless another queue has it: up to seven queues keep theirs.
+// had again unless another queue has it: as many queues as there are ids keep theirs.
 class SubmitQueues {
 public:
     // What each job of a queue holds until its outcome is known. Two queues never share one.
