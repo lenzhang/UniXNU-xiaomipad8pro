@@ -104,7 +104,8 @@ def make_kit(site, ready, pad, logs):
     kit = tree / f'out/step36p{STEP}-{pad}'
     logs = logs / pad
     (kit / 'tmp').mkdir(parents=True)
-    env = site.build_env(tree, {'PIANO_PRIVATE_BOOTMENU_ICONS': common['menu_icons'], 'GIT_NO_LAZY_FETCH': '1'})
+    env = site.build_env(tree, {'PIANO_PRIVATE_BOOTMENU_ICONS': common['menu_icons'], 'GIT_NO_LAZY_FETCH': '1',
+                                'PIANO_UNIT_CACHE': str(site.cache / 'userland-units')})
     head = commit_of(tree, 'HEAD')
     options, units, built = unit_options(tree, installed)
     say(f"{pad}: over {installed.parents[2].name if installed.is_relative_to(site.ready) else installed.name}: "
