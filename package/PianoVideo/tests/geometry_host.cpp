@@ -126,14 +126,14 @@ static void verifyArena(const Layout &l) {
   const uint64_t saved = pages[last];
   // The probed PA domain (IMPL-WP3): the WP3 fixture pages are arena pages wherever they lie: an adopted region0 page, a
   // region1 page below the old window base, the 24 GB top's last page.
-  for (uint64_t good : {testram::kRegion0Page, testram::kRegion0Page + 4096, testram::kRegion1Page, testram::kTopPage, 0xdfffff000ull}) {
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, testram::kRegion0Page + 4096, testram::kRegion1Page, testram::kTopPage, 0xdfffff000ull}) {
     pages[last] = good;
     CHECK(buildArena(t, l, pages.data()));
     CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == good);
   }
   // Firmware memory is refused wherever a gate looks: the video carve-out, cdsp, the splash, region1's holes, the DDR gap,
   // the top, an unaligned address.
-  for (uint64_t bad : {saved + 1, testram::kRegion0Page + 1, 0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */,
+  for (uint64_t bad : std::initializer_list<uint64_t>{saved + 1, testram::kRegion0Page + 1, 0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */,
                        0xfc800000ull /* the splash */, 0x8af700000ull, 0x8b8000000ull /* region1 holes */, 0x100000000ull /* the DDR gap */,
                        kXnuDramEnd, 0xa7600000ull /* an EFI runtime slab: held, not adopted */}) {
     pages[last] = bad;
@@ -215,15 +215,15 @@ static void main10PageTableTest() {
   // One firmware page anywhere in the reservation refuses the whole build.
   const unsigned at = lowPages + 1000;
   const uint64_t saved = pages[at];
-  for (uint64_t bad : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, pages[at] + 1})
+  for (uint64_t bad : std::initializer_list<uint64_t>{0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, pages[at] + 1})
     { pages[at] = bad; CHECK(!buildArena(t, layout, pages.data())); }
   pages[at] = saved;
   CHECK(buildArena(t, layout, pages.data()));
   // The table storage: the adopted run's pages and the window's top both hold it; firmware memory and the top do not.
   const uint64_t tablePa = t.pa;
-  for (uint64_t good : {testram::kRegion0Page, kWin + 0x40000000ull, 0xe00000000ull - uint64_t(tables) * 4096})
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + 0x40000000ull, 0xe00000000ull - uint64_t(tables) * 4096})
     { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
-  for (uint64_t bad : {0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, 0xe00000000ull - 4096, tablePa + 1})
+  for (uint64_t bad : std::initializer_list<uint64_t>{0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, 0xe00000000ull - 4096, tablePa + 1})
     { t.pa = bad; CHECK(!buildArena(t, layout, pages.data()) && !vsmmu::validTableStorage(t)); }
   t.pa = tablePa;
   CHECK(vsmmu::validTableStorage(t));
@@ -467,9 +467,9 @@ static void fourWideArenasTest() {
   // Table storage: any managed pages, whole; firmware memory, the top's last page alone or a misaligned base refuse.
   const uint64_t tablePa = t.pa;
   const uint64_t whole = uint64_t(count) * 4096;
-  for (uint64_t good : {testram::kRegion0Page, kWin + 0x40000000ull, testram::kWindowEnd - whole})
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + 0x40000000ull, testram::kWindowEnd - whole})
     { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
-  for (uint64_t bad : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, testram::kWindowEnd - 4096,
+  for (uint64_t bad : std::initializer_list<uint64_t>{0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, testram::kWindowEnd - 4096,
                        testram::kWindowEnd - whole + 4096, tablePa + 1})
     { t.pa = bad; CHECK(!buildArena(t, layout[2], pa[2].data()) && !vsmmu::validTableStorage(t)); }
   t.pa = tablePa;

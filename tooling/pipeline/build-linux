@@ -124,9 +124,11 @@ def setup(store):
 def container(work, *command):
     """COMMAND in the build image: this user, this checkout and the inputs under the paths they have outside."""
     cache = HOME / 'cache'
-    for folder in (cache / 'home', cache / 'ccache', work):
+    firmware = cache / 'home/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware'      # where the kext builders look for it
+    for folder in (firmware, cache / 'ccache', work):
         folder.mkdir(parents=True, exist_ok=True)
-    mounts = [f'{HOME}:{HOME}', f'{REPO}:{REPO}:ro', f"{HOME / 'apple/sdk'}:/sdk:ro", f"{HOME / 'apple/iig'}:/iig:ro"]
+    mounts = [f'{HOME}:{HOME}', f'{REPO}:{REPO}:ro', f"{HOME / 'apple/sdk'}:/sdk:ro", f"{HOME / 'apple/iig'}:/iig:ro",
+              f"{HOME / 'inputs/firmware'}:{firmware}:ro"]
     common = Path(subprocess.check_output(['git', '-C', REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True).strip())
     if not common.is_relative_to(REPO):
         mounts.append(f'{common}:{common}:ro')
