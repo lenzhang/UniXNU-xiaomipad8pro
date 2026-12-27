@@ -68,6 +68,7 @@ struct Fake {
   std::array<uint8_t, 512> edid{};
   std::deque<Fault> faults;
   std::deque<Fault> statusFaults;
+  unsigned lasting = kAuxAttempts, faultTries = 0, addressTries = 0;
   std::deque<Fault> capsFaults; // scripted faults for the 16-byte receiver-caps read only
   std::map<uint32_t, Fault> addressFaults;
   // Sink power model (DPCD 0x600): a sink in D3 that answers only its SET_POWER register until D0 has settled (1 ms), a
@@ -361,12 +362,19 @@ struct Fake {
     auto &script = statusRead && !statusFaults.empty() ? statusFaults
                    : capsRead && !capsFaults.empty() ? capsFaults : faults;
     Fault fault = script.empty() ? Fault::None : script.front();
-    if (!script.empty()) script.pop_front();
+    // A fault of the status or the caps lasts for LASTING tries: the whole access, unless a test says less.
+    if (!script.empty() && (&script == &faults || fault == Fault::None || ++faultTries == lasting)) {
+      script.pop_front();
+      faultTries = 0;
+    }
     if (!req.i2c()) {
       const auto it = addressFaults.find(req.address);
       if (it != addressFaults.end()) {
         fault = it->second;
-        addressFaults.erase(it);
+        if (++addressTries == kAuxAttempts) {
+          addressFaults.erase(it);
+          addressTries = 0;
+        }
       }
       if (req.address == 0x600 && req.read && powerReadsBeforeNack != UINT32_MAX) {
         if (powerReadsBeforeNack) --powerReadsBeforeNack;
@@ -579,18 +587,17 @@ void testAux()
            std::pair{Fault::WrongAddress, DpAuxStatus::Nack}, std::pair{Fault::Timeout, DpAuxStatus::Timeout},
            std::pair{Fault::NoIrq, DpAuxStatus::Timeout}, std::pair{Fault::Short, DpAuxStatus::ShortTransfer},
            std::pair{Fault::WrongCount, DpAuxStatus::ShortTransfer}, std::pair{Fault::Phy, DpAuxStatus::IoError}}) {
-    const bool retry = test.second == DpAuxStatus::Timeout || test.second == DpAuxStatus::Defer;
-    f.faults.assign(retry ? 4 : 1, test.first);
+    f.faults.assign(kAuxAttempts, test.first);
     const size_t before = f.requests.size();
     const uint64_t start = f.us;
     output.fill(0xee);
     CHECK(engine.auxRead(addr, output.data(), output.size()) == test.second);
-    CHECK(f.requests.size() - before == (retry ? 4u : 1u) && f.faults.empty());
-    if (test.first == Fault::NoIrq) CHECK(f.us - start == 4 * 251000 + 3 * 400);
+    CHECK(f.requests.size() - before == kAuxAttempts && f.faults.empty());
+    if (test.first == Fault::NoIrq) CHECK(f.us - start == kAuxAttempts * 251000 + (kAuxAttempts - 1) * kAuxRetryUs);
     CHECK(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0xee; }));
   }
-  CHECK(f.resets == 8);
-  f.faults = {Fault::Defer, Fault::Timeout};
+  CHECK(f.resets == 2 * kAuxAttempts);
+  f.faults = {Fault::Defer, Fault::Timeout, Fault::Nack, Fault::Phy};   // a dock that starts up: any of them may be a "not yet"
   CHECK(engine.auxWrite(addr, payload.data(), payload.size()) == DpAuxStatus::Ack);
   const size_t before = f.stores.size();
   CHECK(engine.auxRead(0xfffff, output.data(), 2) == DpAuxStatus::IoError);
@@ -889,7 +896,8 @@ void testTrainingFailures()
     Fake f;
     prepareEdid(f, 1);
     f.statusFaults = fault == Fault::None ? std::deque{Fault::Defer, Fault::Defer, Fault::Defer}
-                                        : std::deque(fault == Fault::Defer ? 4u : 1u, fault);
+                                        : std::deque{fault};
+    if (fault == Fault::None) f.lasting = 1;
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
@@ -904,7 +912,7 @@ void testTrainingFailures()
     } else {
       CHECK(status == DpDiscoveryStatus::TrainError && result.training.status == DpTrainStatus::AuxError);
       CHECK(result.training.auxStatus == (fault == Fault::Nack ? DpAuxStatus::Nack : DpAuxStatus::Defer));
-      CHECK(f.statusReads == (fault == Fault::Nack ? 1u : 4u) && !engine.sendVideo());
+      CHECK(f.statusReads == kAuxAttempts && !engine.sendVideo());
     }
     checkUsbRestored(f, combo);
   }
@@ -928,12 +936,12 @@ void testSinkCapsRetry()
     const auto plug = event(4, true);
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-    CHECK(result.capsRetries == 1 && capsReads(f) == 2 && f.capsDelays == 1 && f.capsFaults.empty());
+    CHECK(result.capsRetries == 1 && capsReads(f) == kAuxAttempts + 1 && f.capsDelays == 1 && f.capsFaults.empty());
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
   {
-    // The AUX attempt bound of each read is unchanged: a timed-out read still spends its four attempts inside the window.
+    // The AUX attempt bound of each read is unchanged: a timed-out read still spends all its attempts inside the window.
     Fake f;
     prepareEdid(f, 1);
     f.capsFaults = {Fault::Nack, Fault::Timeout, Fault::Nack};
@@ -943,7 +951,8 @@ void testSinkCapsRetry()
     const auto plug = event(4, true);
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-    CHECK(result.capsRetries == 2 && capsReads(f) == 4 && f.capsDelays == 2 && f.capsFaults.empty() && f.resets == 1);
+    CHECK(result.capsRetries == 3 && capsReads(f) == 3 * kAuxAttempts + 1 && f.capsDelays == 3 && f.capsFaults.empty() &&
+          f.resets == kAuxAttempts);
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -960,7 +969,7 @@ void testSinkCapsRetry()
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
     CHECK(status == DpDiscoveryStatus::CapsError && result.training.status == DpTrainStatus::AuxError);
     CHECK(result.training.auxStatus == DpAuxStatus::Nack && result.capsRetries == kSinkCapsRetries);
-    CHECK(capsReads(f) == kSinkCapsRetries + 1 && f.capsDelays == kSinkCapsRetries && f.capsFaults.empty());
+    CHECK(capsReads(f) == (kSinkCapsRetries + 1) * kAuxAttempts && f.capsDelays == kSinkCapsRetries && f.capsFaults.empty());
     CHECK(f.us >= kSinkCapsRetryUs * kSinkCapsRetries && !engine.active() && !result.restorePending);
     checkUsbRestored(f, combo);
   }
@@ -980,7 +989,7 @@ void testSinkCapsRetry()
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::HpdLost);
     CHECK(result.capsRetries == 2 && result.training.auxStatus == DpAuxStatus::HpdLost);
     // The revocation is checked before the third read: nothing more reaches the wire (one scripted fault stays).
-    CHECK(capsReads(f) == 2 && f.capsDelays == 2 && f.capsFaults.size() == 1 && !engine.active());
+    CHECK(capsReads(f) == 2 * kAuxAttempts && f.capsDelays == 2 && f.capsFaults.size() == 1 && !engine.active());
     checkUsbRestored(f, combo);
   }
   {
@@ -1174,14 +1183,14 @@ void testDockPrefix()
   CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 512);
   CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 1);
   CHECK(raw == f.edid && info.hasAudio());
-  // Four short reads after an ACKed first chunk in segment 1. Each attempt
+  // Nothing but short reads after an ACKed first chunk in segment 1. Each attempt
   // must send the segment and offset again and terminate the open transaction.
   f.faults.assign(18, Fault::None);
-  for (unsigned i = 0; i < 4; ++i)
+  for (unsigned i = 0; i < kAuxAttempts; ++i)
     f.faults.insert(f.faults.end(), {Fault::None, Fault::None, Fault::None, Fault::Short, Fault::None});
   const size_t first = f.requests.size();
   CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 272);
-  CHECK(f.requests.size() == first + 38 && f.faults.empty() && !f.ddcOpen);
+  CHECK(f.requests.size() == first + 18 + 5 * kAuxAttempts && f.faults.empty() && !f.ddcOpen);
   CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 1);
   CHECK(engine.close());
 }
@@ -1778,7 +1787,7 @@ void directDp(unsigned pin, bool flip)
   port.retired();
 
   for (auto fault : {Fault::Nack, Fault::NoIrq}) {
-    port.wire.statusFaults.assign(4, fault);
+    port.wire.statusFaults.assign(1, fault);
     CHECK(port.pan(pin) == DpDiscoveryStatus::TrainError && !port.aux.active());
     CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);   // the sleep finds nothing to close
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Ignored);
@@ -2131,7 +2140,8 @@ void testSinkPowerWake()
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
     CHECK(status == DpDiscoveryStatus::CapsError && result.training.status == DpTrainStatus::AuxError);
     CHECK(result.powerWakeStatus == DpAuxStatus::IoError && result.capsRetries == kSinkCapsRetries);
-    CHECK(powerWrites(f, kDpSetPowerD0) == 3 * (kSinkCapsRetries + 1) && capsReads(f) == kSinkCapsRetries + 1);
+    CHECK(powerWrites(f, kDpSetPowerD0) == 3 * (kSinkCapsRetries + 1) &&
+          capsReads(f) == kAuxAttempts * (kSinkCapsRetries + 1));
     CHECK(f.us >= 1000 * 3 * (kSinkCapsRetries + 1) && !engine.active() && !result.restorePending);
     checkUsbRestored(f, combo);
   }
@@ -2415,7 +2425,7 @@ void testIrqService()
     Fake f;
     prepareEdid(f, 1);
     f.clearTestOnResponse = true;
-    f.testResponseNacks = 23;
+    f.testResponseNacks = 23 * kAuxAttempts;
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
@@ -2698,11 +2708,11 @@ void testObservationIrq()
     CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
     CHECK(f.claimCount == claims && f.unclaimCount == unclaims && f.addressFaults.empty());
     CHECK(engine.irqRetryPending());
-    CHECK(engine.trained() && f.regs[kState] == 0x80 && f.requests.size() == before + 1);
+    CHECK(engine.trained() && f.regs[kState] == 0x80 && f.requests.size() == before + kAuxAttempts);
     const auto *failed = obs.find("irq_hpd: DPCD 0x200-0x207 read failed (aux Nack)");
     CHECK(failed && failed->find("action: retry") != std::string::npos);
     CHECK(engine.trainingEvent(1, irq, ticket, result, 100) == DpDiscoveryStatus::Ignored);
-    CHECK(f.requests.size() == before + 2 && f.claimCount == claims && f.regs[kState] == 0x80);
+    CHECK(f.requests.size() == before + kAuxAttempts + 1 && f.claimCount == claims && f.regs[kState] == 0x80);
     CHECK(!engine.irqRetryPending());
     CHECK(engine.close());
     checkUsbRestored(f, combo);

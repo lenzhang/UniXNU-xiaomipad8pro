@@ -9,7 +9,6 @@ namespace pianodp {
 namespace {
 
 constexpr size_t kAuxMaxBytes = 16;
-constexpr unsigned kAuxAttempts = 4, kAuxRetryUs = 400;
 constexpr unsigned kAuxPollUs = 100, kAuxTimeoutUs = 250000;
 constexpr uint32_t kDpcdEnd = 1u << 20;
 constexpr uint8_t kDdcSegment = 0x30, kDdcEdid = 0x50;
@@ -20,8 +19,6 @@ constexpr uint64_t kMainlink = kDpLink + kLinkMainlinkCtrl, kLinkState = kDpLink
 // DPCD >= 0x11 gate, read-modify-write of DP_SET_POWER 0x600) and its call sites in dp_display.c:336-342 and 1557-1578.
 constexpr uint8_t kDpDpcdRev = 0x000;
 constexpr unsigned kSinkPowerRetries = 3, kSinkPowerSettleUs = 1000; // reference: 3 writes, usleep_range(1000, 2000)
-
-bool retryAux(DpAuxStatus status) { return status == DpAuxStatus::Defer || status == DpAuxStatus::Timeout; }
 
 uint8_t fifoByte(uint32_t word) { return uint8_t(word >> kAuxFifoByteShift); }
 
@@ -213,7 +210,7 @@ DpAuxStatus DpAuxEngine::native(uint32_t address, const uint8_t *tx, uint8_t *rx
   for (unsigned attempt = 0; attempt < kAuxAttempts; ++attempt) {
     if (attempt) io().delay(kAuxRetryUs);
     reply = transfer(address, tx, rx, length, 0);
-    if (!retryAux(reply)) break;
+    if (reply == DpAuxStatus::Ack || reply == DpAuxStatus::HpdLost) break;
   }
   return reply;
 }
@@ -248,8 +245,7 @@ DpAuxStatus DpAuxEngine::readEdidBlock(unsigned block, uint8_t *bytes, size_t &r
     // retry, since a timed-out read may have advanced the sink's pointer.
     if (reply != DpAuxStatus::HpdLost) transfer(kDdcEdid, &start, nullptr, 1, kAuxI2c);
     if (!connected()) return DpAuxStatus::HpdLost;
-    if (attempt == kAuxAttempts ||
-        (!retryAux(reply) && reply != DpAuxStatus::Nack && reply != DpAuxStatus::ShortTransfer)) return reply;
+    if (attempt == kAuxAttempts) return reply;
     io().delay(kAuxRetryUs);
     reply = DpAuxStatus::Ack;
   }

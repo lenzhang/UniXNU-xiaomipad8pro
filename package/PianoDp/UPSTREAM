@@ -101,6 +101,8 @@ BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
   drivers/soc/dp/DpOutput.h (7d750869, b726634b, 9ea54d66, 1732f323, 387a5fba, ce665d9c, db5ddb4f) and Sm8750Dp.cpp: a design reference for DpStream.h and PianoDp.cpp
   (the order the stream goes up and down in, the display's sleep, the mode kept over a retrain); no source copied.
   drivers/soc/dp/DpSource.h (GPL-2.0-only) -> gpl-2.0-only/DpTransport.h: one pixel a clock in place of the wide bus' two.
+  The same file is a design reference for DpAuxEngine.cpp's tries of an AUX access (32, 500 us apart, whatever went wrong: the numbers of
+  Linux drivers/gpu/drm/display/drm_dp_helper.c, drm_dp_dpcd_access); no source copied.
   drivers/soc/dp/tests/dp_d0_host.cpp and dp_edid_aux_stress_host.cpp -> tests/ of the same names, on Piano's own engine.
   Local differences: Piano's training, tickets, route replay and USB-C arbiter stay; HBR2 is the board's limit.
   The port's one owner, 9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5 and 387a5fbac7e0f191c4e71a40f6877f4610c178c8: PianoDp works in the passes of

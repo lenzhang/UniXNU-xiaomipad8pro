@@ -14,6 +14,9 @@ constexpr bool dpLiveProfile(unsigned level, unsigned train, unsigned live, bool
   return dpTrainingEnabled(level, train) && live == 1 && !fake;
 }
 
+// Whatever went wrong, the same again, as Linux's drm_dp_dpcd_access does (32 tries, AUX_RETRY_INTERVAL): the controller has one bit for
+// a sink's no and its not yet, and a dock that starts up answers late or garbled.
+constexpr unsigned kAuxAttempts = 32, kAuxRetryUs = 500;
 // The receiver-caps retry window after an alt-mode entry: a hub may re-attach its upstream link and leave AUX silent for a few
 // hundred milliseconds while HPD stays high (the reverse orientation on piano). The caps read is retried this often, this far
 // apart, while the route's witness holds; the AUX attempt bound of each read is unchanged.
