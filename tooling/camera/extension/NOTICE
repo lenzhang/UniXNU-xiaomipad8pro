@@ -9,3 +9,8 @@ from yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 e90211e4680e0080334387d7ce6921540edc3aec). Copyright (c) 2026 yzddMr6
 and contributors. All rights reserved. BSD-2-Clause-Patent, see
 LICENSE.antibanding. Piano uses its existing extension and handover policy.
+
+The native preview and tests adapt yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4. Copyright (c) 2026 yzddMr6
+and contributors. All rights reserved. See NOTICE.full-pipeline-1227.md
+and LICENSES/BSD-2-Clause-Patent.txt. The scalar ramp test retains GPL-2.0-only.

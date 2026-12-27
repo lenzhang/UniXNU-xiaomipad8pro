@@ -122,7 +122,8 @@ static BOOL capture(AVCaptureDevice *device, int seconds, NSString *file)
         for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
             printf("format %s %dx%d FourCC=%08x fps=%.2f..%.2f\n", device.localizedName.UTF8String,
                    size.width, size.height, type, range.minFrameRate, range.maxFrameRate);
-            if (!native && type == kCVPixelFormatType_32BGRA && range.minFrameRate <= 15 && range.maxFrameRate >= 15) native = format;
+            if (!native && (type == kCVPixelFormatType_32BGRA || type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+                range.minFrameRate <= 30 && range.maxFrameRate >= 30) native = format;
         }
     }
     NSError *error = nil;
@@ -149,8 +150,8 @@ static BOOL capture(AVCaptureDevice *device, int seconds, NSString *file)
         return NO;
     }
     device.activeFormat = native;
-    device.activeVideoMinFrameDuration = CMTimeMake(1, 15);
-    device.activeVideoMaxFrameDuration = CMTimeMake(1, 15);
+    device.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+    device.activeVideoMaxFrameDuration = CMTimeMake(1, 30);
     [device unlockForConfiguration];
     [session commitConfiguration];
     CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);

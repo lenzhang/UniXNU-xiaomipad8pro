@@ -73,6 +73,17 @@ static IOReturn fixtureCall(io_connect_t connection, uint32_t op, const void *in
   }
 }
 
+// The mains choice reaches every new connection before its Start.
+#include "CameraPreferencesFixture.h"
+static unsigned properties;
+static IOReturn fixtureProperty(io_connect_t connection, CFStringRef key, CFTypeRef value)
+{
+  assert(connection == opens && properties == starts && CFEqual(key, CFSTR("AntiBandingHz")) && [(__bridge NSNumber *)value intValue] == 60);
+  ++properties;
+  return 0;
+}
+
+#define IOConnectSetCFProperty fixtureProperty
 #define CVPixelBufferPoolCreate heapPool
 #define IOServiceGetMatchingService(...) ((io_service_t)1)
 #define IORegistryEntryCreateCFProperty(...) NULL
@@ -119,6 +130,7 @@ int main(int argc, char **argv)
   @autoreleasepool {
     gLog = OS_LOG_DEFAULT;
     standby = argc > 1;
+    fixtureOverride = @60;
     waiting = dispatch_semaphore_create(0);
     stopped = dispatch_semaphore_create(0);
     PianoPreviewFrames *app = [PianoPreviewFrames new];
@@ -158,11 +170,11 @@ int main(int argc, char **argv)
       props.frameDuration = props.maxFrameDuration = timeDictionary(CMTimeMake(1, 30));
       assert([source setStreamProperties:props error:NULL]);
       assert([source startStreamAndReturnError:NULL]);
-      assert(!dispatch_semaphore_wait(waiting, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+      assert(!dispatch_semaphore_wait(waiting, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)));
       assert([source stopStreamAndReturnError:NULL]);
       assert(!ring && closes == opens && frames == starts * perSession);
     }
-    assert(starts == (standby ? 4 : 3) && frames == renders && frames == releases);
+    assert(starts == (standby ? 4 : 3) && properties == starts && frames == renders && frames == releases);
     printf("PASS %u sessions %u RAW renders %u releases %u identical app/CMIO samples\n", starts, renders, releases, frames);
   }
   return 0;

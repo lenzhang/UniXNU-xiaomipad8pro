@@ -10,7 +10,7 @@ enum {
   kPianoLiveBlack = 64, kPianoLiveWhite = 1023, kPianoLiveRange = kPianoLiveWhite - kPianoLiveBlack,
   kPianoFrontWidth = 3264, kPianoFrontHeight = 1836, kPianoFrontStride = 4080,
   kPianoRearWidth = 4080, kPianoRearHeight = 3072, kPianoRearStride = 5104,
-  kPianoLiveGammaSteps = 4096
+  kPianoLiveGammaSteps = kPianoSrgbSteps
 };
 
 // One lens/mode, in the unrotated RAW raster. Each site has unit gain at
@@ -51,7 +51,7 @@ static const PianoLiveCalibration pianoLiveRear = {
 typedef float PianoLiveVector __attribute__((ext_vector_type(4)));
 
 typedef struct {
-  uint8_t gamma[kPianoLiveGammaSteps + 1];
+  const uint8_t *gamma;
   float neutral[2][3];  // Raw sensor RGB, relative to green, at D65 and Standard A.
   float warm;          // Interpolation fraction in reciprocal kelvin (6504 K to 2856 K).
 } PianoLiveColor;
@@ -75,7 +75,7 @@ static inline void pianoLiveColorInit(PianoLiveColor *color, const PianoLiveCali
     }
     for (int ch = 0; ch < 3; ++ch) color->neutral[i][ch] = unitWhite[ch] / unitWhite[1];
   }
-  for (int i = 0; i <= kPianoLiveGammaSteps; ++i) color->gamma[i] = pianoSrgb8((float)i / kPianoLiveGammaSteps);
+  color->gamma = pianoSrgbTable();
 }
 
 static inline float pianoLiveMix(float cool, float warm, float fraction)
@@ -244,8 +244,7 @@ static inline uint16x8x2_t pianoLiveUnpackRow(const uint8_t *row, uint32_t x, ui
 
 static inline uint8_t pianoLiveGamma(const PianoLiveColor *color, float linear)
 {
-  const float clipped = fminf(1.f, fmaxf(0.f, linear));
-  return color->gamma[(unsigned)(clipped * kPianoLiveGammaSteps + 0.5f)];
+  return color->gamma[pianoSrgbIndex(linear)];
 }
 
 // Phase-align R and B to the green-centered 2x2 samples before spatial denoise.

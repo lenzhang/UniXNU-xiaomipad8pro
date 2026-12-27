@@ -36,6 +36,7 @@
 @end
 
 @interface TestApp : NSObject
+- (void)replyToApplicationShouldTerminate:(BOOL)answer;
 @property(weak) id delegate;
 @property(strong) TestMenu *mainMenu;
 @property BOOL regular, running;
@@ -44,6 +45,7 @@
 @end
 static TestApp *app;
 @implementation TestApp
+- (void)replyToApplicationShouldTerminate:(BOOL)answer { CHECK(answer); }
 + (instancetype)sharedApplication { return app; }
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)policy
 {

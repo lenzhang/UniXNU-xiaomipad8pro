@@ -27,7 +27,7 @@ IOKIT = "com.apple.security.temporary-exception.iokit-user-client-class"
 TRANSPORT = "com.unixnu.piano-camera.client"
 CAMERA = "com.apple.security.device.camera"
 ENTITLEMENTS = {
-    HOST: {INSTALL: True, GROUPS: [GROUP]},
+    HOST: {INSTALL: True, CAMERA: True, GROUPS: [GROUP]},
     EXT: {SANDBOX: True, GROUPS: [GROUP], IOKIT: ["PianoCameraUserClient"], TRANSPORT: True},
     CAPTURE: {CAMERA: True},
 }
@@ -96,6 +96,7 @@ def setup(bundle, identifier, executable, version, build):
         info["LSUIElement"] = True
         info["CFBundleDisplayName"] = "Piano Camera" if identifier == HOST else "Piano Camera Capture"
         if identifier == HOST:
+            info["NSCameraUsageDescription"] = "Shows the selected camera and saves photos to Pictures."
             info["NSSystemExtensionUsageDescription"] = "Installs the Piano camera system extension."
         else:
             info["NSCameraUsageDescription"] = "Captures and saves test frames from the Piano cameras."
@@ -106,7 +107,8 @@ def build_package(package, version, build):
     signing_hash = identity()
     env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
     frameworks = {
-        HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit"),   # AppKit: the status window when opened as an app
+        HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit", "AVFoundation", "CoreMedia", "CoreVideo",
+               "CoreImage", "CoreGraphics", "QuartzCore"),
         EXT: ("Foundation", "CoreFoundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
         CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
     }
@@ -118,7 +120,7 @@ def build_package(package, version, build):
                    "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fobjc-arc",
                    "-o", str(bundle / "Contents/MacOS" / executable), str(SOURCE / f"{executable if identifier != EXT else 'PianoCameraExtension'}.m")]
             if identifier == HOST:
-                cmd[-1] = str(SOURCE / "PianoCameraApp.m")
+                cmd[-1:] = [str(SOURCE / "PianoCameraApp.m"), str(SOURCE / "PianoPreview.m")]
             for framework in frameworks[identifier]:
                 cmd.extend(("-framework", framework))
             subprocess.run(cmd, env=env, check=True)
@@ -173,7 +175,7 @@ def verify_package(package):
             check(info.get("CFBundlePackageType") == "SYSX" and "NSCameraUsageDescription" not in info
                   and info.get("CMIOExtension", {}).get("CMIOExtensionMachServiceName") == SERVICE
                   and SERVICE.startswith(GROUP + "."))
-        if identifier == CAPTURE:
+        if identifier in (HOST, CAPTURE):
             check(info.get("NSCameraUsageDescription"))
         binary = bundle / "Contents/MacOS" / executable
         data = binary.read_bytes()

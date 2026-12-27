@@ -27,7 +27,10 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g \
   -framework Foundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo \
   -framework IOSurface -framework IOKit -framework CoreGraphics -framework Accelerate
 "$work/provider-host"
-if [[ $local_buffers == --local-buffers ]]; then exit 0; fi
+if [[ $local_buffers == --local-buffers ]]; then
+  bash ./run-full-pipeline-1227-host.sh
+  exit 0
+fi
 
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O1 -g \
   -Wall -Wextra -Werror -Wno-unused-parameter -fobjc-arc -fsanitize=address,undefined -fno-sanitize-recover=all \

@@ -16,6 +16,7 @@
 #import "CameraAntiBanding.h"
 #import <Foundation/Foundation.h>
 #import <SystemExtensions/SystemExtensions.h>
+#import "PianoPreview.h"
 
 static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
 
@@ -80,6 +81,7 @@ static BOOL saveAntiBanding(NSNumber *number)
 @interface Panel : NSObject <NSApplicationDelegate, NSWindowDelegate, OSSystemExtensionRequestDelegate>
 @property(strong) NSWindow *window;
 @property BOOL reopenPending;
+@property(strong) PianoPreview *preview;
 @property(strong) NSTextField *state;
 @property(strong) NSButton *activate;
 @property(strong) NSSegmentedControl *mains;
@@ -224,9 +226,17 @@ static BOOL saveAntiBanding(NSNumber *number)
   self.window = nil;
 }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
+{
+  if (!self.preview) return NSTerminateNow;
+  [self.preview stopWithCompletion:^{ [sender replyToApplicationShouldTerminate:YES]; }];
+  return NSTerminateLater;
+}
+
 - (void)applicationWillTerminate:(NSNotification *)note
 {
   // Don't wait for approval or start another status read during Quit.
+  self.preview = nil;
   self.request.delegate = nil;
   self.request = nil;
   self.window = nil;
@@ -279,6 +289,9 @@ static BOOL saveAntiBanding(NSNumber *number)
                                                 p.isUninstalling ? @"being removed" : p.isAwaitingUserApproval ? @"waiting for approval in Settings"
                                                                  : p.isEnabled ? @"active" : @"not active"]];
   [self show:[lines componentsJoinedByString:@"\n"]];
+  for (OSSystemExtensionProperties *p in properties)
+    if (self.window && !self.preview && p.isEnabled && !p.isUninstalling)
+      self.preview = [[PianoPreview alloc] initWithWindow:self.window];
 }
 @end
 

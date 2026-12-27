@@ -227,10 +227,10 @@ static void hardwareNv12(void)
 int main(void)
 {
   PianoOutputFormat native = pianoOutputFormat(1632, 918, 0), compat = pianoOutputFormat(1632, 918, 1);
-  assert(native.width == 1632 && native.height == 918 && native.minFps == 15 && native.maxFps == 15);
+  assert(native.width == 1632 && native.height == 918 && native.minFps == 15 && native.maxFps == 30);
   assert(compat.width == 640 && compat.height == 480 && compat.minFps == 15 && compat.maxFps == 30);
   assert(pianoOutputDurationValid(0, 2, 30));
-  assert(!pianoOutputDurationValid(0, 1, 30));
+  assert(pianoOutputDurationValid(0, 1, 30));
   assert(pianoOutputDurationValid(1, 1, 15) && pianoOutputDurationValid(1, 1, 24));
   assert(pianoOutputDurationValid(1, 1, 30) && pianoOutputDurationValid(1, 1001, 30000));
   assert(!pianoOutputDurationValid(1, 1, 31) && !pianoOutputDurationValid(1, 1, 14));
