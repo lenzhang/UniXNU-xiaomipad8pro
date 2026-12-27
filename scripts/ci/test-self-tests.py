@@ -119,6 +119,21 @@ class SuiteTests(unittest.TestCase):
             self.assertFalse((root / 'out').exists())
             self.assertFalse((source.parent / 'PanelTables.h').exists())
 
+    def test_definition_only_module_runs_cases_and_propagates_failure(self):
+        name = 'tooling/build/test_content_hash.py'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self_tests, 'ROOT', Path(tmp)), \
+                patch.object(self_tests, 'tracked', return_value=[name]):
+            source = Path(tmp) / name
+            source.parent.mkdir(parents=True)
+            source.write_text('import unittest\nclass Case(unittest.TestCase):\n'
+                              '    def test_example(self): self.fail("executed")\n')
+            (test,), missing = self_tests.collect(None, {})
+            self.assertFalse(missing)
+            _, ok, _, output = self_tests.run_one(*test)
+            self.assertFalse(ok)
+            self.assertIn('Ran 1 test', output)
+            self.assertIn('AssertionError: executed', output)
+
     def test_python_host_runner_is_discovered(self):
         runner = 'package/Example/tests/run-example-host.py'
         with patch.object(self_tests, 'tracked', return_value=[runner]):

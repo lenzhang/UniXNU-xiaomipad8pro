@@ -53,6 +53,18 @@ SHELL['tooling/native/fastrpc/tests/sanitize.sh'] = None
 PYTHON = {'userspace/direct-metal/test-metrics.py', 'userspace/direct-metal/test-policy.py'}
 
 
+# These modules define cases without calling unittest.main(). Direct execution
+# returns zero even when every test would fail. Discover just the named module.
+CAMERA = 'tooling/native/piano-cam-apps-check'
+MOVIE = CAMERA + '/tests/test_movie_host.py'
+UNITTEST = {
+    'tooling/build/test_content_hash.py', MOVIE,
+    CAMERA + '/tests/test_action.py', CAMERA + '/tests/test_frames.py', CAMERA + '/tests/test_grade.py',
+    'tooling/native/piano-gui-checks/tests/test_energy_picker.py',
+    'tooling/native/piano-gui-checks/tests/test_session_tcc.py',
+}
+
+
 # The key is the source, the value is its scheduled owner and the invocation
 # fragment to look for there. Never give a member a separate passing result.
 SUITES = {}
