@@ -5,23 +5,17 @@
 // intent. Unproven indirect reachability stays a potential write and is never
 // inferred by scanning the current argument-buffer bytes. Separate per-plane
 // access spans and surface writers are preserved independently of lifetime
-// coalescing; jobs 09/20/29/35 consume this export.
+// coalescing.
 
-// One declared access. `owner` keeps the resource alive for the command; the
-// interval and intent describe where and how the shader may touch it.
-struct DeclaredUse {
-    id owner;
+// POD boxed into the NSArray export and copied into the engine bridge. The
+// command keeps the resource alive; the interval and intent describe where and
+// how the shader may touch it.
+struct DeclaredUseExport {
     uint64_t root;   // Stable backing allocation token.
     uint64_t begin;  // Half-open byte interval inside the allocation.
     uint64_t end;
     uint64_t usage;  // Declared MTLResourceUsage bits (read/write).
     uint64_t stages; // Declared stage mask.
-};
-
-// POD mirror boxed into the NSArray export and copied into the engine bridge.
-// It carries the same fields minus the retained owner.
-struct DeclaredUseExport {
-    uint64_t root, begin, end, usage, stages;
 };
 
 // The compute bit of the stage mask. A compute dispatch declares its accesses
@@ -32,33 +26,82 @@ inline constexpr uint64_t directDeclaredComputeStage = uint64_t{1} << 0;
 // snapshot can retain and describe them without reading argument bytes.
 @protocol NAMDirectDeclaredUses <NSObject>
 - (NSArray<id>*)directDeclaredResources;
+- (NSSet*)declared;   // the same, as one object until a further declaration makes another; nil for none
 @end
 
-static NSArray* directDeclaredSnapshot(NAMDirectCommandBuffer* command, id encoder)
+// What the declarations of a compute encoder come to. They only grow, and each dispatch has those before it: the
+// dispatches up to the next declaration share all of this. A program can declare a thousand resources and dispatch a
+// thousand times.
+@interface NAMDirectDeclaredOnce : NSObject {
+@public
+    NSSet* used;                 // the declarations that the command buffer has retained, and their export
+    NSArray<NSValue*>* uses;
+    NSMutableArray* heaps;
+}
+@end
+@implementation NAMDirectDeclaredOnce
+@end
+
+static NAMDirectDeclaredOnce* directDeclaredOnce(id<NAMDirectDeclaredUses> encoder)
 {
-    if (![encoder conformsToProtocol:@protocol(NAMDirectDeclaredUses)])
+    static char key;
+    NAMDirectDeclaredOnce* once = objc_getAssociatedObject(encoder, &key);
+    if (!once) {
+        once = [NAMDirectDeclaredOnce new];
+        objc_setAssociatedObject(encoder, &key, once, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return once;
+}
+
+@implementation NAMDirectCommandBuffer (DeclaredUses)
+// The application can place a resource in a declared heap between two dispatches, and release it before the commit.
+- (void)keepPlacementsOf:(NSArray*)heaps
+{
+    @synchronized(self) {
+        if (_status < MTLCommandBufferStatusCommitted)
+            for (id heap in heaps)
+                directRetainHeapLeases(heap, _commandResidency->heapLeases, _commandResidency->heapLeaseKeys);
+    }
+}
+@end
+
+static NSArray<NSValue*>* directDeclaredSnapshot(NAMDirectCommandBuffer* command, id<NAMDirectDeclaredUses> encoder)
+{
+    NSSet* declared = [encoder declared];
+    if (!declared)
         return @[];
-    const NSArray<id>* resources = [(id<NAMDirectDeclaredUses>)encoder directDeclaredResources] ?: @[];
-    auto* snapshot = [NSMutableArray arrayWithCapacity:resources.count];
-    for (id resource in resources) {
-        if (!resource)
+    auto* once = directDeclaredOnce(encoder);
+    if (once->used == declared) {
+        if (once->heaps)
+            [command keepPlacementsOf:once->heaps];
+        return once->uses;
+    }
+    auto* uses = [NSMutableArray arrayWithCapacity:declared.count];
+    if (once->uses)
+        [uses addObjectsFromArray:once->uses];
+    for (id resource in declared) {
+        if ([once->used containsObject:resource])
             continue;
         DeclaredUseExport use{};
         // The retained object is a stable identity for the command's lifetime.
         // A buffer's byte extent is known; a heap or an opaque resource keeps a
         // conservative empty interval rather than guessing a span.
         use.root = uint64_t(uintptr_t(resource));
-        use.begin = 0;
         if ([resource conformsToProtocol:@protocol(MTLBuffer)])
             use.end = [(id<MTLBuffer>)resource length];
-        else
-            use.end = 0;
         // An unproven reachability may write: never narrow it to a read.
         use.usage = MTLResourceUsageRead | MTLResourceUsageWrite;
         use.stages = directDeclaredComputeStage;
         // Keep the owner alive through retirement even if the caller drops it.
         [command retainResource:resource usage:use.usage];
-        [snapshot addObject:[NSValue valueWithBytes:&use objCType:@encode(DeclaredUseExport)]];
+        [uses addObject:[NSValue valueWithBytes:&use objCType:@encode(DeclaredUseExport)]];
+        if (directIsHeap(resource)) {
+            if (!once->heaps)
+                once->heaps = [NSMutableArray array];
+            [once->heaps addObject:resource];
+        }
     }
-    return snapshot;
+    once->used = declared;
+    once->uses = uses;
+    return uses;
 }
