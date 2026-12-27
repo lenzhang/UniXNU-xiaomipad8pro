@@ -93,7 +93,35 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  STATIC
  EFI_STATUS
  AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
-@@ -817,25 +753,15 @@
+@@ -766,9 +702,6 @@
+   UINTN                 Offset;
+   UINT64                End;
+   UINT64                Candidate;
+-  UINT64                BestStart;
+-  UINT64                BestBytes;
+-  UINT64                RunBytes;
+   UINT64                WindowSize;
+   UINT64                Fit;
+   UINT64                FitBytes;
+@@ -778,8 +711,6 @@
+   *Address = 0;
+   Map = NULL;
+   Capacity = 0;
+-  BestStart = 0;
+-  BestBytes = 0;
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
+   Status = EFI_OUT_OF_RESOURCES;
+@@ -788,8 +719,6 @@
+     if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
+     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+-    RunBytes = End - Descriptor->PhysicalStart;
+-    if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+     Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+@@ -817,25 +746,15 @@
        Candidate = FitStart;
        Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (FitBytes), &Candidate);
        if (!EFI_ERROR (Status)) {
@@ -118,11 +146,11 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 -      }
 -    }
 -
-+    DEBUG ((DEBUG_ERROR, "DARWINBOOT: no window %lx, largest run %lx at %lx\n", WindowSize, BestBytes, BestStart));
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: no window %lx: %r\n", WindowSize, Status));
    }
    FreePool (Map);
    return Status;
-@@ -1153,11 +1079,6 @@
+@@ -1153,11 +1072,6 @@
    UINTN                           Attempt;
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
@@ -134,7 +162,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 
    (VOID)This;
    if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
-@@ -1211,7 +1132,13 @@
+@@ -1211,7 +1125,13 @@
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
    if (Video[0] != 0) {
@@ -149,7 +177,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
      Status = OpenBootLogoRoot (Request->Volume, Root, &LogoRoot, &LogoVolume);
      if (!EFI_ERROR (Status)) {
        Status = ReadBootLogo (LogoRoot, &Picture, Video[3], Video[4], &LogoFile, &Logo);
-@@ -1222,7 +1149,11 @@
+@@ -1222,7 +1142,11 @@
      DEBUG ((DEBUG_INFO, "DARWINBOOT: boot logo esp=%p path=\\EFI\\UniXNU\\boot-logo.bin status=%r bytes=%lu\n",
              LogoVolume, Status,
              (UINT64)(Logo.Pixels == NULL ? 0 : BootLogoHeaderSize + Logo.Width * Logo.Height)));
@@ -162,7 +190,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    }
    Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
    if (EFI_ERROR (Status)) { goto Fail; }
-@@ -1233,7 +1164,6 @@
+@@ -1233,7 +1157,6 @@
      if (PrelinkErr != DARWIN_PRELINK_OK) {
        Print (L"DARWINBOOT: __PRELINK_INFO rejected (%d: %a); refusing boot\n",
               (INT32)PrelinkErr, DarwinPrelinkXmlReason (PrelinkErr));
@@ -170,7 +198,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
        Status = EFI_LOAD_ERROR;
        goto Fail;
      }
-@@ -1350,7 +1280,6 @@
+@@ -1350,7 +1273,6 @@
                       Kernel.Base & (BLOCK_SIZE - 1));
      if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
        MemoryPlanPrint (&Plan);
@@ -178,7 +206,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
        Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
      }
      // A run the firmware refuses at its address makes this an L1 boot (MemoryPlanAllocate); the placeholders, boot_args and
-@@ -1585,7 +1514,6 @@
+@@ -1585,7 +1507,6 @@
            WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)CleanRuns[Index].base, (UINTN)CleanRuns[Index].size);
          }
        }
@@ -186,7 +214,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
        if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && ((Plan.outside_count != 0) || (FastrpcDma.size != 0))) {
          DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used,
                            TreeAddress + Memory.Outside, Plan.outside_count, FastrpcDma.base, FastrpcDma.size);
-@@ -1598,7 +1526,6 @@
+@@ -1598,7 +1519,6 @@
    CpuDeadLoop ();
    return EFI_ABORTED;
  Fail:
