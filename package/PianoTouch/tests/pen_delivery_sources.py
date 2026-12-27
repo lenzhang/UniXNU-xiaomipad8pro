@@ -36,8 +36,8 @@ HEADS = (
     'void PianoTouch::penRestart()',
     'bool PianoTouch::touchAccepting() const',
     'void PianoTouch::endInjected(uint64_t now)',
-    'bool PianoTouch::restart(const MatrixConfig &mc, bool forceDownload)',
-    'void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)',
+    'void PianoTouch::quiesce()',
+    'bool PianoTouch::restore(const MatrixConfig &mc)',
     'FrameResult PianoTouch::frame(uint32_t readUs)',
     'void PianoTouch::playInject(const MatrixConfig &mc)',
 )
@@ -46,8 +46,18 @@ HEADS = (
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
-    source = Path(sys.argv[1]).read_text()
-    Path(sys.argv[2]).write_text('\n'.join(function(source, head) for head in HEADS))
+    path = Path(sys.argv[1])
+    sources = [path.read_text()]
+    worker = path.with_name('TouchWorker.inc')
+    if worker.exists():
+        sources.append(worker.read_text())
+    out = []
+    for head in HEADS:
+        found = [s for s in sources if any(line == head for line in s.split('\n'))]
+        if len(found) != 1:
+            raise SystemExit(f'pen_delivery_sources: "{head}" is in {len(found)} of the touch sources, expected exactly 1')
+        out.append(function(found[0], head))
+    Path(sys.argv[2]).write_text('\n'.join(out))
 
 
 if __name__ == '__main__':

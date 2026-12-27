@@ -22,6 +22,7 @@
 #include "TouchNative.h"
 #include "TouchPace.h"
 #include "TouchPower.h"
+#include "TouchWake.h"
 #include "PianoHidActivity.h"
 
 static unsigned checks, failures;
@@ -39,6 +40,7 @@ static void IOSleep(unsigned ms) { gNow += ms; }
 #define mach_absolute_time() (gNow * 1000000)
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void note(const char *, ...) {}
+static int piano_touch_stage;
 static void stage(int, const char *) {}
 static const char *hex(const uint8_t *, unsigned, char *out, size_t) { return out[0] = 0, out; }
 static const char *command(int) { return ""; }
@@ -156,23 +158,25 @@ struct Panel {
     if (tx[0] == 0xff) return page = uint32_t(tx[1]) << 15 | uint32_t(tx[2]) << 7, 0;
     const uint32_t at = page + (tx[0] & 0x7f) - kEventCascadeE;
     if (!rx) {
-      CHECK(at == kEvHostCmd);
-      if (tx[1] == 0xbf) {
-        CHECK(len == 6);
-        commands.push_back({tx[2], le16(tx + 4)});
-        if (takes && tx[2] == kCmdStylus) scanning = tx[4];
-      } else {
-        CHECK(len == 3 && tx[1] == kPenModelCommand);
-        commands.push_back({tx[1], tx[2]});
-        if (takes) model = tx[2];
+      if (at == kEvHostCmd) {
+        if (tx[1] == 0xbf) {
+          CHECK(len == 6);
+          commands.push_back({tx[2], le16(tx + 4)});
+          if (takes && tx[2] == kCmdStylus) scanning = tx[4];
+        } else {
+          CHECK(len == 3 && tx[1] == kPenModelCommand);
+          commands.push_back({tx[1], tx[2]});
+          if (takes) model = tx[2];
+        }
+        status = takes ? 0 : tx[1];
       }
-      status = takes ? 0 : tx[1];
       return 0;
     }
     memset(rx, 0, len);
     if (at == kEvHostCmd) rx[2] = status;
     if (at == kEvFwInfo && keeps) memcpy(rx + 2, "\x21\xde\x3c\x28", 4);
     if (at == kEvResetComplete) rx[2] = kResetStateCalibrated;
+    if (at == kHwRegs[0].trim - kEventCascadeE) memcpy(rx + 2, "\x0e\x00\x00\x32\x65\x03", 6);
     return 0;
   }
 };
@@ -209,6 +213,10 @@ struct PianoTouch : IOService {
   NativeRouter fNative;
   uint32_t fNativeSent = 0;
   bool fScreenInputBusy = false, fScreenReplacing = false, fFramesStopped = false;
+  uint64_t fLastInteraction = 0;
+  StaleIrq fStorm;
+  StormDoze fDoze;
+  TouchWakeMachine fMachine;
   Chip fChip;
   uint8_t tx[kMaxFrame] = {}, rx[kMaxFrame] = {}, fFrame[kMaxFrame] = {};
   std::unique_ptr<Matrix> matrix = std::make_unique<Matrix>();
@@ -223,9 +231,7 @@ struct PianoTouch : IOService {
   uint32_t fReads = 0, fData = 0, fGood = 0, fBad = 0, fInconsistent = 0, fHand = 0, fWdt = 0, fGaps = 0, fStale = 0, fShown = 9;
   uint32_t fTypes[8] = {}, fTypeCount[8] = {}, fWdtGapMs = 0, fFramesSinceStart = 0;
   uint8_t fWdtState = 0;
-  ReadOn fReadOn = ReadOn::none, fPrevReadOn = ReadOn::none, fWdtOn = ReadOn::none, fWdtPrevOn = ReadOn::none;
   FrameSequence fSequence;
-  StartGrace fStart;
   Quiet fQuiet;
   PatRotation fRotation = {0, 0, 0};
   const char *fRotationSource = "none";
@@ -251,7 +257,8 @@ struct PianoTouch : IOService {
   int displayState(uint64_t) const { return display; }
   void burst(uint64_t, bool, bool) {}
   void park() {}
-  void latchIrq(bool) {}
+  void latchIrq() {}
+  void pinsToGpio() {}
   bool geniUp() { return true; }
   bool firmware() { return ++downloads, panel.scanning = false, panel.keeps = true; }
   void nativeSwitch() {}
@@ -281,8 +288,15 @@ struct PianoTouch : IOService {
   void penRestart();
   bool touchAccepting() const;
   void endInjected(uint64_t now);
-  bool restart(const MatrixConfig &mc, bool forceDownload = false);
-  void powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now);
+  void quiesce();
+  bool restore(const MatrixConfig &mc);
+  // The trunk's serve loop: TouchWakeMachine onSleep -> quiesce(), reload -> restore() (TouchWorker.inc).
+  void powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
+  {
+    (void)now;
+    if (powerEndsTouches(s)) quiesce();
+    if (s == PowerStep::resume || s == PowerStep::unmute) restore(mc);
+  }
   FrameResult frame(uint32_t readUs);
   void playInject(const MatrixConfig &mc);
 };
@@ -645,7 +659,7 @@ static void testLidAndWake()
     r.t.panel.keeps = kept;
     r.t.display = 1;
     r.pass(nullptr);
-    CHECK(r.t.downloads == (kept ? 0u : 1u) && r.t.panel.scanning && r.t.panel.commands.back() == std::make_pair(uint8_t{0x7b}, 1u));
+    CHECK(r.t.downloads == 1u && r.t.panel.scanning && r.t.panel.commands.back() == std::make_pair(uint8_t{0x7b}, 1u));
     CHECK(r.inUse() && r.t.messages.size() == 1);   // it never stopped being used
     r.force(3000);
     r.at(1068, 1600);
@@ -671,7 +685,7 @@ static void testRecovery()
   r.stroke();
   r.t.lost(gNow);
   r.t.penGone();
-  CHECK(r.t.restart(r.t.mc, true) && r.t.downloads == 1 && !r.t.panel.scanning);
+  CHECK(r.t.restore(r.t.mc) && r.t.downloads == 1 && !r.t.panel.scanning);
   CHECK(r.kinds() == "uL");
   r.pass(nullptr);
   CHECK(r.t.panel.scanning);

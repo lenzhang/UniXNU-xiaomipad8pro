@@ -10,7 +10,7 @@
 #include "TouchPower.h"
 #include "TouchNative.h"
 #include "TouchInject.h"
-#include "StylusHidModel.h"
+#include "PenEvents.h"
 #include "../common/PianoIrq.h"
 #include <functional>
 #include <memory>
@@ -215,9 +215,26 @@ struct Parent : IOService {
     Parent() : IOService("PianoTouch") {}
     using IOService::setProperty;
     void setProperty(const char *, uint64_t, unsigned) {}
+    void messageClients(UInt32 type, const char *key) { (void)message(type, key); }
     void stop(IOService *) {}
     void PMstop() {}
 };
+// The pen's event service is only touched through its two calls the frame thread makes (none here: no pen service is published).
+struct PianoPenService {
+    uint32_t doubleClickMs() const { return 500; }
+    void post(const stylus::PenEvent &) {}
+};
+static constexpr stylus::PenCalibration kUnitPenCalibration{};
+constexpr const char *kPenScanProperty = "PianoPenScan", *kPenInUseProperty = "PianoPenInUse";
+namespace pianoperf {
+[[maybe_unused]] constexpr unsigned kTouch = 0;
+struct InputNotifier { void notify(unsigned) {} };
+}
+namespace pianogpuboost {
+struct InputBoostSender { void note() {} };
+}
+static pianoperf::InputNotifier gPerfInput;
+static pianogpuboost::InputBoostSender gGpuBoost;
 struct PianoTouch : Parent {
 #include "fields.inc"
 #if N52_CURRENT
@@ -476,7 +493,6 @@ static void replay(Scenario scenario) {
                 latched = true;
             } else if (phase == down + 1) {
                 assert(t.fNativeSent == before);
-                t.fStylus.quarters = 7;
                 produce(false, 0xfd);
             } else if (phase <= down + 4) {
                 produce(false, scenario == interrupted && phase == down + 3 ? 1 : 0xfe);
@@ -485,7 +501,7 @@ static void replay(Scenario scenario) {
                 produce(false, 0xfe);
             } else if (ms != 2 || armed || chip.bootChecks > 1) {
                 const bool ok = armed && chip.bootChecks == 2 && idleResets == 1 && t.fNative.cancels == 1 &&
-                    nativeBalanced(t.fNative) && t.fNative.downs == 1 && !t.fStylus.quarters &&
+                    nativeBalanced(t.fNative) && t.fNative.downs == 1 &&
                     !t.fStylus.packets && t.fNativeSent == before + 2 && t.fRearm.waiting;
                 check(scenario == watchdog ? "four watchdog reports cancel once and restore" :
                       "valid THP interrupts a watchdog run", ok);
