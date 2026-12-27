@@ -166,7 +166,8 @@ class MadeDataVolume(unittest.TestCase):
         self.assertEqual(apfs_vm.check_plan(record), [])
         for name in ('systemos.img', 'data.img', 'shims.tar'):
             (plan.parent / name).write_bytes(b'')
-        with mock.patch.multiple(apfs_vm, job=self.guest, guest_root=lambda *a: self.tmp, Tools=mock.Mock()), \
+        with mock.patch.multiple(apfs_vm, job=self.guest, guest_root=lambda *a: self.tmp,
+                                 Tools=lambda *a: mock.Mock(apfsck=lambda: '/usr/bin/true')), \
                 mock.patch.object(apfs_vm.sys, 'platform', 'linux'):
             apfs_vm.run_plan(record, self.tmp / 'work', kernel='k', headers='h')
         return plan.parent

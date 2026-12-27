@@ -355,8 +355,8 @@ SYSTEMOS_MIB = 9216
 
 def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=SYSTEMOS_MIB, data_size_mib=2048,
          systemos_uuid=SYSTEMOS_UUID, data_uuid=DATA_UUID, account=None, root_uuid='', premounted=None):
-    """The single-pool root and Data seed plan, checkable on any host: mkapfs/apfsck host commands, the
-    KVM guest jobs, and the SHNGROOT root-manifest command (tooling/native/make-root-manifest.py).
+    """The single-pool root and Data seed plan, checkable on any host: mkapfs host commands, the
+    KVM guest jobs, apfsck over both volumes, and the SHNGROOT root-manifest command (tooling/native/make-root-manifest.py).
     ACCOUNT: the private recipe of the first account (tooling/userland/account-setup/account_seed.py); the plan
     names the file and never holds its password. Without one the seed has no account and Setup Assistant runs.
     The Data seed stays a separate file (NativeUfs/NativeRamBlock expand it at boot); it is never a
@@ -437,7 +437,7 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=SYSTEMOS_
         windows=['OS', 'SystemOS'],
         data_seed=dict(image=str(data), note='the compacted Data seed: NativeUfs/NativeRamBlock expand it '
                        'at boot; it is never a window of the root manifest'),
-        host_commands=host_commands, jobs=jobs, root_command=root_command, account=seeding,
+        host_commands=host_commands, jobs=jobs, check=[str(systemos), str(data)], root_command=root_command, account=seeding,
         write=dict(partition='linux_data', lun=0, lba_bytes=4096, partition_first_lba=DATA_FIRST_LBA,
                    partition_blocks=DATA_BLOCKS_4K,
                    untouched=f'linux_data blocks beyond the image (the later Data store window at its end)'),
@@ -520,6 +520,8 @@ def run_plan(record, work, kernel=None, headers=None):
             job(tools, entry['name'], entry['script'], disks, entry['log'], extra=extra)
             if entry['name'] == 'account-originals':
                 account_seed.overlay(account['overlay'], account_seed.load(account['recipe']), account['originals'])
+        for image in record.get('check', ()):
+            run([tools.apfsck(), image])
     finally:
         for path in private:
             path.unlink(missing_ok=True)
