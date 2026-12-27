@@ -934,7 +934,6 @@ bool readAddress()
 }
 
 Bringup gB;   // the port's buffers (3 KiB): a global, not on the kernel stack
-uint8_t gNvm[kNvmMaxBytes];
 
 Options bringupOptions(unsigned level, bool haveAddress)
 {
@@ -1959,7 +1958,10 @@ void PianoBluetooth::levels(int firmwareStatus)
   }
   if (!rc && level >= 4) {
     stage(400, "level 4: the controller (HCI over the UART)");
-    rc = controllerUp(gB, gHw, o, gFwIo, gNvm, sizeof gNvm);
+    // 16 KiB for this step only: from the heap, a driver's static data must fit one hole of the collection (docs/kc-space.md).
+    uint8_t *nvm = static_cast<uint8_t *>(IOMallocData(kNvmMaxBytes));
+    rc = controllerUp(gB, gHw, o, gFwIo, nvm, nvm ? kNvmMaxBytes : 0);   // no memory: the calibration step fails and the radio is put back off
+    if (nvm) IOFreeData(nvm, kNvmMaxBytes);
     reportSetup(gB.setup, gB.port, haveAddress);
     reportNvm(gB.setup);
     setProperty("piano-bt-nvm", gNvmLine);

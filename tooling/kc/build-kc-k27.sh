@@ -89,7 +89,7 @@ if [ -n "$LEGACY" ]; then
   python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_LINK_INPUT" "$scratch/base.bin"
   KC_LINK_INPUT=$scratch/base.bin
 fi
-python3 "$BUILDER" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep ${roots[@]+"${roots[@]}"} "${DI[@]}" --native "$@" > "${OUT%.bin}.log" 2>&1 \
+python3 -u "$BUILDER" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep ${roots[@]+"${roots[@]}"} "${DI[@]}" --native "$@" > "${OUT%.bin}.log" 2>&1 \
   || { tail -20 "${OUT%.bin}.log"; exit 1; }
 grep -E "problem|wrote" "${OUT%.bin}.log" | cut -c1-120
 if [ -n "$LEGACY" ] && ! grep -q "^native placement ($KC_NATIVE_PLACEMENT)" "${OUT%.bin}.log"; then
