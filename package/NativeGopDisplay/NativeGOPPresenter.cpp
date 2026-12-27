@@ -392,8 +392,10 @@ Result present(IOMemoryMap *scanout, const Frame &frame)
     if (!presenterLock || !scanout)
         return Result::inactive;
     IOLockLock(presenterLock);
-    if (target != scanout || !frame.memory || !handoff.armed || handoff.stale) {
-        const Result result = target != scanout ? Result::inactive : handoff.stale ? Result::quarantined :
+    // A decode writes no scanout: any head's worker may ask the one client for it.
+    const bool ours = frame.product ? target != nullptr : target == scanout;
+    if (!ours || !frame.memory || !handoff.armed || handoff.stale) {
+        const Result result = !ours ? Result::inactive : handoff.stale ? Result::quarantined :
                               !handoff.armed ? Result::noClient : Result::incompatible;
         IOLockUnlock(presenterLock);
         return result;

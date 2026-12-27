@@ -230,16 +230,21 @@ static void testProducts()
     f.connect();
     Product product{[](uint32_t id) -> OSObject * { return id == 73 ? new OSObject : nullptr; }};
     f.frame.product = &product;
+    // The desktop's tiles go out and rows come back. A second head's worker has no scanout of its own here and may still ask.
     const NGPImage tiles{0x0500000000000001ull, 4096, 256, 4096, 0, 64, 4096};
+    f.frame.format = NGP_DECODE_BGRA;
+    Fixture otherHead;
     for (unsigned i = 0; i < 3; ++i) {
-        f.frame.format = i == 1 ? NGP_DECODE_BGRA : NGP_ENCODE_BGRA;
         const NGPWait wait{500};
         NGPSource swap{};
-        auto task = f.worker();
+        product.layout = tiles;
+        std::promise<Result> offered;
+        auto task = offered.get_future();
+        std::thread worker([&] { offered.set_value(present(i == 1 ? &otherHead.mapping : &f.mapping, f.frame)); });
         CHECK(native_gop_handoff_call(NGP_METHOD_WAIT_SWAP, &f.owner, &wait, sizeof wait, &swap, sizeof swap) == kIOReturnSuccess);
-        CHECK(swap.frame.format == f.frame.format && swap.frame.address == 0x4000);
-        if (i == 1) CHECK(!std::memcmp(&swap.layout, &tiles, sizeof tiles));
-        NGPProduced out{{swap.frame.sequence, 0, 0}, i == 1 ? NGPImage{0, 0, 128, 2048, 0, 0, 0} : tiles, i == 2 ? 74u : 73u, 0};
+        CHECK(swap.frame.format == NGP_DECODE_BGRA && swap.frame.address == 0x4000);
+        CHECK(!std::memcmp(&swap.layout, &tiles, sizeof tiles));
+        NGPProduced out{{swap.frame.sequence, 0, 0}, NGPImage{0, 0, 128, 2048, 0, 0, 0}, i == 2 ? 74u : 73u, 0};
         auto send = [&](Task *who) {
             return native_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, who, &out, sizeof out, nullptr, 0);
         };
@@ -249,11 +254,16 @@ static void testProducts()
         --out.done.sequence;
         CHECK(send(&f.owner) == kIOReturnSuccess);
         CHECK(task.get() == (i == 2 ? Result::clientError : Result::gpu));
+        worker.join();
         CHECK(send(&f.owner) == kIOReturnNotFound);
         CHECK(bool(product.surface) == (i != 2));
         if (i != 2) CHECK(!std::memcmp(&out.layout, &product.layout, sizeof out.layout));
         OSSafeReleaseNULL(product.surface);
     }
+    // A copy into the scanout still belongs to the head that owns it.
+    f.frame.product = nullptr;
+    f.frame.format = NGP_BGRX8888;
+    CHECK(present(&otherHead.mapping, f.frame) == Result::inactive);
     deactivate(&f.mapping);
     CHECK(f.source.pins == 0 && f.owner.refs == 1 && f.surface.refs == 1);
 }
