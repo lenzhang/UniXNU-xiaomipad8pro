@@ -36,6 +36,7 @@ f083c8bf6cd21d9a7a19f59d942cc86942feaf90  FrameInfo keys (Piano has them: GopFra
 531053498377c7f61d93f46b270ab65afb2ca750  Metal's command-buffer lifecycle (Metal's: not taken)
 1fefaf04197a07622a42ac3e3e955639b56b1023  metal-bench
 df90230892db03ea80a399a65ea51ae228a9e2ca  the clocks are paired by the counter that jobs write
+2fadf2172ed4e25fd434c6df49229d4e129ddb00  the clock pairing leaves the CP on both threads (a later correction)
 f4a63e25a1f74c6737e35157927f9704c860f547  GPU times are converted at their own rate
 e0bc42e5d4f822e2d81f49966401d737a5ec0e44  the pointer is counted apart from the frames
 f56aed548fee299276106b0d89a51f53265ce8a3  the panel's frames are counted apart from the USB-C display's
@@ -45,3 +46,5 @@ Adapted: names (piano_trace, PianoA830, PianoDpu); the CPU levels, the touch scr
 the external display's counts are printed beside the panel's instead of left out; the pen can hover. The hold a swap waits for is
 Piano's own (GopDisplayHold.h), so its events are kinds 26 and 27 of the display's ring in place of the donor's kind 9 of the GPU's.
 The image's stager (configs/userland.toml) builds the tools; upstream's build.py is not taken.
+package/PianoA830/adreno830/A830FrameTrace.h (the GPU ring's trace point, with a sink for the host tests) and the host tests of
+A830Clock.h, GopFrameTrace.h and InjectMove.h are Piano's own.
