@@ -28,9 +28,12 @@
 //   void note(const char *fmt, ...)                 one "PianoDpu: ..." line
 // Every entry point is called with the caller's lock held (one flip at a time).
 //
-// A single read translation failure on a newly latched, fenced panel frame
-// can be attributed under the flip lock. Drain both links onto the splash
-// before retiring its window. Uncertain or repeated faults remain fatal.
+// An SMMU fault costs the frame it happened in (fault, chargeFault): the bank terminates that access and goes on (DpuSmmu.h HUPCF), the
+// address says whose it was. A new frame that faults in its own window is taken off again (withdraw): the picture before it goes back,
+// both links pass it, then the window is let go. A fault of the frame shown is counted like an underrun. One that names no single
+// output (a write, a stall, a bank that is not ours, several while the external output scans too) stops flips for the boot (revert).
+// Counting a fault for its output and going on: the idea of yzddmr6/onepluspad-2pro-macos 1169f7094c06 and c7efd7cf8c7e
+// (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.); UPSTREAM.
 // A latch that does not come within piano-dpu-latch ms, or an underrun (TOP INTR 26/28) seen at a latch, costs its frame only
 // (Recovery below): the frame is dropped and counted, the one before it stays on the panel, the next flip is served as any other.
 // missStreak of them in a row give flips up for a while (the boot framebuffer back, copies), a clean flip later takes them back, and
@@ -453,6 +456,8 @@ struct Stats {
   // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
   // frames that latched with an underrun and stayed, the settle attempts that latched and that did not, the give-ups and the re-arms.
   uint64_t dropped = 0, cursorDrops = 0, underrunFrames = 0, settled = 0, unsettled = 0, gaveUps = 0, rearmed = 0;
+  // SMMU faults by the output whose window they were in (0 the panel, 1 the external display), and the new frames taken off for theirs.
+  uint64_t faults[2] = {}, withdrawn = 0;
   // The cursor plane's route (Flipper::verifyRoute): the whole route read back, the base words read back after a flip of the same
   // program, and how many of either did not match.
   uint64_t routeVerified = 0, routeBaseChecks = 0, routeMismatches = 0;
@@ -495,6 +500,8 @@ struct Stats {
          "re-armed %llu; %s%u",
          n(dropped), n(cursorDrops), n(underrunFrames), n(settled), n(unsettled), n(gaveUps), n(rearmed),
          suspended ? "suspended, re-arm tries spent " : "serving, re-arm tries spent ", probes);
+    if (faults[0] || faults[1])
+      line("recovery: SMMU faults: panel %llu (%llu new frames taken off), external %llu", n(faults[0]), n(withdrawn), n(faults[1]));
   }
 };
 
@@ -549,7 +556,6 @@ class Flipper {
   bool sharedContext = false; // the DP leaf tables are permanently linked
   smmu::BankPlan plan;
   smmu::MdssRoutes routes;
-  bool panelRecoveryUsed = false;
   smmu::BankRegs found;
   smmu::Tables tables;
   smmu::Slots slots;
@@ -601,7 +607,8 @@ class Flipper {
   uint64_t routeEpoch = 1, routeProven = 0;
   bool baseMoved = false;
   Recovery rec;               // a latch that did not come drops its frame (the safety section)
-  uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun
+  uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun or a fault
+  uint32_t shownFaults = 0;     // SMMU faults of the frame shown since the watch looked, or since it latched
 
   bool quarantined() const { return __atomic_load_n(&presentationQuarantined, __ATOMIC_ACQUIRE); }
   bool needsNativeCopy() const { return __atomic_load_n(&nativeCopyPending, __ATOMIC_ACQUIRE); }
@@ -666,35 +673,63 @@ class Flipper {
     return true;
   }
 
-  // A stalled request, MULTI, a write, or a syndrome that changes while
-  // sampling cannot be assigned to one scanout read.
-  struct ReadFault {
-    uint32_t address, syndrome;
+  // A recorded fault and the output it belongs to. unclear: not one output's terminated read. The syndrome holds the first access;
+  // MULTI says more followed. The panel's alone when the external output does not scan, else nobody can say whose they were.
+  enum class FaultOwner : uint8_t { none, panel, external, unclear };
+  struct Fault {
+    uint32_t status = 0, address = 0, high = 0, syndrome = 0;
+    FaultOwner owner = FaultOwner::none;
   };
-  static constexpr uint32_t translation = 1u << 1;
-  bool singleRead(ReadFault &out)
+  Fault fault()
   {
-    if (!unambiguousBank() || hw.smmuRd(plan.cb + smmu::kFsr) != translation) return false;
-    out = {hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0)};
-    return !(out.syndrome & (1u << 4)) && !hw.smmuRd(plan.cb + smmu::kFarHi) &&
-           hw.smmuRd(plan.cb + smmu::kFsr) == translation;
+    Fault f;
+    f.status = fsr();
+    if (!(f.status & smmu::kFsrFaults)) return f;
+    f.address = hw.smmuRd(plan.cb + smmu::kFarLo);
+    f.high = hw.smmuRd(plan.cb + smmu::kFarHi);
+    f.syndrome = hw.smmuRd(plan.cb + smmu::kFsynr0);
+    f.owner = FaultOwner::unclear;
+    if (f.high || (f.syndrome & smmu::kFsynr0Write) ||
+        (f.status & smmu::kFsrFaults & ~(smmu::kFsrUnmapped | smmu::kFsrMulti)) || !unambiguousBank()) return f;
+    const bool external = sharedContext && dp::externalIova(f.address);
+    if ((f.status & smmu::kFsrMulti) && (external || (cfg.dpHoldsScanout && cfg.dpHoldsScanout()))) return f;
+    if (external) f.owner = FaultOwner::external;
+    else if (smmu::windowAt(f.address) >= 0) f.owner = FaultOwner::panel;
+    return f;
   }
-  bool acknowledge(const ReadFault &fault)
+  // Told, counted for its output and cleared (Linux arm_smmu_context_fault). A fault that joined since the read is the same burst.
+  void chargeFault(const Fault &f, const char *what)
   {
-    ReadFault now;
-    if (!singleRead(now) || fault.address != now.address || fault.syndrome != now.syndrome) return false;
-    hw.smmuWr(plan.cb + smmu::kFsr, translation);
+    shownFaults += f.owner == FaultOwner::panel;
+    uint64_t &count = st.faults[f.owner == FaultOwner::external];
+    if (++count <= 8 || count % 1000 == 0) noteFault(f, what);
+    hw.smmuWr(plan.cb + smmu::kFsr, (f.status & smmu::kFsrFaults) | smmu::kFsrMulti);
     hw.barrier();
-    return !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
   }
-  uint32_t fsr()
+  void noteFault(const Fault &f, const char *what)
   {
-    if (!smmuOn) return 0;
-    const uint32_t status = hw.smmuRd(plan.cb + smmu::kFsr);
-    ReadFault fault;
-    if (sharedContext && status == translation && singleRead(fault) && dp::externalIova(fault.address))
-      return 0; // the DP worker sees the raw fault and withdraws its generation
-    return status;
+    hw.note("SMMU fault %s: fsr %08x far %08x%08x fsynr0 %08x, %s", what, f.status, f.high, f.address, f.syndrome,
+            f.owner == FaultOwner::panel ? "the panel's" : f.owner == FaultOwner::external ? "the external output's" : "owner unclear");
+  }
+  // A fault recorded by now is charged to its output, whose frame stays. except: a window whose fault is the caller's to act on. False:
+  // such a fault, or an unclear one, still recorded.
+  bool settleFault(const char *what, int except = -1)
+  {
+    const Fault f = fault();
+    if (f.owner == FaultOwner::none) return true;
+    if (f.owner == FaultOwner::unclear || (f.owner == FaultOwner::panel && smmu::windowAt(f.address) == except)) {
+      noteFault(f, what);
+      return false;
+    }
+    chargeFault(f, what);
+    return true;
+  }
+  uint32_t fsr() { return smmuOn ? hw.smmuRd(plan.cb + smmu::kFsr) : 0; }
+  // The external output's question before it maps or shows a frame (DpuFlip.cpp dpDmaHealth). A fault of either output has cost its
+  // frame; the bank goes on for both.
+  bool externalHealthy()
+  {
+    return state == State::ready && !quarantined() && sharedContext && bankOwned() && settleFault("seen by the external output");
   }
   uint32_t intf(unsigned link, uint32_t reg)
   {
@@ -1367,6 +1402,18 @@ class Flipper {
     releaseSlot(s);
     return true;
   }
+  bool evictCursor(unsigned s)
+  {
+    auto &w = window(s);
+    if (!w.key) return true;
+    if (!unmap(s)) {
+      w.quarantined = true;
+      return false;
+    }
+    hw.surfaceRelease(w.cookie);
+    w = {};
+    return true;
+  }
   void releaseSlot(unsigned s)
   {
     hw.surfaceRelease(slots.slot[s].cookie);
@@ -1404,44 +1451,38 @@ class Flipper {
     return true;
   }
 
-  // Local to this locked flush. Both the slot and its acquisition have to
-  // match, including across reuse of a descriptor or counter wrap.
-  struct Submission {
-    int slot;
-    void *cookie;
-    uint64_t generation;
-    Target target;
-  };
-  bool ownsSubmission(const Submission &frame) const
+  // The new frame of window s latched and faulted there: its picture is not whole. The one before it (back) goes on the panel again; the
+  // window is let go once both links passed that flush. No drain: every pin stays (quarantined), a pipe may still fetch it.
+  uint32_t withdraw(PianoDpuFlipRequest &r, unsigned s, Target back, const char *what)
   {
-    const auto &w = slots.slot[frame.slot];
-    return slots.pending == frame.slot && slots.shown != frame.slot && !w.quarantined &&
-           w.cookie && w.cookie == frame.cookie && w.used == frame.generation;
-  }
-  bool recoverPanel(const Submission &frame)
-  {
-    ReadFault fault;
-    if (panelRecoveryUsed || !ownsSubmission(frame) || !sameTarget(frame.target, current) ||
-        !singleRead(fault) || fault.address < current.base || !linearProgram(current)) return false;
-    const uint32_t delta = fault.address - current.base;
-    if (delta / current.stride >= kPanelHeight || delta % current.stride >= kPanelWidth * 4 ||
-        !smmu::lookup(tables, fault.address).ok) return false;
-    panelRecoveryUsed = true;
-    // Nonzero mask requires a further edge on BOTH links after acceptance.
-    // Never follow an uncertain drain with the ordinary one-edge revert.
-    const Latch drain = flushTo(Target{}, path.flushMask);
-    if (!drain.ok || !linearProgram(Target{}) || !ownsSubmission(frame) || !acknowledge(fault) ||
-        !evict(unsigned(frame.slot))) {
-      fail("panel fault retirement uncertain");
+    ++st.withdrawn;
+    r.latchTimeAbs = r.latchSeq = 0;   // that latch presented nothing
+    // The same memory shown from another offset: no whole picture there either. The boot framebuffer until the caller copied this frame.
+    if (int(s) == slots.shown ||
+        (back.video.scaled() && !voteVideo(modes::videoFetchKBps(back.video.width, back.video.height, hzNow())))) back = Target{};
+    const bool program = scalerStaged || videoStaged || back.scale.scaled() || back.video.scaled();
+    const Latch l = flushTo(back, program ? overlay::makePlan({true, 0}).flush : path.flushMask);
+    if (!l.ok || !unambiguousBank() || (path.count == 2 && !cfg.flush && !program && !back.ubwc && !linearProgram(back))) {
+      fail("a faulted frame could not be taken off the panel");
       quarantine();
-      return true;
+      return refuse(r, kPianoDpuFlipFault);
     }
-    slots.pending = slots.shown = -1;
-    ++st.toBoot;
-    latchClean();
-    hw.note("panel translation rejected: window %d use %llu FAR %08x drained to splash", frame.slot,
-            (unsigned long long)frame.generation, fault.address);
-    return true;
+    const Fault f = fault();   // read again: the external output's may have joined it since
+    if (f.owner == FaultOwner::unclear) {
+      noteFault(f, "while a faulted frame was taken off");
+      revert("SMMU faults of both outputs");
+      return refuse(r, kPianoDpuFlipFault);
+    }
+    if (f.owner != FaultOwner::none) chargeFault(f, "at a flip: the frame is taken off, the one before it is back");
+    evict(s);
+    slots.pending = -1;
+    if (!back.surface) {
+      slots.shown = -1;
+      ++st.toBoot;
+    }
+    underruns();   // the withdrawn frame's are not the next one's
+    troubled(what, "the frame before it is back", false);
+    return refuse(r, kPianoDpuFlipFault);
   }
 
   bool conflictsWithLiveLayout(const void *memory, const Target &next) const
@@ -1574,9 +1615,7 @@ class Flipper {
         if (cursor->visible()) rec.cursorHeld = cursor->slot;
         return refuse(r, dropped("a DMA4 cursor update did not latch", c, false));
       }
-      // This path bypasses the post-latch fault check below. A stale
-      // syndrome cannot be charged to a fresh submission.
-      if ((fsr() & smmu::kFsrFaults) || (t.ubwc && ubwcError())) {
+      if (!settleFault("under the frame shown") || (t.ubwc && ubwcError())) {
         revert("unsettled memory fault at reshow");
         return refuse(r, kPianoDpuFlipFault);
       }
@@ -1592,12 +1631,12 @@ class Flipper {
       summary(false);
       return r.result;
     }
-    const bool isolated = producerComplete && !cursor && !video && !ubwc && !rearm && !rec.held &&
-                          !bootPending && slots.pending < 0 && !cursorShown.visible() &&
-                          !cursorStaged && !videoStaged && !scalerStaged && !ubwcStaged && !panelRecoveryUsed &&
-                          !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+    if (!settleFault("under the frame before a flip")) {   // not the new frame's: it has not been fetched yet
+      revert("an SMMU fault before a flip");
+      return refuse(r, kPianoDpuFlipFault);
+    }
+    const Target before = current;
     submitted[s] = t;
-    const Submission frame{s, slots.slot[s].cookie, slots.slot[s].used, t};
     slots.pending = s;
     uint32_t ringFrame = 0, ringLine = 0;
     if (ring.on()) {
@@ -1610,7 +1649,7 @@ class Flipper {
     r.flushMask = l.mask;
     l.publish(r);
     if (!l.ok) {
-      if (fsr() & smmu::kFsrFaults) {
+      if (!settleFault("at a flip that did not latch")) {
         revert("SMMU fault without a confirmed latch");
         return refuse(r, kPianoDpuFlipFault);
       }
@@ -1629,12 +1668,18 @@ class Flipper {
       revert("the video program readback differed");
       return refuse(r, kPianoDpuFlipPlan);
     }
-    const uint32_t f = fsr(), u = underruns();
-    if (f & smmu::kFsrFaults) {
-      hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-              hw.smmuRd(plan.cb + smmu::kFsynr0));
-      if (!isolated || !recoverPanel(frame)) revert("an SMMU fault at a flip");
+    const Fault f = fault();
+    const uint32_t u = underruns();
+    if (f.owner == FaultOwner::panel && smmu::windowAt(f.address) == s) return withdraw(r, unsigned(s), before, "an SMMU fault in a new frame");
+    if (f.owner == FaultOwner::unclear) {
+      noteFault(f, "at a flip");
+      revert("an SMMU fault at a flip");
       return refuse(r, kPianoDpuFlipFault);
+    }
+    if (f.owner != FaultOwner::none) {   // the outgoing frame's, a cursor image's or the external output's: this frame stays
+      chargeFault(f, "at a flip");
+      if (cursor && cursorResult && f.owner == FaultOwner::panel && smmu::windowAt(f.address) == cursor->slot)
+        *cursorResult = PianoDpuCursorResult::fault;
     }
     if (t.ubwc && ubwcError()) {
       revert("a UBWC decode error at a flip");
@@ -2011,12 +2056,7 @@ class Flipper {
       if (s == end) return CursorResult::mapping;
       auto &w = window(s);
       if (w.key) {
-        if (!unmap(s)) {
-          w.quarantined = true;
-          return CursorResult::mapping;
-        }
-        hw.surfaceRelease(w.cookie);
-        w = {};
+        if (!evictCursor(s)) return CursorResult::mapping;
       }
       const char *why = nullptr;
       if (!hw.surfaceMap(g, pages, maxPages, &w.pages, &w.cookie, &why, nullptr, true)) return CursorResult::mapping;
@@ -2149,9 +2189,18 @@ class Flipper {
       // Latched: the cursor's own flush, which says nothing of the base pipes (the streak stays, latchClean).
     }
     if (mask) {
-      if (fsr() & smmu::kFsrFaults) {
+      const Fault f = r.flipFrame ? Fault{} : fault();   // a flip has read and charged its own
+      if (f.owner == FaultOwner::unclear) {
+        noteFault(f, "at a DMA4 cursor swap");
         if (leased) directUncertain = directFailed = true;
         else revert("an SMMU fault at a DMA4 cursor swap");
+        return refuseCursor(R::fault);
+      }
+      if (f.owner != FaultOwner::none) chargeFault(f, "at a DMA4 cursor swap");
+      if (r.result == R::fault || (f.owner == FaultOwner::panel && smmu::windowAt(f.address) == next.slot)) {
+        // The new image's own: the plane goes off (the caller composes the pointer) and its window with it. The frame under it stays.
+        if (leased) directUncertain = directFailed = true;
+        else if (clearCursor() && next.slot != rec.cursorHeld) evictCursor(unsigned(next.slot));
         return refuseCursor(R::fault);
       }
       if (cfg.underrun && underruns()) {
@@ -2617,23 +2666,23 @@ class Flipper {
   {
     if (quarantined()) return;
     if (state == State::ready && (slots.shown >= 0 || current.scale.scaled() || cursorShown.visible())) {
-      const uint32_t f = fsr(), u = underruns();
-      if (f & smmu::kFsrFaults) {
-        hw.note("watch: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-                hw.smmuRd(plan.cb + smmu::kFsynr0));
+      const bool known = settleFault("while a surface was shown"), faulted = shownFaults;
+      const uint32_t u = underruns();
+      shownFaults = 0;
+      if (!known) {
         if (directShown) directUncertain = directFailed = true;
         else watchRevert("an SMMU fault while a surface was shown");
       } else if (current.ubwc && ubwcError()) {
         watchRevert("a UBWC decode error while a surface was shown");
-      } else if (cfg.underrun && u) {
-        hw.note("watch: underrun %08x while a surface was shown", u);
+      } else if (faulted || (cfg.underrun && u)) {
+        if (cfg.underrun && u) hw.note("watch: underrun %08x while a surface was shown", u);
         if (directShown) directUncertain = directFailed = true;
         // The surface fetches the same every frame: one underrun in a check is counted (a burst elsewhere in the system), the
         // second check in a row with one gives flips up for a while.
         else if (++watchUnderruns < kWatchUnderruns) {
-          ++st.underrunFrames;
-          hw.note("recovery: the watch's underrun %u in a row is counted; the surface stays", watchUnderruns);
-        } else watchGiveUp("an underrun while a surface was shown");
+          if (cfg.underrun && u) ++st.underrunFrames;
+          hw.note("recovery: the watch's %s %u in a row is counted; the surface stays", faulted ? "SMMU fault" : "underrun", watchUnderruns);
+        } else watchGiveUp(faulted ? "an SMMU fault while a surface was shown" : "an underrun while a surface was shown");
       } else watchUnderruns = 0;
     }
     summary(false);
@@ -2759,7 +2808,7 @@ class Flipper {
                                   : rec.suspended() ? "gave up (copies until a flip latches again)" : "serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
     st.formatRoute([&](auto... args) { hw.note(args...); });
-    if (st.dropped || st.underrunFrames) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
+    if (st.dropped || st.underrunFrames || st.faults[0] || st.faults[1]) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
     st.windowStartUs = now;
     st.windowFlips = st.windowRefused = 0;
   }
@@ -2778,7 +2827,7 @@ class Flipper {
   // A flush of the base pipes latched with nothing to report: the streaks of drops and of underruns end here. Only that ends
   // them: a cursor's own latch, or a reshow (no flush at all), says nothing of the base pipes. (Else every frame latching with an
   // underrun, with the cursor moving between two of them, was a streak that never passed one.)
-  void latchClean() { rec.streak = 0; watchUnderruns = 0; }
+  void latchClean() { rec.streak = 0; watchUnderruns = shownFaults = 0; }
 
   // After a latch that did not come the registers hold a program software does not show, and the hardware takes it whenever
   // frames flow again. One more bounded flush with what software shows instead: the target current when a frame was in the
@@ -2939,11 +2988,7 @@ class Flipper {
       fail(what);
       return false;
     }
-    const uint32_t f = fsr();
-    if (f & smmu::kFsrFaults) {
-      // A fault while the boot framebuffer went back is the memory fault it is anywhere else.
-      hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-              hw.smmuRd(plan.cb + smmu::kFsynr0));
+    if (!settleFault("at the give-up's flush")) {   // the boot framebuffer's own: the translation is not sound
       revert("an SMMU fault at the give-up's flush");
       return false;
     }
@@ -2953,16 +2998,7 @@ class Flipper {
     rec.cursorHeld = -1;
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key) evict(i);
-    for (unsigned i = smmu::kSlots; i < smmu::kSlots + smmu::kCursorSlots; ++i) {
-      auto &w = window(i);
-      if (!w.key) continue;
-      if (unmap(i)) {
-        hw.surfaceRelease(w.cookie);
-        w = {};
-      } else {
-        w.quarantined = true;
-      }
-    }
+    for (unsigned i = smmu::kSlots; i < smmu::kSlots + smmu::kCursorSlots; ++i) evictCursor(i);
     hw.withIntrLock([&] {
       writeEn(baseEn | hw.clientVsync() | (still.vblank.enabled ? kVsyncIntf1 : 0u));
     });

@@ -86,6 +86,7 @@ struct SmmuModel {
   uint32_t tbiKeep = 0;              // ORed into every TCR2 write: the pads' bank keeps its TBI bits (TCR2 0x60 as found)
   bool ignoreHupcf = false;           // SCTLR.HUPCF reads back 0
   unsigned faultAfter = 0;            // > 0: the n-th translation from now on faults
+  uint32_t badWindow = 0;             // every translation in this 32 MiB window faults (0: none)
   unsigned translations = 0;
   uint32_t cb() const { return (pages + bank) * 4096; }
   explicit SmmuModel(uint32_t sctlr = 0xe0)
@@ -158,7 +159,7 @@ struct SmmuModel {
       fsr |= 1u << 31;
       return;
     }
-    fsr |= bit;
+    fsr = bit | 2u << 9;   // the format field: a VA64 bank's translation fault reads 0x402, and 0x400 is no fault
     regs[cb() + sm::kFarLo] = iova;
     regs[cb() + sm::kFarHi] = 0;
     regs[cb() + sm::kFsynr0] = level;
@@ -172,7 +173,7 @@ struct SmmuModel {
       return true;
     }
     if ((rd(cb() + sm::kFsr) & sm::kFsrFaults) && !(rd(cb()) & sm::kSctlrHupcf)) return false;   // terminated until it is cleared
-    if (faultAfter && !--faultAfter) {
+    if ((faultAfter && !--faultAfter) || (badWindow && iova - badWindow < sm::kSlotBytes)) {
       fault(iova, 3, 1u << 1);
       return false;
     }
@@ -1563,20 +1564,6 @@ static void testSafety()
     q = req(&b);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.slots.shown == 1);
   }
-  {   // an SMMU fault at a flip: reverted, translation back as found, every window let go
-    Rig r;
-    CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
-    PianoDpuFlipRequest q = req(&a);
-    CHECK(r.f.request(q) == kPianoDpuFlipShown);
-    r.smmu.faultAfter = 1;
-    q = req(&b);
-    CHECK(r.f.request(q) == kPianoDpuFlipFault && r.f.state == State::failed && !r.f.smmuOn);
-    CHECK(a.refs == 0 && b.refs == 0 && r.hw.liveCookies == 0 && r.smmu.rd(r.smmu.cb()) == 0xe0);
-    CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.hw.said("revert: done"));
-    r.hw.advance(9000);
-    CHECK(r.dpu.lastFetch[0] == kSplash && r.smmu.onlyBankWrites());
-  }
   {   // an underrun at a flip: the frame latched and stays on the panel; counted, and the next clean flip ends the streak
     Rig r;
     CHECK(r.ready());
@@ -1587,20 +1574,6 @@ static void testSafety()
     CHECK(r.f.st.underrunFrames == 1 && r.f.rec.streak == 1 && r.f.slots.shown == 0 && r.hw.said("flip: underrun"));
     q = req(&b);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.rec.streak == 0 && r.f.st.underrunFrames == 1);
-  }
-  {   // the watch: a fault while a surface is shown
-    Rig r;
-    CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
-    PianoDpuFlipRequest q = req(&a);
-    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.watching());
-    r.f.watch();
-    CHECK(r.f.state == State::ready);
-    r.smmu.faultAfter = 1;
-    r.smmu.tlb.clear();
-    r.hw.advance(9000);
-    r.f.watch();
-    CHECK(r.f.state == State::failed && a.refs == 0 && r.hw.said("watch: SMMU fault") && !r.f.watching());
   }
   {   // the watch: an underrun the handler cleared (sticky bits) is counted, the surface stays; a clean check ends the streak of
       // checks, a second one in a row with an underrun gives flips up (copies until a flip latches again, not off for the boot)
@@ -1625,6 +1598,7 @@ static void testSafety()
 }
 
 static PianoDpuDirectRequest directRequest(Rig &r, FakeSurface *target);
+static bool faultPending(Rig &r) { return r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults; }
 static bool readyCursor(Rig &r, bool firmware);
 static PianoDpuCursorRequest cursorReq(FakeSurface *glyph, int32_t x, int32_t y);
 
@@ -2992,110 +2966,6 @@ static void testModeQuarantineHoldsScanout()
   }
 }
 
-static void testIsolatedPanelSubmission()
-{
-  Rig r;
-  CHECK(r.ready());
-  r.f.sharedContext = r.hw.sharedSmmu = true;
-  const uint64_t sibling = dp::slotIova(0) >> 12;
-  r.smmu.tlb[sibling] = 0x8c1000;
-  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
-  auto first = req(&a), next = req(&b);
-  CHECK(r.f.request(first, true) == kPianoDpuFlipShown);
-  r.f.slots.clock = UINT64_MAX; // wrapped use of a new slot is still a distinct submission
-  r.dpu.frameCount = r.dpu.rightFrameCount = UINT32_MAX - 1;
-  r.smmu.faultAfter = 1;
-  unsigned edges = 0;
-  r.hw.beforeFrame = [&] {
-    ++edges;
-    CHECK(a.refs == 1 && b.refs == 1);
-  };
-  CHECK(r.f.request(next, true) == kPianoDpuFlipFault);
-  r.hw.beforeFrame = {};
-  CHECK(edges >= 3 && r.f.state == State::ready && !r.f.quarantined());
-  CHECK(a.refs == 1 && !b.refs && r.hw.liveCookies == 1 && !r.smmu.rd(r.smmu.cb() + sm::kFsr));
-  CHECK(r.dpu.act(0, kSrc0Addr) == kSplash && r.dpu.act(1, kSrc0Addr) == kSplash);
-  CHECK(r.smmu.tlb.at(sibling) == 0x8c1000);
-  CHECK(r.f.request(first, true) == kPianoDpuFlipShown);
-  CHECK(r.f.request(next, true) == kPianoDpuFlipShown);
-  r.smmu.faultAfter = 1;
-  CHECK(r.f.request(first, true) == kPianoDpuFlipFault && r.f.state == State::failed);
-  CHECK(!a.refs && !b.refs && !r.hw.liveCookies && r.smmu.tlb.at(sibling) == 0x8c1000);
-}
-
-static void testPanelFaultGuards()
-{
-  enum Case { stale, wrongWindow, padding, highAddress, write, stalled, changedBank, duplicate,
-              rightLink, secondDuringDrain, badGeneration, stuckTlb, external };
-  for (auto which : {stale, wrongWindow, padding, highAddress, write, stalled, changedBank, duplicate,
-                     rightLink, secondDuringDrain, badGeneration, stuckTlb, external}) {
-    Rig r;
-    CHECK(r.ready());
-    r.f.sharedContext = r.hw.sharedSmmu = true;
-    const uint32_t cb = r.smmu.cb();
-    const uint32_t row = kSplashStride + 256;
-    FakeSurface surface(0x8d3000000ull, row * kPanelHeight);
-    auto q = req(&surface, row);
-    const auto bad = [&](uint32_t address) { r.smmu.fault(address, 3, 2); };
-    if (which == stale) bad(sm::slotIova(0));
-    unsigned edge = 0;
-    r.hw.beforeFrame = [&] {
-      ++edge;
-      if (edge == 1 && which != stale) {
-        const auto address = which == wrongWindow ? sm::slotIova(1) : which == padding ? sm::slotIova(0) + kSplashStride :
-                             which == external ? dp::slotIova(0) : sm::slotIova(0);
-        bad(address);
-        if (which == highAddress) r.smmu.regs[cb + sm::kFarHi] = 1;
-        if (which == write) r.smmu.regs[cb + sm::kFsynr0] |= 1u << 4;
-        if (which == stalled) r.smmu.regs[cb + sm::kFsr] |= sm::kFsrSs;
-        if (which == changedBank) r.smmu.regs[sm::s2crOffset(5)] = 3;
-        if (which == duplicate) r.smmu.regs[sm::smrOffset(6)] = 0x80000802;
-      }
-      if (edge == 2) {
-        if (which == secondDuringDrain) bad(dp::slotIova(0));
-        if (which == rightLink) r.dpu.rightStalled = true;
-        if (which == stuckTlb) r.smmu.syncStuck = true;
-        if (which == badGeneration) ++r.f.slots.slot[0].used;
-      }
-      CHECK(surface.refs == 1);
-    };
-    const auto result = r.f.request(q, true);
-    r.hw.beforeFrame = {};
-    if (which == external) {
-      CHECK(result == kPianoDpuFlipShown && r.f.state == State::ready && surface.refs == 1);
-      CHECK(!r.f.panelRecoveryUsed && r.smmu.rd(cb + sm::kFsr) == 2);
-      r.f.revert("model done");
-    } else {
-      CHECK(result == kPianoDpuFlipFault && r.f.state == State::failed);
-      if (which != stuckTlb) CHECK(r.smmu.rd(cb + sm::kFsr) & sm::kFsrFaults);
-      if (which >= changedBank) {
-        CHECK(r.f.quarantined() && surface.refs == 1 && r.hw.liveCookies == 1);
-        // Model teardown after an explicit simulated stop. Production keeps
-        // these pins indefinitely if the stop cannot be established.
-        r.dpu.rightStalled = r.smmu.syncStuck = false;
-        r.smmu.regs[sm::s2crOffset(5)] = 2;
-        r.smmu.regs[sm::smrOffset(6)] = 0;
-        CHECK(r.f.flushTo(Target{}, r.f.path.flushMask).ok);
-        CHECK(r.f.evict(0));
-      }
-    }
-    CHECK(!surface.refs && !r.hw.liveCookies);
-  }
-}
-
-static void testStaleReshow()
-{
-  Rig r;
-  CHECK(r.ready());
-  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight);
-  auto q = req(&a);
-  CHECK(r.f.request(q, true) == kPianoDpuFlipShown);
-  r.smmu.fault(r.f.current.base, 3, 2);
-  CHECK(r.f.request(q, true) == kPianoDpuFlipFault);
-  CHECK(r.f.state == State::failed && !a.refs && !r.f.st.reshows);
-  if (a.refs) r.f.revert("model done");
-}
-
 static void testDirectFaultOwnership()
 {
   for (bool sibling : {false, true}) {
@@ -3107,20 +2977,11 @@ static void testDirectFaultOwnership()
     FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
     auto frame = directRequest(r, &surface), shadow = directRequest(r, nullptr);
     CHECK(r.f.requestDirect(frame) == kPianoDpuFlipShown);
-    const auto cb = r.smmu.cb();
     r.smmu.fault(sibling ? dp::slotIova(0) : r.f.current.base, 3, 2);
     r.f.watch();
-    const auto result = r.f.requestDirect(shadow);
+    CHECK(!faultPending(r) && r.f.st.faults[sibling] == 1 && r.f.directUncertain == !sibling);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
     CHECK(r.dpu.act(0, kSrc0Addr) == kSplash && r.dpu.act(1, kSrc0Addr) == kSplash);
-    CHECK(r.smmu.rd(cb + sm::kFsr) == 2);
-    if (sibling) {
-      CHECK(result == kPianoDpuFlipShown && !surface.refs && surface.lease.drops == 1);
-    } else {
-      CHECK(result == kPianoDpuFlipIndeterminate && surface.refs == 1 && !surface.lease.drops);
-      // Only the model owner can clear this unresolved status.
-      r.smmu.regs[cb + sm::kFsr] = 0;
-      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
-    }
     CHECK(!surface.refs && surface.lease.drops == 1 && !r.hw.liveCookies);
   }
 }
@@ -3141,12 +3002,20 @@ static void testSharedBankPrimaryRecovery()
   CHECK(r.hw.leafInvalidations == count);
   const auto panel = r.ram.cpu;
   r.smmu.fault(dp::slotIova(0) - 4096, 3, 1u << 1);
-  r.f.watch();
-  CHECK(r.f.state == State::ready && surface.refs == 1 && r.ram.cpu == panel);
-  CHECK(r.smmu.rd(cb + sm::kFsr) == 1u << 1); // raw fault stays visible to PianoDp
+  // The external output's fault: the panel's next frame is whole, the fault is the external output's, both go on.
   r.hw.advance(9000);
-  CHECK(r.dpu.lastFetch.size() == 4);   // and the panel's next frame is whole while it does
+  CHECK(r.dpu.lastFetch.size() == 4 && r.f.externalHealthy());
+  CHECK(r.f.state == State::ready && surface.refs == 1 && r.ram.cpu == panel && !faultPending(r));
+  CHECK(r.f.st.faults[1] == 1 && !r.f.st.faults[0]);
+  // The panel's, found by the external output: it stays healthy, the panel's check still counts its own.
+  r.smmu.fault(sm::slotIova(0), 3, 1u << 1);
+  CHECK(r.f.externalHealthy() && r.f.st.faults[0] == 1);
+  r.f.watch();
+  CHECK(r.f.state == State::ready && r.f.watchUnderruns == 1 && surface.refs == 1);
+  r.smmu.writes.clear();
+  r.smmu.fault(dp::slotIova(0) - 4096, 3, 1u << 1);
   r.smmu.fault(sm::slotIova(0), 3, 1u << 1); // MULTI means attribution is ambiguous
+  CHECK(!r.f.externalHealthy() && faultPending(r));
   r.f.watch();
   CHECK(r.f.state == State::failed && r.f.smmuOn && !surface.refs && r.hw.leafInvalidations == 2 * count);
   CHECK(r.smmu.tlb.at(dpPage) == 0x8c1000);
@@ -4712,6 +4581,8 @@ static void testUbwcRecovery()
     } else if (fail == Failure::smmu) {
       r.smmu.faultAfter = 1;
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("SMMU fault at a flip"));
+      CHECK(r.f.state == State::ready && !surface.refs);
+      r.f.revert("model done");
     } else if (fail == Failure::decodeOnWatch) {
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.watching());
       r.dpu.regs[vig1 + kUbwcError] = 8;
@@ -5281,6 +5152,268 @@ static void testVideoFlip()
 
 #include "full_still_1227.h"
 
+// A new frame that faults in its own window: refused, the picture before it back on both links with every pin kept until they passed
+// it, the next frame served. One bad access and a window that faults at every one of them (MULTI), linear and compressed, with and
+// without the pointer, a producer's fence or not.
+static void testFaultCostsItsFrame()
+{
+  unsigned cases = 0;
+  for (bool whole : {false, true})
+    for (bool compressed : {false, true})
+      for (unsigned prior : {0u, 1u, 2u})       // the boot framebuffer, a linear frame, a compressed one
+        for (bool pointer : {false, true}) {
+          Rig r;
+          CHECK(readyCursor(r));
+          FakeSurface a(0x8d0000000ull, prior == 2 ? kUbwcBytes : 2136ull * 12800);
+          FakeSurface b(0x8e0000000ull, compressed ? kUbwcBytes : 2136ull * 12800), c(0x900000000ull, 2136ull * 12800);
+          FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+          const auto flip = [&](FakeSurface &s, bool ubwc, uint64_t *latched) {
+            if (ubwc) {
+              auto u = ubwcRequest(&s);
+              const uint32_t result = r.f.requestUbwc(u);
+              *latched = u.flip.latchTimeAbs;
+              return result;
+            }
+            auto q = req(&s);
+            const uint32_t result = r.f.request(q, whole);
+            *latched = q.latchTimeAbs;
+            return result;
+          };
+          uint64_t latched = 0;
+          if (prior) CHECK(flip(a, prior == 2, &latched) == kPianoDpuFlipShown && latched);
+          if (pointer) {
+            auto show = cursorReq(&glyph);
+            CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::shown);
+          }
+          r.hw.advance(9000);
+          const auto fetches = r.dpu.lastFetch.size();
+          const Target before = r.f.current;
+          const int shown = r.f.slots.shown, next = prior ? 1 : 0;
+          if (whole) r.smmu.badWindow = sm::slotIova(unsigned(next));
+          else r.smmu.faultAfter = 1;
+          unsigned edges = 0;
+          r.hw.beforeFrame = [&] {
+            ++edges;
+            CHECK(b.refs == 1 && a.refs == (prior ? 1 : 0));
+          };
+          CHECK(flip(b, compressed, &latched) == kPianoDpuFlipFault && !latched && edges >= 3);   // the latch, then both links past it
+          r.hw.beforeFrame = {};
+          r.smmu.badWindow = 0;
+          CHECK(r.f.state == State::ready && r.f.smmuOn && !r.f.quarantined() && !faultPending(r));
+          CHECK(sameTarget(r.f.current, before) && r.f.slots.shown == shown && r.f.slots.pending == -1 && !b.refs);
+          CHECK(r.dpu.act(0, kSrc0Addr) == before.base && r.f.cursorVisible() == pointer);
+          CHECK(r.f.st.faults[0] == 1 && r.f.st.withdrawn == 1 && r.f.st.faults[1] == 0 && r.f.rec.streak == 1);
+          CHECK(!r.hw.said("revert") && r.hw.said("the frame is taken off, the one before it is back"));
+          r.hw.advance(9000);
+          CHECK(r.dpu.lastFetch.size() == fetches && !faultPending(r));
+          CHECK(flip(c, false, &latched) == kPianoDpuFlipShown && latched && r.f.rec.streak == 0);
+          CHECK(flip(b, compressed, &latched) == kPianoDpuFlipShown);   // and the same surface in a window of its own again
+          r.f.revert("model done");
+          CHECK(!a.refs && !b.refs && !c.refs && !glyph.refs && !r.hw.liveCookies && r.smmu.onlyBankWrites());
+          ++cases;
+        }
+  {   // a source that always faults: a streak like any other, copies for a while and flips again, not off for the boot
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    auto q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.smmu.badWindow = sm::slotIova(1);
+    for (unsigned i = 0; i < r.f.cfg.missStreak; ++i) {
+      q = req(&b);
+      CHECK(r.f.request(q) == kPianoDpuFlipFault);
+    }
+    CHECK(r.f.state == State::ready && r.f.suspended() && !a.refs && !b.refs && !faultPending(r));
+    r.smmu.badWindow = 0;
+    r.hw.advance(uint64_t(r.f.cfg.rearmMs) * 1000 + 1);
+    q = req(&b);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.f.suspended());
+  }
+  {   // the same memory from another offset: the boot framebuffer until the caller has copied the frame
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800 + 65536);
+    auto q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    q = req(&a);
+    q.offset = 4096;
+    r.smmu.faultAfter = 1;
+    CHECK(r.f.request(q) == kPianoDpuFlipFault && r.f.state == State::ready && r.f.slots.shown == -1 && !a.refs);
+    CHECK(r.dpu.act(0, kSrc0Addr) == kSplash);
+  }
+  {   // the video: its program goes, the desktop's comes back
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), v(0x8e0000000ull, 8u << 20);
+    auto q = req(&a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    auto video = videoReq(&v);
+    r.smmu.faultAfter = 1;
+    CHECK(r.f.requestVideo(video) == kPianoDpuFlipFault && r.f.state == State::ready && !r.f.current.video.scaled());
+    CHECK(!v.refs && r.f.slots.shown == 0 && r.f.current.surface && r.f.videoVotedKBps == 0);
+  }
+  std::printf("PianoDpu flips: %u faulted frames cost themselves, the picture before each came back\n", cases + 3);
+}
+
+// A cursor image that faults costs the plane, not the frame under it: the plane goes off, its window is let go, the next swap shows.
+static void testCursorFault()
+{
+  using R = PianoDpuCursorResult;
+  for (bool withFlip : {false, true})
+    for (bool images : {false, true}) {   // the image staged now, or the one before it
+      Rig r;
+      CHECK(readyCursor(r));
+      FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+      FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);
+      auto q = req(&a);
+      CHECK(r.f.request(q) == kPianoDpuFlipShown);
+      auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
+      CHECK(r.f.requestCursor(show) == R::shown);
+      if (withFlip) {
+        next.flipFrame = true;
+        next.frame = req(&b);
+      }
+      unsigned edge = 0;
+      r.hw.beforeFrame = [&] {
+        if (!edge++) r.smmu.fault(sm::windowIova(sm::kSlots + images), 3, 2);
+      };
+      const auto result = r.f.requestCursor(next);
+      r.hw.beforeFrame = {};
+      CHECK(result == (images ? R::fault : R::shown) && r.f.state == State::ready && !faultPending(r) && r.f.st.faults[0] == 1);
+      CHECK(r.f.cursorVisible() == !images && alt.refs == !images && glyph.refs == 1 && !r.f.st.withdrawn);
+      CHECK(r.f.slots.shown == int(withFlip) && r.f.current.base == sm::slotIova(withFlip) && a.refs == 1);
+      if (withFlip) CHECK(next.frame.result == kPianoDpuFlipShown);
+      next = cursorReq(&alt, 1702);
+      CHECK(r.f.requestCursor(next) == R::shown);
+      r.f.revert("model done");
+      CHECK(!a.refs && !b.refs && !glyph.refs && !alt.refs && !r.hw.liveCookies);
+    }
+}
+
+// Faults of the frame shown: the bank serves the next fetch before anybody looked, one is counted, two checks in a row give flips up
+// for a while.
+static void testFaultUnderShownFrame()
+{
+  Rig r;
+  CHECK(r.ready());
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+  auto q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  r.smmu.faultAfter = 1;
+  r.hw.advance(9000);
+  CHECK(faultPending(r) && r.dpu.lastFetch.size() == 3);
+  r.hw.advance(9000);
+  CHECK(r.dpu.lastFetch.size() == 4);
+  r.f.watch();
+  CHECK(r.f.state == State::ready && r.f.watching() && a.refs == 1 && !faultPending(r) && r.f.st.faults[0] == 1);
+  CHECK(r.f.watchUnderruns == 1);
+  r.f.watch();
+  CHECK(r.f.watchUnderruns == 0 && a.refs == 1);
+  r.smmu.fault(r.f.current.base, 3, 2);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.st.reshows == 1 && r.f.st.faults[0] == 2 && !faultPending(r));
+  r.f.watch();   // the reshow took it, the check still knows of it
+  CHECK(r.f.watchUnderruns == 1);
+  r.smmu.badWindow = sm::slotIova(0);
+  r.hw.advance(9000);
+  r.f.watch();
+  CHECK(r.f.state == State::ready && r.f.suspended() && !a.refs && r.dpu.act(0, kSrc0Addr) == kSplash && !faultPending(r));
+  // The log does not grow with a source that keeps faulting.
+  Rig loud;
+  CHECK(loud.ready());
+  CHECK(loud.f.request(q = req(&a)) == kPianoDpuFlipShown);
+  for (unsigned i = 0; i < 40; ++i) {
+    loud.smmu.fault(loud.f.current.base, 3, 2);
+    CHECK(loud.f.request(q) == kPianoDpuFlipShown);
+  }
+  CHECK(loud.f.st.faults[0] == 40 && std::count_if(loud.hw.notes.begin(), loud.hw.notes.end(), [](const std::string &n) {
+          return n.find("SMMU fault under") != std::string::npos; }) == 8);
+}
+
+static void testPanelFaultGuards()
+{
+  // At the frame's latch: a fault no single output's read explains, or a bank that is not ours any more, is acted on as before. A frame
+  // that cannot be taken off keeps every pin. The left ones: what a new frame is not charged for.
+  enum Case { splash, outside, highAddress, write, stalled, tlbConflict, bothScan, changedBank, duplicate, rightLink, stale, outgoing,
+              external, padding, stuckTlb };
+  for (auto which : {splash, outside, highAddress, write, stalled, tlbConflict, bothScan, changedBank, duplicate, rightLink, stale,
+                     outgoing, external, padding, stuckTlb}) {
+    Rig r;
+    CHECK(r.ready());
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    if (which == bothScan) r.f.cfg.dpHoldsScanout = [] { return true; };
+    const uint32_t cb = r.smmu.cb();
+    const uint32_t row = kSplashStride + 256;
+    FakeSurface surface(0x8d3000000ull, row * kPanelHeight);
+    auto q = req(&surface, row);
+    const auto bad = [&](uint32_t address) { r.smmu.fault(address, 3, 2); };
+    if (which == stale) bad(sm::slotIova(0));   // an earlier job's, in the window this one takes
+    unsigned edge = 0;
+    r.hw.beforeFrame = [&] {
+      ++edge;
+      if (edge == 1 && which != stale) {
+        bad(which == splash ? uint32_t(kSplash) : which == outside ? 0x1000 : which == outgoing ? sm::slotIova(1) :
+            which == padding ? sm::slotIova(0) + kSplashStride : which == external ? dp::slotIova(0) : sm::slotIova(0));
+        if (which == highAddress) r.smmu.regs[cb + sm::kFarHi] = 1;
+        if (which == write) r.smmu.regs[cb + sm::kFsynr0] |= sm::kFsynr0Write;
+        if (which == stalled) r.smmu.regs[cb + sm::kFsr] |= sm::kFsrSs;
+        if (which == tlbConflict) r.smmu.regs[cb + sm::kFsr] |= 1u << 5;
+        if (which == bothScan) bad(dp::slotIova(0));
+        if (which == changedBank) r.smmu.regs[sm::s2crOffset(5)] = 3;
+        if (which == duplicate) r.smmu.regs[sm::smrOffset(6)] = 0x80000802;
+      }
+      if (edge == 2) {
+        if (which == rightLink) r.dpu.rightStalled = true;
+        if (which == stuckTlb) r.smmu.syncStuck = true;
+      }
+      CHECK(surface.refs == 1);
+    };
+    const auto result = r.f.request(q, true);
+    r.hw.beforeFrame = {};
+    if (which == stale || which == outgoing || which == external) {
+      CHECK(result == kPianoDpuFlipShown && r.f.state == State::ready && surface.refs == 1 && !faultPending(r));
+      CHECK(r.f.st.faults[which == external] == 1 && !r.f.st.withdrawn);
+      r.f.revert("model done");
+    } else if (which == padding || which == stuckTlb) {
+      CHECK(result == kPianoDpuFlipFault && r.f.state == State::ready && !r.f.quarantined() && !faultPending(r));
+      CHECK(r.f.st.withdrawn == 1 && surface.refs == (which == stuckTlb));
+      if (which == stuckTlb) {   // off the panel, its translation perhaps still cached: the pin stays, the window is not used again
+        CHECK(r.f.slots.slot[0].quarantined && r.f.slots.victim() != 0);
+        r.smmu.syncStuck = false;
+        CHECK(r.f.evict(0));
+      }
+    } else {
+      CHECK(result == kPianoDpuFlipFault && r.f.state == State::failed && faultPending(r) && !r.f.st.faults[0] && !r.f.st.faults[1]);
+      if (which == changedBank || which == duplicate || which == rightLink) {
+        CHECK(r.f.quarantined() && surface.refs == 1 && r.hw.liveCookies == 1);
+        // Model teardown after an explicit simulated stop. Production keeps
+        // these pins indefinitely if the stop cannot be established.
+        r.dpu.rightStalled = false;
+        r.smmu.regs[sm::s2crOffset(5)] = 2;
+        r.smmu.regs[sm::smrOffset(6)] = 0;
+        CHECK(r.f.flushTo(Target{}, r.f.path.flushMask).ok);
+        CHECK(r.f.evict(0));
+      }
+    }
+    CHECK(!surface.refs && !r.hw.liveCookies);
+  }
+  // HUPCF is optional: a bank that reads it back 0 is still ours, and the faulted frame is still the only one lost.
+  Rig r;
+  r.smmu.ignoreHupcf = true;
+  CHECK(r.ready() && r.f.bankOwned() && !(r.smmu.rd(r.smmu.cb()) & sm::kSctlrHupcf));
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+  auto q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  r.smmu.faultAfter = 1;
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipFault && r.f.state == State::ready && r.f.slots.shown == 0);
+  r.hw.advance(9000);
+  CHECK(r.dpu.lastFetch.size() == 4);
+  CHECK(sm::windowAt(sm::kWindowBase - 1) == -1 && sm::windowAt(sm::slotIova(1) - 1) == 0 && sm::windowAt(sm::slotIova(3)) == 3);
+  CHECK(sm::windowAt(sm::windowIova(sm::kSlots)) == int(sm::kSlots) &&
+        sm::windowAt(sm::windowIova(sm::kSlots + sm::kCursorSlots) - 1) == int(sm::kSlots + sm::kCursorSlots) - 1 &&
+        sm::windowAt(sm::windowIova(sm::kSlots + sm::kCursorSlots)) == -1);
+}
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -5319,8 +5452,9 @@ int main(int argc, char **argv)
   testDirectDpLease();
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
-  testStaleReshow();
-  testIsolatedPanelSubmission();
+  testFaultCostsItsFrame();
+  testCursorFault();
+  testFaultUnderShownFrame();
   testPanelFaultGuards();
   testDirectFaultOwnership();
   testSharedBankPrimaryRecovery();

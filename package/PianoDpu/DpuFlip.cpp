@@ -628,11 +628,7 @@ bool dpBankOwned()
   return gFlipper.sharedContext && gFlipper.bankOwned();
 }
 
-bool dpBankHealthy(DpSmmuIo &io)
-{
-  return gFlipper.state == flip::State::ready && !gFlipper.quarantined() &&
-         dpBankOwned() && !(io.rd(gFlipper.plan.cb + smmu::kFsr) & smmu::kFsrFaults);
-}
+bool dpBankHealthy() { return gFlipper.externalHealthy(); }
 
 bool completeDpFrame(unsigned slot)
 {
@@ -765,8 +761,7 @@ IOReturn dpDmaHealth(bool wait)
   if (!lock) return kIOReturnNotReady;
   if (wait) IOLockLock(lock);
   else if (!IOLockTryLock(lock)) return kIOReturnBusy;
-  DpSmmuIo io;
-  const bool healthy = dpBankHealthy(io);
+  const bool healthy = dpBankHealthy();
   IOLockUnlock(lock);
   return healthy ? kIOReturnSuccess : kIOReturnOffline;
 }
@@ -798,7 +793,7 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
     if (!gDpFrames[slot]) {
       gDpFrames[slot] = memory;
       memory = nullptr;
-      mapped = listed && count == pages && dpBankHealthy(io) && gDpArena.map(slot, list, count, gFlipper.plan, io);
+      mapped = listed && count == pages && dpBankHealthy() && gDpArena.map(slot, list, count, gFlipper.plan, io);
       if (!mapped && !gDpArena.owns(slot)) completeDpFrame(slot);
     }
     const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
@@ -1483,8 +1478,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   gFlipper.measuredFramePeriodUs = measuredFramePeriodUs;
   const bool ok = gFlipper.startServing(s, m, identity, reserveDp && gHw.smmu1 ? reserveDpDma : nullptr) &&
                   (level < 5 || gFlipper.cursorProbe());
-  DpSmmuIo dpIo;
-  const bool dpReady = reserveDp && dpBankHealthy(dpIo);
+  const bool dpReady = reserveDp && dpBankHealthy();
   IOLockUnlock(lock);
   if (reserveDp) owner->setProperty("piano-dpu-dp-arena", dpReady ? "ready" : "unavailable");
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
