@@ -11,7 +11,12 @@
 #include "ChargerFix.h"
 #include "../../../../tooling/k27/piano-pm/piano_sleep_sched_policy.h"
 
+static uint64_t asleepMs;
 static uint64_t nowMs() { return tick; }
+static uint64_t sessionTimeMs() { return tick + asleepMs; }
+static uint32_t gPackCalendarSec = 0;
+static pianopower::GaugeOwner gGaugeOwner;
+static pianopower::GaugeShown gGaugeShown = pianopower::GaugeShown::complete;
 static void note(const char *, ...) {}
 namespace pianolog { bool piano_log_verbose() { return false; } }
 static bool gChargeLogLock;
@@ -48,7 +53,6 @@ struct PianoPower : IOService {
 #include "caller.inc"
 
 #include "RootFixture.h"
-static uint64_t asleepMs;
 static int lowerMv = 3700;
 static PianoPower owner;
 static void publish(uint64_t ms, int percent, int ma, bool online, int mv = 3700) {
@@ -163,10 +167,11 @@ static void publicationCases() {
     const unsigned staleBase = gBattery->statusUpdates;
     publish(101100, -1, 0, true);
     CHECK(flagIs("TelemetryValid", false) && gBattery->statusUpdates == staleBase + 1);
-    CHECK(numberIs("ChargerData", "NotChargingReason", 0, 64));
+    CHECK(numberIs("ChargerData", "NotChargingReason", kNotChargingSocHold, 64));   // the charger's half goes on without the gauges
     owner.fLink.st.hold = 0;
     publish(101200, 82, 500, true);
     CHECK(flagIs("TelemetryValid", true) && gBattery->statusUpdates == staleBase + 2);
+    CHECK(numberIs("ChargerData", "NotChargingReason", 0, 64));
 }
 
 static void reset() {
@@ -175,6 +180,11 @@ static void reset() {
     if (gBattery) gBattery->free();
     OSSafeReleaseNULL(gBattery);
     gRootAc = {};
+    gReserve = {};
+    gLevel = {true, false, false, kTimeUnknown};
+    gGaugeOwner = {};
+    gGaugeShown = pianopower::GaugeShown::complete;
+    gPackCalendarSec = 0;
     gCrit = {};
     gCritMode = 2;
     gCritHoldOn = false;

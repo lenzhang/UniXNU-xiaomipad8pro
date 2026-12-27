@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <map>
 #include <string>
+#include <vector>
 
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, base)
@@ -104,6 +105,30 @@ class OSDictionary : public OSObject {
   }
 };
 
+class OSArray : public OSObject {
+ public:
+  std::vector<OSObject *> items;
+  static OSArray *withCapacity(unsigned) { return new OSArray(); }
+  ~OSArray() override { for (OSObject *item : items) item->release(); }
+  bool setObject(OSObject *value)
+  {
+    if (!value) return false;
+    value->retain();
+    items.push_back(value);
+    return true;
+  }
+  unsigned getCount() const { return unsigned(items.size()); }
+  OSObject *getObject(unsigned i) const { return i < items.size() ? items[i] : nullptr; }
+  bool isEqualTo(const OSObject *o) const override
+  {
+    const OSArray *a = dynamic_cast<const OSArray *>(o);
+    if (!a || a->items.size() != items.size()) return false;
+    for (unsigned i = 0; i < items.size(); ++i)
+      if (!items[i]->isEqualTo(a->items[i])) return false;
+    return true;
+  }
+};
+
 typedef int IOReturn;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnUnsupported = int(0xe00002c7);
 class IOPMrootDomain;
@@ -112,14 +137,23 @@ class IOService : public OSObject {
   OSDictionary registry;   // what ioreg shows
   bool attached = false, registered = false;
   virtual bool init() { return true; }
+  virtual void free() {}
   bool attach(IOService *) { return attached = true; }
   void detach(IOService *) { attached = false; }
   void registerService(unsigned = 0) { registered = true; }
   bool setProperty(const char *key, OSObject *value) { return registry.setObject(key, value); }
+  bool setProperty(const char *key, uint64_t value, unsigned bits)
+  {
+    OSNumber *number = OSNumber::withNumber(value, bits);
+    const bool ok = setProperty(key, number);
+    number->release();
+    return ok;
+  }
   void removeProperty(const char *key) { registry.removeObject(key); }
   virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
   static IOPMrootDomain *getPMRootDomain();
 };
+enum { kIOServiceSynchronous = 2, kIOPMPowerEmergency = 32 };
 class IOPMrootDomain : public IOService {
  public:
   unsigned told = 0, last = 0;
@@ -149,8 +183,19 @@ inline IOPMrootDomain *IOService::getPMRootDomain() { return &gTestRoot; }
 #define kIOPMPSAdapterDetailsFamilyKey "FamilyCode"
 #define kIOPMPSAdapterDetailsAmperageKey "Current"
 #define kIOPMPSAdapterDetailsVoltage "AdapterVoltage"
+#define kIOPMPSAdapterDetailsPMUConfigurationKey "PMUConfiguration"
+#define kIOPMPSAdapterDetailsDescriptionKey "Description"
 enum { kIOPMFairValue = 2, kIOPMGoodValue = 3 };
 enum { kIOPMSetValue = 1 << 16, kIOPMSetACAdaptorConnected = 1 << 18 };
+enum {
+  kIOPSFamilyCodeDisconnected = 0,
+  kIOPSFamilyCodeUSBHost = 1,
+  kIOPSFamilyCodeUSBChargingPortDedicated = 2,
+  kIOPSFamilyCodeUSBChargingPortDownstream = 3,
+  kIOPSFamilyCodeUSBCBrick = 4,
+  kIOPSFamilyCodeUSBCTypeC = 5,
+  kIOPSFamilyCodeUSBCPD = 6,
+};
 
 class IOPMPowerSource : public IOService {
  protected:

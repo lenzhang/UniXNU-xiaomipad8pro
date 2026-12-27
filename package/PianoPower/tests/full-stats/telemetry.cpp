@@ -48,6 +48,7 @@ int main() {
     port.rpBits = 2;
     auto publish = [&](uint64_t now) {
         tick = now;
+        owner.fPackContinuousMs = now;
         owner.fBattery = combinePacks(packs, 2);
         owner.publishBattery(now/1000, &port);
     };

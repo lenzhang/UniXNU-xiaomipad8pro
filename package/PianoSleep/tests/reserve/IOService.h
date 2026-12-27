@@ -214,6 +214,8 @@ inline void IOLog(const char *, ...) {}
 
 enum { kIOServiceSynchronous = 2, kIOPMPowerEmergency = 32 };
 enum { kIOPMSetValue = 1u << 16, kIOPMSetACAdaptorConnected = 1u << 18 };
+#define kIOPMPSAmperageKey "Amperage"
+#define kIOPMPSVoltageKey "Voltage"
 #define kIOPMPSCycleCountKey "CycleCount"
 #define kIOPMPSDesignCapacityKey "DesignCapacity"
 #define kIOPMPSSerialKey "Serial"

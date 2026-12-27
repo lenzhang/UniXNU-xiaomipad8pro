@@ -60,7 +60,7 @@ struct Args {
   uint32_t write = 1, hv = 2, psFloor = 0, psInject = 0, ownBus = 1;
   bool psGuard = true, psFields = true, psHealth = true, psAcSync = true, psAcDebounce = true;
 } gArgs;
-struct CpSession {PianoCpState st;} *gCpSess;
+struct Pump {PianoCpState st{}; PianoCpPlan plan{}; PianoCpSys sys{}; piano_cp_in drv{};} *gCpSess;
 [[maybe_unused]] bool gMippsLastVerified;       // an older tree names the pump by it
 
 GaugeModel gModel[2];
@@ -115,12 +115,12 @@ struct Bench {
 
   Bench()
   {
-    if (gHealthPack) gHealthPack->release();
-    if (gBattery) gBattery->release();
-    gHealthPack = nullptr;
+    if (gBattery) {gBattery->free(); gBattery->release();}
     gBattery = nullptr;
     gOwner = nullptr;
     gRootAc = {};
+    gReserve = {};
+    gLevel = {true, false, false, kTimeUnknown};
     gTestRoot.told = gTestRoot.last = 0;
     gUp = 100000;
     gSlept = 0;
@@ -208,7 +208,7 @@ void allThere()
   CHECK(b.num("Amperage") == -1200 && b.num("AppleRawCurrentCapacity") == 5400 && b.num("AppleRawMaxCapacity") == 9000);
   CHECK(b.off("ExternalConnected") && b.off("IsCharging") && b.on("BatteryInstalled"));
   CHECK(b.on("TelemetryValid"));
-  CHECK(gHealthPack != nullptr && b.p->critKnown == 1 && gTestRoot.told == 1);
+  CHECK(gBattery && gBattery->hasHealthPack() && b.p->critKnown == 1 && gTestRoot.told == 1);
 }
 
 void missedAndRestored()
@@ -322,7 +322,7 @@ void coldStart()
   CHECK(b.off("TelemetryValid"));
   b.gauges(true, true);
   b.step(5000);
-  CHECK(b.on("TelemetryValid") && b.num("CycleCount") == 172 && gHealthPack != nullptr);
+  CHECK(b.on("TelemetryValid") && b.num("CycleCount") == 172 && gBattery && gBattery->hasHealthPack());
 }
 
 void implausible()

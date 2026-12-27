@@ -11,6 +11,10 @@
 namespace pianolog { bool piano_log_verbose() { return false; } }
 static uint64_t tick;
 static uint64_t nowMs() { return tick; }
+static uint64_t sessionTimeMs() { return tick; }
+static uint32_t gPackCalendarSec = 0;
+static pianopower::GaugeOwner gGaugeOwner;
+static pianopower::GaugeShown gGaugeShown = pianopower::GaugeShown::complete;
 static void note(const char *, ...) {}
 static void *gChargeLogLock;
 static char gPsText[512];
@@ -28,7 +32,7 @@ struct PianoPower : IOService {
     PianoChargeContract fContract{};
     bool fPolicyOn = true, fCxHave = false, fUsbInDisagree = false;
     uint32_t fPsPublishCycles = 0, fConfigRevision = 0;
-    uint64_t fAcRecheckDue = 0;
+    uint64_t fAcRecheckDue = 0, fPackContinuousMs = 0;
     PianoAcDebounce fAcDebounce{};
     CxSnapshot fCxLast{};
     ChargeLog fLog;

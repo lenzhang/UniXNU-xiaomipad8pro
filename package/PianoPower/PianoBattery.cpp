@@ -315,7 +315,9 @@ class AppleSmartBattery : public IOPMPowerSource {
       lastInstantMa = v.instantMa; lastTimeToEmpty = v.timeToEmpty; lastTimeToFull = v.timeToFull;
     } else {
       v.percent = lastPercent; v.rawMah = lastRawMah; v.fullMah = lastFullMah; v.clamped = lastClamped;
-      v.instantMa = lastInstantMa; v.timeToEmpty = lastTimeToEmpty; v.timeToFull = lastTimeToFull;
+      v.timeToEmpty = lastTimeToEmpty; v.timeToFull = lastTimeToFull;
+      v.instantMa = 0;   // a gap is not evidence of a new drain sample: the reserve restarts its settle window
+      if (!v.externalKnown) v.external = attached;   // the charger was not seen this sample: its last word stands
     }
     gLevel = reserve(gReserve, v, v.sampleMs);
     const ReserveView &level = gLevel;
@@ -342,7 +344,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     shown = v.shown;
     valid = true;
     flag("TelemetryValid", v.shown == GaugeShown::complete);
-    health(v);
+    if (v.shown == GaugeShown::complete) health(v);
     applyLimit(v);
     if (v.externalKnown) applyCharger(v, level);
     switch (v.shown) {
@@ -360,7 +362,8 @@ class AppleSmartBattery : public IOPMPowerSource {
     flag("built-in", true);
     text("DeviceName", "bq27z561 x2");
     text("Manufacturer", "Texas Instruments");
-    powerTelemetry(v);
+    if (v.shown == GaugeShown::complete || v.shown == GaugeShown::partial) powerTelemetry(v);
+    else { BatteryValues none; powerTelemetry(none); }
     updateStatus();
   }
 

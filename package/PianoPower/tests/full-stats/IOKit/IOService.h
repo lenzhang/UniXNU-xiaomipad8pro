@@ -235,6 +235,8 @@ enum {
 #define kIOPMPSAdapterDetailsIDKey               "AdapterID"
 #define kIOPMPSAdapterDetailsDescriptionKey      "Description"
 enum { kIOPMSetValue = 1u << 16, kIOPMSetACAdaptorConnected = 1u << 18, kIOPMGoodValue = 3, kIOPMFairValue = 2 };
+#define kIOPMPSAmperageKey "Amperage"
+#define kIOPMPSVoltageKey "Voltage"
 #define kIOPMPSCycleCountKey "CycleCount"
 #define kIOPMPSDesignCapacityKey "DesignCapacity"
 #define kIOPMPSSerialKey "Serial"
