@@ -216,3 +216,9 @@ yzddmr6/onepluspad-2pro-macos c3fdbb9ff853100af1d4471143fb9e86842a22a2:
   drivers/common/privilege/CallerPrivilege.h -> ../include/PianoCallerPrivilege.h
 Piano judges its one-number limit and its six-key transaction in place of the donor's two keys and keeps
 piano_charge_config_ship and ChargePolicy's own validation. No donor electrical value or board code.
+
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent
+  drivers/soc/power/{ErhaiGauge.h,ErhaiPower.cpp,PowerSource.cpp}, protocol/BatteryBattmgr.{h,c}, tests/power-source/ ->
+  GaugeOwner.h, PianoMca.{h,c} (owned fields), PianoBattery.cpp, PianoPower.cpp (the battery publication) and tests/power-source/,
+  tests/gauge_owner*. Per revision and with the adaptations: NOTICE.full-gauge-1227.md. No battery authentication, OnePlus board,
+  cell or charge data.

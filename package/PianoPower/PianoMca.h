@@ -153,7 +153,9 @@ enum {McaHvOff = 0, McaHvAsked = 1, McaHvOn = 2, McaHvBlocked = 3};
 
 typedef struct {
     int32_t value[McaFields];
-    uint32_t valid;                  /* bit per field */
+    uint32_t valid;                  /* bit per field: answered without error in the last cycle that read it, or for an owned
+                                      * field, known to its owner */
+    uint32_t owned;                  /* bit per field another reader owns: never asked of the firmware (piano_mca_own) */
     uint32_t pdo[7][3];              /* decoded MCA capability tuples in returned order, with empty slots preserved */
     uint8_t pdos;                    /* last usable MCA slot + 1 (value[McaPdos] bits 8-14: unusable slots) */
     /* the cycle */
@@ -176,6 +178,8 @@ typedef struct {
     /* the last write the owner's timer gave up on: its answer may still come (the firmware answered limit writes after the window
      * on 2026-11-12 and applied them; McaLateWritten) */
     uint8_t late_pending;
+    uint8_t settled;                 /* the last cycle of this link ended with nothing left to write (piano_mca_configured) */
+    uint8_t source_aicl;             /* the external 5 V source policy owns AICL enable and rerun */
     uint32_t late_seq, late_property, late_value, late_answers;
     /* the last 0x800a answer that matched nothing (McaIgnored): opcode, property, sequence, and the sequence then in flight */
     uint32_t ignored_answers, ignored_opcode, ignored_property, ignored_seq, ignored_retcode, ignored_in_flight;
@@ -205,8 +209,6 @@ typedef struct {
     /* counters and the last write, for the log */
     uint32_t cycles, answers, errors, timeouts, ignored, notifications, writes_ok, writes_failed, refused, pan_notifies, pan_acks;
     uint32_t links;
-    uint8_t settled;                 /* the last cycle of this link ended with nothing left to write (piano_mca_configured) */
-    uint8_t source_aicl;             /* the external 5 V source policy owns AICL enable and rerun */
     int32_t last_result;
     uint32_t last_property, last_value;
     uint32_t events;
@@ -284,6 +286,11 @@ void piano_mca_allow_unsuspend(PianoMca *m, int allow);
 void piano_mca_allow_board(PianoMca *m, int allow);
 /* The gauges' temperature, used when the firmware's own reading is missing. */
 void piano_mca_battery_temperature(PianoMca *m, int valid, int32_t celsius);
+/* Fields another reader owns (bits by field; the gauges the application processor reads itself, GaugeOwner.h): the cycle never asks
+ * the firmware for them, and neither a cycle nor a link change touches their value or valid bit. Set after piano_mca_init. */
+void piano_mca_own(PianoMca *m, uint32_t fields);
+/* The owner's reading of one of its fields; valid 0: unknown, not the last value. Refused (0) for a field the firmware answers. */
+int piano_mca_owned_value(PianoMca *m, int field, int valid, int32_t value);
 /* ChargePolicy decides instead of the built-in policy (docs/drivers/charging-policy.md §8): the cycle, the board configuration, the port
  * notifications and the UCSI probe stay; stop: battery health or the charging restart is on (0x2003 = 0 admitted); pps: hv 2
  * (0x21017's 9 V word admitted). Without the policy (piano-power-write=0) the codec stays read only: piano_mca_queue refuses everything. */

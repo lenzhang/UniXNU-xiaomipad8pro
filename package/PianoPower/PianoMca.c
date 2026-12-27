@@ -188,7 +188,7 @@ void piano_mca_link(PianoMca *m, int up)
     piano_mca_pan_cancel(m);
     m->pan_enabled = 0;
     m->ucsi = 0;
-    m->valid = 0;
+    m->valid &= m->owned;   /* the owner's fields are not the firmware's to lose */
     m->pdos = 0;
     m->settled = 0;
     m->cp_high_current = m->cp_buck_owned = 0;
@@ -207,6 +207,7 @@ void piano_mca_link(PianoMca *m, int up)
 
 static int wanted(const PianoMca *m, unsigned field)
 {
+    if (m->owned & (1u << field)) return 0;
     if (!mca_wire(kFields[field].property)) return 0;   /* the set does not know this property: no read */
     if (field == McaPenBoost) return m->source_reads;
     if (field == McaPdVerified)
@@ -850,6 +851,26 @@ void piano_mca_battery_temperature(PianoMca *m, int valid, int32_t celsius)
 {
     m->ext_tbat_valid = valid != 0;
     m->ext_tbat_c = celsius;
+}
+
+/* Origin: yzddmr6/onepluspad-2pro-macos 5b19a90718a46729270ebc2ec9b92824737d71ae, drivers/soc/power/protocol/BatteryBattmgr.c
+ * (battery_battmgr_external), Copyright (c) 2026, UniXNU contributors, BSD-2-Clause-Patent; on this codec's one field table. */
+void piano_mca_own(PianoMca *m, uint32_t fields)
+{
+    m->owned = fields & (~0u >> (32 - McaFields));
+    m->valid &= ~m->owned;   /* unknown until the owner reads them */
+}
+
+int piano_mca_owned_value(PianoMca *m, int field, int valid, int32_t value)
+{
+    if (field < 0 || field >= McaFields || !(m->owned & (1u << field))) return 0;
+    if (valid) {
+        m->value[field] = value;
+        m->valid |= 1u << field;
+    } else {
+        m->valid &= ~(1u << field);
+    }
+    return 1;
 }
 
 int piano_mca_configured(const PianoMca *m)
