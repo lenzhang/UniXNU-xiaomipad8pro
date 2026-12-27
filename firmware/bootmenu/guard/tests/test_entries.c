@@ -20,7 +20,7 @@ typedef __WCHAR_TYPE__ CHAR16;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))
 enum {FALSE, TRUE, EFI_SUCCESS=0, UniXNUEntryAction, UniXNUEntryXnu, UniXNUEntryLinux, UniXNUEntryEfi,
     UniXNUActionAndroid, UniXNUActionAndroidDefault, UniXNUActionUbuntu, UniXNUActionUbuntuDefault,
-    UniXNUActionMacosDefault, UniXNUActionReset, UniXNUActionShutdown, UniXNUActionFastboot,
+    UniXNUActionMacosDefault, UniXNUActionReset, UniXNUActionShutdown, UniXNUActionFastboot, UniXNUActionLanguage,
     UniXNUUiGraphics, EfiBltVideoFill, EfiBltBufferToVideo};
 typedef struct {int Type, Action, Volume, Path, Initrd, Dtb, ArgsFile, Confirm, PianoFailed;
     const char *Id; const CHAR16 *Args, *Title;} UNIXNU_ENTRY;
@@ -42,12 +42,13 @@ static struct piano_menu menu;
 static UINT64 GetPerformanceCounter(void) {return (UINT64)stalls*10000000;}
 static UINT64 GetTimeInNanoSecond(UINT64 ns) {return ns;}
 static void PianoGhWdtPing(void) {++pings;}
-static EFI_STATUS stall(UINTN us) {assert(us==10000 && ++stalls==pings && stalls<5000);return 0;}
+static EFI_STATUS stall(UINTN us) {assert(us==10000 && ++stalls==pings && stalls<6000);return 0;}
 static EFI_STATUS install(int *guid,void *data) {(void)guid;(void)data;return 0;}
 static struct services {EFI_STATUS (*Stall)(UINTN); EFI_STATUS (*InstallConfigurationTable)(int*,void*);} bs={stall,install}, *gBS=&bs;
 static BOOLEAN UniXNUToolsPollKey(EFI_INPUT_KEY *k,BOOLEAN *p)
 {
-    (void)p; k->ScanCode=0; k->UnicodeChar='L'; return lang && stalls==1;
+    (void)p; k->ScanCode=0; k->UnicodeChar=lang==2?'2':'L';
+    return (lang==1 && stalls==1) || (lang==2 && stalls==3302);
 }
 static int StrCmp(const CHAR16 *a,const CHAR16 *b) {while (*a && *a==*b) {a++;b++;} return *a-*b;}
 #define UnicodeSPrint(d,n,f,c,...) ((d)[0]=(c)[0], (d)[1]=0)
@@ -161,6 +162,9 @@ int main(void)
             mInToolsMenu=1;
             assert(!UniXNUMenuRun(&ui,&c,FALSE) && stalls==3301);
             mInToolsMenu=0;
+            lang=2;
+            list[1].Action=UniXNUActionLanguage;
+            assert(UniXNUMenuRun(&ui,&c,FALSE)==0 && mLang==0 && stalls==5102);
         } else {
             c.DefaultIndex=0; menu.session.handoff.target=0;
             menu.session.guard.macos=4; menu.session.guard.boot_bin=2;

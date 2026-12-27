@@ -113,6 +113,7 @@ STATIC VOID PianoCaption(UNIXNU_UI *Ui, CONST UNIXNU_ENTRY *Entry, BOOLEAN Confi
     if (Confirm) choice = gPickerStr[mLang][PICKER_STR_CANCEL];
     else if (PianoMaintenance(Entry)) choice = gPickerStr[mLang][PICKER_STR_ENTRY_INSTALLER];
     else if (Entry->Type == UniXNUEntryAction) {
+        if (Entry->Action == UniXNUActionLanguage) choice = gPickerStr[mLang][PICKER_STR_SELECT_OS];
         if (Entry->Action == UniXNUActionFastboot) choice = gPickerStr[mLang][PICKER_STR_ACT_FASTBOOT];
         if (Entry->Action == UniXNUActionReset) choice = gPickerStr[mLang][PICKER_STR_ACT_RESET];
         if (Entry->Action == UniXNUActionShutdown) choice = gPickerStr[mLang][PICKER_STR_ACT_SHUTDOWN];

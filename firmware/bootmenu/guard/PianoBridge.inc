@@ -163,17 +163,19 @@ UINTN PianoIdleTarget(UNIXNU_CONFIG *Config)
 
 STATIC EFI_STATUS PianoTerminal(BOOLEAN ForceFastboot)
 {
-    if (!ForceFastboot && !PianoBootGuardUsbVbusPresent()) {
-        PianoGhWdtDisarm();
-        gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-        PianoGhWdtArm();
-    }
-    return PianoBootGuardEnterAblFastboot();
+    if (ForceFastboot) return PianoBootGuardEnterAblFastboot();
+    if (boot_terminal_action_for((enum boot_vbus_state)PianoVbusState()) == BOOT_TERMINAL_FASTBOOT)
+        (VOID)PianoBootGuardEnterAblFastboot();
+    // A returned fastboot request must not restart an exhausted default.
+    PianoGhWdtDisarm();
+    gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+    PianoGhWdtArm();
+    return EFI_DEVICE_ERROR;
 }
 
 STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
 {
-    BOOLEAN Ram = Config->Volume && IsRamPayloadVolume(Config->Volume);
+    BOOLEAN Ram = PianoRamSession() || (Config->Volume && IsRamPayloadVolume(Config->Volume));
     struct boot_guard_io *Io = !Ram && !EFI_ERROR(PianoGuardInit(&mGuardIo)) ? &mGuardIo : NULL;
     volatile UINT64 *Page = (volatile UINT64 *)(UINTN)UEFI_PICKER_RECORD_ADDRESS;
     // Preserve the existing v2 freshness test for a warm boot that bypassed

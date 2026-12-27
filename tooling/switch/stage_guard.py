@@ -31,14 +31,16 @@ def edit(name, text):
         change("} UNIXNU_ENTRY;", """  CHAR16           *ArgsFile;
   BOOLEAN          PianoFailed;
 } UNIXNU_ENTRY;""")
-        change("  UniXNUActionUbuntuDefault", "  UniXNUActionFastboot,\n  UniXNUActionUbuntuDefault")
+        change("  UniXNUActionUbuntuDefault", "  UniXNUActionFastboot,\n  UniXNUActionLanguage,\n  UniXNUActionUbuntuDefault")
         anchor = "// UniXNU-piano: PianoBootGuard.c"
         change(anchor, """BOOLEAN IsRamPayloadVolume (EFI_HANDLE Volume);
+BOOLEAN PianoRamSession (VOID);
 EFI_HANDLE PianoFindPartitionByName (CONST CHAR8 *Name);
 EFI_STATUS PianoLinuxTree (VOID *Tree);
 BOOLEAN PianoLegacyGuard (VOID);
 BOOLEAN PianoInstalled (unsigned Id);
 BOOLEAN PianoTemporary (VOID);
+INTN PianoVbusState (VOID);
 VOID PianoGuardSummary (CHAR16 *Line, UINTN Size);
 BOOLEAN PianoHasTrustCache (EFI_HANDLE Volume, CONST CHAR16 *Path);
 EFI_STATUS PianoClearAttempts (VOID);
@@ -55,7 +57,27 @@ UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
             if line not in text:
                 after("[" + section + "]", "  " + line)
     elif name == "Config.c":
-        change("STATIC\nBOOLEAN\nIsRamPayloadVolume (", "BOOLEAN\nIsRamPayloadVolume (")
+        change("STATIC\nBOOLEAN\nIsRamPayloadVolume (", """STATIC BOOLEAN mRamSession;
+
+BOOLEAN PianoRamSession (VOID)
+{
+  return mRamSession;
+}
+
+BOOLEAN
+IsRamPayloadVolume (""")
+        change("The volume UniXNU was started from wins; then the boot image's RAM payload; then every other volume.",
+               "An attached RAM payload is isolated, including when its configuration fails.")
+        # A temporary image with an absent or malformed config must never
+        # select the ESP or acknowledge a previous installed attempt.
+        change("    Loaded = TryVolume (Config, Self->DeviceHandle);", """    if (Self->DeviceHandle && IsRamPayloadVolume (Self->DeviceHandle)) {
+      mRamSession = TRUE;
+      Loaded = TryVolume (Config, Self->DeviceHandle);
+    }""")
+        after(r"      for (Pass = 0; Pass < 2 && !Loaded && Config->Error[0] == '\0'; Pass++) {",
+              "        if (Pass && mRamSession) break;")
+        change("            Loaded = TryVolume (Config, Handles[Index]);", """            if (Pass == 0) mRamSession = TRUE;
+            Loaded = TryVolume (Config, Handles[Index]);""")
         after("  Entry->Volume = Config->Volume;", """  if (TomlGetString (Table, "volume", NULL) != NULL) {
     Entry->Volume = IsRamPayloadVolume (Config->Volume) ? NULL :
       PianoFindPartitionByName (TomlGetString (Table, "volume", NULL));
@@ -63,13 +85,15 @@ UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
         after('  Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));',
               '  Entry->ArgsFile = MakePath (UNIXNU_CONFIG_DIR, TomlGetString (Table, "args_file", NULL));')
         after("      Entry->Action = UniXNUActionUbuntuDefault;", """    } else if (AsciiStrCmp (Action, "fastboot") == 0) {
-      Entry->Action = UniXNUActionFastboot;""")
+      Entry->Action = UniXNUActionFastboot;
+    } else if (AsciiStrCmp (Action, "language") == 0) {
+      Entry->Action = UniXNUActionLanguage;""")
         # A leftover GRUB file must not resurrect an empty direct-boot slot.
         anchor = '    if ((Entry->Id != NULL) && (AsciiStrCmp (Entry->Id, "ubuntu") == 0) &&'
         change(anchor, '    if (Entry->Id && AsciiStrCmp (Entry->Id, "linux") == 0) return;\n' + anchor)
         for os in ["Ubuntu", "Windows"]:
             call = f"Add{os}Loader (Config);"
-            change(call, "if (!IsRamPayloadVolume (Config->Volume)) " + call, 2)
+            change(call, "if (!PianoRamSession ()) " + call, 2)
     elif name == "Inject.c":
         anchor = "  if (!EFI_ERROR (Status)) {\n    //\n    // Global (config + kits) first, then the entry's own, /chosen last."
         change(anchor, """  if (!EFI_ERROR (Status) && (Entry->Type == UniXNUEntryLinux)) {
@@ -127,6 +151,19 @@ UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
                "(gST->ConIn != NULL) && gST->ConIn->ReadKeyStroke && !EFI_ERROR (gST->ConIn->ReadKeyStroke")
         change("  gBS->Stall (500000);", "  PianoCaption (Ui, Entry, TRUE);")
         change("!UniXNUToolsWaitKey (&Key, NULL)", "!PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)")
+    elif name == "PianoBootGuard.c":
+        # Preserve "unknown" when charger discovery or a Type-C read fails.
+        # Existing legacy SDAM policy still uses its boolean view.
+        start = text.index("STATIC\nBOOLEAN\nUsbVbusPresent (")
+        end = text.index("\n}", start) + 2
+        probe = text[start:end]
+        tri = probe.replace("STATIC\nBOOLEAN\nUsbVbusPresent (", "INTN\nPianoVbusState (")
+        change(probe, tri.replace("return FALSE;", "return -1;") + """
+
+STATIC BOOLEAN UsbVbusPresent (VOID)
+{
+  return PianoVbusState () > 0;
+}""")
     elif name == "PianoTools.c":
         after("#include <Library/TimerLib.h>", '''#include "piano_gh_wdt.h"
 #include "PianoPicker/guard/PianoWait.h"
@@ -176,7 +213,7 @@ UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
 
 def delta(root):
     for name in ("Internal.h", "UniXNULib.inf", "Config.c", "Inject.c", "Boot.c",
-                 "Main.c", "Menu.c", "PianoTools.c"):
+                 "Main.c", "Menu.c", "PianoTools.c", "PianoBootGuard.c"):
         path = LIB / name
         src = (root / path).read_text()
         dst = edit(name, src)

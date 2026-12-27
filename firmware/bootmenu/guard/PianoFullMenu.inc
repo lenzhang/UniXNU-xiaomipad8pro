@@ -57,10 +57,15 @@ UniXNUMenuRun (
       else if (Action == PIANO_TKEY_DOWN) Selected = (Selected + 1) % Count;
       else if (Action == PIANO_TKEY_HOME) Selected = 0;
       else if (Action == PIANO_TKEY_END) Selected = Count - 1;
-      else if (Action == PIANO_TKEY_DIGIT && Digit && Digit <= Count) { Selected = Digit - 1; break; }
-      else if (Action == PIANO_TKEY_SELECT) break;
+      else if ((Action == PIANO_TKEY_DIGIT && Digit && Digit <= Count) || Action == PIANO_TKEY_SELECT) {
+        if (Action == PIANO_TKEY_DIGIT) Selected = Digit - 1;
+        if (mInToolsMenu || Config->Entries[Selected].Type != UniXNUEntryAction ||
+            Config->Entries[Selected].Action != UniXNUActionLanguage) break;
+        mLang ^= 1;
+        Shown = -1;
+      }
       else if (Action == PIANO_TKEY_BACK && mInToolsMenu) { Selected = 0; break; }
-      if (Old != Selected || Action == PIANO_TKEY_BACK || Key.UnicodeChar == L'l' || Key.UnicodeChar == L'L') {
+      if (Shown < 0 || Old != Selected || Action == PIANO_TKEY_BACK || Key.UnicodeChar == L'l' || Key.UnicodeChar == L'L') {
         UniXNUUiDrawEntry(Ui, Config, Old, FALSE);
         Start = Now;
         Timing = FALSE;
