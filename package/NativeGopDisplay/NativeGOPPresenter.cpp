@@ -47,7 +47,7 @@ Kept kept[6];
 uint32_t nextId;
 uint64_t useCount;
 
-void releaseMapping(Kept entry)
+void releaseMapping(Kept &entry)
 {
     OSSafeReleaseNULL(entry.map);
     if (entry.prepared)
@@ -287,7 +287,7 @@ __attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGP
     for (auto &slot : kept)
         if (!slot.map || (victim->map && slot.used < victim->used))
             victim = &slot;
-    const Kept evicted = *victim;
+    Kept evicted = *victim;
     if (++nextId == 0)
         ++nextId;
     entry.id = nextId;
