@@ -366,6 +366,61 @@ static void directCopies() {
     CHECK_EQ(a.echo(next), 0);
 }
 
+// Hold a root MEM_MAP reply. Another handle on the same client must still be usable.
+// On channel loss the registration stays uncertain until the DSP confirms the process end.
+static void pendingMap() {
+    Client a;
+    const int module = a.open("echo");
+    const int fd = a.buffer(4096), other = a.buffer(4096);
+    CHECK(module > 0 && fd > 0 && other > 0);
+    for (const bool restart : {false, true}) {
+        cdsp->holdMap = true;
+        std::atomic<int> result{-1};
+        uint64_t va = 0;
+        int32_t status = 0;
+        std::thread mapping([&] {
+            Client::Entry entry(a);
+            result = pf_uc_memmap(a.uc, fd, 2, 0, 4096, &va, &status);
+        });
+        CHECK(eventually([] {return !cdsp->holdMap;}));
+        if (restart) {
+            a.abort();
+            cdsp->restart();
+            mapping.join();
+            CHECK_EQ(result, EPIPE);
+            CHECK(a.uc->buffers[fd - 1].registered);
+            CHECK_EQ(pf_uc_free_buffer(a.uc, fd), 0);
+            CHECK(a.uc->process->held[fd - 1] != nullptr);
+            CHECK(eventually([] {return pf_process_serving();}));
+            CHECK_EQ(pf_uc_end_process(a.uc), 0);
+            cdsp->unknownReleases = 0;
+        } else {
+            uint8_t out[4] = {};
+            int32_t answer = -1;
+            CHECK_EQ(a.invoke(module, dsp::ECHO, {{nullptr, 4, false, other}, {out, 4, true}}, &answer), 0);
+            CHECK_EQ(answer, 0);
+            CHECK_EQ(pf_get32(out), 0x01010101);
+            CHECK_EQ(result, -1);
+            // A concurrent free must wait for the outcome. Observe its sleep under the same lock.
+            std::atomic<int> freed{-1};
+            std::thread retire([&] {freed = pf_uc_free_buffer(a.uc, fd);});
+            CHECK(eventually([&] {
+                IOLockLock(a.uc->lock);
+                const bool asleep = a.uc->lock->wakeups.count(&a.uc->mapping);
+                IOLockUnlock(a.uc->lock);
+                return asleep;
+            }));
+            CHECK_EQ(freed, -1);
+            cdsp->sync([] {if (cdsp->heldMap) std::exchange(cdsp->heldMap, {})();});
+            mapping.join();
+            retire.join();
+            CHECK_EQ(result, 0);
+            CHECK_EQ(freed, EBUSY);
+            CHECK_EQ(pf_uc_memunmap(a.uc, fd, va, &status), 0);
+        }
+    }
+}
+
 static void lifecycle() {
     const PfProcessFacts before = facts();
     CHECK(pf_process_serving());
@@ -1483,7 +1538,7 @@ int main(int argc, char **argv) {
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
-        {"restartBeforeSend", restartBeforeSend}, {"directCopies", directCopies},
+        {"restartBeforeSend", restartBeforeSend}, {"directCopies", directCopies}, {"pendingMap", pendingMap},
         {"shortages", shortages}, {"storm", storm}, {"noAddress", noAddress}, {"unconfirmedMemory", unconfirmedMemory},
     };
     for (const auto &c : cases) {

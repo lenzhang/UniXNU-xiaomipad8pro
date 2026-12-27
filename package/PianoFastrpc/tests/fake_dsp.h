@@ -80,6 +80,8 @@ public:
     std::atomic<unsigned> broken{0}, creates{0}, releases{0}, unknownReleases{0}, cancels{0}, most{0}, refused{0};
     // What goes differently, for the next message of its kind
     std::atomic<int> createDelay{0}, createRefuse{0}, createSilent{0}, releaseDelay{0}, releaseSilent{0}, releaseRefuse{0}, releaseUnsent{0}, next2Unsent{0}, registerSilent{0};
+    std::atomic<bool> holdMap{false};
+    std::function<void()> heldMap;
     std::atomic<bool> queryHeld{false};              // capability queries wait in heldQueries; everything else is answered
     std::vector<std::function<void()>> heldQueries;
     std::atomic<unsigned> capabilityQueries{0};
@@ -152,6 +154,7 @@ public:
             channel = false;
             ++boots;
             wedged = false;
+            heldMap = {};
             heldQueries.clear();
             processes.clear();
             tids.clear();
@@ -267,6 +270,7 @@ private:
         if (it == processes.end()) return violation("a mapping for a process that is not there");
         Process &p = it->second;
         if (p.dead) return answer(m.context, PF_DSP_EXITING);
+        if (holdMap.exchange(false)) {heldMap = [=, this] {map(m, id, method, in);}; return;}
         if (const int wait = mapDelay.exchange(0)) return later(wait, [=, this] {map(m, id, method, in);});
         map(m, id, method, in);
     }

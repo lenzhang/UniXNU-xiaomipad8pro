@@ -2,7 +2,7 @@
 // The DSP processes, their clients and every message between them (PianoFastrpcProcess.h, PianoFastrpcUser.h).
 //
 // Locks: a client's own lock covers its buffer table and its process pointer, and is held while its process starts or ends
-// and while the DSP registers a buffer, never while a call waits. gBigLock covers everything else: the messages, the
+// but dropped for DSP buffer requests and invokes. gBigLock covers everything else: the messages, the
 // processes, the pools. It is taken after a client's lock, and nothing is sent, allocated or freed while it is held.
 //
 // When memory may go back: the DSP can reach a process's arena, its heap and its client's registered buffers until it has
@@ -123,6 +123,7 @@ struct PfBuffer {
 struct PfClient {
     IOLock *lock;
     bool closed;
+    int32_t mapping;             // handle in a client map/unmap transaction, or zero
     PfProcess *process;
     PfBuffer buffers[PF_UC_BUFFERS];
 };
@@ -996,6 +997,20 @@ int freeBuffer(PfClient *client, int32_t handle) {
     return 0;
 }
 
+// One outstanding client request to the root, as before. Its process is already ready. Keep the
+// handle and process stable until the caller commits the DSP outcome under the lock. Other handles
+// can be pinned, and ordinary calls can take process references, even if this reply is slow.
+int bufferRequest(PfClient *client, int32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, int32_t *status) {
+    PfProcess *const p = client->process;
+    client->mapping = handle;
+    IOLockUnlock(client->lock);
+    const int rc = request(p, sc, args, n, status);
+    IOLockLock(client->lock);
+    client->mapping = 0;
+    IOLockWakeup(client->lock, &client->mapping, false);
+    return rc;
+}
+
 int mapRemote(PfClient *client, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
     PfProcess *p = nullptr;
     int rc = processFor(client, &p);
@@ -1009,7 +1024,7 @@ int mapRemote(PfClient *client, uint64_t bytes, int32_t *handle, uint64_t *dsp) 
         int32_t status = 0;
         const uint32_t sc = pf_mmap_build(req, pages, rsp, args, p->id, PF_MMAP_ADD_PAGES, dspAddress(buffer.memory->iova),
                                           buffer.memory->bytes());
-        rc = request(p, sc, args, 3, &status);
+        rc = bufferRequest(client, h, sc, args, 3, &status);
         buffer.remoteVa = rc || status ? 0 : pf_get64(rsp);
         buffer.remoteBytes = bytes;
         buffer.registered = uncertain(rc) || (!rc && !status);
@@ -1030,7 +1045,7 @@ int unmapRemote(PfClient *client, uint64_t dsp, uint64_t bytes) {
         PfWireArg args[1];
         int32_t status = 0;
         const uint32_t sc = pf_munmap_build(req, args, client->process->id, dsp, buffer.memory->bytes());
-        const int rc = request(client->process, sc, args, 1, &status);
+        const int rc = bufferRequest(client, (int32_t)i + 1, sc, args, 1, &status);
         if (pf_unmap_outcome(rc, status) == PF_UNMAP_KEPT) return rc ? rc : EIO;
         buffer.registered = false;
         return freeBuffer(client, (int32_t)i + 1);
@@ -1052,7 +1067,7 @@ int registerBuffer(PfClient *client, int32_t handle, uint32_t flags, uint64_t of
     PfWireArg args[4];
     const uint32_t sc = pf_memmap_build(req, pages, rsp, args, p->id, handle, (uint32_t)offset, flags, 0,
                                         dspAddress(buffer->memory->iova), length);
-    rc = request(p, sc, args, 4, status);
+    rc = bufferRequest(client, handle, sc, args, 4, status);
     buffer->registered = uncertain(rc) || (!rc && !*status);
     releaseReference(p);
     if (rc || *status) return rc ? rc : EIO;
@@ -1068,16 +1083,23 @@ int unregisterBuffer(PfClient *client, int32_t handle, uint64_t vaddr, int32_t *
     uint8_t req[24];
     PfWireArg args[1];
     const uint32_t sc = pf_memunmap_build(req, args, client->process->id, handle, vaddr, buffer->mapBytes);
-    const int rc = request(client->process, sc, args, 1, status);
+    const int rc = bufferRequest(client, handle, sc, args, 1, status);
     if (pf_unmap_outcome(rc, *status) == PF_UNMAP_KEPT) return rc ? rc : EIO;
     buffer->registered = false;
     buffer->mapVa = buffer->mapBytes = 0;
     return 0;
 }
 
+enum class ClientAccess {Change, Invoke, Pin};
 struct ClientLock {
     IOLock *const lock;
-    explicit ClientLock(PfClient *client) : lock(client->lock) {IOLockLock(lock);}
+    explicit ClientLock(PfClient *client, ClientAccess access = ClientAccess::Change, int32_t handle = 0)
+        : lock(client->lock) {
+        IOLockLock(lock);
+        while (client->mapping && (access == ClientAccess::Change ||
+               (access == ClientAccess::Pin && handle == client->mapping)))
+            IOLockSleep(lock, &client->mapping, THREAD_UNINT);
+    }
     ~ClientLock() {IOLockUnlock(lock);}
 };
 
@@ -1342,7 +1364,7 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
     if (n > kMaxArgs) return EINVAL;
     PfProcess *p = nullptr;
     {
-        ClientLock hold(client);
+        ClientLock hold(client, ClientAccess::Invoke);
         // A module's handle belongs to the process that opened it. Without that process it names nothing.
         const int rc = !client->closed && !client->process && handle > PF_MAX_STATIC_HANDLE ? ECONNRESET :
                        processFor(client, &p);
@@ -1380,7 +1402,7 @@ int pf_uc_free_buffer(PfClient *client, int32_t handle) {
     return freeBuffer(client, handle);
 }
 int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t *dsp, IOMemoryDescriptor **memory) {
-    ClientLock hold(client);
+    ClientLock hold(client, ClientAccess::Pin, handle);
     const PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer || length > buffer->memory->bytes()) return client->closed ? ENOTCONN : EINVAL;
     buffer->memory->retain();
@@ -1389,7 +1411,7 @@ int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t
     return 0;
 }
 IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle) {
-    ClientLock hold(client);
+    ClientLock hold(client, ClientAccess::Pin, handle);
     const PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer) return nullptr;
     buffer->memory->retain();
