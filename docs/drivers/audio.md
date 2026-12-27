@@ -494,8 +494,9 @@ A transfer means one register operation, including each separate repeat. Errors 
 Only target NACKs count in `no-acks`. The controller ends a successful read with its own NACK. The `reset N/T` subset
 covers an I2CR write reaching the final byte and the immediate same-device PWRCTRL read, whose replies Linux ignores.
 Report raw no-acks/transfers and (no-acks − N)/(transfers − T). Probe misses stay in the latter.
-Require ten cold boots with four working slots, levels 5/6 passing, audible first playback and zero unexpected NACKs.
-No measured Linux rate is available. A boot with no traffic cannot pass.
+Require ten cold boots with four working slots, levels 5/6 passing, audible first playback and zero raw target NACKs.
+Linux documents an unanswered reset request but gives no numeric rate. The adjusted rate helps diagnose a miss.
+A boot with no traffic cannot pass.
 
 #### 8.6 Level 6: the graphs with silence, the microphone graphs opened and closed
 
