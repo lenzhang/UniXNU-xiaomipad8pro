@@ -52,7 +52,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Whether all parameters show now; the preference only sets it at launch.
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL launchAtLogin;
-@property (nonatomic, strong, nullable) NSView *historyView;
+@property (nonatomic, strong, nullable) NSView *historyView;   // with the details
+@property (nonatomic, strong, nullable) NSView *actionsView;   // always
 @property (nonatomic, copy, nullable) NSString *bootStatus;
 
 - (instancetype)initWithModel:(ErhaiPanelModel *)model store:(ErhaiPrefStore *)store;

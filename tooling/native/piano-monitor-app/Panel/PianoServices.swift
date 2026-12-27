@@ -8,13 +8,17 @@ import SwiftUI
 final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private let monitor = MonitorModel()
   private let boot = PanelBoot(probe: InstalledBootTargetProbe(), request: BootFlagClient.request)
+  private let tabletUpdate = TabletUpdate()
   private var clocks = MenuLabel.fallback
   var barText: String { clocks.text }
   var barWidthSample: String { clocks.widthSample }
   var sampling: Bool { monitor.samplingInterval != nil }
 
-  var historyView: NSView {
-    let view = NSHostingView(rootView: PianoHistory(model: monitor))
+  var historyView: NSView { hosted(PianoHistory(model: monitor)) }
+  var actionsView: NSView { hosted(PianoActions(update: tabletUpdate)) }
+
+  private func hosted(_ content: some View) -> NSView {
+    let view = NSHostingView(rootView: content)
     view.sizingOptions = [.intrinsicContentSize]
     return view
   }
@@ -22,12 +26,22 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   func startSampling(_ tick: @escaping () -> Void) { monitor.onSample = tick }
   func setClosedInterval(_ seconds: Double) { monitor.setClosedInterval(seconds) }
   func setPanelOpen(_ open: Bool) {
-    if open { monitor.refreshChargeLimit() }
+    if open {
+      monitor.refreshChargeLimit()
+      Task { await tabletUpdate.refresh() }
+    }
     monitor.setPopoverOpen(open)
   }
   func loginEnabled(_ enabled: Bool) -> String? {
     do { try LoginItems.setMainEnabled(enabled); return nil }
     catch { return error.localizedDescription }
+  }
+  func setUpdateRequest(_ request: @escaping () -> Void) {
+    tabletUpdate.onRequest = request
+    tabletUpdate.onChange = { [weak self] in self?.monitor.onSample?() }   // the panel lays the card out again
+  }
+  func installUpdate(_ done: @escaping (String?) -> Void) {
+    Task { done(await tabletUpdate.install()) }
   }
   func bootState() -> PianoBootState { boot.snapshot() }
   func performBoot(_ identifier: String, persistent: Bool) -> String? {
@@ -124,6 +138,11 @@ private struct PianoHistory: View {
             Text(b.inputDetail)
             Text("电池 / Battery").font(.caption).bold()
             Text(b.batteryDetail)
+            if !b.details.isEmpty { Text(b.details) }
+            if let last = b.lastCharge {
+              Text("上次充电 / Last charge").font(.caption).bold()
+              Text(last)
+            }
           }
           .font(.system(size: 11, design: .monospaced))
           .fixedSize(horizontal: false, vertical: true)

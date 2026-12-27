@@ -161,3 +161,8 @@
 "cust.bar.clock" = "CPU 频率";
 "cust.bar.gpu" = "GPU 频率";
 "cust.bar.skin" = "机身温度";
+"panel.thermal.lowPower" = "温控%@ · 低电量模式";
+"update.confirmTitle" = "重启并更新？";
+"update.confirmBody" = "平板会重启进入维护系统，从家里的电脑取新版本，装好后再启动 macOS。请先保存工作。";
+"update.confirmButton" = "重启并更新";
+"update.errorTitle" = "没有更新";

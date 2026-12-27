@@ -4,7 +4,7 @@ import Foundation
 @main
 struct Actions {
   @MainActor
-  static func main() {
+  static func main() async {
     var d = ErhaiPanelDetails()
     var power = ErhaiPowerSample()
     var s = Sample()
@@ -111,5 +111,18 @@ struct Actions {
     fail = "restart-fastboot"
     precondition(boot.perform("fastboot", persistent: false) == "refused")
     print("PASS profile, rotation, installed/empty/offline, six OS requests, Fastboot, cancel, refusals")
+    // Restart and Update: offered from piano-update's answer, sent once the panel confirmed it, a refusal comes back.
+    let offered = UpdateState(check: "available: 6ff31f3f6-a7bc97 a subject", status: "last update: no Wi-Fi")
+    let update = TabletUpdate(read: { offered }, send: { BootFlagReply(ok: true) })
+    var changes = 0
+    update.onChange = { changes += 1 }
+    precondition(update.state == UpdateState())
+    await update.refresh()
+    precondition(update.state == offered && changes == 1 && !update.busy)
+    let accepted = await update.install()
+    precondition(accepted == nil && !update.busy)
+    let refused = await TabletUpdate(read: { offered }, send: { BootFlagReply(ok: false, error: "no home server") }).install()
+    precondition(refused == "no home server")
+    print("PASS update offered, accepted, refused")
   }
 }

@@ -33,6 +33,42 @@ static void details(void) {
 }
 
 
+// The hosted actions (flashlight, Restart and Update) show with the details collapsed; the history only with them.
+static void hosted(void) {
+    ErhaiPanelModel *model = [ErhaiPanelModel new];
+    model.deviceName = model.macOSLabel = @"Piano";
+    model.deviceSymbol = @"ipad.landscape";
+    model.clusterNames = @[];
+    model.controls = @[];
+    ErhaiStatusPopoverController *c = [[ErhaiStatusPopoverController alloc] initWithModel:model store:[Selection new]];
+    NSView *(^content)(CGFloat) = ^NSView *(CGFloat height) {
+        NSView *view = [NSView new];
+        [view.heightAnchor constraintEqualToConstant:height].active = YES;
+        return view;
+    };
+    c.actionsView = content(40);
+    c.historyView = content(70);
+    [c loadView];
+    CGFloat before = c.preferredContentSize.height;
+    assert(!c.actionsView.superview.hidden && c.historyView.superview.hidden);
+    assert(NSHeight(c.actionsView.superview.frame) == 40 + 2 * kInset);
+    void (^refresh)(void) = ^{
+        const double none[1] = {0};
+        [c updateWithCpu:(ErhaiCpuSample){0} cpuSparkline:none cpuCount:0 memory:(ErhaiMemSample){0}
+                 details:(ErhaiPanelDetails){0} network:(ErhaiNetSample){0} rxSparkline:none txSparkline:none
+                netCount:0 power:(ErhaiPowerSample){0} thermalState:NSProcessInfoThermalStateNominal];
+    };
+    refresh();
+    // An update is offered: the next refresh makes room for it, with every reading as before.
+    c.actionsView.constraints.firstObject.constant = 90;
+    refresh();
+    assert(NSHeight(c.actionsView.superview.frame) == 90 + 2 * kInset);
+    assert(c.preferredContentSize.height >= before + 50);
+    c.expanded = YES;
+    assert(!c.actionsView.superview.hidden && !c.historyView.superview.hidden);
+    puts("PASS hosted actions collapsed, grown, expanded");
+}
+
 @interface ErhaiStatusApp : NSObject
 - (void)onThermalChange:(NSNotification *)notification;
 - (void)popoverWillClose:(NSNotification *)notification;
@@ -67,6 +103,7 @@ static void post(Recorder *app, BOOL close) {
 int main(void) {
     @autoreleasepool {
         details();
+        hosted();
         Recorder *app = [Recorder new];
         [app setValue:@YES forKey:@"popoverOpen"];
         post(app, NO);

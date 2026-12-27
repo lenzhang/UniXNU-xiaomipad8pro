@@ -161,3 +161,8 @@
 "cust.bar.clock" = "CPU Clock";
 "cust.bar.gpu" = "GPU Clock";
 "cust.bar.skin" = "Skin Temperature";
+"panel.thermal.lowPower" = "Thermal %@ · Low Power";
+"update.confirmTitle" = "Restart and Update?";
+"update.confirmBody" = "The tablet restarts, fetches the new version and starts macOS again. Save your work first.";
+"update.confirmButton" = "Restart and Update";
+"update.errorTitle" = "Not Updated";

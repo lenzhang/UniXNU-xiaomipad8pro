@@ -85,7 +85,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         initWithModel:[ErhaiPanelModel modelWithProfile:_profile metrics:_metrics controls:_controls] store:_store];
     _popoverController.delegate = self;
     _popoverController.historyView = self.services.historyView;
+    _popoverController.actionsView = self.services.actionsView;
     __weak typeof(self) weakSelf = self;
+    [self.services setUpdateRequest:^{
+        [weakSelf requestUpdate];
+    }];
     for (ErhaiControl *control in _controls) {
         control.onChange = ^{
             [weakSelf controlChanged];
@@ -125,6 +129,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onThermalChange:)
                                                  name:NSProcessInfoThermalStateDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onThermalChange:)
+                                                 name:NSProcessInfoPowerStateDidChangeNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onScreenParametersChange:)
@@ -618,6 +626,22 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (response != NSAlertFirstButtonReturn && response != NSAlertThirdButtonReturn) return;
     NSString *err = [self.services performBoot:target.identifier persistent:response == NSAlertThirdButtonReturn];
     if (err) [self showAlert:L(@"switch.errorTitle") text:err];
+}
+
+- (void)requestUpdate {
+    if (self.popover.shown) [self.popover performClose:nil];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = L(@"update.confirmTitle");
+    alert.informativeText = L(@"update.confirmBody");
+    [alert addButtonWithTitle:L(@"update.confirmButton")];
+    [alert addButtonWithTitle:L(@"switch.cancelButton")];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    __weak typeof(self) weakSelf = self;
+    [self.services installUpdate:^(NSString *error) {
+        if (error) [weakSelf showAlert:L(@"update.errorTitle") text:error];
+    }];
 }
 
 - (void)popoverRequestCancelPendingBoot {

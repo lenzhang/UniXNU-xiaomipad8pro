@@ -911,6 +911,8 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     NSString *_pendingText;
     NSTextField *_bootInfo;
     ErhaiBentoCardView *_historyCard;
+    ErhaiBentoCardView *_actionsCard;
+    BOOL _lowPower;
     NSMutableDictionary<NSString *, ErhaiPillView *> *_bootButtons;
     ErhaiUpdateState _updateState;
     NSString *_latestVersion;
@@ -1168,6 +1170,10 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     }
     _controlButtons = buttons;
     [_dashboardGroup addSubview:_controlsCard];
+
+    _actionsCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    if (_actionsView) [_actionsCard addSubview:_actionsView];
+    [_dashboardGroup addSubview:_actionsCard];
 
     _switchCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
     _pendingBanner = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
@@ -1545,33 +1551,36 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     return y + kToggleHeight;
 }
 
+// A hosted SwiftUI view fills its card at the height its content asks for.
+static CGFloat layoutHosted(NSView *view) {
+    if (!view) return 0.0;
+    CGFloat width = kInnerWidth - 2 * kInset;
+    [view setFrameSize:NSMakeSize(width, NSHeight(view.frame))];
+    CGFloat h = ceil(view.fittingSize.height);
+    view.frame = NSMakeRect(kInset, kInset, width, h);
+    return h + 2 * kInset;
+}
+
 - (CGFloat)layoutDashboard {
     ErhaiPrefs prefs = _store.prefs;
-    CGFloat historyHeight = 0;
-    if (_expanded && _historyView) {
-        CGFloat width = kInnerWidth - 2 * kInset;
-        [_historyView setFrameSize:NSMakeSize(width, NSHeight(_historyView.frame))];
-        CGFloat h = ceil(_historyView.fittingSize.height);
-        _historyView.frame = NSMakeRect(kInset, kInset, width, h);
-        historyHeight = h + 2 * kInset;
-    }
     NSArray<NSView *> *cards = @[_computeRow, _netCard, _powerCard, _hwCard, _historyCard, _expandToggleBtn, _controlsCard,
-                                 _switchCard, _emptyHintCard];
+                                 _actionsCard, _switchCard, _emptyHintCard];
     CGFloat heights[] = {
         prefs.flags[ErhaiFlagPanelCompute] ? [self layoutComputeRow] : 0.0,
         prefs.flags[ErhaiFlagPanelNetwork] ? [self layoutNetCard] : 0.0,
         prefs.flags[ErhaiFlagPanelPower] ? [self layoutPowerCard] : 0.0,
         _expanded ? [self layoutHardwareCard] : 0.0,
-        historyHeight,
+        _expanded ? layoutHosted(_historyView) : 0.0,
         [self layoutExpandToggle],
         [self layoutControlsCard],
+        layoutHosted(_actionsView),
         prefs.flags[ErhaiFlagPanelBootSwitch] ? [self layoutBootSwitchCard] : 0.0,
         0.0,
     };
     // The hint stands for the modules the Customize page turns on and off.
     BOOL anyCard = NO;
     for (NSUInteger i = 0; i < cards.count; ++i) {
-        if (cards[i] != _expandToggleBtn && cards[i] != _controlsCard && heights[i] > 0) anyCard = YES;
+        if (cards[i] != _expandToggleBtn && cards[i] != _controlsCard && cards[i] != _actionsCard && heights[i] > 0) anyCard = YES;
     }
     if (!anyCard) heights[cards.count - 1] = [self layoutEmptyHint];
     CGFloat y = 0.0;
@@ -1611,6 +1620,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
 // Expanded, the battery's temperature is in its own row.
 - (NSString *)thermalSummary {
+    if (_lowPower) return [NSString stringWithFormat:L(@"panel.thermal.lowPower"), _thermalState ?: @""];
     return !_expanded && _batteryTemp ? [NSString stringWithFormat:L(@"panel.thermal.withTemp"), _thermalState, _batteryTemp]
                                       : [NSString stringWithFormat:L(@"panel.thermal.only"), _thermalState ?: @""];
 }
@@ -1799,6 +1809,10 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
         // A newly available reading, charge control or wrapped policy line changes the hosted view.
         reshape |= NSHeight(_historyView.frame) != ceil(_historyView.fittingSize.height);
     }
+    if (_actionsView && !_customizeMode) {
+        // An offered update or a flashlight message.
+        reshape |= NSHeight(_actionsView.frame) != ceil(_actionsView.fittingSize.height);
+    }
     if (reshape) [self relayout];
 }
 
@@ -1908,6 +1922,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     NSString *state = thermalText(thermalState);
     _thermalDot.dotColor = levelColor(thermalLevel(thermalState));
     _thermalState = state;
+    _lowPower = NSProcessInfo.processInfo.lowPowerModeEnabled;
     _batteryTemp = power.valid && power.temperatureValid ? ErhaiTemp(power.temperatureC) : nil;
     BOOL relayoutCard = ![_thermalLabel.stringValue isEqualToString:[self thermalSummary]];
 

@@ -30,6 +30,7 @@ nice -n 19 "$work/events"
 # The upstream AppKit window test is compile-only in headless runs.
 nice -n 19 xcrun clang -fmodules -fobjc-arc -fblocks -I. -fsyntax-only tests/popover_test.m
 nice -n 19 xcrun swiftc -j 2 -enable-bare-slash-regex -import-objc-header PianoPanel.h \
-  "$monitor/"{MonitorCore,LoginItems}.swift PanelBoot.swift PianoServices.swift tests/actions.swift \
+  "$monitor/"{MonitorCore,LoginItems}.swift PanelBoot.swift PianoServices.swift PianoActions.swift \
+  "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift tests/actions.swift \
   "$startup/"{BootFlagBridge,BootTargetProbe,StartupMenuConfig}.swift "${objects[@]}" "${frameworks[@]}" -o "$work/actions"
 nice -n 19 "$work/actions"
