@@ -206,8 +206,8 @@ LUN 0 has 4096-byte LBAs (124552192 blocks). The partition numbers are the GPT's
 
 Not written: `vendor_boot_a` (`50f70e36…`, Ubuntu's: its DTB is `out/inputs/piano-boot.dtb`) and `init_boot_a` (`bbebc3d1…`) stay;
 ABL pairs them with the new `boot_a` exactly as it did with Ubuntu's kernel. `boot_b`, `userdata`, `linux_data`, `super`,
-`metadata` and every firmware partition are untouched. Slot A's attribute bits are not touched (`dd`, not `fastboot flash`), unless
-`slot-success-crc` is needed (§5).
+`metadata` and every firmware partition are untouched. Slot A's attribute bits are not touched (`dd`, not `fastboot flash`), except by
+`slot-success-crc` (§5).
 
 The new GPT differs from the current one in exactly 100 bytes (`out/persistent/gpt-diff.txt`): entry 35's EndingLBA, entry 37,
 and the entries/header CRCs of both copies. `tooling/persist/build-gpt.py` refuses to write its output if any other byte differs.
@@ -373,13 +373,14 @@ What the steps check, besides the backups and read-backs:
 - `store`: the store window's SHA-256 before; forward `dd` inside `linux_rootfs`; the new place hashes the same; SHNGDATA.
 - `esp`: the image fetched and checked, written through `/dev/<partition 37>`, read back through the partition and through LUN 0.
 - `boot-a`: `vendor_boot_a`/`init_boot_a` unchanged; the signed image fetched and checked; written by `dd`; read back whole;
-  `ANDROID!`.
+  what does not read back is replaced at once by the image of before. A write that was cut off is remembered: the next run
+  keeps that backup set, even with `--new-backup`, and `boot-a` or `rollback boot-a` finishes from there.
 - `check`: root manifest, `boot_b`, `vendor_boot_a`, `init_boot_a` unchanged; GPT = the new tables; `sgdisk -v` clean; ESP = the
   image written; the store header in place.
-- `slot-success-crc` (only if `abl-check` shows `slot-successful:a: no`): bit 54 of `boot_a`'s GPT entry and the CRCs of both LUN 4
-  GPT copies, after backups of both copies; the read-back may differ from the backup only in that entry's attributes and the two
-  CRCs; `sgdisk -v` clean. Never `set_active`. The older `slot-success` (`sgdisk -A`) is retired and refuses: sgdisk rewrote LUN 4's
-  protective MBR, and its rollback missed the backup entry array (2026-11-20).
+- `slot-success-crc`: byte 6 of the attributes of `boot_a`'s GPT entry becomes `0x7F` and the CRCs over it follow, in both LUN 4
+  copies; nothing is written when it is so already. Both copies are saved first. The backup copy is written and read back before
+  the primary, and what does not read back is put back (`slot_mark.py`). Never `set_active`, never `sgdisk -A` (it rewrote LUN 4's
+  protective MBR, 2026-11-20).
 - `check` expects the ESP this run (or this backup set) wrote; with no ESP write in the set, the ESP region as the set's `backup` read
   it before any write, which `out/persistent/installed.json` must name too. A value an older session left in `session/state.json` is
   never used (2026-11-23: a stale `esp-k273-v9.img` failed `check` over the installed ESP after a slot-success-crc run that wrote no
@@ -397,6 +398,23 @@ bootloader`, and either treat the v4 container as tested by its Ubuntu twin or w
   or `state 3 … first LBA 68119455` (fresh), root from `linux_rootfs`, launchd running.
 - After `reboot`: the orange-state notice, 3 s of the UniXNU menu, then macOS; with the `macos-diag` ESP it resets into ABL
   fastboot after 240 s, where `tooling/native/native-loop.sh`'s dump image (patched FD) reads its log.
+
+### Install, update and go back on a unit with a profile
+
+`install-pad2.sh` runs the steps of `maint-session.py` in stages. The sizes are the user's: `layout_pad2.py --blocks N --layout
+android-linux-macos --android-gib 128 --linux-gib 64 --shared-gib 4 --json PROFILE.json` gives macOS every block the others leave,
+and `layout_plan.py --head sda-gpt-head.bin --tail sda-gpt-tail.bin` shows the table a tablet has.
+
+- `update`: the new `boot_a` image starts from RAM first. `trial-arm` sets the boot guard's byte (SDAM 0x7100, offset 0x4A) to
+  `0x58`; only a system that came up clears it, and `trial-check` reads that before `boot-a` may write. Only `boot_a` and the ESP are
+  read, hashed and written. An ESP with another ECID, serial number or Wi-Fi address is refused (`identity-kept`).
+- `reinstall-macos`: a blank Data store, `boot_a` and the ESP; Android, Ubuntu and Shared stay.
+- `restore-android [SET]`: the boot images and the partition table of this tablet's own full backup, then a blank `userdata` and
+  `metadata`. The set is checked whole, and against the disk's GUID and its 33 Android partitions, before the first write. Run it again
+  after an interruption; when everything is in place it writes nothing.
+- `boot-compose`, in the stages above when `selector.bin` is in `out/persistent`, makes the `boot_a` image from the `boot_a` the tablet
+  has, so an Android update is carried over and the boot version stays the tablet's.
+- `nvram-part` adds the 8 MiB `macos_nvram` behind the last partition of an older installation; no partition moves.
 
 ### 7. Roll back (least invasive first)
 

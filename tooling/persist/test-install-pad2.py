@@ -11,16 +11,14 @@ real-looking fastboot/adb first on PATH is never executed.
 Flow:
   detect -> backup -> build (gpt bins + store header + the write plan) -> gpt (maintenance session: the new tables written
   and read back) -> [refusal: store-fresh over a foreign store] -> android -> system (store-fresh with pool pages +
-  shared-format + boot-a selector + esp; slot-success-crc when ABL says slot a is not successful) -> verify -> [refusals: a
+  shared-format + boot-a selector + esp; slot-success-crc in the same session) -> verify -> [refusals: a
   wrong shared image and a pair-rule-breaking ESP record refuse the build; a corrupted live GPT refuses stage gpt] ->
   the rollback ladder (boot-a, esp, store-fresh, shared-format, gpt), each state asserted back.
 
   test-install-pad2.py
 """
-import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import random
@@ -33,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -51,10 +50,6 @@ spec.loader.exec_module(tps2)
 spec = importlib.util.spec_from_file_location('layout_pad2', HERE / 'layout_pad2.py')
 layout_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(layout_mod)
-spec = importlib.util.spec_from_file_location('slot_fixture', HERE / 'test-slot-success-crc.py')
-slot_fixture = importlib.util.module_from_spec(spec)
-with contextlib.redirect_stdout(io.StringIO()):   # that file runs its own self-test at import: keep it out of this run's output
-    spec.loader.exec_module(slot_fixture)
 
 B = common.LBA
 MiB = 1 << 20
@@ -87,6 +82,26 @@ def sha_region(path, start, length):
 # ---------------------------------------------------------------------------------------------------------------------------
 # The fake tablet's maintenance map (pad2 names, shared_data included), fake shell, fake adb, fake fastboot
 
+def lun4_gpt(total, number=13):
+    """LUN 4's two GPT copies as the tablet has them (the first 6 blocks; the last 5, with the entries from total-7 on): boot_a is entry
+    NUMBER, active, not marked successful."""
+    entries = bytearray(128 * 96)
+    for i in range(96):
+        struct.pack_into('<16s16sQQQ', entries, i * 128, b'T' * 16, bytes([i]) * 16, 10 + i, 11 + i, 0x003F000000000000 if i == number - 1 else 0)
+    offset = (number - 1) * 128
+    start = common.BOOT_A_START_512 // (B // 512)
+    struct.pack_into('<QQ', entries, offset + 32, start, start + common.BOOT_A_SIZE_512 // (B // 512) - 1)
+    entries[offset + 56:offset + 68] = 'boot_a'.encode('utf-16-le')
+    def hdr(cur, alt, elba):
+        h = bytearray(B); h[:8] = b'EFI PART'; struct.pack_into('<IIIIQQQQ16sQIII', h, 8, 0x10000, 92, 0, 0, cur, alt, 6, total - 8,
+                                                                b'G' * 16, elba, 96, 128, zlib.crc32(entries) & 0xffffffff)
+        struct.pack_into('<I', h, 16, zlib.crc32(bytes(h[:92])) & 0xffffffff); return bytes(h)
+    mbr = bytearray(B); mbr[446:462] = bytes([0, 0, 1, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]); mbr[510:512] = b'\x55\xaa'
+    primary = bytes(mbr) + hdr(1, total - 1, 2) + bytes(entries) + bytes(6 * B - 2 * B - len(entries))
+    backup = bytes(entries)[2 * B:] + bytes(4 * B - (len(entries) - 2 * B)) + hdr(total - 1, 1, total - 7)  # piano: entries at total-7
+    return primary, backup, total, number
+
+
 def pad2_map_v3(root):
     lun0 = root / 'lun0.img'
     with open(lun0, 'rb') as f:
@@ -102,7 +117,7 @@ def pad2_map_v3(root):
     lines = ['lun0=sda', 'lun0_block_size=4096', f'lun0_bytes={BLOCKS * B}', 'mounted=0']
     for name, (node, off, size) in tp.LUN4.items():
         lines.append(f'{name}={node} {off // 512} {size // 512}')
-    for name in ('userdata', 'esp', 'macos_data', 'linux_rootfs', 'shared_data'):
+    for name in ('userdata', 'esp', 'macos_data', 'linux_rootfs', 'shared_data', 'macos_nvram', 'metadata'):
         lines.append(f'{name}={geom.get(name, "none")}')
     return '\n'.join(lines)
 
@@ -128,6 +143,11 @@ def fake_shell_v3(command):
             target = Path(os.environ['FAKE_ROOT']) / 'pp' / argv[3]
             if target.is_file():
                 return f'sha256={hashlib.sha256(target.read_bytes()).hexdigest()}\n'
+        if len(argv) >= 3 and argv[0] == 'sh' and argv[1] == '/run/pp/tablet.sh' and argv[2] == 'guard-byte':
+            guard = Path(os.environ['FAKE_ROOT']) / 'guard'      # the fake fastboot clears it, as a system that came up does
+            if len(argv) > 3:
+                guard.write_text(argv[3])
+            return f'guard={guard.read_text()}\n'
         if 'host_ip=' in part and 'echo' in part:
             return 'host_ip=127.0.0.1\n'
         if 'wget -q -O' in part and 'http://' in part:   # maint_bootstrap's and esp-write's tablet.sh install
@@ -279,6 +299,8 @@ if args[:1] == ['getvar']:
     print(f'(bootloader) {var}: {v}')
     sys.exit(0)
 if args[:1] in (['boot'], ['reboot'], ['continue']):
+    if args[0] == 'boot' and args[1].endswith('-signed.img') and os.environ.get('FAKE_TRIAL') != 'hangs':
+        open(os.path.join(os.environ['FAKE_ROOT'], 'guard'), 'w').write('0')
     sys.exit(0)
 sys.exit(1)
 '''
@@ -364,7 +386,7 @@ def test_hermetic(tmp):
     check(not log.exists() or log.read_text() == '', 'the real-looking binaries on PATH were never executed')
 
 
-def make_pool_esp(image, record_path, table, *, ram_window=0x340000000):
+def make_pool_esp(image, record_path, table, *, ram_window=0x340000000, identity=b'pad2inst', version=b''):
     """A synthetic pool-only ESP at the pad2 geometry: FAT32 4 KiB (-H esp_first, -T esp_blocks), the pool line as the
     default entry's arguments, a KC carrying the pool markers, a minimal DBRDISK1 seed of the profile's pool size."""
     def node(properties, children=()):
@@ -373,13 +395,13 @@ def make_pool_esp(image, record_path, table, *, ram_window=0x340000000):
                                  for key, value in properties) + b''.join(children)
 
     chosen = node([(b'name', b'chosen\0'), (b'darwinboot-memory-size', struct.pack('<Q', ram_window)),
-                   (b'piano-boot-args-macos', b'piano-usb=2\0')])
-    adt = node([(b'name', b'device-tree\0')], [chosen])
-    pages = table['seed_gib'] * 262144
+                   (b'piano-boot-args-macos', b'piano-usb=2\0'), (b'unique-chip-id', identity)])
+    adt = node([(b'name', b'device-tree\0'), (b'serial-number', identity)], [chosen])
+    pages = layout_mod.seed_pages(table)
     seed = b'DBRDISK1' + struct.pack('<IIQQ', 1, 4096, pages * 4096, 0)   # the 32-byte empty-store seed (pad1's shape)
     identity = common.seed_info(seed)['identity_sha256']
     kc = kc_bytes(prelink_plist(fmt=plistlib.FMT_XML), text_data=b'native-ufs-pool-only\0native-ufs-shared-part\0'
-                  b'NativeRamBlock: pool-only refused:\0data-store-lba\0')
+                  b'NativeRamBlock: pool-only refused:\0data-store-lba\0' + version)
     line = POOL_LINE.format(lba=table['data_store_lba'])
     menu = ('[boot]\ntimeout = 5\ndefault = "macos-27.3"\n[kits]\nautoload = false\n'
             '[[entry]]\nid = "macos-27.3"\ntitle = "macOS 27.3 (Mac17,11)"\ntype = "xnu"\n'
@@ -402,10 +424,10 @@ def make_pool_esp(image, record_path, table, *, ram_window=0x340000000):
                         '-c', '1', '-H', str(table['esp_first']), '-v', 'PIANOESP', '-N', '50494e4f', '-i', str(image), '::'],
                        env=env, check=True)
         subprocess.run(['mcopy', '-i', str(image), '-s', '-Q', '-m', str(efi), '::/'], env=env, check=True)
+    macos = next(e for e in table['entries'] if e['name'] == 'macos_data')
     store = {'partition': 'macos_data', 'first_lba': table['data_store_lba'], 'blocks': table['window_blocks'],
              'last_lba': table['data_store_lba'] + table['window_blocks'] - 1, 'bound': True, 'reserve_blocks': 262144,
-             'partition_first_lba': table['entries'][2]['first'],
-             'partition_last_lba': table['entries'][2]['last'], 'resume_only': True}
+             'partition_first_lba': macos['first'], 'partition_last_lba': macos['last'], 'resume_only': True}
     record = {'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'image': image.name, 'bytes': image.stat().st_size,
               'sha256': common.sha(image), 'profile': 'pad2-triple-os-test', 'default': 'macos-27.3',
               'ram_window': ram_window, 'cmdlines': {'macos-27.3': line}, 'root_partition': None,
@@ -489,8 +511,9 @@ def build_fixtures(ws, stock):
     boot_a_backup = os.urandom(4096).ljust(common.BOOT_PARTITION_BYTES, b'\0')
     write_at(lun4, tp.LUN4['boot_a'][1], boot_a_backup)
     total = (1 << 30) // B
-    primary, backup, _, number = slot_fixture.synthetic(total=total, number=13)
+    primary, backup, _, number = lun4_gpt(total)
     write_at(lun4, 0, primary)
+    (root / 'guard').write_text('0')
     entries_blob4 = primary[2 * B:5 * B]
     write_at(lun4, (total - 7) * B, entries_blob4)
     write_at(lun4, (total - 5) * B, backup)
@@ -690,8 +713,7 @@ def main():
                                                          'partition-size:userdata: 2000000000'))
         stage('android')
 
-        print('== system (store-fresh + shared-format + boot-a + esp, then slot-success-crc)')
-        fb_state.write_text(fb_state.read_text().replace('slot-successful:a: yes', 'slot-successful:a: no'))
+        print('== system (store-fresh + shared-format + boot-a + esp + slot-success-crc)')
         stage('system')
         header = out / 'store-header.bin'
         check(header.is_file() and read_at(lun0, table['data_store_lba'] * B, B) == header.read_bytes(),
@@ -784,6 +806,43 @@ def main():
         check(sha_region(lun0, table['esp_first'] * B, table['esp_blocks'] * B) == fx['esp_record']['sha256'],
               'the installed ESP is back (rollback read back)')
 
+        print('== update: the new boot_a image from RAM first, then boot_a and the ESP; nothing else is written')
+        side = ws / 'side'           # a copy of the tablet and of the computer's folders: the rollback ladder below goes on without this
+        side.mkdir()
+        for folder in (root, out, nas):
+            subprocess.run(['cp', '-cR', str(folder), str(side / folder.name)], check=True)
+        here = {'FAKE_ROOT': str(side / root.name), 'PIANO_PERSIST_OUT': str(side / out.name), 'PIANO_BACKUP_DIR': str(side / nas.name)}
+        real, (lun0, lun4, out) = (lun0, lun4, out), (side / root.name / 'lun0.img', side / root.name / 'lun4.img', side / out.name)
+        make_pool_esp(out / 'esp-pad4.img', out / 'esp-pad4.json', table, version=b'the next one')
+        newer = out / 'boot-pad4-signed.img'
+        newer.write_bytes((b'ANDROID!' + b'PIANO-SW-SEL-V1\0' + os.urandom(MiB)).ljust(common.BOOT_PARTITION_BYTES, b'\0'))
+        common.write_json(out / 'boot-v5.json', {'signed': {newer.name: {'sha256': common.sha(newer)}}, 'fd': {'ram_window': 0x340000000}})
+        next_env = {**here, 'PIANO_INSTALL_ESP': 'esp-pad4.img', 'PIANO_INSTALL_BOOT': newer.name}
+        old_boot = read_at(lun4, tp.LUN4['boot_a'][1], common.BOOT_PARTITION_BYTES)
+        kept = [(e['first'] * B, 64 * B) for e in table['entries'] if e['name'] != 'esp'] + [(0, 6 * B)]
+        others = [sha_region(lun0, *place) for place in kept]
+        stage('update', expect=1, extra_env=dict(next_env, FAKE_TRIAL='hangs'))
+        check(read_at(lun4, tp.LUN4['boot_a'][1], common.BOOT_PARTITION_BYTES) == old_boot and
+              sha_region(lun0, table['esp_first'] * B, table['esp_blocks'] * B) == fx['esp_record']['sha256'],
+              'an image whose trial did not come up is not written, nor its ESP')
+        stage('update', extra_env=next_env)
+        check(sha_region(lun4, tp.LUN4['boot_a'][1], common.BOOT_PARTITION_BYTES) == common.sha(newer) and
+              sha_region(lun0, table['esp_first'] * B, table['esp_blocks'] * B) == common.sha(out / 'esp-pad4.img'),
+              'boot_a and the ESP are the new ones')
+        check(others == [sha_region(lun0, *place) for place in kept], 'the partition table and the other partitions are untouched')
+
+        print('== reinstall-macos: a blank store, boot_a and the ESP of before')
+        write_at(lun0, (table['data_store_lba'] + 1) * B, b'\xff' * B)
+        stage('reinstall-macos', extra_env=here)
+        check(read_at(lun0, table['data_store_lba'] * B, B) == header.read_bytes() and
+              read_at(lun0, (table['data_store_lba'] + 1) * B, bitmap_blocks * B) == bytes(packer_bm),
+              'the store holds the packed pages again and nothing of the Data in use')
+        check(read_at(lun4, tp.LUN4['boot_a'][1], common.BOOT_PARTITION_BYTES) == old_boot and
+              sha_region(lun0, table['esp_first'] * B, table['esp_blocks'] * B) == fx['esp_record']['sha256'],
+              'boot_a and the ESP are those of the installation')
+        lun0, lun4, out = real
+        shutil.rmtree(side)
+
         print('== refusal: a corrupted live GPT refuses stage gpt')
         saved_head = read_at(lun0, 2 * B, 64)
         corrupt = bytes([saved_head[0] ^ 0xff]) + saved_head[1:]
@@ -818,6 +877,10 @@ def main():
               sha_region(lun0, (BLOCKS - 5) * B, 5 * B) == hashlib.sha256(fx['tail0'][B:]).hexdigest() and
               read_at(lun0, (BLOCKS - 6) * B, B) == fx['stock_ud_last'], 'the stock tables are back (rollback gpt)')
         stage('rollback')
+
+        print('== restore-android')
+        stage('restore-android', expect=1)
+        check('no boot image of Android' in (ws / 'stage-restore-android.log').read_text(), 'a set without Android is refused')
     finally:
         ports.close()
         if failures:

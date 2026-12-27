@@ -18,14 +18,21 @@
 #   android  fastboot getvar partition-size:userdata ~= the profile's userdata (ABL may report ~8 GiB less), then Android's
 #            first boot reformats it - the owner does that part, attended (the stage only checks)
 #   system   maintenance session: map backup [linux-data-root] store-fresh shared-format boot-a esp check maint-exit
-#            (boot-a BEFORE esp: the pair rule), then slot-success-crc when ABL says slot-successful:a = no
+#            (boot-a BEFORE esp: the pair rule), then slot-success-crc (writes only when slot A is not marked successful)
 #   verify   read-only maintenance session: map check; then the first-boot expectations (attended)
+#   update   an installed tablet takes a new boot_a and ESP and nothing else: the boot_a image is started from RAM first (attended),
+#            then written; only these two files are read and hashed. The partitions, Data, Ubuntu and Android stay
+#   reinstall-macos   a fresh Data store, boot_a and ESP over an installed layout; Android, Ubuntu and Shared are kept
+#   restore-android [SET]   Android alone again, from this unit's stage 2 backup: its boot images and partition table, userdata and
+#            metadata erased. Goes on where a stopped run was; SET names another backup set than the first
 #   rollback-boot-a | rollback-esp | rollback-store | rollback-shared | rollback-gpt   the ladder, least invasive first
 #            (RAM images always win over the ESP; full-undo order boot_a, esp, store/shared, gpt); rollback lists it
 #
 # inputs of the later stages (in OUT = PIANO_PERSIST_OUT, default out/persistent/<serial>):
 #   <esp>.img + .json   the pool ESP built with build-esp.py and write-plan-pad2.py's computed --esp args (M8)
 #   boot.json           the signed selector (build-boot.py + sign), its fd_bound >= the ESP's ram_window (checked in the plan)
+#   selector.bin        firmware/selector: with it the boot_a image is made on the spot out of this tablet's own boot_a and the UEFI
+#                       of the record's unsigned image (maint-session.py boot-compose), and no signed image is needed
 #   store-header.bin    write-plan-pad2.py --emit-header
 #   store-runs.txt + store-pages.img   the packed pool pages, the pad1 kit-macos-128g way (optional: Data starts empty)
 #   store-head.img      the packer's own header + presence bitmap (packed-256g/store-head.img): the exact pool bitmap —
@@ -52,12 +59,12 @@ while [ $# -gt 0 ]; do
         -s) SERIAL=$2; shift 2 ;;
         --profile) PROFILE_ARG=$2; shift 2 ;;
         --attach) ATTACH=1; shift ;;
-        -h|--help) sed -n 2,40p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,48p "$0"; exit 0 ;;
         *) break ;;
     esac
 done
 STAGE=${1:-}
-[ -n "$STAGE" ] || { sed -n 2,40p "$0"; exit 2; }
+[ -n "$STAGE" ] || { sed -n 2,48p "$0"; exit 2; }
 [ -n "$SERIAL" ] || { echo 'install-pad2.sh: no serial: pass -s SERIAL or set PIANO_SERIAL (there is no default unit)' >&2; exit 2; }
 PROFILE=${PROFILE_ARG:-${PIANO_INSTALL_PROFILE:-$HOME/.config/piano/$SERIAL/profile.json}}   # no fallback file name: the unit's own profile
 OUT=${PIANO_PERSIST_OUT:-$REPO/out/persistent/$SERIAL}
@@ -86,6 +93,35 @@ if not signed:
     sys.exit(f"{sys.argv[1]}: no signed image recorded (build-boot.py + sign)")
 print(next(iter(signed)))' "$OUT/boot.json"
     SESSION_ARGS+=(--boot-image "$BOOT_IMAGE")
+}
+# With OUT/selector.bin the image is made from the boot_a the tablet has (boot-compose), which leaves its name in the session's state.
+COMPOSE=
+compose_args() {
+    [ -f "$OUT/selector.bin" ] || { need_boot_image; return 0; }
+    probe_output UEFI_IMAGE "UEFI image of the newest boot record" python3 -c '
+import json, sys
+from pathlib import Path
+records = [p for p in Path(sys.argv[1]).glob("boot*.json") if json.loads(p.read_text()).get("images")]
+if not records:
+    sys.exit("no boot*.json with an image (build-boot.py)")
+def series(path):
+    return int("".join(c for c in path.stem if c.isdigit()) or 4)
+print(next(iter(json.loads(max(records, key=series).read_text())["images"])))' "$OUT"
+    COMPOSE=boot-compose
+    SESSION_ARGS+=(--selector-bin selector.bin --uefi-image "$UEFI_IMAGE")
+    set_dir=$(first_backup_set)
+    [ -z "$set_dir" ] || SESSION_ARGS+=(--android-set "$set_dir")
+}
+state_of() { python3 -c '
+import json, sys
+value = json.load(open(sys.argv[1])).get(sys.argv[2])
+print(value if isinstance(value, str) else json.dumps(value) if value else "")' "$OUT/session/state.json" "$1"; }
+first_backup_set() {   # the oldest complete set: the tablet before its first installation
+    local base=${PIANO_BACKUP_DIR:?'PIANO_BACKUP_DIR is not set'} set
+    for set in "$base/$SERIAL"/backup-*; do
+        [ -f "$set/manifest.json" ] && { printf '%s\n' "$set"; return 0; }
+    done
+    return 0
 }
 SESSION_ARGS=(--serial "$SERIAL")
 SESSION_ARGS+=(--esp "$ESP")
@@ -248,7 +284,7 @@ system)
     esp_json="$OUT/${ESP%.img}.json"
     [ -f "$esp_json" ] || die "no $esp_json: build the pool ESP (write-plan-pad2.py --profile ... prints the exact build-esp args)"
     [ -f "$OUT/store-header.bin" ] || die 'no store-header.bin: stage build emits it (write-plan-pad2.py --emit-header)'
-    need_boot_image
+    compose_args
     confirm 'stage system writes store-fresh + shared-format + boot_a (selector) + the ESP, in that order (the pair rule)'
     [ -f "$OUT/store-header.bin" ] && SESSION_ARGS+=(--store-header "$OUT/store-header.bin")
     [ -f "$OUT/store-runs.txt" ] && SESSION_ARGS+=(--store-runs "$OUT/store-runs.txt" --store-pages "$OUT/store-pages.img")
@@ -266,14 +302,8 @@ system)
     [ -f "$OUT/root.ext4" ] && steps+=(linux-data-root)
     steps+=(store-fresh)
     [ -f "$OUT/shared-data.img" ] && steps+=(shared-format)
-    steps+=(boot-a esp check maint-exit)
+    steps+=($COMPOSE boot-a esp check slot-success-crc maint-exit)
     ms "${steps[@]}"
-    successful=$(fb_out getvar slot-successful:a | sed -n 's/^.*slot-successful:a:[[:space:]]*//p' | head -1)
-    if [ "$successful" = no ]; then
-        log 'slot-successful:a = no: a slot-success-crc session sets it (LUN 4 GPT: the attribute bit + CRCs only)'
-        ms slot-success-crc
-        ms maint-exit
-    fi
     log 'system: PASS (store fresh + bound, shared HFSX in place, selector + ESP written and read back). Next: fastboot reboot, then stage verify'
     ;;
 verify)
@@ -290,6 +320,54 @@ PY
 ) | piano-boot-guard: healthy after 180 s"
     log '  sw_vers 27.3 26C5035r, hw.model Mac17,11; /Volumes/Shared mounts; the attended touch corner test; charging on PD'
     log '  Check captured hw.memsize: python3 tooling/persist/installed_boot_identity.py --verify-memsize 24g --memsize BYTES (16g for the 16 GB unit)'
+    ;;
+update)
+    [ -f "$OUT/${ESP%.img}.json" ] || die "no $OUT/${ESP%.img}.json: build the new ESP first (build-esp.py)"
+    [ -f "$OUT/installed.json" ] || die 'no installed.json: this tablet has no installation of ours to update (stages build, gpt, system)'
+    compose_args
+    # the changed MiB when the installed image is at hand, the whole partition otherwise
+    write_esp=esp
+    [ -f "$OUT/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$OUT/installed.json")" ] && write_esp=esp-delta
+    confirm 'stage update writes boot_a and the ESP; the new boot_a is started from RAM first; the tablet is in fastboot'
+    if [ -n "$COMPOSE" ]; then
+        ms identity-kept map boot-compose trial-arm maint-exit --new-backup     # of the boot_a the tablet has now
+        BOOT_IMAGE=$(state_of boot_image)
+        SESSION_ARGS+=(--boot-image "$BOOT_IMAGE")
+    else
+        ms identity-kept map trial-arm maint-exit
+    fi
+    [ "$ATTACH" = 1 ] && PREFIX=(maint-boot)          # maint-exit left the maintenance image --attach was for
+    if [ -n "$(state_of boot_trial)" ]; then
+        log "maint-session.py boot-trial ($BOOT_IMAGE from RAM; boot_a is not written)"
+        python3 "$PERSIST/maint-session.py" "${SESSION_ARGS[@]}" boot-trial >> "$L" 2>&1 \
+            || { tail -30 "$L" | sed 's/^/  | /' >&2; die 'the new boot_a image did not start from RAM: boot_a still holds the old one'; }
+        confirm 'the tablet starts macOS with the new image: leave it at the desktop for two minutes, then restart it into fastboot'
+    fi
+    ms map backup trial-check nvram-part boot-a "$write_esp" check slot-success-crc maint-exit --new-backup
+    log 'update: PASS (boot_a and the ESP read back; partitions, Data, Ubuntu and Android untouched). Next: fastboot reboot'
+    ;;
+reinstall-macos)
+    [ -f "$OUT/store-header.bin" ] || die 'no store-header.bin: stage build emits it'
+    [ -f "$OUT/${ESP%.img}.json" ] || die "no $OUT/${ESP%.img}.json: build the pool ESP first"
+    compose_args
+    confirm 'stage reinstall-macos erases macOS and its Data; Android, Ubuntu and Shared stay as they are'
+    SESSION_ARGS+=(--store-header "$OUT/store-header.bin")
+    [ -f "$OUT/store-runs.txt" ] && SESSION_ARGS+=(--store-runs "$OUT/store-runs.txt" --store-pages "$OUT/store-pages.img")
+    [ -f "$OUT/store-head.img" ] && SESSION_ARGS+=(--store-head "$OUT/store-head.img")
+    ms identity-kept map backup nvram-part $COMPOSE --new-backup
+    [ -z "$COMPOSE" ] || SESSION_ARGS+=(--boot-image "$(state_of boot_image)")
+    ms_rb store-fresh                 # the store in use goes: store-fresh writes only over a blank window
+    PREFIX=(maint-attach)             # still in the maintenance image
+    ms map store-fresh boot-a esp check slot-success-crc maint-exit
+    log 'reinstall-macos: PASS (Android, Ubuntu and Shared untouched). Next: fastboot reboot, then stage verify'
+    ;;
+restore-android)
+    set_dir=${2:-$(first_backup_set)}
+    [ -n "$set_dir" ] && [ -d "$set_dir" ] || die "no backup set of $SERIAL in PIANO_BACKUP_DIR: without the backup of stage 2 there is no Android to go back to"
+    confirm "stage restore-android erases macOS, Ubuntu and all data and puts back the Android of $set_dir; keep the bootloader unlocked"
+    SESSION_ARGS+=(--android-set "$set_dir")
+    ms restore-android maint-exit
+    log 'restore-android: PASS (boot images and table read back, userdata and metadata blank). Next: fastboot reboot; Android sets itself up'
     ;;
 rollback-boot-a)
     confirm 'rollback boot-a: the verified backup back onto boot_a (the pair rule refuses it while the ESP needs the newer FD - rollback the ESP first then)'
@@ -337,10 +415,10 @@ rollback)
     log 'the ladder, least invasive first, stop when the symptom is gone:'
     log '  rollback-esp [BACKUP.img] FIRST when an ESP is installed whose RAM window the boot_a backup cannot take (the pair rule gates rollback-boot-a),'
     log '  then rollback-boot-a, rollback-store, rollback-shared, rollback-gpt; RAM images always win over the ESP (fastboot boot);'
-    log '  table-only stock restore and the full-stock fastboot sequence stay manual, never flash_all_lock'
+    log '  restore-android [SET]: Android alone again, from the backup of stage 2; the full-stock fastboot sequence stays manual, never flash_all_lock'
     ;;
 *)
-    die "unknown stage $STAGE (detect backup build gpt android system verify rollback* )"
+    die "unknown stage $STAGE (detect backup build gpt android system verify update reinstall-macos restore-android rollback* )"
     ;;
 esac
 log "DONE $STAGE"
