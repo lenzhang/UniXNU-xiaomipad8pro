@@ -422,6 +422,9 @@ struct PianoWifi80211 : PianoWifiEthernet {
     return true;
   }
 };
+// PianoWifi::start's AWDL registration (level 8, PianoAwdl) stands beside the en0 properties; it does not name or publish en0.
+struct Args { uint32_t level = 8; } gArgs;
+static void awdlRegister() {}
 struct Personality { const char *cls, *provider, *resource, *category; int score; };
 #include "primary.inc"
 #ifdef PRIMARY_BEFORE   // before: these drivers start at the radio's resource only, which nothing here publishes
