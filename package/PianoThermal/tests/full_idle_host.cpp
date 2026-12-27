@@ -11,6 +11,7 @@
 #pragma clang diagnostic pop
 
 namespace {
+#include "StorageVote.inc"
 unsigned expectations, failed;
 #define EXPECT(x) do { ++expectations; if (!(x)) { ++failed; std::fprintf(stderr, "%d: %s\n", __LINE__, #x); } } while (0)
 using namespace schedutil;
@@ -84,6 +85,23 @@ void saturation()
   EXPECT(ds.current == 0);
 }
 
+void storageRelease()
+{
+  auto &ds = scheduler.domains[0];
+  gStorageFloor.permit(true);
+  gStorageFloor.allow(0, 2);
+  switchAt(0, 900000, idle, idle);
+  nowUs += 1000;
+  storageBoost(true);
+  EXPECT(ds.current == 2);
+  const auto changes = gFcChanges;
+  nowUs += 1000;
+  storageBoost(false);
+  EXPECT(!gStorageFloor.level(0) && ds.current == 2 && gFcChanges == changes);
+  switchAt(0, nowUs + 1000, idle, idle);
+  EXPECT(ds.current == 0 && gFcChanges == changes + 1);
+}
+
 void accounting()
 {
   auto &ds = scheduler.domains[1];
@@ -100,14 +118,18 @@ void accounting()
   EXPECT(ds.current == 3 && ds.since == nowUs && ds.levelTime[start] == 700);
   EXPECT(channels[1].lastWriteUs == nowUs && ds.moves == moves + 1);
   ds.policy.floor = 0;
+  const auto q = gQuantumUpdates, c = gCswUpdates;
   quantum(7, 2000800, work);
+  EXPECT(gQuantumUpdates == q && gCswUpdates == c);
   EXPECT(ds.current == 3 && ds.moves == moves + 1);
   switchAt(7, 2003200, work, idle);
   EXPECT(ds.current == 0 && ds.levelTime[3] == 2500 && ds.moves == moves + 2);
+  EXPECT(gCswUpdates == c + 1);
   nowUs = 2003100;  // a timestamp older than the most recent completed write
   ds.policy.floor = 2;
   installed->csw(CONTEXT_SWITCH, 7, 2003300, 0, &idle, &work, nullptr, nullptr);
   EXPECT(ds.current == 0 && ds.moves == moves + 2);
+  EXPECT(gCswUpdates == c + 1);
   switchAt(7, 2003300, work, idle);
   EXPECT(ds.current == 2 && ds.moves == moves + 3);
 }
@@ -119,6 +141,7 @@ int main()
   handoff();
   migration();
   saturation();
+  storageRelease();
   accounting();
   unregisterPerfcontrol(scheduler);
   std::printf("full idle scheduler: %u expectations, %u failures\n", expectations, failed);
