@@ -52,8 +52,24 @@ if "idle" in sys.argv[2:]:
 
 if "supply" in sys.argv[2:]:
     clocked = "uint64_t frq" in function("piano_wake_poll")
-    poll = "piano_wake_poll(b, 1000, &now)" if clocked else "piano_wake_poll(b)"
+    latched = "bool supply" in function("piano_wake_poll")
+    poll = "piano_wake_poll(b, " + "true, " * latched + "1000, &now)" if clocked else "piano_wake_poll(b)"
     code = "static uint64_t tick;\n"
+    if latched:
+        # k27 0206 also latches these sources by their PMIC interrupts (tooling/k27/test-piano-suspend.py). The levels read here
+        # are what a suspend without them has: nothing arms.
+        code += """
+typedef int boolean_t;
+#define PIANO_PON_KPDPWR 0x80
+#define PIANO_PON_RESIN 0x40
+#define PIANO_USBIN_PLUG_BIT 0x10
+static uint8_t piano_spmi_quieted[1];
+static struct { int apid; } piano_wake_pon, piano_wake_usbin;
+static bool piano_spmi_bus_take(boolean_t *i) { *i = 1; return true; }
+static void piano_spmi_bus_give(boolean_t i) { assert(i); }
+static bool piano_spmi_wake_arm(void *w, uint8_t bits, uint8_t high, uint8_t low)
+{ (void)w; (void)bits; (void)high; (void)low; return false; }
+"""
     if clocked:
         code += "static uint64_t piano_counter(void) { return tick; }\n"
     if "\npiano_supply_read(" in pm:

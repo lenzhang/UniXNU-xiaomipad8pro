@@ -7,7 +7,7 @@
  *    reserved" to the kernel. Live, the system state (ss3) is decided on a reading taken at that decision: the idle loop reads
  *    the two words only when every other condition of ss3 already holds (the last CPU of all, its deadline, the latency holds),
  *    and a suspend reads them at its entry for its level. A slice not reserved at the decision keeps ss3 out (cl5 instead).
- * 2. A driver's cancel of the system sleep in progress (piano-sleep-cancel=1). The window opens when IOPMrootDomain starts to
+ * 2. A driver's cancel of the system sleep in progress. The window opens when IOPMrootDomain starts to
  *    take the drivers down (willNotifyPowerChildren, the sleep state) and is opened again, keeping what was asked, when
  *    IOCPUSleepKernel starts (before the platform sleep actions, the drivers' PreSleep); it shuts at the freeze, the last point
  *    where another thread can run. A cancel inside the window makes 0062's suspend return at once (before the park), or abort
@@ -72,7 +72,7 @@ piano_llcc_live_due(int seen, int *said)
 
 /* A request's answer (piano_s2idle_cancel; IOPMrootDomain's "piano-sleep-cancel" maps them to IOReturns). */
 #define PIANO_CANCEL_TAKEN      0   /* this suspend will not happen (asked now or by an earlier caller) */
-#define PIANO_CANCEL_OFF        1   /* piano-sleep-cancel is not 1: the sleep goes on */
+#define PIANO_CANCEL_OFF        1   /* piano-sleep is off */
 #define PIANO_CANCEL_NONE       2   /* no system sleep in progress */
 #define PIANO_CANCEL_LATE       3   /* the CPUs are frozen */
 
@@ -121,7 +121,7 @@ piano_cancel_open(struct piano_cancel *c, uint32_t attempt, bool fresh, bool lid
 	c->why[0] = '\0';
 }
 
-/* A driver's request. ENABLED: piano-sleep-cancel=1. */
+/* A driver's request. ENABLED: the system sleep is piano-sleep's. */
 static inline int
 piano_cancel_request(struct piano_cancel *c, bool enabled, const char *who, const char *why)
 {
@@ -142,7 +142,7 @@ piano_cancel_request(struct piano_cancel *c, bool enabled, const char *who, cons
 	return PIANO_CANCEL_TAKEN;
 }
 
-/* A reopen invalidates a lid-triggered attempt even with optional driver vetoes disabled. */
+/* A reopen invalidates a lid-triggered attempt. */
 static inline void
 piano_cancel_lid_opened(struct piano_cancel *c)
 {
@@ -191,6 +191,28 @@ static inline bool
 piano_cancel_test_due(uint32_t test, uint32_t attempt)
 {
 	return test != 0 && attempt == test;
+}
+
+/*
+ * The PMIC RTC alarm of a suspend, the timed wake that survives CX collapse (a CPU timer interrupt does not reach a
+ * collapsed SoC): the next Gunyah watchdog feed when feeding (FEED_S after now), or the final wake of piano-sleep-max
+ * (an RTC second, 0 none), whichever comes first; 0 when there is nothing to arm.
+ */
+static inline uint32_t
+piano_s2idle_rtc_target(uint32_t now_s, uint32_t final_s, bool feeding, uint32_t feed_s)
+{
+	uint32_t target = now_s + feed_s;
+	if (!feeding || (final_s != 0u && final_s < target)) {
+		target = final_s;
+	}
+	return target;
+}
+
+/* An alarm at now_s is a feed (the suspend goes on, the next alarm armed) unless it is the final wake. */
+static inline bool
+piano_s2idle_rtc_is_feed(uint32_t now_s, uint32_t final_s, bool feeding)
+{
+	return feeding && (final_s == 0u || now_s < final_s);
 }
 
 #endif /* PIANO_S2IDLE_POLICY_H */

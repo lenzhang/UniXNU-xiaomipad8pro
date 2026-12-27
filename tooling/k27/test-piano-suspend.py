@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""k27 0205-0207 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
+
+  1. every scenario passes on the whole series, where 0196 keeps the sleeping boot CPU in WFI: every source wakes, CX stays up;
+     and on the series without 0196, where the system state is asked for and CX goes off;
+  2. those in REGRESSIONS fail on the series up to 0204 (without 0196), with the message named there;
+  3. the tests of piano_rpmh.h, piano_pdc.h (this tree's own) and piano_ipcc.h (the donor's) pass (piano-suspend/test_*.c);
+  4. every change in MUTANTS (one rule of the kernel taken out, without 0196) makes its scenario fail.
+
+macOS on Apple silicon: the model answers the kernel's own arm64 loads, stores and SMCs.   test-piano-suspend.py [-v] [PART]
+PART: series (1 and 3), old (2) or mutants=I/N (the I-th of N shares of 4), to run them side by side; all of it without one."""
+import concurrent.futures
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOP = os.path.dirname(os.path.dirname(HERE))
+MODEL = os.path.join(HERE, 'piano-suspend')
+PM = 'osfmk/arm64/piano_pm.c'
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+JOBS = 4      # compile jobs; a PART run has one, so four of them side by side keep to it
+
+REGRESSIONS = {     # scenario: what the kernel before 0205 does wrong
+    'short-plug': 'woke by power-key',
+    'short-plug-at-entry': 'woke by power-key',
+    'short-press': 'woke by usb',
+    'unplug': 'woke by usb after 15',
+    'plug-dsp': 'the doorbell was cleared',
+    'lid-late': 'CX was off between them',
+    'scheduled': 'CX was off until then',
+    'residency': 'both sets, then the PDC lines, then the system state',
+    'foreign': 'no storm',
+    'soccp': 'SN0 is held for the SoCCP asleep',
+    'record': 'the reason',
+    'driver-votes': 'the kernel has a transport',
+    'cancel': 'the cancel is taken',
+}
+
+MUTANTS = [         # what is taken out, file, the text, its replacement, the scenario that must fail
+    ('the RTC count taken as it came', 'osfmk/arm64/piano_rtc.h', 'if (low >= v[0]) {', 'if (low >= 0) {', 'rtc-carry'),
+    ('the charger\'s arrival not latched', PM, 'supply ? 0 : bit, supply ? bit : 0', '0, supply ? bit : 0',
+     'short-plug-at-entry'),
+    ('a loss of the supply taken at once', PM, 'supply = !plug; ', 'supply = true; ', 'unplug'),
+    ('the RTC alarm not armed again after a feed', PM, 'if (!piano_rtc_alarm_next()) {\n\t\t\t\t\tpiano_spmi_wake_disarm(&piano_wake_rtc);        /*',
+     'if (false) {\n\t\t\t\t\tpiano_spmi_wake_disarm(&piano_wake_rtc);        /*', 'residency'),
+    ('the wake set not written', PM, 'piano_rpmh_write_ctrl_tcs(PIANO_RPMH_WAKE_TCS_BASE + b, &plan.wake[b]);', '(void)b;', 'residency'),
+    ('the sets left armed after the wake', PM, 'piano_rpmh_disarm_irqs_off();   /* k27 0205: before anything', '/* before anything', 'short-press'),
+    ('the cover left on the firmware\'s level bit', PM, 'piano_pdc_set_spi_level(intid, !gpio);', '', 'residency'),
+    ('the doorbell not cleared', PM, 'piano_sleep_last_ipcc += piano_ipcc_drain_signals(', 'if (0) (void)piano_ipcc_drain_signals(', 'foreign'),
+    ('another PMIC interrupt not masked', PM, 'if ((uint32_t)apid >= piano_spmi_count || (piano_wake_pon.armed && apid == piano_wake_pon.apid)',
+     'if (true || (piano_wake_pon.armed && apid == piano_wake_pon.apid)', 'foreign'),
+    ('its enable not given back', PM, 'if (piano_spmi_quieted[apid] != 0u) {', 'if (false) {', 'foreign'),
+    ('the arbiter\'s empty line never given up', PM, 'if (piano_spmi_empty >= PIANO_SPMI_EMPTY_MAX) {', 'if (false) {', 'empty-line'),
+    ('the arbiter\'s interrupt not ended', PM, '__builtin_arm_wsr64(ICC_EOIR1_EL1, PIANO_PDC_SPMI_INTID);', '', 'residency'),
+    ('the keyboard\'s edge judged by the pin alone', PM, 'reason = PIANO_WAKE_KEYBOARD;', 'continue;', 'keyboard'),
+    ('the keyboard kept under a closed cover', PM, 'if ((b->src & PIANO_SRC_KEYBOARD) != 0u) {\n\t\t\t\treason', 'if (true) {\n\t\t\t\treason',
+     'keyboard-closed'),
+    ('the system state without a flushed set', PM, 'level > 2 && !flushed ? 2 : level', 'level', 'busy-tcs'),
+    ('a driver\'s own votes not told', PM, 'PIANO_RPMH_STATE_ACTIVE, cmds[c].addr, cmds[c].data);\n\t}\n}', 'PIANO_RPMH_STATE_ACTIVE, 0, cmds[c].data);\n\t}\n}', 'driver-votes'),
+    ('an address in flight written again', 'osfmk/arm64/piano_rpmh.h', 'if (cmds[i].addr == addr && cmds[i].data != data) {', 'if (cmds[i].addr == ~addr && cmds[i].data != data) {', 'driver-votes'),
+    ('the owner word waited for with interrupts masked', PM, '\t\tml_set_interrupts_enabled(istate);\n\t\tif (n == 200000u) {', '\t\tif (n == 200000u) {', 'driver-votes'),
+    ('a cover that has settled polled on', PM, '(!b->closing || b->cover_closed)', '!b->closing', 'lid-late'),
+    ('a timed wake named before the key that came with it', PM, 'reason = piano_wake_poll(b, supply, frq, &now);   /* a source', 'reason = 0;   /* a source',
+     'concurrent-plug'),
+    ('the supply not looked at when the DSP rings', PM, 'bool usb_ok = supply && (b->src & PIANO_SRC_USB) &&', 'bool usb_ok = supply && false &&', 'plug-dsp'),
+]
+
+
+def run(*args, **kw):
+    return subprocess.run(args, env=GIT_ENV, capture_output=True, text=True, **kw)
+
+
+def fail(text):
+    sys.exit('FAIL ' + text)
+
+
+def series(tree, last, wfi=False):
+    """The kernel's own files as the series to LAST leaves them; the hunks of Apple's files are left out, and 0196 without WFI."""
+    subprocess.run(['git', 'init', '-q', tree], env=GIT_ENV, check=True)
+    held = {line.strip() for line in open(os.path.join(TOP, 'patches/k27/HELD')) if line.strip() and line[0] != '#'}
+    patches = []
+    for patch in sorted(glob.glob(os.path.join(TOP, 'patches/k27/0*.patch'))):
+        name = os.path.basename(patch)
+        if int(name[:4]) <= last and (wfi or name[:4] != '0196') and name not in held and re.search(r'^\+\+\+ b/osfmk/(arm64|kern)/piano_', open(patch).read(), re.M):
+            patches.append(patch)
+    r = run('git', '-C', tree, 'apply', '--include=osfmk/arm64/piano_*', '--include=osfmk/kern/piano_*', *patches)
+    if r.returncode:
+        fail('the series to %04d does not apply: %s' % (last, r.stderr.strip()[:400]))
+
+
+def build(tree, out, old=False, model=None):
+    """MODEL: the object of a build with the same headers, taken as it is."""
+    inc = os.path.join(out, 'inc')
+    names = set()
+    for f in [os.path.join(tree, PM)] + glob.glob(os.path.join(tree, 'osfmk/arm64/piano_*.h')):
+        names.update(re.findall(r'^#include <([^>]+)>', open(f).read(), re.M))
+    for n in names:                                         # XNU's headers: piano-suspend/kernel_stub.h stands for them
+        if re.match(r'(arm64|kern)/piano_|std|string\.h|errno\.h|inttypes\.h|sys/(cdefs|errno)\.h', n):
+            continue
+        os.makedirs(os.path.dirname(os.path.join(inc, n)), exist_ok=True)
+        open(os.path.join(inc, n), 'w').close()
+    exe, r = os.path.join(out, 'suspend'), None
+    model_o, pm_o = model or os.path.join(out, 'model.o'), os.path.join(out, 'piano_pm.o')
+    for source, obj in [(os.path.join(tree, PM), pm_o)] + ([] if model else [(os.path.join(MODEL, 'suspend_host.c'), model_o)]):
+        r = run('xcrun', 'clang', '-std=gnu17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-sign-compare',
+                '-fno-builtin-printf', *(['-DPIANO_NO_RPMH'] if old else []), '-include', os.path.join(MODEL, 'kernel_stub.h'),
+                '-I', inc, '-I', os.path.join(tree, 'osfmk'), '-c', source, '-o', obj)
+        if r.returncode:
+            return exe, r
+    return exe, run('xcrun', 'clang', pm_o, model_o, '-o', exe)
+
+
+def scenario(exe, name, *mode):
+    r = run(exe, name, *mode)
+    return r.returncode == 0, r.stdout + ('' if r.returncode in (0, 1) else 'FAIL %s: ended by %d\n' % (name, r.returncode))
+
+
+def failures(text):
+    return '\n'.join(line for line in text.splitlines() if line.startswith('FAIL '))
+
+
+def main():
+    verbose = '-v' in sys.argv
+    part = next((a for a in sys.argv[1:] if a != '-v'), '')
+    share = re.fullmatch(r'mutants=([1-9])/([1-9])', part)
+    if part not in ('', 'series', 'old') and not share:
+        sys.exit(__doc__)
+    if sys.platform != 'darwin' or os.uname().machine != 'arm64':
+        sys.exit('test-piano-suspend: needs macOS on Apple silicon')
+    with tempfile.TemporaryDirectory(prefix='piano-suspend.') as t, concurrent.futures.ThreadPoolExecutor(1 if part else JOBS) as pool:
+        trees = {k: n for k, n in (('old', 204), ('new', 207), ('whole', 207))
+                 if not part or (k == 'old') == (part == 'old') and (k != 'whole' or part == 'series')}
+        list(pool.map(lambda k: series(os.path.join(t, k), trees[k], k == 'whole'), trees))
+        exes = {}
+        for k in trees:
+            exes[k], r = build(os.path.join(t, k), os.path.join(t, k + '-out'), k == 'old')
+            if r.returncode:
+                fail('%s does not build:\n%s' % (k, r.stderr[:3000]))
+        done = []
+        if part in ('', 'series'):
+            for name in ('test_rpmh', 'test_pdc', 'test_ipcc_s2idle'):
+                exe = os.path.join(t, name)
+                r = run('cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-I', os.path.join(t, 'new/osfmk/arm64'), os.path.join(MODEL, name + '.c'), '-o', exe)
+                r = r if r.returncode else run(exe)
+                if r.returncode:
+                    fail('%s: %s' % (name, (r.stdout + r.stderr)[-2000:]))
+                print(r.stdout.strip().splitlines()[-1])
+            names = run(exes['new']).stdout.split()
+            for n, (ok, text) in zip(names, pool.map(lambda n: scenario(exes['whole'], n, 'wfi'), names)):
+                if verbose:
+                    print(text)
+                if not ok:
+                    fail('on the whole series: ' + failures(text))
+            done.append('%d scenarios pass on the whole series (every source wakes, CX up: 0196)' % len(names))
+            results = dict(zip(names, pool.map(lambda n: scenario(exes['new'], n), names)))
+            for n in names:
+                if verbose:
+                    print(results[n][1])
+                if not results[n][0]:
+                    fail('on the series without 0196: ' + failures(results[n][1]))
+                print(results[n][1].splitlines()[-1])
+            print('residency:', next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:])
+            done.append('%d pass without 0196 (CX off)' % len(names))
+
+        if part in ('', 'old'):
+            for n, (ok, text) in zip(REGRESSIONS, pool.map(lambda n: scenario(exes['old'], n), REGRESSIONS)):
+                if ok or REGRESSIONS[n] not in failures(text):
+                    fail('%s was to fail on the series to 0204 with "%s":\n%s' % (n, REGRESSIONS[n], failures(text) or 'it passed'))
+                print('before 0205, %s: %s' % (n, failures(text).splitlines()[0][5:]))
+            done.append('%d scenarios fail before 0205' % len(REGRESSIONS))
+
+        if not part or share:
+            mine = range(len(MUTANTS))[int(share[1]) - 1::int(share[2])] if share else range(len(MUTANTS))
+            source = {f: open(os.path.join(t, 'new', f)).read() for f in {m[1] for m in MUTANTS}}
+
+            def mutant(i):
+                what, path, text, other, name = MUTANTS[i]
+                if source[path].count(text) != 1:
+                    return 'mutant "%s": its text is in %s %d times' % (what, path, source[path].count(text)), None
+                tree = os.path.join(t, 'm%d' % i)
+                run('cp', '-R', os.path.join(t, 'new'), tree, check=True)
+                with open(os.path.join(tree, path), 'w') as f:
+                    f.write(source[path].replace(text, other))
+                exe, r = build(tree, tree + '-out', model=os.path.join(t, 'new-out', 'model.o'))
+                if r.returncode:
+                    return 'mutant "%s" does not build:\n%s' % (what, r.stderr[:2000]), None
+                ok, text = scenario(exe, name)
+                return ('mutant "%s" passed %s' % (what, name) if ok else None), failures(text)
+
+            for i, (error, text) in zip(mine, pool.map(mutant, mine)):
+                if error:
+                    fail(error)
+                print('without "%s": %s' % (MUTANTS[i][0], text.splitlines()[0][5:] if text else 'no result'))
+            done.append('%d mutants caught' % len(mine))
+    print('test-piano-suspend: ' + ', '.join(done))
+
+
+if __name__ == '__main__':
+    main()

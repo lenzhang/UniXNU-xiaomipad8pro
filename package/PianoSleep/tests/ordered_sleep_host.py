@@ -30,7 +30,7 @@ def apply(dest):
     files = {"osfmk/kern/piano_prime_idle.h"}
     files.update("osfmk/arm64/piano_" + f for f in (
         "pm.c", "pm.h", "pm_policy.h", "s2idle_policy.h", "guard_policy.h", "guard_dump.h",
-        "sleep_next_policy.h", "rpmh_sleep_policy.h", "sleep_sched_policy.h", "cpuidle_gate_policy.h",
+        "sleep_next_policy.h", "rpmh.h", "pdc.h", "ipcc.h", "pm_blockers.h", "sleep_sched_policy.h", "cpuidle_gate_policy.h",
         "cpuidle_wake_policy.h", "cpuidle_prime_policy.h", "halt_record.h", "halt_trace.h",
         "halt_cause_policy.h", "idle_phase.h"))
     if args.xnu:
@@ -58,7 +58,7 @@ def apply(dest):
                 *("--include=" + f for f in sorted(selected)), patch], cwd=dest, check=True, env=GIT_ENV)
         applied.append(n)
     print("ordered", len(files | {vm}), "paths", *applied, flush=True)
-    assert {61, 62, 88, 101, 105, 140, 141, 150, 162, 182, 183, 184, 185, 186} <= set(applied)
+    assert {61, 62, 88, 101, 105, 140, 141, 150, 162, 182, 183, 184, 185, 186, 205, 206, 207} <= set(applied)
     for file in files:
         assert (dest / file).is_file(), file
 

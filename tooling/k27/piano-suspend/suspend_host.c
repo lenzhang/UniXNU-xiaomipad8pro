@@ -1,0 +1,1819 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
+/*
+ * A model of the Xiaomi Pad 8 Pro around osfmk/arm64/piano_pm.c, for a host (macOS on Apple silicon). The kernel file is compiled as
+ * it is (test-piano-suspend.py) and linked here; piano_s2idle_enter() is what runs. Its register windows are pages nobody may touch:
+ * each load and store faults and is answered by the model of the block behind it (the PMIC arbiter and its peripherals, the PDC,
+ * TLMM pins, the IPCC, the APPS RSC, the GIC distributor). Its SMCs trap and are answered as PSCI. Time is the model's 19.2 MHz
+ * counter and moves only with accesses, delays and idle states, so every run is the same.
+ *
+ * What the model takes for granted (from Linux's drivers and the donor's device runs, not from this tablet): once the system state
+ * is entered with the sleep set taking CX away, the CPU's timer, the GIC and TLMM's latches are off, and only the PDC wakes the SoC.
+ * One CPU: the park and the freeze of the others are not modelled. All data here is synthetic.
+ */
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+#define FRQ             19200000ull
+#define US(n)           ((n) * FRQ / 1000000)
+#define MS(n)           ((n) * FRQ / 1000)
+#define SEC(n)          ((n) * FRQ)
+
+int piano_s2idle_enter(void (*quiesce)(void), void (*active)(void));
+const char *piano_s2idle_reason_name(int reason);
+int piano_s2idle_cancel(const char *who, const char *why);
+void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+void piano_sleep_system_up(void (*request)(void));
+bool piano_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
+int piano_sleep_sched_set(uint32_t kind, uint64_t value);
+uint32_t piano_sleep_sched_last_kind(void);
+size_t piano_rpmh_tcs_format(char *buf, size_t len);
+size_t piano_sleep_format(char *buf, size_t len);
+void piano_cpuidle_start(void);
+bool piano_emergency_on_battery(void);
+void host_startup_piano_cpuidle_init(void);
+void host_startup_piano_sleep_init(void);
+void host_startup_piano_llcc_init(void);   /* k27 0204: the slices at early boot, before the idle and sleep starts */
+#ifdef PIANO_NO_RPMH     /* a kernel before the RPMh transport (its votes are the drivers' own) */
+#define HAVE_RPMH false
+#define piano_rpmh_write(state, addr, data) (-1)
+#else
+#define HAVE_RPMH true
+struct piano_rpmh_cmd { uint32_t addr, data, wait; };
+extern uint32_t sm8750_rpmh_drv2_owner;
+kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
+#endif
+
+/* ---- the test's own output ---- */
+
+static int failures, checks;
+static const char *scenario;
+
+static void
+check(bool ok, const char *what)
+{
+	checks++;
+	if (!ok) {
+		failures++;
+		printf("FAIL %s: %s\n", scenario, what);
+	}
+}
+
+static void __attribute__((noreturn))
+broken(const char *what, uint64_t v)
+{
+	printf("FAIL %s: %s (%#llx)\n", scenario, what, v);
+	fflush(stdout);
+	_exit(1);
+}
+
+/* What happened, in order: one letter per kind of step, runs of the same one once. */
+static char trace_text[256];
+static unsigned trace_n;
+
+static void
+trace(char step)
+{
+	if (trace_n < sizeof(trace_text) - 1 && (trace_n == 0 || trace_text[trace_n - 1] != step)) {
+		trace_text[trace_n++] = step;
+	}
+}
+
+static bool
+in_order(const char *steps)
+{
+	const char *p = trace_text;
+	for (; *steps; steps++) {
+		p = strchr(p, *steps);
+		if (p == NULL) {
+			return false;
+		}
+		p++;
+	}
+	return true;
+}
+
+/* ---- time and what is going to happen ---- */
+
+static uint64_t now = SEC(100);
+struct event { uint64_t at; void (*fn)(uint64_t arg); uint64_t arg; };
+static struct event events[64];
+static unsigned nevents;
+static uint64_t suspend_began, wdt_pinged, wdt_longest;
+static bool wdt_held, suspended;
+static uint64_t collapsed_ticks, ss3_ticks;
+static bool collapsed;
+
+static void pmic_time(void);
+static void lines_changed(void);
+
+static void
+at(uint64_t when, void (*fn)(uint64_t), uint64_t arg)
+{
+	if (nevents == 64) {
+		broken("too many events", 0);
+	}
+	events[nevents++] = (struct event){ when, fn, arg };
+}
+
+static uint64_t rtc_next(void);
+
+static uint64_t
+next_event(void)
+{
+	uint64_t t = rtc_next();
+	for (unsigned i = 0; i < nevents; i++) {
+		if (events[i].fn != NULL && events[i].at < t) {
+			t = events[i].at;
+		}
+	}
+	return t;
+}
+
+static void
+go_to(uint64_t t)
+{
+	while (now < t) {
+		uint64_t n = next_event();
+		if (n > t) {
+			n = t;
+		}
+		if (n > now) {
+			if (collapsed) {
+				collapsed_ticks += n - now;
+			}
+			now = n;
+		}
+		if (suspended && wdt_held && now - wdt_pinged > SEC(32)) {
+			broken("the watchdog bit: no feed for 32 s of the suspend, seconds in", (now - suspend_began) / FRQ);
+		}
+		if (suspended && now - suspend_began > SEC(600)) {
+			broken("nothing woke it, seconds in", (now - suspend_began) / FRQ);
+		}
+		for (unsigned i = 0; i < nevents; i++) {
+			if (events[i].fn != NULL && events[i].at <= now) {
+				void (*fn)(uint64_t) = events[i].fn;
+				events[i].fn = NULL;
+				fn(events[i].arg);
+			}
+		}
+		pmic_time();
+	}
+}
+
+/* ---- the GIC, and the CPU's timer ---- */
+
+static uint32_t gicd_enable[32], gicd_edge_pending[32];
+static bool level_line[1024];
+static uint64_t cntv_cval;
+static uint32_t cntv_ctl;
+static uint32_t active_intid;           /* acknowledged and not ended; 0 none */
+static uint32_t swallowed_ends;
+
+static bool
+vtimer_due(void)
+{
+	return (cntv_ctl & 3) == 1 && now >= cntv_cval;
+}
+
+static bool
+line_pending(uint32_t id)
+{
+	return (gicd_enable[id / 32] >> (id % 32) & 1) && ((gicd_edge_pending[id / 32] >> (id % 32) & 1) || level_line[id]);
+}
+
+static uint32_t
+gic_pending(void)
+{
+	if (vtimer_due()) {
+		return 27;
+	}
+	for (uint32_t id = 32; id < 1020; id++) {
+		if (line_pending(id)) {
+			return id;
+		}
+	}
+	return 1023;
+}
+
+static void
+edge(uint32_t intid)
+{
+	gicd_edge_pending[intid / 32] |= 1u << (intid % 32);
+}
+
+/* ---- the PMICs behind the SPMI arbiter ---- */
+
+struct periph {
+	uint32_t ppid, apid, owner;     /* the arbiter's channel and the EE that owns it */
+	bool     irq_owner;             /* the APID map's bit 24 */
+	uint8_t  reg[256];
+	uint8_t  latched, enabled, line;
+	uint32_t pic_status;
+	bool     acc_enable;
+	uint32_t rdata[2], wdata[2], obs[2];
+	unsigned writes;
+};
+enum { P_PON, P_RTC, P_ALARM, P_SDAM, P_GPIO6, P_CHARGER, P_USBIN, P_TYPEC, P_USBIN_DSP, P_N };
+static struct periph per[P_N] = {
+	[P_PON] = { .ppid = 0x013, .apid = 9, .irq_owner = true },
+	[P_RTC] = { .ppid = 0x061, .apid = 40, .owner = 4 },
+	[P_ALARM] = { .ppid = 0x062, .apid = 41, .irq_owner = true },
+	[P_SDAM] = { .ppid = 0x071, .apid = 50 },
+	[P_GPIO6] = { .ppid = 0x18d, .apid = 77, .irq_owner = true },
+	[P_CHARGER] = { .ppid = 0x722, .apid = 698, .irq_owner = true },
+	[P_USBIN] = { .ppid = 0x729, .apid = 705, .irq_owner = true },
+	[P_TYPEC] = { .ppid = 0x72b, .apid = 707, .irq_owner = true },
+	[P_USBIN_DSP] = { .ppid = 0x729, .apid = 0, .owner = 3 },    /* a scenario gives it an APID */
+};
+#define APIDS           760
+static uint64_t rtc_phase;              /* the counter's ticks into the RTC's current second at time 0 */
+static uint32_t rtc_base = 0x00012000;
+static unsigned rtc_tear_in;            /* the read of the count that is torn, 1 the next one; 0 none */
+static unsigned rtc_torn_reads, alarms_fired;
+static uint32_t alarm_done_at;
+static bool dsp_rings;                  /* the DSP rings the APPS when its USBIN interrupt fires */
+static unsigned ipcc_pending;
+static bool spmi_bus_noise;             /* the arbiter's line asserts for transactions alone */
+static unsigned noise_seen;
+
+static uint32_t
+rtc_count(void)
+{
+	return rtc_base + (uint32_t)((now + rtc_phase) / FRQ);
+}
+
+static bool
+alarm_on(void)
+{
+	return (per[P_ALARM].reg[0x46] & 0x80) != 0;
+}
+
+static uint32_t
+alarm_at(void)
+{
+	const uint8_t *r = &per[P_ALARM].reg[0x40];
+	return (uint32_t)r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16 | (uint32_t)r[3] << 24;
+}
+
+static uint64_t
+rtc_next(void)
+{
+	if (!alarm_on() || (int32_t)(alarm_at() - rtc_count()) <= 0) {
+		return UINT64_MAX;
+	}
+	return (uint64_t)(alarm_at() - rtc_base) * FRQ - rtc_phase;
+}
+
+static void
+spmi_line(void)
+{
+	bool on = spmi_bus_noise;
+	for (unsigned i = 0; i < P_N; i++) {
+		on |= per[i].acc_enable && per[i].pic_status != 0;
+	}
+	level_line[778] = on;
+}
+
+/* The interrupt line of BIT of a peripheral goes to ON: an edge its type selects is latched and sent on once, if enabled. */
+static void
+periph_line(struct periph *p, uint8_t bit, bool on)
+{
+	const bool was = (p->line & bit) != 0;
+	p->line = on ? p->line | bit : p->line & ~bit;
+	p->reg[0x10] = p->line;
+	if (was == on || (p->enabled & bit) == 0 || (p->latched & bit) != 0 || ((on ? p->reg[0x12] : p->reg[0x13]) & bit) == 0) {
+		return;
+	}
+	p->latched |= bit;
+	if (p->owner == 0 && p->irq_owner) {
+		p->pic_status |= bit;
+	} else if (p->owner == 3 && dsp_rings) {
+		ipcc_pending++;
+		p->latched = 0;         /* the DSP serves it */
+	}
+	spmi_line();
+	lines_changed();
+}
+
+static void
+pmic_time(void)
+{
+	if (alarm_on() && rtc_count() == alarm_at() && alarm_done_at != alarm_at()) {
+		alarm_done_at = alarm_at();
+		alarms_fired++;
+		periph_line(&per[P_ALARM], 2, true);
+		periph_line(&per[P_ALARM], 2, false);
+	}
+}
+
+static struct periph *
+by_apid(uint32_t apid)
+{
+	for (unsigned i = 0; i < P_N; i++) {
+		if (per[i].apid == apid && (i != P_USBIN_DSP || apid != 0)) {
+			return &per[i];
+		}
+	}
+	return NULL;
+}
+
+static uint8_t
+periph_read(struct periph *p, uint8_t reg)
+{
+	if (p->ppid == 0x061 && reg >= 0x48 && reg < 0x4c) {
+		return (uint8_t)(rtc_count() >> (8 * (reg - 0x48)));
+	}
+	return reg == 0x15 || reg == 0x16 ? p->enabled : reg == 0x18 ? p->latched : p->reg[reg];
+}
+
+static void
+periph_write(struct periph *p, uint8_t reg, uint8_t v)
+{
+	p->writes++;
+	switch (reg) {
+	case 0x14: p->latched &= ~v; break;
+	case 0x15: p->enabled |= v; break;
+	case 0x16: p->enabled &= ~v; break;
+	case 0x10: broken("a write to INT_RT_STS", p->ppid);
+	default: p->reg[reg] = v; break;
+	}
+}
+
+static void
+spmi_read_cmd(uint32_t apid, uint32_t cmd, uint32_t out[2])
+{
+	struct periph *p = by_apid(apid);
+	const uint8_t reg = (uint8_t)(cmd >> 4);
+	const unsigned n = (cmd & 7) + 1;
+	uint8_t b[8] = { 0 };
+	for (unsigned i = 0; i < n; i++) {
+		b[i] = p != NULL ? periph_read(p, (uint8_t)(reg + i)) : 0;
+	}
+	if (p == &per[P_RTC] && reg == 0x48 && n == 4 && rtc_tear_in != 0 && --rtc_tear_in == 0) {
+		/* the low byte from before the carry, the others from after it */
+		const uint32_t c = rtc_count();
+		if ((c & 0xff) == 0xff) {
+			rtc_torn_reads++;
+			b[1] = (uint8_t)((c + 1) >> 8);
+			go_to((uint64_t)(c + 1 - rtc_base) * FRQ - rtc_phase);
+		}
+	}
+	memcpy(out, b, 8);
+	if (spmi_bus_noise) {
+		noise_seen++;
+	}
+}
+
+static uint32_t
+spmi_chnl(uint32_t apid, uint32_t off, bool store, uint32_t v)
+{
+	struct periph *p = by_apid(apid);
+	if (p == NULL || p->owner != 0) {
+		broken("a channel this EE does not own was touched, APID", apid);
+	}
+	if (store) {
+		switch (off) {
+		case 0x00:
+			if (v >> 27 != 0) {
+				broken("a command other than a write on an owned channel", v);
+			}
+			for (unsigned i = 0; i <= (v & 7); i++) {
+				periph_write(p, (uint8_t)((v >> 4) + i), (uint8_t)(p->wdata[i / 4] >> (8 * (i & 3))));
+			}
+			break;
+		case 0x10: p->wdata[0] = v; break;
+		case 0x14: p->wdata[1] = v; break;
+		case 0x100: p->acc_enable = v & 1; break;
+		case 0x108: p->pic_status &= ~v; break;
+		default: broken("a store at an arbiter channel's offset", off);
+		}
+		spmi_line();
+		return 0;
+	}
+	switch (off) {
+	case 0x08: return 1;
+	case 0x100: return p->acc_enable;
+	case 0x104: return p->pic_status;
+	default: broken("a load at an arbiter channel's offset", off);
+	}
+}
+
+/* ---- TLMM's pins and the PDC ---- */
+
+struct pin { uint32_t gpio, pdc, intid; uint32_t level, cfg, status, wakes; };
+static struct pin hall = { .gpio = 80, .pdc = 122, .intid = 665, .level = 1, .cfg = 0x3dd },
+    kbd = { .gpio = 95, .pdc = 128, .intid = 671, .level = 0, .cfg = 0x0d6 };
+static uint32_t pdc_cfg[192], spi_cfg[25];
+static unsigned pdc_wakes;
+
+static bool
+pdc_on(uint32_t pdc)
+{
+	return (pdc_cfg[pdc] & 8) != 0;
+}
+
+static void
+pin_set(struct pin *p, uint32_t level)
+{
+	if (p->level == level) {
+		return;
+	}
+	p->level = level;
+	const uint32_t det = p->cfg >> 2 & 3;
+	if (!collapsed && (p->cfg & 0x10) != 0 && ((det & 1 && level) || (det & 2 && !level))) {
+		p->status = 1;
+	}
+	const uint32_t type = pdc_cfg[p->pdc] & 7;
+	if (pdc_on(p->pdc) && (pdc_cfg[p->pdc] & 0x10) == 0 && (type == 7 || (type == 6 && level) || (type == 2 && !level))) {
+		edge(p->intid);
+	}
+	lines_changed();
+}
+
+/* The firmware's level bits for these two pins make their SPI follow the pin (Ubuntu's early wakes on this tablet). */
+static void
+lines_changed(void)
+{
+	struct pin *const pins[2] = { &hall, &kbd };
+	for (int i = 0; i < 2; i++) {
+		const uint32_t spi = pins[i]->intid - 32;
+		level_line[pins[i]->intid] = (spi_cfg[spi / 32] >> (spi % 32) & 1) != 0 && pins[i]->level != 0;
+	}
+	level_line[261] = ipcc_pending != 0;
+	spmi_line();
+}
+
+static uint32_t
+pdc_access(uint32_t off, bool store, uint32_t v)
+{
+	if (off == 0x1000) {
+		return 0x00030200;
+	}
+	if (off < 0x110 || off >= 0x110 + 4 * 192) {
+		broken("a PDC register", off);
+	}
+	const uint32_t n = (off - 0x110) / 4;
+	if (store) {
+		const uint32_t was = pdc_cfg[n];
+		pdc_cfg[n] = v;
+		trace((v & 8) ? 'P' : 'p');
+		if (((was ^ v) & 7) != 0 && (v & 8) != 0) {     /* the phantom of a type change (qcom_pdc_gic_set_type) */
+			if (n == hall.pdc) {
+				edge(hall.intid);
+			} else if (n == kbd.pdc) {
+				edge(kbd.intid);
+			}
+		}
+		return 0;
+	}
+	return pdc_cfg[n];
+}
+
+/* ---- the APPS RSC's DRV2, the LLCC, the AOP's counters ---- */
+
+static uint32_t rsc[0x4000 / 4];
+#define TCS(t, r)       ((0xd00 + 672 * (t) + (r)) / 4)
+#define CMD(t, c, r)    ((0xd00 + 672 * (t) + 24 * (c) + (r)) / 4)
+#define ARC_CX          0x30000u
+#define ARC_MX          0x30010u
+#define ARC_XO          0x30020u
+#define ARC_MMCX        0x30030u
+#define BCM_MC0         0x50000u
+#define BCM_SH0         0x50010u
+#define BCM_SN0         0x50020u
+#define VRM_LDO         0x40100u
+static uint32_t aop_cx_active;           /* what the AOP last took from us */
+static unsigned active_sent;
+static uint32_t *stats;
+static uint32_t soccp = 0x8;
+
+static void
+rsc_store(uint32_t off, uint32_t v)
+{
+	rsc[off / 4] = v;
+	for (uint32_t t = 0; t < 7; t++) {
+		if (off / 4 == TCS(t, 0x24) && (v & (1u << 24)) != 0) {
+			if (t > 2) {
+				broken("a SLEEP or WAKE TCS was triggered", t);
+			}
+			for (uint32_t c = 0; c < 16; c++) {
+				if (rsc[TCS(t, 0x2c)] >> c & 1) {
+					active_sent++;
+					if (rsc[CMD(t, c, 0x38)] == ARC_CX) {
+						aop_cx_active = rsc[CMD(t, c, 0x3c)];
+					}
+				}
+			}
+			rsc[(0xd00 + 4) / 4] |= 1u << t;
+		}
+		if (off / 4 == TCS(t, 0x2c) && t > 2) {
+			trace(t < 5 ? (v ? 'S' : 's') : (v ? 'W' : 'w'));
+		}
+	}
+	if (off == 0xd00 + 8) {
+		rsc[(0xd00 + 4) / 4] &= ~v;
+	}
+}
+
+/* The value the RSC would send at the CPU subsystem's power-down (SLEEP) or wake, UINT32_MAX when the set does not name ADDR. */
+static uint32_t
+set_value(bool wake, uint32_t addr)
+{
+	for (uint32_t t = wake ? 5 : 3; t < (wake ? 7u : 5u); t++) {
+		for (uint32_t c = 0; c < 16; c++) {
+			if ((rsc[TCS(t, 0x2c)] >> c & 1) && rsc[CMD(t, c, 0x38)] == addr) {
+				return rsc[CMD(t, c, 0x3c)];
+			}
+		}
+	}
+	return UINT32_MAX;
+}
+
+/* ---- the windows and the faults behind them ---- */
+
+struct window { uint64_t pa; size_t size; uintptr_t va; };
+static struct window windows[64];
+static unsigned nwindows;
+
+/* The LLCC as k27 0204's piano_llcc_slices.h reads and writes it: one bank, the broadcast-OR window (0x26800000, 0x68000 bytes),
+ * which the 0064 island reading (TRP_ATTR0/1 of ISLAND1 at 0x41300) is part of, and bank 0's words from 0x24864000 (the bank count). */
+static uint32_t llcc_or[0x68000 / 4];
+static uint32_t llcc_b0[0x4000 / 4];
+
+static void
+llcc_reset(void)
+{
+	memset(llcc_or, 0, sizeof llcc_or);
+	memset(llcc_b0, 0, sizeof llcc_b0);
+	llcc_or[0x64000 / 4] = 0x06000000u;        /* HW_INFO: LLCC v6 */
+	llcc_or[0x6400c / 4] = 1u << 28;           /* COMMON_STATUS0: one bank */
+	llcc_or[0x41300 / 4] = 0x7fffffffu;        /* ISLAND1 TRP_ATTR0/1 as the boot chain leaves them: reserved */
+	llcc_b0[0x0c / 4] = 1u << 28;
+	for (unsigned s = 0; s < 32; s++) {
+		llcc_or[s * 0x1000 / 4 + 1] = 1u << 1; /* each slice's status: INACTIVE */
+	}
+}
+
+static uint32_t
+llcc_access(uint64_t pa, bool store, uint32_t v)
+{
+	if (pa >= 0x24864000 && pa < 0x24868000) {
+		const uint32_t i = (uint32_t)(pa - 0x24864000) / 4;
+		if (store) {
+			llcc_b0[i] = v;
+		}
+		return llcc_b0[i];
+	}
+	const uint32_t off = (uint32_t)(pa - 0x26800000), i = off / 4;
+	if (store) {
+		const uint32_t before = llcc_or[i];
+		llcc_or[i] = v;
+		if (off < 32 * 0x1000 && off % 0x1000 == 0 && before == 3 && v == 2) {      /* the trigger's falling edge: active */
+			llcc_or[i + 1] = 1u << 0 | 1u << 4;                                      /* ACTIVE | COMPLETE */
+		}
+		if (off < 32 * 0x1000 && off % 0x1000 == 8 && v == 1) {
+			llcc_or[i - 1] &= ~(1u << 4);                                            /* clear the completion */
+		}
+	}
+	return llcc_or[i];
+}
+
+static uint32_t
+mmio(uint64_t pa, bool store, uint32_t v)
+{
+	go_to(now + 4);
+	if (pa >= 0x0C400000 && pa < 0x0C403000) {
+		const uint32_t off = (uint32_t)(pa - 0x0C400000);
+		if (off == 0) {
+			return 0x70000000;
+		}
+		if (off == 4) {
+			return APIDS;
+		}
+		const struct periph *p = off >= 0x2000 ? by_apid((off - 0x2000) / 4) : NULL;
+		return p != NULL ? p->ppid << 8 | (p->irq_owner ? 1u << 24 : 0) : 0;
+	}
+	if (pa >= 0x0C42D000 && pa < 0x0C42E000) {
+		const struct periph *p = by_apid((uint32_t)(pa - 0x0C42D000) / 4);
+		return p != NULL ? p->owner : 7;
+	}
+	if (pa >= 0x0C440000 && pa < 0x0C448000) {
+		static uint32_t rdata[1024][2];
+		const uint32_t apid = (uint32_t)(pa - 0x0C440000) / 0x20, off = pa & 0x1f;
+		if (store && off == 0) {
+			spmi_read_cmd(apid, v, rdata[apid]);
+			return 0;
+		}
+		return off == 8 ? 1 : off == 0x18 ? rdata[apid][0] : off == 0x1c ? rdata[apid][1] : 0;
+	}
+	if (pa >= 0x0C4C0000 && pa < 0x0C4C1000) {
+		uint32_t w = 0;
+		for (unsigned i = 0; i < P_N; i++) {
+			if (per[i].acc_enable && per[i].pic_status != 0 && per[i].apid / 32 == (pa & 0xfff) / 4) {
+				w |= 1u << (per[i].apid % 32);
+			}
+		}
+		return w;
+	}
+	if (pa >= 0x0C500000 && pa < 0x0C900000) {
+		return spmi_chnl((uint32_t)(pa - 0x0C500000) / 0x1000, pa & 0xfff, store, v);
+	}
+	if (pa >= 0x0B220000 && pa < 0x0B230000) {
+		return pdc_access((uint32_t)(pa - 0x0B220000), store, v);
+	}
+	if (pa >= 0x164400f0 && pa < 0x16440154) {
+		uint32_t *r = &spi_cfg[(pa - 0x164400f0) / 4];
+		if (store) {
+			*r = v;
+			lines_changed();
+		}
+		return *r;
+	}
+	if (pa >= 0x16000000 && pa < 0x16001000) {
+		const uint32_t off = pa & 0xfff, w = (off & 0x7f) / 4;
+		if (off == 0) {
+			return 0;
+		}
+		if (off >= 0x100 && off < 0x180) {
+			gicd_enable[w] |= store ? v : 0;
+		} else if (off >= 0x180 && off < 0x200) {
+			gicd_enable[w] &= store ? ~v : ~0u;
+		} else if (off >= 0x280 && off < 0x300) {
+			gicd_edge_pending[w] &= store ? ~v : ~0u;
+		} else {
+			broken("a GICD register", off);
+		}
+		return gicd_enable[w];
+	}
+	if ((pa & ~0xfffull) == 0x0F150000 || (pa & ~0xfffull) == 0x0F15f000) {
+		struct pin *p = (pa & ~0xfffull) == 0x0F150000 ? &hall : &kbd;
+		uint32_t *const r[4] = { NULL, &p->level, &p->cfg, &p->status };
+		const uint32_t i = (pa & 0xfff) / 4;
+		if (i == 0 || i > 3 || (store && i < 2)) {
+			broken("a TLMM register", pa);
+		}
+		if (store) {
+			*r[i] = i == 3 ? p->status & v : v;
+		}
+		return *r[i];
+	}
+	if (pa >= 0x00406000 && pa < 0x00407000) {
+		if (store) {
+			if ((pa & 0xfff) != 0x1c || ipcc_pending == 0) {
+				broken("an IPCC store", pa);
+			}
+			ipcc_pending--;
+			lines_changed();
+			return 0;
+		}
+		return ipcc_pending != 0 ? 0x30000 + ipcc_pending : 0xffffffffu;
+	}
+	if (pa >= 0x16520000 && pa < 0x16530000) {
+		const uint32_t off = (uint32_t)(pa - 0x16520000);
+		if (off >= sizeof(rsc)) {
+			broken("a DRV2 register", off);
+		}
+		if (store) {
+			rsc_store(off, v);
+		}
+		return rsc[off / 4];
+	}
+	if (pa >= 0x24864000 && pa < 0x24868000) {
+		return llcc_access(pa, store, v);
+	}
+	if (pa >= 0x26800000 && pa < 0x26868000) {
+		return llcc_access(pa, store, v);
+	}
+	if (pa == 0x01FDA000) {
+		return soccp;
+	}
+	if (pa == 0x00127004) {
+		return 0x80000000;      /* the display's AHB clock is off: nothing behind it may be read */
+	}
+	broken(store ? "a store nobody modelled" : "a load nobody modelled", pa);
+}
+
+static void
+on_fault(int sig, siginfo_t *info, void *context)
+{
+	ucontext_t *uc = context;
+	uint64_t *x = uc->uc_mcontext->__ss.__x;
+	const uint64_t pc = uc->uc_mcontext->__ss.__pc;
+	const uint32_t insn = *(const uint32_t *)pc;
+	if (sig == SIGILL) {
+		if (insn != 0xd4000003) {
+			broken("an illegal instruction", insn);
+		}
+		extern uint64_t host_smc(uint64_t, uint64_t);
+		x[0] = host_smc(x[0], x[1]);
+		uc->uc_mcontext->__ss.__pc = pc + 4;
+		return;
+	}
+	const uintptr_t va = (uintptr_t)info->si_addr;
+	const struct window *w = NULL;
+	for (unsigned i = 0; i < nwindows; i++) {
+		if (va >= windows[i].va && va < windows[i].va + windows[i].size) {
+			w = &windows[i];
+		}
+	}
+	if (w == NULL) {
+		broken("an access outside every window, pc", pc);
+	}
+	bool load;
+	if ((insn & 0xffc00000) == 0xb9400000 || (insn & 0xffe00c00) == 0xb8600800 || (insn & 0xffe00c00) == 0xb8400000) {
+		load = true;
+	} else if ((insn & 0xffc00000) == 0xb9000000 || (insn & 0xffe00c00) == 0xb8200800 || (insn & 0xffe00c00) == 0xb8000000) {
+		load = false;
+	} else if ((insn & 0xffa00400) == 0xb8000400) {         /* pre- or post-indexed, a load with bit 22 */
+		load = (insn & 0x00400000) != 0;
+		const unsigned rn = insn >> 5 & 31;
+		if (rn < 29) {
+			x[rn] += (uint64_t)((int64_t)((uint64_t)(insn >> 12 & 0x1ff) << 55) >> 55);
+		} else {
+			broken("a base register this decoder does not know", insn);
+		}
+	} else {
+		broken("a register access that is no 32-bit load or store", insn);
+	}
+	const unsigned rt = insn & 31;
+	if (rt == 29 || rt == 30) {
+		broken("a data register this decoder does not know", insn);
+	}
+	const uint32_t v = mmio(w->pa + (va - w->va), !load, load || rt == 31 ? 0 : (uint32_t)x[rt]);
+	if (load && rt != 31) {
+		x[rt] = v;
+	}
+	uc->uc_mcontext->__ss.__pc = pc + 4;
+}
+
+/* ---- the CPU: idle states, registers, PSCI ---- */
+
+static unsigned ss3_entries, denials, idles;
+static bool deny_ss3;
+
+/* Until an interrupt this state can be woken by; the SoC collapses in ss3 when the sleep set takes our CX vote away. */
+static void
+idle(bool system)
+{
+	if (active_intid != 0) {
+		broken("idle with an interrupt acknowledged and not ended: nothing can wake this CPU", active_intid);
+	}
+	if (suspended && ++idles > 2000) {
+		broken("a storm: idle returned 2000 times, seconds in", (now - suspend_began) / FRQ);
+	}
+	if (system) {
+		ss3_entries++;
+		collapsed = set_value(false, ARC_CX) == 0 && gic_pending() == 1023;
+		if (collapsed) {
+			aop_cx_active = 0;
+			trace('C');
+			stats[(0x48 + 32) / 4 + 1]++;
+		}
+	}
+	const uint64_t from = now;
+	while (true) {
+		if (collapsed ? (line_pending(778) && pdc_on(1)) || (line_pending(665) && pdc_on(122)) ||
+		    (line_pending(671) && pdc_on(128)) || line_pending(261) : gic_pending() != 1023) {
+			break;
+		}
+		uint64_t t = next_event();
+		if (!collapsed && (cntv_ctl & 3) == 1 && cntv_cval < t) {
+			t = cntv_cval;
+		}
+		if (suspended && wdt_held && wdt_pinged + SEC(32) + 1 < t) {
+			t = wdt_pinged + SEC(32) + 1;
+		}
+		if (t == UINT64_MAX) {
+			broken("asleep for good: nothing is armed that can wake this state, seconds in", (now - suspend_began) / FRQ);
+		}
+		go_to(t > now ? t : now + 1);
+	}
+	if (system) {
+		ss3_ticks += now - from;
+	}
+	if (collapsed) {
+		trace('c');
+		collapsed = false;
+		if (set_value(true, ARC_CX) == UINT32_MAX) {
+			broken("the wake set does not bring CX back", 0);
+		}
+		aop_cx_active = set_value(true, ARC_CX);
+		pdc_wakes++;
+	}
+	go_to(now + US(system ? 100 : 20));
+}
+
+uint64_t
+host_smc(uint64_t fn, uint64_t a1)
+{
+	switch (fn) {
+	case 0x84000000: return 0x10001;
+	case 0x8400000A: return a1 == 0xC4000001 ? 3 : a1 == 0xC400000E ? (uint64_t)-1 : 0;
+	case 0x8400000F: return 0;
+	case 0xC4000001:
+		if (a1 == 0x0200c354 && deny_ss3) {
+			denials++;
+			return (uint64_t)-3;
+		}
+		idle(a1 == 0x0200c354);
+		return 0;
+	default: broken("an SMC nobody modelled", fn);
+	}
+}
+
+void
+host_wfi(void)
+{
+	idle(false);
+}
+
+uint64_t
+host_rsr(const char *reg)
+{
+	if (strcmp(reg, "CNTVCT_EL0") == 0) {
+		go_to(now + 1);
+		return now;
+	}
+	if (strcmp(reg, "CNTFRQ_EL0") == 0) {
+		return FRQ;
+	}
+	if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
+		return cntv_ctl;
+	}
+	if (strcmp(reg, "ISR_EL1") == 0) {
+		return gic_pending() != 1023 ? 0x80 : 0;
+	}
+	if (strcmp(reg, "S3_0_C12_C12_2") == 0) {               /* ICC_HPPIR1_EL1 */
+		return gic_pending();
+	}
+	if (strcmp(reg, "S3_0_C12_C12_0") == 0) {               /* ICC_IAR1_EL1 */
+		const uint32_t id = gic_pending();
+		if (id != 1023) {
+			if (active_intid != 0) {
+				broken("a second interrupt acknowledged before the first was ended", id);
+			}
+			active_intid = id;
+			gicd_edge_pending[id / 32] &= ~(1u << (id % 32));
+		}
+		return id;
+	}
+	broken(reg, 0);
+}
+
+void
+host_wsr(const char *reg, uint64_t v)
+{
+	if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
+		cntv_ctl = (uint32_t)v;
+	} else if (strcmp(reg, "CNTV_TVAL_EL0") == 0) {
+		cntv_cval = now + (uint32_t)v;
+		if ((int32_t)v < 0) {
+			broken("a timer in the past: TVAL is a signed 32-bit value", v);
+		}
+	} else if (strcmp(reg, "S3_0_C12_C12_1") == 0) {        /* ICC_EOIR1_EL1 */
+		if (active_intid != v) {
+			broken("an end for an interrupt that is not active", v);
+		}
+		active_intid = 0;
+		if (level_line[v] && (v == 778 || v == 261) && !spmi_bus_noise) {
+			swallowed_ends++;       /* ended while its line was still up: it comes again */
+		}
+	} else {
+		broken(reg, v);
+	}
+}
+
+/* ---- XNU ---- */
+
+cpu_data_t host_cpu[MAX_CPUS] = { [0] = { .cpu_flags = 0x5000, .cpu_cluster_type = CLUSTER_TYPE_E } };
+static struct processor boot_processor = { PROCESSOR_IDLE };
+processor_t master_processor = &boot_processor;
+uint64_t rtclock_base_abstime;
+uint32_t ml_psci_conduit = 2;                   /* SMC */
+char LowResetVectorBase[4];
+struct { volatile uint32_t owner, depth; volatile uint64_t holder; volatile uint32_t c[8]; volatile uint64_t w; } piano_spmi_words;
+static ml_topology_cpu_t topo_cpu = { 0, 0, 0, CLUSTER_TYPE_E };
+static ml_topology_info_t topo = { 1, &topo_cpu };
+static struct host_call calls[8];
+static struct { thread_call_t call; uint64_t at; } timed[8];
+static unsigned ncalls;
+static bool interrupts = true;
+static struct { const char *name; uint32_t value; } args[16];
+static unsigned nargs;
+
+cpu_data_t *getCpuDatap(void) { return &host_cpu[0]; }
+cpu_data_t *cpu_datap(int cpu) { return cpu == 0 ? &host_cpu[0] : NULL; }
+int cpu_number(void) { return 0; }
+processor_t cpu_to_processor(int cpu) { return cpu == 0 ? &boot_processor : PROCESSOR_NULL; }
+processor_t current_processor(void) { return &boot_processor; }
+int cpu_signal(cpu_data_t *t, unsigned s, void *a, void *b) { (void)t; (void)s; (void)a; (void)b; return 0; }
+void cpu_idle_exit(boolean_t r) { (void)r; abort(); }
+const ml_topology_info_t *ml_get_topology_info(void) { return &topo; }
+int ml_get_boot_cpu_number(void) { return 0; }
+int ml_get_max_cpu_number(void) { return 0; }
+uint64_t ml_get_hwclock(void) { return now; }
+void ml_set_decrementer(uint32_t v) { (void)v; }
+uint64_t ml_static_vtop(vm_offset_t va) { return va; }
+uint64_t mach_absolute_time(void) { return now + rtclock_base_abstime; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *a) { *a = (uint64_t)((__uint128_t)ns * FRQ / NSEC_PER_SEC); }
+void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = (uint64_t)((__uint128_t)a * NSEC_PER_SEC / FRQ); }
+void clock_interval_to_deadline(uint32_t n, uint64_t scale, uint64_t *d) { uint64_t a; nanoseconds_to_absolutetime(n * scale, &a); *d = mach_absolute_time() + a; }
+void commpage_update_timebase(void) {}
+void timer_resync_deadlines(void) {}
+void ClearIdlePop(boolean_t b) { (void)b; }
+void disable_preemption(void) {}
+void enable_preemption(void) {}
+void abandon_preemption_disable_measurement(void) {}
+wait_result_t thread_block(void *c) { (void)c; return 0; }
+processor_t thread_bind(processor_t p) { (void)p; return PROCESSOR_NULL; }
+thread_t current_thread(void) { return THREAD_NULL; }
+int assert_wait(event_t e, int h) { (void)e; (void)h; return 0; }
+int clear_wait(thread_t t, int r) { (void)t; (void)r; return 0; }
+int thread_wakeup(event_t e) { (void)e; return 0; }
+kern_return_t kernel_thread_start_priority(void (*f)(void *, wait_result_t), void *a, int p, thread_t *t) { (void)f; (void)a; (void)p; (void)t; return KERN_FAILURE; }
+void thread_set_thread_name(thread_t t, const char *n) { (void)t; (void)n; }
+
+#define UTC0    1767400000ull
+void
+clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us)
+{
+	*s = UTC0 + mach_absolute_time() / FRQ;
+	*us = (unsigned)(mach_absolute_time() % FRQ * 1000000 / FRQ);
+}
+
+static uint32_t *holder;                 /* a lock word whose holder sleeps, and runs again only on a CPU that takes interrupts */
+
+void
+delay(int us)
+{
+	go_to(now + US((uint64_t)us));
+	if (holder != NULL && interrupts) {
+		*holder = 0;
+		holder = NULL;
+	}
+}
+
+boolean_t
+ml_set_interrupts_enabled(boolean_t on)
+{
+	const bool was = interrupts;
+	interrupts = on;
+	return was;
+}
+
+void
+panic(const char *fmt, ...)
+{
+	broken(fmt, 0);
+}
+
+bool
+PE_parse_boot_argn(const char *name, void *value, int size)
+{
+	for (unsigned i = 0; i < nargs; i++) {
+		if (strcmp(args[i].name, name) == 0 && size == 4) {
+			memcpy(value, &args[i].value, 4);
+			return true;
+		}
+	}
+	return false;
+}
+
+thread_call_t
+thread_call_allocate_with_options(thread_call_func_t fn, void *p, int pri, int options)
+{
+	(void)p; (void)pri; (void)options;
+	calls[ncalls].fn = fn;
+	return &calls[ncalls++];
+}
+
+int
+thread_call_enter_delayed(thread_call_t c, uint64_t deadline)
+{
+	timed[c - calls].call = c;
+	timed[c - calls].at = deadline;
+	return 0;
+}
+
+/* The awake system for a while: its thread calls run when they are due. */
+static void
+awake(uint64_t ticks)
+{
+	for (const uint64_t until = now + ticks; now < until;) {
+		go_to(now + MS(10));
+		for (unsigned i = 0; i < ncalls; i++) {
+			if (timed[i].call != NULL && mach_absolute_time() >= timed[i].at) {
+				thread_call_t c = timed[i].call;
+				timed[i].call = NULL;
+				c->fn(NULL, NULL);
+			}
+		}
+	}
+}
+
+static uintptr_t
+map(uint64_t pa, size_t size, int prot)
+{
+	void *va = mmap(NULL, size, prot, MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (va == MAP_FAILED) {
+		broken("mmap", size);
+	}
+	if (prot == PROT_NONE) {
+		if (nwindows == 64) {
+			broken("too many windows", pa);
+		}
+		windows[nwindows++] = (struct window){ pa, size, (uintptr_t)va };
+	}
+	return (uintptr_t)va;
+}
+
+vm_offset_t
+ml_io_map(uint64_t pa, vm_size_t size)
+{
+	if (pa == 0x0C3F0000) {         /* the AOP's message RAM is plain memory */
+		if (stats == NULL) {
+			stats = (uint32_t *)map(pa, size, PROT_READ | PROT_WRITE);
+			const uint32_t name[3] = { 0x64736f61, 0x64737863, 0x20726464 };
+			for (int i = 0; i < 3; i++) {
+				stats[(0x48 + 32 * i) / 4] = name[i];
+			}
+		}
+		return (vm_offset_t)stats;
+	}
+	return map(pa, size, PROT_NONE);
+}
+
+vm_offset_t
+ml_io_map_with_prot(uint64_t pa, vm_size_t size, vm_prot_t prot)
+{
+	(void)prot;
+	return map(pa, size, PROT_READ | PROT_WRITE);           /* SMEM, empty */
+}
+
+vm_offset_t
+ml_io_map_unmappable(uint64_t pa, vm_size_t size, uint32_t flags)
+{
+	(void)flags;
+	if (pa % 0x4000 != 0 || size % 0x4000 != 0) {
+		broken("an LLCC mapping", size);
+	}
+	return map(pa, size, PROT_NONE);
+}
+
+/* piano_llcc_slices.h's 32-bit accesses to those pages: every load and store faults into mmio. */
+uint32_t
+ml_io_read32(vm_offset_t va)
+{
+	return *(volatile uint32_t *)va;
+}
+
+void
+ml_io_write32(vm_offset_t va, uint32_t value)
+{
+	*(volatile uint32_t *)va = value;
+}
+
+/* A command DB with the few resources the scenarios name. */
+vm_offset_t
+io_map(uint64_t pa, vm_size_t size, unsigned flags, vm_prot_t prot, bool unmappable)
+{
+	(void)flags; (void)prot; (void)unmappable;
+	uint8_t *b = (uint8_t *)map(pa, size, PROT_READ | PROT_WRITE);
+	static const struct { const char *name; uint32_t addr; } arc[] = {
+		{ "cx.lvl", ARC_CX }, { "mx.lvl", ARC_MX }, { "xo.lvl", ARC_XO }, { "mmcx.lvl", ARC_MMCX },
+	}, bcm[] = { { "MC0", BCM_MC0 }, { "SH0", BCM_SH0 }, { "SN0", BCM_SN0 } };
+	memcpy(b + 4, (const uint8_t[4]){ 0xdb, 0x30, 0x03, 0x0c }, 4);
+	uint16_t *h = (uint16_t *)(void *)(b + 8);
+	const size_t base = 8 + 8 * 16 + 8;
+	h[0] = 3; h[1] = 0; h[2] = 0x400; h[3] = 4;
+	h[8] = 5; h[9] = 0x100; h[10] = 0x400; h[11] = 3;
+	for (int i = 0; i < 4; i++) {
+		strncpy((char *)b + base + 24 * i, arc[i].name, 8);
+		*(uint32_t *)(void *)(b + base + 24 * i + 16) = arc[i].addr;
+	}
+	for (int i = 0; i < 3; i++) {
+		uint8_t *e = b + base + 0x100 + 24 * i;
+		strncpy((char *)e, bcm[i].name, 8);
+		*(uint32_t *)(void *)(e + 16) = bcm[i].addr;
+		*(uint16_t *)(void *)(e + 20) = 8;
+		*(uint16_t *)(void *)(e + 22) = (uint16_t)(8 * i);
+		uint8_t *d = b + base + 0x400 + 8 * i;
+		*(uint32_t *)(void *)d = 1600000;
+		*(uint16_t *)(void *)(d + 4) = 4;
+		d[6] = (uint8_t)i;
+	}
+	return (vm_offset_t)b;
+}
+
+void ml_io_unmap(vm_offset_t va, vm_size_t size) { munmap((void *)va, size); }
+
+struct piano_idle_stamp;
+struct piano_idle_stamp *piano_hb_idle_state(cpu_data_t *c, int l, uint32_t p, bool d, bool s, bool a);
+struct piano_idle_stamp *
+piano_hb_idle_state(cpu_data_t *c, int l, uint32_t p, bool d, bool s, bool a)
+{
+	(void)c; (void)l; (void)p; (void)d; (void)s; (void)a;
+	return NULL;
+}
+void piano_hb_idle_exit(cpu_data_t *c);
+void piano_hb_idle_exit(cpu_data_t *c) { (void)c; }
+
+bool piano_watchdog_hold(uint32_t who);
+bool piano_watchdog_hold(uint32_t who) { (void)who; wdt_held = true; wdt_pinged = now; return true; }
+void piano_watchdog_release(uint32_t who);
+void piano_watchdog_release(uint32_t who) { (void)who; wdt_held = false; }
+bool piano_watchdog_enabled(void);
+bool piano_watchdog_enabled(void) { return wdt_held; }
+void piano_watchdog_ping(void);
+void
+piano_watchdog_ping(void)
+{
+	if (suspended && now - wdt_pinged > wdt_longest) {
+		wdt_longest = now - wdt_pinged;
+	}
+	wdt_pinged = now;
+}
+
+/* ArmCpu's lines: PianoInput has the arbiter's, enabled while awake and masked at its kOff. */
+static bool attached[1024] = { [778] = true };
+
+IOReturn armcpu_spi_attach_masked(uint32_t id, bool e, void (*h)(void *), void *c, uint32_t *r, uint64_t *m);
+IOReturn
+armcpu_spi_attach_masked(uint32_t id, bool e, void (*h)(void *), void *c, uint32_t *r, uint64_t *m)
+{
+	(void)h; (void)c; (void)r; (void)m;
+	if (e != (id != 778)) {
+		broken("the trigger of a line", id);
+	}
+	if (attached[id]) {
+		return kIOReturnExclusiveAccess;
+	}
+	attached[id] = true;
+	return 0;
+}
+
+IOReturn armcpu_spi_mask(uint32_t id, bool masked);
+IOReturn
+armcpu_spi_mask(uint32_t id, bool masked)
+{
+	if (!attached[id]) {
+		return -1;
+	}
+	gicd_enable[id / 32] = masked ? gicd_enable[id / 32] & ~(1u << (id % 32)) : gicd_enable[id / 32] | 1u << (id % 32);
+	return 0;
+}
+
+/* ---- the scenarios ---- */
+
+static int reason;
+static uint64_t slept;          /* ticks from the freeze to the wake */
+static struct periph before[P_N];
+static uint32_t hall_cfg0, kbd_cfg0;
+
+static void e_power(uint64_t down) { periph_line(&per[P_PON], 0x80, down != 0); }
+static void e_volume_down(uint64_t down) { periph_line(&per[P_PON], 0x40, down != 0); }
+static void e_volume_up(uint64_t down) { periph_line(&per[P_GPIO6], 0x01, down != 0); }
+static void e_hall(uint64_t open) { pin_set(&hall, open != 0); }
+static void e_kbd(uint64_t high) { pin_set(&kbd, high != 0); }
+static void e_ring(uint64_t n) { ipcc_pending += (unsigned)n; lines_changed(); }
+static void e_stray(uint64_t id) { edge((uint32_t)id); }
+
+static void
+e_plug(uint64_t in)
+{
+	per[P_TYPEC].reg[0x0b] = in ? 1 : 0;
+	per[P_TYPEC].reg[0x06] = in ? 0x04 : 0;
+	per[P_USBIN_DSP].reg[0x10] = in ? 0x10 : 0;
+	periph_line(&per[P_USBIN], 0x10, in != 0);
+	if (per[P_USBIN_DSP].apid != 0) {
+		periph_line(&per[P_USBIN_DSP], 0x10, in != 0);
+	}
+}
+
+static void
+arg(const char *name, uint32_t value)
+{
+	for (unsigned i = 0; i < nargs; i++) {
+		if (strcmp(args[i].name, name) == 0) {
+			args[i].value = value;
+			return;
+		}
+	}
+	args[nargs].name = name;
+	args[nargs++].value = value;
+}
+
+/* The hardware as the boot chain and the drivers leave it, the shipped arguments, and the kernel's own start. */
+static void
+boot(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_NODEFER };
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	rsc[0] = 0x00030000;                            /* RSC version 3.0 */
+	rsc[0x0c / 4] = 16u << 27 | 7u << 12;           /* 16 commands a TCS, 7 TCSes for DRV2 */
+	for (uint32_t t = 0; t < 7; t++) {
+		rsc[TCS(t, 0x28)] = 1;
+	}
+	per[P_PON].enabled = 0xc0;                      /* PianoInput: both keys, both edges */
+	per[P_PON].reg[0x11] = per[P_PON].reg[0x12] = per[P_PON].reg[0x13] = 0xc0;
+	per[P_PON].acc_enable = true;
+	per[P_GPIO6].enabled = 0x01;
+	per[P_GPIO6].reg[0x11] = per[P_GPIO6].reg[0x12] = per[P_GPIO6].reg[0x13] = 0x01;
+	per[P_GPIO6].acc_enable = true;
+	per[P_CHARGER].reg[4] = 2;
+	per[P_CHARGER].reg[5] = 0xba;
+	/* the firmware's level bits of gpio80 and gpio95 */
+	spi_cfg[(665 - 32) / 32] |= 1u << ((665 - 32) % 32);
+	spi_cfg[(671 - 32) / 32] |= 1u << ((671 - 32) % 32);
+	gicd_enable[261 / 32] |= 1u << (261 % 32);      /* PianoAdsp's doorbell */
+	gicd_enable[400 / 32] |= 1u << (400 % 32);      /* some driver's line */
+	lines_changed();
+	llcc_reset();
+	arg("piano-sleep", 1);
+	arg("piano-sleep-state", 3);
+	arg("piano-sleep-wake", 23);
+	arg("piano-sleep-rpmh", 1);                     /* the old kernel's; nothing reads it now */
+	arg("piano-llcc-island-live", 1);
+	arg("piano-sleep-sched", 1);
+	host_startup_piano_llcc_init();
+	host_startup_piano_cpuidle_init();
+	host_startup_piano_sleep_init();
+	piano_sleep_system_up(NULL);
+	piano_cpuidle_start();
+	awake(SEC(3));
+}
+
+/* Run as `suspend SCENARIO wfi`: the whole series, where k27 0196 keeps cpu0-5, the sleeping boot CPU with them, out of every PSCI
+ * state. The sets are armed and every source wakes, but CX stays up. Without the word: the same kernel without 0196. */
+static bool cx_stays;
+static void
+cx_off(bool ok, const char *what)
+{
+	if (cx_stays) {
+		check(collapsed_ticks == 0 && ss3_entries == 0 && denials == 0, "the boot CPU stayed in WFI (0196)");
+	} else {
+		check(ok, what);
+	}
+}
+
+/* k27 0188: PianoPower's sleep on an empty battery is on. */
+static bool battery_emergency;
+bool
+piano_emergency_on_battery(void)
+{
+	return battery_emergency;
+}
+
+/* A driver's vote while awake, through the kernel's transport where there is one. */
+static void
+vote(uint32_t addr, uint32_t data)
+{
+	if (HAVE_RPMH) {
+		check(piano_rpmh_write(0, addr, data) == 0, "an ACTIVE vote");
+	}
+	if (addr == ARC_CX) {
+		aop_cx_active = data;
+	}
+}
+
+static void
+began(void)
+{
+	suspend_began = now;
+	suspended = true;
+	wdt_longest = 0;
+	wdt_pinged = now;
+}
+
+static void
+ended(void)
+{
+	slept = now - suspend_began;
+	suspended = false;
+	check(active_intid == 0, "every interrupt the suspend took was ended");
+}
+
+static void
+sleep_now(void)
+{
+	piano_s2idle_cancel_window(true, false);
+	(void)armcpu_spi_mask(778, true);               /* PianoInput's kOff */
+	memcpy(before, per, sizeof(before));
+	hall_cfg0 = hall.cfg;
+	kbd_cfg0 = kbd.cfg;
+	reason = piano_s2idle_enter(began, ended);
+	/* the drivers get their hardware back as they left it */
+	check(hall.cfg == hall_cfg0 && kbd.cfg == kbd_cfg0, "the pins' interrupt configuration is the drivers' again");
+	for (unsigned i = 0; i < P_N; i++) {
+		if (per[i].owner == 0 && i != P_SDAM && i != P_ALARM) {
+			check(per[i].enabled == before[i].enabled && memcmp(&per[i].reg[0x11], &before[i].reg[0x11], 3) == 0,
+			    "a PMIC peripheral's interrupt enables and types are the drivers' again");
+		}
+	}
+	check(!alarm_on(), "no RTC alarm is left armed");
+	check((gicd_enable[665 / 32] >> (665 % 32) & 1) == 0 && (gicd_enable[778 / 32] >> (778 % 32) & 1) == 0,
+	    "the suspend's lines are masked after it");
+	check((gicd_enable[261 / 32] >> (261 % 32) & 1) != 0 && (gicd_enable[400 / 32] >> (400 % 32) & 1) != 0,
+	    "the drivers' lines are enabled after it");
+	check(piano_spmi_words.owner == 0, "the SPMI lock is free");
+	for (uint32_t t = 3; t < 7; t++) {
+		check(rsc[TCS(t, 0x2c)] == 0, "no sleep or wake set is armed while awake");
+	}
+}
+
+static void
+woke(const char *name, uint64_t from, uint64_t to)
+{
+	if (strcmp(piano_s2idle_reason_name(reason), name) != 0 || slept < from || slept > to) {
+		failures++;
+		printf("FAIL %s: woke by %s after %llu ms, wanted %s between %llu and %llu ms\n", scenario,
+		    piano_s2idle_reason_name(reason), slept * 1000 / FRQ, name, from * 1000 / FRQ, to * 1000 / FRQ);
+	}
+	checks++;
+}
+
+/* Awake with CX and a rail voted, the display's MMCX with them. */
+static void
+votes(void)
+{
+	vote(ARC_CX, 6);
+	vote(ARC_MX, 5);
+	vote(ARC_MMCX, 4);
+	vote(VRM_LDO, 1800);
+}
+
+/* CX goes away for most of a long sleep, in order, and everything is back after it. */
+static void
+s_residency(void)
+{
+	boot();
+	votes();
+	at(now + SEC(120), e_power, 1);
+	at(now + SEC(120) + MS(200), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(119), SEC(121));
+	cx_off(collapsed_ticks > slept / 100 * 95, "CX was off for 95 % of the sleep");
+	cx_off(in_order("SWPCcp") && strchr(trace_text, 'C') > strchr(trace_text, 'P'),
+	    "both sets, then the PDC lines, then the system state");
+	cx_off(in_order("Cswp") || in_order("Cswps"), "after the wake both sets off, then the PDC lines");
+	check(wdt_longest <= SEC(12), "the watchdog was fed every 10 s");
+	check(alarms_fired >= 10, "by the RTC's alarm");
+	check(aop_cx_active == 6, "CX is voted again");
+	printf("residency: %llu ms of %llu ms with CX off, %u RTC alarms, longest without a feed %llu ms, %u returns\n",
+	    collapsed_ticks * 1000 / FRQ, slept * 1000 / FRQ, alarms_fired, wdt_longest * 1000 / FRQ, ss3_entries);
+}
+
+/* The charger comes and goes within 30 ms, between two looks. */
+static void
+s_short_plug(void)
+{
+	boot();
+	votes();
+	at(now + SEC(20) + MS(37), e_plug, 1);
+	at(now + SEC(20) + MS(67), e_plug, 0);
+	at(now + SEC(40), e_power, 1);
+	at(now + SEC(40) + MS(100), e_power, 0);
+	sleep_now();
+	woke("usb", SEC(19), SEC(20) + MS(100));
+}
+
+/* The same while the suspend is being entered: after its first readings, before the freeze. */
+static void
+quick_plug_at_freeze(void)
+{
+	e_plug(1);
+	go_to(now + MS(5));
+	e_plug(0);
+	began();
+}
+
+static void
+s_short_plug_at_entry(void)
+{
+	boot();
+	votes();
+	at(now + SEC(40), e_power, 1);
+	at(now + SEC(40) + MS(100), e_power, 0);
+	piano_s2idle_cancel_window(true, false);
+	(void)armcpu_spi_mask(778, true);
+	reason = piano_s2idle_enter(quick_plug_at_freeze, ended);
+	woke("usb", 0, MS(200));
+}
+
+/* The DSP owns the plug interrupt: its doorbell brings the look that sees the charger. */
+static void
+s_plug_dsp(void)
+{
+	per[P_USBIN_DSP].apid = 750;
+	per[P_USBIN_DSP].irq_owner = true;
+	per[P_USBIN_DSP].enabled = 0x10;
+	per[P_USBIN_DSP].reg[0x12] = per[P_USBIN_DSP].reg[0x13] = 0x10;
+	dsp_rings = true;
+	boot();
+	votes();
+	at(now + SEC(13) + MS(500), e_plug, 1);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("usb", SEC(12), SEC(14));
+	check(per[P_USBIN].writes == 0, "nothing was written to the charger's interrupts");
+	check(ipcc_pending == 0, "the doorbell was cleared");
+}
+
+/* A supply that renegotiates drops VBUS for a moment: no wake. Taken away for good: a wake. */
+static void
+s_unplug(void)
+{
+	boot();
+	votes();
+	e_plug(1);
+	at(now + SEC(15), e_plug, 0);
+	at(now + SEC(15) + MS(40), e_plug, 1);
+	at(now + SEC(35), e_plug, 0);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("usb", SEC(34), SEC(35) + MS(300));
+}
+
+/* The lid closed the tablet and is open again before the CPUs are frozen. */
+static void
+reopen_at_freeze(void)
+{
+	e_hall(1);
+	began();
+}
+
+static void
+s_lid_reopens(void)
+{
+	boot();
+	votes();
+	e_hall(0);
+	awake(SEC(2));
+	at(now + SEC(40), e_power, 1);
+	at(now + SEC(40) + MS(100), e_power, 0);
+	piano_s2idle_cancel_window(true, true);
+	(void)armcpu_spi_mask(778, true);
+	reason = piano_s2idle_enter(reopen_at_freeze, ended);
+	woke("lid", 0, MS(400));
+}
+
+/* Open at the entry, closed during the sleep, opened much later: that wakes, from a collapsed SoC. */
+static void
+s_lid_late(void)
+{
+	boot();
+	votes();
+	at(now + SEC(12), e_hall, 0);
+	at(now + SEC(12) + MS(3), e_hall, 1);           /* the contact bounces */
+	at(now + SEC(12) + MS(6), e_hall, 0);
+	at(now + SEC(50), e_hall, 1);
+	at(now + SEC(90), e_power, 1);
+	at(now + SEC(90) + MS(100), e_power, 0);
+	sleep_now();
+	woke("lid", SEC(49), SEC(50) + MS(300));
+	cx_off(collapsed_ticks > slept / 100 * 80, "CX was off between them");
+}
+
+/* The RTC's count carries out of its low byte while the entry reads it: taken as it came, the first feed would be 265 s away. */
+static void
+carry_at_freeze(void)
+{
+	rtc_phase = 2 * FRQ - now % FRQ - MS(2);        /* this second ends 2 ms from now */
+	rtc_base = 0x120ff - (uint32_t)((now + rtc_phase) / FRQ);
+	rtc_tear_in = 2;                                /* the first is for the timer, the second for the feed's alarm */
+	began();
+}
+
+static void
+s_rtc_carry(void)
+{
+	boot();
+	votes();
+	at(now + SEC(90), e_power, 1);
+	at(now + SEC(90) + MS(100), e_power, 0);
+	piano_s2idle_cancel_window(true, false);
+	(void)armcpu_spi_mask(778, true);
+	reason = piano_s2idle_enter(carry_at_freeze, ended);
+	woke("power-key", SEC(89), SEC(91));
+	check(rtc_torn_reads == 1, "the count was read across a carry");
+	check(wdt_longest <= SEC(12), "the watchdog was fed every 10 s");
+	unsigned long s = 0;
+	unsigned int us = 0;
+	check(piano_s2idle_take_wake_utc(&s, &us), "the wake has a time");
+	const uint64_t want = UTC0 + now / FRQ;
+	check(s + 1 >= want && s <= want + 1, "the calendar has the time asleep in it");
+}
+
+/* A scheduled wake (the dark wake's timer) out of a collapsed SoC, with its own reason. */
+static void
+s_scheduled(void)
+{
+	boot();
+	votes();
+	const uint64_t utc = UTC0 + mach_absolute_time() / FRQ;
+	check(piano_sleep_sched_set(2, utc + 75) == 0, "the maintenance wake is taken");
+	at(now + SEC(200), e_power, 1);
+	at(now + SEC(200) + MS(100), e_power, 0);
+	sleep_now();
+	woke("rtc", SEC(73), SEC(76));
+	check(piano_sleep_sched_last_kind() == 2, "and named as the maintenance wake");
+	cx_off(collapsed_ticks > slept / 100 * 90, "CX was off until then");
+}
+
+/* The timed wake and a key at the same moment: the key is the reason. */
+static void
+s_concurrent(void)
+{
+	boot();
+	votes();
+	const uint64_t utc = UTC0 + mach_absolute_time() / FRQ;
+	check(piano_sleep_sched_set(2, utc + 30) == 0, "the maintenance wake is taken");
+	/* everything within the second in which the alarm fires */
+	for (unsigned i = 27; i < 32; i++) {
+		at((now / FRQ + i) * FRQ, e_ring, 1);
+		at((now / FRQ + i) * FRQ, e_stray, 400);
+	}
+	at((now / FRQ + 29) * FRQ, e_volume_up, 1);
+	at((now / FRQ + 29) * FRQ, e_power, 1);
+	at((now / FRQ + 29) * FRQ + MS(1), e_plug, 1);
+	at((now / FRQ + 29) * FRQ + MS(150), e_power, 0);
+	at((now / FRQ + 29) * FRQ + MS(150), e_volume_up, 0);
+	sleep_now();
+	woke("power-key", SEC(27), SEC(30));
+}
+
+/* A charger whose interrupt nobody passes on, just before the timed wake: the charger is the reason. */
+static void
+s_concurrent_plug(void)
+{
+	per[P_USBIN_DSP].apid = 750;
+	per[P_USBIN_DSP].irq_owner = true;
+	boot();
+	votes();
+	check(piano_sleep_sched_set(2, UTC0 + mach_absolute_time() / FRQ + 35) == 0, "the maintenance wake is taken");
+	at(now + SEC(31), e_plug, 1);
+	sleep_now();
+	woke("usb", SEC(31), SEC(36));
+}
+
+/* A press of the power key shorter than a poll. */
+static void
+s_short_press(void)
+{
+	boot();
+	votes();
+	at(now + SEC(17) + MS(31), e_power, 1);
+	at(now + SEC(17) + MS(61), e_power, 0);
+	at(now + SEC(40), e_plug, 1);
+	sleep_now();
+	woke("power-key", SEC(16), SEC(17) + MS(100));
+}
+
+/* A key on the open cover's keyboard: its status line pulses while TLMM is off. */
+static void
+s_keyboard(void)
+{
+	boot();
+	votes();
+	at(now + SEC(23), e_kbd, 1);
+	at(now + SEC(23) + MS(2), e_kbd, 0);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("keyboard", SEC(22), SEC(23) + MS(100));
+}
+
+/* The same under a cover that has closed: never a wake. */
+static void
+s_keyboard_closed(void)
+{
+	boot();
+	votes();
+	at(now + SEC(11), e_hall, 0);
+	at(now + SEC(23), e_kbd, 1);
+	at(now + SEC(23) + MS(2), e_kbd, 0);
+	at(now + SEC(23) + MS(300), e_kbd, 1);
+	at(now + SEC(23) + MS(302), e_kbd, 0);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(59), SEC(61));
+}
+
+/* What is no wake source does not wake, does not storm and does not keep CX up: doorbells, volume-up and volume-down, strays. */
+static void
+s_foreign(void)
+{
+	boot();
+	votes();
+	for (unsigned i = 0; i < 20; i++) {
+		at(now + SEC(5 + i), e_ring, 3);
+	}
+	at(now + SEC(12) + MS(50), e_volume_up, 1);
+	at(now + SEC(12) + MS(90), e_volume_up, 0);
+	at(now + SEC(13) + MS(50), e_volume_down, 1);
+	at(now + SEC(13) + MS(90), e_volume_down, 0);
+	at(now + SEC(14), e_stray, 400);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(59), SEC(61));
+	check(ipcc_pending == 0, "the doorbells are cleared");
+	check(ss3_entries < 60, "no storm");
+	cx_off(collapsed_ticks > slept / 100 * 80, "CX was off in between");
+}
+
+/* The arbiter's line asserts for transactions with nothing behind it and does not stop: the suspend goes on by polling. */
+static void
+s_empty_line(void)
+{
+	boot();
+	votes();
+	spmi_bus_noise = true;
+	at(now + SEC(30), e_power, 1);
+	at(now + SEC(30) + MS(300), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(29), SEC(31));
+	check(wdt_longest <= SEC(12), "the watchdog was fed");
+}
+
+/* A vote a driver is in the middle of at the freeze: the sets are not written and CX is not asked to go. */
+static void
+s_busy_tcs(void)
+{
+	boot();
+	votes();
+	rsc[TCS(1, 0x28)] = 0;                          /* TCS 1 has not finished */
+	at(now + SEC(30), e_power, 1);
+	at(now + SEC(30) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(29), SEC(31));
+	check(ss3_entries == 0, "the system state was not asked for");
+	rsc[TCS(1, 0x28)] = 1;
+}
+
+/* PianoA830 votes through a TCS of its own under the owner word: the sleep's wake set has that vote, not the one before it.
+ * A kernel vote made while it holds the word across a sleep lets it run and then goes out. */
+static void
+s_driver_votes(void)
+{
+	boot();
+	votes();
+	check(HAVE_RPMH, "the kernel has a transport");
+#ifndef PIANO_NO_RPMH
+	const struct piano_rpmh_cmd own[] = { { .addr = ARC_CX, .data = 9 } };
+	sm8750_rpmh_drv2_owner = 0x41383330;
+	aop_cx_active = 9;
+	piano_rpmh_record_active_locked(own, 1);
+	holder = &sm8750_rpmh_drv2_owner;
+	check(piano_rpmh_write(0, ARC_MX, 7) == 0, "a vote waits for the holder");
+	check(holder == NULL && interrupts, "with interrupts on");
+	/* TCS 1 still carries the rail's disable: nothing for that address may pass it, other votes go out. */
+	rsc[TCS(1, 0x28)] = 0;
+	rsc[TCS(1, 0x2c)] = 1;
+	rsc[CMD(1, 0, 0x38)] = VRM_LDO + 4;
+	check(piano_rpmh_write(0, VRM_LDO + 4, 1) == 6, "an enable does not overtake the disable in flight");
+	check(piano_rpmh_write(0, VRM_LDO, 1800) == 0, "another address has a TCS");
+	rsc[TCS(1, 0x28)] = 1;
+	rsc[TCS(1, 0x2c)] = 0;
+	check(piano_rpmh_write(0, VRM_LDO + 4, 1) == 0, "and the enable goes out after it");
+#endif
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	cx_off(ss3_entries != 0, "the system state was entered");
+	check(aop_cx_active == 9, "the driver's CX vote is back after the sleep");
+}
+
+/* The SoCCP still runs the boot chain's image: its path vote holds the bus asleep, and is let go once it has parked. */
+static void
+s_soccp(void)
+{
+	soccp = 0x2;
+	boot();
+	votes();
+	check(HAVE_RPMH, "the kernel has a transport");
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	char *text = calloc(1, 16384);
+	piano_rpmh_tcs_format(text, 16384);
+	char *held = strstr(text, "SN0");
+	check(held != NULL && strncmp(held + strcspn(held, "="), "=0x0", 4) != 0, "SN0 is held for the SoCCP asleep");
+	soccp = 0x8;
+	awake(SEC(1));
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	memset(text, 0, 16384);
+	piano_rpmh_tcs_format(text, 16384);
+	woke("power-key", SEC(14), SEC(16));
+	const char *sleep_tcs = strstr(text, "sleep-tcs");
+	check(sleep_tcs != NULL, "the last sets can be read");
+	printf("%s", text);
+	free(text);
+}
+
+/* The PSCI firmware never grants the system state: the suspend stays alive on the CPU's timer and the alarm. */
+static void
+s_denied(void)
+{
+	boot();
+	votes();
+	deny_ss3 = true;
+	at(now + SEC(45), e_power, 1);
+	at(now + SEC(45) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(44), SEC(46));
+	cx_off(denials > 0, "denied");
+	check(wdt_longest <= SEC(12), "the watchdog was fed");
+}
+
+/* A driver's cancel before the park: nothing is suspended, and the hardware is as it was. */
+static void
+s_cancel(void)
+{
+	boot();
+	votes();
+	at(now + SEC(10), e_power, 1);
+	at(now + SEC(10) + MS(100), e_power, 0);
+	piano_s2idle_cancel_window(true, false);
+	check(piano_s2idle_cancel("test", "a device did not go down") == 0, "the cancel is taken");
+	reason = piano_s2idle_enter(began, ended);
+	check(strcmp(piano_s2idle_reason_name(reason), "cancelled") == 0, "the reason is the cancel");
+	check(ss3_entries == 0 && !alarm_on(), "nothing was armed");
+}
+
+/* The record in the PMIC says how far the suspend got and why it ended. */
+static void
+s_record(void)
+{
+	boot();
+	votes();
+	at(now + SEC(33), e_plug, 1);
+	sleep_now();
+	woke("usb", SEC(32), SEC(34));
+	const uint8_t *r = &per[P_SDAM].reg[0x68];
+	check((r[0] | r[1] << 8) == 32 || (r[0] | r[1] << 8) == 33, "the seconds");
+	check(r[6] == 4, "the reason");
+	check((r[7] & 0x39) == (cx_stays ? 0x38 : 0x39), "whether CX was off, the loop ended, the first idle came back");
+	printf("sdam: %02x %02x %02x %02x %02x %02x %02x %02x\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+}
+
+/* k27 0188: the sleep of an empty battery, and a charger that came before it began: no edge is left to wake for, so it is cancelled. */
+static void
+s_reserve(void)
+{
+	boot();
+	votes();
+	e_plug(1);
+	at(now + SEC(20), e_power, 1);
+	at(now + SEC(20) + MS(100), e_power, 0);
+	piano_s2idle_cancel_window(true, false);
+	battery_emergency = true;
+	sleep_now();
+	woke("cancelled", 0, SEC(1));
+	battery_emergency = false;
+	at(now + SEC(20), e_power, 1);
+	at(now + SEC(20) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(19), SEC(21));
+}
+
+static const struct { const char *name; void (*fn)(void); } scenarios[] = {
+	{ "residency", s_residency }, { "short-plug", s_short_plug }, { "short-plug-at-entry", s_short_plug_at_entry },
+	{ "plug-dsp", s_plug_dsp }, { "unplug", s_unplug }, { "lid-reopens", s_lid_reopens }, { "lid-late", s_lid_late },
+	{ "rtc-carry", s_rtc_carry }, { "scheduled", s_scheduled }, { "concurrent", s_concurrent }, { "concurrent-plug", s_concurrent_plug }, { "short-press", s_short_press },
+	{ "keyboard", s_keyboard }, { "keyboard-closed", s_keyboard_closed }, { "foreign", s_foreign }, { "empty-line", s_empty_line },
+	{ "busy-tcs", s_busy_tcs }, { "driver-votes", s_driver_votes }, { "soccp", s_soccp }, { "denied", s_denied }, { "cancel", s_cancel }, { "record", s_record }, { "reserve", s_reserve },
+};
+
+int
+main(int argc, char **argv)
+{
+	cx_stays = argc > 2 && strcmp(argv[2], "wfi") == 0;
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setrlimit(RLIMIT_CPU, &(struct rlimit){ 20, 20 });      /* a run takes well under a second */
+	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+		if (argc < 2) {
+			puts(scenarios[i].name);
+		} else if (strcmp(argv[1], scenarios[i].name) == 0) {
+			scenario = scenarios[i].name;
+			scenarios[i].fn();
+			printf("%s %s: %d checks, %d failed; steps %s\n", failures ? "FAILED" : "ok", scenario, checks, failures, trace_text);
+			return failures != 0;
+		}
+	}
+	return argc < 2 ? 0 : 2;
+}

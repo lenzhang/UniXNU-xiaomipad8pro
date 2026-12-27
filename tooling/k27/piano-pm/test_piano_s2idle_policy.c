@@ -137,10 +137,10 @@ test_cancel(void)
 	/* Awake, no sleep: refused, counted. */
 	CHECK(piano_cancel_request(&c, true, "PianoX", "busy") == PIANO_CANCEL_NONE && c.refused == 1, "no sleep in progress: none");
 	CHECK(!piano_cancel_pending(&c), "nothing pending");
-	/* The argument off: refused whatever the window. */
+	/* No system sleep of piano-sleep: refused whatever the window. */
 	piano_cancel_open(&c, 1, true, false);
 	CHECK(piano_cancel_request(&c, false, "PianoX", "busy") == PIANO_CANCEL_OFF && !piano_cancel_pending(&c) && c.refused == 2,
-	    "piano-sleep-cancel=0: off, the sleep goes on");
+	    "piano-sleep off: the sleep goes on");
 	CHECK(!piano_cancel_consume(&c, false) && c.window == PIANO_WINDOW_OPEN, "no veto at entry: leave the window open");
 	CHECK(!piano_cancel_consume(&c, true) && c.window == PIANO_WINDOW_SHUT && c.total == 0, "no veto at freeze: close the window");
 	piano_cancel_close(&c);
