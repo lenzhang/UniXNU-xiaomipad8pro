@@ -87,6 +87,10 @@ What differs from it, and why:
 Copied inside this repository (BSD-2-Clause-Patent): package/PianoPower/SpmiObserver.h and ChargerPmic.h, package/common/PianoIrq.h,
 package/PianoDwc3/PianoUsbHw.h: included, not copied.
 
+sqlsec/Snapdragon-Hackintosh PR #126 (Tinnci/Snapdragon-Hackintosh fb55148c2f0e4cbe99edad3d971c94dd4906cd7b), BSD-2-Clause-Patent,
+Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors, tools/stage1-kc/native-usb/X1EUsbPoll.h:
+  UsbPoll.h: the poll fallback's empty-port (25 ms) and connected-idle (4 ms) backoff; rest() returns ms. The USB4 parts are not used.
+
 QcomDwc3 (unixnu-research/QcomDwc3, e4efe95c903a737e0f5955e5b50a8fb4d2a7d718; BSD-2-Clause-Patent; QcomEusb2Phy.h and QcomQmpUsb3.h,
 GPL-2.0-only, not read), QcomDwc3.cpp:
   smmuIdentity(): SmmuIdentity.h (the level-1 identity table and the context bank words), split into plan and apply.

@@ -2,7 +2,7 @@
 # Attribution: the USB-C port, USB 3 host and the gadget (full-usb-1227)
 
 For the table in the repository's `NOTICE.md`. The files' own headers and the packages' `UPSTREAM` records say the same in detail.
-Repository of every row: https://github.com/yzddmr6/onepluspad-2pro-macos.
+Repository of every row: https://github.com/yzddmr6/onepluspad-2pro-macos, except the `UsbPoll.h` row: https://github.com/sqlsec/Snapdragon-Hackintosh.
 
 | Files | Licence of the origin | Origin and adaptation |
 |---|---|---|
@@ -21,3 +21,4 @@ With the integration hunks of the same change (PianoPower and PianoDp), as they 
 | `package/PianoDp/{PianoDp.cpp,DpConnector.h,DpPort.h,DpComboPhy.cpp,DpSm8750.cpp,DpSm8750Kernel.cpp}` (the display's pass on the USB-C port's thread, the shared PHY) | BSD-2-Clause-Patent upstream portions, Copyright (c) 2026, Leo Zhang. All rights reserved.; Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors | `yzddmr6/onepluspad-2pro-macos` `b75aa3d7aa7c0c4e107aec5092bbd64e5fe51c1f`, `9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5`, `387a5fbac7e0f191c4e71a40f6877f4610c178c8`, as they stand at `8ba1bacd308cd8c9f370867ffa0f331450a854c4`: `drivers/soc/dp/Sm8750Dp.cpp`, `drivers/common/include/Sm8750UsbcPort.h`. Adapted to Piano's DP worker and route tickets. See `package/PianoDp/UPSTREAM`. |
 
 | `NubPower.h` | MIT, Copyright (c) 2026 Snapdragon8Elite-Hackintosh contributors | Snapdragon8Elite-Hackintosh v0.7.5 (MIT) `drivers/PianoUsbHost/XhciPeripheralPower.h`'s nub power budget; the nub properties `AAPL,current-*`, `u1/u2-init-disable` and `built-in` in `PianoUsbHost.cpp`. |
+| `package/PianoUsbHost/UsbPoll.h`, `package/PianoUsbHost/tests/usb_poll_host.cpp` | BSD-2-Clause-Patent, Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors; test Copyright (c) 2026 Leo Zhang | sqlsec/Snapdragon-Hackintosh PR #126 (`Tinnci/Snapdragon-Hackintosh` `fb55148c2f0e4cbe99edad3d971c94dd4906cd7b`), `tools/stage1-kc/native-usb/X1EUsbPoll.h`: the poll fallback's empty-port (25 ms) and connected-idle (4 ms) backoff, with a snap to 1 ms on an IRQ or a connected port; `rest()` returns the sleep in ms. The USB4 parts of the PR are not used. |

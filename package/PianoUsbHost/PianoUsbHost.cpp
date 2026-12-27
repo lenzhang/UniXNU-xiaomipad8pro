@@ -42,6 +42,7 @@
 #include "../common/UsbCompletionIrq.h"
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // PianoDwc3's side of the hand-off
+#include "UsbPoll.h"
 #include "XhciHost.h"
 #include <Mmio.h>
 #include <PianoPowerContract.h>
@@ -274,10 +275,11 @@ void deviceRole(const SwitchResult &sw)
 // The provider the xHCI driver gets instead of a PCI device, after QcomDwc3's QcomDwc3Nub (BSD-2-Clause-Patent; facts and
 // shape, written anew): the core's first 32 KiB as device memory 0, the name usb-host0, a 4-byte bus-number 0, and interrupt
 // source 0 in the IOService terms an IOInterruptEventSource uses (type, register, enable, disable). The line is SPI 133, lent by
-// PianoDwc3 with the controller (UsbCompletionIrq.h); enable/disable are the distributor's set-enable / clear-enable bits. After a storm
-// (20000 entries in 100 ms: the line off for good), a thread calls the handler every millisecond while the source is enabled, with
-// interrupts off as a primary handler would run, and is parked otherwise. The source itself (register, unregister, enable, disable,
-// the deliveries in flight) is NubInterrupt.h.
+// PianoDwc3 with the controller (UsbCompletionIrq.h); enable/disable are the distributor's set-enable / clear-enable bits. When the
+// line is not to be had, or after a storm (20000 entries in 100 ms: the line off for good), a thread calls the handler while the
+// source is enabled, with interrupts off as a primary handler would run, and is parked otherwise. UsbPoll.h sets its cadence: 1 ms
+// with a pending interrupt or a connected port, 25 ms after 50 idle polls with an empty port, 4 ms after 250 idle polls with a
+// connected one. The source itself (register, unregister, enable, disable, the deliveries in flight) is NubInterrupt.h.
 class PianoUsbHostNub : public IOService {
   OSDeclareDefaultStructors(PianoUsbHostNub)
 
@@ -304,6 +306,42 @@ struct NubIrq {
   unsigned logged;   // registrations logged (the first few of a boot)
 };
 NubIrq gNubIrq;
+Region gPollXhci;   // the xHCI registers as the poll thread reads them (mapped once, read only)
+constexpr unsigned kPollMaxPorts = 16;
+
+struct PollActivity {
+  bool anyIrq = true;            // a pending xHCI interrupt, or nothing readable: keep the 1 ms cadence
+  bool hasConnectedPort = true;  // a root port with CCS or CSC: empty-port backoff does not apply
+};
+// What the poll thread's delivery is for: a pending interrupt (USBSTS.EINT, IMAN.IP or ERDP.EHB) and whether any root port
+// reports a device or a change. Reads only; an unreadable controller counts as busy so the cadence never slows on a fault.
+PollActivity pollActivity()
+{
+  PollActivity a;
+  if (!mapRegion(gPollXhci, kXhci, kXhciBytes)) return a;
+  const uintptr_t base = gPollXhci.va;
+  const uint32_t capLength = rd32(base + kCapLength) & 0xffu;
+  if (capLength < 0x20u || capLength > 0x100u) return a;
+  const uintptr_t op = base + capLength;
+  a.anyIrq = (rd32(op + kOpUsbSts) & kUsbStsEint) != 0;
+  const uint32_t rts = rd32(base + kRtsOff) & ~0x1fu;
+  if (rts >= 0x20u && rts <= kXhciBytes - 0x80u) {
+    const uintptr_t ir = base + rts + kRtIr0;
+    if ((rd32(ir + kIrIman) & kImanIp) != 0 || (rd32(ir + kIrErdp) & kErdpEhb) != 0) a.anyIrq = true;
+  } else {
+    a.anyIrq = true;
+  }
+  const unsigned ports = (rd32(base + kHcsParams1) >> 24) & 0xffu;
+  if (ports > 0 && ports <= kPollMaxPorts) {
+    a.hasConnectedPort = false;
+    for (unsigned p = 0; p < ports; ++p)
+      if (rd32(op + kOpPortBase + p * kOpPortStride) & (kPortCcs | kPortCsc)) {
+        a.hasConnectedPort = true;
+        break;
+      }
+  }
+  return a;
+}
 
 void nubPrimary();
 // The distributor's enable bit as the source stands: read under the line's lock, so that the last of two calls wins with the truth.
@@ -358,17 +396,19 @@ void nubPoll(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-usbhost-poll");
   NubIrq &q = gNubIrq;
+  usbpoll::Window cadence;
   for (;;) {
     const uint32_t seen = q.pollWake.now();
     if (!q.polled || !q.src.live()) {   // parked until an enable (or the storm fallback) kicks it
       q.pollWake.wait(seen);
       continue;
     }
-    IOSleep(1);
+    const PollActivity activity = pollActivity();
     const boolean_t was = ml_set_interrupts_enabled(FALSE);
     const bool ran = q.src.deliver();
     ml_set_interrupts_enabled(was);
     if (ran) pianoirq::bump(q.polls);
+    IOSleep(cadence.rest(false, false, activity.anyIrq, activity.hasConnectedPort));
   }
 }
 void startPollThread()
@@ -420,7 +460,7 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
     uint64_t window = 0;
     nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
     q.storm = pianoirq::stormGuard(window, 20000);
-    if (!takeLine()) note("nub: SPI %u not to be had: polled every 1 ms", pianoirq::kSpiDwc3);
+    if (!takeLine()) note("nub: SPI %u not to be had: polled (1 ms active, 25 ms empty)", pianoirq::kSpiDwc3);
   }
   lineOff();   // registered disabled: until enableInterrupt
   q.polled = !q.line || q.stormed;

@@ -28,6 +28,7 @@ starts or ends the USB session.
 | `Eusb2Repeater.h` | the board's host tuning of the eUSB2 repeater, and what it changes given back |
 | `XhciHost.h` | the DWC3's two roles and the confirmed xHCI stop |
 | `NubInterrupt.h` | interrupt source 0 across Apple's registrations and two sessions |
+| `UsbPoll.h` | the poll fallback's cadence: 1 ms active, 25 ms with an empty port, 4 ms with a connected idle port |
 | `PortPowerHold.h` | Apple's ports stay up under their devices while a session lives |
 | `HostTrace.h` | the steps of the session, for the registry |
 | `SmmuIdentity.h` | stream 0x40's identity map (PianoDwc3 owns it) |
