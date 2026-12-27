@@ -18,7 +18,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from builds import KEXT_INPUTS, check_native, ensure_kernel, lane
-from pipelib import Red, Site, changed_paths, commit_of, git, run_logged, say
+from pipelib import Red, Site, advance, changed_paths, commit_of, git, run_logged, say
 
 TRIES = 3
 
@@ -83,27 +83,6 @@ def check(site, src, tip, new, logs):
         lane(site, src, kernel, logs, PIANO_STOP_AFTER='kexts')
         check_native(site, src, logs)
     return f"{len(tests)} suites{', kexts' if kexts else ''}"
-
-
-def advance(site, src, tip, new):
-    """Move the trunk from TIP to NEW, or say that it moved meanwhile. A checkout that has the trunk follows with its files."""
-    git(src, 'update-ref', 'refs/heads/pipeline-land', new)
-    git(site.repo, 'fetch', '-q', '--no-tags', src, 'refs/heads/pipeline-land')
-    ref = f'refs/heads/{site.trunk}'
-    if commit_of(site.repo, ref) != tip:
-        return False
-    where, tree = None, None
-    for line in git(site.repo, 'worktree', 'list', '--porcelain').splitlines():
-        if line.startswith('worktree '):
-            tree = line[9:]
-        elif line == f'branch {ref}':
-            where = tree
-    if where:
-        done = git(where, 'merge', '-q', '--ff-only', new, check=False)
-        if done.returncode:
-            raise Red(f'fast-forward: {where} refuses: {done.stderr.strip()[-200:]}')
-        return True
-    return git(site.repo, 'update-ref', ref, new, tip, check=False).returncode == 0
 
 
 def land(site, branch):

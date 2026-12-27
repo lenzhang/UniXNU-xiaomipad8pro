@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Install a ready build on one tablet: the only way an agent does it.
+
+    install padN [SHA]            SHA: a ready build (default: the newest)
+    install padN [SHA] --dry-run  everything up to the first tablet command, then the commands
+
+Checks the build, takes the tablet's lock, proves a new kernel from RAM once, installs through the kit's rehearsed installer, runs the
+installed gate once, and prints one result line. An install that leaves the tablet unusable is rolled back. The lock is given back when
+the tablet is proven on one of the two systems, else it stays held and the line says so. docs/pipeline.md.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import KIT_KC, KIT_KERNEL
+from kits import KIT, installed_kit, kit_esp, ledger, make_kit, read
+from pipelib import HERE, Red, Site, clone_file, remove, run_logged, say, sha256, write_json
+
+
+def find(site, name):
+    """The ready build NAME (a commit's first digits), or the newest."""
+    ready = sorted(site.ready.glob('*/manifest.json'), key=lambda m: m.stat().st_mtime)
+    found = [m for m in ready if read(m)['commit'].startswith(name)] if name else ready[-1:]
+    if len(found) != 1:
+        raise Red(f"{len(found)} ready builds {name or ''} in {site.ready}")
+    return found[0].parent, read(found[0])
+
+
+def check(site, folder, manifest, pad, env):
+    """The kit for what PAD runs now, whole and of one piece. Host only."""
+    for name, want in manifest['files'].items():
+        if sha256(folder / name) != want:
+            raise Red(f'{name} is not the file of the manifest')
+    runs = {k: v for k, v in ledger(site, pad).items() if k in ('image', 'sha256')}
+    entry = manifest['pads'][pad]
+    if runs == entry['esp']:
+        return folder / entry['path'], entry
+    if runs != entry['installed_predecessor']['esp']:       # something else was installed since the build
+        say(f"{pad} runs {runs['image']} now: its kit is made again over that")
+        installed_kit(site, pad)                            # Red here when that kit is not known: the old one stays
+        with site.lock('build'):
+            remove(folder / entry['path'])
+            entry = manifest['pads'][pad] = make_kit(site, folder, pad, folder / 'logs' / f'remade-{time.strftime("%H%M%S")}')
+            write_json(folder / 'manifest.json', manifest)
+    kit = folder / entry['path']
+    if sha256(kit / 'SHA256SUMS') != entry['sums_sha256']:
+        raise Red(f'{pad} kit is not the one of the manifest')
+    log = folder / 'logs' / pad
+    run_logged(['shasum', '-a', '256', '-c', '--quiet', 'SHA256SUMS'], log / 'install-sums.log', kit, env, f'{pad} kit files')
+    run_logged(['python3', '-I', kit / 'scripts/kit-gate.py', kit, '--sealed'], log / 'install-gate.log', kit, env, f'{pad} kit pair')
+    chain = os.environ.get('PIPE_CHAIN') or kit / f'inst-{KIT}/chain-{KIT}-{pad}.sh'
+    run_logged(['bash', chain, '--check'], log / 'install-check.log', kit, env, f'{pad} installer check')
+    return kit, entry
+
+
+def same_abi(folder, installed):
+    """Does the installed userland speak the new collection's GPU ABI? Only then has a RAM boot of it a desktop."""
+    bundle, = (installed / 'metal').glob('*.bundle')
+    code = subprocess.run([sys.executable, '-I', folder / 'tree/tooling/k27/check-gpu-abi-match.py', '--kc', folder / f'collection/{KIT_KC}.bin',
+                           '--nam', bundle], capture_output=True).returncode
+    if code not in (0, 1):
+        raise Red('the GPU ABI of the installed userland was not read')
+    return code == 0
+
+
+def smoke_image(site, folder, manifest, pad, installed, env):
+    """{'image', 'image_sha256'}: the new kernel and collection over the installed kit, signed for `fastboot boot`; made once per pair."""
+    work = site.work / 'smoke' / f"{manifest['commit'][:9]}-{pad}-{kit_esp(installed, pad)['sha256'][:8]}"
+    done = work / 'image.json'
+    if done.is_file() and Path(read(done)['image']).is_file() and sha256(read(done)['image']) == read(done)['image_sha256']:
+        return read(done)
+    say(f'{pad}: the RAM image of the new kernel')
+    remove(work)
+    name = f"ready{manifest['commit'][:9]}"
+    bundle, kit = work / f'direct-metal-s36p{name}', folder / 'collection'
+    for path in sorted((folder / 'userland').rglob('*')):
+        if path.is_file():
+            clone_file(path, bundle / path.relative_to(folder / 'userland'))
+    plugin, = bundle.glob('pure-direct/NativeAdrenoMetal*.bundle/Contents/MacOS/NativeAdrenoMetal')
+    direct = 'libpiano_a830_direct.dylib'
+    (work / f'{name}.txt').write_text(f"commit {(bundle / 'SOURCE_COMMIT.txt').read_text().strip()}\nPure NativeAdrenoMetal {sha256(plugin)}\n"
+                                      f"Direct {direct} {sha256(bundle / direct)}\nbench {direct} {sha256(bundle / 'piano-direct-metal' / direct)}\n")
+    (work / 'collection.end').write_text(f'ready build {folder.name} rc=0 kit {kit.resolve()} \n')
+    try:
+        run_logged(['bash', site.section('tablet')['smoke_image'], pad, installed, kit, bundle], work / 'image.log', work, {
+            **env, 'MODE': 'REAL', 'RP_TAG': name, 'RP_END': str(work / 'image.end'), 'RP_KC_END': str(work / 'collection.end'),
+            'RP_KERNEL_SHA': manifest['kernel']['sha256'], 'RP_RESET_AFTER': '3600'}, f'{pad} RAM image')
+    except Red:     # rc 6 with only the "same userland as installed" finding is the expected end: the pad keeps its installed userland
+        if not re.search(r'== END rc=6 .*PRECHECK FAIL d IMAGE', (work / 'image.log').read_text()):
+            raise
+    record = read(re.search(r'RECORD (\S+)', (work / 'image.end').read_text())[1])
+    if record['kc_sha256'] != manifest['parts']['collection'] or record['pad'] != pad or sha256(record['image']) != record['image_sha256']:
+        raise Red(f'{pad} RAM image: its record is of another collection')
+    write_json(done, {k: record[k] for k in ('image', 'image_sha256', 'kc_sha256')})
+    return read(done)
+
+
+class Lock:
+    """/tmp/padN.lock, the tablets' own lock: a folder with an `owner` file. It is given back only when `safe`."""
+    def __init__(self, path, owner, wait):
+        self.path, self.owner, self.wait, self.safe = Path(path), owner, wait, True
+
+    def __enter__(self):
+        end = time.time() + self.wait
+        while True:
+            try:
+                self.path.mkdir()
+                break
+            except FileExistsError:
+                if time.time() >= end:
+                    try:
+                        holder = (self.path / 'owner').read_text().strip()
+                    except OSError:
+                        holder = 'somebody'
+                    raise Red(f'{self.path} is held by: {holder}') from None
+                time.sleep(5)
+        (self.path / 'owner').write_text(self.owner + '\n')
+        return self
+
+    def __exit__(self, *_):
+        owner = self.path / 'owner'
+        if self.safe and owner.is_file() and owner.read_text().strip() == self.owner:
+            owner.unlink()
+            self.path.rmdir()
+
+
+class Tablet:
+    """Runs the pad-*.sh scripts, or prints them (dry run)."""
+    def __init__(self, site, pad, evidence, dry):
+        tools = site.section('tablet', pad=pad)
+        self.pad, self.evidence, self.dry, self.attach = pad, evidence, dry, tools.get('attach', [])
+        self.env = {f'PIPE_{k.upper()}': str(tools[k]) for k in ('pssh', 'fastboot', 'console', 'hidlogin', 'upgate', 'secret', 'rows', 'row_base')}
+        self.env.update(PIPE_SERIAL=site.pad(pad)['id'], PIPE_LOCK_PID=str(os.getpid()))
+        self.env.update({k: v for k, v in os.environ.items() if k in ('PIPE_SIM', 'PIPE_CHAIN', 'PIPE_HID_DEADLINE')})     # the simulator
+
+    def run(self, name, *args, attached=False, **extra):
+        """(exit status, last line). ATTACHED: in a login session of its own; the installer's USB network needs one."""
+        script, log = HERE / f'pad-{name}.sh', self.evidence / f'{name}.log'
+        env = {**self.env, **{k: str(v) for k, v in extra.items()}}
+        command = ' '.join(shlex.quote(str(a)) for a in ('/bin/bash', script, self.pad, *args))
+        if self.dry:
+            print(f'  {command}')
+            return 0, ''
+        say(f'{self.pad}: {name}')
+        if attached and self.attach:
+            starter, code = self.evidence / f'{name}.start.sh', self.evidence / f'{name}.code'
+            starter.write_text(''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items())
+                               + f'{command} > {shlex.quote(str(log))} 2>&1 </dev/null\necho $? > {shlex.quote(str(code))}\n')
+            subprocess.run([*self.attach, f'/bin/bash {shlex.quote(str(starter))}'], stdout=subprocess.DEVNULL)
+            status = int(code.read_text()) if code.is_file() else 255
+        else:
+            with open(log, 'w') as out:
+                status = subprocess.run(['/bin/bash', '-c', command], env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=subprocess.STDOUT).returncode
+        lines = [l for l in log.read_text(errors='replace').splitlines() if l.strip()] if log.is_file() else []
+        return status, lines[-1][:300] if lines else ''
+
+
+def on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop):
+    """The part that touches the tablet, with its lock held. (installed and whole?, what happened)"""
+    pad, new, old = tablet.pad, entry['kernel']['uuid'], entry['installed_predecessor']['kernel']['uuid']
+    record, out = site.work / 'installed' / f'{pad}.json', tablet.evidence
+    did = []
+    if image:
+        lock.safe = False
+        code, last = tablet.run('smoke', image['image'], new, old, out / 'smoke', PIPE_DESKTOP=int(desktop))
+        lock.safe = code != 9
+        if code:
+            return False, f'RED smoke: {last}; ' + ('not installed, back on its installed system' if code != 9 else 'NOT back on its installed system')
+        did.append('smoke PASS' if desktop else 'smoke PASS (display and sleep not run: the GPU ABI changes with this build)')
+        if not tablet.dry:
+            write_json(site.work / 'smoke' / f"passed-{pad}-{manifest['kernel']['sha256'][:16]}.json", {'commit': manifest['commit'], 'evidence': str(out)})
+    else:
+        did.append('no smoke: this kernel is installed or passed one')
+
+    def rollback(why):
+        code, last = tablet.run('rollback', kit, out / 'rollback', attached=True)
+        lock.safe = code == 0
+        if code == 0 and not tablet.dry:
+            write_json(record, {'kit': entry['installed_predecessor']['kit']})
+        return False, f'RED {why}; {last}'
+
+    lock.safe = False
+    code, last = tablet.run('install', kit, out / 'install', attached=True)
+    if code == 2:
+        lock.safe = True
+        return False, f'REFUSED before the EFI volume was written, its installed system stands: {last}'
+    if code:
+        usable, why = tablet.run('judge', new, out / 'judge')
+        log = out / 'install/install.log'
+        wrote = log.is_file() and re.search(r'boot-a|esp-final|maint-boot', log.read_text(errors='replace'))
+        if usable == 1 and wrote:
+            return rollback(f'install ({last}); {why}')
+        return False, f"RED install: {last}; {why}; {'the EFI volume was written' if wrote else 'the EFI volume was not written'}, not rolled back"
+    if not tablet.dry:
+        write_json(record, {'kit': str(kit), 'commit': manifest['commit'], 'installed': time.strftime('%F %T')})
+    did.append('installed')
+    bundle, = (kit / 'metal').glob('*.bundle')
+    code, last = tablet.run('gate', new, entry['stage_sums_sha256'], bundle.name, out / 'gate')
+    if code:
+        usable, why = tablet.run('judge', new, out / 'judge')
+        if usable == 1:
+            return rollback(f'{last}; {why}')
+        lock.safe = usable == 0
+        return False, f"RED {'; '.join(did)}; {last or 'the gate gave no verdict'}; {why}, stays installed"
+    lock.safe = True
+    return True, f"{'; '.join(did)}; {last}"
+
+
+def install(site, pad, name, dry):
+    env = site.build_env(site.repo)
+    folder, manifest = find(site, name)
+    kit, entry = check(site, folder, manifest, pad, env)
+    if {k: v for k, v in ledger(site, pad).items() if k in ('image', 'sha256')} == entry['esp']:
+        return True, f'{folder.name} is what it runs: nothing done', None
+    installed = Path(entry['installed_predecessor']['kit'])
+    smoke = entry['new_kernel'] and not (site.work / 'smoke' / f"passed-{pad}-{manifest['kernel']['sha256'][:16]}.json").is_file()
+    image = smoke_image(site, folder, manifest, pad, installed, env) if smoke else None
+    desktop = not smoke or same_abi(folder, installed)
+    tools = site.section('tablet', pad=pad)
+    evidence = Path(tools['evidence']) / f"{pad}-{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    tablet = Tablet(site, pad, evidence, dry)
+    path = Path(tools.get('locks', '/tmp')) / f'{pad}.lock'
+    lock = Lock(path, f'pipeline install {folder.name} PID {os.getpid()}', float(tools.get('lock_wait', 3600)))
+    if dry:
+        print(f"{pad}: {folder.name} is ready to install over {entry['installed_predecessor']['esp']['image']}. With {path} held, it would run:")
+        on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop)
+        print(f'and, only if that leaves the tablet unusable:\n  /bin/bash {HERE}/pad-rollback.sh {pad} {kit} {evidence}/rollback')
+        return True, 'dry run: no lock taken, nothing sent', None
+    with lock:
+        evidence.mkdir(parents=True)
+        try:
+            good, text = on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop)
+        finally:
+            shutil.copy2(folder / 'manifest.json', evidence)
+    return good, f"{folder.name} {text}{'' if lock.safe else f'; {path} STAYS HELD'}", evidence
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('pad')
+    parser.add_argument('sha', nargs='?')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    site = Site()
+    site.pad(args.pad)
+    try:
+        good, text, evidence = install(site, args.pad, args.sha, args.dry_run)
+    except Red as error:
+        good, text, evidence = False, f'nothing sent: {error}', None
+    line = f"{args.pad} {text}{f' | {evidence}' if evidence else ''}"
+    print(line)
+    if evidence:
+        (evidence / 'RESULT').write_text(line + '\n')
+    if not args.dry_run:
+        with open(site.work / 'install.log', 'a') as log:
+            log.write(f"{time.strftime('%F %T')} {line}\n")
+    return 0 if good else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

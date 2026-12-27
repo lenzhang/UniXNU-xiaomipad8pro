@@ -62,6 +62,27 @@ def borrow(repo, tree):
         shutil.copyfile(shallow, tree / '.git/shallow')
 
 
+def advance(site, src, tip, new):
+    """Move the trunk from TIP to NEW, or say that it moved meanwhile. A checkout that has the trunk follows with its files."""
+    git(src, 'update-ref', 'refs/heads/pipeline-next', new)
+    git(site.repo, 'fetch', '-q', '--no-tags', src, 'refs/heads/pipeline-next')
+    ref = f'refs/heads/{site.trunk}'
+    if commit_of(site.repo, ref) != tip:
+        return False
+    where, tree = None, None
+    for line in git(site.repo, 'worktree', 'list', '--porcelain').splitlines():
+        if line.startswith('worktree '):
+            tree = line[9:]
+        elif line == f'branch {ref}':
+            where = tree
+    if where:
+        done = git(where, 'merge', '-q', '--ff-only', new, check=False)
+        if done.returncode:
+            raise Red(f'fast-forward: {where} refuses: {done.stderr.strip()[-200:]}')
+        return True
+    return git(site.repo, 'update-ref', ref, new, tip, check=False).returncode == 0
+
+
 def sha256(path):
     with open(path, 'rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()

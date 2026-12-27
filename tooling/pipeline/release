@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Name the trunk of the day: tag vYY.MM.DD (.1, .2 ... for a later one of the same day) with one CHANGELOG.md line per landed
+feature since the tag before it. Local only: nothing is pushed. docs/pipeline.md.
+"""
+import argparse
+import re
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pipelib import Red, Site, advance, commit_of, git
+
+TAGS = 'v[0-9][0-9].[0-9][0-9].[0-9][0-9]*'
+
+
+def features(site, since, tip):
+    """One line per landing of land.log (its first commit's subject says what it is), one per commit that came another way."""
+    commits = [line.split(' ', 1) for line in git(site.repo, 'log', '--reverse', '--format=%H %s', f'{since}..{tip}').splitlines()]
+    order = [sha for sha, _ in commits]
+    subject, group = dict(commits), {}
+    log = site.work / 'land.log'
+    for old, new in re.findall(r'(?m) landed \S+ ([0-9a-f]+)\.\.([0-9a-f]+) ', log.read_text() if log.is_file() else ''):
+        ends = [i for i, sha in enumerate(order) if sha.startswith(new)]
+        starts = [i + 1 for i, sha in enumerate(order) if sha.startswith(old)] or [0]
+        if ends:
+            group.update({sha: order[ends[0]] for sha in order[starts[0]:ends[0] + 1]})
+    lines, seen = [], set()
+    for sha in order:
+        name = group.get(sha, sha)
+        if name not in seen and not re.match(r'release: v\d', subject[sha]):
+            seen.add(name)
+            size = sum(end == name for end in group.values()) or 1
+            lines.append(f"- {subject[sha]} ({f'{size} commits, ' if size > 1 else ''}{name[:9]})")
+    return lines
+
+
+def release(site):
+    tip = commit_of(site.repo, f'refs/heads/{site.trunk}')
+    before = git(site.repo, 'describe', '--tags', '--abbrev=0', '--match', TAGS, tip, check=False)
+    if before.returncode:
+        raise Red('the trunk has no version of a day yet: tag where the changelog starts once (git tag vYY.MM.DD COMMIT)')
+    lines = features(site, before.stdout.strip(), tip)
+    if not lines:
+        raise Red(f'nothing landed since {before.stdout.strip()}')
+    day = time.strftime('v%y.%m.%d')
+    taken = set(git(site.repo, 'tag', '-l', f'{day}*').splitlines())
+    tag = next(name for name in [day, *(f'{day}.{n}' for n in range(1, 1000))] if name not in taken)
+    src = site.tree('land', tip)
+    path = src / 'CHANGELOG.md'
+    text = path.read_text()
+    at = re.search(r'(?m)^## ', text)
+    at = at.start() if at else len(text)
+    path.write_text(f"{text[:at]}## [{tag}] — {time.strftime('%Y-%m-%d')}\n\n" + '\n'.join(lines) + f'\n\n{text[at:]}')
+    git(src, 'commit', '-q', '-m', f'release: {tag}', '--', 'CHANGELOG.md')
+    new = commit_of(src, 'HEAD')
+    if not advance(site, src, tip, new):
+        raise Red('the trunk moved meanwhile: run it again')
+    git(site.repo, 'tag', tag, new)
+    return f'released {tag} {new[:9]} ({len(lines)} lines since {before.stdout.strip()}); not pushed'
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    site = Site()
+    try:
+        with site.lock('land'):
+            print(release(site))
+    except Red as error:
+        print(f'red release: {error}')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

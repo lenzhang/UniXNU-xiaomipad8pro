@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""land, build and release on a scratch repository whose build scripts are stand-ins: no network, no tablet, no Apple input."""
+"""land, build, install and release on a scratch repository whose build scripts are stand-ins: no network, no tablet, no Apple input."""
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'PIANO_'))}
@@ -44,6 +50,27 @@ mkdir -p out/native-kexts/%s; { echo "$PWD"; cat "$P/driver.cpp"; } > out/native
 '''
 
 
+DAILY = '''echo kernel >> "$BUILT"
+mkdir -p "$K27_BUILD_ROOT"; cp patches/k27/one.patch "$K27_BUILD_ROOT/kernel"; echo '{}' > "$K27_BUILD_ROOT/kernel.build-record.json"
+echo "$K27_BUILD_ROOT/kernel"
+'''
+BUNDLE = '''grep -q broken tooling/metal/shader.txt && { echo 'Error: shader'; exit 1; }
+echo bundle >> "$BUILT"; cp tooling/metal/shader.txt "$1/"
+(cd "$1" && shasum -a 256 shader.txt > SHA256SUMS); git rev-parse HEAD > "$1/SOURCE_COMMIT.txt"
+'''
+
+
+sys.path.insert(0, str(HERE))
+
+
+def tool(name):
+    """A command of this folder as a module."""
+    spec = importlib.util.spec_from_loader(f'pipeline_{name}', SourceFileLoader(f'pipeline_{name}', str(HERE / name)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Scratch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='pipeline-')
@@ -56,12 +83,13 @@ class Scratch(unittest.TestCase):
         files = {'tooling/ci/check-licences.py': '', 'scripts/ci/self-tests.py': SELF_TESTS, 'scripts/ci/privacy-scan.py': PRIVACY,
                  'tooling/k27/build-native-image.sh': IMAGE, 'tooling/k27/render-native-kexts.py': '',
                  'tooling/k27/check-native-kexts.py': '', 'configs/k27-native-kexts.txt': 'PianoOne\nPianoTwo\n',
-                 'tooling/kernel/daily-kernel.sh': 'exit 1\n', 'tooling/thing/test-thing.sh': '! grep -q broken tooling/thing/tool.sh\n',
+                 'tooling/kernel/daily-kernel.sh': DAILY, 'patches/k27/one.patch': 'k1\n',
+                 'tooling/metal/shader.txt': 's1\n', 'tooling/pipeline/bundle.sh': BUNDLE, 'tooling/thing/test-thing.sh': '! grep -q broken tooling/thing/tool.sh\n',
                  'tooling/thing/tool.sh': 'ok\n', 'docs/a.md': 'one\n', '.gitignore': '/out/\n', 'CHANGELOG.md': '# Log\n\n## [1.0]\n\n- old\n'}
         for name in ('PianoOne', 'PianoTwo'):
             script = 'piano-' + name[5:].lower()
             files[f'package/{name}/driver.cpp'] = '#include "Shared.h"\n' if name == 'PianoOne' else 'two\n'
-            files[f'tooling/k27/build-native-{script}.sh'] = BUILDER % ((name,) * 4)
+            files[f'tooling/k27/build-native-{script}.sh'] = (': "$K27_KERNEL"\n' if name == 'PianoTwo' else '') + BUILDER % ((name,) * 4)
             files[f'tooling/k27/kext/{name}.json'] = '{}'
         files['package/PianoLib/Shared.h'] = '// shared\n'
         for name in ('kext-cache.py', 'pipelib.py'):
@@ -76,7 +104,6 @@ class Scratch(unittest.TestCase):
         self.seed_kernel()
 
     def seed_kernel(self):
-        sys.path.insert(0, str(HERE))
         import builds
         entry = self.top / 'work/cache/kernel' / builds.kernel_key(self.repo, 'main')
         entry.mkdir(parents=True)
@@ -181,6 +208,219 @@ class Land(Scratch):
         self.assertTrue((queue / 'landed/job-x').is_file())
         self.assertIn('red y: self-tests', (queue / 'red/y').read_text())
         self.assertEqual(list(queue.glob('*.done')), [])
+
+
+class Build(Scratch):
+    """The real steps up to the link; the checks of a linked collection and the kits, which need Apple's bytes, are stand-ins."""
+    def setUp(self):
+        super().setUp()
+        import builds
+        import pipelib
+        self.build, self.builds = tool('build'), builds
+        with open(self.config, 'a') as config:
+            config.write('[pads.pad1]\n[pads.pad2]\n')
+
+        def pack(site, src, kernel, record, bundle, out, logs):
+            out.mkdir(parents=True)
+            (out / f'{builds.KIT_KC}.bin').write_text(kernel.read_text() + ''.join(
+                p.read_text().split('\n', 1)[1] for p in sorted((src / 'out/native-kexts').rglob('objects.json'))))
+            (out / builds.KIT_KERNEL).write_text(kernel.read_text())
+            (out / 'kc-provenance.json').write_text('{"source_commit": "%s"}' % pipelib.commit_of(src, 'HEAD'))
+            (out / 'SHA256SUMS').write_text('')
+            return {'natives': 2}
+
+        def kit(site, ready, pad, logs):
+            return {'stage_sums_sha256': pipelib.sha256(ready / 'userland/shader.txt'), 'path': f'tree/out/{pad}'}
+        for target, name, stand_in in ((builds, 'pack_collection', pack), (builds, 'kernel_uuid', lambda path: path.read_text().strip()),
+                                       (self.build, 'make_kit', kit)):
+            patch = mock.patch.object(target, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+        environ = mock.patch.dict(os.environ, {**ENV, 'PIANO_PIPELINE_CONFIG': str(self.config)}, clear=True)
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.site = pipelib.Site()
+
+    def commit(self, files):
+        self.git('checkout', '-q', 'main')
+        for path, text in files.items():
+            self.write(path, text)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'change')
+        self.git('checkout', '-q', '--detach')
+
+    def make(self):
+        """(exit status, manifest or None, what was built)"""
+        self.built.write_text('')
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = self.build.build(self.site, 'main')
+        path = self.site.ready / self.git('rev-parse', 'main')[:9] / 'manifest.json'
+        return code, json.loads(path.read_text()) if path.is_file() else None, self.built.read_text().split()
+
+    def test_only_the_changed_half_is_built(self):
+        self.commit({'patches/k27/one.patch': 'k2\n'})
+        code, first, built = self.make()
+        self.assertEqual((code, built), (0, ['bundle', 'kernel', 'PianoOne', 'PianoTwo']))
+        self.assertEqual(first['changed'], ['kernel', 'collection', 'userland'])
+        self.assertEqual(self.make()[2], [], 'a ready commit is not built again')
+        self.commit({'package/PianoTwo/driver.cpp': 'two b\n'})
+        _, kext, built = self.make()
+        self.assertEqual((built, kext['changed']), (['PianoTwo'], ['collection']), 'a kext change never builds the kernel')
+        self.assertEqual(kext['previous'], first['commit'][:9])
+        self.commit({'tooling/metal/shader.txt': 's2\n'})
+        _, userland, built = self.make()
+        self.assertEqual((built, userland['changed']), (['bundle'], ['userland']))
+        self.commit({'docs/a.md': 'two\n'})
+        _, doc, built = self.make()
+        self.assertEqual((built, doc['changed']), ([], []))
+        self.commit({'patches/k27/one.patch': 'k3\n'})
+        _, kernel, built = self.make()
+        self.assertEqual(built, ['kernel', 'PianoTwo'], 'only PianoTwo is checked against the kernel')
+        self.assertEqual(kernel['changed'], ['kernel', 'collection'])
+
+    def test_the_manifest_names_every_file_and_this_commit(self):
+        import pipelib
+        _, manifest, _ = self.make()
+        folder = self.site.ready / manifest['commit'][:9]
+        self.assertEqual(manifest['commit'], self.git('rev-parse', 'main'))
+        self.assertEqual(set(manifest['files']), {p.relative_to(folder).as_posix() for part in ('userland', 'collection')
+                                                  for p in (folder / part).rglob('*') if p.is_file()})
+        for name, digest in manifest['files'].items():
+            self.assertEqual(pipelib.sha256(folder / name), digest)
+        self.commit({'docs/a.md': 'two\n'})
+        _, manifest, _ = self.make()
+        folder = self.site.ready / manifest['commit'][:9]
+        self.assertEqual((folder / 'userland/SOURCE_COMMIT.txt').read_text().strip(), manifest['commit'])
+        self.assertEqual(json.loads((folder / 'collection/kc-provenance.json').read_text())['source_commit'], manifest['commit'])
+        self.assertEqual(self.git('-C', str(folder / 'tree'), 'rev-parse', 'HEAD'), manifest['commit'])
+
+    def test_a_red_build_is_not_ready(self):
+        self.commit({'tooling/metal/shader.txt': 'broken\n'})
+        code, manifest, _ = self.make()
+        self.assertEqual((code, manifest), (1, None))
+        self.assertIn('GPU userland: exit 1: Error: shader', next(self.site.ready.glob('*/FAILED')).read_text())
+        self.commit({'tooling/metal/shader.txt': 's3\n'})
+        self.assertEqual(self.make()[0], 0)
+
+    def test_watch_builds_the_newest_tip(self):
+        tips = iter(['one', 'three', 'three'])      # `two` came and went while `one` was built
+        built = []
+        with mock.patch.object(self.build, 'commit_of', lambda *_: next(tips)), \
+                mock.patch.object(self.build.subprocess, 'run', lambda command: built.append(command[-1])), \
+                mock.patch.object(self.build.time, 'sleep', lambda _: None), self.assertRaises(StopIteration):
+            self.build.watch(self.site)
+        self.assertEqual(built, ['one', 'three'])
+
+
+class Release(Scratch):
+    def release(self):
+        done = self.run_tool('release')
+        return done.returncode, done.stdout.strip()
+
+    def test_a_line_per_landed_feature_and_a_tag_of_the_day(self):
+        self.assertEqual(self.release()[0], 1, 'no version yet')
+        self.git('tag', 'v20.01.01', 'main')
+        self.assertIn('nothing landed since v20.01.01', self.release()[1])
+        self.branch('a', {'docs/a.md': 'two\n'}, message='gpu: one thing')
+        self.branch('b', {'docs/b.md': 'b\n'}, message='wifi: another thing')
+        self.branch('b', {'docs/b.md': 'c\n'}, base='b', message='wifi: and its test')
+        self.assertEqual(self.land('a', 'b')[0], 0)
+        self.git('checkout', '-q', 'main')
+        self.write('docs/d.md', 'd\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'docs: by hand')
+        a, tip = self.git('rev-parse', '--short=9', 'main~3'), self.git('rev-parse', '--short=9', 'main')
+        b = self.git('rev-parse', '--short=9', 'main~1')
+        day = time.strftime('v%y.%m.%d')
+        code, line = self.release()
+        self.assertEqual(code, 0, line)
+        self.assertEqual(self.git('rev-parse', day), self.git('rev-parse', 'main'))
+        self.assertEqual((self.repo / 'CHANGELOG.md').read_text(), f"# Log\n\n## [{day}] — {time.strftime('%Y-%m-%d')}\n\n"
+                         f'- gpu: one thing ({a})\n- wifi: another thing (2 commits, {b})\n- docs: by hand ({tip})\n\n## [1.0]\n\n- old\n')
+        self.assertEqual(self.subjects()[0], f'release: {day}')
+        self.assertIn(f'nothing landed since {day}', self.release()[1])
+        self.branch('e', {'docs/e.md': 'e\n'}, message='sound: later')
+        self.assertEqual(self.land('e')[0], 0)
+        self.assertIn(f'released {day}.1 ', self.release()[1])
+        text = self.git('show', 'main:CHANGELOG.md')
+        self.assertLess(text.index(f'[{day}.1]'), text.index(f'[{day}]'))
+        self.assertEqual(text.count('gpu: one thing'), 1)
+
+
+class Install(unittest.TestCase):
+    """What install does with each answer of its tablet scripts, and with the tablet's lock."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='pipeline-')
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name)
+        self.tool = tool('install')
+        self.site = mock.Mock(work=self.top)
+        for folder in ('installed', 'smoke', 'kit/metal/NativeAdrenoMetal6.bundle', 'evidence/install'):
+            (self.top / folder).mkdir(parents=True)
+        self.entry = {'kernel': {'uuid': 'NEW'}, 'stage_sums_sha256': 'S', 'installed_predecessor': {'kernel': {'uuid': 'OLD'}, 'kit': '/old'}}
+        self.manifest = {'commit': 'c' * 40, 'kernel': {'sha256': 'k' * 64}}
+
+    def go(self, answers, image=None, desktop=True, wrote=False):
+        """(good, text, scripts run, lock given back, the kit recorded as installed)"""
+        ran, test = [], self
+        if wrote:
+            (self.top / 'evidence/install/install.log').write_text('maint-boot\n')
+
+        class Fake:
+            pad, evidence, dry = 'pad1', test.top / 'evidence', False
+
+            def run(self, name, *args, **more):
+                ran.append(name)
+                return answers.get(name, 0), name
+        with self.tool.Lock(self.top / 'pad1.lock', 'me', 0) as lock:
+            good, text = self.tool.on_tablet(self.site, Fake(), lock, None, self.manifest, self.top / 'kit', self.entry, image, desktop)
+        record = self.top / 'installed/pad1.json'
+        return good, text, ran, not lock.path.exists(), json.loads(record.read_text())['kit'] if record.is_file() else None
+
+    def test_green(self):
+        kit = str(self.top / 'kit')
+        self.assertEqual(self.go({})[0::2], (True, ['install', 'gate'], kit))
+        good, text, ran, free, _ = self.go({}, image={'image': 'i'})
+        self.assertEqual((good, ran, free), (True, ['smoke', 'install', 'gate'], True))
+        self.assertTrue((self.top / f"smoke/passed-pad1-{'k' * 16}.json").is_file())
+        self.assertIn('display and sleep not run', self.go({}, image={'image': 'i'}, desktop=False)[1])
+
+    def test_a_red_smoke_installs_nothing(self):
+        self.assertEqual(self.go({'smoke': 1}, image={'image': 'i'})[2:], (['smoke'], True, None))
+        self.assertEqual(self.go({'smoke': 9}, image={'image': 'i'})[2:], (['smoke'], False, None))
+
+    def test_a_refusal_gives_the_lock_back(self):
+        good, text, ran, free, kit = self.go({'install': 2})
+        self.assertEqual((good, ran, free, kit), (False, ['install'], True, None))
+        self.assertIn('REFUSED', text)
+
+    def test_only_an_unusable_written_pad_is_rolled_back(self):
+        self.assertEqual(self.go({'install': 1, 'judge': 1})[2:], (['install', 'judge'], False, None))
+
+    def test_rolled_back(self):
+        self.assertEqual(self.go({'install': 1, 'judge': 1}, wrote=True)[2:], (['install', 'judge', 'rollback'], True, '/old'))
+
+    def test_a_failed_rollback_keeps_the_lock(self):
+        self.assertEqual(self.go({'install': 1, 'judge': 1, 'rollback': 1}, wrote=True)[2:4], (['install', 'judge', 'rollback'], False))
+
+    def test_usable_after_a_failed_install_waits_for_a_decision(self):
+        self.assertEqual(self.go({'install': 1, 'judge': 0}, wrote=True)[2:4], (['install', 'judge'], False))
+
+    def test_a_red_gate_on_a_usable_pad_stays_installed(self):
+        good, text, ran, free, kit = self.go({'gate': 1})
+        self.assertEqual((good, ran, free, kit), (False, ['install', 'gate', 'judge'], True, str(self.top / 'kit')))
+        self.assertEqual(self.go_red_gate_unusable(), ['install', 'gate', 'judge', 'rollback'])
+
+    def go_red_gate_unusable(self):
+        return self.go({'gate': 1, 'judge': 1})[2]
+
+    def test_somebody_elses_lock_is_left_alone(self):
+        import pipelib
+        (self.top / 'pad1.lock').mkdir()
+        (self.top / 'pad1.lock/owner').write_text('another job\n')
+        with self.assertRaisesRegex(pipelib.Red, 'held by: another job'):
+            self.go({})
+        self.assertEqual((self.top / 'pad1.lock/owner').read_text(), 'another job\n')
 
 
 if __name__ == '__main__':
