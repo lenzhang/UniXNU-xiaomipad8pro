@@ -123,6 +123,8 @@ struct Route {
       video.begin(ticket);
     }
   }
+  // The port owner's pass while the system sleeps: the display stays, the route is not live (DpConnector::pass, awake false).
+  void sleep() { plug(false); }
   bool active(uint64_t g) const { return clocks && signal && video.current(g); }
 
   bool begin(uint64_t g, const Edid &edid, bool endpoint)
@@ -272,7 +274,8 @@ static void duplex()
     const auto a = submit(r.dma), b = submit(r.dma), capture = submit(mic);
     CHECK(ar_pump_free_slot(&r.dma) < 0 && !r.complete(g, capture));
     if (previous) CHECK(!r.complete(previous, old) && old.token != a.token && r.dma.in_flight == 2);
-    if (cycle < 2) r.video.revoke();  // mode switch, sleep
+    if (cycle == 0) r.video.revoke();  // mode switch
+    if (cycle == 1) r.sleep();         // the system sleeps: the ticket is due
     if (cycle == 2) r.plug(false);
     CHECK(!r.video.current(g) && !r.retire() && r.muted && r.clocks && r.lease);
     CHECK(r.complete(g, b) && !r.retire() && r.dma.in_flight == 1);

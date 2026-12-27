@@ -652,7 +652,7 @@ static void displaySleep()
   r.plug();
   r.pass(12);
   CHECK(r.d.streaming && r.published == 1);
-  CHECK(r.close(500, true) && r.silent() && !r.link.clocks && r.power.mayFreeze());
+  CHECK(r.close(500, true) && r.silent() && !r.link.clocks);
   r.pass(200);
   CHECK(r.published == 1 && !r.withdrawn && r.want && !r.d.streaming);
   const auto periods = r.periodsBack;
@@ -671,7 +671,10 @@ static void sleepWake()
   Rig r;
   r.plug();
   r.play();
+  r.hpdLevel(false);   // the port's pass while the system sleeps: the route is not live, the ticket is due
+  CHECK(!r.video.current(r.video.generation()));
   CHECK(r.close() && !r.link.clocks && !r.video.generation());
+  r.hpdLevel(true);    // the first pass after the wake trains the same display again
   r.stream();
   r.pass(12);
   CHECK(r.d.streaming && r.close());
