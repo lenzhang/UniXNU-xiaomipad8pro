@@ -6,6 +6,7 @@
 static inline EFI_STATUS PianoMenuWait(UINTN microseconds)
 {
     PianoGhWdtPing();
-    return gBS->Stall(microseconds);
+    /* 0: the panel work took the whole period (touch/pointer.c). */
+    return microseconds ? gBS->Stall(microseconds) : EFI_SUCCESS;
 }
 #endif

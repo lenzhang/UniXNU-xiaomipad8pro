@@ -9,7 +9,7 @@ AARCH64 = --target=aarch64-unknown-windows-msvc -mgeneral-regs-only -mno-implici
 MOCK = -Itest/uefi -DPIANO_GH_WDT_HOST
 MOCK_HEADERS = $(wildcard test/uefi/*.h test/uefi/*/*.h)
 GH_HEADERS = piano_gh_wdt.h
-GLUE_HEADERS = uefi_picker_glue.h apple_picker.h $(GH_HEADERS) $(MOCK_HEADERS)
+GLUE_HEADERS = uefi_picker_glue.h apple_picker.h guard/PianoTick.h $(GH_HEADERS) $(MOCK_HEADERS)
 DISK_HEADERS = uefi_picker_disk_detect.h $(MOCK_HEADERS)
 POGO_HEADERS = pogo_uefi_kb.h apple_picker.h test/uefi/Uefi.h
 SM8750_HEADERS = pogo_sm8750_backend.h $(POGO_HEADERS)
@@ -119,8 +119,8 @@ test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/piano-pointer-test $(OUT)/
 # would keep a spinning DXE alive forever (docs/boot-guard.md 2026-12-08 lead
 # review). The picker tick loop pings; nothing in the guard creates a timer.
 check-no-timer-ping:
-	@grep -q 'PianoGhWdtPing' uefi_picker_glue.c || { echo 'FAIL: the picker tick loop does not ping the guard'; exit 1; }
-	@if grep -nE 'EVT_TIMER|SetTimer|CreateEvent' piano_gh_wdt.h uefi_picker_glue.c; then \
+	@grep -q 'PianoMenuWait' uefi_picker_glue.c && grep -q 'PianoGhWdtPing' guard/PianoTick.h || { echo 'FAIL: the picker tick loop does not ping the guard'; exit 1; }
+	@if grep -nE 'EVT_TIMER|SetTimer|CreateEvent' piano_gh_wdt.h guard/PianoTick.h uefi_picker_glue.c; then \
 	  echo 'FAIL: the guard pings from a periodic timer event'; exit 1; fi
 	@echo 'PASS: the picker tick loop pings; the guard adds no periodic timer event'
 
