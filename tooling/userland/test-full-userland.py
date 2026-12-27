@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('full_userland', HERE / 'full-userland.py')
@@ -82,20 +83,19 @@ def refusal_tests(tmp):
         fu.IRLIB_PATH = saved
     repo = tmp / 'repo'
     repo.mkdir()
-    env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
-    for cmd in (['init', '-q'], ['add', '-A']):
-        (repo / 'f.txt').write_text('one\n')
-        subprocess.run(['git', '-C', str(repo), *cmd], check=True, env=env, capture_output=True)
-    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'one'], check=True, env=env, capture_output=True)
-    saved = fu.D
-    try:
-        fu.D = repo
+    # -C sets the working directory, but an exported GIT_DIR still selects the caller's refs.
+    env = dict(PATH=os.environ['PATH'], HOME=str(tmp), GIT_CONFIG_NOSYSTEM='1',
+               GIT_CEILING_DIRECTORIES=str(tmp.resolve()), GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+    (repo / 'f.txt').write_text('one\n')
+    for cmd in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'one']):
+        subprocess.run(['git', '-C', repo, *cmd], check=True, env=env, capture_output=True)
+    # source_state also launches Git, using its process environment.
+    with patch.dict(os.environ, env, clear=True), patch.object(fu, 'D', repo):
         check(fu.source_state(False)['dirty'] is False, 'a clean tree gives its commit')
         (repo / 'f.txt').write_text('two\n')
         check(refused(fu.source_state, False, match='uncommitted'), 'a tracked file with local changes: refused (copy rows read the worktree)')
         check(fu.source_state(True)['dirty'] is True, '--allow-dirty records that the tree was dirty')
-    finally:
-        fu.D = saved
 
 
 def classify_tests(tmp):
@@ -225,7 +225,8 @@ def argparse_ns(**kw):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='full-userland-test-') as tmp:
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    with patch.dict(os.environ, env, clear=True), tempfile.TemporaryDirectory(prefix='full-userland-test-') as tmp:
         tmp = Path(tmp)
         for name, fn in (('r', refusal_tests), ('cf', carry_file_tests), ('c', classify_tests), ('rec', record_tests), ('b', build_tests)):
             (tmp / name).mkdir()
