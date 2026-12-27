@@ -175,8 +175,9 @@ static void dm188(id<MTLDevice> device, char** argv)
                 draw(commands, state, texture, plain, MTLLoadActionLoad, nil, 0);
                 draw(commands, state, texture, plain, MTLLoadActionClear, nil, 0);
             });
-            expect(mixed.size() == 5 && mixed[1].target == mixed[0].target && mixed[2].target == mixed[0].sampled[0] &&
-                   mixed[3].target == mixed[0].target && mixed[4].target == mixed[2].target,
+            // A nine-row store can target padded staging memory. Identify the encodes by their source.
+            expect(mixed.size() == 5 && mixed[1].target == mixed[0].target && mixed[2].sampled[0] == mixed[0].target &&
+                   mixed[3].target == mixed[0].target && mixed[4].sampled[0] == mixed[0].target,
                    "dm188 only the drawn and cleared encoders store", mixed);
         }
     }
@@ -200,7 +201,7 @@ static void dm188(id<MTLDevice> device, char** argv)
             [encoder endEncoding];
         });
         expect(result.size() == (final == MTLStoreActionStore ? 2u : 1u) &&
-               (result.size() == 1 || result[1].target != result[0].sampled[0]),
+               (result.size() == 1 || (result[1].sampledCount && result[1].sampled[0] != result[0].target)),
                "dm188 only the kept clear is encoded", result);
     }
 
