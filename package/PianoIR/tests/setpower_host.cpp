@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>   // bzero, bcopy
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -62,8 +63,6 @@ static int failures, checks;
     }                                                       \
   } while (0)
 
-extern "C" void bzero(void *p, size_t n) { memset(p, 0, n); }
-extern "C" void bcopy(const void *s, void *d, size_t n) { memmove(d, s, n); }
 
 // ----------------------------------------------------------------------------- the hostkit mock definitions
 namespace {

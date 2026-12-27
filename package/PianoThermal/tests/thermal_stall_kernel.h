@@ -3,7 +3,11 @@
 // test_thermal_stall.py puts it in front of the source and leaves an empty file for every kernel header the source includes.
 // What matters to a stall passes through hostTouch(): each is a place where the thermal thread can stop.
 #pragma once
+#ifdef __aarch64__
 #include <arm_acle.h>
+#else
+#define __builtin_arm_dsb(domain) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
