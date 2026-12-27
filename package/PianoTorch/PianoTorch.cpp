@@ -2,23 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoTorch: piano's rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired channels together) for macOS 27,
-// native at EL1. Design, facts, the control path and the test plan: docs/drivers/torch.md. Facts and sources: FlashHw.h.
-//   piano-torch=1  a read-only survey, logged as "PianoTorch: ..." lines: the SPMI arbiter, the flash module's APID and its owner
-//                  EE, identity, enables, per-channel current/strobe/timer, clamp, thermal thresholds, status bytes, raw bytes.
-//                  The only store is the SPMI observer channel's read command (package/PianoPower/SpmiObserver.h).
-//   piano-torch=2  the survey, then torch control: writes only to that peripheral, only the registers of TorchCore.h's
-//                  allowlist, each read back; a time limit (piano-torch-timeout), the module's own fault and over-temperature
-//                  bits, the SoC (PianoThermal) and battery (PianoPower) temperatures; off on system sleep and shutdown. Control:
-//                  root or the console user via an IORegistry property (tooling/native/piano-torch) or another driver's callPlatformFunction
-//                  (PianoTorchClient.h); piano-torch-test=S lights it once for S seconds at boot (the attended first test).
-// With piano-torch omitted or set to 0, the driver declines in probe() and maps nothing.
-// Other arguments: piano-torch-ma (default 400 mA total, 2 x 200 mA, the lamp current of an on without its own),
-// piano-torch-max-ma (default 400 mA total, hard cap 400 mA total, 2 x 200 mA),
-// piano-torch-timeout=S (default 300, 10..1800), piano-torch-soc-max=C (default 85), piano-torch-batt-max=C (default 45),
-// piano-torch-delay=S (default 0), and piano-torch-probe=1 to replace the boot test with T4. The probe can add a spare-pair
-// window (piano-torch-probe-spare=1) or a timed FLASH pulse (piano-torch-flash=1). The separate piano-torch-ladder=1 mode
-// runs 100/200/300/400 mA total steps within the configured cap.
+// PianoTorch serves the rear PM8550 pair (FlashHw.h). Control is available at boot, the lamp starts off.
+// piano-torch=1 surveys only, 0 declines. Requests, including time limits, come through PianoTorchClient.h.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -46,7 +31,7 @@ volatile int32_t piano_torch_stage = 0;
 namespace {
 
 struct Args {
-  uint32_t level, ma, maxMa, timeout, test, delay, socMax, battMax, probe, probeSpare, flash, ladder;
+  uint32_t level;
 };
 Args gArgs;
 
@@ -56,25 +41,11 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
   return v;
 }
-uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 void readArgs()
 {
-  uint64_t level = kDefaultLevel;
-  if (!PE_parse_boot_argn("piano-torch", &level, sizeof level)) level = kDefaultLevel;
-  gArgs.level = bootLevelEnabled(level) ? uint32_t(level) : kDefaultLevel;
-  gArgs.maxMa = clampMa(bootArg("piano-torch-max-ma", kDefaultMaxMa), kHardMaxMa);
-  gArgs.ma = clampMa(bootArg("piano-torch-ma", kDefaultOnMa), gArgs.maxMa);
-  gArgs.timeout = clampArg(bootArg("piano-torch-timeout", 300), 10, kHardMaxSeconds);
-  gArgs.test = clampArg(bootArg("piano-torch-test", 0), 0, kProbeMaxSeconds);
-  gArgs.delay = clampArg(bootArg("piano-torch-delay", 0), 0, 600);
-  gArgs.socMax = clampArg(bootArg("piano-torch-soc-max", 85), 40, 105);
-  gArgs.battMax = clampArg(bootArg("piano-torch-batt-max", 45), 30, 60);
-  const char *args = PE_boot_args();
-  gArgs.probe = bootSwitchEnabled(args, "piano-torch-probe");
-  gArgs.probeSpare = bootSwitchEnabled(args, "piano-torch-probe-spare");
-  gArgs.flash = bootSwitchEnabled(args, "piano-torch-flash");
-  gArgs.ladder = bootSwitchEnabled(args, "piano-torch-ladder");
+  gArgs.level = bootArg("piano-torch", kDefaultLevel);
+  if (gArgs.level > 2) gArgs.level = 2;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -164,7 +135,6 @@ IOLock *gLock;
 Request gReq;
 Torch gTorch;          // under gLock
 bool gReady;           // level 2 control is up (under gLock)
-bool gBootDiagnostic;  // the boot diagnostic owns the lamp until its final read-back (under gLock)
 bool gPowerJoined;
 bool gWorker, gStopping;
 unsigned gPublishedMa;  // under gLock
@@ -276,71 +246,6 @@ void reportSurvey(const Survey &s)
        f.current ? "CURRENT-LIMIT " : "", f.voltage ? "LOW-SUPPLY" : "");
 }
 
-// The probe of a no-light failure (piano-torch-probe=1): a full dump before the first window and after the last, and between
-// them only the registers that changed (a diff against the previous dump), so the log stays readable. The probe runs once on
-// this driver's own thread; gProbeLast is its private state.
-Survey gProbeLast;
-Survey probeSnapshot(bool active)
-{
-  const Bus bus{&active, [](void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) {
-    IOLockLock(gLock);
-    const bool once = *static_cast<bool *>(ctx);
-    const bool ok = gTorch.operational() && (once ?
-        pianopower::spmiReadOnce(gIo, gApid.apid, reg, value, bytes) == pianopower::ReadResult::ok :
-        portRead(&gPort, reg, value, bytes));
-    IOLockUnlock(gLock);
-    return ok;
-  }};
-  return survey(bus, active);
-}
-void probeSnapFull(const char *when)
-{
-  gProbeLast = probeSnapshot(false);
-  note("probe dump %s (full, %u failed reads):", when, gProbeLast.failures);
-  reportSurvey(gProbeLast);
-}
-void probeSnapDiff(const char *label, const Survey &now)
-{
-  unsigned changed = 0, unreadable = 0;
-  for (unsigned row = 0; row < 256; row += 16) {
-    char line[16 * 10 + 1] = {};
-    size_t at = 0;
-    for (unsigned i = row; i < row + 16; ++i) {
-      if (!now.valid[i] || !gProbeLast.valid[i]) {
-        ++unreadable;
-        continue;
-      }
-      if (now.reg[i] == gProbeLast.reg[i]) continue;
-      ++changed;
-      const int wrote = snprintf(line + at, sizeof line - at, " %02x:%02x->%02x", i, gProbeLast.reg[i], now.reg[i]);
-      if (wrote > 0) at += size_t(wrote);
-    }
-    if (at) note("probe diff %s:%s", label, line);
-  }
-  note("probe diff %s: %u changed, %u bytes unavailable for comparison", label, changed, unreadable);
-  gProbeLast = now;
-}
-
-void formatChannels(uint8_t status1, uint8_t status3, uint8_t mask, char *out, unsigned size)
-{
-  if (!out || !size) return;
-  unsigned at = 0;
-  for (unsigned ch = 0; ch < kChannels4ch; ++ch) {
-    if (!(mask & (1u << ch))) continue;
-    const bool shorted = status1 & (1u << (2 * ch));
-    const bool open = status1 & (1u << (2 * ch + 1));
-    if (at) at += unsigned(snprintf(out + at, at < size ? size - at : 0, " "));
-    const bool expired = status3 & (1u << (2 * ch));
-    at += unsigned(snprintf(out + at, at < size ? size - at : 0, "ch%u[short=%u open=%u timer_expired=%u]",
-                            ch + 1, shorted, open, expired));
-    if (at >= size) {
-      out[size - 1] = 0;
-      return;
-    }
-  }
-  if (!at) snprintf(out, size, "none");
-}
-
 void summary(const Survey &s, const char *refusal, char *out, unsigned size)
 {
   if (!s.flash) {
@@ -363,9 +268,9 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
   }
   if (o.lit) {
     note("on: %u mA (2 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
-         o.ma, o.ma / 2, itargetForMa(o.ma), clampForMa(gArgs.maxMa), what, r.writes, r.readbacks, o.live.status1,
+         o.ma, o.ma / 2, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
-    if (askedMa && askedMa != o.ma) note("on: %u mA asked, %u mA set (the limit is %u mA, 5 mA steps a channel)", askedMa, o.ma, gArgs.maxMa);
+    if (askedMa && askedMa != o.ma) note("on: %u mA asked, %u mA set (the limit is %u mA, 5 mA steps a channel)", askedMa, o.ma, kHardMaxMa);
     return;
   }
   note("off (%s): %s; %u writes, %u read back%s", what, reasonName(o.reason), r.writes, r.readbacks, r.ok ? "" : "; A STEP FAILED");
@@ -403,8 +308,6 @@ void queueLocked(unsigned ma, unsigned seconds, const char *source)
 
 }  // namespace
 
-enum class ProbeResult { complete, alternate, stopped };
-
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoTorch : public IOService {
   OSDeclareDefaultStructors(PianoTorch)
@@ -412,10 +315,6 @@ class PianoTorch : public IOService {
   void run();
   bool surveyHardware();
   void serve();
-  void ladder();
-  void probe();
-  ProbeResult probeWindow(uint8_t mask, const char *label, bool flash = false);
-  void probeIdleSamples(uint8_t mask, const char *label, const char *phase);
   void offNow(Reason why, const char *what);
   static void thread(void *self, wait_result_t);
 
@@ -436,16 +335,14 @@ OSDefineMetaClassAndStructors(PianoTorch, IOService)
 IOService *PianoTorch::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if (!bootLevelEnabled(gArgs.level) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool PianoTorch::start(IOService *provider)
 {
   if (gLock || !IOService::start(provider)) return false;
-  note("start: piano-torch=%u ma=%u max=%u timeout=%u s test=%u s soc-max=%u C batt-max=%u C delay=%u probe=%u spare=%u flash=%u ladder=%u (PM8550 SID %u flash %#x, PPID %#x)",
-       gArgs.level, gArgs.ma, gArgs.maxMa, gArgs.timeout, gArgs.test, gArgs.socMax, gArgs.battMax, gArgs.delay, gArgs.probe,
-       gArgs.probeSpare, gArgs.flash, gArgs.ladder, kSid, kBase, kPpid);
+  note("start: piano-torch=%u (PM8550 SID %u flash %#x, PPID %#x)", gArgs.level, kSid, kBase, kPpid);
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
   setProperty("piano-torch", gArgs.level, 32);
   gLock = IOLockAlloc();
@@ -454,7 +351,7 @@ bool PianoTorch::start(IOService *provider)
     return false;
   }
   ownsLock_ = true;
-  gStopping = gBootDiagnostic = false;
+  gStopping = false;
   gTorch = {};
   gReq = {};
   gPublishedMa = 0;
@@ -539,13 +436,8 @@ constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
 
 void PianoTorch::run()
 {
-  uint64_t deadline;
-  clock_interval_to_deadline(gArgs.delay, NSEC_PER_SEC, &deadline);
   IOLockLock(gLock);
-  while (!gStopping && (!gTorch.operational() || mach_absolute_time() < deadline)) {
-    if (gTorch.operational()) IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
-    else IOLockSleep(gLock, &gReq, THREAD_UNINT);
-  }
+  while (!gStopping && !gTorch.operational()) IOLockSleep(gLock, &gReq, THREAD_UNINT);
   const bool surveyed = !gStopping && surveyHardware();
   IOLockUnlock(gLock);
   if (!surveyed) return;
@@ -583,328 +475,23 @@ void PianoTorch::run()
     return;
   }
   gPort.chnl = &gChnlIo;
-  GuardConfig g;
-  g.defaultS = gArgs.timeout;
-  g.socMaxDeci = int32_t(gArgs.socMax) * 10;
-  g.batteryMaxCenti = int32_t(gArgs.battMax) * 100;
-  const bool t4 = !gArgs.ladder && gArgs.probe && gArgs.test;
   IOLockLock(gLock);
   if (gStopping) {
     IOLockUnlock(gLock);
     return;
   }
-  gTorch.configure(portBus(gPort), g, gArgs.maxMa, t4 && gArgs.probeSpare);
+  gTorch.configure(portBus(gPort));
   gReady = true;
-  gBootDiagnostic = gArgs.ladder || t4;
   const Torch::Outcome o = gTorch.checkBootState(nowMs(), gSurvey);
   gTorch.describe(nowMs(), gState, sizeof gState);
   IOLockUnlock(gLock);
-  note("level 2: torch control on channels 1+2 at %u mA (at most %u), auto-off after %u s, off at SoC >= %u C or battery >= %u C; "
-       "writes only to PPID %#x, %u allowlisted registers",
-       gArgs.ma, gArgs.maxMa, gArgs.timeout, gArgs.socMax, gArgs.battMax, kPpid, unsigned(sizeof kWritable / sizeof kWritable[0]));
+  note("control: channels 1+2, up to %u mA total, PPID %#x", kHardMaxMa, kPpid);
   if (o.reason == Reason::bootFoundOn) logOutcome("it was lit when the driver started", o, 0);
   publishState(this);
-  if (gArgs.ladder) {
-    ladder();
-  } else if (t4) {
-    probe();   // replaces the single boot test with the T4 windows, dumps and polls
-  } else if (gArgs.test) {
-    note("test: on at %u mA for %u s (piano-torch-test)", gArgs.ma, gArgs.test);
-    IOLockLock(gLock);
-    if (!gReq.pending && gTorch.diagnosticAbort() == Reason::none)
-      queueLocked(gArgs.ma, gArgs.test, "the boot test");
-    IOLockUnlock(gLock);
-  }
-  IOLockLock(gLock);
-  gBootDiagnostic = false;
-  IOLockUnlock(gLock);
   serve();
 }
 
-// T4 uses the ordinary controlled torch path on each selected pair. Keep the samples and read-back labels tied to that pair.
-static void probeSample(uint8_t mask, const char *label, const char *phase, uint64_t elapsed,
-                        const Controller::Live &l, const Temperatures &t)
-{
-  char status[128] = "STATUS1=-- STATUS2=-- STATUS3=--", channels[128] = "";
-  char rt[96] = "--", module[4] = "--", en[4] = "--";
-  if (l.statusOk) {
-    snprintf(status, sizeof status, "STATUS1=%02x STATUS2=%02x STATUS3=%02x VPH_LOW=%u BCL=%u BOB_ILIM=%u/%u OTST=%u/%u BOB_THERM=%u",
-             l.status1, l.status2, l.status3, !!(l.status2 & kSts2VphLow), !!(l.status2 & kSts2BclIbat),
-             !!(l.status2 & kSts2BobIlimS1), !!(l.status2 & kSts2BobIlimS2), !!(l.status2 & kSts2Otst1),
-             !!(l.status2 & kSts2Otst2), !!(l.status2 & kSts2BobThermOverload));
-    formatChannels(l.status1, l.status3, mask, channels, sizeof channels);
-  }
-  if (l.rtOk)
-    snprintf(rt, sizeof rt, "%02x fault=%u ramp_up=%u ramp_down=%u", l.rt, !!(l.rt & kRtFault), !!(l.rt & kRtRampUpDone),
-             !!(l.rt & kRtRampDownDone));
-  if (l.moduleOk) snprintf(module, sizeof module, "%02x", l.moduleEn);
-  if (l.channelsOk) snprintf(en, sizeof en, "%02x", l.chanEn);
-  char flash[24], soc[24], battery[24];
-  temperatureText(t, flash, soc, battery, sizeof flash);
-  note("probe %s %s t+%llu ms: %s %s INT_RT_STS(0x10)=%s MODULE_EN=%s CHAN_EN=%s temp flash=%s SoC=%s battery=%s",
-       label, phase, (unsigned long long)elapsed, status, channels, rt, module, en, flash, soc, battery);
-}
-
-static Survey probeSettings()
-{
-  Survey s;
-  s.valid[kRegTimer0] = portRead(&gPort, kRegTimer0, &s.reg[kRegTimer0], 8);
-  s.valid[kRegModuleEn] = portRead(&gPort, kRegModuleEn, &s.reg[kRegModuleEn], 8);
-  s.valid[kRegTorchClamp] = portRead(&gPort, kRegTorchClamp, &s.reg[kRegTorchClamp], 1);
-  return s;
-}
-
-static void reportProbeSettings(uint8_t mask, const char *label, const Survey &s)
-{
-  const bool channels = s.valid[kRegTimer0], strobe = s.valid[kRegModuleEn], clamp = s.valid[kRegTorchClamp];
-  char ires[4] = "--", cl[4] = "--";
-  if (strobe) snprintf(ires, sizeof ires, "%02x", s.reg[kRegIres]);
-  if (clamp) snprintf(cl, sizeof cl, "%02x", s.reg[kRegTorchClamp]);
-  note("probe %s activation settings: IRESOLUTION=%s TORCH_CLAMP=%s", label, ires, cl);
-  for (unsigned ch = 0; ch < kChannels4ch; ++ch) {
-    if (!(mask & (1u << ch))) continue;
-    char timer[4] = "--", itarget[4] = "--", word[4] = "--";
-    if (channels) {
-      snprintf(timer, sizeof timer, "%02x", s.reg[kRegTimer0 + ch]);
-      snprintf(itarget, sizeof itarget, "%02x", s.reg[kRegItarget0 + ch]);
-    }
-    if (strobe) snprintf(word, sizeof word, "%02x", s.reg[kRegStrobe0 + ch]);
-    note("probe %s ch%u activation settings: TIMER=%s ITARGET=%s STROBE=%s (%s)", label, ch + 1, timer, itarget, word,
-         strobe ? strobeName(s.reg[kRegStrobe0 + ch]) : "unreadable");
-  }
-}
-
-void PianoTorch::probe()
-{
-  note("probe: T4 starts at %u mA (cap %u mA), %u s per torch window, spare=%u flash=%u",
-       maForItarget(itargetForMa(gArgs.ma)), gArgs.maxMa, gArgs.test, gArgs.probeSpare, gArgs.flash);
-  probeSnapFull("before all windows");
-  const ProbeResult a = probeWindow(kPianoChannelMask, "A ch1+2");
-  ProbeResult b = ProbeResult::complete;
-  if (a != ProbeResult::stopped && gArgs.probeSpare) b = probeWindow(kOtherChannelMask, "B ch3+4");
-  else if (gArgs.probeSpare) note("probe B ch3+4: skipped after window A stopped");
-  if (gArgs.flash) {
-    if (gArgs.maxMa < kProbeFlashMa)
-      note("probe FLASH ch1+2: skipped, %u mA exceeds the configured cap of %u mA", kProbeFlashMa, gArgs.maxMa);
-    else if (a == ProbeResult::complete && b == ProbeResult::complete)
-      probeWindow(kPianoChannelMask, "FLASH ch1+2", true);
-    else
-      note("probe FLASH ch1+2: skipped after a prior window stopped");
-  }
-  probeSnapFull("after all windows");
-  note("probe: T4 finished");
-}
-
-void PianoTorch::probeIdleSamples(uint8_t mask, const char *label, const char *phase)
-{
-  const uint64_t start = nowMs();
-  for (unsigned i = 0; i < 3; ++i) {
-    if (i) IOSleep(kProbePollMs);
-    const uint64_t now = nowMs();
-    const Temperatures t = readTemperatures(now);
-    IOLockLock(gLock);
-    const bool operational = gTorch.operational();
-    const Controller::Live live = operational ? gTorch.controller().live() : Controller::Live();
-    IOLockUnlock(gLock);
-    if (!operational) return;
-    probeSample(mask, label, phase, now - start, live, t);
-  }
-}
-
-ProbeResult PianoTorch::probeWindow(uint8_t mask, const char *label, bool flash)
-{
-  const unsigned duration = flash ? kProbeFlashMs : gArgs.test * 1000;
-  const unsigned interval = flash ? kPulsePollMs : kProbePollMs;
-  const unsigned ma = flash ? kProbeFlashMa : maForItarget(itargetForMa(gArgs.ma));
-  note("probe %s: next window %u mA total for %u ms", label, ma, duration);
-  probeIdleSamples(mask, label, "before");
-
-  const Temperatures temps = readTemperatures(nowMs());
-  IOLockLock(gLock);
-  const uint64_t start = nowMs();
-  const Torch::Outcome activation = gTorch.requestProbe(start, ma, duration, temps, mask, flash);
-  const uint64_t firstSample = nowMs();
-  // Copy settings during activation, before the short FLASH timer can expire.
-  Survey settings;
-  if (activation.steps.ok && activation.steps.writes) settings = probeSettings();
-  gTorch.describe(firstSample, gState, sizeof gState);
-  IOLockUnlock(gLock);
-  const auto reportActivation = [&] {
-    const StepResult &steps = activation.steps;
-    note("probe %s: activation %s; %u writes, %u read back%s", label,
-         activation.lit ? "on" : reasonName(activation.reason), steps.writes, steps.readbacks, steps.ok ? "" : "; A STEP FAILED");
-    if (steps.why) note("probe %s: activation failed reg %02x wanted %02x read %02x: %s", label,
-                        steps.failedReg, steps.failedWant, steps.failedGot, steps.why);
-    if (activation.sampled)
-      probeSample(mask, label, steps.writes ? "activation" : "preflight", firstSample - start, activation.live, temps);
-    if (steps.ok && steps.writes) reportProbeSettings(mask, label, settings);
-  };
-  Survey active;
-  if (!flash) {
-    if (activation.lit) active = probeSnapshot(true);
-    reportActivation();
-    publishState(this);
-  }
-
-  // Keep console writes out of the timed pulse. Four ticks fit between activation and explicit off, including the timer sample.
-  struct Reading { uint64_t elapsed; Controller::Live live; Temperatures temperatures; };
-  Reading pulse[kProbeFlashMs / kPulsePollMs];
-  unsigned pulseReadings = 0;
-  StepResult off = activation.cleanup;
-  Reason ended = activation.reason;
-  bool lit = activation.lit;
-  while (lit) {
-    const uint64_t now = nowMs();
-    const uint64_t next = start + (now - start) / interval * interval + interval;
-    const uint64_t wake = next < start + duration ? next : start + duration;
-    if (wake > now) IOSleep(unsigned(wake - now));
-    const uint64_t sample = nowMs();
-    const Temperatures t = readTemperatures(sample);
-    IOLockLock(gLock);
-    const Reason aborted = gTorch.diagnosticAbort();
-    const Torch::Outcome outcome = gTorch.poll(nowMs(), t);
-    gTorch.describe(nowMs(), gState, sizeof gState);
-    IOLockUnlock(gLock);
-    if (aborted != Reason::none) {
-      // The callback already ran the synchronous OFF. Do not resume this window on wake.
-      ended = aborted;
-      break;
-    }
-    if (outcome.sampled) {
-      if (!flash) probeSample(mask, label, "during", sample - start, outcome.live, t);
-      else if (pulseReadings < sizeof pulse / sizeof pulse[0]) pulse[pulseReadings++] = {sample - start, outcome.live, t};
-    }
-    off = outcome.steps;
-    ended = outcome.reason;
-    lit = outcome.lit;
-  }
-  if (flash) {
-    reportActivation();
-    for (unsigned i = 0; i < pulseReadings; ++i)
-      probeSample(mask, label, "during", pulse[i].elapsed, pulse[i].live, pulse[i].temperatures);
-  }
-
-  IOLockLock(gLock);
-  const Reason aborted = gTorch.diagnosticAbort();
-  const bool offUnconfirmed = gTorch.needsOff();
-  IOLockUnlock(gLock);
-  if (aborted != Reason::none) ended = aborted;
-  if ((activation.lit || activation.cleanedUp) && aborted == Reason::none) {
-    note("probe %s: explicit off (%s); %u writes, %u read back%s", label, reasonName(ended), off.writes, off.readbacks,
-         off.ok ? "" : "; OFF UNCONFIRMED");
-    if (off.why) note("probe %s: off failed reg %02x wanted %02x read %02x: %s", label,
-                      off.failedReg, off.failedWant, off.failedGot, off.why);
-  }
-  if (active.identity) probeSnapDiff(label, active);
-  if (!offUnconfirmed) probeIdleSamples(mask, label, "after");
-  char diff[40];
-  snprintf(diff, sizeof diff, "after %s", label);
-  if (!offUnconfirmed) probeSnapDiff(diff, probeSnapshot(false));
-  publishState(this);
-  const bool alternate = mask == kPianoChannelMask && !flash && ended == Reason::channelOpen && gArgs.probeSpare;
-  if (alternate && !offUnconfirmed) note("probe %s: open on factory pair, proceeding to the alternate-pair check", label);
-  if (offUnconfirmed) {
-    note("probe %s: stopped with OFF UNCONFIRMED", label);
-    return ProbeResult::stopped;
-  }
-  if (ended != Reason::test && !alternate) note("probe %s: stopped: %s", label, reasonName(ended));
-  if (alternate) return ProbeResult::alternate;
-  return ended == Reason::test ? ProbeResult::complete : ProbeResult::stopped;
-}
-
-static void logLadderSample(unsigned step, unsigned ma, const char *phase, unsigned elapsed,
-                            const Controller::Live &live, const Temperatures &t)
-{
-  char faults[80], channels[128];
-  char flashTemp[24], socTemp[24], batteryTemp[24];
-  formatFaults(decodeFaults(live.status1, live.status2, live.status3, kPianoChannelMask), faults, sizeof faults);
-  formatChannels(live.status1, live.status3, kPianoChannelMask, channels, sizeof channels);
-  temperatureText(t, flashTemp, socTemp, batteryTemp, sizeof flashTemp);
-  note("ladder poll: step=%u ma=%u phase=%s t+%u ms STATUS1=%02x %s INT_RT_STS(0x10)=%02x status2=%02x status3=%02x enables=%02x/%02x faults=%s temp flash=%s SoC=%s battery=%s%s",
-       step, ma, phase, elapsed, live.status1, channels, live.rt, live.status2, live.status3, live.moduleEn, live.chanEn, faults,
-       flashTemp, socTemp, batteryTemp, live.ok ? "" : " status unreadable");
-}
-
-// Each step runs for ten seconds lit and ten seconds dark. Either phase stops on the first fault or unreadable status.
-void PianoTorch::ladder()
-{
-  note("ladder: 10 s lit + 10 s dark per step, status/fault and temperatures every 500 ms; cap %u mA", gArgs.maxMa);
-  unsigned step = 0;
-  for (const unsigned ma : kLadderLevelsMa) {
-    if (ma > gArgs.maxMa) {
-      note("ladder: %u mA and higher steps skipped under the %u mA cap", ma, gArgs.maxMa);
-      return;
-    }
-    ++step;
-    const Temperatures t0 = readTemperatures(nowMs());
-    IOLockLock(gLock);
-    const uint64_t start = nowMs();
-    Torch::Outcome on;
-    on = gTorch.requestLadder(start, ma, t0);
-    gTorch.describe(start, gState, sizeof gState);
-    IOLockUnlock(gLock);
-    note("ladder step %u: request %u mA (2 x %u mA)", step, ma, ma / 2);
-    logOutcome("ladder lit", on, ma);
-    publishState(this);
-    if (!on.lit) {
-      note("ladder stopped at %u mA: %s", ma, reasonName(on.reason));
-      return;
-    }
-
-    uint64_t darkStart = 0;
-    for (unsigned elapsed = 0;; elapsed += kProbePollMs) {
-      const uint64_t now = nowMs(), due = start + elapsed;
-      if (now < due) IOSleep(unsigned(due - now));
-      const Temperatures t = readTemperatures(nowMs());
-      IOLockLock(gLock);
-      if (gTorch.diagnosticAbort() != Reason::none) {
-        IOLockUnlock(gLock);
-        return;
-      }
-      const uint64_t sample = nowMs();
-      const Torch::Outcome poll = gTorch.poll(sample, t, /*ladder=*/true);
-      darkStart = nowMs();
-      gTorch.describe(darkStart, gState, sizeof gState);
-      IOLockUnlock(gLock);
-      if (poll.sampled) logLadderSample(step, ma, "lit", unsigned(sample - start), poll.live, t);
-      if (poll.lit) continue;
-      logOutcome("ladder lit window", poll, 0);
-      publishState(this);
-      if (poll.reason != Reason::test || !poll.steps.ok) return;
-      break;
-    }
-
-    for (unsigned elapsed = 0; elapsed <= kLadderWindowMs; elapsed += kProbePollMs) {
-      const uint64_t now = nowMs(), due = darkStart + elapsed;
-      if (now < due) IOSleep(unsigned(due - now));
-      const Temperatures t = readTemperatures(nowMs());
-      IOLockLock(gLock);
-      if (gTorch.diagnosticAbort() != Reason::none) {
-        IOLockUnlock(gLock);
-        return;
-      }
-      const uint64_t sample = nowMs();
-      const Controller::Live live = gTorch.controller().live();
-      const Reason fault = ladderDarkFault(live, t, gTorch.config());
-      Torch::Outcome off;
-      if (fault != Reason::none) {
-        off = gTorch.turnOff(sample, fault);
-        gTorch.describe(sample, gState, sizeof gState);
-      }
-      IOLockUnlock(gLock);
-      logLadderSample(step, ma, "dark", unsigned(sample - darkStart), live, t);
-      if (fault != Reason::none) {
-        logOutcome("ladder dark window", off, 0);
-        publishState(this);
-        return;
-      }
-    }
-    note("ladder step %u complete: %u mA lit 10 s, dark 10 s", step, ma);
-  }
-  note("ladder complete: all levels passed without a fault or guard");
-}
-
-// The control loop: requests as they come; while lit, a poll every second (the time limit, the guard).
+// Requests wake the worker. Only a lit or unconfirmed lamp needs the one-second guard.
 void PianoTorch::serve()
 {
   uint64_t lastLogMs = 0;
@@ -938,9 +525,7 @@ void PianoTorch::serve()
     Torch::Outcome o;
     bool acted = false, polled = false;
     if (r.pending && gTorch.operational()) {
-      const bool test = !strcmp(r.source, "the boot test");
       o = gTorch.request(now, r.ma, r.seconds, t);
-      if (o.lit) gTorch.setTestMode(test);   // the boot test's end is logged as such; any later request is the user's
       acted = true;
     } else if (gTorch.operational() && (gTorch.lit() || gTorch.needsOff())) {
       o = gTorch.poll(now, t);
@@ -955,9 +540,9 @@ void PianoTorch::serve()
       char what[96];
       snprintf(what, sizeof what, "%s, %u mA %u s", r.source, r.ma, r.seconds);
       logOutcome(what, o, r.ma);
-      if (t.socValid || t.batteryValid)
-        note("temperatures: SoC %d.%d C%s, battery %d.%02d C%s", t.socDeci / 10, t.socDeci % 10, t.socValid ? "" : " (none)",
-             t.batteryCenti / 100, t.batteryCenti % 100, t.batteryValid ? "" : " (none)");
+      char flash[24], soc[24], battery[24];
+      temperatureText(t, flash, soc, battery, sizeof flash);
+      note("temperatures: flash %s, SoC %s, battery %s", flash, soc, battery);
       lastLogMs = now;
       lastStatus[0] = o.live.status1;
       lastStatus[1] = o.live.status2;
@@ -987,14 +572,8 @@ void PianoTorch::offNow(Reason why, const char *what)
   IOLockLock(gLock);
   gReq.pending = false;
   const bool act = gReady && (gTorch.lit() || gTorch.needsOff());
-  Torch::Outcome o;
-  if (act) {
-    const uint64_t now = nowMs();
-    o = gTorch.quiesce(now, why);
-    gTorch.describe(now, gState, sizeof gState);
-  } else {
-    gTorch.blockPower(why);
-  }
+  const Torch::Outcome o = gTorch.quiesce(nowMs(), why);
+  if (act) gTorch.describe(nowMs(), gState, sizeof gState);
   IOLockUnlock(gLock);
   if (act) {
     if (why == Reason::sleep && !o.steps.ok)
@@ -1062,14 +641,14 @@ IOReturn PianoTorch::setProperties(OSObject *properties)
   if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
   unsigned ma;
   if (OSNumber *n = OSDynamicCast(OSNumber, set)) ma = boundedRequest(n->unsigned64BitValue(), kHardMaxMa);
-  else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? gArgs.ma : 0;
+  else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? kOnMa : 0;
   else return kIOReturnBadArgument;
   OSObject *duration = d->getObject(kPropertySeconds);
   OSNumber *seconds = OSDynamicCast(OSNumber, duration);
   if (duration && !seconds) return kIOReturnBadArgument;
   IOLockLock(gLock);
-  const bool ready = gReady && gTorch.operational() && !gBootDiagnostic;
-  if (ready) queueLocked(ma, seconds ? boundedRequest(seconds->unsigned64BitValue(), gTorch.config().maxS) : 0, "setProperties");
+  const bool ready = gReady && gTorch.operational();
+  if (ready) queueLocked(ma, seconds ? boundedRequest(seconds->unsigned64BitValue(), UINT32_MAX) : 0, "setProperties");
   IOLockUnlock(gLock);
   return ready ? kIOReturnSuccess : kIOReturnNotReady;
 }
@@ -1090,14 +669,14 @@ IOReturn PianoTorch::callPlatformFunction(const OSSymbol *name, bool wait, void 
     return kIOReturnSuccess;
   }
   IOLockLock(gLock);
-  const bool ready = gReady && gTorch.operational() && !gBootDiagnostic;
+  const bool ready = gReady && gTorch.operational();
   if (ready) {
     if (set)
-      queueLocked(boundedRequest(uintptr_t(p1), kHardMaxMa), boundedRequest(uintptr_t(p2), gTorch.config().maxS),
+      queueLocked(boundedRequest(uintptr_t(p1), kHardMaxMa), boundedRequest(uintptr_t(p2), UINT32_MAX),
                   p3 ? static_cast<const char *>(p3) : "a driver");
     else {
       const bool lit = gReq.pending ? gReq.ma != 0 : gTorch.lit();
-      queueLocked(lit ? 0 : gArgs.ma, 0, p1 ? static_cast<const char *>(p1) : "a driver");
+      queueLocked(lit ? 0 : kOnMa, 0, p1 ? static_cast<const char *>(p1) : "a driver");
     }
   }
   IOLockUnlock(gLock);

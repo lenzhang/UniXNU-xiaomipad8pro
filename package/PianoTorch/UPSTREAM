@@ -56,3 +56,7 @@ Foreground production port, superseding the historical host-only comparison abov
   Caller privilege and current change notification adapted to PianoTorch. Upstream portions BSD-2-Clause-Patent,
   copyright (c) 2026 Leo Zhang and (c) 2026 yzddMr6 and contributors. Local portions GPL-2.0-or-later.
   See LICENSE.torch-upstream, LICENSE.project-upstream and UPSTREAM.torch with its sidecar.
+  drivers/soc/torch/TorchCore.h and tests/torch_host.cpp -> TorchCore.h and tests/pm8550.inc.
+  Adopt the final turn-on temperature sample, open/short decision and duration contract.
+  See NOTICE.full-torch-1227.md for revisions. Keep Piano's 400 mA pair, reported temperatures,
+  observer and power handling. The old diagnostic and host qualification sections above are historical.
