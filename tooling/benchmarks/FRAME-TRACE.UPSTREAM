@@ -32,7 +32,7 @@ fc83b45e7eafa1c785d87881a8370ae8b4d68cbd  how those are built
 3be4fafee65f7db8028a54941e79cd1db28661ae  a frame's GPU fence comes from FenceDone when it is learned late
 0af6ae3fe31cc3fbcfb8051e944fed0ece369783  the hold a swap waits for is the one outstanding at swap_submit
 3fe39c5969a990f0136e6fe93811991ce4d9c4d2  a frame's GPU time is that of the fence the display waited for
-f083c8bf6cd21d9a7a19f59d942cc86942feaf90  FrameInfo keys (Piano has them: GopFrameInfo.h)
+f083c8bf6cd21d9a7a19f59d942cc86942feaf90  FrameInfo keys (not taken: GopFrameInfo.h already sends the latch on the same transport, see below)
 531053498377c7f61d93f46b270ab65afb2ca750  Metal's command-buffer lifecycle (Metal's: not taken)
 1fefaf04197a07622a42ac3e3e955639b56b1023  metal-bench
 df90230892db03ea80a399a65ea51ae228a9e2ca  the clocks are paired by the counter that jobs write
@@ -48,3 +48,5 @@ Piano's own (GopDisplayHold.h), so its events are kinds 26 and 27 of the display
 The image's stager (configs/userland.toml) builds the tools; upstream's build.py is not taken.
 package/PianoA830/adreno830/A830FrameTrace.h (the GPU ring's trace point, with a sink for the host tests) and the host tests of
 A830Clock.h, GopFrameTrace.h and InjectMove.h are Piano's own.
+Piano's GopFrameInfo.h, on by default, names Presentation_time and Presentation_delta (and Requested_presentation with
+gop-relbufinfo=1) on the classic async reference and fills them from the latch. The donor also names Flags and CA_mode; Piano does not.
