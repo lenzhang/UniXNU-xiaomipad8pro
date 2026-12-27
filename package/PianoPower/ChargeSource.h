@@ -9,10 +9,12 @@
 #include <stdint.h>
 #include "ChargePolicy.h"
 #include "ChargeContract.h"
+#include "BatteryTelemetry.h"   // AdapterKind and classifyAdapter: the one classification for what macOS is shown
 
 namespace pianopower {
 
 constexpr int32_t kSourceOnlineMv = 4000;     // ChargePolicy.c ONLINE_MV
+constexpr uint32_t kDefaultRpMa = 500;        // the USB default: no current advertised beyond the data port's own
 
 // The partner is a USB device to us: a hub or a dock, also one that powers the tablet. UCSI partner type: 2 a device (UFP),
 // 4 a powered cable with one behind it.
@@ -53,6 +55,28 @@ class SourceOffer {
  private:
   uint32_t ma_ = 0;
 };
+
+// The adapter's kind for p.adapterKind (BatteryTelemetry.h), from the decision's own facts after fill() has put the type right
+// (a validated contract, a stale PD type, a dock) and the path the policy took. classifyAdapter is the one kind table; the family
+// code (PianoBattery.cpp) and the Description in macOS's AdapterDetails both come from that value.
+inline AdapterKind sourceKind(const PianoChargeInput &x, int path)
+{
+  if (x.physical_detach || (x.valid & PIANO_CHG_IN_OWN_BUS) || !(x.valid & PIANO_CHG_IN_BUS) || x.bus_mv < kSourceOnlineMv)
+    return AdapterKind::None;
+  if (x.valid & PIANO_CHG_IN_CONTRACT)
+    return x.contract_protocol == PIANO_CONTRACT_PPS ? AdapterKind::UsbPdPps : AdapterKind::UsbPd;
+  return classifyAdapter(path, (x.valid & PIANO_CHG_IN_TYPE) ? x.type : int32_t(PIANO_CHG_T_UNKNOWN), false, false, false);
+}
+
+// What a source without a PD contract is good for at 5 V: its advertisement above the USB default, else what its class gives. The
+// battery's, the board's and the user's limits do not change it. 0: a contract says it.
+inline uint32_t sourceMa(const PianoChargeInput &x, AdapterKind kind)
+{
+  if (kind == AdapterKind::None || kind == AdapterKind::UsbPd || kind == AdapterKind::UsbPdPps) return 0;
+  if ((x.valid & PIANO_CHG_IN_TYPEC) && x.typec_source && x.rp_ma > kDefaultRpMa) return x.rp_ma;
+  const uint32_t row = piano_charge_icl_5v_cap(piano_charge_class(x.type), 0, PIANO_CHG_ICL_5V_STOCK_MAX);
+  return row ? row : kDefaultRpMa;   // a type the firmware has not named yet
+}
 
 }  // namespace pianopower
 #endif
