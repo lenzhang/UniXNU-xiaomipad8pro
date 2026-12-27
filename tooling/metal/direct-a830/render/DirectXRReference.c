@@ -48,7 +48,7 @@ fold(enum gfx_xr_class format, int output, float *samples, unsigned count)
         const float *v = samples + i * 4;
         nir_def *input = nir_imm_vec4(&b, v[0], v[1], v[2], v[3]);
         nir_def *color = output >= 0 ? gfx_clamp_extended(&b, input, 0, output & 7, output & 8)
-                                    : gfx_decode_xr(&b, input, format, false, 0);
+                                    : gfx_decode_xr_sample(&b, input, format, false, 0, true);
         nir_store_output(&b, color, nir_imm_int(&b, 0));
     }
     while (nir_opt_constant_folding(b.shader)) {}

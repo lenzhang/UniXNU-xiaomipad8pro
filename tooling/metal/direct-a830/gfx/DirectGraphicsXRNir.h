@@ -2,17 +2,33 @@
 #pragma once
 
 #include "DirectGraphicsXR.h"
-#include "air.h"
 #include "nir_builder.h"
 #include "nir_lower_blend.h"
+
+// The sampler and raw image loads both supply normalized carrier lanes.
+static inline nir_def *
+gfx_xr_unbias(nir_builder *b, nir_def *sample, enum gfx_xr_class format, bool filtered, unsigned bits)
+{
+    const float scale = gfx_xr_codes(format);
+    if ((format & 3) == GFX_XR_BGRA && !filtered && bits == 32) {
+        // Round back to a UNORM16 lane, then discard its six padding bits.
+        // floor((lane + 0.5) / 64) needs only a multiply-add and floor.
+        nir_def *code = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, sample, scale), 0.5f / 64.0f));
+        return nir_fmul_imm(b, nir_fadd_imm(b, code, -384.0f), 1.0f / 510.0f);
+    }
+    // Preserve sub-code interpolation and avoid truncating a lane that
+    // has already been rounded to half precision.
+    return nir_fadd_imm(b, nir_fmul_imm(b, sample, scale / 510.0f), gfx_xr_minimum(false));
+}
 
 // Shared with the host differential test, which folds these NIR operations
 // on the sampled UNORM values computed from a Gen8 texture descriptor.
 static inline nir_def *
-gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gather, unsigned component)
+gfx_decode_xr_sample(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gather,
+                     unsigned component, bool filtered)
 {
     nir_def *sample = nir_f2f32(b, value);
-    nir_def *color = nir_fadd_imm(b, nir_fmul_imm(b, sample, gfx_xr_scale(format)), gfx_xr_bias());
+    nir_def *color = gfx_xr_unbias(b, sample, format, filtered, value->bit_size);
     nir_def *linear = color;
     if (format & GFX_XR_SRGB) {
         // Extended sRGB is odd and preserves highlights above one. Alpha
@@ -36,19 +52,25 @@ gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gat
     return nir_f2fN(b, color, value->bit_size);
 }
 
+// Storage-image loads (compiler.c) read individual texels.
+static inline nir_def *
+gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gather, unsigned component)
+{
+    return gfx_decode_xr_sample(b, value, format, gather, component, false);
+}
+
 // A colour (its channels from `first` on) in the range of an extended-range attachment: one that is only written,
 // or one that a blend or a framebuffer fetch works on.
 static inline nir_def *
 gfx_clamp_extended(nir_builder *b, nir_def *value, unsigned first, enum gfx_extended_range range, bool written)
 {
-    const float low = gfx_xr_minimum(range == GFX_RANGE_LINEAR);
-    const float high = gfx_xr_maximum(range == GFX_RANGE_LINEAR || (range == GFX_RANGE_SPLIT && written));
+    const struct gfx_xr_bounds limits = gfx_xr_limits(range, written);
     nir_def *channels[4];
     for (unsigned i = 0; i < value->num_components; ++i) {
         nir_def *x = nir_channel(b, value, i);
         channels[i] = first + i == 3 ? nir_fsat(b, x) :
-            nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, low, x->bit_size)),
-                     nir_imm_floatN_t(b, high, x->bit_size));
+            nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, limits.low, x->bit_size)),
+                     nir_imm_floatN_t(b, limits.high, x->bit_size));
     }
     return nir_vec(b, channels, value->num_components);
 }
@@ -129,6 +151,8 @@ gfx_decode_xr_texture(nir_builder *b, nir_tex_instr *tex, enum gfx_xr_class form
         return;
 
     b->cursor = nir_after_instr(&tex->instr);
-    nir_def *color = gfx_decode_xr(b, &tex->def, format, tex->op == nir_texop_tg4, tex->component);
+    const bool gather = tex->op == nir_texop_tg4;
+    const bool filtered = !gather && tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms;
+    nir_def *color = gfx_decode_xr_sample(b, &tex->def, format, gather, tex->component, filtered);
     nir_def_rewrite_uses_after(&tex->def, color);
 }
