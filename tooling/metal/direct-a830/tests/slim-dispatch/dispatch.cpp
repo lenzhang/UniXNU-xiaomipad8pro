@@ -16,6 +16,8 @@
 #include <numeric>
 #include <thread>
 
+#include <unistd.h>
+
 namespace {
 using namespace slim_dispatch;
 using namespace std::chrono_literals;
@@ -402,6 +404,77 @@ void logical_ends(Bench& bench, const Fixtures& fixtures)
         refused = true;
     }
     require(refused, "an end outside the batch is an error");
+
+    // With the clock packets in the stream: a copy at the seam belongs to the command buffer that begins there.
+    Bench native(MockOptions{.execute_endpoints = true});
+    const auto sum = native->compile(fixtures.add);
+    const auto x = native->allocate(4096), y = native->allocate(4096);
+    const std::vector<Engine::Batch::Dispatch> pair{add(sum, x, 0, x, 256, y, 0), add(sum, x, 0, x, 256, y, 1024)};
+    const std::vector<Engine::Batch::Blit> seam{copy(1, x, 0, y, 2048, 64)};
+    const std::array<size_t, 1> second{1};
+    native.finish(native.io->measure([&] { return timing::submit(*native.engine, pair, seam, 0, second); }).fence);
+    std::istringstream lines(native.io->last().stream);
+    std::string order;
+    for (std::string line; std::getline(lines, line);)
+        if (const auto op = line.substr(0, 6); op == "  op 3")
+            order += line[6] == '3' ? "launch " : line[6] == 'e' ? "clock " : line[6] == 'f' ? "call " : "";
+    require(order == "clock call launch clock clock call launch clock ", "the seam comes before its copy: " + order);
+}
+
+// A client's own pages: only a batch that can write them has to fetch them back, wherever in the batch the write is.
+void imports(Bench& bench, const Fixtures& fixtures)
+{
+    const auto pipeline = bench->compile(fixtures.add);
+    const size_t page = size_t(getpagesize());
+    const std::unique_ptr<void, decltype(&std::free)> pages(std::aligned_alloc(page, page), &std::free);
+    std::memset(pages.get(), 0, page);
+    const auto mine = bench->import_host_buffer(pages.get(), page);
+    const auto c = bench->allocate(4096);
+    const auto fetched = [&](const Engine::Batch& batch) {
+        const auto before = bench->try_compute_stats()->acquired_bytes;
+        bench.finish(bench.submit(batch));
+        return bench->try_compute_stats()->acquired_bytes - before;
+    };
+    Engine::Batch batch;
+    batch.dispatches = {add(pipeline, mine, 0, mine, 256, c, 0), add(pipeline, mine, 0, mine, 256, c, 1024)};
+    require(fetched(batch) == 0, "reads fetch nothing back");
+    batch.dispatches.push_back(add(pipeline, c, 0, c, 256, mine, 1024));
+    require(fetched(batch) == page, "a write after two reads does, once");
+}
+
+// What a batch leaves behind does not hold up the next: the same shape takes the same packets.
+void fresh_epoch(Bench& bench, const Fixtures& fixtures)
+{
+    const auto pipeline = bench->compile(fixtures.add);
+    const auto a = bench->allocate(65536), c = bench->allocate(65536);
+    const auto length = [&](size_t read, size_t write) {
+        Engine::Batch batch;
+        batch.dispatches = {add(pipeline, a, 0, a, 256, c, write), add(pipeline, c, read, a, 256, c, write + 256)};
+        bench.finish(bench.submit(batch));
+        return std::ranges::count(bench.io->last().stream, '\n');
+    };
+    const auto first = length(32768, 0);
+    require(length(256, 1024) == first, "a read of the last batch's result needs no barrier inside this one");
+}
+
+// A ring slot's copy packets grow when a longer copy comes to a place that held a short one.
+void growing(Bench& bench, const Fixtures&)
+{
+    const auto from = bench->allocate(65536), to = bench->allocate(65536);
+    for (size_t i = 0; i < floats(from).size(); ++i)
+        floats(from)[i] = float(i);
+    for (const uint32_t rows : {1u, 64u, 2u}) {
+        for (unsigned turn = 0; turn < queue_depth; ++turn) {
+            std::ranges::fill(floats(to), -1.f);
+            Engine::Batch batch;
+            for (size_t i = 0; i < 4; ++i)
+                batch.blits.push_back({0, {0, from, i * 16384, 16384}, {0, to, i * 16384, 16384}, 64, rows, 128, 256, 0});
+            bench.finish(bench.submit(batch));
+            for (size_t i = 0; i < 4; ++i)
+                for (size_t row = 0; row < rows; ++row)
+                    require(floats(to)[(i * 16384 + row * 256) / 4] == float((i * 16384 + row * 128) / 4), "every row arrives");
+        }
+    }
 }
 
 // The client drops every buffer once the batch is accepted, before the GPU has run it. Nothing may be handed out again until
@@ -545,7 +618,8 @@ constexpr Scenario scenarios[] = {
     {"single", single},           {"empty", empty},       {"interleaved", interleaved},     {"grids", grids},
     {"indirect", indirect},       {"aliases", aliases},   {"textures", textures},           {"xr-producer", xr_producer},
     {"xr-joined", xr_joined},     {"logical-ends", logical_ends}, {"released", released},   {"failed-prefix", failed_prefix},
-    {"delayed", delayed},         {"storage", storage},
+    {"delayed", delayed},         {"storage", storage},   {"imports", imports},         {"fresh-epoch", fresh_epoch},
+    {"growing", growing},
 };
 
 // ---- cost
