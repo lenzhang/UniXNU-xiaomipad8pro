@@ -16,3 +16,9 @@ its private `deployment` and/or rollback-restore `source` values; entries are ma
 replaced. `PIANO_USERLAND_RECORDS_LOCAL` selects another overlay, and `PIANO_GPT_DIR` overrides its `gpt_dir`. A selected record with an
 unresolved path stops before use. `PIANO_FAST_IO` optionally overrides the default `out/persist/maint-fast-io`; a missing FAST_IO binary is
 safe and only loses the hardware-SHA acceleration.
+
+Another unit comes from `PAD_INSTALL_UNITS`, a JSON object of label to record (`registry_unit` in `pad_install.py` lists the keys;
+others are ignored). Record the unit's measured `ram_run_top`: without it only an ESP that fits the smallest capacity is taken.
+The boot limit (240 s) runs from the last kernel console output, and a maintenance boot that left ABL fastboot gets one boot limit
+beyond its 100 s. `PAD_INSTALL_BOOT_TIMEOUT` and `PAD_INSTALL_MAINT_TIMEOUT`, when set, are the whole wait: set both for an
+unattended run. `--resume` qualifies a boot that answered after the wait ended.

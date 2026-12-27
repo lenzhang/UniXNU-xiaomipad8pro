@@ -49,9 +49,10 @@ what a builder, an installer and a user meet. The pages from [History](#history)
 
 ## What the installer meets
 
-- `pad_install.py` has no SKU gate and no `--unverified-ram`. It still refuses an ADT of mixed geometry (a window over another
-  capacity's DRAM run or `/pram`) and requires the ADT's static `/pram` to lie inside the unit's DDR run, which an FD before 0006
-  would use as it is.
+- `pad_install.py` has no SKU gate and no `--unverified-ram`. It checks the ADT's static values, which an FD before 0006 uses as
+  they are: DarwinBoot must parse the window request, and the window, `/pram` and the DRAM run must not overlap and must end inside
+  the unit's DDR run. A registry unit without a recorded `ram_run_top` is held to the smallest capacity's top, which the universal
+  ADT fits.
 - After each boot it confirms, it reads the probed plan from the live `/chosen` and writes one line to the run log, for example
   `Probed memory: DRAM 0x80000000 + 16384 MiB (DDR top 0xc00000000), L0 plan 1: window 0x880000000..0xbffc00000 (14332 MiB), 3
   bank(s), 3 excluded and 11 outside runs (... MiB adopted); unit DDR top 0xc00000000: matches`. A log line: it never stops an

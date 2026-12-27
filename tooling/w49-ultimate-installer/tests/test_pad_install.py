@@ -84,8 +84,7 @@ def fat32_read(image, expected_sha):
       'EFI/UniXNU/unixnu.toml': b'[boot]\\ndefault="macos-27.3"\\n[[entry]]\\nid="macos-27.3"\\ntype="xnu"\\npath="Payloads/k273/kernel.macho"\\n'}}
 def adt_of(cfg):
     # The ESP's ADT as make-piano-adt.py writes one for a RAM profile row: /chosen dram-base, dram-size and
-    # darwinboot-memory-size, and /pram. The real ram_profiles reads them: the installer takes the window's row only when the
-    # DRAM run and /pram are that row's too (window_profile).
+    # darwinboot-memory-size, and /pram. The real ram_profiles reads them for the installer's check_static_memory.
     def node(props, children=()):
         out = struct.pack('<II', len(props), len(children))
         for name, value in props:
@@ -638,8 +637,8 @@ finally:
 
     def test_preflight_rejects_image_cap_wrong_unit_and_checksum(self):
         for options, message in (({"count": 41}, "41 modules"), ({"lba": 123}, "not built for LBA"),
-                                 ({"window": 9000 * MIB}, "Unsupported DarwinBoot"),
-                                 ({"window": 12288 * MIB}, "Unsupported DarwinBoot"),
+                                 ({"window": 9001 * MIB}, "Unsupported DarwinBoot"),     # not whole 2 MiB blocks
+                                 ({"window": 13314 * MIB}, "Unsupported DarwinBoot"),    # above DarwinBoot's 13 GiB
                                  ({"window": 0}, "Unsupported DarwinBoot")):
             with self.subTest(options=options):
                 self.setup_image(**options)
@@ -694,24 +693,21 @@ finally:
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"RAM window ({name})", output)
 
-    def test_esp_adt_must_be_one_sku(self):
+    def test_esp_adt_geometry_must_fit_the_unit(self):
         """P1-3: the static line is read from the ADT's WHOLE geometry. On a 12 GB unit a 12g window over the 16 GB DRAM
         run and /pram (make-piano-adt.py --ram 16g --ram-window 0x23fc00000) is refused before anything is written, and so
-        is a 12g ADT whose /pram is another SKU's. The 12g ADT itself installs as before."""
+        is that run with the 12g /pram. The 12g ADT itself installs as before."""
         twelve, sixteen = ram_profiles.get("12g"), ram_profiles.get("16g")
         for dram, pram, text in (
-                (sixteen.run, sixteen.pram_base,
-                 f"a 12g window over another SKU's geometry: window {twelve.owned} is not 16g's 13308 MiB ({sixteen.owned:#x}); "
-                 "the window is 12g's but the DRAM run is 16g's"),
-                (twelve.run, sixteen.pram_base,
-                 f"a 12g window over another SKU's geometry: /pram at {sixteen.pram_base} is not 12g's {twelve.pram_base:#x}")):
+                (sixteen.run, sixteen.pram_base, f"/pram {sixteen.pram_base:#x} is above this unit's DDR run (top 0xb00000000)"),
+                (sixteen.run, twelve.pram_base, "DRAM run ends at 0xc00000000, above this unit's DDR run (top 0xb00000000)")):
             with self.subTest(text=text):
                 self.setUp()
                 self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
                 self.setup_image(window=twelve.owned, dram=dram, pram=pram)
                 rc, output = self.run_tool()
                 self.assertEqual(rc, 1, output)
-                self.assertIn(f"STOP: ESP ADT: {text}", output)
+                self.assertIn(f"STOP: ESP ADT {text}", output)
                 self.assertFalse(self.calls())
         self.setUp()
         self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
