@@ -26,6 +26,12 @@ int main()
 {
   const auto a = startup({});
   CHECK(a.panel && !a.panelEngines && !a.panelTrace && a.panelMode == 1);
+  CHECK(a.profileLevel == 1 && !a.pcc && a.nightShift);
+  for (unsigned level : {0u, 1u, 2u})
+    for (unsigned night : {0u, 1u}) {
+      const auto c = startup({{"piano-dpu-pcc", level}, {"native-gop-display-night-shift", night}});
+      CHECK(c.profileLevel == level && c.pcc == (night ? 0 : level) && c.nightShift == bool(night));
+    }
   CHECK(a.nativeRefresh && a.presentationRefresh && !a.idleRefusal() && a.idleRefusal(true));
   CHECK(a.idle.bits == (idle::kBitDark | idle::kBitStatic));
   CHECK(!panel::panelSleepDecline(a.panelMode, 1, 30));

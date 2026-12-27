@@ -22,7 +22,7 @@ struct SliceArgs {
   bool presentationRefresh = false;
   bool directScanout = false;
   refresh::PolicyConfig policy;
-  unsigned pcc = 0, pccEncode = 1, pccNegative = 0;
+  unsigned pcc = 0, profileLevel = 0, pccEncode = 1, pccNegative = 0;
   bool nightShift = false;
   bool pccTest = false;
   int32_t pccTestMilli[3] = {1000, 1000, 1000};
@@ -87,13 +87,11 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.policy.burstSwaps = argNumber("piano-dpu-refresh-burst", 2, 1, 8);
   args.policy.burstWindowMs = argNumber("piano-dpu-refresh-window", 250, 20, 5000);
   args.policy.dwellMs = argNumber("piano-dpu-refresh-dwell", 200, 50, 60000);
-  args.pcc = argNumber("piano-dpu-pcc", 0, 0, 2);
-  // args governance 2026-12-01: absent native-gop-display-night-shift is the installed 1 (NativeGopDisplay reads the
-  // same default); an explicit =0 keeps it off, and the two experiments still share the one PCC.
-  uint32_t nightShift = 1;
-  readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
-  args.nightShift = nightShift == 1;
-  if (args.nightShift) args.pcc = 0;   // the two experiments share one PCC
+  args.nightShift = argNumber("native-gop-display-night-shift", 1, 0, UINT32_MAX) == 1;
+  // Both sources share the worker's composed program. Keep the standalone
+  // writer off whenever Night Shift owns DSPP0/1, including during startup.
+  args.profileLevel = argNumber("piano-dpu-pcc", args.nightShift ? 1u : 0u, 0, 2);
+  args.pcc = args.nightShift ? 0 : args.profileLevel;
   // Light sleep retains the running bonded video path (the lit y12o
   // recovery). Keep the explicit M5 profile's trace and engine selection.
   uint32_t panelArg = 1;

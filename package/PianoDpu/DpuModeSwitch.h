@@ -4,7 +4,7 @@
 //   bool mmcxAtNomL1()                            the live MMCX level read, true only when it stands at NOM_L1 (vlvl 0x140); no vote is written
 //   mdpclock::Step stepMdpClock(uint64_t mdpHz)  the verified PLL0 step and, on error, the state of the restored clock
 #pragma once
-#include "DpuNightShift.h"
+#include "PanelColour.h"
 #include "DpuModes.h"
 #include "DpuMdpClock.h"
 #include "DpuPanel.h"
@@ -80,10 +80,7 @@ ColorReplay replayModePcc(Io &io, const LivePath &path, const pcc::PanelPcc &las
 {
   if (!path.ok || path.ctl < 0 || path.dspps != pcc::kPanelDspps || io.rd(ctlReg(unsigned(path.ctl), kCtlFlush)))
     return ColorReplay::unverified;
-  // The caller may have budgeted for 60 Hz. Both target and rollback
-  // replay need a complete frame of the timing that actually latched.
-  const uint32_t frameUs = uint32_t((uint64_t(path.link[0].period) * 1000000 + kPixelClockHz - 1) / kPixelClockHz);
-  if (timeoutUs < frameUs + 2000) timeoutUs = frameUs + 2000;
+  timeoutUs = pcc::latchBudget(path, timeoutUs);
   if (pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok) return ColorReplay::verified;
   if (io.rd(ctlReg(unsigned(path.ctl), kCtlFlush))) return ColorReplay::unverified;
   return pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok ? ColorReplay::restored : ColorReplay::unverified;
