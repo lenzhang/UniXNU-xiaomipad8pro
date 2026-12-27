@@ -45,12 +45,11 @@ struct PianoDpuCompressed {
   uint32_t metaOffset = 0, metaStride = 0, metaBytes = 0;
   constexpr bool operator==(const PianoDpuCompressed &) const = default;
 };
-class IOMemoryDescriptor;
 struct PianoDpuScanoutRequest {
   int (*read)(void *context, const OSObject *surface, IOMemoryMap *map, uint64_t offset, uint32_t stride);
   void *context;
   int error;                  // callback result
-  int (*decode)(void *, OSObject *, IOMemoryDescriptor *, const PianoDpuCompressed &) = nullptr;
+  int (*decode)(void *, OSObject *, OSObject *, const PianoDpuCompressed &) = nullptr;
 };
 // Optional second argument to PianoDpuScanout for the boot-gated snapshot diagnostic.
 // A sample is available only when the corresponding try-lock succeeded.
@@ -85,16 +84,9 @@ constexpr uintptr_t kPianoDpuFlipCursor = 5;
 // prevents an older provider from interpreting this selector as a base flip.
 constexpr uintptr_t kPianoDpuFlipCursorMove = 8;
 constexpr uint32_t kPianoDpuCursorMoveVersion = 2;
-// The fullscreen-video flip (docs/drivers/dpu.md, "YUV base plane, increment 2"): a PianoDpuVideoRequest. Inert unless piano-dpu-yuv=1
-// (both kexts read the boot-arg; NativeGopDisplay also mirrors it in machdep.piano_dpu_yuv). PianoDpu answers kPianoDpuFlipOff
-// without it, so a caller that asks anyway changes nothing. Default stays 0 until two-plane windowed 420v underlay exists: QuartzCore
-// 27.3 AppleDisplay::update_display_limits reads IOMFBYUVSupportKey once at display creation and detaches 1:1 windowed 420v.
+// Selector 6 serves a completed fullscreen NV12 surface on the VIG pair.
 constexpr uintptr_t kPianoDpuFlipVideo = 6;
 constexpr uint32_t kPianoDpuVideoVersion = 4;   // in flip.version (the direct request's is 2, the scale request's 3)
-constexpr char kPianoDpuYuvSwitch[] = "piano-dpu-yuv";
-constexpr uint32_t kPianoDpuYuvDefault = 0;   // the one compiled default of piano-dpu-yuv: both kexts read it (args-governed-defaults.txt)
-constexpr char kPianoDpuYuvSysctl[] = "piano_dpu_yuv";
-constexpr bool pianoDpuYuvEnabled(uint32_t arg) { return arg == 1; }
 constexpr uint32_t kPianoDpuCursorVersion = 1;
 constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
 constexpr uint32_t kPianoDpuScaleVersion = 3;

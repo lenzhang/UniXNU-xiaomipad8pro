@@ -3248,7 +3248,7 @@ static void testDirectCursor()
   CHECK(r.f.requestDirect(qa, &move) == kPianoDpuFlipShown);
 
   const unsigned flushes = r.dpu.flushWrites;
-  r.f.cfg.yuv = r.f.cfg.scaler = true;
+  r.f.cfg.scaler = true;
   PianoDpuVideoRequest video{};
   video.flip.size = sizeof video;
   video.flip.version = kPianoDpuVideoVersion;
@@ -4518,7 +4518,7 @@ static void testYuvCursorRoute()
   std::puts("PianoDpu YUV base: the cursor route takes the staged video program and refuses foreign pipes, formats and CSC/scaler state");
 }
 
-// ------------------------------------------------------------------------------------- piano-dpu-yuv: the fullscreen video flip
+// ------------------------------------------------------------------------------------- the fullscreen video flip
 // The programming trace of a BGRA session (flips, the cursor over them, the way back), as a hash: the same function runs on main's
 // sources (docs/drivers/dpu.md, increment 2: the switch at 0 changes no register write).
 static uint64_t traceHash(const std::vector<std::pair<uint64_t, uint32_t>> &writes)
@@ -4530,14 +4530,10 @@ static uint64_t traceHash(const std::vector<std::pair<uint64_t, uint32_t>> &writ
   }
   return h;
 }
-static uint64_t bgraSessionHash(bool yuvSwitch)
+static uint64_t bgraSessionHash()
 {
   Rig r;
-  (void)yuvSwitch;
   CHECK(readyCursor(r));
-#ifndef PIANO_DPU_YUV_MAIN
-  r.f.cfg.yuv = yuvSwitch;
-#endif
   FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), glyph(kXnuDramBase + 0x6000000, 65536);
   r.dpu.writes.clear();
   auto &timing = r.f.presentTiming;
@@ -4633,7 +4629,7 @@ static void testUbwcAdmission()
   Rig off, on;
   testLinearDirect(off);
   CHECK(on.ready());
-  CHECK(bgraSessionHash(false) == 0xa37b3ef99b3795faull);
+  CHECK(bgraSessionHash() == 0xa37b3ef99b3795faull);
 
   FakeSurface surface(0x8d0000000ull, kUbwcBytes);
   const auto valid = ubwcRequest(&surface);
@@ -5003,6 +4999,22 @@ static void testUbwcCursorAndStatus()
   {
     Rig r;
     CHECK(readyCursor(r));
+    FakeSurface frame(0x8d0000000ull, kUbwcBytes), icon(kXnuDramBase + 0x6000000, 65536);
+    auto u = ubwcRequest(&frame);
+    auto c = cursorReq(&icon);
+    c.flipFrame = true;
+    u.producerComplete = false;
+    CHECK(r.f.requestUbwc(u, &c) == kPianoDpuFlipFence && !frame.refs && !icon.refs);
+    u.producerComplete = true;
+    const auto writes = r.dpu.flushWrites;
+    CHECK(r.f.requestUbwc(u, &c) == kPianoDpuFlipShown && c.result == R::shown && r.f.current.ubwc);
+    CHECK(r.dpu.flushWrites == writes + 1 && r.f.cursorVisible());
+    r.f.revert("combined done");
+    CHECK(!frame.refs && !icon.refs);
+  }
+  {
+    Rig r;
+    CHECK(readyCursor(r));
     FakeSurface surface(0x8d0000000ull, kUbwcBytes), glyph(kXnuDramBase + 0x6000000, 65536);
     auto u = ubwcRequest(&surface);
     CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.current.ubwc);
@@ -5080,7 +5092,6 @@ static void testUbwcAfterScaling()
   }
 }
 
-#ifndef PIANO_DPU_YUV_MAIN
 struct VoteRecord {
   uint32_t hz, kbps;
   bool staged;
@@ -5114,7 +5125,6 @@ static void testUbwcAfterVideo()
 {
   Rig r;
   CHECK(readyCursor(r));
-  r.f.cfg.yuv = true;
   FakeSurface video(0x8c3000000ull, 1920ull * 1080 * 3 / 2), surface(0x8d0000000ull, kUbwcBytes);
   auto v = videoReq(&video);
   CHECK(r.f.requestVideo(v) == kPianoDpuFlipShown && r.f.videoStaged);
@@ -5161,23 +5171,14 @@ static void testVideoFlip()
   FakeSurface a(kXnuDramBase + 0x2000000, 0x400000), b(kXnuDramBase + 0x3000000, 0x400000), big(kXnuDramBase + 0x4000000, 0xb00000);
   FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
 
-  // The switch at 0: refused as off before anything is read or written, no vote, whatever the request carries.
+  // A legacy header cannot be interpreted as a two-plane handoff.
   {
     Rig r;
     CHECK(readyCursor(r));
-    gVoteRig = &r;
-    gVotes.clear();
-    r.f.cfg.videoVote = videoVoteHook;
-    const size_t before = r.dpu.writes.size();
-    auto v = videoReq(&a);
-    CHECK(r.f.requestVideo(v) == kPianoDpuFlipOff && r.dpu.writes.size() == before && gVotes.empty() && !r.f.videoStaged);
+    const auto before = r.dpu.writes.size();
     auto old = videoReq(&a);
     old.flip.version = kPianoDpuFlipVersion;
-    CHECK(r.f.requestVideo(old) == kPianoDpuFlipVersionMismatch);
-    auto nothing = videoReq(nullptr);
-    CHECK(r.f.requestVideo(nothing) == kPianoDpuFlipOff && r.dpu.writes.size() == before);
-    // BGRA sessions write the same with the switch off or on (and against main's sources: -DPIANO_DPU_YUV_MAIN, argument hash).
-    CHECK(bgraSessionHash(false) == bgraSessionHash(true));
+    CHECK(r.f.requestVideo(old) == kPianoDpuFlipVersionMismatch && r.dpu.writes.size() == before);
   }
 
   Rig r;
@@ -5185,7 +5186,6 @@ static void testVideoFlip()
   gVoteRig = &r;
   gVotes.clear();
   gVoteOk = true;
-  r.f.cfg.yuv = true;
   r.f.cfg.videoVote = videoVoteHook;
   // A frame that is no video leaves everything alone: no vote, no register write, the pipes still BGRA.
   {
@@ -5338,7 +5338,6 @@ static void testVideoFlip()
     CHECK(readyCursor(w));
     gVoteRig = &w;
     gVotes.clear();
-    w.f.cfg.yuv = true;
     w.f.cfg.videoVote = videoVoteHook;
     auto up = videoReq(&a);
     CHECK(w.f.requestVideo(up) == kPianoDpuFlipShown && w.f.videoStaged && gVotes.size() == 1);
@@ -5393,16 +5392,15 @@ static void testVideoFlip()
     d.f.clearYuvBase();
     CHECK(!d.f.directBasePlan().ok);
   }
-  std::puts("PianoDpu video: switch 0 refuses before any write, the video stages with vote up first, the cursor rides the staged route, "
+  std::puts("PianoDpu video: the video stages with vote up first, the cursor rides the staged route, "
             "every refusal and exit restores the BGRA program in one flip with the vote down after");
 }
-#endif
 
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
   if (argc > 1 && !std::strcmp(argv[1], "hash")) {   // the BGRA session's register-write hash (compared against main's sources)
-    std::printf("bgra-session-writes %016llx\n", (unsigned long long)bgraSessionHash(false));
+    std::printf("bgra-session-writes %016llx\n", (unsigned long long)bgraSessionHash());
     return failures != 0;
   }
   testTables();
@@ -5455,10 +5453,8 @@ int main(int argc, char **argv)
   testUbwcRecovery();
   testUbwcCursorAndStatus();
   testUbwcAfterScaling();
-#ifndef PIANO_DPU_YUV_MAIN
   testUbwcAfterVideo();
   testVideoFlip();
-#endif
   std::puts("PianoDpu UBWC: linear write trace, plane admission, split fetch, linear restoration and fail-soft recovery");
   testCursorRouteEpoch();
   testCursorReads();

@@ -1076,9 +1076,15 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     gFlipper.requestScale(*r, kind == kPianoDpuScalePrepare);
   else if (video)
     gFlipper.requestVideo(*static_cast<PianoDpuVideoRequest *>(request));
-  else if (ubwc)
-    gFlipper.requestUbwc(*static_cast<flip::UbwcRequest *>(request));
-  else
+  else if (ubwc) {
+    auto *cursor = static_cast<PianoDpuCursorRequest *>(directCursor);
+    if (cursor && cursor->frame.size < sizeof(*cursor))
+      r->result = kPianoDpuFlipVersionMismatch;
+    else {
+      gFlipper.requestUbwc(*static_cast<flip::UbwcRequest *>(request), cursor);
+      if (cursor) cursor->usingBoot = !gFlipper.quarantined() && !gFlipper.current.surface;
+    }
+  } else
     gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete, cursorVisible != nullptr);
   if (cursorVisible)
     *cursorVisible = r->result == kPianoDpuFlipShown && gFlipper.cursorVisible();
@@ -1348,10 +1354,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
                                            hardwarePair, unsigned(pianodpd::streamProfile(bootArg)));
   cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
   cfg.dpHoldsScanout = dp::dpScanoutBlocksDirect;
-  // piano-dpu-yuv (default 0): the fullscreen 420v on the base VIG pair and its MM0 vote. Without it requestVideo answers Off.
-  cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, kPianoDpuYuvDefault));
-  cfg.videoVote = cfg.yuv ? voteVideoBandwidth : nullptr;
-  if (cfg.yuv) note("B1b: piano-dpu-yuv=1: a fullscreen 420v is served on the base VIG pair (docs/drivers/dpu.md, increment 2)");
+  cfg.videoVote = voteVideoBandwidth;
   cfg.flush = bootArg("piano-dpu-flush", 0);
   cfg.underrun = bootArg("piano-dpu-underrun", 1) != 0;
   cfg.latchMs = bootArg("piano-dpu-latch", 50);

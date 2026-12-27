@@ -185,7 +185,7 @@ struct Target {
   uint32_t base = uint32_t(kSplash), stride = kSplashStride;
   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
   overlay::BaseSize scale{};
-  // The fullscreen NV12 video (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): the luma extent (empty: the BGRA
+  // The fullscreen NV12 video (docs/drivers/dpu.md "YUV base plane, increment 2"): the luma extent (empty: the BGRA
   // base above), base/stride then address plane 0 and base1/stride1 plane 1 (the interleaved CbCr).
   overlay::BaseSize video{};
   uint32_t base1 = 0, stride1 = 0;
@@ -318,7 +318,6 @@ struct Config {
   bool irq = true;            // piano-dpu-irq: the vsync interrupt (else CTL_FLUSH polled every ~1 ms)
   bool directScanout = false;
   bool scaler = false;
-  bool yuv = false;           // piano-dpu-yuv=1: PianoDpuVideoRequest serves a fullscreen 420v on the base VIG pair (default off: refused)
   // MM0 bandwidth for the video fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps the NV12 fetch to add on top
   // of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host rigs without one).
   bool (*videoVote)(uint32_t hz, uint32_t kbps) = nullptr;
@@ -575,7 +574,7 @@ class Flipper {
   scaler::Registers inheritedScaler[2];
   bool scalerSaved = false, scalerStaged = false, scalerRefusalLogged = false;
   bool videoNoted = false;           // the first video flip's register words were logged
-  bool videoStaged = false;          // the pipes carry the NV12 video program (piano-dpu-yuv): the BGRA words are restored by the next flip
+  bool videoStaged = false;          // the pipes carry the NV12 video program: the BGRA words are restored by the next flip
   bool ubwcStaged = false;           // UBWC may be active or pending until a linear restore latches
   uint32_t videoVotedKBps = 0;       // the video fetch the MM0 vote holds now (0: the base vote alone)
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
@@ -1767,7 +1766,7 @@ class Flipper {
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r, keepCursor);
   }
 
-  uint32_t requestUbwc(UbwcRequest &u)
+  uint32_t requestUbwc(UbwcRequest &u, PianoDpuCursorRequest *cursor = nullptr)
   {
     auto &r = u.flip;
     r.latchUs = r.workUs = 0;
@@ -1776,6 +1775,14 @@ class Flipper {
     if (r.surface && !u.producerComplete) return r.result = kPianoDpuFlipFence;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy() || directBusy()) return r.result = kPianoDpuFlipPaused;
+    if (cursor) {
+      if (!r.surface || !cursor->flipFrame || cursor->op != PianoDpuCursorOp::update)
+        return r.result = kPianoDpuFlipCursorRefused;
+      r.result = kPianoDpuFlipCursorRefused;
+      if (requestCursor(*cursor, false, &u) != PianoDpuCursorResult::shown && r.result == kPianoDpuFlipShown)
+        r.result = kPianoDpuFlipCursorRefused;
+      return r.result;
+    }
     return r.surface ? flipSurface(r, u.producerComplete, nullptr, nullptr, nullptr, &u.plane) : toBoot(r);
   }
 
@@ -2114,7 +2121,7 @@ class Flipper {
     return r.glyph.surface ? mapCursor(r, next, positionOnly) : R::shown;
   }
 
-  CursorResult requestCursor(PianoDpuCursorRequest &r, bool positionOnly = false)
+  CursorResult requestCursor(PianoDpuCursorRequest &r, bool positionOnly = false, UbwcRequest *compressed = nullptr)
   {
     using R = CursorResult;
     resetCursorOutcome(r);
@@ -2141,10 +2148,12 @@ class Flipper {
     const bool moved = overlay::cursorMoved(cursorShown, next, mask);
     r.result = R::shown;
     if (r.flipFrame) {
-      if (flipSurface(r.frame, r.producerComplete, &next, &r.result) != kPianoDpuFlipShown) {
-        const auto reason = r.frame.result == kPianoDpuFlipFault ? R::fault :
-                            r.frame.result == kPianoDpuFlipUnderrun ? R::underrun :
-                            r.frame.result == kPianoDpuFlipLatch && r.result == R::shown ? R::latch :
+      auto &base = compressed ? compressed->flip : r.frame;
+      if (flipSurface(base, compressed ? compressed->producerComplete : r.producerComplete, &next, &r.result,
+                      nullptr, compressed ? &compressed->plane : nullptr) != kPianoDpuFlipShown) {
+        const auto reason = base.result == kPianoDpuFlipFault ? R::fault :
+                            base.result == kPianoDpuFlipUnderrun ? R::underrun :
+                            base.result == kPianoDpuFlipLatch && r.result == R::shown ? R::latch :
                             r.result == R::shown ? R::frame : r.result;
         return refuseCursor(reason);
       }
@@ -2346,7 +2355,7 @@ class Flipper {
     return base;
   }
 
-  // ------------------------------------------------------------------------------------------ the fullscreen video (piano-dpu-yuv)
+  // ------------------------------------------------------------------------------------------ the fullscreen video
   uint32_t hzNow() const
   {
     return framePeriodUs ? uint32_t((1000000ull + framePeriodUs / 2) / framePeriodUs) : modes::kInheritedModeHz;
@@ -2384,8 +2393,8 @@ class Flipper {
     videoNoted = true;
     return ok;
   }
-  // A video request: a 420v surface onto the base VIG pair (docs/drivers/dpu.md, "YUV base plane, increment 2"). Refused as kPianoDpuFlipOff
-  // without piano-dpu-yuv=1. Any refusal after the video was staged restores the BGRA base program in a flip of its own (the result still
+  // A video request: a 420v surface onto the base VIG pair (docs/drivers/dpu.md, "YUV base plane, increment 2").
+  // Any refusal after the video was staged restores the BGRA base program in a flip of its own (the result still
   // names the refusal), so a refused frame never leaves the pipes on a video the caller no longer presents. surface == nullptr: toBoot.
   uint32_t requestVideo(PianoDpuVideoRequest &v)
   {
@@ -2393,7 +2402,6 @@ class Flipper {
     v.routeReason = 0;
     r.latchUs = r.workUs = 0;
     if (r.size < sizeof(v) || r.version != kPianoDpuVideoVersion) return r.result = kPianoDpuFlipVersionMismatch;
-    if (!cfg.yuv) return r.result = kPianoDpuFlipOff;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (!r.surface) return toBoot(r);
