@@ -78,11 +78,10 @@ constexpr bool planarInputFits(const InputPlane (&planes)[3], uint32_t width, ui
   return true;
 }
 
-// The installed profile and an override can both enable a lane. Conflicting or malformed settings leave it off.
+// Iris offers these codecs by default. Scan every occurrence so a merged recipe never overrides a disable.
 template <unsigned N> inline bool bootEnabled(const char *args, const char (&key)[N])
 {
   constexpr int keyLength = N - 1;
-  bool enabled = false;
   while (*args) {
     while (*args == ' ' || *args == '\t') ++args;
     const char *end = args;
@@ -91,11 +90,10 @@ template <unsigned N> inline bool bootEnabled(const char *args, const char (&key
     if (length >= keyLength && __builtin_memcmp(args, key, keyLength) == 0 &&
         (length == keyLength || args[keyLength] == '=')) {
       if (length != keyLength + 2 || args[keyLength + 1] != '1') return false;
-      enabled = true;
     }
     args = end;
   }
-  return enabled;
+  return true;
 }
 inline bool bootEnabled(const char *args) { return bootEnabled(args, "piano-video-enc"); }
 inline bool vtBootEnabled(const char *args)
