@@ -52,8 +52,8 @@ override HOST_CC := $(LLVM)/clang
 override HOST_FLEX := /usr/bin/flex
 override HOST_BISON := /usr/bin/bison
 override HOST_GM4 := /usr/bin/m4
-override LINUX_HOST_CFLAGS := -I$(CROSS)/include -I$(APPLE_TOOLS)/cctools-dev/include \
-  -idirafter $(APPLE_TOOLS)/cctools-dev/include/foreign -include bsd/stdlib.h -include bsd/unistd.h -D__private_extern__=extern
+override LINUX_HOST_CFLAGS := -I$(APPLE_TOOLS)/cctools-dev/include \
+  -idirafter $(APPLE_TOOLS)/cctools-dev/include/foreign -idirafter $(CROSS)/include -include bsd/stdlib.h -include bsd/unistd.h -D__private_extern__=extern
 override LINUX_HOST_LIBS := $(APPLE_TOOLS)/cctools-dev/lib/libmacho.a $(APPLE_TOOLS)/cctools-dev/lib/libstuff.a -lbsd -lmd -luuid
 
 # Not on Linux, and not used by this kernel: static analyser, CTF type data, documentation, host code signing

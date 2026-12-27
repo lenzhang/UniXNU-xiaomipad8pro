@@ -79,7 +79,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(TOOL.clang_arguments(args, 'clang++'), args + TOOL.HOST + TOOL.HOST_INCLUDE + ['-stdlib=libc++', '-lcrypto'])
         self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x']), ['x.o', '-o', 'x', '-lcrypto'])
         got = self.run_tool('clang', '-c', 'x.c').splitlines()
-        self.assertEqual((got[:2], got[-2:]), (['-c', 'x.c'], ['-isystem', str(self.top / 'include')]))
+        self.assertEqual((got[:2], got[-2:]), (['-c', 'x.c'], ['-idirafter', str(self.top / 'include')]))
 
     def test_commoncrypto_on_openssl_gives_the_macs_digests(self):
         """On Linux against libcrypto; on a Mac the header's names go to a stand-in for it."""
