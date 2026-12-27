@@ -6,7 +6,9 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
+#include <vector>
 
 namespace {
 using namespace pianotorch;
@@ -320,88 +322,141 @@ void testSpmiWriteFaults()
   }
 }
 
-// Host-only event adapter. System sleep maps to PianoTorch::offNow. Display-only
-// suspend and client loss exercise the teardown contract through this fixture.
+// Host-only event adapter. A foreground snapshot comes from the fixture, never
+// from CLI arguments. Use fresh generations even for a returning user or app.
+struct Owner {
+  unsigned session, client;
+  bool operator==(const Owner &) const = default;
+};
+
+constexpr Owner foreground{1, 1};
 enum class StopEvent { displaySuspend, systemSuspend, clientDisconnect };
 
 class HostLifecycle {
  public:
-  // Each login or switch gets a fresh generation, even for the same UID.
-  // qualifiedMa is a fake observation, never a statement about a real LED.
-  HostLifecycle(Torch &torch, std::array<unsigned, 2> qualifiedMa) : torch_(torch), qualifiedMa_(qualifiedMa) {}
+  // These observations exist only in memory. There is no qualified board table.
+  struct Proof {
+    unsigned ma;
+    bool electrical, optical;
+  };
 
-  bool queue(unsigned ma, unsigned session = 1)
+  HostLifecycle(Torch &torch, std::initializer_list<Proof> proof) : torch_(torch), proof_(proof) {}
+
+  bool queue(Owner caller, unsigned ma, unsigned seconds = 0)
   {
-    if (!clientConnected_ || !torch_.operational()) return false;
-    if (ma && (!session || (pending_ && !*pending_) ||
-               std::find(qualifiedMa_.begin(), qualifiedMa_.end(), ma) == qualifiedMa_.end())) return false;
-    pending_ = ma;
-    pendingSession_ = session;
+    if (!torch_.operational()) return false;
+    if (ma) {
+      if (!caller.session || !caller.client || caller != current_ || (pending_ && !pending_->ma)) return false;
+      // Match the programmed total, including the configured ceiling and
+      // two-channel quantization. Qualification does not transfer between levels.
+      ma = maForItarget(itargetForMa(clampMa(ma, torch_.maxMa())));
+      if (std::none_of(proof_.begin(), proof_.end(), [ma](const Proof &p) {
+            return p.ma == ma && p.electrical && p.optical;
+          })) return false;
+    }
+    pending_ = Request{caller, ma, seconds};
     return true;
   }
 
-  Torch::Outcome dispatch(uint64_t now, unsigned console = 1)
+  // Run on foreground changes as well as worker wakes. Recheck after any
+  // scheduling delay. A new owner never inherits an activation or a refresh.
+  Torch::Outcome dispatch(uint64_t now, Owner current, const Temperatures &t = {})
   {
-    // Inject the current console at execution, after any scheduling delay.
-    // A lost owner cancels even a pending refresh. Admin OFF needs no owner.
-    const bool revoked = activeSession_ && activeSession_ != console;
-    const bool stale = pending_ && *pending_ && pendingSession_ != console;
-    const auto ma = pending_;
+    const auto request = pending_;
     pending_.reset();
-    Torch::Outcome result;
-    if (revoked || (ma && !*ma)) result = torch_.request(now, 0, 0, {});
-    else if (!ma || stale) result = torch_.poll(now, {});
-    else result = torch_.request(now, *ma, 0, {});
-    activeSession_ = result.lit ? console : 0;
-    return result;
+    const bool revoked = torch_.lit() && current != current_;
+    current_ = current;
+    if (revoked || (request && !request->ma)) return torch_.request(now, 0, 0, t);
+    if (!request || request->owner != current || torch_.needsOff()) return torch_.poll(now, t);
+    return torch_.request(now, request->ma, request->seconds, t);
   }
 
   Torch::Outcome stop(uint64_t now, StopEvent event)
   {
+    if (event == StopEvent::clientDisconnect) return dispatch(now, {});
     pending_.reset();
-    activeSession_ = 0;
-    if (event == StopEvent::clientDisconnect) {
-      clientConnected_ = false;
-      return torch_.request(now, 0, 0, {});
-    }
+    current_ = {};
     return torch_.quiesce(now, Reason::sleep);
   }
 
-  void resume() { torch_.resume(); }
-  void connect() { clientConnected_ = true; }
-
  private:
+  struct Request {
+    Owner owner;
+    unsigned ma, seconds;
+  };
   Torch &torch_;
-  const std::array<unsigned, 2> qualifiedMa_;
-  unsigned pendingSession_ = 0, activeSession_ = 0;
-  std::optional<unsigned> pending_;
-  bool clientConnected_ = true;
+  const std::vector<Proof> proof_;
+  Owner current_ = foreground;
+  std::optional<Request> pending_;
 };
 
-void testConsoleRace()
+void testForegroundLevels()
 {
   FlashPmic pmic;
   Torch torch(pmic.bus(), {}, kDefaultMaxMa);
   HostLifecycle dark(torch, {});
-  CHECK(!dark.queue(100));
-  HostLifecycle host(torch, {100});
-  CHECK(!host.queue(200) && !host.queue(100, 0));
-  CHECK(host.queue(100));
-  // User switch between admission and the worker. No transient light either.
-  CHECK(!host.dispatch(2, 2).lit && pmic.peakUa == 0 && pmic.writeAttempts == 0);
+  for (unsigned ma : {20u, 50u, 100u, 200u, 300u, 400u, UINT32_MAX}) CHECK(!dark.queue(foreground, ma));
+  CHECK(!dark.dispatch(1, foreground).lit);
+  HostLifecycle partial(torch, {{100, true, false}, {200, false, true}});
+  CHECK(!partial.queue(foreground, 100) && !partial.queue(foreground, 200));
+  CHECK(!partial.dispatch(2, foreground).lit);
+  CHECK(!pmic.writeAttempts && !pmic.peakUa);
   checkOff(pmic, torch);
-  CHECK(!host.dispatch(3, 1).lit && !pmic.writeAttempts);
-  CHECK(host.queue(100, 2) && host.dispatch(4, 2).lit);
-  CHECK(pmic.currentUa() == 100000 && pmic.reg[kRegChanEn] == kPianoChannelMask);
-  CHECK(host.queue(100, 2));
-  checkTeardown(pmic, torch, host.dispatch(5, 3), Reason::user);
-  CHECK(!host.dispatch(6, 2).lit);
-  CHECK(host.queue(100, 3) && host.dispatch(7, 3).lit);
-  checkTeardown(pmic, torch, host.dispatch(8, 0), Reason::user);  // logout
-  CHECK(host.queue(100, 4) && host.dispatch(9, 4).lit);
-  CHECK(host.queue(100, 4) && host.queue(0, 0) && !host.queue(100, 4));
-  checkTeardown(pmic, torch, host.dispatch(10, 4), Reason::user);
-  CHECK(!host.dispatch(11, 4).lit);
+
+  Torch capped(pmic.bus(), {}, 95);
+  HostLifecycle wrongLevel(capped, {{100, true, true}});
+  CHECK(!wrongLevel.queue(foreground, 100));
+  CHECK(!wrongLevel.dispatch(3, foreground).lit && !pmic.peakUa && !pmic.writeAttempts);
+  HostLifecycle effective(capped, {{90, true, true}});
+  CHECK(effective.queue(foreground, 100) && effective.dispatch(4, foreground).ma == 90);
+  CHECK(pmic.currentUa() == 90000 && pmic.peakUa == 90000);
+  CHECK(effective.queue({}, 0));
+  checkTeardown(pmic, capped, effective.dispatch(5, {}), Reason::user);
+}
+
+void testConsoleRace()
+{
+  // Switch user, background the client within the same session, lock or log out.
+  for (Owner next : {Owner{2, 1}, Owner{1, 2}, Owner{1, 0}, Owner{}}) {
+    FlashPmic pmic;
+    Torch torch(pmic.bus(), {}, kDefaultMaxMa);
+    HostLifecycle host(torch, {{100, true, true}});
+    CHECK(!host.queue(next, 100) && !host.queue(foreground, 200));
+    CHECK(host.queue(foreground, 100));
+    CHECK(!host.dispatch(2, next).lit && !pmic.peakUa && !pmic.writeAttempts);
+    CHECK(!host.queue(foreground, 100) && !host.queue({}, 100));
+    CHECK(!host.dispatch(3, foreground).lit && !pmic.writeAttempts);
+    checkOff(pmic, torch);
+
+    CHECK(host.queue(foreground, 100) && host.dispatch(4, foreground).lit);
+    CHECK(pmic.currentUa() == 100000 && pmic.reg[kRegChanEn] == kPianoChannelMask);
+    CHECK(host.queue(foreground, 100));
+    checkTeardown(pmic, torch, host.dispatch(5, next), Reason::user);
+    const unsigned writes = pmic.writeAttempts;
+    CHECK(!host.dispatch(6, foreground).lit && pmic.writeAttempts == writes);
+
+    CHECK(host.queue(foreground, 100) && host.dispatch(7, foreground).lit);
+    CHECK(host.queue(foreground, 100) && host.queue({}, 0) && !host.queue(foreground, 100));
+    checkTeardown(pmic, torch, host.dispatch(8, foreground), Reason::user);
+    CHECK(!host.dispatch(9, foreground).lit);
+  }
+}
+
+void testForegroundTimeout()
+{
+  FlashPmic pmic;
+  Torch torch(pmic.bus(), {}, kDefaultMaxMa);
+  HostLifecycle host(torch, {{100, true, true}, {200, true, true}});
+  CHECK(host.queue(foreground, 100) && host.dispatch(1, foreground).lit);
+  CHECK(torch.deadlineMs() == 300001);
+  CHECK(host.queue(foreground, 200, UINT32_MAX) && host.dispatch(300000, foreground).ma == 200);
+  CHECK(torch.deadlineMs() == 1800001 && pmic.currentUa() == 200000);
+  CHECK(host.queue(foreground, 100, 1) && host.dispatch(1800000, foreground).lit);
+  CHECK(torch.deadlineMs() == 1800001);
+  CHECK(host.queue(foreground, 200));
+  checkTeardown(pmic, torch, host.dispatch(1800001, foreground), Reason::timeout);
+  const unsigned writes = pmic.writeAttempts;
+  CHECK(!host.dispatch(1800002, foreground).lit && pmic.writeAttempts == writes);
 }
 
 void testBootOff()
@@ -424,20 +479,20 @@ void testLifecycleTeardown()
   for (StopEvent event : {StopEvent::displaySuspend, StopEvent::systemSuspend, StopEvent::clientDisconnect}) {
     FlashPmic pmic;
     Torch torch(pmic.bus(), {}, 400);
-    HostLifecycle host(torch, {400, 50});
-    CHECK(host.queue(400) && host.dispatch(2).lit && pmic.currentUa() == kSafetyCeilingUa);
-    CHECK(host.queue(50));  // Pending ON must be discarded along with the active one.
+    HostLifecycle host(torch, {{400, true, true}, {50, true, true}});
+    CHECK(host.queue(foreground, 400) && host.dispatch(2, foreground).lit && pmic.currentUa() == kSafetyCeilingUa);
+    CHECK(host.queue(foreground, 50));  // Pending ON must be discarded along with the active one.
     const bool disconnect = event == StopEvent::clientDisconnect;
     const auto off = host.stop(3, event);
     checkTeardown(pmic, torch, off, disconnect ? Reason::user : Reason::sleep);
-    CHECK(torch.operational() == disconnect && !host.queue(400));
+    CHECK(torch.operational() == disconnect && !host.queue(foreground, 400));
 
-    if (disconnect) host.connect();
-    else host.resume();
+    if (!disconnect) torch.resume();
+    const Owner returned{1, 2};
     const unsigned writes = pmic.writeAttempts;
-    CHECK(torch.operational() && !host.dispatch(4).lit && pmic.writeAttempts == writes);
+    CHECK(torch.operational() && !host.dispatch(4, returned).lit && pmic.writeAttempts == writes);
     checkOff(pmic, torch);
-    CHECK(host.queue(50) && host.dispatch(5).lit && pmic.currentUa() == 50000);
+    CHECK(host.queue(returned, 50) && host.dispatch(5, returned).lit && pmic.currentUa() == 50000);
     checkTeardown(pmic, torch, host.stop(6, StopEvent::clientDisconnect), Reason::user);
   }
 }
@@ -451,7 +506,9 @@ int main()
   testHardwareWatchdog();
   testFaultCutoffs();
   testSpmiWriteFaults();
+  testForegroundLevels();
   testConsoleRace();
+  testForegroundTimeout();
   testBootOff();
   testLifecycleTeardown();
   if (failures) return 1;
