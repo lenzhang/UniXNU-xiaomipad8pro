@@ -285,7 +285,7 @@ Outputs in `out/persistent/` (all gitignored; hashes in `artifacts/ARTIFACTS.md`
 | `base` | `k27/kc-k27-native.bin`, `adt/piano-k27.adt` (vmm-present 1), `inputs/kernel.macho.trustcache`, `inputs/scratch-data.img` (`cb50ceac…`) | `K27_ARGS` without `piano-reset-after`/`-to` |
 | `softgpu` | a KC with NativeSoftGpu (checked), `adt/piano-k27-vmm0.adt` (vmm-present 0, checked), `soft-metal/` seed and trust cache | + `panic_on_crash_disabled=1` (docs/drivers/soft-metal.md §10) |
 | `gpu` | a KC with PianoA830 and without NativeSoftGpu (checked), `adt/piano-k27.adt` built with `PIANO_VMM_PRESENT=0` (checked), `turnip-a830/stage/` seed and trust cache (the Turnip plugin) | + `piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1` (the A830 run that showed the login screen, 2026-11-11 07:45, without its reset and log arguments) |
-| `daily` | the pinned base's seed and trust cache (`--seed base --trust base`, or `--layer DIR`'s trust cache), a KC with PianoA830, PianoPower, PianoDwc3, PianoKeyboard, PianoTouch and PianoBacklight and their fixes, without NativeSoftGpu (checked), the vmm-present 0 ADT | gpu's + the USB console and the Mac's HID, `piano-gpu-hang-ms=10000`, the keyboard cover, the backlight, touch level 2, the charging level, `piano-boot-guard=180`, no `-v` (§11.2) |
+| `daily` | the pinned base's seed and trust cache (`--seed base --trust base`, or `--layer DIR`'s trust cache), a KC with PianoA830, PianoPower, PianoDwc3, PianoKeyboard, PianoTouch and PianoBacklight and their fixes, without NativeSoftGpu (checked), the vmm-present 0 ADT | gpu's + the USB console and the Mac's HID, the keyboard cover, the backlight, touch level 2, the charging level, `piano-boot-guard=180`, no `-v` (§11.2) |
 
 `--charging 1|2` (a profile with a charging level: `daily`, default 2) sets PianoPower's level and what comes with it
 (`docs/drivers/charging-policy.md` §16: 2 is level 2 with ChargePolicy, the stepped Type-C current and PianoThermal's ADC, refused
@@ -511,7 +511,7 @@ PianoA830's map limits, NativeGopDisplay's cursor layer and PianoKeyboard's rest
 
 | Driver, arguments | v3 | Why |
 |---|---|---|
-| GPU: `piano-gpu=2 piano-gpu-delay=20 piano-gpu-hang-ms=10000` | on | the login window and the desktop; a long full-panel pass at the login transition is no hang ([drivers/gpu-userspace.md](drivers/gpu-userspace.md)) |
+| GPU: `piano-gpu=2 piano-gpu-delay=20` | on | the login window and the desktop; a long full-panel pass at the login transition is no hang ([drivers/gpu.md](drivers/gpu.md)) |
 | USB console and the Mac's keyboard/pointer: `piano-usb=2 piano-usb-hid=1`; cold start `piano-usb-cold=auto` (the default: no argument) | on | the way in from the Mac on the normal boot path: C0-C5, C7, C6b and C6c passed ([forensics-2026-11-11.md](forensics-2026-11-11.md) §7) |
 | keyboard cover: `piano-keyboard=2 piano-keyboard-gestures=1` | on | keys and the touchpad delivered in attend1-4 (299 keys, 0 rollovers), the desk images |
 | backlight: `piano-backlight=2 piano-backlight-keys=1` | on | off with display sleep and back with a key (attend2); the brightness keys not pressed yet |
@@ -532,7 +532,7 @@ debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared_datavolume 
 mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 arm64_maxoffset=0x7FFE000000 droidvm-timebase-hz=24000000
 exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no rootauth=0 vm_compression_limit=1572864 droidvm-tz=Asia/Singapore
 pstore-console=0x9cb00000 pstore-console-size=0x700000 native-ufs-root=1 native-ufs-diagnostics=1 piano-gpu=2 piano-gpu-delay=20
-panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-gpu-hang-ms=10000 piano-keyboard=2 piano-keyboard-gestures=1
+panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-keyboard=2 piano-keyboard-gestures=1
 piano-backlight=2 piano-backlight-keys=1 piano-touch=2 piano-power=1 piano-rtc=1 piano-rtc-offset=1794397906 piano-boot-guard=180
 data-persist=2 droidvm-utc=<build time> sheng-smp=1
 ```
@@ -600,7 +600,7 @@ and, instead of `piano-reset-after` (which would turn the guard off), the guard 
 ABL fastboot within 32 s). The dump image `out/ram-v3-dump` (`data-persist=0`, reset after 1 s) reads the mailbox afterwards.
 
 ```sh
-P="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-gpu-hang-ms=10000 piano-keyboard=2 \
+P="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-keyboard=2 \
 piano-keyboard-gestures=1 piano-backlight=2 piano-backlight-keys=1 piano-touch=2 piano-power=1 piano-rtc=1 piano-rtc-offset=1794397906 \
 piano-boot-guard=180"
 I=(--fd out/fd/piano-uefi-A-bundled.fd --fd-name A-bundled --kc out/k27/kc-k27-native.bin --trust out/layer-v3/kernel.macho.trustcache

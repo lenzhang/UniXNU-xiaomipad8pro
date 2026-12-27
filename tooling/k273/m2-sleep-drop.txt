@@ -33,7 +33,6 @@ piano-dpu
 piano-dpu-modes
 piano-gpu
 piano-gpu-boost
-piano-gpu-hang-ms
 piano-gpu-idle
 piano-gpu-wire-workers
 piano-input

@@ -131,7 +131,7 @@ GENERIC = ('debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared
            'mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 arm64_maxoffset=0x7FFE000000 '
            'droidvm-timebase-hz=24000000 rootauth=0 droidvm-tz=UTC pstore-console=0x9cb00000 '
            'pstore-console-size=0x700000 native-ufs-root=1')
-DRIVERS = ('piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-gpu-hang-ms=10000 '
+DRIVERS = ('piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 '
            'piano-keyboard=2 piano-keyboard-gestures=1 piano-backlight=2 piano-backlight-keys=1 piano-touch=2 piano-power=2 '
            'piano-power-policy=1 piano-power-rp=1 piano-thermal=1 piano-thermal-adc=1 piano-usb-net=1 piano-usb-shell=1 piano-wifi=6 '
            'piano-wifi-iova=1 piano-power-delay=0 piano-rtc=1 piano-rtc-offset=1000000 piano-boot-guard=180')

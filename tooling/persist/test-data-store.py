@@ -320,7 +320,7 @@ def main():
     ns.arg = []
     check('piano-power=0' in esp.args_of(ns, profile, 1)['macos'].split(), 'base: charging explicitly off')
     # the desktop's input drivers (the desk images' levels) and no -v: on daily's macos entries, never on fastboot
-    inputs_on = ('piano-keyboard-gestures=1', 'piano-backlight-keys=1', 'piano-gpu-hang-ms=10000')
+    inputs_on = ('piano-keyboard-gestures=1', 'piano-backlight-keys=1')
     inputs_levels = ('piano-keyboard', 'piano-backlight', 'piano-touch')
     ns.fast_boot = None
     lines = esp.args_of(ns, daily, 1)

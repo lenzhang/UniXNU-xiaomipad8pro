@@ -128,15 +128,13 @@ PROFILES = {
                  'console, monitor with "reset fastboot", user pipe; its cold start piano-usb-cold=auto by default) + the keyboard and '
                  'pointer from the Mac (piano-usb-hid=1) + the desktop\'s input drivers as the desk images ran them on 2026-11-12 '
                  '(docs/attended-desktop.md section 3: the keyboard cover with its touchpad and swipes, the backlight with its keys, '
-                 'the touch screen at level 2, the GPU hang check at 10 s), no verbose console (--fast-boot 1 by default) + the '
+                 'the touch screen at level 2), no verbose console (--fast-boot 1 by default) + the '
                  'Category A flags of the 2026-12-02 hidden-features audit (daily-cat-a-args.py: usbhost=4, dp=2, '
                  'gop-display-frame-info, keyboard-auth, wifi join-current/avail-retry; --no-cat-a disables the two driver levels)',
         # the Data store's base (base-seed.py): the installed seed and its trust cache, never a restaged seed (docs/data-store.md
         # section 9); the Metal plugin and our userland come as the system layer (--layer), not in the seed
         'kc': 'out/k27/kc-k27-native.bin', 'adt': 'out/adt/piano-k27.adt', 'trust': 'base', 'seed': 'base',
         'args': ['piano-gpu=2', 'piano-gpu-delay=20', 'panic_on_crash_disabled=1', 'piano-usb=2', 'piano-usb-hid=1',
-                 # docs/drivers/gpu-userspace.md: a long full-panel pass at the login transition is no hang (2 s was too short)
-                 'piano-gpu-hang-ms=10000',
                  # the desk images' input drivers (tooling/k27/build-desktop-images.sh PROFILE), each a level that ran on the tablet
                  'piano-keyboard=2', 'piano-keyboard-gestures=1', 'piano-backlight=2', 'piano-backlight-keys=1', 'piano-touch=2',
                  'piano-wifi-native-boot=1'],

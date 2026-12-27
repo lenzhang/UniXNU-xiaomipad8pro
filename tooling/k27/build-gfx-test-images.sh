@@ -61,7 +61,7 @@ grep -a -q nofbflush "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib" \
   || { echo "build-gfx-test-images: $BUNDLE's Turnip has no 0007 (nofbflush): rebuild it (tooling/metal/build-turnip-a830.sh)" >&2; exit 1; }
 BASE="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-input=1 piano-power=1 piano-power-ps=1"
 BASE="$BASE piano-power-period=10 piano-thermal=1 piano-cpufreq=2 piano-keyboard=2 piano-backlight=2 exec-log=1 stderr-log=1"
-BASE="$BASE piano-gpu-hang-ms=10000 ${GFX_EXTRA:-}"
+BASE="$BASE ${GFX_EXTRA:-}"
 # One test sleep (GFX_SLEEP seconds after boot completion, default 240; 0 none): the login window as first drawn, then as drawn again
 # after a wake. The run of 2026-11-12 07:48 (three test sleeps) was the one boot of three with no flat boxes but polygonal glass shapes.
 if [ "${GFX_SLEEP:-240}" != 0 ]; then

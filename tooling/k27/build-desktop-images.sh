@@ -119,7 +119,7 @@ fi
 
 # The desktop profile: every argument a driver level that ran on the tablet (docs/attended-desktop.md section 3).
 PROFILE="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-power=1 piano-usb=2 piano-usb-hid=1"
-PROFILE="$PROFILE piano-keyboard=2 piano-keyboard-gestures=1 piano-backlight=2 piano-backlight-keys=1 piano-gpu-hang-ms=10000"
+PROFILE="$PROFILE piano-keyboard=2 piano-keyboard-gestures=1 piano-backlight=2 piano-backlight-keys=1"
 TOUCH=${DESK_TOUCH:-2}
 [[ $TOUCH =~ ^[0-9]+$ ]] || { echo "build-desktop-images: DESK_TOUCH=$TOUCH is not a level" >&2; exit 1; }
 [ "$TOUCH" = 0 ] || PROFILE="$PROFILE piano-touch=$TOUCH"
