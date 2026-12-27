@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Subject: [PATCH] arm64: keep the calls that led to a panic with its string
+
+Origin: yzddmr6/onepluspad-2pro-macos 0956dd10b5876157e260d8e8125748e267a17bc2
+Adapted to Piano's BEGIN slot after 0175. Leave LOG and the retained ring layout intact.
+Save BEGIN before touching the stack. Use the same console endpoint for the enriched copy.
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -546,6 +546,9 @@
+  */
+ #define PPR_NOW()               mach_absolute_time()
+ #include "piano_panic_record.h"
++#include <mach/vm_param.h>
++#include <machine/machine_routines.h>
++#include <vm/vm_kern.h>
+ #define PSTORE_EARLY_BYTES      (32u * 1024u)
+ _Alignas(8) char piano_last_console_tail[PPR_REPORT_BYTES];
+ static volatile uint32_t *console_pstore_hdr;
+@@ -698,6 +701,52 @@
+ 	return n;
+ }
+-
++
++/*
++ * TEXT (LEN bytes, in PPR_STRING_BYTES) with the calls that led to the panic behind it: " <- 0c347ffc 0ae5f598 ...", each return
++ * address's low 32 bits in the kernel file. PCS: N of them, the newest first; up to CALLER they are
++ * the panic's own and left out. A long text is cut for PIANO_PANIC_TRACE of them. Returns the new length.
++ */
++#define PIANO_PANIC_TRACE       8u
++static inline size_t
++piano_panic_trace(char *text, size_t len, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	const size_t arrow = 3, one = 9, count = n - first < PIANO_PANIC_TRACE ? n - first : PIANO_PANIC_TRACE;
++	const size_t cut = PPR_STRING_BYTES - 1 - arrow - count * one;
++	if (count == 0) {
++		return len;
++	}
++	len = len < cut ? len : cut;
++	for (size_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (; first < n && len + one < PPR_STRING_BYTES; first++) {
++		const uint32_t pc = (uint32_t)(pcs[first] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	return len;
++}
++
++static void
++piano_store_begin(uint32_t string, uint64_t total)
++{
++	uint32_t console = PPR_BEGIN_TEXT - string;
++	console = total < console ? (uint32_t)total : console;
++	for (uint32_t i = 0; i < console; ++i) {
++		piano_panic_first[string + i] = console_pstore_data[(total - console + i) % console_pstore_cap];
++	}
++	struct ppr_head head = piano_panic_head(1, string + console, string + console);
++	head.string = string;
++	ppr_write(piano_panic_area, PPR_BEGIN, &head, piano_panic_first);
++}
++
+ void piano_panic_record_begin(const char *format, va_list *args, unsigned long caller);
+ void
+ piano_panic_record_begin(const char *format, va_list *args, unsigned long caller)
+@@ -710,16 +759,21 @@
+ 	if (nth == 1) {
+ 		const uint32_t string = piano_panic_string(piano_panic_first, format, args, caller);
+ 		const uint64_t total = os_atomic_load(&console_pstore_total, relaxed);
+-		uint32_t console = PPR_BEGIN_TEXT - string;
+-		console = total < console ? (uint32_t)total : console;
+-		for (uint32_t i = 0; i < console; ++i) {
+-			piano_panic_first[string + i] = console_pstore_data[(total - console + i) % console_pstore_cap];
+-		}
+-		struct ppr_head head = piano_panic_head(1, string + console, string + console);
+-		head.string = string;
+ 		/* A line another CPU is writing at this moment may still reach a few of the copies: the vote takes that. */
+ 		os_atomic_store(&console_pstore_copies, PPR_RING_PANIC_COPIES, relaxed);
+-		ppr_write(piano_panic_area, PPR_BEGIN, &head, piano_panic_first);
++		piano_store_begin(string, total);
++		/* Publish the original before following a possibly damaged stack, including interrupt frames. */
++		uintptr_t pcs[40];
++		unsigned int calls = 0;
++		for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) && VM_KERNEL_ADDRESS(fp) &&
++		    ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp)); fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++			pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++		}
++		const size_t len = piano_panic_trace((char *)piano_panic_first, string - 1, pcs, calls, caller, vm_kernel_slide);
++		if (calls) {
++			piano_panic_first[len] = '\n';
++			piano_store_begin((uint32_t)len + 1, total);
++		}
+ 	} else if (nth == 2 && ppr_log_claim(&piano_panic_gate, 0)) {
+ 		const uint32_t string = piano_panic_string(piano_panic_text, format, args, caller);
+ 		struct ppr_head head = piano_panic_head(2, string, string);
