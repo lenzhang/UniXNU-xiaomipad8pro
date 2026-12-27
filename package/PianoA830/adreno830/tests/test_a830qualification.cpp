@@ -112,7 +112,9 @@ int main() {
     gOps.fail["perfVote"]=kIOReturnIOError;dcvs.forceQualificationVote();step();
     CHECK(recovery.stats().recoveries==2 && gOps.count("gmuForceOff")==2 && !unsafe);
     gOps.fail["perfVote"]=kIOReturnIOError;dcvs.forceQualificationVote();step();
-    CHECK(recovery.lost() && recovery.safeOff() && gOps.gates.back()==A830GateLost); // recovery budget exhausted still powers off
+    CHECK(!recovery.lost() && recovery.stats().recoveries==3 && gOps.count("gmuForceOff")==3 && !unsafe); // no budget: a third one, too
+    gOps.fail["gmuStart"]=kIOReturnTimeout;gOps.fail["perfVote"]=kIOReturnIOError;dcvs.forceQualificationVote();step();
+    CHECK(recovery.lost() && recovery.safeOff() && gOps.gates.back()==A830GateLost); // a GPU that does not come back is powered off
     boot();openPermit();for(unsigned i=0;i<100;++i)step();
     gEnv.now+=3000000000ull;step(false);
     CHECK(qual.reason()==A830QualSensor && power.qualificationLatched() && recovery.stats().recoveries==0);

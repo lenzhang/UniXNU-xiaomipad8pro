@@ -149,8 +149,8 @@ struct NativeAdrenoRecoveryGate {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Record a CB0 fault. A connection whose window holds FAR gets a fault. For FAR outside the windows, a unique active IB owner
- * with work in the sampled fence interval can be invalidated and its jobs cancelled before replay. */
+/* Record a CB0 fault: whose window holds FAR, or for FAR outside the windows whose jobs alone were on the ring. The SMMU ended the
+ * access and the job goes on, so it costs nobody a recovery (the donor's too). */
 struct A830SmmuFault;
 void native_adreno_note_page_fault(const struct A830SmmuFault &fault);
 #ifdef ADRENO830_MACOS

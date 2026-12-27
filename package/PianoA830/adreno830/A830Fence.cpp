@@ -432,9 +432,6 @@ void A830Fence::queueCompleted(uint64_t now,bool polled)
 
 void A830Fence::queuePass(uint64_t now)
 {
-#ifdef ADRENO830_HOST_TEST
-    if(a830FencePassHook)a830FencePassHook(this);
-#endif
     const bool polled=__atomic_exchange_n(&q_polled_call_,0u,__ATOMIC_RELAXED)!=0;
     if(__atomic_exchange_n(&q_restart_,0u,__ATOMIC_ACQUIRE))q_done_at_=0;
     /* What passed of the seqnos that were open and of those given since: over[] in their order, at most as many as can have a stamp. The
@@ -447,6 +444,9 @@ void A830Fence::queuePass(uint64_t now)
     };
     for(uint32_t i=0,open=q_open_count_;i<open;++i)sort(q_open_[i]);
     for(uint32_t seq=q_newest_;static_cast<int32_t>(newest-seq)>0;) {seq=NativeAdrenoNextFence(seq);sort(seq);}
+#ifdef ADRENO830_HOST_TEST
+    if(a830FencePassHook)a830FencePassHook(this);
+#endif
     q_open_count_=kept;
     if(static_cast<int32_t>(newest-q_newest_)>0)q_newest_=newest;
     uint32_t seen=q_newest_;

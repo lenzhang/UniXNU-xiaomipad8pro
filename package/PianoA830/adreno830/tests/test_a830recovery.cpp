@@ -351,6 +351,7 @@ static void testWatchdog()
     }
     /* Stuck: 500 ms without any change and nothing busy -> one report, pending. */
     const uint32_t progress=gRecovery.progress();
+    gEnv.now-=250000000ull;                            /* 250 ms after the last progress */
     unsigned fired=0;
     for(unsigned i=0;i<6;++i) {
         CHECK(!gRecovery.pending() || i>=2);
