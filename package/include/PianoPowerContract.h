@@ -130,11 +130,8 @@ displayScanout(IOService *dpu)
 	return engines != 0 ? Scanout::stopped : Scanout::running;
 }
 
-// The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it (reserved ways 0x7fffffff, no bonus ways; docs/power.md §3.6): PianoA830
-// owns the LLCC. It reads the slice at every GPU boot and programs it with piano-llcc-island=1; this asks it, reading the two words
-// again (lock-free, any thread). False without PianoA830 or before its first reading. PianoAudio's release of the LPASS votes waits
-// for it; k27 0061/0062 read the slice themselves at boot (their own probe, before any kext) and do not see a later programming
-// unless 0064's piano-llcc-island-live=1 is set (then they read the two words again at each ss3 decision).
+// Whether the ADSP's slice of the system cache (ISLAND1, SCID 12) is reserved, which CX collapse and releasing the LPASS votes need
+// (docs/power.md §3.6). The kernel reserves it at boot; PianoA830 reads it. False without PianoA830. Lock-free, any thread.
 inline bool
 llccIslandReady()
 {

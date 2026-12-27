@@ -1588,9 +1588,9 @@ static void test_host_policy(void)
  * TCS waiting on both, under the DRV-2 lock (the model fails any DRV-2 access without it, and a touch holding it delays the vote);
  * never above what is held (LOW_SVS stays), nothing at vlvl 0, while the rails are not held or when nothing changes; a failed send
  * keeps the held levels; Sm8750RpmhHostRails puts the top back (mx first). */
-/* UniXNU-piano (2026-12-03): another master's DDR floor (a live PCIe link) folded into the host vote: never voted below it, the
- * GPU side's own request remembered, the floor's change re-sent at once, a floor before the first vote carried by that vote. */
-static void test_host_ddr_floor(void)
+/* The masters without a voter of their own beside the GPU side's request: the averages add up, the highest peak counts, a change is sent
+ * at once, one before the first vote goes with that vote, and the same words are not sent again. */
+static void test_host_ddr_needs(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
@@ -1628,7 +1628,7 @@ static void test_host_ddr_floor(void)
     free(m);
 }
 
-static void test_host_ddr_floor_retries_failed_release(void)
+static void test_host_ddr_needs_retry_failed_release(void)
 {
     Sm8750RpmhResources res;
     load(&Default);
@@ -2014,8 +2014,8 @@ int main(void)
     test_host_gx();
 #ifdef ADRENO830_MACOS
     test_host_idle();   /* UniXNU-piano */
-    test_host_ddr_floor();
-    test_host_ddr_floor_retries_failed_release();
+    test_host_ddr_needs();
+    test_host_ddr_needs_retry_failed_release();
     test_host_suspend();
     test_host_cdsp_cx_proxy();
 #endif

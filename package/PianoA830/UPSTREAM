@@ -241,10 +241,11 @@ Data (facts, not code):
   The firmware itself is never in this repository (embedded at build time from the ignored out/native-kexts/PianoA830/firmware).
 
 Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
-layout and ISLAND1's entry behind board/PianoLlccIsland.h, the facts in docs/ubuntu-history/kernel.md §2.2; bcm-voter, ufs-qcom,
-iris, a6xx_gmu and icc-bwmon for which average and peak each master votes for the DRAM and when less is voted: Sm8750Rpmh, A830DdrClients
-and A830Idle.h). onepluspad-2pro-macos 8ba1bacd3 Sm8750BandwidthVotes (MIT) keeps the same rules for its tablet; read, no code taken.
-Adreno830's A830Regs.h
+Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
+layout behind ISLAND1's two words in board/PianoA830.cpp, the facts in docs/ubuntu-history/kernel.md §2.2; bcm-voter, ufs-qcom,
+iris, a6xx_gmu and icc-bwmon for which average and peak each master votes for the DRAM and when less is voted: Sm8750Rpmh,
+Sm8750BandwidthVotes.h, A830DdrClients and A830Idle.h). onepluspad-2pro-macos 8ba1bacd3 Sm8750BandwidthVotes (MIT) is the source of
+platform/sm8750/Sm8750BandwidthVotes.h; read, the rules kept. Adreno830's A830Regs.h
 and the generated A830HwInit.h are register facts as upstream ships them; nothing was added from GPL sources.
 
 No alias scratch beside a paged GPU address space (2026-12-27): adapted from yzddmr6/onepluspad-2pro-macos at

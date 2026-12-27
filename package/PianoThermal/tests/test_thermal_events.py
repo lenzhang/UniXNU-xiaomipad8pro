@@ -24,9 +24,9 @@ PACKAGE = THERMAL.parent
 JOBS = 4
 
 TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {', 'class Step {']
-ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
+ONE_LINE = ['bool adaptiveGovernor()', 'uint32_t curTickMs(bool responsive)']
 GLOBALS = ['void readCpuKnobs()', 'ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t', 'uint64_t napEnd(',
-           'void gpuWorkNotice(']
+           'void gpuWorkNotice(', 'uint32_t cpuMemoryKbps(']
 DRIVER = ['kick()', 'cpuSample(', 'cpuPauseScheduler(', 'cpuAdoptHeld(', 'passGap(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
           'cpuThermalLimits(', 'cpuJunctionInputs(', 'publishChange(', 'updatePolicy(', 'refreshTrips(', 'passDark(', 'passRebase(',
           'passLoad(', 'guardHolds(', 'clusterLimited(', 'passSweep(', 'polledLoadMs(', 'passLoadDue(', 'passDeadlines(', 'passSettle(',
@@ -84,7 +84,8 @@ MUTANTS = {
     'a young change waits for the next sweep': (D, '  wake.at(publishAtNs_, true);', '', 'publish'),
     'a young change takes the leeway': (D, '  wake.at(publishAtNs_, true);', '  wake.at(publishAtNs_);', 'publish'),
     'temperatures only with the report': (D, 'why != Sweep::none || (publishAtNs_', 'false || (publishAtNs_', 'publish'),
-    'the vote is not dropped in time': (D, 'if (cpuIccEnabled()) wake.at(cpuIccDemand_.dropAt());', '', 'step'),
+    'the memory hears of a clock at the next pass only': (I, '    if (moved) cpuBus::need();', '    (void)moved;', 'step'),
+    'the memory is told under the domain lock': (I, '      moved = schedMove(sched, ds, request, stamp);', '      if (schedMove(sched, ds, request, stamp)) cpuBus::need();', 'step'),
     'the battery is read only while warm (the code before review P1-3)': (D, '  const uint64_t battery = BatteryRead::next(battAtNs_);\n'
         '  wake.at(battery > now ? battery : now + BatteryRead::kPeriodNs, true);\n',
         '  if (batteryGuard_.level() != perf::BatteryHeat::normal) wake.at(battAtNs_ + 1000 * kMs);\n', 'pack'),

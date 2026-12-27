@@ -65,8 +65,6 @@ extern "C" { uint32_t piano_aoss_mailbox_owner; }
 #include <PianoRscIrq.h>          // K11 #7: the TCS-done line (SPI 5) wakes voteLocked's wait instead of the 1 ms sleeps
 #include <PianoPowerContract.h>   // piano-dark-idle bit 3: the ADSP thread's slice while dark (pianopower::DarkIdle)
 extern "C" {
-void piano_a830_llcc_audit_wait(bool island3);
-void piano_a830_llcc_island4_run(bool ownsStart);
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
@@ -1344,21 +1342,6 @@ void dropVotes() {
 }
 
 bool start() {
-    uint32_t audit = 0;
-    uint32_t island = 4;
-    PE_parse_boot_argn("piano-llcc-island", &island, sizeof island);
-    const bool island3 = island == 3;
-    if (island == 4) {
-        piano_a830_llcc_island4_run(gHavePart && gSlaveBits == -1 && !item(kItemIn, nullptr));
-    } else if (island3 || (PE_parse_boot_argn("piano-llcc-audit", &audit, sizeof audit) && audit == 1)) {
-        if (gHavePart && gSlaveBits == -1 && !item(kItemIn, nullptr)) {
-            piano_a830_llcc_audit_wait(island3);
-        } else if (island3) {
-            say("sens-island3 STOP: ADSP pre-start ownership could not be established");
-        } else {
-            say("sens-trace29 STOP: ADSP pre-start ownership could not be established");
-        }
-    }
     char dir[80] = "";
     const bool chosen = PE_parse_boot_argn("piano-power-fw", dir, sizeof dir) && dir[0];
     char path[112];

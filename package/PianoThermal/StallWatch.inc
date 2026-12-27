@@ -115,6 +115,7 @@ uint32_t stallTake(const stall::Watch::Due &due, bool slowest, uint64_t stamp)
     const uint32_t ms = held == Held::no ? stall::kSoonMs : held == Held::flight ? stall::kFlightMs : stall::kAgainMs;
     if (ms < again) again = ms;
   }
+  cpuBus::need();
   return again;
 }
 

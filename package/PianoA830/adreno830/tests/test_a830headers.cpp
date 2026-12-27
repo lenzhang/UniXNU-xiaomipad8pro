@@ -64,14 +64,14 @@ static_assert(sizeof(Adreno830Status)==576 && Adreno830StatusMagic==0x41383330u 
 static_assert(offsetof(Adreno830Status,hfi_late)==20 && offsetof(Adreno830Status,gmu_general11)==188,
               "the late HFI drain and GENERAL_11 in the former reserved words (ARCH 8.2)");
 #ifdef ADRENO830_MACOS   /* one knob less: no pagani-gpu-va */
-static constexpr unsigned KnobTrace=21;   /* IFPC has no knob (W-065) */
+static constexpr unsigned KnobTrace=20;   /* IFPC has no knob (W-065) */
 #else
-static constexpr unsigned KnobTrace=22;   /* IFPC has no knob (W-065) */
+static constexpr unsigned KnobTrace=21;   /* IFPC has no knob (W-065) */
 #endif
 static_assert(Adreno830KnobTrace==KnobTrace && Adreno830KnobMaxLevel==KnobTrace+1 && Adreno830KnobIrq==KnobTrace+2 &&
               Adreno830KnobTtarget==KnobTrace+3 && Adreno830KnobScreenOff==KnobTrace+4 && Adreno830KnobKopt==KnobTrace+5 &&
               Adreno830KnobCount==KnobTrace+6 && Adreno830LevelMax==16 &&
-              Adreno830BinCount==6 && Adreno830LlccWindows==6,
+              Adreno830BinCount==6,
               "board structure (ARCH 3.5, 3.6; the performance switches pagani-gpu-maxlevel and pagani-gpu-irq, the thermal "
               "loop's pagani-gpu-ttarget, the board-wide pagani-screenoff, then pagani-gpu-kopt last)");
 static_assert(A830_GMU_INITIAL_LEVEL==2u && A830_GMU_COMMON_LEVELS==11u && A830_DDR_LEVELS==12u,

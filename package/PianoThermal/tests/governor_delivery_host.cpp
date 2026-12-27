@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "Envelope.h"
 #include "Governor.h"
-#include "../../PianoPower/CpuIcc.h"
 #include "../../include/PianoDarkIdle.h"
 #include <cstdio>
 #include <initializer_list>
@@ -252,24 +251,6 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(!read(910, 560) && g.enforce(power, true) == 0);                       // first valid after invalid: unknown trend holds
   CHECK(!read(1200, 565, true, true) && g.enforce(power, true) == 0);          // critical cut holds at 0
   CHECK(read(910, 665) && g.enforce(power, true) == 15 && !g.ladderTripped()); // valid falling under 92 C clears to top
-}
-
-static void testBus()
-{
-  cpuicc::Demand demand;
-  CHECK(demand.update(100, true, true, -1, 0, false, true) == 19046400);
-  CHECK(demand.update(105, true, true, 0, 0, false, true) == 19046400);
-  CHECK(demand.update(110, true, false, -1, 0, false) == 0);
-  CHECK(demand.update(115, true, false, -1, 0, false, true) == 19046400);
-  EnvelopeCap skin;
-  skin.update(0, true, 45000);
-  CHECK(skin.atCeiling() && demand.update(116, true, false, -1, 0, false, !skin.atCeiling()) == 0);
-  const bool hotAllowed = cpuicc::voteAllowed(false, false, true, true, true, false, false, true, true);
-  CHECK(!hotAllowed && demand.update(120, hotAllowed, false, -1, 0, false, true) == 0);
-  const bool faultAllowed = cpuicc::voteAllowed(false, false, false, true, false, false, false, true, true);
-  CHECK(!faultAllowed && demand.update(125, faultAllowed, false, -1, 0, false, true) == 0);
-  const bool unresolved = cpuicc::voteAllowed(false, true, false, true, true, false, false, true, true);
-  CHECK(!unresolved && demand.update(130, unresolved, false, -1, 0, false, true) == 0);
 }
 
 static void testMaxStats()
@@ -561,7 +542,6 @@ int main()
   testCeilings(1);
   testSkinAndBattery(0);
   testSkinAndBattery(1);
-  testBus();
   testMaxStats();
   testMaxOptions();
   testReadback();

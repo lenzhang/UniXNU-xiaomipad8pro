@@ -164,7 +164,7 @@ void reset(uint32_t profile=A830ProfileDesign)
     m.regs[A8XX_GMUCX_POWER_COUNTER_SELECT_XOCLK_0]=0x00001234u;
 }
 struct Expect {uint32_t reg,value,pipe;};
-std::vector<Expect> hwInitSequence(uint32_t scid)
+std::vector<Expect> hwInitSequence()
 {
     std::vector<Expect> e;
     auto add=[&e](uint32_t reg,uint32_t value,uint32_t pipe=0) {e.push_back({reg,value,pipe});};
@@ -180,7 +180,7 @@ std::vector<Expect> hwInitSequence(uint32_t scid)
         0x0000ac2b,0x0000f01d,0x00114412,0x0021980a,0x0051ec05,0x0000380e,0x3ff09001,0x3fc10bfa,0x3f9193f7,0x3f7227f7};
     for(uint32_t i=0;i<20;++i)add(0xb606+i,bicubic[i]);                            /* 8 */
     add(0xe11,0x81);                                                               /* 9 */
-    if(scid) {add(0x3c02,0x09249249);add(0x3c01,0x02492500);}                     /* 9a (SCID 9) */
+    add(0x3c02,0x09249249);add(0x3c01,0x02492500);                                 /* 9a (SCID 9) */
     for(uint32_t pipe:{0u,1u,2u,4u,5u,6u,7u})                                      /* 10 */
         for(uint32_t i=0;i<A830_HWINIT_NONCTXT_COUNT;++i)
             if(A830HwInitNonctxt[i].pipes&(1u<<pipe))add(A830HwInitNonctxt[i].offset,A830HwInitNonctxt[i].value,pipe);
@@ -195,8 +195,8 @@ std::vector<Expect> hwInitSequence(uint32_t scid)
     return e;
 }
 /* annibale kernel-sequences 9.2 rows 2-31 (the direct ring), written out from the extraction (not from A830Cp.cpp). The
- * non-context table keeps the 13T value of TPL1_DBG_ECO_CNTL (section 14 row 30); 9a is the 13T LLCC step when it is on. */
-std::vector<Expect> annibaleSequence(uint32_t scid)
+ * non-context table keeps the 13T value of TPL1_DBG_ECO_CNTL (section 14 row 30); 9a is the GPU's slice of the system cache. */
+std::vector<Expect> annibaleSequence()
 {
     std::vector<Expect> e;
     auto add=[&e](uint32_t reg,uint32_t value,uint32_t pipe=0) {e.push_back({reg,value,pipe});};
@@ -212,7 +212,7 @@ std::vector<Expect> annibaleSequence(uint32_t scid)
         0x0000ac2b,0x0000f01d,0x00114412,0x0021980a,0x0051ec05,0x0000380e,0x3ff09001,0x3fc10bfa,0x3f9193f7,0x3f7227f7};
     for(uint32_t i=0;i<19;++i)add(0xb607+i,bicubic[i]);                           /* row 16: TABLE_1..19 */
     add(0xe11,0x81);                                                               /* row 17 */
-    if(scid) {add(0x3c02,0x09249249);add(0x3c01,0x02492500);}
+    add(0x3c02,0x09249249);add(0x3c01,0x02492500);
     for(uint32_t pipe:{0u,1u,2u,4u,5u})                                            /* row 18: pipes 0..5 without LPAC */
         for(uint32_t i=0;i<A830_HWINIT_NONCTXT_COUNT;++i)
             if(A830HwInitNonctxt[i].pipes&(1u<<pipe))add(A830HwInitNonctxt[i].offset,A830HwInitNonctxt[i].value,pipe);
@@ -275,14 +275,14 @@ int main()
     /* ---- Design profile (A830ProfileDesign): ARCHITECTURE 4.8-4.11 ------------------------------------------------- */
     /* S6 hardware init: the exact write sequence and values (design steps 1-16 with the generated tables), every pipe register
      * under its aperture, the aperture only moved under the lock and back at 0, the halt read-backs recorded. */
-    for(uint32_t scid:{0u,9u}) {
+    {
         reset();NativeAdrenoRing r;A830Cp cp;
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
-        A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=scid;
+        A830HwInitConfig config=A830HwInitDefaults();
         CHECK(config.ubwc_mode==5 && config.highest_bank_bit==16 && config.min_access_length==32 && config.gmem_base==0x4000000 &&
               config.uche_trap_base==0x1fffffffff000ull);
         CHECK(cp.hwInit(config)==kIOReturnSuccess);
-        CHECK(sameSequence(withoutAperture(),hwInitSequence(scid)));   /* all of hw_init holds the device MMIO lock */
+        CHECK(sameSequence(withoutAperture(),hwInitSequence()));   /* all of hw_init holds the device MMIO lock */
         CHECK(m.aperture==0 && m.writes.front().reg==A8XX_CP_APERTURE_CNTL_HOST && m.writes.front().value==0);
         CHECK(m.writes.back().reg==A8XX_RBBM_INT_0_MASK && m.locks==1 && m.unlocks==1);
         CHECK(m.reads[0].first==0x3c45 && m.reads[1].first==0x0a);
@@ -294,43 +294,14 @@ int main()
         CHECK(cp.hwInit(config)==kIOReturnSuccess && cp.record().gbif_halt==0x8 && cp.record().hw_inits==2);
         ++cases;
     }
-    /* Both 9a words are read after both writes, in the same MMIO critical section. */
+    /* 9a on every start: the power-off between two of them cleared both words. */
     for(uint32_t profile:{A830ProfileDesign,A830ProfileAnnibale}) {
-        for(uint32_t bad:{0u,0x3c01u,0x3c02u}) {
-            reset(profile);NativeAdrenoRing r;A830Cp cp;
-            CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
-            A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=9;
-            if(bad)m.forced[bad]=0x10;
-            CHECK(cp.hwInit(config)==(bad?kIOReturnIOError:kIOReturnSuccess));
-            CHECK(cp.record().scache_valid==3 && cp.record().scache_cntl1==(bad==0x3c02?0x10u:0x09249249u) &&
-                  cp.record().scache_cntl0==(bad==0x3c01?0x10u:0x02492500u));
-            size_t step=0;
-            while(step<m.log.size() && m.log[step].reg!=0x3c02)++step;
-            CHECK(step+4<m.log.size() && m.log[step].kind=='w' &&
-                  m.log[step+1].kind=='w' && m.log[step+1].reg==0x3c01 &&
-                  m.log[step+2].kind=='b' && m.log[step+3].kind=='r' && m.log[step+3].reg==0x3c02 &&
-                  m.log[step+4].kind=='r' && m.log[step+4].reg==0x3c01);
-            for(size_t i=step;i<=step+4;++i)CHECK(m.log[i].locked);
-            if(bad) {
-                const auto &f=cp.failure();
-                CHECK(f.step==0x9a && f.reason==A830ReasonReadback && f.reg==A830_GPU_REG_PHYS(bad) &&
-                      f.value==0x10 && f.expect==(bad==0x3c02?0x09249249u:0x02492500u) &&
-                      !cp.record().hw_inits && !m.sqeRunning);
-            }
-            m.log.clear();
-            CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && !cp.record().scache_valid);
-            for(const auto &e:m.log)CHECK(e.reg!=0x3c01 && e.reg!=0x3c02);
-            ++cases;
-        }
-    }
-    {
-        reset();NativeAdrenoRing r;A830Cp cp;
+        reset(profile);NativeAdrenoRing r;A830Cp cp;
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
-        A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=9;
-        m.failReadReg=0x3c02;
-        CHECK(cp.hwInit(config)==kIOReturnIOError && cp.failure().step==0x9a &&
-              cp.failure().reg==A830_GPU_REG_PHYS(0x3c02) && cp.record().scache_valid==1 &&
-              cp.record().scache_cntl0==0x02492500);
+        for(int start=0;start<2;++start) {
+            m.regs[0x3c02]=m.regs[0x3c01]=0;
+            CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && m.regs[0x3c02]==0x09249249 && m.regs[0x3c01]==0x02492500);
+        }
         ++cases;
     }
     /* SQE/AQE bases, the ring registers in KGSL order (0x808 only ever holds the BV RPTR shadow address), the CP start. */
@@ -584,14 +555,14 @@ int main()
     /* hw_init: exactly annibale's list in annibale's order (RBBM_INT_0_MASK = 0 right after the halts, SECVID last), none of
      * the design's seven extra writes, every aperture write and both halt releases read back after a barrier, the status
      * check (RBBM_INT_0_STATUS, CP_INTERRUPT_STATUS_GLOBAL) after the final barrier and outside the lock. */
-    for(uint32_t scid:{0u,9u}) {
+    {
         reset(A830ProfileAnnibale);NativeAdrenoRing r;A830Cp cp;
         CHECK(adreno830_annibale());
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
         cp.setHealth(&healthHooks);
-        A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=scid;
+        A830HwInitConfig config=A830HwInitDefaults();
         CHECK(cp.hwInit(config)==kIOReturnSuccess);
-        CHECK(sameSequence(withoutAperture(),annibaleSequence(scid)));
+        CHECK(sameSequence(withoutAperture(),annibaleSequence()));
         for(uint32_t reg:{0x460u,0x500u,0x8d0u,0xf04u,0xf05u,0xf06u,0xf07u,0xb606u,0x61u})CHECK(!writesTo(reg));
         CHECK(writesTo(0x62)==1 && m.regs[0x62]==0);                    /* the interrupt mask stays 0 */
         for(auto &w:m.writes)if(w.reg==0xb600)CHECK(w.value==0x10100000u);   /* row 30: the 13T TPL1_DBG_ECO_CNTL */

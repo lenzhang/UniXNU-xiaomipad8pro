@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// The CPU clusters' DRAM vote: by their clocks, a rise after 8 ms, a drop after 64 ms (Sm8750BandwidthVotes.h), as PianoThermal's own
+// part of the shared RPMh words (../PianoPower/CpuIcc.h).
 #pragma once
 #include <stdint.h>
 
@@ -12,9 +14,13 @@ struct Status {
   } mc0{}, sh0{};
 };
 
-void start();
-void request(uint32_t peakKBps);
-void park();
+// kB/s of each channel that a cluster needs now. Plain loads: it is called under a spin lock, also in the scheduler's callbacks.
+using Peak = uint32_t (*)(unsigned cluster);
+
+void start(Peak peak);
+void need();              // a cluster's clock changed. Any context that may wake a thread, with no domain's lock held
+void allow(bool allowed); // the thermal thread's word: false withdraws the vote
+void park();              // the system sleeps: withdrawn when it returns
 void resume();
 Status status();
 

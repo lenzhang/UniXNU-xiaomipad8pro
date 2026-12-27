@@ -175,29 +175,6 @@ static void testAhbTimeout()
     CHECK(X(A8XX_CX_MISC_CX_AHB_AON_CNTL)==0x40 && X(A8XX_CX_MISC_CX_AHB_HOST_CNTL)==0x50);
 }
 
-static void testLlccSlumber()
-{
-    A830PowerOps ops=gPowerOps;
-    ops.releaseLlcc=[](void *) {
-        CHECK(gOps.count("rsccSleep")==1 && !gOps.count("cxPowerOff"));
-        const uint32_t ack=G(A8XX_GBIF_HALT_ACK);
-        CHECK(gHw.readAny(A830PowerWinGpu,ack) && !gHw.at(A830PowerWinGpu,G(A8XX_GBIF_HALT)));
-        return gOps.hit("releaseLlcc");
-    };
-    for(auto mode:{A830SlumberCxKeep,A830SlumberFull}) {
-        A830PowerConfig config=full();config.slumber=mode;
-        boot(config,true,ops);
-        CHECK(gPower.enterSlumber(mode)==kIOReturnSuccess && gOps.count("releaseLlcc")==1);
-        boot(config,true,ops);
-        gHw.gbifAck=false;
-        CHECK(gPower.enterSlumber(mode)==kIOReturnTimeout && !gOps.count("releaseLlcc"));
-    }
-    boot(full(),true,ops);
-    gOps.fail["releaseLlcc"]=kIOReturnIOError;
-    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnIOError && gPower.phase()==A830PowerRecovering &&
-          !gOps.count("cxPowerOff") && gPower.stats().lastStep==A830SlumberStepGbif);
-}
-
 static void testTouchPrewake()
 {
     boot(full());
@@ -576,7 +553,6 @@ int main()
     testP0();
     testSlumberSequence();
     testCxStillOnAndKeep();
-    testLlccSlumber();
     testAhbTimeout();
     testTouchPrewake();
     testAborts();

@@ -41,9 +41,6 @@ PINS = HERE / 'piano-gpu-inputs.json'
 BOOT_DTB = REPO / 'out/inputs/piano-boot.dtb'
 LIVE_DTB = Path(os.environ.get('UNIXNU_RESEARCH', REPO / 'unixnu-research')) / 'Unixnu-SM8750-Piano/inputs/piano-live.dtb'
 MAX_LEVELS, MAX_SKUS, BINS = 16, 4, 6
-LLCC_NAMES = ['llcc0_base', 'llcc1_base', 'llcc2_base', 'llcc3_base', 'llcc_broadcast_or_base', 'llcc_broadcast_and_base']
-# The mainline DT's names for the same six LLCC windows (in this order).
-LLCC_MAINLINE = ['llcc0_base', 'llcc1_base', 'llcc2_base', 'llcc3_base', 'llcc_broadcast_base', 'llcc_broadcast_and_base']
 
 
 def fail(message):
@@ -237,8 +234,6 @@ def boot_values(boot):
     put('WINDOW_ZAP', zap.reg()[0], f'boot DT gpu zap-shader memory-region {zap.path()}, no-map')
     put('ZAP_FIRMWARE', gpu.children['zap-shader'].strings('firmware-name')[0], 'boot DT zap-shader firmware-name')
     put('WINDOW_QFPROM', qfprom.reg()[0], 'boot DT qfprom reg')
-    llcc = find(boot, '/soc@0/system-cache-controller@24800000')
-    put('WINDOW_LLCC', [llcc.named_reg(name) for name in LLCC_MAINLINE], 'boot DT llcc reg ' + ', '.join(LLCC_MAINLINE))
     put('IRQ_GPU', gpu.interrupts()[0][0], 'boot DT gpu interrupt (INTID)')
     for key, name in (('HFI', 'hfi'), ('GMU', 'gmu')):
         put(f'IRQ_{key}', gmu.named_interrupt(name), f'boot DT gmu interrupt {name} (INTID)')
@@ -374,7 +369,6 @@ def runtime_values(live):
             fail(f'{node.path()}: iommus is not one <&kgsl_smmu SID MASK> specifier')
         return specifier[1]
 
-    llcc = find(live, '/soc/cache-controller@24800000')
     return {
         'WINDOW_GPU': list(gpu.named_reg('kgsl_3d0_reg_memory')), 'WINDOW_RSCC': list(gpu.named_reg('rscc')),
         'WINDOW_CX_DBGC': list(gpu.named_reg('cx_dbgc')), 'WINDOW_CX_MISC': list(gpu.named_reg('cx_misc')),
@@ -386,7 +380,6 @@ def runtime_values(live):
         'WINDOW_SMEM': list(find(live, '/reserved-memory/smem_region@81d00000').reg()[0]),
         'WINDOW_ZAP': list(find(live, '/reserved-memory/gpu_microcode_region@9b09a000').reg()[0]),
         'WINDOW_QFPROM': list(find(live, '/soc/qfprom@221c8000').reg()[0]),
-        'WINDOW_LLCC': [list(llcc.named_reg(name)) for name in LLCC_NAMES],
         'CHIP_ID': gpu.u32('qcom,chipid'),
         'IRQ_GPU': gpu.named_interrupt('kgsl_3d0_irq'), 'IRQ_CX_HOST': gpu.named_interrupt('cx_host_irq'),
         'IRQ_HFI': gmu.named_interrupt('hfi'), 'IRQ_GMU': gmu.named_interrupt('gmu'),
@@ -422,7 +415,6 @@ def cross_check(boot, runtime):
                  'WINDOW_QFPROM', 'IRQ_GPU', 'IRQ_HFI', 'IRQ_GMU', 'SMMU_IRQS_ALL', 'SID_GPU', 'SID_LPAC', 'SID_GMU',
                  'QFPROM_SPEEDBIN_OFFSET', 'SPEEDBIN_BITS'):
         same(name, boot[name][0], runtime[name])
-    same('WINDOW_LLCC', [list(w) for w in boot['WINDOW_LLCC'][0]], runtime['WINDOW_LLCC'])
     base, size = boot['GPU_BASE'][0]
     if base != runtime['WINDOW_GPU'][0] or size < runtime['WINDOW_GPU'][1]:
         fail(f'GPU window: boot DT {base:#x}+{size:#x} does not cover the KGSL window {runtime["WINDOW_GPU"]}')
@@ -491,8 +483,6 @@ def render(boot, runtime, digest, runtime_digest, boot_pin):
     ]
     for name, value, note in windows:
         lines.append(f'#define PIANO_GPU_{name} {window(value)}  // {note}')
-    lines.append(f'#define PIANO_GPU_WINDOW_LLCC_COUNT {len(b["WINDOW_LLCC"])}u')
-    lines.append(f'#define PIANO_GPU_WINDOW_LLCC {{{", ".join(window(v) for v in b["WINDOW_LLCC"])}}}  // {boot["WINDOW_LLCC"][1]}')
     lines.append(f'#define PIANO_GPU_CHIP_ID {number("CHIP_ID", b["CHIP_ID"])}  // {boot["CHIP_ID"][1]}')
     lines.append(f'#define PIANO_GPU_IRQ_GPU {b["IRQ_GPU"]}u  // {boot["IRQ_GPU"][1]}')
     lines.append(f'#define PIANO_GPU_IRQ_CX_HOST {runtime["IRQ_CX_HOST"]}u  // live DT gpu interrupt cx_host_irq (INTID)')

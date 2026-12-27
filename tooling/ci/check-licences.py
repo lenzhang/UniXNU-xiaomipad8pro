@@ -58,6 +58,8 @@ ALLOWED_IDS = {
 #   tooling/camera/extension/tests/full_pipeline_transfer_host.c: GPL-2.0-only, a host test kept as ported
 #     (tooling/camera/extension/NOTICE.full-pipeline-1227.md); it is in no shipped binary.
 #   tooling/installer/{layout,sensors}.py: GPL-2.0-only, kept as ported (tooling/installer/NOTICE-full-setup-1227.md).
+#   tooling/k27/piano-pm/piano_llcc_slices.h: APSL-2.0, part of a kernel patch as its origin is; origin yzddmr6/onepluspad-2pro-macos
+#   kernel/patches/xnu-12377.121.6/local/ at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 PATH_IDS = {
     'package/PianoTouch/PenFloat.h': 'Apache-2.0',
     'package/PianoTouch/PenSolver.h': 'Apache-2.0',
@@ -72,6 +74,7 @@ PATH_IDS = {
     'tooling/installer/fetch-inputs.py': 'GPL-2.0-only',
     'package/PianoUsbHost/gpl-2.0-only/ComboPhy.h': 'GPL-2.0-only',
     'package/PianoUsbHost/tests/combo_phy_host.cpp': 'GPL-2.0-only',
+    'tooling/k27/piano-pm/piano_llcc_slices.h': 'APSL-2.0',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
     'tooling/persist/layout_plan.py': 'GPL-2.0-only',
     'tooling/persist/test_layout_plan.py': 'GPL-2.0-only',

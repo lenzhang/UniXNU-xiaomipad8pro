@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// The CPU clusters' part of the shared RPMh words, and PianoCpuIcc.cpp itself over a kernel of the test (cpu_icc_kernel).
 #include "../../PianoPower/CpuIcc.h"
 #include "Sm8750GpuLevels.h"
+// The transport is test_sm8750_rpmh.c's and test_bandwidth.cpp's: here it says what it was sent and can refuse.
+static int hostCpuIcc(const Sm8750RpmhIo *, const Sm8750RpmhRequest *, uint32_t, Sm8750RpmhResult *);
+#define Sm8750RpmhCpuIcc hostCpuIcc
+#include "../PianoCpuIcc.cpp"
+#undef Sm8750RpmhCpuIcc
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <vector>
+
+constexpr uint32_t kMid = 10944000, kTop = Sm8750BandwidthHighestPeak;
 
 static void put(uint8_t *at, uint32_t value, unsigned bytes)
 {
@@ -38,7 +48,7 @@ static std::unique_ptr<Sm8750CmdDb> fixture(uint32_t unit, uint16_t sh0Width = 1
     return db;
 }
 
-static void testCpuPath()
+__attribute__((noinline)) static void testCpuPath()
 {
     auto db = fixture(4000000);
     cpuicc::Path path;
@@ -46,36 +56,23 @@ static void testCpuPath()
     uint32_t mask = 0;
     auto request = path.request(0, mask);
     assert(!request.count && !request.wait_mask && !mask);
-    request = path.request(cpuicc::kPeakKBps[1], mask);
+    request = path.request(kMid, mask);
     assert(request.count == 4 && request.wait_mask == 0xa && mask == 0x6);
     assert(request.cmd[0].addr == 0x50008 && request.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 10944)); // MC0
     assert(request.cmd[1].addr == 0x5000c && request.cmd[1].data == Sm8750BcmCommand(1, 1, 0, 1));     // ACV
     assert(request.cmd[2].addr == 0x50000 && request.cmd[2].data == Sm8750BcmCommand(0, 1, 0, 1));     // SH1
     assert(request.cmd[3].addr == 0x50004 && request.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 2736));  // SH0
-    request = path.request(cpuicc::kPeakKBps[2], mask);
+    request = path.request(kTop, mask);
     assert(request.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 0x3fff));
     assert(request.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 4761));
     db->snapshot[Sm8750CmdDbDataOffset + 24 * 3] = 'X';
     assert(path.discover(*db) == Sm8750RpmhNotFound);
     db = fixture(0);
     assert(path.discover(*db) == Sm8750RpmhCorrupt);
-
-    cpuicc::Demand demand;
-    constexpr uint64_t ms = 1000000;
-    assert(demand.update(1 * ms, true, true, 199, 1499, false) == 0);
-    assert(demand.update(2 * ms, true, true, 200, 200, false) == 10944000);
-    assert(demand.update(3 * ms, true, true, 500, 500, false) == 19046400);
-    assert(demand.update(4 * ms, true, true, 100, 100, false) == 19046400);
-    assert(demand.update(963 * ms, true, true, 100, 100, false) == 19046400);
-    assert(demand.update(964 * ms, true, true, 100, 100, false) == 0);
-    assert(demand.update(965 * ms, true, false, -1, 0, true) == 19046400);
-    assert(demand.update(966 * ms, false, false, -1, 0, true) == 0);
-    assert(demand.update(967 * ms, true, true, 400, 3000, false) == 19046400);
-    assert(demand.update(968 * ms, true, true, -1, 0, false) == 0);
-    std::puts("PASS: SM8750 CPU ICC path peak OPPs, VCD order, demand and decay");
+    std::puts("PASS: SM8750 CPU ICC path, the clusters' peaks and VCD order");
 }
 
-static void testPeakFields()
+__attribute__((noinline)) static void testPeakFields()
 {
     // SM8750 K90 aux example from test_sm8750_rpmh.c. Check CPU peak-only
     // X/Y encoding with both x4 scalings, not a fixed aggregate rate.
@@ -83,20 +80,20 @@ static void testPeakFields()
     cpuicc::Path path;
     assert(path.discover(*db) == 0);
     uint32_t mask = 0;
-    const auto vote = path.request(cpuicc::kPeakKBps[2], mask);
-    assert(vote.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 15872));
-    assert(vote.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 15872));
+    const auto vote = path.request(kTop, mask);
+    assert(vote.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 15870));
+    assert(vote.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 15870));
     for (const auto &r : path.resources) {
         assert(!r.peakField(0));
         assert(r.peakField(10944000) == (r.busWidth ? 9120u : 1u));
         assert(r.peakField(18597656) == (r.busWidth ? 15498u : 1u));
-        assert(r.peakField(19046400) == (r.busWidth ? 15872u : 1u));
+        assert(r.peakField(kTop) == (r.busWidth ? 15870u : 1u));
         assert(r.peakField(UINT32_MAX) == (r.busWidth ? 16383u : 1u));
     }
     std::puts("PASS: CPU peak and withdrawal fields with SM8750 command DB scaling");
 }
 
-static void testVoteAllowed()
+__attribute__((noinline)) static void testVoteAllowed()
 {
     // all hard inputs OK: a thermal step is not an input, so the vote is allowed
     assert(cpuicc::voteAllowed(false, false, false, true, true, false, false, true, true));
@@ -109,50 +106,148 @@ static void testVoteAllowed()
     assert(!cpuicc::voteAllowed(false, false, false, true, true, false, true, true, true));   // cut 1
     assert(!cpuicc::voteAllowed(false, false, false, true, true, false, false, false, true)); // domain 0 not ok
     assert(!cpuicc::voteAllowed(false, false, false, true, true, false, false, true, false)); // domain 1 not ok
-
-    cpuicc::Demand demand;
-    constexpr uint64_t ms = 1000000;
-    assert(demand.update(1 * ms, true, true, 500, 500, false) == cpuicc::kPeakKBps[2]);
-    assert(cpuicc::kPeakKBps[2] == 19046400);
-    for (uint64_t t = 2; t < 2000; ++t) {
-        const bool sampled = t % 5 == 0;
-        assert(demand.update(t * ms, true, sampled, sampled ? 500 : 0, sampled ? 500 : 0, false) == 19046400);
-    }
-    assert(demand.update(2001 * ms, false, true, 500, 500, false) == 0);
-    assert(demand.peak() == 0);
-    std::puts("PASS: SM8750 CPU ICC voteAllowed hard conditions and a steady top tier");
+    std::puts("PASS: SM8750 CPU ICC voteAllowed hard conditions");
 }
 
-// piano-cpufreq-mem-bcm=1 under schedutil=1 (schedutil-snap, 2026-12-13): the CPU's DDR/LLCC vote follows the busiest core's busy
-// time, never its clock, so a schedutil-lowered clock cannot lower it while a c0 or c1 core works (a 1785 MHz core at 100 % busy
-// votes the top tier exactly as a 4320 MHz one), and its top tier is at or above every DDR level PianoA830 votes (the bus table's
-// top, 18,597,656 kBps). The two clients never fight: DRV-2 composes the CPU overlay over the GPU's word (Sm8750Rpmh.c
-// compose_word, peak = the higher, average = the sum; test_sm8750_rpmh.c), so either client's vote stands whatever the other's is.
-static void testSchedutilCoexistence()
+// A cluster at its top clock asks for no less than any DDR level PianoA830 votes, so the higher of the two peaks, which is what DRV-2
+// composes (Sm8750Rpmh.c compose_word), never falls because the GPU's word goes.
+__attribute__((noinline)) static void testTopCoversTheGpu()
 {
-    constexpr uint64_t ms = 1000000;
-    // Busy only: either cluster's busiest core at 50 % or more is the top tier at once; the fence waits of a schedutil CPU
-    // (busy under 20 %) end it only after the 960 ms down hold.
-    for (const int32_t c0 : {0, 500, 1000})
-        for (const int32_t c1 : {0, 500, 1000}) {
-            cpuicc::Demand demand;
-            const int32_t busiest = c0 > c1 ? c0 : c1;
-            const uint32_t want = demand.update(1 * ms, true, true, busiest, uint32_t(c0 + c1), false);
-            assert(want == (busiest >= 500 ? cpuicc::kPeakKBps[2] : 0u));
-        }
-    cpuicc::Demand demand;
-    assert(demand.update(1 * ms, true, true, 1000, 1000, false) == 19046400);
-    for (uint64_t t = 5; t < 960; t += 5) assert(demand.update(t * ms, true, true, 150, 150, false) == 19046400);
-    assert(demand.update(966 * ms, true, true, 150, 150, false) == 0);
-    // At or above every DDR level the GPU votes, in kBps and in the MC0/SH0 peak fields DRV-2 composes.
     auto db = fixture(4800000, 64);
     cpuicc::Path path;
     assert(path.discover(*db) == 0);
-    for (unsigned level = 0; level < Sm8750DtDdrLevels; ++level) {
-        assert(cpuicc::kPeakKBps[2] >= Sm8750DtDdrKbps[level]);
-        for (const auto &r : path.resources) assert(r.peakField(cpuicc::kPeakKBps[2]) >= r.peakField(Sm8750DtDdrKbps[level]));
+    for (const unsigned cluster : {0u, 1u}) {
+        const uint32_t top = Sm8750ClusterMemoryKbps(cluster, cluster ? 4320000 : 3532800);
+        for (unsigned level = 0; level < Sm8750DtDdrLevels; ++level) {
+            assert(top >= Sm8750DtDdrKbps[level]);
+            for (const auto &r : path.resources) assert(r.peakField(top) >= r.peakField(Sm8750DtDdrKbps[level]));
+        }
     }
-    std::puts("PASS: CPU DDR/LLCC vote under schedutil: busy-driven (clock-independent) top tier for c0 or c1, at or above every GPU DDR level");
+    std::puts("PASS: a cluster's top clock covers every GPU DDR level");
+}
+
+// ---- PianoCpuIcc.cpp
+namespace bus = pianothermal::cpuBus;
+static std::unique_ptr<Sm8750CmdDb> memory;
+static std::vector<uint8_t> rsc(0x10000);
+void *host::window(uint64_t base, uint32_t bytes)
+{
+    if (base == 0x16520000 && bytes == 0x10000) return rsc.data();
+    assert(base == 0x81c60000 && bytes == Sm8750CmdDbBytes);
+    return memory->snapshot;
+}
+static std::vector<uint32_t> sent;   // MC0's peak field, 0 for a withdrawal
+static int refusal;
+static unsigned tries;
+static int hostCpuIcc(const Sm8750RpmhIo *io, const Sm8750RpmhRequest *request, uint32_t mask, Sm8750RpmhResult *result)
+{
+    assert(io && result && !host::spinning);
+    ++tries;
+    if (refusal) return refusal;
+    assert(!request || (request->count == 4 && mask == 6));
+    sent.push_back(request ? request->cmd[0].data & 0x3fff : 0);
+    return 0;
+}
+static uint32_t clusterKbps[2];
+static uint32_t peakOf(unsigned cluster) { assert(host::spinning && cluster < 2); return clusterKbps[cluster]; }
+static void pass(unsigned ms)
+{
+    for (; ms; --ms) {
+        host::now += 1000000;
+        for (thread_call_t c : hostCalls)
+            if (c && c->at <= host::now) {
+                c->at = UINT64_MAX;
+                c->function(nullptr, nullptr);
+            }
+    }
+}
+static uint32_t field(uint32_t mhz) { return mhz * 4; }   // MC0, 4 bytes wide, a unit of 4 MB/s: MB/s of a channel
+
+__attribute__((noinline)) static void testModule()
+{
+    memory = fixture(4000000);
+    // Before it runs every call is taken and does nothing; what start() could not get it gives back.
+    bus::need(); bus::allow(false); bus::allow(true); bus::park(); bus::resume();
+    assert(!bus::status().ready && !tries);
+    for (unsigned at = 1; at <= 6; ++at) {
+        host::allocations = 0;
+        host::failAt = at;
+        bus::start(peakOf);
+        assert(!bus::status().ready && bus::status().error && !host::live && !tries);
+    }
+    host::failAt = 0;
+    memory->snapshot[Sm8750CmdDbDataOffset + 24 * 3] = 'X';                    // no ACV in the command DB
+    bus::start(peakOf);
+    assert(!bus::status().ready && bus::status().error == Sm8750RpmhNotFound && !host::live);
+    memory = fixture(4000000);
+
+    clusterKbps[0] = clusterKbps[1] = 547 * 4000;
+    bus::start(peakOf);
+    assert(bus::status().ready && !bus::status().error);
+    pass(1);
+    assert(sent == std::vector<uint32_t>({field(547)}));
+
+    // More after 8 ms, less after 64 ms, the higher cluster counts, and nothing is sent twice.
+    sent.clear();
+    clusterKbps[1] = 3187 * 4000;
+    bus::need();
+    pass(7);
+    assert(sent.empty());
+    pass(1);
+    assert(sent == std::vector<uint32_t>({field(3187)}) && bus::status().appliedKBps == 3187 * 4000 && bus::status().changes == 2);
+    clusterKbps[0] = 2092 * 4000;
+    bus::need();
+    pass(100);
+    clusterKbps[1] = 547 * 4000;
+    bus::need();
+    for (unsigned i = 0; i < 63; ++i) { bus::need(); pass(1); }
+    assert(sent.size() == 1);
+    pass(1);
+    assert(sent == std::vector<uint32_t>({field(3187), field(2092)}));
+
+    // Heat withdraws it, for as long as it lasts; saying so at every pass sends nothing more.
+    bus::allow(false);
+    pass(1);
+    assert(!sent.back() && sent.size() == 3 && !bus::status().requestedKBps);
+    clusterKbps[1] = kTop;
+    for (unsigned i = 0; i < 100; ++i) { bus::allow(false); bus::need(); pass(1); }
+    assert(sent.size() == 3);
+    bus::allow(true);
+    pass(1);
+    assert(sent.size() == 4 && sent.back() == 0x3fff);                         // at once: the clock has been there all along
+
+    // Asleep it is withdrawn when park() returns, also over a pending rise, and stays so until resume().
+    bus::park();
+    assert(!sent.back() && sent.size() == 5 && !bus::status().parkFailures);
+    bus::allow(true); bus::need();
+    pass(200);
+    assert(sent.size() == 5);
+    clusterKbps[1] = 547 * 4000;
+    bus::resume();
+    pass(1);
+    assert(sent.size() == 6 && sent.back() == field(2092));
+
+    // A refusal is tried again every 64 ms, not at every pass; the last need is what goes out.
+    refusal = Sm8750RpmhTimeout;
+    clusterKbps[0] = kTop;
+    bus::need();
+    const unsigned before = tries;
+    for (unsigned i = 0; i < 8 + 640; ++i) { bus::allow(true); bus::need(); pass(1); }
+    assert(tries == before + 11 && bus::status().failures == 11 && bus::status().error == Sm8750RpmhTimeout);
+    assert(bus::status().appliedKBps == 2092 * 4000 && bus::status().requestedKBps == kTop);
+    clusterKbps[0] = 547 * 4000;
+    bus::need();
+    pass(64);
+    refusal = 0;
+    pass(64);
+    assert(sent.size() == 7 && sent.back() == field(547) && !bus::status().error);
+    refusal = Sm8750RpmhTimeout;
+    bus::park();
+    assert(bus::status().parkFailures == 1);
+    refusal = 0;
+    pass(64);
+    assert(!sent.back() && sent.size() == 8);                                  // what sleep could not withdraw is withdrawn later
+    std::puts("PASS: PianoCpuIcc.cpp: start and its failures, 8 ms up, 64 ms down, heat, sleep and refusals");
 }
 
 int main()
@@ -160,5 +255,6 @@ int main()
     testCpuPath();
     testPeakFields();
     testVoteAllowed();
-    testSchedutilCoexistence();
+    testTopCoversTheGpu();
+    testModule();
 }

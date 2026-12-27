@@ -6,6 +6,15 @@ Schedutil.h and SchedulerCallbacks.inc (BSD-2-Clause-Patent, Copyright (c) 2026,
   The incoming same-priority wait and the downward estimate update are unchanged through
   8ba1bacd308cd8c9f370867ffa0f331450a854c4. Piano retains its domain locks, policy and saturation curve.
 
+PianoCpuIcc.{h,cpp} (GPL-2.0-or-later) with ../PianoA830/adreno830/platform/sm8750/Sm8750BandwidthVotes.h, and the calls of
+cpuBus::need() in SchedulerCallbacks.inc, StorageVote.inc, StallWatch.inc and PianoThermal.cpp:
+  yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+  drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.{h,cpp} (MIT) and drivers/soc/thermal/Governor.h
+  (memoryKbps) and SchedulerCallbacks.inc (setFrequency) (BSD-2-Clause-Patent): e3ed9db8fea59b617fc43c6990c09a34c02b0f54 (vote by
+  need), 92644636f7497f02c83d02201d65a0cdf4061ede (a rise counts after 8 ms), 35d51dd30197f43b59984008fab60426bc7a08e1 (the top step).
+  Piano reports a clock after the domain's lock is released, votes through its own part of the shared RPMh words and withdraws the
+  vote where PianoThermal's hard conditions ask for it.
+
 Adreno830 (github.com/Shad0w23333/Adreno830, main 1a1321056ffc5428ae925f4680093718b46ca7c2, unixnu.lock pin."Adreno830"), MIT;
 in this repository unchanged as package/PianoA830/adreno830/platform/sm8750/Sm8750Tsens.h (sha256
 31bfb95b347466bfe01151f7bba3b94159e974062ff09509f75dd60f59f26a79) and Sm8750Tsens.c (sha256

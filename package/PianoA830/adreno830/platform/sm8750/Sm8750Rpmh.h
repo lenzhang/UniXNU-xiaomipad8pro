@@ -402,6 +402,8 @@ int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on);
 /* S2: DDR boot level (pagani-gpu-ddr, kBps of DT level 11 by default); S5: the floor
  * (pagani-gpu-ddr-floor, = boot level by default, so nothing is sent; 0 = keepalive minimum). */
 int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps);
+/* The masters that have no voter of their own: the sum of their averages and their highest peak (Sm8750BandwidthVotes.h). Sent at once
+ * when a vote is held, else carried by the first one. */
 int Sm8750RpmhHostDisplayDdr(Sm8750RpmhHost *host, Sm8750RpmhBandwidth display);
 /* UniXNU-piano (2026-12-03): these three words are DRV2's only DDR votes, so another kext's bandwidth need has to be folded in
  * here (Linux: the interconnect framework's aggregate; cnss votes memnoc_to_ddr while WLAN is up). Setting the display's or the

@@ -74,8 +74,7 @@ const Adreno830Os *adreno830_os(void);
  * touched, ARCHITECTURE 0.3). */
 enum Adreno830WindowId : unsigned {
     A830WinGpu,A830WinRscc,A830WinCxDbgc,A830WinCxMisc,A830WinGmu,A830WinGmuAo,A830WinGpuCc,A830WinGcc,A830WinSmmu,
-    A830WinCmdDb,A830WinSmem,A830WinZap,A830WinQfprom,A830WinRscDrv2,A830WinAossMsgram,A830WinIpcc,A830WinTsensTm,
-    A830WinLlcc0,A830WinLlcc1,A830WinLlcc2,A830WinLlcc3,A830WinLlccOr,A830WinLlccAnd,A830WinCount
+    A830WinCmdDb,A830WinSmem,A830WinZap,A830WinQfprom,A830WinRscDrv2,A830WinAossMsgram,A830WinIpcc,A830WinTsensTm,A830WinCount
 };
 struct Adreno830Mmio {volatile uint8_t *base;uint64_t phys,bytes;};
 /* The mapped window (base null when the board leaves an optional window out or the stage that maps it has not run). */

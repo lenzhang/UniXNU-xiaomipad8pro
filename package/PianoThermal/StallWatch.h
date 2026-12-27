@@ -35,11 +35,11 @@ constexpr const char *paceName(Pace p) { return p == Pace::hot ? "hot" : p == Pa
 // can hold up. No stack can be taken on these kernels, so this is what names the place. The list is in docs section 18.
 enum class Stage : uint8_t {
   wait, park, dark, rebase, load, sweep, thresholds, policy, clients, gpu, inputs, battery, charger, skin, knobs, pause, plan, request,
-  mailbox, readback, limits, resume, bus, windows, work, clocks, status, console, report, settle
+  mailbox, readback, limits, resume, windows, work, clocks, status, console, report, settle
 };
 constexpr const char *kStageNames[] = {
   "wait", "park", "dark", "rebase", "load", "sweep", "thresholds", "policy", "clients", "gpu", "inputs", "battery", "charger", "skin", "knobs",
-  "pause", "plan", "request", "mailbox", "readback", "limits", "resume", "bus", "windows", "work", "clocks", "status", "console", "report",
+  "pause", "plan", "request", "mailbox", "readback", "limits", "resume", "windows", "work", "clocks", "status", "console", "report",
   "settle"
 };
 constexpr unsigned kStages = sizeof kStageNames / sizeof kStageNames[0];

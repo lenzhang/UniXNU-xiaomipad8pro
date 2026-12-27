@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -60,7 +61,7 @@ struct Rig {
     }
 };
 
-static void steps()                                    /* sun-v2.dtsi qcom_memlat; 35d51dd3: the top steps ask for the most */
+__attribute__((noinline)) static void steps()                                    /* sun-v2.dtsi qcom_memlat; 35d51dd3: the top steps ask for the most */
 {
     CHECK(Sm8750ClusterMemoryKbps(0,384000)==547*4000 && Sm8750ClusterMemoryKbps(0,748800)==547*4000);
     CHECK(Sm8750ClusterMemoryKbps(0,748801)==1353*4000 && Sm8750ClusterMemoryKbps(0,3072000)==3686*4000);
@@ -71,97 +72,97 @@ static void steps()                                    /* sun-v2.dtsi qcom_memla
     const Sm8750BandwidthRate most[]={{UINT32_MAX,1},{1,0}};
     CHECK((Sm8750BandwidthSum(most)==Sm8750BandwidthRate{UINT32_MAX,1}));
 }
-static void moreOnceItLasts()
+__attribute__((noinline)) static void moreOnceItLasts()
 {
-    Rig q;
-    q.need(1,3187*4000);
-    q.pass(Window-1);
-    CHECK(q.port.sent.empty() && !q.votes.settle() && q.port.sent.empty());
-    q.pass(1);
-    CHECK(q.port.sent.size()==1 && q.sent()==3187*4000);
+    auto q=std::make_unique<Rig>();
+    q->need(1,3187*4000);
+    q->pass(Window-1);
+    CHECK(q->port.sent.empty() && !q->votes.settle() && q->port.sent.empty());
+    q->pass(1);
+    CHECK(q->port.sent.size()==1 && q->sent()==3187*4000);
     /* Dips shorter than the wait, and the same step again, wake and send nothing. */
-    q.port.woken=0;
-    for(unsigned i=0;i<50;++i) {q.need(1,Lowest);q.pass(8);q.need(1,3187*4000);q.need(1,3187*4000);q.pass(8);}
-    CHECK(q.port.sent.size()==1 && !q.port.woken);
+    q->port.woken=0;
+    for(unsigned i=0;i<50;++i) {q->need(1,Lowest);q->pass(8);q->need(1,3187*4000);q->need(1,3187*4000);q->pass(8);}
+    CHECK(q->port.sent.size()==1 && !q->port.woken);
     /* Less, by the most that lasted while waiting; then the rest. */
-    q.need(1,Lowest);q.pass(Hold/2);
-    q.need(0,2092*4000);q.pass(Window);
-    q.need(0,3686*4000);q.pass(1);
-    q.need(0,Lowest);q.pass(Hold/2);
-    CHECK(q.port.sent.size()==2 && q.sent()==2092*4000);
-    q.pass(Hold+1);
-    CHECK(q.port.sent.size()==3 && q.sent()==Lowest);
-    q.port.woken=0;
-    q.pass(100*Hold);
-    CHECK(!q.port.woken);                              /* an idle system has no timer of this */
+    q->need(1,Lowest);q->pass(Hold/2);
+    q->need(0,2092*4000);q->pass(Window);
+    q->need(0,3686*4000);q->pass(1);
+    q->need(0,Lowest);q->pass(Hold/2);
+    CHECK(q->port.sent.size()==2 && q->sent()==2092*4000);
+    q->pass(Hold+1);
+    CHECK(q->port.sent.size()==3 && q->sent()==Lowest);
+    q->port.woken=0;
+    q->pass(100*Hold);
+    CHECK(!q->port.woken);                              /* an idle system has no timer of this */
 }
 /* An idle desktop: a cluster is fast for 2 ms at a time. */
-static void bursts()
+__attribute__((noinline)) static void bursts()
 {
-    Rig q;
-    for(unsigned i=0;i<100;++i) {q.need(0,3187*4000);q.pass(2);q.need(0,Lowest);q.pass(98);}
-    CHECK(q.port.sent.empty() && !q.port.woken);
-    q.need(0,3187*4000);q.pass(20);
-    CHECK(q.port.sent.size()==1 && q.sent()==3187*4000 && q.port.woken==1);
-    for(unsigned i=0;i<Hold/10+1;++i) {q.need(0,Lowest);q.pass(8);q.need(0,3187*4000);q.pass(2);}
-    CHECK(q.port.sent.size()==2 && q.sent()==Lowest);
+    auto q=std::make_unique<Rig>();
+    for(unsigned i=0;i<100;++i) {q->need(0,3187*4000);q->pass(2);q->need(0,Lowest);q->pass(98);}
+    CHECK(q->port.sent.empty() && !q->port.woken);
+    q->need(0,3187*4000);q->pass(20);
+    CHECK(q->port.sent.size()==1 && q->sent()==3187*4000 && q->port.woken==1);
+    for(unsigned i=0;i<Hold/10+1;++i) {q->need(0,Lowest);q->pass(8);q->need(0,3187*4000);q->pass(2);}
+    CHECK(q->port.sent.size()==2 && q->sent()==Lowest);
 }
 /* A drop right after a rise that lasted does not put the rise off. */
-static void riseThenDrop()
+__attribute__((noinline)) static void riseThenDrop()
 {
-    Rig q;
-    q.need(0,3686*4000);q.port.clock+=Window;q.need(0,Lowest);
-    q.run();
-    CHECK(q.port.sent.size()==1 && q.sent()==3686*4000);
-    q.pass(Hold);
-    CHECK(q.port.sent.size()==2 && q.sent()==Lowest);
+    auto q=std::make_unique<Rig>();
+    q->need(0,3686*4000);q->port.clock+=Window;q->need(0,Lowest);
+    q->run();
+    CHECK(q->port.sent.size()==1 && q->sent()==3686*4000);
+    q->pass(Hold);
+    CHECK(q->port.sent.size()==2 && q->sent()==Lowest);
 }
-static void refused()
+__attribute__((noinline)) static void refused()
 {
-    Rig q;
-    q.port.refusal=5;
-    q.need(0,2092*4000);q.pass(Window);
-    CHECK(q.port.sent.empty() && q.votes.report().failed==1 && q.votes.report().error==5);
-    q.port.refusal=0;
-    q.need(1,1353*4000);                               /* a word that changes nothing leaves that to come */
-    q.pass(Hold);
-    CHECK(q.port.sent.size()==1 && q.sent()==2092*4000 && !q.votes.report().error);
+    auto q=std::make_unique<Rig>();
+    q->port.refusal=5;
+    q->need(0,2092*4000);q->pass(Window);
+    CHECK(q->port.sent.empty() && q->votes.report().failed==1 && q->votes.report().error==5);
+    q->port.refusal=0;
+    q->need(1,1353*4000);                               /* a word that changes nothing leaves that to come */
+    q->pass(Hold);
+    CHECK(q->port.sent.size()==1 && q->sent()==2092*4000 && !q->votes.report().error);
 }
-static void sleepAndHeat()
+__attribute__((noinline)) static void sleepAndHeat()
 {
-    Rig q;
-    q.need(1,4761*4000);q.pass(Window);
-    CHECK(q.votes.withdraw(Votes::Heat,true) && !q.votes.settle() && !q.sent());     /* at once, without the hold */
-    CHECK(q.votes.withdraw(Votes::Sleep,true)==false);
-    const size_t before=q.port.sent.size();
-    q.need(0,1353*4000);q.pass(3*Hold);
-    CHECK(!q.votes.withdraw(Votes::Heat,false) && q.port.sent.size()==before);       /* still asleep */
-    q.need(1,Lowest);
-    CHECK(q.votes.withdraw(Votes::Sleep,false) && !q.votes.settle() && q.sent()==1353*4000);
-    q.port.refusal=5;                                  /* a sleep whose withdrawal the transport refused: until it is taken */
-    CHECK(q.votes.withdraw(Votes::Sleep,true) && q.votes.settle()==5);
-    q.port.refusal=0;q.pass(Hold);
-    CHECK(!q.sent());
+    auto q=std::make_unique<Rig>();
+    q->need(1,4761*4000);q->pass(Window);
+    CHECK(q->votes.withdraw(Votes::Heat,true) && !q->votes.settle() && !q->sent());     /* at once, without the hold */
+    CHECK(q->votes.withdraw(Votes::Sleep,true)==false);
+    const size_t before=q->port.sent.size();
+    q->need(0,1353*4000);q->pass(3*Hold);
+    CHECK(!q->votes.withdraw(Votes::Heat,false) && q->port.sent.size()==before);       /* still asleep */
+    q->need(1,Lowest);
+    CHECK(q->votes.withdraw(Votes::Sleep,false) && !q->votes.settle() && q->sent()==1353*4000);
+    q->port.refusal=5;                                  /* a sleep whose withdrawal the transport refused: until it is taken */
+    CHECK(q->votes.withdraw(Votes::Sleep,true) && q->votes.settle()==5);
+    q->port.refusal=0;q->pass(Hold);
+    CHECK(!q->sent());
 }
 /* However the reports and the sender meet, the vote covers the last need once it lasted, and is that need in the end. */
-static void together()
+__attribute__((noinline)) static void together()
 {
-    Rig q;
+    auto q=std::make_unique<Rig>();
     std::atomic<bool> over{false};
-    std::thread sender([&] {while(!over)q.run();});
+    std::thread sender([&] {while(!over)q->run();});
     std::thread cluster[2];
     for(unsigned round=0;round<200;++round) {
         for(unsigned d=0;d<2;++d)cluster[d]=std::thread([&,d] {
-            for(unsigned i=0;i<200;++i)q.need(d,(547+(i*(d+3)+round)%7*600)*4000);
+            for(unsigned i=0;i<200;++i)q->need(d,(547+(i*(d+3)+round)%7*600)*4000);
         });
         for(auto &t:cluster)t.join();
-        const uint32_t most=std::max(q.port.needs[0].load(),q.port.needs[1].load());
-        q.port.clock+=Window;
-        CHECK(!q.votes.settle() && q.sent()>=most);
-        q.port.clock+=2*Hold;
-        CHECK(!q.votes.settle() && q.sent()>=most);
-        q.port.clock+=2*Hold;
-        CHECK(!q.votes.settle() && q.sent()==most);
+        const uint32_t most=std::max(q->port.needs[0].load(),q->port.needs[1].load());
+        q->port.clock+=Window;
+        CHECK(!q->votes.settle() && q->sent()>=most);
+        q->port.clock+=2*Hold;
+        CHECK(!q->votes.settle() && q->sent()>=most);
+        q->port.clock+=2*Hold;
+        CHECK(!q->votes.settle() && q->sent()==most);
     }
     over=true;sender.join();
 }

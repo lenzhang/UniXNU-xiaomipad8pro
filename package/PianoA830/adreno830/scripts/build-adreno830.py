@@ -45,10 +45,10 @@ ACCELERATOR = 'NativeAdrenoAccelerator.cpp'
 GEN8 = ['Adreno830Status.cpp', 'Adreno830Start.cpp', 'A830Smmu.cpp', 'A830GmuFirmware.cpp', 'A830Gmu.cpp', 'A830Votes.cpp',
         'A830Hfi.cpp', 'A830Cp.cpp', 'A830Zap.cpp', 'A830Irq.cpp', 'A830Fence.cpp', 'A830SelfTest.cpp',
         'A830PowerState.cpp', 'A830Recovery.cpp', 'A830Dcvs.cpp', 'A830Perfctr.cpp']
-# Power-up (M0/M1), RPMh, SCM, SMEM/fuses (M1), AOSS QMP (M3, M13 ACD), LLCC (M11) and tsens (M11 thermal).
+# Power-up (M0/M1), RPMh, SCM, SMEM/fuses (M1), AOSS QMP (M3, M13 ACD) and tsens (M11 thermal).
 # Sm8750Scm is the one shared copy in PianoPower (2026-12-24); the other three kexts build the same file.
 PLATFORM = ['platform/sm8750/Sm8750GpuPower.c', 'platform/sm8750/Sm8750Rpmh.c', '../../PianoPower/Sm8750Scm.c',
-            'platform/sm8750/Sm8750SocInfo.c', 'platform/sm8750/Sm8750AossQmp.c', 'platform/sm8750/Sm8750Llcc.c',
+            'platform/sm8750/Sm8750SocInfo.c', 'platform/sm8750/Sm8750AossQmp.c',
             'platform/sm8750/Sm8750Tsens.c']
 # Never in the kernel archive: host-only test support. The A7xx/sheng files the architecture retired (NativeAdrenoCpInit,
 # NativeAdrenoIrq, NativeAdrenoGpu, NativeAdrenoGmuPlatform/GmuConfig, the three *Service personalities) are deleted; one

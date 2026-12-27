@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * k27 0188 (piano_llcc_slices.h) on a model of the LLCC's banks: each bank keeps its own registers and finishes an activation in its
+ * k27 0204 (piano_llcc_slices.h) on a model of the LLCC's banks: each bank keeps its own registers and finishes an activation in its
  * own time; the broadcast-OR window writes every bank and reads their OR; a load outside the two mapped windows, the ungranted
  * broadcast-AND window among them, aborts as it did on the tablet.
  */

@@ -261,7 +261,7 @@ static IOReturn opReadIfpcEntries(void *,uint64_t *entries)
     return kIOReturnSuccess;
 }
 static const A830PowerOps gPowerOps={nullptr,opPowerOn,opPowerOff,opSmmu,opTimer,opGmuStart,opForceOff,opRscc,opOobSet,
-    opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired,nullptr,nullptr,nullptr,opReadIfpcEntries};
+    opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired,nullptr,nullptr,opReadIfpcEntries};
 
 /* recovery */
 static uint32_t opPlan(void *,bool blame,uint32_t *replayed)

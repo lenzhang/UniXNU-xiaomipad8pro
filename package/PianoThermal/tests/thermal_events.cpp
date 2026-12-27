@@ -26,6 +26,7 @@
 #include "Scmi.h"
 #include "Trips.h"
 #include "../PianoPower/CpuIcc.h"
+#include "Sm8750BandwidthVotes.h"
 #include "../include/PianoDarkIdle.h"
 #include "../include/PianoGpuLoad.h"
 #include <atomic>
@@ -172,8 +173,49 @@ struct Vote {
   uint32_t peak;
 };
 static std::vector<Vote> gVotes;
+static uint32_t cpuMemoryKbps(unsigned d);   // the shipped one, below
+// PianoCpuIcc.cpp's calls over the shipped votes. Its two thread calls are events of the world, or a thread's with --threads.
 namespace cpuBus {
-static void request(uint32_t peak) { gVotes.push_back({nowNs(), peak}); }
+struct Port {
+  std::mutex state, sending;
+  std::atomic<uint64_t> soon{UINT64_MAX}, later{UINT64_MAX};
+  uint64_t now() const { return nowNs(); }
+  uint64_t ticks(uint32_t ms) const { return ms * kMs; }
+  void lock() { state.lock(); }
+  void unlock() { state.unlock(); }
+  void sendLock() { sending.lock(); }
+  void sendUnlock() { sending.unlock(); }
+  uint32_t peak(unsigned d) const { return cpuMemoryKbps(d); }
+  int send(uint32_t peak) { gVotes.push_back({nowNs(), peak}); return 0; }
+  void enter() { soon = nowNs() + 20 * kUs; }
+  void enterAt(uint64_t at) { later = at; }
+  void cancel() { later = UINT64_MAX; }
+};
+using Votes = Sm8750ClusterVotes<Port, kDomains>;
+static std::unique_ptr<Port> port;
+static std::unique_ptr<Votes> votes;
+static void start()
+{
+  votes.reset();
+  port = std::make_unique<Port>();
+  votes = std::make_unique<Votes>(*port);
+  if (votes->withdraw(Votes::NotStarted, false)) port->enter();
+}
+static void need()
+{
+  CHECK(!tLocks);                           // its thread calls take the scheduler's locks
+  votes->need();
+}
+static void allow(bool allowed) { if (votes->withdraw(Votes::Heat, !allowed)) port->enter(); }
+static uint64_t due() { return std::min(port->soon.load(), port->later.load()); }
+static void call()
+{
+  for (std::atomic<uint64_t> *at : {&port->soon, &port->later}) {
+    uint64_t was = at->load();
+    if (was <= nowNs()) at->compare_exchange_strong(was, UINT64_MAX);
+  }
+  votes->settle();
+}
 }
 
 // The thread's wake-up. In a scene the wait is World::sleep; every kick is counted by where it came from.
@@ -418,7 +460,6 @@ class PianoThermal {
   bool battChargeValid_ = false, battSweep_ = false;
   Charging charging_;
   ActivityCadence loadCadence_;
-  cpuicc::Demand cpuIccDemand_;
   SleepPlan sleep_;
   bool sleepWanted_ = false;
 
@@ -586,6 +627,7 @@ struct World {
         if (cores[i].next < at) at = cores[i].next, what = i;
         if (cores[i].quantum < at) at = cores[i].quantum, what = kCores + i;
       }
+      if (cpuBus::due() < at) at = cpuBus::due(), what = kCores * 2 + 2;
       if (at > until) {
         if (until > nowNs()) gNow = until;
         model.nowMs = nowNs() / kMs;
@@ -606,6 +648,8 @@ struct World {
         if (die) die(at);
         misbehave(at);
         model.settle();
+      } else if (what == kCores * 2 + 2) {
+        cpuBus::call();
       } else {
         boardNext += boardPeriod;
         irq::hookKick();                               // PianoThermalAdc.cpp, after publishSnapshot
@@ -722,6 +766,7 @@ void PianoThermal::start()
     domainOk_[d] = true;
     levelSinceNs_[d] = gPd[d].sinceNs = nowNs();
     gPd[d].count = 16;
+    for (unsigned i = 0; i < 16; ++i) gPd[d].khz[i] = kOpp[d][i];
     auto &ds = sched_.domains[d];
     ds.index = d;
     ds.mask = d ? 0xc0 : 0x3f;
@@ -730,6 +775,7 @@ void PianoThermal::start()
     ds.lock.raw = &locks_[d];
   }
   registerPerfcontrol(sched_, schedutil_);
+  cpuBus::start();
   cpuOk_ = governing_ = true;
   sweeps_.configure(gArgs.fastMs, SweepClock::kRestMs);
   gStall = {};
@@ -760,7 +806,7 @@ bool PianoThermal::park(bool &stop)
 }
 
 // What the shipped cpuTick does with time: the load sample, the battery guard on every pass and PianoPower's reading once a second,
-// the ladder on a sweep, the level under its ceiling, the DDR vote.
+// the ladder on a sweep, the level under its ceiling, the memory's vote.
 void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs)
 {
   const uint64_t now = nowNs();
@@ -814,16 +860,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   }
   if (boostEndNs_ && now >= boostEndNs_) boostEnded_[0] = boostEnded_[1] = true;   // cpuPlanDomain
   cpuResumeScheduler(false, boostEndNs_ && !(boostEnded_[0] && boostEnded_[1]));
-  uint32_t total = 0;
-  if (loadTick)
-    for (unsigned i = 0; i < gCpuCount; ++i)
-      if (gCpus[i].busy > 0) total += uint32_t(gCpus[i].busy);
-  const int32_t busiest = config.busy[0] < 0 || config.busy[1] < 0 ? -1 : config.busy[0] > config.busy[1] ? config.busy[0] : config.busy[1];
-  const uint32_t previous = cpuIccDemand_.peak();
-  const bool allowed = !critical && heat < perf::BatteryHeat::hot && config.thermal[0].valid && config.thermal[1].valid && !config.thermal[0].cut &&
-      !config.thermal[1].cut;
-  const uint32_t demand = cpuIccDemand_.update(now, allowed, loadTick, busiest, total, boostOn_[0] || boostOn_[1]);
-  if (demand != previous) cpuBus::request(demand);
+  cpuBus::allow(cpuicc::voteAllowed(critical, false, heat >= perf::BatteryHeat::hot, config.thermal[0].valid, config.thermal[1].valid,
+                                    config.thermal[0].cut, config.thermal[1].cut, true, true));
+  cpuBus::need();
   if (!gThreads && sensorsDue) {
     World &w = *World::gWorld;
     Sweep why = Sweep::none;
@@ -934,88 +973,61 @@ static void testApp()
   }
 }
 
-// Step 89's worker, for the DDR vote: a load reading every 20 ms at rest and every 5 ms from 350 per mille on, over the 10 ms tick
-// counters (Governor.h CoreLoad is the same class).
-struct Step89Vote {
-  CoreLoad load[kCores];
-  cpuicc::Demand demand;
-  uint64_t next = 0, busyAt = 0;
-  uint64_t firstAt = 0, topAt = 0;
-  void tick(uint64_t now, std::mt19937 &rng)
-  {
-    if (now < next) return;
-    int32_t busiest = -1;
-    uint32_t total = 0;
-    for (unsigned i = 0; i < kCores; ++i) {
-      const int32_t b = load[i].read(now, coreActiveNs(i) / (10 * kMs) * (10 * kMs), 0, false);
-      if (b > busiest) busiest = b;
-      if (b > 0) total += uint32_t(b);
-    }
-    if (busiest < 0 || busiest >= 350) busyAt = now;
-    const uint32_t floor = cpuicc::Demand().peak(), peak = demand.update(now, true, true, busiest, total, false);
-    if (peak > floor && !firstAt) firstAt = now;
-    if (busiest >= 500 && !topAt) topAt = now;
-    const uint64_t period = busyAt && now - busyAt < 200 * kMs ? 5 * kMs : 20 * kMs;
-    next = now + period + (period >= 20 * kMs ? period / 8 * (rng() % 1001) / 1000 : 0);
-  }
-};
-
-// F3: a load step from rest, at 24 phases of everything. The clock follows from the callbacks; the DDR vote comes no later than Step
-// 89's 20 ms check gave it; the step itself reads no sensor.
+// F3: a load step from rest, at 24 phases of everything. The clock follows from the callbacks, and the memory's vote from the clock:
+// each step once it lasted 8 ms, and back 64 ms after the load, without a pass of the thread. The step itself reads no sensor.
 static void testLoadStep()
 {
-  uint64_t raise = 0, top = 0, vote[2] = {}, old[2] = {}, sumNew = 0, sumOld = 0, dropped = 0;
+  constexpr uint32_t most = Sm8750BandwidthHighestPeak;
+  constexpr uint64_t window = 8 * kMs, hold = 64 * kMs;
+  uint64_t raise = 0, top = 0, late = 0, dropped = 0;
   for (unsigned phase = 0; phase < 24; ++phase) {
     World w(100 + phase);
     const unsigned cpu = phase % 2 ? 6 : 2, d = cpu >= 6;
-    const uint64_t from = nowNs() + 7 * kSec + w.rng() % 20000 * kUs, floor = cpuicc::Demand().peak();
+    const uint64_t from = nowNs() + 7 * kSec + w.rng() % 20000 * kUs;
     // a thread with a history of its own: nearly idle, so it starts from the bottom
     w.cores[cpu].tasks[2].load = {nowNs(), 0, 0, 0};
     w.work(cpu, from, from + 500 * kMs);
-    auto before = std::make_unique<Step89Vote>();
-    for (auto &l : before->load) l.fail();
-    before->next = nowNs() + w.rng() % 20000 * kUs;
-    uint64_t raisedAt = 0, topAt = 0;
+    uint64_t raisedAt = 0, topAt = 0, topMemAt = 0, dropAt = 0;
     unsigned sweepsBefore = 0;
     bool early = false;
     w.script = [&](uint64_t at) {
-      before->tick(at, w.rng);
       if (at < from) {
         sweepsBefore = w.sweeps;
+        for (const Vote &v : gVotes) CHECK(v.peak < most);   // the flicker's own clocks
         gVotes.clear();
-        before->firstAt = before->topAt = 0;
         return;
       }
       if (!raisedAt && gPd[d].set >= 8) raisedAt = at;
       if (!topAt && gPd[d].set == 15) topAt = at;
+      const uint32_t need = std::max(cpuMemoryKbps(0), cpuMemoryKbps(1));
+      if (!topMemAt && need == most) topMemAt = at;
+      if (topMemAt && !dropAt && need < most) dropAt = at;
       if (at < from + 50 * kMs) early |= w.sweeps != sweepsBefore && swept(Sweep::guard);
     };
     w.go(9 * kSec);
-    CHECK(raisedAt && topAt && !early && gVotes.size() >= 1 && before->firstAt);
+    CHECK(raisedAt && topAt && !early && gVotes.size() >= 2);
     raise = std::max(raise, raisedAt - from);
     top = std::max(top, topAt - from);
-    uint64_t first = 0, second = 0;
+    uint64_t mostAt = 0, back = 0;
     for (const Vote &v : gVotes) {
-      if (v.peak > floor && !first) first = v.at - from;
-      if (v.peak >= cpuicc::kPeakKBps[2] && !second) second = v.at - from;
+      if (v.peak == most && !mostAt) mostAt = v.at;
+      if (v.peak < most && mostAt && !back) back = v.at;
     }
-    CHECK(first && second && gVotes.back().peak == floor);
-    dropped = std::max(dropped, gVotes.back().at - from - 500 * kMs);
-    vote[0] = std::max(vote[0], first);
-    vote[1] = std::max(vote[1], second);
-    old[0] = std::max(old[0], before->firstAt - from);
-    old[1] = std::max(old[1], before->topAt - from);
-    sumNew += second;
-    sumOld += before->topAt - from;
+    // The clock's memory need is read every ms: a rise counts once it lasted the window, so the top rate goes out no earlier
+    // than the need reached it and no later than one window after (a rise that began earlier may expire just after).
+    CHECK(mostAt && topMemAt && mostAt + kMs >= topMemAt && mostAt <= topMemAt + window + 200 * kUs);
+    late = std::max(late, mostAt - from);
+    const uint64_t to = from + 500 * kMs;
+    // Less counts after the hold without more: at the first need below the top, plus the hold.
+    CHECK(dropAt && back + kMs >= dropAt + hold && back <= dropAt + hold + 200 * kUs);
+    dropped = std::max(dropped, back - to);
   }
-  std::printf("  a load step from rest: clock past the middle in %.1f ms, at the top in %.1f ms; DDR vote %.1f / %.1f ms (Step 89: %.1f / %.1f; "
-              "means of the top vote %.1f and %.1f), back %.0f ms after the load\n", raise / 1e6, top / 1e6, vote[0] / 1e6, vote[1] / 1e6, old[0] / 1e6, old[1] / 1e6,
-              sumNew / 24e6, sumOld / 24e6, dropped / 1e6);
+  std::printf("  a load step from rest: clock past the middle in %.1f ms, at the top in %.1f ms; the memory's highest rate in %.1f ms, back %.1f ms "
+              "after the load\n", raise / 1e6, top / 1e6, late / 1e6, dropped / 1e6);
   CHECK(dropped <= 1250 * kMs);                             // its hold of a second, from the guard pass that sees the core idle
   // No timed rungs any more: from rest a busy core reaches the top at kBoostPermille of wall time, log2(10) half-lives of 32 ms.
   static_assert(schedutil::kBoostPermille == 900);
   CHECK(raise <= top && top <= 107 * kMs);
-  CHECK(vote[0] <= old[0] + kMs && vote[1] <= old[1] + kMs && sumNew <= sumOld);
 }
 
 // F5: a board round wakes the thread once and reads no sensor; 48 C acts in that very pass; PianoPower's own reading is taken every
@@ -1281,7 +1293,7 @@ static void testLimits(World::Path path, unsigned seeds)
   switch (path) {
     case World::Path::works:
       for (const uint64_t t : worst) CHECK(t <= 2 * kMs);
-      CHECK(!unread && crossings[3] > 5);
+      CHECK(!unread && crossings[3] > 5);                  // at rest: about four in ten runs, so this scene has twice as many
       break;
     case World::Path::spurious:                            // it may be taken for a crossing: the window is then one trip too high
       CHECK(worst[0] <= 5 * kMs + kPass && worst[1] <= 56250 * kUs + kPass && worst[2] <= 56250 * kUs + kPass && worst[3] <= 56250 * kUs + kPass);
@@ -1796,17 +1808,22 @@ static void testPolledGovernor()
   __atomic_store_n(&gSchedutil, 0u, __ATOMIC_RELEASE);
   w.thermal->schedutil_ = false;
   unsigned first = 0, rest = 0, busy = 0;
-  uint64_t firstVote = 0;
+  uint64_t clockAt = 0, firstVote = 0;
+  w.script = [&](uint64_t at) {
+    if (at >= from && !clockAt && cpuMemoryKbps(0) > Sm8750BandwidthLowestPeak) clockAt = at - from;
+  };
   w.onPass = [&] {
     if (nowNs() < from - 4 * kSec) first = w.thermal->loadSamples_;   // it starts at the active tick
     else if (nowNs() < from) rest = w.thermal->loadSamples_;
     else if (nowNs() < from + kSec) busy = w.thermal->loadSamples_;
     for (const Vote &v : gVotes)
-      if (v.at >= from && v.peak > cpuicc::Demand().peak() && !firstVote) firstVote = v.at - from;
+      if (v.at >= from && v.peak > Sm8750BandwidthLowestPeak && !firstVote) firstVote = v.at - from;
   };
   w.go(8 * kSec);
-  std::printf("  the polled governor: %.1f load samples/s at rest, %u in a second of load, first DDR vote after %.1f ms\n", (rest - first) / 4.0, busy - rest, firstVote / 1e6);
-  CHECK(rest - first >= 36 && rest - first <= 41 && busy - rest >= 170 && busy - rest <= 201 && firstVote && firstVote <= 40 * kMs);
+  std::printf("  the polled governor: %.1f load samples/s at rest, %u in a second of load, a higher clock after %.1f ms and the memory's vote after %.1f ms\n", (rest - first) / 4.0,
+              busy - rest, clockAt / 1e6, firstVote / 1e6);
+  CHECK(rest - first >= 36 && rest - first <= 41 && busy - rest >= 170 && busy - rest <= 201);
+  CHECK(clockAt && firstVote + kMs >= clockAt + 8 * kMs && firstVote <= clockAt + 8 * kMs + 200 * kUs);   // clockAt is read every ms
   CHECK(swept(Sweep::guard) >= 70 && !swept(Sweep::rest) && gLoadPeriodMs);
 }
 
@@ -2033,6 +2050,12 @@ static void testThreads()
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   });
+  threads.emplace_back([&] {   // the votes' thread calls
+    while (!gStop) {
+      if (cpuBus::due() <= nowNs()) cpuBus::call();
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  });
   std::thread worker([&] { thermal->pollLoop(); });
   std::this_thread::sleep_for(std::chrono::seconds(4));
   gStop = true;
@@ -2059,7 +2082,7 @@ int main(int argc, char **argv)
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"boothot", testBootHot}, {"critical", testCritical},
       {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging}, {"gpustart", testGpuStart},
-      {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
+      {"works", [&] { testLimits(World::Path::works, 2 * seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };
   if (argc > 1 && !std::strcmp(argv[1], "--list")) {

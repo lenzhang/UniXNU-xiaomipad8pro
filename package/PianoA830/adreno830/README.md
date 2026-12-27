@@ -24,7 +24,7 @@ generated device-tree constants and the embedded gen80000 firmware, parses the `
 | S3 | `SMMU` | survey, sACR/sGFSR, CB2/CB0 reset, 710/712, BO pool, GMU context (CB2), GPU context (CB0, LPAC), aperture |
 | S4 | `FWMEM` | CX timer seed (once per boot), GMU DDR blocks, SQE/AQE, ring/memptrs/pwrup |
 | S5 | `GMU-HFI` | B1-B8 (at most 3 cold boots), HFI M1-M9, host DDR floor, OOB_GPU, GX confirmation, GMU counters |
-| S6 | `CP` | optional LLCC slices, Gen8 hw_init, microcode bases, ring, `CP_SQE_CNTL`, `CP_ME_INIT` |
+| S6 | `CP` | Gen8 hw_init, microcode bases, ring, `CP_SQE_CNTL`, `CP_ME_INIT` |
 | S7 | `ZAP` | PAS 13, `CP_SET_SECURE_MODE 0`, GMEM_PROTECT, pwrup list, HWCG, OOB_GPU cleared (design profile only) |
 | S8 | `FENCE` | interrupt 332 (design profile), fences, GMU AO timer, self-test (CP_MEM_WRITE, IRQ or polled fence, V4, V9a; V9b/V9c unless `pagani-gpu-cohtest=0`) |
 | S9 | `METAL` | DeviceInfo, `native_adreno_publish`, staged `AGXAccelerator` (`IOGPUFamily` loaded first) |
@@ -116,7 +116,7 @@ Command submission uses the ring buffer.
 - Gen8: `A830Smmu`, `A830Gmu`, `A830GmuFirmware`, `A830Hfi`, `A830Votes`, `A830Cp`, `A830Zap`, `A830Irq`, `A830Fence`,
   `A830SelfTest`, `A830Dcvs`, `A830PowerState`, `A830Recovery`, `A830HwInit.h` (generated), `A830Regs.h`.
 - Orchestration and diagnostics: `Adreno830Start`, `Adreno830Status`, `Adreno830Board.h`, `Adreno830Device.h`.
-- SM8750 platform layer: `platform/sm8750/` (power, RPMh, SCM, SoC info, AOSS QMP, LLCC, TSENS).
+- SM8750 platform layer: `platform/sm8750/` (power, RPMh, SCM, SoC info, AOSS QMP, TSENS).
 
 ## Build and tests
 

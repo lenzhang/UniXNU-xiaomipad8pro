@@ -68,6 +68,7 @@ static void testClusters()
   nowUs = us += 200;
   storageBoost(true);
   CHECK(levelOf(0) == 1 && levelOf(1) == 2 && gPd[0].set == 1 && gPd[1].set == 2 && !anyLockHeld());
+  CHECK(memoryLevel[0] == 1 && memoryLevel[1] == 2);                 // storage's clock brings the memory's rate with it
   for (unsigned i = 0; i < 20; ++i) {
     switchAt(0, us += 5000, idle, waiter);
     switchAt(0, us += 100, waiter, idle);
@@ -92,9 +93,11 @@ static void testClusters()
   nowUs = us += 5000;
   storageBoost(false);
   CHECK(levelOf(0) == 1 && levelOf(1) == 2 && gFcChanges == writes);
+  CHECK(memoryLevel[0] == 1 && memoryLevel[1] == 2);                 // the end is deferred: the memory still hears the held clocks
   switchAt(0, us += 200, idle, idle);
   switchAt(6, us += 200, idle, idle);
   CHECK(!levelOf(0) && !levelOf(1) && gFcChanges == writes + 2);
+  CHECK(!memoryLevel[0] && !memoryLevel[1]);                         // the next switches give them back, and the memory hears it
 
   // A busy core keeps what it asks for itself: the end of storage's floor takes nothing from it.
   ThreadLoad heavy{us, schedutil::kUtilOne, schedutil::kUtilOne, schedutil::kUtilOne};

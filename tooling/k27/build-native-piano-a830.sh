@@ -51,7 +51,7 @@ GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes 
   A830PowerState A830Recovery A830Dcvs A830Perfctr"
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
-SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,SocInfo,AossQmp,Llcc,Tsens}.c "$D/package/PianoPower/Sm8750Scm.c" "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
+SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,SocInfo,AossQmp,Tsens}.c "$D/package/PianoPower/Sm8750Scm.c" "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
 SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$B/PianoRscIrq.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
 SRC+=("$O/gen/PianoFwSets.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")

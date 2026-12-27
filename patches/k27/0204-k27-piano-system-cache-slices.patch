@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sun, 27 Dec 2026 12:00:00 +0800
-Subject: [PATCH] k27 0188: the CPUs' and the GPU's slices of the system cache
+Subject: [PATCH] k27 0204: the CPUs' and the GPU's slices of the system cache
  are active from early boot
 
 Until a slice is active its traffic goes to the DRAM uncached. The CPUs'
@@ -33,7 +33,7 @@ index 0000000..0b859e3
 + * SPDX-FileCopyrightText: 2026 yzddmr6
 + * SPDX-License-Identifier: APSL-2.0
 + *
-+ * piano (k27 0188): the slices of the system cache (LLCC v6), configured once at early boot, before any kext starts the ADSP. Until
++ * piano (k27 0204): the slices of the system cache (LLCC v6), configured once at early boot, before any kext starts the ADSP. Until
 + * a slice is active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
 + *
 + * From yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, kernel/patches/xnu-12377.121.6/local/
@@ -161,11 +161,11 @@ index f0f7eae..125e6f6 100644
  #define PIANO_LLCC_ISLAND1      12
  
 +#include <machine/machine_routines.h>    /* ml_io_read32, for the next */
-+#include <arm64/piano_llcc_slices.h>     /* k27 0188 */
++#include <arm64/piano_llcc_slices.h>     /* k27 0204 */
 +
  static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
  static uint32_t piano_llcc_res, piano_llcc_bonus;
-+static uint32_t piano_llcc_active;    /* k27 0188: the slices active on every bank, a bit per SCID */
++static uint32_t piano_llcc_active;    /* k27 0204: the slices active on every bank, a bit per SCID */
  static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
  static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
  
@@ -183,7 +183,7 @@ index f0f7eae..125e6f6 100644
  	return piano_llcc_island == 1 || piano_llcc_override == 1;
  }
  
-+/* k27 0188: every native boot, whatever the idle and sleep arguments are; the kexts, and with them the ADSP, start later. */
++/* k27 0204: every native boot, whatever the idle and sleep arguments are; the kexts, and with them the ADSP, start later. */
 +static void
 +piano_llcc_init(void)
 +{

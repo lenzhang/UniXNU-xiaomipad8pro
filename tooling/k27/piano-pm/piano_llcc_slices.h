@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: 2026 yzddmr6
  * SPDX-License-Identifier: APSL-2.0
  *
- * piano (k27 0188): the slices of the system cache (LLCC v6), configured once at early boot, before any kext starts the ADSP. Until
+ * piano (k27 0204): the slices of the system cache (LLCC v6), configured once at early boot, before any kext starts the ADSP. Until
  * a slice is active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
  *
  * From yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, kernel/patches/xnu-12377.121.6/local/

@@ -9,7 +9,7 @@
   },
   "runtime_dt": {
     "comment": "KGSL policy values of piano's live DT (normalised; sha256 of this values object as compact sorted JSON)",
-    "sha256": "ef4925fd7370b45d8352a05bda8d2ce0ebbedc8db8950dd4b038ec0263ee5565",
+    "sha256": "9a43b19cb6a48338b66a18c2b7dec70e244479e9d57b9ae4f41a9450f3a0080a",
     "values": {
       "WINDOW_GPU": [
         63963136,
@@ -62,32 +62,6 @@
       "WINDOW_QFPROM": [
         572293120,
         4096
-      ],
-      "WINDOW_LLCC": [
-        [
-          612368384,
-          2097152
-        ],
-        [
-          629145600,
-          2097152
-        ],
-        [
-          616562688,
-          2097152
-        ],
-        [
-          633339904,
-          2097152
-        ],
-        [
-          645922816,
-          2097152
-        ],
-        [
-          650117120,
-          2097152
-        ]
       ],
       "CHIP_ID": 1141178369,
       "IRQ_GPU": 332,

@@ -5,7 +5,6 @@
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. cadence_host.cpp -o /tmp/cadence_host && /tmp/cadence_host
 #include "Cadence.h"
 #include "Perf.h"
-#include "../PianoPower/CpuIcc.h"
 #include <cstdio>
 #include <memory>
 #include <random>
@@ -171,14 +170,6 @@ static SweepClock clockAt(uint64_t now, const SweepNeed &need = {})
   CHECK(b.tick(bc, 1000, true, true, true, 30000) && b.endsAtMs(bc.windowMs) == 1000 + bc.windowMs);
   CHECK(b.tick(bc, 999 + bc.windowMs, true, true, true, 30000) && !b.tick(bc, 1000 + bc.windowMs, true, true, true, 30000));
   CHECK(!b.endsAtMs(bc.windowMs));
-  // a DDR vote's drop: pending until its hold is over, taken by an update at that time without a new sample
-  cpuicc::Demand d;
-  const uint32_t top = d.update(1000 * ms, true, true, 900, 900, false);
-  CHECK(!d.dropAt());
-  CHECK(d.update(1100 * ms, true, true, 0, 0, false) == top && d.dropAt() > 1100 * ms);
-  const uint64_t at = d.dropAt();
-  CHECK(d.update(at - 1, true, false, -1, 0, false) == top && d.dropAt() == at);
-  CHECK(d.update(at, true, false, -1, 0, false) < top && !d.dropAt());
 }
 
 // The battery-balance verdict must not depend on how often the thread passes: the same current read every second, or (at rest) at

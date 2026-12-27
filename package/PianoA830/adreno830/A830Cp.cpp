@@ -52,7 +52,6 @@ A830HwInitConfig A830HwInitDefaults()
     A830HwInitConfig config{};
     config.ubwc_mode=A830_UBWC_VERSION;config.highest_bank_bit=A830_HIGHEST_BANK_BIT;
     config.min_access_length=A830_MIN_ACCESS_LENGTH;config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;
-    config.llcc_scid=0;
     return config;
 }
 
@@ -181,8 +180,8 @@ IOReturn A830Cp::globalFault(uint16_t step,uint32_t *sgfsr)
 /* ARCHITECTURE 4.8, steps 1-17 (Linux hw_init order, KGSL gen8_start values). The annibale profile writes the subset annibale
  * proved, in its order (kernel-sequences 9.2 rows 1-31, the direct ring; section 14 row 29): the halt releases read back
  * strictly, RBBM_INT_0_MASK = 0 right after them, steps 3-15 without the seven extra writes of the design (UCHE CCHE trap and
- * write-through bases, RBBM and slice perfcounter enables, CP_PERFCTR_CP_SEL[0], bicubic TABLE_0, RBBM_INT_CLEAR_CMD), the CP global mask, the SECVID range last. Step 9a follows config.llcc_scid in both profiles
- * (0 unless pagani-gpu-llcc=1 activated the slices). */
+ * write-through bases, RBBM and slice perfcounter enables, CP_PERFCTR_CP_SEL[0], bicubic TABLE_0, RBBM_INT_CLEAR_CMD), the CP
+ * global mask, the SECVID range last. Step 9a runs in both profiles. */
 IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
 {
     IOReturn s=kIOReturnSuccess;
@@ -255,24 +254,9 @@ IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
         A830_TRY(write(A830CpStepBicubic,A8XX_TPL1_BICUBIC_WEIGHTS_TABLE(i),A830HwInitBicubic[i]));
     /* 9. UCHE client prefetch. */
     A830_TRY(write(A830CpStepClientPf,A8XX_UCHE_CLIENT_PF,A830_UCHE_CLIENT_PF_VALUE));
-    /* 9a. Program the GPU route after both slices are active. Confirm both GBIF words before starting the CP. */
-    if(config.llcc_scid) {
-        const uint32_t want1=A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid);
-        const uint32_t want0=A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid);
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,want1));
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,want0));
-        A830_TRY(barrier(A830CpStepScache));
-        const IOReturn read1=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,&record_.scache_cntl1);
-        const A830CpFailure first=failure_;
-        const IOReturn read0=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,&record_.scache_cntl0);
-        record_.scache_valid=(read1?0u:2u)|(read0?0u:1u);
-        if(read1) {failure_=first;return read1;}
-        if(read0)return read0;
-        if(record_.scache_cntl1!=want1)
-            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL1,record_.scache_cntl1,want1,kIOReturnIOError);
-        if(record_.scache_cntl0!=want0)
-            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL0,record_.scache_cntl0,want0,kIOReturnIOError);
-    }
+    /* 9a. The GPU's slice of the system cache (a8xx_llc_activate). The kernel activates it before the ADSP starts (piano_pm.c). */
+    A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,A830_GBIF_SCACHE_CNTL1_SCID9));
+    A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,A830_GBIF_SCACHE_CNTL0_SCID9));
     /* 10. The non-context table pipe by pipe: PIPE_NONE entries with the aperture at 0, then BR, BV, AQE0/1, DDE_BR/BV. */
     for(uint32_t pipe=A8XX_PIPE_NONE;pipe<=A8XX_PIPE_DDE_BV;++pipe) {
         if(!hwInitPipe(pipe))continue;
@@ -330,11 +314,10 @@ IOReturn A830Cp::hwInit(const A830HwInitConfig &config)
     if(!attached_)return kIOReturnNotReady;
     if(config.highest_bank_bit<13 || config.highest_bank_bit>20 ||
         (config.min_access_length!=32 && config.min_access_length!=64) || !config.gmem_base || (config.gmem_base&0xfff) ||
-        (config.uche_trap_base&0xfff) || config.llcc_scid>0x3f)
+        (config.uche_trap_base&0xfff))
         return fail(A830CpStepClearHalt,A830ReasonArgument,0,config.highest_bank_bit,A830_HIGHEST_BANK_BIT,kIOReturnBadArgument);
     io_error_=false;
     lock();
-    record_.scache_cntl1=record_.scache_cntl0=record_.scache_valid=0;
     IOReturn status=initLocked(config);
     if(status) {
         const A830CpFailure first=failure_;

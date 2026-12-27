@@ -5,16 +5,10 @@
 
 namespace cpuicc {
 
-// SM8750 sm8750.dtsi, both qcom,sm8750-cpu-bwmon nodes: active-only
-// MASTER_APPSS_PROC -> SLAVE_EBI1. Use opp-6 and opp-10 from their shared
-// cpu_bwmon_opp_table. Zero withdraws this client from the shared voter.
-constexpr uint32_t kPeakKBps[] = {0, 10944000, 19046400};
-constexpr uint64_t kDownHoldNs = 960000000ull;
-
 // The hard conditions under which the CPU bus vote is withdrawn. An ordinary
 // thermal step (a governor limit below the top level) is deliberately not an
-// input: thermal acts through the CPU frequency caps, and the measured tier
-// stays voted, as Android's memlat keeps voting DDR from CPU load.
+// input: thermal acts through the CPU frequency caps, and the vote follows the
+// clusters' clocks (Sm8750ClusterMemoryKbps), as Android's memlat does.
 inline bool voteAllowed(bool critical, bool unresolved, bool batteryHot, bool thermalValid0, bool thermalValid1,
                         bool cut0, bool cut1, bool domainOk0, bool domainOk1)
 {
@@ -22,48 +16,9 @@ inline bool voteAllowed(bool critical, bool unresolved, bool batteryHot, bool th
          domainOk1;
 }
 
-class Demand {
- public:
-  uint32_t peak() const { return kPeakKBps[maximum_ ? 2 : tier_]; }
-
-  uint32_t update(uint64_t now, bool allowed, bool sampled, int32_t busiest, uint32_t total, bool boost, bool maximum = false)
-  {
-    if (!allowed || (sampled && busiest < 0)) {
-      reset();
-      maximum_ = allowed && maximum;
-      return peak();
-    }
-    maximum_ = maximum;
-    if (sampled)
-      measured_ = busiest >= 500 || total >= 3000 ? 2 : busiest >= 200 || total >= 1500 ? 1 : 0;
-    const unsigned next = boost ? 2 : measured_;
-    if (next >= tier_) {
-      tier_ = next;
-      lowering_ = false;
-    } else if (!lowering_ || now < downSince_) {
-      lowering_ = true;
-      downSince_ = now;
-    } else if (now - downSince_ >= kDownHoldNs) {
-      tier_ = next;
-      lowering_ = false;
-    }
-    return peak();
-  }
-
-  void reset() { *this = {}; }
-
-  // When a pending drop is due (0: none): the next update may be that late and not later.
-  uint64_t dropAt() const { return lowering_ ? downSince_ + kDownHoldNs : 0; }
-
- private:
-  unsigned tier_ = 0, measured_ = 0;
-  uint64_t downSince_ = 0;
-  bool lowering_ = false, maximum_ = false;
-};
-
 // Linux sm8750.c: chm_apps belongs to SH1, qns_llcc to SH0, and ebi to
 // MC0 + ACV. Node bus widths are 16 and 4 for LLCC and EBI respectively.
-// The bwmon OPPs are peak-only. Linux's SH1 and ACV are BIT(0) enables
+// The clusters vote a peak only. Linux's SH1 and ACV are BIT(0) enables
 // for any nonzero demand. Keepalive comes from the underlying voter.
 struct Resource {
   const char *name;

@@ -112,7 +112,6 @@ struct A830PowerOps {
     void (*irqEnable)(void *context,uint32_t lines,bool enable);
     uint32_t (*lastSubmitted)(void *context);                         /* NativeAdrenoRing: last seqno written */
     uint32_t (*retired)(void *context);                               /* memptrs fence (BR completed seqno) */
-    IOReturn (*releaseLlcc)(void *context)=nullptr;                   /* after RSCC sleep and GBIF quiesce */
     IOReturn (*prepareCxCollapse)(void *context)=nullptr;            /* recovery: hold CM3 reset and ensure GX is off */
     IOReturn (*drainGpuIrq)(void *context)=nullptr;                  /* after masking GPU interrupts, before reset */
     IOReturn (*readIfpcEntries)(void *context,uint64_t *entries)=nullptr;  /* CX counter, no wake */

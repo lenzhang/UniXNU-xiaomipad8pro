@@ -4,7 +4,6 @@
 #include "Adreno830Board.h"
 #include "Adreno830Device.h"
 #include "A830IfpcStats.h"
-#include "platform/sm8750/Sm8750Llcc.h"
 
 #ifdef ADRENO830_MACOS
 extern "C" Sm8750RpmhBandwidth adreno830_board_display_ddr(uint32_t hz);
@@ -64,7 +63,6 @@ enum : uint16_t {
     A830S0StepKnobs=0x49,      /* reg = Adreno830Knob, value = knob value, expect = limit */
     A830S0StepFirmware=0x50,   /* + firmware (0 GMU, 1 SQE, 2 AQE, 3 ZAP): reg = index, value = length, expect = pinned sha256[0..7] */
     A830S0StepOptionalWindow=0x58,   /* + optional window, checked only when set: reg = phys, value = bytes */
-    A830S0StepLlccWindow=0x5C,       /* + LLCC window index: reg = phys, value = bytes */
     A830S0StepMap=0x60,        /* mapping cmd-db (0), SMEM (1), qfprom (2) failed: reg = phys, value = bytes */
     A830S0StepCmdDb=0x61,      /* snapshot or parse: reg = cmd-db phys, value = Sm8750Rpmh status, expect = failed resource */
     A830S0StepSocInfo=0x62,    /* SMEM walk: reg = last offset, value = Sm8750SocInfo status */
@@ -123,7 +121,6 @@ enum : uint16_t {
 /* S6/S7: the module's own step numbers (A830CpStep*, A830ZapStep*: 4.8 and 4.11 steps written so the two hex digits read as
  * the design's step, 9a = 0x9A, SQE start 0x40, ME_INIT wait 0x41), plus the orchestrator's: */
 enum : uint16_t {
-    A830S6StepLlcc=0x20,       /* LLCC slices 9/11, verified together before GBIF routing */
     A830S6StepAttach=0x21,     /* binding the CP to the ring and the SMMU check */
     A830S7StepZapInit=0x00,    /* binding the SCM and the metadata/region memory */
 };
@@ -153,9 +150,6 @@ inline constexpr Adreno830Window Adreno830Board::*Adreno830BoardOptionalWindows[
 enum : unsigned {Adreno830BoardIrqCount=10};
 inline constexpr Adreno830Firmware Adreno830Board::*Adreno830BoardFirmware[]={
     &Adreno830Board::gmu_fw,&Adreno830Board::sqe_fw,&Adreno830Board::aqe_fw,&Adreno830Board::zap_fw};
-
-Sm8750LlccCpuss adreno830_llcc_cpuss_state();
-Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
 /* 0: sampled, 1: sleeping/transitioning (no MMIO), -1: not ready, -2: read failed. Never wakes the GPU. */
 int adreno830_ifpc_counter(A830IfpcCounter *out);
