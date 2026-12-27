@@ -55,6 +55,7 @@ template <class Env, class Link> class DpSoundPort {
     generation_ = generation;
     sink_ = sink;
     usable_ = open_ = usable;
+    returning_ = false;
     env_.unlock();
     changed();
   }
@@ -68,11 +69,12 @@ template <class Env, class Link> class DpSoundPort {
   }
 
   // Before the stream, the link or a clock of either stops: no new claim, then the claim's end and the link's sound off. False: the
-  // graph is not known to be closed yet. Nothing may be stopped then; call again.
-  bool drain(Link &link, unsigned ms)
+  // graph is not known to be closed yet. Nothing may be stopped then; call again. returning: for a mode change.
+  bool drain(Link &link, unsigned ms, bool returning = false)
   {
     env_.lock();
-    const bool told = open_;
+    const bool told = open_ || returning_;
+    returning_ = returning && open_;
     open_ = false;
     env_.unlock();
     if (told) changed();
@@ -91,6 +93,7 @@ template <class Env, class Link> class DpSoundPort {
   {
     env_.lock();
     open_ = generation_ && usable_;
+    returning_ = false;
     env_.unlock();
     changed();
   }
@@ -107,7 +110,8 @@ template <class Env, class Link> class DpSoundPort {
   {
     env_.lock();
     DpSoundOffer o;
-    if (open_) o = {generation_, sink_};
+    if (open_) o = {generation_, false, sink_};
+    else if (returning_) o = {0, true, sink_};
     env_.unlock();
     return o;
   }
@@ -172,7 +176,7 @@ template <class Env, class Link> class DpSoundPort {
   DpSoundClient client_{};
   pianodpd::Sink sink_{};
   uint64_t generation_ = 0, claim_ = 0;
-  bool usable_ = false, open_ = false, want_ = false, on_ = false, failed_ = false;
+  bool usable_ = false, open_ = false, returning_ = false, want_ = false, on_ = false, failed_ = false;
 };
 
 }  // namespace pianodp

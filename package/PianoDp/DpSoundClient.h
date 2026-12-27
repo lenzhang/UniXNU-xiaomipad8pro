@@ -12,6 +12,7 @@ constexpr char kSoundServiceClass[] = "PianoDp";
 
 struct DpSoundOffer {
   uint64_t generation = 0;   // the stream that carries sound now, 0: none
+  bool returning = false;    // with 0: a mode change stopped the same sink's stream, the next one follows
   pianodpd::Sink sink;
 };
 
