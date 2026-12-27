@@ -615,6 +615,12 @@ class CoverMt {
     mode_ = Mode::idle;
     count_ = pendingN_ = 0;
     if (!had || !n) return;
+    end(set, n, o);
+    framesSent_ += o->frameCount;
+  }
+
+  static void end(const pianotouch::MtFinger *set, unsigned n, CoverMtOut *o)
+  {
     unsigned at = 0;
     {
       CoverMtFrame &fr = o->frames[at++];
@@ -637,7 +643,6 @@ class CoverMt {
     }
     o->frames[at++].dtMs = 20;   // empty
     o->frameCount = at;
-    framesSent_ += 3;
   }
 
  private:
@@ -831,6 +836,8 @@ class Pointer {
   void configure(const PointerConfig &c) { cfg_ = c; }
   // The multitouch route (piano-keyboard-mt): the detach/blank end sequence for whatever is still tracked, and its counters.
   void mtRelease(CoverMtOut *o) { mt_.release(o); }
+  // If HID missed a transition the next delivered set needs fresh starts.
+  void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; }
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
@@ -857,7 +864,7 @@ class Pointer {
     unsigned seen = 0;
     uint8_t ids[kFingers] = {};
     int32_t xs[kFingers] = {}, ys[kFingers] = {};
-    bool palmFollowed = false;
+    bool palmFollowed = false, occupied = (tp[1] & 3) != 0;
     unsigned lifted = 0;
     for (unsigned f = 0; f < slots; ++f) {
       const uint8_t *p = tp + 2 + 8 * f;
@@ -868,14 +875,33 @@ class Pointer {
             if (contacts_[i] == p[1]) lifted |= 1u << i;
         continue;
       }
+      occupied = true;
       if ((p[0] & 4) == 0) {   // a palm: if it was a finger, its disappearance cannot finish a tap
         for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i] == p[1];
         continue;
       }
-      ids[seen] = p[1];
-      xs[seen] = cfg_.invertX ? int32_t(kTouchXMax) - int32_t(le16(p + 4)) : int32_t(le16(p + 4));
-      ys[seen] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
-      ++seen;
+      // A repeated slot updates one contact, it cannot claim a second
+      // finger on the native device. Preserve the latest coordinates.
+      unsigned index = 0;
+      while (index < seen && ids[index] != p[1]) ++index;
+      if (index == seen) ids[seen++] = p[1];
+      xs[index] = cfg_.invertX ? int32_t(kTouchXMax) - int32_t(le16(p + 4)) : int32_t(le16(p + 4));
+      ys[index] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
+    }
+    // Native MT owns the whole gesture. Once a followed finger loses
+    // confidence, lift the delivered set without a tap and wait for all
+    // tips and buttons to clear. A resting palm alone never cancels it.
+    if (palmBlocked_) {
+      if (!occupied) palmBlocked_ = false;
+      return 0;
+    }
+    if (cfg_.mt && palmFollowed && !ignored_) {
+      const bool held = buttons_ != 0;
+      if (held) release(out[0]);
+      if (mt) mt_.release(mt);
+      reset();
+      palmBlocked_ = occupied;
+      return held ? 1 : 0;
     }
     // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
     bool above = false;
@@ -1140,6 +1166,7 @@ class Pointer {
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
+  bool palmBlocked_ = false;
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
   uint32_t travel_ = 0, lockX_ = 0, lockY_ = 0;

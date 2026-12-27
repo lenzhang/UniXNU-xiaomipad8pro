@@ -86,3 +86,12 @@ CoverAttach.h takes TouchpadPolicy and the failed-start evidence rule from
 CoverAttach.h. WN8030 0x21 carries enabled, not disabled. Its a2 report supplies
 connection evidence only when the MCU runs. A cold start failure therefore
 waits for the next accepted Hall opening. No UART, DMA or supply data imported.
+TrackpadDelivery.h adapts TrackpadFeatures.h's delivered snapshot and resync.
+Wn8030Piano.h and the service use its resting versus followed palm rule and
+TrackpadMT.h's FrameClock rule on the existing WN8030 and PianoTouch layouts.
+PogoContacts.h's slot identities become the WN8030 contact IDs. No UART heartbeat
+exists here. There is no clean idle release. No MT2 feature tables, finger data
+or USB personality were copied. The donor's format references are VoodooInput
+d897813718c2ef9ad143b6a86240fe52dcb1693e, VoodooInputSimulatorDevice.cpp,
+Copyright 2018 Alexandre Daoud and Kishor Prins, and drivers/hid/hid-magicmouse.c
+in torvalds/linux e5f0a698b34ed76002dc5cff3804a61c80233a7a.
