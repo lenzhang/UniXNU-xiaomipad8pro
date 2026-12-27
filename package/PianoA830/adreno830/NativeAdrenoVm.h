@@ -251,6 +251,7 @@ class NativeAdrenoVm final {
         bool sweep=false;                                  /* every pending slot was taken: the tick sweeps the space */
         uint64_t sweep_cursor=0;
         uint64_t mapped_end=0;                             /* the end of the highest mapping there ever was: no table is past it */
+        uint64_t null_page=0,null_bytes=0;                 /* fillNull: the page's address, the window's size */
         uint64_t retired[NativeAdrenoVmPagedTrimBatch]{};
         NativeAdrenoVmPagedStats stats{};
         size_t short_pages=0;                              /* table pages the last refused map lacked (0: another reason) */
@@ -289,9 +290,12 @@ public:
     /* Frees CPU metadata only, with no BOs remaining. Never releases roots,
      * disables a bank or returns the platform lease; board lifecycle owns it. */
     IOReturn detach();
-    /* A GPU address window no mapping may touch, before any map (the null guard 0..0x100000 and the 12 MiB GMEM window at
+    /* A GPU address window no mapping may touch, before any map (null 0..0x100000 and the 12 MiB GMEM window at
      * 0x4000000 of ARCHITECTURE 4.6.2). findAddress skips them. */
     IOReturn reserveWindow(uint64_t iova,uint64_t bytes);
+    /* One page all over the reserved window at 0, read-only, for the VM's life (paged tables only): a shader that reads a buffer nobody
+     * bound has address 0 and gets the page's zeros, as on Apple's GPUs. A write there still faults. */
+    IOReturn fillNull(const NativeAdrenoMemory &page);
     IOReturn findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *iova) const;
     /* A mapping with exactly these attributes (kernel buffers: privileged ring/memptrs, firmware, GMU memory). */
     IOReturn map(NativeAdrenoMemory *,unsigned upper,uint64_t iova,

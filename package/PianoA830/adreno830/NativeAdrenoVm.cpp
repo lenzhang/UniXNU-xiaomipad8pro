@@ -1409,6 +1409,9 @@ int pagedRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
     *physical=c->spans[c->at].physical+into;*bytes=c->spans[c->at].bytes-into;
     return 0;
 }
+/* One page, for every address of the range. */
+int samePage(void *page,uint64_t,uint64_t *physical,uint64_t *bytes) {*physical=*static_cast<const uint64_t *>(page);*bytes=4096;return 0;}
+constexpr ArmSmmu4KPagedAttrs NullAttrs={ArmSmmu4KRead,0,2};
 uint64_t pagedNow() {return native_adreno_vm_now_us?native_adreno_vm_now_us():0;}
 }
 int NativeAdrenoVm::chunkAt(uint64_t physical) const
@@ -1742,6 +1745,28 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     publish(*record,needsSubmitMaintenance(memory,permissions,writeback));*handle=record->handle;
     result_.complete=true;return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoVm::fillNull(const NativeAdrenoMemory &page)
+{
+    if(!paged_ || !attached_)return kIOReturnUnsupported;
+    if(!page.backed() || page.bytes()!=4096 || page.spanCount()!=1)return kIOReturnBadArgument;
+    uint64_t bytes=0;
+    for(size_t i=0;i<window_count_;++i)if(!windows_[i].iova)bytes=windows_[i].bytes;
+    if(!bytes || pg_->null_page)return kIOReturnBadArgument;
+    if(const IOReturn status=growTables(ArmSmmu4KPagedWorstCase(&pg_->space,0,bytes)))return status;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    size_t need=0;
+    ArmSmmu4KPagedReservation tables{};
+    if(ArmSmmu4KPagedNeed(&pg_->space,0,bytes,&need) || ArmSmmu4KPagedReserve(&pg_->space,need,&tables))return kIOReturnNoResources;
+    uint64_t physical=page.spans()[0].physical;
+    const ArmSmmu4KPagedRuns runs={&physical,samePage};
+    ArmSmmu4KPagedPlan plan;
+    const ArmSmmu4KStatus status=ArmSmmu4KPagedMap(&pg_->space,&tables,0,bytes,&runs,&NullAttrs,&plan);
+    ArmSmmu4KPagedCancel(&pg_->space,&tables);
+    if(status)return fail(status);
+    pg_->null_page=physical;pg_->null_bytes=bytes;
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,
     uint64_t *handle,NativeAdrenoVmRefusal *refusal)
 {
@@ -1903,15 +1928,20 @@ IOReturn NativeAdrenoVm::auditTables(ArmSmmu4KPagedAuditResult *out)
     else {
         VM_LOCKED;
         if(poisoned_)result=kIOReturnNotReady;
-        else if(spanCount()>room)result=kIOReturnBusy;
+        else if(spanCount()+1>room)result=kIOReturnBusy;
         else {
             const uint64_t began=pagedNow();
-            const size_t count=spanCount();
-            for(size_t i=0;i<count;++i) {
+            size_t count=0;
+            if(pg_->null_page) {   /* below every mapping, and no mapping's */
+                runs[0]={&pg_->null_page,samePage};
+                records[count++]={0,pg_->null_bytes,NullAttrs,&runs[0]};
+            }
+            for(size_t i=0;i<spanCount();++i,++count) {
                 const Mapping &m=mappings_[ranges_[i].physical];
-                cursors[i]={m.memory->spans(),m.memory->spanCount(),0};
-                runs[i]={&cursors[i],pagedRun};
-                records[i]={ranges_[i].iova,ranges_[i].bytes,{ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability},&runs[i]};
+                cursors[count]={m.memory->spans(),m.memory->spanCount(),0};
+                runs[count]={&cursors[count],pagedRun};
+                records[count]={ranges_[i].iova,ranges_[i].bytes,{ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability},
+                    &runs[count]};
             }
             ArmSmmu4KPagedAuditResult r;
             const ArmSmmu4KStatus status=ArmSmmu4KPagedAudit(&pg_->space,records,count,&r);

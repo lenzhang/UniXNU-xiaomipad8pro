@@ -136,8 +136,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
 #else
         status=paged_?vm_.attachPaged(smmu_.binding(),262144):vm_.attach(smmu_.binding(),&lower,nullptr,262144,262144);
 #endif
-        /* The null guard and the GMEM window are never mapped (ARCHITECTURE 4.6.2). */
-        if(!status)status=vm_.reserveWindow(0,GpuNullGuardBytes);
+        /* No client maps anything over null or the GMEM window (ARCHITECTURE 4.6.2). */
+        if(!status)status=vm_.reserveWindow(0,GpuNullBytes);
+        if(!status && paged_)status=vm_.fillNull(guard_);
         if(!status)status=vm_.reserveWindow(GpuGmemIova,GpuGmemBytes);
     }
     if(!status) {

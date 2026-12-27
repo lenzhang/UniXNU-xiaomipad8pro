@@ -981,6 +981,11 @@ static void wideFallbackCases()
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==tcrOfInput(c.bits) && model.aborts==0 && model.violations==0);
         NativeAdrenoVm *vm=gpu.vm();
         CHECK(vm && vm->paged());
+        /* null reads one page of zeros everywhere, read-only and unprivileged, and stays closed to clients */
+        const uint64_t zeros=vm->pagedLeaf(0);
+        for(uint64_t at=0;at<GpuNullBytes;at+=0x1000)CHECK(vm->pagedLeaf(at)==zeros);
+        CHECK((zeros&0xc0)==0xc0 && (zeros&0x0000fffffffff000ull)==gpu.guardTable());
+        CHECK(vm->pagedLeaf(GpuNullBytes)!=zeros);
         NativeAdrenoMemory low,high,past;
         CHECK(!low.allocate(0x4000,36,false,0x4000) && !low.makeWriteCombined());
         CHECK(!high.allocate(0x4000,36,false,0x4000) && !high.makeWriteCombined() && !past.allocate(0x1000,36,false,0x1000));
@@ -993,6 +998,8 @@ static void wideFallbackCases()
         CHECK((vm->pagedLeaf(top+0x3000)&0x0000fffffffff000ull)==high.spans()[0].physical+0x3000);
         CHECK(!vm->pagedLeaf(below+0x4000) && !vm->pagedLeaf(end-0x2000));
         CHECK(vm->map(&past,0,end,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the aperture */
+        CHECK(vm->map(&past,0,0,1,0,2,&refused)==kIOReturnBadArgument && !refused);
+        CHECK(vm->auditTables()==kIOReturnSuccess);
         CHECK(vm->unmap(h1)==kIOReturnSuccess && vm->unmap(h2)==kIOReturnSuccess && !vm->pagedLeaf(below) && !vm->pagedLeaf(top));
         CHECK(smmu.releaseAll()==kIOReturnSuccess);
     }

@@ -9,7 +9,9 @@
  * TCR.EPD1 then walks nothing), one context bank programmed and routed through the board's programmer (CB0, ASID 1, SID 0 on slot 0),
  * the LPAC stream (SID 1 on slot 3) added once the bank is enabled, then the kernel buffers the command processor needs at fixed GPU
  * addresses below the 12 MiB GMEM window (UCHE_CCHE_GC_GMEM_RANGE_MIN 0x4000000), which the VM refuses to map, as it refuses
- * the null guard below 0x100000 (ARCHITECTURE 4.6.2):
+ * null (ARCHITECTURE 4.6.2):
+ *   null     0x0       0x100000 paged tables only: one page of zeros all over, read-only (guard_, TTBR1's table). A shader that reads
+ *                               a buffer nobody bound has address 0 and gets zeros, as on Apple's GPUs; its writes there still fault
  *   sqe      0x100000  0x1C000  the SQE microcode (gen80000_sqe.fw without its first dword), read + execute, unprivileged readable
  *   aqe      0x180000  0x7000   the AQE microcode, the same attributes
  *   ring     0x200000  0x8000   a ring buffer, aligned to its size, privileged read-only; the other rings' follow it
@@ -18,6 +20,7 @@
  *   smmuinfo 0x304000  0x1000   the tables the CP turns to with a ring: always these; privileged read-only
  *   amble    0x305000  0x1000   what the CP runs when it leaves a ring; privileged read-only
  *   memptrs  0x310000  0x1000   msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence; privileged read/write; one per ring
+ *   probe    0x314000  0x3000   the S8 self-test's V4/V9a/V9b/V9c pages (Adreno830Start.cpp probeMap); never a context buffer
  *   record   0x400000  0xD38000 where the CP keeps a ring while it runs another; privileged read/write; one per ring, every 0xE00000.
  *                               The CP reaches it through the tables, so its pages need not be next to each other
  * Every buffer is GPU non-cacheable outer shareable and CPU write-combined (ARCHITECTURE 4.14.1: barriers only, no cache
@@ -25,11 +28,18 @@
 enum : uint64_t {
     GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuPwrupIova=0x301000, GpuScratchIova=0x302000,
     GpuSmmuInfoIova=0x304000, GpuPostambleIova=0x305000, GpuMemptrsIova=0x310000, GpuRecordIova=0x400000, GpuRecordStride=0xE00000,
-    GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
+    GpuNullBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
     GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000
 };
 enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000};
 enum : unsigned {GpuRings=4};
+/* The S8 self-test's three probe pages, right after the four memptrs pages: no context buffer may cover them. */
+enum : uint64_t {GpuProbeIova=GpuMemptrsIova+uint64_t(GpuRings)*GpuPageBytes};
+enum : size_t {GpuProbeBytes=3*GpuPageBytes};
+static_assert(uint64_t(GpuProbeIova)%uint64_t(GpuPageBytes)==0 &&
+              uint64_t(GpuProbeIova)>=uint64_t(GpuPostambleIova)+uint64_t(GpuPageBytes) &&
+              uint64_t(GpuProbeIova)+uint64_t(GpuProbeBytes)<=uint64_t(GpuRecordIova),
+              "the self-test probe pages lie outside the context's buffers");
 enum NativeAdrenoGpuBufferIndex : unsigned {
     GpuBufferSqe,GpuBufferAqe,GpuBufferPwrup,GpuBufferScratch,GpuBufferSmmuInfo,GpuBufferPostamble,
     GpuBufferRing,GpuBufferMemptrs=GpuBufferRing+GpuRings,GpuBufferRecord=GpuBufferMemptrs+GpuRings,   /* one per ring each */
