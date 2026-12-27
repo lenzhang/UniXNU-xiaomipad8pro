@@ -45,7 +45,7 @@ M=$K27_DIR; X=$M/out/x12377; TOP=${K27_TREE_TOP:-0066}
 OPTIONS_STATE=$X/un/build/platform-12377-arm64e/ArmDTPlatform/.piano-armdt-options
 mkdir -p "$WORK" "$OUT"
 # The tree's iokit/DriverKit Makefile runs GNU sed -i (as build-k27-piano.sh, which puts the same first on PATH)
-GSED=$( (brew --prefix gnu-sed 2>/dev/null || echo /opt/homebrew/opt/gnu-sed) )/libexec/gnubin
+GSED=${K27_GNU_SED_BIN:-$(brew --prefix gnu-sed)/libexec/gnubin}
 [ -x "$GSED/sed" ] || { echo "GNU sed is needed (brew install gnu-sed)" >&2; exit 1; }
 export PATH=$GSED:$PATH
 pin() { python3 -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb"))["pin"][sys.argv[2]][sys.argv[3]])' "$D/unixnu.lock" "$1" "$2"; }
