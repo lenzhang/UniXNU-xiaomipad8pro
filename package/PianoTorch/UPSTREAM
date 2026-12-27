@@ -1,6 +1,17 @@
 PianoTorch is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): piano's rear torch (backlog B12). What it takes from other
 work, and from where:
 
+Foreground host tests (GPL-2.0-or-later):
+  The two PianoTorch test files from UniXNU-piano bb0e22926e73d90f13191c2619c953271e6bbd57
+  supply the original console race and unconfirmed OFF fixtures. The foreground, qualification and
+  bus-loss cases extend those local tests. All levels in the event fixture are synthetic.
+  Behaviour comparison only with yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+  drivers/soc/torch/{Sm8750Torch.cpp,TorchCore.h} and drivers/common/privilege/CallerPrivilege.h
+  (BSD-2-Clause-Patent). Reference drivers/soc/torch/LICENSE:
+  Copyright (c) 2026, Leo Zhang. All rights reserved.
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+  No donor code, tests or electrical settings imported.
+
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoUsbHost/PianoUsbHost.cpp (sha256 344da37e70682f579b6c0915ab5ac2e38183b17334b1ed0d883c7d5d6c453415): the kext's shape
     (probe gate on the boot argument, a survey thread, the post-mortem stage word, the SPMI windows mapped uncached and loaded with an
