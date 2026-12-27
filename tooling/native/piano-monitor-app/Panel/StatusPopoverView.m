@@ -7,28 +7,7 @@
 
 #pragma mark - Style
 
-// Sizes, from the popover's width down.
-enum {
-    kPopoverWidth = 360,
-    kPadX = 12,
-    kGap = 8,
-    kInnerWidth = kPopoverWidth - 2 * kPadX,
-    kTileWidth = (kInnerWidth - kGap) / 2,
-    kInset = 12,
-    kTitleX = 30,
-    kHeaderTop = 12,
-    kContentTop = 60,
-    kRowPitch = 17,
-    kListBottom = 4,
-    kTileHeight = 88,
-    kNetHeight = 78,
-    kHardwareHeader = 33,
-    kToggleHeight = 28,
-    kControlDiameter = 38,
-    kControlHeight = 56,
-    kControlsPerRow = 4,
-    kBootButtonHeight = 30,
-};
+#import "PanelLayout.h"
 static const CGFloat kCardRadius = 12.0;
 static const CGFloat kButtonRadius = 8.0;
 static const CGFloat kPillRadius = 6.0;
@@ -937,6 +916,9 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     NSVisualEffectView *_effectView;
     ErhaiFlippedView *_container;
+    NSScrollView *_scroll;
+    ErhaiFlippedView *_document;
+    CGFloat _availableHeight;
 
     ErhaiFlippedView *_headerRow;
     NSTextField *_titleLabel;
@@ -1054,6 +1036,16 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [_effectView addSubview:_container];
 
+    _document = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
+    _scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    _scroll.drawsBackground = NO;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.scrollerStyle = NSScrollerStyleOverlay;
+    _scroll.autohidesScrollers = YES;
+    _scroll.automaticallyAdjustsContentInsets = NO;
+    _scroll.documentView = _document;
+    [_container addSubview:_scroll];
+
     [self buildHeader];
     [self buildDashboard];
     [self buildCustomize];
@@ -1133,7 +1125,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
 - (void)buildDashboard {
     _dashboardGroup = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
-    [_container addSubview:_dashboardGroup];
+    [_document addSubview:_dashboardGroup];
     __weak typeof(self) weakSelf = self;
 
     _emptyHintCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
@@ -1329,7 +1321,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
 - (void)buildCustomize {
     _customizeGroup = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
-    [_container addSubview:_customizeGroup];
+    [_document addSubview:_customizeGroup];
     _flagBoxes = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
 
@@ -1467,6 +1459,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 - (void)setCustomizeMode:(BOOL)customizeMode {
     if (_customizeMode == customizeMode) return;
     _customizeMode = customizeMode;
+    [_document scrollPoint:NSZeroPoint];
     if (!self.isViewLoaded) return;
     [self syncCustomize];
     [self relayout];
@@ -1478,14 +1471,37 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     if (self.isViewLoaded) [self relayout];
 }
 
+- (void)fitBelowButton:(NSStatusBarButton *)button {
+    NSWindow *window = button.window;
+    NSScreen *screen = window.screen;
+    if (!screen) return;
+    NSRect anchor = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+    NSRect visible = screen.visibleFrame;
+    // Stay below the anchor even with a hidden menu bar. Reserve the menu bar's
+    // own thickness for the popover arrow and window edge outside the view.
+    _availableHeight = floor(MIN(NSMinY(anchor), NSMaxY(visible)) - NSMinY(visible)
+                             - NSStatusBar.systemStatusBar.thickness);
+    if (self.isViewLoaded) [self relayout];
+}
+
+- (void)viewDidLayout {
+    [super viewDidLayout];
+    // AppKit may allocate less than requested, e.g. during a display change.
+    _scroll.frame = NSMakeRect(0, kContentTop, kPopoverWidth, MAX(0, NSHeight(_container.bounds) - kContentTop));
+}
+
 // Stacks the visible cards, each laid out by its own method, and sizes the popover to them.
 - (void)relayout {
     [self layoutHeader];
     CGFloat bodyH = _customizeMode ? [self layoutCustomize] : [self layoutDashboard];
     _dashboardGroup.hidden = _customizeMode;
     _customizeGroup.hidden = !_customizeMode;
-    (_customizeMode ? _customizeGroup : _dashboardGroup).frame = NSMakeRect(kPadX, kContentTop, kInnerWidth, bodyH);
-    NSSize size = NSMakeSize(kPopoverWidth, kContentTop + bodyH + kPadX);
+    (_customizeMode ? _customizeGroup : _dashboardGroup).frame = NSMakeRect(kPadX, 0, kInnerWidth, bodyH);
+    PanelViewport v = panelViewport(bodyH, _availableHeight ?: CGFLOAT_MAX, NSMinY(_scroll.contentView.bounds));
+    [_document setFrameSize:NSMakeSize(kPopoverWidth, v.document)];
+    _scroll.frame = NSMakeRect(0, kContentTop, kPopoverWidth, v.clip);
+    [_document scrollPoint:NSMakePoint(0, v.offset)];
+    NSSize size = NSMakeSize(kPopoverWidth, v.height);
     // NSPopover resizes its window and content view itself; resizing the content view first leaves it believing the
     // size already matches, so expanding would clip the top.
     self.preferredContentSize = size;
@@ -1531,9 +1547,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     for (unsigned i = 0; i < 8; ++i) {
         cards[i].hidden = heights[i] <= 0.0;
         if (cards[i].hidden) continue;
-        if (y > 0.0) y += kGap;
-        cards[i].frame = NSMakeRect(0, y, kInnerWidth, heights[i]);
-        y += heights[i];
+        cards[i].frame = NSMakeRect(0, panelStack(&y, heights[i]), kInnerWidth, heights[i]);
     }
     return y;
 }
@@ -1633,15 +1647,11 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     CGFloat cancelW = MAX(52.0, _pendingCancelPill.fittedWidth);
     _pendingCancelPill.frame = NSMakeRect(width - cancelW, 2.0, cancelW, 20.0);
     _pendingLabel.frame = NSMakeRect(2.0, 4.0, width - cancelW - 8.0, 16.0);
-    CGFloat top = pending ? 41.0 : 9.0;
-    CGFloat half = floor((width - kGap) / 2.0);
     for (NSUInteger i = 0; i < buttons.count; ++i) {
-        BOOL alone = i % 2 == 0 && i + 1 == buttons.count;
-        buttons[i].frame = NSMakeRect(kInset + (i % 2) * (width - half), top + (i / 2) * (kBootButtonHeight + kGap),
-                                      alone ? width : half, kBootButtonHeight);
+        PanelBox box = panelSwitchButton(i, buttons.count, pending);
+        buttons[i].frame = NSMakeRect(box.x, box.y, box.w, box.h);
     }
-    NSUInteger rows = (buttons.count + 1) / 2;
-    return top + rows * (kBootButtonHeight + kGap) - kGap + 9.0;
+    return panelSwitchHeight(buttons.count, pending);
 }
 
 - (CGFloat)layoutEmptyHint {

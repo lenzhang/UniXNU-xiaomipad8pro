@@ -54,6 +54,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithModel:(ErhaiPanelModel *)model store:(ErhaiPrefStore *)store;
 
+- (void)fitBelowButton:(NSStatusBarButton *)button;
+
 // After the store changed.
 - (void)prefsChanged;
 

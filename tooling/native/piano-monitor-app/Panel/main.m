@@ -385,6 +385,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)onScreenParametersChange:(NSNotification *)notification {
     (void)notification;
     [_metrics displayChanged];
+    [_popoverController fitBelowButton:self.statusItem.button];
     if ([self isSuspended]) return;
     [self updateStatusBarImage];
 }
@@ -693,6 +694,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
             return;
         }
         [NSApp activateIgnoringOtherApps:YES];
+        [_popoverController fitBelowButton:btn];
         [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
 }
@@ -814,6 +816,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _popoverController.customizeMode = YES;
     if (!self.popover.shown) {
         [NSApp activateIgnoringOtherApps:YES];
+        [_popoverController fitBelowButton:btn];
         [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
 }
