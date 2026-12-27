@@ -382,7 +382,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
 #endif
     vm_=vm;submit_=submit;input_bits_=input_bits;output_bits_=output_bits;
     next_handle_=1;open_=true;retry_fence_=0;scanout_={};setSource(NativeAdrenoRingSourceExternal);
-    queues_[0]={0,true};
+    queues_[0]=1;
     /* Each client is a new GPU context for the CP (the ring's context entry when the submitting client changes). */
     static uint32_t contexts;
     do context_=__atomic_add_fetch(&contexts,1,__ATOMIC_RELAXED); while(!context_);
@@ -419,14 +419,15 @@ IOReturn NativeAdrenoUserClient::close()
 {
     if(!open_)return kIOReturnNotReady;
     if(liveObjects() || ownRangeOutstanding())return kIOReturnBusy;
-    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
+    if(queues_[0]>>1)return kIOReturnBusy;
+    for(size_t i=1;i<sizeof(queues_)/sizeof(*queues_);++i)if(queues_[i])return kIOReturnBusy;
     entries_.release();entry_count_=0;index_.release();
     free_oldest_=free_newest_=0;fresh_=0;
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     setSource(NativeAdrenoRingSourceExternal);
     priority_={1,3};
-    open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
+    open_=false;queues_[0]=0;vm_=nullptr;submit_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     surface_ops_=nullptr;
     return kIOReturnSuccess;
 }
@@ -449,7 +450,8 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
         if(status && !first)first=status;
     }
     if(first)return first;
-    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)queues_[i]=Queue{};
+    for(uint64_t &queues:queues_)queues=0;
+    queues_[0]=1;
     return close();
 }
 NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
@@ -1017,7 +1019,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoSubmitCommands *reques
     if(!open_)return SUBMIT_REFUSE(NotOpen,kIOReturnNotReady,0);
     if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers)
         return SUBMIT_REFUSE(Count,kIOReturnBadArgument,request->buffer_count);
-    if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
+    if(!queueOpen(request->queue))
         return SUBMIT_REFUSE(Queue,kIOReturnBadArgument,request->queue);
     /* No CPU wait for an earlier fence: the job waits in line for it (after_), as it does for the newest writer of each surface it uses.
      * WaitFence on the CPU separately checks exact recovery outcomes. */
@@ -1426,9 +1428,11 @@ IOReturn NativeAdrenoUserClient::createQueue(NativeAdrenoAbiQueueReply *reply)
 {
     if(!reply)return kIOReturnBadArgument;
     if(!open_)return kIOReturnNotReady;
-    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(!queues_[i].active) {
-        queues_[i]={static_cast<uint32_t>(i),true};
-        reply->queue=i;
+    for(uint32_t id=1;id<NativeAdrenoAbiMaxQueues;++id) {
+        /* A closed queue's jobs run on: its id is no other queue's until they are over. */
+        if(queueOpen(id) || submit_->queueOutstanding(queue_base_+id))continue;
+        queues_[id/64]|=UINT64_C(1)<<id%64;
+        reply->queue=id;
         return kIOReturnSuccess;
     }
     return kIOReturnNoResources;
@@ -1437,13 +1441,8 @@ IOReturn NativeAdrenoUserClient::closeQueue(const NativeAdrenoAbiQueue *request)
 {
     if(!request)return kIOReturnBadArgument;
     if(!open_)return kIOReturnNotReady;
-    if(!request->queue || request->queue>=NativeAdrenoAbiMaxQueues)return kIOReturnBadArgument;
-    Queue &queue=queues_[request->queue];
-    if(!queue.active)return kIOReturnBadArgument;
-    /* A queue must be drained by the caller before it disappears. */
-    if(submit_->queueOutstanding(queue_base_+static_cast<uint32_t>(request->queue)))
-        return kIOReturnBusy;
-    queue={};
+    if(!request->queue || !queueOpen(request->queue))return kIOReturnBadArgument;
+    queues_[request->queue/64]&=~(UINT64_C(1)<<request->queue%64);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *request)

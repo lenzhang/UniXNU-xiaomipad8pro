@@ -72,6 +72,7 @@ struct SubmitRig {
     std::unique_ptr<NativeAdrenoSubmit> submit=std::make_unique<NativeAdrenoSubmit>();
     uint64_t handle=0;
     std::recursive_mutex locks[3];
+    unsigned placed=0;                                 /* times the governor heard of work */
     size_t idle=0;                                     /* the object's device references without a job */
 
     SubmitRig()
@@ -85,7 +86,8 @@ struct SubmitRig {
         CHECK(!object.allocate(Bytes,40,false,Bytes) && !object.makeWriteCombined() && !vm.map(&object,0,Va,3,0,2,&handle));
         const NativeAdrenoSubmitLocks hooks={this,
             [](void *c,NativeAdrenoSubmitLock which) {static_cast<SubmitRig *>(c)->locks[which].lock();},
-            [](void *c,NativeAdrenoSubmitLock which) {static_cast<SubmitRig *>(c)->locks[which].unlock();}};
+            [](void *c,NativeAdrenoSubmitLock which) {static_cast<SubmitRig *>(c)->locks[which].unlock();},
+            [](void *c) {++static_cast<SubmitRig *>(c)->placed;}};
         CHECK(!submit->attachLocks(&hooks) && !submit->attachReplayStore(store.get(),NativeAdrenoSubmitReplayStoreWords));
         CHECK(!submit->attach(&vm,&cp.rings));
         submit->attachTiming(cp.timing());

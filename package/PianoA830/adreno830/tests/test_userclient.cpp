@@ -2147,7 +2147,8 @@ int main(int argc,char **argv)
         CHECK(p.client.close()==kIOReturnSuccess);
         ++blocks;
     }
-    /* Queue objects bind submissions and must be drained before close. */
+    /* A connection has as many queues as the donor's. One closes with its jobs in flight, as the donor's; its id is no other queue's
+     * until they are over. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         for(unsigned i=1;i<NativeAdrenoAbiMaxQueues;++i) {
@@ -2162,7 +2163,9 @@ int main(int argc,char **argv)
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
         NativeAdrenoAbiQueue close{1};
-        CHECK(p.client.closeQueue(&close)==kIOReturnBusy);
+        CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);
+        CHECK(p.client.createQueue(&extra)==kIOReturnNoResources);   /* its job still runs */
+        CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnBadArgument);
         /* An unscoped client owns range 0, which may have several jobs in flight (the shared slots). */
         NativeAdrenoSubmitCommands second{};
         second.buffer_count=1;second.queue=2;second.buffers[0]={handle,Base,512};
@@ -2170,7 +2173,8 @@ int main(int argc,char **argv)
         complete(1);
         NativeAdrenoAbiWaitFence wait{1,0};
         CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
-        CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);   /* queue 2's job does not hold queue 1 */
+        CHECK(p.client.createQueue(&extra)==kIOReturnSuccess && extra.queue==1);   /* queue 2's job does not hold queue 1 */
+        CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);
         complete(2);wait.fence=2;
         CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
         CHECK(p.client.closeQueue(&close)==kIOReturnBadArgument);
