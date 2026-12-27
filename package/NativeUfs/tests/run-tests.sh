@@ -12,7 +12,7 @@ FLAGS=(-std=c++17 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unus
 fail=0
 R="$T/../../NativeRamBlock/tests"
 FAT="$T/../../PianoPower"
-for t in NvramController RootCommands CommandVotes RootPower RootShutdown RootRecover RootWindowRead RootDirect RootDirectRead RootDevice RuntimeQuery StartupDiskEsp StoreDerived LargeStore WideTransfer CompletionIrq CompletionIrqRace SlotPool \
+for t in SmmuTakeover NvramController RootCommands CommandVotes RootPower RootShutdown RootRecover RootWindowRead RootDirect RootDirectRead RootDevice RuntimeQuery StartupDiskEsp StoreDerived LargeStore WideTransfer CompletionIrq CompletionIrqRace SlotPool \
          writeback_barrier_model_host ramblock_concurrent_quarantine_host; do
   modes="plain san"; [ $t = CompletionIrqRace ] && modes="plain san tsan"   # native-ufs-irq: the handler and the waiters as threads
   [ $t = SlotPool ] && modes="plain san tsan"                                # ufs-slots: the pool with 31 data slots and threads

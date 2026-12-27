@@ -65,8 +65,10 @@ outstanding commands and a 512 KiB zero-copy read.
 ## UniXNU-piano copy
 
 ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 native kext by `tooling/k27/build-native-ufs.sh`:
-- SM8750 register facts from the SoC layer: `GccUfs.h` and `SmmuTakeover.h` include `UniXNU-sm8750-common/kits/Sm8750Platform`
-  (`NATIVE_UFS_SM8750=1`), the 1 MiB apps-SMMU window and the TLB sync after the stream bypass (as the SM8750 UniXNU ports).
+- SM8750 GCC register facts from the SoC layer: `GccUfs.h` includes `UniXNU-sm8750-common/kits/Sm8750Platform`
+  (`NATIVE_UFS_SM8750=1`).
+- `SmmuTakeover.h`: the storage stream's own apps-SMMU bank, an identity map in Normal write-back inner shareable memory, its
+  number as ASID (`UPSTREAM.n37-coherent-dma`). `tests/SmmuTakeover.cpp` runs it on an emulated SMMU (`tests/SmmuModel.h`).
 - Root partition `UFS_ROOT_PARTITION` = `linux_rootfs` (SHNGROOT manifest, `tooling/native/make-root-manifest.py`).
 - Phase A uses `native-ufs-root-part=macos_root data-store-part=macos_data` for persistent XNU boots.
   The root and Data labels must identify unique non-ESP GPT entries on LUN 0.

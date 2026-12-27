@@ -1,0 +1,19 @@
+N37, coherent UFS transfer and one ASID per SMMU bank (2026-12-27).
+
+Reference: https://github.com/yzddmr6/onepluspad-2pro-macos, read at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+Licence BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors (text: LICENSES/BSD-2-Clause-Patent.txt; upstream LICENSE).
+
+Imported revisions, upstream path, file here, adaptation:
+- a1ee0762eba612e5efb32af146b3ac67b8b68ba9 (snwct)
+  drivers/common/smmu/SmmuAsid.h -> SmmuAsid.h: the scan of active stage-1 banks; without the ownership fingerprint and the EDK2 form.
+  drivers/soc/ufs/SmmuTakeover.h -> SmmuTakeover.h: the planner, which moves the firmware's exact route to an exclusive bank.
+  drivers/soc/ufs/tests/smmu_takeover.cpp -> tests/SmmuTakeover.cpp: the planner's cases.
+- 21140f70a4fe0f8a0c559c88b2d87a7b43c229b1 (snwct)
+  drivers/soc/ufs/SmmuTakeover.h -> SmmuTakeover.h: kSmmuCbarS1Coherent.
+  drivers/soc/ufs/NativeUfs.cpp configureStorageStream -> SmmuTakeover.h attachUfsIdentity (a template, so the host tests run it) and
+  NativeUfs.cpp configureStorageStream (table, diagnostics, panic).
+Transitive origin of SmmuTakeover.h and configureStorageStream: https://github.com/xuqian-git/UniXNU-erhai @
+c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1, drivers/NativeUfs/{SmmuTakeover.h,NativeUfs.cpp} (qian), BSD-2-Clause-Patent.
+
+Piano's own part: leaves and TTBR words from package/include/PianoSmmuLeaf.h (not global, the bank's number as ASID); tests/SmmuModel.h.
+Not taken: Sm8750AppsSmmuGuard (a lock of all their SMMU drivers; no other driver here takes one).
