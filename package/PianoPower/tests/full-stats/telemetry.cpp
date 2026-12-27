@@ -83,6 +83,10 @@ int main() {
     CHECK(gBattery && gBattery->registered_ && !gBattery->child);
     CHECK(value(dict("BatteryData"), "FullChargeCapacity", 9000) && !number(dict("BatteryData"), "CycleCount"));
     CHECK(flag("TelemetryValid", true) && flag("AdapterContractKnown", true));
+    auto *refresh = dynamic_cast<OSNumber *>(owner.getProperty("LastRefreshUptimeMS"));
+    auto *last = dynamic_cast<OSNumber *>(owner.getProperty("LastValidSampleUptimeMS"));
+    CHECK(refresh && last && refresh->value() == 10000 && last->value() == 10000);
+    CHECK(owner.getProperty("AdapterContractKnown") == kOSBooleanTrue);
     CHECK(gBattery->isCharging() && gBattery->remaining == 61);
     checkAdapter("PD", kIOPSFamilyCodeUSBCPD);
     checkPower(8950, 2400, 21480, 6000, 15480);
@@ -174,6 +178,7 @@ int main() {
     for (auto &p : packs) p.ok = false;
     publish(16204);
     CHECK(flag("TelemetryValid", false) && gBattery->capacity == 81);
+    CHECK(owner.getProperty("TelemetryValid") == kOSBooleanFalse && !owner.getProperty("LastValidSampleUptimeMS"));
     CHECK(dict("PowerTelemetryData") && dict("PowerTelemetryData")->getCount() == 0);
     CHECK(gBattery->statusUpdates == stale + 1);
     publish(16205); CHECK(gBattery->statusUpdates == stale + 1);

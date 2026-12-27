@@ -262,6 +262,9 @@ class AppleSmartBattery : public IOPMPowerSource {
   {
     if (!valid) return;
     valid = false;
+    gOwner->setProperty("TelemetryValid", kOSBooleanFalse);
+    gOwner->setProperty("AdapterContractKnown", kOSBooleanFalse);
+    gOwner->removeProperty("LastValidSampleUptimeMS");
     flag("TelemetryValid", false);
     flag("PianoAdapterContractKnown", false);
     clear("PianoNetPowerMW");
@@ -292,6 +295,9 @@ class AppleSmartBattery : public IOPMPowerSource {
     full = v.full;
     held = v.healthHold;
     valid = true;
+    gOwner->setProperty("TelemetryValid", kOSBooleanTrue);
+    gOwner->setProperty("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
+    gOwner->setProperty("LastValidSampleUptimeMS", v.sampleMs, 64);
     flag("TelemetryValid", true);
     health(v);
     flag("PianoChargeLimitEnabled", v.healthEnabled);
