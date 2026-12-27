@@ -123,7 +123,7 @@ static BOOL validDuration(unsigned mode, CMTime time)
   _sensor = sensor;
   _formatCount = _pix ? kPianoPixFormatCount : kPianoOutputFormatCount;
   for (unsigned i = 0; i < _formatCount; ++i) _modes[i] = _pix ? kPianoPixFormats[i] : kPianoStreamFormats[i];
-  _duration = _maxDuration = CMTimeMake(1, kPianoCompatMaxFps);
+  _duration = _maxDuration = CMTimeMake(1, kPianoNativeFps);
   atomic_init(&_running, false);
   atomic_init(&_captureDropped, 0);
   _lifecycleLock = [NSObject new];
@@ -158,7 +158,7 @@ static BOOL validDuration(unsigned mode, CMTime time)
                            maxFrameDuration:CMTimeMake(1, f.minFps) minFrameDuration:CMTimeMake(1, f.maxFps)
                            validFrameDurations:nil]];
       CFRelease(description);
-      if (!_pix) result = makePool(f.width, f.height, kCVPixelFormatType_32BGRA, &_bgraPools[index]);
+      if (!_pix && (planar || !sensor)) result = makePool(f.width, f.height, kCVPixelFormatType_32BGRA, &_bgraPools[index]);
       if (!result && planar) result = makePool(f.width, f.height, subtype, &_videoPools[index]);
     }
     if (result) {
@@ -222,6 +222,11 @@ static BOOL validDuration(unsigned mode, CMTime time)
 - (void)retimeOutput
 {
   if (_timer) {
+    // RAW at native rate has exactly one delivery per completed sensor frame.
+    if (!_pix && [self sourceDriven]) {
+      dispatch_source_set_timer(_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+      return;
+    }
     uint64_t interval = (uint64_t)llround(CMTimeGetSeconds(_duration) * NSEC_PER_SEC);
     dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, interval, NSEC_PER_MSEC);
   }
@@ -298,7 +303,7 @@ static BOOL validDuration(unsigned mode, CMTime time)
                  _sensor, index, requested, requestedMax);
     if (outError) *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL
                      userInfo:@{NSLocalizedDescriptionKey:
-                       @"Expected native BGRA at 15 fps or VGA, 720p, or 1080p 420v at 15–30 fps."}];
+                       @"Expected a published camera format at 15–30 fps."}];
   }
   return accepted;
 }
@@ -435,12 +440,13 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
   return pb;
 }
 
-// At the sensor's own rate the pixel path publishes each frame as it arrives (acceptSource), so the client's cadence is the
-// sensor's and not a free-running timer's beat against it. The timer then only repeats the last frame when the source is late.
-- (BOOL)sourceDriven { return _pix && _sensor && CMTimeCompare(_duration, CMTimeMake(1, kPianoPixFps - 1)) < 0; }
+// At the sensor's own rate either path publishes each frame as it arrives (acceptSource), so the client's cadence is the
+// sensor's and not a free-running timer's beat against it. Keep the pixel path's existing late-frame policy.
+- (BOOL)sourceDriven { return _sensor && CMTimeCompare(_duration, CMTimeMake(1, kPianoNativeFps - 1)) < 0; }
 
 - (void)tick
 {
+  if (!_pix && [self sourceDriven]) return; // A timer event queued before the format transition.
   const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   if ([self sourceDriven] && _lastPresentationNs && _latestSequence == _lastPublishedSequence) {
     const uint64_t interval = (uint64_t)llround(CMTimeGetSeconds(_duration) * NSEC_PER_SEC);
@@ -480,6 +486,7 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
 {
   if (_pix) return [self createPixRenderedPixel];
   const BOOL planar = _videoPools[_activeFormat] != NULL;
+  if (_sensor && !planar) return CVPixelBufferRetain(_latest);
   CVPixelBufferRef bgra = borrowPixel(_bgraPools[_activeFormat], planar ? 1 : kPianoDeliveryBuffers);
   if (!bgra) return NULL;
   BOOL complete = NO;
@@ -528,7 +535,7 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
     }
     return;
   }
-  // A real camera can publish the same immutable image with a fresh sample timestamp.
+  // Slower negotiated rates can publish the same immutable image with a fresh sample timestamp.
   // The moving test pattern renders anew on every tick.
   CVPixelBufferRef pb = _rendered;
   if (!pb) {
@@ -619,6 +626,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb));
   CVPixelBufferUnlockBaseAddress(pb, 0);
   if (!complete) return NO;
+  attachColor(pb);
   const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
   _ispTotal += elapsed;
   _ispMax = MAX(_ispMax, elapsed);
@@ -662,8 +670,8 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
         break;
       }
       deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
-      // A published NV12 source is the delivered buffer itself: the pool then holds what clients hold.
-      CVPixelBufferRef pb = atomic_load(&_running) ? borrowPixel(_sourcePool, _pix ? kPianoDeliveryBuffers : 3) : NULL;
+      // Both native outputs retain their source directly, including buffers still held by an encoder.
+      CVPixelBufferRef pb = atomic_load(&_running) ? borrowPixel(_sourcePool, kPianoDeliveryBuffers) : NULL;
       const BOOL valid = pb && (_pix ? [self copyNv12:&frame pixel:pb] : [self convert:&frame pixel:pb]);
       if (!valid && (frame.bayer == kPianoCameraNV12) != _pix && !_modeLogged) {
         _modeLogged = YES;
@@ -980,7 +988,7 @@ static BOOL publishTestCamera(void)
   _provider = [CMIOExtensionProvider providerWithSource:self clientQueue:queue];
   gPix = kextPixelPath();
   os_log(gLog, "camera source mode pix=%u (%{public}s)", gPix,
-         gPix ? "hardware ISP NV12 1920x1080 at 30 fps, 420f BT.601" : "RAW10 with the CPU ISP, about 15 fps");
+         gPix ? "hardware ISP NV12 1920x1080 at 30 fps, 420f BT.601" : "RAW10 with the CPU ISP, 30 fps");
   PianoDeviceSource *front = [[PianoDeviceSource alloc] initWithName:PIANO_FRONT_NAME identifier:PIANO_FRONT_ID
       sensor:kPianoCameraFront width:kPianoFrontWidth / 2 height:kPianoFrontHeight / 2];
   PianoDeviceSource *rear = [[PianoDeviceSource alloc] initWithName:PIANO_REAR_NAME identifier:PIANO_REAR_ID

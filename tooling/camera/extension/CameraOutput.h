@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
-// Output-only geometry and pacing. ABI 2 paces RAW publication at about 15 fps.
+// Output-only geometry and pacing. Both ABI 2 paths publish at sensor cadence. Retain slower client durations.
 #pragma once
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { kPianoNativeFps = 15, kPianoCompatMaxFps = 30, kPianoCompatWidth = 640, kPianoCompatHeight = 480 };
+enum { kPianoMinFps = 15, kPianoNativeFps = 30, kPianoCompatWidth = 640, kPianoCompatHeight = 480 };
 enum { kPianoOutputNative, kPianoOutputVga, kPianoOutput720p, kPianoOutput1080p, kPianoOutputFormatCount };
 enum { kPiano720pWidth = 1280, kPiano720pHeight = 720 };
 enum { kPiano1080pWidth = 1920, kPiano1080pHeight = 1080 };
@@ -41,19 +41,16 @@ typedef struct {
 
 static inline PianoOutputFormat pianoOutputFormat(uint32_t nativeWidth, uint32_t nativeHeight, unsigned index)
 {
-  PianoOutputFormat f = {nativeWidth, nativeHeight, kPianoNativeFps, kPianoNativeFps};
+  PianoOutputFormat f = {nativeWidth, nativeHeight, kPianoMinFps, kPianoNativeFps};
   if (index == kPianoOutputVga) {
     f.width = kPianoCompatWidth;
     f.height = kPianoCompatHeight;
-    f.maxFps = kPianoCompatMaxFps;
   } else if (index == kPianoOutput720p) {
     f.width = kPiano720pWidth;
     f.height = kPiano720pHeight;
-    f.maxFps = kPianoCompatMaxFps;
   } else if (index == kPianoOutput1080p) {
     f.width = kPiano1080pWidth;
     f.height = kPiano1080pHeight;
-    f.maxFps = kPianoCompatMaxFps;
   }
   return f;
 }
@@ -61,8 +58,7 @@ static inline PianoOutputFormat pianoOutputFormat(uint32_t nativeWidth, uint32_t
 static inline int pianoOutputDurationValid(unsigned index, int64_t value, int32_t timescale)
 {
   if (index >= kPianoOutputFormatCount || value <= 0 || timescale <= 0) return 0;
-  const int maxFps = index ? kPianoCompatMaxFps : kPianoNativeFps;
-  return (__int128)value * maxFps >= timescale && (__int128)value * kPianoNativeFps <= timescale;
+  return (__int128)value * kPianoNativeFps >= timescale && (__int128)value * kPianoMinFps <= timescale;
 }
 
 static inline int pianoOutputSourceFresh(uint64_t now, uint64_t source)
@@ -117,7 +113,7 @@ static inline int pianoOutputScaleBGRA(const uint8_t *src, uint32_t sw, uint32_t
 
 // ---- NV12 from the hardware ISP (the kext's pixel path: PianoCameraABI.h kPianoCameraNV12). The frame is already demosaiced,
 // colour corrected and scaled; the provider only copies it into an IOSurface, or resizes it for the smaller formats.
-enum { kPianoPixWidth = 1920, kPianoPixHeight = 1080, kPianoPixFps = 30 };
+enum { kPianoPixWidth = 1920, kPianoPixHeight = 1080 };
 
 static inline int pianoNv12FrameValid(uint32_t width, uint32_t height, uint32_t stride, uint64_t bytes)
 {
