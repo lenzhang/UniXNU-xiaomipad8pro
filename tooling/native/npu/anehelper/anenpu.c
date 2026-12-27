@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "AEEStdErr.h"
 #include "anegraph_cpu.h"
@@ -37,6 +38,7 @@ struct ANPlan {
     size_t bytes[kBuffers];
     int n_in, n_out, n_ops;
     size_t *in_at, *in_n, *out_at, *out_n;       // byte offsets and element counts per port
+    double seconds;                              // of the last call
 };
 
 typedef struct {
@@ -503,6 +505,7 @@ void np_free(ANPlan *p)
 
 size_t np_bytes(const ANPlan *p) { size_t s = 0; for (int i = 0; p && i < kBuffers; i++) s += p->bytes[i]; return s; }
 int np_operations(const ANPlan *p) { return p->n_ops; }
+double np_seconds(const ANPlan *p) { return p->seconds; }
 
 int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *err, size_t n)
 {
@@ -512,7 +515,9 @@ int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *e
     }
     remote_arg a[kBuffers];
     for (int i = 0; i < kBuffers; i++) a[i].buf = (remote_buf){p->buffer[i], p->bytes[i]};
+    const uint64_t since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);              // the helper's clock for a run (aneworker.c)
     const int rc = remote_handle64_invoke(p->d->handle, X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_EXEC_GRAPH, kOutputs, 1), a);
+    p->seconds = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since) * 1e-9;
     if (rc) {
         // The skeleton's own refusals are small negative numbers; everything else came from the way to it.
         const int refused = rc < 0 && rc > -1000;

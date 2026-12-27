@@ -142,6 +142,11 @@ class Served(unittest.TestCase):
             self.assertRegex(out, r"dsp_bytes=[1-9]\d* dsp_nodes=([1-9]\d*)/\1 ")
             self.assertNotIn("cpu_because", out)
             self.assertEqual(out.count("ran=dsp procedure=0 name=net compute_ms="), 4)          # a line for the first four requests
+        _, out = self.serve(child=self.product, NPU_MODEL="slow")                              # each graph takes 0.2 s
+        times = re.findall(r"ran=dsp procedure=0 name=net compute_ms=(\S+) total_ms=(\S+)", out)
+        self.assertEqual(len(times), 4, out)
+        for compute, total in times:
+            self.assertTrue(200 <= float(compute) <= float(total), out)
         print("round trip with a small graph:", re.search(r"^rounds (.*)$", out, re.M).group(1))
 
     # ---- the session cannot open

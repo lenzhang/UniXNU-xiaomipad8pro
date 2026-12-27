@@ -154,7 +154,7 @@ int main(int argc, char **argv)
 #endif
                 (void)injected("run", NULL);
                 if (injected("run", "error")) snprintf(a.text, sizeof a.text, "injected");
-                else if (!np_run(s->m, s->in, s->out, a.text, sizeof a.text)) a.result = kAWGood;
+                else if (!np_run(s->m, s->in, s->out, a.text, sizeof a.text)) { a.result = kAWGood; a.seconds = np_seconds(s->m); }
             }
         } else if (q.kind == kAWDrop) drop(s);
         else return 1;

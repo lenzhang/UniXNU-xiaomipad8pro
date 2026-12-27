@@ -30,6 +30,7 @@ int np_operations(const ANPlan *p);
 // 0; kNPRefused: the skeleton refused the plan (the session is fine); kNPLost: the session is gone.
 enum { kNPGood, kNPRefused, kNPLost };
 int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *err, size_t errlen);
+double np_seconds(const ANPlan *p);          // how long the last np_run's call to the DSP took: its computing and the way there and back
 
 // Runs the plan and the plain executor (anegraph_cpu.h) on the same made-up inputs and compares every output: its elements must
 // be finite where the reference is, and differ by no more than `tolerance` of the output's root mean square, on the root mean
