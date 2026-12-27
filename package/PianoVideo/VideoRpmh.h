@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // PianoVideo V1: the rails (MXC, MMCX) and the video bus (BCM MM1) by RPMh, from apps DRV-2, under PianoA830's DRV-2 owner word.
 // Portable (host tests in tests/bringup_host.cpp against a cmd-db image and a DRV-2 model).
 //
@@ -398,7 +399,7 @@ int railsUp(O &ops, const Resources &res, Votes &v)
   const uint32_t need[PIANO_MM_RESOURCES] = {kMxcNeed, kMmcxNeed, 0};
   const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
   const PianoMmVotes &m = v.mm;
-  if (m.count)
+  if (m.count && (rc || frameLogging()))
     ops.hw.note("rpmh: rails up: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx %#x): %u "
                 "command(s), TCS %d, %s after %u ms",
                 m.level[PIANO_MM_MXC], m.vote[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], v.floorVlvl,
@@ -416,7 +417,7 @@ int railsOpp(O &ops, const Resources &res, Votes &v, int opp)
   const uint32_t need[PIANO_MM_RESOURCES] = {kOppMxcNeed[opp], kOppMmcxNeed[opp], 0};
   const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
   const PianoMmVotes &m = v.mm;
-  if (m.count)
+  if (m.count && (rc || frameLogging()))
     ops.hw.note("rpmh: rails for OPP %d: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx "
                 "%#x): %u command(s), TCS %d, %s after %u ms",
                 opp, m.level[PIANO_MM_MXC], m.vote[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], v.floorVlvl,
@@ -434,7 +435,7 @@ int railsDown(O &ops, const Resources &res, Votes &v)
   const uint32_t need[PIANO_MM_RESOURCES] = {0, 0, 0};
   const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
   const PianoMmVotes &m = v.mm;
-  if (m.count)
+  if (m.count && (rc || frameLogging()))
     ops.hw.note("rpmh: rails down: mxc.lvl hlvl %u (others %#x), mmcx.lvl hlvl %u (vlvl %#x): %u command(s), TCS %d, %s after %u ms",
                 m.level[PIANO_MM_MXC], m.others[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], m.count,
                 int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
@@ -448,10 +449,10 @@ int bus(O &ops, const Resources &res, Votes &v, bool on)
   const uint32_t need[PIANO_MM_RESOURCES] = {0, 0, on ? kBcmMm1On : 0u};
   const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MM1, need);
   const PianoMmVotes &m = v.mm;
-  if (m.count)
+  if (m.count && (rc || frameLogging()))
     ops.hw.note("rpmh: MM1 %s (%08x): TCS %d, %s after %u ms", on ? "on" : "off", m.level[PIANO_MM_MM1], int(v.last.tcs),
                 rc ? "FAILED" : "completed", v.last.polls);
-  else if (!rc && !on && m.others[PIANO_MM_MM1])
+  else if (frameLogging() && !rc && !on && m.others[PIANO_MM_MM1])
     ops.hw.note("rpmh: MM1 stays on (another client needs it)");
   if (!rc) v.mm1On = on;
   return rc;

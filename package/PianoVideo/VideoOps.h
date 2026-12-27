@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // PianoVideo levels 2-4 (the ladder's V1-V3): the one path every register access of the bring-up takes. Portable (host tests in
 // tests/bringup_host.cpp): the owner's Hw does the access itself; this layer
-//   - logs every register write once: the first time an (address, value) pair is written, one line "write <block>+<offset> = <value>
+//   - in verbose mode logs each distinct register write once: the first time an (address, value) pair is written, one line "write <block>+<offset> = <value>
 //     (<what>)"; later writes of the same pair (the next power cycle, a retry loop) are only counted, so twenty power cycles log the
 //     sequence of the first one and a count;
 //   - does the read-modify-writes the way Linux's regmap_update_bits does (no write when nothing changes);
@@ -12,6 +13,7 @@
 //   uint64_t nowUs(); void note(const char *fmt, ...) (one log line, printf format); void stage(int step, const char *what).
 #pragma once
 #include <stdint.h>
+#include "VideoDecodeControls.h"
 #include "VideoHw.h"
 
 namespace pianovideo {
@@ -64,8 +66,7 @@ class Ops {
   Ops(Hw &hw, WriteLog &log) : hw(hw), log(log) {}
   Hw &hw;
   WriteLog &log;
-  uint32_t reads = 0, polls = 0, timeouts = 0, smmuStores = 0;
-  bool traceSmmu = false;
+  uint32_t reads = 0, polls = 0, timeouts = 0;
 
   uint32_t rd(uint64_t pa)
   {
@@ -77,7 +78,7 @@ class Ops {
     ++log.writes;
     if (log.first(pa, v)) {
       ++log.logged;
-      if (trace) {
+      if (trace && frameLogging()) {
         uint32_t off = 0;
         const char *b = blockOf(pa, &off);
         hw.note("write %s+%#x = %08x (%s)", b, off, v, what);
@@ -86,10 +87,6 @@ class Ops {
       ++log.repeats;
     }
     hw.wr(pa, v);
-    if (traceSmmu && pa >= kSmmu && pa < kSmmu + kSmmuBytes) {
-      ++smmuStores;
-      if (trace) hw.note("smmu: store completed %u off %#x value %08x", smmuStores, uint32_t(pa - kSmmu), v);
-    }
   }
   // regmap_update_bits: (old & ~mask) | value, written only when it changes. Returns the value now there.
   uint32_t update(uint64_t pa, uint32_t mask, uint32_t value, const char *what)

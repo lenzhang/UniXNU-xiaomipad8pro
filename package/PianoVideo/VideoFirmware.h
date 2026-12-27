@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // PianoVideo V2 (piano-video=3): the firmware. Portable (host tests in tests/bringup_host.cpp with a synthetic signed-image layout
 // and a secure-world model; tooling/k27/build-native-piano-video.sh also parses the owner's own file when it is on this Mac).
 //
@@ -179,7 +180,7 @@ class Firmware {
       hw.note("firmware: vpu35_4v.mbn %llu B sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: the %s known set",
               (unsigned long long)size, st.sha[0], st.sha[1], st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
               set->id);
-    else
+    else if (!match || frameLogging())
       hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s%s%s", (unsigned long long)size, st.sha[0],
               st.sha[1], st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
               match ? "the pinned vpu35_4v.mbn (OS3.0.303.0)" : "NOT the pinned file (2409160 bytes, sha256 95c5882f...): refused",
@@ -191,7 +192,7 @@ class Firmware {
     const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
     st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
-    hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
+    if (why || frameLogging()) hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
             st.mdt.elf64 ? 64 : 32, st.mdt.count, st.loadable, st.mdt.hash, st.mdt.relocatable ? "relocatable" : "fixed",
             (unsigned long long)st.span, (unsigned long long)st.mdt.min_address, (unsigned long long)st.metaBytes, why ? ": " : "",
             why ? why : "");
@@ -248,7 +249,7 @@ class Firmware {
     (void)size;
     hw.barrier();
     hw.carveoutUnmap();
-    hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
+    if (frameLogging()) hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
             (unsigned long long)st.stored, (unsigned long long)kCarveout, (unsigned long long)region);
     hw.stage(kStepPasAuth, "PAS auth_and_reset(9)");
     if (hw.scmPasAuth()) return fail(kStepPasAuth, kErrScm);

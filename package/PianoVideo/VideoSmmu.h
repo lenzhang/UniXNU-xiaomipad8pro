@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // PianoVideo V3 (piano-video=4), the memory part: the video streams 0x1940 and 0x1947 through a stage-1 context bank of their own
 // on the apps SMMU, with our table mapping the UC region (queue table, three queues, SFR) at IOVA 0x80000000. Portable (host tests
 // in tests/bringup_host.cpp: the plan against SMMU models, the table walked as the SMMU would, the routes, the teardown, and a
@@ -24,6 +25,7 @@
 //     invalidates SMRs before a legal S2CR, disables translation and synchronizes with the video buses still on. A failed release
 //     keeps the tables and UC memory. Unsupported reset words are never written back (docs/drivers/camera.md section 4.3).
 #pragma once
+#include "VideoDecodeControls.h"
 #include <stdint.h>
 // The plan's free-bank line (video-multi 4b) uses snprintf: the kext gets it from libkern/libkern.h, which every native
 // TU includes before this header; host tests declare it themselves (stdio/cstdio in the TU that includes this header).
@@ -335,7 +337,7 @@ bool tlbSync(O &ops, uint32_t cb, bool trace = true)
   ops.wr(kSmmu + cb + kTlbSync, 0xffffffffu, "smmu bank TLBSYNC", trace);
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + cb + kTlbStatus, 1, 0, kSyncPolls, 1, &last);
-  if (!ok || trace) ops.hw.note("smmu: bank sync cb %#x result %u status %08x", cb, unsigned(ok), last);
+  if (!ok) ops.hw.note("smmu: bank sync cb %#x timed out, status %08x", cb, last);
   return ok;
 }
 template <class O>
@@ -345,7 +347,7 @@ bool globalSync(O &ops)
   ops.wr(kSmmu + kTlbGsync, 0xffffffffu, "smmu sTLBGSYNC");
   uint32_t last = 0;
   const bool ok = ops.poll(kSmmu + kTlbGstatus, 1, 0, kSyncPolls, 1, &last);
-  ops.hw.note("smmu: global sync result %u status %08x", unsigned(ok), last);
+  if (!ok || frameLogging()) ops.hw.note("smmu: global sync result %u status %08x", unsigned(ok), last);
   return ok;
 }
 
@@ -415,7 +417,7 @@ template <class O>
 bool verify(O &ops, const char *word, uint64_t pa, uint32_t want, uint32_t mask)
 {
   const uint32_t got = ops.rd(pa), mismatch = (want ^ got) & mask;
-  ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x %s", word, want, got, mask, mismatch,
+  if (mismatch || frameLogging()) ops.hw.note("smmu: verify %s want %08x got %08x mask %08x mismatch %08x %s", word, want, got, mask, mismatch,
               mismatch ? "FAIL" : "PASS");
   return !mismatch;
 }
@@ -429,7 +431,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;
   if (!conflict) conflict = owners(p, ops, before);
-  ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx (no cross-kext lock)", conflict ? conflict : "clear", p.bank,
+  if (conflict || frameLogging()) ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx (no cross-kext lock)", conflict ? conflict : "clear", p.bank,
               p.asid, (unsigned long long)before);
   if (conflict) return conflict;
   const uint32_t cb = p.cb();
@@ -448,7 +450,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: attribute 0 Normal non-cacheable");
   ops.wr(kSmmu + cb + kMair1, 0, "smmu bank MAIR1");
   const uint32_t fsr = ops.rd(kSmmu + cb + kFsr);
-  ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
+  if ((fsr & kFsrFaults) || frameLogging()) ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
               unsigned((fsr & kFsrFaults) != 0));
   if (fsr & kFsrSs) ops.wr(kSmmu + cb + kResume, 1, "smmu bank RESUME: terminate a stalled transaction");
   if (fsr & kFsrFaults) ops.wr(kSmmu + cb + kFsr, fsr & kFsrFaults, "smmu bank FSR: stale faults cleared");
@@ -464,7 +466,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("TCR", cb + kTcr, kTcrVideo);
   check("TCR2", cb + kTcr2, tcr2For(p.pasize), kTcr2Fields);
   const uint32_t tcr2 = ops.rd(kSmmu + cb + kTcr2);
-  ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
+  if (frameLogging()) ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
               (tcr2 >> 4) & 1, tcr2 & kTcr2Tbi, kTcr2Tbi);
   check("TTBR0-lo", cb + kTtbr0Lo, uint32_t(tablePa));
   check("TTBR0-hi", cb + kTtbr0Hi, pianosmmu::ttbrHigh(tablePa, p.bank));
@@ -474,7 +476,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   check("MAIR1", cb + kMair1, 0);
   if (!ok) return "the S1 bank fields do not read back (see verify FAIL)";
   conflict = owners(p, ops, after);
-  ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
+  if (conflict || before != after || frameLogging()) ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
               (unsigned long long)after, p.asid, unsigned(!conflict && before == after));
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
   // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
@@ -495,7 +497,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   for (unsigned k = 0; k < 2; ++k) {
     if (!p.ownsStream(k)) continue;
     const unsigned g = p.group[k];
-    ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
+    if (frameLogging()) ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
                 ops.rd(kSmmu + s2crOffset(g)) & kS2crAttrs);
     ops.wr(kSmmu + smrOffset(g), 0x80000000u | kStreams[k], "smmu SMR: valid, the video stream, mask 0");
     if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | kStreams[k], 0xffffffffu))
@@ -540,7 +542,7 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     const uint32_t got = ops.rd(kSmmu + s2crOffset(g));
     // Known Qualcomm FAULT emulation may leave the already accepted translation. Never accept an arbitrary/illegal value.
     const bool fallback = !restore && (got & (kS2crFields)) == p.bank;
-    ops.hw.note("smmu: release group %u smr %08x S2CR found %08x want %08x got %08x fallback %u result %u", g,
+    if ((got != want && !fallback) || frameLogging()) ops.hw.note("smmu: release group %u smr %08x S2CR found %08x want %08x got %08x fallback %u result %u", g,
                 ops.rd(kSmmu + smrOffset(g)), p.s2crFound[k], want, got, unsigned(fallback), unsigned(got == want || fallback));
     if (got != want && !fallback) return false;
   }
@@ -565,7 +567,7 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     // A partial apply must also have left a legal S1 pair before being called clean.
     const uint32_t cbar = ops.rd(kSmmu + cbarOffset(p.bank)), cba2r = ops.rd(kSmmu + cba2rOffset(p.bank));
     const bool legal = cbar == (restore ? p.cbarFound : kCbarStage1) && cba2r == (restore ? p.cba2rFound : kCba2rVa64);
-    ops.hw.note("smmu: release bank %u M0 1 CBAR %08x CBA2R %08x found %08x kept-S1 %u result %u", p.bank, cbar, cba2r,
+    if (!legal || frameLogging()) ops.hw.note("smmu: release bank %u M0 1 CBAR %08x CBA2R %08x found %08x kept-S1 %u result %u", p.bank, cbar, cba2r,
                 p.cbarFound, unsigned(!restore), unsigned(legal));
     if (!legal) return false;
   }
@@ -574,7 +576,7 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     if (done.group[k] && (ops.rd(kSmmu + smrOffset(p.group[k])) & 0x80000000u)) return false;
   if (done.bank && (ops.rd(kSmmu + p.cb() + kSctlr) & kSctlrM)) return false;
   done.bank = done.group[0] = done.group[1] = false;
-  ops.hw.note("smmu: release complete result 1 routes invalid bank M0 TLB complete");
+  if (frameLogging()) ops.hw.note("smmu: release complete result 1 routes invalid bank M0 TLB complete");
   return true;
 }
 

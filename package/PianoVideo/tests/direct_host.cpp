@@ -367,14 +367,13 @@ static void syncTraceTests()
     Hardware hw;
     WriteLog log{};
     Ops<Hardware> ops(hw,log);
-    ops.traceSmmu=true;
     hw.status=fail;
     decodeQuiet=quiet;
     const uint32_t bank=0x10000;
     CHECK(vsmmu::tlbSync(ops,bank,frameLogging())==!fail);
     CHECK(hw.writes==2 && hw.addresses[0]==kSmmu+bank+vsmmu::kTlbiAll && hw.addresses[1]==kSmmu+bank+vsmmu::kTlbSync);
-    CHECK(ops.smmuStores==2 && log.logged==2 && ops.polls==1 && ops.timeouts==unsigned(fail));
-    CHECK(hw.logs==(quiet?unsigned(fail):5u));
+    CHECK(log.logged==2 && ops.polls==1 && ops.timeouts==unsigned(fail));
+    CHECK(hw.logs==(quiet ? 0u : 2u) + unsigned(fail));
   }
   decodeQuiet=1;
 }

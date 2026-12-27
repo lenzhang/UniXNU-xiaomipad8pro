@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // PianoVideo V1 (piano-video=2): the video core powered on and off in Linux's VPU 3.5 order, at the lowest operating point (PLL0
 // 720 MHz, mvs0 / 3 = 240 MHz, MXC svs). Portable (host tests in tests/bringup_host.cpp against a register model that refuses an
 // access to a block whose rail, GDSC or clock is off, and that can make every wait fail).
@@ -129,7 +130,7 @@ class Power {
       if (pllRelock(kPllOppL[0], kPllOppAlpha[0], 0)) {
         ++st.oppLowers;
         st.opp = 0;
-        ops.hw.note("power-off: PLL0 back to 720 MHz (OPP %d -> 0) before the power-off", from);
+        if (frameLogging()) ops.hw.note("power-off: PLL0 back to 720 MHz (OPP %d -> 0) before the power-off", from);
       } else {
         ++st.latchFailed;
         ops.hw.note("power-off: PLL0's return to 720 MHz was not latched: it stays at OPP %d; the next power-on takes it as that OPP",
@@ -146,7 +147,7 @@ class Power {
     if (st.ccConfigured && st.railsUp && branchOn(ops.rd(kGcc + kGccVideoAhb))) {
       step(kStepOffCheck, "both GDSCs collapsed");
       const uint32_t c = ops.rd(kVideoCc + kCcMvs0cGdsc), d = ops.rd(kVideoCc + kCcMvs0Gdsc);
-      if (traceOff) ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x collapsed %u", c, d, unsigned(!gdscOn(c) && !gdscOn(d)));
+      if (traceOff && frameLogging()) ops.hw.note("V3 power-off GDSCs mvs0c %08x mvs0 %08x collapsed %u", c, d, unsigned(!gdscOn(c) && !gdscOn(d)));
       if (gdscOn(c) || gdscOn(d)) {
         ops.hw.note("power: a GDSC is still on after the power-off: mvs0c %08x mvs0 %08x", c, d);
         rc = kErrOffCheck;
@@ -186,17 +187,17 @@ class Power {
   bool branchEnable(uint64_t pa, Halt halt, bool hwcg, const char *what, uint32_t *last)
   {
     const uint32_t before = ops.rd(pa);
-    ops.hw.note("power: branch %s raw before %08x", what, before);
+    if (frameLogging()) ops.hw.note("power: branch %s raw before %08x", what, before);
     ops.set(pa, kCbcrEnable, what);
     const uint32_t after = ops.rd(pa);
     if (halt == kHaltSkip || (hwcg && (after & kCbcrHwcg))) {
       if (last) *last = after;
-      ops.hw.note("power: branch %s raw after %08x (halt check skipped)", what, after);
+      if (frameLogging()) ops.hw.note("power: branch %s raw after %08x (halt check skipped)", what, after);
       return true;
     }
     const bool ok = ops.pollFor(pa, [](uint32_t v) { return !(v & kCbcrOff) || ((v >> kCbcrNocFsmShift) & 7u) == kCbcrNocFsmOn; },
                                 kBranchHaltUs, 1, last);
-    ops.hw.note("power: branch %s raw after %08x (%s)", what, last ? *last : ops.rd(pa), ok ? "running" : "halt timeout");
+    if (!ok || frameLogging()) ops.hw.note("power: branch %s raw after %08x (%s)", what, last ? *last : ops.rd(pa), ok ? "running" : "halt timeout");
     return ok;
   }
   // A branch off: CLK_ENABLE cleared; a halt-checked branch must show CLK_OFF within 200 us, a voted one gets 10 us.
@@ -213,11 +214,11 @@ class Power {
   bool gdscEnable(uint32_t off, const char *name, uint32_t *last)
   {
     const uint32_t before = ops.rd(kVideoCc + off);
-    ops.hw.note("power: GDSC %s raw before %08x", name, before);
+    if (frameLogging()) ops.hw.note("power: GDSC %s raw before %08x", name, before);
     ops.clear(kVideoCc + off, kGdscCollapse, name);
     const bool ok = ops.poll(kVideoCc + off + kGdscCfg, kGdscPowerUpComplete, kGdscPowerUpComplete, kGdscPollUs, 1, last);
     const uint32_t after = ops.rd(kVideoCc + off);
-    ops.hw.note("power: GDSC %s raw after %08x cfg %08x (%s)", name, after, last ? *last : ops.rd(kVideoCc + off + kGdscCfg),
+    if (!ok || frameLogging()) ops.hw.note("power: GDSC %s raw after %08x cfg %08x (%s)", name, after, last ? *last : ops.rd(kVideoCc + off + kGdscCfg),
                 ok ? "power-up complete" : "power-up timeout");
     if (!ok) return false;
     ops.hw.delayUs(1);
@@ -342,7 +343,7 @@ class Power {
         corners = true;
       } else st.oppRails = int(to);
     }
-    ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch ok%s", from, int(to), mhzTo,
+    if (corners || frameLogging()) ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch ok%s", from, int(to), mhzTo,
                 st.loadKhz, sessions, votes.mm.level[PIANO_MM_MXC], votes.mm.level[PIANO_MM_MMCX],
                 corners ? " corner-failed: the rails stay above this OPP" : "");
     return corners ? kErrRpmh : kOk;
@@ -354,7 +355,7 @@ class Power {
   {
     const uint64_t p = kVideoCc + kCcPll0;
     const uint32_t oldL = ops.rd(p + kPllL), oldAlpha = ops.rd(p + kPllAlpha);
-    ops.hw.note("clock: PLL0 to OPP %d (%u MHz): L %#x alpha %#x (was L %#x alpha %#x)", opp, kPllOppMHz[opp], l, alpha,
+    if (frameLogging()) ops.hw.note("clock: PLL0 to OPP %d (%u MHz): L %#x alpha %#x (was L %#x alpha %#x)", opp, kPllOppMHz[opp], l, alpha,
                 oldL & 0xffffu, oldAlpha & 0xffffu);
     ops.update(p + kPllL, 0xffffu, l, "pll0 L_VAL: the new L (low 16 bits; the calibration value kept)");   // CAL_L above stays
     ops.wr(p + kPllAlpha, alpha, "pll0 ALPHA_VAL: the new alpha");
@@ -425,7 +426,7 @@ class Power {
         ops.wr(p + kPllOpmode, kPllStandby, "pll0 OPMODE: standby");
         ops.set(p, kPllResetN, "pll0 MODE: RESET_N");
       } else {
-        ops.hw.note("power: PLL0 already runs (L %#x): its configuration is left as found", ops.rd(p + kPllL) & 0xffffu);
+        if (frameLogging()) ops.hw.note("power: PLL0 already runs (L %#x): its configuration is left as found", ops.rd(p + kPllL) & 0xffffu);
       }
       const uint32_t critical[] = {kCcAhbClk, kCcSleepClk, kCcXoClk};
       for (uint32_t o : critical) ops.set(kVideoCc + o, kCbcrEnable, "critical branch: CLK_EN (Linux probe)");
@@ -439,7 +440,7 @@ class Power {
         // Out of hardware control, a GDSC whose SW_COLLAPSE is clear is requested on; the power-off (and any failure) collapses
         // every GDSC it finds requested on, ours or not (requestedOn below).
         if (!(ops.rd(kVideoCc + g) & kGdscCollapse))
-          ops.hw.note("power: the %s GDSC was found requested on (SW_COLLAPSE clear): the power-off collapses it",
+          if (frameLogging()) ops.hw.note("power: the %s GDSC was found requested on (SW_COLLAPSE clear): the power-off collapses it",
                       g == kCcMvs0cGdsc ? "controller" : "codec");
       }
       st.ccConfigured = true;
@@ -484,7 +485,7 @@ class Power {
           return fail(kStepCtrlClocks, kErrRpmh, votes.last.status);
         }
         st.oppRails = found;
-        ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d, %u MHz core): taken as that operating point, its corners voted",
+        if (frameLogging()) ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d, %u MHz core): taken as that operating point, its corners voted",
                     kPllOppMHz[found], found, kOppMHz[found]);
       }
     }
@@ -642,7 +643,7 @@ class Power {
       } while (false);
     }
     // disable_power
-    if (traceOff && controllerReadable())
+    if (traceOff && controllerReadable() && frameLogging())
       ops.hw.note("V3 power-off NoC cpu request %08x status %08x video request %08x status %08x", ops.rd(kIris + kCpuNocLpiCtl),
                   ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiCtl), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
     if (st.ctrlClk) {

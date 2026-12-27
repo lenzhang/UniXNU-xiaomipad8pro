@@ -3092,6 +3092,7 @@ static void testArenaMapRefusalNotes()
 int main()
 {
   testram::bind();
+  decodeQuiet = 0;  // These qualification cases inspect the detailed readbacks.
   testPowerCycles();
   testPowerAhbOff();
   testPowerFaults();
