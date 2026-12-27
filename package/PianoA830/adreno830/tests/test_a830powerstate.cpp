@@ -130,7 +130,7 @@ static void testSlumberSequence()
     const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:27:on"};
     CHECK(gOps.calls==wake);
     CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.lastArgs.rsccWake && gOps.lastArgs.cxLost &&
-          !gOps.lastArgs.ifpc && gOps.fence==41);
+          !gOps.lastArgs.ifpc);
     CHECK(gPower.cxOn() && !gPower.cxLost() && !gPower.rsccSlept() && gPower.stats().wakes==1 && gStatus.running==1);
     CHECK(gPower.votedLevel()==6 && gPower.votedBus()==4 && gPower.stats().sleptNs>=3000000000ull);
     gPower.release();

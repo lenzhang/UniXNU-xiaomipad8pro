@@ -155,7 +155,7 @@ struct FakeOps {
     uint32_t warnings=0;                          /* cxPowerOff */
     uint16_t failStep=0;                          /* *step reported by a failing gmuStart/cpStart/secureResume */
     A830GmuStartArgs lastArgs{};
-    uint32_t fence=0,jobs=0,replayed=0;           /* plan: jobs given up, jobs that run again */
+    uint32_t jobs=0,replayed=0;           /* plan: jobs given up, jobs that run again */
     std::vector<bool> blamed;                     /* plan: may the job the GPU stood in be at fault */
     std::vector<uint8_t> gates,gateCauses;   /* recovery gate: each gate and the fault cause it came with */
     std::vector<std::pair<uint8_t,uint32_t>> votes;   /* perfVote level, bw */
@@ -216,9 +216,8 @@ static IOReturn opHfi(void *,uint8_t id,const uint32_t *payload,uint8_t dwords)
     for(unsigned i=0;i<dwords;++i) {char word[16];std::snprintf(word,sizeof word,":%08x",payload[i]);name+=word;}
     return gOps.hit(name);
 }
-static IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
+static IOReturn opCpStart(void *,uint16_t *step)
 {
-    gOps.fence=fence;
     const IOReturn r=gOps.hit("cpStart");
     if(r)*step=gOps.failStep;
     return r;

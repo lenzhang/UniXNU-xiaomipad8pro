@@ -2,8 +2,7 @@
 /* host-test: A830PowerState.cpp A830Recovery.cpp A830Dcvs.cpp platform/sm8750/Sm8750Tsens.c
  * Recovery of ARCHITECTURE 4.13.4 against the register model: the gate closes, RBBM_INT_0_MASK goes to 0, the snapshot is taken
  * (GX registers only with GX up), the GBIF halts GX side -> client -> arbiter -> release, A830Gmu::forceOff runs after the halt, the
- * plan names the job that is given up, then S4/S5 (no CX timer re-seed and no SMMU restore while CX stayed up), S6 with the memptrs
- * fence at the last submitted seqno, S7 resume only, the storm-guarded lines re-enabled, the gate opens. However often the GPU hangs
+ * plan names the job that is given up, then S4/S5 (no CX timer re-seed and no SMMU restore while CX stayed up), S6, S7 resume only, the storm-guarded lines re-enabled, the gate opens. However often the GPU hangs
  * it starts again; only a recovery that fails loses it. Reports coalesce; the software watchdog fires once the CP stood still for
  * 500 ms with nothing busy behind it, or a switch between rings is overdue, and never without work. A shader that keeps the cores
  * busy is waited for. A fault during slumber or wake recovers through a full power-up. The design profile
@@ -66,7 +65,7 @@ static void testMinimalRecovery()
     CHECK(gOps.count("cxTimerSeed")==0 && gOps.count("smmuRestore")==0 && gOps.count("cxPowerOn")==0 &&
           gOps.count("cxPowerOff")==0);
     /* GMU started at the DCVS target (here the start level), after the RSCC sleep of forceOff; CX stayed up. */
-    CHECK(gOps.lastArgs.level==4 && gOps.lastArgs.bus==3 && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost && gOps.fence==120);
+    CHECK(gOps.lastArgs.level==4 && gOps.lastArgs.bus==3 && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost);
     /* Registers: mask 0 before the GBIF halt, the halt order, RBBM_GBIF_HALT not released (hw_init does it). */
     const long mask=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,before);
     const long gx=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX,before);
@@ -277,7 +276,7 @@ static void testColdRecovery()
             CHECK(!gRecovery.reviveTick(gEnv.now));
         } else {
             CHECK(!gRecovery.lost() && adreno830_recovery_gate()==A830GateOpen && gPower.phase()==A830PowerActive);
-            CHECK(gOps.fence==120 && gOps.count("plan")==1 && gOps.index("cxPowerOff")<gOps.index("plan") &&
+            CHECK(gOps.count("plan")==1 && gOps.index("cxPowerOff")<gOps.index("plan") &&
                   gOps.index("plan")<gOps.index("gmuStart"));
             CHECK(gRecovery.stats().failures==0 && gRecovery.stats().recoveries==1 && gStatus.lost.empty());
             CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==kIOReturnSuccess);
