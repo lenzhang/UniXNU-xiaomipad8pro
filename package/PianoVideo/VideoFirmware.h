@@ -121,25 +121,45 @@ class Firmware {
     return error;
   }
 
-  // 30-38. The core must be powered (V1's on) before this runs (Linux powers it before iris_fw_load).
-  int load()
+  // Steps 30-32 need no device resources. Keep the checked file until PAS consumes it,
+  // or until the caller unwinds an earlier memory, power or route failure.
+  const uint8_t *prepared = nullptr;
+  void discard()
+  {
+    if (!prepared) return;
+    prepared = nullptr;
+    ops.hw.fwRelease();
+  }
+
+  int prepare()
   {
     auto &hw = ops.hw;
     st.error = kOk;
-    ops.hw.stage(kStepFwFile, "the firmware file (the boot's addon or the ESP)");
-    const uint8_t *bytes = nullptr;
+    st.failedStep = 0;
+    hw.stage(kStepFwFile, "the firmware file (the boot's addon or the ESP)");
     uint64_t size = 0;
-    const int rc = hw.fwRead(&bytes, &size);
-    if (rc || !bytes) {
+    const int rc = hw.fwRead(&prepared, &size);
+    if (rc || !prepared) {
       hw.note("firmware: %s not loaded (error %d): stage the owner's copy (build-native-piano-video.sh, PIANO_VIDEO_FW) before "
               "building the RAM image or the ESP", kFirmwarePinPath, rc);
+      discard();
       return fail(kStepFwFile, kErrFwFile);
     }
     st.size = size;
-    int result = check(bytes, size);
-    if (!result) result = pas(bytes, size);
-    hw.fwMetadataFree();
-    hw.fwRelease();
+    const int result = check(prepared, size);
+    if (result) discard();
+    return result;
+  }
+
+  // 33-38 require power. The native path already owns checked bytes here.
+  int load()
+  {
+    if (!prepared) {
+      if (const int rc = prepare()) return rc;
+    }
+    const int result = pas(prepared, st.size);
+    ops.hw.fwMetadataFree();
+    discard();
     return result;
   }
 
