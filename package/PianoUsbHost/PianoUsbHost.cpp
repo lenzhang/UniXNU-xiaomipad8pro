@@ -37,6 +37,7 @@
 #include "PortPowerHold.h"        // why Apple's ports suspend under their devices here, and the hold against it
 #include "PortRole.h"
 #include "SpmiObserver.h"
+#include "../common/LogLine.h"
 #include "../common/UsbCompletionIrq.h"
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // PianoDwc3's side of the hand-off
@@ -57,32 +58,14 @@ constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
 
 namespace {
 
-// One log line. IOLog keeps 255 bytes with the prefix, the continuation marker and the newline: a longer one goes out in pieces.
+// One log line, in pieces where it is longer than the serial console keeps (LogLine.h).
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  pianolog::vlogf("PianoUsbHost: ", fmt, ap);
   va_end(ap);
-  constexpr char prefix[] = "PianoUsbHost: ", continued[] = "> ";
-  constexpr size_t limit = 255 - sizeof prefix - (sizeof continued - 1);
-  const char *marker = "";
-  for (char *part = line; ; marker = continued) {
-    size_t count = strlen(part);
-    if (count > limit) {
-      count = limit;
-      while (count && part[count] != ' ') --count;
-      if (!count) count = limit;
-    }
-    const char tail = part[count];
-    part[count] = '\0';
-    IOLog("%s%s%s\n", prefix, marker, part);
-    part[count] = tail;
-    part += count + (tail == ' ');
-    if (!*part) break;
-  }
 }
 
 uint64_t nowMs()

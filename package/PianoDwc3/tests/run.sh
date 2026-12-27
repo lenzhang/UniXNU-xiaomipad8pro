@@ -17,5 +17,6 @@ for t in usb_gadget_host acm_rx_host ncm_host smmu_stream_host hid_input_host us
 done
 python3 "$P/tests/test_piano_usbnet_tx.py"
 python3 "$P/tests/test_log_wake.py"
+python3 "$P/tests/test_log_lines.py"
 python3 "$P/tests/test_completion_loop.py"
 python3 "$P/tests/test_sleep_step.py"

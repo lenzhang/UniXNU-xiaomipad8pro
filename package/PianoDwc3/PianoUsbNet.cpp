@@ -10,6 +10,7 @@
 // The data path: outputPacket copies the frame into a queue the USB thread empties into the NTB IN buffer; the USB thread puts the
 // datagrams of each NTB OUT into the other queue, this file's thread turns them into mbufs. Only counts are logged.
 #include <IOKit/IOLib.h>
+#include "../common/LogLine.h"
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOWorkLoop.h>
 #pragma clang diagnostic push
@@ -392,7 +393,7 @@ void netThread(void *arg, wait_result_t)
       for (unsigned i = 0; i < 3; ++i) last[i] = sum[i];
       char line[512];
       counts(line, sizeof line);
-      IOLog("PianoDwc3: net: %s\n", line);
+      pianolog::logLine("PianoDwc3: net: ", line);
     }
   }
 }

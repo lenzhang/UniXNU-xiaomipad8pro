@@ -90,3 +90,7 @@ yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX c
   9e71fc6e5680342de78ae8a8626b14fbd5fb3352,
     da02c87dd5d2f6e75dbdc932b9545e97f0d58128, 8cdb78d149921a277c3ca50c7acedbe1477f9eec, 335dc45b8ff756543f96838e341ab5e4b1dd535c:
     UsbDomain.h, UsbHandoff.h and the hand-off in PianoDwc3.cpp.
+  81fc5da26dd3089a9db018cf7c1f8deea506126c "route the gadget driver's log lines through the shared line splitter": note(), the hardware
+    layer's note(), noteLater()'s early way out and noteThread() in PianoDwc3.cpp, the counters line in PianoUsbNet.cpp,
+    tests/test_log_lines.py. The splitter: package/common/LogLine.h and tests/log_line_host.cpp, from
+    51393eeb3ad14939e3e0c4823488e025b998e46d, drivers/common/log/LogLine.h and tests/log_line.cpp (BSD-2-Clause-Patent).

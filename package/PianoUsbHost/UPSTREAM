@@ -90,6 +90,8 @@ GPL-2.0-only, not read), QcomDwc3.cpp:
 
 Linux, GPL-2.0-only, through yzddmr6/linux-sm8750@erhai-v1.0.2: drivers/phy/qualcomm/phy-qcom-qmp-combo.c with sm8750_usb3dpphy_cfg:
   gpl-2.0-only/ComboPhy.h (Copyright (c) 2017, The Linux Foundation. All rights reserved.).
+The log lines go out through package/common/LogLine.h, the donor's splitter (51393eeb3ad14939e3e0c4823488e025b998e46d and
+  81fc5da26dd3089a9db018cf7c1f8deea506126c, recorded in package/PianoDwc3/UPSTREAM).
 Specifications only, nothing copied: Linux drivers/usb/dwc3/{core.c,core.h,drd.c,host.c,dwc3-qcom.c}, drivers/usb/typec/ucsi/ucsi.c,
   drivers/soc/qcom/pmic_glink_altmode.c, drivers/usb/typec/mux/fsa4480.c, drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c; the UCSI and
   xHCI 1.2 specifications; the ARM SMMUv2 programming model.
