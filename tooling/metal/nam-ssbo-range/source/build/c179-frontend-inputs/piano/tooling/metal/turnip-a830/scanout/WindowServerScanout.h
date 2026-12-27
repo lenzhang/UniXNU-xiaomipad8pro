@@ -5,6 +5,8 @@
 #include <IOKit/IOMapTypes.h>
 #include <pthread.h>
 
+extern "C" __attribute__((visibility("hidden"))) void NBBindPresentationFormats(id device, BOOL xr10);
+
 namespace windowscanout {
 
 constexpr uint32_t kHandoffOpen = 0x4148;
@@ -87,6 +89,10 @@ static void serve(io_service_t accelerator, id<MTLDevice> device) {
 }
 
 static void start(io_service_t accelerator, id<MTLDevice> device) {
+    // Bind synchronously before device registration. The source contract
+    // applies even if the worker is asleep or the hand-off cannot open.
+    NBBindPresentationFormats(device, gpupresent::acceptsPacking(MTLPixelFormatBGR10_XR) &&
+                                      gpupresent::acceptsPacking(MTLPixelFormatBGRA10_XR));
     [NSThread detachNewThreadWithBlock:^{
         @autoreleasepool {
             @try {

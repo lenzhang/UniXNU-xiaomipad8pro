@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host check of frontend 0017: the extended-range 10-bit formats (MTLPixelFormatBGRA10_XR, BGRA10_XR_sRGB, BGR10_XR, BGR10_XR_sRGB)
-// as a client and as the render server see them on the staged plugin's device, over the hostsim (as family_host):
+// as renamed clients see them on the staged plugin's device, over the hostsim (as family_host):
 //   xr10_host PLUGIN_EXECUTABLE TURNIP_DYLIB CACHE_DIR
 // Prints `supportsExtendedXR10Formats = 0|1`, per format whether a render-target texture and a texture over an IOSurface of the
 // format's surface code are made, and what CAMetalLayer's own check says (`layer FORMAT = accepted` or `= raised NAME: REASON`:
 // QuartzCore asks the layer's device and raises CAMetalLayerInvalid "unsupported extended range format" on NO; Weather's astronomy
-// view sets such a format without asking and the app aborted). The answer depends on the process's name, so the script runs copies
+// view sets such a format without asking and the app aborted). Check for caller-dependent answers by running copies
 // of this program under several names (test-xr10-host.sh).
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>

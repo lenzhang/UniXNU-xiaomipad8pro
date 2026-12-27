@@ -1,4 +1,5 @@
 Report A830 families and runtime selectors independently of caller image (MIT)
+Use the device's presentation formats for XR10 and retain the client preference.
 
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
@@ -8,7 +9,7 @@ Report A830 families and runtime selectors independently of caller image (MIT)
 -enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerApp,FamilyCallerML};
  // UniXNU-piano (0016): the runtime's row for [[barycentric_coord]] ("Barycentric coordinates", in Apple's tables from Apple7) among the
  // rows it finds unmet for that family. The list is this device's own (nmb_device_family_blockers); it is trusted only when it holds a
-@@ -6518,146 +6517,15 @@
+@@ -6518,149 +6517,27 @@
   return does;
  }
 -// UniXNU-piano (0016): an app's own image: code that is neither the system's (the shared cache and everything under /System, /usr but
@@ -156,16 +157,48 @@ Report A830 families and runtime selectors independently of caller image (MIT)
 +    (family>=3001 && family<=3003) || family==5001)return YES;
 + return gFamilyAnswer(self,cmd,family);
 +}
-+// The display controller scans out eight-bit composites. Other clients can
-+// render XR layers when the runtime supports them.
++// Explicit client choice takes precedence over the debug file. It cannot
++// change the packing of a display surface or add a missing runtime format.
  static bool xr10Withheld() {
 - const char *name=getprogname();
 - if(!strcmp(name,"WindowServer") || !strcmp(name,"backboardd") || !strcmp(name,"PosterBoard"))return true;
 - if(strstr(name,"Poster"))return false;
-+ if(!strcmp(getprogname(),"WindowServer"))return true;
   if(const char *e=getenv("NMB_CLIENT_XR10"))return atoi(e)==0;
   return access("/private/var/ngpu/debug/no-client-xr10",F_OK)==0;
-@@ -6698,5 +6566,5 @@
+ }
++// A client can render XR layers even when the attached display cannot
++// consume XR composites. Bind before publishing the presentation device.
++static char gPresentationFormats;
++extern "C" __attribute__((visibility("hidden"))) void NBBindPresentationFormats(id device,BOOL xr10) {
++ objc_setAssociatedObject(device,&gPresentationFormats,@(xr10),OBJC_ASSOCIATION_RETAIN);
++}
++static BOOL extendedXR10Answer(id device,SEL cmd) {
++ NSNumber *presentable=objc_getAssociatedObject(device,&gPresentationFormats);
++ return flagAnswer(device,cmd) && (!presentable || presentable.boolValue);
++}
+ static void installAnswers(Class cls) {
+  class_addMethod(cls,sel_registerName("droidvmFamilyBlockers:"),(IMP)familyBlockers,"@24@0:8q16");
+@@ -6679,14 +6556,9 @@
+     os_log(OS_LOG_DEFAULT,"%{public}s",nbText.UTF8String?:"?");noteProblem(nbText);continue;
+    }
+-   // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
+-   // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
+-   // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
+-   // UniXNU-piano (0017): withheld from the process that owns the framebuffer, not from its clients. CAMetalLayer asks the layer's own
+-   // device before it takes an extended-range format (layer_private_check_pixel_format: supportsExtendedXR10Formats, else it raises
+-   // CAMetalLayerInvalid "unsupported extended range format"), and system code sets those formats without asking, as every Apple
+-   // silicon GPU has them: Weather's astronomy view (WeatherUI's CLKUIMetalQuadView: BGR10_XR_sRGB or BGRA10_XR_sRGB by its color
+-   // space) aborted the app at its first launch. The runtime makes the four formats, also over 'w30r' and 'w40a' surfaces, so a
+-   // client gets the runtime's answer (xr10Withheld below).
+-   if(!strcmp(name,"supportsExtendedXR10Formats") && xr10Withheld())value=0;
++   if(!strcmp(name,"supportsExtendedXR10Formats")) {
++    gAnswers[sel]=value && !xr10Withheld();
++    class_replaceMethod(cls,sel,(IMP)extendedXR10Answer,"B16@0:8");
++    break;
++   }
+    gAnswers[sel]=value;
+    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
+@@ -6698,5 +6570,5 @@
   if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
    gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
 -  method_setImplementation(family,(IMP)familyForCaller);

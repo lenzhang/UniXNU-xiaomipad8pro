@@ -37,6 +37,23 @@ struct Frame {
     uint32_t format;  // NGP_BGRX8888, NGP_RGBA16F_LINEAR or NGP_RGBA16F_ENCODED
 };
 
+// The source formats that the hand-off and this presenter agree on.
+// Matching bytes per pixel alone would treat BGR10_XR as BGRA8 or
+// BGRA10_XR as half-float. Both would display the wrong channels.
+constexpr MTLPixelFormat sourcePacking(uint32_t format) {
+    switch (format) {
+        case NGP_BGRX8888: return MTLPixelFormatBGRA8Unorm;
+        case NGP_RGBA16F_LINEAR:
+        case NGP_RGBA16F_ENCODED: return MTLPixelFormatRGBA16Float;
+        default: return MTLPixelFormatInvalid;
+    }
+}
+
+constexpr bool acceptsPacking(MTLPixelFormat format) {
+    return format == sourcePacking(NGP_BGRX8888) || format == sourcePacking(NGP_RGBA16F_LINEAR) ||
+           format == sourcePacking(NGP_RGBA16F_ENCODED);
+}
+
 enum Result { kOk = 0, kBadFrame, kBadScanout, kNoResource, kGpuFailed };
 using Completion = void (^)(Result);
 
@@ -52,8 +69,9 @@ public:
     // A submission error is returned directly and does not invoke completion.
     Result present(const Frame &frame, Completion completion) {
         if (!ready()) return kBadScanout;
-        if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame, completion);
-        if (frame.format != NGP_BGRX8888) return kBadFrame;
+        const auto packing = sourcePacking(frame.format);
+        if (packing == MTLPixelFormatRGBA16Float) return convert(frame, completion);
+        if (packing != MTLPixelFormatBGRA8Unorm) return kBadFrame;
         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
             frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||
