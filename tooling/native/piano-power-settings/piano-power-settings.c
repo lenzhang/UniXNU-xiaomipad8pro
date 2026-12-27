@@ -726,6 +726,27 @@ static void fill_state(xpc_object_t reply)
   xpc_dictionary_set_int64(reply, "bootflag", bootflag);
 }
 
+// "piano-update install" off the queue (it asks the home server first), its last line as the answer when it did not work.
+static void run_update(xpc_connection_t peer, xpc_object_t reply)
+{
+  xpc_retain(peer);
+  xpc_retain(reply);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    char line[256] = "piano-update could not be started", next[256];
+    FILE *out = gSysctlDir ? NULL : popen("/usr/local/bin/piano-update install 2>&1", "r");
+    while (out && fgets(next, sizeof next, out)) {
+      next[strcspn(next, "\n")] = 0;
+      if (next[0]) strlcpy(line, next, sizeof line);
+    }
+    const bool ok = out && pclose(out) == 0;
+    xpc_dictionary_set_bool(reply, "ok", ok);
+    if (!ok) xpc_dictionary_set_string(reply, "error", line);
+    xpc_connection_send_message(peer, reply);
+    xpc_release(reply);
+    xpc_release(peer);
+  });
+}
+
 static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
 {
   if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
@@ -778,6 +799,11 @@ static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
     char *const argv[] = {"/sbin/shutdown", "-r", "now", NULL};
     pid_t pid;
     if (!gSysctlDir && posix_spawn(&pid, argv[0], NULL, NULL, argv, environ)) say("restart: shutdown could not be started (%s)", strerror(errno));
+    return;
+  }
+  if (st == PS_REQ_OK && r.op == PS_OP_UPDATE) {
+    say("update requested by uid %u", (unsigned)euid);
+    run_update(peer, reply);
     return;
   }
   if (st == PS_REQ_OK && (r.op == PS_OP_GET || r.op == PS_OP_BF_GET) && !gHaveSettings) apply("get");

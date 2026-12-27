@@ -172,6 +172,7 @@ struct PopoverView: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Divider()
+      UpdateSection()
       BootFlagSection(model: model)
     }
     .padding(12)
@@ -228,6 +229,49 @@ struct Sparkline: View {
         if newSegment { path.move(to: p); newSegment = false } else { path.addLine(to: p) }
       }
       ctx.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
+    }
+  }
+}
+
+/* ---- the self-update (docs/tablet-update.md): there only when something is to be said ---------------- */
+
+struct UpdateSection: View {
+  @State private var state = UpdateState()
+  @State private var asking = false
+  @State private var busy = false
+  @State private var errorText: String?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if let failure = state.failure {
+        Text("上次更新：\(failure) · last update").font(.caption2).foregroundStyle(.secondary)
+      }
+      if let available = state.available {
+        Text("新版本 / New version: \(available)").font(.caption).lineLimit(2)
+        Button("重启并更新 / Restart and Update") { asking = true }.disabled(busy)
+        Divider()
+      }
+    }
+    .task { state = await Task.detached { UpdateState.read() }.value }   // when the popover opens
+    .alert("重启并更新？ / Restart and update?", isPresented: $asking) {
+      Button("取消 / Cancel", role: .cancel) {}
+      Button("重启并更新 / Restart and Update") { install() }
+    } message: {
+      Text("平板会重启进入维护系统，从家里的电脑取新版本，装好后再启动 macOS。\nThe tablet restarts, fetches the new version and starts macOS again.")
+    }
+    .alert("没有更新 / Not updated", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+      Button("好 / OK") { errorText = nil }
+    } message: {
+      Text(errorText ?? "")
+    }
+  }
+
+  private func install() {
+    busy = true
+    Task {
+      let r = await Task.detached { BootFlagClient.update() }.value
+      busy = false
+      if !r.ok { errorText = r.error }
     }
   }
 }

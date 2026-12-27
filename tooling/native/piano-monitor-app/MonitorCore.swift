@@ -539,6 +539,8 @@ enum BootFlagClient {
   static func read() -> BootFlagReply { request(op: "bootflag", value: nil) }   // the daemon does the root-only byte read
   static func write(_ req: Int) -> BootFlagReply { request(op: "bootflag-set", value: String(req)) }   // a whitelisted request
 
+  static func update() -> BootFlagReply { request(op: "update", value: nil) }   // piano-update install, as root
+
   static func readChargeLimit() -> (ok: Bool, on: Bool) {
     let c = xpc_connection_create_mach_service(service, nil, 0)
     xpc_connection_set_event_handler(c) { _ in }
@@ -581,6 +583,34 @@ enum BootFlagClient {
   static func shutdownNow() -> Int32 {
     let r = request(op: "restart", value: nil)
     return r.ok ? 0 : 1
+  }
+}
+
+// What /usr/local/bin/piano-update says (docs/tablet-update.md). It answers without root; the update itself goes through the daemon.
+struct UpdateState: Equatable, Sendable {
+  var available: String?     // "VERSION SUBJECT" of a newer version on the home server
+  var failure: String?       // how the last update ended, when it did not work
+
+  init(check: String = "", status: String = "") {
+    func rest(_ text: String, _ head: String) -> String? {
+      text.split(separator: "\n").first { $0.hasPrefix(head) }.map { String($0.dropFirst(head.count)) }
+    }
+    available = rest(check, "available: ")
+    failure = rest(status, "last update: ").flatMap { $0 == "done" ? nil : $0 }
+  }
+
+  static func read() -> UpdateState { UpdateState(check: run("check"), status: run("status")) }
+
+  private static func run(_ command: String) -> String {
+    let p = Process(), out = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/local/bin/piano-update")
+    p.arguments = [command]
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return "" }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
   }
 }
 
@@ -745,6 +775,12 @@ enum MonitorSelfTest {
            "bootflag: v1 0xA5 once+default Android still honoured")
     expect(!BootFlag.decode(0xA3).ours && !BootFlag.decode(0x55).ours && !BootFlag.decode(-1).ours,
            "bootflag: 0xA3 / 0x55 / -1 foreign or unreadable")
+    expect(UpdateState(check: "available: 6ff31f3f6-a7bc97 a subject\n", status: "running: x\nlast update: done\n")
+             == UpdateState(check: "available: 6ff31f3f6-a7bc97 a subject"),
+           "update: a newer version is offered, a finished update is no failure")
+    expect(UpdateState(check: "up to date: 6ff31f3f6-a7bc97").available == nil
+             && UpdateState(status: "last update: no Wi-Fi").failure == "no Wi-Fi",
+           "update: nothing newer; the reason of a failed one")
     expect(BootFlag.choices.count == 6 && BootFlag.choices.map(\.req) == [1, 4, 2, 5, 7, 8],
            "bootflag: the six Restart-into requests are 1,4,2,5,7,8")
     expect(BootFlag.errorText(3).contains("piano-bootflag-write=1") && BootFlag.errorText(1).contains("Windows"),
