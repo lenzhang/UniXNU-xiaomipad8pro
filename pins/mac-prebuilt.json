@@ -1,0 +1,160 @@
+{
+  "archive": {
+    "bytes": 247640,
+    "filename": "piano-mac-prebuilt-0.2.0-dp2.tar.zst",
+    "sha256": "628b262ae5d1d36aabf0114fefe2f66db3ebfebe44942d8eb77e7e05173d0477"
+  },
+  "format": 1,
+  "input_digest": "70e6e47c089da312ce899a0714377bbde962489fb5c5baff853937f4c7610da9",
+  "inputs": {
+    "package/PianoCamera/CameraIsp.h": "7ecfb8c5986ff64f9c290d96f4f59f7aa7a6f12034eb0cae271c6e906254b12a",
+    "package/PianoCamera/PianoCameraABI.h": "0135cd10d488c5a9e59a8c5e2ea927bebd82c991a6bfad7808110b162277d9d1",
+    "tooling/camera/CameraIspPolish.h": "cd390a26aaa33e8dfa296842b25f812040cdbfc02cefe5c0df81f5a577a711db",
+    "tooling/camera/CameraLiveIsp.h": "496e38e52bcbf3de52cb6264b4616fc818443bee3ed70fcda129b578a5749aeb",
+    "tooling/camera/extension/CameraAntiBanding.h": "25eb859080d80002dbe0573d867f10e1c79d3f937cfd87616f0cb1713e509396",
+    "tooling/camera/extension/CameraLiveParallel.h": "60c8fc1f11b057627675f8c375cd30ab49c9dfeb5abcc0e20fd54b8798b2aaa6",
+    "tooling/camera/extension/CameraOutput.h": "450d7409962d87b02d0cdd8a5b327e1bf077edc2cdcc0e7f4b6d36455cb5385d",
+    "tooling/camera/extension/Devices.h": "c20319e5e86e9ee51579514c07617dca51daabd6c899dd2da5a2ddbe9ea4a878",
+    "tooling/camera/extension/PianoCameraApp.m": "d7092d005fdfa1cab63a4a5bddaf25fae60bf177ddc2d718c18d31884e82dd57",
+    "tooling/camera/extension/PianoCameraCapture.m": "14d62b97b8009cd177ed06c7995108f4ca69e629a8e211bc82d095b8c9c31e0b",
+    "tooling/camera/extension/PianoCameraExtension.m": "97a4687bd5733451c64077e08f39b88a950b15b1224f17f6d76ac454b74b318e",
+    "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
+    "tooling/camera/extension/PianoPreview.m": "93b5f91488f78d63d793d86e7f7899e5534a8f385c14f1430697535244e89893",
+    "tooling/camera/extension/package-camera.py": "510d87e2b9352558b10160b6049f81301ffa40a3f5cf33fd6952827768198e55",
+    "tooling/metal/c179/direct/bundle-build.sh": "ba065cf4215de599781f56b7c4ceeb37f621bc57bfc07b8b430b96cd1e0877fb",
+    "tooling/metal/c179/relink-plugin.sh": "01132753ed1120c58000626239e4a07fb9225e0a83c981a5bf4d7d8f5b51bbf1",
+    "tooling/metal/direct-a830/build-air.sh": "5bef4e07a35eb11835c328c602eb7f6de0a0a22bcdb59f221d3f0aafd4f9eca1",
+    "tooling/metal/direct-a830/build.sh": "6ab24c90b4ec17576ce409ea984845d9eceeedf84d76d4239a39ae29ba378b90",
+    "tooling/metal/direct-a830/kernels/gaussian_blur.metal": "e51247e8c8990faffe346a3ad23bf4cdb689b48d24492f656efecb3150299154",
+    "tooling/metal/direct-a830/kernels/gb71_compute.metal": "5b4b4275ccd8594b23a735fffab8798efb413220fc5593d304e39070c71552bd",
+    "tooling/metal/direct-a830/kernels/generate_mipmaps.metal": "7d5560e7b094a919195a2f8d3077b70b9da2f5d637774964e490dd0f795143bb",
+    "tooling/metal/direct-a830/kernels/generic_private.ll": "a5d5048ec459a32ab7cf0681f7fba9d3cce9153567d14141343d66bf06ed9e13",
+    "tooling/metal/direct-a830/kernels/matmul_tiled.metal": "ca1391572227281d6d1e0c6e3eba3bff796ea9755e81af09efd9309af46bec49",
+    "tooling/metal/direct-a830/kernels/parallel_reduce.metal": "a103649403534d697f06d6029ce714e6cd21cf592e77fd8c8cf149339a91949f",
+    "tooling/metal/direct-a830/kernels/phase2_compute.metal": "31dcf1c58e2965214d7db71d32051f1d82d81694d622bcec557c63ce8ae811fa",
+    "tooling/metal/direct-a830/kernels/phase2_textures.metal": "f343363be0bced64f0dbde2bac1c4df2e8a585dd244c0cdb9fb7db85d7f411c6",
+    "tooling/metal/direct-a830/kernels/tiled_mipmaps.metal": "8892fe74da5c869cf091ec2eb4ea9dae470746060a21f50636affc06dc5f0779",
+    "tooling/metal/direct-a830/kernels/vector_add.metal": "4c1ccafb51aee4c518f6469c761c7868b265c48d67070c44f6cbe1ff4c3e72a2",
+    "tooling/metal/direct-a830/kernels/video_codec.h": "dd0e849d970d95bfe6ff6821e4d67e9fdb933a053b30cdccc9377eccff5deb04",
+    "tooling/metal/direct-a830/kernels/video_codec.metal": "87e95198a717038229b9cead2ae325e7e9350fafaf744072d0ee287c1a4fbc62",
+    "tooling/metal/direct-a830/meson.build": "0f0963c49e750cc7bdb5fee2b1c09662603e5046af9901af504a583aef196237",
+    "tooling/metal/direct-a830/present/DirectScanoutKernels.metal": "7f962d928772d95d201db0f886948e7661b29845be28720f3b4131ecf3572098",
+    "tooling/metal/direct-a830/render/DirectRenderTests.metal": "212643cf39288cfcfa182e73a028ce1313d5a163218187c3ed5fc82bbf42c7fe",
+    "tooling/metal/direct-a830/render/meson.build": "4ff031af2e2ea9c85dfcb2579ba18b74f6cc699f6b13da461f9237d4d878ea48",
+    "tooling/metal/direct-a830/rt/gpu_bvh.hpp": "516aef63a56dfdbf7e3137aa06709dce0fec4f5a11d252a2ea110fbddbd1665a",
+    "tooling/metal/direct-a830/rt/gpu_bvh_kernels.metal": "80baf04c8b4431f541307c485d851cc5ace19bc5ae6c294498c22877d8b15873",
+    "tooling/metal/direct-a830/rt/intersector.metal": "a3b20286f615b9f8c384944443dd4cc9f8f50fed88996562fdd15a89ee0617fa"
+  },
+  "manifest": {
+    "bytes": 9143,
+    "filename": "piano-mac-prebuilt-0.2.0-dp2.manifest.json",
+    "sha256": "032711bb843ea06cdbc70662dbe319a2baf96f60970d9f83f03dca23d25c78c5"
+  },
+  "members": {
+    "camera/PianoCamera.app/Contents/Info.plist": {
+      "bytes": 1036,
+      "sha256": "22b5b6a695509ced1efa0879005d9bd8e003e03655675525e8d08b34047f7380"
+    },
+    "camera/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
+      "bytes": 1128,
+      "sha256": "7efcda465374b252c50d2aaf1169c099dbcb6744ec1dab8e29ef17316091b25e"
+    },
+    "camera/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension": {
+      "bytes": 148720,
+      "sha256": "92ec258152b9fac65c21ba30acf87eebb6cf03ea0e88cab02eb0e4c14ce9c927"
+    },
+    "camera/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/_CodeSignature/CodeResources": {
+      "bytes": 2200,
+      "sha256": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b"
+    },
+    "camera/PianoCamera.app/Contents/MacOS/PianoCamera": {
+      "bytes": 126976,
+      "sha256": "7ab40f0d420b3ad3545b6bcce8c70f825cb19ad1f72189ffb729cf107b34619a"
+    },
+    "camera/PianoCamera.app/Contents/_CodeSignature/CodeResources": {
+      "bytes": 2899,
+      "sha256": "88646081fa65d07dd2773e529b7d556784b5ebd1b71a508426e7d85a23da827b"
+    },
+    "camera/PianoCameraCapture.app/Contents/Info.plist": {
+      "bytes": 956,
+      "sha256": "a5d10c6c9b9eff583baff0669bc5d4c05aa12f864ae0289cee2450e6bb133788"
+    },
+    "camera/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture": {
+      "bytes": 102896,
+      "sha256": "65fa71b95a5044b019b7348512aacd4d21314bd95646a9d26166116b8b6db651"
+    },
+    "camera/PianoCameraCapture.app/Contents/_CodeSignature/CodeResources": {
+      "bytes": 2200,
+      "sha256": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b"
+    },
+    "camera/cdhashes.json": {
+      "bytes": 1163,
+      "sha256": "767378498e34d1221193d197a94b9c2c1bb87e76186a62133bdd3e8ab5803a69"
+    },
+    "metallib/DirectRenderTests.metallib": {
+      "bytes": 476829,
+      "sha256": "1d3b05feb6ec7a36d38897555d4330671a15bcfdcb79cd067455bbc1f7dd1d0f"
+    },
+    "metallib/DirectScanoutKernels.metallib": {
+      "bytes": 8294,
+      "sha256": "bba11ee15c01ac960fae61b8332cc55f1134c20135e54946672bdfe5adca6282"
+    },
+    "metallib/gaussian_blur.metallib": {
+      "bytes": 4147,
+      "sha256": "f28fcf64843167c3a40af98fa67a1a50d718f1a9cd6d5af635f650e85a79ad80"
+    },
+    "metallib/gb71_compute.metallib": {
+      "bytes": 56786,
+      "sha256": "303c29c31306775719fc98e0311eeb412c047c883480c262a6681d977d2cabe8"
+    },
+    "metallib/generate_mipmaps.metallib": {
+      "bytes": 26022,
+      "sha256": "830addef6143575046848229034a8ef1fe812f65df74de97528dff4f2aefe55f"
+    },
+    "metallib/generic_private.metallib": {
+      "bytes": 2725,
+      "sha256": "d1f3811607cd4549d9c0822841054d0df781f264ff28a251b99a424623879b99"
+    },
+    "metallib/gpu_bvh.metallib": {
+      "bytes": 86635,
+      "sha256": "c51875839af5b8c050d5c5b481148ba383f0762dd52f18fdedf95ab28177f4dc"
+    },
+    "metallib/intersector.metallib": {
+      "bytes": 20161,
+      "sha256": "7cf54aaaf1c4a5f20a955f51743d42121ba3db7ac3bd577c8a340b0bef42ad24"
+    },
+    "metallib/matmul_tiled.metallib": {
+      "bytes": 4306,
+      "sha256": "6e182e3e7aa3594b936514ee6f7057b379d565fc04d335b994ba99e37ae245b6"
+    },
+    "metallib/parallel_reduce.metallib": {
+      "bytes": 3957,
+      "sha256": "c566faf61f5e2ec35b0af66c8c723346bb0dabeecc9d0ac9079bb0b0469a673f"
+    },
+    "metallib/phase2_compute.metallib": {
+      "bytes": 19926,
+      "sha256": "d584925b874031b2121e3a19320ff27cbfd4202705f916197679e95ad25f4208"
+    },
+    "metallib/phase2_textures.metallib": {
+      "bytes": 51580,
+      "sha256": "2b4569e9a575e5da64b812b55de30c4b1e0f280cc58d1b5fdbb590937b4e19b9"
+    },
+    "metallib/tiled_mipmaps.metallib": {
+      "bytes": 5347,
+      "sha256": "c5b972279febbc7bbb916c6a3e907b6d000c496077456c92121b10404bbadcc2"
+    },
+    "metallib/vector_add.metallib": {
+      "bytes": 10635,
+      "sha256": "eda1b3db7dd6afb3ac8e279e605b377f3d5780a9443f01a58400be0494c9a4fc"
+    },
+    "metallib/video_codec.metallib": {
+      "bytes": 49407,
+      "sha256": "434af9ae5f5b7d8ed483feb0e6f47cde236700e93b0e5b15b640e7b3a145419e"
+    }
+  },
+  "targets": [
+    "metallib",
+    "camera"
+  ],
+  "version": "0.2.0-dp2"
+}
