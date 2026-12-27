@@ -143,8 +143,103 @@ static void aicl()
     CHECK(b.count(PIANO_CHG_RERUN_AICL, start) == 1 && !b.count(PIANO_CHG_PPS));
 }
 
+// REVIEW-p4-qc-1227 (HOLD on 1395597da). A session negotiated as QC2 takes 1600 mA once the type reads 3.0, and must come back
+// to its own 1200 mA row when the type does: through a pause, and through refused writes.
+static Bench reclassified()
+{
+    Bench b(qc(PIANO_CHG_T_HVDCP), buck());
+    b.link.cfg.source_max = 1;
+    b.link.syncPpsOption(b.m);
+    b.port.rpBits = 0;
+    CHECK(b.untilOn());
+    b.tick();
+    b.ch.type = PIANO_CHG_T_HVDCP3;
+    b.ticks(2);
+    CHECK(b.icl == 1600 && b.link.st.icl_set == 1600 && b.bus == 9000);
+    return b;
+}
+
+static void qcPause()
+{
+    Bench b = reclassified();
+    b.link.cfg.pause = 1;
+    b.tick();
+    CHECK(!b.enable && b.icl == 1600 && b.bus == 9000);   // the stop alone: the 3.0 row still holds
+    b.ch.type = PIANO_CHG_T_HVDCP;
+    const auto paused = b.writes.size();
+    b.tick();
+    CHECK(b.icl == 1200 && b.link.plan.icl_ma == 1200 && !b.enable && b.bus == 9000);
+    b.ch.type = PIANO_CHG_T_HVDCP3;
+    b.ticks(3);
+    CHECK(b.icl == 1200 && b.count(PIANO_CHG_ICL, paused) == 1);   // a paused vote never goes up
+    b.link.cfg.pause = 0;
+    b.ticks(3);
+    CHECK(b.enable == 1 && b.icl == 1600);
+
+    // The stop goes first, and a tighter retained limit stays.
+    Bench both = reclassified();
+    both.ch.type = PIANO_CHG_T_HVDCP;
+    both.link.cfg.pause = 1;
+    const auto at = both.writes.size();
+    both.tick();
+    CHECK(both.writes[at].property == PIANO_CHG_ENABLE && !both.enable && both.icl == 1200);
+    Bench tight = reclassified();
+    tight.link.st.icl_set = tight.icl = 500;
+    tight.link.cfg.pause = 1;
+    tight.ch.type = PIANO_CHG_T_HVDCP;
+    const auto low = tight.writes.size();
+    tight.ticks(2);
+    CHECK(tight.icl == 500 && !tight.count(PIANO_CHG_ICL, low));
+
+    // The higher vote is still on its way when the pause and the type arrive: one write in flight, then the reduction.
+    Bench late = reclassified();
+    late.link.st.icl_set = 1200;
+    late.link.st.want[PIANO_CHG_S_ICL] = 1600;
+    late.link.st.pending |= 1u << PIANO_CHG_S_ICL;
+    late.link.st.pending_ms[PIANO_CHG_S_ICL] = late.now + 5000;
+    late.link.cfg.pause = 1;
+    late.ch.type = PIANO_CHG_T_HVDCP;
+    const auto flight = late.writes.size();
+    late.tick();
+    CHECK(!late.count(PIANO_CHG_ICL, flight) && late.link.plan.icl_ma == 1200);
+    piano_charge_ack(&late.link.st, PIANO_CHG_ICL, 1600, 0);
+    late.tick();
+    CHECK(late.icl == 1200 && late.link.st.icl_set == 1200);
+}
+
+static void qcRefusedReduction()
+{
+    for (const bool paused : {false, true}) {
+        Bench b = reclassified();
+        b.link.cfg.pause = paused;
+        b.tick();
+        b.refuse.insert(key(PIANO_CHG_ICL, 1200));
+        b.ch.type = PIANO_CHG_T_HVDCP;
+        const auto from = b.writes.size();
+        b.ticks(3);
+        CHECK(b.count(PIANO_CHG_ICL, from) == 3 && b.icl == 1600);
+        b.ticks(5);                                       // 25 s: spaced, not a write every pass
+        CHECK(b.count(PIANO_CHG_ICL, from) == 3);
+        b.refuse.clear();
+        b.ticks(12);
+        CHECK(b.icl == 1200 && b.link.st.icl_set == 1200 && !b.link.st.icl_retry_ms);
+        CHECK(b.count(PIANO_CHG_ICL, from) == 4 && b.bus == 9000);
+    }
+    // The battery current has the same rule.
+    Bench f = reclassified();
+    f.refuse.insert(key(PIANO_CHG_FCC, 2600));
+    f.ch.type = PIANO_CHG_T_HVDCP;
+    f.ticks(4);
+    CHECK(f.fcc == 3600);
+    f.refuse.clear();
+    f.ticks(14);
+    CHECK(f.fcc == 2600 && f.icl == 1200);
+}
+
 int main()
 {
+    qcPause();
+    qcRefusedReduction();
     qcRows();
     pdSelection();
     aicl();

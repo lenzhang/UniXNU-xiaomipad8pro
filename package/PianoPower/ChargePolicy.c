@@ -1863,9 +1863,22 @@ static uint32_t fcc_target(const PianoChargeConfig *c, PianoChargeState *s, uint
     return fcc;
 }
 
+/* A reduction the firmware refused three times (or took and read back higher) is asked again like a stop: until it lands, the
+ * higher limit stays in force at the source. xiaomi_mca.c:2514-2534 keeps its cached input on a failure and so asks again on
+ * the next policy pass; the spacing here is the stop's. */
+static void retry_reduction(PianoChargeState *s, int slot, uint64_t *due, uint64_t now, uint32_t value, int above)
+{
+    if (!above || s->want[slot] != value || s->tries[slot] < TRIES) {*due = 0; return;}
+    if (!*due) {*due = now + STOP_RETRY_MS; return;}
+    if (now < *due) return;
+    *due = 0;
+    s->tries[slot] = s->rewrites[slot] = s->mismatch[slot] = 0;
+}
+
 static void plan_fcc(const PianoChargeConfig *c, PianoChargeState *s, PianoChargePlan *p, uint64_t now, uint32_t fcc, uint32_t full)
 {
     if (!fcc || s->fcc_set == fcc) return;
+    retry_reduction(s, PIANO_CHG_S_FCC, &s->fcc_retry_ms, now, fcc, s->fcc_set > fcc);
     const uint8_t before = p->writes;
     plan_write(c, s, p, now, PIANO_CHG_S_FCC, PIANO_CHG_FCC, fcc, 4);
     if (p->writes != before) {s->fcc_full = full; s->fcc_raise_ms = now + FCC_RAISE_MS;}
@@ -1875,6 +1888,8 @@ static void plan_icl(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
                      uint64_t now, uint32_t icl)
 {
     if (!icl && !in->cp_buck_owned) return;
+    retry_reduction(s, PIANO_CHG_S_ICL, &s->icl_retry_ms, now, icl, s->icl_set > icl ||
+                    ((in->valid & PIANO_CHG_IN_ICL) && in->icl_ma > (int32_t)icl + ICL_SLACK_MA));
     if (s->icl_set == icl && (icl || (s->touched & (1u << PIANO_CHG_S_ICL)))) {
         const int32_t rb = in->icl_ma;
         const int agrees = rb <= (int32_t)icl + ICL_SLACK_MA && rb + ICL_SLACK_MA >= (int32_t)icl;
@@ -2471,6 +2486,15 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         if (!p->own_bus) plan_enable(c, in, s, p, now, 0);
         p->charge = 0;
         p->icl_ma = s->icl_set ? s->icl_set : PIANO_CHG_ICL_DEFAULT;
+        /* The system still draws through the input. A QC source reclassified during the pause carries its own row at the high
+         * bus, so a retained vote (or one still on its way) above that row comes down to it. Never up. */
+        const int live_type = (in->valid & PIANO_CHG_IN_TYPE) ? in->type : s->type;
+        const uint32_t held = (s->pending & (1u << PIANO_CHG_S_ICL)) ? umax(s->icl_set, s->want[PIANO_CHG_S_ICL]) : s->icl_set;
+        if (c->strict_contract && !cp_buck_owns(in) && bus_valid && in->bus_mv >= HV_5V_MAX_MV &&
+            (in->valid & PIANO_CHG_IN_NONPD) && piano_charge_is_qc(live_type) && held > piano_charge_qc_icl_9v(live_type)) {
+            p->icl_ma = umin(p->icl_ma, piano_charge_qc_icl_9v(live_type));
+            plan_icl(c, in, s, p, now, p->icl_ma);
+        }
         p->fcc_ma = s->fcc_set ? s->fcc_set : PIANO_CHG_FCC_DEFAULT;
         p->bus_mv = volt_raised(s) ? HV_MV : 5000;
         s->hold_awake = p->hold_awake = (uint8_t)(c->writes && awake_hold(c, s));
