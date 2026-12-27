@@ -201,6 +201,7 @@ public:
     static OSIterator *getMatchingServices(OSDictionary *) { return new OSIterator; }
 public:
 	explicit IOService(std::string cls) : cls_(std::move(cls)) {}
+    void stop(IOService *) {}
 	~IOService() override
 	{
 		for (auto &kv : props_) {

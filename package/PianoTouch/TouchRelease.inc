@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// HID integration derived from ErhaiTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
+// Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (native touch screen and injection).
+
+// Called once, either before the thread starts or by the exiting worker.
+// The shared summary table and the DMA mapping have kernel lifetime on Piano.
+void PianoTouch::releaseTouch()
+{
+  __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) == this) {
+    __atomic_store_n(&gTouch, nullptr, __ATOMIC_RELEASE);
+    if (gArgs.inject) sysctl_unregister_oid(&gOidTouchInject);
+    sysctl_unregister_oid(&gOidTouchNative);
+  }
+  fMutedDark.stop();
+  fDisplayFollow.stop();
+  if (fPublished) { fPublished->remove(); fPublished = nullptr; }
+  OSSafeReleaseNULL(fEventService);
+  if (fScreen) {
+    fScreen->terminate(kIOServiceSynchronous);
+    OSSafeReleaseNULL(fScreen);
+  }
+  if (fScreenLock) IOLockFree(fScreenLock);
+  if (fUuidLock) IOLockFree(fUuidLock);
+  if (fInjectLock) IOLockFree(fInjectLock);
+  if (fInjectNext) IOFreeData(fInjectNext, sizeof(InjectScript));
+  if (fInjectPlay) IOFreeData(fInjectPlay, sizeof(InjectScript));
+  if (fPin.page) {
+    fPin.mask();
+    if (fPin.ok) {
+      __atomic_store_n(&fPin.s->gpio1[fPin.slot], 0u, __ATOMIC_RELEASE);
+      __atomic_fetch_and(&fPin.s->claimed, ~(1u << fPin.slot), __ATOMIC_RELEASE);
+    }
+    setCtl(kIrq, gPin[kIrq].ctl);
+    for (unsigned i = kMiso; i <= kCs; ++i) {
+      wr32(pinVa(i) + kIo, gPin[i].io & 2u);
+      setCtl(i, gPin[i].ctl);
+    }
+  }
+  for (auto &pin : gPin) {
+    OSSafeReleaseNULL(pin.page.map);
+    pin.page.va = 0;
+  }
+  freeFrameBuffers();
+}
+
+void PianoTouch::stop(IOService *provider)
+{
+  __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  wakeWorker();
+  while (__atomic_load_n(&fRunning, __ATOMIC_ACQUIRE)) IOSleep(1);
+  if (fJoined) PMstop();
+  IOService::stop(provider);
+}

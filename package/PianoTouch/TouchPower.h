@@ -3,23 +3,14 @@
 // (setPowerState off for suspend-to-idle, restart and shutdown; on after them) and the display's (NativeGopDisplay's
 // piano-display-power, which it publishes with piano-backlight=2; absent: on). Portable: tests/touch_host.cpp.
 //   on          frames read and decoded, the touches reported (the frame pace of TouchPace.h)
-//   display off nothing reported (a touch on a dark screen must not click, nor wake it), every contact and touch ended at the
-//               change, the latch looked at once per kMutedReadMs and only announced frames read (never busy: no CPU latency
-//               hold); read errors and watchdog
-//               frames are only counted (a TDDI stops scanning with its panel, Ubuntu: the THP stream stopped at panel disable)
-//   suspended   no frame read at all (the facts give the NT36532E no sleep command of its own: stopping the reads is what stops
-//               the host's work; Ubuntu stopped touch transfers before the SPI bus suspended), the latency hold released, the
-//               TLMM interrupt masked at the pin (touch is no wake source, as in Ubuntu); the thread parked until on
-// On resume or unmute, probe the controller when the display is on. Keep a compatible reference so held fingers can be
-// detected, or relearn if the firmware or geometry changed. If the controller lost state, retry the download.
+//   display off and suspended: cancel input, release the latency hold,
+//   mask delivery and stop SPI. The panel owns power. On the next lit pass
+//   TouchWake reloads SRAM even if passive firmware registers survived.
 #ifndef PIANO_TOUCH_POWER_H
 #define PIANO_TOUCH_POWER_H
 #include <stdint.h>
 
 namespace pianotouch {
-
-constexpr unsigned kResumeDownloads = 2;
-constexpr uint32_t kDisplayPollMs = 250;   // how often the frame thread reads piano-display-power
 
 // Cancel on quiesce or loss. Only an intact decoded frame with clear glass can open the next input epoch.
 struct TouchRearm {
@@ -53,7 +44,7 @@ class PanelPark {
 
 enum class PowerMode : uint8_t { on, displayOff, suspended };
 enum class PowerStep : uint8_t { none, suspend, resume, mute, unmute };
-// The steps that end every contact and cancel every live touch (PianoTouch.cpp powerStep runs lost() for them): the system's sleep
+// The steps that end every contact and cancel every live touch (TouchWorker.inc quiesces on entry to sleep): the system's sleep
 // and the display off (a closed cover turns the display off; a panel park is a mute).
 inline bool powerEndsTouches(PowerStep s) { return s == PowerStep::suspend || s == PowerStep::mute; }
 
@@ -62,7 +53,7 @@ struct TouchPower {
   PowerMode mode = PowerMode::on;
   uint32_t suspends = 0, resumes = 0, mutes = 0, unmutes = 0;
   bool reporting() const { return mode == PowerMode::on; }
-  bool reading() const { return mode != PowerMode::suspended; }
+  bool reading() const { return reporting(); }
   bool muted() const { return mode == PowerMode::displayOff; }
   // display: 1 on, 0 off, -1 unknown (not published: counts as on). The step to act on now, at most one per call.
   PowerStep step(bool systemOff, int display, bool panelOff = false)
@@ -86,14 +77,6 @@ struct TouchPower {
     return PowerStep::none;
   }
 };
-
-// Bound each recovery pass. The frame loop schedules a later attempt if this pass exhausts the budget.
-enum class Restart : uint8_t { keep, download, giveUp };
-inline Restart restartPlan(bool stateKept, unsigned downloadsTried)
-{
-  if (stateKept) return Restart::keep;
-  return downloadsTried < kResumeDownloads ? Restart::download : Restart::giveUp;
-}
 
 }  // namespace pianotouch
 #endif

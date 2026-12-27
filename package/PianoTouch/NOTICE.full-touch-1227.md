@@ -31,3 +31,19 @@ Paths below are relative to the donor root and destinations are under `package/P
   `8f97cc8b3b9c6da303fae35f3aa6edf01cfe1bfb`.
   HID integration derived from ErhaiTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
   Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (package/PianoTouch/PianoTouch.cpp).
+* `drivers/common/touch/TouchWake.h`, `drivers/board/erhai/touch/Nt36536.cpp`,
+  `drivers/board/erhai/touch/Nt36536Protocol.h`,
+  `drivers/board/erhai/touch/tests/irq.cpp`, `drivers/board/erhai/touch/tests/wake.cpp`
+  and watchdog cases from `drivers/board/erhai/touch/tests/protocol.c` become
+  TouchWake.h, TouchPace.h, TouchPower.h, TouchWorker.inc, TouchDisplay.inc, TouchRelease.inc,
+  the PianoTouch.cpp caller and tests/n52_wake.cpp and tests/n52_replay.cpp.
+  Adapted for latched rising GPIO162, Piano panel parking, SE2, retained BOE/CSOT images,
+  THP transport and contact cancellation. No Erhai firmware, pin table or calibration.
+  Revisions `18e2942934df76442f6fd22ffbd19acdff52daba`,
+  `98005ca1dc94e381dcb0234ad8859465f4ebed3b`,
+  `aefa69b9af05ea166fed659c9256b16c5ca5ad5c`,
+  `5dbf2bae8e27441912a5d2ce00cc9386fad90b79`,
+  `6985477dfc03d0dac5a3156eaa3ed6c343ea5886`,
+  `41e71b2fc68bf8139aacbae5b092a8859d279e5a`,
+  `6e349ce1d25dc27604eb2e43131aec78fae0f49e` and
+  `9ba6be7d159a7f8611ff5d8bcb624494ca789f85`.
