@@ -182,8 +182,7 @@ void coldAction(bool wake)
     auto *lock = flipTransactionLock();
     if (lock) {
       IOLockLock(lock);
-      const sleep_scanout::DisplayPolicy policy{true, flipPanelPaused(), dp::dpOwnsDisplayResources() ||
-                                                dp::dpScanoutBlocksDirect(), gEnginesStopped};
+      const sleep_scanout::DisplayPolicy policy{true, flipPanelPaused(), dp::dpOwnsDisplayResources(), gEnginesStopped};
       IOLockUnlock(lock);
       if (gCold.enter(gColdIo, policy, hz)) {
         gEnginesStopped = true;

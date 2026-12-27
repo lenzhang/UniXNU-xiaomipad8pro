@@ -80,7 +80,6 @@ void flipPanelEnd(bool paused)
 bool flipPresentationQuarantined() { return false; }
 namespace pianodpu::dp {
 bool dpOwnsDisplayResources() { return rig->fault == external; }
-bool dpScanoutBlocksDirect() { return false; }
 }
 uint64_t nowUs() { return rig->m.now; }
 uint64_t nowMs() { return nowUs() / 1000; }
