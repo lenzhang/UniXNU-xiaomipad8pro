@@ -73,10 +73,17 @@ NAMDirectBuffer* convertScanout(const NGPSource& input, NGPProduced& out, id<MTL
     const uint64_t length = encode ? image.size_bytes() : f.height * pitch;
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{(__bridge NSString*)kIOSurfaceAllocSize: @(length)});
     if (!surface) return nil;
+    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
+    if (!bytes || IOSurfaceGetAllocSize(surface) < length) {
+        CFRelease(surface);
+        return nil;
+    }
+    // Below coherence level 2, writable imports get their only cache clean at map time.
+    if (encode) std::memset(bytes + compressed.flagsOffset, 0, compressed.flagsBytes);
     const char* error = nullptr;
     auto* product = importSurface(device, surface, error);
     CFRelease(surface);
-    if (!product || product.length < length) return nil;
+    if (!product) return nil;
     // The linear side of Direct's transfer API is CPU-addressable. Only
     // the tiled side needs an Adreno import. Never cache a WAIT address.
     auto* address = reinterpret_cast<void*>(f.address);
@@ -98,8 +105,6 @@ NAMDirectBuffer* convertScanout(const NGPSource& input, NGPProduced& out, id<MTL
     auto transfer = tex::Transfer::region(*texture->layout, 0, 0, 0, 0, 0, f.width, f.height, 1, pitch, pitch * f.height);
     if (transfer.main.flag_bytes != layout.flagsBytes || transfer.backing_end() > tiles.length) return nil;
     transfer.aliased = true;
-    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(product->_iosurface));
-    if (encode) std::memset(bytes + layout.flagsOffset, 0, layout.flagsBytes);
     auto& engine = render::unwrap(gDirectDeviceState->backend->render);
     const auto& storage = render::unwrap(tiles->backing.get());
     // Direct's UBWC upload can be staged. COMPLETE certifies retirement,
