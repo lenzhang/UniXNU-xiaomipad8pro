@@ -27,7 +27,7 @@ index 4a2c58a85..b0b86a4a0 100755
  #       /usr/local/libexec/piano-rotated
  set -eu
 diff --git a/package/PianoAuto/daemon/piano-rotated.m b/package/PianoAuto/daemon/piano-rotated.m
-index dfe0a7d2c..e59ed532b 100644
+index dfe0a7d2c..3e6692e67 100644
 --- a/package/PianoAuto/daemon/piano-rotated.m
 +++ b/package/PianoAuto/daemon/piano-rotated.m
 @@ -1,12 +1,11 @@
@@ -46,16 +46,25 @@ index dfe0a7d2c..e59ed532b 100644
  //   decides  AutoRotate.c over SensorsPolicy's ps_rotation_step, the functions the host tests run;
  //   rotates  WindowServer's own rotation of the panel's display, the one System Settings > Displays > Rotation sets. No public API
  //            sets it (CoreGraphics only reads it: CGDisplayRotation); the setter used is MonitorPanel's (a private framework):
-@@ -23,7 +22,7 @@
- //            (machdep.piano_audio_miplay, root-only) is none of this run's business. Without PianoAudio (unreadable or ENXIO),
- //            or with its MIPLAY off (the read answers -1), the pushes end for the run; a refused write says so and the next
- //            rotation tries again. Nothing of this at level 1 (observe).
+@@ -17,13 +16,12 @@
+ //   tells    PianoTouch the rotation shown (its "piano-touch-rotation" property, TouchRotation.h), never one only asked for;
+ //            and steers the speakers' stereo orientation to the rotation shown: machdep.piano_audio_miplay_rot (PianoAudio's
+ //            user-writable rotation-only sysctl, AudioSpkProt.h's +16 x (r + 1) rotation of the MIPLAY request in force; the
+-//            mapping AutoRotate.c par_audio_rotation) is written when what the display shows changes, so the quad pair the
++//            mapping AutoRotate.c par_audio_rotation) follows the displayed angle on policy events, so the quad pair the
+ //            stereo lands on is the physically left/right one at the next speaker start. That sysctl takes any user's write
+ //            (CTLFLAG_ANYBODY), so both the agent's LoginWindow and Aqua instances steer it; the full request
+-//            (machdep.piano_audio_miplay, root-only) is none of this run's business. Without PianoAudio (unreadable or ENXIO),
+-//            or with its MIPLAY off (the read answers -1), the pushes end for the run; a refused write says so and the next
+-//            rotation tries again. Nothing of this at level 1 (observe).
 -// Nothing runs unless the kernel boot argument piano-rotate is 1 or more (sysctl kern.piano_bootargs):
++//            (machdep.piano_audio_miplay, root-only) is none of this run's business.
++//            An absent control or disabled MIPLAY needs no write. Nothing of this at level 1 (observe).
 +// The default is 3. The merged piano-rotate argument overrides it, including 0 to exit.
  //   piano-rotate=1   observe: inputs and decisions logged, nothing changed
  //   piano-rotate=2   + WindowServer's rotation
  //   piano-rotate=3   + PianoTouch told
-@@ -69,7 +68,6 @@
+@@ -69,7 +67,6 @@
  // NativeGopDisplay's ProductAttributes: ManufacturerID "XMI" (EISA: X=24, M=13, I=9), ProductID 0x8750.
  // With native-gop-display-builtin=1, macOS 27.3 SkyLight synthesizes the internal fallback identity 0x610 / 0x756e6b6e ("unkn").
  static const uint32_t kPanelVendor = (24u << 10) | (13u << 5) | 9u, kPanelModel = 0x8750;
@@ -63,7 +72,7 @@ index dfe0a7d2c..e59ed532b 100644
 
  static os_log_t gLog;
  static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
-@@ -130,6 +128,12 @@ static long bootNumber(const char *name, long fallback, long lo, long hi)
+@@ -130,6 +127,12 @@ static long bootNumber(const char *name, long fallback, long lo, long hi)
      return n < lo ? lo : n > hi ? hi : n;
  }
 
@@ -76,7 +85,7 @@ index dfe0a7d2c..e59ed532b 100644
  static void configure(ParConfig *c)
  {
      par_defaults(c);
-@@ -171,7 +175,7 @@ static CGDirectDisplayID panelDisplay(void)
+@@ -171,7 +174,7 @@ static CGDirectDisplayID panelDisplay(void)
          if (vendor == kPanelVendor && model == kPanelModel) {
              exact = d;
              ++exactMatches;
@@ -85,7 +94,7 @@ index dfe0a7d2c..e59ed532b 100644
              builtin = d;
              ++builtinMatches;
          }
-@@ -336,21 +340,27 @@ static int readEdge(io_service_t s)
+@@ -336,21 +339,27 @@ static int readEdge(io_service_t s)
      return edge;
  }
 
@@ -126,7 +135,43 @@ index dfe0a7d2c..e59ed532b 100644
  }
 
  // Three failures at one angle end retries until the angle or the service changes.
-@@ -416,10 +426,8 @@ static void pushAudio(int degrees)
+@@ -382,29 +391,19 @@ static int pushTouch(int degrees)
+ // ------------------------------------------------------------------------------------------------------------- the speakers' orientation
+ // PianoAudio takes a new rotation at its next speaker start, so it follows the rotation shown (never one only asked for):
+ // machdep.piano_audio_miplay_rot carries the rotation alone (0..3, or -1 while MIPLAY is off), and the kext keeps the perf and
+-// pregain bits of the request in force (AudioLive.c audio_live_miplay_rotation_select). Fail-safe, one attempt and one line per
+-// rotation change: the sysctl unreadable (no PianoAudio) or its read -1 (MIPLAY off) ends this run's pushes; a refused write just
+-// says so, and the next rotation tries again. The read also makes the writes idempotent: only a rotation not in force is sent.
++// pregain bits of the request in force (AudioLive.c audio_live_miplay_rotation_select).
++// AudioDsp registers this control after the live handoff. Compare against the active request on each policy event:
++// it may have appeared since login, or another session may have steered the speakers in the meantime.
+ #define AUDIO_MIPLAY_ROT_SYSCTL "machdep.piano_audio_miplay_rot"
+-static int gAudioAbsent, gAudioOff;
+
+ static void pushAudio(int degrees)
+ {
+-    if (gAudioAbsent || gAudioOff || !par_valid_degrees(degrees)) return;
++    if (!par_valid_degrees(degrees)) return;
+     const int rotation = par_audio_rotation(degrees);
+     int current = 0;
+     size_t size = sizeof current;
+-    if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, &current, &size, NULL, 0) != 0 || size != sizeof current) {
+-        gAudioAbsent = 1;
+-        note(AUDIO_MIPLAY_ROT_SYSCTL " is not readable (%s): the speakers keep their orientation this run", strerror(errno));
+-        return;
+-    }
+-    if (current < 0) {   // MIPLAY off: the rotation sysctl never turns it on
+-        gAudioOff = 1;
+-        note(AUDIO_MIPLAY_ROT_SYSCTL " is %d: MIPLAY off; the speakers keep their orientation", current);
+-        return;
+-    }
+-    if (current == rotation) return;   // already at the rotation shown
++    if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, &current, &size, NULL, 0) != 0 || size != sizeof current) return;
++    if (current < 0 || current == rotation) return;   // MIPLAY off, or already at the rotation shown
+     int value = rotation;
+     if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, NULL, NULL, &value, sizeof value) != 0) {
+         note(AUDIO_MIPLAY_ROT_SYSCTL " = %d refused (%s): the speakers keep their orientation", rotation, strerror(errno));
+@@ -416,10 +415,8 @@ static void pushAudio(int degrees)
 
  // ------------------------------------------------------------------------------------------------------------- the policy
  static const uint64_t kCoverReadbackMs = 1000;
@@ -138,7 +183,7 @@ index dfe0a7d2c..e59ed532b 100644
  static int gInPolicy, gAgain, gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2;
  static CGDirectDisplayID gLastDisplay;
  static const char *gLastWhy;
-@@ -441,7 +449,7 @@ static void schedule(uint64_t deadline)
+@@ -441,7 +438,7 @@ static void schedule(uint64_t deadline)
  static int coverReadbackWanted(int can)
  {
      return can && gAgent.cfg.cover_lock == PAR_LOCK_HOLD && gAgent.cover == PAR_COVER_ATTACHED &&
@@ -147,7 +192,23 @@ index dfe0a7d2c..e59ed532b 100644
  }
 
  static void schedulePolicy(uint64_t now, int can)
-@@ -547,38 +555,11 @@ static void readInputs(int active)
+@@ -472,7 +469,6 @@ static void runPolicy(void)
+             gLastDisplay = display;
+             gLastShown = shown;
+             gTouchFailures = 0;
+-            if (gLevel >= 2) pushAudio(shown);   // the speakers follow what is shown (also a rotation made by someone else)
+         }
+         can = gLevel >= 2 && gMp.ready && active;
+         readInputs(active);
+@@ -498,6 +494,7 @@ static void runPolicy(void)
+         }
+         if (!gAgain) break;
+     }
++    if (gLevel >= 2) pushAudio(gLastShown);   // once per event, after reading back the displayed angle
+     gInPolicy = 0;
+     const uint64_t now = nowMs();
+     if (!coverReadbackWanted(can)) {
+@@ -547,38 +544,11 @@ static void readInputs(int active)
      if (cover != gLastCover) {
          note("keyboard cover %s", coverName(cover));
          gLastCover = cover;
@@ -186,7 +247,7 @@ index dfe0a7d2c..e59ed532b 100644
  static void reloadPrefs(void)
  {
      CFPreferencesAppSynchronize(CFSTR(APP));
-@@ -612,26 +593,22 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
+@@ -612,26 +582,22 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
      if (service != w->service) return;
      if (type == kIOMessageServiceIsTerminated) {
          note("%s went away", w->cls);
@@ -222,7 +283,7 @@ index dfe0a7d2c..e59ed532b 100644
      } else if (w == &gTouch) {
          gTouchFailures = 0;
          gAgent.touch = -1;
-@@ -710,10 +687,9 @@ static void unwatchSignal(dispatch_source_t source, int sig, const struct sigact
+@@ -710,10 +676,9 @@ static void unwatchSignal(dispatch_source_t source, int sig, const struct sigact
 
  static void unwatch(Watched *w)
  {
@@ -235,7 +296,7 @@ index dfe0a7d2c..e59ed532b 100644
  }
 
  static int runDaemon(void)
-@@ -722,23 +698,18 @@ static int runDaemon(void)
+@@ -722,23 +687,18 @@ static int runDaemon(void)
          (void)t;
          runPolicy();
      });
@@ -261,7 +322,7 @@ index dfe0a7d2c..e59ed532b 100644
          CFRunLoopRun();
          gRunning = 0;
          if (displayToken >= 0) notify_cancel(displayToken);
-@@ -748,11 +719,6 @@ static int runDaemon(void)
+@@ -748,11 +708,6 @@ static int runDaemon(void)
      } else {
          note("could not set up rotation timers, signal handlers or display notifications");
      }
@@ -273,7 +334,7 @@ index dfe0a7d2c..e59ed532b 100644
      if (gTimer) {
          CFRunLoopTimerInvalidate(gTimer);
          CFRelease(gTimer);
-@@ -770,7 +736,7 @@ static void probe(void)
+@@ -770,7 +725,7 @@ static void probe(void)
      CGDirectDisplayID ids[8];
      uint32_t n = 0;
      if (CGGetOnlineDisplayList(8, ids, &n) != kCGErrorSuccess) n = 0;
@@ -282,7 +343,7 @@ index dfe0a7d2c..e59ed532b 100644
             gTestEdges);
      const CGDirectDisplayID d = panelDisplay();
      for (uint32_t i = 0; i < n; ++i) {
-@@ -788,7 +754,6 @@ static void probe(void)
+@@ -788,7 +743,6 @@ static void probe(void)
                 display ? ((int (*)(id, SEL))objc_msgSend)(display, gMp.get) : -1, mpBool(display, gMp.sensor, -1));
      }
      long v = -1;
@@ -290,7 +351,7 @@ index dfe0a7d2c..e59ed532b 100644
      long level = 0, seq = -1;
      printf("  PianoSensors: %s, level %ld, %s %s, %s %ld\n", gSensors.service ? "found" : "not found",
             readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) ? level : 0L, EDGE_PROPERTY,
-@@ -869,9 +834,9 @@ int main(int argc, char **argv)
+@@ -869,9 +823,9 @@ int main(int argc, char **argv)
              }
          }
          readBootArgs();
@@ -303,7 +364,7 @@ index dfe0a7d2c..e59ed532b 100644
          }
          ParConfig config;
 diff --git a/package/PianoAuto/tests/daemon_boot.m b/package/PianoAuto/tests/daemon_boot.m
-index 882948b19..0ae0ffb0d 100644
+index 882948b19..08cea4237 100644
 --- a/package/PianoAuto/tests/daemon_boot.m
 +++ b/package/PianoAuto/tests/daemon_boot.m
 @@ -1,5 +1,10 @@
@@ -374,8 +435,75 @@ index 882948b19..0ae0ffb0d 100644
      CHECK(service == 1 && CFEqual(key, CFSTR(COVER_PROPERTY)) && !options);
      return CFNumberCreate(allocator, kCFNumberIntType, &cover_attached);
  }
-@@ -555,6 +603,32 @@ static void test_agent(void)
-     CHECK(gAgent.shown == 90 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 8);   // absent: latched too
+@@ -502,9 +550,8 @@ static void test_agent(void)
+     fire_policy_timer();
+     expect_policy_idle();
+
+-    // Fail-safe: MIPLAY off (the read answers -1: the agent never turns it on), an unusable request in force and a refused
+-    // write (one line and a retry at the next rotation: a refusal does not disable the agent), and the sysctl absent (no
+-    // PianoAudio: latched for the run) — each gets one look per shown change, a line at most, and the rotations go on.
++    // The MIPLAY sysctl can arrive after login. Never turn on MIPLAY, and check
++    // its current rotation again on real events even if the panel did not move.
+     const int safe_writes = audio_writes, safe_reads = audio_reads, safe_attempts = audio_attempts;
+     panel_angle = 180;
+     audio_miplay = 0;   // MIPLAY off
+@@ -514,31 +561,30 @@ static void test_agent(void)
+     panel_angle = 270;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 1);   // off: latched after the first look
+-    gAudioOff = 0;   // white-box: the next failure kind in a fresh agent run
++    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 2);
+     audio_miplay = 9;   // an unusable request in force: the read still decodes a rotation (Android's 1), the write is refused
+     panel_angle = 0;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 2 && audio_attempts == safe_attempts);
++    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 3 && audio_attempts == safe_attempts);
+     panel_angle = 180;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 3 && audio_attempts == safe_attempts + 1);
++    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 4 && audio_attempts == safe_attempts + 1);
+     panel_angle = 270;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 4 && audio_attempts == safe_attempts + 2);
++    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 5 && audio_attempts == safe_attempts + 2);
+     audio_miplay = 33;
+     audio_refuses = 1;
+     panel_angle = 0;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 5 && audio_attempts == safe_attempts + 2);
++    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 6 && audio_attempts == safe_attempts + 2);
+     panel_angle = 180;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 6 && audio_attempts == safe_attempts + 3);
++    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 7 && audio_attempts == safe_attempts + 3);
+     audio_refuses = 0;
+     panel_angle = 270;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+@@ -548,13 +594,47 @@ static void test_agent(void)
+     panel_angle = 0;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 8);
++    CHECK(gAgent.shown == 0 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 9);
+     panel_angle = 90;
+     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
+     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+-    CHECK(gAgent.shown == 90 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 8);   // absent: latched too
++    CHECK(gAgent.shown == 90 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 10);
++    audio_absent = 0;
++    runPolicy();
++    CHECK(audio_writes == safe_writes + 2 && audio_miplay == 17);
++    runPolicy();
++    CHECK(audio_writes == safe_writes + 2);  // already current
++    audio_miplay = 33;   // another console session steered the speakers
++    runPolicy();
++    CHECK(audio_writes == safe_writes + 3 && audio_miplay == 17);
      expect_policy_idle();
 
 +    // Drive the actual matching and interest callbacks with overlapping/stale messages.
@@ -407,7 +535,16 @@ index 882948b19..0ae0ffb0d 100644
      gRunning = 0;
      CFRunLoopTimerInvalidate(gTimer);
      CFRelease(gTimer);
-@@ -588,7 +662,8 @@ static void test_stop_signal(int sig)
+@@ -562,7 +642,7 @@ static void test_agent(void)
+     CFRelease(published_edge);
+     CFRelease(cached_edge);
+     puts("PASS daemon policy: preferences, four angles, edge bounce, cover recovery, display replacement, detach race, idle and "
+-         "the audio steering (rotation follows shown, idempotent, MIPLAY off/unusable/refused/absent fail-safes)");
++         "the audio steering (rotation follows shown, idempotent, MIPLAY off/unusable/refused/absent and return)");
+ }
+
+ static void test_stop_signal(int sig)
+@@ -588,7 +668,8 @@ static void test_stop_signal(int sig)
  int main(void)
  {
      strcpy(merged, "piano-auto-rotate=0 piano-rotated=3 piano-rotate-test=1");
@@ -417,7 +554,7 @@ index 882948b19..0ae0ffb0d 100644
      strcpy(merged, "piano-rotate=2 piano-rotate=0");
      expect_off();
      strcpy(merged, "piano-rotate=2junk");
-@@ -618,8 +693,9 @@ int main(void)
+@@ -618,8 +699,9 @@ int main(void)
      readBootArgs();
      CHECK(bootNumber("piano-rotate", 0, 0, 3) == 1 && legacy_reads == 1);
      merged_error = EPERM;
@@ -429,7 +566,7 @@ index 882948b19..0ae0ffb0d 100644
 
      CHECK(panelDisplay() == 0);               // external-only configuration
      char why[100];
-@@ -647,7 +723,7 @@ int main(void)
+@@ -647,7 +729,7 @@ int main(void)
      CHECK(degreesShown(panelDisplay()) == -1);
      gDisplayOverride = 1;
      CHECK(panelDisplay() == 1);
