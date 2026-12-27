@@ -114,4 +114,3 @@ def installed_identity(data):
         return identity.render(values)
     except ValueError:
         return None
-

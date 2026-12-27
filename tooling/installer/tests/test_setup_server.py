@@ -124,7 +124,7 @@ class Protocol(Case):
         reboots, marks = [], []
         release = Release(t)
         server, sent = self.server(t, net, release, reboot=reboots.append, mark=lambda: marks.append(1))
-        secret = 'quoted"\\value'
+        secret = 'quoted"\\value'   # privacy-scan: ok (made up)
         actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
                    dict(action='layout', id='android-linux-macos', region='ja_JP', sizes=dict(android=100, linux=40, shared=8)),
                    dict(action='account', user='Bad', password=secret, confirm=secret),

@@ -248,7 +248,7 @@ class Transactions(Case):
         with self.assertRaises(Stop):
             app.run()
         release = Release(t)
-        self.app(t, 'install', 'macos', release, region='ja_JP', account=dict(user='me', password='secret')).run()
+        self.app(t, 'install', 'macos', release, region='ja_JP', account=dict(user='me', password='secret')).run()   # privacy-scan: ok
         self.assertIn('locale = "ja_JP"', release.recipes[0])
         self.assertFalse([name for name, data in t.files().items() if b'secret' in data])
         self.check(t, 'macos')
