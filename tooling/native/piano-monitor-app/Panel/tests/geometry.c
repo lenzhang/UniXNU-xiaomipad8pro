@@ -2,6 +2,28 @@
 #include "PanelLayout.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+
+// Render a vertical scanline through the last occupied column. The document is
+// clipped below the header, translated only by the scroll origin, then scaled.
+static void render(PanelViewport v, unsigned scale, double lastTop, double lastBottom) {
+    unsigned char line[3200] = {0};
+    unsigned header = kContentTop * scale;
+    unsigned height = (unsigned)(v.height * scale);
+    assert(height <= sizeof(line));
+    memset(line, 'T', header);
+    double start = fmax(lastTop - v.offset, 0);
+    double end = fmin(lastBottom - v.offset, v.clip);
+    if (end > start) {
+        unsigned first = header + (unsigned)(start * scale);
+        unsigned bottom = header + (unsigned)(end * scale);
+        assert(first >= header && bottom <= height);
+        memset(line + first, 'B', bottom - first);
+        assert(line[bottom - 1] == 'B');
+    }
+    assert(line[0] == 'T' && line[header - 1] == 'T');
+    if (v.offset + v.clip == v.document) assert(end > start && end == lastBottom - v.offset);
+}
 
 int main(void) {
     unsigned cases = 0;
@@ -34,10 +56,18 @@ int main(void) {
                     assert(v.document == y + kPadX && v.clip + kContentTop == v.height);
                     PanelViewport end = panelViewport(y,height,v.document);
                     assert(end.offset >= 0 && end.offset + end.clip == end.document);
+                    // Last switch button, pending-only card, or end of expanded details.
+                    double top = card ? last : y - kToggleHeight;
+                    double bottom = y;
                     if (count) {
                         PanelBox b = panelSwitchButton(count-1,count,pending);
-                        assert(last + b.y + b.h <= end.offset + end.clip);
+                        top = last + b.y;
+                        bottom = top + b.h;
                     }
+                    render(v, scale, top, bottom);
+                    render(end, scale, top, bottom);
+                    // The bottom action of Customize has the same document and independent origin.
+                    render(panelViewport(y,height,y+kPadX), scale, y-kToggleHeight, y);
                     PanelViewport shrink = panelViewport(closed,height,end.offset);
                     assert(shrink.offset + shrink.clip <= shrink.document);
                     assert(panelViewport(y,height,end.offset).offset == end.offset);
@@ -46,5 +76,5 @@ int main(void) {
             }
         }
     }
-    printf("PASS %u layout models\n", cases);
+    printf("PASS %u layout models (three scanlines per case)\n", cases);
 }
