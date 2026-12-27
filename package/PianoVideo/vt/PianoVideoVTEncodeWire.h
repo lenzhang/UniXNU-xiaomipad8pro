@@ -460,6 +460,7 @@ inline void derive(const Hints &h, enc::Settings &s)
 {
   s.fps = derivedFps(h);
   s.rc = stagedRc(h);
+  s.fastCq = h.realTime || h.speed;
   s.quality = h.qualitySet ? h.qualityPct : 0;
   const unsigned index = h.profileSet && h.profile < profileLevelCount(s)
                            ? h.profile : defaultProfileLevel(s.codec);

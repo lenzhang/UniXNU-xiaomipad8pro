@@ -11,3 +11,13 @@ ae8ab0c391981b0595fc25b262af57fe7730cb72 VideoHfi.h, VideoEncSession.h and tests
 Queue read, paired START and failure cases -> VideoHfi.h, VideoEncodeSession.h,
 tests/full_session_queue_host.cpp. Retain Piano's interrupt wait, epoch routing,
 per-buffer views, direct input pins, STOP/CLOSE fences and existing OPEN protocol.
+
+6a9c5ee23523422a3bcc84669dac3b2a227f62e5 VideoEncGeometry.h, VideoEncSession.h
+ccf606a77484399b5a5483711eadbf17411b1945 HEVC line and tier
+19da26d859772f3f2cf278840e3f463c271dd984 Main10 stride, bitstream and LUT, large RAW count
+ae8ab0c391981b0595fc25b262af57fe7730cb72 four pipes, VBR and tests/enc_host.cpp
+4ff219bd14aca87554156293d5f848cc35ebe2de DCI geometry vectors
+-> VideoEncode.h, VideoEncodeSession.h, VideoEncodeHEVC.h, vt/PianoVideoVTEncoder.h,
+vt/PianoVideoVTEncodeWire.h and tests/full_session_geometry_host.cpp.
+Retain Piano's guarded arena, existing AVC and Main10 LINE math, padded coded
+BIN sizes, VPSS on unequal dimensions and the live rate and GOP property ports.

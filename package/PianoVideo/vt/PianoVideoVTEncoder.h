@@ -176,7 +176,7 @@ struct EncoderSession {
     // The full geometry closes at reserve time: the rate control picks the stage
     // and the BIN size, and the 10-bit lane (Main10 + P010) doubles the raw stride.
     enc::Geometry next;
-    if (!next.configure(width, height, settings.codec, settings.rc, settings.tenBit)) return false;
+    if (!next.configure(width, height, settings.codec, settings.rc, settings.tenBit, settings.fastCq)) return false;
     if (geometry.rawBytes && (geometry.rawBytes != next.rawBytes || geometry.bitstreamBytes != next.bitstreamBytes))
       freeBuffers();
     geometry = next;

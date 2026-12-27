@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// SM8750 encoder geometry and properties adapted from VideoEncGeometry.h and VideoEncSession.h (UPSTREAM-full-session-1227).
 // PianoVideo E1 (piano-video-enc=1) and the VT encoder: the portable half of one bounded native H.264/HEVC encode session on
 // Iris (VPU35, HFI gen2). Portable (host tests in tests/enc_host.cpp and tests/enc_hevc_host.cpp).
 //
@@ -109,7 +111,7 @@ inline bool hevcBootEnabled(const char *args)
 enum : uint32_t {
   PropCodec = 0x03000100, PropColorFormat = 0x03000101, PropBitstreamResolution = 0x03000103, PropStride = 0x03000104,
   PropCrop = 0x03000105, PropProfile = 0x03000107, PropLevel = 0x03000108, PropStage = 0x0300010a, PropFrameRate = 0x0300010c,
-  PropBitDepth = 0x0300010f, PropCabac = 0x03000121, PropHostMaxCount = 0x03000123, PropDeblockingMode = 0x03000129,
+  PropTier = 0x03000109, PropPipe = 0x0300010b, PropCabac = 0x03000121, PropHostMaxCount = 0x03000123, PropDeblockingMode = 0x03000129,
   PropRateControl = 0x0300012a, PropTimeDeltaBasedRateControl = 0x0300012b, PropIrRandomPeriod = 0x03000131,
   PropTotalBitrate = 0x0300013b, PropRequestSyncFrame = 0x03000145, PropMaxGopFrames = 0x03000146, PropMaxBFrames = 0x03000147,
   PropQualityMode = 0x03000148, PropSeqHeaderMode = 0x03000149, PropFlip = 0x0300014c, PropColorInfo = 0x03000155,
@@ -146,7 +148,12 @@ constexpr uint32_t maxHfiBitrate(uint32_t codec, uint32_t profile)
   return codec == CodecEncodeHevc ? kHevcMaxBitrateHardware
                                   : entropyCabac(codec, profile) ? kAvcMaxBitrateCabac : kAvcMaxBitrateCavlc;
 }
-constexpr uint32_t stageFor(uint32_t rc) { return rc == RcCbrCfr ? Stage1 : Stage2; }
+// Keep VBR on stage 2 even for a real-time stream. Wide CQ doubles the BIN
+// estimate and needs the single group, as in SM8750 EncSettings::toHfiParams.
+constexpr uint32_t stageFor(uint32_t rc, uint32_t w = 0, uint32_t h = 0, bool fastCq = false)
+{
+  return rc == RcCbrCfr || (rc == RcCq && (fastCq || uint64_t(w) * h > 1920ull * 1080)) ? Stage1 : Stage2;
+}
 constexpr uint32_t HostMaxCount = 64, ComvCount = 4;   // BUFFER_HOST_MAX_COUNT and the COMV count the session sends
 // HFI encoder buffer types (DPB is the SCRATCH_2 reconstruction allocation).
 enum : uint32_t { BufBitstream = 1, BufRaw = 2, BufDpb = 6, BufBin = 7, BufLine = 8, BufArp = 9, BufComv = 10, BufNonComv = 11, BufVpss = 13 };
@@ -251,6 +258,12 @@ constexpr uint32_t lineSize(uint32_t w, uint32_t h, uint32_t lcu = 16, uint32_t 
   const uint32_t t4 = (((m * 2 + 3) >> 2) << 4) + 256, l4 = (((8192 + 3) >> 2) << 5) + 64;
   const uint32_t t2 = (((m + 3) >> 2) << 4) + 256, l2 = (((m * 2 + 3) >> 2) << 5) + 64;
   const uint32_t vpss = align((l4 + l2) * 2 * pipes + (t4 + t2) * 2 + ((wc + 1) << 3) + (hc << 3) * pipes, 256);
+  if (hevc && !tenBit) {
+    return align((wc / 32) * 32, 256) + align((wc / 32) * 16, 256) +
+           align((wc / 32) * 128, 256) * 2 + align((wc / 32) * 256, 256) * 2 +
+           align((hc / 32) * 128, 256) * pipes + align((hc / 32) * 32, 256) * pipes +
+           align((hc / 32) * 64, 256) * pipes + align(wc * 4, 256) * 4 + vpss;
+  }
   return 2 * align(wc, 256) + data + leftCtrl + leftRecon + topFe + leftFe * pipes + metaY + metaUv + reconPix + sde + saoTop + vpss;
 }
 // hfi_ubwc metadata (NV12C tiles 32x8) and one picture's reconstruction (size_enc_ref_buffer + metadata).
@@ -321,12 +334,16 @@ constexpr bool admittedDepthPair(uint32_t codec, uint32_t profile, bool tenBit)
 // ---------------------------------------------------------------------------------------------------------- the geometry
 // Input NV12 (or P010) as iris_venc_s_fmt_input makes it; the coded size the bitstream port is told (codec-aligned) and the
 // crop that brings it back to w x h. All internal sizes are the pure functions above at the coded dimensions.
+constexpr unsigned kRaws = 4, kBitstreams = 4;
 struct Geometry {
   uint32_t width = 0, height = 0, stride = 0, scanlines = 0, uvScanlines = 0, uvOffset = 0, rawBytes = 0, bitstreamBytes = 0;
   uint32_t codedWidth = 0, codedHeight = 0;
+  uint32_t stage = Stage2;
+  unsigned rawSlots = kRaws;
   bool tenBit = false;
   Internal internal = {};
-  constexpr bool configure(uint32_t w, uint32_t h, uint32_t codec = CodecEncodeAvc, uint32_t rc = RcVbrCfr, bool ten = false)
+  constexpr bool configure(uint32_t w, uint32_t h, uint32_t codec = CodecEncodeAvc, uint32_t rc = RcVbrCfr, bool ten = false,
+                           bool fastCq = false)
   {
     *this = Geometry{};
     // The hardware envelope itself (the vendor XML minimums, the per-session MBpf ceiling): outside it no
@@ -334,6 +351,9 @@ struct Geometry {
     if (!admittedDimension(codec, w, h)) return false;
     const uint32_t lcu = kLcu(codec);
     tenBit = ten;
+    stage = stageFor(rc, w, h, fastCq);
+    // Two large P010 inputs leave space for the TP10 reconstruction pool.
+    if (ten && uint64_t(w) * h > uint64_t(kNarrowWidth) * kNarrowHeight) rawSlots = 2;
     width = w;
     height = h;
     if (ten) {   // iris_yuv_buffer_size_p010
@@ -356,16 +376,19 @@ struct Geometry {
     if (aw * ah > 4096u * 2176u) bits >>= 3;
     else if (aw * ah > 1280u * 720u) bits >>= 2;
     if ((rc == RcCq || rc == RcOff) && bits < yuv) bits <<= 1;
+    if (ten) bits += bits >> 2;   // HFI_BUFFER_BITSTREAM_ENC is_ten_bit
     bitstreamBytes = align(bits, 4096);
     const uint32_t hevc = codec == CodecEncodeHevc;
-    internal.bin = binSize(codedWidth, codedHeight, rc, stageFor(rc), lcu);
+    internal.bin = binSize(codedWidth, codedHeight, rc, stage, lcu);
     internal.comv = comvSize(codedWidth, codedHeight, lcu, hevc);
     internal.nonComv = nonComvSize(codedWidth, codedHeight, lcu, hevc);
+    if (hevc && ten) internal.nonComv += 8192;  // HDR10_LUT_TBL_SIZE (2 x 1024 x 4)
     internal.line = lineSize(codedWidth, codedHeight, lcu, hevc, ten);
     internal.dpb = reconSize(codedWidth, codedHeight, ten);
-    internal.vpss = vpssSize(stride, scanlines, codedWidth, codedHeight, ten);
+    internal.vpss = vpssSize(pixelStride(), scanlines, codedWidth, codedHeight, ten);
     return true;
   }
+  constexpr uint32_t pixelStride() const { return tenBit ? stride / 2 : stride; }
   uint32_t rawResolution() const { return width << 16 | height; }
   uint32_t codedResolution() const { return codedWidth << 16 | codedHeight; }
   uint32_t codedCrop() const { return (codedWidth - width) << 16 | (codedHeight - height); }
@@ -389,7 +412,7 @@ struct Settings {
   uint32_t transfer = 0, primaries = 0, matrixCoeff = 0;   // 0 = the unspecified limited contract
   unsigned frames = 10;
   uint32_t codec = CodecEncodeAvc;
-  bool tenBit = false, fullRange = false;
+  bool tenBit = false, fullRange = false, fastCq = false;
 };
 
 // The native session's envelope: fps 1..60, RC VBR/CBR/CQ (OFF refused), the profile/level/entropy tables, bitrate at the
@@ -423,16 +446,15 @@ struct Script {
     if (n < sizeof p / sizeof p[0]) p[n++] = Prop{id, port, payload, words, {a, b}};
   }
 };
-// sm8550_venc_input_config_params, on the raw port. The 10-bit lane (machdep.piano_video_enc_10bit) sets P010 and the
-// bit-depth property; both ids are in the gen2 header (iris_hfi_gen2_defines.h:43,53).
+// LINEAR_STRIDE_SCANLINE counts pixels. On Iris 3.5 P010 and Main10 select 10-bit
+// encode together. LUMA_CHROMA_BIT_DEPTH belongs to the decoder.
 inline Script inputConfig(const Geometry &g, uint32_t color = kColorInfoUnspecified)
 {
   Script s;
   s.add(PropColorFormat, PortRaw, PayloadEnum, g.tenBit ? ColorP010 : ColorNv12);
   s.add(PropRawResolution, PortRaw, Payload32Packed, g.rawResolution());
   s.add(PropCrop, PortRaw, Payload64Packed, 0, 2, 0);
-  s.add(PropStride, PortRaw, Payload64Packed, g.stride << 16 | g.scanlines, 2, g.stride << 16 | g.scanlines / 2);
-  if (g.tenBit) s.add(PropBitDepth, PortRaw, PayloadU32, BitDepth10);
+  s.add(PropStride, PortRaw, Payload64Packed, g.pixelStride() << 16 | g.scanlines, 2, g.pixelStride() << 16 | g.uvScanlines);
   s.add(PropColorInfo, PortRaw, Payload32Packed, color);
   return s;
 }
@@ -448,14 +470,16 @@ inline Script outputConfig(const Geometry &g, const Settings &c)
 // iris_set_properties' encoder capability loop (cap enum order; each distinct property once, with the port its flags select:
 // INPUT_PORT first, then OUTPUT_PORT, else none). Setters that send nothing with these values are left out (min/max/frame QP
 // without a client value under VBR/CQ, rotation 0, LTR count 0, layers off).
-inline Script capabilities(const Settings &c)
+inline Script capabilities(const Settings &c, const Geometry &g)
 {
   Script s;
   s.add(PropProfile, PortBitstream, PayloadEnum, c.profile);
   s.add(PropLevel, PortBitstream, PayloadEnum, c.level);
   s.add(PropHostMaxCount, PortRaw, PayloadU32, HostMaxCount);
   s.add(PropHostMaxCount, PortBitstream, PayloadU32, HostMaxCount);
-  s.add(PropStage, PortNone, PayloadU32, stageFor(c.rc));
+  if (c.codec == CodecEncodeHevc) s.add(PropTier, PortBitstream, PayloadEnum, 0);
+  s.add(PropStage, PortNone, PayloadU32, g.stage);
+  s.add(PropPipe, PortNone, PayloadU32, kPipes);
   s.add(PropSeqHeaderMode, PortBitstream, PayloadEnum, HeaderJoined);
   s.add(PropTotalBitrate, PortRaw, PayloadU32, c.bitrate > maxHfiBitrate(c.codec, c.profile) ? maxHfiBitrate(c.codec, c.profile) : c.bitrate);
   s.add(PropRateControl, PortBitstream, PayloadEnum, c.rc);
@@ -474,8 +498,7 @@ inline Script capabilities(const Settings &c)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the arena
-// The shared V4 arena maps four buffers per external queue, session ARP, and both per-port internal tables.
-constexpr unsigned kRaws = 4, kBitstreams = 4;
+// One session ARP, both scratch tables, RAW input and four BITSTREAM outputs.
 inline bool buildLayout(session::Layout &l, const Geometry &g)
 {
   l.used = l.bytes = l.split = l.base2 = l.surfaceStart = 0;
@@ -483,7 +506,7 @@ inline bool buildLayout(session::Layout &l, const Geometry &g)
   l.base = session::kArenaBase;
   l.general = l.hevc = l.vp9 = l.av1 = l.avcWide = false;
   if (!g.width) return false;
-  for (unsigned i = 0; i < kRaws; ++i)
+  for (unsigned i = 0; i < g.rawSlots; ++i)
     if (!l.add(BufRaw, i, g.rawBytes, PortRaw)) return false;
   for (unsigned i = 0; i < kBitstreams; ++i)
     if (!l.add(BufBitstream, i, g.bitstreamBytes, PortBitstream)) return false;
@@ -517,6 +540,11 @@ inline const char *bufferName(uint32_t type)
 constexpr Geometry kWorst = [] {
   Geometry g;
   g.configure(4096, 2160, CodecEncodeAvc, RcCq);
+  return g;
+}();
+constexpr Geometry kWorstMain10 = [] {
+  Geometry g;
+  g.configure(4096, 2160, CodecEncodeHevc, RcCq, true);
   return g;
 }();
 // The qualified 1080p reference geometries (the E1/E2 shapes every other size must match in kind).

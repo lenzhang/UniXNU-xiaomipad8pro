@@ -40,7 +40,7 @@ static void hardware()
   assert(g.stride == 1920 && g.scanlines == 1088 && g.uvScanlines == 544 && g.uvOffset == 2088960);
   assert(g.rawBytes == 3133440 && g.bitstreamBytes == 1568768);
   assert(g.internal.bin == 21661184 && g.internal.comv == 458752 && g.internal.nonComv == 345600);
-  assert(g.internal.line == 973824 && g.internal.dpb == 12636160 && !g.internal.vpss);
+  assert(g.internal.line == 980224 && g.internal.dpb == 12636160 && !g.internal.vpss);
   session::Layout layout;
   assert(buildLayout(layout, g) && layout.used == 14 && layout.bytes == 55443456 && !layout.hevc);
   for (unsigned i = 0; i < layout.used; ++i) {
@@ -75,19 +75,22 @@ static void hardware()
   tx.set.rc = RcCq;
   tx.set.quality = 80;
   assert(admitted(tx.set));
-  const Script cq = capabilities(tx.set);
+  Geometry rate;
+  assert(rate.configure(g.width, g.height, tx.set.codec, tx.set.rc));
+  const Script cq = capabilities(tx.set, rate);
   unsigned qualityProps = 0;
   for (unsigned i = 0; i < cq.n; ++i)
     if (cq.p[i].id == PropQualityMode) {
       ++qualityProps;
       assert(cq.p[i].v[0] == 80 && cq.p[i].port == PortBitstream);
     }
-  assert(qualityProps == 1);   // the session emits the script at both stages
+  assert(qualityProps == 1);
   tx.set.rc = RcCbrCfr;
   tx.set.quality = 0;
   tx.set.peak = 2500000;
   assert(admitted(tx.set));
-  const Script cbr = capabilities(tx.set);
+  assert(rate.configure(g.width, g.height, tx.set.codec, tx.set.rc));
+  const Script cbr = capabilities(tx.set, rate);
   unsigned peaks = 0, stages1 = 0;
   for (unsigned i = 0; i < cbr.n; ++i) {
     if (cbr.p[i].id == PropPeakBitrate) {
@@ -123,12 +126,12 @@ static void hardware()
     }
     assert(!count);
   };
-  findProp(PropProfile, PortBitstream, PayloadEnum, 0, 2);
-  findProp(PropLevel, PortBitstream, PayloadEnum, 7, 2);
-  findProp(PropStage, PortNone, PayloadU32, 2, 2);
-  findProp(PropRateControl, PortBitstream, PayloadEnum, 0, 2);
-  findProp(PropDeblockingMode, PortBitstream, Payload32Packed, 0x60600, 2);
-  findProp(PropMaxBFrames, PortBitstream, PayloadU32, 0, 2);
+  findProp(PropProfile, PortBitstream, PayloadEnum, 0, 1);
+  findProp(PropLevel, PortBitstream, PayloadEnum, 7, 1);
+  findProp(PropStage, PortNone, PayloadU32, 2, 1);
+  findProp(PropRateControl, PortBitstream, PayloadEnum, 0, 1);
+  findProp(PropDeblockingMode, PortBitstream, Payload32Packed, 0x60600, 1);
+  findProp(PropMaxBFrames, PortBitstream, PayloadU32, 0, 1);
   findProp(PropCabac, 0, 0, 0, 0);
   findProp(PropFrameRate, PortBitstream, PayloadQ16, 30u << 16, 1);
   findProp(PropComvCount, PortBitstream, PayloadU32, 4, 1);
@@ -136,7 +139,7 @@ static void hardware()
   assert(comv != s.end() && (comv + 1)->type == Buffers && (comv + 1)->v0 == BufComv);
   assert(peer.internals.size() == 5 && peer.arp[5] == 204800);
   const uint32_t types[] = {BufBin, BufComv, BufNonComv, BufLine, BufDpb};
-  const uint32_t capacities[] = {21661184, 458752, 345600, 973824, 12636160};
+  const uint32_t capacities[] = {21661184, 458752, 345600, 980224, 12636160};
   for (unsigned i = 0; i < 5; ++i)
     assert(peer.internals[i][0] == types[i] && peer.internals[i][5] == capacities[i]);
   peer.infoLast = peer.dropResumeAck = true;

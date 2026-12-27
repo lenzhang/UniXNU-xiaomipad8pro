@@ -71,7 +71,7 @@ public:
   void expectColor(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff, bool fullRange = false) {
     expectedColor = colorInfo(transfer, primaries, matrixCoeff, fullRange);
   }
-  static constexpr uint32_t MaxAnnexB = kWorst.bitstreamBytes;
+  static constexpr uint32_t MaxAnnexB = kWorstMain10.bitstreamBytes;
   static constexpr uint32_t MaxNals = 64;
   static constexpr uint32_t MaxHvcc = MaxAnnexB + MaxNals;
   static constexpr uint32_t MaxHvcC = 23 + 3 * (5 + hevc::MaxParameter);

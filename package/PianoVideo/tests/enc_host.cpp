@@ -113,7 +113,7 @@ static void geometryTests()
   }
   CHECK(g.configure(1920, 1080, CodecEncodeHevc));
   CHECK(g.internal.bin == 21661184 && g.internal.comv == 458752 && g.internal.nonComv == 345600);
-  CHECK(g.internal.line == 973824 && g.internal.dpb == 12636160 && !g.internal.vpss);
+  CHECK(g.internal.line == 980224 && g.internal.dpb == 12636160 && !g.internal.vpss);
   // ANALYSIS.md 3.2: 4K and DCI at VBR, recomputed from the Linux formulas; HEVC's 32-row
   // alignment keeps its bitstream port at the padded height, so its VPSS stays zero.
   CHECK(g.configure(3840, 2160));
@@ -122,14 +122,14 @@ static void geometryTests()
   CHECK(g.bitstreamBytes == 6266880 && g.rawBytes == 12533760);
   CHECK(g.configure(3840, 2160, CodecEncodeHevc));
   CHECK(g.internal.bin == 86342144 && g.internal.comv == 1828864 && g.internal.nonComv == 542976);
-  CHECK(g.internal.line == 1399552 && g.internal.dpb == 50434048 && !g.internal.vpss);
+  CHECK(g.internal.line == 1431552 && g.internal.dpb == 50434048 && !g.internal.vpss);
   CHECK(g.configure(4096, 2160));
   CHECK(g.internal.bin == 91395584 && g.internal.comv == 4150272 && g.internal.nonComv == 1377024);
   CHECK(g.internal.line == 1468672 && g.internal.dpb == 53776384 && g.internal.vpss == 13443072);
   CHECK(g.bitstreamBytes == 6684672 && g.rawBytes == 13369344);
   CHECK(g.configure(4096, 2160, CodecEncodeHevc));
   CHECK(g.internal.bin == 92071424 && g.internal.comv == 1950720 && g.internal.nonComv == 559616);
-  CHECK(g.internal.line == 1446400 && g.internal.dpb == 53776384 && !g.internal.vpss);
+  CHECK(g.internal.line == 1483008 && g.internal.dpb == 53776384 && !g.internal.vpss);
   // RC variants at 1080p (video-encode.md): CBR runs stage 1 (BIN 13,083,136) and CQ doubles the
   // bitstream estimate below the uncompressed size (1,568,768 -> 3,133,440) and re-sizes BIN.
   CHECK(g.configure(1920, 1080, CodecEncodeAvc, RcCbrCfr));
@@ -143,9 +143,9 @@ static void geometryTests()
   // The 10-bit lane (machdep.piano_video_enc_10bit): P010 strides and the ten-bit internal sizing.
   CHECK(g.configure(1920, 1080, CodecEncodeHevc, RcVbrCfr, true));
   CHECK(g.stride == 3840 && g.rawBytes == 2 * 3133440 && g.codedWidth == 1920 && g.codedHeight == 1088);
-  CHECK(g.internal.line > 973824 && g.internal.dpb > 12636160);
+  CHECK(g.internal.line > 980224 && g.internal.dpb > 12636160);
   const Script ten = inputConfig(g);
-  CHECK(ten.p[0].v[0] == ColorP010 && ten.p[4].id == PropBitDepth && ten.p[4].v[0] == BitDepth10 && ten.n == 6);
+  CHECK(ten.p[0].v[0] == ColorP010 && ten.p[3].v[0] == (1920u << 16 | 1088u) && ten.n == 5);
 
   // Layouts: no overlap, guards between buffers, inside the AVC arena, every byte of every buffer mapped.
   for (const auto &c : cases) {
@@ -237,15 +237,15 @@ static void geometryTests()
 
   // The scripts: Linux's order and ports.
   CHECK(g.configure(640, 480));
-  const Script in = inputConfig(g), out = outputConfig(g, Settings{}), caps = capabilities(Settings{});
+  const Script in = inputConfig(g), out = outputConfig(g, Settings{}), caps = capabilities(Settings{}, g);
   CHECK(in.n == 5 && in.p[0].id == PropColorFormat && in.p[1].id == PropRawResolution && in.p[1].v[0] == (640u << 16 | 480u));
   CHECK(in.p[3].id == PropStride && in.p[3].words == 2 && in.p[3].v[0] == (640u << 16 | 480u) && in.p[3].v[1] == (640u << 16 | 240u));
   CHECK(in.p[4].v[0] == 0x14000003);
   for (unsigned i = 0; i < in.n; ++i) CHECK(in.p[i].port == PortRaw);
   CHECK(out.n == 3 && out.p[2].id == PropFrameRate && out.p[2].payload == PayloadQ16 && out.p[2].v[0] == (30u << 16));
   for (unsigned i = 0; i < out.n; ++i) CHECK(out.p[i].port == PortBitstream);
-  CHECK(caps.n == 16 && caps.p[0].id == PropProfile && caps.p[0].v[0] == 4 && caps.p[1].v[0] == 14 && caps.p[4].port == PortNone);
-  CHECK(caps.p[6].id == PropTotalBitrate && caps.p[6].port == PortRaw && caps.p[14].id == PropRequestSyncFrame);
+  CHECK(caps.n == 17 && caps.p[0].id == PropProfile && caps.p[0].v[0] == 4 && caps.p[1].v[0] == 14 && caps.p[4].port == PortNone);
+  CHECK(caps.p[7].id == PropTotalBitrate && caps.p[7].port == PortRaw && caps.p[15].id == PropRequestSyncFrame);
 }
 
 static void residentArenaTests()
@@ -427,9 +427,9 @@ static void settingsAndReopenTests()
 
     const struct { uint32_t id, port, payload, value; unsigned count; } wire[] = {
         {0x0300010c, 1, 8, settings.fps * 65536, 1},      // Q16 fps
-        {0x0300013b, 2, 1, settings.bitrate, 2},          // RAW target bitrate in bits/s
-        {0x0300012a, 1, 9, 0, 2},                       // BITSTREAM VBR_CFR
-        {0x03000146, 2, 1, settings.gop, 2},              // RAW GOP length
+        {0x0300013b, 2, 1, settings.bitrate, 1},          // RAW target bitrate in bits/s
+        {0x0300012a, 1, 9, 0, 1},                       // BITSTREAM VBR_CFR
+        {0x03000146, 2, 1, settings.gop, 1},              // RAW GOP length
     };
     for (const auto &p : wire) {
       unsigned count = 0;
@@ -683,7 +683,7 @@ static void capabilityWireTests(const Peer &p, unsigned first, Stage stage)
 {
   const struct { uint32_t id, port, payload, value; } expected[] = {
       {0x03000107, 1, 9, 4}, {0x03000108, 1, 9, 14}, {0x03000123, 2, 1, 64}, {0x03000123, 1, 1, 64},
-      {0x0300010a, 0, 1, 2}, {0x03000149, 1, 9, 2}, {0x0300013b, 2, 1, 2000000}, {0x0300012a, 1, 9, 0},
+      {0x0300010a, 0, 1, 2}, {0x0300010b, 0, 1, 4}, {0x03000149, 1, 9, 2}, {0x0300013b, 2, 1, 2000000}, {0x0300012a, 1, 9, 0},
       {0x03000146, 2, 1, 9}, {0x03000121, 1, 1, 1}, {0x03000129, 1, 10, 0x00060600}, {0x0300014c, 2, 9, 0},
       {0x03000131, 1, 1, 0}, {0x03000147, 1, 1, 0}, {0x03000145, 2, 9, 1}, {0x0300012b, 1, 1, 0},
   };
@@ -718,18 +718,17 @@ static void sessionTests()
     const auto t = types(p);
     CHECK(t.size() > 50 && t[0] == Open && t[1] == PropCodec && p.sent[1].v0 == CodecEncodeAvc && p.sent[1].payload == PayloadEnum);
     CHECK(t[2] == PropColorFormat && t[6] == PropColorInfo);
-    capabilityWireTests(p, 7, InputConfig);
-    capabilityWireTests(p, 27, OutputConfig);
+    capabilityWireTests(p, 10, OutputConfig);
     const unsigned startRaw = indexOf(p, 0x01000005, 2), startBits = indexOf(p, 0x01000005, 1);
-    CHECK(startRaw == 49 && t[24] == PropBitstreamResolution && startBits == 50);
+    CHECK(startRaw == 34 && t[7] == PropBitstreamResolution && startBits == 35);
     const auto *arp = r.layout.find(9, 0);
     const unsigned arpAt = bufferIndex(p, 9);
     CHECK(arp && !arp->queued && p.arp.empty() && p.internals.empty());
-    CHECK(arpAt == 23 && p.arpPackets.size() == 1 && p.sent[arpAt].stage == InputConfig);
+    CHECK(arpAt == 27 && p.arpPackets.size() == 1 && p.sent[arpAt].stage == OutputConfig);
     if (arp && !p.arpPackets.empty()) {
       const std::vector<uint32_t> expected = {
-          128, r.t.sessionId, 24, 0, 0, 0, 0, 1,
-          96, 0x01000009, 1, 5, 0, 25, 0, 0,
+          128, r.t.sessionId, 28, 0, 0, 0, 0, 1,
+          96, 0x01000009, 1, 5, 0, 29, 0, 0,
           9, 0, arp->iova(), 0, 0, 204800, 0, 0, 0, 0, 0x00000200, 0, 0, 0, 0, 0,
       };
       CHECK(p.arpPackets[0] == expected && !(arp->iova() & 16383));
@@ -760,7 +759,7 @@ static void sessionTests()
   {  // a failed ring write leaves ARP host-owned and no port started
     Run r(640, 480);
     r.peer.rejectArp = true;
-    CHECK(r.go() == kErrHfi && r.t.r.failedStage == InputConfig && r.t.r.closed);
+    CHECK(r.go() == kErrHfi && r.t.r.failedStage == OutputConfig && r.t.r.closed);
     CHECK(r.peer.arpPackets.empty() && !r.layout.find(9, 0)->queued);
     CHECK(indexOf(r.peer, Start, PortRaw) == ~0u && indexOf(r.peer, Stop, PortRaw) == ~0u);
   }

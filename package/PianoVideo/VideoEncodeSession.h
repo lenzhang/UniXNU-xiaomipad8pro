@@ -280,7 +280,7 @@ public:
     const uint64_t now = o.hw.nowUs();
     if (b->type == BufRaw) {
       // Iris matches RAW returns by buffer index and uses the timestamp on BITSTREAM returns.
-      if (b->index >= kRaws || (!streaming && rawFrame[b->index] >= r.etb) || (streaming && v[6])) {
+      if (b->index >= g.rawSlots || (!streaming && rawFrame[b->index] >= r.etb) || (streaming && v[6])) {
         fail(kErrHfi, Buffers, p[2], p[4]);
         return;
       }
@@ -479,8 +479,8 @@ public:
   }
   session::Buffer *freeRaw(unsigned first)
   {
-    for (unsigned i = 0; i < kRaws; ++i) {
-      const unsigned index = (first + i) % kRaws;
+    for (unsigned i = 0; i < g.rawSlots; ++i) {
+      const unsigned index = (first + i) % g.rawSlots;
       session::Buffer *b = layout.find(BufRaw, index);
       if (b && !b->queued && !directRaw[index].source) return b;
     }
@@ -521,12 +521,12 @@ public:
     stage(InputConfig);
     const uint32_t color = streaming ? colorInfo(set.transfer, set.primaries, set.matrixCoeff, set.fullRange)
                                      : kColorInfoUnspecified;
-    if (props(inputConfig(g, color)) || props(capabilities(set))) return r.error;
+    if (props(inputConfig(g, color))) return r.error;
+    stage(OutputConfig);
+    if (props(outputConfig(g, set)) || props(capabilities(set, g))) return r.error;
     session::Buffer *arp = layout.find(BufArp, 0);
     if (!arp) return fail(kErrNoMemory);
-    if (buffer(*arp) || internals(true)) return r.error;
-    stage(OutputConfig);
-    if (props(outputConfig(g, set)) || props(capabilities(set)) || internals(false)) return r.error;
+    if (buffer(*arp) || internals(true) || internals(false)) return r.error;
     // START can reply in either order. The sent bits drive STOP on partial failure.
     stage(InputStart);
     if (tx(Start, kHfiHostIntr | kHfiHostResponse, PortRaw, 0)) return r.error;
