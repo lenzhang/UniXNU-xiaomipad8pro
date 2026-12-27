@@ -740,13 +740,13 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
 bool NativeRamBlock::start(IOService *provider)
 {
   if (!IOBlockStorageDevice::start(provider)) return false;
-  constexpr uint32_t maxBytes = DirectSplit::kUfsMaxLendablePages * persist::kBlock;
+  constexpr uint32_t maxBytes = DirectSplit::kDirectMaxIoPages * persist::kBlock;   // 8 MiB (up to 8 zero-copy lanes of 1 MiB)
   setProperty(kIOMaximumByteCountReadKey, maxBytes, 64);
   setProperty(kIOMaximumByteCountWriteKey, maxBytes, 64);
   setProperty(kIOMaximumBlockCountReadKey, maxBytes / 512, 64);
   setProperty(kIOMaximumBlockCountWriteKey, maxBytes / 512, 64);
-  setProperty(kIOMaximumSegmentCountReadKey, DirectSplit::kUfsMaxLendablePages, 64);
-  setProperty(kIOMaximumSegmentCountWriteKey, DirectSplit::kUfsMaxLendablePages, 64);
+  setProperty(kIOMaximumSegmentCountReadKey, DirectSplit::kDirectMaxIoPages, 64);
+  setProperty(kIOMaximumSegmentCountWriteKey, DirectSplit::kDirectMaxIoPages, 64);
   setProperty(kIOMaximumSegmentByteCountReadKey, DirectSplit::kUfsMaxSegmentBytes, 64);
   setProperty(kIOMaximumSegmentByteCountWriteKey, DirectSplit::kUfsMaxSegmentBytes, 64);
   // UniXNU-piano: the probed memory domain, once a boot (IMPL-WP3): the DRAM the loader probed (DarwinBoot 0006's DDR banks,
@@ -944,7 +944,8 @@ void NativeRamBlock::configureDirect()
     PE_parse_boot_argn("data-store-split-streams", &streams, sizeof streams);
     if (streams < 1 || streams > kMaxSplitSets) streams = 1;
     unsigned sets = 0;
-    uint32_t laneCapacity = DirectSplit::kUfsMaxLendablePages / splitRequest;
+    uint32_t laneCapacity = DirectSplit::kDirectMaxIoPages / splitRequest;
+    if (laneCapacity > DirectSplit::kUfsMaxLendablePages) laneCapacity = DirectSplit::kUfsMaxLendablePages;
     if (laneCapacity > stageCap) laneCapacity = stageCap;
     if (laneCapacity < kDirectStagePages) laneCapacity = kDirectStagePages;
     for (; sets < streams; ++sets) {

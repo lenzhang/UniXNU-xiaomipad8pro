@@ -77,9 +77,12 @@ volatile fallback and flatten use the same paths and on-disk bytes in either mod
 An open read-write direct store uses 1 MiB stages by default in single-gate and concurrent modes.
 `data-store-large-io=0` selects 128 KiB stages explicitly.
 NativeUfs checks every 4 KiB DMA address against
-the controller's reach and uses up to 64 PRDT entries of up to 256 KiB each. An ineligible 1 MiB mapping uses the
+the controller's reach and uses up to 1024 PRDT entries of up to 256 KiB each (4 MiB per command; one 1024-entry table per
+slot). An ineligible 1 MiB mapping uses the
 existing 128 KiB subdivision and slot bounce as needed. A contiguous, fully present 4 MiB read or overwrite can use
-four data commands instead of 32. Write-through first-touch data uses FUA before bitmap FUA. In both direct modes, a bitmap update
+four data commands instead of 32. The Data disk advertises 8 MiB maximum I/O; with `data-store-split=8` a larger request
+runs as up to 8 lanes within one PRDT command's 4 MiB (4 MiB: 8 x 512 KiB; 4-8 MiB: 8 x 1 MiB; zero-copy reads straight into
+client pages). Write-through first-touch data uses FUA before bitmap FUA. In both direct modes, a bitmap update
 uses the request stage as its snapshot and publishes each block in memory only after that block's FUA succeeds.
 Cached overwrites still use the existing flush fences. The store operation counters count provider calls, which can split
 into several CDBs on DMA fallback.

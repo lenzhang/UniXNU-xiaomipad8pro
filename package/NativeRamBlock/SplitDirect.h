@@ -32,8 +32,12 @@ struct DirectSplit {
   // are free (the store passes it as a spare command), so many lanes never crowd out the other requests' commands.
   static constexpr unsigned kMaxLanes = 31;
 
-  // One 4 KiB page may need one PRD even when the buffer is virtually contiguous.
+  // One 4 KiB page may need one PRD even when the buffer is virtually contiguous: 1024 pages (4 MiB), the transport's
+  // kMaxPrds/kXferMax. The Data disk advertises and splits up to 8 MiB requests (kDirectMaxIoPages; sizing adapted from
+  // Snapdragon8Elite-Hackintosh fef96b1, MIT, see NOTICE.md); a run still stays within one command's PRDT (maxRunPages)
+  // and the stage/lane capacity decides its actual size.
   static constexpr uint32_t kUfsMaxLendablePages = 1024;
+  static constexpr uint32_t kDirectMaxIoPages = 2048;   // 8 MiB request limit; up to 8 lanes of 1 MiB at split=8
   static constexpr uint32_t kUfsMaxSegmentBytes = 256U << 10;
   static constexpr uint32_t kTargetMinPages = 64;
 

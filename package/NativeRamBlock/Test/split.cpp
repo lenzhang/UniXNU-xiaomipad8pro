@@ -463,6 +463,13 @@ void prdtCappedReads()
 {
   assert(DirectSplit::maxRunPages(32) == 32);
   assert(DirectSplit::maxRunPages(2048) == 1024);
+  // 8 MiB request limit (fef96b1's QD8 batching): the run plan stays within the 1024-entry PRDT per command while
+  // split=8 reaches 8 parallel lanes of 1 MiB at 8 MiB (4 MiB is 8 x 512 KiB, 1 MiB is 4 x 256 KiB).
+  static_assert(DirectSplit::kDirectMaxIoPages == 2048 && DirectSplit::kUfsMaxLendablePages == 1024);
+  assert(DirectSplit::runPagesFor(256, 1ULL << 20, kLargeLanes) == 64);
+  assert(DirectSplit::runPagesFor(256, 4ULL << 20, kLargeLanes) == 128);
+  assert(DirectSplit::runPagesFor(256, 8ULL << 20, kLargeLanes) == 256);
+  assert(DirectSplit::runPagesFor(256, 12ULL << 20, kLargeLanes) == 256);
   assert(!DirectSplit::worthwhile(0, kBlock, DirectSplit::runPagesFor(256, kBlock, kLargeLanes), kLargeLanes));
   Disk model(kDirectLargeStagePages, 1);
   Buffer client{std::vector<uint8_t>(1025 * kBlock)};
