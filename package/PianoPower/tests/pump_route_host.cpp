@@ -51,7 +51,8 @@ struct Rig : Bench {
     if (!plugged) return 0;
     if (dropped) return 900;
     if (!wordMv) return int32_t(bus);
-    return stuckMv ? stuckMv : int32_t(wordMv) - lossMv;
+    const int32_t mv = stuckMv ? stuckMv : int32_t(wordMv) - lossMv, folded = 2 * cellMv + 280 + sourceMa / 7;
+    return d.switching ? std::min(mv, folded) : mv;      // a source at its current limit gives voltage up
   }
   // The pump carries 7 mA per mV above 2 x VBAT + 280 mV, at most what the source gives.
   void plant() {
@@ -331,6 +332,17 @@ static void enable() {
   CHECK(n.until([&] {return n.handbacks == 1;}, 40000) && n.enables == 4 && n.s.exit_reason == PIANO_CPS_EXIT_ENABLE_FAIL);
 }
 
+// A source whose current stops at 900 mA though the list says 6 A: its bus folds back, and the pump keeps what it gives.
+static void limited() {
+  scene = "a source that folds back";
+  Rig r(xiaomi67());
+  r.sourceMa = 900;
+  CHECK(r.toCC(30000));
+  r.run(60000);
+  CHECK(r.s.state == PIANO_CPS_CC && r.starts == 1 && r.d.adc.ibus_ma >= 850 && r.d.adc.ibus_ma <= 900 && r.s.route.delivered);
+  CHECK(r.s.req_mv <= std::min<uint32_t>(r.y.apdo_max_mv, 2 * 3900 + 2000));
+}
+
 // Lost answers and refused reductions.
 static void writesLost() {
   scene = "answers stop in CC";
@@ -395,6 +407,7 @@ int main() {
   slots();
   walk();
   enable();
+  limited();
   writesLost();
   pauses();
   lid();

@@ -824,7 +824,10 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
 
     if (s->active_src == PIANO_CPS_SRC_PPS && s->state >= PIANO_CPS_ENABLING && s->state <= PIANO_CPS_CV &&
         sys->pps_ack_ms > s->pps_confirmed_ms) {
-        int confirmed = pps_response(&x, 1200);
+        /* A source at its current limit gives voltage up, however far: the pump keeps what it carries (donor ppsLimited, no
+         * window once it runs), only the steps up wait. */
+        const int carries = drv->switching && adc_has(drv, PIANO_CP_ADC_IBUS) && drv->adc.ibus_ma >= PUMP_ROUTE_DELIVER_MA;
+        int confirmed = pps_response(&x, carries ? (int32_t)s->req_mv : 1200);
         if (!confirmed && (s->state == PIANO_CPS_CC || s->state == PIANO_CPS_CV) &&
             s->prev_req_word && sys->pps_taken_word == s->prev_req_word && sys->bus_valid &&
             sys->mca_ready && !sys->mca_blocked && sys->pps_bus_ms >= sys->pps_ack_ms) {
