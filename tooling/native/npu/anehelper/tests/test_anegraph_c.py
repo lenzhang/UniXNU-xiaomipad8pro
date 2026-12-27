@@ -127,9 +127,12 @@ class CExecutor(unittest.TestCase):
                         p["Comment"] = "anisotropic"
                     r, outs = self.run_graph(net, x)
                     self.assertEqual(r.returncode, 0, r.stderr)
-                    self.assertEqual(len(outs), 2)
-                    for got, expected in zip(outs, ref):
-                        self.close(got, expected)
+                    self.check_coreml(outs, ref)
+
+    def check_coreml(self, outs, ref):
+        self.assertEqual(len(outs), 2)
+        for got, expected in zip(outs, ref):
+            self.close(got, expected)
 
     def test_wide_dilated_layers(self):
         # Three independent regressions. Dilation used to be silently ignored.
