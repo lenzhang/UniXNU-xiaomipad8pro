@@ -361,13 +361,12 @@ fn w223_person_segmentation() {
 fn precise_and_fast_functions() {
     for air in ["probes.air", "fast.air"] {
         let ops = glsl(air, "functions");
-        // This profile uses Sin, Exp and Pow in precise mode. Fast mode
-        // lowers the power through Log2 and Exp2. Check the distinction.
-        assert!(ops.contains(&13));
+        // Precise mode takes the module's routines: no Sin, Pow, Exp, Exp2 or
+        // Log2. Fast mode takes Sin and lowers the power through Log2 and Exp2.
         if air == "probes.air" {
-            assert!(ops.contains(&27) && ops.contains(&26));
+            assert!([13, 26, 27, 29, 30].iter().all(|op| !ops.contains(op)));
         } else {
-            assert!(ops.contains(&29) && ops.contains(&30) && !ops.contains(&26));
+            assert!([13, 29, 30].iter().all(|op| ops.contains(op)) && !ops.contains(&26));
         }
         // Exactly representable inputs where contraction cannot change
         // either answer. Only precise mode gets the cancellation test.
