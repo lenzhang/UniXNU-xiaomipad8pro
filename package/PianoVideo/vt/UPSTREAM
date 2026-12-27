@@ -12,6 +12,15 @@ and all VM device code are intentionally excluded. The former capability-only
 stub is removed in V5a. The native kernel boundary is PianoVideoNative.h;
 its retained descriptor and WC view replace physical-address MMAP assumptions.
 
+AV1 maximum parameters in PianoVideoAV1.h
+  Design reference only, yzddmr6/onepluspad-2pro-macos
+  4ec4b15d0be02c23f089bfabaae2b32aaab699e1 through 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/soc/video/vt/Sm8750VideoAV1.h and Sm8750VideoCaps.h
+  BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang. See LICENSE.
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+  Piano keeps index 31 for sequence agreement and maps it to 17 for HFI.
+  HEVC tile traversal, entry bounds and synthetic tests are local work.
+
 Shared NAL reader and HEVC base-layer selection
   yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
   (parser series e91190e28d1a74db33fcb0b68c9901d8b1f8146c)
@@ -68,3 +77,52 @@ The file carries no Origin line of its own.
 Retain the keyv{strk, strk} pairs and the CoreVideo key names. Piano writes
 them only when the client named something other than BT.709 and keeps any name.
 No donor property policy, preference or board data.
+
+Playback cadence and WebKit recreation (BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang).
+PianoVideoVTHost.cpp and ../tests/cadence_cases.h use Piano's existing
+media clock, credits and native admission. Read-only comparison with
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/video/VideoLoad.h and drivers/soc/video/vt/Sm8750VideoVTHost.cpp.
+No source or board data imported for these changes.
+
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent)
+  drivers/soc/video/vt/Sm8750VideoVTHost.cpp, Sm8750VideoVTParavirt.cpp and Sm8750VideoVTEncHost.cpp
+  9c992f06f6f22175b5aa57d80136b499ead59ba6
+  155b6a862957a03e4f26116e13e943a7cee459ad
+  7e4818395d59cb03a471d2f96e65988759d3f630
+  Use PianoVideoVTHost.cpp, PianoVideoVTParavirt.cpp and the integrated PianoVideoVTEncoder.h.
+  Keep Piano's copy/direct totals, lease transitions, split record writer and VT test shim.
+Stream tolerance and seeking (full-formats-1227)
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang where indicated.
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+PianoVideo{AVCStream,HEVCStream,Nal,Caps,Codec,AV1,VP9,VTContract,VTWire,Native}.h
+and PianoVideoVTHost.cpp adapt drivers/soc/video/vt/Sm8750Video{AVC,HEVC,Nal,
+Caps,Codec,AV1,VP9,VTContract,VTWire,Native}.h and Sm8750VideoVTHost.cpp.
+The stream headers keep the detailed encoder syntax separate. Piano retains
+short AVC lengths, hev1, full range, tile placement and per-session scratch.
+The tests adapt drivers/soc/video/tests/{hevc_host,vt_contract_host}.cpp to
+the existing Piano fixtures and workers. See NOTICE.full-formats-1227.md.
+
+MaxFrameDelayCount property (PianoVideoVTEncodeWire.h): Snapdragon8Elite-Hackintosh
+  7e83fa091e64c07256a39d2b0253f63f8efab82b drivers/PianoVideo/vt/PianoVideoVTEncoder.h, MIT
+  (Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors).
+
+A client's IOSurfaces, reached with the client's own rights (BSD-2-Clause-Patent,
+Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors).
+Adapted from yzddmr6/onepluspad-2pro-macos, commits
+c99d4f6e1c2477b2045036f7f126910bde5bb725 and
+99d859374a0ba14bcdd493947586e5d0def44692 (the cached IOSurfaceRoot), as at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4:
+  drivers/soc/video/vt/Sm8750VideoVTCallerSurface.h -> PianoVideoVTCallerSurface.h
+  drivers/soc/video/vt/Sm8750VideoVTHost.cpp (lookup, release, device lock,
+    root slot) -> PianoVideoVTHost.cpp
+  drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp (frame source) -> PianoVideoVTEncoder.h
+  drivers/soc/video/tests/vt_surface_host.cpp (callerTest)
+    -> ../tests/vt_surface_host.cpp
+Piano: names, the third plane and a plane's bytes per element for the encoder's
+f420 and BGRA inputs. The donor waits for the sender's GPU frame through its own
+GPU driver; here IOSurface's CPU read lock does (PianoA830 completes it when the
+last job that writes the surface retires). The donor's physical-aperture copy
+windows are not taken: PianoVideo writes the surface in place or through its own
+published copy.

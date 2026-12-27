@@ -185,7 +185,6 @@ static void pipelineCase(const char *scenario){
       for(unsigned i=0;i<5;++i)assert(h.emitOrder.at(i)==h.token(i+1));
       if(webkit){
         h.workerThread.join();assert(!s->firstError&&native.opens==native.closes);
-        ++h.epoch;assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==kDecoderUnavailable);h.drain();
         ++h.epoch;assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==0);
       }else if(is("park")){
         piano_video_vt_park_ms=1;
