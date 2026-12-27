@@ -113,7 +113,7 @@ void audio_link_init(AudioLink *l, uint32_t port, uint32_t max_queries, uint32_t
     adg_init(&l->guard, settle_ms);
     gpr_spf_init(&l->spf, port, max_queries);
     l->state = AlWaiting;
-    l->answer_ms = 1000;
+    l->answer_ms = max_queries ? 1000u : AUDIO_LIVE_ANSWER_MS;
     l->retry_ms = 500;
     l->set = -1;
     l->max_queries = max_queries;
@@ -225,6 +225,12 @@ void audio_link_unsent(AudioLink *l)
 {
     if (l->spf.state != SpfWaiting) return;
     l->spf.state = SpfIdle;
+    if (!l->max_queries) {
+        /* No intent was available. Allow the peer to return one before
+         * another query, as for a not-ready response. */
+        l->retry_at = l->sent_at + l->retry_ms;
+        l->retry_armed = 1;
+    }
     l->spf.queries--;
     if (l->set >= 0 && l->queries[l->set]) l->queries[l->set]--;
 }

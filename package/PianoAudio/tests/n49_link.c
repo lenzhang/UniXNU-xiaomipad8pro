@@ -10,13 +10,17 @@ int main(void)
     uint8_t q[GPR_HEADER_BYTES], a[GPR_MAX_PACKET];
     AdgObservation o = healthy();
     audio_link_init(&link, GPR_PORT_APM, 0, ADG_SETTLE_MS);
+    CHECK(audio_link_tick(&link, &o, 0, q));
+    audio_link_unsent(&link);
+    CHECK(!audio_link_tick(&link, &o, 499, q));
     for (unsigned i = 0; i < 1000; i++) {
-        CHECK(audio_link_tick(&link, &o, 2000*i, q) == sizeof q);
-        CHECK(!audio_link_tick(&link, &o, 2000*i+1000, q));
+        CHECK(audio_link_tick(&link, &o, 500+5500*i, q) == sizeof q);
+        CHECK(!audio_link_tick(&link, &o, 500+5500*i+4999, q) && link.spf.state == SpfWaiting);
+        CHECK(!audio_link_tick(&link, &o, 500+5500*i+5000, q));
         CHECK(link.spf.state == SpfIdle);
     }
-    CHECK(audio_link_tick(&link, &o, 2000000, q));
-    audio_link_receive(&link, a, apm_answer(q, a, 1, 0), 2000001);
+    CHECK(audio_link_tick(&link, &o, 5500500, q));
+    audio_link_receive(&link, a, apm_answer(q, a, 1, 0), 5500501);
     CHECK(link.state == AlReady);
     generations();
     printf("SPF: PASS (%u checks)\n", checks);

@@ -49,6 +49,8 @@ extern "C" {
 
 #define AUDIO_LIVE_RING 4096u            /* independent stereo DSP FIFO: 85 ms */
 #define AUDIO_LIVE_TARGET 960u            /* 20 ms before the four-period DSP queue */
+/* Playback.h and CapturePipeline.cpp bound a live period to 500 ms. */
+#define AUDIO_LIVE_PERIOD_LATE_MS 500u
 #define AUDIO_LIVE_DEPTH PIANO_AUDIO_IN_FLIGHT /* speaker periods queued at the DSP while playing: 40 ms */
 #define AUDIO_LIVE_IDLE_MS 3000u         /* no sound (or no device) this long: the path goes down */
 #define AUDIO_LIVE_MIC_IDLE_MS 500u     /* StopIO/tap-close reopen debounce */

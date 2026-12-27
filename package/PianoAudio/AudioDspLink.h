@@ -20,6 +20,8 @@ enum {AdgReasonNone = 0, AdgReasonFatal, AdgReasonCrash, AdgReasonCharger, AdgRe
       AdgReasonOwner};
 #define ADG_CHARGER_UP 0x1fffffffu
 #define ADG_SETTLE_MS 20000u   /* PianoPower raises quiet 1-2 s AFTER charger_pd comes up: quiet 0 before that is not "released" */
+/* Playback.h and CapturePipeline.cpp answerMs, also used by ErhaiAudio SPF. */
+#define AUDIO_LIVE_ANSWER_MS 5000u
 /* Keep probing for the live transport. Diagnostic levels can run without the DSP. */
 static inline uint32_t audio_link_wait_seconds(uint32_t level, uint32_t device)
 {
@@ -102,7 +104,7 @@ typedef struct {
     int primed, online, wait_channel;
     GprSpfProbe spf;
     int state;
-    uint32_t answer_ms, retry_ms;        /* 1000, 500 */
+    uint32_t answer_ms, retry_ms;        /* live or diagnostic answer budget, 500 ms SPF pause */
     uint32_t sent_at, retry_at, ready_at, first_sent;
     int retry_armed;
     int set;                             /* the port set in use (audio_ports), -1 for a bare port */

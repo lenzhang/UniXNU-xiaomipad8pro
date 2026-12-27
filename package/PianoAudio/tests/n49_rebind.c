@@ -6,6 +6,14 @@
 static AudioLink link;
 static AudioInbox inbox;
 static unsigned stage, probes, input_first;
+static unsigned stopped;
+static void on_stop(void *ctx, uint32_t epoch)
+{
+    (void)ctx;
+    CHECK(epoch == sh.epoch);
+    ++stopped;
+}
+
 static int spf(void *ctx, const uint8_t *data, uint32_t length)
 {
     (void)ctx;
@@ -28,6 +36,7 @@ static void duplex(uint32_t t)
         link.state = AlReady;
         live.guard = &link.guard;
         CHECK(audio_link_observe(&link, 1, &w.o) == AudioLinkBack);
+        live.cfg.output.stopped = on_stop;
         device(1, 1);
         w.sound_on = 1;
         w.amplitude = 12000;
@@ -39,6 +48,8 @@ static void duplex(uint32_t t)
         w.o.dsp_up = 0;
         CHECK(audio_live_channel(&live, &link, &inbox, down, &w.o, now_ms()) == AudioLinkLost);
         CHECK(!any_powered() && !sh.capturing && !sh.accepting && !live.finished && va_abandons == 1);
+        CHECK(!audio_live_channel(&live, &link, &inbox, down, &w.o, now_ms()));
+        CHECK(stopped == 1);
         CHECK(live.splan.seq.mapping_uncertain && live.mplan.seq.mapping_uncertain);
         // The DSP reset discards maps, queued replies and clock votes.
         w.nq = w.outstanding = w.va_votes = w.va_mclk = w.va_on = w.clock_on = 0;
@@ -73,7 +84,7 @@ int main(void)
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     const struct Scenario sc = {10, 160, 6, 600, 3000, AudioPortsUbuntu, 0, duplex};
     for (input_first = 0; input_first <= 1; ++input_first) {
-        stage = probes = 0;
+        stage = probes = stopped = 0;
         run(&sc);
         CHECK(stage == 3 && !w.violations && !w.map_spk && !w.map_mic);
     }

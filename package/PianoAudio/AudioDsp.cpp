@@ -133,7 +133,7 @@ extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int por
         if (!gLink.online) { IOSleep(250); continue; }
         for (uint32_t n; (n = audio_inbox_get(&gInbox, in, sizeof in)) != 0;) audio_link_receive(&gLink, in, n, now);
         const uint32_t n = audio_link_tick(&gLink, &o, now, q);
-        if (n && piano_adsp_send(gChannel, q, n)) audio_link_unsent(&gLink);   // the queue is full: asked again at the next tick
+        if (n && piano_adsp_send(gChannel, q, n)) audio_link_unsent(&gLink);
         if (wait_s == UINT32_MAX && gLink.state == AlGaveUp) {
             // Diagnostic port walk exhausted. Keep probing the selected port.
             gLink.max_queries = gLink.spf.max_queries = 0;
@@ -1052,6 +1052,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     pianoaudio::boardBusMeasure();
     pianoaudio::displayStart(liveWake, sessionSend);
     gLink.max_queries = 0;
+    gLink.answer_ms = AUDIO_LIVE_ANSWER_MS;
     while (!gLive->finished) {
         const uint64_t passStart = mach_absolute_time();
         ownerCount(audio_owner_take(&gOwnerEvents));

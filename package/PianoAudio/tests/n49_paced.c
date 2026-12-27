@@ -74,7 +74,12 @@ static void paced(uint32_t t)
         w.drop_writes_until = w.drop_writes_from + AUDIO_LIVE_DEPTH;
         stalled = pulls;
         ++phase;
-    } else if (phase == 4 && t >= 3900) {
+    } else if (phase == 4 && t >= 2900) {
+        // Playback.h permits a 500 ms completion. Do not retire an
+        // outstanding period at the diagnostic 250 ms deadline.
+        CHECK(live.spk_state == LiveRunning && ready_count == 2 && live.spk_starts == 2);
+        ++phase;
+    } else if (phase == 5 && t >= 3900) {
         CHECK(ready_count == 3 && live.unmuted && pulls > stalled + 50 && live.spk_starts == 3);
         CHECK(!live.drops && !live.repeats && !live.underruns && !w.map_overlaps);
 #if __has_include("AudioPeriod.h")
@@ -103,6 +108,6 @@ int main(void)
 #endif
     const struct Scenario sc = {9, 160, 6, 600, 4300, AudioPortsUbuntu, 0, paced};
     run(&sc);
-    CHECK(phase == 5 && !w.violations);
+    CHECK(phase == 6 && !w.violations);
     printf("period: PASS (%u checks, %u pulls, %u seeds)\n", checks, pulls, ready_count);
 }

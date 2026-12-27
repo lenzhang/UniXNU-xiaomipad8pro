@@ -1535,7 +1535,8 @@ static void stream_begin(AudioLive *l, uint32_t now)
     l->lpi_interrupts = __atomic_load_n(&l->sh->playback_interrupts, __ATOMIC_ACQUIRE);
     const uint32_t slots = l->speaker.buffer_bytes / AUDIO_SPK_PERIOD_BYTES;
     const uint32_t depth = spk_lpi(l) ? AUDIO_LPI_SPK_DEPTH : AUDIO_LIVE_DEPTH;
-    const uint32_t late = AUDIO_LATE_MS + (spk_lpi(l) ? AUDIO_LPI_BURST_MS : 0);
+    const uint32_t late = l->cfg.output.pull ? AUDIO_LIVE_PERIOD_LATE_MS :
+                          AUDIO_LATE_MS + (spk_lpi(l) ? AUDIO_LPI_BURST_MS : 0);
     if (ar_pump_init(&l->pump, base, l->splan.seq.handle, l->ports->data, slots, AUDIO_SPK_PERIOD_BYTES, depth, late)) {
         LOG(l, "live: speaker: the period pump refused its geometry");
         l->dsp_error = 1;
@@ -2453,7 +2454,7 @@ static void capture_begin(AudioLive *l, uint32_t now)
     l->mic_idle = 0;
     const uint32_t period_bytes = l->micplan.buffer_bytes / AUDIO_MIC_SLOTS;
     if (ar_pump_init_capture(&l->cap, base, l->mplan.seq.handle, l->ports->data, AUDIO_MIC_SLOTS, period_bytes,
-                             AUDIO_LIVE_MIC_DEPTH, AUDIO_LATE_MS))
+                             AUDIO_LIVE_MIC_DEPTH, l->cfg.output.pull ? AUDIO_LIVE_PERIOD_LATE_MS : AUDIO_LATE_MS))
         l->cap_error = 1;
     l->cap.token_base += (l->mic_starts - 1u) << 16;
     __atomic_store_n(&l->sh->input_graph_head, __atomic_load_n(&l->sh->in.head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -2867,6 +2868,15 @@ unsigned audio_live_channel(AudioLive *l, AudioLink *link, AudioInbox *inbox, ui
         /* Drop exactly the old inbox snapshot. No new query has gone out yet. */
         __atomic_store_n(&inbox->tail, __atomic_load_n(&inbox->head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     }
+    if (link->state != AlReady && load(&l->sh->want_out) && l->cfg.output.stopped) {
+        /* Only a waiting StartIO consumes this failure. A running device
+         * keeps its request and receives a new seed when the link returns. */
+        const uint32_t epoch = __atomic_load_n(&l->sh->epoch, __ATOMIC_ACQUIRE);
+        if ((events & AudioLinkLost) || epoch != l->splan.opened) {
+            l->splan.opened = epoch;
+            l->cfg.output.stopped(l->cfg.output.context, epoch);
+        }
+    }
     if (!link->online) return events;
     if (link->state == AlReady) return events;
 
@@ -2939,7 +2949,8 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
     if (!l->cfg.idle_ms) l->cfg.idle_ms = AUDIO_LIVE_IDLE_MS;
     if (l->cfg.idle_ms > AUDIO_LIVE_IDLE_MAX_MS) l->cfg.idle_ms = AUDIO_LIVE_IDLE_MAX_MS;
     if (l->cfg.status_ms < 100) l->cfg.status_ms = 100;
-    if (!l->cfg.answer_ms) l->cfg.answer_ms = AUDIO_ANSWER_MS;
+    if (l->cfg.output.pull) l->cfg.answer_ms = AUDIO_LIVE_ANSWER_MS;
+    else if (!l->cfg.answer_ms) l->cfg.answer_ms = AUDIO_ANSWER_MS;
     l->ops = s->ops;
     l->guard = s->guard;
     l->ports = s->ports;
