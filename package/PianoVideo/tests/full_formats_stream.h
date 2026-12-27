@@ -45,4 +45,38 @@ static void fullFormatsStream() {
     p.depth=0x80008; p.crop[1]=18; CHECK(!f.tx.pscSupported());
     CHECK(f.layout.initHevc(720,5120,8));
   }
+  // Firmware may omit the optional properties for either packed codec.
+  // A hidden-only AU completes once. A mixed AU recycles its first FBD
+  // and owns its token until the visible picture actually arrives.
+  for (bool av1 : {false,true}) {
+    Fixture f;
+    CHECK(av1 ? f.layout.initAv1(320,256,8) : f.layout.initVp9(320,256,8));
+    f.peer.omitOptional=true;
+    f.peer.n=f.tx.psc.n=av1?11:9;
+    f.peer.pscResolution=f.tx.psc.resolution=(320u<<16)|256;
+    f.peer.pscCrop1=f.tx.psc.crop[1]=16;
+    f.tx.initialPsc=f.tx.psc;
+    const uint8_t hiddenAv1[]={0x32,2,0x00,0};
+    const uint8_t hiddenVp9[]={0x84,0};
+    CHECK(f.tx.nativeInput(f.sid,av1?hiddenAv1:hiddenVp9,av1?sizeof hiddenAv1:sizeof hiddenVp9,
+                           4,stream::Visibility::HiddenOnly));
+    const int rc=f.tx.transaction();
+    CHECK(!rc && f.tx.rawStarted);
+    if (rc) { f.tx.shutdown(); continue; }
+    f.peer.output(4,0x40); f.pump();
+    SelfTest<Peer>::OutputFrame out;
+    CHECK(f.tx.popOutput(out) && out.token==4 && !out.bytes);
+    CHECK(!f.tx.releaseOutput(out.index,4));
+    const uint8_t mixedAv1[]={0x32,2,0x00,0,0x32,2,0x30,0};
+    const uint8_t mixedVp9[]={0x84,0,0x86,0,0xc1,2,2,0xc1};
+    CHECK(!f.tx.streamSubmit(av1?mixedAv1:mixedVp9,av1?sizeof mixedAv1:sizeof mixedVp9,
+                             5,stream::Visibility::Mixed));
+    f.peer.output(5,0x40); f.pump();
+    CHECK(!f.tx.popOutput(out) && f.tx.ledger.find(5));
+    f.peer.output(5); f.pump();
+    CHECK(f.tx.popOutput(out) && out.token==5 && out.bytes);
+    CHECK(!f.tx.releaseOutput(out.index,5));
+    CHECK(!f.tx.popOutput(out) && !f.tx.ledger.pending);
+    f.close();
+  }
 }
