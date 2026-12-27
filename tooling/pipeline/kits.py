@@ -143,8 +143,10 @@ def make_kit(site, ready, pad, logs):
               'esp': kit_esp(kit, pad),
               'installed_predecessor': {'kit': str(installed), 'esp': kit_esp(installed, pad), 'stage_sums_sha256': stage_sums,
                                         'kernel': old['kernel']},
-              'new_kernel': pins['kernel']['sha256'] != old['kernel']['sha256']}
+              'new_kernel': pins['kernel']['sha256'] != old['kernel']['sha256'],
+              'firmware_volume_sha256': pins.get('fd_sha256')}
     seal(kit, record)
     run_logged(['python3', '-I', kit / 'scripts/kit-gate.py', kit, '--sealed'], logs / 'gate-sealed.log', tree, env, f'{pad} seal')
-    return {**{k: record[k] for k in ('kernel', 'kc_sha256', 'stage_sums_sha256', 'esp', 'installed_predecessor', 'new_kernel', 'units')},
+    return {**{k: record[k] for k in ('kernel', 'kc_sha256', 'stage_sums_sha256', 'esp', 'installed_predecessor', 'new_kernel', 'units',
+                                      'firmware_volume_sha256')},
             'path': str(kit.relative_to(ready)), 'sums_sha256': sha256(kit / 'SHA256SUMS')}
