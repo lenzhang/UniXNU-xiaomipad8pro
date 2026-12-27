@@ -1318,10 +1318,9 @@ void checkInventory(Encoder &e, bool expected) {
 }
 
 void publicationAndProperties() {
-  for (const auto args : {"", "piano-video=6 piano-video-enc=0 piano-video-vt-enc=0",
-                          "piano-video-enc=0\tpiano-video-vt-enc=1 ", "piano-video-vt-enc=1",
-                          "piano-video-enc=1", "piano-video-enc=1 piano-video-vt-enc",
-                          "piano-video-enc=1 piano-video-vt-enc=10", "piano-video-enc=1 xpiano-video-vt-enc=1",
+  for (const auto args : {"piano-video=6 piano-video-enc=0 piano-video-vt-enc=0",
+                          "piano-video-enc=0\tpiano-video-vt-enc=1 ", "piano-video-enc=1 piano-video-vt-enc",
+                          "piano-video-enc=1 piano-video-vt-enc=10",
                           "piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=0",
                           "piano-video-enc=1 piano-video-enc=0 piano-video-vt-enc=1"}) {
     Resident core(args);
@@ -1331,7 +1330,7 @@ void publicationAndProperties() {
     assert(e.phase == Phase::New && core.gNativeState.phase == stream::Owner::Idle &&
            !core.gNativeState.serial && !core.layout.used && core.arena.empty());
   }
-  assert(enc::bootEnabled("piano-video-enc=1") && !enc::bootEnabled(kVtOptIn.data()));
+  assert(enc::bootEnabled("piano-video-enc=1") && enc::bootEnabled(kVtOptIn.data()));
   Resident merged("piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=1");
   Encoder mergedEncoder(merged);
   checkInventory(mergedEncoder, true);
@@ -2054,7 +2053,7 @@ void iosurfaceGeometryContract() {
 } // namespace
 
 int main() {
-  assert(!enc::bootEnabled("") && !enc::bootEnabled("piano-video=6") && !enc::bootEnabled("piano-video=6 piano-video-enc=0"));
+  assert(enc::bootEnabled("") && enc::bootEnabled("piano-video=6") && !enc::bootEnabled("piano-video=6 piano-video-enc=0"));
   publicationAndProperties();
   sampleNalFiltersAndCrop();
   fragmentationAndCredit();

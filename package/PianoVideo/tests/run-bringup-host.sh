@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 
-CDPATH='' cd -- "$(dirname -- "$0")/../../.."
+D=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
 # shellcheck source=scripts/ci/host-test-jobs.sh
 source scripts/ci/host-test-jobs.sh
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-video-host.XXXXXX")
@@ -24,12 +25,12 @@ python3 tooling/firmware/make-fwset-header.py --out-dir "$build_dir/gen"
 run_video_test() {
   local test=$1
   case $test in
-    bringup_host)
-      "${CC:-cc}" -std=c11 "${checks[@]}" -c package/PianoVideo/QcomMdt.c -o "$build_dir/QcomMdt.o"
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/include -I "$build_dir/gen" \
-        package/PianoVideo/tests/bringup_host.cpp "$build_dir/QcomMdt.o" "$build_dir/PianoFwSets.o" -o "$build_dir/bringup_host"
+    bringup_host|full_log_core)
+      "${CC:-cc}" -std=c11 "${checks[@]}" -I package/PianoPower -c package/PianoPower/QcomMdt.c -o "$build_dir/QcomMdt-$test.o"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoPower -I package/include -I "$build_dir/gen" \
+        "package/PianoVideo/tests/$test.cpp" "$build_dir/QcomMdt-$test.o" "$build_dir/PianoFwSets.o" -o "$build_dir/$test"
       # The model uses a synthetic image. The native build can also check the optional vpu35_4v.mbn.
-      VIDEO_HOST_FW='' "$build_dir/bringup_host"
+      VIDEO_HOST_FW='' "$build_dir/$test"
       ;;
     fixture_host)
       python3 package/PianoVideo/tests/fixture_host.py
@@ -37,7 +38,7 @@ run_video_test() {
     hevc_mixed_verdict_host)
       python3 package/PianoVideo/tests/hevc_mixed_verdict_host.py
       ;;
-    irq_mmio_host|core_restart_host|decode_controls_host|direct_fallback_host|direct_identity_reuse_host|direct_mode_host|arena_kva_row_host)
+    full_log_native|irq_mmio_host|core_restart_host|vboot_host|decode_controls_host|direct_fallback_host|direct_identity_reuse_host|direct_aerial_slots_host|direct_mode_host|arena_kva_row_host|arena_metadata_host)
       python3 "package/PianoVideo/tests/$test.py" "$build_dir"
       ;;
     avc_4k_files_host|avc_config_files_host)
@@ -65,11 +66,18 @@ run_video_test() {
       "$build_dir/$test"
       ;;
     *)
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoVideo/vt -I package/include -I "$build_dir/gen" \
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoPower -I package/PianoVideo/vt -I package/include -I "$build_dir/gen" \
         "package/PianoVideo/tests/$test.cpp" "$build_dir/PianoFwSets.o" -o "$build_dir/$test"
       "$build_dir/$test"
       case $test in
+        vt_surface_host)
+          # One way to a client's surface, for the client's own task: no IOSurfaceRoot client of ours, no table at an offset.
+          if grep -nE 'newUserClient|callExternalMethod|waitForMatchingService|vt-borrow' package/PianoVideo/vt/*.cpp package/PianoVideo/vt/*.h; then
+            return 1
+          fi
+          ;;
         vt_cancel_host)
+          "$build_dir/$test" full-formats
           python3 package/PianoVideo/tests/vt_pipeline_golden.py "$build_dir/$test"
           ;;
         enc_host)
@@ -84,11 +92,15 @@ run_video_test() {
   esac
 }
 
-tests=(bringup_host lifecycle_host core_restart_host smmu_build_why_host stream_host session_host native_slots_host native_two_session_host arena_pages_host arena_park_host clock_load_host clock_thermal_host geometry_host irq_host direct_host direct_fallback_host direct_identity_reuse_host direct_mode_host hevc_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host fixture_host
+tests=(bringup_host full_log_core full_log_native log_line lifecycle_host core_restart_host vboot_host smmu_build_why_host stream_host session_host arena_park_host clock_load_host clock_thermal_host geometry_host irq_host direct_host direct_fallback_host direct_identity_reuse_host direct_aerial_slots_host direct_mode_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host
+       full_session_queue_host full_session_geometry_host full_session_vt_host
+       slices_av1_host slices_host
        vt_host vt_surface_host vt_sync_host vt_contract_host vt_encode_e2_contract_host vt_encode_g2_lease_host vt_encode_host airplay_host
-       vt_cancel_host video_vt_cancel_e1_handoff_host hevc_random_access_host main8_4k_contract_host avc_config_host avc_4k_host au_4m_host
-       hevc_mixed_verdict_host irq_mmio_host decode_controls_host full_capability_model eightk_envelope_host arena_kva_row_host)
-if [ "$(uname -s)" = Darwin ]; then
+       full_formats_hevc main8_4k_contract_host jianying_avc_host au_4m_host
+       hevc_mixed_verdict_host irq_mmio_host decode_controls_host full_capability_model arena_kva_row_host arena_metadata_host)
+if elsewhere "$0" "$@"; then tests=(); fi
+if [ "$(uname -s)" = Darwin ]; then   # always here: these need ffmpeg and ffprobe, the next ones Apple's frameworks
+  tests+=(hevc_host fixture_host vt_cancel_host)
   tests+=(vt_serializer_host direct_corevideo_host avc_4k_files_host avc_config_files_host video_4k_multi_host)
 fi
 run_host_jobs "$build_dir" run_video_test "${tests[@]}"

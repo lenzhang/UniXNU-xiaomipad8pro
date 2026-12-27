@@ -43,7 +43,9 @@ Levels 2-4, re-expressed (nothing linked; these files are BSD-2-Clause-Patent, t
     source text copied. V3 keeps video power/NoC until legal detach and TLB completion, retaining DMA on failure.
   package/common/PianoFirmware.cpp, PianoFirmwareCore.c, PianoFirmwareZlib.c and package/include/PianoFirmware.h: the shared
     run-time firmware loader, compiled into the kext as they are (not copied; docs/kc-space.md section 6) -> PianoVideo.cpp
-    KernelHw::fwRead (one piano_fw_load with the pin tooling/persist/firmware.py stage generates).
+    NativeFile::prepare (zero-wait piano_fw_load with the pin tooling/persist/firmware.py stage generates, before power).
+    KernelHw::fwRead supplies the held bytes to VideoFirmware.h. NativeUfs's read-only native_ufs_part_find distinguishes
+    an unavailable ESP from a failed mount and catches publication during the first lookup.
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoDpu/PianoDpu.cpp (sha256 8f6cbd007f692b3408a738b45484266196c4eae397b80e018ffbc5443764dc40): the kext's shape (probe

@@ -79,11 +79,11 @@ constexpr SizeCase kE1Sizes[] = {
 
 static void bootGateTests()
 {
-  CHECK(!bootEnabled("") && !bootEnabled("piano-video=6 piano-video-enc=0"));
+  CHECK(bootEnabled("") && !bootEnabled("piano-video=6 piano-video-enc=0"));
   CHECK(bootEnabled("piano-video=6\tpiano-video-enc=1 piano-video-enc-delay=120"));
   CHECK(!bootEnabled("piano-video-enc") && !bootEnabled("piano-video-enc="));
   CHECK(!bootEnabled("piano-video-enc=2") && !bootEnabled("piano-video-enc=10"));
-  CHECK(!bootEnabled("xpiano-video-enc=1 piano-video-enc-delay=1"));
+  CHECK(bootEnabled("xpiano-video-enc=1 piano-video-enc-delay=1"));
   CHECK(!bootEnabled("piano-video-enc=0 piano-video-enc=1"));
   CHECK(!bootEnabled("piano-video-enc=1 piano-video-enc=0"));
   CHECK(bootEnabled("piano-video-enc=1 piano-video-enc=1"));

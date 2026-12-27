@@ -612,11 +612,11 @@ void handoffs() {
   Header stale = cancelEpoch(vt, avc, 1, stream::Credits, true, false);
   const auto snapshot = boot.words;
   const unsigned serial = boot.owner.serial, syncs = boot.hw.globalSyncs;
-  for (const char *args : {"piano-video=6", "piano-video=6 piano-video-enc=0"}) {
+  for (const char *args : {"piano-video-enc=0", "piano-video=6 piano-video-enc=0"}) {
     boot.encode(args);
     assert(boot.owner.serial == serial && boot.words == snapshot && boot.hw.globalSyncs == syncs && !boot.mem.encoding);
   }
-  boot.encode("piano-video=6 piano-video-enc=1");
+  boot.encode("");
   stale = cancelEpoch(vt, main10, 2, 7, true, false, &stale);
   stale = cancelEpoch(vt, avc, 3, 6, false, false, &stale);
   for (unsigned epoch = 4; epoch <= 24; ++epoch) {
