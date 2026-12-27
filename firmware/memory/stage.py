@@ -15,12 +15,19 @@ def stage(board):
     source = memory.read_text()
     if '#include "PianoMemoryMap.inc"' not in source:
         # Keep every board row, including MMIO and the executable FD attributes.
-        # Replace the accessor, which otherwise always returns the static array.
+        # Preserve the board accessor signature and any unrelated helpers.
         table = re.search(r'\bgMemoryDescriptor\s*\[\s*\]\s*=\s*\{.*?\n\s*\};', source, re.S)
-        if not table or not re.search(r'\bGetMemoryMap\s*\(', source[table.end():]):
+        if not table:
             raise ValueError(f'Cannot locate pianoPkg descriptor table in {memory}')
+        tail = source[table.end():]
+        tail, rows = re.subn(r'=\s*gMemoryDescriptor\s*;',
+                             '= mRegionCount ? gMemoryDescriptor : mBaseMemoryDescriptor;', tail)
+        tail, count = re.subn(r'ARRAY_SIZE\s*\(\s*gMemoryDescriptor\s*\)',
+                              '(mRegionCount ? mRegionCount : (UINT8)ARRAY_SIZE (mBaseMemoryDescriptor))', tail)
+        if not rows or not count:
+            raise ValueError(f'Cannot locate pianoPkg descriptor accessor in {memory}')
         source = source[:table.end()].replace('gMemoryDescriptor', 'mBaseMemoryDescriptor')
-        source += '\n#include "PianoMemoryMap.inc"\n'
+        source += '\n#include "PianoMemoryMap.inc"\n' + tail
     for name in ('PianoMemoryFdt.h', 'PianoMemoryFdt.c', 'PianoMemoryMap.inc', 'PianoBoard.h'):
         shutil.copyfile(SOURCE / name, library / name)
     inf = library / 'MemoryMapLib.inf'

@@ -8,7 +8,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"CPU_Vectors", 0xa7600000, 0x1000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"Info_Blk", 0xa7601000, 0x1000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
   {"Kernel", 0xa8000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
-  {"DXE_Heap", 0xbd930000, 0x1a5d0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"DXE_Heap", 0xbd930000, 0x1a5d0000, AddMem, SYS_MEM, SYS_MEM_CAP, EfiConventionalMemory, WRITE_BACK_XN},
   {"Display_Reserved", 0xfc800000, 0x2b00000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
 };
 VOID GetMemoryMap(EFI_MEMORY_REGION_DESCRIPTOR **out, UINT8 *count)

@@ -34,7 +34,7 @@ typedef int32_t INT32;
 #define MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT 128
 #define MAX_MEMORY_REGION_NAME_LENGTH 32
 enum {AddMem, AddDev, NoHob, MEM_RES, SYS_MEM, UNCACHEABLE, SYS_MEM_CAP, UNCACHED_UNBUFFERED_XN, WRITE_BACK_XN};
-enum {Reserv = 0, BsData = 4, RtCode = 5, RtData = 6, Conv = 7, MmIO = 11};
+enum {Reserv = 0, BsData = 4, RtCode = 5, RtData = 6, EfiConventionalMemory = 7, MmIO = 11};
 typedef struct {
     CHAR8 Name[MAX_MEMORY_REGION_NAME_LENGTH];
     UINT64 Address, Length;

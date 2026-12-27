@@ -122,7 +122,7 @@ BuildDynamicMemoryMap(CONST VOID *Fdt, UINTN FdtBytes, UINT64 FdtAddress)
             dst->ResourceType = SYS_MEM;
             dst->ResourceAttribute = SYS_MEM_CAP;
             // DarwinBoot takes each high run with AllocateAddress before copying.
-            dst->MemoryType = Conv;
+            dst->MemoryType = EfiConventionalMemory;
             dst->ArmAttributes = WRITE_BACK_XN;
         } else if (e->source == EM_FD_RAMOOPS) {
             em_format_name(dst->Name, "Ramoops", NULL, e->sub_index, TRUE);
@@ -168,11 +168,4 @@ BuildDynamicMemoryMap(CONST VOID *Fdt, UINTN FdtBytes, UINT64 FdtAddress)
     }
     mRegionCount = count;
     return TRUE;
-}
-
-VOID
-GetMemoryMap(OUT EFI_MEMORY_REGION_DESCRIPTOR **Regions, OUT UINT8 *Count)
-{
-    *Regions = mRegionCount ? gMemoryDescriptor : mBaseMemoryDescriptor;
-    *Count = mRegionCount ? mRegionCount : (UINT8)ARRAY_SIZE(mBaseMemoryDescriptor);
 }
