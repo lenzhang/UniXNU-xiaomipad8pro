@@ -173,6 +173,30 @@ static void allocated()
     check([device currentAllocatedSize] == before + 65536, "one is still in use");
 }
 
+// ---- what a caller is told
+
+@interface NSObject (MissingMethods)
+- (void)encodeSignalEventScheduled:(id)event value:(uint64_t)value;
+@end
+static NAMDirectCommandBuffer* work()
+{
+    auto* made = [NAMDirectCommandBuffer new];
+    made.device = device;
+    return made;
+}
+static void scheduledSignal()
+{
+    auto* commands = work();
+    auto* event = [NAMDirectSharedEvent new];
+    event.device = device;
+    [(id)commands encodeSignalEventScheduled:event value:7];
+    check(!event.signaledValue, "nothing is signaled before the buffer is scheduled");
+    [commands markScheduled];
+    dispatch_sync(gDirectDeviceState->callbacks, ^{});
+    check(event.signaledValue == 7, "scheduled, the event reads %llu", event.signaledValue);
+    check(commands.status == MTLCommandBufferStatusScheduled && !commands.error, "and the buffer has not completed");
+}
+
 int main()
 {
     @autoreleasepool {
@@ -191,6 +215,7 @@ int main()
         limits();
         predicates();
         allocated();
+        scheduledSignal();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         std::fflush(nullptr);
         std::_Exit(failures != 0);
