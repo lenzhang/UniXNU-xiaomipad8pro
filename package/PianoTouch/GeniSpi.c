@@ -382,3 +382,25 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
     if (!s->caller_recovers) recover(s);
     return status;
 }
+
+// Nt36532.h reads clock an offset and a dummy byte before the first data bit.
+// Keep chip select asserted across that boundary. DMA_DONE releases the TX
+// buffer before the shifter is necessarily idle (PianoTouch::engineIdle).
+int geni_spi_write_read(struct geni_spi *s, const uint8_t *tx, size_t prefix, uint8_t *rx, size_t bytes) {
+    if (!s || !tx || !rx || !bytes || bytes > GENI_TRANS_LEN_MASK ||
+        (s->use_dma && (bytes > s->dma.size || !s->dma.rx_virt || !s->dma.rx_phys))) return GENI_ERR_PARAM;
+    int rc = geni_spi_transfer(s, tx, NULL, prefix, 1);
+    if (rc) return rc;
+    for (unsigned n = 0; n < s->poll_limit; ++n) {
+        if (!(rd(s, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE)) {
+            if (rd(s, SE_GENI_M_IRQ_STATUS) & GENI_M_ERRORS) {
+                rc = GENI_ERR_IO;
+                break;
+            }
+            return geni_spi_transfer(s, NULL, rx, bytes, 0);
+        }
+        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+    }
+    if (!s->caller_recovers) recover(s);
+    return rc ? rc : GENI_ERR_TIMEOUT;
+}

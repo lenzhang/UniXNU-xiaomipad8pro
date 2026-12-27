@@ -224,4 +224,6 @@ int geni_spi_set_clock(struct geni_spi *s, unsigned speed_hz, unsigned sclk_hz, 
 // With use_dma set the transfer runs through the SE DMA engine.
 // One full-duplex (rx!=NULL, tx!=NULL), TX-only or RX-only transfer of len bytes (8 bits per word), polled.
 int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t len, int keep_cs);
+/* One CS window, TX prefix followed by RX payload. */
+int geni_spi_write_read(struct geni_spi *s, const uint8_t *tx, size_t prefix, uint8_t *rx, size_t bytes);
 #endif

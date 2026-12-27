@@ -17,3 +17,4 @@ Paths below are relative to the donor root and destinations are under `package/P
   `6e349ce1d25dc27604eb2e43131aec78fae0f49e`,
   `71ffd357b955826235af99b3efd872da6089ab27` and
   `405010e6382f5e698d8f049a437a74af6921644f`.
+  GeniSpi.c, GeniSpi.h and tests/n52_transfer.c apply this scheduling to Piano's existing GENI FIFO and SE DMA engine.
