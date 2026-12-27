@@ -4424,9 +4424,11 @@ static void testLiveUbwcAlias()
   CHECK(r.f.requestUbwc(u) == kPianoDpuFlipStale);
   ++u.plane.seed;
   CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFormat && r.dpu.flushWrites == writes);
-  r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = UINT32_MAX;
-  r.f.watch();
-  CHECK(r.f.state == State::failed && !surface.refs);
+  for (unsigned i = 0; i < 2; ++i) {
+    r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = UINT32_MAX;
+    r.f.watch();
+  }
+  CHECK(r.f.state == State::ready && r.f.suspended() && !surface.refs);
   if (surface.refs) r.f.revert("model done");
 }
 
@@ -4632,7 +4634,17 @@ static void testUbwcRecovery()
     if (fail == Failure::decodeAtFlip) {
       r.dpu.ubwcErrorPipe = vig1;
       r.dpu.ubwcErrorBits = 4;
+      FakeSurface first(0x8e0000000ull, kUbwcBytes);
+      auto before = ubwcRequest(&first);
+      r.dpu.ubwcErrorBits = 0;
+      CHECK(r.f.requestUbwc(before) == kPianoDpuFlipShown);
+      r.dpu.ubwcErrorBits = 4;
+      r.hw.beforeFrame = [&] { if (r.f.st.withdrawn) r.dpu.ubwcErrorBits = 0; };   // the new frame's tiles alone
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("VIG1: UBWC decode error status 00000004"));
+      r.hw.beforeFrame = {};
+      CHECK(r.f.state == State::ready && r.f.slots.shown == 0 && first.refs == 1 && !surface.refs && r.f.st.decodeErrors == 1);
+      CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.rec.streak == 0);
+      r.f.revert("model done");
     } else if (fail == Failure::smmu) {
       r.smmu.faultAfter = 1;
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("SMMU fault at a flip"));
@@ -4642,7 +4654,15 @@ static void testUbwcRecovery()
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.watching());
       r.dpu.regs[vig1 + kUbwcError] = 8;
       r.f.watch();
-      CHECK(r.hw.said("UBWC decode error while a surface was shown"));
+      CHECK(r.f.state == State::ready && r.f.watchUnderruns == 1 && surface.refs == 1 && r.f.st.decodeErrors == 1);
+      r.f.watch();
+      CHECK(r.f.watchUnderruns == 0 && r.f.st.decodeErrors == 1);   // taken once
+      for (unsigned i = 0; i < 2; ++i) {
+        r.dpu.regs[vig1 + kUbwcError] = 8;
+        r.f.watch();
+      }
+      CHECK(r.f.state == State::ready && r.f.suspended() && !surface.refs);
+      r.f.revert("model done");
     } else {
       const bool initial = fail == Failure::missedFirstLatch;
       if (!initial) CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
@@ -4869,7 +4889,11 @@ static void testUbwcCursorAndStatus()
     CHECK(r.f.state == State::ready && r.f.watching());
     r.dpu.regs[vig1 + kUbwcError] = 0x80000001u;
     r.f.watch();
-    CHECK(r.hw.said("VIG1: UBWC decode error status 80000001") && r.f.state == State::failed && !surface.refs);
+    CHECK(r.hw.said("VIG1: UBWC decode error status 80000001") && r.f.state == State::ready && surface.refs == 1);
+    r.f.watch();
+    CHECK(r.f.watchUnderruns == 0 && r.f.st.decodeErrors == 1);   // the clear request reads back; it is no new error
+    r.f.revert("model done");
+    CHECK(!surface.refs);
     checkRestoredRgb(r, uint32_t(kSplash), true);
   }
 }

@@ -456,8 +456,9 @@ struct Stats {
   // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
   // frames that latched with an underrun and stayed, the settle attempts that latched and that did not, the give-ups and the re-arms.
   uint64_t dropped = 0, cursorDrops = 0, underrunFrames = 0, settled = 0, unsettled = 0, gaveUps = 0, rearmed = 0;
-  // SMMU faults by the output whose window they were in (0 the panel, 1 the external display), and the new frames taken off for theirs.
-  uint64_t faults[2] = {}, withdrawn = 0;
+  // SMMU faults by the output whose window they were in (0 the panel, 1 the external display), checks that found a compressed frame's
+  // decoder in error, and the new frames taken off for either.
+  uint64_t faults[2] = {}, decodeErrors = 0, withdrawn = 0;
   // The cursor plane's route (Flipper::verifyRoute): the whole route read back, the base words read back after a flip of the same
   // program, and how many of either did not match.
   uint64_t routeVerified = 0, routeBaseChecks = 0, routeMismatches = 0;
@@ -500,8 +501,9 @@ struct Stats {
          "re-armed %llu; %s%u",
          n(dropped), n(cursorDrops), n(underrunFrames), n(settled), n(unsettled), n(gaveUps), n(rearmed),
          suspended ? "suspended, re-arm tries spent " : "serving, re-arm tries spent ", probes);
-    if (faults[0] || faults[1])
-      line("recovery: SMMU faults: panel %llu (%llu new frames taken off), external %llu", n(faults[0]), n(withdrawn), n(faults[1]));
+    if (faults[0] || faults[1] || decodeErrors)
+      line("recovery: SMMU faults: panel %llu, external %llu; UBWC decode errors %llu; %llu new frames taken off", n(faults[0]), n(faults[1]),
+           n(decodeErrors), n(withdrawn));
   }
 };
 
@@ -607,8 +609,8 @@ class Flipper {
   uint64_t routeEpoch = 1, routeProven = 0;
   bool baseMoved = false;
   Recovery rec;               // a latch that did not come drops its frame (the safety section)
-  uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun or a fault
-  uint32_t shownFaults = 0;     // SMMU faults of the frame shown since the watch looked, or since it latched
+  uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun, a fault or a decode error
+  uint32_t shownFaults = 0;     // SMMU faults and decode errors of the frame shown since the watch looked, or since it latched
 
   bool quarantined() const { return __atomic_load_n(&presentationQuarantined, __ATOMIC_ACQUIRE); }
   bool needsNativeCopy() const { return __atomic_load_n(&nativeCopyPending, __ATOMIC_ACQUIRE); }
@@ -1451,8 +1453,9 @@ class Flipper {
     return true;
   }
 
-  // The new frame of window s latched and faulted there: its picture is not whole. The one before it (back) goes on the panel again; the
-  // window is let go once both links passed that flush. No drain: every pin stays (quarantined), a pipe may still fetch it.
+  // The new frame of window s latched and faulted there, or its tiles did not decode: its picture is not whole. The one before it
+  // (back) goes on the panel again; the window is let go once both links passed that flush. No drain: every pin stays (quarantined),
+  // a pipe may still fetch it.
   uint32_t withdraw(PianoDpuFlipRequest &r, unsigned s, Target back, const char *what)
   {
     ++st.withdrawn;
@@ -1615,7 +1618,8 @@ class Flipper {
         if (cursor->visible()) rec.cursorHeld = cursor->slot;
         return refuse(r, dropped("a DMA4 cursor update did not latch", c, false));
       }
-      if (!settleFault("under the frame shown") || (t.ubwc && ubwcError())) {
+      if (t.ubwc) shownFaults += ubwcError();
+      if (!settleFault("under the frame shown")) {
         revert("unsettled memory fault at reshow");
         return refuse(r, kPianoDpuFlipFault);
       }
@@ -1681,10 +1685,7 @@ class Flipper {
       if (cursor && cursorResult && f.owner == FaultOwner::panel && smmu::windowAt(f.address) == cursor->slot)
         *cursorResult = PianoDpuCursorResult::fault;
     }
-    if (t.ubwc && ubwcError()) {
-      revert("a UBWC decode error at a flip");
-      return refuse(r, kPianoDpuFlipFault);
-    }
+    if (t.ubwc && ubwcError()) return withdraw(r, unsigned(s), before, "a UBWC decode error in a new frame");
     const bool underrun = cfg.underrun && u;
     if (underrun) hw.note("flip: underrun %08x at a flip", u);
     slots.shown = s;
@@ -2659,6 +2660,7 @@ class Flipper {
     return r.result = kPianoDpuFlipShown;
   }
 
+  // Tiles or flags the decoder could not read: told, counted and cleared, so that the next check answers for the next frames.
   bool ubwcError()
   {
     bool error = false;
@@ -2666,10 +2668,12 @@ class Flipper {
       const Pipe &pipe = kPipes[path.pipe[i].pipe];
       const uint32_t status = hw.rd(kMdp + pipe.base + kUbwcError);
       if (status & ~kUbwcErrorClear) {
-        hw.note("%s: UBWC decode error status %08x", pipe.name, status);
+        if (st.decodeErrors < 8 || st.decodeErrors % 1000 == 0) hw.note("%s: UBWC decode error status %08x", pipe.name, status);
+        hw.wr(kMdp + pipe.base + kUbwcError, kUbwcErrorClear);
         error = true;
       }
     }
+    st.decodeErrors += error;
     return error;
   }
 
@@ -2678,14 +2682,13 @@ class Flipper {
   {
     if (quarantined()) return;
     if (state == State::ready && (slots.shown >= 0 || current.scale.scaled() || cursorShown.visible())) {
+      if (current.ubwc) shownFaults += ubwcError();
       const bool known = settleFault("while a surface was shown"), faulted = shownFaults;
       const uint32_t u = underruns();
       shownFaults = 0;
       if (!known) {
         if (directShown) directUncertain = directFailed = true;
         else watchRevert("an SMMU fault while a surface was shown");
-      } else if (current.ubwc && ubwcError()) {
-        watchRevert("a UBWC decode error while a surface was shown");
       } else if (faulted || (cfg.underrun && u)) {
         if (cfg.underrun && u) hw.note("watch: underrun %08x while a surface was shown", u);
         if (directShown) directUncertain = directFailed = true;
@@ -2693,8 +2696,8 @@ class Flipper {
         // second check in a row with one gives flips up for a while.
         else if (++watchUnderruns < kWatchUnderruns) {
           if (cfg.underrun && u) ++st.underrunFrames;
-          hw.note("recovery: the watch's %s %u in a row is counted; the surface stays", faulted ? "SMMU fault" : "underrun", watchUnderruns);
-        } else watchGiveUp(faulted ? "an SMMU fault while a surface was shown" : "an underrun while a surface was shown");
+          hw.note("recovery: the watch's %s %u in a row is counted; the surface stays", faulted ? "fault" : "underrun", watchUnderruns);
+        } else watchGiveUp(faulted ? "a fault while a surface was shown" : "an underrun while a surface was shown");
       } else watchUnderruns = 0;
     }
     summary(false);
@@ -2820,7 +2823,7 @@ class Flipper {
                                   : rec.suspended() ? "gave up (copies until a flip latches again)" : "serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
     st.formatRoute([&](auto... args) { hw.note(args...); });
-    if (st.dropped || st.underrunFrames || st.faults[0] || st.faults[1]) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
+    if (st.dropped || st.underrunFrames || st.faults[0] || st.faults[1] || st.decodeErrors) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
     st.windowStartUs = now;
     st.windowFlips = st.windowRefused = 0;
   }
@@ -3122,7 +3125,7 @@ class Flipper {
     return true;
   }
 
-  // The watch's memory faults (SMMU, UBWC): off for the boot, as before.
+  // The watch's fault of no single output: off for the boot.
   void watchRevert(const char *why)
   {
     if ((current.scale.scaled() || current.video.scaled()) && !blankMixers()) return;
