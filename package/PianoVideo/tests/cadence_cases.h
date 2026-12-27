@@ -41,6 +41,9 @@ static void seek() {
       if(rc)std::fprintf(stderr,"seek %u frame %u status %d\n",jump,sent,rc);
       assert(!rc);
       while(h.pending>1)h.pump();
+      // The first post-seek AU has reached native submit. Its new window
+      // is far too short to measure, so the last run's vote must be gone.
+      if(jump&&i==3)assert(lastMediaMbps==pianovideo::codec::sessionMbps(s->config));
     }
     finish(h);
     assert(h.images==sent&&h.client->stats().frames==before.frames+sent);
@@ -191,7 +194,44 @@ static void siblings() {
   std::puts("Cadence siblings PASS: held ACK, busy create, UUID reuse, stale ACK and sibling images");
 }
 
+static void vp9Reopen() {
+  using namespace vtfixture;
+  native.reset();native.copyNoShow=true;native.submitLimit=1;wideHeld=true;
+  Harness h(false,webKit);h.allowEmpty=true;
+  const auto before=h.client->stats();
+  assert(!h.createDecoder(cc("vp09"))&&!replyStatus(h));
+  assert(!h.startVp9(320,240)&&!replyStatus(h));
+  h.messages.clear();
+  // An indexed vpcC with an actual out-of-envelope dimension.
+  uint8_t bytes[128],vpcc[12]={1,0,0,0,0,21,0x82,1,1,1,0,0};
+  Plist plist;
+  const auto n=plist.write(plist.data(vpcc,sizeof vpcc),bytes,sizeof bytes);
+  assert(n);
+  const auto config=entry(999,cc("datv"),{bytes,bytes+n});
+  const auto atoms=entry(49,cc("dict"),config);
+  std::vector<uint8_t> ext,format;
+  appendAtom(ext,cc("dict"),atoms.data(),unsigned(atoms.size()));
+  const uint32_t media=cc("vide"),codec=cc("vp09"),dims[]={8194,240};
+  appendAtom(format,cc("mdia"),&media,4);appendAtom(format,cc("codc"),&codec,4);
+  appendAtom(format,cc("vdim"),dims,8);appendAtom(format,cc("extn"),ext.data(),unsigned(ext.size()));
+  const std::vector<uint8_t> key={0x80,0x49,0x83,0x42};
+  const auto wire=frameRequest(key,1,1,0,72,&format,3,false,h.session()->uuid);
+  assert(h.ingress(wire.data(),unsigned(wire.size()))==kBadState);
+  h.workerThread.join();
+  assert(!nativeLive()&&!native.submits&&h.client->stats().declined==before.declined+1);
+  ++h.epoch;
+  assert(!h.createDecoder(cc("vp09"))&&!replyStatus(h));
+  assert(!h.startVp9(320,240)&&!replyStatus(h));
+  h.messages.clear();
+  assert(!h.submitLargeFrame(h.session()->uuid,h.token(1),1,key,11));
+  finish(h);
+  h.removeUuid(h.session()->uuid);h.workerThread.join();
+  assert(h.empties==1&&native.closes==2&&!native.loans);
+  wideHeld=false;native.reset();
+  std::puts("Cadence VP9 PASS: real envelope withdrawal and immediate WebKit start");
+}
+
 static void run() {
-  seek();reopen();capacity();siblings();
+  seek();reopen();capacity();siblings();vp9Reopen();
 }
 } // namespace cadence_test
