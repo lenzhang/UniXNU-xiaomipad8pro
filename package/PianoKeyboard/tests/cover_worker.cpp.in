@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Deterministic XNU scheduler, TLMM MMIO, panel and WN8030 target for the real worker.
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "../common/PianoIrq.h"
+#include "BitI2c.h"
+#include "HidDescriptors.h"
+#include "CoverPower.h"
+#include "HallSim.h"
+using namespace pianokeyboard;
+using event_t=uintptr_t;
+using wait_result_t=int;
+constexpr int FALSE=0, THREAD_AWAKENED=1, THREAD_UNINT=0, THREAD_CONTINUE_NULL=0,
+  TIMEOUT_URGENCY_SYS_NORMAL=1, TIMEOUT_URGENCY_LEEWAY=2, NSEC_PER_MSEC=1000000;
+struct Done {};
+struct Test {
+  const char *name="";
+  bool is(const char *s) const {return !strcmp(name,s);}
+  uint64_t ms=100, accepted=0;
+  int panel=1;
+  unsigned step=0, reads=0, keepalives=0, parks=0, reports=0, leds=0, timers=0;
+  bool frame=false, fail=false, injected=false, wake=false;
+  event_t event=0;
+  uint32_t timeout=0;
+  uint32_t gpio[216][4]={};
+} test;
+uint64_t nowMs(){return test.ms;}
+void note(const char*,...) {}
+void thread_wakeup_prim(event_t event,int,int){if(test.event==event)test.wake=true;}
+void prepare(event_t event,uint32_t timeout);
+void assert_wait(event_t event,int){prepare(event,0);}
+void assert_wait_timeout_with_leeway(event_t event,int,int,uint32_t timeout,uint32_t,int){prepare(event,timeout);}
+int thread_block(int);
+int current_thread(){return 0;}
+void clear_wait(int,int){test.event=0;}
+uint32_t rd32(uintptr_t a){return test.gpio[a/4096][a%4096/4];}
+void wr32(uintptr_t a,uint32_t value);
+void dsb(){}
+void bump(volatile uint64_t &n){__atomic_fetch_add(&n,1,__ATOMIC_RELAXED);}
+namespace pianoirq {
+namespace {
+@WAIT@
+struct SpiLine { bool stray(){return false;} };
+namespace tlmm {
+@SUMMARY@
+Shared table{};
+Shared *shared(const char*,char*,size_t){
+  assert(!strcmp(kResource,"PianoTlmmIrq"));
+  table.magic=kMagic; table.version=kVersion;
+  return &table;
+}
+@PIN@
+}
+}
+}
+#ifdef SHARED_SLOT
+#include "CoverIrq.h"
+#endif
+namespace tl=pianoirq::tlmm;
+constexpr unsigned kIrq=97,kStatus=95,kIo=4,kIntrCfg=8,kIntrStatus=12;
+struct {struct {uintptr_t va=80*4096;} page;uint32_t ctl=0;} gHall;
+#ifndef SHARED_SLOT
+struct {uint32_t intrCfg=0;} gPin[98];
+#endif
+struct {bool hall=true,hallTrace=false,hallActiveLow=true;} gArgs;
+uintptr_t pinVa(unsigned gpio){return gpio*4096;}
+bool level(unsigned gpio){return test.gpio[gpio][1];}
+void trigger(unsigned gpio,bool high){
+  test.gpio[gpio][1]=high;
+  test.gpio[gpio][3]=1;
+  if(test.gpio[gpio][2]&1) tl::summaryHandler(&tl::table);
+}
+void wr32(uintptr_t a,uint32_t value){
+  test.gpio[a/4096][a%4096/4]=value;
+  if(test.is("during") && a==pinVa(kIrq)+8 && (value&1) && !test.injected){
+    test.frame=test.injected=true;
+    trigger(kIrq,true);
+  }
+}
+void prepare(event_t event,uint32_t timeout){
+  test.event=event;test.timeout=timeout;test.wake=false;
+  if(test.is("assert") && !test.injected) {
+    test.frame=test.injected=true;
+    trigger(kIrq,true);
+  }
+}
+struct Bus {
+  I2c writeRead(uint8_t address,const uint8_t *reg,unsigned n,uint8_t *frame,unsigned len){
+    assert(address==kAddress && n==1 && *reg==kRegRuntime && len==kFrameBytes);
+    ++test.reads;
+    if(test.fail){test.fail=false;return I2c::nackAddress;}
+    memset(frame,0,len);
+    if(test.frame){
+      test.frame=false;
+      frame[0]=0x57;frame[2]=0x39;frame[3]=0x23;frame[5]=0x38;frame[6]=0x80;frame[7]=0xa2;frame[12]=test.is("detach") && test.reports ? 0 : 0x31;
+      frame[67]=sum8(frame+2,65);
+    }
+    test.gpio[kIrq][1]=0;
+    return I2c::ok;
+  }
+  void recover(){}
+};
+using IOReturn=int;
+using UInt32=uint32_t;
+using vm_size_t=size_t;
+using IOLock=int;
+IOLock *gHallSimLock=nullptr;
+HallSim gHallSim;
+void IOLockLock(int*){}
+void IOLockUnlock(int*){}
+struct IONotifier{};
+struct OSDictionary{void release(){}};
+constexpr int kIOMessageServicePropertyChange=1,kIOReturnUnsupported=2,kIOReturnSuccess=0,
+  gIOGeneralInterest=3,gIOPublishNotification=4,piano_keyboard_stage=0;
+struct IOService{
+  static OSDictionary *serviceMatching(const char*){static OSDictionary match;return &match;}
+  static IONotifier *addMatchingNotification(int kind,OSDictionary*,bool(*)(void*,void*,IOService*,IONotifier*),void*,void*){
+    assert(kind==gIOPublishNotification);
+    static IONotifier publish;return &publish;
+  }
+  template<class F> IONotifier *registerInterest(int,F,void*,void*){static IONotifier interest;return &interest;}
+};
+namespace pianodisplay {
+constexpr const char *kPowerKey="piano-display-power";
+IOService *copyPanel(){static IOService panel;return &panel;}
+bool marked(IOService*){return true;}
+int readState(IOService*){return test.panel;}
+}
+namespace pianobacklight {struct KeyWatch{};}
+#ifndef SHARED_SLOT
+namespace pianopower {struct DarkPoller {
+  bool active(){return false;}
+  void start(int,void(*)(void*),void*){}
+};}
+namespace pianodark {
+constexpr unsigned kKeyboardDetachedMs=500,kSlotKeyboard=0;
+unsigned backoffMs(unsigned ms,bool,unsigned){return ms;}
+}
+using thread_t=int*;
+constexpr int KERN_SUCCESS=0;
+int kernel_thread_start(void(*)(void*,int),void*,thread_t*){return 0;}
+void thread_deallocate(thread_t){}
+#endif
+const char *hex(const uint8_t*,unsigned,char*,size_t){return "";}
+struct PianoKeyboard {
+  Bus fBus;
+@FIELDS@
+@WAITDECL@
+  void armIrq();
+  void armHallEdge();
+  void pollHall(uint64_t);
+  void pollHall2(uint64_t){}
+  void hallOnly();
+  void serve();
+  void acceptHall(int,uint64_t,const char*);
+  void sleepPark();
+  void kickServe();
+  void readDisplay(uint64_t);
+  static bool panelPublished(void*,void*,IOService*,IONotifier*);
+  static IOReturn displayInterest(void*,void*,UInt32,IOService*,void*,vm_size_t);
+  void applyCover(CoverPower::Step,const char*);
+  void blank(const char*){}
+  void unblank(const char*,bool=false){}
+  bool readFrame();
+  void coverAttached(uint8_t);
+  void dispatch(const Report &r){
+    char line[220];
+@ATTACH@
+    }
+  }
+  void backlight(int,const char*){}
+  void sendAttachCommands(int,uint8_t){++test.reports;}
+  void sendCommand(uint8_t cmd,uint8_t,const char*){if(cmd==kCmdIndicator)++test.leds; if(cmd==kCmdKeyboardPower)++test.keepalives;}
+  template<class... A> void setProperty(A...){}
+  void published(const char *key){if(!strcmp(key,"piano-keyboard-hall"))test.accepted=nowMs();}
+  bool policyAnswer(bool*,bool*){return false;}
+  bool simHall(uint64_t,bool){return false;}
+  void lidNotify(bool){}
+  void releaseAll(){}
+  void describe(uint64_t){}
+  void waitForResume(){
+    assert(!(test.gpio[80][2]&1) && !(test.gpio[97][2]&1) && !(test.gpio[95][2]&1));
+    assert((test.gpio[95][2]&0x1f)==0x16);
+    ++test.parks; fSleepWanted=false;
+    test.gpio[80][1]=0;
+    test.gpio[95][3]=1;
+  }
+};
+#ifndef SHARED_SLOT
+void PianoKeyboard::hallRelay(void*,int){}
+#endif
+@METHODS@
+PianoKeyboard *worker;
+int thread_block(int){
+  if(++test.step>120) throw Done{};
+  const unsigned ms=test.timeout;
+  if (ms) ++test.timers;
+  if(test.is("bounce") || test.is("hall-only")){
+    if (test.step<=3) {
+      if(ms && ms<2) throw Done{};
+      test.ms+=2;
+      trigger(80,test.step==2);
+    } else if (test.step<=5 && ms && ms<=20) {
+      test.ms+=ms;
+      return 0;
+    } else throw Done{};
+  } else if(test.is("sleep") && worker->fAttached) {
+    if(!test.parks){worker->fSleepWanted=true;worker->kickServe();}
+    else if(ms && ms<=20){test.ms+=ms;return 0;}
+    else throw Done{};
+  } else if(test.is("detach") && test.step==1) {
+    test.frame=true;
+    trigger(kIrq,true);
+  } else if(test.is("keepalive") && test.step==1 && ms) {
+    test.ms+=ms;
+    return 0;
+  } else if(test.is("status") && test.step==1){
+    trigger(95,true);
+  } else if(test.is("led") && test.step==1) {
+    worker->fLedWanted=kLedCapsLock;
+    __atomic_add_fetch(&worker->fLedRequests,1,__ATOMIC_RELEASE);
+    worker->kickServe();
+  } else if (test.is("read") && worker->fReadErrors && !worker->fAttached && ms) {
+    test.ms+=ms;
+    return 0;
+  } else if((test.is("attach") || test.is("read")) && test.step==1){
+    test.frame=true;test.fail=test.is("read");
+    trigger(kIrq,true);
+  } else if(test.is("idle") && ms && test.ms<60100) {
+    test.ms+=ms; return 0;
+  } else throw Done{};
+  return test.wake?THREAD_AWAKENED:0;
+}
+int main(){
+#ifdef SHARED_SLOT
+  using tl::resolveWakeSlot;
+  assert(resolveWakeSlot(3,8,8)==3 && resolveWakeSlot(4,3,8)==3 && resolveWakeSlot(4,0,8)==0);
+  assert(resolveWakeSlot(4,7,8)==7 && resolveWakeSlot(4,99,8)==4);
+  Earliest due{};
+  due.add(0);assert(due.waitMs(123)==Earliest::forever);
+  due.add(5000);due.add(0);due.add(3000);due.add(4000);
+  assert(due.waitMs(1000)==2000 && !due.waitMs(3000) && !due.waitMs(9000));
+#endif
+  int failures=0;
+  for(const char *name: {"idle","before","during","assert","attach","read","bounce","hall-only","status","sleep","led","detach","keepalive","light"}){
+    test=Test{};test.name=name;
+    tl::table={};tl::table.state=tl::kStateUp;
+    tl::table.claimed=1; // another client owns slot zero
+    PianoKeyboard k{};worker=&k;
+    test.gpio[80][1]=1;k.fHall=1;k.fHallDebounce.reset(1);
+    k.fCover.configure(true);k.fGate.configure(true);
+    if(test.is("light"))k.fBacklight.configure(50,5000);
+    if(test.is("before") || test.is("sleep") || test.is("led") || test.is("detach") || test.is("keepalive") || test.is("light")){
+      test.frame=true;trigger(97,true);
+    }
+    if(test.is("status"))test.panel=0;
+    if(!test.is("hall-only")) k.armIrq();
+    k.armHallEdge();
+    try { if(test.is("hall-only"))k.hallOnly();else k.serve(); } catch(Done&) {}
+    bool ok=false;
+    if(test.is("idle"))ok=!test.timers && !test.reads;
+    else if(test.is("bounce") || test.is("hall-only"))
+      ok=k.fHall==0 && k.fHallChanges==1 && test.accepted==126 && !test.timeout;
+    else if(test.is("status"))ok=k.fStatusLevel && !test.timeout && !test.reads;
+    else if(test.is("sleep"))ok=test.parks==1 && test.accepted==120 && k.fHall==0 && test.timeout==11980;
+    else if(test.is("detach"))ok=!k.fAttached && test.reports==1 && test.reads==4 && !test.timeout;
+    else if(test.is("keepalive"))ok=test.keepalives==1 && test.reads==2 && test.timeout==12000;
+    else if(test.is("light"))ok=k.fAttached && test.timeout==5000;
+    else ok=k.fAttached && test.reports==1 && test.reads==(test.is("read")?3u:2u) && test.timeout==12000 &&
+            (!test.is("led") || test.leds==1);
+    printf("cover %-10s timers %u last %u reads %u lid %llu parks %u %s\n",name,test.timers,test.timeout,test.reads,
+           (unsigned long long)test.accepted,test.parks,ok?"PASS":"FAIL");
+    failures+=!ok;
+  }
+  return failures!=0;
+}

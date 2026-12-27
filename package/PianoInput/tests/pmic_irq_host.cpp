@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all pmic_irq_host.cpp -o /tmp/pmic_irq_host && /tmp/pmic_irq_host
 // Host test of Sm8750PmicIrq.h against a model of a PMIC peripheral and the arbiter: the level trigger proves the path once, and no
 // key change is lost however its edges fall between the handler's and the thread's steps.
 #include "../Sm8750PmicIrq.h"
