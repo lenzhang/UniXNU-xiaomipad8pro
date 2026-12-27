@@ -33,7 +33,8 @@ import macos_release  # noqa: E402
 import product_cache  # noqa: E402
 
 # This repository's files the environment runs or reads, at their paths under /opt/piano/src.
-SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'pins', 'boards', 'configs', 'data/usb-xhci', 'package/PianoA830/adreno830/NativeAdrenoABI.h',
+SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'configs', 'data/usb-xhci',
+           'package/PianoA830/adreno830/NativeAdrenoABI.h',
            'package/PianoSensors/tools', 'tooling/adt', 'tooling/build', 'tooling/firmware', 'tooling/identity', 'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
            'tooling/userland/account-setup')
@@ -174,6 +175,8 @@ def runnable(root):
         if not line.startswith(b'#!'):
             continue
         interp, *args = line[2:].decode().split()
+        if interp == '/system/bin/sh':
+            continue   # Android runs it by that line; the environment gives it to its own sh (bootflag.sh)
         programs = [[interp.lstrip('/')]]
         if interp == '/usr/bin/env' and args:
             programs.append([f'{d}/{args[0]}' for d in ('bin', 'usr/bin')])
