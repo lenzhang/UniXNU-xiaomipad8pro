@@ -35,17 +35,7 @@ HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 "$O/host-tests/ir_host"
 "${CC:-cc}" -std=c11 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/enc_host.c" -o "$O/host-tests/enc_host"
 "$O/host-tests/enc_host"
-# 1b PianoIR.cpp's setPowerState against a mocked map (hostkit/): kOn before run() maps touches no bus - the
-#    ab-0449 abort (rd32(0 + kGccVote)) faults on the host when the guard is gone. PianoIR.cpp compiled
-#    verbatim; its unused-parameter warnings belong to the kernel recipe, not the host flags.
-"${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P/tests/hostkit" "${INC[@]}" "$P/tests/setpower_host.cpp" \
-  "$O/host-tests/geni_spi.host.o" -o "$O/host-tests/setpower_host"
-"$O/host-tests/setpower_host"
-# 1c the mock-GPI sequence: PianoIR.cpp verbatim + the simulated engine (its IODelay is a real usleep, so the
-#    kext's bounded polls span the simulator's ticks)
-"${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P/tests/hostkit" "${INC[@]}" "$P/tests/gpi_host.cpp" \
-  "$O/host-tests/geni_spi.host.o" -o "$O/host-tests/gpi_host"
-"$O/host-tests/gpi_host" 2> >(grep -v '^PianoIR:' >&2)
+bash "$P/tests/run-driver-host.sh" "$O/host-tests"   # 1b and 1c
 if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/IrWave.h" "$P/IrValidate.h" "$P/IrBus.h" "$P/PianoIrMsg.h" "$P/IrEncoders.h" "$P/GpiDma.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi

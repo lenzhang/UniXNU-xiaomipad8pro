@@ -208,6 +208,9 @@ class Recipe(unittest.TestCase):
             if '-framework ' in suite.read_text() and any(f'tests/{suite.name}' in text for text in builders.values()):
                 self.assertIn(suite.relative_to(REPO).as_posix(), listed)
                 self.assertIn('uname -s', suite.read_text(), f'{suite} would fail on Linux')
+        for suite in (REPO / 'package').glob('*/tests/*.sh'):   # and every one that skips AArch64 instructions
+            if 'uname -m' in suite.read_text():
+                self.assertTrue(suite.relative_to(REPO).as_posix() in listed or f'tests/{suite.name}' in on_mac, suite)
         for name, text in builders.items():
             for_all = re.sub(r'^if \[\[ \$OSTYPE == darwin\* \]\]; then.*?^fi$', '', text, flags=re.M | re.S)
             self.assertNotIn('-framework ', for_all, f'{name} would fail on Linux')

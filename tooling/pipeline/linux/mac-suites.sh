@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# The Mac's half of the kexts' host tests: the suites that skip a part on Linux because it needs Apple's frameworks, and the GPU
-# driver's, which run its AArch64 instructions. The driver's firmware comes from PIANO_GPU_FW, as for its kext.
+# The Mac's half of the kexts' host tests: the suites that skip a part on Linux because it needs Apple's frameworks or runs a
+# driver's AArch64 instructions, and all of the GPU driver's. The driver's firmware comes from PIANO_GPU_FW, as for its kext.
 # test-linux.py checks that every such suite the kext builders run is here.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -10,6 +10,7 @@ suites=(
   package/PianoVideo/tests/run-bringup-host.sh
   package/PianoAudio/tests/run-audio-host.sh
   package/PianoAne/tests/run-ane-host.sh
+  package/PianoIR/tests/run-driver-host.sh
 )
 logs=$(mktemp -d "${TMPDIR:-/tmp}/mac-suites.XXXXXX")
 trap 'rm -r -- "$logs"' EXIT
