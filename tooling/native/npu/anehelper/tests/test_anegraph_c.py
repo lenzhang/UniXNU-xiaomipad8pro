@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host test of the C graph executor: synthetic graphs, expected values in pure Python, ASan + UBSan build."""
+import math
+import os
+import plistlib
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hostbuild  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent
+
+
+def f16(v):
+    return struct.unpack("<e", struct.pack("<e", v))[0]
+
+
+def half_bits(v):
+    return struct.unpack("<h", struct.pack("<e", v))[0]
+
+
+def unit(kind, bottom, params=None, **extra):
+    d = {"Type": kind, "Bottom": bottom, "OutputType": "Float16", "Name": "n", "EspressoLayerName": "l",
+         "UnescapedName": "n", "UnescapedBottom": bottom}
+    if params is not None:
+        d["Params"] = params
+    d.update(extra)
+    return d
+
+
+class Net:
+    def __init__(self, c, h, w):
+        self.blob = bytearray(8)
+        self.procedures = None                         # one for each configuration of the network, as the compiler lists them
+        self.net = {"Inputs": ["x"], "Outputs": [], "Units": [], "Weights": ["/nowhere/src.weights", "net.additional.weights"],
+                    "x": {"BatchSize": 1, "InputChannels": c, "InputHeight": h, "InputWidth": w, "InputInterleave": 1,
+                          "InputType": "Float16"}}
+
+    def weights(self, values, fmt="e"):
+        off = len(self.blob)
+        self.blob += struct.pack("<%d%s" % (len(values), fmt), *values)
+        return off
+
+    def constant(self, name, values, c, h, w):
+        off = self.weights(values)
+        self.net.setdefault("Constants", []).append(name)
+        self.net[name] = {"ConstantByteOffset": off, "ConstantChannels": c, "ConstantHeight": h, "ConstantWidth": w,
+                          "ConstantIndex": 1, "ConstantInterleave": 1, "ConstantName": name, "ConstantType": "Float16",
+                          "ConstantRowStride": 2 * w, "ConstantPlaneStride": 2 * w * h}
+
+    def add(self, name, u, out=False):
+        self.net[name] = dict(u, Name=name, UnescapedName=name)
+        self.net["Units"].append(name)
+        if out:
+            self.net[name + "@output"] = {"Bottom": name, "OutputType": "Float16"}
+            self.net["Outputs"].append(name + "@output")
+
+    def write(self, d):
+        top = {"Networks": ["net"], "net": self.net}
+        if self.procedures:
+            top["ProcedureList"] = self.procedures
+        with open(Path(d) / "net.plist", "wb") as f:
+            plistlib.dump(top, f, fmt=plistlib.FMT_BINARY)
+        (Path(d) / "net.additional.weights").write_bytes(bytes(self.blob))
+
+
+class CExecutor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.exe = str(Path(cls.tmp.name) / "anegraph_run")
+        hostbuild.build(cls.exe, ("tests/anegraph_run.c",) + hostbuild.EXECUTOR)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_graph(self, net, x, fp32=True):
+        d = tempfile.mkdtemp(dir=self.tmp.name)
+        net.write(d)
+        inp = Path(d) / "in.f32"
+        inp.write_bytes(struct.pack("<%df" % len(x), *x))
+        args = [self.exe, d, d] + (["--fp32"] if fp32 else []) + [str(inp)]
+        r = subprocess.run(args, capture_output=True, text=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+        outs = []
+        if r.returncode == 0:
+            for i in range(len(net.net["Outputs"])):
+                b = (Path(d) / f"{i}.f32").read_bytes()
+                outs.append(list(struct.unpack("<%df" % (len(b) // 4), b)))
+        return r, outs
+
+    def conv_params(self, net, k, kh, kw, stride=1, pad=0, kind="Conv"):
+        p = {"KernelGroupReuse": False, "KernelHeight": kh, "KernelWidth": kw, "KernelIndex": 1, "KernelMode": "Dense",
+             "KernelOffset": net.weights(k), "KernelType": "Float16", "Step": [stride, stride], "Type": kind}
+        if pad:
+            p.update(PadTop=pad, PadBot=pad, PadLeft=pad, PadRight=pad, PaddingMode="Zero")
+        return p
+
+    def test_conv_stride_pad_bias(self):
+        cin, h, w, cout = 2, 5, 6, 3
+        x = [f16(((i * 37) % 23 - 11) / 8) for i in range(cin * h * w)]
+        k = [f16(((i * 13) % 17 - 8) / 16) for i in range(cout * cin * 9)]
+        bias = [f16(v) for v in (0.5, -1.25, 2.0)]
+        net = Net(cin, h, w)
+        net.add("t", unit("Conv", "x", self.conv_params(net, k, 3, 3, stride=2, pad=1), OutputChannels=cout))
+        net.add("c", unit("GOC", "t", {"BiasScaleGroupData": {"BiasOffset": net.weights(bias), "BiasIndex": 1,
+                                                              "BiasCount": cout, "BiasType": "Float16"}}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        oh, ow = 3, 3
+        exp = []
+        for o in range(cout):
+            for oy in range(oh):
+                for ox in range(ow):
+                    s = bias[o]
+                    for c in range(cin):
+                        for i in range(3):
+                            for j in range(3):
+                                iy, ix = oy * 2 + i - 1, ox * 2 + j - 1
+                                if 0 <= iy < h and 0 <= ix < w:
+                                    s += x[(c * h + iy) * w + ix] * k[((o * cin + c) * 3 + i) * 3 + j]
+                    exp.append(s)
+        self.assertEqual(len(outs[0]), len(exp))
+        for a, b in zip(outs[0], exp):
+            self.assertAlmostEqual(a, b, places=4)
+
+    def test_channelwise_sigmoid_pool_broadcast(self):
+        c, h, w = 3, 4, 4
+        x = [f16(((i * 29) % 19 - 9) / 4) for i in range(c * h * w)]
+        k = [f16(((i * 7) % 11 - 5) / 8) for i in range(c * 9)]
+        net = Net(c, h, w)
+        net.add("d", unit("Conv", "x", self.conv_params(net, k, 3, 3, pad=1, kind="ChannelWiseConv"), OutputChannels=c, NumGroups=c))
+        net.add("p", unit("Reduction", "d", {"Type": "Avg", "Dimension": ["Width", "Height"]}))
+        net.add("s", unit("Neuron", "p", {"Type": "SigmoidHighPrecision"}))
+        net.add("m", unit("ScaledElementWise", ["d", "s"], {"Type": "Mult"}))
+        net.add("a", unit("ScaledElementWise", ["m", "x"], {"Type": "Add"}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = []
+        for ch in range(c):
+            for oy in range(h):
+                for ox in range(w):
+                    s = 0.0
+                    for i in range(3):
+                        for j in range(3):
+                            iy, ix = oy + i - 1, ox + j - 1
+                            if 0 <= iy < h and 0 <= ix < w:
+                                s += x[(ch * h + iy) * w + ix] * k[(ch * 3 + i) * 3 + j]
+                    d.append(s)
+        exp = []
+        for ch in range(c):
+            plane = d[ch * h * w:(ch + 1) * h * w]
+            g = 1 / (1 + math.exp(-sum(plane) / len(plane)))
+            exp += [v * g + x[ch * h * w + i] for i, v in enumerate(plane)]
+        for a, b in zip(outs[0], exp):
+            self.assertAlmostEqual(a, b, places=4)
+
+    def test_fp16_rounding(self):
+        net = Net(1, 1, 1)
+        net.add("c", unit("Conv", "x", self.conv_params(net, [f16(1 / 3)], 1, 1), OutputChannels=1), out=True)
+        r, outs = self.run_graph(net, [1.0], fp32=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs[0][0], f16(f16(1 / 3)))
+
+    def test_step_is_width_then_height(self):
+        # The compiler input of a layer with stride_y = 2 (kernel 1 wide, 2 high) says Step [1, 2].
+        n = Net(1, 4, 3)
+        p = self.conv_params(n, [1.0, 10.0], 2, 1)
+        p["Step"] = [1, 2]
+        n.add("y", unit("Conv", "x", p, OutputChannels=1), out=True)
+        n.add("z", unit("Pooling", "x", {"KernelHeight": 1, "KernelWidth": 2, "Step": [2, 1], "Type": "Max"}), out=True)
+        x = [float(v) for v in range(12)]
+        r, outs = self.run_graph(n, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs[0], [x[3 * i + j] + 10 * x[3 * i + 3 + j] for i in (0, 2) for j in range(3)])
+        self.assertEqual(outs[1], [x[3 * i + 1] for i in range(4)])
+
+    def test_transpose_without_dimensions_keeps_the_value(self):
+        n = Net(2, 1, 2)
+        n.add("y", unit("Transpose", "x", {"TransposeDimensions": []}), out=True)
+        r, outs = self.run_graph(n, [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs[0], [1.0, 2.0, 3.0, 4.0])
+
+    def test_conv_sum_past_float16_is_kept_for_the_scale(self):
+        # An 8-bit kernel's raw sum may pass 65504; the scale unit behind it brings it back (the engine does both in one step).
+        n = Net(4, 1, 1)
+        params = self.conv_params(n, [], 1, 1)
+        params.update(KernelType="Int8", KernelOffset=n.weights([100] * 4, "b"))
+        n.add("k", unit("Conv", "x", params, OutputChannels=1))
+        n.add("y", unit("GOC", "k", {"ScaleScalar": half_bits(1 / 1024)}), out=True)
+        r, outs = self.run_graph(n, [250.0] * 4, fp32=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs[0][0], f16(100000 / 1024))
+        # Read by something else as well, the sum is a stored Float16 value.
+        n.add("z", unit("Neuron", "k", {"Type": "ReLU"}), out=True)
+        self.assertEqual(self.run_graph(n, [250.0] * 4, fp32=False)[1], [[math.inf], [math.inf]])
+
+    def refused(self, net, text):
+        r, _ = self.run_graph(net, [0.0] * 4)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("refused", r.stderr)
+        self.assertIn(text, r.stderr)
+
+    def test_unknown_kind_refused(self):
+        net = Net(1, 2, 2)
+        net.add("u", unit("Resize", "x", {"Type": "Bilinear"}), out=True)
+        self.refused(net, "unit kind")
+
+    def test_weights_outside_file_refused(self):
+        net = Net(1, 2, 2)
+        p = self.conv_params(net, [1.0], 1, 1)
+        p["KernelOffset"] = 1 << 30
+        net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
+        self.refused(net, "outside file")
+
+    def test_huge_kernel_count_refused(self):
+        net = Net(1, 2, 2)
+        net.add("c", unit("Conv", "x", self.conv_params(net, [1.0], 1, 1), OutputChannels=1 << 20), out=True)
+        self.refused(net, "Conv geometry")
+
+    def test_unknown_param_and_bad_bottom_refused(self):
+        net = Net(1, 2, 2)
+        p = self.conv_params(net, [1.0], 1, 1)
+        p["KernelMode"] = "Sparse"
+        net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
+        self.refused(net, "kernel mode")
+        net = Net(1, 2, 2)
+        net.add("c", unit("Neuron", "nope", {"Type": "ReLU"}), out=True)
+        self.refused(net, "unknown input")
+
+    def test_shape_mismatch_refused(self):
+        net = Net(2, 2, 2)
+        net.add("p", unit("Conv", "x", self.conv_params(net, [1.0] * 6, 1, 1), OutputChannels=3))
+        net.add("a", unit("ScaledElementWise", ["p", "x"], {"Type": "Add"}), out=True)
+        r, _ = self.run_graph(net, [0.0] * 8)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("elementwise shapes", r.stderr)
+
+    def close(self, got, want, places=4):
+        self.assertEqual(len(got), len(want))
+        for a, b in zip(got, want):
+            self.assertAlmostEqual(a, b, places=places)
+
+    def test_gain_offset_order_and_8bit_kernel(self):
+        # (conv(x, int8 kernel) + bias) * scale, then (v + 3) * float16(1/6)
+        x = [f16(v) for v in (0.5, -1.0, 2.0, 0.25)]                  # [2, 1, 2]
+        k = [-128, 127, 3, -7, 0, 64]                                 # [3, 2, 1, 1]
+        bias, scale = [10.0, -20.0, 5.0], [0.5, 0.25, 2.0]
+        net = Net(2, 1, 2)
+        net.add("t", unit("Conv", "x", {"KernelGroupReuse": False, "KernelHeight": 1, "KernelWidth": 1, "KernelIndex": 1,
+                                        "KernelMode": "Dense", "KernelOffset": net.weights(k, "b"), "KernelType": "Int8",
+                                        "Step": [1, 1], "Type": "Conv"}, OutputChannels=3))
+        net.add("g", unit("GOC", "t", {"BiasScaleGroupData": {
+            "BiasOffset": net.weights(bias), "BiasIndex": 1, "BiasCount": 3, "BiasType": "Float16",
+            "ScaleOffset": net.weights(scale, "f"), "ScaleIndex": 1, "ScaleCount": 3, "ScaleType": "Float32"}}))
+        net.add("s", unit("GOC", "g", {"BiasScalar": 16896, "ScaleScalar": 12629}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sixth = f16(1 / 6)
+        want = []
+        for o in range(3):
+            for j in range(2):
+                v = (k[o * 2] * x[j] + k[o * 2 + 1] * x[2 + j] + bias[o]) * scale[o]
+                want.append((v + 3.0) * sixth)
+        self.close(outs[0], want, places=3)
+
+    def test_neurons(self):
+        x = [-5.0, -1.0, 0.0, 0.25, 2.0, 7.0]
+        net = Net(1, 2, 3)
+        net.add("c", unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": -15360, "ReluMax": 17408}), out=True)   # [-4, 4]
+        net.add("e", unit("GOC", "c", {"BiasScalar": 17920}))                                                    # + 6
+        net.add("r", unit("Neuron", "e", {"Type": "Rsqrt"}), out=True)
+        net.add("t", unit("Neuron", "x", {"Type": "Tanh"}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        clamp = [min(max(v, -4.0), 4.0) for v in x]
+        self.close(outs[0], clamp)
+        self.close(outs[1], [1 / math.sqrt(v + 6) for v in clamp])
+        self.close(outs[2], [math.tanh(v) for v in x])
+
+    def test_view_concat_reduce_max_constant(self):
+        c, h, w = 4, 3, 5
+        x = [f16(((i * 31) % 29 - 14) / 8) for i in range(c * h * w)]
+        const = [f16(0.25), f16(-0.5)]
+        net = Net(c, h, w)
+        net.constant("k", const, 2, 1, 1)
+        net.add("a", unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 2}))
+        net.add("v", unit("InputView", "a", {"Dimension": "Width", "Offset": 2, "Size": 3}))
+        net.add("m", unit("ScaledElementWise", ["v", "k"], {"Type": "Max"}))
+        net.add("cat", unit("Concat", ["m", "v", "m"], {"Dimension": "Channel"}), out=True)
+        net.add("sum", unit("Reduction", "cat", {"Type": "Sum", "Dimension": ["Channel"]}), out=True)
+        net.add("avg", unit("Reduction", "cat", {"Type": "Avg", "Dimension": ["Width", "Height"]}), out=True)
+        net.add("rows", unit("Concat", ["v", "v"], {"Dimension": "Height"}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = [[[x[((ch + 1) * h + i) * w + j + 2] for j in range(3)] for i in range(h)] for ch in range(2)]
+        m = [[[max(v[ch][i][j], const[ch]) for j in range(3)] for i in range(h)] for ch in range(2)]
+        cat = m + v + m
+        flat = lambda t: [e for pl in t for row in pl for e in row]
+        self.close(outs[0], flat(cat))
+        self.close(outs[1], [sum(cat[ch][i][j] for ch in range(6)) for i in range(h) for j in range(3)])
+        self.close(outs[2], [sum(sum(row) for row in pl) / (h * 3) for pl in cat])
+        self.close(outs[3], flat([pl + pl for pl in v]))
+
+    def test_pooling_and_resize(self):
+        c, h, w = 2, 4, 6
+        x = [f16(((i * 37) % 23 - 11) / 4) for i in range(c * h * w)]
+        at = lambda ch, i, j: x[(ch * h + i) * w + j]
+        grid = [{"Coordinate": "Height", "SamplingGridMode": "UnalignedCorners"},
+                {"Coordinate": "Width", "SamplingGridMode": "UnalignedCorners"}]
+        meth = [{"Coordinate": "Height", "SamplingMethod": "Linear"}, {"Coordinate": "Width", "SamplingMethod": "Linear"}]
+        net = Net(c, h, w)
+        net.add("avg", unit("Pooling", "x", {"AverageCountExcludePadding": False, "KernelHeight": 2, "KernelWidth": 2,
+                                             "Step": [2, 2], "Type": "Avg"}), out=True)
+        net.add("max", unit("Pooling", "x", {"KernelHeight": 3, "KernelWidth": 3, "Step": [1, 1], "Type": "Max", "PadTop": 1,
+                                             "PadBot": 1, "PadLeft": 1, "PadRight": 1, "PaddingMode": "Zero"}), out=True)
+        net.add("up", unit("Resize", "x", {"SamplingGridInfo": grid, "SamplingMethodInfo": meth, "ScaleFactorX": 2.0,
+                                           "ScaleFactorY": 2.0}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.close(outs[0], [sum(at(ch, 2 * i + a, 2 * j + b) for a in (0, 1) for b in (0, 1)) / 4
+                             for ch in range(c) for i in range(2) for j in range(3)])
+        self.close(outs[1], [max(at(ch, i + a, j + b) for a in (-1, 0, 1) for b in (-1, 0, 1) if 0 <= i + a < h and 0 <= j + b < w)
+                             for ch in range(c) for i in range(h) for j in range(w)])
+
+        def lin(n_in, o):          # pixel centres aligned
+            src = min(max((o + 0.5) / 2 - 0.5, 0), n_in - 1)
+            lo = int(src)
+            return lo, min(lo + 1, n_in - 1), src - lo
+        want = []
+        for ch in range(c):
+            for oy in range(2 * h):
+                y0, y1, wy = lin(h, oy)
+                for ox in range(2 * w):
+                    x0, x1, wx = lin(w, ox)
+                    top = at(ch, y0, x0) * (1 - wx) + at(ch, y0, x1) * wx
+                    bot = at(ch, y1, x0) * (1 - wx) + at(ch, y1, x1) * wx
+                    want.append(top * (1 - wy) + bot * wy)
+        self.close(outs[2], want)
+
+    def test_pad_reshape_transpose_nearest(self):
+        c, h, w = 2, 2, 3
+        x = [float(i + 1) for i in range(c * h * w)]
+        at = lambda ch, i, j: x[(ch * h + i) * w + j]
+        grid = [{"Coordinate": "Height", "SamplingGridMode": "UnalignedCorners"},
+                {"Coordinate": "Width", "SamplingGridMode": "UnalignedCorners"}]
+        near = [{"Coordinate": "Height", "SamplingMethod": "NearestNeighbor"},
+                {"Coordinate": "Width", "SamplingMethod": "NearestNeighbor"}]
+        net = Net(c, h, w)
+        net.add("pad", unit("Padding", "x", {"BackgroundValue": 0, "PadTop": 0, "PadBot": 1, "PadLeft": 2, "PadRight": 0,
+                                             "PadChannelFront": 1, "PadChannelBack": 0, "PadFront": 0, "PadBack": 0,
+                                             "PadBatchFront": 0, "PadBatchBack": 0,
+                                             "PaddingInfo": [{"PaddingMode": "Background", "Coordinate": "Width"},
+                                                             {"PaddingMode": "Background", "Coordinate": "Height"}]}), out=True)
+        net.add("flat", unit("Reshape", "x", {"ReshapedBatch": 1, "ReshapedChannel": 2, "ReshapedDepth": 1,
+                                              "ReshapedHeight": 1, "ReshapedWidth": 6}), out=True)
+        net.add("swap", unit("Transpose", "flat", {"TransposeDimensions": [
+            {"TransposeDestinationDimension": "Width", "TransposeSourceDimension": "Channel"},
+            {"TransposeDestinationDimension": "Channel", "TransposeSourceDimension": "Width"}]}), out=True)
+        net.add("up", unit("Resize", "x", {"SamplingGridInfo": grid, "SamplingMethodInfo": near, "ScaleFactorX": 2.0,
+                                           "ScaleFactorY": 2.0}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pad = [0.0] * (3 * 3 * 5)
+        for ch in range(c):
+            for i in range(h):
+                for j in range(w):
+                    pad[((ch + 1) * 3 + i) * 5 + j + 2] = at(ch, i, j)
+        self.assertEqual(outs[0], pad)
+        self.assertEqual(outs[1], x)
+        self.assertEqual(outs[2], [x[ch * 6 + k] for k in range(6) for ch in range(2)])       # [6, 1, 2]
+        self.assertEqual(outs[3], [at(ch, i // 2, j // 2) for ch in range(c) for i in range(2 * h) for j in range(2 * w)])
+
+    def test_matmul_softmax_scaled_add(self):
+        import math
+        c, h, w = 2, 2, 3
+        x = [f16(((i * 29) % 17 - 8) / 4) for i in range(c * h * w)]
+        at = lambda ch, i, j: x[(ch * h + i) * w + j]
+        net = Net(c, h, w)
+        # t = x with channel and width swapped: [3, 2, 2]; mm[c, h, w] = sum_k x[c, h, k] * t[k, h, w]
+        net.add("t", unit("Transpose", "x", {"TransposeDimensions": [
+            {"TransposeDestinationDimension": "Width", "TransposeSourceDimension": "Channel"},
+            {"TransposeDestinationDimension": "Channel", "TransposeSourceDimension": "Width"}]}))
+        net.add("mm", unit("MatrixMultiplication", ["x", "t"], OutputChannels=2), out=True)
+        net.add("sm", unit("Softmax", "x", {"SubtractMax": True, "Dimension": "Width"}), out=True)
+        net.add("sc", unit("Softmax", "x", {"SubtractMax": True, "Dimension": "Channel"}), out=True)
+        net.add("half", unit("ScaledElementWise", ["x", "x"], {"Type": "Add", "Scale": half_bits(0.25)}), out=True)
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.close(outs[0], [sum(at(ch, i, k) * at(j, i, k) for k in range(w)) for ch in range(c) for i in range(h) for j in range(c)])
+        def soft(v):
+            e = [math.exp(a - max(v)) for a in v]
+            return [a / sum(e) for a in e]
+        self.close(outs[1], [s for ch in range(c) for i in range(h) for s in soft([at(ch, i, j) for j in range(w)])])
+        sc = [[soft([at(ch, i, j) for ch in range(c)]) for j in range(w)] for i in range(h)]
+        self.close(outs[2], [sc[i][j][ch] for ch in range(c) for i in range(h) for j in range(w)])
+        self.assertEqual(outs[3], [v * 0.5 for v in x])
+        bad = Net(c, h, w)
+        bad.add("mm", unit("MatrixMultiplication", ["x", "x"], OutputChannels=2), out=True)     # width 3 against 2 channels
+        r, _ = self.run_graph(bad, x)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MatrixMultiplication shapes", r.stderr + r.stdout)
+
+    def test_pad_reshape_transpose_refusals(self):
+        def one(kind, params):
+            net = Net(2, 2, 3)
+            net.add("u", unit(kind, "x", params), out=True)
+            r, _ = self.run_graph(net, [0.0] * 12)
+            self.assertNotEqual(r.returncode, 0, (kind, params))
+            self.assertIn("refused", r.stderr + r.stdout)
+        one("Padding", {"PadLeft": 1, "PaddingInfo": [{"PaddingMode": "Replication", "Coordinate": "Width"}]})
+        one("Padding", {"PadLeft": 100000})
+        one("Padding", {"PadBatchFront": 1})
+        one("Reshape", {"ReshapedBatch": 1, "ReshapedChannel": 5, "ReshapedDepth": 1, "ReshapedHeight": 1, "ReshapedWidth": 3})
+        one("Transpose", {"TransposeDimensions": [{"TransposeDestinationDimension": "Width", "TransposeSourceDimension": "Channel"}]})
+
+    def test_new_refusals(self):
+        cases = ((unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": 0}), "Neuron params"),
+                 (unit("GOC", "x", {"BiasScalar": 70000}), "scalar"),
+                 (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9}), "view"),
+                 (unit("Reduction", "x", {"Type": "Max", "Dimension": ["Channel"]}), "unit kind"),
+                 (unit("Resize", "x", {"SamplingGridInfo": [], "SamplingMethodInfo": [], "ScaleFactorX": 2.0,
+                                       "ScaleFactorY": 2.0}), "Resize sampling"),
+                 (unit("Pooling", "x", {"KernelHeight": 9, "KernelWidth": 9, "Type": "Max"}), "Pooling geometry"),
+                 (unit("Concat", ["x", "nope"], {"Dimension": "Channel"}), "unknown input"))
+        for u, text in cases:
+            net = Net(1, 2, 2)
+            net.add("u", u, out=True)
+            self.refused(net, text)
+        net = Net(1, 2, 2)
+        net.constant("k", [1.0], 1, 1, 1)
+        net.net["k"]["ConstantByteOffset"] = 1 << 40
+        net.add("u", unit("ScaledElementWise", ["x", "k"], {"Type": "Add"}), out=True)
+        self.refused(net, "constant k")
+
+
+if __name__ == "__main__":
+    unittest.main()
