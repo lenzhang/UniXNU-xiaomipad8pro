@@ -6,6 +6,8 @@
   `drivers/soc/power/ChargeModel.h`, `drivers/soc/power/ErhaiPower.cpp`
   and `drivers/soc/power/tests/charge.cpp` (BSD-2-Clause-Patent,
   Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.).
+  The source-list rules come from `631852a84be95ea6c56735ab7eef3d8b253e1ea4`,
+  and the path order, reasons and APDO decoding from `1bf65a13c1d49c070ebbafea030b0f18e9a38321`.
   History and reconnect tests derive from `27e021950d2e066743880f23cdff806384104973`,
   atomic PPS acknowledgement from `3245083349f2e2b47325f4296ed5400b614dc1ff`,
   and physical attachment handling from `d7942b3dab43def2982e37d3d2540e7adc58f991`.

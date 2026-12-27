@@ -46,6 +46,7 @@ struct ChargeHistory {
   void resume(uint64_t now)
   {
     after = now;
+    busUV = 0;
     replug |= active && committed && disconnected;
     committed = disconnected = false;
   }
@@ -106,6 +107,11 @@ struct ChargeHistory {
     if (!active || !c.connected || !c.sink || !c.pd || !c.pdos || c.pdos > 7) return;
     const uint32_t first = c.source_pdo[0];
     if (first >> 30 || ((first >> 10) & 1023u) * 50u != 5000 || !(first & 1023u)) return;
+    // A periodic report of the same advertised list must not undo the
+    // actual source limit selected by CpMcaObservation::fill.
+    bool changed = live.pdos != c.pdos;
+    for (unsigned i = 0; i < c.pdos; ++i) changed |= c.source_pdo[i] != live.pdo[i];
+    if (!changed) return;
     live.pdos = c.pdos;
     uint32_t best = 0;
     for (unsigned i = 0; i < c.pdos; ++i) {
@@ -154,7 +160,7 @@ struct ChargeHistory {
 
   void reason(Reason why)
   {
-    if (why != InUse && why != Offline) live.reason = why;
+    if (active && why != InUse && why != Offline) live.reason = why;
   }
 
   // McaBusVoltage and McaBusCurrent are successive reads. A policy decision can
@@ -183,9 +189,9 @@ struct ChargeHistory {
   void pumpInput(const PianoCpSys &y, const PianoCpState &s, const piano_cp_in &d)
   {
     if (!active || replug || !y.physical_sink || y.source_loan) return;
+    if (s.state != PIANO_CPS_IDLE && (s.active_attach != y.attach_seq || s.active_service != y.service_generation)) return;
     if (y.mca_ready && !y.mca_blocked) range(y.apdo_min_mv, y.apdo_max_mv, y.apdo_ma);
-    if (s.active_attach != y.attach_seq || s.active_service != y.service_generation ||
-        s.state < PIANO_CPS_OPENING || s.state > PIANO_CPS_CV || !d.switching) return;
+    if (s.state < PIANO_CPS_OPENING || s.state > PIANO_CPS_CV || !d.switching) return;
     constexpr unsigned pair = (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_IBUS);
     if ((d.adc.valid & pair) != pair || d.adc.vbus_mv <= 0 || d.adc.ibus_ma <= 0) return;
     // Opening becomes CC once IBUS exceeds OPEN_IBUS_MA (ChargePumpSession.c).
@@ -198,11 +204,14 @@ struct ChargeHistory {
   void pumpReason(const PianoCpSys &y, const PianoCpState &s)
   {
     if (!active || replug || !y.physical_sink || y.source_loan || y.sleep_pending) return;
+    // The idle session also polls computer ports. Its wake settle and
+    // admission gates only explain a path on a PPS-capable supply.
+    if (!live.ppsLimitMa) return;
+    if (s.state != PIANO_CPS_IDLE && (s.active_attach != y.attach_seq || s.active_service != y.service_generation)) return;
     if (s.state == PIANO_CPS_LATCHED || s.exit_reason >= PIANO_CPS_EXIT_FAULT_FIRST) reason(PumpFaulted);
     else if (s.exit_reason == PIANO_CPS_EXIT_TAPER) reason(PumpDone);
     else if (s.gate == PIANO_CPS_GATE_PUMP || s.gate == PIANO_CPS_GATE_SAFETY) reason(PumpBlocked);
     else if (s.gate == PIANO_CPS_GATE_HEALTH || s.gate >= PIANO_CPS_GATE_GAUGES) reason(CellGate);
-    else if (s.gate == PIANO_CPS_GATE_SOURCE && live.pdos && !live.ppsLimitMa) reason(NoApdo);
     else if (s.gate == PIANO_CPS_GATE_AUTH && y.pd_auth_failed) reason(PumpDeclined);
     else if (s.gate == PIANO_CPS_GATE_RETRY || s.gate == PIANO_CPS_GATE_SETTLE ||
              s.gate == PIANO_CPS_GATE_PENDING) reason(PumpBackoff);

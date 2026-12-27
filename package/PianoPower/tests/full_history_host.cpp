@@ -302,6 +302,43 @@ int main()
     ++wall; p.observe(false);
     p.compare(0, 0, 0, 1, 3);
   });
+  test("selected MCA grant survives a repeated UCSI list", [](PianoPower &p) {
+    p.pps();
+    p.fContract.pdos = 7;
+    p.fContract.source_pdo[6] = 0xc0dc2164; // 5 A advertised
+    p.observe();
+    p.cp.sys.mca_ready = 1;
+    p.cp.sys.apdo_min_mv = 3300;
+    p.cp.sys.apdo_max_mv = 11000;
+    p.cp.sys.apdo_ma = PIANO_CP_THIRD_IBUS_MA;
+    p.pump();
+    p.observe();
+    p.fContract.pdos = 0;
+    p.observe();
+    ++wall; p.observe(false);
+    CHECK(p.published.pdos.size() == 7 && !p.published.pdos[5] && p.published.pdos[6] == 0xc0dc2164);
+    CHECK(p.published.n["PPSLimitMA"] == PIANO_CP_THIRD_IBUS_MA);
+  });
+  test("idle pump does not explain a computer port", [](PianoPower &p) {
+    p.fContract.pd = p.fContract.pdos = 0;
+    p.fLink.st.hv = PIANO_CHG_HV_OFF;
+    p.observe();
+    gCpSess = &p.cp;
+    p.cp.sys.physical_sink = 1;
+    p.cp.st.gate = PIANO_CPS_GATE_SETTLE;
+    p.pump();
+    p.buck(5000000, 500000);
+    ++wall; p.observe(false);
+    p.compare(0, 2, 2500, 1, 0);
+  });
+  test("stale pump state after new service", [](PianoPower &p) {
+    p.pps();
+    ++p.cp.sys.service_generation;
+    p.cp.st.exit_reason = PIANO_CPS_EXIT_TAPER;
+    p.adc(9000, 4200);
+    ++wall; p.observe(false);
+    p.compare(0, 9, 0, 1, 3);
+  });
   test("failed dictionary insertion", [](PianoPower &p) {
     p.observe(); p.buck(9000000, 2100000);
     refuse = "PPSMA";
