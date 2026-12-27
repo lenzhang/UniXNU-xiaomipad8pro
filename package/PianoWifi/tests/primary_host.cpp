@@ -46,7 +46,7 @@ static void note80211(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 static void note80211(const char *fmt, ...) { va_list ap; va_start(ap, fmt); logLine(fmt, ap); va_end(ap); }
 
 // ------------------------------------------------------------------------------------------------------------ libkern, IOKit
-using IOReturn = int; using IOOptionBits = uint32_t; using UInt32 = uint32_t; using UInt64 = uint64_t;
+using errno_t = int; using IOReturn = int; using IOOptionBits = uint32_t; using UInt32 = uint32_t; using UInt64 = uint64_t;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnError = 0x2bc, kIOReturnNoMemory = 0x2bd;
 constexpr IOOptionBits kIOServiceSynchronous = 2;
 struct OSObject {
