@@ -1010,7 +1010,9 @@ static void testLoadStep()
               "means of the top vote %.1f and %.1f), back %.0f ms after the load\n", raise / 1e6, top / 1e6, vote[0] / 1e6, vote[1] / 1e6, old[0] / 1e6, old[1] / 1e6,
               sumNew / 24e6, sumOld / 24e6, dropped / 1e6);
   CHECK(dropped <= 1250 * kMs);                             // its hold of a second, from the guard pass that sees the core idle
-  CHECK(raise <= 21 * kMs && top <= 42 * kMs);
+  // No timed rungs any more: from rest a busy core reaches the top at kBoostPermille of wall time, log2(10) half-lives of 32 ms.
+  static_assert(schedutil::kBoostPermille == 900);
+  CHECK(raise <= top && top <= 107 * kMs);
   CHECK(vote[0] <= old[0] + kMs && vote[1] <= old[1] + kMs && sumNew <= sumOld);
 }
 
