@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from discover import collect, execute, native_cases
+from discover import collect, execute, native_cases, native_result
+from xml.etree import ElementTree as ET
 
 FIXTURE = '''
 import os, unittest, random
@@ -57,6 +58,17 @@ class Discovery(unittest.TestCase):
     def test_missing_inputs(self):
         self.assertTrue(collect(dict(self.plan, path=str(self.root/'absent')))['missing'])
         self.assertTrue(collect(dict(self.plan, collector='doctest', path=str(self.root/'bin')))['missing'])
+
+    def test_native_skips_do_not_hide_the_requested_case(self):
+        def outcome(text,rc=0):
+            doc=ET.fromstring('<TestSuite><TestCase name="sibling" skipped="true"/>'+text+'</TestSuite>')
+            return native_result(doc,'wanted',rc)['status']
+        self.assertEqual(outcome('<TestCase name="wanted"><OverallResult success="true"/></TestCase>'),'pass')
+        self.assertEqual(outcome('<TestCase name="wanted" skipped="true"/>'),'skip')
+        self.assertEqual(outcome('<TestCase name="other"/>'),'uncollected')
+        self.assertEqual(outcome('<TestCase name="wanted"/><TestCase name="extra"/>'),'uncollected')
+        self.assertEqual(outcome('<TestCase name="wanted">pipeline state failed</TestCase>',1),'compile')
+        self.assertEqual(outcome('<TestCase name="wanted"><OverallResult success="false"/></TestCase>'),'mismatch')
 
     def test_native_not_summary(self):
         name = 'matrix [6 bits], two rows'

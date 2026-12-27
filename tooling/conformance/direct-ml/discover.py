@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import random
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -60,6 +59,7 @@ class PytestNodes:
         self.target, self.backend, self.seed = target, backend, seed
         self.cases, self.exclusions, self.errors = [], [], []
         self.status = 'uncollected'
+        self.reasons = []
         self.ran = []
         self.before = None
 
@@ -89,6 +89,7 @@ class PytestNodes:
             self.ran.append(report.nodeid)
         if report.skipped or hasattr(report, 'wasxfail'):
             self.status = 'skip'
+            self.reasons.append(str(report.longrepr))
         elif report.failed:
             self.status = assertion_error(str(report.longrepr))
             self.errors.append(dict(id=report.nodeid, reason=str(report.longrepr)))
@@ -110,7 +111,7 @@ def python_nodes(plan, target, backend):
         status = plugin.status
         if status == 'pass' and (rc or plugin.ran != [target]):
             status = 'uncollected'
-        return operation(dict(status=status, errors=plugin.errors),backend,plugin.before)
+        return operation(dict(status=status, errors=plugin.errors, reasons=plugin.reasons),backend,plugin.before)
 
     loader = unittest.TestLoader()
     def flat(suite):
@@ -133,10 +134,10 @@ def python_nodes(plan, target, backend):
     before = snapshot() if backend!='host' else None
     unittest.TestSuite(chosen).run(result)
     errors = [msg for _, msg in result.errors + result.failures]
-    if result.skipped or result.expectedFailures:
-        status = 'skip'
-    elif not result.wasSuccessful():
+    if not result.wasSuccessful():
         status = assertion_error(' '.join(errors))
+    elif result.skipped or result.expectedFailures:
+        status = 'skip'
     else:
         status = 'pass' if result.testsRun == 1 else 'uncollected'
     return operation(dict(status=status, errors=errors, reasons=[s for _, s in result.skipped]),
@@ -164,8 +165,26 @@ def native_cases(kind, text):
         if kind == 'catch2':
             params.update({child.tag: child.text for child in node if child.text})
         name = params.pop('name', None) or params.pop('Name')
+        location = node.find('SourceInfo')
+        if location is not None:
+            params['location'] = {k.tag:k.text for k in location}
         rows.append(dict(id=name, params=params, fixture_names=[params.get('testsuite', '')]))
     return rows
+
+
+def native_result(doc, target, returncode):
+    # Doctest reports filtered siblings with skipped="true". They did not run.
+    tests=[n for n in doc.iter('TestCase') if n.get('skipped')!='true' or n.get('name')==target]
+    if len(tests)!=1 or tests[0].get('name')!=target:
+        return dict(status='uncollected')
+    test=tests[0]
+    if test.get('skipped')=='true' or test.find('.//Skip') is not None:
+        return dict(status='skip',reason=' '.join(test.itertext()).strip() or 'native skip')
+    if returncode or any(n.get('success')=='false' or n.get('test_case_success')=='false'
+                         for n in test.iter()):
+        error=' '.join(test.itertext()).strip()
+        return dict(status=assertion_error(error),error=error)
+    return dict(status='pass')
 
 
 def native_child(plan, target, backend):
@@ -174,8 +193,8 @@ def native_child(plan, target, backend):
         xml = Path(folder)/'cases.xml'
         cmd = [str(Path(plan['path']).resolve())]
         if kind == 'doctest':
-            cmd += ['--reporters=xml', f'--out={xml}', f'--rand-seed={seed}']
-            cmd += ['--test-case='+target.replace(',', '\\,')] if target else ['--list-test-cases']
+            cmd += ['--case-sensitive=true', '--reporters=xml', f'--out={xml}', f'--rand-seed={seed}']
+            cmd += ['--test-case='+target.replace(',', '\\,')] if target else ['--list-test-cases', '--no-skip']
         elif kind == 'catch2':
             cmd += ['--reporter', 'xml', '--out', str(xml), '--rng-seed', str(seed)]
             cmd += ['"'+target.replace('\\', '\\\\').replace('"', '\\"').replace(',', '\\,')+'"'] if target else ['--list-tests', '*']
@@ -193,19 +212,11 @@ def native_child(plan, target, backend):
             return dict(run, status='crash')
         if not target:
             return dict(run, cases=native_cases(kind, xml.read_text()), exclusions=[], errors=[])
-        tests = list(doc.iter('TestCase'))
-        if len(tests) != 1 or tests[0].get('name', '').strip() != target.strip():
-            return dict(run, status='uncollected')
-        if tests[0].get('skipped') == 'true' or tests[0].find('.//Skip') is not None:
-            status = 'skip'
-        elif run['returncode'] or any(n.get('success') == 'false' or n.get('test_case_success') == 'false'
-                                      for n in tests[0].iter()):
-            status = assertion_error(ET.tostring(doc, encoding='unicode'))
-        elif backend != 'host' and f'direct-ml selected {backend} {seed}\n'.encode() not in err:
-            status = 'backend_mismatch'
-        else:
-            status = 'pass'
-        return verdict(dict(run, status=status, report_sha256=digest(xml.read_bytes())))
+        run.update(native_result(doc,target,run['returncode']))
+        if (run['status']=='pass' and backend!='host'
+                and f'direct-ml selected {backend} {seed}\n'.encode() not in err):
+            run['status']='backend_mismatch'
+        return verdict(dict(run,report_sha256=digest(xml.read_bytes())))
 
 
 def child(plan, target, backend):
