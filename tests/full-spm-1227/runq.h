@@ -49,7 +49,8 @@ typedef struct thread {
     processor_t bound_processor, runq;
     uint8_t th_amp_run_bucket, th_amp_queued_bucket;
     int state, base_pri, sched_pri, sched_mode, pri_shift;
-    unsigned th_sched_bucket, cpu_delta, sched_usage;
+    unsigned th_sched_bucket, cpu_delta, sched_usage, sched_stamp, cpu_usage, sched_flags;
+    uint64_t safe_release;
     uint64_t ticks, sched_time_save;
 } *thread_t;
 struct pulled_thread_queue { unsigned count; };
@@ -84,7 +85,12 @@ static unsigned late_unlinks;
 #define recount_thread_time_mach(t) ((t)->ticks)
 #define current_thread() active
 #define sched_compute_timeshare_priority(t) ((t)->sched_pri)
-#define thread_recompute_sched_pri(t,s) abort()
+static unsigned sched_tick;
+#define sched_decay_usage_age_factor 1
+#define TH_SFLAG_FAILSAFE 1
+#define sched_thread_mode_undemote(t,s) abort()
+/* Keep the input priority tie across scheduler maintenance. */
+#define thread_recompute_sched_pri(t,s) ((void)(t))
 
 static struct thread_group *tg_system;
 #define thread_group_get_flags(g) ((g)->tg_flags)

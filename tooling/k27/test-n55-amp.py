@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import tempfile
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
+from k27_xnu_input import resolve_xnu
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / 'tests/full-spm-1227'
 K = 'osfmk/kern/'
 SPEC = importlib.util.spec_from_file_location('ui', ROOT / 'tooling/k27/test-k27-ui-critical-groups.py')
 ui = importlib.util.module_from_spec(SPEC)
@@ -100,8 +102,10 @@ def amp(files):
         functions(files[ui.GROUP], 'thread_group_valid_flags thread_group_mark_ui_critical '
                                    'thread_set_resolved_thread_group'),
         ui.function(files[ui.INTERVAL], 'work_interval_default_thread_group_flags'),
+        ui.region(files[K + 'sched.h'], '#define SCHED_DECAY_TICKS', '\n};') + '\n};',
+        ui.region(pri, 'const struct shift_data', '\n};') + '\n};',
         functions(pri, 'sched_incr_bucket sched_decr_bucket sched_run_incr sched_run_decr '
-                       'sched_update_thread_bucket lightweight_update_priority'),
+                       'sched_update_thread_bucket lightweight_update_priority update_priority'),
         functions(src, 'amp_main_runq amp_bound_runq amp_runq_for_thread sched_amp_processor_enqueue '
                        'sched_amp_processor_queue_remove sched_amp_processor_queue_shutdown sched_amp_choose_thread'),
         fixture('amp.c')])
@@ -150,8 +154,13 @@ def run(xnu, parent, scratch):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('xnu', type=Path)
+    parser.add_argument('xnu', nargs='?', type=Path)
     parser.add_argument('--parent', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / 'private', prefix='n55-') as tmp:
-        raise SystemExit(run(args.xnu, args.parent, Path(tmp)))
+        stage = Path(tmp)
+        source = resolve_xnu(args.xnu, sorted(FILES | set(ADDED)), stage / 'source')
+        if source is None:
+            print('SKIP: N55 requires the pinned k273 XNU and baseline inputs')
+            raise SystemExit(0)
+        raise SystemExit(run(source, args.parent, stage))

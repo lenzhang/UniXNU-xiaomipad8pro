@@ -124,8 +124,11 @@ static void starvation(void)
 #if REVISED
         CHECK(piano_amp_bucket(&work, AMP_FG)->score.count == 8 + i);
 #endif
-        enqueue(&cpu0, next);
+        active = next;
+        next->ticks += step;
         clock_ticks += step;
+        lightweight_update_priority(next);
+        enqueue(&cpu0, next);
     }
     printf("AMP first worker service at interval %u\n", first_service);
     CHECK(first_service == 8);
@@ -230,6 +233,16 @@ static void change_group(void)
     struct piano_amp_bucket *current = piano_amp_bucket(&render, AMP_FG);
     CHECK(!old->running.count && old->cpu.used == WINDOW);
     CHECK(current->running.count == 1 && current->cpu.used == WINDOW);
+#endif
+    /* The full tick consumes only the remaining part after the lightweight
+     * and group-transfer updates. XNU's first decay shift is 1/2 + 1/8. */
+    ui.ticks += WINDOW;
+    sched_tick = 1;
+    update_priority(&ui);
+    CHECK(ui.cpu_delta == 0 && ui.cpu_usage == 3 * WINDOW * 5 / 8);
+    CHECK(ui.sched_usage == ui.cpu_usage);
+#if REVISED
+    CHECK(current->cpu.used == 2 * WINDOW);
 #endif
     start(&peer, &work, FG, 1);
     start(&fixed, &work, FG, 0);
