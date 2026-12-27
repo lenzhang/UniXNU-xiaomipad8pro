@@ -295,21 +295,20 @@
          if (directTraceCompute())
              std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                           _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
-@@ -878,12 +945,14 @@
- }
+@@ -4312,5 +4379,6 @@
  - (void)waitUntilScheduled
  {
 +    _observed.store(true, std::memory_order_relaxed);
+     if (_recording)
+         directRecordBufferOp(self, "waitsched", nil, {});
      if (directTraceCompute())
-         std::fprintf(stderr, "direct-sync kind=wait_scheduled\n");
-     dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER);
- }
+@@ -4362,5 +4430,6 @@
  - (void)waitUntilCompleted
  {
 +    _observed.store(true, std::memory_order_relaxed);
+     if (_recording)
+         directRecordBufferOp(self, "waitdone", nil, {});
      if (directTraceCompute())
-         std::fprintf(stderr, "direct-sync kind=wait_completed\n");
-     dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
 @@ -1098,6 +1167,7 @@
      std::array<std::optional<native::Sampler>, native::sampler_slots> _samplers;
      std::array<size_t, native::buffer_slots> _threadgroup;
