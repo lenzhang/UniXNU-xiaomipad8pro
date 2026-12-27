@@ -9,8 +9,8 @@ static int failures, checks;
 
 int main(void)
 {
-  // the groups are the five keys, once each, in the design's order
-  CHECK(PS_NKEYS == 5);
+  // the groups are the four keys, once each, in the design's order
+  CHECK(PS_NKEYS == 4);
   for (int g = 0; g < PS_NKEYS; ++g) {
     CHECK(pane_groups[g].key == g && *pane_groups[g].heading && *pane_groups[g].note);
     CHECK(ps_key_index(ps_key_names[pane_groups[g].key]) == pane_groups[g].key);
@@ -23,11 +23,8 @@ int main(void)
     }
   }
   // the texts the design names
-  CHECK(strstr(pane_groups[PS_LID_BATTERY].heading, "battery") && strstr(pane_groups[PS_LID_POWER].heading, "power adapter") &&
-        strstr(pane_groups[PS_POWER_KEY].heading, "Power button"));
+  CHECK(strstr(pane_groups[PS_LID_BATTERY].heading, "battery") && strstr(pane_groups[PS_POWER_KEY].heading, "Power button"));
   CHECK(!strcmp(pane_groups[PS_LID_BATTERY].opt[0].value, "sleep"));                    // battery: Sleep first (the default)
-  CHECK(!strcmp(pane_groups[PS_LID_POWER].opt[0].value, "displayOff") && strstr(pane_groups[PS_LID_POWER].opt[0].title, "charging continues") &&
-        strstr(pane_groups[PS_LID_POWER].opt[1].title, "charging pauses"));              // power: display off first, charging said
   CHECK(!strcmp(pane_groups[PS_POWER_KEY].opt[0].value, "displayOff") && strstr(pane_groups[PS_POWER_KEY].opt[0].title, "lock"));
   CHECK(strstr(pane_groups[PS_POWER_KEY].note, "1.5 seconds"));
   // brightness: automatic first (the driver's default), the values are on/off, and a policy value is not one of them
@@ -46,12 +43,11 @@ int main(void)
   // replies
   struct ps_client_result r;
   int sel[PS_NKEYS];
-  for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) for (int d = 0; d < 2; ++d) for (int e = 0; e < 2; ++e) {
+  for (int a = 0; a < 2; ++a) for (int c = 0; c < 2; ++c) for (int d = 0; d < 2; ++d) for (int e = 0; e < 2; ++e) {
     memset(&r, 0, sizeof r);
     r.ok = 1;
     r.kernel = 1;
     snprintf(r.value[PS_LID_BATTERY], sizeof r.value[0], "%s", ps_value_names[a]);
-    snprintf(r.value[PS_LID_POWER], sizeof r.value[0], "%s", ps_value_names[b]);
     snprintf(r.value[PS_POWER_KEY], sizeof r.value[0], "%s", ps_value_names[c]);
     snprintf(r.value[PS_AUTO_BRIGHTNESS], sizeof r.value[0], "%s", ps_value_name(PS_AUTO_BRIGHTNESS, d));
     snprintf(r.value[PS_CHARGE_LIMIT], sizeof r.value[0], "%s", ps_value_name(PS_CHARGE_LIMIT, e));
@@ -59,20 +55,19 @@ int main(void)
     CHECK(sel[PS_AUTO_BRIGHTNESS] == d && !strcmp(pane_value_for(PS_AUTO_BRIGHTNESS, d), ps_auto_names[d]));
     CHECK(sel[PS_CHARGE_LIMIT] == e && !strcmp(pane_value_for(PS_CHARGE_LIMIT, e), ps_charge_names[e]));
     CHECK(!strcmp(pane_value_for(PS_LID_BATTERY, sel[PS_LID_BATTERY]), ps_value_names[a]) &&
-          !strcmp(pane_value_for(PS_LID_POWER, sel[PS_LID_POWER]), ps_value_names[b]) &&
           !strcmp(pane_value_for(PS_POWER_KEY, sel[PS_POWER_KEY]), ps_value_names[c]));
   }
   memset(&r, 0, sizeof r);
   r.ok = 1;
   snprintf(r.value[0], sizeof r.value[0], "hibernate");   // a value from a newer daemon: nothing selected, no crash
   pane_selection(&r, sel);
-  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1 && sel[4] == -1);
+  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1);
   // an error reply: nothing selected whatever it carries; the status line names the reason
   memset(&r, 0, sizeof r);
   snprintf(r.error, sizeof r.error, "the piano-power-settings daemon is not running");
   snprintf(r.value[0], sizeof r.value[0], "sleep");
   pane_selection(&r, sel);
-  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1 && sel[4] == -1);
+  CHECK(sel[0] == -1 && sel[1] == -1 && sel[2] == -1 && sel[3] == -1);
   char text[400];
   pane_status(&r, text, sizeof text);
   CHECK(strstr(text, "Cannot change") && strstr(text, "daemon is not running"));

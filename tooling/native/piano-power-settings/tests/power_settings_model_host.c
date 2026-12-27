@@ -33,8 +33,8 @@ static int entries(const char *dir)
 int main(void)
 {
   // keys, values, defaults
-  CHECK(PS_NKEYS == 5 && PS_NPOLICY == 3 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY && PS_CHARGE_LIMIT == PS_NPOLICY + 1);
-  CHECK(!strcmp(ps_key_names[PS_LID_BATTERY], "LidCloseOnBattery") && !strcmp(ps_key_names[PS_LID_POWER], "LidCloseOnPower") &&
+  CHECK(PS_NKEYS == 4 && PS_NPOLICY == 2 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY && PS_CHARGE_LIMIT == PS_NPOLICY + 1);
+  CHECK(!strcmp(ps_key_names[PS_LID_BATTERY], "LidCloseOnBattery") && ps_key_index("LidCloseOnPower") < 0 &&
         !strcmp(ps_key_names[PS_POWER_KEY], "PowerKeyShortPress") && !strcmp(ps_key_names[PS_AUTO_BRIGHTNESS], "AutomaticBrightness") &&
         !strcmp(ps_key_names[PS_CHARGE_LIMIT], "ChargeLimit"));
   CHECK(ps_key_index("AutomaticBrightness") == PS_AUTO_BRIGHTNESS && ps_key_index("ChargeLimit") == PS_CHARGE_LIMIT &&
@@ -60,7 +60,7 @@ int main(void)
   CHECK(ps_value_parse("sleep") == PS_SLEEP && ps_value_parse("displayOff") == PS_DISPLAY_OFF && ps_value_parse("Sleep") < 0 &&
         ps_value_parse("displayoff") < 0 && ps_value_parse("") < 0 && ps_value_parse(NULL) < 0 && ps_value_parse("sleep ") < 0);
   const struct ps_settings d = ps_defaults();
-  CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_LID_POWER] == PS_DISPLAY_OFF && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
+  CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
         d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && d.v[PS_CHARGE_LIMIT] == PS_CHG_OFF);   // a missing key charges to 100 %
   // PianoBacklight: on with automatic mode requested (every boot) writes nothing; off is written, also after a boot (requested 1 again);
   // without automatic mode only "off" waits (a retry), "on" is the driver's own default anyway
@@ -85,12 +85,11 @@ int main(void)
     CHECK(ps_charge_tx_build(0, 7, &t) == 0 && t.enabled == 0 && t.stop == 80 && t.resume == 75 && t.revision == 7);
     CHECK(ps_charge_tx_build(1, 0xffffffffu, &t) == -1);   // the revision the kext could not hold
   }
-  // the sysctls: battery and power say "sleeps" with 1, the key says "display off" with 1; the defaults 1, 0, 1
-  CHECK(ps_sysctl_value(&d, PS_LID_BATTERY) == 1 && ps_sysctl_value(&d, PS_LID_POWER) == 0 && ps_sysctl_value(&d, PS_POWER_KEY) == 1);
-  for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
-    struct ps_settings s = {{a, b, c}, 0};
-    CHECK(ps_sysctl_value(&s, PS_LID_BATTERY) == (a == PS_SLEEP) && ps_sysctl_value(&s, PS_LID_POWER) == (b == PS_SLEEP) &&
-          ps_sysctl_value(&s, PS_POWER_KEY) == (c == PS_DISPLAY_OFF));
+  // the sysctls: battery says "sleeps" with 1, the key says "display off" with 1; the defaults 1, 1
+  CHECK(ps_sysctl_value(&d, PS_LID_BATTERY) == 1 && ps_sysctl_value(&d, PS_POWER_KEY) == 1);
+  for (int a = 0; a < 2; ++a) for (int c = 0; c < 2; ++c) {
+    struct ps_settings s = {{a, c}, 0};
+    CHECK(ps_sysctl_value(&s, PS_LID_BATTERY) == (a == PS_SLEEP) && ps_sysctl_value(&s, PS_POWER_KEY) == (c == PS_DISPLAY_OFF));
   }
   // a write only where the kernel differs, and without a choice only the power key's default, over a value that is no choice, or where this
   // run's own choice went away
@@ -102,7 +101,6 @@ int main(void)
     CHECK(ps_policy_write(&s, key, !want, owned) == (given || owned || key == PS_POWER_KEY) && ps_policy_value(key, !want) == !s.v[key]);
   }
   CHECK(!strcmp(ps_sysctl_names[PS_LID_BATTERY], "machdep.piano_policy_lid_sleep_batt") &&
-        !strcmp(ps_sysctl_names[PS_LID_POWER], "machdep.piano_policy_lid_sleep_ac") &&
         !strcmp(ps_sysctl_names[PS_POWER_KEY], "machdep.piano_policy_powerkey_action"));
   // peers: root always, admins, nobody else
   CHECK(ps_peer_allowed(0, 0) && ps_peer_allowed(0, 1) && ps_peer_allowed(501, 1) && !ps_peer_allowed(501, 0) && !ps_peer_allowed(1, 0));
@@ -110,12 +108,13 @@ int main(void)
   struct ps_request r;
   CHECK(ps_request_parse("get", NULL, NULL, &r) == PS_REQ_OK && r.op == PS_OP_GET);
   CHECK(ps_request_parse("get", "junk", "junk", &r) == PS_REQ_OK && r.op == PS_OP_GET);
-  CHECK(ps_request_parse("set", "LidCloseOnPower", "sleep", &r) == PS_REQ_OK && r.op == PS_OP_SET && r.key == PS_LID_POWER && r.value == PS_SLEEP);
+  CHECK(ps_request_parse("set", "LidCloseOnBattery", "sleep", &r) == PS_REQ_OK && r.op == PS_OP_SET && r.key == PS_LID_BATTERY && r.value == PS_SLEEP);
   CHECK(ps_request_parse("set", "PowerKeyShortPress", "displayOff", &r) == PS_REQ_OK && r.key == PS_POWER_KEY && r.value == PS_DISPLAY_OFF);
   CHECK(ps_request_parse("set", "Nope", "sleep", &r) == PS_REQ_BAD_KEY && r.op == PS_OP_SET);
+  CHECK(ps_request_parse("set", "LidCloseOnPower", "sleep", &r) == PS_REQ_BAD_KEY);   // macOS's own rule since 2026-12-27
   CHECK(ps_request_parse("set", NULL, "sleep", &r) == PS_REQ_BAD_KEY);
-  CHECK(ps_request_parse("set", "LidCloseOnPower", "hibernate", &r) == PS_REQ_BAD_VALUE);
-  CHECK(ps_request_parse("set", "LidCloseOnPower", NULL, &r) == PS_REQ_BAD_VALUE);
+  CHECK(ps_request_parse("set", "LidCloseOnBattery", "hibernate", &r) == PS_REQ_BAD_VALUE);
+  CHECK(ps_request_parse("set", "LidCloseOnBattery", NULL, &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "AutomaticBrightness", "off", &r) == PS_REQ_OK && r.key == PS_AUTO_BRIGHTNESS && r.value == PS_AUTO_OFF);
   CHECK(ps_request_parse("set", "AutomaticBrightness", "on", &r) == PS_REQ_OK && r.value == PS_AUTO_ON);
   CHECK(ps_request_parse("set", "AutomaticBrightness", "sleep", &r) == PS_REQ_BAD_VALUE);
@@ -123,10 +122,10 @@ int main(void)
   CHECK(ps_request_parse("set", "ChargeLimit", "off", &r) == PS_REQ_OK && r.value == PS_CHG_OFF);
   CHECK(ps_request_parse("set", "ChargeLimit", "displayOff", &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "ChargeLimit", NULL, &r) == PS_REQ_BAD_VALUE);
-  CHECK(ps_request_parse("set", "LidCloseOnPower", "off", &r) == PS_REQ_BAD_VALUE);
+  CHECK(ps_request_parse("set", "LidCloseOnBattery", "off", &r) == PS_REQ_BAD_VALUE);
   CHECK(strstr(ps_status_text(PS_REQ_BAD_VALUE), "on or off"));
-  CHECK(ps_request_parse("delete", "LidCloseOnPower", "sleep", &r) == PS_REQ_BAD_OP && r.op == PS_OP_NONE);
-  CHECK(ps_request_parse(NULL, "LidCloseOnPower", "sleep", &r) == PS_REQ_BAD_OP);
+  CHECK(ps_request_parse("delete", "LidCloseOnBattery", "sleep", &r) == PS_REQ_BAD_OP && r.op == PS_OP_NONE);
+  CHECK(ps_request_parse(NULL, "LidCloseOnBattery", "sleep", &r) == PS_REQ_BAD_OP);
   CHECK(*ps_status_text(PS_REQ_OK) == 0 && *ps_status_text(PS_REQ_DENIED) && *ps_status_text(PS_REQ_BAD_KEY) && *ps_status_text(PS_REQ_BAD_VALUE));
   for (int k = 0; k < PS_NKEYS; ++k) for (int v = 0; v < PS_NVALUES; ++v) CHECK(*ps_describe(k, v));
   // the counter
@@ -190,13 +189,13 @@ int main(void)
   CFMutableDictionaryRef dict = ps_plist_read(path, &st);
   CHECK(st == PS_PLIST_ABSENT && CFDictionaryGetCount(dict) == 0);
   struct ps_settings s = ps_plist_settings(dict, &bad);
-  CHECK(bad == 0 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[2] == d.v[2] && s.v[3] == PS_AUTO_ON && s.v[4] == PS_CHG_OFF);
+  CHECK(bad == 0 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && s.v[PS_CHARGE_LIMIT] == PS_CHG_OFF);
   CFRelease(dict);
   // the brightness choice: off read, a policy value for it is invalid (its default on, counted), an older plist without it is on
   write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>AutomaticBrightness</key><string>off</string></dict></plist>");
   dict = ps_plist_read(path, &st);
   s = ps_plist_settings(dict, &bad);
-  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_OFF && s.v[0] == d.v[0] && s.v[2] == d.v[2]);
+  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_OFF && s.v[0] == d.v[0] && s.v[1] == d.v[1]);
   CFRelease(dict);
   write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>AutomaticBrightness</key><string>sleep</string>"
                    "<key>PowerKeyShortPress</key><string>off</string></dict></plist>");
@@ -235,15 +234,15 @@ int main(void)
                    "<key>Other</key><integer>7</integer></dict></plist>");
   dict = ps_plist_read(path, &st);
   s = ps_plist_settings(dict, &bad);
-  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[PS_LID_BATTERY] == PS_DISPLAY_OFF && s.v[PS_LID_POWER] == PS_DISPLAY_OFF && s.v[PS_POWER_KEY] == PS_DISPLAY_OFF);
+  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[PS_LID_BATTERY] == PS_DISPLAY_OFF && s.v[PS_POWER_KEY] == PS_DISPLAY_OFF);
   CFRelease(dict);
-  // invalid values: a wrong string, a number, a case slip, a policy word for the charge limit: each its key's default, counted
+  // invalid values: a wrong string, a number, a case slip, a policy word for the charge limit: each its key's default, counted; the choice that is gone is not
   write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>LidCloseOnBattery</key><string>hibernate</string>"
                    "<key>LidCloseOnPower</key><integer>1</integer><key>PowerKeyShortPress</key><string>Sleep</string>"
                    "<key>ChargeLimit</key><string>sleep</string></dict></plist>");
   dict = ps_plist_read(path, &st);
   s = ps_plist_settings(dict, &bad);
-  CHECK(st == PS_PLIST_OK && bad == 4 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[2] == d.v[2] && s.v[4] == PS_CHG_OFF);
+  CHECK(st == PS_PLIST_OK && bad == 3 && s.v[0] == d.v[0] && s.v[1] == d.v[1] && s.v[PS_CHARGE_LIMIT] == PS_CHG_OFF);
   CFRelease(dict);
   // write: atomic, kept key, mode 0644, no leftover
   write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Other</key><integer>7</integer></dict></plist>");

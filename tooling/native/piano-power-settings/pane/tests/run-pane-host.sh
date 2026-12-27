@@ -35,7 +35,7 @@ echo '  ok    pane and app build warning-free; the pane is an arm64 bundle with 
 echo '4. the app against a live daemon'
 xcrun clang -DPIANO_PS_HOST_TEST -O1 -g ../../piano-power-settings.c -framework IOKit -framework CoreFoundation -o "$out/pps"
 mkdir -p "$out/sc"
-for n in lid_sleep_batt lid_sleep_ac powerkey_action display_sleep_served; do echo 0 > "$out/sc/machdep.piano_policy_$n"; done
+for n in lid_sleep_batt powerkey_action display_sleep_served; do echo 0 > "$out/sc/machdep.piano_policy_$n"; done
 S=com.unixnu.test.panehost.svc.$$ L=com.unixnu.test.panehost.$$
 cat > "$out/job.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,8 +52,8 @@ xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -DPIANO_PS_HOST_TEST ../PianoTa
 xcrun clang -O1 -Wall -Wextra -Werror -DPIANO_PS_HOST_TEST ../../tests/xpc_client_host.c -o "$out/client"
 for _ in $(seq 50); do PIANO_PS_SERVICE=$S "$out/app" --check > "$out/check1" 2>&1 && break; sleep 0.1; done
 grep -q '^Applied' "$out/check1" || { cat "$out/check1"; fail 'app --check: not Applied'; }
-for l in LidCloseOnBattery=sleep LidCloseOnPower=displayOff PowerKeyShortPress=displayOff AutomaticBrightness=on; do grep -qxF "$l" "$out/check1" || fail "app --check: no $l"; done
-echo '  ok    PianoTabletSettings --check reads the daemon: Applied, the four defaults'
+for l in LidCloseOnBattery=sleep PowerKeyShortPress=displayOff AutomaticBrightness=on; do grep -qxF "$l" "$out/check1" || fail "app --check: no $l"; done
+echo '  ok    PianoTabletSettings --check reads the daemon: Applied, the three defaults'
 "$out/client" "$S" set PowerKeyShortPress sleep > /dev/null || fail 'client set'
 PIANO_PS_SERVICE=$S "$out/app" --check | grep -qxF 'PowerKeyShortPress=sleep' || fail 'app --check: the set value'
 echo '  ok    a set through the service shows in the app'

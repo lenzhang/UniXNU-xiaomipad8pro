@@ -547,11 +547,11 @@ The user's choices, stored in `/Library/Preferences/com.unixnu.piano.plist` by t
 The kernel defaults equal the behaviour before the settings existed, so a boot without the daemon changes nothing.
 
 **Only choices that were made count (2026-12-27; host-tested, not run on the tablet).** A set writes its one key. Until then it wrote
-all five, which froze that day's defaults and replaced a value this version did not know. Without a choice the two cover sysctls stay
-as the boot arguments (`piano-policy-lid-sleep-batt`, `-ac`) or a `sysctl` left them, and the brightness mode as the driver or
+all five, which froze that day's defaults and replaced a value this version did not know. Without a choice the cover sysctl stays
+as the boot argument (`piano-policy-lid-sleep-batt`) or a `sysctl` left it, and the brightness mode as the driver or
 `piano-brightness-control` left it: their own defaults are the ones in the table. The power key's default differs from the kernel's and
 is written. A choice taken out of the plist while the daemon runs gets its default back. `ChargeLimit` is as before: a missing key is
-`off`. Host tests: `tests/desktop4/run-desktop4-host.sh`, which also takes each pair of cover choices through `Policy.h` with the cover
+`off`. Host tests: `tests/desktop4/run-desktop4-host.sh`, which also takes each cover choice through `Policy.h` with the cover
 closing and opening and the charger coming and going.
 
 | Setting (plist key) | Choices (default) | Sysctl (kernel default) | Rule in `Policy.h` |

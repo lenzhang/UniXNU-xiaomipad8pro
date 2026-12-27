@@ -46,7 +46,7 @@ xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror ../p
   -framework CoreFoundation -o "$out/piano-power-settings"
 strings "$out/piano-power-settings" > "$out/installed-strings"
 if probe_match "host-test hooks" grep -E 'PIANO_PS_|pps-host' "$out/installed-strings"; then fail 'the installed build carries a host-test hook'; fi
-for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac machdep.piano_policy_powerkey_action \
+for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist /bin/launchctl AppleARMBacklight piano-backlight-auto piano-backlight-auto-requested \
          AutomaticBrightness \
@@ -71,7 +71,7 @@ printf '#!/bin/sh\necho "$@" >> %s/pmset.calls\necho "pmset $@" >> %s/order.log\
 printf '#!/bin/sh\necho "$@" >> %s/pmset.calls\necho "pmset $@" >> %s/order.log\nexit 3\n' "$out" "$out" > "$out/pmset-bad"
 chmod 755 "$out/pmset" "$out/pmset-bad"
 UIDF=$out/console.uid; echo 0 > "$UIDF"
-for n in lid_sleep_batt lid_sleep_ac powerkey_action display_sleep_served; do echo 9 > "$SC/machdep.piano_policy_$n"; done   # stale values
+for n in lid_sleep_batt powerkey_action display_sleep_served; do echo 9 > "$SC/machdep.piano_policy_$n"; done   # stale values
 echo 0 > "$REQ"
 : > "$LOG"
 UID_=$(id -u)
@@ -120,30 +120,30 @@ SERVICE=com.unixnu.test.power-settings.$$
 L1=com.unixnu.test.pps1.$$
 start_daemon "$L1" "$SERVICE" 80 "$out/pmset"
 # defaults: no plist at all
-wait_for 'start: the defaults reach the sysctls (battery sleeps 1, power display off 0, key display off 1)' \
-  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 1 ] && [ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 0 ] && [ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
+wait_for 'start: the defaults reach the sysctls (battery sleeps 1, key display off 1)' \
+  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 1 ] && [ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
 [ ! -e "$PL" ] || fail 'the daemon created the plist by itself'
 logged 'start: LidCloseOnBattery = sleep: machdep.piano_policy_lid_sleep_batt 9 -> 1' || fail 'no change line for the first apply'
 echo '  ok    no plist written without a set; the stale kernel values are logged as changed'
 cli() { PIANO_PS_PLIST=$PL PIANO_PS_SYSCTL_DIR=$SC PIANO_PS_REQUESTS_FILE=$REQ PIANO_PS_LOGFILE=$LOG PIANO_PS_CONSOLE_UID_FILE=$UIDF "$out/pps" "$@"; }
 cli --check > "$out/check1" || { cat "$out/check1"; fail '--check: not consistent'; }
-for l in 'plist=absent (defaults)' 'LidCloseOnBattery=sleep' 'LidCloseOnPower=displayOff' 'PowerKeyShortPress=displayOff' 'AutomaticBrightness=on' \
-         'sysctl.machdep.piano_policy_lid_sleep_batt=1 wants 1' 'sysctl.machdep.piano_policy_lid_sleep_ac=0 wants 0' \
+for l in 'plist=absent (defaults)' 'LidCloseOnBattery=sleep' 'PowerKeyShortPress=displayOff' 'AutomaticBrightness=on' \
+         'sysctl.machdep.piano_policy_lid_sleep_batt=1 wants 1' \
          'sysctl.machdep.piano_policy_powerkey_action=1 wants 1' 'consistent=yes'; do
   grep -qxF "$l" "$out/check1" || { cat "$out/check1"; fail "--check: no $l"; }
 done
 echo '  ok    --check: defaults, the kernel agrees'
-echo 7 > "$SC/machdep.piano_policy_lid_sleep_ac"
+echo 7 > "$SC/machdep.piano_policy_lid_sleep_batt"
 if cli --check > "$out/check2"; then fail '--check passed with a wrong sysctl'; fi
 grep -q 'MISMATCH' "$out/check2" && grep -qx 'consistent=no' "$out/check2" || fail '--check: no MISMATCH line'
 echo '  ok    --check: a wrong sysctl is a MISMATCH, exit 1'
 wait_for 'the daemon is told nothing, so it leaves the wrong sysctl until the next event (the retry only runs while one is missing)' \
-  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 7 ]"
-echo 0 > "$SC/machdep.piano_policy_lid_sleep_ac"
+  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 7 ]"
+echo 1 > "$SC/machdep.piano_policy_lid_sleep_batt"
 
 # the Mach service
 get=$(client get) || fail "get: $get"
-for l in ok=1 LidCloseOnBattery=sleep LidCloseOnPower=displayOff PowerKeyShortPress=displayOff AutomaticBrightness=on kernel=1; do
+for l in ok=1 LidCloseOnBattery=sleep PowerKeyShortPress=displayOff AutomaticBrightness=on kernel=1; do
   printf '%s\n' "$get" | grep -qxF "$l" || { printf '%s\n' "$get"; fail "get: no $l"; }
 done
 echo '  ok    service get: the defaults, kernel 1'
@@ -157,11 +157,11 @@ plutil -lint "$PL" > /dev/null || fail 'set: the plist is not valid'
 echo '  ok    service set: plist (0644, valid) and sysctl changed at once'
 client set PowerKeyShortPress sleep > /dev/null || fail 'set key'
 [ "$(sc powerkey_action)" = 0 ] || fail 'set PowerKeyShortPress sleep: sysctl'
-client set LidCloseOnPower sleep > /dev/null || fail 'set power'
-[ "$(sc lid_sleep_ac)" = 1 ] && [ "$(sc lid_sleep_batt)" = 0 ] || fail 'set LidCloseOnPower sleep: sysctls'
-echo '  ok    service set: all three settings, each its own sysctl'
+[ "$(sc lid_sleep_batt)" = 0 ] || fail 'set PowerKeyShortPress sleep: the battery sysctl changed'
+echo '  ok    service set: both settings, each its own sysctl'
 before=$(shasum "$PL")
-for bad in 'set Nope sleep' 'set LidCloseOnPower hibernate' 'set LidCloseOnPower' 'delete LidCloseOnPower sleep' 'set AutomaticBrightness sleep' 'set LidCloseOnPower off'; do
+for bad in 'set Nope sleep' 'set LidCloseOnPower sleep' 'set LidCloseOnBattery hibernate' 'set LidCloseOnBattery' 'delete LidCloseOnBattery sleep' \
+           'set AutomaticBrightness sleep' 'set LidCloseOnBattery off'; do
   # shellcheck disable=SC2086
   res=$(client $bad || true)
   printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "refused request accepted: $bad"; }
@@ -174,32 +174,32 @@ echo '  ok    service: a bad key, value, missing value and operation are refused
 cat > "$PL" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>LidCloseOnBattery</key><string>displayOff</string><key>LidCloseOnPower</key><string>displayOff</string>
+<plist version="1.0"><dict><key>LidCloseOnBattery</key><string>displayOff</string>
 <key>PowerKeyShortPress</key><string>displayOff</string></dict></plist>
 PLIST
-wait_for 'a hand-written plist is applied (battery 0, power 0, key 1)' \
-  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 0 ] && [ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 0 ] && [ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
+wait_for 'a hand-written plist is applied (battery 0, key 1)' \
+  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 0 ] && [ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
 printf '%s' "$(cat "$PL")" | sed 's|<string>displayOff</string></dict>|<string>bogus</string></dict>|; s|<key>LidCloseOnBattery</key><string>displayOff|<key>LidCloseOnBattery</key><string>sleep|' > "$PL.new"
 mv "$PL.new" "$PL"
 wait_for 'an invalid value falls back to that key default (key display off 1), the valid ones stay (battery sleeps 1)' \
   bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_batt)\" = 1 ] && [ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
 logged 'invalid: their defaults apply' || fail 'no log line for an invalid value'
 echo 'garbage' > "$PL"
-echo 5 > "$SC/machdep.piano_policy_lid_sleep_ac"
-wait_for 'a garbage plist: the defaults, logged' bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 0 ]"
+echo 5 > "$SC/machdep.piano_policy_powerkey_action"
+wait_for 'a garbage plist: the defaults, logged' bash -c "[ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
 logged 'is not a readable property list' || fail 'no log line for garbage'
-client set LidCloseOnPower sleep > /dev/null || fail 'set after garbage'
-[ "$(sc lid_sleep_ac)" = 1 ] || fail 'set after garbage'
+client set PowerKeyShortPress sleep > /dev/null || fail 'set after garbage'
+[ "$(sc powerkey_action)" = 0 ] || fail 'set after garbage'
 rm -f "$PL"
-wait_for 'a deleted plist: the defaults again (power display off 0)' bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 0 ]"
-cli --set LidCloseOnPower sleep > /dev/null || fail 'cli --set'
-[ "$(sc lid_sleep_ac)" = 1 ] || fail 'cli --set: sysctl'
+wait_for 'a deleted plist: the defaults again (key display off 1)' bash -c "[ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
+cli --set PowerKeyShortPress sleep > /dev/null || fail 'cli --set'
+[ "$(sc powerkey_action)" = 0 ] || fail 'cli --set: sysctl'
 sleep 0.5   # the change notification re-opens the watch
-cp "$PL" "$PL.edit" && /usr/libexec/PlistBuddy -c 'Set :LidCloseOnPower displayOff' "$PL.edit" && mv "$PL.edit" "$PL"
+cp "$PL" "$PL.edit" && /usr/libexec/PlistBuddy -c 'Set :PowerKeyShortPress displayOff' "$PL.edit" && mv "$PL.edit" "$PL"
 wait_for 'the daemon watches the plist that --set created (an edit that replaces the file is applied)' \
-  bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 0 ]"
-/usr/libexec/PlistBuddy -c 'Set :LidCloseOnPower sleep' "$PL"
-wait_for 'an in-place edit of the plist is applied too (power sleeps 1)' bash -c "[ \"\$(cat $SC/machdep.piano_policy_lid_sleep_ac)\" = 1 ]"
+  bash -c "[ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 1 ]"
+/usr/libexec/PlistBuddy -c 'Set :PowerKeyShortPress sleep' "$PL"
+wait_for 'an in-place edit of the plist is applied too (key sleeps 0)' bash -c "[ \"\$(cat $SC/machdep.piano_policy_powerkey_action)\" = 0 ]"
 echo '  ok    --set (needs root outside the host test) writes the plist and applies'
 
 # a missing sysctl is retried
@@ -257,7 +257,7 @@ before=$(shasum "$PL")
 start_daemon "$L3" "$SERVICE" 4242 "$out/pmset"
 wait_for 'the third daemon answers (refusals)' bash -c "$out/xpc_client $SERVICE get | grep -qx 'ok=0'"
 res=$(client get || true); printf '%s\n' "$res" | grep -q '^error=not allowed' || { printf '%s\n' "$res"; fail 'a non-admin get was not refused'; }
-res=$(client set LidCloseOnPower sleep || true); printf '%s\n' "$res" | grep -qxF 'ok=0' || fail 'a non-admin set was accepted'
+res=$(client set LidCloseOnBattery sleep || true); printf '%s\n' "$res" | grep -qxF 'ok=0' || fail 'a non-admin set was accepted'
 [ "$(shasum "$PL")" = "$before" ] || fail 'a refused set changed the plist'
 logged 'refused: not root or an administrator' || fail 'no refusal line'
 echo '  ok    a peer that is neither root nor in the admin group: get and set refused, the plist untouched'
@@ -273,7 +273,7 @@ echo '4. the Lock Screen setting (A35): with PowerKeyShortPress=displayOff and a
 cat > "$PL" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>LidCloseOnBattery</key><string>sleep</string><key>LidCloseOnPower</key><string>displayOff</string>
+<plist version="1.0"><dict><key>LidCloseOnBattery</key><string>sleep</string>
 <key>PowerKeyShortPress</key><string>displayOff</string></dict></plist>
 PLIST
 echo 0 > "$UIDF"; : > "$LOG"
@@ -283,8 +283,8 @@ SERVICE=$SERVICE.l4
 wait_for 'the L4 daemon answers' client get
 echo 501 > "$UIDF"   # somebody logs in: the old daemon wrote both keys here (its slow retry)
 sleep 0.8
-client set LidCloseOnPower sleep > /dev/null || fail 'set'
-client set LidCloseOnPower displayOff > /dev/null || fail 'set'
+client set LidCloseOnBattery displayOff > /dev/null || fail 'set'
+client set LidCloseOnBattery sleep > /dev/null || fail 'set'
 client set PowerKeyShortPress sleep > /dev/null || fail 'set key sleep'
 client set PowerKeyShortPress displayOff > /dev/null || fail 'set key displayOff'
 c0=$(calls)
@@ -328,7 +328,7 @@ grep -qxF 'AutomaticBrightness=off' "$out/set6" || fail 'set: the reply does not
 logged 'set: AutomaticBrightness = off: piano-backlight-auto-requested 1 -> 0' || fail 'no change line for off'
 [ "$(plutil -convert json -o - "$PL")" = '{"AutomaticBrightness":"off"}' ] || fail "the plist holds more than the one choice made: $(plutil -p "$PL")"
 echo '  ok    set off: the plist (that key alone), piano-backlight-auto=0 once, logged old -> new'
-client set LidCloseOnPower sleep > /dev/null || fail 'set'
+client set LidCloseOnBattery displayOff > /dev/null || fail 'set'
 sleep 0.5
 [ "$(blcalls)" = 1 ] || fail 'another setting rewrote piano-backlight-auto although the driver already agreed'
 echo '  ok    other settings applied: the driver already manual, no second write'

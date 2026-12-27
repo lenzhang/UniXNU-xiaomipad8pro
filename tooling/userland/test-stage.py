@@ -492,7 +492,7 @@ def charge_default_tests(tmp):
     stage.seed_charge_limit(rig.root('/'))
     check(plistlib.loads(path.read_bytes()) == {'ChargeLimit': 'off'} and path.stat().st_mode & 0o777 == 0o644,
           'charge default: fresh Data seed explicitly ships off')
-    old = {'ChargeLimit': 'on', 'LidCloseOnPower': 'sleep'}
+    old = {'ChargeLimit': 'on', 'LidCloseOnBattery': 'displayOff'}
     path.write_bytes(plistlib.dumps(old, fmt=plistlib.FMT_BINARY))
     stage.seed_charge_limit(rig.root('/'))
     seed = path.read_bytes()

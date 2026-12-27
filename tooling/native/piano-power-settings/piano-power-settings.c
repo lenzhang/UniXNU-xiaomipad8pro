@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// piano-power-settings: the owner's three choices about the cover and the power button (docs/policy.md section 13), and automatic
+// piano-power-settings: the owner's two choices about the cover and the power button (docs/policy.md section 13), and automatic
 // brightness (docs/drivers/backlight.md).
 //   cover close on battery   sleep | displayOff      LidCloseOnBattery    -> machdep.piano_policy_lid_sleep_batt  (1 sleep, 0 display off)
-//   cover close on power     displayOff | sleep      LidCloseOnPower      -> machdep.piano_policy_lid_sleep_ac    (1 sleep, 0 display off)
 //   power button short press displayOff | sleep      PowerKeyShortPress   -> machdep.piano_policy_powerkey_action (1 display off, 0 sleep)
 //   automatic brightness     on | off                AutomaticBrightness  -> PianoBacklight piano-backlight-auto (1 on, 0 manual), written
 //                                                                            only when piano-backlight-auto-requested differs (so "on",
@@ -19,7 +18,7 @@
 // always restarted). launchd gives the Mach service com.unixnu.piano.power-settings to the service itself, which passes the requests on
 // (tooling/userland/startup-jobs/relay.h):
 //   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
-//      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the three sysctls PianoPolicy
+//      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the two sysctls PianoPolicy
 //      owns and PianoBacklight's automatic mode (only when they differ). A choice the plist does not hold is
 //      not imposed: the cover sysctls and the brightness mode stay as the boot arguments, the driver or a tool left them (their own
 //      defaults are ours: battery sleep, power display off, automatic); only the power key's default (display off) is written. A bad
@@ -433,8 +432,8 @@ static struct ps_settings load_settings(enum ps_plist_state *state, int *bad)
 
 static void arm_retry(void);
 
-// Reads the plist and brings the three sysctls and PianoBacklight's automatic mode in line (only those that differ). Returns 1 when the
-// kernel has the three sysctls (the brightness choice has its own retry flag, gBacklightPending).
+// Reads the plist and brings the two sysctls and PianoBacklight's automatic mode in line (only those that differ). Returns 1 when the
+// kernel has the two sysctls (the brightness choice has its own retry flag, gBacklightPending).
 static int apply(const char *why)
 {
   enum ps_plist_state state;
@@ -1009,7 +1008,7 @@ int main(int argc, char **argv)
       return 0;
     }
     if (argc != 4) {
-      fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, LidCloseOnPower, PowerKeyShortPress; VALUE: sleep, "
+      fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, PowerKeyShortPress; VALUE: sleep, "
                       "displayOff | KEY: AutomaticBrightness or ChargeLimit; VALUE: on, off)\n");
       return 64;
     }

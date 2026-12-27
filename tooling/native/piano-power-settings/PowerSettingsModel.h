@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// piano-power-settings' portable part: the three policy settings (cover close on battery, cover close on power, power key short
-// press), automatic brightness, and the charge limit, their plist keys and values, the sysctls PianoPolicy takes the first three
-// through, the rule for PianoBacklight's automatic mode, PianoPower's charge-limit transaction, and the request rules of the daemon's
-// Mach service. Pure C11
+// piano-power-settings' portable part: the two policy settings (cover close on battery, power key short press), automatic
+// brightness, and the charge limit, their plist keys and values, the sysctls PianoPolicy takes the first two through, the rule for
+// PianoBacklight's automatic mode, PianoPower's charge-limit transaction, and the request rules of the daemon's Mach service. Pure C11
 // without CoreFoundation, XPC or IOKit, so tests/power_settings_model_host.c checks every rule on the host; the daemon
 // (piano-power-settings.c) and the settings pane (pane/) include it.
 //
-// docs/policy.md section 13. The kernel's defaults (PianoPolicy: sleep on battery, lock-only on power, the key sleeps) are today's
-// behaviour; the DEFAULTS here are the daily choices of the owner (2026-11-29): battery sleep, power display off, key display off.
+// docs/policy.md section 13. The kernel's defaults (PianoPolicy: sleep on battery, the key sleeps) are today's
+// behaviour; the DEFAULTS here are the daily choices of the owner (2026-11-29): battery sleep, key display off.
+// A cover closed on the charger is macOS's own rule: it sleeps, unless an external display is in use.
 #ifndef PIANO_POWER_SETTINGS_MODEL_H
 #define PIANO_POWER_SETTINGS_MODEL_H
 
@@ -25,8 +25,8 @@
 // The first PS_NPOLICY keys are PianoPolicy's (a sysctl each, values sleep | displayOff); PS_AUTO_BRIGHTNESS is PianoBacklight's
 // automatic mode (values on | off, applied to its piano-backlight-auto property, see ps_backlight_decide); PS_CHARGE_LIMIT is
 // PianoPower's charge limit (values on | off, applied through its 6-key setProperties transaction, see ps_charge_decide).
-enum ps_key { PS_LID_BATTERY, PS_LID_POWER, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_NKEYS };
-#define PS_NPOLICY 3
+enum ps_key { PS_LID_BATTERY, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_NKEYS };
+#define PS_NPOLICY 2
 enum ps_value { PS_SLEEP = 0, PS_DISPLAY_OFF = 1, PS_NVALUES };
 enum ps_auto_value { PS_AUTO_ON = 0, PS_AUTO_OFF = 1 };   // the two values of PS_AUTO_BRIGHTNESS
 enum ps_charge_value { PS_CHG_ON = 0, PS_CHG_OFF = 1 };   // the two values of PS_CHARGE_LIMIT
@@ -36,15 +36,13 @@ struct ps_settings {
   unsigned given;    // one bit a key: the plist holds a valid choice for it (clear: V is the default)
 };
 
-static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "LidCloseOnPower", "PowerKeyShortPress", "AutomaticBrightness",
-                                                   "ChargeLimit"};
+static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "PowerKeyShortPress", "AutomaticBrightness", "ChargeLimit"};
 static const char *const ps_value_names[PS_NVALUES] = {"sleep", "displayOff"};
 static const char *const ps_auto_names[2] = {"on", "off"};
 static const char *const ps_charge_names[2] = {"on", "off"};   // PS_CHARGE_LIMIT: the same words as the brightness
-// The sysctl behind each policy key, and what a value writes there (PianoPolicy.cpp): the battery and power sysctls say "sleeps" (1),
+// The sysctl behind each policy key, and what a value writes there (PianoPolicy.cpp): the battery sysctl says "sleeps" (1),
 // the key's says "display off" (1).
-static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_lid_sleep_batt", "machdep.piano_policy_lid_sleep_ac",
-                                                        "machdep.piano_policy_powerkey_action"};
+static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_lid_sleep_batt", "machdep.piano_policy_powerkey_action"};
 // PianoBacklight (backlight.md): automatic mode as a property (administrator), and whether the user's choice asks for it.
 #define PS_BACKLIGHT_CLASS "AppleARMBacklight"  // the service class since the A5 rename (12-01)
 #define PS_BACKLIGHT_AUTO "piano-backlight-auto"
@@ -56,7 +54,7 @@ static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_li
 static inline struct ps_settings ps_defaults(void)
 {
   // ChargeLimit defaults off: a missing key (every install before it existed) charges to 100 %, exactly the behaviour before.
-  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}, 0};
+  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}, 0};
   return s;
 }
 
@@ -331,7 +329,6 @@ static inline const char *ps_describe(int key, int value)
 {
   switch (key) {
     case PS_LID_BATTERY: return value == PS_SLEEP ? "closing the cover on battery sleeps the tablet" : "closing the cover on battery turns the display off and locks";
-    case PS_LID_POWER: return value == PS_SLEEP ? "closing the cover on the charger sleeps the tablet (charging pauses)" : "closing the cover on the charger turns the display off and locks (charging goes on)";
     case PS_POWER_KEY: return value == PS_SLEEP ? "a short press of the power button sleeps the tablet" : "a short press of the power button turns the display off and locks";
     case PS_AUTO_BRIGHTNESS: return value == PS_AUTO_ON ? "the light sensor adjusts the brightness (the keys and the slider trim it)" : "the brightness stays where the keys and the slider put it";
     case PS_CHARGE_LIMIT: return value == PS_CHG_ON ? "charging stops at 80 % and the adapter powers the system directly (charging resumes at 75 %)" : "the battery charges to 100 % (the default)";

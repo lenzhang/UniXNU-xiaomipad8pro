@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// The settings pane's portable part: the five radio groups (their texts, in display order, and the daemon values they stand for), the
+// The settings pane's portable part: the four radio groups (their texts, in display order, and the daemon values they stand for), the
 // mapping from the daemon's values to the selected radio, and the status text. Plain C so tests/pane_model_host.c checks it without AppKit.
 #ifndef PIANO_PANE_MODEL_H
 #define PIANO_PANE_MODEL_H
@@ -23,10 +23,6 @@ static const struct pane_group pane_groups[PS_NKEYS] = {
      "When the cover closes, on battery",
      {{"Sleep", "sleep"}, {"Turn the display off", "displayOff"}},
      "Sleep saves the battery. Turning the display off keeps the tablet running; macOS's own timers sleep it later."},
-    {PS_LID_POWER,
-     "When the cover closes, on the power adapter",
-     {{"Turn the display off (charging continues)", "displayOff"}, {"Sleep (charging pauses)", "sleep"}},
-     "While the tablet sleeps the charger is handed over, so the battery does not charge until it wakes."},
     {PS_POWER_KEY,
      "Power button, short press",
      {{"Turn the display off and lock", "displayOff"}, {"Sleep", "sleep"}},

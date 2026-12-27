@@ -37,18 +37,17 @@ static void prefs(const char *body)   // NULL: no plist
 }
 #define KEY(k, v) "<key>" k "</key><string>" v "</string>"
 
-static void kernel(int battery, int ac, int key)
+static void kernel(int battery, int key)
 {
   sysctl_set(ps_sysctl_names[PS_LID_BATTERY], battery);
-  sysctl_set(ps_sysctl_names[PS_LID_POWER], ac);
   sysctl_set(ps_sysctl_names[PS_POWER_KEY], key);
 }
-static int is(int battery, int ac, int key)
+static int is(int battery, int key)
 {
-  int v[PS_NPOLICY] = {-1, -1, -1};
+  int v[PS_NPOLICY] = {-1, -1};
   for (int k = 0; k < PS_NPOLICY; ++k) sysctl_get(ps_sysctl_names[k], &v[k]);
-  if (v[0] != battery || v[1] != ac || v[2] != key) printf("  kernel: battery %d, power %d, key %d\n", v[0], v[1], v[2]);
-  return v[0] == battery && v[1] == ac && v[2] == key;
+  if (v[0] != battery || v[1] != key) printf("  kernel: battery %d, key %d\n", v[0], v[1]);
+  return v[0] == battery && v[1] == key;
 }
 static void new_run(void)   // the daemon starts (a boot, an upgrade, a restart by launchd)
 {
@@ -95,7 +94,7 @@ int main(int argc, char **argv)
   gRequestsFile = gPath, gConsoleUidFile = gPath;
   gQ = dispatch_queue_create("desktop4", DISPATCH_QUEUE_SERIAL);
   dispatch_suspend(gQ);
-  const char *names[] = {ps_sysctl_names[0], ps_sysctl_names[1], ps_sysctl_names[2], PS_SYSCTL_SERVED, PS_BF_SYSCTL};
+  const char *names[] = {ps_sysctl_names[0], ps_sysctl_names[1], PS_SYSCTL_SERVED, PS_BF_SYSCTL};
   for (unsigned i = 0; i < sizeof names / sizeof *names; ++i) {
     char p[700];
     snprintf(p, sizeof p, "%s/%s", gDir, names[i]);
@@ -105,16 +104,15 @@ int main(int argc, char **argv)
   put(gCharge, "0 80 75 1\n");
 
   printf("no preference, the kernel at its own defaults: the daily behaviour, nothing stored\n");
-  kernel(1, 0, 0);
+  kernel(1, 0);
   new_run();
-  CHECK(is(1, 0, 1) && lit() == 1 && access(gPath, F_OK));
+  CHECK(is(1, 1) && lit() == 1 && access(gPath, F_OK));
 
   printf("no preference, a cover choice from the boot arguments or sysctl: left alone and shown\n");
-  kernel(0, 1, 1);
+  kernel(0, 1);
   new_run();
-  CHECK(is(0, 1, 1));
+  CHECK(is(0, 1));
   CHECK(!strcmp(ask("get", NULL, NULL, 0, "LidCloseOnBattery"), "displayOff"));
-  CHECK(!strcmp(ask("get", NULL, NULL, 0, "LidCloseOnPower"), "sleep"));
   CHECK(cmd_check() == 0);
 
   printf("no preference, automatic brightness switched off with a tool: left off\n");
@@ -124,51 +122,52 @@ int main(int argc, char **argv)
 
   printf("one choice made: only that one is stored and only that one changes\n");
   CHECK(!strcmp(ask("set", "LidCloseOnBattery", "sleep", 0, "LidCloseOnBattery"), "sleep"));
-  CHECK(is(1, 1, 1) && lit() == 0);
+  CHECK(is(1, 1) && lit() == 0);
   CHECK(!strcmp(stored("LidCloseOnBattery"), "sleep"));
-  CHECK(!*stored("LidCloseOnPower") && !*stored("PowerKeyShortPress") && !*stored("AutomaticBrightness") && !*stored("ChargeLimit"));
-  CHECK(cmd_set("PowerKeyShortPress", "sleep") == 0 && is(1, 1, 0) && !*stored("LidCloseOnPower"));
+  CHECK(!*stored("PowerKeyShortPress") && !*stored("AutomaticBrightness") && !*stored("ChargeLimit"));
+  CHECK(cmd_set("PowerKeyShortPress", "sleep") == 0 && is(1, 0) && !*stored("AutomaticBrightness"));
 
   printf("explicit choices win over whatever the kernel holds, at every start\n");
-  prefs(KEY("LidCloseOnBattery", "displayOff") KEY("LidCloseOnPower", "sleep") KEY("PowerKeyShortPress", "sleep")
-        KEY("AutomaticBrightness", "off"));
+  prefs(KEY("LidCloseOnBattery", "displayOff") KEY("PowerKeyShortPress", "sleep") KEY("AutomaticBrightness", "off"));
   for (int i = 0; i < 2; ++i) {
-    kernel(1, 0, 0);
+    kernel(1, 0);
     light("1\n");
     new_run();
-    CHECK(is(0, 1, 0) && lit() == 0);
+    CHECK(is(0, 0) && lit() == 0);
   }
 
   printf("a choice taken out while the daemon runs: its default comes back\n");
   prefs(KEY("PowerKeyShortPress", "sleep"));
   apply("plist changed");
-  CHECK(is(1, 0, 0) && lit() == 1);
+  CHECK(is(1, 0) && lit() == 1);
   prefs(NULL);
   apply("plist changed");
-  CHECK(is(1, 0, 1));
+  CHECK(is(1, 1));
 
-  printf("a store from another release: an unknown value and unknown keys survive a change of another key\n");
-  prefs(KEY("LidCloseOnPower", "hibernate") KEY("LidOpen", "wake") KEY("PowerKeyShortPress", "sleep"));
-  kernel(1, 0, 0);
+  printf("a store from another release: an unknown value and unknown keys (LidCloseOnPower is one now) survive a change of another key\n");
+  prefs(KEY("LidCloseOnPower", "sleep") KEY("ChargeLimit", "bypass") KEY("LidOpen", "wake")
+        KEY("PowerKeyShortPress", "sleep"));
+  kernel(1, 0);
   new_run();
-  CHECK(is(1, 0, 0));
+  CHECK(is(1, 0));
   ask("set", "LidCloseOnBattery", "displayOff", 0, "LidCloseOnBattery");
-  CHECK(!strcmp(stored("LidCloseOnPower"), "hibernate") && !strcmp(stored("LidOpen"), "wake") && is(0, 0, 0));
+  CHECK(!strcmp(stored("LidCloseOnPower"), "sleep") && !strcmp(stored("LidOpen"), "wake") && !strcmp(stored("ChargeLimit"), "bypass") && is(0, 0));
+  CHECK(strstr(ask("set", "LidCloseOnPower", "sleep", 0, "error"), "unknown setting"));
 
   printf("a store of the old daemon (every key written): all of it still applies\n");
   prefs(KEY("LidCloseOnBattery", "displayOff") KEY("LidCloseOnPower", "displayOff") KEY("PowerKeyShortPress", "displayOff")
         KEY("AutomaticBrightness", "on") KEY("ChargeLimit", "off"));
-  kernel(1, 1, 0);
+  kernel(1, 0);
   light("0\n");
   new_run();
-  CHECK(is(0, 0, 1) && lit() == 1);
+  CHECK(is(0, 1) && lit() == 1);
 
   printf("the reserved boot targets stay reserved, other users stay out\n");
   sysctl_set(PS_BF_SYSCTL, 0);
   CHECK(strstr(ask("bootflag-set", NULL, "9", 0, "error"), "reserved") && strstr(ask("bootflag-set", NULL, "10", 0, "error"), "reserved"));
   int byte = -1;
   CHECK(!sysctl_get(PS_BF_SYSCTL, &byte) && byte == 0);
-  CHECK(strstr(ask("set", "LidCloseOnBattery", "sleep", (uid_t)-2, "error"), "not allowed") && is(0, 0, 1));
+  CHECK(strstr(ask("set", "LidCloseOnBattery", "sleep", (uid_t)-2, "error"), "not allowed") && is(0, 1));
 
   struct ps_charge_state charge;
   CHECK(!charge_state_read(&charge) && charge.revision == 1);   // no charging transaction in any of this
