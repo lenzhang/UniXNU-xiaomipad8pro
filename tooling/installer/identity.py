@@ -21,7 +21,7 @@ import unit_identity  # noqa: E402
 
 FILE = 'EFI/UniXNU/identity.toml'
 CHIP, WIFI, BLUETOOTH = 'unique-chip-id', 'wifi-address', 'bluetooth-address'
-KEYS = (CHIP, *unit_identity.KEYS, WIFI, BLUETOOTH)
+KEYS = (*unit_identity.KEYS, WIFI, BLUETOOTH)   # unit_identity.KEYS already ends with CHIP
 _HEX = re.compile(r'[0-9a-f]+')
 
 
@@ -61,9 +61,11 @@ def random_address():
 
 
 def generate(wifi=None, bluetooth=None):
-    """A new identity. WIFI, BLUETOOTH: the addresses the tablet left the factory with, where it has them."""
+    """A new identity. WIFI, BLUETOOTH: the addresses the tablet left the factory with, where it has them. ROM is the
+    Wi-Fi address, as /chosen piano-unit-rom equals /chosen mac-address-wifi0 (docs/identity.md section 10)."""
     chip = bytes(8)
     while not any(chip):
         chip = secrets.token_bytes(8)
-    return render(dict(unit_identity.generate(), **{CHIP: chip.hex(), WIFI: wifi or random_address(),
-                                                    BLUETOOTH: bluetooth or random_address()}))
+    wifi = wifi or random_address()
+    return render(dict(unit_identity.generate(rom=wifi.lower()), **{CHIP: chip.hex(), WIFI: wifi,
+                                                                    BLUETOOTH: bluetooth or random_address()}))

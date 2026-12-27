@@ -335,14 +335,20 @@ unit's records; without the file the next image is built without the identity.
 
     tooling/identity/gen-unit-identity.py ~/.config/piano/<hw-serial>/mac-identity.toml
 
-writes it once from the system's random source and prints only `wrote OUT`:
+writes it once from the system's random source and prints only `wrote OUT`. Two options change it: `--align-rom-to-wifi`
+takes the ROM from the unit's Wi-Fi address (`--wifi-address-file FILE`, default `private/wifi-address`), because
+`/chosen piano-unit-rom` may equal `/chosen mac-address-wifi0` verbatim; `--upgrade-ecid-and-rom --i-understand-new-keychain`
+updates an existing file's `rom` (Wi-Fi aligned) and `unique-chip-id` in place, keeping `serial-number`,
+`mlb-serial-number` and `platform-uuid`, and warns that a new chip identity starts a fresh AppleKeyStore wrapping key on
+the next clean login. `make-piano-adt.py --unit-identity FILE --align-rom-to-wifi` makes `/chosen piano-unit-rom` equal
+`/chosen mac-address-wifi0` at build time.
 
 | Key | Value | In the ADT (`make-piano-adt.py --unit-identity`) |
 |---|---|---|
 | `serial-number` | 10 characters: digits and uppercase consonants, Apple's randomized-serial alphabet | root string `serial-number` |
 | `mlb-serial-number` | 17 uppercase letters and digits | root string `mlb-serial-number`: the device-tree root property a static read of 27.3's libMobileGestalt names for `MLBSerialNumber` (inferred: not yet seen on a boot) |
 | `platform-uuid` | a version 4 UUID | not placed (below) |
-| `rom` | 6 bytes as 12 hex digits, unicast and not locally administered | `/chosen` string `piano-unit-rom`; ARMPlatformStandIn copies it into NVRAM as `4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM` at every boot (section 11) |
+| `rom` | 6 bytes as 12 hex digits: a non-zero unicast address (first byte even; locally administered, bit 1 set, is allowed as a Wi-Fi MAC is) | `/chosen` string `piano-unit-rom`; ARMPlatformStandIn copies it into NVRAM as `4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM` at every boot (section 11) |
 | `unique-chip-id` | the ECID: 8 bytes as 16 hex digits, not zero; absent from a file made with `--installed` or before 2026-12-27 | `/chosen unique-chip-id` (below) |
 
 The formats are in `tooling/identity/unit_identity.py`, shared by the generator, the ADT tool and the host test
@@ -369,7 +375,10 @@ the default, so they still have one IOPlatformUUID and one UDID between them; gi
 **Check on a unit built with the file** (the values stay unprinted): `ioreg -p IODeviceTree -r -d 1 | grep -c mlb-serial-number`
 and `ioreg -p IODeviceTree -n chosen -r -d 1 | grep -c piano-unit-rom` (expect 1 each; 0 today). Whether MobileGestalt and AuthKit
 then answer `MLBSerialNumber`, and whether Apple ID's SRP init returns a protocol, are the live checks that follow. The NVRAM side
-of the pair has its own checks (section 11).
+of the pair has its own checks (section 11). `tooling/identity/check-unit-identity.py INPUT [--kc KC] [--env ENV]
+[--default-ecid HEX]` is the non-PII pre-release verifier: INPUT is an ADT or a unit TOML, and it prints only the verdict lines
+`udid_version_2`, `has_unique_ecid_not_default`, `has_serial_10`, `has_mlb_17`, `rom_unicast_ok`, `rom_matches_wifi0` and
+`fairplay_in_kc`, each `PASS`, `FAIL` or `ABSENT`, never a value.
 
 ## 11. MLB and ROM in NVRAM (2026-12-13)
 
@@ -407,7 +416,8 @@ So NVRAM can hold these two for a boot and cannot keep them. That is nothing to 
 one more stand-in of the platform kext: `PianoNvramIdentityStandIn`, matched on `IOResources`/`IOKit`, no hardware. At its start it
 reads the root's `mlb-serial-number` and `/chosen piano-unit-rom` and, finding `IODTNVRAM`, sets the two variables as data (17 and 6
 bytes) through `IODTNVRAM::setProperty`, before any daemon asks. The rules are `tooling/identity/unit_identity.py`'s, repeated
-because the kernel cannot load it: 17 letters and digits; 12 hex digits, unicast and not locally administered.
+because the kernel cannot load it: 17 letters and digits; 12 hex digits, a non-zero unicast address (locally administered is allowed: a
+Wi-Fi MAC used as ROM is, and `/chosen piano-unit-rom` may equal `/chosen mac-address-wifi0`).
 
 - The identity is the pair. A missing or malformed value sets nothing: the other one is held back, and a malformed one is refused
   without being echoed.
@@ -420,7 +430,7 @@ because the kernel cannot load it: 17 letters and digits; 12 hex digits, unicast
   `absent`, `malformed`, `held-back`, `no-nvram`, `refused`.
 - The host test is `package/include/tests/unit_identity_host.cpp` (in `package/include/tests/run.sh`; the stand-in's build wrapper
   runs it before it compiles the kext): absent, present, already present, replaced, malformed, half a pair, no NVRAM, refused, and
-  that no line carries a value. 26 mutants of the header are killed, plain and under ASan/UBSan.
+  that no line carries a value. 37 mutants of the header are killed, plain and under ASan/UBSan.
 
 **Path B.** On a provisioned unit the controller answers every sync of a boot with `kIOReturnUnsupported` once the pair is in the
 dictionary: a record outside the reviewed set that has a value makes the bank's fingerprint differ from the boot bank's

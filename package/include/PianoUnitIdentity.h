@@ -14,9 +14,10 @@
 // boot.
 //
 // The rules (tooling/identity/unit_identity.py, repeated because the kernel cannot load it): MLB is 17 letters and digits; ROM is
-// 12 hex digits, unicast and not locally administered. The identity is the pair: when one of the two is missing or malformed,
-// neither is set. A value NVRAM already holds byte for byte is not written again. A value never reaches a log line or a registry
-// property: the verdict text is built from the verdicts and the lengths alone.
+// 12 hex digits, a non-zero unicast address (the first octet even; locally administered, bit 1 set, is allowed: a unit's Wi-Fi
+// address is, and /chosen piano-unit-rom may equal mac-address-wifi0). The identity is the pair: when one of the two is missing
+// or malformed, neither is set. A value NVRAM already holds byte for byte is not written again. A value never reaches a log line
+// or a registry property: the verdict text is built from the verdicts and the lengths alone.
 //
 // The pure part below has no kernel dependency (host test: package/include/tests/unit_identity_host.cpp).
 #pragma once
@@ -91,12 +92,15 @@ inline Shape romShape(const Property &p, uint8_t out[kRomBytes])
   const size_t n = textBytes(p);
   if (n != 2 * kRomBytes) return Shape::kMalformed;
   const char *s = static_cast<const char *>(p.bytes);
+  bool any = false;
   for (unsigned i = 0; i < kRomBytes; ++i) {
     const int high = hexValue(s[2 * i]), low = hexValue(s[2 * i + 1]);
     if (high < 0 || low < 0) return Shape::kMalformed;
     out[i] = uint8_t(high << 4 | low);
+    any = any || out[i] != 0;
   }
-  if (out[0] & 3) return Shape::kMalformed;   // unicast, and not locally administered
+  if (out[0] & 1) return Shape::kMalformed;   // unicast: the group bit clear (locally administered is allowed)
+  if (!any) return Shape::kMalformed;         // not all zero
   return Shape::kWellFormed;
 }
 

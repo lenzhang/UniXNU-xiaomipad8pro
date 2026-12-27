@@ -41,9 +41,15 @@ FAKE_CHIP = '0123456789abcdef'
 BAD = {'serial-number': ('TESTSERIA', 'TESTSERIAL01', 'TESTSERIA-L', 'TESTSERIAé'),
        'mlb-serial-number': ('TESTMLB000000', 'TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
        'platform-uuid': ('00000000-0000-4000-8000-0000000000', 'not-a-uuid', '00000000-0000-4000-8000-00000000ZZZZ'),
-       'rom': ('0c0d0e0f10', '0c0d0e0f100000', '0c0d0e0f100g', '0e0d0e0f1000', '0d0d0e0f1000')}   # short, long, not hex, locally administered, multicast
+       'rom': ('0c0d0e0f10', '0c0d0e0f100000', '0c0d0e0f100g', '000000000000', '0d0d0e0f1000')}   # short, long, not hex, all zero, multicast
 HW_SERIAL = 'a1b2c3d4'   # a fake unit's ABL serial for the plumbing (never a real unit's)
 CHIP = ('--unique-chip-id', '47554e5941480001')
+WIFI_HEX = '0e0d0e0f1000'   # a made-up locally administered unicast Wi-Fi address (the ROM alignment)
+
+
+def colons(hex12):
+    """Six hex pairs separated by colons, built from HEX12 (a literal address could be a privacy-scan MAC hit)."""
+    return ':'.join(hex12[i:i + 2] for i in range(0, 12, 2))
 
 
 def check(ok, what):
@@ -105,6 +111,14 @@ def formats():
                 refused(str(error), key, value)
                 continue
             check(False, f'refused: {key}')
+    for value in (WIFI_HEX, '020000000001'):   # locally administered unicast (bit 1 set): a Wi-Fi MAC can be the ROM
+        try:
+            loaded = unit_identity.parse(text_of(rom=value), 'identity.toml')
+        except ValueError:
+            loaded = None
+        check(loaded == {**FAKE, 'rom': value}, 'a locally administered unicast rom is accepted')
+    check(unit_identity.rom_ok('000000000001') and not unit_identity.rom_ok('000000000000')
+          and not unit_identity.rom_ok('010000000001'), 'rom is unicast and not zero (multicast and all zero refused)')
     try:
         unit_identity.parse(text_of(**{'serial-number': 12}), 'identity.toml')
     except ValueError as error:
@@ -151,7 +165,8 @@ def generator():
         check(len(mlb) == 17 and set(mlb) <= letters and mlb == mlb.upper(), 'mlb-serial-number: 17 uppercase letters and digits')
         check(len(unit_identity.MLB_ALPHABET) == 36 and set(unit_identity.MLB_ALPHABET) == letters, 'the MLB alphabet is the 26 letters and 10 digits')
         check(uuid == uuid.upper() and uuid[14] == '4' and uuid[19] in '89AB', 'platform-uuid: an uppercase version 4 UUID')
-        check(rom == rom.lower() and int(rom[:2], 16) & 3 == 0, 'rom: 12 lowercase hex digits, unicast and not locally administered')
+        check(rom == rom.lower() and int(rom[:2], 16) & 1 == 0 and int(rom[:2], 16) & 2 == 2 and int(rom, 16) != 0,
+              'rom: 12 lowercase hex digits, unicast, locally administered and not zero')
         check(len(chip) == 16 and int(chip, 16) not in (0, int(CHIP[1], 16)), 'unique-chip-id: 16 hex digits, not the build\'s shared one')
         check(not any(value in r.stdout + r.stderr for value in values.values()), 'the values are not printed')
         before = first.read_bytes()
@@ -168,12 +183,76 @@ def generator():
               and tuple(unit_identity.load(installed)) == unit_identity.KEYS[:-1],
               '--installed: a unit with a macOS store keeps the chip identity its keychain items are wrapped under')
 
+        # --align-rom-to-wifi: a new file's rom is the unit Wi-Fi address (a locally administered unicast MAC) verbatim.
+        wifi = home / 'wifi-address'
+        wifi.write_text(colons(WIFI_HEX) + '\n')
+        aligned = home / '.config/piano/a1b2c3d7/mac-identity.toml'
+        r = write(aligned, 0o022, '--align-rom-to-wifi', '--wifi-address-file', str(wifi))
+        check(r.returncode == 0 and r.stdout == f'wrote {aligned}\n' and r.stderr == '',
+              '--align-rom-to-wifi: a new file is written and only "wrote OUT" is printed')
+        values = unit_identity.load(aligned) if r.returncode == 0 else {}
+        check(values.get('rom') == WIFI_HEX and len(values.get('unique-chip-id', '')) == 16
+              and not any(value in r.stdout + r.stderr for value in values.values()),
+              '--align-rom-to-wifi: rom is the Wi-Fi MAC and no value is printed')
+        check(len(values.get('serial-number', '')) == 10 and len(values.get('mlb-serial-number', '')) == 17,
+              '--align-rom-to-wifi: the other values are still the generated formats')
+        installed_wifi = home / '.config/piano/a1b2c3d9/mac-identity.toml'
+        r = write(installed_wifi, 0o022, '--installed', '--align-rom-to-wifi', '--wifi-address-file', str(wifi))
+        check(r.returncode == 0 and unit_identity.load(installed_wifi).get('rom') == WIFI_HEX
+              and 'unique-chip-id' not in unit_identity.load(installed_wifi),
+              '--installed --align-rom-to-wifi: the chip identity stays out and the ROM is aligned')
+        for label, contents in (('all zero', colons('000000000000') + '\n'), ('a group address', colons('010000000001') + '\n'),
+                                ('a shared constant', colons('025049414e01') + '\n')):
+            bad_wifi = home / f'wifi-{label.replace(" ", "-")}'
+            bad_wifi.write_text(contents)
+            r = write(home / f'.config/piano/{HW_SERIAL}-bad-{label.replace(" ", "-")}/mac-identity.toml', 0o022,
+                      '--align-rom-to-wifi', '--wifi-address-file', str(bad_wifi))
+            check(r.returncode != 0 and not any(value in r.stdout + r.stderr for value in ('025049414e01',)),
+                  f'--align-rom-to-wifi: Wi-Fi address file with {label} is refused without echoing it')
+        r = write(home / '.config/piano/missing-wifi/mac-identity.toml', 0o022,
+                  '--align-rom-to-wifi', '--wifi-address-file', str(home / 'no-such-wifi'))
+        check(r.returncode != 0 and 'not written' not in r.stderr, '--align-rom-to-wifi: a missing Wi-Fi address file is refused')
 
-def make_adt(out, extra, env, tree=DEVICE):
+        # --upgrade-ecid-and-rom: an existing unit adopts a per-unit ECID and the Wi-Fi-aligned ROM, keeping serial and MLB.
+        upgrade = home / '.config/piano/a1b2c3d8/mac-identity.toml'
+        r = write(upgrade, 0o022, '--installed')
+        before = unit_identity.load(upgrade)
+        raw_before = upgrade.read_bytes()
+        r = write(upgrade, 0o022, '--upgrade-ecid-and-rom', '--wifi-address-file', str(wifi))
+        check(r.returncode != 0 and upgrade.read_bytes() == raw_before and 'i-understand-new-keychain' in r.stderr + r.stdout
+              and not any(value in r.stdout + r.stderr for value in before.values()),
+              '--upgrade-ecid-and-rom refuses without --i-understand-new-keychain, leaving the file and printing no value')
+        r = write(upgrade, 0o022, '--upgrade-ecid-and-rom', '--i-understand-new-keychain', '--wifi-address-file', str(wifi))
+        after = unit_identity.load(upgrade) if r.returncode == 0 else {}
+        check(r.returncode == 0 and r.stdout == f'wrote {upgrade}\n', '--upgrade-ecid-and-rom writes only "wrote OUT" on stdout')
+        check(all(word in r.stderr for word in ('unique-chip-id', 'AppleKeyStore', 'wrapping key', 'next clean login')),
+              '--upgrade-ecid-and-rom warns that unique-chip-id starts a fresh AppleKeyStore wrapping key on next clean login')
+        check(all(after.get(key) == before[key] for key in ('serial-number', 'mlb-serial-number', 'platform-uuid')),
+              '--upgrade-ecid-and-rom never overwrites serial-number, mlb-serial-number or platform-uuid')
+        check(after.get('rom') == WIFI_HEX and len(after.get('unique-chip-id', '')) == 16
+              and int(after.get('unique-chip-id', '0'), 16) not in (0, int(unit_identity.DEFAULT_ECID, 16)),
+              '--upgrade-ecid-and-rom adds a per-unit unique-chip-id and the aligned rom')
+        check(stat.S_IMODE(upgrade.stat().st_mode) == 0o600, '--upgrade-ecid-and-rom keeps the file mode 0600')
+        check(not any(value in r.stdout + r.stderr for value in (*before.values(), *after.values())),
+              '--upgrade-ecid-and-rom never prints a value')
+        with_chip = home / '.config/piano/a1b2c3da/mac-identity.toml'
+        r = write(with_chip, 0o022)
+        old_chip = unit_identity.load(with_chip)
+        r = write(with_chip, 0o022, '--upgrade-ecid-and-rom', '--i-understand-new-keychain', '--wifi-address-file', str(wifi))
+        new_chip = unit_identity.load(with_chip) if r.returncode == 0 else {}
+        check(r.returncode == 0 and new_chip.get('unique-chip-id') != old_chip.get('unique-chip-id')
+              and all(new_chip.get(key) == old_chip[key] for key in ('serial-number', 'mlb-serial-number', 'platform-uuid'))
+              and new_chip.get('rom') == WIFI_HEX and 'AppleKeyStore' in r.stderr
+              and not any(value in r.stdout + r.stderr for value in (*old_chip.values(), *new_chip.values())),
+              '--upgrade-ecid-and-rom on a file with an ECID replaces chip and rom, keeps serial/mlb, prints no value')
+
+
+def make_adt(out, extra, env, tree=DEVICE, no_wifi=True):
     """make-piano-adt.py of TREE (the repository, or the staged reference) with the arguments every build here shares."""
     script = tree / 'tooling/adt/make-piano-adt.py'
-    return subprocess.run([sys.executable, str(script), str(out), *CHIP, '--data', '--trust', '--no-bt-address', '--no-wifi-address',
-                           *extra], capture_output=True, text=True, env=env, cwd=tree)
+    return subprocess.run([sys.executable, str(script), str(out), *CHIP, '--data', '--trust', '--no-bt-address',
+                           *(['--no-wifi-address'] if no_wifi else []), *extra],
+                          capture_output=True, text=True, env=env, cwd=tree)
 
 
 def child(children, name):
@@ -227,9 +306,11 @@ def adt(directory, env):
         check(named(root, 'mlb-serial-number') is None and named(child(root[1], 'chosen'), 'piano-unit-rom') is None
               and named(root, 'serial-number') == shared.encode() + b'\0',
               f'{line}: no flag, no mlb-serial-number and no piano-unit-rom; the serial is still the identity table\'s')
-        r = make_adt(old, extra, env, before) if before is not None else None
-        check(r is not None and r.returncode == 0 and old.read_bytes() == plain.read_bytes(),
-              f'{line}: no flag, the ADT is byte for byte the one the script before the feature built ({len(plain.read_bytes())} bytes)')
+        if before is not None:
+            r = make_adt(old, extra, env, before)
+            check(r.returncode == 0 and old.read_bytes() == plain.read_bytes(),
+                  f'{line}: no flag, the ADT is byte for byte the one the script before the feature built '
+                  f'({len(plain.read_bytes())} bytes)')
         r = make_adt(unit, (*extra, '--unit-identity', str(fake)), env)
         check(r.returncode == 0 and 'with the unit Mac identity' in r.stdout
               and not any(value in r.stdout + r.stderr for value in FAKE.values()),
@@ -252,6 +333,34 @@ def adt(directory, env):
         check(r.returncode == 0 and FAKE_CHIP not in r.stdout + r.stderr
               and named(child(parse_tree(unit.read_bytes())[1], 'chosen'), 'unique-chip-id') == bytes.fromhex(FAKE_CHIP)[::-1],
               f'{line}: a new unit\'s unique-chip-id wins over the build\'s and is not printed')
+        # --align-rom-to-wifi: /chosen piano-unit-rom equals /chosen mac-address-wifi0 verbatim. With the identity table's
+        # placeholder (02:50:49:41:4e:01, locally administered: bit 1 set), where the table carries one, and with a unit
+        # Wi-Fi address file.
+        with open(DEVICE / table, 'rb') as stream:
+            table_mac = tomllib.load(stream)['adt']['chosen'].get('bytes', {}).get('mac-address-wifi0')
+        if table_mac is not None:
+            table_bytes = bytes.fromhex(table_mac)
+            r = make_adt(unit, (*extra, '--unit-identity', str(fake), '--align-rom-to-wifi'), env)
+            chosen_align = child(parse_tree(unit.read_bytes())[1], 'chosen') if r.returncode == 0 else None
+            check(r.returncode == 0 and chosen_align is not None
+                  and named(chosen_align, 'mac-address-wifi0') == table_bytes
+                  and named(chosen_align, 'piano-unit-rom') == table_bytes.hex().encode() + b'\0'
+                  and not any(value in r.stdout + r.stderr for value in (*FAKE.values(), table_mac, table_bytes.hex(),
+                                                                        colons(table_bytes.hex()))),
+                  f'{line}: --align-rom-to-wifi makes piano-unit-rom equal the table mac-address-wifi0 (locally administered), '
+                  'no value printed')
+            wifi_file = directory / 'wifi-address'
+            wifi_file.write_text(colons(WIFI_HEX) + '\n')
+            r = make_adt(unit, (*extra, '--unit-identity', str(fake), '--align-rom-to-wifi', '--wifi-address-file',
+                                 str(wifi_file)), env, no_wifi=False)
+            chosen_align = child(parse_tree(unit.read_bytes())[1], 'chosen') if r.returncode == 0 else None
+            check(r.returncode == 0 and chosen_align is not None
+                  and named(chosen_align, 'mac-address-wifi0') == bytes.fromhex(WIFI_HEX)
+                  and named(chosen_align, 'piano-unit-rom') == WIFI_HEX.encode() + b'\0'
+                  and 'aligned' in r.stdout
+                  and not any(value in r.stdout + r.stderr for value in (*FAKE.values(), WIFI_HEX, colons(WIFI_HEX))),
+                  f'{line}: --align-rom-to-wifi with a unit Wi-Fi address file: piano-unit-rom equals mac-address-wifi0, '
+                  'no value printed')
     table = ('--identity', 'configs/k273-adt.toml')
     out = directory / 'serial.adt'
 

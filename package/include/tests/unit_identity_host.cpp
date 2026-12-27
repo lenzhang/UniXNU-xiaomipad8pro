@@ -27,6 +27,10 @@ static int failures;
 const char kMlb[] = "TESTMLB000000000A";          // 17 letters and digits
 const char kRom[] = "0c0d0e0f1000";               // 12 hex digits, unicast, not locally administered; its bytes include a NUL
 const uint8_t kRomValue[kRomBytes] = {0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x00};
+const char kRomLocal[] = "0e0d0e0f1000";          // locally administered unicast (first octet bit 1 set), as a Wi-Fi MAC is
+const uint8_t kRomLocalValue[kRomBytes] = {0x0e, 0x0d, 0x0e, 0x0f, 0x10, 0x00};
+const char kRomWifi[] = "020000000001";           // a unit's locally administered Wi-Fi address, aligned as ROM
+const uint8_t kRomWifiValue[kRomBytes] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
 
 // NVRAM as IODTNVRAM keeps it: a variable's bytes under its key, or nothing.
 struct Model {
@@ -95,7 +99,11 @@ int main() {
   keepSecret(kMlb);
   keepSecret(kRom);
   keepSecret("0C0D0E0F1000");
+  keepSecret(kRomLocal);
+  keepSecret(kRomWifi);
   secrets.emplace_back(kRomValue, sizeof kRomValue);
+  secrets.emplace_back(kRomLocalValue, sizeof kRomLocalValue);
+  secrets.emplace_back(kRomWifiValue, sizeof kRomWifiValue);
 
   // The two variables Apple's services read, under the EFI global GUID, exactly as XNU spells a canonical key.
   CHECK(std::string(kMlbKey) == "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB");
@@ -172,8 +180,8 @@ int main() {
     CHECK(t.rfind("nothing set: mlb-serial-number malformed (", 0) == 0);
     CHECK(t.find(", piano-unit-rom held back (the identity is the pair)") != std::string::npos);
   }
-  // short, long, not hex, locally administered, multicast, a leading space
-  const char *badRom[] = {"0c0d0e0f10", "0c0d0e0f100000", "0c0d0e0f100g", "0a0b0c0d0e0f", "0d0d0e0f1000", " 0c0d0e0f1000"};
+  // short, long, not hex, multicast, all zero, a leading space (a locally administered address is well formed)
+  const char *badRom[] = {"0c0d0e0f10", "0c0d0e0f100000", "0c0d0e0f100g", "0d0d0e0f1000", "000000000000", " 0c0d0e0f1000"};
   for (const char *bad : badRom) {
     keepSecret(bad);
     Model m;
@@ -187,7 +195,7 @@ int main() {
   {
     Model m;
     Store s = m.store();
-    const Report r = publish(shape(text("TESTMLB-000000000A"), text("0a0b0c0d0e0f")), &s);
+    const Report r = publish(shape(text("TESTMLB-000000000A"), text("000000000000")), &s);
     CHECK(r.mlb == Verdict::kMalformed && r.rom == Verdict::kMalformed && m.writes == 0);
     CHECK(line(r) == "nothing set: mlb-serial-number malformed (18 bytes; refused, not echoed), "
                     "piano-unit-rom malformed (12 bytes; refused, not echoed)");
@@ -199,6 +207,24 @@ int main() {
     const Report r = publish(shape(bare("testmlb000000000a"), bare("0C0D0E0F1000")), &s);
     CHECK(r.mlb == Verdict::kSet && r.rom == Verdict::kSet);
     CHECK(holds(m, kRomKey, kRomValue, kRomBytes));
+  }
+  // A locally administered unicast ROM is well formed (bit 1 set), and so is one aligned to a unit's Wi-Fi address; a
+  // non-zero unicast address with a zero first octet is well formed too.
+  {
+    for (const auto &row : {std::pair<const char *, const uint8_t *>{kRomLocal, kRomLocalValue},
+                            std::pair<const char *, const uint8_t *>{kRomWifi, kRomWifiValue}}) {
+      Model m;
+      Store s = m.store();
+      const Identity id = shape(text(kMlb), text(row.first));
+      CHECK(id.rom == Shape::kWellFormed && std::memcmp(id.romBytes, row.second, kRomBytes) == 0);
+      const Report r = publish(id, &s);
+      CHECK(r.mlb == Verdict::kSet && r.rom == Verdict::kSet && r.writes == 2);
+      CHECK(holds(m, kRomKey, row.second, kRomBytes));
+      CHECK(line(r) == "MLB set (17 bytes), ROM set (6 bytes)");
+    }
+    CHECK(shape(text(kMlb), text("000000000001")).rom == Shape::kWellFormed);
+    CHECK(shape(text(kMlb), text("000000000000")).rom == Shape::kMalformed);
+    CHECK(shape(text(kMlb), text("010000000001")).rom == Shape::kMalformed);
   }
 
   // Half a pair is no identity: the well-formed one is held back, whatever NVRAM holds.

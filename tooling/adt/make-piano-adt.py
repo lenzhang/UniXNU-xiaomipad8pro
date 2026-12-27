@@ -8,7 +8,7 @@ RAM window).
 
   make-piano-adt.py OUTPUT.adt --unique-chip-id HEX [--data] [--trust] [--addon] [--dtb-out FILE] [--psci-method smc|hvc] [--no-gop-display]
                     [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
-                    [--wifi-address-file FILE | --no-wifi-address] [--unit-identity FILE]
+                    [--wifi-address-file FILE | --no-wifi-address] [--align-rom-to-wifi] [--unit-identity FILE]
 
 --ram NAMES selects only the legacy static line of that capacity (a fixture ADT, or the static values an FD before 0006 uses; 8g,
 12g, 16g). It does not select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram
@@ -31,6 +31,9 @@ probes and replaces them on a new FD, so only a new ADT on an old FD uses them, 
   /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: the Wi-Fi interface and its station). Without it the table's
   retired shared constant stays and the kexts make an address from piano-hw-serial instead; two units must never share one
   (docs/drivers/wifi.md "The station's address is the unit's"). A built ADT is edited by tooling/adt/set-wifi-address.py.
+--align-rom-to-wifi: /chosen string piano-unit-rom is /chosen mac-address-wifi0 verbatim (the unit Wi-Fi address file when
+  given, else the identity table's value): both are strings of the same 12 hex digits, and a locally administered unicast MAC is a
+  valid ROM (docs/identity.md section 10). Overrides the identity file's rom; the value is never printed.
 --bt-address-file FILE: the unit's Bluetooth address (one line, six hex pairs separated by colons, most significant first), private:
   by default private/bluetooth-address when that file exists (never committed: .gitignore), --no-bt-address none. It goes into
   /arm-io/piano-bt as the six-byte property bt-address, which PianoBluetooth's level 4 writes to the controller
@@ -204,6 +207,8 @@ def main():
     p.add_argument('--no-bt-address', action='store_true', help='no /arm-io/piano-bt node')
     p.add_argument('--wifi-address-file', type=Path, help='the unit Wi-Fi address (default: private/wifi-address if present)')
     p.add_argument('--no-wifi-address', action='store_true', help="keep the identity table's /chosen mac-address-wifi0")
+    p.add_argument('--align-rom-to-wifi', action='store_true',
+                   help='/chosen piano-unit-rom equals /chosen mac-address-wifi0 verbatim (the unit Wi-Fi address)')
     # The RTC-invalid clock floor (args governance 2026-12-01: droidvm-utc leaves the command line): /chosen
     # piano-clock-floor (u32 seconds), the boot image's build time. k27 0060 falls back to it when the PMIC RTC
     # gives no date (a drained battery cleared the SDAM cell), so settime.sh never sees a 1970 calendar; timed
@@ -280,6 +285,17 @@ def main():
         if 'mac-address-wifi0' not in config['adt']['chosen'].get('bytes', {}):
             raise SystemExit(f'{identity}: no /chosen mac-address-wifi0 to replace (docs/identity.md section 9)')
         config['adt']['chosen']['bytes']['mac-address-wifi0'] = wifi.hex()
+    if a.align_rom_to_wifi:
+        # piano-unit-rom follows mac-address-wifi0 verbatim; the value is never printed. A locally administered unicast
+        # address (bit 1 set) is valid as ROM: a unit's Wi-Fi address usually is one.
+        aligned = wifi.hex() if wifi else config['adt']['chosen'].get('bytes', {}).get('mac-address-wifi0')
+        try:
+            raw = bytes.fromhex(aligned) if isinstance(aligned, str) else bytes(aligned or b'')
+        except ValueError:
+            raw = b''
+        if len(raw) != 6 or raw[0] & 1 or not any(raw):
+            raise SystemExit(f'{identity}: no unicast non-zero /chosen mac-address-wifi0 to align piano-unit-rom with')
+        config['adt']['chosen']['string']['piano-unit-rom'] = raw.hex()
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if profile.run != DTS_RUN:
@@ -319,6 +335,7 @@ def main():
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
           f'{", with the unit Wi-Fi address in /chosen mac-address-wifi0" if wifi else ""}'
+          f'{", with /chosen piano-unit-rom aligned to /chosen mac-address-wifi0 verbatim" if a.align_rom_to_wifi else ""}'
           f'{", with universal memory-plan placeholders"}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'

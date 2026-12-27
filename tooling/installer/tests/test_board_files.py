@@ -55,7 +55,9 @@ class Identity(unittest.TestCase):
     def test_each_tablet_has_its_own_and_an_update_reads_it_back(self):
         first, second = (identity.load(identity.generate(wifi='020000000001')) for _ in range(2))
         self.assertEqual(first['wifi-address'], '020000000001')
-        self.assertFalse({value for key, value in first.items() if key != 'wifi-address'} & set(second.values()))
+        self.assertEqual(first['rom'], first['wifi-address'])
+        self.assertEqual(second['rom'], second['wifi-address'])
+        self.assertFalse({value for key, value in first.items() if key not in ('wifi-address', 'rom')} & set(second.values()))
 
     def test_a_cut_file_is_refused_without_its_values(self):
         data = identity.generate()
