@@ -81,6 +81,7 @@ int main() {
     c.source_pdo[3] = 0xc0000000u | (110u << 17) | (33u << 8) | 100;
     publish(10000);
     CHECK(gBattery && gBattery->registered_ && !gBattery->child);
+    CHECK(value(dict("BatteryData"), "FullChargeCapacity", 9000) && !number(dict("BatteryData"), "CycleCount"));
     CHECK(flag("TelemetryValid", true) && flag("AdapterContractKnown", true));
     CHECK(gBattery->isCharging() && gBattery->remaining == 61);
     checkAdapter("PD", kIOPSFamilyCodeUSBCPD);
@@ -161,6 +162,7 @@ int main() {
     publish(15202); CHECK(gBattery->statusUpdates == before + 4);
     set(McaBusCurrent, -1000);
     publish(16202); checkPower(4971, 0, 0, -4000, 4000);
+    CHECK(value(dict("BatteryData"), "AvgTimeToEmpty", 100) && gBattery->remaining == -1);
     port.sourceSeen = false;
     publish(16203);
     CHECK(!gBattery->IOPMPowerSource::external && gBattery->remaining == 100);
@@ -178,6 +180,22 @@ int main() {
     for (auto &p : packs) p.ok = true;
     publish(16206);
     CHECK(flag("TelemetryValid", true) && gBattery->statusUpdates == stale + 2);
+    port.sourceSeen = true;
+    for (auto &p : packs) p.currentMa = 500;
+    set(McaBusVoltage, 5000000);
+    set(McaBusCurrent, 100000);
+    for (int type : {PIANO_CHG_T_DCP, PIANO_CHG_T_HVDCP, PIANO_CHG_T_TYPEC, PIANO_CHG_T_SDP, PIANO_CHG_T_PPS}) {
+        set(McaType, type);
+        publish(tick + 1000);
+        switch (type) {
+        case PIANO_CHG_T_DCP: checkAdapter("USB DCP", kIOPSFamilyCodeUSBChargingPortDedicated); break;
+        case PIANO_CHG_T_HVDCP: checkAdapter("QC", kIOPSFamilyCodeUSBChargingPortDedicated); break;
+        case PIANO_CHG_T_TYPEC: checkAdapter("USB-C", kIOPSFamilyCodeUSBCTypeC); break;
+        case PIANO_CHG_T_SDP: checkAdapter("USB", kIOPSFamilyCodeUSBHost); break;
+        case PIANO_CHG_T_PPS: checkAdapter("PD PPS", kIOPSFamilyCodeUSBCPD); break;
+        }
+    }
+    checkPower(5000, 100, 500, 4000, 0);
     printf("AppleSmartBattery: %d checks, %d failures, %u announcements in 2s burst + steady\n",
            checks, failures, stale - before - 4);
     return failures != 0;

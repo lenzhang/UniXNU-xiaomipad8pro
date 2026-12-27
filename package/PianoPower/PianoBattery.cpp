@@ -92,36 +92,32 @@ class AppleSmartBattery : public IOPMPowerSource {
   }
 
   void property(const char *name, OSObject *value) {
-      const OSSymbol *key = OSSymbol::withCString(name);
-      if (key && value) setPSProperty(key, value);
-      OSSafeReleaseNULL(key);
+    const OSSymbol *key = OSSymbol::withCString(name);
+    if (key && value) setPSProperty(key, value);
+    OSSafeReleaseNULL(key);
   }
   void number(const char *name, int64_t value) {
-      OSNumber *n = OSNumber::withNumber((uint64_t)value, 32);
-      property(name, n);
-      OSSafeReleaseNULL(n);
+    OSNumber *n = OSNumber::withNumber((uint64_t)value, 32);
+    property(name, n);
+    OSSafeReleaseNULL(n);
   }
   static void adapterNumber(OSDictionary *dict, const char *name, uint32_t value) {
-      OSNumber *n = OSNumber::withNumber(value, 32);
-      if (n) { dict->setObject(name, n); n->release(); }
+    OSNumber *n = OSNumber::withNumber(value, 32);
+    if (n) { dict->setObject(name, n); n->release(); }
   }
   static void telemetryNumber(OSDictionary *dict, const char *name, int64_t value) {
-      OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
-      if (n) { dict->setObject(name, n); n->release(); }
+    OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
+    if (n) { dict->setObject(name, n); n->release(); }
   }
   void flag(const char *key, bool value)
   {
-    const OSSymbol *symbol = OSSymbol::withCString(key);
-    if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
-    OSSafeReleaseNULL(symbol);
+    property(key, value ? kOSBooleanTrue : kOSBooleanFalse);
   }
   void text(const char *key, const char *value)
   {
-    const OSSymbol *symbol = OSSymbol::withCString(key);
     OSString *s = OSString::withCString(value);
-    if (symbol && s) setPSProperty(symbol, s);
+    property(key, s);
     OSSafeReleaseNULL(s);
-    OSSafeReleaseNULL(symbol);
   }
   void clear(const char *key)
   {
@@ -132,74 +128,74 @@ class AppleSmartBattery : public IOPMPowerSource {
   }
 
   static uint32_t familyCode(AdapterKind k) {
-      switch (k) {
-      case AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
-      case AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
-      case AdapterKind::Dedicated:
-      case AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
-      case AdapterKind::UsbPd:
-      case AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
-      case AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
-      case AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
-      }
+    switch (k) {
+    case AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
+    case AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
+    case AdapterKind::Dedicated:
+    case AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
+    case AdapterKind::UsbPd:
+    case AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
+    case AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
+    case AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
+    }
   }
   void adapter(const BatteryValues &v) {
-      const auto &p = v.power;
-      OSDictionary *details = OSDictionary::withCapacity(10);
-      if (!details) return;
-      if (v.adapter) {
-          adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, familyCode(p.adapterKind));
-          adapterNumber(details, kIOPMPSAdapterDetailsVoltage, v.adapterMv);
-          adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, v.adapterMa);
-          adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, v.adapterWatts);
-          adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, v.adapterMa);
-          adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
-          details->setObject("IsWireless", kOSBooleanFalse);
-          if (const char *description = adapterDescription(p.adapterKind)) {
-              if (OSString *desc = OSString::withCString(description)) {
-                  details->setObject(kIOPMPSAdapterDetailsDescriptionKey, desc);
-                  desc->release();
-              }
-          }
-          if (p.hvcCount) {
-              if (OSArray *menu = OSArray::withCapacity(p.hvcCount)) {
-                  for (unsigned i = 0; i < p.hvcCount; ++i) {
-                      if (OSDictionary *entry = OSDictionary::withCapacity(3)) {
-                          adapterNumber(entry, "Index", i);
-                          adapterNumber(entry, "MaxCurrent", p.hvcMenu[i].maxMa);
-                          adapterNumber(entry, "MaxVoltage", p.hvcMenu[i].maxMv);
-                          menu->setObject(entry);
-                          entry->release();
-                      }
-                  }
-                  details->setObject("UsbHvcMenu", menu);
-                  adapterNumber(details, "UsbHvcHvcIndex", p.hvcIndex);
-                  menu->release();
-              }
-          }
+    const auto &p = v.power;
+    OSDictionary *details = OSDictionary::withCapacity(10);
+    if (!details) return;
+    if (v.adapter) {
+      adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, familyCode(p.adapterKind));
+      adapterNumber(details, kIOPMPSAdapterDetailsVoltage, v.adapterMv);
+      adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, v.adapterMa);
+      adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, v.adapterWatts);
+      adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, v.adapterMa);
+      adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
+      details->setObject("IsWireless", kOSBooleanFalse);
+      if (const char *description = adapterDescription(p.adapterKind)) {
+        if (OSString *desc = OSString::withCString(description)) {
+          details->setObject(kIOPMPSAdapterDetailsDescriptionKey, desc);
+          desc->release();
+        }
       }
-      property("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
-      property(kIOPMPSAdapterDetailsKey, details);
-      if (OSArray *raw = OSArray::withCapacity(1)) {
-          if (v.adapter) raw->setObject(details);
-          property("AppleRawAdapterDetails", raw);
-          raw->release();
+      if (p.hvcCount) {
+        if (OSArray *menu = OSArray::withCapacity(p.hvcCount)) {
+          for (unsigned i = 0; i < p.hvcCount; ++i) {
+            if (OSDictionary *entry = OSDictionary::withCapacity(3)) {
+              adapterNumber(entry, "Index", i);
+              adapterNumber(entry, "MaxCurrent", p.hvcMenu[i].maxMa);
+              adapterNumber(entry, "MaxVoltage", p.hvcMenu[i].maxMv);
+              menu->setObject(entry);
+              entry->release();
+            }
+          }
+          details->setObject("UsbHvcMenu", menu);
+          adapterNumber(details, "UsbHvcHvcIndex", p.hvcIndex);
+          menu->release();
+        }
       }
-      details->release();
+    }
+    property("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
+    property(kIOPMPSAdapterDetailsKey, details);
+    if (OSArray *raw = OSArray::withCapacity(1)) {
+      if (v.adapter) raw->setObject(details);
+      property("AppleRawAdapterDetails", raw);
+      raw->release();
+    }
+    details->release();
   }
   void powerTelemetry(const BatteryValues &v) {
-      const auto &p = v.power;
-      OSDictionary *telemetry = OSDictionary::withCapacity(5);
-      if (!telemetry) return;
-      if (v.known) {
-          telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
-          telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
-          telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
-          telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
-          telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
-      }
-      property("PowerTelemetryData", telemetry);
-      telemetry->release();
+    const auto &p = v.power;
+    OSDictionary *telemetry = OSDictionary::withCapacity(5);
+    if (!telemetry) return;
+    if (v.known) {
+      telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
+      telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
+      telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
+      telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
+      telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
+    }
+    property("PowerTelemetryData", telemetry);
+    telemetry->release();
   }
 
   static bool healthNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned bits)
@@ -212,8 +208,15 @@ class AppleSmartBattery : public IOPMPowerSource {
 
   void health(const BatteryValues &v)
   {
+    if (!healthPackReady(v)) {
+      if (OSDictionary *data = batteryData<OSDictionary, OSString>(v, healthNumber)) {
+        property("BatteryData", data);
+        data->release();
+      }
+      return;
+    }
     OSDictionary *props = batteryHealthProperties<OSDictionary, OSString>(v, healthNumber);
-    if (!props) return; // retain the last complete sample through an incomplete gauge read
+    if (!props) return;
     OSObject *data = props->getObject("BatteryData");
     property("BatteryData", data);
     if (pack) {
@@ -309,8 +312,7 @@ class AppleSmartBattery : public IOPMPowerSource {
         dict->setObject("ShipChargeLimitComplianceStatePending", kOSBooleanFalse);
         dict->setObject("ShipChargeLimitStatus", status);
         dict->setObject("ShipChargeLimitUiSoc", soc);
-        const OSSymbol *key = OSSymbol::withCString("ShipChargeLimitData");
-        if (key) {setPSProperty(key, dict); OSSafeReleaseNULL(key);}
+        property("ShipChargeLimitData", dict);
       }
       OSSafeReleaseNULL(soc);
       OSSafeReleaseNULL(status);
@@ -375,22 +377,19 @@ class AppleSmartBattery : public IOPMPowerSource {
  private:
   void charger(const BatteryValues &v)
   {
-    {   // ChargerData (ChargerData.h): whether it charges and, with a source connected, why not or why slowly
-      const ChargerDataPub cd = chargerData(v);
-      OSDictionary *charger = OSDictionary::withCapacity(3);
-      OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
-               *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
-      if (charger && notCharging && slowCharging) {
-        charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
-        charger->setObject("NotChargingReason", notCharging);
-        charger->setObject("SlowChargingReason", slowCharging);
-        const OSSymbol *key = OSSymbol::withCString("ChargerData");
-        if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
-      }
-      OSSafeReleaseNULL(slowCharging);
-      OSSafeReleaseNULL(notCharging);
-      OSSafeReleaseNULL(charger);
+    const ChargerDataPub cd = chargerData(v);
+    OSDictionary *charger = OSDictionary::withCapacity(3);
+    OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
+             *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
+    if (charger && notCharging && slowCharging) {
+      charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+      charger->setObject("NotChargingReason", notCharging);
+      charger->setObject("SlowChargingReason", slowCharging);
+      property("ChargerData", charger);
     }
+    OSSafeReleaseNULL(slowCharging);
+    OSSafeReleaseNULL(notCharging);
+    OSSafeReleaseNULL(charger);
   }
 };
 

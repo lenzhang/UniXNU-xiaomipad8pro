@@ -226,7 +226,7 @@ inline void mapGaugeBatteryFields(BatteryValues &v, const GaugeReading (&packs)[
   v.gaugeStatusValid = a.status != 0xffff && b.status != 0xffff;
   v.gaugeFullyDischarged = v.gaugeStatusValid && ((a.status | b.status) & kGaugeFd);
 
-  if ((!v.external || (!v.charging && v.instantMa < 0)) && a.timeToEmpty != kTimeUnknown && b.timeToEmpty != kTimeUnknown)
+  if (!v.charging && (!v.external || v.instantMa < 0) && a.timeToEmpty != kTimeUnknown && b.timeToEmpty != kTimeUnknown)
     v.timeToEmpty = a.timeToEmpty < b.timeToEmpty ? a.timeToEmpty : b.timeToEmpty;
   if (v.external && v.charging && !v.full && a.timeToFull != kTimeUnknown && b.timeToFull != kTimeUnknown)
     v.timeToFull = a.timeToFull > b.timeToFull ? a.timeToFull : b.timeToFull;
