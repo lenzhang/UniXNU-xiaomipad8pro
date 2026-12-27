@@ -30,7 +30,7 @@ NativeAdrenoRingClock clockOf(Pauses &pauses)
     return {&pauses,[](void *) {return a830Now()/1000;},[](void *c) {auto &p=*static_cast<Pauses *>(c);++p.count;p.rig.cp.pass(1000000);return 0;}};
 }
 
-void displayLeaseBlocksIssue()
+void displayLeaseBlocksWriters()
 {
     using F=pianodisplay::LeaseFailure;
     const auto savedKopt=native_adreno_kopt;
@@ -75,7 +75,7 @@ void displayLeaseBlocksIssue()
 
     const pianodisplay::Fence target{2,1ull<<63,0,1,1};
     uint32_t fence=0,retry=7;
-    const NativeAdrenoSubmitBuffer ib{p.handle,SubmitRig::Va,4096};
+    const NativeAdrenoSubmitBuffer ib{p.handle,SubmitRig::Va,4096},leased{handle,iova,4096};   /* the second names the surface */
     CHECK(submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==1);
     CHECK(!adrenodisplay::canAcquire(now(),target));
     p.cp.run();
@@ -86,10 +86,14 @@ void displayLeaseBlocksIssue()
         NativeAdrenoVm *vm=nullptr;
         NativeAdrenoMemory *ending=nullptr;   /* its lease ends just before the Ring lock's attempt number endAt */
         unsigned endAt=0;
+        IOMemoryDescriptor *beginning=nullptr;   /* or its lease begins there */
     } issue;
     const NativeAdrenoSubmitLocks locks{&issue,[](void *cookie,NativeAdrenoSubmitLock which) {
         auto &lock=*static_cast<IssueLock *>(cookie);
-        if(which==NativeAdrenoSubmitLockRing && ++lock.attempts==lock.endAt)lock.vm->endDisplayLease(lock.ending);
+        if(which==NativeAdrenoSubmitLockRing && ++lock.attempts==lock.endAt) {
+            if(lock.beginning)CHECK(lock.vm->beginDisplayLease(lock.beginning)==lock.ending);
+            else lock.vm->endDisplayLease(lock.ending);
+        }
         lock.locks[which].lock();
     },[](void *cookie,NativeAdrenoSubmitLock which) {
         static_cast<IssueLock *>(cookie)->locks[which].unlock();
@@ -102,11 +106,7 @@ void displayLeaseBlocksIssue()
         CHECK(adrenodisplay::canAcquire(now(),target));
         const unsigned attempts=issue.attempts;
         writer=std::thread([&] {
-            blocked=submit.submit(&ib,1,0,&fence,&retry,0,NativeAdrenoRingSourceExternal,
-#ifdef ADRENO830_MACOS
-                                    nullptr,
-#endif
-                                    nullptr,{SubmitRig::Va,SubmitRig::Bytes+bytes});
+            blocked=submit.submit(&leased,1,0,&fence,&retry);
         });
         while(issue.attempts==attempts)std::this_thread::yield();
         CHECK(submit.lastSubmitted()==1);
@@ -117,30 +117,27 @@ void displayLeaseBlocksIssue()
     CHECK(blocked==NativeAdrenoSubmitRetry);
     CHECK(backing.makeWriteCombined()==kIOReturnBusy && backing.release()==kIOReturnBusy);
     CHECK(!fence && !retry && submit.lastSubmitted()==1 && !backing.displayLease().effective());
-    CHECK(p.vm.unmap(handle)==kIOReturnBusy && p.vm.holdJob(handle)==kIOReturnBusy);
+    CHECK(p.vm.unmap(handle)==kIOReturnBusy && backing.deviceReferences()==1);
     CHECK(p.vm.map(&alias,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnBusy && !aliasHandle);
-    CHECK(submit.submit(&ib,1,0,&fence,&retry,0,NativeAdrenoRingSourceExternal,
-#ifdef ADRENO830_MACOS
-                          nullptr,
-#endif
-                          nullptr,{SubmitRig::Va,SubmitRig::Bytes})==kIOReturnSuccess && fence==2);  // independent window
+    CHECK(submit.submit(&ib,1,0,&fence,&retry)==kIOReturnSuccess && fence==2);  // it does not name the surface
     p.vm.endDisplayLease(&backing);
     p.vm.endDisplayLease(&backing);
     CHECK(!backing.displayLease().held());
-    /* The display can end its lease after holdJob() refused the BO and before submit() is back under Ring. That is still a lease in
-     * the way: a retry, never the Busy that names a fence of the caller's own. */
-    CHECK(p.vm.beginDisplayLease(surface)==&backing);
-    issue.vm=&p.vm;issue.ending=&backing;issue.endAt=issue.attempts+2;
-    const NativeAdrenoSubmitBuffer leased{handle,iova,4096};
+    /* The display takes its lease after the job's holds and before submit() is back under Ring: the hold goes back and the job waits. */
+    issue.vm=&p.vm;issue.ending=&backing;issue.beginning=surface;issue.endAt=issue.attempts+2;
     const auto stats=submit.stats();
     CHECK(submit.submit(&leased,1,0,&fence,&retry)==NativeAdrenoSubmitRetry && !fence && !retry);
-    CHECK(!backing.displayLease().held() && submit.stats().retries==stats.retries+1 && submit.stats().busy==stats.busy);
+    CHECK(backing.displayLease().held() && submit.stats().retries==stats.retries+1 && submit.stats().busy==stats.busy);
     CHECK(onlyReason(retries(submit),NativeAdrenoRetryLease,2));   /* the writer's lease refusal above, then this one */
     CHECK(backing.deviceReferences()==1 && submit.stats().submissions==stats.submissions);
+    /* And one that ends in the same place is in nobody's way. */
+    issue.beginning=nullptr;issue.endAt=issue.attempts+2;
+    CHECK(submit.submit(&leased,1,0,&fence,&retry)==kIOReturnSuccess && fence==3 && !backing.displayLease().held());
+    CHECK(onlyReason(retries(submit),NativeAdrenoRetryLease,2));
     issue.endAt=0;
-    CHECK(submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==3);
+    CHECK(submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==4);
     p.cp.run();
-    CHECK(!submit.outstanding() && submit.wait(3,nullptr,0)==kIOReturnSuccess && submit.attachLocks(nullptr)==kIOReturnSuccess);
+    CHECK(!submit.outstanding() && submit.wait(4,nullptr,0)==kIOReturnSuccess && submit.attachLocks(nullptr)==kIOReturnSuccess);
     CHECK(p.vm.unmap(handle)==kIOReturnSuccess && backing.release()==kIOReturnSuccess && alias.release()==kIOReturnSuccess);
     CHECK(surface->complete()==kIOReturnSuccess);
     surface->release();
@@ -180,7 +177,7 @@ void transientOverlap()
 #ifdef ADRENO830_MACOS
             ,nullptr
 #endif
-            ,nullptr,{},nullptr,nullptr,bytes);
+            ,nullptr,nullptr,nullptr,bytes);
     };
     const auto info=[&](bool render_server=false) {
         NativeAdrenoAbiTransientInfo result{};
@@ -483,13 +480,13 @@ void history()
     CHECK(!p.cp.rings[A830Rings::Desktop].submit(&nop,1,&own) && in(A830Rings::Desktop,own-1,own)==kIOReturnUnsupported && !found);
     p.cp.run();
     /* The last place of the 48-bit address space, and the last range there is. */
-    p.job(26212,7,1);p.job(65535,0,2);
+    p.job(26207,7,1);p.job(65535,0,2);
     NativeAdrenoRanges both;
     for(unsigned ring=1;ring<A830Rings::Count;++ring)if(p.cp.onRing(ring)) {
         CHECK(in(ring,p.cp.rings[ring].lastSubmitted()-1,p.cp.rings[ring].lastSubmitted())==kIOReturnSuccess);
         (void)both.add(found.only());
     }
-    CHECK(both==rangeSet({26212,65535}));
+    CHECK(both==rangeSet({26207,65535}));
     p.cp.run();
     CHECK(p.settled());
 }
@@ -522,7 +519,7 @@ void locking()
 
 int main()
 {
-    displayLeaseBlocksIssue();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
+    displayLeaseBlocksWriters();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
     const unsigned cases=extInflight();
     std::printf("PASS: execbuf over four rings: display lease, transient memory, one submission's words, references and spans, refusals before "
         "any effect, job slots and the bounded retry, teardown waits, whose jobs a ring had, locks; %u in-flight limits\n",cases);
