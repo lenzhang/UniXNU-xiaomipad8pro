@@ -281,8 +281,8 @@ static void configureStorageStream (OSSharedPtr<IOMemoryMap> &keep, unsigned *ba
 // Root media: the live controller as a read-only block device.
 //
 // One shared host serves every block device: up to kSlots commands in flight, each in its own request slot
-// (RootTransportLayout.h), polled (interrupts stay masked) unless native-ufs-irq=1 (CompletionIrq.h). The DMA region is ordinary cached, physically contiguous kernel memory with
-// explicit cache maintenance around each command (the stream's bank maps every address to itself:
+// (RootTransportLayout.h), polled (interrupts stay masked) unless native-ufs-irq=1 (CompletionIrq.h). The DMA region is ordinary
+// cached, physically contiguous kernel memory, which the controller snoops (the stream's bank maps every address to itself, coherent:
 // configureStorageStream, so physical addresses are used as-is).
 // Nothing here writes to the storage: only INQUIRY-class and READ(10) commands are built, plus
 // the single START STOP UNIT that wakes the device from the power-down the firmware left.
@@ -333,27 +333,10 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
   return result;
 }
 
-static void cacheCivac (const void *start, size_t length)
-{
-  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~uintptr_t (63);
-  uintptr_t end = reinterpret_cast<uintptr_t> (start) + length;
-  for (; address < end; address += 64) {
-    __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
-
-// Device-owned cache lines must not be written back over DMA results. All
-// callers use complete 64-byte lines from the dedicated page-aligned buffer.
-static void cacheInvalidate (const void *start, size_t length)
-{
-  __asm__ volatile ("dsb sy" ::: "memory");
-  uintptr_t address = reinterpret_cast<uintptr_t> (start);
-  for (uintptr_t end = address + length; address < end; address += 64) {
-    __asm__ volatile ("dc ivac, %0" :: "r" (address) : "memory");
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-}
+// ufs_mem_hc is dma-coherent (sm8750.dtsi) and its stream's bank maps memory Normal write-back inner shareable, so hardware keeps the
+// caches coherent and only order is left to say, as Linux arm64 dma_wmb () and dma_rmb () (arch/arm64/include/asm/barrier.h) do.
+static inline void ufsDmaWmb (void) { __asm__ volatile ("dmb oshst" ::: "memory"); }
+static inline void ufsDmaRmb (void) { __asm__ volatile ("dmb oshld" ::: "memory"); }
 
 static void hostWrite (unsigned offset, uint32_t value)
 {
@@ -498,8 +481,7 @@ static bool hostIsReadWorker (void)
 
 // native-ufs-perf=1: sums of spans (count, time, bytes, longest) per kind, the request size histogram, and the time-weighted depth of
 // the requests in the windows and of the commands on the device (from which the busy share of each second).
-enum : unsigned { kUfsPerfRequest = kUfsPerfCommandKinds, kUfsPerfQueue, kUfsPerfCopy, kUfsPerfBounceWait, kUfsPerfDirect, kUfsPerfFlush,
-                  kUfsPerfKinds };
+enum : unsigned { kUfsPerfRequest = kUfsPerfCommandKinds, kUfsPerfQueue, kUfsPerfCopy, kUfsPerfBounceWait, kUfsPerfDirect, kUfsPerfKinds };
 struct UfsPerfSum { uint64_t count, ticks, bytes, maxTicks; };
 static UfsPerfSum gPerfSum[kUfsPerfKinds];
 static constexpr unsigned kPerfSizeBuckets = 10;   // <=4K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M, more
@@ -714,21 +696,6 @@ static uint64_t hostDmaAddress (const void *va)
 {
   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
   return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
-}
-// Direct window reads: clean and invalidate physical pages to the point of coherency (the kernel's own routine for incoherent I/O, by the
-// physical aperture or a CPU window per page). `remaining` 0 always: a larger one would let it flush the whole cache by set/way.
-extern "C" void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
-static void hostFlushPhys (const UfsPrd *prd, unsigned prds)
-{
-  const uint64_t start = hostPerfNow ();
-  uint64_t bytes = 0;
-  for (unsigned i = 0; i < prds; ++i) {
-    unsigned int result = 0;
-    dcache_incoherent_io_flush64 (prd[i].addr, prd[i].bytes, 0, &result);
-    bytes += prd[i].bytes;
-  }
-  __asm__ volatile ("dsb sy" ::: "memory");
-  hostPerfSpan (kUfsPerfFlush, start, bytes);
 }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
@@ -1347,12 +1314,11 @@ static void recoverSysctlsStop (void) {}
 // depth only then: with polled completion every waiting command keeps a core busy).
 extern "C" int native_ufs_irq_active (void) { return ufsIrqOn (gIrq) ? 1 : 0; }
 
-// The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
+// The request list on a page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
 // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
 // stream's address width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
-static OSSharedPtr<IOMemoryMap> gListMap;
 static IOBufferMemoryDescriptor *gListDma, *gRegionB;
-extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
+extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own page, 2 also region B
 static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 {
   if (!wide && phys + bytes > 0x100000000ULL) return false;
@@ -1364,11 +1330,11 @@ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
   }
   return true;
 }
-static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
+static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, bool wide, uint8_t **virt, uint64_t *phys)
 {
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
@@ -1378,26 +1344,21 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
     return nullptr;
   }
   bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  ufsDmaWmb ();
   return dma;
 }
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
-  uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  uint8_t *listVirt = nullptr; uint64_t listPhys = 0;
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, wide, &listVirt, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
-  if (!listVirt) { list->release (); return; }
-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  __asm__ volatile ("dsb sy" ::: "memory");
-  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
+  gListDma = list; gUtrlPhys = listPhys;
   hostSlotGeometryRegionA (regionSlots, listVirt);
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
-  if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, 0, wide, &b, &bPhys))) {
+  if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, wide, &b, &bPhys))) {
     hostSlotGeometryRegionB (listVirt, b, bPhys);
     total = kSlots;
     native_ufs_list_mode = 2;
@@ -1493,9 +1454,8 @@ static bool hostBringUp (const char **why)
   native_ufs_slots = gSlotCount;
   IOLog ("NativeUfs: slots initialised (%u)\n", gSlotCount);
   bzero (gHost.virt, gHost.dmaBytes);
+  ufsDmaWmb ();
   IOLog ("NativeUfs: DMA region cleared\n");
-  cacheCivac (gHost.virt, gHost.dmaBytes);
-  IOLog ("NativeUfs: DMA region cleaned to PoC\n");
   unsigned bank = 0;
   rootStage ("SMMU and request list");
   hostLogInheritedLists (false);   // combined13: where the firmware's UFS command lists live (every boot)
@@ -1852,7 +1812,6 @@ struct DescriptorSegments {
     return address;
   }
 };
-struct StoreFlush { void operator() (const UfsPrd *prd, unsigned prds) { hostFlushPhys (prd, prds); } };
 extern "C" int native_ufs_store_begin_pages (uint64_t rel, uint32_t blocks, IOMemoryDescriptor *md, uint64_t offset, unsigned flags,
                                              native_ufs_store_op *handle)
 {
@@ -1868,9 +1827,8 @@ extern "C" int native_ufs_store_begin_pages (uint64_t rel, uint32_t blocks, IOMe
   UfsStoreOp &op = *reinterpret_cast<UfsStoreOp *> (handle);
   op.started = mach_absolute_time ();
   DescriptorSegments segments = { md, offset };
-  StoreFlush flush;
   bool notLendable = false;
-  const IOReturn status = hostStoreBeginPages (op, window.first + rel, blocks, segments, flush, gDmaLimit, false, false, flags & 4,
+  const IOReturn status = hostStoreBeginPages (op, window.first + rel, blocks, segments, gDmaLimit, false, false, flags & 4,
                                                &notLendable);
   if (status != kIOReturnSuccess) {
     md->complete ();
@@ -1885,15 +1843,11 @@ extern "C" int native_ufs_store_end (native_ufs_store_op *handle, bool *live)
 {
   UfsStoreOp &op = *reinterpret_cast<UfsStoreOp *> (handle);
   bool held = false;
-  int ok;
+  const int ok = hostStoreEnd (op, &held) == kIOReturnSuccess;
   if (op.pages) {
     IOMemoryDescriptor *md = static_cast<IOMemoryDescriptor *> (op.source);
-    StoreFlush flush;
-    ok = hostStoreEndPages (op, flush, &held) == kIOReturnSuccess;
     if (!held) { md->complete (); md->release (); }   // held: the controller may still own the pages: wired and retained for good
     op.pages = false;
-  } else {
-    ok = hostStoreEnd (op, &held) == kIOReturnSuccess;
   }
   if (live) *live = held;
   storeAccount (op.write ? &native_ufs_store_wr_ops : &native_ufs_store_rd_ops,
@@ -2872,7 +2826,7 @@ void NativeUfsBlock::serveRead (IOMemoryDescriptor *buffer, UInt64 block, UInt64
   completion.action (completion.target, completion.parameter, result, done);
 }
 
-// The IOKit and cache operations for the shared direct-read loop.
+// The IOKit operations for the shared direct-read loop.
 bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, UfsWindowResult *outcome, bool *held)
 {
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
@@ -2883,7 +2837,6 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
     IOMemoryDescriptor *buffer;
     bool prepare () { return buffer->prepare (kIODirectionIn) == kIOReturnSuccess; }
     void complete () { buffer->complete (kIODirectionIn); }
-    void flush (const UfsPrd *prd, unsigned prds) { hostFlushPhys (prd, prds); }
     IOReturn read (uint64_t lba, uint32_t blocks, const UfsPrd *prd, unsigned prds, bool *live, bool *issued) {
       const uint64_t t0 = timerTicks ();
       const IOReturn status = hostReadPrd (0, lba, blocks, prd, prds, live, issued);
@@ -3209,10 +3162,10 @@ static void perfLines (unsigned second, uint64_t windowTicks, bool print)
   unsigned long cs[4];
   perfCsTake (cs);
   const UfsPerfSum req = perfTake (kUfsPerfRequest), queue = perfTake (kUfsPerfQueue), copy = perfTake (kUfsPerfCopy),
-                   bounce = perfTake (kUfsPerfBounceWait), take = perfTake (kUfsPerfTake), clean = perfTake (kUfsPerfClean),
-                   dev = perfTake (kUfsPerfDevice), inval = perfTake (kUfsPerfInval), slotCopy = perfTake (kUfsPerfSlotCopy),
+                   bounce = perfTake (kUfsPerfBounceWait), take = perfTake (kUfsPerfTake),
+                   dev = perfTake (kUfsPerfDevice), slotCopy = perfTake (kUfsPerfSlotCopy),
                    cmdSlot = perfTake (kUfsPerfCommand), cmdZc = perfTake (kUfsPerfCommandZc),
-                   cmdDirect = perfTake (kUfsPerfCommandDirect), direct = perfTake (kUfsPerfDirect), flush = perfTake (kUfsPerfFlush);
+                   cmdDirect = perfTake (kUfsPerfCommandDirect), direct = perfTake (kUfsPerfDirect);
   uint64_t size[kPerfSizeBuckets];
   for (unsigned i = 0; i < kPerfSizeBuckets; ++i) size[i] = __atomic_exchange_n (&gPerfSize[i], 0, __ATOMIC_RELAXED);
   const uint64_t unaligned = __atomic_exchange_n (&gPerfUnaligned, 0, __ATOMIC_RELAXED);
@@ -3228,10 +3181,10 @@ static void perfLines (unsigned second, uint64_t windowTicks, bool print)
          rqx10 / 10, rqx10 % 10, rq.max, rq.busy * 100 / windowTicks, size[0], size[1], size[2], size[3], size[4], size[5], size[6],
          size[7], size[8], size[9], unaligned, bounce.count, direct.count);
   IOLog ("NativeUfs: perf %u s: cmd %llu zc + %llu slot + %llu direct (%llu KiB) avg %llu us; dev avg %llu us max %llu us, %llu MB/s "
-         "busy; clean %llu inval %llu slotcopy %llu flush %llu us/MiB; take %llu us; qd %llu.%llu max %u busy %llu%%\n",
+         "busy; slotcopy %llu us/MiB; take %llu us; qd %llu.%llu max %u busy %llu%%\n",
          second, cmdZc.count, cmdSlot.count, cmdDirect.count, cmdBytes >> 10, cmdAvg, perfAvg (dev), perfMicros (dev.maxTicks),
-         busyUs ? dev.bytes / busyUs : 0, perfPerMiB (clean), perfPerMiB (inval), perfPerMiB (slotCopy), perfPerMiB (flush),
-         perfAvg (take), cqx10 / 10, cqx10 % 10, cq.max, cq.busy * 100 / windowTicks);
+         busyUs ? dev.bytes / busyUs : 0, perfPerMiB (slotCopy), perfAvg (take),
+         cqx10 / 10, cqx10 % 10, cq.max, cq.busy * 100 / windowTicks);
   IOLog ("NativeUfs: perf %u s: cs native4k: %lu 16K blocks (%lu MiB) pre-hashed, %lu signatures ready, %lu 4K page checks, %lu bad hashes\n",
          second, cs[0], cs[0] >> 6, cs[1], cs[2], cs[3]);
 }

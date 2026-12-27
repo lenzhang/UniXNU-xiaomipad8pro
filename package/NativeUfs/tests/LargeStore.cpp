@@ -44,6 +44,7 @@ void setupDma (unsigned runPages, unsigned unreachable = UINT32_MAX)
   dmaRunPages = runPages;
   unreachablePage = unreachable;
   gTestDmaMap = mapStage;
+  gTestStages = { { stage, kLargeBytes } };
   m.stageDevice.resize (kStageDmaBytes, 0xcc);
 }
 
@@ -363,8 +364,8 @@ void checkSerialBitmapFailure ()
         const unsigned dataCommands = runPages ? 1 : kDirectLargeStagePages / kDirectStagePages;
         const unsigned beforeFailure = m.doorbells + dataCommands + failedBlock;
         if (fault == Fault::Timeout) {
-          m.onCache = [&] (bool clean, uint64_t, uint64_t bytes) {
-            if (clean && bytes == kBlock && m.doorbells == beforeFailure) m.fault = fault;
+          m.onDoorbell = [&] (unsigned, const uint8_t *cmd) {
+            if (loadBe32 (cmd + 12) == kBlock && m.doorbells == beforeFailure) m.fault = fault;
           };
         } else {
           medium.failWrite = medium.writes + dataCommands + failedBlock + 1;
@@ -403,9 +404,8 @@ void checkFailures ()
       initialized.fill (0x67);
       assert (disk.io (true, 0, initialized) == initialized.data.size ());
       const unsigned doorbells = m.doorbells;
-      m.onCache = [&] (bool clean, uint64_t address, uint64_t bytes) {
-        if (clean && address == gHost.phys + kStageOffset && bytes == kLargeBytes && m.doorbells == doorbells + 1)
-          m.fault = fault;
+      m.onDoorbell = [&] (unsigned, const uint8_t *cmd) {
+        if (loadBe32 (cmd + 12) == kLargeBytes && m.doorbells == doorbells + 1) m.fault = fault;
       };
       Buffer io (initialized.data.size ());
       if (write) io.fill (0x98);
@@ -444,8 +444,8 @@ void checkSplitFailures ()
       gZeroCopy = mapped;
       const unsigned first = m.doorbells, present = static_cast<unsigned> (disk.overlay.present);
       const unsigned beforeFailure = first + (mapped ? 0 : 1);
-      m.onCache = [&] (bool clean, uint64_t, uint64_t bytes) {
-        if (clean && bytes == (mapped ? kLargeBytes : kDataMax) && m.doorbells == beforeFailure) m.fault = Fault::Timeout;
+      m.onDoorbell = [&] (unsigned, const uint8_t *cmd) {
+        if (loadBe32 (cmd + 12) == (mapped ? kLargeBytes : kDataMax) && m.doorbells == beforeFailure) m.fault = Fault::Timeout;
       };
       assert (!disk.io (write, 0, io) && disk.error && m.doorbells == beforeFailure + 1);
       assert (disk.store.live == mapped && disk.overlay.present == present);
@@ -541,10 +541,10 @@ void checkTwoPhase ()
   medium.checkGuards ();
 }
 
-// UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): hostStoreBeginPages / hostStoreEndPages: commands straight from and into a
-// client's pages (here the stage, through its physical pages), the flush before each command and after a read, nothing copied;
-// pages the stream cannot reach are not lendable (nothing rung), no slot is kIOReturnBusy, BUSY is retried with a new flush, and a
-// command that never completes leaves its pages unflushed (the caller keeps them wired).
+// UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): hostStoreBeginPages: commands straight from and into a
+// client's pages (here the stage, through its physical pages), one release before each doorbell, nothing copied; pages the
+// stream cannot reach are not lendable (nothing rung), no slot is kIOReturnBusy, BUSY is retried with a new release, and a command
+// that never completes leaves its pages the controller's (the caller keeps them wired).
 void checkPages ()
 {
   Medium medium;
@@ -553,73 +553,56 @@ void checkPages ()
   Buffer expected (lanes * pages * kBlock);
   expected.fill (0x63);
   medium.connect ();
-  std::vector<bool> dirty (kLargeBytes / kBlock, false);
-  unsigned flushes = 0;
   struct Seg {
     uint64_t base;
     uint64_t operator() (uint64_t at, uint64_t *length) { const uint64_t a = mapStage (stage + base + at); *length = a ? kBlock : 0; return a; }
   };
-  // Clean and invalidate by physical address: a dirty CPU page goes to the device first, then the CPU view is the device's.
-  auto flush = [&] (const UfsPrd *prd, unsigned prds) {
-    ++flushes;
-    for (unsigned i = 0; i < prds; ++i)
-      for (uint64_t off = 0; off < prd[i].bytes; off += kBlock)
-        for (unsigned p = 0; p < kLargeBytes / kBlock; ++p)
-          if (mapStage (stage + uint64_t (p) * kBlock) == prd[i].addr + off) {
-            if (dirty[p]) { cacheCivac (stage + uint64_t (p) * kBlock, kBlock); dirty[p] = false; }
-            cacheInvalidate (stage + uint64_t (p) * kBlock, kBlock);
-          }
-  };
   memcpy (stage, expected.data.data (), expected.data.size ());
-  std::fill (dirty.begin (), dirty.end (), true);
   UfsStoreOp ops[lanes];
   bool notLendable = true, live = true;
   for (unsigned k = 0; k < lanes; ++k) {
     Seg seg { uint64_t (k) * pages * kBlock };
-    assert (hostStoreBeginPages (ops[k], lba + k * pages, pages, seg, flush, UINT64_MAX, true, false, false, &notLendable) ==
+    assert (hostStoreBeginPages (ops[k], lba + k * pages, pages, seg, UINT64_MAX, true, false, false, &notLendable) ==
             kIOReturnSuccess && !notLendable && ops[k].pages);
   }
-  assert (flushes == lanes && medium.writes == lanes && gSlotsBusy == lanes);
-  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEndPages (ops[k], flush, &live) == kIOReturnSuccess && !live);
-  assert (flushes == lanes && !gSlotsBusy);                                       // a write needs no flush after
-  // Read them back into zeroed (dirty) pages: a flush before and one after each, the data the device wrote.
+  assert (m.releases == lanes && medium.writes == lanes && gSlotsBusy == lanes);
+  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEnd (ops[k], &live) == kIOReturnSuccess && !live);
+  assert (m.releases == lanes && !gSlotsBusy);
+  // Read them back into zeroed pages: the data the device wrote.
   memset (stage, 0, expected.data.size ());
-  std::fill (dirty.begin (), dirty.end (), true);
   for (unsigned k = 0; k < lanes; ++k) {
     Seg seg { uint64_t (k) * pages * kBlock };
-    assert (hostStoreBeginPages (ops[k], lba + k * pages, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) ==
+    assert (hostStoreBeginPages (ops[k], lba + k * pages, pages, seg, UINT64_MAX, false, false, false, &notLendable) ==
             kIOReturnSuccess);
   }
-  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEndPages (ops[k], flush, &live) == kIOReturnSuccess && !live);
-  assert (flushes == 3 * lanes && medium.reads == lanes && std::equal (expected.data.begin (), expected.data.end (), stage));
+  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEnd (ops[k], &live) == kIOReturnSuccess && !live);
+  assert (m.releases == 2 * lanes && medium.reads == lanes && std::equal (expected.data.begin (), expected.data.end (), stage));
   // A page the stream cannot reach: not lendable, nothing rung, no slot taken.
   setupDma (4, 3);
   const unsigned doorbells = m.doorbells;
-  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnBusy && notLendable); }
+  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, UINT64_MAX, false, false, false, &notLendable) == kIOReturnBusy && notLendable); }
   assert (m.doorbells == doorbells && !gSlotsBusy);
   setupDma (4);
   // No free slot (one pooled slot, taken): busy, not "not lendable".
   ufs_test_slots (2);
-  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess); }
-  { Seg seg { pages * kBlock }; assert (hostStoreBeginPages (ops[1], lba + pages, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnBusy && !notLendable); }
-  assert (hostStoreEndPages (ops[0], flush, &live) == kIOReturnSuccess);
+  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess); }
+  { Seg seg { pages * kBlock }; assert (hostStoreBeginPages (ops[1], lba + pages, pages, seg, UINT64_MAX, false, false, false, &notLendable) == kIOReturnBusy && !notLendable); }
+  assert (hostStoreEnd (ops[0], &live) == kIOReturnSuccess);
   ufs_test_slots (kRegionSlots);
-  // BUSY: sent again on the same slot after a new flush.
+  // BUSY: sent again on the same slot after a new release.
   medium.connect ();
   m.fault = Fault::Busy;
   m.busyLeft = 2;
-  flushes = 0;
-  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
-    assert (hostStoreEndPages (ops[0], flush, &live) == kIOReturnSuccess && !live && flushes == 4 && !gSlotsBusy); }
-  // A command that never completes: live, no flush after it (the controller may still write the pages), the transport quarantined.
+  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
+    assert (hostStoreEnd (ops[0], &live) == kIOReturnSuccess && !live && m.releases == 3 && !gSlotsBusy); }
+  // A command that never completes: live (the controller may still write the pages), the transport quarantined.
   medium.connect ();
   m.fault = Fault::Timeout;
-  flushes = 0;
-  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
-    assert (hostStoreEndPages (ops[0], flush, &live) != kIOReturnSuccess && live && flushes == 1 && !gSlotsBusy); }
+  { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
+    assert (hostStoreEnd (ops[0], &live) != kIOReturnSuccess && live && m.releases == 1 && !gSlotsBusy); }
   assertQuarantined ();
   medium.checkGuards ();
-  printf ("  PASS zero-copy store commands: client pages written and read back with a flush before each and after each read, not "
+  printf ("  PASS zero-copy store commands: client pages written and read back with one release per doorbell, not "
           "lendable / no slot / BUSY retry / never-completing command\n");
 }
 
@@ -629,7 +612,10 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
 {
   Medium medium;
   medium.connect ();
-  if (large) m.stageDevice.resize (kStageDmaBytes + sizeof (largeSplit) * 2, 0xcc);
+  if (large) {
+    m.stageDevice.resize (kStageDmaBytes + sizeof (largeSplit) * 2, 0xcc);
+    gTestStages.push_back ({ largeSplit[0], sizeof (largeSplit) });
+  }
   struct SplitStore : Store {
     UfsStoreOp ops[DirectSplit::kMaxLanes];
     unsigned started = 0;

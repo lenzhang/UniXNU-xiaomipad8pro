@@ -3,10 +3,9 @@
 // data area (RootCommands.h keeps the geometry of each slot in a table).
 // Region A (one contiguous, cached allocation) holds slots 0..kRegionSlots-1.
 // Slot 0's descriptor starts at kUcdOffset and its data starts at kDataOffset. Offset 0 of region A holds the request list (UTRLBA) unless the list has a page
-// of its own. The stream is not cache coherent and request list entries are 32 bytes, so two entries share a 64-byte line: with the
-// list in region A, slot s uses entry 2s (the CPU's clean of one entry must not write a stale copy over the controller's completion of
-// another). A list page mapped write-combined (not cached, as Linux's coherent DMA memory on this stream) lets slot s use entry s, so
-// all 32 entries serve; region B then holds slots kRegionSlots..kSlots-1 with descriptors first and data after.
+// of its own. Both are ordinary cached memory: the controller snoops it (SmmuTakeover.h). With the list in region A slot s uses entry
+// 2s; on its own page slot s uses entry s, so all 32 entries serve, and region B then holds slots kRegionSlots..kSlots-1 with
+// descriptors first and data after.
 enum : uint32_t {
   kUcdOffset = 4096,
   kRspOffset = 512,

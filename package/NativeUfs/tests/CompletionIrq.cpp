@@ -327,7 +327,7 @@ static void ordering ()
   uint32_t scsi[4];
   for (unsigned s = 0; s < 4; ++s) assert (hostScsiIssue (ufsSlot (s), 0, tur, 6, 0, 0, 200000, &deadline[s], &scsi[s]) == 0);
   assert (gOutstanding == 0x55 && reg (0x58) == 0x55);
-  for (unsigned s = 0; s < 4; ++s) assert (hostScsiAwait (ufsSlot (s), 0, 0, 0, deadline[s], &scsi[s]) == 0 && scsi[s] == 0);
+  for (unsigned s = 0; s < 4; ++s) assert (hostScsiAwait (ufsSlot (s), 0, 0, deadline[s], &scsi[s]) == 0 && scsi[s] == 0);
   // First announces in the order of completion; an entry not collected yet is woken again by the next entry of the handler
   // (nobody waits for it), and counted once.
   std::vector<unsigned> first;
@@ -340,17 +340,17 @@ static void ordering ()
   start (true);
   sim.latency = [&] (unsigned entry) { return latency[entry / 2]; };
   for (unsigned k = 0; k < 4; ++k) assert (hostScsiIssue (ufsSlot (k), 0, tur, 6, 0, 0, 200000, &deadline[k], &scsi[k]) == 0);
-  assert (hostScsiAwait (ufsSlot (3), 0, 0, 0, deadline[3], &scsi[3]) == 0 && m.now < 250 && gSlotGen[0] == 0);
-  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline[1], &scsi[1]) == 0 && gSlotGen[2] == 0);
-  assert (hostScsiAwait (ufsSlot (2), 0, 0, 0, deadline[2], &scsi[2]) == 0 && gSlotGen[0] == 0);
-  assert (hostScsiAwait (ufsSlot (0), 0, 0, 0, deadline[0], &scsi[0]) == 0);
+  assert (hostScsiAwait (ufsSlot (3), 0, 0, deadline[3], &scsi[3]) == 0 && m.now < 250 && gSlotGen[0] == 0);
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, deadline[1], &scsi[1]) == 0 && gSlotGen[2] == 0);
+  assert (hostScsiAwait (ufsSlot (2), 0, 0, deadline[2], &scsi[2]) == 0 && gSlotGen[0] == 0);
+  assert (hostScsiAwait (ufsSlot (0), 0, 0, deadline[0], &scsi[0]) == 0);
   assert (gIrq.stats.sleeps == 4 && gIrq.stats.wokeIrq == 4 && gIrq.stats.wokeTimeout == 0 && gIrq.stats.misses == 0);
   // Three finish together: one entry of the handler announces all three.
   start (true);
   const uint64_t base = m.now;
   sim.latency = [&] (unsigned entry) { return base + (entry == 6 ? 900 : 400) - m.now; };   // three at the same instant
   for (unsigned k = 0; k < 4; ++k) assert (hostScsiIssue (ufsSlot (k), 0, tur, 6, 0, 0, 200000, &deadline[k], &scsi[k]) == 0);
-  for (unsigned k = 0; k < 4; ++k) assert (hostScsiAwait (ufsSlot (k), 0, 0, 0, deadline[k], &scsi[k]) == 0);
+  for (unsigned k = 0; k < 4; ++k) assert (hostScsiAwait (ufsSlot (k), 0, 0, deadline[k], &scsi[k]) == 0);
   assert (gIrq.stats.entries == 2 && gIrq.stats.completions == 4 && gIrq.stats.perEntry[3] == 1 && gIrq.stats.perEntry[1] == 1);
   // A slot used again: its entry's announce is forgotten before the next doorbell and it is announced again.
   const uint32_t gen = gSlotGen[0];
@@ -447,7 +447,7 @@ static void lostInterrupts ()
   assert (hostScsiIssue (ufsSlot (0), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0);
   gIrq.wanted = false;
   assert (!ufsIrqApply (port, gIrq) && reg (0x24) == 0 && ufsIrqState (gIrq) == kUfsIrqSwitchedOff);
-  assert (hostScsiAwait (ufsSlot (0), 0, 0, 0, deadline, &scsi) == 0 && sim.blocks == 0 && gIrq.stats.misses == 0);
+  assert (hostScsiAwait (ufsSlot (0), 0, 0, deadline, &scsi) == 0 && sim.blocks == 0 && gIrq.stats.misses == 0);
   assert (reg (0x20) & 1);                                        // nobody acknowledged: the next issue does, as without the switch
   assert (hostNop () == 0 && sim.services == 0);
   gIrq.wanted = true;
@@ -621,7 +621,7 @@ static void aggregatedCommands ()
   sim.latency = [] (unsigned) { return 300; };
   assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0);
   assert (iBit (1));
-  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0);
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, deadline, &scsi) == 0);
   // Active: the SCSI entry has no I bit, its batch's UTRCS announces it still (woken, not timed out), and a slot used
   // again (the announce forgotten) gets no I bit either.
   start (true);
@@ -629,10 +629,10 @@ static void aggregatedCommands ()
   sim.latency = [] (unsigned) { return 300; };
   const unsigned before = unsigned (gIrq.stats.wokeIrq);
   assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && !iBit (1));
-  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0 && !gHost.poisoned);
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, deadline, &scsi) == 0 && !gHost.poisoned);
   assert (gIrq.stats.wokeIrq == before + 1 && gIrq.stats.wokeTimeout == 0 && gIrq.stats.misses == 0);
   assert (hostScsiIssue (ufsSlot (1), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && !iBit (1));
-  assert (hostScsiAwait (ufsSlot (1), 0, 0, 0, deadline, &scsi) == 0 && gIrq.stats.misses == 0);
+  assert (hostScsiAwait (ufsSlot (1), 0, 0, deadline, &scsi) == 0 && gIrq.stats.misses == 0);
   // The admin commands keep the I bit: NOP OUT, then a query (both on slot 0).
   assert (hostNop () == 0 && iBit (0));
   uint32_t value = 0;
@@ -640,7 +640,7 @@ static void aggregatedCommands ()
   // Fallen back: the SCSI entries carry the I bit again (immediate UTRCS per completion, as qualified).
   gUfsIacrActive = false;
   assert (hostScsiIssue (ufsSlot (2), 0, tur, 6, 0, 0, 200000, &deadline, &scsi) == 0 && iBit (2));
-  assert (hostScsiAwait (ufsSlot (2), 0, 0, 0, deadline, &scsi) == 0);
+  assert (hostScsiAwait (ufsSlot (2), 0, 0, deadline, &scsi) == 0);
   assert (!gHost.poisoned);
   gUfsIacr = gUfsIacrActive = false;
   puts ("PASS: ufs-iacr UTRD.I: an active aggregation clears the SCSI entries' I bit (their batch still announces them, "
@@ -795,13 +795,13 @@ static void autoSpin ()
     uint32_t scsi[2];
     for (unsigned k = 0; k < 2; ++k) assert (hostScsiIssue (ufsSlot (10 + k), 0, tur, 6, 0, 0, 200000, &deadline[k], &scsi[k]) == 0);
     assert (hostRead4k (0, 202, 32, buffer.data ()) == 0 && sim.blocks == 1 && sim.spins == 0);   // three waited for: sleeps
-    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, 0, deadline[k], &scsi[k]) == 0);
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, deadline[k], &scsi[k]) == 0);
     alone (120);
     assert (hostScsiIssue (ufsSlot (10), 0, tur, 6, 0, 0, 200000, &deadline[0], &scsi[0]) == 0);
     gDetached |= ufsSlot (10).bit;                                                           // a pipelined write's command
     assert (hostCommandsWaited () == 0 && hostRead4k (0, 203, 32, buffer.data ()) == 0 && sim.blocks == 0 && sim.spins > 0);
     gDetached = 0;
-    assert (hostScsiAwait (ufsSlot (10), 0, 0, 0, deadline[0], &scsi[0]) == 0);
+    assert (hostScsiAwait (ufsSlot (10), 0, 0, deadline[0], &scsi[0]) == 0);
   }
   // Three commands in flight (two TEST UNIT READYs pending on other slots): the small read sleeps (auto_deep), nothing spins.
   arm (40, 40);
@@ -817,7 +817,7 @@ static void autoSpin ()
     assert (hostScsiDir (slot, 0, cdb, 10, 2, 4096, 200000, &status) == 0 && sim.spins == 0 && sim.blocks == 1);
     hostSlotGive (slot, pooled);
     assert (gIrq.stats.autoDeep >= 1);
-    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, 0, deadline[k], &scsi[k]) == 0);
+    for (unsigned k = 0; k < 2; ++k) assert (hostScsiAwait (ufsSlot (10 + k), 0, 0, deadline[k], &scsi[k]) == 0);
   }
   // Two waits already spinning: a third sleeps instead (counted), and the spinner count is back where it was.
   arm (40, 40);

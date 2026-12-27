@@ -64,7 +64,7 @@ SM8750 fork used on OnePlus 13T/Ace 6/Odin 3 (`NATIVE_UFS_SM8750` ifdefs; Pagani
 submodule `IssacL04/UniXNU-Pagani-Drivers`).
 
 `NativeUfs : IOService` starts hardware work with `native-ufs-root`. `hostBringUp` maps the HC,
-puts stream 0x60 in SMMU pass-through, takes over the request list, sends
+routes stream 0x60 through its own coherent SMMU bank (§4 item 4), takes over the request list, sends
 START STOP UNIT (active) to well-known LU 0xD0 (:1370); reads the link with DME_GET and leaves it (HS-G5 A x2 FAST);
 GCC is read only (`GccUfs.h`). Legacy single doorbell (UTRLDBR 0x58), 32 slots (`RootTransportLayout.h:16`, last slot
 kept for the panic path; falls back to 1 slot without contiguous memory), max 1 MiB/command, 64-entry PRDT, 128 KiB
@@ -86,8 +86,12 @@ Changes for piano:
    `first_lba/last_lba/lba_bytes` model and its verified-root guard) unless the APFS images need separate GPT entries.
    Partitioning procedure: ours (RAM maintenance image, `resize2fs` + `sgdisk`), not UniXNU's
    `scripts/dual_sys/partition.py` (F2FS userdata, TWRP).
-4. **Coherency:** DT says `dma-coherent`; ShengUfs assumes non-coherent (write-combined list page, cache maintenance).
-   Keep the maintenance (harmless) and note it.
+4. **Coherency:** DT says `dma-coherent`; ShengUfs assumed non-coherent (stream in bypass, write-combined list page, cache maintenance).
+   Since 2026-12-27 the stream has a stage-1 bank of its own that says so (identity, Normal write-back inner shareable, CBAR
+   `0x1f300`, the bank's number as ASID: `SmmuTakeover.h`), and a command is ordered by `ufsDmaWmb` (`dmb oshst`) before its doorbell
+   and `ufsDmaRmb` (`dmb oshld`) before its status and its response; no cache maintenance is left. From onepluspad-2pro-macos
+   (`package/NativeUfs/UPSTREAM.n37-coherent-dma`). Boot line: `NativeUfs: SMMU stream 0x60: coherent stage 1, slot N, bank A -> B,
+   ASID B (cbar 1f300 sctlr 67 …)`.
 5. Only the storage stream (SID 0x60) is routed here. ShengUfs's display and Wi-Fi windows are gone (2026-12-27): `PianoDpu` and
    `PianoWifi` own those streams, each in a bank with its own ASID.
 
@@ -464,7 +468,7 @@ exec (iolog second 1) and `dyld cache mapped system-wide` (between seconds 39 an
 pieces of up to 128 KiB a second: about 1.6 ms per 128 KiB, the 40 s stretch I/O-bound. From the code (as of 4b468d6), each window
 read runs in the caller's thread (`doAsyncReadWrite` completes before it returns, so read-ahead issued "async" blocks its issuer),
 through one of four 128 KiB bounces (`ufsReadWindow` reads at most one bounce per command), one UFS command at a time per caller,
-its completion a 2 us `IODelay` spin (section 15: `native-ufs-irq=1` replaces it by a sleep). Per 128 KiB the CPU cleans and invalidates the bounce (2 x 2048 cache
+its completion a 2 us `IODelay` spin (section 15: `native-ufs-irq=1` replaces it by a sleep). Per 128 KiB the CPU cleaned and invalidated the bounce (until 2026-12-27; 2 x 2048 cache
 lines by VA), copies it into the client with `IOMemoryDescriptor::writeBytes`, whose `copypv` (flags 0x75, `cppvFsnk`) cleans and
 invalidates the sink again (this kernel is not built with coherent I/O). No upper-layer limit is published (`IOMaximum*` absent), so
 the layers above may send any size. Which of device time, link gear, cache maintenance or the serial issue dominates is not
@@ -474,17 +478,17 @@ readable from the code: `native-ufs-perf=1` measures it.
 
 | Argument | Effect |
 |---|---|
-| `native-ufs-perf=1` | Two lines per iolog second (starts the iolog for 120 s when absent): `perf N s: req …` (window reads: count, KiB, average/max time to completion, read-worker queue wait, copy us/MiB, time-weighted depth and busy share, size histogram <=4K/8K/16K/32K/64K/128K/256K/512K/1M/more, reads not on whole 4 KiB blocks, bounce waits, direct reads) and `perf N s: cmd …` (READ(10)s: zero-copy/slot/direct, average time, device time avg/max, MB/s while the device is busy, clean/invalidate/slot-copy/flush us/MiB, slot wait, depth and busy share). Once after the bring-up: `perf link:` the PA gears, lanes, power mode, HS series and terminations (DME_GET), AHIT, slots, list mode, zero copy, DMA limit. Observation only. |
+| `native-ufs-perf=1` | Two lines per iolog second (starts the iolog for 120 s when absent): `perf N s: req …` (window reads: count, KiB, average/max time to completion, read-worker queue wait, copy us/MiB, time-weighted depth and busy share, size histogram <=4K/8K/16K/32K/64K/128K/256K/512K/1M/more, reads not on whole 4 KiB blocks, bounce waits, direct reads) and `perf N s: cmd …` (READ(10)s: zero-copy/slot/direct, average time, device time avg/max, MB/s while the device is busy, slot-copy us/MiB, slot wait, depth and busy share). Once after the bring-up: `perf link:` the PA gears, lanes, power mode, HS series and terminations (DME_GET), AHIT, slots, list mode, zero copy, DMA limit. Observation only. |
 | `native-ufs-async=N` | N (1-16) read worker threads: a window read is queued (pool of 256; full: served by the caller as before) and served by a worker with the unchanged read code, its completion called from the worker. Each window gets N bounces. |
 | `native-ufs-bounce=KiB` | 128-1024: the windows' bounces that big, physically contiguous and DMA-reachable (else 128 KiB from `IOMalloc` as before), so one zero-copy command fills one: up to 1 MiB per READ(10) instead of 128 KiB. |
 | `native-ufs-maxio=KiB` | 64-16384: `IOMaximumByteCountRead` and `IOMaximumBlockCountRead` on each window (what IOBlockStorageDriver and the BSD client's `DKIOCGETMAXBYTECOUNTREAD` give the file systems). The write keys stay absent. |
 | `native-ufs-nap=US` | 1-1000, with async: a read worker whose command has run longer than `native-ufs-nap-spin=US` (default 30) sleeps US microseconds between doorbell polls (a timed wait without leeway) instead of spinning. Every other caller spins as before. |
-| `native-ufs-direct-read=1` | Enabled by default in development (unverified) builds. Maps the prepared client descriptor once per command and synchronizes the pages by physical address. Mapping or pre-doorbell refusals send the unread suffix through the bounce. A failed issued command reports the completed prefix and its error. If DMA may still be live, the request stays held and its pages stay wired. Set to 0 to stage the whole read. |
+| `native-ufs-direct-read=1` | Enabled by default in development (unverified) builds. Maps the prepared client descriptor once per command. Mapping or pre-doorbell refusals send the unread suffix through the bounce. A failed issued command reports the completed prefix and its error. If DMA may still be live, the request stays held and its pages stay wired. Set to 0 to stage the whole read. |
 | `native-ufs-fast=1` | async 8, bounce 1024, maxio 1024, nap 25 (explicit arguments win; not direct). |
 
 Host tests: `tests/RootWindowRead.cpp` (bounces of 4 KiB to 1 MiB hand up the same bytes and verified blocks as 128 KiB, one device
-read per bounce, partial progress on a failed read), `tests/RootDirect.cpp` (the direct PRDT's rules; the command's descriptor, no
-data maintenance in the command path, refusals before the controller, busy retries, quarantine), and `tests/RootDirectRead.cpp`
+read per bounce, partial progress on a failed read), `tests/RootDirect.cpp` (the direct PRDT's rules; the command's descriptor, one
+barrier before the doorbell, refusals before the controller, busy retries, quarantine), and `tests/RootDirectRead.cpp`
 (one-pass mapping, suffix fallback and DMA ownership). Run `UFS_READ_COPY_BENCH=1 package/NativeUfs/tests/run-tests.sh` for the
 modeled 1 GiB client-copy cost. The benchmark times the extra host memcpy and excludes device time and cache maintenance.
 
@@ -508,7 +512,7 @@ under the DMA; the bounce path never had this (its targets are the driver's). N3
 request's bounds as `ufsReadWindow` does before anything else (a refusal goes to the bounce path, which answers
 `kIOReturnBadArgument`). Informational, unchanged: N4 with `native-ufs-async` the completion runs on a `NativeUfs.read` worker thread,
 not the caller's (as a controller's interrupt path would; a client that touched its work-loop state unlocked in the completion
-would race). N5 `hostFlushPhys` relies on `dcache_incoherent_io_flush64` cleaning and invalidating by physical address (read from
+would race). N5 (gone with the coherent stream, 2026-12-27) `hostFlushPhys` relied on `dcache_incoherent_io_flush64` cleaning and invalidating by physical address (read from
 its disassembly: physical aperture or a CPU window per page, `FlushPoC_DcacheRegion`; `remaining` 0 never takes the set/way path).
 N6 perf accounting: a second's `max` depth starts from the depth in flight at the drain; direct reads count one iolog "read" per
 1 MiB piece, the bounce path one per copy.
@@ -624,7 +628,7 @@ QD1 reads from 7765 to 11644 IOPS.
 |---|---|---|
 | `native-ufs-cpu-qos=US`, live `machdep.native_ufs_cpu_qos` | 44 | from the first wait until `native-ufs-cpu-qos-linger=MS` (10, live `_linger`) after the last, no CPU idle state slower than US to leave (`piano_cpuidle_latency_hold`, k27 0061; any value below 129 leaves WFI only). Only while the completion waits can sleep (the interrupt on); released at a system sleep and by 0. Compiled in when the kernel the KC links exports the hold (`tooling/k27/build-native-ufs.sh`) |
 | `native-ufs-irq-spin=auto` | the default with `native-ufs-irq=1` (ufs-defaults) | now: a command of at most `native-ufs-irq-auto-bytes` (16384) spins up to 3/2 of its measured service time plus 16 us (5/4 + 8 before ufs-defaults); one of at most `native-ufs-irq-auto-alone` (131072, live `machdep.native_ufs_irq_auto_alone`, 0 off) that is the only command waited for (a page-in) spins to 3/2 of its own service time + 16 us, cap 300 us; pipelined commands are not counted as waited for (cap 150 us, 80 before the first sample), only while at most `native-ufs-irq-auto-inflight` (2) commands are in flight and fewer than 2 waits spin; everything else sleeps. `native-ufs-irq-auto-lead=US` (0): nap on a precise timer until US before the expected completion, then spin. Live: `machdep.native_ufs_irq_auto_bytes`, `_auto_inflight`, `_auto_lead` |
-| `native_ufs_store_begin_pages` | - | a store command straight in or out of a client's pages (NativeRamBlock's `data-store-zero-copy`): PRDT from the descriptor's physical segments, cleaned and invalidated by physical address before (and after a read), the descriptor prepared and retained until the end, and for good when the command may still own the pages |
+| `native_ufs_store_begin_pages` | - | a store command straight in or out of a client's pages (NativeRamBlock's `data-store-zero-copy`): PRDT from the descriptor's physical segments, the descriptor prepared and retained until the end, and for good when the command may still own the pages |
 
 Counters: `machdep.native_ufs_slots_stats` adds `qos qos_us qos_linger_ms qos_held qos_holds qos_releases qos_held_ms`;
 `machdep.native_ufs_irq_stats` adds `auto_bytes auto_inflight auto_lead_us auto_naps auto_deep`. Host tests: `CompletionIrq.cpp`

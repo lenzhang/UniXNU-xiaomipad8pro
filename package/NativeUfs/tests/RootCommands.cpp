@@ -5,71 +5,58 @@
 // RootQueue.h's hostLinkCommand taking DME_HIBERNATE_ENTER too, which must change nothing here (native-ufs-suspend=0 is today's).
 #include "UfsModel.h"
 
-static void checkWriteCacheMaintenance (bool direct, bool fua, Fault fault)
+// One release before every doorbell, a retry's too, and nothing of the payload written by the CPU after it; the response is read behind
+// an acquire, and a command that did not complete hands nothing back.
+static bool outstanding (Fault f) { return f == Fault::Timeout || f == Fault::Fatal || f == Fault::StuckWithReply; }
+static bool retried (Fault f) { return f == Fault::Busy || f == Fault::TaskSetFull; }
+static void watchBarriers ()
+{
+  m.onBarrier = [] (bool) { assert (m.doorbells == m.releases); };
+}
+// The OCS and then the response, once per completion; an outstanding command's response is not looked at.
+static void responsesAcquired (Fault fault)
+{
+  if (!outstanding (fault)) assert (m.acquires == 2 * m.doorbells);
+  else assert (std::all_of (memory + ufsSlotUcdOffset (0) + kRspOffset, memory + ufsSlotUcdOffset (0) + kPrdtOffset, [] (uint8_t x) { return !x; }));
+}
+
+static void checkWriteBarriers (bool direct, bool fua, Fault fault)
 {
   reset (fault);
   uint8_t *stage = memory + ufsSlotDataOffset (2);
   if (direct) gTestDmaStage = stage;
   const uint32_t bytes = direct ? 4096 : kDataMax;
-  const uint64_t payload = gHost.phys + ufsSlotDataOffset (direct ? 2 : 0);
-  unsigned cleans = 0, invalidates = 0, responses = 0;
-  m.onCache = [&] (bool clean, uint64_t address, uint64_t length) {
-    if (address == payload) {
-      assert (length == bytes);
-      if (clean) {
-        assert (m.doorbells == cleans);
-        ++cleans;
-      } else {
-        ++invalidates;
-      }
-    }
-    if (!clean && address == gHost.phys + ufsSlotUcdOffset (0)) {
-      assert (length == kPrdtOffset && m.doorbells > responses);
-      ++responses;
-    }
-  };
-  const bool retry = fault == Fault::Busy || fault == Fault::TaskSetFull;
-  if (retry) m.busyLeft = 1;
+  watchBarriers ();
+  if (retried (fault)) m.busyLeft = 1;
   assert (hostStoreOpen (100, 64));
   for (uint32_t i = 0; i < bytes; ++i) stage[i] = uint8_t (i / 64 + i);
   const std::vector<uint8_t> expected (stage, stage + bytes);
   bool live = true;
   const IOReturn status = hostWrite4k (0, 100, bytes / 4096, stage, fua, &live);
-  const bool outstanding = fault == Fault::Timeout || fault == Fault::Fatal || fault == Fault::StuckWithReply;
-  assert ((status == kIOReturnSuccess) == (fault == Fault::None || retry));
-  assert (live == (direct && outstanding));
-  assert (cleans == (retry ? 2U : 1U) && m.doorbells == cleans);
-  assert (invalidates == 0 && responses == (outstanding ? 0 : cleans));
+  assert ((status == kIOReturnSuccess) == (fault == Fault::None || retried (fault)));
+  assert (live == (direct && outstanding (fault)));
+  assert (m.doorbells == (retried (fault) ? 2U : 1U) && m.releases == m.doorbells);
+  responsesAcquired (fault);
   assert (m.device[ufsSlotUcdOffset (0) + 17] == (fua ? 8 : 0));
   assert (std::equal (expected.begin (), expected.end (), stage));
-  if (!outstanding) assert (m.written == expected);
+  if (!outstanding (fault)) assert (m.written == expected);
 }
 
-static void checkReadCacheMaintenance (bool direct, Fault fault)
+static void checkReadBarriers (bool direct, Fault fault)
 {
   reset (fault);
   auto *stage = memory + ufsSlotDataOffset (2);
   if (direct) gTestDmaStage = stage;
   memset (stage, 0xa5, 4096);
-  const uint64_t payload = gHost.phys + ufsSlotDataOffset (direct ? 2 : 0);
-  unsigned cleans = 0, invalidates = 0, responses = 0;
-  m.onCache = [&] (bool clean, uint64_t address, uint64_t length) {
-    if (!clean && address == gHost.phys + ufsSlotUcdOffset (0)) ++responses;
-    if (address != payload) return;
-    assert (length == 4096);
-    if (clean) assert (m.doorbells == cleans++);
-    else assert (m.doorbells == ++invalidates && responses == invalidates);
-  };
-  const bool retry = fault == Fault::Busy || fault == Fault::TaskSetFull;
-  if (retry) m.busyLeft = 1;
+  watchBarriers ();
+  if (retried (fault)) m.busyLeft = 1;
   bool live = true;
   const auto status = hostRead4k (0, 1, 1, stage, &live);
-  const bool complete = fault != Fault::Timeout && fault != Fault::Fatal && fault != Fault::StuckWithReply;
-  const bool success = fault == Fault::None || retry;
+  const bool complete = !outstanding (fault), success = fault == Fault::None || retried (fault);
   assert ((status == kIOReturnSuccess) == success);
   assert (live == (direct && !complete));
-  assert (cleans == (retry ? 2U : 1U) && m.doorbells == cleans);
-  assert (invalidates == (complete ? cleans : 0) && responses == invalidates);
+  assert (m.doorbells == (retried (fault) ? 2U : 1U) && m.releases == m.doorbells);
+  responsesAcquired (fault);
   const uint8_t byte = success || (direct && complete) ? 0x7b : 0xa5;
   assert (std::all_of (stage, stage + 4096, [byte] (uint8_t x) { return x == byte; }));
 }
@@ -316,12 +303,12 @@ int main ()
     for (bool fua : {false, true})
       for (Fault fault : {Fault::None, Fault::Busy, Fault::TaskSetFull, Fault::Ocs, Fault::CheckCondition,
                           Fault::Residual, Fault::Underflow, Fault::Timeout, Fault::Fatal, Fault::StuckWithReply})
-        checkWriteCacheMaintenance (direct, fua, fault);
+        checkWriteBarriers (direct, fua, fault);
   for (bool direct : {false, true})
     for (Fault fault : {Fault::None, Fault::Busy, Fault::TaskSetFull, Fault::Ocs, Fault::CheckCondition, Fault::Empty,
                         Fault::Tag, Fault::Residual, Fault::Underflow, Fault::Timeout, Fault::Fatal, Fault::StuckWithReply})
-      checkReadCacheMaintenance (direct, fault);
-  puts ("PASS: cache maintenance, 40 WRITE and 24 READ cases across bounce, direct, retry and faults");
+      checkReadBarriers (direct, fault);
+  puts ("PASS: DMA barriers, 40 WRITE and 24 READ cases across bounce, direct, retry and faults");
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");

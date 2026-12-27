@@ -28,9 +28,11 @@ into the kernel. On sheng it serves the iPadOS 27.0.1 (24A446) root and Data.
 ## Command path
 
 Up to 32 commands run at once, one per command slot. The request list sits on
-a write-combined page of its own, so slot s uses list entry s; without that page
-16 slots use the even entries of the DMA region, so no two entries share a cache
-line on this non-coherent stream. Region A holds slots 0 to 15 (slot 0 keeps the
+a page of its own, so slot s uses list entry s; without that page 16 slots use
+the even entries of the DMA region. All of it is ordinary cached memory: the
+controller snoops the CPU caches (`SmmuTakeover.h`), so a command costs one
+write barrier before its doorbell and a read barrier before its status and its
+response, whatever its size, and no cache maintenance. Region A holds slots 0 to 15 (slot 0 keeps the
 original layout), region B slots 16 to 31. The last slot serves the panic path;
 a full pool hands a freed slot to its oldest waiter.
 
@@ -58,9 +60,9 @@ on two lanes in FAST mode, as the boot firmware leaves it.
 
 `tests/RootCommands.cpp` runs the production command code against a host model:
 per-slot entries, descriptors, tags and data, the pool, busy retries, the panic
-slot and the one-slot fallback. `tests/check_arm64_root_commands.py` runs it on
-QEMU's UFS controller at EL1 with real cache maintenance, including eight
-outstanding commands and a 512 KiB zero-copy read.
+slot and the one-slot fallback. `tests/CoherentDma.cpp` runs it with every DMA
+access going through the emulated SMMU: barrier order, interleaved banks, slot
+reuse, page boundaries, timeout, host reset and sleep.
 
 ## UniXNU-piano copy
 

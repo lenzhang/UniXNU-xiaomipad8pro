@@ -177,9 +177,9 @@ static void twoInFlight ()
   assert (hostScsiIssue (a, 0, cdb, 10, 2, 4096, 1000000, &d0, &s0) == 0);
   assert (hostScsiIssue (b, 0, cdb, 10, 2, 4096, 1000000, &d1, &s1) == 0);
   assert (m.stuck == (a.bit | b.bit));
-  assert (hostScsiAwait (a, 0, 2, 4096, d0, &s0) == 0 && a.data[0] == 0x7b);
+  assert (hostScsiAwait (a, 0, 4096, d0, &s0) == 0 && a.data[0] == 0x7b);
   assert (gRecover.recoveries == 1 && gRecover.requeued == 1 && gRecover.lastAbandoned == (a.bit | b.bit));
-  assert (hostScsiAwait (b, 0, 2, 4096, d1, &s1) == 0 && b.data[0] == 0x7c);
+  assert (hostScsiAwait (b, 0, 4096, d1, &s1) == 0 && b.data[0] == 0x7c);
   assert (gRecover.recoveries == 1 && gRecover.requeued == 2 && m.resets == 1);
   assert (has ("2 commands rung again"));
   assertHealthy (0xfe8);
@@ -228,7 +228,7 @@ static void bounded ()
     uint64_t d = 0; uint32_t sc = 0;
     assert (hostScsiIssue (ufsSlot (0), 0, cdb, 10, 2, 4096, 1000000, &d, &sc) == 0);
     m.fault = Fault::LinkStartFail;
-    assert (hostScsiAwait (ufsSlot (0), 0, 2, 4096, d, &sc) == kIOReturnTimeout);
+    assert (hostScsiAwait (ufsSlot (0), 0, 4096, d, &sc) == kIOReturnTimeout);
   }
   assert (gRecover.failed == 1 && m.linkStartups == 6 && has ("no device present"));
   assertQuarantined ();

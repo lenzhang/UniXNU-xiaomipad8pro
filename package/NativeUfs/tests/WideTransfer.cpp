@@ -31,6 +31,7 @@ void setup (unsigned slots)
     memset (list, kGuard, sizeof (list));
     memset (regionB, kGuard, sizeof (regionB));
     gTestRegionB = regionB;
+    gTestList = list;
     hostSlotGeometryRegionA (a, list);
     hostSlotGeometryRegionB (list, regionB, gHost.phys + bytesA);
     hostSlotsInit (kSlots, nullptr);
@@ -54,6 +55,7 @@ void setup (unsigned slots)
   stageBase = gHost.phys + m.device.size ();
   m.stageDevice.resize (2 * kXferMax, kGuard);
   gTestDmaMap = scatter;
+  gTestStages = { { stage, sizeof (stage) } };
   assert (hostStoreOpen (kFirst, kPages));
 }
 
@@ -106,10 +108,6 @@ void timeout (bool write, bool detached)
   memset (stage, kGuard, sizeof (stage));
   m.fault = Fault::Timeout;
   bool live = false;
-  unsigned cacheOps = 0;
-  m.onCache = [&] (bool clean, uint64_t, uint64_t bytes) {
-    if (bytes == kXferMax) { assert (clean); ++cacheOps; }
-  };
   if (detached) {
     UfsStoreOp op;
     assert (hostStoreBegin (op, kFirst, kPages, stage, write, false, false, true) == kIOReturnSuccess);
@@ -119,7 +117,7 @@ void timeout (bool write, bool detached)
     const auto status = write ? hostWrite4k (0, kFirst, kPages, stage, false, &live) : hostRead4k (0, kFirst, kPages, stage, &live);
     assert (status == kIOReturnTimeout);
   }
-  assert (live && m.doorbells == 1 && cacheOps == 1 && !gSlotsBusy);
+  assert (live && m.doorbells == 1 && m.releases == 1 && !gSlotsBusy);
   assert (std::all_of (stage, stage + sizeof (stage), [] (uint8_t c) { return c == kGuard; }));
   const std::vector<uint8_t> oldB (regionB, regionB + sizeof (regionB));
   const std::vector<uint8_t> oldList (list, list + sizeof (list));

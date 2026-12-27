@@ -87,7 +87,7 @@ struct Read {
     const uint8_t cdb[10] = {0x28, 0, 0, 0, 0, 7, 0, 0, 1, 0};
     return hostScsiIssue (slot, 0, cdb, sizeof (cdb), 2, 4096, timeout, &deadline, &status);
   }
-  IOReturn finish () { return hostScsiAwait (slot, 0, 2, 4096, deadline, &status, nullptr, false, &live); }
+  IOReturn finish () { return hostScsiAwait (slot, 0, 4096, deadline, &status, &live); }
 };
 
 // Two readers: the end of one takes nothing from the other, whose DMA goes on. A refused command owns nothing.
@@ -121,6 +121,7 @@ static void depth (unsigned count)
   alignas (4096) static uint8_t second[kRegionBBytes], entries[4096];
   m.device.resize (kDmaBytes + kRegionBBytes);
   gTestRegionB = second;
+  gTestList = entries;
   hostSlotGeometryRegionA (kRegionSlots, entries);
   hostSlotGeometryRegionB (entries, second, gHost.phys + kDmaBytes);
   hostSlotsInit (kSlots, nullptr);
@@ -156,6 +157,7 @@ static void writes ()
   memset (buffer[0], 0x31, 4096);
   memset (buffer[1], 0x32, 4096);
   m.stageDevice.assign (2 * 4096, 0);
+  gTestStages = { { buffer[0], sizeof (buffer) } };
   gTestDmaMap = [] (const uint8_t *p) -> uint64_t {
     const uintptr_t at = uintptr_t (p) - uintptr_t (buffer);
     return at < sizeof (buffer) ? gHost.phys + m.device.size () + at : 0;

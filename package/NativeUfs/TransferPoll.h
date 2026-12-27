@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Single-slot completion policy. Port supplies ordered MMIO, invalidate-only
-// descriptor reads, a monotonic deadline and bounded pacing. No resubmission.
+// Single-slot completion policy. Port supplies ordered MMIO, descriptor
+// reads behind the DMA read barrier, a monotonic deadline and bounded pacing. No resubmission.
 enum class UfsTransferEnd { Completed, Fatal, Timeout };
 struct UfsTransferPoll {
   uint32_t polls = 0, doorbellSeen = 0, interruptSeen = 0, ocs = 15;

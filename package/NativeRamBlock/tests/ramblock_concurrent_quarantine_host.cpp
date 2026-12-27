@@ -63,7 +63,7 @@ struct {
 } gHost;
 UfsRootDiagnostics gRootDiagnostic;
 alignas(16384) uint8_t cpu[kDmaSize];
-alignas(kBlock) uint8_t device[kDmaSize];
+uint8_t (&device)[kDmaSize] = cpu;   // the controller snoops the CPU's caches
 thread_local uint64_t ticks;
 
 void IOLockLock(IOLock *lock) { lock->lock(); }
@@ -102,18 +102,8 @@ uint64_t hostDmaAddress(const void *buffer)
   const auto offset = reinterpret_cast<uintptr_t>(buffer) - reinterpret_cast<uintptr_t>(cpu);
   return offset >= kStageBase && offset < kDmaSize ? kPhys + offset : 0;
 }
-void cacheCivac(const void *buffer, size_t bytes)
-{
-  const auto offset = static_cast<const uint8_t *>(buffer) - cpu;
-  assert(offset >= 0 && size_t(offset) <= sizeof(device) && bytes <= sizeof(device) - offset);
-  memcpy(device + offset, buffer, bytes);
-}
-void cacheInvalidate(const void *buffer, size_t bytes)
-{
-  const auto offset = static_cast<const uint8_t *>(buffer) - cpu;
-  assert(offset >= 0 && size_t(offset) <= sizeof(device) && bytes <= sizeof(device) - offset);
-  memcpy(cpu + offset, device + offset, bytes);
-}
+void ufsDmaWmb() { std::atomic_thread_fence(std::memory_order_release); }
+void ufsDmaRmb() { std::atomic_thread_fence(std::memory_order_acquire); }
 uint32_t read32(uintptr_t, unsigned reg);
 void hostWrite(unsigned reg, uint32_t value);
 // RootQueue.h owns this in the kernel and in the full-model harnesses; this quarantine harness has no aggregation (and

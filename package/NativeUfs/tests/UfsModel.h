@@ -5,7 +5,8 @@
 // From ShengUfs b11de87 tests/RootCommands.cpp and UniXNU-Odin3 6d58c09 tests/RootCommands.cpp (the fault fixture, BSD-2-Clause-Patent,
 // blu-sharky; ../UPSTREAM). UniXNU-piano: Hibern8 enter, the link's rule for a doorbell (a hibernated link leaves Hibern8 for a
 // doorbell only with auto-hibernate on; with AHIT 0 the command never completes), the power commands' preconditions (no doorbell,
-// AHIT 0), the order of events, the sleep hook.
+// AHIT 0), the order of events, the sleep hook; coherent DMA: the CPU's writes reach the controller no later than ufsDmaWmb, the
+// controller's reach the CPU no earlier than ufsDmaRmb, and one byte written by both in between is a broken hand-over.
 #include "Bridge.h"
 #include <new>
 #include <array>
@@ -32,11 +33,13 @@ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Over
 struct Model {
   Fault fault = Fault::None;
   std::vector<uint8_t> device = std::vector<uint8_t> (kDmaBytes);
-  std::vector<uint8_t> stageDevice;            // optional DMA memory mapped by gTestDmaMap
+  std::vector<uint8_t> stageDevice;            // the pages of gTestStages, where gTestDmaMap puts them
+  std::vector<uint8_t> listDevice = std::vector<uint8_t> (4096);   // gTestList
+  std::vector<uint8_t> agreed, stageAgreed, listAgreed;            // what both sides last saw
   std::array<uint32_t, 256> registers {};
   uint64_t now = 0;
-  unsigned writes = 0, releases = 0, sleeps = 0;
-  bool released = false, bringUp = false, exitBroken = false;   // exitBroken: every Hibern8 exit fails, whatever the fault
+  unsigned writes = 0, releases = 0, acquires = 0, sleeps = 0;
+  bool released = false, wrote = false, bringUp = false, exitBroken = false;   // exitBroken: every Hibern8 exit fails, whatever the fault
   uint32_t txState = 5;                        // TX lane 0's FSM: 1 HIBERN8, anything else an active lane
   unsigned getCommands = 0, enterCommands = 0, exitCommands = 0, exitFailures = 0;
   unsigned syncs = 0, nops = 0, doorbells = 0, doorbellInHibern8 = 0, autoExits = 0;
@@ -46,7 +49,9 @@ struct Model {
   std::vector<UfsPrd> lastPrds;
   std::vector<std::string> events;             // "get", "uic17", "uic18", "ahit=<hex>", "nop", "sync", "read", "write"
   std::function<void (uintptr_t)> onSleep;     // a thread would sleep on this event: the test plays the other thread
-  std::function<void (bool clean, uint64_t address, uint64_t bytes)> onCache;
+  std::function<void (bool release)> onBarrier;                      // a barrier, before it takes effect
+  std::function<void (unsigned slot, const uint8_t *cmd)> onDoorbell;  // a doorbell, before the fault it meets is chosen
+  std::function<void (uint64_t address, uint64_t bytes, bool write)> onAccess;   // every access of the controller to memory
   // Optional backing media for READ(10), WRITE(10) and SYNCHRONIZE CACHE, with payload gathered or scattered by the PRDT.
   std::function<void (uint8_t lun, const uint8_t *cdb, uint8_t *data)> onBlockCommand;
   // UniXNU-piano 2026-11-25 (RootDevice.h): the device's query state. Flags and attributes by IDN (index 0); a set bit of
@@ -70,8 +75,59 @@ struct Model {
 };
 static Model m;
 
-static uint8_t *dmaData (uint64_t address, uint64_t bytes)
+// One side's new bytes become visible to the other.
+static void share (const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t bytes)
 {
+  for (size_t at = 0; at < bytes; at += 4096) {
+    const size_t end = std::min (bytes, at + 4096);
+    if (!memcmp (from + at, agreed + at, end - at)) continue;
+    for (size_t i = at; i < end; ++i) {
+      if (from[i] == agreed[i]) continue;
+      assert ((to[i] == agreed[i] || to[i] == from[i]) && "the CPU and the controller both wrote this byte");
+      to[i] = agreed[i] = from[i];
+    }
+  }
+}
+static void barrier (bool release)
+{
+  // A poll that finds nothing new: the controller has written no more than a completion's OCS since the last acquire (wrote).
+  const bool whole = release || m.wrote;
+  if (!release) m.wrote = false;
+  const auto known = [] (std::vector<uint8_t> &agreed, const std::vector<uint8_t> &device) {
+    const size_t had = std::min (agreed.size (), device.size ());
+    agreed.resize (device.size ());
+    std::copy (device.begin () + long (had), device.end (), agreed.begin () + long (had));
+  };
+  const auto pass = [release] (uint8_t *cpu, uint8_t *device, uint8_t *agreed, size_t bytes) {
+    if (release) share (cpu, device, agreed, bytes);
+    else share (device, cpu, agreed, bytes);
+  };
+  known (m.agreed, m.device);
+  known (m.stageAgreed, m.stageDevice);
+  known (m.listAgreed, m.listDevice);
+  const size_t a = std::min (m.device.size (), size_t (kDmaBytes));
+  pass (memory, m.device.data (), m.agreed.data (), whole ? a : 4096);
+  if (whole && gTestRegionB) pass (gTestRegionB, m.device.data () + a, m.agreed.data () + a, m.device.size () - a);
+  if (gTestList) pass (gTestList, m.listDevice.data (), m.listAgreed.data (), 4096);
+  if (!whole) return;
+  for (const TestStage &stage : gTestStages)
+    for (size_t at = 0; at < stage.bytes; at += 4096) {
+      const uint64_t address = hostDmaAddress (stage.cpu + at);
+      if (!address) continue;
+      const uint64_t offset = address - gHost.phys - m.device.size ();
+      if (offset + 4096 <= m.stageDevice.size ()) pass (stage.cpu + at, m.stageDevice.data () + offset, m.stageAgreed.data () + offset, 4096);
+    }
+}
+// The controller's view of a slot's request list entry.
+static uint8_t *deviceUtrd (unsigned slot)
+{
+  if (gTestList) return m.listDevice.data () + (gSlotGeom[slot].utrd - gTestList);
+  return m.device.data () + ufsSlotUtrdOffset (slot);
+}
+
+static uint8_t *dmaData (uint64_t address, uint64_t bytes, bool write = false)
+{
+  if (m.onAccess) m.onAccess (address, bytes, write);
   assert (address >= gHost.phys);
   uint64_t offset = address - gHost.phys;
   if (offset < m.device.size ()) {
@@ -210,13 +266,15 @@ static void doorbell (uint32_t value)
 {
   assert (m.released);
   m.released = false;
-  // Exactly one doorbell bit. The cached list uses even entries only.
+  m.wrote = true;
+  // Exactly one doorbell bit. Region A's list uses even entries only.
   assert (value && !(value & (value - 1)));
   const unsigned entry = unsigned (__builtin_ctz (value));
-  assert (gListUncached || entry % 2 == 0);
+  assert (gTestList || entry % 2 == 0);
   assert (gEntrySlot[entry] >= 0);
   const unsigned slot = static_cast<unsigned> (gEntrySlot[entry]);
   m.lastSlot = slot;
+  if (m.onDoorbell) m.onDoorbell (slot, m.device.data () + (gSlotGeom[slot].ucdPhys - gHost.phys));
   ++m.doorbells;
   // UniXNU-piano (ufs-ahit): after a host reset nothing may be rung before the link, the power mode, the request list and the device
   // are back.
@@ -241,7 +299,8 @@ static void doorbell (uint32_t value)
   if (faultFires (Fault::LinkLost)) { reg (0x20) |= 0x80; m.linkUp = false; m.txState = 0; m.stuck |= value; return; }
   if (faultFires (Fault::FatalOnce)) { reg (0x20) |= 0x20000; m.stuck |= value; return; }
   // The entry points at this slot's command descriptor.
-  uint8_t *utrd = gListUncached ? gSlotGeom[slot].utrd : m.device.data () + ufsSlotUtrdOffset (slot);
+  uint8_t *utrd = deviceUtrd (slot);
+  if (m.onAccess && !gTestList) m.onAccess (gHost.phys + entry * 32, 32, true);
   const uint64_t ucd = *reinterpret_cast<const uint32_t *> (utrd + 16) | uint64_t (*reinterpret_cast<const uint32_t *> (utrd + 20)) << 32;
   assert (ucd == gSlotGeom[slot].ucdPhys);
   if (m.fault == Fault::Fatal) { reg (0x20) = 0x20000; return; }
@@ -299,12 +358,12 @@ static void doorbell (uint32_t value)
     if (read) {
       at = 0;
       for (auto piece : m.lastPrds) {
-        memcpy (dmaData (piece.addr, piece.bytes), data.data () + at, piece.bytes);
+        memcpy (dmaData (piece.addr, piece.bytes, true), data.data () + at, piece.bytes);
         at += piece.bytes;
       }
     }
   } else {
-    auto *data = dmaData (gSlotGeom[slot].dataPhys, kDataMax);
+    auto *data = dmaData (gSlotGeom[slot].dataPhys, kDataMax, true);
     memset (data, 0x7b + slot, kDataMax);
     if (sync && m.onBlockCommand) m.onBlockCommand (cmd[2], cmd + 16, data);
   }
@@ -358,7 +417,7 @@ static void doorbell (uint32_t value)
   }
 }
 
-static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
+static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
 {
   if (op == 0) {
     if (address == 0x20 && m.exitAt && m.now >= m.exitAt) { reg (0x20) |= 0x20; m.exitAt = 0; }
@@ -414,23 +473,10 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
     return 0;
   }
   if (op == 2 || op == 3) {
-    auto *cpu = static_cast<uint8_t *> (bytes);
-    const uint64_t stage = gTestDmaMap ? gTestDmaMap (cpu) : 0;
-    if (!stage) assert (address >= gHost.phys && address - gHost.phys + value <= m.device.size ());
-    if (m.onCache) m.onCache (op == 2, address, value);
-    if (op == 2) { ++m.releases; m.released = true; }
-    if (stage) {
-      assert (!(value & 4095));
-      for (uint64_t offset = 0; offset < value; offset += 4096) {
-        auto *at = dmaData (gTestDmaMap (cpu + offset), 4096);
-        if (op == 2) memcpy (at, cpu + offset, 4096);
-        else memcpy (cpu + offset, at, 4096);
-      }
-    } else {
-      auto *at = dmaData (address, value);
-      if (op == 2) memcpy (at, bytes, value);
-      else memcpy (bytes, at, value);
-    }
+    if (m.onBarrier) m.onBarrier (op == 2);
+    ++(op == 2 ? m.releases : m.acquires);
+    if (op == 2) m.released = true;
+    barrier (op == 2);
     return 0;
   }
   if (op == 4) return m.now++;

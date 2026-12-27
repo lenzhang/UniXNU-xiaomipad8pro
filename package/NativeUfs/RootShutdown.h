@@ -51,7 +51,7 @@ static IOReturn hostShutdownCommands (const char **step)
   IOReturn rc = hostScsiIssue (slot, 0, sync, sizeof (sync), 0, 0, 1000000, &deadline, &scsi);
   if (rc != kIOReturnSuccess) return rc;
   piano_halt_stage (PH_UFS_ISSUED); // doorbell has been rung
-  rc = hostScsiAwait (slot, 0, 0, 0, deadline, &scsi);
+  rc = hostScsiAwait (slot, 0, 0, deadline, &scsi);
   if (rc != kIOReturnSuccess) return rc;
   piano_halt_stage (PH_UFS_DONE);
   hostPowerLog ("shutdown: cache sync completed in %llu ms",

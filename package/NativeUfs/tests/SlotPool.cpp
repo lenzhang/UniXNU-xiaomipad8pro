@@ -69,8 +69,8 @@ void hostPerfSpan (unsigned, uint64_t, uint64_t) {}
 void hostPerfDepth (int) {}
 IOReturn recordTransport (IOReturn result, uint32_t) { return result; }
 uint64_t hostDmaAddress (const void *) { return 0; }
-void cacheCivac (const void *, size_t) {}
-void cacheInvalidate (const void *, size_t) {}
+void ufsDmaWmb () {}
+void ufsDmaRmb () {}
 uint32_t read32 (uintptr_t, unsigned) { return 0; }
 void hostWrite (unsigned, uint32_t) {}
 // RootQueue.h owns this in the kernel and in the full-model harnesses; this pool-only harness has no aggregation (and

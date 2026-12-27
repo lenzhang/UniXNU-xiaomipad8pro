@@ -27,14 +27,12 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
       result.status = kIOReturnIOError;
       break;
     }
-    ops.flush (prd, prds);
     bool live = false, issued = false;
     result.status = ops.read ((start + result.done) / 4096, static_cast<uint32_t> (piece / 4096), prd, prds, &live, &issued);
     if (live) {
       held = true;
       return true;
     }
-    if (issued) ops.flush (prd, prds);
     if (result.status != kIOReturnSuccess) {
       fallback = !issued;
       break;

@@ -35,6 +35,7 @@ void *allocate (size_t n, bool aligned)
   stage.aligned = aligned;
   stage.owned = true;
   stage.base = stage.storage + (!aligned && stage.unaligned ? 1 : 0);
+  gTestStages = { { stage.base, n } };
   return stage.base;
 }
 
@@ -44,6 +45,7 @@ void release (void *p, size_t n, bool aligned)
   assert (!gSlotsBusy);
   memset (p, 0xcc, n);
   stage.owned = false;
+  gTestStages.clear ();
   ++stage.frees;
 }
 

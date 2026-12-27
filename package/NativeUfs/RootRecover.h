@@ -545,8 +545,7 @@ static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, un
   }
   if (gSlotCount == 1) {
     memcpy (rslot.utrd, gRecoverSave, 32);
-    memcpy (rslot.ucd, gRecoverSave + 32, kUcdStride);
-    cacheCivac (rslot.ucd, kUcdStride);
+    memcpy (rslot.ucd, gRecoverSave + 32, kUcdStride);   // hostReissue releases it with the status it resets
   }
   __atomic_and_fetch (&gOutstanding, ~rslot.bit, __ATOMIC_RELEASE);
   if (gSlotCount > 1) __atomic_store_n (&gPanicSlotBusy, false, __ATOMIC_RELEASE);

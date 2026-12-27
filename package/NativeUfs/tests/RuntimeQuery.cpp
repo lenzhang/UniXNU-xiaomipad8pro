@@ -88,7 +88,7 @@ static void interleavesWithBlockIo ()
   assert (query.ucd[18] == 0 && query.ucd[19] == 255 && !(utrd[0] & (3U << 25)) && !(utrd[7] & 0xffff));
 
   reg (0x58) &= ~write.bit;
-  assert (hostScsiAwait (write, 0, 1, 4096, deadline, &scsi) == kIOReturnSuccess);
+  assert (hostScsiAwait (write, 0, 4096, deadline, &scsi) == kIOReturnSuccess);
   hostSlotGive (write, pooled);
   uint8_t block[4096];
   assert (hostRead4k (0, 7, 1, block) == kIOReturnSuccess);

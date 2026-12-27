@@ -12,8 +12,15 @@ Imported revisions, upstream path, file here, adaptation:
   drivers/soc/ufs/SmmuTakeover.h -> SmmuTakeover.h: kSmmuCbarS1Coherent.
   drivers/soc/ufs/NativeUfs.cpp configureStorageStream -> SmmuTakeover.h attachUfsIdentity (a template, so the host tests run it) and
   NativeUfs.cpp configureStorageStream (table, diagnostics, panic).
+  drivers/soc/ufs/NativeUfs.cpp ufsDmaWmb, ufsDmaRmb -> NativeUfs.cpp: verbatim (dmb oshst, dmb oshld).
+  drivers/soc/ufs/RootCommands.h -> RootCommands.h, RootRecover.h (hostReissue covers the one-slot restore), RootDirectRead.h, NativeUfs.cpp: where the barriers stand (issue,
+  requeue, OCS, response) and the removal of the maintenance calls, their parameters and the write-combined list page.
+  drivers/soc/ufs/tests/coherent_dma.cpp -> tests/CoherentDma.cpp, tests/RootCommands.cpp: the barrier sequence they assert.
+- 715577a572d029947787b47c609a874baaa662dd (yzddmr6): read, nothing taken (an include of their test for a1ee0762's check; the check
+  is in tests/SmmuTakeover.cpp here).
 Transitive origin of SmmuTakeover.h and configureStorageStream: https://github.com/xuqian-git/UniXNU-erhai @
 c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1, drivers/NativeUfs/{SmmuTakeover.h,NativeUfs.cpp} (qian), BSD-2-Clause-Patent.
 
-Piano's own part: leaves and TTBR words from package/include/PianoSmmuLeaf.h (not global, the bank's number as ASID); tests/SmmuModel.h.
+Piano's own part: leaves and TTBR words from package/include/PianoSmmuLeaf.h (not global, the bank's number as ASID); tests/SmmuModel.h; the
+coherent memory of tests/UfsModel.h; the reset, sleep, timeout, page boundary and interleaving cases of tests/CoherentDma.cpp.
 Not taken: Sm8750AppsSmmuGuard (a lock of all their SMMU drivers; no other driver here takes one).

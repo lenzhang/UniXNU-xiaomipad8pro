@@ -26,28 +26,17 @@ static UfsRootDiagnostics gRootDiagnostic;
 struct Host { uint8_t *virt; uint64_t phys; UfsAtomicField<bool, true> ready, poisoned; uintptr_t hc; void *lock; };
 static Host gHost;
 alignas(16384) static uint8_t memory[kDmaBytes];
-static uint8_t *gTestRegionB;
+static uint8_t *gTestRegionB, *gTestList;    // region B at gHost.phys + kDmaBytes; a request list on its own page
+struct TestStage { uint8_t *cpu; size_t bytes; };
+static std::vector<TestStage> gTestStages;    // pages the controller reaches through gTestDmaMap
 using Callback = uint64_t (*) (unsigned operation, uint64_t address, uint64_t value, void *bytes);
 static Callback callback;
-// 0: MMIO read; 1: ordered MMIO write; 2: release DMA; 3: acquire DMA; 4: monotonic microseconds (advances on every read);
+// 0: MMIO read; 1: ordered MMIO write; 2: ufsDmaWmb; 3: ufsDmaRmb; 4: monotonic microseconds (advances on every read);
 // 5: delay microseconds; 6: a thread would sleep on `address` (the hold, or the slot pool). Callbacks must not throw.
 static uint32_t read32 (uintptr_t, unsigned offset) { return uint32_t (callback (0, offset, 0, nullptr)); }
 static void hostWrite (unsigned offset, uint32_t value) { callback (1, offset, value, nullptr); }
-static uint64_t testCacheAddress (const void *start)
-{
-  const auto address = reinterpret_cast<uintptr_t> (start);
-  const auto offsetB = address - reinterpret_cast<uintptr_t> (gTestRegionB);
-  if (gTestRegionB && offsetB < kRegionBBytes) return gHost.phys + kDmaBytes + offsetB;
-  return gHost.phys + address - reinterpret_cast<uintptr_t> (memory);
-}
-static void cacheCivac (const void *start, size_t length)
-{
-  callback (2, testCacheAddress (start), length, const_cast<void *> (start));
-}
-static void cacheInvalidate (const void *start, size_t length)
-{
-  callback (3, testCacheAddress (start), length, const_cast<void *> (start));
-}
+static void ufsDmaWmb () { callback (2, 0, 0, nullptr); }
+static void ufsDmaRmb () { callback (3, 0, 0, nullptr); }
 static uint64_t mach_absolute_time () { return callback (4, 0, 0, nullptr); }
 static void clock_interval_to_deadline (uint32_t interval, unsigned scale, uint64_t *deadline)
 {
@@ -191,7 +180,8 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   gPanicSlotBusy = gPanicSingleReserved = false;
   gOutstanding = 0;
   gDetached = 0;
-  gTestRegionB = nullptr;
+  gTestRegionB = gTestList = nullptr;
+  gTestStages.clear ();
   gTestDmaStage = nullptr;
   gTestDmaMap = nullptr;
   gZeroCopy = true;

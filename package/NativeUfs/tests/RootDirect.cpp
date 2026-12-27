@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // UniXNU-piano (2026-11-14): direct window reads against the model (UfsModel.h): the PRDT built from a client buffer's
 // physical segments (hostPrdsFromSegments: what qualifies, merging, the 256 KiB entry limit, the 1024-entry table, the stream's reach)
-// and the READ(10) that DMAs into them (hostReadPrd: the table in the command descriptor, no cache maintenance of the data by the
+// and the READ(10) that DMAs into them (hostReadPrd: the table in the command descriptor, one barrier and no cache maintenance by the
 // command path, busy retries, bad arguments refused before anything reaches the controller).
 #include "UfsModel.h"
 
@@ -68,26 +68,26 @@ int main ()
   puts ("PASS: direct PRDT: contiguous and scattered pages, offsets, the 1024-entry table and 256 KiB entries, whole pages only, the "
         "stream's reach, merging");
 
-  // hostReadPrd: one READ(10) with the table in the command descriptor; the command path cleans only its own entry and descriptor.
+  // hostReadPrd: one READ(10) with the table in the command descriptor; one release before its doorbell.
   reset ();
   const unsigned first = ufsSlotDataOffset (2), second = ufsSlotDataOffset (3);
   UfsPrd two[2] = { { gHost.phys + first, 16384 }, { gHost.phys + second, 4096 } };
   bool live = true;
   const unsigned before = m.releases;
   assert (hostReadPrd (0, 9, 5, two, 2, &live) == 0 && !gHost.poisoned);
-  assert (m.releases - before == 2);   // the request list entry and the command descriptor, not the data
+  assert (m.releases - before == 1);
   const uint8_t *ucd = memory + ufsSlotUcdOffset (m.lastSlot), *utrd = memory + ufsSlotUtrdOffset (m.lastSlot);
   const uint32_t *table = reinterpret_cast<const uint32_t *> (ucd + kPrdtOffset);
   assert ((uint64_t (table[1]) << 32 | table[0]) == two[0].addr && table[3] == 16383);
   assert ((uint64_t (table[5]) << 32 | table[4]) == two[1].addr && table[7] == 4095);
   assert ((reinterpret_cast<const uint32_t *> (utrd)[7] & 0xffff) == 2);
   assert (ucd[16] == 0x28 && ucd[21] == 9 && ucd[24] == 5 && loadBe32 (ucd + 12) == 5 * 4096);
-  assert (m.device[first] == 0x7b && m.device[second + 4095] == 0x7b && !memory[first] && !memory[second]);
+  assert (m.device[first] == 0x7b && m.device[second + 4095] == 0x7b && memory[first] == 0x7b && memory[second + 4095] == 0x7b);
   assert (gSlotFree == (1U << (kRegionSlots - 1)) - 1);
-  // The same read through the slot's data area cleans the data too (the control).
+  // The same read through the slot's data area costs the same.
   const unsigned before2 = m.releases;
   std::vector<uint8_t> out (4096);
-  assert (hostRead4k (0, 9, 1, out.data ()) == 0 && m.releases - before2 == 3);
+  assert (hostRead4k (0, 9, 1, out.data ()) == 0 && m.releases - before2 == 1);
   // Refused before the controller: a table that does not add up, none, too many blocks, past the last LBA.
   const unsigned writes = m.writes;
   assert (hostReadPrd (0, 9, 5, two, 2, nullptr) == kIOReturnBadArgument);
@@ -110,6 +110,6 @@ int main ()
   reset (Fault::CheckCondition); live = true; assert (hostReadPrd (0, 9, 5, two, 2, &live) != 0 && !live);
   reset (Fault::None); gHost.poisoned = true; live = true;
   assert (hostReadPrd (0, 9, 5, two, 2, &live) == kIOReturnNotReady && !live);   // another command's quarantine: never rung
-  puts ("PASS: direct READ(10): the table in the descriptor, no data maintenance in the command path, bad tables refused before the "
+  puts ("PASS: direct READ(10): the table in the descriptor, one barrier before the doorbell, bad tables refused before the "
         "controller, busy retries, quarantine on timeout; live only for a rung command that did not complete (review H1)");
 }

@@ -15,7 +15,7 @@ struct Window {
   std::vector<UfsPrd> table = std::vector<UfsPrd> (kMaxPrds);
   uint64_t clientAt = 0, holeAt = UINT64_MAX;
   uint64_t copied = 0, direct = 0;
-  unsigned prepares = 0, completes = 0, maps = 0, flushes = 0, commands = 0, bounces = 0, verified = 0;
+  unsigned prepares = 0, completes = 0, maps = 0, commands = 0, bounces = 0, verified = 0;
   unsigned failCommand = 0, failBounce = 0;
   bool allowPrepare = true, prepared = false, held = false;
   enum class Fault { None, Refused, Completed, Live } fault = Fault::None;
@@ -43,10 +43,6 @@ struct Window {
     // Segment boundaries can divide physically contiguous pages, as an IOKit UPL boundary does.
     *length = std::min ({ kSegmentBytes - at % kSegmentBytes, holeAt - at, uint64_t (client.size ()) - clientAt - at });
     return kPhys + clientAt + at;
-  }
-  void flush (const UfsPrd *, unsigned) {
-    assert (prepared);
-    ++flushes;
   }
   void account (uint64_t bytes) { direct += bytes; }
   IOReturn read (uint64_t lba, uint32_t blocks, const UfsPrd *prd, unsigned prds, bool *live, bool *issued) {
@@ -112,7 +108,7 @@ void testWindow ()
   Window direct (length + 4096);
   expectBytes (direct, direct.run (on, block, sectors), 4096, length);
   assert (direct.client == baseline.client && !direct.held && !direct.prepared && direct.prepares == 1 && direct.completes == 1);
-  assert (direct.maps == 2 * kXferMax / kSegmentBytes + 1 && direct.commands == 3 && direct.flushes == 6);
+  assert (direct.maps == 2 * kXferMax / kSegmentBytes + 1 && direct.commands == 3);
   assert (direct.direct == length && !direct.copied && !direct.bounces && !direct.verified);
 
   // The second command cannot map. The first 4 MiB are already visible, so bounce reads and copies only the suffix.
@@ -126,7 +122,7 @@ void testWindow ()
   refused.failCommand = 2;
   refused.fault = Window::Fault::Refused;
   expectBytes (refused, refused.run (on, block, sectors), 4096, length);
-  assert (refused.completes == 1 && refused.flushes == 3 && refused.direct == kXferMax && refused.copied == length - kXferMax);
+  assert (refused.completes == 1 && refused.direct == kXferMax && refused.copied == length - kXferMax);
   Window fallbackError (length + 4096);
   fallbackError.holeAt = kXferMax;
   fallbackError.failBounce = 1;
@@ -142,7 +138,7 @@ void testWindow ()
     const auto result = failed.run (on, block, sectors);
     assert (result.status == (live ? kIOReturnTimeout : kIOReturnIOError) && result.done == kXferMax);
     assert (failed.held == live && failed.prepared == live && failed.completes == (live ? 0U : 1U));
-    assert (failed.flushes == (live ? 3U : 4U) && !failed.bounces && !failed.copied);
+    assert (!failed.bounces && !failed.copied);
   }
 
   Window unwired (length + 4096);
@@ -174,7 +170,7 @@ void testDoorbell ()
   // Another slot poisons the host after BUSY completed and before this command retries.
   reset (Fault::Busy);
   m.busyLeft = 1;
-  m.onCache = [] (bool clean, uint64_t, uint64_t) { if (!clean && !m.busyLeft) gHost.poisoned = true; };
+  m.onBarrier = [] (bool release) { if (!release && !m.busyLeft) gHost.poisoned = true; };
   assert (hostReadPrd (0, 9, 1, &prd, 1, &live, &issued) == kIOReturnNotReady && !live && issued && m.doorbells == 1);
   reset (Fault::CheckCondition);
   assert (hostReadPrd (0, 9, 1, &prd, 1, &live, &issued) != kIOReturnSuccess && !live && issued);
