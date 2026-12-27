@@ -215,7 +215,7 @@ Kernel `linux-sm8750-piano` v1.1.0 (commit d2710cd1). Read, do not copy.
 | GOP copy | same, GOP via `PE_current_console`; vsync = `IOTimerEventSource` at `vsync` Hz (no hardware vblank) | `vsync=120` to match the 120 Hz UEFI mode |
 | Pipe readout | `dpu=2` (docs/porting/display.md "Read the display pipes" :73-99): reads VIG0/1 source/size/format/fetch, CTL0, both INTF tear checks, display streams in the apps SMMU | run first on piano to learn ABL's pipe set |
 | Direct flip | `NativeLegacyDisplay::startDirect`/`flip` (:296-333): writes SRC0_ADDR/YSTRIDE0 on VIG0+VIG1, `dsb`, CTL0 FLUSH=0x3, no START; 4 `DirectSlot`s; fence rule (wait until Adreno's completed fence passes the swap's submitted fence; without it the panel flickers) | **hardcoded sheng constants**: `kBootIova=0xb8000000`, `kBootStride=0x2fa0` → piano `0xFC800000`, `0x3200` (12800); flush mask from the readout; make them board properties, not constants |
-| Display SMMU window | lives in ShengUfs (`NativeUfs.cpp` ~:1288-1330 `dpuEnable`, `native_ufs_dpu_map`), mode >= 1: stage-1 table keeping 0x80000000-0xffffffff identity so the boot scanout survives, plus surface windows; TCR2 SEP=7 | streams **0x800/mask 2** instead of sheng's 0x1c00/0x1c02; the splash at 0xFC800000 lies inside the identity range |
+| Display SMMU window | lived in ShengUfs (`NativeUfs.cpp` `dpuEnable`, `native_ufs_dpu_map`; gone from `package/NativeUfs` since 2026-12-27, `PianoDpu` owns the stream), mode >= 1: stage-1 table keeping 0x80000000-0xffffffff identity so the boot scanout survives, plus surface windows; TCR2 SEP=7 | streams **0x800/mask 2** instead of sheng's 0x1c00/0x1c02; the splash at 0xFC800000 lies inside the identity range |
 | Backlight | UniXNU-sheng `package/AppleARMBacklight.cpp` (`ShengBacklight`, answers the AppleARMBacklight metaclass), `package/GeniI2c.{h,c}`; doc `docs/drivers/sheng-backlight.md` (also 2x KTZ8866 @0x11) | piano buses: `i2c_hub_3` and `i2c8` (two GENI SEs, not one); enable GPIO2 |
 | Timing probe | UniXNU-sheng `DisplayTimingProbe.cpp` (`dpu=1`) | read 120 Hz from INTF timing |
 
@@ -240,7 +240,7 @@ runs the swap queue and user client; the driver supplies `swap_begin`/`program_h
 
 `components`: `GopFramebuffer` (pinned), board glue `build-gop-legacy-display-27.py` as in UniXNU-sheng
 `board.toml:20`; backlight + GENI I2C + timing probe from the piano layer (`drivers/PianoBacklight`, sheng-derived).
-The DPU SMMU window comes with the storage component (`ShengUfs`/`NativeUfs`), so `dpu-scanout>=1` needs it linked.
+The DPU SMMU window is `PianoDpu`'s own; `NativeUfs` routes only the storage stream.
 
 ### 8. Hardware test plan
 
