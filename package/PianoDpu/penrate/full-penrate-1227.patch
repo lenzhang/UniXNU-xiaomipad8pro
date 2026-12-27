@@ -1,0 +1,117 @@
+diff --git a/package/PianoDpu/DpuIdle.h b/package/PianoDpu/DpuIdle.h
+--- a/package/PianoDpu/DpuIdle.h
++++ b/package/PianoDpu/DpuIdle.h
+@@ -28,6 +28,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include "DpuModes.h"
++#include "penrate/PenDemand.h"
+
+ namespace pianodpu {
+ namespace idle {
+@@ -70,10 +71,11 @@
+   return s.bits <= kBitsAll && validRate(s.idleHz) && validRate(s.darkHz) && validIdleMs(s.idleMs) && validDeepMs(s.deepMs);
+ }
+
+-enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting, content };
++enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting, content, pen };
+ inline const char *reasonName(Reason r)
+ {
+   switch (r) {
++    case Reason::pen: return "pen";
+     case Reason::off: return "off";
+     case Reason::idle: return "idle";
+     case Reason::deep: return "deep-idle";
+@@ -92,6 +94,7 @@
+ // The decision engine. Times in ms of a monotonic clock. Not thread safe: the kernel holds the slices' lock around every call.
+ class Controller {
+  public:
++  PenDemand pen;
+   struct Decision {
+     unsigned hz = kHighHz;   // the rate wanted now
+     uint64_t nextMs = 0;     // decide again then (0: only at the next event)
+@@ -173,6 +176,9 @@
+         return {kHighHz, lastInput_ + s_.idleMs, Reason::input};
+       return {darkHz(), 0, Reason::dark};
+     }
++    // Only an armed mode can stretch. A fixed selection, even 144 Hz,
++    // has already returned above. Keep idle history intact for release.
++    if (displayOn_ && pen.steady()) return {kHighHz, 0, Reason::pen};
+     const Decision st = staticDecision(nowMs);
+     if (!(s_.bits & kBitContent)) return st;
+     const Decision ct = contentDecision(nowMs);
+diff --git a/package/PianoDpu/DpuSlices.cpp b/package/PianoDpu/DpuSlices.cpp
+--- a/package/PianoDpu/DpuSlices.cpp
++++ b/package/PianoDpu/DpuSlices.cpp
+@@ -1924,7 +1924,7 @@
+     while (gS.owner == SliceOwner::modeCaller) IOLockSleep(gLock, &gS, THREAD_UNINT);
+     uint64_t due = UINT64_MAX;
+     const uint64_t now = nowMs();
+-    const refresh::Policy::Decision d0 = gS.policy.decide(now);
++    const refresh::Policy::Decision d0 = gS.policy.decide(now, gS.idle.pen.steady());
+     const bool autoRefresh = gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && !gPanelUnsafe && !gDisplayOff;
+     const bool colorRetry = gA.nightShift && !gPccBroken && !gDisplayOff && !gAsleep && !gPanelUnsafe &&
+                             !flipPresentationQuarantined();
+@@ -1973,7 +1973,7 @@
+     const uint32_t gammaCalls = gS.gammaCalls, gammaWords = gS.gammaWords, gammaWorst = gS.gammaWorstMilli;
+     const char *gammaWhy = gS.lastGammaWhy;
+     gS.gammaLog = false;
+-    const refresh::Policy::Decision d = gS.policy.decide(nowMs());
++    const refresh::Policy::Decision d = gS.policy.decide(nowMs(), gS.idle.pen.steady());
+     IOLockUnlock(gLock);
+
+     if (matrixLog && (calls <= 30 || !matrixOk))
+@@ -2210,6 +2210,21 @@
+ // coordinate the shared clock and bandwidth after the panel is running.
+ bool dpuSlicesFixedPanel() { return gA.fixedPanel(); }
+
++
++// PenClient.h. Reconsider both edges, including a request made during
++// an idle transaction. Never end a long front porch from this callback.
++// doIdleSwitch stages both shadows for the next frame start.
++bool dpuPenHold(bool &held, bool on)
++{
++  if (!gLock) return false;
++  IOLockLock(gLock);
++  if (gS.idle.pen.change(held, on)) {
++    gS.wake = true;
++    IOLockWakeup(gLock, &gS, false);
++  }
++  IOLockUnlock(gLock);
++  return true;
++}
+
+ bool dpuSlicesWanted()
+ {
+diff --git a/package/PianoDpu/PianoDpu.cpp b/package/PianoDpu/PianoDpu.cpp
+--- a/package/PianoDpu/PianoDpu.cpp
++++ b/package/PianoDpu/PianoDpu.cpp
+@@ -585,10 +585,13 @@
+   using IOService::callPlatformFunction;
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
++  IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
+   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+ };
+
+ OSDefineMetaClassAndStructors(PianoDpu, IOService)
++
++#include "penrate/PenClient.h"
+
+ IOService *PianoDpu::probe(IOService *provider, SInt32 *score)
+ {
+diff --git a/package/PianoDpu/DpuRefresh.h b/package/PianoDpu/DpuRefresh.h
+--- a/package/PianoDpu/DpuRefresh.h
++++ b/package/PianoDpu/DpuRefresh.h
+@@ -246,9 +246,10 @@
+     unsigned hz;        // the rate wanted now
+     uint64_t nextMs;    // decide again then (0: only at the next burst)
+   };
+-  Decision decide(uint64_t nowMs) const
++  Decision decide(uint64_t nowMs, bool steady = false) const
+   {
+     if (!enabled_) return {hz_, 0};
++    if (steady) return {120, 0};  // active rate of this 60/120 policy
+     const uint64_t dwellEnd = lastSwitch_ + c_.dwellMs;
+     if (hz_ == 120) {
+       const uint64_t idleEnd = (burstSeen_ ? lastBurst_ : lastSwitch_) + c_.idleMs;
