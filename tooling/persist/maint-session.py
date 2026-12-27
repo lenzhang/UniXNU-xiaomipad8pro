@@ -46,8 +46,12 @@ of --esp-final and --boot-image on the host.
 Never used: fastboot flash, erase, set_active, any oem to ABL; nothing is written to xbl, abl, tz, hyp, vbmeta, dtbo, persist or
 any _b partition (boot_b is backed up only); vendor_boot_a and init_boot_a are only read and backed up unless step companion-pair
 is explicitly run with --companion-dir. No password anywhere.
-The tablet side is tooling/persist/tablet.sh (served over HTTP from the host's USB-link address, a fixed list of files, sha256
-checked); commands go through tooling/native/maint-shell.py (PIANO_MAINT_HOST). State: out/persistent/session/state.json.
+The tablet side is tooling/persist/tablet.sh. On a unit's own prepared image (--serial) the session drives the tablet over the
+installer's USB serial port (tooling/installer/transport.py): commands, tablet.sh, the images it writes and every region it backs up,
+each in pieces that are checked one by one; only the bulk streams (the stores, linux_rootfs, a root image) use the USB network
+link, by HTTP and TCP on the host's USB-link address. The pinned stock image, and a Maintenance OS without that port, take all
+of it over the network link, commands through tooling/native/maint-shell.py (PIANO_MAINT_HOST). State:
+out/persistent/session/state.json.
 Layout and serial: --profile PATH (a detect-unit.py profile JSON, tooling/persist/unit_profile.py) or --serial SERIAL (its
 out/profiles/<serial>.json when it is a size-rule profile) selects the unit layout; without one this is pad1's fixed layout.
 --serial also keys the per-unit env (~/.config/piano/<serial>/env) and state (out/persistent/<serial>/), and every fastboot
@@ -82,6 +86,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import localnet  # noqa: E402
 import unit_profile  # noqa: E402
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'installer'))
+import transport  # noqa: E402
 
 D = common.DEVICE
 # PIANO_PERSIST_OUT: the out/persistent this session's images, records, installed.json and (by default) session/ live in. Default
@@ -436,6 +442,34 @@ def atomic_write_text(path, text):
             pending.unlink(missing_ok=True)
 
 
+def store_chunks(chunks, dests, exclusive=False):
+    """CHUNKS written to every path in DESTS as they come: (bytes, sha256) of all of them. Every destination gets its own bytes
+    (a backup disk in exFAT has no hard links), a run of zeros as a hole. EXCLUSIVE overwrites no existing file."""
+    h, n, files = hashlib.sha256(), 0, []
+    try:
+        for path in dests:
+            try:
+                files.append(Path(path).open('xb' if exclusive else 'wb'))
+            except FileExistsError:
+                raise Stop('backup destination already exists. Start a new backup set (--new-backup)') from None
+        for chunk in chunks:
+            for f in files:
+                if chunk.count(0) == len(chunk):
+                    f.seek(len(chunk), os.SEEK_CUR)
+                else:
+                    f.write(chunk)
+            h.update(chunk)
+            n += len(chunk)
+        for f in files:
+            f.truncate(n)
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        for f in files:
+            f.close()
+    return n, h.hexdigest()
+
+
 def esp_store(record):
     """The Data store an ESP resumes when it is not the 27.0.1 line's (unbound, at the end of linux_rootfs): the record's store
     with its partition and first LBA (tooling/k273/build-k273-esp.py: the 27.3 store, bound to that LBA). None: the legacy store,
@@ -582,6 +616,8 @@ class Session:
         self.env = self.piano_env(getattr(a, 'serial', None))
         self.serial = getattr(a, 'serial', None) or self.env.get('PIANO_SERIAL')
         self.http, self.files, self.dry_failures, self.slices = None, {}, [], {}
+        self.channel = None       # the installer's serial port, open from its first use
+        self.network_checked = False
         # Every fastboot call carries -s SERIAL and a real session never guesses the tablet: without a serial, fastboot() stops
         # before its first device command; a dry run prints a placeholder and lists the stop.
         self.serial_missing = not self.serial
@@ -1001,11 +1037,69 @@ class Session:
         return entry
 
     # -- tablet --------------------------------------------------------------------------------------------------------
+    def over_serial(self):
+        """Whether the environment on the tablet, as maint-boot or maint-attach found it, has the installer's serial port."""
+        return (self.state.get('maintenance') or {}).get('channel') == 'serial'
+
+    def gadget_serial(self):
+        """The USB serial number of this unit's maintenance environment (None: no hardware serial, the stock image)."""
+        identity = unit_maint_identity(self.serial)
+        return identity and identity['gadget_serial']
+
+    def port_attached(self):
+        """Whether the environment attached now has this unit's serial port (a Maintenance OS made before it has none)."""
+        if self.a.port or not self.gadget_serial() or os.environ.get('PIANO_TEST_NO_REAL_DEVICE') == '1':
+            return bool(self.a.port)
+        try:
+            return bool(transport.installer_ports(self.gadget_serial()))
+        except RuntimeError as error:
+            raise Stop(str(error)) from None
+
+    def port_allowed(self):
+        """Stop on a Linux host that would refuse this user the port, or type into it (ModemManager)."""
+        try:
+            transport.preflight()
+        except PermissionError as error:
+            raise Stop(str(error)) from None
+
+    def on_port(self, action, wait=120):
+        """ACTION on the installer's serial port, opened when it is not. A link that broke is a LinkDrop, and the next use
+        opens the port again: a cable that was pulled or a host that slept leaves the tablet's server waiting for it."""
+        try:
+            if self.channel is None:
+                if os.environ.get('PIANO_TEST_NO_REAL_DEVICE') == '1' and not self.a.port:
+                    raise Stop('PIANO_TEST_NO_REAL_DEVICE=1: a rehearsal opens no serial port but the one of --port')
+                self.port_allowed()
+                self.log(f'  host  the installer\'s serial port of {self.gadget_serial()} (up to {wait} s)')
+                self.channel = transport.Serial(self.a.port, timeout=wait, serial=self.gadget_serial())
+            return action(self.channel)
+        except PermissionError as error:
+            raise Stop(str(error)) from None
+        except OSError as error:       # gone, silent past its time, or not there
+            self.close_port()
+            raise LinkDrop(f'installer serial port: {error}') from None
+        except ValueError as error:    # two ports of one serial number
+            raise Stop(str(error)) from None
+        except RuntimeError as error:  # the command failed on the tablet; its text is all there is to say why
+            text = str(error).strip()
+            failed = next((line[6:] for line in text.splitlines() if line.startswith('error=')), None)
+            raise Stop(f'tablet: {failed or text or "the command failed"}') from None
+
+    def close_port(self):
+        if self.channel is not None:
+            self.channel.close()
+            self.channel = None
+
     def shell(self, command, timeout=120):
-        """One line in the maintenance image's root shell (maint-shell.py); returns its output."""
+        """One line in the maintenance environment's root shell; returns its output."""
         self.log(f'  tablet# {command}')
         if not self.execute:
             return None
+        if self.over_serial():
+            out = self.on_port(lambda port: port.run(command, timeout, quiet=True) + '\n')
+            for line in out.strip().splitlines()[-40:]:
+                self.log('        | ' + line)
+            return out
         env = dict(os.environ)
         if self.env.get('PIANO_MAINT_HOST'):
             env['PIANO_MAINT_HOST'] = self.env['PIANO_MAINT_HOST']
@@ -1085,7 +1179,7 @@ class Session:
             except LinkDrop:
                 if attempt + 1 == PIECE_TRIES:
                     raise
-                self.log('  retry maintenance network operation after connection drop')
+                self.log('  retry maintenance operation after connection drop')
                 time.sleep(2)
 
     # -- host services -------------------------------------------------------------------------------------------------
@@ -1095,6 +1189,9 @@ class Session:
         tablet = self.env.get('PIANO_MAINT_HOST')
         if not tablet:
             raise Stop('PIANO_MAINT_HOST is not set (environment or ~/.config/piano/env)')
+        if self.over_serial() and not self.network_checked:
+            localnet_preflight(self)       # the first of this session's bulk streams: nothing before it needed the network
+            self.network_checked = True
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect((tablet, 9))
@@ -1164,7 +1261,9 @@ class Session:
         self.serve({})
 
     def fetch(self, name, path, digest):
-        """The tablet downloads a host file to /run/pp/NAME and checks its SHA-256."""
+        """A host file at /run/pp/NAME on the tablet, its SHA-256 checked there."""
+        if self.over_serial():
+            return self.upload(name, path, digest)
         self.serve({name: path})
         def download():
             try:
@@ -1182,47 +1281,67 @@ class Session:
 
         return self.retry_link(download)
 
-    def receive(self, dev, skip, count, bs, dests, send=None, *, exclusive=False):
-        """The tablet streams a region to the host over one TCP connection; written to every path in DESTS. Returns
-        (bytes, sha256) of what arrived. SEND: another tablet.sh command that streams COUNT * BS bytes to the port (send-list).
-        EXCLUSIVE creates the backup files without overwriting any existing file."""
+    def upload(self, name, path, digest):
+        """fetch over the serial port: to a file of its own, which takes NAME once its SHA-256 on the tablet is DIGEST."""
+        self.log(f'  host  uploads {name} ({Path(path).name}) over the serial port')
+        if not self.execute:
+            return None
+        target = f'/run/pp/{name}'
+        staged = f'{target}.part'
+
+        def copy():
+            self.on_port(lambda port: port.upload(path, staged))
+            return self.shell(f'sha256sum {shlex.quote(staged)}', 300).split()[:1]
+
+        got = self.retry_link(copy)
+        self.need(got == [digest], f'{name} on the tablet: sha256 {(got or ["none"])[0][:16]} = {digest[:16]}')
+        self.shell(f'mv -f {shlex.quote(staged)} {shlex.quote(target)}')
+        return {'fetched': name}
+
+    def put(self, name, path, dev, seek, bs):
+        """WRITE a small host file onto /dev/DEV at block SEEK of BS bytes (its caller reads it back)."""
+        if self.over_serial():
+            self.upload(name, path, common.sha(path))
+            self.job(f'restore-{Path(name).stem}', 'write', name, dev, seek, bs, timeout=3600)
+        else:
+            self.serve({name: path})
+            self.job(f'restore-{Path(name).stem}', 'restore', name, dev, seek, bs, self.a.http_port, timeout=3600)
+
+    def region_pieces(self, dev, start, size):
+        """The SIZE bytes of /dev/DEV from byte START over the serial port, piece by piece. A piece is checked when it arrives
+        and asked for again when it is damaged (transport.intact) or the link broke; the ones before it stand."""
+        for at in range(0, size, transport.CHUNK):
+            length = min(transport.CHUNK, size - at)
+            yield self.retry_link(lambda: self.on_port(lambda port: port.read(f'/dev/{dev}', start + at, length)))
+
+    def receive(self, dev, skip, count, bs, dests, send=None, *, exclusive=False, bulk=False):
+        """A region of the tablet's storage, written to every path in DESTS. Returns (bytes, sha256) of what arrived. SEND:
+        another tablet.sh command that streams COUNT * BS bytes to the TCP port (send-list). EXCLUSIVE creates the backup files
+        without overwriting any existing file. BULK: a store, gigabytes, which streams over the network link in any session."""
         total = count * bs
+        if self.over_serial() and send is None and not bulk:
+            return store_chunks(self.region_pieces(dev, skip * bs, total), dests, exclusive)
         server = socket.create_server((self.host_ip(), self.a.nc_port))
         server.settimeout(120)
         got = {}
 
         def run():
-            conn, files = None, []
+            conn = None
             try:
                 conn, _ = server.accept()
-                h, n = hashlib.sha256(), 0
-                for path in dests:
-                    try:
-                        files.append(path.open('xb' if exclusive else 'wb'))
-                    except FileExistsError:
-                        got['error'] = 'backup destination already exists. Start a new backup set (--new-backup)'
-                        return
-                while n < total:
-                    chunk = conn.recv(min(MiB, total - n))
-                    if not chunk:
-                        break
-                    for f in files:
-                        if chunk.count(0) == len(chunk):
-                            f.seek(len(chunk), os.SEEK_CUR)
-                        else:
-                            f.write(chunk)
-                    h.update(chunk)
-                    n += len(chunk)
-                for f in files:
-                    f.truncate(n)
-                    f.flush()
-                    os.fsync(f.fileno())
-                got.update(bytes=n, sha256=h.hexdigest())
+
+                def chunks():
+                    left = total
+                    while left and (chunk := conn.recv(min(MiB, left))):
+                        left -= len(chunk)
+                        yield chunk
+
+                got.update(zip(('bytes', 'sha256'), store_chunks(chunks(), dests, exclusive)))
+            except Stop as e:
+                got['error'] = str(e)
             except OSError as e:          # the NAS or the link failed: close, so the tablet's nc ends too
                 got.update(error=str(e).replace(str(Path(dests[0]).parent.parent), '$PIANO_BACKUP_DIR'))
             finally:
-                for f in files:
-                    f.close()
                 if conn:
                     conn.close()
 
@@ -1370,8 +1489,9 @@ class Session:
         atomic_write_text(nas / 'SHA256SUMS', ''.join(lines))
         atomic_write_text(nas / 'manifest.json', json.dumps(manifest, indent=2) + '\n')
 
-    def backup(self, key, dev, skip, count, bs, what):
-        """A verified NAS backup of one region (see the module doc, rule 1). Skipped when an identical verified one exists."""
+    def backup(self, key, dev, skip, count, bs, what, *, bulk=False):
+        """A verified NAS backup of one region (see the module doc, rule 1; BULK: see receive). Skipped when an identical verified
+        one exists."""
         total = count * bs
         nas, name = self.nas()
         self.log(f'  backup {key}: {what}, /dev/{dev} blocks {skip}+{count} of {bs} bytes ({total} bytes) -> NAS {name}/{key}.img')
@@ -1398,7 +1518,7 @@ class Session:
                 raise Stop('the ESP backup file already exists without a verified receipt: start a new backup set (--new-backup)')
             n, sha = self.receive(dev, skip, count, bs, dests, exclusive=True)
         else:
-            n, sha = self.receive(dev, skip, count, bs, dests)
+            n, sha = self.receive(dev, skip, count, bs, dests, bulk=bulk)
         self.need(n == total and sha == want, f'{key}: received {n} bytes, sha256 {sha} = the tablet\'s {want}')
         again = self.sha_nocache(nas / f'{key}.img')
         self.need(again == want, f'{key}: NAS copy read back without cache: {again}')
@@ -1424,9 +1544,14 @@ class Session:
                       f'{key}: restore region matches the verified backup geometry')
             if entry.get('local'):
                 self.need(self.sha_nocache(source) == entry['sha256'], f'{key}: the local copy still hashes to {entry["sha256"][:16]}')
-        self.serve({f'{key}.img': source or Path(f'{key}.img')})
+        by_port = self.over_serial() and (entry or {}).get('local')    # a small one; the others are bulk streams
+        if not by_port:
+            self.serve({f'{key}.img': source or Path(f'{key}.img')})
         if self.write(f'backup {key} -> /dev/{dev} at block {seek} of {bs} bytes'):
-            self.job(f'restore-{key}', 'restore', f'{key}.img', dev, seek, bs, self.a.http_port, timeout=4 * 3600)
+            if by_port:
+                self.put(f'{key}.img', source, dev, seek, bs)
+            else:
+                self.job(f'restore-{key}', 'restore', f'{key}.img', dev, seek, bs, self.a.http_port, timeout=4 * 3600)
         count = (entry or {}).get('bytes', 0) // bs if entry else 0
         got = self.region_sha(dev, seek, count, bs, name=f'check-{key}')
         self.need(got == entry['sha256'] if self.execute else None, f'{key} restored: read back {got}')
@@ -2170,37 +2295,53 @@ def maint_boot(s):
         s.log(f'  host  serial {s.serial} is no 8-hex hardware serial: the stock image stands (no per-unit identity)')
     s.need(image is not None, f'{MAINT_IMAGE.name} sha256 {MAINT_IMAGE_SHA256[:16]}: ' +
            (str(image) if image else 'none of ' + ', '.join(str(t) for t in tried) + ' (set PIANO_V110)'))
+    if s.execute and s.gadget_serial():
+        s.port_allowed()
     if not s.wait(s.serial, True, 120):
         raise Stop('ABL fastboot not found (power + volume-down 15-20 s)')
     abl_check(s)
     s.fastboot('boot', str(image or MAINT_IMAGE), timeout=180)
-    maint_bootstrap(s, 'fastboot')
+    maint_bootstrap(s, 'fastboot', serial=s.gadget_serial() is not None)
 
 
 @step('maint-attach', 'attach to a running Maintenance OS')
 def maint_attach(s):
-    """Connect to the shell on PIANO_MAINT_HOST:2323, set the idle limit to 3600 s and install tablet.sh (sha256 checked)."""
-    maint_bootstrap(s, 'attach')
+    """Connect to the installer's serial port, or on a Maintenance OS without one to the shell on PIANO_MAINT_HOST:2323, set the
+    idle limit to 3600 s and install tablet.sh (sha256 checked)."""
+    maint_bootstrap(s, 'attach', serial=s.execute and s.port_attached())
 
 
-def maint_bootstrap(s, source):
+def maint_bootstrap(s, source, serial):
+    """Make the environment that has just appeared the session's: over the installer's SERIAL port, or the network shell."""
     fast_io = s.a.maint_fast_io
     fast_io_digest = common.sha(fast_io) if fast_io is not None else None
-    s.wait_shell()
-    s.shell('piano-maint idle 3600')
-    out = s.shell('. /etc/piano-network; echo "host_ip=$PIANO_HOST_IP"')
-    if out is not None:
-        m = re.search(r'host_ip=(\S+)', out)
-        s.need(m and m.group(1) == s.host_ip(), f'the tablet fetches from {m and m.group(1)}: this host\'s USB-link address')
-    # tablet.sh is not on the tablet yet: its own 'fetch' cannot bring it. Bootstrap it with busybox wget + sha256sum.
     digest = common.sha(TABLET_SH)
-    s.serve({'tablet.sh': TABLET_SH})
-    staged = '/run/pp/tablet.sh.new'
-    out = s.shell(f'mkdir -p /run/pp && wget -q -O {staged} http://{s.host_ip()}:{s.a.http_port}/tablet.sh '
-                  f'&& sha256sum {staged}', 300)
-    if out is not None:
-        s.need(f'{digest}  {staged}' in out.splitlines(), f'tablet.sh fetched, sha256 {digest[:16]}')
-    s.shell(f'mv -f {staged} /run/pp/tablet.sh')
+    s.close_port()
+    # a dry run follows the same path in memory alone: the state file is that of the environment really on the tablet
+    s.state['maintenance'] = {'source': source, 'channel': 'serial'} if serial else None
+    if serial:
+        # the image is this unit's own, so what answers says so on its command line, and a port picked by --port is checked too
+        words = s.on_port(lambda port: port.run('cat /proc/cmdline', quiet=True), wait=180).split() if s.execute else []
+        s.need(f'androidboot.serialno={unit_maint_identity(s.serial)["serial"]}' in words if s.execute else None,
+               f'the environment on the serial port is that of tablet {s.serial}')
+        s.shell('piano-maint idle 3600')
+        s.shell('mkdir -p /run/pp')
+        s.upload('tablet.sh', TABLET_SH, digest)
+    else:
+        s.wait_shell()
+        s.shell('piano-maint idle 3600')
+        out = s.shell('. /etc/piano-network; echo "host_ip=$PIANO_HOST_IP"')
+        if out is not None:
+            m = re.search(r'host_ip=(\S+)', out)
+            s.need(m and m.group(1) == s.host_ip(), f'the tablet fetches from {m and m.group(1)}: this host\'s USB-link address')
+        # tablet.sh is not on the tablet yet: its own 'fetch' cannot bring it. Bootstrap it with busybox wget + sha256sum.
+        s.serve({'tablet.sh': TABLET_SH})
+        staged = '/run/pp/tablet.sh.new'
+        out = s.shell(f'mkdir -p /run/pp && wget -q -O {staged} http://{s.host_ip()}:{s.a.http_port}/tablet.sh '
+                      f'&& sha256sum {staged}', 300)
+        if out is not None:
+            s.need(f'{digest}  {staged}' in out.splitlines(), f'tablet.sh fetched, sha256 {digest[:16]}')
+        s.shell(f'mv -f {staged} /run/pp/tablet.sh')
     if fast_io is not None:
         name = 'maint-fast-io.new'
         s.fetch(name, fast_io, fast_io_digest)
@@ -2210,8 +2351,11 @@ def maint_bootstrap(s, source):
                 f'&& test "$got" = sha256={empty} && mv -f {staged} /run/pp/maint-fast-io')
     s.shell('piano-maint status')
     if s.execute:
-        s.save(maintenance={'source': source, 'host': s.env['PIANO_MAINT_HOST'], 'port': 2323,
-                            'idle_seconds': 3600, 'tablet_sh_sha256': digest})
+        where = {'channel': 'serial'} if serial else {'host': s.env['PIANO_MAINT_HOST'], 'port': 2323}
+        s.save(maintenance={'source': source, **where, 'idle_seconds': 3600, 'tablet_sh_sha256': digest})
+    # The disks take their sd names as their probes finish, another way round from one boot to the next: the names of the last
+    # one say nothing here, so the partitions are found again, by name.
+    map_nodes(s)
 
 
 @step('map', 'maintenance, read only')
@@ -2426,7 +2570,8 @@ def backup_step(s):
     s.log(f'  info  Data store: {plan} (--store {s.a.store})')
     if plan == 'move':
         s.backup('linux_rootfs-store', lun0, store_new(s), store_old(s) + store_window(s) - store_new(s), B,
-                 f'LUN 0 LBA {store_new(s)}-{store_old(s) + store_window(s) - 1}: the Data store (old place) and its new place')
+                 f'LUN 0 LBA {store_new(s)}-{store_old(s) + store_window(s) - 1}: the Data store (old place) and its new place',
+                 bulk=True)
     else:
         s.backup('linux_rootfs-store-header', lun0, store_old(s), 1, B, f'LUN 0 LBA {store_old(s)}: the old store header (fresh store)')
     if s.execute:
@@ -2947,7 +3092,7 @@ def store_backup(s):
     map_legacy_partitions(s)
     s.backup('linux_rootfs-store-now', s.nodes['lun0'], store_new(s), store_window(s), B,
              f'LUN 0 LBA {store_new(s)}-{store_new(s) + store_window(s) - 1}: the installed Data store (seed '
-             f'{current.get("identity", "?")[:16]}, generation {current.get("generation", "?")})')
+             f'{current.get("identity", "?")[:16]}, generation {current.get("generation", "?")})', bulk=True)
 
 
 @rollback('store-backup')
@@ -3293,7 +3438,11 @@ def check_step(s):
 def maint_exit(s):
     """piano-maint fastboot: the maintenance image reboots into ABL fastboot."""
     s.log('  tablet# sync; piano-maint fastboot')
-    if s.execute:
+    if s.execute and s.over_serial():
+        s.on_port(lambda port: port.reboot_bootloader())
+        s.close_port()
+        s.save(maintenance=None)
+    elif s.execute:
         subprocess.run(['python3', str(MAINT_SHELL), 'sync; piano-maint fastboot', '20'], capture_output=True, text=True, timeout=60)
     if not s.wait(s.serial, True, 120):
         raise Stop('not back in ABL fastboot')
@@ -3945,9 +4094,8 @@ def slot_success_crc(s):
         path = s.dir / f'{key}.img'
         path.write_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
-        s.serve({f'{key}.img': path})
         if s.write(f'{key} -> /dev/{disk} at block {seek} of {B} bytes ({len(data) // B} blocks)'):
-            s.job(f'restore-{key}', 'restore', f'{key}.img', disk, seek, B, s.a.http_port, timeout=3600)
+            s.put(f'{key}.img', path, disk, seek, B)
         got = s.region_sha(disk, seek, len(data) // B, B, name=f'check-{key}')
         s.need(got == digest, f'{key} written: read back {got[:16]} = computed {digest[:16]}')
     v = s.shell(f'partx -u /dev/{disk}; sgdisk -A {number}:show /dev/{disk}; sgdisk -v /dev/{disk}')
@@ -3989,9 +4137,8 @@ def lun4_backup_entries_repair(s):
     path = s.dir / f'{key}.img'
     path.write_bytes(data)
     digest = hashlib.sha256(data).hexdigest()
-    s.serve({f'{key}.img': path})
     if s.write(f'{key} -> /dev/{disk} at block {be} of {B} bytes ({nblk} blocks)'):
-        s.job(f'restore-{key}', 'restore', f'{key}.img', disk, be, B, s.a.http_port, timeout=3600)
+        s.put(f'{key}.img', path, disk, be, B)
     got = s.region_sha(disk, be, nblk, B, name=f'check-{key}')
     s.need(got == digest, f'{key} written: read back {got[:16]} = primary entries {digest[:16]}')
     v = s.shell(f'partx -u /dev/{disk}; sgdisk -v /dev/{disk}')
@@ -4671,6 +4818,8 @@ def main():
                    help='shared-format (pad2): the host-made full-size sparse HFSX image of shared_data')
     p.add_argument('--shared-head-mib', type=int, default=64, metavar='MIB',
                    help='shared-format (pad2): how many leading MiB of the volume metadata are written (default 64)')
+    p.add_argument('--port', metavar='DEVICE', help='the installer\'s serial port, when it cannot be found by the tablet\'s '
+                   'serial number (/dev/cu.usbmodem..., /dev/ttyACM...)')
     p.add_argument('--http-port', type=int, default=8000)
     p.add_argument('--nc-port', type=int, default=9000)
     p.add_argument('--maint-fast-io', type=Path, metavar='ELF',
@@ -4720,7 +4869,10 @@ def main():
                     # this session writes both: their memory-plan pair is checked here, before anything is sent
                     s.pair_plan((s.boot['signed'].get(a.boot_image) or {}).get('sha256') or f'planned:{a.boot_image}', record,
                                 f'{name} {record["image"]} with --boot-image {a.boot_image} in this session')
-        localnet_preflight(s)
+        # The local network is checked before the first thing that needs it: here on the network shell, else at the first bulk
+        # stream (Session.host_ip).
+        if not (s.gadget_serial() if 'maint-boot' in a.steps else s.port_attached() if 'maint-attach' in a.steps else s.over_serial()):
+            localnet_preflight(s)
         for kind, name in todo:
             table = ROLLBACKS if kind == 'rollback' else STEPS
             if name not in table:
@@ -4739,6 +4891,8 @@ def main():
             print(f'STOPPED: {message}', file=sys.stderr)
         sys.exit(3)
     finally:
+        if s:
+            s.close_port()
         if s and s.http:
             s.http.shutdown()
         if lock:

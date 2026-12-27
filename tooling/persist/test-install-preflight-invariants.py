@@ -436,7 +436,7 @@ class MaintenanceLink(OfflineTest):
         super().setUp()
         self.session = maint.Session.__new__(maint.Session)
         self.session.layout = maint.unit_profile.pad1_layout()
-        self.session.execute = True
+        self.session.execute, self.session.state = True, {}     # no maintenance record: the network shell
         self.session.a = SimpleNamespace(http_port=8000)
         self.session.log, self.session.serve = mock.Mock(), mock.Mock()
         self.session.t = mock.Mock()

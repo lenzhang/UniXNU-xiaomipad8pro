@@ -60,7 +60,7 @@ def session(tmp):
             '--esp-final', 'esp-test.img', '--boot-image', 'boot-test-signed.img']
     served = {}
 
-    def receive(dev, skip, count, bs, dests, *, exclusive=False):
+    def receive(dev, skip, count, bs, dests, *, exclusive=False, bulk=False):
         disk, offset, length = tp.region(tp.fake_nodes(root), dev, skip, count, bs)
         digest = hashlib.sha256()
         with contextlib.ExitStack() as stack:
@@ -170,7 +170,7 @@ def companion_pair_session(tmp):
     common.write_json(out / 'esp-test.json', esp_rec)
     esp_sha = esp_rec['sha256']
 
-    def receive(dev, skip, count, bs, dests, *, exclusive=False):
+    def receive(dev, skip, count, bs, dests, *, exclusive=False, bulk=False):
         disk, offset, length = tp.region(tp.fake_nodes(root), dev, skip, count, bs)
         digest = hashlib.sha256()
         with contextlib.ExitStack() as stack:

@@ -792,6 +792,9 @@ def test_maint_attach(tmp):
     s.a.maint_fast_io = None
     s.host_ip.return_value = '192.0.2.1'
     s.need.side_effect = need
+    s.state = {}
+    s.port_attached.return_value = False     # a Maintenance OS without the installer's serial port
+    s.t.return_value = None
     s.shell.side_effect = ['', 'host_ip=192.0.2.1\n', f'{digest}  {staged}\n', '', 'ready']
     maint.STEPS['maint-attach']['run'](s)
     check(s.wait_shell.call_args_list == [call()] and not s.fastboot.called and not s.wait.called,
@@ -803,7 +806,7 @@ def test_maint_attach(tmp):
     check(s.serve.call_args_list == [call({'tablet.sh': maint.TABLET_SH})] and s.save.call_args_list == [
         call(maintenance={'source': 'attach', 'host': '192.0.2.2', 'port': 2323,
                           'idle_seconds': 3600, 'tablet_sh_sha256': digest}),
-    ], 'attach serves the local helper and records the verified session')
+    ] and s.t.call_args_list == [call('map')], 'attach serves the local helper, records the verified session and maps its disks')
 
     s.reset_mock()
     s.shell.side_effect = ['', 'host_ip=192.0.2.1\n', f'{digest}  /some/other/file\n']
