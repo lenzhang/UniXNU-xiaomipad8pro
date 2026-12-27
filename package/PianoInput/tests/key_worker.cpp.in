@@ -24,6 +24,8 @@ struct Run {
   unsigned accumulatorReads=0, idleTimers=0, untimed=0, parks=0, attachments=0;
   bool masked=true, silent=false, before=false, during=false, failed=false, injected=false;
   bool failedAck=false, failReport=false, slept=false;
+  bool quiet=false, split=false, partial=false;
+  unsigned idleReads=0;
   unsigned readsToFail=0, writesToFail=0;
   uint32_t pin=0x20, level=2;
   void (*handler)(void *)=nullptr;
@@ -31,7 +33,13 @@ struct Run {
   std::vector<uint8_t> hid;
   std::vector<uint64_t> times;
   void deliver() {
-    if (!masked && !silent && (ch[0].pmic.line() || ch[1].pmic.line())) handler(context);
+    if (!masked && !silent && (ch[0].pmic.line() || ch[1].pmic.line())) {
+      const auto gpio=ch[1].pmic.status;
+      if (split || partial) ch[1].pmic.status=0;
+      if (ch[0].pmic.line() || ch[1].pmic.line()) handler(context);
+      if (split) ch[1].pmic.status=gpio;
+      split=false;
+    }
   }
 } run;
 using wait_result_t=int;
@@ -160,11 +168,14 @@ void PianoInput::askPolicy(uint32_t,uint8_t){assert(false);}
 bool pianoirq::Waiter::wait(uint32_t seen,uint32_t ms,bool) {
   if (seen!=gen) return true;
   auto &p=*static_cast<PianoInput*>(run.context);
-  if (run.ms>2000) throw End{};
+  if (run.quiet && run.ms>=kDebounceMs) {
+    if (run.ms==kDebounceMs) run.idleReads=run.accumulatorReads;
+    if (run.ms+ms>60000+kDebounceMs) throw End{};
+  } else if (run.ms>2000) throw End{};
   if (!ms) ++run.untimed;
   if (ms>=40) ++run.idleTimers;
 
-  if (run.silent && run.ms>=80) throw End{};
+  if ((run.silent || run.partial) && run.ms>=80) throw End{};
   if (run.ms>=80 && run.ch[0].pmic.level) {
     run.ch[0].pmic.set(0);
     run.deliver();
@@ -191,10 +202,14 @@ bool pianoirq::Waiter::wait(uint32_t seen,uint32_t ms,bool) {
 }
 int main() {
   int failures=0;
-  for (const char *name: {"idle","silent","before","during","read","ack","hid","sleep","storm"}) {
+  for (const char *name: {"quiet","split","partial","idle","silent","before","during","read","ack","hid","sleep","storm"}) {
     run=Run{};gInputKick={};
     auto is=[&](const char *s){return !strcmp(s,name);};
     run.silent=is("silent");
+    run.quiet=is("quiet");
+    run.injected=run.quiet;
+    run.split=is("split");
+    run.partial=is("partial");
     if (is("storm")) {run.ch[0].pmic.status=8;run.injected=true;}
     run.before=is("before");
     if (run.before) run.ch[0].pmic.set(0x80);
@@ -205,10 +220,14 @@ int main() {
     try {PianoInput::pollThread(&p,0);} catch (End&) {}
     bool ok=run.attachments==1 && run.ch[0].proofs && run.ch[1].proofs;
     if (is("storm")) ok &= run.ch[0].pmic.status==8;
-    if (run.silent || is("storm")) ok &= !p.fIrqLive && run.masked && run.pin==0x20 && !run.ch[0].pmic.enabled;
+    if (run.silent || run.partial || is("storm")) ok &= !p.fIrqLive && run.masked && run.pin==0x20 && !run.ch[0].pmic.enabled;
     else {
       ok &= run.untimed>=1 && !run.idleTimers && p.fIrqLive && (run.pin&15)==12 && (run.level&(1u<<10));
-      if (run.slept) ok &= run.parks==1 && run.ch[0].proofs==2 && run.ch[1].proofs==2;
+      if (run.quiet) {
+        printf("quiet minute: %u accumulator reads\n",run.accumulatorReads-run.idleReads);
+        ok &= run.accumulatorReads==run.idleReads && run.hid.empty();
+      }
+      else if (run.slept) ok &= run.parks==1 && run.ch[0].proofs==2 && run.ch[1].proofs==2;
       else if (is("before") || is("during")) ok &= run.hid.empty() && run.ms>=112;
       else ok &= run.hid==std::vector<uint8_t>{kKeyVolumeUp,0} && run.times[0]==(run.failed?142:132) &&
                  run.times[1]==(is("hid")?222:212) && !run.ch[1].pmic.latched;

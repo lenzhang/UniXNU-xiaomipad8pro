@@ -74,6 +74,7 @@ void trigger(unsigned gpio,bool high){
 }
 void wr32(uintptr_t a,uint32_t value){
   test.gpio[a/4096][a%4096/4]=value;
+  if(test.is("no-latch") && a==pinVa(80)+8 && (value&1)) test.gpio[80][1]=0;
   if(test.is("during") && a==pinVa(kIrq)+8 && (value&1) && !test.injected){
     test.frame=test.injected=true;
     trigger(kIrq,true);
@@ -150,6 +151,7 @@ struct PianoKeyboard {
 @WAITDECL@
   void armIrq();
   void armHallEdge();
+  bool hallChangedOnArm();
   void pollHall(uint64_t);
   void pollHall2(uint64_t){}
   void hallOnly();
@@ -197,7 +199,10 @@ int thread_block(int){
   if(++test.step>120) throw Done{};
   const unsigned ms=test.timeout;
   if (ms) ++test.timers;
-  if(test.is("bounce") || test.is("hall-only")){
+  if(test.is("no-latch")) {
+    if(ms>20 || !ms)throw Done{};
+    test.ms+=ms;return 0;
+  } else if(test.is("bounce") || test.is("hall-only")){
     if (test.step<=3) {
       if(ms && ms<2) throw Done{};
       test.ms+=2;
@@ -244,7 +249,7 @@ int main(){
   assert(due.waitMs(1000)==2000 && !due.waitMs(3000) && !due.waitMs(9000));
 #endif
   int failures=0;
-  for(const char *name: {"idle","before","during","assert","attach","read","bounce","hall-only","status","sleep","led","detach","keepalive","light"}){
+  for(const char *name: {"idle","before","during","assert","attach","read","bounce","hall-only","status","sleep","led","detach","keepalive","light","no-latch"}){
     test=Test{};test.name=name;
     tl::table={};tl::table.state=tl::kStateUp;
     tl::table.claimed=1; // another client owns slot zero
@@ -265,6 +270,7 @@ int main(){
       ok=k.fHall==0 && k.fHallChanges==1 && test.accepted==126 && !test.timeout;
     else if(test.is("status"))ok=k.fStatusLevel && !test.timeout && !test.reads;
     else if(test.is("sleep"))ok=test.parks==1 && test.accepted==120 && k.fHall==0 && test.timeout==11980;
+    else if(test.is("no-latch"))ok=k.fHall==0 && k.fHallChanges==1 && test.accepted==120 && !test.timeout;
     else if(test.is("detach"))ok=!k.fAttached && test.reports==1 && test.reads==4 && !test.timeout;
     else if(test.is("keepalive"))ok=test.keepalives==1 && test.reads==2 && test.timeout==12000;
     else if(test.is("light"))ok=k.fAttached && test.timeout==5000;

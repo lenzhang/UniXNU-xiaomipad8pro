@@ -31,7 +31,7 @@ code = code.replace("@WAITDECL@", cut("  bool waitForEdge(" if old else "  void 
 names = ["armIrq", "armHallEdge", "pollHall", "acceptHall", "hallOnly", "serve", "readFrame", "coverAttached",
          "waitForEdge", "kickServe", "readDisplay", "displayInterest", "applyCover", "sleepPark"]
 if not old:
-    names.append("panelPublished")
+    names.extend(["panelPublished", "hallChangedOnArm"])
     code = '#include <cstddef>\n#define SHARED_SLOT\n' + code
 code = code.replace("@METHODS@", "".join(method(n) for n in names))
 code = code.replace("@ATTACH@", cut("  int attached = -1;", "  } else if (v == Vendor::accel)"))
