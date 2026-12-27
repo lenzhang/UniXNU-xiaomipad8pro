@@ -673,6 +673,7 @@ int main(int argc, char **argv)
     bounds(bayer);
   }
   flatFields();
+  radialParity();
   transfer();
   extremeGain();
   monotonicSharpen();

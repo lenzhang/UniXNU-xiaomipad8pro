@@ -173,3 +173,56 @@ static void flatFields(void)
     }
   printf("PASS %u synthetic held-out flats, both rotations, worst residual %d/255\n", cases, worst);
 }
+
+// A synthetic profile against a separately packed reference. Include a
+// scalar tail, below-black sites, saturation, both greens and strip halos.
+static void radialParity(void)
+{
+  unsigned count = 0;
+  for (unsigned bayer = 0; bayer < 4; ++bayer) {
+    Fixture f = fixture(68, 46, 89, bayer, bayer == kPianoCameraGRBG);
+    Fixture ref = fixture(f.w, f.h, f.stride, bayer, f.cal == &pianoLiveRear);
+    PianoLiveCalibration cal = *f.cal;
+    cal.radial = (PianoLiveRadial){f.w, f.h, bayer, {.4f, .1f, .25f, -.125f}, {.1f, .5f, .05f, .0625f}};
+    f.cal = &cal;
+    memset(f.raw, 0xa5, f.h * f.stride);
+    for (unsigned y = 0; y < f.h; ++y)
+      for (unsigned x = 0; x < f.w; ++x) {
+        const unsigned site = (y % 2) * 2 + x % 2;
+        const unsigned raw = (x * 17 + y * 31 + site * 83) % 1024;
+        setCode(&f, x, y, raw);
+        const double u = 2. * x + 1 - f.w, v = 2. * y + 1 - f.h;
+        const double t = (u * u + v * v) / (f.w * f.w + f.h * f.h);
+        const double gain = 1 + cal.radial.r2[site] * t + cal.radial.r4[site] * t * t;
+        const long code = raw == 1023 ? 959 : lround(fmax(0., raw - 64.) * gain);
+        setCode(&ref, x, y, 64 + (code > 959 ? 959 : code));
+      }
+    uint8_t original[46 * 89];
+    memcpy(original, f.raw, sizeof original);
+    const size_t n = pianoLiveParallelScratchCount(f.w / 2);
+    PianoLiveQuad *rows = malloc(n * sizeof(*rows));
+    assert(rows);
+    for (int rotate = 0; rotate < 2; ++rotate) {
+      renderField(&ref, rotate);
+      pianoLiveColorInit(&f.color, f.cal);
+      assert(pianoLiveRenderParallel(f.raw, sizeof original - 4, f.w, f.h, f.stride, bayer, rotate,
+                                     f.cal, &f.color, f.analog, rows, n, f.bgra, f.pitch));
+      assert(f.color.warm == ref.color.warm && !memcmp(f.bgra, ref.bgra, f.pitch * (f.h / 2)));
+      assert(!memcmp(original, f.raw, sizeof original));
+      ++count;
+    }
+    // A different crop or phase still renders, without reusing this field.
+    for (int crop = 0; crop < 2; ++crop) {
+      PianoLiveRenderFrame frame;
+      cal.radial.width = crop ? f.w - 4 : f.w;
+      cal.radial.bayer = crop ? bayer : bayer ^ 3;
+      assert(pianoLivePrepare(&frame, f.raw, sizeof original, f.w, f.h, f.stride, bayer,
+                              0, f.cal, &f.color, f.analog, f.bgra, f.pitch));
+      assert(!frame.radial.width && frame.polish.shading > 0);
+    }
+    free(rows);
+    dispose(&ref);
+    dispose(&f);
+  }
+  printf("PASS %u radial RAW10 meter/decode comparisons with packed references\n", count);
+}
