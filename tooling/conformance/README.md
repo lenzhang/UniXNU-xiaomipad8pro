@@ -15,6 +15,7 @@ conformance.py triage --suite suites/S.json --target padN --run-dir DIR [--per-g
 conformance.py status --run-dir DIR
 recipes/suites.sh fetch|build|stage dawn|vkgl|moltenvk|metalmatrix|direct-metal ; recipes/suites.sh manifest
 tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SANITIZE=1 for ASan/UBSan
+direct-webgpu/README.md             # the WebGPU workload for Safari, Chrome and Dawn, and its Dawn case join
 ```
 
 ## Pieces
