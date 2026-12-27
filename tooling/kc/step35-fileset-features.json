@@ -182,16 +182,6 @@
       "_Sm8750LlccInspectGpu"
     ]
   },
-  "HEVC Main PSC profile-2 compatibility": {
-    "entry": "com.unixnu.driver.PianoVideo",
-    "hex": [
-      "3f0100714009487a0009427af3179f1a"
-    ],
-    "section": [
-      "__TEXT_EXEC",
-      "__text"
-    ]
-  },
   "Native timings 1000 at 120 Hz, 1001 at 60 Hz, 1002 at 144 Hz": {
     "entry": "com.unixnu.driver.NativeGopDisplay",
     "hex": [
@@ -212,14 +202,13 @@
       "__ZN20PianoNvramController5flushEv"
     ]
   },
-  "PianoAudio LPI playback and Defect B": {
+  "PianoAudio Defect B sleep contract": {
     "entry": "com.unixnu.driver.PianoAudio",
     "section": [
       "__TEXT",
       "__cstring"
     ],
     "strings": [
-      "piano-audio-lpi",
       "sleep-contract1: owner done; sleep requests acknowledged at once"
     ]
   },
