@@ -6,10 +6,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 HERE = Path(__file__).resolve().parent
 PATCH = next((HERE.parents[1] / "patches/k27").glob("0202-*.patch"))
 CALLS, PROC, PERSONA, HEADER = FILES = (
@@ -72,7 +74,7 @@ def main():
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_bytes((args.xnu / name).read_bytes())
         if not args.parent and "PIDINFO_AUDIT_TOKEN" not in (tree / HEADER).read_text():
-            subprocess.run(["git", "--git-dir=/dev/null", "apply", PATCH], cwd=tree, check=True)
+            subprocess.run(["git", "--git-dir=/dev/null", "apply", PATCH], cwd=tree, env=GIT_ENV, check=True)
         src = {name: (tree / name).read_text() for name in FILES}
         result = run(src, root / "real")
         print(result.stderr + result.stdout, end="")

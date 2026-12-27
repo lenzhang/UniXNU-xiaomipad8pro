@@ -8,10 +8,12 @@ This board builds sched_amp, so the file is not in its kernel; both of its varia
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 HERE = Path(__file__).resolve().parent
 PATCH = next((HERE.parents[1] / "patches/k27").glob("0194-*.patch"))
 CLUTCH, TYPES, ARITHMETIC, GROUP = ("osfmk/kern/sched_clutch.c", "osfmk/kern/sched_clutch.h",
@@ -86,7 +88,7 @@ def main():
             if (args.xnu / name).exists():
                 (tree / name).write_bytes((args.xnu / name).read_bytes())
         if not args.parent and not (tree / ARITHMETIC).exists():
-            subprocess.run(["git", "--git-dir=/dev/null", "apply", PATCH], cwd=tree, check=True)
+            subprocess.run(["git", "--git-dir=/dev/null", "apply", PATCH], cwd=tree, env=GIT_ENV, check=True)
         src = {name: (tree / name).read_text() for name in (CLUTCH, TYPES, ARITHMETIC, GROUP) if (tree / name).exists()}
         failed = False
         for edge in (0, 1):

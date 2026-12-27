@@ -8,10 +8,12 @@ XNU's own sys_work_interval.c, work_interval.c, callout table and privilege chec
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 HERE = Path(__file__).resolve().parent
 PATCHES = HERE.parents[1] / "patches/k27"
 SERIES = (("0193", "osfmk/kern/work_interval.c", "thread_group_mark_ui_critical(home_group)"),
@@ -106,7 +108,7 @@ def main():
         if not args.parent:
             for number, name, marker in SERIES:
                 if marker not in (tree / name).read_text():
-                    subprocess.run(["git", "--git-dir=/dev/null", "apply", next(PATCHES.glob(f"{number}-*.patch"))], cwd=tree, check=True)
+                    subprocess.run(["git", "--git-dir=/dev/null", "apply", next(PATCHES.glob(f"{number}-*.patch"))], cwd=tree, env=GIT_ENV, check=True)
         src = {name: (tree / name).read_text() for name in FILES}
         result = run(src, root / "real")
         print(result.stderr + result.stdout, end="")
