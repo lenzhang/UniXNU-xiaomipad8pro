@@ -5,8 +5,8 @@
 // MKBEventsRegister) and a user client that gives the unchanged libaks/MobileKeyBag each account's software keybag, a screen lock
 // that only the account's password opens, and key wrapping. Keys are wrapped in software, keyed from the platform identity, so the
 // keychain works and its items survive a restart. Nothing protects that identity: this offers no hardware data protection and must
-// not be taken for secure storage. An account's SecureToken (74..78, 84, 85; KeyStoreFileVault.h) is made of software keys too. No
-// volume is encrypted with it.
+// not be taken for secure storage. An account's SecureToken (74..78, 84, 85; KeyStoreFileVault.h) and its reference keys (43;
+// KeyStoreRefKey.h) are made of software keys too. No volume is encrypted with a SecureToken, and attestation stays unsupported.
 //
 // UniXNU-piano (package/AppleKeyStoreState/UPSTREAM): the service exists only with piano-aks=1 (native_aks_state_enabled; no
 // service at all otherwise), is named AppleKeyStore so libaks's first lookup (IOService:/IOResources/AppleKeyStore) finds it.
@@ -39,6 +39,7 @@
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
+//   43       aks_ref_key_*                         scalar in: bag; struct in and out: DER: a reference key (KeyStoreRefKey.h)
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
 //   160      aks_enable_cache_flow                 succeeds, no outputs
 //   74..78, 85, 84 op 3    aks_fv_*              an account's SecureToken (KeyStoreFileVault.h); 84 ops 16, 17: unsupported
@@ -62,6 +63,7 @@
 #include "KeyStoreDer.h"
 #include "KeyStoreFileVault.h"
 #include "KeyStorePassword.h"
+#include "KeyStoreRefKey.h"
 #include "KeyStoreUsers.h"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -75,7 +77,7 @@ constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSe
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelUnlockBag = 12, kSelLockBag = 13, kSelChangeSecret = 15;
 constexpr uint32_t kSelLockDeviceNow = 32, kSelSetConfiguration = 30, kSelInternalState = 142;
 constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelRefKey = 43, kSelCacheFlow = 160;
 constexpr uint32_t kSelConfiguration = 31;                             // aks_get_configuration
 constexpr int64_t kGracePeriodImmediate = 0;                           // seconds; kMaxGracePeriod would be "screen lock off"
 constexpr int64_t kConfigFlagGracePeriodSet = 1;
@@ -94,10 +96,11 @@ constexpr uint64_t kSystemHandle = 0;
 // Entitlements as com.apple.driver.AppleSEPKeyStore's clients hold them (the table and its holders: onepluspad-2pro-macos; secd's
 // is also in Apple's published securityd/entitlements.plist).
 constexpr uint32_t kCapKeys = 1, kCapBags = 2, kCapDevice = 4, kCapConfig = 8, kCapInfo = 16;
-constexpr uint32_t kCapFileVault = 32, kCapConsoleDomain = 64;
+constexpr uint32_t kCapFileVault = 32, kCapConsoleDomain = 64, kCapRefKeys = 128;
 struct ClientRule { const char *entitlement, *also; bool administrator; uint32_t caps; };
 constexpr ClientRule kClientPolicy[] = {
-    {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapKeys},      // secd, securityd_system, coreauthd, ctkd
+    {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapKeys | kCapRefKeys},   // secd, securityd_system, coreauthd, ctkd
+    {"com.apple.keystore.sik.access", nullptr, false, kCapRefKeys},             // ctkd, identityservicesd, akd
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapBags},   // applekeystored
     {"com.apple.keystore.device", nullptr, false, kCapDevice},                  // loginwindow, applekeystored
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},              // loginwindow
@@ -206,6 +209,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
     UserStates *fUsers = nullptr;
     IOLock *fConfigLock = nullptr;
+    InstallationSecret *fSecret = nullptr;
     StagingBag fStaging;
     uint32_t fCaps = 0, fUid = 0;
 
@@ -226,6 +230,13 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnNotPermitted;
         }
         return fUsers->open(uid) ? kIOReturnSuccess : kIOReturnNotPermitted;
+    }
+    IOReturn refKey(IOExternalMethodArguments *args) const {
+        if (!may(kCapRefKeys)) return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 1 || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+        RefOwner owner{0, fSecret};
+        const IOReturn rc = keyOwner(args->scalarInput[0], owner.uid);
+        return rc == kIOReturnSuccess ? refKeyCall(args, owner) : rc;
     }
 
     // The account a lock, unlock or change names: -3 the session's, -uid that one. uid 0 for -3 without a session.
@@ -482,6 +493,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             const IOReturn rc = may(kCapKeys) ? keyOwner(args->scalarInput[0], uid) : kIOReturnNotPermitted;
             return rc != kIOReturnSuccess ? rc : selector == kSelWrapKey ? wrapKey(args) : unwrapKey(args);
         }
+        case kSelRefKey: return refKey(args);
         case kSelBagUuid: return bagUuid(args);
         case kSelGeneration:
             if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) return kIOReturnBadArgument;
@@ -502,8 +514,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
 public:
-    void configure(UserStates *users, IOLock *configLock, uint32_t caps, uint32_t uid) {
+    void configure(UserStates *users, IOLock *configLock, InstallationSecret *secret, uint32_t caps, uint32_t uid) {
         fUsers = users;
+        fSecret = secret;
         fConfigLock = configLock;
         fCaps = caps;
         fUid = uid;
@@ -521,10 +534,12 @@ OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
     UserStates fUsers;
+    InstallationSecret fSecret;
     IOLock *fConfigLock = nullptr;
 
     void destroy() {
         fUsers.destroy();
+        fSecret.destroy();
         if (fConfigLock) { IOLockFree(fConfigLock); fConfigLock = nullptr; }
     }
     IOReturn open(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) {
@@ -532,7 +547,7 @@ class AppleKeyStore final : public IOService {
         if (!native_aks_state_enabled() || !out) { native_keyevents_open_refused(); return kIOReturnNotReady; }   // kept: start refuses first
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client) return kIOReturnNoMemory;
-        client->configure(&fUsers, fConfigLock, clientCaps(task, security), (uint32_t)kauth_getuid());
+        client->configure(&fUsers, fConfigLock, &fSecret, clientCaps(task, security), (uint32_t)kauth_getuid());
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release(); return kIOReturnError;
         }
@@ -546,7 +561,7 @@ public:
     bool init(OSDictionary *dictionary = nullptr) override {
         if (!IOService::init(dictionary)) return false;
         fConfigLock = IOLockAlloc();
-        if (fConfigLock && fUsers.init(this)) return true;
+        if (fConfigLock && fSecret.init() && fUsers.init(this)) return true;
         destroy();
         return false;
     }

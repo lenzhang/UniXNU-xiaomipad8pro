@@ -5,7 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace pianoaks { struct ShadowHash; }
+namespace pianoaks {
+struct ShadowHash;
+constexpr size_t kInstallationSecretBytes = 32;
+}
 
 extern "C" {
 void native_keyevents_open_refused(void);
@@ -21,4 +24,6 @@ bool native_aks_password_record(uint32_t uid, pianoaks::ShadowHash *hash);
 // only when the bytes have reached the volume.
 size_t native_aks_config_read(uint32_t uid, uint8_t *out, size_t capacity);
 bool native_aks_config_write(uint32_t uid, size_t offset, const uint8_t *bytes, size_t n);
+// This installation's random value, made when there is none (KeyStoreSecret.h). False when it is not safely on the volume.
+bool native_aks_installation_secret(uint8_t secret[pianoaks::kInstallationSecretBytes]);
 }

@@ -298,6 +298,8 @@ inline OSIterator *IOService::getMatchingServices(OSDictionary *matching) {
     return found;
 }
 
+// --- com.apple.kec.corecrypto: this system's own libcorecrypto, which exports the same functions ---
+extern "C" struct ccrng_state *ccrng(int *error);
 
 // --- libkern's SHA-512 ---
 constexpr size_t SHA512_DIGEST_LENGTH = CC_SHA512_DIGEST_LENGTH, SHA512_BLOCK_LENGTH = CC_SHA512_BLOCK_BYTES;

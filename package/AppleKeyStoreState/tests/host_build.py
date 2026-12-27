@@ -28,8 +28,17 @@ def shims(work):
 
 def build(work, sources, output, flags, package=PACKAGE):
     command = ["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", *flags, "-I", str(work / "shims"),
-               "-I", str(work), "-I", str(TESTS), "-I", str(package), *map(str, sources), "-o", str(output)]
+               "-I", str(work), "-I", str(TESTS), "-I", str(package), *map(str, sources), "-o", str(output),
+               # corecrypto (KeyStoreRefKey.h) is part of libSystem, but in no SDK library's list
+               "-Wl,-undefined,dynamic_lookup", "-framework", "Security", "-framework", "CoreFoundation"]
     return subprocess.run(command, capture_output=True, text=True)
+
+
+def peer(work):
+    """peer.cpp without the kernel double, whose headers would stand in for the system's."""
+    output = work / "peer.o"
+    subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O1", "-c", str(TESTS / "peer.cpp"), "-o", str(output)], check=True)
+    return output
 
 
 def account(uid, password, iterations=1000):

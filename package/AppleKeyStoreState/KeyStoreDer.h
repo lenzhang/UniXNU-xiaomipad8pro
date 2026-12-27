@@ -121,6 +121,50 @@ inline bool derNext(const Bytes &dictionary, size_t &at, DerItem &item) {
     at = end;
     return true;
 }
+// One key of a dictionary. False when it is malformed or has the key twice.
+inline bool derFind(const Bytes &dictionary, const char *name, bool &found, DerItem &value) {
+    DerItem item;
+    size_t at = 0;
+    found = false;
+    while (derNext(dictionary, at, item)) {
+        if (!item.is(name)) continue;
+        if (found) return false;
+        found = true;
+        value = item;
+    }
+    return at && at == dictionary.length;
+}
+// A dictionary in DER's order, as SwiftASN1 and ccder's canonical readers want it. tag 0x02: the integer; 0x04: content as an OCTET
+// STRING; 0: content is a whole value. Names are below 8 bytes, so an entry's first 13 bytes decide its place. 0 without room.
+struct DerField { const char *key; uint8_t tag; int64_t integer; Bytes content; };
+inline size_t encodeSortedSet(const DerField *fields, size_t count, uint8_t *out, size_t capacity) {
+    struct { uint8_t head[13], integer[8]; size_t headLength; Bytes content; } entries[8] = {};
+    size_t total = 0;
+    if (count > 8) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto &e = entries[i];
+        e.content = fields[i].tag == 0x02 ? Bytes{e.integer, derIntegerContent(fields[i].integer, e.integer)} : fields[i].content;
+        const size_t body = derSize(strlen(fields[i].key)) + (fields[i].tag ? derSize(e.content.length) : e.content.length);
+        DerWriter w{e.head, sizeof e.head};
+        w.put(0x30); w.len(body); w.item(0x0c, (const uint8_t *)fields[i].key, strlen(fields[i].key));
+        if (!w.ok) return 0;
+        e.headLength = w.n;
+        total += derSize(body);
+    }
+    DerWriter w{out, capacity};
+    w.put(0x31); w.len(total);
+    uint32_t written = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t least = count;
+        for (size_t j = 0; j < count; ++j)
+            if (!(written & 1u << j) && (least == count || memcmp(entries[j].head, entries[least].head, sizeof entries[j].head) < 0)) least = j;
+        written |= 1u << least;
+        w.put(entries[least].head, entries[least].headLength);
+        if (fields[least].tag) { w.put(fields[least].tag); w.len(entries[least].content.length); }
+        w.put(entries[least].content.data, entries[least].content.length);
+    }
+    return w.ok ? w.n : 0;
+}
 
 // SEQUENCE { OCTET STRING, ... } of exactly COUNT items, over all n bytes: what libaks's aks_fv_* calls send.
 inline bool derOctetSequence(const uint8_t *p, size_t n, Bytes *items, size_t count) {

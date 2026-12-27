@@ -5,10 +5,11 @@ Adapted from **yzddmr6/onepluspad-2pro-macos** (https://github.com/yzddmr6/onepl
 Copyright (c) 2026 yzddMr6 and contributors. Changes: Copyright (c) 2026 Leo Zhang.
 
 - Upstream paths: `drivers/common/platform/KeyStoreStandIn.cpp`; its host doubles `drivers/common/platform/tests/KeyStoreHostFixture.h`.
-- Piano destination: `package/AppleKeyStoreState/`: `KeyStoreFileVault.h`, `KeyStoreAcm.h`, `KeyStoreCall.h`,
+- Piano destination: `package/AppleKeyStoreState/`: `KeyStoreFileVault.h`, `KeyStoreAcm.h`, `KeyStoreCall.h`, `KeyStoreRefKey.h`, `KeyStoreSecret.h`,
   and parts of `NativeKeyStoreEvents.cpp`, `PianoKeyStore.cpp`, `KeyStoreCrypto.h`, `KeyStoreDer.h` and `tests/KeyStoreHost.h`.
 - Adaptation: one file per policy, Piano's per-account bags and board functions, its error codes for a closed bag and a missing
-  identity (`UPSTREAM`), tests rewritten. The blob formats are unchanged.
+  identity (`UPSTREAM`), tests rewritten. The blob formats are unchanged. No Apple code, header or table is copied: the corecrypto
+  functions are declared by hand.
 
 | Commit | Subject | What it gave |
 |---|---|---|
@@ -19,6 +20,11 @@ Copyright (c) 2026 yzddMr6 and contributors. Changes: Copyright (c) 2026 Leo Zha
 | `5aabfbfa73233b3a650e9b51f566c2e642af8724` | keystore: inject verified ACM passphrase and BootPolicy credentials | KeyStoreAcm.h: the two credentials |
 | `ed12fcd62766ffbbc469b1c7ecf546e521c5a48e` | keystore: one place writes the frame of an ACM credential | KeyStoreAcm.h: the command frame |
 | `129013f869e16678d20a91b9f33a8e2a1d578817` | keystore: name the user where AppleCredentialManager looks for it | KeyStoreAcm.h: the place of the user UUID |
+| `4c735967a8f38f4369dc6c7ba5047d7b06fd6ae4` | keystore: add software EC and Kyber/ML-KEM reference keys (selector 43) | KeyStoreRefKey.h: the key kinds, blob format, operations and corecrypto declarations |
+| `0d2219df44d44a9331058a9929a9dc2c5948cf28` | keystore: one walk over a DER dictionary | derNext and derFind in KeyStoreDer.h |
+| `c017fa07d6c6ea0a09fd70cc093be0ea95a5736c` | keystore: refuse a reference key whose access control cannot be checked | refUnconstrained in KeyStoreRefKey.h |
+| `b2f808c3b2c76b8a37d98af82e5c9c2f9c89fd84` | keystore: reference keys need a value only this installation has | KeyStoreSecret.h and native_aks_installation_secret in PianoKeyStore.cpp |
+| `e0115d5c0c054f9ac13c0728e9e662e2b212594d` | keystore: read a key's access control as the dictionary it is | refUnconstrained in KeyStoreRefKey.h |
 | `be95309bd54b9ae5ef6ebc83c285e14c6198663a` | keystore: open the account's keybag with the password that opens the device | already the rule of selector 9 here; checked, no code taken |
 | `e4a0c2484c64fa5be9835fcd70d0cfe6367a329b` | keystore: ask of a caller what AppleSEPKeyStore asks, and no more | the entitlement rows for filevault, access-keychain-keys and sik.access |
 | `ff9e80ece9b85e86cb12888af9e7ecc09c7735e5` | keystore: an account with a SecureToken owns the volume | kFvStateOwner in KeyStoreFileVault.h |

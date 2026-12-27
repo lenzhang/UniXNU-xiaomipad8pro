@@ -9,5 +9,6 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 python3 -I "$D/package/AppleKeyStoreState/tests/test_closed_boundary.py"
 python3 -I "$D/package/AppleKeyStoreState/tests/test_lifecycle.py"
 python3 -I "$D/package/AppleKeyStoreState/tests/test_securetoken.py"
+python3 -I "$D/package/AppleKeyStoreState/tests/test_refkeys.py"
 python3 "$D/tooling/k27/build-native-kext.py" AppleKeyStoreState "$D/package/AppleKeyStoreState/NativeKeyStoreEvents.cpp" \
   "$D/package/AppleKeyStoreState/PianoKeyStore.cpp" "$D/tooling/k27/NativeKextGlue.cpp" --obj "${K27_OBJ:-k27-native-obj}"

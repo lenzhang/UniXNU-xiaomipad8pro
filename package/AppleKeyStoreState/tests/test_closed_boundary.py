@@ -283,6 +283,7 @@ extern "C" bool native_aks_session_user(uint32_t *) { return false; }
 extern "C" bool native_aks_password_record(uint32_t, ShadowHash *) { return false; }
 extern "C" size_t native_aks_config_read(uint32_t, uint8_t *, size_t) { return 0; }
 extern "C" bool native_aks_config_write(uint32_t, size_t, const uint8_t *, size_t) { return false; }
+extern "C" bool native_aks_installation_secret(uint8_t *) { return false; }
 #include "config_reader.h"
 static std::string unhex(const char *s) {
     std::string out;

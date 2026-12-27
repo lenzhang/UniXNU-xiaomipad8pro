@@ -22,6 +22,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/random.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
@@ -30,6 +31,7 @@ using namespace pianoaks;
 namespace {
 constexpr char kUsersDirectory[] = "/private/var/db/dslocal/nodes/Default/users";
 constexpr char kConfigPath[] = "/private/var/db/piano-keystore-lock-delay.";   // and the uid
+constexpr char kSecretPath[] = "/private/var/db/piano-keystore-secret";
 constexpr size_t kMaxRecordBytes = 16u << 20;   // a record holds the account's picture; this only bounds the allocation
 constexpr size_t kDirectoryChunk = 8192;
 // The kernel's struct dirent (32-bit inode) and MNT_WAIT: sys/dirent.h and sys/mount.h are not in the kext SDK (tooling/k27).
@@ -191,6 +193,29 @@ bool native_aks_config_write(uint32_t uid, size_t offset, const uint8_t *bytes, 
     bool ok = rootFileSize(vp, 022, size, ctx) && transfer(UIO_WRITE, vp, (off_t)offset, copy, n, ctx) && !VNOP_FSYNC(vp, kSyncWait, ctx);
     error = vnode_close(vp, kMode, ctx);
     if (!ok || error) IOLog("AppleKeyStoreState: lock delay not saved: %s\n", ok ? "close" : "not a private file of root's, or write or sync");
+    return ok && !error;
+}
+// A shorter file is one whose making was cut short, and no key was made with it: the value is given out only after it reached the volume.
+bool native_aks_installation_secret(uint8_t secret[kInstallationSecretBytes]) {
+    constexpr int kMode = FREAD | FWRITE;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = NULLVP;
+    int error = vnode_open(kSecretPath, kMode | O_CREAT, 0600, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (error) {
+        IOLog("AppleKeyStoreState: installation secret: open %d\n", error);
+        return false;
+    }
+    uint64_t size = 0;
+    bool ok = rootFileSize(vp, 077, size, ctx) && size <= kInstallationSecretBytes;
+    if (ok && size < kInstallationSecretBytes) {
+        read_random(secret, kInstallationSecretBytes);
+        ok = transfer(UIO_WRITE, vp, 0, secret, kInstallationSecretBytes, ctx);
+    } else if (ok) {
+        ok = transfer(UIO_READ, vp, 0, secret, kInstallationSecretBytes, ctx);
+    }
+    ok = ok && !VNOP_FSYNC(vp, kSyncWait, ctx);   // also after a read: an earlier attempt may have written without reaching the volume
+    error = vnode_close(vp, kMode, ctx);
+    if (!ok || error) IOLog("AppleKeyStoreState: installation secret: %s\n", ok ? "close" : "not a private file of root's, or read, write or sync");
     return ok && !error;
 }
 void native_aks_opened(void) {

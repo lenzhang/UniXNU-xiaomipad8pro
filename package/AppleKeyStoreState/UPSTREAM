@@ -10,9 +10,10 @@ adapted from onepluspad-2pro-macos (github.com/yzddmr6/onepluspad-2pro-macos, BS
 contributors) at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/common/platform/KeyStoreStandIn.cpp and its
 KeyStoreHostFixture.h. KeyStoreConfig.h, KeyStoreBoard.h and tests/test_lifecycle.py, lifecycle.cpp and host_build.py are piano's.
 
-KeyStoreFileVault.h (SecureToken: 74..78, 84, 85), KeyStoreAcm.h (credentials for AppleCredentialManager) are adapted from the same
+KeyStoreFileVault.h (SecureToken: 74..78, 84, 85), KeyStoreAcm.h (credentials for AppleCredentialManager),
+KeyStoreRefKey.h (reference keys: 43) and KeyStoreSecret.h (the installation's secret) are adapted from the same
 file at the same commit. The commits they come from, and what each gave: NOTICE.full-keys-1227.md. The blobs are byte for byte the
-donor's formats. Their tests (tests/securetoken.cpp) are piano's.
+donor's formats. Their tests (tests/securetoken.cpp, refkeys.cpp, peer.cpp) are piano's.
 
 PianoKeyStore.cpp: piano's board functions for it (switch, identity, accounts, saved lock delay, census lines), following UniXNU-sheng's
 package/KeyStoreProbe.cpp (UniXNU-sheng 00ba909, BSD-2-Clause-Patent), as a kext of its own instead of kernel code.
@@ -53,11 +54,17 @@ Different from onepluspad-2pro-macos:
 - The lock delay is a root-only file per account with two slots, not NVRAM, which is RAM on most units (docs/identity.md section 11).
 - SecureToken operations need the entitlement com.apple.keystore.filevault alone, as at the donor's last revision. The service says
   so in its property SoftwareSecureToken. A lost identity answers kAksError there, as the donor's does.
+- Reference keys: a closed bag answers kIOReturnNotPermitted and a missing identity or installation secret kIOReturnNotReady, so a
+  key that will open later is never reported as damaged. The bag decides whose key it is, as for selectors 10 and 11; a daemon's -2 is
+  the system's bag. The installation's secret is /private/var/db/piano-keystore-secret (32 bytes, root only). A shorter file is one
+  whose making was cut short and is written again (donor: only an empty one).
 - Selectors 10 and 11 keep the older UniXNU blob format and key: every keychain item already saved stays readable.
 - Selector 23 stays open to every caller (donor: only with com.apple.keystore.device.uuid or keychain access).
 - An account with the empty password unlocks with it.
 
 What the software keys are not: no volume is encrypted with a SecureToken, no key is in a Secure Enclave and none can be attested.
+Attestation, the attested key type, biometric, passcode and application-password constraints and unknown options are refused, never
+answered with a success.
 
 What it does not do: a keychain blob names no account, so accounts are kept apart by entitlement, user id and bag state, not by
 cryptography; a locked screen leaves a logged-in account's keys usable; unlock attempts are not limited.
@@ -71,5 +78,6 @@ upstream's.
 The saved lock delay is /private/var/db/piano-keystore-lock-delay.<uid>. An earlier driver ignores it and the saved bags.
 
 The wrapped-blob format and the identity (unique-chip-id, the ADT's) must not change once keychain items exist: a different
-identity or format makes every item wrapped before it unreadable. SecureToken records depend on the same identity. Going back to a
-driver without 74..85 leaves records nobody can verify: switch the tokens off first (sysadminctl -secureTokenOff).
+identity or format makes every item wrapped before it unreadable. SecureToken records and reference keys depend on the same
+identity; reference keys also on the installation's secret, and are lost with it. Going back to a driver without 74..85 leaves
+records nobody can verify: switch the tokens off first (sysadminctl -secureTokenOff).
