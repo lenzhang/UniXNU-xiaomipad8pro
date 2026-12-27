@@ -2669,10 +2669,16 @@ static void testLinkRp()
     r.temps(30, 33, 31, -100);
     r.period();
     CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
-    // no Type-C reading: the row
+    // no Type-C reading: the attached source's last offer stands (ChargeSource.h SourceOffer), until VBUS goes
     r.havePort = false;
     r.period();
-    CHECK(r.d.last(PIANO_MCA_ICL) == 900);
+    CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
+    r.d.props[PIANO_MCA_BUS_VOLTAGE] = 0;
+    r.period();
+    r.d.props[PIANO_MCA_BUS_VOLTAGE] = 5231000;
+    r.period();
+    r.period();
+    CHECK(r.link.st.attached && r.d.last(PIANO_MCA_ICL) == 900);
   }
   // a PD source: its contract governs, the Rp is not used
   {
