@@ -9,6 +9,18 @@
 class DirectReach {
 public:
     using Found = DirectArgumentTextures::Found;
+    using Table = std::shared_ptr<native::ArgumentResources>;
+
+    // What equal declarations reach, for all the encoders and stages of the command buffer that made them.
+    struct Reached {
+        NSSet* declared;   // a copy: a pass adds what it reaches to its own
+        Found textures;    // without the declared ones
+        bool read = false, written = false;   // the command buffer uses them so (settleLookups)
+        // The complete tables of the kernels, by what they look up (directArgumentTables). Only those with nothing
+        // staged or decoded for one encoder.
+        std::array<Table, 8> tables;
+        uint64_t twins = 0, memory = 0, set = 0, queueSet = 0, surfaces = 0;   // of `textures`, for the statistics
+    };
 
     explicit DirectReach(const std::vector<DirectResidentSet>& sets)
     {
@@ -23,55 +35,96 @@ public:
                 _own = _resident.size();
         }
     }
-    // The textures an encoder that declared `declared` reaches without naming them. Valid until the next call.
-    const Found& through(NSSet* declared) const
+    // The textures an encoder that declared `declared` reaches without naming them.
+    Reached& through(NSSet* declared)
     {
-        if (!declared.count) {
-            count(_resident.begin(), _own, gDirectReach.impliedSet);
-            count(_resident.begin() + _own, _resident.size() - _own, gDirectReach.impliedQueueSet);
-            return _resident;
-        }
-        std::unordered_set<const void*> seen;
-        const auto wanted = [&](const void* texture) {
-            return ![declared containsObject:(__bridge id)texture] && seen.insert(texture).second;
+        size_t key = 0;
+        for (id object in declared)
+            key += std::hash<const void*>{}((__bridge const void*)object);
+        const auto [first, last] = _byDeclared.equal_range(key);
+        const auto known = std::find_if(first, last, [&](const auto& one) {
+            return declared.count == one.second->declared.count &&
+                   (!declared.count || [declared isEqualToSet:one.second->declared]);
+        });
+        auto& reached = known != last ? *known->second : *_byDeclared.emplace(key, &resolve(declared))->second;
+        const auto count = [](std::atomic<uint64_t>& cause, uint64_t many) {
+            if (many)
+                cause.fetch_add(many, std::memory_order_relaxed);
         };
-        _found.clear();
-        auto& textures = directArgumentTextures();
-        for (id object in declared)
-            if (directIsHeap(object))
-                textures.inHeap(object, wanted, _found);
-        const size_t members = _found.size();
-        for (id object in declared)
-            textures.sharing(directAllocationRange(object), wanted, _found);
-        for (size_t i = members; i < _found.size(); ++i) {
-            NAMDirectTexture* texture = _found[i];
-            const bool under = (texture.parentTexture && [declared containsObject:texture.parentTexture]) ||
-                               (texture.buffer && [declared containsObject:texture.buffer]);
-            count(_found.begin() + i, 1, under || ![texture directRange].surface ? gDirectReach.impliedMemory
-                                                                                  : gDirectReach.impliedTwin);
-        }
-        for (size_t i = 0; i < _resident.size(); ++i)
-            if (wanted((__bridge const void*)_resident[i])) {
-                _found.push_back(_resident[i]);
-                count(_found.end() - 1, 1, i < _own ? gDirectReach.impliedSet : gDirectReach.impliedQueueSet);
-            }
-        return _found;
+        count(gDirectReach.impliedTwin, reached.twins);
+        count(gDirectReach.impliedMemory, reached.memory);
+        count(gDirectReach.impliedSet, reached.set);
+        count(gDirectReach.impliedQueueSet, reached.queueSet);
+        count(gDirectReach.impliedSurface, reached.surfaces);
+        return reached;
     }
 
-private:
-    static void count(Found::const_iterator texture, size_t many, std::atomic<uint64_t>& cause)
+    // The samplers of the kernels: those that are live now, and any that was when a dispatch was recorded.
+    std::vector<native::ArgumentResources::State> samplers;
+    void addSamplers(const std::vector<native::ArgumentResources::State>& states)
     {
-        if (!many)
-            return;
-        cause.fetch_add(many, std::memory_order_relaxed);
-        for (; many; --many, ++texture)
-            if ([*texture directRange].surface)
-                directCount(gDirectReach.impliedSurface);
+        for (const auto& state : states)
+            if (_samplerSlots.insert(uint32_t(state.id)).second)   // a table has one ID of a slot (HandleTable.hpp)
+                samplers.push_back(state);
+    }
+    // The table a dispatch takes in place of the one it was recorded with.
+    std::unordered_map<const native::ArgumentResources*, Table> instead;
+
+private:
+    // One declared object: the textures placed in it, when it is a heap, and the others on its memory.
+    struct Allocation { Found members, sharing; };
+
+    const Allocation& on(id object)
+    {
+        const void* self = (__bridge const void*)object;   // alive: a Reached holds the set it is of
+        const auto [entry, fresh] = _allocations.try_emplace(self);
+        if (fresh) {
+            std::unordered_set<const void*> seen;
+            const auto wanted = [&](const void* texture) { return texture != self && seen.insert(texture).second; };
+            if (directIsHeap(object))
+                directArgumentTextures().inHeap(object, wanted, entry->second.members);
+            directArgumentTextures().sharing(directAllocationRange(object), wanted, entry->second.sharing);
+        }
+        return entry->second;
+    }
+    Reached& resolve(NSSet* declared)
+    {
+        auto& reached = _reached.emplace_back();
+        reached.declared = [declared copy];
+        std::unordered_set<const void*> seen;
+        const auto add = [&](NAMDirectTexture* texture, uint64_t Reached::*cause) {
+            const auto* key = (__bridge const void*)texture;
+            if ([reached.declared containsObject:texture] || !seen.insert(key).second)
+                return;
+            reached.textures.push_back(texture);
+            if (cause) {
+                ++(reached.*cause);
+                reached.surfaces += [texture directRange].surface != 0;
+            }
+        };
+        std::vector<const Allocation*> allocations;
+        for (id object in reached.declared)
+            allocations.push_back(&on(object));
+        for (const auto* allocation : allocations)
+            for (NAMDirectTexture* texture : allocation->members)
+                add(texture, nullptr);
+        for (const auto* allocation : allocations)
+            for (NAMDirectTexture* texture : allocation->sharing) {
+                const bool under = (texture.parentTexture && [reached.declared containsObject:texture.parentTexture]) ||
+                                   (texture.buffer && [reached.declared containsObject:texture.buffer]);
+                add(texture, under || ![texture directRange].surface ? &Reached::memory : &Reached::twins);
+            }
+        for (size_t i = 0; i < _resident.size(); ++i)
+            add(_resident[i], i < _own ? &Reached::set : &Reached::queueSet);
+        return reached;
     }
 
     Found _resident;   // on the memory of the sets, those of the command buffer first
     size_t _own = 0;
-    mutable Found _found;
+    std::deque<Reached> _reached;
+    std::unordered_multimap<size_t, Reached*> _byDeclared;
+    std::unordered_map<const void*, Allocation> _allocations;
+    std::unordered_set<uint32_t> _samplerSlots;
 };
 
 @implementation NAMDirectCommandBuffer (Residency)
@@ -135,20 +188,36 @@ private:
         return nullptr;
     const auto encoders = std::exchange(_encoderLookups, {});
     const auto passes = std::exchange(_passLookups, {});
-    const auto reach = std::make_shared<const DirectReach>(_commandResidency->resident);
+    const auto reach = std::make_shared<DirectReach>(_commandResidency->resident);
     // The passes added here count as recorded: they and the textures join what the command buffer uses.
     _active = true;
     std::unordered_map<const void*, bool> kept;   // written
-    const auto keep = [&](NAMDirectTexture* texture, bool writes) {
-        const auto [use, fresh] = kept.try_emplace((__bridge const void*)texture, writes);
-        if (fresh || (writes && !std::exchange(use->second, true)))
-            [self retainResource:texture usage:MTLResourceUsageRead | (writes ? MTLResourceUsageWrite : 0)];
+    const auto keep = [&](DirectReach::Reached& reached, bool writes) {
+        if (writes ? reached.written : reached.read)
+            return;
+        for (NAMDirectTexture* texture : reached.textures) {
+            const bool stores = writes && [texture shaderStorageWritable];
+            const auto [use, fresh] = kept.try_emplace((__bridge const void*)texture, stores);
+            if (fresh || (stores && !std::exchange(use->second, true)))
+                [self retainResource:texture usage:MTLResourceUsageRead | (stores ? MTLResourceUsageWrite : 0)];
+        }
+        reached.read = true;
+        reached.written = writes;
     };
     try {
+        if (!encoders.empty())
+            reach->addSamplers(directSamplerTable()->kernels);
+        for (const auto& encoder : encoders)
+            for (const native::ArgumentResources* last = nullptr; const auto& kernel : encoder->kernels)
+                if (kernel.found.get() != std::exchange(last, kernel.found.get()))
+                    reach->addSamplers(last->samplers);
         for (const auto& encoder : encoders)
             [self settleEncoder:*encoder reach:*reach keep:keep];
         for (const auto& pass : passes)
             [self settlePass:pass reach:*reach keep:keep];
+        for (auto& kernel : _kernelLookups)
+            if (const auto other = reach->instead.find(kernel.found.get()); other != reach->instead.end())
+                kernel.found = other->second;
     } catch (const std::exception& error) {
         [self fail:@(error.what())];
     }
@@ -162,31 +231,54 @@ private:
 // A kernel names the textures it takes from argument buffers by their handles, which nobody reads here. One that can
 // store to such a texture may store to every one it reaches that takes stores: the CPU, a later reader and the display
 // wait for it (trackRange:write:). The commands of an indirect command buffer may bring any kernel.
-- (void)settleEncoder:(DirectEncoderLookups&)lookups reach:(const DirectReach&)reach
-                 keep:(const std::function<void(NAMDirectTexture*, bool)>&)keep
+- (void)settleEncoder:(DirectEncoderLookups&)lookups reach:(DirectReach&)reach
+                 keep:(const std::function<void(DirectReach::Reached&, bool)>&)keep
 {
     auto& engine = *gDirectDeviceState->backend->compute;
     auto* encoder = [NAMDirectEncoder new];   // for its conversions only
     encoder.device = self.device;
     encoder->_commandBuffer = self;
+    std::vector<native::Engine::Batch::Dispatch*> dispatches;   // before addedPasses: takes _compute away
+    for (const auto& kernel : lookups.kernels)
+        dispatches.push_back(&(kernel.at.task == _computeTask ? _compute : kernel.at.task->batch).dispatches[kernel.at.dispatch]);
     std::vector<render::Blit> writebacks;
     auto before = [self addedPasses:[&] {
         directPendingLinearWritebacksList().clear();
         DirectLinearShadowScope shadows(lookups.shadows);
-        const DirectReach::Found* reached = nullptr;
+        DirectReach::Reached* reached = nullptr;
         NSSet* declared = nil;
-        for (auto& kernel : lookups.kernels) {
+        std::unordered_set<const native::ArgumentResources*> settled;
+        for (size_t i = 0; i < lookups.kernels.size(); ++i) {
+            const auto& kernel = lookups.kernels[i];
             if (!reached || kernel.declared != declared) {
                 reached = &reach.through(kernel.declared);
                 declared = kernel.declared;
             }
-            if (reached->empty())
-                continue;
-            for (NAMDirectTexture* texture : *reached)
-                keep(texture, kernel.writes && [texture shaderStorageWritable]);
+            keep(*reached, kernel.writes);
+            auto& dispatch = *dispatches[i];
             auto& uploads = kernel.at.task->uploads;
-            for (NAMDirectTexture* texture : *reached) {
-                directAddImage(encoder, *kernel.found, texture, engine, uploads, kernel.at.dispatch);
+            const unsigned tables = directArgumentTables(dispatch.pipeline);
+            const bool staged = !lookups.shadows.empty() ||
+                std::ranges::binary_search(uploads, kernel.at.dispatch, {}, &DirectTextureUpload::dispatch);
+            if (const auto& complete = reached->tables[tables]; complete && !staged) {
+                if (kernel.found != complete)
+                    reach.instead.emplace(kernel.found.get(), complete);
+                dispatch.arguments = complete;
+                continue;
+            }
+            auto found = kernel.found;
+            if (!settled.insert(found.get()).second) {
+                // An earlier dispatch has completed it with copies that were staged for that one.
+                found = std::make_shared<native::ArgumentResources>(*found);
+                std::unordered_set<uint64_t> added;
+                for (NAMDirectTexture* texture : reached->textures)
+                    added.insert([texture argumentID]);
+                std::erase_if(found->images, [&](const auto& image) { return added.contains(image.id); });
+                dispatch.arguments = found;
+            }
+            bool own = !staged;
+            for (NAMDirectTexture* texture : reached->textures) {
+                own &= directAddImage(encoder, *found, texture, engine, uploads, kernel.at.dispatch);
                 // The encoder shares one copy of a surface with narrow rows, filled for the kernel that bound it first.
                 // This one may run before that.
                 if (const auto shadow = lookups.shadows.find((__bridge const void*)texture); shadow != lookups.shadows.end())
@@ -195,19 +287,24 @@ private:
                                                                         shadow->second->storage.gpu_address())
                             upload.dispatch = kernel.at.dispatch;
             }
-            directSortImages(*kernel.found);
-            std::ranges::stable_sort(uploads, {}, &DirectTextureUpload::dispatch);
+            if (!reached->textures.empty()) {
+                directSortImages(*found);
+                std::ranges::stable_sort(uploads, {}, &DirectTextureUpload::dispatch);
+            }
+            if (tables & 2)
+                found->samplers = reach.samplers;
             for (auto& copy : takeDirectLinearWritebacks(kernel.writes))
                 writebacks.push_back(std::move(copy));
+            if (own)
+                reached->tables[tables] = std::move(found);
         }
         for (const auto& replay : lookups.replays) {
-            const auto& found = reach.through(replay.declared);
-            for (NAMDirectTexture* texture : found) {
-                keep(texture, [texture shaderStorageWritable]);
+            auto& found = reach.through(replay.declared);
+            keep(found, true);
+            for (NAMDirectTexture* texture : found.textures)
                 if (texture->backing)
                     directKernelTexture(encoder, texture, directShaderWritesCoded(texture));
-            }
-            [replay.encoder reach:found conversions:encoder->_conversions];
+            [replay.encoder reach:found.textures conversions:encoder->_conversions];
         }
     }];
     auto after = [self addedPasses:[&] {
@@ -226,8 +323,8 @@ private:
         lookups.last.task->cuts[lookups.last.dispatch].after.append(std::move(after));
 }
 // The draws read the textures only (gfx/air.rs refuses a storage texture in an argument buffer).
-- (void)settlePass:(const DirectPassLookups&)pass reach:(const DirectReach&)reach
-              keep:(const std::function<void(NAMDirectTexture*, bool)>&)keep
+- (void)settlePass:(const DirectPassLookups&)pass reach:(DirectReach&)reach
+              keep:(const std::function<void(DirectReach::Reached&, bool)>&)keep
 {
     auto* encoder = [NAMDirectEncoder new];   // for its conversions only
     encoder.device = self.device;
@@ -237,8 +334,9 @@ private:
         for (unsigned stage = 0; stage < 2; ++stage) {
             if (!pass.stages[stage])
                 continue;
-            for (NAMDirectTexture* texture : reach.through(pass.declared[stage])) {
-                keep(texture, false);
+            auto& reached = reach.through(pass.declared[stage]);
+            keep(reached, false);
+            for (NAMDirectTexture* texture : reached.textures) {
                 [pass.declared[stage] addObject:texture];
                 // The replay may stage a copy of it (declareIndirect:).
                 link.readsAttachment = link.readsAttachment || directOverlapsAny(pass.attachments, [texture directRange]);
