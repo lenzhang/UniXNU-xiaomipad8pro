@@ -257,6 +257,11 @@ the plain executor in float16 against float32: a text detector's scores are near
 same request; the first call after 30 s starts a new child, which has to pass the proof again. After 30 s without a call the child
 ends, so the DSP sleeps.
 
+An ML Program with several configurations (the text recognizers have 22, one for each width of a line) is a graph for each. The
+first request of a configuration is computed by the CPU child (`because=its configuration is being translated`) while its graph is
+read and built; the next ones run on the DSP. Six graphs of one program are held; the four configurations asked for last are read
+again when the program is loaded the next time. An Espresso network with several configurations stays on the CPU.
+
 By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the session and its proof alone.
 
 ## 8. Tests

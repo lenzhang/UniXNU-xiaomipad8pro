@@ -26,6 +26,8 @@
 // ANECORE_SIM_PROGRAMS (every model is created so many times, as by so many client processes), ANECORE_SIM_PROCEDURE:
 // the procedure a client asks for; ANECORE_SIM_SURF_PROCEDURE: the procedure whose tensors size (and fill) its surfaces
 // (default: the same; another one sends surfaces of the wrong size).
+// ANECORE_SIM_SHARE=N: one program, N clients: client k asks for its procedure k. ANECORE_SIM_AGAIN=LINE:TEXT: at the end the
+// first program is destroyed, created again and prepared, and the end waits until the core's state line has the text.
 // Requests: ANECORE_SIM_ROUNDS; the clients take turns, or with ANECORE_SIM_BURST each round is a request of every
 // client at the same time (the creates then also are). ANECORE_SIM_PAUSE_MS: before every round but the first.
 // ANECORE_SIM_IDLE=ROUND:MS[,ROUND:MS...] (up to 4): the client is away so long before that round (ROUND = the number of
@@ -91,6 +93,7 @@ typedef struct {
     const char *model;               // its cache identifier
     APProgram ports;
     uint8_t *req;
+    int procedure, surf_proc;
 } Client;
 
 typedef struct {
@@ -561,8 +564,9 @@ int main(int argc, char **argv)
     }
 
     // ---- every program as its client sees it
-    const int procedure = env_int("ANECORE_SIM_PROCEDURE", 0), answered = !strncmp(kase, "events-answered", 15), no_wait = !strncmp(kase, "no-wait", 7) || answered;
-    const int surf_proc = env_int("ANECORE_SIM_SURF_PROCEDURE", procedure);
+    const int share = env_int("ANECORE_SIM_SHARE", 0), answered = !strncmp(kase, "events-answered", 15), no_wait = !strncmp(kase, "no-wait", 7) || answered;
+    for (; clients < share && clients < kMaxClients; clients++) { s->client[clients] = s->client[0]; served++; }
+    for (int k = 0; k < clients; k++) { s->client[k].procedure = share ? k : env_int("ANECORE_SIM_PROCEDURE", 0); s->client[k].surf_proc = env_int("ANECORE_SIM_SURF_PROCEDURE", s->client[k].procedure); }
     const uint64_t cb_fn = 0x1b2587554ull, cb_ref = 0x600001234560ull;
     float *values[64] = {0};
     for (int k = 0; k < clients; k++) {
@@ -634,6 +638,8 @@ int main(int argc, char **argv)
         printf("unmap status=0x%x reply=%u\n", a->status, a->len);
 
         // Its request, with surfaces of its own (sized by surf_proc's tensors).
+        const int procedure = c->procedure, surf_proc = c->surf_proc;
+        if (procedure >= c->ports.n_proc || surf_proc >= c->ports.n_proc) { fprintf(stderr, "sim: no procedure %d\n", procedure); return 1; }
         const APProcedure *q = &c->ports.proc[procedure], *sp = &c->ports.proc[surf_proc];
         const int outputs = !strcmp(kase, "subset") ? 1 : q->n_out;
         for (int i = 0; i < procedure; i++) { c->base_in += c->ports.proc[i].n_in; c->base_out += c->ports.proc[i].n_out; }
@@ -652,11 +658,13 @@ int main(int argc, char **argv)
             s->surf[si].id = 0x190 + (uint32_t)si; s->surf[si].len = bytes; s->surf[si].bytes = malloc(bytes);
             memset(s->surf[si].bytes, 0xee, bytes);
             if (!side && i < 64 && !values[i]) {
-                values[i] = calloc(ap_count(p), sizeof(float));
+                size_t count = ap_count(p);                         // with ANECORE_SIM_SHARE: enough for any of the procedures
+                for (int j = 0; share && j < c->ports.n_proc; j++) if (i < c->ports.proc[j].n_in && ap_count(&c->ports.proc[j].port[i]) > count) count = ap_count(&c->ports.proc[j].port[i]);
+                values[i] = calloc(count, sizeof(float));
                 // An input that was named has to be there in full: a silent zero input would make every later comparison void.
                 if (6 + i < argc) {
                     FILE *f = fopen(argv[6 + i], "rb");
-                    if (!f || fread(values[i], sizeof(float), ap_count(p), f) != ap_count(p)) { fprintf(stderr, "sim: input %d (%s) missing or short\n", i, argv[6 + i]); return 1; }
+                    if (!f || fread(values[i], sizeof(float), count, f) != count) { fprintf(stderr, "sim: input %d (%s) missing or short\n", i, argv[6 + i]); return 1; }
                     fclose(f);
                 }
             }
@@ -692,7 +700,7 @@ int main(int argc, char **argv)
         for (int k = first; k <= last; k++) {
             Client *c = &s->client[k];
             if (!c->handle) continue;
-            const APProcedure *q = &c->ports.proc[procedure], *sp = &c->ports.proc[surf_proc];
+            const APProcedure *q = &c->ports.proc[c->procedure], *sp = &c->ports.proc[c->surf_proc];
             const int outputs = (int)g32(c->req + kAneReqOutputCount);
             for (int i = 0; i < q->n_in + outputs; i++) {
                 if (i < q->n_in) fill_input(s->surf[c->first_surf + i].bytes, &sp->port[i], values[i], 1 + (float)round / 8);
@@ -728,7 +736,7 @@ int main(int argc, char **argv)
             Client *c = &s->client[k];
             if (!c->handle) continue;
             const Answer *a = finish(s, c->id);
-            const APProcedure *q = &c->ports.proc[procedure];
+            const APProcedure *q = &c->ports.proc[c->procedure];
             const double took = (aw_now() - t0[k]) * 1e3;
             const uint64_t txn = g64(c->req + kAneReqTransaction), handle = g64(c->req + kAneReqHandle);
             if (took < fastest) fastest = took;
@@ -754,7 +762,7 @@ int main(int argc, char **argv)
     for (int k = 0; k < clients; k++) {
         const Client *c = &s->client[k];
         if (!c->handle) continue;
-        const APProcedure *q = &c->ports.proc[procedure];
+        const APProcedure *q = &c->ports.proc[c->procedure];
         for (int i = q->n_in; i < q->n_in + (int)g32(c->req + kAneReqOutputCount); i++, outputs++) {
             const int si = c->first_surf + i;
             uint64_t b = 0;
@@ -773,6 +781,17 @@ int main(int argc, char **argv)
     if (served) printf("surfaces still_mapped=%d outputs_untouched=%d of %d\n", still_mapped, untouched, outputs);
     if (getenv("ANECORE_SIM_FORGET"))
         for (const double end = aw_now() + kPatience; (state("files", " busy=") > 0 || state("files", " waiting=") > 0) && aw_now() < end;) turn(0.05);
+    if (getenv("ANECORE_SIM_AGAIN")) {
+        Client *c = &s->client[0];
+        uint8_t dir[kAneDirBytes] = {0};
+        printf("destroy status=0x%x\n", call(s, regular(kAneRegDestroy, c->out, 0x10, 0))->status);
+        u64(dir + kAneDirArgsAddr, kArgsAddr); u64(dir + kAneDirArgsLen, sizeof c->args); u64(dir + kAneDirOutAddr, kOutAddr); u64(dir + kAneDirOutLen, sizeof c->out);
+        printf("create status=0x%x again\n", call(s, regular(kAneRegCreate, dir, sizeof dir, 0))->status);
+        uint8_t prep[kAnePrepareBytes] = {0};
+        memcpy(prep + kAnePrepareHandle, c->out + kAneCreateOutHandle, 8);
+        call(s, regular(kAneRegPrepare, prep, sizeof prep, sizeof prep));
+        until(getenv("ANECORE_SIM_AGAIN"));
+    }
     ah_write_routes(g_core, stdout);
     if (report && asked) printf("rounds fastest_ms=%.3f slowest_ms=%.3f\n", fastest, slowest);
     for (int i = 0; i < 64; i++) free(values[i]);

@@ -20,6 +20,7 @@
 #include "anecpu.h"
 #include "anegraph.h"
 #include "anegraph_flat.h"
+#include "anemil.h"
 #include "anereader.h"
 #ifdef PIANO_ANE_SELFCHECK
 #include "tests/anecompare.h"
@@ -27,6 +28,7 @@
 
 enum { kLongestRun = 600 };          // seconds: the transport lets no caller wait longer
 enum { kMaxPrograms = 256, kMaxRoutes = 512, kMaxClients = 64, kCopyBytes = 1 << 20 };
+enum { kMostGraphs = 6, kRecent = 4 };      // configurations of one program that are held for the DSP; that are remembered for its next load
 
 enum { kNowhere, kCPU, kDSP };
 enum { kFromGraph, kFromMil, kFromCompiled };       // the compiler's input graph, an ML Program's model.mil, a compiled file
@@ -49,6 +51,7 @@ typedef struct {
     char because[200];               // why the last request ran on the CPU
     AWHold dsp_hold;
     AWHold proof;                    // failures that say nothing certain about the program: a child that ended or hung
+    int recent[kRecent];             // of a program with configurations: the ones asked for last, + 1
 } Route;
 
 // One procedure: a configuration of the network with its own tensors.
@@ -57,6 +60,13 @@ typedef struct {
     AWProgram *cpu, *alone;
     int first_in, first_out;         // its first symbols
     AWHold hold;                     // failures in this procedure alone (its own proven-child program)
+    AGGraph *graph;                  // our own reading, for the DSP. NULL: the CPU computes it
+    int *graph_in, *graph_out;       // graph port of each tensor
+    AWProgram *dsp;                  // NULL without a DSP or a graph
+    int asked;                       // its graph is being read, or was: once, whatever came of it
+    unsigned used;                   // when it was asked for last, by the program's count
+    int warming;
+    char because[200];               // why it has no graph
 } Procedure;
 
 struct Work;
@@ -70,12 +80,11 @@ typedef struct Program {
     int n_in, n_out;                 // symbols of all procedures
     int least;                       // the procedure with the smallest inputs
     int route;
-    AGGraph *graph;                  // our own reading, for the DSP. NULL: the CPU computes it
-    int *graph_in, *graph_out;       // graph port of each tensor
-    AWProgram *dsp;                  // NULL without a DSP or a graph
+    char *folder;                    // of a program with configurations: its entry's path. Their graphs are read when they are asked
+    ASRights rights;                 // for (translate()), with the rights of the process that loaded the program
+    unsigned uses;                   // requests taken
     unsigned served;                 // requests answered
     int place;                       // where the last one ran
-    int warming;
 } Program;
 
 // Something pending. call is first: the children's functions get it back as this.
@@ -113,6 +122,8 @@ typedef struct {
     ASClient client;
     char identity[kAneCreateArgsIdentityText + 1], cache_id[130];
     int want_graph, failed;          // want_graph: there is a DSP
+    int first;                       // of a program with configurations: the one to read now, -1: none
+    char folder[1700];               // its entry's path
     int compiled;                    // compiled ahead of time (as_resolve)
     char reason[200], source[1100], because[200];
     APProgram ports;
@@ -121,6 +132,18 @@ typedef struct {
     ASOpened opened;                 // the identity the kernel reported while the model's files were opened (as_open_model)
     char program_file[kAneCreateArgsText];   // NUL-terminated (create); the last member, so that a sanitizer sees a read past it
 } Reading;
+
+// The graph of one configuration, read while the program is in use.
+typedef struct {
+    ARJob job;
+    Program *p;                      // not the thread's
+    int proc;
+    char key[130], folder[1700], name[128];
+    ASRights rights;
+    ASOpened opened;
+    AGGraph *graph;
+    char because[200];
+} Translating;
 
 typedef struct { ARJob job; ASConfig store; } Cleaning;
 
@@ -180,12 +203,16 @@ static void wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static void *zeroed(size_t n, size_t size) { return calloc(n ? n : 1, size); }
 
+static void drop_graph(Procedure *q)
+{
+    aw_remove(q->dsp); ag_free(q->graph); free(q->graph_in); free(q->graph_out);
+    q->dsp = NULL; q->graph = NULL; q->graph_in = q->graph_out = NULL; q->asked = 0;
+}
+
 static void free_program(Program *p)
 {
-    aw_remove(p->dsp);
-    for (int i = 0; p->proc && i < p->ports.n_proc; i++) { aw_remove(p->proc[i].cpu); aw_remove(p->proc[i].alone); }
-    ag_free(p->graph);
-    free(p->graph_in); free(p->graph_out); free(p->proc);
+    for (int i = 0; p->proc && i < p->ports.n_proc; i++) { drop_graph(&p->proc[i]); aw_remove(p->proc[i].cpu); aw_remove(p->proc[i].alone); }
+    free(p->folder); free(p->proc);
     ap_free(&p->ports);
     ac_release(&p->network);
     if (p->entry[0]) as_release(p->entry);
@@ -198,6 +225,7 @@ static void drop_program(Program *p)
     p->handle = 0;
     if (!p->users) free_program(p);
 }
+static void leave(Program *p) { if (!--p->users && !p->handle) free_program(p); }
 
 static Program *new_program(AHCore *c)
 {
@@ -354,7 +382,7 @@ static void free_work(Work *w)
 {
     AHCore *c = w->c;
     for (Work **at = &c->work; *at; at = &(*at)->next) if (*at == w) { *at = w->next; break; }
-    if (w->p && !--w->p->users && !w->p->handle) free_program(w->p);
+    if (w->p) leave(w->p);
     free(w->map); free(w->port); free(w->kept); free(w);
 }
 
@@ -377,6 +405,15 @@ static double input_count(const APProcedure *q)
     double n = 0;
     for (int i = 0; i < q->n_in; i++) n += (double)ap_net_count(&q->port[i]);
     return n;
+}
+
+static AGGraph *read_configuration(const char *entry, const char *name, const AGOpeners *openers, char *because, size_t n)
+{
+    char table[1800], err[200] = "";
+    snprintf(table, sizeof table, "%s/%s", entry, kAGTableName);
+    AGGraph *g = ag_load_table(table, name, openers, err, sizeof err);
+    if (!g) snprintf(because, n, "not translated: %.170s", err);
+    return g;
 }
 
 // On a reader's thread: everything a program needs from files.
@@ -403,7 +440,12 @@ static void read_program(ARJob *job)
     // Our own reading of the network, for the DSP. Without it (the reason goes to the route) the program runs on the CPU.
     if (!r->want_graph) return;
     if (r->compiled) snprintf(r->because, sizeof r->because, "not translated: compiled ahead of time");
-    else if (r->ports.n_proc != 1) snprintf(r->because, sizeof r->because, "not translated: %d configurations", r->ports.n_proc);
+    else if (r->ports.n_proc != 1 && r->ports.is_mil) {
+        // Every configuration is a graph of its own. The one the program was asked for last time is read now, any other when
+        // it is asked for: a text recognizer has 22, and a line of text uses one.
+        snprintf(r->folder, sizeof r->folder, "%s", entry);
+        if (r->first >= 0 && r->first < r->ports.n_proc) r->graph = read_configuration(entry, r->ports.proc[r->first].name, &openers, r->because, sizeof r->because);
+    } else if (r->ports.n_proc != 1) snprintf(r->because, sizeof r->because, "not translated: %d configurations", r->ports.n_proc);
     else if (!(r->graph = ag_load_with(entry, &openers, err, sizeof err))) snprintf(r->because, sizeof r->because, "not translated: %.170s", err);
 }
 
@@ -450,20 +492,94 @@ static int graph_port(const AGGraph *g, const APPort *t)
 static void write_flat(void *ctx, void *block) { ag_flat_write(ctx, block); }
 
 // After the proof, which says what shapes the outputs have.
-static void add_dsp(AHCore *c, Program *p, Route *rt)
+static void add_dsp(AHCore *c, Program *p, Route *rt, int k)
 {
-    const APProcedure *q = &p->ports.proc[0];
-    AGGraph *g = p->graph;
-    if (!g) return;
+    const APProcedure *q = &p->ports.proc[k];
+    Procedure *at_k = &p->proc[k];
+    AGGraph *g = at_k->graph;
+    if (!g || at_k->dsp) return;
     int ok = ag_input_count(g) == q->n_in && ag_output_count(g) == q->n_out;
-    p->graph_in = zeroed((size_t)q->n_in, sizeof *p->graph_in); p->graph_out = zeroed((size_t)q->n_out, sizeof *p->graph_out);
+    at_k->graph_in = zeroed((size_t)q->n_in, sizeof *at_k->graph_in); at_k->graph_out = zeroed((size_t)q->n_out, sizeof *at_k->graph_out);
     for (int i = 0; ok && i < q->n_in + q->n_out; i++) {
-        const int at = p->graph_in && p->graph_out ? graph_port(g, &q->port[i]) : -1;
-        if (at < 0) ok = 0; else if (i < q->n_in) p->graph_in[i] = at; else p->graph_out[i - q->n_in] = at;
+        const int at = at_k->graph_in && at_k->graph_out ? graph_port(g, &q->port[i]) : -1;
+        if (at < 0) ok = 0; else if (i < q->n_in) at_k->graph_in[i] = at; else at_k->graph_out[i - q->n_in] = at;
     }
-    if (!ok) { snprintf(rt->because, sizeof rt->because, "not translated: its tensors differ"); ag_free(g); p->graph = NULL; return; }
+    if (!ok) {
+        snprintf(at_k->because, sizeof at_k->because, "not translated: its tensors differ");
+        memcpy(rt->because, at_k->because, sizeof rt->because);
+        ag_free(g); at_k->graph = NULL;
+        return;
+    }
     const AWSpec spec = {.job_bytes = ag_flat_bytes(g), .in_bytes = ag_flat_port(g, 0, q->n_in), .out_bytes = ag_flat_port(g, 1, q->n_out), .write_job = write_flat, .ctx = g, .build_limit_s = 3 * c->dsp_limit};
-    p->dsp = aw_add(c->worker[kSession], &spec, &rt->dsp_hold);
+    at_k->dsp = aw_add(c->worker[kSession], &spec, &rt->dsp_hold);
+}
+
+// ---- the configurations of one program
+
+static void read_one(ARJob *job)
+{
+    Translating *t = (Translating *)job;
+    const AGOpeners openers = {as_open_weights, as_open_model, &t->rights};
+    t->graph = read_configuration(t->folder, t->name, &openers, t->because, sizeof t->because);
+}
+static void drop_translating(ARJob *job) { Translating *t = (Translating *)job; ag_free(t->graph); free(t); }
+
+// Something of configuration k is still to be computed.
+static int in_use(const AHCore *c, const Program *p, int k)
+{
+    for (const Work *w = c->work; w; w = w->next) if (w->p == p && w->proc == k && w->kind != kCreate) return 1;
+    return 0;
+}
+
+// Has the graph of configuration k read; have_translated() takes it. Past kMostGraphs the one not asked for the longest goes.
+static void translate(AHCore *c, Program *p, int k)
+{
+    Procedure *q = &p->proc[k];
+    int held = 0, oldest = -1;
+    if (!p->folder || q->asked || !c->worker[kSession] || aw_outlook(c->worker[kSession]) == -2) return;
+    for (int i = 0; i < p->ports.n_proc; i++) {
+        const Procedure *o = &p->proc[i];
+        if (!o->asked || o->because[0]) continue;
+        held++;
+        if (o->graph && !in_use(c, p, i) && (oldest < 0 || o->used < p->proc[oldest].used)) oldest = i;
+    }
+    if (held >= kMostGraphs && oldest < 0) return;
+    Translating *t = calloc(1, sizeof *t);
+    if (!t) return;
+    if (held >= kMostGraphs) drop_graph(&p->proc[oldest]);
+    t->job = (ARJob){.key = t->key, .work = read_one, .drop = drop_translating};
+    t->p = p; t->proc = k; t->rights = p->rights; t->rights.opened = &t->opened;
+    memcpy(t->key, p->entry, sizeof t->key);
+    snprintf(t->folder, sizeof t->folder, "%s", p->folder);
+    snprintf(t->name, sizeof t->name, "%s", p->ports.proc[k].name);
+    q->asked = 1;
+    p->users++;
+    ar_add(c->reader, &t->job);
+}
+
+static void warm_one(AHCore *c, Program *p, int k, AWProgram *to);
+static void have_translated(AHCore *c, Translating *t)
+{
+    Program *p = t->p;
+    Procedure *q = &p->proc[t->proc];
+    if (t->opened.wrong) snprintf(q->because, sizeof q->because, "not translated: the identity its files were opened with");
+    else if (!t->graph) memcpy(q->because, t->because, sizeof q->because);
+    else if (p->handle) {
+        q->graph = t->graph; t->graph = NULL;
+        add_dsp(c, p, &c->route[p->route], t->proc);
+        warm_one(c, p, t->proc, q->dsp);                      // so that the next request does not wait for the build
+    }
+    ag_free(t->graph);
+    free(t);
+    leave(p);
+}
+
+static void remember(Route *rt, int k)
+{
+    int i = 0;
+    while (i < kRecent - 1 && rt->recent[i] != k + 1) i++;
+    for (; i; i--) rt->recent[i] = rt->recent[i - 1];
+    rt->recent[0] = k + 1;
 }
 
 // The end of a create, now or after the proof: why empty = served.
@@ -481,7 +597,7 @@ static void end_create(AHCore *c, Work *w, uint32_t status, const char *why)
     c->tracing = w->traced;
     if (!reason[0] && w->open) {
         uint8_t out[kAneCreateOutBytes] = {0};
-        add_dsp(c, p, rt);
+        for (int k = 0; k < p->ports.n_proc; k++) add_dsp(c, p, rt, k);
         wr64(out + kAneCreateOutHandle, c->next_handle);
         wr32(out + kAneCreateOutInputs, (uint32_t)p->n_in);
         wr32(out + kAneCreateOutOutputs, (uint32_t)p->n_out);
@@ -489,6 +605,7 @@ static void end_create(AHCore *c, Work *w, uint32_t status, const char *why)
         trace_blob(c, &w->r, "out", out, sizeof out);
         if (copy_out(c, &w->r, w->out_addr, out, sizeof out)) { snprintf(reason, sizeof reason, "cannot write the create output"); status = kAneUnsupported; }
         else p->handle = c->next_handle++;
+        for (int i = 0; p->handle && p->folder && i < kRecent; i++) if (rt->recent[i] > 0 && rt->recent[i] <= p->ports.n_proc) translate(c, p, rt->recent[i] - 1);
     }
     snprintf(rt->reason, sizeof rt->reason, "%s", reason);
     say(c, "create pid=%d process=%s id=%.16s status=0x%x handle=0x%llx ms=%.0f %s%s", w->r.pid, w->r.process, rt->cache_id, reason[0] ? status : 0, (unsigned long long)p->handle,
@@ -621,6 +738,7 @@ static void create(AHCore *c, const AHRequest *r)
     read->client = (ASClient){pid, read->identity, as_rights_of(pid), read->program_file};
     read->client.rights.opened = &read->opened;
     read->want_graph = aw_outlook(c->worker[kSession]) != -2;
+    read->first = rt->recent[0] - 1;
     free(args);
     ar_add(c->reader, &read->job);
     return;
@@ -639,7 +757,7 @@ static void have_read(AHCore *c, Reading *r)
     Program *p = w->p;
     Route *rt = &c->route[p->route];
     char reason[200];
-    p->ports = r->ports; p->network = r->network; p->graph = r->graph;
+    p->ports = r->ports; p->network = r->network;
     memcpy(p->entry, r->cache_id, sizeof p->entry);
     rt->origin = r->compiled ? kFromCompiled : r->ports.is_mil ? kFromMil : kFromGraph;
     if (r->compiled) {
@@ -659,6 +777,13 @@ static void have_read(AHCore *c, Reading *r)
     else if (o->opens && uid == 0) say(c, "model opens: helper uid=0, the client is root too: files opened with its own identity");
     else if (o->opens) say(c, "model opens: helper uid=%u, no file opened as the client: the identity switch failed", me);
     const int failed = r->failed || o->wrong || add_procedures(c, p, reason, sizeof reason);
+    if (!failed && r->folder[0]) {
+        p->folder = strdup(r->folder);
+        p->rights = r->client.rights; p->rights.opened = NULL;
+        if (r->first >= 0 && r->first < p->ports.n_proc) { p->proc[r->first].asked = 1; memcpy(p->proc[r->first].because, r->because, sizeof r->because); }
+    }
+    if (!failed && r->graph) { p->proc[p->folder ? r->first : 0].graph = r->graph; r->graph = NULL; }
+    ag_free(r->graph);
     free(r);
     if (failed) { end_create(c, w, kAneUnsupported, reason); return; }
     if (p->network.proven) w->proc = p->ports.n_proc;       // nothing to find out: answered at once
@@ -773,7 +898,7 @@ static void end_request(AHCore *c, Work *w, uint32_t status, int place, const ch
     if (status != kAneOK) { rt->failed_requests++; say(c, "request pid=%d process=%s handle=0x%llx status=0x%x %s", r->pid, r->process, (unsigned long long)rd64(r->inl + kAneReqHandle), status, why); }
     else {
         // Where it ran: into the program's route, and into the log for a program's first requests and every change.
-        rt->dsp = aw_info(p->dsp);
+        rt->dsp = aw_info(p->proc[w->proc].dsp);
         rt->dsp.because = NULL;                               // it belongs to the session
         if (place == kDSP) rt->because[0] = 0; else if (w->because[0]) snprintf(rt->because, sizeof rt->because, "%s", w->because);
         rt->place = place; rt->ran[place]++; rt->seconds[place] += w->call.seconds;
@@ -804,7 +929,8 @@ static void end_request(AHCore *c, Work *w, uint32_t status, int place, const ch
 static void fill_dsp(AWCall *call, void *in)
 {
     const Work *w = (Work *)call;
-    for (int k = 0; w->open && k < w->n_in; k++) ap_load(tensor(w, k), surface(w, k), (float *)(void *)((char *)in + ag_flat_port(w->p->graph, 0, w->p->graph_in[w->port[k]])));
+    const Procedure *q = &w->p->proc[w->proc];
+    for (int k = 0; w->open && k < w->n_in; k++) ap_load(tensor(w, k), surface(w, k), (float *)(void *)((char *)in + ag_flat_port(q->graph, 0, q->graph_in[w->port[k]])));
 }
 static void fill_cpu(AWCall *call, void *in)
 {
@@ -814,9 +940,9 @@ static void fill_cpu(AWCall *call, void *in)
 
 static const float *output_of(const Work *w, int port, int place)
 {
-    const Program *p = w->p;
-    const APProcedure *q = &p->ports.proc[w->proc];
-    if (place == kDSP) return (const float *)(const void *)((const char *)aw_output(p->dsp) + ag_flat_port(p->graph, 1, p->graph_out[port - q->n_in]));
+    const APProcedure *q = &w->p->ports.proc[w->proc];
+    const Procedure *d = &w->p->proc[w->proc];
+    if (place == kDSP) return (const float *)(const void *)((const char *)aw_output(d->dsp) + ag_flat_port(d->graph, 1, d->graph_out[port - q->n_in]));
     return (const float *)aw_output(w->call.program) + ac_output_at(q, port - q->n_in);
 }
 
@@ -830,11 +956,12 @@ static int self_check(AHCore *c, Work *w, int place)
 {
     Program *p = w->p;
     const APProcedure *q = &p->ports.proc[w->proc];
+    const Procedure *d = &p->proc[w->proc];
     if (place == kDSP) {
         if (p->place == kDSP || w->kept) return 0;
-        const size_t bytes = ag_flat_port(p->graph, 1, ag_output_count(p->graph));
+        const size_t bytes = ag_flat_port(d->graph, 1, ag_output_count(d->graph));
         if (!(w->kept = malloc(bytes))) return 0;
-        memcpy(w->kept, aw_output(p->dsp), bytes);
+        memcpy(w->kept, aw_output(d->dsp), bytes);
         w->kept_s = w->call.seconds;
         w->stage = kTryCPU;
         next_stage(c, w);
@@ -842,7 +969,7 @@ static int self_check(AHCore *c, Work *w, int place)
     }
     for (int i = 0; w->kept && i < q->n_out; i++) {
         const APPort *t = &q->port[q->n_in + i];
-        const AGDistance f = ag_distance(output_of(w, q->n_in + i, kCPU), w->kept + ag_flat_port(p->graph, 1, p->graph_out[i]) / sizeof(float), ap_count(t));
+        const AGDistance f = ag_distance(output_of(w, q->n_in + i, kCPU), w->kept + ag_flat_port(d->graph, 1, d->graph_out[i]) / sizeof(float), ap_count(t));
         say(c, "selfcheck %s handle=0x%llx id=%.16s output=%s max=%.4g max_diff=%.4g cosine=%.6f", f.cosine >= kAGCosine || f.diff < 0x1p-25f ? "PASS" : "FAIL",
             (unsigned long long)p->handle, c->route[p->route].cache_id, t->name, f.top, f.diff, f.cosine);
     }
@@ -872,7 +999,7 @@ static void ran(AWCall *call, int result, const char *text)
         for (int k = w->n_in; k < w->n_in + w->n_out; k++) {
             const float *from = output_of(w, w->port[k], place);
 #ifdef PIANO_ANE_SELFCHECK
-            if (w->kept) from = w->kept + ag_flat_port(w->p->graph, 1, w->p->graph_out[w->port[k] - w->p->ports.proc[w->proc].n_in]) / sizeof(float);
+            if (w->kept) from = w->kept + ag_flat_port(w->p->proc[w->proc].graph, 1, w->p->proc[w->proc].graph_out[w->port[k] - w->p->ports.proc[w->proc].n_in]) / sizeof(float);
 #endif
             ap_store(tensor(w, k), from, surface(w, k));
         }
@@ -900,11 +1027,15 @@ static void next_stage(AHCore *c, Work *w)
     Procedure *q = &p->proc[w->proc];
     const double seconds = p->ports.proc[w->proc].seconds, limit = c->cpu_limit + 20 * seconds;
     if (!w->open) w->stage = kNoMore;                          // nobody waits for it
+    if (w->stage == kTryDSP && p->folder && !q->dsp) {         // its first request runs on the CPU, the next ones find the graph
+        translate(c, p, w->proc);
+        snprintf(w->because, sizeof w->because, "%s", q->because[0] ? q->because : q->asked ? "its configuration is being translated" : "not translated: too many configurations in use");
+    }
     for (; w->stage < kNoMore; w->stage++) {
-        AWProgram *to = w->stage == kTryDSP ? p->dsp : w->stage == kTryCPU ? q->cpu : q->alone;
+        AWProgram *to = w->stage == kTryDSP ? q->dsp : w->stage == kTryCPU ? q->cpu : q->alone;
         w->call = (AWCall){.fill = w->stage == kTryDSP ? fill_dsp : fill_cpu, .done = ran, .limit_s = w->stage == kTryDSP ? c->dsp_limit : limit < kLongestRun ? limit : kLongestRun};
         if (to && !aw_call(to, &w->call)) return;
-        if (w->stage == kTryDSP && p->dsp) snprintf(w->because, sizeof w->because, "%s", aw_info(p->dsp).because);
+        if (w->stage == kTryDSP && q->dsp) snprintf(w->because, sizeof w->because, "%s", aw_info(q->dsp).because);
     }
     char why[200];
     snprintf(why, sizeof why, "not computed: %.180s", w->because);
@@ -957,6 +1088,8 @@ static void request(AHCore *c, const AHRequest *r)
         const uint64_t span = ap_span(t), room = s->base_offset > s->length ? 0 : s->length - s->base_offset;
         if (!span || span > room) { snprintf(why, sizeof why, "surface for %.100s holds %llu bytes, tensor needs %llu", t->name, (unsigned long long)room, (unsigned long long)span); goto refused; }
     }
+    p->proc[proc].used = ++p->uses;
+    if (p->folder) remember(&c->route[p->route], (int)proc);
     next_stage(c, w);
     return;
 refused:
@@ -977,17 +1110,23 @@ static void warm(AWCall *call, int result, const char *text)
 {
     Work *w = (Work *)call;
     (void)result; (void)text;
-    w->p->warming = 0;
+    w->p->proc[w->proc].warming = 0;
     free_work(w);
+}
+static void warm_one(AHCore *c, Program *p, int k, AWProgram *to)
+{
+    Work *w = to && !p->proc[k].warming ? new_work(c, NULL, kWarm, p) : NULL;
+    if (!w) return;
+    w->proc = k;
+    p->proc[k].warming = 1;
+    w->call = (AWCall){.done = warm};
+    if (aw_call(to, &w->call)) warm(&w->call, kAWLost, "");
 }
 static void warm_up(AHCore *c, Program *p)
 {
-    AWProgram *to = aw_usable(p->dsp) ? p->dsp : p->ports.n_proc == 1 ? p->proc[0].cpu : NULL;       // of several configurations the next one is not known
-    Work *w = to && !p->warming ? new_work(c, NULL, kWarm, p) : NULL;
-    if (!w) return;
-    p->warming = 1;
-    w->call = (AWCall){.done = warm};
-    if (aw_call(to, &w->call)) warm(&w->call, kAWLost, "");
+    if (p->ports.n_proc == 1) { warm_one(c, p, 0, aw_usable(p->proc[0].dsp) ? p->proc[0].dsp : p->proc[0].cpu); return; }
+    // Of several configurations: those that are asked for again and again.
+    for (int k = 0; k < p->ports.n_proc; k++) if (aw_usable(p->proc[k].dsp)) warm_one(c, p, k, p->proc[k].dsp);
 }
 
 // ---- the calls
@@ -1013,7 +1152,7 @@ int ah_poll(AHCore *c)
     enum { kEvery = 3, kMore = 30 };                          // seconds: a caller's deadline is moved on while its work is in hand
     int moved = 0;
     for (ARJob *job; (job = ar_take(c->reader)); moved = 1) {
-        if (job->work == read_program) have_read(c, (Reading *)job); else { free(job); c->cleaning = 0; clean_store(c); }
+        if (job->work == read_program) have_read(c, (Reading *)job); else if (job->work == read_one) have_translated(c, (Translating *)job); else { free(job); c->cleaning = 0; clean_store(c); }
     }
     for (int i = 0; i < kWorkers; i++) moved |= aw_poll(c->worker[i]);
     const double now = aw_now();

@@ -11,6 +11,7 @@ import math
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -894,7 +895,7 @@ class Core(unittest.TestCase):
             (root / "out").mkdir()
         return h1 + "_" + h2, bundle
 
-    def flex_program(self, root, widths=(8, 16)):
+    def flex_program(self, root, widths=(8, 16), **more):
         """An ML Program with one procedure main_ane_<w> per width (flexible [1, 2, 4, ?], x doubled); its model.mil
         has two functions, main (second) and helper (first)."""
         root = Path(root)
@@ -902,7 +903,7 @@ class Core(unittest.TestCase):
         (bundle / "weights").mkdir(parents=True)
         (bundle / "analytics").mkdir()
         (bundle / "coremldata.bin").write_bytes(b"x")
-        (bundle / "model.mil").write_text(mil.flex_model(widths=widths))
+        (bundle / "model.mil").write_text(mil.flex_model(widths=widths, **more))
         ports = [mil.descriptor(n, (1, 2, 4, w), out, "fp16", procedure="main_ane_%d" % w) for w in widths for n, out in (("x", False), ("y@output", True))]
         src = str(bundle / "model.mil")
         h1, h2 = sha(src), sha(KEY)

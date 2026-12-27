@@ -410,7 +410,7 @@ AGGraph *ag_load_with(const char *dir, const AGOpeners *openers, char *err, size
     snprintf(path, sizeof path, "%s/net.plist", dir);
     if (table && access(path, F_OK)) {                            // the compiler's input first, as every other reader of the folder
         snprintf(path, sizeof path, "%s/%s", dir, kAGTableName);
-        return ag_load_table(path, openers, err, n);
+        return ag_load_table(path, NULL, openers, err, n);
     }
     CFPropertyListRef top = plist_read(path);
     if (!top) { fail(err, n, "cannot read net.plist"); return NULL; }

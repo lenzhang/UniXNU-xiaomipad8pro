@@ -27,6 +27,7 @@ int ag_cut_mil(const char *model_mil, APProgram *program, const AGOpeners *opene
 #define kAGTableName "mil-source"
 int ag_write_table(const char *path, const char *model_mil, const AHWProgram *program);     // creates path; 0 or -1
 int ag_read_table(const char *path, char *model_mil, size_t len, AHWProgram *program, char *err, size_t errlen);
-AGGraph *ag_load_table(const char *path, const AGOpeners *openers, char *err, size_t errlen);
+// The graph of one of its procedures, by name; NULL: of the only one there is.
+AGGraph *ag_load_table(const char *path, const char *procedure, const AGOpeners *openers, char *err, size_t errlen);
 
 #endif

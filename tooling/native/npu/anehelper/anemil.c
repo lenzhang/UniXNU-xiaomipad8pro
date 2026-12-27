@@ -2146,12 +2146,20 @@ int ag_read_table(const char *path, char *model_mil, size_t len, AHWProgram *p, 
     return 0;
 }
 
-AGGraph *ag_load_table(const char *path, const AGOpeners *openers, char *err, size_t errlen)
+AGGraph *ag_load_table(const char *path, const char *procedure, const AGOpeners *openers, char *err, size_t errlen)
 {
     char model[1100];
     AHWProgram p;
     if (ag_read_table(path, model, sizeof model, &p, err, errlen)) return NULL;
-    AGGraph *g = ag_load_mil(model, &p, openers, err, errlen);
+    if (procedure) {
+        int n = 0;
+        for (int i = 0; i < p.count; i++) if (!strcmp(p.t[i].procedure, procedure)) p.t[n++] = p.t[i];
+        p.count = n; p.procedures = n > 0;
+        snprintf(p.procedure, sizeof p.procedure, "%s", procedure);
+    }
+    AGGraph *g = NULL;
+    if (p.procedures == 1) g = ag_load_mil(model, &p, openers, err, errlen);
+    else if (err && errlen) snprintf(err, errlen, p.procedures ? "%d configurations" : "no such configuration", p.procedures);
     ahw_free(&p);
     return g;
 }

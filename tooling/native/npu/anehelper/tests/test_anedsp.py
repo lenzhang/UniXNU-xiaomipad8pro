@@ -128,6 +128,55 @@ class Served(unittest.TestCase):
 
     ALL_CPU, ALL_DSP = "c" * ROUNDS, "d" * ROUNDS
 
+    # ---- a program with configurations (an ML Program's procedures main_ane_<width>): each is a graph of its own
+
+    def configurations(self, d, widths, rounds, again="", model={}, **env):
+        cid = core.Core.flex_program(self, d, widths, **model)[0]
+        x = [0.25 * (i % 61) - 7 for i in range(8 * max(widths))]
+        out = self.sim(d, cid, "ok", x, ANECORE_SIM_DSP=self.product, ANECORE_SIM_ROUNDS=str(rounds), ANECORE_SIM_SET="dsp_limit_s=%g" % self.pace.limit(3),
+                       ANECORE_SIM_PATIENCE="%.0f" % self.pace.wait(120, 6), **dict(env, **({"ANECORE_SIM_AGAIN": again} if again else {})))
+        self.assertEqual(len(re.findall(r"(?m)^round=\d+ client=\d+ status=0x0 ", out)), rounds, out)
+        self.assertIn("requests=%d failed=0" % rounds, out)
+        self.assertIn("surfaces still_mapped=0", out)
+        self.assertTrue(out.rstrip().endswith(CLEAN), out[-1500:])
+        return x, out
+
+    def test_a_configuration_is_translated_when_it_is_asked_for(self):
+        """The first request of a configuration has its answer from the CPU, the next ones from the DSP; a program created
+        later has the configuration that was used ready before its first request."""
+        with tempfile.TemporaryDirectory() as d:
+            x, out = self.configurations(d, (8, 16), 3, ANECORE_SIM_PROCEDURE="1", ANECORE_SIM_UNTIL="dsp:programs=1 ", again="dsp:builds=2 ")
+            self.assertRegex(out, r"ran=cpu procedure=1 name=main_ane_16 .* because=its configuration is being translated\n")
+            self.assertRegex(out, r"ran=dsp procedure=1 name=main_ane_16 ")
+            self.assertRegex(out, r" dsp=2/[\d.]+ cpu=1/")
+            self.assertRegex(out, r"(?m)^dsp state=up starts=1 lost=0 builds=2 runs=\d+ ")
+            got = struct.unpack("<128f", (Path(d) / "out" / "y.f32").read_bytes())
+            for a, b in zip(got, x):                                     # the last round's inputs are 1 + 2/8 times x
+                self.assertAlmostEqual(a, 2 * 1.25 * b, delta=0.01 * max(1, abs(2.5 * b)))
+
+    def test_only_the_configurations_in_use_are_held(self):
+        """Eight configurations in turn, three times: six graphs are held, and every answer is right all the same."""
+        widths = (8, 16, 24, 32, 40, 48, 56, 64)
+        with tempfile.TemporaryDirectory() as d:
+            x, out = self.configurations(d, widths, 24, ANECORE_SIM_SHARE="8", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ")
+            self.assertRegex(out, r"(?m)^dsp state=up starts=1 lost=0 .* programs=[1-6] ")
+            for k, w in enumerate(widths):
+                got = struct.unpack("<%df" % (8 * w), (Path(d) / "out" / ("%d-y.f32" % k)).read_bytes())
+                gain = 1 + (16 + k) / 8
+                for a, b in zip(got, x):
+                    self.assertAlmostEqual(a, 2 * gain * b, delta=0.01 * max(1, abs(2 * gain * b)))
+            # Six in turn fit: after the first round of each the DSP computes them all.
+        with tempfile.TemporaryDirectory() as d:
+            _, out = self.configurations(d, widths[:6], 18, ANECORE_SIM_SHARE="6", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ")
+            self.assertRegex(out, r" dsp=12/[\d.]+ cpu=6/")
+
+    def test_a_configuration_that_is_not_translated(self):
+        """Its requests stay on the CPU, and it is read once."""
+        with tempfile.TemporaryDirectory() as d:
+            _, out = self.configurations(d, (8, 16), 3, ANECORE_SIM_PROCEDURE="1", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ", model={"first": "sin(x = x)"})
+            self.assertRegex(out, r" dsp=0/[\d.]+ cpu=3/")
+            self.assertIn("cpu_because=not translated: operation sin is not served", out)
+
     def test_the_two_executors_can_be_told_apart(self):
         for a, b in zip(self.cpu, self.dsp):
             self.assertNotEqual(a, b)

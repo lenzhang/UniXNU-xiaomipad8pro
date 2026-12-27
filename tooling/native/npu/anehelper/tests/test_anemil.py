@@ -96,8 +96,8 @@ def flex_attr(keys, default):
     return "FlexibleShapeInformation = %s(((\"DefaultShapes\", %s), (\"EnumeratedShapes\", %s)))" % (typ, shapes(default), enum)
 
 
-def flex_model(widths=(8, 16), extra="helper"):
-    """A model.mil with two functions: main (x doubled, flexible width ? with EnumeratedShapes widths) and, before it,
+def flex_model(widths=(8, 16), extra="helper", first="mul(x = x, y = fp16(0x1p+1))"):
+    """A model.mil with two functions: main (x doubled, or what first does, flexible width ? with EnumeratedShapes widths) and, before it,
     extra (x + 1). A compiled procedure main_ane_<w> selects main with configuration <w>; extra_ane selects extra."""
     decl = "tensor<fp16, [1, 2, 4, ?]> x"
     keys = {str(w): {"x": [1, 2, 4, w]} for w in widths}
@@ -107,10 +107,10 @@ def flex_model(widths=(8, 16), extra="helper"):
         parts.append("    func %s<ios18>(%s) {\n        tensor<fp16, [1, 2, 4, %d]> y = add(x = x, y = fp16(0x1p+0))[name = string(\"y\")];\n"
                      "    } -> (y);\n" % (extra, fixed, min(widths)))
     parts.append("    func main<ios18>(%s) [%s] {\n"
-                 "        tensor<fp16, [1, 2, 4, ?]> a = mul(x = x, y = fp16(0x1p+1))[name = string(\"a\")];\n"
+                 "        tensor<fp16, [1, 2, 4, ?]> a = %s[name = string(\"a\")];\n"
                  "        tensor<fp16, [2, ?, 4]> b = reshape(shape = tensor<int32, [3]>([2, -1, 4]), x = a)[name = string(\"b\")];\n"
                  "        tensor<fp16, [1, 2, 4, ?]> y = reshape(shape = tensor<int32, [4]>([1, 2, 4, -1]), x = b)[name = string(\"y\")];\n"
-                 "    } -> (y);\n" % (decl, flex_attr(keys, {"x": [1, 2, 4, min(widths)]})))
+                 "    } -> (y);\n" % (decl, flex_attr(keys, {"x": [1, 2, 4, min(widths)]}), first))
     return "program(1.2)\n{\n" + "".join(parts) + "}\n"
 
 

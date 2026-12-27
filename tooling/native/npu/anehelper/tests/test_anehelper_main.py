@@ -120,7 +120,19 @@ class Program(unittest.TestCase):
                 self.assertRegex(log, r"(?m)^request pid=\d+ process=aned handle=0x\w+ id=\w+ ran=cpu procedure=1 name=main_ane_16 ")
                 self.assertIn("route=mil-source creates=1 requests=1 failed=0", routes, said)
                 if (folder / "piano-ane-dsp").exists():
-                    self.assertIn("cpu_because=not translated: 2 configurations", routes, said)
+                    self.assertIn("cpu_because=its configuration is being translated", routes, said)
+
+    def layout(d):
+            cid = self.layout(d)
+            self.layout(d / "before", with_graph=False)
+            cache = "aned/27X1/ModelAssetsCache/com.example.models"
+            for p in (d / "before" / cache).iterdir():
+                p.rename(d / cache / p.name)
+            return cid, None
+        for folder in self.folders:
+            with self.subTest(folder=folder.name):
+                log, _ = self.served(folder, layout)
+                self.assertRegex(log, r"(?m)^daemon cache: 1 old program without the compiler's input removed, to be compiled again\nready ")
 
     def test_ended_with_calls_held_and_in_flight(self):
         # SIGTERM while F is in flight (its surfaces being mapped) and H is held for an event that never comes: the
