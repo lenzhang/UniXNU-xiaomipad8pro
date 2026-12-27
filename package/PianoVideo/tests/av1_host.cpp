@@ -246,7 +246,7 @@ static std::vector<uint8_t> av1Fdsc(uint32_t width, uint32_t height, const std::
 }
 int main() {
   // The av1C record: exactly the four header bytes (0x81 marker/version), Main profile 0,
-  // 8-bit 4:2:0 monochrome-free, main tier. Levels 0..17 (2.0-6.1) admitted.
+  // 8-bit 4:2:0 monochrome-free, main tier. Levels 0..17 and maximum parameters (31) admitted.
   codec::Config c;
   const uint8_t rec[4] = {0x81, 0x00, 0x0c, 0x00};   // level 0 (2.0), 4:2:0, csp unknown
   CHECK(codec::parseAv1(rec, sizeof rec, c) && c.av1.profile == 0 && c.av1.level == 0 && c.av1.bitDepth == 8);
@@ -261,7 +261,7 @@ int main() {
   { uint8_t bad[4] = {0x81, 0x40, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // profile 2
   { uint8_t bad[4] = {0x81, 0xc0, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // profile 7
   { uint8_t bad[4] = {0x81, 0x12, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // level 18
-  { uint8_t bad[4] = {0x81, 0x1f, 0, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // level 31
+  { uint8_t ok[4] = {0x81, 31, 0x0c, 0}; CHECK(codec::parseAv1(ok, sizeof ok, c) && c.av1.level == 31 && c.hfiLevel() == 17); }
   { uint8_t bad[4] = {0x81, 0, 0x80, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // high tier
   { uint8_t bad[4] = {0x81, 0, 0x40, 0}; CHECK(!codec::parseAv1(bad, sizeof bad, c)); } // 10-bit 4:4:4 (non-4:2:0)
   { uint8_t ok[4] = {0x81, 0, 0x4c, 0}; CHECK(codec::parseAv1(ok, sizeof ok, c) && c.av1.bitDepth == 10 && c.depth == 10 &&
@@ -457,7 +457,7 @@ int main() {
     { auto r = seqRecord(Seq{}); r[0] = 0x01; CHECK(!std::strcmp(reasonOf(r), "marker-version")); }
     { auto r = seqRecord(Seq{}); r[0] = 0x82; CHECK(!std::strcmp(reasonOf(r), "marker-version")); }
     { auto r = seqRecord(Seq{}); r[1] = 0x20; CHECK(!std::strcmp(reasonOf(r), "profile")); }
-    { auto r = seqRecord(Seq{}); r[1] = 0x1f; CHECK(!std::strcmp(reasonOf(r), "level")); }
+    { auto r = seqRecord(Seq{}); r[1] = 0x1f; CHECK(!std::strcmp(reasonOf(r), "seq-level")); }
     { Seq q; q.level = 18; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "level")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x80; CHECK(!std::strcmp(reasonOf(r), "tier")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x40; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
