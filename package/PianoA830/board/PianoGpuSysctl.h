@@ -72,13 +72,12 @@ inline size_t snapshotLength(int written, size_t capacity, bool withNul = false)
 }
 
 constexpr size_t kRecoverySnapshotBytes = 320;
-inline size_t recoverySnapshot(char (&line)[kRecoverySnapshotBytes], uint32_t replay, const A830RecoveryStats &s,
-                               uint32_t holds)
+inline size_t recoverySnapshot(char (&line)[kRecoverySnapshotBytes], const A830RecoveryStats &s, uint32_t holds)
 {
   const int written = snprintf(line, sizeof line,
-      "replay %u recoveries %u replay_recoveries %u jobs_replayed %u jobs_failed %u failures %u "
+      "recoveries %u replay_recoveries %u jobs_replayed %u jobs_failed %u failures %u "
       "reports %u coalesced %u watchdog %u last_us %u max_us %u last_cause %u lost_cause %u holds %u\n",
-      replay, s.recoveries, s.replayRecoveries, s.jobsReplayed, s.jobsFailed, s.failures, s.reports, s.coalesced,
+      s.recoveries, s.replayRecoveries, s.jobsReplayed, s.jobsFailed, s.failures, s.reports, s.coalesced,
       s.watchdogHangs, s.lastUs, s.maxUs, unsigned(s.lastCause), unsigned(s.lostCause), holds);
   return snapshotLength(written, sizeof line, true);
 }

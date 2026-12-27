@@ -56,9 +56,9 @@ int main()
   s.coalesced = s.watchdogHangs = s.lastUs = s.maxUs = UINT32_MAX;
   s.lastCause = s.lostCause = UINT8_MAX;
   char line[kRecoverySnapshotBytes];
-  const size_t bytes = recoverySnapshot(line, 1, s, UINT32_MAX);
+  const size_t bytes = recoverySnapshot(line, s, UINT32_MAX);
   const char expected[] =
-      "replay 1 recoveries 4294967295 replay_recoveries 4294967295 jobs_replayed 4294967295 jobs_failed 4294967295 "
+      "recoveries 4294967295 replay_recoveries 4294967295 jobs_replayed 4294967295 jobs_failed 4294967295 "
       "failures 4294967295 reports 4294967295 coalesced 4294967295 watchdog 4294967295 last_us 4294967295 "
       "max_us 4294967295 last_cause 255 lost_cause 255 holds 4294967295\n";
   CHECK(bytes == sizeof expected && !std::memcmp(line, expected, bytes));

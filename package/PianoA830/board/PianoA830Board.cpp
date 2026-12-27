@@ -275,7 +275,6 @@ extern "C" IOReturn piano_a830_board_start(unsigned level)
   piano_a830_note("board: knobs stop=%d status=%u profile=%u trace=%u irq=%u dcvs=%u kopt=%#x actlr=%#x", int(board.knobs.stop),
                   board.knobs.status, board.knobs.profile, board.knobs.trace, board.knobs.irq, board.knobs.dcvs, board.knobs.kopt,
                   board.knobs.actlr);
-  if(board.watchdog_bv)piano_a830_note("board: a830-fault-continue=1, BV progress enabled for both watchdogs");
   piano_a830_note("board: adreno830_start (S0%s; the trace's lines follow as \"t ...\", printed by the logger thread)",
                   level < 2 ? " only" : board.knobs.stop == Adreno830StopNever ? "..S10" : "..S<piano-gpu-stop>");
   const IOReturn result = adreno830_start(&board);

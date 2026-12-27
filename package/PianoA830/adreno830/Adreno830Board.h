@@ -123,7 +123,6 @@ struct Adreno830Board {
     uint32_t qualification_fullopp;
     uint32_t dcvs_governor;
     uint32_t input_floor_mhz;                     /* pagani-gpu-input-floor=M: every submission holds >= M MHz for 64 ms (0 off) */
-    bool watchdog_bv;                            /* a830-fault-continue=1: include BV progress in both watchdogs */
     uint32_t system_diag;                            /* pagani-diag: not a knob of this driver (no flag bit, no table row, 0 when absent) */
     /* Optional board access to the distributor where ArmCpu exports registration but lacks a line mask. */
     bool (*prepare_smmu_irqs)();
@@ -212,9 +211,6 @@ static inline void Adreno830ParseKnobs(Adreno830Board *board,bool (*get)(void *c
     (void)get(cookie,"pagani-gpu-governor",&board->dcvs_governor);
     board->input_floor_mhz=607;
     (void)get(cookie,"pagani-gpu-input-floor",&board->input_floor_mhz);
-    uint32_t watchdogBv=1;
-    (void)get(cookie,"a830-fault-continue",&watchdogBv);
-    board->watchdog_bv=watchdogBv==1;
     board->system_diag=0;
     (void)get(cookie,Adreno830SystemDiagName,&board->system_diag);
     /* pagani-gpu-ddr-floor defaults to the boot level, explicit or not: the host DDR vote is not lowered unless asked. */
