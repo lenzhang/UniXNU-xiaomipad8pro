@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from measure import attribute, ledger, verdict
+from measure import attribute, ledger, verdict, refusals
 
 
 def snapshot(pid, jobs, row=8, skipped=0):
@@ -12,6 +12,17 @@ end rows=1 surfaces=0
 
 
 class Backend(unittest.TestCase):
+    def test_residency_is_not_a_refusal(self):
+        self.assertEqual(refusals('none'), refusals('residency slot=1 connection=4 resident=85'))
+        self.assertNotEqual(refusals('none'), refusals('refusal n=4 pid=9 slot=0 status=1'))
+        # Driver and gone can both have pid=0, serial=0.
+        rows,_ = ledger("""piano_gpu_frames 1 lost=0 skipped=0 rows_full=0
+p row=0 pid=0 role=driver jobs=3
+p row=0 pid=0 role=gone jobs=9
+p row=1 pid=17 role=app jobs=2
+end rows=3 surfaces=0""")
+        self.assertEqual(rows, {(17,1):2})
+
     def test_no_completed_work(self):
         start = snapshot(42, 4)
         for after in [start, snapshot(13, 38)]:

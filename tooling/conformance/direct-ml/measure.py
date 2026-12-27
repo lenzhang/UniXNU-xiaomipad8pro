@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Observe completed Piano jobs. Never read a device on the host path."""
 import hashlib
+import os
 import re
 import subprocess
 import time
@@ -17,14 +18,23 @@ def ledger(text):
         raise ValueError('incomplete piano_gpu_frames')
     def fields(line):
         return {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line.split(' name=')[0])}
+    count=0
     for line in lines:
         if line.startswith('p '):
+            count+=1
+            if ' role=app ' not in line:
+                continue
             row = fields(line)
             rows[(row['pid'], row['row'])] = row['jobs']
-    if fields(lines[-1])['rows'] != len(rows):
+    if fields(lines[-1])['rows'] != count:
         raise ValueError('incomplete process rows')
     header = fields(lines[0])
     return rows, {k: header[k] for k in ('lost', 'skipped', 'rows_full')}
+
+
+def refusals(text):
+    # NativeAdrenoMapLines.h also prints live/closed residency on this endpoint.
+    return sorted(set(re.findall(r'^refusal n=(\d+)', text, re.MULTILINE)))
 
 
 def snapshot():
@@ -35,7 +45,7 @@ def snapshot():
     recovery = dict(re.findall(r'(\w+) (\d+)', read('recovery')))
     for key in ('recoveries', 'jobs_failed', 'watchdog', 'failures'):
         health[key] = int(recovery[key])
-    health['refusals'] = digest(read('refusals').encode())
+    health['refusals'] = refusals(read('refusals'))
     return rows, health
 
 
@@ -46,12 +56,22 @@ def attribute(before, after, pid, backend):
     deltas = {serial: n-previous.get((p, serial), 0)
               for (p, serial), n in rows.items() if p == pid}
     jobs = sum(deltas.values())
-    evidence = dict(pid=pid, jobs=jobs, rows=deltas, changed=changed)
+    evidence = dict(pid=pid, jobs=jobs, rows=deltas, changed=changed, before=start, after=stop)
     if changed or any(n < 0 for n in deltas.values()):
         return 'disrupted', evidence
     if (backend == 'gpu') != (jobs > 0):
         return 'backend_mismatch', evidence
     return 'pass', evidence
+
+
+def operation(result, backend, before):
+    """Exclude framework initialization, discovery and model loading from backend proof."""
+    if before is not None:
+        status, evidence = attribute(before, snapshot(), os.getpid(), backend)
+        result['operation']=evidence
+        if status=='disrupted' or (status!='pass' and result['status']=='pass'):
+            result['status']=status
+    return result
 
 
 def isolate(cmd, backend, timeout=None, **kwargs):

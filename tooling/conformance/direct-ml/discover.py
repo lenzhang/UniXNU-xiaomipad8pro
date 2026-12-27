@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from measure import digest, isolate, verdict
+from measure import digest, isolate, verdict, operation, snapshot
 
 HERE = Path(__file__).resolve().parent
 PYTHON = ('pytest', 'unittest')
@@ -61,6 +61,7 @@ class PytestNodes:
         self.cases, self.exclusions, self.errors = [], [], []
         self.status = 'uncollected'
         self.ran = []
+        self.before = None
 
     def pytest_collectreport(self, report):
         if report.failed or report.skipped:
@@ -80,6 +81,8 @@ class PytestNodes:
 
     def pytest_runtest_setup(self, item):
         select(self.backend, self.seed)
+        if self.backend != 'host':
+            self.before = snapshot()
 
     def pytest_runtest_logreport(self, report):
         if report.when == 'call':
@@ -107,7 +110,7 @@ def python_nodes(plan, target, backend):
         status = plugin.status
         if status == 'pass' and (rc or plugin.ran != [target]):
             status = 'uncollected'
-        return dict(status=status, errors=plugin.errors)
+        return operation(dict(status=status, errors=plugin.errors),backend,plugin.before)
 
     loader = unittest.TestLoader()
     def flat(suite):
@@ -127,6 +130,7 @@ def python_nodes(plan, target, backend):
         return dict(status='uncollected', errors=loader.errors)
     result = unittest.TestResult()
     select(backend, plan['seed'])
+    before = snapshot() if backend!='host' else None
     unittest.TestSuite(chosen).run(result)
     errors = [msg for _, msg in result.errors + result.failures]
     if result.skipped or result.expectedFailures:
@@ -135,7 +139,8 @@ def python_nodes(plan, target, backend):
         status = assertion_error(' '.join(errors))
     else:
         status = 'pass' if result.testsRun == 1 else 'uncollected'
-    return dict(status=status, errors=errors, reasons=[s for _, s in result.skipped])
+    return operation(dict(status=status, errors=errors, reasons=[s for _, s in result.skipped]),
+                     backend,before)
 
 
 def python_child(plan, target, backend):

@@ -9,7 +9,7 @@ import statistics
 import time
 
 from cases import inputs
-from measure import attribute, snapshot
+from measure import attribute, snapshot, operation
 
 
 def packed(d):
@@ -32,6 +32,9 @@ def torch_case(c, backend):
     if device == 'mps' and not t.backends.mps.is_available():
         return dict(status='missing', error='PyTorch MPS unavailable')
     t.manual_seed(c['seed'])
+    if device == 'mps':
+        t.mps.synchronize()
+    before = snapshot()
     d, op = inputs(c), c['op']
     def tensor(x):
         return t.tensor(x, dtype=t.float32, device=device)
@@ -66,8 +69,9 @@ def torch_case(c, backend):
         t.mps.synchronize()
     if any(v.device.type != device for v in y.values()):
         return dict(status='backend_mismatch')
-    return dict(status='pass', selected=device, version=t.__version__,
-                outputs={k: v.detach().cpu().reshape(-1).tolist() for k,v in y.items()})
+    result=operation(dict(status='pass',selected=device,version=t.__version__),backend,before)
+    result['outputs']={k:v.detach().cpu().reshape(-1).tolist() for k,v in y.items()}
+    return result
 
 
 def mlx_case(c, backend):
@@ -75,6 +79,8 @@ def mlx_case(c, backend):
     mx.set_default_device(mx.gpu if backend == 'gpu' else mx.cpu)
     mx.random.seed(c['seed'])
     d, op = inputs(c), c['op']
+    mx.synchronize()
+    before = snapshot()
     def a(v):
         return mx.array(v, dtype=mx.float32)
     if op == 'conv2d':
@@ -112,8 +118,10 @@ def mlx_case(c, backend):
         y = dict(out=y)
     mx.eval(*y.values())
     mx.synchronize()
-    return dict(status='pass', selected=str(mx.default_device()), version=importlib.metadata.version('mlx'),
-                outputs={k:v.reshape(-1).tolist() for k,v in y.items()})
+    result=operation(dict(status='pass',selected=str(mx.default_device()),
+                          version=importlib.metadata.version('mlx')),backend,before)
+    result['outputs']={k:v.reshape(-1).tolist() for k,v in y.items()}
+    return result
 
 
 def score(samples, units):
@@ -170,6 +178,7 @@ def gemm(c, backend, plan, path):
     mx.eval(x, y)
     mx.synchronize()
     times = []
+    before = snapshot()
     with path.open('wb') as file:
         for _ in range(plan['samples']+1):
             start = time.monotonic_ns()
@@ -178,9 +187,10 @@ def gemm(c, backend, plan, path):
             mx.synchronize()
             times.append(time.monotonic_ns()-start)
             np.asarray(z).tofile(file)
-    return dict(status='pass', selected=str(mx.default_device()), version=importlib.metadata.version('mlx'),
+    result=dict(status='pass', selected=str(mx.default_device()), version=importlib.metadata.version('mlx'),
                 warmup_ns=times[0], timing=score(times[1:], 2*n**3/1e9), units='GFLOPS',
                 outputs=dict(shape=[n,n], products=[len(times)]))
+    return operation(result,backend,before)
 
 
 def decode(c, backend, plan, path):
