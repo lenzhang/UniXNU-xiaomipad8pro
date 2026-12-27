@@ -199,22 +199,13 @@ class AppleSmartBattery : public IOPMPowerSource {
       OSSafeReleaseNULL(rawKey);
       adapter->release();
     }
-    {   // ChargerData (ChargerData.h): whether it charges and, with a source connected, why not or why slowly
-      const ChargerDataPub cd = chargerData(v);
-      OSDictionary *charger = OSDictionary::withCapacity(3);
-      OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 32),
-               *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
-      if (charger && notCharging && slowCharging) {
-        charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
-        charger->setObject("NotChargingReason", notCharging);
-        charger->setObject("SlowChargingReason", slowCharging);
-        const OSSymbol *key = OSSymbol::withCString("ChargerData");
-        if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
-      }
-      OSSafeReleaseNULL(slowCharging);
-      OSSafeReleaseNULL(notCharging);
-      OSSafeReleaseNULL(charger);
-    }
+    applyCharger(chargerData(v));
+  }
+
+  void batteryData(OSDictionary *data)
+  {
+    const OSSymbol *key = OSSymbol::withCString("BatteryData");
+    if (key) {setPSProperty(key, data); OSSafeReleaseNULL(key);}
   }
 
   // Raw samples may arrive in bursts. A change that powerd acts on is
@@ -238,13 +229,30 @@ class AppleSmartBattery : public IOPMPowerSource {
     if (stale) return;
     stale = true;
     flag("TelemetryValid", false);
-    clear("ChargerData");
+    applyCharger({});
     clear(kIOPMPSAdapterDetailsKey);
     clear("AppleRawAdapterDetails");
     updateStatus();
   }
 
  private:
+  void applyCharger(const ChargerDataPub &cd)
+  {
+    OSDictionary *charger = OSDictionary::withCapacity(3);
+    OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
+             *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
+    if (charger && notCharging && slowCharging) {
+      charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+      charger->setObject("NotChargingReason", notCharging);
+      charger->setObject("SlowChargingReason", slowCharging);
+      const OSSymbol *key = OSSymbol::withCString("ChargerData");
+      if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
+    }
+    OSSafeReleaseNULL(slowCharging);
+    OSSafeReleaseNULL(notCharging);
+    OSSafeReleaseNULL(charger);
+  }
+
   ReserveView reported = {true, false, false, kTimeUnknown};
   uint64_t updated = 0;
   unsigned updatedPercent = 0;
@@ -280,6 +288,15 @@ void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
 {
   OSDictionary *props = batteryHealthProperties<OSDictionary, OSString>(v, healthNumber);
   if (!props) return; // keep the last complete sample across a transient invalid health report
+  // Give the source and its logical pack the same complete reserve sample.
+  OSDictionary *data = OSDynamicCast(OSDictionary, props->getObject("BatteryData"));
+  if (!data || !healthNumber(data, "StateOfCharge", v.percent, 32) ||
+      !healthNumber(data, "AvgTimeToEmpty", v.timeToEmpty, 32) ||
+      !healthNumber(data, "InstantAmperage", uint64_t(int64_t(v.instantMa)), 64)) {
+    props->release();
+    return;
+  }
+  battery->batteryData(data);
   AppleSmartBatteryPack *pack = gHealthPack;
   if (!pack) {
     pack = OSTypeAlloc(AppleSmartBatteryPack);
@@ -295,7 +312,7 @@ void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
     ok = pack->setProperty("ID", props->getObject("ID")) &&
          pack->setProperty("FeatureFlags", props->getObject("FeatureFlags"));
   }
-  ok = ok && pack->setProperty("BatteryData", props->getObject("BatteryData"));
+  ok = ok && pack->setProperty("BatteryData", data);
   props->release();
   if (!ok) {
     IOLog("PianoPower: battery: FAILED to publish the health pack properties\n");

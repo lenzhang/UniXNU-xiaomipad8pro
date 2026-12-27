@@ -81,6 +81,12 @@ static bool flagIs(const char *key, bool value) {
     return flag && flag->getValue() == value;
 }
 
+static bool numberIs(const char *dict, const char *key, uint64_t value, unsigned bits) {
+    auto *data = dynamic_cast<OSDictionary *>(gBattery->psProperty(dict));
+    auto *n = data ? dynamic_cast<OSNumber *>(data->getObject(key)) : nullptr;
+    return n && n->bits() == bits && n->value() == value;
+}
+
 static void publicationCases() {
     gCritMode = 2;
     publish(10000, 82, -1500, false);
@@ -134,6 +140,9 @@ static void publicationCases() {
     CHECK(gBattery->statusUpdates == warnBase + 1);
     CHECK(!gBattery->external && gBattery->warn && gBattery->remaining == 40);
     CHECK(!rootDomain.ac && flagIs("AppleRawExternalConnected", true));
+    CHECK(numberIs("BatteryData", "StateOfCharge", 10, 32));
+    CHECK(numberIs("BatteryData", "AvgTimeToEmpty", 40, 32));
+    CHECK(numberIs("BatteryData", "InstantAmperage", uint64_t(-1500), 64));
     owner.fContract.updated_ms = 61000;
     publish(61000, 3, -1500, false);
     const unsigned critBase = gBattery->statusUpdates;
@@ -147,10 +156,14 @@ static void publicationCases() {
     CHECK(gBattery->critical && gBattery->statusUpdates == weakCritBase + 1);
     publish(100100, 2, 0, true);
     CHECK(!gBattery->external && !gBattery->critical && gBattery->statusUpdates == weakCritBase + 2);
+    owner.fLink.st.hold = 1;
     publish(101000, 82, 500, true);
+    CHECK(numberIs("ChargerData", "NotChargingReason", kNotChargingSocHold, 64));
     const unsigned staleBase = gBattery->statusUpdates;
     publish(101100, -1, 0, true);
     CHECK(flagIs("TelemetryValid", false) && gBattery->statusUpdates == staleBase + 1);
+    CHECK(numberIs("ChargerData", "NotChargingReason", 0, 64));
+    owner.fLink.st.hold = 0;
     publish(101200, 82, 500, true);
     CHECK(flagIs("TelemetryValid", true) && gBattery->statusUpdates == staleBase + 2);
 }
