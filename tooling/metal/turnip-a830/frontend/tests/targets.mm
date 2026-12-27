@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <memory>
 #include <vector>
@@ -17,6 +18,11 @@ struct Plane {
     size_t bytes, offset, pitch, planes;
 };
 #define IOSurfaceRef Plane *
+#define IOSurfaceGetPixelFormat(s) ((s)->planes == 2 ? 0x62336138 : 0)
+#define IOSurfaceGetWidth(s) 32u
+#define IOSurfaceGetHeight(s) 32u
+#define GLOG(...)
+static unsigned gSurfaceB3a8;
 #define IOSurfaceGetPlaneCount(s) ((s)->planes)
 #define IOSurfaceGetBaseAddress(s) ((s)->base)
 #define IOSurfaceGetBaseAddressOfPlane(s, p) ((s)->base + (s)->offset)
@@ -76,11 +82,18 @@ static void ramp(MTLPixelFormat format, unsigned pixel) {
     gopcompose::Tables table;
     table.init();
     NSUInteger offset = 0, row = 0;
+    // Residency restore retains the same mapping and allocation size.
+    std::vector<uint8_t> data(16384, 0xce);
+    if (pixel == 4) {
+        Plane split{data.data(), data.size(), 0, 0, 2};
+        assert(xr10SurfaceRows(d, &split, 0, offset, row));
+        assert(row == width * pixel && !offset);
+    }
     for (unsigned wake : {0, 1}) {
         const size_t start = wake * 64, pitch = width * pixel + (wake + 1) * 64;
         const size_t bytes = start + (height - 1) * pitch + width * pixel;
-        std::vector<uint8_t> data(bytes + 1, 0xce);
-        Plane plane{data.data(), bytes, start, pitch, wake};
+        std::fill(data.begin(), data.end(), 0xce);
+        Plane plane{data.data(), data.size(), start, pitch, wake};
         for (unsigned i = 0; i < width * height; ++i) {
             uint8_t *p = data.data() + start + (i / width) * pitch + i % width * pixel;
             const unsigned b = i, g = 1023 - i, r = (i + 331) % 1024;
@@ -114,6 +127,8 @@ static void ramp(MTLPixelFormat format, unsigned pixel) {
             }
         }
         assert(data[bytes] == 0xce);
+        plane.bytes = bytes;
+        assert(xr10SurfaceRows(d, &plane, 0, offset, row));
         --plane.bytes;
         assert(!xr10SurfaceRows(d, &plane, 0, offset, row));
         ++plane.bytes;

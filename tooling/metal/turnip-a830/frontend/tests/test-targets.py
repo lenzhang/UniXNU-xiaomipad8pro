@@ -52,7 +52,7 @@ def test(base, series, work):
     parts = [function(presenter, 'constexpr MTLPixelFormat sourcePacking('),
              function(presenter, 'constexpr bool acceptsPacking(')]
     for name in ('bool asksMemoryless', 'NmbTexture *newDeviceTexture', 'uint64_t transientStore',
-                 'void transientActions', 'bool xr10SurfaceRows', 'bool xr10Withheld'):
+                 'void transientActions', 'bool b3a8Planes', 'bool xr10SurfaceRows', 'bool xr10Withheld'):
         parts.append(function(source, 'static ' + name + '('))
     i = source.index('static char gPresentationFormats;')
     parts.append(source[i:source.index('static BOOL extendedXR10Answer', i)])
