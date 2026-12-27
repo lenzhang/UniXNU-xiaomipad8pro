@@ -1,0 +1,19 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+LICENSE is the upstream LICENSE, verbatim. Include it with distributions.
+
+image/bringup/erhai-state.sh -> piano-state.pl
+tests/image/test_state_reporter.py -> test_state_reporter.py
+57251ca69ae894fa94869aa5df09fa1905360bf7  original scanner and desktop sampling
+dde337cc14a29c88355392b3c8c810784d0c9813  healthy passes
+1d3ecf083a96f963ee833a0ec8e0ebc63daf996c  one installed startup path
+139cc09e576d7f177c87c20d1f088b9378cd30d9  boot selection, caching, settling and tests
+b3cc783050adddcb01551703459627564d32957f  per-scan clock correction and test
+
+PianoHelper runs the finite watch directly. It owns process lifetime and the
+session receipt. There is no rc.server fork, GPU loader, clock setter or
+debug boot argument. Keep Piano's existing time, login and guard policies.
+Read the Piano kernel's previous halt and console evidence separately from
+current IPS files. Treat explicit non-crash types consistently across JSON
+layouts and isolate a malformed report from the other users' reports.
