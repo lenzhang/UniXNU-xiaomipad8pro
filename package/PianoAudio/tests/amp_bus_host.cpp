@@ -92,7 +92,14 @@ struct Model {
       words.push_back(v);
       addr = (commands.back() >> 9) & 127;
     } else return;
-    if (stall) return;
+    if (stall) {
+      if (failAt == commands.size()) {
+        regs[0x610] = irq;
+        regs[0x910] = gp;
+        regs[0x908] = 1;
+      }
+      return;
+    }
     regs[0x40] = 0;
     regs[0x610] = 1;
     regs[0x908] = 3;
@@ -229,7 +236,19 @@ void testCommands()
   m.stall = true;
   const auto timeout = write();
   CHECK(!timeout.nack && timeout.rc == FS19XX_BUS_INCOMPLETE && m.aborts == 1);
+  // IRQ can show a NACK or arbitration loss without command completion
+  // (i2c-qcom-geni.c:419). Preserve that evidence through an abort.
+  m.failAt = m.commands.size() + 1;
+  m.irq = 0x408;
+  m.gp = 3;
+  const auto hung = write();
+  CHECK(hung.nack && hung.byte == 3 && hung.rc == FS19XX_BUS_INCOMPLETE);
+  m.failAt = m.commands.size() + 1;
+  m.irq = 0x2008;
+  CHECK(write().rc == FS19XX_BUS_INCOMPLETE);
+  CHECK(m.commands.size() == m.failAt); // another master owns the wires, no STOP
   m.stall = false;
+  m.regs[0x908] = 3;
   CHECK(!write().rc);
   m.clocks[0x17004] = 1u << 31;
   const auto before = m.accesses;

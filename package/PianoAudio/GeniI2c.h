@@ -102,9 +102,11 @@ template<class Io> uint32_t completion(Io &io, uint32_t events)
   uint32_t irq;
   do {
     irq = io.get(kIrq);
-    if ((irq & events) && !(io.get(kStatus) & kActive)) break;
+    if (irq == UINT32_MAX || ((irq & events) && !(io.get(kStatus) & kActive))) return irq;
   } while (io.nowUs() - start < kTimeoutUs);
-  return (io.get(kStatus) & kActive) ? 0 : irq;
+  // A failed command may signal a bus error without retiring. Keep its
+  // cause across the abort, especially arbitration loss (no STOP).
+  return irq & ~(kDone | kAborted);
 }
 
 // As in PianoDp::stopDio, abort an active command and release a stretched
@@ -150,7 +152,7 @@ template<class Io> Result transfer(Io &io, uint8_t address, const uint8_t *out, 
         r.nack = !leg || !r.byte;
         if (!(r.irq & (kErrors & ~(kNack | kFailed)))) {
           if (!r.nack && (r.irq & kDone)) break; // still require RX bytes below
-          if (!inLen && r.byte == outLen) r.rc = -1;
+          if (!inLen && (r.irq & kDone) && r.byte == outLen) r.rc = -1;
         }
       }
       finishError(io, r.irq);
