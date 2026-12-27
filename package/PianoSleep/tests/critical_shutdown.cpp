@@ -122,13 +122,13 @@ int main() {
     assert(trace.halts == 1);
 
     confirm();
-    assert(publish(70000, false, false) == CritAction::release);
-    assert(!watch.holding() && gPianoCritActive);
-    // s97 loses the 'asked' phase on a missing reading. A later good AC
-    // reading no longer sends cancel. Record this gap, never assume recovery.
-    assert(publish(80000, true) == CritAction::none);
+    // A stale gauge cannot withdraw a shutdown already delivered to 0088.
+    // Keep the hold and the ability to cancel it once supply actually returns.
+    assert(publish(70000, false, false) == CritAction::none);
+    assert(watch.holding() && gPianoCritActive);
+    assert(publish(80000, true) == CritAction::cancel);
     run();
-    assert(trace.halts == 1 && !watch.cancels());
+    assert(!trace.halts && watch.cancels() == 1 && !watch.holding());
 
     trace = {};
     gPianoCritActive = 0;
@@ -136,5 +136,5 @@ int main() {
     assert(request("PianoPower", "low", 60) == kIOReturnSuccess);
     assert(request("again", "low", 60) == kIOReturnBusy);
     assert(trace.messages == 1 && trace.pending.empty() && !trace.halts);
-    puts("0088: 7 serial traces passed (includes stale-then-AC and missing worker gaps)");
+    puts("0088: 7 serial traces passed (includes stale-then-AC recovery and missing worker)");
 }

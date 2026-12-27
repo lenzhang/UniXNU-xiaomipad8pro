@@ -84,11 +84,13 @@ class CritWatch {
       }
       return reset(CritAction::none, "on external power: never", why);
     }
-    if (!r.known) return reset(CritAction::none, "no fresh reading: nothing counts", why);
+    // A missing sample resets confirmation, but cannot retract a delivered
+    // 0088 request. Keep its hold and the cancellation on the next AC edge.
     if (phase_ == CritPhase::asked) {
       *why = "the shutdown is asked already";
       return CritAction::none;
     }
+    if (!r.known) return reset(CritAction::none, "no fresh reading: nothing counts", why);
     const CritLevel level = critLevel(l, r);
     if (level == CritLevel::above) return reset(CritAction::none, "above the limits", why);
     if (level == CritLevel::band) {
