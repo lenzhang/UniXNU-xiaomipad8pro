@@ -10,6 +10,9 @@ Retain the notices, terms, patent grant and disclaimers in
 The original driver provenance is in `package/PianoTorch/UPSTREAM.torch` and its licence sidecar.
 Piano modifications and existing code retain their file licences.
 
+- `drivers/common/log/{LogLine.h,tests/log_line.cpp}` at `51393eeb3ad14939e3e0c4823488e025b998e46d`
+  and its driver integration at `9c992f06f6f22175b5aa57d80136b499ead59ba6` go to
+  `package/PianoTorch/{LogLine.h,tests/log_line.inc,PianoTorch.cpp}` with the PianoTorch prefix.
 - `drivers/common/privilege/CallerPrivilege.h` at `c3fdbb9ff853100af1d4471143fb9e86842a22a2`
   goes to `package/PianoTorch/CallerPrivilege.h` for the root and console task checks.
 - `drivers/soc/torch/Sm8750Torch.cpp`, `Sm8750TorchClient.h`, `TorchCore.h` and `tests/torch_host.cpp`

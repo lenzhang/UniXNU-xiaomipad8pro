@@ -618,9 +618,11 @@ static void testBootOff()
   }
 }
 #include "pm8550.inc"
+#include "log_line.inc"
 
 int main()
 {
+  CHECK(testLogLines() == 0);
   testModule();
   testConstants();
   testAllowlist();

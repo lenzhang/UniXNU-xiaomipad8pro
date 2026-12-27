@@ -60,3 +60,6 @@ Foreground production port, superseding the historical host-only comparison abov
   Adopt the final turn-on temperature sample, open/short decision and duration contract.
   See NOTICE.full-torch-1227.md for revisions. Keep Piano's 400 mA pair, reported temperatures,
   observer and power handling. The old diagnostic and host qualification sections above are historical.
+  drivers/common/log/{LogLine.h,tests/log_line.cpp} -> LogLine.h, tests/log_line.inc (PianoTorch prefix).
+  Split the survey and SPMI summary at XNU's serial line boundary, per 51393eeb3ad14939e3e0c4823488e025b998e46d
+  and 9c992f06f6f22175b5aa57d80136b499ead59ba6, BSD-2-Clause-Patent.
