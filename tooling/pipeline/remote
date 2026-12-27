@@ -12,11 +12,12 @@ run     Sends the tree as it is now (tracked files, uncommitted changes, new fil
         Exported PIANO_*, K27_*, compiler and sanitizer variables go along. A path of this tree in an argument or a variable becomes the
         path there. If the machine cannot be reached, or CMD names a file outside the tree, CMD runs here and the first line says so.
 status  The machine's load, memory and disk, and its trees.
-clean   Deletes trees there: those whose folder here is gone, those of one job, or one tree.
+clean   Deletes trees there: those whose folder here is gone, those of one job, or one tree. A tree with a command running is kept, but
+        --job says that the job has ended and stops what it left.
 
 The machine is named in ~/.config/piano/build-machine.json, never in this repository:
     {"host": "ssh alias", "shell": "the command that starts bash with its script on stdin"}
-Only ~/piano-jobs is used there: store.git (all trees' objects) and wt/NAME. This file is also the program at the other end.
+Only ~/piano-jobs is used there: store.git (all trees' objects), wt/NAME and tmp/HASH (its TMPDIR). This file is also the program at the other end.
 """
 import argparse
 import fcntl
@@ -145,8 +146,11 @@ def serve_run(ask, pipe_in, pipe_out):
     if inputs:
         subprocess.run(['tar', '-xf', '-', '-C', str(tree)], input=inputs, check=True)
     here = lambda text: text.replace(ask['source'], str(tree))
+    scratch = scratch_of(tree.name)
+    scratch.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, 'PATH': f"{mac_names()}:{os.environ['PATH']}",
            'ASAN_OPTIONS': 'detect_leaks=0',       # macOS has no leak check
+           'TMPDIR': str(scratch),
            'PYTHONUNBUFFERED': '1',                # rows arrive as they are printed
            'CI_SUBJOBS': '4',                      # host-test-jobs.sh's most; it takes 2 unasked, for a busy Mac
            'CPATH': str(tree / 'tooling/pipeline/linux/include'), **{key: here(value) for key, value in ask['env'].items()}}
@@ -198,14 +202,19 @@ def trees_there():
         yield note.name, json.loads(note.read_text())
 
 
+def scratch_of(name):
+    return JOBS / 'tmp' / name[-8:]   # short: a test's socket path has 108 bytes there
+
+
 def processes_in(tree):
-    count = 0
+    found = []
     for entry in Path('/proc').glob('[0-9]*/cwd'):
         try:
-            count += Path(os.readlink(entry)).is_relative_to(tree)
+            if Path(os.readlink(entry)).is_relative_to(tree):
+                found.append(int(entry.parent.name))
         except OSError:
             pass
-    return count
+    return found
 
 
 def serve_status(ask, pipe_in, pipe_out):
@@ -218,7 +227,7 @@ def serve_status(ask, pipe_in, pipe_out):
         tree = JOBS / 'wt' / name
         size = subprocess.run(['du', '-sm', str(tree)], stdout=subprocess.PIPE, text=True).stdout.split()[:1]
         rows.append(f"{name}  job {about['job'] or '-'}  {(size or ['?'])[0]} MB  last run {(time.time() - about['at']) / 60:.0f} min ago  "
-                    f'{processes_in(tree)} processes')
+                    f'{len(processes_in(tree))} processes')
     send(pipe_out, b'1', ('\n'.join(rows) + '\n').encode())
     send(pipe_out, b'X', b'0')
 
@@ -228,11 +237,19 @@ def serve_clean(ask, pipe_in, pipe_out):
     kind, names = receive(pipe_in)
     for name in json.loads(names or b'[]'):
         tree = JOBS / 'wt' / name
-        if processes_in(tree):
+        left = processes_in(tree)
+        if ask['ended']:   # a hung test outlives its job there, on a processor of its own
+            for process in left:
+                try:
+                    os.kill(process, signal.SIGKILL)
+                except ProcessLookupError:   # it ended with the one before it
+                    pass
+        elif left:
             send(pipe_out, b'1', f'{name}: a command is running, kept\n'.encode())
             continue
         with Lock('store'), Lock(name):
             shutil.rmtree(tree, ignore_errors=True)
+            shutil.rmtree(scratch_of(name), ignore_errors=True)
             git('worktree', 'prune', cwd=STORE)
             for ref in git('for-each-ref', '--format=%(refname)', f'refs/trees/{name}', f'refs/heads-of/{name}', cwd=STORE).decode().split():
                 git('update-ref', '-d', ref, cwd=STORE)
@@ -428,7 +445,7 @@ def clean(args):
         if args.tree:
             return [name for name in trees if name == name_of(Path(args.tree).resolve())]
         return [name for name, about in trees.items() if not Path(about['source']).is_dir()]
-    return ask_simple({'do': 'clean'}, choose)
+    return ask_simple({'do': 'clean', 'ended': bool(args.job)}, choose)
 
 
 def main():
