@@ -2986,6 +2986,39 @@ static void testDirectFaultOwnership()
   }
 }
 
+// A direct frame that faulted or underran goes back to the shadow and its lease with it, and the next one is direct again. A streak
+// gives flips up for a while.
+static void testDirectFailedFrame()
+{
+  for (bool faulted : {false, true}) {
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
+    auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    const auto fail = [&] {
+      if (faulted) r.smmu.badWindow = sm::slotIova(unsigned(r.f.slots.victim()));
+      else r.dpu.underrunNext = true;
+    };
+    fail();
+    CHECK(r.f.requestDirect(qb) == kPianoDpuFlipIndeterminate && a.refs == 1 && b.refs == 1);   // both leases until the shadow drained
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.refs && !b.refs && !faultPending(r));
+    CHECK(r.f.state == State::ready && r.f.rec.streak == 1 && r.f.st.faults[0] == faulted && !r.f.st.faults[1]);
+    r.smmu.badWindow = 0;
+    CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && r.f.rec.streak == 0 && b.refs == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    for (unsigned i = 1; i <= r.f.cfg.missStreak; ++i) {
+      fail();
+      CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+      r.smmu.badWindow = 0;
+      CHECK(r.f.suspended() == (i == r.f.cfg.missStreak) && r.f.state == State::ready);
+    }
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipOff && !a.refs && !b.refs && !r.hw.liveCookies);
+  }
+}
+
 static void testSharedBankPrimaryRecovery()
 {
   Rig r;
@@ -5457,6 +5490,7 @@ int main(int argc, char **argv)
   testFaultUnderShownFrame();
   testPanelFaultGuards();
   testDirectFaultOwnership();
+  testDirectFailedFrame();
   testSharedBankPrimaryRecovery();
   testDirectCursor();
   testCursorGeometry();

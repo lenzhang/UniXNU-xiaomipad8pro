@@ -2275,9 +2275,8 @@ class Flipper {
       const uint32_t pending = directUncertain ? directFlush | (cursorStaged ? overlay::kCursorStageFlush : 0) : 0;
       const auto base = directBasePlan(pending);
       if (!base.ok || base.baseStage != directStage) return r.result = kPianoDpuFlipIndeterminate;
-      // Always try the emergency shadow on a verified route. A raw
-      // syndrome may belong to the other output. Leave it for its owner
-      // and retain the leases if the drain below cannot prove a clean stop.
+      // Always try the emergency shadow on a verified route. Retain the leases
+      // if the drain below cannot prove a clean stop.
       underruns();
       static constexpr overlay::CursorTarget hidden{};
       const bool preserve = keepCursor && !directUncertain && !cursorStaged &&
@@ -2286,7 +2285,7 @@ class Flipper {
       r.latchUs = l.us;
       r.flushMask = l.mask;
       l.publish(r);
-      if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns())
+      if (!l.ok || !settleFault("under a direct frame") || underruns())
         return holdDirect(r);
       directShadowLatched = true;
     }
@@ -2298,6 +2297,12 @@ class Flipper {
     slots.shown = slots.pending = -1;
     directShadowLatched = directShown = directUncertain = false;
     ++st.toBoot;
+    if (directFailed) {
+      // The frame that failed is off the panel and its lease back: it cost itself. A streak of them gives flips up like any other.
+      directFailed = false;
+      troubled("a direct frame failed", "the shadow is on the panel", true);
+      if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    }
     return r.result = kPianoDpuFlipShown;
   }
 
@@ -2631,7 +2636,7 @@ class Flipper {
     r.latchUs = l.us;
     r.flushMask = l.mask;
     l.publish(r);
-    if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns() || !hw.surfaceDirectProducer(request))
+    if (!l.ok || !settleFault("at a direct flip", s) || underruns() || !hw.surfaceDirectProducer(request))
       return holdDirect(r);
 
     slots.shown = s;
