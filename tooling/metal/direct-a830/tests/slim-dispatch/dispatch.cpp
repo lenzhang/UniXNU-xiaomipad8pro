@@ -610,6 +610,41 @@ void storage(Bench& bench, const Fixtures& fixtures)
     bench.finish(fence);
 }
 
+// Threads that prepare at the same time do not share a batch. Each has its own buffers and checks its own sums.
+void threads(Bench&, const Fixtures& fixtures)
+{
+    Oracle oracle{.adds = true};
+    Engine engine(make_mock(MockOptions{.context = &oracle, .complete = &Oracle::complete}),
+                  IovaWindow{Bench::window, UINT64_C(0x200000000) - Bench::window});
+    const auto pipeline = engine.compile(fixtures.add);
+    constexpr unsigned workers = 4, turns = 100, sums = 16;
+    std::array<std::string, workers> wrong;
+    {
+        std::vector<std::jthread> pool;
+        for (unsigned id = 0; id < workers; ++id)
+            pool.emplace_back([&, id] {
+                try {
+                    const auto a = engine.allocate(4096), c = engine.allocate(sums * 256);
+                    std::ranges::fill(floats(a), float(id + 1));
+                    for (unsigned turn = 0; turn < turns; ++turn) {
+                        std::ranges::fill(floats(c), 0.f);
+                        Engine::Batch batch;
+                        for (size_t i = 0; i < sums; ++i)
+                            batch.dispatches.push_back(add(pipeline, a, 0, a, 256, c, i * 256));
+                        require(engine.wait(engine.submit(batch)), "the fence retires");
+                        for (const float value : floats(c))
+                            require(value == 2 * float(id + 1), "a thread gets its own sums");
+                    }
+                } catch (const std::exception& error) {
+                    wrong[id] = error.what();
+                }
+            });
+    }
+    for (const auto& what : wrong)
+        require(what.empty(), what);
+    require(oracle.sum_uses == workers * turns * sums, "every dispatch ran once");
+}
+
 struct Scenario {
     const char* name;
     void (*run)(Bench&, const Fixtures&);
@@ -619,7 +654,7 @@ constexpr Scenario scenarios[] = {
     {"indirect", indirect},       {"aliases", aliases},   {"textures", textures},           {"xr-producer", xr_producer},
     {"xr-joined", xr_joined},     {"logical-ends", logical_ends}, {"released", released},   {"failed-prefix", failed_prefix},
     {"delayed", delayed},         {"storage", storage},   {"imports", imports},         {"fresh-epoch", fresh_epoch},
-    {"growing", growing},
+    {"growing", growing},         {"threads", threads},
 };
 
 // ---- cost
