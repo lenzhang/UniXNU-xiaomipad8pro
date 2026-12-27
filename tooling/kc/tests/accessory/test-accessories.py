@@ -114,10 +114,16 @@ class AccessoryTests(unittest.TestCase):
 
     def test_a_realtek_adapter_goes_to_the_patcher_before_the_composite_driver(self):
         bundles = collection()
-        bundles[PATCHER][1]['Realtek']['IOProbeScore'] = 0
-        self.assertEqual(self.check(bundles)[0], 0)    # equal scores: the vendor and product decide, in IOUSBHostFamily
-        bundles[COMPOSITE][1]['composite']['IOProbeScore'] = 12000
+        bundles[PATCHER][1]['Realtek'] = usb(PATCHER, 'IOUSBHostDevice', bDeviceClass=0)
+        bundles[COMPOSITE][1]['composite']['IOProbeScore'] = 1    # a rule for the class alone no longer comes first
         self.refused(bundles, 'Realtek RTL8153 Ethernet: no personality', 'Realtek RTL8156 Ethernet: no personality')
+
+    def test_a_magic_accessory_on_a_cable_is_not_a_plain_mouse_or_keyboard(self):
+        for rule, what in (('1452 trackpad', 'Magic Trackpad touch, wired'), ('1452 keyboard', 'Magic Keyboard, wired')):
+            with self.subTest(rule=rule):
+                bundles = collection()
+                del bundles[RULES][1][rule]['VendorID'], bundles[RULES][1][rule]['ProductIDArray']    # now less than the fallback
+                self.refused(bundles, f'{what}: no personality gives it to')
 
     def test_a_rule_for_an_absent_driver_is_named(self):
         bundles = collection()

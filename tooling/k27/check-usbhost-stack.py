@@ -45,8 +45,10 @@ RESOURCE_GATES = (
 )
 # Resources the stack's own kexts publish once loaded (so a personality waiting for one cannot match before the stack loads).
 STACK_RESOURCES = {'com.apple.iokit.SCSISubsystemGlobals'}
-# One nub per class of accessory, as its USB or HID descriptor gives it, and the driver that must take it.
+# One nub per class of accessory, as its USB or HID descriptor gives it, and the driver that must take it. The rules of
+# PianoUsbHostStackA2 for any USB keyboard or mouse claim the Magic accessories too, and must lose.
 APPLE_USB, APPLE_BLUETOOTH = 0x05ac, 0x004c
+CABLE = {'Transport': 'USB', 'below': NUB}
 DEVICE, INTERFACE, HID, L2CAP = 'IOUSBHostDevice', 'IOUSBHostInterface', 'IOHIDInterface', 'IOBluetoothL2CAPChannel'
 PATCHER, TOPCASE = 'com.apple.driver.usb.realtek8153patcher', 'com.apple.driver.AppleTopCaseHIDEventDriver'
 USB_TOPCASE, MAGIC_KEYS = 'com.apple.driver.AppleUSBTopCaseDriver', 'com.apple.driver.AppleHIDKeyboard'
@@ -65,20 +67,20 @@ ACCESSORIES = (
     ('USB audio stream', INTERFACE, {'bInterfaceClass': 1, 'bInterfaceSubClass': 2, 'bInterfaceProtocol': 0}, USB_AUDIO),
     ('iPhone', DEVICE, {'idVendor': APPLE_USB, 'idProduct': 0x12a8, 'bDeviceClass': 0}, IPHONE),
     ('Magic Trackpad, wired', INTERFACE, {'idVendor': APPLE_USB, 'idProduct': 0x0324, 'bConfigurationValue': 1,
-     'bInterfaceNumber': 1, 'bInterfaceClass': 3, 'bInterfaceSubClass': 0, 'bInterfaceProtocol': 0}, USB_TOPCASE),
-    ('Magic Trackpad touch, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (1, 2)}, TOPCASE),
-    ('Magic Trackpad click, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (0xff00, 13)}, ACTUATOR),
+     'bInterfaceNumber': 1, 'bInterfaceClass': 3, 'bInterfaceSubClass': 0, 'bInterfaceProtocol': 0, 'below': NUB}, USB_TOPCASE),
+    ('Magic Trackpad touch, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (1, 2), **CABLE}, TOPCASE),
+    ('Magic Trackpad click, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (0xff00, 13), **CABLE}, ACTUATOR),
     ('Magic Trackpad touch, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0324, 'usage': (1, 2)}, TOPCASE),
     ('Magic Trackpad click, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0324, 'usage': (0xff00, 13)}, ACTUATOR),
     ('Magic Mouse, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0323, 'usage': (1, 2)}, TOPCASE),
     ('Magic Mouse of 2009, Bluetooth', L2CAP, {'VendorID': APPLE_USB, 'ProductID': 0x030d, 'PSM': 17}, OLD_MAGIC),
-    ('Magic Keyboard, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x029a, 'usage': (1, 6)}, MAGIC_KEYS),
+    ('Magic Keyboard, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x029a, 'usage': (1, 6), **CABLE}, MAGIC_KEYS),
     ('Magic Keyboard, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x029a, 'usage': (1, 6)}, MAGIC_KEYS),
 )
 # Kernel modules without personalities, named by a system extension's.
 ACCESSORY_MODULES = (('USB camera', 'com.apple.UVCService'),)
 IDENTITY = ('idVendor', 'bDeviceClass', 'bConfigurationValue', 'bInterfaceNumber', 'bInterfaceClass', 'bInterfaceSubClass',
-            'bInterfaceProtocol', 'VendorID', 'PSM')
+            'bInterfaceProtocol', 'VendorID', 'Transport', 'PSM')
 BOOT_PROVIDERS = {'IOPlatformExpertDevice', 'IOPlatformDevice', 'IOService', 'AppleARMIODevice', 'IODTNub'}
 
 
@@ -125,29 +127,45 @@ def check_a2_consumers(by_id):
     return problems
 
 
-def matches(personality, provider, nub):
-    """Whether a personality takes a nub on what the descriptor says (a rule that asks for more does not)."""
-    if personality.get('IOProviderClass') != provider or {'IOPropertyMatch', 'IOParentMatch', 'IONameMatch'} & personality.keys():
-        return False
-    if any(key in personality and personality[key] not in ('*', nub.get(key)) for key in IDENTITY):
-        return False
+def score(personality, provider, nub):
+    """How strongly a personality claims a nub by its descriptor, or None when it does not.
+
+    HID: IOProbeScore and what IOHIDFamily's MatchPropertyTable adds (IOHIDFamilyPrivate.cpp). USB: a rule that names the product
+    or the vendor comes before one for a class, as Apple's TopCase rules do before our fallbacks (yzddmr6/onepluspad-2pro-macos
+    #520)."""
+    if personality.get('IOProviderClass') != provider or 'IONameMatch' in personality:
+        return None
+    if personality.get('IOParentMatch', {'IOProviderClass': nub.get('below')}) != {'IOProviderClass': nub.get('below')}:
+        return None
+    wanted = {key: personality[key] for key in IDENTITY if key in personality} | personality.get('IOPropertyMatch', {})
+    if any(value not in ('*', nub.get(key)) for key, value in wanted.items()):
+        return None
+    product = 0
     for key in ('idProduct', 'ProductID'):
-        wanted = [*personality.get(f'{key}Array', ()), *([personality[key]] if key in personality else [])]
-        if wanted and nub.get(key, 0) & personality.get(f'{key}Mask', 0xffff) not in wanted and '*' not in wanted:
-            return False
+        named = [*personality.get(f'{key}Array', ()), *([personality[key]] if key in personality else [])]
+        if '*' not in named and named:
+            if nub.get(key, 0) & personality.get(f'{key}Mask', 0xffff) not in named:
+                return None
+            product = 1000 if key in personality else 975
     pairs = personality.get('DeviceUsagePairs')
-    return not pairs or nub.get('usage') in {(pair.get('DeviceUsagePage'), pair.get('DeviceUsage')) for pair in pairs}
+    if pairs and nub.get('usage') not in {(pair.get('DeviceUsagePage'), pair.get('DeviceUsage')) for pair in pairs}:
+        return None
+    explicit = personality.get('IOProbeScore', 0)
+    if provider == HID:
+        return (explicit + (5000 + product if 'VendorID' in personality else 0) + (1000 if 'Transport' in personality else 0) +
+                (1200 if pairs else 0),)
+    return bool(product), 'idVendor' in personality, explicit
 
 
 def check_accessories(by_id):
     rules = [(bundle, name, p) for bundle, row in by_id.items() for name, p in (row.get('IOKitPersonalities') or {}).items()]
     problems = [f'A2: {what}: {module} is not in the collection' for what, module in ACCESSORY_MODULES if module not in by_id]
     for what, provider, nub, driver in ACCESSORIES:
-        takers = [p for _, _, p in rules if matches(p, provider, nub)]
-        first = max((p.get('IOProbeScore', 0) for p in takers), default=0)
+        claims = [(claim, p.get('CFBundleIdentifier')) for _, _, p in rules if (claim := score(p, provider, nub))]
+        first = max((claim for claim, _ in claims), default=None)
         if driver not in by_id:
             problems.append(f'A2: {what}: {driver} is not in the collection')
-        elif not any(p.get('CFBundleIdentifier') == driver and p.get('IOProbeScore', 0) == first for p in takers):
+        elif (first, driver) not in claims:
             problems.append(f'A2: {what}: no personality gives it to {driver}')
     absent = {}
     for bundle, name, p in rules:
