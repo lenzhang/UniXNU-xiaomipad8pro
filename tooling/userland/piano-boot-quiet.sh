@@ -71,7 +71,9 @@ NOTIFY_DIR=''
 # disabled here; piano-spotlight-index clears the VM-era seed's disable of them.
 # ---------------------------------------------------------------------------
 
-# Bucket 1: broken / SEP-less / hardware-absent on piano (system domain)
+# Bucket 1 (system domain): jobs with a demonstrated respawn loop because a kernel side is missing. Missing hardware alone is
+# no reason: nfcd and accessoryupdaterd had no loop, a stock Mac without the hardware runs both, and they left on 2026-12-27
+# (R2_SYS).
 # com.apple.fairplayd (2026-12-01): no FairPlay kernel side on piano (FairPlayIOKit is
 # not in the KC, no AvpFairPlay VirtIO device, no FairPlay keystore, mobileactivationd
 # exec-denied), so it exits at start and launchd re-demands it every 10 s for a client
@@ -80,8 +82,6 @@ NOTIFY_DIR=''
 SYS_BROKEN='
 com.apple.prngseedd
 com.apple.lskdd
-com.apple.nfcd
-com.apple.accessoryupdaterd
 com.apple.fairplayd
 '
 
@@ -194,7 +194,11 @@ com.apple.speech.speechdatainstallerd
 # Both domains (2026-12-26): R2_SYS holds system labels, R2_GUI those of UID 501. One label a line, one line per label ever
 # in r2-restore.tsv: a label is given back once, and a choice the owner makes afterwards stands. A label is taken back
 # into the policy by moving its line to a list above (then the regress row and the test name it too).
+# nfcd and accessoryupdaterd (2026-12-27): the old seed had system jobs off before this policy first ran (the R1 note above),
+# so a recorded `true` is not a person's choice for these two either.
 R2_SYS='
+com.apple.nfcd
+com.apple.accessoryupdaterd
 '
 R2_GUI='
 com.apple.duetexpertd

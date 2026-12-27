@@ -21,7 +21,8 @@ R1 = set(R1_SYSTEM + R1_GUI)
 # (ATXAppDirectoryClient), without which Siri AI's Apps (Launchpad) grid (SpotlightUIShared.AppZKWQuery)
 # gets NSCocoaErrorDomain 4099 and renders 0 categories / 0 icons. Re-enabled once and bootstrapped
 # into a live gui/<uid> session if not loaded.
-R2_SYSTEM = ()
+# nfcd and accessoryupdaterd (2026-12-27): no respawn loop, and a stock Mac without the hardware runs both.
+R2_SYSTEM = ("com.apple.nfcd", "com.apple.accessoryupdaterd")
 R2_GUI = ("com.apple.duetexpertd",)
 R2 = set(R2_SYSTEM + R2_GUI)
 POLICY_LISTS = ("SYS_BROKEN", "SYS_TELEMETRY", "SYS_FORCE_ENABLED_BOOTOUT", "GUI_BROKEN", "GUI_TELEMETRY", "GUI_BLOAT")
