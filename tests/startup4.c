@@ -211,7 +211,7 @@ static void dependencies(void)
 static void failures(void)
 {
     const char *names[] = {"brightness-sync", "keepawake", "spotlight-scope", "rotated-loginwindow",
-                           "osk-watch-loginwindow", "rotated", "osk-watch"};
+                           "osk-watch-loginwindow", "rotated", "osk-watch", "pen"};
     for (size_t i = 0; i < COUNT(names); i++) {
         const struct Task *task = lookup(names[i]);
         assert(!task->throttle && task->flags & ON_FAILURE);

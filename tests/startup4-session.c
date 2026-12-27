@@ -36,8 +36,10 @@ static struct {
     {.program = "notifyutil"},
     {.program = "piano-icloud"},
     {.program = "piano-store-apps"},
+    {.program = "piano-pen-rate"},
+    {.program = "piano-pen-agent"},
 };
-enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE };
+enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE, PENRATE, PEN };
 
 static int state(char *identity, size_t size)
 {
@@ -78,19 +80,19 @@ static int launch(pid_t *pid, const char *path)
     if (late && i == CAMERA && runs[i].calls == 1)
         return EAGAIN;
     *pid = runs[i].pid = (pid_t)i + 40;
-    const unsigned seconds[] = {11, 61, 16, 62, 0, 30, 0};
+    const unsigned seconds[] = {11, 61, 16, 62, 0, 30, 0, 61, 61};
     if (late && now < seconds[i] * UINT64_C(1000000000))
         runs[i].status = i == ROTATION ? SIGABRT : 1 << 8;
     else {
         assert(++runs[i].successes == 1);
-        runs[i].status = i == ROTATION || i == OSK ? -1 : 0;
+        runs[i].status = i == ROTATION || i == OSK || i == PENRATE || i == PEN ? -1 : 0;
     }
     return 0;
 }
 
 static int terminate(pid_t pid, int sig)
 {
-    assert(exiting && sig == SIGTERM && (pid == 40 + ROTATION || pid == 40 + OSK));
+    assert(exiting && sig == SIGTERM && (pid == 40 + ROTATION || pid == 40 + OSK || pid == 40 + PENRATE || pid == 40 + PEN));
     assert(runs[pid - 40].pid == pid);
     runs[pid - 40].status = sig;
     return 0;
@@ -98,7 +100,7 @@ static int terminate(pid_t pid, int sig)
 
 static pid_t collect(pid_t pid, int *status, int flags)
 {
-    assert(flags == WNOHANG && pid >= 40 && pid <= 40 + STORE);
+    assert(flags == WNOHANG && pid >= 40 && pid <= 40 + PEN);
     assert(runs[pid - 40].pid == pid);
     if (runs[pid - 40].status < 0)
         return 0;
@@ -162,7 +164,7 @@ static void session(uid_t uid, int slow, int restart)
     assert(supervise(user ? AQUA : LOGINWINDOW) == 0 && exiting);
     for (size_t i = 0; i < COUNT(runs); i++) {
         bool daemon = i == ROTATION || i == OSK;
-        bool every_session = i == CLOUD;  // its receipt is the account state, not the helper record
+        bool every_session = i == CLOUD || i == PENRATE || i == PEN;  // the account state is its receipt; the pen's tasks run for the session
         bool expected = opt_out ? i >= LOGIN : daemon || (user && (!restart || every_session));
         assert(!runs[i].pid && runs[i].successes == (unsigned)expected);
         if (slow && expected && i != LOGIN && i != STORE)
