@@ -1834,11 +1834,13 @@ def live_tests(tmp):
                               '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe', '/usr/local/bin/vdec-probe',
                               '/usr/local/libexec/PianoHelper', '/usr/local/libexec/piano-brightness-sync',
                               '/usr/local/libexec/piano-aned-helper',
+                              '/usr/local/libexec/piano-ane-cpu', '/usr/local/libexec/piano-ane-dsp',
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-bt-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings', '/usr/local/libexec/piano-store-apps',
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
+                              '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
                               '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
@@ -1872,7 +1874,9 @@ def live_tests(tmp):
                                                 (tmp / 'real/live/staging/manifest.tsv').read_text().splitlines()[1:])}
         archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging' / staged_at[d])], timeout=60,
                        capture_output=True, text=True).stdout.strip() for d in machos}
-        check(set(archs.values()) == {'arm64'}, 'each one thin arm64')
+        arm64e = {'/usr/local/libexec/piano-thermald'}   # configs/userland.toml builds this one, and only this one, as arm64e
+        wrong = {d: a for d, a in archs.items() if a != ('arm64e' if d in arm64e else 'arm64')}
+        check(archs and not wrong, f'each one thin arm64 (piano-thermald: arm64e): {wrong}')
         code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
         again = json.loads((tmp / 'real/live/live.json').read_text())
         check(code == 0 and again['archive_sha256'] == real['archive_sha256'], 'the real bundle is reproducible (the build stamps hold)')
@@ -2083,6 +2087,9 @@ def npu_runtime_tests(tmp):
     check(all(stage.dest_kind(d) == 'file' for d in dests) and not any(
         stage.dest_kind(d) for d in (f'{stage.NPU_ROOT}/fastrpc_shell_3', f'{stage.NPU_ROOT}/libother.so', f'{stage.NPU_ROOT}/sub/x')),
         'the staged directory takes the three files PianoFastrpc opens, and nothing else')
+    check(stage.dest_kind(stage.NPU_SKEL) == 'file' and stage.NPU_SKEL == f'{stage.NPU_ROOT}/libpiano_npu_skel.so' and
+          stage.NPU_SKEL not in stage.NPU_DATA and not stage.dest_kind(stage.NPU_SKEL + '.old'),
+          'and the library built from tooling/native/npu/dsp-skel, which is none of the stock files')
     plan = stage.add_npu_runtime(stage.load_manifest(test_manifest(tmp)), root)
     unit = plan['units'][-1]
     check(unit['name'] == stage.NPU_UNIT and unit['on'] and not unit['planned'] and [f['dest'] for f in unit['files']] == dests and
