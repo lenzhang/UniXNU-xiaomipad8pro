@@ -101,6 +101,70 @@ def _normalize_systems(systems: Sequence[str]) -> tuple[str, ...]:
     return tuple(s for s in SYSTEM_ORDER if s in seen)
 
 
+def _entry_lines(installed, macos_spec, linux_spec):
+    lines = []
+    if "linux" in installed:
+        lines.extend([
+            "",
+            "[[driver]]",
+            f"path = {_toml_quote(EXT4_DRIVER_PATH, 'driver.path')}",
+            "connect = true",
+        ])
+
+    for system in installed:
+        lines.append("")
+        lines.append("[[entry]]")
+        if system == "macos":
+            lines.append('id = "macos"')
+            lines.append(f"title = {_toml_quote(macos_spec.title, 'macos.title')}")
+            lines.append('type = "xnu"')
+            lines.append(f"path = {_toml_quote(_require_volume_path(macos_spec.path, 'macos.path'), 'macos.path')}")
+            if macos_spec.args is not None:
+                lines.append(f"args = {_toml_quote(macos_spec.args, 'macos.args')}")
+        elif system == "linux":
+            volume = linux_spec.volume or "linux_rootfs"
+            lines.append('id = "linux"')
+            lines.append(f"title = {_toml_quote(linux_spec.title, 'linux.title')}")
+            lines.append('type = "linux"')
+            lines.append(f"volume = {_toml_quote(volume, 'linux.volume')}")
+            lines.append(f"path = {_toml_quote(_require_volume_path(linux_spec.path, 'linux.path'), 'linux.path')}")
+            if linux_spec.initrd is not None:
+                lines.append(
+                    f"initrd = {_toml_quote(_require_volume_path(linux_spec.initrd, 'linux.initrd'), 'linux.initrd')}"
+                )
+            if linux_spec.dtb is not None:
+                lines.append(
+                    f"dtb = {_toml_quote(_require_volume_path(linux_spec.dtb, 'linux.dtb'), 'linux.dtb')}"
+                )
+            if linux_spec.args_file is not None:
+                lines.append(
+                    f"args_file = {_toml_quote(_require_volume_path(linux_spec.args_file, 'linux.args_file'), 'linux.args_file')}"
+                )
+            if linux_spec.args is not None:
+                lines.append(f"args = {_toml_quote(linux_spec.args, 'linux.args')}")
+        elif system == "android":
+            lines.append('id = "android"')
+            lines.append('title = "Android"')
+            lines.append('type = "action"')
+            lines.append('action = "android"')
+
+    return lines
+
+
+def piano_candidates(android_title: str = "HyperOS") -> str:
+    """The two Piano ESP builders supply XNU entries, actions and the default.
+    The boot manager decides which of these candidates are actually installed.
+    """
+    lines = _entry_lines(("linux",), None, LinuxEntry())
+    lines.extend([
+        "[[entry]]", 'id = "android"', f"title = {_toml_quote(android_title, 'android.title')}",
+        'type = "action"', 'action = "android"',
+        "[[entry]]", 'id = "language"', 'title = "Language"',
+        'type = "action"', 'action = "language"',
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def generate_unixnu_toml(
     systems: Sequence[str],
     *,
@@ -152,50 +216,7 @@ def generate_unixnu_toml(
         'layout = "auto"',
     ]
 
-    if "linux" in installed:
-        lines.extend([
-            "",
-            "[[driver]]",
-            f"path = {_toml_quote(EXT4_DRIVER_PATH, 'driver.path')}",
-            "connect = true",
-        ])
-
-    for system in installed:
-        lines.append("")
-        lines.append("[[entry]]")
-        if system == "macos":
-            lines.append('id = "macos"')
-            lines.append(f"title = {_toml_quote(macos_spec.title, 'macos.title')}")
-            lines.append('type = "xnu"')
-            lines.append(f"path = {_toml_quote(_require_volume_path(macos_spec.path, 'macos.path'), 'macos.path')}")
-            if macos_spec.args is not None:
-                lines.append(f"args = {_toml_quote(macos_spec.args, 'macos.args')}")
-        elif system == "linux":
-            volume = linux_spec.volume or "linux_rootfs"
-            lines.append('id = "linux"')
-            lines.append(f"title = {_toml_quote(linux_spec.title, 'linux.title')}")
-            lines.append('type = "linux"')
-            lines.append(f"volume = {_toml_quote(volume, 'linux.volume')}")
-            lines.append(f"path = {_toml_quote(_require_volume_path(linux_spec.path, 'linux.path'), 'linux.path')}")
-            if linux_spec.initrd is not None:
-                lines.append(
-                    f"initrd = {_toml_quote(_require_volume_path(linux_spec.initrd, 'linux.initrd'), 'linux.initrd')}"
-                )
-            if linux_spec.dtb is not None:
-                lines.append(
-                    f"dtb = {_toml_quote(_require_volume_path(linux_spec.dtb, 'linux.dtb'), 'linux.dtb')}"
-                )
-            if linux_spec.args_file is not None:
-                lines.append(
-                    f"args_file = {_toml_quote(_require_volume_path(linux_spec.args_file, 'linux.args_file'), 'linux.args_file')}"
-                )
-            if linux_spec.args is not None:
-                lines.append(f"args = {_toml_quote(linux_spec.args, 'linux.args')}")
-        elif system == "android":
-            lines.append('id = "android"')
-            lines.append('title = "Android"')
-            lines.append('type = "action"')
-            lines.append('action = "android"')
+    lines.extend(_entry_lines(installed, macos_spec, linux_spec))
 
     for entry_id, entry_title, action in UTILITY_ACTIONS:
         lines.extend([

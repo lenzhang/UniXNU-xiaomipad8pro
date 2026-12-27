@@ -173,5 +173,19 @@ int main(void)
         }
     }
     launch_pair();
+    // The current 27.3 menu has an inline Ubuntu set and XNU fastboot.
+    // A staged post-upgrade set replaces Ubuntu, preserving a single tile.
+    for (int staged=0;staged<=1;staged++) {
+        UNIXNU_ENTRY both[]={
+            {.Type=UniXNUEntryLinux,.Volume=1,.Path=4,.Initrd=5,.Dtb=6,.Args=L"root=PARTLABEL=linux_rootfs",.Id="ubuntu"},
+            {.Type=UniXNUEntryLinux,.Volume=2,.Path=4,.Initrd=5,.Dtb=6,.ArgsFile=7,.Id="linux"},
+            {.Type=UniXNUEntryXnu,.Volume=1,.Id="fastboot"}};
+        files[7]=staged;
+        UNIXNU_CONFIG c={both,3,0,15,3,1};
+        assert(!PianoDiscover(&menu,&c,0,page,NULL));
+        assert(c.EntryCount==2 && menu.inventory.installed==STAGE0_OS_LINUX);
+        assert(both[0].Volume==1+staged && both[1].Type==UniXNUEntryAction);
+        assert(both[1].Action==UniXNUActionFastboot);
+    }
     puts("selector, discovery, recovery, ADT/FDT, full menu and tools: ok");
 }

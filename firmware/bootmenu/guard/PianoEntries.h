@@ -91,14 +91,22 @@ static inline int PianoDiscover(struct piano_menu *m, UNIXNU_CONFIG *c, int ram,
 {
     struct boot_os_probe p = {0};
     UINTN count = 0, def = 0;
+    int staged_linux = 0;
     m->previous = NULL;
     m->notice = NULL;
     m->resume_seconds = c->Timeout;
     m->idle_seconds = c->FallbackTimeout ? c->FallbackTimeout : 15 /* menu/config.py */;
     for (UINTN i = 0; i < c->EntryCount; ++i) {
         UNIXNU_ENTRY *e = &c->Entries[i];
+        // Installed 27.3 menus also use an XNU reset helper named
+        // fastboot. Resolve it to the board action before probing any files.
+        if (e->Type == UniXNUEntryXnu && bh_str_eq(e->Id, "fastboot")) {
+            e->Type = UniXNUEntryAction;
+            e->Action = UniXNUActionFastboot;
+        }
         if ((ram && e->Type != UniXNUEntryAction && e->Volume != c->Volume) ||
             !PianoEntryPresent(e, &p, ram)) continue;
+        if (PianoUbuntu(e) && bh_str_eq(e->Id, "linux")) staged_linux = 1;
         if (i == c->DefaultIndex) def = count;
         c->Entries[count++] = *e;
     }
@@ -108,6 +116,9 @@ static inline int PianoDiscover(struct piano_menu *m, UNIXNU_CONFIG *c, int ram,
     c->EntryCount = c->DefaultIndex = 0;
     for (UINTN i = 0; i < count; ++i) {
         UNIXNU_ENTRY *e = &c->Entries[i];
+        // An offline upgrade publishes the new kernel and cmdline together.
+        // It supersedes the ESP's inline Ubuntu set, never a second tile.
+        if (staged_linux && PianoUbuntu(e) && bh_str_eq(e->Id, "ubuntu")) continue;
         if (!PianoKeepAction(e, &m->session)) continue;
         UINTN out = c->EntryCount++;
         if (def == i) c->DefaultIndex = out;
