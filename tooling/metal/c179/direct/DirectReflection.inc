@@ -577,7 +577,7 @@ struct DirectArgumentHandles {
         } else if (array) {
             for (NSUInteger i = 0; i < array->_arrayLength; ++i) {
                 const auto before = places.size() + pointers;
-                if (i && (!array->_stride || i > (UINT64_MAX - offset) / array->_stride || before >= most)) {
+                if (i && (!array->_stride || i > (UINT64_MAX - offset) / array->_stride || places.size() >= most)) {
                     incomplete = true;
                     break;
                 }

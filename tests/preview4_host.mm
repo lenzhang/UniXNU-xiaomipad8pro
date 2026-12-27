@@ -150,6 +150,8 @@ static void layouts()
     check(scan(@[arg], {nil, bytes, 8}) == std::vector<uint64_t>{101, 102}, "second pointed-to structure");
     check(gDirectReach.unread == unread, "two complete records");
     check(scan(@[arg], {nil, [NSData dataWithBytes:words length:sizeof(words) - 1], 8}).size() == 1, "partial trailing record skipped");
+    check(gDirectReach.unread == unread + 1, "incomplete last record reported");
+    unread = gDirectReach.unread.load();
     ptr->_dataSize = 0;
     check(scan(@[arg], {nil, bytes, 8}).size() == 1 && gDirectReach.unread == unread + 1, "unknown stride");
     ptr->_dataSize = 24;
@@ -181,6 +183,18 @@ static void layouts()
     nested->_pointerType = ptr;
     scan(@[arg], {nil, bytes, 8});
     check(gDirectReach.unread == unread + 8, "nested pointer not followed");
+    unread = gDirectReach.unread.load();
+    arg->binding.index = native::buffer_slots;
+    check(scan(@[arg], {}).empty() && gDirectReach.unread == unread + 1, "unaddressable reflected slot");
+    arg->binding.index = 3;
+    nested->_pointerType = nil;
+    nested->_arrayType = array;
+    array->_stride = 24;
+    array->_arrayLength = 65;
+    auto* many = [NSMutableData dataWithLength:65 * 24];
+    memset(many.mutableBytes, 1, many.length);
+    check(scan(@[arg], {nil, many, 0}).size() == 64 && gDirectReach.unread == unread + 2,
+          "existing diagnostic limit leaves explicit unknown");
     check(!gDirectReach.empty && !gDirectReach.unreachableKernel, "unavailable is not empty or missing");
 }
 
