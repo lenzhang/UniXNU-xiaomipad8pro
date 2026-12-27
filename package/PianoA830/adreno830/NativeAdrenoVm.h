@@ -339,7 +339,10 @@ public:
      * acquisition. A live mapping pins the BO while its display lease exists. */
     NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr);
     void endDisplayLease(NativeAdrenoMemory *);
-    bool requestDisplayRetire(uint64_t windowStart,uint64_t windowBytes);
+    /* Whether a job that holds these mappings may write a buffer the display scans out; that lease is then asked to end. written: the
+     * first page of every BO the job writes, null when the job does not tell (it may then write whatever it holds). A job that only
+     * reads the buffer, or does not name it, never waits for the display. Ring locked, as for the acquisition. */
+    bool requestDisplayRetire(const uint64_t *handles,size_t count,const uint64_t *written,size_t writes);
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
     IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);

@@ -1696,6 +1696,109 @@ static void panelKeepsWritersOnly()
     down(q.p);
 }
 
+/* The desktop on the panel, from its own memory (native-adreno-display-lease), while its owner goes on drawing. One connection holds a
+ * swapchain of three imported surfaces, an IB and the display's compressed copy (staging and product) in one window, as WindowServer
+ * does. Every SubmitJob goes through the shell's retry loop on a clock its 1 ms sleeps advance; nothing ends the lease in that loop,
+ * because the display worker holds it over the copy and until the next frame is on the panel. */
+static unsigned leasedJobs;
+static void panelKeepsWritersOnly()
+{
+    constexpr uint64_t base=UINT64_C(0x7e00000000),page=Pipeline::page,bytes=2*page;
+    Pipeline q(base,64*page);
+    auto &client=q.client;auto &vm=q.p.vm;
+    void *task=reinterpret_cast<void *>(0x57);
+    const uint64_t ib=q.make(client,base),staging=q.make(client,base+page),product=q.make(client,base+2*page);
+    uint64_t desktop[3]{};
+    IOMemoryDescriptor *surface[3]{};
+    for(unsigned i=0;i<3;++i) {
+        const uint64_t user=0x20000000+i*0x100000;
+        NativeAdrenoAbiBoImport import{user,bytes,0};
+        NativeAdrenoAbiBoAllocReply imported{};
+        CHECK(!client.importBo(&import,task,&imported));
+        NativeAdrenoAbiBoMap map{imported.handle,base+(8+4*i)*page,3,0,2,0};
+        NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(!client.mapBo(&map,&mapped));
+        desktop[i]=imported.handle;
+        surface[i]=IOMemoryDescriptor::withAddressRange(user,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
+        CHECK(surface[i] && !surface[i]->prepare());
+        surface[i]->physical_base=client.memoryOf(desktop[i])->spans()[0].physical;
+    }
+    /* One job: what it reads and writes, each named in the pin table and, with a complete manifest, in the access list. */
+    struct Use {uint64_t handle;uint32_t flags;};
+    constexpr uint32_t reads=NativeAdrenoAccessFlagRead,writes=NativeAdrenoAccessFlagWrite;
+    constexpr uint32_t complete=NativeAdrenoManifestFlagHasManifest|NativeAdrenoManifestFlagComplete;
+    uint64_t us=0;
+    const auto submit=[&](std::initializer_list<Use> uses,uint32_t manifest=complete) {
+        NativeAdrenoSubmitCommands commands{};
+        commands.buffer_count=1;commands.buffers[0]={ib,base,16};
+        commands.manifest_flags=manifest;
+        std::vector<uint64_t> pins;
+        for(const Use &use:uses) {
+            pins.push_back(use.handle);
+            const auto pages=uint32_t(client.memoryOf(use.handle)->bytes()/page);
+            commands.accesses[commands.access_count++]={use.handle,0,pages|use.flags,0};
+        }
+        std::vector<uint8_t> wire(NativeAdrenoAbiSubmitJobBytes(1,commands.access_count,uint32_t(pins.size())));
+        CHECK(NativeAdrenoEncodeSubmitJob(commands,pins.data(),uint32_t(pins.size()),0,wire.data(),wire.size())==wire.size());
+        NativeAdrenoPinTable table;
+        CHECK(!prepareRecord(table,wire,q.submit,client.capacity()));
+        ++leasedJobs;
+        const IOReturn status=NativeAdrenoSubmitWithRetry([&](uint32_t *retry) {
+            NativeAdrenoAbiSubmitReply reply{};
+            const IOReturn tried=client.dispatch(NativeAdrenoMethodSubmitJob,wire.data(),wire.size(),&reply,sizeof reply,&q.clock,&table);
+            *retry=client.retryFence();
+            return tried;
+        },[&](uint32_t,uint64_t) {us+=1000;},[&] {return us;});
+        if(!status) {
+            ++q.pending;
+            q.complete({q.ring.lastSubmitted(),q.ring.writeIndex()});
+            CHECK(!q.submit.retireCompleted());
+        }
+        return status;
+    };
+    const auto leaseRetries=[&] {
+        NativeAdrenoSubmitRetryInfo info;q.submit.retryInfo(info);
+        return info.reasons[NativeAdrenoRetryLease];
+    };
+    const auto show=[&](unsigned i) {
+        NativeAdrenoMemory *memory=vm.beginDisplayLease(surface[i]);
+        CHECK(memory==client.memoryOf(desktop[i]));
+        return memory;
+    };
+    CHECK(!submit({{desktop[0],writes}}));
+    NativeAdrenoMemory *shown=show(0);
+    unsigned busy=0;
+    for(unsigned frame=0;frame<120;++frame) {
+        const unsigned next=(frame+1)%3;
+        busy+=submit({{staging,reads},{product,writes}})==kIOReturnBusy;   /* the copy of the shown frame its lease is held for */
+        busy+=submit({{desktop[frame%3],reads},{desktop[next],writes}})==kIOReturnBusy;   /* the next frame, over the shown one */
+        busy+=!shown->displayLease().effective();   /* neither sent the panel back to an older picture */
+        NativeAdrenoMemory *flipped=show(next);
+        vm.endDisplayLease(shown);   /* off the panel at the next one's latch */
+        shown=flipped;
+    }
+    if(busy || leaseRetries())
+        std::fprintf(stderr,"a window with its frame on the panel: %u Busy or retired of 120 frames, %llu lease retries\n",busy,
+                     (unsigned long long)leaseRetries());
+    OK(!busy && !leaseRetries());
+    /* A writer of the shown buffer still waits, whether its manifest says so or cannot tell, and goes once the display let go. */
+    for(const uint32_t manifest:{complete,uint32_t(NativeAdrenoManifestFlagHasManifest)}) {
+        const auto before=leaseRetries();
+        const auto wptr=q.ring.writeIndex();
+        const uint32_t use=manifest==complete?writes:reads;
+        OK(shown->displayLease().effective() && submit({{desktop[0],use}},manifest)==kIOReturnBusy);
+        OK(leaseRetries()>before && q.ring.writeIndex()==wptr && !shown->displayLease().effective());
+        OK(shown->deviceReferences()==1);   /* the mapping's: a refused job leaves no hold */
+        vm.endDisplayLease(shown);
+        OK(!submit({{desktop[0],use}},manifest));
+        shown=show(0);
+    }
+    vm.endDisplayLease(shown);
+    for(auto *memory:surface) {CHECK(!memory->complete());memory->release();}
+    CHECK(!client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+}
+
 /* A table page whose publication fails poisons the VM (no later map, every reference kept). */
 static void publishFailure()
 {

@@ -486,7 +486,7 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
             if(mapped!=owner)return fail(F::pageAlias);
         }
     }
-    RECORDS_LOCKED;   /* holdJob reads the lease */
+    RECORDS_LOCKED;   /* the submit path reads the leases under it */
     if(!bo->displayLease().begin())return fail(F::bufferHeld);
     *slot=&mapping;
     __atomic_add_fetch(&display_lease_count_,1u,__ATOMIC_RELEASE);
@@ -528,13 +528,18 @@ bool NativeAdrenoVm::displayBackingBusy(const NativeAdrenoMemory &bo) const
     return true;
 }
 
-bool NativeAdrenoVm::requestDisplayRetire(uint64_t windowStart,uint64_t windowBytes)
+bool NativeAdrenoVm::requestDisplayRetire(const uint64_t *handles,size_t count,const uint64_t *written,size_t writes)
 {
     if(!__atomic_load_n(&display_lease_count_,__ATOMIC_ACQUIRE))return false;
     RECORDS_LOCKED;   /* the submit path, under its Ring lock: never behind a table transaction */
+    const auto has=[](const uint64_t *list,size_t entries,uint64_t value) {
+        for(size_t i=0;i<entries;++i)if(list[i]==value)return true;
+        return false;
+    };
     bool blocked=false;
     for(auto *mapping:display_leases_) {
-        if(!mapping || (windowBytes && (mapping->iova<windowStart || mapping->iova-windowStart>=windowBytes)))continue;
+        if(!mapping || !has(handles,count,mapping->handle))continue;
+        if(written && !has(written,writes,mapping->memory->spans()[0].physical&~uint64_t(4095)))continue;
         mapping->memory->displayLease().requestRetire();
         blocked=true;
     }
@@ -1330,10 +1335,6 @@ IOReturn NativeAdrenoVm::holdLocked(uint64_t handle)
 {
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
-    if(record->memory->displayLease().held()) {
-        record->memory->displayLease().requestRetire();
-        return kIOReturnBusy;
-    }
     if(record->jobs==UINT32_MAX)return kIOReturnNoResources;
     IOReturn status=record->memory->holdForDevice();if(status)return status;
     ++record->jobs;return kIOReturnSuccess;

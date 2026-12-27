@@ -27,10 +27,11 @@ ring issue lock held, it requires a current producer and reset epoch, completion
 latest issued fence. The VM marks the BO leased before submissions can issue again. This is a whole-ring proof. The
 per-allocation write targets in upstream Adreno740's `surfaceFenceProgress` are a separate refinement.
 
-The base submit ABI lists indirect buffers. Manifest accesses are advisory. Work from a connection whose GPU window can
-reach the BO retries until retirement, as does any unscoped submit. New aliases, unmapping and cache-mode changes are
-blocked while leased. A pending writer asks the display worker to return to shadow. The worker also detects producer
-close, WindowServer exit, and reset while swaps are idle. The DPU rechecks the retained lease after wiring and after the latch.
+A SubmitJob record names every BO its job uses, and a complete manifest names the ones it writes. Only a job that names the
+leased BO and may write it (listed as written, or no complete manifest) retries until retirement. The rest of its window goes
+on: the next frame, a read of the shown one, and the compressed copy the display worker waits for while it holds the lease.
+New aliases, unmapping and cache-mode changes are blocked while leased. A pending writer asks the display worker to return
+to shadow. The worker also detects producer close, WindowServer exit, and reset while swaps are idle. The DPU rechecks the retained lease after wiring and after the latch.
 Final release clears the exclusion once the old window can no longer fetch. Last display-client close, blanking, mode transitions, and stop use the
 same shadow handoff. Ordinary flip and copy remain available for refused frames outside an active direct handoff.
 

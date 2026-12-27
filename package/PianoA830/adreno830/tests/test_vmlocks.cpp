@@ -140,7 +140,7 @@ static void submitBesideTableWork()
     OK(!p.vm.describe(handles[1],&iova,&bytes,&permissions) && iova==Base+Step && bytes==2*4096 && permissions==ArmSmmu4KRead);
     OK(!p.vm.holdJobs(handles,2,&held) && held==2 && own.deviceReferences()==2 && shared.deviceReferences()==2);
     OK(!p.vm.cleanForSubmission(&maintained) && maintained && physicalCalls>before);   /* the import published again */
-    OK(!p.vm.requestDisplayRetire(0,0) && !p.vm.idle(handles[0]));
+    OK(!p.vm.requestDisplayRetire(handles,2,nullptr,0) && !p.vm.idle(handles[0]));
     uint64_t retire[2]={handles[0],handles[1]};
     OK(!p.vm.retireJobs(retire,2,0) && own.deviceReferences()==1 && shared.deviceReferences()==1 && p.vm.idle(handles[0]));
     OK(stopped && !released);   /* all of it while the map was still inside */
