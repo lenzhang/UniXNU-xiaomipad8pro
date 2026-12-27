@@ -52,7 +52,9 @@ BuildDynamicMemoryMap(CONST VOID *Fdt, UINTN FdtBytes, UINT64 FdtAddress)
         baseRegs[i].base_index = i;
         if (em_name_eq(r->Name, "DXE_Heap")) {
             baseRegs[i].kind = EM_BASE_DXE_HEAP;
-        } else if (em_name_eq(r->Name, "Kernel") || em_name_eq(r->Name, "PIL_Reserved")) {
+        } else if (em_name_eq(r->Name, "Kernel")) {
+            // Piano protects PIL_Reserved with an XPU during DXE (see
+            // tooling/switch/check-fd-patch.py). Keep its base attributes.
             baseRegs[i].kind = EM_BASE_SPLIT_BOOT;
         } else if (r->HobOption == NoHob || r->HobOption == AddDev ||
                    r->MemoryType == Reserv || r->MemoryType == RtData ||

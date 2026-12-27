@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host binding for the production DarwinBoot MemoryPlan.h stored in patch 0006.
+"""Host binding for the production DarwinBoot MemoryPlan.h and live FDT planner.
 
 No Python reimplementation of the memory arithmetic is kept here: tests and check-ram-window.py compile and call the exact C
 header which the FD build applies. This module is host-only and touches no device.
@@ -13,25 +13,7 @@ import tempfile
 from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
-PATCH = DEVICE / 'firmware/patches/darwinboot/0006-DarwinBoot-probed-unified-memory-plan.patch'
-
-
-def extract_header(patch=PATCH):
-    lines = Path(patch).read_text().splitlines(keepends=True)
-    start = lines.index('diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h\n')
-    out, in_hunk = [], False
-    for line in lines[start + 1:]:
-        if line.startswith('diff --git '):
-            break
-        if line.startswith('@@ '):
-            in_hunk = True
-            continue
-        if in_hunk and line.startswith('+') and not line.startswith('+++'):
-            out.append(line[1:])
-    text = ''.join(out)
-    if '#ifndef DARWINBOOT_MEMORY_PLAN_H' not in text or not text.rstrip().endswith('#endif'):
-        raise ValueError(f'{patch}: cannot extract the new MemoryPlan.h')
-    return text
+SOURCE = DEVICE / 'firmware/memory'
 
 
 class Range(ctypes.Structure):
@@ -50,9 +32,7 @@ class Plan(ctypes.Structure):
                [(name, ctypes.c_uint) for name in
                 ('level', 'reason', 'bank_count', 'excluded_count', 'low_count', 'outside_count', 'kept_count', 'high_count')] + \
                [('banks', Range * 16), ('excluded', Range * 16), ('low', Range * 128), ('outside', Range * 128),
-                ('kept', Range * 16), ('high', Range * 17), ('pil_mpss', Range * 2), ('pil_mpss_count', ctypes.c_uint),
-                ('pil_mpss_unproven', ctypes.c_uint), ('pil_gate', ctypes.c_uint), ('pil_pages', ctypes.c_uint64),
-                ('pil_mpss_node', ctypes.c_char * 32)]
+                ('kept', Range * 16), ('high', Range * 17)]
 
 
 class Held(ctypes.Structure):
@@ -64,30 +44,26 @@ HELD_RECORD = 17
 HELD_BYTES = MAX_HELD * HELD_RECORD
 HELD_NONE, HELD_MIXED, HELD_RUNTIME = 0xff, 0xfe, 0x80
 
-# The PIL adoption's gates (plan.pil_gate bits) and the ADSP-state verdicts MemoryPlanFinalizePil takes.
-PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED = 1, 2, 4, 8
-ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN = 0, 1, 2
-
-
 TAKE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
 GIVE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
-REPLAN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint64, ctypes.c_void_p)
-TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT = 0, 1, 2
+TAKEN_AS_BUILT, TAKEN_NOT = 0, 2
 OUT_OF_RESOURCES = 0x8000000000000002
 
 
 class Alloc(ctypes.Structure):
-    _fields_ = [('context', ctypes.c_void_p), ('take', TAKE), ('give', GIVE), ('replan', REPLAN)]
+    _fields_ = [('context', ctypes.c_void_p), ('take', TAKE), ('give', GIVE)]
 
 
 class MemoryPlan:
     def __init__(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix='piano-memory-plan-')
-        root = Path(self._tmp.name)
-        (root / 'MemoryPlan.h').write_text(extract_header())
+        with tempfile.TemporaryDirectory(prefix='piano-memory-plan-') as folder:
+            self._load(Path(folder))
+
+    def _load(self, root):
         (root / 'binding.c').write_text(r'''
 #include <stddef.h>
 #include "MemoryPlan.h"
+#include "PianoBoard.h"
 size_t mp_plan_size(void) { return sizeof(MEMORY_PLAN); }
 size_t mp_efi_size(void) { return sizeof(MEMORY_PLAN_EFI_RANGE); }
 size_t mp_alloc_size(void) { return sizeof(MEMORY_PLAN_ALLOC); }
@@ -99,13 +75,17 @@ int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned in
                 const MEMORY_PLAN_RANGE *dma, int dma_count) {
   return MemoryPlanFinalize(plan, map, count, dma, dma_count);
 }
-int mp_finalize_pil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
-                    const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
-  return MemoryPlanFinalizePil(plan, map, count, dma, dma_count, adsp);
-}
-int mp_finalize_pil_mpss(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
-                         const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp, unsigned int mpss) {
-  return MemoryPlanFinalizePilMpss(plan, map, count, dma, dma_count, adsp, mpss);
+int mp_preflight(MEMORY_PLAN *plan, const unsigned char *fdt, size_t bytes, MEMORY_PLAN_U64 used) {
+  struct em_memory_layout layout;
+  if (!em_parse_fdt(fdt, bytes, 0, &layout)) return 0;
+  if (!layout.piano_compatible) return -1;
+  // Only the heap is a required low grant. Use the pianoPkg DXE_Heap
+  // envelope, the only low allocation SEC must find by name.
+  const struct em_base_region heap = {0xbd930000, 0xd7f00000, EM_BASE_DXE_HEAP, 0};
+  struct em_fd_plan fd;
+  if (!em_build_fd_plan(&layout, &heap, 1, PIANO_RAMOOPS_BASE, PIANO_RAMOOPS_END, &fd)) return 0;
+  MemoryPlanPlace(plan, &layout, NULL, 0, used);
+  return plan->level == MEMORY_PLAN_LEVEL_L0;
 }
 unsigned int mp_take(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 offset,
                      MEMORY_PLAN_ALLOC *alloc, unsigned int *held, unsigned int *refused,
@@ -136,7 +116,8 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
 }
 ''')
         library = root / 'binding.dylib'
-        subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-I', str(root),
+        subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-I', str(SOURCE),
+                        str(SOURCE / 'PianoMemoryFdt.c'),
                         str(root / 'binding.c'), '-o', str(library)], check=True)
         self.lib = ctypes.CDLL(str(library))
         self.lib.mp_plan_size.restype = ctypes.c_size_t
@@ -150,12 +131,8 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
         self.lib.mp_finalize.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
                                          ctypes.POINTER(Range), ctypes.c_int]
         self.lib.mp_finalize.restype = ctypes.c_int
-        self.lib.mp_finalize_pil.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
-                                             ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint]
-        self.lib.mp_finalize_pil.restype = ctypes.c_int
-        self.lib.mp_finalize_pil_mpss.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
-                                                  ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
-        self.lib.mp_finalize_pil_mpss.restype = ctypes.c_int
+        self.lib.mp_preflight.argtypes = [ctypes.POINTER(Plan), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]
+        self.lib.mp_preflight.restype = ctypes.c_int
         self.lib.mp_take.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64,
                                      ctypes.POINTER(Alloc), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
                                      ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
@@ -185,26 +162,29 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
                           descriptors, len(descriptors), used, kernel_offset)
         return plan
 
-    def finalize(self, plan, efi, dma=None, adsp=None, mpss=None):
-        """Phase B. adsp None = no ADSP read (MemoryPlanFinalize: the PIL spans stay out); ADSP_STOPPED / ADSP_RUNNING /
-        ADSP_UNKNOWN = the verdict MemoryPlanFinalizePil takes. mpss is the combined before/hand-off verdict required only
-        for stock-name unproven rows; the established disabled route ignores it."""
+    def preflight(self, fdt, used=0):
+        """Plan the maintenance FDT before installation. EFI ownership is resolved at boot."""
+        plan = Plan()
+        result = self.lib.mp_preflight(ctypes.byref(plan), bytes(fdt), len(fdt), used)
+        if result < 0:
+            raise ValueError("The maintenance FDT does not identify xiaomi,piano")
+        if not result:
+            raise ValueError("No live Piano memory layout from the maintenance FDT")
+        return plan
+
+    def finalize(self, plan, efi, dma=None):
+        """Publish only final non-runtime EFI grants, minus inherited DMA."""
         descriptors = self.efi(efi)
         if dma is None:
             records, count = None, -1
         else:
             records = (Range * len(dma))(*(Range(base, size) for base, size in dma))
             count = len(dma)
-        if adsp is None:
-            return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
-        if mpss is not None:
-            return self.lib.mp_finalize_pil_mpss(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp, mpss)
-        return self.lib.mp_finalize_pil(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp)
+        return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
 
     def take(self, plan, efi, refuse=(), kernel_offset=0):
         """Phase A through a firmware that refuses every run whose base is in `refuse` (EFI_OUT_OF_RESOURCES).
-        Returns (outcome, held, refused, refused_status, status, calls); calls lists ('take', base, size), ('give', base, size)
-        and ('replan', refused, status) in the order the firmware and the panel saw them."""
+        Returns (outcome, held, refused, refused_status, status, calls); calls lists ('take', base, size), ('give', base, size) in the order the firmware and the panel saw them."""
         refusals, calls = set(refuse), []
 
         @TAKE
@@ -219,11 +199,7 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
         def on_give(_context, base, size):
             calls.append(('give', base, size))
 
-        @REPLAN
-        def on_replan(_context, refused, status, _plan):
-            calls.append(('replan', refused, status))
-
-        alloc = Alloc(None, on_take, on_give, on_replan)
+        alloc = Alloc(None, on_take, on_give)
         descriptors = self.efi(efi)
         held, refused, refused_status, status = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint64(), ctypes.c_uint64()
         outcome = self.lib.mp_take(ctypes.byref(plan), descriptors, len(descriptors), kernel_offset, ctypes.byref(alloc),

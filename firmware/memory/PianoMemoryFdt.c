@@ -290,6 +290,19 @@ static int em_fdt_next(struct em_fdt *h, struct em_fdt_token *t)
     return 1;
 }
 
+static int em_list_has(const em_u8 *data, em_u32 len, const char *want)
+{
+    em_u32 i = 0U;
+    while (i < len) {
+        em_u32 j = 0U;
+        while (i + j < len && data[i + j] != 0U && want[j] != '\0' && data[i + j] == (em_u8)want[j]) ++j;
+        if (i + j < len && data[i + j] == 0U && want[j] == '\0') return 1;
+        while (i < len && data[i] != 0U) ++i;
+        ++i;
+    }
+    return 0;
+}
+
 int em_parse_fdt(
     const void *fdt,
     em_size fdt_cap,
@@ -379,7 +392,9 @@ int em_parse_fdt(
             const char *key = t.name;
             em_u32 plen = t.len;
             if (f->role == EM_NODE_ROOT || f->role == EM_NODE_RESV_DIR) {
-                if (em_streq(key, "#address-cells")) {
+                if (f->role == EM_NODE_ROOT && em_streq(key, "compatible")) {
+                    out->piano_compatible = em_list_has(t.data, plen, "xiaomi,piano");
+                } else if (em_streq(key, "#address-cells")) {
                     if (plen != 4U || em_be32(t.data) != 2U) return 0;
                     f->addr_cells_ok = 1U;
                 } else if (em_streq(key, "#size-cells")) {

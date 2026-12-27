@@ -44,6 +44,7 @@ struct em_memory_layout {
     em_u64 main_span;
     em_u64 main_usable;
     em_u32 fdt_total_size;
+    em_u32 piano_compatible;
 };
 
 enum em_base_kind {

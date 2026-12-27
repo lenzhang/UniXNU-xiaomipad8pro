@@ -82,11 +82,12 @@ class CheckMemoryPlan(unittest.TestCase):
         self.assertIn('/pram 0xdffe00000', out)
         self.assertIn('..0xdffe00000 (', out)   # pad2: the window ends at /pram's start too
 
-    def test_missing_fdt_l1(self):
-        adt, collection, _, efi = self.case('l1')
-        out = self.run_check(adt, collection, '--efi-map', efi)
-        self.assertIn('MemoryPlan L1 (reason 1)', out)
-        self.assertIn('low candidates 0', out)
+    def test_missing_fdt_is_refused(self):
+        adt, collection, _, efi = self.case('missing')
+        result = subprocess.run([sys.executable, str(TOOLS / 'check-ram-window.py'), '--adt', str(adt),
+                                 '--kc', str(collection), '--efi-map', str(efi)], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('MemoryPlan L255 (reason 1)', result.stdout)
 
     def test_used_strands_small_high_runs(self):
         adt, collection, fdt, efi = self.case('used', span_mib=600)
