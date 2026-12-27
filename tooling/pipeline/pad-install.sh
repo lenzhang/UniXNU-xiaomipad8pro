@@ -39,8 +39,11 @@ trap 'kill "$CAFF_PID" $VCAP 2>/dev/null || true' EXIT
 exec > >(tee -a "$RUN_DIR/driver.log") 2>&1
 echo "== $(date '+%F %T %Z') $PAD disk install: kit $O3 stage ${EXPECTED_STAGE_SUM:0:16} kernel $KUUID"
 
-PS() { timeout "${T:-60}" "$PSSH" "$PAD" "$@"; }
-RX() { local b; b=$(printf '%s' "$1" | /usr/bin/base64 | tr -d '\n'); timeout "${T:-900}" "$PSSH" "$PAD" "sudo -S -p '' /bin/bash -c \"\$(echo $b | /usr/bin/base64 -D)\"" < "$SECRET"; }
+# Bounded ssh: a dropped connection fails in ~20 s, not at the outer timeout (8 s connect + 4 s x 3 keepalives).
+# The options follow PAD: the pssh helper takes PAD first and hands the rest to ssh (ssh accepts -o after the destination).
+SSH_OPTS=(-o ConnectTimeout=8 -o ServerAliveInterval=4 -o ServerAliveCountMax=3)
+PS() { timeout "${T:-60}" "$PSSH" "$PAD" "${SSH_OPTS[@]}" "$@"; }
+RX() { local b; b=$(printf '%s' "$1" | /usr/bin/base64 | tr -d '\n'); timeout "${T:-900}" "$PSSH" "$PAD" "${SSH_OPTS[@]}" "sudo -S -p '' /bin/bash -c \"\$(echo $b | /usr/bin/base64 -D)\"" < "$SECRET"; }
 in_abl() { timeout 10 "$FB" -s "$SER" devices 2>/dev/null | awk -v s="$SER" 'tolower($1)==s && $2=="fastboot" {found=1} END {exit !found}'; }
 fb_devs() { timeout 10 "$FB" devices 2>/dev/null | awk '$2 == "fastboot" {print tolower($1)}'; }
 fb_reboot() { timeout 30 "$FB" -s "$SER" reboot >/dev/null 2>&1 || true; }

@@ -7,7 +7,7 @@
 set -uo pipefail
 PAD=${1:?usage: pad-gate.sh PAD KERNEL STAGE BUNDLE OUT}; NEW=${2:?}; WANT=${3:?}; BUNDLE=${4:?}; OUT=${5:?}
 mkdir -p "$OUT"; : > "$OUT/rows.txt"
-source "$(dirname "$0")/pad.sh"
+source "$(dirname "$0")/pad.sh"      # U/R ssh with SSH_OPTS: -o ConnectTimeout=8 -o ServerAliveInterval=4 -o ServerAliveCountMax=3
 trap uncapture EXIT
 CRITICAL="cpus kernel stage bundle windowserver panic open-refused smmu gpu-recoveries usb-D1 th-i-limits storage
           wifi-P0-state wifi-P1-known-positive wifi-P6-download sleep-R5-all-back usb-net-wake"

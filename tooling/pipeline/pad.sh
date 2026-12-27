@@ -9,10 +9,13 @@ nap() { [[ $SIM == 1 ]] || sleep "$1"; }
 tries() { [[ $SIM == 1 ]] && echo 3 || echo "$1"; }
 log() { echo "$(date '+%F %T') $*" >&2; }
 row() { echo "ROW $1 $2: $3" | tee -a "$OUT/rows.txt"; }
-U() { timeout "${T:-60}" "$PIPE_PSSH" "$PAD" "$1" </dev/null; }                                   # as the user
+# Bounded ssh: a dropped connection fails in ~20 s, not at the outer timeout (8 s connect + 4 s x 3 keepalives).
+# The options follow PAD: the pssh helper takes PAD first and hands the rest to ssh (ssh accepts -o after the destination).
+SSH_OPTS=(-o ConnectTimeout=8 -o ServerAliveInterval=4 -o ServerAliveCountMax=3)
+U() { timeout "${T:-60}" "$PIPE_PSSH" "$PAD" "${SSH_OPTS[@]}" "$1" </dev/null; }                   # as the user
 R() {                                                                                            # as root
     local script; script=$(printf '%s' "$1" | /usr/bin/base64 | tr -d '\n')
-    timeout "${T:-90}" "$PIPE_PSSH" "$PAD" "sudo -S -p '' /bin/bash -c \"\$(echo $script | /usr/bin/base64 -D)\"" < "$PIPE_SECRET"; }
+    timeout "${T:-90}" "$PIPE_PSSH" "$PAD" "${SSH_OPTS[@]}" "sudo -S -p '' /bin/bash -c \"\$(echo $script | /usr/bin/base64 -D)\"" < "$PIPE_SECRET"; }
 word() { tr -d ' \r'; }
 kernel() { T=10 U 'sysctl -n kern.uuid' 2>/dev/null | word; }
 session() { T=10 U 'sysctl -n kern.bootsessionuuid' 2>/dev/null | word; }

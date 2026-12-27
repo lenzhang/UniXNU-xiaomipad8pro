@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 
 
 class Pad(unittest.TestCase):
-    def run_pad(self, script, *args, fault='', **state):
+    def run_pad(self, script, *args, fault='', state_out=None, **state):
         """(exit status, events, rows by name, output)"""
         with tempfile.TemporaryDirectory(prefix='pad-') as tmp:
             top = Path(tmp)
@@ -44,6 +44,10 @@ class Pad(unittest.TestCase):
             rows = top / 'out/rows.txt'
             found = {m[2]: m[1] for m in re.finditer(r'(?m)^ROW (\w+) ([^:]+):', rows.read_text())} if rows.is_file() else {}
             events = json.loads((top / 'state.json').read_text())['events']
+            final = json.loads((top / 'state.json').read_text())
+            if state_out is not None:
+                state_out.append(final)
+            events = final['events']
             self.assertEqual([e for e in events if e.startswith('UNKNOWN')], [], done.stderr)
             return done.returncode, events, found, done.stdout + done.stderr
 
@@ -104,6 +108,22 @@ class Gate(Pad):
                 self.assertRegex(out, rf'GATE RED: .*\b{row}\b')
         self.assertRegex(self.gate(ram=True)[3], r'GATE RED: .*failed: kernel')
         self.assertRegex(self.gate(stage='c' * 64)[3], r'GATE RED: .*failed: stage')
+
+
+class SshOptions(Pad):
+    """Every ssh call the tablet scripts make carries bounded client timeouts and keepalives."""
+    EXPECTED = ['-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=4', '-o', 'ServerAliveCountMax=3']
+
+    def test_gate_and_judge_ssh_calls_are_bounded(self):
+        runs = (lambda seen: self.run_pad('gate', 'NEW', 'b' * 64, 'NativeAdrenoMetal6.bundle', kernel='NEW', state_out=seen),
+                lambda seen: self.run_pad('judge', 'NEW', kernel='NEW', state_out=seen))
+        for run in runs:
+            seen = []
+            run(seen)
+            calls = seen[0].get('pssh_options', [])
+            self.assertTrue(calls, 'the script called ssh')
+            for options in calls:
+                self.assertEqual(options, self.EXPECTED)
 
 
 class After(Pad):
@@ -183,8 +203,22 @@ sys.exit(0)
 top = os.environ['STUB_TOP']
 st_path = os.path.join(top, 'state.json')
 st = json.load(open(st_path))
-cmd = ' '.join(sys.argv[2:])
-open(os.path.join(top, 'pssh-' + ('disk' if st['mode'] == 'disk' else 'abl') + '.log'), 'a').write(cmd + '\n')
+args = sys.argv[1:]
+opts, rest, i = [], [], 0
+while i < len(args):
+    if args[i] == '-o' and i + 1 < len(args):
+        opts += args[i:i + 2]
+        i += 2
+    elif args[i].startswith('-') and not rest:
+        opts.append(args[i])
+        i += 1
+    else:
+        rest.append(args[i])
+        i += 1
+mode = 'disk' if st['mode'] == 'disk' else 'abl'
+cmd = ' '.join(rest[1:])
+open(os.path.join(top, 'pssh-' + mode + '.log'), 'a').write(cmd + '\n')
+open(os.path.join(top, 'pssh-options-' + mode + '.log'), 'a').write(json.dumps(opts) + '\n')
 if st['mode'] != 'disk':
     sys.exit(255)
 m = re.search(r'echo (\S+) \| /usr/bin/base64 -D', cmd)
@@ -268,6 +302,17 @@ exit 0
         self.assertNotIn('pre-install', out)
         fb = log('fastboot.log').splitlines()
         self.assertFalse(any(w in line.split() for line in fb for w in ('flash', 'erase', 'set_active')), fb)
+
+    def test_ssh_options_are_bounded(self):
+        code, out, log = self.run_install('abcd1234')
+        self.assertEqual(code, 0, out)
+        expected = ['-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=4', '-o', 'ServerAliveCountMax=3']
+        seen = []
+        for mode in ('abl', 'disk'):
+            seen += [json.loads(line) for line in log(f'pssh-options-{mode}.log').splitlines()]
+        self.assertTrue(seen, 'the installer called ssh')
+        for options in seen:
+            self.assertEqual(options, expected)
 
     def test_ssh_unreachable_mismatched_fastboot_serial_is_refused_before_any_write(self):
         for devices in ('deadbeef', 'aaaa1111,bbbb2222'):

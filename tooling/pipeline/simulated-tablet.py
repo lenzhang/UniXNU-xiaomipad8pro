@@ -64,11 +64,23 @@ def simulate(name, args):
         event(f'timed wake {args[1]}')
         print('NET-ON' if fault != 'no-net' else 'no answer')
         leave()
-    if name == 'pssh' and s['fastboot']:
-        leave(255)
     if name != 'pssh':
         leave()
-    command = args[1]
+    options, positional, i = [], [], 0
+    while i < len(args):
+        if args[i] == '-o' and i + 1 < len(args):
+            options += args[i:i + 2]
+            i += 2
+        elif args[i].startswith('-') and not positional:
+            options.append(args[i])
+            i += 1
+        else:
+            positional.append(args[i])
+            i += 1
+    s.setdefault('pssh_options', []).append(options)
+    if s['fastboot']:
+        leave(255)
+    command = positional[1]
     coded = re.search(r'echo (\S+) \| /usr/bin/base64 -D', command)
     if coded:
         sys.stdin.read()

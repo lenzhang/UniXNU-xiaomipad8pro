@@ -5,7 +5,7 @@
 set -uo pipefail
 PAD=${1:?usage: pad-judge.sh PAD NEW_KERNEL OUT}; NEW=${2:?}; OUT=${3:?}
 mkdir -p "$OUT"
-source "$(dirname "$0")/pad.sh"
+source "$(dirname "$0")/pad.sh"      # U ssh with SSH_OPTS: -o ConnectTimeout=8 -o ServerAliveInterval=4 -o ServerAliveCountMax=3
 runs=""
 for i in $(seq "$(tries 36)"); do
     runs=$(kernel); [[ -n $runs ]] && break

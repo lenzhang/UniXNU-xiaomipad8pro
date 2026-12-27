@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,12 +40,12 @@ mkdir -p out/k27/kext out/native-kexts
 for k in PianoOne PianoTwo; do
   case $k in PianoOne) b=piano-one ;; PianoTwo) b=piano-two ;; esac
   if python3 -B tooling/pipeline/kext-cache.py get $k $b; then continue; fi
-  echo $k >> "$BUILT"
   bash tooling/k27/build-native-$b.sh
   python3 -B tooling/pipeline/kext-cache.py put $k $b
 done
 '''
 BUILDER = '''P=$PWD/package/%s
+echo %s >> "$BUILT"
 if grep -q broken "$P/driver.cpp"; then echo "Error: %s host tests failed"; exit 1; fi
 mkdir -p out/native-kexts/%s; { echo "$PWD"; cat "$P/driver.cpp"; } > out/native-kexts/%s/objects.json
 '''
@@ -89,7 +90,7 @@ class Scratch(unittest.TestCase):
         for name in ('PianoOne', 'PianoTwo'):
             script = 'piano-' + name[5:].lower()
             files[f'package/{name}/driver.cpp'] = '#include "Shared.h"\n' if name == 'PianoOne' else 'two\n'
-            files[f'tooling/k27/build-native-{script}.sh'] = (': "$K27_KERNEL"\n' if name == 'PianoTwo' else '') + BUILDER % ((name,) * 4)
+            files[f'tooling/k27/build-native-{script}.sh'] = (': "$K27_KERNEL"\n' if name == 'PianoTwo' else '') + BUILDER % ((name,) * 5)
             files[f'tooling/k27/kext/{name}.json'] = '{}'
         files['package/PianoLib/Shared.h'] = '// shared\n'
         for name in ('kext-cache.py', 'pipelib.py'):
@@ -165,7 +166,7 @@ class Land(Scratch):
     def test_only_kexts_with_changed_inputs_are_built(self):
         self.branch('one', {'package/PianoTwo/driver.cpp': 'two b\n'})
         self.assertEqual(self.land('one')[0], 0)
-        self.assertEqual(self.built.read_text().split(), ['PianoOne', 'PianoTwo'])
+        self.assertEqual(sorted(self.built.read_text().split()), ['PianoOne', 'PianoTwo'])
         self.built.write_text('')
         self.branch('shared', {'package/PianoLib/Shared.h': '// other\n'})
         self.assertEqual(self.land('shared')[0], 0)
@@ -260,7 +261,7 @@ class Build(Scratch):
     def test_only_the_changed_half_is_built(self):
         self.commit({'patches/k27/one.patch': 'k2\n'})
         code, first, built = self.make()
-        self.assertEqual((code, built), (0, ['bundle', 'kernel', 'PianoOne', 'PianoTwo']))
+        self.assertEqual((code, sorted(built)), (0, sorted(['bundle', 'kernel', 'PianoOne', 'PianoTwo'])))
         self.assertEqual(first['changed'], ['kernel', 'collection', 'userland'])
         self.assertEqual(self.make()[2], [], 'a ready commit is not built again')
         self.commit({'package/PianoTwo/driver.cpp': 'two b\n'})
@@ -497,6 +498,170 @@ class Install(unittest.TestCase):
         with self.assertRaisesRegex(pipelib.Red, 'held by: another job'):
             self.go({})
         self.assertEqual((self.top / 'pad1.lock/owner').read_text(), 'another job\n')
+
+
+class ParallelKexts(unittest.TestCase):
+    """The kext builder waves: prerequisites first, dependent kexts after their inputs, independent kexts together, with
+    deterministic logs and a cache that is safe when builders run side by side."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='parallel-kexts-')
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(os.path.realpath(self.tmp.name))
+        self.logs = self.top / 'logs'
+        self.cache = self.top / 'cache'
+
+    def git(self, repo, *args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True, env=ENV).stdout.strip()
+
+    def make_repo(self, entries, name='repo'):
+        """entries: [(kext, builder, script text)] in the kext list's order."""
+        repo = self.top / name
+        repo.mkdir(parents=True)
+        self.git(repo, 'init', '-q', '-b', 'main')
+        files = {'configs/k27-native-kexts.txt': ''.join(f'{k}\n' for k, _, _ in entries),
+                 'tooling/k27/build-native-image.sh': 'case $k in\n' + ''.join(f'  {k}) b={b} ;;\n' for k, b, _ in entries) + 'esac\n',
+                 'tooling/pipeline/kext-cache.py': (HERE / 'kext-cache.py').read_text(),
+                 'tooling/pipeline/pipelib.py': (HERE / 'pipelib.py').read_text(),
+                 '.gitignore': '/out/\n'}
+        for kext, builder, text in entries:
+            files[f'tooling/k27/build-native-{builder}.sh'] = text
+            files[f'tooling/k27/kext/{kext}.json'] = '{}'
+            files[f'package/{kext}/driver.c'] = f'/* {kext} */\n'
+        for path, text in files.items():
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'start')
+        return repo
+
+    def timing(self, name, delay):
+        return (f'python3 -c \'import os,time; open(os.environ["EVENTS"],"a").write("start {name} %f\\n" % time.time())\'\n'
+                f'sleep {delay}\n'
+                f'mkdir -p out/native-kexts/{name}; echo {name} > out/native-kexts/{name}/objects.json\n'
+                f'python3 -c \'import os,time; open(os.environ["EVENTS"],"a").write("end {name} %f\\n" % time.time())\'\n')
+
+    def intervals(self, events_file):
+        spans = {}
+        for line in Path(events_file).read_text().splitlines():
+            kind, name, when = line.split()
+            spans.setdefault(name, {})[kind] = float(when)
+        return {name: (span['start'], span['end']) for name, span in spans.items()}
+
+    def test_prerequisites_then_independent_waves_in_list_order(self):
+        import builds
+        entries = [('ARMPlatformStandIn', 'standin', self.timing('ARMPlatformStandIn', 0.15)),
+                   ('PianoDpu', 'piano-dpu', self.timing('PianoDpu', 0.05)),
+                   ('PianoSlow', 'slow', self.timing('PianoSlow', 0.5)),
+                   ('PianoFast', 'fast', self.timing('PianoFast', 0.15)),
+                   ('PianoA830', 'piano-a830', self.timing('PianoA830', 0.05)),
+                   ('NativeGopDisplay', 'gop-display', self.timing('NativeGopDisplay', 0.05)),
+                   ('PianoDwc3', 'piano-dwc3', self.timing('PianoDwc3', 0.05))]
+        repo = self.make_repo(entries)
+        events = self.top / 'events.txt'
+        env = {**ENV, 'EVENTS': str(events), 'PIANO_KEXT_CACHE': str(self.cache), 'PIANO_KEXT_JOBS': '4'}
+        self.assertEqual(builds.kext_jobs({'PIANO_KEXT_JOBS': '3'}), 3)
+        self.assertEqual(builds.kext_jobs({}), min(os.cpu_count() or 8, 16))
+        with self.assertRaisesRegex(builds.Red, 'PIANO_KEXT_JOBS'):
+            builds.kext_jobs({'PIANO_KEXT_JOBS': 'zero'})
+        builds.build_kexts(repo, env, self.logs)
+        spans = self.intervals(events)
+        self.assertEqual(set(spans), {name for name, _, _ in entries})
+        first = spans['ARMPlatformStandIn']
+        for name in spans:
+            if name != 'ARMPlatformStandIn':
+                self.assertLessEqual(first[1], spans[name][0], f'{name} started before the prerequisite ended')
+        slow, fast = spans['PianoSlow'], spans['PianoFast']
+        self.assertLess(slow[0], fast[1], 'independent wave ran one at a time')
+        self.assertLess(fast[0], slow[1], 'independent wave ran one at a time')
+        self.assertLessEqual(spans['PianoDpu'][1], spans['NativeGopDisplay'][0], 'NativeGopDisplay needs PianoDpu')
+        for before in ('ARMPlatformStandIn', 'PianoA830', 'NativeGopDisplay'):
+            self.assertLessEqual(spans[before][1], spans['PianoDwc3'][0], f'PianoDwc3 needs {before}')
+        summary = (self.logs / 'kext-builders.log').read_text().splitlines()
+        waves = [line.split(': ', 1)[1].split() for line in summary if line.startswith('wave ')]
+        self.assertEqual(waves, [['ARMPlatformStandIn'], ['PianoDpu', 'PianoSlow', 'PianoFast', 'PianoA830'],
+                                 ['NativeGopDisplay'], ['PianoDwc3']])
+        listed = [line.split(' (', 1)[0].strip() for line in summary[summary.index('summary:') + 1:]]
+        self.assertEqual(listed, [name for name, _, _ in entries], 'the summary follows the kext list order')
+
+    def test_one_job_runs_every_wave_one_kext_at_a_time(self):
+        import builds
+        entries = [('PianoSlow', 'slow', self.timing('PianoSlow', 0.1)),
+                   ('PianoFast', 'fast', self.timing('PianoFast', 0.1))]
+        repo = self.make_repo(entries)
+        events = self.top / 'events.txt'
+        env = {**ENV, 'EVENTS': str(events), 'PIANO_KEXT_CACHE': str(self.cache), 'PIANO_KEXT_JOBS': '1'}
+        builds.build_kexts(repo, env, self.logs)
+        spans = sorted(self.intervals(events).values())
+        self.assertEqual(len(spans), 2)
+        self.assertLessEqual(spans[0][1], spans[1][0], 'PIANO_KEXT_JOBS=1 ran two builders at once')
+
+    def test_side_by_side_builders_keep_their_own_cache_entries_and_hit_them(self):
+        import builds
+        def script(name, other):
+            return (f'echo {name} >> "$BUILT"\n'
+                    f'touch "$SYNC/{name}.started"\n'
+                    f'i=0; while [ ! -f "$SYNC/{other}.started" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\n'
+                    f'mkdir -p out/native-kexts/{name} out/firmware/{name} out/k27/kext\n'
+                    f'echo "{name} objects" > out/native-kexts/{name}/objects.json\n'
+                    f'echo "{name} firmware" > out/firmware/{name}/fw.bin\n'
+                    f'echo "{{\\"kext\\": \\"{name}\\"}}" > out/k27/kext/{name}.json\n')
+        entries = [('PianoOne', 'piano-one', script('PianoOne', 'PianoTwo')),
+                   ('PianoTwo', 'piano-two', script('PianoTwo', 'PianoOne'))]
+        repo = self.make_repo(entries)
+        built, sync = self.top / 'built.txt', self.top / 'sync'
+        sync.mkdir()
+        built.touch()
+        env = {**ENV, 'BUILT': str(built), 'SYNC': str(sync), 'PIANO_KEXT_CACHE': str(self.cache), 'PIANO_KEXT_JOBS': '2'}
+        builds.build_kexts(repo, env, self.logs)
+        self.assertEqual(sorted(built.read_text().split()), ['PianoOne', 'PianoTwo'])
+        for kext, builder in (('PianoOne', 'piano-one'), ('PianoTwo', 'piano-two')):
+            found = [e for e in (self.cache / kext).iterdir() if (e / 'files.json').is_file()]
+            self.assertEqual(len(found), 1, f'{kext} cache entry')
+            record = json.loads((found[0] / 'files.json').read_text())
+            other = 'PianoTwo' if kext == 'PianoOne' else 'PianoOne'
+            self.assertTrue(record['files'], f'{kext} cached its outputs')
+            for relative in record['files']:
+                self.assertNotIn(other, relative, 'a side-by-side builder took another kext\'s file')
+                self.assertTrue(relative.startswith((f'native-kexts/{kext}/', f'firmware/{kext}/', 'k27/kext/', 'k27/build-native-')),
+                                relative)
+        shutil.rmtree(repo / 'out')
+        built.write_text('')
+        env['PIANO_KEXT_JOBS'] = '1'        # the job count is not an input: both entries still hit
+        builds.build_kexts(repo, env, self.logs)
+        self.assertEqual(built.read_text(), '', 'cache hits skip both builders')
+        self.assertEqual((repo / 'out/native-kexts/PianoOne/objects.json').read_text(), 'PianoOne objects\n')
+        self.assertEqual((repo / 'out/native-kexts/PianoTwo/objects.json').read_text(), 'PianoTwo objects\n')
+        self.assertEqual((repo / 'out/firmware/PianoTwo/fw.bin').read_text(), 'PianoTwo firmware\n')
+        self.assertEqual(json.loads((repo / 'out/k27/kext/PianoOne.json').read_text()), {'kext': 'PianoOne'})
+
+    def test_two_checkouts_put_the_same_key_side_by_side(self):
+        entries = [('PianoOne', 'piano-one', 'mkdir -p out/native-kexts/PianoOne\n')]
+        base = self.make_repo(entries, 'base')
+        checkouts = []
+        for name in ('one', 'two'):
+            target = self.top / name
+            shutil.copytree(base, target)
+            (target / 'out/kext-cache').mkdir(parents=True)
+            (target / 'out/kext-cache/PianoOne.start').write_text('PianoOne')
+            time.sleep(0.02)
+            (target / 'out/native-kexts/PianoOne').mkdir(parents=True)
+            (target / 'out/native-kexts/PianoOne/objects.json').write_text(name + '\n')
+            checkouts.append(target)
+        env = {**ENV, 'PIANO_KEXT_CACHE': str(self.cache)}
+        procs = [subprocess.Popen([sys.executable, '-B', 'tooling/pipeline/kext-cache.py', 'put', 'PianoOne', 'piano-one'],
+                                  cwd=target, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for target in checkouts]
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, out + err)
+        found = [e for e in (self.cache / 'PianoOne').iterdir() if (e / 'files.json').is_file()]
+        self.assertEqual(len(found), 1, 'both puts landed in one entry')
+        record = json.loads((found[0] / 'files.json').read_text())
+        self.assertEqual(list(record['files']), ['native-kexts/PianoOne/objects.json'])
+        self.assertIn((found[0] / 'out/native-kexts/PianoOne/objects.json').read_text(), ('one\n', 'two\n'))
+        self.assertEqual([e.name for e in (self.cache / 'PianoOne').iterdir() if e.name.endswith('.new')], [])
 
 
 if __name__ == '__main__':
