@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 16:30:00 +0800
+Subject: [PATCH] k27 0209: the GIC goes to sleep around a CPU_SUSPEND, as on Linux
+
+Linux on this chip turns the CPU interface's group off and sets
+GICR_WAKER.ProcessorSleep before every idle state of both clusters, ret
+included, and undoes both after it (irq-gic-v3.c gic_cpu_pm_notifier,
+GICD_CTLR.DS set). This kernel suspended with both on. The public Gunyah
+source treats a sleeping redistributor as its own wake path, and its
+GICR_WAKER poll at the return is what keeps a CPU from suspending again
+before a pending SGI was forwarded.
+
+Do the same steps, on every CPU, and let the first cluster use ret again
+(0196). NOT PROVEN to be why cpu3 and cpu5 were lost: this is the known
+difference from the reference, to be run from RAM first.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -139,7 +139,9 @@
+ 	volatile uint32_t pd_pending;
+ 	uint32_t pd_level;
+ 	uint64_t pd_t0;
+-	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
++	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_sre;
++	volatile uint32_t *gicr;                /* k27 0209: this CPU's redistributor (NULL: none found, no CPU_SUSPEND) */
++	uint64_t gicr_late;                     /* k27 0209: ChildrenAsleep that did not follow ProcessorSleep in time */
+ 	bool     ready;
+ } __attribute__((aligned(128)));
+ 
+@@ -206,6 +208,92 @@
+ #define ICC_SRE_EL1     "S3_0_C12_C12_5"
+ #define ICC_IGRPEN1_EL1 "S3_0_C12_C12_7"
+ 
++/*
++ * k27 0209: the GIC around a CPU_SUSPEND, as Linux does it on this chip for every idle state of both clusters (irq-gic-v3.c
++ * gic_cpu_pm_notifier): the CPU interface's group off, then the redistributor told that its CPU sleeps, so an interrupt becomes a
++ * wake request of the redistributor and is not left to an interface that sleeps; after the return the redistributor first, then
++ * the group. The return waits until the redistributor forwards again: a loop that suspends again at once cannot leave a
++ * pending SGI behind. Like Linux only where GICD_CTLR.DS is set: otherwise GICR_WAKER is not ours, and a group turned off
++ * without it would hide every wake. The frames are the Linux DT's (sm8750.dtsi interrupt-controller@16000000).
++ */
++#define PIANO_GICD              0x16000000ULL
++#define GICD_CTLR_DS            (1u << 6)
++#define PIANO_GICR              0x16080000ULL
++#define PIANO_GICR_STRIDE       0x40000ULL
++#define GICR_TYPER_AFFINITY     (0x0c / 4)
++#define GICR_WAKER              (0x14 / 4)
++#define GICR_WAKER_PROCESSOR_SLEEP      (1u << 1)
++#define GICR_WAKER_CHILDREN_ASLEEP      (1u << 2)
++
++static volatile uint32_t *piano_gicd;
++static volatile uint32_t *piano_gicr[MAX_CPUS];
++static bool piano_gicr_pm;                      /* GICD_CTLR.DS: the redistributor's sleep is this kernel's to request */
++
++static void
++piano_gicr_map(void)
++{
++	if (piano_gicd != NULL) {
++		return;
++	}
++	piano_gicd = (volatile uint32_t *)ml_io_map(PIANO_GICD, 0x1000);
++	const unsigned max = (unsigned)ml_get_max_cpu_number();
++	for (unsigned i = 0; i <= max && i < MAX_CPUS; i++) {
++		piano_gicr[i] = (volatile uint32_t *)ml_io_map(PIANO_GICR + i * PIANO_GICR_STRIDE, 0x1000);
++	}
++	const uint32_t ctlr = piano_gicd[0];
++	piano_gicr_pm = (ctlr & GICD_CTLR_DS) != 0;
++	printf("piano-pm: GICD_CTLR %#x: a CPU_SUSPEND %s\n", ctlr,
++	    piano_gicr_pm ? "puts the redistributor to sleep" : "leaves the redistributor awake (DS clear)");
++}
++
++static volatile uint32_t *
++piano_gicr_of(uint32_t affinity)
++{
++	for (unsigned i = 0; i < MAX_CPUS; i++) {
++		if (piano_gicr[i] != NULL && piano_gicr[i][GICR_TYPER_AFFINITY] == affinity) {
++			return piano_gicr[i];
++		}
++	}
++	return NULL;
++}
++
++static void
++piano_gicr_sleep(struct piano_idle_cpu *pc, bool sleep)
++{
++	const uint32_t waker = pc->gicr[GICR_WAKER] & ~GICR_WAKER_PROCESSOR_SLEEP;
++	pc->gicr[GICR_WAKER] = waker | (sleep ? GICR_WAKER_PROCESSOR_SLEEP : 0);
++	if (sleep && (pc->gicr[GICR_WAKER] & GICR_WAKER_PROCESSOR_SLEEP) == 0) {
++		return;   /* a redistributor without power management, as Linux checks */
++	}
++	const uint64_t from = piano_counter(), limit = __builtin_arm_rsr64("CNTFRQ_EL0");   /* 1 s, Linux's limit */
++	while (((pc->gicr[GICR_WAKER] & GICR_WAKER_CHILDREN_ASLEEP) != 0) != sleep) {
++		if (piano_counter() - from > limit) {
++			pc->gicr_late++;
++			return;
++		}
++	}
++}
++
++static void
++piano_gic_suspend(struct piano_idle_cpu *pc)
++{
++	if (piano_gicr_pm) {
++		__builtin_arm_wsr64(ICC_IGRPEN1_EL1, 0);
++		__builtin_arm_isb(ISB_SY);
++		piano_gicr_sleep(pc, true);
++	}
++}
++
++static void
++piano_gic_resume(struct piano_idle_cpu *pc)
++{
++	if (piano_gicr_pm) {
++		piano_gicr_sleep(pc, false);
++	}
++	__builtin_arm_wsr64(ICC_IGRPEN1_EL1, 1);
++	__builtin_arm_isb(ISB_SY);
++}
++
+ /* ---- the hardware this reads (read only): the AOP's RPMh sleep counters, the APPS RSC, the LLCC island slice ---- */
+ 
+ /*
+@@ -1022,6 +1110,7 @@
+ 	if (piano_smem == NULL) {
+ 		piano_smem = (const volatile uint32_t *)ml_io_map_with_prot(PIANO_SMEM_PA, PIANO_SMEM_SIZE, VM_PROT_READ);
+ 	}
++	piano_gicr_map();   /* k27 0209 */
+ 	char line[160];
+ 	piano_rpmh_line(line, sizeof(line));
+ 	const uint32_t solver = piano_rsc_drv2 != NULL ? piano_rsc_rd32(4) : 0;
+@@ -1034,9 +1123,9 @@
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	const bool prime = piano_is_prime_affinity(cdp->cpu_phys_id);
+-	pc->table = prime ? piano_pm_states_p : piano_pm_states_e;
+-	pc->disabled[1] = !prime;   /* k27 0196: CPU_SUSPEND lost cpu3 and cpu5: the first cluster only does WFI */
++	pc->table = piano_is_prime_affinity(cdp->cpu_phys_id) ? piano_pm_states_p : piano_pm_states_e;
++	pc->gicr = piano_gicr_of(cdp->cpu_phys_id);
++	pc->disabled[1] = pc->gicr == NULL;   /* k27 0209 */
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+@@ -1113,7 +1202,6 @@
+ 			pc->icc_pmr = __builtin_arm_rsr64(ICC_PMR_EL1);
+ 			pc->icc_bpr1 = __builtin_arm_rsr64(ICC_BPR1_EL1);
+ 			pc->icc_ctlr = __builtin_arm_rsr64(ICC_CTLR_EL1);
+-			pc->icc_igrpen1 = __builtin_arm_rsr64(ICC_IGRPEN1_EL1);
+ 			pc->icc_sre = __builtin_arm_rsr64(ICC_SRE_EL1);
+ 			pc->pd_level = (uint32_t)level;
+ 			pc->pd_t0 = t0;
+@@ -1122,6 +1210,7 @@
+ 		}
+ 		struct piano_idle_stamp *stamp = piano_hb_idle_state(cdp, level, param,
+ 		    (param & PIANO_PM_POWER_DOWN) != 0, !allow_pd, armed);
++		piano_gic_suspend(pc);   /* k27 0209 */
+ 		piano_idle_publish(stamp, PI_CALL, 0);
+ 		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 		piano_idle_publish(stamp, PI_RETURN, r);
+@@ -1135,6 +1224,7 @@
+ 			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 			piano_idle_publish(stamp, PI_RETURN, r);
+ 		}
++		piano_gic_resume(pc);
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ 		/* Both the OSI retry and ordinary retention return here. */
+ 		piano_specres_restore();
+@@ -1266,8 +1356,7 @@
+ 	__builtin_arm_wsr64(ICC_PMR_EL1, pc->icc_pmr);
+ 	__builtin_arm_wsr64(ICC_BPR1_EL1, pc->icc_bpr1);
+ 	__builtin_arm_wsr64(ICC_CTLR_EL1, pc->icc_ctlr);
+-	__builtin_arm_wsr64(ICC_IGRPEN1_EL1, pc->icc_igrpen1);
+-	__builtin_arm_isb(ISB_SY);
++	piano_gic_resume(pc);
+ 	ClearIdlePop(FALSE);   /* the decrementer again: its compare value did not survive the reset */
+ 	pc->pd_pending = 0;
+ 	os_atomic_andnot(&piano_idle_mask, 1u << cdp->cpu_number, release);
+@@ -1355,6 +1444,9 @@
+ 	if (pc->reset_resumes) {
+ 		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ", %llu through the reset vector", pc->reset_resumes);
+ 	}
++	if (pc->gicr_late) {
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ", redistributor late %llu", pc->gicr_late);
++	}
+ 	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ")");
+ 	if (since_last) {
+ 		pc->seen_at = now;
+@@ -1385,7 +1477,7 @@
+ {
+ 	const int cur = piano_cpuidle_level();
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d (prime cores %d, others %d), %s mode%s, latency limit %u us; psci version "
+-	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, cur, 0,
++	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, cur, cur,
+ 	    piano_osi ? "OS-initiated" : "platform-coordinated",
+ 	    piano_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&piano_latency_us, relaxed), piano_psci_version, piano_psci_suspend_features);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+@@ -1727,7 +1819,6 @@
+ #define PIANO_PON_PPID          0x013u
+ #define PIANO_PON_RT_STS        0x10
+ #define PIANO_TLMM              0x0F100000ULL
+-#define PIANO_GICD              0x16000000ULL
+ #define PIANO_GICD_RWP          (1u << 31)
+ #define PIANO_GPIO_HALL         PIANO_PDC_HALL_GPIO
+ #define PIANO_GPIO_KBD_STATUS   PIANO_PDC_KBD_GPIO
+@@ -1776,7 +1867,6 @@
+     piano_wake_kbd = { .pin = PIANO_PDC_KBD_PIN, .intid = PIANO_PDC_KBD_INTID };
+ static volatile uint32_t *piano_hall, *piano_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
+ static bool piano_sleep_hw_ready;
+-static volatile uint32_t *piano_gicd;
+ static struct piano_pm_irq_allow piano_sleep_irq_allow;    /* piano-sleep-wake-irq: default none, every real wake is polled */
+ static struct piano_pm_irq_mask piano_sleep_irq_mask;      /* this suspend's stray lines, from the freeze to before the release */
+ 
+@@ -2097,7 +2187,6 @@
+ 		return;
+ 	}
+ 	piano_sleep_hw_ready = true;
+-	piano_gicd = (volatile uint32_t *)ml_io_map(PIANO_GICD, 0x1000);
+ 	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
+ 	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
+ 	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);

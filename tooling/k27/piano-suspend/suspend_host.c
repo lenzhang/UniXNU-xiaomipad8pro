@@ -4,7 +4,7 @@
  * A model of the Xiaomi Pad 8 Pro around osfmk/arm64/piano_pm.c, for a host (macOS on Apple silicon). The kernel file is compiled as
  * it is (test-piano-suspend.py) and linked here; piano_s2idle_enter() is what runs. Its register windows are pages nobody may touch:
  * each load and store faults and is answered by the model of the block behind it (the PMIC arbiter and its peripherals, the PDC,
- * TLMM pins, the IPCC, the APPS RSC, the GIC distributor). Its SMCs trap and are answered as PSCI. Time is the model's 19.2 MHz
+ * TLMM pins, the IPCC, the APPS RSC, the GIC distributor and redistributors). Its SMCs trap and are answered as PSCI. Time is the model's 19.2 MHz
  * counter and moves only with accesses, delays and idle states, so every run is the same.
  *
  * What the model takes for granted (from Linux's drivers and the donor's device runs, not from this tablet): once the system state
@@ -169,9 +169,10 @@ go_to(uint64_t t)
 /* ---- the GIC, and the CPU's timer ---- */
 
 static uint32_t gicd_enable[32], gicd_edge_pending[32];
+static uint32_t gicr_waker[MAX_CPUS];       /* k27 0209: each redistributor's GICR_WAKER */
 static bool level_line[1024];
 static uint64_t cntv_cval;
-static uint32_t cntv_ctl;
+static uint32_t cntv_ctl, igrpen1 = 1;
 static uint32_t active_intid;           /* acknowledged and not ended; 0 none */
 static uint32_t swallowed_ends;
 
@@ -638,7 +639,7 @@ mmio(uint64_t pa, bool store, uint32_t v)
 	if (pa >= 0x16000000 && pa < 0x16001000) {
 		const uint32_t off = pa & 0xfff, w = (off & 0x7f) / 4;
 		if (off == 0) {
-			return 0;
+			return 0x52;        /* GICD_CTLR.DS set (k27 0209): the redistributors are ours to sleep */
 		}
 		if (off >= 0x100 && off < 0x180) {
 			gicd_enable[w] |= store ? v : 0;
@@ -650,6 +651,20 @@ mmio(uint64_t pa, bool store, uint32_t v)
 			broken("a GICD register", off);
 		}
 		return gicd_enable[w];
+	}
+	if (pa >= 0x16080000 && pa < 0x16080000 + MAX_CPUS * 0x40000ULL) {     /* k27 0209: the redistributors */
+		const uint32_t frame = (uint32_t)((pa - 0x16080000) / 0x40000), off = pa & 0xfff;
+		if (off == 0x0c) {                                              /* GICR_TYPER: the affinity of 0196's CPUs */
+			return frame < 6 ? frame << 8 : 0x10000u + ((frame - 6) << 8);
+		}
+		if (off == 0x14) {                                              /* GICR_WAKER: ChildrenAsleep follows at once */
+			if (store) {
+				const uint32_t ps = v & 1u << 1;
+				gicr_waker[frame] = (v & ~(3u << 1)) | ps | (ps ? 1u << 2 : 0u);
+			}
+			return gicr_waker[frame];
+		}
+		broken("a GICR register", off);
 	}
 	if ((pa & ~0xfffull) == 0x0F150000 || (pa & ~0xfffull) == 0x0F15f000) {
 		struct pin *p = (pa & ~0xfffull) == 0x0F150000 ? &hall : &kbd;
@@ -849,6 +864,9 @@ host_rsr(const char *reg)
 	if (strcmp(reg, "ISR_EL1") == 0) {
 		return gic_pending() != 1023 ? 0x80 : 0;
 	}
+	if (strcmp(reg, "S3_0_C12_C12_7") == 0) {               /* ICC_IGRPEN1_EL1 */
+		return igrpen1;
+	}
 	if (strcmp(reg, "S3_0_C12_C12_2") == 0) {               /* ICC_HPPIR1_EL1 */
 		return gic_pending();
 	}
@@ -876,6 +894,8 @@ host_wsr(const char *reg, uint64_t v)
 		if ((int32_t)v < 0) {
 			broken("a timer in the past: TVAL is a signed 32-bit value", v);
 		}
+	} else if (strcmp(reg, "S3_0_C12_C12_7") == 0) {        /* ICC_IGRPEN1_EL1: k27 0209's group on/off */
+		igrpen1 = (uint32_t)v;
 	} else if (strcmp(reg, "S3_0_C12_C12_1") == 0) {        /* ICC_EOIR1_EL1 */
 		if (active_intid != v) {
 			broken("an end for an interrupt that is not active", v);
@@ -1251,8 +1271,9 @@ boot(void)
 	awake(SEC(3));
 }
 
-/* Run as `suspend SCENARIO wfi`: the whole series, where k27 0196 keeps cpu0-5, the sleeping boot CPU with them, out of every PSCI
- * state. The sets are armed and every source wakes, but CX stays up. Without the word: the same kernel without 0196. */
+/* Run as `suspend SCENARIO wfi`: the series to 0208, where k27 0196 keeps cpu0-5, the sleeping boot CPU with them, out of every
+ * PSCI state. The sets are armed and every source wakes, but CX stays up. Without the word: the series with 0209 (cpu0-5 on
+ * `ret` again) or without 0196; the system state is asked for and CX goes off. */
 static bool cx_stays;
 static void
 cx_off(bool ok, const char *what)

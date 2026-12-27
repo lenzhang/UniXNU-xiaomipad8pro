@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""k27 0205-0207 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+"""k27 0205-0209 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
 piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
 
-  1. every scenario passes on the whole series, where 0196 keeps the sleeping boot CPU in WFI: every source wakes, CX stays up;
-     and on the series without 0196, where the system state is asked for and CX goes off;
+  1. every scenario passes on the whole series (0196 + 0209): 0209 gives cpu0-5 `ret` back with the GIC sleep handshake
+     (GICD_CTLR.DS set), so every source wakes and CX goes off; the series to 0208 (0196, no 0209) keeps CX up; the series
+     without 0196 gives the same CX off;
   2. those in REGRESSIONS fail on the series up to 0204 (without 0196), with the message named there;
   3. the tests of piano_rpmh.h, piano_pdc.h (this tree's own) and piano_ipcc.h (the donor's) pass (piano-suspend/test_*.c);
-  4. every change in MUTANTS (one rule of the kernel taken out, without 0196) makes its scenario fail.
+  4. every change in MUTANTS (one rule of the kernel taken out, on the whole series) makes its scenario fail.
 
 macOS on Apple silicon: the model answers the kernel's own arm64 loads, stores and SMCs.   test-piano-suspend.py [-v] [PART]
 PART: series (1 and 3), old (2) or mutants=I/N (the I-th of N shares of 4), to run them side by side; all of it without one."""
@@ -81,7 +82,8 @@ def fail(text):
 
 
 def series(tree, last, wfi=False):
-    """The kernel's own files as the series to LAST leaves them; the hunks of Apple's files are left out, and 0196 without WFI."""
+    """The kernel's own files as the series to LAST leaves them; the hunks of Apple's files are left out.
+    WFI includes 0196 (the first cluster stays in WFI); without it, 0196 is skipped."""
     subprocess.run(['git', 'init', '-q', tree], env=GIT_ENV, check=True)
     held = {line.strip() for line in open(os.path.join(TOP, 'patches/k27/HELD')) if line.strip() and line[0] != '#'}
     patches = []
@@ -134,9 +136,11 @@ def main():
     if sys.platform != 'darwin' or os.uname().machine != 'arm64':
         sys.exit('test-piano-suspend: needs macOS on Apple silicon')
     with tempfile.TemporaryDirectory(prefix='piano-suspend.') as t, concurrent.futures.ThreadPoolExecutor(1 if part else JOBS) as pool:
-        trees = {k: n for k, n in (('old', 204), ('new', 207), ('whole', 207))
-                 if not part or (k == 'old') == (part == 'old') and (k != 'whole' or part == 'series')}
-        list(pool.map(lambda k: series(os.path.join(t, k), trees[k], k == 'whole'), trees))
+        all_trees = {'old': (204, False), 'no0196': (208, False), 'wfi': (208, True), 'whole': (209, True)}
+        use = (['old'] if part == 'old' else list(all_trees) if not part else
+               ['whole'] if share else ['no0196', 'wfi', 'whole'])
+        trees = {k: all_trees[k] for k in use}
+        list(pool.map(lambda k: series(os.path.join(t, k), trees[k][0], trees[k][1]), trees))
         exes = {}
         for k in trees:
             exes[k], r = build(os.path.join(t, k), os.path.join(t, k + '-out'), k == 'old')
@@ -147,26 +151,36 @@ def main():
             for name in ('test_rpmh', 'test_pdc', 'test_ipcc_s2idle'):
                 exe = os.path.join(t, name)
                 r = run('cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                        '-I', os.path.join(t, 'new/osfmk/arm64'), os.path.join(MODEL, name + '.c'), '-o', exe)
+                        '-I', os.path.join(t, 'whole/osfmk/arm64'), os.path.join(MODEL, name + '.c'), '-o', exe)
                 r = r if r.returncode else run(exe)
                 if r.returncode:
                     fail('%s: %s' % (name, (r.stdout + r.stderr)[-2000:]))
                 print(r.stdout.strip().splitlines()[-1])
-            names = run(exes['new']).stdout.split()
-            for n, (ok, text) in zip(names, pool.map(lambda n: scenario(exes['whole'], n, 'wfi'), names)):
+            names = run(exes['whole']).stdout.split()
+            for n, (ok, text) in zip(names, pool.map(lambda n: scenario(exes['wfi'], n, 'wfi'), names)):
                 if verbose:
                     print(text)
                 if not ok:
-                    fail('on the whole series: ' + failures(text))
-            done.append('%d scenarios pass on the whole series (every source wakes, CX up: 0196)' % len(names))
-            results = dict(zip(names, pool.map(lambda n: scenario(exes['new'], n), names)))
+                    fail('on the series to 0208 (0196, no 0209): ' + failures(text))
+            done.append('%d scenarios pass without 0209 (0196: WFI, CX up)' % len(names))
+            results = dict(zip(names, pool.map(lambda n: scenario(exes['whole'], n), names)))
+            for n in names:
+                if verbose:
+                    print(results[n][1])
+                if not results[n][0]:
+                    fail('on the whole series: ' + failures(results[n][1]))
+                print(results[n][1].splitlines()[-1])
+            whole_residency = next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:]
+            print('residency:', whole_residency)
+            done.append('%d scenarios pass on the whole series (0196 + 0209: CX off, %s)' % (len(names), whole_residency.split(',')[0]))
+            results = dict(zip(names, pool.map(lambda n: scenario(exes['no0196'], n), names)))
             for n in names:
                 if verbose:
                     print(results[n][1])
                 if not results[n][0]:
                     fail('on the series without 0196: ' + failures(results[n][1]))
                 print(results[n][1].splitlines()[-1])
-            print('residency:', next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:])
+            print('residency without 0196:', next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:])
             done.append('%d pass without 0196 (CX off)' % len(names))
 
         if part in ('', 'old'):
@@ -178,17 +192,17 @@ def main():
 
         if not part or share:
             mine = range(len(MUTANTS))[int(share[1]) - 1::int(share[2])] if share else range(len(MUTANTS))
-            source = {f: open(os.path.join(t, 'new', f)).read() for f in {m[1] for m in MUTANTS}}
+            source = {f: open(os.path.join(t, 'whole', f)).read() for f in {m[1] for m in MUTANTS}}
 
             def mutant(i):
                 what, path, text, other, name = MUTANTS[i]
                 if source[path].count(text) != 1:
                     return 'mutant "%s": its text is in %s %d times' % (what, path, source[path].count(text)), None
                 tree = os.path.join(t, 'm%d' % i)
-                run('cp', '-R', os.path.join(t, 'new'), tree, check=True)
+                run('cp', '-R', os.path.join(t, 'whole'), tree, check=True)
                 with open(os.path.join(tree, path), 'w') as f:
                     f.write(source[path].replace(text, other))
-                exe, r = build(tree, tree + '-out', model=os.path.join(t, 'new-out', 'model.o'))
+                exe, r = build(tree, tree + '-out', model=os.path.join(t, 'whole-out', 'model.o'))
                 if r.returncode:
                     return 'mutant "%s" does not build:\n%s' % (what, r.stderr[:2000]), None
                 ok, text = scenario(exe, name)
