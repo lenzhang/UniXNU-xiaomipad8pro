@@ -35,3 +35,6 @@
     `tooling/persist/{wifi_board_header,test_wifi_board_header}.py`, `WifiWlfw.h` and
     `tooling/k27/build-native-piano-wifi.sh`. One generated table drives DMA sizing,
     logging and WLFW downloads. Only the sourced Piano API-1 name is configured.
+    The firmware-optional header correction in `drivers/soc/wifi/{board-header.py,tests/model_firmware.py}`
+    at `1dffac8659f57de3fa0c19a119fe46060cfe6199` is retained by keeping the
+    Wi-Fi table separate from shared pins and rails.

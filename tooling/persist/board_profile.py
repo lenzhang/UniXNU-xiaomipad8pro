@@ -37,7 +37,8 @@ def firmware(variant):
             raise ValueError(f'{role}: not a WLFW member')
         files[role] = own
     if variant.get('second'):
-        files['second'] = {'name': variant['second']}
+        second = variant['second']
+        files['second'] = {'name': second} if isinstance(second, str) else second
     return files
 
 
