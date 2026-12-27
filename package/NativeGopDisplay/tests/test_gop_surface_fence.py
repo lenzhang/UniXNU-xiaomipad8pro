@@ -25,6 +25,7 @@ def main():
                             'uint32_t NativeGopDisplay::querySurfaceFence',
                             'uint64_t NativeGopDisplay::pickSurfaceFence',
                             'bool NativeGopDisplay::checkSurfaceFence',
+                            'gopfence::Acquire NativeGopDisplay::waitProducerFence',
                             'gopfence::Acquire NativeGopDisplay::waitJobFence'], args.revision))
     source_text = (subprocess.check_output(['git', 'show', f'{args.revision}:package/NativeGopDisplay/NativeGopDisplay.cpp'], env=GIT_ENV,
                                            cwd=ROOT, text=True)

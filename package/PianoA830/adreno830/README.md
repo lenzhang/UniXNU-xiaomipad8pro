@@ -61,7 +61,7 @@ collapse); submissions wake it as always, the display coming back wakes it at on
 display are ignored, and a failed entry or wake ends the rule for the boot (ARCHITECTURE 4.17). Its bits 0 and 2 belong to
 the CPU governor and the panel.
 Submissions hold the GPU awake through `A830PowerState::acquire/release`; the display's frames
-(`adreno830_dcvs_fence_deadline`) and `pagani_display_underrun` feed the DCVS.
+(`adreno830_dcvs_frame`) and `pagani_display_underrun` feed the DCVS.
 
 ### Bring-up profile
 

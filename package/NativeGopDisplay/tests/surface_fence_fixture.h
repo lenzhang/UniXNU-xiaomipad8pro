@@ -3,7 +3,9 @@
 #include "../GopCompose.h"
 #include "../GopFence.h"
 #include "iosurface_memory_fixture.h"
+#include "../../PianoA830/adreno830/NativeAdrenoABI.h"
 #include "../../PianoA830/adreno830/NativeAdrenoFenceSeq.h"
+#include "../../include/PianoGpuFrame.h"
 #include "../../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"
 #include <cstdint>
 #include <cstdio>
@@ -75,22 +77,39 @@ struct NativeGopDisplay {
     IOService *fGpu = nullptr;
     std::vector<uint64_t> waits;
     std::vector<uint64_t> starts;
-    std::vector<bool> owns;                 // the wait was for that one job
     uint64_t retireByGuard = 0, nextWriter = 0;
     IOReturn nextStatus = kIOReturnSuccess;
     bool evict = false;
     uint64_t nextOpaque = 0;
     uint64_t ticketNowUs() const { return 1 + clockNs / 1000; }
     uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
-    uint64_t pickSurfaceFence(const Job &, bool &own);
+    bool surfaceDiscarded(const Job &);
+    uint64_t pickSurfaceFence(const Job &);
     bool checkSurfaceFence(const Job &, uint32_t, uint64_t, uint64_t &);
     gopfence::Acquire waitJobFence(const Job &, bool, uint64_t started = mach_absolute_time());
-    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact, bool own)
+    gopfence::Acquire waitProducerFence(const Job &, bool, uint64_t started);
+    // One frame per acquire, open across its waits and closed with the fence that retired, or 0 when none did.
+    unsigned frames = 0;
+    bool frameOpen = false;
+    uint32_t frameFence = 0;
+    PianoGpuFrame beginFrame()
+    {
+        if (frameOpen) std::abort();
+        frameOpen = true;
+        return {};
+    }
+    void endFrame(PianoGpuFrame &, uint32_t fence)
+    {
+        if (!frameOpen) std::abort();
+        frameOpen = false;
+        ++frames;
+        frameFence = fence;
+    }
+    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact)
     {
         if ((fence > UINT32_MAX && !exact)) std::abort();
         waits.push_back(fence);
         starts.push_back(acquireStarted);
-        owns.push_back(own);
         *answered = fGpu != nullptr;
         if (!*answered) return false;
         auto &reply = fGpu->reply;
@@ -187,8 +206,8 @@ int main()
     reset();
     d.retireByGuard = 901;
     CHECK(canLatch(d.waitJobFence(job, true)));
+    CHECK(d.frames == 1 && d.frameFence == 901);   // the GPU's clock learns the writer the frame waited for
     CHECK(d.waits == std::vector<uint64_t>{901} && gpu.reply.retired == 901 && gpu.reply.global == 1000);
-    CHECK(d.owns == std::vector<bool>{true});   // and not for an older job of another program
     CHECK(gpu.calls == 2 && gpu.lastName == &symbol && !gpu.lastWait && gpu.lastPa == 0x40001000 && surface.memory.lastOffset == 0x4000);
     CHECK(state.acquireSource == S::surface && state.acquireWaitNs[unsigned(S::surface)] == 1000 && !state.acquireFallbacks);
     CHECK(state.surfFenceCheck.advanced == 1 && state.surfFencePick.hits == 1 && state.surfFencePick.saved == 99);
@@ -197,13 +216,47 @@ int main()
     d.retireByGuard = 900;
     CHECK(!canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{901});
     CHECK(gpu.calls == 1 && gpu.reply.retired == 900 && state.acquiredFence == 1000);
+    CHECK(d.frames == 1 && !d.frameFence);   // a frame whose work never retired times nothing
 
     // A job that may have written anywhere came after the writer: everything up to it, on whatever ring.
     reset();
     gpu.reply.target = 950;
     gpu.reply.unmanifested = 1;
     d.retireByGuard = 950;
-    CHECK(canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{950} && d.owns == std::vector<bool>{false});
+    CHECK(canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{950});
+
+    // Two jobs draw the page, on two rings. The newer one, whose fence the table has, is over first: the low watermark stays below both.
+    {
+        reset();
+        NativeAdrenoSurfaceFenceTable table{};
+        table.record(&surface.memory.pa, 1, true, 900);
+        table.record(&surface.memory.pa, 1, true, 901);
+        table.query(surface.memory.pa, 1000, &gpu.reply);
+        gpu.reply.global = 1000;
+        gpu.reply.retired = 899;            // 901 has passed, 900 has not
+        CHECK(gpu.reply.writer == 901 && !canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{901});
+        d.retireByGuard = 901;
+        CHECK(canLatch(d.waitJobFence(job, true)));
+    }
+
+    // A recovery gave up the job that wrote the surface, and its fence passes. Whenever the worker learns of it, before its wait, after it
+    // or after the fallback's, the frame is refused, and the fence the panel's refresh goes by never retires.
+    for (unsigned when = 0; when < 3; ++when) {
+        reset();
+        d.retireByGuard = 1000;
+        if (when == 0) gpu.status = NativeAdrenoAbiFenceDiscarded;
+        else d.nextStatus = NativeAdrenoAbiFenceDiscarded;
+        if (when == 2) gpu.reply.matched = 0;
+        const auto acquired = d.waitJobFence(job, true);
+        CHECK(!acquired.retired && !acquired.covered && !canLatch(acquired));
+        CHECK(state.acquiredFence == NativeAdrenoSurfaceFenceNever && !state.fenceObservedUs);
+        CHECK(d.waits == (when == 0 ? std::vector<uint64_t>{} : std::vector<uint64_t>{when == 1 ? 901u : 1000u}));
+    }
+    // The whole-GPU route of an eligible frame asks, too.
+    reset();
+    d.retireByGuard = 1000;
+    d.nextStatus = NativeAdrenoAbiFenceDiscarded;
+    CHECK(!canLatch(d.waitJobFence(job, false)) && state.acquiredFence == NativeAdrenoSurfaceFenceNever);
 
     // An ordinary miss, off, unavailable and no-page each keep and count the global wait.
     for (unsigned test = 0; test < 4; ++test) {
@@ -215,7 +268,6 @@ int main()
         d.retireByGuard = 1000;
         CHECK(canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{1000});
         CHECK(state.acquireSource == S::global && state.acquireWaitNs[unsigned(S::global)] == 1000 && state.acquireFallbacks == 1);
-        CHECK(d.owns == std::vector<bool>{false});
         CHECK(state.surfFencePick.misses == unsigned(test == 0) && state.surfFencePick.kept == unsigned(test != 0));
         surface.memory.pa = 0x40001000;
     }
@@ -243,6 +295,7 @@ int main()
     d.retireByGuard = 901;
     CHECK(!canLatch(d.waitJobFence(job, true)) && (d.waits == std::vector<uint64_t>{901, 1000}));
     CHECK((d.starts == std::vector<uint64_t>{0, 0}));
+    CHECK(d.frames == 1 && !d.frameFence);   // two waits are still one frame
     CHECK(state.acquireFallbacks == 1 && state.surfFenceCheck.early == 1 && state.surfFenceCheck.maxDist == 9);
     CHECK(state.surfFenceCheck.earlySwap == 41 && state.surfFenceCheck.earlyWriter == 910);
 
@@ -292,6 +345,21 @@ int main()
         CHECK(canLatch(d.waitJobFence(job, true)) && gpu.reply.retired == writer);
     }
 
+    // A read-only descriptor (another holder prepared it kIODirectionOut): every prepare that may write (kIODirectionNone, which
+    // XNU resolves to the memory's own InOut direction, kIODirectionIn, kIODirectionInOut) is refused with the "prepared read only"
+    // report, while the read direction kIODirectionOut is accepted.
+    {
+        IOMemoryDescriptor md;
+        CHECK(md.prepare(kIODirectionOut) == kIOReturnSuccess);
+        for (IODirection direction : {kIODirectionNone, kIODirectionIn, kIODirectionInOut}) {
+            const unsigned refusals = md.wiring.refusals;
+            CHECK(md.prepare(direction) == -1 && md.wiring.refusals == refusals + 1);
+        }
+        CHECK(md.prepare(kIODirectionOut) == kIOReturnSuccess);
+        CHECK(md.complete(kIODirectionOut) == kIOReturnSuccess && md.complete(kIODirectionOut) == kIOReturnSuccess);
+        CHECK(!md.wiring.wired && !md.wiring.readOnly && !md.mismatches && md.completesOut == 2);
+    }
+
     // The worker's query can be the first to touch a new surface: nobody has wired it (C1, 2026-12-23: a panic on the first frame).
     // Every case above started and ended unwired. A holder's own wiring, of either kind, outlives both queries of an acquire.
     CHECK(surface.memory.lookups && surface.memory.prepares == surface.memory.completes && !surface.memory.wiring.wired);
@@ -302,18 +370,27 @@ int main()
         auto &memory = surface.memory;
         CHECK(memory.prepare(held) == kIOReturnSuccess);
         const unsigned prepares = memory.prepares, completes = memory.completes;
+        const unsigned preparesOut = memory.preparesOut, completesOut = memory.completesOut;
+        const unsigned refusals = memory.wiring.refusals, mismatches = memory.mismatches;
         CHECK(canLatch(d.waitJobFence(job, true)) && gpu.calls == 2 && state.surfFencePick.hits == 1);
+        // Both queries read: one kIODirectionOut prepare and a complete of the same direction each. A held read-only descriptor
+        // (held == Out) sees no may-write prepare, so no "prepared read only" report from the query.
         CHECK(memory.prepares == prepares + 2 && memory.completes == completes + 2);
+        CHECK(memory.preparesOut == preparesOut + 2 && memory.completesOut == completesOut + 2);
+        CHECK(memory.wiring.refusals == refusals && memory.mismatches == mismatches);
         CHECK(memory.wiring.wired == 1 && memory.wiring.readOnly == (held == kIODirectionOut));
-        memory.complete();
+        memory.complete(held);
     }
 
     // A surface that can only be read is still asked for, and is not left marked read-only.
     reset();
     d.retireByGuard = 901;
     surface.memory.wiring.writable = false;
+    const unsigned readOnlyRefusals = surface.memory.wiring.refusals;
+    const unsigned readOnlyMismatches = surface.memory.mismatches;
     CHECK(canLatch(d.waitJobFence(job, true)) && gpu.calls == 2 && state.surfFencePick.hits == 1);
     CHECK(!surface.memory.wiring.wired && !surface.memory.wiring.readOnly);
+    CHECK(surface.memory.wiring.refusals == readOnlyRefusals && surface.memory.mismatches == readOnlyMismatches);
     surface.memory.wiring.writable = true;
 
     // Memory that cannot be wired has no page to ask by: no lookup, nothing to complete, and the job waits for the whole ring.
@@ -325,6 +402,6 @@ int main()
     CHECK(state.surfFencePick.kept == 1 && state.acquireFallbacks == 1 && state.acquireSource == S::global);
     CHECK(surface.memory.lookups == lookups && surface.memory.completes == completes);
 
-    std::puts("GOP production surface acquire: 19 scenarios passed");
+    std::puts("GOP production surface acquire: 22 scenarios passed");
     return 0;
 }

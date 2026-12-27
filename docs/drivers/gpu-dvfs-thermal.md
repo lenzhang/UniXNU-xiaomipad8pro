@@ -174,13 +174,13 @@ After 64 ms without work the clock goes to the floor and the timer stops; the ne
 has nothing to show. A vote the GMU refuses is asked again by a later window, one it does not answer goes to the recovery. Every ceiling
 of the next sections bounds every ask.
 
-One display's frames count ([NativeGopDisplay](native-gop-display.md)): of the lit ones the fastest, the panel of two equals. It names
-each frame's fence and the refresh it is for as it programs it (`piano-gpu-fence-deadline`); once that fence is done `A830Fence::ran` knows
-since when the ring had been busy and when the work ended. The DDR vote is the one of the voted level, `machdep.piano_gpu_busy`'s `frames:` line has the counts since boot. The KGSL step
+One display's frames count ([NativeGopDisplay](native-gop-display.md)): of the lit ones the fastest, the panel of two equals. Its worker
+reports each frame the GPU finished (`PianoGpuFrame.h`) with the refresh it was for; `A830Fence::ran` knows since when the ring had been
+busy. The DDR vote is the one of the voted level, `machdep.piano_gpu_busy`'s `frames:` line has the counts since boot. The KGSL step
 table (`piano-gpu-governor`), the display floor of a busy window (`piano_gpu_dcvs_display_bound`), the fence deadline boost
 (`piano_gpu_deadline_boost`), the input and AC floors and the late-frame boost (`native-gop-display-late-boost`) are gone with their
 switches. Tests: [test_gpudesk.cpp](../../package/PianoA830/adreno830/tests/test_gpudesk.cpp),
-[test_a830dcvs.cpp](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp) and, for the election and the report,
+[test_a830dcvs.cpp](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp) and, from the display's worker to the vote,
 [test_gop_frame_clock.py](../../package/NativeGopDisplay/tests/test_gop_frame_clock.py). The CPU floor that follows the GPU's load is
 [section 17 of thermal.md](thermal.md#17-the-gpu-active-cpu-floor-machdeppiano_cpufreq_gpu_floor-2026-12-16-updated-2026-12-17-and-2026-12-20).
 

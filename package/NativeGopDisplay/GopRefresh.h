@@ -54,8 +54,24 @@ constexpr uint64_t nextDeadline(uint64_t due, uint64_t now, uint64_t period)
     return due + ((now - due) / period + 1) * period;
 }
 
+// When the GPU has to be done with a frame programmed at `nowAbs` for the next refresh to show it (mach absolute time): the next edge of
+// the grid the last vsync is on, `marginAbs` before it for the flip. A vsync of more than 120 periods ago names no grid any more.
+// This and setsGpuClock from yzddmr6/onepluspad-2pro-macos (NOTICE.md).
+constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint64_t periodAbs, uint64_t marginAbs)
+{
+    if (!periodAbs)
+        return nowAbs;
+    uint64_t targetVsync = 0;
+    if (lastVsyncAbs && nowAbs >= lastVsyncAbs && nowAbs - lastVsyncAbs <= 120 * periodAbs) {
+        targetVsync = lastVsyncAbs + ((nowAbs - lastVsyncAbs) / periodAbs + 1) * periodAbs;
+    } else {
+        targetVsync = nowAbs + periodAbs;
+    }
+    return targetVsync > marginAbs ? targetVsync - marginAbs : 0;
+}
+
 // Whether the GPU's clock follows this display's frames: of the lit ones (hz: their refresh rates, 0 for a dark one) the fastest, as
-// WindowServer keeps time with that one; the first of two equals. From yzddmr6/onepluspad-2pro-macos (NOTICE.md).
+// WindowServer keeps time with that one; the first of two equals.
 template <unsigned N> constexpr bool setsGpuClock(const uint32_t (&hz)[N], unsigned display)
 {
     for (unsigned i = 0; i < N; ++i)

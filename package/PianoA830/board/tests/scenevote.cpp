@@ -152,7 +152,7 @@ struct Run {
 };
 uint32_t mhzNow() { return power.votedLevel() ? table.levels[power.votedLevel() - 1].khz / 1000 : 0; }
 
-// The GPU executes `plan` in order at the voted clock; the display reports each frame (A830Dcvs::noteFenceDeadline) and `at` acts on it.
+// The GPU executes `plan` in order at the voted clock; the display reports each frame (A830Dcvs::noteFrame) and `at` acts on it.
 template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
 {
   Run r;
@@ -173,7 +173,6 @@ template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
       dcvs.noteSubmit();
       power.release();
       if (queue.empty()) busySince = gEnv.now;
-      dcvs.noteFenceDeadline(f.fence, start + f.due, vsync);
       queue.push_back(f);
     }
     if (gEnv.wakes != wakes || gEnv.now >= next) next = dcvs.serviceTick(gEnv.now);
@@ -189,7 +188,7 @@ template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
       busy += need; left -= need;
       const uint64_t done = t + dt - uint64_t(left);
       ++r.frames; r.late += done > f.due;
-      gOps.runs[f.fence] = {busySince, start + done};
+      dcvs.noteFrame(busySince, start + done, start + f.due, vsync);
       gOps.retired = f.fence;
       queue.pop_front();
     }

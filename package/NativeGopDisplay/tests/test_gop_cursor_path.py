@@ -64,6 +64,7 @@ static void deferredOrdinaryAcquire()
     bool flipped = false;
     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
     if (direct) {
+      assert(d.frames == std::vector<uint32_t>{uint32_t(job.scanout[0].producer.issued)});   // the GPU's clock learns the producer
       assert(flipped && d.dpu.directFrames == 1 && d.ordinaryAcquires == 0);
       assert(d.restoreDirect());
     } else {

@@ -10,6 +10,7 @@
 #include "../GopShot.h"
 #include "../GopTimedPresent.h"
 #include "../../include/PianoDisplayProducer.h"
+#include "../../include/PianoGpuFrame.h"
 #include "../GopInFlight.h"
 #include "../GopFrameInfo.h"
 #include "../SwapChainTimeline.h"
@@ -166,6 +167,8 @@ struct NativeGopDisplay {
   gophold::Verdict holdDefers(IOMFBSwapIORequest *);
   void program_hardware_gated(bool cursorPositionOnly);
   bool clean_queue_gated() const { return !current && queue; }
+  PianoGpuFrame beginFrame() { return {}; }
+  void endFrame(PianoGpuFrame &, uint32_t) {}
   bool deferTimedPresent(IOMFBSwapIORequest *) const { return false; }
   static bool cursorPlaneEnabled() { return true; }
   void dropSwap_gated(IOMFBSwapIORequest *swap, bool shown)
