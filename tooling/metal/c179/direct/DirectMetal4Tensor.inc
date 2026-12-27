@@ -71,17 +71,7 @@ struct Layout {
         return result;
     }
 
-    static Layout descriptor(MTLTensorDescriptor* d)
-    {
-        if (@available(macOS 27.0, *)) {
-            if ([d.auxiliaryPlanes descriptorForPlane:MTLTensorPlaneTypeScales])
-                throw std::invalid_argument("tensor scale planes need separate storage");
-        }
-        return make(d.dimensions, d.strides, bits(d.dataType));
-    }
-
     size_t rowBytes() const { return bytes(rank ? count[0] : 1); }
-    size_t alignment() const { return std::max<size_t>(1, width / 8); }
 };
 
 struct Slice {
@@ -147,22 +137,51 @@ static void transfer(const Slice& a, const Slice& b, Emit emit)
 @public
     NAMDirectBuffer* _storage;
     direct_tensor::Layout _layout;
-    MTLTensorDescriptor* _descriptor;
+    MTLTensorDataType _type;
+    MTLTensorExtents* _dimensions;
+    MTLTensorExtents* _strides;
+    MTLTensorUsage _usage;
+    NAMDirectTensor* _scales;
     NSUInteger _offset;
     bool _view;
 }
 @end
 
+// The auxiliary plane uses plane coordinates. Keep its own buffer, offset
+// and layout so neither a blit nor a CPU slice can index it as data bytes.
+@interface NAMDirectScalePlane : NAMDirectTensor <MTLTensorAuxiliaryPlane> {
+@public
+    MTLTensorExtents* _factors;
+}
+@end
+@implementation NAMDirectScalePlane
+- (MTLTensorExtents*)blockFactors { return _factors; }
+- (MTLTensorPlaneType)planeType API_AVAILABLE(macos(27.0)) { return MTLTensorPlaneTypeScales; }
+@end
+
+static NAMDirectTensor* directTensorPlane(id<MTLTensor> tensor, MTLTensorPlaneType plane) API_AVAILABLE(macos(27.0))
+{
+    if (![tensor isKindOfClass:NAMDirectTensor.class])
+        return nil;
+    auto* t = (NAMDirectTensor*)tensor;
+    if (plane == MTLTensorPlaneTypeData)
+        return t;
+    return plane == MTLTensorPlaneTypeScales ? t->_scales : nil;
+}
+
 @implementation NAMDirectTensor
 - (id<MTLBuffer>)buffer { return _view ? _storage : nil; }
 - (NSUInteger)bufferOffset { return _offset; }
-- (MTLTensorExtents*)strides { return _view ? _descriptor.strides : nil; }
-- (MTLTensorExtents*)dimensions { return _descriptor.dimensions; }
-- (MTLTensorDataType)dataType { return _descriptor.dataType; }
-- (MTLTensorUsage)usage { return _descriptor.usage; }
-- (NSArray<id<MTLTensorAuxiliaryPlane>>*)auxiliaryPlanes API_AVAILABLE(macos(27.0)) { return @[]; }
+- (MTLTensorExtents*)strides { return _view ? _strides : nil; }
+- (MTLTensorExtents*)dimensions { return _dimensions; }
+- (MTLTensorDataType)dataType { return _type; }
+- (MTLTensorUsage)usage { return _usage; }
+- (NSArray<id<MTLTensorAuxiliaryPlane>>*)auxiliaryPlanes API_AVAILABLE(macos(27.0))
+{
+    return _scales ? @[(NAMDirectScalePlane*)_scales] : @[];
+}
 - (MTLResourceID)gpuResourceID { return {[self argumentID]}; }
-- (NSUInteger)allocatedSize { return _layout.span; }
+- (NSUInteger)allocatedSize { return _layout.span + _scales.allocatedSize; }
 - (DirectRange)directRange { return [_storage directRange].region(_offset, _layout.span); }
 - (void)transfer:(void*)bytes strides:(MTLTensorExtents*)strides origin:(MTLTensorExtents*)origin
       dimensions:(MTLTensorExtents*)dimensions upload:(bool)upload
@@ -204,16 +223,16 @@ static void transfer(const Slice& a, const Slice& b, Emit emit)
 - (void)replaceSliceOrigin:(MTLTensorExtents*)origin sliceDimensions:(MTLTensorExtents*)size plane:(MTLTensorPlaneType)plane
                  withBytes:(const void*)bytes strides:(MTLTensorExtents*)strides API_AVAILABLE(macos(27.0))
 {
-    if (plane == MTLTensorPlaneTypeData)
-        [self replaceSliceOrigin:origin sliceDimensions:size withBytes:bytes strides:strides];
+    if (auto* target = directTensorPlane(self, plane))
+        [target replaceSliceOrigin:origin sliceDimensions:size withBytes:bytes strides:strides];
     else
         [self unsupported:_cmd];
 }
 - (void)getBytes:(void*)bytes strides:(MTLTensorExtents*)strides fromSliceOrigin:(MTLTensorExtents*)origin
  sliceDimensions:(MTLTensorExtents*)size plane:(MTLTensorPlaneType)plane API_AVAILABLE(macos(27.0))
 {
-    if (plane == MTLTensorPlaneTypeData)
-        [self getBytes:bytes strides:strides fromSliceOrigin:origin sliceDimensions:size];
+    if (auto* target = directTensorPlane(self, plane))
+        [target getBytes:bytes strides:strides fromSliceOrigin:origin sliceDimensions:size];
     else
         [self unsupported:_cmd];
 }
@@ -222,35 +241,76 @@ static void transfer(const Slice& a, const Slice& b, Emit emit)
 static MTLSizeAndAlign directTensorSize(MTLTensorDescriptor* d)
 {
     try {
-        const auto layout = direct_tensor::Layout::descriptor(d);
-        return {layout.span, layout.alignment()};
+        if (@available(macOS 27.0, *)) {
+            if ([d.auxiliaryPlanes descriptorForPlane:MTLTensorPlaneTypeScales])
+                return {}; // The size query describes a single buffer.
+        }
+        const auto layout = direct_tensor::Layout::make(d.dimensions, d.strides, direct_tensor::bits(d.dataType));
+        const bool packed = layout.width < 8 || d.dataType == MTLTensorDataTypeMetalFloat8E4M3 ||
+                            d.dataType == MTLTensorDataTypeMetalFloat8E5M2 || d.dataType == MTLTensorDataTypeMetalFloat8UE8M0;
+        return {layout.span, packed ? size_t(128) : layout.width / 8};
     } catch (const std::exception&) {
         return {};
     }
 }
 
+static void directBindPlane(NAMDirectTensor* plane, id<MTLDevice> device, MTLTensorDescriptor* d,
+                            MTLTensorDataType type, MTLTensorExtents* dims, MTLTensorExtents* strides,
+                            id<MTLBuffer> buffer, NSUInteger offset)
+{
+    const auto layout = direct_tensor::Layout::make(dims, strides, direct_tensor::bits(type));
+    auto storage = buffer ?: [device newBufferWithLength:layout.span options:d.resourceOptions];
+    if (![storage isKindOfClass:NAMDirectBuffer.class] || storage.device != device ||
+        offset > storage.length || layout.span > storage.length - offset)
+        throw std::invalid_argument("tensor plane exceeds its Direct buffer");
+    plane.device = device;
+    plane.resourceOptions = storage.resourceOptions;
+    plane.heap = storage.heap;
+    plane.heapOffset = storage.heapOffset + offset;
+    plane->_storage = (NAMDirectBuffer*)storage;
+    plane->_view = buffer != nil;
+    plane->_offset = offset;
+    plane->_layout = layout;
+    plane->_type = type;
+    plane->_dimensions = [dims copy];
+    plane->_strides = [strides copy];
+    plane->_usage = d.usage;
+}
+
 static id<MTLTensor> directTensor(id<MTLDevice> device, MTLTensorDescriptor* descriptor,
-                                  id<MTLBuffer> buffer, NSUInteger offset, NSError** error)
+                                  id<MTLBuffer> buffer, NSUInteger offset, NSError** error,
+                                  MTLTensorBufferAttachments* attachments = nil)
 {
     if (error)
         *error = nil;
     try {
         MTLTensorDescriptor* d = [descriptor copy];
-        const auto layout = direct_tensor::Layout::descriptor(d);
-        auto storage = buffer ?: [device newBufferWithLength:layout.span options:d.resourceOptions];
-        if (![storage isKindOfClass:NAMDirectBuffer.class] || storage.device != device ||
-            offset > storage.length || layout.span > storage.length - offset)
-            throw std::invalid_argument("tensor data plane exceeds its Direct buffer");
         auto* result = [NAMDirectTensor new];
-        result.device = device;
-        result.resourceOptions = storage.resourceOptions;
-        result.heap = storage.heap;
-        result.heapOffset = storage.heapOffset + offset;
-        result->_storage = (NAMDirectBuffer*)storage;
-        result->_view = buffer != nil;
-        result->_offset = offset;
-        result->_layout = layout;
-        result->_descriptor = d;
+        directBindPlane(result, device, d, d.dataType, d.dimensions, d.strides, buffer, offset);
+        if (@available(macOS 27.0, *)) {
+            auto* aux = [d.auxiliaryPlanes descriptorForPlane:MTLTensorPlaneTypeScales];
+            if (aux) {
+                id<MTLBuffer> scales = [attachments bufferForPlane:MTLTensorPlaneTypeScales];
+                if (buffer && !scales)
+                    throw std::invalid_argument("missing tensor scale buffer");
+                const auto& layout = result->_layout;
+                std::array<NSInteger, MTL_TENSOR_MAX_RANK> dims{};
+                for (size_t i = 0; i < layout.rank; ++i) {
+                    const NSInteger factor = [aux.blockFactors extentAtDimensionIndex:i];
+                    if (factor <= 0 || layout.count[i] % factor)
+                        throw std::invalid_argument("tensor scale block exceeds its dimensions");
+                    dims[i] = layout.count[i] / factor;
+                }
+                auto* shape = [[MTLTensorExtents alloc] initWithRank:layout.rank values:dims.data()];
+                auto* plane = [NAMDirectScalePlane new];
+                plane->_factors = [aux.blockFactors copy];
+                directBindPlane(plane, device, d, aux.dataType, shape, nil, scales,
+                                [attachments offsetForPlane:MTLTensorPlaneTypeScales]);
+                if (layout.span > SIZE_MAX - plane->_layout.span)
+                    throw std::overflow_error("tensor planes overflow");
+                result->_scales = plane;
+            }
+        }
         return result;
     } catch (const std::exception& e) {
         if (error)

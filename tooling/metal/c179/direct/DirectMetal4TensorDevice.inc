@@ -18,5 +18,5 @@
                                      userInfo:@{NSLocalizedDescriptionKey: @"missing tensor data plane"}];
         return nil;
     }
-    return directTensor(self, descriptor, storage, [attachments offsetForPlane:MTLTensorPlaneTypeData], error);
+    return directTensor(self, descriptor, storage, [attachments offsetForPlane:MTLTensorPlaneTypeData], error, attachments);
 }

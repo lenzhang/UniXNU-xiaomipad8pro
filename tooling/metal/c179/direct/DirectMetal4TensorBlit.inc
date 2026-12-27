@@ -71,10 +71,12 @@ static void blit(NAMDirectBlitEncoder* encoder, NAMDirectBuffer* source, const S
            sourcePlane:(MTLTensorPlaneType)sourcePlane toTensor:(id<MTLTensor>)destination destinationOrigin:(MTLTensorExtents*)to
  destinationDimensions:(MTLTensorExtents*)extent destinationPlane:(MTLTensorPlaneType)plane API_AVAILABLE(macos(27.0))
 {
-    if (sourcePlane != MTLTensorPlaneTypeData || plane != MTLTensorPlaneTypeData)
+    auto* src = directTensorPlane(source, sourcePlane);
+    auto* dst = directTensorPlane(destination, plane);
+    if (!src || !dst)
         [self fail:@"tensor copy requires a bound plane"];
     else
-        [self copyFromTensor:source sourceOrigin:from sourceDimensions:size toTensor:destination destinationOrigin:to
+        [self copyFromTensor:src sourceOrigin:from sourceDimensions:size toTensor:dst destinationOrigin:to
        destinationDimensions:extent];
 }
 @end

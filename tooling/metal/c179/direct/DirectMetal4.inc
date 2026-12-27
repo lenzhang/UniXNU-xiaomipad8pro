@@ -378,6 +378,11 @@ struct Direct4Replay {
                         continue;
                     const bool writes = !usage || usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic);
                     members.push_back({object, writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead, false});
+                } else if ([object isKindOfClass:NAMDirectTensor.class]) {
+                    auto* tensor = (NAMDirectTensor*)object;
+                    members.push_back({tensor->_storage, MTLResourceUsageRead | MTLResourceUsageWrite, false});
+                    if (tensor->_scales)
+                        members.push_back({tensor->_scales->_storage, MTLResourceUsageRead | MTLResourceUsageWrite, false});
                 } else if ([object isKindOfClass:NAMDirectResource.class] &&
                            (![object isKindOfClass:NAMDirectBuffer.class] || [(NAMDirectBuffer*)object directNamed])) {
                     members.push_back({object, MTLResourceUsageRead | MTLResourceUsageWrite, false});

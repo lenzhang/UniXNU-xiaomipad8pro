@@ -168,11 +168,54 @@ static void copies(Device* device)
     puts("recorded copies=2 pitched+reshape=abcdef overlap=aabcde rejected=1");
 }
 
+static void scales(Device* device)
+{
+    auto* d = [MTLTensorDescriptor new];
+    d.dimensions = ext({128});
+    d.dataType = MTLTensorDataTypeMetalFloat8E4M3;
+    d.usage = MTLTensorUsageCompute;
+    assert([device tensorSizeAndAlignWithDescriptor:d].align == 128);
+    d.auxiliaryPlanes = [MTLTensorAuxiliaryPlaneDescriptorMap new];
+    auto* scale = [MTLTensorAuxiliaryPlaneDescriptor new];
+    scale.dataType = MTLTensorDataTypeMetalFloat8UE8M0;
+    scale.blockFactors = ext({32});
+    [d.auxiliaryPlanes setDescriptor:scale forPlane:MTLTensorPlaneTypeScales];
+    assert(![device tensorSizeAndAlignWithDescriptor:d].size);
+    auto* buffers = [MTLTensorBufferAttachments new];
+    auto data = [device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    auto aux = [device newBufferWithLength:132 options:MTLResourceStorageModeShared];
+    [buffers setBuffer:data offset:0 forPlane:MTLTensorPlaneTypeData];
+    NSError* error = nil;
+    assert(![device newTensorWithDescriptor:d attachments:buffers error:&error] && error);
+    auto shortPlane = [device newBufferWithLength:131 options:MTLResourceStorageModeShared];
+    [buffers setBuffer:shortPlane offset:128 forPlane:MTLTensorPlaneTypeScales];
+    assert(![device newTensorWithDescriptor:d attachments:buffers error:&error] && error);
+    [buffers setBuffer:aux offset:128 forPlane:MTLTensorPlaneTypeScales];
+    auto a = [device newTensorWithDescriptor:d attachments:buffers error:&error];
+    auto b = [device newTensorWithDescriptor:d error:&error];
+    assert(a && b && !error && a.allocatedSize == 132 && b.allocatedSize == 132);
+    auto plane = a.auxiliaryPlanes.firstObject;
+    assert(plane.buffer == aux && plane.bufferOffset == 128 && [plane.blockFactors extentAtDimensionIndex:0] == 32);
+    const uint8_t codes[] = {123, 126, 127, 130};
+    [a replaceSliceOrigin:ext({0}) sliceDimensions:ext({4}) plane:MTLTensorPlaneTypeScales withBytes:codes strides:ext({1})];
+    assert(!memcmp(static_cast<uint8_t*>(aux.contents) + 128, codes, 4) && !static_cast<uint8_t*>(data.contents)[0]);
+    auto* blit = [NAMDirectBlitEncoder new];
+    blit.device = device;
+    [blit copyFromTensor:a sourceOrigin:ext({1}) sourceDimensions:ext({3}) sourcePlane:MTLTensorPlaneTypeScales
+                toTensor:b destinationOrigin:ext({0}) destinationDimensions:ext({3}) destinationPlane:MTLTensorPlaneTypeScales];
+    [blit execute];
+    uint8_t actual[3]{};
+    [b getBytes:actual strides:ext({1}) fromSliceOrigin:ext({0}) sliceDimensions:ext({3}) plane:MTLTensorPlaneTypeScales];
+    assert(!memcmp(actual, codes + 1, 3));
+    puts("FP8 scales=126/127/130 offset=128");
+}
+
 int main()
 {
     @autoreleasepool {
         auto* device = [Device new];
         copies(device);
+        scales(device);
         auto* d = [MTLTensorDescriptor new];
         d.dataType = MTLTensorDataTypeUInt16;
         d.dimensions = ext({4, 3, 2});
@@ -219,11 +262,11 @@ int main()
         d.dimensions = ext({NSIntegerMax, 2});
         assert(![device tensorSizeAndAlignWithDescriptor:d].size);
         d.dimensions = ext({32});
-        for (auto type : {MTLTensorDataTypeMetalFloat8E4M3, MTLTensorDataTypeMetalFloat8E5M2, MTLTensorDataTypeMetalFloat8UE8M0,
+        for (auto type : {MTLTensorDataTypeMetalFloat8E4M3, MTLTensorDataTypeMetalFloat8E5M2, MTLTensorDataTypeMetalFloat4E2M1,
                           MTLTensorDataTypeInt4, MTLTensorDataTypeUInt2}) {
             d.dataType = type;
             auto plane = [device newTensorWithDescriptor:d error:&error];
-            const size_t bytes = type == MTLTensorDataTypeUInt2 ? 8 : type == MTLTensorDataTypeInt4 ? 16 : 32;
+            const size_t bytes = type == MTLTensorDataTypeUInt2 ? 8 : (type == MTLTensorDataTypeInt4 || type == MTLTensorDataTypeMetalFloat4E2M1) ? 16 : 32;
             assert(plane && plane.allocatedSize == bytes);
             uint8_t ramp[32], copy[32]{};
             for (unsigned i = 0; i < 32; ++i)
