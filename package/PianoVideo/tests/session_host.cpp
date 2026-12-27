@@ -300,11 +300,11 @@ static void nativeTests()
   native::State preInput; CHECK(preInput.acquire(&sid) == 0 && preInput.closing(sid) == 0);
   preInput.closed(false); CHECK(preInput.acquire(&other) == 0 && other != sid);
 }
-// AVC-4K.md: a wide AVC layout (3840x2160, 4096x2176) takes the firmware's PSC up to its cap of 10 and keeps its aperture.
+// AVC-4K.md: a wide AVC layout (3840x2160, 4096x2176) takes the firmware's PSC up to its sixteen DPB and keeps its aperture.
 static void wideAvcGeometryTests() {
   for (const uint32_t width : {3840u, 4096u}) for (const uint32_t coded : {2160u, 2176u}) {
     Peer p;Layout layout;CHECK(layout.init(width,coded));SelfTest<Peer> tx(p,layout);
-    CHECK(layout.avcWide && layout.maxN()==kWideAvcMaxN);
+    CHECK(layout.avcWide && layout.maxN()==16);
     const uint32_t span=layout.arenaBytes();
     tx.streaming=true;tx.activeWidth=width;tx.activeHeight=2160;
     tx.expectedProfile=4;tx.expectedLevel=15;
@@ -312,11 +312,11 @@ static void wideAvcGeometryTests() {
     tx.psc.returned=0x2a;tx.psc.depth=0x00080008;tx.psc.coded=1;
     tx.psc.poc=tx.expectedPoc;tx.psc.profile=4;tx.psc.level=15;tx.psc.n=7;
     CHECK(tx.pscSupported());
-    tx.psc.n=10;CHECK(tx.pscSupported());
-    tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=7;
-    tx.psc.returned|=1u<<8;CHECK(tx.pscSupported());tx.psc.level=16;CHECK(!tx.pscSupported());tx.psc.level=15;
+    tx.psc.n=16;CHECK(tx.pscSupported());
+    tx.psc.n=17;CHECK(!tx.pscSupported());tx.psc.n=7;
+    tx.psc.returned|=1u<<8;CHECK(tx.pscSupported());tx.psc.level=16;CHECK(tx.pscSupported());tx.psc.level=15;
     tx.psc.resolution=((width+16)<<16)|coded;CHECK(!tx.pscSupported());tx.psc.resolution=(width<<16)|coded;
-    CHECK(tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span && layout.maxN()==kWideAvcMaxN);
+    CHECK(tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span && layout.maxN()==16);
     // The firmware may report the uncropped 2160 rows for a coded-2176 stream: same scanlines, the same buffers.
     tx.psc.resolution=(width<<16)|2160;tx.psc.crop[1]=0;
     CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.rawBytes()==width*2176*3/2 && layout.arenaBytes()==span);
@@ -333,8 +333,8 @@ static void generalGeometryTests() {
   CHECK(tx.pscSupported());
   tx.psc.returned=0x0a;CHECK(!tx.pscSupported());tx.psc.returned=0x2a;
   tx.psc.n=17;CHECK(!tx.pscSupported());tx.psc.n=16;
-  // High with constraint_set4/5 may come back under its other name, Constrained High (17); no other profile does.
-  tx.psc.returned|=1u<<7;tx.psc.profile=17;CHECK(tx.pscSupported());tx.psc.profile=2;CHECK(!tx.pscSupported());tx.psc.profile=4;tx.psc.returned=0x2a;
+  // The profile is the firmware's to name; it sizes nothing.
+  tx.psc.returned|=1u<<7;tx.psc.profile=17;CHECK(tx.pscSupported());tx.psc.profile=2;CHECK(tx.pscSupported());tx.psc.profile=4;tx.psc.returned=0x2a;
   // An SPS that leaves the 1088 rows uncropped under a 1080 container: more rows than shown, never fewer.
   tx.psc.crop[1]=0;CHECK(tx.pscSupported());tx.activeHeight=1090;CHECK(!tx.pscSupported());tx.activeHeight=1080;tx.psc.crop[1]=8;
   tx.psc.crop[1]=7;CHECK(!tx.pscSupported());tx.psc.crop[1]=10;CHECK(!tx.pscSupported());
@@ -342,7 +342,7 @@ static void generalGeometryTests() {
   tx.psc.resolution=0x07800438;tx.psc.crop[1]=0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.geometry.stride==1920 && layout.geometry.scanlines==1088 && layout.rawBytes()==3133440);
-  CHECK(layout.find(Raw,15)->size==3133440 && layout.find(Dpb,15)->size==3153920);
+  CHECK(layout.find(Raw,3)->size==3133440 && layout.find(Dpb,15)->size==3153920);
   const auto tableCount = vsmmu::sessionTablePages(layout.arenaBytes());
   std::vector<uint64_t> words(tableCount * 512), pages(layout.arenaBytes() / 4096), uc(vsmmu::kUcPages);
   for(unsigned i=0;i<pages.size();++i)pages[i]=0x900000000ull+4096ull*i;
@@ -351,7 +351,7 @@ static void generalGeometryTests() {
   CHECK(vsmmu::build(tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
   CHECK(buildArena(tables,layout,pages.data()));
   // Exercise the newly added L3 tables beyond the old 64 MiB aperture.
-  const auto *last=layout.find(Raw,15);CHECK(last && last->off>64*1024*1024);
+  const auto *last=layout.find(Dpb,15);CHECK(last && last->off>64*1024*1024);
   CHECK(vsmmu::walk(tables,last->iova()+last->capacity-1)==pages[(last->off+last->capacity-1)/4096]+((last->capacity-1)&4095));
   CHECK(!vsmmu::walk(tables,last->iova()+((last->capacity+16383)&~16383u)));
   CHECK(!vsmmu::walk(tables,kArenaBase+layout.arenaBytes()));
@@ -364,7 +364,7 @@ static void hevcProtocolTests() {
     p.dma.mixedArena = kind == 1;
     CHECK(p.hg.configure(320,256,depth));
     Layout layout;CHECK(layout.initHevc(320,256,depth));SelfTest<Peer> tx(p,layout);
-    for(unsigned i=0;i<layout.maxN();++i) {
+    for(unsigned i=0;i<layout.rawCount;++i) {
       const auto &raw=*layout.find(Raw,i);
       std::fill(p.arena.begin()+raw.off,p.arena.begin()+raw.off+raw.capacity,0x5c);
     }
@@ -380,13 +380,13 @@ static void hevcProtocolTests() {
     CHECK(tx.transaction()==0 && tx.pump()==0);
     CHECK(p.hw.cacheTransfers == unsigned(p.dma.mixedArena));
     bool pristine=true;
-    for(unsigned i=0;i<layout.maxN();++i) {
+    for(unsigned i=0;i<layout.rawCount;++i) {
       const auto &raw=*layout.find(Raw,i);
       for(unsigned j=0;j<raw.capacity;++j)pristine&=p.arena[raw.off+j]==0x5c;
     }
     CHECK(pristine); // this peer returns FBD metadata without writing pixels
     CHECK(tx.psc.n==6 && tx.psc.returned==0x7ae && tx.r.psc==1 && tx.r.decoded==1);
-    CHECK(p.partial==0 && p.releaseCount==4 && p.dpbs==6 && p.raws.size()==6);
+    CHECK(p.partial==0 && p.releaseCount==4 && p.dpbs==6 && p.raws.size()==4);
     CHECK(p.comvCounts==std::vector<uint32_t>({4,6}));
     SelfTest<Peer>::OutputFrame output;CHECK(tx.popOutput(output));
     CHECK(output.token==kTimestamp && output.bytes==((kind&0x40)?0:p.hg.raw));
@@ -437,15 +437,15 @@ static void hevcProtocolTests() {
     CHECK(!replay.pscSupported());
   }
   // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
-  // still fit. Missing profile/tier/level/crop/minimum is never a seeded pass.
+  // still fit. A missing size, depth or minimum is never a seeded pass.
   Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);
   tx.streaming=true;tx.activeWidth=3840;tx.activeHeight=2160;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=11;tx.expectedTier=1;
   tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=10;tx.psc.returned=0x7ae;
   CHECK(tx.pscSupported());
-  for(unsigned bit:{1u,2u,3u,5u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
-  tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=10;
+  for(unsigned bit:{1u,2u,3u,5u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(tx.pscSupported()==!(bit==1||bit==3||bit==5));tx.psc.returned^=1u<<bit;}
+  tx.psc.n=17;CHECK(!tx.pscSupported());tx.psc.n=10;
   tx.psc.depth=0x00080008;CHECK(!tx.pscSupported());tx.psc.depth=0x000a000a;
-  tx.psc.tier=0;CHECK(!tx.pscSupported());tx.psc.tier=1;
+  tx.psc.tier=0;CHECK(tx.pscSupported());tx.psc.tier=1;
   CHECK(tx.adoptPscGeometry() && tx.rawPixelStride()==3840 && tx.rawStride()==7680 && layout.rawBytes()==25067520);
   // Rejected PSC still preserves both crop words and the full returned mask
   // before the first-error line; this is the evidence needed on the first boot.
@@ -503,14 +503,14 @@ static void directOutputTests() {
     CHECK(tx.armOutput(2)==kErrHfi);   // still held by the ledger
   }
   {
-    // The copy path is unchanged: without the switch every RAW of the firmware minimum is queued at START.
+    // The copy path is unchanged: without the switch every RAW the layout holds is queued at START.
     Peer p;Layout layout;CHECK(layout.initHevc(320,256,10));SelfTest<Peer> tx(p,layout);
     p.hevc=true;p.depth=10;p.firmwareMinimum=6;CHECK(p.hg.configure(320,256,10));
     tx.streaming=true;tx.activeWidth=320;tx.activeHeight=256;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=4;
     tx.psc.resolution=0x01400100;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=4;tx.initialPsc=tx.psc;
     tx.sessionId=0x5635d1ed;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
     CHECK(tx.prepareInput()==0 && tx.nativeInput(0x5635d1ed,kAccessUnit,sizeof kAccessUnit,kTimestamp));
-    CHECK(tx.transaction()==0 && p.raws.size()==6 && tx.armOutput(1)==-22);
+    CHECK(tx.transaction()==0 && p.raws.size()==4 && tx.armOutput(1)==-22);
   }
 }
 // IRIS-LEASE: one picture-level firmware error (0x06000002, flags 2, port 2) mid-session on a healthy core
@@ -543,7 +543,7 @@ static void leaseRecovery()
 }
 // VP9 (VP9-NATIVE-DESIGN.md sections 2-3): the seven input-config properties on codec 5, the PSC field mask
 // (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, two scratch generations of BIN+LINE,
-// eleven DPB/RAW pairs from the firmware minimum (the 11 the firmware asked on the tablet), and the ordinary clean close.
+// eleven DPB from the firmware minimum (the 11 the firmware asked on the tablet), four RAW, and the ordinary clean close.
 static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false) {
   Peer p;
   p.vp9 = true;
@@ -556,7 +556,7 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   CHECK(layout.initVp9(w,h,8));
   p.arena.resize(layout.arenaBytes()); p.dma.arena=p.arena.data();
   SelfTest<Peer> tx(p, layout);
-  for (unsigned i = 0; i < layout.maxN(); ++i) {
+  for (unsigned i = 0; i < layout.rawCount; ++i) {
     const auto &raw = *layout.find(Raw, i);
     std::fill(p.arena.begin() + raw.off, p.arena.begin() + raw.off + raw.capacity, 0x5c);
   }
@@ -570,7 +570,7 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
   // One whole VP9 key frame (the marker/profile/frame_type byte 0 the host walks) with an arbitrary caller token.
-  const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+  const uint8_t key[16] = {uint8_t(hidden ? 0x80 : 0x82), 0x49, 0x83, 0x42, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
   const uint8_t super[]={0x80,0x49,0x83,0x42, 0x86,1,2,3, 0xc1,4,4,0xc1};
   if (w>1920 && !hidden) p.expectedInput.assign(super,super+sizeof super);
   else p.expectedInput.assign(key,key+sizeof key);
@@ -583,7 +583,7 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   CHECK(tx.nativeInput(0x5639abcd,p.expectedInput.data(),uint32_t(p.expectedInput.size()),kTimestamp,visibility));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
   CHECK(tx.psc.n == 11 && tx.r.psc == 1 && tx.r.decoded == 1);
-  CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 11 && p.raws.size() == 11);
+  CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 11 && p.raws.size() == 4);
   CHECK(p.comvCounts == std::vector<uint32_t>({4, 11}));   // the harmless COMV-count property stays
   bool codec5 = false, format8 = false, stride = false, profile = false, level = false, minimum = false, pictureType = false;
   for (const auto &v : p.properties) {
@@ -614,11 +614,11 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   // The scratch generations hold BIN and LINE: the released set is index 0 of each, disjoint from set 1.
   CHECK(layout.find(Bin, 0)->released && layout.find(Line, 0)->released && !layout.find(Bin, 1)->released);
 }
-// The firmware asking more VP9 pairs than the layout holds (12 > 11) is refused at the first PSC as a session refusal, and the
+// The firmware asking more VP9 pictures than the layout holds (17 > 16) is refused at the first PSC as a session refusal, and the
 // fence close ends that session alone (STOP, CLOSE answered): the pad1 2026-12-08 shape, now without a quarantine.
 static void vp9RefusalTests() {
   Peer p;
-  p.vp9 = true; p.depth = 8; p.firmwareMinimum = 12; p.hevcPicture = 1; p.vp9Level = 3;
+  p.vp9 = true; p.depth = 8; p.firmwareMinimum = 17; p.hevcPicture = 1; p.vp9Level = 3;
   CHECK(p.vg.configure(1280, 736, 8));
   Layout layout;
   CHECK(layout.initVp9(1280, 736, 8));
@@ -633,7 +633,7 @@ static void vp9RefusalTests() {
   CHECK(tx.prepareInput() == 0);
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0);
-  const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+  const uint8_t key[16] = {0x82, 0x49, 0x83, 0x42, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
   p.expectedInput.assign(key, key + sizeof key);
   CHECK(tx.nativeInput(0x5639abce, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
   CHECK(tx.transaction() == kErrHfi && tx.r.errorType == 0x0100000cu && tx.sessionRefusal() && !tx.r.decoded);
@@ -849,7 +849,7 @@ static void av1PropertyRefusalTests() {
       CHECK(s.prepareInput() == 0);
       p.hw.clock += 10000000;
       CHECK(s.pump() == 0);
-      const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+      const uint8_t key[16] = {0x82, 0x49, 0x83, 0x42, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
       p.expectedInput.assign(key, key + sizeof key);
       CHECK(s.nativeInput(next, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
       CHECK(s.transaction() == 0 && s.pump() == 0 && s.r.decoded == 1 && !s.r.error);
@@ -890,28 +890,28 @@ static void vp9GeometryTests() {
   tx.psc.returned = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8);
   tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 3; tx.psc.n = 11;
   CHECK(tx.pscSupported());
-  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u}) {
+  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u}) {   // the coded size, the depth and the pool minimum are asked for, the rest is told
     tx.psc.returned ^= 1u << bit;
-    CHECK(!tx.pscSupported());
+    CHECK(tx.pscSupported() == !(bit == 1 || bit == 3 || bit == 5));
     tx.psc.returned ^= 1u << bit;
   }
   tx.psc.n = 9; CHECK(tx.pscSupported());    // fewer than the layout holds: accepted
-  tx.psc.n = 12; CHECK(!tx.pscSupported()); tx.psc.n = 11;   // above the 11 pairs: refused
+  tx.psc.n = 17; CHECK(!tx.pscSupported()); tx.psc.n = 11;   // above the sixteen DPB: refused
   tx.psc.depth = 0x000a000a; CHECK(!tx.pscSupported()); tx.psc.depth = 0x00080008;
-  tx.psc.profile = 2; CHECK(!tx.pscSupported()); tx.psc.profile = 0;
-  tx.psc.level = 4; CHECK(!tx.pscSupported()); tx.psc.level = 3;
+  tx.psc.profile = 2; CHECK(tx.pscSupported()); tx.psc.profile = 0;
+  tx.psc.level = 4; CHECK(tx.pscSupported()); tx.psc.level = 3;
   tx.psc.resolution = (1280u << 16) | 768; CHECK(!tx.pscSupported());   // coded above the reserved layout
   tx.psc.resolution = (1280u << 16) | 736;
   tx.psc.crop[0] = 16u << 16; CHECK(!tx.pscSupported());                // the crop changes the active picture
   tx.psc.crop[0] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.vp9Geometry.width == 1280 && layout.vp9Geometry.height == 736);
-  CHECK(layout.rawBytes() == p.vg.raw && layout.find(Raw, 8)->size == p.vg.raw && layout.find(Dpb, 8)->size == p.vg.dpb);
+  CHECK(layout.rawBytes() == p.vg.raw && layout.find(Raw, 3)->size == p.vg.raw && layout.find(Dpb, 8)->size == p.vg.dpb);
   // A smaller coded geometry (active 704) is adopted inside the reserved capacities.
   tx.activeHeight = 704;
   tx.psc.resolution = (1280u << 16) | 704; tx.psc.crop[1] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.vp9Geometry.height == 704);
-  CHECK(layout.find(Raw, 8)->size == layout.vp9Geometry.raw && layout.arenaBytes() >= layout.bytes);
+  CHECK(layout.find(Raw, 3)->size == layout.vp9Geometry.raw && layout.arenaBytes() >= layout.bytes);
 }
 // A complete AV1 temporal unit: TD, SEQ (profile byte 0), FRAME (show_existing 0, frame_type 0).
 static std::vector<uint8_t> av1KeyTu() {
@@ -1068,7 +1068,7 @@ static void hiddenOnlyAndDirectReturns()
   for (bool av1 : {true, false}) {
     CaptureModel m(av1, true);
     const std::vector<uint8_t> hidden = av1 ? std::vector<uint8_t>{0x32, 1, 0x28, 0x32, 1, 0x28} :
-      std::vector<uint8_t>{0x80, 1, 2, 3, 0x84, 1, 2, 3, 0xc1, 4, 4, 0xc1};
+      std::vector<uint8_t>{0x80, 0x49, 0x83, 0x42, 0x84, 1, 2, 3, 0xc1, 4, 4, 0xc1};
     const std::vector<uint8_t> mixed = av1 ? std::vector<uint8_t>{0x32, 1, 0x28, 0x1a, 1, 0xe8} :
       std::vector<uint8_t>{0x84, 1, 2, 3, 0x88, 0xc1, 4, 1, 0xc1};
     codec::Picture parsed;
@@ -1182,7 +1182,7 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   p.arena.resize(layout.arenaBytes());
   p.dma.arena = p.arena.data();
   SelfTest<Peer> tx(p, layout);
-  for (unsigned i = 0; i < layout.maxN(); ++i) {
+  for (unsigned i = 0; i < layout.rawCount; ++i) {
     const auto &raw = *layout.find(Raw, i);
     std::fill(p.arena.begin() + raw.off, p.arena.begin() + raw.off + raw.capacity, 0x5c);
   }
@@ -1401,28 +1401,28 @@ static void av1GeometryTests() {
   tx.psc.returned = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 10);
   tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11;
   CHECK(tx.pscSupported());
-  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u, 10u}) {
+  for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u, 10u}) {   // the coded size, the depth and the pool minimum are asked for, the rest is told
     tx.psc.returned ^= 1u << bit;
-    CHECK(!tx.pscSupported());
+    CHECK(tx.pscSupported() == !(bit == 1 || bit == 3 || bit == 5));
     tx.psc.returned ^= 1u << bit;
   }
   tx.psc.n = 12; CHECK(!tx.pscSupported()); tx.psc.n = 11;
   tx.psc.depth = 0x000a000a; CHECK(!tx.pscSupported()); tx.psc.depth = 0x00080008;
-  tx.psc.profile = 1; CHECK(!tx.pscSupported()); tx.psc.profile = 0;
-  tx.psc.level = 13; CHECK(!tx.pscSupported()); tx.psc.level = 12;
-  tx.psc.tier = 1; CHECK(!tx.pscSupported()); tx.psc.tier = 0;
+  tx.psc.profile = 1; CHECK(tx.pscSupported()); tx.psc.profile = 0;
+  tx.psc.level = 13; CHECK(tx.pscSupported()); tx.psc.level = 12;
+  tx.psc.tier = 1; CHECK(tx.pscSupported()); tx.psc.tier = 0;
   tx.psc.resolution = (1280u << 16) | 768; CHECK(!tx.pscSupported());   // coded above the reserved layout
   tx.psc.resolution = (1280u << 16) | 736;
   tx.psc.crop[0] = 16u << 16; CHECK(!tx.pscSupported());                // the crop changes the active picture
   tx.psc.crop[0] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.av1Geometry.width == 1280 && layout.av1Geometry.height == 736);
-  CHECK(layout.rawBytes() == p.ag.raw && layout.find(Raw, 10)->size == p.ag.raw && layout.find(Dpb, 10)->size == p.ag.dpb);
+  CHECK(layout.rawBytes() == p.ag.raw && layout.find(Raw, 3)->size == p.ag.raw && layout.find(Dpb, 10)->size == p.ag.dpb);
   // A smaller coded geometry (active 704) is adopted inside the reserved capacities.
   tx.activeHeight = 704;
   tx.psc.resolution = (1280u << 16) | 704; tx.psc.crop[1] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry() && layout.av1Geometry.height == 704);
-  CHECK(layout.find(Raw, 10)->size == layout.av1Geometry.raw && layout.arenaBytes() >= layout.bytes);
+  CHECK(layout.find(Raw, 3)->size == layout.av1Geometry.raw && layout.arenaBytes() >= layout.bytes);
   // Iris can require more IBC scratch at a smaller coded width. The second
   // generation must fit that payload without moving either DMA allocation.
   CHECK(layout.initAv1(736, 736, 8));

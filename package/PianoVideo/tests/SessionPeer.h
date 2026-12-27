@@ -272,7 +272,7 @@ struct Peer {
         }
       }
       if (bt == 1) {
-        CHECK(input && (!raw || ((av1 || (vp9 && scriptedCapture)) && inputCount)) && b[5] == (vp9 ? 14155776 : session::kStreamInputBytes) &&
+        CHECK(input && (!raw || ((av1 || (vp9 && scriptedCapture)) && inputCount)) && b[5] == (vp9 ? 14155776 : hevc || av1 ? 8388608 : 7077888) &&
               b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
         CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
         ++inputCount;

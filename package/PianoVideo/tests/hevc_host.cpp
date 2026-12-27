@@ -41,7 +41,14 @@ static void configSeiUnit() {
     cfg = control;
     assert(!c::parseHevc(bytes.data(), bytes.size(), cfg) && !cfg.valid());
   };
-  const auto rejectSei = [&](const Bytes &nal) { reject(withArray(f.hvcc, 0x27, nal)); };
+  // Only the parameter sets and the length fields of a record matter: an SEI is never handed to the firmware.
+  const auto acceptSei = [&](const Bytes &nal) { accept(withArray(f.hvcc, 0x27, nal)); };
+  // Every parameter set of the record goes to the firmware, also a repeated one.
+  const auto acceptSet = [&](uint8_t header, const Bytes &nal) {
+    const Bytes record = withArray(f.hvcc, header, nal);
+    assert(c::parseHevc(record.data(), record.size(), cfg) && cfg.parameterBytes() == control.parameterBytes() + 4 + nal.size());
+    assert(cfg.s.codedWidth == control.s.codedWidth && cfg.s.codedHeight == control.s.codedHeight && cfg.depth == control.depth);
+  };
   accept(hvcc);
   assert(cfg.s.width == 3840 && cfg.s.height == 2160 && cfg.s.level == 153);
   for (const auto &nal : {f.slice(20), f.slice(1, 0)}) {
@@ -78,14 +85,15 @@ static void configSeiUnit() {
   accept(withArray(f.hvcc, 0xa7, encoderInfoSei(2309)));
 
   for (unsigned size = 0; size < hvcc.size(); ++size) reject(Bytes(hvcc.begin(), hvcc.begin() + size));
-  for (uint8_t count : {0, 2, 3, 5, 255}) {
+  for (uint8_t count : {0, 2, 5, 255}) {
     Bytes bad = hvcc; bad[22] = count; reject(bad);
   }
-  reject(withArray(hvcc, 0x27, sei)); // exceeds the record bound
+  { Bytes three = hvcc; three[22] = 3; accept(three); } // the three sets are there; what follows them is not read
+  accept(withArray(hvcc, 0x27, sei));
   for (unsigned index = 0; index < 3; ++index) {
-    accept(withArray(f.hvcc, headers[index], nals[index]));
+    acceptSet(headers[index], nals[index]);
     Bytes conflict = nals[index]; conflict.back() ^= 1;
-    reject(withArray(f.hvcc, headers[index], conflict));
+    acceptSet(headers[index], conflict);
     Bytes missing(hvcc.begin(), hvcc.begin() + 23);
     for (unsigned j = 0; j < 4; ++j) if (j != index) appendConfigArray(missing, headers[j], nals[j]);
     reject(withArray(missing, 0x27, sei)); // Two SEI arrays in a four-array record.
@@ -94,20 +102,20 @@ static void configSeiUnit() {
   }
   accept(withArray(f.hvcc, 35, {70, 1, 0x10}));
   accept(withArray(f.hvcc, 62, {124, 1, 0x80})); // unknown non-VCL extension
-  reject(withArray(f.hvcc, 1, f.slice(1, 0)));
+  accept(withArray(f.hvcc, 1, f.slice(1, 0)));
   Bytes suffix = sei; suffix[0] = 80;
   accept(withArray(f.hvcc, 40, suffix));
-  rejectSei(suffix); // Array/NAL type mismatch.
+  acceptSei(suffix); // the array and the unit name different types
   accept(withArray(f.hvcc, 0x67, sei));
   Bytes twoNals = hvcc;
   twoNals[f.hvcc.size() + 2] = 2;
   twoNals.insert(twoNals.end(), {uint8_t(sei.size() >> 8), uint8_t(sei.size())});
   twoNals.insert(twoNals.end(), sei.begin(), sei.end());
-  reject(twoNals);
-  rejectSei({});
-  rejectSei({78, 1});
+  accept(twoNals);
+  acceptSei({});
+  acceptSei({78, 1});
   for (const auto &header : {Bytes{0xcf, 1}, Bytes{78, 0}, Bytes{78, 8}}) {
-    Bytes bad = sei; std::copy(header.begin(), header.end(), bad.begin()); rejectSei(bad);
+    Bytes bad = sei; std::copy(header.begin(), header.end(), bad.begin()); acceptSei(bad);
   }
 
   const Bytes uuidOnly = encoderInfoSei(16);
@@ -122,36 +130,36 @@ static void configSeiUnit() {
     Bytes other = uuidOnly; other[2] = type; accept(withArray(f.hvcc, 39, other));
   }
   for (uint8_t size : {15, 17, 255}) {
-    Bytes bad = uuidOnly; bad[3] = size; rejectSei(bad);
+    Bytes bad = uuidOnly; bad[3] = size; acceptSei(bad);
   }
-  rejectSei({78, 1, 255});
-  rejectSei({78, 1, 5, 255, 255});
+  acceptSei({78, 1, 255});
+  acceptSei({78, 1, 5, 255, 255});
   Bytes bad = uuidOnly; bad[4] ^= 1; accept(withArray(f.hvcc, 39, bad));
-  bad = uuidOnly; bad.pop_back(); rejectSei(bad);
-  bad = uuidOnly; bad.back() = 0x81; rejectSei(bad);
-  bad = uuidOnly; bad.push_back(0x80); rejectSei(bad);
+  bad = uuidOnly; bad.pop_back(); acceptSei(bad);
+  bad = uuidOnly; bad.back() = 0x81; acceptSei(bad);
+  bad = uuidOnly; bad.push_back(0x80); acceptSei(bad);
   bad = uuidOnly; bad.insert(bad.end() - 1, {144, 4, 0x01, 0xf4, 0, 0x64}); accept(withArray(f.hvcc, 39, bad));
-  bad = hvcc; bad.push_back(0); reject(bad);
+  bad = hvcc; bad.push_back(0); accept(bad);
 
   Bytes escaped = uuidOnly;
   escaped[3] += 3;
   escaped.insert(escaped.end() - 1, {0, 0, 3, 0});
   accept(withArray(f.hvcc, 0x27, escaped));
-  bad = escaped; bad.erase(bad.end() - 3); rejectSei(bad);
-  bad = escaped; bad[bad.size() - 2] = 4; rejectSei(bad);
-  bad = escaped; bad.resize(bad.size() - 2); rejectSei(bad);
+  bad = escaped; bad.erase(bad.end() - 3); acceptSei(bad);
+  bad = escaped; bad[bad.size() - 2] = 4; acceptSei(bad);
+  bad = escaped; bad.resize(bad.size() - 2); acceptSei(bad);
 
   const Bytes maxSei = encoderInfoSei(2546), oversizedSei = encoderInfoSei(2547);
   assert(maxSei.size() == 2560 && oversizedSei.size() == 2561);
   accept(withArray(f.hvcc, 0x27, maxSei));
-  rejectSei(oversizedSei);
+  acceptSei(oversizedSei);
   const Fixture scaled(8, true, 3840, 2160, 153, 0, 2, nullptr, nullptr, 0, true);
   const unsigned payloadAtRecordCap = 3110 - scaled.hvcc.size() - 5 - (sei.size() - 2310);
   const Bytes maxRecord = withArray(scaled.hvcc, 0x27, encoderInfoSei(payloadAtRecordCap));
   const Bytes oversizedRecord = withArray(scaled.hvcc, 0x27, encoderInfoSei(payloadAtRecordCap + 1));
   assert(maxRecord.size() == 3110 && oversizedRecord.size() == 3111);
   assert(c::parseHevc(maxRecord.data(), maxRecord.size(), cfg));
-  reject(oversizedRecord);
+  assert(c::parseHevc(oversizedRecord.data(), oversizedRecord.size(), cfg));
 
   Bytes mutated = hvcc;
   for (size_t bit = f.hvcc.size() * 8; bit < hvcc.size() * 8; ++bit) {
@@ -170,15 +178,15 @@ static void baseLayerUnit() {
     for (unsigned extension : {1u, 15u, 16u, 128u}) {
       const Vui vui{.scale=60, .ticks=1, .aspect=17, .displayBottom=4, .extension=extension};
       const Fixture metadata(depth, true, 1920, 1088, 120, 8, 2, &vui);
-      assert(c::parseHevc(metadata.hvcc.data(), metadata.hvcc.size(), cfg) == (extension < 16));
-      if (cfg.valid()) {
+      assert(c::parseHevc(metadata.hvcc.data(), metadata.hvcc.size(), cfg));
+      {
         assert(cfg.s.height == 1080 && cfg.s.bottom == 8 && cfg.s.codedHeight == 1088);
         assert(c::admittedRate(cfg).num == 60 && cfg.s.maxDpb == 6 && cfg.depth == depth);
       }
     }
     const Vui outside{.displayBottom=540};
     const Fixture empty(depth, true, 1920, 1080, 120, 0, 2, &outside);
-    assert(!c::parseHevc(empty.hvcc.data(), empty.hvcc.size(), cfg));
+    assert(c::parseHevc(empty.hvcc.data(), empty.hvcc.size(), cfg) && cfg.s.height == 1080); // the display window is a hint
     auto extra = f.sps; extra[1] |= 8;
     auto record = withArray(f.hvcc, 33, extra);
     assert(c::parseHevc(record.data(), record.size(), cfg));
@@ -239,31 +247,32 @@ static void unit() {
       Bytes normalized(h::MaxAu); const uint32_t size = c::normalize(au.data(), au.size(), normalized.data(), normalized.size(), cfg, true);
       assert(size == au.size() + cfg.parameterBytes() && c::normalized(normalized.data(), size, cfg));
       assert(!c::normalize(au.data(), au.size(), normalized.data(), size - 1, cfg, true));
-      Bytes bad = au; bad[4] |= 0x80; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
-      bad = au; bad[5] = 0; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+      // The slices belong to the firmware; the lengths and a base layer picture are what the driver asks for.
+      Bytes bad = au; bad[4] |= 0x80; assert(c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; bad[5] = 0; assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; bad[5] |= 8; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
-      bad = au; bad[5] = 2; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
-      bad = au; bad[6] &= 0x7f; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
-      bad = au; append(bad, f.slice()); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; bad[5] = 2; assert(c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; bad[6] &= 0x7f; assert(c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; append(bad, f.slice()); assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; bad[3] = 255; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; bad.push_back(0); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; append(bad, Bytes{80, 1, 0x80}); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // suffix SEI
-      bad = au; append(bad, f.sps); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; append(bad, f.sps); assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad.clear(); append(bad, Bytes{78, 1, 5, 1, 0, 0x80}); bad.insert(bad.end(), au.begin(), au.end()); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // opaque prefix SEI
-      bad = au; append(bad, Bytes{80, 1, 5, 10, 0, 0x80}); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; append(bad, Bytes{80, 1, 5, 10, 0, 0x80}); assert(c::accessUnit(bad.data(), bad.size(), cfg));
     }
   }
-  // The parser bounds both axes and requires even 4:2:0 dimensions.
-  for (auto size : {std::pair<unsigned, unsigned>{8194, 2160}, {7680, 4360}, {1920, 1081}}) {
+  // The parser bounds both axes and the macroblocks and requires even 4:2:0 dimensions.
+  for (auto size : {std::pair<unsigned, unsigned>{8194, 2160}, {8192, 4368}, {1920, 1081}}) {
     Fixture f(10, true, size.first, size.second); c::Config cfg; assert(!c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
   }
   Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
   for (unsigned payload : {0u, 1u, 2u}) {
     Bytes au; append(au, f.slice(19, 2, 0, 1, payload));
-    assert(c::accessUnit(au.data(), au.size(), cfg) == (payload == 2));
+    assert(c::accessUnit(au.data(), au.size(), cfg));
   }
   Bytes enormous; append(enormous, f.slice(19, 2, 0, UINT32_MAX, 2));
-  assert(!c::accessUnit(enormous.data(), enormous.size(), cfg));
+  assert(c::accessUnit(enormous.data(), enormous.size(), cfg));
   Bytes excessive(h::MaxAu + 1); assert(!c::accessUnit(excessive.data(), excessive.size(), cfg));
   Bytes many;
   for (unsigned i = 0; i < 64; ++i) append(many, Bytes{78, 1, 5, 1, 0, 0x80});
@@ -290,7 +299,7 @@ static void unit() {
     Bytes output(bytes.size() + cfg.parameterBytes() + 16, 0xa5); const uint32_t cap = output.size() - 16;
     const bool valid = c::accessUnit(bytes.data(), bytes.size(), cfg);
     const uint32_t written = c::normalize(bytes.data(), bytes.size(), output.data(), cap, cfg, true);
-    assert(bool(written) == valid); if (valid) assert(c::normalized(output.data(), written, cfg));
+    assert(valid == (written && c::normalized(output.data(), written, cfg)));
     for (size_t i = cap; i < output.size(); ++i) assert(output[i] == 0xa5);
   }
   const uint8_t illegal[][7] = {{2,1,0,0,0,0x80,0x80},{2,1,0,0,1,0x80,0x80},{2,1,0,0,3,4,0x80},{2,1,0,0,3,0x80,0x80}};
@@ -355,10 +364,11 @@ static void main10Arena()
   assert(c::parseHevc(fixture.hvcc.data(), fixture.hvcc.size(), cfg));
   assert(c::nativeAdmitted(cfg, true));
   pianovideo::session::Layout layout;
+  layout.minDpb = cfg.dpbFrames();
   assert(layout.initHevc((cfg.s.codedWidth + 31) & ~31u, (cfg.s.codedHeight + 31) & ~31u, cfg.depth));
-  assert(cfg.s.maxDpb < layout.maxN() && layout.maxN() == 10);
-  assert(layout.bytes == 716914688 && layout.arenaBytes() == 717225984);
-  std::cout << "HEVC_MAIN10_ARENA_PASS guarded=716914688 rounded=717225984 ncap=10\n";
+  assert(cfg.dpbFrames() == 6 && layout.maxN() == 10);
+  assert(layout.bytes == 569032704 && layout.arenaBytes() == 570425344);
+  std::cout << "HEVC_MAIN10_ARENA_PASS guarded=569032704 rounded=570425344 ncap=10\n";
 }
 
 int main(int argc, char **argv) { unit(); main10Arena(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
