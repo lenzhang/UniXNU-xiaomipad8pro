@@ -14,8 +14,7 @@
 #include <IOKit/IOLib.h>   // IOLog: the refused-av1C line
 #endif
 namespace pianovideo { namespace vtcontract {
-constexpr uint32_t kMaxAuBytes = 1u << 20;
-constexpr uint32_t kMaxAuBytesWide = nal::MaxAu;
+constexpr uint32_t kMaxAuBytes = nal::MaxAu;
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 16u << 20;
@@ -24,7 +23,7 @@ constexpr uint32_t kMaxSurfaceBytes = 128u << 20;
 constexpr unsigned kMaxSidebandSurfaces = 5;
 
 // Native session staging, normalization and submit use the same AU bound.
-constexpr uint32_t auCapBytes() { return kMaxAuBytesWide; }
+constexpr uint32_t auCapBytes() { return kMaxAuBytes; }
 
 inline bool sendScalars(const uint64_t *input, unsigned inputs, uint64_t *output, unsigned outputs)
 {
@@ -678,7 +677,6 @@ inline bool layout(const native::Layout &l, uint64_t length) {
   const uint32_t sampleBytes=ten?2:1,
     maxWidth=av1?codec::kAv1WideWidth:vp9?vp9Width:session::kWideHevcWidth,
     maxHeight=av1?codec::kAv1WideHeight:vp9?vp9Height:session::kWideHevcHeight;
-  // AVC's coded height here is its widest syntax (480 macroblock rows): the native side only reports admitted geometries.
   const uint32_t maxCodedHeight=av1?codec::kAv1WideCodedHeight:vp9?vp9CodedHeight:session::kWideHevcCodedHeight;
   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
   return (hevc||vp9||av1||l.codec==vtwire::cc("avc1")) && (!ten||hevc||vp9||av1) && (l.bitdepth==8||ten) &&

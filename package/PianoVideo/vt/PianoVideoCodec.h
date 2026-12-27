@@ -28,7 +28,7 @@ inline bool hevcNarrow(const avc::Sps &s) {
 struct Config {
   decode::avc::Config avc; decode::hevc::Config hevc; vp9::Config vp9; av1::Config av1; avc::Sps s;
   bool hevcMode = false, vp9Mode = false, av1Mode = false;
-  bool hevcHighLevel = false; // Set by VT start-format admission and carried through native prepare and submit.
+  bool hevcHighLevel = false; // Retained in the session for VT capability queries.
   uint32_t depth = 8;
   bool isHevc() const { return hevcMode; }
   // HEVC PSC reports the conformance window, including any rows that
@@ -53,9 +53,7 @@ inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
   if (!wide) return kHevcMaxLevel;
   return hevcL61 ? session::kWideHevcLevelMax : session::kWideHevcLevel;
 }
-// What VT is told (VTMaxDecodeLevel / VTMaxPlaybackLevel, the level times ten) is the ceiling of the admission table below,
-// never a second constant: the wide envelope's is session::kWideAvcLevel (6.2), the narrow one's session::kAvcLevel (4.2).
-// avcWide and avcHevcAdmission read the same two levels. HEVC's are hevcMaxLevel's.
+// Advertised VT levels use the level times ten.
 inline uint32_t avcMaxLevel(bool wide) { return wide ? session::kWideAvcLevel : session::kAvcLevel; }
 inline bool avcNarrow(const avc::Sps &s) {
   return s.width <= session::kAvcWidth && s.height <= session::kAvcHeight && s.codedWidth <= session::kAvcWidth &&
