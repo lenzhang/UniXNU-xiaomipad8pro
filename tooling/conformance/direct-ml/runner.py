@@ -2,14 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Offline inventory, CPU oracles, comparison and isolated on-Piano ML regression runner."""
 import argparse
-from collections import Counter
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import platform
-import subprocess
 import sys
 import tempfile
 
@@ -147,7 +145,7 @@ def local_process(c, backend, plan, directory):
         if not binary.is_file():
             result['status']='mismatch'
         else:
-            result['binary_sha256']=artifact_hash(binary)
+            result['binary_sha256']=discover.provenance(dict(path=binary, revision='', collector='', seed=0))['fixtures'][binary.name]
     result['backend']=backend
     return verdict(result)
 
@@ -192,8 +190,16 @@ def pair(c,cpu,gpu,directory=None):
         return dict(status='backend_mismatch')
     if c['suite']=='upstream':
         return dict(status='pass',comparison='upstream assertions on both backends')
+    for k in ('shapes','dtypes','model','architecture','quantization','prompt_ids','token_count','version'):
+        if cpu.get(k)!=gpu.get(k):
+            return dict(status='mismatch',error=k)
     diff=compare(c,cpu['outputs'],gpu['outputs'])
     if c['op'] in ('gemm2048','decode'):
+        outputs=cpu['outputs']
+        size=(outputs['vocabulary'][0] if c['op']=='decode'
+              else math.prod(outputs['shape'])*outputs['products'][0])
+        if (directory/'cpu.f32').stat().st_size != size*4:
+            return dict(status='mismatch',error='unexpected FP32 element count',expected=size)
         diff['binary']=frameworks.compare_file(directory/'cpu.f32',directory/'gpu.f32',
                                                  c['atol'],c['rtol'])
         diff['bad']+=diff['binary']['bad']
@@ -230,6 +236,9 @@ def attempt(c,backend,plan,doc,folder):
     if backend=='cpu' and scalar:
         return dict(reference(c,folder),backend='cpu')
     result=local_process(c,backend,plan,folder)
+    if (result['status']=='pass' and backend=='cpu' and c['framework']=='Vision'
+            and 'pixels' in result['outputs'] and not any(result['outputs']['pixels'])):
+        result.update(status='missing',error='Vision control has no positive pixels')
     if result['status']=='pass' and c['op'] not in ('gemm2048','decode') and c['framework']!='Vision':
         result['oracle']=compare(c,expected(c),result['outputs'])
         if result['oracle']['bad']:

@@ -42,10 +42,25 @@ class Runner(unittest.TestCase):
         self.assertEqual(pair(c,cpu,dict(other,outputs=cpu['outputs'],evidence=dict(pid=43,jobs=9)))['status'],
                          'backend_mismatch')
 
+    def test_truncated_binary_on_both_sides(self):
+        c=next(c for c in inventory() if c['op']=='decode')
+        cpu=dict(status='pass',backend='cpu',outputs=dict(tokens=[7],vocabulary=[3]))
+        gpu=dict(cpu,backend='gpu',observation='pass',evidence=dict(pid=4,jobs=1),pid=4)
+        for b in ['cpu','gpu']:
+            (self.root/(b+'.f32')).write_bytes(bytes(4))
+        self.assertEqual(pair(c,cpu,gpu,self.root)['status'],'mismatch')
+
+    def test_wrong_shape(self):
+        c=next(c for c in inventory() if c['op']=='complex64')
+        cpu=dict(status='pass',backend='cpu',outputs=expected(c),shapes={'real':[2,2]})
+        gpu=dict(cpu,backend='gpu',observation='pass',evidence=dict(pid=4,jobs=1),pid=4,
+                 shapes={'real':[4,1]})
+        self.assertEqual(pair(c,cpu,gpu)['status'],'mismatch')
+
     def test_tallies(self):
         items=[dict(suite='upstream',framework='mlx',backend='cpu',status=s)
                for s in ['pass','skip','mismatch','crash','compile','missing','not_run']]
-        row=counts(items)['upstream/ mlx/ cpu'.replace(' ','')]
+        row=counts(items)['upstream/mlx/cpu']
         self.assertEqual(row['total'],7)
         self.assertEqual(row['run'],5)
         self.assertEqual(row['pass'],1)

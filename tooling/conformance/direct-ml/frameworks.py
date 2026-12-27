@@ -70,6 +70,8 @@ def torch_case(c, backend):
     if any(v.device.type != device for v in y.values()):
         return dict(status='backend_mismatch')
     result=operation(dict(status='pass',selected=device,version=t.__version__),backend,before)
+    result['shapes']={k:list(v.shape) for k,v in y.items()}
+    result['dtypes']={k:str(v.dtype) for k,v in y.items()}
     result['outputs']={k:v.detach().cpu().reshape(-1).tolist() for k,v in y.items()}
     return result
 
@@ -120,6 +122,8 @@ def mlx_case(c, backend):
     mx.synchronize()
     result=operation(dict(status='pass',selected=str(mx.default_device()),
                           version=importlib.metadata.version('mlx')),backend,before)
+    result['shapes']={k:list(v.shape) for k,v in y.items()}
+    result['dtypes']={k:str(v.dtype) for k,v in y.items()}
     result['outputs']={k:v.reshape(-1).tolist() for k,v in y.items()}
     return result
 
@@ -150,12 +154,15 @@ def compare_file(a, b, atol, rtol):
     return result
 
 
-def generate(step, prompt, count):
+def generate(step, prompt, count, after_prefill=None):
     """Consume prompt once. Charge each generated token's synchronized forward pass to decode."""
     start = time.monotonic_ns()
     logits = step(prompt)
-    first = time.monotonic_ns()
+    prefill = time.monotonic_ns()-start
+    if after_prefill:
+        after_prefill()
     samples, tokens = [], []
+    first = time.monotonic_ns()
     for _ in range(count):
         token = int(logits.argmax()) if hasattr(logits, 'argmax') else max(range(len(logits)), key=logits.__getitem__)
         tokens.append(token)
@@ -163,7 +170,7 @@ def generate(step, prompt, count):
         now = time.monotonic_ns()
         samples.append(now-first)
         first = now
-    return tokens, dict(prefill_ns=first-sum(samples)-start, decode_ns=samples)
+    return tokens, dict(prefill_ns=prefill, decode_ns=samples)
 
 
 def gemm(c, backend, plan, path):
@@ -218,7 +225,7 @@ def decode(c, backend, plan, path):
     else:
         from llama_cpp import Llama
         model = Llama(model_path=str(model_path), seed=c['seed'], n_gpu_layers=-1 if backend=='gpu' else 0,
-                      n_ctx=len(prompt)+count, logits_all=False, verbose=False)
+                      n_ctx=len(prompt)+count, logits_all=False, offload_kqv=backend=='gpu', verbose=False)
         identity = dict(architecture=model.metadata.get('general.architecture'),
                         quantization=model.metadata.get('general.file_type'),
                         selected='Metal offload' if backend=='gpu' else 'cpu',
@@ -239,11 +246,16 @@ def decode(c, backend, plan, path):
         final[:] = [step(ids)]
         return final[0]
     before = snapshot()
-    tokens, times = generate(sync, prompt, count)
-    observation, evidence = attribute(before, snapshot(), os.getpid(), backend)
+    marks = []
+    tokens, times = generate(sync, prompt, count, lambda: marks.append(snapshot()))
+    after = snapshot()
+    prefill, first = attribute(before, marks[0], os.getpid(), backend)
+    decode_status, evidence = attribute(marks[0], after, os.getpid(), backend)
+    observation = prefill if prefill!='pass' else decode_status
     np.asarray(final[0], dtype='float32').tofile(path)
-    return dict(status=observation, decode_evidence=evidence, **identity,
-                model=spec['model'], prompt_ids=prompt, sampling='greedy, fixed length',
+    return dict(status=observation, prefill_evidence=first, decode_evidence=evidence, **identity,
+                model=spec['model'], declared_quantization=spec['quantization'], token_count=count,
+                prompt_ids=prompt, sampling='greedy, fixed length',
                 prefill_ns=times['prefill_ns'], warmup_ns=warmup,
                 timing=score(times['decode_ns'],1), units='generated tokens/s',
                 outputs=dict(tokens=tokens, vocabulary=[len(final[0])]))
