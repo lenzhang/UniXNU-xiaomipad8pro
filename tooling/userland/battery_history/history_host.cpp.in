@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+// Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/power/tests/smc.cpp
+// at 8ba1bacd308cd8c9f370867ffa0f331450a854c4. See UPSTREAM.
+// Appended to the PianoPolicy user-client fixture in test_history.py.
+#include "BatteryMap.h"
+
+static void background(AppleSMC &service, uint32_t type, size_t size)
+{
+    AppleSMCClient client;
+    CHECK("open", client.initWithTask(nullptr, nullptr, type, nullptr) && client.start(&service));
+    CHECK("open", call(client, 0, {}, 0, false).ret == 0);
+    // First request must terminate. Also send the donor's boundary cases,
+    // including a stale direct key and size in a reused buffer.
+    for (uint32_t index : {0u, 1u, 0xffffffffu}) {
+        auto in = frame(8, index ? kKeyBSCL : 0, size);
+        putU32(in.data() + 0x2c, index);
+        IOService::matching.clear();
+        const Reply r = call(client, 2, in, size, false);
+        std::vector<uint8_t> expected(size, 0);
+        expected[0x28] = 0xb8;
+        expected[0x2a] = 8;
+        CHECK("terminal", r.ret == 0 && r.size == size && r.out.back() == 0xee);
+        CHECK("empty", std::equal(expected.begin(), expected.end(), r.out.begin()));
+        CHECK("lookup", IOService::matching.empty());
+    }
+    for (uint32_t key : {key4('S','A','Q','z'), key4('R','P','l','t')}) {
+        for (uint8_t cmd : {5, 9}) {
+            const Reply r = call(client, 2, frame(cmd, key, size), size, false);
+            CHECK("unknown", r.ret == 0 && r.size == size && r.out[0x28] == 0x84);
+            CHECK("tail", std::all_of(r.out.begin()+0x30, r.out.end()-1, [](uint8_t v) { return !v; }));
+        }
+    }
+    const Reply direct = call(client, 2, frame(5, kKeyMSHP, size), size, false);
+    CHECK("direct", direct.ret == 0 && direct.out[0x28] == 0 && direct.out[0x30] == 1);
+    CHECK("close", call(client, 1, {}, 0, false).ret == 0 && client.clientClose() == 0);
+}
+
+int main()
+{
+    AppleSMC service;
+    SInt32 score = 0;
+    CHECK("publish", service.probe(nullptr, &score) == &service && service.start(nullptr));
+    CHECK("class", service.clientClass == "AppleSMCClient");
+    Power power;
+    IOService::power = &power;
+    AppleSMCClient other;
+    CHECK("types", !other.initWithTask(nullptr, nullptr, 2, nullptr));
+    for (uint32_t type : {0u, 1u})
+        for (size_t size : {0x50u, 0xa8u})
+            background(service, type, size);
+    CHECK("clean", power.writes == 0 && power.refs == 1 && gCounters.closes == 4);
+    if (failures) return 1;
+
+    // Synthetic powerlog consumer. The source of capacity is the pack
+    // mapping, never an invented SMC key. Drop a missing gauge update.
+    for (int percent : {64, 0, 63}) {
+        pianopower::PackReading pack;
+        pack.ok = percent != 0;
+        pack.fullMah = 9000;
+        pack.remainingMah = pack.fullMah * percent / 100;
+        pack.socPct = percent;
+        pack.currentMa = -900;
+        pack.discharging = true;
+        const auto sample = pianopower::mapBattery(nullptr, 0, pack, nullptr, 0, nullptr, 100 - percent);
+        if (sample.known) std::printf("%u %u %d\n", sample.updateSec, sample.percent, sample.instantMa);
+    }
+}
