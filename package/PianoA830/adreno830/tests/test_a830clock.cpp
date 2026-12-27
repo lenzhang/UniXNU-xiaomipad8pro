@@ -94,6 +94,12 @@ int main()
     CHECK(a830PairClocks(ring,&slot,kSlotIova,a830NsToAbs(10000000),look,&pair)==kIOReturnSuccess);
     clock.set(pair);
     CHECK(clock.read(&ticks)==kIOReturnSuccess && apart(ticks,cp.counter(mach))<=38);
+    /* Slow answers: one patience bounds the whole pairing (a wake does not wait four), the quickest answer kept. */
+    cp.delays={100000,100000,100000,100000};
+    const unsigned askedBefore=cp.asked;
+    const uint64_t slowBefore=mach;
+    CHECK(a830PairClocks(ring,&slot,kSlotIova,a830NsToAbs(10000000),look,&pair)==kIOReturnSuccess &&
+          mach-slowBefore<=a830NsToAbs(10000000)+100 && cp.asked-askedBefore<A830ClockTries);
     /* A CP that does not answer: Timeout after the patience, the pair kept. */
     cp.silent=true;
     const uint64_t before=mach;

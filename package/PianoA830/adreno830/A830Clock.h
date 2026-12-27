@@ -26,6 +26,9 @@ IOReturn a830PairClocks(NativeAdrenoRing &ring,volatile uint64_t *slot,uint64_t 
        a830cptiming::Stamp(words,capacity,2,iova)!=2+a830cptiming::StampWords)return kIOReturnIOError;
     words[1]=A8XX_CP_THREAD_BR;
     words[capacity-2]=words[0];words[capacity-1]=A8XX_CP_THREAD_BOTH;
+    /* One patience bounds the whole pairing, not each of the four tries: a wake cannot wait four times the bound. */
+    const uint64_t limit=now()+patience;
+    bool paired=false;
     uint64_t quickest=UINT64_MAX;
     for(unsigned i=0;i<A830ClockTries;++i) {
         __atomic_store_n(slot,UINT64_C(0),__ATOMIC_RELEASE);
@@ -34,11 +37,12 @@ IOReturn a830PairClocks(NativeAdrenoRing &ring,volatile uint64_t *slot,uint64_t 
         const IOReturn status=ring.submitRaw(words,capacity,&wptr);
         if(status!=kIOReturnSuccess)return status;
         uint64_t gpu,took;
-        do {gpu=__atomic_load_n(slot,__ATOMIC_ACQUIRE);took=now()-asked;} while(!gpu && took<patience);
-        if(!gpu)return kIOReturnTimeout;
+        do {gpu=__atomic_load_n(slot,__ATOMIC_ACQUIRE);took=now()-asked;} while(!gpu && took<patience && now()<limit);
+        if(!gpu)break;
         if(took<quickest) {quickest=took;*out={gpu&a830cptiming::kCounterMask,asked+took/2};}
+        paired=true;
     }
-    return kIOReturnSuccess;
+    return paired?kIOReturnSuccess:kIOReturnTimeout;
 }
 
 /* What GetTimestamp answers: the counter a job would write now, from the last pair. The CPU's clock runs on through a power collapse
