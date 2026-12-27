@@ -54,6 +54,8 @@ def test(base, series, work):
     for name in ('bool asksMemoryless', 'NmbTexture *newDeviceTexture', 'uint64_t transientStore',
                  'void transientActions', 'bool b3a8Planes', 'bool xr10SurfaceRows', 'bool xr10Withheld'):
         parts.append(function(source, 'static ' + name + '('))
+    size = function(source, '- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:')
+    parts.append('static MTLSizeAndAlign heapSize(const NmbTextureDescriptor *d) {\n' + size.split('\n', 1)[1])
     i = source.index('static char gPresentationFormats;')
     parts.append(source[i:source.index('static BOOL extendedXR10Answer', i)])
     parts.append(function(source, 'static BOOL extendedXR10Answer('))

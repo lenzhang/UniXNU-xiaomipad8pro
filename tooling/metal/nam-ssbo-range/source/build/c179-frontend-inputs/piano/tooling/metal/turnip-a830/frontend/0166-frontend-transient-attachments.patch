@@ -158,15 +158,16 @@ may retain real memory for reuse. Only the texture's persistent charge is zero.
 + if(asksMemoryless(descriptor))descriptor.usage=d.usage;
   texture.descriptor=descriptor;
   if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
-@@ -9070,5 +9081,6 @@
+@@ -9070,5 +9081,7 @@
  - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
   NmbTextureDescriptor descriptor;uint64_t answer[2]={0,0};
 - if(textureDescriptor(d,&descriptor)&&!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
-+ if(textureDescriptor(d,&descriptor) && !asksMemoryless(descriptor) &&
-+    !nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
++ if(!textureDescriptor(d,&descriptor))return (MTLSizeAndAlign){0,0};
++ if(asksMemoryless(descriptor))return (MTLSizeAndAlign){0,1}; // no persistent range, any offset alignment
++ if(!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
    NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());
   return (MTLSizeAndAlign){answer[0],answer[1]};
-@@ -9190,13 +9202,10 @@
+@@ -9190,13 +9203,10 @@
   NmbTextureDescriptor descriptor;
   if(!textureDescriptor(d,&descriptor,"texture"))return nil;
 - // UniXNU-piano (0014): a memoryless ask (SkyLight's composite target, MetalContext.mm:983) is backed as private, reported Memoryless.
@@ -182,7 +183,7 @@ may retain real memory for reuse. Only the texture's persistent charge is zero.
 + NmbTexture *handle=allocationWithReclaim("texture",[&]{return newDeviceTexture(descriptor);});noteFormat((uint32_t)descriptor.format,handle!=nullptr);
   if(handle && layout[0]>=kLargeAllocationBytes)
    NBNOTE(@"native-metal: texture %llux%llux%llu fmt %llu L%llu s%llu a%llu: made, %@ by the runtime's layout (maxBufferLength %@)",
-@@ -9213,5 +9222,5 @@
+@@ -9213,5 +9223,5 @@
    layout[0]?", layout ":"",layout[0]?nbMiB(layout[0]):@"",nbMiB(nmb_device_max_buffer_length(gDevice)),lastError());return nil;}
   NBTexture *texture=[NBTexture new];texture.handle=handle;countAskedTexture(texture,descriptor);nmb_texture_describe(handle,&descriptor);
 - if(memoryless){reportMemoryless(descriptor);noteMemorylessBacked(descriptor);}

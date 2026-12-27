@@ -42,6 +42,18 @@ extern "C" NmbTexture *nmb_texture_new(NmbDevice *, const NmbTextureDescriptor *
     if (rejectAll || (rejectRead && (d->usage & MTLTextureUsageShaderRead))) return nullptr;
     return new NmbTexture{*d};
 }
+#define NBLOG(...) ((void)0)
+static bool textureDescriptor(const NmbTextureDescriptor *d, NmbTextureDescriptor *out) {
+    if (!d) return false;
+    *out = *d;
+    return true;
+}
+extern "C" bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const NmbTextureDescriptor *d, uint64_t out[2]) {
+    assert((d->options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate);
+    out[0] = 4096;
+    out[1] = 256;
+    return true;
+}
 #include "methods.inc"
 #undef access
 
@@ -176,6 +188,8 @@ static void lifetime() {
     d.format = MTLPixelFormatRGBA16Float;
     d.options = MTLResourceStorageModeMemoryless | MTLResourceHazardTrackingModeTracked;
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    assert(!heapSize(nullptr).align);
+    assert(heapSize(&d).size == 0 && heapSize(&d).align == 1);
     rejectRead = true;
     std::unique_ptr<NmbTexture> texture(newDeviceTexture(d));
     assert(texture && attempts == 2 && asksMemoryless(texture->descriptor));
@@ -185,6 +199,7 @@ static void lifetime() {
     assert(!newDeviceTexture(d));
     rejectAll = rejectRead = false;
     d.options = MTLResourceStorageModePrivate;
+    assert(heapSize(&d).size == 4096 && heapSize(&d).align == 256);
     std::unique_ptr<NmbTexture> ordinary(newDeviceTexture(d));
     assert(ordinary && !asksMemoryless(ordinary->descriptor) && ordinary->descriptor.usage == d.usage);
 

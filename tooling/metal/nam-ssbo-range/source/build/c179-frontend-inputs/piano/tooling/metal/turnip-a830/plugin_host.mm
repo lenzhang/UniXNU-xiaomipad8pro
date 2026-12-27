@@ -311,6 +311,8 @@ int main(int argc, char **argv)
                                                                                        width:3200 height:2136 mipmapped:NO];
             d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             d.storageMode = MTLStorageModeMemoryless;
+            MTLSizeAndAlign placement = [device heapTextureSizeAndAlignWithDescriptor:d];
+            CHECK(!placement.size && placement.align, "memoryless heap planning has no range and a valid alignment");
             const NSUInteger used = heap.usedSize;
             id<MTLTexture> texture = (frame == 3 && heap) ? [heap newTextureWithDescriptor:d] : [device newTextureWithDescriptor:d];
             CHECK(texture && texture.storageMode == MTLStorageModeMemoryless && texture.allocatedSize == 0 &&
