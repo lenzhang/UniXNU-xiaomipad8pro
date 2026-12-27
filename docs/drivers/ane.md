@@ -224,7 +224,44 @@ architecture follow SetReady while ready.
   `platform-name published` / `kept (already present)` / `removed`, `ane-type published type=0x.. arch=..` /
   `removed (reason)`, `first forwarded call path=P sel=S pid=N`, `deadline request=I sel=S pid=N (K more suppressed)`.
 
-## 7. Tests
+## 7. The helper: what computes, and when an engine is offered
+
+`piano-aned-helper` (unit `piano-ane-helper`, on by default; a task of PianoHelper; log `/private/var/log/piano-aned-helper.log`)
+is the root helper behind this service. Sources: `tooling/native/npu/anehelper/` and, for the DSP's side,
+`tooling/native/npu/dsp-skel/`. Four files are installed:
+
+| File | What it is |
+|---|---|
+| `/usr/local/libexec/piano-aned-helper` | reads the compiler's input graphs, Espresso networks and MIL programs, answers the calls; it computes nothing itself |
+| `/usr/local/libexec/piano-ane-dsp` | its child with the one DSP session: translates a graph into a plan for the skeleton, checks it, runs it (FastRPC: `tooling/native/fastrpc`, linked in) |
+| `/usr/local/libexec/piano-ane-cpu` | its child without rights, with the system's own CPU runtime, for every program the DSP does not cover, and while the DSP child is away |
+| `/private/var/piano/npu-dsp/libpiano_npu_skel.so` | the skeleton: matrix (HMX) and vector (HVX) unit operators, built from source, beside the three stock files (`cdsp.md`) |
+
+**The gate.** The helper attaches and says SetReady 0. SetReady 1 comes only after all of this, in order:
+
+1. the file `/private/var/db/piano-ane-disabled` does not exist (the emergency switch; it is read at each start);
+2. `machdep.piano_fastrpc_ready` says `stage=8 (serving) up=1`; it is read again after 0.25 s, 0.5 s and so on up to every 8 s, for 180 s;
+3. the DSP child opened the skeleton, which is the version it was built with and holds the matrix unit and its memory;
+4. three proof programs (matrix unit; vector units; shapes) gave the plain CPU executor's results within 2 % of each output's size.
+
+When one fails, the log has `not ready: REASON`, and the helper stays attached and idle until it is told to stop: no engine is
+published, no call is forwarded (section 2), nothing restarts it, and every client works as on a Mac without a neural engine. Before
+the proof a mark is written to the disk (`/private/var/piano/ane-store.proof`) and taken away after it. If two proofs of the same
+helper never ended (the tablet went down in them), there is no third one.
+
+**After the gate.** Every program is run once when it is built, with made-up inputs, on the DSP and by the plain executor; when an
+output differs by more than 3 %, or the program has a unit the translation does not know, or it is too large to check (20 billion
+multiplications), it is the CPU child's. A DSP call that fails or takes longer than 3 s ends the child, and the CPU answers that
+same request; the first call after 30 s starts a new child, which has to pass the proof again. After 30 s without a call the child
+ends, so the DSP sleeps.
+
+By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the session and its proof alone.
+
+## 8. Tests
+
+The helper: `bash tooling/native/npu/anehelper/tests/run-anehelper-host.sh` and `python3 tooling/native/npu/dsp-skel/tests/test_skel.py`.
+The skeleton's own operator code runs there on a model of the DSP's units; the model rounds as IEEE does where the vector unit has its
+own format, and says nothing about speed. Not yet run on a tablet with this skeleton.
 
 Host (`bash package/PianoAne/tests/run-ane-host.sh`, also in CI): the core under ASan+UBSan and under TSan (state
 machine, deadlines, queue full, helper death with callers, async pending and live mappings, client close, every bound

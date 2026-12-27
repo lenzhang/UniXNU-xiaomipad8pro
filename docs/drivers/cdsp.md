@@ -99,6 +99,8 @@ The D1 kit is one RAM image and one pad check. What it needs:
   (`fastrpc_shell_unsigned_3`) and the libc++ pair from the owner's local `dsp_a`/`dsp_b` copy into
   `/usr/lib/npu-dsp`, with `/private/var/piano/npu-dsp` as the fallback (above). The unit installs
   after the driver has started; with the shell present the stage-4 park turns into `up=1`.
+- The neural-engine helper's skeleton `libpiano_npu_skel.so` is installed in the same directory by the unit
+  `piano-ane-helper` ([ane.md](ane.md) section 7).
 - Calculator: `libcalculator_skel.so` in the same libdir
   (`tooling/native/fastrpc/build-calculator-skel.sh`) is the B3 round trip and the probe's `htp`
   line.
