@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The device tree macOS starts with (kernel.macho.adt), made on the tablet from the release's: its placeholders get this tablet's
+identity, and the UUIDs name the volumes of its system disk. The donor's loader does the same at each start, from IDENTITY.BIN and
+BOOT.BIN; this repository's loader reads one finished tree beside the kernel."""
+import re
+import sys
+
+from board import REPO
+import identity
+
+sys.path.insert(0, str(REPO / 'tooling/adt'))
+import boot_args  # noqa: E402
+
+UUID = re.compile(rb'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+_MAC = {'serial-number': 'serial-number', 'mlb-serial-number': 'mlb-serial-number'}   # of the root node: identity key
+
+
+def _name(node):
+    return next((p[2].rstrip(b'\0').decode('ascii', 'replace') for p in node[0] if p[0] == 'name'), None)
+
+
+def child(node, name):
+    found = [c for c in node[1] if _name(c) == name]
+    return found[0] if len(found) == 1 else None
+
+
+def get(node, name):
+    return next((p[2] for p in node[0] if p[0] == name), None)
+
+
+def put(node, name, value):
+    """Give NODE's property NAME this VALUE, adding it when it has none."""
+    if len(name) >= 32:
+        raise ValueError(f'{name}: a property name has at most 31 characters')
+    for prop in node[0]:
+        if prop[0] == name:
+            prop[1], prop[2] = len(value), value
+            return
+    node[0].append([name, len(value), value, None])
+
+
+def _load(data):
+    try:
+        root = boot_args.load(data)
+        return root, boot_args.chosen(root)
+    except SystemExit as error:
+        raise ValueError(str(error)) from None
+
+
+def personalise(template, values, hw_serial, boot):
+    """TEMPLATE, a release's device tree, for this tablet: VALUES its identity (identity.load), HW_SERIAL its bootloader's serial
+    number, BOOT the volumes the kernel looks for (tooling/persist/volumes/build_volumes.py boot_properties)."""
+    root, chosen = _load(template)
+    for prop, key in _MAC.items():
+        put(root, prop, values[key].encode() + b'\0')
+    put(chosen, 'piano-unit-rom', values['rom'].encode() + b'\0')
+    put(chosen, 'piano-hw-serial', hw_serial.lower().encode() + b'\0')
+    if len(get(chosen, 'unique-chip-id') or b'') != 8:
+        raise ValueError('the release\'s device tree has no place for a chip identity')
+    put(chosen, 'unique-chip-id', bytes.fromhex(values[identity.CHIP]))
+    put(chosen, 'mac-address-wifi0', bytes.fromhex(values[identity.WIFI]))
+    arm_io = child(root, 'arm-io')
+    if arm_io is None:
+        raise ValueError('the release\'s device tree has no /arm-io')
+    radio = child(arm_io, 'piano-bt')
+    if radio is None:
+        radio = [[['name', 9, b'piano-bt\0', None]], []]
+        arm_io[1].append(radio)
+    put(radio, 'bt-address', bytes.fromhex(values[identity.BLUETOOTH]))
+    # The root volume is matched by a property list with its UUID; Preboot is named by its own.
+    matching = get(chosen, 'root-matching')
+    if not matching or len(UUID.findall(matching)) != 1:
+        raise ValueError('the release\'s device tree does not name one root volume')
+    put(chosen, 'root-matching', UUID.sub(boot['root_match_volume_uuid'].encode(), matching))
+    for name in ('boot-uuid', 'owner-preboot-uuid'):
+        put(chosen, name, boot[name].encode() + b'\0')
+    data = boot_args.serialize(root)
+    if boot_args.sets(data) != boot_args.sets(template):
+        raise ValueError('the device tree\'s kernel arguments changed')
+    return data
+
+
+def installed_identity(data):
+    """The identity file for a tablet this repository's other tools installed, from the device tree DATA it starts macOS with: its
+    Apple state is tied to these values. None when the tree carries none of its own."""
+    root, chosen = _load(data)
+    text = lambda node, name: (get(node, name) or b'').rstrip(b'\0').decode('ascii', 'replace')  # noqa: E731
+    arm_io = child(root, 'arm-io')
+    radio = child(arm_io, 'piano-bt') if arm_io else None
+    values = {'serial-number': text(root, 'serial-number'), 'mlb-serial-number': text(root, 'mlb-serial-number'),
+              'rom': text(chosen, 'piano-unit-rom'), identity.CHIP: (get(chosen, 'unique-chip-id') or b'').hex(),
+              identity.WIFI: (get(chosen, 'mac-address-wifi0') or b'').hex(),
+              identity.BLUETOOTH: (get(radio, 'bt-address') or b'').hex() if radio else identity.random_address(),
+              'platform-uuid': identity.unit_identity.generate()['platform-uuid']}   # read by nothing (docs/identity.md section 10)
+    try:
+        return identity.render(values)
+    except ValueError:
+        return None
+

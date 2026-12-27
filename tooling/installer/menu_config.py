@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/menu/config.py.
+# Changed: this repository's entries and paths (tooling/k273/build-k273-esp.py config_text), the macOS entry of a payload folder with
+# its kernel arguments. The installation environment's entry is environment.py's.
+"""Generate and update EFI/UniXNU/unixnu.toml. An installed menu is changed entry by entry: what is not the installer's stays as it is."""
+import re
+import tomllib
+from pathlib import PurePosixPath
+
+SCHEMA_VERSION = 1
+MULTI_TIMEOUT = 5            # seconds to reach a volume key before the default starts, with more than one system
+PAYLOADS = 'EFI/UniXNU/Payloads'
+KERNEL, SEED = 'kernel.macho', 'scratch-data.img'
+MACOS, ROLLBACK = 'macos', 'macos-rollback'
+ACTIONS = (('reset', 'Restart', 'reset'), ('shutdown', 'Power off', 'shutdown'), ('tools', 'Tools', 'tools'))
+_ID = re.compile(r'''^\s*id\s*=\s*["']([^"']+)["']''', re.M)
+
+
+def quote(value, field):
+    if not isinstance(value, str) or any(not 0x20 <= ord(c) < 0x7f for c in value):
+        raise ValueError(f'{field} must be printable ASCII')
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def entry_text(entry):
+    return '[[entry]]\n' + ''.join(f'{key} = {quote(value, key)}\n' for key, value in entry.items())
+
+
+def generate(systems):
+    """The menu of a new ESP for SYSTEMS (layout.LAYOUT_SYSTEMS), before macOS and the installer have a folder on it. Ubuntu's own
+    installation adds its entry: until then its partition is empty."""
+    entries = [dict(id='android', title='HyperOS', type='action', action='android')] if 'android' in systems else []
+    entries += [dict(id=name, title=title, type='action', action=action) for name, title, action in ACTIONS]
+    return (f'# Written by the installer on the tablet (tooling/installer).\nversion = {SCHEMA_VERSION}\n[boot]\n'
+            f'timeout = {MULTI_TIMEOUT if len(systems) > 1 else 0}\ndefault = "{MACOS}"\n[kits]\nautoload = false\n' +
+            ''.join(map(entry_text, entries)))
+
+
+def blocks(text):
+    """[head, one block per [[entry]] ...], which joined are TEXT."""
+    return re.split(r'(?m)^(?=\[\[entry\]\][ \t]*(?:#.*)?$)', text)
+
+
+def parse(text):
+    """{id: entry} of a menu the boot manager reads."""
+    data = tomllib.loads(text)
+    if data.get('version') != SCHEMA_VERSION:
+        raise ValueError(f'Unsupported unixnu.toml version {data.get("version")!r}')
+    return {entry['id']: entry for entry in data.get('entry', [])}
+
+
+def set_entry(text, entry, first=False):
+    """TEXT with ENTRY in the place of the one with its id, or added: at the start of the entries when FIRST, at the end otherwise."""
+    head, *rest = blocks(text)
+    at = next((i for i, block in enumerate(rest) if (found := _ID.search(block)) and found[1] == entry['id']), None)
+    if at is None:
+        if rest and not rest[-1].endswith('\n'):
+            rest[-1] += '\n'
+        if not rest and not head.endswith('\n'):
+            head += '\n'
+        rest.insert(0 if first else len(rest), entry_text(entry))
+    else:
+        rest[at] = entry_text(entry)
+    updated = head + ''.join(rest)
+    kept = lambda t: {name: e for name, e in parse(t).items() if name != entry['id']}  # noqa: E731
+    if parse(updated)[entry['id']] != entry or kept(updated) != kept(text):
+        raise ValueError(f'Could not change the {entry["id"]} entry in unixnu.toml')
+    return updated
+
+
+def drop_entry(text, name):
+    head, *rest = blocks(text)
+    return head + ''.join(block for block in rest if not ((found := _ID.search(block)) and found[1] == name))
+
+
+def folder(entry):
+    """The folder on the ESP the files of ENTRY are in, None for one without files. A path is relative to EFI/UniXNU or absolute."""
+    path = entry and entry.get('path')
+    if not path:
+        return None
+    parent = PurePosixPath(path.replace('\\', '/')).parent
+    return str(parent).lstrip('/') if parent.is_absolute() else f'EFI/UniXNU/{parent}'
+
+
+def macos_folder(text):
+    return folder(parse(text).get(MACOS))
+
+
+def relative(directory):
+    return str(PurePosixPath(directory).relative_to('EFI/UniXNU'))
+
+
+def set_macos(text, directory, args, keep=False):
+    """The menu starting macOS from DIRECTORY with ARGS. KEEP: the system it started before becomes the rollback, which the boot guard
+    starts by itself after failed starts (firmware/patches/unixnu/0008)."""
+    before = parse(text).get(MACOS)
+    if keep and before and folder(before) != directory:
+        text = set_entry(text, dict(before, id=ROLLBACK, title='macOS, previous version'))
+    elif not keep:
+        text = drop_entry(text, ROLLBACK)
+    return set_entry(text, dict(id=MACOS, title='macOS', type='xnu', path=f'{relative(directory)}/{KERNEL}',
+                                initrd=f'{relative(directory)}/{SEED}', args=args), first=True)
+
+
+def carry_args(shipped, live, new):
+    """NEW, a release's kernel arguments, with what the user changed of SHIPPED, the installed release's: a word added or given
+    another value in LIVE stays, one removed stays out."""
+    name = lambda word: word.split('=', 1)[0]  # noqa: E731
+    was, now = ({name(w): w for w in line.split()} for line in (shipped, live))
+    changed = {key: word for key, word in now.items() if was.get(key) != word}
+    words = [changed.pop(name(w), w) for w in new.split() if name(w) in now or name(w) not in was]
+    return ' '.join(words + list(changed.values()))

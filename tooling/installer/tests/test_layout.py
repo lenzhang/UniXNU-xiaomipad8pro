@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The layouts the installer offers on a file-backed disk with this model's factory table, through the sgdisk commands it runs."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import disks  # noqa: E402
+import layout  # noqa: E402
+from board import layout_pad2 as pad  # noqa: E402
+
+GIB = pad.GIB
+
+
+class Layouts(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.disk = disks.factory_disk(Path(folder.name) / 'disk.img')
+
+    def table(self):
+        return layout.parse(disks.report(self.disk))
+
+    def apply(self, name, sizes=None):
+        old = self.table()
+        new = layout.plan(old, name, sizes)
+        disks.Gpt(self.disk).sgdisk(*layout.commands(old, new)[1:-1])
+        self.assertEqual(self.table(), new)
+        return new
+
+    def test_every_layout_is_written_and_recognised(self):
+        kinds = {'macos': 'macos', 'android-macos': 'macos', 'linux-macos': 'linux-macos', 'android-linux-macos': 'linux-macos'}
+        self.assertEqual(layout.validate(self.table()), 'stock')
+        for name, kind in kinds.items():
+            with self.subTest(name):
+                new = self.apply(name)
+                self.assertEqual(layout.validate(new), kind)
+                self.assertEqual([p.name for p in new.parts[33:]], ['userdata', 'esp', 'macos_data', *(['linux_rootfs'] if 'linux' in name
+                                                                    else []), 'shared_data'])
+                self.assertEqual(new.parts[:33], layout.stock(new).parts[:33])
+                first, pages = layout.pool(new.part('macos_data'))
+                macos = new.part('macos_data')
+                self.assertGreaterEqual(first, macos.first)
+                self.assertLessEqual(first + pad.window_blocks(pages // GIB) + pad.STORE_RESERVE - 1, macos.last)
+
+    def test_back_to_the_factory_table(self):
+        before = self.table()
+        self.apply('android-linux-macos')
+        old = self.table()
+        disks.Gpt(self.disk).sgdisk(*layout.commands(old, layout.stock(old))[1:-1])
+        self.assertEqual([(p.first, p.last, p.name, p.kind) for p in self.table().parts],
+                         [(p.first, p.last, p.name, p.kind) for p in before.parts])
+
+    def test_sizes_the_user_chose(self):
+        new = self.apply('android-linux-macos', dict(android=100, linux=64, shared=8))
+        made = layout.shares(new, 'android-linux-macos')
+        self.assertEqual((made['android'], made['linux'], made['shared']), (100, 64, 8))
+        for sizes, message in ((dict(linux=1), 'linux needs at least'), (dict(android=460), 'macOS needs at least')):
+            with self.assertRaisesRegex(ValueError, message):
+                layout.plan(new, 'android-linux-macos', sizes)
+
+    def test_a_table_that_is_not_this_tablets_is_refused(self):
+        table = disks.Gpt(self.disk)
+        table.sgdisk('--change-name=20:other')
+        with self.assertRaisesRegex(ValueError, 'Protected partition 20'):
+            layout.validate(self.table())
+
+    @unittest.skipUnless(shutil.which('sgdisk'), 'no sgdisk on this host')
+    def test_the_real_sgdisk_takes_the_commands(self):
+        """The host's sgdisk counts an image file in 512-byte sectors: the entries after the protected ones, on a table of their own."""
+        old = self.table()
+        new = layout.plan(old, 'android-linux-macos')
+        image = self.disk.with_name('sectors.img')
+        with image.open('wb') as out:
+            out.truncate(disks.BLOCKS * 512)
+        cmd = [word for word in layout.commands(old, new)[1:-1] if not word.startswith('--delete')]
+        subprocess.run(['sgdisk', *cmd, image], check=True, stdout=subprocess.DEVNULL)
+        shown = subprocess.run(['sgdisk', '--print', image], check=True, stdout=subprocess.PIPE, text=True).stdout
+        for part in new.parts[33:]:
+            shown += subprocess.run(['sgdisk', f'--info={part.number}', image], check=True, stdout=subprocess.PIPE, text=True).stdout
+        read = layout.parse(re.sub(r'Sector size \(logical.*\): 512', 'Sector size (logical/physical): 4096/4096', shown))
+        self.assertEqual(read.parts, new.parts[33:])
+
+
+if __name__ == '__main__':
+    unittest.main()
