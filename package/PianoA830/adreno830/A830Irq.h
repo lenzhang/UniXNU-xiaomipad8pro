@@ -188,8 +188,8 @@ struct A830IrqConfig {
     A830IrqHooks hooks;
     /* RBBM_INT_0_MASK this object writes itself while 332 is attached (after attach, and in restore() after the device side
      * was re-initialized): 0 leaves the mask to A830Cp's hw_init (the design programs A8XX_INT_MASK there). The annibale
-     * profile's hw_init masks every GPU interrupt; with pagani-gpu-irq=1 the orchestrator sets A830_INT_MASK_FENCE_ONLY here,
-     * so only the ring fence interrupts and the error bits stay with annibale's polled checks and the watchdog. */
+     * profile's hw_init masks every GPU interrupt; with pagani-gpu-irq=1 the orchestrator sets A830_INT_MASK_RINGS here,
+     * so only the rings' fences and the end of a switch interrupt and the error bits stay with annibale's polled checks and the watchdog. */
     uint32_t own_mask;
     /* 112 follows the host lines: the orchestrator sets this from the same switch 332's S8 attach follows (annibale:
      * pagani-gpu-irq, the design: its self-test attaches 332 unconditionally). 0 (the polled daily default) keeps every host

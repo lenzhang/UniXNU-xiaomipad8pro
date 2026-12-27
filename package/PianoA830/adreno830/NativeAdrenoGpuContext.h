@@ -12,20 +12,28 @@
  * the null guard below 0x100000 (ARCHITECTURE 4.6.2):
  *   sqe      0x100000  0x1C000  the SQE microcode (gen80000_sqe.fw without its first dword), read + execute, unprivileged readable
  *   aqe      0x180000  0x7000   the AQE microcode, the same attributes
- *   ring     0x200000  0x8000   ring buffer 0, aligned to its size, privileged read-only
- *   memptrs  0x300000  0x1000   msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence; privileged read/write
+ *   ring     0x200000  0x8000   a ring buffer, aligned to its size, privileged read-only; the other rings' follow it
  *   pwrup    0x301000  0x1000   the power-up register list; privileged read/write
  *   scratch  0x302000  0x1000   the first submissions' scratch; privileged read/write
+ *   smmuinfo 0x304000  0x1000   the tables the CP turns to with a ring: always these; privileged read-only
+ *   amble    0x305000  0x1000   what the CP runs when it leaves a ring; privileged read-only
+ *   memptrs  0x310000  0x1000   msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence; privileged read/write; one per ring
+ *   record   0x400000  0xD38000 where the CP keeps a ring while it runs another; privileged read/write; one per ring, every 0xE00000.
+ *                               The CP reaches it through the tables, so its pages need not be next to each other
  * Every buffer is GPU non-cacheable outer shareable and CPU write-combined (ARCHITECTURE 4.14.1: barriers only, no cache
  * maintenance; the CPU view `cpu` is the kernel's mapping after its pages became write-combined). Bank, ASID, slots and stream IDs are board inputs. */
 enum : uint64_t {
-    GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
-    GpuScratchIova=0x302000, GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
+    GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuPwrupIova=0x301000, GpuScratchIova=0x302000,
+    GpuSmmuInfoIova=0x304000, GpuPostambleIova=0x305000, GpuMemptrsIova=0x310000, GpuRecordIova=0x400000, GpuRecordStride=0xE00000,
+    GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
     GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000
 };
 enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000};
+enum : unsigned {GpuRings=4};
 enum NativeAdrenoGpuBufferIndex : unsigned {
-    GpuBufferSqe,GpuBufferAqe,GpuBufferRing,GpuBufferMemptrs,GpuBufferPwrup,GpuBufferScratch,GpuBufferCount
+    GpuBufferSqe,GpuBufferAqe,GpuBufferPwrup,GpuBufferScratch,GpuBufferSmmuInfo,GpuBufferPostamble,
+    GpuBufferRing,GpuBufferMemptrs=GpuBufferRing+GpuRings,GpuBufferRecord=GpuBufferMemptrs+GpuRings,   /* one per ring each */
+    GpuBufferCount=GpuBufferRecord+GpuRings
 };
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;volatile void *cpu;};
 struct NativeAdrenoGpuContextConfig {
@@ -67,6 +75,7 @@ public:
     IOReturn buffers(NativeAdrenoGpuBuffer out[GpuBufferCount]) const;
     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
     NativeAdrenoSmmuContext &smmu() {return smmu_;}
+    uint64_t ttbr0() const {return smmu_.programReport()->want.ttbr0;}   /* what the context bank has, with the ASID */
     uint64_t apertureBytes() const {return aperture_;}
     /* The input size the context was prepared with: the SMMU's in paged mode, else 34 bits for the 16 GiB aperture and 32 (the publish
      * shell's input_bits). */

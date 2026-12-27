@@ -46,7 +46,7 @@ static_assert(A830_GMEM_BASE==0x4000000ull && A830_GMEM_BYTES==0xC00000u && A830
 /* The CB0 layout of ARCHITECTURE 4.6.2 (the kernel buffers S4 fills and S6 programs). */
 static_assert(A830_GPU_VA_SQE==0x100000ull && A830_GPU_VA_SQE_BYTES==0x1C000u && A830_GPU_VA_AQE==0x180000ull &&
               A830_GPU_VA_AQE_BYTES==0x7000u && A830_GPU_VA_RING==0x200000ull && A830_RING_BYTES==0x8000u &&
-              A830_GPU_VA_MEMPTRS==0x300000ull && A830_GPU_VA_PWRUP==0x301000ull && A830_GPU_VA_SCRATCH==0x302000ull,
+              A830_GPU_VA_MEMPTRS==0x310000ull && A830_GPU_VA_PWRUP==0x301000ull && A830_GPU_VA_SCRATCH==0x302000ull,
               "CB0 layout (ARCH 4.6.2)");
 /* Timeouts the orchestrator passes on (ARCHITECTURE 3.4 table). */
 static_assert(A830_T_GX_ON_US==1000u && A830_T_CP_IDLE_US==2000000u && A830_T_FW_INIT_US==100000u && A830_T_OOB_US==100000u &&

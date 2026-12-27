@@ -324,7 +324,7 @@ static void takeOverCases(uint32_t aperture_gib)
     NativeAdrenoGpuBuffer buffers[GpuBufferCount];
     CHECK(gpu.buffers(buffers)==kIOReturnSuccess && NativeAdrenoGpuContextBuffers(buffers)==kIOReturnSuccess);
     CHECK(buffers[GpuBufferSqe].iova==0x100000 && buffers[GpuBufferSqe].bytes==0x1C000 && buffers[GpuBufferAqe].iova==0x180000);
-    CHECK(buffers[GpuBufferAqe].bytes==0x7000 && buffers[GpuBufferRing].iova==0x200000 && buffers[GpuBufferMemptrs].iova==0x300000);
+    CHECK(buffers[GpuBufferAqe].bytes==0x7000 && buffers[GpuBufferRing].iova==0x200000 && buffers[GpuBufferMemptrs].iova==0x310000);
     CHECK(buffers[GpuBufferPwrup].iova==0x301000 && buffers[GpuBufferScratch].iova==0x302000 && buffers[GpuBufferRing].cpu);
     const ArmSmmu4KLiveArena *arena=gpu.smmu().arena();
     /* The kernel buffers' PTEs (ARCHITECTURE 4.6.3) and the contiguous hint of the 64 KiB runs (ArmSmmu4K.h, bit [52]). SQE's IOVA
@@ -338,9 +338,9 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK((leafOf(arena,0x110000)&~0x0000fffffffff000ull)==0x0000000000000EC3ull);             /* the short tail block */
     CHECK((leafOf(arena,0x180000)&~0x0000fffffffff000ull)==0x0000000000000EC3ull);
     CHECK((leafOf(arena,0x200000)&~0x0000fffffffff000ull)==0x0060000000000E83ull);
-    CHECK((leafOf(arena,0x300000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
+    CHECK((leafOf(arena,0x310000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
     CHECK((leafOf(arena,0x302000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
-    CHECK(leafOf(arena,0x300000)==(buffers[GpuBufferMemptrs].physical|0x0060000000000E03ull));
+    CHECK(leafOf(arena,0x310000)==(buffers[GpuBufferMemptrs].physical|0x0060000000000E03ull));
     /* TCR 0x803519 walks the same root page with 512 slots: the ones past the aperture the IOVAs use (4 or 16 GiB) are all invalid. */
     const unsigned rootSlots=aperture_gib>=16?aperture_gib:4u;   /* UniXNU-piano: 64 for the 64 GiB aperture */
     for(unsigned slot=rootSlots;slot<512;++slot)CHECK(!arena->mapping[slot]);

@@ -1,17 +1,27 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoGpuContext.h"
+#include "A830Regs.h"
 #include <IOKit/IOLib.h>
 
-static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuAqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova};
-static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuAqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes};
 /* ARCHITECTURE 4.6.2/4.6.3: the microcode is read and executed by the CP and readable without privilege (adreno_fw_create_bo maps
- * it MSM_BO_GPU_READONLY without NOEXEC; PTE 0x...EC3); the ring is privileged read-only (0x0060...E83); memptrs, pwrup and
- * scratch privileged read/write (0x0060...E03): CP fetches of the ring, the RPTR shadow and in-ring packets run with APRIV,
+ * it MSM_BO_GPU_READONLY without NOEXEC; PTE 0x...EC3); the rings and what the CP only reads for a switch are privileged read-only
+ * (0x0060...E83); the rest is privileged read/write (0x0060...E03): CP fetches of the ring, the RPTR shadow and in-ring packets run with APRIV,
  * user IBs without it, so a user IB can reach neither. */
-static const unsigned kPermissions[GpuBufferCount]={
-    ArmSmmu4KRead|ArmSmmu4KExecute,ArmSmmu4KRead|ArmSmmu4KExecute,ArmSmmu4KRead|ArmSmmu4KPrivileged,
-    ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,
-    ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged};
+static constexpr unsigned Code=ArmSmmu4KRead|ArmSmmu4KExecute,ReadOnly=ArmSmmu4KRead|ArmSmmu4KPrivileged,ReadWrite=ReadOnly|ArmSmmu4KWrite;
+struct Layout {uint64_t iova;size_t bytes;unsigned permissions;};
+static Layout layoutOf(unsigned buffer)
+{
+    static const Layout single[GpuBufferRing]={{GpuSqeIova,GpuSqeBytes,Code},{GpuAqeIova,GpuAqeBytes,Code},{GpuPwrupIova,GpuPageBytes,ReadWrite},
+        {GpuScratchIova,GpuPageBytes,ReadWrite},{GpuSmmuInfoIova,GpuPageBytes,ReadOnly},{GpuPostambleIova,GpuPageBytes,ReadOnly}};
+    if(buffer<GpuBufferRing)return single[buffer];
+    const uint64_t ring=(buffer-GpuBufferRing)%GpuRings;
+    if(buffer<GpuBufferMemptrs)return {GpuRingIova+ring*GpuRingBytes,GpuRingBytes,ReadOnly};
+    if(buffer<GpuBufferRecord)return {GpuMemptrsIova+ring*GpuPageBytes,GpuPageBytes,ReadWrite};
+    return {GpuRecordIova+ring*GpuRecordStride,A830_PREEMPT_RECORD_BYTES,ReadWrite};
+}
+static_assert(GpuRingIova==A830_GPU_VA_RING && GpuMemptrsIova==A830_GPU_VA_MEMPTRS && GpuPwrupIova==A830_GPU_VA_PWRUP &&
+              GpuScratchIova==A830_GPU_VA_SCRATCH,"one layout");
+static_assert(A830_PREEMPT_RECORD_BYTES<=GpuRecordStride && GpuRecordIova+uint64_t(GpuRings)*GpuRecordStride<=GpuGmemIova,"the records end before the GMEM");
 static NativeAdrenoGpuContext *board_gpu_context;
 /* The input size a stage-1 context can take, from IDR2.UBS (bits 11:8, {32,36,40,42,44,48}): the bound the kit's encoder checks the
  * context's input bits against (ArmSmmu4KEncodeContext). IDR2.IAS (bits 3:0) is the stage-2 input size and bounds nothing here. 0 for
@@ -66,9 +76,10 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     input_bits_=paged_?input:aperture_>GpuApertureBytes?34u:32u;
     report->table_pages=uint32_t(pages);
     if(!status)status=NativeAdrenoPrepareGuardTable(&guard_,bits);
-    /* The kernel buffers: contiguous, zeroed, then write-combined for every CPU mapping (barriers only from here on). */
+    /* The kernel buffers: zeroed, contiguous but for the records, then write-combined for every CPU mapping (barriers only from here on). */
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
-        status=buffers_[i].allocate(kBytes[i],bits,true,kBytes[i]);
+        const size_t bytes=layoutOf(i).bytes;
+        status=buffers_[i].allocate(bytes,bits,i<GpuBufferRecord,bytes);
         if(!status)status=buffers_[i].makeWriteCombined();
     }
     if(!status && !(alias_scratch_=IONewData(uint32_t,AliasScratchEntries)))status=kIOReturnNoMemory;
@@ -133,7 +144,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     if(!status) {
         step(Map);
         for(unsigned i=0;!status && i<GpuBufferCount;++i)
-            status=vm_.map(&buffers_[i],0,kIovas[i],kPermissions[i],0,2,&handles_[i]);
+            status=vm_.map(&buffers_[i],0,layoutOf(i).iova,layoutOf(i).permissions,0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
         if(paged_)report->table_pages=[](NativeAdrenoVm &vm) __attribute__((noinline)) {
             NativeAdrenoVmPagedStats ps;vm.pagedStats(&ps);return uint32_t(ps.table_pages);
@@ -154,8 +165,8 @@ IOReturn NativeAdrenoGpuContext::buffers(NativeAdrenoGpuBuffer out[GpuBufferCoun
     if(!ready_)return kIOReturnNotReady;
     for(unsigned i=0;i<GpuBufferCount;++i) {
         const NativeAdrenoMemory &m=buffers_[i];
-        if(m.spanCount()!=1 || m.spans()[0].bytes!=m.bytes())return kIOReturnUnsupported;
-        out[i]={m.spans()[0].physical,m.bytes(),kIovas[i],m.mapping()};
+        if(!m.spanCount() || (i<GpuBufferRecord && m.spans()[0].bytes!=m.bytes()))return kIOReturnUnsupported;
+        out[i]={m.spans()[0].physical,m.bytes(),layoutOf(i).iova,m.mapping()};
     }
     return kIOReturnSuccess;
 }
