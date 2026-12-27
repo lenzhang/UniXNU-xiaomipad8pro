@@ -10,6 +10,10 @@ adapted from onepluspad-2pro-macos (github.com/yzddmr6/onepluspad-2pro-macos, BS
 contributors) at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/common/platform/KeyStoreStandIn.cpp and its
 KeyStoreHostFixture.h. KeyStoreConfig.h, KeyStoreBoard.h and tests/test_lifecycle.py, lifecycle.cpp and host_build.py are piano's.
 
+KeyStoreFileVault.h (SecureToken: 74..78, 84, 85), KeyStoreAcm.h (credentials for AppleCredentialManager) are adapted from the same
+file at the same commit. The commits they come from, and what each gave: NOTICE.full-keys-1227.md. The blobs are byte for byte the
+donor's formats. Their tests (tests/securetoken.cpp) are piano's.
+
 PianoKeyStore.cpp: piano's board functions for it (switch, identity, accounts, saved lock delay, census lines), following UniXNU-sheng's
 package/KeyStoreProbe.cpp (UniXNU-sheng 00ba909, BSD-2-Clause-Patent), as a kext of its own instead of kernel code.
 
@@ -28,9 +32,10 @@ Changed here (marked "UniXNU-piano"):
 - Unwrap answers kAksError only for a blob that does not verify. secd deletes a keychain item on that code (Apple's published
   SecKeybagSupport.c, SecItemDb.c), so a missing identity, a closed bag and a refused caller answer something else.
 - The device key is derived at each use. The upstream caches it in a static that another CPU could read half written.
-- The fv multiplexer (84) answers only op 0x1a (aks_fv_sidp_status) with DER SEQUENCE{OCTET STRING(21 zero bytes)}, the
-  unprovisioned SIDP status (Setup Assistant's init gate maps every other rc than 0/0xe00002e6 to its NO_OWNERS alert); every
-  other fv op of 84 (0x11 owner-exists, 0x1c, the FileVault stash path 7/8/0xc/0xd) stays refused.
+- The fv multiplexer (84) answers op 0x1a (aks_fv_sidp_status) for anyone with DER SEQUENCE{OCTET STRING(21 zero bytes)}, the
+  unprovisioned SIDP status (Setup Assistant's init gate maps every other rc than 0/0xe00002e6 to its NO_OWNERS alert). Op 3 binds a
+  SecureToken; 0x10 and 0x11 (grant ownership, owners exist) are 0xe00002e6, unsupported: only a Secure Enclave's LocalPolicy knows.
+  Every other fv op (0x1c, the FileVault stash path 7/8/0xc/0xd) stays refused.
 - The configuration (31, aks_get_configuration) is answered with the grace period only, DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
   ("require the password immediately"): the Lock Screen settings extension force-unwraps MobileKeyBag's GracePeriod and trapped
   on every opening; 0 is what loginwindow, sysadminctl and MKBScreenLockEnabled already act on without a configuration (macOS
@@ -46,11 +51,15 @@ Different from onepluspad-2pro-macos:
   opens an account that is locked; selector 12 opens nothing without a password.
 - A credential-manager context (selector 9's and "acmh" in 30) proves nothing here and is refused.
 - The lock delay is a root-only file per account with two slots, not NVRAM, which is RAM on most units (docs/identity.md section 11).
-- SecureToken and FileVault operations (74..78, 84 except op 0x1a, 85) and reference keys (43) are not taken over: they would enrol
-  existing accounts and claim Secure Enclave keys on a machine without one.
+- SecureToken operations need the entitlement com.apple.keystore.filevault alone, as at the donor's last revision. The service says
+  so in its property SoftwareSecureToken. A lost identity answers kAksError there, as the donor's does.
+- Selectors 10 and 11 keep the older UniXNU blob format and key: every keychain item already saved stays readable.
+- Selector 23 stays open to every caller (donor: only with com.apple.keystore.device.uuid or keychain access).
 - An account with the empty password unlocks with it.
 
-What it does not do: the blob names no account, so accounts are kept apart by entitlement, user id and bag state, not by
+What the software keys are not: no volume is encrypted with a SecureToken, no key is in a Secure Enclave and none can be attested.
+
+What it does not do: a keychain blob names no account, so accounts are kept apart by entitlement, user id and bag state, not by
 cryptography; a locked screen leaves a logged-in account's keys usable; unlock attempts are not limited.
 
 Why piano needs it: macOS 27.3's widgets (WidgetRenderer through ChronoServices'
@@ -61,5 +70,6 @@ upstream's.
 
 The saved lock delay is /private/var/db/piano-keystore-lock-delay.<uid>. An earlier driver ignores it and the saved bags.
 
-The wrapped-blob format and the identity (unique-chip-id, the ADT's) must not change once keychain items exist: a different identity
-or format makes every item wrapped before it unreadable.
+The wrapped-blob format and the identity (unique-chip-id, the ADT's) must not change once keychain items exist: a different
+identity or format makes every item wrapped before it unreadable. SecureToken records depend on the same identity. Going back to a
+driver without 74..85 leaves records nobody can verify: switch the tokens off first (sysadminctl -secureTokenOff).

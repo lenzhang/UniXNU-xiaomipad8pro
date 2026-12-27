@@ -357,22 +357,25 @@ int main() {
         assert(client->externalMethod(sel, &h) == kIOReturnSuccess);
     }
     // UniXNU-piano: the bag, lock, password (2..6, 8, 9, 12, 13, 15, 32) and internal state (142) calls need an entitlement this
-    // client does not have, and a configuration change (30) its arguments. FileVault key creation/size/protection (74, 76, 78), fs
-    // migration / signing key (49), unload-session-bags (55), 42, 102 and 169 (ram1-0408 census, 27.3) stay unanswered.
-    for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 15u, 32u, 142u}) {
+    // client does not have, and a configuration change (30) its arguments; the SecureToken calls (74..78, 84, 85) do too. fs migration /
+    // signing key (49), unload-session-bags (55), 42, 102 and 169 (ram1-0408 census, 27.3) stay unanswered.
+    for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 15u, 32u, 74u, 75u, 76u, 77u, 78u, 84u, 85u, 142u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnNotPermitted);
     }
     IOExternalMethodArguments change{nullptr, 0, nullptr, 0, nullptr, 0};
     assert(client->externalMethod(30, &change) == kIOReturnBadArgument);
-    for (uint32_t sel : {42u, 49u, 55u, 74u, 75u, 76u, 77u, 78u, 85u, 102u, 169u}) {
+    for (uint32_t sel : {42u, 49u, 55u, 102u, 169u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == (IOReturn)0xe00002bc);
     }
-    // UniXNU-piano: the fv multiplexer (84) answers only op 0x1a (aks_fv_sidp_status) with the unprovisioned SIDP status, DER
+    // UniXNU-piano: the fv multiplexer (84) answers anyone's op 0x1a (aks_fv_sidp_status) with the unprovisioned SIDP status, DER
     // SEQUENCE(0x17){ OCTET STRING(0x15) } of 21 zero bytes, what the SEP returns unprovisioned (Setup Assistant's init gate
     // forgives only rc 0/0xe00002e6; a short output buffer decodes the same because the caller pre-zeroes its slots).
     {
+        MockTask fileVault{{"com.apple.keystore.filevault"}, false};
+        IOUserClient *vault = nullptr;
+        assert(base->newUserClient(&fileVault, &fileVault, 0, nullptr, &vault) == kIOReturnSuccess && vault);
         uint64_t fvIn[4] = {0x1a, 0, 0, 0};   // the wire: { op, param, bufferEnd, 0 }
         uint8_t reply[25];
         memset(reply, 0xaa, sizeof reply);   // every one of the 25 bytes must be written
@@ -387,14 +390,17 @@ int main() {
         assert(client->externalMethod(84u, &small) == kIOReturnSuccess);
         IOExternalMethodArguments none{fvIn, 4, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(84u, &none) == kIOReturnSuccess);
-        // Every other fv op (0x11 owner-exists, 0x1c, the stash path 7/8/0xc/0xd, and any op, 0 scalars included) stays refused.
+        // Every other fv op is refused without the FileVault entitlement; with it, ownership (0x10, 0x11) is unsupported and the
+        // stash path (7, 8, 0xc, 0xd) and the rest get the no-connection code.
         for (uint64_t op : {0x11u, 0x1cu, 7u, 8u, 0xcu, 0xdu, 0u, 0x1bu}) {
             uint64_t other[1] = {op};
             IOExternalMethodArguments refused{other, 1, nullptr, 0, reply, sizeof reply};
-            assert(client->externalMethod(84u, &refused) == (IOReturn)0xe00002bc);
+            assert(client->externalMethod(84u, &refused) == kIOReturnNotPermitted);
+            assert(vault->externalMethod(84u, &refused) == (IOReturn)(op == 0x11 ? 0xe00002e6 : 0xe00002bc));
         }
         IOExternalMethodArguments noScalar{nullptr, 0, nullptr, 0, reply, sizeof reply};
-        assert(client->externalMethod(84u, &noScalar) == (IOReturn)0xe00002bc);
+        assert(vault->externalMethod(84u, &noScalar) == (IOReturn)0xe00002bc);
+        vault->release();
     }
     uint8_t buffer[0x1000];
     for (uint32_t want : {0u, 1u}) {   // the daemon's own bag, and the screen (-6) nobody has unlocked yet
@@ -424,7 +430,7 @@ int main() {
     }
     in[0] = 0;
     // Everything else gets the no-connection code; so does a missing argument block.
-    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 73u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002bc);
     }
@@ -641,7 +647,7 @@ int main() {
     AppleKeyStore failed;
     failed.baseOK = false;
     assert(!failed.start(nullptr) && !failed.publications && !failed.properties);
-    for (unsigned which : {1u, 2u}) {
+    for (unsigned which : {1u, 2u, 3u}) {
         AppleKeyStore propertyFailure;
         propertyFailure.failProperty = which;
         assert(!propertyFailure.start(nullptr));
@@ -662,7 +668,7 @@ int main() {
         package.mkdir(parents=True)
         for source in PACKAGE.glob("*.h"):
             shutil.copy(source, package)
-        texts = {file: (PACKAGE / file).read_text() for file in ("NativeKeyStoreEvents.cpp", "KeyStoreDer.h")}
+        texts = {file: (PACKAGE / file).read_text() for file in ("NativeKeyStoreEvents.cpp", "KeyStoreDer.h", "KeyStoreCall.h")}
         for file, old, new in edits:
             assert texts[file].count(old) == 1, f"mutant {name}: text found {texts[file].count(old)} times"
             texts[file] = texts[file].replace(old, new)
@@ -680,7 +686,7 @@ int main() {
             each.result()
         if "--mutants" in sys.argv[1:]:
             # Each mutant: (name, [(file, text, replacement)]). Each must build and fail.
-            driver, der = "NativeKeyStoreEvents.cpp", "KeyStoreDer.h"
+            driver, der, io = "NativeKeyStoreEvents.cpp", "KeyStoreDer.h", "KeyStoreCall.h"
             reply = 'encodeSet(entries + 1, 1, out, capacity);'
             shape = "BadArgument;\n        uint32_t uid = 0;\n        int64_t delay = 0;"
             mutants = [
@@ -690,16 +696,15 @@ int main() {
                 ("screen lock off", [(driver, "kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 0x7fffffff;")]),
                 ("adds cf=1", [(driver, reply, "encodeSet(entries, 2, out, capacity);")]),
                 ("selector 33", [(driver, "kSelConfiguration = 31;", "kSelConfiguration = 33;")]),
-                ("SEQUENCE for SET", [(der, "w.put(0x31); w.len(total);", "w.put(0x30); w.len(total);")]),
+                ("SEQUENCE for SET", [(der, "w.put(0x31); w.len(total);\n    for", "w.put(0x30); w.len(total);\n    for")]),
                 ("non-minimal INTEGER", [(der, "while (start < 7 && raw", "while (start < 6 && raw")]),
-                ("no prepare", [(driver, "IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;")]),
-                ("no complete", [(driver, "out->complete(kIODirectionIn);", "")]),
-                ("short copy accepted", [(driver, "if (written != n) return kIOReturnIOError;", "(void)written;")]),
-                ("no descriptor bound", [(driver, "if (n > out->getLength()) return kIOReturnNoSpace;", "")]),
-                ("no in-band bound", [(driver, "if (!args->structureOutput || n > args->structureOutputSize)", "if (!args->structureOutput)")]),
+                ("no prepare", [(io, "IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;")]),
+                ("no complete", [(io, "out->complete(kIODirectionIn);", "")]),
+                ("short copy accepted", [(io, "if (written != n) return kIOReturnIOError;", "(void)written;")]),
+                ("no descriptor bound", [(io, "if (n > out->getLength()) return kIOReturnNoSpace;", "")]),
+                ("no in-band bound", [(io, "if (!args->structureOutput || n > args->structureOutputSize)", "if (!args->structureOutput)")]),
                 ("request shape unchecked", [(driver, "if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) return kIOReturn" + shape,
                                               "if (args->scalarInputCount > 2) return kIOReturn" + shape)]),
-                ("reference keys answered", [(driver, "case kSelCacheFlow:\n", "case kSelCacheFlow: case 43:\n")]),
             ]
             results = [jobs.submit(survives, number, *mutant) for number, mutant in enumerate(mutants)]
             survivors = [mutant[0] for mutant, result in zip(mutants, results) if result.result()]

@@ -15,7 +15,7 @@
 //   locked  the screen lock MobileKeyBag reports, with the lock delay. Closed keys and a locked screen are not the same thing: the
 //           screen lock leaves the keys of a logged-in account available to its background services.
 #pragma once
-#include "KeyStoreCrypto.h"
+#include "KeyStoreCall.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -24,8 +24,6 @@
 #include <mach/mach_time.h>
 
 namespace pianoaks {
-constexpr IOReturn kAksError = (IOReturn)0xe00002bc;      // what libaks reports itself when the connection is missing
-constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;   // kIOReturnNotFound: no such bag
 constexpr uint32_t kMinUserUid = 500, kMaxUserUid = 0x7fffffff;
 constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kDeviceHandle = -3, kAnyCallerDeviceHandle = -6;
 constexpr uint32_t kLockStateChangedMessage = 0xe3ffd00d, kFirstUnlockMessage = 0xe3ffd00f;   // AppleSEPKeyStore's

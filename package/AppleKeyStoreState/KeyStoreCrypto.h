@@ -2,8 +2,8 @@
 // Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.
 // Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 // Hashing for AppleKeyStoreState. Sha256 is NativeKeyStoreEvents.cpp's own (self-contained, so wrapping does not depend on when
-// the kernel's crypto provider registers). wipe, equalBytes and PBKDF2-HMAC-SHA512 are adapted from onepluspad-2pro-macos's
-// KeyStoreStandIn.cpp (UPSTREAM); PBKDF2 uses libkern's SHA-512, whose speed decides how long an unlock takes.
+// the kernel's crypto provider registers). wipe, equalBytes, HMAC-SHA256 and PBKDF2-HMAC-SHA512 are adapted from
+// onepluspad-2pro-macos's KeyStoreStandIn.cpp (UPSTREAM); PBKDF2 uses libkern's SHA-512, whose speed decides how long an unlock takes.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -96,6 +96,22 @@ public:
             for (unsigned j = 0; j < 4; ++j) out[i * 4 + j] = (uint8_t)(h[i] >> (24 - 8 * j));
     }
 };
+
+struct Bytes { const uint8_t *data = nullptr; size_t length = 0; };
+// HMAC-SHA256 (RFC 2104) of the parts, one after another, under a 32-byte key.
+inline void hmacSha256(const uint8_t key[32], const Bytes *parts, size_t count, uint8_t out[32]) {
+    uint8_t pad[64];
+    for (size_t i = 0; i < sizeof pad; ++i) pad[i] = (i < 32 ? key[i] : 0) ^ 0x36;
+    Sha256 inner, outer;
+    inner.update(pad, sizeof pad);
+    for (size_t i = 0; i < count; ++i) inner.update(parts[i].data, parts[i].length);
+    inner.final(out);
+    for (size_t i = 0; i < sizeof pad; ++i) pad[i] ^= 0x36 ^ 0x5c;
+    outer.update(pad, sizeof pad);
+    outer.update(out, 32);
+    outer.final(out);
+    wipe(pad, sizeof pad);
+}
 
 // inner and outer have absorbed the key's padded blocks.
 inline void hmacBlock(const SHA512_CTX &inner, const SHA512_CTX &outer, uint8_t block[SHA512_DIGEST_LENGTH]) {

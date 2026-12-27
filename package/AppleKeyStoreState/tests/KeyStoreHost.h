@@ -3,7 +3,7 @@
 // Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 // The host double AppleKeyStoreState's tests compile the driver against (host_build.py makes every kernel header it includes this
 // file). The IOKit part is AppleKeyStoreState 58e5461's, the kernel services, volume and directory reads are adapted from
-// onepluspad-2pro-macos's KeyStoreHostFixture.h (UPSTREAM). Everything in it is made up: tasks, accounts, time and files.
+// onepluspad-2pro-macos's KeyStoreHostFixture.h (UPSTREAM), with its credential manager. Everything in it is made up: tasks, accounts, time and files.
 #pragma once
 #include <CommonCrypto/CommonDigest.h>
 #include <atomic>
@@ -19,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #undef assert   // checks stay on in every build
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #e), abort()))
@@ -46,6 +47,7 @@ inline thread_local uint32_t gSessionUid = 0xffffffff;      // the audit session
 inline uint32_t kauth_getuid() { return gCallerUid; }
 inline void proc_selfname(char *name, int size) { snprintf(name, (size_t)size, "fixture"); }
 inline int proc_selfpid() { return 1; }
+inline void read_random(void *out, unsigned n) { arc4random_buf(out, n); }
 inline bool gCopyFails = false;
 inline int copyin(user_addr_t from, void *to, size_t n) {
     if (!from || gCopyFails) return 14;
@@ -139,7 +141,7 @@ public:
 class OSBoolean final : public OSObject { public: void release() override {} };
 inline OSBoolean gTrue;
 constexpr OSObject *kOSBooleanTrue = &gTrue;
-class OSDictionary {};
+class OSDictionary : public OSObject { public: std::string matches; };
 class OSData final : public OSObject {
 public:
     std::vector<uint8_t> bytes;
@@ -165,24 +167,35 @@ inline bool PE_parse_boot_argn(const char *name, void *value, int size) {
     return true;
 }
 enum IODirection { kIODirectionNone = 0, kIODirectionIn = 1, kIODirectionOut = 2 };
-// UniXNU-piano: the caller's memory for outputs above 4096 bytes (XNU's is_io_connect_method, unprepared). writeBytes copies only
-// into prepared (wired) memory and never past the end, as IOMemoryDescriptor.h requires; prepare/complete are counted.
+// UniXNU-piano: the caller's memory for inputs and outputs above 4096 bytes (XNU's is_io_connect_method, unprepared). The copies work
+// only on prepared (wired) memory and never past the end, as IOMemoryDescriptor.h requires; prepare/complete are counted.
 class IOMemoryDescriptor {
 public:
     uint8_t bytes[0x8000]; size_t length = 512;
+    IODirection direction = kIODirectionIn;   // the caller's output
     int wired = 0, prepares = 0, completes = 0;
     IOReturn prepareResult = kIOReturnSuccess;
     bool shortCopy = false;
+    static IOMemoryDescriptor *withAddress(void *address, IOByteCount n, IODirection direction) {
+        ++gAllocated;
+        auto *made = new IOMemoryDescriptor;
+        assert(n <= sizeof made->bytes);
+        memcpy(made->bytes, address, n);
+        made->length = n;
+        made->direction = direction;
+        return made;
+    }
+    void release() { --gAllocated; delete this; }
     size_t getLength() const { return length; }
-    IOReturn prepare(IODirection direction) {
-        assert(direction == kIODirectionIn);
+    IOReturn prepare(IODirection asked) {
+        assert(asked == direction);
         ++prepares;
         if (prepareResult != kIOReturnSuccess) return prepareResult;
         ++wired;
         return kIOReturnSuccess;
     }
-    IOReturn complete(IODirection direction) {
-        assert(direction == kIODirectionIn && wired > 0);
+    IOReturn complete(IODirection asked) {
+        assert(asked == direction && wired > 0);
         --wired; ++completes;
         return kIOReturnSuccess;
     }
@@ -192,12 +205,19 @@ public:
         memcpy(bytes + offset, p, n);
         return n;
     }
+    IOByteCount readBytes(IOByteCount offset, void *p, IOByteCount n) {
+        if (!wired || offset > length || n > length - offset) return 0;
+        if (shortCopy && n) --n;
+        memcpy(p, bytes + offset, n);
+        return n;
+    }
 };
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
     void *structureOutput; uint32_t structureOutputSize;
     IOMemoryDescriptor *structureOutputDescriptor = nullptr; uint32_t structureOutputDescriptorSize = 0;
     const void *structureInput = nullptr; uint32_t structureInputSize = 0;
+    IOMemoryDescriptor *structureInputDescriptor = nullptr;
 };
 struct IOExternalMethodDispatch {};
 class IOService;
@@ -220,8 +240,20 @@ public:
     virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch * = nullptr,
                                     OSObject * = nullptr, void * = nullptr) = 0;
 };
+class OSIterator : public OSObject {
+public:
+    OSObject *next = nullptr;
+    OSObject *getNextObject() { return std::exchange(next, nullptr); }
+    void free() override { --gAllocated; delete this; }
+};
 class IOService : public OSObject {
 public:
+    std::atomic<int> references{1};
+    void retain() { ++references; }
+    void release() override { if (!--references) free(); }
+    static OSDictionary *serviceMatching(const char *name) { auto *d = new OSDictionary; d->matches = name; return d; }
+    static OSIterator *getMatchingServices(OSDictionary *matching);
+    virtual IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
     bool baseOK = true;
     unsigned properties = 0, failProperty = 0, publications = 0, stops = 0;
     std::mutex messageMutex;
@@ -240,9 +272,32 @@ public:
     virtual void stop(IOService *) { ++stops; }
     bool setProperty(const char *, bool) { return ++properties != failProperty; }
     void registerService() { ++publications; }
-    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) = 0;
-    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) = 0;
+    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupported; }
+    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupported; }
 };
+// --- the credential manager: records the commands it gets ---
+struct AcmCall { std::string function; std::vector<uint8_t> command, context; };
+class MockCredentialManager final : public IOService {
+public:
+    bool present = true;
+    std::vector<AcmCall> calls;
+    size_t failsAt = 0;   // the command, counted from 1, that is refused
+    IOReturn callPlatformFunction(const char *function, bool wait, void *in, void *out, void *outLength, void *context) override {
+        const auto *command = static_cast<const IOMemoryDescriptor *>(in);
+        assert(wait && !out && !*static_cast<const uint32_t *>(outLength) && command->direction == kIODirectionOut);
+        const auto *c = static_cast<const uint8_t *>(context);
+        calls.push_back({function, {command->bytes, command->bytes + command->length}, {c, c + 32}});
+        return calls.size() == failsAt ? -6 : kIOReturnSuccess;
+    }
+};
+inline MockCredentialManager gCredentialManager;
+inline OSIterator *IOService::getMatchingServices(OSDictionary *matching) {
+    ++gAllocated;
+    auto *found = new OSIterator;
+    if (matching->matches == "AppleCredentialManager" && gCredentialManager.present) found->next = &gCredentialManager;
+    return found;
+}
+
 
 // --- libkern's SHA-512 ---
 constexpr size_t SHA512_DIGEST_LENGTH = CC_SHA512_DIGEST_LENGTH, SHA512_BLOCK_LENGTH = CC_SHA512_BLOCK_BYTES;

@@ -2,8 +2,10 @@
 // Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.
 // Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 // The DER dictionary libaks exchanges: SET { SEQUENCE { UTF8String key, value } ... }. The writer is NativeKeyStoreEvents.cpp's;
-// signed integers (a user's bag handle is -uid) and the reader follow onepluspad-2pro-macos's KeyStoreStandIn.cpp (UPSTREAM).
+// signed integers (a user's bag handle is -uid), octet strings and the reader follow onepluspad-2pro-macos's KeyStoreStandIn.cpp
+// (UPSTREAM).
 #pragma once
+#include "KeyStoreCrypto.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -12,8 +14,20 @@ namespace pianoaks {
 struct DerWriter {
     uint8_t *p; size_t cap, n = 0; bool ok = true;
     void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
-    void len(size_t l) { if (l < 0x80) put((uint8_t)l); else { put(0x81); put((uint8_t)l); } }   // entries stay below 256 bytes
+    void put(const uint8_t *bytes, size_t count) {
+        if (count > cap - n) { ok = false; return; }
+        if (count) memcpy(p + n, bytes, count);
+        n += count;
+    }
+    static size_t width(size_t l) { return l < 0x80 ? 1 : l < 0x100 ? 2 : 3; }
+    void len(size_t l) {   // up to 0xffff, as derHeader reads
+        if (l > 0xffff) ok = false;
+        if (l >= 0x100) { put(0x82); put((uint8_t)(l >> 8)); } else if (l >= 0x80) put(0x81);
+        put((uint8_t)l);
+    }
+    void item(uint8_t tag, const uint8_t *bytes, size_t count) { put(tag); len(count); put(bytes, count); }
 };
+inline size_t derSize(size_t content) { return 1 + DerWriter::width(content) + content; }
 // Smallest two's-complement big-endian INTEGER content.
 inline size_t derIntegerContent(int64_t v, uint8_t out[8]) {
     uint8_t raw[8];
@@ -25,23 +39,26 @@ inline size_t derIntegerContent(int64_t v, uint8_t out[8]) {
     while (start < 8) out[n++] = raw[start++];
     return n;
 }
-struct DerEntry { const char *key; int64_t value; };
+struct DerEntry { const char *key; int64_t value; Bytes octets = {}; };   // an INTEGER, or an OCTET STRING when octets has data
+inline Bytes derEntryContent(const DerEntry &entry, uint8_t integer[8]) {
+    return entry.octets.data ? entry.octets : Bytes{integer, derIntegerContent(entry.value, integer)};
+}
 inline size_t derEntryBody(const DerEntry &entry) {
     uint8_t c[8];
-    return (2 + strlen(entry.key)) + (2 + derIntegerContent(entry.value, c));
+    return derSize(strlen(entry.key)) + derSize(derEntryContent(entry, c).length);
 }
 // Returns the length, or 0 when the buffer is too small.
 inline size_t encodeSet(const DerEntry *entries, size_t count, uint8_t *out, size_t capacity) {
     size_t total = 0;
-    for (size_t e = 0; e < count; ++e) total += 2 + derEntryBody(entries[e]);
+    for (size_t e = 0; e < count; ++e) total += derSize(derEntryBody(entries[e]));
     DerWriter w{out, capacity};
     w.put(0x31); w.len(total);
     for (size_t e = 0; e < count; ++e) {
         uint8_t c[8];
-        const size_t kl = strlen(entries[e].key), il = derIntegerContent(entries[e].value, c);
+        const Bytes content = derEntryContent(entries[e], c);
         w.put(0x30); w.len(derEntryBody(entries[e]));
-        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)entries[e].key[i]);
-        w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
+        w.item(0x0c, (const uint8_t *)entries[e].key, strlen(entries[e].key));
+        w.item(entries[e].octets.data ? 0x04 : 0x02, content.data, content.length);
     }
     return w.ok ? w.n : 0;
 }
@@ -69,6 +86,55 @@ inline bool derKeyIs(const uint8_t *key, size_t length, const char *name) {
     return length == strlen(name) && !memcmp(key, name, length);
 }
 
+// An INTEGER's contents, in their only DER form.
+inline bool derInteger(const Bytes &content, int64_t &value) {
+    const uint8_t *p = content.data;
+    const size_t n = content.length;
+    if (!n || n > 8 || (n > 1 && ((p[0] == 0 && !(p[1] & 0x80)) || (p[0] == 0xff && (p[1] & 0x80))))) return false;
+    uint64_t v = (p[0] & 0x80) ? ~(uint64_t)0 : 0;
+    for (size_t i = 0; i < n; ++i) v = v << 8 | p[i];
+    value = (int64_t)v;
+    return true;
+}
+struct DerItem {
+    Bytes key, content, whole;   // whole: the value with its tag and length
+    uint8_t tag = 0;
+    bool is(const char *name) const { return derKeyIs(key.data, key.length, name); }
+};
+// Steps through a dictionary from at = 0. False at its end and at the first malformed entry: it was well formed when at has then
+// reached its length.
+inline bool derNext(const Bytes &dictionary, size_t &at, DerItem &item) {
+    const uint8_t *p = dictionary.data;
+    const size_t n = dictionary.length;
+    size_t next = at, length = 0;
+    uint8_t tag = 0;
+    if (!next && (!p || !derHeader(p, n, next, tag, length) || tag != 0x31 || next + length != n)) return false;
+    if (next == n) { at = n; return false; }
+    if (!derHeader(p, n, next, tag, length) || tag != 0x30) return false;
+    const size_t end = next + length;
+    if (!derHeader(p, end, next, tag, length) || tag != 0x0c || !length) return false;
+    item.key = {p + next, length};
+    const size_t value = next += length;
+    if (!derHeader(p, end, next, item.tag, length) || next + length != end) return false;
+    item.content = {p + next, length};
+    item.whole = {p + value, end - value};
+    at = end;
+    return true;
+}
+
+// SEQUENCE { OCTET STRING, ... } of exactly COUNT items, over all n bytes: what libaks's aks_fv_* calls send.
+inline bool derOctetSequence(const uint8_t *p, size_t n, Bytes *items, size_t count) {
+    size_t at = 0, length = 0;
+    uint8_t tag = 0;
+    if (!p || !derHeader(p, n, at, tag, length) || tag != 0x30 || at + length != n) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!derHeader(p, n, at, tag, length) || tag != 0x04) return false;
+        items[i] = {p + at, length};
+        at += length;
+    }
+    return at == n;
+}
+
 // What aks_set_configuration sends for MKBDeviceSetGracePeriod: "gp" (INTEGER) and, when the caller has one, the password "p" or a
 // credential-manager context "acmh" (OCTET STRING), which nothing here can check. An empty "p" is no password.
 struct ConfigChange {
@@ -78,35 +144,21 @@ struct ConfigChange {
     size_t passwordLength = 0;
 };
 inline bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change) {
-    size_t at = 0, length = 0;
-    uint8_t tag = 0;
-    if (!derHeader(p, n, at, tag, length) || tag != 0x31 || at + length != n) return false;
-    while (at < n) {
-        if (!derHeader(p, n, at, tag, length) || tag != 0x30) return false;
-        const size_t end = at + length;
-        size_t keyLength = 0, valueLength = 0;
-        uint8_t valueTag = 0;
-        if (!derHeader(p, end, at, tag, keyLength) || tag != 0x0c) return false;
-        const uint8_t *key = p + at;
-        at += keyLength;
-        if (!derHeader(p, end, at, valueTag, valueLength) || at + valueLength != end) return false;
-        const uint8_t *value = p + at;
-        at = end;
-        if (derKeyIs(key, keyLength, "gp")) {
-            if (change.hasGracePeriod || valueTag != 0x02 || !valueLength || valueLength > 8) return false;
-            uint64_t v = (value[0] & 0x80) ? ~(uint64_t)0 : 0;
-            for (size_t i = 0; i < valueLength; ++i) v = v << 8 | value[i];
-            change.gracePeriod = (int64_t)v;
+    DerItem item;
+    size_t at = 0;
+    while (derNext({p, n}, at, item)) {
+        if (item.is("gp")) {
+            if (change.hasGracePeriod || item.tag != 0x02 || !derInteger(item.content, change.gracePeriod)) return false;
             change.hasGracePeriod = true;
-        } else if (derKeyIs(key, keyLength, "p")) {
-            if (change.password || valueTag != 0x04) return false;
-            if (valueLength) { change.password = value; change.passwordLength = valueLength; }
-        } else if (derKeyIs(key, keyLength, "acmh")) {
-            if (valueTag != 0x04) return false;
+        } else if (item.is("p")) {
+            if (change.password || item.tag != 0x04) return false;
+            if (item.content.length) { change.password = item.content.data; change.passwordLength = item.content.length; }
+        } else if (item.is("acmh")) {
+            if (item.tag != 0x04) return false;
         } else {
             change.hasOther = true;
         }
     }
-    return true;
+    return at && at == n;
 }
 }  // namespace pianoaks
