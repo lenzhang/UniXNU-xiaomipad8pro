@@ -2140,10 +2140,10 @@ void PianoBluetooth::run()
       transportResult();
     }
     fPowerRequest = false;
-    // Without the old launcher there is no user-space wait for firmware.
-    // Match the stock jobs only once setup has succeeded. Matching can
+    // The stock jobs match the radio, so it appears once the firmware is there and the first set-up has ended. After a failed
+    // set-up too: a daemon's open starts the next one, and without the radio there would be none before a restart. Matching can
     // invoke clients, so do it outside the UART owner's lock.
-    if (!published && fTransport && !fBootError && gB.up && !hwCancelled(nullptr)) {
+    if (!published && fTransport && (fBootError || gB.up) && !hwCancelled(nullptr)) {
       published = true;
       IOLockUnlock(fLock);
       fRadio->registerService();
