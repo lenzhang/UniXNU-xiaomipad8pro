@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: MIT
+/* A fault from the watchdog's look to what each client's fence says, over the driver's own code: A830Recovery and A830PowerState (the
+ * register model of A830PowerFakes.h), the publish shell's gate, plan and end (recovery_methods.inc is that part of
+ * NativeAdrenoPublish.cpp, word for word), A830Fence, and the submit object, VM and four rings of SubmitRig.h. The operations between them
+ * are Adreno830Start.cpp's ropGate, ropPlan, ropOverdue and opCpStart. */
+#include "A830PowerFakes.h"
+#include "A830Fence.h"
+#include "A830Irq.h"
+#include "SubmitRig.h"
+#include "../../../include/PianoDisplayProducer.h"
+#include "NativeAdrenoPublish.h"
+#include "NativeAdrenoFrameLedger.h"
+#include "A830Qualification.h"
+#include "A830Smmu.h"
+#include "A830SmmuModel.h"
+#include <array>
+
+volatile uint32_t adreno830_ext_inflight=0;
+volatile uint64_t adreno830_gap_event_wakes=0,adreno830_gap_slice_wakes=0,adreno830_gap_wait_max_us=0,adreno830_gap_irq_missed=0;
+volatile uint32_t adreno830_gap_jobs_peak=0;
+NativeAdrenoFrameLedger native_adreno_frame_ledger;
+void adreno830_status_irq_off(uint32_t) {}
+extern "C" IOReturn armcpu_spi_mask(uint32_t,bool) {return kIOReturnSuccess;}
+
+namespace {
+/* ---- what the shell's part needs of the rest of the shell ---- */
+struct IOLock {bool held=false;};
+void IOLockLock(IOLock *lock) {CHECK(!lock->held);lock->held=true;}
+void IOLockUnlock(IOLock *lock) {CHECK(lock->held);lock->held=false;}
+void IOLockWakeup(IOLock *,void *,bool) {}
+struct CoreBox {
+    struct {uint32_t id=0;uint32_t context() const {return id;}} core;
+    NativeAdrenoStatus status;
+    char name[20]{};
+    int pid=0;
+};
+struct Client {
+    CoreBox own;
+    bool gone=false;
+    CoreBox *box() {return &own;}
+    const CoreBox *box() const {return &own;}
+    bool closing() const {return gone;}
+};
+struct Places {
+    struct Place {Client *connection=nullptr;};
+    std::array<Place,4> place;
+    template<class F> void each(F f) {for(unsigned s=0;s<place.size();++s)if(place[s].connection)f(s,place[s]);}
+    Client *connection(unsigned slot) {return place[slot].connection;}
+};
+struct Published {
+    bool published=true;
+    NativeAdrenoSubmit *submit=nullptr;
+    IOLock *lock=nullptr;
+    Places places;
+    Client *kernel_client=nullptr;
+    CoreBox *kernel_orphan=nullptr;
+    NativeAdrenoRecoveryGate gate;
+    uint64_t recoveryStartUs=0,logWindowUs=0;
+    uint32_t eventSequence=0,windowLines=0,eventReplayed=0,eventRerun=0;
+    int culpritPid=0;
+    char culpritName[20]{},lastRecovery[224]{};
+    pianodisplay::Epoch displayEpoch;
+} g;
+CoreBox *slotBox(unsigned s) {return g.places.place[s].connection?g.places.place[s].connection->box():nullptr;}
+bool isRenderServer(const char *name,size_t) {return !std::strcmp(name,"WindowServer");}
+NativeAdrenoClientRecord records[4];
+NativeAdrenoClientRecord *clientRecord(const char *name)
+{
+    for(auto &record:records) {
+        if(!record.name[0])strlcpy(record.name,name,sizeof record.name);
+        if(NativeAdrenoClientRecordIs(record,name))return &record;
+    }
+    return nullptr;
+}
+bool lost() {return g.gate.deviceLost();}
+uint64_t nowUs() {return gEnv.now/1000;}
+unsigned reaps;
+unsigned reapOrphans() {++reaps;return 0;}
+struct {unsigned count=0;void recordRecovery(uint64_t,uint64_t) {++count;}} native_adreno_surface_fence_table;
+void IOLog(const char *,...) {}
+}
+volatile uint32_t native_adreno_fault_stats[8],native_adreno_hang_culprits[5];
+extern "C" void boot_progress_gpu_event(const char *) {}
+#include "recovery_methods.inc"
+
+namespace {
+A830PowerState gPower;
+A830Recovery gRecovery;
+enum : uint32_t {WS=0,App=1,Peer=2};
+/* CX goes off under a recovery (the GMU did not stop): the SMMU's registers are gone, with the faults they held. */
+struct SmmuCx {
+    A830SmmuModel model;
+    A830SmmuHostPlatform irq;
+    A830Smmu smmu;
+};
+struct World {
+    SubmitRig rig;
+    SmmuCx *cx=nullptr;
+    A830Fence *fence=new A830Fence;                    /* its thread call stays with the program */
+    IOLock lock;
+    Client client[3];
+
+    explicit World(SmmuCx *smmu=nullptr):cx(smmu)
+    {
+        resetAll();
+        g=Published{};
+        g.submit=rig.submit.get();g.lock=&lock;
+        const char *const names[]={"WindowServer","Hog","Bench"};
+        for(uint32_t c=0;c<3;++c) {
+            client[c].own.core.id=100+c;client[c].own.pid=int(500+c);
+            strlcpy(client[c].own.name,names[c],sizeof client[c].own.name);
+            g.places.place[c].connection=&client[c];
+        }
+        for(auto &record:records)record={};
+        for(auto &count:native_adreno_hang_culprits)count=0;
+        reaps=0;native_adreno_surface_fence_table.count=0;
+        A830FenceConfig config{};
+        config.line=&rig.submit->line();config.memptrs=rig.cp.memptrs(0);
+        CHECK(!fence->start(config));
+
+        A830PowerOps ops=gPowerOps;
+        ops.context=this;
+        ops.cpStart=[](void *c,uint16_t *step) {
+            const IOReturn result=opCpStart(nullptr,step);
+            if(!result)self(c).rig.cp.restart();
+            return result;
+        };
+        ops.lastSubmitted=[](void *c) {return self(c).rig.submit->line().lastSubmitted()+self(c).rig.cp.rings.submitted();};
+        ops.retired=[](void *c) {return self(c).rig.submit->line().lowWater()+self(c).rig.cp.rings.retired();};
+        if(cx) {
+            ops.prepareCxCollapse=[](void *) {return gOps.hit("prepareCxCollapse");};
+            ops.cxPowerOff=[](void *c,uint32_t *warnings) {
+                SmmuCx &cx=*self(c).cx;
+                cx.smmu.suspendFaults();
+                CHECK(!cx.irq.lines[0].enabled && !cx.irq.lines[1].enabled);
+                cx.model.powered=false;
+                cx.irq.deliverPending(710);cx.irq.deliverPending(712);
+                return opPowerOff(nullptr,warnings);
+            };
+            ops.cxPowerOn=[](void *c) {
+                SmmuCx &cx=*self(c).cx;
+                CHECK(!cx.model.powered && !cx.irq.lines[0].enabled && !cx.irq.lines[1].enabled);
+                cx.model.boot(51);
+                return opPowerOn(nullptr);
+            };
+            ops.smmuRestore=[](void *c) {
+                SmmuCx &cx=*self(c).cx;
+                cx.irq.deliverPending(710);cx.irq.deliverPending(712);   /* must ignore the cold registers */
+                CHECK(!cx.smmu.irqCount(0) && !cx.smmu.irqCount(2));
+                return opSmmu(nullptr)?kIOReturnIOError:cx.smmu.restore();
+            };
+        }
+        A830RecoveryOps recovery=gRecoveryOps;
+        recovery.context=this;
+        recovery.gate=[](void *c,uint8_t gate,uint8_t cause) {
+            opGate(nullptr,gate,cause);
+            if(gate==A830GateRecovering) {native_adreno_recovery_begin();self(c).rig.cp.rings.stop();}
+            else native_adreno_recovery_end(gate==A830GateOpen,cause,&gRecovery.snapshot());
+        };
+        recovery.snapshot=[](void *c,A830HangSnapshot *s) {gOps.hit("snapshot");s->standing=self(c).rig.submit->standing();};
+        recovery.plan=[](void *c,bool blame,uint32_t *replayed) {
+            gOps.blamed.push_back(blame);gOps.hit("plan");
+            self(c).rig.cp.rings.wipe();
+            self(c).rig.cp.hang_at=0;self(c).rig.cp.slow_switch=false;self(c).rig.cp.drops=0;
+            return native_adreno_recovery_plan(blame,replayed,gRecovery.snapshot().clientExitFaultFence());
+        };
+        recovery.cancelledJobs=[](void *c) {return self(c).rig.submit->hasCancelledJobs();};
+        recovery.overdue=[](void *c) {
+            const A830Rings &rings=self(c).rig.cp.rings;
+            return rings.failed() || rings.overdue(a830Now());
+        };
+        CHECK(!gPower.init(A830PowerConfig{},gIo,gPowerEnv,ops) && !gRecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,ops,recovery,&gPower));
+        gPower.start(4,3);
+        shading(true);
+    }
+    ~World() {fence->stopWatchdog();}
+    static World &self(void *c) {return *static_cast<World *>(c);}
+    static void shading(bool on) {gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=on?A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP:0;}
+    NativeAdrenoStatus &status(uint32_t c) {return client[c].own.status;}
+    uint32_t job(uint32_t c,uint32_t queue,uint32_t n) {return rig.job(c,queue,n,&status(c));}
+    IOReturn refused(uint32_t c,uint32_t n) {uint32_t fence=0;return rig.trySubmit(c,0,n,&fence,&status(c));}
+    /* What WaitFence tells this client. */
+    IOReturn answer(uint32_t c,uint32_t fence) {return rig.submit->wait(fence,nullptr,0,&status(c));}
+    /* The look of the service thread, every period, until it reports. */
+    bool found(unsigned looks=8)
+    {
+        for(unsigned i=0;i<looks;++i) {
+            gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=rig.cp.rptr();
+            if(gRecovery.watchdogTick(gEnv.now))return true;
+            gEnv.now+=250000000;
+        }
+        return false;
+    }
+    bool settled() {return rig.settled() && !lock.held && !g.gate.closed();}
+};
+
+/* The first queue of the App hangs, and WindowServer wants the GPU. The switch does not end, the look finds it, and that queue pays. */
+void oneQueuePays()
+{
+    World w;
+    w.rig.hangAt(1);
+    const uint32_t bad=w.job(App,0,1),behind=w.job(App,0,2),sibling=w.job(App,1,3),peer=w.job(Peer,0,4);
+    w.rig.cp.run();
+    CHECK(!w.found());                                 /* a shader is busy and nobody waits for the desktop */
+    const uint32_t frame=w.job(WS,0,5);
+    w.rig.cp.run();
+    CHECK(w.answer(WS,frame)==kIOReturnTimeout);
+    w.rig.cp.pass(A830Rings::SwitchNs);
+    CHECK(w.found(1) && gRecovery.pending());
+    gOps.during=[&](const std::string &op) {
+        /* From the gate to its opening nobody's wait ends and no job reaches a ring; the plan comes when the GPU is off. */
+        if(op=="gate:0")CHECK(w.rig.open(frame) && w.rig.open(peer));
+        if(op=="gmuForceOff")CHECK(g.gate.closed() && w.rig.open(bad) && gOps.count("plan")==0);
+        if(op=="gmuStart")CHECK(gOps.count("plan")==1 && w.rig.cp.ran.empty());
+    };
+    const unsigned placed=w.rig.placed;
+    CHECK(!gRecovery.runPending());
+    gOps.during=nullptr;
+    CHECK(w.rig.placed==placed+1);                     /* the governor hears of what goes on */
+    /* Of those that go on two were on a ring; the sibling was still in line. */
+    CHECK(gRecovery.stats().jobsFailed==2 && gRecovery.stats().jobsReplayed==2 && gRecovery.stats().recoveries==1);
+    CHECK(w.answer(App,bad)==NativeAdrenoAbiFenceDiscarded && w.answer(App,behind)==NativeAdrenoAbiFenceDiscarded);
+    w.rig.cp.run();
+    CHECK(!w.answer(WS,frame) && !w.answer(App,sibling) && !w.answer(Peer,peer));
+    CHECK(w.rig.ran(3)==1 && w.rig.ran(4)==1 && w.rig.ran(5)==1 && !w.rig.ran(1) && !w.rig.ran(2));
+    /* No connection of anybody's is over: a client compares its fault count, and its other queues go on. */
+    for(uint32_t c=0;c<3;++c)CHECK(!w.status(c).faults() && !w.status(c).contextLost() && w.status(c).suspends()==1);
+    CHECK(native_adreno_hang_culprits[0]==1 && native_adreno_hang_culprits[3]==App && clientRecord("Hog")->hangs==1);
+    char event[224];
+    native_adreno_recovery_event(event,sizeof event);
+    CHECK(std::strstr(event,"open") && std::strstr(event,"pid=501 name=Hog") && std::strstr(event,"replayed=2"));
+    const uint32_t next=w.job(App,0,6);                /* the queue itself, too */
+    w.rig.cp.run();
+    CHECK(!w.answer(App,next) && w.settled() && reaps==1 && native_adreno_surface_fence_table.count==1);
+}
+
+/* The governor hears of a job when the GPU gets it, whoever let it go. */
+void governor()
+{
+    World w;
+    w.job(App,0,1);w.job(App,0,2);
+    CHECK(w.rig.placed==2);
+    const uint32_t behind=w.job(App,0,3);              /* two on a ring are enough */
+    CHECK(w.rig.placed==2);
+    w.rig.cp.run();
+    CHECK(w.rig.placed==3 && !w.answer(App,behind) && w.settled());
+}
+
+/* A lost doorbell is nobody's fault: every job runs. The CP stands in the same job with idle cores twice: then it is that job. */
+void nobodyThenTheSameTwice()
+{
+    World w;
+    w.rig.cp.drops=~0u;
+    const uint32_t a=w.job(App,0,1),b=w.job(Peer,0,2);
+    CHECK(w.found(1) && !gRecovery.runPending() && gOps.blamed.back());   /* the cores say busy; no job had begun */
+    w.rig.cp.run();
+    CHECK(!w.answer(App,a) && !w.answer(Peer,b) && w.rig.ran(1)==1 && w.rig.ran(2)==1);
+    World::shading(false);
+    w.rig.hangAt(3);
+    const uint32_t c=w.job(App,0,3),d=w.job(App,1,4);
+    w.rig.cp.run();
+    CHECK(w.found() && !gRecovery.runPending() && !gOps.blamed.back());
+    CHECK(w.answer(App,c)==kIOReturnTimeout && !clientRecord("Hog")->hangs);
+    w.rig.hangAt(3);
+    w.rig.cp.run();
+    CHECK(w.found() && !gRecovery.runPending());
+    w.rig.cp.run();
+    CHECK(w.answer(App,c)==NativeAdrenoAbiFenceDiscarded && !w.answer(App,d) && !w.status(App).faults() && w.settled());
+}
+
+/* The program that hangs the GPU three times within a minute each gets no more of it. Everybody else keeps all they had, and
+ * WindowServer is never barred. */
+void barred()
+{
+    for(const uint32_t who:{uint32_t(App),uint32_t(WS)}) {
+        World w;
+        uint32_t n=0;
+        for(unsigned round=1;round<=NativeAdrenoHangLimit+1;++round) {
+            const bool over=who==App && round>NativeAdrenoHangLimit;
+            if(over) {CHECK(w.refused(App,++n)==NativeAdrenoReturnNotResponding);break;}
+            w.rig.hangAt(++n);
+            const uint32_t bad=w.job(who,0,n),sibling=w.job(who,1,++n),peer=w.job(Peer,0,++n);
+            w.rig.cp.run();
+            CHECK(!gRecovery.recover(A830FaultHang,round));
+            w.rig.cp.run();
+            CHECK(w.rig.gone(bad) && !w.answer(Peer,peer));
+            const bool last=who==App && round==NativeAdrenoHangLimit;
+            CHECK(last?w.rig.gone(sibling) && w.answer(App,sibling)==NativeAdrenoReturnNotResponding:!w.answer(who,sibling));
+            CHECK(w.status(who).contextLost()==last);
+            gEnv.now+=10000000000ull;
+        }
+        const uint32_t frame=w.job(WS,0,++n);
+        w.rig.cp.run();
+        CHECK(!w.answer(WS,frame) && w.settled() && !gRecovery.lost());
+        CHECK(clientRecord("WindowServer")->hangs==0);
+    }
+}
+
+/* However often the driver itself has to start the GPU again, every job runs and nobody loses anything. */
+void driverFaults()
+{
+    World w;
+    for(uint32_t i=0;i<12;++i) {
+        const uint32_t frame=w.job(WS,0,2*i+1),app=w.job(App,0,2*i+2);
+        CHECK(!gRecovery.recover(i%2?A830FaultGmu:A830FaultWptrFence,i));
+        w.rig.cp.run();
+        CHECK(!w.answer(WS,frame) && !w.answer(App,app));
+    }
+    CHECK(gRecovery.recoveries()==12 && !gRecovery.lost() && !w.status(WS).faults() && !w.status(App).faults() && w.settled());
+}
+
+/* A program goes while its shader runs, alone on the GPU, and the shader does not end: the tick has it ended, and what the others sent
+ * meanwhile runs. A job that ends by itself costs nobody a recovery. */
+void leaves()
+{
+    World w;
+    w.rig.hangAt(1);
+    const uint32_t bad=w.job(App,0,1);
+    w.rig.cp.run();
+    CHECK(w.rig.submit->cancelContext(101));
+    w.client[App].gone=true;
+    const auto tick=[&] {if(!w.rig.submit->tick())(void)adreno830_recovery_client_exit();w.rig.cp.run();};
+    for(unsigned i=0;i<4 && !gRecovery.recoveries();++i)tick();
+    CHECK(gRecovery.recoveries()==1 && gRecovery.stats().lastCause==A830FaultClientExit && w.rig.gone(bad));
+    CHECK(!clientRecord("Hog")->hangs && w.status(App).suspends()==1);
+    const uint32_t frame=w.job(WS,0,2),ends=w.job(Peer,0,3);
+    CHECK(w.rig.submit->cancelContext(102) || w.rig.ran(3) || w.rig.gone(ends));
+    for(unsigned i=0;i<4;++i)tick();
+    CHECK(gRecovery.recoveries()==1 && !w.answer(WS,frame) && w.settled());
+}
+
+/* The GPU does not start again: everybody is told so at once, and when a later try works the connections that are still there go on. */
+void lostAndBack()
+{
+    World w;
+    const uint32_t frame=w.job(WS,0,1),app=w.job(App,0,2);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnTimeout && gRecovery.lost() && lost() && w.fence->lost());
+    CHECK(w.answer(WS,frame)==NativeAdrenoReturnNotResponding && w.answer(App,app)==NativeAdrenoReturnNotResponding);
+    CHECK(w.refused(WS,3)==NativeAdrenoReturnNotResponding && w.status(WS).faults()==1 && w.status(Peer).faults()==1);
+    CHECK(NativeAdrenoOpenRefusal(lost(),0,0)==NativeAdrenoReturnNotResponding);
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now) && !gRecovery.lost() && !lost() && !w.fence->lost());
+    CHECK(w.rig.gone(frame) && w.rig.gone(app) && !w.rig.ran(1) && !w.rig.ran(2));
+    const uint32_t again=w.job(WS,0,4),peer=w.job(Peer,0,5);
+    w.rig.cp.run();
+    CHECK(!w.answer(WS,again) && !w.answer(Peer,peer) && w.settled());
+}
+
+/* Two programs drew into the same pages through mappings of their own. Each mapping and its pages stay until the job that uses them is
+ * over, whatever happened to the other's. */
+void sharedPages()
+{
+    World w;
+    NativeAdrenoVm &vm=w.rig.vm;
+    constexpr uint64_t writerVa=SubmitRig::Va+SubmitRig::Bytes+0x4000,readerVa=writerVa+0x4000;
+    const uint64_t page=fixture.next_physical;
+    const unsigned imports=fixture.imports_live;
+    NativeAdrenoMemory writer,reader;
+    fixture.task_range={reinterpret_cast<task_t>(0x77),0x20000000,page};
+    CHECK(!writer.importTask(fixture.task_range.task,0x20000000,4096,40,4096));
+    fixture.task_range={reinterpret_cast<task_t>(0x88),0x30000000,page};
+    CHECK(!reader.importTask(fixture.task_range.task,0x30000000,4096,40,4096));
+    fixture.task_range={};
+    CHECK(writer.spans()[0].physical==reader.spans()[0].physical);
+    uint64_t writerMap=0,readerMap=0;
+    CHECK(!vm.map(&writer,0,writerVa,3,0,2,&writerMap) && !vm.map(&reader,0,readerVa,3,0,2,&readerMap));
+    const auto put=[&](uint32_t c,uint64_t handle,uint64_t va) {
+        const NativeAdrenoSubmitBuffer ib={handle,va,64};
+        uint64_t pin=handle;
+        NativeAdrenoSubmitHandles *none=nullptr;
+        const NativeAdrenoSubmit::Pins pins={&pin,1,none};
+        uint32_t fence=0;
+        CHECK(!w.rig.submit->submit(&ib,1,c*NativeAdrenoSubmitRangeQueues,&fence,nullptr,100+c,NativeAdrenoRingSourceExternal,nullptr,
+            &w.status(c),{},nullptr,&pins));
+        return fence;
+    };
+    w.rig.cp.hang_at=uint32_t(writerVa>>8);
+    const uint32_t bad=put(App,writerMap,writerVa),good=put(Peer,readerMap,readerVa);
+    w.rig.cp.run();
+    CHECK(vm.unmap(writerMap)==kIOReturnBusy && vm.unmap(readerMap)==kIOReturnBusy);
+    gOps.during=[&](const std::string &op) {
+        /* The GPU may still write until it is off: nothing is let go before. */
+        if(op=="gmuForceOff")CHECK(vm.unmap(writerMap)==kIOReturnBusy && writer.release()==kIOReturnBusy);
+    };
+    CHECK(!gRecovery.recover(A830FaultHang,0));
+    gOps.during=nullptr;
+    CHECK(w.rig.gone(bad) && w.answer(Peer,good)==kIOReturnTimeout);
+    CHECK(!vm.unmap(writerMap) && !writer.release());
+    CHECK(vm.unmap(readerMap)==kIOReturnBusy && reader.release()==kIOReturnBusy && fixture.imports_live==imports+1);
+    w.rig.cp.run();
+    CHECK(!w.answer(Peer,good) && !vm.unmap(readerMap) && !reader.release() && fixture.imports_live==imports && w.settled());
+}
+
+/* The kernel's own connection has WindowServer's range: the same queue number of another context is another queue. */
+void kernelClient()
+{
+    for(const bool kernelHangs:{false,true}) {
+        World w;
+        CoreBox kernel;kernel.core.id=99;strlcpy(kernel.name,"kernel",sizeof kernel.name);
+        g.kernel_orphan=&kernel;
+        const auto put=[&](uint32_t context,const NativeAdrenoStatus &owner,uint32_t n) {
+            const NativeAdrenoSubmitBuffer ib={w.rig.handle,SubmitRig::Va+n*256,64};
+            uint32_t fence=0;
+            CHECK(!w.rig.submit->submit(&ib,1,0,&fence,nullptr,context,NativeAdrenoRingSourceRender,nullptr,&owner));
+            return fence;
+        };
+        w.rig.hangAt(1);
+        const uint32_t bad=kernelHangs?put(99,kernel.status,1):put(100,w.status(WS),1);
+        const uint32_t good=kernelHangs?put(100,w.status(WS),2):put(99,kernel.status,2);
+        w.rig.cp.run();
+        CHECK(!gRecovery.recover(A830FaultHang,0));
+        w.rig.cp.run();
+        CHECK(w.rig.gone(bad) && w.rig.ok(good) && w.rig.ran(2)==1 && w.settled());
+        CHECK(!w.status(WS).faults() && !kernel.status.faults());
+    }
+}
+
+/* The GMU does not stop, so CX goes off and on: both SMMU banks come back, their faults are told once, and only the hung job is lost. */
+void coldRestart()
+{
+    auto cx=std::make_unique<SmmuCx>();
+    World w(cx.get());
+    cx->model.boot(50);
+    auto config=A830SmmuBoardConfig(cx->model,cx->irq,&adreno830_status);
+    A830Smmu &smmu=cx->smmu;
+    CHECK(!smmu.init(config) && !smmu.survey(nullptr) && !smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
+    for(const auto route:{smmu.gmuStream(),smmu.gpuStream()}) {
+        const ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,uint64_t(route.cb+1)<<48|0x9a000000,0};
+        CHECK(!smmu.claimStream(route) && !smmu.programContext(route.cb,image,0x303,0,nullptr) && !smmu.routeStream(route));
+    }
+    const uint32_t done=w.job(WS,0,1);
+    w.rig.cp.run();
+    w.rig.hangAt(2);
+    const uint32_t bad=w.job(App,0,2);
+    w.rig.cp.run();
+    const uint32_t frame=w.job(WS,0,3);
+    gOps.fail["gmuForceOff"]=kIOReturnIOError;
+    cx->model.stallFault(0,2,0x10002000,0);
+    cx->model.fault(2,8,0x60003000,5);
+    CHECK(!gRecovery.recover(A830FaultWatchdog,0) && !gRecovery.lost());
+    CHECK(gOps.count("cxPowerOff")==1 && gOps.count("cxPowerOn")==1 && gOps.lastArgs.cxLost);
+    CHECK(cx->irq.lines[0].enabled && cx->irq.lines[1].enabled && smmu.routesIntact());
+    std::vector<A830SmmuFault> faults;
+    CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {static_cast<std::vector<A830SmmuFault> *>(out)->push_back(fault);},&faults)==2);
+    CHECK(faults[0].terminated && faults[0].far==0x10002000 && faults[1].cb==2 && faults[1].sid==5 && faults[1].far==0x60003000);
+    w.rig.cp.run();
+    CHECK(!w.answer(WS,done) && !w.answer(WS,frame) && w.rig.gone(bad) && !w.status(WS).faults() && w.settled());
+}
+
+/* A sensor fault only caps the clock: work goes on, and a program that leaves then costs no restart (which would not come up here). */
+void capped()
+{
+    World w;
+    A830Qualification guard;guard.init(&gPower,&gRecovery,true);guard.daily();
+    const uint32_t frame=w.job(WS,0,1);
+    guard.fault(A830QualSensor,gEnv.now);
+    CHECK(guard.reason()==A830QualSensor && adreno830_recovery_gate()==A830GateOpen && !gPower.acquire());
+    const uint32_t app=w.job(App,0,2);
+    gPower.release();
+    CHECK(w.rig.submit->cancelContext(101));
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    CHECK(!gRecovery.recoverClientExit() && !gOps.count("gmuForceOff") && !gRecovery.stats().recoveries);
+    w.rig.cp.run();
+    const uint32_t next=w.job(WS,0,3);
+    w.rig.cp.run();
+    CHECK(!w.answer(WS,frame) && !w.answer(WS,next) && (w.rig.gone(app) || !w.answer(App,app)) && w.settled() && !gRecovery.lost());
+    gPower.qualificationGuard(nullptr,nullptr);gPower.qualificationResume(nullptr,nullptr);
+}
+
+/* The fence numbers begin anew under a recovery and the GPU sleeps after it: every survivor's fence passes once, in either half. */
+void rolloverAndSleep()
+{
+    for(const uint64_t issued:{UINT64_C(0xfffffffd),UINT64_C(0xfffffffe),UINT64_C(0xffffffff)}) {
+        World w;
+        w.rig.submit->line().seed(issued);
+        w.rig.hangAt(1);
+        const uint32_t bad=w.job(App,0,1),frame=w.job(WS,0,2),peer=w.job(Peer,0,3);
+        CHECK(bad && frame && peer && (peer<bad || issued==0xffffffff));
+        w.rig.cp.run();
+        CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy);
+        gOps.during=[&](const std::string &op) {
+            if(op!="cpStart")return;
+            CHECK(w.rig.open(frame) && w.rig.open(peer) && !gPower.accessBegin(false));
+            A830PowerState::SuspendInfo info{};
+            CHECK(gPower.suspend(1000,&info)==A830ReturnNotResponding && !gPower.suspended());
+        };
+        CHECK(!gRecovery.recover(A830FaultHang,0));
+        gOps.during=nullptr;
+        w.rig.cp.run();
+        CHECK(w.rig.gone(bad) && !w.answer(WS,frame) && !w.answer(Peer,peer) && w.rig.ran(2)==1 && w.rig.ran(3)==1);
+        World::shading(false);
+        CHECK(!gPower.enterSlumber(A830SlumberFull) && gPower.phase()==A830PowerSlumber);
+        CHECK(!gPower.acquire() && gPower.phase()==A830PowerActive);
+        const uint32_t next=w.job(App,0,4);
+        gPower.release();
+        w.rig.cp.run();
+        CHECK(next==NativeAdrenoNextFence(peer) && !w.answer(App,next) && w.settled());
+    }
+}
+}
+
+int main()
+{
+    adreno830_profile_value=A830ProfileDesign;
+    oneQueuePays();
+    governor();
+    nobodyThenTheSameTwice();
+    barred();
+    driverFaults();
+    leaves();
+    lostAndBack();
+    sharedPages();
+    kernelClient();
+    coldRestart();
+    capped();
+    rolloverAndSleep();
+    std::printf("PASS: a fault through the recovery, the publish shell and four rings: one queue pays, nobody for a lost doorbell, a program "
+                "is barred after %u hangs, no number of driver faults loses the GPU, an endless job of a closed program, a loss and its end, shared pages, the "
+                "kernel's connection, a restart of CX, a capped clock, fences that begin anew and a sleep after the recovery\n",
+                unsigned(NativeAdrenoHangLimit));
+    return 0;
+}
