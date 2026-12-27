@@ -5,6 +5,11 @@
 # Pinned inputs of the volume, trust and ESP stages on Linux (docs/linux-build.md). The kernel, the kexts and the collection
 # take theirs from inputs.lock and linux-inputs.lock. Apple payloads are never vendored here: the IPSW stays a user-supplied input.
 
+[container]
+# The local tag of tooling/linux-build/Dockerfile. The suffix is the first 16 hex digits of the file's
+# SHA-256, so a changed recipe builds a new image. The installer is built in it (tooling/installer/build_inputs.py).
+image = "unixnu-piano-appleclang:0f61d2b0a3a4d40c"
+
 [apfsprogs]
 # mkapfs/apfsck run on the host (they only write/read a file); the commit the proven 27.3 line pins.
 git = "https://github.com/linux-apfs/apfsprogs"

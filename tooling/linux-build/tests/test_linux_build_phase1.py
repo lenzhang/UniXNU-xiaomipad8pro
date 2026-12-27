@@ -77,6 +77,10 @@ class LockSchema(unittest.TestCase):
                 if key == 'commit':
                     self.assertRegex(value, r'^[0-9a-f]{40}$', f'{table} {key}')
 
+    def test_the_installer_container_tag_follows_its_recipe(self):
+        recipe = hashlib.sha256((TOOLING / 'Dockerfile').read_bytes()).hexdigest()[:16]
+        self.assertTrue(LOCK['container']['image'].endswith(':' + recipe))
+
 
 class PreflightAggregation(unittest.TestCase):
     def setUp(self):

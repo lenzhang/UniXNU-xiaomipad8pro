@@ -131,7 +131,7 @@ class MadeDataVolume(unittest.TestCase):
         for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
             fixtures.write(inputs / 'apple/26C5035r' / name, b'')
         self.recipe = fixtures.write(self.tmp / 'recipe.toml', '[settings]\nuser = "local"\npassword = "hidden-word"\n')
-        self.settings = build_linux.Settings(inputs=inputs, output=self.tmp / 'out')
+        self.settings = build_linux.Settings(inputs=inputs, output=self.tmp / 'out', collection=fixtures.write(inputs / 'kc-k27-native.bin', b'kc'))
 
     def guest(self, tools, name, script, disks, log, extra=()):
         """The Data jobs for real; the SystemOS ones are not this test's."""
@@ -158,7 +158,7 @@ class MadeDataVolume(unittest.TestCase):
         """Plan and run as `build_linux.py build --stage apfs` does, up to the guest."""
         self.jobs = []
         self.settings.account = account
-        steps, _ = build_linux.stage_apfs(self.settings)
+        steps = build_linux.stage_apfs(self.settings)
         text = json.dumps([[str(a) for a in step.argv] for step in steps])
         plan = self.settings.output / 'apfs/apfs-plan.json'
         self.assertNotIn('hidden-word', text + plan.read_text())
