@@ -217,12 +217,17 @@ void firstBoot() {
     pass(120);
     assert(secd.state(-3) == 4 && login.call(8, {u64(-3)}) == kOK);
     service.announced();
-    pass(60);
+    pass(30);
+    assert(login.call(8, {u64(-3)}) == kOK);   // asking again does not start the delay again
+    pass(30);
     assert(service.announced() == Messages{kChanged} && secd.state(-3) == 5 && login.unlock(-3, "") == kDenied);
     // Sleep counts: the timer's clock stood still, the state asked at wake is locked, and the late timer does no harm.
-    assert(login.unlock(-3, kAlicePassword) == kOK && login.call(8, {u64(-3)}) == kOK);
-    pass(3600, true);
-    assert(login.unlock(-3, "") == kDenied && secd.state(-3) == 5);
+    for (bool stateFirst : {false, true}) {
+        assert(login.unlock(-3, kAlicePassword) == kOK && login.call(8, {u64(-3)}) == kOK);
+        pass(3600, true);
+        if (stateFirst) assert(secd.state(-3) == 5);
+        assert(login.unlock(-3, "") == kDenied && secd.state(-3) == 5);
+    }
     pass(3600);
     // Screen lock off keeps it unlocked, and lock-now (32) locks whatever the delay is.
     assert(login.unlock(-3, kAlicePassword) == kOK && login.setDelay(-3, 0x7fffffff, "") == kOK && login.call(8, {u64(-3)}) == kOK);
@@ -280,9 +285,10 @@ void interruptedSave() {
     Client login(service, gLoginWindow, 0);
     gSessionUid = kAlice;
     const std::string path = kDelay + "501";
-    for (int first : {0, 1}) {
+    for (int first : {0, 1, 2}) {   // the saves before: none, one, and both slots in use
         gVolume.files.erase(path);
         if (first) assert(login.setDelay(-3, 5, "") == kOK);
+        if (first == 2) assert(login.setDelay(-3, 60, "") == kOK);
         const std::pair<int64_t, bool> before = login.delay(-3);
         const std::vector<uint8_t> saved = first ? gVolume.files.at(path).bytes : std::vector<uint8_t>{};
         for (long cut = 0; cut < 64; ++cut) {
@@ -330,6 +336,7 @@ void isolation() {
     std::vector<uint8_t> blob, unused;
     const std::vector<uint8_t> aliceBag = newBag(daemon, kAlice), bobBag = newBag(daemon, kBob);
     // A process without the entitlement gets no key, no bag, no lock and no change, whoever runs it.
+    gSessionUid = kAlice;
     assert(alice.wrap(0, blob) == kOK);
     for (Client *c : {&plain, &plainRoot}) {
         for (int64_t bag : {0, -2, -3, -6, -501}) assert(c->unwrap(bag, blob) == kDenied && c->wrap(bag, unused) == kDenied);
@@ -347,7 +354,6 @@ void isolation() {
     assert(daemon.call(4, {u64(-502)}) == kOK && daemon.call(4, {u64(-501)}) == kOK);
     loadBag(daemon, kAlice, aliceBag);
     loadBag(daemon, kBob, bobBag);
-    gSessionUid = kAlice;
     assert(login.unlock(-502, kAlicePassword) == kDenied && login.unlock(-3, kAlicePassword) == kOK);
     assert(alice.state(-3) == 4 && bob.state(-3) == 1 && alice.unwrap(0, blob) == kOK && bob.unwrap(0, blob) == kDenied);
     gSessionUid = kBob;
