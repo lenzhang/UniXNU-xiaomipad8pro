@@ -42,7 +42,7 @@ def stage(picker):
         directory = Path.home() / "Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/novatek/piano"
     dest = picker / "touch"
     dest.mkdir(exist_ok=True)
-    for filename in ("controller.h", "pointer.c", "pointer.h"):
+    for filename in ("controller.h", "pointer.c", "pointer.h", "confirm.h"):
         shutil.copyfile(HERE / filename, dest / filename)
     (dest / "TouchFirmware.h").write_text(render_touch_firmware(directory))
     cal = os.environ.get("PIANO_TOUCH_CALIBRATION")

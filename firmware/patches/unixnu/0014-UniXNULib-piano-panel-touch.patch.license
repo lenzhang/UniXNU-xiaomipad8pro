@@ -1,0 +1,4 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Applies to package/UniXNUPkg of UniXNU/UniXNU at d830d23b0d19c9322d906c21afeca1d6c54aeffe with Piano patches 0001 through 0013.
+Origin: yzddmr6/onepluspad-2pro-macos firmware/boot-manager/unixnu-boot-manager.patch at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, originally for UniXNU/UniXNU at 47657585ad2b357de7d544e7bd94057d0cef6c13.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.

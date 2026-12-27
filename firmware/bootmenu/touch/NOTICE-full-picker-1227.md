@@ -21,3 +21,12 @@ BSD-2-Clause-Patent, reproduced in `firmware/bootmenu/touch/LICENSE`.
 
 PianoTouch protocol, orientation and contact tracking retain the provenance
 in `package/PianoTouch/UPSTREAM`, `NOTICE` and `LICENSE` in that directory.
+
+The confirmation thirds, key mapping and inactivity limit follow
+`firmware/boot-manager/PickerLogic.h` and
+`firmware/boot-manager/unixnu-boot-manager.patch` in the same donor at
+`8ba1bacd308cd8c9f370867ffa0f331450a854c4` (BSD-2-Clause-Patent).
+Piano destinations are `firmware/bootmenu/touch/confirm.h`,
+`firmware/bootmenu/uefi_picker_glue.c` and
+`firmware/patches/unixnu/0014-UniXNULib-piano-panel-touch.patch`.
+They use release selection and the existing ConIn and Pogo polling loop.
