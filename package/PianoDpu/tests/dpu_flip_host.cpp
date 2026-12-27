@@ -30,6 +30,7 @@
 #include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include "../../NativeGopDisplay/GopDirectScanout.h"
 #include "prepare_model.h"
+#include "../../PianoA830/adreno830/A830Regs.h"   // how the GPU that writes the tiles is set up
 
 using namespace pianodpu;
 using namespace pianodpu::flip;
@@ -208,8 +209,15 @@ struct SmmuModel {
 };
 
 // --------------------------------------------------------------------------------------------------------------- the DPU
+// MDSS top as it has to be to read what that GPU wrote (msm_mdss_6x_setup_ubwc's fields).
+constexpr std::pair<uint32_t, uint32_t> kGpuTiles[] = {
+  {0x144, A830_UBWC_SWIZZLE | 1u << 3 | A830_UBWC_HBB << 4 | (A830_MIN_ACCESS_LENGTH == 64 ? 1u << 8 : 0) | A830_UBWC_MACROTILE_MODE << 12},
+  {0x150, A830_UBWC_MODE_TAG}, {0x154, A830_UBWC_VERSION >= 4},
+};
 struct DpuModel {
   std::map<uint64_t, uint32_t> regs, active;
+  unsigned blackFrames = 0;   // compressed frames scanned with MDSS top set for other tiles: no error, the payload is black
+  unsigned refusedStores = 0;
   std::vector<std::pair<uint64_t, uint32_t>> writes;
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, rightFrameCount = 1000, mdssOther = 0;
   bool latchNever = false, rightStalled = false, rawLatch = true, underrunNext = false;
@@ -254,6 +262,10 @@ struct DpuModel {
   }
   void wr(uint64_t pa, uint32_t v)
   {
+    if (pa < kMdp && !ubwc::storable(pa)) {   // MDSS top, as KernelHw
+      ++refusedStores;
+      return;
+    }
     writes.push_back({pa, v});
     if (pa != kFlush && pa != kMdp + kTopIntrClear && pa != kMdp + kTopIntrEn && latchAtWrite >= 0 && latchAtWrite-- == 0) {
       latchAtWrite = -1;
@@ -321,6 +333,11 @@ struct DpuModel {
         if (!r && (act(i, kSrcFormat) >> 30) == 2 && (act(i, kOpMode) & 1u)) {
           // Sample metadata at both ends of the crop. The bitstream samples above
           // exercise its address range without simulating tile swizzle or decode.
+          for (const auto &[offset, value] : kGpuTiles)
+            if (rd(kMdss + offset) != value) {
+              ++blackFrames;
+              break;
+            }
           const uint32_t meta = act(i, kSrc2Addr), pitch = act(i, kYStride1) & 0xffffu;
           fetchAt(meta + (y / 4) * pitch + x / 16);
           fetchAt(meta + ((y + h - 1) / 4) * pitch + (x + w - 1) / 16);
@@ -4531,7 +4548,7 @@ static void testUbwcProgram()
     CHECK((r.dpu.fetchIova == std::vector<uint32_t>{data, data + 2135 * 12800 + 6399,
            meta, meta + 533 * 256 + 99, data + 6400, data + 2135 * 12800 + 12799,
            meta + 100, meta + 533 * 256 + 199}));
-    CHECK(r.dpu.lastFetch.size() == 8);
+    CHECK(r.dpu.lastFetch.size() == 8 && !r.dpu.blackFrames);
 
     CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1);
     if (variant) u.plane.metaOffset += 64;
@@ -4548,6 +4565,64 @@ static void testUbwcProgram()
     r.f.revert("model done");
     CHECK(!a.refs);
   }
+}
+
+// pad1, 2026-12-27: 280 of 360 filmed frames black, no decode error. The pipes said "compressed", MDSS top did not say how.
+static void testUbwcDecoder()
+{
+  const auto mdss = [](const Rig &r) {
+    std::vector<std::pair<uint32_t, uint32_t>> w;
+    for (const auto &[pa, v] : r.dpu.writes)
+      if (ubwc::isMdssWord(pa)) w.push_back({uint32_t(pa - kMdss), v});
+    return w;
+  };
+  const std::vector<std::pair<uint32_t, uint32_t>> all(std::begin(kGpuTiles), std::end(kGpuTiles));
+  for (uint32_t boot : {0u, 0x100eu, 0x103eu}) {   // unset; right but for the bank bit (13); STATIC right, the version not
+    Rig r;
+    r.dpu.regs[kMdss + 0x144] = boot;
+    CHECK(r.ready());
+    FakeSurface rgb(0x8e0000000ull, kSplashStride * kPanelHeight), a(0x8d0000000ull, kUbwcBytes), b(0x8f0000000ull, kUbwcBytes);
+    auto linear = req(&rgb);
+    auto first = ubwcRequest(&a), second = ubwcRequest(&b);
+    CHECK(r.f.request(linear) == kPianoDpuFlipShown && mdss(r).empty());   // rows do not need it
+    CHECK(r.f.requestUbwc(first) == kPianoDpuFlipShown && mdss(r) == all);
+    r.dpu.frame();
+    CHECK(!r.dpu.blackFrames && !r.dpu.refusedStores);
+    CHECK(r.hw.said("MDSS UBWC decoder: static"));
+    // In place before the flush that shows the tiles, and never stored again while they hold.
+    const auto at = [&](uint64_t pa) {
+      return std::find_if(r.dpu.writes.begin(), r.dpu.writes.end(), [&](const auto &w) { return w.first == pa; });
+    };
+    CHECK(at(kMdss + 0x154) < at(kMdp + kPipes[0].base + kUbwcStatic));
+    r.dpu.writes.clear();
+    CHECK(r.f.requestUbwc(second) == kPianoDpuFlipShown && r.f.request(linear) == kPianoDpuFlipShown &&
+          r.f.requestUbwc(first) == kPianoDpuFlipShown && mdss(r).empty());
+    // MDSS lost its power under rows: set again with the next compressed frame.
+    CHECK(r.f.request(linear) == kPianoDpuFlipShown);
+    for (const auto &[offset, value] : kGpuTiles) r.dpu.regs[kMdss + offset] = 0;
+    CHECK(r.f.requestUbwc(second) == kPianoDpuFlipShown && mdss(r) == all);
+    r.dpu.frame();
+    CHECK(!r.dpu.blackFrames);
+    r.f.revert("model done");
+  }
+  for (const auto &[offset, value] : kGpuTiles) {   // a word that is not taken: the frame is refused, rows still flip
+    Rig r;
+    CHECK(r.ready());
+    r.dpu.ignoredWrite = kMdss + offset;
+    FakeSurface rgb(0x8e0000000ull, kSplashStride * kPanelHeight), a(0x8d0000000ull, kUbwcBytes);
+    auto u = ubwcRequest(&a);
+    const auto flushes = r.dpu.flushWrites;
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFormat && r.f.slots.pending < 0 && !r.f.ubwcStaged && r.dpu.flushWrites == flushes);
+    CHECK(r.hw.said("compressed frames refused"));
+    auto linear = req(&rgb);
+    CHECK(r.f.request(linear) == kPianoDpuFlipShown && !r.dpu.blackFrames);
+    r.f.revert("model done");
+    CHECK(!a.refs);
+  }
+  // MDSS top is otherwise not the flips' to write.
+  CHECK(ubwc::storable(kMdp) && ubwc::storable(kMdp + kMdpBytes - 4) && !ubwc::storable(kMdp + kMdpBytes));
+  for (uint32_t offset = 0; offset < 0x1000; ++offset)
+    CHECK(ubwc::storable(kMdss + offset) == (offset == 0x144 || offset == 0x150 || offset == 0x154));
 }
 
 static void testUbwcRecovery()
@@ -5562,6 +5637,7 @@ int main(int argc, char **argv)
   testLiveUbwcAlias();
   testUbwcAdmission();
   testUbwcProgram();
+  testUbwcDecoder();
   testUbwcRecovery();
   testUbwcCursorAndStatus();
   testUbwcAfterScaling();

@@ -262,7 +262,7 @@ class KernelHw {
   }
   void store(uint64_t pa, uint32_t v)
   {
-    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4 || !clocksReady()) {
+    if (!mdss || !ubwc::storable(pa) || !clocksReady()) {
       pianoirq::bump(refusedStores);
       return;
     }

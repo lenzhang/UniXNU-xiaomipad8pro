@@ -61,6 +61,7 @@
 #include "DpuStill.h"
 #include "DpuOverlayPlan.h"
 #include "DpuScaler.h"
+#include "DpuUbwc.h"
 #include "PianoDpuFlipClient.h"
 
 namespace pianodpu {
@@ -86,7 +87,7 @@ constexpr uint32_t kOpBwcEnable = 1u;
 // DpuSurvey::decodeFormat assigns R=2, G=0, B=1, A=3.
 constexpr uint32_t kTileUnpack = 0x03010002;
 constexpr uint32_t kUbwcStaticRgb = 1u << 30 | 1u << 31;
-constexpr uint32_t kFetchConfigUbwc = 0x87u | (16u - 13u) << 18;
+constexpr uint32_t kFetchConfigUbwc = 0x87u | (ubwc::kHighestBankBit - 13u) << 18;
 constexpr uint32_t kUbwcErrorClear = 1u << 31;   // the clear request, not a decode error bit
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 
@@ -598,6 +599,7 @@ class Flipper {
   bool scalerSaved = false, scalerStaged = false, scalerRefusalLogged = false;
   bool videoNoted = false;           // the first video flip's register words were logged
   bool videoStaged = false;          // the pipes carry the NV12 video program: the BGRA words are restored by the next flip
+  unsigned decoderTold = 0;
   bool ubwcStaged = false;           // UBWC may be active or pending until a linear restore latches
   uint32_t videoVotedKBps = 0;       // the video's or scaled desktop's fetch the MM0 vote holds now (0: the base vote alone)
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
@@ -1665,6 +1667,7 @@ class Flipper {
       revert("an SMMU fault before a flip");
       return refuse(r, kPianoDpuFlipFault);
     }
+    if (t.ubwc && !pianodpu::ubwc::programDecoder(hw, decoderTold)) return refuse(r, kPianoDpuFlipFormat);
     const Target before = current;
     submitted[s] = t;
     slots.pending = s;

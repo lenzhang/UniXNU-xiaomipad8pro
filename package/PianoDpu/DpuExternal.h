@@ -313,6 +313,7 @@ class Output {
     if (!r.keepBase) {
       const uint32_t why = prepare(r, next, s);
       if (why != kPianoDpuFlipShown) return refuse(r, why);
+      if (next.metaStride && !ubwc::programDecoder(hw, decoderTold)) return refuse(r, kPianoDpuFlipFormat);
     }
     Glyph nextGlyph = programmedGlyph;
     int c = -1;
@@ -400,6 +401,7 @@ class Output {
   };
 
   bool on = false;
+  unsigned decoderTold = 0;
   Windows *windows = nullptr;
   smmu::BankPlan bank;
   uint64_t guardPa = 0;

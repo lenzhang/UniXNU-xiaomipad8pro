@@ -69,7 +69,7 @@ struct Display {
     const auto in = [&](uint64_t base, uint64_t bytes) { return pa >= kMdp + base && pa < kMdp + base + bytes; };
     return in(kCtlBase + kCtlStride, kCtlStride) || in(kLmBase + 4 * kLmStride, 2 * kLmStride) || in(kMerge3dBase[2], 0x10) ||
            in(kIntfBase, kIntfStride) || in(0x24000, 0x344) || in(0x26000, 0x344) || in(0x28000, 0x344) || pa == kMdp + kTopDpPhyIntfSel ||
-           pa == kMdp + flip::kTopIntrClear;
+           pa == kMdp + flip::kTopIntrClear || ubwc::isMdssWord(pa);
   }
   uint32_t rd(uint64_t pa)
   {
@@ -168,6 +168,8 @@ struct Display {
       if (now(b + w.offset) != w.value) wrong("a pipe set for the other kind of rows");
     if (bool(now(b + kOpMode) & flip::kOpBwcEnable) != tiles) wrong("the decoder does not fit the rows");
     if (tiles) {
+      for (const auto &w : ubwc::kMdssWords)
+        if (rd(kMdss + w.offset) != w.value) wrong("MDSS top is set for other tiles");
       fetchAt(now(b + kSrc2Addr) + sy / 4 * now(b + kYStride1) + sx / 16);
       *pa = fetchAt(start + sy / 4 * 4 * (now(b + kYStride0) & 0xffffu) + sx / 16 * 256);
     } else {
