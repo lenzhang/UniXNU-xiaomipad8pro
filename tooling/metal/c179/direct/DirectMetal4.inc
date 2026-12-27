@@ -12,7 +12,8 @@
 //    replayed into holds them until the GPU is done with them. So a command allocator may be reset, and a
 //    command buffer begun again, as soon as Metal 4 allows either.
 //  - An error in a recording, or in how a commit puts recordings together, fails that commit: nothing of
-//    it runs, its feedback carries the error in its turn, and the next commit is not affected.
+//    it runs, its feedback carries the error in its turn, and the next commit is not affected: what the queue
+//    was told to wait for before the failed one holds for the next.
 //  - An argument table is read at the draw or dispatch, as Metal 4 has it: addresses and resource IDs are
 //    looked up among the living objects there (DirectObjectAddresses, DirectObjectIDs in DirectMetal.inc).
 //    What names no living object binds nothing and is counted.
@@ -1555,7 +1556,7 @@ static id direct4DrawableTexture(id drawable)
     NAMDirectQueue* _queue;
     std::mutex _mutex;   // commits, signals and waits reach the inner queue in the order of the calls
     Direct4QueueOrder _order;
-    std::vector<std::pair<id<MTLEvent>, uint64_t>> _waits;   // for the next work
+    std::vector<std::pair<id<MTLEvent>, uint64_t>> _waits;   // for the next work that runs
     NSHashTable* _drawables;   // textures between waitForDrawable: and signalDrawable:
     __weak id<MTL4CommandBuffer> _last;
 }
@@ -1584,9 +1585,16 @@ static id direct4DrawableTexture(id drawable)
         descriptor.logState = logState;
     }
     auto* work = (NAMDirectCommandBuffer*)(descriptor ? [_queue commandBufferWithDescriptor:descriptor] : [_queue commandBuffer]);
-    for (const auto& [event, value] : std::exchange(_waits, {}))
+    for (const auto& [event, value] : _waits)
         [work encodeWaitForEvent:event value:value];
     return work;
+}
+// A command buffer that has failed runs none of its waits. Under the lock.
+- (void)commitWork:(NAMDirectCommandBuffer*)work __attribute__((objc_direct))
+{
+    if (!work.error)
+        _waits.clear();
+    [work commit];
 }
 - (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained[])buffers count:(NSUInteger)count
 {
@@ -1630,6 +1638,7 @@ static id direct4DrawableTexture(id drawable)
                     [sets addObject:set];
                     [work useResidencySet:set];
                 }
+            const auto order = _order;
             Direct4Replay replay(work, _order);
             if (sets.count)
                 replay.addMembers(sets, [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality], _drawables);
@@ -1638,6 +1647,8 @@ static id direct4DrawableTexture(id drawable)
             } catch (const std::exception& failure) {
                 [work fail:@(failure.what())];
             }
+            if (work.error)
+                _order = order;
         }
         if (handlers)
             [work addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -1648,7 +1659,7 @@ static id direct4DrawableTexture(id drawable)
                 feedback->_end = done.GPUEndTime;
                 ((void (*)(id, SEL, id))objc_msgSend)(handlers, sel_registerName("executeBlocksWithCommitFeedback:"), feedback);
             }];
-        [work commit];
+        [self commitWork:work];
     }
 }
 // Core Animation shows a drawable with this: the block runs once the queue's work so far is with the GPU.
@@ -1659,7 +1670,7 @@ static id direct4DrawableTexture(id drawable)
     std::lock_guard lock(_mutex);
     NAMDirectCommandBuffer* work = [self workWithLogState:nil];
     [work addPresent:block];
-    [work commit];
+    [self commitWork:work];
 }
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
@@ -1668,7 +1679,7 @@ static id direct4DrawableTexture(id drawable)
     std::lock_guard lock(_mutex);
     NAMDirectCommandBuffer* work = [self workWithLogState:nil];
     [work encodeSignalEvent:event value:value];
-    [work commit];
+    [self commitWork:work];
 }
 - (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
