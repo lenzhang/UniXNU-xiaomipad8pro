@@ -543,6 +543,36 @@ Power operations (the display off and on) and the DP and fake displays are not i
 its allocation bound): a job eight swaps in the queue's past presents as no swap's. Host tests: `tests/gop_flip_trace_host.cpp` (the
 wrap, the text's bound, each counter on its own, the table, the period counters).
 
+## 5e. The frame timeline (2026-12-27)
+
+**Why.** `frames` and the period lines say how often the panel was updated, not where a late frame spent its time. The frame timeline
+does: the GPU and the display driver each keep a ring of timed events, and `piano-bench` joins them into one latency per shown frame.
+The entries and kinds are in `package/include/PianoFrameTrace.h`; origin and licences in `tooling/benchmarks/FRAME-TRACE.UPSTREAM`.
+
+**The path of one frame.** `swap_submit` notes the newest display hold taken so far (`SwapSubmit`). WindowServer takes a hold when it
+commits a frame whose GPU work is not submitted yet; the swap waits for that hold and every older one, and each end names the oldest
+one left (`HoldTake`, `HoldEnd`). Then the driver takes the swap with the GPU fence it needs (`SwapProgram`), the copy thread sees that
+fence done (`FenceDone`), calls PianoDpu (`FlipRequest`, `FlipDone`) and tells what the panel shows (`Shown`). The GPU ring has the
+submission and the retirement of each fence, the frequency votes and the interrupts.
+
+**What counts as a frame.** A content is the serial of the newest job that is not a refresh. A refresh shows the content before it
+again and is no new frame, whether it flips or copies. The pointer is counted apart: at the vsync that takes its plane on the panel, at
+the end of the job on the external display, which draws it into the picture. The registry has both totals per display, always on:
+`frames-shown` and `pointer-updates`.
+
+**The GPU's clock.** GPU times come from CP_ALWAYS_ON_COUNTER, the counter the jobs write. The driver pairs it with
+`mach_absolute_time()` by letting the CP write it between two reads of the Mac's clock and keeping the shortest of four tries
+(`A830Clock.h`). `NativeAdrenoTimer` reads another counter (the GMU's) and must not be used to place a job in time.
+
+**Use.** Both rings are off until root asks: `piano-bench trace capture 10` turns them on, waits, reads and turns them off. While off,
+a trace point is one relaxed load and a branch. By hand: `machdep.piano_trace_{gpu,display}_on` (1 clears and starts, 0 stops) and
+`machdep.piano_trace_{gpu,display}` (the bytes). Only the built-in panel writes the display ring. The figures' names are in
+`tooling/benchmarks/README.md`.
+
+**Host tests.** `tests/gop_frame_trace_host.cpp` (which presentations are new), `tests/test_gop_frame_trace.py` (the presenter, the hold,
+the copy thread's loop, the GPU fence and interrupt code and `piano-bench`, end to end over a few scripted frames), `test_gop_swap_wait.py`,
+`test_gop_vblank_dispatch.py`, and PianoA830's `test_a830clock`, `test_client`, `test_a830dcvs`.
+
 ## 6. Risks
 
 1. **WindowServer needs a Metal device. Natively there is none, and this blocks the desktop, not the display.** In the

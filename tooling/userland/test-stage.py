@@ -1842,6 +1842,9 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
+                              '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
+                              '/usr/local/bin/piano-gpu-microbench', '/usr/local/bin/piano-pixel-regression',
+                              '/usr/local/bin/piano-mouse-drag', '/usr/local/bin/piano-window-drag', '/usr/local/bin/piano-safari-drag',
                               '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
                               '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
                               '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings'},   # the fat pane: per-slice CDHashes (slice_cdhashes)
