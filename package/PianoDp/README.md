@@ -31,15 +31,10 @@ until a DP partner's notification arrives. Nothing DP has run on the tablet yet 
   upstream link, the reverse orientation). Before a sleep the owner's pass closes the route, and the first one after the wake trains it
   again. This profile awaits physical qualification.
 
-- **D4** (`piano-dp-stream=1`) offers 1080p60 bars. **D5** (`piano-dp-stream=2`) offers a removable physical IOMFB
-  on k27.3, with one admitted EDID mode per connection. Both add `piano-dpu-dp=1 piano-dpu=2 piano-dpu-flip=4
-  piano-dpu-smmu=3` to the D3 profile and require fixed 120 Hz on both DSI links.
-  PianoDpu reserves two guarded IOVA slots under the primary B1b root. Connect and disconnect update those leaf entries
-  with address-scoped invalidation. Teardown acknowledges the external VBIF halt, stops INTF_0, clears its routes and
-  synchronizes the external PTE invalidations before releasing DMA backing and allowing the link to close. A DP pipe carries the
-  cursor plane's words and sits on its mixer's first numbered stage under an opaque blend (`DpuDpScanout.h`); the lease never takes
-  the cursor plane's pipe while that plane is enabled, so a two-pipe (4K) mode needs `native-gop-display-cursor-plane=0`.
-  Physical qualification is pending.
+- **The stream** (`piano-dp-stream=2`, the default) drives the display as an output of its own: `PianoDpu/DpuExternal.h` has CTL1, two
+  mixers, three DMA pipes and INTF_0 beside the panel, scans WindowServer's surfaces out as they are and takes any EDID mode the trained
+  link carries. `PianoDpu/DpuDpSession.h` keeps the display announced, dark, while it sleeps or its link trains again. Going down, the sound ends
+  first, then the engine, the pixel clock, the shared votes and the link. Not run on the tablet.
 
 Design, facts, the expected lines and the tablet test list: `docs/drivers/displayport.md`.
 
@@ -52,7 +47,7 @@ Design, facts, the expected lines and the tablet test list: `docs/drivers/displa
 | `DpComboPhy.h`, `DpComboPhy.cpp` | the DP half of the PHY on the port owner's `piano_port_phy`: tuning, lanes, verified restoration |
 | `DpConnector.h` | the port as its owner's pass shows it, as routes and tickets of the training |
 | `DpSm8750.cpp`, `DpSm8750Kernel.cpp` | SM8750 board gates, the DP clocks and the MMCX vote, polled DP0 IRQ status and verified restoration |
-| `DpAuxEngine.h`, `DpAuxEngine.cpp`, `DpLinkRegs.h` | bounded DP register transport, E-DDC reads, mainlink training and ready polls |
+| `DpAuxEngine.h`, `DpAuxEngine.cpp`, `DpLinkRegs.h` | bounded DP register transport (32 tries an access, as Linux), E-DDC reads, mainlink training and ready polls |
 | `DpStream.h`, `DpSession.h` | DP0 pixel-clock and TU encoding, admitted sink identity and the connector-gated scanout generation |
 | `DpFake.h` | portable: D6's arguments and plug schedule, shared with NativeGopDisplay |
 | `tests/dp_host.cpp` | host tests: the gates on a register model (the hardware-gated display AHB rule included), the decoders, the path verdict, the notification decoder, the pin table and budget, the state machine on plug sequences, D6's configuration and schedule |
