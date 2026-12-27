@@ -2,7 +2,7 @@
 // dm-227: WindowServer's desktop is a '&BGA' surface at the panel's size, and the DPU scans the storage the GPU drew. Every pass
 // writes UBWC into the surface itself: the flags at its start and the tiles behind them, at the offsets SurfacePixels.h gives the
 // display. No other surface, no copy and no conversion stands between the draw and the panel. In the +real mode the kernel's device
-// information does not say tiles (native_gop_flip_compressed is 0): the same surface gets rows.
+// information does not say tiles (native-gop-display-flip-compressed=0): the same surface gets rows.
 // DM_DEFAULT_MODES: +real
 
 namespace dm227Fixture {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Whether the desktop is drawn and scanned as UBWC tiles (SurfacePixels.h). Metal in WindowServer lays the pixels out and the display
 // reads them, so both must have the same answer for as long as that WindowServer lives: machdep.native_gop_flip_compressed (seeded from
-// native-gop-display-flip-compressed, default 0) is only what the next one gets. PianoA830 asks here for each connection it opens
-// (NGP_METHOD_DESKTOP_TILES) and tells the process in its device information.
+// native-gop-display-flip-compressed, default 1 since pad1 Batch D 2026-12-27, =0 rows) is only what the next one gets. PianoA830
+// asks here for each connection it opens (NGP_METHOD_DESKTOP_TILES) and tells the process in its device information.
 #pragma once
 #include <stdint.h>
 

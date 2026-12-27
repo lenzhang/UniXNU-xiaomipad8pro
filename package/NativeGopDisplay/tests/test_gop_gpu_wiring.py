@@ -47,7 +47,7 @@ def main():
     copy_loop = display.split("void NativeGopDisplay::copyLoop()", 1)[1].split("NativeGopDisplay::surfaceBytes(", 1)[0]
     assert 'append("", "flip-withheld-uncovered", &gFlipWithheldUncovered);' in display
     ordered(copy_loop, "runJob(job,", "if (fCopyStop)", "finishJob(fBusy,", "fJobDone->interruptOccurred(")
-    # Tiles need their own switch, off unless asked for. The layout rule takes it, so that Metal and the display never differ.
+    # Tiles have their own switch, default on since pad1 Batch D (=0 rows). The layout rule takes it, so Metal and the display never differ.
     # One state for both objects of the kext: an inline variable becomes a local copy in each (tooling/k27/coalesce-weak.py).
     assert "\nextern Desktop desktop;" in source("package/NativeGopDisplay/GopDesktopTiles.h")
     assert source("package/NativeGopDisplay/NativeGOPPresenter.cpp").count("goptiles::Desktop goptiles::desktop;") == 1
@@ -60,7 +60,7 @@ def main():
             "gDisplayHandoff.call(HandoffDesktopTiles,")
     ordered(publish.split("IOReturn AGXDeviceUserClient::run(", 1)[1], "if(op==HandoffDesktopTiles)return kIOReturnUnsupported;",
             "gDisplayHandoff.call(op,")
-    ordered(display, "unsigned compressed = 0;", 'PE_parse_boot_argn("native-gop-display-flip-compressed"',
+    ordered(display, "unsigned compressed = 1;", 'PE_parse_boot_argn("native-gop-display-flip-compressed"',
             "goptiles::desktop.want(compressed != 0)")
     startup = display.split("bool NativeGopDisplay::startOnce(", 1)[1].split("void NativeGopDisplay::stop(", 1)[0]
     ordered(startup, "IOMobileFramebufferLegacy::start(provider)", "uint32_t gpuCopy = 1;",
