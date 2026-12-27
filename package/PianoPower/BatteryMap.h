@@ -180,15 +180,22 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
 // After AC debounce, use the same held UCSI snapshot for rating, menu and selection.
 // A buck limit is not a measurement. MCA reports micro-units. During a PPS pump
 // session the SC8541 ADC and the buck report separate shares of the input.
-inline void mapChargeTelemetry(BatteryValues &v, const PianoChargeContract &c, const PianoMca &m, int path,
-                               bool pump, int32_t pumpMv, int32_t pumpMa, int32_t buckMa)
+struct ChargeView {
+  int path;
+  uint32_t raisedMa;
+  bool pump;
+  int32_t pumpMv = 0, pumpMa = 0, buckMa = 0;
+  uint32_t apdoMv = 0, apdoMa = 0;
+};
+
+inline void mapChargeTelemetry(BatteryValues &v, const PianoChargeContract &c, const PianoMca &m, const ChargeView &view)
 {
   if (!v.external) return;
   const bool held = piano_contract_held(&c, v.sampleMs);
   const bool pd = held || (piano_contract_status_held(&c, v.sampleMs) && c.connected && c.sink && c.pd);
   const int type = piano_mca_has(&m, McaType) ? m.value[McaType] : PIANO_CHG_T_UNKNOWN;
   auto &p = v.power;
-  p.adapterKind = classifyAdapter(path, type, pd, held && c.protocol == PIANO_CONTRACT_PPS, pump);
+  p.adapterKind = classifyAdapter(view.path, type, pd, held && c.protocol == PIANO_CONTRACT_PPS, view.pump);
   v.adapter = true;
   v.adapterPd = v.adapterContractKnown = held;
   if (held) {
@@ -196,12 +203,29 @@ inline void mapChargeTelemetry(BatteryValues &v, const PianoChargeContract &c, c
     v.adapterMa = c.ma;
     p.hvcCount = decodeUsbHvcMenu(c.source_pdo, c.pdos, p.hvcMenu, c.object, &p.hvcIndex);
   }
-  v.adapterWatts = unsigned((uint64_t(v.adapterMv) * v.adapterMa + 500000) / 1000000);
-  const bool adc = pump && pumpMv > 0 && pumpMa > 0;
-  const int32_t mv = adc ? pumpMv : piano_mca_has(&m, McaBusVoltage) ? m.value[McaBusVoltage] / 1000 : 0;
-  const int32_t ma = adc ? pumpMa + (buckMa > 0 ? buckMa : 0) :
+  const bool adc = view.pump && view.pumpMv > 0 && view.pumpMa > 0;
+  const int32_t mv = adc ? view.pumpMv : piano_mca_has(&m, McaBusVoltage) ? m.value[McaBusVoltage] / 1000 : 0;
+  const int32_t ma = adc ? view.pumpMa + (view.buckMa > 0 ? view.buckMa : 0) :
                      piano_mca_has(&m, McaBusCurrent) ? m.value[McaBusCurrent] / 1000 : 0;
   p.measureInput(mv, ma);
+  // Once the pump delivers, report its actual input and the active APDO's rating.
+  // A raised buck without a mapped RDO (e.g. QC) has an applied row and a bus reading.
+  uint64_t ratedUw = 0;
+  if (adc) {
+    v.adapterMv = p.systemVoltageInMv;
+    v.adapterMa = p.systemCurrentInMa;
+    ratedUw = uint64_t(view.apdoMv) * view.apdoMa;
+  } else if (!held && view.raisedMa && mv > 0) {
+    v.adapterMv = unsigned(mv);
+    v.adapterMa = view.raisedMa;
+  } else if (!held) {
+    // MCA can prove online while the Type-C observer has no Rp. Use its input
+    // limit only for adapter details. The plain USB defaults follow PowerSourceMap.h.
+    if (!v.adapterMv) v.adapterMv = mv >= 3500 ? unsigned(mv) : 5000;
+    if (!v.adapterMa) v.adapterMa = piano_mca_has(&m, McaIcl) && m.value[McaIcl] > 0 ? unsigned(m.value[McaIcl]) : 500;
+  }
+  if (!ratedUw) ratedUw = uint64_t(v.adapterMv) * v.adapterMa;
+  v.adapterWatts = unsigned((ratedUw + 500000) / 1000000);
 }
 
 // Apply after the publisher settles AC and charging state, including a charge hold. Both gauges describe the same

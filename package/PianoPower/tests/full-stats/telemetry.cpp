@@ -130,7 +130,11 @@ int main() {
     pump.sys.buck_ibus_valid = 1;
     pump.sys.buck_ibus_ma = 120;
     set(McaChargeEnable, 0);
+    pump.sys.apdo_max_mv = 11000;
+    pump.sys.apdo_ma = 5000;
     publish(13020);
+    a = dict("AdapterDetails");
+    CHECK(value(a, "AdapterVoltage", 10900) && value(a, "Current", 4120) && value(a, "Watts", 55));
     checkAdapter("PD PPS", kIOPSFamilyCodeUSBCPD);
     checkPower(10900, 4120, 44908, 6000, 38908);
     CHECK(gBattery->isCharging());
@@ -154,6 +158,8 @@ int main() {
         CHECK(gBattery->statusUpdates == before);
     }
     publish(14199); CHECK(gBattery->statusUpdates == before);
+    last = dynamic_cast<OSNumber *>(owner.getProperty("LastValidSampleUptimeMS"));
+    CHECK(last && last->value() == 14199);
     publish(14200); CHECK(gBattery->statusUpdates == before + 1);
     for (unsigned dt = 25; dt < 1000; dt += 25) {
         publish(14200 + dt);
@@ -201,6 +207,22 @@ int main() {
         }
     }
     checkPower(5000, 100, 500, 4000, 0);
+    port.rpBits = 0;
+    set(McaIcl, 1250);
+    publish(tick + 1000);
+    a = dict("AdapterDetails");
+    CHECK(value(a, "Current", 1250) && value(dict("PowerTelemetryData"), "SystemCurrentIn", 100, 64));
+    link.st.attached = 1;
+    link.st.hv = PIANO_CHG_HV_ON;
+    link.st.hv_qc = 1;
+    link.st.hv_ma = 1600;
+    link.in.valid = PIANO_CHG_IN_BUS;
+    link.in.bus_mv = 8960;
+    set(McaBusVoltage, 8960000);
+    publish(tick + 1000);
+    a = dict("AdapterDetails");
+    CHECK(value(a, "AdapterVoltage", 8960) && value(a, "Current", 1600) && value(a, "Watts", 14));
+    checkPower(8960, 100, 896, 4000, 0);
     printf("AppleSmartBattery: %d checks, %d failures, %u announcements in 2s burst + steady\n",
            checks, failures, stale - before - 4);
     return failures != 0;

@@ -279,6 +279,7 @@ class AppleSmartBattery : public IOPMPowerSource {
 
   void apply(BatteryValues v, const ReserveView &level)
   {
+    gOwner->setProperty("LastValidSampleUptimeMS", v.sampleMs, 64);
     // #618: the weak-port burst can exceed 40 reports/s. Coalesce before
     // allocating the registry dictionaries. A change that powerd acts on is
     // published and announced immediately, even on the same uptime tick.
@@ -297,7 +298,6 @@ class AppleSmartBattery : public IOPMPowerSource {
     valid = true;
     gOwner->setProperty("TelemetryValid", kOSBooleanTrue);
     gOwner->setProperty("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
-    gOwner->setProperty("LastValidSampleUptimeMS", v.sampleMs, 64);
     flag("TelemetryValid", true);
     health(v);
     flag("PianoChargeLimitEnabled", v.healthEnabled);
