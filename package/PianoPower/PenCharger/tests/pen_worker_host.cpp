@@ -55,6 +55,7 @@ struct PenBench : Bench {
   unsigned penSteps = 0;
   std::function<bool(uint32_t, uint32_t)> mute;                   // this write gets no answer
   std::function<bool(uint32_t, uint32_t)> fail;                   // the firmware refuses this write
+  bool blind = false;                                             // VBUS cannot be read
   bool boost = false;
   unsigned mv = 0;
 
@@ -65,7 +66,10 @@ struct PenBench : Bench {
       [](void *c) {return hallDocked(static_cast<PenBench *>(c)->hall, false, false);},
       [](void *c) {auto *b = static_cast<PenBench *>(c); b->chip.latched = false; b->chip.armed = true;},
       [](void *c) {static_cast<PenBench *>(c)->chip.armed = false;},
-      [](void *, bool on) {return piano_power_pen_supply_request(on);}})
+      [](void *c, bool on) {
+        CHECK(on || !static_cast<PenBench *>(c)->chip.enable);      // the coil ends before its rail is given up
+        return piano_power_pen_supply_request(on);
+      }})
   {
     pianopen::penLink = {};
     pianopen::supply = {};
@@ -101,7 +105,9 @@ struct PenBench : Bench {
   {
     for (size_t i = from; i < gFw.replies.size(); ++i) {
       auto &d = gFw.replies[i].data;
-      if (d.size() != PIANO_MCA_RESPONSE_BYTES || get32(d.data()) != PIANO_MCA_OWNER || get32(&d[8]) != PIANO_MCA_OP_WRITE) continue;
+      if (d.size() != PIANO_MCA_RESPONSE_BYTES || get32(d.data()) != PIANO_MCA_OWNER) continue;
+      if (blind && get32(&d[12]) == PIANO_MCA_BUS_VOLTAGE) put32(&d[16], 5);
+      if (get32(&d[8]) != PIANO_MCA_OP_WRITE) continue;
       const uint32_t property = get32(&d[12]), v = lastWrite(property);
       if (fail && fail(property, v)) put32(&d[16], 5);
       else if (mute && mute(property, v)) gFw.replies.erase(gFw.replies.begin() + long(i--));
@@ -189,9 +195,17 @@ void attach()
   b.run(100);
   CHECK(b.s.status().attached && b.s.status().bleMac == kPen && b.s.status().penSoc == 40);
   const unsigned pen = b.penSteps, worker = b.passes;
+  const size_t sent = gFw.sent.size();
   b.run(600000);
-  std::printf("  ten minutes of charging: %u pen thread and %u worker passes\n", b.penSteps - pen, b.passes - worker);
+  const size_t chargingSent = gFw.sent.size();
   CHECK(b.chip.transmitting && b.penSteps == pen);
+  PenBench idle;                                                  // the same ten minutes with an empty dock
+  idle.run(3100);
+  const unsigned idleWorker = idle.passes;
+  const size_t idleSent = gFw.sent.size();
+  idle.run(600000);
+  std::printf("  ten minutes: charging %u worker passes, %zu codec requests, %u pen thread passes; empty dock %u, %zu\n",
+              b.passes - worker, chargingSent - sent, b.penSteps - pen, idle.passes - idleWorker, gFw.sent.size() - idleSent);
 }
 
 // Every pause of the way up, by the clock of the firmware's writes.
@@ -260,13 +274,33 @@ void wired()
   b.vbus(0);
   b.run(1500);
   CHECK(same(kUp));                                               // and gives it back without a new seat
-  // A source without the firmware's notification: the reading every two seconds finds it.
-  b.run(20000);
-  for (const uint64_t due = b.p.fCycleDue; b.p.fCycleDue == due;) b.run(1);
-  b.run(1000);                                                    // this round has read VBUS; the next one starts in a second
+  // A source without the firmware's notification: the rail's own reading every two seconds finds it, not the codec's five.
+  PenBench c;
+  c.charging();
+  c.run(20000);
+  for (const uint64_t due = c.p.fCycleDue; c.p.fCycleDue == due;) c.run(1);
+  c.run(1000);                                                    // the codec has read VBUS and does again in four seconds
   gFw.value[PIANO_MCA_BUS_VOLTAGE] = 5000000;
-  b.run(kPollMs);
-  CHECK(!b.chip.railMv && !penPowerDirty());
+  c.run(kPollMs + 500);
+  CHECK(!c.chip.railMv && !penPowerDirty() && !c.chip.enable);
+  c.run(20000);
+  CHECK(!c.chip.railMv && c.s.status().phase == Phase::WaitReady);
+}
+
+// A VBUS the firmware cannot tell counts as a source: the rail goes, and comes back with the reading.
+void blindVbus()
+{
+  PenBench b;
+  b.charging();
+  b.run(500);
+  gLog.clear();
+  b.blind = true;
+  for (unsigned i = 0; i < 5000 && gLog.empty(); ++i) b.run(1);
+  b.blind = false;
+  b.run(500);
+  CHECK(!b.chip.railMv && !penPowerDirty() && !b.chip.enable);
+  b.run(6000);
+  CHECK(b.chip.railMv == 6500 && b.chip.transmitting);
 }
 
 // VBUS came after the codec's last reading: the sequence's own reading refuses, nothing is switched.
@@ -436,7 +470,7 @@ int main(int argc, char **argv)
 {
   const std::string only = argc > 1 ? argv[1] : "";
   const struct {const char *name; void (*run)();} cases[] = {
-    {"attach", attach}, {"timing", timing}, {"removal", removal}, {"thermal", thermal}, {"wired", wired}, {"race", race},
+    {"attach", attach}, {"timing", timing}, {"removal", removal}, {"thermal", thermal}, {"wired", wired}, {"race", race}, {"blind-vbus", blindVbus},
     {"lost-firmware", lostFirmware}, {"failed-climb", failedClimb}, {"stuck-off", stuckOff}, {"isolate-fails", isolateFails},
     {"policy-waits", policyWaits}, {"sleep-shutdown", sleepAndShutdown}, {"loan", loan}, {"channel", channelRules}};
   unsigned bad = 0;

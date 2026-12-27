@@ -2,6 +2,7 @@
 // The pen transmitter's rail, run by PianoPower's worker (the donor's pumpPen in ErhaiPower.cpp; see UPSTREAM). The donor's
 // PMIC gives a voltage for one message. Piano's rail is the charger firmware's pen boost, behind the SC8541's OVP gate:
 //   on:  VBUS read below 4 V; gate forced off; 100 ms; 5.0 V; enable; 5.5, 6.0, 6.5 V, 20 ms before each
+//   while on: VBUS read every 2 s; a source ends it (its notification usually does before)
 //   off: 5.2 V; 10 ms; disable; gate back as found
 // The sequence and every value: linux-sm8750-piano 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01
 // drivers/power/supply/xiaomi_mca.c (xiaomi_mca_pen_on, xiaomi_mca_pen_off, the pen part of xiaomi_mca_poll) and
@@ -86,7 +87,7 @@ class PenSupply {
     uint32_t cycle;         // the codec's complete readings so far
     bool allowed;           // no wired source, no USB loan, the pump idle, neither sleep nor shutdown
   };
-  enum class Phase : uint8_t { Off, Vbus, UpWait, UpSend, On, DownWait, DownSend };
+  enum class Phase : uint8_t { Off, Vbus, UpWait, UpSend, On, Watch, DownWait, DownSend };
 
   // The boost may be running or the gate is forced off: charging, a USB loan and sleep wait for this to end.
   bool dirty() const { return dirty_; }
@@ -97,7 +98,7 @@ class PenSupply {
   // When step() has something to do without an answer or a request; 0: nothing.
   uint64_t due(bool reachable) const
   {
-    return phase_ == Phase::UpWait || (phase_ == Phase::DownWait && reachable) ? due_ : 0;
+    return phase_ == Phase::UpWait || ((phase_ == Phase::On || phase_ == Phase::DownWait) && reachable) ? due_ : 0;
   }
 
   // withBus(f): f(I2cBus &) on the SC8541's bus, its bool passed back. withLink(f): f(PenLinkBridge &) under the link's lock.
@@ -119,7 +120,7 @@ class PenSupply {
       notify |= act.notify;
       if (!act.start) return;
       want_ = act.on;
-      if (act.on && phase_ == Phase::On && generation_ == in.generation) notify |= b.finish(SupplyStatus::Ok, 0);
+      if (act.on && (phase_ == Phase::On || phase_ == Phase::Watch) && generation_ == in.generation) notify |= b.finish(SupplyStatus::Ok, 0);
       if (!act.on && phase_ == Phase::DownWait) due_ = in.now;   // a retry that was waiting for the next poll
     });
     if (!ready || in.generation != generation_) want_ = want_ && ready && !dirty_;
@@ -129,6 +130,13 @@ class PenSupply {
       withLink([&](PenLinkBridge &b) {
         if (b.inFlight && b.inFlightOn == on) notify |= b.finish(s, code);
       });
+    };
+    // A source since the codec's last reading. It goes first; the pen waits for a reading without it.
+    const auto sourceFirst = [&] {
+      source_ = true;
+      sourceCycle_ = in.cycle;
+      want_ = false;
+      withLink([&](PenLinkBridge &b) { notify |= b.onReset(in.generation, false); });
     };
     const auto failed = [](int32_t rc) { return rc == -60 ? SupplyStatus::TimedOut : SupplyStatus::Refused; };
 
@@ -141,11 +149,7 @@ class PenSupply {
           want_ = false;
           end(true, failed(rc), rc);
         } else if (value >= kVbusOnlineUv) {
-          // A source since the codec's last reading. It goes first; the pen waits for a reading without it.
-          source_ = true;
-          sourceCycle_ = in.cycle;
-          want_ = false;
-          withLink([&](PenLinkBridge &b) { notify |= b.onReset(in.generation, false); });
+          sourceFirst();
         } else if (want_) {
           dirty_ = true;
           if (withBus([&](pianopower::I2cBus &b) { return gate_.isolate(b); })) {
@@ -157,6 +161,9 @@ class PenSupply {
             end(true, SupplyStatus::Refused, 0);
           }
         }
+      } else if (phase_ == Phase::Watch) {
+        wait(Phase::On, 0, in.now + kPollMs);
+        if (rc || value >= kVbusOnlineUv) sourceFirst();   // unreadable counts as a source, as in the reference
       } else if (phase_ == Phase::UpSend) {
         if (rc) {
           want_ = false;
@@ -165,7 +172,7 @@ class PenSupply {
         } else if (++index_ < kRailUps) {
           wait(Phase::UpWait, index_, in.now + kRailUp[index_].waitMs);
         } else {
-          phase_ = Phase::On;
+          wait(Phase::On, 0, in.now + kPollMs);
           end(true, SupplyStatus::Ok, 0);
         }
       } else if (phase_ == Phase::DownSend) {
@@ -194,6 +201,8 @@ class PenSupply {
     }
     if (phase_ == Phase::UpWait && in.now >= due_)
       send(m, Phase::UpSend, 1, kRailUp[index_].property, kRailUp[index_].value);
+    else if (phase_ == Phase::On && in.reachable && in.now >= due_)
+      send(m, Phase::Watch, 0, PIANO_MCA_BUS_VOLTAGE, 0);
     else if (phase_ == Phase::DownWait && in.reachable && in.now >= due_)
       send(m, Phase::DownSend, 1, kRailDown[index_].property, kRailDown[index_].value);
     return notify;

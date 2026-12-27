@@ -68,7 +68,7 @@ void penPowerStep(PianoMca &mca, const PenSupply::Inputs &in, bool (*runOnBus)(b
         IOLockUnlock(penLink.lock);
       });
   if (notify) wakePen();
-  if (supply.phase() == PenSupply::Phase::On && before != PenSupply::Phase::On) IOLog("PianoPower: pen supply on (%u mV)\n", kSupplyMv);
+  if (supply.phase() == PenSupply::Phase::On && before == PenSupply::Phase::UpSend) IOLog("PianoPower: pen supply on (%u mV)\n", kSupplyMv);
   if (wasDirty && !supply.dirty()) IOLog("PianoPower: pen supply off, SC8541 gate back\n");
   if (supply.downFailures() != failures && failures % kNoteEvery == 0)
     IOLog("PianoPower: pen supply does not drop (%d): wired charging and sleep wait for it\n", supply.downError());
