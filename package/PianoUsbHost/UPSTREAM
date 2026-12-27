@@ -40,8 +40,9 @@ Port Contributors. Revisions carried (their subject, their paths, ours):
     "the USB-C switch belongs to a driver every board has": drivers/common/usbss/UsbssSwitch.h, Sm8750Usbss.h, drivers/soc/dp/Usbss.cpp
     -> Dio4485.h (the board's DIO4485, this repository's engine), PianoUsbHost.cpp portSwitch()
   b75aa3d7aa7c0c4e107aec5092bbd64e5fe51c1f
-    "the display goes down before USB takes the PHY's clocks": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp, drivers/soc/dp/Sm8750Dp.cpp
-    -> the order of PianoUsbHost.cpp's pass; the display's half is package/PianoDp's
+    "the display goes down before USB takes the PHY's clocks":
+    drivers/soc/dp/Sm8750Dp.cpp, drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+    -> PianoUsbHost.cpp: the port is a power child of PianoDwc3 and gives the display its pass before it acknowledges the sleep
   335dc45b8ff756543f96838e341ab5e4b1dd535c
     "the port returns to device mode at every end of a host session": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
     -> PianoUsbHost.cpp hostStop(), giveBack()
