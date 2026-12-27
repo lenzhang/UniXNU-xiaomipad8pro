@@ -3,6 +3,7 @@
 // words without its clocks), DpSoundPort and AudioDisplay against a DSP model that owns the period memory. The model fails the test
 // when a link clock stops, or the period memory is reused, while the DSP may still read or send.
 #include "AudioDisplay.h"
+#include "AudioDisplayHost.h"
 #include "DpSession.h"
 #include "DpSound.h"
 #include "gpl-2.0-only/DpSoundLink.h"
@@ -17,6 +18,7 @@
 #include <vector>
 
 using namespace pianodp;
+using pianoaudio::DisplayShown;
 static const char *group;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "%s, line %d: %s\n", group, __LINE__, #c); std::exit(1); } } while (0)
 
@@ -206,6 +208,11 @@ struct Rig {
   bool want = false;
   unsigned changed = 0;
   std::string log;
+  // The kext's own thread, when hal is set: the device macOS sees. Without it macOS plays on the Speaker.
+  bool hal = false;
+  DisplayShown shown;
+  uint64_t failed = 0;
+  unsigned published = 0, withdrawn = 0;
 
   Rig()
   {
@@ -338,6 +345,12 @@ struct Rig {
       if (dspUp) CHECK(audio_display_receive(&d, a.second.data(), uint32_t(a.second.size())) == 1);
     }
     CHECK(audio_display_tick(&d, now, want, dspUp, dspUp && !quiet && !foreign) > 0);
+    if (d.failed_generation) failed = d.failed_generation;
+    for (DisplayShown::Step step; hal && (step = shown.next(port.offer(), failed, now)) != DisplayShown::Nothing;) {
+      want = step == DisplayShown::Publish;   // macOS plays on the display's device as soon as it is there
+      ++(want ? published : withdrawn);
+      if (want) audio_display_fifo_restart(&fifo);
+    }
     CHECK(audio_display_waiting(&d) == (d.active && d.seq.state == ArSeqWaiting && !d.unsent));
   }
   // The link's thread: a pass each 50 ms, as PianoDp::run() while a stream runs.
@@ -386,7 +399,7 @@ struct Rig {
   // PianoDp::drainStream(true): the DPU may be busy, then the picture stays.
   bool modeChange(bool busy)
   {
-    if (!port.drain(link, 500) || busy) {
+    if (!port.drain(link, 500, true) || busy) {
       port.resume();
       return false;
     }
@@ -585,6 +598,54 @@ static void modeSwitch()
   CHECK(r.d.streaming && r.d.generation == before + 1 && r.close());
 }
 
+// The device macOS sees: there with the sound, through a mode change, gone with the plug or with a graph the DSP does not take.
+static void speakerReturn()
+{
+  Rig r;
+  r.hal = true;
+  r.plug();
+  r.pass(12);
+  CHECK(r.d.streaming && r.shown.shown() && r.published == 1);
+  CHECK(r.modeChange(false));
+  r.pass(12);
+  CHECK(r.d.streaming && r.published == 1 && !r.withdrawn);          // what played goes on
+  CHECK(!r.modeChange(true));
+  r.pass(12);
+  CHECK(r.d.streaming && r.published == 1 && !r.withdrawn);
+  CHECK(r.port.drain(r.link, 500, true));                            // a mode that never comes
+  r.port.retire();
+  r.pass(DisplayShown::kReturnMs / 50 - 20);
+  CHECK(!r.withdrawn);
+  r.pass(40);
+  CHECK(r.withdrawn == 1 && !r.want && r.close());
+  for (unsigned plug = 2; plug < 6; ++plug) {
+    r.plug();
+    r.pass(plug == 3 ? 1 : 12);
+    CHECK(r.published == plug && r.want);
+    const uint32_t at = r.now;
+    CHECK(r.close());
+    CHECK(r.withdrawn == plug && !r.want && r.now - at < 100);       // back on the Speaker at once
+  }
+  r.refuse = AR_OP_GRAPH_START;
+  r.plug();
+  r.pass(100);
+  CHECK(r.published == 6 && r.withdrawn == 6 && r.silent() && !r.want && r.close());
+  r.plug();
+  r.pass(12);
+  CHECK(r.published == 7 && r.d.streaming && r.close());             // the next plug is tried anew
+  r.plug(false);
+  r.pass(12);
+  CHECK(r.published == 7 && r.close());                              // a silent sink has no device
+  // Another display in the same place is another device.
+  DisplayShown s;
+  DpSoundOffer o{1, false, {}};
+  CHECK(s.next(o, 0, 0) == DisplayShown::Publish && s.next(o, 0, 1) == DisplayShown::Nothing);
+  o.generation = 2;
+  CHECK(s.next(o, 0, 2) == DisplayShown::Nothing);
+  o.sink.serial = 7;
+  CHECK(s.next(o, 0, 3) == DisplayShown::Withdraw && s.next(o, 0, 3) == DisplayShown::Publish);
+}
+
 static void sleepWake()
 {
   Rig r;
@@ -683,7 +744,7 @@ int main()
 {
   const std::pair<const char *, void (*)()> groups[] = {
     {"capability", capability}, {"registers", registers}, {"packets", packets}, {"channels", channels}, {"silent sink", silentSink},
-    {"loss during start", lossDuringStart}, {"stuck", stuck}, {"stale", stale}, {"churn", churn}, {"mode switch", modeSwitch},
+    {"loss during start", lossDuringStart}, {"stuck", stuck}, {"stale", stale}, {"churn", churn}, {"mode switch", modeSwitch}, {"speaker return", speakerReturn},
     {"sleep and wake", sleepWake}, {"refused", refused}, {"wire", wire}, {"drift", drift}};
   unsigned count = 0;
   for (const auto &[name, run] : groups) {
