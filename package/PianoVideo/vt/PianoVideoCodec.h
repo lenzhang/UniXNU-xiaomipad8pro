@@ -142,7 +142,10 @@ inline uint64_t sessionMbps(const Config &c) {
   const uint64_t mbs = frameMacroblocks(c);
   const Rate rate = admittedRate(c);
   const uint64_t demand = mbs * rate.num;
-  return rate.den && rate.num ? demand / rate.den + (demand % rate.den != 0) : mbs * kDefaultFps;
+  const uint64_t load = rate.den && rate.num ? demand / rate.den + (demand % rate.den != 0) : mbs * kDefaultFps;
+  // An advisory VUI can request more than the entire core. Reserve at
+  // most the core until the measured cadence is available for clock votes.
+  return load > kCoreMbps ? kCoreMbps : load;
 }
 struct Workload {
   uint64_t mbpf = 0, mbps = 0;
@@ -229,7 +232,7 @@ struct Picture {
   bool idr = false, reference = false, showExisting = false, hiddenOnly = false, hasHidden = false;
   uint32_t nalType = 0, temporalId = 0, decodeFrames = 1, annexBytes = 0;
 };
-inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = avc::MaxAu) {
+inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = nal::MaxAu) {
   if (!c.valid() || !p || !n || n > cap) return false;
   Picture out; out.annexBytes = n;
   if (c.isAv1()) {
@@ -253,11 +256,10 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   }
   if (picture) *picture = out; return true;
 }
-inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = avc::MaxAu) {
+inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = nal::MaxAu) {
   if (c.isAv1() || c.isVp9()) return accessUnit(p, n, c, picture, cap);
   if (!p || n > cap || !c.valid()) return false;
-  // Piano's native boundary also receives normalized bytes. Parameter
-  // sets may precede the first slice. Do not interpret their payload again.
+  // Inspect normalized test output. Native submission uses the queued visibility.
   for (uint32_t i = 0; i + 4 < n; ++i) {
     if (nal::be32(p + i) != 1) continue;
     i += 4;

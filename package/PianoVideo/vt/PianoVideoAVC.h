@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Bounded progressive 8-bit 4:2:0 AVC admission. It refuses what the decoder cannot do (fields, other chroma or depth, FMO), what
-// cannot be parsed, and what the DMA buffers cannot hold; metadata the decoder does not use is read over. Every refusal of
-// config() has a short word (docs/drivers/video.md, section 16). Which geometry and DPB a session may use is
-// codec::nativeAdmitted's; this parser validates geometry, parameter sets and picture identity before any caller bytes can reach
-// the Iris DMA buffers.
+// Detailed AVC syntax for the encoder and standalone qualification fixtures.
+// The VT decoder reads session fields in PianoVideoAVCStream.h.
 #pragma once
 #include "PianoVideoNal.h"
 #include "../VideoGeometry.h"
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace avc {
-constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // Native VT callers use kAuWide.
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;
 constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 256;
 using nal::Bits;
 // Validate EBSP separately: forbidden start codes and invalid emulation bytes

@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
-// HEVC Main/Main10 hvc1 and fixed-parameter hev1 admission.
-// Parameter sets are immutable for a session. The caller must start at IDR;
-// CRA/BLA are admitted only within an already established reference history.
+// Detailed HEVC syntax for the encoder and standalone qualification fixtures.
+// The VT decoder reads session fields in PianoVideoHEVCStream.h.
 #pragma once
 #include "PianoVideoNal.h"
 #include "../VideoGeometry.h"
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace hevc {
-constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // Native VT callers use kAuWide.
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;
 constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 1024, MaxDpb = 10;
 using nal::Bits;
 inline unsigned ceilLog2(uint32_t value) {

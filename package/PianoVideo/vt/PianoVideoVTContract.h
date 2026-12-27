@@ -270,8 +270,13 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
     if (value.type != cc("datv") || !unwrapDatv(value.body,value.size,p,n)) return false;
     // Only VP9/AV1 use vdim for the picture. An AVC or HEVC fdsc can
     // repeat a padded, cropped or unrelated presentation size.
-    if (avc) return codec::parseAvc(p,n,incoming) && cfg.same(incoming);
-    if (cfg.isHevc()) return codec::parseHevc(p,n,incoming) && cfg.same(incoming);
+    if (avc || cfg.isHevc()) {
+      if (!(avc ? codec::parseAvc(p,n,incoming) : codec::parseHevc(p,n,incoming))) return false;
+      if (overEnvelope)
+        *overEnvelope = incoming.s.codedWidth != cfg.s.codedWidth ||
+                        incoming.s.codedHeight != cfg.s.codedHeight || incoming.depth != cfg.depth;
+      return cfg.same(incoming);
+    }
     const uint32_t w = le32(dimensions.body), h = le32(dimensions.body + 4);
     if (overEnvelope) *overEnvelope = !caps::dimensionsSupported(w,h);
     if (cfg.isVp9()) {
@@ -447,7 +452,7 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
         (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) ||
          !(scratch ? sampleFormat(fdsc,*cfg,*scratch,&r.overEnvelope) : sampleFormat(fdsc,*cfg))))return false;
     vtwire::Atom atom;
-  // kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, known key 10 (_sbufAtom_InitializeKnownKeys); a true
+    // kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, known key 10 (_sbufAtom_InitializeKnownKeys); a true
     // boolean's property list has 9 for its object.
     vtwire::Atom keys, reset;
     r.restart = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("satt"),atom) && vtwire::find(atom.body,atom.size,vtwire::cc("dict"),keys) &&
@@ -506,15 +511,12 @@ __attribute__((noinline)) inline void logAvcRefusal(const uint8_t *message, uint
 // URL or pixel content. av1Refusal is the pure half, read by the host tests; the kext logs it.
 constexpr uint32_t kAv1RefusalBytes = 64;
 struct Av1Refusal { uint32_t bytes = 0, shown = 0; const char *reason = "none"; char hex[2 * kAv1RefusalBytes + 1] = {}; };
-inline void av1Refusal(const uint8_t *p, uint32_t n, Av1Refusal &out) {
+inline void av1Refusal(const uint8_t *p, uint32_t n, Av1Refusal &out, const char *reason) {
   out = Av1Refusal{};
   out.bytes = n;
   out.shown = n < kAv1RefusalBytes ? n : kAv1RefusalBytes;
   constexpr char digits[] = "0123456789abcdef";
   for (uint32_t i = 0; i < out.shown; ++i) { out.hex[2 * i] = digits[p[i] >> 4]; out.hex[2 * i + 1] = digits[p[i] & 15]; }
-  av1::Config again;
-  const char *reason = nullptr;
-  av1::parseAv1C(p, n, again, &reason);   // the same bytes refuse the same way; this time for the branch's name
   out.reason = reason ? reason : "none";
 }
 // Whether a refused format request earns the line: a dsta whose av1C the parser refused. A dcan asks about a
@@ -522,7 +524,7 @@ inline void av1Refusal(const uint8_t *p, uint32_t n, Av1Refusal &out) {
 inline bool av1RefusalOf(const uint8_t *message, uint32_t bytes, const FormatReport &r, Av1Refusal &out) {
   vtwire::Header head;
   if (!r.av1Config || !vtwire::header(message, bytes, head) || head.type != vtwire::cc("dsta")) return false;
-  av1Refusal(r.av1Config, r.av1ConfigBytes, out);
+  av1Refusal(r.av1Config, r.av1ConfigBytes, out, r.av1Reason);
   return true;
 }
 // The kext's one line per refused dsta; its own frame keeps the hex buffer off the format parser's stack.
