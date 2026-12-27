@@ -54,6 +54,7 @@ struct model {
    nir_shader *nir;
    nir_function_impl *impl;
    unsigned threads, subgroup, group[3];
+   uint32_t groups[3];                               /* the grid, for a shader that asks */
    struct model_value *ssa[MODEL_THREADS];
    struct model_value var[MODEL_THREADS][MODEL_ELEMENTS]; /* function variables, an array's elements in a row */
    const nir_variable *vars[MODEL_VARS];
@@ -63,7 +64,8 @@ struct model {
    uint8_t shared[MODEL_SHARED];
    uint32_t storage[PIANO_DIRECT_BINDINGS * 4];      /* PIANO_DIRECT_AIR_STORAGE_UBO */
    uint32_t air[PIANO_DIRECT_AIR_DATA_DWORDS];       /* PIANO_DIRECT_AIR_UBO */
-   uint64_t root[PIANO_ROOT_FIRST_SLOT + PIANO_DIRECT_BINDINGS][4]; /* PIANO_DIRECT_AIR_ROOT_UBO, pm4.cpp pack_roots */
+   uint64_t root[PIANO_ROOT_FIRST_SLOT + 2 * PIANO_DIRECT_BINDINGS][4]; /* PIANO_DIRECT_AIR_ROOT_UBO, pm4.cpp pack_roots */
+   uint64_t arguments[2];                            /* PIANO_DIRECT_ARGUMENT_UBO: where the root table is */
    uint8_t sink[256];                                /* where an access past a buffer's end goes */
    struct model_range range[MODEL_RANGES];
    unsigned ranges;
@@ -91,6 +93,9 @@ model_buffer(struct model *m, unsigned slot, void *data, uint32_t bytes)
    m->storage[4 * slot + 2] = bytes;
    uint64_t *const root = m->root[PIANO_ROOT_FIRST_SLOT + slot];
    root[0] = root[1] = address, root[2] = bytes;
+   /* The rows a pointer from memory is looked up in, by address. */
+   m->root[1][1] = PIANO_ROOT_FIRST_SLOT + PIANO_DIRECT_BINDINGS;
+   memcpy(m->root[m->root[1][1] + m->root[1][2]++], root, sizeof(m->root[0]));
 }
 
 /* The bytes at `address`; a shader never leaves a buffer, whatever it asks. */
@@ -187,18 +192,21 @@ model_tex(struct model *m, unsigned t, const nir_tex_instr *tex, struct model_va
    }
 }
 
-/* The storage of a function variable, or of one element of an array of them;
+/* The storage of a function variable, or of one element of an array or of arrays of them;
  * NULL for an element outside the array, which holds no value. */
 static struct model_value *
 model_var(struct model *m, unsigned t, nir_src src)
 {
    const nir_deref_instr *d = nir_src_as_deref(src);
    uint32_t element = 0, length = 1;
+   bool inside = true;
    MODEL_CHECK(d);
-   if (d->deref_type == nir_deref_type_array) {
-      element = model_src(m, t, d->arr.index)->c[0].u32;
+   while (d->deref_type == nir_deref_type_array) {
+      const uint32_t index = model_src(m, t, d->arr.index)->c[0].u32;
       d = nir_deref_instr_parent(d);
-      length = glsl_get_length(d->type);
+      inside &= index < glsl_get_length(d->type);
+      element += index * length;
+      length *= glsl_get_length(d->type);
    }
    MODEL_CHECK(d->deref_type == nir_deref_type_var);
    unsigned i = 0;
@@ -211,7 +219,7 @@ model_var(struct model *m, unsigned t, nir_src src)
       m->elements += length;
       m->var_count++;
    }
-   return element < length ? &m->var[t][m->var_at[i] + element] : NULL;
+   return inside ? &m->var[t][m->var_at[i] + element] : NULL;
 }
 
 /* The bytes a global access adds to its base address. */
@@ -234,6 +242,10 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
    case nir_intrinsic_load_workgroup_id:
       for (unsigned i = 0; i < 3; ++i)
          out->c[i].u32 = m->group[i];
+      return;
+   case nir_intrinsic_load_num_workgroups:
+      for (unsigned i = 0; i < 3; ++i)
+         out->c[i].u32 = m->groups[i];
       return;
    case nir_intrinsic_load_base_workgroup_id:
       return;
@@ -259,6 +271,37 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
          *out = *model_src(m, from, in->src[0]);
       return;
    }
+   case nir_intrinsic_shuffle: {
+      const unsigned from = t - t % m->subgroup + b->c[0].u32;
+      if (b->c[0].u32 < m->subgroup && from < m->threads && live[from])
+         *out = *model_src(m, from, in->src[0]);
+      return;
+   }
+   case nir_intrinsic_reduce: {
+      const unsigned cluster = nir_intrinsic_cluster_size(in) ? nir_intrinsic_cluster_size(in) : m->subgroup;
+      bool any = false;
+      for (unsigned i = t - t % cluster; i < m->threads && i / cluster == t / cluster; ++i) {
+         if (!live[i])
+            continue;
+         nir_const_value next = model_src(m, i, in->src[0])->c[0], *srcs[] = {&out->c[0], &next};
+         if (any)
+            nir_eval_const_opcode(nir_intrinsic_reduction_op(in), &out->c[0], NULL, 1, bits, srcs,
+                                  m->nir->info.float_controls_execution_mode);
+         else
+            out->c[0] = next;
+         any = true;
+      }
+      return;
+   }
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all: {
+      const bool any = in->intrinsic == nir_intrinsic_vote_any;
+      out->c[0].b = !any;
+      for (unsigned i = t - t % m->subgroup; i < m->threads && i / m->subgroup == t / m->subgroup; ++i)
+         if (live[i] && model_src(m, i, in->src[0])->c[0].b == any)
+            out->c[0].b = any;
+      return;
+   }
    case nir_intrinsic_bindless_resource_ir3:
       out->c[0].u32 = a->c[0].u32 | (nir_intrinsic_desc_set(in) == PIANO_DIRECT_STORAGE_SET ? MODEL_BUFFER_VIEW : 0);
       return;
@@ -266,6 +309,7 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       const void *words = NULL;
       uint32_t limit = 0;
       switch (a->c[0].u32) {
+      case PIANO_DIRECT_ARGUMENT_UBO: words = m->arguments, limit = sizeof(m->arguments); break;
       case PIANO_DIRECT_AIR_UBO: words = m->air, limit = sizeof(m->air); break;
       case PIANO_DIRECT_AIR_STORAGE_UBO: words = m->storage, limit = sizeof(m->storage); break;
       case PIANO_DIRECT_AIR_ROOT_UBO: words = m->root, limit = sizeof(m->root); break;
@@ -290,6 +334,34 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       uint8_t *p = model_bytes(m, b->c[0].u64 + at, in->src[0].ssa->num_components * in->src[0].ssa->bit_size / 8);
       u_foreach_bit(i, nir_intrinsic_write_mask(in))
          memcpy(p + i * in->src[0].ssa->bit_size / 8, &a->c[i], in->src[0].ssa->bit_size / 8);
+      m->stores++;
+      return;
+   }
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap: {
+      const bool shared = in->intrinsic == nir_intrinsic_shared_atomic || in->intrinsic == nir_intrinsic_shared_atomic_swap;
+      const uint32_t at = shared ? a->c[0].u32 + nir_intrinsic_base(in) : 0;
+      MODEL_CHECK(bits == 32 && at + 4 <= MODEL_SHARED);
+      uint8_t *p = shared ? m->shared + at : model_bytes(m, a->c[0].u64, 4);
+      const nir_const_value old = model_read(p, 32);
+      nir_const_value next = b->c[0];
+      switch (nir_intrinsic_atomic_op(in)) {
+      case nir_atomic_op_iadd: next.u32 = old.u32 + next.u32; break;
+      case nir_atomic_op_imin: next.i32 = MIN2(old.i32, next.i32); break;
+      case nir_atomic_op_umin: next.u32 = MIN2(old.u32, next.u32); break;
+      case nir_atomic_op_imax: next.i32 = MAX2(old.i32, next.i32); break;
+      case nir_atomic_op_umax: next.u32 = MAX2(old.u32, next.u32); break;
+      case nir_atomic_op_iand: next.u32 &= old.u32; break;
+      case nir_atomic_op_ior: next.u32 |= old.u32; break;
+      case nir_atomic_op_ixor: next.u32 ^= old.u32; break;
+      case nir_atomic_op_xchg: break;
+      case nir_atomic_op_cmpxchg: next = old.u32 == next.u32 ? model_src(m, t, in->src[2])->c[0] : old; break;
+      default: MODEL_CHECK(!"atomic operation");
+      }
+      memcpy(p, &next, 4);
+      out->c[0] = old;
       m->stores++;
       return;
    }
@@ -570,6 +642,7 @@ model_begin(struct model *m, nir_shader *nir, unsigned subgroup, uint32_t views)
    m->air[PIANO_DIRECT_LINEAR_VIEWS_DWORD] = (uint32_t)table;
    m->air[PIANO_DIRECT_LINEAR_VIEWS_DWORD + 1] = table >> 32;
    m->air[PIANO_DIRECT_LINEAR_VIEWS_DWORD + 2] = sizeof(linear_views);
+   m->arguments[0] = model_map(m, m->root, sizeof(m->root));
    m->root[1][0] = model_map(m, m->sink, sizeof(m->sink));
 }
 
