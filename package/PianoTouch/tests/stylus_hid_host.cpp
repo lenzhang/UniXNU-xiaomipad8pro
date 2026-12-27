@@ -305,6 +305,43 @@ static PenSample sample(const PenUpdate &u, unsigned i = 0)
   return result;
 }
 
+static void testSeparateReports()
+{
+  PenBinding split = owner;
+  split.force.framing = split.usage.framing = ReportId::separate;
+  PenFusion pen(split, 100);
+  auto pressure = pressurePacket(0x105, 0xee);   // low byte aliases the report ID
+  auto buttons = buttonsPacket(kBarrelUpperUsage);
+  pressure.erase(pressure.begin() + kAttHeaderBytes);
+  buttons.erase(buttons.begin() + kAttHeaderBytes);
+  for (size_t n = 0; n < pressure.size(); ++n) {
+    int32_t value = -1;
+    CHECK(!decodePressureNotification(split.force, pressure.data(), n, value) && value == -1);
+  }
+  phases(pen.buttons(1, {42, 1}, buttons.data(), buttons.size()), {});
+  auto hover = panel(pen, 2, 1);
+  phases(hover, {Phase::arrive, Phase::hover});
+  CHECK(!hover.changes[1].pressureValid && sample(hover, 1).axes.buttons);
+  pressure.push_back(0xee);  // optional trailing data makes this as long as an ID-inclusive report
+  phases(pen.pressure(3, {42, 3}, pressure.data(), pressure.size()), {});
+  const auto down = panel(pen, 4, 2);
+  phases(down, {Phase::down});
+  CHECK(down.changes[0].pressureValid && sample(down).axes.pressure == 0x105);
+  buttons.back() = 0;
+  auto clear = pen.buttons(5, {42, 5}, buttons.data(), buttons.size());
+  phases(clear, {Phase::drag});
+  CHECK(!sample(clear).axes.buttons && sample(clear).axes.pressure == 0x105);
+  pressure[kAttHeaderBytes] = pressure[kAttHeaderBytes + 1] = 0;
+  phases(pen.pressure(6, {42, 6}, pressure.data(), pressure.size()), {});
+  auto up = panel(pen, 7, 3);
+  phases(up, {Phase::up});
+  CHECK(up.changes[0].pressureValid && !sample(up).axes.pressure);
+  auto after = panel(pen, 106, 4);
+  phases(after, {Phase::hover});
+  CHECK(!after.changes[0].pressureValid);
+  phases(pen.disconnect(), {Phase::depart});
+}
+
 static void testLostOutput()
 {
   PenFusion m(owner, 20);
@@ -316,6 +353,7 @@ static void testLostOutput()
   // Teardown cannot be rejected by timestamp order.
   const auto end = m.disconnect();
   phases(end, {Phase::up, Phase::depart});
+  CHECK(!end.changes[0].pressureValid && !end.changes[1].pressureValid);
   CHECK(samePoint(sample(end).point, {10, 12}) && sameAxes(sample(end).axes, {kInRange}));
   CHECK(sameAxes(sample(end, 1).axes, {}));
   phases(m.disconnect(), {});
@@ -627,6 +665,7 @@ int main()
   testRotation();
   testBle();
   testReportOwnership();
+  testSeparateReports();
   testStylusFrame();
   testLostOutput();
   testOrigin();

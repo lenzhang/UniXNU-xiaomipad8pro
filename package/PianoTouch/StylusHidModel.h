@@ -268,8 +268,9 @@ inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
   return true;
 }
 
-// Model envelope only: opcode + handle + ID-inclusive report as described by
-// the reference reader. A real HOGP callback can supply the ID separately.
+// Model envelope only: opcode + handle + report. The discovery record
+// determines whether the ID is carried in-band or supplied separately.
+// Never infer framing from a pressure byte that happens to equal an ID.
 // Confirm framing and ownership against the M80p Report Map before use.
 // In the reference reader report 5 carries the tip pressure — 15 bytes
 // including the ID, LE16 at +1, accepted range 0..kPressureMax; the remaining
@@ -284,22 +285,32 @@ constexpr size_t kAttHeaderBytes = 3;   // opcode, value handle LE16
 constexpr uint8_t kBarrelLowerUsage = 0x4e, kBarrelUpperUsage = 0x4b;
 constexpr uint8_t kBarrelLower = 1u << 0, kBarrelUpper = 1u << 1;
 
+enum class ReportId : uint8_t { inBand, separate };
 struct HogpReport {
   uint16_t handle = 0;  // discovered Report characteristic value handle
   uint8_t id = 0, type = 0;
+  ReportId framing = ReportId::inBand;
 };
 
-inline bool hogpHeader(const HogpReport &report, const uint8_t *data, size_t len, uint8_t expectedId, size_t reportBytes)
+inline const uint8_t *hogpValue(const HogpReport &report, const uint8_t *data, size_t len,
+                                uint8_t expectedId, size_t valueBytes)
 {
-  return data && report.id == expectedId && len >= kAttHeaderBytes + reportBytes && report.type == kInputReport && report.handle &&
-         data[0] == kAttNotification && le16(data + 1) == report.handle && data[3] == report.id;
+  if (!data || len < kAttHeaderBytes || report.id != expectedId || report.type != kInputReport ||
+      !report.handle || data[0] != kAttNotification || le16(data + 1) != report.handle) return nullptr;
+  size_t offset = kAttHeaderBytes;
+  if (report.framing == ReportId::inBand) {
+    if (len == offset || data[offset] != expectedId) return nullptr;
+    ++offset;
+  }
+  return len - offset >= valueBytes ? data + offset : nullptr;
 }
 
 // BLE report 5 -> the tip pressure (0..kPressureMax; larger is rejected).
 inline bool decodePressureNotification(const HogpReport &report, const uint8_t *data, size_t len, int32_t &pressure)
 {
-  if (!hogpHeader(report, data, len, kPressureReportId, kPressureReportBytes)) return false;
-  const int32_t value = le16(data + 4);
+  const auto *p = hogpValue(report, data, len, kPressureReportId, kPressureReportBytes - 1);
+  if (!p) return false;
+  const int32_t value = le16(p);
   if (value > kPressureMax) return false;
   pressure = value;
   return true;
@@ -308,8 +319,9 @@ inline bool decodePressureNotification(const HogpReport &report, const uint8_t *
 // BLE report 2 -> the raw barrel bits (kBarrelLower / kBarrelUpper).
 inline bool decodeButtonsNotification(const HogpReport &report, const uint8_t *data, size_t len, uint8_t &barrels)
 {
-  if (!hogpHeader(report, data, len, kButtonsReportId, kButtonsReportBytes)) return false;
-  switch (data[4]) {
+  const auto *p = hogpValue(report, data, len, kButtonsReportId, kButtonsReportBytes - 1);
+  if (!p) return false;
+  switch (p[0]) {
   case 0: barrels = 0; return true;
   case kBarrelLowerUsage: barrels = kBarrelLower; return true;
   case kBarrelUpperUsage: barrels = kBarrelUpper; return true;
@@ -536,7 +548,9 @@ struct PenChange {
   Phase phase;
   Tool tool;
   uint8_t report[kPenReportBytes];
-  bool tiltValid;   // distinguish absent ring from a measured zero in replay
+  // An up on loss and an absent ring use zero on the wire. Keep
+  // missing inputs distinct from measured zero in the replay.
+  bool tiltValid, pressureValid;
 };
 struct PenUpdate {
   // At most old up/depart and new arrive/point.
@@ -592,6 +606,7 @@ public:
       --count_;
       if (now - f.time >= age_) continue;
       force_ = f;
+      haveForce_ = true;
       break;
     }
     point(out);
@@ -677,13 +692,17 @@ private:
       return true;
     }
     const bool expireUsage = barrels_ && now - lastUsage_.time >= age_;
-    const bool expireForce = force_.value && now - force_.time >= age_;
+    const bool expireForce = haveForce_ && now - force_.time >= age_;
     if (expireUsage) barrels_ = 0;
-    if (expireForce) force_ = {};
+    const bool releaseTip = expireForce && force_.value;
+    if (expireForce) {
+      haveForce_ = false;
+      force_ = {};
+    }
     // A new matrix commits all axes together. Keep the previous tip
     // state until point() sees the replacement force or finish() lifts it.
     // Otherwise expiry followed by fresh force would split one stroke.
-    if (!replacingPoint && near() && (expireUsage || expireForce)) point(out);
+    if (!replacingPoint && near() && (expireUsage || releaseTip)) point(out);
     return true;
   }
 
@@ -694,6 +713,7 @@ private:
     change.phase = phase;
     change.tool = tool_;
     change.tiltValid = tiltValid_ && phase != Phase::depart;
+    change.pressureValid = haveForce_;
     packPenReport(sample_, rotation_, change.report, sizeof change.report);
   }
 
@@ -713,6 +733,7 @@ private:
   void finish(PenUpdate &out)
   {
     head_ = count_ = 0;
+    haveForce_ = false;
     force_ = {};
     barrels_ = 0;
     ended_ = true;
@@ -729,6 +750,7 @@ private:
   static constexpr unsigned kQueue = 10;
   struct Force { uint64_t time; int32_t value; };
   Force queue_[kQueue]{}, force_{};
+  bool haveForce_ = false;
   unsigned head_ = 0, count_ = 0;
   History lastForce_, lastUsage_;
   FrameSequence transport_, planes_;
