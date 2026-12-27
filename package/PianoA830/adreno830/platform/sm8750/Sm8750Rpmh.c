@@ -1141,7 +1141,8 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
 static int host_ddr(Sm8750RpmhHost *host)
 {
     Sm8750RpmhRequest request;
-    const Sm8750RpmhBandwidth need = Sm8750RpmhBandwidthJoin((Sm8750RpmhBandwidth){0, host->ddr_want_kbps},
+    const Sm8750RpmhBandwidth need = Sm8750RpmhBandwidthJoin(
+        (Sm8750RpmhBandwidth){host->gpu_avg_kbps, host->ddr_want_kbps},
         Sm8750RpmhBandwidthJoin(host->display_ddr, host->clients_ddr));
     int rc;
     if (!host->ddr_retry && (host->held & Sm8750RpmhHeldDdr) && host->ddr_avg_kbps == need.avg_kbps &&

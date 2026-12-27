@@ -374,6 +374,7 @@ typedef struct Sm8750RpmhHost {
     uint32_t ddr_avg_kbps;                  /* delivered host average */
     /* What the next vote is made of; each stands until its owner changes it, also when a write fails. */
     uint32_t ddr_want_kbps;                 /* the host's own request: a peak (the boot vote, the idle base, the CPU step) */
+    uint32_t gpu_avg_kbps;                  /* what the GPU's work moves; its peak is the GMU's own vote */
     Sm8750RpmhBandwidth display_ddr;        /* the scanout */
     Sm8750RpmhBandwidth clients_ddr;        /* the other bus masters together (A830DdrClients) */
     uint32_t ddr_retry;                     /* the last DDR write did not complete: the next one is sent whatever it asks

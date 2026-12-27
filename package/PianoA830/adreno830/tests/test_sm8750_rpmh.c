@@ -1957,6 +1957,12 @@ static void test_concurrent_ddr(void)
     LAST(1640, 11673, 820, 5836);
     CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, Sm8750RpmhBandwidthJoin(video, storage))));
     LAST(4705, 12060, 2352, 6030);
+    host.gpu_avg_kbps = 9298828;                            /* the GPU half busy at DDR level 11: its peak is the GMU's vote */
+    CHECK(!Sm8750RpmhHostDdr(&host, 0));
+    LAST(9354, 12060, 4677, 6030);
+    host.gpu_avg_kbps = 0;
+    CHECK(!Sm8750RpmhHostDdr(&host, 0));
+    LAST(4705, 12060, 2352, 6030);
     unsigned sent = m->nsent;                               /* storage ends under video's larger peak: the same need, no write */
     CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, video)) && m->nsent == sent);
     CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, storage)));
