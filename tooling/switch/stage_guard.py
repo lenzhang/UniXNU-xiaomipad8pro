@@ -147,7 +147,7 @@ IsRamPayloadVolume (""")
         change("(gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke",
                "(gST->ConIn != NULL) && gST->ConIn->ReadKeyStroke && !EFI_ERROR (gST->ConIn->ReadKeyStroke")
         change("  gBS->Stall (500000);", "  PianoCaption (Ui, Entry, TRUE);")
-        change("!UniXNUToolsWaitKey (&Key, NULL)", "!PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)")
+        change("UniXNUToolsWaitKey (&Key, NULL)", "PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)")
     elif name == "PianoBootGuard.c":
         # Preserve "unknown" when charger discovery or a Type-C read fails.
         # Existing legacy SDAM policy still uses its boolean view.
