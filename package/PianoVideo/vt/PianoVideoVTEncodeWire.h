@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Auto levels, Epba and colour extension entries: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
+// MaxFrameDelayCount property: Snapdragon8Elite-Hackintosh vt/PianoVideoVTEncoder.h (MIT), Copyright (c) 2026 mccding and contributors.
 #pragma once
 #ifdef KERNEL
 #include <PianoRam.h>
@@ -173,6 +174,15 @@ public:
     const auto p = object(id);
     if (p.type < 0x10 || p.type > 0x13 || p.size != (1u << (p.type & 15))) return false;
     out = int64_t(read(p.value, p.size));
+    return true;
+  }
+  // A signed integer of any bplist width: -1 is a valid MaxFrameDelayCount.
+  // MaxFrameDelayCount: Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors (MIT).
+  bool signedInteger(unsigned id, int64_t &out) const {
+    const auto p = object(id);
+    if (p.type < 0x10 || p.type > 0x13 || p.size != (1u << (p.type & 15))) return false;
+    const unsigned shift = 64 - 8 * (p.type & 15);
+    out = int64_t(read(p.value, p.size) << shift) >> shift;
     return true;
   }
   // A non-negative integer or real scaled by `scale` and rounded, decoded
@@ -413,6 +423,7 @@ struct Hints {
   uint32_t fpsMilli = 30000;         // ExpectedFrameRate x 1000
   uint32_t interval = 9;             // MaxKeyFrameInterval, 0 = no limit
   uint32_t intervalMs = 0;           // MaxKeyFrameIntervalDuration, 0 = no limit
+  int32_t frameDelay = -1;           // MaxFrameDelayCount, -1 = unset (the stream never reorders; the hint is echoed)
   uint32_t cbrRate = 0;              // ConstantBitRate target, bit/s (CBR when set)
   uint32_t qualityPct = 0;           // Quality x 100, 0..100 (CQ when set)
   uint64_t fpsBits = 0, durationBits = 0, cbrBits = 0, qualityBits = 0; // client reals, echoed exactly
@@ -425,7 +436,7 @@ struct Hints {
   const ProfileLevel *profile = nullptr;   // entry in the static codec tables
 };
 
-enum class Kind : uint8_t { BitRate, FrameRate, Interval, IntervalDuration, Profile, Reorder, Temporal, RealTime,
+enum class Kind : uint8_t { BitRate, FrameRate, Interval, IntervalDuration, FrameDelay, Profile, Reorder, Temporal, RealTime,
                             Entropy, Primaries, Transfer, Matrix, FieldCount, Hardware, ConstantBitRate, Quality,
                             DataRateLimits, Speed };
 struct Property {
@@ -441,7 +452,8 @@ inline constexpr Property Properties[] = {
   {"TransferFunction", Kind::Transfer}, {"YCbCrMatrix", Kind::Matrix},
   {"FieldCount", Kind::FieldCount}, {"UsingHardwareAcceleratedVideoEncoder", Kind::Hardware},
   {"ConstantBitRate", Kind::ConstantBitRate}, {"Quality", Kind::Quality},
-  {"DataRateLimits", Kind::DataRateLimits}, {"PrioritizeEncodingSpeedOverQuality", Kind::Speed}
+  {"DataRateLimits", Kind::DataRateLimits}, {"PrioritizeEncodingSpeedOverQuality", Kind::Speed},
+  {"MaxFrameDelayCount", Kind::FrameDelay}
 };
 constexpr unsigned PropertyCount = sizeof Properties / sizeof *Properties;
 static_assert(PropertyCount <= 32);   // emul keeps one bit per key
@@ -530,6 +542,7 @@ inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s,
   case Kind::FrameRate: return h.fpsReal ? p.real(h.fpsBits) : p.integer(h.fpsMilli / 1000);
   case Kind::Interval: return p.integer(h.interval);
   case Kind::IntervalDuration: return h.durationReal ? p.real(h.durationBits) : p.integer(h.intervalMs / 1000);
+  case Kind::FrameDelay: return p.integer(h.frameDelay);
   case Kind::Profile: {
     return p.string(h.profile ? h.profile->name : profileLevel(s, defaultProfileLevel(s.codec)).name);
   }
@@ -569,7 +582,8 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
   for (unsigned i = 0; i < PropertyCount; ++i) {
     const auto &item = Properties[i];
     if (!available(item, s)) continue;
-    const bool numeric = item.kind <= Kind::IntervalDuration || item.kind == Kind::ConstantBitRate || item.kind == Kind::Quality;
+    const bool numeric = item.kind <= Kind::IntervalDuration || item.kind == Kind::FrameDelay ||
+                         item.kind == Kind::ConstantBitRate || item.kind == Kind::Quality;
     if (!supported) {
       // esav: the numeric settings a multi-pass or resumed session restores.
       if (!numeric) continue;
@@ -587,6 +601,7 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
       case Kind::FrameRate: lo = enc::kMinFps; hi = enc::kMaxFps; break;
       case Kind::Interval: lo = 0; hi = INT32_MAX; break;
       case Kind::IntervalDuration: lo = 0; hi = UINT32_MAX / 1000; break;
+      case Kind::FrameDelay: lo = -1; hi = 64; break;
       case Kind::Quality: lo = 0; hi = enc::kMaxQuality; break;
       default: break;
       }
@@ -660,6 +675,17 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     staged.durationBits = bits;
     staged.durationReal = real;
     break;
+  case Kind::FrameDelay: {
+    int64_t delay = 0;
+    if (value.signedInteger(id, delay)) {
+      if (delay < -1) return Parameter;
+      staged.frameDelay = int32_t(delay > 64 ? 64 : delay);
+    } else {
+      if (!value.number(id, 1, scaled)) return Parameter;
+      staged.frameDelay = int32_t(scaled > 64 ? 64 : scaled);
+    }
+    break;
+  }
   case Kind::Profile: {
     if (!value.string(id, text, sizeof text)) return Parameter;
     staged.profile = nullptr;
