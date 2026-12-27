@@ -2033,7 +2033,6 @@ void PianoCamera::serve()
   gServing = true;
   IOLockUnlock(gServeLock);
   stage(7, "level 5: ready for captures (PianoCameraUserClient)");
-  Ops &ops = gWork.ops;
   for (;;) {
     IOLockLock(gServeLock);
     while ((!gRequestPending || gRequestDone) && !gLiveRing.active) {
