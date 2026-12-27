@@ -15,7 +15,7 @@
 class NativeAdrenoVm;
 class NativeAdrenoSubmit;
 class A830Rings;
-class NativeAdrenoTimer;
+class A830GpuClock;
 struct NativeAdrenoRingClock;
 struct NativeAdrenoAbiDeviceInfo;
 struct Adreno830Status;
@@ -443,7 +443,7 @@ static inline const char *NativeAdrenoMethodName(uint32_t method)
     static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree",nullptr,"WaitFence","GetTimestamp","GetStatus",
                                       "SetMetadata","GetMetadata","CreateQueue","CloseQueue","BoCpuMap","BoCpuUnmap","GetDeviceInfo",
                                       "BoImport","SetPriority","Note",nullptr,"GetSurfaceGen","BoSetPurgeable",
-                                      "GetTransientInfo","SubmitJob"};
+                                      "GetTransientInfo","SubmitJob","PerfCounters","BoBind"};
     return method<sizeof names/sizeof names[0]?names[method]:nullptr;
 }
 /* IOReturn.h's name of the codes the shell and its core answer, null for another. */
@@ -475,7 +475,8 @@ static inline const char *NativeAdrenoReturnName(IOReturn status)
 static inline bool NativeAdrenoCallRoutine(uint32_t method,IOReturn status)
 {
     return !status || (method==6 /* WaitFence */ && uint32_t(status)==0xe00002d6u) ||
-           ((method==NativeAdrenoMethodSubmitJob || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
+           ((method==NativeAdrenoMethodSubmitJob || method==NativeAdrenoMethodBoFree || method==NativeAdrenoMethodBoBind) &&
+            uint32_t(status)==0xe00002d5u) ||
            (method==8 /* GetStatus */ && uint32_t(status)==0xe00002c7u);
 }
 /* How often a repeated event is written: its first time, then at its 10th, 100th, 1000th, ... occurrence with the count, so a failure
@@ -536,7 +537,7 @@ extern "C" {
  * any lock of the shell (NativeAdrenoRing::observeFence): A830Fence::wait once the orchestrator installed it as the ring's waiter
  * (NativeAdrenoRing::setWaiter, ARCHITECTURE 4.13.3), else polling with the clock's idle hook. */
 IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,A830Rings *rings,
-    const NativeAdrenoRingClock *clock,const NativeAdrenoTimer *timer,const NativeAdrenoAbiDeviceInfo *info,
+    const NativeAdrenoRingClock *clock,const A830GpuClock *gpu_clock,const NativeAdrenoAbiDeviceInfo *info,
     uint32_t input_bits,uint32_t output_bits);
 /* The two hooks Adreno830Status.cpp calls (weak empty defaults there, the definitions here; thread context, never a hot path):
  * the status block as the OSData property "Adreno830Status" of NativeAdrenoGpuPublished whenever its rows changed (a no-op
@@ -563,7 +564,7 @@ IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodi
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h, NativeAdrenoPublish.cpp; the board's callPlatformFunction
  * "native-adreno-surface-fences-v2": param1 = uint64_t *firstPa, param2 = NativeAdrenoSurfaceFenceReply *). */
-extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *completed,const uint64_t *own=nullptr);
+extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *completed);
 extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSurfaceFenceReply *reply);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm's map path cleans a non-coherent import through its physical pages, invalidating
