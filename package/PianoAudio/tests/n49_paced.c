@@ -85,11 +85,17 @@ static void paced(uint32_t t)
     }
 }
 
+static void ordinary_boot(AudioSessionConfig *c)
+{
+    life_boot(c);
+    c->level = 9;
+}
+
 int main(void)
 {
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     life = LifeDeadAtBoot;
-    fixture_session_setup = life_boot;
+    fixture_session_setup = ordinary_boot;
     fixture_engine = no_second_engine;
 #if __has_include("AudioPeriod.h")
     g_setup = setup;

@@ -1215,8 +1215,8 @@ extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, i
     int16_t *in = sh ? static_cast<int16_t *>(IOMallocData(AUDIO_LIVE_MIC_RING_BYTES)) : nullptr;
     if (!in) {
         if (sh) IOFreeType(sh, AudioLiveShared);
-        if (gSinkLock) IOLockFree(gSinkLock);
-        if (gSpkStatusLock) IOLockFree(gSpkStatusLock);
+        if (gSinkLock) { IOLockFree(gSinkLock); gSinkLock = nullptr; }
+        if (gSpkStatusLock) { IOLockFree(gSpkStatusLock); gSpkStatusLock = nullptr; }
         return -1;
     }
     bzero(in, AUDIO_LIVE_MIC_RING_BYTES);
@@ -1231,7 +1231,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
 {
     AudioSessionConfig c;
     audio_session_defaults(&c);
-    c.level = a->level > 7 ? 7 : a->level;
+    c.level = a->level;
     c.keep = a->level >= 8 && gShared;
     c.dsp = a->dsp && gChannel && gLink.state == AlReady;
     c.ports = gLink.set >= 0 ? gLink.set : AudioPortsUbuntu;
@@ -1294,10 +1294,10 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     if (a->level >= 8) {
         if (gSession.kept) {
             piano_audio_set_property("piano-audio-levels", summary);
-            piano_audio_log("levels 8-%u: the macOS devices on the DSP (the hardware of levels 5 and 6 kept)", a->level);
+            piano_audio_log("levels 8-%u: the macOS devices on the DSP (local hardware prepared)", a->level);
             liveRun(a);
         } else {
-            piano_audio_log("levels 8-%u: not run: %s", a->level, !gShared ? "no dsp transport" : "levels 4, 5 and 6 must pass in the same boot");
+            piano_audio_log("levels 8-%u: not run: %s", a->level, !gShared ? "no dsp transport" : "DSP or local hardware preparation unavailable");
         }
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));
         failed |= !gSession.kept;

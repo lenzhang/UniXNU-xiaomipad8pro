@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio: the speakers and microphones of piano (SM8750: four FourSemi FS19xx amplifiers on the I2C hub's SE0 and the LPAIF
 // secondary TDM interface, DMICs on the LPASS VA macro, all driven through the audio DSP's AudioReach graph manager) for macOS 27,
-// native at EL1. Design, ladder and test plan: docs/drivers/audio.md. Facts and their sources: AudioHw.h. The levels (each runs the
-// ones below it):
+// native at EL1. Design, ladder and test plan: docs/drivers/audio.md. Facts and their sources: AudioHw.h. The diagnostic and live levels:
 //   piano-audio=1  a read-only survey of what the boot stages left of the audio path, logged as "PianoAudio: ..." lines: the main
 //                  TLMM's configuration and level of the amplifiers' bus (gpio64/65), reset (gpio129/108/128/107) and interrupt
 //                  (gpio84/67/66/81) pins and of the TDM pins (gpio121-124), and the apps SMMU's stream-match entries of the DSP's
@@ -20,9 +19,8 @@
 //   piano-audio=6  also the speaker graphs with a silent stream (the amplifiers stay down) and the microphone graphs opened and
 //                  closed: the TDM pins muxed, the DSP's PCM streams through bypass, the buffers in the audio slice (PianoDspMemory.h).
 //   piano-audio=7  also the tone walk, only with piano-audio-tone=1 (<= -20 dBFS, <= 3 s of tone, gain 160, 5 s watchdog): attended.
-//   piano-audio=8  levels 4-6 (and 7 with piano-audio-tone=1), then for the rest of the boot the macOS Speaker on the DSP (AudioLive.h:
-//                  the dsp transport; the speaker plan comes up with the first sound and goes down after 3 s without
-//                  one): at this level gain 160 and full scale at -20 dBFS. Sound comes out of the speakers.
+//   piano-audio=8  prepare amps, pins and DMA (run 4-7 only with piano-audio-tone=1), then the macOS Speaker on the DSP
+//                  (AudioLive.h, graph and clock driven by StartIO and WRITE_DONE): at this level gain 160 and full scale at -20 dBFS. Sound comes out of the speakers.
 //   piano-audio=9  also the daily level: piano-audio-gain=G (absent: 243, applied only while speaker protection runs, capped to 231 otherwise; =0 the level's own),
 //                  piano-audio-ceiling=DB (full scale at -DB dBFS, 1..40; absent 1, =0 the level's own), piano-audio-volume=P (the kernel's master volume,
 //                  percent, default 100) and the Speaker device's properties piano-audio-volume / piano-audio-mute.
@@ -430,7 +428,9 @@ bool PianoAudio::start(IOService *provider)
   if (gArgs.level > 10) note("piano-audio=%u: levels 11 and up are not built (docs/drivers/audio.md section 8); running 1-10", gArgs.level);
   note("level 1: loads only, nothing written%s%s", gArgs.level >= 2 ? "; level 2: the DSP link (one readiness query)" : "",
        gArgs.level >= 3 && gArgs.device ? "; level 3: the macOS devices on the null transport" : "");
-  if (gArgs.level >= 4)
+  if (gArgs.level >= 8 && gArgs.levels.tone != 1)
+    note("prepare amplifiers and DMA, open graphs on demand");
+  else if (gArgs.level >= 4)
     note("levels 4-%u: %s%s%s%s", gArgs.levels.level, "4 the LPASS clocks (PRM)", gArgs.level >= 5 ? ", 5 the amplifiers (powered down)" : "",
          gArgs.level >= 6 ? ", 6 the graphs with silence" : "",
          gArgs.level >= 7 ? (gArgs.levels.tone == 1 ? ", 7 the TONE WALK (piano-audio-tone=1: attended)" : ", 7 not without piano-audio-tone=1") : "");
@@ -454,7 +454,7 @@ bool PianoAudio::start(IOService *provider)
   if (gArgs.level >= 8) {
     const auto &l = gArgs.levels;
     const int prepareResult = piano_audio_live_prepare(gArgs.volume, l.micDual, l.micQuad);
-    note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s",
+    note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers on StartIO); %s",
          l.level, gArgs.level >= 10 ? " and the Mic" : "",
          prepareResult ? "no memory for the DSP transport: the devices stay silent" : "the DSP transport");
   }
@@ -565,7 +565,7 @@ void PianoAudio::devices()
   else
     snprintf(line, sizeof line, "%s%s%s as IOAudio2Devices on the %s transport (%s)", r & 1 ? "Speaker" : "", r == 3 ? " and " : "",
              r & 2 ? "Mic" : "", transport->name,
-             dsp ? "the speakers once levels 4-6 passed and the speaker plan runs; silence until then" : "silence: nothing reaches the hardware");
+             dsp ? "the speaker plan starts on demand" : "silence: nothing reaches the hardware");
   setProperty("piano-audio-devices", line);
   note("devices: %s", line);
 }

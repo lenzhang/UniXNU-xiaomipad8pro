@@ -523,8 +523,7 @@ static void stream_tick(AudioSession *s, uint32_t now)
 /* ------------------------------------------------------------------------------------------------------ the phases */
 static int speaker_prepare(AudioSession *s)
 {
-    LOG(s, "level 6: the TDM pins, the DSP's PCM streams, the buffers in the audio slice, then the speaker plan with the amplifiers "
-        "left down and a silent stream");
+    LOG(s, "prepare TDM pins, DSP PCM streams and buffers in the audio slice");
     /* Kept: a DSP addressing fact (32-bit addresses through the bypassed stream), not the XNU window. */
     if (!s->ops.dma || s->ops.dma_bytes < AUDIO_DMA_BYTES || (s->ops.dma_phys & 0xfffu) || s->ops.dma_phys + AUDIO_DMA_BYTES > 0x100000000ull) {
         result(s, 6, AudioLevelFailed, "no DSP-addressable buffer (the audio slice is not mapped)");
@@ -556,16 +555,22 @@ static int speaker_prepare(AudioSession *s)
     return 1;
 }
 
+/* A diagnostic OPEN or MAP lost before the live owner starts cannot be
+ * retired by that owner. Ordinary boots prepare local hardware only. */
+static int live_only(const AudioSession *s)
+{
+    return s->cfg.level >= 8 && s->cfg.keep && s->cfg.dsp && !s->cfg.tone;
+}
+
 static void finish(AudioSession *s, uint32_t now)
 {
-    /* Levels 8-10 take over what levels 5 and 6 set up, when the DSP's levels passed and nothing went off. Not level 5: an amplifier that
-     * is lost is tried again there, and the microphone needs none. */
     /* A failed tone power-up or unmute loses its slot, not the next
      * stream. Keep a failed test result, and require a clean DSP undo. */
     const int tone_undone = s->tone_bus_failed && !s->seq.undo_errors && !s->seq.mapping_live &&
                             (s->seq.error == ArSeqErrLocal || s->seq.error == ArSeqErrAbort);
-    s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->speaker_ok && s->result[4] == AudioLevelPassed &&
-              s->result[6] == AudioLevelPassed && (s->result[7] != AudioLevelFailed || tone_undone) &&
+    s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->speaker_ok &&
+              (live_only(s) || (s->result[4] == AudioLevelPassed && s->result[6] == AudioLevelPassed &&
+                                (s->result[7] != AudioLevelFailed || tone_undone))) &&
               !s->amps.started && !s->amp_reset_unconfirmed;
     if (s->kept) {
         LOG(s, "the amplifiers in slots %#x stay configured, muted and powered down, the TDM pins muxed: levels 8 and up take them over",
@@ -626,6 +631,12 @@ static void begin(AudioSession *s, int phase, uint32_t now)
         case PhSpeaker:
             if (s->cfg.level < 6) {phase = PhEnd; continue;}
             if (!s->cfg.dsp) {skip_from(s, 6, "needs the DSP link (piano-power=2, level 2's APM ready)"); phase = PhEnd; continue;}
+            if (live_only(s)) {
+                s->speaker_ok = speaker_prepare(s);
+                skip_from(s, 6, "graphs open on client demand");
+                phase = PhEnd;
+                continue;
+            }
             if (s->result[4] != AudioLevelPassed) {skip_from(s, 6, "level 4 did not pass (no DSP command after a failed one)"); phase = PhEnd; continue;}
             if (!speaker_prepare(s)) {skip_from(s, 7, "level 6 did not pass"); phase = PhEnd; continue;}
             s->speaker.amps_on = l6_amps_on;
@@ -825,7 +836,6 @@ void audio_session_init(AudioSession *s, const AudioSessionConfig *c, const Audi
     if (ops->late) ops->late->preset_any = c->preset_any;
     s->guard = guard;
     if (s->cfg.level < 4) s->cfg.level = 4;
-    if (s->cfg.level > 7) s->cfg.level = 7;
     s->ports = audio_ports(s->cfg.ports);
     if (!s->ports) {s->cfg.ports = AudioPortsUbuntu; s->ports = audio_ports(AudioPortsUbuntu);}
     if (s->cfg.silence_ms > AUDIO_SILENCE_MAX_MS) s->cfg.silence_ms = AUDIO_SILENCE_MAX_MS;
@@ -848,7 +858,10 @@ uint32_t audio_session_tick(AudioSession *s, const AdgObservation *o, uint32_t n
             s->cfg.preset_any ? "any valid one" : "the stock file only",
             s->cfg.tone == 1 ? "on (piano-audio-tone=1)" : s->cfg.tone < 0 ? "REFUSED (the walk's limits: <= 3 s of tone, <= 4 s in all)" : "off");
         if (s->cfg.tone < 0) s->cfg.tone = 0;
-        begin(s, PhClock, now_ms);
+        if (live_only(s)) {
+            result(s, 4, AudioLevelSkipped, "clock votes belong to the live plans");
+            begin(s, PhAmps, now_ms);
+        } else begin(s, PhClock, now_ms);
         if (s->finished) return 0;
     }
     if (s->cfg.dsp && !s->off) {
