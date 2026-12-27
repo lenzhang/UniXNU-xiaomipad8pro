@@ -559,8 +559,7 @@ int main()
         const uint32_t one[1]={0x70100000u};uint32_t issued=0;
         CHECK(r.submit(one,1,&issued)==kIOReturnSuccess && issued==1);
         CHECK(cp.haltSqe()==kIOReturnSuccess && cp.haltGbif(A830_T_GBIF_HALT_US)==kIOReturnSuccess);
-        uint32_t last=0;
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==1 && memptrs[1]==1);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==1 && memptrs[1]==1);
         m.secure=true;m.rptr=m.wptr=0;
         CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && cp.secure() && cp.record().hw_inits==2);
         CHECK(cp.startRing(0x200000,0x8000,0x300000)==kIOReturnSuccess && cp.startCp(0x301000,&fence)==kIOReturnSuccess && fence==10);
@@ -803,10 +802,10 @@ int main()
         bringUp(r,cp);
         static uint8_t page[4096];
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess);
-        const uint32_t one[1]={0x70100000u};uint32_t issued=0,fence=0,last=0;
+        const uint32_t one[1]={0x70100000u};uint32_t issued=0,fence=0;
         CHECK(r.submit(one,1,&issued)==kIOReturnSuccess && issued==1);
         CHECK(cp.haltSqe()==kIOReturnSuccess && cp.haltGbif(A830_T_GBIF_HALT_US)==kIOReturnSuccess);
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==1);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==1);
         CHECK(cp.startRing(0x200000,0x8000,0x300000)==kIOReturnNotReady);   /* the CP was not reset: pointers not cold */
         m.secure=true;m.rptr=m.wptr=0;   /* GX went through a power cycle */
         CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && cp.loadMicrocode(0x100000,0x180000)==kIOReturnSuccess);

@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Gen8 (A830) command processor ring and timestamp fence, not a scheduler (ARCHITECTURE 4.9, 4.10, 4.13).
+/* One Gen8 (A830) command processor ring and its timestamp fence, not a scheduler (ARCHITECTURE 4.9, 4.10, 4.13); A830Rings has the four.
  * Register indices are GPU-space dword offsets; the platform adds the MMIO base and multiplies by four. The ring object only
  * owns the ring memory, the memptrs page and the write pointer: A830Cp::startRing programs CP_RB_BASE/CNTL/RPTR_ADDR(_BV)
  * (KGSL gen8_rb_start order) and A830Cp::startCp starts the SQE. attach() binds and clears the memory and never touches a
@@ -15,6 +15,7 @@
  * Ring and memptrs CPU addresses must be write-combined (or otherwise non-cacheable) views of the same IOVAs mapped in the GPU
  * context (ARCHITECTURE 4.14.1): publication is a barrier before the WPTR write, never a cache clean of the ring. The memptrs
  * page is struct msm_rbmemptrs: +0 BR RPTR shadow, +4 completed fence, +8 BV RPTR shadow, +12 BV fence (ARCHITECTURE 4.13.1).
+ * The CP runs one ring at a time, so a submission only moves the software's write pointer and tells A830Rings (more).
  * Every WPTR write is the KGSL fenced write (gen8_fenced_write, ARCHITECTURE 4.13.2): write, barrier, read the GMU AHB fence
  * status, and while WRITEDROPPED0 is set wait 10 us and write again, at most 200 times; the 200th failure is an error that
  * leaves the ring poisoned for the recovery (never a silent success).
@@ -36,6 +37,16 @@ struct NativeAdrenoRingIo {
     /* Optional non-waking CX observation just before a doorbell. The clock measures time to fence acceptance. */
     bool (*gxCollapsed)(void *)=nullptr;
     uint64_t (*nowUs)(void *)=nullptr;
+    /* There is more in the ring: the CP hears of it now, or when it comes to this ring. An error: nothing reaches the CP any more.
+     * Without it the ring is the CP's only one and hands its write pointer over itself. */
+    IOReturn (*more)(void *)=nullptr;
+    void *more_cookie=nullptr;
+};
+/* What lets the CP leave the ring for another and come back; GPU addresses. */
+struct NativeAdrenoRingSwitch {
+    uint64_t record=0,postamble=0;                       /* where it keeps the ring's state; what it runs when it leaves */
+    uint32_t postamble_words=0;
+    bool anywhere=false;                                 /* in the middle of a submission too, not only after one */
 };
 struct NativeAdrenoRingCache {
     void *cookie;
@@ -119,6 +130,10 @@ struct NativeAdrenoRingWakeStats {
     uint64_t hist[A830IfpcWakeBuckets];
 };
 enum : uint32_t {
+    NativeAdrenoRingSwitchWords = 17,        /* CP_SET_PSEUDO_REG and CP_SET_AMBLE (a6xx_emit_set_pseudo_reg) */
+    NativeAdrenoRingYieldWords = 5,          /* CP_CONTEXT_SWITCH_YIELD (a6xx_flush_yield) */
+    NativeAdrenoRingMarkerWords = 2,         /* before and after the user words the CP may leave in the middle */
+    NativeAdrenoRingBetweenWords = 8,        /* two markers and two CP_THREAD_CONTROL */
     NativeAdrenoRingPrologueWords = 6,       /* thread selection and IFPC marker */
     NativeAdrenoRingBarrierWords = 5,        /* cache flush, invalidate and wait for idle */
     NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
@@ -132,14 +147,6 @@ enum : uint32_t {
     NativeAdrenoRingWptrDelayUs = 10,        /* KGSL GMU_CORE_WAKEUP_DELAY_US */
     NativeAdrenoRingFenceBvOffset = 12       /* msm_rbmemptrs.bv_fence */
 };
-struct NativeAdrenoSurfaceFenceTable;
-struct NativeAdrenoSurfaceWrites {
-    NativeAdrenoSurfaceFenceTable *table;
-    const uint64_t *pages;
-    uint32_t count;
-    bool complete;
-};
-
 class NativeAdrenoRing final {
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingCache cache_{};
@@ -151,27 +158,26 @@ class NativeAdrenoRing final {
     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0,timing_iova_=0;   /* timing: the CP-side timing slots' base IOVA (A830CpTiming.h), 0: none */
-    uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
+    NativeAdrenoRingSwitch switch_{};
+    uint32_t next_=0,given_=0,rptr_shadow_=0,completed_=0,submissions_=0;   /* given_: the write pointer the CP has */
     uint64_t prologue_skips_=0;
-    uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
+    uint64_t issued_=0;   /* low word is the ring's own fence, high word counts wraps */
     bool attached_=false,poisoned_=false,reset_pending_=false,cache_barrier_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
     void enter() const;
     void leave() const;
     IOReturn writeWptr(uint32_t value);
-    IOReturn fencedWptr(uint32_t value);
     uint32_t readShadow();
-    /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it); seq: the
-     * submission's own fence, which names its timing slot. */
-    IOReturn emitPrologue(uint32_t at,bool reset,bool barrier,uint32_t wait,uint32_t seq,uint32_t *end);
+    size_t switchWords(uint32_t *words,size_t at) const;
+    /* wait: the fence a context entry waits for (the ring's newest); ticket: the number the timing slot goes by. */
+    IOReturn emitPrologue(uint32_t at,bool reset,bool barrier,uint32_t wait,uint32_t ticket,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
-    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
+    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t ticket,uint32_t *end);
     IOReturn publish(uint32_t from,uint32_t to);
     uint32_t extraWords(bool framed,bool reset,bool barrier) const;
-    /* replay (nonzero, framed only): the submission takes that issued fence again, behind fence after; the numbering does not move. */
-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay=0,
-        uint32_t after=0,bool barrier=false,const NativeAdrenoSurfaceWrites *writes=nullptr);
+    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,bool barrier=false,
+        uint32_t ticket=0);
     NativeAdrenoRingFence poll(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed,bool retire);
     void noteCompleted(uint32_t value);
 public:
@@ -185,7 +191,8 @@ public:
      * first framed submission carries the context entry (Linux emits it for the first context after hw_init). */
     IOReturn attach(const NativeAdrenoRingIo *,const NativeAdrenoRingCache *,
         void *ring,size_t ring_bytes,uint64_t ring_iova,
-        void *fence,size_t fence_bytes,uint64_t fence_iova,const NativeAdrenoRingRegs *regs=nullptr);
+        void *fence,size_t fence_bytes,uint64_t fence_iova,const NativeAdrenoRingRegs *regs=nullptr,
+        const NativeAdrenoRingSwitch &switching={});
     /* Programs nothing. Refuses while submissions are unobserved or poisoned, because only the caller can establish real GPU
      * quiescence and unmap. */
     IOReturn detach();
@@ -212,14 +219,25 @@ public:
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
-     * (NativeAdrenoRingSourceRender or External, and the process' row) changes no word: it only goes to the stamp, for the queue meter's attribution. */
+     * (NativeAdrenoRingSourceRender or External, and the process' row) changes no word: it only goes to the stamp, for the queue meter's attribution.
+     * ticket: the driver's number for the job (NativeAdrenoFenceLine.h), which the stamp and the timing slot go by; 0: the ring's own. */
     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,
-        bool barrier=false,const NativeAdrenoSurfaceWrites *writes=nullptr);
+        bool barrier=false,uint32_t ticket=0);
+    /* For the user words, in front of an IB that begins a command buffer and is not the first; returns how many words it wrote. */
+    size_t between(uint32_t *words) const;
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);
-    /* The next framed submission starts with the context entry (a new user client, as Linux does per context). */
-    void requestContextReset() {reset_pending_=true;}
+    /* Linux a8xx_preempt_start(), once per start of the CP and before any job: the ring's record, and a chance to leave. */
+    IOReturn begin();
+    /* After packets without a yield, once jobs may come: an idle CP leaves its ring only if a yield was the last thing both its threads read. */
+    IOReturn rest();
+    /* A write to registers behind the GMU's AHB fence; dropped: the fence status bit that says it did not arrive. */
+    IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped);
+    /* While the CP runs this ring: its write pointer, unless it has that. */
+    IOReturn catchUp();
+    /* The CP is about to take the write pointer from the ring's record. */
+    uint32_t give() {return given_=writeIndex();}
     /* The client whose submission comes next; a change of client is a context switch (a6xx_set_pagetable()). */
     void useContext(uint32_t context) {if(context!=context_) {context_=context;reset_pending_=true;}}
     /* Completion of an issued fence: the waiter's sleep when installed, else polling the memptrs fence with the clock (each
@@ -234,29 +252,15 @@ public:
     IOReturn waitForSpace(size_t word_count,bool framed,const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* Reads regs.stall into out[NativeAdrenoRingStallWords]. Never writes a register; a failed read is poison. */
     IOReturn stallState(uint32_t *out);
-    /* Writes CP_RB_WPTR again (fenced) with the value already published: diagnostics and the recovery only, never a normal
-     * wait (ARCHITECTURE 4.13.4). */
-    IOReturn kick();
     /* After the recovery re-initialized the GPU (ARCHITECTURE 4.13.4, M10): ring words and pointers back to 0, memptrs RPTR
-     * shadows 0, the memptrs fences set to the last fence issued so every waiter wakes, the poison lifted, and the next
-     * framed submission carries the context entry. The fence numbering continues. last receives the last fence issued: every
-     * fence in (completed before, last] belongs to a job the recovery failed. Call before A830Cp::startRing/startCp.
-     * UniXNU-piano (2026-11-22, replay): restart (optional, at most the last fence issued) is the fence the memptrs fences go back
-     * to instead: the jobs after it are replayed (replayFramed) and complete them in order. */
-    IOReturn recover(uint32_t *last,const uint32_t *restart=nullptr);
-    /* UniXNU-piano (2026-11-22, private 20261122-render/ANALYSIS.md; the behaviour of Linux msm recover_worker, which replays every
-     * submit but the hung one): after recover(last, &restart) and the CP restart, a job the recovery kept goes into the ring again with
-     * ITS OWN fence (issued before: after < fence <= lastSubmitted()) behind the fence after (restart, or the job replayed just
-     * before it): the framing of submitFramed(), whose context entry, when one is due, waits for after instead of the newest fence.
-     * words are the job's packets as submitFramed() got them. Busy when they do not fit now; BadArgument for a fence outside (after,
-     * lastSubmitted()]. The numbering does not move (lastSubmitted() stays). */
-    IOReturn replayFramed(const uint32_t *words,size_t word_count,uint32_t fence,uint32_t after,
-        uint32_t source=NativeAdrenoRingSourceExternal,bool barrier=false);
+     * shadows 0, the memptrs fences set to the last fence issued, the poison lifted, and the next framed submission carries the
+     * context entry. The numbering continues; what was in the ring goes into it again as a new submission, or is failed
+     * (NativeAdrenoSubmit). Call before A830Cp::startRing/startCp. */
+    IOReturn recover();
     /* The ring words one framed submission of word_count words takes (reset: with the context entry), without the gap and
      * without the timing (a ring with the timing adds timingWords()). */
     static uint32_t framedWords(size_t word_count,bool reset,bool barrier=false);
     uint64_t prologueSkips() const {return __atomic_load_n(&prologue_skips_,__ATOMIC_RELAXED);}
-    uint32_t replays() const {return replays_;}
     size_t memptrsBytes() const {return fence_bytes_;}
     /* The CP_INDIRECT_BUFFER packet that ends just before ring index rptr (what a thread whose read pointer is rptr executes):
      * its GPU address and size in dwords. kIOReturnUnsupported when the words there are not that packet. */
@@ -275,6 +279,8 @@ public:
     uint32_t lastSubmitted() const {return uint32_t(issuedSequence());}
     bool issuedFence(uint32_t fence) const;
     uint32_t completedFence() const {return __atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
+    /* What the CP has written, observed by a waiter or not. */
+    uint32_t completed() const {return fence_?__atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE):0;}
 #ifdef ADRENO830_HOST_TEST
     void seedFence(uint32_t fence)
     {
@@ -285,7 +291,7 @@ public:
 #endif
     uint32_t submissions() const {return submissions_;}
     uint32_t readPointer() const {return rptr_shadow_;}       /* the BR RPTR shadow last read */
-    uint32_t writeIndex() const {return next_;}               /* the WPTR last published */
+    uint32_t writeIndex() const {return __atomic_load_n(&next_,__ATOMIC_ACQUIRE);}   /* the software's write pointer */
     size_t ringBytes() const {return ring_bytes_;}
     uint64_t ringIova() const {return ring_iova_;}
     uint64_t memptrsIova() const {return fence_iova_;}

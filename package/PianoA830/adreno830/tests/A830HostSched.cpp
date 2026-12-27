@@ -63,7 +63,9 @@ bool &recordWaits() {static bool b=false;return b;}
 std::vector<uint64_t> &waitDeadlines() {static std::vector<uint64_t> v;return v;}
 }
 
-uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());}
+static const uint64_t *gClock;
+void a830HostClock(const uint64_t *clock) {gClock=clock;}
+uint64_t a830Now(void) {return gClock?*gClock:uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());}
 uint64_t a830NsToAbs(uint64_t ns) {return ns;}
 uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 

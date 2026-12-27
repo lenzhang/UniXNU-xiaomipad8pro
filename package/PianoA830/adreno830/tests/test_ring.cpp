@@ -246,7 +246,7 @@ int main()
         CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==3 && peer.regs[0x807]==third+first);
         CHECK(op(ring[third+2])==0x14 && ring[third+6]==2);   /* the new context waits for the last fence */
         CHECK(lastThread(third,third+39)==A8XX_CP_THREAD_BOTH && ring[third+39]==words[0]);
-        r.requestContextReset();
+        r.useContext(9);
         consume(3);
         CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && op(ring[third+first+2])==0x14);
         consume(4);
@@ -300,12 +300,12 @@ int main()
         peer.dropped=150;
         CHECK(baseline.submit(one,1,&fence)==kIOReturnSuccess && baseline.wptrStats().slow==1 && baseline.wptrStats().retries==153);
         uint32_t wptr=0;peer.dropped=0;
-        CHECK(baseline.submitRaw(one,1,&wptr)==kIOReturnSuccess && baseline.kick()==kIOReturnSuccess && baseline.wptrStats().writes==4);
+        CHECK(baseline.submitRaw(one,1,&wptr)==kIOReturnSuccess && baseline.catchUp()==kIOReturnSuccess && baseline.wptrStats().writes==3);
         peer.dropped=1000;
         const size_t before=wptrWrites();
         CHECK(baseline.submit(one,1,&fence)==kIOReturnTimeout && baseline.poisoned() && fence==0);
         CHECK(wptrWrites()-before==200 && baseline.wptrStats().failures==1);
-        CHECK(baseline.submit(one,1,&fence)==kIOReturnNotReady && baseline.kick()==kIOReturnNotReady);
+        CHECK(baseline.submit(one,1,&fence)==kIOReturnNotReady);
         reset();
         NativeAdrenoRing locked;
         CHECK(attach(locked,ifpcIo)==kIOReturnSuccess);
@@ -384,9 +384,9 @@ int main()
         const NativeAdrenoRingClock resetClock{&r,[](void *) {return clock_us;},[](void *cookie) {
             auto &ring=*static_cast<NativeAdrenoRing *>(cookie);
             const uint32_t word=0x70000000;
-            uint32_t second=0,last=0;
+            uint32_t second=0;
             CHECK(ring.submit(&word,1,&second)==kIOReturnSuccess && second==2);
-            CHECK(ring.recover(&last)==kIOReturnSuccess && last==second);
+            CHECK(ring.recover()==kIOReturnSuccess && ring.lastSubmitted()==second);
             ++clock_us;
             return 0;
         }};
@@ -394,18 +394,17 @@ int main()
         CHECK(observed==2 && r.completedFence()==2 && !r.poisoned());
         ++cases;
     }
-    /* The ring lock brackets every submission, kick and recover exactly once; waits never take it. */
+    /* The ring lock brackets every submission and recover exactly once; waits never take it. */
     {
         reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);r.setLock(&ringLock);
         const uint32_t one[1]={1};uint32_t fence=0;
         CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && peer.locks==1 && peer.unlocks==1);
         CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && r.submitRaw(one,1,&fence)==kIOReturnSuccess);
-        CHECK(r.kick()==kIOReturnSuccess && peer.locks==4 && peer.unlocks==4 && peer.depth==0);
+        CHECK(peer.locks==3 && peer.unlocks==3 && peer.depth==0);
         uint32_t observed=0;memptrs[1]=2;
-        CHECK(r.wait(2,&clk,0,&observed)==NativeAdrenoRingFenceComplete && peer.locks==4);
-        uint32_t last=0;
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==2 && peer.locks==5 && peer.unlocks==5);
-        CHECK(r.detach()==kIOReturnSuccess && peer.locks==6 && peer.unlocks==6);
+        CHECK(r.wait(2,&clk,0,&observed)==NativeAdrenoRingFenceComplete && peer.locks==3);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==2 && peer.locks==4 && peer.unlocks==4);
+        CHECK(r.detach()==kIOReturnSuccess && peer.locks==5 && peer.unlocks==5);
         ++cases;
     }
     /* Recovery (ARCHITECTURE 4.13.4): ring and pointers back to 0, memptrs fences = the last issued (waiters wake), the
@@ -428,11 +427,10 @@ int main()
         CHECK(failed.fresh() && !failed.covers(failed));
         epoch.beginReset();
         CHECK(!sample().fresh());
-        uint32_t last=0;
         peer.fail_barrier=peer.barriers+1;
-        CHECK(r.recover(&last)==kIOReturnIOError && r.poisoned() && memptrs[1]==1 && last==0);
+        CHECK(r.recover()==kIOReturnIOError && r.poisoned() && memptrs[1]==1);
         CHECK(r.submit(one,1,&fence)==kIOReturnNotReady);
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==3 && !r.poisoned() && r.writeIndex()==0);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==3 && !r.poisoned() && r.writeIndex()==0);
         CHECK(memptrs[0]==0 && memptrs[2]==0 && memptrs[1]==3 && memptrs[3]==3 && r.completedFence()==3 && r.outstanding()==0);
         for(uint32_t v:ring)CHECK(v==0);
         uint32_t observed=0;
@@ -504,7 +502,7 @@ int main()
         CHECK(peer.writes.empty() && peer.reads.empty() && ring[0]==0xdeadbeef && memptrs[0]==0xa5a5a5a5);
         uint32_t fence=0;
         CHECK(r.submit(nullptr,1,nullptr)==kIOReturnBadArgument && r.submit(ring,1,&fence)==kIOReturnNotReady);
-        CHECK(r.detach()==kIOReturnNotReady && r.recover(nullptr)==kIOReturnNotReady);
+        CHECK(r.detach()==kIOReturnNotReady && r.recover()==kIOReturnNotReady);
         for(unsigned kind=0;kind<3;++kind) {
             reset();NativeAdrenoRing p;CHECK(attach(p,io,cached)==kIOReturnSuccess);
             if(kind==0)peer.fail_publish=1;
@@ -547,8 +545,7 @@ int main()
         peer.dropped=1000;
         CHECK(r.submit(one,1,&fence)==kIOReturnTimeout && r.poisoned() && stamped==std::vector<uint32_t>{1});
         peer.dropped=0;
-        uint32_t last=0;
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==0);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==0);
         CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && fence==1 && stamped==(std::vector<uint32_t>{1,1}));
         ++stampCases;
     }
@@ -577,7 +574,7 @@ int main()
         CHECK(r.submitFramed(one,1,&fence,E)==kIOReturnSuccess && fence==5);
         CHECK(r.submitFramed(one,1,&fence,7)==kIOReturnSuccess && fence==6);   /* an unknown source stays in its two bits */
         CHECK(stampFlags==(std::vector<uint32_t>{R|C,R,E|C,K,E,3}));
-        CHECK(r.recover(&last)==kIOReturnSuccess && last==6);
+        CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==6);
         CHECK(r.submitFramed(one,1,&fence,E)==kIOReturnSuccess && fence==7 && stampFlags.back()==(E|C));   /* after a recovery */
         ++stampCases;
     }
@@ -667,13 +664,12 @@ int main()
         /* off again: the framing as before */
         CHECK(s.setTiming(0)==kIOReturnSuccess && !s.timing() && s.timingWords()==0 && s.timingSlot(1)==0);
         ++timingCases;
-        /* a replay takes the slot of its own fence; the binding takes the ring lock */
+        /* a job that goes into the ring again keeps its slot, whatever number the ring gives it; the binding takes the ring lock */
         reset();NativeAdrenoRing q;CHECK(attach(q)==kIOReturnSuccess);q.setLock(&ringLock);
         CHECK(q.setTiming(0x302800)==kIOReturnSuccess && peer.locks==1 && peer.unlocks==1);
-        uint32_t last=0;
         q.useContext(3);
-        CHECK(q.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==1 && q.recover(&last)==kIOReturnSuccess);
-        CHECK(q.replayFramed(one,1,1,0,NativeAdrenoRingSourceExternal)==kIOReturnSuccess);
+        CHECK(q.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==1 && q.recover()==kIOReturnSuccess);
+        CHECK(q.submitFramed(one,1,&fence,NativeAdrenoRingSourceExternal,false,1)==kIOReturnSuccess && fence==2);
         /* the replayed job enters the context again: the entry, the start stamp, the user word, the fence with its two */
         CHECK(ring[37]==0x302820 && ring[43]==one[0] && reg4(ring[44])==0x82c && ring[50]==0x302828);
         CHECK(q.setTiming(0)==kIOReturnSuccess && peer.locks==5 && peer.unlocks==5 && peer.depth==0);   /* both bindings, submit, recover, replay */

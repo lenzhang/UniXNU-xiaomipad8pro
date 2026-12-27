@@ -27,6 +27,8 @@ uint64_t a830HostCallRuns(A830Call *call);
 bool a830HostCallsIdle(unsigned timeout_ms);
 /* Stop and join every call worker (end of a test program). */
 void a830HostShutdown(void);
+/* While clock is set, a830Now() is what it holds: a test with manual calls and no threads decides when time passes. */
+void a830HostClock(const uint64_t *clock);
 /* Total a830DelayUs microseconds requested (the top half's AHB fence poll). */
 uint64_t a830HostDelayed(void);
 #endif
