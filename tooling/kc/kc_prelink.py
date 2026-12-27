@@ -3,11 +3,13 @@
 """Build the XML metadata read by XNU's fileset loader."""
 
 import hashlib
+import json
 import plistlib
 from struct import pack
 import uuid
 
-from kc_native import signed
+import kc_emit
+from kc_native import SEGMENTS, signed
 
 USB_INTERFACE = 'com.apple.driver.usb.AppleUSBHostPlatformProperties'
 SENTINEL = (1 << 63) - 1
@@ -36,6 +38,18 @@ def normalize_bluetooth(info, filesets):
 
 def xml_bytes(info):
     return plistlib.dumps(info, fmt=plistlib.FMT_XML) + b'\0'
+
+
+# native_uuid from yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent. See NOTICE-full-log-1227.md.
+def native_uuid(bundle, segs, sites):
+    # Unified logging looks up format strings by image UUID and offset. Include section
+    # placement even when the strings match. Exclude the UUID itself and shared LINKEDIT.
+    digest = hashlib.sha256(kc_emit.native_header(segs, bytes(16), 0, 0))
+    for name in SEGMENTS:
+        digest.update(segs[name]['data'])
+    # Pointer targets live outside the segment bytes until chains are encoded.
+    digest.update(json.dumps(sites, separators=(',', ':')).encode())
+    return uuid.uuid5(uuid.NAMESPACE_URL, f'{bundle}:{digest.hexdigest()}').bytes
 
 
 def bundle_uuid(identifier, text):
