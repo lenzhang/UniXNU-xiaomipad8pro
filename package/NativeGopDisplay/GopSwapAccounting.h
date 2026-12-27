@@ -96,4 +96,118 @@ public:
     }
 };
 
+// One worker job may represent a base request and a *separate* move.
+// A base request carrying its own cursor changes still contributes only one.
+struct Outcomes {
+    uint64_t base = 0, cursor = 0, folded = 0, other = 0;
+    uint64_t replaced = 0, undrawn = 0, discarded = 0;
+    uint64_t total() const { return base + cursor + folded + other + replaced + undrawn + discarded; }
+};
+
+// Mirror the existing slot, worker and fence lane under fCopyLock. No job
+// references or serial comparisons. A retry keeps the same drawing tokens.
+// 'separate' is worker-private, including while releaseHeldCursor runs
+// outside the lock. Snapshots never read it.
+class Work {
+    struct Tokens {
+        bool base = false, cursor = false;
+        unsigned count() const { return unsigned(base) + unsigned(cursor); }
+    } waiting, drawing;
+    bool fence = false;
+    bool separate = false;
+
+    void endCursor(bool combined, bool shown)
+    {
+        if (drawing.cursor) {
+            if (separate || (!combined && shown)) ++done.cursor;
+            else if (combined) ++done.folded;
+            else ++done.undrawn;
+        }
+        separate = false;
+        drawing.cursor = false;
+    }
+public:
+    Outcomes done;
+    unsigned pending() const { return waiting.count() + drawing.count() + unsigned(fence); }
+
+    // Called once at admission, including a stale move stripped before job
+    // construction. A newer cursor supersedes the pending position. A base
+    // without a cursor change can carry the old position to a separate flush.
+    void admit(bool tracked, bool base, bool cursorOnly, bool overlayChanged, bool hadJob)
+    {
+        if (hadJob && overlayChanged && waiting.cursor) {
+            ++done.folded;
+            waiting.cursor = false;
+        }
+        if (hadJob && base && waiting.base) {
+            ++done.replaced;
+            waiting.base = false;
+        }
+        if (!tracked) return;
+        if (base && hadJob) waiting.base = true;
+        else if (cursorOnly && hadJob) waiting.cursor = true;
+        else if (cursorOnly) ++done.folded;
+        else ++done.other;
+    }
+    void begin()
+    {
+        drawing = waiting;
+        waiting = {};
+        separate = false;
+    }
+    void move(bool tracked, bool stale)
+    {
+        if (stale) {
+            done.folded += tracked;
+            return;
+        }
+        done.folded += fence;
+        fence = tracked;
+    }
+    void takeMove()
+    {
+        endCursor(true, false);
+        drawing.cursor = fence;
+        fence = false;
+    }
+    void invalidateMove()
+    {
+        done.discarded += fence;
+        fence = false;
+    }
+    void cursorPresented() { separate = true; }
+    void finish(bool shown)
+    {
+        if (drawing.base) {
+            if (shown) ++done.base;
+            else ++done.undrawn; // no observed show on this job, a refresh may recover
+        }
+        endCursor(drawing.base && shown, shown);
+        drawing = {};
+    }
+    void discardWaiting()
+    {
+        done.discarded += waiting.count();
+        waiting = {};
+    }
+    void discardDrawing()
+    {
+        if (separate && drawing.cursor) endCursor(false, true);
+        done.discarded += drawing.count();
+        drawing = {};
+        separate = false;
+    }
+};
+
+struct Accounting {
+    Queue queue;
+    Work work;
+    bool cursorOnly = false; // family gate, before stale filtering
+    uint64_t pending() const { return queue.pending() + work.pending(); }
+    uint64_t accounted() const
+    {
+        return pending() + work.done.total() + queue.driver + queue.family.total() + queue.untracked;
+    }
+};
+
 } // namespace gopaccount
