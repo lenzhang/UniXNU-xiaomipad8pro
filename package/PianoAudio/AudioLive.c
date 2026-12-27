@@ -2090,7 +2090,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
         if (l->amp_reset_unconfirmed || !reopen_plan(l, &l->splan, l->ledger_epoch, load(&l->sh->want_out))) return;
         l->spk_state = LiveDown;
         l->spk_plan_fails = l->late_stops = 0;
-        l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
+        l->amp_epoch_pending = l->amps->preset_data ? AUDIO_AMPS_ALL & ~l->amps->fault : 0;
     }
     switch (l->spk_state) {
     case LiveDown: {
@@ -2903,7 +2903,7 @@ unsigned audio_live_channel(AudioLive *l, AudioLink *link, AudioInbox *inbox, ui
         l->hold_failed = l->mic_held = l->spk_wait_mic = l->spk_plan_fails = 0;
         l->late_stops = l->mic_late_stops = l->prot_fallback = 0;
         l->mip_failed = l->prot_failed = l->ns_failed = 0;
-        l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
+        l->amp_epoch_pending = l->amps->preset_data ? AUDIO_AMPS_ALL & ~l->amps->fault : 0;
         if (!l->amp_reset_unconfirmed) l->spk_state = LiveDown;
         l->mic_state = LiveDown;
         if (l->cfg.mic) __atomic_fetch_or(&l->sh->mic_control, MicGraphReleased, __ATOMIC_RELEASE);
@@ -3160,8 +3160,10 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     const uint32_t out = (uint32_t)load(&l->sh->want_out);
     if (epoch != l->ledger_epoch || out != l->ledger_out) {
         if (epoch != l->ledger_epoch) {
-            /* Include chips recovered at boot that may fail again during this power-up. */
-            l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
+            /* Only a preset present at this open can be probed before
+             * capture. A later delivery waits for the Mic to be idle,
+             * including across its internal Endfire graph change. */
+            l->amp_epoch_pending = l->amps->preset_data ? AUDIO_AMPS_ALL & ~l->amps->fault : 0;
             AudioRing *r = &l->sh->out;
             const uint32_t old = __atomic_load_n(&l->sh->output_head, __ATOMIC_ACQUIRE) - r->tail;
             if (old <= audio_ring_fill(r)) audio_ring_skip(r, old);
