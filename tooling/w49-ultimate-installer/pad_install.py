@@ -3,6 +3,8 @@
 
 import argparse
 import base64
+from collections import ChainMap
+from collections.abc import Mapping
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
@@ -41,7 +43,7 @@ from pad_userland_gate import (
 )
 
 MIB = 1 << 20
-RAM_WINDOW = 13308 * MIB   # a registry unit's default window pin: the 16 GB line's request (the reference units pin none)
+RAM_WINDOW = 13308 * MIB   # the 16 GB legacy line's request (tooling/adt/test-ram-profiles.py holds it to the fixture); no unit is pinned to it
 SHA = r"[0-9a-f]{64}"
 BOOT_LOGO_PATH = "EFI/UniXNU/boot-logo.bin"
 BOOT_LOGO_FILE_LIMIT = 32 + 1024 * 1024
@@ -96,13 +98,10 @@ class Unit:
     gpt: tuple
     data_partition: tuple
     # The DDR top of the unit's hole-free run (0x8c0000000..top: tooling/adt/ram_profiles.py --dt-reg): the ESP's static /pram must
-    # lie below it (read_esp_image), and the plan a boot probes is logged against it (log_probed_memory). pad1's is measured (its
-    # running DT); pad2's is a lower bound: the 24 GB unit's own top was never read. Keyword-only: a registry record builds a Unit
-    # positionally.
+    # lie below it (check_static_memory), and the plan a boot probes is logged against it (log_probed_memory). Both reference
+    # units' are measured: pad1's from its running DT, pad2's from its probed plan (tooling/adt/fixtures/24g-pad2-measured.json).
+    # A registry unit's may be a lower bound (registry_ram_top). None: nothing is held against the unit.
     ram_top: int | None = field(default=None, kw_only=True)
-    # A registry unit may additionally pin its exact ESP window. The two reference units leave this unset: a static ADT line
-    # above the old DarwinBoot's 8 GiB is vouched for by its own whole geometry, and the universal ADT asks for less.
-    ram_window: int | None = None
     # The LAYOUT KIND picks the writer family, never the --pad label (unit_profile.UnitLayout.kind): 'pad2' is a unit layout
     # profile's table (the pad2 ESP writer with --profile, the pad2 GPT kit, the serial-checked maintenance boot); 'pad1' is
     # the fixed legacy layout (the pad1 GPT kit and the legacy cutover writer). A registry record naming a `profile` is pad2;
@@ -121,7 +120,7 @@ UNITS = {
     "pad2": Unit("0c0d0093", "10.80.1.46", "en11", 37187584, 2048, (
         "9f655075456c837d12dc80146620624bc93a48c6f4c8e1c6788e3c62300c3750",
         "9660c8d8d8853d9344b5fd323707828e9c9683a2554541f1aa8c49d01227e268",
-    ), (37711872, 67375104), ram_top=0xc00000000, layout="pad2"),
+    ), (37711872, 67375104), ram_top=0xe00000000, layout="pad2"),
 }
 # UNITS holds the two reference units and nothing else is pinned here: any further unit — every storage class, 128 GB to
 # 2 TB — comes from the registry file PAD_INSTALL_UNITS through units() (2026-12-07 storage-SKU design D5), its numbers read
@@ -151,63 +150,92 @@ def profile_geometry(path, where, serial=None):
     return layout.esp_first, layout.esp_blocks * 4096 // MIB, (parts["macos_data"]["first"], parts["macos_data"]["blocks"])
 
 
+def registry_ram_top(record, where):
+    """The DDR top the static geometry of an ESP is held to: the record's measured `ram_run_top`, else the smallest
+    capacity's, which every unit reaches. The universal ADT and the 8 GB line fit that one; a larger static line needs the
+    unit's own top."""
+    top = record.get("ram_run_top")
+    require(top is None or type(top) is int and top > 0, f"{where}: ram_run_top must be the measured DDR run top in bytes")
+    if top is not None:
+        return top
+    ram = load_module(Path(__file__).resolve().parents[1] / "adt/ram_profiles.py", "piano_ram_profiles")
+    return min(row.run_top for row in ram.PROFILES)
+
+
+def registry_unit(label, record):
+    """The Unit of one registry record. It carries serial, maint_host, ssh_iface, gpt (the installed tables' two sha256: head,
+    tail) and either `profile` (the unit layout profile: esp_lba, esp_mib and the Data partition span come from its verified
+    table, and the profile's own serial must be the record's) or esp_lba, esp_mib and data_partition ([first LBA, blocks])
+    written out. ram_run_top (the unit's measured DDR run top, bytes) is optional: registry_ram_top. Other keys are the
+    operator's own. The writer family follows the record's shape, never the label: a `profile` is the pad2 kind (the profile
+    writer with that profile), a written-out geometry the pad1 kind. A bad value is a Stop: never a guess."""
+    where = f"registry unit {label!r}"
+    require(label not in UNITS, f"{where}: the reference units' names are taken")
+    require(all(isinstance(record.get(key), str) and record[key] for key in ("serial", "maint_host", "ssh_iface")),
+            f"{where}: serial, maint_host and ssh_iface are required")
+    gpt = record.get("gpt")
+    require(isinstance(gpt, (list, tuple)) and len(gpt) == 2 and all(isinstance(value, str) and re.fullmatch(SHA, value.lower())
+            for value in gpt), f"{where}: gpt must be the installed tables' two sha256 (head, tail)")
+    profile = record.get("profile")
+    if profile:
+        # a unit layout profile is the pad2 kind: its writer takes this very profile (--profile), so a third unit of any
+        # storage class never falls into pad1's writer arm for want of the label "pad2"
+        layout_kind, profile_path = "pad2", Path(profile).expanduser().resolve()
+        esp_lba, esp_mib, data_partition = profile_geometry(profile_path, where, record["serial"])
+    else:
+        # the geometry written out: the fixed legacy layout of another unit, pad1's writer family and GPT kit
+        layout_kind, profile_path = "pad1", None
+        esp_lba, esp_mib, data_partition = record.get("esp_lba"), record.get("esp_mib"), record.get("data_partition")
+        require(type(esp_lba) is int and esp_lba > 0 and type(esp_mib) is int and esp_mib > 0
+                and isinstance(data_partition, (list, tuple)) and len(data_partition) == 2
+                and all(type(value) is int and value > 0 for value in data_partition),
+                f"{where}: esp_lba, esp_mib and data_partition ([first LBA, blocks]) are required without a profile")
+        # A profile's table is checked for this by unit_profile. An ESP write must never reach the Data pool.
+        require(esp_lba + esp_mib * MIB // 4096 <= data_partition[0] or sum(data_partition) <= esp_lba,
+                f"{where}: the ESP and macos_data extents overlap")
+    return Unit(record["serial"], record["maint_host"], record["ssh_iface"], esp_lba, esp_mib,
+                tuple(value.lower() for value in gpt), tuple(data_partition),
+                ram_top=registry_ram_top(record, where), layout=layout_kind, profile=profile_path)
+
+
+class ExtraUnits(Mapping):
+    """The registry's units, each built when it is looked up: a record another unit left unfinished, or a note beside the
+    records, stops nobody else's update."""
+
+    def __init__(self, records):
+        self.records = {label: record for label, record in records.items() if isinstance(record, dict)}
+
+    def __getitem__(self, label):
+        return registry_unit(label, self.records[label])
+
+    def __contains__(self, label):
+        return label in self.records
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+
 def extra_units():
-    """The units beyond the two reference ones: the registry file PAD_INSTALL_UNITS, a JSON object label -> record, so a
-    unit of any storage class updates without a source change. A record carries serial, maint_host, ssh_iface, gpt (the
-    installed tables' two sha256: head, tail) and either `profile` (the unit layout profile: esp_lba, esp_mib and the Data
-    partition span come from its verified table, and the profile's own serial must be the record's) or esp_lba, esp_mib and
-    data_partition ([first LBA, blocks]) written out; ram_run_top (the unit's measured DDR run top, bytes) is required and
-    ram_window (bytes) optionally pins the ESP window. The writer family follows the record's shape, never the label: a
-    `profile` is the pad2 kind (the profile writer with that profile), a written-out geometry the pad1 kind.
-    A missing or bad record is a Stop: never a guess."""
+    """The units beyond the two reference ones: the registry file PAD_INSTALL_UNITS, a JSON object label -> record
+    (registry_unit), so a unit of any storage class updates without a source change."""
     path = os.environ.get("PAD_INSTALL_UNITS")
     if not path:
-        return {}
+        return ExtraUnits({})
     try:
         records = json.loads(Path(path).read_text())
     except (OSError, ValueError) as exc:
         raise Stop(f"{path}: the unit registry cannot be read ({exc})") from None
-    require(isinstance(records, dict) and records, f"{path}: the unit registry is a JSON object of label -> record")
-    out = {}
-    for label, record in records.items():
-        where = f"registry unit {label!r}"
-        require(isinstance(record, dict) and all(isinstance(record.get(key), str) and record[key]
-                for key in ("serial", "maint_host", "ssh_iface")),
-                f"{where}: serial, maint_host and ssh_iface are required")
-        gpt = record.get("gpt")
-        require(isinstance(gpt, (list, tuple)) and len(gpt) == 2 and all(isinstance(value, str) and re.fullmatch(SHA, value)
-                for value in gpt), f"{where}: gpt must be the installed tables' two sha256 (head, tail)")
-        window = record.get("ram_window", RAM_WINDOW)
-        require(type(window) is int and window > 0, f"{where}: ram_window must be a positive byte count")
-        ram_top = record.get("ram_run_top")
-        require(type(ram_top) is int and ram_top > 0, f"{where}: ram_run_top must be the measured DDR run top in bytes")
-        profile = record.get("profile")
-        if profile:
-            # a unit layout profile is the pad2 kind: its writer takes this very profile (--profile), so a third unit of any
-            # storage class never falls into pad1's writer arm for want of the label "pad2"
-            layout_kind, profile_path = "pad2", Path(profile).expanduser().resolve()
-            esp_lba, esp_mib, data_partition = profile_geometry(profile_path, where, record["serial"])
-        else:
-            # the geometry written out: the fixed legacy layout of another unit, pad1's writer family and GPT kit
-            layout_kind, profile_path = "pad1", None
-            esp_lba, esp_mib, data = record.get("esp_lba"), record.get("esp_mib"), record.get("data_partition")
-            require(type(esp_lba) is int and esp_lba > 0 and type(esp_mib) is int and esp_mib > 0
-                    and isinstance(data, (list, tuple)) and len(data) == 2 and all(type(value) is int and value > 0 for value in data),
-                    f"{where}: esp_lba, esp_mib and data_partition ([first LBA, blocks]) are required without a profile")
-            data_partition = tuple(data)
-        out[label] = Unit(record["serial"], record["maint_host"], record["ssh_iface"], esp_lba, esp_mib, tuple(gpt),
-                          tuple(data_partition), window, ram_top=ram_top, layout=layout_kind, profile=profile_path)
-    return out
+    require(isinstance(records, dict), f"{path}: the unit registry is a JSON object of label -> record")
+    return ExtraUnits(records)
 
 
 def units():
-    """UNITS plus the registry's units, both read at call time (the tests patch UNITS). A registry label never replaces a
-    reference unit's name."""
-    merged = dict(UNITS)
-    for label, unit in extra_units().items():
-        require(label not in merged, f"registry unit {label!r}: the reference units' names are taken")
-        merged[label] = unit
-    return merged
+    """UNITS plus the registry's units, both read at call time (the tests patch UNITS). A registry record under a reference
+    unit's name makes that name ambiguous, so it is refused when that unit is selected."""
+    return ChainMap(extra_units(), UNITS)
 
 
 @dataclass(frozen=True)
