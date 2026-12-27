@@ -55,6 +55,12 @@ int main()
     assert(q.family.marked == 1 && q.family.obsolete == 1);
     assert(q.family.noop == 1 && q.family.dummy == 1 && q.family.other == 1 && q.family.clear == 1);
     assert(q.family.total() == 10 && q.driver == 1 && !q.pending() && !q.untracked);
+    Queue reused;
+    reused.verify(&a);
+    reused.verify(&a);
+    reused.local(&a);
+    reused.clear(&a);
+    assert(reused.untracked == 1 && reused.driver == 1 && !reused.family.total() && !reused.pending());
     int burst[100]{};
     for (int &r : burst) q.verify(&r);
     assert(q.pending() + q.untracked == 100 && q.untracked);

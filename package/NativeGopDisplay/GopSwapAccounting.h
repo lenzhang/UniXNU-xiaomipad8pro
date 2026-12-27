@@ -46,22 +46,22 @@ public:
 // Family gate. Identity is the live request, never a high-water swap ID.
 // Bound diagnostic storage only. A missed sample is explicit and never
 // displaces a live sample or changes queue admission. No pointers are logged.
-class Queue {
+struct Queue {
     const void *live[64] = {};
     unsigned used = 0;
-public:
     Cancels cancels;
     Drops family;
     Path path = Path::ordinary;
-    uint64_t driver = 0, untracked = 0;
+    uint64_t driver = 0, untracked = 0, dpBase = 0;
     unsigned pending() const { return used; }
 
     void verify(const void *request)
     {
-        if (!request || used == sizeof live / sizeof *live)
-            ++untracked;
-        else
-            live[used++] = request;
+        // A reused address with a missing terminal observation must not
+        // leave an old token available to the new request's nested notify.
+        if (request && take(request)) ++untracked;
+        if (!request || used == sizeof live / sizeof *live) ++untracked;
+        else live[used++] = request;
     }
     bool take(const void *request)
     {
@@ -74,6 +74,7 @@ public:
         }
         return false; // pre-verification cleanup, synthetic request, or already accounted
     }
+    void confirmed(const void *request) { dpBase += take(request); }
     void local(const void *request) { driver += take(request); }
     void clear(const void *request) { family.clear += take(request); }
 
@@ -108,13 +109,14 @@ struct Outcomes {
 // references or serial comparisons. A retry keeps the same drawing tokens.
 // 'separate' is worker-private, including while releaseHeldCursor runs
 // outside the lock. Snapshots never read it.
-class Work {
+struct Work {
     struct Tokens {
         bool base = false, cursor = false;
         unsigned count() const { return unsigned(base) + unsigned(cursor); }
     } waiting, drawing;
     bool fence = false;
     bool separate = false;
+    Outcomes done;
 
     void endCursor(bool combined, bool shown)
     {
@@ -126,20 +128,21 @@ class Work {
         separate = false;
         drawing.cursor = false;
     }
-public:
-    Outcomes done;
     unsigned pending() const { return waiting.count() + drawing.count() + unsigned(fence); }
 
     // Called once at admission, including a stale move stripped before job
     // construction. A newer cursor supersedes the pending position. A base
     // without a cursor change can carry the old position to a separate flush.
-    void admit(bool tracked, bool base, bool cursorOnly, bool overlayChanged, bool hadJob)
+    void replacePosition()
     {
-        if (hadJob && overlayChanged && waiting.cursor) {
-            ++done.folded;
-            waiting.cursor = false;
-        }
-        if (hadJob && base && waiting.base) {
+        done.folded += waiting.cursor;
+        waiting.cursor = false;
+    }
+    void admit(bool tracked, bool base, bool cursorOnly, bool overlayChanged, bool hadJob, bool baseOff = false)
+    {
+        if (hadJob && overlayChanged)
+            replacePosition();
+        if (hadJob && (base || baseOff) && waiting.base) {
             ++done.replaced;
             waiting.base = false;
         }
@@ -219,10 +222,17 @@ struct Accounting {
     Queue queue;
     Work work;
     bool cursorOnly = false; // family gate, before stale filtering
+    template<class Change>
+    void admit(const void *request, const Change &change, bool hadJob, bool waitForHead)
+    {
+        // A physical head confirms its generation later in finishWaitingSwap.
+        const bool tracked = !(waitForHead && change.base) && queue.take(request);
+        work.admit(tracked, change.base, cursorOnly, change.overlay, hadJob, change.baseOff);
+    }
     uint64_t pending() const { return queue.pending() + work.pending(); }
     uint64_t accounted() const
     {
-        return pending() + work.done.total() + queue.driver + queue.family.total() + queue.untracked;
+        return pending() + work.done.total() + queue.dpBase + queue.driver + queue.family.total() + queue.untracked;
     }
 };
 

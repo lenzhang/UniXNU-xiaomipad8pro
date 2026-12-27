@@ -31,7 +31,8 @@ struct Replay {
         programmed += change.base;
         job.cursorPositionOnly = mask == 2 && !change.taken[1];
         auto admission = gopcompose::admitSwap(slot, busy, job, change, gopcompose::kDeferAlways);
-        a.work.admit(a.queue.take(&request), change.base, mask == 2, change.overlay, admission.hadJob);
+        a.cursorOnly = mask == 2;
+        a.admit(&request, change, admission.hadJob, false);
         assert(a.accounted() == submitted);
     }
     void begin()
@@ -92,5 +93,29 @@ int main()
     assert(loss.a.accounted() == 3 && loss.a.work.done.base == 1 &&
            loss.a.queue.family.expiry == 1 && loss.a.queue.driver == 1);
     assert(a.accounted() == r.submitted); // independent heads
+    // DP has already programmed the base when the generation check fails.
+    // Only the gate may assign that deferred outcome.
+    int baseToken = 0;
+    gopaccount::Accounting dp;
+    gopcompose::LayerChange change;
+    change.base = true;
+    dp.queue.verify(&baseToken);
+    dp.admit(&baseToken, change, true, true);
+    dp.work.begin();
+    dp.work.finish(true);
+    assert(dp.pending() == 1 && !dp.work.done.base);
+    dp.queue.local(&baseToken);
+    dp.queue.drop(&baseToken);
+    dp.queue.verify(&baseToken);
+    dp.admit(&baseToken, change, true, true);
+    dp.queue.confirmed(&baseToken);
+    dp.queue.clear(&baseToken);
+    assert(dp.accounted() == 2 && dp.queue.driver == 1 && dp.queue.dpBase == 1);
+    gopaccount::Work off;
+    off.admit(true, true, false, false, true);
+    off.admit(true, false, false, false, true, true);
+    off.begin();
+    off.finish(true);
+    assert(!off.done.base && off.done.other == 1 && off.done.replaced == 1);
     std::printf("mixed: %u requests reconciled, independent loss: 1 base + 2 drops\n", r.submitted);
 }
