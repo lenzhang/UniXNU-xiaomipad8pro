@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nir_builder.h"
+#include "util/hash_table.h"
 
 /* Metal tile multiplies read a row or column at (lane & keep) | fixed.
  * ir3 otherwise serializes a varying shuffle in a loop over all distinct
@@ -132,4 +133,39 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                          index_first ? value : result);
    nir_def_replace(&intr->def, result);
    return true;
+}
+
+/* Exchanges of one value over one distance in one block have the same lanes taking part, so they bring the
+ * same cells. NIR's own CSE leaves every subgroup operation alone. The products of an unrolled tile read
+ * the rows and columns they have in common this way; each round lets the next one see equal sources. */
+static bool
+share_lane_moves(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool shared = false;
+      nir_foreach_block(block, impl) {
+         struct hash_table_u64 *seen = NULL;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *move = nir_instr_as_intrinsic(instr);
+            if (move->intrinsic != nir_intrinsic_shuffle_xor || !nir_src_is_const(move->src[1]))
+               continue;
+            if (!seen)
+               seen = _mesa_hash_table_u64_create(NULL);
+            const uint64_t key = (uint64_t)move->src[0].ssa->index << 32 | nir_src_as_uint(move->src[1]);
+            nir_def *first = _mesa_hash_table_u64_search(seen, key);
+            if (first) {
+               nir_def_replace(&move->def, first);
+               shared = true;
+            } else {
+               _mesa_hash_table_u64_insert(seen, key, &move->def);
+            }
+         }
+         _mesa_hash_table_u64_destroy(seen);
+      }
+      progress |= nir_progress(shared, impl, nir_metadata_control_flow);
+   }
+   return progress;
 }
