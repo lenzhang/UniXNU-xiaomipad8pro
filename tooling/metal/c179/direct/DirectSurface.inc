@@ -5,6 +5,33 @@
 // owner and the plane ownership span stay in one place. DirectMetal.inc has
 // already provided the format catalog, the render backend and the state.
 
+extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef surface, size_t plane);
+
+// Where the display reads this surface's pixels: SurfacePixels.h answers the same there, from the same numbers.
+static SurfacePixels directSurfacePixels(IOSurfaceRef surface)
+{
+    if (!surface || IOSurfaceGetPlaneCount(surface) != 1)
+        return {};
+    return surfacePixels({IOSurfaceGetPixelFormat(surface), 1, IOSurfaceGetCompressionTypeOfPlane(surface, 0),
+        uintptr_t(IOSurfaceGetBaseAddressOfPlane(surface, 0)) - uintptr_t(IOSurfaceGetBaseAddress(surface)),
+        IOSurfaceGetWidthOfPlane(surface, 0), IOSurfaceGetHeightOfPlane(surface, 0),
+        IOSurfaceGetBytesPerElementOfPlane(surface, 0), IOSurfaceGetAllocSize(surface)});
+}
+
+// The desktop's tiles in the surface itself. The image must be the layout the DPU was promised, to the byte.
+static tex::TextureLayout directSurfaceTiles(const tex::TextureSpec& imported, const SurfacePixels& pixels)
+{
+    auto spec = imported;
+    spec.linear_import.reset();
+    spec.mode = tex::LayoutMode::ubwc;
+    auto image = tex::TextureLayout::create(spec);
+    const auto& m = image.mips().front();
+    if (m.flag_offset != pixels.flagsOffset || m.flag_pitch != pixels.flagsBytesPerRow || m.flag_slice_bytes != pixels.flagsBytes ||
+        m.offset != pixels.offset || m.row_pitch != pixels.bytesPerRow || m.slice_bytes != pixels.bytes)
+        throw std::invalid_argument("Direct UBWC layout differs from the display's");
+    return image;
+}
+
 struct DirectPlane {
     uint64_t offset, length;
     uint32_t width, height, pitch;
@@ -187,6 +214,23 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
             span.error = "Direct IOSurface format is incompatible with plane";
             return span;
         }
+    }
+    if (const auto pixels = directSurfacePixels(surface); pixels.compressed()) {
+        // The pixels are compressed as BGRA8 blocks of the whole frame: no other format or extent can address them.
+        if (requested != tex::Format::bgra8_unorm && requested != tex::Format::bgra8_srgb) {
+            span.error = "Direct IOSurface format is incompatible with plane";
+            return span;
+        }
+        if (desc.width != rawWidth || desc.height != rawHeight || desc.textureType != MTLTextureType2D ||
+            desc.mipmapLevelCount != 1 || desc.sampleCount != 1) {
+            span.error = "Direct texture is not the whole compressed IOSurface";
+            return span;
+        }
+        span.length = pixels.offset + pixels.bytes;
+        span.width = uint32_t(rawWidth);
+        span.height = uint32_t(rawHeight);
+        span.pitch = uint32_t(pixels.bytesPerRow);
+        return span;
     }
     // Single-plane allocSize-only IOSurfaces carry width=height=bpr=0; use the
     // requested descriptor extent in that case while strictly bounding against

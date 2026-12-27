@@ -125,7 +125,7 @@ struct NativeGopDisplay {
         gopcompose::VideoInput underlay[gopcompose::kLayers];
         gopbootcover::State bootCover;
         uint64_t acquiredFence = 0, needFence = 0;
-        bool needFenceExact = false, needStrictFence = false, conversionStale = false;
+        bool needFenceExact = false, needStrictFence = false, frameHeld = false, conversionStale = false;   // conversionStale: --revision
         gopvideo::Image videoPixels;
         const uint8_t *videoBytes = nullptr;
         gopcompose::Plan plan;
@@ -185,7 +185,10 @@ struct NativeGopDisplay {
         void interruptOccurred(void *, void *, int) { ++count; }
     } event, *fJobDone = &event;
     unsigned composed = 0;
-    bool staleConversion = false;   // the next desktop draw finds its surface written during the GPU conversion
+    bool heldFlip = false;   // the DPU finds the desktop drawn again under its offer
+    bool readableTiles = true;   // the GPU client decodes the desktop for the CPU
+    Job retryJob;
+    unsigned held = 0;
 
     ~NativeGopDisplay() { std::free(fDirectShadowPixels); }
     void retainJob(const Job &job) { hold(job, true); }
@@ -214,9 +217,10 @@ struct NativeGopDisplay {
         *overlay = {.visible = true, .x = x, .y = y, .glyph = {0, 0, 2, 2}};
         return true;
     }
-    bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool)
+    bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool base)
     {
-        if (!surface->readable) return false;
+        if (base && !readableTiles) state.frameHeld = true;
+        if (!surface->readable || (base && !readableTiles)) return false;
         *source = {surface->memory.bytes.data(), kStride, kWidth, kHeight, gopcompose::kFormatBGRA};
         *mapped = {&surface->memory, false};
         return true;
@@ -237,8 +241,8 @@ struct NativeGopDisplay {
     bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
     bool drawJob(const Job &job, bool, bool *, bool *)   // the composition into the boot framebuffer
     {
-        state.conversionStale = std::exchange(staleConversion, false);
-        if (state.conversionStale) return SKIP;
+        state.frameHeld = state.conversionStale = std::exchange(heldFlip, false);
+        if (state.frameHeld) return HELD;
         auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
         const auto plan = gopcompose::fullCopyPlan(gopcompose::panelRect(kWidth, kHeight));
         assert(!compose(plan, job, base, nullptr, {}, {}));
@@ -301,13 +305,18 @@ struct NativeGopDisplay {
     }
     bool work(bool signal = true)   // the copy thread: one job. False: none was waiting
     {
-        Job job;
-        if (!gopcompose::takeJob(fSlot, fBusy, &job)) return false;
+        Job job = std::exchange(retryJob, {});
+        if (!job.serial && !gopcompose::takeJob(fSlot, fBusy, &job)) return false;
         const bool passed = !job.fenced || (gpuAnswers && int32_t(retired - job.fence) >= 0);
         const bool covered = job.fenced && passed;
         state.acquiredFence = job.fence;
         bool shown = false, flipped = false;
-        assert(job.video ? runVideoJob(job, covered, shown) : runJob(job, passed || !gpuAnswers, covered, &flipped, &shown));
+        if (!(job.video ? runVideoJob(job, covered, shown) : runJob(job, passed || !gpuAnswers, covered, &flipped, &shown))) {
+            assert(!shown && job.serial);
+            ++held;
+            retryJob = job;   // copyLoop's rule: the job keeps its surfaces and its serial, and runs again
+            return true;
+        }
         uint64_t serial = 0;
         gopcompose::finishJob(fBusy, &serial, 0);
         releaseJob(job);

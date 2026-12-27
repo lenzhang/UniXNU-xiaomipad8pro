@@ -2,6 +2,7 @@
 #pragma once
 #include <string.h>
 #include "GopCompose.h"
+#include "SurfacePixels.h"
 #include "../PianoDpu/DpuOverlayPlan.h"
 #include "../PianoDpu/DpuSmmu.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"
@@ -12,6 +13,7 @@ namespace dpu = pianodpu::overlay;
 using dpu::Rect;
 using pianodpu::kPanelHeight;
 using pianodpu::kPanelWidth;
+static_assert(SurfacePanelWidth == kPanelWidth && SurfacePanelHeight == kPanelHeight && SurfaceLosslessBgra == gopcompose::kFormatBGRALossless);
 constexpr unsigned kSlots = gopcompose::kLayers, kNoSlot = kSlots;
 constexpr uint32_t kSingleLayerDetach = 0x1000;  // CA detach flags, before IOMFB flag translation
 
@@ -52,6 +54,7 @@ struct Surface {
   Fence fence = Fence::missing;
   Visibility visibility;
   uint64_t offset1 = 0, rowBytes1 = 0;  // plane 1 (the interleaved CbCr of a two-plane YUV): offset from the allocation start, pitch
+  SurfacePixels ubwc{};  // Layout::compressed: flags and tiles as Direct drew them. offset and rowBytes are then the tiles'.
 };
 
 // Both the CPU and the VIG base fetch read little-endian B, G, R, A bytes.
@@ -66,6 +69,7 @@ constexpr uint32_t bgraReadFormat(const Surface &s)
 constexpr uint32_t bgraFetchFormat(const Surface &s, bool losslessEnabled = true)
 {
   if (!losslessEnabled && s.fourcc == gopcompose::kFormatBGRALossless) return 0;
+  if (s.layout == Layout::compressed && s.ubwc.compressed()) return s.fourcc;   // the decoder's format, never a row format
   return bgraReadFormat(s);
 }
 
@@ -76,7 +80,14 @@ inline void fillRgbFlip(PianoDpuFlipRequest &r, const Surface &s, uint32_t fetch
   r.width = s.width;
   r.height = s.height;
   r.format = fetchFormat;
-  r.planes = s.planes;
+  r.planes = s.ubwc.compressed() ? 2 : s.planes;   // flags and tiles
+}
+
+// The compressed plane of the surface itself, for the DPU's decoder. No modifier: the frame is rows.
+inline pianodpu::flip::UbwcFrame compressedPlane(const Surface &s, uint32_t seed)
+{
+  if (!s.ubwc.compressed()) return {};
+  return {s.ubwc.flagsOffset, s.ubwc.flagsBytesPerRow, pianodpu::flip::kQcomCompressed, s.ubwc.flagsBytes, s.ubwc.bytes, seed};
 }
 
 struct Layer {
@@ -203,10 +214,13 @@ constexpr Reason validatePixels(const Layer &l, bool base, bool allowYuv = false
   constexpr uint64_t guardGranule = 4096;
   constexpr uint64_t window = pianodpu::smmu::kSlotBytes - pianodpu::smmu::kGuardPages * guardGranule;
   const uint64_t rowPixels = uint64_t(s.width) * 4;
-  if (s.rowBytes < rowPixels || s.rowBytes > 0xffff || s.rowBytes % 64 || s.offset % 64 ||
+  if (s.ubwc.compressed()) {
+    if (!base) return Reason::format;   // only the VIG pair decodes
+    if (s.allocation > window || s.ubwc.offset + s.ubwc.bytes > s.allocation) return Reason::bounds;
+  } else if (s.rowBytes < rowPixels || s.rowBytes > 0xffff || s.rowBytes % 64 || s.offset % 64 ||
       s.offset >= s.allocation || s.allocation > window || s.offset >= window - guardGranule)
     return Reason::bounds;
-  const uint64_t bytes = uint64_t(s.height - 1) * s.rowBytes + rowPixels;
+  const uint64_t bytes = s.ubwc.compressed() ? s.ubwc.bytes : uint64_t(s.height - 1) * s.rowBytes + rowPixels;
   if (bytes > s.allocation - s.offset || bytes > window - guardGranule - s.offset) return Reason::bounds;
 
   if (s.fence == Fence::missing) return Reason::missingFence;
@@ -281,11 +295,19 @@ constexpr Layout storageLayout(bool tiled, uint32_t compression)
   return compression ? Layout::compressed : Layout::linear;
 }
 
+// An '&BGA' surface advertises Apple's lossless compression. What Direct drew there is surfacePixels' answer, which both ends
+// evaluate: UBWC in the panel's own frames, else BGRA rows in plane 0 (any aux data lies beyond the visible pixels).
+constexpr void placeLossless(Surface &s, uint32_t compressionType, uint64_t surfaceBytes)
+{
+  if (s.layout != Layout::compressed) return;
+  s.ubwc = surfacePixels({s.fourcc, s.planes, compressionType, s.offset, s.width, s.height, s.bytesPerElement, surfaceBytes});
+  if (!s.ubwc.compressed()) return;
+  s.offset = s.ubwc.offset;
+  s.rowBytes = s.ubwc.bytesPerRow;
+}
 constexpr Layout packedRgbLayout(Layout layout, const Surface &s)
 {
-  // WindowServer's '&BGA' dictionary advertises lossless compression, but
-  // NativeAdrenoMetal writes linear BGRA8 to plane 0. Any aux data lies beyond
-  // the visible pixels. Verify that plane before interpreting the tag as BGRA.
+  if (s.ubwc.compressed()) return Layout::compressed;
   if (layout == Layout::compressed && s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1 &&
       s.bytesPerElement == 4 && s.width &&
       gopcompose::surfaceRowsFit(s.allocation, s.offset, s.rowBytes, uint64_t(s.width) * 4, s.height))
@@ -383,7 +405,7 @@ constexpr Admission admit(const Layers &layers, Policy policy, dpu::Topology pat
   out.route = Route::single;
   out.baseSlot = base;
   out.base = bottom.surface;
-  out.base.fourcc = gopcompose::kFormatBGRA;
+  out.base.fourcc = bgraFetchFormat(bottom.surface);
   if (count == 2) {
     const Layer &upper = layers.slot[top];
     if (!bottom.zKnown || !upper.zKnown || bottom.z >= upper.z) return {Reason::zOrder, {}};

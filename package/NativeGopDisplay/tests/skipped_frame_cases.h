@@ -146,21 +146,39 @@ static void stoppedTick()   // a cursor move completes before its job runs, so t
     CHECK(s.d.pixel(31, 15) == (kNew & kWhite) && s.base() == kWhite);
 }
 
-static void staleConversion()   // no movie: the desktop is written while the GPU converts it for scanout
+static void changedUnderFlip()   // no movie: the desktop is drawn again while the DPU is offered it
 {
     NativeGopDisplay d;
     IOSurface desktop;
     desktop.fill(kOld);
     d.swap({.mask = 1, .surface = {&desktop}, .dirty = {}});
-    d.staleConversion = true;
-    desktop.fill(kNew);
-    ++d.issued;
     d.work();
-    d.vsyncs(2);
-    CHECK(d.pixel(0, 0) == 0);
-    ++d.retired;
-    CHECK(d.vsyncs() == 1);
-    CHECK(d.pixel(0, 0) == (kNew & kWhite));
+    CHECK(d.pixel(0, 0) == (kOld & kWhite));
+    d.swap({.mask = 1, .surface = {&desktop}, .dirty = {}});
+    const auto refs = desktop.refs;
+    d.heldFlip = true;
+    desktop.fill(kNew);
+    d.work();
+    // The frame on the panel stays, the swap is not reported done and its surface is still held.
+    CHECK(d.held == 1 && d.retryJob.serial && !d.fUnfinished && desktop.refs == refs && d.pixel(0, 0) == (kOld & kWhite));
+    d.work();
+    CHECK(d.held == 1 && !d.retryJob.serial && d.pixel(0, 0) == (kNew & kWhite));
+}
+
+static void undecodedDesktop()   // a movie over the desktop's tiles while no GPU client answers
+{
+    Screen s;
+    const auto before = s.d.panel;
+    Screen::paint(s.desktop, kNew);
+    s.d.readableTiles = false;
+    s.d.swap({.mask = 1, .surface = {&s.desktop}, .dirty = {}});
+    s.d.work();
+    CHECK(s.d.held == 1 && s.d.panel == before && !s.d.fUnfinished);
+    s.d.work();
+    CHECK(s.d.held == 2 && s.d.panel == before);
+    s.d.readableTiles = true;
+    s.d.work();
+    CHECK(!s.d.retryJob.serial && s.base() == (kNew & kWhite));
 }
 
 int main(int argc, char **argv)
@@ -168,7 +186,7 @@ int main(int argc, char **argv)
     const struct { const char *name; void (*run)(); } cases[] = {
         {"late GPU fence", lateFence}, {"rewritten desktop", rewrittenDesktop}, {"rewritten movie", rewrittenMovie},
         {"movie signalled late", lateMovie}, {"refused movie", refusedMovie}, {"lost GPU", lostGpu},
-        {"stopped tick", stoppedTick}, {"stale conversion", staleConversion},
+        {"stopped tick", stoppedTick}, {"changed under its flip", changedUnderFlip}, {"undecoded desktop", undecodedDesktop},
         {"unreadable cursor", unreadableCursor}};
     const int only = argc > 1 ? std::atoi(argv[1]) : -1;
     int number = 0, failed = 0;

@@ -10,6 +10,7 @@
 # 3. DirectScanoutTests.cpp on every arch of DIRECT_PRESENT_ARCHES (arm64 and arm64e): the planner, the half codes against exact
 #    arithmetic and the display driver's own header, and the metallib on this Mac's GPU against the CPU reference.
 # 4. The same under the Address and Undefined Behavior sanitizers.
+#    With them, DirectSurfaceTests.mm: real IOSurfaces through DirectSurface.inc and through the display's layout header.
 # 5. Mutation checks: each kernel mutation and each planner mutation is built and must fail the tests on its own ground. A mutation
 #    the tests take, or one that fails for another reason, fails this script.
 #
@@ -111,6 +112,12 @@ for arch in $arches; do
   "$sanitized" "$library"
   echo "$arch sanitizers: no AddressSanitizer or UndefinedBehaviorSanitizer report"
 done
+
+# ---- 4b. the driver's IOSurface import against the display's request for the same surface, sanitized ---------------------------
+xcrun --sdk macosx clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-four-char-constants -fobjc-arc -fsanitize=address,undefined \
+  -fno-sanitize-recover=undefined -I "$here/.." -I "$root/package/NativeGopDisplay" "$here/DirectSurfaceTests.mm" \
+  "$here/../tex/DirectTextureDescriptors.cpp" -framework Foundation -framework IOSurface -framework Metal -o "$out/direct-surface-tests"
+"$out/direct-surface-tests"
 
 # ---- 5. mutation checks -------------------------------------------------------------------------------------------------------
 # A mutation is one exact replacement of text in a copy of a source; the copy is built and run, and the tests must fail with the

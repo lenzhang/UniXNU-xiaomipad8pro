@@ -11,6 +11,7 @@ driver = (tests.parent / "NativeGopDisplay.cpp").read_text()
 methods = (
     "static gopbootcover::Picture bootPicture(",
     "int NativeGopDisplay::copyBootArtwork(",
+    "int NativeGopDisplay::saveBootArtwork(",
     "bool NativeGopDisplay::coverBootSwap(",
 )
 bodies = []

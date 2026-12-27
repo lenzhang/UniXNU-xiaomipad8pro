@@ -47,13 +47,13 @@ bool sameScanoutLayout(const NGPImage& a, const NGPImage& b)
            a.flagsOffset == b.flagsOffset && a.flagsPitch == b.flagsPitch && a.flagsBytes == b.flagsBytes;
 }
 
+// A CPU reader's rows of the desktop's tiles (NGP_DECODE_BGRA). The panel scans the tiles themselves.
 // Called on the wait thread, never from the queue that executes the blit.
 // Each product is a fresh IOSurface. Once published it has no further writer,
 // even after a timeout, an unanswered flush, a flip during capture or wake.
-NAMDirectBuffer* convertScanout(const NGPSource& input, NGPProduced& out, id<MTLDevice> device)
+NAMDirectBuffer* decodeScanout(const NGPSource& input, NGPProduced& out, id<MTLDevice> device)
 {
     const auto& f = input.frame;
-    const bool encode = f.format == NGP_ENCODE_BGRA;
     if (!device || !f.address || !f.bytes || f.address % gpuPage || f.bytes % gpuPage ||
         f.address > UINTPTR_MAX - f.bytes || !f.width || !f.height)
         return nil;
@@ -63,23 +63,16 @@ NAMDirectBuffer* convertScanout(const NGPSource& input, NGPProduced& out, id<MTL
     spec.height = f.height;
     spec.mode = tex::LayoutMode::ubwc;
     auto image = tex::TextureLayout::create(spec);
-    const auto compressed = scanoutLayout(image);
-    const uint64_t pitch = encode ? f.stride : uint64_t(f.width) * 4;
-    if (pitch < uint64_t(f.width) * 4 || pitch > UINT32_MAX ||
-        (encode ? (pitch > f.bytes && f.height > 1) || uint64_t(f.width) * 4 > f.bytes ||
-                  f.height - 1 > (f.bytes - uint64_t(f.width) * 4) / pitch :
-         (!sameScanoutLayout(input.layout, compressed) || image.size_bytes() > f.bytes)))
+    const uint64_t pitch = uint64_t(f.width) * 4, length = pitch * f.height;
+    if (pitch > UINT32_MAX || !sameScanoutLayout(input.layout, scanoutLayout(image)) || image.size_bytes() > f.bytes)
         return nil;
-    const uint64_t length = encode ? image.size_bytes() : f.height * pitch;
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{(__bridge NSString*)kIOSurfaceAllocSize: @(length)});
     if (!surface) return nil;
-    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
-    if (!bytes || IOSurfaceGetAllocSize(surface) < length) {
+    auto* rows = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
+    if (!rows || IOSurfaceGetAllocSize(surface) < length) {
         CFRelease(surface);
         return nil;
     }
-    // Below coherence level 2, writable imports get their only cache clean at map time.
-    if (encode) std::memset(bytes + compressed.flagsOffset, 0, compressed.flagsBytes);
     const char* error = nullptr;
     auto* product = importSurface(device, surface, error);
     CFRelease(surface);
@@ -87,31 +80,24 @@ NAMDirectBuffer* convertScanout(const NGPSource& input, NGPProduced& out, id<MTL
     // The linear side of Direct's transfer API is CPU-addressable. Only
     // the tiled side needs an Adreno import. Never cache a WAIT address.
     auto* address = reinterpret_cast<void*>(f.address);
-    auto* tiles = product;
-    if (!encode) {
-        tiles = [NAMDirectBuffer new];
-        tiles.device = device;
-        tiles.resourceOptions = MTLResourceStorageModeShared;
-        tiles.length = f.bytes;
-        tiles->backing = importMetal(address, f.bytes, 0, std::shared_ptr<const void>(address, [](const void*) {}));
-    }
+    auto* tiles = [NAMDirectBuffer new];
+    tiles.device = device;
+    tiles.resourceOptions = MTLResourceStorageModeShared;
+    tiles.length = f.bytes;
+    tiles->backing = importMetal(address, f.bytes, 0, std::shared_ptr<const void>(address, [](const void*) {}));
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                    width:f.width height:f.height mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    auto* texture = metalTexture(device, desc, std::move(image), tiles, encode ? product->_iosurface : nullptr, 0, "scanout");
-    if (!texture) return nil;
-    const auto layout = scanoutLayout(*texture->layout);
-    if (!sameScanoutLayout(compressed, layout)) return nil;
-    auto transfer = tex::Transfer::region(*texture->layout, 0, 0, 0, 0, 0, f.width, f.height, 1, pitch, pitch * f.height);
-    if (transfer.main.flag_bytes != layout.flagsBytes || transfer.backing_end() > tiles.length) return nil;
+    auto* texture = metalTexture(device, desc, std::move(image), tiles, nullptr, 0, "scanout");
+    if (!texture || !sameScanoutLayout(input.layout, scanoutLayout(*texture->layout))) return nil;
+    auto transfer = tex::Transfer::region(*texture->layout, 0, 0, 0, 0, 0, f.width, f.height, 1, pitch, length);
+    if (transfer.main.flag_bytes != input.layout.flagsBytes || transfer.backing_end() > tiles.length) return nil;
     transfer.aliased = true;
     auto& engine = render::unwrap(gDirectDeviceState->backend->render);
     const auto& storage = render::unwrap(tiles->backing.get());
-    // Direct's UBWC upload can be staged. COMPLETE certifies retirement,
-    // including the metadata writes. Readback resolves into the linear rows.
-    engine.transfer_texture(transfer, storage, encode ? address : bytes, encode);
+    engine.transfer_texture(transfer, storage, rows, false);
     engine.drain_if_used(storage);
-    out.layout = encode ? layout : NGPImage{0, 0, pitch, length, 0, 0, 0};
+    out.layout = NGPImage{0, 0, pitch, length, 0, 0, 0};
     out.surfaceID = IOSurfaceGetID(product->_iosurface);
     out.done.status = kIOReturnSuccess;
     return product;
@@ -157,11 +143,11 @@ void serveScanout(const NGPMode& mode)
             if (status != kIOReturnSuccess || received < sizeof input.frame)
                 return;
             const auto frame = input.frame;
-            if (frame.format == NGP_ENCODE_BGRA || frame.format == NGP_DECODE_BGRA) {
+            if (frame.format == NGP_DECODE_BGRA) {
                 NGPProduced output{{frame.sequence, uint32_t(kIOReturnError), 0}, {}, 0, 0};
                 __attribute__((objc_precise_lifetime)) NAMDirectBuffer* held = nil;
                 try {
-                    held = convertScanout(input, output, gDirectDeviceState->device);
+                    held = decodeScanout(input, output, gDirectDeviceState->device);
                 } catch (const std::exception& error) {
                     gDirectDeviceState->scanoutFence.observe(error);
                 }

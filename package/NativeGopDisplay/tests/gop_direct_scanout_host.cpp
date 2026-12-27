@@ -487,11 +487,27 @@ static void windowServerLosslessLayout()
   s.fourcc = 0x26424741;
   s.planes = 1;
   s.allocation = 27983872;
+  const Surface plain = s;
+  const auto describe = [](Surface s, bool tiled, uint32_t compression) {
+    s.layout = storageLayout(tiled, compression);
+    placeLossless(s, compression, s.allocation);
+    s.layout = packedRgbLayout(s.layout, s);
+    return s;
+  };
+  // Without compression '&BGA' holds rows.
+  s = describe(plain, false, 0);
+  assert(s.layout == Layout::linear && !s.ubwc.compressed() && bgraFetchFormat(s) == gopcompose::kFormatBGRA);
+  assert(!compressedPlane(s, 7).modifier && compositorHandoff(true, 1, 1, desktop, true) == Reason::none);
   for (uint32_t compression : {1u, 2u}) {
-    const auto tagged = storageLayout(false, compression);
-    s.layout = packedRgbLayout(tagged, s);
-    assert(s.layout == Layout::linear && bgraFetchFormat(s, true) == gopcompose::kFormatBGRA);
-    assert(!bgraFetchFormat(s, false) && bgraReadFormat(s) == gopcompose::kFormatBGRA);
+    s = describe(plain, false, compression);
+    // The panel's own frame is Direct's tiles in the surface itself: the decoder fetches them, no CPU reader does.
+    assert(s.layout == Layout::compressed && s.offset == 139264 && s.rowBytes == 12800);
+    assert(bgraFetchFormat(s, true) == 0x26424741 && !bgraFetchFormat(s, false) && !bgraReadFormat(s));
+    PianoDpuFlipRequest request{};
+    fillRgbFlip(request, s, bgraFetchFormat(s));
+    const auto plane = compressedPlane(s, 9);
+    assert(request.planes == 2 && request.offset == 139264 && request.rowBytes == 12800 && plane.modifier == 0x0500000000000001ull);
+    assert(!plane.metaOffset && plane.metaStride == 256 && plane.metaBytes == 139264 && plane.dataBytes == 27443200 && plane.seed == 9);
     assert(compositorHandoff(true, 1, 1, desktop, true) == Reason::none);
     assert(compositorHandoff(true, 1, 1, desktop, false) == Reason::format);
     assert(compositorHandoff(true, 3, 1, desktop, true) == Reason::cursor);
@@ -499,33 +515,31 @@ static void windowServerLosslessLayout()
     assert(compositorHandoff(true, 1, 1, desktop, true) == Reason::pendingFence);
     desktop.surface.fence = Fence::retired;
 
-    s.layout = packedRgbLayout(storageLayout(true, compression), s);
-    assert(s.layout == Layout::tiled && !bgraFetchFormat(s) && !bgraReadFormat(s));
-    const auto reject = [&](Surface bad) {
-      bad.layout = packedRgbLayout(tagged, bad);
-      assert(bad.layout == Layout::compressed && !bgraFetchFormat(bad) && !bgraReadFormat(bad));
+    const auto tiled = describe(plain, true, compression);
+    assert(tiled.layout == Layout::tiled && !tiled.ubwc.compressed() && !bgraFetchFormat(tiled) && !bgraReadFormat(tiled));
+    // A surface that is not the panel's frame keeps its rows: a cursor, a scaled mode, a plane further in.
+    auto rows = [&](auto change) {
+      Surface other = plain;
+      change(other);
+      other = describe(other, false, compression);
+      assert(other.layout == Layout::linear && !other.ubwc.compressed() && bgraFetchFormat(other) == gopcompose::kFormatBGRA);
     };
-    Surface bad = s;
-    bad.rowBytes -= 4;
-    reject(bad);
-    bad = s;
-    bad.allocation = 27340800 - 1;
-    reject(bad);
-    bad = s;
-    bad.offset = UINT64_MAX;
-    reject(bad);
-    bad = s;
-    bad.rowBytes = UINT64_MAX;
-    reject(bad);
-    bad = s;
-    bad.bytesPerElement = 8;
-    reject(bad);
-    bad = s;
-    bad.planes = 2;
-    reject(bad);
-    bad = s;
-    bad.fourcc = gopcompose::kFormatBGRA;
-    reject(bad);
+    rows([](Surface &o) { o.width = 128; o.height = 128; });
+    rows([](Surface &o) { o.width = 2560; o.height = 1709; });
+    rows([](Surface &o) { o.offset = 4096; });
+    rows([](Surface &o) { o.allocation = 27582464 - 1; });   // the last tile does not fit
+    const auto reject = [&](auto change) {
+      Surface bad = plain;
+      change(bad);
+      bad = describe(bad, false, compression);
+      assert(bad.layout == Layout::compressed && !bad.ubwc.compressed() && !bgraFetchFormat(bad) && !bgraReadFormat(bad));
+    };
+    reject([](Surface &o) { o.allocation = 27340800 - 1; });
+    reject([](Surface &o) { o.offset = UINT64_MAX; });
+    reject([](Surface &o) { o.bytesPerElement = 8; });
+    reject([](Surface &o) { o.planes = 2; });
+    reject([](Surface &o) { o.fourcc = gopcompose::kFormatBGRA; });
+    reject([](Surface &o) { o.width = 128; o.height = 128; o.rowBytes = 508; });
   }
 }
 

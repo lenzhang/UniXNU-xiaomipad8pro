@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 constexpr unsigned width = 128, height = 96, pitch = width * 4 + 16;
@@ -22,7 +23,9 @@ public:
     size_t length = 0;
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(bytes); }
     size_t getLength() const { return length; }
+    unsigned getMapOptions() const { return 0; }
 };
+constexpr unsigned kIOMapCacheMask = 0xf00, kIOMapCopybackCache = 0x300;
 class OSObject {};
 class IOSurface : public OSObject {
 public:
@@ -53,7 +56,7 @@ public:
     struct Mapped { bool cached; };
     struct {
         gopbootcover::State bootCover{true};
-        bool bootCoverInterrupted = false;
+        bool bootCoverInterrupted = false, frameHeld = false;
         PianoDpuFlipRequest fallbackFlip{};
     } state, *fSwapTimeline = &state;
     struct { uint64_t v_width, v_height, v_rowBytes; } fVideo{width, height, pitch};
@@ -82,6 +85,8 @@ public:
     }
     bool coverBootSwap(const Job &, IOSurface *, bool covered);
     static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
+    static int decodeBootArtwork(void *, OSObject *, OSObject *, const PianoDpuCompressed &) { std::abort(); }   // linear artwork here
+    int saveBootArtwork(IOMemoryMap *, uint64_t, uint32_t);
 };
 
 inline void paint(IOSurface &surface, unsigned left, unsigned top, unsigned right, unsigned bottom, uint8_t grey)

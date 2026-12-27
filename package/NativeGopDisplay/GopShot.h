@@ -13,7 +13,7 @@
 #define GOP_SHOT_ROW_BYTES (GOP_SHOT_WIDTH * 4u)
 #define GOP_SHOT_CHUNK_BYTES 65536u
 #define GOP_SHOT_BGRA8 0x42475241u        // 'BGRA', 8 bits per channel
-#define GOP_SHOT_BGA 0x26424741u          // '&BGA', linear plane 0 with BGRA8 pixels
+#define GOP_SHOT_BGA 0x26424741u          // '&BGA' in rows: BGRA8 pixels. One in tiles is decoded and sent as 'BGRA'
 #define GOP_SHOT_ARGB2101010 0x6c313072u  // 'l10r', full-range little-endian ARGB2101010
 
 enum { GOP_SHOT_BOOT, GOP_SHOT_FLIP };

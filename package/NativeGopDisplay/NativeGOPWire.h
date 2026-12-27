@@ -32,8 +32,9 @@ struct NGPComplete {uint64_t sequence;uint32_t status,reserved;};
 static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==16 && sizeof(NGPHold)==8 && sizeof(NGPSurface)==8,"GOP hand-off ABI");
 static_assert(sizeof(NGPMode)==40 && sizeof(NGPTransfer)==16,"GOP transfer ABI");
 
-// A conversion returns a new, completed IOSurface. The caller keeps its
-// original until the flip succeeds. The mapping id remains in NGPSwap.
+// A decoded frame for a CPU reader (a capture, software composition): the source is the UBWC frame at NGPSource.layout, the answer
+// a new, completed IOSurface of rows. The panel scans the source itself. The mapping id remains in NGPSwap. Format 4 was the
+// conversion of rows for the panel: neither end sends or answers it any more.
 enum { NGP_ENCODE_BGRA = 4, NGP_DECODE_BGRA = 5 };
 struct NGPImage {
     uint64_t modifier, offset, pitch, bytes, flagsOffset, flagsPitch, flagsBytes;

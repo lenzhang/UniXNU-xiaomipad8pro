@@ -57,11 +57,12 @@ bodies.append('void NativeGopDisplay::retryTick()\n{\n    auto &refresh = fSwapT
 bodies.append('void NativeGopDisplay::finish(bool signal)\n{\n' + finish + '}')
 bodies.append('void NativeGopDisplay::jobDone(bool done)\n{\n    auto *display = this;\n\n' + done + '}')
 text = '\n'.join(bodies).replace('__asm__ volatile("dsb sy" ::: "memory");', ';')
-skip = 'skipChangedFrame(job)' if 'skipChangedFrame(const Job &' in driver else 'skipChangedFrame()'
+# What drawJob answers for a desktop that changed under its flip: this source's own line.
+held = 'false' if 'if (fSwapTimeline->frameHeld)\n        return false;' in driver else 'skipChangedFrame(job)'
 
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'skipped_frame.cpp'
-    source.write_text(f'#define SKIP {skip}\n#include "skipped_frame_fixture.h"\n{text}\n#include "skipped_frame_cases.h"\n')
+    source.write_text(f'#define HELD {held}\n#include "skipped_frame_fixture.h"\n{text}\n#include "skipped_frame_cases.h"\n')
     binary = source.with_suffix('')
     flags = shlex.split(os.environ.get('GOP_SKIP_CXXFLAGS', '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'))
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *flags, '-I', TESTS,

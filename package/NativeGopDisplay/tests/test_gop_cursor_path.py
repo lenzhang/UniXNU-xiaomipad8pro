@@ -10,7 +10,7 @@ import tempfile
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
-           'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
+           'static gopdirect::Surface ioSurfacePackedRgb(', 'static PackedRows __attribute__((noinline)) readPackedRows(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
            'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
            'void NativeGopDisplay::traceFence(',
            'void __attribute__((noinline)) NativeGopDisplay::traceShown(',
@@ -19,11 +19,15 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
            'bool NativeGopDisplay::cursorCanOutliveBase(',
            'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
+           'bool __attribute__((noinline)) NativeGopDisplay::compressedFlip(',
+           'static OSObject *decodeFrame(', 'template <class Read>\nstatic int readDecoded(',
+           'bool __attribute__((noinline)) NativeGopDisplay::openDecoded(', 'void NativeGopDisplay::dropDecoded(',
            'uint32_t NativeGopDisplay::callDirectFrame(',
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
            'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
            'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
+           'int NativeGopDisplay::saveBootArtwork(', 'int NativeGopDisplay::decodeBootArtwork(',
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
@@ -41,6 +45,7 @@ retry = worker[worker.index('if (retryCursor ||'):]
 assert retry.index('retryJob = job;') < retry.index('continue;') < retry.index('finishJob(fBusy')
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
+bodies = driver[driver.index('struct PackedRows {'):].split('\n};', 1)[0] + '\n};\n' + bodies
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
 main = r'''
 using namespace gopcompose;
@@ -266,15 +271,28 @@ static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, cons
                         false, uncoveredFlip);
 }
 
+// WindowServer's own desktop surface is what the pipes fetch. The numbers are 3200x2136 in UBWC 5.0, not the code's own answer.
+static void expectOwnTiles(const DpuModel &dpu, const IOSurface &desktop)
+{
+  const auto &f = dpu.scanned;
+  assert(f.surface == &desktop && f.memory == &desktop.memory && f.format == kFormatBGRALossless && f.planes == 2);
+  assert(f.offset == 139264 && f.rowBytes == 12800 && f.plane.dataBytes == 27443200 && f.offset + f.plane.dataBytes == 27582464);
+  assert(!f.plane.metaOffset && f.plane.metaStride == 256 && f.plane.metaBytes == 139264);
+  assert(f.plane.modifier == 0x0500000000000001ull && f.plane.seed == desktop.seed);
+}
+
 static void windowServerLosslessDesktop()
 {
-  std::vector<uint8_t> bytes(27983872, 0);
+  std::vector<uint8_t> bytes(27983872, 0), decodedBytes(27340800, 0);
   IOSurface desktop{.format = 0x26424741, .width = 3200, .height = 2136, .rowBytes = 12800,
                     .memory = {bytes.size(), bytes.data()}, .planes = 1, .plane = {3200, 2136, 0, 12800, 4}};
-  for (bool glyph : {false, true}) for (bool product : {false, true}) {
+  IOSurface rows{.memory = {decodedBytes.size(), decodedBytes.data()}};
+  for (uint32_t compression : {0u, 1u, 2u}) for (bool glyph : {false, true}) for (bool client : {false, true}) {
+    // The direct swap: one lease on the desktop, no offer to the GPU client whether or not one is there.
+    desktop.compression = compression;
+    gGpu = {.rows = client ? &rows : nullptr};
     NativeGopDisplay d;
-    d.fGpuPresenterActive = d.fDirectEnabled = true;
-    d.produced = product;
+    d.fDirectEnabled = true;
     IOSurface pointer;
     Job job{};
     job.base = &desktop;
@@ -291,12 +309,15 @@ static void windowServerLosslessDesktop()
     bool flipped = false;
     const auto before = desktop.lease.refs;
     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
-    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product);
-    assert(d.dpu.directFrames == unsigned(!product) && (desktop.lease.refs == before) == product);
+    assert(flipped && d.fDirectNeedsShadow && d.dpu.directFrames == 1 && desktop.lease.refs == before + 2);
+    assert(!gGpu.offers && !d.copies && d.fSwapTimeline->compressedShown == (compression != 0) && d.fLosslessFlips == 1);
+    if (compression) expectOwnTiles(d.dpu, desktop);
+    else assert(d.dpu.scanned.surface == &desktop && !d.dpu.scanned.plane.modifier && d.dpu.scanned.format == kFormatBGRA &&
+                d.dpu.scanned.planes == 1 && !d.dpu.scanned.offset);
     assert(d.restoreDirect() && desktop.lease.refs == before);
   }
   constexpr uint32_t pixel = 0xff3267a2;
-  std::memcpy(bytes.data() + 27340800 - sizeof pixel, &pixel, sizeof pixel);
+  std::memcpy(decodedBytes.data() + 27340800 - sizeof pixel, &pixel, sizeof pixel);
   const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
   const auto swap = [&](NativeGopDisplay &d) {
     LayerRoles roles;
@@ -304,27 +325,47 @@ static void windowServerLosslessDesktop()
     IOSurface arrow;
     return present(d, roles, pipe, {.mask = 3, .surface = {&desktop, &arrow}, .dirty = {}}, kinds);
   };
+  // A CPU reader gets decoded rows, once per frame however often it reads; never the tiles, never the flags.
   const auto expectDesktop = [&](NativeGopDisplay &d) {
+    gGpu = {.rows = &rows};
+    for (unsigned read = 0; read < 2; ++read) {
+      RowSource source;
+      NativeGopDisplay::Mapped mapped{};
+      assert(d.openSource(&desktop, &source, &mapped, true) && !d.scratch.frameHeld);
+      assert(source.format == kFormatBGRA && source.width == 3200 && source.height == 2136 && source.rowBytes == 12800);
+      assert(source.bytes == decodedBytes.data() && mapped.memory == &rows.memory);
+      uint32_t line[3200] = {};
+      const Tables tables{};
+      composeRow(line, nullptr, 2135, 3199, 3200, &source, nullptr, {}, {}, tables);
+      assert(line[3199] == pixel);
+    }
+    assert(gGpu.offers == 1 && gGpu.decoded == &desktop && rows.refs == 1);
+    assert(gGpu.tiles.modifier == 0x0500000000000001ull && gGpu.tiles.offset == 139264 && gGpu.tiles.pitch == 12800 &&
+           gGpu.tiles.bytes == 27443200 && !gGpu.tiles.flagsOffset && gGpu.tiles.flagsPitch == 256 && gGpu.tiles.flagsBytes == 139264);
+    // Drawn again: the old rows are dropped. No client: the frame is held, nothing is read.
+    ++desktop.seed;
+    gGpu.rows = nullptr;
     RowSource source;
     NativeGopDisplay::Mapped mapped{};
-    assert(d.openSource(&desktop, &source, &mapped, true));
-    assert(source.format == kFormatBGRA && source.width == 3200 && source.height == 2136 && source.rowBytes == 12800);
-    uint32_t line[3200] = {};
-    const Tables tables{};
-    composeRow(line, nullptr, 2135, 3199, 3200, &source, nullptr, {}, {}, tables);
-    assert(line[3199] == pixel);
+    assert(!d.openSource(&desktop, &source, &mapped, true) && d.scratch.frameHeld && !rows.refs);
+    d.scratch.frameHeld = false;
   };
   for (uint32_t compression : {1u, 2u}) {
     desktop.compression = compression;
+    gGpu = {.rows = &rows};
     NativeGopDisplay shown;
-    assert(swap(shown) && shown.fLosslessFlips == 1);
-    const auto &request = shown.dpu.calls.back().frame;
-    assert(request.format == kFormatBGRA && request.planes == 1 && request.offset == 0 && request.rowBytes == 12800);
+    assert(swap(shown) && shown.fLosslessFlips == 1 && shown.dpu.compressedFrames == 1 && !gGpu.offers);
+    expectOwnTiles(shown.dpu, desktop);
+
+    // Written again under the offer: neither shown nor read, and the job stays.
+    NativeGopDisplay stale;
+    stale.dpu.staleNext = true;
+    assert(!swap(stale) && stale.scratch.frameHeld && !stale.dpu.scanned.surface && !gGpu.offers);
 
     NativeGopDisplay refused;
     refused.fDirectEnabled = true;
     refused.dpu.refuseNext = true;
-    assert(!swap(refused) && refused.fLosslessFlips == 0);
+    assert(!swap(refused) && refused.fLosslessFlips == 0 && !refused.scratch.frameHeld);
     expectDesktop(refused);
 
     gFlipLossless = 0;
@@ -339,9 +380,30 @@ static void windowServerLosslessDesktop()
     NativeGopDisplay tiled;
     RowSource source;
     NativeGopDisplay::Mapped mapped{};
-    assert(!swap(tiled) && tiled.dpu.calls.empty() && tiled.fLosslessFlips == 0);
+    assert(!swap(tiled) && tiled.dpu.calls.empty() && !tiled.dpu.compressedFrames && tiled.fLosslessFlips == 0);
     assert(!tiled.openSource(&desktop, &source, &mapped, true));
     desktop.tiled = false;
+  }
+  {
+    // The boot cover keeps the logo WindowServer drew in tiles: PianoDpu's read decodes them.
+    std::vector<uint8_t> boot(27340800, 0);
+    gGpu = {.rows = &rows};
+    NativeGopDisplay d;
+    d.fScanout = boot.data();
+    const auto save = [&] {
+      return NativeGopDisplay::decodeBootArtwork(&d, &desktop, &desktop.memory,
+                                                 {3200, 2136, desktop.seed, 139264, 12800, 27443200, 0, 256, 139264});
+    };
+    const auto whole = decodedBytes;
+    for (unsigned y = 1004; y < 1132; ++y) for (unsigned x = 1536; x < 1664; ++x)
+      std::memset(decodedBytes.data() + y * 12800 + x * 4, 0xf0, 4);
+    assert(!save() && boot == decodedBytes && !rows.refs);
+    ++desktop.seed;
+    assert(NativeGopDisplay::decodeBootArtwork(&d, &desktop, &desktop.memory,
+                                               {3200, 2136, desktop.seed - 1, 139264, 12800, 27443200, 0, 256, 139264}) == EBUSY);
+    decodedBytes = whole;
+    gGpu = {};
+    assert(save() == EBUSY);
   }
 
   NativeGopDisplay rejected;
@@ -356,7 +418,7 @@ static void windowServerLosslessDesktop()
   desktop.compression1 = 1;
   desktop.format = '420v';
   assert(!ioSurfaceLinear(&desktop, 2));
-  std::puts("NativeGopDisplay: exact lossless desktop DPU flip, CPU fallback and tiled refusal passed for compression types 1 and 2");
+  std::puts("NativeGopDisplay: the desktop's own tiles scanned with no conversion, one decode for CPU readers, held and tiled refusal passed for compression types 1 and 2");
 }
 
 static void directDesktopWithCursor()
@@ -704,41 +766,42 @@ int main()
   {
     PianoDpuFlipRequest r{};
     bool normalized = false;
-    assert(d.fillFlip(&desktop, r, normalized) == &desktop.memory && !normalized);
+    pianodpu::flip::UbwcFrame plane;
+    assert(d.fillFlip(&desktop, r, normalized, plane) == &desktop.memory && !normalized);
     assert(r.surface == &desktop && r.format == 'BGRA' && !r.planes && r.offset == 0 && r.rowBytes == 12800);
-    assert(d.fillFlip(&lossless, r, normalized) == &lossless.memory && normalized);
+    assert(d.fillFlip(&lossless, r, normalized, plane) == &lossless.memory && normalized);
     assert(r.surface == &lossless && r.format == 'BGRA' && r.planes == 1 && r.offset == 4096 && r.rowBytes == 12864);
     assert(r.width == 3200 && r.height == 2136);
     auto planar = lossless;
     planar.format = 'BGRA';
-    assert(d.fillFlip(&planar, r, normalized) == &planar.memory && !normalized);
+    assert(d.fillFlip(&planar, r, normalized, plane) == &planar.memory && !normalized);
     assert(r.format == 'BGRA' && r.offset == 4096 && r.rowBytes == 12864);
     gFlipLossless = 0;
-    assert(!d.fillFlip(&lossless, r, normalized) && r.result == kPianoDpuFlipFormat);
-    assert(d.fillFlip(&planar, r, normalized) == &planar.memory);
+    assert(!d.fillFlip(&lossless, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
+    assert(d.fillFlip(&planar, r, normalized, plane) == &planar.memory);
     gFlipLossless = 1;
     for (auto bad : {lossless, planar, desktop}) {
       bad.tiled = true;
-      assert(!d.fillFlip(&bad, r, normalized) && r.result == kPianoDpuFlipFormat);
+      assert(!d.fillFlip(&bad, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     }
     planar.compression = 1;
-    assert(!d.fillFlip(&planar, r, normalized) && r.result == kPianoDpuFlipFormat);
+    assert(!d.fillFlip(&planar, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     planar.compression = 0;
     planar.plane.width--;
-    assert(!d.fillFlip(&planar, r, normalized) && r.result == kPianoDpuFlipFormat);
+    assert(!d.fillFlip(&planar, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     for (const uint32_t format : {'XR30', 'w30r', 'b3a8', 'RGhA', 'x420'}) {
       auto incompatible = lossless;
       incompatible.format = format;
-      assert(!d.fillFlip(&incompatible, r, normalized) && r.result == kPianoDpuFlipFormat);
+      assert(!d.fillFlip(&incompatible, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     }
     for (const unsigned n : {0u, 2u}) {
       auto incompatible = lossless;
       incompatible.planes = n;
-      assert(!d.fillFlip(&incompatible, r, normalized) && r.result == kPianoDpuFlipFormat);
+      assert(!d.fillFlip(&incompatible, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     }
     auto wideElement = lossless;
     wideElement.plane.element = 8;
-    assert(!d.fillFlip(&wideElement, r, normalized) && r.result == kPianoDpuFlipFormat);
+    assert(!d.fillFlip(&wideElement, r, normalized, plane) && r.result == kPianoDpuFlipFormat);
     NativeGopDisplay rejected;
     LayerRoles rejectedRoles;
     Pipeline rejectedPipe;
