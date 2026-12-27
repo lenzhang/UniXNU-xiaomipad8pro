@@ -31,10 +31,10 @@ source; the licence texts are in `LICENSES/`.
 | `a57e2110e67bf8b4c53de4b1a833aa8e3d2472e0` | build: keep each pinned download in the inputs directory | `inputs.py` `stage_file()` | through `transfer.py`, so a cut download is resumed and only a whole file is kept |
 | `483f77769444759005adb96c2324e799f62e4d69` | build: hash each pinned Apple member once per file | `fetch-inputs.py` `present()` | one sidecar per member instead of `.verified` |
 | `38ea8c42a9431bac55d3a2cb53bb661275fa20d0` | build: fetch a pinned checkout into a sibling so a failed fetch leaves nothing | `inputs.py` `checkout()`, `tests/test_inputs.py` | own file |
-| `67192047a92818fb9e92cf5e9b5c28411f61c68b` | installer: an unpublished version fetches its assets from a given base | `environment.py`, hunk for `build-environment` | the base is this repository's releases |
+| `67192047a92818fb9e92cf5e9b5c28411f61c68b` | installer: an unpublished version fetches its assets from a given base | `environment.py`, row 31 (`build-environment`) | the base is this repository's releases |
 | `75e5a49bff64bcb3347a5d20e9ecc4261d844157` | installer: read erhai-net's status and pass the region as it takes them | `network.py` `online()`, `scan()` | `piano-net` |
 | `1c7630336967666f524d000c7142a8e9d0aaf95f` | erhai-net: keep the control socket's reply address | `piano-net` | names |
-| `347b0471bd0b8a490a1a788b04ca5b665fcbe2e5` | installer: OpenSSL providers in the image; assembly modules load at the check | `transfer.py` `preflight()`, `tests/test_transfer.py`, hunk for `build-environment` | names cryptography, which this repository's `apple_aea.py` loads late |
+| `347b0471bd0b8a490a1a788b04ca5b665fcbe2e5` | installer: OpenSSL providers in the image; assembly modules load at the check | `transfer.py` `preflight()`, `tests/test_transfer.py`, row 31 (`build-environment`) | names cryptography, which this repository's `apple_aea.py` loads late |
 | `cada3f4f9261b7021de89e4c36d1468c0ca4008f` | installer: the download step shows while the assembly downloads | `progress.py`, `environment.py` `transferred()` | own files |
 | `e6ee3fe013cd589de1d0426833959a354fda70a4` | installer-ui: a Wi-Fi error shows only with the network it came from | row 31 (`ui/ui.c`) | none |
 | `c89fdbd75f8995d08df91e6697d142895dd4545b` | erhai-net: the radio keeps the firmware's regulatory domain | `piano-net` | none |
