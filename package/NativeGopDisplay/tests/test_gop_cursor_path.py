@@ -731,6 +731,32 @@ static void stalePairDoesNotMove()
   }
 }
 
+// A recovery gave up the job that drew the surface. Its producer's fence passes, and no lease, flip or refresh shows the surface.
+static void discardedWriterTakesNoLease()
+{
+  for (bool lost : {false, true}) {
+    NativeGopDisplay d;
+    IOLock lock;
+    d.fCopyLock = &lock;
+    d.fDirectEnabled = true;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    Job job{};
+    job.kind = Job::kFull;
+    job.base = &base;
+    job.flip = job.fenced = job.surfaceAcquire = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = 1;
+    job.fence = 1;
+    job.serial = 1;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    d.discarded = lost;
+    bool flipped = false;
+    d.runDirectJob(job, true, false, flipped, nullptr, true);
+    assert(flipped == !lost && d.dpu.directFrames == !lost);
+    assert((d.scratch.acquiredFence == NativeAdrenoSurfaceFenceNever) == lost);
+    assert(!d.legacy && (lost || d.restoreDirect()));
+  }
+}
+
 static void shadowFallbackInvalidatesHeldCursor()
 {
   {
@@ -755,6 +781,7 @@ int main()
   uncoveredCombinedFrame();
   refusedFinalMove();
   stalePairDoesNotMove();
+  discardedWriterTakesNoLease();
   shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
   directBootCover();

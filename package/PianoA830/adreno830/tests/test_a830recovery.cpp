@@ -4,8 +4,8 @@
  * (GX registers only with GX up), the GBIF halts GX side -> client -> arbiter -> release, A830Gmu::forceOff runs after the halt, the
  * plan names the job that is given up, then S4/S5 (no CX timer re-seed and no SMMU restore while CX stayed up), S6, S7 resume only, the storm-guarded lines re-enabled, the gate opens. However often the GPU hangs
  * it starts again; only a recovery that fails loses it. Reports coalesce; the software watchdog fires once the CP stood still for
- * 500 ms with nothing busy behind it, or a switch between rings is overdue, and never without work. A shader that keeps the cores
- * busy is waited for. A fault during slumber or wake recovers through a full power-up. The design profile
+ * 500 ms with nothing busy behind it, and never without work. A shader that keeps the cores busy is waited for, by a switch between
+ * rings, too. A fault during slumber or wake recovers through a full power-up. The design profile
  * throughout; the annibale profile runs the same restart (operations and register writes), and its next slumber releases
  * the OOB_GPU the restart kept. */
 #include "A830PowerFakes.h"
@@ -384,15 +384,16 @@ static void testWatchdogShader()
     CHECK(gRecovery.watchdogTick(gEnv.now) && gRecovery.pending());
 }
 
-/* A switch between rings that is not done in time ends the wait at once, whatever the cores do; the next look starts afresh. But a CP that
- * gets on with a job it cannot leave in the middle, a render pass of Direct's, makes room at its end, however long that takes. */
+/* A switch between rings that is not done in time ends the wait at once, but only when nothing works: a CP that gets on with a job it cannot
+ * leave in the middle, a render pass of Direct's, makes room at its end, and so does one that stands at one word behind a long shader. */
 static void testWatchdogSwitch()
 {
     static bool overdue;
     A830RecoveryOps ops=gRecoveryOps;
     ops.overdue=[](void *,uint64_t quiet) {return overdue && quiet>=UINT64_C(5000000000);};   /* A830Rings::SwitchNs, as the shell has it */
     overdue=false;
-    boot(A830RecoveryConfig{},A830PowerConfig{},ops);
+    A830RecoveryConfig config;
+    boot(config,A830PowerConfig{},ops);
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
     CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());
     overdue=true;
@@ -401,9 +402,22 @@ static void testWatchdogSwitch()
         gEnv.now+=250000000ull;
         CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());
     }
+    /* The same word from here on, and the cores at work for 30 s: a healthy job. */
+    for(unsigned i=0;i<120;++i) {
+        const uint32_t progress=gRecovery.progress();
+        gEnv.now+=250000000ull;
+        CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending() && gRecovery.progress()!=progress);
+    }
+    CHECK(!gOps.count("plan") && !gRecovery.stats().reports);
+    /* The switch is judged from the end of that work: a CP that stands still with idle cores, after longer than any job may take. */
+    config.stuckMs=60000;
+    boot(config,A830PowerConfig{},ops);
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+    for(unsigned i=0;i<=40;++i) {gEnv.now+=250000000ull;CHECK(!gRecovery.watchdogTick(gEnv.now));}
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0;
     CHECK(!gRecovery.watchdogTick(gEnv.now+4999999999ull) && gRecovery.watchdogTick(gEnv.now+5000000000ull) && gRecovery.pending());
     overdue=false;
-    CHECK(gRecovery.runPending()==kIOReturnSuccess && gOps.blamed==std::vector<bool>{true});
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && gOps.blamed==std::vector<bool>{false});
     CHECK(!gRecovery.watchdogTick(gEnv.now) && !gRecovery.pending());
     /* Nothing in flight: no switch is anybody's. */
     overdue=true;gOps.retired=gOps.lastSubmitted;

@@ -13,6 +13,7 @@
 #include "../A830Emergency.h"
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
+#include "A830FrameTrace.h"
 #include "A830HostSched.h"
 #include "A830Irq.h"
 #include "Adreno830Status.h"
@@ -76,7 +77,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t initial_fence=0,bool
 {
     /* the previous case's ring may still look busy: its watchdog must not fire into this case */
     if(previous)previous->fence.stopWatchdog();
-    a830HostRunCalls(true);
+    a830HostDrainCalls();   /* nor its retire call, which a thread may be in the middle of */
     adreno830_status_reset();
     gGic.reset();
     sink.lost=0;sink.retires=0;sink.missed=0;sink.missed_fence=0;sink.report={};
@@ -90,6 +91,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t initial_fence=0,bool
     fc.watchdog_period_ms=period_ms?period_ms:3600000;
     fc.signalled=[](void *c) {++static_cast<Rig *>(c)->signalled;};fc.signalled_context=rig;
     if(rings) {
+        rig->line.seed(initial_fence);
         for(unsigned r=0;r<NativeAdrenoFenceLine::Rings;++r)rig->line.bind(r,&rig->finished[r]);
         fc.line=&rig->line;
     }
@@ -1311,9 +1313,10 @@ void runs()
     rig->publish(4);                                       /* the waiter is there before the interrupt's accounting */
     EXPECT(f.ran(4,&run) && run.since==t0+20*ms && run.done>=t0+20*ms && f.queueSeen()==4);
     f.queueSubmitted(5,a830Now(),kRender);f.queueSubmitted(6,a830Now(),kRender);
-    f.queueSkip(5);
+    f.queueRestart();
+    f.queueSubmitted(6,a830Now(),kRender);                /* 5 was given up, 6 runs again */
     at(6,a830Now());
-    EXPECT(!f.ran(5,&run) && !f.ran(6,&run));             /* when the ring's work began went with the skip */
+    EXPECT(!f.ran(5,&run) && !f.ran(6,&run));             /* since when the GPU has had work went with the restart */
     const uint64_t again=a830Now();
     f.queueSubmitted(7,again,kRender);
     at(7,again+ms);
@@ -1322,63 +1325,143 @@ void runs()
     EXPECT(!f.ran(8,&run) && f.ran(9,&run) && run.since==again+9*ms);
 }
 
+/* ran() with the four rings: what passes while another ring's long job runs belongs to the run that job began. */
+void runsOnRings()
+{
+    Rig *rig=fresh(true,0,0,true);
+    A830Fence &f=rig->fence;
+    const uint64_t t0=a830Now()-1000000000,ms=1000000;
+    uint32_t numbers[NativeAdrenoFenceLine::Rings]={};
+    const auto give=[&](unsigned ring,uint64_t when) {
+        const uint32_t fence=rig->line.issue();
+        f.queueSubmitted(fence,when,kRender);
+        rig->line.placed(fence,ring,++numbers[ring]);
+        return fence;
+    };
+    const auto over=[&](unsigned ring,uint32_t number,uint64_t when) {
+        __atomic_store_n(&rig->finished[ring],number,__ATOMIC_RELEASE);
+        f.queueCompleted(when,false);
+    };
+    A830Run run{};
+    const uint32_t heavy=give(1,t0),light=give(0,t0+5*ms);
+    over(0,1,t0+6*ms);
+    EXPECT(f.ran(light,&run) && run.since==t0 && run.done==t0+6*ms && !f.ran(heavy,&run));
+    over(1,1,t0+20*ms);
+    EXPECT(f.ran(heavy,&run) && run.since==t0 && run.done==t0+20*ms);
+    const uint32_t next=give(0,t0+30*ms);                  /* the GPU was without work in between */
+    over(0,2,t0+31*ms);
+    EXPECT(f.ran(next,&run) && run.since==t0+30*ms && run.done==t0+31*ms);
+}
+
 /* The page the clients map (NativeAdrenoABI.h) says what WaitFence with no timeout would say, or that it has to be asked. */
 void fencePage()
 {
     alignas(64) static NativeAdrenoAbiFencePage page;
     page={};
     NativeAdrenoRecoveryGate gate;
-    Rig *rig=fresh(true,0,0,0xfffffff0u);
+    Rig *rig=fresh(true,0,0xfffffff0u,true);
+    uint32_t numbers[NativeAdrenoFenceLine::Rings]={};
+    const auto give=[&](unsigned ring) {
+        const uint64_t sequence=rig->line.issue();
+        rig->line.placed(sequence,ring,++numbers[ring]);
+        return uint32_t(sequence);
+    };
+    const auto poll=[&](uint32_t fence) {return NativeAdrenoAbiFencePoll(&page,fence);};
     EXPECT(NativeAdrenoAbiFencePoll(nullptr,1)==-1);
     rig->fence.setFencePage(&page,&gate.lost,&gate.recovering);
     EXPECT(page.magic==NativeAdrenoFencePageMagic && page.version==NativeAdrenoFencePageVersion && !page.reset && !page.flags);
-    EXPECT(NativeAdrenoAbiFencePoll(&page,0)==-1);
-    EXPECT(NativeAdrenoAbiFencePoll(&page,0xfffffff0u)==1 && NativeAdrenoAbiFencePoll(&page,0xfffffff1u)==0);
+    EXPECT(poll(0)==-1);
+    EXPECT(poll(0xfffffff0u)==1 && poll(0xfffffff1u)==0);
     /* each fence interrupt moves it, over the wrap; a late look at an older fence does not move it back */
-    complete(rig,0xffffffffu);
-    EXPECT(page.retired==0xffffffffu && NativeAdrenoAbiFencePoll(&page,2)==0);
-    complete(rig,3);
-    EXPECT(page.retired==3 && NativeAdrenoAbiFencePoll(&page,0xffffffffu)==1 && NativeAdrenoAbiFencePoll(&page,2)==1 &&
-           NativeAdrenoAbiFencePoll(&page,4)==0);
+    for(unsigned i=0;i<15;++i)(void)give(0);
+    finish(rig,0,15);
+    EXPECT(page.retired==0xffffffffu && poll(2)==0);
+    for(uint32_t i=1;i<=3;++i)EXPECT(give(0)==i);
+    finish(rig,0,18);
+    EXPECT(page.retired==3 && page.newest==3 && poll(0xffffffffu)==1 && poll(2)==1 && poll(4)==0);
     /* a fence from another round of the numbers is WaitFence's to judge */
-    EXPECT(NativeAdrenoAbiFencePoll(&page,3u-0x3fffffffu)==1 && NativeAdrenoAbiFencePoll(&page,3u-0x40000000u)==-1);
-    EXPECT(NativeAdrenoAbiFencePoll(&page,3u+0x3fffffffu)==0 && NativeAdrenoAbiFencePoll(&page,3u+0x40000000u)==-1);
-    /* a reset: 4 hung the GPU and is discarded, 5 runs again. The CP restarts at 4, so the number alone would call it complete. */
+    EXPECT(poll(3u-0x3fffffffu)==1 && poll(3u-0x40000000u)==-1);
+    EXPECT(poll(3u+0x3fffffffu)==0 && poll(3u+0x40000000u)==-1);
+    /* the rings finish in any order: between the oldest unfinished one and the newest finished one WaitFence knows */
+    EXPECT(give(1)==4 && give(0)==5 && give(2)==6);
+    finish(rig,0,19);
+    EXPECT(page.retired==3 && page.newest==5 && poll(3)==1 && poll(4)==-1 && poll(5)==-1 && poll(6)==0);
+    finish(rig,2,1);
+    EXPECT(page.retired==3 && page.newest==6 && poll(4)==-1 && poll(6)==-1 && poll(7)==0);
+    finish(rig,1,1);
+    EXPECT(page.retired==6 && poll(4)==1 && poll(5)==1 && poll(6)==1 && poll(7)==0);
+    /* a reset: 7 hung the GPU and is discarded, 8 runs again. 7 passes, so the number alone would call it complete. */
+    EXPECT(give(1)==7 && give(0)==8);
     __atomic_store_n(&gate.recovering,1u,__ATOMIC_RELEASE);
     rig->fence.syncFencePage();
-    EXPECT(page.flags==NativeAdrenoFenceFlagRecovering && NativeAdrenoAbiFencePoll(&page,3)==-1 && NativeAdrenoAbiFencePoll(&page,6)==-1);
-    rig->fence.forceComplete(4);
-    rig->fence.noteFenceReset(5);
+    EXPECT(page.flags==NativeAdrenoFenceFlagRecovering && poll(6)==-1 && poll(9)==-1);
+    rig->fence.queueRestart();
+    constexpr uint64_t Turn=UINT64_C(1)<<32;            /* the numbers began anew above */
+    rig->line.settle();rig->line.waiting(Turn|8);rig->line.done(Turn|7);
+    __atomic_store_n(&rig->finished[0],0u,__ATOMIC_RELEASE);
+    numbers[0]=1;rig->line.placed(Turn|8,0,1);
+    rig->fence.noteFenceReset(rig->line.lastSubmitted());
     EXPECT(gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;})==0);
     rig->fence.syncFencePage();
-    EXPECT(!page.flags && page.retired==4);
-    EXPECT(NativeAdrenoAbiFencePoll(&page,4)==-1 && NativeAdrenoAbiFencePoll(&page,5)==-1 && NativeAdrenoAbiFencePoll(&page,6)==0);
-    complete(rig,6);
-    EXPECT(NativeAdrenoAbiFencePoll(&page,4)==-1 && NativeAdrenoAbiFencePoll(&page,6)==1);
+    EXPECT(!page.flags && page.retired==7);
+    EXPECT(give(3)==9 && poll(7)==-1 && poll(8)==-1 && poll(9)==0);
+    finish(rig,3,1);
+    EXPECT(poll(9)==-1);                                   /* 8 still runs */
+    finish(rig,0,1);
+    EXPECT(poll(7)==-1 && poll(9)==1);
     /* a lost device: from the shell's gate, and from the fence itself */
     __atomic_store_n(&gate.lost,1u,__ATOMIC_RELEASE);
     rig->fence.markLost();
-    EXPECT(page.flags==NativeAdrenoFenceFlagLost && NativeAdrenoAbiFencePoll(&page,6)==-1);
+    EXPECT(page.flags==NativeAdrenoFenceFlagLost && poll(9)==-1);
     (void)gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;});
     rig->fence.syncFencePage();
-    EXPECT(!page.flags && NativeAdrenoAbiFencePoll(&page,6)==1);
+    EXPECT(!page.flags && poll(9)==1);
     /* no fence interrupt any more: nothing moves the page in time, so it stops deciding */
     rig->irq.fallBack();
-    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && NativeAdrenoAbiFencePoll(&page,6)==-1);
+    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && poll(9)==-1);
     rig->fence.setFencePage(nullptr);
 }
 
-/* Readers against 2000 jobs and a reset at every 16th: a discarded job never reads as complete, a completed one is never missed for
- * good. The recovery's order is native_adreno_recovery_begin's and _end's. */
+/* A job is unfinished since a quarter of the range ago: 32 bits do not tell its neighbours' fences from new ones, and the page says nothing.
+ * No interrupt here: its accounting would go through each of the billion fences that nobody gave. */
+void fencePageStretched()
+{
+    alignas(64) static NativeAdrenoAbiFencePage page;
+    page={};
+    NativeAdrenoRecoveryGate gate;
+    Rig *rig=fresh(true,0,0,true);
+    rig->fence.setFencePage(&page,&gate.lost,&gate.recovering);
+    CHECK(rig->line.issue()==1);
+    rig->line.placed(1,1,1);
+    rig->line.skip(0x3fffffff);rig->fence.syncFencePage();
+    EXPECT(!page.flags && NativeAdrenoAbiFencePoll(&page,1)!=1);
+    rig->line.skip(0x40000000);rig->fence.syncFencePage();
+    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && NativeAdrenoAbiFencePoll(&page,1)==-1);
+    /* three quarters: retired has not stood still behind the flag, or it would call the newest fences over once the job ends */
+    rig->line.skip(0xc0000100);rig->fence.syncFencePage();
+    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && page.retired==0xc0000100);
+    /* its number comes again */
+    rig->line.skip(0x100000000);
+    CHECK(rig->line.issue()==0x100000001);
+    rig->fence.syncFencePage();
+    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && NativeAdrenoAbiFencePoll(&page,1)==-1 && NativeAdrenoAbiFencePoll(&page,UINT32_MAX)==-1);
+    rig->line.done(1);rig->fence.syncFencePage();
+    EXPECT(!page.flags && NativeAdrenoAbiFencePoll(&page,1)==0 && NativeAdrenoAbiFencePoll(&page,UINT32_MAX)==1);
+    rig->fence.setFencePage(nullptr);
+}
+
+/* Readers against 2000 jobs, five at a time that finish newest first, and a reset at every 16th: a discarded or unfinished job never
+ * reads as complete. The recovery's order is native_adreno_recovery_begin's and _end's. */
 void fencePageRacing()
 {
     alignas(64) static NativeAdrenoAbiFencePage page;
     page={};
-    static std::atomic<bool> discarded[2100];
-    for(auto &d:discarded)d=false;
+    static std::atomic<bool> over[2100];
+    for(auto &o:over)o=false;
     NativeAdrenoRecoveryGate gate;
-    Rig *rig=fresh(true);
+    Rig *rig=fresh(true,0,0,true);
     rig->fence.setFencePage(&page,&gate.lost,&gate.recovering);
+    uint32_t numbers[NativeAdrenoFenceLine::Rings]={};
     std::atomic<uint32_t> issued{0};
     std::atomic<bool> done{false};
     std::atomic<unsigned> wrong{0},decided{0};
@@ -1391,39 +1474,84 @@ void fencePageRacing()
             f=f<last?f+1:last>40?last-40:1;
             if(NativeAdrenoAbiFencePoll(&page,f)!=1)continue;
             ++decided;
-            if(discarded[f].load(std::memory_order_acquire))++wrong;
+            if(!over[f].load(std::memory_order_acquire))++wrong;
         }
     });
-    for(uint32_t seq=1;seq<=2000;++seq) {
-        issued.store(seq,std::memory_order_release);
+    for(uint32_t seq=1;seq<=2000;) {
         if(seq%16) {
-            complete(rig,seq);
-            if(seq==8)CHECK(waitFor(handshake_ms,[&] {return decided.load()>0;}));   /* the readers run by now */
+            /* the first and the fifth on one ring, the others on one each */
+            uint32_t ring[5],number[5];
+            for(unsigned i=0;i<5;++i) {
+                CHECK(rig->line.issue()==seq+i);
+                ring[i]=(seq+i)%4;number[i]=++numbers[ring[i]];
+                rig->line.placed(seq+i,ring[i],number[i]);
+                issued.store(seq+i,std::memory_order_release);
+            }
+            for(unsigned i=3;i;--i) {over[seq+i].store(true,std::memory_order_release);finish(rig,ring[i],number[i]);}
+            over[seq].store(true,std::memory_order_release);over[seq+4].store(true,std::memory_order_release);
+            finish(rig,ring[4],number[4]);
+            seq+=5;
+            if(seq==11)CHECK(waitFor(handshake_ms,[&] {return decided.load()>0;}));   /* the readers run by now */
             continue;
         }
+        CHECK(rig->line.issue()==seq);
+        issued.store(seq,std::memory_order_release);
         __atomic_store_n(&gate.recovering,1u,__ATOMIC_RELEASE);
         rig->fence.syncFencePage();
-        discarded[seq].store(true,std::memory_order_release);
-        rig->fence.forceComplete(seq);
+        rig->line.done(seq);
         rig->fence.noteFenceReset(seq);
         (void)gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;});
         rig->fence.syncFencePage();
+        ++seq;
     }
     done=true;
     for(auto &reader:readers)reader.join();
     EXPECT(!wrong.load());
     EXPECT(page.reset==2000 && NativeAdrenoAbiFencePoll(&page,2000)==-1);
-    complete(rig,2001);
+    CHECK(rig->line.issue()==2001);
+    rig->line.placed(2001,0,++numbers[0]);
+    finish(rig,0,numbers[0]);
     EXPECT(NativeAdrenoAbiFencePoll(&page,2001)==1);
     rig->fence.setFencePage(nullptr);
+}
+
+/* The frame timeline: each pass tells the runs of numbers that passed in it, whichever rings had them, and none that did not. */
+void ringsTimeline()
+{
+    struct Row {uint32_t done,before;};
+    static std::vector<Row> rows;
+    rows.clear();
+    Rig *rig=fresh(true,0,0,true);
+    a830TraceSink=[](uint32_t kind,uint32_t a,uint32_t b,uint32_t) {if(kind==kPianoTraceGpuRetire)rows.push_back({a,b});};
+    /* 1 and 4 are the desktop's (ring 0), 2, 3 and 5 an application's (ring 1). */
+    const struct {unsigned ring;uint32_t number;} jobs[]={{0,1},{1,1},{1,2},{0,2},{1,3}};
+    for(uint32_t seq=1;seq<=5;++seq) {
+        EXPECT(rig->line.issue()==seq);
+        rig->line.placed(seq,jobs[seq-1].ring,jobs[seq-1].number);
+        A830Fence::ringStamp(&rig->fence,seq,0);
+    }
+    finish(rig,1,2);                                   /* 2 and 3, with 1 still in the desktop's ring */
+    a830HostRunCalls(true);
+    EXPECT(rows.size()==1 && rows[0].done==3 && rows[0].before==1);
+    __atomic_store_n(&rig->finished[1],3u,__ATOMIC_RELEASE);
+    finish(rig,0,1);                                   /* 1 and 5 in one pass: two runs */
+    a830HostRunCalls(true);
+    EXPECT(rows.size()==3 && rows[1].done==1 && rows[1].before==UINT32_MAX && rows[2].done==5 && rows[2].before==4);
+    finish(rig,0,2);
+    a830HostRunCalls(true);
+    EXPECT(rows.size()==4 && rows[3].done==4 && rows[3].before==3);
+    CHECK(a830HostCallsIdle(1000));                    /* a retire call still reads the sink */
+    a830TraceSink=nullptr;
 }
 
 int main()
 {
     fencePage();
+    fencePageStretched();
     fencePageRacing();
     basics();
     runs();
+    runsOnRings();
     racingWakeups();
     noMmioWhileWaiting();
     missedInterruptWatchdog();
@@ -1435,6 +1563,7 @@ int main()
     interruptedReturnsTimeout();
     closingAndLost();
     ringsFinishInAnyOrder();
+    ringsTimeline();
     recoveryGivesUpOne();
     watchdogShutdown();
     watchdogLooks();

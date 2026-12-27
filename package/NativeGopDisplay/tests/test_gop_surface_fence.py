@@ -23,6 +23,7 @@ def main():
                             'static void __attribute__((noinline)) admitScanout',
                             'static void __attribute__((noinline)) endScanout',
                             'uint32_t NativeGopDisplay::querySurfaceFence',
+                            'bool NativeGopDisplay::surfaceDiscarded',
                             'uint64_t NativeGopDisplay::pickSurfaceFence',
                             'bool NativeGopDisplay::checkSurfaceFence',
                             'gopfence::Acquire NativeGopDisplay::waitProducerFence',

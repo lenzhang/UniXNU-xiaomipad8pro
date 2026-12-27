@@ -271,6 +271,60 @@ static void wrap()
     /* Half the range back is ambiguous in 32 bits: never the page's to answer. */
     CHECK(!r.a.succeeded(uint32_t(after+0x80000000u)) && !r.a.succeeded(uint32_t(after+1)));
 }
+/* A job is unfinished while everybody else goes nearly once around the 32 bits, and its queue gets another one then. Once the old one is
+ * over, a client that starts from what completed takes the new one's fence for one from just before it. */
+static void longOutstanding()
+{
+    Rig r(UINT64_C(0x80000000));
+    const uint32_t old=r.a.submit();
+    r.submit.line().skip(UINT64_C(0x16fffffff));
+    const uint32_t pending=r.a.submit();
+    CHECK(old==0x80000001u && pending==0x70000000u);
+    CHECK(!r.a.succeeded(old) && r.a.wait(old)==kIOReturnTimeout);   /* nor is it forgotten */
+    r.submit.line().skip(UINT64_C(0x170000009));
+    const uint32_t newer=r.b.submit(),newest=r.a.submit();
+    CHECK(newer==0x7000000au && newest==0x7000000bu && r.a.page->issued==UINT64_C(0x17000000b) && r.b.page->issued==UINT64_C(0x17000000a));
+    unsigned ring=0;uint32_t number=0;
+    CHECK(r.submit.line().on(old,&ring,&number));
+    r.gpu.finished(ring,number);
+    CHECK(r.a.wait(old)==kIOReturnSuccess && r.a.page->queues[0].completed==old);
+    CHECK(!r.a.succeeded(pending) && r.a.wait(pending)==kIOReturnTimeout && !r.a.succeeded(newest) && r.a.wait(newest)==kIOReturnTimeout);
+    r.complete(newest);
+    CHECK(!r.submit.retireCompleted() && r.a.succeeded(pending) && r.a.succeeded(newest) && r.b.succeeded(newer));
+    CHECK(r.a.page->queues[0].completed==UINT64_C(0x17000000b));
+}
+/* The oldest job hangs until its own number comes again: only the old one is lost, and each client hears of its own. */
+static void sameNumber()
+{
+    Rig r;
+    const uint32_t old=r.a.submit();
+    r.gpu.hang_at=uint32_t(r.a.iova>>8);
+    r.gpu.run();
+    r.submit.line().skip(UINT64_C(0x100000000));
+    const uint32_t young=r.b.submit();
+    CHECK(old==1 && young==1 && r.a.wait(old)==kIOReturnTimeout && r.b.wait(young)==kIOReturnTimeout);
+    CHECK(r.recover(true).culprit_fence==old && !r.submit.retireCompleted());
+    CHECK(r.submit.discarded(1) && !r.submit.discarded(UINT64_C(0x100000001)));
+    CHECK(!r.a.succeeded(old) && r.a.wait(old)==NativeAdrenoAbiFenceDiscarded && r.b.wait(young)==kIOReturnTimeout);
+    r.complete(young);
+    CHECK(!r.submit.retireCompleted() && r.b.wait(young)==kIOReturnSuccess && r.a.wait(old)==NativeAdrenoAbiFenceDiscarded);
+}
+/* A queue stands still while the others go once, then twice around: what it completed is no proof for the number it gets next. */
+static void idleQueue()
+{
+    Rig r;
+    const uint32_t first=r.a.submit();
+    r.complete(first);
+    CHECK(!r.submit.retireCompleted() && first==1 && r.a.succeeded(first));
+    for(uint64_t turn=1;turn<=2;++turn) {
+        r.submit.line().skip(turn<<32);
+        const uint32_t again=r.a.submit();
+        CHECK(again==first && !r.a.succeeded(again) && r.a.wait(again)==kIOReturnTimeout);
+        CHECK(!r.a.succeeded(again+1) && !r.a.succeeded(UINT32_MAX));   /* completed is a whole turn behind both */
+        r.complete(again);
+        CHECK(!r.submit.retireCompleted() && r.a.succeeded(again) && r.a.page->queues[0].completed==(turn<<32|1));
+    }
+}
 /* The writer's order against a reader that is not stopped: a fence it reads as succeeded was never discarded. */
 static void publication()
 {
@@ -291,6 +345,7 @@ static void publication()
         }
     });
     for(uint64_t fence=1;fence<=Fences;++fence) {
+        status.noteIssued(fence);
         if(discarded(fence))status.noteDiscarded(2,fence);
         else status.noteCompleted(2,fence);
         if(!(fence&1023))std::this_thread::yield();
@@ -358,7 +413,7 @@ static void protection()
     CHECK(mach_vm_map(mach_task_self(),&at,PAGE_SIZE,0,VM_FLAGS_ANYWHERE,entry,0,FALSE,VM_PROT_READ,VM_PROT_READ,VM_INHERIT_NONE)==KERN_SUCCESS);
     CHECK(mach_vm_protect(mach_task_self(),at,PAGE_SIZE,FALSE,VM_PROT_READ|VM_PROT_WRITE)!=KERN_SUCCESS);
     const auto *client=reinterpret_cast<const NativeAdrenoAbiProgress *>(at);
-    status.noteCompleted(0,7);
+    status.noteIssued(7);status.noteCompleted(0,7);
     CHECK(NativeAdrenoAbiFenceSucceeded(client,0,7));   /* the same memory */
     status.closeProgress();
     CHECK(!client->generation && client->queues[0].completed==7 && !NativeAdrenoAbiFenceSucceeded(client,0,7));
@@ -580,7 +635,7 @@ static void freesLost()
 
 int main()
 {
-    completion();trips();overtaken();replayed();wrap();publication();retiredOnce();protection();closedClient();lateMap();
+    completion();trips();overtaken();replayed();wrap();longOutstanding();sameNumber();idleQueue();publication();retiredOnce();protection();closedClient();lateMap();
     acceptedFree();freeTrips();freesHeld();freesLost();
     std::puts("PASS: progress page: completion per queue and connection, a sibling past a failed fence, exact errors kept, replay, "
               "revive, fence wrap, publication order, one claim per job, read-only mapping, closed client, late map; accepted frees: handle gone, address after the page says so, order, lease, "

@@ -62,20 +62,49 @@ static void wrap()
 {
     NativeAdrenoFenceLine line;Rings rings(line);
     line.seed(0xfffffffeull);
-    const uint32_t last=line.issue(),first=line.issue();
-    CHECK(last==UINT32_MAX && first==1 && line.issuedSequence()==0x100000001ull);
-    CHECK(line.issuedFence(last) && line.issuedFence(first) && !line.issuedFence(0) && line.lowWater()==0xfffffffeu);
+    const uint64_t last=line.issue(),first=line.issue();
+    CHECK(last==UINT32_MAX && first==0x100000001ull && line.issuedSequence()==first);
+    CHECK(line.issuedFence(UINT32_MAX) && line.issuedFence(1) && !line.issuedFence(0) && line.lowWater()==0xfffffffeu);
+    CHECK(line.newestPassed()==0xfffffffeu);   /* 0 is no fence that passed */
     line.done(last);
-    CHECK(line.lowWater()==UINT32_MAX && line.passed(last) && !line.passed(first));
+    CHECK(line.newestPassed()==UINT32_MAX);
+    CHECK(line.lowWater()==UINT32_MAX && line.passed(UINT32_MAX) && !line.passed(1) && line.passedAt(last) && !line.passedAt(first));
     line.done(first);
-    CHECK(line.lowWater()==1);
+    CHECK(line.lowWater()==1 && line.passedSequence()==first);
     /* The number of a ring wraps at 28 bits of the entry. */
-    const uint32_t x=line.issue();
+    const uint64_t x=line.issue();
     line.placed(x,0,0x10000001u);
     __atomic_store_n(&rings.word[0],0x10000000u,__ATOMIC_RELEASE);
-    CHECK(!line.passed(x));
+    CHECK(!line.passed(uint32_t(x)));
     __atomic_store_n(&rings.word[0],0x10000001u,__ATOMIC_RELEASE);
-    CHECK(line.passed(x));
+    CHECK(line.passed(uint32_t(x)));
+}
+
+/* One job stays on its ring while the others go once around the 32 bits, and the next one gets its number. */
+static void longJob()
+{
+    NativeAdrenoFenceLine line;Rings rings(line);
+    const uint64_t old=line.issue();
+    line.placed(old,1,1);
+    CHECK(old==1 && !line.stretched());
+    line.skip(0x3fffffffull);
+    CHECK(!line.stretched() && line.lowWater()==0);
+    line.skip(0x40000000ull);
+    CHECK(line.stretched());                           /* 32 bits still tell; the page's quarter range does not */
+    line.skip(0x90000000ull);
+    /* Further back than half the range: no neighbour of the others' fences, and still the oldest. */
+    CHECK(line.stretched() && line.lowWater()==0x90000000u && line.passedSequence()==0 && line.open(1) && !line.passed(1) && !line.passedAt(1));
+    line.skip(0x100000000ull);
+    const uint64_t young=line.issue();
+    CHECK(young==0x100000001ull && uint32_t(young)==uint32_t(old));
+    line.placed(young,0,1);
+    __atomic_store_n(&rings.word[0],1u,__ATOMIC_RELEASE);
+    CHECK(line.passedAt(young) && !line.passedAt(old) && line.passedSequence()==0 && line.lowWater()==1);
+    CHECK(line.open(1) && !line.passed(1));            /* who has 32 bits hears no before both are over */
+    line.done(young);
+    CHECK(!line.passedAt(old) && line.open(1));        /* and what ends one ends one */
+    __atomic_store_n(&rings.word[1],1u,__ATOMIC_RELEASE);
+    CHECK(line.passedAt(old) && line.passed(1) && !line.open(1) && line.passedSequence()==young && !line.stretched());
 }
 
 static void full()
@@ -86,7 +115,7 @@ static void full()
     line.placed(7,0,1);
     __atomic_store_n(&rings.word[0],1u,__ATOMIC_RELEASE);
     CHECK(line.issue()==NativeAdrenoFenceLine::Entries+1);   /* what passed makes room */
-    CHECK(line.passed(7) && line.lowWater()==0);
+    CHECK(line.passed(7) && line.lowWater()==0 && line.newestPassed()==7);
 }
 
 /* Random runs against a map from fence to whether it is over. */
@@ -120,13 +149,14 @@ static void model()
                 }
                 for(unsigned i=0;i<4;++i)rings.word[i]=given[i];
             }
-            uint32_t low=0;bool holds=true;
+            uint32_t low=0,newest=0;bool holds=true;
             for(const auto &[fence,job]:jobs) {
                 CHECK(line.passed(fence)==job.over);
+                if(job.over)newest=fence;
                 holds&=job.over;
                 if(holds)low=fence;
             }
-            CHECK(line.lowWater()==low);
+            CHECK(line.lowWater()==low && line.newestPassed()==newest);
         }
     }
 }
@@ -176,8 +206,8 @@ static void readers()
 
 int main()
 {
-    outOfOrder();recovery();wrap();full();model();readers();
+    outOfOrder();recovery();wrap();longJob();full();model();readers();
     std::printf("PASS: fence line: jobs of four rings pass in any order, a waiting job has not passed, the low-water mark, recoveries, "
-                "both wraps, lock-free readers (%u checks)\n",gChecks);
+                "both wraps, a job the others go once around, lock-free readers (%u checks)\n",gChecks);
     return 0;
 }

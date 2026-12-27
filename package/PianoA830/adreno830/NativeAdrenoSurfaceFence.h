@@ -207,8 +207,11 @@ private:
 enum NativeAdrenoSurfaceFenceAnswer : uint32_t {
     NativeAdrenoSurfaceFenceAnswerNotReady = 0,  /* no provider, before S9, after a loss, recovering */
     NativeAdrenoSurfaceFenceAnswerNoPage = 1,    /* the swap has no surface page to ask for: not asked */
-    NativeAdrenoSurfaceFenceAnswerReply = 2      /* the reply is valid */
+    NativeAdrenoSurfaceFenceAnswerReply = 2,     /* the reply is valid */
+    NativeAdrenoSurfaceFenceAnswerDiscarded = 3  /* a recovery gave up the job that wrote the page */
 };
+/* The fence of a page that no job will finish: nothing retires it. */
+constexpr uint64_t NativeAdrenoSurfaceFenceNever = UINT64_MAX;
 enum NativeAdrenoSurfaceFenceKind : uint32_t {
     NativeAdrenoSurfaceFenceKept = 0,   /* not ready / no page / nothing fenced to begin with */
     NativeAdrenoSurfaceFenceMiss = 1,   /* asked, the page is not in the table */

@@ -82,15 +82,14 @@ struct NativeGopDisplay {
         uint64_t waits = 0, sleeps = 0, sleepNs = 0, lateSleeps = 0;
     } fFencePollTiming[2]{};
     uint64_t fGpuWaits = 0, fGpuWaitNs = 0, fGpuWaitMaxNs = 0, fGpuTimeouts = 0, fGpuEventWakes = 0, fGpuSliceWakes = 0;
-    bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired, uint64_t *own)   // as native_adreno_fence_sequence answers
+    bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired)   // as native_adreno_fence_sequence answers
     {
         const bool older = now >= fGpu->olderAt, done = now >= fGpu->completesAt;
         *issued = 7;
         *retired = !older ? 5 : done ? 7 : 6;
-        if (own && *own == 7 && done) *retired = 7;
         return true;
     }
-    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false, bool own = false);
+    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
 };
 
 int main()
@@ -188,18 +187,18 @@ int main()
               now == 200000 + 10 * ms && later.fGpuTimeouts == 1,
               "a second wait shares the original guard");
     }
-    // The frame ran in front of another program's 200 ms: its flip waits for the frame alone, the whole-GPU rule for both.
-    for (const bool own : {true, false}) {
+    // The frame is over in front of another program's 200 ms, which may be drawing the same page: its flip waits for both.
+    {
         IOService rings{2 * ms};
         rings.olderAt = 200 * ms;
         now = pollSleeps = 0;
         NativeGopDisplay display{&rings};
-        check(display.waitGpuFence(7, &answered, now, true, own) && answered && (own ? now == 2 * ms : now >= 200 * ms),
-              "a surface's own job is enough for its flip");
+        check(display.waitGpuFence(7, &answered, now, true) && answered && now >= 200 * ms,
+              "a flip waits for the older job on another ring");
         // The event says "over" at once from then on: the worker sleeps between two looks at the older job.
-        check(own ? !pollSleeps : pollSleeps >= 190 && pollSleeps <= 200, "a wait for an older job on another ring sleeps");
+        check(pollSleeps >= 190 && pollSleeps <= 200, "a wait for an older job on another ring sleeps");
     }
     if (!failures)
-        std::puts("GOP fence wait: 18 cases passed");
+        std::puts("GOP fence wait: 17 cases passed");
     return failures ? 1 : 0;
 }
