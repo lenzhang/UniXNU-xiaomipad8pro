@@ -3,6 +3,8 @@
 set -euo pipefail
 
 P=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+D=$(cd "$P/../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
 if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != --out ]; }; then
   echo "usage: $0 [--out DIR]" >&2
   exit 2
@@ -25,15 +27,27 @@ checks=("${PIANO_AUDIO_HOST_OPT:--O1}" -g -Wall -Wextra -Werror)
 export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}halt_on_error=1"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1"
 
-"${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" "$P/tests/audio_host.cpp" -o "$build_dir/audio_host"
-"$build_dir/audio_host"
+C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P" -I "$build_dir/gen")
+run_test() {
+  local test=$1
+  shift
+  "${C[@]}" "$P/tests/$test.c" "$@" -lm -o "$build_dir/$test"
+  "$build_dir/$test"
+}
+
+# Two tests need macOS: CoreFoundation, <mach/message.h>.
 if [ "$(uname -s)" = Darwin ]; then
   "${CXX:-c++}" -std=c++20 "${checks[@]}" "$P/tests/level_dictionary_host.cpp" \
     -framework CoreFoundation -o "$build_dir/level_dictionary_host"
   "$build_dir/level_dictionary_host"
+  run_test control_host
 else
-  echo "SKIP level_dictionary_host (requires macOS CoreFoundation)"
+  echo "SKIP level_dictionary_host, control_host (they need macOS)"
 fi
+if elsewhere "$0" "$@"; then exit 0; fi
+
+"${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" "$P/tests/audio_host.cpp" -o "$build_dir/audio_host"
+"$build_dir/audio_host"
 
 # The Speaker/Mic open and level/mute gates (AudioClientGate.h): the decisions against IOUserClient stand-ins, and their calls at
 # PianoAudioDevice.cpp's two entry points (newUserClient on the owning task, setProperties on the caller's), reads never gated.
@@ -54,13 +68,6 @@ fi
 "${CXX:-c++}" -std=c++20 "${checks[@]}" -pthread "$P/tests/log_queue_host.cpp" -o "$build_dir/log_queue_host"
 "$build_dir/log_queue_host"
 
-C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P" -I "$build_dir/gen")
-run_test() {
-  local test=$1
-  shift
-  "${C[@]}" "$P/tests/$test.c" "$@" -lm -o "$build_dir/$test"
-  "$build_dir/$test"
-}
 
 reach=("$P/PianoAudioReach.c" "$P/PianoGpr.c")
 sequence=("$P/AudioSequence.c" "${reach[@]}")
@@ -82,7 +89,6 @@ run_test spkprot_host "$P/AudioSpkProt.c" "${sequence[@]}"
 run_test fs19xx_host "${amp_drivers[@]}"
 run_test amps_host "${amps[@]}"
 run_test pcm_host "$P/AudioSafety.c"
-run_test control_host
 run_test timing_host
 run_test dsplink_host "$P/AudioDspLink.c" "$P/PianoGpr.c"
 run_test session_host "${session[@]}"

@@ -11,6 +11,9 @@
 #include <sys/param.h>
 #include <sys/types.h>
 #include <time.h>
+#ifndef __unused   // macOS: sys/cdefs.h
+#define __unused __attribute__((unused))
+#endif
 
 #define BT_LOG(...) ((void)0)
 #ifndef IO_NDELAY

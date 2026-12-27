@@ -1,6 +1,9 @@
 #!/bin/bash
 # Run PianoPower's portable IPC, firmware, telemetry and contract tests.
 set -euo pipefail
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/piano-power-host.XXXXXXXX")
 trap 'rm -rf "$T"' EXIT

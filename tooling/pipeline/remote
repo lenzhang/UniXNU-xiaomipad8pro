@@ -7,8 +7,8 @@
     remote clean [--job NAME | --tree DIR]
 
 run     Sends the tree as it is now (tracked files, uncommitted changes, new files that .gitignore does not name), runs CMD there in the
-        same folder of the tree, streams stdout and stderr and returns CMD's exit code. Ignored files stay out: --in sends one, --out
-        brings one back. Build output stays there for the next run. CMD gets no stdin.
+        same folder of the tree, streams stdout and stderr and returns CMD's exit code. Ignored files stay out: --in sends one (--in FILE=PATH:
+        one from anywhere, to PATH in the tree there), --out brings one back. Build output stays there for the next run. CMD gets no stdin.
         Exported PIANO_*, K27_*, compiler and sanitizer variables go along. A path of this tree in an argument or a variable becomes the
         path there. If the machine cannot be reached, or CMD names a file outside the tree, CMD runs here and the first line says so.
 status  The machine's load, memory and disk, and its trees.
@@ -21,6 +21,7 @@ Only ~/piano-jobs is used there: store.git (all trees' objects) and wt/NAME. Thi
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -88,6 +90,23 @@ class Lock:
         self.file.close()
 
 
+# What the Mac's compiler does unasked, for Ubuntu's clang 18: M_PI under -std=c11, 16-byte atomics (arm64 has them), no report of the
+# fields a designated initializer leaves out. uint64_t is long there and long long on a Mac, so a format that is right here only warns.
+AS_ON_THE_MAC = '-D_DEFAULT_SOURCE -mcx16 -Wno-missing-field-initializers -Wno-error=format'
+
+
+def mac_names():
+    """A folder with the compiler names as the Mac has them: cc and c++ are clang (Ubuntu's are gcc)."""
+    folder = JOBS / 'bin'
+    folder.mkdir(exist_ok=True)
+    for name, tool in (('cc', 'clang'), ('c++', 'clang++'), ('clang', 'clang'), ('clang++', 'clang++')):
+        new = folder / f'{name}.{os.getpid()}'
+        new.write_text(f'#!/bin/sh\nexec /usr/bin/{tool} "$@" {AS_ON_THE_MAC}\n')
+        new.chmod(0o755)
+        new.replace(folder / name)
+    return folder
+
+
 def sync(ask, pipe_in, pipe_out):
     name, tree = ask['name'], JOBS / 'wt' / ask['name']
     with Lock('store'):
@@ -125,7 +144,9 @@ def serve_run(ask, pipe_in, pipe_out):
     if inputs:
         subprocess.run(['tar', '-xf', '-', '-C', str(tree)], input=inputs, check=True)
     here = lambda text: text.replace(ask['source'], str(tree))
-    env = {**os.environ, **{key: here(value) for key, value in ask['env'].items()}}
+    env = {**os.environ, 'PATH': f"{mac_names()}:{os.environ['PATH']}",
+           'ASAN_OPTIONS': 'detect_leaks=0',       # macOS has no leak check
+           'CPATH': str(tree / 'tooling/pipeline/linux/include'), **{key: here(value) for key, value in ask['env'].items()}}
     send(pipe_out, b'S', f'{time.time() - began:.2f}'.encode())
     try:
         process = subprocess.Popen([here(word) for word in ask['command']], cwd=tree / ask['folder'], env=env, stdin=subprocess.DEVNULL,
@@ -324,6 +345,17 @@ def outside(tree, words):
     return None
 
 
+def pack_inputs(tree, wanted):
+    if not wanted:
+        return b''
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w', dereference=True) as tar:
+        for word in wanted:
+            source, _, there = word.partition('=')
+            tar.add(tree / source, there or source)
+    return out.getvalue()
+
+
 def run_here(command, why):
     print(f'remote: {why}: runs on this Mac', file=sys.stderr, flush=True)
     os.environ['PIANO_COMPUTE'] = 'mac'
@@ -359,8 +391,7 @@ def run(args):
                                            'command': args.command, 'outs': args.outs}).encode())
             pack = pack_for(tree, head, content, json.loads(machine.receive()[1]), objects)
             machine.send(b'P', pack)
-        inputs = subprocess.run(['tar', '--no-mac-metadata', '-chf', '-', '-C', str(tree), *args.ins], stdout=subprocess.PIPE,
-                                check=True).stdout if args.ins else b''
+        inputs = pack_inputs(tree, args.ins)
         machine.send(b'I', inputs)
         machine.receive()
         print(f'remote: runs on the build machine, sync {time.time() - began:.1f} s, {(len(pack) + len(inputs)) / 1024:.0f} KiB',
@@ -402,7 +433,7 @@ def main():
     verbs = parser.add_subparsers(dest='verb', required=True)
     one = verbs.add_parser('run')
     one.add_argument('--tree')
-    one.add_argument('--in', dest='ins', action='append', default=[], metavar='PATH')
+    one.add_argument('--in', dest='ins', action='append', default=[], metavar='FILE[=PATH]')
     one.add_argument('--out', dest='outs', action='append', default=[], metavar='PATH')
     one.add_argument('command', nargs='+')
     verbs.add_parser('status')

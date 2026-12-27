@@ -8,6 +8,7 @@
 //   test_piano_panic_record --dumps FILE... recorded 7 MiB mailboxes, laid out as today's: how many still give a console tail
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

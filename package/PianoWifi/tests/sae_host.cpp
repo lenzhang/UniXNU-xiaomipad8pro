@@ -15,6 +15,7 @@
 #include "WifiNet.h"
 #include "WifiProfile.h"
 #include "WifiSta.h"
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <vector>

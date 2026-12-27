@@ -12,7 +12,7 @@
 #                KC_BASE (the base collection with IOSurface, default K27_KC or the legacy base)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoDpu; O=$D/out/native-kexts/PianoDpu; G=$O/gen
 mkdir -p "$O/host-tests" "$G"
@@ -22,6 +22,7 @@ python3 "$D/tooling/panel/panel-tables.py" --self-test
 python3 "$D/tooling/panel/panel-tables.py" check "$D/data/panel" || { echo "Error: data/panel does not match its MANIFEST" >&2; exit 1; }
 python3 "$D/tooling/panel/panel-tables.py" header "$D/data/panel" "$G/PanelTables.h"
 # dpu_mode_switch_host exercises the runtime transaction on the register model.
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 for test in "$P"/tests/*_host.cpp "$P"/tests/{cold-link,cold-path,sleep-scanout}.cpp; do
   name=$(basename "$test" .cpp)
   "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread \
@@ -30,6 +31,9 @@ for test in "$P"/tests/*_host.cpp "$P"/tests/{cold-link,cold-path,sleep-scanout}
   "$O/host-tests/$name" || { echo "Error: PianoDpu $name failed" >&2; exit 1; }
 done
 python3 "$P/tests/test_cold_suspend.py" --build "$O/host-tests"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
 # Bind the optional accessor only when the target IOSurface supplies a unique definition.
 IOSURFACE_CACHE_MODE=0
 if probe_input "IOSurface cache-mode accessor (KC_BASE)" "${KC_BASE:-$K27_BASE}"; then

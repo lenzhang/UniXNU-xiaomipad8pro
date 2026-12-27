@@ -5,6 +5,9 @@
 #   package/NativeUfs/tests/run-tests.sh          UFS_TEST_VERBOSE=1 also prints RootPower.h's console lines
 #   UFS_READ_COPY_BENCH=1 adds the model's 1 GiB copy benchmark
 set -euo pipefail
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d "${TMPDIR:-/tmp}/native-ufs.XXXXXX"); trap 'rm -rf "$B"' EXIT
 FLAGS=(-std=c++17 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable

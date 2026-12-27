@@ -12,11 +12,12 @@
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoBluetooth; O=$D/out/native-kexts/PianoBluetooth
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "$D/package/include/tests/run.sh"   # PianoWcnRails.h: the rails both radios share (docs/drivers/bluetooth.md section 7.1)
 for t in bt_host bt_bringup_host bt_host_config_host bt_nvm_uart_unit_host poll_backoff_bt_host; do
   "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -pthread "${INC[@]}" -I "$D/package/include" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
@@ -25,6 +26,9 @@ done
 python3 "$P/tests/run-firmware-host.py"
 python3 "$P/tests/run-sysctl-host.py"
 python3 "$D/tooling/native/piano-bluetooth/tests/test-start-runtime.py"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
 # The level 1 survey headers stay store-free: no str instruction and no assignment through a volatile pointer (the kext's stores are
 # in PianoBluetooth.cpp; levels 2..4 write only through BtBringup.h's callbacks).
 if probe_match "survey headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/GeniUart.h" "$P/BtHw.h"; then

@@ -11,9 +11,10 @@
 #                for the tests, default cc/c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 P=$D/package/PianoPower
 T=$D/out/native-kexts/PianoPower/host-tests; mkdir -p "$T"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$D/package/include" "$P/tests/observe_host.cpp" -o "$T/observe_host"
 "$T/observe_host" || { echo "Error: read-only ADSP observation host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$D/package/include" "$P/tests/rpmh_irq_only_host.cpp" -o "$T/rpmh_irq_only_host"
@@ -108,7 +109,6 @@ nice -n 19 python3 -B "$D/package/PianoSleep/tests/reserve/host.py"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \
   "$P/tests/chargerdata_acsync_host.cpp" "$T/AcDebounce_san.o" "$T/ChargePolicy_acsync_san.o" -o "$T/chargerdata_acsync_host"
 PIANO_TEST_NO_REAL_DEVICE=1 "$T/chargerdata_acsync_host" || { echo "Error: PianoPower ChargerData / AC sync host tests failed" >&2; exit 1; }
-bash "$P/tests/run-battery-health-host.sh"
 # The DSP client contract (package/include/PianoAdspContract.h): the QRTR port table against the router codec, the health pieces and
 # the quiet flag (QrtrPorts.c, AdspHealth.h), the charger codec's "configured", GLINK's late registration (QcomGlink.c).
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/ports_host.cpp" "$T/QrtrPorts.o" "$T/QcomQrtr.o" \
@@ -138,6 +138,10 @@ bash "$P/tests/run-battery-health-host.sh"
 # The pen on its magnetic dock (PenCharger/): the SC96231's state machine over the wire, and Hall sensor to rail and back through
 # this driver's own worker code, the codec and the SC8541's gate.
 bash "$P/PenCharger/tests/run-pen-host.sh" || { echo "Error: PianoPower pen charger host tests failed" >&2; exit 1; }
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
+bash "$P/tests/run-battery-health-host.sh"
 # The kernel's calendar uses the same arithmetic: k27 0060 adds PmicRtc.h unchanged as osfmk/arm64/piano_rtc.h.
 for p in "$D"/patches/k27/0060-*.patch; do
   [ -f "$p" ] || continue

@@ -27,7 +27,7 @@ int main() {
   const uint64_t logical = 12ULL << 30, pages = logical / 4096;          // the installed Data disk's size: 12 GiB, 3145728 pages
   SeedDisk seed; seed.bytes = logical;
   std::vector<uint64_t> index; std::vector<uint8_t *> page;
-  for (uint64_t i : {0ULL, 1ULL, 2ULL, 511ULL, 512ULL, 513ULL, 70000ULL, pages / 2, pages - 2, pages - 1}) {
+  for (uint64_t i : std::initializer_list<uint64_t>{0ULL, 1ULL, 2ULL, 511ULL, 512ULL, 513ULL, 70000ULL, pages / 2, pages - 2, pages - 1}) {
     index.push_back(i); uint8_t *p = (uint8_t *) malloc(4096); memset(p, (int) (0x10 + index.size()), 4096); page.push_back(p);
   }
   seed.index = index.data(); seed.page = page.data(); seed.count = seed.capacity = index.size(); seed.resident = seed.count * 4096;

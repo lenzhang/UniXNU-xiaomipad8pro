@@ -9,16 +9,20 @@
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 P=$D/package/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
 INC=(-I "$P" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower" -I "$D/package/include")
 mkdir -p "$O/host-tests"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 for t in host_session_host port_notification_host dio4485_host combo_phy_host xhcihost_host smmu_identity_host nub_interrupt_host host_trace_host repeater_host port_power_hold_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     "${INC[@]}" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoUsbHost host test $t failed" >&2; exit 1; }
 done
 "$P/tests/run-port-replay-host.sh"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoUsbHost "$P/PianoUsbHost.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # PianoPower's connector status and port notifications (package/include/{PianoUsbcContract,PianoAdspContract}.h) and PianoA830's GCC vote

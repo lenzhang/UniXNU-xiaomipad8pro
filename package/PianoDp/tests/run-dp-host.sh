@@ -1,7 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
-
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 CDPATH='' cd -- "$(dirname -- "$0")/../../.."
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-dp-host.XXXXXX")
 trap 'rm -r -- "$build_dir"' EXIT

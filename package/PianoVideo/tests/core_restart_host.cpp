@@ -9,7 +9,9 @@
 #define main bringup_host_main
 #include "bringup_host.cpp"
 #undef main
+#include <cstdlib>
 #include <functional>
+#include <utility>
 #include "VideoEncodeSession.h"
 #include "VideoStreamState.h"
 #include "vt/PianoVideoCodec.h"

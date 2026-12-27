@@ -11,6 +11,9 @@
 # PianoUnitMac.h's sibling PianoUnitIdentity.h (the unit's MLB and ROM into NVRAM from the device tree, docs/identity.md section 11)
 # is unit_identity_host. PianoSmmuLeaf.h (the stage-1 leaf and the ASID of every translating bank) is smmu_leaf_host.
 set -euo pipefail
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 flags=(-Wall -Wextra -Werror)

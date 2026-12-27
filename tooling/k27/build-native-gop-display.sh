@@ -8,10 +8,8 @@
 # so its subclass matches the target layout and vtable diversities. The header is cached in out/k27/iomfb-abi/, keyed by the KC's SHA-256.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
-KC_BASE=${KC_BASE:-$K27_BASE}
-[ -f "$KC_BASE" ] || { echo "Set KC_BASE to the Apple collection for framebuffer ABI generation" >&2; exit 1; }
 # llvm-cxxfilt (gen-iomfb-abi.py): LLVM_BIN, else Homebrew's or /usr/local's llvm on macOS, else PATH (Linux's llvm).
 if [ -n "${LLVM_BIN:-}" ]; then
   export PATH="$LLVM_BIN:$PATH"
@@ -28,6 +26,7 @@ mkdir -p "$O/host-tests" "$G"
 python3 "$D/tooling/panel/panel-tables.py" check "$D/data/panel" || { echo "Error: data/panel does not match its MANIFEST" >&2; exit 1; }
 python3 "$D/tooling/panel/panel-tables.py" header "$D/data/panel" "$G/PanelTables.h"
 # Includes the synchronous selector and caller-contract regression suite.
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 for test in "$P"/tests/*_host.cpp; do
   name=$(basename "$test" .cpp)
   "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread \
@@ -39,6 +38,11 @@ done
   -I "$P" "$P/tests/gop_shot_host.c" -o "$O/host-tests/gop_shot_host"
 "$O/host-tests/gop_shot_host"
 python3 "$P/tests/test_gop_scaled_desktop.py"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
+KC_BASE=${KC_BASE:-$K27_BASE}
+[ -f "$KC_BASE" ] || { echo "Set KC_BASE to the Apple collection for framebuffer ABI generation" >&2; exit 1; }
 CACHE=$D/out/k27/iomfb-abi/$("${SHA256[@]}" "$KC_BASE" | cut -c1-16)
 # The family layout the driver's offsets are for (NativeGopDisplay.cpp NATIVE_GOP_IOMFB_ABI): 1, the 27.0.1 vma2 collection's;
 # 2, the 27.3 mac17j collection's (IOMobileFramebufferLegacy 9120 bytes, IOMFBSwapIORequest 4056; tooling/k273/diff-field-offsets.py).

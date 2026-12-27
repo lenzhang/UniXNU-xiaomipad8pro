@@ -14,6 +14,9 @@
 # failures, negative controls, threads), stagepool (StagePool.h: the staging memory all requests share), staging-lifetime (the whole
 # driver on HostKernel.h: the staging memory wired before use, in use, after a lost command and after the close), and the serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
 set -euo pipefail
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d "${TMPDIR:-/tmp}/native-ram-block.XXXXXX"); trap 'rm -rf "$B"' EXIT
 fail=0

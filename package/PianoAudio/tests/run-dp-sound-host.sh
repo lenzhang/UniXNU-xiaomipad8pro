@@ -3,6 +3,9 @@
 # The external display's sound: the ownership model alone (dp_sound_host.cpp) and the driver's code (dp_sound_play_host.cpp),
 # optimised and with ASan and UBSan, the two builds side by side.
 set -eu
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 p=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/dp-sound.XXXXXXXX")
 trap 'rm -r -- "$out"' EXIT

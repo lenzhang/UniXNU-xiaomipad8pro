@@ -11,10 +11,11 @@
 #                compiler for the test, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh" headers
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifiEthernet
 mkdir -p "$O/host-tests" "$O/gen"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 # en0's identity and naming: the drivers' own text and the descriptor's personalities on a model of IOKit, the network stack and
 # configd's namer, in every order of a cable, a radio and the namer (tests/primary_host.cpp).
 python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
@@ -34,6 +35,9 @@ python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$P" "$P/tests/wifi_link_quality_host.cpp" -o "$O/host-tests/wifi_link_quality_host"
 "$O/host-tests/wifi_link_quality_host"
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh" headers
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/PianoWifi/PianoWifiEthernet.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
 # PianoWifi80211's entries run on a requesting process's kernel stack (the ioctl, airportd's: 16 KiB with the syscall's and the

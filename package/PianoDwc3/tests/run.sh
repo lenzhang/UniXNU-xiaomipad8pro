@@ -8,6 +8,9 @@
 # and the USB thread's own event service with a working and with a dead interrupt route.
 #   package/PianoDwc3/tests/run.sh [v]     v: print the gadget core's notes (the event trace) and the cold start's lines
 set -euo pipefail
+D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 for t in usb_gadget_host acm_rx_host ncm_host smmu_stream_host hid_input_host usb_idle_host usb_sleep_host sleep_clocks_gdsc_host usb_handoff_host usb_cold_host usbc_presence_host log_cursor_host bootflag_sdam_host bootguard_sdam_host dwc3_composite_churn_stress_host usbnet_txflow_model_host dma_pipeline_host dram_stage1_host; do

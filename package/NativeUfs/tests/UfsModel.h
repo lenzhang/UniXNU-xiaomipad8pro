@@ -393,7 +393,7 @@ static void doorbell (uint32_t value)
       const unsigned asked = (unsigned (cmd[18]) << 8) | cmd[19];
       const unsigned n = unsigned (d.size ()) < asked ? unsigned (d.size ()) : asked;
       if (!n) rsp[6] = 0xf5;
-      memcpy (rsp + 32, d.data (), n);
+      if (n) memcpy (rsp + 32, d.data (), n);
       if (m.descriptorEcho && n > 1) rsp[33] ^= 1;
       rsp[10] = uint8_t (n >> 8); rsp[11] = uint8_t (n);
       rsp[18] = uint8_t (n >> 8); rsp[19] = uint8_t (n);

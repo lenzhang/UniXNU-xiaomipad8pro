@@ -5,6 +5,7 @@
 #include "UsbHandoff.h"
 #include "UsbSleep.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <limits>
