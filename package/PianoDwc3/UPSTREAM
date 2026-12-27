@@ -94,3 +94,18 @@ yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX c
     layer's note(), noteLater()'s early way out and noteThread() in PianoDwc3.cpp, the counters line in PianoUsbNet.cpp,
     tests/test_log_lines.py. The splitter: package/common/LogLine.h and tests/log_line_host.cpp, from
     51393eeb3ad14939e3e0c4823488e025b998e46d, drivers/common/log/LogLine.h and tests/log_line.cpp (BSD-2-Clause-Patent).
+  3a7ddf2408b37ff7f88eb4326f3cd632ec3bdf7a and 9a47cd20c90591b19da4df22c8ba0de5a607df83 (yzddmr6) "end the device session at a
+    UCSI-confirmed detach", "give the controller recovery its budget back at a USB-C detach": drivers/soc/power/UsbcWake.h
+    (UsbcPresence), drivers/soc/usb/PianoDwc3/{Dwc3Gadget.h,PianoDwc3.cpp,tests/usb_gadget_host.cpp}. The presence word's shape,
+    sessionValid(on) and the budget resets adapted into UsbcPresence.h, Dwc3Gadget.h (portDetached, sessionLive) and PianoDwc3.cpp;
+    the source of the word is this repository's PianoUsbHost (not ErhaiPower), and the follower adds the confirmation window, the
+    publication deadline, the empty-now and live-host guards (UsbcPresence.h header). Linux's dwc3-qcom vbus override order cited
+    as a fact (GPL-2.0, not read for this change).
+  4a3d40fb64a20c787805637f96000017b3855684 (yzddmr6) "one reader of the USB-C presence word for kernel code": the idea of one
+    kernel reader with acquire loads (PianoDwc3.cpp presenceRead/presencePeek); no code taken.
+  813422ac803f4103bba567cef733316e7fb7825b (yzddmr6) "account interface packet and RX byte stats under Skywalk", read at
+    8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp (its path since
+    f3a6ef1ff4eaa5c0bf92c8c6051410f3c1a5dd34 and 1005031379c1f384fd4d13e76e45047933ab3ddc): the two statistics blocks of
+    PianoUsbNet.cpp sendFrame and deliver, as they are there, and the two includes. deliver keeps this repository's session
+    epoch: a frame of a gone link is freed before the counters. tests/{UsbNetKpi.h,usbnet_stats_host.cpp,test_usbnet_stats.py} are
+    this repository's own.

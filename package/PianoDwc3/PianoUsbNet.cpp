@@ -9,6 +9,9 @@
 // The controller pattern is PianoNullEthernet's (see UPSTREAM), with an optional family output queue for TX backpressure.
 // The data path: outputPacket copies the frame into a queue the USB thread empties into the NTB IN buffer; the USB thread puts the
 // datagrams of each NTB OUT into the other queue, this file's thread turns them into mbufs. Only counts are logged.
+// The interface's statistics (netstat -ib, Activity Monitor, Piano Monitor): macOS 27 puts a Skywalk netif nexus over the
+// interface, and XNU then leaves the packets both ways and the bytes in to the driver (dlil_input.c skips its stats sync under
+// IFCAP_SKYWALK). The bytes out are counted before a frame reaches this driver. Without that capability XNU counts it all.
 #include <IOKit/IOLib.h>
 #include "../common/LogLine.h"
 #include <IOKit/IOBSD.h>
@@ -25,6 +28,8 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <sys/kpi_mbuf.h>
+#include <net/kpi_interface.h>
+#include <net/if.h>   // IFCAP_SKYWALK
 #include "UsbNet.h"
 #include "UsbDescriptors.h"
 
@@ -260,6 +265,10 @@ UInt32 PianoUsbNet::sendFrame(mbuf_t packet, bool flow)
   freePacket(packet);
   if (result != Result::queued) return kIOReturnOutputDropped;
   pianonet::usbKick();
+  if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
+    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+      ifnet_stat_increment_out(ifp, 1, 0, 0);
+  }
   return kIOReturnOutputSuccess;
 }
 
@@ -282,6 +291,10 @@ void PianoUsbNet::deliver(const uint8_t *frame, uint32_t length, uint64_t epoch)
     return;
   }
   fInterface->inputPacket(m, length);
+  if (ifnet_t ifp = fInterface->getIfnet()) {
+    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+      ifnet_stat_increment_in(ifp, 1, length, 0);
+  }
   ++gCount.received;
   gCount.receivedBytes += length;
 }
