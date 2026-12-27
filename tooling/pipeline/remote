@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run a build or test command of a worktree on the build machine, as if it ran here.
+
+    remote run [--tree DIR] [--in PATH]... [--out PATH]... -- CMD ARGS
+    remote status
+    remote clean [--job NAME | --tree DIR]
+
+run     Sends the tree as it is now (tracked files, uncommitted changes, new files that .gitignore does not name), runs CMD there in the
+        same folder of the tree, streams stdout and stderr and returns CMD's exit code. Ignored files stay out: --in sends one, --out
+        brings one back. Build output stays there for the next run. CMD gets no stdin.
+        Exported PIANO_*, K27_*, compiler and sanitizer variables go along. A path of this tree in an argument or a variable becomes the
+        path there. If the machine cannot be reached, or CMD names a file outside the tree, CMD runs here and the first line says so.
+status  The machine's load, memory and disk, and its trees.
+clean   Deletes trees there: those whose folder here is gone, those of one job, or one tree.
+
+The machine is named in ~/.config/piano/build-machine.json, never in this repository:
+    {"host": "ssh alias", "shell": "the command that starts bash with its script on stdin"}
+Only ~/piano-jobs is used there: store.git (all trees' objects) and wt/NAME. This file is also the program at the other end.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+CONFIG = Path.home() / '.config/piano/build-machine.json'
+SOCKETS = Path.home() / '.cache/piano-remote'
+FORWARD = re.compile(r'(PIANO|K27|K273|KC|TURNIP|SELFTEST|CI)_\w+|(A|UB|T|L)SAN_OPTIONS|CC|CXX|C(XX|PP)?FLAGS|LDFLAGS')
+PRIVATE = re.compile(r'TOKEN|SECRET|PASS|KEY|SERIAL|HOST$')
+OURS = {'PIANO_COMPUTE', 'PIANO_JOB'}
+
+
+class Unreachable(Exception):
+    pass
+
+
+# Both ends: a frame is one letter, a length and the bytes.
+
+def send(pipe, kind, data=b''):
+    pipe.write(kind + struct.pack('>Q', len(data)) + data)
+    pipe.flush()
+
+
+def receive(pipe):
+    head = pipe.read(9)
+    if len(head) < 9:
+        return None, b''
+    size = struct.unpack('>Q', head[1:])[0]
+    data = pipe.read(size)
+    return (head[:1], data) if len(data) == size else (None, b'')
+
+
+def git(*args, cwd=None, data=None, env=None):
+    done = subprocess.run(['git', *args], cwd=cwd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if done.returncode:
+        raise RuntimeError(f"git {' '.join(args[:3])}: {done.stderr.decode(errors='replace').strip()[-400:]}")
+    return done.stdout
+
+
+# The build machine's end.
+
+JOBS = Path.home() / 'piano-jobs'
+STORE = JOBS / 'store.git'
+
+
+class Lock:
+    def __init__(self, name):
+        self.path = JOBS / 'locks' / name
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = self.path.open('a')
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.file.close()
+
+
+def sync(ask, pipe_in, pipe_out):
+    name, tree = ask['name'], JOBS / 'wt' / ask['name']
+    with Lock('store'):
+        if not STORE.is_dir():
+            git('init', '-q', '--bare', str(STORE))
+        have = git('for-each-ref', '--format=%(objectname)', 'refs/trees', cwd=STORE).decode().split()
+    send(pipe_out, b'H', json.dumps(have).encode())
+    kind, pack = receive(pipe_in)
+    if kind != b'P':
+        raise RuntimeError('the connection ended during the sync')
+    with Lock('store'):
+        git('index-pack', '--stdin', cwd=STORE, data=pack)
+        # The commit is real, so HEAD has the same name as on the Mac; its history stays there.
+        shallow = STORE / 'shallow'
+        known = shallow.read_text().split() if shallow.exists() else []
+        if ask['head'] not in known:
+            shallow.write_text('\n'.join([*known, ask['head']]) + '\n')
+        for ref, value in (('trees', ask['tree']), ('bases', ask['head'] + '^{tree}'), ('heads-of', ask['head'])):
+            git('update-ref', f"refs/{'trees' if ref == 'bases' else ref}/{name}/{ref}", git('rev-parse', value, cwd=STORE).decode().strip(), cwd=STORE)
+        if not (tree / '.git').exists():
+            git('worktree', 'prune', cwd=STORE)
+            git('worktree', 'add', '-q', '--detach', '--no-checkout', str(tree), ask['head'], cwd=STORE)
+    with Lock(name):
+        git('update-ref', '--no-deref', 'HEAD', ask['head'], cwd=tree)
+        git('read-tree', '--reset', '-u', ask['tree'], cwd=tree)
+        (JOBS / 'about').mkdir(exist_ok=True)
+        (JOBS / 'about' / name).write_text(json.dumps({'source': ask['source'], 'job': ask['job'], 'at': time.time()}))
+    return tree
+
+
+def serve_run(ask, pipe_in, pipe_out):
+    began = time.time()
+    tree = sync(ask, pipe_in, pipe_out)
+    kind, inputs = receive(pipe_in)
+    if inputs:
+        subprocess.run(['tar', '-xf', '-', '-C', str(tree)], input=inputs, check=True)
+    here = lambda text: text.replace(ask['source'], str(tree))
+    env = {**os.environ, **{key: here(value) for key, value in ask['env'].items()}}
+    send(pipe_out, b'S', f'{time.time() - began:.2f}'.encode())
+    try:
+        process = subprocess.Popen([here(word) for word in ask['command']], cwd=tree / ask['folder'], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        send(pipe_out, b'2', f'remote: {error}\n'.encode())
+        send(pipe_out, b'X', b'127')
+        return
+    writing = threading.Lock()
+
+    def pump(source, kind):
+        while data := source.read1(65536):
+            with writing:
+                send(pipe_out, kind, data)
+
+    def stop(sig):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def watch():        # the Mac's end closed: its command was stopped, so this one stops too
+        pipe_in.read(1)
+        stop(signal.SIGTERM)
+        time.sleep(2)
+        stop(signal.SIGKILL)
+
+    pumps = [threading.Thread(target=pump, args=pair) for pair in ((process.stdout, b'1'), (process.stderr, b'2'))]
+    for thread in pumps:
+        thread.start()
+    threading.Thread(target=watch, daemon=True).start()
+    code = process.wait()
+    stop(signal.SIGKILL)        # nothing the command left behind keeps running
+    for thread in pumps:
+        thread.join()
+    found = [path for path in ask['outs'] if (tree / path).exists()]
+    for path in sorted(set(ask['outs']) - set(found)):
+        send(pipe_out, b'2', f'remote: no output {path}\n'.encode())
+    if found:
+        send(pipe_out, b'O', subprocess.run(['tar', '-cf', '-', '-C', str(tree), *found], stdout=subprocess.PIPE, check=True).stdout)
+    send(pipe_out, b'X', str(code if code >= 0 else 128 - code).encode())
+
+
+def trees_there():
+    for note in sorted((JOBS / 'about').glob('*')):
+        yield note.name, json.loads(note.read_text())
+
+
+def processes_in(tree):
+    count = 0
+    for entry in Path('/proc').glob('[0-9]*/cwd'):
+        try:
+            count += Path(os.readlink(entry)).is_relative_to(tree)
+        except OSError:
+            pass
+    return count
+
+
+def serve_status(ask, pipe_in, pipe_out):
+    memory = dict(line.split(':') for line in Path('/proc/meminfo').read_text().splitlines())
+    disk = shutil.disk_usage(Path.home())
+    gib = lambda key: int(memory[key].split()[0]) / 2 ** 20
+    rows = [f"load {os.getloadavg()[0]:.1f} on {os.cpu_count()} threads, memory {gib('MemAvailable'):.0f} of {gib('MemTotal'):.0f} GiB free, "
+            f'disk {disk.free / 2 ** 30:.0f} GiB free']
+    for name, about in trees_there():
+        tree = JOBS / 'wt' / name
+        size = subprocess.run(['du', '-sm', str(tree)], stdout=subprocess.PIPE, text=True).stdout.split()[:1]
+        rows.append(f"{name}  job {about['job'] or '-'}  {(size or ['?'])[0]} MB  last run {(time.time() - about['at']) / 60:.0f} min ago  "
+                    f'{processes_in(tree)} processes')
+    send(pipe_out, b'1', ('\n'.join(rows) + '\n').encode())
+    send(pipe_out, b'X', b'0')
+
+
+def serve_clean(ask, pipe_in, pipe_out):
+    send(pipe_out, b'H', json.dumps(dict(trees_there())).encode())
+    kind, names = receive(pipe_in)
+    for name in json.loads(names or b'[]'):
+        tree = JOBS / 'wt' / name
+        if processes_in(tree):
+            send(pipe_out, b'1', f'{name}: a command is running, kept\n'.encode())
+            continue
+        with Lock('store'), Lock(name):
+            shutil.rmtree(tree, ignore_errors=True)
+            git('worktree', 'prune', cwd=STORE)
+            for ref in git('for-each-ref', '--format=%(refname)', f'refs/trees/{name}', f'refs/heads-of/{name}', cwd=STORE).decode().split():
+                git('update-ref', '-d', ref, cwd=STORE)
+            (JOBS / 'about' / name).unlink()
+        (JOBS / 'locks' / name).unlink()
+        send(pipe_out, b'1', f'{name}: deleted\n'.encode())
+    with Lock('store'):
+        if STORE.is_dir():
+            git('gc', '-q', '--prune=now', cwd=STORE)
+    send(pipe_out, b'X', b'0')
+
+
+def serve():
+    pipe_in, pipe_out = sys.stdin.buffer, sys.stdout.buffer
+    ask = json.loads(receive(pipe_in)[1])
+    JOBS.mkdir(exist_ok=True)
+    try:
+        {'run': serve_run, 'status': serve_status, 'clean': serve_clean}[ask['do']](ask, pipe_in, pipe_out)
+    except Exception as error:      # the Mac's end prints it and decides
+        send(pipe_out, b'E', f'{type(error).__name__}: {error}'.encode())
+    os._exit(0)         # watch() still reads stdin; a normal exit waits a second for its lock
+
+
+# The Mac's end.
+
+class Machine:
+    """One session on the build machine. Each worktree keeps its own ssh connection: a new one takes 6 s, and a server gives ten
+    sessions per connection (sshd's MaxSessions)."""
+
+    def __init__(self, key):
+        try:
+            site = json.loads(CONFIG.read_text())
+        except FileNotFoundError:
+            raise Unreachable(f'{CONFIG} does not exist')
+        SOCKETS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = SOCKETS / key
+        ssh = ['ssh', '-o', 'BatchMode=yes', '-o', f'ControlPath={path}', '-o', 'ConnectTimeout=15']
+        with path.with_suffix('.lock').open('a') as lock, tempfile.TemporaryFile() as errors:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if subprocess.run([*ssh, '-O', 'check', site['host']], stdin=subprocess.DEVNULL, capture_output=True).returncode:
+                # Its own session and no inherited pipes: the connection outlives this command, and nobody may wait for it.
+                opened = subprocess.run([*ssh, '-o', 'ControlMaster=yes', '-o', 'ControlPersist=600', '-fN', site['host']],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True, close_fds=True)
+                if opened.returncode:
+                    raise Unreachable('no ssh connection')
+        self.process = subprocess.Popen([*ssh, '-o', 'ControlMaster=no', site['host'], site['shell']], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.input, self.output = self.process.stdin, self.process.stdout
+        program = Path(__file__).read_bytes()
+        self.input.write(f'P=$(head -c {len(program)}; echo .); exec python3 -c "${{P%.}}" serve\n'.encode() + program)
+
+    def send(self, kind, data=b''):
+        try:
+            send(self.input, kind, data)
+        except BrokenPipeError:
+            raise Unreachable('the connection ended')
+
+    def receive(self):
+        kind, data = receive(self.output)
+        if kind is None:
+            raise Unreachable('the connection ended')
+        if kind == b'E':
+            raise Unreachable(f"the build machine reports: {data.decode(errors='replace')}")
+        return kind, data
+
+    def relay(self, on_output=None):
+        while True:
+            kind, data = self.receive()
+            if kind == b'X':
+                return int(data)
+            if kind == b'O':
+                on_output(data)
+            elif kind in b'12':
+                stream = sys.stdout if kind == b'1' else sys.stderr
+                stream.buffer.write(data)
+                stream.buffer.flush()
+
+    def close(self):
+        self.input.close()
+        self.process.wait()
+
+
+def snapshot(tree, scratch):
+    """The id of a git tree with the worktree's present content, its new objects in scratch: nothing is written to the repository."""
+    index, objects = Path(scratch) / 'index', Path(scratch) / 'objects'
+    objects.mkdir()
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=tree).decode().strip())
+    env = {**os.environ, 'GIT_INDEX_FILE': str(index), 'GIT_OBJECT_DIRECTORY': str(objects),
+           'GIT_ALTERNATE_OBJECT_DIRECTORIES': str(common / 'objects')}
+    shutil.copy2(git('rev-parse', '--path-format=absolute', '--git-path', 'index', cwd=tree).decode().strip(), index)
+    git('add', '-A', cwd=tree, env=env)
+    return git('write-tree', cwd=tree, env=env).decode().strip(), env
+
+
+def pack_for(tree, head, content, have, env):
+    """What the store lacks for the commit's tree and the present content."""
+    known = git('cat-file', '--batch-check=%(objectname) %(objecttype)', cwd=tree, env=env, data='\n'.join(have).encode()).decode()
+    known = ['^' + line.split()[0] for line in known.splitlines() if line.endswith(' tree')]
+    objects = git('rev-list', '--objects', '--no-object-names', '--stdin', cwd=tree, env=env,
+                  data='\n'.join([head + '^{tree}', content, *known]).encode())
+    # No delta search and light compression: this Mac's time costs more than the home network's.
+    return git('-c', 'pack.compression=1', 'pack-objects', '--stdout', '-q', '--threads=4', '--window=0', cwd=tree, env=env,
+               data=head.encode() + b'\n' + objects)
+
+
+def outside(tree, words):
+    """The first word that names a place only this Mac has."""
+    ours = re.compile(rf"(?:^|[=:,\s])((?:{re.escape(str(Path.home()))}|/Volumes|/private|/var/folders|/opt/homebrew|/Applications|/Library)(?:/[^:,\s]*)?)")
+    for word in words:
+        for match in ours.finditer(word):
+            if not (match[1] + '/').startswith(str(tree) + '/'):
+                return match[1]
+    return None
+
+
+def run_here(command, why):
+    print(f'remote: {why}: runs on this Mac', file=sys.stderr, flush=True)
+    os.environ['PIANO_COMPUTE'] = 'mac'
+    try:
+        os.execvp(command[0], command)
+    except OSError as error:
+        print(f'remote: {error}', file=sys.stderr)
+        return 127
+
+
+def name_of(tree):
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '-', tree.name)}-{hashlib.sha256(str(tree).encode()).hexdigest()[:8]}"
+
+
+def run(args):
+    folder = Path.cwd().resolve()
+    tree = Path(git('rev-parse', '--show-toplevel', cwd=args.tree or folder).decode().strip()).resolve()
+    if not folder.is_relative_to(tree):
+        folder = tree
+    env = {key: value for key, value in os.environ.items() if FORWARD.fullmatch(key) and not PRIVATE.search(key) and key not in OURS}
+    os.chdir(folder)
+    if away := outside(tree, [*args.command, *env.values()]):
+        return run_here(args.command, f'{away} is not in the tree')
+    machine = None
+    try:
+        with tempfile.TemporaryDirectory(prefix='piano-remote-') as scratch:
+            began = time.time()
+            head = git('rev-parse', 'HEAD', cwd=tree).decode().strip()
+            content, objects = snapshot(tree, scratch)
+            machine = Machine(name_of(tree)[-8:])
+            machine.send(b'A', json.dumps({'do': 'run', 'name': name_of(tree), 'source': str(tree), 'job': os.environ.get('PIANO_JOB', ''),
+                                           'head': head, 'tree': content, 'folder': str(folder.relative_to(tree)), 'env': env,
+                                           'command': args.command, 'outs': args.outs}).encode())
+            pack = pack_for(tree, head, content, json.loads(machine.receive()[1]), objects)
+            machine.send(b'P', pack)
+        inputs = subprocess.run(['tar', '--no-mac-metadata', '-chf', '-', '-C', str(tree), *args.ins], stdout=subprocess.PIPE,
+                                check=True).stdout if args.ins else b''
+        machine.send(b'I', inputs)
+        machine.receive()
+        print(f'remote: runs on the build machine, sync {time.time() - began:.1f} s, {(len(pack) + len(inputs)) / 1024:.0f} KiB',
+              file=sys.stderr, flush=True)
+
+        def unpack(data):       # through the tree's own links (out/ may be one), as the command would have written here
+            subprocess.run(['tar', '-xPf', '-', '-C', str(tree)], input=data, check=True)
+        code = machine.relay(unpack)
+        machine.close()
+        return code
+    except Unreachable as error:
+        return run_here(args.command, str(error))
+
+
+def ask_simple(ask, choose=None):
+    machine = Machine('lead')
+    machine.send(b'A', json.dumps(ask).encode())
+    if choose:
+        machine.send(b'N', json.dumps(choose(json.loads(machine.receive()[1]))).encode())
+    code = machine.relay()
+    machine.close()
+    return code
+
+
+def clean(args):
+    def choose(trees):
+        if args.job:
+            return [name for name, about in trees.items() if about['job'] == args.job]
+        if args.tree:
+            return [name for name in trees if name == name_of(Path(args.tree).resolve())]
+        return [name for name, about in trees.items() if not Path(about['source']).is_dir()]
+    return ask_simple({'do': 'clean'}, choose)
+
+
+def main():
+    if sys.argv[1:] == ['serve']:
+        return serve()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    verbs = parser.add_subparsers(dest='verb', required=True)
+    one = verbs.add_parser('run')
+    one.add_argument('--tree')
+    one.add_argument('--in', dest='ins', action='append', default=[], metavar='PATH')
+    one.add_argument('--out', dest='outs', action='append', default=[], metavar='PATH')
+    one.add_argument('command', nargs='+')
+    verbs.add_parser('status')
+    which = verbs.add_parser('clean').add_mutually_exclusive_group()
+    which.add_argument('--job')
+    which.add_argument('--tree')
+    args = parser.parse_args()
+    try:
+        return {'run': run, 'status': lambda _: ask_simple({'do': 'status'}), 'clean': clean}[args.verb](args)
+    except (Unreachable, RuntimeError) as error:
+        sys.exit(f'remote: {error}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
