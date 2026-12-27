@@ -11,6 +11,7 @@ using namespace pianovideo::vtencode;
 
 struct EncoderSession {
   Client *client;
+  EncoderSession *next = nullptr;   // the client's other sessions, newest first (Client::encoderSession)
   IOLock *lock;
   uint8_t uuid[16];
   bool running = false, abandon = false, configured = false, invalid = false;
@@ -547,7 +548,8 @@ struct EncoderSession {
   }
 
   void emit(FrameRecord &f, int error, uint32_t bytes) {
-    emission = {&f, client->nextEncoderRequest++, nowMs() + QueueMs, bytes, 0, error, false};
+    // The client's encoder sessions count together.
+    emission = {&f, __atomic_fetch_add(&client->nextEncoderRequest, 1, __ATOMIC_RELAXED), nowMs() + QueueMs, bytes, 0, error, false};
   }
   void advanceEmission() {
     if (nowMs() >= emission.deadline) {
@@ -727,43 +729,57 @@ struct EncoderSession {
 };
 
 
+// Join and free a session and every one behind it.
 void destroy(EncoderSession *s)
 {
-  if (!s) return;
-  IOLockLock(s->lock);
-  s->abandon = true;
-  IOLockWakeup(s->lock, s, false);
-  while (s->running) IOLockSleep(s->lock, s, THREAD_UNINT);
-  IOLockUnlock(s->lock);
-  s->freeBuffers();
-  IOLockFree(s->lock);
-  delete s;
-}
-
-// The user-client selectors cannot join an encoder worker that is in an HFI
-// wait. Keep the retiring session attached until the worker has quiesced.
-void reapAbandoned(Client *c)
-{
-  auto *s = c->encoderSession;
-  if (!s) return;
-  IOLockLock(s->lock);
-  const bool done = s->abandon && !s->running;
-  IOLockUnlock(s->lock);
-  if (done) {
-    c->encoderSession = nullptr;
-    destroy(s);
+  while (s) {
+    auto *next = s->next;
+    IOLockLock(s->lock);
+    s->abandon = true;
+    IOLockWakeup(s->lock, s, false);
+    while (s->running) IOLockSleep(s->lock, s, THREAD_UNINT);
+    IOLockUnlock(s->lock);
+    s->freeBuffers();
+    IOLockFree(s->lock);
+    delete s;
+    s = next;
   }
 }
 
-void abandonSession(Client *c)
+// The newest session of that UUID: a client may name its next session like the one still closing.
+EncoderSession *encoderFor(const Client *c, const uint8_t *uuid)
 {
   auto *s = c->encoderSession;
+  while (s && memcmp(s->uuid, uuid, sizeof s->uuid)) s = s->next;
+  return s;
+}
+
+// The user-client selectors cannot join an encoder worker that is in an HFI
+// wait. Keep a retiring session listed until its worker has quiesced.
+void reapAbandoned(Client *c)
+{
+  for (auto **link = &c->encoderSession; *link;) {
+    auto *s = *link;
+    IOLockLock(s->lock);
+    const bool done = s->abandon && !s->running;
+    IOLockUnlock(s->lock);
+    if (done) {
+      *link = s->next;
+      s->next = nullptr;
+      destroy(s);
+    } else link = &s->next;
+  }
+}
+
+void abandonSession(Client *c, EncoderSession *s)
+{
   IOLockLock(s->lock);
   s->abandon = true;
   IOLockWakeup(s->lock, s, false);
   IOLockUnlock(s->lock);
   reapAbandoned(c);
 }
+void abandonSession(Client *c) { abandonSession(c, c->encoderSession); }
 
 bool pixelAttributes(EncoderSession &s, bool tenBit);
 
@@ -1032,7 +1048,15 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
     // first one - an +enc whose UUID belongs to any live decoder is the same InvalidSession answer.
     bool decoderSame = false;
     for (auto *d : c->live) if (d && !memcmp(d->uuid, h.uuid, 16)) { decoderSame = true; break; }
-    if (c->encoderSession || decoderSame) return answer(InvalidSession);
+    // The transport is the client process's. It may open its next session, for a new size or a reconnected receiver, while
+    // the last one still runs or is closing, or encode for two applications at once. The native layer admits by load.
+    bool same = decoderSame;
+    if (auto *old = encoderFor(c, h.uuid)) {
+      IOLockLock(old->lock);
+      same |= !old->abandon;
+      IOLockUnlock(old->lock);
+    }
+    if (same) return answer(InvalidSession);
     auto *s = new EncoderSession();
     auto *p = new Plist();
     if (s) s->lock = IOLockAlloc();
@@ -1049,14 +1073,15 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
     const bool sent = sendCreated(*s, h, *p);
     delete p;
     if (!sent) { destroy(s); return Malfunction; }
+    s->next = c->encoderSession;
     c->encoderSession = s;
     return 0;
   }
-  auto *s = c->encoderSession;
-  if (!s || memcmp(s->uuid, m.h.uuid, 16)) return h.flags == FlagRequest ? answer(InvalidSession) : InvalidSession;
+  auto *s = encoderFor(c, m.h.uuid);
+  if (!s) return h.flags == FlagRequest ? answer(InvalidSession) : InvalidSession;
   if (h.type == cc("-enc")) {
     if (surfaces) return Parameter;
-    abandonSession(c);
+    abandonSession(c, s);
     return 0;
   }
   IOLockLock(s->lock);
