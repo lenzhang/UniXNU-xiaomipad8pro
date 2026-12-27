@@ -2,8 +2,10 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // PianoSensors.cpp's worker pass. Resolve service changes before dispatching
 // queued data. A QRTR address may be reused when the DSP returns.
-uint32_t PianoSensors::runStreams(uint64_t t, int state, const PianoAdspHealth &h)
+uint32_t PianoSensors::runStreams(uint64_t t, const pianosensors::Observation &health, const PianoAdspHealth &h)
 {
+  const int state = health.state;
+  if (health.lost) pianosensors::disconnect(gClient, gSns, gEngine, gStreamServer);
   static uint32_t engineAsleep;
   static uint64_t sleepSince, reopenAt;
   const uint32_t asleep = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);

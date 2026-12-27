@@ -366,7 +366,7 @@ index 53207b2eb..bd826e0f7 100644
      // 20 off/on cycles (the S4 test on the host): every session's readings resume, each first sample marked
      pas_init(&st, &c);
 diff --git a/package/PianoSensors/PianoSensors.cpp b/package/PianoSensors/PianoSensors.cpp
-index 0bb2a5a74..d9e854a93 100644
+index 0bb2a5a74..856725558 100644
 --- a/package/PianoSensors/PianoSensors.cpp
 +++ b/package/PianoSensors/PianoSensors.cpp
 @@ -2,22 +2,22 @@
@@ -740,7 +740,7 @@ index 0bb2a5a74..d9e854a93 100644
    void run();
    void runRpc();
 -  uint32_t runStreams(uint64_t now, int state, int reason, const PianoAdspHealth &h);
-+  uint32_t runStreams(uint64_t now, int state, const PianoAdspHealth &h);
++  uint32_t runStreams(uint64_t now, const pianosensors::Observation &health, const PianoAdspHealth &h);
    void publishTypes();
    void publishStatus(const SgDsp &d, const PianoAdspHealth &h);
    static void mainThread(void *self, wait_result_t);
@@ -765,31 +765,35 @@ index 0bb2a5a74..d9e854a93 100644
      const IOReturn r = pianopower::join(this);
      note("streams: joined the power tree (%#x): a system sleep disables them first", r);
    }
-@@ -1544,6 +1449,7 @@ void PianoSensors::run()
+@@ -1544,7 +1449,7 @@ void PianoSensors::run()
      piano_adsp_health(&h);
      const SgDsp d = sensors_dsp_of(&h);
      IOLockLock(gGuardLock);
-+    const bool changed = pianosensors::generationChanged(gGuard, d);
-     const int state = sg_observe(&gGuard, &d, t), reason = gGuard.reason;
+-    const int state = sg_observe(&gGuard, &d, t), reason = gGuard.reason;
++    const auto health = pianosensors::observe(gGuard, d, t);
      IOLockUnlock(gGuardLock);
      if (first || h.stage != last.stage || h.dsp_up != last.dsp_up || h.fatal != last.fatal || h.fatal_reports != last.fatal_reports ||
-@@ -1555,32 +1461,13 @@ void PianoSensors::run()
+         h.link_generation != last.link_generation || h.charger_pd != last.charger_pd || h.charger_generation != last.charger_generation ||
+@@ -1554,33 +1459,12 @@ void PianoSensors::run()
+            h.crash[0] && sg_crash_is_sensors(h.crash) ? " (the sensor framework)" : "");
        last = h;
      }
-     if (state != lastState) {
+-    if (state != lastState) {
 -      note("guard: %s%s%s", sg_state_name(state), state == SG_OFF ? ": " : "", state == SG_OFF ? sg_reason_name(reason) : "");
 -      if (state == SG_OFF) note("off for the rest of the boot: no request is sent; the DSP's file calls are answered with an error");
-+      note("guard: %s (%s)", sg_state_name(state), sg_reason_name(reason));
-       lastState = state;
-+      wake(&gRpcEvents, kEvChannel);
-     }
+-      lastState = state;
+-    }
 -    PianoQrtrServer s;
 -    if (gPort >= 0 && !piano_qrtr_server(gPort, &s) && (s.generation != gSns.generation || s.up != gSns.up)) {
 -      gSns = s;
 -      note("SNS service %#x: %s node %u port %u instance %#x (generation %u)", PS_QMI_SNS, s.up ? "announced at" : "not announced,", s.node,
 -           s.port, s.instance, s.generation);
 -      if (gClient) sc_service(gClient, s.up, s.generation);
--    }
++    if (health.state != lastState) {
++      note("guard: %s (%s)", sg_state_name(health.state), sg_reason_name(health.reason));
++      lastState = health.state;
++      wake(&gRpcEvents, kEvChannel);
+     }
 -    if (gClient) {
 -      while (gRing->tail != __atomic_load_n(&gRing->head, __ATOMIC_ACQUIRE)) {
 -        const Packet &p = gRing->slot[gRing->tail % kRingSlots];
@@ -805,13 +809,11 @@ index 0bb2a5a74..d9e854a93 100644
 -      }
 -    }
 -    if (gEngine) waitMs = runStreams(t, state, reason, h);
-+    if (changed || (state == SG_WAIT && reason != SG_REASON_NONE))
-+      pianosensors::disconnect(gClient, gSns, gEngine, gStreamServer);
-+    waitMs = runStreams(t, state, h);
++    waitMs = runStreams(t, health, h);
      if (first || t - published >= 1000) {
        publishStatus(d, h);
        published = t;
-@@ -1589,98 +1476,7 @@ void PianoSensors::run()
+@@ -1589,98 +1473,7 @@ void PianoSensors::run()
    }
  }
 
@@ -911,7 +913,7 @@ index 0bb2a5a74..d9e854a93 100644
 
  // The power contract (PianoPowerContract.h, docs/power.md §4): kOff is acknowledged by the thread once both streams are disabled (at
  // most kSleepWaitMs: then the ports of those not off are closed); kOn lets them start again (fresh sessions: the room's light at once).
-@@ -1701,7 +1497,7 @@ IOReturn PianoSensors::setPowerState(unsigned long state, IOService *)
+@@ -1701,7 +1494,7 @@ IOReturn PianoSensors::setPowerState(unsigned long state, IOService *)
 
  void PianoSensors::runRpc()
  {
@@ -920,7 +922,7 @@ index 0bb2a5a74..d9e854a93 100644
    while (__atomic_load_n(&gPackState, __ATOMIC_ACQUIRE) < 0) waitEvents(&gRpcEvents, 1000);
    if (gPackState != SL_OK && (gArgs.persist || !gArgs.nopack)) {
      note("file service: not started without a valid pack (%s)%s", gPackText,
-@@ -1709,44 +1505,41 @@ void PianoSensors::runRpc()
+@@ -1709,44 +1502,41 @@ void PianoSensors::runRpc()
      return;
    }
    stage(3, "the file service: attach when the guard allows, then serve");

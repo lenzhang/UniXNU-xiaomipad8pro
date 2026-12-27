@@ -8,9 +8,18 @@
 
 namespace pianosensors {
 
-inline bool generationChanged(const SgGuard &guard, const SgDsp &d)
+// Snapshot under gGuardLock. A DSP or charger restart can fit between two
+// observations. Capture that edge before sg_observe adopts the new baseline.
+struct Observation {
+  int state, reason;
+  bool lost;
+};
+
+inline Observation observe(SgGuard &guard, const SgDsp &d, uint64_t now)
 {
-  return guard.started && (d.link_generation != guard.link0 || d.charger_ups != guard.charger_ups0);
+  const bool moved = guard.started && (d.link_generation != guard.link0 || d.charger_ups != guard.charger_ups0);
+  const int state = sg_observe(&guard, &d, now);
+  return {state, guard.reason, moved || (state == SG_WAIT && guard.reason != SG_REASON_NONE)};
 }
 
 // A quiet request holds traffic without losing the hub. A real loss must clear

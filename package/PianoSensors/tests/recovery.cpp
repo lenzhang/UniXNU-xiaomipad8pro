@@ -3,6 +3,7 @@
 // classifier and rotation policy. Only hardware and kernel services are fixtures.
 #include "check.h"
 #include "SensorsService.h"
+#include "SensorsHealth.h"
 #include "SensorsWatch.h"
 #include "SensorsRotationClient.h"
 #include "AutoRotate.h"
@@ -50,7 +51,7 @@ static bool ssMayExtra(void *) { return false; }
 struct PianoSensors {
   void acknowledgeSetPowerState() { ++acks; }
   void publishTypes() {}
-  uint32_t runStreams(uint64_t, int, const PianoAdspHealth &);
+  uint32_t runStreams(uint64_t, const pianosensors::Observation &, const PianoAdspHealth &);
 };
 #include "SensorsWorker.h"
 
@@ -59,9 +60,15 @@ int main()
   host_iokit::reset();
   PianoSensors worker;
   PianoAdspHealth health{};
-  auto step = [&](unsigned ms = 0, int state = SG_RUN) {
+  health.version = PIANO_ADSP_HEALTH_VERSION;
+  health.dsp_up = 1;
+  health.charger_pd = SG_CHARGER_UP;
+  SgGuard guard;
+  sg_init(&guard, nullptr);
+  auto step = [&](unsigned ms = 0) {
     replay_step(ms);
-    return worker.runStreams(replay_now(), state, health);
+    const SgDsp dsp = sensors_dsp_of(&health);
+    return worker.runStreams(replay_now(), pianosensors::observe(guard, dsp, replay_now()), health);
   };
   auto settle = [&] {
     for (int i = 0; i < 10; ++i) step(80); // simulated hub quantizes 10 Hz to 12.5 Hz
@@ -99,23 +106,28 @@ int main()
   for (unsigned round = 0; round < 12; ++round) {
     // Interleave explicit QRTR loss, reused endpoint after DSP loss and coalesced down/up.
     replay_lost();
-    if (round % 3 == 0) {
+    if (round % 4 == 0) {
       service.up = 0;
       ++service.generation;
       step();
-    } else if (round % 3 == 1) {
-      pianosensors::disconnect(gClient, gSns, gEngine, gStreamServer);
-      step(0, SG_WAIT);
+    } else if (round % 4 == 1) {
+      health.dsp_up = 0;
+      ++health.link_generation;
+      ++health.fatal_reports;
+      health.crash[0] = 'x';
+      step();
     } else {
-      ++service.generation;
+      if (round % 4 == 2) ++health.charger_generation;
+      else ++service.generation;
       step();
     }
     CHECK(!gEngine->ch[SS_ACCEL].found && !gEngine->ch[SS_ACCEL].has_client);
     CHECK(gEngine->out.edge == PS_EDGE_NONE && !ss_deadline(gEngine));
     par_edge(&agent, gEngine->out.edge, replay_now());
     const unsigned sent = replay_sent();
-    if (round % 3 != 2) {
-      CHECK(step(1000, SG_WAIT) == 1000 && replay_sent() == sent);
+    if (round % 4 < 2) {
+      CHECK(step(1000) == 1000 && replay_sent() == sent);
+      health.dsp_up = 1;
       if (!service.up) { service.up = 1; ++service.generation; }
       step();
     }
@@ -131,6 +143,14 @@ int main()
     CHECK(par_step(&agent, replay_now() + config.rot.settle_ms, 1).apply == 90);
     replay_step(config.rot.settle_ms);
   }
+  // PianoPower's quiet period alone is not a loss. Keep the current session.
+  const unsigned sessions = gEngine->accel.sessions;
+  health.quiet = 1;
+  step();
+  CHECK(guard.state == SG_WAIT && gEngine->out.edge == PS_EDGE_LEFT);
+  health.quiet = 0;
+  step();
+  CHECK(guard.state == SG_RUN && gEngine->accel.sessions == sessions);
   gAsleep = gAckDue = 1;
   CHECK(step() == 20);
   step(20);

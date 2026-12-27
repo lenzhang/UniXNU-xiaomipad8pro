@@ -11,11 +11,6 @@ class PianoRotationClient : public IOUserClient {
  public:
   static bool subscribed() { return __atomic_load_n(&readers_, __ATOMIC_ACQUIRE) != 0; }
 
-  bool initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) override
-  {
-    return IOUserClient::initWithTask(task, token, type, properties);
-  }
-
   bool start(IOService *provider) override
   {
     if (!IOUserClient::start(provider)) return false;

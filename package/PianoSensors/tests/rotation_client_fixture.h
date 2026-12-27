@@ -3,11 +3,9 @@
 #include "display_follow_fixture.h"
 #define OSDeclareDefaultStructors(type)
 #define OSDefineMetaClassAndStructors(type, base)
-using task_t = void *;
 struct IOUserClient {
   bool inactive = false;
   virtual ~IOUserClient() = default;
-  virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
   virtual bool start(IOService *) { return true; }
   virtual void stop(IOService *) {}
   virtual IOReturn clientClose() { return kIOReturnSuccess; }
