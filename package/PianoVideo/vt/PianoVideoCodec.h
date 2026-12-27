@@ -230,16 +230,17 @@ inline bool parseHevc(const uint8_t *p, uint32_t n, Config &c) {
 }
 struct Picture {
   bool idr = false, reference = false, showExisting = false, hiddenOnly = false, hasHidden = false;
-  uint32_t nalType = 0, temporalId = 0, decodeFrames = 1, annexBytes = 0;
+  uint32_t nalType = 0, temporalId = 0, decodeFrames = 1, annexBytes = 0, prefixBytes = 0;
 };
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = nal::MaxAu) {
   if (!c.valid() || !p || !n || n > cap) return false;
-  Picture out; out.annexBytes = n;
+  Picture out; out.annexBytes = n; out.prefixBytes = c.parameterBytes();
   if (c.isAv1()) {
     av1::Picture v; if (!av1::accessUnit(p, n, c.av1, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
     out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
     out.decodeFrames = v.decodeFrames;
+    if (v.hasSeqHdr) out.prefixBytes = 0;
   } else if (c.isVp9()) {
     vp9::Picture v; if (!vp9::accessUnit(p, n, c.vp9, &v, cap)) return false;
     out.decodeFrames = v.decodeFrames;

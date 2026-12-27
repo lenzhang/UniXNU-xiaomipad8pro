@@ -13,7 +13,7 @@
 #include <string.h>
 namespace pianovideo { namespace vp9 {
 constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 8u << 20;   // the AU caps in force, like AVC/HEVC
-constexpr uint32_t MaxAu = kAuNarrow;
+constexpr uint32_t MaxAu = kAuWide;
 // SM8750 uses the SM8550 HFI decoder menu, which ends at 6.0.
 constexpr uint32_t kMaxLevelByte = 60;
 struct Config {
@@ -60,8 +60,7 @@ inline bool parseVpcC(const uint8_t *p, uint32_t n, Config &c) {
     c.primaries = p[5]; c.transfer = p[6]; c.matrix = p[7];
   }
   if (c.profile != 0 && c.profile != 2) return false;
-  // Defined VP9 levels pass through; admission classifies an over-budget
-  // level as a hardware decline so VT can select another decoder. Any other
+  // Defined VP9 levels pass through to the HFI menu. Any other
   // byte means "unspecified" (0): FFmpeg's videotoolbox path (IINA) writes
   // AV_LEVEL_UNKNOWN (-99 = 157) there and some writers use 0xFF, and the
   // level is advisory, so rejecting would only force software decode.
@@ -76,54 +75,91 @@ struct Picture {
   bool hiddenOnly = false, hasHidden = false;
   unsigned decodeFrames = 0;
 };
-// The one bounded header-prefix read of byte 0, in the uncompressed_header's bit
-// order: frame_marker(2) profile_low(1) profile_high(1) [reserved, profiles > 2
-// only] show_existing_frame(1) frame_type(1). The first sample must start a key
-// frame; every later sample (each VT sample one frame or one whole superframe,
-// never split) is checked for the marker and the profile only.
-inline bool framePrefix(const uint8_t *p, uint32_t n, const Config &c, Picture &out) {
-  if (!n || (p[0] >> 6) != 2) return false;
-  const uint32_t profile = ((p[0] >> 4) & 1) * 2 + ((p[0] >> 5) & 1);
-  if (profile != c.profile) return false;
-  out.showExisting = (p[0] & 0x08) != 0; // no reserved bit in profiles 0 and 2
-  if (!out.showExisting && n < ((p[0] & 4) ? 2u : 4u)) return false;
-  out.idr = !out.showExisting && !(p[0] & 0x04);
-  out.reference = !out.showExisting;
-  out.hiddenOnly = out.hasHidden = !out.showExisting && !(p[0] & 0x02);
-  out.decodeFrames = out.showExisting ? 0 : 1;
+// Parse the minimal VP9 uncompressed header bits needed to identify keyframe and show_frame.
+inline bool framePrefix(const uint8_t *p, uint32_t n, Picture &out) {
+  out = Picture{};
+  if (!p || !n) return false;
+  uint32_t bitPos = 0;
+  auto bit = [&]() -> int {
+    const uint32_t byteIdx = bitPos >> 3;
+    if (byteIdx >= n) return -1;
+    const int v = (p[byteIdx] >> (7u - (bitPos & 7u))) & 1u;
+    ++bitPos;
+    return v;
+  };
+  auto bits = [&](unsigned k) -> int32_t {
+    uint32_t v = 0;
+    for (unsigned i = 0; i < k; ++i) {
+      const int b = bit();
+      if (b < 0) return -1;
+      v = (v << 1) | uint32_t(b);
+    }
+    return int32_t(v);
+  };
+  if (bits(2) != 2) return false; // frame_marker == 2
+  const int pLow = bit(), pHigh = bit();
+  if (pLow < 0 || pHigh < 0) return false;
+  const uint32_t profile = uint32_t(pLow | (pHigh << 1));
+  if (profile == 3 && bit() < 0) return false;
+  const int showExisting = bit();
+  if (showExisting < 0) return false;
+  if (showExisting) {
+    out.showExisting = true;
+    out.decodeFrames = 0;
+    return bits(3) >= 0; // frame_to_show_map_idx (1 byte total for Profile 0/2 per VP9 §6.2)
+  }
+  if (n < 2) return false;
+  const int frameType = bit(), showFrame = bit(), errResilient = bit();
+  if (frameType < 0 || showFrame < 0 || errResilient < 0) return false;
+  out.idr = (frameType == 0);
+  out.decodeFrames = 1;
+  out.reference = true;
+  out.hasHidden = out.hiddenOnly = !showFrame;
+  if (out.idr) {
+    if (bits(24) != 0x498342) return false; // VP9 keyframe sync code
+  }
+  (void)profile;
   return true;
 }
+
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v = nullptr, uint32_t cap = MaxAu) {
-  Picture first;
-  if (!p || !c.valid() || !n || n > cap) return false;
-  const unsigned marker = p[n-1];
-  if ((marker & 0xe0) == 0xc0) {
-    // A superframe is one HFI input. Read its bounded index to charge hidden
-    // decodes to the luma budget; the firmware retains the original bytes.
-    const unsigned frames = (marker & 7) + 1, mag = ((marker >> 3) & 3) + 1;
-    const unsigned indexBytes = 2 + frames*mag;
-    // A marker-like payload byte without a matching index is a single frame.
-    if (n <= indexBytes || p[n-indexBytes] != marker) return framePrefix(p,n,c,v ? *v : first);
-    const uint8_t *index = p+n-indexBytes+1;
-    uint32_t used = 0;
-    for (unsigned i = 0; i < frames; ++i) {
-      uint32_t bytes = 0;
-      for (unsigned j = 0; j < mag; ++j) bytes |= uint32_t(*index++) << (8*j);
-      Picture picture;
-      if (bytes > n-indexBytes-used || !framePrefix(p+used,bytes,c,picture)) return false;
-      if (i == 0) first = picture;
-      else {
-        first.decodeFrames += picture.decodeFrames;
-        first.idr |= picture.idr;
-        first.showExisting |= picture.showExisting;
-        first.hiddenOnly &= picture.hiddenOnly;
-        first.hasHidden |= picture.hasHidden;
+  if (!p || !n || n > cap || !c.valid()) return false;
+  Picture pic;
+  const uint8_t marker = p[n - 1];
+  if ((marker & 0xe0u) == 0xc0u) {
+    const uint32_t bytesPerSize = ((marker >> 3) & 3u) + 1u;
+    const uint32_t count = (marker & 7u) + 1u;
+    const uint32_t indexSize = 2u + count * bytesPerSize;
+    if (n > indexSize && p[n - indexSize] == marker) {
+      const uint8_t *idx = p + (n - indexSize + 1u);
+      uint32_t sizes[8] = {};
+      uint64_t sum = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t sz = 0;
+        for (uint32_t b = 0; b < bytesPerSize; ++b) sz |= uint32_t(idx[i * bytesPerSize + b]) << (8u * b);
+        sizes[i] = sz;
+        sum += sz;
       }
-      used += bytes;
+      if (sum == uint64_t(n - indexSize)) {
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+          Picture sub;
+          if (!sizes[i] || !framePrefix(p + off, sizes[i], sub)) return false;
+          pic.idr |= sub.idr;
+          pic.reference |= sub.reference;
+          pic.decodeFrames += sub.decodeFrames;
+          pic.hiddenOnly = i ? pic.hiddenOnly && sub.hiddenOnly : sub.hiddenOnly;
+          pic.hasHidden |= sub.hasHidden;
+          pic.showExisting = pic.showExisting || sub.showExisting;
+          off += sizes[i];
+        }
+        if (v) *v = pic;
+        return true;
+      }
     }
-    if (used != n-indexBytes) return false;
-  } else if (!framePrefix(p,n,c,first)) return false;
-  if (v) *v = first;
+  }
+  if (!framePrefix(p,n,pic)) return false;
+  if (v) *v = pic;
   return true;
 }
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *v = nullptr, uint32_t cap = MaxAu) {

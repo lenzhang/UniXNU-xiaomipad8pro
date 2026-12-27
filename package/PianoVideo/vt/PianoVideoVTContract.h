@@ -9,7 +9,6 @@
 #include "PianoVideoNative.h"
 #include "../VideoDirectAttributes.h"
 #include "../VideoEncode.h"
-#include "../VideoFixture.h"
 #include "PianoVideoCodec.h"
 #ifdef KERNEL
 #include <IOKit/IOLib.h>   // IOLog: the refused-av1C line
@@ -22,7 +21,6 @@ constexpr uint32_t kMaxAuBytesWide = nal::MaxAu;
 constexpr uint32_t kMaxMessageBytes = 16u << 20;
 // Bounded NV12/P010 task wiring. 8K NV12 is 47.5 MiB and 8K P010 94.9 MiB; a 4K layout stays far below.
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20;
-constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 constexpr unsigned kMaxSidebandSurfaces = 5;
 
 // Native session staging, normalization and submit use the same AU bound.
@@ -121,50 +119,21 @@ inline bool message(const uint8_t *p, uint32_t n) {
     cc(",gin"), cc(",hin"), cc(",inf"), cc(",key"), cc(",pat"), cc(",pba"), cc(",pro"),
     cc(",pts"), cc(",sbf"), cc(",sup"), cc(",uui"), cc(",val"), cc(",vdi"), cc(",ver")
   };
-  bool seen[sizeof(keys)/sizeof(keys[0])] = {};
+  const uint8_t *seen[sizeof(keys)/sizeof(keys[0])] = {};
   vtwire::Atom a;
   while (vtwire::next(at, end, a)) {
     if (a.type != cc("para") || a.size < 8) return false;
     const uint32_t key = vtwire::be32(a.body);
     for (unsigned i = 0; i < sizeof(seen)/sizeof(seen[0]); ++i) if (key == keys[i]) {
-      if (seen[i]) return false;
-      seen[i] = true;
+      // A repeated description may be the same serialized record. Frame
+      // IDs, payloads and other transaction fields must stay unambiguous.
+      if (seen[i] && (key != cc(",fds") || vtwire::be32(seen[i]) != a.size + 8 ||
+                      memcmp(seen[i] + 8, a.body, a.size))) return false;
+      seen[i] = a.body - 8;
       break;
     }
   }
   return true;
-}
-// Read only the bounded slice-header prefix needed for the supported progressive
-// Baseline SPS (POC type2). Emulation prevention is skipped without an extra copy.
-using nal::Bits;
-inline bool idr(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
-  if (!p || n < 4 || n > cap - kParameterBytes - 4 || p[0] != 0x65) return false;
-  Bits b{p + 1, n - 1};
-  const uint32_t first = b.ue(), slice = b.ue(), pps = b.ue();
-  const uint32_t frame = b.read(4), id = b.ue();
-  // No P/B slices or multiple slices/pictures; one IDR starts the only AU.
-  return b.good && first == 0 && (slice == 2 || slice == 7) && pps == 0 && frame == 0 && id <= 65535;
-}
-inline bool sample(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
-  return p && n >= 8 && n <= cap - kParameterBytes && vtwire::be32(p) == n - 4 && idr(p + 4, n - 4, cap);
-}
-inline bool normalizedAu(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
-  if (!p || n < kParameterBytes + 8 || n > cap || memcmp(p, session::kAccessUnit, kParameterBytes)) return false;
-  const uint8_t start[4] = {0, 0, 0, 1};
-  if (memcmp(p + kParameterBytes, start, 4) || !idr(p + kParameterBytes + 4, n - kParameterBytes - 4, cap)) return false;
-  // Another Annex-B start code is a second slice/AU or unsupported NAL. Reject
-  // forbidden raw 00 00 {00,01,02}; emulation-prevented fixture passes.
-  for (uint32_t i = kParameterBytes + 5; i + 2 < n; ++i)
-    if (!p[i] && !p[i+1] && p[i+2] < 3) return false;
-  return true;
-}
-inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap) {
-  if (!sample(p, n, cap) || !out || cap < n + kParameterBytes) return 0;
-  memcpy(out, session::kAccessUnit, kParameterBytes);
-  vtwire::put32(out + kParameterBytes, 1);
-  memcpy(out + kParameterBytes + 4, p + 4, n - 4);
-  const uint32_t bytes = n + kParameterBytes;
-  return normalizedAu(out, bytes, cap) ? bytes : 0;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const codec::Config &cfg, bool prepend) {
   return codec::normalize(p,n,out,cap,cfg,prepend);
@@ -387,13 +356,13 @@ struct InputReport {
   // once-per-session note; the byte-exact rules are unchanged when either atom is present.
   bool sampleTableAbsent = false, overEnvelope = false, restart = false;
 };
-inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr,
-                         codec::Config *scratch = nullptr, uint32_t cap = kMaxAuBytes, TileRegion *tile = nullptr) {
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg,
+                         codec::Config *scratch = nullptr, uint32_t cap = auCapBytes(), TileRegion *tile = nullptr) {
   r = InputReport{};
   const auto key = vtwire::cc(tile ? ",til" : ",frm");
-  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,key,r.token))) return false;
+  if (!cfg || !message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,key,r.token))) return false;
   vtwire::Param p; vtwire::Atom sbuf,sdat;
-  if (cfg) {
+  {
     if (!vtwire::param(m,n,key,p) || p.size != 8) { r.transportReject = true; return false; }
     if (tile) {
       r.decision = "tile-region";
@@ -416,7 +385,7 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
   r.decision = "sdat-layout";
   if (!unique(sbuf.body,sbuf.size,vtwire::cc("sdat"),sdat)) return false;
   r.data = sdat.body; r.bytes = sdat.size; r.decision = "sample-not-qualified";
-  if (cfg) {
+  {
     r.decision = "sample-metadata";
     vtwire::Atom number, sizes, timing, outputPts, protectedAtom;
     auto le32 = [](const uint8_t *q) { uint32_t v; memcpy(&v,q,4); return v; };
@@ -460,7 +429,7 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
                 reset.size > 8 && reset.body[8] == 9;
     r.decision = "sample-not-qualified";
     if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture,cap)) return false;
-  } else if (!sample(r.data,r.bytes,cap)) return false;
+  }
   r.decision = "accept"; return true;
 }
 struct FormatReport {
@@ -553,7 +522,7 @@ inline bool imageExtensions(const uint8_t *p, uint32_t n, uint32_t &atomBytes, b
   atomBytes = n;
   return true;
 }
-// wide: the HEVC envelope's switch; wideAvc: the AVC one (AVC-4K.md). Each reflects native support and caller policy.
+// Legacy advertisement arguments do not constrain the parsed stream.
 inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report, codec::Config &parsed,
                          bool wide, bool wideAvc, bool hevcL61) {
   using namespace vtwire;

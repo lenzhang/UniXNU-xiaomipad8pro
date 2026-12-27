@@ -97,7 +97,7 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
                           const Sets *sets, unsigned length, Keep keep, Edit edit) {
   uint32_t at = sets ? sets->bytes : 0;
   if (cap > MaxAu) cap = MaxAu;
-  if (!out || at > cap) return 0;
+  if (!out || at > cap || (length == 4 && n > cap - at)) return 0;
   if (sets) memcpy(out, sets->data, at);
   bool fits = true;
   const bool whole = each(p, n, [&](const uint8_t *unit, uint32_t bytes) {

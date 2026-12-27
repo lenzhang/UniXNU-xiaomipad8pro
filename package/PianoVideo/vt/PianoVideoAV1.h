@@ -174,14 +174,14 @@ struct ObuWalk {
   uint32_t seqHdrBytes = 0;
 };
 
-inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool initReducedStill = false) {
+inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool initReducedStill = false, const char **reason = nullptr) {
   if (!p || !n || n > MaxAu) return false;
   ObuWalk w;
   w.reducedStill = initReducedStill;
   uint32_t at = 0;
   while (at < n) {
     ObuHead h;
-    if (!obuHeader(p, n, at, h)) return false;
+    if (!obuHeader(p, n, at, h, reason)) return false;
     at += h.header;
     const uint32_t type = h.type, obuSize = uint32_t(h.size);
     w.lastType = type;
@@ -235,7 +235,7 @@ inline bool parseAv1C(const uint8_t *p, uint32_t n, Config &c, const char **reas
   if (twelve || mono || !subsX || !subsY) return refuse("bitdepth-or-chroma");   // 8/10-bit 4:2:0 only
   c.bitDepth = high ? 10u : 8u;
   ObuWalk w;
-  if (n > 4 && !walkObus(p + 4, n - 4, &w)) return refuse("obu-bounds");
+  if (n > 4 && !walkObus(p + 4, n - 4, &w, false, reason)) return false;
   c.configObusBytes = n - 4;
   memcpy(c.configObus, p + 4, c.configObusBytes);
   c.reducedHeader = w.reducedStill;
@@ -248,7 +248,7 @@ struct Picture {
   bool idr = false, reference = false;   // key frame / feeds the DPB
   bool showExisting = false;             // re-shows an existing DPB picture (no new decode)
   bool hiddenOnly = false;
-  bool hasHidden = false;
+  bool hasHidden = false, hasSeqHdr = false;
   uint32_t obuType = 0, decodeFrames = 0;
 };
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v = nullptr, uint32_t cap = MaxAu) {
@@ -256,6 +256,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
   if (!c.valid() || n > cap || !walkObus(p, n, &w, c.reducedHeader) || (!w.hasFrame && !w.hasSeqHdr)) return false;
   if (v) {
     v->idr = w.hasKeyframe; v->reference = w.decodeFrames != 0; v->showExisting = w.showExisting;
+    v->hasSeqHdr = w.hasSeqHdr;
     v->hasHidden = w.hasHidden; v->hiddenOnly = w.hasFrame && !w.showFrame;
     v->obuType = w.lastType; v->decodeFrames = w.decodeFrames;
   }

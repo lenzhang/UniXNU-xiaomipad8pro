@@ -47,7 +47,7 @@ struct Replay {
     native.observe = {};
     wideHeld = false;
   }
-  bool start(uint32_t tag, const Bytes &record, unsigned w = 1920, unsigned height = 1080, bool twice = false) {
+  bool start(uint32_t tag, const Bytes &record, unsigned w = 1920, unsigned height = 1080, bool twice = false, bool duplicateParam = false) {
     if (h.createDecoder(tag) || replyStatus(h)) return false;
     const auto kind = tag == cc("avc1") ? cc("avcC") : tag == cc("av01") ? cc("av1C") :
                       tag == cc("vp09") ? cc("vpcC") : cc("hvcC");
@@ -62,6 +62,10 @@ struct Replay {
       auto *ext = d+86+i*(8+record.size());
       put32(ext, 8+record.size()); put32(ext+4, kind); memcpy(ext+8, record.data(), record.size());
     }
+    if (duplicateParam) {
+      const Bytes param(b.begin()+writer.size(),b.end());
+      b.insert(b.end(),param.begin(),param.end());
+    }
     kernelThreadJoinTarget = h.joinTarget;
     const int rc = h.ingress(b.data(), b.size());
     kernelThreadJoinTarget = nullptr;
@@ -69,7 +73,7 @@ struct Replay {
     h.messages.clear();
     return ok;
   }
-  int send(const Bytes &au, Bytes meta = {}, bool reset = false, bool fragmented = false, bool options = false) {
+  int send(const Bytes &au, Bytes meta = {}, bool reset = false, bool fragmented = false, bool options = false, bool display = false) {
     const auto id = ++serial;
     const auto token = h.token(id);
     const uint32_t one = 1;
@@ -90,7 +94,7 @@ struct Replay {
       if (!at) {
         w.s64(cc(",frm"), token);
         if (options) { w.s32(cc(",dfl"), 3); w.u32(cc(",fop"), 0); }
-        else w.u32(cc(",dfl"), 3);
+        else w.u32(cc(",dfl"), display ? 1 : 3);
       }
       w.sample(cc(",sbf"), sbf.data() + at, bytes);
       assert(w.ok());
@@ -120,7 +124,7 @@ static bool seek(bool direct, bool initial) {
   if (out.at(prefix+4) != (initial ? 42 : 32) ||
       out.at(prefix+8+f.slice(21).size()) != (initial ? 42 : 32)) return false;
   const auto count = r.received.size();
-  if (r.send(unit(8)) || r.send(unit(9)) || r.received.size() != count) return false;
+  if (r.send(unit(8),{},false,false,false,true) || r.send(unit(9),{},false,false,false,true) || r.received.size() != count) return false;
   if (r.send(unit(6)) || r.send(unit(21)) || r.send(unit(8)) || r.send(unit(16)) || r.send(unit(9))) return false;
   return r.received.size() == count + 4 && r.h.empties == count + 7 &&
          native.opens == 1 && (!direct || native.arms == count + 4);
@@ -173,6 +177,10 @@ static int run() {
     small.insert(small.end(), idr.begin(), idr.end()); sets.push_back(idr);
     return r.start(cc("avc1"), record, 320,240) && !r.send(small) && r.received[0] == annex(sets);
   });
+  test("duplicate-image-description", [&] {
+    Replay r;
+    return r.start(cc("hvc1"),f.hvcc,1920,1080,false,true) && !r.send(au);
+  });
   test("duplicate-start-main-still", [&] {
     Replay r;
     hevcfixture::Fixture still(8,true,1920,1080,120,0,2,nullptr,nullptr,3);
@@ -204,6 +212,22 @@ static int run() {
     picture.resize(5u<<20,0x55);
     return r.start(cc("hvc1"),f.hvcc) && !r.send(avcfixture::lengthPrefixed({picture}),{},false,true) &&
            r.received[0] == annex({f.vps,f.sps,f.pps,picture});
+  });
+  test("fragment-error-recovery-and-invalidation", [&] {
+    Replay r;
+    if (!r.start(cc("hvc1"),f.hvcc)) return false;
+    auto fragment = [&](unsigned id) {
+      uint8_t bytes[128];
+      Writer w(bytes,sizeof bytes);
+      w.header(cc("dfrm"),0x10,r.h.session()->uuid,0);
+      w.s64(cc(",frm"),r.h.token(id));
+      w.sample(cc(",sbf"),au.data(),1);
+      return r.h.ingress(w,bytes);
+    };
+    // The second first chunk is an invalid continuation. Its partial
+    // payload must not be prepended to the next independent sample.
+    return !fragment(70) && fragment(71)==kBadData && !r.send(au) &&
+           r.received.size()==1 && !fragment(72);
   });
   test("initial-CRA-copy", [] {return seek(false,true);});
   test("initial-CRA-direct", [] {return seek(true,true);});
