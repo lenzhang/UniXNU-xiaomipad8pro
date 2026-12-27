@@ -1,0 +1,22 @@
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+BSD-2-Clause-Patent (LICENSE). Only final blobs at this revision were used.
+
+boot/darwin/ErhaiMemoryFdt.{c,h} -> PianoMemoryFdt.{c,h}
+    Token reader, interval layout and descriptor planner. Omit the unrelated
+    I2C lookup. Account for the live blob and disabled modem, split the heap
+    away from ADSP and reconcile a pre-existing ramoops mapping.
+tools/erhai-memory.py -> PianoBoard.h and tests/bootram/memory_oracle.py
+    Fixed intervals come from the recorded Piano map and kernel contracts.
+    The installer runs the firmware C parser. Python arithmetic is test only.
+firmware/erhai/DiagnosticMemory.c.inc -> PianoMemoryMap.inc
+tools/fw-stage-profile.py -> stage.py
+    Adapt descriptor staging to the pianoPkg table and Mu SEC entry argument.
+boot/darwin/DarwinLoader.c and boot/darwin/MemoryHandoff.inc -> MemoryPlan.h
+    Adapt bank conversion and final ownership rules to DarwinBoot's existing
+    placement, allocation, DMA exclusion and fixed ADT properties.
+tests/boot/{memory_oracle.py,test_dynamic_memory.c,test_dynamic_memory.py,test_memory_map.py}
+    -> tests/bootram/ (Piano host inputs, real handoff and ADT encoder).
+
+The local DarwinBoot portions come from firmware/patches/darwinboot/0006 and
+0009 at 63b5e6caed337eafe5394806cdf3e8f7bcd269dd. See ../LICENSE.
