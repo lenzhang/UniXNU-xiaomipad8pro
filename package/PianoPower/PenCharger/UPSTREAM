@@ -1,0 +1,38 @@
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and
+contributors; LICENSE beside this file). The donor's pen charger is a ConvenientPower CPS8601 on OPD2413. Its structure is
+taken whole; the chip, the dock and the rail are Piano's.
+
+Upstream path                                                Here                          Change
+drivers/common/tlmm/Sm8750TimedI2c.h                         Sm8750TimedI2c.h              none (sha256 50cadb0086d10067de5ad328ae16d0b139aae1fecb615f46dd771d691ee8d8eb)
+drivers/common/tlmm/Sm8750TlmmPins.h                         PenPins.h                     PianoIrq.h constants, first output level, inputs
+drivers/board/erhai/pen-charger/Cps8601Regs.h                Sc96231Regs.h                 layout only: every register, bit and frame is the SC96231's
+ErhaiPenChargerBoard.h (generated from board.toml)           PenBoard.h                    Piano's pins and Hall rule
+drivers/board/erhai/pen-charger/PenChargerSession.h          PenChargerSession.h           see its header
+drivers/board/erhai/pen-charger/ErhaiPenCharger.cpp          PianoPenCharger.cpp           see its header
+drivers/board/erhai/pen-charger/ErhaiPenCharger.json         personality PianoPenCharger of tooling/k27/kext/PianoPower.json
+drivers/soc/power/PenLink.h                                  PenLink.h                     on/off with an outcome instead of a voltage code and its message
+drivers/soc/power/ErhaiPower.cpp (pen parts)                 PenPower.h, PenPower.cpp      the pump runs PenSupply.h (Piano's own)
+drivers/board/erhai/pen-charger/tests/pen_charger.cpp        tests/PenModel.h, tests/pen_charger.cpp
+drivers/soc/power/tests/pen_link.cpp                         tests/pen_charger.cpp (bridge)
+
+Sm8750TimedI2c.h carries its own Origin: lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af
+package/ErhaiBacklight/BitI2c.h, Copyright (c) 2026 Leo Zhang, BSD-2-Clause-Patent.
+
+Revisions imported, oldest first, the pen's hunks only:
+909f326cc6403118d0278a2ff86de9442153b734  the link in the power driver's worker, one request at a time, its bridge test (snwct)
+f3fa8dd116a6bbb885dce0ded1075d01ff39c6f5  driver, state machine, wire test (snwct)
+44c2c638a2024078e6f67de9d3bd4ec5389ce1f1  the probe publishes its outcome only
+e2f541d6508c1921ffe643dae909ff1e95c0798e  the shared pin and I2C helpers
+75c58d9770615326a0de45acbba6cd16186d0c9e  no time limit on a charge
+51411779c1c485095aa3a2279b3a0cef6e00b57d  a battery report below full does not end the charge
+6a54c5e7bd811de79a84e3c77da35f79b83ba870  the I2C helpers' stretch bound as a parameter (Zarloc)
+Read, not imported here: 00e7d4614fbc5d455597e74ea7f40854e27b6fac, cd65174b5c2642d575a160628dabd2e82e3ffd80 and
+a6c403d9fc76edc97e998ac7d87583ee7dcaedf7 change userland/stylus only (the pen's Bluetooth activation).
+
+Not taken, with the reason: the 7 V standby and 10 V attach codes, the raise at attach, the low-voltage retry, OCP/OVP/LVP/FOD
+thresholds, the reset pulse, scan mode, ASK frames and the mislocation interrupt are the CPS8601's. The hboost retry rounds and
+init backoff answered an ADSP that dropped 0x8011 requests at boot; Piano's supply is asked for only once the codec has read
+the charger.
+
+Hardware facts (no code): linux-sm8750-piano 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01 (GPL-2.0-only)
+drivers/power/supply/sc96231_charger.c, xiaomi_mca.c and sc8541_charger.c, arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts.
