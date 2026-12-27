@@ -73,3 +73,12 @@ Sm8750Irq.h and KeyboardUart.cpp provide shared wake slots and deadline selectio
 LICENSE.GENI). ErhaiKeyboard.cpp provides the behaviour of the wait loop and Hall settling (GPL-2.0-only,
 read as a specification). See ../PianoInput/NOTICE-full-buttons-1227.md for paths, revisions and adaptations.
 Piano uses its own WN8030 I²C path and keeps GPIO95 as the policy-controlled sleep latch.
+
+N71 wired cover, adapted from the final blobs of yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/board/erhai/keyboard unless stated.
+See NOTICE-full-continuity-1227.md, LICENSE.HID and ../../LICENSES/GPL-2.0-only.txt.
+The BSD notice above covers the existing Piano code. Imported GPL portions retain
+their licence. KeyState.h implements KeyState and changed-report publication from
+ErhaiKeyboard.cpp with WN8030 rollover and the one-usage report. The standard Fn
+positions follow boards/erhai/board.toml. No Erhai private key codes, modifier
+swaps or second consumer slot. CoverHid.h adapts HidReports.h for that interface.

@@ -27,10 +27,11 @@
 //     0x21 01, 0x25 01, 0x2e fc); 0x28 {01} with each keyboard-power command; 0xa4 and 0x01 (byte 1 0x30) before and after attach
 //   the keyboard report goes to the host as the controller sends it, except: an ErrorRollOver report (a key slot 1..3) keeps the
 //     previous keys (what Linux's HID core does with it), and piano-keyboard-fnrow=1 makes Right Ctrl + 1..0 - = into F1..F12 (the
-//     newer Linux port's "missing Fn layer"; v1.1.0 passes the keys through, which is the default here)
+//     newer Linux port's "missing Fn layer"; v1.1.0 passes the keys through, also available with fnrow=0)
 #ifndef PIANO_KEYBOARD_WN8030_H
 #define PIANO_KEYBOARD_WN8030_H
 #include <stddef.h>
+#include "KeyState.h"
 #include <stdint.h>
 
 #include "../PianoTouch/MtHid.h"   // the multitouch frame and feature-answer model (piano-keyboard-mt=1; the same relative
@@ -367,44 +368,44 @@ class Keys {
   // Returns true on rollover, when the input key slots cannot be used to detect new presses.
   bool filter(const uint8_t *in, uint8_t out[kKeyboardBytes])
   {
-    for (unsigned i = 0; i < kKeyboardBytes; ++i) out[i] = in[i];
     bool rollover = false;
-    for (unsigned i = 3; i < kKeyboardBytes; ++i) rollover = rollover || (in[i] >= 1 && in[i] <= 3);
-    if (rollover) {
-      ++rollovers_;
-      for (unsigned i = 0; i < 6; ++i) out[3 + i] = sent_[i];
-    } else if (fnRow) {
-      uint16_t down = 0;
-      for (unsigned i = 3; i < kKeyboardBytes; ++i) {
-        const int slot = rowSlot(in[i]);
-        if (slot < 0) continue;
-        const uint16_t bit = uint16_t(1u << slot);
-        down |= bit;
-        if ((in[1] & kModRightCtrl) || (fn_ & bit)) {
-          fn_ |= bit;
-          out[i] = uint8_t(0x3a + slot);
-        }
-      }
-      fn_ &= down;
-    }
-    if (fn_) out[1] &= uint8_t(~kModRightCtrl);
-    for (unsigned i = 0; i < 6; ++i) sent_[i] = out[3 + i];
-    mods_ = out[1];
+    for (unsigned i = 3; i < kKeyboardBytes; ++i) rollover |= in[i] >= 1 && in[i] <= 3;
+    if (rollover) ++rollovers_;
+    state_.keyboard(in + 1, rollover, fnRow);
+    state_.reports(keys_, media_);
+    for (unsigned i = 0; i < kKeyboardBytes; ++i) out[i] = keys_[i];
     return rollover;
   }
+  bool consumer(uint16_t usage)
+  {
+    const bool changed = state_.consumer(usage, fnRow);
+    state_.reports(keys_, media_);
+    return changed;
+  }
+  uint16_t consumerUsage() const { return state_.mediaAsConsumer; }
+  // A single WN8030 report can change both HID collections. A repeated
+  // snapshot has no new press. Commit each collection only on delivery.
+  template<class Send> void deliver(Send send)
+  {
+    publish(keys_, lastKeys_, send);
+    publish(media_, lastMedia_, send);
+  }
   // A shortcut, Left Control + usage, on top of what is held: Control down, the key down, the key up, Control up (four reports,
-  // so the system sees the modifier before the key). Returns 4.
+  // so the system sees the modifier before the key). Leave a full array or an already held arrow alone.
   unsigned shortcut(uint8_t usage, uint8_t out[4][kKeyboardBytes]) const
   {
     for (unsigned r = 0; r < 4; ++r) {
       out[r][0] = kIdKeyboard;
-      out[r][1] = r < 3 ? uint8_t(mods_ | kModLeftCtrl) : mods_;
-      out[r][2] = 0;
-      for (unsigned i = 0; i < 6; ++i) out[r][3 + i] = sent_[i];
+      out[r][1] = r < 3 ? uint8_t(keys_[1] | kModLeftCtrl) : keys_[1];
+      out[r][2] = keys_[2];
+      for (unsigned i = 0; i < 6; ++i) out[r][3 + i] = keys_[3 + i];
     }
-    unsigned slot = 5;
-    for (unsigned i = 0; i < 6; ++i)
-      if (!sent_[i]) { slot = i; break; }
+    unsigned slot = 0;
+    while (slot < 6 && keys_[3 + slot]) {
+      if (keys_[3 + slot] == usage) return 0;
+      ++slot;
+    }
+    if (slot == 6) return 0;
     out[1][3 + slot] = usage;
     return 4;
   }
@@ -419,21 +420,31 @@ class Keys {
     }
     return false;
   }
-  void reset() { for (uint8_t &k : sent_) k = 0; fn_ = 0; mods_ = 0; }
-  const uint8_t *sent() const { return sent_; }
+  void reset()
+  {
+    state_ = {};
+    state_.reports(keys_, media_);
+    for (unsigned i = 0; i < kKeyboardBytes; ++i) lastKeys_[i] = keys_[i];
+    for (unsigned i = 0; i < kConsumerBytes; ++i) lastMedia_[i] = media_[i];
+  }
+  const uint8_t *sent() const { return keys_ + 3; }
   uint32_t rollovers() const { return rollovers_; }
-  uint16_t fnHeld() const { return fn_; }
+  uint16_t fnHeld() const { return state_.fnHeld(); }
 
  private:
-  static int rowSlot(uint8_t usage)
+  template<size_t N, class Send>
+  static void publish(const uint8_t (&now)[N], uint8_t (&last)[N], Send send)
   {
-    if (usage >= 0x1e && usage <= 0x27) return usage - 0x1e;   // 1..9, 0
-    if (usage == 0x2d) return 10;                              // -
-    if (usage == 0x2e) return 11;                              // =
-    return -1;
+    for (unsigned i = 0; i < N; ++i) {
+      if (now[i] == last[i]) continue;
+      if (send(now, N))
+        for (unsigned j = 0; j < N; ++j) last[j] = now[j];
+      break;
+    }
   }
-  uint8_t sent_[6] = {}, mods_ = 0;
-  uint16_t fn_ = 0;
+  KeyState state_;
+  uint8_t keys_[kKeyboardBytes] = {kIdKeyboard}, lastKeys_[kKeyboardBytes] = {kIdKeyboard};
+  uint8_t media_[kConsumerBytes] = {kIdConsumer}, lastMedia_[kConsumerBytes] = {kIdConsumer};
   uint32_t rollovers_ = 0;
 };
 
