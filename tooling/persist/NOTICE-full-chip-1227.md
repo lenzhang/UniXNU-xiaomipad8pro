@@ -17,3 +17,14 @@
     `0abc9192d4300af94680d0034687f04a8b6ef63a` inform the named member substitutions
     in `tooling/persist/board_profile.py` and their host tests. Piano reads its local modem volume.
     No donor firmware, board IDs or calibration are included.
+  - `boards/erhai/board.toml`, `tools/{boot-hook.py,boot-build-kc.py,installer-build}`,
+    `tests/boot/test_boot_compose.py` at `45add43b1d77e21c234e519525937ba9425ae84d`
+    and `boot/darwin/ErhaiMemoryFdt.c` at `0bdbf2e421405c4e066af21f1519ccc29edb7ac6`
+    supply the ABL tuple edit and bounded token walk adapted in
+    `tooling/persist/{board_fdt,test_board_fdt,build-boot}.py` and
+    `tooling/bootimg/{build,verify}-ram-images.py`. Piano keeps its live DarwinBoot memory plan.
+    `drivers/soc/gpu/erhai/ErhaiGpuInputs.h` and `drivers/soc/gpu/tests/bin-selection.c`
+    at `a05111264281281c1b7beaa0c1cbf38224d9cbaf` (header moved to
+    `drivers/board/erhai/gpu/ErhaiGpuInputs.h` by `1ba3a506533f10e7d4def3985d04cf5f81bb86a4`)
+    informed `tooling/k27/gen-piano-gpu-inputs.py` and the SoC cases. Piano's own GPU
+    input set and measured default supply the IDs.
