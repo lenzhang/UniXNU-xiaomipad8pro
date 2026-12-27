@@ -16,6 +16,11 @@
 //                                                    stage cannot be lent to the controller): nothing happened; -1 failed
 //           bool endRead(lane)                       waits for the lane's command; false: failed
 //           bool read(block, count, dst)             the synchronous command (used only with no lane in flight)
+//   Stages: uint8_t *take(lane, &pages, wait)        memory for the lane's run, `pages` lowered to what it holds. wait: this request has
+//                                                    no command in flight, so it may wait; null: there will be none. Otherwise null:
+//                                                    none to spare now
+//           uint8_t *data(lane)                      what the lane has
+//           void give(lane, synchronous)             the lane's command (or the synchronous one, or none) is done with it
 //   Policy: bool has(page); bool write(first, count, data)   as DirectDisk.h
 //           int begin(lane, first, count, data); bool end(lane, first, count, keep)   a write run's two halves; `keep` false after
 //                                                    an earlier run failed: wait for the command, publish nothing
@@ -26,14 +31,6 @@ struct DirectSplit {
   // UniXNU-piano 2026-11-29 (ufs-slots): was 8. A lane past the first takes a UFS slot only while more than native-ufs-slot-reserve
   // are free (the store passes it as a spare command), so many lanes never crowd out the other requests' commands.
   static constexpr unsigned kMaxLanes = 31;
-
-  // Bound a run by the storage in the lanes that can actually serve it.
-  template<class Stage>
-  static uint32_t lanePages(const Stage *stages, unsigned count, uint32_t pages) {
-    for (unsigned k = 0; k < count; ++k)
-      if (stages[k].pages < pages) pages = stages[k].pages;
-    return pages;
-  }
 
   // One 4 KiB page may need one PRD even when the buffer is virtually contiguous.
   static constexpr uint32_t kUfsMaxLendablePages = 1024;
@@ -46,7 +43,7 @@ struct DirectSplit {
 
   // Target no more than one lane per 256 KiB. A 1 MiB request gets four
   // 256 KiB runs, and a 4 MiB request gets eight 512 KiB runs at eight lanes.
-  // The actual stage capacity can still require smaller runs.
+  // The memory a lane gets can still make its run smaller.
   static uint32_t runPagesFor(uint32_t lanePages, uint64_t length, unsigned lanes) {
     const uint32_t cap = maxRunPages(lanePages);
     const uint64_t pages = length / 4096;
@@ -63,8 +60,8 @@ struct DirectSplit {
 
   // kDirect tries reads into the request's pages first. Result 2 (pages
   // cannot be lent) uses a stage. Writes always copy into a private stage.
-  template<bool kDirect = false, class Seed, class Store, class Buf, class Policy>
-  static uint64_t run(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *const *stage, unsigned lanes, uint32_t runPages,
+  template<bool kDirect = false, class Seed, class Store, class Stages, class Buf, class Policy>
+  static uint64_t run(const Seed &seed, persist::Overlay &ov, Store &store, Stages &stages, unsigned lanes, uint32_t runPages,
                       bool write, uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Policy &policy)
   {
     static const uint8_t zero[4096] = {};
@@ -90,12 +87,13 @@ struct DirectSplit {
       const uint64_t bytes = (uint64_t) f.pages * 4096;
       if (write) {
         if (!policy.end(f.lane, f.index, f.pages, good > f.at)) fail(f.at, true);
-        return;
+      } else if (!store.endRead(f.lane)) {
+        fail(f.at, true);
+      } else if (good > f.at && !f.direct) {
+        const uint64_t got = buf.copy(f.at, stages.data(f.lane), bytes);
+        if (got != bytes) fail(f.at + got, false);
       }
-      if (!store.endRead(f.lane)) { fail(f.at, true); return; }
-      if (good <= f.at || f.direct) return;
-      const uint64_t got = buf.copy(f.at, stage[f.lane], bytes);
-      if (got != bytes) fail(f.at + got, false);
+      if (!f.direct) stages.give(f.lane, false);
     };
 
     uint64_t done = 0;
@@ -112,11 +110,21 @@ struct DirectSplit {
       uint32_t n = 1;
       if (write) while (n < runPages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
       else while (n < runPages && index + n <= lastIndex && policy.has(index + n)) ++n;
-      const uint64_t bytes = (uint64_t) n * 4096;
+      uint64_t bytes = (uint64_t) n * 4096;
       if (!freeLanes) { retire(); continue; }
       const unsigned lane = static_cast<unsigned>(__builtin_ctz(freeLanes));
       int started = 2;
       bool direct = false, staged = false;
+      // The run's private memory, with a write's data in it. Holding commands in flight, this thread only takes what is to spare.
+      auto stage = [&] {
+        uint32_t room = n;
+        uint8_t *const memory = stages.take(lane, &room, !count);
+        if (!memory) return false;
+        staged = true;
+        n = room;
+        bytes = (uint64_t) n * 4096;
+        return !write || buf.read(done, memory, bytes) == bytes;
+      };
       if constexpr (kDirect) {
         if (!write) {
           started = store.beginReadAt(lane, persist::pageBlock(ov.pages, index), n, done);
@@ -124,12 +132,15 @@ struct DirectSplit {
         }
       }
       if (started == 2) {
-        if (write && buf.read(done, stage[lane], bytes) != bytes) { fail(done, false); break; }
-        staged = true;
-        started = write ? policy.begin(lane, index, n, stage[lane])
-                        : store.beginRead(lane, persist::pageBlock(ov.pages, index), n, stage[lane]);
+        if (!stage()) {
+          if (!staged && count) { retire(); continue; }
+          fail(done, !staged);
+          if (staged) stages.give(lane, false);
+          break;
+        }
+        started = write ? policy.begin(lane, index, n, stages.data(lane))
+                        : store.beginRead(lane, persist::pageBlock(ov.pages, index), n, stages.data(lane));
       }
-      if (started < 0) { fail(done, true); break; }
       if (started > 0) {
         freeLanes &= ~(1U << lane);
         flight[(head + count) % kMaxLanes] = {done, index, n, lane, direct};
@@ -137,17 +148,26 @@ struct DirectSplit {
         done += bytes;
         continue;
       }
-      // Not started. With commands of this request in flight, wait for the oldest and try again: its transport slot becomes free,
-      // and this thread never sleeps for a slot while it holds others. With none in flight, run this one synchronously.
-      if (count) { retire(); continue; }
-      if (write) {
-        if (!staged && buf.read(done, stage[lane], bytes) != bytes) { fail(done, false); break; }
-        if (!policy.write(index, n, stage[lane])) { fail(done, true); break; }
-      } else {
-        if (!store.read(persist::pageBlock(ov.pages, index), n, stage[lane])) { fail(done, true); break; }
-        const uint64_t got = buf.copy(done, stage[lane], bytes);
-        if (got != bytes) { fail(done + got, false); break; }
+      if (started < 0 || count) {
+        if (staged) stages.give(lane, false);
+        if (started < 0) { fail(done, true); break; }
+        // Not started. With commands of this request in flight, wait for the oldest and try again: its transport slot becomes free,
+        // and this thread never sleeps for a slot while it holds others. With none in flight, run this one synchronously.
+        retire();
+        continue;
       }
+      bool ok = staged || stage();
+      if (!ok) {
+        fail(done, !staged);
+      } else if (!(ok = write ? policy.write(index, n, stages.data(lane))
+                              : store.read(persist::pageBlock(ov.pages, index), n, stages.data(lane)))) {
+        fail(done, true);
+      } else if (!write) {
+        const uint64_t got = buf.copy(done, stages.data(lane), bytes);
+        if (!(ok = got == bytes)) fail(done + got, false);
+      }
+      if (staged) stages.give(lane, true);
+      if (!ok) break;
       done += bytes;
     }
     while (count) retire();

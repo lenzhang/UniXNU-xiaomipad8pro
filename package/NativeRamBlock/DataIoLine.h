@@ -25,6 +25,7 @@
   "large_peak=%u large_publishes=%llu zero_copy=%u zero_copy_cmds=%llu " \
   "volatile_pages=%llu resident_mib=%llu held_mib=%llu peak_mib=%llu budget_mib=%llu unmapped_pages=%llu " \
   "refused_space=%llu refused_memory=%llu volatile_waits=%llu chunk_failures=%llu ready_mib=%llu reserve_mib=%llu " \
-  "fallback_chunks=%llu exhausted_rounds=%llu store_state=%u"
+  "fallback_chunks=%llu exhausted_rounds=%llu staging_kib=%u staging_lent_kib=%u staging_peak_kib=%u staging_waits=%llu " \
+  "store_state=%u"
 #define PIANO_DATA_IO_FORMAT PIANO_DATA_IO_FORMAT_HEAD PIANO_DATA_IO_FORMAT_TAIL
 #define PIANO_DATA_IO_LAST_FIELD "store_state="

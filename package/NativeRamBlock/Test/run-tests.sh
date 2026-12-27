@@ -11,7 +11,8 @@
 # sleep), concurrent (direct admission, page ranges, durable bitmap publication and drains), batch (data-store-batch-publish:
 # every power cut of cached first touches, sync and bitmap publication; about 30 s), split (data-store-split against the serial
 # loop, failures, and a timing model), pipeline (data-store-pipeline: cached writes complete with their command in flight; power cuts,
-# failures, negative controls, threads), and the serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
+# failures, negative controls, threads), stagepool (StagePool.h: the staging memory all requests share), staging-lifetime (the whole
+# driver on HostKernel.h: the staging memory wired before use, in use, after a lost command and after the close), and the serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d "${TMPDIR:-/tmp}/native-ram-block.XXXXXX"); trap 'rm -rf "$B"' EXIT
@@ -21,7 +22,7 @@ serial_hash=3ef1a172ffcdd70afaa4999ebf9b4bdedd5492505dff900f08169be9707c88b1
 for mode in plain san; do
   extra=(-O2)
   [ "$mode" = san ] && extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
-  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split pipeline depth dataio daily log-quiet serial-parity; do
+  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split stagepool pipeline depth dataio daily log-quiet serial-parity; do
     if ! clang++ -std=c++17 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I "$T/.." \
          -Wframe-larger-than=2048 -pthread "${extra[@]}" -o "$B/$t" "$T/$t.cpp"; then
       echo "FAIL $t ($mode): does not build"
@@ -44,6 +45,7 @@ for mode in plain san; do
     fi
   done
 done
+if ! "$T/staging-lifetime.sh"; then echo "FAIL staging-lifetime"; fail=1; fi
 if [ $# -gt 0 ]; then
   clang++ -std=c++17 -O2 -Wno-unused-function -I "$T/.." -Wframe-larger-than=2048 -o "$B/seed-identity" "$T/seed-identity.cpp"
   echo "seed identity of $1: $("$B/seed-identity" "$1")"

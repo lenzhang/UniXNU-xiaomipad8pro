@@ -51,3 +51,15 @@ UniXNU-piano changes of 2026-11-11 (docs/data-store.md):
 Concurrent direct serving (docs/data-store.md): adapted from UniXNU RamBlock 525abe587a43b5cc6b4ed704a965e62136469354,
 BSD-2-Clause-Patent. The caller-thread stage pool and separate range/commit phases use piano's shared/exclusive reservations,
 write-through FUA, atomic bitmap publication and power drains.
+
+One pool of staging memory for the Data disk (2026-12-27): adapted from yzddmr6/onepluspad-2pro-macos at
+d8d0ec452de7340a68c874816431e26f5aea784d ("ramblock: shrink the direct staging pool to five stages", by snwct),
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors.
+  drivers/common/ramblock/NativeRamBlock.cpp (five stages of 1 MiB, kDirectMaxBatch + 1, for the 31 admitted requests; a further
+    stage is refused while a request waits for one or when it would take the last free one) -> StagePool.h (new), SplitDirect.h
+    (each staged run takes its memory when it starts and gives it back when it ends), NativeRamBlock.cpp (configureDirect,
+    executeDirect, pipelineWrite, free).
+Changed: their requests are descriptors dispatched in batches by the block layer, each holding whole stages; here a caller's thread
+runs its request and a small write outlives its completion (PipelineDirect.h), so a stage is lent in units of 128 KiB, one small
+command. Memory a command may still own stays lent alone, not a whole lane set's. Gone: the 31 admission stages, the lane sets'
+stages, their three sizes and fallbacks (52.5 MiB).

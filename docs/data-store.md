@@ -34,10 +34,21 @@ bitmap blocks that gained bits, both before the write completes.
 
 ### Concurrent direct I/O
 
-`data-store-concurrent=1` opts a read-write direct store into up to eight concurrent requests, each with its own
-stage (128 KiB by default). The startup line `NativeRamBlock: Data I/O mode … depth …` reports the mode and the allocated depth.
-An omitted argument or `=0` uses the single gate. If stage allocation stops early, concurrency uses the available
-depth. A failed commit-lock allocation falls back to the single gate.
+`data-store-concurrent=1` opts a read-write direct store into up to 31 concurrent requests. The startup line
+`NativeRamBlock: Data I/O mode … depth …` reports the mode and the depth.
+An omitted argument or `=0` uses the single gate. A failed commit-lock allocation falls back to the single gate.
+
+### Staging memory
+
+All requests share one pool of five 1 MiB chunks (`StagePool.h`), lent in units of 128 KiB, whatever the depth, the split streams
+and the pipeline's limit. A request takes memory when it stages data and gives it back when the command is done; a zero-copy read
+and a request that waits for its turn or its page range hold none. The first stage of a request waits for memory and may be
+smaller than asked for. A further one (a split's next command, a pipelined write) is refused while another request waits, or when
+it would take the last free megabyte; the request then collects its oldest command first. Memory that the controller may still own
+is never lent again. Until 2026-12-27 every admitted request and every lane had a stage of its own, 52.5 MiB in all.
+The startup log says `NativeRamBlock: Data staging memory: 5120 KiB for 31 admitted requests`; `machdep.piano_data_io` has
+`staging_kib staging_lent_kib staging_peak_kib staging_waits`. Host tests: `Test/stagepool.cpp`, and `Test/staging-lifetime.sh` for
+the whole driver. Below, "stage" is the memory a command has from this pool.
 
 Read requests can share page ranges. Writes hold their entire 4 KiB page range exclusively, including 512-byte partial
 updates. Every data write uses FUA. The bitmap publisher can merge runs that have already completed data FUA, with
@@ -65,8 +76,7 @@ volatile fallback and flatten use the same paths and on-disk bytes in either mod
 
 An open read-write direct store uses 1 MiB stages by default in single-gate and concurrent modes.
 `data-store-large-io=0` selects 128 KiB stages explicitly.
-The driver allocates each stage before publication, aligned to 16 KiB, and falls back to 128 KiB per stage if allocation
-fails. The startup log reports how many large stages were allocated. NativeUfs checks every 4 KiB DMA address against
+NativeUfs checks every 4 KiB DMA address against
 the controller's reach and uses up to 64 PRDT entries of up to 256 KiB each. An ineligible 1 MiB mapping uses the
 existing 128 KiB subdivision and slot bounce as needed. A contiguous, fully present 4 MiB read or overwrite can use
 four data commands instead of 32. Write-through first-touch data uses FUA before bitmap FUA. In both direct modes, a bitmap update
@@ -101,7 +111,7 @@ Analysis: the maintainer's notes for the ufs-slots change (not in this repositor
 - `data-store-depth=N` (2..31, default 8): N stages, so up to N requests in flight. All N admit while NativeUfs's completion waits
   sleep on its proven interrupt (`native-ufs-irq=1`); while completions are polled (no switch, not proven, lost, storm) only
   `data-store-depth-poll=M` (default 8) admit, as every polled command keeps a core busy. Live: `machdep.piano_data_depth` (0 =
-  that automatic choice, 1..N fixed). The first eight admission stages can grow to 1 MiB.
+  that automatic choice, 1..N fixed).
 - `data-store-small-reserve=K` (default 4 while more than 8 stages are open, else 0): the top K open stages take only requests of
   one stage (128 KiB) or less, which take them first. Admission stays first come, first served among the requests that compete
   for the same stages; a small request on a reserved stage waits for no large one. Host test: of 6000 4 KiB reads beside 35
@@ -176,14 +186,14 @@ A request is served run by run: one command, wait, copy, next command. A single 
 commands, whatever the number of free transport slots, which is why one stream reaches about 1.1 to 1.3 GB/s while eight
 streams reach 3 GB/s. With 1 MiB stages and DMA reachability, the serial path can issue four commands.
 
-With the split armed, one request at a time gets N - 1 extra stages and keeps up to N commands in flight, started in
-order and collected in order. The run size is bounded by that request's admission stage and the extra lanes. It applies
+With the split armed, a request keeps up to N commands in flight, started in order and collected in order, each staged one in
+memory of its own from the pool. It applies
 to whole-page reads, cached overwrites and batch-mode first touches of more than one run. The write-through path never
 splits. An extra command takes a transport slot only when one is free; otherwise
 the request collects its oldest command first, and with nothing in flight it falls back to the serial call. Every command
 that was started is collected before the request completes. The request reports the bytes done before the first failure.
-A command that may still own a stage disables the split for the rest of the boot and quarantines the request's stage as
-before. Other concurrent requests are served as before, each with its own stage.
+A command that may still own its memory keeps it, and its lane set is not used again; with one set the split stays off for the
+rest of the boot. Other concurrent requests are served as before.
 
 `machdep.piano_data_io` adds `split` (commands in flight per request, 0 when off), `split_reqs` and `split_cmds`. It also
 reports `admits` and `depth_sum` for every mode: their deltas over an interval give the mean number of Data requests in

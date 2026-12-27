@@ -25,6 +25,7 @@
 #include "DirectAsync.h"
 #include "BatchPublish.h"
 #include "SplitDirect.h"
+#include "StagePool.h"
 #include "PipelineDirect.h"
 #include "DataIoLine.h"
 #include "VolatileLog.h"
@@ -229,7 +230,10 @@ class NativeRamBlock : public IOBlockStorageDevice {
     void release() const {
       if (data) IOFreeAligned(data, pages * persist::kBlock);
     }
-  } stages[DirectAdmission::kMaxDepth];    // setup and serial I/O use stage zero; data-store-depth=N allocates N
+  } setup;   // the store's set-up, and the serial path when the pool below has no memory; released once it has
+  // Every request's staging memory (StagePool.h), guarded by the gate.
+  DirectStagePool staging;
+  uint32_t stageCap = kDirectStagePages;   // the longest staged command
   bool storeAttached = false;
   // UniXNU-piano: a system sleep (native-ufs-suspend=1): off syncs the store and holds new requests, on releases them (PowerHold.h).
   DataPowerHold power;
@@ -252,13 +256,13 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t *batchSnapshot = nullptr;
   bool batchSnapshotLive = false;
   uint64_t batchLimitFlushes = 0;
-  // data-store-split=N (SplitDirect.h): N - 1 extra stages for the one request at a time that runs N commands in flight.
+  // data-store-split=N (SplitDirect.h): one request runs up to N commands in flight, each staged one in memory of its own (StagePool.h).
   // UniXNU-piano 2026-11-29 (ufs-slots): data-store-split-streams=S (1..8, default 1): S requests may split at once, each with a lane
-  // set of its own (before: one, `splitBusy`). A set whose command may still own a stage is never lent again.
+  // set of its own (before: one, `splitBusy`). A set whose command may still own its memory or record is never lent again.
   static constexpr unsigned kMaxSplitSets = 8;
   // Each set is allocated on its own (the disk object must stay below kalloc's 16 KiB safe size).
   struct SplitSet {
-    Stage stages[DirectSplit::kMaxLanes - 1];
+    DirectStagePool::Lease stages[DirectSplit::kMaxLanes];
     struct native_ufs_store_op ops[DirectSplit::kMaxLanes];
   };
   SplitSet *splitSet[kMaxSplitSets] = {};
@@ -306,6 +310,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   // The limit is live (machdep.piano_data_pipeline, 0..pipelineMax) once the boot argument is present.
   DirectPipeline pipeline;
   struct native_ufs_store_op *pipelineOps = nullptr;   // kMaxDepth of them, allocated when the pipeline is armed
+  DirectStagePool::Lease pipelineStage[DirectAdmission::kMaxDepth];   // each pending write's, from its start to its collection
   unsigned pipelineMax = 0;
   struct sysctl_oid pipelineOid = {};
   bool pipelineSysctlRegistered = false;
@@ -443,8 +448,8 @@ public:
     IOLog("NativeRamBlock: flatten: seed %s, %llu of %llu pages present; writing the seed's other pages into the store\n",
           ours, overlay.present, overlay.pages);
     StoreOps ops;
-    int result = isBig ? overlay.flatten(ops, big, buffer ? buffer : stages[0].data, runPages, &written)
-                       : overlay.flatten(ops, sparse, buffer ? buffer : stages[0].data, runPages, &written);
+    int result = isBig ? overlay.flatten(ops, big, buffer ? buffer : setup.data, runPages, &written)
+                       : overlay.flatten(ops, sparse, buffer ? buffer : setup.data, runPages, &written);
     if (buffer) IOFree(buffer, kFlattenPages * persist::kBlock);
     native_data_persist_flattened = written;
     native_data_persist_present = overlay.present;
@@ -500,7 +505,7 @@ public:
         native_data_persist_first_lba = first;
         uint64_t bb = persist::bitmapBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
-        stages[0] = Stage::allocate();
+        setup = Stage::allocate();
         StoreOps ops;
         if (gStoreTrace) ops.traceBitmap = bb;
         storeTrace("window open at LBA %llu; opening the store (%s, data-store-replace %#x, sheng-data-reset %d)", first,
@@ -510,8 +515,8 @@ public:
         const uint64_t requested = bindRequested();
         const uint64_t bind = requested ? requested : first;
         const auto policy = resumeOnly ? persist::OpenPolicy::ResumeOnly : persist::OpenPolicy::Normal;
-        const auto result = overlayBits && stages[0].data
-          ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, stages[0].data, discardRequested(), replaceRequested(),
+        const auto result = overlayBits && setup.data
+          ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, setup.data, discardRequested(), replaceRequested(),
                          bind, first, policy)
           : persist::Open::Failed;
         IOLog("NativeRamBlock: store window at LBA %llu (data-store-lba source=%s), store %s\n", first,
@@ -575,7 +580,7 @@ public:
               return true;
             }
           } load = { this };
-          if (overlay.forEachPresent(ops, load, stages[0].data, kDirectStagePages)) {
+          if (overlay.forEachPresent(ops, load, setup.data, kDirectStagePages)) {
             native_data_persist_state = mode == 1 ? 6 : 2;
             native_ram_block_resident_bytes = sparse.resident;
           } else {
@@ -849,8 +854,8 @@ bool NativeRamBlock::start(IOService *provider)
   return true;
 }
 
-// Store setup precedes publication. Keep the setup stage in slot zero if it cannot be enlarged.
-// The larger stage requires tracked I/O so an outstanding DMA can quarantine its allocation.
+// Store setup precedes publication. From here on staging memory comes from one pool (StagePool.h), with tracked I/O so an
+// outstanding DMA can quarantine what it may still own.
 void NativeRamBlock::configureDirect()
 {
   if (!direct) return;
@@ -894,34 +899,22 @@ void NativeRamBlock::configureDirect()
   if (!arm && cache != 1 && !largeIO) return;
   auto *lock = IOLockAlloc();
   if (!lock) return;
-  unsigned wideStages = 0, largeStages = 0, laneStages = 0;
-  if (largeIO) {
-    Stage expanded = Stage::allocate(DirectSplit::kUfsMaxLendablePages);
-    if (!expanded.data) expanded = Stage::allocate(kDirectLargeStagePages);
-    if (expanded.data) {
-      stages[0].release();
-      stages[0] = expanded;
-      if (expanded.pages == DirectSplit::kUfsMaxLendablePages) ++wideStages;
-      else ++largeStages;
-    }
-  }
-  const unsigned largeCount = daily.daily && daily.pipeline > DirectAdmission::kDepth ? daily.pipeline : DirectAdmission::kDepth;
-  constexpr uint32_t admissionLanePages = kDirectLargeStagePages / 2;
-  unsigned count = 1;
-  for (; arm && count < depthWanted; ++count) {
-    Stage &next = stages[count];
-    if (largeIO && count < largeCount) next = Stage::allocate(kDirectLargeStagePages);
-    if (next.data) ++largeStages;
-    else if (largeIO && daily.daily) {
-      next = Stage::allocate(admissionLanePages);
-      if (next.data) ++laneStages;
-    }
-    if (!next.data) next = Stage::allocate();
+  // One serial request at a time needs one chunk.
+  for (unsigned k = 0; k < (arm ? DirectStagePool::kChunks : 1); ++k) {
+    const Stage next = Stage::allocate(DirectStagePool::kChunkPages);
     if (!next.data) break;
+    staging.add(next.data);
   }
-  if (largeIO)
-    IOLog("NativeRamBlock: Data stages: %u at 4096 KiB, %u at 1024 KiB, %u at 512 KiB, %u at 128 KiB\n",
-          wideStages, largeStages, laneStages, count - wideStages - largeStages - laneStages);
+  if (!staging.chunks) {   // the single gate and the set-up's stage, as during the set-up
+    IOLockFree(lock);
+    IOLog("NativeRamBlock: no staging memory; Data I/O stays serial\n");
+    return;
+  }
+  setup.release();
+  setup = Stage();
+  stageCap = largeIO ? kDirectLargeStagePages : kDirectStagePages;
+  const unsigned count = arm ? depthWanted : 1;
+  IOLog("NativeRamBlock: Data staging memory: %u KiB for %u admitted requests\n", staging.units() * kDirectStagePages * 4, count);
   // Arm the live switch without parallel I/O during the initial mount and serial control.
   const bool startParallel = requested == 1;
   admission.configure(count, startParallel);
@@ -934,7 +927,7 @@ void NativeRamBlock::configureDirect()
   writeBack = cache == 1;
   largeDirectIO = largeIO;
   // Both default off. The batch mode needs the write-back fences and has no worker-queue variant; the split needs
-  // concurrent admission (a request with its own stage) and at least one extra stage.
+  // concurrent admission.
   if (batchRequest == 1) {
     const uint64_t bitmapBlocks = persist::bitmapBlocks(overlay.pages);
     auto *dirty = writeBack && queueRequest != 1 ? static_cast<uint8_t *>(IOMallocZero(DirectBatch::dirtyBytes(bitmapBlocks))) : nullptr;
@@ -953,40 +946,23 @@ void NativeRamBlock::configureDirect()
     uint32_t streams = daily.streams;
     PE_parse_boot_argn("data-store-split-streams", &streams, sizeof streams);
     if (streams < 1 || streams > kMaxSplitSets) streams = 1;
-    unsigned extra = 0, sets = 0;
+    unsigned sets = 0;
     uint32_t laneCapacity = DirectSplit::kUfsMaxLendablePages / splitRequest;
-    if (laneCapacity > kDirectLargeStagePages) laneCapacity = kDirectLargeStagePages;
+    if (laneCapacity > stageCap) laneCapacity = stageCap;
     if (laneCapacity < kDirectStagePages) laneCapacity = kDirectStagePages;
-    uint32_t pages = laneCapacity;
     for (; sets < streams; ++sets) {
-      unsigned got = 0;
       if (!(splitSet[sets] = static_cast<SplitSet *>(IOMallocZero(sizeof(SplitSet))))) break;
-      for (unsigned k = 0; k < DirectSplit::kMaxLanes - 1; ++k) splitSet[sets]->stages[k] = Stage();
-      const unsigned wanted = sets ? extra : splitRequest - 1;
-      for (; got < wanted; ++got) {
-        Stage &next = splitSet[sets]->stages[got];
-        if (largeIO && laneCapacity > kDirectStagePages) next = Stage::allocate(laneCapacity);
-        if (!next.data) next = Stage::allocate();
-        if (!next.data) break;
-      }
-      if (!sets) extra = got;
-      if (got < extra || !got) {   // a short set is not used (every set has the first set's lanes)
-        for (unsigned k = 0; k < got; ++k) splitSet[sets]->stages[k].release();
-        IOFree(splitSet[sets], sizeof(SplitSet));
-        splitSet[sets] = nullptr;
-        break;
-      }
-      pages = DirectSplit::lanePages(splitSet[sets]->stages, extra, pages);
+      for (auto &stage : splitSet[sets]->stages) stage = DirectStagePool::Lease();
     }
-    splitLanes = extra ? extra + 1 : 0;
+    splitLanes = sets ? splitRequest : 0;
     splitSets = splitLanes ? sets : 0;
     splitLimit = splitSets;
     uint32_t zero = daily.zeroCopy;
     PE_parse_boot_argn("data-store-zero-copy", &zero, sizeof zero);
     zeroCopyOn = splitLanes && (zero == 1 || zero == 2) ? zero : 0;
-    splitPages = pages;
+    splitPages = laneCapacity;
     IOLog("NativeRamBlock: Data split armed: up to %u commands of at most %u KiB in flight per request, %u such requests at once\n",
-          splitLanes, pages * 4, splitSets);
+          splitLanes, splitPages * 4, splitSets);
   }
   // Default off. The pipeline needs concurrent admission (a request with its own stage and range), the write-back fences, and
   // two stages that never hold a pending write. data-store-pipeline=0 only registers the live switch.
@@ -1194,6 +1170,10 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
                  finished = disk.queueFinished, callbacks = disk.queueCallbacks, ioTicks = disk.queueIOTicks,
                  callbackTicks = disk.queueCompletionTicks;
   const VolatileStatus vol(disk.vol.resident, disk.pool);
+  constexpr unsigned unitKiB = DirectStagePool::kUnitPages * 4;
+  const unsigned stagingKiB = disk.staging.units() * unitKiB, stagingLent = disk.staging.used * unitKiB,
+                 stagingPeak = disk.staging.peak * unitKiB;
+  const uint64_t stagingWaits = disk.staging.waits;
   env.unlock();
   uint32_t ufsSlots = 0, ufsPeak = 0;
   uint64_t ufsWaits = 0;
@@ -1256,7 +1236,8 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
            us(largeQueueTicks), largePeak, largePublishes, __atomic_load_n(&disk.zeroCopyOn, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.zeroCopyCommands, __ATOMIC_RELAXED),
            vol.pages, vol.pages / 256, vol.held, vol.peak, vol.budget, vol.unmapped, vol.noSpace, vol.noMemory,
-           vol.waits, vol.failures, vol.ready, vol.reserve, vol.fallbacks, vol.exhausted, state);
+           vol.waits, vol.failures, vol.ready, vol.reserve, vol.fallbacks, vol.exhausted,
+           stagingKiB, stagingLent, stagingPeak, stagingWaits, state);
   const int error = SYSCTL_OUT(req, line, strlen(line) + 1);
   IOFree(line, PIANO_DATA_IO_LINE_MAX);
   return error;
@@ -1401,8 +1382,7 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
     return kIOReturnNotReady;
   }
   DirectAdmission::Request *owner = &request;
-  const uint32_t runPages = slot >= 0 ? DirectSplit::runPagesFor(DirectSplit::lanePages(&stages[slot], 1, splitPages), bytes,
-                                                               splitLanes) : 0;
+  const uint32_t runPages = slot >= 0 ? DirectSplit::runPagesFor(splitPages, bytes, splitLanes) : 0;
   const bool canSplit = slot >= 0 && !request.exclusive && !asyncEnabled && (!write || writeBack) &&
                         DirectSplit::worthwhile(offset, bytes, runPages, splitLanes);
   const int splitPreset = canSplit ? splitTake() : -1;
@@ -1435,7 +1415,7 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
     ++largeInline;
   }
   if (splitPreset < 0 && slot >= 0 && pipeline.armed() && write && !request.exclusive && writeBack && !asyncEnabled &&
-      DirectPipeline::fits(offset, bytes, stages[slot].pages)) {
+      DirectPipeline::fits(offset, bytes, stageCap)) {
     const int piped = pipelineWrite(env, request, static_cast<unsigned>(slot), buffer, bytes);
     if (piped == 1) {
       env.unlock();
@@ -1458,20 +1438,24 @@ IOReturn NativeRamBlock::serveExperiment(IOMemoryDescriptor *buffer, uint64_t of
 // data-store-pipeline (PipelineDirect.h): the store side of a pipelined write and of its collection.
 struct NativeRamBlock::PipelineOps {
   NativeRamBlock &disk;
+  DirectEnv &env;
   IOMemoryDescriptor *buffer = nullptr;   // submit only
   bool broken() const { return disk.writeState.failed(); }
   bool present(uint64_t page) const { return directPagePresent(disk.overlay, page); }
   bool batching() const { return disk.batch.armed(); }
   int begin(unsigned slot, uint64_t first, uint32_t pages) {
     const uint64_t bytes = static_cast<uint64_t>(pages) * 4096;
-    if (!buffer || buffer->readBytes(0, disk.stages[slot].data, bytes) != bytes) return 0;
+    if (!buffer || buffer->readBytes(0, disk.pipelineStage[slot].data, bytes) != bytes) return 0;
     disk.writeState.markCached();   // before submission, as every cached write
     // flag 8 (ufs-defaults): detached: nobody waits for this command until it is reaped (auto spin's "in flight" leaves it out)
-    return native_ufs_store_begin(persist::pageBlock(disk.overlay.pages, first), pages, disk.stages[slot].data, 1 | 8,
+    return native_ufs_store_begin(persist::pageBlock(disk.overlay.pages, first), pages, disk.pipelineStage[slot].data, 1 | 8,
                                   &disk.pipelineOps[slot]);
   }
   bool end(unsigned slot, bool *live) {
     const bool ok = native_ufs_store_end(&disk.pipelineOps[slot], live);
+    env.lock();
+    disk.staging.give(env, disk.pipelineStage[slot], *live);
+    env.unlock();
     __atomic_fetch_add(&disk.cachedWrites, 1, __ATOMIC_RELAXED);
     return ok;
   }
@@ -1489,9 +1473,14 @@ struct NativeRamBlock::PipelineOps {
 int NativeRamBlock::pipelineWrite(DirectEnv &env, DirectAdmission::Request &request, unsigned slot, IOMemoryDescriptor *buffer,
                                   uint64_t bytes)
 {
-  PipelineOps ops{*this, buffer};
+  // Its memory stays lent past its completion, so only what is to spare; otherwise the ordinary path, which can wait.
+  if (!(pipelineStage[slot] = staging.take(static_cast<uint32_t>(bytes / persist::kBlock), true))) return 0;
+  PipelineOps ops{*this, env, buffer};
   const int piped = pipeline.submit(env, admission, ops, slot, request);
-  if (piped != 1) return piped;
+  if (piped != 1) {
+    staging.give(env, pipelineStage[slot], false);
+    return piped;
+  }
   directWriteAccounting(bytes, true);
   __atomic_fetch_add(&native_ram_block_writes, 1, __ATOMIC_RELAXED);
   // The fence of a due publication reaps this entry with every other one before its sync.
@@ -1502,7 +1491,7 @@ int NativeRamBlock::pipelineWrite(DirectEnv &env, DirectAdmission::Request &requ
 // With the gate (released while the command is awaited): collect the oldest pending pipelined write.
 bool NativeRamBlock::reapPending(DirectEnv &env)
 {
-  PipelineOps ops{*this};
+  PipelineOps ops{*this, env};
   return pipeline.reap(env, admission, ops);
 }
 
@@ -1696,6 +1685,17 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
                                                            uint64_t offset, uint64_t bytes, bool publish, int splitPreset)
 {
   const bool serial = slot == DirectAdmission::kSerial, write = request.write;
+  const uint32_t runPages = DirectSplit::runPagesFor(splitPages, bytes, splitLanes);
+  const bool maySplit = splitLanes > 1 && slot >= 0 && !request.exclusive && !asyncEnabled &&
+                        DirectSplit::worthwhile(offset, bytes, runPages, splitLanes);
+  // The request's staging memory, taken here unless it may split: then each staged run takes its own. Serial mode begins behind a
+  // fence, so its memory is back and nothing waits.
+  DirectStagePool::Lease scratch;
+  auto takeScratch = [&] {
+    const uint64_t pages = (offset % persist::kBlock + bytes + persist::kBlock - 1) / persist::kBlock;
+    scratch = staging.takeWaiting(env, pages < stageCap ? static_cast<uint32_t>(pages) : stageCap);
+  };
+  if (slot != DirectAdmission::kNoStage && !maySplit) takeScratch();
   if (slot >= 0) env.unlock();
 
   struct BufferOps {
@@ -1706,7 +1706,7 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
   struct TrackedStore {
     NativeRamBlock &disk;
     bool writeRequest, serial, liveDMA = false, liveBitmap = false, liveClient = false;
-    uint32_t clientLanes = 0;
+    uint32_t clientLanes = 0, liveLanes = 0;   // lanes reading into the caller's pages; lanes whose stage a command may still own
     bool read(uint64_t block, uint32_t n, void *dst) {
       __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED);
       const bool preferred = disk.asyncEnabled && !serial && !writeRequest;
@@ -1764,7 +1764,7 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       const uint32_t bit = 1U << lane;
       if (live) {
         if (clientLanes & bit) liveClient = true;
-        else liveDMA = true;
+        else { liveDMA = true; liveLanes |= bit; }
       }
       clientLanes &= ~bit;
       if (!ok && (writeRequest || disk.writeBack)) disk.writeState.fail();
@@ -1797,11 +1797,32 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       if (lanesInFlight) --lanesInFlight;
       const bool ok = native_ufs_store_end(&ops[lane], &live);
       __atomic_fetch_add(&disk.cachedWrites, 1, __ATOMIC_RELAXED);
-      if (live) liveDMA = true;
+      if (live) { liveDMA = true; liveLanes |= 1U << lane; }
       if (!ok) disk.writeState.fail();
       return ok;
     }
   } store{*this, write, serial};
+  // SplitDirect.h's Stages: the lanes' memory, in the set lent to this request.
+  struct LaneStages {
+    NativeRamBlock &disk;
+    DirectEnv &env;
+    TrackedStore &store;
+    DirectStagePool::Lease *lease = nullptr;
+    uint8_t *take(unsigned lane, uint32_t *pages, bool wait) {
+      env.lock();
+      lease[lane] = wait ? disk.staging.takeWaiting(env, *pages) : disk.staging.take(*pages, true);
+      env.unlock();
+      if (lease[lane]) *pages = lease[lane].pages;
+      return lease[lane].data;
+    }
+    uint8_t *data(unsigned lane) const { return lease[lane].data; }
+    void give(unsigned lane, bool synchronous) {
+      const bool live = synchronous ? store.liveDMA : store.liveLanes >> lane & 1;
+      env.lock();
+      disk.staging.give(env, lease[lane], live);
+      env.unlock();
+    }
+  } lanes{*this, env, store};
 
   uint64_t actual = 0;
   bool storeError = false, cachedWrite = false, batchWrite = false;
@@ -1809,9 +1830,7 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     __atomic_fetch_add(&forcedWrites, 1, __ATOMIC_RELAXED);
     if (slot != DirectAdmission::kNoStage && writeState.dirty()) flushWriteBack();
   }
-  if (slot != DirectAdmission::kNoStage && (!write || !writeState.failed()) &&
-      (!serial || !(admission.quarantined & 1))) {
-    const Stage &scratch = stages[serial ? 0 : slot];
+  if ((maySplit || scratch) && (!write || !writeState.failed())) {
     CachedOverwrite<TrackedStore> cached{overlay, store};
     cachedWrite = writeBack && cached.eligible(request);
     // Batch mode: every other write (a clear page in its range, or a forced write) is cached data plus live bits, never
@@ -1820,24 +1839,23 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     BatchFirstTouch<TrackedStore> touched{overlay, batch, writeState, store};
     // One request at a time may run several commands in flight: reads, cached overwrites and batch-mode first touches of
     // whole pages. The write-through path (data FUA, then bitmap FUA) never splits.
-    uint8_t *lanes[DirectSplit::kMaxLanes] = {scratch.data};
     const uint32_t zeroCopyMode = __atomic_load_n(&zeroCopyOn, __ATOMIC_RELAXED);
     const bool zeroCopyArmed = zeroCopyMode && !write;
-    // Only this request's admission stage joins the extra lanes. The other
-    // admission stages can be smaller without limiting this request.
-    const uint32_t lanePages = DirectSplit::lanePages(&scratch, 1, splitPages);
-    const uint32_t runPages = DirectSplit::runPagesFor(lanePages, bytes, splitLanes);
     int splitIndex = -1;
-    const bool split = splitLanes > 1 && slot >= 0 && !request.exclusive && (!write || cachedWrite || batchWrite) &&
-                       !asyncEnabled && DirectSplit::worthwhile(offset, bytes, runPages, splitLanes) &&
+    const bool split = maySplit && (!write || cachedWrite || batchWrite) &&
                        (splitIndex = splitPreset >= 0 ? splitPreset : splitTake()) >= 0;
     // ufs-qos: a set reserved at the hand-off that this request turned out not to use goes back.
     if (splitPreset >= 0 && !split) splitGive(splitPreset, false);
     if (split) {
-      for (unsigned k = 1; k < splitLanes; ++k) lanes[k] = splitSet[splitIndex]->stages[k - 1].data;
+      lanes.lease = splitSet[splitIndex]->stages;
       store.ops = splitSet[splitIndex]->ops;
       store.client = buffer;
       __atomic_fetch_add(&splitRequests, 1, __ATOMIC_RELAXED);
+    }
+    if (maySplit && !split) {   // no lane set was free, or a write that keeps its serial order
+      env.lock();
+      takeScratch();
+      env.unlock();
     }
     const bool zeroCopy = split && zeroCopyArmed;
     auto serve = [&](const auto &seed) {
@@ -1856,10 +1874,10 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       ConcurrentDirect<DirectEnv, TrackedStore> path{overlay, commits, env, store, scratch.data, serial};
       return directDiskIOWithPolicy(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError, path);
     };
-    actual = isBig ? serve(big) : serve(sparse);
+    if (split || scratch) actual = isBig ? serve(big) : serve(sparse);
     if (split) {
-      // A command that may still own a stage: that set's extra stages are never lent again (the request's own stage is
-      // quarantined by admission below); with one set the split stays off for the rest of the boot.
+      // A command that may still own a stage may own its record: that set is never lent again (the stage stays lent too, StagePool.h);
+      // with one set the split stays off for the rest of the boot.
       splitGive(splitIndex, store.liveDMA);
     }
     // A forced write is durable when it completes: this request owns the whole disk, so the sync covers its data and
@@ -1884,11 +1902,13 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
 
   if (serial) {
     admission.peak = 1;
+    staging.give(env, scratch, store.liveDMA);
     if (store.liveDMA && !store.liveBitmap) admission.quarantined |= 1;
     if (store.liveBitmap) keepLegacyBitmap = true;
     if (write && actual) __atomic_store_n(&native_data_persist_present, overlay.present, __ATOMIC_RELAXED);
   } else if (slot >= 0) {
     env.lock();
+    staging.give(env, scratch, store.liveDMA);
     admission.give(env, static_cast<unsigned>(slot), store.liveDMA);
   }
   // A worker of data-store-async-large passes publish false: a fence there could wait for a request queued for that very worker.
@@ -2018,8 +2038,8 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       store.runtimeBitmap = persist::bitmapBlocks(overlay.pages);
       store.bitmapPublications = &bitmapPublications;
       if(write && directFailed)actual=0;
-      else actual=isBig?directDiskIO(big,overlay,store,stages[0].data,kDirectStagePages,write,block*512,bytes,bops,&storeError)
-                       :directDiskIO(sparse,overlay,store,stages[0].data,kDirectStagePages,write,block*512,bytes,bops,&storeError);
+      else actual=isBig?directDiskIO(big,overlay,store,setup.data,kDirectStagePages,write,block*512,bytes,bops,&storeError)
+                       :directDiskIO(sparse,overlay,store,setup.data,kDirectStagePages,write,block*512,bytes,bops,&storeError);
       if(storeError){
         if(write)directFailed=true;
         native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
@@ -2030,7 +2050,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     }
     if(!direct && write && actual==bytes && overlay.active && !overlay.readOnly){
       StoreOps store;
-      uint8_t *scratch=stages[0].data;
+      uint8_t *scratch=setup.data;
       uint64_t firstPage=block*512/4096,lastPage=(block*512+bytes-1)/4096;
       for(uint64_t i=firstPage;i<=lastPage && overlay.active;){
         uint32_t n=0;
@@ -2341,13 +2361,10 @@ void NativeRamBlock::free()
 {
   if (overlayBits && !keepLegacyBitmap) IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock);
   // A stage the controller may still own stays wired until reboot, like the transport's poisoned slots.
-  for (unsigned i = 0; i < DirectAdmission::kMaxDepth; ++i)
-    if (!(admission.quarantined & (1U << i))) stages[i].release();
+  staging.release([](uint8_t *chunk) { Stage{chunk, DirectStagePool::kChunkPages}.release(); });
+  setup.release();
   for (unsigned set = 0; set < kMaxSplitSets; ++set)
-    if (splitSet[set] && !(splitSetQuarantined & (1U << set))) {
-      for (auto &stage : splitSet[set]->stages) stage.release();
-      IOFree(splitSet[set], sizeof(SplitSet));
-    }
+    if (splitSet[set] && !(splitSetQuarantined & (1U << set))) IOFree(splitSet[set], sizeof(SplitSet));
   if (pipelineOps) IOFree(pipelineOps, sizeof(struct native_ufs_store_op) * DirectAdmission::kMaxDepth);
   if (batch.dirty) IOFree(batch.dirty, DirectBatch::dirtyBytes(batch.blocks));
   if (batchSnapshot && !batchSnapshotLive) IOFreeAligned(batchSnapshot, persist::kBlock);

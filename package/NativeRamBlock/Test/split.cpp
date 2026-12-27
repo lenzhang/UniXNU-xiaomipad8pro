@@ -151,6 +151,20 @@ struct Store {
   }
 };
 
+// SplitDirect.h's Stages over one array for each lane. The pool itself: stagepool.cpp.
+struct Lanes {
+  uint8_t *memory[DirectSplit::kMaxLanes] = {};
+  uint32_t pages = 0;
+  uint32_t held = 0;
+  uint8_t *take(unsigned lane, uint32_t *n, bool) {
+    assert(!(held >> lane & 1) && *n <= pages);
+    held |= 1U << lane;
+    return memory[lane];
+  }
+  uint8_t *data(unsigned lane) const { assert(held >> lane & 1); return memory[lane]; }
+  void give(unsigned lane, bool) { assert(held >> lane & 1); held &= ~(1U << lane); }
+};
+
 struct Disk {
   persist::Overlay ov;
   std::vector<uint8_t> bits = std::vector<uint8_t>(kBitmapBlocks * kBlock), dirty = std::vector<uint8_t>(DirectBatch::dirtyBytes(kBitmapBlocks));
@@ -158,7 +172,7 @@ struct Disk {
   Store store;
   Seed seed;
   std::vector<std::vector<uint8_t>> stages;
-  uint8_t *lanes[DirectSplit::kMaxLanes] = {};
+  Lanes lanes;
 
   explicit Disk(uint32_t stagePages, unsigned laneCount = DirectSplit::kMaxLanes) {
     ov.pages = kPages;
@@ -168,8 +182,9 @@ struct Disk {
     batch.configure(dirty.data(), kBitmapBlocks, 0);
     for (unsigned k = 0; k < laneCount; ++k) {
       stages.emplace_back((uint64_t) stagePages * kBlock, 0xaa);
-      lanes[k] = stages.back().data();
+      lanes.memory[k] = stages.back().data();
     }
+    lanes.pages = stagePages;
   }
   Block &setPage(uint64_t page) {
     bits[page >> 3] |= uint8_t(1 << (page & 7));
@@ -188,6 +203,12 @@ struct Disk {
   }
   uint64_t io(bool split, unsigned laneCount, uint32_t stagePages, bool write, uint64_t offset, Buffer &buffer, bool *error,
               unsigned zeroCopyMode = 0) {
+    const uint64_t done = serve(split, laneCount, stagePages, write, offset, buffer, error, zeroCopyMode);
+    assert(!lanes.held);   // whatever failed, every lane's memory is back
+    return done;
+  }
+  uint64_t serve(bool split, unsigned laneCount, uint32_t stagePages, bool write, uint64_t offset, Buffer &buffer, bool *error,
+                 unsigned zeroCopyMode) {
     const uint64_t length = buffer.data.size();
     DirectAdmission::Request range(offset, length, true);
     CachedOverwrite<Store> cached{ov, store};
@@ -205,8 +226,8 @@ struct Disk {
     if (split)
       return DirectSplit::run(seed, ov, store, lanes, laneCount, runPages, write, offset, length, buffer, error, touched);
     if (!write || overwrite)
-      return directDiskIOWithPolicy(seed, ov, store, lanes[0], stagePages, write, offset, length, buffer, error, cached);
-    return directDiskIOWithPolicy(seed, ov, store, lanes[0], stagePages, write, offset, length, buffer, error, touched);
+      return directDiskIOWithPolicy(seed, ov, store, lanes.memory[0], stagePages, write, offset, length, buffer, error, cached);
+    return directDiskIOWithPolicy(seed, ov, store, lanes.memory[0], stagePages, write, offset, length, buffer, error, touched);
   }
 };
 
@@ -524,12 +545,13 @@ double modelled(bool write, unsigned laneCount, uint32_t stagePages, uint64_t by
   TimedBuffer buffer{timing};
   CachedOverwrite<TimedStore> cached{ov, store};
   std::vector<std::vector<uint8_t>> stages(DirectSplit::kMaxLanes, std::vector<uint8_t>((uint64_t) stagePages * kBlock));
-  uint8_t *lanes[DirectSplit::kMaxLanes];
-  for (unsigned k = 0; k < DirectSplit::kMaxLanes; ++k) lanes[k] = stages[k].data();
+  Lanes lanes;
+  lanes.pages = stagePages;
+  for (unsigned k = 0; k < DirectSplit::kMaxLanes; ++k) lanes.memory[k] = stages[k].data();
   bool error = false;
   const uint64_t done = laneCount > 1
     ? DirectSplit::run(seed, ov, store, lanes, laneCount, stagePages, write, 0, bytes, buffer, &error, cached)
-    : directDiskIOWithPolicy(seed, ov, store, lanes[0], stagePages, write, 0, bytes, buffer, &error, cached);
+    : directDiskIOWithPolicy(seed, ov, store, lanes.memory[0], stagePages, write, 0, bytes, buffer, &error, cached);
   assert(done == bytes && !error);
   return bytes / timing.now;   // bytes per microsecond = MB/s
 }
