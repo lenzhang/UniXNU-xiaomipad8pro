@@ -459,6 +459,71 @@ static Fixture sensorFixture(int rear)
                 fixture(kPianoFrontWidth, kPianoFrontHeight, kPianoFrontStride, kPianoCameraBGGR, 0);
 }
 
+// Offline only. Record the light and locked controls with the capture set.
+// Inputs are native unrotated Piano RAW10 payloads, no file headers. Ignore
+// line padding and any bytes after the last active group. Never log paths.
+static int readFlat(Fixture *f, const char *path)
+{
+  FILE *file = fopen(path, "rb");
+  if (!file) return 0;
+  const size_t bytes = (size_t)(f->h - 1) * f->stride + f->w / 4 * 5;
+  const size_t got = fread(f->raw, 1, bytes, file);
+  fclose(file);
+  return got == bytes;
+}
+
+static int sameFlat(const Fixture *a, const Fixture *b)
+{
+  for (unsigned y = 0; y < a->h; ++y)
+    if (memcmp(a->raw + (size_t)y * a->stride, b->raw + (size_t)y * b->stride, a->w / 4 * 5)) return 0;
+  return 1;
+}
+
+static int evaluateFlat(int argc, char **argv)
+{
+  if (argc < 7 || (strcmp(argv[2], "front") && strcmp(argv[2], "rear"))) {
+    fputs("usage: --evaluate-flat front|rear train.raw held1.raw held2.raw edges.raw\n", stderr);
+    return 1;
+  }
+  const int rear = !strcmp(argv[2], "rear");
+  Fixture frames[4] = {0};
+  PianoLiveRadial field;
+  FlatScore before, after;
+  unsigned excluded;
+  int status = 1;
+  for (unsigned i = 0; i < 4; ++i) {
+    frames[i] = sensorFixture(rear);
+    if (!readFlat(&frames[i], argv[i + 3])) {
+      fprintf(stderr, "Missing or short RAW10 input %u\n", i + 1);
+      goto done;
+    }
+    for (unsigned j = 0; j < i; ++j)
+      if (sameFlat(&frames[i], &frames[j])) {
+        fprintf(stderr, "Inputs %u and %u repeat the same active samples\n", j + 1, i + 1);
+        goto done;
+      }
+  }
+  if (!fitRadial(frames, &field, &excluded)) {
+    fputs("No usable radial fit on training data\n", stderr);
+    goto done;
+  }
+  if (!scoreRadial(frames + 1, frames + 2, frames + 3, NULL, &before) ||
+      !scoreRadial(frames + 1, frames + 2, frames + 3, &field, &after)) {
+    fputs("Missing held-out centre signal\n", stderr);
+    goto done;
+  }
+  printf("Candidate only: %s %ux%u Bayer %u, black %u, excluded %u black/saturated training sites\n",
+         rear ? "rear" : "front", field.width, field.height, field.bayer, kPianoLiveBlack, excluded);
+  for (unsigned i = 0; i < 4; ++i)
+    printf("  site %u r2 %.9g r4 %.9g\n", i, field.r2[i], field.r4[i]);
+  printScore("before", before);
+  printScore("after ", after);
+  status = 0;
+done:
+  for (unsigned i = 0; i < 4; ++i) dispose(&frames[i]);
+  return status;
+}
+
 static void seedFrame(Fixture *f, unsigned illuminant)
 {
   for (uint32_t y = 0; y < f->h; ++y)
@@ -658,6 +723,7 @@ static void benchmark(int rear)
 
 int main(int argc, char **argv)
 {
+  if (argc > 1 && !strcmp(argv[1], "--evaluate-flat")) return evaluateFlat(argc, argv);
   if (argc == 2 && !strcmp(argv[1], "--benchmark")) {
     assert(!pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0));
     benchmark(0);
