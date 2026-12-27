@@ -40,7 +40,8 @@ struct Model {
     unsigned locks=0,unlocks=0,depth=0,barriers=0,sleeps=0,delays=0,failWrite=0,failRead=0;
     uint32_t failReadReg=0xffffffffu;
     uint64_t clock=0;
-    uint32_t meInitWords[8]={};
+    uint32_t meInitWords[8]={},threads=A8XX_CP_THREAD_BOTH;
+    bool mayLeave=false;                                    /* the last packet was a yield, and both threads read it */
 } m;
 uint32_t pipeOf(uint32_t aperture) {return (aperture>>12)&0xf;}
 void execute(uint32_t from,uint32_t to)
@@ -53,8 +54,10 @@ void execute(uint32_t from,uint32_t to)
             const uint32_t opcode=(header>>16)&0x7fu,n=header&0x3fffu;
             if(opcode==A8XX_PM4_CP_SET_SECURE_MODE && ringMem[(i+1)&8191]==0)m.secure=false;
             if(opcode==A8XX_PM4_CP_ME_INIT) {m.meInit=true;for(uint32_t k=0;k<7 && k<n;++k)m.meInitWords[k]=ringMem[(i+1+k)&8191];}
+            if(opcode==A8XX_PM4_CP_THREAD_CONTROL && ringMem[(i+1)&8191]&3u)m.threads=ringMem[(i+1)&8191]&3u;
+            m.mayLeave=opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD && m.threads==A8XX_CP_THREAD_BOTH;
             count=1+n;
-        } else if((header>>28)==4u)count=1+(header&0x7fu);
+        } else if((header>>28)==4u) {count=1+(header&0x7fu);m.mayLeave=false;}
         i=(i+count)&8191;
     }
 }
@@ -366,7 +369,10 @@ int main()
         std::memset(page,0xee,sizeof(page));
         m.writes.clear();
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess && !cp.secure() && !m.secure && cp.pwrupPatched());
-        CHECK(((ringMem[10]>>16)&0x7fu)==0x66 && (ringMem[10]&0x3fffu)==1 && ringMem[11]==0 && r.writeIndex()==12);
+        CHECK(((ringMem[10]>>16)&0x7fu)==0x66 && (ringMem[10]&0x3fffu)==1 && ringMem[11]==0);
+        /* then the ring may be left: the pseudo registers with its record, and a chance to leave */
+        CHECK(((ringMem[12]>>16)&0x7fu)==0x5f && ringMem[13]==0 && ((ringMem[14]>>16)&0x7fu)==0x56);
+        CHECK(r.writeIndex()==14+NativeAdrenoRingSwitchWords+NativeAdrenoRingYieldWords && m.mayLeave);
         size_t at=0;
         CHECK(m.writes[at].reg==0x807 && m.writes[at].value==12 && m.writes[at].secure);
         ++at;
@@ -558,6 +564,8 @@ int main()
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess);
         const uint32_t one[1]={0x70100000u};uint32_t issued=0;
         CHECK(r.submit(one,1,&issued)==kIOReturnSuccess && issued==1);
+        /* An idle CP answers a request for another ring only after a yield: the self-test's streams have none (ringSubmit). */
+        CHECK(!m.mayLeave && r.rest()==kIOReturnSuccess && m.mayLeave && r.lastSubmitted()==1);
         CHECK(cp.haltSqe()==kIOReturnSuccess && cp.haltGbif(A830_T_GBIF_HALT_US)==kIOReturnSuccess);
         CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==1 && memptrs[1]==1);
         m.secure=true;m.rptr=m.wptr=0;
