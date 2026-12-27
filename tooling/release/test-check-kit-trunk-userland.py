@@ -8,11 +8,14 @@ staged in a freeze tree whose own freshness gate said "fresh", while the trunk h
 new default-on unit (piano-iconcache-sync)."""
 import hashlib
 import json
+import os
 import plistlib
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 CHECK = Path(__file__).resolve().parent / 'check-kit-trunk-userland.py'
 GIT = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false']
@@ -76,16 +79,16 @@ class Tree:
     def __init__(self, root):
         self.repo = root / 'repo'
         self.repo.mkdir()
-        subprocess.run([*GIT, '-C', self.repo, 'init', '-q'], check=True)
+        subprocess.run([*GIT, '-C', self.repo, 'init', '-q'], env=GIT_ENV, check=True)
 
     def commit(self, files, message):
         for name, data in files.items():
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data if isinstance(data, bytes) else data.encode())
-        subprocess.run([*GIT, '-C', self.repo, 'add', '-A'], check=True)
-        subprocess.run([*GIT, '-C', self.repo, 'commit', '-q', '-m', message], check=True)
-        return subprocess.check_output([*GIT, '-C', self.repo, 'rev-parse', 'HEAD'], text=True).strip()
+        subprocess.run([*GIT, '-C', self.repo, 'add', '-A'], env=GIT_ENV, check=True)
+        subprocess.run([*GIT, '-C', self.repo, 'commit', '-q', '-m', message], env=GIT_ENV, check=True)
+        return subprocess.check_output([*GIT, '-C', self.repo, 'rev-parse', 'HEAD'], env=GIT_ENV, text=True).strip()
 
 
 def make_kit(folder, rows, source_head=None):
@@ -106,7 +109,7 @@ def make_kit(folder, rows, source_head=None):
 
 def run(tree, kit, tip, *extra):
     return subprocess.run([sys.executable, str(CHECK), str(kit), '--tip', tip, '--repo', str(tree.repo), *extra],
-                          capture_output=True, text=True, timeout=120)
+                          env=GIT_ENV, capture_output=True, text=True, timeout=120)
 
 
 def main():

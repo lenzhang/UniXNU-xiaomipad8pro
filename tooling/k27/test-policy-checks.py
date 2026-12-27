@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 PATCHES = HERE.parents[1] / 'patches/k27'
 
@@ -17,7 +19,7 @@ class PolicyChecks(unittest.TestCase):
     def test_patch_comparison_detects_crlf_in_host_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            subprocess.run(['git', 'init', '-q', tmp], env=GIT_ENV, check=True)
             relative = 'pexpert/arm/piano_bootargs_policy.h'
             patch, = PATCHES.glob('0066-*.patch')
             content = (HERE / 'piano-bootargs' / Path(relative).name).read_bytes()
@@ -25,7 +27,7 @@ class PolicyChecks(unittest.TestCase):
             for expected, data in ((0, content), (1, content.replace(b'\n', b'\r\n'))):
                 header.write_bytes(data)
                 result = subprocess.run([sys.executable, str(HERE / 'check-policy-header.py'), relative, str(header), str(patch)],
-                                        env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True, timeout=10)
+                                        env=dict(GIT_ENV, TMPDIR=tmp), capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected:
                     self.assertIn('does not give header.h byte for byte', result.stderr)
@@ -43,7 +45,7 @@ class PolicyChecks(unittest.TestCase):
             for expected, data in ((0, content), (1, content.replace(b'\n// Board ABI', b'\n// Board ABIx'))):
                 header.write_bytes(data)
                 result = subprocess.run([sys.executable, str(HERE / 'check-policy-header.py'), 'osfmk/arm64/piano_halt_trace.h',
-                                         str(header), str(patch)], env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True,
+                                         str(header), str(patch)], env=dict(GIT_ENV, TMPDIR=tmp), capture_output=True, text=True,
                                         timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected:
@@ -76,7 +78,7 @@ class PolicyChecks(unittest.TestCase):
                 'out = Path(sys.argv[-1])\nout.mkdir(parents=True, exist_ok=True)\n'
                 '(out / "contract_check.o").touch()\nraise SystemExit("stub compile failed after writing an object")\n')
             (root / 'python3').symlink_to(sys.executable)
-            env = dict(os.environ, CC=str(compiler), K27_KERNEL='', PATH=os.pathsep.join((tmp, os.environ['PATH'])))
+            env = dict(GIT_ENV, CC=str(compiler), K27_KERNEL='', PATH=os.pathsep.join((tmp, os.environ['PATH'])))
             result = subprocess.run(['bash', str(k27 / 'test-piano-pm.sh'), '--kext'], env=env,
                                     capture_output=True, text=True, timeout=15)
             self.assertNotEqual(result.returncode, 0, result.stdout)

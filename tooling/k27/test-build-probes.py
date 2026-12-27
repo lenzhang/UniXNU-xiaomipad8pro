@@ -111,7 +111,7 @@ class Fixture:
         self.write('tooling/k27/k27-sdk-env.sh', 'KERNEL=${K27_KERNEL:-}\nK27_BASE=${K27_KC:-}\nK27_HEADER_ROOT=$D/headers\n'
                                                  'K27_PRIVATE_HEADERS=\n')
         dropped = ('PIANO_', 'K27_', 'K273_', 'KC_', 'DESK_', 'GFX_', 'TURNIP_', 'ADRENO830_')
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith(dropped)}
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_') and not key.startswith(dropped)}
         # /opt/homebrew/bin is left out: a test that needs dtc or llvm brings its own.
         self.env.update(PATH=f'{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin', CALLS=str(self.calls), FIXTURE=str(self.root),
                         HOME=str(base), REAL_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE='1', PIANO_STOP_AFTER='kexts')

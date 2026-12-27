@@ -17,6 +17,8 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[2]
 PATCHES = ROOT / 'patches/k27'
 OPT_IN = 'piano-long-boot-args=1'
@@ -306,14 +308,14 @@ class PatchGuards(unittest.TestCase):
         gaps = (72, 84, 96) + tuple(range(106, 120)) + (173,)
         self.assertGreaterEqual(max(numbers, default=0), 77)
         self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in gaps])
-        result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], cwd=ROOT,
+        result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], env=GIT_ENV, cwd=ROOT,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_0077_build_requires_literal_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            subprocess.run(['git', 'init', '-q', root], check=True)
+            subprocess.run(['git', 'init', '-q', root], env=GIT_ENV, check=True)
             for relative in ('tooling/k273/prepare-k27-tree.sh', 'tooling/k27/k27-tree.sh', 'tooling/k27/probe.sh',
                              'tooling/repro/k27-inputs.py'):
                 dest = root / relative

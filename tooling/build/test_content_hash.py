@@ -14,18 +14,20 @@ from pathlib import Path
 
 import content_hash
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 CH = Path(__file__).resolve().parent / 'content_hash.py'
 
 
 def run_cli(cmd, *args, env=None):
-    environ = dict(os.environ)
+    environ = GIT_ENV.copy()
     environ.update(env or {})
     return subprocess.run([sys.executable, str(CH), cmd, *args], capture_output=True, text=True, env=environ)
 
 
 def git(root, *args):
     return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=Fixture',
-                                    '-c', 'user.email=fixture@example.test', *args], text=True).strip()
+                                    '-c', 'user.email=fixture@example.test', *args], env=GIT_ENV, text=True).strip()
 
 
 class ContentHash(unittest.TestCase):

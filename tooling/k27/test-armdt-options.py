@@ -14,6 +14,8 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = Path('patches/armdtplatform/0001-exclude-options-from-createNubs.patch')
 PREPARE = Path('tooling/k273/prepare-k27-tree.sh')
@@ -109,7 +111,7 @@ class ArmDTOptionsTests(unittest.TestCase):
         return path
 
     def git(self, cwd, *args):
-        return subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', *args],
+        return subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', *args], env=GIT_ENV,
                               cwd=cwd, check=True, text=True, capture_output=True, timeout=10).stdout.strip()
 
     def test_patch_and_publication(self):

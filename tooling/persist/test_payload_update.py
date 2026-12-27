@@ -11,6 +11,7 @@ import errno
 import copy
 import io
 import json
+import os
 import plistlib
 import shutil
 import struct
@@ -21,6 +22,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -667,10 +670,10 @@ class TestProjectPair(unittest.TestCase):
             (tree / f'scripts/ci/test-{name}.py').write_text('assert True\n')
         for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                                                    'commit', '-qm', 'fixture']):
-            subprocess.run(['git', *args], cwd=tree, check=True)
+            subprocess.run(['git', *args], env=GIT_ENV, cwd=tree, check=True)
 
         def run(script, *args, failure=None):
-            result = subprocess.run([sys.executable, '-B', script, *args], cwd=tree, capture_output=True, text=True)
+            result = subprocess.run([sys.executable, '-B', script, *args], env=GIT_ENV, cwd=tree, capture_output=True, text=True)
             if failure:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(failure, result.stderr)

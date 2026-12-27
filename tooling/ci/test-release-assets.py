@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 SCRIPT = Path(__file__).resolve().with_name('release-assets.sh')
 KERNEL = 'kernel-k27-native.macho'
 BINARIES = (KERNEL, 'kernel-k273-native.macho', 'piano-kexts.tar.gz')
@@ -73,7 +75,7 @@ class ReleaseAssets(unittest.TestCase):
         (self.assets / 'SHA256SUMS').write_text(self.build_sums)
 
     def git(self, *args):
-        subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(['git', *args], env=GIT_ENV, cwd=self.root, check=True, capture_output=True)
 
     def commit_recipes(self):
         self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
@@ -84,7 +86,7 @@ class ReleaseAssets(unittest.TestCase):
         self.commit_recipes()
 
     def release(self, allow_no_skill=False):
-        env = dict(os.environ, TAG='v-test', ALLOW_NO_SKILL='1' if allow_no_skill else '0')
+        env = dict(GIT_ENV, TAG='v-test', ALLOW_NO_SKILL='1' if allow_no_skill else '0')
         return subprocess.run(['bash', str(SCRIPT), self.assets.name, self.fd.name], cwd=self.root, env=env,
                               capture_output=True, text=True, timeout=15)
 

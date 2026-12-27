@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check the byte-for-byte copy of a host policy header added by a kernel patch (and changed by later ones, applied in order)."""
 import argparse
+import os
 import subprocess
 import tempfile
 from pathlib import Path
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 
 def body(data):
@@ -25,7 +28,7 @@ def main():
         # Keep Git in this scratch directory even when TMPDIR is inside a checkout.
         for patch in args.patch:
             result = subprocess.run(['git', f'--git-dir={root / ".git"}', 'apply', '--no-index',
-                                     f'--include={args.destination}', '--whitespace=nowarn', str(patch.resolve())],
+                                     f'--include={args.destination}', '--whitespace=nowarn', str(patch.resolve())], env=GIT_ENV,
                                     cwd=root, capture_output=True, text=True)
             if result.returncode:
                 raise SystemExit(f'{patch.name}: {result.stderr.strip()}')

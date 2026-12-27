@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -21,10 +22,8 @@ class Discovery(unittest.TestCase):
         root = Path(temp.name)
         self.main, self.work = root / 'main', root / 'linked tree'
         self.icons = self.main / 'private/assets/bootmenu-v4-icons'
-        self.env = dict(os.environ)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         self.env.pop('PIANO_PRIVATE_BOOTMENU_ICONS', None)
-        self.env.pop('GIT_DIR', None)
-        self.env.pop('GIT_WORK_TREE', None)
         subprocess.run(['git', 'init', '-q', self.main], check=True, env=self.env)
         git = ['git', '-C', self.main, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.org']
         subprocess.run([*git, 'commit', '-q', '--allow-empty', '-m', 'fixture'], check=True, env=self.env)
@@ -58,7 +57,7 @@ class Discovery(unittest.TestCase):
         self.assertIn('v4-logo-windows.png', result.stderr)
 
     def test_tracked_output_refused(self):
-        with self.assertRaisesRegex(ValueError, 'Git-ignored'):
+        with patch.dict(os.environ, self.env, clear=True), self.assertRaisesRegex(ValueError, 'Git-ignored'):
             private_output(PUBLIC.parent / 'picker_private_sprites.h')
 
     def test_partial_set_never_mixes_in_a_placeholder(self):
