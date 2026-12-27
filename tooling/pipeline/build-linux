@@ -66,7 +66,7 @@ def lacks():
     elif quiet('docker', 'info').returncode:
         yield 'docker: the daemon does not answer this user; `sudo usermod -aG docker $USER`, then log in again'
     elif quiet('docker', 'image', 'inspect', image()).returncode:
-        yield f'image: {image()} is not built yet; `build-linux --setup` or the first build makes it (about 8 GiB of downloads and objects)'
+        yield f'image: {image()} is not built yet; `build-linux --setup` or the first build makes it (about 4 GiB of downloads)'
     folder = next(p for p in (HOME, *HOME.parents) if p.exists())
     free = shutil.disk_usage(folder).free >> 30
     if free < DISK_GIB:
@@ -93,8 +93,8 @@ def lacks():
 
 def make_image():
     if quiet('docker', 'image', 'inspect', image()).returncode:
-        print(f'building {image()} (once; about 15 minutes)', flush=True)
-        subprocess.run(['docker', 'build', '--platform', 'linux/amd64', '--build-arg', f'JOBS={os.cpu_count()}', '-t', image(), LINUX], check=True)
+        print(f'building {image()} (once; about 4 GiB of downloads)', flush=True)
+        subprocess.run(['docker', 'build', '--platform', 'linux/amd64', '-t', image(), LINUX], check=True)
 
 
 def setup(store):
