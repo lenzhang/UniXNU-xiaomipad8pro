@@ -47,6 +47,14 @@ class Layouts(unittest.TestCase):
                 self.assertGreaterEqual(first, macos.first)
                 self.assertLessEqual(first + pad.window_blocks(pages // GIB) + pad.STORE_RESERVE - 1, macos.last)
 
+    def test_the_store_is_whole_mib(self):
+        """The volumes in the store are laid out in whole MiB (tooling/persist/volumes/system_disk.py geometry), which is asked only
+        after the partitions are erased."""
+        for name in layout.LAYOUTS:
+            for shared in (1, 3, 8):
+                new = layout.plan(self.table(), name, dict(shared=shared))
+                self.assertEqual(layout.pool(new.part('macos_data'))[1] % 256, 0)
+
     def test_back_to_the_factory_table(self):
         before = self.table()
         self.apply('android-linux-macos')
