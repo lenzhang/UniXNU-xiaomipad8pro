@@ -406,15 +406,16 @@ void recorded_after_pass(std::span<const uint8_t> library)
     require(!f.engine.write_pending(records), "nothing writes the commands yet");
     auto writes = encoder("pointer_store_fs");
     writes->draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
-    require(f.engine.submit_pipelined(f.engine.encode(*writes)) && f.engine.write_pending(records),
-            "the pass that writes them is on the GPU");
+    f.engine.submit_pipelined(f.engine.encode(*writes));
+    require(f.engine.submit_queued() && f.engine.write_pending(records), "the pass that writes them is on the GPU");
     auto reads = encoder("pointer_fs");
     reads->draw_recorded({records, 16, record_bytes}, {.reachable = std::make_shared<const std::vector<BufferView>>()});
     const auto commands = f.engine.encode(*reads);
     Recorded r;
     r.draw(DI_PT_TRILIST, 15, 1, 0, 0);
     std::memcpy(records.contents().data() + 16, r.bytes.data(), record_bytes);
-    require(f.engine.submit_pipelined(commands) && f.transport->in_flight_count() == 2, "both are, and the CPU waited for neither");
+    f.engine.submit_pipelined(commands);
+    require(f.engine.submit_queued() && f.transport->in_flight_count() == 2, "both are, and the CPU waited for neither");
     const auto draws = f.transport->take_draw_records();
     require(draws.size() == 2 && draws[1].vertices == 15, "the written command draws");
     while (f.transport->in_flight_count())
