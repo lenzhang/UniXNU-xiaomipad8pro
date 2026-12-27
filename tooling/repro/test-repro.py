@@ -2,7 +2,7 @@
 """Host tests of tooling/repro (no network, no tablet, no sudo; nothing from Apple needed):
 
   - pins.json is complete and agrees with the constants the build tools carry (ipsw-members.py's URL and components,
-    decompress-kernelcache.py's PIN, maint-session.py's maintenance image, make-systemos.sh's size);
+    maint-session.py's maintenance image, make-systemos.sh's size);
   - the pinned root layout and the reference manifest recompute to the recorded manifest sha256;
   - fetch-ipsw.py: --dry-run opens no socket; --check passes on matching files, fails closed on a changed byte, reports missing files;
     a real run stops before any download when the CDN's size or sha256 differ from the pins;
@@ -96,7 +96,8 @@ class Pins(unittest.TestCase):
         self.assertIn(PINS['ipsw']['url'].split('/')[-2], members)
         default = re.search(r"DEFAULT = \[(.*?)\]", members, re.S).group(1)
         self.assertEqual(sorted(re.findall(r"'([^']+)'", default)), sorted(m['component'] for m in PINS['members']))
-        self.assertIn(f"PIN = '{PINS['kernelcache']['sha256']}'", (D / 'tooling/k273/decompress-kernelcache.py').read_text())
+        self.assertNotIn(PINS['kernelcache']['sha256'],   # it is in the pins alone
+                         (D / 'tooling/k273/decompress-kernelcache.py').read_text())
         os_sha = PINS['root']['os_window']['sha256']
         self.assertEqual(os_sha, next(m for m in PINS['members'] if m['component'] == 'OS')['decrypted']['sha256'])
         self.assertIn(f"MAINT_IMAGE_SHA256 = '{PINS['maintenance_image']['sha256']}'",

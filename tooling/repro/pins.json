@@ -139,7 +139,7 @@
   "file": "kc/kc273-mac17j.bin",
   "size": 124518400,
   "sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
-  "note": "the IM4P payload decoded by /usr/bin/compression_tool (LZFSE): tooling/k273/decompress-kernelcache.py PIN; the UniXNU macos-27.3-26C5035r profile's [kernel.prelink] kernelcache_sha256"
+  "note": "the IM4P payload decoded by /usr/bin/compression_tool (LZFSE): tooling/k273/decompress-kernelcache.py; the UniXNU macos-27.3-26C5035r profile's [kernel.prelink] kernelcache_sha256"
  },
  "root": {
   "legacy_write": {

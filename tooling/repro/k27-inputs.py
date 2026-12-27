@@ -56,12 +56,13 @@ def kc_pin(pins, line):
 
 
 def load_kc_pins(line):
+    """pins.json; for the 27.3 line with the macOS build of K273_PINS (pins-BUILD.json) in place of its own."""
     pins = read_json(HERE / 'pins.json')
     if line == 'k273' and (override := os.environ.get('K273_PINS')):
         selected = read_json(Path(override))
         if selected.get('schema') != 1:
             raise ValueError(f'{override}: unsupported pins schema')
-        pins['kernelcache'] = selected['kernelcache']
+        pins.update(selected)
     return pins
 
 

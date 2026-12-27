@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The 27.3 line's KC base: kernelcache.release.mac17j (IM4P, LZFSE) -> the arm64e MH_FILESET Mach-O, checked against the pin.
 
-  decompress-kernelcache.py IN.im4p OUT.bin [--sha256 PIN]
+  decompress-kernelcache.py IN.im4p OUT.bin --sha256 PIN
 
-The pin is the UniXNU macOS 27.3 profile's [kernel.prelink] kernelcache_sha256 (the decompressed Mach-O). Same steps as UniXNU's
-scripts/unixnu/ipsw.py kernelcache(): the IM4P's payload, macOS compression_tool (LZFSE), the arm64 slice of a fat file.
+PIN is the SHA-256 of the decompressed Mach-O: [kernelcache] of the pins document of its macOS build (tooling/repro/pins*.json).
+Same steps as UniXNU's scripts/unixnu/ipsw.py kernelcache(): the IM4P's payload, macOS compression_tool (LZFSE), the arm64 slice
+of a fat file.
 """
 import argparse
 import hashlib
@@ -13,8 +14,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-PIN = 'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9'
 
 
 def der(data, at):
@@ -45,7 +44,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('input', type=Path)
     p.add_argument('output', type=Path)
-    p.add_argument('--sha256', default=PIN)
+    p.add_argument('--sha256', required=True)
     a = p.parse_args()
     payload = im4p_payload(a.input.read_bytes())
     with tempfile.TemporaryDirectory() as tmp:
@@ -63,7 +62,7 @@ def main():
     if data[:4] != b'\xcf\xfa\xed\xfe':
         sys.exit('not a 64-bit Mach-O')
     digest = hashlib.sha256(data).hexdigest()
-    if a.sha256 and digest != a.sha256:
+    if digest != a.sha256:
         sys.exit(f'sha256 {digest} differs from the pin {a.sha256}')
     a.output.write_bytes(data)
     kind, = struct.unpack_from('<I', data, 12)

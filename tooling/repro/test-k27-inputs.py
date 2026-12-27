@@ -247,6 +247,16 @@ class InputTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2, bad.stderr)
         self.assertIn('k27 Apple KC', bad.stderr)
 
+    def test_a_selected_build_brings_all_of_its_pins(self):
+        repro = Path(__file__).resolve().parent
+        selected = inputs.read_json(repro / 'pins-26c91.json')
+        with mock.patch.object(inputs, 'HERE', repro), \
+                mock.patch.dict(os.environ, K273_PINS=str(repro / 'pins-26c91.json')):
+            k273, k27 = inputs.load_kc_pins('k273'), inputs.load_kc_pins('k27')
+        self.assertEqual({name: k273[name] for name in selected}, selected)
+        self.assertEqual(k27['ipsw']['build'], '26C5035r')
+        self.assertEqual(k273['k27'], k27['k27'])   # what both lines share stays
+
 
 if __name__ == '__main__':
     unittest.main()

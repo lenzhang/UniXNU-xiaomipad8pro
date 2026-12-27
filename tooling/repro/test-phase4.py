@@ -214,12 +214,13 @@ printf '%s\n' "$KC_LINE" > out/native-kexts/Fake/Fake.o
             'import sys\nfrom pathlib import Path\nroot=Path(sys.argv[3])\nroot.mkdir()\n'
             '(root / "kernelcache.release.mac17j").write_text("fixture mac17j")\n')
         (k273 / 'decompress-kernelcache.py').write_text(
-            'import sys, shutil\nshutil.copyfile(sys.argv[1], sys.argv[2])\n')
+            'import sys, shutil\nassert sys.argv[3:] == ["--sha256", "fixture digest"]\nshutil.copyfile(sys.argv[1], sys.argv[2])\n')
         repro = self.work / 'tooling/repro'
         repro.mkdir()
         (repro / 'k27-inputs.py').write_text(
             'import sys\nfrom pathlib import Path\npath=Path(sys.argv[2])\n'
             'path.parent.mkdir(parents=True)\npath.write_text("fixture vma2")\n')
+        (repro / 'pins.json').write_text('{"kernelcache": {"sha256": "fixture digest"}}')
         base = self.work / 'temporary-inputs'
         base.mkdir()
         command = ['bash', '-c', '[[ -f "$K27_KC" && -f "$K273_KC" ]] && exit 37']
