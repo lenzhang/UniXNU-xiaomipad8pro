@@ -180,7 +180,7 @@ struct A830PowerConfig {
     uint8_t slumber=A830SlumberOff;   /* P1 (M13 e); Off is P0, the design default */
     bool ifpc=false;                  /* P2 (M13 f): idle level IFPC, HFI FEATURE_CTRL{9,1,0x1680} */
     bool touchPrewake=true;           /* a touch while asleep wakes the GPU before the first submission */
-    uint8_t defaultLevel=2,defaultBus=2;   /* PREPARE_SLUMBER {bw = default bus | 0xFFFF0000, freq = default level} */
+    uint8_t defaultLevel=2,defaultBus=2;   /* what the GMU's bring-up voted: the level held until DCVS votes */
     uint32_t idleMs=250;              /* no submission and everything retired for this long: slumber */
     uint32_t drainUs=100000;          /* a transition waits this long for activity/access holders to leave */
     bool ahbTimeout=false;            /* M13 c: CX_AHB_{AON,GMU,CP,VBIF_SMMU,HOST}_CNTL = 0x1B12 after each CX power-up */
