@@ -1,0 +1,204 @@
+diff --git a/package/PianoCamera/CameraPower.h b/package/PianoCamera/CameraPower.h
+index 40806907f..024851bad 100644
+--- a/package/PianoCamera/CameraPower.h
++++ b/package/PianoCamera/CameraPower.h
+@@ -561,14 +561,25 @@ class Session {
+   }
+
+   // ------------------------------------------------------------------------------------------------------------- MCLK
+-  // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then
+-  // RESET_N, RUN, LOCK_DET within 1.5 ms, the outputs, OUTCTRL. A PLL found running is used only at L 0x32 (960 MHz).
++  // Standby logic from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, see n61/NOTICE-full-antiband-1227.md).
++  // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
++  // The MCLK PLL (Rivian ELU): matches Linux drivers/clk/qcom/cambistmclkcc-sm8750.c (cam_bist_mclk_cc_sm8750_regs_configure)
++  // and drivers/clk/qcom/clk-alpha-pll.c (clk_rivian_evo_pll_configure / alpha_pll_lucid_5lpe_enable). Configured only once
++  // when not already in standby with our 960 MHz config (never rewriting CONFIG_CTL or L_VAL while RESET_N is deasserted/high
++  // on standby reopen); a PLL found running is used only at L 0x32 (960 MHz).
+   bool pllOn()
+   {
+     const uint64_t p = kMclkCc + kMclkPll;
+     const uint32_t mode = ops.rd(p), opmode = ops.rd(p + 4);
+     if (pllRunning(mode, opmode)) return ops.rd(p + kPllRivianL) == 0x32;
+-    if (!(mode & kPllLockDet)) {
++    const bool configured = (mode & 6u) == 6u && !(mode & kPllOutctrl) && !(opmode & 1u) &&
++                            ops.rd(p + kPllRivianL) == 0x32 && ops.rd(p + 0x18) == 0 && ops.rd(p + 0x28) == 0 &&
++                            ops.rd(p + 0x1c) == 0x12000000 && ops.rd(p + 0x20) == 0x00890263 &&
++                            ops.rd(p + 0x24) == 0x1af04237;
++    if (!configured) {
++      if (mode & 7u) put(p, mode & ~7u, "MCLK PLL0 MODE: assert reset before configure");
++      put(p + 0x18, 0, "MCLK PLL0 USER_CTL_U");
++      put(p + 0x28, 0, "MCLK PLL0 CONFIG_CTL_U2");
+       put(p + 0x1c, 0x12000000, "MCLK PLL0 CONFIG_CTL");
+       put(p + 0x20, 0x00890263, "MCLK PLL0 CONFIG_CTL_U");
+       put(p + 0x24, 0x1af04237, "MCLK PLL0 CONFIG_CTL_U1");
+diff --git a/package/PianoCamera/CameraStream.h b/package/PianoCamera/CameraStream.h
+index b6c09ecb4..96f8d5f5e 100644
+--- a/package/PianoCamera/CameraStream.h
++++ b/package/PianoCamera/CameraStream.h
+@@ -454,7 +454,7 @@ inline bool pixelModeFailed(const StreamResult &r, bool produced)
+ constexpr unsigned kPixBranchCount = 10, kPixBranchOwn = 8, kPixSlotsWanted = 5;
+
+ struct StreamUndo {
+-  bool mm1 = false, hfAxi = false, pll = false, pllConfigured = false;
++  bool mm1 = false, hfAxi = false, pll = false;
+   bool pixGdsc = false, pixPll = false, pixRcg = false, pixCsidRcg = false, pixWm = false, pixCsid = false;
+   uint32_t pixRcgCfg = 0, pixCsidRcgCfg = 0, pixGdscFound = 0;
+   bool pixBranch[kPixBranchCount] = {};
+@@ -1225,6 +1225,34 @@ class Stream {
+     return true;
+   }
+
++  // Standby logic from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, see n61/NOTICE-full-antiband-1227.md).
++  // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
++  // Both the CAMCC root and Piano's per-TFE PLL are Taycan ELU. The output gates change on every open.
++  void configureTaycan(uint64_t p, uint32_t mode, uint32_t opmode, uint32_t l, uint32_t alpha, uint32_t user, uint32_t userU)
++  {
++    // Match Linux camcc-sm8750.c / clk_lucid_evo_pll_configure: configure once, never rewrite while RESET_N is high on standby reopen.
++    const bool configured = (mode & kPllResetN) && !(mode & kPllOutctrl) && !(opmode & 1u) &&
++                            ops.rd(p + kTaycanL) == l && ops.rd(p + kTaycanAlpha) == alpha &&
++                            ops.rd(p + kTaycanConfigCtl) == kPll0ConfigCtl &&
++                            ops.rd(p + kTaycanConfigCtlU) == kPll0ConfigCtlU &&
++                            ops.rd(p + kTaycanConfigCtlU1) == kPll0ConfigCtlU1 &&
++                            (ops.rd(p + kTaycanUserCtl) & ~kPllOutputs) == user &&
++                            ops.rd(p + kTaycanUserCtlU) == userU;
++    if (!configured) {
++      if (mode & (kPllResetN | kPllOutctrl)) put(p, mode & ~(kPllResetN | kPllOutctrl), "Taycan MODE: assert reset before configure");
++      put(p + kTaycanL, l, "Taycan L_VAL");
++      put(p + kTaycanAlpha, alpha, "Taycan ALPHA");
++      put(p + kTaycanConfigCtl, kPll0ConfigCtl, "Taycan CONFIG_CTL");
++      put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "Taycan CONFIG_CTL_U");
++      put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "Taycan CONFIG_CTL_U1");
++      put(p + kTaycanUserCtl, user, "Taycan USER_CTL");
++      put(p + kTaycanUserCtlU, userU, "Taycan USER_CTL_U");
++      put(p, ops.rd(p) & ~kPllOutctrl, "Taycan MODE: OUTCTRL off");
++      put(p + kPllOpmode, 0, "Taycan OPMODE: standby");
++      put(p, ops.rd(p) | kPllResetN, "Taycan MODE: RESET_N");
++    }
++  }
++
+   bool pll0On()
+   {
+     const uint64_t p = kCamCc + kCcPll0;
+@@ -1236,17 +1264,7 @@ class Stream {
+       return true;
+     }
+     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "PLL0 in FSM vote mode");
+-    put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
+-    put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
+-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
+-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
+-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
+-    put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
+-    put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
+-    put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
+-    put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
+-    put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
+-    u_.pllConfigured = true;
++    configureTaycan(p, mode, opmode, kPll0LVal, kPll0Alpha, kPll0UserCtl, kPll0UserCtlU);
+     u_.pll = true;
+     put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
+     put(p + kPllOpmode, 1, "PLL0 OPMODE: run");
+@@ -2313,16 +2331,7 @@ class Stream {
+       return true;
+     }
+     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "pix: the TFE's PLL in FSM vote mode");
+-    put(p + kTaycanL, pix::kTfePllL, "TFE PLL L_VAL: 0x25, CAL_L 0x44");
+-    put(p + kTaycanAlpha, pix::kTfePllAlpha, "TFE PLL ALPHA: 0x8777 (720.56 MHz)");
+-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "TFE PLL CONFIG_CTL");
+-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "TFE PLL CONFIG_CTL_U");
+-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "TFE PLL CONFIG_CTL_U1");
+-    put(p + kTaycanUserCtl, pix::kTfePllUserCtl, "TFE PLL USER_CTL: even /2");
+-    put(p + kTaycanUserCtlU, pix::kTfePllUserCtlU, "TFE PLL USER_CTL_U");
+-    put(p, ops.rd(p) & ~kPllOutctrl, "TFE PLL MODE: OUTCTRL off");
+-    put(p + kPllOpmode, 0, "TFE PLL OPMODE: standby");
+-    put(p, ops.rd(p) | kPllResetN, "TFE PLL MODE: RESET_N");
++    configureTaycan(p, mode, opmode, pix::kTfePllL, pix::kTfePllAlpha, pix::kTfePllUserCtl, pix::kTfePllUserCtlU);
+     u_.pixPll = true;
+     put(p + kPllOpmode, 1, "TFE PLL OPMODE: run");
+     if (!poll(p, kPllLockDet, kPllLockDet, kPllLockUs)) return fail(kStepL3Pll, StreamFailure::pll, "pix: the TFE's PLL: no LOCK_DET within 1.5 ms");
+diff --git a/package/PianoCamera/tests/camera_host.cpp b/package/PianoCamera/tests/camera_host.cpp
+index f4023de3b..c8aaff41e 100644
+--- a/package/PianoCamera/tests/camera_host.cpp
++++ b/package/PianoCamera/tests/camera_host.cpp
+@@ -246,6 +246,9 @@ struct Board {
+   std::vector<uint32_t> aupFifo;   // the write master's latched addresses (address >> 8)
+   bool rupPending = false;
+   uint64_t nextFrameAt = 0;
++  struct PllTrace {
++    unsigned writes = 0, clears = 0;
++  } clocks[4]; // MCLK, CAMCC PLL0, TFE0 and TFE1
+   unsigned framesWritten = 0, framesDropped = 0, smmuFaults = 0, allocs = 0, frees = 0, cleans = 0, invalidates = 0;
+   unsigned rgb[8][4];              // the colour bars: each band's value per Bayer position (10 bits)
+   // The scene: 0 the flat grey 300 + position (exposure and gain ignored); else a lit scene whose value above the black level (64)
+@@ -547,6 +550,18 @@ struct Board {
+       violations.push_back(std::string("store stalled: ") + g);
+       return;
+     }
++    // BSD-2-Clause-Patent, adapted from drivers/soc/camera/tests/camera_host.cpp (n61/NOTICE-full-antiband-1227.md).
++    const uint64_t bases[] = {kMclkCc + kMclkPll, kCamCc + kCcPll0, kCamCc + pix::kTfe[0].pll, kCamCc + pix::kTfe[1].pll};
++    for (unsigned n = 0; n < 4; ++n) {
++      const uint64_t p = bases[n];
++      if (pa == p && (v(p) & kPllResetN) && !(value & kPllResetN)) ++clocks[n].clears;
++      if (pa < p + 0x10 || pa > p + 0x28) continue;
++      if (!n && pa == p + kPllRivianUserCtl) continue;
++      if (n && pa == p + kTaycanUserCtl && !((value ^ v(pa)) & ~kPllOutputs) && ((value | v(pa)) & kPllOutputs))
++        continue;  // output gating, no divider change
++      ++clocks[n].writes;
++      if (v(p) & kPllResetN) violations.push_back("PLL configured while RESET_N high");
++    }
+     if (inRange(pa, kSmmu, kSmmuBytes)) return smmuStore(uint32_t(pa - kSmmu), value);
+     if (wmStopStuck && pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable)) return;
+     if (pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable) && wmEnabled()) events.push_back("wm off");
+@@ -4121,6 +4136,43 @@ static void testPixRingCopyFallback()
+ // The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
+ // with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
+ // balance metered on the output, everything off and returned at the end.
++static void testPllStandbyReopen()
++{
++  for (const auto sensor : {Sensor::rear, Sensor::front}) {
++    L3Rig r;
++    r.ops.reserveDma();
++    const bool rear = sensor == Sensor::rear;
++    const uint64_t m = kMclkCc + kMclkPll, c = kCamCc + kCcPll0, t = kCamCc + pix::kTfe[rear ? 0 : 1].pll;
++    r.b.r[m + 0x18] = 0x12345678;
++    r.b.r[m + 0x28] = 0x87654321;
++    for (unsigned pass = 0; pass < 3; ++pass) {
++      if (pass == 2) {  // mismatched standby needs reset before writes
++        r.b.r[m + kPllRivianL] = 0x20;
++        r.b.r[c + kTaycanL] = 0x20;
++        r.b.r[t + kTaycanAlpha] ^= 1;
++      }
++      for (auto &trace : r.b.clocks) trace = {};
++      r.ops.liveSequence = r.ops.liveSOF = 0;
++      r.ops.liveLimit = r.ops.liveFrames + 2;
++      const auto res = r.run(sensor, pixOptions());
++      CHECK(res.ok && res.cleanOff && r.b.violations.empty());
++      if (rear) {
++        CHECK((r.b.v(m) & 7u) == 6u && !r.b.v(m + 4) && !(r.b.v(m) & kPllLockDet));
++        CHECK(!r.b.v(m + 0x18) && !r.b.v(m + 0x28) && r.b.v(m + kPllRivianL) == 0x32);
++      }
++      for (auto p : {c, t}) {
++        CHECK((r.b.v(p) & (kPllResetN | kPllOutctrl | kPllLockDet)) == kPllResetN);
++        CHECK(!r.b.v(p + kPllOpmode));
++      }
++      for (unsigned n = 0; n < 4; ++n) {
++        const bool used = n == 0 ? rear : n == 1 || n == (rear ? 2u : 3u);
++        CHECK(r.b.clocks[n].writes == (used && pass != 1 ? n ? 7u : 6u : 0u));
++        CHECK(r.b.clocks[n].clears == unsigned(used && pass == 2));
++      }
++    }
++  }
++}
++
+ static void testPixStream()
+ {
+   for (const Sensor which : {Sensor::rear, Sensor::front}) {
+@@ -4955,7 +5007,7 @@ int main(int argc, char **argv)
+   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
+   T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testReservedLiveDma),
+   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
+-  T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
++  T(testPllStandbyReopen), T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
+     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),
+   };
+ #undef T
