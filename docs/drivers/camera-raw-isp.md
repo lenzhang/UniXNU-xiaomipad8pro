@@ -26,7 +26,7 @@ specification; no Linux implementation is reproduced here.
 |---|---|
 | Sensor data and provenance | [data/camera/README.md][tables], [MANIFEST][manifest], [s5kjn1.tbl][rear-table], [ov32d40.tbl][front-table], [csiphy-v2.4.tbl][phy-table]; [sensor-tables.py][table-tool]: `SENSORS`, `PHYS`, `cmd_header`, generated `CameraTableMode` |
 | Native sensor/control facts | [CameraHw.h][hw]: `kSensors`, `kRearL3Width`, `kFrontL3Width`, `kRearExposure`, `kFrontExposure`, `csiphySettle`; [CameraPower.h][power]: `Session::sensorWrite`, `Session::sensorRead` |
-| Native acquisition and memory | [CameraStream.h][stream]: `frameLayout`, `Stream::run`, `Stream::up`, `Stream::sensorTables`, `Stream::streamLive`, `Stream::down`, `DmaReserve`; [PianoCamera.cpp][driver]: `Ops`, `PianoCamera::serveLive`, `PianoCameraUserClient::startLive`; [CameraSmmu.h][route]: `planRoute`, `releaseRoute` |
+| Native acquisition and memory | [CameraStream.h][stream]: `frameLayout`, `Stream::run`, `Stream::up`, `Stream::sensorTables`, `Stream::streamLive`, `Stream::down`; [PianoCamera.cpp][driver]: `Ops`, `PianoCamera::serveLive`, `PianoCameraUserClient::startLive`; [CameraSmmu.h][route]: `planRoute`, `releaseRoute` |
 | Native image processing and delivery | [CameraIsp.h][isp]: `pianoRaw10`, `pianoIspLayout`, `pianoIsp`; [PianoCameraABI.h][abi]; [PianoCameraExtension.m][extension]: `validLiveFrame`, `convert:pixel:`, `readLive`, `tick`; [CameraOutput.h][output] |
 | K sensor specification | [drivers/media/i2c/s5kjn1.c][k-rear]: `s5kjn1_supported_modes`, `s5kjn1_enable_streams`, `s5kjn1_set_ctrl`; [drivers/media/i2c/ov32d40.c][k-front]: `supported_modes`, `__ov32d40_start_stream`, `ov32d40_set_ctrl`, `ov32d40_update_exposure_range` |
 | K board and receiver | [arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-camera.dtsi][k-dt]: `camera_wide`, `camera_front`, `camss`, `cam_wide_vcm`; [camss.c][k-camss]: `sm8750_resources`, `csiphy_res_8750`, `csid_res_8750`, `vfe_res_8750`, `icc_res_sm8750`; [camss-csiphy-3ph-1-0.c][k-phy]: `csiphy_init`, `csiphy_settle_cnt_calc` |
@@ -122,7 +122,12 @@ or guard timing. No exact full-mode native clock/bandwidth requirement is establ
 
 ## Allocation, SMMU, staging and XNU budget
 
-The allocation chain is [PianoCamera.cpp][driver]: `PianoCamera::run` → `Ops::reserveDma` →
+Since 2026-12-27 nothing of this is reserved: `Stream::up` → `Ops::dmaAlloc` wires the mode's own size (front 8 MiB, rear 16 MiB)
+as scattered 4 KiB pages with a contiguous cacheable CPU view, and `Stream::down` gives it back once the write master is confirmed
+stopped and the route is released. The SMMU's table pages are separate and lie wherever the VM put them (`Ops::dmaTablePage`).
+What follows, and the tables below, describe the 16 MiB reservation (`Ops::reserveDma`, `DmaReserve`) as it was analysed before.
+
+The allocation chain was [PianoCamera.cpp][driver]: `PianoCamera::run` → `Ops::reserveDma` →
 `Ops::dmaAlloc`. At level 5 it reserves **16 MiB plus a 16 KiB table descriptor allocation**
 on the early camera thread, before desktop fragmentation. `IOBufferMemoryDescriptor::inTaskWithPhysicalMask`
 requests one physically contiguous, cacheable, 2 MiB-aligned frame range with a 40-bit physical

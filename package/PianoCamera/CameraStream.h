@@ -284,7 +284,8 @@ inline const char *streamFailureName(StreamFailure f)
   return "?";
 }
 
-// The owner's scatter-backed frame buffer, wired for one stream: taken before its route, given back after it. It has a contiguous cacheable CPU view. The SMMU tables are separate.
+// The owner's scatter-backed frame buffer, wired for one stream: taken before its route, given back after it. It has a contiguous
+// cacheable CPU view. The SMMU tables are separate.
 struct Dma {
   uint64_t pa = 0, bytes = 0;
   uint8_t *cpu = nullptr;
