@@ -91,6 +91,8 @@ ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction 
 TOUCH_RETIRED = ('piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
                  'piano-touch-mt-tap', 'piano-touch-mt-trace', 'piano-touch-native', 'piano-touch-pinch', 'piano-touch-scroll',
                  'piano-touch-scroll-invert', 'piano-touch-scroll-res', 'piano-touch-slop')
+# PianoWifiEthernet is the built-in en0 from the boot on (2026-12-27): nothing reads the choice any more.
+WIFI_RETIRED = ('piano-wifi-en0',)
 # PianoPower's charge-pump and MiPPS switches (2026-12-27): both always run when their gates hold, nothing reads these.
 PUMP_RETIRED = ('piano-power-cp', 'piano-power-cp-auto', 'piano-power-cp-full', 'piano-power-cp-mca', 'piano-power-cp-parity',
                 'piano-power-mipps')
@@ -475,7 +477,7 @@ def build(a, base_json, base, base_img, image):
         # readers: PianoDpu has one clean policy since k27 0174; PianoTouch's pointer, gesture and trackpad arguments went
         # when the native touch screen took every finger (2026-12-24, docs/drivers/touch.md §6).
         a.drop_arg = sorted(set(a.drop_arg) | {'vm_compression_limit', 'piano-dpu-clean', 'piano-dpu-clean-skip',
-                                               'piano-dpu-clean-threads', *TOUCH_RETIRED, *PUMP_RETIRED})
+                                               'piano-dpu-clean-threads', *TOUCH_RETIRED, *WIFI_RETIRED, *PUMP_RETIRED})
         edits = list(a.arg)
         # No GPU memory-cap argument is added: the kext reads none since the on-demand pool (IMPL-WP5, IMPL-WP8).
         requested_pool = common.pool_only_args(edits) or (common.pool_only_args(base_args) and

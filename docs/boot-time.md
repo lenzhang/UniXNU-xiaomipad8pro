@@ -172,7 +172,7 @@ bound.
 
 | Suspect | Finding |
 |---|---|
-| TimeSync / clocksyncd | PianoNullEthernet's built-in en0 releases TimeSync (`TimeSync released`), and WindowServer gets its device and composites. No wait |
+| TimeSync / clocksyncd | the built-in en0 (PianoNullEthernet's then, Wi-Fi's since 2026-12-27) gives TimeSync its clock, and WindowServer gets its device and composites. No wait |
 | configd, opendirectoryd, securityd, keybagd | start at T ~66 with the system bootstrap. No "timed out" or "waiting" line in any run's console. The only waits printed are NativeUfs `waiting for IOBSD`, dlil's thread start and DockChannel's dext (`waiting for server`), all in the kernel phase or harmless |
 | mDNSResponder | one start, one exit right after (status unreadable in the decay); no loop |
 | the Data volume | mounted by init in the kernel phase (`mounting volume Data, requested by: init`); the store resumes (state 2) or starts fresh (state 3) without a wait line |

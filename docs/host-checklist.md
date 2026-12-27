@@ -42,12 +42,12 @@ Use the native headers from the standalone build input contract.
 [Kernel preparation](../tooling/k273/prepare-k27-tree.sh) · [Build reference](building.md#kernel-collection-and-staged-userland)
 
 Run the wrappers in the default manifest's order. PianoDwc3's trial collection needs the PianoA830 objects. The list
-below covers all **27 native kexts**, including `PianoIR`. Objects go to `out/native-kexts/`, and the PianoDwc3 trial
+below covers **26 native kexts**, including `PianoIR`. Objects go to `out/native-kexts/`, and the PianoDwc3 trial
 link uses scratch files under `out/k27/`. [Native kext manifest](../configs/k27-native-kexts.txt) · [Wrapper mapping](../tooling/k27/build-native-image.sh)
 
 ```sh
 for driver in standin ufs ram-block gop-display piano-a830 piano-backlight piano-dpu \
-    piano-dwc3 piano-input piano-keyboard null-ethernet piano-power piano-torch piano-ir \
+    piano-dwc3 piano-input piano-keyboard piano-power piano-torch piano-ir \
     piano-camera piano-thermal piano-touch piano-wifi piano-wifi-ethernet piano-audio \
     piano-usbhost piano-video piano-sensors piano-dp piano-bluetooth piano-policy software-aes; do
   if bash "tooling/k27/build-native-$driver.sh" > "$R/driver-$driver.log" 2>&1; then

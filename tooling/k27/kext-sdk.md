@@ -11,7 +11,7 @@ python3 tooling/k27/prepare-kext-sdk.py --tree "$PIANO_K27_TREE" \
     --archive out/k27-kext-sdk.tar.zst
 unset PIANO_K27_TREE
 python3 tooling/k27/prepare-kext-sdk.py --verify
-bash tooling/k27/build-native-null-ethernet.sh
+bash tooling/k27/build-native-ram-block.sh
 ```
 
 The archive is optional and requires `zstd`. A second preparation with the same

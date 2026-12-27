@@ -24,7 +24,6 @@ stack entries. [Native kext manifest](../configs/k27-native-kexts.txt) · [Nativ
 | `PianoDwc3` | USB device-mode controller for the debug console and optional user pipe, HID and network functions. [USB device mode](drivers/usb-device-debug.md) |
 | `PianoInput` | Publishes the power and volume buttons as HID consumer keys. [Driver source](../package/PianoInput/) |
 | `PianoKeyboard` | Drives the WN8030 cover keyboard, trackpad and hall sensor. [Keyboard cover](drivers/keyboard.md) |
-| `PianoNullEthernet` | Provides a built-in Ethernet stand-in for profiles that need an interface for TimeSync and WindowServer. [Identity design](identity.md) |
 | `PianoPower` | Reports battery and charger state, manages the DSP charger path, and relays Type-C port events. [Charging](drivers/charging.md) · [Charging policy](drivers/charging-policy.md) |
 | `PianoTorch` | Controls the PM8550 rear flash LED with read-back, a time limit and a thermal guard. [Torch](drivers/torch.md) |
 | `PianoIR` | Opt-in SE15 infrared transmitter. Level 1 is a read-only survey. Level 2 adds GENI DMA and an emission-free loopback before enabling administrator sends. [IR transmitter](drivers/ir.md) |

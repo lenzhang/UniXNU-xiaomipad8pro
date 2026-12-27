@@ -28,7 +28,7 @@ old-FD fallback (ram_profiles.OldFdFallback: 0x8c0000000 + 5 GiB, 5114 MiB, /pra
 probes and replaces them on a new FD, so only a new ADT on an old FD uses them, on every capacity.
 --wifi-address-file FILE: the unit's own Wi-Fi address (one line, six hex pairs separated by colons), private: by default
   private/wifi-address when that file exists (never committed), --no-wifi-address the identity table's value. It replaces
-  /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: PianoNullEthernet and the Wi-Fi station). Without it the table's
+  /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: the Wi-Fi interface and its station). Without it the table's
   retired shared constant stays and the kexts make an address from piano-hw-serial instead; two units must never share one
   (docs/drivers/wifi.md "The station's address is the unit's"). A built ADT is edited by tooling/adt/set-wifi-address.py.
 --bt-address-file FILE: the unit's Bluetooth address (one line, six hex pairs separated by colons, most significant first), private:

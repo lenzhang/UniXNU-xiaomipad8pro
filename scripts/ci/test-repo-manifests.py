@@ -24,8 +24,8 @@ SKIP_FILE = 'scripts/ci/self-tests.skip'
 
 # The Ethernet companion builds from the same package as PianoWifi.
 SOURCE_PACKAGES = {'PianoWifiEthernet': 'PianoWifi', 'PianoAwdl': 'PianoWifi'}
-# These two packages use UPSTREAM for their GPL-2.0-or-later license declaration.
-LICENSE_IN_UPSTREAM = {'ARMPlatformStandIn', 'PianoNullEthernet'}
+# This package uses UPSTREAM for its GPL-2.0-or-later license declaration.
+LICENSE_IN_UPSTREAM = {'ARMPlatformStandIn'}
 SHA = re.compile(r'[0-9a-f]{40}')
 # The lock's remote sources use public GitHub HTTPS URLs without credentials.
 # The separate pin-fetch CI job verifies that the repositories are reachable.

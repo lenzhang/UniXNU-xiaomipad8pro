@@ -14,7 +14,7 @@
 # (desk-dev.sh sets the address, this keeps it).
 # ONE shared derivation contract with package/PianoDwc3/UsbDescriptors.h's deriveUnitIdentity (the kernel: serial -> identity,
 # with the escape that reserves every fixed MAC) and tooling/native/desk-ssh.sh (the Mac: serial -> host MAC, same escape, then
-# MAC -> address): the address table 10.80.<b2>.<(b3&fc)+2> and the reserved/fixed MAC set 4e:01 (PianoNullEthernet's en0),
+# MAC -> address): the address table 10.80.<b2>.<(b3&fc)+2> and the reserved/fixed MAC set 4e:01 (en0's shared address),
 # 4e:02/4e:03 (the legacy USB pair) and 4e:04 (the Wi-Fi station) are byte-identical across the three; a per-unit MAC never
 # equals a fixed one because the kernel's derivation escapes it.
 #   1. waits (300 s) for the interface. Legacy MAC: also for desk-dev's fixed address on it; a DHCP lease (Internet Sharing on
@@ -51,7 +51,7 @@ mac_of() { ifconfig "$1" 2> /dev/null | sed -n 's/^[[:space:]]*ether \([0-9a-f:]
 ifname= w=0 per_unit=
 has() { [ -n "$ifname" ] && ifconfig "$ifname" 2> /dev/null | grep -q "inet $fixed "; }
 first_inet() { ifconfig "$ifname" 2> /dev/null | awk '$1 == "inet" {print $2; exit}'; }
-# The gadget's interface: first a per-unit MAC (02:50:49:41:<b2>:<b3&fe>; never 4e:01 PianoNullEthernet's en0 or 4e:04 the
+# The gadget's interface: first a per-unit MAC (02:50:49:41:<b2>:<b3&fe>; never 4e:01 en0's shared address or 4e:04 the
 # Wi-Fi station, which share the OUI), else the exact legacy one. Sets ifname and, per unit, fixed/mask from the MAC.
 detect() {
   ifname= per_unit=
@@ -60,8 +60,8 @@ detect() {
     case $m in
       "${prefix}4e:01" | "${prefix}4e:02" | "${prefix}4e:03" | "${prefix}4e:04") ;;   # the OUI's fixed set (kFixedMacs in
                                                                                       # package/PianoDwc3/UsbDescriptors.h, the
-                                                                                      # shared contract above): PianoNullEthernet's
-                                                                                      # en0 (01), the legacy pair (02/03), the
+                                                                                      # shared contract above): en0's shared
+                                                                                      # address (01), the legacy pair (02/03), the
                                                                                       # Wi-Fi station (04): never a per-unit link
       "$prefix"*)
         ifname=$i per_unit=1   # the kernel's per-unit identity (PianoDwc3's piano-hw-serial): this link's own /30 from the USB debug address pool

@@ -85,19 +85,19 @@ and the layouts): static facts, to be confirmed by the probe of §5.8.
 ### 5.1 What starts
 
 `PianoWifi80211` (`package/PianoWifi/PianoWifi80211.h`, compiled into `PianoWifiEthernet.cpp`'s translation unit) is a subclass of
-`PianoWifiEthernet`, so the data path, the link, the join from the profile, the scan list's copy and `piano-wifi-en0` are
+`PianoWifiEthernet`, so the data path, the link, the join from the profile, and `en0` itself are
 `PianoWifiEthernet`'s, unchanged. Its class chain is `PianoWifi80211 < PianoWifiEthernet < IOEthernetController`. Until 2026-12-27 a
 class of ours named `IO80211Controller` stood in between, for launchd's and SystemConfiguration's class-name checks. Apple's
 IO80211Family is in the collection since then (for PianoAwdl, [wifi-awdl.md](wifi-awdl.md)), and two classes of one name cannot be
 loaded.
 
-Its personality (`tooling/k27/kext/PianoWifiEthernet.json`, `PianoWifi80211`) matches the same resource (`PianoWifiLink`) in the
+Its personality (`tooling/k27/kext/PianoWifiEthernet.json`, `PianoWifi80211`) matches the same provider (PianoWifi) in the
 same match category as `PianoWifiEthernet`'s, with probe score 1000; its `probe()` declines without the switch, and then
 `PianoWifiEthernet` starts as before. With the switch exactly one of the two starts.
 
 Order at its start: `PianoWifiEthernet::start` attaches the interface; inside it `configureInterface` gives the interface the Wi-Fi
-subfamily and `IO80211InterfaceRole = Infrastructure` before it is registered; then a 200 ms poll waits for the BSD interface
-(at most 180 s); once it exists the interface filter is attached, `IOInterfaceName` is made sure of, the power-changed and
+subfamily and `IO80211InterfaceRole = Infrastructure` before it is registered; then a
+notification waits for the interface to be published with its BSD name; once it is the interface filter is attached, `IOInterfaceName` is made sure of, the power-changed and
 link-down events are posted, the controller gets `piano-wifi-apple80211-answering = <BSD name>` and is **registered**. Only from
 that moment can launchd's match start airportd, so airportd never meets an interface that does not answer.
 

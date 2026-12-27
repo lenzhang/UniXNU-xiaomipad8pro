@@ -269,10 +269,11 @@ image/peach/amss20.bin out of the tablet's own modem_a partition at run time (Li
 redistribution).
 
 PianoWifiEthernet.cpp (the macOS side of level 6) is new code for this repository, with the same shape as this repository's
-package/PianoNullEthernet/PianoNullEthernet.cpp (whose own provenance is that package's UPSTREAM): an IOEthernetController with
+former package/PianoNullEthernet/PianoNullEthernet.cpp (derived from macOS-DroidVM, github.com/Droid-VM/macOS-DroidVM 0855e2a,
+overlay/kext/DroidVMEthernet.cpp; the UniXNU-droidvm contributors): an IOEthernetController with
 no device behind it — the medium published, the interface attached and marked built in, every frame dropped, the BSD wait
-disabled — re-expressed here with its link left **down**, the scan list of level 6 copied onto it, and an address of this
-driver's own. PianoNullEthernet is not modified, and no kext from outside this repository is linked (the native kext rule,
+disabled — re-expressed here with its link left **down** until the station's port opens. As the built-in primary en0 it follows
+yzddmr6/onepluspad-2pro-macos (NOTICE-primary.md), and PianoNullEthernet is gone. No kext from outside this repository is linked (the native kext rule,
 tooling/k27/check-native-kexts.py).
 
 WifiApple80211.h and PianoWifi80211.h (the apple80211 front end, docs/drivers/wifi-menu.md section 5) are new code for this

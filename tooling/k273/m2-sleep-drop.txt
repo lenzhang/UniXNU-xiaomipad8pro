@@ -69,7 +69,6 @@ piano-wifi
 piano-wifi-apple80211
 piano-wifi-apple80211-gaps
 piano-wifi-defer
-piano-wifi-en0
 piano-wifi-iova
 piano-wifi-l8
 piano-wifi-l8status

@@ -25,11 +25,11 @@ constexpr const char *kStrings[] = {nullptr, "UniXNU", "piano macOS debug", "PIA
 constexpr unsigned kStringCount = sizeof kStrings / sizeof kStrings[0], kStringCountAcm = 7;
 constexpr unsigned kStrSerial = 3;
 constexpr uint8_t kStrNet = 7, kStrNetMac = 8;
-// The legacy NCM MACs (locally administered, "PIAN" as PianoNullEthernet's en0 02:50:49:41:4e:01, no unit serial in the ADT):
+// The legacy NCM MACs (locally administered, "PIAN" as the shared en0 address 02:50:49:41:4e:01, no unit serial in the ADT):
 // the tablet's interface (PianoUsbNet) and the Mac's end (the NCM function's iMACAddress, also GET_NET_ADDRESS).
 constexpr uint8_t kNetDeviceMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02}, kNetHostMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03};
 // The OUI's fixed identities the derivation must never produce and the Mac-side interface scans (piano-usbnet-address.sh,
-// desk-ssh.sh) must never treat as USB cables: PianoNullEthernet's en0 4e:01, the legacy USB pair 4e:02/4e:03 (above) and the
+// desk-ssh.sh) must never treat as USB cables: en0's shared address 4e:01, the legacy USB pair 4e:02/4e:03 (above) and the
 // Wi-Fi station 4e:04 (PianoWifi's kLocalMac, WifiHw.h). One reserved set, shared byte for byte with those two shell copies.
 constexpr uint8_t kFixedMacs[4][6] = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x01}, {0x02, 0x50, 0x49, 0x41, 0x4e, 0x02},
                                       {0x02, 0x50, 0x49, 0x41, 0x4e, 0x03}, {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04}};
@@ -49,7 +49,7 @@ struct UnitIdentity {
 // (tests/usb_gadget_host.cpp) — identical escape rule and identical reserved/fixed MAC set kFixedMacs in all of them; the
 // shells derive addresses from a MAC, this derives the identity from the serial bytes.
 // The escape: a serial whose pair would come out as ANY fixed identity of this OUI (b2 = 0x4e with (b3 & 0xfe) in {0x00: the Mac's
-// end is PianoNullEthernet's 4e:01, 0x02: the legacy USB pair, 0x04: the tablet's end is the Wi-Fi station's 4e:04}) flips b2's
+// end is en0's shared 4e:01, 0x02: the legacy USB pair, 0x04: the tablet's end is the Wi-Fi station's 4e:04}) flips b2's
 // top bit instead, so a derived identity never equals a fixed MAC and a plugged-in unit never enumerates with the shared identity
 // another unit without the property shows.
 constexpr UnitIdentity legacyIdentity()

@@ -6,7 +6,7 @@ hardware port) to Manual 169.254.80.2/16, and when "configd" replaces the addres
 (inet, scutil --nwi) and sets it again; a DHCP lease is left alone. A per-unit MAC (the kernel's piano-hw-serial derivation) is
 found by the 02:50:49:41: prefix and gets this link's own /30 of the USB debug address pool set and kept (10.80.<b2>.<(b3&fc)+2>, mask
 255.255.255.252); PIANO_USBNET_COMPAT_ALIAS=1 adds the legacy 169.254.80.2/16 alias. The address table and the reserved fixed
-MAC set (4e:01 PianoNullEthernet's en0, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station: UsbDescriptors.h kFixedMacs)
+MAC set (4e:01 en0's shared address, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station: UsbDescriptors.h kFixedMacs)
 are the one derivation contract shared with package/PianoDwc3/UsbDescriptors.h and tooling/native/desk-ssh.sh."""
 import os
 import subprocess
@@ -221,7 +221,7 @@ check(rc != 0 and 'no interface with MAC' in console and 'retry' in console and 
 # The reserved fixed set of the shared derivation contract (UsbDescriptors.h kFixedMacs, same set as desk-ssh.sh): the OUI's
 # fixed identities are never taken for a per-unit link, and the kernel's escape keeps a per-unit MAC off them (a serial ending
 # 4e00..4e05 derives ce:xx, which takes its own /30).
-for fixed, what in (('02:50:49:41:4e:01', "PianoNullEthernet's en0"), ('02:50:49:41:4e:04', 'the Wi-Fi station')):
+for fixed, what in (('02:50:49:41:4e:01', "en0's shared address"), ('02:50:49:41:4e:04', 'the Wi-Fi station')):
     rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether=fixed, wait=1)
     check(rc != 0 and 'no interface with MAC' in console and 'retry' in console and calls == '' and manual == ''
           and '10.80.' not in console, f'{fixed} ({what}): reserved, never a per-unit link; retry remains bounded')

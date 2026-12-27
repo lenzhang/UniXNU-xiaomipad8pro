@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build package/PianoWifi/PianoWifiEthernet.cpp (the macOS side of the Wi-Fi path: an IOEthernetController that publishes en1
-# with its link down and the scan list of PianoWifi's level 6, docs/drivers/wifi.md section 13.1) as a k27 native kext: the
+# Build package/PianoWifi/PianoWifiEthernet.cpp (the macOS side of the Wi-Fi path: an IOEthernetController that publishes the
+# built-in primary en0 with its link down until the station's port opens, docs/drivers/wifi.md) as a k27 native kext: the
 # objects in out/native-kexts/PianoWifiEthernet for tooling/k27/kext/PianoWifiEthernet.json. It has no hardware of its own and
-# matches the resource PianoWifiLink, which PianoWifi publishes only when level 6 came up, so it is inert without piano-wifi=6.
+# matches PianoWifi, which registers at its start at every level.
 # The same translation unit carries PianoWifi80211 (PianoWifi80211.h, docs/drivers/wifi-menu.md section 5: the controller as a
 # Wi-Fi interface for airportd, only with piano-wifi-apple80211=1): its host tests (the apple80211 request model and the
 # descriptor prepare/complete model) run first, its kernel entries' stack is bounded after the compile, and the imports are checked
@@ -14,7 +14,13 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifiEthernet
-mkdir -p "$O/host-tests"
+mkdir -p "$O/host-tests" "$O/gen"
+# en0's identity and naming: the drivers' own text and the descriptor's personalities on a model of IOKit, the network stack and
+# configd's namer, in every order of a cable, a radio and the namer (tests/primary_host.cpp).
+python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/primary_host.cpp" -o "$O/host-tests/primary_host"
+"$O/host-tests/primary_host" || { echo "Error: PianoWifiEthernet host tests failed (primary_host)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
 "$O/host-tests/apple80211_host" || { echo "Error: PianoWifiEthernet host tests failed (apple80211_host)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/iouc_host.cpp" -o "$O/host-tests/iouc_host"

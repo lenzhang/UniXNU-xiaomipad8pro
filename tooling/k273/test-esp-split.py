@@ -199,11 +199,12 @@ def test_edit_syntax():
 TOUCH_RETIRED = ['piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
                  'piano-touch-mt-tap', 'piano-touch-mt-trace', 'piano-touch-native', 'piano-touch-pinch', 'piano-touch-scroll',
                  'piano-touch-scroll-invert', 'piano-touch-scroll-res', 'piano-touch-slop']
+WIFI_RETIRED = ['piano-wifi-en0']
 PUMP_RETIRED = ['piano-power-cp', 'piano-power-cp-auto', 'piano-power-cp-full', 'piano-power-cp-mca', 'piano-power-cp-parity',
                 'piano-power-mipps']
 RETIRED_ARGS = ['piano-extra-ram', 'piano-gpu-tier', 'piano-video-extra-ram', 'piano-video-extra-ram-hevc',
                 'piano-gpu-mem-cap-mib', 'piano-video-4k', 'piano-gpu-user-vm', 'vm_compression_limit',
-                'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', *TOUCH_RETIRED, *PUMP_RETIRED]
+                'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', *TOUCH_RETIRED, *WIFI_RETIRED, *PUMP_RETIRED]
 
 
 def entry_words(record):
@@ -265,7 +266,7 @@ def test_no_extra_ram(tmp, out, inputs):
           and 'piano-usb-shell=1' in gov_line + gov_tail
           and sorted(gov.get('arg_edits', {}).get('drop', [])) == sorted([
               'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-gpu-delay',
-              'vm_compression_limit', *TOUCH_RETIRED, *PUMP_RETIRED]),
+              'vm_compression_limit', *TOUCH_RETIRED, *WIFI_RETIRED, *PUMP_RETIRED]),
           f'--drop-args-file: the named args are gone (line and tail), the others stay ({log3.strip()[-70:]})')
     badfile = tmp / 'governed-bad.txt'
     badfile.write_text('piano-gpu-delay=20\n')

@@ -45,7 +45,7 @@ elif [ -n "$serial" ]; then
   b2=$(( 16#$(printf '%s' "$hex" | cut -c 5-6) )) b3=$(( 16#$(printf '%s' "$hex" | cut -c 7-8) ))   # the serial's b2 b3
   # The shared derivation contract with package/PianoDwc3/UsbDescriptors.h's deriveUnitIdentity and
   # tooling/native/piano-usbnet-address/piano-usbnet-address.sh (same table, same escape, same reserved fixed MACs
-  # 4e:01 PianoNullEthernet's en0, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station — kFixedMacs there): the escape
+  # 4e:01 en0's shared address, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station — kFixedMacs there): the escape
   # flips b2's top bit when b2 = 4e and b3's pair 00/02/04 would derive one of them (4e:01/4e:02/4e:03/4e:04), so a serial
   # ending 4e00..4e05 never names a fixed MAC.
   pair=$(( b3 & 254 ))
@@ -66,7 +66,7 @@ if [ "$nfound" -eq 0 ]; then
     case $m in
       02:50:49:41:4e:01 | 02:50:49:41:4e:04) ;;   # not USB cables, from the shared reserved fixed set (kFixedMacs in
                                                   # package/PianoDwc3/UsbDescriptors.h, the contract named at the -s branch):
-                                                  # PianoNullEthernet's en0 (4e:01), the Wi-Fi station (4e:04); the legacy pair
+                                                  # en0's shared address (4e:01), the Wi-Fi station (4e:04); the legacy pair
                                                   # 4e:02/4e:03 stays a cable: 4e:03 is the legacy link's own Mac end
       02:50:49:41:*) family="$family$i $m; " nfamily=$((nfamily + 1)) one=$i onemac=$m ;;
     esac

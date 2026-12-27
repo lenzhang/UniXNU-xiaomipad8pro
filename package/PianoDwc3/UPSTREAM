@@ -56,7 +56,9 @@ The network function (piano-usb-net=1):
   TxFifoPlan.h: the DWC3 TX FIFO rules (GTXFIFOSIZn layout, k packets = k * (MaxPacket/word + 1) + 1 words, RAM1 / single-port RAM0
   depth, MDWIDTH) from the controller's programming model as mainline Linux drivers/usb/dwc3 (core.h, gadget.c TX FIFO resizing)
   describes it: specification only, as above. The numbers are piano's, from the T1 probe.
-  PianoUsbNet.cpp: this repository's package/PianoNullEthernet (its IOEthernetController pattern; provenance: its UPSTREAM):
+  PianoUsbNet.cpp: this repository's former package/PianoNullEthernet (its IOEthernetController pattern; derived from macOS-DroidVM,
+  github.com/Droid-VM/macOS-DroidVM 0855e2a, overlay/kext/DroidVMEthernet.cpp, GPL-2.0-or-later here, the UniXNU-droidvm
+  contributors; the package went when Wi-Fi became the built-in en0):
   the same overrides and __PRIVATE_SPI__ include, no output queue with outputPacket under a lock, inputPacket from one thread
   (the source's receive loop), the 400-slot vtable check. Re-written: not built-in, link from the USB side, own work loop,
   own MAC.

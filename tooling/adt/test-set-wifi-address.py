@@ -31,7 +31,7 @@ def node(name, props, children=()):
 
 def adt(wifi=bytes.fromhex('025049414e01'), with_wifi=True):
     chosen = [('piano-hw-serial', b'0a1b2c3d\0'), ('mac-address-bluetooth0', bytes.fromhex('001122aabbcc')),
-              ('piano-boot-args-macos', b'piano-wifi=8 piano-wifi-en0=1\0')]
+              ('piano-boot-args-macos', b'piano-wifi=8\0')]
     if with_wifi:
         chosen.insert(1, ('mac-address-wifi0', wifi))
     root = node('device-tree', [('serial-number', b'DVMPIANO001\0')],

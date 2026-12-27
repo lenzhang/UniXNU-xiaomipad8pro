@@ -1303,7 +1303,7 @@ static void unitIdentityTests(bool quiet)
   deriveUnitIdentity(pad2, u);   // pad2
   CHECK(!std::strcmp(u.serial, "PIANO0C0D0093"));
   sameMacs(u, "\x02\x50\x49\x41\x00\x92", "\x02\x50\x49\x41\x00\x93", "025049410093");
-  // Zero collision with the legacy set (4e:01 PianoNullEthernet, 4e:02, 4e:03), both ends locally administered unicast.
+  // Zero collision with the legacy set (4e:01 en0's shared address, 4e:02, 4e:03), both ends locally administered unicast.
   const UnitIdentity p1 = [] { UnitIdentity v; const uint8_t s[4] = {0x0a, 0x0b, 0x00, 0xc3}; deriveUnitIdentity(s, v); return v; }();
   const UnitIdentity p2 = [] { UnitIdentity v; const uint8_t s[4] = {0x0c, 0x0d, 0x00, 0x93}; deriveUnitIdentity(s, v); return v; }();
   CHECK(std::memcmp(p1.netDeviceMac, kNetDeviceMac, 6) && std::memcmp(p1.netDeviceMac, kNetHostMac, 6) &&
@@ -1314,7 +1314,7 @@ static void unitIdentityTests(bool quiet)
         std::memcmp(p2.netDeviceMac, nullEthernet, 6) && std::memcmp(p2.netHostMac, nullEthernet, 6));
   CHECK((p1.netHostMac[0] & 3) == 2 && (p1.netDeviceMac[0] & 3) == 2 && (p2.netHostMac[0] & 3) == 2);
   // The escape: a serial whose pair would come out as a fixed identity flips b2's top bit instead. The reserved set kFixedMacs
-  // (4e:01 PianoNullEthernet's en0, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station) is the one shared contract also
+  // (4e:01 en0's shared address, 4e:02/4e:03 the legacy USB pair, 4e:04 the Wi-Fi station) is the one shared contract also
   // stated by tooling/native/piano-usbnet-address/piano-usbnet-address.sh and tooling/native/desk-ssh.sh.
   const uint8_t escape1[4] = {0x00, 0x00, 0x4e, 0x02}, escape2[4] = {0xde, 0xad, 0x4e, 0x03},
               wifi04[4] = {0x00, 0x00, 0x4e, 0x04}, wifi01[4] = {0x00, 0x00, 0x4e, 0x01}, b3zero[4] = {0x00, 0x00, 0x4e, 0x00};
@@ -1325,7 +1325,7 @@ static void unitIdentityTests(bool quiet)
   CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x02 && u.netHostMac[5] == 0x03);
   deriveUnitIdentity(wifi04, u);   // 4e04: the tablet's end would be the Wi-Fi station's fixed 4e:04 -> escaped too (finding 15)
   CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x04 && u.netHostMac[4] == 0xce && u.netHostMac[5] == 0x05);
-  deriveUnitIdentity(wifi01, u);   // 4e01: the Mac's end would be PianoNullEthernet's fixed 4e:01 -> escaped too
+  deriveUnitIdentity(wifi01, u);   // 4e01: the Mac's end would be en0's shared 4e:01 -> escaped too
   CHECK(u.netDeviceMac[4] == 0xce && u.netDeviceMac[5] == 0x00 && u.netHostMac[4] == 0xce && u.netHostMac[5] == 0x01);
   deriveUnitIdentity(b3zero, u);   // 4e00 escapes with it (same Mac end 4e:01)
   CHECK(u.netDeviceMac[4] == 0xce && u.netHostMac[4] == 0xce);
