@@ -14,6 +14,7 @@
 # Environment (from install): PIPE_SERIAL, PIPE_PSSH, PIPE_FASTBOOT, PIPE_CONSOLE, PIPE_HIDLOGIN, PIPE_UPGATE, PIPE_SECRET; and
 # PIPE_CHAIN, PIPE_SIM=1 for the host simulator only.
 set -euo pipefail
+export PATH=/opt/homebrew/bin:$HOME/bin:$PATH     # a login session over ssh starts with the system's own
 PAD=${1:?usage: pad-install.sh PAD KIT RUN_DIR}; O3=${2:?kit}; RUN_DIR=${3:?run folder}
 SER=${PIPE_SERIAL:?}; USER_SER=$(printf '%s' "$SER" | tr a-f A-F)
 PSSH=${PIPE_PSSH:?}; FB=${PIPE_FASTBOOT:?}; HIDL=${PIPE_HIDLOGIN:?}; UPG=${PIPE_UPGATE:?}; SECRET=${PIPE_SECRET:?}
