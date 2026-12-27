@@ -1,0 +1,7 @@
+The installed control client and process code are UniXNU-piano work
+under BSD-2-Clause-Patent. The license text is in package/PianoAne/LICENSE.
+Origin: UniXNU-piano b21cde413 and 4b702cda6, with the job policy from
+a46ad6e5e adapted to the PianoHelper task table. The installed executable
+has no engine or worker startup. The proof process retains desk3's graph
+client. Worker cleanup closes the group before waiting and shares one
+post-kill deadline. No third-party graph library ships with this task.

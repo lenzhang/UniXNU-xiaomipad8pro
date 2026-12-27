@@ -10,11 +10,12 @@ ctl="${2:-$here/../../../../package/PianoAne}"
 mkdir -p "$out"
 flags=(-arch arm64 -O2 -Wall -Wextra -Werror -DACCELERATE_NEW_LAPACK)
 cd "$here"
-xcrun clang "${flags[@]}" -I "$ctl" -o "$out/piano-aned-helper" anehelper_main.c anecore.c anestore.c anegraph.c \
+xcrun clang "${flags[@]}" -I "$ctl" -o "$out/piano-aned-helper" anehelper_main.c -framework CoreFoundation -framework IOKit
+xcrun clang "${flags[@]}" -I "$ctl" -o "$out/piano-aned-helper-proof" anehelper_proof.c anecore.c anestore.c anegraph.c \
     -framework Accelerate -framework CoreFoundation -framework IOKit
 xcrun clang "${flags[@]}" -o "$out/anegraph_run" anegraph.c anegraph_run.c -framework Accelerate -framework CoreFoundation
 xcrun clang -arch arm64 -fobjc-arc -O1 -Wall -o "$out/ane_client_probe" tests/ane_client_probe.m -framework Foundation -framework IOSurface
-built=("$out/piano-aned-helper" "$out/anegraph_run" "$out/ane_client_probe")
+built=("$out/piano-aned-helper" "$out/piano-aned-helper-proof" "$out/anegraph_run" "$out/ane_client_probe")
 # The NPU-leg probe: the same graphs through the graph library (llama.cpp's ggml) and its backends. Built only when
 # LLAMA_CPP_DIR names a built tree of the pinned revision (see tooling/native/fastrpc/LLAMA-HEXAGON.md); it finds the
 # library next to itself (copy libggml*.dylib and the backend modules into the same folder on the tablet).
