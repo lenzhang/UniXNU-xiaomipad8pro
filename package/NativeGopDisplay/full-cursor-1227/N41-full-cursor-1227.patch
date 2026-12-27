@@ -222,7 +222,23 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  #include "GopFlipTrace.h"                      // the flip trace: the last presents (portable, tests/gop_flip_trace_host.cpp)
  #include "GopDirectScanout.h"
  #include "GopDirectLeaseStats.h"
-@@ -551,12 +552,12 @@
+@@ -179,7 +180,6 @@
+ static constexpr size_t kSwapQueueLast = 8208;
+ static constexpr size_t kDisplayWidth = 8624;
+ static constexpr size_t kDisplayHeight = 8628;
+-static constexpr size_t kLastCompletedSwap = 8636;
+ static constexpr size_t kSystemPowerState = 8652;
+ static constexpr size_t kAPIPowerState = 8656;
+ static constexpr size_t kHardwarePowered = 8660;
+@@ -221,7 +221,6 @@
+ static constexpr size_t kSwapQueueLast = 6736;     // its tqh_last
+ static constexpr size_t kDisplayWidth = 7152;      // display_width() / display_height()
+ static constexpr size_t kDisplayHeight = 7156;
+-static constexpr size_t kLastCompletedSwap = 7164; // u32: the swap swap_complete_gated finished last
+ static constexpr size_t kSystemPowerState = 7180;  // u32: setPowerState's state
+ static constexpr size_t kAPIPowerState = 7184;     // u32: setAPIPowerState's state
+ static constexpr size_t kHardwarePowered = 7188;   // u32: the display is powered (swap_wait fails kIOReturnOffline while it is 0)
+@@ -551,12 +550,12 @@
      void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
      static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
      static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
@@ -239,7 +255,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      struct SwapDrain {
          uint64_t pacedWake = 0;
          bool waitingForTime = false, waitingForHold = false;
-@@ -716,14 +717,14 @@
+@@ -716,14 +715,14 @@
      uint32_t fRefreshPolicy;          // gopcompose::RefreshPolicy (native-gop-display-refresh)
      uint32_t fCursorMode;             // native-gop-display-cursor: 0 layer 1 not drawn, 1 its glyph rectangle, 2 the whole surface
      IOInterruptEventSource *fJobDone; // the copy thread -> the work loop: the job a swap waits for is done
@@ -256,7 +272,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      uint64_t fCursorJobs, fCursorNs, fCursorMaxNs, fCursorForced;
      uint64_t fPlaneSwaps, fPlaneMoves, fPlaneRefusals[unsigned(PianoDpuCursorResult::count)];
      uint64_t fPlaneSurfaceChanges, fPlaneSeedChanges;
-@@ -765,7 +766,7 @@
+@@ -765,7 +764,7 @@
      goplateboost::State fLateBoost;
      uint64_t fLateBoostSent = 0, fLateBoostRefused = 0, fLateBoostFailed = 0, fLateBoostLogged = 0;
      void lateBoost(IOService *gpu, uint64_t waitedNs, bool retired);
@@ -265,7 +281,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      // time of its latch as the display worker saw it (1: continuous clock, 2: absolute clock), moved by
      // machdep.native_gop_frame_info_phase_us, so that WindowServer's heartbeat timers lock to the panel instead of free-running.
      uint32_t fFrameInfoMode = gopframeinfo::kOff;   // fixed before the service registers
-@@ -778,7 +779,6 @@
+@@ -778,7 +777,6 @@
      struct sysctl_oid fFrameInfoOid = {}, fFrameInfoSendOid = {};
      uint64_t fFrameInfoFlipTime = 0;                // display worker: the clock right after this job's flip latched, 0 none
      uint64_t fRelbufInfoLatch = 0;                  // display worker: the same flip, on the absolute clock without phase adjustment
@@ -273,7 +289,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      gopframeinfo::Pending fFrameInfoPending;        // work loop
      IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;   // work loop: one release-buffer callback during this swap's retirement
      gopframeinfo::Stats fFrameInfoStats;            // work loop (queries: atomic)
-@@ -875,6 +875,7 @@
+@@ -875,6 +873,7 @@
      void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
      static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
      void recordCursor(const PianoDpuCursorRequest &, bool visible);
@@ -281,7 +297,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      void invalidateCursorHoldImage();
      bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false,
                        bool *uncoveredFlip = nullptr);
-@@ -883,7 +884,6 @@
+@@ -883,7 +882,6 @@
      // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
      void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
      void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
@@ -289,7 +305,15 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
      void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
                                                 uint32_t holdUs) const;
-@@ -937,12 +937,6 @@
+@@ -913,7 +911,6 @@
+     const IOMemoryDescriptor *fDirectBacking = nullptr;
+     bool fDirectNeedsShadow = false;                   // includes an indeterminate first flip
+     bool fDirectAwaitingBase = false;                  // worker, a retired surface cannot feed refresh copies
+-    bool fDirectMayFetch = false;                     // atomic, including the call before its first latch
+     bool fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false;  // fCopyLock
+     uint8_t *fDirectShadowPixels = nullptr;           // worker staging, never scanned by the DPU
+     uint64_t fDirectShadowSerial = 0;                 // the completed shadow for a job retrying its latch
+@@ -937,12 +934,6 @@
      bool __attribute__((noinline)) openVideo(const Job &);
      bool runCursorPosition(const Job &);
      bool cursorCanOutliveBase(const Job &);
@@ -302,7 +326,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      void prepareCursorRetry(Job &);
      bool readDirectFence(pianodisplay::Fence &);
      bool directProducerReady(const Job &);
-@@ -1001,7 +995,6 @@
+@@ -1001,7 +992,6 @@
      uint64_t pickSurfaceFence(const Job &);
      bool checkSurfaceFence(const Job &, uint32_t swapID, uint64_t picked, uint64_t &global);
      __attribute__((noinline)) gopfence::Acquire waitJobFence(const Job &, bool ordinary, uint64_t started = mach_absolute_time());
@@ -310,7 +334,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      gopfence::Acquire waitDirectFallback(const Job &);
      gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
      bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired);
-@@ -1083,6 +1076,9 @@
+@@ -1083,6 +1073,9 @@
      bool bootCoverInterrupted = false; // a real display-off, published by the family gate
      unsigned submitting = 0;
      uint64_t timeouts = 0;
@@ -320,7 +344,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      uint32_t lastCursorSwapID = 0;
      bool hasCursorSwapID = false;
      IOInterruptEventSource *dpHeadEvent = nullptr;
-@@ -1109,23 +1105,6 @@
+@@ -1109,23 +1102,6 @@
      // Under fCopyLock. The image is only an eligibility hint. PianoDpu checks
      // its own active window before it honors a position-only request.
      gopcompose::CursorHoldImage cursorHoldImage;
@@ -344,7 +368,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      // Serialized by the family work loop. Each successful base completion while lit owes WindowServer two vsyncs; a later one
      // extends the same debt, since those vsyncs follow both. Dark drops the debt; cursor-only completions never take it.
      // taken counts the completions that took the debt (the known positive beside lt2's expected 0), idle those of them that found the
-@@ -1262,12 +1241,9 @@
+@@ -1262,12 +1238,9 @@
  RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
 
  // The flip trace (GopFlipTrace.h, 2026-12-14), the built-in display's: file scope like the route refusals above. The copy thread
@@ -358,7 +382,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  struct sysctl_oid gFlipTraceOid;
  bool gFlipTraceRegistered = false;
  // Full-frame presents kept off the DPU because no retired producer fence covered them. File scope: the class is at its allocation bound.
-@@ -2082,7 +2058,7 @@
+@@ -2082,7 +2055,7 @@
      GOPLOG("composition: layer 0 the frame, layer 1 the cursor %s; a swap completes %s; refresh copies %s; a frame is copied only "
             "once the GPU retired its fence (hang guard %u ms)\n",
             fCursorMode == 0 ? "not drawn (native-gop-display-cursor=0)" : fCursorMode == 2 ? "blended, its whole surface" :
@@ -367,7 +391,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
             deferNames[fDefer], refreshNames[fRefreshPolicy], fGpuFenceWaitMs);
      if (fDamageMode)
          GOPLOG("damage: a fence-covered frame whose swap names its dirty region recomposes only that region and the cursor's (its "
-@@ -2406,6 +2382,18 @@
+@@ -2406,6 +2379,18 @@
          sysctl_unregister_oid(&fShotOid);   // drains active handlers before the boot mapping is released
          fShotRegistered = false;
      }
@@ -386,7 +410,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOMobileFramebufferLegacy::stop(provider);
      releaseDisplayResources();
  }
-@@ -2502,7 +2490,7 @@
+@@ -2502,7 +2487,7 @@
                                                fFlipMode, fDefer == gopcompose::kDeferAlways, fPairRequested && !fBuiltin);
          fFrameInfoMode = on ? frameInfo : static_cast<unsigned>(gopframeinfo::kOff);
          if (frameInfo)
@@ -395,7 +419,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                     "flip reports its latch on the %s clock, moved by machdep.native_gop_frame_info_phase_us=%d; "
                     "machdep.native_gop_frame_info_send=%u, 0: no time sent, the heartbeat free-runs)\n", frameInfo,
                     on ? "on" : "off: needs the 27.3 layout, 120 Hz panel scanout and completion at the latch",
-@@ -2584,10 +2572,10 @@
+@@ -2584,10 +2569,10 @@
          unsigned relbufInfo = 1;
          PE_parse_boot_argn("gop-relbufinfo", &relbufInfo, sizeof(relbufInfo));
          if (relbufInfo == 1) {
@@ -408,7 +432,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
      }
      if (fExternal && !fPhysical) {   // D6: the plug schedule's timer, on the same work loop
-@@ -2746,6 +2734,11 @@
+@@ -2746,6 +2731,11 @@
      fPipe.swapDone(false);
      if (!swap || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != swap)
          return;
@@ -420,7 +444,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (shown) {
          fSwapTimeline->accounting.queue.confirmed(swap);
          swap_complete_gated();
-@@ -2783,6 +2776,7 @@
+@@ -2783,6 +2773,7 @@
      if (busy)
          return false;
      finishWaitingSwap(false);
@@ -428,7 +452,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      while (auto *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
          fSwapTimeline->accounting.queue.local(swap);
          dropSwap_gated(swap, false);
-@@ -3209,19 +3203,33 @@
+@@ -3209,19 +3200,33 @@
      using gopaccount::Path;
      auto &path = fSwapTimeline->accounting.queue.path;
      const auto previous = path;
@@ -472,7 +496,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // GopDisplayHold.h: whether the queue's head waits for a display hold taken before it was submitted (its frame's command buffer not
-@@ -3264,7 +3272,7 @@
+@@ -3264,7 +3269,7 @@
      }
  }
 
@@ -481,7 +505,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  {
      if (fMaxLayers <= 1 || fExternal || fPhysical || !fFlipMode || !fCursorMode || !cursorPlaneEnabled() ||
          fModeActive || fModeClosing || (fPowerPublished && !fPowerPublishedOn) || fPipe.layers.scaledWidth ||
-@@ -3282,12 +3290,12 @@
+@@ -3282,12 +3287,12 @@
      const auto image = fSwapTimeline->cursorHoldImage;
      // A forced/final refresh or repair in the slot can become a base job
      // when merged. Preserve its normally ordered path.
@@ -496,7 +520,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          gopcompose::slotKind(slot, ioSurfacePixelFormat(glyph), width, height, fVideo.v_width, fVideo.v_height) !=
              gopcompose::SlotKind::cursor)
          return false;
-@@ -3310,75 +3318,6 @@
+@@ -3310,75 +3315,6 @@
          at<IOMFBSwapIORequest **>(this, kSwapQueueLast) = prev;
      *prev = next;
      return next;
@@ -572,7 +596,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
-@@ -3448,10 +3387,13 @@
+@@ -3448,10 +3384,13 @@
  NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(uint64_t pacedPeriod)
  {
      SwapDrain result;
@@ -590,7 +614,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          const uint64_t now = pacedPeriod ? mach_absolute_time() : 0;
          if (pacedPeriod && (result.pacedWake = fPresentationPace.deferUntil(now)))
              break;
-@@ -3476,19 +3418,10 @@
+@@ -3476,19 +3415,10 @@
          }
          at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
          iomfbUpdateSwapInfoState(this, swap, 2);
@@ -613,7 +637,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              const uint64_t prevFrames = fFrames;
              program_hardware_gated(cursorPositionOnly);
              if (pacedPeriod && (fFrames != prevFrames || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr))
-@@ -3500,14 +3433,9 @@
+@@ -3500,14 +3430,9 @@
          }
      }
      IOLockLock(fCopyLock);
@@ -630,7 +654,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockUnlock(fCopyLock);
      return result;
  }
-@@ -3541,6 +3469,8 @@
+@@ -3541,6 +3466,8 @@
      const uint64_t pacedPeriod = softwarePaced() ? refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz)) : 0;
      const uint64_t frames = fFrames;
      const auto [pacedWake, waitingForTime, waitingForHold] = drainSwaps_gated(pacedPeriod);
@@ -639,7 +663,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      // The refresh countdown of the frame on screen (none while a swap waits for the copy thread; the copy thread skips the ones a
      // fence-covered frame does not need, GopCompose.h refreshNeeded).
      auto &refresh = fSwapTimeline->refresh;
-@@ -3558,7 +3488,7 @@
+@@ -3558,7 +3485,7 @@
          queueRefresh(refresh);
      }
      switch (gopcompose::queueTick(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr,
@@ -648,7 +672,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      case gopcompose::QueueTick::Behind:
          fBehind++;
          break;
-@@ -3892,7 +3822,7 @@
+@@ -3892,7 +3819,7 @@
      }
      // No queue tick while nothing needs one. Completion and new swaps call this directly.
      if (gopcompose::vblIdleStops(fFlipMode || fVblIdleStop, fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
@@ -657,7 +681,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (!fVblIdle) {
              fIdleStops++;
              // Keep two frames for the gaps between closely spaced swaps.
-@@ -3920,7 +3850,7 @@
+@@ -3920,7 +3847,7 @@
      fVblIdle = false;
      // The display off: no tick while nothing needs one (the panel is dark; a submitted swap calls this anyway, the power-on restarts it).
      if (gopcompose::vblStops(fVblDarkStop, fPowerPublished && !fPowerPublishedOn, fPipe.refreshLeft,
@@ -666,7 +690,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                               at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
          if (!fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
              GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
-@@ -3958,7 +3888,7 @@
+@@ -3958,7 +3885,7 @@
  bool NativeGopDisplay::swapActive_gated() const
  {
      auto *self = const_cast<NativeGopDisplay *>(this);
@@ -675,7 +699,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
             at<IOMFBSwapIORequest *>(self, kSwapQueueFirst) || at<IOMFBSwapIORequest *>(self, kFenceQueueFirst);
  }
 
-@@ -3966,11 +3896,10 @@
+@@ -3966,11 +3893,10 @@
  {
      if (!fModeGateAttached || fModeClosing || fExternal)
          return;
@@ -689,7 +713,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      fModeGate->commandWakeup(&fSwapTimeline, false);
  }
 
-@@ -3990,7 +3919,10 @@
+@@ -3990,7 +3916,10 @@
  IOReturn NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool complete)
  {
      fSwapTimeline->accounting.queue.drop(swap);
@@ -701,7 +725,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // The family's function has no status: its return register holds the owning client's pointer (rea-1222/REA-audit-family-returns-1224.md N2),
-@@ -4001,7 +3933,8 @@
+@@ -4001,7 +3930,8 @@
      const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
      fSwapTimeline->accounting.queue.aborted(swap, unsigned(state), current_thread());
      IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
@@ -711,7 +735,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return kIOReturnSuccess;
  }
 
-@@ -4012,13 +3945,12 @@
+@@ -4012,13 +3942,12 @@
  {
      IOMFBSwapIORequest *cur = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
      const uint32_t curID = cur ? at<uint32_t>(cur, kSwapID) : 0;
@@ -728,7 +752,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          fSwapTimeline->noteComplete(curID);
      swapChanged_gated();
      return kIOReturnSuccess;
-@@ -4046,12 +3978,22 @@
+@@ -4046,12 +3975,22 @@
          if (!fModeGateAttached || fModeClosing || !presentationOnline() ||
              ((at<uint8_t>(this, kHardwareStarted) & 1u) && !at<uint32_t>(this, kHardwarePowered)))
              return kIOReturnOffline;
@@ -756,7 +780,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (d.verdict == gopswap::WaitVerdict::CompleteNow) {
              if (droppedTarget) {
                  const auto &tl = *fSwapTimeline;
-@@ -4066,7 +4008,7 @@
+@@ -4066,7 +4005,7 @@
          if (d.verdict == gopswap::WaitVerdict::NonBlockingBusy)
              return kIOReturnBusy;
          const uint64_t now = mach_absolute_time();
@@ -765,7 +789,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              ++fSwapTimeline->timeouts;
              dropped.timedOut += droppedTarget;
              return kIOReturnTimeout;
-@@ -4078,7 +4020,9 @@
+@@ -4078,7 +4017,9 @@
          }
          // Atomically release the gate so completion, cancel and stop can run.
          // Every wake uses the original deadline, even a spurious VBlank.
@@ -776,7 +800,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              return kIOReturnAborted;
      }
  }
-@@ -4088,22 +4032,13 @@
+@@ -4088,22 +4029,13 @@
      if (!presentationOnline())
          return kIOReturnOffline;
      const bool power = gopswap::isPowerWaitOption(options);
@@ -805,7 +829,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return fModeGate->runAction([](OSObject *owner, void *target, void *flags, void *until, void *) {
          return static_cast<NativeGopDisplay *>(owner)->waitForSwap_gated(*static_cast<unsigned *>(target),
              *static_cast<unsigned *>(flags), *static_cast<uint64_t *>(until));
-@@ -4159,8 +4094,10 @@
+@@ -4159,8 +4091,10 @@
          --d->fSwapTimeline->submitting;
          if (status != kIOReturnSuccess)
              tl.rollbackSubmit(submitted, prev, had);
@@ -817,7 +841,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          d->swapChanged_gated();
          return status;
      }, rec, client, out, &id);
-@@ -4832,18 +4769,24 @@
+@@ -4832,18 +4766,24 @@
      IOLockLock(fCopyLock);
      auto &admission = fSwapTimeline->admission;
      gopcompose::admitSwapInto(admission, fSlot, fBusy, job, change, fDefer);
@@ -848,7 +872,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              IOLockWakeup(fCopyLock, &fSlot, true);
      }
      IOLockUnlock(fCopyLock);
-@@ -4859,13 +4802,16 @@
+@@ -4859,13 +4799,16 @@
      if (wait) {
          fPipe.pending = true;
          fPipe.waitSerial = admission.waitSerial;
@@ -868,7 +892,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
-@@ -4986,8 +4932,10 @@
+@@ -4986,8 +4929,10 @@
              linear.latchUs = u.flip.latchUs;
              linear.flushMask = u.flip.flushMask;
              linear.latchFrame = u.flip.latchFrame;
@@ -880,7 +904,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              else {
                  traceFlip(base, u.flip, true, true);
                  ++fLosslessFlips;
-@@ -5053,13 +5001,12 @@
+@@ -5053,13 +4998,12 @@
      cursor.frame.size = sizeof cursor;
      cursor.frame.version = positionOnly ? kPianoDpuCursorMoveVersion : kPianoDpuCursorVersion;
      const uintptr_t selector = positionOnly ? kPianoDpuFlipCursorMove : kPianoDpuFlipCursor;
@@ -895,7 +919,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return shown;
  }
 
-@@ -5102,13 +5049,12 @@
+@@ -5102,13 +5046,12 @@
          return kPianoDpuFlipOff;
      const uintptr_t info = request.flip.surface ? fSwapTimeline->fenceObservedUs : (cursorVisible ? kPianoDpuFlipKeepCursor : 0);
      void *cursorArg = cursorVisible ? static_cast<void *>(cursorVisible) : static_cast<void *>(cursor);
@@ -910,7 +934,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return result;
  }
 
-@@ -5167,17 +5113,6 @@
+@@ -5167,17 +5110,6 @@
  }
 
  // A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
@@ -928,7 +952,15 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed,
                                                               uint32_t holdUs) const
  {
-@@ -5499,8 +5434,10 @@
+@@ -5396,7 +5328,6 @@
+     fCursorPlaneShown = cursorVisible;
+     if (!cursorVisible)
+         invalidateCursorHoldImage();
+-    __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
+     for (auto &entry : fSurfaceMaps) {
+         if (entry.surface && reinterpret_cast<OSObject *>(entry.surface) == fDirectSurface)
+             dropSurfaceMap(entry);
+@@ -5499,8 +5430,10 @@
 
  void NativeGopDisplay::finishScaleQuarantine()
  {
@@ -940,7 +972,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (presentationOnline()) {
          __atomic_store_n(&fPresentation, uint8_t(gopmodes::Presentation::quarantined), __ATOMIC_RELEASE);
          fVBLDue = 0;
-@@ -5527,6 +5464,7 @@
+@@ -5527,6 +5460,7 @@
          return;  // the worker posts another event after it stops reading the swap's surfaces
 
      finishWaitingSwap(false);
@@ -948,7 +980,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      while (auto *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
          fSwapTimeline->accounting.queue.local(swap);
          dropSwap_gated(swap, false);
-@@ -5668,11 +5606,6 @@
+@@ -5668,11 +5602,6 @@
      display->fPanelPower.wakeComplete = false;
      const bool done = swap && display->fDoneSerial >= display->fWaitSerial;
      const uint64_t latched = display->fPhysical ? display->fDpLatchedGeneration : 0;
@@ -960,7 +992,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockUnlock(display->fCopyLock);
      if (wake) {
          display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
-@@ -5699,12 +5632,8 @@
+@@ -5699,12 +5628,8 @@
          if (!done)
              display->queueScanoutRepair();
      }
@@ -974,7 +1006,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          bool shown = false;
          if (latched && latched == display->dpGeneration()) {
              pianodpd::Request request;
-@@ -5719,33 +5648,77 @@
+@@ -5719,33 +5644,77 @@
          display->finishWaitingSwap(shown);
          return;
      }
@@ -1076,7 +1108,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  void NativeGopDisplay::retainJob(const Job &job)
-@@ -5856,7 +5829,7 @@
+@@ -5856,7 +5825,7 @@
              GOPLOG("layer 1: %ux%u '%s' at (%d, %d) (swap %u): the cursor, %s\n", kind.width, kind.height, code, swap.x1, swap.y1, swapID,
                     !fCursorMode ? "not drawn (native-gop-display-cursor=0)"
                     : kind.format != gopcompose::kFormatBGRA ? "not drawn (only 'BGRA' is blended)"
@@ -1085,7 +1117,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          else
              GOPLOG("layer %u: %ux%u '%s' (swap %u): not composed (no position is known for layers 2 and 3)\n", layer, kind.width,
                     kind.height, code, swapID);
-@@ -5993,7 +5966,6 @@
+@@ -5993,7 +5962,6 @@
      if (cursor.newSeed) __atomic_add_fetch(&fPlaneSeedChanges, 1u, __ATOMIC_RELAXED);
      if (visible) __atomic_store_n(&fPlaneCacheMode, cursor.cacheMode, __ATOMIC_RELAXED);
      fCursorPlaneShown = visible;
@@ -1093,7 +1125,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      const gopcompose::CursorHoldImage image{cursor.glyph.surface, cursor.glyph.memory, cursor.glyphSeed,
                                             {cursor.glyphX, cursor.glyphY, cursor.glyphW, cursor.glyphH}};
      const bool movable = visible && image.permitsMove(image.surface, image.memory, image.seed, cursor.x, cursor.y,
-@@ -6009,10 +5981,7 @@
+@@ -6009,10 +5977,7 @@
          return;
      IOLockLock(fCopyLock);
      fSwapTimeline->cursorHoldImage = {};
@@ -1104,7 +1136,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockWakeup(fCopyLock, &fSlot, true);
      IOLockUnlock(fCopyLock);
  }
-@@ -6056,122 +6025,19 @@
+@@ -6056,122 +6021,19 @@
      return sameGlyph;
  }
 
@@ -1239,7 +1271,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
-@@ -6239,9 +6105,9 @@
+@@ -6239,9 +6101,9 @@
      }
      recordCursor(cursor, !onPanel.empty());
      flipped = cursor.flipFrame;
@@ -1251,7 +1283,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          gopcompose::Plan plan;
          plan.tryFlip = true;
          gopcompose::commitJob(fPanel, plan, true, {});
-@@ -6357,11 +6223,6 @@
+@@ -6357,11 +6219,6 @@
      Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
      const Rect whole = gopcompose::panelRect(width, height);
      const bool frameCovered = job.refresh ? fFrameCovered : covered;
@@ -1263,7 +1295,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      bool flipWithheld = false;
      const bool cursorHandled = !job.scaledWidth && !job.scaledHeight &&
          runCursorJob(job, base, cursor, o, onPanel, frameCovered, *flipped, false, &flipWithheld);
-@@ -6370,9 +6231,9 @@
+@@ -6370,9 +6227,9 @@
      if (flipWithheld)
          __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
      if (cursorHandled) {
@@ -1275,7 +1307,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (!onPanel.empty()) {
              fCursorX = o.x;
              fCursorY = o.y;
-@@ -6411,11 +6272,9 @@
+@@ -6411,11 +6268,9 @@
      // An uncovered swap is still being written: compose it into the boot framebuffer instead of scanning its live IOSurface.
      if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered)) {
          *flipped = true;
@@ -1290,7 +1322,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      }
      if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE))
          return false;
-@@ -6493,8 +6352,12 @@
+@@ -6493,8 +6348,12 @@
          if (!restoreScaled())
              return false;
          // The copy never shows half done: the boot framebuffer goes back on the panel only now.
@@ -1305,7 +1337,13 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (job.flip && (plan.full || plan.damage) && !job.refresh) {
              fFlipCopies++;
              if (plan.cursorForced && !fCursorForced++)
-@@ -6716,6 +6579,8 @@
+@@ -6710,16 +6569,16 @@
+                         return true;
+                     }, [&] {
+                         fillRgbFlip(request.flip, s, bgraFetchFormat(s, lossless));
+-                        __atomic_store_n(&fDirectMayFetch, true, __ATOMIC_RELEASE);
+                         return callDirectFrame(request, job, job.scanoutActive & 2u ? cursor : nullptr, converted);
+                     }, lossless, admitCursor);
                  refusal = outcome.refusal;
                  const auto result = outcome.result;
                  if (request.lease) {
@@ -1314,7 +1352,20 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                      auto *lease = static_cast<OSObject *>(request.lease);
                      if (converted) {
                          lease->release();
-@@ -7008,17 +6873,7 @@
+-                        __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
+                         fDirectAwaitingBase = false;
+                         fPanel = {};
+                         fPanel.flipped = flipped = true;
+@@ -6752,8 +6611,6 @@
+                     }
+                     lease->release();
+                     fDirectNeedsShadow |= outcome.needsShadow();
+-                    if (!fDirectNeedsShadow)
+-                        __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
+                     if (refusal == Reason::none && result < kPianoDpuFlipResults)
+                         __atomic_add_fetch(&fDirectDpuRefused[result], 1, __ATOMIC_RELAXED);
+                 }
+@@ -7008,17 +6865,7 @@
      return acquire;
  }
 
@@ -1332,7 +1383,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  {
      using S = gopfence::Source;
      auto &state = *fSwapTimeline;
-@@ -7110,12 +6965,10 @@
+@@ -7110,12 +6957,10 @@
          return ok;
      };
      const auto sleepPoll = [&](uint32_t delayNs) {
@@ -1346,7 +1397,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          wake = FenceWake::Ready;
          const auto noteSleep = [&](uint64_t requested) {
              if (mode != gopfence::Unavailable) {
-@@ -7138,12 +6991,8 @@
+@@ -7138,12 +6983,8 @@
                  if (wake == FenceWake::Event)
                      __atomic_fetch_add(&gGpuWatchWakes, 1, __ATOMIC_RELAXED);
                  if (wake == FenceWake::Slice) {
@@ -1361,7 +1412,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                  }
                  return;
              }
-@@ -7161,7 +7010,7 @@
+@@ -7161,7 +7002,7 @@
              }
              sharedEvent = false;
          }
@@ -1370,7 +1421,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              // The interval uses a 1 ns scale. Only the display worker waits on this channel.
              if (assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&fGpuFencePollMode), THREAD_UNINT,
                      TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY,
-@@ -7359,16 +7208,9 @@
+@@ -7359,16 +7200,9 @@
              continue;
          }
          auto &job = fSwapTimeline->current;
@@ -1388,7 +1439,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
          if (!fPanelPower.canPresent() || (!retryJob.serial && !gopcompose::takeJob(fSlot, fBusy, &job))) {
              if (!fDirectLease) {
-@@ -7405,9 +7247,6 @@
+@@ -7405,9 +7239,6 @@
              retryJob = {};
          } else {
              accounting.begin();
@@ -1398,7 +1449,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
          uint64_t waited = 0;
          absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
-@@ -7421,7 +7260,7 @@
+@@ -7421,7 +7252,7 @@
              if (waited > fWakeMaxNs)
                  fWakeMaxNs = waited;
          }
@@ -1407,7 +1458,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          const auto acquire = acquireWorkerFence(job, fenceRoute);
          if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {
              retryJob = job;
-@@ -7516,21 +7355,18 @@
+@@ -7516,21 +7347,18 @@
              __atomic_fetch_add(&fSwapTimeline->acquireFlips[unsigned(fSwapTimeline->acquireSource)], 1, __ATOMIC_RELAXED);
          __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
          uint64_t done = 0;
@@ -1435,7 +1486,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (signal && fJobDone)
              fJobDone->interruptOccurred(nullptr, nullptr, 0);
          IOLockLock(fCopyLock);
-@@ -7540,7 +7376,6 @@
+@@ -7540,7 +7368,6 @@
      accounting.discardWaiting();
      accounting.invalidateMove();
      IOLockUnlock(fCopyLock);
@@ -1443,7 +1494,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      clearCursorPlane();
      if (fDirectEnabled) {
          restoreDirect();
-@@ -7869,9 +7704,26 @@
+@@ -7869,9 +7696,26 @@
          return busy(gopshot::BusyReason::copyLock, epoch);
      epoch = display->fCapture.epoch;
      const int ready = display->shotCheckLocked(epoch);
@@ -1470,7 +1521,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      auto *chunk = static_cast<uint8_t *>(IOMallocData(GOP_SHOT_CHUNK_BYTES));
      if (!chunk)
          return ENOMEM;
-@@ -8884,8 +8736,9 @@
+@@ -8884,8 +8728,9 @@
              break;
          if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
              break;
@@ -1482,7 +1533,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
              break;
          if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
-@@ -8895,6 +8748,33 @@
+@@ -8895,6 +8740,33 @@
          // DMA4 cursor publishes 2 (the slots are mapped back to desktop/cursor roles, GopLayerRoles.h); every other display
          // keeps one composed plane. start_hardware runs before the family registers us; failing this contract must fail start.
          fMaxLayers = NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode && cursorPlaneEnabled() ? 2 : 1;
@@ -1516,7 +1567,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
              break;
          // QuartzCore 27.3's AppleDisplay constructor reads this boolean (the AppleDisplay::sub_18def4f68 query at 0x18def5bf0, the
-@@ -9561,10 +9441,6 @@
+@@ -9561,10 +9433,6 @@
          return kIOReturnBadArgument;
      if (fFrameInfoMode) {
          ++fFrameInfoStats.masks;
@@ -1527,7 +1578,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (fFrameInfoStats.masks <= 3)
              GOPLOG("frame info: type 3 mask %#x selected\n", mask);
      }
-@@ -9573,23 +9449,23 @@
+@@ -9573,23 +9441,23 @@
  }
  IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*name)[64], unsigned int *flags)
  {
@@ -1556,7 +1607,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          at<uint64_t>(request, kNotifyLastTime) = 0;
          if (fRelbufInfo && !enable)
              at<uint32_t>(request, kNotifyMask) = 0;
-@@ -9602,7 +9478,7 @@
+@@ -9602,7 +9470,7 @@
  {
      const bool builtin = !fExternal && !fPhysical;
      // A cursor present releases no app drawable: it takes no grace debt and cannot re-arm an idle tick.
@@ -1565,7 +1616,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (fRelbufInfo)
          fRelbufInfoSwap = swap;
      const IOReturn status = swap_complete_gated();
-@@ -9646,8 +9522,8 @@
+@@ -9646,8 +9514,8 @@
          return kIOReturnOffline;
      IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
      uint64_t absoluteLatch = 0;
@@ -1576,7 +1627,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          return kIOReturnUnsupported;
      if (at<uint32_t>(swap, kSwapDropReasons))
          return kIOReturnUnsupported;
-@@ -9669,10 +9545,8 @@
+@@ -9669,10 +9537,8 @@
              GOPLOG("frame info: first swap reported with its latch (swap %u)\n", swapID);
      }
      SwapInfo *info = fSwapInfo.next();
@@ -1589,7 +1640,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (gopswapinfo::held<NATIVE_GOP_IOMFB_ABI>(this)) {
          const bool dropped = fSwapInfo.hold();
          if (!fExternal) {
-@@ -9695,25 +9569,29 @@
+@@ -9695,25 +9561,29 @@
      if (!presentationOnline())
          return kIOReturnOffline;
      const SwapInfo *info = reinterpret_cast<const SwapInfo *>(blob);
@@ -1637,7 +1688,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          ++fFrameInfoStats.packets;
          auto &delivery = fSwapTimeline->accounting.delivery;
          uint64_t elapsed = 0;
-@@ -9722,29 +9600,8 @@
+@@ -9722,29 +9592,8 @@
              absolutetime_to_nanoseconds(mach_absolute_time() - delivery.start, &elapsed);
          }
          delivery.sent(fFrameInfoStats.packets, result == kIOReturnSuccess, elapsed);
@@ -3722,6 +3773,15 @@ diff --git a/package/NativeGopDisplay/tests/cursor_path_fixture.h b/package/Nati
      struct { const void *glyph = nullptr; } fenceCursor;
      bool fenceCursorNeedsDrain = false;
      gopdirect::Layer layer{};
+@@ -206,7 +206,7 @@
+   DpuModel dpu, *fDpu = &dpu;
+   IOService gpu, *fGpu = &gpu;
+   pianodisplay::Fence producer{2, 1ull << 63, 0, 1, 1};
+-  bool fDirectNeedsShadow = false, fDirectMayFetch = false, fDirectAwaitingBase = false;
++  bool fDirectNeedsShadow = false, fDirectAwaitingBase = false;
+   bool fDpuSwaps = false, fUnfinished = false;
+   bool fNeedFenced = false, fFrameCovered = false;
+   uint32_t issuedFence = 0;
 @@ -318,7 +318,7 @@
        assert((request.activeSlots == 3) == bool(cursor));
        assert(request.flip.width == 3200 && request.flip.height == 2136 && request.flip.format == gopcompose::kFormatBGRA);
@@ -4733,25 +4793,51 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
      testAbortOrder();
      testFailedHoldUsesFamilyTimestamp();
      testFailedHoldDropsBothQueues();
+@@ -303,7 +320,7 @@
+     constexpr uint32_t highBit = 0x80000000u;
+     const struct {
+         uint32_t lastCompleted, swapID, options;
+-        bool directMayFetch;
++        bool heldByReader;
+         IOReturn expected;
+     } cases[] = {
+         {10, 10, 0, false, kIOReturnSuccess},
 @@ -317,7 +334,7 @@
          {10, 11, highBit, false, kIOReturnBusy},
          {0xfffffffeu, 1, highBit, false, kIOReturnBusy}, // still pending across wrap
          { 0,  0, highBit | 2u, false, kIOReturnBusy},          // no completed swap
 -        {10,  9, 0, true, kIOReturnBusy},           // the panel may still fetch directly
-+        {10,  9, 0, true, kIOReturnSuccess},        // the request retired through the worker
++        {10,  9, highBit, true, kIOReturnBusy},     // a reader holds the completed job
      };
 
      for (const auto &test : cases) {
-@@ -326,6 +343,8 @@
+@@ -326,11 +343,22 @@
          display.queue=&queued;
          display.timeline.noteSubmit(test.swapID);
          display.lastCompleted = test.lastCompleted;
-+        if (test.lastCompleted && gopswap::seqAtLeast(test.lastCompleted, test.swapID))
+-        display.fDirectMayFetch = test.directMayFetch;
++        if (test.heldByReader) {
++            display.queue = nullptr;
++            auto &flight = display.timeline.flight;
++            ++flight.readers;
++            flight.push(&queued, test.swapID, 1, 0, false, {}, 0);
++            flight.finish(1, {true, 20, 20, 0});
++            decltype(display.timeline.flight)::Entry entry;
++            assert(!flight.popDone(entry));
++        } else if (test.lastCompleted && gopswap::seqAtLeast(test.lastCompleted, test.swapID)) {
++            display.queue = nullptr;
 +            display.timeline.noteFinished(test.swapID);
-         display.fDirectMayFetch = test.directMayFetch;
++        }
          const IOReturn result = display.swap_wait(nullptr, test.swapID, test.options, 0);
          if (result != test.expected) {
-@@ -338,12 +357,13 @@
+-            std::fprintf(stderr, "swap_wait: last=%u swap=%u options=%#x direct=%d returned %d, expected %d\n",
+-                         test.lastCompleted, test.swapID, test.options, test.directMayFetch, result, test.expected);
++            std::fprintf(stderr, "swap_wait: last=%u swap=%u options=%#x reader=%d returned %d, expected %d\n",
++                         test.lastCompleted, test.swapID, test.options, test.heldByReader, result, test.expected);
+             return 1;
+         }
+         assert(display.fWaitReleased == (test.expected == kIOReturnSuccess ? 1u : 0u));
+@@ -338,12 +366,13 @@
      NativeGopDisplay d;
      IOMFBSwapIORequest fence{11};
      d.lastCompleted=10;
@@ -4766,7 +4852,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
      assert(d.timeline.completedSwapID==10);
      d.gate.sleeps=0;
      assert(d.swap_wait(nullptr,11,1,2)==kIOReturnTimeout && d.gate.sleeps==2);
-@@ -438,6 +458,7 @@
+@@ -438,6 +467,7 @@
          c.queue = &base31;
          c.current = &cursor32;
          c.timeline.markCursorSwap(32);
@@ -4774,7 +4860,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
          // Simulate Apple's IOMobileFramebufferLegacy::swap_complete_gated advancing kLastCompletedSwap to 32.
          c.lastCompleted = 32;
          assert(!c.swap_complete_gated());
-@@ -465,6 +486,7 @@
+@@ -465,6 +495,7 @@
                  static IOMFBSwapIORequest b31{31};
                  g.queue = nullptr;
                  g.current = &b31;
@@ -5011,7 +5097,11 @@ diff --git a/package/NativeGopDisplay/tests/swap_wait_fixture.h b/package/Native
      int commandSleep(void *,uint64_t until,int) {
          if(sleeps++)assert(deadline==until);
          deadline=until;
-@@ -88,6 +90,8 @@
+@@ -84,10 +86,11 @@
+
+ struct NativeGopDisplay : IOMobileFramebufferLegacy {
+     uint32_t lastCompleted = 0;
+-    bool fDirectMayFetch = false;
      bool online = true;
      struct SwapState : gopswap::SwapChainTimeline {
          gopaccount::Accounting accounting;
@@ -5020,6 +5110,14 @@ diff --git a/package/NativeGopDisplay/tests/swap_wait_fixture.h b/package/Native
          unsigned submitting = 0;
          uint64_t timeouts = 0;
          struct {
+@@ -163,7 +166,6 @@
+ constexpr auto kSwapInfoTime = &NativeGopDisplay::familyTime;
+ constexpr auto kSwapInfoB = &IOMFBSwapIORequest::sequence;
+ template<class T> T &at(IOMFBSwapIORequest *s,T IOMFBSwapIORequest::*field){return s->*field;}
+-static constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
+
+ template <typename T>
+ T &at(NativeGopDisplay *display, T NativeGopDisplay::*field)
 diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py b/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
 --- a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
 +++ b/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
@@ -5080,6 +5178,15 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
             'void NativeGopDisplay::invalidateCursorHoldImage(',
             'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
             'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
+@@ -295,7 +295,7 @@
+     bool flipped = false;
+     const auto before = desktop.lease.refs;
+     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
+-    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product && d.fDirectMayFetch == !product);
++    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product);
+     assert(d.dpu.directFrames == unsigned(!product) && (desktop.lease.refs == before) == product);
+     assert(d.restoreDirect() && desktop.lease.refs == before);
+   }
 @@ -373,7 +373,9 @@
    ScanoutSource source[2]{};
    IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
@@ -5103,6 +5210,15 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
    assert(d.fPlaneMoves == 1 && d.dpu.x == 1701 && d.dpu.base == &a && a.lease.refs == 2);
    assert(!swap(2, nullptr, nullptr, 1701) && active == 1 && !d.dpu.visible);
    assert(d.dpu.base == &a && a.lease.refs == 2 && d.fDirectHits == 1 && !d.fDirectFallbacks);
+@@ -425,7 +429,7 @@
+   d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
+   bool flipped = false;
+   assert(d.runDirectJob(job, true, true, flipped, nullptr));
+-  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectMayFetch);
++  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
+   std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+ }
+
 @@ -611,10 +615,9 @@
    std::puts("NativeGopDisplay cursor path: refused final move replayed at the pipe position");
  }
@@ -5208,7 +5324,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          unsigned submitting = 0;
          uint64_t timeouts = 0;
      } swapState, *fSwapTimeline = &swapState;
-@@ -193,7 +198,7 @@
+@@ -193,18 +198,18 @@
      goptimed::VblankPhase fTimedPhase;
      gopmodes::PresentationPace fPresentationPace;
      gopsubmit::SubmitTimes fSubmitTimes;
@@ -5217,7 +5333,11 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 
      IOMFBSwapIORequest *queued = nullptr, *current = nullptr, *fence = nullptr;
      uint32_t lastCompleted = 0, powered = 1;
-@@ -205,6 +210,7 @@
+     uint8_t started = 1;
+-    bool fDirectMayFetch = false;
+     uint64_t fWaitReleased = 0;
+     uint64_t fTicks = 0, fReportStart = 0, fReportNext = 0, fReported = 0, fSubmitted = 0, fDropped = 0, fStalled = 0;
+     // A sleeping waiter lets the timer run: its next callback, or the wait's own deadline when nothing is armed before it.
      struct ModeGate {
          NativeGopDisplay *display;
          unsigned sleeps = 0;
@@ -5225,7 +5345,15 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          int commandSleep(void *, uint64_t deadline, int)
          {
              ++sleeps;
-@@ -314,7 +320,9 @@
+@@ -295,7 +300,6 @@
+ constexpr auto kSwapQueueFirst = &NativeGopDisplay::queued;
+ constexpr auto kCurrentSwap = &NativeGopDisplay::current;
+ constexpr auto kFenceQueueFirst = &NativeGopDisplay::fence;
+-constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
+ constexpr auto kHardwarePowered = &NativeGopDisplay::powered;
+ constexpr auto kHardwareStarted = &NativeGopDisplay::started;
+
+@@ -314,7 +318,9 @@
  static void completeCurrent(NativeGopDisplay &display, IOMFBSwapIORequest &swap)
  {
      display.current = &swap;
@@ -5235,7 +5363,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
  }
 
  static void testHardwareTimedPresent(IOInterruptEventSource &irq)
-@@ -602,7 +610,7 @@
+@@ -602,7 +608,7 @@
          assert(display.fVblankArmed);
          IOMFBSwapIORequest swap{};
          display.fPipe.refreshLeft = 0;
@@ -5244,7 +5372,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          display.swap_begin_gated();
          uint64_t edge = start + period;
          const uint64_t completion = start + latencyUs * 1000;
-@@ -613,7 +621,7 @@
+@@ -613,7 +619,7 @@
          }
          now = completion;
          assert(!display.fVblIdle);       // a waiting swap keeps the tick live at every latency
@@ -5253,7 +5381,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          completeCurrent(display, swap);
          display.swap_begin_gated();       // jobDoneAction's completion tail
          assert(display.familyCompletions == 1);
-@@ -698,7 +706,7 @@
+@@ -698,7 +704,7 @@
      display.swap_begin_gated();
      IOMFBSwapIORequest swap{};
      display.fPipe.refreshLeft = 0;
@@ -5262,7 +5390,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      display.swap_begin_gated();
      const uint64_t completion = now + 20000;
      while (display.timer.due && display.timer.due <= completion) {
-@@ -707,7 +715,7 @@
+@@ -707,7 +713,7 @@
      }
      now = completion;
      assert(!display.fVblIdle);
@@ -5271,7 +5399,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);
      display.swap_begin_gated();
      const uint64_t before = display.vsyncs;
-@@ -739,9 +747,9 @@
+@@ -739,9 +745,9 @@
      display.fPipe.refreshLeft = 1;
      assert(display.swap_begin_gated() == kIOReturnSuccess && display.fVblankArmed);
      display.fPipe.refreshLeft = 0;
@@ -5284,7 +5412,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);
      display.swap_begin_gated();       // jobDoneAction's completion tail
      assert(display.familyCompletions == 1 && display.fSwapTimeline->completionVbl.left == 2);
-@@ -824,12 +832,12 @@
+@@ -824,12 +830,12 @@
      display.swap_begin_gated();
      IOMFBSwapIORequest swap{};
      display.fPipe.refreshLeft = 0;
@@ -5299,7 +5427,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);             // queued jobDoneAction completion while dark
      display.swap_begin_gated();
      const uint64_t before = display.vsyncs;
-@@ -872,9 +880,9 @@
+@@ -872,9 +878,9 @@
          assert(display.swapState.completedSwapID == 11 && display.vsyncs == 1);   // noteComplete, and the waiters are woken
 
          cursor.id = 12;
@@ -5311,7 +5439,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 
          reason.id = 13;
          reason.dropReasons = 8;                           // the driver programs it; the family does not record its ID
-@@ -895,7 +903,7 @@
+@@ -895,7 +901,7 @@
      IOMFBSwapIORequest cursor{};
      for (uint32_t id = 1; id <= 119; ++id) {              // one second of coalesced pointer moves at 120 Hz
          cursor.id = id;
@@ -5320,7 +5448,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          completeCurrent(display, cursor);
          display.swap_begin_gated();
      }
-@@ -969,7 +977,7 @@
+@@ -969,7 +975,7 @@
      for (uint32_t id = 1; id <= 3; ++id)
          complete(id);
      assert(completion.taken == 3);
