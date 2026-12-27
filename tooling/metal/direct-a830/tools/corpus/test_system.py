@@ -115,8 +115,90 @@ class System(unittest.TestCase):
         self.assertTrue(faults)
         self.assertEqual(totals(extra)["passed"], 0)
 
+    def prepare_batch(self):
+        # Pure TSV producer for CLI tests only. It checks the real batch
+        # protocol, including option input and SHARD, without compiling AIR.
+        self.driver = self.work / "fixture"
+        self.driver.write_text(f"#!{sys.executable}\n" + BATCH)
+        self.driver.chmod(0o700)
+        self.options = self.work / "sets"
+        self.options.mkdir()
+        self.sets = self.options / "default.options.tsv"
+        self.sets.write_text("repair\tone\t125:33:01000000\n")
+        (self.root / "dyld_shared_cache_arm64e").write_bytes(b"prefix" + container(("external", 5)))
+        (self.root / "rays.metallib").write_bytes(container(("ray_query", 2), ("mesh", 7)))
+        self.fixed = self.work / "fixed.json"
+        self.invoke(DISCOVER, "--root", self.root, "--out", self.fixed, "--options", self.options)
+
+    def batch(self, name, *args, status=0):
+        return self.invoke(TOOLS / "run-corpus.py", "--driver", self.driver, "--root", self.root,
+                           "--out", self.work / name, "--options", self.options, *args, status=status)
+
+    def test_runner(self):
+        self.prepare_batch()
+        self.batch("before", "--manifest", self.fixed)
+        results = self.work / "before"
+        summary = json.loads((results / "summary.json").read_text())
+        self.assertEqual(summary["libraries"], 3)
+        default = summary["default"]
+        self.assertEqual((default["raw"], default["eligible"], default["passed"]), (7, 5, 4))
+        self.assertEqual(default["non_rt"], {"eligible": 4, "passed": 3})
+        self.assertEqual(default["categories"], {"pass": 4, "non-stage": 1, "skipped": 1, "compile-failure": 1})
+        self.assertEqual(summary["alternate"]["passed"], 1)
+        records = [json.loads(line) for line in (results / "results.jsonl").read_text().splitlines()]
+        self.assertEqual(len(records), 8)
+        self.assertTrue(all(r["interval_ns"] >= 0 and r["compiler"] for r in records))
+        self.assertEqual(next(r["reason"] for r in records if r["category"] == "compile-failure"), "translation")
+        self.assertEqual((results / "manifest.json").read_bytes(), self.fixed.read_bytes())
+        self.assertFalse(list(results.glob("**/*.metallib")))
+        for path in results.iterdir():
+            if path.is_file():
+                self.assertNotIn(str(self.work), path.read_text())
+
+    def test_missing_input_and_parse_loss(self):
+        self.prepare_batch()
+        paths = self.work / "list"
+        paths.write_text("/gone.metallib\n/A/default.metallib\n/bad.metallib\n")
+        (self.root / "bad.metallib").write_bytes(self.a.read_bytes()[:-1])
+        self.batch("incomplete", "--libraries", paths, status=1)
+        summary = json.loads((self.work / "incomplete/summary.json").read_text())
+        self.assertEqual(summary["states"], {"missing": 1, "ok": 1, "parse-loss": 1})
+        self.assertEqual(summary["unresolved_entries"], 4)
+        self.assertEqual(summary["default"]["passed"], 3)
+        self.assertFalse(summary["complete"])
+        self.assertTrue((self.work / "incomplete/default.tsv").is_file())
+
 
 def ok(name, stage, code="ab"):
     tag = {"vertex": "vs", "fragment": "fs", "kernel": "cs"}[stage]
     return (f"{name}\t{stage}\tOK\t\t\t{tag}:hash={code},instrs=2,waves=4,full=3,half=0,"
             "cat6=1,stp=0,ldp=0")
+
+
+BATCH = r'''
+import os, sys
+from pathlib import Path
+lib, output = map(Path, sys.argv[1:])
+assert lib.read_bytes().startswith(b"MTLB")
+assert "PIANO_BATCH_ONLY" not in os.environ
+i, n = map(int, os.environ["SHARD"].split("/"))
+def make(name, stage):
+    tag = {"vertex":"vs","fragment":"fs","kernel":"cs"}[stage]
+    return f"{name}\t{stage}\tOK\t\t\t{tag}:hash=ab,instrs=2,waves=4,full=3,half=0,cat6=1,stp=0,ldp=0"
+if "PIANO_BATCH_CONSTANTS" in os.environ:
+    rows = [make("#".join(line.split("\t")[:2]), "kernel")
+            for line in Path(os.environ["PIANO_BATCH_CONSTANTS"]).read_text().splitlines()]
+elif lib.name == "default.metallib":
+    rows = [make("shared","vertex"),make("shared","fragment"),make("shared","fragment"),
+            "repair\tkernel\tFAIL\tAIR->SPIR-V\ttranslation\t"]
+elif lib.name == "rays.metallib":
+    rows = [make("ray_query","kernel"),"mesh\tmesh\tSKIP\tstage\tmesh\t"]
+elif lib.name == "bad.metallib":
+    rows = ["(file)\t-\tFAIL\tAIR-load\tunreadable\t"]
+else:
+    rows = ["external\textern\tSKIP\tstage\textern\t"]
+with output.open("w") as out:
+    print("metallib\tfunction\tstage\tresult\tlayer\terror\tmetrics",file=out)
+    for row in rows[i::n]:
+        print(str(lib)+"\t"+row, file=out, flush=True)
+'''

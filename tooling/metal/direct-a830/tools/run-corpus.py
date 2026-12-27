@@ -1,162 +1,181 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Compile the shader corpus with one engine build and write a table per library.
+"""Compile a supplied system tree. Pass the same --manifest from corpus/inventory.py to both builds.
 
-usage: run-corpus.py --driver DRIVER --out DIR [--root SYSTEM] [--jobs N] [--libraries FILE] [NAME ...]
-
-DRIVER is a build's piano-direct-batch-compile. SYSTEM is the root the listed paths are under: "/" (default) or an
-extracted system image. NAME keeps the libraries whose name contains it. A library with an option file
-(corpus/NAME.options.tsv) is compiled a second time with those function constants.
-
-The run FAILS, and names the library, when a table cannot be trusted: a missing or unreadable library, a table that is
-empty or has not exactly one row per function in the container's own directory, a library in which nothing compiles and
-that is not marked "no-stage", a compiled function without its statistics, or a function that ran out of time. A
-function the compiler refuses is a result, not a failure of the run: compare-corpus.py judges those.
+The driver is piano-direct-batch-compile. Each run writes the input manifest, compiler identity, row
+diagnostics and timings, coverage by family, and the existing per-library TSVs. Use compare-corpus.py
+to judge regressions. A compile refusal is data. Incomplete tables go under incomplete/ and fail the run.
 """
 import argparse
-import collections
 import concurrent.futures
-import hashlib
-import importlib.util
+import itertools
+import json
 import os
-import re
 import subprocess
 import sys
+import tempfile
+import time
+from collections import Counter, defaultdict
 from pathlib import Path
 
-sys.dont_write_bytecode = True  # nothing written beside the scripts
-HERE = Path(__file__).resolve().parent
-# The second path is the build's staged copy of this directory.
-READER = next(path for path in (HERE.parents[1] / "translator-rebase/sweep/corpus.py", HERE.parent / "piano/corpus.py")
-              if path.exists())
-spec = importlib.util.spec_from_file_location("sweep", READER)
-sweep = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sweep)
-HEADER = "function\tstage\tresult\tlayer\terror\tmetrics\n"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "corpus"))
+from inventory import arguments, digest, encode, inventory
+from score import HEADER, NON_STAGE, differences, reconcile, stage, totals
 
 
-def library_name(path):
-    framework = re.fullmatch(r".*/([A-Za-z0-9]+)\.framework/.*/([^/]+)\.metallib", path)
-    return "-".join(framework.groups()) if framework else Path(path).name.removesuffix(".metallib")
+def shard(driver, path, options, index, count, timeout):
+    env = dict(os.environ, SHARD=f"{index}/{count}", PIANO_BATCH_TIMEOUT_S=timeout)
+    env.pop("PIANO_BATCH_ONLY", None)
+    env.pop("PIANO_BATCH_CONSTANTS", None)
+    if options:
+        env["PIANO_BATCH_CONSTANTS"] = str(options)
+    rows, faults = [], []
+    # emit() flushes after each row. Time the intervals at the pipe, not
+    # a guessed fraction of the library's wall time. Includes driver work.
+    start = previous = time.monotonic_ns()
+    with subprocess.Popen(["nice", "-n", "19", driver, path, "/dev/stdout"], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        header = child.stdout.readline().decode(errors="replace").rstrip("\n")
+        if not header.startswith("metallib\t" + HEADER):
+            faults.append(f"shard {index} missing batch header")
+        previous = time.monotonic_ns()
+        for line in child.stdout:
+            now = time.monotonic_ns()
+            prefix, _, text = line.decode(errors="replace").rstrip("\n").partition("\t")
+            if prefix != str(path):
+                faults.append(f"shard {index} unexpected library column")
+            else:
+                rows.append((text, now - previous))
+            previous = now
+    status = child.returncode
+    if status:
+        faults.append(f"shard {index} driver status {status}")
+    return rows, faults, dict(status=status, wall_ns=time.monotonic_ns() - start)
 
 
-def rows_of(text):
-    return [line.split("\t") for line in text.splitlines()[1:]]
+def inputs(root, lib, temporary):
+    path = root / lib["path"]
+    if lib["offset"] is not None:
+        with path.open("rb") as file:
+            file.seek(lib["offset"])
+            data = file.read(lib["size"])
+        if digest(data) != lib["sha256"]:
+            raise ValueError("embedded library changed after inventory")
+        path = temporary / (lib["table"] + ".metallib")
+        path.write_bytes(data)
+    yield path, None, lib["table"], len(lib["entries"])
+    if lib["options"]:
+        sets = temporary / (lib["table"] + ".options.tsv")
+        sets.write_text("".join("\t".join(row) + "\n" for row in lib["options"]))
+        yield path, sets, lib["table"] + "+options", len(lib["options"])
 
 
-def check(name, functions, rows, statuses, no_stage, options):
-    """Why this table cannot be trusted; empty when it can."""
-    faults = []
-    refused = [row[4] for row in rows if row[0] == "(file)"]
-    if refused:
-        return refused
-    if any(status not in (0, 3) for status in statuses):
-        faults.append(f"driver status {statuses}")
-    elif any(statuses):
-        faults.append("the front end does not list: " + ", ".join(r[0] for r in rows if r[3] == "AIR-list")[:300])
-    if not rows:
-        faults.append("empty table")
-    if options is None:
-        if functions is None:
-            faults.append("function directory unreadable")
-        elif sorted(row[0] for row in rows) != sorted(functions):
-            faults.append(f"{len(rows)} rows for {len(functions)} functions in the container")
-        compiled = any(row[2] == "OK" for row in rows)
-        if not compiled and not no_stage:
-            faults.append("nothing compiles")
-        if no_stage and any(row[2] != "SKIP" for row in rows):
-            faults.append('marked "no-stage" but has stages')
-    elif len(rows) != options:
-        faults.append(f"{len(rows)} rows for {options} option sets")
-    bare = [row[0] for row in rows if row[2] == "OK" and "hash=" not in row[5]]
-    if bare:
-        faults.append(f"{len(bare)} compiled functions without statistics, first {bare[0]}")
-    late = [row[0] for row in rows if row[3] == "timeout"]
-    if late:
-        faults.append(f"{len(late)} functions out of time, first {late[0]}")
-    return faults
+def measure(args, manifest, compiler):
+    out = args.out
+    timeout = os.environ.get("PIANO_BATCH_TIMEOUT_S", "120")  # existing loaded-host batch allowance
+    started = time.monotonic_ns()
+    meta = dict(compiler=compiler, manifest=digest(encode(manifest)), timeout_s=timeout, tables={})
+    libs = manifest["libraries"]
+    issues = list(manifest["errors"])
+    all_rows = []
+    with tempfile.TemporaryDirectory(dir=out) as scratch, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        pending = []
+        for lib in sorted(libs, key=lambda item: -len(item["entries"])):
+            if lib["sha256"] is None:
+                issues.append([lib["table"], lib["error"]])
+                (out / (lib["table"] + ".tsv")).unlink(missing_ok=True)
+                continue
+            for path, options, name, size in inputs(args.root, lib, Path(scratch)):
+                # Keep the existing granularity for large system libraries.
+                count = min(4 * args.jobs, 1 + size // 8)
+                parts = [pool.submit(shard, args.driver, path, options, i, count, timeout) for i in range(count)]
+                pending.append((lib, name, bool(options), parts))
+
+        for lib, name, alternate, parts in pending:
+            batches, problems, shards = zip(*(part.result() for part in parts))
+            # SHARD=i/n selects every nth listed entry. Concatenation would
+            # assign duplicate names and repeated option labels to wrong rows.
+            observations = [pair for group in itertools.zip_longest(*batches) for pair in group if pair]
+            lines = [line for line, _ in observations]
+            times = [ns for _, ns in observations]
+            absence = "crash" if any(s["status"] < 0 for s in shards) else "missing"
+            records, faults = reconcile(lib, alternate, lines, times, absence)
+            all_rows.extend(records)
+            faults.extend(itertools.chain.from_iterable(problems))
+            if lib["state"] != "ok":
+                faults.append(lib["state"])
+            if not alternate and "no_stage" in lib:
+                no_stage = all(stage(kind) in NON_STAGE for _, kind in lib["entries"])
+                if lib["no_stage"] != no_stage:
+                    faults.append('marked "no-stage" but has stages' if lib["no_stage"] else "nothing compiles")
+            meta["tables"][name] = dict(shards=shards, faults=faults, expected=len(records),
+                                        observed=len(lines), intervals_ns=times)
+            print(name, "expected", len(records), "rows", len(lines), dict(totals(records)["categories"]), flush=True)
+            target = out / (name + ".tsv")
+            if faults:
+                issues.append([name, " / ".join(faults)])
+                target.unlink(missing_ok=True)
+                target = out / "incomplete" / target.name
+                target.parent.mkdir(exist_ok=True)
+            target.write_text(HEADER + "\n" + "".join(line + "\n" for line in lines))
+
+    meta["wall_ns"] = time.monotonic_ns() - started
+    meta["issues"] = issues
+    (out / "run.json").write_bytes(encode(meta))
+    with (out / "results.jsonl").open("wb") as file:
+        for row in all_rows:
+            file.write(encode(dict(row, compiler=compiler)))
+    summary = dict(libraries=len(libs), complete=not issues, states=Counter(lib["state"] for lib in libs),
+                   unknown_counts=sum(lib["count"] is None for lib in libs),
+                   unresolved_entries=sum((lib["count"] or 0) - len(lib["entries"]) for lib in libs))
+    for group in ("default", "alternate"):
+        selected = [r for r in all_rows if r["specialization"] == group]
+        by_family = defaultdict(list)
+        for row in selected:
+            by_family[row["family"]].append(row)
+        summary[group] = totals(selected)
+        print(group, json.dumps(summary[group], sort_keys=True))
+        summary[group]["families"] = {key: totals(rows) for key, rows in by_family.items()}
+    (out / "summary.json").write_bytes(encode(summary))
+    for name, reason in issues:
+        print(f"CORPUS FAIL {name}: {reason}")
+    if issues:
+        return 1
+    print(f"CORPUS PASS {len(libs)} libraries, {summary['default']['raw']} directory entries reconciled")
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments(parser)
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--root", type=Path, default=Path("/"))
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--libraries", type=Path, default=HERE / "corpus/libraries.txt")
-    parser.add_argument("--options", type=Path, default=HERE / "corpus", help="directory of NAME.options.tsv files")
-    parser.add_argument("names", nargs="*")
+    parser.add_argument("--manifest", type=Path, help="require the same discovered inventory and options")
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    environment = dict(os.environ)
-    environment.setdefault("PIANO_BATCH_TIMEOUT_S", "120")
-    environment.pop("PIANO_BATCH_ONLY", None)
-    driver = args.driver.resolve()
-
-    runs, inputs, failures = [], [], []
-    for line in args.libraries.read_text().splitlines():
-        if not line or line.startswith("#"):
-            continue
-        listed, _, mark = line.partition("\t")
-        name = library_name(listed)
-        if args.names and not any(part in name for part in args.names):
-            continue
-        path = args.root / listed.lstrip("/")
-        for old in (args.out / f"{name}.tsv", args.out / f"{name}+options.tsv"):
-            old.unlink(missing_ok=True)
-        try:
-            data = path.read_bytes()
-        except OSError as error:
-            failures.append(name)
-            print(f"CORPUS FAIL {name}: {error.strerror}: {path}")
-            continue
-        directory = sweep.export_directory(data)
-        functions = None if directory is None else [entry for entry, _ in directory[1]]
-        inputs.append((name, hashlib.sha256(data).hexdigest(), str(len(functions or [])), str(path)))
-        runs.append((name, path, functions, mark == "no-stage", None, None))
-        options = args.options / f"{name}.options.tsv"
-        if options.exists():
-            sets = [l for l in options.read_text().splitlines() if l and not l.startswith("#")]
-            runs.append((f"{name}+options", path, functions, False, options, len(sets)))
-    if not inputs and not failures:
-        print("CORPUS FAIL: no library selected")
+    args.root = args.root.resolve()
+    args.driver = args.driver.resolve()
+    manifest = inventory(args.root, args.options, args.libraries, args.names)
+    if args.manifest:
+        frozen = json.loads(args.manifest.read_bytes())
+        if frozen != manifest:
+            print("CORPUS FAIL: not the same corpus", *differences(frozen, manifest), sep="\n")
+            return 1
+    if not manifest["libraries"]:
+        print("CORPUS FAIL: no library selected", manifest["errors"])
         return 1
-
-    def shard(run, index, count):
-        name, path, _, _, options, _ = run
-        part = args.out / f".{name}.{index}.part"
-        env = dict(environment, SHARD=f"{index}/{count}")
-        if options:
-            env["PIANO_BATCH_CONSTANTS"] = str(options)
-        done = subprocess.run(["nice", "-n", "19", driver, path, part], env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        text = part.read_text(errors="replace") if part.exists() else "\n"
-        part.unlink(missing_ok=True)
-        return done.returncode, [row[1:] for row in rows_of(text)]
-
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        pending = []
-        for run in sorted(runs, key=lambda run: -len(run[2] or [])):
-            count = min(4 * args.jobs, 1 + (run[5] or len(run[2] or [])) // 8)
-            pending.append((run, [pool.submit(shard, run, i, count) for i in range(count)]))
-        for (name, _, functions, no_stage, _, options), parts in pending:
-            results = [part.result() for part in parts]
-            rows = [row for _, part in results for row in part]
-            faults = check(name, functions, rows, sorted({status for status, _ in results}), no_stage, options)
-            count = collections.Counter(row[2] for row in rows)
-            print(f"{name} functions={len(functions or [])} OK={count['OK']} FAIL={count['FAIL']} SKIP={count['SKIP']}",
-                  flush=True)
-            if faults:
-                failures.append(name)
-                print(f"CORPUS FAIL {name}: {'; '.join(faults)}", flush=True)
-                continue  # No table: nobody can compare against one that is not whole.
-            (args.out / f"{name}.tsv").write_text(HEADER + "".join("\t".join(row) + "\n" for row in rows))
-    (args.out / "inputs.txt").write_text("".join("\t".join(row) + "\n" for row in sorted(inputs)))
-    if failures:
-        print(f"CORPUS FAIL {len(failures)} of {len(runs)}: {' '.join(failures)}")
-        return 1
-    print(f"CORPUS PASS {len(inputs)} libraries, {sum(int(row[2]) for row in inputs)} functions")
-    return 0
+    compiler = {"driver_sha256": digest(args.driver.read_bytes())}
+    engine = args.driver.with_name("libpiano_a830_direct.dylib")
+    if engine.exists():
+        compiler["engine_sha256"] = digest(engine.read_bytes())
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "run.json").unlink(missing_ok=True)
+    (out / "manifest.json").write_bytes(encode(manifest))
+    (out / "inputs.txt").write_text("".join(
+        f"{lib['table']}\t{lib['sha256']}\t{lib['count']}\t{lib['path']}\n" for lib in manifest["libraries"]))
+    return measure(args, manifest, compiler)
 
 
 if __name__ == "__main__":
