@@ -162,7 +162,7 @@ def read_either(head, tail):
             fields = bytearray(head[SECTOR:2 * SECTOR])
             other[:4 * SECTOR] = head[2 * SECTOR:6 * SECTOR]
             struct.pack_into('<QQ', fields, 24, *struct.unpack_from('<QQ', fields, 24)[::-1])
-            struct.pack_into('<Q', fields, 72, struct.unpack_from('<Q', fields, 24)[0] - 4)
+            struct.pack_into('<Q', fields, 72, (struct.unpack_from('<Q', fields, 24)[0] - 4) % (1 << 64))     # a wiped header says 0
             other[4 * SECTOR:] = _sealed(fields)
             pair = head, bytes(other)
         else:
@@ -376,12 +376,12 @@ def mkfs_esp(first, device):
 
 def store_pages(blocks):
     """The pages of the largest data store a macOS partition of BLOCKS holds: the donor's store_pages with NativeUfs's own room taken
-    out, 1 GiB at the end of the partition and 4 MiB before the store (common.py pool_store). Any number of pages, not whole GiB."""
+    out, 1 GiB at the end of the partition and 4 MiB before the store (common.py pool_store). In whole MiB, as there; not whole GiB."""
     room = blocks - pad.STORE_RESERVE - 1024 - 1   # and the store's header
     pages = room * 32768 // 32769                  # one bitmap block holds 32768 pages
     while pages + -(-pages // 32768) > room:
         pages -= 1
-    return pages
+    return pages // 256 * 256
 
 
 def pool(part):

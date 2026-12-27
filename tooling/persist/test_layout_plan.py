@@ -48,14 +48,15 @@ class Plans(unittest.TestCase):
                 self.assertEqual(new.parts[:33], table.parts[:33])
                 self.assertEqual(new.parts[33].guid, table.parts[33].guid)
 
-    def test_the_store_is_the_largest_that_fits_and_where_the_driver_looks(self):
+    def test_the_store_is_the_largest_whole_mib_that_fits_and_where_the_driver_looks(self):
         for _, _, _, table in self.each():
             macos = plan.plan(table, 'android-macos').part('macos_data')
             first, pages = plan.pool(macos)
             window = common.store_blocks(pages)
             self.assertEqual(first, common.store_first(macos.last, window))
             self.assertGreaterEqual(first, macos.first + 1024)              # NativeUfs's room before a store on this partition
-            self.assertLess(first - common.store_blocks(pages + 2) + window, macos.first + 1024)
+            self.assertLess(first - common.store_blocks(pages + 256) + window, macos.first + 1024)
+            self.assertEqual(pages % 256, 0)                                # the volumes in it are laid out in whole MiB
             self.assertNotEqual(pages % pad.GIB, 0)
 
     def test_sizes_that_do_not_fit_are_named(self):
@@ -84,8 +85,12 @@ class Plans(unittest.TestCase):
             half_head, half_tail = new_head[:3 * B] + head[3 * B:], new_tail[:3 * B] + tail[3 * B:]
             for pair, whole in (((head, new_tail), table), ((head, half_tail), table), ((half_head, new_tail), new), ((new_head, half_tail), new)):
                 self.assertEqual(plan.read_either(*pair), whole)            # the primary when it is whole, else the backup copy
+            for wiped in (bytes(B), new_head[B:B + 32] + bytes(B - 32), new_head[B:B + 24] + b'\xff' * 16 + new_head[B + 40:2 * B]):
+                self.assertEqual(plan.read_either(new_head[:B] + wiped + new_head[2 * B:], new_tail), new)
             with self.assertRaisesRegex(ValueError, 'both copies'):
                 plan.read_either(half_head, half_tail)
+            with self.assertRaisesRegex(ValueError, 'both copies'):
+                plan.read_either(bytes(6 * B), bytes(5 * B))
 
     def test_the_guard_partition_moves_nothing_of_an_installed_table(self):
         for blocks, head, tail, table in self.each():
