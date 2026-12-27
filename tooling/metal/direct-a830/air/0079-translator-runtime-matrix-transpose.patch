@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0078.
+# Piano modification: lower runtime AIR 2.7 transpose flags using the AIR 2.8 descriptors.
+diff --git a/crates/metal2vulkan/src/lower/simd/matrix.rs b/crates/metal2vulkan/src/lower/simd/matrix.rs
+index d492478..3c62db6 100644
+--- a/crates/metal2vulkan/src/lower/simd/matrix.rs
++++ b/crates/metal2vulkan/src/lower/simd/matrix.rs
+@@ -304,8 +304,7 @@ pub(super) fn select(
+     }
+     let (s, ops) = match *op {
+         SimdMatrix::MultiplyAccumulate16 { .. } => return Err(not_implemented()),
+-        // Canonicalization rewrote every AIR 2.7 block operation whose transpose flag is a
+-        // constant into the AIR 2.8 form; one whose flag is not is not lowered.
++        // Canonicalization converts both fixed and runtime transposes to AIR 2.8.
+         SimdMatrix::Load8x8Legacy { .. } | SimdMatrix::Store8x8Legacy { .. } => {
+             return Err(not_implemented())
+         }
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
+index 566ba73..056ac51 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
+@@ -677,7 +677,11 @@ fn refused_kernels() -> Vec<(&'static str, String)> {
+     );
+     let decl16 =
+         format!("declare <8 x float> @{op16}(<8 x float>, i1, <8 x float>, i1, <8 x float>)\n");
+-    // An AIR 2.7 block load whose transpose flag is no constant stays in that form.
++    vec![("mac16", kernel("mac16", 1, &body16, &decl16))]
++}
++
++#[test]
++fn legacy_runtime_transpose_compiles() {
+     let legacy = format!(
+         "  %w = load i32, ptr addrspace(1) %b0, align 4\n  %f = icmp ne i32 %w, 0\n  \
+          %a = tail call <64 x float> @{LOAD1}(ptr addrspace(1) %b0, i64 8, <2 x i64> zeroinitializer, i1 %f)\n  \
+@@ -685,17 +689,14 @@ fn refused_kernels() -> Vec<(&'static str, String)> {
+     );
+     let legacy_decl =
+         format!("declare <64 x float> @{LOAD1}(ptr addrspace(1), i64, <2 x i64>, i1)\n");
+-    vec![
+-        ("mac16", kernel("mac16", 1, &body16, &decl16)),
+-        (
+-            "legacy_runtime_transpose",
+-            kernel("legacy_runtime_transpose", 1, &legacy, &legacy_decl),
+-        ),
+-    ]
++    let name = "legacy_runtime_transpose";
++    let Some(bc) = assemble_text(name, &kernel(name, 1, &legacy, &legacy_decl)) else {
++        return;
++    };
++    typed_module(&bc, name, &moltenvk()).expect("AIR 2.7 runtime transpose");
+ }
+
+-/// The unmeasured 16x16x16 fragment layout is refused as `Unsupported{SimdgroupMatrix,
+-/// NotImplemented}`, and so is an AIR 2.7 block load whose transpose flag is no constant.
++/// The unmeasured 16x16x16 fragment layout is refused as Unsupported.
+ #[test]
+ fn unmeasured_forms_are_refused() {
+     let p = moltenvk();
+diff --git a/crates/metal2vulkan-air/src/canon/legacy_matrix.rs b/crates/metal2vulkan-air/src/canon/legacy_matrix.rs
+index e282c56..fe5468a 100644
+--- a/crates/metal2vulkan-air/src/canon/legacy_matrix.rs
++++ b/crates/metal2vulkan-air/src/canon/legacy_matrix.rs
+@@ -7,12 +7,9 @@
+ //! three `<2 x i64>`: an extent, a stride and an origin. The same MSL compiled both ways gives the
+ //! mapping: untransposed, the extent `(E, 8)`, the stride `(1, E)` and the
+ //! origin as it is; transposed, the extent `(8, E)`, the stride `(E, 1)` and the origin's lanes
+-//! swapped. `expand` rewrites each AIR 2.7 call whose transpose flag SCCP made a constant into
+-//! the AIR 2.8 call, building the vectors as the AIR 2.8 front end does (`insertelement` of `E`
+-//! into a constant vector, a `shufflevector` swapping the origin's lanes; a constant where `E` or
+-//! the origin is one), and retypes its declaration, so the lowering, memory provenance and the
+-//! lockstep facts read one form. A declaration with a call whose flag is no constant keeps every
+-//! call in the AIR 2.7 form, which lowering refuses.
++//! swapped. For a runtime flag, select between those vectors before the single memory operation.
++//! Keep the constant path folded. Retype the declaration and all its calls together so lowering,
++//! memory provenance and lockstep analysis see one form.
+
+ use std::collections::{BTreeMap, BTreeSet};
+
+@@ -20,7 +17,7 @@ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::intrinsics::{AirIntrinsic, SimdMatrix};
+ use crate::ir::{Block, Body, Call, Callee, Const, ConstId, Constant, FuncId, Idx, Inst, InstId};
+-use crate::ir::{InstKind, ModuleParts, Type, TypeId, Value};
++use crate::ir::{FastMath, InstKind, ModuleParts, Type, TypeId, Value};
+
+ use super::rewrite::invariant;
+
+@@ -61,14 +58,15 @@ enum Desc {
+ struct Plan {
+     op: SimdMatrix,
+     descriptors: [Desc; 3],
++    // Only a dynamic flag needs a second set and three selects.
++    alternate: Option<(Value, Box<[Desc; 3]>)>,
+ }
+
+ impl Plan {
+     fn emitted(&self) -> u32 {
+-        self.descriptors
+-            .iter()
+-            .filter(|d| matches!(d, Desc::Emit(_)))
+-            .count() as u32
++        let count =
++            |ds: &[Desc; 3]| ds.iter().filter(|d| matches!(d, Desc::Emit(_))).count() as u32;
++        count(&self.descriptors) + self.alternate.as_ref().map_or(0, |(_, ds)| 3 + count(ds))
+     }
+ }
+
+@@ -168,24 +166,15 @@ impl Vocab {
+     }
+ }
+
+-/// Rewrite every AIR 2.7 block load and store in the solved `body` whose declaration's every call
+-/// has a constant transpose flag into the AIR 2.8 form, and retype those declarations (see the
+-/// module). `body` is returned unchanged when there is none.
++/// Rewrite AIR 2.7 block operations and their declarations to the AIR 2.8 form.
+ pub(super) fn expand(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Result<Body, Error> {
+-    // The declarations to rewrite: every call of each has a constant flag.
+-    let mut kept: BTreeSet<FuncId> = BTreeSet::new();
+-    let mut refused: BTreeSet<FuncId> = BTreeSet::new();
++    let mut kept = BTreeSet::new();
+     for (_, inst) in body.insts.iter() {
+         m.tick(1)?;
+-        if let Some((decl, _, call)) = legacy(&inst.kind) {
+-            if flag(parts, call).is_some() {
+-                kept.insert(decl);
+-            } else {
+-                refused.insert(decl);
+-            }
++        if let Some((decl, _, _)) = legacy(&inst.kind) {
++            kept.insert(decl);
+         }
+     }
+-    kept.retain(|d| !refused.contains(d));
+     if kept.is_empty() {
+         return Ok(body);
+     }
+@@ -203,38 +192,44 @@ pub(super) fn expand(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Resu
+     let mut plans: BTreeMap<InstId, Plan> = BTreeMap::new();
+     for (i, inst) in body.insts.iter() {
+         m.tick(1)?;
+-        let Some((decl, op, call)) = legacy(&inst.kind) else {
++        let Some((_, op, call)) = legacy(&inst.kind) else {
+             continue;
+         };
+-        if !kept.contains(&decl) {
+-            continue;
+-        }
+         let modern = op
+             .modern()
+             .ok_or_else(|| invariant("a legacy op without a modern form"))?;
+-        let transposed = flag(parts, call).ok_or_else(|| invariant("a kept flag that varies"))?;
++        let transposed = flag(parts, call);
+         let first = usize::from(matches!(op, SimdMatrix::Store8x8Legacy { .. }));
+         let (Some(&e), Some(&o)) = (call.args.get(first + 1), call.args.get(first + 2)) else {
+             return Err(invariant("a legacy block operation without its operands"));
+         };
+-        let descriptors = if transposed {
+-            [
+-                v.with(parts, e, 8, 1, m)?,
+-                v.with(parts, e, 1, 0, m)?,
+-                v.swapped(parts, o, m)?,
+-            ]
++        let mut descriptors = |turned: bool| -> Result<_, Error> {
++            Ok([
++                v.with(parts, e, 8, u64::from(turned), m)?,
++                v.with(parts, e, 1, u64::from(!turned), m)?,
++                if turned {
++                    v.swapped(parts, o, m)?
++                } else {
++                    Desc::Ready(o)
++                },
++            ])
++        };
++        let primary = descriptors(transposed.unwrap_or(false))?;
++        let alternate = if transposed.is_none() {
++            let &cond = call
++                .args
++                .get(first + 3)
++                .ok_or_else(|| invariant("a missing transpose flag"))?;
++            Some((cond, Box::new(descriptors(true)?)))
+         } else {
+-            [
+-                v.with(parts, e, 8, 0, m)?,
+-                v.with(parts, e, 1, 1, m)?,
+-                Desc::Ready(o),
+-            ]
++            None
+         };
+         plans.insert(
+             i,
+             Plan {
+                 op: modern,
+-                descriptors,
++                descriptors: primary,
++                alternate,
+             },
+         );
+     }
+@@ -280,16 +275,32 @@ pub(super) fn expand(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Resu
+             let mut kind = inst.kind.clone();
+             remap(&mut kind)?;
+             if let (Some(plan), InstKind::Call(call)) = (plans.get(&i), &mut kind) {
+-                let mut operands = Vec::with_capacity(3);
+-                for d in &plan.descriptors {
+-                    operands.push(match d {
+-                        Desc::Ready(v) => map(*v)?,
++                let emit = |d: &Desc, out: &mut Body, m: &mut Meter| -> Result<Value, Error> {
++                    match d {
++                        Desc::Ready(v) => map(*v),
+                         Desc::Emit(k) => {
+-                            let mut k = k.clone();
+-                            remap(&mut k)?;
+-                            Value::Inst(out.push_inst(Inst { ty: v2, kind: k }, m)?)
++                            let mut kind = k.clone();
++                            remap(&mut kind)?;
++                            Ok(Value::Inst(out.push_inst(Inst { ty: v2, kind }, m)?))
+                         }
+-                    });
++                    }
++                };
++                let mut operands = Vec::with_capacity(3);
++                for (j, d) in plan.descriptors.iter().enumerate() {
++                    let f = emit(d, &mut out, m)?;
++                    let value = if let Some((cond, ds)) = &plan.alternate {
++                        let t = emit(&ds[j], &mut out, m)?;
++                        let kind = InstKind::Select {
++                            c: map(*cond)?,
++                            t,
++                            f,
++                            fmf: FastMath::NONE,
++                        };
++                        Value::Inst(out.push_inst(Inst { ty: v2, kind }, m)?)
++                    } else {
++                        f
++                    };
++                    operands.push(value);
+                 }
+                 let first = usize::from(matches!(plan.op, SimdMatrix::Store8x8 { .. }));
+                 let mut args: Vec<Value> = call.args.iter().take(first + 1).copied().collect();
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index 9f1ff1a..a171745 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -49,7 +49,7 @@
+ //!    decoder of Metal's parameter data (`rate_map_data`) in plain AIR: word loads through the
+ //!    call's map pointer and Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and
+ //!    stores** take their AIR 2.8 form, their extent, stride and origin built from the elements per
+-//!    row, the origin and the constant transpose flag (`legacy_matrix`). **Global built-in
++//!    row, the origin and the transpose flag (`legacy_matrix`). **Global built-in
+ //!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
+ //!    parameter appended to the entry (`global_builtin`).
+ //! 10. **ABI resolution and pruning**: predicate-gated parameters and outputs that are off
