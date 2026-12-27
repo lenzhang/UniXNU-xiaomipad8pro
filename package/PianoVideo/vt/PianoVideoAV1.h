@@ -17,7 +17,7 @@ constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // the AU caps in
 constexpr uint32_t MaxAu = kAuNarrow;
 // The firmware's LEVEL_AV1 menu is the V4L2 av1_level enum, whose index equals the
 // sequence header's seq_level_idx for the defined range: 2.0 is 0, 6.1 is 17.
-constexpr uint32_t kMaxLevel = 17;
+constexpr uint32_t kMaxLevel = 17, kMaximumParameters = 31;
 struct Config {
   uint32_t profile = 0, level = 0, bitDepth = 8, tier = 0, chromaSamplePosition = 0;
   uint32_t width = 0, height = 0;   // the active dimensions from the ImageDescription
@@ -30,7 +30,9 @@ struct Config {
   uint32_t format() const { return 0x61763031u; } // av01
   uint32_t pixelFormat() const { return decodePixelFormat(bitDepth, fullRange); }
   uint32_t hfiProfile() const { return profile; }      // V4L2 av1_profile MAIN = 0
-  uint32_t hfiLevel() const { return level; }          // the V4L2 av1_level menu index
+  // Keep the signalled index for operating point 0 and format identity.
+  // Maximum parameters has no menu entry. Request the top HFI level.
+  uint32_t hfiLevel() const { return level == kMaximumParameters ? kMaxLevel : level; }
   uint32_t hfiTier() const { return tier; }            // the TIER_AV1 cap: main tier 0
 };
 // Bounds of an av1C's configOBUs tail. A sequence header is one OBU inside it, so it is bounded by the same figure.
@@ -200,7 +202,7 @@ inline bool parseAv1C(const uint8_t *p, uint32_t n, Config &c, const char **reas
   const uint32_t subsX = (p[2] >> 3) & 1, subsY = (p[2] >> 2) & 1;
   c.chromaSamplePosition = p[2] & 3;
   if (c.profile != 0) return refuse("profile");       // the hardware lane is Main
-  if (c.level > kMaxLevel) return refuse("level");    // the firmware's LEVEL_AV1 menu ends at 6.1
+  if (c.hfiLevel() > kMaxLevel) return refuse("level");
   if (c.tier) return refuse("tier");                  // main tier only
   if (twelve || mono || !subsX || !subsY) return refuse("bitdepth-or-chroma");   // 8/10-bit 4:2:0 only
   c.bitDepth = high ? 10u : 8u;
