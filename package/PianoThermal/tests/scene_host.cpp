@@ -35,7 +35,6 @@ void highPowerDemand(bool battery, bool partial = false)
   const uint32_t wanted[] = {partial ? 3321600u : 3532800u, partial ? 3801600u : battery ? 4089600u : 4320000u};
   for (unsigned d = 0; d < 2; ++d) {
     auto &ds = sched.domains[d];
-    ds.idleSinceUpdate = true;
     auto &core = sched.cores[d ? 6 : 0];
     core.running = true;
     core.stamp = core.runStart = w.now;

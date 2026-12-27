@@ -35,9 +35,10 @@ RPMH_DIR=$D/package/PianoA830/adreno830/platform/sm8750
 "${CC:-cc}" -std=c11 "${host_flags[@]}" -c "$RPMH_DIR/Sm8750Rpmh.c" -o "$O/host-tests/Sm8750Rpmh.o"
 "$D/package/common/tests/run.sh" >&2
 for fixture in "$P"/tests/*_host.cpp; do
-  case $fixture in   # these two are built by their scripts, over the fixtures of schedutil_host.cpp and thermal_stall.cpp
+  case $fixture in   # these are built by their scripts, over the fixtures of schedutil_host.cpp and thermal_stall.cpp
     */decay_host.cpp) python3 "$P/tests/decay_host.py"; continue ;;
     */scene_host.cpp) python3 "$P/tests/scene_replay.py"; continue ;;
+    */pressure_host.cpp) python3 "$P/tests/pressure_replay.py"; continue ;;
   esac
   test_name=${fixture##*/}
   test_name=${test_name%.cpp}
