@@ -123,6 +123,13 @@ static void touch(Keyboard *k, NSString *finger, unsigned key) {
 static BOOL idle(Keyboard *k) { return !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)); }
 static BOOL slides(Keyboard *k) { return [k.board.superview.layer animationForKey:@"slide"] != nil; }
 
+// Clearing the local state alone would leave the last key repeating at the receiver.
+static void checkRelease(Keyboard *k) {
+    const TouchReport up = {0};
+    assert(sent.count == 1 && sent.firstObject.length == sizeof(up) && !memcmp(sent.firstObject.bytes, &up, sizeof(up)));
+    assert(idle(k) && k.handsNow->kind == TOUCH_NO_HOLD && !k.formsNow);
+}
+
 // A lock, sleep and another session, each while the window slides and a finger is on a key.
 static void testAway(Keyboard *k, NSData *abc) {
     const unsigned a = keyOf(0x04), b = keyOf(0x05);
@@ -140,7 +147,8 @@ static void testAway(Keyboard *k, NSData *abc) {
             assert([typed(abc) isEqual:@"a"]);
             if (down) [k toggle], assert(onScreen);  // on its way down it is still there
             go[way]();
-            assert(idle(k) && ![typed(abc) length]);  // the key is up
+            checkRelease(k);
+            assert(![typed(abc) length]);
             touch(k, @"two", b), [k.board lift:@"two" at:20.05], [k.board lift:@"one" at:20.1];
             assert(!sent.count);
             assert(!onScreen && !slides(k));
@@ -170,6 +178,18 @@ static void testAway(Keyboard *k, NSData *abc) {
     }
     touch(k, @"one", a), [k.board lift:@"one" at:22];
     assert([typed(abc) isEqual:@"a"]);
+
+    // Rotation and the daemon ending the app on attach must also release a held chord. Late lifts do nothing.
+    void (^const interrupt[])(void) = {^{ [k screenChanged]; }, ^{ [k letGo]; }};
+    for (int i = 0; i < 2; ++i) {
+        touch(k, @"shift", keyOf(0xe1)), touch(k, @"letter", a);
+        assert([typed(abc) isEqual:@"A"]);
+        interrupt[i]();
+        checkRelease(k);
+        assert(![typed(abc) length]);
+        [k.board lift:@"letter" at:22], [k.board lift:@"shift" at:22];
+        assert(!sent.count);
+    }
 }
 
 int main(void) {

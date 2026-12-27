@@ -5,16 +5,18 @@
 // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/tests/osk_policy.cpp (pen and typing descriptors).
 #include "../OskPolicy.h"
 #include "../TouchFocus.h"
-#include "../TouchKeys.h"
+#include "../TouchHands.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
 
+// The donor's #669 pen advertises Generic Desktop / Keyboard, with five slots for F21 alone.
+constexpr uint8_t kPen[] = {0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70,
+                            0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0, 0xc0};
+
 static void testLetters() {
     const auto types = [](std::initializer_list<uint8_t> d) { return osk_types_letters(d.begin(), d.size()); };
-    // The donor's #669 pen advertises Generic Desktop / Keyboard, with five slots for F21 alone.
-    assert(!types({0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70,
-                   0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0, 0xc0}));
+    assert(!osk_types_letters(kPen, sizeof(kPen)));
     // Boot keyboard: modifiers and LED outputs before the letter array.
     assert(types({0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2,
                   0x95, 5, 0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2, 0x95, 6, 0x75, 8, 0x25, 0x65, 0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0, 0xc0}));
@@ -170,6 +172,52 @@ static void testFocus() {
     assert(touch_is_up(&f));
 }
 
+// With only the pen connected, the field keeps focus through a lock and a change of orientation.
+static void testPenFocus() {
+    const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", 1, 6) && osk_types_letters(kPen, sizeof(kPen));
+    OskFacts now = {false, pen, false, OSK_TOUCH_THERE};
+    assert(osk_target(now).touch == OSK_ON && osk_target(now).system == OSK_OFF);
+    int field = 0, next = 0;
+    TouchFocus f = {};
+    touch_enter(&f, &field);
+    assert(touch_learn(&f, &field, true) && touch_is_up(&f));
+
+    TouchHands hands = {};
+    const TouchReport empty = {};
+    unsigned a = 0;
+    while (a < kTouchKeyCount && kTouchKeys[a].usage != 4) ++a;
+    assert(a < kTouchKeyCount);
+    for (float w : {1600.f, 1068.f}) {
+        const float h = touch_height(w, w == 1600 ? 1068 : 1600);
+        const TouchRect r = touch_rect(a, w, h);
+        const float x = r.x + r.w / 2, y = r.y + r.h / 2;
+        assert(touch_hit(x, y, w, h) == a);
+        const TouchQueue down = touch_press(&hands, a, x, y, true);
+        assert(down.count == 1 && down.report[0].keys[0] == (1u << 4));
+
+        now.loginOrLocked = true;
+        f.away = TOUCH_LOCKED | TOUCH_ASLEEP;
+        const TouchQueue up = touch_let_go(&hands);
+        assert(up.count == 1 && !memcmp(&up.report[0], &empty, sizeof(empty)));
+        f.away &= ~unsigned(TOUCH_ASLEEP);
+        assert(!touch_is_up(&f) && osk_target(now).system == OSK_ON && osk_target(now).touch == OSK_LEAVE);
+        assert(!touch_held(&hands, 5).count && hands.kind == TOUCH_NO_HOLD);
+        now.loginOrLocked = false;
+        f.away = 0;
+        assert(f.client == &field && touch_is_up(&f) && osk_target(now).system == OSK_OFF);
+        assert(!touch_lift(&hands, a, true, nullptr, 0).count);
+    }
+    f.choice = TOUCH_LOWER;
+    f.away = TOUCH_ASLEEP;
+    assert(!touch_is_up(&f));
+    f.away = 0;
+    assert(!touch_is_up(&f));
+    touch_enter(&f, &next);
+    assert(!touch_leave(&f, &field) && touch_learn(&f, &next, true) && touch_is_up(&f));
+    now.touchKeyboard = OSK_TOUCH_FAILED;
+    assert(osk_target(now).system == OSK_ON);
+}
+
 int main() {
     testLetters();
     testDeviceClassification();
@@ -177,6 +225,7 @@ int main() {
     testTouchLife();
     testSystemKeyboard();
     testFocus();
+    testPenFocus();
     std::puts("osk policy PASS");
     return 0;
 }
