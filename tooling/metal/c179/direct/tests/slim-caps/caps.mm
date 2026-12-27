@@ -122,8 +122,6 @@ static constexpr Silent silent[] = {
     {"NAMDirectRenderEncoder", noStage, "setTile* setObject* setMesh* setThreadgroupMemoryLength:offset:atIndex:"},
     {"NAMDirectRenderEncoder", "supportsRaytracingFromRender is NO",
      "setVertexAccelerationStructure:atBufferIndex: setFragmentAccelerationStructure:atBufferIndex:"},
-    {"NAMDirectRenderEncoder", "gap: the older form of setVertexAmplificationCount:viewMappings:",
-     "setVertexAmplificationMode:value:"},
     {"NAMDirectRenderEncoder", tools, "setToolsDispatchBufferSPI:atIndex:stages:"},
     {"NAMDirectComputeEncoder", tools, "setToolsDispatchBufferSPI:atIndex: newKernelDebugInfo"},
     {"NAMDirectComputeEncoder", "how an Apple GPU spreads threadgroups over its cores", "setThreadgroupDistributionMode*"},
@@ -375,6 +373,7 @@ static void allocated()
 - (id)debugCommandEncoder;
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index;
 - (void)setPointSize:(float)size;
+- (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value;
 - (void)insertSplit;
 - (void)optimizeContentsForTexture:(id)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor;
 - (void)encodeSignalEventScheduled:(id)event value:(uint64_t)value;
@@ -430,6 +429,9 @@ static void reasons()
     fails("depth bounds", [](auto* commands) {
         [encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands) setDepthTestMinBound:.25f maxBound:1];
     });
+    fails("vertex amplification", [](auto* commands) {
+        [(id)encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands) setVertexAmplificationMode:0 value:2];
+    });
     // State, hints and tools leave it alone.
     auto* commands = work();
     id render = encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands);
@@ -437,6 +439,7 @@ static void reasons()
     id compute = encoder<NAMDirectComputeEncoder>(NAMDirectComputeEncoder.class, commands);
     const auto missing = directMissingSelectorCount.load();
     [render setDepthTestMinBound:0 maxBound:1];
+    [render setVertexAmplificationMode:0 value:1];
     [render insertSplit];
     [blit optimizeContentsForTexture:nil readAccessPattern:0 readAccessor:0];
     [compute setStageInRegion:MTLRegionMake1D(0, 1)];
