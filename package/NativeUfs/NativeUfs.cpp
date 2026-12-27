@@ -2608,6 +2608,8 @@ public:
 };
 OSDefineMetaClassAndStructors (NativeUfsSharedBlock, IOBlockStorageDevice)
 
+#include "../NativeUfsWrite/SharedWrite.h"
+
 IOReturn NativeUfsSharedBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                                 IOStorageAttributes *, IOStorageCompletion *completion)
 {
@@ -2616,25 +2618,18 @@ IOReturn NativeUfsSharedBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UIn
   if (isInactive () || !gHost.ready) return kIOReturnNotReady;
   const auto direction = buffer->getDirection ();
   if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
-  const bool write = direction == kIODirectionOut;
+  if (direction == kIODirectionOut) return ufsWriteShared (buffer, window.first + block, count, completion);
   const size_t stagingBytes = count <= kDataMax / 4096 ? count * 4096 : kDataMax;
   auto *staging = static_cast<uint8_t *> (IOMallocData (stagingBytes));
   if (!staging) return kIOReturnNoMemory;
-  // The transport uses its own DMA slot buffer here, even after a timeout. Neither this allocation nor the
-  // client's buffer is mapped for DMA. The UFS parent drains those slots and flushes the LUN before suspend.
   IOReturn status = kIOReturnSuccess;
   uint64_t done = 0;
   while (count) {
     const uint32_t blocks = count <= stagingBytes / 4096 ? static_cast<uint32_t> (count) : stagingBytes / 4096;
     const size_t bytes = blocks * 4096;
     const uint64_t lba = window.first + block;
-    if (write) {
-      if (buffer->readBytes (done, staging, bytes) != bytes) { status = kIOReturnIOError; break; }
-      status = hostWrite4k (0, lba, blocks, staging, true, nullptr, true);
-    } else {
-      status = hostRead4k (0, lba, blocks, staging);
-      if (status == kIOReturnSuccess && buffer->writeBytes (done, staging, bytes) != bytes) status = kIOReturnIOError;
-    }
+    status = hostRead4k (0, lba, blocks, staging);
+    if (status == kIOReturnSuccess && buffer->writeBytes (done, staging, bytes) != bytes) status = kIOReturnIOError;
     if (status != kIOReturnSuccess) break;
     done += bytes;
     block += blocks;
