@@ -100,10 +100,16 @@ static NSDictionary *graph(NSString *op, NSArray *values) {
     auto result=[g runWithMTLCommandQueue:queue feeds:@{x:feed} targetTensors:targets targetOperations:nil];
     float y[8]; int32_t indices[8];
     memset(y,0xa5,sizeof(y)); memset(indices,0xa5,sizeof(indices));
-    auto n=[op isEqual:@"topk"]?3:8;
-    [[result[targets[0]] mpsndarray] readBytes:y strideBytes:nullptr];
+    NSUInteger n=[op isEqual:@"topk"]?3:8;
+    auto read = [&](NSUInteger i, void *dest) {
+        auto a=[result[targets[i]] mpsndarray];
+        if (a.numberOfDimensions!=1 || [a lengthOfDimension:0]!=n || a.dataTypeSize!=4)
+            fail(@"mismatch", @"unexpected graph output shape or width");
+        [a readBytes:dest strideBytes:nullptr];
+    };
+    read(0,y);
     if (targets.count==1) return @{@"out":numbers(y,n)};
-    [[result[targets[1]] mpsndarray] readBytes:indices strideBytes:nullptr];
+    read(1,indices);
     return @{@"out":numbers(y,n), @"indices":numbers(indices,n)};
 }
 
@@ -230,7 +236,12 @@ int main() {
             else if ([lib isEqual:@"MPSGraph"]) out=graph(op,v[@"x"]);
             else if ([lib isEqual:@"MPS"]) out=topk(v[@"x"]);
             else out=metal(op,v,plan);
+            NSDictionary *classes=@{@"Vision":VNRequest.class, @"CI":CIContext.class,
+                @"CoreML":MLModel.class, @"MPS":MPSMatrixFindTopK.class, @"MPSGraph":MPSGraph.class};
+            NSBundle *bundle=classes[lib] ? [NSBundle bundleForClass:classes[lib]] :
+                [NSBundle bundleWithIdentifier:@"com.apple.Metal"];
             emit(@{@"status":@"pass", @"outputs":out, @"selected":gpu?device.name:@"cpu",
+                   @"version":bundle.infoDictionary[@"CFBundleVersion"] ?: @"unknown",
                    @"os":NSProcessInfo.processInfo.operatingSystemVersionString});
         } @catch (NSException *exception) {
             fail(@"error", exception.reason);

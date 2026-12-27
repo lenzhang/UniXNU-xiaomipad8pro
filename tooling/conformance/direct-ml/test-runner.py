@@ -57,6 +57,10 @@ class Runner(unittest.TestCase):
                  shapes={'real':[4,1]})
         self.assertEqual(pair(c,cpu,gpu)['status'],'mismatch')
 
+    def test_skip_cannot_cover_gpu_crash(self):
+        c=inventory()[0]
+        self.assertEqual(pair(c,dict(status='skip'),dict(status='crash'))['status'],'crash')
+
     def test_tallies(self):
         items=[dict(suite='upstream',framework='mlx',backend='cpu',status=s)
                for s in ['pass','skip','mismatch','crash','compile','missing','not_run']]

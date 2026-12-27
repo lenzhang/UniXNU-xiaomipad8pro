@@ -182,8 +182,10 @@ def child(request):
 
 def pair(c,cpu,gpu,directory=None):
     for result in (cpu,gpu):
-        if result['status']!='pass':
+        if result['status'] not in ('pass','skip'):
             return dict(status=result['status'])
+    if 'skip' in (cpu['status'],gpu['status']):
+        return dict(status='skip')
     evidence=gpu.get('evidence',{})
     if (gpu.get('backend')!='gpu' or gpu.get('observation')!='pass' or
             evidence.get('pid')!=gpu.get('pid') or evidence.get('jobs',0)<=0):
@@ -191,6 +193,8 @@ def pair(c,cpu,gpu,directory=None):
     if c['suite']=='upstream':
         return dict(status='pass',comparison='upstream assertions on both backends')
     for k in ('shapes','dtypes','model','architecture','quantization','prompt_ids','token_count','version'):
+        if k=='version' and cpu.get('selected')=='scalar':
+            continue
         if cpu.get(k)!=gpu.get(k):
             return dict(status='mismatch',error=k)
     diff=compare(c,cpu['outputs'],gpu['outputs'])
@@ -249,6 +253,7 @@ def attempt(c,backend,plan,doc,folder):
 def run(plan,doc,root,ids):
     if tool_hash()!=doc['tool_sha256'] or digest(dump(plan).encode())!=doc['plan_sha256']:
         raise ValueError('stale tool or plan, regenerate inventory')
+    (root/'inventory.json').write_text(dump(doc)+'\n')
     cases=doc['local']+doc['upstream']
     selected=[c for c in cases if not ids or key(c) in ids]
     absent=sorted(set(ids)-set(map(key,selected)))
@@ -290,7 +295,10 @@ def run(plan,doc,root,ids):
                 print(dump(row),file=log,flush=True)
                 if result['status'] not in ('pass','skip','missing','not_run','below_target'):
                     stop=stop or meta['id']
-    summary.update(counts=counts(rows),stopped_at=stop)
+    milestones={'torch.train','mlx.gemm2048','mlx-lm.decode','llama.cpp.decode'}
+    checks={row['id']:row['status'] for row in rows
+            if row['backend']=='pair' and row['id'] in milestones}
+    summary.update(counts=counts(rows),stopped_at=stop,checks=checks)
     (root/'summary.json').write_text(dump(summary)+'\n')
     return summary
 
@@ -345,7 +353,8 @@ def main():
     args.output.mkdir(parents=True,exist_ok=False)
     result=run(plan,doc,args.output,args.id)
     print(dump(result))
-    partial=(not args.id and result['missing']) or result['errors'] or result['uncollected']
+    partial=((not args.id and result['missing']) or result['errors'] or result['uncollected']
+             or any(v!='pass' for v in result['checks'].values()))
     return int(bool(partial or any(row['total']!=row['pass']+row['skip']
                                   for row in result['counts'].values())))
 
