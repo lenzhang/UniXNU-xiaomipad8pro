@@ -7,6 +7,10 @@
 #import <Foundation/Foundation.h>
 #include "Registry.h"
 
+// Record the feature answer independently of the eventual output.
+bool advertised(bool answer);
+void optionalProbe();
+
 // Ends the case.
 [[noreturn]] void fail(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 // A verified negative query or a documented optional probe, never an exercised pass.

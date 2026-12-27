@@ -450,7 +450,7 @@ kernel void run(texture2d<float> image [[texture(0)]], device float4 *out [[buff
 
 CASE("texture.read-write-access") {
     // Textures a kernel reads and writes, with a fence between its own accesses.
-    if (device.readWriteTextureSupport == MTLReadWriteTextureTierNone) unsupported(@"readWriteTextureSupport is none");
+    if (!advertised(device.readWriteTextureSupport != MTLReadWriteTextureTierNone)) unsupported(@"readWriteTextureSupport is none");
     std::vector<MTLPixelFormat> formats = {MTLPixelFormatR32Uint, MTLPixelFormatR32Float};
     if (device.readWriteTextureSupport == MTLReadWriteTextureTier2)
         formats.insert(formats.end(), {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Uint});

@@ -277,7 +277,7 @@ fragment Pixel f(Pixel old) { return {float4(0), old.sum + old.coverage}; }
 }
 
 CASE("blend.raster-order") {
-    if (!device.rasterOrderGroupsSupported) unsupported(@"rasterOrderGroupsSupported is NO");
+    if (!advertised(device.rasterOrderGroupsSupported)) unsupported(@"rasterOrderGroupsSupported is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 vertex float4 v(uint id [[vertex_id]]) { return cover(id % 3); }
 fragment void f(float4 position [[position]], uint primitive [[primitive_id]],

@@ -453,7 +453,7 @@ CASE("depth-stencil.resolves-apart") {
 }
 
 CASE("depth-stencil.two-memoryless") {
-    if (![device supportsFamily:MTLGPUFamilyApple1] && !device.hasUnifiedMemory) unsupported(@"the GPU has memory of its own");
+    if (!advertised([device supportsFamily:MTLGPUFamilyApple1] || device.hasUnifiedMemory)) unsupported(@"the GPU has memory of its own");
     const NSUInteger width = 400, height = 300;
     for (NSUInteger samples : {1, 4}) {
         const Quarters quarters(width, height, MTLPixelFormatDepth32Float, MTLPixelFormatStencil8, samples);

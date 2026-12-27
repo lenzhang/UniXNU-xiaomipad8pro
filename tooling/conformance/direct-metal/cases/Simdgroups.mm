@@ -11,7 +11,7 @@
 namespace {
 
 void needSimdgroups() {
-    if (![device supportsFamily:MTLGPUFamilyMac2] && ![device supportsFamily:MTLGPUFamilyApple7]) unsupported(@"neither Mac2 nor Apple7");
+    if (!advertised([device supportsFamily:MTLGPUFamilyMac2] || [device supportsFamily:MTLGPUFamilyApple7])) unsupported(@"neither Mac2 nor Apple7");
 }
 
 // What a thread says of itself, then what each function gave it.

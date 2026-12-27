@@ -197,7 +197,7 @@ kernel void run(device uint4 *out [[buffer(0)]], visible_function_table<uint(uin
     others.functions = callable;
     NSError *error;
     id<MTLComputePipelineState> state = linked(functions, others, &error);
-    if (!device.supportsFunctionPointers) {
+    if (!advertised(device.supportsFunctionPointers)) {
         require(!state && error, @"supportsFunctionPointers is NO, yet the pipeline is made");
         unsupported(@"%@", error.localizedDescription);
     }

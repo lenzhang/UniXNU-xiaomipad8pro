@@ -112,17 +112,17 @@ template <size_t count> void expectDecoded(const BlockFormat (&formats)[count]) 
 }  // namespace
 
 CASE("compressed.bc") {
-    if (!device.supportsBCTextureCompression) unsupported(@"supportsBCTextureCompression is NO");
+    if (!advertised(device.supportsBCTextureCompression)) unsupported(@"supportsBCTextureCompression is NO");
     expectDecoded(bcFormats);
 }
 
 CASE("compressed.etc2-and-eac") {
-    if (![device supportsFamily:MTLGPUFamilyApple2]) unsupported(@"not of the family Apple2");
+    if (!advertised([device supportsFamily:MTLGPUFamilyApple2])) unsupported(@"not of the family Apple2");
     expectDecoded(appleFormats);
 }
 
 CASE("compressed.astc") {
-    if (![device supportsFamily:MTLGPUFamilyApple2]) unsupported(@"not of the family Apple2");
+    if (!advertised([device supportsFamily:MTLGPUFamilyApple2])) unsupported(@"not of the family Apple2");
     struct {
         MTLPixelFormat format;
         NSUInteger width, height;

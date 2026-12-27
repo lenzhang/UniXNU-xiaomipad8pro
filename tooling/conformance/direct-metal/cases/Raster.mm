@@ -215,7 +215,7 @@ CASE("raster.layers") {
 }
 
 CASE("raster.vertex-amplification") {
-    if (![device supportsVertexAmplificationCount:2]) unsupported(@"supportsVertexAmplificationCount:2 is NO");
+    if (!advertised([device supportsVertexAmplificationCount:2])) unsupported(@"supportsVertexAmplificationCount:2 is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 struct Out {
     float4 position [[position]];

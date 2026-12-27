@@ -10,13 +10,15 @@
 constexpr int reportDescriptor = 3;
 enum Report : char {
     Passed = 'P', Failed = 'F', Mismatched = 'M', Unsupported = 'U', Refused = 'R',
-    Unavailable = 'A', PeerStarted = 'B', PeerFinished = 'E', PeerCrashed = 'C'
+    Unavailable = 'A', PeerStarted = 'B', PeerFinished = 'E', PeerCrashed = 'C',
+    AnswerYes = 'Y', AnswerNo = 'N', OptionalProbe = 'O'
 };
 void report(Report kind, const char *text);
 
 struct Outcome {
     std::string disposition;
     std::string reason;
+    std::string support = "unqueried";
 };
 Outcome judge(const std::string &reports, const std::string &output, int status, bool hung, int seconds);
 

@@ -67,9 +67,9 @@ def shard_result(name, raw, meta):
     """Judge exactly one outer process. Never infer success from exit status alone."""
     case = LIVE[name]
 
-    def result(code, detail, ms=0):
+    def result(code, detail, ms=0, support="unqueried"):
         status, disposition = STATUS[code]
-        return dict(status=status, disposition=disposition, ms=ms, detail=detail,
+        return dict(status=status, disposition=disposition, support=support, ms=ms, detail=detail,
                     owner=case.owner, seconds=case.seconds)
 
     rc = meta.get('rc')
@@ -89,11 +89,14 @@ def shard_result(name, raw, meta):
         fields = {}
         for word in words[2:]:
             key, _, value = word.partition('=')
-            if key in fields and key in ('status', 'seconds', 'ms'):
+            if key in fields and key in ('status', 'seconds', 'ms', 'support'):
                 raise ValueError('duplicate ' + key)
             fields[key] = value
         code, ms, seconds = fields['status'], int(fields['ms']), int(fields['seconds'])
         detail = json.loads(quoted)
+        support = fields.get('support', 'unqueried')
+        if code == 'unsupported' and support not in ('no', 'probe'):
+            code = 'unexpected-refusal'
         if code not in STATUS or seconds != case.seconds or ms < 0 or not isinstance(detail, str):
             raise ValueError('unknown outcome, wrong limit or invalid measurement')
         if (code == 'ok' and detail) or (code == 'unsupported' and not detail.strip()):
@@ -102,7 +105,7 @@ def shard_result(name, raw, meta):
             raise ValueError(f'incomplete outer process (rc={rc})')
     except (KeyError, ValueError) as exc:
         return result('unavailable', str(exc))
-    return result(code, detail, ms)
+    return result(code, detail, ms, support)
 
 
 def stop_reason(record):

@@ -263,7 +263,7 @@ fragment Out f(uint sample [[sample_id]]) { return {(float(sample) + 1) / 16}; }
         pass.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
         pass.depthAttachment.resolveTexture = resolved;
         pass.depthAttachment.depthResolveFilter = tested.filter;
-        if (tested.filter != MTLMultisampleDepthResolveFilterSample0 && ![(id<DepthResolving>)device supportsMSAADepthResolveFilter]) {
+        if (tested.filter != MTLMultisampleDepthResolveFilterSample0 && !advertised([(id<DepthResolving>)device supportsMSAADepthResolveFilter])) {
             id<MTLCommandBuffer> commands = [queue commandBuffer];
             [[commands renderCommandEncoderWithDescriptor:pass] endEncoding];
             [commands commit];
@@ -282,7 +282,7 @@ fragment Out f(uint sample [[sample_id]]) { return {(float(sample) + 1) / 16}; }
 }
 
 CASE("msaa.positions-of-the-program") {
-    if (!device.programmableSamplePositionsSupported) unsupported(@"programmableSamplePositionsSupported is NO");
+    if (!advertised(device.programmableSamplePositionsSupported)) unsupported(@"programmableSamplePositionsSupported is NO");
     // On a grid of sixteenths, where every GPU can put a sample.
     std::vector<MTLSamplePosition> places = {MTLSamplePositionMake(0.0625, 0.0625), MTLSamplePositionMake(0.9375, 0.125),
                                              MTLSamplePositionMake(0.25, 0.875), MTLSamplePositionMake(0.8125, 0.6875)};

@@ -21,7 +21,7 @@ static int behave(const std::string &how) {
         for (char name[] = "a"; name[0] <= 'f'; name[0]++) report(Mismatched, name);
         report(Passed, "");
     }
-    if (how == "unsupported") report(Unsupported, "no such unit");
+    if (how == "unsupported") { report(AnswerNo, ""); report(Unsupported, "no such unit"); }
     if (how == "peer" || how == "lost") {
         report(PeerStarted, "");
         if (how == "peer") report(PeerFinished, "");
@@ -62,9 +62,13 @@ int main(int argc, char **argv) {
     assert(runApart({"/nonexistent"}, 1).disposition == "unavailable");
     // Exercise wait statuses directly. No actual crash, stuck process or crash reporter.
     using namespace std::string_literals;
+    assert(judge("Y\0Uno\0"s, "", 0, false, 30).disposition == "unexpected-refusal");
+    assert(judge("Uno\0"s, "", 0, false, 30).disposition == "unexpected-refusal");
+    assert(judge("O\0Uno\0"s, "", 0, false, 30).disposition == "unsupported");
+    assert(judge("Y\0Mbad\0P\0"s, "", 0, false, 30).support == "yes");
     assert(judge("P\0"s, "", 1 << 8, false, 30).disposition == "unavailable");
     assert(judge("P\0Mbad"s, "", 0, false, 30).disposition == "unavailable");
-    assert(judge("Mbad\0Uno\0"s, "", 0, false, 30).disposition == "fail");
+    assert(judge("N\0Mbad\0Uno\0"s, "", 0, false, 30).disposition == "fail");
     assert(judge("Mbad\0"s, "oops", SIGSEGV, false, 30).disposition == "crash");
     assert(judge("P\0"s, "", 0, true, 30).disposition == "timeout");
 }

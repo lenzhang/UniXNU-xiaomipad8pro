@@ -336,7 +336,7 @@ kernel void run(device uint *to [[buffer(0)]], device const uint *from [[buffer(
 }
 
 CASE("compute.quad-groups") {
-    if (![device supportsFamily:MTLGPUFamilyMac2] && ![device supportsFamily:MTLGPUFamilyApple7]) unsupported(@"neither Mac2 nor Apple7");
+    if (!advertised([device supportsFamily:MTLGPUFamilyMac2] || [device supportsFamily:MTLGPUFamilyApple7])) unsupported(@"neither Mac2 nor Apple7");
     id<MTLComputePipelineState> state = kernel(@R"metal(
 struct Lane { uint quad, lane, sum, across; };
 kernel void run(device Lane *out [[buffer(0)]], uint at [[thread_position_in_grid]], uint quad [[quadgroup_index_in_threadgroup]],

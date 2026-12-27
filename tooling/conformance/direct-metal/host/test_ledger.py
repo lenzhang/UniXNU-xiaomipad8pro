@@ -13,8 +13,9 @@ LISTING = ''.join(f'@@LIST {c.name} {c.seconds}\n' for c in index.LIVE.values())
 
 
 def output(name, code='ok', detail=''):
+    support = 'no' if code == 'unsupported' else 'unqueried'
     return (f'@@CASE {name}\n@@RESULT {name} status={code} ms=12 seconds={index.LIVE[name].seconds} '
-            f'extra=ignored msg={json.dumps(detail)}\n').encode()
+            f'support={support} extra=ignored msg={json.dumps(detail)}\n').encode()
 
 
 def store(path, value):
@@ -62,6 +63,8 @@ class Shard(unittest.TestCase):
             self.assertEqual(ledger.shard_result(name, data, {'rc': 0})['disposition'], 'unavailable')
         for meta, want in (({'rc': 139}, 'crash'), ({'rc': 0, 'wd': 'stall'}, 'timeout'), ({'rc': 1}, 'unavailable')):
             self.assertEqual(ledger.shard_result(name, output(name), meta)['disposition'], want)
+        contradicted = output(name, 'unsupported', 'error').replace(b'support=no', b'support=yes')
+        self.assertEqual(ledger.shard_result(name, contradicted, {'rc': 0})['disposition'], 'unexpected-refusal')
         self.assertTrue(ledger.stop_reason(dict(disposition='success', gpu_events={'state.recovery': 1})))
 
 

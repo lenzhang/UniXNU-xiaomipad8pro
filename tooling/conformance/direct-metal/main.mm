@@ -77,14 +77,21 @@ int run(const Case &test) {
     // looking like another result in the matrix transport.
     NSString *reason = @(result.reason.c_str()) ?: @"non-UTF8 diagnostic";
     NSData *quoted = [NSJSONSerialization dataWithJSONObject:reason options:NSJSONWritingFragmentsAllowed error:nil];
-    printf("@@RESULT %s status=%s ms=%llu seconds=%d msg=", test.name, result.disposition.c_str(),
-           static_cast<unsigned long long>(elapsed / NSEC_PER_MSEC), test.seconds);
+    printf("@@RESULT %s status=%s ms=%llu seconds=%d support=%s msg=", test.name, result.disposition.c_str(),
+           static_cast<unsigned long long>(elapsed / NSEC_PER_MSEC), test.seconds, result.support.c_str());
     fwrite(quoted.bytes, 1, quoted.length, stdout);
     putchar('\n');
     return result.disposition == "ok" || result.disposition == "unsupported" ? 0 : 1;
 }
 
 }  // namespace
+
+bool advertised(bool answer) {
+    report(answer ? AnswerYes : AnswerNo, "");
+    return answer;
+}
+
+void optionalProbe() { report(OptionalProbe, ""); }
 
 void fail(NSString *format, ...) {
     va_list arguments;

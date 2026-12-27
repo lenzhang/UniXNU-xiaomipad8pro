@@ -122,7 +122,7 @@ CASE("pass.depth-planes") {
 }
 
 CASE("pass.memoryless") {
-    if (![device supportsFamily:MTLGPUFamilyApple1] && !device.hasUnifiedMemory) unsupported(@"the GPU has memory of its own");
+    if (!advertised([device supportsFamily:MTLGPUFamilyApple1] || device.hasUnifiedMemory)) unsupported(@"the GPU has memory of its own");
     // The first draw writes a memoryless image, the second reads it in the same pass; a memoryless depth hides the third.
     id<MTLLibrary> functions = library(@R"metal(
 vertex float4 v(uint id [[vertex_id]], constant float &depth [[buffer(0)]]) { return cover(id, depth); }

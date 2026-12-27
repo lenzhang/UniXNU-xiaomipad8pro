@@ -218,7 +218,7 @@ fragment float4 f() { return 1; }
 }
 
 CASE("fragment.primitive-id-and-barycentrics") {
-    if (!device.supportsShaderBarycentricCoordinates) unsupported(@"supportsShaderBarycentricCoordinates is NO");
+    if (!advertised(device.supportsShaderBarycentricCoordinates)) unsupported(@"supportsShaderBarycentricCoordinates is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 vertex float4 v(uint id [[vertex_id]], constant float2 *points [[buffer(0)]]) { return place(points[id], 96); }
 fragment float4 f(float3 weights [[barycentric_coord]], uint primitive [[primitive_id]]) { return float4(weights, primitive); }

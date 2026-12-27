@@ -18,7 +18,7 @@ namespace {
 [[noreturn]] void expectRefusal(NSString *query, id made, NSError *error) {
     require(!made, @"%@ is NO, yet the object is made", query);
     require(error.localizedDescription.length, @"%@ is NO, and the refusal has no reason", query);
-    unsupported(@"%@", error.localizedDescription);
+    unsupported(@"%@: %@", query, error.localizedDescription);
 }
 
 float oneValue(NSString *expression, NSString *arguments, void (^bind)(id<MTLComputeCommandEncoder>)) {
@@ -103,7 +103,7 @@ CASE("capability.large-buffer") {
 }
 
 CASE("capability.float-filtering") {
-    if (!device.supports32BitFloatFiltering) unsupported(@"supports32BitFloatFiltering is NO");
+    if (!advertised(device.supports32BitFloatFiltering)) unsupported(@"supports32BitFloatFiltering is NO");
     id<MTLTexture> image = target(2, 1, MTLPixelFormatR32Float);
     float ends[] = {100, 300};
     fill(image, ends, 4);
@@ -116,7 +116,7 @@ CASE("capability.float-filtering") {
 }
 
 CASE("capability.level-queries") {
-    if (!device.supportsQueryTextureLOD) unsupported(@"supportsQueryTextureLOD is NO");
+    if (!advertised(device.supportsQueryTextureLOD)) unsupported(@"supportsQueryTextureLOD is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
 fragment float4 f(float4 position [[position]], texture2d<float> image [[texture(0)]], sampler how [[sampler(0)]]) {
@@ -137,7 +137,7 @@ fragment float4 f(float4 position [[position]], texture2d<float> image [[texture
 }
 
 CASE("capability.pull-model-interpolation") {
-    if (!device.supportsPullModelInterpolation) unsupported(@"supportsPullModelInterpolation is NO");
+    if (!advertised(device.supportsPullModelInterpolation)) unsupported(@"supportsPullModelInterpolation is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 struct Out {
     float4 position [[position]];
@@ -164,7 +164,7 @@ CASE("capability.counters") {
     id<MTLCounterSet> timestamps;
     for (id<MTLCounterSet> set in device.counterSets)
         if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = set;
-    bool atStages = [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
+    bool atStages = advertised([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]);
     if (!timestamps || !atStages) {
         require(!atStages || timestamps, @"samples at stages are supported, but there is no timestamp set");
         unsupported(@"supportsCounterSampling: is NO at stage boundaries");
@@ -196,7 +196,7 @@ CASE("capability.counters") {
 }
 
 CASE("capability.rate-maps") {
-    if (![device supportsRasterizationRateMapWithLayerCount:1]) unsupported(@"supportsRasterizationRateMapWithLayerCount: is NO");
+    if (!advertised([device supportsRasterizationRateMapWithLayerCount:1])) unsupported(@"supportsRasterizationRateMapWithLayerCount: is NO");
     // Half the rate everywhere: a picture of half the size, whose coordinates the map takes back to the screen's.
     MTLRasterizationRateLayerDescriptor *layer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(2, 2, 0)];
     for (NSUInteger i = 0; i < 2; i++) layer.horizontalSampleStorage[i] = layer.verticalSampleStorage[i] = 0.5;
@@ -252,11 +252,13 @@ fragment float4 f() { return 1; }
     NSError *error;
     id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithMeshDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
                                                                                   error:&error];
-    if (!state) {
-        if ([device respondsToSelector:@selector(supportsMeshShaders)] && [(id<FeatureAnswers>)device supportsMeshShaders])
-            refused(@"no mesh pipeline: %@", error.localizedDescription);
-        expectRefusal(@"mesh pipelines", state, error);
+    if ([device respondsToSelector:@selector(supportsMeshShaders)]) {
+        if (advertised([(id<FeatureAnswers>)device supportsMeshShaders]))
+            requireAPI(state, @"no mesh pipeline: %@", error.localizedDescription);
+    } else {
+        optionalProbe();
     }
+    if (!state) expectRefusal(@"mesh pipelines", state, error);
     id<MTLTexture> image = target(32, 32);
     render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
         [encoder setRenderPipelineState:state];
@@ -285,8 +287,9 @@ kernel void run(imageblock<Pixel, imageblock_layout_implicit> pixels, ushort2 at
     NSError *error;
     id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
                                                                                   error:&error];
-    if (!state && ![device supportsFamily:MTLGPUFamilyApple4] &&
-        !([device respondsToSelector:@selector(supportsTileShaders)] && [(id<FeatureAnswers>)device supportsTileShaders]))
+    bool tiles = [device supportsFamily:MTLGPUFamilyApple4] ||
+                 ([device respondsToSelector:@selector(supportsTileShaders)] && [(id<FeatureAnswers>)device supportsTileShaders]);
+    if (!advertised(tiles) && !state)
         expectRefusal(@"tile pipelines", state, error);
     requireAPI(state, @"no tile pipeline: %@", error.localizedDescription);
     id<MTLTexture> image = target(32, 32, MTLPixelFormatRGBA16Float);
@@ -304,7 +307,7 @@ CASE("capability.dynamic-libraries") {
     NSError *error;
     id<MTLLibrary> source = [device newLibraryWithSource:@"int shared(int x) { return x + 1; }" options:options error:&error];
     id<MTLDynamicLibrary> made = source ? [device newDynamicLibrary:source error:&error] : nil;
-    if (!device.supportsDynamicLibraries) expectRefusal(@"supportsDynamicLibraries", made, error);
+    if (!advertised(device.supportsDynamicLibraries)) expectRefusal(@"supportsDynamicLibraries", made, error);
     requireAPI(made, @"no dynamic library: %@", error.localizedDescription);
     MTLCompileOptions *caller = [MTLCompileOptions new];
     caller.libraries = @[made];
@@ -330,7 +333,7 @@ CASE("capability.metal-4") {
     // storage the driver provides even without tensor arguments in shaders.
     NSError *error;
     id<MTL4CommandQueue> made = [device newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&error];
-    if (![device supportsFamily:MTLGPUFamilyMetal4]) expectRefusal(@"the family Metal4", made, error);
+    if (!advertised([device supportsFamily:MTLGPUFamilyMetal4])) expectRefusal(@"the family Metal4", made, error);
     requireAPI(made, @"no Metal 4 queue: %@", error.localizedDescription);
     MTLTensorDescriptor *numbers = [MTLTensorDescriptor new];
     numbers.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:(const NSInteger[]){16}];
@@ -340,8 +343,8 @@ CASE("capability.metal-4") {
     error = nil;
     id<MTLTensor> tensor = [device newTensorWithDescriptor:numbers error:&error];
     if (!tensor) {
-        if ([device tensorSizeAndAlignWithDescriptor:numbers].size ||
-            ([device respondsToSelector:@selector(supportsTensors)] && [(id<FeatureAnswers>)device supportsTensors]))
+        if (advertised([device tensorSizeAndAlignWithDescriptor:numbers].size ||
+                       ([device respondsToSelector:@selector(supportsTensors)] && [(id<FeatureAnswers>)device supportsTensors])))
             refused(@"no advertised tensor: %@", error.localizedDescription);
         expectRefusal(@"tensor storage", tensor, error);
     }

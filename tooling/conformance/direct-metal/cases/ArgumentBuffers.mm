@@ -66,7 +66,7 @@ kernel void run(constant Root &root [[buffer(5)]], uint at [[thread_position_in_
 
 CASE("arguments.textures-and-samplers") {
     // Resource IDs written by the CPU, chosen by each thread, also for textures written to.
-    if (device.argumentBuffersSupport != MTLArgumentBuffersTier2) unsupported(@"argumentBuffersSupport is not tier 2");
+    if (!advertised(device.argumentBuffersSupport == MTLArgumentBuffersTier2)) unsupported(@"argumentBuffersSupport is not tier 2");
     id<MTLComputePipelineState> state = kernel(@R"metal(
 struct Table {
     array<texture2d<float>, 40> images;

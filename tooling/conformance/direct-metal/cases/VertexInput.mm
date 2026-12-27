@@ -105,6 +105,7 @@ CASE("vertex.formats", 60) {
 }
 
 CASE("vertex.shared-exponent") {
+    optionalProbe();
     const Fetch fetch = fetchFor(Kind::SharedExponent);
     NSError *error;
     MTLRenderPipelineDescriptor *descriptor = fetchDescriptor(fetching(fetch.type), MTLVertexFormatFloatRGB9E5, fetch.output);

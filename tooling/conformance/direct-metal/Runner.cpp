@@ -51,7 +51,7 @@ bool closedPipe(int (&ends)[2]) {
 }  // namespace
 
 Outcome judge(const std::string &reports, const std::string &output, int status, bool hung, int seconds) {
-    std::string verdict, reason;
+    std::string verdict, reason, support = "unqueried";
     auto note = [&](const std::string &text) {
         if (!reason.empty()) reason += "\n";
         reason += text;
@@ -68,13 +68,19 @@ Outcome judge(const std::string &reports, const std::string &output, int status,
         std::string text = reports.substr(at + 1, end - at - 1);
         at = end + 1;
         if (!text.empty()) note(text);
+        if (kind == AnswerYes) { support = "yes"; continue; }
+        if (kind == AnswerNo) { support = "no"; continue; }
+        if (kind == OptionalProbe) { support = "probe"; continue; }
         if (kind == Mismatched) { mismatch = true; continue; }
         if (kind == PeerStarted) { ++peers; continue; }
         if (kind == PeerFinished) { if (--peers < 0) malformed = true; continue; }
         if (!verdict.empty()) malformed = true;
         switch (kind) {
         case Passed: verdict = "ok"; break;
-        case Unsupported: verdict = "unsupported"; malformed |= text.empty(); break;
+        case Unsupported:
+            verdict = support == "no" || support == "probe" ? "unsupported" : "unexpected-refusal";
+            malformed |= text.empty();
+            break;
         case Refused: verdict = "unexpected-refusal"; break;
         case Failed: verdict = "fail"; break;
         case PeerCrashed: verdict = "crash"; break;
@@ -99,7 +105,7 @@ Outcome judge(const std::string &reports, const std::string &output, int status,
             verdict = "fail";
         }
     }
-    return {verdict, reason};
+    return {verdict, reason, support};
 }
 
 void report(Report kind, const char *text) {

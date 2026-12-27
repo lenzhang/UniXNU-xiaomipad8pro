@@ -42,3 +42,7 @@ from Faults.mm and Metal4.mm. There is no live fault implementation.
 
 The host-only metal_stdlib declaration for sampling a texture2d_array
 with a slice is added for Textures.mm's read-without-the-usage shader.
+
+An optional branch now records the actual feature answer (or an optional
+creation probe) independently of its eventual result. Any unsupported
+report without such evidence remains an unexpected refusal.

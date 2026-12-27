@@ -18,7 +18,7 @@ struct Metal4 {
     uint64_t commits = 0;
 
     Metal4() {
-        if (![device supportsFamily:MTLGPUFamilyMetal4]) unsupported(@"it is not of the family Metal4");
+        if (!advertised([device supportsFamily:MTLGPUFamilyMetal4])) unsupported(@"it is not of the family Metal4");
         NSError *error;
         queue = [device newMTL4CommandQueue];
         compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
