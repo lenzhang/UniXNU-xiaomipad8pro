@@ -38,6 +38,7 @@ static void IOLog(const char *fmt, ...) {
 volatile int32_t piano_video_stage;
 ''' + section('void note(const char *fmt, ...) __attribute__', '// Explicit ldr/str') + section(
     'struct SnapshotText {', 'diagnostic::Hardware gTimeoutHardware;') + r'''
+static SnapshotText gTimeoutText;
 static bool complete(const std::string &body) {
   std::string joined;
   for (const auto &line : records) {

@@ -38,7 +38,7 @@
 SYSCTL_DECL(_machdep);
 
 namespace pianoane {
-extern TraceRing traceRing;
+extern TraceRing *traceRing;
 int readTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
 } // namespace pianoane
 
@@ -724,7 +724,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
     if (trace) {
         trace->flags = flags;
         trace->status = static_cast<uint32_t>(status);
-        traceRing.record(*trace);
+        if (traceRing) traceRing->record(*trace);
         IOFree(trace, sizeof(TraceRecord));
     }
     return status;
@@ -1754,6 +1754,7 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *)
         gAne.core = nullptr;
         return KERN_SUCCESS;
     }
+    traceRing = static_cast<TraceRing *>(IOMallocZeroData(sizeof(TraceRing)));   // its initial state is all zero
     registerOid(gAne.traceOid, "piano_ane_trace", CTLTYPE_OPAQUE, readTraceSysctl, "S,PianoAneTrace",
                 "Root-only PianoAne method trace");
     registerOid(gAne.stateOid, "piano_ane_state", CTLTYPE_STRING, readStateSysctl, "A", "Root-only PianoAne state");
