@@ -91,7 +91,7 @@
   "PianoAudio Endfire module and microphone state": {
     "entry": "com.unixnu.driver.PianoAudio",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["piano_audio_mic_ns_state", "mic-ns1: Endfire module verified from %s"]
+    "strings": ["piano_audio_mic_ns_state", "waiting for matching Endfire calibration"]
   },
   "PianoPower audio heap assignment": {
     "entry": "com.unixnu.driver.PianoPower",
