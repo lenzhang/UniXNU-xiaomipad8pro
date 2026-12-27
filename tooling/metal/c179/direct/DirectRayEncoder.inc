@@ -10,6 +10,30 @@
                         descriptor:(MTLAccelerationStructureDescriptor*)descriptor
                      scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset
 {
+    [self encodeBuild:destination descriptor:descriptor scratch:scratch offset:offset refit:nil];
+}
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source
+                        descriptor:(MTLAccelerationStructureDescriptor*)descriptor
+                       destination:(id<MTLAccelerationStructure>)destination
+                     scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset
+{
+    [self encodeBuild:destination ?: source descriptor:descriptor scratch:scratch offset:offset refit:source];
+}
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source
+                        descriptor:(MTLAccelerationStructureDescriptor*)descriptor
+                       destination:(id<MTLAccelerationStructure>)destination
+                     scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset
+                           options:(MTLAccelerationStructureRefitOptions)options
+{
+    // Updating all data also covers the narrower change hints.
+    (void)options;
+    [self refitAccelerationStructure:source descriptor:descriptor destination:destination
+                       scratchBuffer:scratch scratchBufferOffset:offset];
+}
+- (void)encodeBuild:(id<MTLAccelerationStructure>)destination
+         descriptor:(MTLAccelerationStructureDescriptor*)descriptor
+            scratch:(id<MTLBuffer>)scratch offset:(NSUInteger)offset refit:(id<MTLAccelerationStructure>)source
+{
     if (self.ended) {
         [self fail:@"Direct BVH encoder already ended"];
         return;
@@ -21,13 +45,19 @@
         if (target.size < sizes.acceleration_structure_bytes)
             throw std::invalid_argument("Direct acceleration structure allocation is too small");
         auto& engine = *gDirectDeviceState->backend->compute;
-        const auto temporary = scratch ? directBuildView(nativeBuffer(scratch), offset)
-                                       : bvhView(engine.allocate(sizes.build_scratch_bytes));
+        const auto previous = source ? directStructure(source).scene : DirectSceneRef{};
+        if (source && (!previous || previous->top != build.top))
+            throw std::invalid_argument("Direct refit requires a source build of the same level");
+        if (previous)
+            [self.commandBuffer trackRange:previous->range() write:false];
+        const auto bytes = previous ? sizes.refit_scratch_bytes : sizes.build_scratch_bytes;
+        const auto temporary = scratch ? directScratch(directBuildView(nativeBuffer(scratch), offset), bytes)
+                                       : bvhView(engine.allocate(bytes));
         const auto input = directBuildView(build.input);
         const auto out = bvhView(target.placement->buffer);
         [self.commandBuffer trackRange:[target directRange] write:true];
         if (scratch)
-            [self.commandBuffer trackRange:[(NAMDirectBuffer*)scratch directRange].region(offset, sizes.build_scratch_bytes)
+            [self.commandBuffer trackRange:[(NAMDirectBuffer*)scratch directRange].region(offset, bytes)
                                      write:true];
         if (build.input)
             [self.commandBuffer trackRange:[build.input directRange] write:false];
@@ -64,20 +94,25 @@
         if (!_builds)
             _builds = [NSMutableArray array];
         [_builds addObject:[^{
-            for (const auto& child : scene->children)
-                child->checkReady();
+            if (previous)
+                previous->checkCurrent();
             auto& builder = nativeBvhBuilder();
             auto& gpu = *gDirectDeviceState->backend->compute;
-            scene->placement->completed.reset();
             try {
-                const auto fence = scene->top
-                    ? builder.gpu_build_tlas(instances, input, heap, indices, temporary, out)
-                    : builder.gpu_build_blas(geometry, input, indices, temporary, out);
-                if (!gDirectDeviceState->bvh.wait(gpu, fence))
-                    throw std::runtime_error("Direct BVH fence timed out");
-                if (!scene->structure->compacted_size())
-                    throw std::runtime_error("Direct GPU rejected BVH input");
-                scene->placement->completed = scene->structure;
+                const auto wait = [&](const auto& fence) {
+                    if (!gDirectDeviceState->bvh.wait(gpu, fence))
+                        throw std::runtime_error("Direct BVH fence timed out");
+                };
+                scene->write([&] {
+                    if (scene->top) {
+                        wait(builder.gpu_build_tlas(instances, input, heap, indices, temporary, out));
+                    } else if (previous) {
+                        directRefitCopy(builder, previous, out, wait);
+                        wait(builder.gpu_refit_blas(geometry, input, indices, temporary, out));
+                    } else {
+                        wait(builder.gpu_build_blas(geometry, input, indices, temporary, out));
+                    }
+                });
             } catch (...) {
                 if (gpu.lost())
                     directLoseDevice();

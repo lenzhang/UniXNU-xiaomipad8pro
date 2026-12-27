@@ -1,19 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "DirectRayScene.inc"
+
 namespace {
-namespace bvh = direct::rt;
-
-struct DirectASHeap;
-struct DirectASPlacement {
-    // The serial Direct worker publishes the completed build only after its
-    // fence. A weak link avoids a cycle through DirectASChildren.
-    std::weak_ptr<const bvh::AccelerationStructure> completed;
-    std::shared_ptr<DirectASHeap> pool;
-    direct::Buffer buffer;
-    size_t offset;
-    ~DirectASPlacement();
-};
-
 struct DirectASHeap {
     explicit DirectASHeap(size_t bytes) : storage(allocateBvhHeap(bytes)) {}
     direct::Heap storage;
@@ -166,8 +155,12 @@ static DirectBuild describeDirectBuild(MTLAccelerationStructureDescriptor *descr
 
 static bvh::Sizes directASSizes(const DirectBuild& build)
 {
-    return build.top ? bvh::query_tlas_sizes(build.instances.count) :
-                       bvh::query_blas_sizes(build.geometry.count);
+    if (!build.top)
+        return bvh::query_blas_sizes(build.geometry.count);
+    // The instance builder regenerates the hierarchy from updated BLASes.
+    auto sizes = bvh::query_tlas_sizes(build.instances.count);
+    sizes.refit_scratch_bytes = sizes.build_scratch_bytes;
+    return sizes;
 }
 
 static bvh::GpuBvhBuffer bvhView(direct::Buffer buffer, size_t offset = 0)
@@ -176,6 +169,26 @@ static bvh::GpuBvhBuffer bvhView(direct::Buffer buffer, size_t offset = 0)
         throw std::invalid_argument("native BVH buffer offset exceeds storage");
     const size_t size = buffer.size() - offset;
     return {std::move(buffer), offset, size};
+}
+
+// Bind only the scratch interval the planner consumes. A larger buffer
+// may have a byte tail or contain other, nonoverlapping data.
+static bvh::GpuBvhBuffer directScratch(bvh::GpuBvhBuffer view, size_t bytes)
+{
+    if (view.bytes < bytes)
+        throw std::invalid_argument("native BVH scratch buffer is too small");
+    view.bytes = bytes;
+    return view;
+}
+
+static void directRefitCopy(bvh::GpuBvhBuilder& builder, const DirectSceneRef& source,
+                            const bvh::GpuBvhBuffer& out, auto&& wait)
+{
+    if (source->placement->buffer.gpu_address() == out.buffer.gpu_address())
+        return;
+    if (source->structure->compacted_size() > out.bytes)
+        throw std::invalid_argument("Direct refit destination is too small");
+    wait(builder.gpu_copy_as(bvhView(source->placement->buffer), out));
 }
 
 } // namespace

@@ -23,25 +23,10 @@ static bool directRayTracing()
     return native_adreno_direct_rt_requested() && gDirectDeviceState->backend->compute->supports_raytracing();
 }
 
-// A command can bind a scene before its build retires. Capture the generation
-// at encode time and check the actual completed generations on the serial worker.
-struct DirectScene {
-    std::shared_ptr<DirectASPlacement> placement;
-    std::shared_ptr<const bvh::AccelerationStructure> structure;
-    std::vector<std::shared_ptr<const DirectScene>> children;
-    bool top;
-
-    DirectRange range() const { return {placement->buffer.gpu_address(), 0, 0, placement->buffer.size()}; }
-
-    void checkReady() const
-    {
-        if (placement->completed.lock() != structure)
-            throw std::invalid_argument("Direct acceleration structure build did not complete or was replaced");
-        for (const auto& child : children)
-            child->checkReady();
-    }
-};
-using DirectSceneRef = std::shared_ptr<const DirectScene>;
+DirectRange DirectScene::range() const
+{
+    return {placement->buffer.gpu_address(), 0, 0, placement->buffer.size()};
+}
 
 @interface NAMDirectAccelerationStructure : NAMDirectResource <MTLAccelerationStructure>
 @property(nonatomic) std::shared_ptr<DirectASPlacement> placement;
