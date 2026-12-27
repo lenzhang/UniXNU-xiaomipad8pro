@@ -1,0 +1,8 @@
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026 yzddMr6 and contributors. BSD-2-Clause-Patent
+(see firmware/bootmenu/guard/LICENSE).
+tools/boot-switch/boot-switch.c, build.py, linux/* and tests/boot/test_boot_switch.py
+to boot-switch.c, build.py, linux/* and tests/. Piano SDAM byte, journal stages,
+sysctl, ESP name, offline launcher removal and native compiler.
+boot/menu/{__init__,config,test_config}.py to menu/. Piano payload paths and
+board title. USB debugging and the donor cross-signing workflow are unrelated.

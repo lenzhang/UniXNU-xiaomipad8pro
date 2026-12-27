@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+[ "$1" = --root ]
+[ -d "$2/var/lib/dpkg" ]
+[ "$3" = --package ]
+[ "$6" = --rename ]
+[ "$7" = --divert ]
+case "$5" in
+--add) if [ -f "$2$9" ]; then mv "$2$9" "$2$8"; fi; printf '%s\n' "$9" "$8" "$4" > "$2/var/lib/dpkg/diversions";;
+--remove) mv "$2$8" "$2$9"; : > "$2/var/lib/dpkg/diversions";;
+*) exit 1;;
+esac

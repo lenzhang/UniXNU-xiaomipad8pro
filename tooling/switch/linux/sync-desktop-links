@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Populate /run/piano/boot/<os> TryExec symlinks from /proc/device-tree/chosen/piano,installed-os."""
+import argparse
+import os
+from pathlib import Path
+import struct
+import sys
+
+# Matches boot/stage0/handoff.h STAGE0_OS_* bits (big-endian u32 in FDT).
+DESKTOP_TARGETS = (
+    ("android", 1 << 1),
+    ("macos", 1 << 2),
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dt-prop", type=Path, default=Path("/proc/device-tree/chosen/piano,installed-os"))
+    parser.add_argument("--run-dir", type=Path, default=Path("/run/piano/boot"))
+    parser.add_argument("--target", default="/usr/bin/boot-switch")
+    args = parser.parse_args()
+
+    raw = args.dt_prop.read_bytes()
+    if len(raw) != 4:
+        sys.stderr.write(f"sync-desktop-links: {args.dt_prop}: expected 4 bytes, got {len(raw)}\n")
+        return 1
+    (mask,) = struct.unpack(">I", raw)
+
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    for name, bit in DESKTOP_TARGETS:
+        link = args.run_dir / name
+        if mask & bit:
+            tmp = args.run_dir / f".{name}.{os.getpid()}.tmp"
+            tmp.unlink(missing_ok=True)
+            tmp.symlink_to(args.target)
+            tmp.replace(link)
+        else:
+            link.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Desktop Entry]
+Type=Application
+Name=Restart into macOS
+Name[zh_CN]=重启到 macOS
+Comment=Start macOS once on the next reboot
+Comment[zh_CN]=下次重启进入 macOS（一次性）
+Icon=system-reboot
+TryExec=/run/piano/boot/macos
+Exec=/usr/bin/pkexec /usr/bin/boot-switch next macos
+Terminal=false
+Categories=System;

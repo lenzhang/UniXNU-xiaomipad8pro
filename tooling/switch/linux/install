@@ -1,0 +1,184 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Install or remove Ubuntu-side boot-switch utilities, Ext4Dxe.efi on esp,
+# and the 50-piano-uefi kernel staging hook.
+#
+# Required live installation order (do NOT run before step 1):
+#   1. Write the Stage 0 image to boot_a (removing any legacy piano.boot=mainline
+#      coexistence image so subsequent apt kernel upgrades never rewrite boot_a).
+#   2. Run `install [--ext4-dxe Ext4Dxe.efi]` on Ubuntu to stage Ext4Dxe.efi onto
+#      esp (if not already placed by the installer bundle), install boot-switch
+#      and 50-piano-uefi, remove retired ABL-coexistence artifacts, and checkpoint /boot/piano.
+set -eu
+
+usage() {
+  echo 'usage: install [--ext4-dxe FILE | --uninstall]' >&2
+  exit 64
+}
+
+mode=install
+ext4_dxe="${EXT4_DXE_EFI:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --uninstall) mode=uninstall; shift ;;
+    --ext4-dxe) [ "$#" -ge 2 ] || usage; ext4_dxe=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+if [ -n "$ext4_dxe" ]; then
+  [ -f "$ext4_dxe" ] || { echo "install: missing $ext4_dxe" >&2; exit 1; }
+  ext4_dxe=$(readlink -f -- "$ext4_dxe")
+fi
+
+cd -- "$(dirname -- "$0")"
+repo=$(CDPATH= cd -- ../../.. && pwd)
+
+root="${DESTDIR:-}"
+bin_dir="$root/usr/bin"
+kit=/usr/lib/piano/boot-switch
+kit_dir="$root$kit"
+actions_dir="$root/usr/share/polkit-1/actions"
+apps_dir="$root/usr/share/applications"
+unit_dir="$root/etc/systemd/system"
+wants_dir="$unit_dir/graphical.target.wants"
+multi_wants_dir="$unit_dir/multi-user.target.wants"
+hooks_dir="$root/usr/lib/piano/switch/ubuntu-set.d"
+uefi_hook="$hooks_dir/50-piano-uefi"
+legacy_coexist_hook="$hooks_dir/50-piano-macos"
+legacy_macos_desktop="$apps_dir/org.piano.macos.restart.desktop"
+legacy_macos_policy="$actions_dir/org.piano.macos.restart.policy"
+legacy_macos_libexec="$root/usr/libexec/piano-macos"
+legacy_coexist_lib="$root/usr/lib/piano/coexist"
+legacy_android_desktop=/usr/share/applications/piano-switch-to-android.desktop
+store="$root/var/lib/piano/switch"
+
+if [ -d "$root/var/lib/dpkg" ] && ! command -v dpkg-divert >/dev/null 2>&1; then
+  echo "install: dpkg-divert is required to divert $legacy_android_desktop under ${root:-/}" >&2
+  exit 1
+fi
+
+divert_legacy_android_desktop() {
+  [ -d "$root/var/lib/dpkg" ] || return 0
+  if [ -n "$root" ]; then
+    dpkg-divert --root "$root" --package piano-boot-switch "$1" --rename \
+      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+  else
+    dpkg-divert --package piano-boot-switch "$1" --rename \
+      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+  fi
+}
+
+if [ "$mode" = uninstall ]; then
+  rm -f "$uefi_hook"
+  rm -f "$wants_dir/piano-boot-healthy.service" "$unit_dir/piano-boot-healthy.service"
+  rm -f "$multi_wants_dir/piano-boot-inventory.service" "$unit_dir/piano-boot-inventory.service"
+  rm -f "$apps_dir/org.piano.boot.macos.desktop" "$apps_dir/org.piano.boot.android.desktop"
+  rm -f "$actions_dir/org.piano.boot.switch.policy"
+  rm -f "$bin_dir/boot-switch"
+  rm -f "$kit_dir/config.py" "$kit_dir/stage-uefi-linux" "$kit_dir/sync-desktop-links"
+  rmdir "$kit_dir" 2>/dev/null || true
+  divert_legacy_android_desktop --remove
+  if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$apps_dir" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+if [ -z "$root" ] && command -v piano-switch >/dev/null 2>&1; then
+  case "$(piano-switch status 2>/dev/null || true)" in
+    *'piano marker in boot: yes'*)
+      echo 'install: boot_a still holds a legacy piano.boot=mainline image; write the Stage 0 boot_a image first' >&2
+      exit 1 ;;
+  esac
+fi
+
+tmp_dir=
+esp_mnt=
+cleanup() {
+  [ -z "$esp_mnt" ] || umount "$esp_mnt" 2>/dev/null || true
+  [ -z "$esp_mnt" ] || rmdir "$esp_mnt" 2>/dev/null || true
+  [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+
+if [ -z "$root" ] && { [ -n "$ext4_dxe" ] || [ -e /dev/disk/by-partlabel/esp ]; }; then
+  esp_dev=$(readlink -f /dev/disk/by-partlabel/esp)
+  esp_id=$(lsblk -dnro PARTTYPE,PARTLABEL "$esp_dev" 2>/dev/null | tr 'A-F' 'a-f')
+  if [ "$esp_id" != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b esp" ]; then
+    echo "install: $esp_dev failed EFI System Partition / esp check" >&2
+    exit 1
+  fi
+  esp_mnt=$(mktemp -d "${TMPDIR:-/run}/piano-esp.XXXXXX")
+  if [ -n "$ext4_dxe" ]; then
+    mount -t vfat -o rw,nodev,noexec,nosuid "$esp_dev" "$esp_mnt"
+    mkdir -p "$esp_mnt/EFI/UniXNU"
+    cp "$ext4_dxe" "$esp_mnt/EFI/UniXNU/Ext4Dxe.new"
+    sync
+    mv "$esp_mnt/EFI/UniXNU/Ext4Dxe.new" "$esp_mnt/EFI/UniXNU/Ext4Dxe.efi"
+    sync
+  else
+    mount -t vfat -o ro,nodev,noexec,nosuid "$esp_dev" "$esp_mnt"
+    if [ ! -f "$esp_mnt/EFI/UniXNU/Ext4Dxe.efi" ]; then
+      echo 'install: /EFI/UniXNU/Ext4Dxe.efi missing on esp; pass --ext4-dxe Ext4Dxe.efi' >&2
+      exit 1
+    fi
+  fi
+  umount "$esp_mnt"
+  rmdir "$esp_mnt"
+  esp_mnt=
+fi
+
+src_bin="${BOOT_SWITCH_BIN:-}"
+if [ -z "$src_bin" ]; then
+  tmp_dir=$(mktemp -d)
+  src_bin="$tmp_dir/boot-switch"
+  python3 "$repo/tooling/switch/build.py" --host "$src_bin"
+fi
+
+mkdir -p "$bin_dir" "$kit_dir" "$actions_dir" "$apps_dir" "$wants_dir" "$multi_wants_dir" "$hooks_dir"
+
+install -m 0755 "$src_bin" "$bin_dir/boot-switch"
+install -m 0755 "$repo/tooling/switch/menu/config.py" "$kit_dir/config.py"
+install -m 0755 stage-uefi-linux "$kit_dir/stage-uefi-linux"
+install -m 0755 sync-desktop-links "$kit_dir/sync-desktop-links"
+install -m 0644 org.piano.boot.switch.policy "$actions_dir/org.piano.boot.switch.policy"
+install -m 0644 org.piano.boot.macos.desktop "$apps_dir/org.piano.boot.macos.desktop"
+install -m 0644 org.piano.boot.android.desktop "$apps_dir/org.piano.boot.android.desktop"
+install -m 0644 piano-boot-healthy.service "$unit_dir/piano-boot-healthy.service"
+ln -sfn ../piano-boot-healthy.service "$wants_dir/piano-boot-healthy.service"
+install -m 0644 piano-boot-inventory.service "$unit_dir/piano-boot-inventory.service"
+ln -sfn ../piano-boot-inventory.service "$multi_wants_dir/piano-boot-inventory.service"
+
+rm -f "$legacy_coexist_hook" "$legacy_macos_desktop" "$legacy_macos_policy"
+# Piano's former local launcher ran an unconditional SDAM writer.
+for os in hyperos macos ubuntu; do
+  rm -f "$root/usr/local/share/applications/piano-restart-$os.desktop"
+done
+if [ -f "$root/usr/local/bin/piano-boot" ] && grep -q 'friendly OS names' "$root/usr/local/bin/piano-boot"; then
+  rm -f "$root/usr/local/bin/piano-boot"
+  if cmp -s "$repo/tooling/switch/bootflag.sh" "$root/usr/local/bin/bootflag.sh"; then
+    rm -f "$root/usr/local/bin/bootflag.sh"
+  fi
+fi
+rm -rf "$legacy_macos_libexec" "$legacy_coexist_lib"
+ln -sfn "$kit/stage-uefi-linux" "$uefi_hook"
+
+divert_legacy_android_desktop --add
+
+if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$apps_dir" 2>/dev/null || true
+fi
+
+if [ -z "$root" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+
+if [ -z "$root" ] && [ -f /proc/device-tree/chosen/piano,installed-os ]; then
+  "$kit_dir/sync-desktop-links" || true
+fi
+
+if [ -f "$store/ubuntu/kernel.json" ]; then
+  PIANO_SWITCH_ACTIVATE="${PIANO_SWITCH_ACTIVATE:-$([ -z "$root" ] && echo 1 || echo 0)}" \
+    python3 "$kit_dir/stage-uefi-linux" ${root:+--root "$root"} "$store/ubuntu" "$store/ubuntu"
+fi

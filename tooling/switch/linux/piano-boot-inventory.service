@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Unit]
+Description=Expose installed operating systems for desktop boot launchers
+ConditionPathExists=/proc/device-tree/chosen/piano,installed-os
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/piano/boot-switch/sync-desktop-links
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

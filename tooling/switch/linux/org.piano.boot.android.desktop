@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Desktop Entry]
+Type=Application
+Name=Restart into Android
+Name[zh_CN]=重启到 Android
+Comment=Start Android once on the next reboot
+Comment[zh_CN]=下次重启进入 Android（一次性）
+Icon=system-reboot
+TryExec=/run/piano/boot/android
+Exec=/usr/bin/pkexec /usr/bin/boot-switch next android
+Terminal=false
+Categories=System;

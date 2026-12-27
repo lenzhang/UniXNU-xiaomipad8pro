@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Publish a staged Ubuntu kernel set into the UEFI Linux boot directory.
+
+Runs on the tablet (or against an offline rootfs with PIANO_SWITCH_ACTIVATE=0)
+as a piano-switch-install-ubuntu-images hook without modifying STAGING/boot.img
+or writing boot_a:
+
+    stage-uefi-linux STAGING [SOURCE]
+"""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import struct
+import sys
+
+PAGE = 4096
+HANDOVER = "abl_display_handover"
+# Linux include/uapi/linux/ext4.h: _IOW('f', 43, __u32) = 0x4004662B.
+EXT4_IOC_CHECKPOINT = 0x4004662B
+
+
+def _default_boot_dir() -> str:
+    here = Path(__file__).resolve()
+    cfg = here.with_name("config.py")
+    if not cfg.is_file():
+        cfg = here.parents[3] / "tooling/switch/menu/config.py"
+    return runpy.run_path(str(cfg))["LINUX_BOOT_DIR"]
+
+
+def need(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def u32(data: bytes, offset: int) -> int:
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def align(size: int, alignment: int = PAGE) -> int:
+    return (size + alignment - 1) // alignment * alignment
+
+
+def text_field(data: bytes) -> bytes:
+    return bytes(data).partition(b"\0")[0]
+
+
+def verify_efi_stub(linux: bytes) -> None:
+    need(len(linux) >= 0x100 and linux[56:60] == b"ARMd", "Expected an uncompressed arm64 Linux Image")
+    need(linux[:2] == b"MZ", "Linux Image lacks an MZ/PE EFI stub header")
+    pe_off = u32(linux, 0x3C)
+    need(
+        0x40 <= pe_off <= len(linux) - 24 and linux[pe_off:pe_off + 4] == b"PE\0\0",
+        "Linux Image has an invalid PE/COFF EFI stub header",
+    )
+    machine = struct.unpack_from("<H", linux, pe_off + 4)[0]
+    need(machine == 0xAA64, f"Expected AArch64 PE machine type (0xaa64), got {machine:#x}")
+
+
+def read_v4(data: bytes, label: str) -> tuple[bytes, bytes, bytes]:
+    need(len(data) >= PAGE and data[:8] == b"ANDROID!" and u32(data, 40) == 4, f"{label}: expected Android boot v4")
+    k, r = u32(data, 8), u32(data, 12)
+    need(PAGE + align(k) + r <= len(data), f"{label}: truncated Android boot v4 payload")
+    return data[:PAGE], data[PAGE:PAGE + k], data[PAGE + align(k):PAGE + align(k) + r]
+
+
+def extract_ubuntu_set(staging: Path) -> tuple[bytes, bytes, bytes, str]:
+    boot_hdr, linux, boot_ramdisk = read_v4((staging / "boot.img").read_bytes(), "boot.img")
+    need(not boot_ramdisk, "Unexpected ramdisk in Ubuntu boot.img")
+    boot_cmdline = text_field(boot_hdr[44:1580])
+
+    _, init_kernel, generic_rd = read_v4((staging / "init_boot.img").read_bytes(), "init_boot.img")
+    need(not init_kernel, "Unexpected kernel in init_boot.img")
+
+    vendor = (staging / "vendor_boot.img").read_bytes()
+    need(
+        len(vendor) >= PAGE and vendor[:8] == b"VNDRBOOT" and u32(vendor, 8) == 4 and u32(vendor, 12) == PAGE,
+        "vendor_boot.img: expected vendor_boot v4",
+    )
+    vrd_size = u32(vendor, 24)
+    header_bytes, dtb_bytes, _, table_bytes, count, entry_bytes, config_bytes = struct.unpack_from(
+        "<IIQIIII", vendor, 2096
+    )
+    need(
+        header_bytes == 2128 and count == 1 and table_bytes == entry_bytes == 108 and config_bytes == 0,
+        "Expected one vendor ramdisk and no bootconfig",
+    )
+    start = align(header_bytes)
+    dtb_off = start + align(vrd_size)
+    need(dtb_off + dtb_bytes <= len(vendor), "vendor_boot.img: truncated payload")
+    vendor_rd = vendor[start:start + vrd_size]
+    dtb = vendor[dtb_off:dtb_off + dtb_bytes]
+
+    cmdline = b" ".join(s for s in (boot_cmdline, text_field(vendor[28:2076])) if s).decode("ascii")
+    need(vendor_rd or generic_rd, "Empty Ubuntu initrd")
+    need(dtb and cmdline.strip(), "Empty Ubuntu dtb or cmdline")
+    verify_efi_stub(linux)
+    return linux, vendor_rd + generic_rd, dtb, cmdline
+
+
+def fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def checkpoint_dir(path: Path) -> None:
+    """Flush directory metadata and checkpoint the ext4 journal via EXT4_IOC_CHECKPOINT."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+        if os.environ.get("PIANO_SWITCH_ACTIVATE") == "0":
+            print("stage-uefi-linux: note: skipped ext4 journal checkpoint (PIANO_SWITCH_ACTIVATE=0)", file=sys.stderr)
+            return
+        try:
+            fcntl.ioctl(fd, EXT4_IOC_CHECKPOINT, struct.pack("=I", 0))
+        except OSError as exc:
+            raise RuntimeError(f"EXT4_IOC_CHECKPOINT failed on {path}: {exc.strerror}") from exc
+    finally:
+        os.close(fd)
+
+
+def publish_boot_files(boot_dir: Path, payloads: dict[str, bytes]) -> None:
+    parent = boot_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    parent = parent.resolve()
+    name = boot_dir.name
+    boot_link = parent / name
+    need(not os.path.lexists(boot_link) or boot_link.is_symlink(), f"{boot_link} exists and is not a symlink")
+
+    slot_a, slot_b = f"{name}.a", f"{name}.b"
+    active = os.readlink(boot_link) if boot_link.is_symlink() else ""
+    next_slot = slot_b if (active == slot_a or active.endswith(f"/{slot_a}")) else slot_a
+
+    slot_dir = parent / next_slot
+    shutil.rmtree(slot_dir, ignore_errors=True)
+    slot_dir.mkdir(mode=0o755)
+    for filename, data in payloads.items():
+        with (slot_dir / filename).open("wb") as fp:
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+    fsync_dir(slot_dir)
+
+    tmp_link = parent / f".{name}.tmp.{os.getpid()}"
+    try:
+        tmp_link.unlink(missing_ok=True)
+        os.symlink(next_slot, tmp_link)
+        os.replace(tmp_link, boot_link)
+    finally:
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink(missing_ok=True)
+
+    checkpoint_dir(parent)
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_rel = _default_boot_dir()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("staging", type=Path, help="staged Ubuntu triplet directory")
+    parser.add_argument("source", type=Path, nargs="?", help="source directory (passed by piano-switch)")
+    parser.add_argument("--root", type=Path, default=Path("/"), help="target rootfs prefix")
+    parser.add_argument("--boot-dir", type=Path, help=f"override target symlink path (default: <root>{default_rel})")
+    args = parser.parse_args(argv)
+    boot_dir = args.boot_dir if args.boot_dir is not None else args.root / default_rel.lstrip("/")
+
+    meta_path = args.staging / "kernel.json"
+    need(meta_path.is_file(), f"Missing kernel.json in {args.staging}")
+    kernel_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    release = kernel_meta.get("kernel_release", "this kernel")
+    need(
+        kernel_meta.get(HANDOVER) is True,
+        f"{release} lacks {HANDOVER}; upgrade the Ubuntu kernel before booting via UEFI",
+    )
+
+    linux, initrd, dtb, cmdline = extract_ubuntu_set(args.staging)
+    publish_boot_files(
+        boot_dir,
+        {
+            "vmlinuz": linux,
+            "initrd.img": initrd,
+            "dtb": dtb,
+            "cmdline": cmdline.encode("ascii") + b"\n",
+        },
+    )
+    print(f"stage-uefi-linux: published {release} to {boot_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"stage-uefi-linux: error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
