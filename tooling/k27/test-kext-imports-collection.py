@@ -17,8 +17,6 @@ from unittest.mock import patch
 
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
-GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / 'tooling/k27/check-kext-imports.py'
 

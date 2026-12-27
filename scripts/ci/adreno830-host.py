@@ -16,17 +16,18 @@ KITS = ('ArmSmmu4K', 'AdrenoPM4', 'AdrenoFirmware')
 
 
 def main():
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     scratch = Path(sys.argv[1]).resolve()
     unixnu = scratch / 'UniXNU'
     kits = unixnu / 'kits'
     lock = ROOT / 'unixnu.lock'
     pins = load_manifest(lock)['pin']
     fetch = subprocess.run([sys.executable, ROOT / 'scripts/fetch-pins.py', '--only', ','.join(KITS)],
-                           env=dict(os.environ, UNIXNU_RESEARCH=str(kits), GIT_TERMINAL_PROMPT='0'))
+                           env=dict(env, UNIXNU_RESEARCH=str(kits), GIT_TERMINAL_PROMPT='0'))
     if fetch.returncode:
         sys.exit('Adreno830: failed to fetch the pinned UniXNU kits')
     for name in KITS:
-        head = subprocess.check_output(['git', '-C', kits / name, 'rev-parse', 'HEAD'], text=True).strip()
+        head = subprocess.check_output(['git', '-C', kits / name, 'rev-parse', 'HEAD'], env=env, text=True).strip()
         if head != pins[name]['commit']:
             sys.exit(f'{name}: expected {pins[name]["commit"]}, got {head}')
 
@@ -38,16 +39,16 @@ def main():
 
     # Use synthetic firmware in the individual tests as well as in the suite runner.
     for name in ('A830_FW_DIR', 'A830_GMU_FW', 'ADRENO830_ROOT'):
-        os.environ.pop(name, None)
-    os.environ['A830_ZAP_MBN'] = ''
-    os.environ['TMPDIR'] = str(scratch)
+        env.pop(name, None)
+    env['A830_ZAP_MBN'] = ''
+    env['TMPDIR'] = str(scratch)
     # test_a830regs runs its layout and value checks against the published tree and reports only its Mesa comparison as
     # an expected skip with its reason: that comparison needs register inputs that are not published. test_a830fence and
     # test_p1wire used to be skipped here too (first CI run 45790630786: a >= 40 ms sliced
     # wait and a parallel wiring speedup, both of which a loaded runner trips); they no longer assert a wall-clock figure
     # the host decides, so they run in CI like every other test.
-    os.execv(sys.executable, [sys.executable, str(PACKAGE / 'adreno830/tests/run-host-tests.py'),
-                             '--unixnu', str(unixnu), '--out', str(scratch / 'host-tests')])
+    os.execve(sys.executable, [sys.executable, str(PACKAGE / 'adreno830/tests/run-host-tests.py'),
+                             '--unixnu', str(unixnu), '--out', str(scratch / 'host-tests')], env)
 
 
 if __name__ == '__main__':

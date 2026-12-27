@@ -17,6 +17,7 @@
 # Environment (defaults are pad1's 2026-12-19 inputs; UNIT, the ledger folder name of the unit, is required): UNIT, TMP, RELEASE_TREE, RELEASE_COMMIT, REL, PRED, LOADER_COMMITS, LOADER_IMG,
 # LOADER_PUB, FD_DIR, LOGO (a boot-logo.bin) or LOGO_ESP (an ESP carrying one; the file is read out of it with mcopy).
 set -uo pipefail
+unset "${!GIT_@}"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
 TMP=${TMP:-/tmp/lk-rehearsal}
 RELEASE_TREE=${RELEASE_TREE:-$HOME/scratch/wt-s36p55}
