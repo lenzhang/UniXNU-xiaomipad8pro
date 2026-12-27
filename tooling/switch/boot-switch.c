@@ -145,7 +145,7 @@ static int capture_lsblk(const char *prog, const char *dev, char *out, size_t ca
  *   0: absent (ENOENT/ENOTDIR, e.g. older firmware or host test without DT).
  *  -1: present but unreadable or malformed (length != 4).
  */
-static int read_installed_os(stage0_u32 *mask_out)
+static int read_chosen(const char *property, stage0_u32 *mask_out)
 {
     const char *dt_dir = "/proc/device-tree";
     if (getenv("PKEXEC_UID") == NULL) {
@@ -153,7 +153,7 @@ static int read_installed_os(stage0_u32 *mask_out)
         if (override && override[0]) dt_dir = override;
     }
     char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/chosen/piano,installed-os", dt_dir) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/chosen/%s", dt_dir, property) >= (int)sizeof(path))
         return -1;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -197,7 +197,7 @@ static int check_target_installed(unsigned target_id, const char *canonical)
 {
     if (!stage0_id_is_os(target_id)) return 0;
     stage0_u32 mask = 0;
-    int inv = read_installed_os(&mask);
+    int inv = read_chosen("piano,installed-os", &mask);
     if (inv < 0) return -1;
     if (inv > 0 && !stage0_os_installed(mask, target_id)) {
         fprintf(stderr, "boot-switch: operating system '%s' is not installed\n", canonical);
@@ -492,13 +492,17 @@ int main(int argc, char **argv)
 #ifdef __linux__
     if (strcmp(opts.cmd, "list") == 0) {
         stage0_u32 inv_mask = 0;
-        int inv = read_installed_os(&inv_mask);
+        int inv = read_chosen("piano,installed-os", &inv_mask);
 
         if (inv <= 0) return 1;
         char csv[32];
         format_installed_csv(inv_mask, csv, sizeof(csv));
         puts(csv);
         return 0;
+    }
+    if (!strcmp(opts.cmd, "next") || !strcmp(opts.cmd, "default") || !strcmp(opts.cmd, "clear-attempts")) {
+        stage0_u32 temporary = 0;
+        if (read_chosen("piano,temporary", &temporary) < 0 || temporary) return 1;
     }
     if (strcmp(opts.cmd, "default") == 0) {
         const char *canonical = NULL;

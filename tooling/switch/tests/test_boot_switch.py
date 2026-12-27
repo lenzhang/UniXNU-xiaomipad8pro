@@ -65,6 +65,15 @@ class BootSwitchTests(unittest.TestCase):
         self.cli("next", "macos", ok=False)
         self.assertEqual(self.sdam.read_bytes(), b"Z" * 128)
 
+    def test_temporary_start_preserves_pending_request_and_guard(self):
+        self.cli("next", "fastboot")
+        before = (self.disk.read_bytes(), self.sdam.read_bytes())
+        self.dt.with_name("piano,temporary").write_bytes(struct.pack(">I", 1))
+        self.cli("next", "macos", ok=False)
+        self.cli("default", "android", ok=False)
+        self.cli("clear-attempts", ok=False)
+        self.assertEqual(before, (self.disk.read_bytes(), self.sdam.read_bytes()))
+
     def test_sdam_sysfs_discovery(self):
         node = self.work / "spmi_sdam2"
         node.mkdir()

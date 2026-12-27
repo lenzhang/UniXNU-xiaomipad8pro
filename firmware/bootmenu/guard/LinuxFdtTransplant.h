@@ -141,7 +141,7 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
  * Publish the UEFI-computed installed-OS bitmap (bit STAGE0_ID_*) as a
  * big-endian u32 at /chosen/piano,installed-os in the Linux FDT.
  */
-static inline int linux_fdt_set_installed_os(void *linux_fdt, lfdt_u32 installed_os)
+static inline int linux_fdt_chosen_u32(void *linux_fdt, const char *name, lfdt_u32 installed_os)
 {
     if (!linux_fdt || lfdt_check_header(linux_fdt) != 0) {
         return -1;
@@ -156,5 +156,15 @@ static inline int linux_fdt_set_installed_os(void *linux_fdt, lfdt_u32 installed
     be[1] = (unsigned char)((installed_os >> 16) & 0xFFu);
     be[2] = (unsigned char)((installed_os >> 8) & 0xFFu);
     be[3] = (unsigned char)(installed_os & 0xFFu);
-    return lfdt_setprop(linux_fdt, chosen, "piano,installed-os", be, 4);
+    return lfdt_setprop(linux_fdt, chosen, name, be, 4);
+}
+
+static inline int linux_fdt_set_installed_os(void *tree, lfdt_u32 os)
+{
+    return linux_fdt_chosen_u32(tree, "piano,installed-os", os);
+}
+
+static inline int linux_fdt_set_temporary(void *tree, lfdt_u32 ram)
+{
+    return linux_fdt_chosen_u32(tree, "piano,temporary", ram);
 }

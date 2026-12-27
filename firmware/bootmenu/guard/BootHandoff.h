@@ -98,6 +98,19 @@ static inline enum boot_darwin_bundle_choice boot_darwin_select_bundle(stage0_u3
         : BOOT_DARWIN_TRY_PRIMARY;
 }
 
+static inline void boot_darwin_note(struct boot_guard *g, int used_prev)
+{
+    g->launcher = 0U;
+    if (used_prev) {
+        if (g->boot_bin < BOOT_GUARD_PAUSE_ATTEMPTS) {
+            g->boot_bin = BOOT_GUARD_PAUSE_ATTEMPTS;
+        }
+    } else {
+        g->boot_bin = boot_guard_inc(g->boot_bin);
+    }
+    g->macos = boot_guard_inc(g->macos);
+}
+
 /*
  * Record a DarwinBoot launch right before ExitBootServices:
  *   - Clears `launcher` because UniXNU.efi reached OS handoff;
@@ -115,15 +128,7 @@ static inline int boot_darwin_record_attempt(const struct boot_guard_io *io, int
     }
     boot_guard_load(io, &st);
     g = st.g;
-    g.launcher = 0U;
-    if (used_prev) {
-        if (g.boot_bin < BOOT_GUARD_PAUSE_ATTEMPTS) {
-            g.boot_bin = BOOT_GUARD_PAUSE_ATTEMPTS;
-        }
-    } else {
-        g.boot_bin = boot_guard_inc(g.boot_bin);
-    }
-    g.macos = boot_guard_inc(g.macos);
+    boot_darwin_note(&g, used_prev);
     return boot_guard_store(io, &st, &g);
 }
 

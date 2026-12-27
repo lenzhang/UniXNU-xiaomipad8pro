@@ -87,9 +87,7 @@ static inline int piano_session_launch(struct piano_session *s, const char *id, 
     boot_guard_u8 stage = st.current;
     if (bh_str_eq(id, "macos")) {
         stage = STAGE0_BOOT_STAGE_DARWINBOOT;
-        if (!previous) g.boot_bin = boot_guard_inc(g.boot_bin);
-        else if (g.boot_bin < BOOT_GUARD_MAX_ATTEMPTS) g.boot_bin = BOOT_GUARD_MAX_ATTEMPTS;
-        g.macos = boot_guard_inc(g.macos);
+        boot_darwin_note(&g, previous);
     } else if (bh_str_eq(id, "linux")) {
         g.linux_os = boot_guard_inc(g.linux_os);
     }
