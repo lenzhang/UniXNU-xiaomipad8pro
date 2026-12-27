@@ -13,6 +13,7 @@
 #pragma once
 #include "KeyStoreDer.h"
 #include "KeyStoreSecret.h"
+extern "C" struct ccrng_state *ccrng(int *error);   // the header has no C linkage of its own
 #include <corecrypto/ccrng.h>
 #include <sys/random.h>
 
