@@ -467,12 +467,14 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
         result=ops_.releaseLlcc(ops_.context);
         if(result!=kIOReturnSuccess) {fail(A830SlumberStepGbif,result,A830FaultSlumber);return result;}
     }
-    /* S9: GMU and CX_MISC interrupts masked and cleared; the GPU/GMU GIC lines disabled. The CX-off operation owns the SMMU lines. */
+    /* S9: GMU and CX_MISC interrupts masked and cleared; the GPU/GMU GIC lines disabled. The CX-off operation owns the SMMU lines.
+     * GMU2HOST/AO mask registers are 1=masked, whereas CX_MISC_INT_0_MASK is 1=enabled (0=masked, matching A830Irq::maskCx
+     * and KGSL gen8_gmu_irq_enable); writing all-ones there unmasked all 32 CX_MISC lines across slumber. */
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffffu);
-    wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_0_MASK),0xffffffffu);
+    wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_0_MASK),0u);
     wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_CLEAR_CMD),0xffffffffu);
     io_.barrier(io_.context);
     if(ops_.irqEnable)
