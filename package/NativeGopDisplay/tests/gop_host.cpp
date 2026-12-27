@@ -557,7 +557,7 @@ static void testCompose()
     o.visible = scene % 9 != 4;
     o.x = int32_t(random() % (pw + 40)) - 20;
     o.y = int32_t(random() % (ph + 40)) - 20;
-    uint32_t words[6] = {random() % 6, random() % 6, 4 + random() % 14, 4 + random() % 14, 0, 0};
+    uint32_t words[6] = {uint32_t(random() % 6), uint32_t(random() % 6), uint32_t(4 + random() % 14), uint32_t(4 + random() % 14), 0, 0};
     words[4] = words[0] + 1;
     words[5] = words[1] + 1;
     o.glyph = glyphRect(16, 16, scene % 2 ? words : nullptr);
