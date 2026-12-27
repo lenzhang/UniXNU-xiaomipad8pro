@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only store on loopback. Forward the port over SSH from a trusted developer machine."""
+import argparse
+import http.server
+import json
+from pathlib import Path
+import shutil
+from piano_inputs import LOCK
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # no client addresses or request paths
+
+    def do_GET(self):
+        digest = self.path[1:]
+        if digest not in self.server.digests:
+            return self.send_error(404)
+        path = self.server.store / digest
+        if path.is_symlink() or not path.is_file():
+            return self.send_error(404)
+        with path.open('rb') as source:
+            self.send_response(200)
+            self.send_header('Content-Length', str(path.stat().st_size))
+            self.end_headers()
+            shutil.copyfileobj(source, self.wfile)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('store', type=Path)
+    parser.add_argument('port', type=int)
+    args = parser.parse_args()
+    with http.server.HTTPServer(('127.0.0.1', args.port), Handler) as server:
+        server.store = args.store.resolve(strict=True)
+        server.digests = {row['sha256'] for row in json.loads(LOCK.read_text()).values()}
+        print(f'Ready on local port {server.server_port}', flush=True)
+        server.serve_forever()

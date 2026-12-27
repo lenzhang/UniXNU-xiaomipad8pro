@@ -1,0 +1,98 @@
+{
+  "firmware/foursemi/piano/fs19xx.fsm": {
+    "sha256": "ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e",
+    "size": 4348
+  },
+  "firmware/nanosic/piano/MCU_Upgrade.bin": {
+    "sha256": "c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407",
+    "size": 83436
+  },
+  "firmware/novatek/piano/novatek_nt36532_piano_fw_boe.bin": {
+    "sha256": "b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6b",
+    "size": 245760
+  },
+  "firmware/novatek/piano/novatek_nt36532_piano_fw_csot.bin": {
+    "sha256": "14b30bb7799d273f6c5d967376694c2cbd3056f3939135ceda70ebec64abfa7a",
+    "size": 245760
+  },
+  "firmware/npu.tar": {
+    "sha256": "3030ddc41e9cc5bbbaa193e63fd3c7e167aeacc3fac3c28fbc51b8f196717e15",
+    "size": 7618560
+  },
+  "firmware/qcom/gen80000_aqe.fw": {
+    "sha256": "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5",
+    "size": 25044
+  },
+  "firmware/qcom/gen80000_gmu.bin": {
+    "sha256": "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5",
+    "size": 88896
+  },
+  "firmware/qcom/gen80000_sqe.fw": {
+    "sha256": "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f0cb8cc941f396c",
+    "size": 111476
+  },
+  "firmware/qcom/sm8750/vpu35_4v.mbn": {
+    "sha256": "95c5882f9b66b93ad2635604b7db563cc310481e017fa6b82e0ce6cbb9eae01b",
+    "size": 2409160
+  },
+  "firmware/qcom/sm8750/xiaomi/piano/gen80000_zap.mbn": {
+    "sha256": "bb9424138209bdee7e8e11e9a00eca7f103a4e715550be2b0f70c1a0245e0f19",
+    "size": 12088
+  },
+  "k27-kext-sdk.tar": {
+    "sha256": "b57dfc6503762864b8ca9f59217a1bbeaac44c0e1eed2034b18cdbfd441c125d",
+    "size": 13578240
+  },
+  "k27/kc27.bin": {
+    "sha256": "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203",
+    "size": 81444864
+  },
+  "k273/kc/kc273-mac17j.bin": {
+    "sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+    "size": 124518400
+  },
+  "kernel.macho.trustcache": {
+    "sha256": "2b87b2241090c90508f26c8ca33129f7540922481a102359e99cf0adf00d10d6",
+    "size": 446804
+  },
+  "kernel/baseline.tar": {
+    "sha256": "0ecea0e0326c180ffbea529f2dd702ace69575c0a0a5cf1370ae1cf762bcef98",
+    "size": 583680
+  },
+  "kernel/kdk.tar": {
+    "sha256": "75f72c8ccdb1062f77cbe85a5956558f919fd43992c191518b025aa41f3ea830",
+    "size": 78776320
+  },
+  "kernel/ld-classic": {
+    "sha256": "b8be9c81f0f96deb72e6ff22d0ca2e64f1dec86f38c4ca1e60b36654a69371c4",
+    "size": 7570320
+  },
+  "kernel/reference.macho": {
+    "sha256": "a0d19b2b82f0e8986d8a2d022ad90eace78f99aacafcdd066f6bfc3168b4562e",
+    "size": 27601128
+  },
+  "piano-boot.dtb": {
+    "sha256": "50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840",
+    "size": 147436
+  },
+  "v110/host-tools/aosp-mkbootimg-prefetched/gki/generate_gki_certificate.py": {
+    "sha256": "1bb1feec68a13da18d581aa2c631798f86f6bc10b55d587b2dd31446a0f8a203",
+    "size": 2991
+  },
+  "v110/host-tools/aosp-mkbootimg-prefetched/mkbootimg.py": {
+    "sha256": "37d84b3d162e0bc62e36c1f4e1c63c85ea0caa9f29be023eb2f8efe006ad948c",
+    "size": 26667
+  },
+  "v110/release/boot/boot-profile.json": {
+    "sha256": "0d95814afe079bb72ae5ae52acee5647f571709fd499c9f3b0a104c030996bb3",
+    "size": 1262
+  },
+  "v110/release/boot/boot-ram-maintenance.img": {
+    "sha256": "54001a50a13fe80c3bd8e926161608b71d91e57e2d6be6b83cdc2bc62b5f6fbc",
+    "size": 49180672
+  },
+  "v110/upstream/xiaomipad-8pro-mainline-1.1.0/tools/local/aosp-avb/avbtool.py": {
+    "sha256": "e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b",
+    "size": 207502
+  }
+}
