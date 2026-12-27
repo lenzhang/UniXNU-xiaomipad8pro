@@ -84,8 +84,8 @@ template [[host_name("product_f32")]] kernel void product<float>(const device fl
 template [[host_name("product_f16")]] kernel void product<half>(const device half *, device half *, constant Product &, uint2);
 template [[host_name("product_bf16")]] kernel void product<bfloat>(const device bfloat *, device bfloat *, constant Product &, uint2);
 
-// Whole matrices in private memory, as Winograd's transforms and small solvers keep them. Unrolled, eight by
-// eight is more than the registers hold; sixteen by sixteen is tens of thousands of instructions.
+// Whole matrices in private memory, as Winograd's transforms and small solvers keep them. Eight by eight floats
+// are more than the registers hold; unrolled, 24 by 24 are 37714 instructions.
 template <typename T, int N>
 kernel void tiles(const device T *x [[buffer(0)]], device T *y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     Tile<T, N, N> total, left, right;
@@ -96,7 +96,7 @@ kernel void tiles(const device T *x [[buffer(0)]], device T *y [[buffer(1)]], ui
     UNROLL for (int j = 0; j < N * N; j++) y[i * N * N + j] = total.at[j];
 }
 #define TILES(name, T, N) template [[host_name(name)]] kernel void tiles<T, N>(const device T *, device T *, uint);
-TILES("tiles4_f32", float, 4) TILES("tiles6_f32", float, 6) TILES("tiles8_f32", float, 8) TILES("tiles16_f32", float, 16)
+TILES("tiles4_f32", float, 4) TILES("tiles6_f32", float, 6) TILES("tiles8_f32", float, 8) TILES("tiles16_f32", float, 16) TILES("tiles24_f32", float, 24)
 TILES("tiles8_f16", half, 8) TILES("tiles8_bf16", bfloat, 8)
 
 // ---- complex products: the real and imaginary tiles add up as a line of scalars.

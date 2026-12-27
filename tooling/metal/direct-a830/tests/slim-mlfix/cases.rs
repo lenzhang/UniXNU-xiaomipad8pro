@@ -145,6 +145,7 @@ fn reductions_to_an_index() {
 }
 
 #[test]
-fn atomics_quads_barriers_alignment() {
-    check(&["scatter_add", "quads", "barriers", "aligned"]);
+fn quads_barriers_alignment() {
+    // Not scatter_add: its atomics look their address up in the engine's table of buffers, which backend.c has.
+    check(&["quads", "barriers", "aligned"]);
 }
