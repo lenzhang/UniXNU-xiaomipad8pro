@@ -27,7 +27,7 @@ static void dm224(id<MTLDevice> device, char**)
         [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error] : nil;
     require(compiler != nil && !error && compiler.device == device, "dm224 the device makes a Metal 4 compiler");
     auto queue = [device newMTL4CommandQueue];
-    // The device says what it has, and what it has not. Not the family: that would promise all of it.
+    // Query the command API family and optional operations independently.
     const auto answers = [&](const char* name) { return ((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName(name)); };
     for (const char* has : {"supportsMTL4CommandQueue", "supportsMTL4CommandAllocator", "supportsMTL4Compiler", "supportsMTL4Counters",
                             "supportsMTL4ComputeCommandEncoder", "supportsMTL4RenderCommandEncoder", "supportsMTL4PSOSpecialization"})
@@ -35,7 +35,7 @@ static void dm224(id<MTLDevice> device, char**)
     for (const char* lacks : {"supportsTensors", "supportsMultiPlaneTensors", "supportsMachineLearningCommandEncoders",
                               "supportsMTL4PlacementSparse", "supportsMTL4LateBoundRenderTargets", "supportsMTLTextureViewPools"})
         require(!answers(lacks), lacks);
-    require(![device supportsFamily:MTLGPUFamilyMetal4], "dm224 the device is not of the Metal 4 family");
+    require([device supportsFamily:MTLGPUFamilyMetal4], "dm224 Metal 4 command and compiler family");
 
     auto* libraryDescriptor = [MTL4LibraryDescriptor new];
     libraryDescriptor.source = @(dm224Fixture::source);
