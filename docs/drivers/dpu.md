@@ -271,7 +271,7 @@ helper in `UniXNU-sm8750-common` PeripheralIO. Light sleep retains panel supplie
 (lead/v131y12m merge), PianoDpu replays Night Shift inside the synchronous wake, before NativeGopDisplay releases the display;
 M4 alone keeps its notify from the display power gate.
 
-Current optical status (2026-11-28): **HOLD**, daily `piano-dpu-panel=0`. The m5ab1 video-only
+Optical status of the stopped-engine sleep (2026-11-28): **HOLD**. The default light sleep keeps the engines running. The m5ab1 video-only
 handoff clears host contention and keeps DSI1 FIFO-clean but still wakes dark at YAVG 21.5. The
 [M5 fix-image gate](dpu-m5-analysis.md#fix-image-gate) records the completed host analysis;
 panel command receipt and decoder state remain unknown, so B1 M5 is still open.
@@ -433,8 +433,8 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
 | `piano-dpu-pcc-encode=0`, `piano-dpu-pcc-negative=1` | 1, 0 | a diagonal as sent (default: linear → encoded); negative coefficients as two's complement (default: clamped) |
 | `piano-dpu-pcc-test=R,G,B` | none | a test diagonal in thousandths written as the PCC's values after the start (0..4000 each) |
-| `piano-dpu-panel=1` | 0 | M5a: panel light sleep and scanout fetch stop, with `piano-backlight=2` and the configured touch driver |
-| `piano-dpu-panel-engines=0`, `piano-dpu-panel-hs=1` | 1, 0 | DCS only (engines keep running); DCS in high speed |
+| `piano-dpu-panel=0\|1` | on | the panel's light sleep (DCS 28/10, wake 11/29) with the engines running; given as `=1`, M5a: engines and scanout fetch stop too, with `piano-backlight=2` and the configured touch driver |
+| `piano-dpu-panel-engines=0`, `piano-dpu-panel-hs=1` | 0 (1 when `piano-dpu-panel` is given), 0 | DCS only (engines keep running); DCS in high speed |
 | `piano-dpu-panel-test=N` | 0 | Standalone `piano-dpu=1` test, N cycles of 5 s asleep and 5 s awake. Use display power for flip-mode qualification. |
 | `piano-dpu-snapshot=1` | 0 | B1 milestone 1 (`DpuSnapshot.h`, `DpuSnapshot.cpp`): `sudo sysctl -n machdep.piano_dpu_snapshot` reads the path's registers at the call (loads only, behind the survey's gate; root; at most once per 100 ms): CTL, INTF1/2 timing, engines and counters, both DSI controllers' TOTAL/ACTIVE, timing-shadow words, command path and clock/lane state, the DSPPs' PCC/GC, the live mode classified against `DpuModes.h` and each mode's 144/120/90/60 Hz words, B1c's VFP verdict; each line also on the console (`PianoDpu: snap: ...`) |
 | `piano-dpu-clkread=1` | 0 | Enables the root snapshot with MDP RCG/PLL0 rates, display CRM configuration and RPMh read responses for apps DRV-2 MM0/SH0/ACV/MC0 and MMCX/MXC. [SM8750 readback](dpu-clkread.md) |

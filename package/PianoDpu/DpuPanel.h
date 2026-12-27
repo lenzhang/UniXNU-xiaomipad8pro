@@ -983,8 +983,9 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
   const Sent &last = r.dcs[r.step - 2];
   r.tUs[3] = io.nowUs() - t0;
   // The PPS (replay, bit 4): the 128-byte picture parameter set after 0x29 + 10 ms and before video timing, on both
-  // links, while the panel is awake and the hosts are still in the stopped command window: the decoder configuration Sleep In wipes and the boot stages send once at boot (M5-GREY.md). A hung
-  // packet is taken back by the stopped hosts' reset; the wake then stands without the PPS and reports it.
+  // links, while the panel is awake and the hosts are still in the stopped command window: the decoder configuration
+  // Sleep In wipes and the boot stages send once at boot (M5-GREY.md). A hung packet is taken back by the stopped
+  // hosts' reset; the wake then stands without the PPS and reports it.
   if (last.ok && replay && r.replay.ok()) {
     trace.boundary(io, TraceStep::ppsDone);
     const dsc::Pps pps = dsc::pack();
