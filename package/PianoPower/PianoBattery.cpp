@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
+// Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
+// Copyright (c) 2026 yzddmr6 and contributors
+// Origin: drivers/soc/power/PowerSource.cpp (NOTICE-full-critical-1227.md).
 // The battery for macOS (piano-power-ps=1): an IOPMPowerSource whose values come from the two fuel gauges and the Type-C state that
 // PianoPower reads at level 1 (BatteryMap.h). No DSP is needed and nothing is written to any hardware here.
 //
@@ -8,10 +12,9 @@
 // anything that looks the battery up by that class name or registry name finds this one; the vma2 kernel collection has no class of
 // that name (it boots virtual machines, which have no battery), so there is no clash.
 //
-// Low charge: AtWarnLevel and AtCriticalLevel are never set here. The kernel's own low-battery sleep is started by
-// kIOPMPowerEmergency from Apple's battery manager, which this is not; and every system sleep request is refused while the ADT's
-// /defaults sleep-disabled is 1 (IOPMrootDomain::checkSystemSleepAllowed; configs/k27-adt.toml sets it), so a low percentage gives
-// macOS's warnings but no sleep attempt on this tablet. docs/drivers/charging.md §5d.
+// Reserve uses the source after AC debounce. Keep the physical attachment
+// in AppleRawExternalConnected and mirror the effective supply to XNU.
+#include <kern/clock.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -23,6 +26,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include "PianoBattery.h"
+#include "BatteryReserve.h"
 #include "AcDebounce.h"
 #include "BatteryHealthData.h"
 #include "ChargerData.h"
@@ -39,17 +43,17 @@ PianoAcRootSync gRootAc;   // what IOPMrootDomain was last told about the AC ada
 // piano-power-ps-acsync: tell the root domain the published external power once at the first publication (its acAdaptorConnected
 // starts true: a tablet booted on battery would stay "on AC" to the kernel's CPU PM, BSD power source and clamshell rules) and on
 // every change of it afterwards; nothing while it already knows. No root domain yet: the next publication tries again.
-void syncRootAc(const BatteryValues &v)
+void syncRootAc(bool enabled, bool external)
 {
   uint32_t msg = 0;
-  if (!v.rootAcSync || !piano_ac_root_sync_due(&gRootAc, v.external, &msg)) return;
+  if (!enabled || !piano_ac_root_sync_due(&gRootAc, external, &msg)) return;
   IOPMrootDomain *root = IOService::getPMRootDomain();
   if (!root) return;
   const bool first = !gRootAc.sent;
   root->receivePowerNotification(msg);
-  piano_ac_root_sync_done(&gRootAc, v.external);
+  piano_ac_root_sync_done(&gRootAc, external);
   IOLog("PianoPower: battery: root domain AC adaptor %s (%s, receivePowerNotification %#x)\n",
-        v.external ? "connected" : "disconnected", first ? "first publication" : "edge", msg);
+        external ? "connected" : "disconnected", first ? "first publication" : "edge", msg);
 }
 }  // namespace
 
@@ -99,8 +103,9 @@ class AppleSmartBattery : public IOPMPowerSource {
   }
 
  public:
-  void apply(const BatteryValues &v)
+  void apply(const BatteryValues &v, const ReserveView &level)
   {
+    flag("TelemetryValid", true);
     flag("PianoChargeLimitEnabled", v.healthEnabled);
     flag("PianoChargeHold", v.healthHold);
     flag("PianoChargePending", v.healthPending);
@@ -131,18 +136,18 @@ class AppleSmartBattery : public IOPMPowerSource {
     if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
     if (v.pathName[0]) text("PianoChargePathName", v.pathName);
     setBatteryInstalled(v.installed);
-    setExternalConnected(v.external);
+    setExternalConnected(level.external);
     setExternalChargeCapable(v.chargeCapable);
     setIsCharging(v.charging);
-    setAtWarnLevel(false);
-    setAtCriticalLevel(false);
+    setAtWarnLevel(level.warn);
+    setAtCriticalLevel(level.critical);
     setCurrentCapacity(v.percent);
     setMaxCapacity(v.maxCapacity);
     setVoltage(v.voltageMv);
     setAmperage(v.amperageMa);
     if (!v.gaugeFields || v.cycles != kCycleCountUnknown) setCycleCount(v.cycles);
     else clear(kIOPMPSCycleCountKey);
-    setTimeRemaining(v.systemTimeRemaining());
+    setTimeRemaining(v.gaugeFields && level.remaining == kTimeUnknown ? -1 : int(level.remaining));
     flag("FullyCharged", v.full);
     number("InstantAmperage", v.instantMa);
     number("AppleRawCurrentCapacity", v.rawMah);
@@ -211,6 +216,39 @@ class AppleSmartBattery : public IOPMPowerSource {
       OSSafeReleaseNULL(charger);
     }
   }
+
+  // Raw samples may arrive in bursts. A change that powerd acts on is
+  // announced immediately, even on the same uptime tick (issue #618).
+  void announce(const BatteryValues &v, const ReserveView &r, uint64_t now)
+  {
+    const bool edge = r.external != reported.external || r.warn != reported.warn ||
+                      r.critical != reported.critical || v.charging != updatedCharging ||
+                      v.percent != updatedPercent;
+    if (!stale && !edge && now - updated < 1000) return;
+    updated = now;
+    updatedPercent = v.percent;
+    updatedCharging = v.charging;
+    reported = r;
+    stale = false;
+    updateStatus();
+  }
+
+  void invalidate()
+  {
+    if (stale) return;
+    stale = true;
+    flag("TelemetryValid", false);
+    clear("ChargerData");
+    clear(kIOPMPSAdapterDetailsKey);
+    clear("AppleRawAdapterDetails");
+    updateStatus();
+  }
+
+ private:
+  ReserveView reported = {true, false, false, kTimeUnknown};
+  uint64_t updated = 0;
+  unsigned updatedPercent = 0;
+  bool updatedCharging = false, stale = true;
 };
 
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
@@ -223,6 +261,10 @@ class AppleSmartBatteryPack : public IOService {
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 
 namespace {
+// Both publishers run on the PianoPower worker. The watch must still
+// see its supply if allocation or attachment of the service fails.
+Reserve gReserve;
+ReserveView gLevel = {true, false, false, kTimeUnknown};
 AppleSmartBattery *gBattery;
 AppleSmartBatteryPack *gHealthPack;
 
@@ -268,9 +310,22 @@ void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
 }
 }
 
+const ReserveView &pianopower::batteryReserve()
+{
+  return gLevel;
+}
+
 bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
 {
-  if (!v.known) return gBattery != nullptr;   // no reading this cycle: what macOS sees stays as it was
+  if (!v.known) {
+    gReserve.draining = false; // a gap is not evidence of uninterrupted drain
+    if (gBattery) gBattery->invalidate();
+    return gBattery != nullptr;
+  }
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  const uint64_t now = ns / 1000000;
+  gLevel = reserve(gReserve, v, now);
   if (!gBattery) {
     if (!owner) return false;
     AppleSmartBattery *b = OSTypeAlloc(AppleSmartBattery);
@@ -280,26 +335,26 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
       return false;
     }
     // The values are in the registry before anyone can find the service.
-    gOwner = owner;
-    b->apply(v);
-    b->updateStatus();
     if (!b->attach(owner)) {
       IOLog("PianoPower: battery: FAILED to attach the power source\n");
       b->release();
       return false;
     }
+    gOwner = owner;
+    b->apply(v, gLevel);
     updateHealthPack(b, v);
+    b->announce(v, gLevel, now);
     b->registerService();
     gBattery = b;   // the attachment keeps it; this reference is the driver's
-    syncRootAc(v);
+    syncRootAc(v.rootAcSync, gLevel.external);
     IOLog("PianoPower: battery: AppleSmartBattery (IOPMPowerSource) published: %u %%, %s%s\n", v.percent,
-          v.external ? (v.charging ? "on power, charging" : v.full ? "on power, full" : "on power, not charging") : "on battery",
+          gLevel.external ? (v.charging ? "on power, charging" : v.full ? "on power, full" : "on power, not charging") : "on battery",
           v.clamped ? " (shown at the floor)" : "");
     return true;
   }
   updateHealthPack(gBattery, v);
-  gBattery->apply(v);
-  gBattery->updateStatus();
-  syncRootAc(v);
+  gBattery->apply(v, gLevel);
+  gBattery->announce(v, gLevel, now);
+  syncRootAc(v.rootAcSync, gLevel.external);
   return true;
 }

@@ -47,4 +47,6 @@ inline ReserveView reserve(Reserve &r, const BatteryValues &p, uint64_t now) {
     v.remaining = p.charging ? p.timeToFull : v.external ? kTimeUnknown : p.timeToEmpty;
     return v;
 }
+// The worker consumes the same decision immediately after pianoBatteryUpdate.
+const ReserveView &batteryReserve();
 } // namespace pianopower
