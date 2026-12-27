@@ -3,7 +3,10 @@
 // Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/power/tests/smc.cpp
 // at 8ba1bacd308cd8c9f370867ffa0f331450a854c4. See UPSTREAM.
 // Appended to the PianoPolicy user-client fixture in test_history.py.
-#include "BatteryMap.h"
+#include "power_source_host.h"
+namespace battery_host {
+//@PIANO_BATTERY@
+}
 
 static void background(AppleSMC &service, uint32_t type, size_t size)
 {
@@ -54,6 +57,7 @@ int main()
 
     // Synthetic powerlog consumer. The source of capacity is the pack
     // mapping, never an invented SMC key. Drop a missing gauge update.
+    battery_host::IOService owner;
     for (int percent : {64, 0, 63}) {
         pianopower::PackReading pack;
         pack.ok = percent != 0;
@@ -63,6 +67,7 @@ int main()
         pack.currentMa = -900;
         pack.discharging = true;
         const auto sample = pianopower::mapBattery(nullptr, 0, pack, nullptr, 0, nullptr, 100 - percent);
-        if (sample.known) std::printf("%u %u %d\n", sample.updateSec, sample.percent, sample.instantMa);
+        CHECK("published", battery_host::pianoBatteryUpdate(&owner, sample));
     }
+    return failures ? 1 : 0;
 }

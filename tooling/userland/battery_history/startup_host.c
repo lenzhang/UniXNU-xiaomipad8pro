@@ -12,15 +12,19 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < COUNT(tasks); ++i) {
         struct Task task = tasks[i];
         if (strcmp(task.label, "com.unixnu.piano-battery-history")) continue;
-        assert(task.scope == SYSTEM && task.flags == (AT_LOAD | ONLY_ONCE));
+        assert(task.scope == SYSTEM && run_once(&task));
         assert(!strcmp(task.argv[0], "/usr/local/libexec/piano-battery-history") && !task.argv[1]);
         assert(!task.output && !task.error && !task.environment);
         const char *args[] = {argv[1], NULL};
         task.argv = args;
-        pid_t pid;
+        struct Child child = {.pending = true};
+        started(&task, &child, uptime());
         int status;
-        assert(spawn_task(&task, &pid) == 0);
-        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+        assert(spawn_task(&task, &child.pid) == 0);
+        assert(waitpid(child.pid, &status, 0) == child.pid && WIFEXITED(status));
+        finished(&task, &child, WEXITSTATUS(status) != 0);
+        // A rejected launchctl operation must not cause a background loop.
+        assert(next_start(&child) == UINT64_MAX);
         return WEXITSTATUS(status);
     }
     fprintf(stderr, "no battery history task\n");

@@ -66,10 +66,15 @@ def build_client(tmp):
       }''')
     body = re.sub(r'^#include .*$', '', (POLICY / 'AppleSmc.cpp').read_text(), flags=re.M)
     source = tmp / 'client.cpp'
-    source.write_text(fixture.replace('//@APPLE_SMC@', body) + (HERE / 'history_host.cpp.in').read_text())
+    publisher = (POLICY.parent / 'PianoPower/PianoBattery.cpp').read_text()
+    publisher = re.sub(r'^#include .*$', '', publisher, flags=re.M)
+    consumer = (HERE / 'history_host.cpp.in').read_text().replace('//@PIANO_BATTERY@', publisher)
+    source.write_text(fixture.replace('//@APPLE_SMC@', body) + consumer)
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-c', POLICY.parent / 'PianoPower/AcDebounce.c', '-o', tmp / 'ac.o'], check=True)
     subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', POLICY,
-                    '-I', POLICY.parent / 'PianoPower', source, '-o', tmp / 'client'], check=True)
+                    '-I', POLICY.parent / 'PianoPower', '-I', HERE, source, tmp / 'ac.o', '-o', tmp / 'client'], check=True)
 
 
 class History(unittest.TestCase):
