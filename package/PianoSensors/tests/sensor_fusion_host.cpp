@@ -333,6 +333,65 @@ static void lightDynamics()
     CHECK(rig.model.brightness() == previous);
 }
 
+// Only this mock service declares a second calibrated field in kelvin.
+// A raw count in Piano's ambient_light report must never opt into colour.
+static void colourAtSteadyLux()
+{
+    Rig rig;
+    rig.model.island(true, ++rig.generation, rig.now, true);
+    rig.lux(250, 300);
+    rig.lux(250, 300);
+    const int32_t steady = rig.model.brightness();
+    CHECK(steady == target(300));
+    const unsigned before = rig.model.colourChanges();
+    auto sample = [&](float kelvin) {
+        rig.now += 250;
+        CHECK(rig.sample(Stream::Light, floats({300, kelvin, 77}), rig.now * ticksPerMs) == 1);
+        CHECK(rig.model.tick(rig.now) == -1 && rig.model.brightness() == steady);
+    };
+    for (unsigned i = 0; i < 6; ++i) sample(i % 2 ? 6500 : 3000);
+    CHECK(rig.model.colourChanges() == before + 6);
+    CHECK(rig.model.kelvin() == 6500);
+    sample(6500);
+    CHECK(rig.model.colourChanges() == before + 6);
+    const auto last = rig.model.lastTicks(Stream::Light);
+    for (auto ticks : {last, last - 1, uint64_t{0}})
+        CHECK(rig.sample(Stream::Light, floats({300, 3000}), ticks) == 0);
+    CHECK(rig.sample(Stream::Light, floats({nanSample, 3000}), last + 1) == 0);
+    CHECK(rig.model.kelvin() == 6500 && rig.model.lastTicks(Stream::Light) == last);
+
+    CHECK(rig.sample(Stream::Light, floats({300, 3000}, 0), last + 2) == 1);
+    CHECK(!rig.model.kelvin() && rig.model.brightness() == steady);
+    std::array<float, SSC_MAX_DATA + 1> extended{300, 6500};
+    CHECK(rig.sample(Stream::Light, floats(extended), last + 3) == 1 && rig.model.kelvin() == 6500);
+    for (float invalid : {0.f, -1.f, nanSample, infSample}) {
+        sample(invalid);
+        CHECK(!rig.model.kelvin());
+        sample(3000);
+        CHECK(rig.model.kelvin() == 3000);
+    }
+    rig.lux(250, 300);
+    CHECK(!rig.model.kelvin() && rig.model.brightness() == steady);
+    for (auto [input, expected] : {std::pair{999, 1000}, {1000, 1000}, {1001, 1001},
+                                  {14999, 14999}, {15000, 15000}, {15001, 15000}}) {
+        sample(input);
+        CHECK(rig.model.kelvin() == expected);
+    }
+
+    const auto old = report(Stream::Light, {{SSC_MSG_SENSOR_EVENT, last, floats({300, 3000})}});
+    rig.model.island(false, rig.generation, rig.now);
+    CHECK(!rig.model.kelvin() && !rig.model.lightValid());
+    rig.model.island(true, ++rig.generation, rig.now);
+    CHECK(!rig.model.receive(Stream::Light, rig.generation - 1, old.data(), old.size(), rig.now));
+    sample(3000);
+    sample(6500);
+    CHECK(!rig.model.kelvin() && rig.model.lightValid() && rig.model.brightness() == steady);
+    rig.model.island(true, ++rig.generation, rig.now, true);
+    sample(3000);
+    sample(6500);
+    CHECK(rig.model.kelvin() == 6500 && rig.model.lightValid());
+}
+
 static void validation()
 {
     Rig rig;
@@ -515,6 +574,7 @@ int main()
     coverGate();
     lightCurve();
     lightDynamics();
+    colourAtSteadyLux();
     validation();
     sampleClock();
     islandRecovery();
