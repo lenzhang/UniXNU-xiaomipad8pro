@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
-/* PianoAudio's levels 8-10 (docs/drivers/audio.md section 8): the macOS devices on the DSP, after levels 4-6 passed in the same boot
+/* PianoAudio's levels 8-10 (docs/drivers/audio.md section 8): the macOS devices on the DSP, after local hardware preparation
  * (the session hands over the four amplifiers configured and powered down, the TDM pins muxed, the PCM streams through bypass and
  * the audio slice mapped: AudioSessionConfig.keep):
  *   8  Start the speaker graph at StartIO. Four silent returns establish its host anchor. Pull a stereo period from
