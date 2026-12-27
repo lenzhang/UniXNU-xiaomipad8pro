@@ -1,0 +1,10 @@
+{
+  "iig.tar": {
+    "sha256": "8dcb6e94eb524ef5b2e6a72d74817ba0d82a3702bef51f797de3ad7b99d10452",
+    "size": 1105920
+  },
+  "sdk.tar": {
+    "sha256": "5e167c2df74e05841c3438d7ce6a0f446cec094a0b651f1dd4b7a00d44b39e39",
+    "size": 80445440
+  }
+}

@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Build the kernel, the kexts and the collection on an x86_64 Linux computer. docs/linux-build.md.
+
+On the Linux computer:
+    build-linux --check             list everything this computer still lacks (exit 1), change nothing
+    build-linux --setup STORE       fetch the pinned inputs from STORE (a folder or URL) and write the site file
+    build-linux [REV]               REV (default HEAD) -> WORK/linux/<short sha>/
+
+On the Mac:
+    build-linux --pack STORE        add Xcode's part (SDK headers, iig outputs) to the private inputs store
+    build-linux --on HOST:DIR [REV] send REV to the clone DIR on HOST, build it there and finish it here
+    build-linux --take FOLDER       finish a folder the Linux computer built
+
+The Mac's half: check the folder, run the host tests that need Apple's frameworks, build or reuse the GPU userland, pack the
+collection into the normal cache and run `build`. OUT/ready/<short sha>/ and its manifest are those of a Mac build.
+"""
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+LINUX = HERE / 'linux'
+sys.path[:0] = [str(HERE), str(LINUX)]
+HOME = Path(os.environ.get('PIANO_DEV_HOME', Path.home() / 'piano-dev')).expanduser() / 'linux'      # everything of this lane
+SITE = HOME / 'config/build-site.toml'
+LOCKS = (REPO / 'pins/inputs.lock', REPO / 'pins/linux-inputs.lock')
+DISK_GIB = 40       # image 8, inputs and sources 3, one kernel's objects 12, caches; docs/linux-build.md
+MEMORY_GIB = 14     # the container limit under which the sister project's kernel build is proven
+UPSTREAM = ('UniXNU,UniXNU-sm8750-common,AdrenoFirmware,uefi-sheng,xnu,ArmCpu,ArmDTPlatform,DarwinBoot,AppleKeyStoreState,'
+            'GopFramebuffer,RamBlock,XnuPrelink,ArmSmmu4K,AdrenoPM4')      # setup-dev.py's list
+
+
+def image():
+    """The image's name says what it was built from: another recipe or tool is another image."""
+    total = hashlib.sha256()
+    for name in ('Dockerfile', 'apple-tool', 'xnu-linux.mk', 'cc_kext.c', 'include/copyfile.h'):
+        total.update((LINUX / name).read_bytes())
+    return f'piano-build:{total.hexdigest()[:16]}'
+
+
+def quiet(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError as error:
+        return subprocess.CompletedProcess(command, 127, '', str(error))
+
+
+def lacks():
+    """What this computer still needs for a build, each with what to do about it."""
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        yield f'computer: {platform.system()} {platform.machine()}; the build image is for x86_64 Linux'
+    if sys.version_info < (3, 12):
+        yield f'python: {platform.python_version()}; 3.12 or later is needed'
+    if not shutil.which('git'):
+        yield 'git: not found; install it with the package manager'
+    if platform.system() != 'Linux':
+        pass        # another computer's docker says nothing about the build computer
+    elif not shutil.which('docker'):
+        yield 'docker: not found; install docker.io (Ubuntu) and add yourself to the docker group'
+    elif quiet('docker', 'info').returncode:
+        yield 'docker: the daemon does not answer this user; `sudo usermod -aG docker $USER`, then log in again'
+    elif quiet('docker', 'image', 'inspect', image()).returncode:
+        yield f'image: {image()} is not built yet; `build-linux --setup` or the first build makes it (about 8 GiB of downloads and objects)'
+    folder = next(p for p in (HOME, *HOME.parents) if p.exists())
+    free = shutil.disk_usage(folder).free >> 30
+    if free < DISK_GIB:
+        yield f'disk: {folder} has {free} GiB free; a build needs about {DISK_GIB} GiB'
+    memory = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30
+    if memory < MEMORY_GIB:
+        yield f'memory: {memory:.0f} GiB; the build is limited to {MEMORY_GIB} GiB and needs a computer with 16'
+    for lock in LOCKS:
+        if not lock.is_file():
+            yield f'pins: {lock.relative_to(REPO)} is missing in this checkout'
+    if not SITE.is_file():
+        yield f'site file: no {SITE}; `build-linux --setup STORE` writes it and fetches the inputs'
+        return
+    site = tomllib.loads(SITE.read_text())
+    for section in ('kernel_env', 'collection_env', 'inputs'):
+        for name, value in site.get(section, {}).items():
+            value = str(value)
+            if value.startswith('/') and '{' not in value and not Path(value).exists():
+                yield f'input: {name}: nothing at {value}; run --setup again'
+    for name in ('sdk', 'iig'):
+        if not (HOME / 'apple' / name).is_dir():
+            yield f'input: Xcode part {name} is missing; `build-linux --pack STORE` on the Mac, then --setup here'
+
+
+def make_image():
+    if quiet('docker', 'image', 'inspect', image()).returncode:
+        print(f'building {image()} (once; about 15 minutes)', flush=True)
+        subprocess.run(['docker', 'build', '--platform', 'linux/amd64', '--build-arg', f'JOBS={os.cpu_count()}', '-t', image(), LINUX], check=True)
+
+
+def setup(store):
+    """setup-dev.py's inputs, sources and site file, without the parts only a Mac builds with."""
+    dev, inputs_of = importlib.import_module('setup-dev'), importlib.import_module('piano_inputs')
+    os.umask(0o077)
+    HOME.mkdir(parents=True, exist_ok=True)
+    for old in ('inputs', 'apple'):
+        shutil.rmtree(HOME / old, ignore_errors=True)
+    pins, apple = (json.loads(lock.read_text()) for lock in LOCKS)
+    print(f'fetching {len(pins) + len(apple)} inputs and checking their digests', flush=True)
+    inputs_of.fetch(store, HOME / 'inputs', {name: pin for name, pin in pins.items() if name != 'kernel/ld-classic'})
+    inputs_of.fetch(store, HOME / 'apple', apple)
+    (HOME / 'sources').mkdir(exist_ok=True)
+    subprocess.run([sys.executable, 'scripts/fetch-pins.py', '--only', UPSTREAM], cwd=REPO, check=True,
+                   env={**os.environ, 'UNIXNU_RESEARCH': str(HOME / 'sources')})
+    tools = dict(CARGO_BUILD_JOBS=str(os.cpu_count()))
+    # lane.py names the container's own linker and tools over these.
+    (HOME / 'inputs/kernel/ld-classic').touch()
+    site = dev.settings(HOME, HOME / 'inputs', pins, tools)
+    dev.add_owner(site, os.environ.get('PIANO_OWNER', ''), HOME)
+    site['jobs'] = os.cpu_count()
+    dev.configure(site, SITE.parent)
+    make_image()
+
+
+def container(work, *command):
+    """COMMAND in the build image: this user, this checkout and the inputs under the paths they have outside."""
+    cache = HOME / 'cache'
+    for folder in (cache / 'home', cache / 'ccache', work):
+        folder.mkdir(parents=True, exist_ok=True)
+    mounts = [f'{HOME}:{HOME}', f'{REPO}:{REPO}:ro', f"{HOME / 'apple/sdk'}:/sdk:ro", f"{HOME / 'apple/iig'}:/iig:ro"]
+    common = Path(subprocess.check_output(['git', '-C', REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True).strip())
+    if not common.is_relative_to(REPO):
+        mounts.append(f'{common}:{common}:ro')
+    env = {'HOME': cache / 'home', 'PIANO_PIPELINE_CONFIG': SITE, 'CCACHE_DIR': cache / 'ccache',
+           'CCACHE_COMPILERCHECK': f'string:{image()}'}      # the compiler is a script in front of the image's clang
+    return ['docker', 'run', '--rm', '--platform', 'linux/amd64', '--user', f'{os.getuid()}:{os.getgid()}', '--memory', f'{MEMORY_GIB}g',
+            '--memory-swap', f'{MEMORY_GIB + 6}g', *(x for m in mounts for x in ('-v', m)), *(x for k, v in env.items() for x in ('-e', f'{k}={v}')),
+            '-w', str(REPO), image(), *map(str, command)]
+
+
+def build_here(rev):
+    problems = [p for p in lacks() if not p.startswith('image:')]
+    if problems:
+        sys.exit('\n'.join(problems))
+    make_image()
+    from pipelib import Site, commit_of
+    site = Site(SITE)
+    commit = commit_of(REPO, rev)
+    out = site.work / 'linux' / commit[:9]
+    command = container(site.work, 'python3', '-B', LINUX / 'lane.py', commit, out)
+    return subprocess.run(command).returncode
+
+
+def check_folder(site, src, folder):
+    """The folder is whole and was built from the inputs this Mac has."""
+    from builds import collection_inputs, kernel_key
+    from pipelib import Red, sha256
+    listed = dict(reversed(line.split('  ', 1)) for line in (folder / 'SHA256SUMS').read_text().splitlines())
+    there = {p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file() and p.name != 'SHA256SUMS'}
+    if there != set(listed):
+        raise Red(f'{folder}: files differ from SHA256SUMS: {", ".join(sorted(there ^ set(listed)))[:200]}')
+    changed = [name for name, digest in listed.items() if sha256(folder / name) != digest]
+    if changed:
+        raise Red(f'{folder}: damaged: {", ".join(changed)[:200]}')
+    made = json.loads((folder / 'build.json').read_text())
+    # Only files: a folder or a setting has its own path or words on each computer, a file has one digest on both.
+    digests = lambda rows: {name: value for name, value in (row.split(' ', 1) for row in rows) if len(value) == 64}
+    mine, theirs = digests(collection_inputs(site)), digests(made['collection_inputs'])
+    differ = sorted(name for name in mine if theirs.get(name) != mine[name])
+    if differ:
+        raise Red(f'the Linux computer built with other inputs: {", ".join(differ)}')
+    record = json.loads((folder / 'kernel/record.json').read_text())
+    if record['key'] != kernel_key(src, made['commit']):
+        raise Red(f"kernel {record['key']} is not the one of {made['commit'][:9]}")
+    return made, record
+
+
+def take(site, folder):
+    """Finish FOLDER with this Mac's half and put both halves where `build` looks for them."""
+    from builds import KEXT_INPUTS, collection_inputs, ensure_bundle, pack_collection
+    from pipelib import clone_file, digest_of, remove, run_logged, say, tree_ids
+    commit = json.loads((folder / 'build.json').read_text())['commit']
+    logs = site.work / 'logs-linux' / commit[:9]
+    logs.mkdir(parents=True, exist_ok=True)
+    with site.lock('build'):
+        src = site.tree('build', commit)
+        made, record = check_folder(site, src, folder)
+        run_logged(['bash', 'tooling/pipeline/linux/mac-suites.sh'], logs / 'mac-suites.log', src, site.build_env(src), 'Mac host tests')
+        bundle = ensure_bundle(site, commit, logs)
+        entry = site.cache / 'kernel' / record['key']
+        new = entry.with_name(entry.name + '.new')
+        for source, target in ((folder / 'kernel', new), (folder / 'out', src / 'out')):
+            remove(target)
+            for path in sorted(p for p in source.rglob('*') if p.is_file()):
+                clone_file(path, target / path.relative_to(source))
+        remove(entry)
+        new.replace(entry)
+        key = digest_of(*tree_ids(src, commit, [p.rstrip('/') for p in KEXT_INPUTS]), record['sha256'], *collection_inputs(site))[:24]
+        entry = site.cache / 'collection' / key
+        new = entry.with_name(key + '.new')
+        pack_collection(site, src, site.cache / 'kernel' / record['key'] / 'K.macho', record, bundle, new, logs)
+        name_builder(new, made['built_on'])
+        remove(entry)
+        new.replace(entry)
+        say(f"collection {key}: built on {made['built_on']} ({made['seconds']})")
+    return commit
+
+
+def name_builder(entry, built_on):
+    """The provenance says which computer compiled it: a Linux build and a Mac build of one commit differ in bytes."""
+    from pipelib import sha256, write_json
+    path = entry / 'kc-provenance.json'
+    write_json(path, {**json.loads(path.read_text()), 'built_on': built_on})
+    rows = [line for line in (entry / 'SHA256SUMS').read_text().splitlines() if not line.endswith('  ' + path.name)]
+    (entry / 'SHA256SUMS').write_text('\n'.join([*rows, f'{sha256(path)}  {path.name}']) + '\n')
+
+
+def build_on(site, where, rev):
+    """Send REV to the clone WHERE (host:folder), build it there, bring the folder back."""
+    from builds import ensure_bundle
+    from pipelib import commit_of, git, remove
+    host, _, folder = where.partition(':')
+    commit = commit_of(site.repo, rev)
+    git(site.repo, 'push', '-q', f'{host}:{folder}', f'+{commit}:refs/build/mac')
+    there = shlex.quote(folder) if not folder.startswith('~') else folder
+    remote = f'cd {there} && git checkout -q --detach {commit} && tooling/pipeline/build-linux {commit}'
+    logs = site.work / 'logs-linux' / commit[:9]
+    logs.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(1) as side:
+        bundle = side.submit(ensure_bundle, site, commit, logs)      # the Mac's long half runs meanwhile
+        done = subprocess.run(['ssh', '-T', host, remote], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        built = next((line.split()[1] for line in done.stdout.splitlines() if line.startswith('built ')), None)
+        if done.returncode or not built:
+            sys.exit(f'the build on the Linux computer failed (exit {done.returncode}): {done.stdout.strip()[-300:]}')
+        bundle.result()
+    here = site.work / 'linux' / commit[:9]
+    remove(here)
+    here.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['scp', '-qrp', f'{host}:{built}', here], check=True)
+    return here
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = parser.add_mutually_exclusive_group()
+    what.add_argument('--check', action='store_true')
+    what.add_argument('--setup', metavar='STORE')
+    what.add_argument('--pack', metavar='STORE')
+    what.add_argument('--on', metavar='HOST:DIR')
+    what.add_argument('--take', metavar='FOLDER', type=Path)
+    parser.add_argument('rev', nargs='?', default='HEAD')
+    args = parser.parse_args()
+    if args.check:
+        problems = list(lacks())
+        print('\n'.join(problems) or f'ready: {image()}')
+        return bool(problems)
+    if args.setup:
+        return setup(args.setup)
+    if not (args.pack or args.on or args.take):
+        return build_here(args.rev)
+    from pipelib import Red, Site
+    site = Site()
+    if args.pack:
+        import apple_inputs
+        src = site.tree('build', args.rev if args.rev != 'HEAD' else f'refs/heads/{site.trunk}')
+        env = site.build_env(src, {**site.section('kernel_env', src=src), 'K27_BUILD_ROOT': str(site.work / 'iig-source')})
+        done = subprocess.run(['bash', 'tooling/kernel/daily-kernel.sh', 'xnu'], cwd=src, env=env, stdout=subprocess.PIPE, text=True, check=True)
+        apple_inputs.write_lock(apple_inputs.pack(Path(done.stdout.split()[-1]), Path(args.pack).expanduser()))
+        print(f'packed; commit {apple_inputs.LOCK.relative_to(REPO)} if it changed')
+        return 0
+    try:
+        folder = build_on(site, args.on, args.rev) if args.on else args.take
+        commit = take(site, folder.resolve(strict=True))
+    except Red as error:
+        sys.exit(f'red: {error}')
+    return subprocess.run([sys.executable, '-B', HERE / 'build', commit]).returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The names of Apple's build tools on Linux: one program, called through a link per name (Dockerfile makes the links).
+
+clang, clang++   (cc, c++) upstream clang given what Apple's clang does by itself for a kernel (below). Without an Apple target: plain clang.
+xcrun            finds the tools and SDKs the kernel and the kext builders ask for
+xcodebuild       -version, and `install -target libfirehose_kernel`, the only Xcode project the kernel build has
+iig              Xcode's DriverKit generator does not exist for Linux: gives back what a Mac's iig wrote for the same files (iig-pack)
+plutil, ditto    the few forms XNU's makefiles use
+
+CROSS_LLVM, CROSS_CCTOOLS, CROSS_SDKS and CROSS_IIG name the folders. Anything not listed here fails: no step is ever skipped.
+"""
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+LLVM = Path(os.environ.get('CROSS_LLVM', '/usr/lib/llvm-21/bin'))
+CCTOOLS = Path(os.environ.get('CROSS_CCTOOLS', '/opt/apple-toolchain/bin'))
+SDKS = Path(os.environ.get('CROSS_SDKS', '/sdk'))
+IIG = Path(os.environ.get('CROSS_IIG', '/iig'))
+HERE = Path(sys.argv[0]).absolute().parent
+SDK_NAMES = {'iphoneos': 'iPhoneOS.sdk', 'macosx': 'MacOSX.sdk'}
+FROM_CCTOOLS = ('ar', 'libtool', 'lipo', 'nm', 'nmedit', 'otool', 'ranlib', 'strip', 'ld')
+FROM_LLVM = {'dsymutil': 'dsymutil', 'dwarfdump': 'llvm-dwarfdump', 'c++filt': 'llvm-cxxfilt'}
+OWN = ('clang', 'clang++', 'iig')
+ELSEWHERE = ('mig', 'migcom', 'unifdef', 'git', 'python3', 'bison', 'flex', 'm4', 'cmake', 'ninja')
+
+# Options of Apple's clang 21 that upstream 21 refuses. They choose Apple defaults for warnings, module hashes and SME code;
+# the kernel has no SME code of its own.
+APPLE_ONLY = {'-mno-implicit-sme'}
+APPLE_ONLY_CC1 = re.compile(r'-clang-vendor-feature=|-fno-odr-hash-protocols$')
+# What Apple's driver adds by itself for `-mkernel` on arm64e and upstream's does not (compared with -###): how function and block
+# pointers and vtables are signed. A kext built without it traps in the first Apple driver it calls. BTI as Apple's default.
+KERNEL_ABI = ['-D__PTRAUTH_INTRINSICS__=1', '-D__ptrauth_abi_version__=0', '-fptrauth-function-pointer-type-discrimination',
+              '-Xclang', '-fptrauth-block-descriptor-pointers', '-Xclang', '-fno-assume-unique-vtables', '-mbranch-protection=bti']
+
+
+class Unsupported(Exception):
+    pass
+
+
+def clang_arguments(args):
+    """ARGS of an Apple clang call as upstream clang takes them."""
+    out, index, target = [], 0, ''
+    while index < len(args):
+        value = args[index]
+        after = args[index + 1] if index + 1 < len(args) else ''
+        if value in APPLE_ONLY:
+            index += 1
+        elif value == '-Xclang' and APPLE_ONLY_CC1.match(after):
+            index += 2
+        elif value == '-arch' and after.startswith('arm64'):
+            target = target or f'{after}-apple-ios'
+            index += 2
+        else:
+            if value in ('-target', '--target'):
+                target = after
+            elif value.startswith('--target='):
+                target = value[9:]
+            out.append(value)
+            index += 1
+    if '-apple-' not in target:
+        return out
+    if not any(v in ('-target', '--target') or v.startswith('--target=') for v in out):
+        out[:0] = ['-target', target]
+    if target.startswith('arm64e') and ('-mkernel' in out or '-fapple-kext' in out):
+        out += KERNEL_ABI
+    return out
+
+
+def sdk(name):
+    path = Path(name) if name.startswith('/') else SDKS / SDK_NAMES.get(name.lower(), name)
+    if not (path / 'SDKSettings.json').is_file():
+        raise Unsupported(f'no SDK {name} in {SDKS}')
+    return path
+
+
+def settings(name):
+    return json.loads((sdk(name) / 'SDKSettings.json').read_text())
+
+
+def find(tool):
+    if tool in OWN:
+        return HERE / tool
+    if tool in FROM_CCTOOLS:
+        return CCTOOLS / f'aarch64-apple-darwin-{tool}'
+    if tool in FROM_LLVM:
+        return LLVM / FROM_LLVM[tool]
+    path = shutil.which(tool) if tool in ELSEWHERE else None
+    if not path:
+        raise Unsupported(f'xcrun: no {tool} here')
+    return path
+
+
+def run(program, args):
+    os.execv(str(program), [str(program), *map(str, args)])
+
+
+def xcrun(args):
+    name = 'iphoneos'
+    while args and args[0] in ('-sdk', '--sdk'):
+        name, args = args[1], args[2:]
+    ask = args[0].lstrip('-') if args and args[0].startswith('-') else None
+    if ask in ('find', 'f'):
+        print(find(args[1]))
+    elif ask == 'show-sdk-path':
+        print(sdk(name))
+    elif ask == 'show-sdk-version':
+        print(settings(name)['Version'])
+    elif ask == 'show-sdk-build-version':
+        version = plistlib.loads((sdk(name) / 'System/Library/CoreServices/SystemVersion.plist').read_bytes())
+        print(version['ProductBuildVersion'])
+    elif ask == 'show-sdk-platform-path':
+        print(SDKS / {'iphoneos': 'iPhoneOS.platform', 'macosx': 'MacOSX.platform'}[name.lower()])
+    elif ask or not args:
+        raise Unsupported(f'xcrun {" ".join(args)}')
+    else:
+        run(find(args[0]), args[1:])
+
+
+def xcodebuild(args):
+    if args == ['-version']:
+        print(subprocess.check_output([LLVM / 'clang', '--version'], text=True).splitlines()[0])
+        return
+    value = dict(zip(args, args[1:]))
+    given = dict(a.split('=', 1) for a in args if re.match(r'[A-Z_0-9]+=', a))
+    if args[:1] != ['install'] or value.get('-target') != 'libfirehose_kernel':
+        raise Unsupported('xcodebuild builds only libfirehose_kernel here')
+    source = Path(value['-project']).parent
+    # The target's one source file (libdispatch.xcodeproj). Its search paths are those of xcodeconfig/libfirehose_kernel.xcconfig.
+    files = re.findall(r'/\* (\S+) in Sources \*/', section(source / 'libdispatch.xcodeproj/project.pbxproj', 'libfirehose_kernel'))
+    if files != ['firehose_buffer.c']:
+        raise Unsupported(f'libfirehose_kernel now has other sources: {files}')
+    root, xnu = Path(given['FAKEROOT_DIR']), Path(given['XNU_SRC'])
+    kernel = root / 'System/Library/Frameworks/Kernel.framework'
+    ios = sdk(value['-sdk'])
+    work = Path(given['OBJROOT'])
+    work.mkdir(parents=True, exist_ok=True)
+    headers = [source, kernel / 'Versions/A/PrivateHeaders', kernel / 'Versions/A/Headers', root / 'usr/local/include/os',
+               root / 'usr/local/include/firehose', root / 'usr/local/include', ios / 'usr/include', xnu / 'EXTERNAL_HEADERS']
+    command = [LLVM / 'clang', *clang_arguments([
+        '-target', f"{given['ARCHS']}-apple-ios{given['IPHONEOS_DEPLOYMENT_TARGET']}", '-isysroot', str(ios), '-mkernel', '-nostdinc',
+        '-fpascal-strings', '-fstrict-aliasing', '-Os', '-g', '-std=gnu11', '-DKERNEL=1', '-DDISPATCH_USE_DTRACE=0',
+        '-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1', '-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0']),
+        *(f'-I{path}' for path in headers), '-c', source / 'src/firehose/firehose_buffer.c', '-o', work / 'firehose_buffer.o']
+    subprocess.run(list(map(str, command)), check=True)
+    out = Path(given['DSTROOT']) / 'usr/local/lib/kernel/liblibfirehose_kernel.a'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([find('libtool'), '-static', '-D', '-o', out, work / 'firehose_buffer.o'], check=True)
+
+
+def section(project, target):
+    """The text of TARGET's source phase in an Xcode project."""
+    text = project.read_text()
+    block = re.search(r'isa = PBXNativeTarget;(?:(?!isa = ).)*?name = %s;' % re.escape(target), text, re.S)
+    for phase in re.findall(r'(\w{24}) /\* Sources \*/', block[0] if block else ''):
+        return re.search(phase + r' /\* Sources \*/ = \{.*?\n\t\t\};', text, re.S)[0]
+    raise Unsupported(f'no target {target} in {project}')
+
+
+def iig_key(source):
+    """An .iig file includes others of its folder: the outputs belong to all of them."""
+    total = hashlib.sha256(Path(source).name.encode())
+    for path in sorted(Path(source).resolve().parent.glob('*.iig')):
+        total.update(path.name.encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    return total.hexdigest()[:32]
+
+
+def iig(args):
+    value = dict(zip(args, args[1:]))
+    kept = IIG / iig_key(value['--def'])
+    if not kept.is_dir():
+        raise Unsupported(f"{value['--def']} changed since the Mac ran iig: run `tooling/pipeline/build-linux --pack STORE` there again")
+    shutil.copyfile(kept / 'header', value['--header'])
+    shutil.copyfile(kept / 'impl', value['--impl'])
+
+
+def plutil(args):
+    if args[:1] == ['-extract'] and args[2:4] == ['raw', '-n']:
+        print(plistlib.loads(Path(args[4]).read_bytes())[args[1]], end='')
+        return
+    if args[:1] == ['-lint'] and len(args) > 1:
+        for path in args[1:]:
+            if path != '-s':
+                plistlib.loads(Path(path).read_bytes())
+        return
+    if args[:1] == ['-convert'] and args[1] in ('xml1', 'binary1', 'json'):
+        rest = [a for a in args[2:] if a != '-s']
+        output = rest[1] if rest[0] == '-o' else rest[0]
+        value = plistlib.loads(Path(rest[-1]).read_bytes())
+        data = (json.dumps(value).encode() if args[1] == 'json' else
+                plistlib.dumps(value, fmt=plistlib.FMT_XML if args[1] == 'xml1' else plistlib.FMT_BINARY))
+        if output == '-':
+            sys.stdout.buffer.write(data)
+        else:
+            Path(output).write_bytes(data)
+        return
+    raise Unsupported(f'plutil {" ".join(args)}')
+
+
+def ditto(args):
+    if len(args) != 2 or args[0].startswith('-'):
+        raise Unsupported(f'ditto {" ".join(args)}')
+    source, target = map(Path, args)
+    if source.is_dir():
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def main():
+    name, args = Path(sys.argv[0]).name, sys.argv[1:]
+    name = {'cc': 'clang', 'c++': 'clang++'}.get(name, name)
+    if name in ('clang', 'clang++'):
+        run(LLVM / name, clang_arguments(args))
+    tools = {'xcrun': xcrun, 'xcodebuild': xcodebuild, 'iig': iig, 'plutil': plutil, 'ditto': ditto}
+    if name not in tools:
+        raise Unsupported(f'called as {name}')
+    tools[name](args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Unsupported, OSError, KeyError, IndexError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'{Path(sys.argv[0]).name}: {error}')
