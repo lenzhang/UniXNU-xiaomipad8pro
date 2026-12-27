@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(dir=".") as path:
         topic = here.parent / filename
         if not topic.exists():
             topic = series / filename
-        subprocess.run(["git", "apply", "--directory="+Path(path).name, topic], check=True)
+        subprocess.run(["patch", "-s", "-F", "0", "-p1", "-d", work, "-i", topic], check=True)
     binary = work / "observer"
     subprocess.run(["nice", "-n", "19", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
