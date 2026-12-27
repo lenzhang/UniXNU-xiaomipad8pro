@@ -274,6 +274,15 @@ class EspTests(Fixture):
                 with self.subTest(info=info), (self.assertRaisesRegex(Stop, reason) if reason else contextlib.nullcontext()):
                     self.assertEqual(pad_install.read_esp(directory, self.unit, None), digest)
 
+    def test_a_booted_image_is_restored_on_a_unit_without_a_measured_top(self):
+        """The 16 GB line on a unit whose top nobody recorded: not taken for an install, but a backup that ran there is."""
+        unit = self.on(ram.get("8g").run_top)
+        with self.assertRaisesRegex(Stop, "above this unit's DDR run"):
+            self.read(unit=unit)
+        self.assertEqual(self.read(unit=unit, booted=True).window, ram.get("16g").owned)
+        with self.assertRaisesRegex(Stop, "not built for LBA"):
+            self.read(unit=pad_install.replace(unit, esp_lba=257), booted=True)
+
 
 class Clock:
     """time as pad_install sees it: only sleep() moves it."""
@@ -422,6 +431,74 @@ class RestorationTests(RunFixture):
         for outcome in ("FROZE", "FAIL gui-dead (x)", "FAIL boot (x)", "FAIL fastboot (x)"):
             self.assertFalse(late(outcome=outcome))
         self.assertEqual(len(reads), 5)
+
+    def test_receipts_of_another_serial_are_refused(self):
+        run = self.tablet
+        run.check_recorded_unit(self.root)                             # no receipt yet
+        for name in ("rollback.json", "install-intent.json"):
+            path = self.root / name
+            for row, good in (({"pad": "third"}, True), ({"pad": "third", "serial": SERIAL}, True),
+                              ({"pad": "third", "serial": "bbbb0002"}, False)):
+                path.write_text(json.dumps(row))
+                with self.subTest(name=name, row=row), (
+                        contextlib.nullcontext() if good else self.assertRaisesRegex(Stop, "written for another unit")):
+                    run.check_recorded_unit(self.root)
+            path.unlink()
+
+    def test_a_verified_write_records_a_rollback_that_restores_the_same_bytes(self):
+        run = self.tablet
+        run.run = self.run_dir
+        image = self.root / "candidate/esp.img"
+        image.parent.mkdir()
+        image.write_bytes(b"new")
+        original = b"original"
+
+        def writer(action, args):
+            backup = Path(args[args.index("--backup-dir") + 1]) / "esp.img"
+            backup.write_bytes(original)
+            return SimpleNamespace(returncode=0, stdout=f"ESP_WRITE_OK new={sha(b'new')} backup={backup} "
+                                                        f"backup_sha={sha(original)}\n")
+
+        run.run_writer = writer
+        run.write_esp(image, sha(b"new"), None)
+        plan = json.loads((self.run_dir / "rollback.json").read_text())
+        self.assertEqual((plan["pad"], plan["serial"], plan["sha"], plan["backup_sha"]),
+                         ("third", SERIAL, sha(b"new"), sha(original)))
+        self.assertEqual(Path(plan["backup"]).read_bytes(), original)
+        run.check_recorded_unit(self.run_dir)
+
+        # A changed backup or candidate, or another label, stops before maintenance is asked for anything.
+        for change in ({"backup_sha": OLD}, {"sha": OLD}, {"pad": "fourth"}):
+            with self.subTest(change=change), self.assertRaisesRegex(Stop, "checksum mismatch|different unit"):
+                run.rollback({**plan, **change})
+
+    def test_restoration_does_not_depend_on_the_memory_policy(self):
+        """rollback() hands the backup to read_esp_image as a booted image, and restores the ESP before anything else."""
+        run = self.tablet
+        backup, image = self.root / "backup.img", self.root / "esp.img"
+        backup.write_bytes(b"old")
+        image.write_bytes(b"new")
+        seen = []
+
+        def read(path, digest, unit, common, record=None, *, booted=False):
+            seen.append((path, digest, booted))
+            raise Stop("fixture: userland unknown")
+
+        run.args.rollback = self.root
+        run.repo = self.root
+        run.maintenance_ready = lambda **options: True
+        run.extend_maintenance = lambda: None
+        run.reset_sdam = lambda *args: seen.append("sdam")
+        run.park_maintenance = lambda: seen.append("parked")
+        run.run_writer = lambda action, args: (seen.append((action, args[args.index("--to-sha") + 1])) or
+                                               SimpleNamespace(returncode=0, stdout=f"ESP_ROLLBACK_OK {sha(b'old')}\n"))
+        with patch.object(pad_install, "published_release", return_value=({"deployment": "deployment.tsv"}, {})), \
+                patch.object(pad_install, "load_module", return_value=None), \
+                patch.object(pad_install, "read_esp_image", read), \
+                self.assertRaisesRegex(Stop, "ESP restored and tablet parked"):
+            run.rollback({"pad": "third", "image": str(image), "sha": sha(b"new"),
+                          "backup": str(backup), "backup_sha": sha(b"old")})
+        self.assertEqual(seen, [(backup, sha(b"old"), True), ("rollback", sha(b"old")), "sdam", "parked"])
 
 
 if __name__ == "__main__":

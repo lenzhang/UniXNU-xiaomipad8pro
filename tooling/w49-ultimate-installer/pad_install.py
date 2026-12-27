@@ -401,7 +401,9 @@ def read_esp(directory, unit, common):
     return read_esp_image(image, sha, unit, common, record)
 
 
-def read_esp_image(image, sha, unit, common, record=None):
+def read_esp_image(image, sha, unit, common, record=None, *, booted=False):
+    """The checked ESP. BOOTED: the unit has run this very image (a rollback's backup, the image of the current boot), so its
+    memory geometry is proven there and only the image's own integrity is checked."""
     record = record or {}
     require(image.stat().st_size == unit.esp_mib * MIB, f"ESP must be {unit.esp_mib} MiB")
     fat = common.fat32_read(image, expected_sha=sha)
@@ -429,7 +431,8 @@ def read_esp_image(image, sha, unit, common, record=None):
             facts = common.ram_profiles().adt_facts(adt)
         except ValueError as error:
             raise Stop(f"ESP ADT: {error}") from None
-        check_static_memory(256 * MIB if adt_window is None else adt_window, facts, common.ram_profiles(), unit.ram_top)
+        if not booted:
+            check_static_memory(256 * MIB if adt_window is None else adt_window, facts, common.ram_profiles(), unit.ram_top)
     menu_path = "EFI/UniXNU/unixnu.toml"
     require(menu_path in files, "Missing boot menu in the ESP")
     menu = common.toml_loads(files[menu_path].decode())
@@ -1079,10 +1082,18 @@ printf '\nBOOT_LOGO_END\n'
         backup = Path(match[2]).resolve()
         require(backup.parent == backup_dir and backup.is_file(), "ESP backup is missing from the run's backup directory")
         require(digest(backup) == match[3], "ESP backup SHA-256 differs from writer evidence")
-        self.rollback_plan = {"pad": self.args.pad, "image": str(image), "sha": sha,
+        self.rollback_plan = {"pad": self.args.pad, "serial": self.unit.serial, "image": str(image), "sha": sha,
                               "backup": str(backup), "backup_sha": match[3]}
         pad_resume.save(self.run / "rollback.json", self.rollback_plan)
         self.log(f"ESP write and backup verified. Backup at {backup}")
+
+    def check_recorded_unit(self, original):
+        """A registry label can be pointed at another tablet between two runs. The receipts of ORIGINAL name the serial they
+        were written for (older ones only the label, which rollback and resume compare)."""
+        for name in ("rollback.json", "install-intent.json"):
+            path = original / name
+            recorded = json.loads(path.read_text()).get("serial") if path.is_file() else None
+            require(recorded in (None, self.unit.serial), f"{path}: written for another unit than {self.args.pad} is now")
 
     def rollback(self, plan, *, failed_boot=None):
         require(plan.get("pad") == self.args.pad, "Rollback record belongs to a different unit")
@@ -1097,7 +1108,7 @@ printf '\nBOOT_LOGO_END\n'
             require(receipt, f"No userland record for ESP SHA-256 {backup_sha} in {LEGACY_RECORDS}")
             deployment_path = (backup.parent / receipt["deployment"]).resolve()
             common = load_module(self.repo / "tooling/persist/common.py", "piano_esp_common")
-            esp = read_esp_image(backup, backup_sha, self.unit, common)
+            esp = read_esp_image(backup, backup_sha, self.unit, common, booted=True)
             changes = release_deployment(deployment_path, receipt)
             self.expected_userland = expected_paths(esp, *deployment_input(changes, links), pad=self.args.pad)
             candidate_record = image.with_suffix(".json")
@@ -2021,6 +2032,7 @@ printf '\nBOOT_LOGO_END\n'
         require(not any((original / name).exists() for name in ("rollback-started.json", "esp-rollback.stdout", "rollback")),
                 "A rollback was already attempted")
         require(not (original / "install-complete.json").exists(), "Run did not stop at a retryable gate: already complete")
+        self.check_recorded_unit(original)
         plan = pad_resume.esp_receipt(original, self.args.pad, SHA)
         image = Path(plan["image"])
         require(image.is_absolute() and image.name == "esp.img", "Invalid candidate image path")
@@ -2124,6 +2136,7 @@ printf '\nBOOT_LOGO_END\n'
         self.configure()
         if self.args.rollback:
             with self.locks(), self.return_from_prewrite_stop():
+                self.check_recorded_unit(self.args.rollback)
                 record = self.args.rollback / "rollback.json"
                 plan = (json.loads(record.read_text()) if record.is_file()
                         else pad_resume.esp_receipt(self.args.rollback, self.args.pad, SHA))
@@ -2193,7 +2206,7 @@ printf '\nBOOT_LOGO_END\n'
                 manifest_matches = self.userland_preflight(text, rows, error)
             self.userland_mismatch = not manifest_matches
             pad_resume.save(self.run / "install-intent.json", {
-                "image": str(esp.image), "sha": esp.sha, "pad": self.args.pad,
+                "image": str(esp.image), "sha": esp.sha, "pad": self.args.pad, "serial": self.unit.serial,
                 "userland": str(self.args.userland.resolve()) if rows else None,
                 "deployment_sha256": digest(self.args.userland / "deployment.tsv") if rows else None,
                 "manifest_matches": manifest_matches, "boots": self.args.boots, "once_android": self.args.once_android,
@@ -2261,7 +2274,8 @@ printf '\nBOOT_LOGO_END\n'
                         same_boot = receipt["boot"] == boot.epoch if session is None else session == boot.session
                         if same_boot and receipt["pad"] == self.args.pad:
                             if "backup" in receipt:
-                                esp = read_esp_image(Path(receipt["backup"]), receipt["sha256"], self.unit, common)
+                                esp = read_esp_image(Path(receipt["backup"]), receipt["sha256"], self.unit, common,
+                                                     booted=True)
                             else:
                                 esp = read_esp(Path(receipt["directory"]), self.unit, common)
                                 require(esp.sha == receipt["sha256"], "ESP image differs from the verified install receipt")
