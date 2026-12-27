@@ -171,7 +171,7 @@ class Recipe(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin', "compares with the Mac's headers")
     def test_the_macs_headers_say_the_same(self):
         """include/ holds a few of Darwin's words: each is the one of the SDK."""
-        for header in ('net/if_dl.h', 'net/if_types.h', 'net/if_media.h', 'mach/boolean.h'):
+        for header in ('net/if_dl.h', 'net/if_types.h', 'net/if_media.h', 'mach/boolean.h', 'sys/sysctl.h'):
             names = re.findall(r'^#define (\w+) ', (HERE / 'include' / header).read_text(), re.M)
             lines = ''.join(f'printf("{name} %d\\n", (int)({name}));' for name in names)
             more = {'net/if_dl.h': 'struct sockaddr_dl d = {.sdl_nlen = 3}; printf("%zu %zu %zu", sizeof d, offsetof(struct sockaddr_dl, sdl_alen), (size_t)(LLADDR(&d) - (char *)&d));',
