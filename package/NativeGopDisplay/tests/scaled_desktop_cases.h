@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The cases of test_gop_scaled_desktop.py, after the production methods.
+#pragma once
+static int failures, checks;
+#define CHECK(x, ...) do { ++checks; if (!(x)) { std::printf("  FAIL line %d: %s: ", __LINE__, #x); std::printf(__VA_ARGS__); \
+                           std::puts(""); ++failures; } } while (0)
+
+// Red runs from the desktop's left edge to its right one, green from its top to its bottom.
+static uint32_t ramp(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    return 0xff000000u | (x * 255 / (w - 1)) << 16 | (y * 255 / (h - 1)) << 8 | 0x20;
+}
+struct Desktop : IOSurface {
+    Desktop(uint32_t w, uint32_t h) : IOSurface(w, h)
+    {
+        std::vector<uint32_t> across(w);
+        for (uint32_t x = 0; x < w; ++x) across[x] = ramp(x, 0, w, h);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint32_t down = ramp(0, y, w, h);
+            uint32_t *const out = row(y);
+            for (uint32_t x = 0; x < w; ++x) out[x] = across[x] | down;
+        }
+    }
+};
+// A pointer that is clear but for a block of 7 around its hot spot (10, 12).
+struct Pointer : IOSurface {
+    Pointer() : IOSurface(64, 64)
+    {
+        for (uint32_t y = 9; y <= 15; ++y)
+            for (uint32_t x = 7; x <= 13; ++x) row(y)[x] = 0xffffffffu;
+    }
+};
+
+static bool near(uint32_t a, uint32_t b)
+{
+    for (unsigned shift : {0u, 8u, 16u})
+        if (std::abs(int(a >> shift & 255) - int(b >> shift & 255)) > 2) return false;
+    return true;
+}
+struct Tip { int32_t x = -1, y = -1; };
+// The whole desktop on the whole panel, and the pointer's tip at its own place.
+static void look(const NativeGopDisplay &d, const char *what, const IOSurface &s, Tip tip)
+{
+    for (int32_t y : {0, 700, 1400, kHeight - 1})
+        for (int32_t x : {0, 1050, 2150, kWidth - 1}) {
+            if (std::abs(x - tip.x) < 70 && std::abs(y - tip.y) < 70) continue;
+            const uint32_t shown = d.screen(x, y), wanted = ramp(uint32_t(x), uint32_t(y), kWidth, kHeight) & 0xffffffu;
+            CHECK(near(shown, wanted), "%s, %ux%u at (%d, %d): %06x, not %06x", what, s.width, s.height, x, y, shown, wanted);
+        }
+    if (tip.x >= 0)
+        CHECK(d.screen(tip.x, tip.y) == 0xffffffu, "%s, %ux%u: no pointer at (%d, %d) but %06x", what, s.width, s.height, tip.x, tip.y,
+              d.screen(tip.x, tip.y));
+}
+static gopcompose::Job job(IOSurface &desktop, IOSurface *pointer, Tip tip, bool cursorOnly = false)
+{
+    // What program_hardware_gated keeps of the swap: all of the desktop on all of the panel, the pointer layer's place in panel pixels.
+    const auto size = gopdirect::scaledBase({0, 0, int32_t(desktop.width), int32_t(desktop.height)}, {0, 0, kWidth, kHeight},
+                                            desktop.width, desktop.height);
+    static uint64_t serial;
+    gopcompose::Job job;
+    job.kind = cursorOnly ? gopcompose::Job::kCursor : gopcompose::Job::kFull;
+    job.serial = ++serial;
+    job.flip = true;
+    job.base = &desktop;
+    job.overlay = pointer;
+    job.x1 = tip.x - 10;
+    job.y1 = tip.y - 12;
+    job.overlayChanged = pointer != nullptr;
+    job.frameAll = false;
+    job.frameDamage = {0, 0, 16, 16};   // a small part changed, in whatever pixels
+    job.scaledWidth = size.width;
+    job.scaledHeight = size.height;
+    return job;
+}
+static void run(NativeGopDisplay &d, const gopcompose::Job &job)
+{
+    bool flipped = false, shown = false;
+    CHECK(d.runJob(job, true, true, &flipped, &shown) && shown && !flipped, "%ux%u", job.scaledWidth, job.scaledHeight);
+}
+
+int main()
+{
+    Pointer pointer;
+    // 175, 225 and 250 % of the panel's density, two pixels a point (200 % is the panel's own size and never comes here).
+    for (const auto &size : {pianodpu::overlay::BaseSize{3658, 2442}, {2844, 1898}, {2560, 1708}}) {
+        Desktop desktop(size.width, size.height);
+        std::memset(splash.data(), 0, splash.size());
+        NativeGopDisplay d;
+        run(d, job(desktop, &pointer, {3100, 2050}));
+        CHECK(d.presented == 1, "%u presents", d.presented);
+        look(d, "scaler", desktop, {3100, 2050});
+        run(d, job(desktop, &pointer, {400, 300}, true));
+        look(d, "scaler, pointer moved", desktop, {400, 300});
+    }
+    std::printf("NativeGopDisplay scaled desktops: %d of %d checks failed\n", failures, checks);
+    return failures != 0;
+}

@@ -232,6 +232,15 @@ inline Rect overlayOnPanel(const Overlay &o, uint32_t panelWidth, uint32_t panel
                             int64_t(o.y) + o.glyph.bottom()),
                    panelRect(panelWidth, panelHeight));
 }
+// The overlay drawn into a desktop of another size before the DPU stretches that to the panel: its hot spot goes to the desktop's pixel
+// that lands where the panel has it.
+inline Overlay overlayOnSource(Overlay o, uint32_t panelWidth, uint32_t panelHeight, uint32_t width, uint32_t height)
+{
+  if (!panelWidth || !panelHeight) return o;
+  o.x = int32_t((int64_t(o.x) + o.hotX) * width / panelWidth - o.hotX);
+  o.y = int32_t((int64_t(o.y) + o.hotY) * height / panelHeight - o.hotY);
+  return o;
+}
 // Where row y of the panel meets the overlay within [x0, x1): the panel span [from, to) and the surface pixel (sx, sy) at from.
 struct Span {
   int32_t from = 0, to = 0, sx = 0, sy = 0;
