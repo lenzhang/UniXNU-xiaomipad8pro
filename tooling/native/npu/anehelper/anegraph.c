@@ -95,7 +95,8 @@ static int half_bits(CFDictionaryRef d, const char *key, float *out)
 static int axis_of(CFTypeRef s)
 {
     char *t = cfstr(s);
-    const int a = !t ? -1 : !strcmp(t, "Channel") ? 0 : !strcmp(t, "Height") ? 1 : !strcmp(t, "Width") ? 2 : -1;
+    const int a = !t ? -1 : !strcmp(t, "Channel") ? 0 : !strcmp(t, "Height") ? 1 : !strcmp(t, "Width") ? 2 :
+                  !strcmp(t, "Batch") ? 3 : !strcmp(t, "Depth") ? 4 : -1;
     free(t);
     return a;
 }
@@ -192,6 +193,19 @@ static int elements(const Unit *x)
     return x->batch * x->c * x->depth * x->h * x->w;
 }
 
+// Keep the original CHW axis numbers for the execution primitives.
+static int extent(const Unit *x, int axis)
+{
+    const int dims[] = {x->c, x->h, x->w, x->batch, x->depth};
+    return dims[axis];
+}
+
+static void set_extent(Unit *x, int axis, int size)
+{
+    int *const dims[] = {&x->c, &x->h, &x->w, &x->batch, &x->depth};
+    *dims[axis] = size;
+}
+
 // Compiler annotations can occur on the unit, its parameters and axis records.
 // Read the fields used by each operation, independently of dictionary size.
 static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t n)
@@ -267,6 +281,12 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
                 else if (cnt == 1 && a->c != 1) { x->bias_s = x->bias[0]; free(x->bias); x->bias = NULL; }
             }
         }
+        if (!rc && x->scale && !x->bias && x->bias_s != 0) {
+            x->bias = malloc((size_t)a->c * sizeof(float));
+            if (!x->bias) rc = fail(err, n, "out of memory");
+            else for (int c = 0; c < a->c; c++) x->bias[c] = x->bias_s;
+            x->bias_s = 0;
+        }
     } else if (type && !strcmp(type, "ScaledElementWise") && nb == 2 && sub &&
                (!strcmp(sub, "Add") || !strcmp(sub, "Mult") || !strcmp(sub, "Max") || !strcmp(sub, "Min"))) {
         x->kind = kElt; x->sub = !strcmp(sub, "Add") ? kAdd : !strcmp(sub, "Mult") ? kMul : !strcmp(sub, "Max") ? kMax : kMin;
@@ -289,36 +309,38 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         else if (!strcmp(sub, "Rsqrt")) x->sub = kRsqrt;
         else if (!strcmp(sub, "Tanh")) x->sub = kTanh;
         else rc = fail(err, n, "Neuron params");
-    } else if (type && !strcmp(type, "Reduction") && nb == 1 && sub && (!strcmp(sub, "Avg") || !strcmp(sub, "Sum"))) {
+    } else if (type && !strcmp(type, "Reduction") && nb == 1 && sub &&
+               (!strcmp(sub, "Avg") || !strcmp(sub, "Sum") || !strcmp(sub, "Max") || !strcmp(sub, "Min"))) {
         CFTypeRef dims = dget(p, "Dimension");
-        x->kind = kReduce; x->sub = !strcmp(sub, "Avg") ? kAvg : kSum;
-        if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1 || CFArrayGetCount(dims) > 3) rc = fail(err, n, "Reduction params");
+        x->kind = kReduce;
+        x->sub = !strcmp(sub, "Avg") ? kAvg : !strcmp(sub, "Sum") ? kSum : !strcmp(sub, "Max") ? kPoolMax : kReduceMin;
+        if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1) rc = fail(err, n, "Reduction params");
         for (CFIndex i = 0; !rc && i < CFArrayGetCount(dims); i++) {
             const int ax = axis_of(CFArrayGetValueAtIndex(dims, i));
             if (ax < 0 || (x->axes & (1 << ax))) rc = fail(err, n, "Reduction params");
             else x->axes |= 1 << ax;
         }
-        x->c = (x->axes & 1) ? 1 : a->c; x->h = (x->axes & 2) ? 1 : a->h; x->w = (x->axes & 4) ? 1 : a->w;
+        for (int ax = 0; ax < 5; ax++) set_extent(x, ax, (x->axes & (1 << ax)) ? 1 : extent(a, ax));
     } else if (type && !strcmp(type, "InputView") && nb == 1) {
         long long off = -1, size = 0;
         x->kind = kView; x->axis = axis_of(dget(p, "Dimension"));
-        const int dim = x->axis == 0 ? a->c : x->axis == 1 ? a->h : a->w;
+        const int dim = x->axis < 0 ? 0 : extent(a, x->axis);
         if (x->axis < 0 || !dint(p, "Offset", &off) || !dint(p, "Size", &size)) rc = fail(err, n, "InputView params");
         else if (off < 0 || size < 1 || off > dim || size > dim - off) rc = fail(err, n, "view [%lld, +%lld) of %d", off, size, dim);
-        x->off = (int)off; x->c = a->c; x->h = a->h; x->w = a->w;
-        if (!rc) { if (x->axis == 0) x->c = (int)size; else if (x->axis == 1) x->h = (int)size; else x->w = (int)size; }
+        else {
+            x->off = (int)off;
+            for (int ax = 0; ax < 5; ax++) set_extent(x, ax, ax == x->axis ? (int)size : extent(a, ax));
+        }
     } else if (type && !strcmp(type, "Concat") && nb >= 2) {
-        long long total = 0;
+        int total = 0;
         x->kind = kConcat; x->axis = axis_of(dget(p, "Dimension"));
         if (x->axis < 0) rc = fail(err, n, "Concat params");
         for (int i = 0; !rc && i < nb; i++) {
             const Unit *t = &g->v[x->in[i]];
-            if (a->batch != t->batch || a->depth != t->depth || (x->axis != 0 && t->c != a->c) || (x->axis != 1 && t->h != a->h) || (x->axis != 2 && t->w != a->w)) rc = fail(err, n, "Concat shapes");
-            total += x->axis == 0 ? t->c : x->axis == 1 ? t->h : t->w;
+            for (int ax = 0; ax < 5; ax++) if (ax != x->axis && extent(t, ax) != extent(a, ax)) rc = fail(err, n, "Concat shapes");
+            total += extent(t, x->axis);
         }
-        x->c = a->c; x->h = a->h; x->w = a->w;
-        if (!rc && total > kMaxDim) rc = fail(err, n, "Concat shapes");
-        if (!rc) { if (x->axis == 0) x->c = (int)total; else if (x->axis == 1) x->h = (int)total; else x->w = (int)total; }
+        for (int ax = 0; ax < 5; ax++) set_extent(x, ax, ax == x->axis ? total : extent(a, ax));
     } else if (type && !strcmp(type, "Pooling") && nb == 1 && sub && (!strcmp(sub, "Avg") || !strcmp(sub, "Max"))) {
         long long kh = 0, kw = 0;
         x->kind = kPool; x->sub = !strcmp(sub, "Avg") ? kAvg : kPoolMax;
@@ -356,7 +378,8 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         CFTypeRef info = dget(p, "PaddingInfo"), bg = dget(p, "BackgroundValue");
         double fill = 0;
         x->kind = kPad;
-        for (int i = 0; !rc && i < 10; i++) { dint(p, amount[i], &v[i]); if (v[i] < 0 || v[i] > 4096 || (i >= 6 && v[i])) rc = fail(err, n, "Padding amount"); }
+        for (int i = 0; !rc && i < 10; i++)
+            if (!optional_int(p, amount[i], &v[i]) || v[i] < 0 || v[i] > kMaxDim) rc = fail(err, n, "Padding amount");
         if (!rc && bg && (CFGetTypeID(bg) != CFNumberGetTypeID() || !CFNumberGetValue(bg, kCFNumberDoubleType, &fill))) rc = fail(err, n, "Padding fill");
         // Only filling with the background value is implemented: every padded axis must ask for it (or say nothing).
         for (CFIndex i = 0; !rc && info && CFGetTypeID(info) == CFArrayGetTypeID() && i < CFArrayGetCount(info); i++) {
@@ -364,6 +387,9 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
             const int ax = e && CFGetTypeID(e) == CFDictionaryGetTypeID() ? axis_of(dget(e, "Coordinate")) : -1;
             if (ax >= 0 && (v[2 * ax] || v[2 * ax + 1]) && !dstr_is(e, "PaddingMode", "Background")) rc = fail(err, n, "Padding mode");
         }
+        if (rc) { free(type); free(sub); return rc; }
+        x->bf = (int)v[6]; x->bb = (int)v[7]; x->df = (int)v[8]; x->db = (int)v[9];
+        x->batch += x->bf + x->bb; x->depth += x->df + x->db;
         x->cf = (int)v[0]; x->cb = (int)v[1]; x->pt = (int)v[2]; x->pb = (int)v[3]; x->pl = (int)v[4]; x->pr = (int)v[5]; x->lo = (float)fill;
         x->c = a->c + x->cf + x->cb; x->h = a->h + x->pt + x->pb; x->w = a->w + x->pl + x->pr;
     } else if (type && !strcmp(type, "Reshape") && nb == 1) {
@@ -375,10 +401,9 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         x->batch = (int)bt; x->depth = (int)dp; x->c = (int)c; x->h = (int)h; x->w = (int)w;
     } else if (type && !strcmp(type, "Transpose") && nb == 1) {
         CFTypeRef dims = dget(p, "TransposeDimensions");
-        const int shape[3] = {a->c, a->h, a->w};
         x->kind = kTranspose;
-        x->perm[0] = 0; x->perm[1] = 1; x->perm[2] = 2;
-        if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1 || CFArrayGetCount(dims) > 3) rc = fail(err, n, "Transpose params");
+        for (int ax = 0; ax < 5; ax++) x->perm[ax] = ax;
+        if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1) rc = fail(err, n, "Transpose params");
         for (CFIndex i = 0; !rc && i < CFArrayGetCount(dims); i++) {
             CFDictionaryRef e = CFArrayGetValueAtIndex(dims, i);
             const int ok = e && CFGetTypeID(e) == CFDictionaryGetTypeID();
@@ -386,9 +411,12 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
             if (dst < 0 || src < 0) rc = fail(err, n, "Transpose params");
             else x->perm[dst] = src;
         }
-        if (!rc && (x->perm[0] + x->perm[1] + x->perm[2] != 3 || x->perm[0] == x->perm[1] || x->perm[1] == x->perm[2] || x->perm[0] == x->perm[2]))
-            rc = fail(err, n, "Transpose is not a permutation");
-        if (!rc) { x->c = shape[x->perm[0]]; x->h = shape[x->perm[1]]; x->w = shape[x->perm[2]]; }
+        int seen = 0;
+        for (int ax = 0; !rc && ax < 5; ax++) {
+            if (seen & (1 << x->perm[ax])) rc = fail(err, n, "Transpose is not a permutation");
+            seen |= 1 << x->perm[ax];
+            set_extent(x, ax, extent(a, x->perm[ax]));
+        }
     } else {
         rc = fail(err, n, "unit kind %s/%s", type ? type : "?", sub ? sub : "-");
     }

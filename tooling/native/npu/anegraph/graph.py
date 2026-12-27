@@ -24,7 +24,9 @@ class Unsupported(ValueError):
 
 
 _DTYPES = {"Float16": np.dtype("<f2"), "Float32": np.dtype("<f4"), "Int8": np.dtype("i1"), "UInt8": np.dtype("u1")}
-_AXES = {"Channel": 0, "Height": 1, "Width": 2}
+_AXES = {"Batch": 0, "Channel": 1, "Depth": 2, "Height": 3, "Width": 4}
+_PADS = (("PadBatchFront", "PadBatchBack"), ("PadChannelFront", "PadChannelBack"), ("PadFront", "PadBack"),
+         ("PadTop", "PadBot"), ("PadLeft", "PadRight"))
 _NEURONS = {"SigmoidHighPrecision", "Sigmoid", "ReLU", "ClampedReLU", "Rsqrt", "Tanh"}
 _MAX_ELEMS = 1 << 28
 
@@ -197,7 +199,7 @@ class Graph:
                 raise Unsupported(f"Neuron params {p}")
         elif t == "Reduction":
             dims = p.get("Dimension")
-            if p.get("Type") not in ("Avg", "Sum") or not isinstance(dims, list) \
+            if p.get("Type") not in ("Avg", "Sum", "Max", "Min") or not isinstance(dims, list) \
                     or not dims or len(set(dims)) != len(dims) or any(d not in _AXES for d in dims):
                 raise Unsupported(f"Reduction params {p}")
         elif t == "InputView":
@@ -224,14 +226,11 @@ class Graph:
             if p.get("Dimension") not in _AXES:
                 raise Unsupported(f"Softmax params {p}")
         elif t == "Padding":
-            if any(int(p.get(k, 0)) for k in ("PadBatchFront", "PadBatchBack", "PadFront", "PadBack")):
-                raise Unsupported("Padding of batch or depth")
             modes = {d.get("Coordinate"): d.get("PaddingMode") for d in p.get("PaddingInfo", [])}
-            for axis, keys in (("Width", ("PadLeft", "PadRight")), ("Height", ("PadTop", "PadBot")),
-                               ("Channel", ("PadChannelFront", "PadChannelBack"))):
-                if any(not 0 <= int(p.get(k, 0)) <= 4096 for k in keys):
+            for axis, keys in zip(_AXES, _PADS):
+                if any(not 0 <= _integer(p.get(k, 0)) <= 1 << 14 for k in keys):
                     raise Unsupported(f"Padding amount on {axis}")
-                if any(int(p.get(k, 0)) for k in keys) and modes.get(axis, "Background") != "Background":
+                if any(p.get(k, 0) for k in keys) and modes.get(axis, "Background") != "Background":
                     raise Unsupported(f"Padding mode {modes.get(axis)} on {axis}")
         elif t == "Reshape":
             if not {"ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"}.issubset(p):
@@ -244,7 +243,7 @@ class Graph:
                     for d in dims):
                 raise Unsupported(f"Transpose params {p}")
             perm = self._permutation(p)
-            if sorted(perm) != [0, 1, 2]:
+            if sorted(perm) != list(range(5)):
                 raise Unsupported(f"Transpose is not a permutation: {p}")
         else:
             raise Unsupported(f"unit kind {t}")
@@ -372,7 +371,7 @@ class Graph:
     @staticmethod
     def _permutation(p: dict[str, Any]) -> list[int]:
         """perm[destination axis] = source axis; axes not named stay."""
-        perm = [0, 1, 2]
+        perm = list(range(5))
         for d in p["TransposeDimensions"]:
             perm[_AXES[d["TransposeDestinationDimension"]]] = _AXES[d["TransposeSourceDimension"]]
         return perm
@@ -383,21 +382,56 @@ class Graph:
             raise Unsupported("unknown input")
         ins = [env[b] for b in names]
         p = u.get("Params") or {}
-        if u["Type"] == "Reshape":
-            shape = _shape(*(_integer(p["Reshaped" + k]) for k in ("Batch", "Channel", "Depth", "Height", "Width")))
-            if len(ins) != 1 or math.prod(shape) != ins[0].size:
-                raise Unsupported(f"Reshape {ins[0].shape} to {shape}")
-            return ins[0].reshape(shape)
+        t, x = u["Type"], ins[0]
+        if t == "Concat":
+            axis = _AXES[p["Dimension"]]
+            if len(ins) < 2 or any(a.shape[:axis] + a.shape[axis + 1:] != x.shape[:axis] + x.shape[axis + 1:]
+                                   for a in ins):
+                raise Unsupported(f"Concat shapes {[a.shape for a in ins]}")
+            _shape(*x.shape[:axis], sum(a.shape[axis] for a in ins), *x.shape[axis + 1:])
+            return np.concatenate(ins, axis=axis)
+        if t == "ScaledElementWise":
+            if len(ins) != 2:
+                raise Unsupported(f"{len(ins)} operands")
+            try:
+                _shape(*np.broadcast_shapes(*(a.shape for a in ins)))
+            except ValueError as e:
+                raise Unsupported("elementwise shapes") from e
+            op = {"Add": np.add, "Mult": np.multiply, "Max": np.maximum, "Min": np.minimum}[p["Type"]]
+            y = op(*ins)
+            return y * np.float32(half_bits(p["Scale"])) if "Scale" in p else y
+        if len(ins) != (2 if t == "MatrixMultiplication" else 1):
+            raise Unsupported(f"{t} with {len(ins)} inputs")
+        if t == "Reshape":
+            shape = _shape(*(_integer(p["Reshaped" + k]) for k in _AXES))
+            if math.prod(shape) != x.size:
+                raise Unsupported(f"Reshape {x.shape} to {shape}")
+            return x.reshape(shape)
+        if t == "Transpose":
+            return np.transpose(x, self._permutation(p))
+        if t == "InputView":
+            axis, off, size = _AXES[p["Dimension"]], _integer(p["Offset"]), _integer(p["Size"])
+            if off < 0 or size < 1 or off + size > x.shape[axis]:
+                raise Unsupported(f"view [{off}, +{size}) of {x.shape[axis]}")
+            sl = [slice(None)] * 5
+            sl[axis] = slice(off, off + size)
+            return x[tuple(sl)]
+        if t == "Reduction":
+            axes = tuple(sorted(_AXES[d] for d in p["Dimension"]))
+            f = {"Avg": np.mean, "Sum": np.sum, "Max": np.max, "Min": np.min}[p["Type"]]
+            return f(x.astype(np.float64), axis=axes, keepdims=True).astype(np.float32)
+        if t == "Softmax":
+            axis = _AXES[p["Dimension"]]
+            e = np.exp(x.astype(np.float64) - x.max(axis=axis, keepdims=True))
+            return (e / e.sum(axis=axis, keepdims=True)).astype(np.float32)
+        if t == "Padding":
+            pads = [tuple(_integer(p.get(k, 0)) for k in keys) for keys in _PADS]
+            _shape(*(n + sum(pair) for n, pair in zip(x.shape, pads)))
+            return np.pad(x, pads, constant_values=np.float32(p.get("BackgroundValue", 0)))
         if u["Type"] in ("Conv", "Pooling"):
             b, c, d, h, w = ins[0].shape
             oh, ow = _window(p, h, w)[-2:]
             _shape(b, _integer(u["OutputChannels"]) if u["Type"] == "Conv" else c, d, oh, ow)
-        if u["Type"] == "ScaledElementWise" and len(ins) == 2:
-            try:
-                shape = _shape(*np.broadcast_shapes(*(x.shape for x in ins)))
-            except ValueError as e:
-                raise Unsupported("elementwise shapes") from e
-            ins = [np.broadcast_to(x, shape) for x in ins]
         batch, _, depth, _, _ = ins[0].shape
         if any(x.shape[0] != batch or x.shape[2] != depth for x in ins):
             raise Unsupported("batch/depth mismatch")
@@ -414,22 +448,6 @@ class Graph:
     def _image(self, u: dict[str, Any], ins: list[np.ndarray]) -> np.ndarray:
         t = u["Type"]
         p = u.get("Params") or {}
-        if t == "Concat":
-            axis = _AXES[p["Dimension"]]
-            if len(ins) < 2 or any(a.shape[:axis] + a.shape[axis + 1:] != ins[0].shape[:axis] + ins[0].shape[axis + 1:]
-                                   for a in ins):
-                raise Unsupported(f"Concat shapes {[a.shape for a in ins]}")
-            return np.concatenate(ins, axis=axis)
-        if t == "ScaledElementWise":
-            if len(ins) != 2:
-                raise Unsupported(f"{len(ins)} operands")
-            a, b = ins
-            for d, e in zip(a.shape, b.shape):
-                if d != e and 1 not in (d, e):
-                    raise Unsupported(f"shapes {a.shape} {b.shape}")
-            op = p["Type"]
-            y = a + b if op == "Add" else a * b if op == "Mult" else np.maximum(a, b) if op == "Max" else np.minimum(a, b)
-            return y * np.float32(half_bits(p["Scale"])) if "Scale" in p else y
         if t == "MatrixMultiplication":
             # Matrices are [channel x width], one per row (height): out[c, h, w] = sum over k of a[c, h, k] * b[k, h, w].
             if len(ins) != 2:
@@ -461,33 +479,10 @@ class Graph:
             if k == "Tanh":
                 return np.tanh(x.astype(np.float64)).astype(np.float32)
             return (1.0 / (1.0 + np.exp(-x.astype(np.float64)))).astype(np.float32)
-        if t == "Reduction":
-            axes = tuple(sorted(_AXES[d] for d in p["Dimension"]))
-            f = np.mean if p["Type"] == "Avg" else np.sum
-            return f(x, axis=axes, keepdims=True, dtype=np.float64).astype(np.float32)
-        if t == "InputView":
-            axis, off, size = _AXES[p["Dimension"]], int(p["Offset"]), int(p["Size"])
-            if off < 0 or size < 1 or off + size > x.shape[axis]:
-                raise Unsupported(f"view [{off}, +{size}) of {x.shape[axis]}")
-            sl = [slice(None)] * 3
-            sl[axis] = slice(off, off + size)
-            return x[tuple(sl)]
         if t == "Pooling":
             return self._pool(p, x)
         if t == "Resize":
             return self._resize(p, x)
-        if t == "Softmax":
-            axis = _AXES[p["Dimension"]]
-            e = np.exp(x.astype(np.float64) - x.max(axis=axis, keepdims=True))
-            return (e / e.sum(axis=axis, keepdims=True)).astype(np.float32)
-        if t == "Padding":
-            pads = [(int(p.get(a, 0)), int(p.get(b, 0))) for a, b in
-                    (("PadChannelFront", "PadChannelBack"), ("PadTop", "PadBot"), ("PadLeft", "PadRight"))]
-            if (x.shape[0] + sum(pads[0])) * (x.shape[1] + sum(pads[1])) * (x.shape[2] + sum(pads[2])) > _MAX_ELEMS:
-                raise Unsupported("Padding result size")
-            return np.pad(x, pads, constant_values=np.float32(p.get("BackgroundValue", 0)))
-        if t == "Transpose":
-            return np.transpose(x, self._permutation(p))
         raise Unsupported(f"unit kind {t}")
 
     def run(self, feeds: dict[str, np.ndarray], fp16: bool = True, keep: bool = False) -> dict[str, np.ndarray]:

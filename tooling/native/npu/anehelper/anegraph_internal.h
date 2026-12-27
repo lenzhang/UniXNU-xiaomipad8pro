@@ -10,7 +10,7 @@
 enum { kConv, kGoc, kElt, kNeuron, kReduce, kView, kConcat, kPool, kResize, kPad, kReshape, kTranspose, kMatMul, kSoftmax };
 enum { kAdd, kMul, kMax, kMin };                         // kElt
 enum { kRelu, kClamp, kSigmoid, kRsqrt, kTanh };         // kNeuron
-enum { kAvg, kSum, kPoolMax };                           // kReduce, kPool
+enum { kAvg, kSum, kPoolMax, kReduceMin };                           // kReduce, kPool
 enum { kLinear, kNearest };                              // kResize
 enum { kMaxWeightFiles = 4, kMaxDim = 1 << 14, kMaxElems = 1 << 28, kMaxInputs = 64 };
 
@@ -30,11 +30,12 @@ typedef struct {
     float *scale, *bias;     // per channel (or NULL)
     float scale_s, bias_s;   // scalar terms (1, 0 when absent)
     float lo, hi;            // clamp range
-    int axes;                // Reduction: bit 0 channel, 1 height, 2 width
-    int axis, off;           // InputView, Concat: 0 channel, 1 height, 2 width
+    int axes;                // Reduction bits in axis order C,H,W,B,D
+    int axis, off;           // InputView, Concat, Softmax: C,H,W,B,D
     double fy, fx;           // Resize
     int cf, cb;              // Padding: channels added in front / behind (pt, pb, pl, pr as for Conv; lo = the fill value)
-    int perm[3];             // Transpose: perm[destination axis] = source axis
+    int bf, bb, df, db;      // Padding: batch and depth
+    int perm[5];             // Transpose: perm[destination axis] = source axis
 } Unit;
 
 struct AGGraph {

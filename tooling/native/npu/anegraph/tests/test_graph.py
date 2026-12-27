@@ -105,6 +105,25 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(graph.net["y"]["SourceLine"], 7)
         self.assertEqual(graph.net["s"]["Params"]["Comment"], "flat order")
 
+    def test_volume_axes(self):
+        b = Builder(2, 1, 2)
+        b.net["x"].update(BatchSize=2, InputDepth=3)
+        b.add("hi", unit("Reduction", "x", {"Type": "Max", "Dimension": ["Depth", "Batch"]}))
+        b.add("lo", unit("Reduction", "x", {"Type": "Min", "Dimension": ["Channel", "Width"]}))
+        b.add("t", unit("Transpose", "x", {"TransposeDimensions": [
+            {"TransposeSourceDimension": "Batch", "TransposeDestinationDimension": "Depth", "Comment": "in"},
+            {"TransposeSourceDimension": "Depth", "TransposeDestinationDimension": "Batch"}]}))
+        b.add("p", unit("Padding", "t", {"PadBatchFront": 1, "PadBack": 1, "PadLeft": 1}))
+        b.add("v", unit("InputView", "p", {"Dimension": "Batch", "Offset": 1, "Size": 3}))
+        b.add("join", unit("Concat", ["v", "v"], {"Dimension": "Depth"}))
+        b.out("join")
+        x = self.f16(2, 2, 3, 1, 2)
+        y = b.graph(self.tmp.name).run({"x": x}, keep=True)
+        np.testing.assert_array_equal(y["hi"], x.max(axis=(0, 2)))
+        np.testing.assert_array_equal(y["lo"], x.min(axis=(1, 4), keepdims=True))
+        v = np.pad(x.swapaxes(0, 2), ((0, 0), (0, 0), (0, 1), (0, 0), (1, 0)))
+        np.testing.assert_array_equal(y["join"], np.concatenate([v, v], axis=2))
+
     def test_window_and_volume_overflow(self):
         b = Builder(1, 2, 3)
         p = self.conv_params(b, np.ones((1, 1, 1, 2)))
@@ -359,7 +378,7 @@ class GraphTests(unittest.TestCase):
         for u, text in ((unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": 0}), "Neuron params"),
                         (unit("GOC", "x", {"BiasScalar": 70000}), "scalar"),
                         (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9, "Comment": "outside"}), "view"),
-                        (unit("Reduction", "x", {"Type": "Max", "Dimension": ["Channel"]}), "Reduction params"),
+                        (unit("Reduction", "x", {"Type": "UnknownReduction", "Dimension": ["Channel"]}), "Reduction params"),
                         (unit("Resize", "x", {"SamplingGridInfo": [], "SamplingMethodInfo": [], "ScaleFactorX": 2.0,
                                               "ScaleFactorY": 2.0}), "Resize sampling"),
                         (unit("Concat", ["x", "nope"], {"Dimension": "Channel"}), "unknown input")):

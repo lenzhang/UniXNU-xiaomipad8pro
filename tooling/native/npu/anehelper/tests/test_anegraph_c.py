@@ -207,6 +207,43 @@ class CExecutor(unittest.TestCase):
                                 [x[b*12 + c*6 + d*2 + h] for b in range(2) for h in range(2)
                                  for d in range(3) for c in range(2)]])
 
+    def test_volume_axes(self):
+        net = Net(2, 1, 2)
+        net.net["x"].update(BatchSize=2, InputDepth=3)
+        net.add("hi", unit("Reduction", "x", {"Type": "Max", "Dimension": ["Depth", "Batch"]}), out=True)
+        net.add("lo", unit("Reduction", "x", {"Type": "Min", "Dimension": ["Channel", "Width"]}), out=True)
+        net.add("sum", unit("Reduction", "x", {"Type": "Sum", "Dimension": ["Batch", "Channel"]}), out=True)
+        net.add("t", unit("Transpose", "x", {"TransposeDimensions": [
+            {"TransposeSourceDimension": "Batch", "TransposeDestinationDimension": "Depth", "SourceLine": 8},
+            {"TransposeSourceDimension": "Depth", "TransposeDestinationDimension": "Batch"}]}), out=True)
+        net.add("v", unit("InputView", "t", {"Dimension": "Batch", "Offset": 1, "Size": 2}), out=True)
+        net.add("join", unit("Concat", ["x", "x"], {"Dimension": "Depth"}), out=True)
+        net.add("s", unit("Softmax", "x", {"Dimension": "Depth"}), out=True)
+        x = list(range(-12, 12))
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.close(outs[0], [4, 5, 10, 11])
+        self.close(outs[1], [-12, -10, -8, 0, 2, 4])
+        self.close(outs[2], [sum(x[j::6]) for j in range(6)])
+        t = [x[b*12+c*6+d*2+w] for d in range(3) for c in range(2) for b in range(2) for w in range(2)]
+        self.close(outs[3], t)
+        self.close(outs[4], t[8:])
+        self.close(outs[5], [v for j in range(0, 24, 6) for v in x[j:j+6]*2])
+        e = [math.exp(2*i) for i in range(3)]
+        self.close(outs[6], [v/sum(e) for v in e for _ in range(2)]*4)
+
+    def test_volume_pad_and_channel_scale(self):
+        net = Net(2, 1, 2)
+        net.add("a", unit("GOC", "x", {"BiasScalar": half_bits(1), "BiasScaleGroupData": {
+            "ScaleCount": 2, "ScaleIndex": 1, "ScaleType": "Float16", "ScaleOffset": net.weights([2, 3])}}), out=True)
+        net.add("p", unit("Padding", "a", {"PadBatchFront": 1, "PadBack": 1, "PadChannelFront": 1,
+                                           "PadLeft": 1, "PaddingInfo": [
+                                               {"PaddingMode": "Background", "Coordinate": "Depth", "DebugName": "z"}]}), out=True)
+        r, outs = self.run_graph(net, [1, 2, 3, 4])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs[0], [4, 6, 12, 15])
+        self.assertEqual(outs[1], [0]*24 + [0, 4, 6, 0, 0, 0, 0, 12, 15, 0, 0, 0])
+
     def test_wide_shape_overflow(self):
         for attrs in (dict(BatchSize=1 << 48), dict(InputDepth=-1), dict(InputDepth=0),
                       dict(BatchSize=16384, InputDepth=16384),
@@ -510,7 +547,7 @@ class CExecutor(unittest.TestCase):
             self.assertIn("refused", r.stderr + r.stdout)
         one("Padding", {"PadLeft": 1, "PaddingInfo": [{"PaddingMode": "Replication", "Coordinate": "Width"}]})
         one("Padding", {"PadLeft": 100000})
-        one("Padding", {"PadBatchFront": 1})
+        one("Padding", {"PadBatchFront": -1})
         one("Reshape", {"ReshapedBatch": 1, "ReshapedChannel": 5, "ReshapedDepth": 1, "ReshapedHeight": 1, "ReshapedWidth": 3})
         one("Transpose", {"TransposeDimensions": [{"TransposeDestinationDimension": "Width", "TransposeSourceDimension": "Channel"}]})
 
@@ -518,7 +555,7 @@ class CExecutor(unittest.TestCase):
         cases = ((unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": 0}), "Neuron params"),
                  (unit("GOC", "x", {"BiasScalar": 70000}), "scalar"),
                  (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9, "Comment": "outside"}), "view"),
-                 (unit("Reduction", "x", {"Type": "Max", "Dimension": ["Channel"]}), "unit kind"),
+                 (unit("Reduction", "x", {"Type": "UnknownReduction", "Dimension": ["Channel"]}), "unit kind"),
                  (unit("Resize", "x", {"SamplingGridInfo": [], "SamplingMethodInfo": [], "ScaleFactorX": 2.0,
                                        "ScaleFactorY": 2.0}), "Resize sampling"),
                  (unit("Pooling", "x", {"KernelHeight": 9, "KernelWidth": 9, "Type": "Max"}), "Pooling geometry"),
