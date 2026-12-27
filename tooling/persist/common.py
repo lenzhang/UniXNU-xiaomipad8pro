@@ -332,10 +332,11 @@ def pool_store(args, seed, *, bounds=None, esp_first=ESP_FIRST):
     if not 0 <= reserve_mib <= 16384:
         raise ValueError('pool-only log-reserve must be between 0 and 16384 MiB')
     reserve = reserve_mib * 256
-    if type(esp_first) is not int or not LUN0_FIRST_UNPROTECTED <= esp_first <= DATA_LAST + 1 - ESP_BLOCKS:
+    if type(esp_first) is not int or esp_first < LUN0_FIRST_UNPROTECTED:
         raise ValueError('invalid ESP start LBA')
+    # DATA_LAST is pad1's. BOUNDS are the partition of a unit's own table, which ends where that unit's flash ends.
     lo, hi = bounds if bounds is not None else (esp_first + ESP_BLOCKS, DATA_LAST)
-    if (type(lo) is not int or type(hi) is not int or not LUN0_FIRST_UNPROTECTED <= lo <= hi <= DATA_LAST or
+    if (type(lo) is not int or type(hi) is not int or not LUN0_FIRST_UNPROTECTED <= lo <= hi or
             (lo < esp_first + ESP_BLOCKS and esp_first <= hi)):
         raise ValueError('invalid pool-only store partition bounds or overlap with ESP')
     blocks = seed['store_blocks']
@@ -1032,8 +1033,8 @@ def esp_hiddsec(value):
         first = int(value, 0)
     except ValueError:
         raise argparse.ArgumentTypeError('expected an ESP start LBA') from None
-    if not LUN0_FIRST_UNPROTECTED <= first <= DATA_LAST + 1 - ESP_BLOCKS:
-        raise argparse.ArgumentTypeError('ESP must fit in LUN 0 after the protected partitions')
+    if first < LUN0_FIRST_UNPROTECTED:
+        raise argparse.ArgumentTypeError('ESP must start after the protected partitions of LUN 0')
     return first
 
 

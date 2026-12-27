@@ -236,6 +236,20 @@ class DefaultPolicy(unittest.TestCase):
             layout.default_spec(64167936, windows_gib=240)
         self.assertIn('nothing is left for a pool', str(cm.exception))
 
+    def test_the_pool_gate_takes_the_store_of_every_size(self):
+        """The partition's bounds are those of the unit's own flash: a 1 TB unit's store lies past the end of pad1's."""
+        for blocks in ALL_BLOCKS:
+            with self.subTest(blocks=blocks):
+                table = layout.triple_os(layout.default_spec(blocks))
+                store = next(e for e in table['entries'] if e['name'] == 'macos_data')
+                esp = next(e for e in table['entries'] if e['name'] == 'esp')
+                words = ('native-ufs-root=1', 'native-ufs-pool-only=1', 'data-store-part=macos_data', 'data-persist=2',
+                         f'data-store-lba={table["data_store_lba"]}')
+                got = common.pool_store(words, {'store_blocks': table['window_blocks']}, bounds=(store['first'], store['last']),
+                                        esp_first=esp['first'])
+                self.assertEqual((got['first_lba'], got['partition_last_lba']), (table['data_store_lba'], store['last']))
+                self.assertEqual(common.esp_hiddsec(str(esp['first'])), esp['first'])
+
     def test_the_reference_unit_keeps_its_own_table(self):
         # The committed 1 TB template builds exactly what it always built (installed on the unit) — the default policy is
         # for units WITHOUT a profile. With the same 199 GiB Windows reservation the default differs from the template only
