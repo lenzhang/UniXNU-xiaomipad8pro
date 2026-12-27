@@ -248,7 +248,7 @@ def test_builder(tmp):
     ids = [e['id'] for e in menu['entry']]
     k = next(e for e in menu['entry'] if e['id'] == 'macos-27.3')
     fb = next(e for e in menu['entry'] if e['id'] == 'fastboot')
-    check(menu['boot']['default'] == 'macos-27.3' and ids == ['macos-27.3', 'fastboot', 'reset', 'shutdown', 'tools'],
+    check(menu['boot']['default'] == 'macos-27.3' and ids == ['macos-27.3', 'fastboot', 'linux', 'android', 'language', 'reset', 'shutdown', 'tools'],
           f'the menu: default macos-27.3, {ids} (no -diag: the line is {len(k["args"])} bytes)')
     check(k['args'] == base['k273']['cmdline'] and k['path'] == 'Payloads/k273/kernel.macho', 'the 27.3 entry\'s line and path byte for byte')
     fbargs = fb['args'].split()

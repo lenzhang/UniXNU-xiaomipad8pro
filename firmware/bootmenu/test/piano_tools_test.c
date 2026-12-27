@@ -239,6 +239,8 @@ static void test_memmap_and_entries(void)
 
     CHECK(piano_tools_classify_entry_id("macos-27.3") == PIANO_ROLE_MACOS_PRIMARY, "macos-27.3 -> PRIMARY");
     CHECK(piano_tools_classify_entry_id("macos") == PIANO_ROLE_MACOS_PRIMARY, "macos -> PRIMARY");
+    CHECK(piano_tools_classify_entry_id("macos-prev") == PIANO_ROLE_MACOS_ROLLBACK, "persistent previous pair");
+    CHECK(piano_tools_classify_entry_id("installer") == PIANO_ROLE_MAINT_LINUX, "installer is maintenance");
     CHECK(piano_tools_classify_entry_id("macos-rollback") == PIANO_ROLE_MACOS_ROLLBACK, "macos-rollback -> ROLLBACK");
     CHECK(piano_tools_classify_entry_id("macos-27.3-diag") == PIANO_ROLE_MACOS_DIAG, "macos-27.3-diag -> DIAG");
     CHECK(piano_tools_classify_entry_id("maint-linux") == PIANO_ROLE_MAINT_LINUX, "maint-linux -> MAINT_LINUX");

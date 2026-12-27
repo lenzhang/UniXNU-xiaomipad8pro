@@ -81,6 +81,11 @@ apply_series "$P" "$D"/firmware/patches/*.patch
 # Mu-Silicium deltas (SEC keeps the boot loader's x0 = DT in the entry-argument HOB UniXNURamDiskDxe reads).
 apply_series "$M" "$D"/firmware/patches/mu-silicium/*.patch
 # UniXNU core deltas (UniXNULib: a boot image's RAM payload wins over a FAT ESP on UFS; docs/persistent-boot.md).
+guard_patch="$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker/guard/board.patch"
+if [ -s "$guard_patch" ]; then
+  git -C "$R/UniXNU" apply --reverse "$guard_patch"
+  rm "$guard_patch"
+fi
 apply_series "$R/UniXNU" "$D"/firmware/patches/unixnu/*.patch
 picker=$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker
 for lib in "${picker%/PianoPicker}" "$P/uefi/pianoPkg/Library/DeviceBootManagerLib"; do
@@ -99,6 +104,11 @@ for source in apple_picker.c apple_picker.h picker_font.h picker_sprites.h \
   cmp -s "$D/firmware/bootmenu/$source" "$picker/$source" ||
     cp "$D/firmware/bootmenu/$source" "$picker/$source"
 done
+mkdir -p "$picker/guard"
+cp "$D"/firmware/bootmenu/guard/*.{h,inc} "$picker/guard/"
+python3 -B "$D/tooling/switch/stage_guard.py" "$R/UniXNU" > "$guard_patch.new"
+git -C "$R/UniXNU" apply "$guard_patch.new"
+mv "$guard_patch.new" "$guard_patch"
 mkdir -p "$M/Resources/MuPatches"
 ln -sfn "$P/uefi/pianoPkg" "$M/Platforms/Xiaomi/pianoPkg"
 ln -sfn "$P/uefi/piano.toml" "$M/Resources/Configs/piano.toml"

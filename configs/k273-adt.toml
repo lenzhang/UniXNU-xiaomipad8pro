@@ -38,6 +38,8 @@
 "owner-systemos-uuid" = "00000000-0000-0000-0000-000000000000"
 
 ["adt"."chosen"."u32"]
+"piano,installed-os" = 0
+"piano,temporary" = 1
 # Mac17,11's board (the profile's [ipsw] board_id): MobileDevice looks chip-id and board-id up in its device map.
 "board-id" = 4
 "security-domain" = 1

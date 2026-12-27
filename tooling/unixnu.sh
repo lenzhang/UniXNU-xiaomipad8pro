@@ -48,6 +48,7 @@ PY
     [ -e "$p" ] || continue
     patch -p1 -s -N -d "$db.new" -i "$p" || { echo "tooling/unixnu.sh: $p does not apply to DarwinBoot $head" >&2; exit 1; }
   done
+  cp "$D"/firmware/bootmenu/guard/{PianoInventory,PianoSession,BootHandoff,stage0_handoff,boot_guard}.h "$db.new/DarwinBootPkg/Driver/"
   # One copy of the format and security filter serves DarwinBoot and NativeUfs.
   cp "$D"/package/include/PianoNvram{,Disk}.h "$D"/firmware/nvram/PianoNvram{Boot,Efi}.h "$db.new/DarwinBootPkg/Driver/"
   if [ -d "$db" ] && diff -r -q "$db" "$db.new" > /dev/null; then rm -rf "$db.new"; else rm -rf "$db"; mv "$db.new" "$db"; fi

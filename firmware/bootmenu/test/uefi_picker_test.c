@@ -1231,6 +1231,11 @@ static void pointer_layout_tests(void)
 
 int main(void)
 {
+    enum picker_action idle;
+    setup(NULL, 0);
+    stall_delay_ms = 10;
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &idle) == EFI_ABORTED);
+    assert(pings == 750 && stalls == 750 && idle == PICKER_NO_ACTION);
     countdown_test();
     digit_test();
     probe_tests();

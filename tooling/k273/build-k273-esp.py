@@ -86,7 +86,6 @@ FASTBOOT_TAIL = ['data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootlo
 ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
            '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
            '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
-ANDROID_ACTION = '[[entry]]\nid = "android"\ntitle = "HyperOS"\ntype = "action"\naction = "android"\n'
 
 # PianoTouch's boot arguments deleted with the pointer, its gestures and the multitouch trackpad (2026-12-24): no reader.
 TOUCH_RETIRED = ('piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
@@ -230,8 +229,10 @@ def config_text(base_name, timeout, entries, store, seed, *, android_entry=False
             '# "fastboot boot" image with its own payload still wins (firmware/patches/unixnu/0001).\n'
             f'# Built by tooling/k273/build-k273-esp.py from {base_name}. The {entries[0]["id"]} Data store is\n'
             f'# on {store["partition"]} at LBA {store["first_lba"]} (bound), seed {seed["identity_sha256"][:16]}\n'
-            'version = 1\n[boot]\ntimeout = ' + str(timeout) + '\ndefault = "' + entries[0]['id'] + '"\n[kits]\nautoload = false\n')
-    extra = ANDROID_ACTION if android_entry else ''
+            'version = 1\n[boot]\nconnect_all = true\nfallback_timeout = 15\ntimeout = ' + str(timeout) + '\ndefault = "' + entries[0]['id'] + '"\n[kits]\nautoload = false\n')
+    import runpy
+    menu = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'switch/menu/config.py'))
+    extra = menu['piano_candidates']("HyperOS" if android_entry else "Android")
     return text + ''.join(entry_text(e) for e in entries) + extra + ACTIONS
 
 
@@ -279,7 +280,7 @@ def main():
                    help='pinned firmware the base lacks, added from DIR/<pin path> (out/firmware\'s layout), size and SHA-256 '
                         'checked against the pin (a private pin\'s hash checked, never shown or recorded)')
     p.add_argument('--android-entry', action='store_true',
-                   help='include the HyperOS/Android boot-flag switch action (id=android, action=android) in unixnu.toml')
+                   help='label the Android candidate HyperOS (shown only when the selector embedded Android)')
     p.add_argument('--timeout', type=int, metavar='SECS',
                    help='override [boot] timeout in unixnu.toml (default: keep base timeout)')
     p.add_argument('--rollback-from', type=Path, metavar='PREV_ESP.json',

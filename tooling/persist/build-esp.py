@@ -520,11 +520,14 @@ def config_text(a, lines, prev, guard=0):
             f'# profile {a.profile}{f"; fast boot {a.fast_boot}" if a.fast_boot else ""}'
             f'{f"; boot guard {guard} s" if guard else ""}'
             f'{f"; charging {charging_of(a, PROFILES[a.profile])}" if charging_of(a, PROFILES[a.profile]) else ""}; clock: {clock_text(a)}\n'
-            'version = 1\n[boot]\ntimeout = ' + str(a.timeout) + '\ndefault = "' + a.default + '"\n[kits]\nautoload = false\n')
+            'version = 1\n[boot]\nconnect_all = true\nfallback_timeout = 15\ntimeout = ' + str(a.timeout) + '\ndefault = "' + a.default + '"\n[kits]\nautoload = false\n')
     text += entry.format(id='macos', title='macOS (native)', dir='', args=lines['macos'])
     text += entry.format(id='macos-diag', title=f'macOS, reset to fastboot after {a.diag_reset_after} s', dir='', args=lines['macos-diag'])
     if prev:
         text += entry.format(id='macos-prev', title='macOS, previous kernel collection', dir='previous/', args=lines.get('macos-prev', lines['macos']))
+    import runpy
+    menu = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'switch/menu/config.py'))
+    text += menu['piano_candidates']()
     text += entry.format(id='fastboot', title='Reset into fastboot (ABL)', dir='', args=lines['fastboot'])
     text += ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
              '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'

@@ -378,9 +378,9 @@ enum piano_entry_role piano_tools_classify_entry_id(const char *id)
 {
     if (!id || !id[0])
         return PIANO_ROLE_OTHER;
-    if (ascii_eq(id, "macos-rollback"))
+    if (ascii_eq(id, "macos-rollback") || ascii_eq(id, "macos-prev"))
         return PIANO_ROLE_MACOS_ROLLBACK;
-    if (ascii_eq(id, "maint-linux"))
+    if (ascii_eq(id, "maint-linux") || ascii_eq(id, "installer"))
         return PIANO_ROLE_MAINT_LINUX;
     if (ascii_eq(id, "fastboot"))
         return PIANO_ROLE_FASTBOOT;

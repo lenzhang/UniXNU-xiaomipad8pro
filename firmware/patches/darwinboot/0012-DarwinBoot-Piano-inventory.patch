@@ -1,0 +1,32 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -28,4 +28,5 @@
+ #include "MemoryPlan.h"
+ #include "PianoNvramEfi.h"
++#include "PianoInventory.h"
+-
++
+ extern EFI_GUID gSiliciumEntryArgHobGuid;
+@@ -1268,6 +1269,20 @@
+   // optional restore leaves the configured proxy as it was.
+   if (Memory.NvramChosen < TreeSize) {
+-    PianoNvramRestore (Request->Volume, (UINT8 *)Tree + Memory.NvramChosen, TreeSize - Memory.NvramChosen,
+-                       CommandLine, sizeof (CommandLine));
++    EFI_GUID Guid = PIANO_INVENTORY_GUID;
++    CONST struct piano_inventory *Inventory = NULL;
++    for (UINTN Idx = 0; Idx < gST->NumberOfTableEntries; ++Idx) {
++      EFI_CONFIGURATION_TABLE *Item = &gST->ConfigurationTable[Idx];
++      if (CompareGuid (&Item->VendorGuid, &Guid)) {
++        Inventory = Item->VendorTable;
++        break;
++      }
++    }
++    UINT8 *Chosen = (UINT8 *)Tree + Memory.NvramChosen;
++    UINTN ChosenSize = TreeSize - Memory.NvramChosen;
++    PnProperty Mask = pn_property (Chosen, ChosenSize, PIANO_INSTALLED_PROPERTY);
++    PnProperty Temporary = pn_property (Chosen, ChosenSize, PIANO_TEMP_PROPERTY);
++    piano_inventory_adt (Inventory, Mask.bytes, Mask.length, Temporary.bytes, Temporary.length);
++    if (!Inventory || !Inventory->temporary)
++      PianoNvramRestore (Request->Volume, Chosen, ChosenSize, CommandLine, sizeof (CommandLine));
+   }
+   PianoGhWdtPing ();   // stage: the boot plan is read from the ADT

@@ -14,6 +14,7 @@
  * every reference PC-relative (the Makefile refuses an object with a relocation). No linker is needed.
  */
 #include "bootflag.h"
+#include "../bootmenu/guard/PianoSelector.h"
 #include "halt_site.h"
 #include "selector_fdt.h"
 
@@ -298,6 +299,7 @@ static void record(const struct piano_sel_in *in, const struct piano_sel_out *o,
 	r[4] = (u64)in->key_up | (u64)in->key_down << 1;
 	r[5] = (u64)wrote << 32 | flag_after;
 	r[0] = SEL_MAGIC;
+	piano_selector_publish((volatile void *)SEL_RECORD, in, o, wrote);
 	dsb();
 }
 

@@ -7,6 +7,8 @@
 
 #include "apple_picker.h"
 
+void uefi_picker_set_idle(unsigned seconds);
+
 struct pogo_uefi_kb;
 struct pogo_sm8750_backend;
 

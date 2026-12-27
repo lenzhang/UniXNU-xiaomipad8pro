@@ -9,6 +9,13 @@
 #include <Protocol/AbsolutePointer.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include "guard/PianoTick.h"
+
+static uint64_t idle_ns = 15000000000ULL; /* menu/config.py DEFAULT_FALLBACK_TIMEOUT */
+void uefi_picker_set_idle(unsigned seconds)
+{
+    idle_ns = (uint64_t)seconds * 1000000000ULL;
+}
 
 enum {
     POLL_US = 10000,
@@ -243,9 +250,7 @@ bool piano_confirm_wait(EFI_INPUT_KEY *key, bool choices,
                 key->ScanCode = SCAN_ESC;
             return true;
         }
-        PianoGhWdtPing();
-        UINTN delay = piano_pointer_delay(POLL_US);
-        if (delay && gBS->Stall(delay) != EFI_SUCCESS)
+        if (PianoMenuWait(piano_pointer_delay(POLL_US)) != EFI_SUCCESS)
             return false;
     }
     return false;
@@ -279,7 +284,7 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
      * countdown after the initial frame, then charge rendering and polling time. */
     uint64_t start = GetPerformanceCounter();
     const uint64_t deadline = (uint64_t)state.duration_ms * NS_PER_MS;
-    uint64_t last_tick = 0, last_confirm = 0;
+    uint64_t last_tick = 0, last_confirm = 0, activity = 0;
     int confirm_guard = 0;
     bool pogo_first = false;
     struct contact contact = {0};
@@ -349,17 +354,20 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         if (*action != PICKER_NO_ACTION)
             break;
 
+        if (event != PICKER_IGNORE || hit >= 0)
+            activity = now;
+        if (!state.remaining_ms && now - activity >= idle_ns) {
+            status = EFI_ABORTED; /* resume the bounded full menu */
+            break;
+        }
+
         struct picker_rect dirty = picker_dirty(&surface, &before, &state);
         if (dirty.width)
             picker_render(&surface, &state, &dirty);
 
         /* The picker loop is alive: ping the FD's pre-XNU watchdog here, never
          * from a periodic timer event (that would keep a spinning DXE alive). */
-        PianoGhWdtPing();
-
-        UINTN delay = piano_pointer_delay(POLL_US);
-        if (delay)
-            status = gBS->Stall(delay);
+        status = PianoMenuWait(piano_pointer_delay(POLL_US));
         if (status != EFI_SUCCESS)
             break;
     }
