@@ -212,7 +212,10 @@ static void dm220(id<MTLDevice> device, char** argv)
     require(![[device newTextureWithDescriptor:plain] newSharedTextureHandle], "dm220 a private texture has no handle");
     // A surface's second plane, or a view of a texture, is not what its handle would open.
     id<MTLTexture> view = [reopened newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-    require(!view || ![view newSharedTextureHandle], "dm220 a view of another format has no handle");
+    require(view && !view.shareable && ![view newSharedTextureHandle], "dm220 a view of another format has no handle");
+    view = [reopened newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    require(view.shareable && surfaceOf([view newSharedTextureHandle]) == reopened.iosurface,
+            "dm220 a view of the same image has its handle");
     NSDictionary* video = @{(__bridge NSString*)kIOSurfaceWidth: @64, (__bridge NSString*)kIOSurfaceHeight: @64,
         (__bridge NSString*)kIOSurfacePixelFormat: @('420v'), (__bridge NSString*)kIOSurfacePlaneInfo: @[
             @{(__bridge NSString*)kIOSurfacePlaneWidth: @64, (__bridge NSString*)kIOSurfacePlaneHeight: @64,
@@ -230,12 +233,15 @@ static void dm220(id<MTLDevice> device, char** argv)
     auto* lumaDesc = described(MTLPixelFormatR8Unorm, 64, 64);
     lumaDesc.storageMode = MTLStorageModeShared;
     id<MTLTexture> luma = [device newTextureWithDescriptor:lumaDesc iosurface:planes plane:0];
-    require(luma && [luma newSharedTextureHandle], "dm220 the first plane has a handle");
-    require(chroma && ![chroma newSharedTextureHandle], "dm220 a second plane has no handle");
+    // Metal recorded no texture in this surface, so a handle of either plane would open nothing.
+    for (id<MTLTexture> plane : {luma, chroma})
+        require(plane && !plane.shareable && ![plane newSharedTextureHandle], "dm220 a video plane has no handle");
     CFRelease(planes);
 
     // A hundred open and close rounds leave no import behind.
-    const auto imports = [&] { return [(id)device currentAllocatedSize]; };
+    const auto imports = [&] {
+        return ((NSUInteger (*)(id, SEL))objc_msgSend)(device, sel_registerName("directIOSurfaceImportCacheCount"));
+    };
     const NSUInteger before = imports();
     for (unsigned i = 0; i < 100; ++i) {
         @autoreleasepool {
