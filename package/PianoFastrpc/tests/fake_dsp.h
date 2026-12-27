@@ -85,6 +85,7 @@ public:
     std::atomic<bool> queryHeld{false};              // capability queries wait in heldQueries; everything else is answered
     std::vector<std::function<void()>> heldQueries;
     std::atomic<unsigned> capabilityQueries{0};
+    std::atomic<uint64_t> echoNs{0};  // host model only, time inside the byte increment operation
     std::atomic<int> queryRefuse{0}, noticeDelay{0}, noticeHeld{0}, mapDelay{0}, unmapRefuse{0}, limit{64}, slowHeld{0};
     std::function<void()> heldCreate, heldRelease, heldNotice, heldSlow;   // what was not sent
     // Every message as it arrived while a case records: its 40 bytes, and a digest of its arguments' bytes. The DSP
@@ -381,8 +382,10 @@ private:
             if (registerSilent.exchange(0)) return;
             return done(0);
         case ECHO: case SLOW: {
+            const auto start = Clock::now();
             Bytes out = in;
             for (uint8_t &b : out) ++b;
+            echoNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
             if (method == ECHO) return finish(id, serial, m.context, 0, &out);
             if (slowHeld.exchange(0)) {heldSlow = [=, this] {finish(id, serial, m.context, 0, &out);}; return;}
             return later((int)pf_get32(in.data()), [=, this] {finish(id, serial, m.context, 0, &out);});

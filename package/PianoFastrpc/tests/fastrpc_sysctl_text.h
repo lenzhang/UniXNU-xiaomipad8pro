@@ -50,6 +50,8 @@ typedef struct {
     unsigned calls, calls_max, owner_ends, timeouts;   /* clients' calls now, the most at once, ended by the owner's death */
     unsigned dma_uncertain;        /* the SMMU did not confirm an unmap: no new process for the rest of the boot */
     PfInvokeTimes times;           /* answered client calls */
+    uint64_t copied_in, copied_out, mapped;   /* bytes of transport-successful client calls, mapped counts references */
+    uint64_t invoke_traces;                   /* verbose invoke lines, including driver and listener sends */
     PfServeCounts serve;           /* the reverse calls of every process so far */
 } PfProcessFacts;
 
@@ -75,12 +77,14 @@ static inline int pf_process_state_text(char *out, size_t capacity, const PfProc
              "processes live=%u most=%u limit=%u created=%u failed=%u died=%u ended=%u stuck=%u refused=%u create_us_last=%llu "
              "create_us_max=%llu create_error=%d exit_notices=%u\n"
              "user calls=%u calls_max=%u owner_ends=%u timeouts=%u dma_uncertain=%u\n"
-             "forward samples=%llu invoke_us_last=%llu invoke_us_min=%llu invoke_us_max=%llu\n",
+             "forward samples=%llu invoke_us_last=%llu invoke_us_min=%llu invoke_us_max=%llu\n"
+             "transfer copied_in=%llu copied_out=%llu mapped=%llu invoke_traces=%llu\n",
              f->live, f->most, PF_CLIENTS, f->created, f->failed, f->died, f->ended, f->stuck, f->refused,
              (unsigned long long)f->create_us_last, (unsigned long long)f->create_us_max, f->create_error, f->exit_notices,
              f->calls, f->calls_max, f->owner_ends, f->timeouts, f->dma_uncertain,
              (unsigned long long)f->times.samples, (unsigned long long)f->times.last, (unsigned long long)f->times.minimum,
-             (unsigned long long)f->times.maximum);
+             (unsigned long long)f->times.maximum, (unsigned long long)f->copied_in, (unsigned long long)f->copied_out,
+             (unsigned long long)f->mapped, (unsigned long long)f->invoke_traces);
 }
 static inline int pf_serve_state_text(char *out, size_t capacity, const PfServeCounts *n) {
     return snprintf(out, capacity,

@@ -338,6 +338,7 @@ int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, PfWireArg *args, uin
     // already must not go: the DSP can have restarted since, and its new processes have the old ones' ids.
     IOLockLock(gSendLock);
     IOLockLock(gBigLock);
+    if (gTrace) ++gFacts.invoke_traces;
     const int ended = m->ended;
     if (!ended) {
         m->dispatching = true;
@@ -1370,9 +1371,16 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
                        processFor(client, &p);
         if (rc) return rc;
     }
+    uint64_t copiedIn = 0, copiedOut = 0, mapped = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        if (args[i].memory) wire[i] = (PfWireArg){args[i].dsp, nullptr, args[i].length, 1, args[i].output};
-        else wire[i] = (PfWireArg){0, nullptr, args[i].length, 0, args[i].output};
+        const PfKernArg &a = args[i];
+        if (a.memory) {
+            wire[i] = (PfWireArg){a.dsp, nullptr, a.length, 1, a.output};
+            mapped += a.length;
+        } else {
+            wire[i] = (PfWireArg){0, nullptr, a.length, 0, a.output};
+            (a.output ? copiedOut : copiedIn) += a.length;
+        }
     }
     IOLockLock(gBigLock);
     if (++gFacts.calls > gFacts.calls_max) gFacts.calls_max = gFacts.calls;
@@ -1387,7 +1395,12 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     IOLockLock(gBigLock);
     --gFacts.calls;
-    if (!rc) gFacts.times.record(ns);
+    if (!rc) {
+        gFacts.times.record(ns);
+        gFacts.copied_in += copiedIn;
+        gFacts.copied_out += copiedOut;
+        gFacts.mapped += mapped;
+    }
     IOLockUnlock(gBigLock);
     releaseReference(p);
     return rc;

@@ -421,6 +421,53 @@ static void pendingMap() {
     }
 }
 
+// One deterministic graph with a mapped intermediate shared by two fake DSP nodes.
+// Compare both stages against the same byte-wise reference, including wraparound.
+static void transportGraph() {
+    Client a;
+    const int module = a.open("echo");
+    constexpr uint32_t bytes = 4097;
+    const int intermediate = a.buffer(bytes);
+    CHECK(module > 0 && intermediate > 0);
+    std::vector<uint8_t> in(bytes), out(bytes);
+    for (unsigned i = 0; i < bytes; ++i) in[i] = (uint8_t)(i * 19 + 7);
+    const auto before = facts();
+    const uint64_t read = procshim::readBytes, written = procshim::writtenBytes, compute = cdsp->echoNs;
+    const unsigned lines = traces, startBarriers = barriers;
+    const auto start = Clock::now();
+    int32_t status = -1;
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{in.data(), bytes, false}, {nullptr, bytes, true, intermediate}}, &status), 0);
+    CHECK_EQ(status, 0);
+    status = -1;
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{nullptr, bytes, false, intermediate}, {out.data(), bytes, true}}, &status), 0);
+    CHECK_EQ(status, 0);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    const auto after = facts();
+    auto *mid = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(a.uc, intermediate));
+    CHECK(mid != nullptr);
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < bytes; ++i) {
+        wrong += !mid || mid->host[i] != (uint8_t)(in[i] + 1);
+        wrong += out[i] != (uint8_t)(in[i] + 2);
+    }
+    if (mid) mid->release();
+    CHECK_EQ(wrong, 0);
+    CHECK_EQ(barriers - startBarriers, 4);
+    CHECK_EQ(after.times.samples - before.times.samples, 2);
+    CHECK_EQ(after.copied_in - before.copied_in, bytes);
+    CHECK_EQ(after.copied_out - before.copied_out, bytes);
+    CHECK_EQ(after.mapped - before.mapped, 2 * bytes);
+    CHECK_EQ(procshim::readBytes - read, bytes);
+    CHECK_EQ(procshim::writtenBytes - written, bytes);
+    CHECK_EQ(after.invoke_traces - before.invoke_traces, 0);
+    CHECK_EQ(traces - lines, 0);
+    printf("   host graph: compared=%u wrong=%u copied_in=%llu copied_out=%llu mapped=%llu invoke_traces=%u "
+           "fake_compute_ns=%llu host_elapsed_ns=%lld\n", 2 * bytes, wrong,
+           (unsigned long long)(procshim::readBytes - read), (unsigned long long)(procshim::writtenBytes - written),
+           (unsigned long long)(after.mapped - before.mapped), traces - lines,
+           (unsigned long long)(cdsp->echoNs - compute), (long long)ns);
+}
+
 static void lifecycle() {
     const PfProcessFacts before = facts();
     CHECK(pf_process_serving());
@@ -1539,6 +1586,7 @@ int main(int argc, char **argv) {
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
         {"restartBeforeSend", restartBeforeSend}, {"directCopies", directCopies}, {"pendingMap", pendingMap},
+        {"transportGraph", transportGraph},
         {"shortages", shortages}, {"storm", storm}, {"noAddress", noAddress}, {"unconfirmedMemory", unconfirmedMemory},
     };
     for (const auto &c : cases) {

@@ -11,3 +11,8 @@ linux-sm8750-piano at 51d2821 (piano-v1.6.4) and qualcomm/fastrpc at
 8f59273 supply FastRPC wire, device-tree, SMMU and userspace ABI facts.
 They supply data only. The separate Darwin port records the Qualcomm
 headers it carries in tooling/native/fastrpc/UPSTREAM.
+
+The inline payload transfers in PianoFastrpcInline.h, buffer request locking,
+aggregate transfer counters and their transport fixtures are local Piano
+work under the same BSD-2-Clause-Patent licence. They use the existing
+Piano wire format, arena and descriptor lifetime rules.
