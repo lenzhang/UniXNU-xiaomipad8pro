@@ -365,24 +365,19 @@ static inline IOReturn NativeAdrenoPrepareMount(Blocked blocked,Refusal refusal,
         expired=!sleep();
     }
 }
-/* GPU hangs a process name may cause before its opens are refused for the rest of the boot (the culprit is the client range whose job
- * the CP stood in when the hang was detected, NativeAdrenoSubmit::halt). A830Recovery marks the GPU lost at the third recovery
- * within 60 s, and an app that hangs it every launch would take every process's GPU with it. The render server is never refused. */
-enum : unsigned {NativeAdrenoClientHangLimit=2};
 /* The open policy of ARCHITECTURE 4.13.4 and 6.2 for a GPU connection: a global device loss refuses it (a page fault never does);
- * limit (sheng-gpu-metal-opens, 0 = unlimited) caps the connections granted to one process name since its last healthy one; a name
- * whose jobs hung the GPU NativeAdrenoClientHangLimit times is refused (kIOReturnNotPermitted: its plugin then has no device and
- * Core Image no Metal context); there is no other per-process cap, only the places there are (NativeAdrenoPlaceMap::count). 0 = admit. */
-static inline IOReturn NativeAdrenoOpenRefusal(bool device_lost,unsigned limit,unsigned opens_so_far,unsigned hangs=0)
+ * limit (sheng-gpu-metal-opens, 0 = unlimited) caps the connections granted to one process name since its last healthy one; there is
+ * no other per-process cap, only the places there are (NativeAdrenoPlaceMap::count). Hangs are held against the connection that
+ * caused them (NativeAdrenoStatus::noteHang), never against a new one of the same name. 0 = admit. */
+static inline IOReturn NativeAdrenoOpenRefusal(bool device_lost,unsigned limit,unsigned opens_so_far)
 {
     if(device_lost)return NativeAdrenoReturnNotResponding;
-    if(hangs>=NativeAdrenoClientHangLimit)return NativeAdrenoReturnNotPermitted;
     if(limit && opens_so_far>=limit)return kIOReturnBusy;
     return kIOReturnSuccess;
 }
 /* One row of the publish shell's per-name table (native_adreno_client_log, NativeAdrenoPublish.cpp): the process name as the shell's
  * 20-byte buffer holds it, opens granted, refused, closes, the slot of its live connection (NativeAdrenoNoPlace: none), the highest GPU address its
- * mappings reached (MiB), its last refusal, the GPU hangs its jobs caused (NativeAdrenoClientHangLimit), and the opens since its last
+ * mappings reached (MiB), its last refusal, the GPU hangs its jobs caused (a record, no limit), and the opens since its last
  * healthy connection. */
 struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal, hangs, streak;};
 /* Whether a row holds name (compared as strncmp over the row's 20 bytes). */
@@ -396,9 +391,8 @@ static inline bool NativeAdrenoClientRecordIs(const NativeAdrenoClientRecord &ro
 }
 /* The row of a process name among count rows: its own, else the first unused one, else (every row used: every app may be a client
  * since 2026-10-30) the row of a name with no live connection (live(name) false: no connection or orphan holds a slot) and no hang,
- * the one with the fewest opens first, cleared for name. A row charged with hangs is never given up, so a name refused for its hangs
- * stays refused however many other names opened since (with no row at all its hangs were neither counted nor refused), nor is a row
- * of a live name. live() (the shell walks its places) is asked only with every row used: a name's own row, which every BoMap
+ * the one with the fewest opens first, cleared for name. A row charged with hangs is never given up, so the record of who hung
+ * the GPU stays whole however many other names opened since, nor is a row of a live name. live() (the shell walks its places) is asked only with every row used: a name's own row, which every BoMap
  * looks up under g.lock, and an unused one are found without it. Null only when every row is live or charged. rows is anything indexed
  * by a number (an array, the shell's growing table); the caller serialises it (the shell's g.lock). */
 template<class Rows,class Live>

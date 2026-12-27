@@ -12,13 +12,9 @@ inline constexpr size_t NativeAdrenoClientMaxObjects=16384;
  * (IOKit/IOReturn.h); host tests compare against these names, the kernel build checks them against IOReturn.h below. */
 static constexpr IOReturn NativeAdrenoReturnNotResponding=IOReturn(0xe00002edu);   /* kIOReturnNotResponding: the device is lost */
 static constexpr IOReturn NativeAdrenoReturnAborted=IOReturn(0xe00002ebu);          /* kIOReturnAborted: the connection is closing */
-static constexpr IOReturn NativeAdrenoReturnNotPermitted=IOReturn(0xe00002e2u);     /* kIOReturnNotPermitted: a name refused for hangs */
 #if defined(kIOReturnNotResponding) && defined(kIOReturnAborted)
 static_assert(NativeAdrenoReturnNotResponding==kIOReturnNotResponding && NativeAdrenoReturnAborted==kIOReturnAborted,
               "NativeAdreno status codes are IOReturn.h's");
-#endif
-#if defined(kIOReturnNotPermitted)
-static_assert(NativeAdrenoReturnNotPermitted==kIOReturnNotPermitted,"NativeAdreno status codes are IOReturn.h's");
 #endif
 /* The client ranges a recovery or a fault names (range r is the publish shell's place r), one entry per job. UniXNU-piano (2026-12-23,
  * W-091): it was a mask with one bit per place, which capped the places at 64. The jobs in flight are bounded by the ring
@@ -79,9 +75,10 @@ static inline constexpr NativeAdrenoRanges NativeAdrenoRangeBit(uint32_t range)
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
  * per connection. A page fault charges its address window. Hang replay pauses the connection owning the stalled job.
  * Device loss blocks all connections until recovery succeeds. A new connection starts with zero counts and an open status.
- * A connection whose jobs hang the GPU twice within NativeAdrenoHangWindowUs takes no more work, whatever recovers later: the recovery
- * after its next hang would be the third in that time, which is final for every process (A830RecoveryConfig). */
+ * A connection whose jobs hang the GPU NativeAdrenoHangLimit times, each within NativeAdrenoHangWindowUs of the last, takes no more
+ * work, whatever recovers later. The process may open a new one. */
 static constexpr uint64_t NativeAdrenoHangWindowUs=60000000;
+static constexpr unsigned NativeAdrenoHangLimit=3;
 struct NativeAdrenoStatusCounts {
     uint64_t faults;
     uint64_t suspends;
@@ -90,7 +87,8 @@ class NativeAdrenoStatus final {
     enum State : uint8_t {Open, RecoveryPending, Lost};
     uint64_t faults_=0,suspends_=0;
     State state_=Open;
-    uint64_t hang_us_=0;    /* the recovery owner's alone */
+    uint64_t hang_us_=0;    /* the recovery owner's alone, as hangs_ */
+    unsigned hangs_=0;
     bool barred_=false;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
@@ -104,8 +102,9 @@ public:
     /* One of its jobs hung the GPU. True: it takes no more work, and its jobs in flight are to be cancelled. */
     bool noteHang(uint64_t now_us)
     {
-        if(hang_us_ && now_us-hang_us_<NativeAdrenoHangWindowUs)__atomic_store_n(&barred_,true,__ATOMIC_RELEASE);
+        if(now_us-hang_us_>=NativeAdrenoHangWindowUs)hangs_=0;
         hang_us_=now_us;
+        if(++hangs_>=NativeAdrenoHangLimit)__atomic_store_n(&barred_,true,__ATOMIC_RELEASE);
         return __atomic_load_n(&barred_,__ATOMIC_RELAXED);
     }
     bool contextLost() const
@@ -227,8 +226,8 @@ void native_adreno_device_lost(uint32_t reason);
  * begin: no new submission reaches the ring (submitters wait, at most their 200 ms bound, then get Busy), new connections wait, and
  *        every connection with a job in flight gets faults += 1 (its jobs are lost), whatever the cause. Call it before halting GBIF.
  *        charge_culprit: the cause is one a client's job can produce (RBBM hang detect, CP_HW_ERROR, the software watchdog;
- *        A830FaultBlamesClient), so the process whose job the CP stood in (NativeAdrenoSubmit::halt) is charged one hang against
- *        NativeAdrenoClientHangLimit; a GMU, HFI, fenced-write, slumber, wake or self-test fault charges nobody.
+ *        A830FaultBlamesClient), so the process whose job the CP stood in (NativeAdrenoSubmit::halt) is charged one hang in
+ *        its row; a GMU, HFI, fenced-write, slumber, wake or self-test fault charges nobody.
  * discard releases legacy in-flight references after reset. end(true) records a suspend, reopens and reaps orphans under
  * the slot lock. end(false) publishes final loss and wakes waiters. */
 void native_adreno_recovery_begin(bool charge_culprit);
