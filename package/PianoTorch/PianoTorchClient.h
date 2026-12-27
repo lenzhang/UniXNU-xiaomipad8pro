@@ -1,13 +1,16 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The PianoTorch service's interface, header only (no link dependency): the names other code uses to reach it.
 //
-// From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "PianoTorch"; tooling/native/piano-torch):
+// From macOS (root or the console user, IORegistryEntrySetCFProperties on the service of class "PianoTorch"; tooling/native/piano-torch):
 //   "piano-torch-set"      a number: the lamp current in mA (0 = off; clamped to piano-torch-max-ma), or a boolean (true = on at
 //                          piano-torch-ma, false = off)
 //   "piano-torch-seconds"  optional, with an on: the auto-off time in seconds (default piano-torch-timeout, at most 1800)
 // Published on the service: "piano-torch" (the level), "piano-torch-survey" (level 1's summary line), "piano-torch-state" (one line:
 // "on 50 mA (2 x 25 mA, itarget 4), off in 287 s", "off (the time limit)", or "unavailable: <why>"), "piano-torch-lit" (boolean),
-// "piano-torch-ma" (the lamp current now, 0 when off).
+// "piano-torch-ma" (the lamp current now, 0 when off, kIOMessageServicePropertyChange on changes).
 //
 // From another driver (IOService::callPlatformFunction on the service, found by class name; never blocks on the PMIC):
 //   "PianoTorchSet"     param1 = mA (uintptr_t; 0 = off), param2 = seconds (0 = the default), param3 = the caller's name (a

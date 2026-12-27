@@ -48,3 +48,11 @@ Specifications only (no code, comment or table copied):
     `LICENSE` (Copyright (c) 2026 yzddmr6); its permission/disclaimer remains the provenance notice for these facts. The V4L2 close
     behaviour remains a required explicit-off guard.
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.
+
+Foreground production port, superseding the historical host-only comparison above:
+  yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/common/privilege/CallerPrivilege.h (c3fdbb9ff853100af1d4471143fb9e86842a22a2),
+  drivers/soc/torch/Sm8750Torch.cpp and Sm8750TorchClient.h (0d45a3ca0b1c706ce2630391a283fd5cd7fdd72e).
+  Caller privilege and current change notification adapted to PianoTorch. Upstream portions BSD-2-Clause-Patent,
+  copyright (c) 2026 Leo Zhang and (c) 2026 yzddMr6 and contributors. Local portions GPL-2.0-or-later.
+  See LICENSE.torch-upstream, LICENSE.project-upstream and UPSTREAM.torch with its sidecar.

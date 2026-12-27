@@ -1,3 +1,6 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Upstream portions above, local portions below. See UPSTREAM.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoTorch: piano's rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired channels together) for macOS 27,
 // native at EL1. Design, facts, the control path and the test plan: docs/drivers/torch.md. Facts and sources: FlashHw.h.
@@ -7,7 +10,7 @@
 //   piano-torch=2  the survey, then torch control: writes only to that peripheral, only the registers of TorchCore.h's
 //                  allowlist, each read back; a time limit (piano-torch-timeout), the module's own fault and over-temperature
 //                  bits, the SoC (PianoThermal) and battery (PianoPower) temperatures; off on system sleep and shutdown. Control:
-//                  an administrator's IORegistry property (tooling/native/piano-torch) or another driver's callPlatformFunction
+//                  root or the console user via an IORegistry property (tooling/native/piano-torch) or another driver's callPlatformFunction
 //                  (PianoTorchClient.h); piano-torch-test=S lights it once for S seconds at boot (the attended first test).
 // With piano-torch omitted or set to 0, the driver declines in probe() and maps nothing.
 // Other arguments: piano-torch-ma (default 400 mA total, 2 x 200 mA, the lamp current of an on without its own),
@@ -20,7 +23,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOUserClient.h>
+#include <IOKit/IOMessage.h>
+#include "CallerPrivilege.h"
 #include <libkern/libkern.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <kern/clock.h>
@@ -163,6 +167,7 @@ bool gReady;           // level 2 control is up (under gLock)
 bool gBootDiagnostic;  // the boot diagnostic owns the lamp until its final read-back (under gLock)
 bool gPowerJoined;
 bool gWorker, gStopping;
+unsigned gPublishedMa;  // under gLock
 char gState[128] = "starting";
 
 // The temperatures other drivers publish, looked up every 10 s until found (they never unload).
@@ -381,7 +386,10 @@ void publishState(IOService *self)
   self->setProperty(kPropertyState, gState);
   self->setProperty(kPropertyLit, gTorch.lit());
   self->setProperty(kPropertyMa, gTorch.ma(), 32);
+  const bool changed = gTorch.ma() != gPublishedMa;
+  gPublishedMa = gTorch.ma();
   IOLockUnlock(gLock);
+  if (changed) self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kPropertyMa));
 }
 
 void queueLocked(unsigned ma, unsigned seconds, const char *source)
@@ -449,6 +457,7 @@ bool PianoTorch::start(IOService *provider)
   gStopping = gBootDiagnostic = false;
   gTorch = {};
   gReq = {};
+  gPublishedMa = 0;
   gPort = {};
   gNextLookupMs = 0;
   strlcpy(gState, "starting", sizeof gState);
@@ -1041,7 +1050,7 @@ void PianoTorch::free()
   IOService::free();
 }
 
-// An administrator's request (IORegistryEntrySetCFProperties): "piano-torch-set" = mA (0 off) or a boolean, "piano-torch-seconds"
+// A request from root or the console user (IORegistryEntrySetCFProperties): "piano-torch-set" = mA (0 off) or a boolean, "piano-torch-seconds"
 // optional. Queued for the thread; the result is in "piano-torch-state".
 IOReturn PianoTorch::setProperties(OSObject *properties)
 {
@@ -1050,7 +1059,7 @@ IOReturn PianoTorch::setProperties(OSObject *properties)
   OSObject *set = d->getObject(kPropertySet);
   if (!set) return kIOReturnUnsupported;
   if (gArgs.level < 2 || !gLock) return kIOReturnUnsupported;
-  if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+  if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
   unsigned ma;
   if (OSNumber *n = OSDynamicCast(OSNumber, set)) ma = boundedRequest(n->unsigned64BitValue(), kHardMaxMa);
   else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? gArgs.ma : 0;
