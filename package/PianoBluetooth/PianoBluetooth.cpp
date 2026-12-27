@@ -67,6 +67,7 @@
 #include "Address.h"
 #include "qbt_transport.h"
 #include <sys/errno.h>
+#include <sys/random.h>
 #include "BtFirmware.h"
 #include "BtRpmh.h"
 #include "GeniUart.h"
@@ -1392,6 +1393,9 @@ void PianoBluetooth::resetTransportStream()
   gRxClampHave = 0;
   gSplitHave = fSplitSeen = 0;
   gStock.reset();
+  uint8_t address[6];
+  read_random(address, sizeof address);
+  gStock.seed(address);
   fTxDecoder.reset();
   fRxDecoder.reset();
   fLeMask.reset();

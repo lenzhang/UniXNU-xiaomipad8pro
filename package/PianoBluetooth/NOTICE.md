@@ -47,4 +47,8 @@ and tests/stock_h4_host.cpp, independently implemented for Piano
   breezeczz and yzddmr6. Origin: breezeczz/UniXNU-caihong
   53670d214535f8a69907c4aef3f140197b7024f6, package/PadBluetoothHciShim.inc.
   Piano uses its own tty, cold shutdown, scan credit tracking, codec evidence
-  and host tests. No donor source or test body is included.
+  and host tests. No donor source or test body is included. Taken from the
+  reference are protocol values and behavior: the return parameters of 0xfc79,
+  0xfc5a and 0xfdd0 01 17, the commands answered as already done, the answers
+  for erroneous data reporting, LE event mask bits 12 and 40, the limits of the
+  scan parameters and the replay of an advertising set's address.

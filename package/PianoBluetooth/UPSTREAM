@@ -131,4 +131,6 @@ Stock H4 protocol comparison (BSD-2-Clause-Patent, no source copied)
   Origin: breezeczz/UniXNU-caihong 53670d214535f8a69907c4aef3f140197b7024f6 package/PadBluetoothHciShim.inc)
   drivers/soc/bluetooth/Sm8750Bluetooth.cpp
   -> package/PianoBluetooth/{StockH4.h,HciH4.h,PianoBluetooth.cpp,tests/stock_h4_host.cpp}.
-  Original Piano framing, reply and scan state, conservative capabilities, cold reset and fixtures.
+  Original Piano framing, reply, scan and address state, codec query, cold reset and fixtures.
+  Protocol values and behavior of the reference: identity replies (0xfc79, 0xfc5a, 0xfdd0 01 17), local acknowledgements,
+  erroneous data reporting, LE event mask bits 12 and 40, scan limits, replay of an advertising set's address.
