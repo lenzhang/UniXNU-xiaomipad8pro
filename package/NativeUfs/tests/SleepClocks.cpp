@@ -306,9 +306,17 @@ void testIdempotencyAndUnmappedGcc ()
   MockHw hw2;
   State st2;
   const Io noGcc = hw2.makeIo (false, false, false);
-  assert (gate (noGcc, st2, true, &why));
-  assert (hw2.ops.empty () && !st2.active);
+  why = nullptr;
+  assert (!gate (noGcc, st2, true, &why));
+  assert (why != nullptr && std::strcmp (why, "UFS GCC is not mapped") == 0);
+  assert (std::strcmp (st2.failedName, "gcc") == 0 && hw2.ops.empty () && !st2.active && st2.gatedMask == 0);
+  // Nothing gated: ungate is a no-op. A state that needs the GCC page and has no mapping fails rather than pretending.
   assert (ungate (noGcc, st2, &why));
+  st2.active = true;
+  st2.gatedMask = 1U;
+  why = nullptr;
+  assert (!ungate (noGcc, st2, &why));
+  assert (why != nullptr && std::strcmp (why, "UFS GCC is not mapped") == 0 && st2.gatedMask == 1U);
   assert (hw2.ops.empty ());
 }
 

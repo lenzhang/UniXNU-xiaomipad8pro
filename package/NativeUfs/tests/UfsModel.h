@@ -498,6 +498,7 @@ static void reset (Fault f = Fault::None)
   gTestClocks = {};
   gTestClockStuck = 0;
   gTestClockRefused = false;
+  gTestClockNoGcc = false;
   for (auto &branch : ufs_sleep_clocks::kBranches) gTestGcc[branch.pageOff >> 2] = 1;   // as UEFI leaves them: enabled and running
   m.attrs[2] = 0x11;                 // bCurrentPowerMode: active
   reg (0x00) = (1U << 23) | 0x1f;   // CAP: auto-hibernate, 32 request slots

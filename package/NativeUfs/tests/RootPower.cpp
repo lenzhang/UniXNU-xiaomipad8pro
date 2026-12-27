@@ -287,6 +287,11 @@ static void sleepClocks ()
   assert (!hostSuspend () && gPower.abortKind == UfsAbort::Link && ufsCancelWanted (gPower.abortKind));
   assert (linesContain ("suspend 1: clock gate FAILED: UFS GCC clock did not halt") && m.exitCommands == 1);
   assertUp ();
+  // No GCC mapping: the nine clocks cannot be claimed gated; the suspend fails, the link comes back and the sleep is cancelled.
+  reset (); gTestClockNoGcc = true;
+  assert (!hostSuspend () && gPower.abortKind == UfsAbort::Link && ufsCancelWanted (gPower.abortKind));
+  assert (linesContain ("suspend 1: clock gate FAILED: UFS GCC is not mapped") && m.exitCommands == 1);
+  assertUp ();
   // A clock that does not come back at the wake: the panic, without one register read.
   reset ();
   assert (hostSuspend ());

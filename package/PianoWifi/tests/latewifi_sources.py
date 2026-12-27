@@ -15,6 +15,9 @@ from pathlib import Path
 
 LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
 FUNCTIONS = (
+    'bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)',
+    'void lockRelease(volatile uint32_t *word)',
+    'int hwVoteLock(void *, int take)',
     'unsigned wcnPutOwners(bool releaseForSleep = false)',
     'void dropChipOwners(bool releaseForSleep = false)',
     'bool fenceDmaWindow()',
@@ -26,6 +29,7 @@ FUNCTIONS = (
     'void linkTeardown()',
     '__attribute__((noinline)) void stopFirmwareScan(uint32_t id)',
     'bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt)',
+    'void parkRadio()',
 )
 # What this driver has since the change these tests came with, and what stands in for it in an older source.
 ADDED = (
@@ -38,6 +42,7 @@ ADDED = (
 REGIONS = (
     ('pianowifi::Msix gMsix;', '// WLAN_EN low and PERST# asserted: every way the radio goes off'),
     ("// ---- the ladder's thread's sleep ----", '// Level 4: the receiver opened at the controller'),
+    ('constexpr uint32_t kTag', 'bool lockAcquire'),
 )
 # name, the statement it begins with, the line it ends before, its signature, what comes first in it and what last
 PIECES = (

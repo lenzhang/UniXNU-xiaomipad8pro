@@ -133,13 +133,13 @@ inline bool gdscSet (const Io &io, bool isMemPhy, uint32_t off, bool collapse, u
 inline bool ungate (const Io &io, State &st, const char **why)
 {
   if (!st.active && !st.gatedMask && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed) return true;
-  if (!io.hasGcc) { st = State{}; return true; }
   uint32_t lastVal = 0;
   auto fail = [&] (const char *name, const char *reason) {
     st.failedName = name; st.failedReg = lastVal;
     if (why) *why = reason;
     return false;
   };
+  if (!io.hasGcc) return fail ("gcc", "UFS GCC is not mapped");
   if (st.phyGdscCollapsed) {
     if (!gdscSet (io, false, kPhyGdscPageOff, false, &lastVal)) return fail ("gcc_ufs_phy_gdsc", "gcc_ufs_phy_gdsc did not power up");
     st.phyGdscCollapsed = st.phyGdscVotableBusy = false;
@@ -168,8 +168,13 @@ inline bool ungate (const Io &io, State &st, const char **why)
 
 inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
 {
-  if (st.active || !io.hasGcc) return true;
+  if (st.active) return true;
   st = State{};
+  if (!io.hasGcc) {
+    st.failedName = "gcc";
+    if (why) *why = "UFS GCC is not mapped";
+    return false;
+  }
   uint32_t lastVal = 0;
   auto rollback = [&] (const char *name, uint32_t reg, const char *reason) {
     const char *undoWhy = nullptr;

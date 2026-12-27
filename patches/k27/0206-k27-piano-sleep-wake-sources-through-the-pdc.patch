@@ -30,11 +30,11 @@ ac71efbb86863bf91b3e5029f6abc9d68899e126 the one lock of the PMIC bus
 Piano's: the pins, the plug interrupt, latching before the baseline, the drivers' PMIC settings given back, the masking of other PMIC
 interrupts, the level bits the firmware leaves in the SPI configuration, the end of the arbiter's interrupt after a key wake.
 ---
- osfmk/arm64/piano_ipcc.h          |  59 +++
- osfmk/arm64/piano_pdc.h           | 200 ++++++++
- osfmk/arm64/piano_pm.c            | 766 +++++++++++++++++++++++++++---
- osfmk/arm64/piano_s2idle_policy.h |  22 +
- 4 files changed, 982 insertions(+), 65 deletions(-)
+ osfmk/arm64/piano_ipcc.h          |   59 ++
+ osfmk/arm64/piano_pdc.h           |  200 +++++++
+ osfmk/arm64/piano_pm.c            |  769 +++++++++++++++++++++++--
+ osfmk/arm64/piano_s2idle_policy.h |   22 +
+ 4 files changed, 985 insertions(+), 65 deletions(-)
  create mode 100644 osfmk/arm64/piano_ipcc.h
  create mode 100644 osfmk/arm64/piano_pdc.h
 
@@ -310,7 +310,7 @@ index 0000000..63e541b
 +
 +#endif /* _ARM64_PIANO_PDC_H_ */
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 22d2050..372b8df 100644
+index fc30298..49b9525 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -66,6 +66,11 @@
@@ -325,7 +325,7 @@ index 22d2050..372b8df 100644
  #include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
  #include <arm64/piano_idle_phase.h>            /* k27 0185 */
  #include <arm64/piano_guard_dump.h>            /* k27 0141 */
-@@ -1667,15 +1672,16 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
+@@ -1788,15 +1793,16 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
   *      in the sleep state's PSCI CPU_SUSPEND vote (or WFI) until released; it takes pending IPIs while the others park;
   *   2. freezes: every parked CPU acknowledges that it takes no more interrupts (a handshake IPI), so nothing else runs and
   *      nothing stamps a time any more; every polling thread stops (all piano drivers poll; nothing can wake them);
@@ -348,7 +348,7 @@ index 22d2050..372b8df 100644
   * anywhere in that path resets the tablet instead of leaving it dark (piano-sleep-wdt=0 turns this off). Since k27 0063 the
   * watchdog has one owner (machine_routines.c piano_watchdog_*): this path holds it from the entry to the end of the wake
   * window, and the loop pings it whoever holds it (0056's piano-reset-after, 0063's piano-boot-guard), as their thread calls
-@@ -1707,8 +1713,10 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
+@@ -1828,8 +1834,10 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
  #define PIANO_TLMM              0x0F100000ULL
  #define PIANO_GICD              0x16000000ULL
  #define PIANO_GICD_RWP          (1u << 31)
@@ -361,7 +361,7 @@ index 22d2050..372b8df 100644
  
  static bool piano_sleep_on;
  static uint32_t piano_sleep_state = 1;            /* piano-sleep-state: the deepest level while suspended (0 WFI .. 3 ss3) */
-@@ -1719,9 +1727,37 @@ static uint32_t piano_sleep_cur_max_s;            /* k27 0082: this suspend's (p
+@@ -1840,9 +1848,37 @@ static uint32_t piano_sleep_cur_max_s;            /* k27 0082: this suspend's (p
  static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
  static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
  
@@ -400,7 +400,7 @@ index 22d2050..372b8df 100644
  static volatile uint32_t *piano_hall, *piano_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
  static bool piano_sleep_hw_ready;
  static volatile uint32_t *piano_gicd;
-@@ -1741,7 +1777,7 @@ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
+@@ -1862,7 +1898,7 @@ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
  static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
  static int piano_sleep_last_reason;
  static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_polls, piano_sleep_last_spurious,
@@ -409,7 +409,7 @@ index 22d2050..372b8df 100644
  static uint64_t piano_sleep_reasons[12];
  static uint64_t piano_slept_abs;                  /* for the calendar at wake */
  static bool piano_slept_pending;
-@@ -1783,7 +1819,7 @@ piano_s2idle_last_reason(void)
+@@ -1904,7 +1940,7 @@ piano_s2idle_last_reason(void)
  	return piano_sleep_last_reason;
  }
  
@@ -418,7 +418,7 @@ index 22d2050..372b8df 100644
  
  static bool
  piano_spmi_done(volatile uint32_t *status, int spins)
-@@ -1837,6 +1873,137 @@ piano_spmi_apid(uint32_t ppid)
+@@ -1958,6 +1994,137 @@ piano_spmi_apid(uint32_t ppid)
  	return found;
  }
  
@@ -556,7 +556,7 @@ index 22d2050..372b8df 100644
  /* The charger PMIC's Type-C block (UniXNU-piano package/PianoPower/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
   * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
  static int
-@@ -1872,6 +2039,41 @@ piano_typec_find(void)
+@@ -1993,6 +2160,41 @@ piano_typec_find(void)
  	return piano_spmi_apid((7u << 8) | (typec >> 8));
  }
  
@@ -598,7 +598,7 @@ index 22d2050..372b8df 100644
  static void
  piano_sleep_hw_setup(void)
  {
-@@ -1880,16 +2082,31 @@ piano_sleep_hw_setup(void)
+@@ -2001,16 +2203,31 @@ piano_sleep_hw_setup(void)
  	}
  	piano_sleep_hw_ready = true;
  	piano_gicd = (volatile uint32_t *)ml_io_map(PIANO_GICD, 0x1000);
@@ -633,7 +633,7 @@ index 22d2050..372b8df 100644
  			}
  		} else {
  			printf("piano-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
-@@ -1897,19 +2114,35 @@ piano_sleep_hw_setup(void)
+@@ -2018,19 +2235,35 @@ piano_sleep_hw_setup(void)
  	}
  	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_HALL * 0x1000ULL, 0x1000);
  	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
@@ -676,7 +676,7 @@ index 22d2050..372b8df 100644
  {
  	uint8_t rt, again, port[6];
  	if (piano_usbin_apid < 0 || piano_spmi_read(piano_usbin_apid, 0x10, &rt, 1) != 0 || rt == 0xff) {
-@@ -1924,6 +2157,7 @@ piano_supply_read(const struct piano_pm_wake *base, uint8_t *level)
+@@ -2045,6 +2278,7 @@ piano_supply_read(const struct piano_pm_wake *base, uint8_t *level)
  			}
  			if (!(port[5] & 1) || !(port[0] & 0x0e)) {
  				*level = 0;
@@ -684,7 +684,7 @@ index 22d2050..372b8df 100644
  				return true;
  			}
  		}
-@@ -1936,26 +2170,229 @@ piano_supply_read(const struct piano_pm_wake *base, uint8_t *level)
+@@ -2057,26 +2291,232 @@ piano_supply_read(const struct piano_pm_wake *base, uint8_t *level)
  	return true;
  }
  
@@ -861,6 +861,9 @@ index 22d2050..372b8df 100644
 +	}
 +	if ((piano_wake_pon.armed || piano_wake_rtc.armed || piano_wake_usbin.armed) &&
 +	    !piano_pdc_line_open(PIANO_PDC_SPMI_INTID, PIANO_PDC_SPMI_PIN, PIANO_PDC_LEVEL_HIGH, false)) {
++		if (piano_wake_rtc.armed) {
++			piano_rtc_alarm_off();
++		}
 +		piano_spmi_wake_disarm(&piano_wake_pon);
 +		piano_spmi_wake_disarm(&piano_wake_rtc);
 +		piano_spmi_wake_disarm(&piano_wake_usbin);
@@ -922,7 +925,7 @@ index 22d2050..372b8df 100644
  	/* k27 0186: the keyboard's latch first, so that the hall reading that judges its edge is the later one */
  	const uint32_t kbd = (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0;
  	const uint32_t hall = (b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) ? piano_hall[1] : 0;
-@@ -2152,7 +2589,6 @@ piano_park_signal(uint32_t mask)
+@@ -2273,7 +2713,6 @@ piano_park_signal(uint32_t mask)
  /* ---- the system state over this boot's suspends ---- */
  static uint64_t piano_ss3_asked, piano_ss3_entered, piano_ss3_denied, piano_ss3_rejected, piano_ss3_ticks;   /* the suspends' loops */
  static uint64_t piano_sleep_last_ss3_asked;       /* the last suspend's loop: polls that chose ss3 */
@@ -930,7 +933,7 @@ index 22d2050..372b8df 100644
  
  /* ---- the boot CPU's loop ---- */
  
-@@ -2223,15 +2659,34 @@ piano_gicd_enable(unsigned word, uint32_t bits, void *ctx __unused)
+@@ -2344,15 +2783,34 @@ piano_gicd_enable(unsigned word, uint32_t bits, void *ctx __unused)
  	return piano_gicd_rwp() && (piano_gicd[0x100 / 4 + word + 1] & bits) == bits;
  }
  
@@ -969,7 +972,7 @@ index 22d2050..372b8df 100644
  		return id;
  	}
  	id = (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffff);
-@@ -2242,8 +2697,13 @@ piano_take_pending(bool *ipi)
+@@ -2363,8 +2821,13 @@ piano_take_pending(bool *ipi)
  		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
  		__builtin_arm_isb(ISB_SY);
  	}
@@ -985,7 +988,7 @@ index 22d2050..372b8df 100644
  	if (piano_intid_ipi(id)) {
  		*ipi = true;
  	}
-@@ -2251,41 +2711,171 @@ piano_take_pending(bool *ipi)
+@@ -2372,41 +2835,171 @@ piano_take_pending(bool *ipi)
  	return id;
  }
  
@@ -1171,7 +1174,7 @@ index 22d2050..372b8df 100644
  		uint32_t id = piano_take_pending(ipi);
  		if (id == PIANO_INTID_VTIMER) {
  			piano_sleep_last_polls++;
-@@ -2293,15 +2883,60 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+@@ -2414,15 +3007,60 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
  			piano_sleep_last_spurious++;
  		} else if (piano_intid_ipi(id)) {
  			piano_sleep_last_ipis++;
@@ -1235,7 +1238,7 @@ index 22d2050..372b8df 100644
  }
  
  /* After a power key wake: until the key is up (at most 3 s), so that PianoInput sees no press and macOS no sleep request. */
-@@ -2957,11 +3592,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3082,11 +3720,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		    sched_first ? ": the loop's timer (reason rtc)" : timer_s == sched_s ? ": the same time as the timer above, which keeps it" :
  		    ": after the timer above, which comes first");
  	}
@@ -1248,7 +1251,7 @@ index 22d2050..372b8df 100644
  	piano_rpmh_log("entry", n);
  	piano_soccp_gate_entry(n);   /* k27 0205 */
  
-@@ -3031,6 +3662,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3156,6 +3790,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		for (int i = 0; i < 10000 && os_atomic_load(&piano_parked, acquire) != 0; i++) {
  			delay(100);
  		}
@@ -1256,7 +1259,7 @@ index 22d2050..372b8df 100644
  		const int why = cancelled ? PIANO_WAKE_CANCELLED : PIANO_WAKE_ABORTED;
  		if (cancelled) {
  			printf("piano-sleep: suspend %u cancelled during the park by %s (%s): the CPUs released, nothing suspended\n", n,
-@@ -3066,8 +3698,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3191,8 +3826,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	 * empty or an older set at the system state, so a flush that could not be written leaves the loop at the cluster state. */
  	const bool flushed = piano_rpmh_flush_irqs_off();
  	piano_rpmh_capture_snap_irqs_off();
@@ -1266,7 +1269,7 @@ index 22d2050..372b8df 100644
  	uint32_t asked_again = 0;
  	if (loop_level == 3) {
  		asked_again = piano_rpmh_clusters_again(want, pc->cluster_mask);   /* every other cluster down before the system state */
-@@ -3075,6 +3706,8 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3200,6 +3834,8 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	const uint64_t ss3_entries0 = pc->entries[3], ss3_denied0 = pc->denied[3], ss3_rejected0 = pc->rejected[3],
  	    ss3_ticks0 = pc->ticks[3];
  
@@ -1275,7 +1278,7 @@ index 22d2050..372b8df 100644
  	/* 3. the loop */
  	bool ipi = false;
  	int reason = piano_s2idle_loop(&base, cdp, pc, loop_level, cnt0, &ipi);
-@@ -3085,6 +3718,9 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3210,6 +3846,9 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		reason = PIANO_WAKE_SCHED;
  	}
  	piano_rpmh_disarm_irqs_off();   /* k27 0205: before anything else runs */
@@ -1285,7 +1288,7 @@ index 22d2050..372b8df 100644
  	const uint64_t ss3_entered = pc->entries[3] - ss3_entries0, ss3_denied = pc->denied[3] - ss3_denied0,
  	    ss3_rejected = pc->rejected[3] - ss3_rejected0, ss3_ticks = pc->ticks[3] - ss3_ticks0;
  	if (reason == PIANO_WAKE_POWER_KEY) {
-@@ -3157,6 +3793,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -3282,6 +3921,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious\n", n, ms / 1000,
  		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
  	}
@@ -1296,7 +1299,7 @@ index 22d2050..372b8df 100644
  	piano_rpmh_log("wake", n);
  	piano_rpmh_log_tcs_snap(n);
  	const uint32_t soccp = piano_soccp_dstate();
-@@ -3294,7 +3934,6 @@ piano_sleep_init(void)
+@@ -3419,7 +4062,6 @@ piano_sleep_init(void)
  	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
  	PE_parse_boot_argn("piano-sleep-cancel", &piano_sleep_cancel_on, sizeof(piano_sleep_cancel_on));            /* k27 0064 */
  	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
@@ -1304,7 +1307,7 @@ index 22d2050..372b8df 100644
  	PE_parse_boot_argn("piano-sleep-sched", &piano_sleep_sched_on, sizeof(piano_sleep_sched_on));               /* k27 0088 */
  	if (piano_sleep_poll_ms < 20) {
  		piano_sleep_poll_ms = 20;
-@@ -3326,10 +3965,7 @@ piano_sleep_init(void)
+@@ -3451,10 +4093,7 @@ piano_sleep_init(void)
  		printf("piano-sleep: piano-sleep-cancel-test=%u: suspend %u is cancelled at its PreSleep by the kernel's test caller%s\n",
  		    piano_sleep_cancel_test, piano_sleep_cancel_test, piano_sleep_cancel_on == 1 ? "" : " (refused: piano-sleep-cancel=0)");
  	}
@@ -1347,6 +1350,3 @@ index de26aaf..c931c1d 100644
 +}
 +
  #endif /* PIANO_S2IDLE_POLICY_H */
--- 
-2.56.1
-

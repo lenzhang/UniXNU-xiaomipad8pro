@@ -8,6 +8,7 @@
 // that is lost or late shows in the time, and one nobody asked for in the count of wakes.
 //   python3 latewifi_sources.py $T/latewifi.inc && c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include -I$T latewifi_host.cpp
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,7 @@ static void IOSleep(unsigned ms)
   ++wakes;
   advance(ms);
 }
+static void IODelay(unsigned us) { clockMs += us / 1000; }
 namespace pianoirq {
 struct Waiter {
   uint32_t gen = 0;
@@ -103,6 +105,15 @@ static unsigned notes(const char *what)
   for (size_t i = transcript.find(what); i != std::string::npos; i = transcript.find(what, i + 1)) ++n;
   return n;
 }
+__attribute__((format(printf, 1, 2))) static void IOLog(const char *f, ...)
+{
+  char line[600];
+  va_list a;
+  va_start(a, f);
+  vsnprintf(line, sizeof line, f, a);
+  va_end(a);
+  transcript += line;
+}
 
 struct Machine {
   uint32_t cfg[2] = {}, io[2] = {};   // WLAN_EN, PERST#
@@ -112,6 +123,7 @@ struct Machine {
   unsigned powerUps = 0, railCuts = 0, cutsUnderPins = 0, windowsFreed = 0, freedLive = 0;
   unsigned quiesced = 0, quiescedLate = 0, pcieDowns = 0, pcieDownsLive = 0;
   bool firmware = true;
+  bool pcieDownFailed = false;        // pcieDownNow reports PCIe0 not proven down
   int powerUpAnswer = 0;
 } machine;
 static bool wlanEnHigh() { return machine.io[0] & 3u; }
@@ -250,6 +262,19 @@ static void dsb() {}
 struct IOSimpleLock { bool held = false; };
 using IOInterruptState = bool;
 using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnUnsupported = 0xe00002c7, kIOReturnNotReady = 0xe00002d8;
+namespace pianopower {
+unsigned cancelCalls;
+const char *cancelWho = nullptr, *cancelWhy = nullptr;
+inline IOReturn cancelSystemSleep(const char *who, const char *why)
+{
+  ++cancelCalls;
+  cancelWho = who;
+  cancelWhy = why;
+  return kIOReturnSuccess;
+}
+}
+extern "C" { volatile uint32_t sm8750_gcc_vote_owner = 0; }
 static IOSimpleLock msiLock;
 static struct { uint32_t lo, hi, enable, mask, status; } receiver;
 static void msixDeliver();
@@ -305,10 +330,11 @@ static void chipQuiesce()
   ++machine.quiesced;
   if (machine.linkUp && !wlanEnHigh()) ++machine.quiescedLate;
 }
-static void pcieDownNow()
+static bool pcieDownNow()
 {
   ++machine.pcieDowns;
   if (wlanEnHigh() || (machine.io[1] & 3u) || machine.linkUp || machine.smmuBusy) ++machine.pcieDownsLive;
+  return !machine.pcieDownFailed;
 }
 static bool sleepRailReleaseEnabled() { return gArgs.sleepOff == 2 && (gArgs.sleepRelease || gArgs.wcnSleepRelease); }
 static bool scanPowerAvailable() { return !gUserControl.radioStop() && gWakes == gSleeps; }
@@ -479,6 +505,9 @@ static void begin()
   gDdrFloor = WifiDdrFloor{};
   gChipHeld = gIovaFenced = false;
   gDmaBuffer = nullptr;
+  pianopower::cancelCalls = 0;
+  pianopower::cancelWho = pianopower::cancelWhy = nullptr;
+  sm8750_gcc_vote_owner = 0;
   railState = pmuOwner = 0;
   gWcn.rails = railsOf(PianoWcnTagWifi);
   bluetooth = railsOf(PianoWcnTagBt);
@@ -1116,6 +1145,61 @@ static void quietOff()
   stopFirmwareScan(7);
   CHECK(clockMs - began == 3 + kSleepStepMs && notes("stop scan 7: sent") == 1);   // room at 3, seen by the next step
 }
+// PCIe0's power-down not proven (clocks/GDSC/clkref or absent mappings): the park cancels the sleep, chipDown reports failure.
+static void pcieDownNotProven()
+{
+  machine.pcieDownFailed = true;
+  unsigned cancels = pianopower::cancelCalls;
+  at(2000, systemSleep);
+  at(8000, [cancels] { CHECK(pianopower::cancelCalls == cancels + 1 && gParkedFor == 1); });
+  at(10000, systemWake);
+  const int64_t w = restart();
+  CHECK(w > 0 && clockMs == 10000 && gParkedFor == 1 && pianopower::cancelCalls == cancels + 1);
+  CHECK(pianopower::cancelWho && std::string(pianopower::cancelWho) == "PianoWifi");
+  // With a held chip, pciePowerDown's result reaches chipDown (no park is marked while PCIe0 is not proven down).
+  pass(8, false);
+  CHECK(gChipHeld && wlanEnHigh());
+  machine.pcieDownFailed = true;
+  CHECK(!chipDown(&driver, power, opt));
+  CHECK(machine.pcieDowns >= 2);
+  machine.pcieDownFailed = false;
+  CHECK(chipDown(&driver, power, opt));
+  CHECK(machine.pcieDowns >= 3);
+}
+// The ladder did not park within 3.5 s: the sleep is cancelled before the acknowledgement for this sleep's number only.
+static void parkTimeoutCancels()
+{
+  gSleeps = 1;
+  gWakes = 0;
+  gParkedFor = 0;
+  unsigned cancels = pianopower::cancelCalls;
+  parkRadio();
+  CHECK(pianopower::cancelCalls == cancels + 1 && clockMs == 4500);
+  CHECK(pianopower::cancelWho && std::string(pianopower::cancelWho) == "PianoWifi");
+  gParkedFor = 1;   // parked for this sleep: no cancel
+  cancels = pianopower::cancelCalls;
+  parkRadio();
+  CHECK(pianopower::cancelCalls == cancels);
+  gSleeps = 2;      // parked for an older sleep only: this sleep timed out
+  cancels = pianopower::cancelCalls;
+  parkRadio();
+  CHECK(pianopower::cancelCalls == cancels + 1);
+  gSleeps = 3;      // woken before the park: no cancel
+  gWakes = 3;
+  cancels = pianopower::cancelCalls;
+  parkRadio();
+  CHECK(pianopower::cancelCalls == cancels);
+}
+// A GCC vote lock held 50 ms: hwVoteLock reports it and owns nothing, so no vote RMW runs without the word.
+static void voteLockTimeout()
+{
+  sm8750_gcc_vote_owner = 0x5555;
+  CHECK(hwVoteLock(nullptr, 1) == -EBUSY);
+  CHECK(sm8750_gcc_vote_owner == 0x5555 && notes("not taken") == 1);
+  sm8750_gcc_vote_owner = 0;
+  CHECK(hwVoteLock(nullptr, 1) == 0 && sm8750_gcc_vote_owner == kTag);
+  CHECK(hwVoteLock(nullptr, 0) == 0 && sm8750_gcc_vote_owner == 0);
+}
 
 int main()
 {
@@ -1151,6 +1235,9 @@ int main()
     {"an interrupt lost, and one late, in the bring-up", interruptLost},
     {"the router's hello and a channel's start by their events", routerStarts},
     {"mode OFF, the teardown and a scan's stop by their interrupts", quietOff},
+    {"PCIe0 not proven down: the park cancels the sleep", pcieDownNotProven},
+    {"the 3.5 s park timeout cancels before the acknowledgement", parkTimeoutCancels},
+    {"the vote lock held for 50 ms: error and no writes", voteLockTimeout},
   };
   for (const auto &s : scenarios) {
     scenarioFailures = 0;

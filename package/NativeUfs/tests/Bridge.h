@@ -144,10 +144,11 @@ static ufs_sleep_clocks::State gTestClocks;
 static uint32_t gTestGcc[0x400];
 static uint32_t gTestClockStuck;     // a branch (its page offset) that never comes on
 static bool gTestClockRefused;       // the gate reports a failure after its rollback
+static bool gTestClockNoGcc;         // the GCC page is not mapped (gPowerGcc == 0)
 static ufs_sleep_clocks::Io testClockIo ()
 {
   ufs_sleep_clocks::Io io;
-  io.hasGcc = true;
+  io.hasGcc = !gTestClockNoGcc;
   io.gccRead = [] (void *, uint32_t off) { return gTestGcc[off >> 2]; };
   io.gccWrite = [] (void *, uint32_t off, uint32_t v) {
     const bool on = (v & 1) && off != gTestClockStuck;

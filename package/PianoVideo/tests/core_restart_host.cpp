@@ -42,7 +42,19 @@ int IOLockSleep(IOLock *, void *, int)
 [[maybe_unused]] void IOLockWakeup(IOLock *, void *, bool) { CHECK(lockDepth == 1); ++lockWakes; }
 using IOReturn = int;
 class IOService;
-namespace pianopower { enum : unsigned long { kOff = 0, kOn = 1 }; constexpr IOReturn kAckNow = 0; }
+namespace pianopower {
+enum : unsigned long { kOff = 0, kOn = 1 };
+constexpr IOReturn kAckNow = 0;
+unsigned cancelCalls;
+const char *cancelWho, *cancelWhy;
+inline IOReturn cancelSystemSleep(const char *who, const char *why)
+{
+  ++cancelCalls;
+  cancelWho = who;
+  cancelWhy = why;
+  return 0;
+}
+}
 struct PianoVideo { IOReturn setPowerState(unsigned long state, IOService *); } gDriver;
 #include "core_restart_lock.inc"
 
@@ -578,6 +590,7 @@ void systemSleep()
   const unsigned wakes = lockWakes;
   gDriver.setPowerState(pianopower::kOff, nullptr);
   CHECK(gSystemSleeping && w.core.residentCollapsed && w.hw.allOff() && w.hw.masked && w.hw.fw.authed && !w.core.life.failures);
+  CHECK(pianopower::cancelCalls == 0);
   unsigned reads = w.hw.reads, writes = w.hw.writes;
   whileAsleep = [&] {
     CHECK(w.hw.reads == reads && w.hw.writes == writes);
@@ -613,11 +626,21 @@ void systemSleep()
   CHECK(!w.core.residentCollapsed && w.core.pst.on && w.hw.count("scm auth") == 1);
   CHECK(!piano_video_native_close(d.sid));
 
-  // A busy firmware keeps its core, and the interrupt comes back.
+  // A busy firmware keeps its core, and the interrupt comes back: the sleep is cancelled.
   w.hw.fw.wfi = w.hw.fw.idle = w.hw.fw.pcReady = false;
+  unsigned cancels = pianopower::cancelCalls;
   gDriver.setPowerState(pianopower::kOff, nullptr);
   CHECK(!w.core.residentCollapsed && w.core.pst.on && !w.hw.masked && !w.core.life.failures);
+  CHECK(pianopower::cancelCalls == cancels + 1 && pianopower::cancelWho && pianopower::cancelWhy);
   w.hw.fw.wfi = w.hw.fw.idle = true;
+  gDriver.setPowerState(pianopower::kOn, nullptr);
+  // Quiescence that fails leaves the core powered too: cancelled before the acknowledgement.
+  w.hw.handlerStays = true;
+  cancels = pianopower::cancelCalls;
+  gDriver.setPowerState(pianopower::kOff, nullptr);
+  CHECK(!w.core.residentCollapsed && w.core.pst.on && !w.hw.masked && !w.core.life.failures);
+  CHECK(pianopower::cancelCalls == cancels + 1);
+  w.hw.handlerStays = false;
   gDriver.setPowerState(pianopower::kOn, nullptr);
   allGone(w);
   finish(w, "a system sleep: the core collapsed, workers held off it, sessions resumed");

@@ -34,6 +34,7 @@ uint32_t piano_sleep_sched_last_kind(void);
 size_t piano_rpmh_tcs_format(char *buf, size_t len);
 size_t piano_sleep_format(char *buf, size_t len);
 void piano_cpuidle_start(void);
+void piano_cpuidle_enter(cpu_data_t *cdp);
 bool piano_emergency_on_battery(void);
 void host_startup_piano_cpuidle_init(void);
 void host_startup_piano_sleep_init(void);
@@ -493,11 +494,27 @@ static uint32_t aop_cx_active;           /* what the AOP last took from us */
 static unsigned active_sent;
 static uint32_t *stats;
 static uint32_t soccp = 0x8;
+/* A test's readback fault: the armed write to CMD_ENABLE of RSC_LAG_TCS reads the old word for 1000 reads (a sync write timeout). */
+static int rsc_lag_tcs = -1;
+static uint32_t rsc_lag_value, rsc_lag_old, rsc_lag_off;
+static unsigned rsc_lag_reads;
+static bool rsc_lag_nonzero;
+static bool cmddb_map_fail, cmddb_bad_magic;
+static int spi_mask_fail_intid = -1;
+static bool cpu_idle3;
 
 static void
 rsc_store(uint32_t off, uint32_t v)
 {
+	const uint32_t old = rsc[off / 4];
 	rsc[off / 4] = v;
+	if (rsc_lag_tcs >= 0 && off == TCS((uint32_t)rsc_lag_tcs, 0x2c) * 4u &&
+	    (rsc_lag_nonzero ? v != 0u : v == rsc_lag_value)) {
+		rsc_lag_old = old;
+		rsc_lag_off = off;
+		rsc_lag_reads = 1000;
+		rsc_lag_tcs = -1;
+	}
 	for (uint32_t t = 0; t < 7; t++) {
 		if (off / 4 == TCS(t, 0x24) && (v & (1u << 24)) != 0) {
 			if (t > 2) {
@@ -696,6 +713,9 @@ mmio(uint64_t pa, bool store, uint32_t v)
 		}
 		if (store) {
 			rsc_store(off, v);
+		} else if (rsc_lag_reads != 0 && off == rsc_lag_off) {
+			rsc_lag_reads--;
+			return rsc_lag_old;
 		}
 		return rsc[off / 4];
 	}
@@ -1104,11 +1124,17 @@ vm_offset_t
 io_map(uint64_t pa, vm_size_t size, unsigned flags, vm_prot_t prot, bool unmappable)
 {
 	(void)flags; (void)prot; (void)unmappable;
+	if (pa == 0x81C60000 && cmddb_map_fail) {
+		return 0;
+	}
 	uint8_t *b = (uint8_t *)map(pa, size, PROT_READ | PROT_WRITE);
 	static const struct { const char *name; uint32_t addr; } arc[] = {
 		{ "cx.lvl", ARC_CX }, { "mx.lvl", ARC_MX }, { "xo.lvl", ARC_XO }, { "mmcx.lvl", ARC_MMCX },
 	}, bcm[] = { { "MC0", BCM_MC0 }, { "SH0", BCM_SH0 }, { "SN0", BCM_SN0 } };
 	memcpy(b + 4, (const uint8_t[4]){ 0xdb, 0x30, 0x03, 0x0c }, 4);
+	if (pa == 0x81C60000 && cmddb_bad_magic) {
+		b[4] ^= 1u;
+	}
 	uint16_t *h = (uint16_t *)(void *)(b + 8);
 	const size_t base = 8 + 8 * 16 + 8;
 	h[0] = 3; h[1] = 0; h[2] = 0x400; h[3] = 4;
@@ -1183,6 +1209,9 @@ IOReturn
 armcpu_spi_mask(uint32_t id, bool masked)
 {
 	if (!attached[id]) {
+		return -1;
+	}
+	if (spi_mask_fail_intid >= 0 && !masked && (int)id == spi_mask_fail_intid) {
 		return -1;
 	}
 	gicd_enable[id / 32] = masked ? gicd_enable[id / 32] & ~(1u << (id % 32)) : gicd_enable[id / 32] | 1u << (id % 32);
@@ -1263,6 +1292,10 @@ boot(void)
 	arg("piano-sleep-rpmh", 1);                     /* the old kernel's; nothing reads it now */
 	arg("piano-llcc-island-live", 1);
 	arg("piano-sleep-sched", 1);
+	if (cpu_idle3) {
+		arg("piano-cpuidle", 3);
+		arg("piano-cpuidle-wake", 0);
+	}
 	host_startup_piano_llcc_init();
 	host_startup_piano_cpuidle_init();
 	host_startup_piano_sleep_init();
@@ -1812,12 +1845,150 @@ s_reserve(void)
 	woke("power-key", SEC(19), SEC(21));
 }
 
+static void
+e_disarm_lag(uint64_t v)
+{
+	(void)v;
+	rsc_lag_tcs = 3;
+	rsc_lag_value = 0u;
+	rsc_lag_nonzero = false;
+}
+
+/* k27 0205: a cmd-db that did not map (or seeded nothing) fails closed: no ss3 on firmware-era sets. */
+static void
+s_seed_map(void)
+{
+	cmddb_map_fail = true;
+	boot();
+	votes();
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	check(ss3_entries == 0, "cl5: no cmd-db mapping, no ss3");
+}
+
+static void
+s_seed_magic(void)
+{
+	cmddb_bad_magic = true;
+	boot();
+	votes();
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	check(ss3_entries == 0, "cl5: cmd-db seeding failed, no ss3");
+}
+
+/* k27 0205: a flush whose CMD_ENABLE sync write did not read back leaves the loop at cl5. */
+static void
+s_flush_sync(void)
+{
+	boot();
+	votes();
+	rsc_lag_tcs = 3;
+	rsc_lag_value = 0u;
+	rsc_lag_nonzero = true;
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	check(ss3_entries == 0, "cl5: the flush write did not read back");
+}
+
+/* A late A830 completion (the hardware finished after the trigger was left on): reaped, recorded, flushed. */
+static void
+late_tcs(uint32_t t, uint32_t addr, uint32_t data, uint32_t en)
+{
+	rsc[TCS(t, 0x28)] = 1;
+	rsc[TCS(t, 0x24)] = (1u << 16) | (1u << 24);
+	rsc[TCS(t, 0x20)] = en;
+	rsc[TCS(t, 0x2c)] = en;
+	rsc[CMD(t, 0, 0x38)] = addr;
+	rsc[CMD(t, 0, 0x3c)] = data;
+	rsc[0xd00 / 4] |= 1u << t;              /* IRQ_ENABLE */
+	rsc[(0xd00 + 4) / 4] |= 1u << t;        /* IRQ_STATUS: completed */
+}
+
+static void
+s_late_reap(void)
+{
+	boot();
+	votes();
+	late_tcs(1, ARC_CX, 9, 1);
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	cx_off(ss3_entries != 0, "the system state was entered");
+	check(rsc[TCS(1, 0x24)] == 0 && rsc[TCS(1, 0x2c)] == 0 && rsc[TCS(1, 0x20)] == 0 && (rsc[(0xd00 + 4) / 4] & 7u) == 0,
+	    "the late completion's TCS is idle and its IRQ_STATUS drained");
+	check(cx_stays ? aop_cx_active == 6 : aop_cx_active == 9, "the late vote is in the wake set");
+}
+
+static void
+s_late_irq(void)
+{
+	boot();
+	votes();
+	late_tcs(1, ARC_CX, 9, 0);              /* completed: CONTROL and IRQ_STATUS pending, CMD_ENABLE clear */
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	cx_off(ss3_entries != 0, "the system state was entered");
+	check(rsc[TCS(1, 0x24)] == 0 && rsc[TCS(1, 0x20)] == 0 && (rsc[(0xd00 + 4) / 4] & 7u) == 0,
+	    "CONTROL and IRQ_STATUS are drained before the flush");
+}
+
+/* k27 0205: a disarm that did not read back leaves the sets armed; the runtime idle holds ss3 to cl5 until the next flush. */
+static void
+s_disarm_ss3(void)
+{
+	cpu_idle3 = true;
+	boot();
+	votes();
+	at(now + SEC(15), e_disarm_lag, 0);
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	cx_off(ss3_entries != 0, "the system state was entered");
+	unsigned before = ss3_entries;
+	host_cpu[0].rtcPop = mach_absolute_time() + 10 * FRQ;
+	host_cpu[0].cpu_idle_pop = 0;
+	boot_processor.state = PROCESSOR_IDLE;
+	(void)armcpu_spi_mask(778, false);
+	pdc_cfg[1] |= 8u;
+	at(now + MS(50), e_power, 1);
+	piano_cpuidle_enter(&host_cpu[0]);
+	check(ss3_entries == before, "the runtime idle did not ask ss3 after a failed disarm");
+}
+
+/* k27 0206: the shared SPMI PDC line fails to open after the RTC alarm was programmed: the alarm is turned off before the disarm. */
+static void
+s_pdc_open_fail(void)
+{
+	spi_mask_fail_intid = 778;
+	boot();
+	votes();
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	spi_mask_fail_intid = -1;
+}
+
 static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "residency", s_residency }, { "short-plug", s_short_plug }, { "short-plug-at-entry", s_short_plug_at_entry },
 	{ "plug-dsp", s_plug_dsp }, { "unplug", s_unplug }, { "lid-reopens", s_lid_reopens }, { "lid-late", s_lid_late },
 	{ "rtc-carry", s_rtc_carry }, { "scheduled", s_scheduled }, { "concurrent", s_concurrent }, { "concurrent-plug", s_concurrent_plug }, { "short-press", s_short_press },
 	{ "keyboard", s_keyboard }, { "keyboard-closed", s_keyboard_closed }, { "foreign", s_foreign }, { "empty-line", s_empty_line },
 	{ "busy-tcs", s_busy_tcs }, { "driver-votes", s_driver_votes }, { "soccp", s_soccp }, { "denied", s_denied }, { "cancel", s_cancel }, { "record", s_record }, { "reserve", s_reserve },
+	{ "seed-map", s_seed_map }, { "seed-magic", s_seed_magic }, { "flush-sync", s_flush_sync },
+	{ "late-reap", s_late_reap }, { "late-irq", s_late_irq }, { "disarm-ss3", s_disarm_ss3 },
+	{ "pdc-open-fail", s_pdc_open_fail },
 };
 
 int
