@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Archive of the old TouchPace rules for the attend/desk image comparisons
 // in touch_host.cpp only. No driver includes this simulation.
+// Whether the loop reads at the busy pace (every announced frame at once): a contact or a gesture, the decoder learning, watchdog
+// frames, and (with gpio162's latch) the controller still active, until it has announced no frame for kQuietMs, as Ubuntu's IRQ
+// thread reads every frame the controller announces. The w49-r5u6 runs of 2026-12-06 (both pads): after a lift and kHoldMs the
+// controller went on scanning at ~100 Hz without waiting for reads; the rest pace's late reads landed mid-rewrite (~47 % bad
+// checksums), every bad frame dropped the forming contact, and the controller never went quiet again: touch dead.
+inline bool paceBusy(bool contact, bool learning, bool watchdog, bool latch, const Quiet &q)
+{
+  return contact || learning || watchdog || (latch && !q.quiet);
+}
 constexpr uint32_t kIdleReadMs = 50, kIdleReadMinMs = 20, kIdleReadMaxMs = 200;
 constexpr uint32_t kQuietIrqGuardMs = 1000;
 
