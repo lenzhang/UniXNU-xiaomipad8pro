@@ -354,7 +354,7 @@ static void settingsAndReopenTests()
   CHECK(g.configure(320, 240) && buildLayout(layout, g));
   peer.bind(g, layout);
   const Settings invalid[] = {
-      {.fps = 0}, {.fps = 61}, {.fps = 65536}, {.fps = UINT32_MAX},
+      {.fps = 0}, {.fps = 121}, {.fps = 65536}, {.fps = UINT32_MAX},
       {.bitrate = 0}, {.bitrate = 99999}, {.bitrate = 160000001}, {.bitrate = UINT32_MAX},
       {.gop = 0}, {.gop = 301}, {.gop = UINT32_MAX},
       {.frames = 0}, {.frames = 1}, {.frames = 121}, {.frames = UINT32_MAX},
@@ -564,7 +564,7 @@ static void timestampTests()
   CHECK(frameNs(0, 30) == 0 && frameNs(1, 30) == 33333333 && frameNs(2, 30) == 66666666 && frameNs(3, 30) == 100000000);
   CHECK(frameNs(1, 60) == 16666666 && frameNs(2, 60) == 33333333 && frameNs(3, 60) == 50000000);
   CHECK(frameNs(119, 30) == 3966666666 && frameNs(119, 60) == 1983333333 && frameNs(119, 1) == 119000000000);
-  for (uint32_t fps = 1; fps <= 60; ++fps) {
+  for (uint32_t fps = 1; fps <= kMaxFps; ++fps) {
     for (unsigned f = 0; f < 120; ++f) {
       const uint64_t timestamp = frameNs(f, fps);
       CHECK(frameIndex(timestamp, fps) == f);

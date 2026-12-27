@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Colour extension entries of the format description: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
+// Auto levels, Epba and colour extension entries: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
 #pragma once
-#include "../VideoDirectAttributes.h"
 #include "../VideoEncodeHEVC.h"
 #include "PianoVideoVTContract.h"
 
@@ -49,7 +48,7 @@ struct Message {
     if (!vtcontract::message(bytes, size) || be64(bytes + 40) || zeroUuid(h.uuid)) return false;
     if (h.type == cc("-enc")) {
       if (h.flags) return false;
-    } else if (!h.request || h.flags != (h.type == cc("Eemt") ? FlagGuestReply : FlagRequest)) return false;
+    } else if (!h.request || h.flags != ((h.type == cc("Eemt") || h.type == cc("Epba")) ? FlagGuestReply : FlagRequest)) return false;
     return true;
   }
   bool has(uint32_t key) const {
@@ -267,8 +266,37 @@ struct ProfileLevel {
   const char *name;
   uint32_t profile, level;
 };
+inline uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
+{
+  // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h) & ITU-T H.264 Table A-1:
+  // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16 (MaxMBPS 2,073,600), L6.0=17 (4K120).
+  const uint64_t mbs = ((uint64_t(w) + 15) / 16) * ((uint64_t(h) + 15) / 16);
+  const uint64_t mbps = mbs * (fps ? fps : 30);
+  if (mbs <= 3600 && mbps <= 108000) return 9;     // Level 3.1 (720p30)
+  if (mbs <= 8192 && mbps <= 245760) return 11;    // Level 4.0 (1080p30)
+  if (mbs <= 8704 && mbps <= 522240) return 13;    // Level 4.2 (1080p60)
+  if (mbs <= 36864 && mbps <= 983040) return 15;   // Level 5.1 (4K30)
+  if (mbs <= 36864 && mbps <= 2073600) return 16;  // Level 5.2 (4K60)
+  return 17;                                       // Level 6.0 (4K120)
+}
+
+inline uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
+{
+  // HFI HEVC level indices matching Sm8750VideoHEVC.h level():
+  // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
+  const uint64_t px = uint64_t(w) * uint64_t(h);
+  const uint64_t pps = px * (fps ? fps : 30);
+  if (px <= 983040ull && pps <= 33423360ull) return 4;   // Level 3.1 (720p30)
+  if (px <= 2228224ull && pps <= 66846720ull) return 5;  // Level 4.0 (1080p30)
+  if (px <= 2228224ull && pps <= 133693440ull) return 6; // Level 4.1 (1080p60)
+  if (px <= 8912896ull && pps <= 267386880ull) return 7; // Level 5.0 (4K30)
+  if (px <= 8912896ull && pps <= 534773760ull) return 8; // Level 5.1 (4K60)
+  return 9;                                              // Level 5.2
+}
+
+constexpr uint32_t AutoLevel = UINT32_MAX;
 constexpr ProfileLevel AvcProfileLevels[] = {
-  {"H264_Baseline_AutoLevel", AvcBaseline, Level50},
+  {"H264_Baseline_AutoLevel", AvcBaseline, AutoLevel},
   {"H264_Baseline_1_3", AvcBaseline, AvcLevel13},
   {"H264_Baseline_3_0", AvcBaseline, AvcLevel30},
   {"H264_Baseline_3_1", AvcBaseline, AvcLevel31},
@@ -279,8 +307,8 @@ constexpr ProfileLevel AvcProfileLevels[] = {
   {"H264_Baseline_5_0", AvcBaseline, Level50},
   {"H264_Baseline_5_1", AvcBaseline, AvcLevel51},
   {"H264_Baseline_5_2", AvcBaseline, AvcLevel52},
-  {"H264_ConstrainedBaseline_AutoLevel", AvcConstrainedBaseline, Level50},
-  {"H264_Main_AutoLevel", AvcMain, Level50},
+  {"H264_ConstrainedBaseline_AutoLevel", AvcConstrainedBaseline, AutoLevel},
+  {"H264_Main_AutoLevel", AvcMain, AutoLevel},
   {"H264_Main_3_0", AvcMain, AvcLevel30},
   {"H264_Main_3_1", AvcMain, AvcLevel31},
   {"H264_Main_3_2", AvcMain, AvcLevel32},
@@ -290,7 +318,7 @@ constexpr ProfileLevel AvcProfileLevels[] = {
   {"H264_Main_5_0", AvcMain, Level50},
   {"H264_Main_5_1", AvcMain, AvcLevel51},
   {"H264_Main_5_2", AvcMain, AvcLevel52},
-  {"H264_High_AutoLevel", AvcHigh, Level50},
+  {"H264_High_AutoLevel", AvcHigh, AutoLevel},
   {"H264_High_3_0", AvcHigh, AvcLevel30},
   {"H264_High_3_1", AvcHigh, AvcLevel31},
   {"H264_High_3_2", AvcHigh, AvcLevel32},
@@ -300,18 +328,25 @@ constexpr ProfileLevel AvcProfileLevels[] = {
   {"H264_High_5_0", AvcHigh, Level50},
   {"H264_High_5_1", AvcHigh, AvcLevel51},
   {"H264_High_5_2", AvcHigh, AvcLevel52},
-  {"H264_ConstrainedHigh_AutoLevel", AvcConstrainedHigh, Level50},
+  {"H264_ConstrainedHigh_AutoLevel", AvcConstrainedHigh, AutoLevel},
 };
 constexpr unsigned AvcProfileLevelCount = sizeof AvcProfileLevels / sizeof AvcProfileLevels[0];
 constexpr ProfileLevel HevcProfileLevels[] = {
-  {"HEVC_Main_AutoLevel", HevcMain, LevelHevc50},
-  {"HEVC_MainStill_AutoLevel", HevcMainStill, LevelHevc50},
+  {"HEVC_Main_AutoLevel", HevcMain, AutoLevel},
+  {"HEVC_MainStill_AutoLevel", HevcMainStill, AutoLevel},
   // Main10 joins only behind the live 10-bit gate (piano_video_enc_10bit).
-  {"HEVC_Main10_AutoLevel", HevcMain10, LevelHevc50},
+  {"HEVC_Main10_AutoLevel", HevcMain10, AutoLevel},
 };
 constexpr unsigned HevcProfileLevelCount = 2;   // without Main10
 
-// With no client ProfileLevel, use 8-bit AVC High 5.0 or HEVC Main 5.0.
+// Accept explicit HEVC levels as well as the SDK AutoLevel inventory.
+constexpr ProfileLevel FixedHevcLevels[] = {
+  {"HEVC_Main_3_1", HevcMain, 4}, {"HEVC_Main_4_0", HevcMain, 5}, {"HEVC_Main_4_1", HevcMain, 6},
+  {"HEVC_Main_5_0", HevcMain, 7}, {"HEVC_Main_5_1", HevcMain, 8}, {"HEVC_Main_5_2", HevcMain, 9},
+  {"HEVC_Main10_3_1", HevcMain10, 4}, {"HEVC_Main10_4_0", HevcMain10, 5}, {"HEVC_Main10_4_1", HevcMain10, 6},
+  {"HEVC_Main10_5_0", HevcMain10, 7}, {"HEVC_Main10_5_1", HevcMain10, 8}, {"HEVC_Main10_5_2", HevcMain10, 9},
+};
+// With no client ProfileLevel, use AVC High or HEVC Main at the picture's level.
 constexpr unsigned AvcDefaultProfileLevel = [] {
   for (unsigned i = 0; i < AvcProfileLevelCount; ++i)
     if (!__builtin_strcmp(AvcProfileLevels[i].name, "H264_High_AutoLevel")) return i;
@@ -367,6 +402,7 @@ struct ColorNames {
 };
 
 struct Hints {
+  uint32_t width = 0, height = 0;   // esta supplies the dimensions used for AutoLevel
   uint32_t bitrate = DefaultBitrate; // AverageBitRate target, bit/s, 0 = the encoder's choice
   uint32_t fpsMilli = 30000;         // ExpectedFrameRate x 1000
   uint32_t interval = 9;             // MaxKeyFrameInterval, 0 = no limit
@@ -380,8 +416,7 @@ struct Hints {
   uint32_t limitMs = 0;
   bool limitReal = false;
   ColorNames color;
-  uint8_t profile = 0;               // index into the codec's profile list (0 until the client stages one)
-  bool profileSet = false;
+  const ProfileLevel *profile = nullptr;   // entry in the static codec tables
 };
 
 enum class Kind : uint8_t { BitRate, FrameRate, Interval, IntervalDuration, Profile, Reorder, Temporal, RealTime,
@@ -462,11 +497,10 @@ inline void derive(const Hints &h, enc::Settings &s)
   s.rc = stagedRc(h);
   s.fastCq = h.realTime || h.speed;
   s.quality = h.qualitySet ? h.qualityPct : 0;
-  const unsigned index = h.profileSet && h.profile < profileLevelCount(s)
-                           ? h.profile : defaultProfileLevel(s.codec);
-  const auto &pl = profileLevel(s, index);
+  const auto &pl = h.profile ? *h.profile : profileLevel(s, defaultProfileLevel(s.codec));
   s.profile = pl.profile;
-  s.level = pl.level;
+  s.level = pl.level != AutoLevel ? pl.level : hevcSettings(s) ? autoHevcLevel(h.width, h.height, s.fps)
+                                                               : autoLevel(h.width, h.height, s.fps);
   s.tenBit = hevcSettings(s) && s.profile == enc::HevcMain10;
   s.transfer = s.tenBit ? hdrTransfer(h.color) : 0;
   s.primaries = s.transfer ? enc::PrimariesBt2020 : 0;
@@ -491,9 +525,7 @@ inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s,
   case Kind::Interval: return p.integer(h.interval);
   case Kind::IntervalDuration: return h.durationReal ? p.real(h.durationBits) : p.integer(h.intervalMs / 1000);
   case Kind::Profile: {
-    const unsigned index = h.profileSet && h.profile < profileLevelCount(s)
-                             ? h.profile : defaultProfileLevel(s.codec);
-    return p.string(profileLevel(s, index).name);
+    return p.string(h.profile ? h.profile->name : profileLevel(s, defaultProfileLevel(s.codec)).name);
   }
   case Kind::Reorder: return p.boolean(h.reorder);
   case Kind::Temporal: return p.boolean(h.temporal);
@@ -624,11 +656,13 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     break;
   case Kind::Profile: {
     if (!value.string(id, text, sizeof text)) return Parameter;
-    unsigned i = 0;
-    while (i < profileLevelCount(s) && strcmp(text, profileLevel(s, i).name)) ++i;
-    if (i == profileLevelCount(s)) return Parameter;
-    staged.profile = uint8_t(i);
-    staged.profileSet = true;
+    staged.profile = nullptr;
+    for (unsigned i = 0; i < profileLevelCount(s); ++i)
+      if (!strcmp(text, profileLevel(s, i).name)) staged.profile = &profileLevel(s, i);
+    if (!staged.profile && hevcSettings(s))
+      for (const auto &p : FixedHevcLevels)
+        if (!strcmp(text, p.name) && (p.profile != HevcMain10 || tenBitLane())) staged.profile = &p;
+    if (!staged.profile) return Parameter;
     break;
   }
   case Kind::ConstantBitRate:
@@ -674,7 +708,7 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     // (checked against the profile staged in this batch).
     const bool cavlc = !strcmp(text, "CAVLC");
     if (!cavlc && strcmp(text, "CABAC")) return Parameter;
-    if (cavlc && staged.profileSet && entropyCabac(s.codec, s.profile)) return Parameter;
+    if (cavlc && staged.profile && entropyCabac(s.codec, s.profile)) return Parameter;
     break;
   }
   case Kind::Primaries: case Kind::Transfer: case Kind::Matrix:
@@ -690,6 +724,9 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
   }
   auto native = s;
   derive(staged, native);
+  // Live FPS hints can change the GOP, but the current SPS keeps its AutoLevel.
+  if (started && (!staged.profile || staged.profile->level == AutoLevel) &&
+      (!h.profile || h.profile->level == AutoLevel)) native.level = s.level;
   if (!enc::admitted(native)) return Parameter;
   if (started) {
     if (!sameStream(native, s)) return ReadOnly;
@@ -699,14 +736,11 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
 }
 
 // esta: check the session envelope. Narrow admits active 1920x1080.
-// With wide codec support, the codecs stop at their framer's syntax bound
-// (AVC 4096x2160, HEVC 3840x2160 - the hevc::sps parser's own coded bound).
+// AVC and HEVC both carry DCI 4K, including 2176 coded HEVC rows.
 inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, enc::Geometry &out)
 {
   if (!enc::admittedDimension(codec, w, h)) return Parameter;
   if (w > enc::kStage1MaxWidth || h > enc::kStage1MaxHeight) return Parameter;   // stage 1's arena policy
-  const uint32_t maxW = codec == enc::CodecEncodeHevc ? 3840u : enc::kStage1MaxWidth;
-  if (w > maxW || h > enc::kStage1MaxHeight) return Parameter;
   enc::Geometry g;
   if (!g.configure(w, h, codec)) return Parameter;
   const bool narrow = w <= enc::kNarrowWidth && h <= enc::kNarrowHeight;
@@ -715,28 +749,31 @@ inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, en
   return 0;
 }
 
-inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false, bool direct = true)
+// A 4 KiB PlaneAlignment here forces VTPixelTransfer to copy ordinary 0x200-offset
+// sources. The direct path checks the actual locked allocation independently.
+inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false, bool hevc10 = false)
 {
-  int formats;
+  int supported[6];
+  unsigned n = 0;
   if (tenBit) {
-    const int supported[] = {p.integer(kX420), p.integer(kXF20)};
-    formats = p.array(supported, sizeof supported / sizeof *supported);
-  } else {
-    // CoreVideo accepts a format list and prefers 420v when unconstrained.
-    const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kf420), p.integer(kBgra)};
-    formats = p.array(supported, sizeof supported / sizeof *supported);
+    supported[n++] = p.integer(kX420);
+    supported[n++] = p.integer(kXF20);
   }
-  int keys[7] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};
-  int values[7] = {formats, p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
-  if (!direct) return p.dict(keys, values, 4);
-  const auto alignment = session::directAttributes(width, height, width, height, tenBit ? 10 : 8);
-  keys[4] = p.string("BytesPerRowAlignment");
-  keys[5] = p.string("PlaneAlignment");
-  keys[6] = p.string("ExtendedPixelsBottom");
-  values[4] = p.integer(alignment.bytesPerRowAlignment);
-  values[5] = p.integer(alignment.planeAlignment);
-  values[6] = p.integer(alignment.extendedPixelsBottom);
-  return p.dict(keys, values, 7);
+  supported[n++] = p.integer(k420v);
+  supported[n++] = p.integer(k420f);
+  if (!tenBit) {
+    supported[n++] = p.integer(kf420);
+    supported[n++] = p.integer(kBgra);
+    if (hevc10) {
+      supported[n++] = p.integer(kX420);
+      supported[n++] = p.integer(kXF20);
+    }
+  }
+  const int keys[] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
+                      p.string("BytesPerRowAlignment"), p.string("IOSurfaceProperties")};
+  const int values[] = {p.integer(width), p.integer(height), p.array(supported, n),
+                        p.integer(16), p.dict(nullptr, nullptr, 0)};
+  return p.dict(keys, values, 5);
 }
 
 class Atoms {

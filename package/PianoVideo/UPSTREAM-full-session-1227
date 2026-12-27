@@ -21,3 +21,19 @@ ae8ab0c391981b0595fc25b262af57fe7730cb72 four pipes, VBR and tests/enc_host.cpp
 vt/PianoVideoVTEncodeWire.h and tests/full_session_geometry_host.cpp.
 Retain Piano's guarded arena, existing AVC and Main10 LINE math, padded coded
 BIN sizes, VPSS on unequal dimensions and the live rate and GOP property ports.
+
+6a9c5ee23523422a3bcc84669dac3b2a227f62e5 vt/Sm8750VideoVTEncoder.h and vt/Sm8750VideoVTEncHost.cpp
+ccf606a77484399b5a5483711eadbf17411b1945 HEVC
+19da26d859772f3f2cf278840e3f463c271dd984 P010 and Main10
+4ff219bd14aca87554156293d5f848cc35ebe2de Epba, padded planes, levels and DCI
+99d859374a0ba14bcdd493947586e5d0def44692 contiguous copy
+0c8bb83170b84b7c7fe4770b738cc101bd4e5886 Sm8750Video rename
+1d544c9ea8af6ac7b9c7196338d3ae45d04c124f shared native core
+a0fef982cfc06e34dfe3259f71c6d2507975e9ae vt/Sm8750VideoVTHost.cpp multi-encoder lifetime
+c99d4f6e1c2477b2045036f7f126910bde5bb725 vt/Sm8750VideoVTContract.h plane validation
+Tests: tests/vt_enc_host.cpp and tests/vt_enc_host_session.cpp.
+-> VideoEncode.h, VideoEncodeContract.h, vt/PianoVideoVT{EncodeWire,Encoder,Contract}.h,
+tests/{vt_encode_host,full_session_vt_host}.cpp. Adapted to the existing Piano
+UUID list, per-client request IDs, native SID leases, surface mappings and pins.
+vt/Sm8750VideoVTContract.h and vt/Sm8750VideoVTHost.cpp retain the Leo Zhang
+copyright and Origin above. Shared integration is supplied for composition.

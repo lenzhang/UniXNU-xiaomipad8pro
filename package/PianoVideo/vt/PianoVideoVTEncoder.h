@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Copyright (c) 2026 Leo Zhang.
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// Epba request lifetime adapted from Sm8750VideoVTEncHost.cpp (UPSTREAM-full-session-1227).
 // Included by VTHost after the transport and IOSurface helpers. The worker is
 // the only encoder HFI caller. The session lock covers dispatch, queue writes
 // and ACK registration; it is dropped for surface copies and firmware waits.
@@ -21,7 +23,7 @@ struct EncoderSession {
   int fault = 0;
   enc::Settings settings;
   Hints hints;
-  uint32_t width = 0, height = 0;   // esta's active dimensions; the full geometry closes at reserve
+  uint64_t estaRequest = 0, epbaRequest = 0;
   enc::Geometry geometry;
   uint32_t sid = 0;
   uint64_t serial = 0;
@@ -176,7 +178,7 @@ struct EncoderSession {
     // The full geometry closes at reserve time: the rate control picks the stage
     // and the BIN size, and the 10-bit lane (Main10 + P010) doubles the raw stride.
     enc::Geometry next;
-    if (!next.configure(width, height, settings.codec, settings.rc, settings.tenBit, settings.fastCq)) return false;
+    if (!next.configure(geometry.width, geometry.height, settings.codec, settings.rc, settings.tenBit, settings.fastCq)) return false;
     if (geometry.rawBytes && (geometry.rawBytes != next.rawBytes || geometry.bitstreamBytes != next.bitstreamBytes))
       freeBuffers();
     geometry = next;
@@ -855,7 +857,7 @@ void abandonSession(Client *c, EncoderSession *s)
   reapAbandoned(c);
 }
 
-bool pixelAttributes(EncoderSession &s, bool tenBit);
+bool pixelAttributes(EncoderSession &s, bool tenBit, uint64_t request = 0);
 
 int propertyRequest(EncoderSession &s, const Message &m)
 {
@@ -936,14 +938,14 @@ int propertyRequest(EncoderSession &s, const Message &m)
   return sent ? 0 : Malfunction;
 }
 
-bool pixelAttributes(EncoderSession &s, bool tenBit)
+bool pixelAttributes(EncoderSession &s, bool tenBit, uint64_t request)
 {
   Plist *p = new Plist();
   if (!p) return false;
   uint8_t bytes[PixelAttributesMessageLimit];
   Writer w(bytes, sizeof bytes);
-  w.header(cc("Epba"), 0, s.uuid, 0);
-  w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, tenBit, piano_video_native_encoder_direct_enabled()));
+  w.header(cc("Epba"), request ? FlagHostRequest : 0, s.uuid, request);
+  w.plist(cc(",pba"), *p, attributes(*p, s.hints.width, s.hints.height, tenBit, s.isHevc() && tenBitLane()));
   const bool sent = s.send(w, bytes);
   delete p;
   return sent;
@@ -954,6 +956,17 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   const auto type = m.h.type;
   const auto request = m.h.request;
   auto answer = [&](int error) { return s.answer(type, request, error) ? 0 : Malfunction; };
+  if (type == cc("Epba")) {
+    // The selector cannot block waiting for another call on this client.
+    if (!s.estaRequest || s.epbaRequest != request || surfaces) return Parameter;
+    const auto *error = m.fixed(cc(",err"), cc("=s32"), 4);
+    const int status = error ? int32_t(be32(error)) : 0;
+    const uint64_t start = s.estaRequest;
+    s.estaRequest = s.epbaRequest = 0;
+    if (!s.answer(cc("esta"), start, status)) return Malfunction;
+    s.configured = !status;
+    return 0;
+  }
   if (type == cc("Eemt")) {
     const auto *error = m.fixed(cc(",err"), cc("=s32"), 4);
     auto &e = s.emission;
@@ -972,18 +985,21 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   switch (type) {
   case cc("esta"): {
     const auto *dimensions = m.fixed(cc(",vdi"), cc("=wxh"), 8);
-    if (s.configured) return answer(InvalidSession);
+    if (s.configured || s.estaRequest) return answer(InvalidSession);
     if (!dimensions) return answer(Parameter);
     enc::Geometry g;
     const int rc = admitDimensions(s.settings.codec, be32(dimensions), be32(dimensions + 4),
                                    s.isHevc() ? piano_video_native_wide_hevc() : piano_video_native_wide_avc(), g);
     if (rc) return answer(rc);
-    s.width = g.width;
-    s.height = g.height;
-    if (!pixelAttributes(s, s.settings.tenBit)) return answer(Malfunction);
-    const int answered = answer(0);
-    if (!answered) s.configured = true;
-    return answered;
+    s.geometry = g;
+    s.hints.width = g.width;
+    s.hints.height = g.height;
+    derive(s.hints, s.settings);
+    const uint64_t id = __atomic_fetch_add(&s.client->nextEncoderRequest, 1, __ATOMIC_RELAXED);
+    if (!pixelAttributes(s, s.settings.tenBit, id)) return answer(Malfunction);
+    s.estaRequest = request;
+    s.epbaRequest = id;
+    return 0;
   }
   case cc("epfr"):
     if (!s.configured) return answer(InvalidSession);
@@ -1038,6 +1054,11 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   }
   case cc("einv"):
     s.invalid = true;
+    if (s.estaRequest) {
+      const bool sent = s.answer(cc("esta"), s.estaRequest, InvalidSession);
+      s.estaRequest = s.epbaRequest = 0;
+      if (!sent) return Malfunction;
+    }
     if (!s.running) return answer(0);
     s.invalidateRequest = request;
     s.invalidateDeadline = nowMs() + EncoderSession::InvalidateMs;

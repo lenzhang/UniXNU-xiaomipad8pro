@@ -304,7 +304,7 @@ constexpr uint32_t kAvcMinDimension = 128, kHevcMinDimension = 96;
 constexpr uint32_t kStage1MaxWidth = 4096, kStage1MaxHeight = 2160;
 constexpr uint32_t kNarrowWidth = 1920, kNarrowHeight = 1080;
 constexpr uint64_t kMaxPixelCount = uint64_t(kSessionMaxMbpf) * 256;
-constexpr uint32_t kMinFps = 1, kMaxFps = 60, kMaxGop = 300, kMinBitrate = 100000, kMaxQuality = 100;
+constexpr uint32_t kMinFps = 1, kMaxFps = 120, kMaxGop = 300, kMinBitrate = 100000, kMaxQuality = 100;
 constexpr unsigned kMaxFrames = 120;
 constexpr uint64_t kNsPerSecond = 1000000000ULL;
 
@@ -415,7 +415,7 @@ struct Settings {
   bool tenBit = false, fullRange = false, fastCq = false;
 };
 
-// The native session's envelope: fps 1..60, RC VBR/CBR/CQ (OFF refused), the profile/level/entropy tables, bitrate at the
+// The native session's envelope: fps 1..120, RC VBR/CBR/CQ (OFF refused), the profile/level/entropy tables, bitrate at the
 // entropy clamp, CQ quality 0..100, CBR peak >= target (the setter clamps up). B-frames stay 0 (a documented refusal).
 constexpr bool admitted(const Settings &c)
 {

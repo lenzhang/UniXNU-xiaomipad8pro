@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// Active depth conversion adapted from Sm8750VideoVTEncoder.h (UPSTREAM-full-session-1227).
 // Shared copy and AVC framing for the bounded VT encoder. Callers supply stable,
 // CPU-readable source mappings and perform authorization and cache handoff.
 #pragma once
@@ -33,7 +35,19 @@ inline void copyBiPlanarInput(const InputView &src, uint8_t *raw, const Geometry
     const uint8_t *in = src.data + offset;
     // Let the platform memcpy handle alignment and wide transfers. The probe
     // packs each plane, but its UV origin differs from Iris's padded origin.
-    if (stride == rowBytes && g.stride == rowBytes) memcpy(out, in, rows * rowBytes);
+    if (isP010(src.format) != g.tenBit) {
+      // P010 stores the ten significant bits at the high end of each LE word.
+      const size_t samples = rowBytes / sampleBytes;
+      for (size_t row = 0; row < rows; ++row) {
+        auto *d = out + row * g.stride;
+        const auto *s = in + row * stride;
+        if (g.tenBit) {
+          for (size_t x = 0; x < samples; ++x) { d[2*x] = 0; d[2*x+1] = s[x]; }
+        } else {
+          for (size_t x = 0; x < samples; ++x) d[x] = s[2*x+1];
+        }
+      }
+    } else if (stride == rowBytes && g.stride == rowBytes) memcpy(out, in, rows * rowBytes);
     else {
       for (size_t row = 0; row < rows; ++row)
         memcpy(out + row * g.stride, in + row * stride, rowBytes);
@@ -167,10 +181,9 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
     const InputPlane planes[] = {src.planes[0], src.planes[1], src.planes[2]};
     return planarInputFits(planes, src.width, src.height, src.bytes);
   }
-  if (tenBit ? !isP010(src.format) || !valid420Dimensions(src.width, src.height)
-             : src.format != k420v && src.format != k420f) return false;
-  return src.planeCount == 2 &&
-         biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, tenBit ? 2 : 1, src.bytes);
+  const bool p010 = isP010(src.format);
+  return (p010 || src.format == k420v || src.format == k420f) && src.planeCount == 2 &&
+         biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, p010 ? 2 : 1, src.bytes);
 }
 
 // Stage only active samples into Iris RAW, with independently checked source
@@ -302,7 +315,9 @@ public:
       const uint8_t type = p[0] & 31;
       const bool reference = (p[0] & 0x60) != 0;
       if (type == 7) {
-        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, avc::kWide)) return {};
+        auto bounds = avc::kWide;
+        bounds.level = levelIdcFor(AvcLevel60);
+        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, bounds)) return {};
         const auto &s = incoming.s;
         if (bool(s.color & kColorFullRange) != fullRange || s.profile != profileIdc || s.level != levelIdc ||
             s.codedWidth != expected.codedWidth ||
