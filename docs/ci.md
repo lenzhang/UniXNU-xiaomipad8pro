@@ -397,8 +397,10 @@ skill and `FD-SHA256.txt` in a release are the complete whitelist — anything e
 ## The kext compile cache (ccache)
 
 `tooling/k27/build-native-kext.py` — the one place a kext object is compiled — routes the compiler through ccache when
-`ccache` is on PATH (the KC lane's kext loop recompiles every kext source on every run; ccache turns the unchanged ones
-into hits). `PIANO_CCACHE=0` disables the wrapper; a missing ccache leaves the plain compiler in place and says so. The
+`ccache` is on PATH and `PIANO_NO_CCACHE` is unset (the KC lane's kext loop recompiles every kext source on every run;
+ccache turns the unchanged ones into hits). The same rule (`tooling/pipeline/ccache.py`, `ccache.sh`) wraps the kernel
+(XNU `CCACHE=`), userland C builds and the Mesa/Direct meson compilers on macOS and Linux; `PIANO_NO_CCACHE=1` disables
+it everywhere; a missing ccache leaves the plain compiler in place and says so. The
 cache is bounded on the internal disk: `CCACHE_DIR` (default `~/Library/Caches/piano-ccache`) and `CCACHE_MAXSIZE`
 (default 20G), both caller-overridable. No sloppiness is set: the recipes' `-fapple-kext`, `-Xclang` and
 `--driver-mode=g++` flags hash as ordinary arguments. Each run zeroes ccache's counters before its sources and prints

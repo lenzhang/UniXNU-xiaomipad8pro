@@ -6,6 +6,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/probe.sh"
+. "$D/tooling/pipeline/ccache.sh"
 P=$D/tooling/metal/turnip-a830
 O=${TURNIP_BUILD_DIR:-$D/out/turnip-a830}
 MODE=${1:-}
@@ -163,8 +164,12 @@ if [ "$ICD_ARCH" = arm64 ]; then
   # The same weak lookup rewrite consumes the chained import table for both subtypes.
   LINK_FLAGS="${FLAGS%]}, '-Wl,-fixup_chains']"
 fi
-{ printf "[binaries]\nc = '%s'\ncpp = '%s'\nobjc = '%s'\nar = '%s'\nstrip = '%s'\npkg-config = '/usr/bin/false'\n" \
-    "$(tool clang)" "$(tool clang++)" "$(tool clang)" "$(tool ar)" "$(tool strip)"
+c_bin="'$(tool clang)'"; cpp_bin="'$(tool clang++)'"
+if [ -n "$piano_ccache" ]; then
+  c_bin="['$piano_ccache', '$(tool clang)']"; cpp_bin="['$piano_ccache', '$(tool clang++)']"
+fi
+{ printf "[binaries]\nc = %s\ncpp = %s\nobjc = %s\nar = '%s'\nstrip = '%s'\npkg-config = '/usr/bin/false'\n" \
+    "$c_bin" "$cpp_bin" "$c_bin" "$(tool ar)" "$(tool strip)"
   printf "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
   printf "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
   for k in c_args cpp_args objc_args; do echo "$k = $FLAGS"; done
@@ -259,6 +264,7 @@ FRONTEND_PATCHES=()
 for p in "$P"/frontend/*.patch; do [ -f "$p" ] && FRONTEND_PATCHES+=("$p"); done
 CXX=(xcrun clang++ -target arm64e-apple-macos14.0 -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
      -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
+if [ -n "$piano_ccache" ]; then CXX=("$piano_ccache" "${CXX[@]}"); fi
 if [ ${#FRONTEND_PATCHES[@]} -gt 0 ] || [ -f "$P/abort_reporter.mm" ]; then CXX+=(-fno-objc-msgsend-selector-stubs); fi
 # A change of the compile flags recompiles both objects.
 printf '%s\n' "$FRONTEND_ID" "${CXX[@]}" > "$O/plugin/flags.new"

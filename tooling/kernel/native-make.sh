@@ -4,6 +4,7 @@
 # Native make flags from the maintainer's k27-tree overlay. See UPSTREAM.
 set -euo pipefail
 
+. "$(cd "$(dirname "$0")" && pwd)/../pipeline/ccache.sh"
 mode=$1
 xnu=$2
 root=$3
@@ -38,7 +39,7 @@ make -C "$xnu" build SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837
   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,26.0" \
   RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 \
   BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${K27_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-10}" \
-  KDKROOT="$kdk" CFLAGS_EXTRA="$cflags" LD_KERNEL_ARCHIVES="$ld" XNU_EXTERNAL_KERNEL_ARCHIVES="$archives" \
+  KDKROOT="$kdk" CFLAGS_EXTRA="$cflags" LD_KERNEL_ARCHIVES="$ld" XNU_EXTERNAL_KERNEL_ARCHIVES="$archives" CCACHE="$piano_ccache" \
   "pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=1" "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1" \
   "copyio.o_CFLAGS_ADD=-march=armv8.1-a" "pcb.o_CFLAGS_ADD=-march=armv8.1-a" "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a" \
   XNU_KC_SEGADDRS="$segments" OBJROOT="$obj" SYMROOT="$root/sym" DSTROOT="$root/dst"

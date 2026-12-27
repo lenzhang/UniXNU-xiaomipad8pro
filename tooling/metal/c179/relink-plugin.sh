@@ -7,6 +7,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 . "$REPO/tooling/k27/probe.sh"
+. "$REPO/tooling/pipeline/ccache.sh"
 usage() {
   echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE [DIRECT-DYLIB TURNIP-ICD]" >&2
   echo "       $0 --no-vulkan-icd PREPARED-DIR DIRECT-DYLIB" >&2
@@ -104,6 +105,7 @@ mkdir -p "$O/plugin"
 
 CXX=(xcrun clang++ -target "$ARCH-apple-macos14.0" -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
      -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
+if [ -n "$piano_ccache" ]; then CXX=("$piano_ccache" "${CXX[@]}"); fi
 CXX+=(-fno-objc-msgsend-selector-stubs)
 if [ "$INSTALLED" = 1 ]; then
   CXX+=(-I "$P" -Wno-unguarded-availability-new)
@@ -168,13 +170,21 @@ if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   compile_file "$O/plugin/DirectMetal.mm" "$O/plugin/direct-metal.o" \
     -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis -Wno-objc-protocol-method-implementation
   EXTRA_OBJECTS+=("$O/plugin/direct-metal.o")
-  (
-    cd "$REPO/tooling/metal/direct-a830/present"
-    xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math -c \
-      DirectScanoutKernels.metal -o "$BUNDLE_STAGE/DirectScanoutKernels.air"
-  )
-  xcrun --sdk macosx metallib "$BUNDLE_STAGE/DirectScanoutKernels.air" \
-    -o "$BUNDLE/Contents/Resources/DirectScanoutKernels.metallib"
+  if [ -n "${PIANO_LAYER_SHADER_CACHE:-}" ] && [ -f "$PIANO_LAYER_SHADER_CACHE/DirectScanoutKernels.metallib" ]; then
+    cp -p "$PIANO_LAYER_SHADER_CACHE/DirectScanoutKernels.metallib" "$BUNDLE/Contents/Resources/DirectScanoutKernels.metallib"
+  else
+    (
+      cd "$REPO/tooling/metal/direct-a830/present"
+      xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math -c \
+        DirectScanoutKernels.metal -o "$BUNDLE_STAGE/DirectScanoutKernels.air"
+    )
+    xcrun --sdk macosx metallib "$BUNDLE_STAGE/DirectScanoutKernels.air" \
+      -o "$BUNDLE/Contents/Resources/DirectScanoutKernels.metallib"
+    if [ -n "${PIANO_LAYER_SHADER_CACHE:-}" ]; then
+      mkdir -p "$PIANO_LAYER_SHADER_CACHE"
+      cp -p "$BUNDLE/Contents/Resources/DirectScanoutKernels.metallib" "$PIANO_LAYER_SHADER_CACHE/"
+    fi
+  fi
 fi
 
 if [ "$PURE" = 0 ]; then
@@ -213,7 +223,9 @@ if [ "$INSTALLED" = 1 ]; then
   glcoreir=$REPO/tooling/metal/nam-ssbo-range/host/glcoreir
   compile_file "$glcoreir/GLCoreIRInProcess.mm" "$O/plugin/glcoreir-in-process.o"
   EXTRA_OBJECTS+=("$O/plugin/glcoreir-in-process.o")
-  xcrun clang++ -target arm64-apple-macos14.0 -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
+  glcc=(xcrun clang++)
+  if [ -n "$piano_ccache" ]; then glcc=("$piano_ccache" "${glcc[@]}"); fi
+  "${glcc[@]}" -target arm64-apple-macos14.0 -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
     -I "$P/frontend" -framework Foundation "$glcoreir/nam-gl-compiler.mm" -o "$(dirname "$EXE")/nam-gl-compiler"
 fi
 
