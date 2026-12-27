@@ -241,11 +241,12 @@ class NewUnitWithoutOurEnv(unittest.TestCase):
 
     def test_5_release_sealer_is_dev_only(self):
         # compose-step36p16.py (which needs PIANO_PAD{1,2}_SERIAL) seals the maintainer's reference-unit releases: no user
-        # document and no installer may call it.
+        # document and no installer may call it (docs/dev-build-paths.md is the s97 path inventory and names every release tool).
         r = subprocess.run(['git', 'grep', '-l', 'compose-step36p16', '--', 'docs', 'README.md', 'tooling/w49-ultimate-installer',
                             'tooling/persist', 'tooling/identity', 'tooling/adt', 'tooling/repro'], env=GIT_ENV,
                            capture_output=True, text=True, cwd=D)
-        self.assertEqual([p for p in r.stdout.split() if p != 'tooling/persist/test-new-unit-no-env.py'], [])
+        self.assertEqual([p for p in r.stdout.split()
+                          if p not in ('tooling/persist/test-new-unit-no-env.py', 'docs/dev-build-paths.md')], [])
 
 
 if __name__ == '__main__':
