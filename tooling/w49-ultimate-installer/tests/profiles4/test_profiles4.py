@@ -452,15 +452,19 @@ class RestorationTests(RunFixture):
         image.parent.mkdir()
         image.write_bytes(b"new")
         original = b"original"
+        steps = []
 
         def writer(action, args):
+            steps.append(action)
             backup = Path(args[args.index("--backup-dir") + 1]) / "esp.img"
             backup.write_bytes(original)
             return SimpleNamespace(returncode=0, stdout=f"ESP_WRITE_OK new={sha(b'new')} backup={backup} "
                                                         f"backup_sha={sha(original)}\n")
 
         run.run_writer = writer
+        run.check_live_memory = lambda: steps.append("memory")
         run.write_esp(image, sha(b"new"), None)
+        self.assertEqual((steps[0], len(steps)), ("memory", 2))        # the tablet's memory is checked before the write
         plan = json.loads((self.run_dir / "rollback.json").read_text())
         self.assertEqual((plan["pad"], plan["serial"], plan["sha"], plan["backup_sha"]),
                          ("third", SERIAL, sha(b"new"), sha(original)))
@@ -471,6 +475,19 @@ class RestorationTests(RunFixture):
         for change in ({"backup_sha": OLD}, {"sha": OLD}, {"pad": "fourth"}):
             with self.subTest(change=change), self.assertRaisesRegex(Stop, "checksum mismatch|different unit"):
                 run.rollback({**plan, **change})
+
+    def test_a_tablet_whose_memory_cannot_be_read_gets_no_write(self):
+        run = self.tablet
+        run.run = self.run_dir
+        run.repo = INSTALLER.parents[1]
+        image = self.root / "esp.img"
+        image.write_bytes(b"new")
+        run.run_writer = self.forbidden("run_writer")
+        for code, text in ((1, ""), (0, "bm90IGEgdHJlZQ==\n")):         # no answer; an answer that is no device tree
+            run.ms = lambda *args, **options: SimpleNamespace(returncode=code, stdout=text)
+            with self.subTest(code=code), self.assertRaisesRegex(Stop, "maintenance FDT|Live memory preflight failed"):
+                run.write_esp(image, sha(b"new"), None)
+        self.assertFalse((self.run_dir / "rollback.json").exists())
 
     def test_restoration_does_not_depend_on_the_memory_policy(self):
         """rollback() hands the backup to read_esp_image as a booted image, and restores the ESP before anything else."""
