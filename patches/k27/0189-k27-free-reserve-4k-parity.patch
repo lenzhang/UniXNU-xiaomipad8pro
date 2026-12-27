@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 14:10:00 +0800
+Subject: [PATCH] k27 0189: the compressor's free-page reserve in the bytes of a 16 KiB Mac
+
+k27 0123 gave the reserve, minimum and target limits of vm_page_free_reserve() the bytes they have on a Mac with
+16 KiB pages, and left COMPRESSOR_FREE_RESERVED_LIMIT at 128 pages: 512 KiB here, 2 MiB there. The compressor's
+wakeup threshold, the swap-out margin below vm_page_free_reserved, the ceiling of that reserve and every
+vm_page_free_reserve() step come from it. It is 512 pages on 4 KiB pages now.
+
+The limits of 0123 follow the page size alone: piano-vm-4k-free-limits goes.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: yzddmr6/onepluspad-2pro-macos 62ecd36f740fd610535bebbc7d6dd2e15dec9c8c
+  kernel/patches/xnu-12377.121.6/local/vm-scale-compressor-free-reserved-limit-4k-parity.patch (author snwct), and
+  ea05de26ac7b14c9d0ed3940ce61e9c1f7581666
+  kernel/patches/xnu-12377.121.6/local/vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch
+  (author yzddmr6; both read at 8ba1bacd308cd8c9f370867ffa0f331450a854c4), whose limits 0123 already has.
+
+---
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index ff15f45..39828da 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -442,6 +442,9 @@ extern void vm_compressor_kdp_teardown(void);
+ 
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
++#elif defined(__arm64__)
++/* Scale 16 KiB Apple Silicon's 128-page (2 MiB) reserve 4x on 4 KiB arm64. */
++#define COMPRESSOR_FREE_RESERVED_LIMIT          ((PAGE_SHIFT == 12) ? 512 : 128)
+ #else /* !XNU_TARGET_OS_OSX */
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          128
+ #endif /* !XNU_TARGET_OS_OSX */
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index cecc6ad..d43d1fd 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -164,7 +164,6 @@ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_scan_thread;
+ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_gc_thread;
+ sched_cond_atomic_t vm_pageout_gc_cond;
+ #if XNU_TARGET_OS_OSX
+-TUNABLE(bool, piano_vm_4k_free_limits, "piano-vm-4k-free-limits", true);
+ /* piano (k27 0137): the memory budgets as shares of max_mem (vm/piano_vm_budget.h); =0 keeps the numbers before it */
+ TUNABLE(bool, piano_vm_budget, "piano-vm-budget", true);
+ #endif
+@@ -4418,7 +4417,7 @@ vm_page_free_reserve(
+ 	 * Scale macOS page-count ceilings 4x on 4 KiB pages to match Apple Silicon 16 KiB
+ 	 * byte budgets (27 / 55 / 64 MiB) instead of shrinking to 6.6 / 13.7 / 15.6 MiB.
+ 	 */
+-	const unsigned int free_limit_scale = (piano_vm_4k_free_limits && PAGE_SHIFT == 12) ? 4u : 1u;
++	const unsigned int free_limit_scale = (PAGE_SHIFT == 12) ? 4u : 1u;
+ 	const unsigned int free_reserved_limit = VM_PAGE_FREE_RESERVED_LIMIT * free_limit_scale;
+ 	const unsigned int free_min_limit = VM_PAGE_FREE_MIN_LIMIT * free_limit_scale;
+ 	const unsigned int free_target_limit = VM_PAGE_FREE_TARGET_LIMIT * free_limit_scale;
