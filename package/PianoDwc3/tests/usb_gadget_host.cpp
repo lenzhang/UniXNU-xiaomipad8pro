@@ -606,7 +606,7 @@ static void scenario(unsigned P, bool net, bool quiet)
   for (unsigned p = 0; p < kPorts; ++p) {
     const unsigned out = physOf(bulkEp(p), false);
     if (p >= P) { CHECK(!h.eps[out].active && !(h.regs[DALEPENA] & 1u << out)); continue; }
-    CHECK(h.eps[out].active && h.trbType(out) == TRBCTL_NORMAL && trbResidual(h.trb(out)[2]) == Layout::kOutBytes);
+    CHECK(h.eps[out].active && h.trbType(out) == TRBCTL_NORMAL && trbResidual(h.trb(out)[2]) == 512u);
   }
   if (net) {   // the network function's notification endpoint (TX FIFO 7); its data interface is at alternate 0: no bulk pair
     const FakeHal::Cmd *n = h.last(CMD_SETEPCONFIG, kNetNotifyPhys);

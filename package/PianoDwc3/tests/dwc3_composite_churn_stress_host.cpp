@@ -567,9 +567,9 @@ struct Session {
     const auto console = payload(++serial, 'B', h.console.ring.size + 47);
     CHECK(h.console.put(console) == h.console.ring.size && h.console.ring.dropped == 47);
     std::string hidBlock;
-    while (hidBlock.size() < Layout::kOutBytes) hidBlock += "K 0 04\r\n";
+    while (hidBlock.size() < 512) hidBlock += "K 0 04\r\n";
     step();
-    for (unsigned i = 0; i < h.hidOut.ring.size / Layout::kOutBytes; ++i) {
+    for (unsigned i = 0; i < h.hidOut.ring.size / 512; ++i) {
       h.complete(kHidOut, hidBlock);
       step();
     }

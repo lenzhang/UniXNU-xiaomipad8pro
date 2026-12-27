@@ -291,8 +291,10 @@ public:
     if (!configured() || wedged_ || busSuspended()) return;
     for (unsigned p = 0; p < portCount; ++p) {
       const unsigned out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
-      if (!ep[out].busy && ep[out].configured && h->rxSpace(p) >= Layout::kOutBytes)
-        startXfer(out, Layout::portOff(p) + Layout::kOutOff, Layout::kOutBytes, dwc3::TRBCTL_NORMAL, false);
+      // One packet per OUT transfer, as Linux drivers/usb/gadget/function/u_serial.c: the host's cdc_acm sends no zero-length packet
+      // after a write that ends on a packet boundary, so a longer transfer would hold those bytes until the host's next write.
+      if (!ep[out].busy && ep[out].configured && h->rxSpace(p) >= ep[out].mps)
+        startXfer(out, Layout::portOff(p) + Layout::kOutOff, ep[out].mps, dwc3::TRBCTL_NORMAL, false);
       if (wedged_) return;
       if (!ep[in].busy && ep[in].configured) {
         const unsigned n = h->txFill(p, h->dma() + Layout::portOff(p) + Layout::kInOff, Layout::kInBytes);
