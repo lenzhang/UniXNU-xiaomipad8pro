@@ -14,6 +14,20 @@ bool render::RuntimeTrace::any_heap_capturing() { return false; }
 
 // The backend as far as an answer or an allocation needs it.
 constexpr uint64_t hostBufferLength = 0x1'8000'1000;
+static uint64_t hostAllocated;
+extern "C" int piano_render_buffer_allocate(piano_render_engine*, size_t bytes, piano_render_buffer** out)
+{
+    hostAllocated += bytes;
+    *out = reinterpret_cast<piano_render_buffer*>(new size_t(bytes));
+    return PIANO_RENDER_OK;
+}
+extern "C" void piano_render_buffer_destroy(piano_render_buffer* buffer)
+{
+    auto* bytes = reinterpret_cast<size_t*>(buffer);
+    hostAllocated -= *bytes;
+    delete bytes;
+}
+
 size_t render::DirectRenderEngine::max_buffer_length() const { return hostBufferLength; }
 uint32_t native::Engine::max_threadgroup_memory_length() const { return 32768; }
 render::DirectRenderEngine& render::unwrap(piano_render_engine*)
@@ -146,6 +160,19 @@ static void predicates()
         check([device supportsFeatureSet:MTLFeatureSet(10000 + i)] ==
               [device supportsFamily:i == 5 ? MTLGPUFamilyMac2 : MTLGPUFamilyMac1], "feature set %u and its Mac family differ", 10000 + i);
 }
+static void allocated()
+{
+    const auto before = [device currentAllocatedSize];
+    check(before == hostAllocated, "currentAllocatedSize %lu of %llu", before, hostAllocated);
+    auto one = allocateMetal(4096);
+    auto two = allocateMetal(65536);
+    const auto submission = two;   // what a command buffer in flight holds
+    check([device currentAllocatedSize] == before + 69632 && [device currentAllocatedSize] == hostAllocated, "two allocations");
+    one.reset();
+    two.reset();
+    check([device currentAllocatedSize] == before + 65536, "one is still in use");
+}
+
 int main()
 {
     @autoreleasepool {
@@ -163,6 +190,7 @@ int main()
         state.device = device;
         limits();
         predicates();
+        allocated();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         std::fflush(nullptr);
         std::_Exit(failures != 0);
