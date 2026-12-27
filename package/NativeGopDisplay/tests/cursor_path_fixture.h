@@ -161,6 +161,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
 
 struct NativeGopDisplay {
   struct SwapState {
+    bool conversionStale = false;
     gopdirect::LeaseStats leaseStats;
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopcompose::CursorHoldImage cursorHoldImage;
@@ -335,7 +336,16 @@ struct NativeGopDisplay {
     dpu.base = request.flip.surface;
     return kPianoDpuFlipShown;
   }
-  uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
+  uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *, bool &);
+  bool fGpuPresenterActive = false, produced = false;
+  unsigned conversions = 0;
+  bool compressedFlip(IOSurface *base, PianoDpuFlipRequest &r, PianoDpuCursorRequest *cursor = nullptr)
+  {
+    assert(base->lease.refs && base->format == gopcompose::kFormatBGRALossless && r.memory == &base->memory);
+    assert(!cursor || (cursor->flipFrame && cursor->producerComplete && cursor->frame.size == sizeof *cursor));
+    ++conversions;
+    return produced;
+  }
   bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
   const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *memory, bool *cached)
   {

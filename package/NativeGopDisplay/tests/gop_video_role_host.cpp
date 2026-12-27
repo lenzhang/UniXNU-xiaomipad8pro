@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I .. -I ../../PianoDpu gop_video_role_host.cpp -o /tmp/gop_video_role_host
-// The fullscreen-video role (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): classification, the capability keys with
-// the switch off (the values main always published) and on, the unshowable fallback, and the role-form swap.
+// Video role, capability publication and role-form swaps.
 #include "GopLayerRoles.h"
 #include "PianoDpuFlipClient.h"
 #include <cstdio>
@@ -18,14 +17,14 @@ constexpr Rect whole{0, 0, 3200, 2136}, window{100, 100, 1280, 720}, none{};
 
 static void testKinds()
 {
-  // Switch off: slotKind is the 6-argument function, whatever the format or destination.
+  // Single layer: slotKind is the 6-argument function, whatever the format or destination.
   for (unsigned slot = 0; slot < kLayers; ++slot) {
     CHECK(slotKind(slot, kFormat420v, 1920, 1080, kW, kH, false, whole) == slotKind(slot, kFormat420v, 1920, 1080, kW, kH));
     CHECK(slotKind(slot, kFormat420v, 1920, 1080, kW, kH, false, whole) == SlotKind::other);
     CHECK(slotKind(slot, kFormatBGRALossless, kW, kH, kW, kH, false, whole) == SlotKind::base);
     CHECK(slotKind(slot, kFormatBGRA, 64, 64, kW, kH, false, none) == SlotKind::cursor);
   }
-  // Switch on: base and cursor are unaffected (any destination), a fullscreen 420v in a pass-through slot is the video.
+  // Split layers: base and cursor are unaffected (any destination), a fullscreen 420v in a pass-through slot is the video.
   for (unsigned slot = 0; slot < kLayers; ++slot) {
     CHECK(slotKind(slot, kFormatBGRALossless, kW, kH, kW, kH, true, whole) == SlotKind::base);
     CHECK(slotKind(slot, kFormatBGRA, kW, kH, kW, kH, true, window) == SlotKind::base);
@@ -34,16 +33,13 @@ static void testKinds()
     const bool pass = slot >= kFirstPassThroughSlot;
     CHECK(slotKind(slot, kFormat420v, 1920, 1080, kW, kH, true, whole) == (pass ? SlotKind::video : SlotKind::other));
     CHECK(slotKind(slot, kFormat420v, 3200, 2136, kW, kH, true, whole) == (pass ? SlotKind::video : SlotKind::other));
-    // windowed, 420f and everything else stay `other`
-    CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, window) == SlotKind::other);
-    CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, Rect{0, 0, 3200, 2000}) == SlotKind::other);
-    CHECK(slotKind(slot, kFormat420f, 1920, 1080, kW, kH, true, whole) == SlotKind::other);
+    // Both ranges work in a window or fullscreen.
+    CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, window) == (pass ? SlotKind::video : SlotKind::other));
+    CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, Rect{0, 0, 3200, 2000}) == (pass ? SlotKind::video : SlotKind::other));
+    CHECK(slotKind(slot, kFormat420f, 1920, 1080, kW, kH, true, whole) == (pass ? SlotKind::video : SlotKind::other));
     CHECK(slotKind(slot, 'RGhA', 1920, 1080, kW, kH, true, whole) == SlotKind::other);
   }
-  CHECK(videoUnshowable(SlotKind::other, kFormat420v) && videoUnshowable(SlotKind::other, kFormat420f));
-  CHECK(!videoUnshowable(SlotKind::video, kFormat420v) && !videoUnshowable(SlotKind::other, kFormatBGRA) &&
-        !videoUnshowable(SlotKind::base, kFormat420v));
-  std::puts("GopLayerRoles video: fullscreen 420v is the video role, windowed/420f/low slots stay other, cursor and base unaffected");
+  std::puts("GopLayerRoles video: fullscreen and windowed 420v/420f take the video role, cursor and base unaffected");
 }
 
 constexpr YuvCapability kOn{true, false, true};
@@ -54,39 +50,7 @@ static void testCapability()
   constexpr YuvCapability main{false, true, true};
   static_assert(yuvCapability(false) == main);
   static_assert(yuvCapability(true) == kOn);
-  YuvState off;   // the default: switch 0
-  CHECK(!off.live() && off.capability() == main && !off.withdrawn());
-  // With the switch off nothing ever changes the keys, however many 420v show up.
-  for (int i = 0; i < 5; ++i) CHECK(!off.noteUnshowable());
-  CHECK(off.capability() == main && off.withdrawals() == 0 && off.unshowable() == 5);
-  YuvState on(true);
-  CHECK(on.live() && on.capability() == kOn);
-  // The first unshowable 420v withdraws the capability (the keys go back to main's), once; the role stays on.
-  CHECK(on.noteUnshowable() && on.withdrawn() && on.withdrawals() == 1 && on.capability() == main && on.live());
-  CHECK(!on.noteUnshowable() && on.withdrawals() == 1 && on.unshowable() == 2);
-  // The sysctl: a new decision. 1 re-enables after a withdrawal, 0 turns it off; an unchanged value changes no keys.
-  CHECK(on.set(true) && on.capability() == kOn && !on.withdrawn());
-  CHECK(!on.set(true));
-  CHECK(on.set(false) && on.capability() == main && !on.live());
-  CHECK(!on.set(false));
-  CHECK(off.set(true) && off.capability() == kOn);
-
-  // Compiled default contract (QuickTime windowed 420v regression): QuartzCore 27.3 AppleDisplay::update_display_limits()
-  // reads IOMFBYUVSupportKey / IOMFBYUV420UnSupported once in AppleDisplay::AppleDisplay and never re-reads IORegistry on
-  // runtime setProperty(), while detaching every 1:1 unscaled windowed '420v' movie when latched support is true and punching
-  // (0, 0, 0, 0) into '&BGA'. Until two-plane windowed '420v' hardware underlay exists, the compiled default must stay 0 so
-  // default boot answers {false, true, true} truthfully and CA composites windowed '420v' into '&BGA'.
-  CHECK(kPianoDpuYuvDefault == 0 && !pianoDpuYuvEnabled(kPianoDpuYuvDefault));
-  YuvState bootDefault(pianoDpuYuvEnabled(kPianoDpuYuvDefault));
-  const YuvCapability bootKeys = bootDefault.capability();
-  CHECK(!bootDefault.live() && bootKeys == main);
-  const bool caLatched420vDetach = bootKeys.support && !bootKeys.unsupported420;
-  constexpr Rect qt1080pWindow{640, 528, 1920, 1080};
-  const SlotKind detachedWindowKind =
-      slotKind(2, kFormat420v, 1920, 1080, kW, kH, bootDefault.live(), qt1080pWindow);
-  CHECK(videoUnshowable(detachedWindowKind, kFormat420v));
-  CHECK(!caLatched420vDetach);   // CA never detaches an unshowable windowed 420v on default boot
-  std::puts("GopLayerRoles video: switch 0 keys equal main's, compiled default keeps 420v in CA's composed base, sysctl re-decides");
+  CHECK(slotKind(2, kFormat420v, 1920, 1080, kW, kH, true, {640, 528, 1920, 1080}) == SlotKind::video);
 }
 
 static void testSwap()
@@ -131,8 +95,8 @@ static void testSwap()
 
 static void testJobs()
 {
-  // The job and pipeline objects keep their sizes (the display class is at its allocation limit).
-  static_assert(sizeof(Job) == 184 && sizeof(Pipeline) == 80, "Job and Pipeline keep their sizes");
+  // The two direct sources moved to SwapState. Their previous space covers both snapshots.
+  static_assert(sizeof(Job) + sizeof(Busy) <= 184 + 32 + 2 * sizeof(ScanoutSource) && sizeof(Pipeline) == 80);
   int desktop, video, video2, glyph, desktop2;
   Pipeline pipe;
   LayerChange change;
@@ -142,7 +106,7 @@ static void testJobs()
     for (auto [slot, surface] : surfaces) s.surface[slot] = surface;
     return s;
   };
-  // Without the video role (switch 0) a slot-2 surface is pass-through and a swap with nothing else makes no job, as before.
+  // Without the video role a slot-2 surface is pass-through and a swap with nothing else makes no job, as before.
   Job job = pipe.swapJob(swap(1, {{0, &desktop}}), false, 0, true, &change);
   CHECK(job.kind == Job::kFull && !job.video);
   job = pipe.swapJob(swap(4, {{2, &video}}), false, 0, true, &change);
@@ -178,8 +142,23 @@ static void testJobs()
   // Merging keeps the newer job's video flag.
   Job older, newer;
   older.video = true;
+  older.underlay.surface = &video;
+  older.underlay.seed = 7;
   CHECK(!mergeJobs(older, newer).video && mergeJobs(newer, older).video);
-  std::puts("GopCompose video: a video frame and the video's start and end are jobs, the end composes the whole desktop, switch 0 changes none");
+  newer.video = true;
+  newer.underlay.surface = &video2;
+  newer.underlay.seed = 8;
+  const auto merged = mergeJobs(older, newer);
+  CHECK(merged.underlay.surface == &video2 && merged.underlay.seed == 8);
+  Busy busy{};
+  busy.serial = 5;
+  busy.video = &video;
+  change = {};
+  change.released[2] = &video;
+  CHECK(readsReleased(busy, change));
+  busy.video = &video2;
+  CHECK(!readsReleased(busy, change));
+  std::puts("GopCompose video: a video frame and the video's start and end are jobs, the end composes the whole desktop");
 }
 
 int main()

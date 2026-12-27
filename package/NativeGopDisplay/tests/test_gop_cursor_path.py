@@ -275,6 +275,30 @@ static void windowServerLosslessDesktop()
   std::vector<uint8_t> bytes(27983872, 0);
   IOSurface desktop{.format = 0x26424741, .width = 3200, .height = 2136, .rowBytes = 12800,
                     .memory = {bytes.size(), bytes.data()}, .planes = 1, .plane = {3200, 2136, 0, 12800, 4}};
+  for (bool glyph : {false, true}) for (bool product : {false, true}) {
+    NativeGopDisplay d;
+    d.fGpuPresenterActive = d.fDirectEnabled = true;
+    d.produced = product;
+    IOSurface pointer;
+    Job job{};
+    job.base = &desktop;
+    job.kind = Job::kFull;
+    job.serial = job.fence = 1;
+    job.flip = job.fenced = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = glyph ? 3 : 1;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&desktop), desktop.seed};
+    if (glyph) {
+      job.overlay = &pointer;
+      job.overlayChanged = true;
+      job.scanout[1] = {d.producer, ioSurfaceMemory(&pointer), pointer.seed};
+    }
+    bool flipped = false;
+    const auto before = desktop.lease.refs;
+    assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
+    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product && d.fDirectMayFetch == !product);
+    assert(d.dpu.directFrames == unsigned(!product) && (desktop.lease.refs == before) == product);
+    assert(d.restoreDirect() && desktop.lease.refs == before);
+  }
   constexpr uint32_t pixel = 0xff3267a2;
   std::memcpy(bytes.data() + 27340800 - sizeof pixel, &pixel, sizeof pixel);
   const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};

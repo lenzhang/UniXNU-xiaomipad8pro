@@ -31,3 +31,12 @@ struct NGPSwap {uint64_t sequence,address,bytes,stride;uint32_t width,height,for
 struct NGPComplete {uint64_t sequence;uint32_t status,reserved;};
 static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==16 && sizeof(NGPHold)==8 && sizeof(NGPSurface)==8,"GOP hand-off ABI");
 static_assert(sizeof(NGPMode)==40 && sizeof(NGPTransfer)==16,"GOP transfer ABI");
+
+// A conversion returns a new, completed IOSurface. The caller keeps its
+// original until the flip succeeds. The mapping id remains in NGPSwap.
+enum { NGP_ENCODE_BGRA = 4, NGP_DECODE_BGRA = 5 };
+struct NGPImage {
+    uint64_t modifier, offset, pitch, bytes, flagsOffset, flagsPitch, flagsBytes;
+};
+struct NGPSource { NGPSwap frame; NGPImage layout; };
+struct NGPProduced { NGPComplete done; NGPImage layout; uint32_t surfaceID, padding; };

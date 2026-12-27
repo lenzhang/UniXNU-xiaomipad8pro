@@ -7,15 +7,13 @@
 // slot 1 and '420v' video on slot 2, and the fixed slot mapping showed black. This resolver keeps the roles fixed whatever slot
 // CA picks: a panel-sized RGB surface is the desktop and a DMA4-sized BGRA glyph can move between slots.
 // Slot 1 also carries software-sized BGRA cursors, which must reach composition when DMA4 refuses them.
-// slots 2 and 3 pass through as well so their surfaces stay referenced. Detached YUV is refused by the published capability
-// contract (NativeGopDisplay.cpp), not silently treated as one of these roles.
+// Slots 2 and 3 retain detached NV12 for composition under the desktop.
 #pragma once
 #include <stdint.h>
 #include "GopCompose.h"
 
 namespace gopcompose {
 
-// video: a panel-fullscreen two-plane '420v' detached into one of the pass-through slots (2, 3), only with piano-dpu-yuv=1.
 enum class SlotKind : uint8_t { none = 0, base = 1, cursor = 2, other = 3, video = 4 };
 
 // A panel-sized RGB surface takes the desktop role in any slot. BGRA
@@ -30,9 +28,6 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   return SlotKind::other;
 }
 
-// The detached two-plane video (docs/drivers/dpu.md, "YUV base plane, increment 2"). Only piano-dpu-yuv=1 gives it a role; with the
-// switch at 0 slotKind is the function above, byte for byte, and the capability keys are the ones the image always published.
-// 420v (video range) is the only fourcc the DPU's CSC table covers; 420f is classified `other` and the caller counts it.
 constexpr uint32_t kFormat420v = '420v', kFormat420f = '420f';
 constexpr unsigned kFirstPassThroughSlot = 2;   // slots 0 and 1 are the desktop and the cursor: CA put the video on slot 2 (swap 1952)
 
@@ -42,26 +37,18 @@ constexpr bool coversPanel(const Rect &dst, uint64_t panelWidth, uint64_t panelH
   return dst.x == 0 && dst.y == 0 && uint64_t(dst.w) == panelWidth && uint64_t(dst.h) == panelHeight;
 }
 
-// slotKind with the video role. `yuv`: the live switch. A 420v in a pass-through slot whose destination is the whole panel is the
-// video; any other 420v (windowed, in slot 0/1) stays `other` and videoUnshowable() says so, so it is never dropped without a trace.
+// An NV12 underlay can be clipped or scaled independently of the desktop.
 inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_t height, uint64_t panelWidth, uint64_t panelHeight,
                          bool yuv, const Rect &destination)
 {
   const SlotKind kind = slotKind(slot, format, width, height, panelWidth, panelHeight);
-  if (yuv && kind == SlotKind::other && format == kFormat420v && slot >= kFirstPassThroughSlot &&
-      coversPanel(destination, panelWidth, panelHeight))
+  if (yuv && kind == SlotKind::other && (format == kFormat420v || format == kFormat420f) &&
+      slot >= kFirstPassThroughSlot && !destination.empty())
     return SlotKind::video;
   return kind;
 }
 
-// A detached YUV surface the driver cannot show: it came in as `other` although it is a 420v/420f (windowed, 420f, or in slot 0/1).
-constexpr bool videoUnshowable(SlotKind kind, uint32_t format)
-{
-  return kind == SlotKind::other && (format == kFormat420v || format == kFormat420f);
-}
-
-// The capability keys NativeGopDisplay publishes (IOMFBYUVSupportKey, IOMFBYUV420UnSupported, IOMFBYUVPackedUnSupported). Switch off:
-// the values the image has always published. Switch on: CA may detach a 420v (packed stays unsupported).
+// Packed formats have no compositor. The two-plane path is available at registration.
 struct YuvCapability {
   bool support, unsupported420, unsupportedPacked;
   constexpr bool operator==(const YuvCapability &) const = default;
@@ -70,42 +57,6 @@ constexpr YuvCapability yuvCapability(bool on)
 {
   return on ? YuvCapability{true, false, true} : YuvCapability{false, true, true};
 }
-
-// The switch (boot-arg piano-dpu-yuv, machdep.piano_dpu_yuv) and what the driver does when CA detaches a 420v it cannot show.
-// QuartzCore 27.3 AppleDisplay::update_display_limits() runs only once in AppleDisplay::AppleDisplay (never re-reading IORegistry on
-// runtime setProperty()), and without YUVLayer_* scaling limits detaches every 1:1 unscaled windowed '420v' movie while punching
-// (0, 0, 0, 0) into '&BGA'. Default boot therefore keeps piano-dpu-yuv=0 ({false, true, true}) until two-plane windowed 420v underlay
-// exists; under explicit piano-dpu-yuv=1 opt-in, YuvState still withdraws the IORegistry keys on the first unshowable 420v.
-// The slot role stays on while the switch is on, so a fullscreen video already in flight keeps showing.
-class YuvState {
-  bool live_ = false, withdrawn_ = false;
-  uint32_t withdrawals_ = 0, unshowable_ = 0;
-
-public:
-  explicit constexpr YuvState(bool boot = false) : live_(boot) {}
-  constexpr bool live() const { return live_; }
-  constexpr bool withdrawn() const { return withdrawn_; }
-  constexpr uint32_t withdrawals() const { return withdrawals_; }
-  constexpr uint32_t unshowable() const { return unshowable_; }
-  constexpr YuvCapability capability() const { return yuvCapability(live_ && !withdrawn_); }
-  // A detached 420v that cannot be shown. True when the keys must be republished (the first one while the capability is on).
-  constexpr bool noteUnshowable()
-  {
-    ++unshowable_;
-    if (!live_ || withdrawn_) return false;
-    withdrawn_ = true;
-    ++withdrawals_;
-    return true;
-  }
-  // The sysctl: a new decision. True when the published keys change.
-  constexpr bool set(bool on)
-  {
-    const YuvCapability before = capability();
-    live_ = on;
-    withdrawn_ = false;
-    return !(before == capability());
-  }
-};
 
 // The family's per-slot ready bits in role form: layer 0's bit is the desktop's slot's, layer 1's the cursor slot's.
 inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot, unsigned cursorSlot = 1)
@@ -139,7 +90,7 @@ struct LayerRoles {
   uint8_t baseSlot = 0;            // the slot the composed desktop came from last (out.mask & 1 with baseSlot != 0: promoted)
 
   SlotKind role(unsigned slot) const { return SlotKind(uint8_t(kind[slot]) & ~kReady); }
-  unsigned videoSlot() const   // the pass-through slot holding the fullscreen video (the surface keeps its raw index in role form)
+  unsigned videoSlot() const   // the pass-through slot holding the video (the surface keeps its raw index in role form)
   {
     unsigned pick = kNoSlot;
     for (unsigned i = kFirstPassThroughSlot; i < kLayers; ++i)

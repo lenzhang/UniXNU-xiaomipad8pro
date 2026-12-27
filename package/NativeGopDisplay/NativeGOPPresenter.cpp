@@ -195,16 +195,17 @@ IOReturn getMode(task_t task, void *out)
     return result;
 }
 
-void deliver(Kept &entry, uint64_t sequence, NGPSwap &reply)
+void deliver(Kept &entry, uint64_t sequence, NGPSource &source)
 {
     handoff.pending->stage = Stage::delivered;
     entry.used = ++useCount;
     const auto &frame = entry.frame;
-    reply = {sequence, entry.map->getVirtualAddress(), entry.map->getLength(), frame.stride,
+    source.layout = offeredFrame.product ? offeredFrame.product->layout : NGPImage{};
+    source.frame = {sequence, entry.map->getVirtualAddress(), entry.map->getLength(), frame.stride,
              frame.width, frame.height, frame.format, entry.id};
 }
 
-__attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGPSwap &reply)
+__attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGPSource &reply)
 {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs > kMaxWaitMs ? kMaxWaitMs : uint32_t(timeoutMs), kMillisecondScale, &deadline);
@@ -246,6 +247,7 @@ __attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGP
         if (entry.map && entry.frame.memory == offeredFrame.memory && entry.frame.surface == offeredFrame.surface &&
             entry.frame.offset == offeredFrame.offset && entry.frame.bytes == offeredFrame.bytes) {
             entry.frame = offeredFrame;
+            entry.frame.product = nullptr;
             deliver(entry, sequence, reply);
             IOLockUnlock(presenterLock);
             return kIOReturnSuccess;
@@ -254,6 +256,7 @@ __attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGP
     handoff.pending->stage = Stage::mapping;
     Kept entry = {};
     entry.frame = offeredFrame;
+    entry.frame.product = nullptr;
     entry.frame.memory->retain();
     entry.frame.surface->retain();
     IOLockUnlock(presenterLock);
@@ -295,8 +298,17 @@ __attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGP
     return kIOReturnSuccess;
 }
 
-IOReturn completeSwap(task_t task, const NGPComplete &complete)
+IOReturn completeSwap(task_t task, const NGPComplete &complete, const NGPProduced *image)
 {
+    OSObject *surface = nullptr;
+    if (image && !complete.status && image->surfaceID) {
+        IOLockLock(presenterLock);
+        auto lookup = task == client && handoff.matches(complete.sequence, Stage::delivered) && offeredFrame.product
+                    ? offeredFrame.product->lookup : nullptr;
+        IOLockUnlock(presenterLock);
+        // Surface lookup can sleep. Do not carry the worker's pointer across it.
+        if (lookup) surface = lookup(image->surfaceID);
+    }
     IOLockLock(presenterLock);
     const auto now = mach_absolute_time();
     expire(now);
@@ -307,14 +319,22 @@ IOReturn completeSwap(task_t task, const NGPComplete &complete)
     }
     if (task != client || !handoff.matches(complete.sequence, Stage::delivered)) {
         IOLockUnlock(presenterLock);
+        OSSafeReleaseNULL(surface);
         return kIOReturnNotFound;
     }
+    if (surface && offeredFrame.product) {
+        offeredFrame.product->surface = surface;
+        offeredFrame.product->layout = image->layout;
+        surface = nullptr;
+    }
+    const bool success = !complete.status && (!offeredFrame.product || offeredFrame.product->surface);
     uint64_t ns;
     absolutetime_to_nanoseconds(now - handoff.pending->began, &ns);
-    stats.completed(ns, complete.status == 0);
-    handoff.finish(complete.status ? Result::clientError : Result::gpu);
+    stats.completed(ns, success);
+    handoff.finish(success ? Result::gpu : Result::clientError);
     IOLockWakeup(presenterLock, &handoff, false);
     IOLockUnlock(presenterLock);
+    OSSafeReleaseNULL(surface);
     return kIOReturnSuccess;
 }
 
@@ -597,22 +617,23 @@ native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
     case NGP_METHOD_MODE:
         return !inSize && out && outSize == sizeof(NGPMode) ? getMode(task, out) : kIOReturnBadArgument;
     case NGP_METHOD_WAIT_SWAP: {
-        if (!in || inSize != sizeof(NGPWait) || !out || outSize != sizeof(NGPSwap))
+        if (!in || inSize < sizeof(NGPWait) || !out || outSize < sizeof(NGPSwap))
             return kIOReturnBadArgument;
         NGPWait wait;
-        NGPSwap swap;
+        NGPSource swap{};
         memcpy(&wait, in, sizeof(wait));
         const auto status = waitSwap(task, wait.timeout_ms, swap);
         if (status == kIOReturnSuccess)
-            memcpy(out, &swap, sizeof(swap));
+            memcpy(out, &swap, outSize >= sizeof(swap) ? sizeof(swap) : sizeof(swap.frame));
         return status;
     }
     case NGP_METHOD_COMPLETE_SWAP: {
-        if (!in || inSize != sizeof(NGPComplete) || outSize)
+        if (!in || inSize < sizeof(NGPComplete) || outSize)
             return kIOReturnBadArgument;
-        NGPComplete complete;
-        memcpy(&complete, in, sizeof(complete));
-        return completeSwap(task, complete);
+        NGPProduced image{};
+        const bool extended = inSize >= sizeof(image);
+        memcpy(&image, in, extended ? sizeof(image) : sizeof(image.done));
+        return completeSwap(task, image.done, extended ? &image : nullptr);
     }
     case NGP_METHOD_HOLD:
         return gophold::call(task, in, inSize, out, outSize);

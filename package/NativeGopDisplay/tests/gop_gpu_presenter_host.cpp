@@ -211,6 +211,42 @@ static void testHoldIncidents(Fixture &f)
         CHECK(recent[i].ticket == failed + i + 2 && recent[i].kind == Incident::Kind::stray);
 }
 
+static void testProducts()
+{
+    Fixture f;
+    taskInCall = &f.owner;
+    CHECK(activate(&f.mapping, {NGP_VERSION, NGP_BGRX8888, 32, 16, 128, 2048}, &f.repairs));
+    f.connect();
+    Product product{[](uint32_t id) -> OSObject * { return id == 73 ? new OSObject : nullptr; }};
+    f.frame.product = &product;
+    const NGPImage tiles{0x0500000000000001ull, 4096, 256, 4096, 0, 64, 4096};
+    for (unsigned i = 0; i < 3; ++i) {
+        f.frame.format = i == 1 ? NGP_DECODE_BGRA : NGP_ENCODE_BGRA;
+        const NGPWait wait{500};
+        NGPSource swap{};
+        auto task = f.worker();
+        CHECK(native_gop_handoff_call(NGP_METHOD_WAIT_SWAP, &f.owner, &wait, sizeof wait, &swap, sizeof swap) == kIOReturnSuccess);
+        CHECK(swap.frame.format == f.frame.format && swap.frame.address == 0x4000);
+        if (i == 1) CHECK(!std::memcmp(&swap.layout, &tiles, sizeof tiles));
+        NGPProduced out{{swap.frame.sequence, 0, 0}, i == 1 ? NGPImage{0, 0, 128, 2048, 0, 0, 0} : tiles, i == 2 ? 74u : 73u, 0};
+        auto send = [&](Task *who) {
+            return native_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, who, &out, sizeof out, nullptr, 0);
+        };
+        CHECK(send(&f.stranger) == kIOReturnNotFound);
+        ++out.done.sequence;
+        CHECK(send(&f.owner) == kIOReturnNotFound && !product.surface);
+        --out.done.sequence;
+        CHECK(send(&f.owner) == kIOReturnSuccess);
+        CHECK(task.get() == (i == 2 ? Result::clientError : Result::gpu));
+        CHECK(send(&f.owner) == kIOReturnNotFound);
+        CHECK(bool(product.surface) == (i != 2));
+        if (i != 2) CHECK(!std::memcmp(&out.layout, &product.layout, sizeof out.layout));
+        OSSafeReleaseNULL(product.surface);
+    }
+    deactivate(&f.mapping);
+    CHECK(f.source.pins == 0 && f.owner.refs == 1 && f.surface.refs == 1);
+}
+
 int main()
 {
     Fixture f;
@@ -322,6 +358,7 @@ int main()
     CHECK(latency.completions == 257 && latency.gpuFrames == 128 && latency.totalNs == 33153 &&
           latency.maxNs == 257 && latency.p50() == 129);
     testHoldIncidents(f);
+    testProducts();
     CHECK(native_kext_stop(nullptr, nullptr) == KERN_SUCCESS && !registeredOid);
     std::printf("GOP GPU presenter: %u checks passed\n", checks);
 }

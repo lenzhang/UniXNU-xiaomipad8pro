@@ -12,11 +12,17 @@ class OSObject;
 
 namespace gopgpu {
 
+struct Product {
+    OSObject *(*lookup)(uint32_t);
+    OSObject *surface = nullptr;
+    NGPImage layout = {};
+};
 struct Frame {
     OSObject *surface;
     IOMemoryDescriptor *memory;
     uint64_t offset, bytes, stride;
     uint32_t width, height, format;
+    Product *product = nullptr;  // valid only during this offer
 };
 
 bool activate(IOMemoryMap *, const NGPMode &, IOInterruptEventSource *repair);

@@ -439,6 +439,13 @@ struct ScanoutSource {
   uint32_t seed = 0;
 };
 // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
+struct VideoInput {
+  const void *surface = nullptr;
+  const void *memory = nullptr;
+  Rect source, destination;
+  uint32_t seed = 0;
+  bool ready = false;
+};
 struct Job {
   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
   Kind kind = kNone;
@@ -449,7 +456,7 @@ struct Job {
   bool surfaceAcquire : 1 = false;  // ordinary presentation can acquire just this base surface
   bool flip : 1 = false;      // flip mode: a full job may be shown by the DPU itself
   bool frameAll : 1 = true;   // layer 0 requires a full refresh
-  bool video : 1 = false;     // piano-dpu-yuv: a fullscreen 420v holds the base pipes
+  bool video : 1 = false;     // detached two-plane video under the desktop
   bool overlayChanged : 1 = false;  // layer 1 was shown, moved, given another image or hidden
   uint8_t scanoutActive = 0, scanoutChanged = 0;  // raw IOMFB slot masks before the cursor policy
   uint32_t fence = 0;
@@ -467,6 +474,7 @@ struct Job {
   uint32_t scaledWidth = 0, scaledHeight = 0;
   uint64_t fenceSequence = 0;  // full issued sequence for an ordinary PROGRAM snapshot
 
+  VideoInput underlay;
   bool onlyCursorPosition() const { return kind == kCursor && cursorPositionOnly; }
 };
 inline bool intermediateRefresh(const Job &job)
@@ -529,13 +537,14 @@ struct Busy {   // the job the copy thread is drawing (under the caller's lock)
   uint64_t serial = 0;   // 0: none
   const void *base = nullptr, *overlay = nullptr;
   bool refresh = false;  // a refresh copy: it may stop at the next row (abortBusy)
+  const void *video = nullptr;
 };
 // Whether completing the swap now would hand a surface back to WindowServer that the copy thread is reading.
 inline bool readsReleased(const Busy &busy, const LayerChange &change)
 {
   if (!busy.serial) return false;
   for (unsigned i = 0; i < kLayers; i++)
-    if (change.released[i] && (change.released[i] == busy.base || change.released[i] == busy.overlay)) return true;
+    if (change.released[i] && (change.released[i] == busy.base || change.released[i] == busy.overlay || change.released[i] == busy.video)) return true;
   return false;
 }
 // native-gop-display-defer: when a swap completes.
@@ -618,6 +627,7 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   busy.serial = job->serial;
   busy.base = job->base;
   busy.overlay = job->overlay;
+  busy.video = job->underlay.surface;
   busy.refresh = job->refresh;
   return true;
 }
@@ -834,7 +844,7 @@ struct Pipeline {
   uint64_t waitSerial = 0;  // ... the job it waits for (admitSwap)
   bool damage = false;      // native-gop-display-damage: a new frame's job takes its swap's dirty region
   bool afterOff = false;    // layer 0 was turned off since the last frame: the panel shows black, not the frame the region is about
-  uint8_t videoSlot = kLayers;   // piano-dpu-yuv: the pass-through slot holding the fullscreen video (kLayers: none)
+  uint8_t videoSlot = kLayers;   // pass-through slot holding the video (kLayers: none)
 
   void snapshot(Job &job) const
   {
@@ -850,7 +860,7 @@ struct Pipeline {
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
   // first after layer 0 was off (the panel is black then, not the frame before), or layer 0 turned off, needs the whole panel; a cursor
   // change alone, nothing of layer 0.
-  // video (piano-dpu-yuv): the slot of the fullscreen video role, kLayers without one. A new video frame is a job of its own (kFull, nothing
+  // video: the slot of the video role, kLayers without one. A new video frame is a job of its own (kFull, nothing
   // of layer 0 to compose), and the swap that starts or ends the video (videoEdge) is one too: the end composes the desktop whole, so the
   // desktop's own presentation takes the base pipes back (PianoDpu restores the BGRA program in that flip). The defaults change nothing.
   Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change, unsigned video = kLayers,

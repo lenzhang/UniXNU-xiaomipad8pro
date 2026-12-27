@@ -114,12 +114,28 @@ int main()
   IOLockUnlock(gLock);
   gFlipper.current.ubwc = true;
   assert(scanoutRead(&read, &d) == kIOReturnNotReadable);
+  gFlipper.current.compressed = {3200, 2136, 0, 139264, 12800, 27443200, 0, 256, 139264};
+  read.decode = [](void *arg, OSObject *obj, OSObject *memory, const PianoDpuCompressed &c) {
+    auto &state = *static_cast<Context *>(arg);
+    assert(!gate.held && state.held->references == 2 && state.held->surface == obj && state.md == memory);
+    assert(c.offset == c.metaBytes && c.metaStride == 256 && !c.seed);
+    switch (++state.calls) {
+    case 6: return 0;
+    case 7: ++gFlipper.st.flips; return 0;
+    case 8: ++gPanelEpoch; return 0;
+    default: return 42;
+    }
+  };
+  assert(scanoutRead(&read, &d) == kIOReturnSuccess && !read.error && ctx.held->references == 1);
+  assert(scanoutRead(&read, &d) == kIOReturnBusy && d.busy == PianoDpuScanoutBusy::changed);
+  assert(scanoutRead(&read, &d) == kIOReturnBusy && d.busy == PianoDpuScanoutBusy::changed);
+  assert(scanoutRead(&read, &d) == kIOReturnSuccess && read.error == 42 && ctx.held->references == 1);
   gFlipper.current.ubwc = false;
   slots.pending = 1;
-  assert(scanoutRead(&read, &d) == kIOReturnNotReadable && ctx.calls == 5);
+  assert(scanoutRead(&read, &d) == kIOReturnNotReadable && ctx.calls == 9);
   gHw.surfaceRelease(ctx.held);
   assert(next.map.releases == 2 && next.completes == 1 && replacement.releases == 1 && freed == 2);
-  puts("scanoutRead: 8 cases, two pins retired once each");
+  puts("scanoutRead: 12 cases, two pins retired once each");
 }
 """
 

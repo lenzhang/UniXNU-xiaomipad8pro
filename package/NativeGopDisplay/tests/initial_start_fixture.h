@@ -540,12 +540,6 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
 
-// piano-dpu-yuv (NativeGopDisplay.cpp's file-scope switch): defaults to kPianoDpuYuvDefault like NativeGopDisplay::yuvInit().
-unsigned yuvArg = kPianoDpuYuvDefault;
-gopcompose::YuvState gYuv;
-NativeGopDisplay *gYuvDisplay;
-void yuvInit() { gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(yuvArg)); }
-
 struct {
   uint64_t held, flushed, dropped, dispatched;
 } gSwapInfoStats;
@@ -671,25 +665,8 @@ void testCursorLayerPolicy()
   assert(panel.maxLayers == 2 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
   assert(!panel.sclCursor && "the dedicated cursor layer does not implement QuartzCore's separate SCL connection");
   assert(panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
-  // Detaching is limited to the formats the role compositor can present. QuartzCore 27.3 reads these booleans in
-  // update_display_limits: YUV support off and both unsupported flags on keep 420v/packed video in CA's composed base.
-  assert(!panel.yuvSupport && panel.yuv420Unsupported && panel.yuvPackedUnsupported);
+  assert(panel.yuvSupport && !panel.yuv420Unsupported && panel.yuvPackedUnsupported);
   assert(panel.yuvSupportPublications == 1 && panel.yuv420Publications == 1 && panel.yuvPackedPublications == 1);
-  assert(gYuvDisplay == &panel);
-  {
-    // piano-dpu-yuv=1 publishes the fullscreen-video capability (packed video stays unsupported), still once, before registration;
-    // the switch at 0 (above) published main's keys exactly.
-    yuvArg = 1;
-    IOService nub1;
-    NativeGopDisplay on;
-    on.status = kIOReturnSuccess;
-    on.reportedHz = 120;
-    assert(on.start(&nub1) && on.registered);
-    assert(on.yuvSupport && !on.yuv420Unsupported && on.yuvPackedUnsupported);
-    assert(on.yuvSupportPublications == 1 && on.yuv420Publications == 1 && on.yuvPackedPublications == 1);
-    yuvArg = kPianoDpuYuvDefault;
-    gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(yuvArg));
-  }
 
   // Swap 1952 of 20261117-flash2242 under the two-layer contract: slot 0 cleared, the fullscreen '&BGA' desktop on slot 1,
   // '420v' video on slot 2. Without role mapping (the old fixed slots) layer 0 is off and the panel black; with it the

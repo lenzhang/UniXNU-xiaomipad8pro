@@ -76,3 +76,8 @@ the DPU's gamma block is not built). get_block reads the last accepted payload b
 stub did (Unsupported) or kIOReturnBadArgument; lengths are exact, nothing reads or writes out of bounds. Needs-live-check
 (read-only, before a tablet run): which of set_block/get_block's two unsigned arguments is the block command (blockOf
 accepts it in either), and the 4x4 / single-ramp payload reading (a wrong reading fails closed, refused, never applied).
+
+DISP2, 2026-12-27. New Piano GPL-2.0-or-later code in NativeGopDisplay.cpp, GopVideoPixels.h, the GOP
+handoff and paired DirectScanout.inc. Reference only, onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent, drivers/common/include/SurfacePixels.h
+and userland/gop-shot/Decompress.m. No donor source copied. Direct's own MIT texture layout is unchanged.
