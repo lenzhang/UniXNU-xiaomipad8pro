@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Host test of the shader corpus: test-corpus.py DRIVER LIBRARY OTHER-LIBRARY
+"""Host test of the shader corpus: test-corpus.py [DRIVER LIBRARY OTHER-LIBRARY]
 
+Run the offline directory and table tests unconditionally. The three arguments also exercise native compilation.
 DRIVER is piano-direct-batch-compile, the libraries are two of ours. A universal file must give the table of its newest
 AIR slice, and a library that is missing, unreadable, empty or only partly listed must fail the run and leave no table:
 QuartzCore, a universal file, gave an empty table and a passing run until 12-26."""
@@ -11,9 +12,23 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE / "corpus"))
+import test_system
+
+suite = unittest.defaultTestLoader.loadTestsFromModule(test_system)
+if not unittest.TextTestRunner().run(suite).wasSuccessful():
+    sys.exit(1)
+if len(sys.argv) == 1:
+    print("PASS offline corpus tests. Native tests require DRIVER LIBRARY OTHER-LIBRARY.")
+    sys.exit(0)
+if len(sys.argv) != 4:
+    sys.exit(__doc__)
+
 AIR, GPU = 0x01000017, 0x01000013
 driver, library, other = sys.argv[1], Path(sys.argv[2]).read_bytes(), Path(sys.argv[3]).read_bytes()
 checks = 0
