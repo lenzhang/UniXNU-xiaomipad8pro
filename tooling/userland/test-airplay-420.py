@@ -53,7 +53,8 @@ values = plistlib.loads(prefs.read_bytes()) if prefs.exists() else {}
 if verb == 'read':
     if key not in values:
         sys.exit(1)
-    print(int(values[key]))
+    value = values[key]
+    print(int(value) if isinstance(value, bool) else value)
 elif verb == 'write':
     if key == 'senderSupports4k60444' and Path('deny').exists():
         sys.exit(1)
@@ -170,6 +171,7 @@ class AirPlay420Tests(unittest.TestCase):
                 self.assertEqual(prefs.read_bytes(), merged)
                 self.assertEqual(prefs.stat().st_mtime_ns, mtime)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'PianoHelper uses the macOS SDK')
     def test_airplay_mirrors_without_444(self):
         """Run PianoHelper's task on the staged script for boot and payload replacement."""
         keep = {'customPriorKey': {'keep': True}}
@@ -182,9 +184,9 @@ class AirPlay420Tests(unittest.TestCase):
             plan = airplay_plan()
             tree = stage.staging_tree(plan, stage.build_all(plan, root / 'build'))
             data, mode = tree[f'files/{UNIT}/{UNIT}']
-            script = data.decode().replace('/usr/bin/defaults ', './defaults ').replace('/usr/bin/logger ', 'echo ')
-            ts.write(root / 'defaults', f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B prefs.py "$@"\n', 0o755)
-            ts.write(root / 'prefs.py', PREFS_TOOL)
+            tool = ts.write(root / 'prefs.py', PREFS_TOOL)
+            defaults = shlex.join([sys.executable, '-B', str(tool)])
+            script = data.decode().replace('/usr/bin/defaults', defaults).replace('/usr/bin/logger', 'echo')
             for name, initial in [('absent', {}), ('upgrade', {**correct, SENDER: True}),
                                   ('correct', correct), ('denied', keep)]:
                 with self.subTest(case=name):
@@ -195,12 +197,13 @@ class AirPlay420Tests(unittest.TestCase):
                         ts.write(prefs, plistlib.dumps(initial))
                     if name == 'denied':
                         (case / 'deny').touch()
-                    for tool in ('defaults', 'prefs.py'):
-                        (case / tool).symlink_to(root / tool)
-                    installed = ts.write(case / UNIT, script, mode)
+                    installed = case / UNIT
                     command = [caller, installed]
                     if name == 'upgrade':
+                        ts.write(installed, '#!/bin/sh\nexit 1\n', mode)
                         command.append(ts.write(case / 'replacement', script, mode))
+                    else:
+                        ts.write(installed, script, mode)
                     result = subprocess.run(command, cwd=case, capture_output=True, text=True, check=True, timeout=30)
                     calls = (case / 'calls').read_text().splitlines()
                     self.assertIn(f'defaults read {DOMAIN} {SENDER}', calls)
@@ -218,9 +221,23 @@ class AirPlay420Tests(unittest.TestCase):
                     self.assertIs(type(values[SENDER]), int)
                     for key in BOOLEANS:
                         self.assertIs(values[key], False)
-                    res, _ = self.observe('', prefs={key: int(values[key]) for key in DEFAULTS})
+                    before = prefs.read_bytes(), prefs.stat().st_mtime_ns
+                    (case / 'calls').write_text('')
+                    again = subprocess.run([caller, installed], cwd=case, capture_output=True, text=True, check=True, timeout=30)
+                    self.assertEqual((again.stdout, again.stderr), ('', ''))
+                    self.assertEqual((prefs.read_bytes(), prefs.stat().st_mtime_ns), before)
+                    self.assertCountEqual((case / 'calls').read_text().splitlines(),
+                                          [f'defaults read {DOMAIN} {key}' for key in DEFAULTS])
+
+                    observed = {key: int(values[key]) for key in DEFAULTS}
+                    res, _ = self.observe('', prefs=observed)
                     self.assertIn(f'preference {SENDER}: 0 (not a negotiation result)', res.stdout)
                     self.assertIn('negotiated chroma: unknown', res.stdout)
+                    res, _ = self.observe(
+                        'PianoVideoVT encoder stream 56360001 pid 23 first picture after 211 ms: '
+                        'HEVC 4:2:0 8-bit full range 1920x1080 from 420f, fps 30 bitrate 2000000 gop 9\n',
+                        prefs=observed)
+                    self.assertIn('chroma sent by the hardware: 4:2:0 in 1;', res.stdout)
 
     def observe(self, log, *args, prefs=None, log_status=0, state='encoder_direct_inputs 90 encoder_staged_inputs 3\nall hw 1\n'):
         """Run --observe with every tool it calls replaced; any call it should not make fails the test."""
