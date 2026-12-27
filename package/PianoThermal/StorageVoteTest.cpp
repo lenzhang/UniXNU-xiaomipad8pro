@@ -50,10 +50,12 @@ static void testClusters()
   ThreadLoad light{us, 0, 0, 0};
   perfcontrol_thread_data waiter{7, &light};
   const auto settle = [&] { for (unsigned d = 0; d < 2; ++d) channels[d].lastWriteUs = 0; };
-  const auto rest = [&] {                                            // the waiter goes and the core idles
-    switchAt(0, us += 200000, waiter, idle);
+  const auto rest = [&] {                                            // the waiter ran for a moment, then both clusters idle
+    switchAt(0, us += 200000, idle, waiter);
     settle();
-    switchAt(6, us += 200, waiter, idle);
+    switchAt(0, us += 100, waiter, idle);
+    settle();
+    switchAt(6, us += 200, idle, idle);
     settle();
   };
   rest();
@@ -81,14 +83,18 @@ static void testClusters()
   scheduler.domains[1].policy.ceiling = 3;
   gStorageFloor.allow(1, 2);
 
-  // The end gives the clock back without waiting for a switch; twice changes nothing.
-  nowUs = us += 5000;
-  storageBoost(false);
-  CHECK(!levelOf(0) && !levelOf(1));
+  // The end writes nothing: the next switch of each cluster gives its clock back. Twice changes nothing.
+  switchAt(6, us += 5000, idle, idle);
+  CHECK(levelOf(0) == 1 && levelOf(1) == 2);
   const uint64_t writes = gFcChanges;
   nowUs = us += 5000;
   storageBoost(false);
-  CHECK(gFcChanges == writes);
+  nowUs = us += 5000;
+  storageBoost(false);
+  CHECK(levelOf(0) == 1 && levelOf(1) == 2 && gFcChanges == writes);
+  switchAt(0, us += 200, idle, idle);
+  switchAt(6, us += 200, idle, idle);
+  CHECK(!levelOf(0) && !levelOf(1) && gFcChanges == writes + 2);
 
   // A busy core keeps what it asks for itself: the end of storage's floor takes nothing from it.
   ThreadLoad heavy{us, schedutil::kUtilOne, schedutil::kUtilOne, schedutil::kUtilOne};
@@ -106,7 +112,7 @@ static void testClusters()
   switchAt(0, us += 200000, idle, waiter);
   switchAt(0, us += 100, waiter, idle);
 
-  // The reader itself runs on when the last command ends: its core keeps its own small demand, not the level held for storage.
+  // The reader itself runs on when the last command ends: from the next switch its core has its own small demand, not the level held for storage.
   gStorageFloor.allow(0, 2);
   nowUs = us += 5000;
   storageBoost(true);
@@ -114,6 +120,7 @@ static void testClusters()
   CHECK(levelOf(0) == 2);
   nowUs = us += 200;
   storageBoost(false);
+  switchAt(0, us += 200, waiter, waiter);
   CHECK(levelOf(0) < 2 && scheduler.cores[0].running);
   switchAt(0, us += 5000, waiter, idle);
   gStorageFloor.allow(0, 1);
