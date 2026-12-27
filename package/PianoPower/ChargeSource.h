@@ -14,6 +14,21 @@ namespace pianopower {
 
 constexpr int32_t kSourceOnlineMv = 4000;     // ChargePolicy.c ONLINE_MV
 
+// The partner is a USB device to us: a hub or a dock, also one that powers the tablet. UCSI partner type: 2 a device (UFP),
+// 4 a powered cable with one behind it.
+inline bool peripheralPartner(const PianoChargeContract &c)
+{
+  const unsigned partner = c.status_raw[3] >> 5;
+  return c.connected && (partner == 2 || partner == 4);
+}
+
+// A dock's D+/D- carry its USB devices, beside a display too, so what the firmware detected on them is neither a DCP nor a QC charger:
+// the QC voltage request (0x2011) drives those lines. What a dock gives is its Type-C current or its PD contract.
+inline int32_t sourceType(int32_t type, bool peripheral)
+{
+  return peripheral && piano_charge_class(type) == PIANO_CHG_C_DCP ? int32_t(PIANO_CHG_T_TYPEC) : type;
+}
+
 // The current the port advertises, kept while a reading of the port says nothing and VBUS is still there. It ends with the source:
 // VBUS gone, the port empty or sourced by us, another cable.
 class SourceOffer {

@@ -312,6 +312,7 @@ class ChargeLink {
     const bool noSource = v.port && v.port->ok && !v.port->sourceSeen;
     const bool held = v.contract && (noSource ? piano_contract_status_fresh(v.contract, v.nowMs)
                                               : piano_contract_status_held(v.contract, v.nowMs));
+    if (held && (x.valid & PIANO_CHG_IN_TYPE)) x.type = sourceType(x.type, peripheralPartner(*v.contract));
     if (v.contract) {
       x.contract_notify_pending = v.contract->notify_pending && !held;
       x.contract_notify_ms = v.contract->notify_ms;
