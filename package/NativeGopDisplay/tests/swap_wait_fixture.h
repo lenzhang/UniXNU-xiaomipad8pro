@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopSwapAccounting.h"
 
 #include "../GopDisplayHold.h"
 #include "../GopFrameInfo.h"
@@ -38,6 +39,7 @@ struct IOMFBSwapIORequestHeadName;
 using IOMFBSwapCompletionState = unsigned;
 constexpr int kIOReturnTimeout=-3, kIOReturnAborted=-4, THREAD_INTERRUPTED=2, THREAD_ABORTSAFE=1;
 static uint64_t nowAbs;
+static const void *current_thread() { return &nowAbs; }
 static uint64_t continuousOffset;
 static uint64_t mach_absolute_time() {return nowAbs;}
 static uint64_t mach_continuous_time() { return nowAbs + continuousOffset; }
@@ -85,6 +87,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     bool fDirectMayFetch = false;
     bool online = true;
     struct SwapState : gopswap::SwapChainTimeline {
+        gopaccount::Accounting accounting;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         struct {

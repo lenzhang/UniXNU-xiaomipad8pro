@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopSwapAccounting.h"
 
 #include "../GopDisplayHold.h"
 #include "../GopFence.h"
@@ -144,6 +145,7 @@ struct IOService {
 struct NativeGopDisplay {
   struct SwapDrain { uint64_t pacedWake = 0; bool waitingForTime = false, waitingForHold = false; };
   struct SwapState {
+    gopaccount::Accounting accounting;
     struct {
       uint32_t swapID = 0;
       uint64_t deferrals = 0, deferredSwaps = 0, cursorBypasses = 0;
