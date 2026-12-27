@@ -2548,8 +2548,30 @@ static void testRgbScaler()
   CHECK(old == nativeTrace());
 
   r.dpu.underrunNext = true;
-  CHECK(r.f.requestScale(up, false) == kPianoDpuFlipLatch && r.f.state == State::failed);
-  CHECK(sameTarget(r.f.current, Target{}) && scaler::read(r.hw, 0) == inherited0 && scaler::read(r.hw, 1) == inherited1);
+  CHECK(r.f.requestScale(up, false) == kPianoDpuFlipShown && r.f.state == State::ready && r.f.current.scale.scaled());
+  CHECK(r.f.st.underrunFrames == 1 && r.f.rec.streak == 1 && r.dpu.act(0, kYStride0) == up.rowBytes);
+  {   // the desktop's frame faulted before the scaled one took its place: counted, the scaled picture stays
+    CHECK(r.f.request(boot) == kPianoDpuFlipShown);
+    FakeSurface desk(0x8d0000000ull, 2136ull * 12800);
+    auto q = req(&desk);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    r.smmu.fault(r.f.current.base, 3, 2);
+    CHECK(r.f.requestScale(up, false) == kPianoDpuFlipShown && r.f.state == State::ready && r.f.st.faults[0] == 1 && !faultPending(r));
+    r.f.revert("model done");
+    CHECK(!desk.refs && scaler::read(r.hw, 0) == inherited0 && scaler::read(r.hw, 1) == inherited1);
+  }
+  {   // a streak: the mixers blank until the copy worker brought the native picture, flips off for a while
+    Rig s;
+    directCrossbar(s);
+    CHECK(s.ready());
+    s.f.cfg.scaler = true;
+    for (unsigned i = 1; i <= s.f.cfg.missStreak; ++i) {
+      s.dpu.underrunNext = true;
+      auto next = request(i & 1 ? overlay::BaseSize{3600, 2400} : overlay::BaseSize{2700, 1800});
+      CHECK(s.f.requestScale(next, false) == (i < s.f.cfg.missStreak ? kPianoDpuFlipShown : kPianoDpuFlipPaused));
+    }
+    CHECK(s.f.suspended() && s.f.needsNativeCopy() && s.f.state == State::ready && s.f.finishNativeCopy());
+  }
 
   Rig dma(2);
   CHECK(dma.ready());
@@ -2605,10 +2627,10 @@ static void testRgbScaler()
     late.dpu.underrunNext = underrun;
     auto down = request({3600, 2400});
     const auto flushes = late.dpu.flushWrites;
-    CHECK(late.f.requestScale(down, false) == (underrun ? kPianoDpuFlipLatch : kPianoDpuFlipShown));
+    CHECK(late.f.requestScale(down, false) == kPianoDpuFlipShown);
     CHECK(down.latchUs > 10000 && !late.f.quarantined());
-    CHECK(late.dpu.flushWrites == flushes + (underrun ? 2u : 1u));
-    CHECK(late.dpu.act(0, kYStride0) == (underrun ? kSplashStride : down.rowBytes));
+    CHECK(late.dpu.flushWrites == flushes + 1 && late.f.st.underrunFrames == underrun);
+    CHECK(late.dpu.act(0, kYStride0) == down.rowBytes);
   }
 
   Rig idle;

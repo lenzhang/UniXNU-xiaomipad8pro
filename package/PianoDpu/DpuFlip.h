@@ -2533,7 +2533,7 @@ class Flipper {
     r.latchUs = l.us;
     r.flushMask = l.mask;
     l.publish(r);
-    if (!l.ok || (fsr() & smmu::kFsrFaults) || (cfg.underrun && underruns())) {
+    if (!l.ok || !settleFault("at a scaled flip")) {   // a frame it replaced can have faulted, the boot framebuffer's own memory not
       revert("the RGB scaler flip did not latch cleanly");
       return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
     }
@@ -2551,6 +2551,13 @@ class Flipper {
               got.value[scaler::kRegisterCount - 1]);
     }
     hw.note("RGB scaler latched: %ux%u pitch %u, CTL%d flush %#x, %u us", size.width, size.height, stride, path.ctl, base.flush, l.us);
+    if (cfg.underrun && underruns()) {   // counted like any frame's: it latched and stays
+      ++st.underrunFrames;
+      countDrop();
+      hw.note("recovery: an underrun at a scaled flip: the frame stays; %u in a row of %u", rec.streak, cfg.missStreak);
+      if (rec.streak >= missLimit()) watchGiveUp("an underrun at a scaled flip");
+      return r.result = quarantined() ? kPianoDpuFlipIndeterminate : needsNativeCopy() ? kPianoDpuFlipPaused : kPianoDpuFlipShown;
+    }
     latchClean();
     return r.result = kPianoDpuFlipShown;
   }
