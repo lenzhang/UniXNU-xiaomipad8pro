@@ -376,7 +376,8 @@ typedef struct Sm8750RpmhHost {
     uint32_t ddr_want_kbps;                 /* the host's own request: a peak (the boot vote, the idle base, the CPU step) */
     Sm8750RpmhBandwidth display_ddr;        /* the scanout */
     Sm8750RpmhBandwidth clients_ddr;        /* the other bus masters together (A830DdrClients) */
-    uint32_t ddr_retry;                     /* the last DDR write did not complete; send again even at the last confirmed rate */
+    uint32_t ddr_retry;                     /* the last DDR write did not complete: the next one is sent whatever it asks
+                                             * (stored atomic: the DCVS thread looks at it before it takes the lock) */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */

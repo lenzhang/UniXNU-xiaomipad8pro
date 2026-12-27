@@ -1150,7 +1150,7 @@ static int host_ddr(Sm8750RpmhHost *host)
     if ((rc = Sm8750RpmhHostDdrRequest(host->res, need, &request)))
         return rc;
     rc = host_send(host, &request);
-    host->ddr_retry = rc != Sm8750RpmhOk;
+    __atomic_store_n(&host->ddr_retry, rc != Sm8750RpmhOk, __ATOMIC_RELEASE);
     if (rc)
         return rc;
     host->ddr_avg_kbps = need.avg_kbps;
