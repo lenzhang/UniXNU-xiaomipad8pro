@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Compile the Direct lookup path against memory-only objects. No Metal device or bundle."""
+from preview4_record import decode
 import os
 from pathlib import Path
 import subprocess
@@ -41,4 +42,14 @@ def build(tmp):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=ROOT) as work:
         build(Path(work))
-        subprocess.run([Path(work) / 'host'], check=True)
+        host = subprocess.run([Path(work) / 'host'], capture_output=True, text=True)
+        print(host.stderr, end='')
+        host.check_returncode()
+        lines = host.stdout.splitlines()
+        print(lines.pop())
+        trace = ['pfr 1', 'tex 4 2 10 16 16 1 1 1 1 1 0 1', 'render 7 2 16 16',
+                 'e7 draw 3 0 3 1', 'e7 end', *lines]
+        row, = decode(trace + [f'eof {len(trace) + 1}'])
+        assert [h['state'] for h in row['handles']] == ['reachable', 'unread', 'empty', 'unread']
+        assert row['sampled'] == 'unknown' and row['coverage'] == 'unknown'
+        print('recorder round trip passed')

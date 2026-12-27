@@ -92,6 +92,21 @@ constexpr int MTLBindingTypeBuffer = 0;
 @implementation NAMDirectArgument @end
 using NAMDirectFunction = NSArray<NAMDirectArgument*>;
 static auto directFunctionStageReflection(NAMDirectFunction* rows) { return rows; }
+// Same interface as Recorder::with, no trigger, file or timer.
+namespace directrecord {
+struct Recorder {
+    std::vector<std::string> lines;
+    static Recorder& shared() { static Recorder r; return r; }
+    void with(auto body) { body(*this); }
+    bool currentEncoderUnlocked(uint32_t e) { return e > 6; }
+    uint32_t refUnlocked(id object) { return object ? 4 : 0; }
+    void lineUnlocked(const char* fmt, auto... args) {
+        char line[160];
+        snprintf(line, sizeof(line), fmt, args...);
+        lines.emplace_back(line);
+    }
+};
+}
 #include "lookup.inc"
 
 static int checks, errors;
@@ -168,9 +183,73 @@ static void layouts()
     check(gDirectReach.unread == unread + 8, "nested pointer not followed");
     check(!gDirectReach.empty && !gDirectReach.unreachableKernel, "unavailable is not empty or missing");
 }
+
+static NAMDirectTexture* texture(DirectRange range)
+{
+    auto* t = [NAMDirectTexture new];
+    t->range = range;
+    directArgumentTextures().add(t);
+    return t;
+}
+
+static void aliases()
+{
+    auto* declared = texture({1000, 2000, 0, 64, 7});
+    uint64_t expired;
+    __weak NAMDirectTexture* weak;
+    @autoreleasepool {
+        auto* twin = texture({3000, 4000, 0, 64, 7});
+        weak = twin;
+        expired = twin.argumentID;
+        auto* page = texture({5000, 2000, 32, 64});
+        auto* gpu = texture({1000, 6000, 63, 64});
+        auto* end = texture({1000, 2000, 64, 64});
+        auto* other = texture({7000, 8000, 0, 64, 8});
+        DirectReach reach({});
+        const auto& found = reach.through([NSSet setWithObject:declared]);
+        twin = nil;
+        check(weak && found.size() == 3 && std::ranges::count(found, weak) == 1, "one live surface twin");
+        check(std::ranges::count(found, page) && std::ranges::count(found, gpu), "host and GPU alias");
+        check(!std::ranges::count(found, end) && !std::ranges::count(found, other), "adjacent and other surface");
+        check(gDirectReach.impliedTwin == 1 && gDirectReach.impliedMemory == 2, "deduplicated counters");
+    }
+    check(!weak && !directArgumentTextures().named(expired), "release removes weak index");
+    auto* fresh = texture({3000, 4000, 0, 64, 7});
+    check(uint32_t(expired) == uint32_t(fresh.argumentID) && expired != fresh.argumentID, "slot reused, generation changed");
+    auto set = std::make_shared<Memory>();
+    set->ranges.push_back(declared.directRange);
+    DirectReach snapshot({{set, true}});
+    set->ranges.clear();
+    const auto& kept = snapshot.through(nil);
+    check(kept.size() == 2 && std::ranges::count(kept, fresh) && gDirectReach.impliedQueueSet == 2, "queue snapshot");
+    check(DirectReach({{set, true}}).through(nil).empty(), "later empty set");
+    uint64_t words[] = {fresh.argumentID, expired, 0};
+    auto* bytes = [NSData dataWithBytes:words length:sizeof(words)];
+    DirectArgumentHandles h;
+    h.places = {{3, 0}, {3, 8}, {3, 16}};
+    auto& lines = directrecord::Recorder::shared().lines;
+    const auto inspect = [&](uint32_t encoder) {
+        directCountUnreachable(h, [&](unsigned) { return DirectBoundArguments{nil, bytes, 0}; },
+            [&](uint64_t id) { return id == fresh.argumentID; }, gDirectReach.unreachableDraw, {encoder, 'f'});
+    };
+    inspect(7);
+    check(gDirectReach.unreachableDraw == 1 && !gDirectReach.unreachableSurface && gDirectReach.empty == 1,
+          "stale ID cannot name the new surface");
+    check(lines == std::vector<std::string>{"# lookup 7 f 3 0 4 reachable", "# lookup 7 f 3 8 0 unreachable",
+          "# lookup 7 f 3 16 0 empty"}, "only local ID, no stale ID or payload");
+    inspect(6);
+    check(lines.size() == 3, "old encoder ignored");
+    h.places.clear();
+    h.incomplete = true;
+    inspect(7);
+    check(lines.back() == "# lookup 7 f 4294967295 0 0 unread", "unavailable reflection recorded");
+    for (const auto& line : lines)
+        puts(line.c_str());
+}
+
 int main()
 {
-    @autoreleasepool { layouts(); }
+    @autoreleasepool { layouts(); aliases(); }
     printf("preview host %d checks, %d failed\n", checks, errors);
     return errors != 0;
 }
