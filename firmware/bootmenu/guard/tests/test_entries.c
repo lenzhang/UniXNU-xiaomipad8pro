@@ -43,7 +43,8 @@ static UINT64 GetPerformanceCounter(void) {return (UINT64)stalls*10000000;}
 static UINT64 GetTimeInNanoSecond(UINT64 ns) {return ns;}
 static void PianoGhWdtPing(void) {++pings;}
 static EFI_STATUS stall(UINTN us) {assert(us==10000 && ++stalls==pings && stalls<5000);return 0;}
-static struct services {EFI_STATUS (*Stall)(UINTN);} bs={stall}, *gBS=&bs;
+static EFI_STATUS install(int *guid,void *data) {(void)guid;(void)data;return 0;}
+static struct services {EFI_STATUS (*Stall)(UINTN); EFI_STATUS (*InstallConfigurationTable)(int*,void*);} bs={stall,install}, *gBS=&bs;
 static BOOLEAN UniXNUToolsPollKey(EFI_INPUT_KEY *k,BOOLEAN *p)
 {
     (void)p; k->ScanCode=0; k->UnicodeChar='L'; return lang && stalls==1;
@@ -70,6 +71,55 @@ int fdt_setprop(void *f,int off,const char *name,const void *v,int len)
 {
     assert(off==1 && !strcmp(name,PIANO_INSTALLED_PROPERTY) && len==4);
     memcpy(f,v,4);return 0;
+}
+typedef int EFI_HANDLE;
+typedef char CHAR8;
+enum { EFI_NOT_FOUND=20, UniXNUActionExit, EfiResetCold };
+static int mInventoryGuid;
+static unsigned resets, launches;
+static int launched[4], ramdisk[4];
+static EFI_STATUS boot(int image, UNIXNU_CONFIG *config, UNIXNU_ENTRY *e)
+{
+    assert(image && config && launches<ARRAY_SIZE(launched));
+    launched[launches]=e->Path;
+    ramdisk[launches++]=e->Initrd;
+    return EFI_NOT_FOUND;
+}
+static void reset(int t, EFI_STATUS st, unsigned n, void *arg)
+{
+    assert(t==EfiResetCold && !st && !n && !arg); ++resets;
+}
+static struct runtime {void (*ResetSystem)(int,EFI_STATUS,unsigned,void *);} rt={reset},*gRT=&rt;
+#define UniXNUBootEntry boot
+#define UniXNULog(...) ((void)0)
+#define PianoLegacyGuard() FALSE
+#define PianoGhWdtDisarm() ((void)0)
+#define PianoGhWdtArm() ((void)0)
+#define PianoLoadEntryArgs(...) EFI_NOT_FOUND
+#define EFI_ERROR(st) ((st)!=EFI_SUCCESS)
+#define FreePool(a) ((void)(a))
+#define mMenu menu
+#include "../PianoLaunch.inc"
+static UINT8 journal[2][64];
+static int rd(void *ctx,unsigned n,UINT8 *buf) {(void)ctx;memcpy(buf,journal[n],64);return 0;}
+static int wr(void *ctx,unsigned n,const UINT8 *buf) {(void)ctx;memcpy(journal[n],buf,64);return 0;}
+static void launch_pair(void)
+{
+    const struct boot_guard_io io={rd,wr,NULL};
+    stage0_u64 page[512]={0};
+    UNIXNU_ENTRY entries[]={
+        {.Type=UniXNUEntryXnu,.Volume=1,.Path=1,.Initrd=6,.Id="macos"},
+        {.Type=UniXNUEntryXnu,.Volume=1,.Path=2,.Initrd=3,.Id="macos-prev"}};
+    UNIXNU_CONFIG c={entries,2,0,15,3,1};
+    files[1]=1;
+    assert(!PianoDiscover(&menu,&c,0,page,&io));
+    assert(PianoStart(1,&c,&entries[0],0)==EFI_NOT_FOUND);
+    assert(launches==2 && launched[0]==1 && ramdisk[0]==6 && launched[1]==2 && ramdisk[1]==3);
+    assert(resets==1 && c.Entries[0].PianoFailed);
+    assert(!PianoDiscover(&menu,&c,0,page,&io));
+    assert(PianoStart(1,&c,&entries[0],0)==EFI_NOT_FOUND);
+    assert(launches==3 && launched[2]==2 && ramdisk[2]==3 && resets==2);
+    assert(menu.session.guard.macos==3 && menu.session.guard.boot_bin==2);
 }
 int main(void)
 {
@@ -118,5 +168,6 @@ int main(void)
             assert(c.DefaultIndex==c.EntryCount-1 && menu.notice);
         }
     }
+    launch_pair();
     puts("selector, discovery, recovery, ADT/FDT, full menu and tools: ok");
 }

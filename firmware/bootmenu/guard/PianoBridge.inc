@@ -6,7 +6,7 @@
 #include <Library/HobLib.h>
 #include "../uefi_picker_disk_detect.h"
 #include "../uefi_picker_record.h"
-STATIC BOOLEAN PianoHasTrustCache(EFI_HANDLE Volume, CONST CHAR16 *Path)
+BOOLEAN PianoHasTrustCache(EFI_HANDLE Volume, CONST CHAR16 *Path)
 {
     STATIC CONST CHAR16 Suffix[] = L".trustcache";
     UINTN Len = StrLen(Path);
@@ -111,8 +111,8 @@ EFI_STATUS PianoLinuxTree(VOID *Tree)
         if (Abl && !lfdt_check_header(Abl) && linux_fdt_transplant(Abl, Tree))
             return EFI_VOLUME_CORRUPTED;
     }
-    return linux_fdt_set_installed_os(Tree, mMenu.inventory.installed)
-        ? EFI_VOLUME_CORRUPTED : EFI_SUCCESS;
+    if (linux_fdt_set_installed_os(Tree, mMenu.inventory.installed)) return EFI_VOLUME_CORRUPTED;
+    return linux_fdt_set_temporary(Tree, mMenu.inventory.temporary) ? EFI_VOLUME_CORRUPTED : EFI_SUCCESS;
 }
 
 BOOLEAN PianoInstalled(unsigned Id)
@@ -120,10 +120,27 @@ BOOLEAN PianoInstalled(unsigned Id)
     return !mMenu.session.temporary && stage0_os_installed(mMenu.inventory.installed, Id);
 }
 
+BOOLEAN PianoTemporary(VOID)
+{
+    return mMenu.session.temporary;
+}
+
 BOOLEAN PianoLegacyGuard(VOID)
 {
     // Existing Piano layouts predate macos_nvram. Never arm both guards.
     return !mMenu.session.temporary && !mMenu.session.io;
+}
+
+VOID PianoGuardSummary(CHAR16 *Line, UINTN Size)
+{
+    if (PianoTemporary()) {
+        UnicodeSPrint(Line, Size, L"Temporary boot");
+        return;
+    }
+    struct boot_guard_state st;
+    boot_guard_load(mMenu.session.io, &st);
+    UnicodeSPrint(Line, Size, L"macOS %u   Ubuntu %u   Previous stage %a",
+        (UINT32)st.g.macos, (UINT32)st.g.linux_os, stage0_boot_stage_name(st.previous));
 }
 
 EFI_STATUS PianoClearAttempts(VOID)
@@ -158,13 +175,23 @@ STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
 {
     BOOLEAN Ram = Config->Volume && IsRamPayloadVolume(Config->Volume);
     struct boot_guard_io *Io = !Ram && !EFI_ERROR(PianoGuardInit(&mGuardIo)) ? &mGuardIo : NULL;
-    if (PianoDiscover(&mMenu, Config, Ram, (volatile VOID *)(UINTN)UEFI_PICKER_RECORD_ADDRESS, Io))
+    volatile UINT64 *Page = (volatile UINT64 *)(UINTN)UEFI_PICKER_RECORD_ADDRESS;
+    // Preserve the existing v2 freshness test for a warm boot that bypassed
+    // the selector. A stale extension must never arm a one-shot or Android.
+    UINT8 Live = 0;
+    if (!Ram && (PianoBootFlagRead(&Live) != EFI_SUCCESS ||
+        uefi_picker_preferred_from_record((CONST VOID *)Page, UEFI_PICKER_RECORD_BYTES, Live,
+                                          TRUE, PICKER_OPTIONS) == PICKER_OPTIONS)) {
+        struct stage0_record stale;
+        (VOID)stage0_handoff_consume(Page, &stale);
+    }
+    if (PianoDiscover(&mMenu, Config, Ram, Page, Io))
         UniXNULog("guard: failed to rotate the boot journal");
-    if (!Config->EntryCount) return PianoTerminal(FALSE);
     if (boot_handoff_wants_fastboot(&mMenu.session.handoff)) {
         if (Io) (VOID)boot_guard_clear_launcher(Io);
         (VOID)PianoTerminal(TRUE);
     }
+    if (!Config->EntryCount) return PianoTerminal(FALSE);
     CONST CHAR8 **Ids = AllocatePool(Config->EntryCount * sizeof(*Ids));
     if (!Ids) return EFI_OUT_OF_RESOURCES;
     PianoChoose(&mMenu, Config, Ids);
@@ -174,51 +201,7 @@ STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
     return gBS->InstallConfigurationTable(&mInventoryGuid, &mMenu.inventory);
 }
 
-STATIC EFI_STATUS PianoStart(EFI_HANDLE ImageHandle, UNIXNU_CONFIG *Config,
-                             UNIXNU_ENTRY *Entry, UINTN Index)
-{
-    struct piano_session *s = &mMenu.session;
-    CONST CHAR8 *Id = PianoPrevious(Entry) ? "macos" : PianoPolicyId(Entry);
-    BOOLEAN Mac = bh_str_eq(Id, "macos");
-    BOOLEAN Prev = Mac && (PianoPrevious(Entry) || piano_use_previous(s));
-    BOOLEAN Paused = boot_entry_should_pause(Id, &s->guard, s->has_prev);
-    UNIXNU_ENTRY *Effective = Prev ? mMenu.previous : Entry;
-    if (!Effective) return EFI_NOT_FOUND;
-    if (piano_session_launch(s, Id, Prev)) UniXNULog("guard: attempt write failed");
-    PianoGhWdtPing();
-    CHAR16 *Args = NULL;
-    EFI_STATUS Status = EFI_SUCCESS;
-    UNIXNU_ENTRY Copy = *Effective;
-    if (Copy.Type == UniXNUEntryLinux && Copy.ArgsFile) {
-        Status = PianoLoadEntryArgs(Copy.Volume, Copy.ArgsFile, Copy.Args, &Args);
-        Copy.Args = Args;
-    }
-    if (!EFI_ERROR(Status)) Status = UniXNUBootEntry(ImageHandle, Config, &Copy);
-    if (Args) FreePool(Args);
-    // A pre-exit rejection permits immediate rollback. Re-run the complete
-    // loader, including the previous entry's own DT, trust cache and initrd.
-    if (Mac && !Prev && mMenu.previous && !mMenu.previous->Confirm && EFI_ERROR(Status)) {
-        if (piano_session_launch(s, Id, TRUE)) UniXNULog("guard: previous attempt write failed");
-        PianoGhWdtPing();
-        Status = UniXNUBootEntry(ImageHandle, Config, mMenu.previous);
-    }
-    if (Entry->Type == UniXNUEntryAction && Entry->Action == UniXNUActionExit) {
-        (VOID)gBS->InstallConfigurationTable(&mInventoryGuid, NULL);
-        return Status;
-    }
-    if (piano_session_returned(s, Id, (unsigned)Index, (unsigned)Config->DefaultIndex, Paused)
-        == BOOT_FAIL_COLD_RESET) {
-        PianoGhWdtDisarm();
-        gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-        PianoGhWdtArm();
-    }
-    Config->Entries[Index].PianoFailed = TRUE;
-    UINTN Next = PianoAuto(&mMenu, Config);
-    mMenu.no_auto = Next == Config->EntryCount;
-    if (!mMenu.no_auto) Config->DefaultIndex = Next;
-    Config->Timeout = -1;
-    return Status;
-}
+#include "PianoLaunch.inc"
 
 UINTN PianoResumeSeconds(VOID)
 {

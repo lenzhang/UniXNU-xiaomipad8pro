@@ -9,11 +9,7 @@
 #define PIANO_CONFIRM_QUIET_NS 600000000ULL
 #define PIANO_SECOND_NS 1000000000ULL
 
-static inline EFI_STATUS PianoMenuWait(UINTN microseconds)
-{
-    PianoGhWdtPing();
-    return gBS->Stall(microseconds);
-}
+#include "PianoTick.h"
 
 /* ConIn and Pogo are polled, including when the console has no WaitForKey.
  * Ignore repeats until a quiet interval. Noise never renews this deadline. */
