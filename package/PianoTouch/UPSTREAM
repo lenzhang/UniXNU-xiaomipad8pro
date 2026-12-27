@@ -1,10 +1,13 @@
 PianoTouch is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). What it takes from other work, and from where:
 
-Piano Focus Pen (M80p), protocol facts only. yzddmr6/xiaomipad-8pro-mainline
-a43f79c27444faff59576b1309e125f037448abc, device/piano-thp (nvt_stylus_frame.cpp,
-nvt_stylus_core.cpp and pen.cpp), via the Piano source analysis. StylusHidModel.h uses
-the NT36532E type-29 layout and models the solved portrait axes and BLE reports 5 and 2.
-No solver, calibration or donor implementation is included.
+The Focus Pen (M80p) on an NT36532E, from xiaomipad-8pro-mainline (piano's Ubuntu)
+a43f79c27444faff59576b1309e125f037448abc, device/piano-thp:
+  src/nvt_stylus.cpp, nvt_stylus.hpp, nvt_stylus_core.cpp, nvt_stylus_core.hpp (Apache-2.0, LICENSES/Apache-2.0.txt; "Derived from
+    ianchb/xiaomi-sheng-thp, commit 34046210932d654a4c0df0121ecc31c008f8148c"): the solver, ported to PenSolver.h. Its header says
+    what changed; PenFloat.h stands in for the float type. Not taken: preprocessStylusInterference, which the reference's own live
+    path never calls. tests/PenSolverReference.inc is what those sources give for the made-up frames of tests/PenSynthetic.h.
+  src/nvt_stylus_frame.cpp: the type-29 layout and its two checksums, protocol facts (StylusHidModel.h).
+  No panel number is in this repository: the calibration is this unit's own file, read by the build.
 
 NativeGeniSpi (UniXNU, github.com/Droid-VM/UniXNU, drivers/NativeGeniSpi, b5399b5646c4d7415deec6d887fd51715a97a024; the UniXNU
 catalog's QcomGeniSpi lineage), BSD-2-Clause-Patent:
