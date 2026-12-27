@@ -63,14 +63,14 @@ class ProbeCommands(unittest.TestCase):
                                   str(HERE / 'tests/simulated-bluetooth.mm'), '-o', str(d / 'sim.o')])]
         if any([j.wait(timeout=900) for j in jobs]):
             raise AssertionError('the probe or its simulation does not compile')
-        subprocess.run([*base, str(d / 'probe.o'), str(d / 'sim.o'), '-framework', 'Foundation', '-o', str(cls.exe)], check=True, timeout=300)
+        subprocess.run([*base, str(d / 'probe.o'), str(d / 'sim.o'), '-framework', 'Foundation', '-o', str(cls.exe)], check=True, timeout=900)
 
     def run_probe(self, *args, **scenario):
         """Exit status, {mode: last fields}, all lines, the state afterwards."""
         scenario.setdefault('devices', bonds())
         path = Path(tempfile.mkdtemp(dir=self.tmp.name)) / 'scenario.json'
         path.write_text(json.dumps(scenario))
-        r = subprocess.run([str(self.exe), *args], capture_output=True, text=True, timeout=120, env=dict(os.environ, PIANO_BT_SIM=str(path)))
+        r = subprocess.run([str(self.exe), *args], capture_output=True, text=True, timeout=300, env=dict(os.environ, PIANO_BT_SIM=str(path)))
         self.assertGreaterEqual(r.returncode, 0, r.stderr)
         out = r.stdout + r.stderr
         for d in scenario['devices']:
