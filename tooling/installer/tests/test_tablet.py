@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tests/installer/test_tablet.py.
+# Changed: the cuts are at every change of the storage, on tablet_files.py's tablet.
+"""The installer's four transactions on file-backed storage, with the power gone at every change of it."""
+import json
+import unittest
+
+from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
+import menu_config
+
+NEW = dict(version='0.3.0')
+OTHER_MACOS = dict(version='0.3.0', macos='27.4 (26D1)', system=NEXT_SYSTEM,
+                   records=[dict(path='/image/OS/sbin/launchd', cpu=1, subtype=2, filetype=2, hash_type=2, cdhash='33')])
+
+
+class Transactions(Case):
+    def check(self, t, layout, version='0.2.0', system=None):
+        """The tablet is one whole installation of LAYOUT: what boots, what it boots, and nothing of a stopped run."""
+        esp = t.files()
+        self.assertEqual(set(t.parts) - {p[1] for p in tablet.board.PROTECTED} - {'userdata', 'esp', 'macos_data', 'shared_data'},
+                         {'linux_rootfs'} if 'linux' in layout else set())
+        menu = menu_config.parse(esp[tablet.MENU].decode())
+        folder = menu_config.folder(menu['macos'])
+        self.assertTrue(folder.startswith(f'EFI/UniXNU/Payloads/v-{version}-'), folder)
+        for name in ('kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'scratch-data.img', 'VERSION'):
+            self.assertIn(f'{folder}/{name}', esp)
+        self.assertEqual(json.loads(esp[f'{folder}/VERSION'])['version'], version)
+        for entry in menu.values():
+            for key in ('path', 'initrd'):
+                if key in entry:
+                    self.assertIn('EFI/UniXNU/' + entry[key], esp)
+        self.assertEqual('android' in menu, 'android' in layout)
+        # The kernel is told of the volumes that are on the disk, and the disk of this ESP.
+        disk = json.loads(esp[tablet.SCAN + '/disk.json'])
+        root = t.system()
+        self.assertEqual(disk['main']['volumes'][0]['uuid'], root)
+        self.assertIn(root.encode(), esp[f'{folder}/kernel.macho.adt'])
+        if system:
+            self.assertEqual(root, system)
+        self.assertEqual(t.boot().split()[:3], [b'hook', b'selector', b'uefi' + version.encode()])
+        self.assertTrue(t.boot().endswith(t.triplet['boot_a'][-64:]))
+        for name in ('init_boot_a', 'vendor_boot_a'):
+            self.assertEqual(t.boot(name), t.triplet[name])
+        self.assertEqual(esp[tablet.BACKUP + '/android/boot_a.img'], t.triplet['boot_a'])
+        self.assertNotIn(tablet.STATE, esp)
+        self.assertFalse([name for name in esp if name.endswith('.NEW') or name.startswith(tablet.SAVED)])
+        self.assertIn(menu['maint-linux']['path'].removeprefix('Installer/').split('/')[0], ' '.join(esp))
+        shared = json.loads(t.files('shared_data')['piano-update/state.json'])
+        self.assertEqual(shared['default']['version'], folder.rsplit('/v-', 1)[1])
+        self.assertIn('piano-version=' + shared['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
+        return esp
+
+    def cuts(self, prepare, run, check, every=1):
+        """RUN(tablet) with the power gone at each change of the storage in turn, then again to the end after being cut a second time at the
+        first change it makes; CHECK(tablet) after each. PREPARE() makes the tablet before. Returns the number of changes."""
+        t = prepare()
+        t.changes = 0
+        run(t).run()
+        count = t.changes
+        check(t)
+        for cut in range(0, count, every):
+            with self.subTest(cut=cut, of=count):
+                t = prepare()
+                t.changes = 0
+                app = run(t)
+                t.cut = cut
+                with self.assertRaises(Stop) as stopped:
+                    app.run()
+                if cut < count - 1:   # the second cut, a little further on
+                    t.changes = 0
+                    app = run(t)
+                    t.cut = 1 + cut % 5
+                    try:
+                        app.run()
+                    except Stop:
+                        pass
+                run(t).run()
+                try:
+                    check(t)
+                except AssertionError as error:
+                    raise AssertionError(f'cut {cut} of {count} at {stopped.exception}: {error}') from error
+        return count
+
+    def test_every_layout_is_installed(self):
+        for layout in tablet.LAYOUT_SYSTEMS:
+            with self.subTest(layout=layout):
+                t = self.installed(layout)
+                self.check(t, layout)
+                flashes = [e[1] for e in t.log if e[0] == 'flash']
+                self.assertEqual(flashes, ['boot_a'])
+                self.assertLess(t.log.index(('assemble', tablet.CFG['disk'] + '36')), t.log.index(('flash', 'boot_a')))
+                self.assertIn(('erase', 'userdata'), t.log)
+
+    def test_the_sizes_chosen_are_made(self):
+        t = self.installed(sizes=dict(android=40, linux=30, shared=2))
+        sizes = {name: (p['last'] - p['first'] + 1) * 4096 >> 30 for name, p in t.parts.items()}
+        self.assertEqual((sizes['userdata'], sizes['linux_rootfs'], sizes['shared_data']), (40, 30, 2))
+        self.check(t, 'android-linux-macos')
+
+    def test_a_cut_installation_goes_on(self):
+        kept = {}
+
+        def again(t):
+            # The interface shows the stopped installation first, and the layout it was for.
+            app = self.app(t, 'install', 'android-linux-macos')
+            app.connect()
+            esp = app.read_esp()
+            if esp.get('state'):
+                self.assertEqual(app.modes(esp)[0], 'install')
+                kept.setdefault(id(t), t.files().get(tablet.SAVED + '/identity.toml'))
+            return self.app(t, 'install', 'android-linux-macos')
+
+        def check(t):
+            esp = self.check(t, 'android-linux-macos', system=Release(t).system)
+            if id(t) in kept:   # one identity from the first write on
+                self.assertEqual(esp[identity.FILE], kept.pop(id(t)))
+        self.assertGreater(self.cuts(self.tablet, again, check), 60)
+
+    def test_reinstalling_macos_keeps_android_linux_and_the_menu(self):
+        mine = ('[[entry]]\nid = "ubuntu"\ntitle = "Ubuntu"\ntype = "linux"\npath = "Ubuntu/Image"\n')
+
+        def prepare():
+            t = self.installed()
+            t.data('userdata').write_bytes(b'photos')
+            t.data('linux_rootfs').write_bytes(b'ubuntu')
+            esp = t.data('esp')
+            (esp / 'EFI/UniXNU/Ubuntu').mkdir()
+            (esp / 'EFI/UniXNU/Ubuntu/Image').write_bytes(b'linux')
+            menu = esp / tablet.MENU
+            menu.write_text(menu.read_text().replace('kt_fixed_zones=120', 'kt_fixed_zones=99') + mine)
+            t.identity = t.files()[identity.FILE]
+            t.before = t.parts
+            return t
+
+        def check(t):
+            esp = self.check(t, 'android-linux-macos')
+            self.assertEqual((t.data('userdata').read_bytes(), t.data('linux_rootfs').read_bytes()), (b'photos', b'ubuntu'))
+            self.assertEqual((esp[identity.FILE], esp['EFI/UniXNU/Ubuntu/Image'], t.parts), (t.identity, b'linux', t.before))
+            self.assertIn(mine, esp[tablet.MENU].decode())
+            self.assertIn('kt_fixed_zones=99', esp[tablet.MENU].decode())
+        self.cuts(prepare, lambda t: self.app(t, 'reinstall-macos'), check, every=3)
+
+    def test_an_update_keeps_the_data_and_the_version_before(self):
+        def prepare():
+            t = self.installed('android-macos')
+            t.data('userdata').write_bytes(b'photos')
+            t.before = menu_config.macos_folder(t.files()[tablet.MENU].decode())
+            t.identity = t.files()[identity.FILE]
+            return t
+
+        def check(t):
+            esp = self.check(t, 'android-macos', '0.3.0')
+            self.assertEqual(menu_config.folder(menu_config.parse(esp[tablet.MENU].decode())['macos-rollback']), t.before)
+            self.assertEqual((t.data('userdata').read_bytes(), esp[identity.FILE]), (b'photos', t.identity))
+            shared = t.files('shared_data')
+            state = json.loads(shared['piano-update/state.json'])
+            place = f'piano-update/{state["default"]["version"]}/'
+            self.assertEqual((shared[place + 'apply-update.sh'], shared[place + 'userland-update.tar']), (b'apply 0.3.0', b'programs 0.3.0'))
+            self.assertIn(tablet.hashlib.sha256(b'apply 0.3.0').hexdigest(), esp[tablet.MENU].decode() + str(esp))
+            # The programs of the version before are trusted until macOS has installed the new ones.
+            folder = menu_config.macos_folder(esp[tablet.MENU].decode())
+            self.assertIn(b'/p', esp[folder + '/kernel.macho.trustcache'])
+        self.cuts(prepare, lambda t: self.app(t, 'update', release=Release(t, **NEW)), check)
+
+    def test_at_each_cut_of_an_update_what_the_menu_starts_is_whole(self):
+        reference = self.installed('android-macos')
+        reference.changes = 0
+        self.app(reference, 'update', release=Release(reference, **NEW)).run()
+        for cut in range(reference.changes):
+            t = self.installed('android-macos')
+            t.changes = 0
+            app = self.app(t, 'update', release=Release(t, **NEW))
+            t.cut = cut
+            with self.assertRaises(Stop):
+                app.run()
+            esp = t.files()
+            folder = menu_config.macos_folder(esp[tablet.MENU].decode())
+            version = json.loads(esp[folder + '/VERSION'])['version']
+            for name in ('kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'scratch-data.img'):
+                self.assertIn(f'{folder}/{name}', esp)
+            self.assertIn(version.encode(), esp[folder + '/kernel.macho'])
+
+    def test_an_update_to_another_macos_changes_the_disk_and_the_esp_together(self):
+        def prepare():
+            t = self.installed('android-linux-macos')
+            t.data('linux_rootfs').write_bytes(b'ubuntu')
+            return t
+
+        def check(t):
+            esp = self.check(t, 'android-linux-macos', '0.3.0', NEXT_SYSTEM)
+            self.assertNotIn('macos-rollback', menu_config.parse(esp[tablet.MENU].decode()))   # its system is gone
+            self.assertEqual(t.data('linux_rootfs').read_bytes(), b'ubuntu')
+        self.cuts(prepare, lambda t: self.app(t, 'update', release=Release(t, **OTHER_MACOS)), check)
+
+    def test_an_update_without_room_for_another_macos_writes_nothing(self):
+        t = self.installed()
+        before, t.changes = t.files(), 0
+        System.full = True
+        self.addCleanup(setattr, System, 'full', False)
+        with self.assertRaisesRegex(ValueError, '27.3 .* to 27.4 .* 24 GiB .* Nothing was written'):
+            self.app(t, 'update', release=Release(t, **OTHER_MACOS)).run()
+        self.assertEqual(t.files(), before)
+
+    def test_android_comes_back_as_it_was(self):
+        def prepare():
+            t = self.tablet()
+            t.stock = t.parts
+            self.app(t, 'install', 'android-linux-macos').run()
+            return t
+
+        def check(t):
+            self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
+            self.assertEqual({n: (p['number'], p['first'], p['last'], p['kind']) for n, p in t.parts.items()},
+                             {n: (p['number'], p['first'], p['last'], p['kind']) for n, p in t.stock.items()})
+            self.assertEqual(t.data('userdata').read_bytes(), b'')
+
+        def run(t):
+            app = self.app(t, 'restore-android')
+            app.connect()
+            if app.existing == 'stock':   # the backup went with its volume: Android's boot and table are back, its data is left to erase
+                app.fb.erase('userdata')
+                return type('Done', (), dict(run=lambda self: None))()
+            return app
+        self.cuts(prepare, run, check)
+
+    def test_a_second_installation_keeps_the_first_backup(self):
+        t = self.installed('android-macos')
+        first = {name: data for name, data in t.files().items() if name.startswith(tablet.BACKUP)}
+        self.app(t, 'install', 'linux-macos').run()
+        self.check(t, 'linux-macos')
+        self.assertEqual({name: data for name, data in t.files().items() if name.startswith(tablet.BACKUP)}, first)
+
+    def test_a_low_battery_stops_before_any_write(self):
+        t = self.tablet()
+        t.power(20, False)
+        t.changes = 0
+        with self.assertRaisesRegex(ValueError, 'Battery at 20%'):
+            self.app(t, 'install', 'macos').run()
+        self.assertEqual((t.changes, t.log), (0, []))
+        t.power(20, True)
+        self.app(t, 'install', 'macos').run()
+
+    def test_another_account_or_region_assembles_again(self):
+        t = self.tablet()
+        app = self.app(t, 'install', 'macos')
+        app.write_boot = lambda keep: (_ for _ in ()).throw(Stop('boot'))
+        with self.assertRaises(Stop):
+            app.run()
+        release = Release(t)
+        self.app(t, 'install', 'macos', release, region='ja_JP', account=dict(user='me', password='secret')).run()
+        self.assertIn('locale = "ja_JP"', release.recipes[0])
+        self.assertFalse([name for name, data in t.files().items() if b'secret' in data])
+        self.check(t, 'macos')
+
+
+if __name__ == '__main__':
+    unittest.main()
