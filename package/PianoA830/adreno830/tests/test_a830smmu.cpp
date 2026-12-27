@@ -296,7 +296,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
     CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==16?34u:32u));
     CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
-    CHECK(wcPages-wcBefore==(0x1C000+0x7000+4*0x1000+4*(0x8000+0x1000+0xE00000))/4096);   /* every kernel buffer write-combined */
+    CHECK(wcPages-wcBefore==(0x1C000+0x7000+4*0x1000+4*(0x8000+0x1000+0xD38000))/4096);   /* every kernel buffer write-combined */
     CHECK(model.at(0x800)==0x80000000 && model.at(0xC00)==0x300 && model.at(0x800+12)==0x80000001 && model.at(0xC00+12)==0x300);
     CHECK(model.at(cb0+0x30)==tcrOf0(aperture_gib) && model.at(cb0)==sctlrRead(0) && model.at(cb0+4)==0x303 && model.at(cb0+0x38)==mair0());
     CHECK(gpuReport.program.actlr==0x303 && gpuReport.program.actlr_read==0x303 && smmu.bankState(0)->actlr_written);
@@ -959,7 +959,8 @@ static void wideFallbackCases()
     }
     /* UniXNU-piano (2026-12-23, W-091): in paged mode the context opens the whole input IDR2.UBS reports, tables on demand (a few pages,
      * not a pool): 48 bits on SM8750. A BO maps below 2^39 and at the top of the space, through the level-0 root; the end itself is
-     * refused. */
+     * refused. The four rings' records are the largest thing mapped at the start: a last-level table maps 2 MiB, so a record needs
+     * seven and one more where it does not begin on a table. */
     struct Paged {uint32_t idr2;unsigned bits;};
     for(const Paged &c:{Paged{0x5511,48},Paged{0x5211,40},Paged{0x5111,36},Paged{0x1011,32}}) {
         Adreno830Status status{};
@@ -976,7 +977,7 @@ static void wideFallbackCases()
         NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,true};
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready() && gpu.paged());
         const uint64_t end=UINT64_C(1)<<c.bits;
-        CHECK(gpu.apertureBytes()==end && gpu.inputBits()==c.bits && report.table_pages>0 && report.table_pages<16);
+        CHECK(gpu.apertureBytes()==end && gpu.inputBits()==c.bits && report.table_pages>0 && report.table_pages<16+4*8);
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==tcrOfInput(c.bits) && model.aborts==0 && model.violations==0);
         NativeAdrenoVm *vm=gpu.vm();
         CHECK(vm && vm->paged());

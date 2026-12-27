@@ -19,6 +19,8 @@ unsigned a830HostWaiting(void *event);
 /* Thread calls: manual mode runs nothing by itself; a830HostRunCalls runs every pending call whose deadline passed (or all
  * pending ones with ignore_deadline) once, in the caller's thread, and returns how many ran. */
 void a830HostManualCalls(bool manual);
+/* Those allocated so far stay manual, whatever the mode is later. */
+void a830HostKeepManual(void);
 unsigned a830HostRunCalls(bool ignore_deadline);
 /* Pending/started state and run count of one call. */
 bool a830HostCallPending(A830Call *call);

@@ -157,7 +157,8 @@ void boot()
     binding={&programmer,&context,0,A830SmmuModel::cb(0),routes,2};
     EXPECT(!g->vm.attachPaged(binding,1000));
     EXPECT(!g->vm.reserveWindow(0,0x100000) && !g->vm.reserveWindow(0x4000000,0xC00000));
-    a830HostClock(nullptr);   /* the waiters' time is the real one */
+    a830HostClock(nullptr);   /* the waiters' time is the real one, */
+    a830HostManualCalls(false);   /* and the events' thread call runs by itself */
     g->vm.setFenceSource(&g->submit.line());
     const NativeAdrenoSubmitLocks locks={g,
         [](void *c,NativeAdrenoSubmitLock which) {static_cast<Gpu *>(c)->locks[which].lock();},

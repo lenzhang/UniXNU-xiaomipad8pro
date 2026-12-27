@@ -135,6 +135,7 @@ public:
         const NativeAdrenoRingIo io={this,ringWrite,ringRead,barrier,this,fenceStatus,nullptr};
         const uint64_t ttbr0=UINT64_C(1)<<48|0x81234000;
         CHECK(!rings.attach(io,NativeAdrenoRingCache{},buffers_,ttbr0));
+        a830HostKeepManual();                          /* the machine is made for one thread */
         const auto *info=reinterpret_cast<const uint32_t *>(pages_[GpuBufferSmmuInfo].get());
         CHECK(info[0]==0x241350D5 && (info[2]|uint64_t(info[3])<<32)==ttbr0);
         restart();

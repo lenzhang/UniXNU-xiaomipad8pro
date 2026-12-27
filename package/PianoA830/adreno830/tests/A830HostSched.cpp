@@ -26,11 +26,12 @@ struct Waiter {
     bool waiting=false,abort=false,abortable=true;
 };
 
-std::mutex &lock() {static std::mutex m;return m;}
-std::condition_variable &changed() {static std::condition_variable c;return c;}
-std::vector<Waiter *> &waiters() {static std::vector<Waiter *> v;return v;}
+/* Never destroyed: the workers of calls nobody freed still wait when main() returns. */
+std::mutex &lock() {static auto &m=*new std::mutex;return m;}
+std::condition_variable &changed() {static auto &c=*new std::condition_variable;return c;}
+std::vector<Waiter *> &waiters() {static auto &v=*new std::vector<Waiter *>;return v;}
 /* Aborts aimed at threads that have not waited yet (they register on their first wait). */
-std::vector<std::thread::id> &pendingAborts() {static std::vector<std::thread::id> v;return v;}
+std::vector<std::thread::id> &pendingAborts() {static auto &v=*new std::vector<std::thread::id>;return v;}
 
 struct Registered {
     Waiter waiter;
@@ -146,13 +147,13 @@ std::vector<uint64_t> a830HostWaitDeadlines(void)
 struct A830Call {
     A830CallFn function=nullptr;
     void *param0=nullptr;
-    bool pending=false,running=false,stop=false;
+    bool pending=false,running=false,stop=false,manual=false;
     uint64_t deadline=0,runs=0;
     std::thread worker;
 };
 
 namespace {
-std::vector<A830Call *> &calls() {static std::vector<A830Call *> v;return v;}
+std::vector<A830Call *> &calls() {static auto &v=*new std::vector<A830Call *>;return v;}
 bool gManual=false;
 uint64_t gDelayed=0;
 
@@ -160,8 +161,8 @@ void work(A830Call *call)
 {
     std::unique_lock<std::mutex> g(lock());
     for(;;) {
-        while(!call->stop && (gManual || !call->pending || a830Now()<call->deadline)) {
-            if(!gManual && call->pending)changed().wait_until(g,at(call->deadline));
+        while(!call->stop && (gManual || call->manual || !call->pending || a830Now()<call->deadline)) {
+            if(!gManual && !call->manual && call->pending)changed().wait_until(g,at(call->deadline));
             else changed().wait(g);
         }
         if(call->stop)return;
@@ -226,6 +227,12 @@ void a830HostManualCalls(bool manual)
     std::lock_guard<std::mutex> g(lock());
     gManual=manual;
     changed().notify_all();
+}
+
+void a830HostKeepManual(void)
+{
+    std::lock_guard<std::mutex> g(lock());
+    for(A830Call *call:calls())call->manual=true;
 }
 
 unsigned a830HostRunCalls(bool ignore_deadline)
