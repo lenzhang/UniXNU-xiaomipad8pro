@@ -126,7 +126,8 @@ fn padded_convolutions() {
 
 #[test]
 fn padded_convolutions_through_threadgroup_memory() {
-    check(&["convolve_blocked."]);
+    // 30 of the 150: the interpreter needs minutes for them all. backend.c has every one.
+    check(&["convolve_blocked.00", "convolve_blocked.05", "convolve_blocked.10"]);
 }
 
 #[test]
