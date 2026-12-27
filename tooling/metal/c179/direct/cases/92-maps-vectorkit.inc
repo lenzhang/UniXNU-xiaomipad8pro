@@ -283,7 +283,11 @@ void visibilityCases(id<MTLDevice> device, id<MTLLibrary> graphics)
                 "dm92(c) OOB visibility offset must fail CB");
     }
 
-    // (d) Remaining unsupported render pass features name the exact feature.
+    // (d) Apple1 must not select a render path that Direct can only refuse.
+    // Every refused pass must also make its committed command buffer observably
+    // fail: a recovery counter or frame rate alone can make black frames look healthy.
+    require(![device supportsFamily:MTLGPUFamilyApple1],
+            "dm92(d) Apple1 selects VectorKit's unsupported imageblock render path");
     auto checkRefusal = [&](MTLRenderPassDescriptor* pass, const char* expectedToken) {
         auto cb = [queue commandBuffer];
         require([cb renderCommandEncoderWithDescriptor:pass] == nil,

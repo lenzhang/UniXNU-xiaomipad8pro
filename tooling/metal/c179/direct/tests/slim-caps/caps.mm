@@ -337,8 +337,9 @@ static void predicates()
     check(yes("supportsDynamicAttributeStride") &&
           class_getInstanceMethod(NAMDirectRenderEncoder.class, @selector(setVertexBuffer:offset:attributeStride:atIndex:)),
           "dynamic strides: the predicate and the encoder agree");
-    check(!yes("supportsTileShaders") && !yes("supportsImageBlocks") && ![device supportsFamily:MTLGPUFamilyApple4] &&
-          ![device supportsFamily:MTLGPUFamilyApple5], "no tile shaders, no Apple4 or Apple5");
+    check(!yes("supportsTileShaders") && !yes("supportsImageBlocks") && ![device supportsFamily:MTLGPUFamilyApple1] &&
+          ![device supportsFamily:MTLGPUFamilyApple4] && ![device supportsFamily:MTLGPUFamilyApple5],
+          "no tile shaders or imageblocks, no Apple1, Apple4 or Apple5");
     check([device supportsFamily:MTLGPUFamilyMetal4] == yes("supportsMTL4CommandQueue"), "Metal 4 and its queue");
     static constexpr uint8_t family[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
     for (unsigned i = 0; i < std::size(family); ++i)
