@@ -268,6 +268,7 @@ inline int piano_video_native_encoder_prepare(uint32_t sid,const pianovideo::enc
 }
 inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,bool){std::abort();}
 inline int piano_video_native_encoder_submit_direct(uint32_t,pianovideo::enc::DirectInput **,uint32_t,uint64_t,bool){std::abort();}
+inline int piano_video_native_encoder_retune(uint32_t,uint32_t,uint32_t,uint32_t){std::abort();}
 inline int piano_video_native_encoder_poll(uint32_t){std::abort();}
 inline int piano_video_native_encoder_take(uint32_t,uint8_t *,uint32_t,uint32_t *,uint64_t *){std::abort();}
 inline int piano_video_native_encoder_drain(uint32_t){std::abort();}

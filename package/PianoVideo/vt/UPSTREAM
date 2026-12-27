@@ -57,3 +57,14 @@ Piano keeps hev1 and the session scratch. Start clips the display to the
 SPS picture. Samples reuse this aperture, and dcan compares the allocation
 and range too. HEVC reserves the SPS load. PianoVideoVTHost.cpp logs the
 effective output. No donor transport or board data.
+
+Colour entries of an encoded sample's format description (BSD-2-Clause-Patent,
+Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors).
+Adapted from yzddmr6/onepluspad-2pro-macos at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4:
+  drivers/soc/video/vt/Sm8750VideoVTEncoder.h serializeSampleBuffer
+    -> PianoVideoVTEncodeWire.h writeSample
+The file carries no Origin line of its own.
+Retain the keyv{strk, strk} pairs and the CoreVideo key names. Piano writes
+them only when the client named something other than BT.709 and keeps any name.
+No donor property policy, preference or board data.

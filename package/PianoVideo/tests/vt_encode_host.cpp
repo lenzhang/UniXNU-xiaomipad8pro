@@ -631,6 +631,19 @@ int piano_video_native_encoder_submit_direct(uint32_t sid,enc::DirectInput **sou
   ++iris.submits;
   return 0;
 }
+int piano_video_native_encoder_retune(uint32_t sid,uint32_t bitrate,uint32_t peak,uint32_t gop) {
+  std::lock_guard guard(iris.lock);
+  iris.check(sid);
+  auto next = iris.preparedSettings;
+  next.bitrate = bitrate;
+  next.peak = peak;
+  next.gop = gop;
+  assert(!iris.paused && enc::admitted(next));
+  iris.preparedSettings = next;
+  iris.bitrate = bitrate;
+  iris.gop = gop;
+  return 0;
+}
 int piano_video_native_encoder_poll(uint32_t sid) {
   enc::DirectInput *retired = nullptr;
   {
@@ -1133,8 +1146,8 @@ void appProperties()
   set("ProfileLevel", [](Plist &p) { return p.string("H264_High_AutoLevel"); }, 0);
   set("H264EntropyMode", [](Plist &p) { return p.string("CAVLC"); }, vtencode::Parameter);
   set("H264EntropyMode", [](Plist &p) { return p.string("CABAC"); }, 0);
-  set("ColorPrimaries", [](Plist &p) { return p.string("ITU_R_2020"); }, vtencode::Parameter);
   assert(!copyValue(h, "ColorPrimaries", vtencode::Unsupported));
+  set("ColorPrimaries", [](Plist &p) { return p.string("ITU_R_2020"); }, 0);
   for (const char *key : {"ColorPrimaries", "TransferFunction", "YCbCrMatrix"})
     set(key, [](Plist &p) { return p.string("ITU_R_709_2"); }, 0);
   set("FieldCount", [](Plist &p) { return p.integer(2); }, vtencode::Parameter);
@@ -1142,7 +1155,7 @@ void appProperties()
   // Quality 0..1 rides HFI_RC_CQ with the quality mode property (0.75 -> 75).
   set("Quality", [](Plist &p) { return p.real(doubleBits(0.75)); }, 0);
   set("UsingHardwareAcceleratedVideoEncoder", [](Plist &p) { return p.boolean(false); }, vtencode::ReadOnly);
-  set("ExpectedFrameRate", [](Plist &p) { return p.real(doubleBits(0.5)); }, vtencode::Parameter);
+  set("ExpectedFrameRate", [](Plist &p) { return p.integer(0); }, vtencode::Parameter);
   set("ExpectedFrameRate", [](Plist &p) { return p.real(doubleBits(-30.0)); }, vtencode::Parameter);
   // 29.97 runs at the nearest integral rate (30), exactly as the fixed-rate sessions did.
   set("ExpectedFrameRate", [](Plist &p) { return p.real(doubleBits(29.97)); }, 0);
@@ -1154,7 +1167,7 @@ void appProperties()
   assert(e2host::PlistView(*copyValue(h, "AllowFrameReordering")).boolean(0) == true);
   assert(e2host::PlistView(*copyValue(h, "YCbCrMatrix")).string(0) == "ITU_R_709_2");
 
-  // One unknown key does not discard the others; the reply still says so.
+  // One unknown key does not discard the others.
   auto multi = h.request(cc("emul"));
   Plist p;
   const int names[] = {p.string("Quality"), p.string("AverageBitRate"), p.string("ExpectedFrameRate"),
@@ -1180,7 +1193,7 @@ void appProperties()
     }
     parameter(wide, cc(",pro"), cc("=pls"), plistBytes(q, q.dict(k, v, 20)));
     assert(!h.send(wide));
-    h.expect(cc("emul"), vtencode::Unsupported);
+    h.expect(cc("emul"), 0);
     assert(e2host::PlistView(*copyValue(h, "RealTime")).boolean(0) == true);
   }
 
@@ -1204,7 +1217,8 @@ void appProperties()
   // key frame limit at 60 fps is 120 frames.
   h.control(cc("epfr"), 0);
   assert(iris.bitrate == 8000000 && iris.gop == 120);
-  set("RealTime", [](Plist &p) { return p.boolean(false); }, vtencode::ReadOnly);
+  set("RealTime", [](Plist &p) { return p.boolean(false); }, 0);
+  set("ProfileLevel", [](Plist &p) { return p.string("H264_Main_AutoLevel"); }, vtencode::ReadOnly);
   h.control(cc("einv"), 0);
   h.waitWorker();
 
@@ -1223,8 +1237,8 @@ void appProperties()
 
 // The RC table over the wire: ConstantBitRate -> CBR (peak at the target, incompatible with
 // AverageBitRate), Quality 0..1 -> CQ, AverageBitRate -> VBR. The 10-bit gate
-// (machdep.piano_video_enc_10bit) moves live HEVC sessions to P010/Main10 and admits the PQ/HLG
-// transfer strings; everything HDR is refused while the gate is closed.
+// (machdep.piano_video_enc_10bit) moves live HEVC sessions to P010/Main10 and signals the PQ/HLG
+// transfers natively; without it Main10 is refused and the names only describe the samples.
 // AIR1 control. Compare the published PixelFormatType graph with the
 // admission function used for both client lookup and locked input.
 void senderFormats() {
@@ -1235,15 +1249,12 @@ void senderFormats() {
     e2host::PlistView view(data);
     const auto fmt=view.key(view.top,"PixelFormatType").value();
     std::vector<uint32_t> offered;
-    if (ten) offered.push_back(uint32_t(view.integer(fmt).value()));
-    else {
-      const auto list=view.references(fmt,false);
-      assert(list);
-      for (auto id:*list) offered.push_back(uint32_t(view.integer(id).value()));
-    }
-    for (auto pixel:{enc::k420v,enc::k420f,enc::kf420,enc::kBgra,enc::kX420,cc("v308"),cc("x444")}) {
+    const auto list=view.references(fmt,false);
+    assert(list);
+    for (auto id:*list) offered.push_back(uint32_t(view.integer(id).value()));
+    for (auto pixel:{enc::k420v,enc::k420f,enc::kf420,enc::kBgra,enc::kX420,enc::kXF20,cc("v308"),cc("x444")}) {
       const bool advertised=std::find(offered.begin(),offered.end(),pixel)!=offered.end();
-      const bool supported=ten ? pixel==enc::kX420 :
+      const bool supported=ten ? enc::isP010(pixel) :
           pixel==enc::k420v || pixel==enc::k420f || pixel==enc::kf420 || pixel==enc::kBgra;
       const EncoderSurfaceFixture fixture(320,240,supported?pixel:enc::k420v,64);
       auto bytes=fixture.record(SurfaceID);
@@ -1288,14 +1299,12 @@ void rateControlAndTenBit()
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
-  // Main10 and PQ are refused while the capability is disabled.
+  // Main10 is refused while the capability is disabled.
   {
     Harness h;
     h.create();
     assert(!h.send(setValue(h, "ProfileLevel", [](Plist &p) { return p.string("HEVC_Main10_AutoLevel"); })));
     h.expect(cc("eset"), vtencode::Parameter);
-    assert(!h.send(setValue(h, "TransferFunction", [](Plist &p) { return p.string("SMPTE_ST_2084"); })));
-    h.expect(cc("eset"), vtencode::Unsupported);
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
@@ -1333,36 +1342,39 @@ void rateControlAndTenBit()
     }
     // PQ/HLG ride this lane: the session carries the described BT.2020 container
     // (transfer 16/18, primaries/matrix 9) in its packed SIGNAL_COLOR_INFO.
-    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
+    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084_PQ"); })));
     h.expect(cc("eset"), 0);
-    assert(*e2host::PlistView(*copyValue(h, "TransferFunction")).string(0) == "SMPTE_ST_2084");
-    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("ARIB_STD_B67"); })));
+    assert(*e2host::PlistView(*copyValue(h, "TransferFunction")).string(0) == "SMPTE_ST_2084_PQ");
+    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("ITU_R_2100_HLG"); })));
     h.expect(cc("eset"), 0);
     assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("ITU_R_709_2"); })));
     h.expect(cc("eset"), 0);
     assert(*e2host::PlistView(*copyValue(h, "TransferFunction")).string(0) == "ITU_R_709_2");
-    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
+    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084_PQ"); })));
     h.expect(cc("eset"), 0);
     h.control(cc("epfr"), 0);
     assert(iris.preparedSettings.profile == enc::HevcMain10 && iris.preparedSettings.tenBit);
+    assert(iris.preparedSettings.transfer == enc::TransferPq && iris.preparedSettings.primaries == enc::PrimariesBt2020);
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
   {
-    // AVC with the gate open still refuses the HDR transfers.
+    // AVC with the gate open has no HDR container to signal.
     iris.args = Enabled;
     Harness h;
     h.create();
     assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("H264_Main_AutoLevel"); })));
     h.expect(cc("eset"), 0);
-    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
-    h.expect(cc("eset"), vtencode::Unsupported);
+    assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084_PQ"); })));
+    h.expect(cc("eset"), 0);
+    h.control(cc("epfr"), 0);
+    assert(!iris.preparedSettings.transfer);
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
   piano_video_enc_10bit = 0;
   iris.args = Enabled;
-  assert(iris.closes == closes + 3 && iris.legacySlot().phase == stream::Owner::Idle);
+  assert(iris.closes == closes + 4 && iris.legacySlot().phase == stream::Owner::Idle);
   iris.closes = closes;
 }
 
@@ -1401,7 +1413,7 @@ void encodeAndFlush()
   h.create();
   assert(!h.send(setNumber(h, "AverageBitRate", 3000000)));
   h.expect(cc("eset"), 0);
-  assert(!h.send(setNumber(h, "AverageBitRate", 40000001)));
+  assert(!h.send(setNumber(h, "AverageBitRate", -1)));
   h.expect(cc("eset"), vtencode::Parameter);
   // 0 is "no limit" and a larger limit than the native maximum is met by the
   // native GOP: both are accepted. A negative interval is not a number here.
@@ -1412,7 +1424,7 @@ void encodeAndFlush()
   auto multi = h.request(cc("emul"));
   Plist p;
   const int names[] = {p.string("AverageBitRate"), p.string("ExpectedFrameRate")};
-  const int values[] = {p.integer(4000000), p.integer(61)};
+  const int values[] = {p.integer(4000000), p.integer(-61)};
   parameter(multi, cc(",pro"), cc("=pls"), plistBytes(p, p.dict(names,values,2)));
   assert(!h.send(multi));
   h.expect(cc("emul"), vtencode::Parameter);
@@ -1426,7 +1438,7 @@ void encodeAndFlush()
   const auto value = m.get(cc(",val"), cc("=pls"));
   assert(value);
   e2host::PlistView v(*value);
-  assert(v.integer(v.top) == 3000000);
+  assert(v.integer(v.top) == 4000000);   // the good value of the batch stays
 
   uint32_t decode = 0;
   assert(!piano_video_native_open(&decode) && iris.legacySlot().start(decode));
@@ -1439,9 +1451,9 @@ void encodeAndFlush()
   assert(!piano_video_native_close(decode));
 
   h.control(cc("epfr"), 0);
-  assert(iris.bitrate == 3000000 && iris.gop == 17 && iris.prepares == 1);
+  assert(iris.bitrate == 4000000 && iris.gop == 17 && iris.prepares == 1);
   assert(!h.send(setNumber(h, "AverageBitRate", 2000000)));
-  h.expect(cc("eset"), vtencode::ReadOnly);
+  h.expect(cc("eset"), 0);
 
   auto bad = h.frame();
   bad.pop_back();
@@ -1638,7 +1650,7 @@ void hevcEncode()
   const e2host::PlistView profile(*value);
   assert(profile.string(profile.top) == "HEVC_Main_AutoLevel");
   assert(!h.send(setNumber(h, "AverageBitRate", 25000001)));
-  h.expect(cc("eset"), vtencode::Parameter);
+  h.expect(cc("eset"), 0);
 
   uint32_t decoder = 0, unused = 0;
   assert(!piano_video_native_open(&decoder) && iris.legacySlot().start(decoder));

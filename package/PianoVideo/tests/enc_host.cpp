@@ -891,6 +891,23 @@ static void vtStreamingTests()
     CHECK(!r.t.shutdown() && r.t.r.closed);
   }
   {
+    // A running stream's rate: only what changed is sent, on the RAW port, and nothing while it drains.
+    Run r(640, 480);
+    CHECK(r.t.retuneStream(3000000, 0, 9) == kErrArgument);
+    r.t.streaming = r.peer.streaming = true;
+    CHECK(!r.t.startSession());
+    const auto first = r.peer.sent.size();
+    const auto rate = r.t.set.bitrate, gop = r.t.set.gop;
+    CHECK(!r.t.retuneStream(rate, 0, gop) && r.peer.sent.size() == first);
+    CHECK(!r.t.retuneStream(rate + 1000000, 0, gop) && r.peer.sent.size() == first + 1);
+    CHECK(r.peer.sent.back().type == PropTotalBitrate && r.peer.sent.back().port == PortRaw && r.peer.sent.back().v0 == rate + 1000000);
+    CHECK(!r.t.retuneStream(rate + 1000000, 0, gop + 30) && r.peer.sent.size() == first + 2);
+    CHECK(r.peer.sent.back().type == PropMaxGopFrames && r.peer.sent.back().port == PortRaw && r.peer.sent.back().v0 == gop + 30);
+    CHECK(r.t.retuneStream(0, 0, gop) == kErrArgument && r.t.set.bitrate == rate + 1000000);
+    CHECK(!r.t.drainStream() && r.t.retuneStream(rate, 0, gop) == kErrArgument);
+    CHECK(!r.t.pump() && !r.t.shutdown() && r.t.r.closed);
+  }
+  {
     Run r(640, 480);
     r.t.streaming = r.peer.streaming = r.peer.dropOpenAck = true;
     CHECK(r.t.startSession() == kErrHfiTimeout);

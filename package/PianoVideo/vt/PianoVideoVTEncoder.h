@@ -88,6 +88,7 @@ struct EncoderSession {
     unsigned long long accepted = 0, delivered = 0, failed = 0;
     int64_t firstPts = 0, lastPts = 0;
   } witness;
+  bool retune = false;     // the client's hints moved the running stream's rate or key frame distance
   uint32_t refusedKeys = 0, unknownKeys = 0;     // settings already named in the log: a bit per property, a few others
   uint64_t prepareRequest = 0, flushRequest = 0, flushDeadline = 0, invalidateRequest = 0, invalidateDeadline = 0;
   Time cutoff;
@@ -576,6 +577,20 @@ struct EncoderSession {
     if (abandon || invalid) rc = InvalidSession;
     if (!rc && nowMs() >= input.deadline) rc = Busy;
     if (!rc && serial > UINT32_MAX) rc = fault = Malfunction;
+    if (!rc && retune) {
+      auto next = settings;
+      derive(hints, next);
+      retune = false;
+      IOLockUnlock(lock);
+      const int tuned = piano_video_native_encoder_retune(sid, next.bitrate, next.peak, next.gop);
+      IOLockLock(lock);
+      if (tuned) rc = malfunction("retune", tuned);
+      else {
+        settings.bitrate = next.bitrate;
+        settings.peak = next.peak;
+        settings.gop = next.gop;
+      }
+    }
     if (!rc) {
       const uint64_t timestamp = enc::frameNs(unsigned(serial), settings.fps) + 1;
       IOLockUnlock(lock);
@@ -838,7 +853,6 @@ void abandonSession(Client *c, EncoderSession *s)
   IOLockUnlock(s->lock);
   reapAbandoned(c);
 }
-void abandonSession(Client *c) { abandonSession(c, c->encoderSession); }
 
 bool pixelAttributes(EncoderSession &s, bool tenBit);
 
@@ -915,6 +929,7 @@ int propertyRequest(EncoderSession &s, const Message &m)
   if (commit && (sent || advertised)) {
     if (!frozen) s.settings = staged;   // else the worker reads them, and setProperty left them alone
     s.hints = hints;
+    s.retune |= frozen;
   }
   delete p;
   return sent ? 0 : Malfunction;

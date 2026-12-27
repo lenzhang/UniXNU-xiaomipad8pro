@@ -429,6 +429,30 @@ void hints()
   puts("airplay hints PASS: taken before and during the stream, inside the core's range");
 }
 
+// The sender follows the network: a new rate and key frame distance reach the running stream before its next picture.
+void liveRate()
+{
+  iris.args = HevcEnabled;
+  Harness h;
+  h.anyFragments = true;
+  createHevc(h, false);
+  set(h, "AverageBitRate", [](Plist &p) { return p.integer(8000000); });
+  const auto prepares = iris.prepares.load();
+  for (const int rate : {8000000, 3000000, 12000000}) {
+    set(h, "AverageBitRate", [&](Plist &p) { return p.integer(rate); });
+    set(h, "MaxKeyFrameInterval", [&](Plist &p) { return p.integer(rate / 100000); });
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [id, sample] = h.emission(0);
+    assert(!sample.empty() && !h.ack(id));
+    assert(iris.preparedSettings.bitrate == uint32_t(rate) && iris.preparedSettings.gop == uint32_t(rate / 100000));
+  }
+  assert(iris.prepares == prepares + 1);
+  set(h, "Quality", [](Plist &p) { return p.real(doubleBits(0.5)); }, vtencode::ReadOnly);   // another rate control
+  finish(h);
+  puts("airplay live rate PASS: three rates in one stream");
+}
+
 // The sender names its colour space. The names are kept and travel in the sample's format description.
 void colour()
 {
@@ -494,7 +518,7 @@ void observation()
 
 constexpr struct { const char *name; void (*run)(); } Cases[] = {
   {"formats", formats}, {"stale-export", staleExport}, {"padded-row", paddedRow}, {"renegotiation", renegotiation},
-  {"overlap", overlap}, {"still-screen", stillScreen}, {"timestamps-drain", timestampsAndDrain}, {"hints", hints},
+  {"overlap", overlap}, {"still-screen", stillScreen}, {"timestamps-drain", timestampsAndDrain}, {"hints", hints}, {"live-rate", liveRate},
   {"colour", colour}, {"observation", observation}
 };
 } // namespace

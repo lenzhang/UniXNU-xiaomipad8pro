@@ -530,6 +530,24 @@ public:
     if (!rc) ++r.etb;
     return rc;
   }
+  // Between two pictures the firmware takes a new rate and key frame distance: the pin marks BITRATE, BITRATE_PEAK and
+  // GOP_SIZE dynamic on the RAW port (iris_hfi_gen2.c). The rate control mode is the stream's own.
+  int retuneStream(uint32_t bitrate, uint32_t peak, uint32_t gop)
+  {
+    if (r.error) return r.error;
+    auto next = set;
+    next.bitrate = bitrate;
+    next.peak = peak;
+    next.gop = gop;
+    if (!streaming || !outputStarted || drainSent || !admitted(next)) return kErrArgument;
+    const uint32_t ceiling = next.peak > next.bitrate ? next.peak : next.bitrate;
+    if ((next.bitrate != set.bitrate && tx(PropTotalBitrate, 0, PortRaw, PayloadU32, &next.bitrate, 1)) ||
+        (next.rc == RcCbrCfr && (next.bitrate != set.bitrate || next.peak != set.peak) &&
+         tx(PropPeakBitrate, 0, PortRaw, PayloadU32, &ceiling, 1)) ||
+        (next.gop != set.gop && tx(PropMaxGopFrames, 0, PortRaw, PayloadU32, &next.gop, 1))) return r.error;
+    set = next;
+    return 0;
+  }
   int takeStream(uint8_t *out, uint32_t cap, uint32_t &size, uint64_t &timestamp)
   {
     if (r.error) return r.error;

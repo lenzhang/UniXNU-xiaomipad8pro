@@ -578,19 +578,11 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
   return p.dict(keys, values, count);
 }
 
-// What a running stream takes without the native session: hints and descriptions of the content.
-inline bool describes(Kind kind)
-{
-  switch (kind) {
-  case Kind::FrameRate: case Kind::Reorder: case Kind::RealTime: case Kind::Speed: case Kind::Entropy:
-  case Kind::Primaries: case Kind::Transfer: case Kind::Matrix: case Kind::FieldCount: return true;
-  default: return false;
-  }
-}
+// A running stream takes a new rate and key frame distance (piano_video_native_encoder_retune); the rest is its own.
 inline bool sameStream(const enc::Settings &a, const enc::Settings &b)
 {
-  return a.bitrate == b.bitrate && a.peak == b.peak && a.gop == b.gop && a.rc == b.rc && a.quality == b.quality &&
-         a.profile == b.profile && a.level == b.level && a.tenBit == b.tenBit;
+  return a.rc == b.rc && a.quality == b.quality && a.profile == b.profile && a.level == b.level && a.tenBit == b.tenBit &&
+         a.transfer == b.transfer;
 }
 
 // Stage one value; s and h change only when it is accepted. Once `started`, s describes the running stream and is
@@ -699,7 +691,7 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
   derive(staged, native);
   if (!enc::admitted(native)) return Parameter;
   if (started) {
-    if (native.transfer != s.transfer || (!describes(kind) && !sameStream(native, s))) return ReadOnly;
+    if (!sameStream(native, s)) return ReadOnly;
   } else s = native;
   h = staged;
   return 0;

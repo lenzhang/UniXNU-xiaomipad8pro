@@ -77,6 +77,7 @@ package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower
 package/PianoPower/tests/usbc_host.cpp               # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoVideo/tests/bringup_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh
 package/PianoVideo/tests/enc_hevc_host.cpp             # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
+package/PianoVideo/tests/airplay_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/enc_host.cpp                  # SUITE: package/PianoVideo/tests/run-bringup-host.sh
 package/PianoVideo/tests/hevc_random_access_host.cpp   # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/main8_4k_contract_host.cpp     # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)

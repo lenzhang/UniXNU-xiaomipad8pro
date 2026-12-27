@@ -99,6 +99,8 @@ int piano_video_native_encoder_submit(uint32_t session, const uint8_t *raw, uint
 // A null pointer on return transfers the pin to the RAW slot, including on an unconfirmed install.
 int piano_video_native_encoder_submit_direct(uint32_t session, pianovideo::enc::DirectInput **input,
                                              uint32_t size, uint64_t timestamp, bool forceKeyFrame);
+// Change a running stream's rate, CBR peak (0 otherwise) and key frame distance before its next picture. Not while it drains.
+int piano_video_native_encoder_retune(uint32_t session, uint32_t bitrate, uint32_t peak, uint32_t gop);
 int piano_video_native_encoder_poll(uint32_t session);
 int piano_video_native_encoder_take(uint32_t session, uint8_t *out, uint32_t cap, uint32_t *size, uint64_t *timestamp);
 int piano_video_native_encoder_drain(uint32_t session);
