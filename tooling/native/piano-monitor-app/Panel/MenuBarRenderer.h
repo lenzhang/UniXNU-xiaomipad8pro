@@ -8,6 +8,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface ErhaiMenuBarRenderer : NSObject
+@property (nonatomic, copy) NSString *pianoText;
+@property (nonatomic, copy) NSString *pianoWidthSample;
 
 // Computes a deduplication key for the current bar state; if unchanged from
 // lastSignature (along with appearance and backing scale), callers can skip

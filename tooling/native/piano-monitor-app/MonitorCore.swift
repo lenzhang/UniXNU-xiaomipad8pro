@@ -374,14 +374,14 @@ enum MonitorRead {
 
 struct MenuLabel: Equatable {
   let text: String
-  private let widthSample: String
+  let widthSample: String
   static let fallback = MenuLabel(text: "Piano", widthSample: "Piano")
 
   static func ghz(_ mhz: Double) -> String {
     mhz >= 1000 ? String(format: "%.1f GHz", mhz / 1000.0) : String(format: "%.0f MHz", mhz)
   }
 
-  static func reading(sample: Sample, cpuMhz: Double?, defaults: UserDefaults) -> MenuLabel {
+  static func reading(sample: Sample, cpuMhz: Double?, defaults: UserDefaults, includePower: Bool = true) -> MenuLabel {
     func show(_ key: String) -> Bool {
       defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
     }
@@ -400,8 +400,8 @@ struct MenuLabel: Equatable {
     if show("showTemp"), let skin = sample.skinMC {
       append(String(format: "%.0f°C", skin / 1000.0), reserving: "88°C")
     }
-    if show("showPower") { append(sample.battery.menuPower, reserving: "⚡−88.8 W") }
-    if parts.isEmpty { return fallback }
+    if includePower && show("showPower") { append(sample.battery.menuPower, reserving: "⚡−88.8 W") }
+    if parts.isEmpty && includePower { return fallback }
     return MenuLabel(text: parts.joined(separator: " · "), widthSample: widths.joined(separator: " · "))
   }
 
@@ -459,15 +459,18 @@ final class MonitorModel {
   var labelText: String { label.text }
   private(set) var sample = Sample()
   private(set) var history: [HistoryPoint] = []
-  // the OS switch's boot flag (read through the piano-power-settings daemon; machdep.piano_bootflag is root-only both ways)
-  private(set) var bootFlag = -1
-  private(set) var bootDaemon = false
   private(set) var chargeLimit = false
   private(set) var chargeLimitAvailable = false
 
   private let defaults: UserDefaults
   private let readSample: () -> Sample
-  private let closedInterval: TimeInterval
+  @ObservationIgnored private var closedInterval: TimeInterval
+  @ObservationIgnored var onSample: (() -> Void)?
+
+  func setClosedInterval(_ seconds: TimeInterval) {
+    closedInterval = seconds
+    updateTimer()
+  }
   @ObservationIgnored private var session: MonitorSession
   @ObservationIgnored private var popoverOpen = false
   @ObservationIgnored private var timer: Timer?
@@ -519,8 +522,10 @@ final class MonitorModel {
   private func updateTimer(sampleImmediately: Bool = false) {
     let canSample = session.displayAwake && session.active && !session.locked
     guard canSample else {
+      let wasRunning = timer != nil
       timer?.invalidate()
       timer = nil
+      if wasRunning { onSample?() }
       return
     }
 
@@ -540,11 +545,7 @@ final class MonitorModel {
     }
   }
 
-  // the boot flag, read once the popover opens (not every tick: the byte only changes on a request)
-  func refreshBootFlag() {
-    let r = BootFlagClient.read()
-    bootDaemon = r.ok
-    bootFlag = r.bootflag
+  func refreshChargeLimit() {
     let c = BootFlagClient.readChargeLimit()
     chargeLimitAvailable = c.ok
     if c.ok { chargeLimit = c.on }
@@ -570,6 +571,7 @@ final class MonitorModel {
                                 gpuMhz: s.gpu.have ? s.gpu.mhz : last?.gpuMhz ?? 0,
                                 skinC: s.skinMC.map { $0 / 1000 } ?? last?.skinC ?? 0,
                                 watts: s.battery.sysWatts))
+    onSample?()
   }
 }
 

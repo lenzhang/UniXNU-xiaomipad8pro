@@ -217,8 +217,7 @@ typedef NS_ENUM(uint8_t, ErhaiSourceKind) {
 @end
 
 @interface ErhaiBootSwitchSpec ()
-@property (nonatomic) ErhaiService *service;
-@property (nonatomic, copy) NSString *requestKey, *pendingKey, *cancelValue;
+@property (nonatomic, copy) NSString *cancelValue;
 @property (nonatomic, copy) NSArray<ErhaiBootTarget *> *targets;
 @end
 
@@ -229,28 +228,17 @@ typedef NS_ENUM(uint8_t, ErhaiSourceKind) {
     NSDictionary<NSString *, ErhaiSource *> *_sources;
 }
 
-// -ProfilePath alone when given, so a profile can be tried, or the generic path taken with /dev/null. An image stages
-// its profile at the second path (tools/build-support/desktop.py).
-static NSArray<NSString *> *profileCandidates(void) {
-    NSString *argument = [[NSUserDefaults standardUserDefaults] stringForKey:@"ProfilePath"];
-    if (argument) return @[argument.stringByExpandingTildeInPath];
-    NSMutableArray *paths = [NSMutableArray array];
-    for (NSString *base in @[NSHomeDirectory(), @"/"]) {
-        [paths addObject:[base stringByAppendingPathComponent:@"Library/Application Support/ErhaiStatus/profile.json5"]];
-    }
-    return paths;
-}
-
 + (instancetype)load {
-    for (NSString *path in profileCandidates()) {
+    NSString *path = [NSBundle.mainBundle pathForResource:@"status-profile" ofType:@"json5"];
+    if (path) {
         NSData *data = [NSData dataWithContentsOfFile:path];
-        if (!data) continue;
+        if (!data) return [[ErhaiProfile alloc] initWithDictionary:@{} path:nil];
         NSError *error = nil;
         id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingJSON5Allowed error:&error];
         if (![root isKindOfClass:[NSDictionary class]] || ![root[@"schema"] isEqual:@1]) {
             os_log_error(profileLog(), "ignoring %{public}@: not a schema 1 profile (%{public}@)", path,
                          error.localizedDescription ?: @"");
-            continue;
+            return [[ErhaiProfile alloc] initWithDictionary:@{} path:nil];
         }
         return [[ErhaiProfile alloc] initWithDictionary:root path:path];
     }
@@ -279,7 +267,7 @@ static NSArray<NSString *> *profileCandidates(void) {
         NSString *upgrade = stringValue(ErhaiLocalized(platform[@"upgrade"]));
         if (upgrade) _upgradeURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@/blob/main/%@", _platformURL, upgrade]];
     }
-    NSString *directory = stringValue(platform[@"directory"]);
+    NSString *directory = stringValue(platform[@"directory"]) ?: path.stringByDeletingLastPathComponent;
     if (directory) {
         [self readVersion:[directory stringByAppendingPathComponent:@"VERSION"]];
         _noticesURL = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"NOTICE"]];
@@ -345,7 +333,7 @@ static NSArray<NSString *> *profileCandidates(void) {
 
     NSDictionary *boot = [root[@"boot_switch"] isKindOfClass:[NSDictionary class]] ? root[@"boot_switch"] : nil;
     if (boot) {
-        warnUnknown(boot, @[@"iokit", @"request", @"pending", @"cancel_value", @"targets"], @"boot_switch");
+        warnUnknown(boot, @[@"cancel_value", @"targets"], @"boot_switch");
         NSMutableArray *targets = [NSMutableArray array];
         for (NSDictionary *t in [boot[@"targets"] isKindOfClass:[NSArray class]] ? boot[@"targets"] : @[]) {
             if (![t isKindOfClass:[NSDictionary class]] || !stringValue(t[@"id"])) continue;
@@ -358,20 +346,14 @@ static NSArray<NSString *> *profileCandidates(void) {
             target.button = ![t[@"button"] isEqual:@NO];
             [targets addObject:target];
         }
-        NSString *cls = stringValue(boot[@"iokit"]);
-        NSString *request = stringValue(boot[@"request"]);
-        NSString *pending = stringValue(boot[@"pending"]);
         NSString *cancel = stringValue(boot[@"cancel_value"]);
-        if (cls && request && pending && cancel && targets.count > 0) {
+        if (cancel && targets.count > 0) {
             ErhaiBootSwitchSpec *spec = [[ErhaiBootSwitchSpec alloc] init];
-            spec.service = services[cls] ?: [[ErhaiService alloc] initWithClass:cls];
-            spec.requestKey = request;
-            spec.pendingKey = pending;
             spec.cancelValue = cancel;
             spec.targets = [targets copy];
             _bootSwitch = spec;
         } else {
-            os_log(profileLog(), "ignoring boot_switch: it needs iokit, request, pending, cancel_value and targets");
+            os_log(profileLog(), "ignoring boot_switch: it needs cancel_value and targets");
         }
     }
 

@@ -264,6 +264,7 @@ static void removeScrollTap(void) {
     CFRelease(port);
 }
 
+static id gTrustObserver;
 static NSString *const kTrustChanged = @"com.apple.accessibility.api";
 
 @interface ErhaiScrollControl : ErhaiControl
@@ -303,7 +304,7 @@ static NSString *const kTrustChanged = @"com.apple.accessibility.api";
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSArray<ErhaiScrollControl *> *siblings = self->_siblings;
-        [[NSDistributedNotificationCenter defaultCenter] addObserverForName:kTrustChanged object:nil queue:nil
+        gTrustObserver = [[NSDistributedNotificationCenter defaultCenter] addObserverForName:kTrustChanged object:nil queue:NSOperationQueue.mainQueue
                                                                  usingBlock:^(NSNotification *note) {
             (void)note;
             for (ErhaiScrollControl *c in siblings) [c refresh];
@@ -360,4 +361,14 @@ NSArray<ErhaiControl *> *ErhaiMakeControls(ErhaiProfile *profile, ErhaiPrefStore
     [trackpad setSiblings:scroll];
     [controls addObjectsFromArray:scroll];
     return controls;
+}
+
+void ErhaiStopControls(NSArray<ErhaiControl *> *controls) {
+    if (gTrustObserver) [[NSDistributedNotificationCenter defaultCenter] removeObserver:gTrustObserver];
+    gTrustObserver = nil;
+    for (ErhaiControl *control in controls) {
+        if ([control isKindOfClass:ErhaiScrollControl.class]) [(ErhaiScrollControl *)control setSiblings:@[]];
+        control.onChange = nil;
+    }
+    removeScrollTap();
 }

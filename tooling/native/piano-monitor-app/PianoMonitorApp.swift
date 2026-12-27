@@ -8,7 +8,6 @@
  */
 import AppKit
 import SwiftUI
-import Combine
 import ServiceManagement
 
 @main
@@ -27,78 +26,79 @@ struct PianoMonitorMain {
       catch { fputs("Piano Monitor: \(error)\n", stderr); exit(1) }
       return
     }
-    PianoMonitorApp.main()
+    PianoRunPanel(PianoServices())
   }
 }
 
-struct PianoMonitorApp: App {
-  @State private var model = MonitorModel()
+// The menu and the five-minute view share MonitorModel's sample, history and session lifecycle.
+@MainActor
+final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
+  private let monitor = MonitorModel()
+  private let boot = PanelBoot(probe: InstalledBootTargetProbe(), request: BootFlagClient.request)
+  private var clocks = MenuLabel.fallback
+  var barText: String { clocks.text }
+  var barWidthSample: String { clocks.widthSample }
+  var sampling: Bool { monitor.samplingInterval != nil }
 
-  var body: some Scene {
-    MenuBarExtra {
-      PopoverView(model: model)
-        .background(PopoverVisibility(model: model))
-        .onAppear { model.refreshBootFlag() }
-    } label: {
-      Image(nsImage: model.label.image()).accessibilityLabel(Text(model.labelText))
-    }
-    .menuBarExtraStyle(.window)
+  var historyView: NSView {
+    let view = NSHostingView(rootView: PianoHistory(model: monitor))
+    view.sizingOptions = [.intrinsicContentSize]
+    return view
   }
-}
 
-// MenuBarExtra can retain its SwiftUI content when it orders the popover window out.
-private struct PopoverVisibility: NSViewRepresentable {
-  let model: MonitorModel
+  func startSampling(_ tick: @escaping () -> Void) { monitor.onSample = tick }
+  func setClosedInterval(_ seconds: Double) { monitor.setClosedInterval(seconds) }
+  func setPanelOpen(_ open: Bool) {
+    if open { monitor.refreshChargeLimit() }
+    monitor.setPopoverOpen(open)
+  }
+  func loginEnabled(_ enabled: Bool) -> String? {
+    do { try LoginItems.setMainEnabled(enabled); return nil }
+    catch { return error.localizedDescription }
+  }
+  func bootState() -> PianoBootState { boot.snapshot() }
+  func performBoot(_ identifier: String, persistent: Bool) -> String? {
+    boot.perform(identifier, persistent: persistent)
+  }
 
-  func makeNSView(context: Context) -> WindowObserver { WindowObserver(model: model) }
-  func updateNSView(_ nsView: WindowObserver, context: Context) {}
+  func update(_ details: UnsafeMutablePointer<ErhaiPanelDetails>,
+                     power: UnsafeMutablePointer<ErhaiPowerSample>) {
+    let s = monitor.sample
+    clocks = MenuLabel.reading(sample: s, cpuMhz: s.clusters.compactMap(\.nowMhz).max(),
+                               defaults: .standard, includePower: false)
+    Self.merge(s, into: &details.pointee, power: &power.pointee)
+  }
 
-  final class WindowObserver: NSView {
-    private weak var model: MonitorModel?
-
-    init(model: MonitorModel) {
-      self.model = model
-      super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      let center = NotificationCenter.default
-      let name = NSWindow.didChangeOcclusionStateNotification
-      center.removeObserver(self, name: name, object: nil)
-      if let window {
-        center.addObserver(self, selector: #selector(visibilityChanged), name: name, object: window)
+  static func merge(_ s: Sample, into d: inout ErhaiPanelDetails, power: inout ErhaiPowerSample) {
+    if !s.clusters.isEmpty {
+      d.available.insert(.clusterFreq)
+      withUnsafeMutableBytes(of: &d.clusters) { raw in
+        let slots = raw.bindMemory(to: ErhaiClusterInfo.self)
+        let clusters = s.clusters.prefix(slots.count)
+        d.clusterCount = UInt32(clusters.count)
+        for (i, c) in clusters.enumerated() {
+          slots[i] = ErhaiClusterInfo(cores: 0, freqValid: ObjCBool(c.nowMhz != nil), mhz: c.nowMhz ?? 0,
+                                      limitMhz: c.limitMhz ?? c.ceilMhz ?? 0)
+        }
       }
-      visibilityChanged()
     }
-
-    @objc private func visibilityChanged() {
-      // AppKit can call viewDidMoveToWindow while SwiftUI is updating the view.
-      DispatchQueue.main.async {
-        self.model?.setPopoverOpen(self.window?.occlusionState.contains(.visible) == true)
-      }
+    if let skin = s.skinMC { d.skinTempValid = true; d.skinTempC = skin / 1000 }
+    if s.gpu.have {
+      d.gpuTempValid = true
+      d.gpuTempC = s.gpu.rawDC / 10
+      d.gpuFreqValid = true
+      d.gpuMaxMhz = s.gpu.capMhz
     }
+    let b = s.battery
+    if let input = b.inputMw { power.inputW = input / 1000 }
+    if let pack = b.packWatts { power.batteryW = pack }
+    if let system = b.sysWatts { power.loadW = system }
+    if let v = b.vbusMv { power.inputMv = UInt32(clamping: Int(v)) }
+    if let a = b.ibusMa { power.inputMa = UInt32(clamping: Int(a)) }
   }
 }
 
-/* ---- the popover -------------------------------------------------------------------------------- */
-
-struct PopoverView: View {
-  @State private var pressure = ProcessInfo.processInfo.thermalState
-  @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-
-  private var pressureText: String {
-    switch pressure {
-    case .nominal: return "正常 / Nominal"
-    case .fair: return "轻度 / Fair"
-    case .serious: return "严重 / Serious"
-    case .critical: return "危急 / Critical"
-    @unknown default: return "未知 / Unknown"
-    }
-  }
-
+private struct PianoHistory: View {
   let model: MonitorModel
   @AppStorage("showCPU") private var showCPU = true
   @AppStorage("showGPU") private var showGPU = true
@@ -107,17 +107,6 @@ struct PopoverView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text("PianoMonitor").font(.headline)
-      Text("热压力 / Thermal pressure  \(pressureText)" + (lowPower ? " · 低电量模式 / Low Power" : ""))
-        .font(.caption)
-        .onAppear {
-          pressure = ProcessInfo.processInfo.thermalState
-          lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
-          .receive(on: RunLoop.main)) { _ in pressure = ProcessInfo.processInfo.thermalState }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
-          .receive(on: RunLoop.main)) { _ in lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
       if model.sample.keyboardLinkFailed {
         Label("键盘连接失败 / keyboard link failed", systemImage: "exclamationmark.triangle")
       }
@@ -162,11 +151,6 @@ struct PopoverView: View {
             Text(b.inputDetail)
             Text("电池 / Battery").font(.caption).bold()
             Text(b.batteryDetail)
-            if !b.details.isEmpty { Text(b.details) }
-            if let last = b.lastCharge {
-              Text("上次充电 / Last charge").font(.caption).bold()
-              Text(last)
-            }
           }
           .font(.system(size: 11, design: .monospaced))
           .fixedSize(horizontal: false, vertical: true)
@@ -181,33 +165,16 @@ struct PopoverView: View {
           }
         }
       }
-      Divider()
-      HStack {
-        Toggle("Launch at login", isOn: Binding(
-          get: { SMAppService.mainApp.status == .enabled },
-          set: { on in
-            do { try LoginItems.setMainEnabled(on) }
-            catch {}
-          }))
-        Spacer()
-        Text("1 Hz").font(.caption).foregroundStyle(.secondary)
-      }
       if !model.sample.policy.isEmpty {
         Divider()
         Text(model.sample.policy)
           .font(.system(size: 9, design: .monospaced))
           .foregroundStyle(.secondary)
-          .frame(maxHeight: 88, alignment: .top)
           .fixedSize(horizontal: false, vertical: true)
       }
-      Divider()
-      TorchPanel()
-      Divider()
-      UpdateSection()
-      BootFlagSection(model: model)
     }
-    .padding(12)
-    .frame(width: 340)
+    .frame(width: CGFloat(kInnerWidth - 2 * kInset), alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private func tempStr(_ v: Double?) -> String { v.map { String(format: "%.1f°C", $0) } ?? "-" }
@@ -260,104 +227,6 @@ struct Sparkline: View {
         if newSegment { path.move(to: p); newSegment = false } else { path.addLine(to: p) }
       }
       ctx.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
-    }
-  }
-}
-
-/* ---- the self-update (docs/tablet-update.md): there only when something is to be said ---------------- */
-
-struct UpdateSection: View {
-  @State private var state = UpdateState()
-  @State private var asking = false
-  @State private var busy = false
-  @State private var errorText: String?
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if let failure = state.failure {
-        Text("上次更新：\(failure) · last update").font(.caption2).foregroundStyle(.secondary)
-      }
-      if let available = state.available {
-        Text("新版本 / New version: \(available)").font(.caption).lineLimit(2)
-        Button("重启并更新 / Restart and Update") { asking = true }.disabled(busy)
-        Divider()
-      }
-    }
-    .task { state = await Task.detached { UpdateState.read() }.value }   // when the popover opens
-    .alert("重启并更新？ / Restart and update?", isPresented: $asking) {
-      Button("取消 / Cancel", role: .cancel) {}
-      Button("重启并更新 / Restart and Update") { install() }
-    } message: {
-      Text("平板会重启进入维护系统，从家里的电脑取新版本，装好后再启动 macOS。\nThe tablet restarts, fetches the new version and starts macOS again.")
-    }
-    .alert("没有更新 / Not updated", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
-      Button("好 / OK") { errorText = nil }
-    } message: {
-      Text(errorText ?? "")
-    }
-  }
-
-  private func install() {
-    busy = true
-    Task {
-      let r = await Task.detached { BootFlagClient.update() }.value
-      busy = false
-      if !r.ok { errorText = r.error }
-    }
-  }
-}
-
-/* ---- the OS switch's "重启到 / Restart into" section ------------------------------------------------ */
-
-struct BootFlagSection: View {
-  let model: MonitorModel
-  @State private var pending: BootChoice?
-  @State private var errorText: String?
-
-  private var decoded: (ours: Bool, once: String?, def: String) { BootFlag.decode(model.bootFlag) }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Text("重启到 / Restart into").font(.caption).bold()
-      if !model.bootDaemon {
-        Text("piano-power-settings 守护进程未运行，暂时改不了启动系统 · the daemon is not running")
-          .font(.caption2).foregroundStyle(.secondary)
-      } else if !decoded.ours {
-        Text("启动标志不可用（PianoDwc3 未加载或被其他写入者占用）· boot flag unavailable")
-          .font(.caption2).foregroundStyle(.secondary)
-      } else {
-        Text("默认 \(decoded.def)；待启动一次：\(decoded.once ?? "无")")
-          .font(.caption2).foregroundStyle(.secondary)
-      }
-      ForEach(BootFlag.choices) { c in
-        Button(c.title) { pending = c }
-          .disabled(!model.bootDaemon)   // degrade: no click-time failure when the daemon is absent
-      }
-    }
-    .alert("重新启动？ / Restart?", isPresented: Binding(
-      get: { pending != nil }, set: { if !$0 { pending = nil } })) {
-      Button("取消 / Cancel", role: .cancel) { pending = nil }
-      Button("立即重启 / Restart now") { if let c = pending { send(c) } }
-    } message: {
-      Text(pending.map { "\($0.title)\n将写入启动标志并立即重启。" } ?? "")
-    }
-    .alert("启动请求被拒绝 / The restart request was refused", isPresented: Binding(
-      get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
-      Button("好 / OK") { errorText = nil }
-    } message: {
-      Text(errorText ?? "")
-    }
-  }
-
-  // confirm -> the boot-flag request through the daemon (never a sysctl here); on success the restart is the client's job
-  private func send(_ choice: BootChoice) {
-    pending = nil
-    let r = BootFlagClient.write(choice.req)
-    if r.ok && r.bfstatus == 0 {
-      let rc = BootFlagClient.shutdownNow()   // the flag reached the byte: restart now (the client's job)
-      if rc != 0 { errorText = "启动磁盘已保存，但未能重新启动 (shutdown status \(rc))。" }
-    } else {
-      errorText = r.ok ? BootFlag.errorText(r.bfstatus) : r.error   // the exact hint, or why the daemon could not be reached
     }
   }
 }

@@ -8,9 +8,12 @@ static const struct {
     BOOL on;
 } kFlags[ErhaiFlagCount] = {
     [ErhaiFlagBarCpu] = { @"ShowCPU", YES },
+    [PianoBarClock] = { @"showCPU", YES },
+    [PianoBarGPU] = { @"showGPU", YES },
+    [PianoBarSkin] = { @"showTemp", YES },
     [ErhaiFlagBarMemory] = { @"ShowMemory", YES },
     [ErhaiFlagBarNetwork] = { @"ShowBarNetwork", YES },
-    [ErhaiFlagBarPower] = { @"ShowPower", YES },
+    [ErhaiFlagBarPower] = { @"showPower", YES },
     [ErhaiFlagBarPowerOnBattery] = { @"ShowPowerOnBattery", NO },
     [ErhaiFlagBarNetDualStacked] = { @"BarNetDualStacked", NO },
     [ErhaiFlagPanelCompute] = { @"ShowPanelCompute", YES },
@@ -21,7 +24,7 @@ static const struct {
     [ErhaiFlagReverseMouse] = { @"ReverseMouseScroll", NO },
     [ErhaiFlagReverseTrackpad] = { @"ReverseTrackpadScroll", NO },
 };
-static NSString *const kRefreshKey = @"RefreshIntervalSec";
+static NSString *const kRefreshKey = @"closedPollIntervalSeconds";
 static const double kRefreshDefault = 2.0;
 static NSString *const kInPanelPrefix = @"ShowControl.";
 static NSString *const kInBarPrefix = @"BarControl.";
@@ -49,10 +52,7 @@ static NSString *const kInBarPrefix = @"BarControl.";
 - (void)load {
     for (NSUInteger i = 0; i < ErhaiFlagCount; ++i) _prefs.flags[i] = [_defaults boolForKey:kFlags[i].key];
     double sec = [_defaults doubleForKey:kRefreshKey];
-    _prefs.refreshSec = kRefreshDefault;
-    for (NSUInteger i = 0; i < kErhaiRefreshChoiceCount; ++i) {
-        if (sec == kErhaiRefreshChoices[i]) _prefs.refreshSec = sec;
-    }
+    _prefs.refreshSec = isfinite(sec) && sec >= 1 ? sec : kRefreshDefault;
 }
 
 - (void)write:(id)value forKey:(NSString *)key fallback:(id)fallback {

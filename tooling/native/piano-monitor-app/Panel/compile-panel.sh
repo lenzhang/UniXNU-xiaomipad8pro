@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: userland/menubar/build.py. Compile and populate the bundle before Piano's existing seal.
+set -euo pipefail
+app=${1:?PianoMonitor.app path}
+panel=$(cd "$(dirname "$0")" && pwd)
+monitor=$(dirname "$panel")
+root=$(cd "$monitor/../../.." && pwd)
+startup="$root/userland/piano-startup-disk/Sources/StartupDiskCore"
+objects="$app.objects"
+resources="$app/Contents/Resources"
+mkdir -p "$objects" "$app/Contents/MacOS" "$resources/en.lproj" "$resources/zh-Hans.lproj"
+files=()
+for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer StatusPopoverView main; do
+  files+=("$objects/$name.o")
+  xcrun clang -target arm64-apple-macos14.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
+    -c "$panel/$name.m" -o "$objects/$name.o"
+done
+xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
+  -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
+  "$panel/PanelBoot.swift" "$startup/"{BootFlagBridge,BootTargetProbe,StartupMenuConfig}.swift "${files[@]}" \
+  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
+  -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
+  -o "$app/Contents/MacOS/PianoMonitor"
+cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$root/VERSION" "$resources/"
+for locale in en zh-Hans; do
+  cp "$panel/$locale.lproj/Localizable.strings" "$resources/$locale.lproj/"
+done
+cat "$panel/NOTICE.full-panelui-1227.md" "$panel/LICENSE" > "$resources/NOTICE"

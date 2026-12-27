@@ -886,6 +886,9 @@ typedef struct {
 
 static const ErhaiFlagBox kBarBoxes[] = {
     { ErhaiFlagBarCpu, @"cust.bar.cpu" },
+    { PianoBarClock, @"cust.bar.clock" },
+    { PianoBarGPU, @"cust.bar.gpu" },
+    { PianoBarSkin, @"cust.bar.skin" },
     { ErhaiFlagBarMemory, @"cust.bar.memory" },
     { ErhaiFlagBarNetwork, @"cust.bar.network" },
     { ErhaiFlagBarPower, @"cust.bar.power" },
@@ -906,6 +909,8 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     NSArray<ErhaiBootTarget *> *_bootTargets;
     NSString *_pendingText;
+    NSTextField *_bootInfo;
+    ErhaiBentoCardView *_historyCard;
     NSMutableDictionary<NSString *, ErhaiPillView *> *_bootButtons;
     ErhaiUpdateState _updateState;
     NSString *_latestVersion;
@@ -1139,6 +1144,9 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     [self buildNetCard];
     [self buildPowerCard];
     [self buildHardwareCard];
+    _historyCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    if (_historyView) [_historyCard addSubview:_historyView];
+    [_dashboardGroup addSubview:_historyCard];
 
     _expandToggleBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleCard];
     _expandToggleBtn.onAction = ^{
@@ -1165,6 +1173,9 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     _pendingCancelPill.onAction = ^{ [weakSelf.delegate popoverRequestCancelPendingBoot]; };
     [_pendingBanner addSubview:_pendingCancelPill];
     [_switchCard addSubview:_pendingBanner];
+    _bootInfo = addLabel(_switchCard, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft, NSZeroRect);
+    _bootInfo.lineBreakMode = NSLineBreakByWordWrapping;
+    _bootInfo.maximumNumberOfLines = 0;
     [_dashboardGroup addSubview:_switchCard];
 }
 
@@ -1414,6 +1425,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
         if (box.tag == ErhaiFlagBarPowerOnBattery) box.enabled = prefs.flags[ErhaiFlagBarPower];
     }
     _segNetStyle.selectedSegment = prefs.flags[ErhaiFlagBarNetDualStacked] ? 1 : 0;
+    _segRefresh.selectedSegment = -1;
     for (NSUInteger i = 0; i < kErhaiRefreshChoiceCount; ++i) {
         if (kErhaiRefreshChoices[i] == prefs.refreshSec) _segRefresh.selectedSegment = (NSInteger)i;
     }
@@ -1527,13 +1539,22 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
 - (CGFloat)layoutDashboard {
     ErhaiPrefs prefs = _store.prefs;
-    NSArray<NSView *> *cards = @[_computeRow, _netCard, _powerCard, _hwCard, _expandToggleBtn, _controlsCard,
+    CGFloat historyHeight = 0;
+    if (_expanded && _historyView) {
+        CGFloat width = kInnerWidth - 2 * kInset;
+        [_historyView setFrameSize:NSMakeSize(width, NSHeight(_historyView.frame))];
+        CGFloat h = ceil(_historyView.fittingSize.height);
+        _historyView.frame = NSMakeRect(kInset, kInset, width, h);
+        historyHeight = h + 2 * kInset;
+    }
+    NSArray<NSView *> *cards = @[_computeRow, _netCard, _powerCard, _hwCard, _historyCard, _expandToggleBtn, _controlsCard,
                                  _switchCard, _emptyHintCard];
-    CGFloat heights[8] = {
+    CGFloat heights[] = {
         prefs.flags[ErhaiFlagPanelCompute] ? [self layoutComputeRow] : 0.0,
         prefs.flags[ErhaiFlagPanelNetwork] ? [self layoutNetCard] : 0.0,
         prefs.flags[ErhaiFlagPanelPower] ? [self layoutPowerCard] : 0.0,
         _expanded ? [self layoutHardwareCard] : 0.0,
+        historyHeight,
         [self layoutExpandToggle],
         [self layoutControlsCard],
         prefs.flags[ErhaiFlagPanelBootSwitch] ? [self layoutBootSwitchCard] : 0.0,
@@ -1541,10 +1562,12 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     };
     // The hint stands for the modules the Customize page turns on and off.
     BOOL anyCard = NO;
-    for (unsigned i = 0; i < 7; ++i) anyCard |= (i < 4 || i == 6) && heights[i] > 0.0;
-    if (!anyCard) heights[7] = [self layoutEmptyHint];
+    for (NSUInteger i = 0; i < cards.count; ++i) {
+        if (cards[i] != _expandToggleBtn && cards[i] != _controlsCard && heights[i] > 0) anyCard = YES;
+    }
+    if (!anyCard) heights[cards.count - 1] = [self layoutEmptyHint];
     CGFloat y = 0.0;
-    for (unsigned i = 0; i < 8; ++i) {
+    for (NSUInteger i = 0; i < cards.count; ++i) {
         cards[i].hidden = heights[i] <= 0.0;
         if (cards[i].hidden) continue;
         cards[i].frame = NSMakeRect(0, panelStack(&y, heights[i]), kInnerWidth, heights[i]);
@@ -1639,7 +1662,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     for (ErhaiBootTarget *target in _bootTargets) {
         if (target.button) [buttons addObject:_bootButtons[target.identifier]];
     }
-    if (!pending && buttons.count == 0) return 0.0;
+    if (!pending && buttons.count == 0 && !_bootStatus.length) return 0.0;
     _pendingLabel.stringValue = pending ? [NSString stringWithFormat:L(@"panel.switch.pending"), _pendingText] : @"";
     CGFloat width = kInnerWidth - 2 * kInset;
     _pendingBanner.hidden = !pending;
@@ -1651,7 +1674,13 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
         PanelBox box = panelSwitchButton(i, buttons.count, pending);
         buttons[i].frame = NSMakeRect(box.x, box.y, box.w, box.h);
     }
-    return panelSwitchHeight(buttons.count, pending);
+    CGFloat height = panelSwitchHeight(buttons.count, pending);
+    _bootInfo.hidden = !_bootStatus.length;
+    if (_bootInfo.hidden) return height;
+    _bootInfo.stringValue = _bootStatus;
+    CGFloat h = ceil([_bootInfo.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)].height);
+    _bootInfo.frame = NSMakeRect(kInset, height ?: kGap, width, h);
+    return NSMaxY(_bootInfo.frame) + kGap;
 }
 
 - (CGFloat)layoutEmptyHint {
@@ -1704,7 +1733,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 }
 
 - (void)updateBootTargets:(NSArray<ErhaiBootTarget *> *)targets pendingLabel:(NSString *)pendingLabel {
-    BOOL changed = ![_bootTargets isEqualToArray:targets] ||
+    BOOL changed = ![_bootInfo.stringValue isEqualToString:_bootStatus ?: @""] || ![_bootTargets isEqualToArray:targets] ||
                    !(_pendingText == pendingLabel || [_pendingText isEqualToString:pendingLabel]);
     _bootTargets = [targets copy];
     _pendingText = [pendingLabel copy];

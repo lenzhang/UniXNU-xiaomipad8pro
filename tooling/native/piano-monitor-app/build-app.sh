@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-app.sh - PianoMonitor.app: SwiftUI menu-bar monitor, arm64, ad hoc signed.
+# build-app.sh - PianoMonitor.app: AppKit menu-bar monitor, arm64, ad hoc signed.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 #
@@ -19,14 +19,7 @@ app=$out/PianoMonitor.app
 bin=$app/Contents/MacOS
 rm -rf "$app/Contents/Library"   # an earlier build's agents: no agent is sealed in the app any more (docs/startup-jobs.md)
 mkdir -p "$bin"
-if ! xcrun swiftc -O -target arm64-apple-macos14.0 \
-  tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
-  -import-objc-header tooling/native/piano-torch/piano-torch-client.h \
-  tooling/native/piano-torch/TorchCommands.swift tooling/native/piano-torch/TorchPanel.swift \
-  tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"; then
-  echo "PianoMonitor: Swift compilation failed. If SwiftUI or Observation macros are missing, set DEVELOPER_DIR to a full Xcode installation's Contents/Developer." >&2
-  exit 1
-fi
+bash tooling/native/piano-monitor-app/Panel/compile-panel.sh "$app"
 cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 # Ad hoc, but with a designated requirement pinned to the bundle identifier (not the default

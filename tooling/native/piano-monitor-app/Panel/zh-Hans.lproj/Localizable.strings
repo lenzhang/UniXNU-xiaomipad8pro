@@ -61,7 +61,7 @@
 "panel.switch.cancel" = "取消";
 
 "switch.confirmTitle" = "要重启到 %@ 吗？";
-"switch.confirmBody" = "系统将正常重启；有未保存工作的 App 会提示你保存。";
+"switch.confirmBody" = "请先保存工作。仅重启一次不会更改默认系统。";
 "switch.confirmButton" = "重启";
 "switch.cancelButton" = "取消";
 "switch.errorTitle" = "无法切换系统";
@@ -103,7 +103,7 @@
 
 "about.menu" = "关于 %@";
 "about.author" = "作者：%@";
-"about.license" = "许可：BSD-2-Clause-Patent";
+"about.license" = "许可：GPL-2.0-or-later · BSD-2-Clause-Patent";
 "about.project" = "项目：";
 "about.notices" = "第三方声明：";
 
@@ -154,9 +154,10 @@
 "panel.hw.kv.system" = "系统";
 "panel.hw.val.brightness" = "亮度 %@";
 "cust.refresh.seconds" = "%g 秒";
-"switch.error.unavailable" = "找不到切换系统所需的 %@ 服务。";
-"switch.error.rejected" = "设备没有接受启动请求（0x%x）。";
-"switch.error.restart" = "无法请求系统重启（%d）。";
 "login.errorTitle" = "无法更改登录时打开";
 "about.profile.device" = "当前配置：%@（%@ 提供）";
 "about.profile.generic" = "通用 Mac 默认配置";
+"switch.default" = "设为默认并重启";
+"cust.bar.clock" = "CPU 频率";
+"cust.bar.gpu" = "GPU 频率";
+"cust.bar.skin" = "机身温度";

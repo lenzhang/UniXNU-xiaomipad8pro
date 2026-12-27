@@ -86,8 +86,8 @@ static BOOL showsPower(ErhaiPrefs prefs, ErhaiPowerSample power) {
     }
     BOOL showCpu = prefs.flags[ErhaiFlagBarCpu], showMem = prefs.flags[ErhaiFlagBarMemory];
     BOOL showPwr = showsPower(prefs, power);
-    return [NSString stringWithFormat:@"ND%d|C%d:%@|M%d:%@|N%d:%d:%s:%s|P%d:%d:%@",
-            prefs.flags[ErhaiFlagBarNetDualStacked],
+    return [NSString stringWithFormat:@"%@|%@|ND%d|C%d:%@|M%d:%@|N%d:%d:%s:%s|P%d:%d:%@",
+            _pianoText, _pianoWidthSample, prefs.flags[ErhaiFlagBarNetDualStacked],
             showCpu, showCpu && cpu.valid ? ErhaiPercent(cpu.totalPercent) : @"",
             showMem, showMem && mem.valid ? ErhaiPercent(mem.usedPercent) : @"",
             showNet, txDominant, rxBuf, txBuf,
@@ -156,7 +156,8 @@ static CGImageRef _Nullable createOffscreenBarImage(
     BOOL showCpu = prefs.flags[ErhaiFlagBarCpu], showMem = prefs.flags[ErhaiFlagBarMemory];
     BOOL showNet = prefs.flags[ErhaiFlagBarNetwork], dual = prefs.flags[ErhaiFlagBarNetDualStacked];
     BOOL showPowerNow = showsPower(prefs, power);
-    if (!showCpu && !showMem && !showNet && !showPowerNow) {
+    NSString *piano = _pianoText;
+    if (!piano.length && !showCpu && !showMem && !showNet && !showPowerNow) {
         NSImage *icon = _gaugeIcon;
         NSSize isz = icon.size;
         CGFloat totalWidth = ceil(isz.width) + 2.0 * kOuterMarginX;
@@ -208,6 +209,9 @@ static CGImageRef _Nullable createOffscreenBarImage(
     if (showMem)      { if (cols++) totalX += kItemGapX; totalX += memSlotW; }
     if (showNet)      { if (cols++) totalX += kItemGapX; totalX += netSlotW; }
     if (showPowerNow) { if (cols++) totalX += kItemGapX; totalX += pwrSlotW; }
+    CGFloat pianoWidth = ceil(MAX([piano sizeWithAttributes:valAttrs].width,
+                                  [_pianoWidthSample sizeWithAttributes:valAttrs].width));
+    if (piano.length) totalX += (cols ? kItemGapX : 0) + pianoWidth;
     CGFloat totalWidth = ceil(totalX + kOuterMarginX);
     if (outWidth) *outWidth = totalWidth;
 
@@ -273,6 +277,9 @@ static CGImageRef _Nullable createOffscreenBarImage(
         if (showPowerNow) {
             if (drawn++) x += kItemGapX;
             drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
+        }
+        if (piano.length) {
+            [piano drawAtPoint:NSMakePoint(totalWidth - kOuterMarginX - pianoWidth, textY) withAttributes:drawAttrs];
         }
     });
 }

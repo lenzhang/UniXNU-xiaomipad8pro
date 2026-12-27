@@ -61,7 +61,7 @@
 "panel.switch.cancel" = "Cancel";
 
 "switch.confirmTitle" = "Restart to %@?";
-"switch.confirmBody" = "macOS will restart normally; apps with unsaved work will prompt you to save.";
+"switch.confirmBody" = "Save your work first. Restart once leaves your default unchanged.";
 "switch.confirmButton" = "Restart";
 "switch.cancelButton" = "Cancel";
 "switch.errorTitle" = "Unable to Switch Operating System";
@@ -103,7 +103,7 @@
 
 "about.menu" = "About %@";
 "about.author" = "Author: %@";
-"about.license" = "License: BSD-2-Clause-Patent";
+"about.license" = "License: GPL-2.0-or-later · BSD-2-Clause-Patent";
 "about.project" = "Project: ";
 "about.notices" = "Third-party notices: ";
 
@@ -154,9 +154,10 @@
 "panel.hw.kv.system" = "System";
 "panel.hw.val.brightness" = "Brightness %@";
 "cust.refresh.seconds" = "%gs";
-"switch.error.unavailable" = "The %@ service that switches operating systems is not available.";
-"switch.error.rejected" = "The device did not accept the boot request (0x%x).";
-"switch.error.restart" = "Could not ask macOS to restart (%d).";
 "login.errorTitle" = "Unable to Change Open at Login";
 "about.profile.device" = "Profile: %@ (from %@)";
 "about.profile.generic" = "Generic Mac defaults";
+"switch.default" = "Set Default and Restart";
+"cust.bar.clock" = "CPU Clock";
+"cust.bar.gpu" = "GPU Clock";
+"cust.bar.skin" = "Skin Temperature";

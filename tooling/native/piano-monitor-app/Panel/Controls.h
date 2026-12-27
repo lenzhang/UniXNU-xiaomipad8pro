@@ -27,4 +27,6 @@ typedef NS_ENUM(NSInteger, ErhaiControlState) {
 // scroll direction of mice and of trackpads, which the store keeps. The scroll tap is installed by the first refresh.
 NSArray<ErhaiControl *> *ErhaiMakeControls(ErhaiProfile *profile, ErhaiPrefStore *store);
 
+void ErhaiStopControls(NSArray<ErhaiControl *> *controls);
+
 NS_ASSUME_NONNULL_END

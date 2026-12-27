@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: boards/erhai/status-profile.json5. PianoMonitor carries this profile with its release metadata.
+{
+  schema: 1,
+  device: { symbol: "ipad.landscape" },
+  platform: {
+    github: "lenzhang/UniXNU-xiaomipad8pro",
+    upgrade: { en: "docs/INSTALL.en.md#upgrade", "zh-Hans": "docs/INSTALL.md" },
+    manages_app: false,
+  },
+  hardware: {
+    // MonitorRead supplies CPU domains, skin and GPU in the same sample as the five-minute graphs.
+    gpu_name: "Adreno 830",
+    refresh_rate: { iokit: "PianoDpu", key: "piano-dpu-refresh-mhz", scale: 0.001 },
+    brightness: { iokit: "PianoBacklight", key: "piano-backlight-percent" },
+    network_classes: { PianoWifiEthernet: "wifi", PianoWifi80211: "wifi", PianoUsbNet: "usb" },
+  },
+  controls: [
+    {
+      id: "auto-rotate",
+      kind: "preference-toggle",
+      label: { en: "Auto-Rotate", "zh-Hans": "自动旋转", "zh-Hant": "自動旋轉" },
+      symbol: "rotate.right",
+      domain: "com.unixnu.piano-rotated",
+      key: "Locked",
+      invert: true,
+      notify: "com.unixnu.piano-rotated.prefs",
+    },
+  ],
+  boot_switch: {
+    cancel_value: "none",
+    targets: [
+      { id: "ubuntu", label: "Ubuntu", present: "Ubuntu", symbol: "arrow.clockwise.circle" },
+      { id: "android", label: "HyperOS", present: "Android", symbol: "power.circle" },
+      { id: "macos", label: "macOS", present: "macOS", symbol: "desktopcomputer" },
+      { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
+    ],
+  },
+  default_prefs: { ShowPowerOnBattery: true, closedPollIntervalSeconds: 5 },
+}

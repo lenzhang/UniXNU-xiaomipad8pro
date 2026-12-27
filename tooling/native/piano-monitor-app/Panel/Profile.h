@@ -43,9 +43,6 @@ typedef NS_ENUM(NSInteger, ErhaiNetLinkKind) {
 @end
 
 @interface ErhaiBootSwitchSpec : NSObject
-@property (nonatomic, readonly) ErhaiService *service;
-@property (nonatomic, readonly, copy) NSString *requestKey;
-@property (nonatomic, readonly, copy) NSString *pendingKey;
 @property (nonatomic, readonly, copy) NSString *cancelValue;
 @property (nonatomic, readonly, copy) NSArray<ErhaiBootTarget *> *targets;
 @end
@@ -67,8 +64,7 @@ extern NSString *const kErhaiSlotBrightness;
 
 @interface ErhaiProfile : NSObject
 
-// -ProfilePath alone if given; otherwise ~/Library/Application Support/ErhaiStatus/profile.json5, then the same under
-// /Library.
+// Piano stages the profile in the app resources.
 + (instancetype)load;
 
 @property (nonatomic, readonly, copy, nullable) NSString *path;
