@@ -973,6 +973,8 @@ constexpr uint16_t kDot11HtCapLdpc = 0x0001, kDot11HtCap40 = 0x0002, kDot11HtCap
                    kDot11HtCapSmPsStatic = 0x0000, kDot11HtCapSmPsDynamic = 0x0004, kDot11HtCapSgi20 = 0x0020,
                    kDot11HtCapSgi40 = 0x0040, kDot11HtCapTxStbc = 0x0080, kDot11HtCapRxStbcMask = 0x0300;
 constexpr uint32_t kDot11HtCapRxStbcShift = 8;
+constexpr uint32_t kDot11VhtCapMaxMpduMask = 3;    // 3895, 7991 or 11454 bytes
+constexpr uint32_t kDot11VhtCapRxStbcMask = 7u << 8;
 constexpr uint32_t kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11VhtCapTxStbc = 0x80, kDot11VhtCapRxStbc1 = 0x100,
                    kDot11VhtCapAmpduShift = 23, kDot11VhtCapAmpduMask = 7u << 23;
 // 20261201-wifi-160 (root cause rank 2): the supported-channel-width set is the standard's field, read from the reference
@@ -1038,6 +1040,7 @@ constexpr uint32_t kWmiHeRateSetsMax = 3;         // WMI_HOST_MAX_HE_RATE_SET: 8
 constexpr uint32_t kWmiSvcRdyExtPpetWords = 10, kWmiSvcRdyExtWords = 19;
 constexpr uint32_t kWmiSvcRdyExtHeCapAt = 12, kWmiSvcRdyExtHeCapExtAt = 18;
 constexpr uint32_t kWmiMacPhyCapsWords = 59;
+constexpr uint32_t kWmiMacPhyVhtCap5gAt = 16;      // vht_cap_info_5g, the standard's VHT capability word
 constexpr uint32_t kWmiMacPhyHeCap2gAt = 10, kWmiMacPhyHeMcs2gAt = 11, kWmiMacPhyHeCap5gAt = 18, kWmiMacPhyHeMcs5gAt = 19,
                    kWmiMacPhyHeCapPhy2gAt = 22, kWmiMacPhyHeCapPhy5gAt = 25, kWmiMacPhyHePpet2gAt = 28,
                    kWmiMacPhyHePpet5gAt = 38, kWmiMacPhyHeCap2gExtAt = 50, kWmiMacPhyHeCap5gExtAt = 51,

@@ -15,6 +15,16 @@ constexpr uint16_t kOwnHtCap = kDot11HtCapLdpc | kDot11HtCap40 | kDot11HtCapSmPs
                                (1u << kDot11HtCapRxStbcShift);
 constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 bytes, no minimum spacing
 constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift);
+// The same from the chip's own word: how long an MPDU (so an A-MSDU, in HE too) and an A-MPDU it takes, and the receive
+// features this station has a use for. The access point aggregates up to what is said here.
+inline uint32_t ownVhtCap(uint32_t firmware)
+{
+  if (!firmware) return kOwnVhtCap;
+  uint32_t cap = firmware & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapAmpduMask);
+  if ((cap & kDot11VhtCapMaxMpduMask) == 3) --cap;   // 3 is reserved
+  if (firmware & kDot11VhtCapRxStbcMask) cap |= kDot11VhtCapRxStbc1;
+  return cap;
+}
 constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
 
 enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };   // wifi6-he: 3 is HE

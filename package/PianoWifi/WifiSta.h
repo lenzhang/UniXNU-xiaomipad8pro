@@ -803,6 +803,7 @@ inline bool postAssoc(Sta &s)
   // its VHT capability beside the HE one) — the VHT element rides an HE choice on the band that has VHT.
   r.vht = s.phy.kind == kPhyVht || (s.phy.he && s.choice.band5);
   r.vht160 = s.phy.bw160;
+  r.vhtCap = ownVhtCap(s.env.he ? s.env.he->vhtCap5g : 0);
   r.wmm = s.phy.qos;
   // wifi6-he: the HE capability element rides only an HE choice (the switch on, the chip's words in, the network's HE in).
   r.he = s.phy.he;

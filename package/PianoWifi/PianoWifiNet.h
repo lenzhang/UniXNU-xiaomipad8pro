@@ -32,14 +32,15 @@ extern "C" {
  * Received frames: ordinary data after authorization and native EAP during a managed association are
  * given to `packet_input` on PianoWifi's thread. It consumes a supplied mbuf even on drop. With no mbuf, the frame is
  * borrowed for a synchronous copy. A nonzero return means accepted. `finish` flushes queued input and publishes link quality.
- * Sent frames: piano_wifi_net_send_packet queues ordinary output only after authorization.
+ * Sent frames: piano_wifi_net_send_packet queues ordinary output only after authorization. A TCP or UDP checksum the mbuf
+ * asks for is filled in by the chip (version 6).
  * Managed stations also have PianoLinkEap for native EAP alone, without carrier.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
  * TX ring (never once per frame), so PianoWifiEthernet can resume pulling from the classq.
  * `sent` may be null. `ifindex` returns the BSD interface's index for a scoped route lookup, or zero before registration. */
-#define PIANO_WIFI_NET_VERSION 5u
+#define PIANO_WIFI_NET_VERSION 6u
 enum { PianoLinkDown, PianoLinkData, PianoLinkEap };
 int piano_wifi_net_system_eap(uint32_t generation, uint64_t owner, int operation, const uint8_t *prefix);
 enum { PianoEapObserve, PianoEapSuccess, PianoEapClear };

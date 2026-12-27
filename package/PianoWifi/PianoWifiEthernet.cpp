@@ -222,6 +222,14 @@ class PianoWifiEthernet : public IOEthernetController {
     return kIOReturnSuccess;
   }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
+  // PianoWifi asks the chip for the checksums the stack leaves out, and marks the received ones it read as right. The IPv4
+  // header's stays the stack's, as with ath12k (NETIF_F_HW_CSUM).
+  IOReturn getChecksumSupport(UInt32 *mask, UInt32 family, bool) override
+  {
+    if (!mask) return kIOReturnBadArgument;
+    *mask = family == kChecksumFamilyTCPIP ? kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6 : 0;
+    return family == kChecksumFamilyTCPIP ? kIOReturnSuccess : kIOReturnUnsupported;
+  }
   IOReturn outputStart(IONetworkInterface *interface, IOOptionBits options) override;   // the pull model (the default)
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }

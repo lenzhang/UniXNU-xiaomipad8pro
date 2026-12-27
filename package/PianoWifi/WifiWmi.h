@@ -322,6 +322,7 @@ struct WmiHeCaps {
   uint32_t cap2g = 0, cap5g = 0;            // he_cap_info_2g/5g: the two MAC-capability words (48 bits) in one word each
   uint32_t cap2gExt = 0, cap5gExt = 0;      // he_cap_info_2g_ext/5g_ext (the upper MAC capabilities)
   uint32_t capInternal = 0;                 // he_cap_info_internal
+  uint32_t vhtCap5g = 0;                    // vht_cap_info_5g, of the same entry
   uint32_t suppMcs2g = 0, suppMcs5g = 0;    // he_supp_mcs_2g/5g
   uint32_t phy2g[3] = {}, phy5g[3] = {};    // he_cap_phy_info_2g/5g: the 11 PHY-capability bytes in three words
   uint32_t nssRatio160 = 0;         // optional MAC/PHY capability word, enable bit 0 and ratio bits 4:1
@@ -369,6 +370,7 @@ inline bool wmiParseHeCaps(WmiHeCaps &out, const uint8_t *payload, uint32_t leng
   out.cap2g = wmiGet(caps, kWmiMacPhyHeCap2gAt);
   out.suppMcs2g = wmiGet(caps, kWmiMacPhyHeMcs2gAt);
   out.cap5g = wmiGet(caps, kWmiMacPhyHeCap5gAt);
+  out.vhtCap5g = wmiGet(caps, kWmiMacPhyVhtCap5gAt);
   out.suppMcs5g = wmiGet(caps, kWmiMacPhyHeMcs5gAt);
   for (unsigned i = 0; i < 3; ++i) {
     out.phy2g[i] = wmiGet(caps, kWmiMacPhyHeCapPhy2gAt + i);
