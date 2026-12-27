@@ -205,7 +205,7 @@ drivers: [docs/drivers/README.md](docs/drivers/README.md); building: [docs/build
 | `package/` | the native kexts (each inert without its boot argument) |
 | `patches/`, `firmware/` | the k27/k273 kernel series; the deltas to the UEFI, Mu-Silicium and UniXNU |
 | `configs/`, `dts/` | the kext list, the ADT identity and display node, the kernel config; the hardware description for the ADT |
-| `tooling/` | builds, RAM images, the install (`persist/`), the test loop (`native/`), reproduction (`repro/`), the experimental Linux build (`linux-build/`) |
+| `tooling/` | builds, RAM images, the install (`persist/`), the test loop (`native/`), reproduction (`repro/`), compiling on x86_64 Linux (`pipeline/build-linux`), the volume stages on Linux (`linux-build/`) |
 | `skills/install-piano-macos/` | the command-level install guide for a coding agent |
 | `private/`, `out/` | ignored by git: keys, per-unit data; build outputs |
 

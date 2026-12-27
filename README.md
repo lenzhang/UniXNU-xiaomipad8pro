@@ -188,7 +188,7 @@ ABL → BootShim → UEFI 固件（Mu-Silicium / piano-uefi 的 `pianoPkg` 加�
 | `package/` | 原生 kext（无对应启动参数时不生效） |
 | `patches/`、`firmware/` | k27/k273 内核补丁系列；UEFI、Mu-Silicium、UniXNU 的增量 |
 | `configs/`、`dts/` | kext 列表、ADT 身份与显示节点、内核配置；ADT 用的硬件描述 |
-| `tooling/` | 构建、RAM 镜像、安装（`persist/`）、测试循环（`native/`）、复现工具（`repro/`）、实验性 Linux 构建（`linux-build/`） |
+| `tooling/` | 构建、RAM 镜像、安装（`persist/`）、测试循环（`native/`）、复现工具（`repro/`）、在 x86_64 Linux 上编译（`pipeline/build-linux`）、Linux 上的系统卷阶段（`linux-build/`） |
 | `skills/install-piano-macos/` | 面向编码助手的逐命令安装指南 |
 | `private/`、`out/` | git 忽略：密钥、单机数据；构建产物 |
 

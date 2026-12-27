@@ -67,7 +67,7 @@
 | 角色 | 要求 | 状态 |
 |---|---|---|
 | **构建主机** | Apple 芯片 Mac（M1 及以后），macOS 27.2.1 + **完整 Xcode 27.2**，Homebrew 位于 `/opt/homebrew`，Python 3.11+，约 90 GiB 可用空间；`bash tooling/repro/check-host.sh` 须为 `0 FAIL` | 可用（[SKILL §1.1-1.2](../skills/install-piano-macos/SKILL.zh-CN.md)） |
-| Intel Mac / Linux 构建主机 | — | **尚不可用。** `tooling/linux-build/` 中的 Linux 管线只有主机单元测试、没有端到端运行记录；内核与 kext 阶段仍调用 Xcode 工具（`tooling/kernel/build-kernel.py` 第 75-84 行），也没有固件、GPU 组件、用户态和 RAM 镜像阶段 |
+| Intel Mac / Linux 构建主机 | — | **尚不可用。** x86_64 Linux 可以编译内核、kext 与内核集合（[linux-build](linux-build.md)），但还没有实际运行记录；GPU 组件与安装包仍须在 Mac 上完成 |
 | **苹果文件**（自己下载，本项目从不分发） | macOS 27.3（26C5035r）IPSW 成员与 AEA 密钥：`tooling/repro/fetch-ipsw.py`；Kernel Debug Kit 头文件与 `ld-classic`（KDK 需要 Apple 开发者账号） | IPSW 可用；KDK 一项见下文「尚不具备」 |
 | **Ubuntu 移植项目的发布**（外部） | [xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline) 的 v1.1.0 发布：维护用 RAM 镜像与启动 DTB（`tooling/repro/boot-dtb.py`），以及回到 Android 用的 `piano-switch.py` | 可用（外部项目） |
 | **安装主机**（连接平板） | 同一台 Mac：`fastboot`、前台终端（Terminal 中运行，后台进程会因「本地网络」权限丢失 USB 网络）；`~/.config/piano/env` 设置文件（[SKILL §1.4](../skills/install-piano-macos/SKILL.zh-CN.md)） | 可用；Linux 上只有 `fastboot boot`、`ssh` 和串口终端可用，仓库自带的控制台辅助脚本是为 macOS 写的 |
