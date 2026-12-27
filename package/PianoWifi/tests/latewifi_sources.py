@@ -22,17 +22,31 @@ FUNCTIONS = (
     'bool chipDown(IOService *owner, PowerState &power, const Options &opt, bool releaseForSleep = false)',
     'bool retryChipDown(IOService *owner, PowerState &power, const Options &opt)',
     '__attribute__((noinline)) bool clientWaitHold(uint64_t now, uint64_t &waitFrom, uint32_t generationSeen)',
+    'bool startChannel(uint32_t channel)',
+    'void linkTeardown()',
+    '__attribute__((noinline)) void stopFirmwareScan(uint32_t id)',
     'bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt)',
 )
 # What this driver has since the change these tests came with, and what stands in for it in an older source.
 ADDED = (
     ('bool wlfwAnnounced(uint32_t node, uint32_t port)', ''),
     ('__attribute__((noinline)) void clientJoinReturns(uint64_t now)', 'void clientJoinReturns(uint64_t) {}\n'),
+    ('void eventSleep(uint32_t seen, uint64_t until)', ''),
+    ('void linkSleep(uint32_t seen)', ''),
+)
+# The interrupt and the ladder's sleep: from the line that begins with the first to the one that begins with the second.
+REGIONS = (
+    ('pianowifi::Msix gMsix;', '// WLAN_EN low and PERST# asserted: every way the radio goes off'),
+    ("// ---- the ladder's thread's sleep ----", '// Level 4: the receiver opened at the controller'),
 )
 # name, the statement it begins with, the line it ends before, its signature, what comes first in it and what last
 PIECES = (
     ('  int rc = piano_wcn_pmu_lock(&gWcn.rails, 1);\n', '  reportPower(power);\n',
      'int levelTwo(PowerState &power, const Options &opt)', '', '  return rc;'),
+    ('  constexpr uint32_t kHelloWaitMs = 500;\n', '  const bool chipFirst = ',
+     'bool helloWait()', '', '  return !died && gRouter.hello_received;'),
+    ('      bool died = false;\n      while (gClient.step == kWlfwStepModeOff', '      if (gClient.step == kWlfwStepModeOff) wlfwModeOffGiveUp',
+     'bool modeOffWait(const uint64_t began)', '', '  return !died;'),
     ('  uint32_t node = 0, port = 0;\n  uint64_t deadline = nowMs() + ', '  if (helloDone)\n',
      'bool serviceWait()', '  bool died = false;\n', '  return !died && wlfwFind(&node, &port);'),
     ('  int last = gClient.step;\n  unsigned heard = 0;', '  // What the firmware said, and what was sent to it.\n',
@@ -78,8 +92,9 @@ def main():
     path = Path(sys.argv[2]) if len(sys.argv) == 3 else Path(__file__).resolve().parents[1] / 'PianoWifi.cpp'
     source = path.read_text()
     missed = 'uint32_t gClientMissed;' in source
-    announced, returns = (function(source, head) if head in source else instead for head, instead in ADDED)
+    announced, returns, events, link = (function(source, head) if head in source else instead for head, instead in ADDED)
     parts = ['#define LATEWIFI_MISSED 1\nuint32_t gClientMissed;\n' if missed else '', announced]
+    parts += [region(source, *r) for r in REGIONS] + [events, link]
     parts += [function(source, head) for head in FUNCTIONS[:-1]]
     parts.append(returns)
     parts += [piece(source, *p) for p in PIECES]

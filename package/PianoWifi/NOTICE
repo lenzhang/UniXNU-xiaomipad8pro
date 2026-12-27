@@ -46,6 +46,9 @@ and tests/irq_sleep_host.cpp of its tests/irq_host.cpp, both with their SPDX
 headers retained; PianoWifi.cpp (msixInterrupt, irqOpen, irqClose, workSleep,
 turnMark, turnMoves, turnSleep), WifiCe.h cePending and WifiDp.h
 dpTrafficPending follow the shape of its Sm8750Wifi.cpp, WifiCe.h and WifiDp.h.
+The sleeps of the bring-up and the teardown (eventSleep, linkSleep, WifiMhi.h
+mhiEventPending and load64) and the parked radio's and the log helper's waits are
+from the same directory: NOTICE-full-lowmem-1227.md lists the commits.
 
 The AWDL (Apple Wireless Direct Link) software engine files are copied from two
 BSD-2-Clause-Patent repositories with their SPDX headers retained:

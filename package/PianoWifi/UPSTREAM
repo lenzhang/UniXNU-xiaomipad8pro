@@ -314,8 +314,19 @@ BSD-2-Clause-Patent, drivers/soc/wifi/Sm8750Wifi (2026-12-25):
   tests/irq_sleep_host.cpp). Followed in shape: the handler, irqOpen / irqClose, workSleep, turnMark / turnMoves / turnSleep.
   Ours: sleepUntilDue (a time that falls due during the turn ends it), the conditions without an interrupt of their own that keep
   2 ms steps, the MSI-X route after mission mode, the line kept attached and switched at the distributor, PARF's gate by
-  read-modify-write, the kicks of the producers the 50 ms slice had hidden. The bounded waits of the bring-up and the teardown
-  keep their own steps.
+  read-modify-write, the kicks of the producers the 50 ms slice had hidden.
+
+onepluspad-2pro-macos, the parked radio, the log's helper and the bring-up's waits (2026-12-27; read at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4), BSD-2-Clause-Patent, drivers/soc/wifi/Sm8750Wifi:
+  d98f342d614676700365d8fedf32eae9388cb543 (the parked radio's wait), 6619c95c0471ab63c856fe42df525c47915cc22e (the log's helper),
+  f5787f23a80ae1f2520624d6ac3680b9395ac0fb (eventSleep, linkSleep, mhiEventPending),
+  eba9f391cec01274abf18d6aa03e3864b9fd3d83 (load64).
+  Copied: WifiMhi.h load64 and mhiEventPending, mhiEventAck's and WifiChannels.h ipcrPollRing's load of the read pointer,
+  PianoWifi.cpp eventSleep, linkSleep and their places in levels 5 and 6, the teardown, the scan's stop and the soft off, the phase
+  the log's helper remembers, tests/qmi_host.cpp's check of mhiEventPending.
+  Ours: the parked ladder's own word (gRestartWake), where the source has one word for both; the power-down's retry that a request
+  ends; the MSI-X route programmed at level 5's start too, because this chip's messages do not arrive before it (the source uses
+  one MSI vector and has no such step); tests/latewifi_host.cpp's and tests/log_worker_host.cpp's scenarios.
 
 Managed Wi-Fi · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 Reference: drivers/soc/wifi/Sm8750Wifi/{Sm8750Wifi.cpp,Sm8750Wifi80211.h,Sm8750WifiEthernet.cpp,Sm8750WifiNet.h,WifiApple80211.h,WifiNet.h,WifiAssocSnapshot.h,WifiSta.h,WifiProfile.h}

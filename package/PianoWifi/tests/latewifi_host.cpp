@@ -3,7 +3,9 @@
 // PianoWifi's waits for something late (the firmware partition, the firmware's service, a calibration, the supplicant) and the
 // power-down between two passes, on a virtual clock. The driver's own functions run here: latewifi_sources.py takes their text out
 // of PianoWifi.cpp. The pins, the rails' regulators, the link and the SMMU are a model; PianoWcnRails.h, WifiBringup.h's
-// power-off, WifiCal.h, WifiUserControl.h and WifiWlfw.h are the real ones.
+// power-off, WifiCal.h, WifiUserControl.h, WifiWlfw.h, WifiIrq.h, WifiMsix.h and WifiMhi.h's event rings are the real ones. What
+// the chip says goes through a model of the controller's MSI receiver and is seen only by a turn that walks the rings, so a wake
+// that is lost or late shows in the time, and one nobody asked for in the count of wakes.
 //   python3 latewifi_sources.py $T/latewifi.inc && c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include -I$T latewifi_host.cpp
 #include <algorithm>
 #include <cstdarg>
@@ -16,10 +18,16 @@
 #include "PianoWcnRails.h"
 #include "WifiBringup.h"
 #include "WifiCal.h"
+#include "WifiChannels.h"
+#include "WifiIrq.h"
+#include "WifiMhi.h"
+#include "WifiPbl.h"
 #include "WifiProfile.h"
 #include "WifiRestart.h"
 #include "WifiScanRefresh.h"
+#include "WifiTally.h"
 #include "WifiWlfw.h"
+#include "WifiWmi.h"
 
 using namespace pianowifi;
 
@@ -46,18 +54,21 @@ static void advance(uint64_t ms)
   clockMs = std::max(clockMs, end);
 }
 static uint64_t nowMs() { return clockMs; }
-static unsigned sleeps;
+static unsigned sleeps, wakes;   // the ladder's sleeps by the clock alone, and every time it was woken
 static void IOSleep(unsigned ms)
 {
   if (++sleeps > 5000000) throw Asleep{};
+  ++wakes;
   advance(ms);
 }
-struct Wake {
+namespace pianoirq {
+struct Waiter {
   uint32_t gen = 0;
   uint32_t now() const { return gen; }
   void kick() { ++gen; }
   bool wait(uint32_t seen, uint32_t ms, bool = true)
   {
+    if (gen == seen && ++wakes > 5000000) throw Asleep{};
     const uint64_t end = clockMs + ms;
     while (gen == seen && step(end)) {}
     if (gen != seen) return true;
@@ -66,10 +77,12 @@ struct Wake {
   }
   void wait(uint32_t seen)
   {
+    wakes += gen == seen;
     while (gen == seen)
       if (!step(UINT64_MAX)) throw Asleep{};
   }
 };
+}  // namespace pianoirq
 
 // ------------------------------------------------------------------------------------------------------------- the machine
 static std::string transcript;
@@ -188,6 +201,7 @@ class PianoWifi : public IOService {
   bool restartWait(uint32_t pass, PowerState &power, const Options &opt);
 };
 static struct {
+  bool regSet = false;
   uint32_t level = 8, restart = 1, sleepOff = 2, release = 0, blind = 0, fastRestart = 1, softoff = 0;
   uint32_t deadlineMs = 60000, qmiTimeoutMs = 10000, calTimeoutMs = kCalTimeoutMsDefault, restartCap = 6, clientWaitMs = 30000;
   bool sleepRelease = false, wcnSleepRelease = false, sleepScans = false;
@@ -201,7 +215,7 @@ struct PassEnd {
 static PassEnd gPass;
 static struct Profile { uint8_t security = PianoWifiSecWpa2Psk; } gProfile;
 static struct { bool profileSet = false; int step = 0; uint64_t deadline = 0; int error = 0; } gSta;
-enum { kStaProfileWait = 1, kStaErrNoProfile = -99 };
+enum { kStaIdle = 700, kStaProfileWait = 1, kStaErrNoProfile = -99 };
 static struct { uintptr_t va = 1; } gWin[16];
 struct IOLock {};
 static IOLock lockStorage;
@@ -212,7 +226,6 @@ static WifiRestart gRestart;
 static uint32_t gRestartRun, gRestarts, gRestartsWake, gRestartsCrash, gRestartsFail;
 static uint64_t gRestartBegan;
 static const char *gRestartWhy = "";
-static Wake gRestartWake;
 static WifiScanRecovery gBgScanRecovery;
 static WifiUserControl gUserControl;
 static WifiJoinRequest gJoinRequest;
@@ -225,25 +238,70 @@ static bool gChipHeld;
 static uint8_t window[1];
 static uint8_t *gDmaBuffer;
 static bool gIovaTable = true, gIovaFenced;
-static int gIovaPlan, gLink;
+static int gIovaPlan;
+static struct LinkModel { unsigned left = 0; bool scanStarted = false, scanTimedOut = false, deleted = false; } gLink;
 static uintptr_t gSmmuVa;
 static uint32_t smmuRead(uint32_t) { return 0; }
-static void wr32(uintptr_t, uint32_t) {}
 static void dsb() {}
-static uint32_t rd32(uintptr_t) { return machine.linkUp ? kPortDebug1LinkUp : 0; }
+
+// The controller's MSI receiver and its level line. The interrupt runs where the clock stands, and after a holder of its lock.
+struct IOSimpleLock { bool held = false; };
+using IOInterruptState = bool;
+using IOReturn = int;
+static IOSimpleLock msiLock;
+static struct { uint32_t lo, hi, enable, mask, status; } receiver;
+static void msixDeliver();
+static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { return std::exchange(l->held, true); }
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState) { l->held = false; msixDeliver(); }
+static void IOSimpleLockLock(IOSimpleLock *l) { l->held = true; }
+static void IOSimpleLockUnlock(IOSimpleLock *l) { l->held = false; }
+namespace pianoirq {
+struct SpiLine {
+  bool up = false, tripped = false;
+  uint64_t strays = 0, taken = 0;
+  bool live() const { return up && !tripped; }
+  uint64_t count() const { return taken; }
+  void disable() { tripped = true; }
+  void enable() { tripped = false; }
+  bool stray() { return ++strays, tripped; }
+};
+}
+constexpr uintptr_t kDbiAt = uintptr_t(1) << 40;
+static uint32_t *receiverWord(uintptr_t at)
+{
+  switch (at - kDbiAt) {
+  case kMsiRxAddrLo: return &receiver.lo;
+  case kMsiRxAddrHi: return &receiver.hi;
+  case kMsiRxIntrEnable(0): return &receiver.enable;
+  case kMsiRxIntrMask(0): return &receiver.mask;
+  case kMsiRxIntrStatus(0): return &receiver.status;
+  default: return nullptr;
+  }
+}
+static void wr32(uintptr_t at, uint32_t v)
+{
+  uint32_t *const word = receiverWord(at);
+  if (word == &receiver.status) *word &= ~v;
+  else if (word) *word = v;
+}
+static uint32_t rd32(uintptr_t at)
+{
+  if (const uint32_t *word = receiverWord(at)) return *word;
+  return machine.linkUp ? kPortDebug1LinkUp : 0;
+}
+static MsiSetup gMsi;
 namespace iova {
 template <class R, class W, class Late>
 const char *detach(int, unsigned, R, W, Late) { return machine.smmuBusy ? "a transaction is outstanding" : nullptr; }
 }
 static int pcieDdrFloor(uint32_t) { return 0; }
 static void nocVote(bool) {}
-static void irqClose() {}
 static bool sleepRailReleaseEnabled() { return gArgs.sleepOff == 2 && (gArgs.sleepRelease || gArgs.wcnSleepRelease); }
 static bool scanPowerAvailable() { return !gUserControl.radioStop() && gWakes == gSleeps; }
 static bool chipCleanupNeeded() { return gDmaBuffer || gDdrFloor.cleanupNeeded(gChipHeld); }
 static void invalidateRegulatory() {}
 static void invalidateScanCache(IOService *) {}
-static void renew(int &) {}
+static void renew(LinkModel &) {}
 static void ladderReset() {}
 static void deferPhase() {}
 static void softOff(unsigned) { gSoftParked = 1; }
@@ -260,10 +318,72 @@ static void releaseDmaWindow()
 
 // level 5
 static struct { unsigned remote_count = 0; bool hello_received = true; struct { uint32_t service, node, port; } remote[4]; } gRouter;
-static struct { unsigned txDone = 1; } gIpcr;
+struct IpcrModel {
+  unsigned txDone = 1, commandErrors = 0, lastCode = 0;
+  bool started[2] = {};
+  const char *error = nullptr;
+  uint64_t cmdPending = 0;
+  struct { uint8_t ctx[64] = {}; } cmd;
+};
+static IpcrModel gIpcr;
+static MhiIo gMhiIo;
+static struct BootModel {} gBoot;
+static unsigned doorbells;
+static bool ipcrStart(IpcrModel &, const MhiIo &, uint32_t) { return true; }
+static unsigned ipcrRingAll(IpcrModel &, MhiContexts &, const MhiIo &) { return ++doorbells; }
+static uint32_t mhiStateRead(const BootModel &) { return 2; }
+static uint32_t mhiEeRead(const BootModel &) { return 2; }
 static WlfwClient gClient;
 static WifiCalState gCal;
-static void pump(bool &stop) { stop = gChipDead; }
+// The event rings in the DMA window: the chip's read pointer moves, and what it said is known once a turn has walked them.
+static uint8_t contextBytes[kMhiContextBytes];
+static MhiContexts gContexts;
+static std::vector<std::function<void()>> said;
+static std::function<void()> afterWalk;   // what happens between a turn's look at the rings and its sleep
+static unsigned turns;
+static void chipWrites(std::function<void()> what)
+{
+  uint8_t *const rp = mhiEventCtx(gContexts, 1) + 28;
+  mhidetail::put64(rp, mhidetail::get64(rp) + kMhiElement);
+  said.push_back(std::move(what));
+}
+static void msi(uint32_t vector)
+{
+  receiver.status |= 1u << vector & receiver.enable;
+  msixDeliver();
+}
+static void chipSays(std::function<void()> what)
+{
+  chipWrites(std::move(what));
+  msi(2);
+}
+static void pump(bool &stop)
+{
+  ++turns;
+  for (unsigned r = 0; r < kMhiEventRings; ++r) gContexts.acked[r] = mhidetail::get64(mhiEventCtx(gContexts, r) + 28);
+  for (const auto &what : std::exchange(said, {})) what();
+  stop = gChipDead;
+  if (const auto now = std::exchange(afterWalk, nullptr)) now();
+}
+
+// level 6's copy engine: `left` completions until the teardown, or the scan's stop, is through; one a millisecond.
+static bool ceSaid;
+[[maybe_unused]] static int gCe;
+[[maybe_unused]] static bool cePending(int) { return ceSaid; }
+static void linkStep()
+{
+  at(clockMs + 1, [] { ceSaid = true; msi(kMsixVecCe); });
+}
+static bool linkStopRequest(LinkModel &link, uint64_t)
+{
+  if (!std::exchange(ceSaid, false)) return false;
+  if (link.left && --link.left) linkStep();
+  return !link.left;
+}
+static void linkDisable(LinkModel &) {}
+static int linkRun(LinkModel &link, uint64_t) { return linkStopRequest(link, 0), 0; }
+static int linkSendWmi(LinkModel &link, const uint8_t *, uint32_t) { return link.left ? 0 : 1; }
+bool gLinkTornDown;
 static bool levelLate() { return gStopRequested || gUserControl.radioStop(); }
 static bool wlfwFind(uint32_t *node, uint32_t *port)
 {
@@ -281,6 +401,21 @@ static void announceService(bool there)
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "latewifi.inc"
 #pragma GCC diagnostic pop
+static void msixDeliver()
+{
+  if (msiLock.held || !gMsixLine.live() || !(receiver.status & receiver.enable & ~receiver.mask)) return;
+  ++gMsixLine.taken;
+  msixInterrupt(nullptr);
+}
+// Level 4's part of it (irqOpen): the receiver open, its line on, the endpoint's messages on.
+static void irqUp()
+{
+  gMsiLock = &msiLock;
+  gMsixLine.up = true;
+  gMsixLine.enable();
+  gMsi.enabled = true;
+  withMsiReceiver([](MsiReceiver &r) { r.start(DbiIo(), kMsixTargetAddr); });
+}
 
 // ------------------------------------------------------------------------------------------------------------- the scenarios
 static PianoWifi driver;
@@ -292,8 +427,10 @@ static int failures, scenarioFailures;
 static void begin()
 {
   clockMs = 1000;
-  sleeps = 0;
+  sleeps = wakes = turns = doorbells = 0;
   events.clear();
+  said.clear();
+  afterWalk = nullptr;
   transcript.clear();
   machine = Machine{};
   gArgs = {};
@@ -302,7 +439,22 @@ static void begin()
   gSta = {};
   gRestart = WifiRestart{};
   gRestartRun = gRestarts = gRestartsWake = gRestartsCrash = gRestartsFail = 0;
-  gRestartWake = Wake{};
+  gRestartWake = gMsixWake = pianoirq::Waiter{};
+  gSleepWatch = SleepWatch{};
+  gMsiReceiver = MsiReceiver{};
+  gMsixLine = {};
+  gMsix.mhiIrqs = 0;
+  gMsix.ceIrqs = 0;
+  receiver = {};
+  gWin[kWinDbi].va = kDbiAt;
+  memset(contextBytes, 0, sizeof contextBytes);
+  gContexts = MhiContexts{};
+  gContexts.va = contextBytes;
+  gIpcr = IpcrModel{};
+  gRouter.hello_received = true;
+  gLink = LinkModel{};
+  ceSaid = gLinkTornDown = false;
+  irqUp();
   gBgScanRecovery = WifiScanRecovery{};
   gUserControl.word = WifiUserControl::kPower | WifiUserControl::kJoin;
   gUserControl.applied = 0;
@@ -340,7 +492,10 @@ static int pass(int level, bool failed)
   gPass.failed = failed;
   gChipDead = false;
   const int rc = levelTwo(power, opt);
-  if (!rc && level > 3) gDmaBuffer = window;
+  if (!rc && level > 3) {
+    gDmaBuffer = window;
+    irqUp();
+  }
   return rc;
 }
 // The wait after it: how long, or -1 when nothing will ever wake it.
@@ -355,8 +510,13 @@ static int64_t restart()
   CHECK(!gDmaBuffer && !gChipHeld && !wlanEnHigh());   // the next pass always begins from a chip that is off
   return int64_t(clockMs - from);
 }
-static void systemSleep() { ++gSleeps; gStopRequested = 1; gRestartWake.kick(); }
-static void systemWake() { gWakes = gSleeps; gRestartWake.kick(); }
+static void systemSleep() { ++gSleeps; gStopRequested = 1; workKick(); gRestartWake.kick(); }
+static void systemWake() { gWakes = gSleeps; workKick(); gRestartWake.kick(); }
+static void chipDies()   // its system error is an interrupt of the control event ring's vector
+{
+  gChipDead = true;
+  msi(1);
+}
 static void joinFromAirportd(uint32_t generation)
 {
   gProfileSet = gProfileFromMenu = true;
@@ -432,9 +592,10 @@ static void manyFailures()
 static void serviceLate()
 {
   // The service comes 75 s after the router; s97 gave it 10 s.
-  at(76000, [] { announceService(true); });
+  at(76000, [] { chipSays([] { announceService(true); }); });
   CHECK(serviceWait());
-  CHECK(clockMs >= 76000 && clockMs < 76100);
+  CHECK(clockMs == 76000);
+  CHECK(wakes <= 76 && gSleepWatch.lost == 0);   // one a second at most: 5 ms polls were 15000
 }
 static void serviceVeryLate()
 {
@@ -446,7 +607,7 @@ static void serviceVeryLate()
     pass(5, true);
     started = clockMs;
     announceService(false);
-    at(started + 600000, [] { announceService(true); });
+    at(started + 600000, [] { chipSays([] { announceService(true); }); });
     met = serviceWait();
     events.clear();
     ++passes;
@@ -459,9 +620,13 @@ static void serviceWaitEnds()
   at(3000, systemSleep);
   CHECK(!serviceWait() && clockMs < 3100);
   gStopRequested = 0;
-  at(clockMs + 2000, [] { gChipDead = true; });
-  const uint64_t from = clockMs;
-  CHECK(!serviceWait() && clockMs - from < 2100);
+  at(clockMs + 2000, chipDies);
+  uint64_t from = clockMs;
+  CHECK(!serviceWait() && clockMs - from == 2000);
+  gChipDead = false;
+  at(clockMs + 2500, [] { gChipDead = true; });   // without a word: the turns' own look at its health, once a second
+  from = clockMs;
+  CHECK(!serviceWait() && clockMs - from <= 2500 + kSleepMaxMs);
 }
 
 static void runExchange() { exchange(7, 0x20, clockMs, clockMs); }
@@ -470,9 +635,9 @@ static void indicationLate()
   // The firmware's ready indication, 80 s after the last answer.
   announceService(true);
   gClient.step = kWlfwStepFwReady;
-  at(81000, [] { gClient.step = kWlfwStepDone; ++gClient.indications; });
+  at(81000, [] { chipSays([] { gClient.step = kWlfwStepDone; ++gClient.indications; }); });
   runExchange();
-  CHECK(gClient.step == kWlfwStepDone);
+  CHECK(gClient.step == kWlfwStepDone && clockMs == 81000 && wakes <= 81);
   // A request keeps the reference's 10 s.
   gClient = WlfwClient{};
   gClient.step = kWlfwStepBoard;
@@ -485,7 +650,7 @@ static void serviceWithdrawn()
 {
   announceService(true);
   gClient.step = kWlfwStepFwReady;
-  at(5000, [] { announceService(false); });
+  at(5000, [] { chipSays([] { announceService(false); }); });
   runExchange();
   CHECK(gClient.step == kWlfwStepStopped && clockMs < 5100);
 }
@@ -496,7 +661,7 @@ static void calibrationSlow()
   wifiCalInit(gCal, 1);
   gClient.cal = wifiCalPassMode(gCal);
   gClient.step = kWlfwStepCalWait;
-  at(71000, [] { gClient.calIndicated = true; ++gClient.indications; gClient.step = kWlfwStepCalDone; });
+  at(71000, [] { chipSays([] { gClient.calIndicated = true; ++gClient.indications; gClient.step = kWlfwStepCalDone; }); });
   runExchange();
   CHECK(calibrationSettled() && gCal.outcome == kCalDone);
 }
@@ -507,7 +672,7 @@ static void calibrationDies()
   wifiCalInit(gCal, 1);
   gClient.cal = wifiCalPassMode(gCal);
   gClient.step = kWlfwStepCalWait;
-  at(3000, [] { gChipDead = true; });
+  at(3000, chipDies);
   runExchange();
   CHECK(!calibrationSettled());
   CHECK(gCal.outcome != kCalPending && wifiCalPassMode(gCal) == kCalPassNone);
@@ -525,7 +690,7 @@ static void calibrationRefusedOrSilent()
   gClient.cal = wifiCalPassMode(gCal);
   gClient.step = kWlfwStepCalOff;
   gClient.calIndicated = true;
-  at(clockMs + 1000, [] { announceService(false); });
+  at(clockMs + 1000, [] { chipSays([] { announceService(false); }); });
   runExchange();
   CHECK(calibrationSettled() && gCal.outcome == kCalDone);
 }
@@ -538,7 +703,7 @@ static void calibrationStopped()
     gClient = WlfwClient{};
     gClient.cal = wifiCalPassMode(gCal);
     gClient.step = kWlfwStepCalWait;
-    at(clockMs + 1000, [user] { if (user) gUserControl.setPower(false); else gStopRequested = 1; });
+    at(clockMs + 1000, [user] { if (user) gUserControl.setPower(false); else gStopRequested = 1; workKick(); });
     runExchange();
     CHECK(!calibrationSettled() && gCal.outcome == kCalPending);
     gStopRequested = 0;
@@ -828,6 +993,116 @@ static void noStaleAuthorization()
   CHECK(s.joins == 1 && s.generation == 6);
 }
 
+// ---- the waits themselves: no wake that nothing asked for, none missed
+static void userPower(bool on) { gUserControl.setPower(on); workKick(); gRestartWake.kick(); }
+
+static void radioOffAllNight()
+{
+  pass(8, false);
+  gPass.opened = true;
+  static unsigned atPark, atRequest;
+  at(2000, [] { userPower(false); });
+  at(3000, [] { atPark = wakes; });
+  at(4000, [] { workKick(); msi(2); msi(kMsixVecCe); });   // the ladder's other word, and messages to a receiver that is closed
+  at(8 * 3600000ull, [] { atRequest = wakes; userPower(true); });
+  CHECK(restart() > 0 && clockMs == 8 * 3600000ull);
+  CHECK(!gUserControl.radioStop() && atRequest == atPark && sleeps < 100);
+  pass(8, false);                        // the same in a system sleep
+  gPass.opened = true;
+  at(clockMs + 1000, systemSleep);
+  at(clockMs + 2000, [] { atPark = wakes; });
+  at(clockMs + 8 * 3600000ull, [] { atRequest = wakes; systemWake(); });
+  CHECK(restart() == int64_t(8 * 3600000ull) && atRequest == atPark);
+}
+static void requestDuringPowerDownRetry()
+{
+  // OFF with DMA outstanding: the retries are a second apart when the chip lets go and ON comes. It is taken then, not a second on.
+  for (int asked = 0; asked < 3; ++asked) {
+    begin();
+    pass(8, false);
+    gPass.opened = true;
+    machine.smmuBusy = true;
+    at(2000, [asked] { if (asked == 1) systemSleep(); else userPower(false); });
+    at(10100, [asked] {
+      machine.smmuBusy = machine.linkUp = false;
+      if (asked == 2) { gRadioStopped = 1; gRestartWake.kick(); }
+      else if (asked) systemWake();
+      else userPower(true);
+    });
+    const int64_t w = restart();
+    if (asked == 2) CHECK(w == -2);
+    CHECK(clockMs == 10100);
+    CHECK(asked == 2 || (machine.freedLive == 0 && machine.windowsFreed == 1));
+  }
+}
+static void eventBetweenLookAndSleep()
+{
+  // The chip speaks after the turn walked the rings: with the receiver open, and with it masked by the interrupt before.
+  for (int masked = 0; masked < 2; ++masked) {
+    begin();
+    auto speak = [] { afterWalk = [] { chipSays([] { announceService(true); }); }; };
+    if (masked) at(5000, [speak] { speak(); msi(2); });   // an interrupt begins the turn, nothing on the rings yet
+    else speak();
+    CHECK(serviceWait());
+    CHECK(clockMs == (masked ? 5000u : 1000u));
+    CHECK(gSleepWatch.lost == 0);
+  }
+}
+static void interruptLost()
+{
+  // An entry nobody announces is found at the clock's look and recorded as lost; the sleeps stay short until an interrupt comes.
+  at(1500, [] { chipWrites([] {}); });
+  at(2003, [] { chipWrites([] { announceService(true); }); });
+  CHECK(serviceWait());
+  CHECK(clockMs >= 2003 && clockMs <= 2005 + kSleepLostMs && gSleepWatch.lost >= 1 && gSleepWatch.late == 0);
+  // One that comes a moment after the clock's look was late, and nothing gets short for it.
+  begin();
+  at(1998, [] { chipWrites([] { announceService(true); }); });
+  at(2002, [] { msi(2); });
+  CHECK(serviceWait() && clockMs == 2002 && gSleepWatch.lost == 0 && gSleepWatch.late == 1);
+}
+static void routerStarts()
+{
+  gRouter.hello_received = false;
+  at(1430, [] { chipSays([] { gRouter.hello_received = true; }); });
+  CHECK(helloWait() && clockMs == 1430 && wakes <= 2);
+  gRouter.hello_received = false;
+  uint64_t from = clockMs;
+  CHECK(!helloWait() && clockMs - from == 500);
+  // A channel's start: the doorbells again at 250 and 1000 ms and not before, its completion taken when it comes.
+  from = clockMs;
+  wakes = 0;
+  at(from + 1203, [] { chipSays([] { gIpcr.started[0] = true; }); });
+  CHECK(startChannel(kChanIpcrOut) && clockMs - from == 1203 && doorbells == 2 && wakes <= 4);
+  from = clockMs;
+  CHECK(!startChannel(kChanIpcrIn) && clockMs - from == kMhiCommandTimeoutMs);
+}
+static void quietOff()
+{
+  gClient.step = kWlfwStepModeOff;
+  at(1777, [] { chipSays([] { gClient.step = kWlfwStepOff; }); });
+  CHECK(modeOffWait(clockMs) && clockMs == 1777 && wakes <= 2);
+  gClient.step = kWlfwStepModeOff;
+  const uint64_t from = clockMs;
+  CHECK(modeOffWait(from) && clockMs - from == gArgs.qmiTimeoutMs);
+  // The teardown moves with the copy engine's completions, and ends without them.
+  gLink.left = 20;
+  linkStep();
+  uint64_t began = clockMs;
+  linkTeardown();
+  CHECK(clockMs - began == 20 && gMsix.ceIrqs == 20);
+  gLinkTornDown = false;
+  gLink.left = 1;
+  began = clockMs;
+  linkTeardown();
+  CHECK(clockMs - began == 1000);
+  gLink.left = 3;
+  linkStep();
+  began = clockMs;
+  stopFirmwareScan(7);
+  CHECK(clockMs - began == 3 + kSleepStepMs && notes("stop scan 7: sent") == 1);   // room at 3, seen by the next step
+}
+
 int main()
 {
   static const struct { const char *name; void (*run)(); } scenarios[] = {
@@ -856,6 +1131,12 @@ int main()
     {"the supplicant 5 minutes late, no airportd", supplicantLateFileProfile},
     {"open and enterprise do not wait for it", supplicantNotNeeded},
     {"no join from a request that was withdrawn", noStaleAuthorization},
+    {"the radio off for eight hours: no wake until the request", radioOffAllNight},
+    {"a request during the power-down's retry", requestDuringPowerDownRetry},
+    {"an event between the look and the sleep", eventBetweenLookAndSleep},
+    {"an interrupt lost, and one late, in the bring-up", interruptLost},
+    {"the router's hello and a channel's start by their events", routerStarts},
+    {"mode OFF, the teardown and a scan's stop by their interrupts", quietOff},
   };
   for (const auto &s : scenarios) {
     scenarioFailures = 0;
