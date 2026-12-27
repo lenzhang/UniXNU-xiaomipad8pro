@@ -161,7 +161,7 @@ comparative read of UniXNU-sheng 25d8b33d33b6cc6dc2d2e89f2f6f9289558c9116
 IsCharging/NotChargingReason/SlowChargingReason, the root domain told
 kIOPMSetACAdaptorConnected on AC edges, and an AC-drop debounce (500 ms step,
 450 ms minimum spacing, two confirmations; attach and an explicit UCSI
-disconnect at once). The reason values other than the 0x400000 hold, the
+disconnect at once). The reason values other than the original 0x400000 hold (superseded by N34), the
 policy mapping and the debounce's code are written here; no source text copied.
 The xnu message bits and the handler's semantics are from xnu's IOPMPrivate.h
 and IOPMrootDomain.cpp (APSL, facts only).
@@ -199,3 +199,11 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent), as they stand at 8ba1bacd30
   bd3bb736c66d36b762778b0e094ea8671dd58d09 "leave a dock's data lines alone while it charges the tablet",
     drivers/soc/power/ChargeFacts.h, ErhaiPower.cpp, tests/charge.cpp -> ChargeLink.h (PIANO_CHG_IN_PERIPHERAL), ChargePolicy.c,
     tests/fastcharge_host.cpp. Piano's charger firmware owns D+/D- detection; what is ours is the 9 V request (0x2011).
+
+N34 battery and SMC publication
+  yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/soc/power/{PowerSource,PowerSourceMap,PowerValues,ErhaiPower,SmcChargeLimit},
+  protocol/BatteryBattmgr and associated tests (BSD-2-Clause-Patent). Use Piano's
+  parallel gauges, UCSI offer, MCA measurements and charge policy. ChargerData
+  reports a limit hold in bit 24. No donor electrical parameters.
+  See NOTICE.full-stats-1227.md, LICENSE.full-stats-1227 and LICENSE.full-stats-1227.protocol.
