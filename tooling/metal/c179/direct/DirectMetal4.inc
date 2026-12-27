@@ -883,6 +883,12 @@ struct Direct4Replay {
     _part = nullptr;
     _recording.reset();
 }
+// The other name capture tools end an encoder by. There is no such table.
+- (id)endEncodingAndRetrieveProgramAddressTable
+{
+    [self endEncoding];
+    return nil;
+}
 @end
 
 #pragma mark - Compute encoders
@@ -1178,6 +1184,7 @@ struct Direct4Replay {
 - (void)setCullMode:(MTLCullMode)mode { DIRECT4_STATE(setCullMode:mode) }
 - (void)setFrontFacingWinding:(MTLWinding)winding { DIRECT4_STATE(setFrontFacingWinding:winding) }
 - (void)setDepthClipMode:(MTLDepthClipMode)mode { DIRECT4_STATE(setDepthClipMode:mode) }
+- (void)setDepthClipModeSPI:(MTLDepthClipMode)mode { [self setDepthClipMode:mode]; }
 - (void)setDepthBias:(float)bias slopeScale:(float)scale clamp:(float)clamp { DIRECT4_STATE(setDepthBias:bias slopeScale:scale clamp:clamp) }
 - (void)setDepthTestMinBound:(float)minimum maxBound:(float)maximum
 {

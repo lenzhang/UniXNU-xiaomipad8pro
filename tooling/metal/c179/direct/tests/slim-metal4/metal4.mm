@@ -540,6 +540,34 @@ static void events()
     drain();
 }
 
+// What system frameworks call on an encoder.
+@protocol HostEncoderSPI
+- (id)endEncodingAndRetrieveProgramAddressTable;
+- (void)setDepthClipModeSPI:(MTLDepthClipMode)mode;
+@end
+static void encoders()
+{
+    auto queue = [device newMTL4CommandQueue];
+    auto* pass = [MTL4RenderPassDescriptor new];
+    pass.renderTargetWidth = pass.renderTargetHeight = 16;
+    pass.defaultRasterSampleCount = 1;
+    commit(queue, {record([device newCommandAllocator], [&](id<MTL4CommandBuffer> commands) {
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if ([(id)encoder respondsToSelector:@selector(setDepthClipModeSPI:)])
+            [(id<HostEncoderSPI>)encoder setDepthClipModeSPI:MTLDepthClipModeClamp];
+        id table = encoder;
+        if ([(id)encoder respondsToSelector:@selector(endEncodingAndRetrieveProgramAddressTable)])
+            table = [(id<HostEncoderSPI>)encoder endEncodingAndRetrieveProgramAddressTable];
+        else
+            [encoder endEncoding];
+        check(!table, "no program address table");
+        encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        [encoder endEncoding];
+    })});
+    expect("render{ clip1 } render{ } commit", "depth clip mode by its other name");
+    drain();
+}
+
 static void errors()
 {
     auto queue = [device newMTL4CommandQueue];
@@ -596,6 +624,7 @@ int main()
         frames();
         failedCommits();
         events();
+        encoders();
         errors();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         return failures != 0;
