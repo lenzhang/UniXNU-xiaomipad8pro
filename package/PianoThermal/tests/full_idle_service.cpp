@@ -69,6 +69,15 @@ int main()
   EXPECT(schedTarget(sched, ds, ds.policy, w.now) == 2);
   gStorageFloor.permit(false);
   EXPECT(!schedTarget(sched, ds, ds.policy, w.now));
+  // A delayed protective write must charge the old level right through
+  // the write, even if the initiating callback ran before that level began.
+  w.now += 100 * kMs;
+  ds.current = ds.accounted = 2;
+  ds.since = w.now - kMs;
+  const auto start = ds.since, charged = ds.levelTime[2];
+  EXPECT(stallHold(ds, 0, start - kMs) == Held::yes);
+  EXPECT(ds.current == 0 && ds.since > start && ds.levelTime[2] - charged == ds.since - start);
+  EXPECT(ds.set->lastWriteUs == ds.since / kUs);
   unregisterPerfcontrol(sched);
   const uint64_t before = gFcChanges;
   input();
