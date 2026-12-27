@@ -121,7 +121,7 @@
     "entry": "com.unixnu.driver.PianoAudio",
     "section": ["__TEXT", "__cstring"],
     "strings": [
-      "open refused (not a HAL host, not root)", "level/mute write refused (not root or the console user)",
+      "open refused (not a HAL host)", "level/mute write refused (not root or the console user)",
       "com.apple.private.audio.driver-host"
     ]
   },

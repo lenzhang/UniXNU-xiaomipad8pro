@@ -261,14 +261,18 @@
       "cpu_therm"
     ]
   },
-  "Transport-lifetime IOSurface client checkout": {
-    "entry": "com.unixnu.driver.PianoVideo",
-    "hex": [
-      "a8????f9a80000b409414039e9080037080540f9a8ffffb5"
+  "PianoVideo asks IOSurfaceRoot for a client's surface (7f79414fa; it replaces the raw client table)": {
+    "branches": [
+      "_piano_video_vt_release_surface_root"
     ],
+    "entry": "com.unixnu.driver.PianoVideo",
     "section": [
       "__TEXT_EXEC",
       "__text"
+    ],
+    "symbols": [
+      "_piano_video_surface_root_slot",
+      "_piano_video_vt_release_surface_root"
     ]
   },
   "Video concurrent pixel bank": {
