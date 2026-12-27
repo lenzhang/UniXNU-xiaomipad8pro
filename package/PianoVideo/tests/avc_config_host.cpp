@@ -512,7 +512,7 @@ int main() {
   // Full-range pictures leave under 420f; the layout and the surface are otherwise the 420v ones.
   native::Layout l; l.width = 1920; l.height = 1080; l.codedWidth = l.stride = 1920; l.codedHeight = l.scanlines = 1088;
   l.uvOffset = 1920 * 1088; l.bytes = 1920 * 1088 * 3 / 2; l.codec = vtwire::cc("avc1");
-  vtcontract::Surface surface; surface.base = 0x1000; surface.id = 1; surface.planes = 2; surface.size = 1920 * 1080 * 3 / 2;
+  vtcontract::Surface surface; surface.id = 1; surface.planes = 2; surface.size = 1920 * 1080 * 3 / 2;
   surface.plane[0] = {1920, 1080, 0, 1920, 0}; surface.plane[1] = {960, 540, 1920 * 1080, 1920, 0};
   for (uint32_t format : {vtwire::cc("420v"), vtwire::cc("420f")}) {
     l.format = surface.format = format;
