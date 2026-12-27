@@ -107,7 +107,11 @@ struct SubmitRig {
         /* Range 0 is the render server's; its jobs are the desktop's. */
         const uint32_t range=context;
         return submit->submit(&ib,1,range*NativeAdrenoSubmitRangeQueues+queue,fence,nullptr,100+context,
-            range?NativeAdrenoRingSourceExternal:NativeAdrenoRingSourceRender,nullptr,owner,{},nullptr,&pins);
+            range?NativeAdrenoRingSourceExternal:NativeAdrenoRingSourceRender,
+#ifdef ADRENO830_MACOS
+            nullptr,
+#endif
+            owner,{},nullptr,&pins);
     }
     uint32_t job(uint32_t context,uint32_t queue,uint32_t n,const NativeAdrenoStatus *owner=nullptr,std::vector<uint32_t> after={})
     {
