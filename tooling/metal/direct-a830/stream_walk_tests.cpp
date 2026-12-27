@@ -20,7 +20,7 @@ using Words = std::vector<uint32_t>;
 namespace {
 
 constexpr uint32_t br_only = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-constexpr uint64_t first = 0x3630010000, second = 0x3630020000, nested = 0x3630000000;
+constexpr uint64_t first = 0x3630010000, second = 0x3630020000, third = 0x3630030000, nested = 0x3630000000;
 
 Words op(uint32_t opcode, std::initializer_list<uint32_t> payload)
 {
@@ -110,7 +110,8 @@ void rules()
     rejects("not mapped memory", {{first, call(nested, 8)}});
     rejects("not mapped memory", {{first, call(nested, 8)}, {nested, idle}});
     rejects("an empty buffer", {{first, call(nested, 0)}, {nested, idle}});
-    rejects("deeper than IB2", {{first, call(nested, 4)}, {nested, call(second, 1)}, {second, idle}});
+    accepts({{first, call(nested, 4)}, {nested, call(second, 1)}, {second, idle}});
+    rejects("deeper than IB3", {{first, call(nested, 4)}, {nested, call(second, 4)}, {second, call(third, 1)}, {third, idle}});
     rejects("not a whole packet", {{first, call(nested, 8)}, {nested, Words(8, 0)}});
     rejects("not a whole packet", {{first, Words{pm4_pkt7_hdr(CP_MEM_WRITE, 3), 0}}});
     rejects("not mapped memory", {{first, op(CP_SET_DRAW_STATE, {4, uint32_t(nested), uint32_t(nested >> 32)})}});
@@ -174,8 +175,9 @@ void rules()
     rejects("may not run", {{first, join({bv, when(join({when(idle), bv_event})), br, br_wait, br_event})}});
     rejects("may not run", {{first, join({bv, op(CP_COND_EXEC, {0, 0, 0, 0, 0, uint32_t(bv_event.size())}), bv_event, br, br_wait, br_event})}});
     // The CP may skip a called buffer too, once this is enabled. The engine always writes 0.
-    // A skippable call still counts as one: IB2 calls no deeper.
-    rejects("deeper than IB2", {{first, join({op(CP_COND_REG_EXEC, {0, 4}), call(nested, 4)})}, {nested, call(second, 1)}, {second, idle}});
+    // A skippable call still counts as one: IB3 calls no deeper.
+    rejects("deeper than IB3", {{first, join({op(CP_COND_REG_EXEC, {0, 4}), call(nested, 4)})}, {nested, call(second, 4)},
+                                {second, call(third, 1)}, {third, idle}});
     accepts({{first, join({op(CP_SKIP_IB2_ENABLE_GLOBAL, {0}), op(CP_SKIP_IB2_ENABLE_LOCAL, {0}), idle})}});
     rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_GLOBAL, {1})}});
     rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_LOCAL, {1})}});

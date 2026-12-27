@@ -24,7 +24,8 @@
 //    a conditional block (the CP may skip it), a draw state (runs at a draw), an amble (runs at a
 //    context switch), and every buffer reached from one. The rest of it is still checked.
 //  - A buffer ends on a packet boundary, a conditional block ends inside its buffer on a packet
-//    boundary, calls nest one level, no buffer reaches itself, and the walk is bounded.
+//    boundary, calls nest two levels (IB3: a draw buffer calls the packets of an indirect command, as tu_draw_memory
+//    of yzddmr6/onepluspad-2pro-macos 8ba1bacd does on this GPU), no buffer reaches itself, and the walk is bounded.
 //  - Every buffer the CP fetches commands from is mapped memory of this submission holding packets.
 //
 // Fails closed: a packet type the walker does not know, and every wait on memory or a register (the
@@ -57,7 +58,7 @@ struct Buffer {
 class Walker {
 public:
     static constexpr uint64_t word_budget = uint64_t(1) << 26;
-    static constexpr unsigned max_depth = 2; // IB1 and the buffers it calls
+    static constexpr unsigned max_depth = 3; // IB1, the buffers it calls and those they call
 
     explicit Walker(Resolve resolve) : resolve_(std::move(resolve)) {}
 
@@ -116,7 +117,7 @@ private:
     bool contents(const Buffer& buffer, unsigned depth, uint32_t present, Entry entry, Buffer& chain)
     {
         if (entry != Entry::deferred && depth > max_depth)
-            return fail(buffer, depth, 0, "calls nest deeper than IB2");
+            return fail(buffer, depth, 0, "calls nest deeper than IB3");
         if (!buffer.dwords)
             return fail(buffer, depth, 0, "an empty buffer");
         const auto overlaps = [&](const Buffer& other) {

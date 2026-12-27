@@ -274,8 +274,8 @@ static void dm197(id<MTLDevice> device, char**)
         require(model.groups == std::vector<uint32_t>{2, 3, 4}, "the next command buffer is whole");
     }
 
-    // Commands a vertex function encodes for its own pass (WebKit's render bundles): the pass ends at the execute call
-    // so that the CPU can read them, and goes on with its attachments' contents, a memoryless depth included.
+    // Commands a vertex function encodes for its own pass (WebKit's render bundles): the GPU takes them from their
+    // records, in the one pass, whose attachments keep their contents, a memoryless depth included.
     {
         auto icb = commandsOf(true, true, 2);
         for (NSUInteger i = 0; i < 2; ++i) {
@@ -318,9 +318,9 @@ static void dm197(id<MTLDevice> device, char**)
             const auto after = readStats();
             const auto vertices = drawnVertices();
             record(false);
-            require(after.renders == before.renders + (encodes ? 2 : 1), "only a pass that writes the commands is split");
+            require(after.renders == before.renders + 1, "a pass that writes the commands is not split");
             require(vertices == (encodes ? std::vector<uint32_t>{2, 3, 6} : std::vector<uint32_t>{3, 6}),
-                    "every draw of the split pass runs once");
+                    "every draw of the pass runs once");
         }
 
         // A draw of the pass stores the range of commands through a texture over its buffer.
