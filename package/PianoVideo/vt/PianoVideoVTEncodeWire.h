@@ -176,15 +176,6 @@ public:
     out = int64_t(read(p.value, p.size));
     return true;
   }
-  // A signed integer of any bplist width: -1 is a valid MaxFrameDelayCount.
-  // MaxFrameDelayCount: Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors (MIT).
-  bool signedInteger(unsigned id, int64_t &out) const {
-    const auto p = object(id);
-    if (p.type < 0x10 || p.type > 0x13 || p.size != (1u << (p.type & 15))) return false;
-    const unsigned shift = 64 - 8 * (p.type & 15);
-    out = int64_t(read(p.value, p.size) << shift) >> shift;
-    return true;
-  }
   // A non-negative integer or real scaled by `scale` and rounded, decoded
   // without floating point. Reals also return their IEEE-754 double bits.
   bool number(unsigned id, uint64_t scale, uint64_t &out, uint64_t *bits = nullptr, bool *real = nullptr) const {
@@ -677,7 +668,7 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     break;
   case Kind::FrameDelay: {
     int64_t delay = 0;
-    if (value.signedInteger(id, delay)) {
+    if (value.integer(id, delay)) {
       if (delay < -1) return Parameter;
       staged.frameDelay = int32_t(delay > 64 ? 64 : delay);
     } else {
