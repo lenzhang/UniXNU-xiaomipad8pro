@@ -222,7 +222,6 @@ public:
         const unsigned slot=NativeAdrenoClientSlotAt(windows_,address);
         return slot<NativeAdrenoMaxClients?slot:unsigned(NativeAdrenoNoPlace);
     }
-    uint64_t objectLimit(unsigned) const {return 0;}   /* the window's */
     uint64_t windowsEnd() const {return NativeAdrenoClientWindowsEnd(windows_);}
     template<class Free> unsigned pick(bool render_server,const char *name,Free free) const
     {

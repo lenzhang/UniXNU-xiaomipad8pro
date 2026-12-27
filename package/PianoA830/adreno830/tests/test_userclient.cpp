@@ -93,9 +93,10 @@ static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
 /* The same clock, 100 us further at each read: what the call meter sees of a call is its reads. */
 static uint64_t ctick(void *c){CHECK(c==&cp);return clock_us+=100;}
 static NativeAdrenoRingClock tickclock{&cp,ctick,cidle};
-static int timeread(void *c,uint32_t address,uint32_t *value)
-{CHECK(c==&cp && value && address<cp.regs.size());*value=cp.regs[address];return 0;}
-static NativeAdrenoTimeIo timeio{&cp,timeread};
+/* The counter that jobs write, as A830GpuClock answers (test_a830clock.cpp). */
+static uint64_t job_ticks=0;
+static IOReturn jobticks(const void *c,uint64_t *ticks) {CHECK(c==&cp && ticks);*ticks=job_ticks;return kIOReturnSuccess;}
+static const NativeAdrenoTimestamp jobClock{&cp,jobticks};
 static void smmuReset(void)
 {
     std::memset(mmio,0,sizeof(mmio));mf={};streams=(ArmSmmu4KStreamState){};
@@ -905,10 +906,10 @@ int main(int argc,char **argv)
         }
         macosChecks+=4;
         {
-            /* W-091: a place's 10 GiB window of the 48-bit input, the first one above 2^39 and the last there is. The window alone would make
-             * the per-object limit NativeAdrenoMemoryMaxBytes; the place's keeps Query's max_bo_bytes at 1 GiB, a larger BO is refused with
-             * that limit and the window in the reason; the connection's DeviceInfo is its window; close() drops the limit. */
-            for(const unsigned place:{50u,places.count()-1}) {
+            /* W-091: a place's 10 GiB window of the 48-bit input, the first one above 2^39 and the last there is. The per-object limit is
+             * NativeAdrenoMemoryMaxBytes (Query's max_bo_bytes), and a larger BO is refused with that
+             * limit and the window in the reason; the connection's DeviceInfo is its window. */
+            for(const unsigned place:{45u,places.count()-1}) {
                 const NativeAdrenoClientWindow window=places.window(place);
                 NativeAdrenoUserClient wide;
                 CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,48,36)==kIOReturnSuccess);
@@ -916,9 +917,6 @@ int main(int argc,char **argv)
                       wide.windowBytes()==UINT64_C(10)<<30 && wide.queueBase()==place*NativeAdrenoAbiMaxQueues);
                 NativeAdrenoAbiParams wp{};
                 CHECK(wide.query(&wp)==kIOReturnSuccess && wp.input_bits==48 && wp.max_bo_bytes==NativeAdrenoMemoryMaxBytes);
-                CHECK(wide.setObjectLimit(4097)==kIOReturnBadArgument);
-                CHECK(wide.setObjectLimit(places.objectLimit(place))==kIOReturnSuccess);
-                CHECK(wide.query(&wp)==kIOReturnSuccess && wp.max_bo_bytes==UINT64_C(1)<<30 && wide.maxObjectBytes()==UINT64_C(1)<<30);
                 NativeAdrenoAbiDeviceInfo info{};
                 info.chip_id=0x44050001u;info.va_start=0x20000000ull;
                 info.va_size=(UINT64_C(1)<<48)-info.va_start;   /* what Adreno830Start publishes */
@@ -927,15 +925,12 @@ int main(int argc,char **argv)
                 CHECK(!wide.dispatch(NativeAdrenoMethodGetDeviceInfo,nullptr,0,&reported,sizeof reported,&ringclock) &&
                       reported.va_start==window.start && reported.va_size==window.bytes);
                 const unsigned created=fixture.created;
-                NativeAdrenoAbiBoAlloc past{(UINT64_C(1)<<30)+4096,12,0};NativeAdrenoAbiBoAllocReply none{};
+                NativeAdrenoAbiBoAlloc past{uint64_t(NativeAdrenoMemoryMaxBytes)+4096,12,0};NativeAdrenoAbiBoAllocReply none{};
                 CHECK(wide.allocBo(&past,&none)==kIOReturnBadArgument && !none.handle && fixture.created==created);
                 const NativeAdrenoAllocRefusal why=wide.lastAllocRefusal();
-                CHECK(why.why==NativeAdrenoAllocWhyLimit && why.a==(UINT64_C(1)<<30)+4096 && why.b==UINT64_C(1)<<30 && why.c==window.bytes);
-                CHECK(wide.close()==kIOReturnSuccess && wide.setObjectLimit(0)==kIOReturnNotReady);
-                CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,48,36)==kIOReturnSuccess &&
-                      wide.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes)==kIOReturnSuccess &&
-                      wide.maxObjectBytes()==NativeAdrenoMemoryMaxBytes && wide.close()==kIOReturnSuccess);
-                macosChecks+=13;
+                CHECK(why.why==NativeAdrenoAllocWhyLimit && why.a==UINT64_C(1)<<32 && why.b==NativeAdrenoMemoryMaxBytes && why.c==window.bytes);
+                CHECK(wide.close()==kIOReturnSuccess);
+                macosChecks+=9;
             }
         }
         {
@@ -945,9 +940,8 @@ int main(int argc,char **argv)
             NativeAdrenoUserClient render;
             CHECK(!render.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,48,36));
             CHECK(!render.setScope(0,window.start,window.bytes));
-            CHECK(!render.setObjectLimit(places.objectLimit(0)));
             NativeAdrenoAbiParams params{};
-            CHECK(!render.query(&params) && params.input_bits==48 && params.max_bo_bytes==0xE0000000ull);
+            CHECK(!render.query(&params) && params.input_bits==48 && params.max_bo_bytes==NativeAdrenoMemoryMaxBytes);
             NativeAdrenoAbiDeviceInfo info{};
             info.chip_id=0x44050001u;
             info.va_start=0x20000000ull;
@@ -955,7 +949,17 @@ int main(int argc,char **argv)
             CHECK(!render.attachDeviceInfo(&info));
             NativeAdrenoAbiDeviceInfo reported{};
             CHECK(!render.dispatch(NativeAdrenoMethodGetDeviceInfo,nullptr,0,&reported,sizeof reported,&ringclock) &&
-                  reported.va_start==window.start && reported.va_size==window.bytes);
+                  reported.va_start==window.start && reported.va_size==window.bytes && !reported.flags);
+            /* the driver sizes its caches by the role: an app's window is large too */
+            render.setRenderServer(true);
+            CHECK(!render.deviceInfo(&reported) && reported.flags==NativeAdrenoDeviceRenderServer);
+            render.setRenderServer(false);
+            CHECK(!render.deviceInfo(&reported) && !reported.flags);
+            /* the driver draws the desktop as the display said it reads it */
+            render.setDesktopTiles(true);
+            CHECK(!render.deviceInfo(&reported) && reported.flags==NativeAdrenoDeviceDesktopTiles);
+            render.setDesktopTiles(false);
+            CHECK(!render.deviceInfo(&reported) && !reported.flags);
             NativeAdrenoAbiBoAlloc alloc{8192,12,0};
             NativeAdrenoAbiBoAllocReply allocated{};
             CHECK(!render.allocBo(&alloc,&allocated));
@@ -968,7 +972,7 @@ int main(int argc,char **argv)
                 CHECK(refusal.why==NativeAdrenoMapWhyWindow && refusal.a==address && refusal.c==window.start && refusal.d==end);
                 char line[NativeAdrenoMapLineBytes];
                 NativeAdrenoMapRefusalLine(line,sizeof line,refusal);
-                CHECK(std::strstr(line,"0x7d00000000-0x7fa0000000"));
+                CHECK(std::strstr(line,"0x7000000000-0x7fe0000000"));
             }
             NativeAdrenoAbiBoFree drop{allocated.handle};
             CHECK(!render.freeBo(&drop) && !render.close());
@@ -983,10 +987,9 @@ int main(int argc,char **argv)
         CHECK(p.client.status(&no_status)==kIOReturnUnsupported);
         CHECK(p.client.close()==kIOReturnSuccess); /* empty client closes */
         CHECK(p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,32,36)==kIOReturnSuccess);
-        NativeAdrenoTimer timer;
-        CHECK(timer.attach(&timeio,NativeAdrenoTimeCp)==kIOReturnSuccess);
-        CHECK(p.client.attachTimer(&timer)==kIOReturnSuccess && p.client.attachTimer(&timer)==kIOReturnBadArgument);
-        cp.regs[NativeAdrenoTimer::cpLowRegister()]=0x12345678u;cp.regs[NativeAdrenoTimer::cpHighRegister()]=9;
+        CHECK(p.client.attachTimestamp({})==kIOReturnBadArgument);
+        CHECK(p.client.attachTimestamp(jobClock)==kIOReturnSuccess && p.client.attachTimestamp(jobClock)==kIOReturnBadArgument);
+        job_ticks=UINT64_C(0x0000000912345678);
         NativeAdrenoAbiTimestamp ticks{};
         CHECK(p.client.timestamp(&ticks)==kIOReturnSuccess && ticks.ticks==UINT64_C(0x0000000912345678));
         NativeAdrenoStatus counters;
@@ -1025,10 +1028,10 @@ int main(int argc,char **argv)
              * with the request's BO handle put back and the VM's mapping handle in b), the count and the queue; none reaches the ring. */
             NativeAdrenoSubmitRefusal r=p.client.lastSubmitRefusal();
             CHECK(r.why==NativeAdrenoSubmitWhyWaitFence && r.a==(UINT64_C(1)<<32|1) && r.count==1 && r.index==UINT32_MAX);
-            NativeAdrenoSubmitCommands bad=submit;bad.buffers[0].bytes=6;
+            NativeAdrenoSubmitCommands bad=submit;bad.buffers[0].bytes=NativeAdrenoSubmitBufferLeave;
             CHECK(p.client.submit(&bad,&reply,&ringclock)==kIOReturnBadArgument);
             r=p.client.lastSubmitRefusal();
-            CHECK(r.why==NativeAdrenoSubmitWhyBytes && !r.index && r.handle==handle && r.iova==Base && r.bytes==6);
+            CHECK(r.why==NativeAdrenoSubmitWhyBytes && !r.index && r.handle==handle && r.iova==Base && r.bytes==NativeAdrenoSubmitBufferLeave);
             bad=submit;bad.buffer_count=2;bad.buffers[1]={handle+1000,Base,64};
             CHECK(p.client.submit(&bad,&reply,&ringclock)==kIOReturnBadArgument);
             r=p.client.lastSubmitRefusal();
@@ -1248,8 +1251,8 @@ int main(int argc,char **argv)
         /* The refusal's line (6.2): the opener, the places held by live connections and by orphans, the places there are, what the rate
          * limit dropped. */
         char slotLine[NativeAdrenoSlotLineBytes];
-        NativeAdrenoSlotLine(slotLine,"Chess",26210,3,26213,0);
-        CHECK(!strcmp(slotLine,"gpu noslot Chess live 26210 orphans 3 of 26213"));
+        NativeAdrenoSlotLine(slotLine,"Chess",26205,3,26208,0);
+        CHECK(!strcmp(slotLine,"gpu noslot Chess live 26205 orphans 3 of 26208"));
         NativeAdrenoSlotLine(slotLine,"AegirPoster",32,0,32,7);
         CHECK(!strcmp(slotLine,"gpu noslot AegirPoster live 32 orphans 0 of 32 +7"));
         NativeAdrenoSlotLine(slotLine,"WidgetRenderer_Defa",UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX);   /* the longest fits */
@@ -1614,6 +1617,7 @@ int main(int argc,char **argv)
         __atomic_store_n(&adreno830_ext_inflight,0u,__ATOMIC_RELAXED);
         ++blocks;
     }
+    NativeAdrenoMemory::setChunkedUser(false);   /* legacy mapped allocation and backoff */
     /* M10 locks: submissions use the ring lock. Owned BOs allocate and release without the shared memory lock. Imports use it. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -1651,6 +1655,7 @@ int main(int argc,char **argv)
         CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);
         ++blocks;
     }
+    NativeAdrenoMemory::setChunkedUser(true);
     /* The external-method entry enforces exact record sizes and copies only on success. This is the entire surface the IOKit wrapper
      * may expose. */
     {
@@ -1690,9 +1695,8 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoFree released{allocated.handle};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoFree,&released,sizeof(released),nullptr,0,&ringclock)==kIOReturnSuccess);
         CHECK(p.client.dispatch(NativeAdrenoMethodBoFree,&released,sizeof(released),nullptr,0,&ringclock)==kIOReturnBadArgument);
-        NativeAdrenoTimer timer;CHECK(timer.attach(&timeio,NativeAdrenoTimeCp)==kIOReturnSuccess);
-        CHECK(p.client.attachTimer(&timer)==kIOReturnSuccess);
-        cp.regs[NativeAdrenoTimer::cpLowRegister()]=0x11;cp.regs[NativeAdrenoTimer::cpHighRegister()]=0x22;
+        CHECK(p.client.attachTimestamp(jobClock)==kIOReturnSuccess);
+        job_ticks=UINT64_C(0x0000002200000011);
         NativeAdrenoAbiTimestamp ticks{};
         CHECK(p.client.dispatch(NativeAdrenoMethodGetTimestamp,nullptr,0,&ticks,sizeof(ticks),&ringclock)==kIOReturnSuccess);
         CHECK(ticks.ticks==UINT64_C(0x0000002200000011));
@@ -1775,7 +1779,7 @@ int main(int argc,char **argv)
         empty.queue=1;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);   /* not created */
         empty.queue=0;empty.buffers[0]={allocated.handle+5,Base,1024};
         CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
-        empty.buffers[0]={allocated.handle,Base,1026};
+        empty.buffers[0]={allocated.handle,Base,NativeAdrenoSubmitBufferLeave};   /* no bytes */
         CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
         CHECK(written(p)==before && p.execbuf.outstanding()==0);
         NativeAdrenoAbiWaitFence wait{0,0};
@@ -1945,6 +1949,7 @@ int main(int argc,char **argv)
         CHECK(p.client.close()==kIOReturnSuccess);
         ++blocks;
     }
+    NativeAdrenoMemory::setChunkedUser(false);
     /* Objects of 64 to 128 KiB try one contiguous run first and fall back to scattered pages when that fails (and a refused retry). */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -1969,7 +1974,7 @@ int main(int argc,char **argv)
     }
     /* pagani-gpu-kopt bit 1 (upstream Adreno740 01ed692): a BO outside the pool asks for a contiguous run only from 64 to 128 KiB; a failure
      * keeps that size and larger from asking for 5 s by the clock, any connection's; a smaller size still asks and lowers the mark; a
-     * demanded run always asks. Bit off: every size from 64 KiB asks, every time. No pool yet in this file. */
+     * demanded run still has the 2 MiB ceiling. With the bit off, 64 KiB through 2 MiB ask every time. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         static unsigned runs;runs=0;
@@ -2025,6 +2030,11 @@ int main(int argc,char **argv)
         native_adreno_contig_backoff[0]=96u<<10;native_adreno_contig_backoff[1]=clock_us;
         CHECK(!asked(p.client,60u<<10) && asked(p.client,1u<<20) && asked(p.client,1u<<20) && asked(p.client,128u<<10) &&
               native_adreno_contig_backoff[0]==(96u<<10) && native_adreno_contig_backoff[1]==clock_us);
+        /* The legacy switch and an explicit single-run request cannot bypass the XNU bound. */
+        CHECK(asked(p.client,NativeAdrenoBlockBytes) && !asked(p.client,NativeAdrenoBlockBytes+4096));
+        const unsigned before=runs;
+        NativeAdrenoAbiBoAlloc oversized{NativeAdrenoBlockBytes+4096,12,1};
+        CHECK(p.client.allocBo(&oversized,&reply)==kIOReturnNoMemory && !reply.handle && runs==before);
         native_adreno_kopt=NativeAdrenoKoptAll;
         native_adreno_contig_backoff[0]=0;native_adreno_contig_backoff[1]=0;
         fixture.contiguous_limit=0;fixture.allocation_hook=nullptr;
@@ -2032,9 +2042,8 @@ int main(int argc,char **argv)
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         ++koptBlocks;
     }
-    /* UniXNU-piano (perf lane B2b): a BO of at least 64 KiB whose request asks for 64 KiB alignment is backed by contiguous 64 KiB
-     * chunks (the leaf runs the SMMU can merge into one TLB entry). A system that cannot give them silently takes the page list; a BO
-     * below 64 KiB, or below that alignment, is untouched. Such a BO is kernel-wired: no purge, no park, no host CPU map. */
+    NativeAdrenoMemory::setChunkedUser(true);
+    /* The allocation hint is independent of the later fixed-address BoMap. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         const uint64_t bos=native_adreno_chunk_stats[0],chunks=native_adreno_chunk_stats[1],
@@ -2071,19 +2080,19 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoFree fr{reply.handle};
         CHECK(p.client.freeBo(&fr)==kIOReturnSuccess && p.client.freeBo(&fr)==kIOReturnBadArgument);
         CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[2]==offruns);
-        /* Below 64 KiB, or below 64 KiB alignment: the page list, exactly as before the change. */
+        /* The size threshold applies even with a 4 KiB alignment request. */
         NativeAdrenoAbiBoAlloc small{60u<<10,16,0};NativeAdrenoAbiBoAllocReply smallReply{};
         CHECK(p.client.allocBo(&small,&smallReply,&ringclock)==kIOReturnSuccess && !p.client.memoryOf(smallReply.handle)->chunked());
         NativeAdrenoAbiBoAlloc unaligned{128u<<10,12,0};NativeAdrenoAbiBoAllocReply unalignedReply{};
         CHECK(p.client.allocBo(&unaligned,&unalignedReply,&ringclock)==kIOReturnSuccess &&
-              !p.client.memoryOf(unalignedReply.handle)->chunked());
-        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[3]==fell);
+              p.client.memoryOf(unalignedReply.handle)->chunked());
+        CHECK(native_adreno_chunk_stats[0]==bos+2 && native_adreno_chunk_stats[3]==fell);
         /* A fragmented system gives no 64 KiB block: the BO silently goes to the page list, counted as a fallback. */
         fixture.mode=Scattered;fixture.contiguous_limit=32u<<10;
         NativeAdrenoAbiBoAlloc hard{128u<<10,16,0};NativeAdrenoAbiBoAllocReply hardReply{};
         CHECK(p.client.allocBo(&hard,&hardReply,&ringclock)==kIOReturnSuccess && hardReply.handle);
         CHECK(!p.client.memoryOf(hardReply.handle)->chunked() && p.client.memoryOf(hardReply.handle)->spanCount()==32 &&
-              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+1);
+              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+2);
         fixture.contiguous_limit=0;fixture.mode=Contiguous;
         /* The bound is no refusal to this client either: with the live-byte budget full the same request takes the page list,
          * counted once as the bound turning it away and once as the fallback it caused. */
@@ -2149,8 +2158,8 @@ int main(int argc,char **argv)
         CHECK(p.client.close()==kIOReturnSuccess);
         ++blocks;
     }
-    /* A connection has as many queues as the donor's. One closes with its jobs in flight, as the donor's; its id is no other queue's
-     * until they are over. */
+    /* A connection has as many queues as the donor's. A close neither waits nor answers Busy (Linux msm_submitqueue_remove): the job in
+     * flight keeps its fence and its BO, and the id goes to a new queue once that job is over, whether or not anybody waited for it. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         for(unsigned i=1;i<NativeAdrenoAbiMaxQueues;++i) {
@@ -2166,31 +2175,34 @@ int main(int argc,char **argv)
         CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
         NativeAdrenoAbiQueue close{1};
         CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);
-        CHECK(p.client.createQueue(&extra)==kIOReturnNoResources);   /* its job still runs */
-        CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnBadArgument);
-        /* An unscoped client owns range 0, which may have several jobs in flight (the shared slots). */
-        NativeAdrenoSubmitCommands second{};
-        second.buffer_count=1;second.queue=2;second.buffers[0]={handle,Base,512};
-        CHECK(p.client.submit(&second,&reply,&ringclock)==kIOReturnSuccess && reply.fence==2);
-        complete(1);
-        NativeAdrenoAbiWaitFence wait{1,0};
-        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
-        CHECK(p.client.createQueue(&extra)==kIOReturnSuccess && extra.queue==1);   /* queue 2's job does not hold queue 1 */
-        CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);
-        complete(2);wait.fence=2;
-        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
         CHECK(p.client.closeQueue(&close)==kIOReturnBadArgument);
         CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnBadArgument);
+        CHECK(p.execbuf.queueOutstanding(1) && p.client.createQueue(&extra)==kIOReturnNoResources);   /* its job still runs */
+        NativeAdrenoAbiBoFree released{handle};
+        CHECK(p.client.freeBo(&released)==kIOReturnBusy);
+        /* An unscoped client owns range 0, which may have several jobs in flight (the shared slots). */
+        NativeAdrenoSubmitCommands second{};
+        second.buffer_count=1;second.queue=2;
+        second.buffers[0]={handle,Base,512|NativeAdrenoSubmitBufferBegins|unsigned(NativeAdrenoSubmitBufferLeave)};   /* what it says of itself */
+        CHECK(p.client.submit(&second,&reply,&ringclock)==kIOReturnSuccess && reply.fence==2);
+        complete(1);
+        CHECK(p.client.createQueue(&extra)==kIOReturnSuccess && extra.queue==1);   /* queue 2's job does not hold queue 1 */
+        CHECK(p.client.createQueue(&extra)==kIOReturnNoResources);
+        CHECK(p.client.submit(&first,&reply,&ringclock)==kIOReturnSuccess && reply.fence==3);
+        NativeAdrenoAbiWaitFence wait{1,0};
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
+        complete(3);wait.fence=3;
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
+        CHECK(p.client.closeQueue(&close)==kIOReturnSuccess);
+        wait.fence=2;
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
         NativeAdrenoAbiQueue none{0};
         CHECK(p.client.closeQueue(&none)==kIOReturnBadArgument);
-        NativeAdrenoAbiQueue two{2};
-        CHECK(p.client.close()==kIOReturnBusy); /* queue 2 still open */
-        CHECK(p.client.closeQueue(&two)==kIOReturnSuccess);
-        for(uint64_t id=3;id<NativeAdrenoAbiMaxQueues;++id) {
+        CHECK(p.client.close()==kIOReturnBusy); /* the queues are still open */
+        for(uint64_t id=2;id<NativeAdrenoAbiMaxQueues;++id) {
             NativeAdrenoAbiQueue rest{id};
             CHECK(p.client.closeQueue(&rest)==kIOReturnSuccess);
         }
-        NativeAdrenoAbiBoFree released{handle};
         CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
         CHECK(p.client.close()==kIOReturnSuccess);
         NativeAdrenoAbiQueueReply after{};
@@ -2361,11 +2373,11 @@ int main(int argc,char **argv)
         CHECK(NativeAdrenoFaultNote(NativeAdrenoPlaceMap(),static_cast<const NativeAdrenoSubmit *>(nullptr),windows[3].start,1,1,2,false,counts)==
               NativeAdrenoNoPlace && counted(2,2,3,2));
         /* The pure verdict: any range, the kernel range or a free window as the FAR side. */
-        CHECK(NativeAdrenoFaultVerdictFor(NativeAdrenoNoPlace,true,true,NativeAdrenoRangeBit(26212))==NativeAdrenoFaultApart);
+        CHECK(NativeAdrenoFaultVerdictFor(NativeAdrenoNoPlace,true,true,NativeAdrenoRangeBit(26207))==NativeAdrenoFaultApart);
         CHECK(NativeAdrenoFaultVerdictFor(NativeAdrenoNoPlace,false,true,NativeAdrenoRangeBit(0))==NativeAdrenoFaultPolled);
         CHECK(NativeAdrenoFaultVerdictFor(2,true,false,NativeAdrenoRangeBit(2))==NativeAdrenoFaultUndecided);
         CHECK(NativeAdrenoFaultVerdictFor(2,true,true,NativeAdrenoRangeBit(2)|NativeAdrenoRangeBit(0))==NativeAdrenoFaultUndecided);
-        CHECK(NativeAdrenoFaultVerdictFor(26212,true,true,NativeAdrenoRangeBit(26212))==NativeAdrenoFaultAlike && NativeAdrenoFaultVerdicts==4);
+        CHECK(NativeAdrenoFaultVerdictFor(26207,true,true,NativeAdrenoRangeBit(26207))==NativeAdrenoFaultAlike && NativeAdrenoFaultVerdicts==4);
         /* Closed: the mark is gone and cannot be set; a new open is external again. */
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && other.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         p.client.setRenderServer(true);
