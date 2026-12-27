@@ -200,7 +200,7 @@ STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
     FreePool(Ids);
     if (mMenu.notice && !Ui->Notice[0])
         UnicodeSPrint(Ui->Notice, sizeof(Ui->Notice), L"%a", mMenu.notice);
-    return gBS->InstallConfigurationTable(&mInventoryGuid, &mMenu.inventory);
+    return EFI_SUCCESS;
 }
 
 #include "PianoLaunch.inc"

@@ -43,7 +43,13 @@ static UINT64 GetPerformanceCounter(void) {return (UINT64)stalls*10000000;}
 static UINT64 GetTimeInNanoSecond(UINT64 ns) {return ns;}
 static void PianoGhWdtPing(void) {++pings;}
 static EFI_STATUS stall(UINTN us) {assert(us==10000 && ++stalls==pings && stalls<6000);return 0;}
-static EFI_STATUS install(int *guid,void *data) {(void)guid;(void)data;return 0;}
+static void *published;
+static EFI_STATUS install(int *guid,void *data)
+{
+    assert(guid && (data!=NULL)!=(published!=NULL));
+    published=data;
+    return 0;
+}
 static struct services {EFI_STATUS (*Stall)(UINTN); EFI_STATUS (*InstallConfigurationTable)(int*,void*);} bs={stall,install}, *gBS=&bs;
 static BOOLEAN UniXNUToolsPollKey(EFI_INPUT_KEY *k,BOOLEAN *p)
 {
@@ -81,7 +87,7 @@ static unsigned resets, launches;
 static int launched[4], ramdisk[4];
 static EFI_STATUS boot(int image, UNIXNU_CONFIG *config, UNIXNU_ENTRY *e)
 {
-    assert(image && config && launches<ARRAY_SIZE(launched));
+    assert(image && config && published==&menu.inventory && launches<ARRAY_SIZE(launched));
     launched[launches]=e->Path;
     ramdisk[launches++]=e->Initrd;
     return EFI_NOT_FOUND;
@@ -116,7 +122,7 @@ static void launch_pair(void)
     assert(!PianoDiscover(&menu,&c,0,page,&io));
     assert(PianoStart(1,&c,&entries[0],0)==EFI_NOT_FOUND);
     assert(launches==2 && launched[0]==1 && ramdisk[0]==6 && launched[1]==2 && ramdisk[1]==3);
-    assert(resets==1 && c.Entries[0].PianoFailed);
+    assert(!published && resets==1 && c.Entries[0].PianoFailed);
     assert(!PianoDiscover(&menu,&c,0,page,&io));
     assert(PianoStart(1,&c,&entries[0],0)==EFI_NOT_FOUND);
     assert(launches==3 && launched[2]==2 && ramdisk[2]==3 && resets==2);

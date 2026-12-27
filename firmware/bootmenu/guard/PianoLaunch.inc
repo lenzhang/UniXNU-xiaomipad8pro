@@ -9,10 +9,15 @@ STATIC EFI_STATUS PianoStart(EFI_HANDLE ImageHandle, UNIXNU_CONFIG *Config,
     BOOLEAN Paused = boot_entry_should_pause(Id, &s->guard, s->has_prev);
     UNIXNU_ENTRY *Effective = Prev ? mMenu.previous : Entry;
     if (!Effective) return EFI_NOT_FOUND;
+    // The table only needs to survive the DarwinBoot call and its possible
+    // pre-exit fallback. Never leave a pointer to this module after return.
+    EFI_STATUS Status = EFI_SUCCESS;
+    if (Effective->Type == UniXNUEntryXnu)
+        Status = gBS->InstallConfigurationTable(&mInventoryGuid, &mMenu.inventory);
+    BOOLEAN Published = Effective->Type == UniXNUEntryXnu && !EFI_ERROR(Status);
     if (piano_session_launch(s, Id, Prev)) UniXNULog("guard: attempt write failed");
     PianoGhWdtPing();
     CHAR16 *Args = NULL;
-    EFI_STATUS Status = EFI_SUCCESS;
     UNIXNU_ENTRY Copy = *Effective;
     if (Copy.Type == UniXNUEntryLinux && Copy.ArgsFile) {
         Status = PianoLoadEntryArgs(Copy.Volume, Copy.ArgsFile, Copy.Args, &Args);
@@ -22,15 +27,14 @@ STATIC EFI_STATUS PianoStart(EFI_HANDLE ImageHandle, UNIXNU_CONFIG *Config,
     if (Args) FreePool(Args);
     // A pre-exit rejection permits immediate rollback. Re-run the complete
     // loader, including the previous entry's own DT, trust cache and initrd.
-    if (!PianoLegacyGuard() && Mac && !Prev && mMenu.previous && !mMenu.previous->Confirm && EFI_ERROR(Status)) {
+    if (Published && !PianoLegacyGuard() && Mac && !Prev && mMenu.previous && !mMenu.previous->Confirm && EFI_ERROR(Status)) {
         if (piano_session_launch(s, Id, TRUE)) UniXNULog("guard: previous attempt write failed");
         PianoGhWdtPing();
         Status = UniXNUBootEntry(ImageHandle, Config, mMenu.previous);
     }
-    if (Entry->Type == UniXNUEntryAction && Entry->Action == UniXNUActionExit) {
+    if (Published)
         (VOID)gBS->InstallConfigurationTable(&mInventoryGuid, NULL);
-        return Status;
-    }
+    if (Entry->Type == UniXNUEntryAction && Entry->Action == UniXNUActionExit) return Status;
     if (piano_session_returned(s, Id, (unsigned)Index, (unsigned)Config->DefaultIndex, Paused)
         == BOOT_FAIL_COLD_RESET) {
         PianoGhWdtDisarm();

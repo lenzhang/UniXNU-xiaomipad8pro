@@ -78,9 +78,10 @@ struct sysctl_req {int *newptr;int value;};
 int sysctl_handle_int(sysctl_oid *,int *value,int,sysctl_req *req){
     req->value=*value; if(req->newptr) *value=*req->newptr;return 0;
 }
-bool admin=true;
-int kauth_cred_get(){return 0;}
-bool kauth_cred_issuser(int){return admin;}
+enum class CallerPrivilege {None,Console,Root};
+CallerPrivilege role=CallerPrivilege::Root;
+int current_task(){return 0;}
+CallerPrivilege callerPrivilege(int){return role;}
 PianoMailbox gMailbox;
 IOLock flag{},journalLock{};
 IOLock *gBootflagLock=&flag;
@@ -104,9 +105,9 @@ int main(){
     sysctl_req req{&op,0};
     assert(sysctlNextBoot(nullptr,nullptr,0,&req)==ENOENT && !byte);
     op=STAGE0_ID_MENU;
-    admin=false;
+    role=CallerPrivilege::None;
     assert(sysctlNextBoot(nullptr,nullptr,0,&req)==EPERM && !byte);
-    admin=true;busy=true;
+    role=CallerPrivilege::Console;busy=true;
     assert(sysctlNextBoot(nullptr,nullptr,0,&req)==EIO && !byte);
     busy=false;
     assert(!pianoJournal(PianoMarkXnu));
