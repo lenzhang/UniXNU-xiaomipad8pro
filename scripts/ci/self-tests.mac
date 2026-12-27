@@ -42,7 +42,6 @@ tooling/metal/c179/direct/test-ca-glass-text-host.sh  # Apple's toolchain (xcrun
 tooling/metal/c179/direct/tools/test-front-record.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/metal/direct-a830/tools/test-decode-direct-images.py  # package the build machine lacks: python3-pil
 tooling/metal/nam-ssbo-range/host/boundreplay/test-bound-replay-host.py  # package the build machine lacks: rustc, cargo
-tooling/metal/nam-ssbo-range/host/callerimage/test-caller-image-cache-host.py  # Apple's patch: GNU patch refuses these hunks
 tooling/metal/nam-ssbo-range/host/debugmarker/test-debug-marker-host.py  # Apple's patch: GNU patch refuses these hunks
 tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-inproc-host.py  # Apple's patch: GNU patch refuses these hunks
@@ -99,10 +98,8 @@ tooling/pool/test-pool-live.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/pool/test-pool-recovery-invariants.py  # cp -c
 tooling/release/test-abi-plugin-steps.py  # xattr
 tooling/release/test-compose-esp-firmware.py  # /sbin/fsck_msdos
-tooling/release/test-rehearse-startup-rows.py  # lockf
 tooling/release/test-stage-step36p16-fresh.py  # an old commit's file: the build machine has only the job's tree
 tooling/switch/run-tests.sh  # Homebrew's LLVM
-tooling/userland/aerial-idle-still/tests/test-aerial-idle-still.sh  # plutil
 tooling/userland/login-items/test-first-login.py  # lockf
 tooling/userland/login-items/test-prepare.py  # builds a macOS app
 tooling/userland/spotlight-scope/test-spotlight-scope.py  # BSD's stat -f
