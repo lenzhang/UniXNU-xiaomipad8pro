@@ -202,6 +202,19 @@ class Transactions(Case):
             self.assertEqual(t.data('linux_rootfs').read_bytes(), b'ubuntu')
         self.cuts(prepare, lambda t: self.app(t, 'update', release=Release(t, **OTHER_MACOS)), check)
 
+    def test_an_update_finds_a_store_smaller_than_the_partition_holds(self):
+        t = self.installed('android-macos')
+        part = tablet.Table(0, 0, '', [tablet.Partition(kind='', guid='', name='macos_data', **{
+            key: t.parts['macos_data'][key] for key in ('number', 'first', 'last')})]).part('macos_data')
+        first, pages = tablet.pool(part)
+        path = t.data('esp') / tablet.SCAN / 'disk.json'
+        record = json.loads(path.read_text())
+        # One GiB less, as the computer's layouts round it down (tooling/persist/layout_pad2.py full-disk-macos): it ends at the same place.
+        store = dict(partition='macos_data', pages=pages - 262144, bound_lba=first + 262152, offset=(first + 262152 - part.first) * 4096)
+        path.write_text(json.dumps(dict(record, store=store)))
+        self.app(t, 'update', release=Release(t, **OTHER_MACOS)).run()
+        self.assertEqual(json.loads(t.files()[tablet.SCAN + '/disk.json'])['store'], store)
+
     def test_an_update_without_room_for_another_macos_writes_nothing(self):
         t = self.installed()
         before, t.changes = t.files(), 0

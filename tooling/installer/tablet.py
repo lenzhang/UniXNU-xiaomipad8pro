@@ -755,13 +755,21 @@ class TabletInstaller(Environment):
         pack = self.work / 'sensors/piano-sensors.pack'
         return {identity.FILE: self.identity_file(), **({sensors.PACK: pack} if pack.is_file() else {})}
 
+    def installed_window(self):
+        """The store of the installed system, as its record on the ESP has it: one the computer laid out can be smaller than the largest
+        its partition holds."""
+        with self.esp() as root:
+            store = fields(root / SCAN / 'disk.json').get('store')
+        return self.assembly()['store_window'](store['bound_lba'], store['pages'], self.table.part(MACOS_NAME)) if store else self.window()
+
     @contextmanager
     def installed_system(self, write=False):
         """(the file of the macOS partition, the system disk in it: tooling/persist/volumes system_disk.SystemUpdate)."""
         if write:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
+        window = self.installed_window()
         with self.path(self.device(MACOS_NAME)).open('r+b' if write else 'rb', buffering=0) as disk:
-            yield disk, self.window().installed(disk.fileno())
+            yield disk, window.installed(disk.fileno())
 
     def macos_change(self, version):
         """What the interface shows of a change from VERSION's macOS."""
@@ -833,12 +841,13 @@ class TabletInstaller(Environment):
         release = self.release(self.out(), self.menu_for(text, not change, shipped))
         self.state = dict(mode='update', serial=self.args.serial, layout=self.args.layout, esp=True)
         if change:
+            window = self.installed_window()
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             with self.esp(write=True) as root:
                 self.drop_payloads(root)
                 self.put_state(root)   # from the commit on, macOS and boot_a are of different versions until the end
                 self.assembled = assembly['assemble_beside'](
-                    device=self.device(MACOS_NAME), window=self.window(), downloads=self.downloads(), release=release, esp=root,
+                    device=self.device(MACOS_NAME), window=window, downloads=self.downloads(), release=release, esp=root,
                     installed=folder)
             self.events.step('boot')
         else:
