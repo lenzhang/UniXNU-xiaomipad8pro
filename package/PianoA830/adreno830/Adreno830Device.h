@@ -54,7 +54,7 @@ struct Adreno830Os {
     IOReturn (*spi_disable)(uint32_t intid);
     IOReturn (*spi_enable)(uint32_t intid);
     uint64_t (*spi_count)(uint32_t intid);
-    /* The CPU generic counter (mach_absolute_time's source) and interrupt masking on this CPU (the CX timer seed). */
+    /* The CPU generic counter (NativeAdrenoKernelTime) and interrupt masking on this CPU (the CX timer seed). */
     uint64_t (*counter)(void);
     uintptr_t (*irq_disable)(void);
     void (*irq_restore)(uintptr_t state);

@@ -134,8 +134,6 @@ IOReturn a830CxTimerSeed(A830CxMisc &cx)
     if(cx.seeded)return kIOReturnSuccess;
     if(!cx.io || !cx.io->write32 || !cx.os || !cx.os->counter || !cx.os->irq_disable || !cx.os->irq_restore)
         return kIOReturnBadArgument;
-    /* annibale leaves AO_COUNTER_LO/HI alone (kernel-sequences section 14 row 21): the first round runs without the seed. */
-    if(adreno830_annibale()) {++cx.skips;return kIOReturnSuccess;}
     const A830GmuIo &io=*cx.io;
     const A830GmuOs &os=*cx.os;
     const uint32_t low=cxReg(A8XX_CX_MISC_AO_COUNTER_LO),high=cxReg(A8XX_CX_MISC_AO_COUNTER_HI);

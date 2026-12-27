@@ -36,7 +36,7 @@ struct A830GmuOs {
     uint64_t (*now_us)(void *cookie);              /* monotonic microseconds */
     void (*sleep_us)(void *cookie,uint32_t us);    /* thread context: blocks the calling thread (100 us poll steps) */
     void (*delay_us)(void *cookie,uint32_t us);    /* short wait, legal in any context (1 and 10 us steps) */
-    uint64_t (*counter)(void *cookie);             /* CPU generic timer count, the source of mach_absolute_time */
+    uint64_t (*counter)(void *cookie);             /* CPU generic timer count */
     uintptr_t (*irq_disable)(void *cookie);        /* interrupts off on this CPU; returns what irq_restore needs */
     void (*irq_restore)(void *cookie,uintptr_t state);
 };
@@ -47,13 +47,11 @@ struct A830GmuMmio {volatile uint8_t *base[A830GmuWindows];uint32_t bytes[A830Gm
 IOReturn A830GmuBindMmio(A830GmuMmio *mmio,A830GmuIo *io);
 
 /* CX timer (ARCHITECTURE 4.4.2, KGSL gen8_cx_timer_init): CX_MISC AO_COUNTER_LO/HI (0x3D9E200/204) seeded with the CPU
- * counter plus the measured cost of the write, interrupts off, so GPU timestamps and mach_absolute_time share one time
- * base. Once per boot, at S4 step 1, before the GMU firmware is loaded and CM3 released: a830CxTimerSeed is a no-op while
+ * counter (CNTVCT, 19.2 MHz: what the GMU's always-on counter shows) plus the measured cost of the write, interrupts off,
+ * so the CP's timestamps go on across a CX collapse. Once per boot, at S4 step 1, before the GMU firmware is loaded and CM3 released: a830CxTimerSeed is a no-op while
  * `seeded` holds, so recovery (CX stayed up) never reseeds a counter the GMU runs on. Only a wake after CX lost power (P1
  * full power-off) calls a830CxTimerLost first, and the next S4 seeds again before the firmware is reloaded.
- * annibale profile (A830Profile.h): annibale never seeds the counter (kernel-sequences section 14 row 21: the first round
- * goes without the seed, GetTimestamp alone needs it), so a830CxTimerSeed writes nothing, leaves `seeded` false and counts
- * the call in `skips`. */
+ * The annibale profile seeds it too: with CX collapsed at every slumber an unseeded counter restarts from 0 there. */
 struct A830CxMisc {
     const A830GmuIo *io;       /* CxMisc window */
     const A830GmuOs *os;       /* counter, irq_disable, irq_restore */
@@ -61,13 +59,12 @@ struct A830CxMisc {
     uint64_t seed;             /* counter value written (counter + skew) */
     uint64_t skew;             /* averaged cost of the write, counter ticks */
     uint32_t seeds;            /* seeds done since boot */
-    uint32_t skips;            /* annibale profile: seeds left out */
     uint64_t ahb_reg;          /* annibale a830CxAhbTimeout: physical address of the register that failed, 0 when none */
     uint32_t ahb_read;         /*   and the value read there (0xFFFFFFFF: the access failed) */
 };
 enum : uint16_t {A830S4StepCxTimer=1};   /* S4 step of the seed (ARCHITECTURE 8.3) */
 enum : uint32_t {A830CxTimerSamples=16};
-/* kIOReturnSuccess (also when already seeded, and in the annibale profile), kIOReturnBadArgument (missing io/os callbacks),
+/* kIOReturnSuccess (also when already seeded), kIOReturnBadArgument (missing io/os callbacks),
  * kIOReturnIOError (a write failed; not seeded). */
 IOReturn a830CxTimerSeed(A830CxMisc &cx);
 void a830CxTimerLost(A830CxMisc &cx);

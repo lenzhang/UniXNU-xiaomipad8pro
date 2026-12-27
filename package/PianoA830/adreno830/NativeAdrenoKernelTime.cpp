@@ -36,7 +36,9 @@ uint64_t NativeAdrenoKernelTime::monotonic_us()
 }
 uint64_t NativeAdrenoKernelTime::counter()
 {
-    return mach_absolute_time();
+    uint64_t ticks;
+    __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
 }
 uintptr_t NativeAdrenoKernelTime::interruptsOff()
 {

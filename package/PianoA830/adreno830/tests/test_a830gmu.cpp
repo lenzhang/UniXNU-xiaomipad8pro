@@ -771,7 +771,7 @@ int main()
     /* CX timer (4.4.2): interrupts off, skew measured over 16 samples, seeded once per boot. */
     {
         initial();
-        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0};
         CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.seeded && cx.seeds==1);
         /* counter() +3 per read, +5 per register write: (t3 - t2) - (t2 - t1) = (5+5+3) - 3 = 10 per sample. */
         CHECK(cx.skew==10 && m.cx_writes_irq_on==0 && m.irq_offs==2 && m.irq_enabled);
@@ -782,17 +782,17 @@ int main()
         CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && countOf('w',CX_AO_LO)==17 && cx.seeds==1);   /* once per boot */
         a830CxTimerLost(cx);
         CHECK(!cx.seeded && a830CxTimerSeed(cx)==kIOReturnSuccess && countOf('w',CX_AO_LO)==34 && cx.seeds==2);
-        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0,0};
+        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0};
         CHECK(a830CxTimerSeed(bad)==kIOReturnBadArgument && !bad.seeded);
         A830GmuOs no_counter=gos;no_counter.counter=nullptr;
-        A830CxMisc bad2{&gio,&no_counter,false,0,0,0,0,0,0};
+        A830CxMisc bad2{&gio,&no_counter,false,0,0,0,0,0};
         CHECK(a830CxTimerSeed(bad2)==kIOReturnBadArgument);
         initial();m.fail_write=5;
-        A830CxMisc failing{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc failing{&gio,&gos,false,0,0,0,0,0};
         CHECK(a830CxTimerSeed(failing)==kIOReturnIOError && !failing.seeded && m.irq_enabled);
         /* M13 c: CX_AHB_{AON,GMU,CP,VBIF_SMMU,HOST}_CNTL = 0x1B12. */
         initial();
-        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0};
         CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess);
         for(uint64_t phys=0x3D9E040;phys<=0x3D9E050;phys+=4)CHECK(countOf('w',phys,0x1B12)==1);
         CHECK(m.writes==5 && m.barriers==1 && a830CxAhbTimeout(ahb,0x2000)==kIOReturnBadArgument);
@@ -1177,16 +1177,19 @@ int main()
         checks+=5;
     }
     {
-        /* No CX timer seed: nothing written, not seeded, counted; the arguments are still checked. */
+        /* The CX timer is seeded as in the design profile, and again after CX lost power: the CP's timestamps go on. */
         initial();
-        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0,0};
-        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && !cx.seeded && cx.seeds==0 && cx.skips==1 && m.writes==0 && m.irq_offs==0);
-        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.skips==2 && countOf('w',CX_AO_LO)==0);
-        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0,0};
-        CHECK(a830CxTimerSeed(bad)==kIOReturnBadArgument && bad.skips==0);
+        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0};
+        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.seeded && cx.seeds==1 && R(CX_AO_LO)==uint32_t(cx.seed));
+        const uint64_t first=cx.seed;
+        a830CxTimerLost(cx);
+        R(CX_AO_LO)=R(CX_AO_HI)=0;   /* the collapse */
+        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.seeds==2 && cx.seed>first && R(CX_AO_LO)==uint32_t(cx.seed));
+        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0};
+        CHECK(a830CxTimerSeed(bad)==kIOReturnBadArgument && !bad.seeded);
         /* AHB timeouts read, written and read back one by one (K/adreno8_cx.c:647-662). */
         initial();
-        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0};
         CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess && ahb.ahb_reg==0);
         for(uint64_t phys=0x3D9E040;phys<=0x3D9E050;phys+=4)CHECK(countOf('w',phys,0x1B12)==1 && R(phys)==0x1B12 && countOf('r',phys)==2);
         CHECK(m.writes==5 && m.reads==10 && m.barriers==5);
@@ -1203,7 +1206,7 @@ int main()
         initial();m.fail_read=7;   /* the read back of the second register */
         CHECK(a830CxAhbTimeout(ahb)==kIOReturnIOError && ahb.ahb_reg==0x3D9E044 && ahb.ahb_read==0xffffffff);
         A830GmuIo write_only{&m,nullptr,write32,barrier};
-        A830CxMisc no_read{&write_only,&gos,false,0,0,0,0,0,0};
+        A830CxMisc no_read{&write_only,&gos,false,0,0,0,0,0};
         CHECK(a830CxAhbTimeout(no_read)==kIOReturnBadArgument && a830CxAhbTimeout(ahb,0x2000)==kIOReturnBadArgument);
         /* The design writes the five without reading. */
         adreno830_profile_value=A830ProfileDesign;
