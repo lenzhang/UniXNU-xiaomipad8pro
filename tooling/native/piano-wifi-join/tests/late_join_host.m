@@ -30,7 +30,7 @@ typedef enum { ApiJoins, ApiFails, ApiHangs, ApiGone } Api;   // ApiGone: an err
 static struct {
   uint64_t milliseconds;
   uint64_t driverAt, interfaceAt, airportdAt, locationStableAt, networkAt;
-  int unit, power, locationOn, locationHangs, hidden, saved, savedFailures, trackless, unreadable;
+  int unit, power, locationOn, locationHangs, hidden, saved, savedFailures, trackless, unreadable, open;
   uint64_t entry;
   unsigned generation, airportd;
   const char *reply;
@@ -101,7 +101,8 @@ static uint32_t request(void)
   return seconds() >= w.networkAt ? [NSSet setWithObject:[FixtureNetwork new]] : [NSSet set];
 }
 - (BOOL)associateToNetwork:(CWNetwork *)network password:(NSString *)password error:(NSError **)error {
-  assert(network && [password isEqualToString:[NSString stringWithUTF8String:kSecret]] && error && unit == w.unit);
+  assert(network && error && unit == w.unit);
+  assert(w.open ? !password : [password isEqualToString:[NSString stringWithUTF8String:kSecret]]);
   if (w.associations++) {
     const uint64_t gap = seconds() - w.lastAssociation;
     if (gap < w.minimumGap) w.minimumGap = gap;
@@ -318,6 +319,14 @@ static void test_prompt_when_all_is_there(void)
   fresh(NULL);
   assert(run() == JoinComplete && w.associations == 1 && w.provisions == 1);
   assert(w.firstScan >= JoinGraceSeconds && w.firstScan <= JoinGraceSeconds + 4);
+}
+static void test_open_network(void)
+{
+  fresh(NULL);
+  w.open = 1;
+  w.networkAt = 2000;
+  write_profile("ssid=fixture-secret-name\nsecurity=open\n");
+  assert(run() == JoinComplete && w.associations == 1 && w.lastAssociation >= 2000);
 }
 static void test_grace_begins_with_the_interface(void)
 {
@@ -599,7 +608,7 @@ int main(int argc, char **argv)
   snprintf(profilePath, sizeof profilePath, "%s", argv[1]);
 #define T(name) { #name, test_##name }
   const struct { const char *name; void (*test)(void); } tests[] = {
-    T(everything_late), T(prompt_when_all_is_there), T(grace_begins_with_the_interface), T(native_join_first),
+    T(everything_late), T(prompt_when_all_is_there), T(open_network), T(grace_begins_with_the_interface), T(native_join_first),
     T(unreadable_state), T(location_withheld), T(location_never), T(location_unanswered), T(name_withheld), T(owner_settings),
     T(profile_refused), T(profile_replaced), T(api_retry), T(timeout_retry), T(late_success_is_kept), T(wrong_password),
     T(controller_replaced), T(controller_replaced_in_scan), T(hung_api), T(user_join_in_scan), T(user_join_in_attempt),
