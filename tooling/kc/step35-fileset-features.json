@@ -52,9 +52,9 @@
       "native-gop-display-cursor-plane"
     ]
   },
-  "DP desktop handoff and panel MDP clock floor": {
+  "DP own output and panel MDP clock floor": {
     "branches": [
-      "__ZN8pianodpu24flipYieldDirectAndCursorEP9lck_mtx_tj",
+      "__ZN8pianodpu13externalStartEyRKNS_8external6TimingE",
       "__ZN8pianodpu2dp16dpPanelMdpTargetEy"
     ],
     "entry": "com.unixnu.driver.PianoDpu",
@@ -63,7 +63,7 @@
       "__text"
     ],
     "symbols": [
-      "__ZN8pianodpu24flipYieldDirectAndCursorEP9lck_mtx_tj",
+      "__ZN8pianodpu13externalStartEyRKNS_8external6TimingE",
       "__ZN8pianodpu2dp16dpPanelMdpTargetEy"
     ]
   },
@@ -88,21 +88,25 @@
       "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRbbPb"
     ]
   },
-  "DpResumeFence requires a fresh UCSI status after wake": {
+  "PianoPower's port notification waits for the port owner's switches": {
     "branches": [
-      "_piano_usbc_dp_hold_for_sleep"
+      "_piano_port_route_state"
     ],
     "entry": "com.unixnu.driver.PianoPower",
-    "hex": [
-      "69 ?? ?? f9 6a ?? ?? f9 3f 01 0a eb 89 00 00 54 16 00 80 52"
-    ],
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ]
+  },
+  "PianoUsbHost owns the USB-C port and gives the display its pass": {
+    "entry": "com.unixnu.driver.PianoUsbHost",
     "section": [
       "__TEXT_EXEC",
       "__text"
     ],
     "symbols": [
-      "__ZN10PianoPower13publishDpUsbcEy",
-      "_piano_usbc_dp_hold_for_sleep"
+      "_piano_port_display",
+      "_piano_port_phy"
     ]
   },
   "FS19xx status retry helpers": {

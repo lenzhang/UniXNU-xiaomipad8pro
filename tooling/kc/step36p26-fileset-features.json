@@ -176,15 +176,15 @@
     "section": ["__TEXT", "__cstring"],
     "strings": [" cpu_icc=%u ddr_drops=%u"]
   },
-  "PianoA830 DCVS boost counters (4218e80df; idle exits since 0942eb6cf)": {
+  "PianoA830 frame-run clock counters (7b399e2e1; they replace the KGSL governor's boost and up-rule ones)": {
     "entry": "com.unixnu.driver.PianoA830",
-    "section": ["__TEXT", "__cstring"],
-    "strings": ["boosts: idle_exits %llu touch %llu"]
-  },
-  "PianoA830 up-rule counters up_jumps / up_held (smooth-1220 round 4; the 734 MHz cap is off again since round 7)": {
-    "entry": "com.unixnu.driver.PianoA830",
-    "section": ["__TEXT", "__cstring"],
-    "strings": [" up_jumps %llu up_held %llu"]
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "frames: timed %llu late %llu windows %llu votes %llu"
+    ]
   },
   "PianoThermal GPU-active CPU floor live target (9e7c93bfd)": {
     "entry": "com.unixnu.driver.PianoThermal",

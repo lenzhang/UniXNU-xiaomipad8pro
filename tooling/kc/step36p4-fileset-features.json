@@ -34,10 +34,16 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano-dpu-dyn-refresh", "Hz verified, both links"]
   },
-  "USB-C DP Alt Mode and FastCharge coordination": {
+  "USB-C connector arbiter and FastCharge coordination": {
     "entry": "com.unixnu.driver.PianoPower",
-    "section": ["__TEXT_EXEC", "__text"],
-    "symbols": ["__ZN10PianoPower13publishDpUsbcEy", "_piano_usbc_dp_hold_for_sleep", "_piano_mipps_start"]
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_usbc_arbiter_pan",
+      "_piano_mipps_start"
+    ]
   },
   "Iris VideoToolbox decoder telemetry": {
     "entry": "com.unixnu.driver.PianoVideo",
