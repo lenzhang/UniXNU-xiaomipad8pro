@@ -26,6 +26,8 @@ KEPT = ('k27/kc-k27-native.bin', 'k27/kc-k27-native.natives.json', 'k27/kext/*.j
 def container_site():
     """The site file with this container's tools: the image says where they are, not the machine that runs it."""
     site = Site()
+    site.repo = Path(__file__).resolve().parents[3]      # this checkout; the file still names the one --setup ran in
+    site.data['repo'] = str(site.repo)
     site.data.setdefault('env', {}).update({name: os.environ[name] for name in FROM_IMAGE})
     site.data['kernel_env'].update(LD_CLASSIC=str(LINKER), LD_CLASSIC_SHA256=sha256(LINKER))
     site.jobs = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else site.jobs
