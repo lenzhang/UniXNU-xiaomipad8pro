@@ -49,6 +49,13 @@ const SsExtra *ss_extra_sample(const SsEngine *e, int i)
     return e->ch[i].open && extra->stream.state == PAS_ON && extra->sample.timestamp ? extra : 0;
 }
 
+void ss_rotation_demand(SsConditions *c, unsigned mode, unsigned agent, int test_edges, int ignore_cover, int bench_cover)
+{
+    const int reads_edge = mode && agent && !test_edges;
+    c->accel_consumer = reads_edge || mode >= 2;
+    c->accel_with_cover = (reads_edge && ignore_cover) || (mode >= 2 && bench_cover);
+}
+
 int ss_accel_wanted(const SsConditions *c)
 {
     return c && !ss_accel_blocker(c);
@@ -414,7 +421,7 @@ void ss_conditions(SsEngine *e, const SsConditions *c)
     e->cond = *c;
     const uint64_t at = now(e);
     if (cover_changed) {
-        /* Bench acquisition stays on through a cover change. Its orientation must still start over. */
+        /* Even if acquisition stays on through a cover change, orientation starts over. */
         reset_accel(e);
         set_edge(e, PS_EDGE_NONE, at);
     }

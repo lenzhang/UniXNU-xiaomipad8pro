@@ -431,6 +431,19 @@ static void test_accel_gate_contract(void)
     c.attached = 0; c.display = 0; CHECK(!ss_accel_wanted(&c));
     c.display = 1; c.accel_consumer = 0; CHECK(!ss_accel_wanted(&c));
     CHECK(!ss_accel_wanted(NULL));
+    c.attached = 1;
+    ss_rotation_demand(&c, 1, 2, 0, 0, 1);  // bench flag alone cannot force a subscription
+    CHECK(c.accel_consumer && !ss_accel_wanted(&c));
+    ss_rotation_demand(&c, 1, 2, 0, 1, 0);  // agent ignores cover
+    CHECK(ss_accel_wanted(&c) && c.attached && c.light_consumer && c.lid);
+    ss_rotation_demand(&c, 1, 2, 1, 1, 0);  // agent reads TestEdge
+    CHECK(!c.accel_consumer && !ss_accel_wanted(&c));
+    ss_rotation_demand(&c, 1, 0, 0, 1, 0);
+    CHECK(!c.accel_consumer);
+    ss_rotation_demand(&c, 2, 0, 0, 0, 1);  // independent forced bench client
+    CHECK(ss_accel_wanted(&c));
+    ss_rotation_demand(&c, 0, 2, 0, 1, 1);
+    CHECK(!c.accel_consumer && !c.accel_with_cover);
 }
 
 static void fresh(const SsConfig *cfg)

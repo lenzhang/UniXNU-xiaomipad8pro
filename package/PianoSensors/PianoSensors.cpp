@@ -91,7 +91,7 @@ struct Args {
   uint32_t rpcFrame, rpcLadder, rpcDeadline;   // the file service's framing, its ladder, the attach -> listening deadline (s)
   // level 4 (sensors.md §5c), and the consumers' own arguments it follows
   uint32_t als, rotate, accelHz, accelBatch, accelCover, conditionTrace;
-  uint32_t backlight, backlightAuto, rotateAgent, rotateTest;
+  uint32_t backlight, backlightAuto, rotateAgent, rotateTest, rotateCover;
   bool backlightAndroid, accelSampleTime, persist, extra, amd, gyroLog;
   char axesText[32];
   SfxAxes axes;
@@ -136,7 +136,7 @@ void readArgs()
   if (gArgs.rpcDeadline > 45) gArgs.rpcDeadline = 45;   // the sensor PD's watchdog fired 59 s after an attach left unserved
   gArgs.als = bootArg("piano-sensors-als", 1);
   gArgs.rotate = bootArg("piano-sensors-rotate", 1);
-  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 0) == 1 && gArgs.rotate >= 2;
+  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 0) == 1;
   gArgs.accelHz = bootArg("piano-sensors-accel-hz", SS_ACCEL_HZ);
   if (gArgs.accelHz < 1 || gArgs.accelHz > 100) gArgs.accelHz = SS_ACCEL_HZ;
   gArgs.accelBatch = bootArg("piano-sensors-accel-batch", SS_ACCEL_BATCH_MS);
@@ -148,6 +148,7 @@ void readArgs()
   gArgs.backlightAndroid = bootArg("piano-backlight-android", 1) == 1;
   gArgs.rotateAgent = bootArg("piano-rotate", 0);          // piano-rotated exits at 0
   gArgs.rotateTest = bootArg("piano-rotate-test", 0);      // 1: the agent takes its edges from a preference, not from here
+  gArgs.rotateCover = bootArg("piano-rotate-cover", 2);    // piano-rotated still consumes docked edges in PAR_LOCK_IGNORE
   SfxAxes gyro, mag;
   sfx_axes_identity(&gArgs.axes);
   sfx_axes_identity(&gyro);
@@ -1149,14 +1150,13 @@ SsConditions readConditions(uint64_t now)
     gLightWhy = "no PianoBacklight service";
   }
   // The accelerometer: piano-rotated reads the edge (piano-rotate>=1) unless it tests with its own edges (piano-rotate-test=1).
-  c.accel_consumer = gArgs.rotate >= 2 || (gArgs.rotate == 1 && gArgs.rotateAgent >= 1 && gArgs.rotateTest != 1);
-  c.accel_with_cover = gArgs.accelCover != 0;
+  ss_rotation_demand(&c, gArgs.rotate, gArgs.rotateAgent, gArgs.rotateTest == 1, gArgs.rotateCover == 0, gArgs.accelCover);
   gAccelWhy = gArgs.rotate == 0 ? "piano-sensors-rotate=0" : gArgs.rotate >= 2 ? "piano-sensors-rotate=2"
               : c.accel_consumer ? "piano-rotated" : "no rotation agent (piano-rotate=0 or piano-rotate-test=1)";
   static int lastDisplay = -2, lastLid = -2, lastAttached = -2, lastWanted = -1;
   const int wanted = ss_accel_wanted(&c);
   if (gArgs.conditionTrace && (c.display != lastDisplay || c.lid != lastLid || c.attached != lastAttached || wanted != lastWanted)) {
-    note("conditions: display=%d lid=%d attached=%d consumer=%d accel=%s (%s) bench-cover=%d", c.display, c.lid, c.attached,
+    note("conditions: display=%d lid=%d attached=%d consumer=%d accel=%s (%s) with-cover=%d", c.display, c.lid, c.attached,
          c.accel_consumer, wanted ? "wanted" : "off", wanted ? "display on/cover permitted" : ss_accel_blocker(&c),
          c.accel_with_cover);
     lastDisplay = c.display; lastLid = c.lid; lastAttached = c.attached; lastWanted = wanted;
@@ -1261,7 +1261,7 @@ bool PianoSensors::start(IOService *provider)
          "at most one motion wake per 3 s (PianoPolicy's user-active request)");
   if (gArgs.level >= 4 && gArgs.gyroLog)
     note("gyro: discovery log on (piano-sensors-gyro-log=1): one sample burst, then no stream for the rest of the boot");
-  if (gArgs.level >= 4 && gArgs.accelCover)
+  if (gArgs.level >= 4 && gArgs.rotate >= 2 && gArgs.accelCover)
     note("accel: bench acquisition with the cover allowed (piano-sensors-accel-cover=1); display, sleep and guard still gate it");
   if (gArgs.level >= 4 && gArgs.accelSampleTime)
     note("accel: SSC sample time for orientation (piano-sensors-accel-sample-time=1)");
