@@ -1,0 +1,10 @@
+Origin: yzddmr6/onepluspad-2pro-macos, userland/osk
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Licence text in LICENSES/BSD-2-Clause-Patent.txt at the repository root.
+
+99d7077fe9ae0889d7c428395dc91a27b5b6fb83 is the original port described in NOTICE.
+5a77dded7b4e46f513cb38a2421d0766660eded7 adds the typing test from OskPolicy.h,
+erhai-osk.m and tests/osk_policy.cpp, checked through 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+Piano skips long items, honours page-qualified usages and ignores constant padding.
+PianoKeyboard still supplies piano-keyboard-attached. No Erhai identifiers or driver code.

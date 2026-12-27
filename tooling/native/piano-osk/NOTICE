@@ -4,6 +4,10 @@ its last changes there: 2d9a5e20 "osk: type on a touch keyboard of our own on th
 desktop", which follows their #373 by dudu-cyan, and fcbe8eb6 "osk: start the touch
 keyboard at login"). Each file keeps its licence header.
 
+The typing check in OskPolicy.h and piano-osk.m and the descriptor examples in
+tests/osk_policy.cpp also follow 5a77dded from the same project and licence
+(see UPSTREAM). Piano keeps its own cover attachment signal.
+
   TouchKeys.h, tests/touch_keys.cpp   the rows in an iPad's arrangement; keys typed for the
                                       user (touch_type); the tests of TouchHands.h
   TouchKeyboard.m                     names; when it rises and lowers is TouchFocus.h;

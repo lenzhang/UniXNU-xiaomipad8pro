@@ -375,7 +375,37 @@ static void fresh(NSString *name) {
 #pragma mark The tests
 
 static NSDictionary *bluetoothKeyboard(void) {
-    return @{@kIOHIDProductKey: @"Keyboard", @kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6};
+    const uint8_t keys[] = {0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0};
+    return @{@kIOHIDProductKey: @"Keyboard", @kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6,
+             @kIOHIDReportDescriptorKey: [NSData dataWithBytes:keys length:sizeof(keys)]};
+}
+
+static void testAccessories(void) {
+    fresh(@"pen and virtual keyboard, cover and external keyboard");
+    // Same primary usage and transport as a keyboard, but only an F21 button.
+    const uint8_t button[] = {0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0};
+    NSMutableDictionary *pen = bluetoothKeyboard().mutableCopy;
+    pen[@kIOHIDReportDescriptorKey] = [NSData dataWithBytes:button length:sizeof(button)];
+    devices[@200] = pen;
+    begin(501);
+    assert(!gExternalCount && touchKeyboard() && !later.count);
+    NSMutableDictionary *software = bluetoothKeyboard().mutableCopy;
+    software[@kIOHIDTransportKey] = @"Virtual";
+    deviceComes(201, software);
+    NSMutableDictionary *accessory = bluetoothKeyboard().mutableCopy;
+    [accessory removeObjectForKey:@kIOHIDReportDescriptorKey];
+    deviceComes(203, accessory);
+    setCover(false);  // service present, cover detached
+    assert(!gExternalCount && touchKeyboard() && !later.count);
+    setCover(true), pump(0.15);
+    deviceComes(202, bluetoothKeyboard());
+    setCover(false), pump(0.1);
+    assert(gExternalCount == 1 && !selected() && !running.count && !systemKeyboard());
+    deviceGoes(202), pump(0.1);
+    assert(!gExternalCount && touchKeyboard() && world.opened == 2 && !later.count);
+    setLocked(true);
+    assert(systemKeyboard() && !later.count);
+    onlyOurs();
 }
 
 static void testDesktop(bool dwell) {
@@ -398,9 +428,11 @@ static void testDesktop(bool dwell) {
     assert(!selected() && !running.count);
     deviceGoes(200), pump(0.1);
     assert(touchKeyboard());
-    deviceComes(201, @{@kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @13, @kIOHIDPrimaryUsageKey: @2,
+    deviceComes(201, @{@kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey],
+                       @kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @13, @kIOHIDPrimaryUsageKey: @2,
                        @kIOHIDDeviceUsagePairsKey: @[@{@kIOHIDDeviceUsagePageKey: @1, @kIOHIDDeviceUsageKey: @6}]});
-    deviceComes(202, @{@kIOHIDTransportKey: @"USB", @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6});
+    deviceComes(202, @{@kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey],
+                       @kIOHIDTransportKey: @"USB", @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6});
     assert(touchKeyboard() && gExternalCount == 0);
     // On the desktop nothing of this has touched Universal Access.
     assert(world.panelCalls == 0);
@@ -718,6 +750,7 @@ int main(void) {
     @autoreleasepool {
         atexit(endChildren);
         assert(loadUaBackend());
+        testAccessories();
         testDesktop(false);
         testDesktop(true);
         testInputSources();

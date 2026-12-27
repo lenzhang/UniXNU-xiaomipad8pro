@@ -6,7 +6,7 @@
 //
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md). Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
-//   - IOHIDDevice arrival/termination: external keyboards (PrimaryUsage 0x01/0x06) and PianoTouchKeyboard's
+//   - IOHIDDevice arrival/termination: external typing keyboards and PianoTouchKeyboard's
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
@@ -254,6 +254,12 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
     *isExternal = osk_is_external_keyboard(builtIn, info->transport, info->primaryUsagePage, info->primaryUsage);
+    if (!*isExternal) return;
+    // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/erhai-osk.m (NOTICE).
+    CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);
+    *isExternal = descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID() &&
+                  osk_types_letters(CFDataGetBytePtr(descriptor), (size_t)CFDataGetLength(descriptor));
+    if (descriptor) CFRelease(descriptor);
 }
 
 // The one of this login session.
