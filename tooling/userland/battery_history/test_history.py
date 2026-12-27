@@ -68,6 +68,7 @@ def build_client(tmp):
     source = tmp / 'client.cpp'
     publisher = (POLICY.parent / 'PianoPower/PianoBattery.cpp').read_text()
     publisher = re.sub(r'^#include .*$', '', publisher, flags=re.M)
+    publisher = publisher.replace('&pianopower::batteryReserve()', '&batteryReserve()')   # it lies in battery_host here
     consumer = (HERE / 'history_host.cpp.in').read_text().replace('//@PIANO_BATTERY@', publisher)
     source.write_text(fixture.replace('//@APPLE_SMC@', body) + consumer)
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
