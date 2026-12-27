@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+// Queue read adapted from yzddmr6/onepluspad-2pro-macos (UPSTREAM-full-session-1227).
 // PianoVideo V3 (piano-video=4), the host-firmware interface: the queue table and its three queues in the UC region, packets of
 // HFI gen2, the boot words and the system handshake. Portable (host tests in tests/bringup_host.cpp against a firmware model that
 // reads the command queue through our SMMU table and answers in the message and debug queues).
@@ -118,24 +119,33 @@ inline bool commandConsumed(const Mem &m, uint64_t fence)
 // for a zero size, -2 for a packet larger than IFACEQ_CORE_PKT_SIZE (dropped: the read index jumps to the write index), -3 for
 // indices outside the queue.
 template <class Barrier>
-int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier)
+int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier,
+         const uint32_t *snapshotWrite = nullptr)
 {
-  const uint32_t h = qhdr(q), writeWords = m.ld(h + kQWrite), readWords = m.ld(h + kQRead), rxReq = q == kMsgq ? 1 : 0;
+  const uint32_t h = qhdr(q), readWord = m.ld(h + kQRead), rxReq = q == kMsgq ? 1 : 0;
+  const uint32_t writeWord = snapshotWrite ? *snapshotWrite : m.ld(h + kQWrite);
   *bytes = 0;
-  if (writeWords >= kHfiQueueBytes / 4 || readWords >= kHfiQueueBytes / 4) return -3;
-  const uint32_t w = writeWords * 4, r = readWords * 4;
+  if (writeWord >= kHfiQueueBytes / 4 || readWord >= kHfiQueueBytes / 4) return -3;
+  const uint32_t r = readWord * 4;
+  uint32_t w = writeWord * 4;
   if (r == w) {
     m.st(h + kQRxReq, rxReq);
     barrier();
-    return 1;
+    if (!rxReq || snapshotWrite) return 1;
+    // Re-check write_idx after publishing rx_req = 1 so a packet written just
+    // before rx_req became visible is never missed before the worker blocks.
+    const uint32_t publishedWord = m.ld(h + kQWrite);
+    if (publishedWord >= kHfiQueueBytes / 4) return -3;
+    w = publishedWord * 4;
+    if (r == w) return 1;
   }
   barrier();   // the packet after the index that announced it
   const uint32_t size = m.ld(qbase(q) + r);
-  if (!size) return -1;
+  if (!size && !snapshotWrite) return -1;
   const uint32_t available = w >= r ? w - r : kHfiQueueBytes - r + w;
   int rc = 0;
   uint32_t next = w;
-  if (size <= kHfiCorePacketBytes && size <= cap && size <= available && !(size & 3)) {
+  if (size && size <= kHfiCorePacketBytes && size <= cap && size <= available && !(size & 3)) {
     uint32_t at = r;
     for (uint32_t i = 0; i < size / 4; ++i) {
       out[i] = m.ld(qbase(q) + at);
@@ -147,6 +157,7 @@ int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barri
     rc = -2;
   }
   m.st(h + kQRxReq, rxReq);
+  barrier();   // complete the packet reads before firmware can reuse the freed space
   m.st(h + kQRead, next / 4);
   barrier();
   return rc;

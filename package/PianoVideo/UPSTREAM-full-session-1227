@@ -1,0 +1,13 @@
+N67 encoder queue and scratch imports. Supplement to UPSTREAM and vt/UPSTREAM.
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+BSD-2-Clause-Patent (LICENSE). Paths under drivers/soc/video/.
+Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+VideoHfi.h carries Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+Copyright (c) 2026 Leo Zhang. All rights reserved.
+
+0ca1aba45e47e6c5ad3874afa32ff8aaae773204 VideoHfi.h
+6a9c5ee23523422a3bcc84669dac3b2a227f62e5 VideoEncSession.h and tests/enc_host.cpp
+ae8ab0c391981b0595fc25b262af57fe7730cb72 VideoHfi.h, VideoEncSession.h and tests/enc_host.cpp
+Queue read, paired START and failure cases -> VideoHfi.h, VideoEncodeSession.h,
+tests/full_session_queue_host.cpp. Retain Piano's interrupt wait, epoch routing,
+per-buffer views, direct input pins, STOP/CLOSE fences and existing OPEN protocol.

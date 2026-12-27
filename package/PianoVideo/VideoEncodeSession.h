@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// PianoVideo E1 (piano-video-enc=1): one bounded H.264 encode session over the verified V3 owner, on synthetic NV12 frames.
-// The order is Linux iris_venc's (VideoEncode.h names the pin): OPEN, CODEC; streamon raw (input config, capabilities, ARP, VPSS,
-// START raw); streamon bitstream (output config, capabilities, COMV count, BIN/COMV/NON_COMV/LINE/DPB, START bitstream); queue the
-// bitstream buffers; ETB the frames across four RAW slots; DRAIN raw -> LAST; STOP bitstream, STOP raw, CLOSE.
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// Paired START and firmware diagnostics adapted from VideoEncSession.h (UPSTREAM-full-session-1227).
+// E1 and VT share one HFI state machine. Configure both ports and scratch before sending both STARTs.
+// Only a successful reply on each port gives the bitstream slots to Iris.
 // The Owner is the decoder's (session::SelfTest's duck type: hw, ops, plan, mem, ids, tx, rx, dma, rep, watchdog words,
 // send, packetTrace, drainDebug). Nothing here frees memory: the arena belongs to the V3 owner, as for the decoder.
 #pragma once
@@ -60,7 +60,7 @@ public:
   unsigned unknownProps = 0;
   uint64_t deadline = 0;
   bool streaming = false;
-  uint32_t commandAck = 0, ackPort = 0;
+  bool openAck = false, startRawAck = false, startBsAck = false;
   uint64_t outputOrder = 0;
   int (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
   void *routeContext = nullptr;
@@ -330,7 +330,12 @@ public:
         const uint32_t *p = b + at / 4;
         const uint32_t type = p[1], flags = p[2], port = p[4];
         if (pass == 0) {
-          if ((flags & kHfiFwSessionError) || (type > 0x04000000 && type < 0x04ffffff)) fail(kErrHfi, type, flags, port);
+          if ((flags & kHfiFwSessionError) || (type > 0x04000000 && type < 0x04ffffff)) {
+            // A prepared encoder invalidated before its first frame can decline idle STOP.
+            // CLOSE must still fence the entire session before releasing its DMA.
+            if (!(cleanup && !r.etb && (type == Stop || (type > 0x04000000 && type < 0x04ffffff))))
+              fail(kErrHfi, type, flags, port);
+          }
           continue;
         }
         const bool kind = pass == 1 ? (type > 0x06000000 && type < 0x06ffffff)
@@ -352,15 +357,19 @@ public:
           else { ++unknownProps; lastFirmwareProp = type; }
         } else if (type == Buffers) {
           completion(p);
-        } else if (streaming && (type == Open || type == Start)) {
-          if (type != commandAck || port != ackPort || !(flags & kHfiFwSuccess) || (flags & kHfiFwSessionError))
+        } else if (streaming && type == Open) {
+          if (!openSent || port || !(flags & kHfiFwSuccess) || (flags & kHfiFwSessionError))
             fail(kErrHfi, type, flags, port);
-          else commandAck = 0;
+          else openAck = true;
+        } else if (type == Start) {
+          if (!(flags & kHfiFwSuccess) || (flags & kHfiFwSessionError)) fail(kErrHfi, type, flags, port);
+          else if (port == PortRaw && inputStarted) startRawAck = true;
+          else if (port == PortBitstream && outputStarted) startBsAck = true;
         } else if (type == Drain) {
           if (!drainSent || port != PortRaw || !(flags & 1)) fail(kErrHfi, type, flags, port);
           else r.drainAck = true;
         } else if (type == Stop) {
-          if (stopPending != port || !(flags & 1)) fail(kErrHfi, type, flags, port);
+          if (stopPending != port || (!(flags & kHfiFwSuccess) && !(cleanup && !r.etb))) fail(kErrHfi, type, flags, port);
           else {
             (port == PortBitstream ? r.stopBitstream : r.stopRaw) = true;
             stopPending = 0;
@@ -411,6 +420,7 @@ public:
       const uint64_t nowUs = o.hw.nowUs();
       if (nowUs >= until) {
         vidirq::miss(o.hw);   // the whole budget ran out: one missed interrupt; the Hw's guard may retire the line
+        if (r.stage == OutputStart) return fail(kErrHfiTimeout, Start, 0, startRawAck ? PortBitstream : PortRaw);
         return fail(kErrHfiTimeout);
       }
       vidirq::wait(o.hw, wake, uint32_t((until - nowUs + 999) / 1000));
@@ -446,19 +456,6 @@ public:
     return 0;
   }
   static constexpr uint32_t ComvCountValue = ComvCount;
-  int acknowledged(uint32_t type, uint32_t port, const uint32_t *data = nullptr, bool systemOpen = false)
-  {
-    if (streaming) { commandAck = type; ackPort = port; }
-    if (type == Open) openSent = true;
-    if (type == Start) (port == PortRaw ? inputStarted : outputStarted) = true;
-    const int rc = tx(type, 3, port, data ? PayloadU32 : 0, data, data ? 1 : 0, systemOpen);
-    if (rc) {
-      if (!streaming && type == Open) openSent = false;
-      if (!streaming && type == Start) (port == PortRaw ? inputStarted : outputStarted) = false;
-      return rc;
-    }
-    return streaming ? wait([this] { return commandAck == 0; }) : consumed();
-  }
   int startSession()
   {
     if (!g.width || !admitted(set) || (!streaming && set.codec != CodecEncodeAvc)) return fail(kErrArgument);
@@ -470,7 +467,10 @@ public:
     deadline = o.hw.nowUs() + 10000000;
     stage(Opening);
     const uint32_t codec = set.codec;
-    if (acknowledged(Open, PortNone, &sessionId, true) || tx(PropCodec, 0, PortNone, PayloadEnum, &codec, 1)) return r.error;
+    if (tx(Open, kHfiHostIntr | kHfiHostResponse, PortNone, PayloadU32, &sessionId, 1, true)) return r.error;
+    openSent = true;
+    if (streaming ? wait([this] { return openAck; }) : consumed()) return r.error;
+    if (tx(PropCodec, 0, PortNone, PayloadEnum, &codec, 1)) return r.error;
     stage(InputConfig);
     const uint32_t color = streaming ? colorInfo(set.transfer, set.primaries, set.matrixCoeff, set.fullRange)
                                      : kColorInfoUnspecified;
@@ -478,12 +478,17 @@ public:
     session::Buffer *arp = layout.find(BufArp, 0);
     if (!arp) return fail(kErrNoMemory);
     if (buffer(*arp) || internals(true)) return r.error;
-    stage(InputStart);
-    if (acknowledged(Start, PortRaw)) return r.error;
     stage(OutputConfig);
     if (props(outputConfig(g, set)) || props(capabilities(set)) || internals(false)) return r.error;
+    // START can reply in either order. The sent bits drive STOP on partial failure.
+    stage(InputStart);
+    if (tx(Start, kHfiHostIntr | kHfiHostResponse, PortRaw, 0)) return r.error;
+    inputStarted = true;
     stage(OutputStart);
-    if (acknowledged(Start, PortBitstream)) return r.error;
+    if (tx(Start, kHfiHostIntr | kHfiHostResponse, PortBitstream, 0)) return r.error;
+    outputStarted = true;
+    // SM8750 VideoEncSession::kCmdWaitMs, one budget for the pair.
+    if (wait([this] { return startRawAck && startBsAck; }, 2000)) return r.error;
     for (unsigned i = 0; i < kBitstreams; ++i) {
       session::Buffer *b = layout.find(BufBitstream, i);
       if (!b) return fail(kErrNoMemory);

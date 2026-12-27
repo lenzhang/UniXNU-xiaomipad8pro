@@ -719,9 +719,9 @@ static void sessionTests()
     CHECK(t.size() > 50 && t[0] == Open && t[1] == PropCodec && p.sent[1].v0 == CodecEncodeAvc && p.sent[1].payload == PayloadEnum);
     CHECK(t[2] == PropColorFormat && t[6] == PropColorInfo);
     capabilityWireTests(p, 7, InputConfig);
-    capabilityWireTests(p, 28, OutputConfig);
+    capabilityWireTests(p, 27, OutputConfig);
     const unsigned startRaw = indexOf(p, 0x01000005, 2), startBits = indexOf(p, 0x01000005, 1);
-    CHECK(startRaw == 24 && t[25] == PropBitstreamResolution && startBits == 50);
+    CHECK(startRaw == 49 && t[24] == PropBitstreamResolution && startBits == 50);
     const auto *arp = r.layout.find(9, 0);
     const unsigned arpAt = bufferIndex(p, 9);
     CHECK(arp && !arp->queued && p.arp.empty() && p.internals.empty());
@@ -736,7 +736,7 @@ static void sessionTests()
     }
     CHECK(bufferIndex(p, BufVpss) == ~0u);
     const unsigned bin = bufferIndex(p, BufBin), comv = bufferIndex(p, BufComv), dpb = bufferIndex(p, BufDpb);
-    CHECK(bin > startRaw && bin < comv && comv < dpb && dpb < startBits && p.sent[comv - 1].type == PropComvCount);
+    CHECK(bin < comv && comv < dpb && dpb < startRaw && p.sent[comv - 1].type == PropComvCount);
     const auto &count = p.sent[comv - 1];
     CHECK(count.type == 0x03000193 && count.port == 1 && count.flags == 0 && count.payload == 1 && count.words == 1 && count.v0 == 4);
     CHECK(bufferIndex(p, BufBitstream) == startBits + 1 && bufferIndex(p, BufRaw) > startBits);
@@ -776,7 +776,7 @@ static void sessionTests()
     Run r(640, 480);
     r.peer.sessionErrorOnProp = true;
     r.peer.sessionErrorProp = PropTotalBitrate;
-    CHECK(r.go() != 0 && !r.t.r.pass() && r.t.r.failedStage <= InputStart && r.t.r.closed);
+    CHECK(r.go() != 0 && !r.t.r.pass() && r.t.r.failedStage == OutputStart && r.t.r.closed);
     CHECK(!r.t.r.etb && r.peer.hw.log.find("E1 result FAIL") != std::string::npos);
   }
   {  // no LAST after DRAIN: a bounded timeout, not a hang
@@ -917,8 +917,9 @@ static void vtStreamingTests()
   {
     Run r(640, 480);
     r.t.streaming = r.peer.streaming = r.peer.wrongStartPort = true;
-    CHECK(r.t.startSession() == kErrHfi);
-    CHECK(indexOf(r.peer, Start, PortBitstream) == ~0u);
+    // Both port replies arrive, in reverse order.
+    CHECK(!r.t.startSession());
+    CHECK(r.t.startRawAck && r.t.startBsAck && r.t.r.ftb == kBitstreams);
     CHECK(!r.t.shutdown() && r.t.r.closed);
   }
   for (bool refuse : {false, true}) {
