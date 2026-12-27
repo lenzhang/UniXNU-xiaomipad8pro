@@ -4,6 +4,8 @@
 using namespace pianopower;
 static constexpr IOReturn kIOReturnBusy = -2, kIOReturnNotPrivileged = -3;
 static const char *kIOClientPrivilegeAdministrator = "admin";
+#include "ChargeControls.h"
+#include "SmcChargeLimit.h"
 static task_t current_task() { return nullptr; }
 using event_t = void *;
 static void thread_wakeup(event_t) {}

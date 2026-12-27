@@ -69,6 +69,8 @@ package/PianoPower/tests/port_events_host.cpp        # SUITE: package/PianoPower
 package/PianoPower/tests/power_buck_health_stress_host.cpp  # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/charge_controls_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh (charge-controls.sh)
+package/PianoPower/tests/charge_requests_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh (charge-controls.sh)
 package/PianoPower/tests/portcharge_host.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh (portcharge.sh)
 package/PianoPower/PenCharger/tests/pen_charger.cpp    # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
 package/PianoPower/PenCharger/tests/pen_worker_host.cpp # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
@@ -92,6 +94,7 @@ package/PianoVideo/tests/vt_encode_host.cpp            # SUITE: package/PianoVid
 package/common/tests/firmware_host.c                   # SUITE: package/common/tests/run-firmware-tests.py generates the pins and volume
 package/common/tests/irq_host.cpp                      # SUITE: package/common/tests/run.sh
 package/common/tests/shared_addon_host.c               # SUITE: package/common/tests/run-firmware-tests.py generates the shared addon
+package/include/tests/caller_privilege_host.cpp        # SUITE: package/include/tests/run.sh
 package/include/tests/gpu_preset_host.cpp              # SUITE: package/include/tests/run.sh
 package/include/tests/hid_activity_host.cpp            # SUITE: package/include/tests/run-hid-activity-host.sh (ASan/UBSan)
 package/include/tests/hid_delivery_host.cpp            # SUITE: package/include/tests/run-hid-activity-host.sh (ASan/UBSan; the four delivery functions are taken out of the kexts' sources first)
