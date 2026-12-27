@@ -1,19 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-# Native piano has no AppleKeyStore unlock contract. passd can accept a synchronous
-# payment query before its coordinator exists and never reply. Disable that job
-# for UID 501, preserving its prior effective override for removal. No Apple files
-# or launchd databases are edited. See docs/userland.md, passd policy.
+# passd (Wallet, Apple Pay) runs as on any Mac whenever the two things it starts from are there. It creates its payment
+# coordinator once the keystore says the user has unlocked this boot and nfcd has answered about the hardware ("none" is an
+# answer: a Mac without a Secure Element runs passd too). Without either one it accepts a synchronous payment query and never
+# replies, and Safari hangs in it. See docs/userland.md, passd policy.
+#   - both there: passd is Apple's. What an earlier run of this unit switched off is given back once, at the next login.
+#   - one absent (piano-aks=0, a kernel without AppleKeyStoreState, nfcd switched off): passd is disabled for UID 501 until it is back.
+#   - one unreadable: FAIL, and nothing changes.
 #
-# The policy is applied once per install and never re-applied over the owner (defaults
-# audit A8, 2026-12-09). Its receipt is $STATE/applied. Once it exists, a passd that is
-# enabled again means somebody ran `launchctl enable gui/501/com.apple.passd`: the owner's
-# switch. That state stands; --apply only records it ("policy=owner") and --check passes on
-# it. Until this change every boot (through the installer's --install) and every login (the
-# Aqua agent's --apply, a task of PianoHelper now) ran `launchctl disable` again, so the owner's enable lasted until the next one.
-# While the policy is in force launchd's override database is written only when the state
-# differs: once to apply, once to restore.
+# launchctl enable and disable of gui/501/com.apple.passd stay the owner's. $STATE/applied says that the suppression in force is
+# this unit's, $STATE/original what it replaced. passd enabled while `applied` exists, or disabled without the receipts, is
+# somebody's choice: it stands and is recorded as policy=owner. launchd's override database is written only when the state differs:
+# once to suppress, once to give back. No Apple files or launchd databases are edited, and passd is never restarted from here.
 set -u
 umask 077
 R=${PIANO_USERLAND_ROOT:-}
@@ -21,6 +20,7 @@ STATE=$R/private/var/db/piano-userland/passd-policy
 DOMAIN=gui/501
 TARGET=$DOMAIN/com.apple.passd
 AGENT=$DOMAIN/com.unixnu.piano-passd-policy
+NFCD=system/com.apple.nfcd
 MODE=${1:---apply}
 say() { echo "piano-passd-policy: $*"; logger -t piano-passd-policy "$*" 2>/dev/null || true; }
 status() {
@@ -33,7 +33,8 @@ fail() {
 }
 # Only a successful query returns a boolean. A timeout, interrupted read or
 # unrecognised reply is an error, even when a previous login recorded PASS.
-read_launchctl() { LC_ALL=C /usr/bin/timeout --foreground -k 1 5 launchctl "$@"; }
+bounded() { LC_ALL=C /usr/bin/timeout --foreground -k 1 5 "$@"; }
+read_launchctl() { bounded launchctl "$@"; }
 present() {
   local out rc label newline user
   rc=0
@@ -67,7 +68,7 @@ present() {
       [ "$1" != "$DOMAIN" ] || return 1 ;;
     3:"Could not find domain "*|113:"Could not find domain "*|125:"Could not find domain "*)
       # The retired agent cannot be loaded outside its domain.
-      [ "$1" != "$TARGET" ] || return 1 ;;
+      [ "$1" = "$DOMAIN" ] || [ "$1" = "$AGENT" ] || return 1 ;;
     *)
       # Keep single-line errno diagnostics, never a partial domain dump.
       case "$out" in "$rc: "*) ;; *) out= ;; esac
@@ -108,7 +109,54 @@ override() {
       if (seen++ || $2 != "=>" || $3 !~ /^(true|false|disabled|enabled)$/) bad=1
       value=$3
     }
-    END { if (!opened || !/^}[[:space:]]*$/ || bad) exit 1; print seen ? value : "default" }'
+    END {
+      if (!opened || !/^}[[:space:]]*$/ || bad) exit 1
+      if (!seen) value="default"
+      if (value == "disabled") value="true"
+      if (value == "enabled") value="false"
+      print value
+    }'
+}
+# The first thing passd needs that is absent, or nothing.
+missing_dependency() {
+  local keystore nfcd
+  keystore=$(bounded ioreg -r -d 1 -c AppleKeyStore 2>&1) || { echo 'ioreg failed for AppleKeyStore' >&2; return 1; }
+  case "$keystore" in
+    ''|'+-o '*'!registered'*) echo AppleKeyStore; return 0 ;;
+    '+-o '*) ;;
+    *) echo 'invalid ioreg reply for AppleKeyStore' >&2; return 1 ;;
+  esac
+  nfcd=$(present "$NFCD") || return 1
+  [ "$nfcd" = true ] || echo "${NFCD#*/}"
+}
+# launchd's own count of passd's launches this login and its last exit, for the log only: launchd paces the retries.
+say_launches() {
+  read_launchctl print "$TARGET" 2>/dev/null | awk '
+    /^[[:space:]]*runs = [0-9]+$/ && runs == "" { runs=$3 }
+    /^[[:space:]]*last exit code = / && code == "" { code=$5; sub(/:$/, "", code); if (code == "(never") code="never" }
+    END {
+      if (code !~ /^(never|-?[0-9]+)$/) code="unknown"
+      print "runs=" (runs == "" ? "unknown" : runs) " last_exit=" code
+    }' | while read -r launches; do say "passd launches: $launches"; done
+}
+# Enable passd and load it, as launchd does at a login of an account that never had an override.
+enable_passd() {
+  launchctl enable "$TARGET" || fail 'enable failed; receipt kept'
+  current=$(override) || fail 'cannot verify restored override'
+  [ "$current" = false ] || fail 'restored override is not enabled'
+}
+load_passd() {
+  loaded=$(present "$TARGET") || fail 'cannot read passd state; receipt kept'
+  [ "$loaded" = false ] || return 0
+  bootstrapped=0
+  launchctl bootstrap "$DOMAIN" "$R/System/Library/LaunchAgents/com.apple.passd.plist" || bootstrapped=$?
+  # launchd answers 5 also when somebody else loaded the job in between: what counts is whether it is loaded.
+  loaded=$(present "$TARGET") || fail 'cannot read passd state; receipt kept'
+  [ "$loaded" = true ] || fail "Apple agent bootstrap failed (exit $bootstrapped); receipt kept"
+}
+read_original() {
+  prior=$(cat "$STATE/original")
+  case "$prior" in true|false|default) ;; *) fail 'invalid original state; receipt kept' ;; esac
 }
 case "$MODE" in --install|--apply|--check|--remove) ;; *) say 'FAIL invalid mode'; exit 2 ;; esac
 uid=$(id -u)
@@ -132,12 +180,6 @@ fi
 if [ "$MODE" = --remove ] && [ "$uid" = 0 ] && [ "${PIANO_USERLAND_NOCHOWN:-0}" != 1 ]; then
   exec /usr/bin/sudo -u '#501' /bin/sh "$0" --remove
 fi
-if [ "$MODE" = --remove ] && [ "$uid" = 0 ] && [ "${PIANO_USERLAND_NOCHOWN:-0}" != 1 ]; then
-  exec /usr/bin/sudo -u '#501' /bin/sh "$0" --remove
-fi
-if [ "$MODE" = --remove ] && [ "$uid" = 0 ] && [ "${PIANO_USERLAND_NOCHOWN:-0}" != 1 ]; then
-  exec /usr/bin/sudo -u '#501' /bin/sh "$0" --remove
-fi
 # Removal stops the agent before taking the lock, so it cannot re-disable passd
 # after rollback.
 if [ "$MODE" = --remove ]; then
@@ -154,8 +196,7 @@ if [ "$MODE" != --check ]; then
 fi
 if [ "$MODE" = --remove ]; then
   if [ -f "$STATE/original" ]; then
-    prior=$(cat "$STATE/original")
-    case "$prior" in true|false|default) ;; *) fail 'invalid original state; receipt kept' ;; esac
+    read_original
     # Without an active GUI domain there is no documented CLI operation to
     # restore that domain's override. Refuse removal, retaining the entire unit
     # and receipt, so it can be retried after UID 501 logs in.
@@ -163,16 +204,11 @@ if [ "$MODE" = --remove ]; then
     if [ "$prior" = true ]; then
       launchctl disable "$TARGET" || fail 'restoring original disable failed'
       current=$(override) || fail 'cannot verify original disable'
-      [ "$current" = true ] || [ "$current" = disabled ] || fail 'original disable not restored'
+      [ "$current" = true ] || fail 'original disable not restored'
       bootout_if_loaded "$TARGET" || fail 'original disabled job remains loaded'
     else
-      launchctl enable "$TARGET" || fail 'enable failed; receipt kept'
-      current=$(override) || fail 'cannot verify restored override'
-      [ "$current" = false ] || [ "$current" = enabled ] || fail 'restored override is not enabled'
-      loaded=$(present "$TARGET") || fail 'cannot read passd state; receipt kept'
-      if [ "$loaded" = false ]; then
-        launchctl bootstrap "$DOMAIN" "$R/System/Library/LaunchAgents/com.apple.passd.plist" || fail 'Apple agent bootstrap failed; receipt kept'
-      fi
+      enable_passd
+      load_passd
     fi
     status "RESTORED original=$prior uid=501" || exit 1
     rm -f "$STATE/original" || exit 1
@@ -187,32 +223,51 @@ if [ "$gui" = false ]; then
   exit $?
 fi
 current=$(override) || fail 'cannot read disabled state'
-if [ -f "$STATE/applied" ] && [ "$current" != true ] && [ "$current" != disabled ]; then
-  # Already applied and now enabled. Report the owner's state without changing it.
+if [ -f "$STATE/applied" ] && [ "$current" != true ]; then
+  # Suppressed by this unit and now enabled. Report the owner's state without changing it.
   loaded=$(present "$TARGET") || fail 'cannot read passd state'
   owner="PASS disabled=false loaded=$loaded uid=501 policy=owner"
   if [ "$MODE" = --check ]; then say "$owner"; else status "$owner"; fi
   exit $?
 fi
+missing=$(missing_dependency) || fail 'cannot read what passd depends on'
+if [ -z "$missing" ]; then
+  if [ -f "$STATE/original" ] || [ -f "$STATE/applied" ]; then
+    read_original
+    if [ "$prior" != true ]; then
+      [ "$MODE" != --check ] || fail 'passd is still held although all it needs is there'
+      # First, so that a release cut off here is not read as the owner's enable. `original` stays until passd is loaded.
+      rm -f "$STATE/applied" || fail 'cannot drop the applied record; state kept'
+      [ "$current" != true ] || enable_passd
+      load_passd
+    fi
+    if [ "$MODE" != --check ]; then rm -f "$STATE/applied" "$STATE/original" || fail 'cannot drop the receipts'; fi
+  fi
+  loaded=$(present "$TARGET") || fail 'cannot read passd state'
+  if [ "$current" = true ]; then line="PASS disabled=true loaded=$loaded uid=501 policy=owner"
+  else line="PASS disabled=false loaded=$loaded uid=501 policy=stock"; fi
+  if [ "$MODE" = --check ]; then say "$line"; else status "$line" || exit 1; fi
+  if [ "$loaded" = true ]; then say_launches; fi
+  exit 0
+fi
+say "passd is held: $missing is absent"
 pass='PASS disabled=true loaded=false uid=501 policy=passd1'
 if [ "$MODE" = --check ]; then
-  [ "$current" = true ] || [ "$current" = disabled ] || fail 'passd is not disabled'
+  [ "$current" = true ] || fail 'passd is not disabled'
   loaded=$(present "$TARGET") || fail 'cannot read passd state'
   [ "$loaded" = false ] || fail 'passd remains loaded'
   printf '%s\n' "$pass" | cmp -s - "$STATE/status" || fail 'missing or invalid passd policy status'
   say "$pass"; exit 0
 fi
 if [ ! -f "$STATE/original" ]; then
-  prior=$(override) || fail 'cannot read original disabled state'
-  case "$prior" in true|disabled) prior=true ;; false|enabled) prior=false ;; default) ;; *) fail 'unrecognized original state' ;; esac
-  printf '%s\n' "$prior" > "$STATE/original.new" && mv -f "$STATE/original.new" "$STATE/original" || fail 'cannot save original state'
+  printf '%s\n' "$current" > "$STATE/original.new" && mv -f "$STATE/original.new" "$STATE/original" || fail 'cannot save original state'
 fi
-if [ "$current" != true ] && [ "$current" != disabled ]; then
+if [ "$current" != true ]; then
   launchctl disable "$TARGET" || fail 'disable failed; no bootout attempted'
   current=$(override) || fail 'cannot verify disable; no bootout attempted'
-  [ "$current" = true ] || [ "$current" = disabled ] || fail 'disable not persisted; no bootout attempted'
+  [ "$current" = true ] || fail 'disable not persisted; no bootout attempted'
 fi
 bootout_if_loaded "$TARGET" || fail 'passd still loaded after bootout'
-# The receipt that the policy is in force here. From now on an enabled passd is the owner's doing.
+# The receipt that the suppression in force is ours. From now on an enabled passd is the owner's doing.
 : > "$STATE/applied.new" && mv -f "$STATE/applied.new" "$STATE/applied" || fail 'cannot record the applied policy'
 status "$pass"

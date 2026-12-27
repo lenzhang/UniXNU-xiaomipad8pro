@@ -41,7 +41,10 @@ if a[0] == 'print':
     if s.get('logout_on') == a[1]:
         s.update(gui=False, loaded=[])
     rc = 0 if (a[1] == 'gui/501' and s['gui']) or a[1] in s['loaded'] else 113
-    if rc == 0: print(a[1] + ' = {\\n}')
+    if rc == 0:
+        print(a[1] + ' = {')
+        if a[1] in s.get('jobs', {}): print('\\tstate = running\\n\\truns = %d\\n\\tlast exit code = %s' % tuple(s['jobs'][a[1]]))
+        print('}')
 elif a[0] == 'print-disabled':
     if a[1] == 'gui/501' and not s['gui']: sys.exit(113)
     print('disabled services = {')
@@ -63,16 +66,31 @@ elif a[0] == 'bootstrap':
     label = pathlib.Path(a[2]).stem
     if s['overrides'].get(label): sys.exit(119)
     s['loaded'].append(a[1] + '/' + label)
+    if s.get('bootstrap_races'):   # launchd loaded it for somebody else in between
+        print('Bootstrap failed: 5: Input/output error', file=sys.stderr)
+        rc = 5
 elif a[0] != 'kickstart': rc = 64
 (p / 'model.json').write_text(json.dumps(s))
 sys.exit(rc)
 '''
+
+# The two things passd's payment coordinator waits for: ioreg's reply for the AppleKeyStore service and launchd's system/com.apple.nfcd.
+IOREG = '''#!/bin/sh
+[ "$*" = "-r -d 1 -c AppleKeyStore" ] || { echo "unexpected ioreg $*" >&2; exit 64; }
+cat "$LAUNCHD/ioreg" 2>/dev/null
+exit "$(cat "$LAUNCHD/ioreg-rc" 2>/dev/null || echo 0)"
+'''
+KEYSTORE = '+-o AppleKeyStore  <class AppleKeyStore, id 0x100000400, registered, matched, active, busy 0 (1 ms), retain 7>\n    {\n      "KeyOperationsAvailable" = Yes\n    }\n'
+TARGET, NFCD = 'gui/501/com.apple.passd', 'system/com.apple.nfcd'
+HELD = 'PASS disabled=true loaded=false uid=501 policy=passd1\n'
+STOCK = 'PASS disabled=false loaded=true uid=501 policy=stock\n'
 
 
 class PolicyTests(unittest.TestCase):
     def rig(self, tmp, shell, *, gui=True, prior=None, loaded=True):
         rig = base.Rig(tmp, shell)
         base.write(tmp / 'bin/launchctl', LAUNCHCTL, 0o755)
+        base.write(tmp / 'bin/ioreg', IOREG, 0o755)
         base.write(tmp / 'bin/id', '#!/bin/sh\necho "${TEST_UID:-0}"\n', 0o755)
         base.write(tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
         rig.env['TEST_UID'] = '0'
@@ -123,40 +141,45 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(self.state(rig, 'status').parent.stat().st_mode & 0o777, 0o700)
                     self.assertIn('PENDING gui/501 absent', self.state(rig, 'status').read_text())
 
-    def test_installer_matrix(self):
+    def installer_matrix(self, gui, prior):
         for shell in base.SHELLS:
-            for gui in (False, True):
-                for prior in (None, False, True):
-                    for loaded in (False, True):
-                        with self.subTest(shell=shell, gui=gui, prior=prior, loaded=loaded), tempfile.TemporaryDirectory() as d:
-                            rig = self.rig(Path(d), shell, gui=gui, prior=prior, loaded=loaded)
-                            rc, out = rig.run('--live')
-                            self.assertEqual(rc, 0, out)
-                            if not gui:
-                                self.assertIn('PENDING', self.state(rig, 'status').read_text())
-                                self.assertFalse(self.state(rig, 'original').exists())
-                                self.model(rig, gui=True)
-                                p = self.policy(rig, '--apply')
-                                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                            self.assertEqual(self.state(rig, 'original').read_text().strip(),
-                                             'default' if prior is None else str(prior).lower())
-                            self.assertTrue(self.model(rig)['overrides']['com.apple.passd'])
-                            self.assertNotIn('gui/501/com.apple.passd', self.model(rig)['loaded'])
-                            self.assertIn('PASS disabled=true loaded=false', self.state(rig, 'status').read_text())
-                            rc, out = rig.run('--live')
-                            self.assertEqual(rc, 0, out)
-                            p = self.policy(rig, '--apply', '502')
-                            self.assertIn('SKIP uid=502', p.stdout)
-                            rc, out = rig.run('--check')
-                            self.assertEqual(rc, 0, out)
-                            rig.files([])
-                            rc, out = rig.run('--live')
-                            self.assertEqual(rc, 0, out)
-                            self.assertFalse(rig.root('/usr/local/libexec/piano-passd-policy').exists())
-                            self.assertEqual(self.model(rig)['overrides']['com.apple.passd'], prior is True)
-                            self.assertEqual('gui/501/com.apple.passd' in self.model(rig)['loaded'], prior is not True)
-                            self.assertFalse(self.state(rig, 'original').exists())
-                            self.assertEqual(rig.root('/private/var/db/piano-userland/receipt.tsv').read_text(), '')
+            for loaded in (False, True):
+                with self.subTest(shell=shell, gui=gui, prior=prior, loaded=loaded), tempfile.TemporaryDirectory() as d:
+                    rig = self.rig(Path(d), shell, gui=gui, prior=prior, loaded=loaded)
+                    rc, out = rig.run('--live')
+                    self.assertEqual(rc, 0, out)
+                    if not gui:
+                        self.assertIn('PENDING', self.state(rig, 'status').read_text())
+                        self.assertFalse(self.state(rig, 'original').exists())
+                        self.model(rig, gui=True)
+                        p = self.policy(rig, '--apply')
+                        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(self.state(rig, 'original').read_text().strip(),
+                                     'default' if prior is None else str(prior).lower())
+                    self.assertTrue(self.model(rig)['overrides']['com.apple.passd'])
+                    self.assertNotIn('gui/501/com.apple.passd', self.model(rig)['loaded'])
+                    self.assertIn('PASS disabled=true loaded=false', self.state(rig, 'status').read_text())
+                    rc, out = rig.run('--live')
+                    self.assertEqual(rc, 0, out)
+                    p = self.policy(rig, '--apply', '502')
+                    self.assertIn('SKIP uid=502', p.stdout)
+                    rc, out = rig.run('--check')
+                    self.assertEqual(rc, 0, out)
+                    rig.files([])
+                    rc, out = rig.run('--live')
+                    self.assertEqual(rc, 0, out)
+                    self.assertFalse(rig.root('/usr/local/libexec/piano-passd-policy').exists())
+                    self.assertEqual(self.model(rig)['overrides']['com.apple.passd'], prior is True)
+                    self.assertEqual('gui/501/com.apple.passd' in self.model(rig)['loaded'], prior is not True)
+                    self.assertFalse(self.state(rig, 'original').exists())
+                    self.assertEqual(rig.root('/private/var/db/piano-userland/receipt.tsv').read_text(), '')
+
+    def test_installer_logged_out_default(self): self.installer_matrix(False, None)
+    def test_installer_logged_out_enabled(self): self.installer_matrix(False, False)
+    def test_installer_logged_out_disabled(self): self.installer_matrix(False, True)
+    def test_installer_logged_in_default(self): self.installer_matrix(True, None)
+    def test_installer_logged_in_enabled(self): self.installer_matrix(True, False)
+    def test_installer_logged_in_disabled(self): self.installer_matrix(True, True)
 
     def test_logged_out_removal_retains_unit_until_retry(self):
         for shell in base.SHELLS:
@@ -524,6 +547,163 @@ class PolicyTests(unittest.TestCase):
                 self.assertIn('incomplete or invalid unit', out)
                 self.assertFalse(self.model(rig)['overrides']['com.apple.passd'])
                 self.assertEqual(rig.calls, [])
+
+
+    # ---- the two things passd's payment coordinator waits for -----------------------------------------------------------------
+    def provide(self, rig, keystore=KEYSTORE, nfcd=True, rc=0):
+        base.write(rig.tmp / 'launchd/ioreg', keystore)
+        base.write(rig.tmp / 'launchd/ioreg-rc', str(rc))
+        loaded = [x for x in self.model(rig)['loaded'] if x != NFCD]
+        self.model(rig, loaded=loaded + [NFCD] * nfcd)
+
+    def writes(self, rig):
+        return [c for c in self.launchctl_calls(rig) if c.split()[0] in ('enable', 'disable', 'bootstrap', 'bootout', 'kickstart')]
+
+    def assert_state(self, rig, line, receipts):
+        self.assertEqual(self.state(rig, 'status').read_text(), line)
+        self.assertEqual([self.state(rig, n).exists() for n in ('original', 'applied')], [receipts] * 2)
+
+    def test_a_usable_passd_is_never_suppressed(self):
+        for shell in base.SHELLS:
+            for prior in (None, False):
+                with self.subTest(shell=shell, prior=prior), tempfile.TemporaryDirectory() as d:
+                    rig = self.rig(Path(d), shell, prior=prior)
+                    self.provide(rig)
+                    for mode in ('--live', '--check'):
+                        rc, log = rig.run(mode)
+                        self.assertEqual(rc, 0, log)
+                    self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                    self.assertEqual(self.writes(rig), [])
+                    self.assert_state(rig, STOCK, False)
+                    rig.files([])
+                    self.assertEqual(rig.run('--live')[0], 0)
+                    self.assertEqual(self.writes(rig), [])
+
+    def test_the_login_after_the_dependency_arrives_gives_passd_back_once(self):
+        """The installed tablets: suppressed by an earlier kit, the boot installer runs before the login, then the login task."""
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell)
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.assert_state(rig, HELD, True)
+                self.model(rig, gui=False, loaded=[])
+                self.provide(rig)
+                rc, log = rig.run('--boot')
+                self.assertEqual((rc, self.writes(rig)), (0, []), log)
+                self.assertIn('PENDING gui/501 absent', self.state(rig, 'status').read_text())
+                self.assertTrue(self.state(rig, 'applied').exists())
+                self.model(rig, gui=True)                          # the login: disabled, so launchd did not load it
+                rc, log = rig.run('--check')
+                self.assertEqual(rc, 1, log)
+                self.assertIn('FAIL passd is still held', log)
+                r = self.policy(rig, '--apply')
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                once = [f'enable {TARGET}', f'bootstrap gui/501 {rig.root("/")}/System/Library/LaunchAgents/com.apple.passd.plist'.replace('//', '/')]
+                self.assertEqual([c.replace('//', '/') for c in self.writes(rig)], once)
+                self.assert_state(rig, STOCK, False)
+                for _ in range(2):                                 # later logins
+                    self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                self.assertEqual(len(self.writes(rig)), 2)
+                self.assertEqual(rig.run('--check')[0], 0)
+
+    def test_absent_dependencies_keep_the_suppression_and_say_which(self):
+        pending = KEYSTORE.replace(' registered', ' !registered')
+        for keystore, nfcd, name in (('', True, 'AppleKeyStore'), (pending, True, 'AppleKeyStore'), (KEYSTORE, False, 'com.apple.nfcd')):
+            with self.subTest(name=name, keystore=keystore), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), '/bin/sh')
+                self.provide(rig, keystore, nfcd)
+                rc, log = rig.run('--live')
+                self.assertEqual(rc, 0, log)
+                self.assertIn(f'passd is held: {name} is absent', log)
+                self.assert_state(rig, HELD, True)
+                rc, log = rig.run('--check')
+                self.assertEqual(rc, 0, log)
+                self.assertIn(f'passd is held: {name} is absent', log)
+                self.provide(rig)                                  # and back again, both ways
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                self.assert_state(rig, STOCK, False)
+                self.provide(rig, keystore, nfcd)
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                self.assert_state(rig, HELD, True)
+
+    def test_an_unreadable_dependency_changes_nothing(self):
+        for held in (False, True):
+            with self.subTest(held=held), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), '/bin/sh')
+                self.provide(rig, '' if held else KEYSTORE)
+                self.assertEqual(rig.run('--live')[0], 0)
+                before = self.writes(rig)
+                for keystore, rc, reads in ((KEYSTORE, 5, {}), ('', 1, {}), ('', 124, {}), ('ioreg: error: no service', 0, {}),
+                                            (KEYSTORE, 0, {'print ' + NFCD: [5, '5: Input/output error']}),
+                                            (KEYSTORE, 0, {'print ' + NFCD: [113, 'Could not find domain for system']}),
+                                            (KEYSTORE, 0, {'print ' + NFCD: [0, '']})):
+                    with self.subTest(rc=rc, reads=reads):
+                        self.provide(rig, keystore, rc=rc)
+                        self.model(rig, reads=reads)
+                        for mode in ('--check', '--apply'):
+                            self.assert_read_failed(self.policy(rig, mode))
+                        self.assertEqual(self.writes(rig), before)
+                        self.assertEqual(self.state(rig, 'applied').exists(), held)
+
+    def test_an_explicit_disable_stands(self):
+        with tempfile.TemporaryDirectory() as d:                   # after the policy gave passd back
+            rig = self.rig(Path(d), '/bin/sh')
+            self.provide(rig)
+            self.assertEqual(rig.run('--live')[0], 0)
+            self.model(rig, overrides={'com.apple.passd': True}, loaded=[NFCD])
+            for mode in ('--live', '--check'):
+                rc, log = rig.run(mode)
+                self.assertEqual(rc, 0, log)
+                self.assertIn('PASS disabled=true loaded=false uid=501 policy=owner', log)
+            self.assertEqual(self.writes(rig), [])
+        with tempfile.TemporaryDirectory() as d:                   # before the policy ever ran
+            rig = self.rig(Path(d), '/bin/sh', prior=True, loaded=False)
+            self.assertEqual(rig.run('--live')[0], 0)
+            self.assertEqual(self.state(rig, 'original').read_text(), 'true\n')
+            self.provide(rig)
+            rc, log = rig.run('--live')
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(self.writes(rig), [])
+            self.assert_state(rig, HELD.replace('passd1', 'owner'), False)
+
+    def test_an_interrupted_release_is_finished_later(self):
+        for failure in ('enable', 'bootstrap'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), '/bin/sh')
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.provide(rig)
+                self.model(rig, fail=failure)
+                r = self.policy(rig, '--apply')
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertTrue(self.state(rig, 'status').read_text().startswith('FAIL '))
+                self.assertEqual(self.state(rig, 'original').read_text(), 'default\n')
+                self.assertFalse(self.state(rig, 'applied').exists())   # what is left is not the owner's enable
+                self.model(rig, fail=None)
+                self.assertEqual(self.policy(rig, '--check').returncode, 1)
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                self.assert_state(rig, STOCK, False)
+        with tempfile.TemporaryDirectory() as d:                   # status 5, but passd is loaded
+            rig = self.rig(Path(d), '/bin/sh')
+            self.assertEqual(rig.run('--live')[0], 0)
+            self.provide(rig)
+            self.model(rig, bootstrap_races=True)
+            r = self.policy(rig, '--apply')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assert_state(rig, STOCK, False)
+
+    def test_repeated_exits_are_reported_and_left_to_launchd(self):
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh')
+            self.provide(rig)
+            for runs, code, line in ((1, '(never exited)', 'runs=1 last_exit=never'), (41, '5: Input/output error', 'runs=41 last_exit=5'),
+                                     (3, '0', 'runs=3 last_exit=0'), (3, 'new wording', 'runs=3 last_exit=unknown')):
+                self.model(rig, jobs={TARGET: [runs, code]})
+                for mode in ('--apply', '--check') if runs > 1 else ('--install', '--check'):
+                    rc, log = rig.run('--live' if mode == '--install' else '--check')
+                    self.assertEqual(rc, 0, log)
+                    self.assertIn(f'passd launches: {line}', log)
+                    self.assertIn(STOCK.strip(), log)
+            self.assertEqual(self.writes(rig), [])
 
 
 if __name__ == '__main__':
