@@ -580,8 +580,10 @@ int native_adreno_failure_line(unsigned entry,unsigned row,char *line,size_t siz
  * the registry has memory for so far, the GPU's input bits, the bytes the registry and the live connections' tables hold, and an
  * ordinary place's window in MiB. */
 /* table_kib: what the table budget holds now (NativeAdrenoTableBudget.h; every connection's tables and fixed objects, the registry),
- * table_limit_kib its share of max_mem, table_peak_kib the most it held, table_refused its refusals. */
-struct NativeAdrenoPlacesNow {uint32_t live,orphans,peak,refused,places,backed,input_bits,table_kib,window_mib,table_limit_kib,table_peak_kib,table_refused;};
+ * table_limit_kib its share of max_mem, table_peak_kib the most it held, table_refused its refusals. memory_*: the same of the memory the
+ * connections' buffers and imports hold wired (NativeAdrenoGpuBudget.h). */
+struct NativeAdrenoPlacesNow {uint32_t live,orphans,peak,refused,places,backed,input_bits,table_kib,window_mib,table_limit_kib,table_peak_kib,table_refused,
+    memory_mib,memory_limit_mib,memory_peak_mib,memory_refused;};
 void native_adreno_places_now(NativeAdrenoPlacesNow *out);
 /* Active/orphan connection or the last completed connection in each place (below NativeAdrenoPlacesNow::backed). Byte counts are in bytes, including the VM hole. */
 enum : unsigned {NativeAdrenoResidencyLineBytes=384};

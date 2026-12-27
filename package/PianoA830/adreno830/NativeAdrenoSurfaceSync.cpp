@@ -55,6 +55,7 @@ struct Record {
     int writer;             /* proc_selfpid() of the last Submit that writes it */
     NativeAdrenoScanoutUse scanout;   /* gLock */
     NativeAdrenoFrameSurface frames;  /* atomic */
+    struct {uint32_t imports;NativeAdrenoGpuBudget::For payer;uint64_t bytes;NativeAdrenoGpuBudget *budget;} wired;   /* gLock */
 };
 
 /* DeviceCacheSignalEvent's argument. IOSurface returns `status` to the caller and sets an error there first. */
@@ -204,7 +205,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id,0,{},{0,nullptr,surface_id,uint32_t(bytes>>12)}};
+    *record={{0,0},surface,surface_id,0,{},{0,nullptr,surface_id,uint32_t(bytes>>12)},{}};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -279,6 +280,26 @@ void submitted(void *surface,uint32_t fence,bool write,uint32_t source)
     if(source)native_adreno_frame_ledger.read(record->frames,fence);
 }
 
+bool wire(void *surface,uint64_t bytes,NativeAdrenoGpuBudget *budget,NativeAdrenoGpuBudget::For payer,bool promised)
+{
+    auto &wired=recordOf(static_cast<IOSurfaceDeviceCache *>(surface))->wired;
+    IOLockLock(gLock);
+    if(!wired.imports) {wired.payer=payer;wired.budget=budget;}
+    const uint64_t more=bytes>wired.bytes?bytes-wired.bytes:0;   /* an import can be of a part of the surface */
+    const bool ok=!more || promised || wired.budget->charge(more,wired.payer);
+    if(more && promised)wired.budget->restore(more,wired.payer);
+    if(ok) {++wired.imports;wired.bytes+=more;}
+    IOLockUnlock(gLock);
+    return ok;
+}
+void unwire(void *surface)
+{
+    auto &wired=recordOf(static_cast<IOSurfaceDeviceCache *>(surface))->wired;
+    IOLockLock(gLock);
+    if(!--wired.imports) {wired.budget->give(wired.bytes,wired.payer);wired.bytes=0;}
+    IOLockUnlock(gLock);
+}
+
 void detach(void *surface)
 {
     static_cast<IOSurfaceDeviceCache *>(surface)->release();
@@ -287,7 +308,7 @@ void detach(void *surface)
 uint32_t writer(void *surface) {return recordOf(static_cast<IOSurfaceDeviceCache *>(surface))->fences.pending(true);}
 }
 
-const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach,writer};
+const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,wire,unwire,submitted,detach,writer};
 
 void NativeAdrenoSurfaceScanout(void *surface,uint32_t lane)
 {

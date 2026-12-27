@@ -25,6 +25,7 @@
  * IOSurface; the publish shell supplies the waiter. */
 #ifndef NATIVE_ADRENO_SURFACE_SYNC_H
 #define NATIVE_ADRENO_SURFACE_SYNC_H
+#include "NativeAdrenoGpuBudget.h"
 #include <IOKit/IOTypes.h>
 #include <stdint.h>
 
@@ -32,6 +33,10 @@
 struct NativeAdrenoSurfaceOps {
     /* The surface with this IOSurfaceID as `task` sees it. bytes: the import's, for the frame ledger's line. */
     IOReturn (*attach)(uint32_t surface_id,uint64_t bytes,void *task,void **surface);
+    /* An import is about to wire (promised: wired again) the surface's pages, and no longer does. They are the same pages for every
+     * connection, so they are charged to the budget while any import has them, for the first. False: the budget refused. */
+    bool (*wire)(void *surface,uint64_t bytes,NativeAdrenoGpuBudget *budget,NativeAdrenoGpuBudget::For payer,bool promised);
+    void (*unwire)(void *surface);
     /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. source: the
      * connection's (NativeAdrenoUserClient::source()), 0: nothing for the frame ledger (a job without a complete manifest, or a surface
      * another process than the render server only holds). */

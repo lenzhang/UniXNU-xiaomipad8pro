@@ -236,6 +236,10 @@ static inline void NativeAdrenoAllocRefusalLine(char *line,size_t size,const Nat
                  code?" ":"",code?code:"");
         break;
     }
+    case NativeAdrenoAllocWhyBudget:
+        snprintf(line,size,"%s refused: %llu MiB: %llu of %llu MiB of GPU memory in use, %llu kept for the render server",what,mib(r.a),
+                 u64(r.b>>20),u64(r.c>>20),u64(r.d>>20));
+        break;
     default: snprintf(line,size,"%s refused: no reason recorded",what);break;
     }
 }
