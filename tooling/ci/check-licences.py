@@ -73,6 +73,8 @@ PATH_IDS = {
     'package/PianoUsbHost/gpl-2.0-only/ComboPhy.h': 'GPL-2.0-only',
     'package/PianoUsbHost/tests/combo_phy_host.cpp': 'GPL-2.0-only',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
+    'tooling/persist/layout_plan.py': 'GPL-2.0-only',
+    'tooling/persist/test_layout_plan.py': 'GPL-2.0-only',
     'tooling/installer/layout.py': 'GPL-2.0-only',
     'tooling/installer/sensors.py': 'GPL-2.0-only',
 }
