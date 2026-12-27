@@ -58,8 +58,8 @@ struct Draw {
 
 struct Pass {
     std::vector<Draw> draws;
-    Load color_load = clear, depth_load = clear;
-    Store color_store = store, depth_store = store_none;
+    Load color_load = clear, depth_load = clear, stencil_load = clear;
+    Store color_store = store, depth_store = store_none, stencil_store = store_none;
 };
 
 struct Scene {
@@ -115,8 +115,11 @@ inline bool weights(const std::array<Corner, 3>& corners, uint32_t width, uint32
 // Metal's sample places (getDefaultSamplePositions), in sixteenths of a pixel.
 inline Place sample(uint32_t x, uint32_t y, unsigned i, unsigned samples)
 {
+    static constexpr std::array<std::array<int, 2>, 2> two{{{12, 12}, {4, 4}}};
     static constexpr std::array<std::array<int, 2>, 4> four{{{6, 2}, {14, 6}, {2, 10}, {10, 14}}};
-    return samples == 4 ? Place{x + four[i][0] / 16., y + four[i][1] / 16.} : Place{x + .5, y + .5};
+    static constexpr std::array<std::array<int, 2>, 8> eight{{{9, 5}, {7, 11}, {13, 9}, {5, 3}, {3, 13}, {1, 7}, {11, 15}, {15, 1}}};
+    const auto at = samples == 8 ? eight[i] : samples == 4 ? four[i] : samples == 2 ? two[i] : std::array{8, 8};
+    return {x + at[0] / 16., y + at[1] / 16.};
 }
 
 inline double encode_srgb(double x) { return x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055; }
@@ -267,6 +270,128 @@ inline std::vector<Scene> all()
             scenes.push_back(s);
         }
     }
+
+    // The edges of two and of eight samples.
+    for (const uint32_t samples : {2u, 8u}) {
+        const std::vector<Corner> corners{{{-.875f, .8125f, .5f, 1}, {1, .25f, .0625f, 1}}, {{.875f, .375f, .5f, 1}, {}}, {{-.25f, -.9375f, .5f, 1}, {}}};
+        Scene s{.name = "resolve-of-" + std::to_string(samples), .samples = samples, .color = rgba8, .tolerance = 1.01f / 255};
+        s.passes = {{.draws = {shape(corners)}, .color_store = resolve}};
+        s.image = [=](uint32_t x, uint32_t y) -> Color {
+            float covered = 0;
+            std::array<double, 3> unused;
+            for (unsigned i = 0; i < samples; ++i)
+                covered += weights({corners[0], corners[1], corners[2]}, 32, 32, sample(x, y, i, samples), false, unused);
+            covered /= float(samples);
+            return {covered, .25f * covered, .0625f * covered, covered};
+        };
+        scenes.push_back(s);
+    }
+
+    // A function that reads its sample's number runs for each covered one.
+    {
+        const std::vector<Corner> corners{{{-.875f, .8125f, .5f, 1}, {}}, {{.875f, .375f, .5f, 1}, {}}, {{-.25f, -.9375f, .5f, 1}, {}}};
+        Scene s{.name = "sample-numbers", .samples = 4};
+        Draw draw = shape(corners);
+        draw.fragment = "sample_id_fs";
+        s.passes = {{.draws = {draw}, .color_store = resolve}};
+        s.image = [corners](uint32_t x, uint32_t y) -> Color {
+            Color sum{};
+            std::array<double, 3> unused;
+            for (unsigned i = 0; i < 4; ++i)
+                if (weights({corners[0], corners[1], corners[2]}, 32, 32, sample(x, y, i, 4), false, unused))
+                    for (int c = 0; c < 4; ++c)
+                        sum[c] += std::array{i & 1 ? .25f : 0, i & 2 ? .25f : 0, i == 3 ? .25f : 0, .25f}[c];
+            return sum;
+        };
+        scenes.push_back(s);
+    }
+
+    // One value interpolated in space, on the screen and not at all, and the 1/w that a fragment's position holds.
+    {
+        std::vector<Corner> corners;
+        const float at[3][4] = {{-.875f, .8125f, 1, 10}, {.875f, .375f, 4, 20}, {-.25f, -.9375f, 2, 50}};
+        for (const auto& [x, y, w, value] : at)
+            corners.push_back({{x * w, y * w, .5f * w, w}, {value}});
+        Scene s{.name = "interpolation", .tolerance = 1e-3f};
+        Draw draw = shape(corners);
+        draw.vertex = "modes_vs", draw.fragment = "modes_fs";
+        s.passes = {{.draws = {draw}}};
+        s.image = [corners](uint32_t x, uint32_t y) -> Color {
+            std::array<double, 3> deep, flat;
+            const std::array three{corners[0], corners[1], corners[2]};
+            if (!weights(three, 32, 32, {x + .5, y + .5}, true, deep))
+                return {};
+            weights(three, 32, 32, {x + .5, y + .5}, false, flat);
+            double space = 0, screen = 0, inverse = 0;
+            for (int i = 0; i < 3; ++i) {
+                space += deep[i] * three[i].value[0], screen += flat[i] * three[i].value[0];
+                inverse += flat[i] / three[i].position[3];
+            }
+            return {float(space), float(screen), 10, float(inverse)};
+        };
+        scenes.push_back(s);
+    }
+
+    // Each comparison in a column of its own, with depths before, at and behind the one that is there.
+    for (const Format format : {depth16, depth32}) {
+        Scene s{.name = format == depth16 ? "depth-compare-16" : "depth-compare-32", .depth = format};
+        const float there = s.clear_depth = format == depth16 ? .6f : .5f; // Both have a code of their own.
+        Pass pass;
+        for (int i = 0; i < 8; ++i) {
+            const float x = float(4 * i), number = float(i + 1);
+            Draw draw = shape(rectangle(x, 0, x + 4, 8, .25f, {number, 1, 0, 1})) + rectangle(x, 8, x + 4, 16, there, {number, 2, 0, 1}) +
+                        rectangle(x, 16, x + 4, 24, .75f, {number, 3, 0, 1});
+            draw.depth = Compare(i);
+            pass.draws.push_back(draw);
+        }
+        s.passes = {pass};
+        s.image = [](uint32_t x, uint32_t y) -> Color {
+            const uint32_t compare = x / 4, row = y / 8; // Less, equal and greater are the bits of a comparison.
+            return row < 3 && (compare >> row & 1) ? Color{float(compare + 1), float(row + 1), 0, 1} : Color{};
+        };
+        scenes.push_back(s);
+    }
+
+    // Each stencil operation in a column, from both ends of the range.
+    for (const uint8_t from : {uint8_t(0), uint8_t(0xff)}) {
+        Scene s{.name = from ? "stencil-operations-from-255" : "stencil-operations-from-0", .stencil = true, .clear_stencil = from};
+        const uint8_t up = uint8_t(from + 1), down = uint8_t(from - 1);
+        const std::array<uint8_t, 8> left{from, 0, 0x5a, from ? from : up, from ? down : from, uint8_t(~from), up, down};
+        Pass pass;
+        for (const bool shows : {false, true})
+            for (int i = 0; i < 8; ++i) {
+                Draw draw = shape(rectangle(float(4 * i), 0, float(4 * i + 4), 32, .5f, {float(i + 1), float(left[i]), 0, 1}));
+                draw.stencil = true;
+                draw.front = shows ? Face{.compare = equal} : Face{.pass = Operation(i)};
+                draw.front_reference = shows ? left[i] : 0x5a;
+                draw.back = draw.front, draw.back_reference = draw.front_reference;
+                pass.draws.push_back(draw);
+                if (!shows)
+                    for (auto& corner : pass.draws.back().corners)
+                        corner.value = {-1, -1, -1, -1}; // Seen where the second draw is not.
+            }
+        s.passes = {pass};
+        s.image = [left](uint32_t x, uint32_t) -> Color { return {float(x / 4 + 1), float(left[x / 4]), 0, 1}; };
+        scenes.push_back(s);
+    }
+
+    // Depth and stencil in textures of their own: a second pass loads either, or both, and clears the other.
+    for (const Format format : {depth16, depth32})
+        for (const int loads : {1, 2, 3}) {
+            Scene s{.name = std::string(format == depth16 ? "depth16" : "depth32") + "-stencil-load-" + (loads == 1 ? "depth" : loads == 2 ? "stencil" : "both"),
+                    .depth = format, .stencil = true, .clear_depth = .75f, .clear_stencil = 9};
+            Draw left = shape(rectangle(0, 0, 16, 32, .25f, {})), top = shape(rectangle(0, 0, 32, 16, .5f, {}));
+            left.depth_write = true;
+            top.stencil = true, top.front.pass = replace, top.front_reference = 7;
+            Draw shows = shape(rectangle(0, 0, 32, 32, .5f, {1, 0, 0, 1}));
+            shows.depth = less, shows.stencil = true, shows.front.compare = equal, shows.front_reference = loads & 2 ? 7 : 9;
+            s.passes = {{.draws = {left, top}, .depth_store = store, .stencil_store = store},
+                        {.draws = {shows}, .depth_load = loads & 1 ? load : clear, .stencil_load = loads & 2 ? load : clear}};
+            s.image = [loads](uint32_t x, uint32_t y) -> Color {
+                return (!(loads & 1) || x >= 16) && (!(loads & 2) || y < 16) ? Color{1, 0, 0, 1} : Color{};
+            };
+            scenes.push_back(s);
+        }
 
     // A fragment function's sample mask: two of the four.
     {

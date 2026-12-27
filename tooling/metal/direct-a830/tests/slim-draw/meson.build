@@ -18,7 +18,7 @@ slim_draw_images = executable('slim-draw-images',
   link_with : piano_direct_test,
   override_options : piano_cpp + ['optimization=0']) # the render tests' source once more: compiled quickly
 test('slim-draw-images', slim_draw_images, args : [slim_draw_library],
-  env : render_env, suite : 'piano-direct-a830', timeout : 180)
+  env : render_env, suite : 'piano-direct-a830', timeout : 600)
 slim_draw_mac = executable('slim-draw-mac-reference', 'mac_reference.cpp',
   cpp_args : ['-x', 'objective-c++', '-fobjc-arc'],
   dependencies : dependency('appleframeworks', modules : ['Foundation', 'Metal']),

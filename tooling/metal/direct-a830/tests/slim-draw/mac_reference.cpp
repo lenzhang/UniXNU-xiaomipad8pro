@@ -52,8 +52,8 @@ int run(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue,
         }
         if (stencil) {
             rp.stencilAttachment.texture = stencil;
-            rp.stencilAttachment.loadAction = MTLLoadActionClear;
-            rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+            rp.stencilAttachment.loadAction = MTLLoadAction(pass.stencil_load);
+            rp.stencilAttachment.storeAction = MTLStoreAction(pass.stencil_store);
             rp.stencilAttachment.clearStencil = scene.clear_stencil;
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:rp];

@@ -223,8 +223,8 @@ public:
                                        .store = tiler::StoreAction(pass.depth_store), .backing = depth, .clear = {bits}};
             }
             if (scene_.stencil)
-                out.stencil = Attachment{.format = rop::PixelFormat::Stencil8, .load = tiler::LoadAction::Clear,
-                                         .backing = stencil, .clear = {scene_.clear_stencil}};
+                out.stencil = Attachment{.format = rop::PixelFormat::Stencil8, .load = action(pass.stencil_load),
+                                         .store = tiler::StoreAction(pass.stencil_store), .backing = stencil, .clear = {scene_.clear_stencil}};
             RenderEncoder encoder(out);
             shaders_.clear();
             for (const auto& draw : pass.draws)

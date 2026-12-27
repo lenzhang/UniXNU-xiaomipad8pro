@@ -58,6 +58,19 @@ fragment float4 sample_weights_fs(LitSample in [[stage_in]], float3 weights [[ba
     return float4(weights, in.one);
 }
 
+fragment float4 sample_id_fs(Plain in [[stage_in]], uint id [[sample_id]]) { return float4(id & 1, id >> 1 & 1, id == 3, 1); }
+
+struct Modes {
+    float4 position [[position]];
+    float perspective;
+    float screen [[center_no_perspective]];
+    float first [[flat]];
+};
+vertex Modes modes_vs(uint id [[vertex_id]], constant Corner *corners [[buffer(0)]]) {
+    return {corners[id].position, corners[id].value.x, corners[id].value.x, corners[id].value.x};
+}
+fragment float4 modes_fs(Modes in [[stage_in]]) { return float4(in.perspective, in.screen, in.first, in.position.w); }
+
 struct Masked {
     float4 color [[color(0)]];
     uint mask [[sample_mask]];
