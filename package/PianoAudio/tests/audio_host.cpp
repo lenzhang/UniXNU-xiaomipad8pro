@@ -8,6 +8,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. audio_host.cpp -o /tmp/audio_host && /tmp/audio_host
 #include "AudioSurvey.h"
 #include "AudioPins.h"
+#include "AudioBoard.h"
 #include "AudioIoClients.h"
 #include "AudioAmps.h"
 #include "AudioLog.h"
@@ -308,8 +309,29 @@ static void checkIoClientLifetime()
     CHECK(engine.count == 1 && engine.release(second, true));
 }
 
+static void testBusCounts()
+{
+  BusMeter meter{};
+  const uint8_t reset[] = {FS19XX_REG_PWRCTRL, 0, FS19XX_PWRCTRL_I2CR};
+  const uint8_t reg = FS19XX_REG_PWRCTRL;
+  meter.record(0x35, reset, 3, -1, true);  // last byte of I2CR
+  meter.record(0x35, &reg, 1, FS19XX_BUS_INCOMPLETE, true);
+  meter.record(0x35, &reg, 1, FS19XX_BUS_INCOMPLETE, true);  // later power check
+  meter.record(0x35, &reg, 1, 0, false);
+  meter.record(0x35, reset, 3, FS19XX_BUS_INCOMPLETE, true); // early NACK
+  meter.record(0x35, &reg, 1, FS19XX_BUS_INCOMPLETE, false); // timeout
+  auto b = meter.counts();
+  CHECK(b.transfers == 6 && b.errors == 5 && b.noAcks == 4);
+  CHECK(b.resetTransfers == 2 && b.resetNoAcks == 2);
+  meter.record(0x34, reset, 3, 0, false);
+  meter.record(0x36, &reg, 1, FS19XX_BUS_INCOMPLETE, true);
+  b = meter.counts();
+  CHECK(b.transfers == 8 && b.noAcks == 5 && b.resetTransfers == 3 && b.resetNoAcks == 2);
+}
+
 int main()
 {
+  testBusCounts();
   using namespace piano_ram_fixture;
   CHECK(pianoram::firmwareReserved(PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, managedPage));
   for (uint64_t pa : managed) {

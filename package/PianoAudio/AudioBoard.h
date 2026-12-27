@@ -75,9 +75,36 @@ void boardSetup(AudioSessionOps &ops, const BoardArgs &args);
 // The longest register transfer on the amplifiers' bus since boardBusMeasure (the live owner's start), in microseconds.
 void boardBusMeasure();
 uint32_t boardBusMaxUs();
-// What the amplifiers' bus has carried since boardSetup: transfers, the ones that failed, and how often a held line was clocked free.
+// One sample per Fs19xxBus call, including every repeat. Keep the reset subset
+// visible: Linux fs19xx_soft_reset deliberately ignores I2CR and the next read.
 struct BoardBusCounts {
-  uint32_t transfers, errors, recoveries;
+  uint32_t transfers, errors, noAcks, resetTransfers, resetNoAcks, recoveries;
+};
+struct BusMeter {
+  BoardBusCounts totals;
+  unsigned resetAddress;   // sole writer is the audio owner
+
+  void record(uint8_t address, const uint8_t *out, unsigned len, int rc, bool nack)
+  {
+    const bool reset = len == 3 && out[0] == FS19XX_REG_PWRCTRL && out[1] == 0 &&
+                       out[2] == FS19XX_PWRCTRL_I2CR && rc != FS19XX_BUS_INCOMPLETE;
+    const bool follow = len == 1 && address == resetAddress && out[0] == FS19XX_REG_PWRCTRL;
+    resetAddress = reset ? address : 0;
+    __atomic_fetch_add(&totals.transfers, 1, __ATOMIC_RELAXED);
+    if (rc) __atomic_fetch_add(&totals.errors, 1, __ATOMIC_RELAXED);
+    if (nack) __atomic_fetch_add(&totals.noAcks, 1, __ATOMIC_RELAXED);
+    if (reset || follow) {
+      __atomic_fetch_add(&totals.resetTransfers, 1, __ATOMIC_RELAXED);
+      if (nack) __atomic_fetch_add(&totals.resetNoAcks, 1, __ATOMIC_RELAXED);
+    }
+  }
+  BoardBusCounts counts() const
+  {
+    // The sysctl also reads these while playback runs.
+    return {__atomic_load_n(&totals.transfers, __ATOMIC_RELAXED), __atomic_load_n(&totals.errors, __ATOMIC_RELAXED),
+            __atomic_load_n(&totals.noAcks, __ATOMIC_RELAXED), __atomic_load_n(&totals.resetTransfers, __ATOMIC_RELAXED),
+            __atomic_load_n(&totals.resetNoAcks, __ATOMIC_RELAXED), __atomic_load_n(&totals.recoveries, __ATOMIC_RELAXED)};
+  }
 };
 BoardBusCounts boardBusCounts();
 void boardRequestFluence();

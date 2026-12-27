@@ -200,7 +200,8 @@ struct Bus {
   unsigned sda = kPinSda, scl = kPinSda + 1;
   bool usable, acked, swapped;
   BitI2c i2c;
-  uint32_t transfers, errors, maxUs, recoveries;
+  BusMeter meter;
+  uint32_t maxUs;
 };
 Bus gBus;
 
@@ -236,14 +237,15 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
   if (!gBus.usable) return FS19XX_BUS_INCOMPLETE;
   const uint64_t start = mach_absolute_time();
   if (!readSda(nullptr) || !readScl(nullptr)) {
-    ++gBus.recoveries;
+    __atomic_fetch_add(&gBus.meter.totals.recoveries, 1, __ATOMIC_RELAXED);
     muxBus();   // re-establish open drain and pull-ups; BitI2c::run clocks out a still held SDA before START
   }
   const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
   uint64_t ns;
   absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
   if (ns / 1000 > __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED)) __atomic_store_n(&gBus.maxUs, uint32_t(ns / 1000), __ATOMIC_RELAXED);
-  ++gBus.transfers;
+  const int rc = r == I2c::ok ? 0 : r == I2c::nackData && gBus.i2c.failedByte == outLen ? -1 : FS19XX_BUS_INCOMPLETE;
+  gBus.meter.record(address, out, outLen, rc, r == I2c::nackAddress || r == I2c::nackData);
   if (r == I2c::ok) {
     if (!gBus.acked) {
       gBus.acked = true;
@@ -252,10 +254,10 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
     }
     return 0;
   }
-  if (++gBus.errors <= 8 && gBus.acked)   // before the first acknowledge every probe poll fails: not logged one by one
+  if (gBus.meter.counts().errors <= 8 && gBus.acked)   // before the first acknowledge every probe poll fails: not logged one by one
     piano_audio_log("bus: %#x %s %u bytes: %s", address, inLen ? "read" : "write", inLen ? inLen : outLen, i2cName(r));
   // Only a NACK on the last byte can be the chip resetting as it accepts I2CR.
-  return r == I2c::nackData && gBus.i2c.failedByte == outLen ? -1 : FS19XX_BUS_INCOMPLETE;
+  return rc;
 }
 
 void busSleep(void *, uint32_t us)
@@ -1053,7 +1055,7 @@ void boardMicGainState(char *line, size_t size)
 
 void boardBusMeasure() { __atomic_store_n(&gBus.maxUs, 0, __ATOMIC_RELAXED); }
 uint32_t boardBusMaxUs() { return __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED); }
-BoardBusCounts boardBusCounts() { return {gBus.transfers, gBus.errors, gBus.recoveries}; }
+BoardBusCounts boardBusCounts() { return gBus.meter.counts(); }
 
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {
@@ -1121,8 +1123,10 @@ void boardTeardown(bool dmaUncertain, bool retainTdm)
 
 void boardSummary(char *line, size_t size)
 {
-  snprintf(line, size, "bus %s%s (%u transfers, %u errors); preset %s; SMMU %s; DMA %s", gBus.usable ? "software I2C" : "unused",
-           gBus.swapped ? " swapped" : "", gBus.transfers, gBus.errors, gPresetText, gSmmuText, gDmaText);
+  const auto b = boardBusCounts();
+  snprintf(line, size, "bus %s%s (%u transfers, %u errors) no-acks %u reset %u/%u; preset %s; SMMU %s; DMA %s",
+           gBus.usable ? "software I2C" : "unused", gBus.swapped ? " swapped" : "", b.transfers, b.errors, b.noAcks,
+           b.resetNoAcks, b.resetTransfers, gPresetText, gSmmuText, gDmaText);
 }
 
 }  // namespace pianoaudio

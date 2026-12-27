@@ -869,7 +869,8 @@ void ampsText(char *line, size_t size)
     audio_amps_text(&gSession.amps, line, size);
     const pianoaudio::BoardBusCounts b = pianoaudio::boardBusCounts();
     const size_t n = strlen(line);
-    if (n < size) snprintf(line + n, size - n, " bus transfers %u errors %u line-recoveries %u", b.transfers, b.errors, b.recoveries);
+    if (n < size) snprintf(line + n, size - n, " bus transfers %u errors %u line-recoveries %u no-acks %u reset %u/%u",
+                           b.transfers, b.errors, b.recoveries, b.noAcks, b.resetNoAcks, b.resetTransfers);
 }
 
 int ampsStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
