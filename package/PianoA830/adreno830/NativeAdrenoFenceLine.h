@@ -19,6 +19,8 @@ public:
     /* Where ring's CP writes the number it finished last (memptrs + 4). */
     void bind(unsigned ring,const volatile uint32_t *finished) {finished_[ring]=finished;}
 
+    /* What issue() gives next, for a record that has to be there before the fence is; low word 0 is the ABI's "none". */
+    uint64_t nextSequence() const {return uint32_t(issued_+1)?issued_+1:issued_+2;}
     /* The next fence, waiting for a ring; 0 when more are unfinished than any set of job slots holds. */
     uint32_t issue()
     {
@@ -31,8 +33,7 @@ public:
             break;
         }
         if(!free)return 0;
-        uint64_t next=issued_+1;
-        if(!uint32_t(next))++next;   /* the ABI reserves 0 */
+        const uint64_t next=nextSequence();
         /* The entry before the number: whoever finds the fence issued finds it unfinished. */
         __atomic_store_n(free,pack(uint32_t(next),0,0,Waiting),__ATOMIC_RELEASE);
         __atomic_store_n(&issued_,next,__ATOMIC_RELEASE);
@@ -88,6 +89,17 @@ public:
         return low;
     }
     uint32_t lowWater() const {return uint32_t(passedSequence());}
+    /* Grows with every fence that passes, in whatever order. */
+    uint32_t passedCount() const
+    {
+        const uint64_t issued=issuedSequence();
+        uint32_t open=0;
+        for(const uint64_t &entry:entries_) {
+            const uint64_t word=__atomic_load_n(&entry,__ATOMIC_ACQUIRE);
+            open+=word && uint32_t(issued)-uint32_t(word>>32)<UINT32_C(1)<<31 && !over(entry,word);
+        }
+        return uint32_t(issued)-open;
+    }
     /* Where its job is: false when it passed or still waits for a ring. */
     bool on(uint32_t fence,unsigned *ring,uint32_t *number) const
     {

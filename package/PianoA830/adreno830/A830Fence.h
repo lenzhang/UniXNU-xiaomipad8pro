@@ -2,19 +2,20 @@
 #ifndef A830_FENCE_H
 #define A830_FENCE_H
 #include "A830CpTiming.h"
+#include "NativeAdrenoFenceLine.h"
 #include "A830Sched.h"
-#include "A830BvProgress.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
 
 namespace pianodisplay { enum class FenceWake : uint32_t; }
 
-/* Ring fences, waits and hang detection (ARCHITECTURE 4.13, PLAN M6/M10/M13).
+/* The clients' fences and the waits for them (ARCHITECTURE 4.13, PLAN M6/M10/M13).
  *
- * The CP writes the completed seqno to memptrs+4 (CP_EVENT_WRITE7 0x88000031: CACHE_CLEAN | WRITE | IRQ, so the GPU's writes
- * are visible before the seqno, and RBBM_INT_0 bit20 fires). The memptrs page is Normal-NC on both sides: a load-acquire is
- * all a reader needs. Seqnos of the one ring complete in order; a seqno has passed when (int32_t)(fence - seq) >= 0.
+ * Each ring's CP writes the number it finished to its memptrs+4 (CP_EVENT_WRITE7 0x88000031: CACHE_CLEAN | WRITE | IRQ, so the GPU's
+ * writes are visible before the number, and RBBM_INT_0 bit20 fires). A fence is the ABI's, one sequence over all connections;
+ * NativeAdrenoFenceLine knows on which ring and under which number its job is. The rings finish in any order: passed() answers for one
+ * fence, completed() is the newest one with everything before it over.
  *
  * wait() is the algorithm of 4.13.3: no lock, no MMIO; assert_wait on the fence event until the caller's deadline (a 1 ms poll
  * slice only while no fence interrupt can come: polling()), re-check, thread_block. A lost interrupt is the watchdog's: a look
@@ -23,19 +24,15 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
  * kIOReturnTimeout ("not yet": Turnip retries a timeout and turns every other error into a lost device), kIOReturnNotResponding
  * means the device is lost, kIOReturnAborted only that the caller's connection is closing.
  *
- * The software watchdog (4.13.4): while work is in flight a thread call looks every 500 ms at the fence, the RPTR shadow, and
- * the BR CP_RB_RPTR / CP_IB1_BASE / CP_IB1_REM_SIZE (A830Irq::probe); 2 s without any change is a hang, escalated through
- * A830Irq::escalate (A830IrqFaultWatchdog, reason 18) to the recovery entry. Every look also checks the fence interrupt: the
- * fence moved with 332 on and no interrupt since the last look is a lost one (A830Irq::fenceMissed: counted and logged; the
- * waiters are woken and retirement kicked).
+ * The lost interrupt (W-025): while work is in flight a thread call looks every 500 ms whether a fence passed without one. It wakes the
+ * waiters and kicks retirement (A830Irq::fenceMissed: counted and logged). Whether the GPU hangs is A830Recovery's to find.
  *
- * The queue meter (4.13.5): how long each submission waits in the one ring (no priorities: the display's scanout blit queues
- * behind every job submitted before it). The ring stamps every kernel and framed submission right before the barrier and the
+ * The queue meter (4.13.5): how long each submission waits on the GPU. The ring stamps every kernel and framed submission right before the barrier and the
  * WPTR write that hand it to the CP (NativeAdrenoRingWaiter::stamp = ringStamp): the time, whose work it is (the kernel's, the
- * render server's or an external process's: NativeAdrenoRingSource*), the ring depth seqno - completed and the seqno go into
+ * render server's or an external process's: NativeAdrenoRingSource*), the fences open then (seqno - completed) and the seqno go into
  * stamps[seqno % A830FenceQueueStamps]; the depth is also kept as the period's maximum, and a submission that enters a new
- * context (a client switch) is counted. Whoever first sees the completed fence move accounts every seqno between the last
- * accounted one and the new fence, in order (latency = now - stamp): the fence interrupt's top half (signal()), a waiter that
+ * context (a client switch) is counted. Whoever first sees a fence passed accounts it, several in
+ * their order (latency = now - stamp): the fence interrupt's top half (signal()), a waiter that
  * finds its fence passed, and, only while no fence interrupt can arrive (polling()), the DCVS thread's takeQueue. One of them
  * accounts at a time (q_busy_); a caller that finds another at work leaves it its call and returns at once, and the accountant
  * passes again until no call came during its pass, so each completion is accounted exactly once and nobody waits: no lock, no
@@ -52,8 +49,8 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
  * (submitted, completed, missed, average and longest latency, completions above 16 ms, deepest ring; render-server service and
  * fw average and maximum, fw above 4 ms, external jobs and their service time, context entries) to the status rows once a second
  * and starts the next one. The service times also go to the processes' rows of the frame ledger (NativeAdrenoFrameLedger.h), as
- * totals since boot. A recovery's forced fence (forceComplete, the orchestrator's CP restart) skips its seqnos (queueSkip)
- * instead of measuring the jobs it failed.
+ * totals since boot. A recovery drops the stamps of what was on the rings (queueRestart): a job that runs again is stamped again, one
+ * that was given up is not measured.
  *
  * The CP-side timing (UniXNU-piano, 2026-12-13, A830CpTiming.h): with the timing slots bound (A830FenceConfig::timing) the
  * accountant reads, for every framed seqno it accounts after the fence acquire, the slot seqno & 63 the CP filled (three
@@ -67,13 +64,15 @@ enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQue
 static_assert(+A830FenceQueueStamps==+a830cptiming::Slots,"the timing slots and the queue meter's stamps cover the same seqnos");
 
 struct A830FenceConfig {
-    volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
-    A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
+    const volatile uint32_t *memptrs;   /* the memptrs page of the bring-up's ring (+4: its finished number), read while there is no line */
+    A830Irq *irq;                 /* whether fence interrupts come, and the retire kick; may be null */
     uint32_t watchdog_period_ms;  /* 0: 500 */
-    uint32_t hang_ms;             /* 0: 2000 */
-    bool watchdog_bv=false;       /* count visibility-pipe progress while BR waits */
     const volatile uint32_t *timing=nullptr;   /* the CP-side timing slots (a830cptiming::Slots of SlotBytes bytes, 8-byte
                                                 * aligned); null or misaligned: none */
+    const NativeAdrenoFenceLine *line=nullptr;   /* the clients' fences over the rings */
+    /* Every signal(), interrupt context, and in its place every look while no interrupt comes: the rings may have to go on. */
+    void (*signalled)(void *context)=nullptr;
+    void *signalled_context=nullptr;
 };
 /* How one wait went (optional output). */
 struct A830WaitStats {
@@ -84,13 +83,10 @@ struct A830WaitStats {
     bool late;            /* completed only after a timeout: the interrupt did not wake the waiter */
     uint64_t returned;    /* a830Now() at return */
 };
-/* Watchdog record (host tools, status page). */
+/* Record of the looks for a lost interrupt (host tools, status page). */
 struct A830WatchdogStats {
-    uint64_t ticks,armed,hangs;
-    uint64_t irq_missed;   /* ticks that found the fence moved with 332 on and no fence interrupt since the last look */
-    uint32_t stalled_ms;   /* current stall */
-    uint32_t last_fence,last_rptr,last_ib1_rem;
-    uint64_t last_ib1_base;
+    uint64_t ticks,armed;
+    uint64_t irq_missed;   /* ticks that found a fence passed with 332 on and no fence interrupt for it */
 };
 
 class A830Fence final {
@@ -100,18 +96,11 @@ class A830Fence final {
     uint64_t display_watch_=0;   /* a display waiter owns this event until it returns */
     uint32_t irq_seq_=0;         /* fence interrupts seen (the top half's fence_irq_seq) */
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
-    uint32_t retired_=0;         /* newest seqno the retire hook was given */
+    uint32_t retired_=0;         /* mark() at the last retire hook */
     bool shutdown_=false;
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false;
-    /* watchdog progress signature */
-    uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
-    uint64_t wd_ib1_base_=0;
-    A830BvProgress wd_bv_{};
-    bool wd_bv_valid_=false;
-    uint32_t wd_stalled_ms_=0;
-    uint32_t irq_seen_=0;        /* the completed fence the top half last saw (signal), or a catch-up that was no interrupt's */
+    uint32_t irq_seen_=0;        /* mark() as the top half last saw it (signal), or a catch-up that was no interrupt's */
     uint32_t waiters_=0;         /* threads inside wait() or pause(): the watchdog stays armed for them */
-    uint32_t wd_progress_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */
@@ -122,14 +111,17 @@ class A830Fence final {
      * service time, the external service and the stampless completions accounted before it, by seqno % A830FenceQueueStamps. */
     struct QueueJob {uint64_t start,service,ext_before;uint32_t seq,missed_before,source,row;};
     QueueJob q_jobs_[A830FenceQueueStamps]={};
-    uint32_t q_seen_=0;          /* newest seqno accounted (or skipped); written by the accountant, read lock-free */
-    uint64_t q_done_at_=0;       /* when q_seen_ was seen completed (absolute time; 0: not known, after start() or a skip) */
+    /* The accountant's: the seqnos up to q_newest_ that have not passed, oldest first. */
+    enum : uint32_t {QueueOpen=NativeAdrenoFenceLine::Entries};
+    uint32_t q_open_[QueueOpen]={},q_open_count_=0,q_newest_=0;
+    uint32_t q_seen_=0;          /* everything up to it is accounted; read lock-free */
+    uint64_t q_done_at_=0;       /* when q_seen_ was seen completed (absolute time; 0: not known, after start() or a recovery) */
     uint64_t q_ext_total_=0;     /* external service time accounted so far (absolute time) */
     uint32_t q_missed_total_=0;  /* completions accounted without their stamp so far */
     uint32_t q_busy_=0;          /* an accountant is at work */
     uint32_t q_calls_=0;         /* accounting calls so far: the accountant passes again when one came during its pass */
     uint32_t q_polled_call_=0;   /* a call came without the fence interrupt: the next pass that accounts anything marks the period */
-    uint32_t q_skip_=0,q_skip_set_=0;   /* queueSkip's seqno, applied by the next pass */
+    uint32_t q_restart_=0;       /* queueRestart's, applied by the next pass */
     /* the period (relaxed atomics; takeQueue takes them) */
     uint64_t irq_wake_max_=0;    /* IRQ entry to waiter notification (absolute time) */
     uint64_t q_sum_=0;           /* the period: measured completions << 48 | their latency sum (absolute time, 48 bits) */
@@ -150,9 +142,10 @@ class A830Fence final {
     /* The end of one sleep before deadline_abs (> now): the deadline with 332 on, at most A830_FENCE_POLL_SLICE_US while polling(). */
     uint64_t sleepUntil(uint64_t now,uint64_t deadline_abs) const;
     void armWatchdog();
-    /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
+    void signalled() const {if(config_.signalled)config_.signalled(config_.signalled_context);}
+    /* One accounting pass (q_busy_ held): every seqno that passed since the last one, in order. */
     void queuePass(uint64_t now);
-    /* The CP-side timing of one accounted seqno (the pass's stamp for it; newest: the pass's completed fence itself). */
+    /* The CP-side timing of one accounted seqno (the pass's stamp for it; newest: the pass's last). */
     void cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bool newest);
     uint32_t rowFor(uint32_t seq,uint32_t source) const;
     /* The external service time ahead of a render-server job (stamped at stamped with depth), from the jobs accounted before it;
@@ -190,21 +183,24 @@ public:
     /* The submit path, after the WPTR write that made seq visible to the CP: arms the watchdog. A wait for a seqno beyond the
      * newest one known does the same, so the watchdog runs whenever anybody waits for work. */
     void submitted(uint32_t seq);
-    /* Recovery (ARCHITECTURE 4.13.4): the CP is halted; memptrs fence = seq (the last issued seqno, so every waiter sees its
-     * work done; the jobs were failed separately) and the BR RPTR shadow = 0, then every waiter is woken. The queue meter
-     * skips those seqnos first (queueSkip). */
-    void forceComplete(uint32_t seq);
-    uint32_t completed() const {return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;}
-    bool passed(uint32_t seq) const {return static_cast<int32_t>(completed()-seq)>=0;}
+    /* The newest fence with everything up to it over. */
+    uint32_t completed() const
+    {
+        if(config_.line)return config_.line->lowWater();
+        return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;
+    }
+    bool passed(uint32_t seq) const {return config_.line?config_.line->passed(seq):static_cast<int32_t>(completed()-seq)>=0;}
+    /* Moves with every fence that passes. */
+    uint32_t mark() const {return config_.line?config_.line->passedCount():completed();}
 #ifdef ADRENO830_HOST_TEST
     void *displayWatchEvent() {return &display_watch_;}
 #endif
     uint32_t lastSubmitted() const {return __atomic_load_n(&submitted_,__ATOMIC_ACQUIRE);}
-    bool inFlight() const {return any() && !passed(lastSubmitted());}
+    bool inFlight() const {return any() && static_cast<int32_t>(lastSubmitted()-completed())>0;}
     bool any() const {return lastSubmitted()!=0;}
     /* Retirement bookkeeping of retireWork: a completion not yet handed to the retire hook (no submitted() needed). */
-    bool retirePending() const {return config_.memptrs && __atomic_load_n(&retired_,__ATOMIC_ACQUIRE)!=completed();}
-    void noteRetired(uint32_t seq) {__atomic_store_n(&retired_,seq,__ATOMIC_RELEASE);}
+    bool retirePending() const {return started_ && __atomic_load_n(&retired_,__ATOMIC_ACQUIRE)!=mark();}
+    void noteRetired(uint32_t mark) {__atomic_store_n(&retired_,mark,__ATOMIC_RELEASE);}
     uint32_t irqSeq() const {return __atomic_load_n(&irq_seq_,__ATOMIC_RELAXED);}
     /* One watchdog look (the thread call body; host tests call it directly). */
     void watchdogTick();
@@ -213,20 +209,17 @@ public:
     void shutdownWatchdog();
     void startWatchdog();
     A830WatchdogStats watchdogStats() const;
-    /* Changes with every watchdog look that found the GPU moving (a fence, the ring or an indirect buffer), while work is in flight. */
-    uint32_t progress() const {return __atomic_load_n(&wd_progress_,__ATOMIC_RELAXED);}
     /* Queue meter (4.13.5). ringStamp: NativeAdrenoRingWaiter::stamp (cookie = the fence), under the ring lock right before
      * the barrier and WPTR write of seq: queueSubmitted(seq, now, flags) (NativeAdrenoRingSource* | NativeAdrenoRingStampContext).
      * queueCompleted: accounts the seqnos completed since the last call, any context, never waiting (polled: they were seen
      * without the fence interrupt: the period's latencies and render-server service are upper bounds, its fw and n4 may be low);
-     * a call that finds another accountant at work returns at once and that accountant covers it with a fresh clock. queueSkip:
-     * the seqnos up to seq are taken as accounted, unmeasured (a recovery forces the fence over failed jobs; call it before the
-     * forced fence is stored: a pass that sees the forced fence sees the skip). takeQueue: the period since the last take into
+     * a call that finds another accountant at work returns at once and that accountant covers it with a fresh clock. queueRestart:
+     * the GPU stopped, and what is on the rings now is not measured. takeQueue: the period since the last take into
      * *out, then a new period (the DCVS thread, once a second); while polling() it first accounts what completed. */
     static void ringStamp(void *cookie,uint32_t seq,uint32_t flags);
     void queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags=0);
     void queueCompleted(uint64_t now,bool polled);
-    void queueSkip(uint32_t seq);
+    void queueRestart();
     void takeQueue(Adreno830StatusQueue *out);
     void takeQueueAt(Adreno830StatusQueue *out,uint64_t now);
     uint32_t queueSeen() const {return __atomic_load_n(&q_seen_,__ATOMIC_ACQUIRE);}

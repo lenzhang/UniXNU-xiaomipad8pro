@@ -17,7 +17,6 @@
  *     fault sink: A830Recovery from M10, else the device is marked lost). */
 
 class A830Fence;
-struct A830BvProgress;
 
 /* ---- Platform SPI layer (ARCHITECTURE 4.12.1) ----
  * ArmCpu exports these. A830Irq.cpp carries weak defaults of attach and count that answer kIOReturnUnsupported (count: 0): a
@@ -290,8 +289,6 @@ public:
     void escalate(A830FaultKind kind,uint16_t reason,uint64_t detail);
     /* The CP state of the snapshot, as escalate() takes it (thread context; takes the MMIO lock). */
     void snapshot(A830FaultReport *out);
-    /* Progress probe of the software watchdog (thread context): CP_RB_RPTR and the BR IB1 base and remaining size. */
-    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,A830BvProgress *bv=nullptr);
     /* Kick retire_call (an observer that saw the fence pass while the interrupt is off). Any context. */
     void kickRetire();
     /* A830Fence's watchdog saw the fence reach `fence` without a fence interrupt while 332 is on (W-025): the fenceMissed hook

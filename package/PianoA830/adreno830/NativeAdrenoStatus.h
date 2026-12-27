@@ -73,7 +73,7 @@ static inline constexpr NativeAdrenoRanges NativeAdrenoRangeBit(uint32_t range)
 
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
- * per connection. A page fault charges its address window. Hang replay pauses the connection owning the stalled job.
+ * per connection. A page fault charges its address window. A hang costs its queue, not its context.
  * Device loss blocks all connections until recovery succeeds. A new connection starts with zero counts and an open status.
  * A connection whose jobs hang the GPU NativeAdrenoHangLimit times, each within NativeAdrenoHangWindowUs of the last, takes no more
  * work, whatever recovers later. The process may open a new one. */
@@ -84,7 +84,7 @@ struct NativeAdrenoStatusCounts {
     uint64_t suspends;
 };
 class NativeAdrenoStatus final {
-    enum State : uint8_t {Open, RecoveryPending, Lost};
+    enum State : uint8_t {Open, Lost};
     uint64_t faults_=0,suspends_=0;
     State state_=Open;
     uint64_t hang_us_=0;    /* the recovery owner's alone, as hangs_ */
@@ -92,11 +92,7 @@ class NativeAdrenoStatus final {
     bool barred_=false;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
-    void pauseForRecovery() {
-        State expected=Open;
-        if(__atomic_compare_exchange_n(&state_,&expected,RecoveryPending,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))noteFault();
-    }
-    /* The recovery owner calls this for a live connection after resolving the old jobs. */
+    /* The recovery owner calls this for a live connection of a GPU that came back. */
     void revive() {__atomic_store_n(&state_,Open,__ATOMIC_RELEASE);}
     void loseContext() {__atomic_store_n(&state_,Lost,__ATOMIC_RELEASE);noteFault();}
     /* One of its jobs hung the GPU. True: it takes no more work, and its jobs in flight are to be cancelled. */
@@ -111,7 +107,6 @@ public:
     {
         return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Lost || __atomic_load_n(&barred_,__ATOMIC_ACQUIRE);
     }
-    bool recoveryPending() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==RecoveryPending;}
     void noteSuspend() {__atomic_fetch_add(&suspends_,1,__ATOMIC_RELAXED);}
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}
     uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_RELAXED);}
@@ -127,8 +122,11 @@ public:
     uint64_t gpuNs() const {return __atomic_load_n(&gpu_ns_,__ATOMIC_RELAXED);}
     uint64_t untimed() const {return __atomic_load_n(&untimed_,__ATOMIC_RELAXED);}
     uint64_t submitted() const {return __atomic_load_n(&submitted_,__ATOMIC_RELAXED);}
+    /* What it has had of the GPU among the applications, as the rings count it (A830Rings::used): NativeAdrenoSubmit under its Ring lock. */
+    void noteRingUsed(uint64_t used) const {if(used>ring_used_)ring_used_=used;}
+    uint64_t ringUsed() const {return ring_used_;}
 private:
-    mutable uint64_t gpu_ns_=0,untimed_=0,submitted_=0;
+    mutable uint64_t gpu_ns_=0,untimed_=0,submitted_=0,ring_used_=0;
 };
 
 /* Shared ABI flags. The caller owns the slot lock across reopen and the sweep, so a new
@@ -217,34 +215,23 @@ static inline void NativeAdrenoUcheClientText(char *out,const NativeAdrenoFaultD
     out[at]=0;
 }
 #endif
-/* Global device loss, hang class only (RBBM HANG_DETECT, CP_HW_ERROR, the 2 s software watchdog, GMU CM3 fault / watchdog bite,
- * the WPTR fenced write failing 200 times; ARCHITECTURE 4.13.4): every connection's faults += 1, every later submission fails with
- * kIOReturnNotResponding, waiters return it, and newUserClient refuses new GPU connections. reason is an A830Reason (recorded).
- * From M10 the orchestrator tries native_adreno_recovery_begin/end first and calls this only when recovery is not possible. */
+/* Global device loss, only when a recovery's own step failed (ARCHITECTURE 4.13.4): every connection's faults += 1, every later submission
+ * fails with kIOReturnNotResponding, waiters return it, and newUserClient refuses new GPU connections. reason is an A830Reason
+ * (recorded). A client's exit or a minute brings another try. */
 void native_adreno_device_lost(uint32_t reason);
-/* M10 minimal recovery (ARCHITECTURE 4.13.4), around the GPU restart that A830Recovery performs:
- * begin: no new submission reaches the ring (submitters wait, at most their 200 ms bound, then get Busy), new connections wait, and
- *        every connection with a job in flight gets faults += 1 (its jobs are lost), whatever the cause. Call it before halting GBIF.
- *        charge_culprit: the cause is one a client's job can produce (RBBM hang detect, CP_HW_ERROR, the software watchdog;
- *        A830FaultBlamesClient), so the process whose job the CP stood in (NativeAdrenoSubmit::halt) is charged one hang in
- *        its row; a GMU, HFI, fenced-write, slumber, wake or self-test fault charges nobody.
- * discard releases legacy in-flight references after reset. end(true) records a suspend, reopens and reaps orphans under
- * the slot lock. end(false) publishes final loss and wakes waiters. */
-void native_adreno_recovery_begin(bool charge_culprit);
-IOReturn native_adreno_recovery_discard(void);
+/* The recovery's part of the publish shell (A830Recovery, ARCHITECTURE 4.13.4):
+ * begin: no submission reaches a ring, submissions and new connections wait. Nobody is at fault yet.
+ * plan: once the GPU stopped. The job it stood in is given up when blame says a client's job can cause the fault, when the GPU stood in it
+ *       at an earlier recovery that blamed nobody, or when it is faulted_fence, whose shaders still fault. Its queue goes with it, and
+ *       those fences answer NativeAdrenoAbiFenceDiscarded; the program's other queues, and every other program, run again. Returns the
+ *       jobs given up; *replayed those that run again. The program is charged one hang (never the render server), and at
+ *       NativeAdrenoHangLimit its connection gets no more of the GPU.
+ * end(true) places the jobs, records a suspend, reopens and reaps orphans under the slot lock. end(false) publishes final loss. Both wake the
+ * waiters. */
+void native_adreno_recovery_begin(void);
+uint32_t native_adreno_recovery_plan(bool blame,uint32_t *replayed,uint32_t faulted_fence);
 struct A830HangSnapshot;
 void native_adreno_recovery_end(bool recovered,uint8_t cause,const struct A830HangSnapshot *snapshot);
-/* UniXNU-piano (2026-11-22, private 20261122-render/ANALYSIS.md "ONE change"; Linux msm recover_worker is the behaviour reference): the
- * replaying recovery (A830RecoveryOps::plan/replay) in place of begin's faulting:
- * begin_replay: begin without faulting or charging anybody (the halt and the gate only).
- * plan: once the GPU stopped (NativeAdrenoSubmit::plan): for charge_culprit, the process whose job the CP stood in is charged one hang
- *        (never the render server) and its connection alone gets faults += 1 (Turnip: that process's device is lost); *restart gets
- *        the fence S6 restarts at. Later jobs from the culprit's queue run only their fence markers. An unsafe plan returns
- *        A830RecoveryPlanUnavailable. A previously lost device may discard all old work on revive.
- * replay: after S7 and IRQ restore, submit the kept jobs in fence order. *replayed counts innocent submits. */
-void native_adreno_recovery_begin_replay(void);
-uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart,uint32_t faulted_fence);
-IOReturn native_adreno_recovery_replay(uint32_t *replayed);
 #ifdef ADRENO830_MACOS
 /* Last recovery event for machdep.piano_gpu_recovery. */
 void native_adreno_recovery_event(char *out,size_t capacity);
