@@ -353,20 +353,29 @@ int main() {
     assert(client->externalMethod(14, &sys) == kIOReturnSuccess && outScalar[0] == 0 && sys.scalarOutputCount == 1);
     IOExternalMethodArguments nosys{in, 0, nullptr, 0, nullptr, 0};
     assert(client->externalMethod(14, &nosys) == kIOReturnBadArgument);
-    for (uint32_t sel : {0u, 26u, 27u, 101u}) {
+    for (uint32_t sel : {0u, 26u, 27u, 55u, 101u, 102u, 150u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnSuccess);
     }
+    // The capability probe (150) takes nothing and writes nothing.
+    {
+        uint8_t extra[4] = {};
+        IOExternalMethodArguments scalar{in, 1, nullptr, 0, nullptr, 0}, bytes{nullptr, 0, nullptr, 0, nullptr, 0};
+        bytes.structureInput = extra; bytes.structureInputSize = sizeof extra;
+        assert(client->externalMethod(150, &scalar) == kIOReturnBadArgument && client->externalMethod(150, &bytes) == kIOReturnBadArgument);
+        IOExternalMethodArguments out{nullptr, 0, outScalar, 1, extra, sizeof extra};
+        assert(client->externalMethod(150, &out) == kIOReturnSuccess && !out.scalarOutputCount && !out.structureOutputSize);
+    }
     // UniXNU-piano: the bag, lock, password (2..6, 8, 9, 12, 13, 15, 32) and internal state (142) calls need an entitlement this
     // client does not have, and a configuration change (30) its arguments; the SecureToken calls (74..78, 84, 85) do too. fs migration /
-    // signing key (49), unload-session-bags (55), 42, 102 and 169 (ram1-0408 census, 27.3) stay unanswered.
+    // signing key (49), 42 and 169 (ram1-0408 census, 27.3) stay unanswered.
     for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 15u, 32u, 74u, 75u, 76u, 77u, 78u, 84u, 85u, 142u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnNotPermitted);
     }
     IOExternalMethodArguments change{nullptr, 0, nullptr, 0, nullptr, 0};
     assert(client->externalMethod(30, &change) == kIOReturnBadArgument);
-    for (uint32_t sel : {42u, 49u, 55u, 102u, 169u}) {
+    for (uint32_t sel : {42u, 49u, 169u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == (IOReturn)0xe00002bc);
     }
@@ -699,6 +708,7 @@ int main() {
                 ("selector 33", [(driver, "kSelConfiguration = 31;", "kSelConfiguration = 33;")]),
                 ("SEQUENCE for SET", [(der, "w.put(0x31); w.len(total);\n    for", "w.put(0x30); w.len(total);\n    for")]),
                 ("non-minimal INTEGER", [(der, "while (start < 7 && raw", "while (start < 6 && raw")]),
+                ("the probe takes inputs", [(driver, "if (args->scalarInputCount || args->structureInputSize || args->structureInputDescriptor) return kIOReturnBadArgument;", "")]),
                 ("no prepare", [(io, "IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;")]),
                 ("no complete", [(io, "out->complete(kIODirectionIn);", "")]),
                 ("short copy accepted", [(io, "if (written != n) return kIOReturnIOError;", "(void)written;")]),

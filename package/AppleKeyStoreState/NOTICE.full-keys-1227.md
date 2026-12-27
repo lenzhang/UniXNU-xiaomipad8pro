@@ -20,6 +20,7 @@ Copyright (c) 2026 yzddMr6 and contributors. Changes: Copyright (c) 2026 Leo Zha
 | `5aabfbfa73233b3a650e9b51f566c2e642af8724` | keystore: inject verified ACM passphrase and BootPolicy credentials | KeyStoreAcm.h: the two credentials |
 | `ed12fcd62766ffbbc469b1c7ecf546e521c5a48e` | keystore: one place writes the frame of an ACM credential | KeyStoreAcm.h: the command frame |
 | `129013f869e16678d20a91b9f33a8e2a1d578817` | keystore: name the user where AppleCredentialManager looks for it | KeyStoreAcm.h: the place of the user UUID |
+| `2b85dc8a37280fdaffa9a8ac141f2a1c8803b6fe` | keystore: handle 26C62 state, capability, and device-uuid queries (selector 150) | selector 150 (142 was there; 23 is open to every caller here) |
 | `4c735967a8f38f4369dc6c7ba5047d7b06fd6ae4` | keystore: add software EC and Kyber/ML-KEM reference keys (selector 43) | KeyStoreRefKey.h: the key kinds, blob format, operations and corecrypto declarations |
 | `0d2219df44d44a9331058a9929a9dc2c5948cf28` | keystore: one walk over a DER dictionary | derNext and derFind in KeyStoreDer.h |
 | `c017fa07d6c6ea0a09fd70cc093be0ea95a5736c` | keystore: refuse a reference key whose access control cannot be checked | refUnconstrained in KeyStoreRefKey.h |

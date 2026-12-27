@@ -24,6 +24,8 @@
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
 //   0                                          open handshake (libaks closes the connection when it fails)
 //   26, 27, 101                                aks_assert_hold / aks_assert_drop / aks_assert_consume: succeed, no outputs
+//   55, 102                                    succeed, no outputs, as in onepluspad-2pro-macos; 55 unloads session bags, and there are none
+//   150      system capability probe               no inputs; succeeds, no outputs
 //   2, 6     aks_create_bag, aks_load_bag          scalar out: handle 1, this connection's staging bag; 6 takes the saved bag
 //   3        aks_save_bag                          scalar in: bag; struct out: the saved bag (KeyStoreUsers.h)
 //   5        aks_set_system                        scalars in: staging bag, uid: registers it as that account's (-uid)
@@ -78,6 +80,7 @@ constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelUnlockBag = 12,
 constexpr uint32_t kSelLockDeviceNow = 32, kSelSetConfiguration = 30, kSelInternalState = 142;
 constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelRefKey = 43, kSelCacheFlow = 160;
+constexpr uint32_t kSelUnloadSessionBags = 55, kSelSystemCapability = 150;
 constexpr uint32_t kSelConfiguration = 31;                             // aks_get_configuration
 constexpr int64_t kGracePeriodImmediate = 0;                           // seconds; kMaxGracePeriod would be "screen lock off"
 constexpr int64_t kConfigFlagGracePeriodSet = 1;
@@ -456,8 +459,14 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         switch (selector) {
         // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
         // assertion calls that need no answer.
-        case 0: case 26: case 27: case 101: case kSelCacheFlow:
+        case 0: case 26: case 27: case kSelUnloadSessionBags: case 101: case 102: case kSelCacheFlow:
             args->scalarOutputCount = 0;
+            return kIOReturnSuccess;
+        case kSelSystemCapability:
+            if (args->scalarInputCount || args->structureInputSize || args->structureInputDescriptor) return kIOReturnBadArgument;
+            args->scalarOutputCount = 0;
+            args->structureOutputSize = 0;
+            args->structureOutputDescriptorSize = 0;
             return kIOReturnSuccess;
         case kSelCreateBag: case kSelSaveBag: case kSelUnloadBag: case kSelSetSystem: case kSelLoadBag: case kSelUnlockBag: case kSelLockBag:
             return bagCall(selector, args);
