@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
-// Independently implemented, bounded VP9 profile 0/2 vpcC admission.
+// Bounded VP9 profile 0/2 vpcC admission.
 // VP9 has no parameter sets: the configuration and active dimensions come from
 // the vpcC/ImageDescription at dsta, and the firmware's PSC re-checks them.
 // A sample is one complete VP9 frame or superframe; the host reads the bounded superframe index and each
@@ -11,7 +12,7 @@
 #include "PianoVideoRange.h"
 #include <string.h>
 namespace pianovideo { namespace vp9 {
-constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // the AU caps in force, like AVC/HEVC
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 8u << 20;   // the AU caps in force, like AVC/HEVC
 constexpr uint32_t MaxAu = kAuNarrow;
 // SM8750 uses the SM8550 HFI decoder menu, which ends at 6.0.
 constexpr uint32_t kMaxLevelByte = 60;
@@ -46,7 +47,7 @@ inline bool parseVpcC(const uint8_t *p, uint32_t n, Config &c) {
   if (n == 12 && p[0] == 1) {
     // VP Codec ISO Media File Format Binding: FullBox v1/flags 0, followed
     // by the packed 8-byte VPCodecConfigurationRecord. Both 420 sitings work.
-    if (p[1] || p[2] || p[3] || p[10] || p[11] ||
+    if (p[10] || p[11] ||
         ((p[6] >> 1) & 7) > 1) return false;
     c.rangeStated = true; c.fullRange = p[6] & 1;
     c.profile = p[4]; c.levelByte = p[5]; c.bitDepth = p[6] >> 4;
@@ -85,7 +86,7 @@ inline bool framePrefix(const uint8_t *p, uint32_t n, const Config &c, Picture &
   const uint32_t profile = ((p[0] >> 4) & 1) * 2 + ((p[0] >> 5) & 1);
   if (profile != c.profile) return false;
   out.showExisting = (p[0] & 0x08) != 0; // no reserved bit in profiles 0 and 2
-  if (!out.showExisting && n < 4) return false;
+  if (!out.showExisting && n < ((p[0] & 4) ? 2u : 4u)) return false;
   out.idr = !out.showExisting && !(p[0] & 0x04);
   out.reference = !out.showExisting;
   out.hiddenOnly = out.hasHidden = !out.showExisting && !(p[0] & 0x02);
@@ -101,7 +102,8 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
     // decodes to the luma budget; the firmware retains the original bytes.
     const unsigned frames = (marker & 7) + 1, mag = ((marker >> 3) & 3) + 1;
     const unsigned indexBytes = 2 + frames*mag;
-    if (n <= indexBytes || p[n-indexBytes] != marker) return false;
+    // A marker-like payload byte without a matching index is a single frame.
+    if (n <= indexBytes || p[n-indexBytes] != marker) return framePrefix(p,n,c,v ? *v : first);
     const uint8_t *index = p+n-indexBytes+1;
     uint32_t used = 0;
     for (unsigned i = 0; i < frames; ++i) {
@@ -112,6 +114,8 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
       if (i == 0) first = picture;
       else {
         first.decodeFrames += picture.decodeFrames;
+        first.idr |= picture.idr;
+        first.showExisting |= picture.showExisting;
         first.hiddenOnly &= picture.hiddenOnly;
         first.hasHidden |= picture.hasHidden;
       }

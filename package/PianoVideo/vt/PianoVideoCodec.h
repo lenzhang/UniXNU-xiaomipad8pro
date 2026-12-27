@@ -199,7 +199,9 @@ inline bool parseVp9(const uint8_t *p, uint32_t n, Config &c) {
   if (!vp9::parseVpcC(p, n, c.vp9)) return false;
   c.depth = c.vp9.bitDepth;
   c.s.rangeStated = c.vp9.rangeStated;
-  if (c.vp9.fullRange) c.s.color = 0x14000003u | avc::kSignalType | avc::kFullRange;
+  c.s.color = c.vp9.matrix | (c.vp9.transfer << 8) | (c.vp9.primaries << 16) | (1u << 24) |
+              (c.vp9.fullRange ? avc::kFullRange : 0u) | (5u << 26) | (c.vp9.rangeStated ? avc::kSignalType : 0u);
+  c.s.maxDpb = 11;
   c.s.width = c.vp9.width; c.s.height = c.vp9.height;
   c.s.codedWidth = c.vp9.width; c.s.codedHeight = c.vp9.height;
   c.s.profile = c.vp9.profile; c.s.level = c.vp9.hfiLevel(); return true;
@@ -209,7 +211,7 @@ inline bool parseAv1(const uint8_t *p, uint32_t n, Config &c) {
   if (!av1::parseAv1C(p, n, c.av1)) return false;
   c.depth = c.av1.bitDepth;
   c.s.rangeStated = c.av1.rangeStated;
-  if (c.av1.fullRange) c.s.color = 0x14000003u | avc::kSignalType | avc::kFullRange;
+  c.s.color = c.av1.color; c.s.maxDpb = 11;
   c.s.width = c.av1.width; c.s.height = c.av1.height;
   c.s.codedWidth = c.av1.width; c.s.codedHeight = c.av1.height;
   c.s.profile = c.av1.profile; c.s.level = c.av1.hfiLevel(); return true;
@@ -234,7 +236,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
     av1::Picture v; if (!av1::accessUnit(p, n, c.av1, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
     out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
-    out.decodeFrames = !v.showExisting;
+    out.decodeFrames = v.decodeFrames;
   } else if (c.isVp9()) {
     vp9::Picture v; if (!vp9::accessUnit(p, n, c.vp9, &v, cap)) return false;
     out.decodeFrames = v.decodeFrames;
