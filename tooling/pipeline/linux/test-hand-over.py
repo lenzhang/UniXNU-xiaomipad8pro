@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import builds
 import lane
@@ -43,7 +45,7 @@ class HandOver(unittest.TestCase):
         fill(repo, {(p if '.' in Path(p).name else p + '/file'): p for p in inputs})
         fill(repo, {'tooling/pipeline/linux/mac-suites.sh': 'echo run >> "$SUITES"\n'})
         for command in (['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'one']):
-            subprocess.run(['git', '-C', repo, *command], check=True)
+            subprocess.run(['git', '-C', repo, *command], check=True, env=GIT_ENV)
         self.repo, self.commit = repo, pipelib.commit_of(repo, 'HEAD')
         self.linux, self.mac = self.computer('linux'), self.computer('mac')
         self.folder = self.linux_build()
