@@ -2,6 +2,7 @@
 // No kernel, display services or registers. The real client, slice requests,
 // timing and PCC transactions run against the timed host model.
 #include "DpuSliceArgs.h"
+#include "../NativeGopDisplay/GopModes.h"
 #include "DpuPanel.h"
 #include "DpuModeSwitch.h"
 #include "tests/dpu_model.h"
@@ -91,10 +92,18 @@ extern "C" void boot()
 }
 extern "C" void choose(unsigned hz)
 {
-  modes::ModeCall call{.runtime = true, .previousHz = selected};
-  unsigned verified;
-  assert(!requestMode(hz, &verified, &call) && verified == hz);
-  selected = hz;
+  unsigned index = 0;
+  while (index != gopmodes::kMaxTimings && gopmodes::kTimings[index].hz != hz) ++index;
+  assert(index != gopmodes::kMaxTimings);
+  const auto result = gopmodes::switchMode<IOReturn>(
+      index, selected, kIOReturnSuccess, kIOReturnAborted, kIOReturnOffline, kIOReturnNotReady,
+      [](unsigned target, unsigned &verified) {
+        modes::ModeCall call{.runtime = true, .previousHz = selected};
+        return requestMode(target, &verified, &call);
+      },
+      [](unsigned committed) { selected = gopmodes::kTimings[committed].hz; },
+      [](gopmodes::Presentation) { std::abort(); }, gS.nativeReady);
+  assert(result == kIOReturnSuccess && selected == hz);
 }
 extern "C" unsigned scan()
 {
