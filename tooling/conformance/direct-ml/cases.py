@@ -37,8 +37,8 @@ def inventory():
     for n in (65535, 65536, 65537, 65539):
         rows.append(case('torch', 'softmax', 'e33d049b', n, rows=n, atol=2e-6))
     for op in ('sort', 'topk'):
-        rows.append(case('MPS', op, '3e33463b' if op == 'sort' else '133f2910'))
-    rows.extend([case('MPSGraph', 'literal', '93957e5a'),
+        rows.append(case('MPSGraph', op, '3e33463b' if op == 'sort' else '133f2910'))
+    rows.extend([case('MPS', 'topk', '133f2910'), case('MPSGraph', 'literal', '93957e5a'),
                  case('MPSGraph', 'chain', '96a13357'),
                  case('CI', 'invert', 'local CIColorInvert', atol=1),
                  case('CoreML', 'affine', 'a2860bf4')])
