@@ -275,5 +275,124 @@ class EspTests(Fixture):
                     self.assertEqual(pad_install.read_esp(directory, self.unit, None), digest)
 
 
+class Clock:
+    """time as pad_install sees it: only sleep() moves it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class RunFixture(Fixture):
+    """An Install without __init__: no executable, address, lock or run folder of the host is looked up."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        clock = patch.object(pad_install, "time", self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.lines = []
+        self.run_dir = self.root / "run"
+        self.run_dir.mkdir()
+        run = self.tablet = Install.__new__(Install)
+        run.__dict__.update(
+            args=SimpleNamespace(pad="third", boots=1, rollback=None, login_secret=None), run=self.run_dir, poll=1.0,
+            unit=Unit(SERIAL, "198.51.100.2", "en99", 256, 1, tuple(GPT), (512, 10), layout="pad2"),
+            boot_timeout=240.0, maint_timeout=100.0, reboot_min_uptime=240, fixed_limits=set(),
+            maintenance_active=False, maint_image="maintenance.img", rollback_plan=None, resume_number=None,
+            resume_identity=None, resume_from_maintenance=False, preflight_ws_baseline=None, ws_report_baseline=None,
+            pending_login_items=None, log=self.lines.append)
+        for name in ("command", "remote", "ms", "fb"):                 # nothing here may start a process
+            setattr(run, name, self.forbidden(name))
+
+    def forbidden(self, name):
+        def call(*args, **kwargs):
+            raise AssertionError(f"device command in an offline test: {name} {args}")
+        return call
+
+
+class LateReadyTests(RunFixture):
+    def maintenance(self, ready_after, in_abl=lambda now: False):
+        start = self.clock.now
+        self.tablet.fb = lambda *args, **kwargs: SimpleNamespace(returncode=0)
+        self.tablet.maintenance_ready = lambda: self.clock.now - start >= ready_after
+        self.tablet.abl = lambda: in_abl(self.clock.now - start)
+        self.tablet.extend_maintenance = lambda: self.lines.append("extended")
+        self.tablet.open_maintenance()
+        return self.clock.now - start
+
+    def test_a_late_maintenance_shell_is_used(self):
+        self.assertEqual(self.maintenance(5), 5)
+        self.assertEqual(len(self.lines), 1)
+        self.assertEqual(self.maintenance(180), 180)
+        self.assertIn("has left ABL fastboot", self.lines[1])
+
+    def test_a_maintenance_boot_that_failed_still_stops(self):
+        with self.assertRaisesRegex(Stop, "did not become ready"):
+            self.maintenance(1e9, in_abl=lambda now: True)             # never left, or came back
+        self.assertEqual(self.clock.now, 1100)
+        with self.assertRaisesRegex(Stop, "did not become ready"):
+            self.maintenance(1e9)                                      # hung on the way
+        self.assertEqual(self.clock.now, 1100 + 100 + 240)
+        self.tablet.fixed_limits = {"PAD_INSTALL_MAINT_TIMEOUT"}
+        with self.assertRaisesRegex(Stop, "did not become ready"):
+            self.maintenance(1e9)
+        self.assertEqual(self.clock.now, 1440 + 100)
+
+    def boot(self, ready_after, console_until=0.0, returns_to_abl=None):
+        """Boot 1 answers SSH after READY_AFTER s; its kernel console prints until CONSOLE_UNTIL s."""
+        run, start = self.tablet, self.clock.now
+        console = self.run_dir / "boot-01/console/kernel-port0.txt"
+
+        def elapsed():
+            return self.clock.now - start
+
+        def identity(log, timeout, **options):
+            if elapsed() <= console_until:
+                with console.open("ab") as handle:
+                    handle.write(b".")
+            return BootIdentity(SESSIONS[1], 101) if elapsed() >= ready_after else None
+
+        @contextlib.contextmanager
+        def capture(folder):
+            console.parent.mkdir()
+            yield
+
+        run.capture_console, run.boot_identity = capture, identity
+        run.abl = lambda: returns_to_abl is not None and elapsed() >= returns_to_abl
+        run.reboot_maintenance = run.shot = run.log_probed_memory = run.dump_retained_console = lambda *args: None
+        run.qualify_boot = lambda *args, **options: "PASS"
+        run.final_state = lambda log: None
+        outcome, seen = run.monitor_boot(self.run_dir, 1, SimpleNamespace(sha=NEW), None, None,
+                                         manifest_matches=True, after_deploy=False)
+        return outcome, elapsed()
+
+    def test_a_late_boot_with_a_live_console_is_not_a_timeout(self):
+        self.assertEqual(self.boot(700, console_until=690), ("PASS", 700))
+        self.assertTrue(any("kernel console is active" in line for line in self.lines))
+
+    def test_a_boot_in_time_is_unchanged(self):
+        self.assertEqual(self.boot(60, console_until=60), ("PASS", 60))
+        self.assertEqual(self.lines, ["Boot 1: PASS"])
+
+    def test_a_silent_boot_times_out_after_its_last_output(self):
+        outcome, waited = self.boot(1e9, console_until=30)
+        self.assertEqual(outcome, "TIMEOUT")
+        self.assertTrue(240 <= waited - 30 <= 242, waited)
+
+    def test_a_limit_set_by_the_operator_is_the_whole_wait(self):
+        self.tablet.fixed_limits = {"PAD_INSTALL_BOOT_TIMEOUT"}
+        self.assertEqual(self.boot(700, console_until=690), ("TIMEOUT", 240))
+
+    def test_a_guard_reset_during_a_late_boot_is_still_a_freeze(self):
+        self.assertEqual(self.boot(1e9, console_until=1e9, returns_to_abl=400), ("FROZE", 400))
+
+
 if __name__ == "__main__":
     unittest.main()

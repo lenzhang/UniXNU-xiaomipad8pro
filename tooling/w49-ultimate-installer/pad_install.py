@@ -548,6 +548,8 @@ class Install:
         self.poll = float(os.environ.get("PAD_INSTALL_POLL_SECONDS", "1"))
         self.boot_timeout = float(os.environ.get("PAD_INSTALL_BOOT_TIMEOUT", "240"))
         self.maint_timeout = float(os.environ.get("PAD_INSTALL_MAINT_TIMEOUT", "100"))
+        # A limit the operator set is the whole wait. The defaults only bound silence: see boot_limit and open_maintenance.
+        self.fixed_limits = {name for name in ("PAD_INSTALL_BOOT_TIMEOUT", "PAD_INSTALL_MAINT_TIMEOUT") if name in os.environ}
         self.reboot_min_uptime = int(os.environ.get("PAD_INSTALL_REBOOT_UPTIME", "240"))
         require(self.poll > 0 and self.boot_timeout > 0 and self.maint_timeout > 0 and self.reboot_min_uptime >= 0,
                 "Invalid polling or timeout settings")
@@ -983,12 +985,19 @@ printf '\nBOOT_LOGO_END\n'
         require(self.fb("boot", self.maint_image, timeout=120).returncode == 0,
                 "Maintenance RAM boot failed. Check fastboot.log.")
         deadline = time.monotonic() + self.maint_timeout
-        while time.monotonic() < deadline:
+        extended = "PAD_INSTALL_MAINT_TIMEOUT" in self.fixed_limits
+        while True:
+            if time.monotonic() >= deadline:
+                # A unit that left ABL is booting the image. Give a late shell what a macOS boot gets, once.
+                if extended or self.abl():
+                    raise Stop("Selected maintenance shell did not become ready")
+                extended, deadline = True, deadline + self.boot_timeout
+                self.log(f"Maintenance is not ready after {self.maint_timeout:g} s, and the unit has left ABL fastboot. "
+                         f"Waiting up to {self.boot_timeout:g} s more")
             if self.maintenance_ready():
                 self.extend_maintenance()
                 return
             time.sleep(self.poll)
-        raise Stop("Selected maintenance shell did not become ready")
 
     def extend_maintenance(self):
         result = self.ms("piano-maint idle 3600")
@@ -1545,6 +1554,21 @@ printf '\nBOOT_LOGO_END\n'
             self.check_boot_fastboot()
             time.sleep(min(max(1, self.poll), 5, remaining))
 
+    @staticmethod
+    def console_bytes(folder):
+        """What the USB console capture of this boot has written so far."""
+        return sum(path.stat().st_size for path in (folder / "console.stdout", *(folder / "console").glob("*-port0.txt"))
+                   if path.is_file())
+
+    def boot_limit(self, folder, deadline, seen):
+        """(deadline, console bytes) of a boot that has not answered SSH yet. A late boot is not a failed one: while the kernel
+        console still grows, the limit runs from its last output. A hung kernel falls silent, or the boot guard returns it to
+        ABL fastboot, which check_boot_fastboot reports. PAD_INSTALL_BOOT_TIMEOUT, when set, is the whole wait."""
+        if "PAD_INSTALL_BOOT_TIMEOUT" in self.fixed_limits:
+            return deadline, seen
+        size = self.console_bytes(folder)
+        return (deadline, seen) if size == seen else (time.monotonic() + self.boot_timeout, size)
+
     def monitor_boot(self, root, number, esp, previous, changes, *, manifest_matches, after_deploy):
         folder = root / f"boot-{number:02d}"
         retry_session = self.resume_identity if number == self.resume_number and root == self.run else None
@@ -1585,7 +1609,8 @@ printf '\nBOOT_LOGO_END\n'
                         captures.enter_context(self.capture_console(folder))
                         self.reboot_fastboot()
 
-                deadline = time.monotonic() + self.boot_timeout
+                deadline = notice = time.monotonic() + self.boot_timeout
+                console = 0
                 ssh_log = folder / "ssh.log"
                 self.shot(folder, "after-reboot")
                 while time.monotonic() < deadline:
@@ -1615,6 +1640,10 @@ printf '\nBOOT_LOGO_END\n'
                                 outcome = PENDING_LOGIN
                             break
                     time.sleep(self.poll)
+                    deadline, console = self.boot_limit(folder, deadline, console)
+                    if notice <= time.monotonic() < deadline:
+                        self.log(f"Boot {number}: no SSH yet, but the kernel console is active. Still waiting")
+                        notice = time.monotonic() + self.boot_timeout
                 self.check_boot_fastboot()
                 if outcome == "DEPLOYED" or (outcome in PASSED and not final_boot):
                     self.wait_for_boot_guard()
