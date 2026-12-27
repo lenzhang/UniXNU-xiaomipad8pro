@@ -11,10 +11,13 @@
 #include <memory>
 #include <mutex>
 
-/* The CPU's cache work has no meaning here. One test file is one program, so the definitions live in its header. */
+/* The CPU's cache work has no meaning here, but that it was asked for has. One test file is one program, so the definitions live in its
+ * header. */
+struct RigCacheCalls {std::map<const void *,std::vector<NativeAdrenoCacheOperation>> owned;std::vector<NativeAdrenoCacheOperation> physical;};
+inline RigCacheCalls rigCache;
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {*out={};return kIOReturnSuccess;}
-IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainOwnedPages(void *at,size_t,NativeAdrenoCacheOperation op) {rigCache.owned[at].push_back(op);return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t,size_t,NativeAdrenoCacheOperation op) {rigCache.physical.push_back(op);return kIOReturnSuccess;}
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t,bool) {return kIOReturnSuccess;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size_t,uint32_t *reset) {if(reset)*reset=0;return kIOReturnSuccess;}
 
@@ -56,7 +59,7 @@ struct RigSmmu {
 };
 
 struct SubmitRig {
-    enum : uint64_t {Va=0x800000,Bytes=0x40000};
+    enum : uint64_t {Va=0x800000,Bytes=0x40000,FreeVa=Va+Bytes,FreeBytes=0x10000};   /* FreeVa: nothing is mapped there */
     enum : uint32_t {Tag=uint32_t(Va>>8),Jobs=uint32_t(Bytes>>8)};   /* an IB's tag is Tag + n: n names the job */
     FakeCp cp;
     std::unique_ptr<RigSmmu> smmu=std::make_unique<RigSmmu>();
@@ -75,7 +78,7 @@ struct SubmitRig {
     {
         adreno830_ext_inflight=NativeAdrenoSubmitMaxExtInflight;   /* the installed value */
         CHECK(!tables.allocate(32*4096,40,true,32*4096));
-        CHECK(!NativeAdrenoPrepareSmmuMemory(&tables,32,40,Va,Bytes,0,Bytes/4096,&arena,&state,&visibility));
+        CHECK(!NativeAdrenoPrepareSmmuMemory(&tables,32,40,Va,Bytes+FreeBytes,0,(Bytes+FreeBytes)/4096,&arena,&state,&visibility));
         smmu->attach(arena,state);
         NativeAdrenoVmRegion lower={&tables,&arena,&state};
         CHECK(!vm.attach(&smmu->io,&smmu->context,&smmu->streams,&lower,nullptr,32,1000));

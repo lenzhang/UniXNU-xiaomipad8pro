@@ -780,11 +780,12 @@ int main()
         m.writes.clear();
         m.regs[0x9a]=1;
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess && !cp.secure() && !m.secure && cp.pwrupPatched());
-        CHECK(r.writeIndex()==12 && m.writes[0].reg==0x807 && m.writes[0].value==12 && m.writes[0].secure);
+        CHECK(r.writeIndex()==14+NativeAdrenoRingSwitchWords+NativeAdrenoRingYieldWords && m.mayLeave);
+        CHECK(m.writes[0].reg==0x807 && m.writes[0].value==12 && m.writes[0].secure && m.writes.back().reg==0x807 && !m.writes.back().secure);
         size_t gmem=0;for(auto &w:m.writes)gmem+=w.reg==0x8e09 && w.pipe==1 && !w.secure && w.value==0x0c000000;
         CHECK(gmem==1 && page[12]==77 && page[13]==49 && page[14]==60);
         for(uint32_t reg:{0x10bu,0x9bu,0x9cu,0x23b09u,0x23b0au,0x23b0bu})CHECK(writesTo(reg)==1);
-        const auto *tail=m.writes.data()+m.writes.size()-8;
+        const auto *tail=m.writes.data()+m.writes.size()-9;   /* the ring's first yield comes last */
         for(size_t i=0;i<8;++i)
             CHECK(tail[i].reg==ifpcgolden::Hwcg[i].offset && tail[i].value==ifpcgolden::Hwcg[i].value);
         CHECK(m.regs[ifpcgolden::P2sControl.offset]==ifpcgolden::P2sControl.value);

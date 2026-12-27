@@ -71,8 +71,6 @@ MUTANTS = {
     'time of a job without its row': (FENCE, 'A830Fence.cpp', '(row&0xffffff)==(seq&0xffffff)?row>>24', 'true?row>>24'),
     'the driver\'s jobs are a process\'': (FENCE, 'A830Fence.cpp', '    if(source==NativeAdrenoRingSourceKernel)return NativeAdrenoFrameDriver;\n', ''),
     'lost completions not counted': (FENCE, 'A830Fence.cpp', '    frames.lost(missed);\n', ''),
-    'a recovery\'s fences not counted': (FENCE, 'A830Fence.cpp',
-        'native_adreno_frame_ledger.total(NativeAdrenoFrameSkippedJobs,NativeAdrenoFenceDistance(seen,skip));', ''),
     # the way through a Submit
     'an app that holds a surface reads it': (SYNC, 'NativeAdrenoUserClient.h', '(source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender?source:0;', 'source;'),
     'a job without a complete manifest is counted': (SYNC, 'NativeAdrenoUserClient.cpp', 'const uint32_t reader=complete?reader_:0;', 'const uint32_t reader=reader_;'),

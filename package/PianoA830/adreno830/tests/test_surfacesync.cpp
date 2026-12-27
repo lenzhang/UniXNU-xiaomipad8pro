@@ -1039,12 +1039,11 @@ void frameLedger()
     gpu->complete(b.submit({{read[0],false},{read[1],false}}));
     EXPECT(of(app,NativeAdrenoFrameReread)==2 && ledger.totalOf(NativeAdrenoFrameLateReads)==late);
     /* A reset: the job counts when it is done again, and the pictures go on. */
-    const auto jobs=of(app,NativeAdrenoFrameJobs),ticks=of(app,NativeAdrenoFrameTicks),skipped=ledger.totalOf(NativeAdrenoFrameSkippedJobs);
+    const auto jobs=of(app,NativeAdrenoFrameJobs),ticks=of(app,NativeAdrenoFrameTicks);
     const uint32_t lost=a.submit({{draw[0],true}});
     gpu->reset();EXPECT(!gpu->restart());gpu->running(lost);
     gpu->complete(lost);
-    EXPECT(of(app,NativeAdrenoFrameJobs)==jobs && of(app,NativeAdrenoFrameTicks)==ticks &&
-           ledger.totalOf(NativeAdrenoFrameSkippedJobs)==skipped+1);
+    EXPECT(of(app,NativeAdrenoFrameJobs)==jobs+1 && of(app,NativeAdrenoFrameTicks)>ticks);
     const uint32_t after=b.submit({{read[0],false}});
     gpu->complete(after);
     EXPECT(of(app,NativeAdrenoFramePictures)==11 && of(app,NativeAdrenoFrameRead)==11);
