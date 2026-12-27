@@ -1,0 +1,75 @@
+Subject: k27: a one-shot Fastboot request, taken by the next orderly restart
+SPDX-License-Identifier: APSL-2.0
+
+machdep.piano_next_fastboot (root) asks for ABL Fastboot on the next orderly restart, for Piano Monitor's
+"Restart to Fastboot" through piano-power-settings. It uses ABL's restart reason (0057) and claims the restart
+(0069) as the console's "reset fastboot" does, so the systems the boot menu starts by default stay as they are.
+The request is in RAM only: a power-off, a thermal shutdown or a panic never carries it over.
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index a88511a..5e75555 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -731,6 +731,11 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_restart_started,
+     0, 0, sysctl_piano_restart_started, "I",
+     "piano: 1 once a restart or power-off has begun (write 1 before a restart reason of your own): the boot guard leaves it alone");
+ 
++/* Read by piano_reboot_kernel only after it has claimed the orderly shutdown. */
++extern int piano_next_fastboot;
++SYSCTL_INT(_machdep, OID_AUTO, piano_next_fastboot, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &piano_next_fastboot, 0, "Enter ABL Fastboot on the next orderly restart");
++
+ static int
+ sysctl_piano_psci_halt SYSCTL_HANDLER_ARGS
+ {
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 168c72b..37b8e1c 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -187,6 +187,9 @@ extern uint32_t cl_sparse_push_error;
+ #include <arm64/piano_halt_trace.h>
+ extern void piano_halt_orderly_enter(void);
+ extern void piano_boot_guard_orderly(int howto, int panic);
++/* k27 0203: the one-shot Fastboot request */
++extern int piano_next_fastboot;
++extern void piano_orderly_fastboot(void);
+ #endif
+ 
+ static int
+@@ -224,6 +227,10 @@ piano_reboot_kernel(int howto, char *message, bool thermal)
+ 	if (orderly) {
+ 		piano_halt_orderly_enter();
+ 		if (thermal) piano_halt_stage(PH_THERMAL);
++		/* k27 0203: taken once; a power-off drops it. The guard below then sees a restart that has begun and keeps the reason. */
++		if (os_atomic_xchg(&piano_next_fastboot, 0, acq_rel) && !thermal && !(howto & RB_HALT)) {
++			piano_orderly_fastboot();
++		}
+ 	}
+ 	piano_boot_guard_orderly(howto, (howto & RB_PANIC) != 0);
+ #endif
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 26a6c56..3fba51f 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1633,6 +1633,21 @@ piano_restart_started(void)
+ 	return piano_restart_is_started(&piano_restart_word) ? 1 : 0;
+ }
+ 
++int piano_next_fastboot;
++void piano_orderly_fastboot(void);
++
++void
++piano_orderly_fastboot(void)
++{
++	/* Same serialization as the console's orderly reset, with the kernel's
++	 * existing read-back and the guard's restart word. No selector write. */
++	piano_restart_begin("Fastboot", 1);
++	int err = piano_set_restart_reason(2, "Fastboot");
++	if (err) {
++		printf("Fastboot: restart reason not verified (%d)\n", err);
++	}
++}
++
+ /*
+  * k27 0080: piano-boot-guard-orderly (default 1; 0: the course before). reboot_kernel(), the reboot(2) path launchd takes for an
+  * orderly restart or power-off (Restart, Shut Down, shutdown, reboot), calls this before its sync. While the guard is still armed
