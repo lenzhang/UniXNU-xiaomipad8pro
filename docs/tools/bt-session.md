@@ -9,10 +9,10 @@ and any retry. Use SSH over the debug USB cable so the capture survives a Wi-Fi 
 ## Before the owner sits down
 
 Use the installed v13.1y12q daily image or a later installed daily with the same Bluetooth components verified below. The
-image needs the PianoBluetooth level-5 kernel path, the LE event-mask patch and the matching signed 26C5035r Path A runtime.
-The image recipe supplies the runtime and its trust-cache entries through `PAD_USERLAND=1` and `PIANO_BT_RUNTIME`. Verify on the
+image needs the PianoBluetooth level-5 kernel path and a desktop without the retired Path A runtime.
+The installed `bluetoothd` and `BlueTool` run unchanged. Verify on the
 running tablet from the Mac over the existing root SSH harness. Capture files belong under the main checkout's ignored
-`private/` directory. [Daily status](../STATUS.md) · [Path A runtime](../../tooling/native/piano-bluetooth/README.md)
+`private/` directory. [Daily status](../STATUS.md) · [Bluetooth host tools](../../tooling/native/piano-bluetooth/README.md)
 
 ```bash
 export BT_SESSION_SSH="$HOME/piano-harness/bin/tsudo"
@@ -22,9 +22,8 @@ CAP=tooling/native/bt-session-capture.sh
 btroot() (set -o pipefail; "$BT_SESSION_SSH" --raw "$1" 2>&1 | python3 "$REDACT_WIFI")
 ```
 
-With `piano-bt-delay=60`, PianoBluetooth starts bringup after a 60-second delay. The Path A startup job then replaces
-the stock `bluetoothd` with the patched daemon. During that restart, launchd can briefly report `spawn scheduled`
-and the LE mask counter can still be zero.
+PianoBluetooth publishes the radio once its first bring-up has ended, and the installed `bluetoothd` starts from that. Until then
+launchd can report `spawn scheduled` and the LE mask counter can still be zero.
 
 The read-only preflight polls for host readiness, a running `bluetoothd` with a PID, and a positive LE mask patch counter.
 It waits up to 90 seconds by default and records the elapsed settle time and status in the redacted `preflight.txt`

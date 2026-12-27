@@ -99,9 +99,7 @@ class ManifestAudit(unittest.TestCase):
                     plist_bytes[path] = data
         check_duplicates(jobs)
 
-        # Bluetooth ships as a pinned, opt-in runtime outside the TOML plans.
-        bluetooth = Path('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist')
-        self.assertEqual(checked_job(bluetooth, jobs[bluetooth])[0], '/usr/local/libexec/piano-bluetooth-start')
+        self.assertNotIn(Path('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist'), jobs)
 
         manifests = [path for path in paths if path.match('userland*.toml')]
         self.assertIn(Path('configs/userland.toml'), manifests)

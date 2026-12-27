@@ -61,7 +61,6 @@ READERS = (
     ('piano-policy-lid-sleep-ac', 'package/PianoPolicy/PianoPolicy.cpp',
      'bootArg("piano-policy-lid-sleep-ac", 0)'),
     ('piano-audio-duplex-hold', 'package/PianoAudio/PianoAudio.cpp', 'bootArg("piano-audio-duplex-hold", 0)'),
-    ('piano-bt-esco-hci', 'package/PianoBluetooth/PianoBluetooth.cpp', 'bootArg("piano-bt-esco-hci", 0) == 1 ? 1 : 0'),
     ('piano-dpu-smmu', 'package/PianoDpu/PianoDpu.cpp', 'bootArg("piano-dpu-smmu", 3)'),
     ('piano-wifi-cal', 'package/PianoWifi/PianoWifi.cpp', 'bootArg("piano-wifi-cal", kCalDefault) == 1'),
     ('piano-thermal-sleep-mask', 'package/PianoThermal/PianoThermal.cpp', 'bootArg("piano-thermal-sleep-mask", 0)'),
@@ -172,12 +171,8 @@ class CatBWave2Args(unittest.TestCase):
                          'the 10-bit lane is machdep.piano_video_enc_10bit (a sysctl, default 0): never a line token')
         self.assertIn('piano-video-vt', self.names, 'the VT transport (piano-video-vt=1) must stay for the encoder')
         self.assertEqual(self.names.get('piano-video'), ['6'], 'the encoder readiness gate (piano-video=6) must stay')
-        # bt 2026-12-02 (the HFP daily gap): the merged SCO splitter runs only with the switch on
-        # (PianoBluetooth.cpp flushRx gates H4ScoSplitter.feed on qbt_bt_esco_hci == 1), so the wave-2
-        # line must carry exactly =1; the opt-in wideband detection (piano-bt-wbs) stays OFF the line
-        # (default 0, byte-identical, live-unverified) — machdep.piano_bt_wbs is its runtime switch.
-        self.assertEqual(self.names.get('piano-bt-esco-hci'), ['1'],
-                         'piano-bt-esco-hci only as =1 (the HFP SCO splitter gate)')
+        # The voice path over HCI is the only one since the stock Bluetooth daemon runs: its switch is gone.
+        self.assertNotIn('piano-bt-esco-hci', self.names)
         self.assertNotIn('piano-bt-wbs', self.names,
                          'piano-bt-wbs is the byte-identical opt-in (machdep.piano_bt_wbs at run time), never a wave-2 token')
 

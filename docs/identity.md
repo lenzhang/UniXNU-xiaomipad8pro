@@ -304,9 +304,10 @@ these classes, no executable of the Mac read for this does, and the kernel colle
 Left, with reasons: symptomsd-diag's Wi-Fi address wait. Its sandbox refuses every property MobileGestalt reads for it
 (`mac-address-wifi0`, `local-mac-address`), so the IONetworkController match can never finish early; a Mac waits there too. And the Wi-Fi
 vendor (5 s, three times, for an `AppleOLYHAL` after a `centauri` service with `ModuleVendor`, a string the Mac's Wi-Fi driver puts on
-its `centauri` node): only Apple's BlueTool asks it at boot, before the piano Bluetooth runtime replaces it (the controller comes up
-after `piano-bt-delay`, not after BlueTool); answering would mean a `centauri` node, which the Mac's Centauri booter, updater and
-personalization code act on, or a class named after Apple's Wi-Fi HAL, i.e. claiming Apple's Wi-Fi hardware.
+its `centauri` node): only Apple's BlueTool asks it, and since it prepares the controller itself (2026-12-27) that wait is part of every Bluetooth
+start and stop. ARMPlatformStandIn therefore has an `AppleOLYHAL` with `vendor-id` "Qualcomm" and nothing else
+(`package/ARMPlatformStandIn/WifiVendorStandIn.cpp`), not a `centauri` node, which the Mac's Centauri booter, updater and
+personalization code act on.
 
 **The boot's check:** `ioreg -p IODeviceTree -n chosen -r -d 1 | grep -E 'syscfg-v2-data|mac-address-wifi0'` shows both; in `log
 show` of a launch window no `giving up waiting for match` and no `Unable to read diagnostic data from service`, but `syscfg is not

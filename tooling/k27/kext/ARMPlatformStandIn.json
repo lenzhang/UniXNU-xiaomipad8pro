@@ -22,6 +22,14 @@
     "com.apple.kpi.libkern": "18.0.0"
   },
   "personalities": {
+    "AppleOLYHAL": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "AppleOLYHAL",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "AppleOLYHAL",
+      "vendor-id": "Qualcomm"
+    },
     "AppleDiagnosticDataAccessReadOnly": {
       "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
       "IOClass": "AppleDiagnosticDataAccessReadOnly",

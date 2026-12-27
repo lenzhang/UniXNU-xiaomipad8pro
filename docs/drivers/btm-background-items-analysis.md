@@ -75,7 +75,7 @@ retired Core Image compatibility agent, which is still installed with `Disabled 
 | `tooling/native/piano-wifi-join/com.unixnu.piano-wifi-join.plist` | `/Library/LaunchDaemons/com.unixnu.piano-wifi-join.plist` | `com.unixnu.piano-wifi-join` | `/usr/local/libexec/piano-wifi-join` | W; on |
 | `tooling/userland/piano-airportd-kick/com.unixnu.piano-airportd-kick.plist` | `/Library/LaunchDaemons/com.unixnu.piano-airportd-kick.plist` | `com.unixnu.piano-airportd-kick` | `/bin/sh /usr/local/libexec/piano-airportd-kick` | S; on |
 
-The optional [Bluetooth source plist](../../tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist)
+The optional Bluetooth source plist
 has label `com.unixnu.piano-bluetooth-path1`, destination
 `/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist`, and argv
 `/usr/local/libexec/piano-bluetooth-start`. `stage.py:add_bluetooth_runtime` adds it only with a verified

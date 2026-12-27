@@ -33,8 +33,7 @@ staging = "/private/var/piano/userland"
 # `stage.py --live DIR --carry <copy of /private/var/piano/userland>` (docs/userland.md section 7). --live refuses to build
 # without --carry (or an explicit --no-carry), so a routine update never prunes them. A unit built by the plan with the same
 # name (PIANO_CAMERA_PACKAGE's piano-camera-apps, a --gpu-bundle or --hal-bundle unit) replaces the carried rows.
-addons = ["gpu-nativeadrenometal", "gpu-nativeadrenometal6", "piano-camera-apps", "audio-pianomicns", "piano-v131-diagnostics",
-          "piano-bluetooth-path1"]   # the last: PIANO_BT_RUNTIME rebuilds it, else carried
+addons = ["gpu-nativeadrenometal", "gpu-nativeadrenometal6", "piano-camera-apps", "audio-pianomicns", "piano-v131-diagnostics"]
 
 # Explicit opt-in for already verified B-TC code under this worktree's out/.
 # stage.py preserves the seals and installs each bundle under /Applications.

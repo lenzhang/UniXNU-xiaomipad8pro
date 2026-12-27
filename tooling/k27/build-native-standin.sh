@@ -8,6 +8,7 @@
 # NvramIdentityStandIn.cpp: the unit's MLB and ROM from the device tree into NVRAM, once per boot (docs/identity.md section 11);
 # the second class here with an object (matched on IOResources), no hardware. Its decision logic is package/include/
 # PianoUnitIdentity.h, whose host test runs before the kext is compiled.
+# WifiVendorStandIn.cpp: the Wi-Fi module's maker, which BlueTool waits 5 s for at each start and stop of the Bluetooth controller.
 # SepManagerStandIn.cpp: AppleSEPManager's classes and endpoint lookup for the collection's AppleCredentialManager, which
 # LocalAuthentication needs for every credential context (onepluspad-2pro-macos b8a33ad's shape; with acm_fastsim=1 on the boot
 # line the Enclave-wait path it satisfies never runs).
@@ -24,5 +25,5 @@ flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=
 python3 "$D/tooling/k27/build-native-kext.py" ARMPlatformStandIn "$D/package/ARMPlatformStandIn/ARMPlatformStandIn.cpp" \
   "$D/package/ARMPlatformStandIn/UsbCableKeys.cpp" "$D/package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp" \
   "$D/package/ARMPlatformStandIn/DiagnosticDataStandIn.cpp" "$D/package/ARMPlatformStandIn/NvramIdentityStandIn.cpp" \
-  "$D/package/ARMPlatformStandIn/SepManagerStandIn.cpp" \
+  "$D/package/ARMPlatformStandIn/SepManagerStandIn.cpp" "$D/package/ARMPlatformStandIn/WifiVendorStandIn.cpp" \
   --obj "${K27_OBJ:-k27-native-obj}"

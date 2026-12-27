@@ -16,21 +16,8 @@ NATIVE = Path(__file__).resolve().parents[1]
 CAPTURE = NATIVE / "bt-session-capture.sh"
 MAC = bytes.fromhex("02 12 34 56 78 9a")
 MASK_LINE = "bt-lemask1: LE event mask 000000000000101f -> 000000000000185f"
-STAGED = "/private/var/piano/bluetooth-path1"
 TRACE_DIR = "/private/var/root/Library/Logs/Bluetooth"
-JOBS = ("com.unixnu.piano-bluetooth-path1", "com.apple.BlueTool", "com.apple.bluetoothd")
-RUNTIME = {
-    "bin/bluetoothd": "/usr/sbin/bluetoothd",
-    "bin/BlueTool": "/usr/sbin/BlueTool",
-    "bin/PianoBluetooth.runtime": "/usr/sbin/PianoBluetooth.runtime",
-    "lib/QcaBTType0.dylib": "/usr/lib/QcaBTType0.dylib",
-}
-HELPERS = (
-    "/usr/local/libexec/piano-bluetooth-start",
-    "/usr/local/libexec/piano-bt-runtime-mount",
-    "/usr/local/libexec/piano-bt-probe",
-    "/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist",
-)
+JOBS = ("com.apple.BlueTool", "com.apple.bluetoothd")
 REDACTOR = """\
 import os, re, sys
 
@@ -65,13 +52,7 @@ def mock_reads(counter, daemon):
         "/usr/sbin/ioreg -p IODeviceTree -r -n bluetooth -d 1 -l -w0": (
             '    "transport-encoding" = <01000000>\n    "transport-speed" = <00d43000>'
         ),
-        "/usr/bin/shasum -a 256 -c runtime.sha256": "\n".join(f"{name}: OK" for name in RUNTIME),
-        "/bin/ls -l " + " ".join(HELPERS): "\n".join(f"-rwxr-xr-x 1 root wheel 1 {path}" for path in HELPERS),
-        "/sbin/mount": (
-            f"{STAGED}/bin on /usr/sbin (bindfs, local, read-only, union)\n"
-            f"{STAGED}/lib on /usr/lib (bindfs, local, read-only, union)"
-        ),
-        "/usr/local/libexec/piano-bt-probe --status": "piano-bt-path1 probe: default_object=1 power=1",
+        "/sbin/mount": "/dev/disk1s1 on / (apfs, sealed, local, read-only)",
         "/usr/sbin/system_profiler -timeout 12 SPBluetoothDataType": (
             f"Bluetooth:\n      Bluetooth Controller:\n          Address: {MAC.hex(':')}\n          State: On\n"
             "          Network: synthetic-network"
@@ -81,7 +62,6 @@ def mock_reads(counter, daemon):
         "/usr/bin/defaults read com.apple.MobileBluetooth.debug": "{\n    HCIFileTraces = 0;\n}",
         f"/bin/ls -lt {TRACE_DIR}/": "total 0",
     }
-    reads.update({f"/usr/bin/cmp {source} {mounted}": "" for source, mounted in RUNTIME.items()})
     for job in JOBS:
         # Finished startup jobs are valid. Nested fields are not the service's state or PID.
         status = daemon if job == "com.apple.bluetoothd" else "\tstate = exited"
@@ -129,7 +109,6 @@ def mock_ssh():
     )
     source = re.sub(r"(?m)^([ \t]*)(/[a-z][\w/.-]*)", r"\1mock_read \2", source)
     source = re.sub(r"(?m)^([ \t]*)mock_read (/usr/bin/(?:awk|grep|tr))\b", r"\1\2", source)
-    source = source.replace(f"cd {STAGED} &&", "cd . &&")
     if mode == "incomplete":
         source = source.replace("'@@ end' BT_PREFLIGHT_DONE", "'@@ end'")
     result = subprocess.run(["/bin/bash", "-c", fixture + source], cwd=directory)

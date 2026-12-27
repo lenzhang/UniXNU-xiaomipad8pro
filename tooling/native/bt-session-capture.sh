@@ -94,27 +94,12 @@ printf '%s\n' '@@ service'
 printf '%s\n' '@@ adt'
 /usr/sbin/ioreg -p IODeviceTree -r -n bluetooth -d 1 -l -w0 |
     /usr/bin/grep -E 'transport-(encoding|speed)'
-printf '%s\n' '@@ runtime'
-(
-    cd /private/var/piano/bluetooth-path1 &&
-    /usr/bin/shasum -a 256 -c runtime.sha256 &&
-    /usr/bin/cmp bin/bluetoothd /usr/sbin/bluetoothd &&
-    /usr/bin/cmp bin/BlueTool /usr/sbin/BlueTool &&
-    /usr/bin/cmp bin/PianoBluetooth.runtime /usr/sbin/PianoBluetooth.runtime &&
-    /usr/bin/cmp lib/QcaBTType0.dylib /usr/lib/QcaBTType0.dylib &&
-    printf '%s\n' 'staged and mounted runtime match'
-)
-printf '%s\n' '@@ helpers'
-/bin/ls -l /usr/local/libexec/piano-bluetooth-start /usr/local/libexec/piano-bt-runtime-mount \
-    /usr/local/libexec/piano-bt-probe /Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist
 printf '%s\n' '@@ mount'
 /sbin/mount | /usr/bin/grep -E 'on /usr/(sbin|lib) '
 printf '%s\n' '@@ launchd'
-for job in com.unixnu.piano-bluetooth-path1 com.apple.BlueTool com.apple.bluetoothd; do
+for job in com.apple.BlueTool com.apple.bluetoothd; do
     launchd_status "$job"
 done
-printf '%s\n' '@@ probe'
-/usr/local/libexec/piano-bt-probe --status
 printf '%s\n' '@@ profiler'
 /usr/sbin/system_profiler -timeout 12 SPBluetoothDataType
 printf '%s\n' '@@ lemask-log'
