@@ -15,4 +15,5 @@ UniXNU-sheng at `0eea3a2`):
 The historical licences remain in `LICENSES/`. Those patchers, user-space
 replacements, the runtime builder, mount helper and boot script have been
 removed. The probe is separate UniXNU-piano code, copyright (c) 2026 Leo Zhang,
-BSD-2-Clause-Patent.
+BSD-2-Clause-Patent, with the commands listed in `NOTICE-btdiag.md` adapted from
+yzddmr6/onepluspad-2pro-macos.

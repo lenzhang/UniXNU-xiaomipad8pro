@@ -7,8 +7,7 @@
    SerialNumber and LocationID, either byte order; the Product fallback; the address shape for a log line), bounds, the keyboard
    usage table against the test peer's keymap (mirrored below), the interrupt-report decoder and the text escaping.
    probe.m's own registry matcher (dictNames) on property dictionaries shaped as 27.3 bluetoothd's IOHIDUserDevice.
-2. The real probe.m, signed ad hoc without entitlements: every new mode's argument errors exit 2 before any framework call, and
-   --hid-watch (IOKit only) completes on this Mac for an address no device has. No mode that pages, pairs or scans is run here.
+2. test-probe-commands.py runs the probe itself.
 """
 import os
 import platform
@@ -128,7 +127,8 @@ class ProbeUtilTests(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(self.run_util('parse', '0A-1B-2C-3D-4E-5F'), '0a-1b-2c-3d-4e-5f 4e-5f')
         self.assertEqual(self.run_util('parse', '0a:1b:2c:3d:4e:5f'), '0a-1b-2c-3d-4e-5f 4e-5f')
-        for bad in ('0A-1B-2C-3D-4E-5', '0A-1B-2C-3D-4E-5F9', '0A-1B:2C-3D-4E-5F', 'G0-1B-2C-3D-4E-5F', '0A.1B.2C.3D.4E.5F', ''):
+        self.assertEqual(self.run_util('parse', '0A1B2C3D4E5F'), '0a-1b-2c-3d-4e-5f 4e-5f')
+        for bad in ('0A1B2C3D4E5', '0A1B2C3D4E5G', '0A-1B-2C-3D-4E-5', '0A-1B-2C-3D-4E-5F9', '0A-1B:2C-3D-4E-5F', 'G0-1B-2C-3D-4E-5F', '0A.1B.2C.3D.4E.5F', ''):
             self.assertEqual(self.run_util('parse', bad), 'bad', bad)
 
     def test_find_and_match(self):
@@ -249,7 +249,7 @@ class ProbeMatcherTests(unittest.TestCase):
         sdk = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], check=True, capture_output=True, text=True).stdout.strip()
         subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-isysroot', sdk, '-O1', '-Wall', '-Wno-unused-function',
                         '-Wno-deprecated-declarations', '-fobjc-arc', '-fblocks', '-I', str(HERE), '-framework', 'Foundation',
-                        '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth', '-framework', 'IOKit', str(src), '-o', str(cls.exe)],
+                        '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth', '-framework', 'CoreAudio', '-framework', 'IOKit', str(src), '-o', str(cls.exe)],
                        check=True, timeout=300)
 
     @classmethod
@@ -294,88 +294,6 @@ class ProbeMatcherTests(unittest.TestCase):
 
     def test_nothing_names_it(self):
         self.assertEqual(self.match(self.BASE), 'none')
-
-
-class ProbeBinaryTests(unittest.TestCase):
-    """The probe itself, ad hoc signed without entitlements: argument errors and the IOKit-only mode."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix='bt-probe-bin ')
-        cls.exe = Path(cls.tmp.name) / 'piano-bt-probe'
-        sdk = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], check=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-target', 'arm64e-apple-macos27.0', '-isysroot', sdk, '-O2', '-Wall',
-                        '-Wextra', '-Werror', '-Wno-deprecated-declarations', '-fstack-protector-strong', '-fobjc-arc', '-fblocks',
-                        '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth', '-framework', 'IOKit',
-                        str(HERE / 'probe.m'), '-o', str(cls.exe)], check=True, timeout=300)
-        subprocess.run(['codesign', '--force', '--sign', '-', str(cls.exe)], check=True, capture_output=True, timeout=60)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
-
-    def probe(self, *args, timeout=60):
-        return subprocess.run([str(self.exe), *args], capture_output=True, text=True, timeout=timeout)
-
-    def test_argument_errors_exit_before_any_framework_call(self):
-        for args in (('--pair',), ('--pair', '0A-1B-2C-3D-4E-5F'), ('--pair', '0A-1B-2C-3D-4E-5F', '4'),
-                     ('--pair', 'bad', '30'), ('--unpair', '0A-1B-2C-3D-4E-5'), ('--unpair', '0A-1B-2C-3D-4E-5F', 'x'),
-                     ('--paired', 'bad'), ('--paired', '0A-1B-2C-3D-4E-5F', 'x'), ('--hid-connect', '0A-1B-2C-3D-4E-5F', '30', 'seize'),
-                     ('--hid-connect', '0A-1B-2C-3D-4E-5F', '121'), ('--hid-watch', '0A-1B-2C-3D-4E-5F', '301'),
-                     ('--hid-watch', '0A-1B-2C-3D-4E-5F'), ('--le-pair', 'bad', '30'), ('--le-pair', '0A-1B-2C-3D-4E-5F', '200'),
-                     ('--le-read', '0A-1B-2C-3D-4E-5F', '30'), ('--hid-watch', 'entry=0x', '30'),
-                     ('--hid-watch', 'entry=0xzz', '30'), ('--hid-watch', 'entry=0x10', '0'),
-                     ('--hid-watch', '0A-1B-2C-3D-4E-5F', '30', 'product='), ('--hid-watch', '0A-1B-2C-3D-4E-5F', '30', 'name=x'),
-                     ('--hid-watch', 'entry=0x10', '30', 'product=x'), ('--hid-watch', '0A-1B-2C-3D-4E-5F', '30', 'product=' + 'x' * 65),
-                     ('--hid-watch', '0A-1B-2C-3D-4E-5F', '30', 'product=x', 'y')):
-            r = self.probe(*args)
-            self.assertEqual(r.returncode, 2, args)
-            self.assertEqual(r.stdout, '', args)
-            self.assertIn('usage: piano-bt-probe --status', r.stderr, args)
-            self.assertIn('--hid-connect ADDR SECONDS', r.stderr, args)
-
-    def test_hid_watch_runs_on_this_mac(self):
-        # IOKit only; 02-00-00-00-00-01 names no device here, so nothing is opened. Exit 4 = no input values.
-        r = self.probe('--hid-watch', '02-00-00-00-00-01', '5', timeout=60)
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        lines = r.stdout.splitlines()
-        self.assertEqual(lines[0], 'piano-bt-path1 hid-watch: started=1 seconds=5 by=address')
-        self.assertTrue(lines[-1].startswith('piano-bt-path1 hid-watch: complete=1 armed=1 devices=0 opened=0 refused=0 '), lines[-1])
-        fields = dict(f.split('=', 1) for f in lines[-1].split(': ', 1)[1].split())
-        self.assertEqual(fields['text'], '')
-        self.assertGreaterEqual(float(fields['idle_start_ms']), 0)  # IOHIDSystem's HIDIdleTime is readable here
-        self.assertEqual(fields['fallback'], '0')                    # the target names no IOHIDDevice: no Product fallback
-        self.assertTrue(lines[-1].endswith(' fallback=0 bt_hid_seen=%s' % fields['bt_hid_seen']), lines[-1])
-        fb = [l for l in lines if l.startswith('piano-bt-path1 hid-watch: fallback=0 ')]
-        self.assertEqual(len(fb), 1, lines)
-        # The fallback's name source depends on this Mac, not on the probe: skipped when no Bluetooth HID device exists;
-        # unauthorized when the responsible process has no Bluetooth TCC grant; bluetooth-unnamed when the ad hoc binary
-        # inherits a grant but IOBluetooth has no cached name for the target address (still no candidate). All keep
-        # fallback=0 with zero matching candidates.
-        fallback = dict(f.split('=', 1) for f in fb[0].split(': ', 1)[1].split())
-        self.assertRegex(fb[0], r'name_source=(skipped|unauthorized|bluetooth-unnamed) ')
-        self.assertEqual(fallback.get('candidates'), '0', fb[0])
-        if fallback['name_source'] != 'skipped':
-            self.assertEqual(fallback.get('name'), 'none', fb[0])
-        for other in (l for l in lines if 'bt_hid_other=1' in l):   # a Mac with Bluetooth HID devices lists them, no address
-            self.assertRegex(other, r' name=\S+ serial_form=\S+ serial_tail=\S+$')
-
-    def test_hid_watch_with_a_product_name(self):
-        r = self.probe('--hid-watch', '02-00-00-00-00-01', '5', 'product=No-Such-Device-Here', timeout=60)
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        lines = r.stdout.splitlines()
-        self.assertEqual(lines[0], 'piano-bt-path1 hid-watch: started=1 seconds=5 by=address')
-        self.assertIn(' fallback=0 bt_hid_seen=', lines[-1])
-        fb = [l for l in lines if l.startswith('piano-bt-path1 hid-watch: fallback=0 ')]
-        self.assertEqual(len(fb), 1, lines)
-        self.assertRegex(fb[0], r'name_source=(skipped|argument) ')
-
-    def test_hid_watch_by_entry(self):
-        r = self.probe('--hid-watch', 'entry=0x1', '5', timeout=60)  # no IOHIDDevice has registry entry ID 1
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        lines = r.stdout.splitlines()
-        self.assertEqual(lines[0], 'piano-bt-path1 hid-watch: started=1 seconds=5 by=entry')
-        self.assertTrue(lines[-1].startswith('piano-bt-path1 hid-watch: complete=1 armed=1 devices=0 opened=0 '), lines[-1])
 
 
 if __name__ == '__main__':

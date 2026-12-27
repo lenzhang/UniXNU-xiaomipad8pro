@@ -31,6 +31,7 @@ class BoardRuntime(unittest.TestCase):
         self.assertIn('launchd environment: PIANO_DC_WAIT\n', result.stdout)
         self.assertIn('piano-wifi-supplicant [on]', result.stdout)
         self.assertIn('piano-mic-probe [on]', result.stdout)
+        self.assertIn('piano-bt-probe [on]', result.stdout)
 
     def test_default_uses_the_existing_manifest(self):
         plain = self.cli()

@@ -21,15 +21,16 @@ static inline int pbp_hex(int c)
     return -1;
 }
 
-/* XX-XX-XX-XX-XX-XX or XX:XX:XX:XX:XX:XX (one separator kind throughout), most significant octet first. */
+/* XX-XX-XX-XX-XX-XX, XX:XX:XX:XX:XX:XX (one separator kind throughout) or XXXXXXXXXXXX, most significant octet first. */
 static inline int pbp_parse_addr(const char *text, uint8_t out[6])
 {
-    if (!text || strlen(text) != 17) return 0;
+    const size_t length = text ? strlen(text) : 0;
+    if (length != 17 && length != 12) return 0;
     const char sep = text[2];
-    if (sep != '-' && sep != ':') return 0;
-    for (int i = 0; i < 6; i++) {
-        int hi = pbp_hex((unsigned char)text[3 * i]), lo = pbp_hex((unsigned char)text[3 * i + 1]);
-        if (hi < 0 || lo < 0 || (i < 5 && text[3 * i + 2] != sep)) return 0;
+    if (length == 17 && sep != '-' && sep != ':') return 0;
+    for (int i = 0, step = length == 17 ? 3 : 2; i < 6; i++) {
+        int hi = pbp_hex((unsigned char)text[step * i]), lo = pbp_hex((unsigned char)text[step * i + 1]);
+        if (hi < 0 || lo < 0 || (step == 3 && i < 5 && text[3 * i + 2] != sep)) return 0;
         out[i] = (uint8_t)(hi << 4 | lo);
     }
     return 1;

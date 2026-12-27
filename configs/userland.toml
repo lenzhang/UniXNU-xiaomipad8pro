@@ -1077,6 +1077,17 @@ dest = "/usr/local/libexec/piano-first-login"
 mode = "0755"
 
 [[unit]]
+name = "piano-airdrop-defaults"
+about = "once a boot: AirDrop's pairing codes (PINPairingAirDrop in /Library/Preferences/com.apple.Sharing) are off unless somebody set them, so a device of the same Apple Account is recognized by the account's certificate; a value that is there stands, other keys stay (tooling/userland/airdrop)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/airdrop/piano-airdrop-defaults.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-airdrop-defaults"
+mode = "0755"
+
+[[unit]]
 name = "piano-airplay-420"
 about = "PianoHelper merges four system AirPlay preferences at boot and on a script upgrade. The Iris encoder sends 4:2:0. Set senderSupports4k60444 to integer 0 and keep receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices false. Preserve all other keys in /Library/Preferences/com.apple.airplay."
 default_on = true

@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026 Leo Zhang. All rights reserved. */
+/* --power, --connect, --le-connect, --tone and the connection steps of --pair and --unpair are adapted from
+ * yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 userland/bt-probe/erhai-bt-probe.m,
+ * Copyright (c) 2026 Leo Zhang and yzddmr6 (NOTICE-btdiag.md). */
 /* Bounded discovery; no remote-name request or keys. Two bounded connection modes reach only the harness's own Mac
  * (docs/drivers/bluetooth.md 8.5): --le-read connects to a peripheral advertising the LE test service below (le-test/le-peripheral.m),
  * reads its value and writes one back; --classic-sdp pages the one address it is given and runs an SDP query. Neither pairs or bonds,
@@ -12,19 +15,31 @@
  * IOHIDDevice macOS creates, or wait for the peer's own connection, or open the HID L2CAP PSMs 0x11/0x13 directly and decode the
  * reports), --hid-watch (IOKit: the input values of that device's IOHIDDevices and IOHIDSystem's HIDIdleTime; when no IOHIDDevice
  * names the address, the one Bluetooth IOHIDDevice whose Product is the device's name), and
- * --le-pair ADDRESS SECONDS (--le-pair with the peripheral's address checked when CoreBluetooth reports one). */
+ * --le-pair ADDRESS SECONDS (--le-pair with the peripheral's address checked when CoreBluetooth reports one).
+ * For a device of the user's own (docs/drivers/bluetooth.md 8.10): --power (the controller, as the Bluetooth switch does),
+ * --connect (a paired device, with its stored key), --le-connect (the LE peripheral whose name or identifier contains the text:
+ * reads what is readable and holds the link longer than ATT's 30 s) and --tone (a sine to a Bluetooth output). They name a device
+ * by its last two octets at most too. */
+#import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <objc/message.h>
+#include <math.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "probe-util.h"
+
+extern char **environ;
+extern int IOBluetoothPreferenceGetControllerPowerState(void);
+extern void IOBluetoothPreferenceSetControllerPowerState(int state);
 
 @interface PianoBtProbe : NSObject <CBCentralManagerDelegate>
 @property(nonatomic, strong) CBCentralManager *central;
@@ -36,6 +51,7 @@
 @property(nonatomic) BOOL classicStarted;
 @property(nonatomic) BOOL classicComplete;
 @property(nonatomic) IOReturn classicError;
+@property(nonatomic, strong) NSMutableSet<NSString *> *classicSeen;
 @property(nonatomic) NSUInteger classicDaemonStops;   /* completions that are not our own stop: the daemon ended a search */
 @end
 #define LE_TEST_SERVICE @"5484D96C-B44C-4777-BFD1-8AFE8D8B5795"
@@ -51,6 +67,21 @@ static double msSince(NSDate *t0) { return t0 ? -[t0 timeIntervalSinceNow] * 100
 enum { kHciInquiryCmds, kHciInquiryRejects, kHciInquiryStatus, kHciInquiryCompletes, kHciClassicResults, kHciPages, kHciPageRejects,
        kHciPageStatus, kHciConnected, kHciConnectFails, kHciConnectStatus, kHciConnectRequests, kHciCount };
 typedef struct { bool ok; long long v[kHciCount]; } HciCounters;
+static bool readCounters(const char *const keys[], int count, long long v[])
+{
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBluetooth"));
+    if (!service) return false;
+    bool ok = true;
+    for (int i = 0; i < count; ++i) {
+        CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+        CFTypeRef value = key ? IORegistryEntryCreateCFProperty(service, key, NULL, 0) : NULL;
+        if (!value || CFGetTypeID(value) != CFNumberGetTypeID() || !CFNumberGetValue(value, kCFNumberLongLongType, &v[i])) ok = false;
+        if (value) CFRelease(value);
+        if (key) CFRelease(key);
+    }
+    IOObjectRelease(service);
+    return ok;
+}
 static HciCounters hciCounters(void)
 {
     static const char *const keys[kHciCount] = {"piano-bt-radio-inquiry-starts", "piano-bt-radio-inquiry-rejects",
@@ -58,17 +89,7 @@ static HciCounters hciCounters(void)
         "piano-bt-radio-page-rejects", "piano-bt-radio-page-status", "piano-bt-radio-connected", "piano-bt-radio-connect-fails",
         "piano-bt-radio-connect-status", "piano-bt-radio-connect-requests"};
     HciCounters c = {.ok = false};
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBluetooth"));
-    if (!service) return c;
-    c.ok = true;
-    for (int i = 0; i < kHciCount; ++i) {
-        CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
-        CFTypeRef value = key ? IORegistryEntryCreateCFProperty(service, key, NULL, 0) : NULL;
-        if (!value || CFGetTypeID(value) != CFNumberGetTypeID() || !CFNumberGetValue(value, kCFNumberLongLongType, &c.v[i])) c.ok = false;
-        if (value) CFRelease(value);
-        if (key) CFRelease(key);
-    }
-    IOObjectRelease(service);
+    c.ok = readCounters(keys, kHciCount, c.v);
     return c;
 }
 /* The counters of the window [before, now]; waits out one registry refresh first. A kext without them prints hci_counters=0. */
@@ -90,6 +111,34 @@ static void printHci(const char *mode, HciCounters before, bool inquiry)
                "hci_connect_fails=%lld hci_connect_status=0x%02llx hci_connect_requests=%lld\n", mode, D(kHciPages), D(kHciPageRejects),
                (unsigned long long)now.v[kHciPageStatus], D(kHciConnected), D(kHciConnectFails),
                (unsigned long long)now.v[kHciConnectStatus], D(kHciConnectRequests));
+#undef D
+}
+/* The LE link's side of the driver (docs/drivers/bluetooth.md 8.5): did the controller report the length change and the PHY update,
+ * or did the driver complete the link. */
+enum { kLeConnections, kLeLengthChanges, kLePhyUpdates, kLeReadySynth, kLeMasks, kLeMasksPatched, kLeMaskFrom, kLeMaskTo, kLeCount };
+typedef struct { bool ok; long long v[kLeCount]; } LeCounters;
+static LeCounters leCounters(void)
+{
+    static const char *const keys[kLeCount] = {"piano-bt-h4-le-connections", "piano-bt-h4-le-length-changes",
+        "piano-bt-h4-le-phy-updates", "piano-bt-h4-le-ready-synth", "piano-bt-h4-le-masks", "piano-bt-h4-le-masks-patched",
+        "piano-bt-h4-le-mask-from", "piano-bt-h4-le-mask-to"};
+    LeCounters c = {.ok = false};
+    c.ok = readCounters(keys, kLeCount, c.v);
+    return c;
+}
+static void printLe(const char *mode, LeCounters before)
+{
+    if (before.ok) [NSThread sleepForTimeInterval:6.0];   /* one registry refresh, as printHci */
+    LeCounters now = before.ok ? leCounters() : before;
+    if (!now.ok) {
+        printf("piano-bt-path1 %s: le_counters=0\n", mode);
+        return;
+    }
+#define D(i) (now.v[i] - before.v[i])
+    printf("piano-bt-path1 %s: le_counters=1 le_connections=%lld le_length_changes=%lld le_phy_updates=%lld le_ready_synth=%lld "
+           "le_masks=%lld le_masks_patched=%lld le_mask_from=0x%016llx le_mask_to=0x%016llx\n", mode, D(kLeConnections),
+           D(kLeLengthChanges), D(kLePhyUpdates), D(kLeReadySynth), now.v[kLeMasks], now.v[kLeMasksPatched],
+           (unsigned long long)now.v[kLeMaskFrom], (unsigned long long)now.v[kLeMaskTo]);
 #undef D
 }
 
@@ -327,8 +376,15 @@ static void printHci(const char *mode, HciCounters before, bool inquiry)
 }
 - (void)deviceInquiryDeviceFound:(IOBluetoothDeviceInquiry *)sender device:(IOBluetoothDevice *)device
 {
-    (void)sender; (void)device;
+    (void)sender;
     self.classicReports += 1;
+    NSString *address = device.addressString;
+    uint8_t a[6];
+    char tail[6];
+    if (!pbp_parse_addr(address.UTF8String, a) || [self.classicSeen containsObject:address]) return;
+    [self.classicSeen addObject:address];
+    pbp_addr_tail(a, tail);
+    printf("piano-bt-path1 probe: classic_found=1 addr_tail=%s cod=0x%06x\n", tail, (unsigned)device.classOfDevice);
 }
 - (void)deviceInquiryComplete:(IOBluetoothDeviceInquiry *)sender error:(IOReturn)error aborted:(BOOL)aborted
 {
@@ -358,9 +414,11 @@ static int usage(void)
 {
     fputs("usage: piano-bt-probe --status | --scan SECONDS (1..30 per radio) | --le-read SECONDS (5..120)"
           " | --le-pair SECONDS (5..120) | --le-rssi SECONDS (5..120) | --classic-sdp XX-XX-XX-XX-XX-XX SECONDS (5..120)\n", stderr);
-    fputs("       test peer (one address): --paired [ADDR] | --pair ADDR SECONDS (5..120) | --unpair ADDR"
+    fputs("       test peer (one address): --paired [ADDR] | --pair ADDR [SECONDS (5..120)] | --unpair ADDR"
           " | --hid-connect ADDR SECONDS (5..120) [page|wait|l2cap] | --hid-watch ADDR|entry=0xID SECONDS (5..300) [product=NAME]"
           " | --le-pair ADDR SECONDS (5..120)\n",
+          stderr);
+    fputs("       your devices: --power 0|1 | --connect ADDR | --le-connect NAME-OR-ID | --tone HZ (100..16000) SECONDS (1..30) [ADDR]\n",
           stderr);
     return 2;
 }
@@ -662,10 +720,31 @@ static int pairedList(int argc, const char *argv[])
 }
 @end
 
+/* Ask macOS's audio manager for the device's audio profiles, as a click on it in the Bluetooth menu does. */
+static void requestAudioProfile(IOBluetoothDevice *device)
+{
+    Class class = NSClassFromString(@"IOBluetoothAudioManager");
+    SEL shared = NSSelectorFromString(@"sharedAudioManager"), connect = NSSelectorFromString(@"connectToAudioDevice:");
+    id manager = [class respondsToSelector:shared] ? ((id (*)(id, SEL))objc_msgSend)(class, shared) : nil;
+    if ([manager respondsToSelector:connect]) ((void (*)(id, SEL, id))objc_msgSend)(manager, connect, device);
+}
+/* Bring a paired device's link and audio profile up. Authentication uses the stored link key; it does not pair again. */
+static IOReturn connectPaired(IOBluetoothDevice *device)
+{
+    IOReturn r = kIOReturnSuccess;
+    if (!device.isConnected) /* 0x2000 slots of 0.625 ms, 5.12 s: HCI's own default page timeout */
+        r = [device openConnection:nil withPageTimeout:0x2000 authenticationRequired:YES];
+    if (r == kIOReturnSuccess) {
+        requestAudioProfile(device);
+        spin(1.5);
+    }
+    return r;
+}
+
 static int pairDevice(int argc, const char *argv[])
 {
     uint8_t target[6];
-    long seconds = argc == 4 ? pbp_bounded(argv[3], 5, 120) : 0;
+    long seconds = argc == 4 ? pbp_bounded(argv[3], 5, 120) : argc == 3 ? 25 : 0;
     if (!seconds || !pbp_parse_addr(argv[2], target)) return usage();
     signal(SIGALRM, deadline);
     alarm((unsigned)(seconds + 30));
@@ -684,7 +763,7 @@ static int pairDevice(int argc, const char *argv[])
     printf("piano-bt-path1 pair: paired_before=%u connected_before=%u cod=0x%06x\n", before, device.isConnected,
            (unsigned)device.classOfDevice);
     if (before) {
-        puts("piano-bt-path1 pair: complete=1 already_paired=1 paired=1 (--unpair first to pair again)");
+        puts("piano-bt-path1 pair: complete=1 already_paired=1 paired=1 (--unpair first to pair again, --connect to connect)");
         alarm(0);
         return 0;
     }
@@ -701,16 +780,70 @@ static int pairDevice(int argc, const char *argv[])
     while (started == kIOReturnSuccess && !d.finished && [until timeIntervalSinceNow] > 0) spin(0.05);
     const bool timedOut = started == kIOReturnSuccess && !d.finished;
     if (timedOut) [pair stop];
-    spin(1.0);
+    [pair setDelegate:nil];
+    IOReturn linked = kIOReturnNotOpen;
+    if (started == kIOReturnSuccess && d.finished && d.error == kIOReturnSuccess) linked = connectPaired(device);
+    else spin(1.0);
     const bool listed = inPairedList(target);
     const bool paired = device.isPaired || deviceFor(target).isPaired || listed;
+    printf("piano-bt-path1 pair: connect=0x%08x connected=%u t_ms=%.0f\n", linked, device.isConnected, msSince(d.t0));
     printf("piano-bt-path1 pair: complete=1 start=0x%08x finished=%u error=0x%08x paired=%u in_paired_list=%u connected=%u callbacks=%u "
            "confirm_replies=%u pin_replies=%u passkey_notifications=%u refused=%u ssp_complete=%u ssp_status=0x%02x timed_out=%u t_ms=%.0f\n",
            started, d.finished, d.error, paired, listed, device.isConnected, d.callbacks, d.confirmReplies, d.pinReplies,
            d.passkeyNotifications, d.refused, d.sspComplete, d.sspStatus, timedOut, msSince(d.t0));
-    [pair setDelegate:nil];
     alarm(0);
-    return paired && d.finished && d.error == kIOReturnSuccess ? 0 : 4;
+    return paired && linked == kIOReturnSuccess && device.isConnected ? 0 : 4;
+}
+
+/* --connect ADDRESS */
+static int connectDevice(int argc, const char *argv[])
+{
+    uint8_t target[6];
+    if (argc != 3 || !pbp_parse_addr(argv[2], target)) return usage();
+    signal(SIGALRM, deadline);
+    alarm(60);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!authorized("connect")) return 5;
+    if (controllerPower("connect") != 1) {
+        puts("piano-bt-path1 connect: complete=1 controller_not_powered=1 connected=0");
+        return 3;
+    }
+    IOBluetoothDevice *device = deviceFor(target);
+    const bool paired = device.isPaired, before = device.isConnected;
+    NSDate *t0 = [NSDate date];
+    HciCounters hciBefore = hciCounters();
+    const IOReturn r = paired ? connectPaired(device) : kIOReturnNotFound;
+    const bool connected = device.isConnected;
+    printf("piano-bt-path1 connect: complete=1 already_paired=%u connected_before=%u error=0x%08x connected=%u t_ms=%.0f\n", paired, before,
+           r, connected, msSince(t0));
+    if (paired && !before) printHci("connect", hciBefore, false);
+    alarm(0);
+    return r == kIOReturnSuccess && connected ? 0 : 4;
+}
+
+/* --power 0|1: what the Bluetooth switch of System Settings sets, for the whole system. */
+static int setPower(int argc, const char *argv[])
+{
+    if (argc != 3 || (strcmp(argv[2], "0") && strcmp(argv[2], "1"))) return usage();
+    const int want = argv[2][0] - '0';
+    signal(SIGALRM, deadline);
+    alarm(60);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!authorized("power")) return 5;
+    const NSInteger before = controllerPower("power");
+    const int preference = IOBluetoothPreferenceGetControllerPowerState();
+    IOBluetoothHostController *controller = [IOBluetoothHostController defaultController];
+    NSDate *t0 = [NSDate date];
+    IOBluetoothPreferenceSetControllerPowerState(want);
+    for (int i = 0; i < 60; ++i) {
+        spin(0.15);
+        if (controller && controller.powerState == (BluetoothHCIPowerState)want) break;
+    }
+    const NSInteger after = controller ? controller.powerState : -1;
+    printf("piano-bt-path1 power: complete=1 set=%d power_before=%ld power=%ld preference_before=%d preference=%d t_ms=%.0f\n", want,
+           (long)before, (long)after, preference, IOBluetoothPreferenceGetControllerPowerState(), msSince(t0));
+    alarm(0);
+    return after == want ? 0 : 4;
 }
 
 /* --unpair ADDRESS: IOBluetoothDevice's -remove (the call the Bluetooth settings' Forget makes, private), then the paired list. */
@@ -741,6 +874,10 @@ static int unpairDevice(int argc, const char *argv[])
         return 4;
     }
     NSDate *t0 = [NSDate date];
+    if (device.isConnected) {
+        (void)[device closeConnection];
+        spin(0.4);
+    }
     ((void (*)(id, SEL))objc_msgSend)(device, remove);
     bool paired = true, listed = true;
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:10.0];
@@ -1333,6 +1470,236 @@ static int hidWatch(int argc, const char *argv[])
     alarm(0);
     return w.values ? 0 : 4;
 }
+/* --le-connect TEXT: the first peripheral whose name, advertised name or CoreBluetooth identifier contains TEXT. All its readable
+ * characteristics are read, their lengths printed, and the link is held. */
+@interface PianoBtLeConnect : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
+@property(nonatomic, copy) NSString *match;
+@property(nonatomic, strong) CBPeripheral *peer;
+@property(nonatomic, strong) NSDate *t0;
+@property(nonatomic) BOOL connected, failed, disconnected;
+@property(nonatomic) unsigned long services, reads, maxRead, writeNoResponse, writeWithResponse;
+@end
+@implementation PianoBtLeConnect
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central
+{
+    printf("piano-bt-path1 le-connect: le_state=%ld\n", (long)central.state);
+}
+- (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral
+    advertisementData:(NSDictionary<NSString *, id> *)advertisementData RSSI:(NSNumber *)RSSI
+{
+    if (self.peer) return;
+    id advertised = advertisementData[CBAdvertisementDataLocalNameKey];
+    NSString *names[] = {peripheral.name, [advertised isKindOfClass:[NSString class]] ? advertised : nil, peripheral.identifier.UUIDString};
+    const char *const by[] = {"name", "advertised-name", "identifier"};
+    int hit = -1;
+    for (int i = 0; i < 3 && hit < 0; ++i)
+        if (names[i] && [names[i] rangeOfString:self.match options:NSCaseInsensitiveSearch].location != NSNotFound) hit = i;
+    if (hit < 0) return;
+    self.peer = peripheral;
+    peripheral.delegate = self;
+    [central stopScan];
+    printf("piano-bt-path1 le-connect: found=1 by=%s rssi=%ld t_ms=%.0f\n", by[hit], RSSI.longValue, msSince(self.t0));
+    [central connectPeripheral:peripheral options:nil];
+}
+- (void)writeLimits:(CBPeripheral *)peripheral
+{
+    self.writeNoResponse = [peripheral maximumWriteValueLengthForType:CBCharacteristicWriteWithoutResponse];
+    self.writeWithResponse = [peripheral maximumWriteValueLengthForType:CBCharacteristicWriteWithResponse];
+}
+- (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral
+{
+    (void)central;
+    self.connected = YES;
+    [self writeLimits:peripheral];
+    printf("piano-bt-path1 le-connect: connected=1 write_no_response_max=%lu write_max=%lu t_ms=%.0f\n", self.writeNoResponse,
+           self.writeWithResponse, msSince(self.t0));
+    [peripheral discoverServices:nil];
+}
+- (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error
+{
+    (void)central; (void)peripheral;
+    self.failed = YES;
+    printf("piano-bt-path1 le-connect: connect_failed=1 error=%ld t_ms=%.0f\n", (long)error.code, msSince(self.t0));
+}
+- (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error
+{
+    (void)central; (void)peripheral;
+    self.disconnected = YES;
+    printf("piano-bt-path1 le-connect: disconnected=1 error=%ld t_ms=%.0f\n", (long)error.code, msSince(self.t0));
+}
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error
+{
+    self.failed |= error != nil;
+    self.services = error ? 0 : peripheral.services.count;
+    printf("piano-bt-path1 le-connect: services=%lu error=%ld t_ms=%.0f\n", self.services, (long)error.code, msSince(self.t0));
+    if (!error) for (CBService *service in peripheral.services) [peripheral discoverCharacteristics:nil forService:service];
+}
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error
+{
+    if (error)
+        printf("piano-bt-path1 le-connect: characteristics_failed=%s error=%ld\n", service.UUID.UUIDString.UTF8String, (long)error.code);
+    else for (CBCharacteristic *c in service.characteristics)
+        if (c.properties & CBCharacteristicPropertyRead) [peripheral readValueForCharacteristic:c];
+}
+- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error
+{
+    [self writeLimits:peripheral];
+    const unsigned long bytes = error ? 0 : characteristic.value.length;
+    self.reads += !error;
+    self.maxRead = MAX(self.maxRead, bytes);
+    printf("piano-bt-path1 le-connect: read=%s bytes=%lu error=%ld write_no_response_max=%lu t_ms=%.0f\n",
+           characteristic.UUID.UUIDString.UTF8String, bytes, (long)error.code, self.writeNoResponse, msSince(self.t0));
+}
+@end
+static int leConnect(int argc, const char *argv[])
+{
+    NSString *match = argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
+    if (!match.length) return usage();
+    signal(SIGALRM, deadline);
+    alarm(90);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!authorized("le-connect")) return 5;
+    PianoBtLeConnect *t = [PianoBtLeConnect new];
+    t.match = match;
+    CBCentralManager *central = [[CBCentralManager alloc] initWithDelegate:t queue:nil options:@{CBCentralManagerOptionShowPowerAlertKey:@NO}];
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:5.0];
+    while (central.state == CBManagerStateUnknown && [until timeIntervalSinceNow] > 0) spin(0.05);
+    if (central.state != CBManagerStatePoweredOn) {
+        printf("piano-bt-path1 le-connect: complete=1 le_state=%ld stage=not-powered\n", (long)central.state);
+        return 3;
+    }
+    LeCounters before = leCounters();
+    t.t0 = [NSDate date];
+    [central scanForPeripheralsWithServices:nil options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+    until = [NSDate dateWithTimeIntervalSinceNow:15.0];
+    while (!t.connected && !t.failed && [until timeIntervalSinceNow] > 0) spin(0.1);
+    [central stopScan];
+    if (t.connected) {   /* longer than bluetoothd's 30 s wait for an ATT answer */
+        until = [NSDate dateWithTimeIntervalSinceNow:35.0];
+        while (!t.disconnected && !t.failed && [until timeIntervalSinceNow] > 0) spin(0.1);
+    }
+    const bool survived = t.connected && !t.disconnected && !t.failed && t.reads;
+    printf("piano-bt-path1 le-connect: complete=1 found=%u connected=%u survived=%u disconnected=%u failed=%u services=%lu reads=%lu "
+           "read_max=%lu write_no_response_max=%lu write_max=%lu t_ms=%.0f\n", t.peer != nil, t.connected, survived, t.disconnected, t.failed,
+           t.services, t.reads, t.maxRead, t.writeNoResponse, t.writeWithResponse, msSince(t.t0));
+    if (t.peer && !t.disconnected) {
+        [central cancelPeripheralConnection:t.peer];
+        spin(0.5);
+    }
+    printLe("le-connect", before);
+    t.peer.delegate = nil;
+    central.delegate = nil;
+    alarm(0);
+    return survived ? 0 : 4;
+}
+
+/* --tone HZ SECONDS [ADDRESS]: a sine through a Bluetooth output, which is the default output for that time. */
+static bool getAudio(AudioObjectID object, AudioObjectPropertySelector selector, UInt32 size, void *value)
+{
+    const AudioObjectPropertyAddress a = {selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    return AudioObjectGetPropertyData(object, &a, 0, NULL, &size, value) == noErr;
+}
+static bool setDefaultOutput(AudioDeviceID device)
+{
+    const AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
+                                          kAudioObjectPropertyElementMain};
+    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, sizeof device, &device) == noErr;
+}
+static unsigned outputChannels(AudioDeviceID device)
+{
+    const AudioObjectPropertyAddress a = {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput,
+                                          kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &a, 0, NULL, &size) != noErr || size < sizeof(AudioBufferList)) return 0;
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    AudioBufferList *list = data.mutableBytes;
+    if (AudioObjectGetPropertyData(device, &a, 0, NULL, &size, list) != noErr) return 0;
+    unsigned channels = 0;
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) channels += list->mBuffers[i].mNumberChannels;
+    return channels;
+}
+/* The Bluetooth output whose UID names the address, or the first one. TAIL gets the last two octets its UID names. */
+static AudioDeviceID bluetoothOutput(const uint8_t *address, char tail[6])
+{
+    const AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &size) != noErr || !size) return kAudioObjectUnknown;
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    const AudioDeviceID *devices = data.mutableBytes;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, data.mutableBytes) != noErr) return kAudioObjectUnknown;
+    for (UInt32 i = 0; i < size / sizeof *devices; ++i) {
+        UInt32 transport = 0;
+        CFStringRef text = NULL;
+        if (!getAudio(devices[i], kAudioDevicePropertyTransportType, sizeof transport, &transport) ||
+            (transport != kAudioDeviceTransportTypeBluetooth && transport != kAudioDeviceTransportTypeBluetoothLE) ||
+            !outputChannels(devices[i])) continue;
+        NSString *uid = getAudio(devices[i], kAudioDevicePropertyDeviceUID, sizeof text, &text) ? CFBridgingRelease(text) : nil;
+        if (address && !pbp_text_has_addr(address, uid.UTF8String)) continue;
+        uint8_t seen[6];
+        if (pbp_find_addr(uid.UTF8String, seen)) pbp_addr_tail(seen, tail);
+        return devices[i];
+    }
+    return kAudioObjectUnknown;
+}
+/* 48 kHz mono 16 bit, at 60 % of full scale. */
+static bool writeSine(int fd, long hz, long seconds)
+{
+    const uint32_t rate = 48000, samples = rate * (uint32_t)seconds, bytes = samples * 2;
+    const struct __attribute__((packed)) {
+        char riff[4]; uint32_t size; char wave[8]; uint32_t format; uint16_t pcm, channels; uint32_t rate, byteRate; uint16_t align, bits;
+        char data[4]; uint32_t bytes;
+    } head = {{'R','I','F','F'}, 36 + bytes, {'W','A','V','E','f','m','t',' '}, 16, 1, 1, rate, rate * 2, 2, 16, {'d','a','t','a'}, bytes};
+    FILE *file = fdopen(fd, "wb");
+    if (!file) return false;
+    fwrite(&head, sizeof head, 1, file);
+    for (uint32_t i = 0; i < samples; ++i) {
+        const int16_t v = (int16_t)lrint(19660.0 * sin(2.0 * M_PI * (double)hz * i / rate));
+        fwrite(&v, sizeof v, 1, file);
+    }
+    const bool ok = !ferror(file);
+    return !fclose(file) && ok;
+}
+static int tone(int argc, const char *argv[])
+{
+    uint8_t target[6];
+    const long hz = argc >= 4 ? pbp_bounded(argv[2], 100, 16000) : 0, seconds = argc >= 4 ? pbp_bounded(argv[3], 1, 30) : 0;
+    if (!hz || !seconds || argc > 5 || (argc == 5 && !pbp_parse_addr(argv[4], target))) return usage();
+    signal(SIGALRM, deadline);
+    alarm(90);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char tail[6] = "none";
+    AudioDeviceID device = kAudioObjectUnknown, before = kAudioObjectUnknown;
+    for (int i = 0; i < 40 && device == kAudioObjectUnknown; ++i) {   /* it appears once the profile is up */
+        if (i) spin(0.25);
+        device = bluetoothOutput(argc == 5 ? target : NULL, tail);
+    }
+    if (device == kAudioObjectUnknown) {
+        puts("piano-bt-path1 tone: complete=1 bluetooth_output=0");
+        return 4;
+    }
+    (void)getAudio(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, sizeof before, &before);
+    if (!setDefaultOutput(device)) {
+        printf("piano-bt-path1 tone: complete=1 bluetooth_output=1 addr_tail=%s default_output_set=0\n", tail);
+        return 4;
+    }
+    spin(0.5);
+    int status = 5;
+    char path[] = "/tmp/piano-bt-tone-XXXXXX.wav";
+    const int fd = mkstemps(path, 4);
+    if (fd >= 0) {
+        pid_t player = 0;
+        char *const args[] = {"/usr/bin/afplay", path, NULL};
+        int ended = 0;
+        if (writeSine(fd, hz, seconds) && !posix_spawn(&player, args[0], NULL, NULL, args, environ) &&
+            waitpid(player, &ended, 0) == player && WIFEXITED(ended)) status = WEXITSTATUS(ended);
+        unlink(path);
+    }
+    const bool restored = before == kAudioObjectUnknown || before == device || setDefaultOutput(before);
+    printf("piano-bt-path1 tone: complete=1 bluetooth_output=1 addr_tail=%s hz=%ld seconds=%ld player_status=%d default_output_restored=%u\n",
+           tail, hz, seconds, status, restored);
+    alarm(0);
+    return status;
+}
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -1342,6 +1709,10 @@ int main(int argc, const char *argv[])
         if (argc >= 2 && !strcmp(argv[1], "--paired")) return pairedList(argc, argv);
         if (argc >= 3 && !strcmp(argv[1], "--pair")) return pairDevice(argc, argv);
         if (argc >= 3 && !strcmp(argv[1], "--unpair")) return unpairDevice(argc, argv);
+        if (argc >= 3 && !strcmp(argv[1], "--connect")) return connectDevice(argc, argv);
+        if (argc >= 3 && !strcmp(argv[1], "--power")) return setPower(argc, argv);
+        if (argc >= 3 && !strcmp(argv[1], "--le-connect")) return leConnect(argc, argv);
+        if (argc >= 4 && !strcmp(argv[1], "--tone")) return tone(argc, argv);
         if (argc >= 4 && !strcmp(argv[1], "--hid-connect")) return hidConnect(argc, argv);
         if (argc >= 4 && !strcmp(argv[1], "--hid-watch")) return hidWatch(argc, argv);
         bool scan = argc == 3 && !strcmp(argv[1], "--scan");
@@ -1373,6 +1744,7 @@ int main(int argc, const char *argv[])
         }
         PianoBtProbe *probe = [PianoBtProbe new];
         probe.leSeen = [NSMutableSet set];
+        probe.classicSeen = [NSMutableSet set];
         probe.inquiry = [IOBluetoothDeviceInquiry inquiryWithDelegate:probe];
         probe.inquiry.updateNewDeviceNames = NO;
         probe.inquiry.inquiryLength = (uint8_t)seconds;
@@ -1403,10 +1775,10 @@ int main(int argc, const char *argv[])
         /* classic_started and classic_error are kept for older parsers: on 27.3 they are always 0 and 1 (see hciCounters). Whether
          * the search ran is classic_api_start (the framework took it), classic_daemon_stops and the hci_* line below. */
         printf("piano-bt-path1 scan: complete=1 classic_started=%u classic_reports=%lu classic_error=0x%08x le_started=%u le_reports=%lu le_unique=%lu client_authorized=%u"
-               " classic_api_start=0x%08x classic_daemon_stops=%lu\n",
+               " classic_api_start=0x%08x classic_daemon_stops=%lu classic_unique=%lu\n",
             (unsigned)probe.classicStarted, (unsigned long)probe.classicReports, probe.classicError,
             (unsigned)probe.leStarted, (unsigned long)probe.leReports, (unsigned long)probe.leSeen.count, (unsigned)leAuthorized,
-            started, (unsigned long)probe.classicDaemonStops);
+            started, (unsigned long)probe.classicDaemonStops, (unsigned long)probe.classicSeen.count);
         printHci("scan", hciBefore, true);
         probe.inquiry.delegate = nil;
         probe.central.delegate = nil;

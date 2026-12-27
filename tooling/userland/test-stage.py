@@ -1824,7 +1824,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/PianoHelper', '/usr/local/libexec/piano-brightness-sync',
                               '/usr/local/libexec/piano-aned-helper',
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
-                              '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
+                              '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-bt-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings', '/usr/local/libexec/piano-store-apps',
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
