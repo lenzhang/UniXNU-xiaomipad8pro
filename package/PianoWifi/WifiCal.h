@@ -17,7 +17,9 @@
 
 namespace pianowifi {
 
-constexpr uint32_t kCalTimeoutMsDefault = 30000;   // piano-wifi-caltimeout: from the answer to mode 7 to the done indication
+// piano-wifi-caltimeout: from the answer to mode 7 to the done indication. ath12k waits for it without a deadline; here a boot has
+// Wi-Fi without the calibration once the firmware was silent for as long as WifiRestart.h allows it anywhere else.
+constexpr uint32_t kCalTimeoutMsDefault = 90000;
 
 // ------------------------------------------------------------------------------------------- the calibration database's region
 struct WifiCalDb {
@@ -103,6 +105,7 @@ enum WifiCalOutcome : unsigned {
   kCalDone,              // mode 7 accepted, the done indication came: every later pass says cal_done 1
   kCalRefused,           // mode 7 refused: today's exchange went on in the same pass
   kCalTimedOut,          // no answer to mode 7, or no done indication within piano-wifi-caltimeout: restarted without it
+  kCalBroken,            // the firmware died or withdrew its service while it calibrated: restarted without it
 };
 inline const char *wifiCalOutcomeName(unsigned o)
 {
@@ -111,6 +114,7 @@ inline const char *wifiCalOutcomeName(unsigned o)
   case kCalPending: return "asked for, not yet run";
   case kCalDone: return "done (cal_done 1 from the next pass on)";
   case kCalRefused: return "refused by the firmware (today's exchange in the same pass)";
+  case kCalBroken: return "not survived by the firmware (the restart goes without it)";
   default: return "timed out (the restart goes without it, as today)";
   }
 }
@@ -153,6 +157,16 @@ inline bool wifiCalAfterExchange(WifiCalState &s, const Client &c, bool calEnded
   if (!calEnded) return false;       // a failure or a stop: the next pass tries again
   s.outcome = c.calIndicated ? kCalDone : kCalTimedOut;
   ++s.restarts;
+  return true;
+}
+
+// The exchange ended inside a calibration step without the calibration pass's own end. Unless a stop asked for that, the firmware
+// died of it or went away: asked again on every pass it would keep Wi-Fi down for the whole boot. A stop leaves it pending.
+template <class Client>
+inline bool wifiCalBroken(WifiCalState &s, const Client &c, bool failedCalibrating, bool stopped)
+{
+  if (s.outcome != kCalPending || c.cal != kCalPassCalibrate || !failedCalibrating || stopped) return false;
+  s.outcome = kCalBroken;
   return true;
 }
 
