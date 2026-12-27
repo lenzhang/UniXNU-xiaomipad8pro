@@ -413,7 +413,7 @@ void A830Fence::queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags)
 
 void A830Fence::queueCompleted(uint64_t now,bool polled)
 {
-    if(!config_.memptrs)return;
+    if(!started_)return;
     if(polled)__atomic_store_n(&q_polled_call_,1u,__ATOMIC_RELAXED);
     /* One accountant at a time (the attribution takes the jobs in order), and nobody waits for it: a caller counts its call, then
      * either becomes the accountant or returns. The accountant reads the count before its pass and again after it let go: a call

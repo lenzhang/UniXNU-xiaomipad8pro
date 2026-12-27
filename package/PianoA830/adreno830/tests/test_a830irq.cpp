@@ -555,14 +555,16 @@ void ifpcKeepalive()
     /* An IRQ arriving during a worker's GX read must leave that reader's KEEPALIVE in force. */
     sink.onLock=[&] {
         EXPECT(rig->gmu.get(keepalive)==1);
+        rig->gpu.mask=A8XX_INT_MASK;   /* the report masked them; one that was on its way is taken all the same */
         rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
         EXPECT(gGic.pulse(kGpuIntid) && rig->irq.fenceIrqs()==2);
         EXPECT(rig->gmu.get(keepalive)==1);
     };
-    uint32_t rptr=0,remaining=0;
-    uint64_t ib=0;
-    EXPECT(rig->irq.probe(&rptr,&ib,&remaining,nullptr) && rig->gmu.get(keepalive)==0);
+    rig->irq.escalate(A830IrqFaultWptr,A830ReasonUnexpectedState,200);   /* the fault report reads GX */
+    EXPECT(rig->irq.fenceIrqs()==2 && rig->gmu.get(keepalive)==0 && sink.lost==1);
     sink.onLock=nullptr;
+    rig->gpu.mask=A8XX_INT_MASK;
+    EXPECT(rig->irq.restore()==kIOReturnSuccess);
     /* the AHB fence never opens: no GX access, a GMU fault from thread context (KGSL gen8_irq_poll_fence) */
     rig->gmu.set(fence,1);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
@@ -571,7 +573,7 @@ void ifpcKeepalive()
     EXPECT(rig->gpu.accessCount()==accesses && a830HostDelayed()-delayed==100 && rig->irq.stats().keepalive_timeouts==1);
     EXPECT(rig->gmu.get(keepalive)==0);
     a830HostRunCalls(true);
-    EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultAhbFence && sink.report.reason==A830ReasonGmuFault);
+    EXPECT(sink.lost==2 && sink.report.kind==A830IrqFaultAhbFence && sink.report.reason==A830ReasonGmuFault);
     EXPECT(adreno830_status.gmu_faults==1);
 }
 

@@ -155,7 +155,8 @@ struct FakeOps {
     uint32_t warnings=0;                          /* cxPowerOff */
     uint16_t failStep=0;                          /* *step reported by a failing gmuStart/cpStart/secureResume */
     A830GmuStartArgs lastArgs{};
-    uint32_t fence=0,jobs=0;
+    uint32_t fence=0,jobs=0,replayed=0;           /* plan: jobs given up, jobs that run again */
+    std::vector<bool> blamed;                     /* plan: may the job the GPU stood in be at fault */
     std::vector<uint8_t> gates,gateCauses;   /* recovery gate: each gate and the fault cause it came with */
     std::vector<std::pair<uint8_t,uint32_t>> votes;   /* perfVote level, bw */
     std::vector<uint32_t> hostDdr;
@@ -245,12 +246,16 @@ static const A830PowerOps gPowerOps={nullptr,opPowerOn,opPowerOff,opSmmu,opTimer
     opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired,nullptr,nullptr,nullptr,opReadIfpcEntries};
 
 /* recovery */
-static uint32_t opFailInflight(void *) {gOps.hit("failInflight");return gOps.jobs;}
+static uint32_t opPlan(void *,bool blame,uint32_t *replayed)
+{
+    gOps.blamed.push_back(blame);gOps.hit("plan");
+    *replayed=gOps.replayed;
+    return gOps.jobs;
+}
 static void opGate(void *,uint8_t gate,uint8_t cause)
 {
     gOps.gates.push_back(gate);gOps.gateCauses.push_back(cause);gOps.hit("gate:"+std::to_string(gate));
 }
-static void opFenceSignal(void *) {gOps.hit("fenceSignal");}
 static void opIrqRestore(void *) {gOps.hit("irqRestore");}
 static std::map<uint32_t,uint32_t> gPipeRegs;   /* BR pipe registers */
 static IOReturn opReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value)
@@ -261,8 +266,7 @@ static IOReturn opReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value)
     return kIOReturnSuccess;
 }
 static void opSnapshot(void *,A830HangSnapshot *s) {gOps.hit("snapshot");s->smmuFsr[0]=0x2;s->smmuFar[0]=0x20001000;}
-static const A830RecoveryOps gRecoveryOps={nullptr,opFailInflight,opGate,opFenceSignal,opIrqRestore,opReadPipe,opSnapshot,
-                                           nullptr,nullptr};   /* no replay ops: every job in flight fails (test_replay has them) */
+static const A830RecoveryOps gRecoveryOps={nullptr,opGate,opIrqRestore,opReadPipe,opSnapshot,opPlan};
 
 /* DCVS */
 static IOReturn opVote(void *,uint8_t level,uint32_t bw)

@@ -63,8 +63,7 @@ enum NativeAdrenoFrameCount : unsigned {
 };
 enum NativeAdrenoFrameTotal : unsigned {
     NativeAdrenoFrameMixedTicks,     /* service time of completions seen at once that belong to several processes */
-    NativeAdrenoFrameLostJobs,       /* completions without their stamp: nobody's */
-    NativeAdrenoFrameSkippedJobs,    /* fences a recovery forced; the time of the jobs it replays is not known either */
+    NativeAdrenoFrameLostJobs,       /* completions without their stamp, jobs a recovery gave up: nobody's */
     NativeAdrenoFrameLateReads,      /* a read noted after a newer write of the surface: that picture counts as replaced */
     NativeAdrenoFrameRowsFull,       /* connections without a row: they count in the row "other" */
     NativeAdrenoFrameSurfacesFull,   /* shared surfaces without a line; they count in their process' row */
@@ -421,9 +420,9 @@ public:
         const auto t=[this](unsigned which) {return (ull)totals_[which];};
         const auto send=[&](int length) {return length>0 && size_t(length)<size?out(line,size_t(length)):-1;};
         int error=send(snprintf(line,size,"piano_gpu_frames 1 now_us=%llu fence=%u accounted=%u admitted=%llu/%llu/%llu/%llu mixed_us=%llu "
-            "lost=%llu skipped=%llu late=%llu rows_full=%llu surfaces_full=%llu\n",(ull)now_us,issued,accounted,
+            "lost=%llu late=%llu rows_full=%llu surfaces_full=%llu\n",(ull)now_us,issued,accounted,
             t(NativeAdrenoFrameAdmitted),t(NativeAdrenoFrameAdmitted+1),t(NativeAdrenoFrameAdmitted+2),t(NativeAdrenoFrameAdmitted+3),
-            (ull)us(totals_[NativeAdrenoFrameMixedTicks]),t(NativeAdrenoFrameLostJobs),t(NativeAdrenoFrameSkippedJobs),
+            (ull)us(totals_[NativeAdrenoFrameMixedTicks]),t(NativeAdrenoFrameLostJobs),
             t(NativeAdrenoFrameLateReads),t(NativeAdrenoFrameRowsFull),t(NativeAdrenoFrameSurfacesFull)));
         unsigned rows=0,surfaces=0;
         for(uint32_t i=0;i<NativeAdrenoFrameRows && !error;++i) {

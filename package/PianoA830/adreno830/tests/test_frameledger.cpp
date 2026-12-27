@@ -430,7 +430,7 @@ void text()
     const auto t=print(*d.ledger,UINT32_MAX);
     EXPECT(t.head.at("fence")=="4294967295" && t.head.at("lost")=="18446744073709551615" && t.rows.size()==3);
     EXPECT(t.rows[2].at("name")=="a b=c?end rows=0 an" && t.rows[0].at("role")=="ws");
-    for(const char *key:{"admitted","mixed_us","skipped","late","rows_full","surfaces_full","accounted"})EXPECT(t.head.count(key));
+    for(const char *key:{"admitted","mixed_us","lost","late","rows_full","surfaces_full","accounted"})EXPECT(t.head.count(key));
     d.ledger->admitted(0);d.ledger->admitted(3);d.ledger->admitted(4);   /* past the lanes: nothing */
     EXPECT(print(*d.ledger).head.at("admitted")=="0/18446744073709551615/18446744073709551615/0");
     /* An error of the copy out ends the text. */

@@ -3,9 +3,9 @@
 /* A830Fence on real threads (ARCHITECTURE 4.13.3/4.13.4, PLAN M6/M10): the wakeup that races the sleep is never lost (no
  * wait has a timer slice while 332 is on), timeouts, an interrupted thread gets kIOReturnTimeout (never kIOReturnAborted), a
  * closing connection gets kIOReturnAborted, a lost device kIOReturnNotResponding; no lock and no MMIO while waiting; the
- * software watchdog (500 ms / 2 s) escalates a stalled ring through A830Irq and stays quiet while anything moves; recovery
- * completes every waiter; retirement is kicked while 332 is off. The queue meter (4.13.5): stamps, depth, the period's values,
- * missed stamps, skips, who measures, and racing accountants. */
+ * 500 ms look finds a lost interrupt and never calls anything a hang; fences pass in the order the rings finish them, and a recovery
+ * wakes the waiters of the job it gave up alone; retirement is kicked while 332 is off. The queue meter (4.13.5): stamps, depth, the period's values,
+ * missed stamps, a recovery, who measures, and racing accountants. */
 /* The thread double is part of this file, its block call wrapped: see blockedOn(). */
 #define a830Block a830HostBlock
 #include "A830HostSched.cpp"
@@ -63,13 +63,16 @@ struct Rig {
     uint32_t memptrs[1024]{};
     A830Fence fence;
     A830Irq irq;
+    NativeAdrenoFenceLine line;          /* only with fresh(..., rings=true) */
+    uint32_t finished[NativeAdrenoFenceLine::Rings]{};
+    std::atomic<unsigned> signalled{0};
 
     // A pending retire call can sample the simulated CP fence at any time.
     void publish(uint32_t seq) {__atomic_store_n(&memptrs[1],seq,__ATOMIC_RELEASE);}
 };
 
 Rig *previous;
-Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t initial_fence=0,bool watchdog_bv=false)
+Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t initial_fence=0,bool rings=false)
 {
     /* the previous case's ring may still look busy: its watchdog must not fire into this case */
     if(previous)previous->fence.stopWatchdog();
@@ -84,8 +87,12 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t i
     /* cases that do not test the watchdog get one that never fires on its own */
     rig->publish(initial_fence);
     fc.memptrs=rig->memptrs;fc.irq=with_irq?&rig->irq:nullptr;
-    fc.watchdog_period_ms=period_ms?period_ms:3600000;fc.hang_ms=hang_ms?hang_ms:3600000;
-    fc.watchdog_bv=watchdog_bv;
+    fc.watchdog_period_ms=period_ms?period_ms:3600000;
+    fc.signalled=[](void *c) {++static_cast<Rig *>(c)->signalled;};fc.signalled_context=rig;
+    if(rings) {
+        for(unsigned r=0;r<NativeAdrenoFenceLine::Rings;++r)rig->line.bind(r,&rig->finished[r]);
+        fc.line=&rig->line;
+    }
     previous=rig;
     EXPECT(rig->fence.start(fc)==kIOReturnSuccess);
     EXPECT(rig->fence.start(fc)==kIOReturnBusy);
@@ -103,11 +110,17 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t i
 }
 
 /* The CP: completes seq and raises the fence interrupt (bit20), which the GIC delivers to A830Irq::primary. */
-void complete(Rig *rig,uint32_t seq)
+void interrupt(Rig *rig)
 {
-    rig->publish(seq);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
     gGic.deliver(A830_IRQ_GPU);
+}
+void complete(Rig *rig,uint32_t seq) {rig->publish(seq);interrupt(rig);}
+/* The same on one of the four rings, under its own number. */
+void finish(Rig *rig,unsigned ring,uint32_t number)
+{
+    __atomic_store_n(&rig->finished[ring],number,__ATOMIC_RELEASE);
+    interrupt(rig);
 }
 
 /* How long a loaded host takes to schedule the thread it is waiting for is not the property any case below tests, so every
@@ -362,7 +375,7 @@ void displayWatch()
 {
     using pianodisplay::FenceWake;
     constexpr uint64_t guard=2000000000ull;
-    Rig *rig=fresh(true,0,0,UINT32_MAX-3);
+    Rig *rig=fresh(true,0,UINT32_MAX-3);
     auto &fence=rig->fence;
     auto waitArmed=[&] {
         EXPECT(waitFor(handshake_ms,[&] {return blockedOn(fence.displayWatchEvent())==1;}));
@@ -382,7 +395,7 @@ void displayWatch()
     EXPECT(fence.watchDisplay(2,1000000)==kIOReturnTimeout);
     waiter=std::thread([&] {result=fence.watchDisplay(2,guard);});
     waitArmed();
-    fence.forceComplete(2);
+    rig->publish(2);fence.wakeAll();   /* no interrupt: a recovery */
     waiter.join();
     EXPECT(result==kIOReturnSuccess);
 
@@ -493,80 +506,88 @@ void closingAndLost()
     EXPECT(!rig->fence.lost() && rig->fence.waitNs(5,0)==kIOReturnTimeout);
 }
 
-void recoveryCompletesWaiters()
+/* Four rings finish in any order: a fence passes with its own job, its waiter alone goes on, and completed() is the newest one with
+ * everything before it over. */
+void ringsFinishInAnyOrder()
 {
-    Rig *rig=fresh();
-    rig->memptrs[0]=0x40;rig->publish(10);
-    rig->fence.submitted(14);
+    Rig *rig=fresh(true,0,0,true);
+    A830Fence &f=rig->fence;
+    for(uint32_t i=1;i<=3;++i)EXPECT(rig->line.issue()==i);
+    rig->line.placed(1,1,7);rig->line.placed(2,0,1);   /* 3 waits for a ring */
+    __atomic_store_n(&rig->finished[1],6u,__ATOMIC_RELEASE);
+    f.submitted(3);
+    std::atomic<IOReturn> result[2]={kIOReturnIOError,kIOReturnIOError};
+    std::thread first([&] {result[0]=f.waitNs(1,UINT64_MAX);});
+    std::thread second([&] {result[1]=f.waitNs(2,UINT64_MAX);});
+    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(f.event())==2;}));
+    const uint32_t mark=f.mark();
+    const unsigned signalled=rig->signalled;
+    finish(rig,0,1);
+    second.join();
+    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(f.event())==1;}));   /* 1 looked and sleeps again */
+    EXPECT(result[1]==kIOReturnSuccess && result[0]==kIOReturnIOError && f.passed(2) && !f.passed(1) && !f.passed(3));
+    EXPECT(f.completed()==0 && f.inFlight() && f.mark()==mark+1 && rig->signalled==signalled+1);
+    /* That one's interrupt came: a look finds nothing lost. */
+    f.watchdogTick();
+    EXPECT(!f.watchdogStats().irq_missed && !sink.missed);
+    rig->line.placed(3,2,1);
+    __atomic_store_n(&rig->finished[2],1u,__ATOMIC_RELEASE);   /* and this one's is lost, behind one that still runs */
+    f.watchdogTick();
+    EXPECT(f.watchdogStats().irq_missed==1 && sink.missed==1 && rig->signalled==signalled+2 && f.passed(3) && f.completed()==0);
+    finish(rig,1,7);
+    first.join();
+    EXPECT(result[0]==kIOReturnSuccess && f.completed()==3 && !f.inFlight());
+    /* The meter took them in the order they passed, each once. */
+    EXPECT(f.queueSeen()==3 && adreno830_status.retired==3);
+}
+
+/* A recovery: the waiters go back to the shell while it runs, and when it is over the job given up has passed (the shell has its
+ * outcome) while the others wait for their second run. */
+void recoveryGivesUpOne()
+{
+    Rig *rig=fresh(true,0,0,true);
+    A830Fence &f=rig->fence;
+    for(uint32_t i=1;i<=3;++i)EXPECT(rig->line.issue()==i);
+    rig->line.placed(1,1,1);rig->line.placed(2,0,1);rig->line.placed(3,0,2);
+    f.submitted(3);
+    volatile uint32_t recovering=0;
     std::atomic<IOReturn> result[3]={kIOReturnIOError,kIOReturnIOError,kIOReturnIOError};
     std::thread waiters[3];
-    for(int i=0;i<3;++i)waiters[i]=std::thread([&,i] {result[i]=rig->fence.waitNs(12+i,UINT64_MAX);});
-    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(rig->fence.event())==3;}));
-    rig->fence.forceComplete(14);
-    for(auto &t:waiters)t.join();
-    EXPECT(result[0]==kIOReturnSuccess && result[1]==kIOReturnSuccess && result[2]==kIOReturnSuccess);
-    EXPECT(rig->memptrs[0]==0 && rig->fence.completed()==14 && !rig->fence.inFlight());
-
-    // The hardware watermark only wakes the outer WaitFence. The connection
-    // reopens after recovery publishes its per-job outcomes (tested in test_replay).
-    NativeAdrenoStatus client,lost;
-    client.pauseForRecovery();
-    lost.loseContext();
-    EXPECT(client.recoveryPending() && client.faults()==1 && lost.contextLost());
-    NativeAdrenoRecoveryGate gate;
-    gate.recovering=1;
-    EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnTimeout);
-    client.revive();
-    lost.revive();
-    gate.reopen([] {},[] {return 0u;});
-    rig->fence.submitted(15);
-    rig->publish(15);
-    EXPECT(!client.recoveryPending() && !client.contextLost() && client.faults()==1 &&
-           !lost.contextLost() && lost.faults()==1);
-    EXPECT(rig->fence.waitNs(15,0,nullptr,nullptr,&gate.recovering)==kIOReturnSuccess);
-}
-
-/* ---- watchdog (manual thread calls) ---- */
-
-void watchdogHang()
-{
-    a830HostManualCalls(true);
-    Rig *rig=fresh(true,500,2000,9);   /* 9 completed before start: a fence moved without an interrupt would be a miss */
-    rig->fence.submitted(11); // 10 is the culprit, 11 is an innocent frame
-    volatile uint32_t recovering=0;
-    std::atomic<IOReturn> waited{kIOReturnIOError};
-    std::thread innocent([&] {waited=rig->fence.waitNs(11,UINT64_MAX,nullptr,nullptr,&recovering);});
-    waitUntilBlocked(rig->fence);
-    EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
-    rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
-    rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
-    /* the first look sets the signature; four more 500 ms looks without any change make 2 s: a hang */
-    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
-    const uint32_t still=rig->fence.progress();
-    for(int i=1;i<4;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
-    EXPECT(rig->fence.watchdogStats().stalled_ms==1500 && rig->fence.progress()==still);
-    EXPECT(a830HostRunCalls(true)>=1);
-    EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
-    EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==11);
-    EXPECT(rig->fence.watchdogStats().hangs==1 && adreno830_status.hangs==1);
-    EXPECT(rig->gpu.apertureNow()==0 && a830HostRunCalls(true)==0);   /* not re-armed after a hang */
-    EXPECT(!rig->fence.lost());
+    for(unsigned i=0;i<3;++i)waiters[i]=std::thread([&,i] {result[i]=f.waitNs(i+1,UINT64_MAX,nullptr,nullptr,&recovering);});
+    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(f.event())==3;}));
     __atomic_store_n(&recovering,1u,__ATOMIC_RELEASE);
-    rig->fence.wakeAll();
-    innocent.join();
-    EXPECT(waited==kIOReturnTimeout);
-    rig->fence.forceComplete(10);
-    EXPECT(rig->fence.waitNs(11,0,nullptr,nullptr,&recovering)==kIOReturnTimeout);
+    f.wakeAll();
+    for(auto &t:waiters)t.join();
+    EXPECT(result[0]==kIOReturnTimeout && result[1]==kIOReturnTimeout && result[2]==kIOReturnTimeout);
+    f.queueRestart();
+    rig->line.waiting(2);rig->line.waiting(3);rig->line.done(1);
+    EXPECT(f.waitNs(1,0,nullptr,nullptr,&recovering)==kIOReturnTimeout);   /* not before the shell knows the outcomes */
     __atomic_store_n(&recovering,0u,__ATOMIC_RELEASE);
-    complete(rig,11);
-    EXPECT(rig->fence.waitNs(11,0,nullptr,nullptr,&recovering)==kIOReturnSuccess);
-    a830HostManualCalls(false);
+    EXPECT(f.waitNs(1,0,nullptr,nullptr,&recovering)==kIOReturnSuccess && f.completed()==1);
+    EXPECT(f.waitNs(2,0)==kIOReturnTimeout && f.waitNs(3,0)==kIOReturnTimeout);
+    __atomic_store_n(&rig->finished[0],0u,__ATOMIC_RELEASE);
+    rig->line.placed(2,0,1);rig->line.placed(3,3,1);
+    finish(rig,3,1);
+    EXPECT(f.waitNs(3,0)==kIOReturnSuccess && f.waitNs(2,0)==kIOReturnTimeout);
+    finish(rig,0,1);
+    EXPECT(f.waitNs(2,0)==kIOReturnSuccess && f.completed()==3 && !f.inFlight());
+
+    /* A lost device stays lost for its waiters until a restart; what was given up meanwhile is no lost interrupt. */
+    EXPECT(rig->line.issue()==4);
+    f.submitted(4);f.markLost();
+    EXPECT(f.waitNs(4,0)==kA830NotResponding);
+    rig->line.done(4);f.clearLost();
+    EXPECT(f.waitNs(4,0)==kIOReturnSuccess);
+    f.watchdogTick();
+    EXPECT(!f.watchdogStats().irq_missed);
 }
+
+/* ---- the 500 ms look for a lost interrupt (manual thread calls) ---- */
 
 void watchdogShutdown()
 {
     a830HostManualCalls(true);
-    Rig *rig=fresh(true,500,2000);
+    Rig *rig=fresh(true,500);
     rig->fence.submitted(10);
     EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     unsigned owner=PH_IDLE;
@@ -588,23 +609,21 @@ void watchdogShutdown()
     EXPECT(n==5 && seq[0]==PR_GPU_OFF+1 && seq[1]==0x84000008u && seq[2]==PR_GPU_RESET+1 &&
            seq[3]==0x84000009u && seq[4]==PR_NONE && !piano_halt_try_claim(&owner,PH_ORDERLY));
 
-    EXPECT(rig->fence.inFlight() && a830HostRunCalls(true)==0 && rig->fence.watchdogStats().hangs==0);
+    EXPECT(rig->fence.inFlight() && a830HostRunCalls(true)==0 && !sink.lost);
     a830HostManualCalls(false);
 }
 
-void watchdogProgress()
+void watchdogLooks()
 {
     a830HostManualCalls(true);
-    Rig *rig=fresh(true,500,2000,20);
+    Rig *rig=fresh(true,500,20);
     rig->fence.submitted(21);
-    /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
-    for(uint32_t i=0;i<12;++i) {
-        rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,1000-i);
-        const uint32_t before=rig->fence.progress();   /* what a CPU lock's patience goes by (NativeAdrenoSurfaceWait) */
-        EXPECT(a830HostRunCalls(true)==1 && sink.lost==0 && rig->fence.progress()==before+1);
-    }
-    /* a moving fence (more work submitted meanwhile) is progress as well. It moves without its interrupt here, so every look
-     * also counts a missed fence interrupt and queues a retire call (W-025): the calls of a turn are the look and that retire. */
+    /* A ring that stands still however long is not this look's to judge (A830Recovery's), and it reads no register for it. */
+    const uint64_t accesses=rig->gpu.accessCount();
+    for(uint32_t i=0;i<240;++i)EXPECT(a830HostRunCalls(true)==1 && !sink.lost && !rig->fence.lost());
+    EXPECT(rig->gpu.accessCount()==accesses && !rig->fence.watchdogStats().irq_missed);
+    /* A fence that moves without its interrupt: every look counts a missed one and queues a retire call (W-025), so the calls of a
+     * turn are the look and that retire. */
     rig->fence.submitted(30);
     for(uint32_t i=0;i<6;++i) {
         rig->publish(21+i);
@@ -626,57 +645,19 @@ void watchdogProgress()
     a830HostManualCalls(false);
 }
 
-void watchdogBvProgress()
-{
-    a830HostManualCalls(true);
-    for(const bool enabled:{false,true}) {
-        Rig *rig=fresh(true,500,2000,20,enabled);
-        rig->fence.submitted(21);
-        rig->gpu.startLog();
-        EXPECT(a830HostRunCalls(true)==1 && !sink.lost);
-        bool sampledBv=false;
-        for(const auto &op:rig->gpu.stopLog())
-            if(!op.write && op.dword==A8XX_CP_RB_RPTR_BV)sampledBv=true;
-        EXPECT(sampledBv==enabled && !rig->gpu.apertureNow());
-        for(unsigned i=0;i<8 && !sink.lost;++i) {
-            /* A steady BR and RPTR can hide progress within one BV IB. */
-            rig->gpu.setPipe(A8XX_PIPE_BV,A8XX_CP_IB2_REM_SIZE,1000-i);
-            EXPECT(a830HostRunCalls(true)==1);
-        }
-        EXPECT(sink.lost==unsigned(!enabled));
-        if(enabled) {
-            EXPECT(!rig->fence.watchdogStats().stalled_ms && !rig->gpu.apertureNow());
-            for(unsigned i=0;i<4;++i)EXPECT(a830HostRunCalls(true)==1 && sink.lost==unsigned(i==3));
-        }
-        EXPECT(sink.report.kind==A830IrqFaultWatchdog && rig->fence.watchdogStats().hangs==1);
-    }
-    a830HostManualCalls(false);
-}
-
-void watchdogWithoutIrq()
-{
-    a830HostManualCalls(true);
-    Rig *rig=fresh(false,500,1000);
-    adreno830_status.stage=A830SRunning;
-    rig->fence.submitted(3);
-    for(int i=0;i<3;++i)a830HostRunCalls(true);
-    EXPECT(rig->fence.lost() && adreno830_status.state==A830Lost && adreno830_status.hangs==1);
-    EXPECT(rig->fence.waitNs(3,0)==kA830NotResponding);
-    a830HostManualCalls(false);
-}
-
-/* Threaded thread calls and real time: a 20 ms / 80 ms watchdog fires once on a stalled ring. The report is waited for on a
- * monotonic deadline (200 watchdog periods), not on a fixed count of 5 ms sleeps: how long a loaded host takes to run the
- * watchdog thread is not the property. What is asserted is unchanged - the stall is reported exactly once, and a later
- * period does not report it again. */
+/* Threaded thread calls and real time: a 20 ms look wakes the waiter of a completion whose interrupt was lost, once. */
 void watchdogThreaded()
 {
-    Rig *rig=fresh(true,20,80);
+    Rig *rig=fresh(true,20);
     rig->fence.submitted(2);
-    EXPECT(waitFor(20000,[&] {return sink.lost!=0;}));   /* 20 s against an 80 ms hang and a 20 ms period */
-    EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog);
+    IOReturn result=kIOReturnIOError;
+    std::thread waiter([&] {result=rig->fence.waitNs(2,UINT64_MAX);});
+    waitUntilBlocked(rig->fence);
+    rig->publish(2);
+    waiter.join();
+    EXPECT(result==kIOReturnSuccess && waitFor(handshake_ms,[&] {return sink.missed!=0;}));
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    EXPECT(sink.lost==1);
+    EXPECT(sink.missed==1 && !sink.lost);
 }
 
 /* ---- queue meter (ARCHITECTURE 4.13.5) ---- */
@@ -735,20 +716,20 @@ void queueMeter()
     EXPECT(q.completed==0 && q.missed==1 && q.submitted==0);
     EXPECT(adreno830_status.retired==108); // includes hardware completions with overwritten/missing stamps
     ++queueCases;
-    /* The recovery's forced fences: skipped (never backwards), not measured; a cleared memptrs fence measures nothing. */
+    /* A recovery: nothing on the rings keeps its stamp. 109 is given up (a completion nobody measured), 110 runs again and is measured
+     * from its second start. */
     f.queueSubmitted(109,t0);f.queueSubmitted(110,t0);
-    f.queueSkip(110);
-    rig->publish(110);f.queueCompleted(t0+ms,false);
-    f.queueSkip(105);
-    EXPECT(f.queueSeen()==110);
+    f.queueRestart();
+    f.queueSubmitted(110,t0+ms);
+    rig->publish(110);f.queueCompleted(t0+3*ms,false);
+    f.takeQueueAt(&q,t0+3*ms);
+    EXPECT(q.submitted==3 && q.completed==1 && q.missed==1 && q.max_us==2000 && f.queueSeen()==110 && adreno830_status.retired==110);
     f.queueSubmitted(111,t0);
-    f.forceComplete(111);
-    f.queueCompleted(t0+ms,false);
+    rig->publish(0);f.queueCompleted(t0,false);     /* a cleared memptrs fence measures nothing */
+    EXPECT(f.queueSeen()==110 && adreno830_status.retired==110);
+    rig->publish(111);f.queueCompleted(t0+ms,false);
     f.takeQueueAt(&q,t0+ms);
-    EXPECT(q.submitted==3 && q.completed==0 && q.missed==0 && f.queueSeen()==111 && f.completed()==111);
-    rig->publish(0);f.queueCompleted(t0,false);
-    EXPECT(f.queueSeen()==111 && adreno830_status.retired==108);
-    rig->publish(111);
+    EXPECT(q.completed==1 && f.queueSeen()==111);
     ++queueCases;
     /* Real time: the ring's stamp hook, then the CP completes and interrupts: the top half measures. */
     A830Fence::ringStamp(&f,112,NativeAdrenoRingSourceKernel);
@@ -786,7 +767,7 @@ void queueMeter()
     /* The meter starts at the fence the CP reached before start(). */
     static uint32_t early[16]={0,50};
     A830Fence *late=new A830Fence;   /* kept, like the rigs: its watchdog call stays allocated */
-    A830FenceConfig config{};config.memptrs=early;config.watchdog_period_ms=3600000;config.hang_ms=3600000;
+    A830FenceConfig config{};config.memptrs=early;config.watchdog_period_ms=3600000;
     EXPECT(late->start(config)==kIOReturnSuccess && late->queueSeen()==50);
     late->stopWatchdog();
     ++queueCases;
@@ -823,7 +804,7 @@ void cpTiming()
     Rig *skew=new Rig;
     skew->publish(0);
     A830FenceConfig fc{};
-    fc.memptrs=skew->memptrs;fc.watchdog_period_ms=3600000;fc.hang_ms=3600000;fc.timing=skewed+1;
+    fc.memptrs=skew->memptrs;fc.watchdog_period_ms=3600000;fc.timing=skewed+1;
     previous=skew;
     EXPECT(skew->fence.start(fc)==kIOReturnSuccess);
     skew->fence.stopWatchdog();
@@ -896,12 +877,14 @@ void cpTiming()
     uint64_t held=0,end=0,done=0;
     EXPECT(r.samples==5 && r.seen==5 && r.polled==1 && r.st.n==4 && r.st.max==1200 && !a830cptiming::Read(slots,3,&held,&end,&done) &&
           a830cptiming::Read(slots,67,&held,&end,&done) && held==s+400*19200);
-    /* a recovery's forced fence: its seqnos are skipped, not sampled */
+    /* a job a recovery gave up: it never wrote its slot, so it is not sampled */
     f.queueSubmitted(68,mach(s+500*19200)-ms,NativeAdrenoRingSourceRender);
-    f.forceComplete(68);
+    f.queueRestart();
+    rig->publish(68);
+    f.queueCompleted(mach(d+500*19200),false);
     r=f.cpTimingReport(scratch);
-    EXPECT(f.queueSeen()==68 && r.samples==5 && r.seen==5 && r.untimed==61);   /* seqno 2 and the 60 seqnos 7..66 the pass
-                                                                               * took with 67: each looked, none stamped */
+    EXPECT(f.queueSeen()==68 && r.samples==5 && r.seen==5 && r.untimed==62);   /* seqno 2, the 60 seqnos 7..66 the pass took with 67
+                                                                               * and 68: each looked, none stamped */
     /* reset from outside: the window and the counters; the relation stays (no jump, the same bias) */
     f.cpTimingReset();
     r=f.cpTimingReport(scratch);
@@ -949,10 +932,10 @@ void queueRacing()
     ++queueCases;
 }
 
-/* Hardware retirement across UINT32_MAX, old observations, cancelled jobs and resumed work. */
+/* Hardware retirement across UINT32_MAX and old observations. */
 void retirementWrap()
 {
-    Rig *rig=fresh(false,0,0,0xfffffffdu);
+    Rig *rig=fresh(false,0,0xfffffffdu);
     A830Fence &f=rig->fence;
     EXPECT(f.queueSeen()==0xfffffffdu && adreno830_status.retired==0);
     rig->publish(0xffffffffu);f.queueCompleted(a830Now(),true);
@@ -962,10 +945,8 @@ void retirementWrap()
     EXPECT(adreno830_status.retired==3);
     rig->publish(0xffffffffu);f.queueCompleted(a830Now(),false);
     EXPECT(adreno830_status.retired==3);
-    f.forceComplete(3);f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==3);
     rig->publish(5);f.queueCompleted(a830Now(),true);
-    EXPECT(adreno830_status.retired==5);
+    EXPECT(adreno830_status.retired==7);
 }
 
 /* The accountant's second look: a completion that arrives in the middle of a pass (its interrupt on another CPU finds the accountant at
@@ -1069,13 +1050,14 @@ void queueAttribution()
     f.takeQueueAt(&q,t0+96*ms);
     EXPECT(q.completed==63 && q.missed==0 && !q.rs_jobs && !q.ext_jobs);
     ++attributionCases;
-    /* A recovery's skip over E 147: R 148's job ahead was never accounted, so its fw is unknown; its service runs from its stamp. */
+    /* A recovery gives up E 147; R 148 runs again, alone: its service runs from its second stamp and nothing was ahead of it. */
     f.queueSubmitted(147,t0+100*ms,kExternal);f.queueSubmitted(148,t0+101*ms,kRender);
-    f.queueSkip(147);
-    EXPECT(f.queueSeen()==147);
+    f.queueRestart();
+    at(147,t0+102*ms);
+    f.queueSubmitted(148,t0+103*ms,kRender);
     at(148,t0+110*ms);
     f.takeQueueAt(&q,t0+111*ms);
-    EXPECT(q.completed==1 && q.rs_jobs==1 && q.rs_max_us==9000 && q.fw_jobs==0 && f.queueSeen()==148);
+    EXPECT(q.completed==1 && q.missed==1 && q.rs_jobs==1 && q.rs_max_us==7000 && q.fw_jobs==1 && !q.fw_max_us && f.queueSeen()==148);
     ++attributionCases;
     /* Context entries (client switches) are counted per period, whatever the source. */
     f.queueSubmitted(149,t0+120*ms,kRender|NativeAdrenoRingStampContext);
@@ -1242,7 +1224,7 @@ void eventSliceAndCounters()
  * interrupt ends it early. */
 void pauseBounded()
 {
-    Rig *rig=fresh(true,30,3600000);
+    Rig *rig=fresh(true,30);
     rig->fence.stopWatchdog();   /* the period bounds the pause; no watchdog look runs */
     a830HostRecordWaits(true);
     const uint64_t at=a830Now();
@@ -1258,7 +1240,7 @@ void pauseBounded()
 }
 
 /* The service times as totals per process (machdep.piano_gpu_frames): the row goes with the stamp; a completion that nothing separates
- * from another process' gives nobody its time; a lost stamp and a recovery's skip count as such. */
+ * from another process' gives nobody its time; a lost stamp and a job a recovery gave up count as such. */
 void frameTimes()
 {
     Rig *rig=fresh();
@@ -1295,16 +1277,17 @@ void frameTimes()
     for(uint32_t seq=8;seq<=77;++seq)f.queueSubmitted(seq,t0+50*ms,flags(kExternal,app));
     at(77,t0+60*ms);
     EXPECT(total(NativeAdrenoFrameLostJobs)==6 && of(app,NativeAdrenoFrameJobs)==4+64 && of(app,NativeAdrenoFrameUntimed)==1+64 && time(app)==16*ms);
-    /* A recovery forces three fences; the job after it is measured from its own stamp. */
+    /* A recovery gives up three; the job after them is measured from its own stamp. */
     for(uint32_t seq=78;seq<=80;++seq)f.queueSubmitted(seq,t0+70*ms,flags(kExternal,app));
-    f.queueSkip(80);
+    f.queueRestart();
+    at(80,t0+80*ms);
     f.queueSubmitted(81,t0+90*ms,flags(kRender,ws));
     at(81,t0+95*ms);
-    EXPECT(total(NativeAdrenoFrameSkippedJobs)==3 && of(app,NativeAdrenoFrameJobs)==68 && time(ws)==8*ms);
+    EXPECT(total(NativeAdrenoFrameLostJobs)==6+3 && of(app,NativeAdrenoFrameJobs)==68 && time(ws)==8*ms);
     /* The place has a later job by now (its stamp's 14 bits of fence are the same, the row's 24 are not): nobody's. */
     f.queueSubmitted(82+16384,t0+100*ms,flags(kExternal,app));
     at(82,t0+101*ms);
-    EXPECT(total(NativeAdrenoFrameLostJobs)==7 && of(app,NativeAdrenoFrameJobs)==68 && time(app)==16*ms);
+    EXPECT(total(NativeAdrenoFrameLostJobs)==10 && of(app,NativeAdrenoFrameJobs)==68 && time(app)==16*ms);
     ++attributionCases;
 }
 
@@ -1321,12 +1304,10 @@ int main()
     wakeBeforeAccounting();
     interruptedReturnsTimeout();
     closingAndLost();
-    recoveryCompletesWaiters();
-    watchdogHang();
+    ringsFinishInAnyOrder();
+    recoveryGivesUpOne();
     watchdogShutdown();
-    watchdogProgress();
-    watchdogBvProgress();
-    watchdogWithoutIrq();
+    watchdogLooks();
     watchdogThreaded();
     retireKickWhileIrqOff();
     eventSliceAndCounters();
@@ -1344,21 +1325,21 @@ int main()
     a830HostShutdown();
     std::printf("PASS: CP-side timing: %u checks (every accounted framed seqno takes its slot's three stamps with the queue "
                 "meter's stamp and the notice's time; a kernel seqno counts untimed; only a pass's newest seqno has a latency; "
-                "a stampless job, a poll, the slot's wrap, a recovery's skip; the window reads and resets from outside with the "
+                "a stampless job, a poll, the slot's wrap, a job given up; the window reads and resets from outside with the "
                 "counter's relation kept; a misaligned view binds nothing)\n",timingChecks);
     std::printf("PASS: job attribution: %u cases (service from the later of stamp and previous completion, external time ahead of "
                 "each render-server job without what the oldest had run by its stamp, n4 above 4 ms, external jobs and busy time, "
                 "several completions under one interrupt (fw high with the external job first, low behind the render server's), kernel "
-                "work ahead, more than 63 ahead, 128 or more ahead and a stampless job ahead unknown, a skip, context entries, polled "
+                "work ahead, more than 63 ahead, 128 or more ahead and a stampless job ahead unknown, a recovery, context entries, polled "
                 "periods, a caller's clock older than the last pass, the frame ledger's totals per process, 20000 completions by kind raced by three accountants)\n",
                 attributionCases);
     std::printf("PASS: queue meter: %u cases (stamps and ring depth, completions accounted once from the top half, a waiter "
                 "or the polled take, average/maximum/16 ms counts per period, 40-bit stamp clock, 64 stamps with missed "
-                "ones counted, recovery skips, the accountant's second pass with a fresh clock for a completion that came during "
+                "ones counted, a recovery, the accountant's second pass with a fresh clock for a completion that came during "
                 "its pass, 20000 completions raced by three accountants with nobody calling after the last)\n",queueCases);
     std::printf("PASS: A830Fence %u checks: 3000 racing interrupt wakeups without a lost one, timeout, interrupted -> Timeout, "
                 "closing -> Aborted, lost -> NotResponding, no MMIO and no timer slice while waiting with 332 on (W-025), the watchdog's missed "
-                "fence interrupt (waiters woken, counted, retire kicked), a storm trip wakes waiters into polling, watchdog "
-                "hang/progress/disarm, recovery\n",checks);
+                "fence interrupt (waiters woken, counted, retire kicked), a storm trip wakes waiters into polling, a "
+                "still ring is no hang here, four rings finishing in any order, a recovery that gives up one job\n",checks);
     return 0;
 }

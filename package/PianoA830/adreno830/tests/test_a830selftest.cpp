@@ -249,7 +249,7 @@ IOReturn recover(void *c,uint16_t reason)
     CHECK(w->allocated==w->released+1 && w->unmaps==w->released);
     ++w->recoveries;
     w->hang_all=w->hang_coherent_blit=w->hang_coherent_write=false;
-    w->fence.forceComplete(w->cp.seq);
+    __atomic_store_n(&w->memptrs[1],w->cp.seq,__ATOMIC_RELEASE);w->fence.wakeAll();
     return kIOReturnSuccess;
 }
 
