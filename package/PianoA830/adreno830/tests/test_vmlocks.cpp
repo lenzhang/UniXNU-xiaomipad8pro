@@ -171,6 +171,73 @@ static void submitBesideTableWork()
     down(p);
 }
 
+/* result_ is the VM's one last-operation slot: unmap cleared it before it took the table lock, racing a map inside its table
+ * transaction and a reader of lastResult(). One map stopped in its table transaction while an unmap starts, and lastResult()
+ * read beside maps and unmaps on another thread; every early return still clears it (a refused unmap, a detached VM). */
+static void resultAccess()
+{
+    Paged p;
+    CHECK(up(p)==kIOReturnSuccess);
+    NativeAdrenoMemory own,slow;
+    CHECK(!own.allocateUser(2*4096,40,2*4096,true));
+    CHECK(!slow.importTask(Task,0x30000000,2*4096,40,2*4096));   /* an import: its publication is the map's stop point */
+    uint64_t ownHandle=0;
+    OK(!map(p.vm,&own,Base,3,&ownHandle) && ownHandle);
+    OK(p.vm.lastResult().complete && p.vm.lastResult().completed_spans==own.spanCount());
+    /* A refused unmap still clears the last result: no stale span count or completion. */
+    OK(p.vm.unmap(ownHandle+100)==kIOReturnBadArgument && !p.vm.lastResult().complete && !p.vm.lastResult().completed_spans &&
+       !p.vm.lastResult().operation && !p.vm.lastResult().quarantine);
+    OK(!p.vm.unmap(ownHandle) && p.vm.lastResult().complete && p.vm.lastResult().completed_spans==own.spanCount());
+
+    /* lastResult() read while another thread maps and unmaps. */
+    std::atomic<bool> go{false},done{false};
+    std::atomic<unsigned> reads{0},completes{0};
+    std::atomic<uint64_t> spansRead{0};
+    std::thread reader([&] {
+        while(!go.load())std::this_thread::yield();
+        do {
+            const NativeAdrenoVmResult result=p.vm.lastResult();
+            ++reads;if(result.complete)++completes;spansRead.fetch_add(result.completed_spans,std::memory_order_relaxed);
+        } while(!done.load());
+    });
+    go=true;
+    for(unsigned i=0;i<32;++i) {
+        uint64_t handle=0;
+        CHECK(!map(p.vm,&own,Base,3,&handle) && handle);
+        CHECK(!p.vm.unmap(handle));
+    }
+    done=true;reader.join();
+    OK(reads.load()>0 && completes.load()>0 && spansRead.load()>0 && p.vm.lastResult().complete &&
+       p.vm.lastResult().completed_spans==own.spanCount());
+
+    /* An unmap starting while a map is stopped in its table transaction (holding the VM lock): the unmap's result_ clear and
+     * the map's result_ writes are the two sides of the race. */
+    CHECK(!map(p.vm,&own,Base,3,&ownHandle) && ownHandle);
+    uint64_t slowHandle=0;
+    stopped=false;released=false;
+    std::thread mapper([&] {
+        stopThread=std::this_thread::get_id();
+        CHECK(!map(p.vm,&slow,Base+Step,ArmSmmu4KRead,&slowHandle) && slowHandle);
+    });
+    while(!stopped)std::this_thread::yield();
+    std::atomic<bool> started{false};
+    IOReturn unmapped=kIOReturnSuccess;
+    std::thread unmapper([&] {started=true;unmapped=p.vm.unmap(ownHandle);});
+    while(!started.load())std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::microseconds(1000));   /* the clear runs before the waiter takes the lock */
+    released=true;mapper.join();stopThread=std::thread::id();
+    unmapper.join();
+    OK(unmapped==kIOReturnSuccess && p.vm.lastResult().complete &&
+       p.vm.lastResult().completed_spans==own.spanCount());
+
+    CHECK(!p.vm.unmap(slowHandle));
+    CHECK(!own.release() && !slow.release());
+    down(p);
+    /* The detached VM clears the last result on a refused unmap too, and says NotReady. */
+    CHECK(p.vm.unmap(ownHandle)==kIOReturnNotReady && !p.vm.lastResult().complete && !p.vm.lastResult().completed_spans &&
+          !p.vm.lastResult().operation && !p.vm.lastResult().quarantine);
+}
+
 /* Everyone at once: submitters over a set of long-lived BOs and one BO that an unmapper keeps mapping again, mappers of their own BOs,
  * the tick's trim and the slot walks. */
 static unsigned threads(unsigned rounds)
@@ -265,6 +332,7 @@ int main(int argc,char **argv)
 {
     const bool many=argc>1 && !std::strcmp(argv[1],"--threads");
     submitBesideTableWork();
+    resultAccess();
     std::printf("PASS: VM locks (W-025): %u checks: a submission's describe, holds, maintenance, display request and retirement "
         "beside a map stopped in its table transaction, without a wait; an unmap stopped in its TLB sync already hid its record; ",checks);
     threads(many?4000:400);

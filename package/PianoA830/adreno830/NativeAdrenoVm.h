@@ -372,7 +372,7 @@ public:
     size_t objectCount() const {return __atomic_load_n(&objects_,__ATOMIC_RELAXED);}
     uint64_t mappedBytes() const {return __atomic_load_n(&bytes_,__ATOMIC_RELAXED);}   /* read without the VM lock (status row) */
     size_t spanCount() const {return lower_count_+upper_count_;}
-    NativeAdrenoVmResult lastResult() const {return result_;}
+    NativeAdrenoVmResult lastResult() const;
     unsigned bank() const {return bank_;}
     /* UniXNU-piano (2026-11-23, GPU-PAGED P1, private P1-GATE.md): the paged VM.
      * preparePaged, before the bank is programmed: the records, the first table chunk and the space's root page (*root: TTBR0 for

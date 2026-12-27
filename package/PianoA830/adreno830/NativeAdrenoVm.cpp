@@ -860,12 +860,17 @@ bool NativeAdrenoVm::completed(uint64_t fence) const
     if(!fence)return true;
     return fences_ && fences_->passed(uint32_t(fence));
 }
+NativeAdrenoVmResult NativeAdrenoVm::lastResult() const
+{
+    VM_LOCKED;
+    return result_;
+}
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
     __atomic_store_n(&native_adreno_trace_stage,10,__ATOMIC_RELAXED);
+    VM_LOCKED;
     result_={};
     if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=nullptr;
     {
