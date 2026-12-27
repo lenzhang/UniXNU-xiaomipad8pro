@@ -236,6 +236,25 @@ static void resultAccess()
     /* The detached VM clears the last result on a refused unmap too, and says NotReady. */
     CHECK(p.vm.unmap(ownHandle)==kIOReturnNotReady && !p.vm.lastResult().complete && !p.vm.lastResult().completed_spans &&
           !p.vm.lastResult().operation && !p.vm.lastResult().quarantine);
+    /* Detach freed the table lock: a refused unmap still clears result_ and lastResult() still reads it, so the two sides
+     * race on a detached VM (and on one never attached). */
+    std::atomic<bool> dgo{false},dstarted{false},ddone{false};
+    std::atomic<unsigned> dreads{0},dclears{0};
+    std::thread dreader([&] {
+        while(!dgo.load())std::this_thread::yield();
+        dstarted=true;
+        do {
+            const NativeAdrenoVmResult result=p.vm.lastResult();
+            ++dreads;if(!result.complete && !result.completed_spans)++dclears;
+        } while(!ddone.load());
+    });
+    dgo=true;
+    while(!dstarted.load())std::this_thread::yield();
+    for(unsigned i=0;i<4096;++i) CHECK(p.vm.unmap(ownHandle)==kIOReturnNotReady);
+    ddone=true;dreader.join();
+    OK(dreads.load()>0 && dclears.load()==dreads.load());
+    OK(p.vm.lastResult().complete==false && !p.vm.lastResult().completed_spans && !p.vm.lastResult().operation &&
+       !p.vm.lastResult().quarantine);
 }
 
 /* Everyone at once: submitters over a set of long-lived BOs and one BO that an unmapper keeps mapping again, mappers of their own BOs,
