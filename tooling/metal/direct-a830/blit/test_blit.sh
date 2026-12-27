@@ -11,6 +11,7 @@
 # field table the binary prints is compared with adreno_pm4.xml. Without one
 # that step reports SKIP. BLIT_OUT picks the build directory.
 set -euo pipefail
+unset "${!GIT_@}"
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)

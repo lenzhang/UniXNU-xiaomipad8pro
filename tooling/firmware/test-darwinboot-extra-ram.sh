@@ -7,6 +7,7 @@
 # run the checkout-independent C and fixture tests directly from patch 0006.
 #   DARWINBOOT=<checkout> tooling/firmware/test-darwinboot-extra-ram.sh   (optional default checkout; explicit checkout must contain the pin)
 set -euo pipefail
+unset "${!GIT_@}"
 D=$(cd "$(dirname "$0")/../.." && pwd)
 R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
 SRC=${DARWINBOOT:-$R/DarwinBoot}

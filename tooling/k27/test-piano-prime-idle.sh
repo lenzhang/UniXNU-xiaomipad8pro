@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
+unset "${!GIT_@}"
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/piano-prime-idle.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT

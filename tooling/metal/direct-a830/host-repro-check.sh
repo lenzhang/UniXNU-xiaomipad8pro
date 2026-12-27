@@ -6,6 +6,7 @@
 # usage: tooling/metal/direct-a830/host-repro-check.sh [--keep]
 # Run from a worktree whose out/ is empty or absent (the copies carry it).
 set -euo pipefail
+unset "${!GIT_@}"
 here=$(cd -P "$(dirname "$0")" && pwd -P)
 root=$(cd -P "$here/../../.." && pwd -P)
 out_entry=

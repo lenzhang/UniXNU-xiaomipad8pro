@@ -16,6 +16,7 @@
 # and fails the script. ROP_SKIP_MUTANTS=1 skips that step. ROP_OUT picks the
 # build directory.
 set -euo pipefail
+unset "${!GIT_@}"
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)

@@ -8,6 +8,7 @@
 # Everything (sources, build trees, caches, staged binaries, result sets) lives under $CONFORMANCE_WORK;
 # the repository holds only this recipe, pins.txt and the runner. Builds run under nice -n 19 with -j4.
 set -euo pipefail
+unset "${!GIT_@}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 CF=$(cd "$HERE/.." && pwd)
 W=${CONFORMANCE_WORK:?set CONFORMANCE_WORK to the work folder on the external disk}

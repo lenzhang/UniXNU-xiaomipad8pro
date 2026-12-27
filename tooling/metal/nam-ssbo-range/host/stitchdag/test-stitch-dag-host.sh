@@ -7,6 +7,7 @@
 # and local Cargo.lock before extending engine_stitched with the compiler output.
 # Pass - for TRANSLATOR to run the Metal and MPS cases without the Rust tests.
 set -euo pipefail
+unset "${!GIT_@}"
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../../.." && pwd)
