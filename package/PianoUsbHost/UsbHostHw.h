@@ -72,7 +72,9 @@ constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // 
 // enumeration of the device); the bit keeps the high-speed terminations. dwc3's core init stores read | bit when the board's DT has
 // snps,resume-hs-terminations (the sm8750 USB node does: the controller is paired with the M31 eUSB2 PHY, whose host-mode USB 2
 // L1/L2 resume needs it); it is never cleared again, for neither role.
-constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+// GUCTL1.PARKMODE_DISABLE_SS (bit 17): set with the QMP USB 3 PIPE clock for SuperSpeed hubs and storage (dwc3 park mode off;
+// Snapdragon8Elite-Hackintosh UsbHostPinDPolicy.h). High speed keeps the bit as found.
+constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10, kGuctl1ParkmodeDisableSs = 1u << 17;
 // GUCTL1[23:21] (+0xc11c), Android dwc3-msm host value 1 (REA-android-usbhost-dock-1213.md section 1.2 step 13, dwc3-msm start_host: the
 // read-modify-write (GUCTL1 & 0xff1fffff) | 0x200000, run for a DWC_usb31 whose GVERSION is above 1.70a; the field's bit 21 is the park-mode
 // disable of this IP generation, mainline names only bits 16/17).

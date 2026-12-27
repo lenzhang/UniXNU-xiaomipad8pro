@@ -57,9 +57,13 @@ void testSwitch(bool usb3)
   const SwitchResult sw = hostSwitch(h, usb3);
   CHECK(sw.ok && sw.wasRunning && sw.devHalted && sw.csftrst && !sw.gctlReset && sw.ssOverrideCleared && sw.hsOverrideCleared && sw.hostMode);
   CHECK(prtcap(m.gctl) == kPrtcapHost && (m.gsts & 3) == 1);
-  CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & (kGusb3PipeSusphy | kGusb3PipeUxExitPx)));
+  // QMP USB 3 adds UX_EXIT_IN_PX and DISRXDETINP3; high speed keeps dwc3_ss_phy_setup's word (both clear).
+  const uint32_t qmp3 = usb3 ? (kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3) : 0;
+  CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy) &&
+        (m.gusb3 & (kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3)) == qmp3);
   CHECK(m.guctl == 0x0c808010);   // HSTINAUTORETRY as found: a retry the xHCI cannot see leaves the endpoint stuck
-  CHECK(m.guctl1 == (0x81200000u | kGuctl1ResumeOpmodeHsHost) && sw.clockGatingOff && (m.gctl & kGctlDsblClkGtng));
+  CHECK(m.guctl1 == ((0x81200000u | kGuctl1ResumeOpmodeHsHost) | (usb3 ? kGuctl1ParkmodeDisableSs : 0)) &&
+        sw.clockGatingOff && (m.gctl & kGctlDsblClkGtng));
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) != usb3 && !(m.qsGeneral & kQsPipeUtmiClkDis) && !(m.qsExtra & kQscratchSsDisable) == usb3);
   CHECK((m.gevntsiz & kGevntSizIntMask) && !(m.dctl & kDctlRunStop) && m.xhciStores == 0 && sw.glueStores == m.glueStores);

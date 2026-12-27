@@ -152,9 +152,10 @@ template <class Hal> bool selectPipeClock(Hal &h, bool usb3, unsigned &stores, u
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
 // interrupt masked; the glue (VBUS/session override off: the host role; the PIPE clock, from the USB 3 PHY when it runs, before the
 // soft reset, which needs it); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
-// by Linux's rule; the PHY suspend bits off; PRTCAPDIR = host (with the clock gating off where Linux's STAR 4846132 rule holds) and
-// GUCTL1's host words; GSTS.CURMOD read back as host. GUCTL.HSTINAUTORETRY stays as it is: Linux took it out of its host setup
-// (734ae15ab95a), a retry the xHCI cannot see leaves the endpoint stuck.
+// by Linux's rule; the PHY suspend bits off (with the QMP USB 3 PIPE clock, plus UX_EXIT_IN_PX, DISRXDETINP3 and GUCTL1's
+// PARKMODE_DISABLE_SS for SuperSpeed hubs and storage); PRTCAPDIR = host (with the clock gating off where Linux's STAR 4846132 rule
+// holds) and GUCTL1's host words; GSTS.CURMOD read back as host. GUCTL.HSTINAUTORETRY stays as it is: Linux took it out of its
+// host setup (734ae15ab95a), a retry the xHCI cannot see leaves the endpoint stuck.
 template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
 {
   using namespace pianohw;
@@ -225,11 +226,18 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
     r.gctlReset = true;
   }
   wr(kGusb2PhyCfg, rd(kGusb2PhyCfg) & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
-  wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~(kGusb3PipeSusphy | kGusb3PipeUxExitPx));   // dwc3_ss_phy_setup
+  // On the QMP USB 3 PIPE clock the SM8750 host needs UX_EXIT_IN_PX (leave U1/U2/U3 by LFPS in Px) and DISRXDETINP3 (P3 before
+  // RxDetect): the SuperSpeed hubs and storage devices that enumerate at 10 Gbps with them. High speed keeps dwc3_ss_phy_setup's
+  // word. Source: Snapdragon8Elite-Hackintosh UsbHostPinDPolicy.h (Dwc3HostQuirks), verified on piano with UASP NVMe.
+  uint32_t gusb3 = rd(kGusb3PipeCtl) & ~(kGusb3PipeSusphy | kGusb3PipeUxExitPx);
+  if (usb3) gusb3 |= kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3;
+  wr(kGusb3PipeCtl, gusb3);
   const uint32_t gating = needsDsblClkGtng(r.gsnpsid, r.gversion, rd(kGhwparams0), rd(kGhwparams1)) ? kGctlDsblClkGtng : 0;
   r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
   wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
-  wr(kGuctl1, guctl1HostWord(rd(kGuctl1), needsGuctl1HostField(r.gsnpsid, r.gversion)));
+  uint32_t guctl1 = guctl1HostWord(rd(kGuctl1), needsGuctl1HostField(r.gsnpsid, r.gversion));
+  if (usb3) guctl1 |= kGuctl1ParkmodeDisableSs;
+  wr(kGuctl1, guctl1);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
