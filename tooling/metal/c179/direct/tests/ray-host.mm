@@ -410,6 +410,28 @@ static void sys_dcache_flush(void*, size_t) {}
 #include "DirectRayBatch.inc"
 #include "batch.inc"
 #include "bridge.inc"
+static bool directRayTracing() { return fuse; }
+static int nmb_encoder_set_buffer(NmbEncoder*, int, void*, int, uint32_t) { return 1; }
+@interface BridgeCompute : NBEncoder {
+@public
+    DirectEncoder work;
+}
+@end
+@implementation BridgeCompute
+- (DirectEncoder*)nativeCompute { return &work; }
+- (void)check:(int)ok what:(const char*)name { if (!ok) throw std::runtime_error(name); }
+#include "setter.inc"
+@end
+
+static native::Engine::Batch::Dispatch bindTrace(const DirectEncoder& encoder)
+{
+    native::Engine::Batch::Dispatch work;
+    for (unsigned index = 0; index < encoder.buffers.size(); ++index) {
+        const auto& slot = encoder.buffers[index];
+#include "bridge-consume.inc"
+    }
+    return work;
+}
 
 static NBAccelerationStructure* allocate(size_t bytes)
 {
@@ -457,17 +479,21 @@ int runTests()
         scene.instancedAccelerationStructures = @[(id)blas];
         [build buildAccelerationStructure:(id)tlas descriptor:scene scratchBuffer:scratch scratchBufferOffset:0];
         [build copyAccelerationStructure:(id)tlas toAccelerationStructure:(id)copy];
-        DirectEncoder work;
+        auto* encoder = [BridgeCompute new];
+        encoder.handle = &traces;
+        auto& work = encoder->work;
+        rejects([&]{ [encoder setAccelerationStructure:(id)scratch atBufferIndex:7]; });
+        rejects([&]{ [encoder setAccelerationStructure:(id)tlas atBufferIndex:native::buffer_slots]; });
         auto append = [&](NBAccelerationStructure* as) {
-            auto view = as.nativeView;
-            work.buffers[7] = {nil,nil,0,std::move(view.structure)};
-            native::Engine::Batch::Dispatch d;
-            d.bindings.push_back(work.buffers[7].acceleration->structure->bind(7));
+            [encoder setAccelerationStructure:(id)as atBufferIndex:7];
+            auto d = bindTrace(work);
+            check(d.bindings.size() == 1 && d.bindings[0].index == 7, "bridge AS binding");
             check(work.append(&traces,std::move(d)) == 1, "queue trace");
         };
         append(tlas);
         append(copy);
-        work.buffers[7] = {};
+        [encoder setAccelerationStructure:nil atBufferIndex:7];
+        check(bindTrace(work).bindings.empty(), "bridge clear");
         work.batch.reset();
         check(traces.tasks.size() == 1, "merged trace batch");
         rejects([&]{ traces.tasks[0](); });
@@ -502,6 +528,16 @@ int runTests()
         record();
         rejects([&]{ builds.tasks[7](); });
         check(submitted == retired+1, "bad vertex span submitted");
+        tri.vertexBuffer = (id)buffer(sizeof data, data);
+        const uint32_t indices[] = {0,1,3};
+        tri.indexType = MTLIndexTypeUInt32;
+        tri.indexBuffer = (id)buffer(sizeof indices, indices);
+        record();
+        const auto beforeInvalid = retired;
+        rejects([&]{ builds.tasks[8](); });
+        check(retired == beforeInvalid+1, "bad index should be detected by the kernel");
+        rejects([&]{ blas.nativeView.structure->checkReady(); });
+        tri.indexBuffer = nil;
         std::weak_ptr<DirectASPlacement> owner;
         NmbEncoder parked;
         @autoreleasepool {

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline C++ execution of the Direct BVH plans/kernels and Metal encoder methods."""
+"""Run in the composed tree with nice -n 19 python3 tooling/metal/c179/direct/tests/ray-host.py.
+
+Execute the Direct BVH plans/kernels and Metal encoder methods on CPU only.
+The DirectCompute slot/batch and DirectDevice size hunks must be applied.
+"""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -48,6 +52,15 @@ constexpr size_t header_alignment = 256;
         '''static bvh::GpuBvhBuilder& nativeBvhBuilder() { return builder; }
 ''' + ray[ray.index('static bvh::GpuBvhBuffer directBuildView'):])
     compute = (direct/'DirectCompute.inc').read_text()
+    overlays = []
+    for patch in ('frontend.patch', 'frontend-installed.patch'):
+        additions = '\n'.join(line[1:] for line in (direct/patch).read_text().splitlines() if line.startswith('+'))
+        overlays.append(section(additions, '- (void)setAccelerationStructure:', '\n}') + '\n}\n')
+    if overlays[0] != overlays[1]:
+        raise ValueError('public and installed ray bindings diverged')
+    (out/'setter.inc').write_text(overlays[0])
+    (out/'bridge-consume.inc').write_text(section(compute, '                if (slot.acceleration)',
+                                                   '                const uint64_t storage ='))
     # Exercise the actual bridge batching and submission callback after the
     # composer hunk. The transport is an in-memory FIFO.
     (out/'batch.inc').write_text(section(compute, 'struct DirectEncoder {', '    piano::direct::FailureReason lastFailureReason') +
