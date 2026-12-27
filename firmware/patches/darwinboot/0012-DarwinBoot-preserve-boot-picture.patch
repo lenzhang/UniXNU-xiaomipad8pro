@@ -1,0 +1,229 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos 29db1858f10b20817ff7efae64761a4c938a38db
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Copyright (c) 2026, DarwinBoot contributors.
+Piano adaptation of the framebuffer handoff. See ../NOTICE-full-bootbar-1227.md.
+
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -8,7 +8,6 @@
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/DxeServicesTableLib.h>
+-#include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/HobLib.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -174,20 +173,6 @@
+   }
+   if (EFI_ERROR (Status)) { return Status; }
+   return Fs->OpenVolume (Fs, Root);
+-}
+-
+-// Video was validated by DarwinBootVideoFromGop. The final pass runs with the MMU
+-// still on after ExitBootServices and uses only the linear framebuffer mapping.
+-STATIC
+-VOID
+-DrawBootPicture (CONST UINT64 Video[6], CONST BOOT_PICTURE *Picture, CONST BOOT_LOGO *Logo)
+-{
+-  if (Video[0] == 0) { return; }
+-
+-  UINT32 *Framebuffer = (UINT32 *)(UINTN)Video[0];
+-  UINT64 Pitch = Video[2] / sizeof (*Framebuffer);
+-  BootPicturePaint (Framebuffer, Pitch, Video[4], *Picture, Logo);
+-  WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
+ }
+
+ STATIC
+@@ -703,55 +688,6 @@
+   return End;
+ }
+
+-// Large diagnostic text straight into the GOP framebuffer: the UEFI text console font is too small to
+-// photograph. 5x12 glyphs from DiagFont.h scaled 4x, white on a black box; wraps at the right edge.
+-#include "DiagFont.h"
+-STATIC CONST UINT64 mDiagFont[] = GLYPH_FONT;
+-
+-STATIC
+-VOID
+-DiagDraw (CONST CHAR16 *Text, UINTN Row)
+-{
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+-  UINT64                       Video[6];
+-  UINTN                        Scale = 4, X = 0, Y, Index, Gx, Gy, Dx, Dy, Cell, Line;
+-  UINT32                       *Fb;
+-  UINT64                       Glyph, Data;
+-  CHAR16                       Ch;
+-
+-  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) ||
+-      EFI_ERROR (DarwinBootVideoFromGop (Gop, Video))) { return; }
+-  Cell = 6 * Scale;
+-  Line = 14 * Scale;
+-  Y = Video[4] / 4 + Row * Line;
+-  Fb = (UINT32 *)(UINTN)Video[0];
+-  for (Index = 0; Text[Index] != 0; Index++) {
+-    Ch = Text[Index];
+-    if ((Ch < 32) || (Ch > 126)) { continue; }
+-    if (X + Cell > Video[3]) { X = 0; Y += Line; }
+-    if (Y + Line > Video[4]) { return; }
+-    Glyph = mDiagFont[Ch - 32];
+-    for (Gy = 0; Gy < 14 * Scale; Gy++) {
+-      for (Gx = 0; Gx < Cell; Gx++) {
+-        Fb[(Y + Gy) * (Video[2] / 4) + X + Gx] = 0xFF000000;
+-      }
+-    }
+-    for (Gy = 0; Gy < 12; Gy++) {
+-      Data = (Gy < 6) ? ((Glyph >> 32) >> (Gy * 5)) : ((Glyph & 0xFFFFFFFFULL) >> ((Gy - 6) * 5));
+-      for (Gx = 0; Gx < 5; Gx++) {
+-        if ((Data >> Gx) & 1) {
+-          for (Dy = 0; Dy < Scale; Dy++) {
+-            for (Dx = 0; Dx < Scale; Dx++) {
+-              Fb[(Y + Gy * Scale + Dy) * (Video[2] / 4) + X + Gx * Scale + Dx] = 0xFFFFFFFF;
+-            }
+-          }
+-        }
+-      }
+-    }
+-    X += Cell;
+-  }
+-}
+-
+ STATIC
+ EFI_STATUS
+ AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
+@@ -817,25 +753,15 @@
+       Candidate = FitStart;
+       Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (FitBytes), &Candidate);
+       if (!EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx\n", WindowSize, FitBytes, Candidate);
++        DEBUG ((DEBUG_INFO, "DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx\n",
++                WindowSize, FitBytes, Candidate));
+         *Address = Candidate;
+         *WindowSizeInOut = FitBytes;
+       }
+     }
+   }
+   if (EFI_ERROR (Status)) {
+-    CHAR16 Line[96];
+-    UINTN  Row = 1;
+-    UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx BIG RUN %lx @ %lx", WindowSize, BestBytes, BestStart);
+-    DiagDraw (Line, 0);
+-    for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+-      Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+-      if ((Descriptor->Type == EfiConventionalMemory) && (Descriptor->NumberOfPages >= 0x400) && (Row < 8)) {
+-        UnicodeSPrint (Line, sizeof (Line), L"FREE %lx + %lx", Descriptor->PhysicalStart, EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+-        DiagDraw (Line, Row++);
+-      }
+-    }
+-
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: no window %lx, largest run %lx at %lx\n", WindowSize, BestBytes, BestStart));
+   }
+   FreePool (Map);
+   return Status;
+@@ -1153,11 +1079,6 @@
+   UINTN                           Attempt;
+   CHAR8                           CommandLine[1024];
+   UINT64                          Video[6];
+-  BOOT_PICTURE                    Picture = {0};
+-  BOOT_LOGO                       Logo = {0};
+-  VOID                            *LogoFile = NULL;
+-  EFI_FILE_PROTOCOL               *LogoRoot = NULL;
+-  EFI_HANDLE                      LogoVolume = NULL;
+
+   (VOID)This;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+@@ -1211,7 +1132,13 @@
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   if (Video[0] != 0) {
+-    Picture = BootPictureGeometry (Video[3], Video[4], Video[5]);
++    BOOT_PICTURE Picture = BootPictureGeometry (Video[3], Video[4], Video[5]);
++    BOOT_LOGO Logo = {0};
++    VOID *LogoFile = NULL;
++    EFI_FILE_PROTOCOL *LogoRoot = NULL;
++    EFI_HANDLE LogoVolume = NULL;
++    UINT32 *Framebuffer = (UINT32 *)(UINTN)Video[0];
++
+     Status = OpenBootLogoRoot (Request->Volume, Root, &LogoRoot, &LogoVolume);
+     if (!EFI_ERROR (Status)) {
+       Status = ReadBootLogo (LogoRoot, &Picture, Video[3], Video[4], &LogoFile, &Logo);
+@@ -1222,7 +1149,11 @@
+     DEBUG ((DEBUG_INFO, "DARWINBOOT: boot logo esp=%p path=\\EFI\\UniXNU\\boot-logo.bin status=%r bytes=%lu\n",
+             LogoVolume, Status,
+             (UINT64)(Logo.Pixels == NULL ? 0 : BootLogoHeaderSize + Logo.Width * Logo.Height)));
+-    DrawBootPicture (Video, &Picture, &Logo);
++    // Replace the picker once. Only boot_args carries the video description
++    // beyond this point. Neither entry path needs a framebuffer or logo file.
++    BootPicturePaint (Framebuffer, Video[2] / sizeof (*Framebuffer), Video[4], Picture, &Logo);
++    WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
++    if (LogoFile != NULL) { FreePool (LogoFile); }
+   }
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+@@ -1233,7 +1164,6 @@
+     if (PrelinkErr != DARWIN_PRELINK_OK) {
+       Print (L"DARWINBOOT: __PRELINK_INFO rejected (%d: %a); refusing boot\n",
+              (INT32)PrelinkErr, DarwinPrelinkXmlReason (PrelinkErr));
+-      DiagDraw (L"BAD KC PRELINK_INFO (NOT XML)", 0);
+       Status = EFI_LOAD_ERROR;
+       goto Fail;
+     }
+@@ -1350,7 +1280,6 @@
+                      Kernel.Base & (BLOCK_SIZE - 1));
+     if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
+       MemoryPlanPrint (&Plan);
+-      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
+       Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
+     }
+     // A run the firmware refuses at its address makes this an L1 boot (MemoryPlanAllocate); the placeholders, boot_args and
+@@ -1585,7 +1514,6 @@
+           WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)CleanRuns[Index].base, (UINTN)CleanRuns[Index].size);
+         }
+       }
+-      DrawBootPicture (Video, &Picture, &Logo);
+       if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && ((Plan.outside_count != 0) || (FastrpcDma.size != 0))) {
+         DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used,
+                           TreeAddress + Memory.Outside, Plan.outside_count, FastrpcDma.base, FastrpcDma.size);
+@@ -1598,7 +1526,6 @@
+   CpuDeadLoop ();
+   return EFI_ABORTED;
+ Fail:
+-  if (LogoFile != NULL) { FreePool (LogoFile); }
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+   if (Tree != NULL) { FreePool (Tree); }
+diff --git a/Test/boot-picture.c b/Test/boot-picture.c
+--- a/Test/boot-picture.c
++++ b/Test/boot-picture.c
+@@ -67,7 +67,7 @@
+   BootPictureClearBackground(fb, pitch, height, &p);
+   for (unsigned int y = 0; y < height; y++) {
+     for (unsigned int x = 0; x < pitch; x++) {
+-      unsigned int expected = black;
++      unsigned int expected = x < width ? black : canary;
+       if (contains(p.Logo, x, y)) { expected = canary; }
+       if (contains(p.Track, x, y)) {
+         expected = BootPictureTrackPixel(&p, x - p.Track.X, y - p.Track.Y);
+diff --git a/Test/boot-logo.c b/Test/boot-logo.c
+--- a/Test/boot-logo.c
++++ b/Test/boot-logo.c
+@@ -214,7 +214,7 @@
+     BootPicturePaint(fb, pitch, height, pic, &logo);
+     for (unsigned y = 0; y < height; y++) {
+       for (unsigned x = 0; x < pitch; x++) {
+-        unsigned int expected = 0xff000000;
++        unsigned int expected = x < width ? 0xff000000 : canary;
+         if (contains(pic.Logo, x, y)) {
+           const unsigned i = (y - pic.Logo.Y) * pic.Logo.Width + x - pic.Logo.X;
+           expected |= brightness[rot][i] * 0x010101u;
+@@ -241,7 +241,7 @@
+     const unsigned int back = fb[(p.Track.Y + p.Track.Height / 2) * pitch + p.Track.X + p.Track.Width / 2] & 0xff;
+     assert(((back * 0xd9 + 0x80) >> 8) + (0xff - 0xd9) == 38);
+   }
+-  assert(fb[240 * pitch + width] == 0xff000000);
++  assert(fb[240 * pitch + width] == canary);
+   assert(buf[0] == canary && buf[pitch * height + 1] == canary);
+   free(buf);
+ }

@@ -1,0 +1,66 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos 29db1858f10b20817ff7efae64761a4c938a38db
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Copyright (c) 2026, DarwinBoot contributors.
+Piano adaptation of the framebuffer handoff. See ../NOTICE-full-bootbar-1227.md.
+
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h
+--- a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h
++++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootPicture.h
+@@ -9,6 +9,7 @@
+ typedef struct {
+   BOOT_PICTURE_RECT Logo, Track;
+   unsigned int Scale, Rotation;
++  unsigned int Width;  // Visible pixels. Pitch includes GOP scanline padding.
+ } BOOT_PICTURE;
+
+ enum { BootPictureScaleShift = 16 };
+@@ -29,6 +30,7 @@
+   unsigned int Long, Short;
+   long long X, Y;
+
++  Picture.Width = Width;
+   // Preserve the centred firmware ring, including the standard 360px baked splash.
+   Picture.Logo = (BOOT_PICTURE_RECT){(Width - LogoWidth) / 2, (Height - LogoHeight) / 2, LogoWidth, LogoHeight};
+
+@@ -111,7 +113,7 @@
+       for (; X < Rect->X; X++) { Row[X] = 0xff000000; }
+       if (X < Rect->X + Rect->Width) { X = Rect->X + Rect->Width; }
+     }
+-    for (; X < Pitch; X++) { Row[X] = 0xff000000; }
++    for (; X < Picture->Width; X++) { Row[X] = 0xff000000; }
+   }
+ }
+
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/EarlyBootPicture.h
+@@ -148,8 +148,7 @@
+     Picture.Track = (BOOT_PICTURE_RECT){0};
+   }
+
+-  // Paint the logo/track before clearing the rest of the panel. The same
+-  // renderer in DarwinBoot will repaint the identical pixels at handoff.
++  // DarwinBoot uses the same canvas when leaving the picker.
+   UINT32 *Framebuffer = (UINT32 *)(UINTN)Video[0];
+   BootPicturePaint (Framebuffer, Video[2] / sizeof (*Framebuffer), Video[4], Picture, &Logo);
+   WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c
+@@ -281,7 +281,13 @@
+     assert (Early[1939 * Pitch + 1600] == 0xff000000);   // XNU draws the track (kSave blends over what is there)
+   }
+   BootPicturePaint (Late, Pitch, Height, Picture, &Logo);
+-  assert (memcmp (Early, Late, Size) == 0);
++  for (UINTN Y = 0; Y < Height; Y++) {
++    assert (memcmp (Early + Y * Pitch, Late + Y * Pitch, Width * sizeof (*Early)) == 0);
++    for (UINTN X = Width; X < Pitch; X++) {
++      assert (Early[Y * Pitch + X] == 0xc4c4c4c4);
++      assert (Late[Y * Pitch + X] == 0xd5d5d5d5);
++    }
++  }
+   free (File);
+   free (Late);
+   free (Early);
