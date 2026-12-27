@@ -1,0 +1,14 @@
+2026-12-27 01:16:18.131 F  WindowServer[183:2b0] [com.unixnu.piano.direct:failure] direct-failure first reason=creation_buffer_refused count=1 op=newBufferNoCopy storage=shared size=0 detail=invalid Direct no-copy host range
+2026-12-27 01:16:22.322 Df WindowServer[183:566] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=215 ended=214 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:16:33.008 Df WindowServer[183:568] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=752 ended=751 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:18:29.722 Df WindowServer[183:3e1e] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=882 ended=881 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:18:39.728 Df WindowServer[183:3c6e] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=884 ended=883 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:19:15.543 F  WindowServer[184:2b4] [com.unixnu.piano.direct:failure] direct-failure first reason=creation_buffer_refused count=1 op=newBufferNoCopy storage=shared size=0 detail=invalid Direct no-copy host range
+2026-12-27 01:19:19.920 Df WindowServer[184:432] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=184 ended=184 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:19:29.888 Df WindowServer[184:3bd] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=1211 ended=1210 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:33:43.961 Df WindowServer[184:6b0b] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=1627 ended=1626 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:33:53.979 Df WindowServer[184:6b0b] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=1629 ended=1628 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:34:37.520 F  WindowServer[184:2b5] [com.unixnu.piano.direct:failure] direct-failure first reason=creation_buffer_refused count=1 op=newBufferNoCopy storage=shared size=0 detail=invalid Direct no-copy host range
+2026-12-27 01:34:42.184 Df WindowServer[184:395] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=313 ended=313 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:34:55.436 Df WindowServer[184:54a] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=1174 ended=1173 refused=0 failed=0 strays=0 errors=0 slow=0
+2026-12-27 01:38:45.318 Df WindowServer[184:3bb9] [com.unixnu.piano.direct:submit] native-metal direct: display_hold_lifecycle taken=1242 ended=1241 refused=0 failed=0 strays=0 errors=0 slow=0
