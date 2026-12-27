@@ -9,7 +9,40 @@ Use the device's presentation formats for XR10 and retain the client preference.
 -#include "FamilyCallerPolicy.h"
  #include "NAMRuntimeOptions.h"
  extern "C" __attribute__((visibility("hidden"))) bool namFetchOnlyEnabled() { return namRuntimeOptions().fetchOnly; }
-@@ -10196,116 +10195,27 @@
+@@ -2448,7 +2448,31 @@
+ // UniXNU-piano (0003): no fixed cap for the two-plane YCbCr formats (noteSurfaceTexture), and a refusal is said by the caller, with the
+ // surface's geometry.
++// On a residency restore take the plane's current layout, not an old
++// pitch captured before eviction. Check the visible last row against
++// the actual allocation, independent of page rounding on the import.
++static bool xr10SurfaceRows(const NmbTextureDescriptor &d,IOSurfaceRef surface,NSUInteger plane,
++                            NSUInteger &offset,NSUInteger &row) {
++ uint64_t pixel;
++ switch(d.format) {
++ case MTLPixelFormatBGR10_XR:case MTLPixelFormatBGR10_XR_sRGB:pixel=4;break;
++ case MTLPixelFormatBGRA10_XR:case MTLPixelFormatBGRA10_XR_sRGB:pixel=8;break;
++ default:return true;
++ }
++ const size_t planes=IOSurfaceGetPlaneCount(surface);
++ if(planes?plane>=planes:plane!=0)return false;
++ const uintptr_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface);
++ const uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):base;
++ const size_t bytes=IOSurfaceGetAllocSize(surface);
++ row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
++ if(!base || start<base || start-base>=bytes || !row)return false;
++ offset=start-base;
++ // Rotated texture extents are interpreted by the bridge.
++ if(d.rotation)return true;
++ const size_t available=bytes-offset;
++ return d.width<=std::min(row,available)/pixel && d.height && d.height-1<=(available-d.width*pixel)/row;
++}
+ static NmbTexture *surfaceTextureHandle(NBBuffer *buffer,const NmbTextureDescriptor &descriptor,IOSurfaceRef surface,
+                                        NSUInteger plane,NSUInteger offset,NSUInteger row) {
+- if(!buffer)return nullptr;
++ if(!buffer || !xr10SurfaceRows(descriptor,surface,plane,offset,row))return nullptr;
+  if(IOSurfaceGetPlaneCount(surface)<2)return nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,true);
+  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
+@@ -10196,116 +10219,27 @@
  }
  static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
 -// UniXNU-piano (0148): a return address is looked up once. dladdr's search for the nearest symbol was a fifth of the main thread of
@@ -145,7 +178,7 @@ Use the device's presentation formats for XR10 and retain the client preference.
 +}
  static void vertexSamplerBias(NBRenderEncoder *encoder,SEL,id<MTLSamplerState> sampler,
                                float lodMin,float lodMax,float bias,NSUInteger index) {
-@@ -10343,14 +10253,9 @@
+@@ -10343,14 +10277,9 @@
      os_log(OS_LOG_DEFAULT,"%{public}s",nbText.UTF8String?:"?");noteProblem(nbText);continue;
     }
 -   // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
@@ -165,14 +198,14 @@ Use the device's presentation formats for XR10 and retain the client preference.
 +   }
     gAnswers[sel]=value;
     class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
-@@ -10373,5 +10278,5 @@
+@@ -10373,5 +10302,5 @@
    if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
    gAnswers[sel]=value;
 -  class_addMethod(cls,sel,(IMP)familyCapabilityForCaller,"B16@0:8");
 +  class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
   }
   // SPDX-License-Identifier: MIT
-@@ -10389,5 +10294,5 @@
+@@ -10389,5 +10318,5 @@
   if(family && family!=class_getInstanceMethod(class_getSuperclass(cls),familySelector)) {
    gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
 -  method_setImplementation(family,(IMP)familyForCaller);
