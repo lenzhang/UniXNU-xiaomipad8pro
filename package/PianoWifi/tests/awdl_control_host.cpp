@@ -4,10 +4,10 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include awdl_control_host.cpp ../awdl/nw_awdl_proto.c ../awdl/nw_p2p_awdl.c
 #include "WifiAwdlEngine.h"
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mach/mach_time.h>
 #include <new>
 
 using namespace pianowifi;
@@ -45,6 +45,7 @@ static void IOSimpleLockLock(IOSimpleLock *l) { IOLockLock(l); }
 static void IOSimpleLockUnlock(IOSimpleLock *l) { IOLockUnlock(l); }
 static void *IOMallocZero(size_t n) { return std::calloc(1, n); }
 static void IOFree(void *p, size_t) { std::free(p); }
+static uint64_t mach_absolute_time() { return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()); }
 static void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *out) { *out = mach_absolute_time(); }
 static uint64_t nowMs() { return 1; }
 static void note(const char *) {}

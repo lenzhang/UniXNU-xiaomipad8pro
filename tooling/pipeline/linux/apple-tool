@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The names of Apple's build tools on Linux: one program, called through a link per name (Dockerfile makes the links).
 
-clang, clang++   (cc, c++) upstream clang given what Apple's clang does by itself for a kernel (below). Without an Apple target: plain clang.
+clang, clang++   (cc, c++) upstream clang given what Apple's clang does by itself for a kernel (below), and for the host tests.
 xcrun            finds the tools and SDKs the kernel and the kext builders ask for
 xcodebuild       -version, and `install -target libfirehose_kernel`, the only Xcode project the kernel build has
 iig              Xcode's DriverKit generator does not exist for Linux: gives back what a Mac's iig wrote for the same files (iig-pack)
@@ -39,16 +39,19 @@ APPLE_ONLY_CC1 = re.compile(r'-clang-vendor-feature=|-fno-odr-hash-protocols$')
 # pointers and vtables are signed. A kext built without it traps in the first Apple driver it calls. BTI as Apple's default.
 KERNEL_ABI = ['-D__PTRAUTH_INTRINSICS__=1', '-D__ptrauth_abi_version__=0', '-fptrauth-function-pointer-type-discrimination',
               '-Xclang', '-fptrauth-block-descriptor-pointers', '-Xclang', '-fno-assume-unique-vtables', '-mbranch-protection=bti']
-# The host tests of the drivers, compiled for this computer: both have 64 bits, but uint64_t is `unsigned long` here and `unsigned long long`
-# on a Mac, so every %llx of a driver is a format warning here. The driver's own compile checks its formats.
-HOST = ['-Wno-format']
+# The drivers' host tests, compiled for this computer. They are written on a Mac; these make this clang the same kind of compiler.
+HOST = ['-Wno-format',      # uint64_t is `unsigned long` here, `unsigned long long` there: every %llx warns. The driver's own compile checks it.
+        '-Wno-missing-designated-field-initializers',       # part of upstream's -Wextra, not of Apple's; the kexts' flags have it too
+        *(['-mcx16'] if os.uname().machine == 'x86_64' else [])]      # 16-byte atomics without a lock, as every arm64 Mac has them
+HOST_CXX = ['-stdlib=libc++']       # the Mac's C++ library: libstdc++'s headers bring in other headers
+SOURCE = ('.c', '.cc', '.cpp')
 
 
 class Unsupported(Exception):
     pass
 
 
-def clang_arguments(args):
+def clang_arguments(args, name='clang'):
     """ARGS of an Apple clang call as upstream clang takes them."""
     out, index, target = [], 0, ''
     while index < len(args):
@@ -69,7 +72,7 @@ def clang_arguments(args):
             out.append(value)
             index += 1
     if '-apple-' not in target:
-        return out + HOST if any(v.startswith('-W') and not v.startswith('-Wl,') for v in out) else out
+        return out + (HOST if any(v.endswith(SOURCE) for v in out) else []) + (HOST_CXX if name == 'clang++' else [])
     if not any(v in ('-target', '--target') or v.startswith('--target=') for v in out):
         out[:0] = ['-target', target]
     if target.startswith('arm64e') and ('-mkernel' in out or '-fapple-kext' in out):
@@ -222,7 +225,7 @@ def main():
     name, args = Path(sys.argv[0]).name, sys.argv[1:]
     name = {'cc': 'clang', 'c++': 'clang++'}.get(name, name)
     if name in ('clang', 'clang++'):
-        run(LLVM / name, clang_arguments(args))
+        run(LLVM / name, clang_arguments(args, name))
     tools = {'xcrun': xcrun, 'xcodebuild': xcodebuild, 'iig': iig, 'plutil': plutil, 'ditto': ditto}
     if name not in tools:
         raise Unsupported(f'called as {name}')

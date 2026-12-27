@@ -190,7 +190,7 @@ static void testKernelTop()
   // (4) a non-RAM page still answers unmanaged: a firmware carve-out, a region1 hole, the splash, the page at the top and an address
   // above it; the higher top changes only what belowTop admits, never the KPI.
   kernelState(&p2, 0x80000000ull, 0x600000000ull, windowEnd, 0x100000000ull);
-  for (uint64_t pa : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8af700000ull, 0x8b8000000ull, 0x100000000ull, windowEnd, windowEnd + kPage, 0x8c0000000ull - kPage})
+  for (uint64_t pa : std::initializer_list<uint64_t>{0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8af700000ull, 0x8b8000000ull, 0x100000000ull, windowEnd, windowEnd + kPage, 0x8c0000000ull - kPage})
     CHECK(!pageManaged(pa) && !rangeManaged(pa, kPage) && !bytesManaged(pa, 1));
   CHECK(pageManaged(0x8e40c4000ull) && pageManaged(0x9ee00000ull) && pageManaged(0x880000000ull) && !pageManaged(0x8e40c4001ull));
   CHECK(!linearMapped(0xfc800000ull) && linearMapped(0x8e40c4000ull));

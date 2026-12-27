@@ -74,10 +74,12 @@ class Tools(unittest.TestCase):
         self.assertNotIn('-fptrauth-function-pointer-type-discrimination', TOOL.clang_arguments(['-target', 'arm64e-apple-ios27.0', 'a.c']))
         self.assertEqual(TOOL.clang_arguments(['-arch', 'arm64e', 'a.c'])[:2], ['-target', 'arm64e-apple-ios'])
 
-    def test_a_host_compile_is_untouched(self):
-        args = ['-std=c++20', '-fsanitize=address,undefined', 'x.cpp', '-o', 'x']
-        self.assertEqual(TOOL.clang_arguments(args), args)
-        self.assertEqual(TOOL.clang_arguments(['-Wall', '-Werror', *args]), ['-Wall', '-Werror', *args, '-Wno-format'])
+    def test_a_host_test_compiles_as_on_a_mac(self):
+        args = ['-std=c++20', '-Wall', '-Werror', 'x.cpp', '-o', 'x']
+        self.assertEqual(TOOL.clang_arguments(args, 'clang++'), args + TOOL.HOST + ['-stdlib=libc++'])
+        self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x'], 'clang'), ['x.o', '-o', 'x'])
+        self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x'], 'clang++'), ['x.o', '-o', 'x', '-stdlib=libc++'])
+        self.assertIn('-Wno-format', self.run_tool('clang', '-c', 'x.c').splitlines())
 
     def test_xcrun_answers_for_both_sdks(self):
         self.assertEqual(self.run_tool('xcrun', '-sdk', 'macosx', '--show-sdk-path').strip(), str(self.top / 'sdk/MacOSX.sdk'))
