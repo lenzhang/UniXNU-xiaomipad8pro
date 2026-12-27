@@ -290,7 +290,7 @@ class State(unittest.TestCase):
         source = (HERE.parent / 'piano-boot-quiet.sh').read_text()
         lists = dict(re.findall(r"^([A-Z0-9_]+)='\n(.*?)'", source, re.M | re.S))
         off = {label for name, text in lists.items() if not re.match('R[0-9]', name) for label in text.split()}
-        self.assertIn('com.apple.lskdd', off)
+        self.assertIn('com.apple.prngseedd', off)
         self.assertEqual(off & {*self.labels['SYSTEM'], *self.labels['AGENTS']}, set())
 
 

@@ -24,7 +24,8 @@ times in under eight minutes at most. It reads no receipt, touches no file and l
 The lead alone types the test account and any code, on the tablet. Write down only the step names below with true or false. No
 screenshot, name, code or log. Stop at a sign-in that repeats, or a question beyond the test account's own sign-in (`challenge`).
 
-1. Before: `sh store-state.sh 501`. Every `job` line should read `on`; note the others.
+1. Before: `sh store-state.sh 501`. Every `job` line should read `on`, `mobileactivationd` alone `off` or `unloaded` (it crashes without
+   Apple's factory identity; removed, its clients get an answer at once, while `held` leaves them waiting). Note the others.
 2. App Store, one free app the lead chose, Get. Note `launched`, `account_prompt`, `download_started`, `download_finished`.
 3. `piano-store-apps --check` as the desktop user gives `on_disk` (`incomplete=0`, `store` one higher) and `recorded`
    (`data_path=0 absent=0`). Note `open_offered`, press Open, note `opened`.
