@@ -226,7 +226,7 @@ static void testRx(Model &m, bool cached)
           checkFrame(va, size);
           ++delivered;
         }, [&](const uint8_t *tx, uint16_t peer, const uint8_t *va, uint32_t size) {
-          CHECK(peer == 23 && tx == m.rx.refillVa[0] + kRxDescAddr2 && std::memcmp(tx, device + kRxDescAddr2, 6) == 0);
+          CHECK(peer == 23 && tx && std::memcmp(tx, device + kRxDescAddr2, 6) == 0);
           checkFrame(va, size);
           ++observed;
         }) == 1);

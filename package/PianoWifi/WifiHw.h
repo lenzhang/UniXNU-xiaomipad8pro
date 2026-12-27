@@ -1269,7 +1269,7 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 // at 176, the software peer at 186 and address 2 at 210; the 802.11 header's TLV at 264.
 constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
                    kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186, kRxDescMpduInfo3 = 188,
-                   kRxDescFrameCtrl = 200, kRxDescAddr1 = 204, kRxDescAddr2 = 210, kRxDescSeqCtrl = 222;
+                   kRxDescMpduInfo6 = 196, kRxDescFrameCtrl = 200, kRxDescAddr1 = 204, kRxDescAddr2 = 210, kRxDescSeqCtrl = 222;
 constexpr uint32_t kRxDescAstValid = 1u << 13;  // MPDU start info3: SW peer ID is valid
 constexpr uint32_t kRxDescFrameCtrlValid = 1u, kRxDescAddr1Valid = 1u << 2;
 constexpr uint32_t kRxDescAddr2Valid = 1u << 3, kRxDescSeqCtrlValid = 1u << 6, kRxDescQosCtrlValid = 1u << 7;
@@ -1279,6 +1279,9 @@ constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktH
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
 constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
+// An A-MSDU's marks: info13 15 the chip's parser gave the MPDU up, 22 the subframe's DA or SA does not fit the MPDU's
+// addresses; mpdu_start info6 30 the MPDU's QoS control says A-MSDU (one with a single subframe too).
+constexpr uint32_t kRxDescParserError = 1u << 15, kRxDescAmsduAddrMismatch = 1u << 22, kRxDescAmsduPresent = 1u << 30;
 constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;
 constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2, kRxDecap8023 = 3;
