@@ -47,6 +47,7 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include "AudioClientGate.h"
+#include "AudioDisplayHost.h"
 #include "AudioPcm.h"
 #include "AudioControl.h"
 #include "AudioControlNotification.h"
@@ -118,9 +119,10 @@ static uint32_t selectedTimingMode()
 enum : uint32_t {
     Rate = PIANO_AUDIO_RATE,
     OutputChannels = 2, InputChannelsMax = 4, StreamID = 1,   // the input ring/period sized for the widest published layout (mic-quad1)
-    TransportBuiltIn = 0x626c746e,                        // 'bltn'
+    TransportBuiltIn = 0x626c746e, DisplayPort = 0x64707274,   // 'bltn', 'dprt': the external display's transport and terminal
     FormatLinearPCM = 0x6c70636d,                         // 'lpcm'
     FlagsS16 = 0x4 | 0x8,                                 // signed integer, packed (little endian)
+    FlagsS24High = 0x4 | 0x10,                            // signed integer, at the top of its 32 bits (the external display)
     TerminalSpeaker = 0x73706b72, TerminalMicrophone = 0x6d696372,   // 'spkr', 'micr'
     StatusType = 0, StreamMemory = 0x10000000,
     ControlVolume = 1, ControlMute = 2,
@@ -137,11 +139,17 @@ constexpr int64_t fixed64(uint32_t hz) { return int64_t(hz) << 32; }
 // Wired kernel memory a client maps: the engine status and the ring.
 const IOOptionBits Shared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
 
-// The two devices share one transport, which starts/stops each direction independently: a combined view so either device starting or
+// The two built-in devices share one transport, which starts/stops each direction independently: a combined view so either device starting or
 // stopping tells the transport the right {output, input} pair.
 const PianoPcmTransport *gTransport;
 IOLock *gTransportLock;
 bool gOutRunning, gInRunning;
+int gDeviceSleep;
+struct Role {
+    const PianoPcmTransport *transport;
+    bool input, display;
+    const char *nub, *uid, *name, *maker;
+};
 void transportSet(bool output, bool running) {
     IOLockLock(gTransportLock);
     if (output) gOutRunning = running; else gInRunning = running;
@@ -155,12 +163,13 @@ class PianoAudioDevice : public IOService {
     OSDeclareDefaultStructors(PianoAudioDevice)
     typedef IOService super;
 public:
-    bool isInput;
-    const char *uid;
+    const PianoPcmTransport *transport;
+    bool isInput, isDisplay;
+    char uid[24], name[14], maker[12];
     IOBufferMemoryDescriptor *statusMemory, *ring;
     IOLock *lock;
     PianoAudioIoClients clients;
-    bool running, stopping, engineExited, powerParked, reanchor;
+    bool running, stopping, engineExited, powerParked, reanchor, gone;
     uint64_t startTime;
     uint32_t seed;
     int32_t hogOwner = -1;
@@ -172,13 +181,19 @@ public:
      * construction; machdep.piano_audio_mic_dual and machdep.piano_audio_mic_quad take effect at the next Mic reconnect. */
     uint32_t inputChannels = 1;
 
-    bool initRole(bool input, const char *deviceUID, uint32_t initialVolume);
+    bool initRole(const Role &role, uint32_t initialVolume);
     void free() override;
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     EngineStatus *status() { return static_cast<EngineStatus *>(statusMemory->getBytesNoCopy()); }
     uint32_t channels() const { return isInput ? inputChannels : OutputChannels; }
+    uint32_t bits() const { return isDisplay ? 24 : 16; }
+    uint32_t frameBytes() const { return channels() * (isDisplay ? 4 : 2); }
+    void transportRun(bool on);
+    void stopEngine();   // the lock held, the engine running
+    bool parked() const { return !isDisplay && __atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE); }
     void latchInputChannels() { if (isInput) inputChannels = uint32_t(piano_audio_input_channels()); }
     IOMemoryDescriptor *memory(uint32_t type);
     IOReturn startIO(PianoAudioIoClient &client);
@@ -192,8 +207,7 @@ public:
 };
 
 namespace {
-PianoAudioDevice *gPowerDevices[2];
-int gDeviceSleep;
+PianoAudioDevice *gPowerDevices[2];   // the built-in ones: the display's sound ends with its graph (PianoAudioDisplay.cpp)
 }
 
 extern "C" int piano_audio_devices_power(int sleep)
@@ -276,21 +290,22 @@ void setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bit
     if (OSNumber *n = OSNumber::withNumber(value, bits)) { e->setProperty(key, n); n->release(); }
 }
 void setBool(OSDictionary *d, const char *key, bool value) { d->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse); }
-OSDictionary *format(uint32_t channels) {
+OSDictionary *format(uint32_t channels, uint32_t bits, uint32_t frameBytes) {
     OSDictionary *f = OSDictionary::withCapacity(8);
     if (!f) return nullptr;
     setNumber(f, "sample rate", uint64_t(fixed64(Rate)), 64);
     setNumber(f, "format ID", FormatLinearPCM);
-    setNumber(f, "format flags", FlagsS16);
-    setNumber(f, "bytes per packet", 2 * channels);
+    setNumber(f, "format flags", bits == 16 ? FlagsS16 : FlagsS24High);
+    setNumber(f, "bytes per packet", frameBytes);
     setNumber(f, "frames per packet", 1);
-    setNumber(f, "bytes per frame", 2 * channels);
+    setNumber(f, "bytes per frame", frameBytes);
     setNumber(f, "channels per frame", channels);
-    setNumber(f, "bits per channel", 16);
+    setNumber(f, "bits per channel", bits);
     return f;
 }
-OSArray *streams(uint32_t id, uint32_t channels, uint32_t terminal) {
-    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels), *range = format(channels);
+OSArray *streams(uint32_t id, uint32_t channels, uint32_t bits, uint32_t frameBytes, uint32_t terminal) {
+    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels, bits, frameBytes),
+                 *range = format(channels, bits, frameBytes);
     OSArray *available = OSArray::withCapacity(1), *list = OSArray::withCapacity(1);
     if (stream && current && range && available && list) {
         setNumber(range, "min sample rate", uint64_t(fixed64(Rate)), 64);
@@ -354,18 +369,22 @@ OSDictionary *makeControl(uint32_t id, uint32_t baseClass, uint32_t cls, uint32_
 uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(piano_audio_frames_to_ns(frames), &t); return t; }
 }  // namespace
 
-bool PianoAudioDevice::initRole(bool input, const char *deviceUID, uint32_t initialVolume) {
+bool PianoAudioDevice::initRole(const Role &role, uint32_t initialVolume) {
     if (!super::init(nullptr)) return false;
-    isInput = input;
-    uid = deviceUID;
-    if (!input) volumePercent = initialVolume <= 100 ? initialVolume : 100;
+    transport = role.transport;
+    isInput = role.input;
+    isDisplay = role.display;
+    strlcpy(uid, role.uid, sizeof uid);
+    strlcpy(name, role.name, sizeof name);
+    strlcpy(maker, role.maker, sizeof maker);
+    if (!isInput) volumePercent = initialVolume <= 100 ? initialVolume : 100;
     lock = IOLockAlloc();
     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, page_size, page_size);
     /* Both batching modes share this fixed ring and the same HAL contract. The input ring is sized for the widest mode
      * (mic-quad1's four channels) so a machdep.piano_audio_mic_dual / _mic_quad flip never exceeds the mapped memory (the
      * used geometry follows the latch). */
     ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared,
-                                                       PIANO_AUDIO_RING_FRAMES * 2 * (isInput ? InputChannelsMax : OutputChannels), page_size);
+                                                       PIANO_AUDIO_RING_FRAMES * (isInput ? 2 * InputChannelsMax : frameBytes()), page_size);
     if (!lock || !statusMemory || !ring) return false;
     bzero(statusMemory->getBytesNoCopy(), page_size);
     bzero(ring->getBytesNoCopy(), ring->getLength());
@@ -379,18 +398,23 @@ void PianoAudioDevice::free() {
     super::free();
 }
 
+void PianoAudioDevice::transportRun(bool on) {
+    if (isDisplay) transport->running(transport->context, on, 0);
+    else transportSet(!isInput, on);
+}
+
 // The description the HAL caches (HALB_UCObject::CacheProperties) and VirtualAudio classifies the device by. Published on the device
 // and copied onto each user client, since the HAL reads some keys through the service and some through the connection.
 void PianoAudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("device UID", uid);
-    e->setProperty("device name", uid);
-    e->setProperty("device manufacturer", "Apple Inc.");
+    e->setProperty("device name", name);
+    e->setProperty("device manufacturer", maker);
     e->setProperty("model UID", uid);
-    setNumber(e, "transport type", TransportBuiltIn);
-    setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+    setNumber(e, "transport type", isDisplay ? DisplayPort : TransportBuiltIn);
+    setNumber(e, "clock domain", isDisplay ? 0 : 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
     const TimingProfile &tp = timingProfile(timingMode);
-    const uint32_t outLatency = tp.latency + (gTransport ? gTransport->output_latency : 0);
-    const uint32_t inLatency = tp.latency + (gTransport ? gTransport->input_latency : 0);
+    const uint32_t outLatency = tp.latency + transport->output_latency;
+    const uint32_t inLatency = tp.latency + transport->input_latency;
     setNumber(e, "output latency", outLatency);
     setNumber(e, "input latency", inLatency);
     setNumber(e, "output safety offset", tp.safetyOffset);
@@ -412,9 +436,11 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("can be default", kOSBooleanTrue);
     // One direction each: the speaker device has an output stream, the mic device an input stream.
     const char *key = isInput ? "input streams" : "output streams";
-    if (OSArray *a = streams(StreamID, channels(), isInput ? TerminalMicrophone : TerminalSpeaker)) { e->setProperty(key, a); a->release(); }
+    const uint32_t terminal = isDisplay ? DisplayPort : isInput ? TerminalMicrophone : TerminalSpeaker;
+    if (OSArray *a = streams(StreamID, channels(), bits(), frameBytes(), terminal)) { e->setProperty(key, a); a->release(); }
+    e->setProperty("piano-audio-transport", transport->name);
+    if (isDisplay) return;   // no volume or mute here: a display has its own, as beside a Mac
     if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
-    e->setProperty("piano-audio-transport", gTransport->name);
     e->setProperty("piano-audio-control-contract", "levl/vlme");
     char mapContract[48];
     snprintf(mapContract, sizeof mapContract, "range-array:raw0-100:db-fixed32.32:%d-0",
@@ -451,9 +477,19 @@ bool PianoAudioDevice::start(IOService *provider) {
     latchInputChannels();
     publish(this);
     setProperty("IOUserClientClass", "PianoAudioUserClient");
-    __atomic_store_n(&gPowerDevices[isInput?1:0],this,__ATOMIC_RELEASE);
+    if (!isDisplay) __atomic_store_n(&gPowerDevices[isInput?1:0],this,__ATOMIC_RELEASE);
     registerService();
     return true;
+}
+
+// The display's, when it went away.
+void PianoAudioDevice::stop(IOService *provider) {
+    IOLockLock(lock);
+    gone = true;
+    while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
+    if (running) stopEngine();
+    IOLockUnlock(lock);
+    super::stop(provider);
 }
 
 // The open gate (AudioClientGate.h): a HAL host (driver-host entitlement and platform code) or root, refused before a user client
@@ -488,9 +524,9 @@ IOReturn PianoAudioDevice::apply(OSObject *properties, IORegistryEntry *client) 
         OSBoolean *mute = OSDynamicCast(OSBoolean, d->getObject(piano_audio_mute_key(isInput)));
         const int v = volume && volume->unsigned32BitValue() <= 100 ? int(volume->unsigned32BitValue()) : -1;
         const int m = mute ? (mute->isTrue() ? 1 : 0) : -1;
-        if (v >= 0 || m >= 0) {
-            auto control = isInput ? gTransport->input_control : gTransport->control;
-            if (control) control(gTransport->context, v, m);
+        if (!isDisplay && (v >= 0 || m >= 0)) {
+            auto control = isInput ? transport->input_control : transport->control;
+            if (control) control(transport->context, v, m);
             if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, piano_audio_level_key(isInput), volumePercent); controlsChanged = true; }
             if (m >= 0) { masterMute = m != 0; setProperty(piano_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); controlsChanged = true; }
         }
@@ -534,9 +570,9 @@ IOMemoryDescriptor *PianoAudioDevice::memory(uint32_t type) {
 IOReturn PianoAudioDevice::startIO(PianoAudioIoClient &client) {
     IOLockLock(lock);
     while (stopping && !client.closed) IOLockSleep(lock, &stopping, THREAD_UNINT);
-    if (client.closed) {
+    if (client.closed || gone) {
         IOLockUnlock(lock);
-        return kIOReturnNotOpen;
+        return client.closed ? kIOReturnNotOpen : kIOReturnNoDevice;
     }
     if (!running) {
         reanchor = powerParked = engineExited = false;
@@ -563,10 +599,10 @@ IOReturn PianoAudioDevice::startIO(PianoAudioIoClient &client) {
         }
         thread_deallocate(engine);
         running = true;
-        transportSet(!isInput, true);
+        transportRun(true);
         setProperty("is running", kOSBooleanTrue);
         IOLog("PianoAudio: HAL ring: %s mode %u ring %u io-ring %u period %u zero %u safety %u seed %u channels %u\n",
-              isInput ? "input" : "output", timingMode, tp.ringFrames, tp.ioBufferFrames,
+              isInput ? "input" : isDisplay ? "display" : "output", timingMode, tp.ringFrames, tp.ioBufferFrames,
               tp.periodFrames, tp.zeroTimePeriod, tp.safetyOffset, seed, channels());
     }
     clients.acquire(client);
@@ -576,18 +612,20 @@ IOReturn PianoAudioDevice::startIO(PianoAudioIoClient &client) {
 
 void PianoAudioDevice::stopIO(PianoAudioIoClient &client, bool close) {
     IOLockLock(lock);
-    if (clients.release(client, close)) {
-        running = false;
-        stopping = true;
-        IOLockWakeup(lock, &gDeviceSleep, false);
-        IOLockWakeup(lock, &powerParked, false);
-        while (!engineExited) IOLockSleep(lock, &engineExited, THREAD_UNINT);
-        transportSet(!isInput, false);
-        setProperty("is running", kOSBooleanFalse);
-        stopping = false;
-        IOLockWakeup(lock, &stopping, false);
-    }
+    if (clients.release(client, close) && running) stopEngine();
     IOLockUnlock(lock);
+}
+
+void PianoAudioDevice::stopEngine() {
+    running = false;
+    stopping = true;
+    IOLockWakeup(lock, &gDeviceSleep, false);
+    IOLockWakeup(lock, &powerParked, false);
+    while (!engineExited) IOLockSleep(lock, &engineExited, THREAD_UNINT);
+    transportRun(false);
+    setProperty("is running", kOSBooleanFalse);
+    stopping = false;
+    IOLockWakeup(lock, &stopping, false);
 }
 
 void PianoAudioDevice::engineMain(void *self, wait_result_t) { static_cast<PianoAudioDevice *>(self)->run(); }
@@ -598,16 +636,17 @@ void PianoAudioDevice::engineMain(void *self, wait_result_t) { static_cast<Piano
 // at each wrap of the ring, as IOAudioFamily's engines do.
 void PianoAudioDevice::run() {
     retain();
-    thread_set_thread_name(current_thread(), isInput ? "piano-audio-in" : "piano-audio-out");
+    thread_set_thread_name(current_thread(), isInput ? "piano-audio-in" : isDisplay ? "piano-audio-dp" : "piano-audio-out");
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
-    const uint32_t ch = channels();
+    const uint32_t ch = frameBytes() / 2;   // 16-bit words in a frame: its channels, or twice as many for the display's 32-bit samples
     const TimingProfile &tp = timingProfile(timingMode);
-    int16_t period[PIANO_AUDIO_PERIOD_FRAMES * InputChannelsMax];   // the widest input layout (mic-quad1's four channels)
+    // The widest input layout (mic-quad1's four channels), or the display's two of 32 bits.
+    alignas(int32_t) int16_t period[PIANO_AUDIO_PERIOD_FRAMES * InputChannelsMax];
     uint64_t done = 0, soundPeriods = 0, latePeriods = 0, maxLate = 0;
     uint64_t inputDelivered = 0, firstInput = 0;
     for (;;) {
         IOLockLock(lock);
-        while (running && __atomic_load_n(&gDeviceSleep,__ATOMIC_ACQUIRE)) {
+        while (running && parked()) {
             powerParked=true;
             IOLockWakeup(lock,&powerParked,false);
             IOLockSleep(lock,&gDeviceSleep,THREAD_UNINT);
@@ -624,13 +663,13 @@ void PianoAudioDevice::run() {
         if (mach_absolute_time() > deadline + absolute(tp.periodFrames)) piano_audio_dev_late = piano_audio_dev_late + 1;
         else clock_delay_until(deadline);
         IOLockLock(lock);
-        if (!running || __atomic_load_n(&gDeviceSleep,__ATOMIC_ACQUIRE)) {IOLockUnlock(lock); continue;}
+        if (!running || parked()) {IOLockUnlock(lock); continue;}
         const uint64_t woke = mach_absolute_time();
         const uint64_t late = woke > deadline ? woke - deadline : 0;
         if (late > maxLate) maxLate = late;
         if (late > absolute(tp.periodFrames)) ++latePeriods;
         if (isInput) {
-            const uint32_t captured = gTransport->capture(gTransport->context, period, tp.periodFrames, ch);
+            const uint32_t captured = transport->capture(transport->context, period, tp.periodFrames, ch);
             if (captured < tp.periodFrames) bzero(period + captured * ch, (tp.periodFrames - captured) * 2 * ch);
             piano_audio_copy_to_ring(buffer, tp.ringFrames, done, period, tp.periodFrames, ch);
             inputDelivered += captured;
@@ -641,7 +680,7 @@ void PianoAudioDevice::run() {
             int any = 0;
             for (uint32_t i = 0; i < tp.periodFrames * ch; ++i) any |= period[i];
             if (any) ++soundPeriods;
-            const uint32_t played = gTransport->play(gTransport->context, period, tp.periodFrames);
+            const uint32_t played = transport->play(transport->context, period, tp.periodFrames);
             piano_audio_zero_ring(buffer, tp.ringFrames, done, tp.periodFrames, ch);
             piano_audio_dev_played = piano_audio_dev_played + played;
         }
@@ -655,7 +694,7 @@ void PianoAudioDevice::run() {
             s->sampleTime = anchor;
             __asm__ volatile("dmb ish" ::: "memory");
         }
-        if (!isInput) {
+        if (!isInput && !isDisplay) {
             uint64_t ns; absolutetime_to_nanoseconds(late,&ns);
             piano_audio_producer_trace(tp.periodFrames,uint32_t(ns/1000u),status()->sampleTime,status()->hostTime,status()->writeEnd);
         }
@@ -664,14 +703,14 @@ void PianoAudioDevice::run() {
     }
     IOLockLock(lock);
     IOLog("PianoAudio: HAL ring read: %s mode %u periods %llu with sound %llu frames %llu write-end %llu\n",
-          isInput ? "input" : "output", timingMode, (unsigned long long)(done / tp.periodFrames),
+          isInput ? "input" : isDisplay ? "display" : "output", timingMode, (unsigned long long)(done / tp.periodFrames),
           (unsigned long long)soundPeriods, (unsigned long long)done, (unsigned long long)status()->writeEnd);
     if (isInput) IOLog("PianoAudio: mic HAL stop: seed %u requested %llu delivered %llu startup-or-missing %llu first-frame %llu read-end %llu\n",
           seed, (unsigned long long)done, (unsigned long long)inputDelivered, (unsigned long long)(done - inputDelivered),
           (unsigned long long)firstInput, (unsigned long long)status()->reserved);
     uint64_t maxLateNs;
     absolutetime_to_nanoseconds(maxLate, &maxLateNs);
-    IOLog("PianoAudio: HAL wake: %s mode %u late-periods %llu max-us %llu\n", isInput ? "input" : "output", timingMode,
+    IOLog("PianoAudio: HAL wake: %s mode %u late-periods %llu max-us %llu\n", isInput ? "input" : isDisplay ? "display" : "output", timingMode,
           (unsigned long long)latePeriods, (unsigned long long)(maxLateNs / 1000u));
     engineExited = true;
     powerParked = false;
@@ -682,8 +721,10 @@ void PianoAudioDevice::run() {
 }
 
 bool PianoAudioUserClient::start(IOService *provider) {
-    device = OSDynamicCast(PianoAudioDevice, provider);
-    if (!device || !super::start(provider)) return false;
+    auto *provided = OSDynamicCast(PianoAudioDevice, provider);
+    if (!provided || !super::start(provider)) return false;
+    provided->retain();   // a method can still run once the display's device is withdrawn
+    device = provided;
     IOLockLock(device->lock);
     /* A new HAL connection is the one moment machdep.piano_audio_mic_dual may change the stream format. */
     device->latchInputChannels();
@@ -710,6 +751,7 @@ void PianoAudioUserClient::free() {
         IOUserClient::releaseNotificationPort(notificationPort);
         notificationPort = MACH_PORT_NULL;
     }
+    OSSafeReleaseNULL(device);
     super::free();
 }
 
@@ -728,7 +770,7 @@ IOReturn PianoAudioUserClient::externalMethod(uint32_t selector, IOExternalMetho
         device->stopIO(io, false);
         return kIOReturnSuccess;
     case 2: {                                              // SetControlValue: control UCID, integer raw value
-        if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
+        if (device->isDisplay || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
         const uint32_t id = uint32_t(a->scalarInput[0]);
         const uint64_t raw = a->scalarInput[1];
         OSDictionary *d = OSDictionary::withCapacity(1);
@@ -775,7 +817,7 @@ IOReturn PianoAudioUserClient::externalMethod(uint32_t selector, IOExternalMetho
         struct { int64_t rate; uint32_t id, flags, bytesPerPacket, framesPerPacket, bytesPerFrame, channels, bits, reserved; } f;
         if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
         memcpy(&f, a->structureInput, sizeof f);
-        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == 16
+        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == device->bits()
             ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     case 6: case 12:                                       // SetStreamActive, SetClientDescription
@@ -837,18 +879,30 @@ static bool reparent(const OSMetaClass *meta, const OSMetaClass *defined, const 
     return true;
 }
 
-// Publishes one device of a role (input/output) with its UID on a built-in nub of IOResources.
-static bool publishDevice(IOService *resources, bool input, const char *uid, const char *nubName, uint32_t initialVolume) {
-    IOService *nub = OSTypeAlloc(IOService);
-    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); return false; }
-    nub->setName(nubName);
-    nub->setProperty("built-in", kOSBooleanTrue);
-    if (!nub->attach(resources)) { nub->release(); return false; }
+// Publishes one device of a role on a nub of IOResources. The registry keeps the device; the caller has the nub.
+static IOService *publishDevice(const Role &role, uint32_t initialVolume) {
+    IOService *nub = OSTypeAlloc(IOService), *resources = IOService::getResourceService();
+    if (!nub || !resources || !nub->init()) { OSSafeReleaseNULL(nub); return nullptr; }
+    nub->setName(role.nub);
+    if (!role.display) nub->setProperty("built-in", kOSBooleanTrue);
+    if (!nub->attach(resources)) { nub->release(); return nullptr; }
     nub->registerService();
     PianoAudioDevice *device = OSTypeAlloc(PianoAudioDevice);
-    bool ok = device && device->initRole(input, uid, initialVolume) && device->attach(nub) && device->start(nub);
-    if (!ok && device) { if (device->getProvider()) device->detach(nub); device->release(); }
-    return ok;
+    const bool ok = device && device->initRole(role, initialVolume) && device->attach(nub) && device->start(nub);
+    if (!ok && device && device->getProvider()) device->detach(nub);
+    OSSafeReleaseNULL(device);
+    if (!ok) { nub->terminate(); OSSafeReleaseNULL(nub); }
+    return nub;
+}
+
+IOService *pianoaudio::displayDevicePublish(const DisplayDevice &d) {
+    return publishDevice({d.transport, false, true, "piano-audio-dp", d.uid, d.name, d.maker}, 100);
+}
+
+void pianoaudio::displayDeviceWithdraw(IOService *nub) {
+    if (!nub) return;
+    nub->terminate(kIOServiceRequired | kIOServiceSynchronous);
+    nub->release();
 }
 
 extern "C" int piano_audio_devices_stage(void) { return piano_audio_dev_stage; }
@@ -880,8 +934,8 @@ extern "C" int piano_audio_devices_attach(const PianoPcmTransport *transport, ui
         return -1;
     }
     piano_audio_dev_stage = 3;
-    const bool speaker = publishDevice(resources, false, "Speaker", "piano-audio-out", initialVolume);
-    const bool mic = publishDevice(resources, true, "Mic", "piano-audio-in", 100);
+    IOService *const speaker = publishDevice({transport, false, false, "piano-audio-out", "Speaker", "Speaker", "Apple Inc."}, initialVolume);
+    IOService *const mic = publishDevice({transport, true, false, "piano-audio-in", "Mic", "Mic", "Apple Inc."}, 100);
     if (!speaker && !mic) { piano_audio_dev_stage = -3; return -1; }
     piano_audio_dev_stage = 4;
     return (speaker ? 1 : 0) | (mic ? 2 : 0);

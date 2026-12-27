@@ -25,6 +25,9 @@ class DpSm8750 {
   DpComboOps ops();
   bool startStream(DpLink, uint32_t pixelHz, const DpMsaTu &, const StreamPlan &);
   bool stopStream();
+  // The link's sound (gpl-2.0-only/DpSoundLink.h) of the running stream. False: the registers are not clocked or did not take it.
+  bool soundOn(DpLink);
+  bool soundOff();
   // Reads back the source stream configuration actually written (observation only; each word is UINT32_MAX
   // when its block is not clocked/readable).
   bool readStreamSource(DpStreamSourceObs &out) const;
@@ -84,6 +87,11 @@ class DpSm8750 {
   uint32_t read(uint64_t reg) const { return clocked(reg) ? io_.mmio.read(reg) : UINT32_MAX; }
   void write(uint64_t reg, uint32_t val) const { if (clocked(reg)) io_.mmio.write(reg, val); }
   void delay(unsigned us) const { io_.mmio.delay(us); }
+  struct LinkBlock {
+    const DpSm8750 &board;
+    uint32_t read(uint32_t off) const;
+    void write(uint32_t off, uint32_t value) const;
+  };
 };
 
 } // namespace pianodp

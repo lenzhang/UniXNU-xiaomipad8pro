@@ -207,3 +207,14 @@ BSD-2-Clause-Patent notice and provenance comments are retained. Source
 digests before the local provenance lines are inserted:
   FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
   FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe
+
+The external display's sound (2026-12-27; host-tested), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c and AudioSequence.c (8005fdf1: the display's packets and step order) and
+  drivers/soc/audio/Playback.h (9d0a0b31: the period engine) -> AudioDisplay.{h,c}, adapted to this package's ArSeq and ArPump. Local
+  differences: each subgraph's state follows from the DSP's answers alone, and the link is let go only when both are closed.
+  drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp (0e573eb4: a device's own transport, format and withdrawal) ->
+  PianoAudioDevice.cpp, the external display's part.
+New code: AudioDisplayHost.h, PianoAudioDisplay.cpp, tests/dp_sound_host.cpp, tests/dp_sound_play_host.cpp.
+Facts from the owner's own copies (read as data): the stock Mi ACDB's graph for DEVICE_RX 0xa2000006 ends in module 0x07001069; the
+  stock resource manager runs DISPLAY_PORT-RX-0 with two channels of 24 bits. No ACDB byte is in this repository.

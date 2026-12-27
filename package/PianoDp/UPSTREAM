@@ -86,3 +86,10 @@ yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
   and lib/math/rational.c. Copyrights and attribution preserved in that file.
   Private gpl-2.0-only/DpTransport.h (our glue, GPL-2.0-only with it), PianoDp.cpp and DpSm8750.cpp supply Piano bounds, QMP parent, per-mode cache,
   WideBus half-rate PIXEL0, journaled programming and observations. No shared-header inclusion.
+
+The display's sound (2026-12-27), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (commit ce665d9c):
+  drivers/soc/dp/DpSource.h (audioOn, audioOff, dpSdpParity) -> gpl-2.0-only/DpSoundLink.h (GPL-2.0-only), adapted: a two-channel
+  stream only, every register read checked for a clock, the enable read back. Its source is Linux drivers/gpu/drm/msm/dp/dp_audio.c
+  and dp_reg.h. Copyright (c) 2016-2020, The Linux Foundation. All rights reserved. Copyright (c) 2026 hvp4cjj6yj.
+  drivers/soc/dp/DpOutput.h: a design reference for DpSound.h (the states, the wait for the sound client before a stream stops); no
+  source copied. Local difference: a client that does not answer keeps the link instead of losing it.

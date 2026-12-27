@@ -684,9 +684,15 @@ enum {AmpNoAction, AmpPowerOn, AmpPowerOff, AmpMute, AmpUnmute};
 /* Serialize submitted graph control. Local waits and PCM use no control slot. */
 static int others_busy(const AudioLive *l, const AudioLivePlan *p)
 {
-    return (p != &l->splan && plan_busy(&l->splan)) ||
+    return l->display_busy || (p != &l->splan && plan_busy(&l->splan)) ||
            (p != &l->mplan && plan_busy(&l->mplan)) || (p != &l->xplan && plan_busy(&l->xplan)) ||
            (p != &l->hplan && plan_busy(&l->hplan));
+}
+
+int audio_live_wire_free(const AudioLive *l)
+{
+    return !l->held && l->guard && l->guard->state == AdgRun && !plan_busy(&l->splan) && !plan_busy(&l->mplan) &&
+           !plan_busy(&l->xplan) && !plan_busy(&l->hplan);
 }
 
 static void cancel_start(AudioLivePlan *p)

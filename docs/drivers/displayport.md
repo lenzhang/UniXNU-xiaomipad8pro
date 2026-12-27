@@ -459,7 +459,9 @@ display port and the panel's lines are what they were; a D6 display that cannot 
 4. The QMP PHY's state after the boot stages (USB3 mode? powered?) → B7 H1 survey.
 5. Does the DSP send PAN notifications without UCSI being set up (Ubuntu runs both)? → D2 (§8.2 boot 6; PianoPower only reads the
    UCSI buffer once).
-6. DP audio: not in Ubuntu's notes; not planned.
+6. DP audio: built and host-tested, not run on a tablet. PianoDp offers a stream's sound (`DpSoundClient.h`) when the EDID says the
+   sink plays stereo PCM at 48 kHz; PianoAudio publishes a HAL device for it and runs a DSP graph into module `0x07001069`
+   (`AudioDisplay.h`). A stream, its link and its clocks stop only after the DSP confirmed that this graph is closed.
 7. Is the DSP's notification exactly Linux's 32-byte `usbc_notify`, and does the header's SVID match the copy at @18? → D2 (the raw
    bytes of the first 16 notifications are logged; a different length is logged as "not decoded").
 8. In pins C/E fsa4480 turns the DIO4485's USB switch off, yet USB 2 continued under Ubuntu in DP-only mode (K:68d28640e1d1): do

@@ -17,6 +17,7 @@
 #include <PianoAdspContract.h>
 #include "AudioLog.h"
 #include "AudioBoard.h"
+#include "AudioDisplayHost.h"
 #include "AudioDspLink.h"
 #include "AudioLive.h"
 #include "AudioPcm.h"
@@ -1017,6 +1018,8 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     audio_owner_discard_boot_events(&gOwnerEvents, &gRxAtUs);
     if (piano_audio_log_start()) piano_audio_log("live: no log thread: the DSP owner prints its lines itself");
     pianoaudio::boardBusMeasure();
+    pianoaudio::displayStart(liveWake, sessionSend);
+    int channelUp = 0;
     while (!gLive->finished) {
         const uint64_t passStart = mach_absolute_time();
         ownerCount(audio_owner_take(&gOwnerEvents));
@@ -1044,12 +1047,15 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
             const uint32_t n = audio_inbox_get(&gInbox, in, sizeof in);
             if (!n) break;
-            audio_live_receive(gLive, in, n, now);
+            if (!pianoaudio::displayReceive(in, n)) audio_live_receive(gLive, in, n, now);
         }
+        if (channelUp && !o.channel_up) pianoaudio::displayDspDown(now);
+        channelUp = o.channel_up;
+        gLive->display_busy = pianoaudio::displayWaiting();
         const uint32_t slices = gLive->status_slices;
         const bool playing = gLive->unmuted;
         const uint64_t tickStart = mach_absolute_time();
-        const uint32_t d = audio_live_tick(gLive, &o, now);
+        uint32_t d = audio_live_tick(gLive, &o, now);
         const uint64_t sleepAt = nowUs(nullptr);
         const uint32_t us = elapsedUs(tickStart);
         if (us > __atomic_load_n(&gOwnerMaxUs, __ATOMIC_RELAXED))
@@ -1057,8 +1063,12 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         if (playing && us > gTickMaxUs) gTickMaxUs = us;
         if (slices != gLive->status_slices && us > gSliceMaxUs) gSliceMaxUs = us;
         if (gLive->sleep_failed) audio_live_sleep_fail(gLive);
+        const uint32_t display = pianoaudio::displayTick(now, gLive->sleeping, o.channel_up && gLive->guard && gLive->guard->state == AdgRun,
+                                                         audio_live_wire_free(gLive));
+        if (d && display < d) d = display;
         if (request!=handled && __atomic_load_n(&gPmSleep,__ATOMIC_ACQUIRE)) {
-            const int parked=audio_live_parked(gLive);
+            int parked=audio_live_parked(gLive);
+            if (parked>0 && !pianoaudio::displayIdle()) parked=0;   // its graph closes first
             if (parked!=0) {
                 if (parked<0) audio_live_sleep_fail(gLive);
                 piano_audio_log("sleep-contract1: %s gen %u periods %u U %u",parked==1?"off-ready":"off-unsafe",gPmGeneration,gLive->periods,gLive->underruns);
@@ -1084,6 +1094,19 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         const uint64_t elapsed = nowUs(nullptr) - sleepAt;
         if (elapsed < d) liveSleep(uint32_t(d - elapsed), audio_live_lpi_batch(gLive));
     }
+    // The built-in devices are done. The display's graph is closed as long as the DSP takes commands: its link waits for that.
+    pianoaudio::displayEnd();
+    for (const uint32_t start = nowMs(); !pianoaudio::displayIdle() && nowMs() - start < 10000;) {
+        const uint32_t now = nowMs();
+        bzero(&h, sizeof h);
+        piano_adsp_health(&h);
+        observe(o, h);
+        for (uint32_t n; (n = audio_inbox_get(&gInbox, in, sizeof in)) != 0;) pianoaudio::displayReceive(in, n);
+        if (!o.channel_up || !gLive->guard || adg_observe(gLive->guard, &o, now) == AdgOff) break;
+        pianoaudio::displayTick(now, true, true, gLive->guard->state == AdgRun);
+        IOSleep(2);
+    }
+    if (!pianoaudio::displayIdle()) piano_audio_log("display: the graph's end is not confirmed: the display's link stays claimed");
     liveSummary(*gLive, line, sizeof line);
     piano_audio_set_property("piano-audio-live", line);
     piano_audio_log("live: %s", line);
@@ -1244,7 +1267,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));
         failed |= !gSession.kept;
     }
-    const bool dmaUncertain = gSession.seq.mapping_uncertain || gSession.seq.mapping_live ||
+    const bool dmaUncertain = gSession.seq.mapping_uncertain || gSession.seq.mapping_live || !pianoaudio::displayIdle() ||
         (gLive && (gLive->sleep_failed || gLive->splan.seq.mapping_uncertain || gLive->mplan.seq.mapping_uncertain ||
                    gLive->splan.seq.mapping_live || gLive->mplan.seq.mapping_live));
     const bool retainTdm = gSession.amp_reset_unconfirmed || (gLive && gLive->amp_reset_unconfirmed);

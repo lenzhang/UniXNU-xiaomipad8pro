@@ -406,6 +406,7 @@ void testPixelAndStream()
       const auto beforeUpdate = hw.stores.size();
       CHECK(!board.startStream(link, UINT32_MAX, msa, plan) && hw.stores.size() == beforeUpdate);
       CHECK(!board.startStream(link, 74250000, msa, {}) && hw.stores.size() == beforeUpdate);
+      CHECK(!board.soundOn(link) && hw.stores.size() == beforeUpdate); // no stream to carry it
       hw.regs[rcg] = 1; // An inherited UPDATE is still in flight.
       CHECK(!board.startStream(link, 74250000, msa, plan) && hw.stores.size() == beforeUpdate);
       hw.regs[rcg] = 0;
@@ -439,6 +440,12 @@ void testPixelAndStream()
               src.msaSync == hw.regs[kLink + kLinkSyncWidth] && src.msaActive == hw.regs[kLink + kLinkActiveHorVer] &&
               src.msaMisc == hw.regs[kLink + kLinkMisc]);
         CHECK(src.tuSize == tu.tu && src.tuBoundary == tu.validBoundary && src.tuModeration == tu.validBoundary2);
+        const uint32_t selector = rate == 162000 ? 0 : rate == 270000 ? 1 : 2;
+        CHECK(board.soundOn(link) && (hw.regs[kLink + 0x200] & 1) && hw.regs[kLink + 0x210] == (0x80004100 | selector << 4));
+        CHECK((hw.regs[kLink + 0x44] & 0x1f) == (link.lanes == 4 ? 5u : 8u));
+        CHECK(board.soundOff() && !(hw.regs[kLink + 0x200] & 1));
+        hw.ignoredWrite = kLink + 0x200;
+        CHECK(!board.soundOn(link));
         hw.ignoredWrite = pixel;
         CHECK(!board.stopStream() && hw.regs[pixel] == 1);
       }
@@ -493,7 +500,7 @@ void testClockLossDuringRetirement()
     DpComboPhy combo(ops);
     DpAuxEngine aux(2, combo);
     CHECK(aux.hpd(route(3, true)) && ops.acquire(ops.mmio.context, DpResource::LinkClocks, 540000000));
-    CHECK(board.startStream(link, 74250000, msa, plan));
+    CHECK(board.startStream(link, 74250000, msa, plan) && board.soundOn(link));
     const auto saved = hw.regs[gate];
     if (gate == kQmpPower) hw.regs[gate] |= 1;
     else hw.regs[gate] = gate == kDisp + 0x9000 ? 1 : 0;
@@ -502,8 +509,12 @@ void testClockLossDuringRetirement()
     } else {
       CHECK(!board.stopStream() && lease.word());
     }
+    // Without the link's clock nothing is written and the sound is not reported off.
+    const auto writes = hw.stores.size();
+    const bool off = board.soundOff();
+    CHECK(gate == kLinkCbcr ? !off && hw.stores.size() == writes : off == !(hw.regs[kLink + 0x200] & 1));
     hw.regs[gate] = saved;
-    CHECK(board.stopStream());
+    CHECK(board.soundOff() && board.stopStream());
     CHECK(ops.release(ops.mmio.context, DpResource::LinkClocks) && aux.close() && !lease.word());
   }
 }

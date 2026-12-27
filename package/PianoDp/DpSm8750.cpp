@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpSm8750.h"
+#include "gpl-2.0-only/DpSoundLink.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "DpuSurvey.h"
 #include "UsbHostSurvey.h"
@@ -525,6 +526,21 @@ bool DpSm8750::stopStream()
     return false;
   pixelUpdate_ = false;
   return true;
+}
+
+uint32_t DpSm8750::LinkBlock::read(uint32_t off) const { return board.read(kDpLink + off); }
+void DpSm8750::LinkBlock::write(uint32_t off, uint32_t value) const { board.write(kDpLink + off, value); }
+
+bool DpSm8750::soundOn(DpLink link)
+{
+  LinkBlock io{*this};
+  return pixelUpdate_ && sm8750dp::dpSoundOn(io, link.rateKhz, link.lanes);
+}
+
+bool DpSm8750::soundOff()
+{
+  LinkBlock io{*this};
+  return sm8750dp::dpSoundOff(io);
 }
 
 bool DpSm8750::acquire(DpResource r, uint32_t hz)

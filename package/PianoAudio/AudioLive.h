@@ -307,6 +307,7 @@ typedef struct {
     AudioAmps *amps;
     AudioLiveShared *sh;
     int finished, off, held, was_held, aborting, mic_first;
+    int display_busy;                     /* a command of the external display's graph is out (AudioDisplay.h): none of these plans' then */
     uint32_t started_at, now;
     /* ---- the speaker path */
     AudioLivePlan splan;
@@ -456,6 +457,8 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
  * state). Returns the next delay in µs, or 0 on terminal exit. */
 uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms);
 int audio_live_lpi_batch(const AudioLive *l);
+/* No command of these plans is out and none is forbidden: the external display's graph may send its next one. */
+int audio_live_wire_free(const AudioLive *l);
 void audio_live_receive(AudioLive *l, const uint8_t *packet, uint32_t length, uint32_t now_ms);
 /* The owner's stop: both paths down (hard: without DSP commands), the amplifiers held in reset, the TDM pins given back, then
  * finished. */

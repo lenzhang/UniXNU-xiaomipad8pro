@@ -12,7 +12,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoDp; O=$D/out/native-kexts/PianoDp
 INC=(-I "$P" -I "$D/package/PianoDpu" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower")
 # The private GPL stream headers are inputs to PianoDp.cpp and DpSm8750.cpp only (-MD).
-for header in DpTransport.h DpStreamMath.h; do test -r "$P/gpl-2.0-only/$header"; done
+for header in DpTransport.h DpStreamMath.h DpSoundLink.h; do test -r "$P/gpl-2.0-only/$header"; done
 ("$P/tests/run-dp-host.sh")
 # The survey still has only loads. The opt-in provider owns the write helpers.
 if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/DpHw.h" "$P/DpSurvey.h" "$P/DpPort.h" "$P/DpFake.h"; then

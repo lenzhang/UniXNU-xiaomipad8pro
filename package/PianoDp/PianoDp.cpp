@@ -41,6 +41,7 @@
 #include "DpSm8750.h"
 #include "DpSm8750Kernel.h"
 #include "DpSession.h"
+#include "DpSound.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "../PianoDpu/DpuDpKernel.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"
@@ -424,6 +425,19 @@ void reportFake()
 
 }  // namespace
 
+// The external display's sound (DpSound.h): its own lock, because PianoAudio's threads ask while this one drains.
+struct SoundEnv {
+  IOLock *mutex = nullptr;
+  void lock() { IOLockLock(mutex); }
+  void unlock() { IOLockUnlock(mutex); }
+  void sleep(unsigned ms) { IOSleep(ms); }
+};
+struct SoundLink {
+  DpLink link{};
+  bool soundOn() { return dpBoard().soundOn(link); }
+  bool soundOff() { return dpBoard().soundOff(); }
+};
+
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoDp : public IOService {
   OSDeclareDefaultStructors(PianoDp)
@@ -443,6 +457,10 @@ class PianoDp : public IOService {
   DpDiscovery fDiscovery;
   DpLink fLink{};
   pianodpd::Sink fSink;
+  SoundEnv fSoundEnv;
+  SoundLink fSoundLink;
+  DpSoundPort<SoundEnv, SoundLink> fSound{fSoundEnv};
+  bool fSoundUsable = false;
   DpExternalModes fModes;
   StreamPlan fPlans[DpExternalModes::kMaxModes]{};
   StreamPlan fSelected{};
@@ -550,7 +568,8 @@ bool PianoDp::start(IOService *provider)
   fStream = pianodpd::streamProfile(bootArg);
   if (fStream != pianodpd::Stream::off) {
     fStreamLock = IOLockAlloc();
-    if (!fStreamLock) fStream = pianodpd::Stream::off;
+    fSoundEnv.mutex = IOLockAlloc();
+    if (!fStreamLock || !fSoundEnv.mutex) fStream = pianodpd::Stream::off;
   }
   thread_t t = nullptr;
   retain(); // The worker and its port-event registration live for the boot.
@@ -685,6 +704,23 @@ IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
     // also covers a worker that missed the IOKit acknowledgement deadline.
     if (!fSleep.mayFreeze())
       return pianopower::cancelSystemSleep("PianoDp", "PreSleep reached before DP retirement");
+    return kIOReturnSuccess;
+  }
+  if (name && name->isEqualTo(kSoundFunction)) {
+    const auto *client = static_cast<const DpSoundClient *>(p1);
+    auto *ops = static_cast<DpSoundOps *>(p2);
+    if (!client || !ops || client->size < sizeof *client || !client->changed) return kIOReturnBadArgument;
+    if (fStream == Stream::off) return kIOReturnUnsupported;
+    ops->context = this;
+    ops->offer = [](void *c) { return static_cast<PianoDp *>(c)->fSound.offer(); };
+    ops->claim = [](void *c, uint64_t generation) { return static_cast<PianoDp *>(c)->fSound.claim(generation); };
+    ops->run = [](void *c, uint64_t generation, bool on) {
+      const DpSoundRun r = static_cast<PianoDp *>(c)->fSound.run(generation, on);
+      if (r == DpSoundPending) thread_wakeup((event_t)c);
+      return r;
+    };
+    ops->release = [](void *c, uint64_t generation) { static_cast<PianoDp *>(c)->fSound.release(generation); };
+    fSound.attach(*client);
     return kIOReturnSuccess;
   }
   if (!name || !name->isEqualTo(kSubmitFunction))
@@ -949,6 +985,8 @@ void PianoDp::streamConnected(const pianodpu::dp::Connection &connection)
   fObserveDue = fStreamEnableMs + 1000;
   fObserveGeneration = fSession.generation();
   fObservePending = true;
+  fSoundLink.link = fLink;
+  fSound.announce(fSession.generation(), fSoundUsable, fSink);
 }
 
 IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
@@ -998,16 +1036,23 @@ bool PianoDp::drainStream(bool switchingMode)
   Request request{.action = pianodpd::Action::disconnect, .generation = fSession.generation()};
   // A contended mode change can leave the current head live. A route close
   // revokes it before attempting retirement, including on a contended DPU.
+  // The display's sound ends first either way: the DSP feeds the link, and
+  // the stream and its clocks stay until its graph is confirmed closed.
   IOReturn status = kIOReturnSuccess;
   if (switchingMode) {
-    status = scanout(request);
-    if (status == kIOReturnBusy) return false;
+    if (fSound.drain(fSoundLink, 500, true)) status = scanout(request);
+    else status = kIOReturnBusy;
+    if (status == kIOReturnBusy) {
+      fSound.resume();
+      return false;
+    }
   }
   fNextConnect = 0;
   fStreamOnline = false;
   fObservePending = false;
   fObserveGeneration = 0;
   fSession.revoke();
+  if (!switchingMode && !fSound.drain(fSoundLink, 500)) return false;
   if (!request.generation) return true;
   if (!switchingMode) status = scanout(request);
   if (status != kIOReturnSuccess || request.result != Result::ok) return false;
@@ -1015,6 +1060,7 @@ bool PianoDp::drainStream(bool switchingMode)
   removeProperty("piano-dp-stream-frame");
   note("DP stream: generation %llu retired before %s", fSession.generation(),
        switchingMode ? "mode change" : "link release");
+  fSound.retire();
   fSession.drained();
   return true;
 }
@@ -1026,6 +1072,7 @@ bool PianoDp::serviceStream()
   if (fAppliedLevel >= 3 && fAux->active() && !fAux->trained()) return fAux->close();
   if (!fSession.generation()) return true;
   if (fStreamOnline) {
+    fSound.service(fSoundLink);
     Request request;
     const IOReturn status = scanout(request);
     if (status == kIOReturnBusy) return true;
@@ -1093,11 +1140,13 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
     fModes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
     note("D3: CR/EQ and alignment, %u lanes at %u kHz after %u attempts; DPCD %#x, EDID %u blocks, %u RGB8 timings, audio %s%s",
          result.training.link.lanes, result.training.link.rateKhz, result.training.attempts, result.caps.revision,
-         1u + result.edid.extensionCount, unsigned(fModes.count), result.edid.hasAudio() ? "yes" : "no", caps);
+         1u + result.edid.extensionCount, unsigned(fModes.count),
+         dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount) ? "yes" : "no", caps);
     if (fStream != pianodpd::Stream::off && fModes.count && fAppliedLevel >= 3) {
       fTicket = ticket;
       fLink = result.training.link;
       fSink = displaySink(result.edid);
+      fSoundUsable = dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount);
       fConnectTries = 0;
       connectStream();
     }
