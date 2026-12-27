@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Fence.cpp A830Irq.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
+/* host-test: A830Fence.cpp A830Irq.cpp Adreno830Status.cpp */
 /* A830Fence on real threads (ARCHITECTURE 4.13.3/4.13.4, PLAN M6/M10): the wakeup that races the sleep is never lost (no
  * wait has a timer slice while 332 is on), timeouts, an interrupted thread gets kIOReturnTimeout (never kIOReturnAborted), a
  * closing connection gets kIOReturnAborted, a lost device kIOReturnNotResponding; no lock and no MMIO while waiting; the
  * software watchdog (500 ms / 2 s) escalates a stalled ring through A830Irq and stays quiet while anything moves; recovery
  * completes every waiter; retirement is kicked while 332 is off. The queue meter (4.13.5): stamps, depth, the period's values,
  * missed stamps, skips, who measures, and racing accountants. */
+/* The thread double is part of this file, its block call wrapped: see blockedOn(). */
+#define a830Block a830HostBlock
+#include "A830HostSched.cpp"
+#undef a830Block
 #include "../A830Emergency.h"
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
@@ -20,6 +24,30 @@
 #include <chrono>
 #include <random>
 #include <thread>
+
+/* A waiter registers (a830AssertWait) before its second look at the fence, so a830HostWaiting() also counts one that has not
+ * looked yet: what a case publishes then is found by that look, with no sleep and no wakeup. blockedOn() counts the waiters
+ * past the look, inside a830Block, that nothing woke since. Both are read under the double's own lock. */
+namespace {
+std::vector<const Waiter *> &sleepers() {static std::vector<const Waiter *> v;return v;}
+unsigned blockedOn(const void *event)
+{
+    std::lock_guard<std::mutex> g(lock());
+    unsigned n=0;
+    for(const Waiter *w:sleepers())if(w->waiting && w->event==event)++n;
+    return n;
+}
+}
+int a830Block(void)
+{
+    const Waiter *w=&self();
+    {std::lock_guard<std::mutex> g(lock());sleepers().push_back(w);}
+    const int result=a830HostBlock();
+    std::lock_guard<std::mutex> g(lock());
+    auto &v=sleepers();
+    v.erase(std::remove(v.begin(),v.end(),w),v.end());
+    return result;
+}
 
 namespace {
 unsigned checks;
@@ -101,7 +129,7 @@ bool waitFor(uint64_t budget_ms,F &&ready)
 
 void waitUntilBlocked(A830Fence &fence)
 {
-    CHECK(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.event())==1;}));
+    CHECK(waitFor(handshake_ms,[&] {return blockedOn(fence.event())==1;}));
 }
 
 void basics()
@@ -221,7 +249,7 @@ void missedInterruptWatchdog()
         waitUntilBlocked(rig->fence);
         rig->publish(3u);   /* no interrupt */
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        EXPECT(a830HostWaiting(rig->fence.event())==1);   /* still asleep: no timer slice found it */
+        EXPECT(blockedOn(rig->fence.event())==1);   /* still asleep: no timer slice found it */
         rig->fence.watchdogTick();
     });
     A830WaitStats s{};
@@ -263,12 +291,10 @@ void newestLostAfterEarlierIrq()
     });
     waitUntilBlocked(rig->fence);
     complete(rig,1);   /* job 1 with its interrupt: the waiter looks (2 not passed) and sleeps again */
-    CHECK(waitFor(handshake_ms,[&] {return rig->fence.irqSeq()==1 && a830HostWaiting(rig->fence.event())==1;}));
+    CHECK(waitFor(handshake_ms,[&] {return rig->fence.irqSeq()==1 && blockedOn(rig->fence.event())==1;}));
     rig->publish(2);   /* job 2 completes; its interrupt is lost */
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    /* No slice found it: the waiter is asleep. On a loaded host it may only now be on its way back from job 1's wake-up; a waiter that
-     * had found job 2 never comes back to sleep. */
-    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(rig->fence.event())==1;}));
+    EXPECT(blockedOn(rig->fence.event())==1);   /* no slice found it: the waiter never left its sleep */
     rig->fence.watchdogTick();   /* one tick of the same period */
     waiter.join();
     a830HostRunCalls(true);
@@ -289,7 +315,7 @@ void newestLostAfterEarlierIrq()
     waitUntilBlocked(clean->fence);
     clean->fence.watchdogTick();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT(a830HostWaiting(clean->fence.event())==1 && clean->fence.watchdogStats().irq_missed==0 && sink.missed==0);
+    EXPECT(blockedOn(clean->fence.event())==1 && clean->fence.watchdogStats().irq_missed==0 && sink.missed==0);
     complete(clean,3);
     later.join();
     EXPECT(third==kIOReturnSuccess && t.woken==1 && t.slices==0);   /* woken once, by its own interrupt: no spurious wakeup */
@@ -339,7 +365,7 @@ void displayWatch()
     Rig *rig=fresh(true,0,0,UINT32_MAX-3);
     auto &fence=rig->fence;
     auto waitArmed=[&] {
-        EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.displayWatchEvent())==1;}));
+        EXPECT(waitFor(handshake_ms,[&] {return blockedOn(fence.displayWatchEvent())==1;}));
     };
     FenceWake wake=FenceWake::Slice;
     EXPECT(fence.watchDisplay(UINT32_MAX-3,guard,&wake)==kIOReturnSuccess && wake==FenceWake::Ready);
@@ -348,10 +374,9 @@ void displayWatch()
     waitArmed();
     EXPECT(fence.watchDisplay(2,guard)==kIOReturnBusy);
     complete(rig,UINT32_MAX);
-    EXPECT(a830HostWaiting(fence.displayWatchEvent())==1);  /* an earlier IRQ leaves the watch armed */
+    EXPECT(blockedOn(fence.displayWatchEvent())==1);  /* an earlier IRQ leaves the watch armed */
     complete(rig,1);
     waiter.join();
-    /* Retirement can also win the recheck after arming and before the thread blocks. */
     EXPECT(result==kIOReturnSuccess && wake!=FenceWake::Slice && !a830HostWaiting(fence.displayWatchEvent()));
 
     EXPECT(fence.watchDisplay(2,1000000)==kIOReturnTimeout);
@@ -405,7 +430,7 @@ void wakeBeforeAccounting()
     for(uint32_t seq=1;seq<=batch;++seq)fence.queueSubmitted(seq,a830Now(),NativeAdrenoRingSourceRender);
     IOReturn result=kIOReturnNotReady;
     std::thread display([&] {result=fence.watchDisplay(batch,handshake_ms*1000000);});
-    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.displayWatchEvent())==1;}));
+    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(fence.displayWatchEvent())==1;}));
     a830FencePassHook=[](A830Fence *current) {
         accountingBeforeDisplayWake+=a830HostWaiting(current->displayWatchEvent());
     };
@@ -452,7 +477,7 @@ void closingAndLost()
     std::atomic<IOReturn> result{kIOReturnSuccess};
     std::thread waiter([&] {result=rig->fence.waitNs(4,UINT64_MAX,nullptr,&closing);});
     waitUntilBlocked(rig->fence);
-    closing=1;
+    __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);   /* as clientClose() does, before its wakeAll() */
     rig->fence.wakeAll();
     waiter.join();
     EXPECT(result==kA830Aborted);
@@ -476,7 +501,7 @@ void recoveryCompletesWaiters()
     std::atomic<IOReturn> result[3]={kIOReturnIOError,kIOReturnIOError,kIOReturnIOError};
     std::thread waiters[3];
     for(int i=0;i<3;++i)waiters[i]=std::thread([&,i] {result[i]=rig->fence.waitNs(12+i,UINT64_MAX);});
-    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(rig->fence.event())>=3;}));
+    EXPECT(waitFor(handshake_ms,[&] {return blockedOn(rig->fence.event())==3;}));
     rig->fence.forceComplete(14);
     for(auto &t:waiters)t.join();
     EXPECT(result[0]==kIOReturnSuccess && result[1]==kIOReturnSuccess && result[2]==kIOReturnSuccess);
