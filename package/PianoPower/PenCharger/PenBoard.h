@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Piano's pen dock: pins, bus and the Hall sensors that say a pen sits on the coil the right way round.
 // Takes the place of the donor's generated ErhaiPenChargerBoard.h. Values: linux-sm8750-piano
-// 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01 arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts, node sc96231@38 on i2c13 and
+// 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01 arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts, node pen-transmitter@38 on i2c13 and
 // its pin states, and drivers/power/supply/sc96231_charger.c for the Hall rule (facts only).
 #pragma once
 #include <stdint.h>
