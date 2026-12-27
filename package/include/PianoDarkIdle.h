@@ -8,7 +8,7 @@
 // CPU floors and every poller ran as lit. With piano-dark-idle=MASK (boot) or machdep.piano_dark_idle=MASK (root, live) each driver
 // whose bit is set takes its display-off branch while the display is dark:
 //   bit 0 (1)  display: PianoDpu's idle refresh at the family floor (10 Hz) while dark, the scan-out published (piano-display-scanout);
-//   bit 1 (2)  GPU: PianoA830's CX-keeping slumber after 100 ms of quiet, the GPU's idle DDR base, and the DCVS
+//   bit 1 (2)  GPU: PianoA830's full slumber after 100 ms of quiet, the GPU's idle DDR base, and the DCVS
 //              service thread parked while slumbered;
 //   bit 2 (4)  CPU: PianoThermal's external-power CPU / GPU floors released, the governor tick 250 ms while cool, the firmware level
 //              check every 10 s;
@@ -91,7 +91,7 @@ inline const char *phaseName(uint32_t p)
 
 // The numbers of the modes (one place: the drivers, the state line and docs/power.md agree).
 constexpr unsigned kDisplayDarkHz = 10;          // the 120 Hz VFP family's floor (PianoDpu DpuModes.h vfpRate)
-constexpr uint32_t kGpuSlumberMs = 100;          // the CX-keeping slumber's quiet time while dark
+constexpr uint32_t kGpuSlumberMs = 100;          // the full slumber's quiet time while dark
 constexpr uint32_t kGpuParkMs = 60000;           // the DCVS service thread's longest sleep while dark and slumbered
 constexpr uint32_t kCpuTickMs = 250;             // the governor's tick while dark and cool (lit: 20 ms with the perf policy)
 constexpr uint32_t kCpuFwCheckMs = 10000;        // the firmware level check while dark (lit: piano-cpufreq-fw-check-ms, 1 s)

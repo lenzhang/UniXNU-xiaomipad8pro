@@ -274,7 +274,7 @@ public:
     IOReturn suspend(uint32_t waitUs,SuspendInfo *info);
     IOReturn resume(bool wakeNow,uint32_t *wakeUs);
     bool suspended() const {return __atomic_load_n(&suspended_,__ATOMIC_SEQ_CST);}
-    /* UniXNU-piano (gpu-slumber, A830Idle.h piano-gpu-idle-p1): the CX-keeping slumber at run time, the quiet time in ms (0 off).
+    /* UniXNU-piano (gpu-slumber, A830Idle.h piano-gpu-idle-p1): the full slumber at run time, the quiet time in ms (0 off).
      * Only where the boot configured no P1 (config.slumber Off); tick() looks at it each time; with it 0 tick is as before. Any
      * thread; switching off never wakes a sleeping GPU (the next submission does). */
     void setLiveSlumber(uint32_t ms) {__atomic_store_n(&liveSlumberMs_,ms,__ATOMIC_RELEASE);}
