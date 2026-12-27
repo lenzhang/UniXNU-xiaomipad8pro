@@ -53,6 +53,8 @@ ALLOWED_IDS = {
 #   drivers/board/erhai/pump/PumpSession.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 #   package/PianoKeyboard/{KeyState.h,TrackpadDelivery.h,tests/continuity_host.cpp}: key state and trackpad delivery (same owner rule); origin
 #   yzddmr6/onepluspad-2pro-macos drivers/board/erhai/keyboard/ at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+#   tooling/camera/extension/tests/full_pipeline_transfer_host.c: GPL-2.0-only, a host test kept as ported
+#     (tooling/camera/extension/NOTICE.full-pipeline-1227.md); it is in no shipped binary.
 #   tooling/installer/{layout,sensors}.py: GPL-2.0-only, kept as ported (tooling/installer/NOTICE-full-setup-1227.md).
 PATH_IDS = {
     'package/PianoDp/gpl-2.0-only/DpSoundLink.h': 'GPL-2.0-only',
@@ -62,6 +64,7 @@ PATH_IDS = {
     'package/PianoKeyboard/TrackpadDelivery.h': 'GPL-2.0-only',
     'package/PianoKeyboard/tests/continuity_host.cpp': 'GPL-2.0-only',
     'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
+    'tooling/camera/extension/tests/full_pipeline_transfer_host.c': 'GPL-2.0-only',
     'tooling/installer/fetch-inputs.py': 'GPL-2.0-only',
     'package/PianoUsbHost/gpl-2.0-only/ComboPhy.h': 'GPL-2.0-only',
     'package/PianoUsbHost/tests/combo_phy_host.cpp': 'GPL-2.0-only',
