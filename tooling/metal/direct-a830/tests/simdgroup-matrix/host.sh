@@ -45,3 +45,5 @@ if grep -q 'SKIPPED:' "$job/tests.log"; then exit 1; fi
 grep -q 'numeric::scalar_forms ... ok' "$job/tests.log"
 grep -q 'numeric::runtime_transpose ... ok' "$job/tests.log"
 grep -q 'numeric::dawn_f16_f32 ... ok' "$job/tests.log"
+grep -q 'numeric::two_rectangular_products ... ok' "$job/tests.log"
+grep -q 'numeric::signed_reductions ... ok' "$job/tests.log"

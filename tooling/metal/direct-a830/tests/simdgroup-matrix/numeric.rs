@@ -15,11 +15,13 @@ fn replay(bc: &[u8], c: &Case, expected: &[u8]) {
             assert_eq!(plan.simd.1, tier);
         }
         let mut bindings = resources(c, &plan);
-        if c.kernel == "bias" {
-            let groups = (expected.len() / 16) as u64;
-            bindings.spec.insert(SpecKey::LocalSize(Axis::X), groups);
-            bindings.spec.insert(SpecKey::FlatLocalSize, groups);
-        }
+        let threads = match c.kernel.as_str() {
+            "bias" | "reductions" => (expected.len() / 16) as u64,
+            "rect_mma" => 64,
+            _ => 32,
+        };
+        bindings.spec.insert(SpecKey::LocalSize(Axis::X), threads);
+        bindings.spec.insert(SpecKey::FlatLocalSize, threads);
         for order in [Order::Forward, Order::Reverse] {
             let cfg = Config {
                 workgroups: [1, 1, 1],
@@ -449,4 +451,64 @@ fn dawn_f16_f32() {
         replay(&bc, &c, &expected);
     }
     assert_eq!(ids.len(), 16);
+}
+
+#[test]
+fn two_rectangular_products() {
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for g in 0..2 {
+        let a = |r, k| ((r * 7 + k * 3 + g * 11) % 17) as f32 - 8.;
+        let b = |k, c| ((k * 5 + c * 2 + g) % 13) as f32 - 6.;
+        for i in 0..128 {
+            let (r, k) = (i / 16, i % 16);
+            input.push(if r < 5 && k < 13 { a(r, k) } else { 0. });
+        }
+        for i in 0..128 {
+            let (k, c) = (i / 8, i % 8);
+            input.push(if k < 13 && c < 7 { b(k, c) } else { 0. });
+        }
+        for r in 0..8 {
+            for c in 0..8 {
+                expected.push(if r < 5 && c < 7 {
+                    (0..13).map(|k| a(r, k) * b(k, c)).sum::<f32>()
+                } else {
+                    0.
+                });
+            }
+        }
+    }
+    buffers(
+        "probes.air",
+        "rect_mma",
+        "5x13x7",
+        f32s(input),
+        f32s(expected),
+    );
+}
+
+#[test]
+fn signed_reductions() {
+    for n in [45, 64] {
+        // The second group has only 13 active lanes for n=45. All its values
+        // are negative, so a zero contribution to max would be observable.
+        let x: Vec<i32> = (0..n).map(|i| if i < 32 { i + 5 } else { -i }).collect();
+        let mut want = Vec::new();
+        for group in x.chunks(32) {
+            let lo = *group.iter().min().unwrap();
+            let hi = *group.iter().max().unwrap();
+            let sum = group.iter().sum();
+            for i in 0..group.len() {
+                want.extend([lo, hi, sum, group[..i].iter().sum()]);
+            }
+        }
+        let bytes = |v: Vec<i32>| v.into_iter().flat_map(i32::to_le_bytes).collect();
+        buffers(
+            "probes.air",
+            "reductions",
+            &format!("signed {n}"),
+            bytes(x),
+            bytes(want),
+        );
+    }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Compile only. Run in the AIR suite's SPIR-V interpreter, one 32-thread group.
+// Compile only. Run in the AIR suite's SPIR-V interpreter, one or two logical 32-lane groups.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -74,4 +74,25 @@ kernel void matting(texture2d<float> src [[texture(0)]], device float *out [[buf
                     uint t [[thread_index_in_threadgroup]]) {
     constexpr sampler s(coord::pixel, address::clamp_to_zero, filter::nearest);
     out[t] = src.sample(s, float2(t+66, 0)).x;
+}
+
+// Two independent 5x13 by 13x7 products, each padded to 8x16 by 16x8.
+kernel void rect_mma(const device float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                     uint group [[simdgroup_index_in_threadgroup]]) {
+    const device float *a = x + group * 256;
+    const device float *b = a + 128;
+    simdgroup_float8x8 left, right, first, result;
+    simdgroup_load(left, a, 16);
+    simdgroup_load(right, b, 8);
+    simdgroup_multiply(first, left, right);
+    simdgroup_load(left, a + 8, 16);
+    simdgroup_load(right, b + 64, 8);
+    simdgroup_multiply_accumulate(result, left, right, first);
+    simdgroup_store(result, out + group * 64, 8);
+}
+
+kernel void reductions(const device int *x [[buffer(0)]], device int4 *out [[buffer(1)]],
+                       uint t [[thread_index_in_threadgroup]]) {
+    int v = x[t];
+    out[t] = int4(simd_min(v), simd_max(v), simd_sum(v), simd_prefix_exclusive_sum(v));
 }
