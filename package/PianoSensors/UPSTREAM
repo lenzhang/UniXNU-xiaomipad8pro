@@ -99,3 +99,11 @@ BSD-2-Clause-Patent notice and provenance comments are retained. Source
 digests before the local provenance lines are inserted:
   FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
   FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe
+
+Ambient colour (2026-12-27), SensorsExtra.c: the Krystek CIE 1960 u,v fit from
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/sensors/Sm8750Sensors/SensorsColour.h (introduced in 59fa96f7668b33ae819dfc8fff883c0d5d08a3d5,
+sha256 a37009f7cf69b7305c4e8f91fb9904aed5cf185cc269496e1b102911e2167429),
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.
+Integer evaluation and inverse CCT search here. See M. Krystek, Color Research & Application 10 (1985) 38-40.
+The measured-channel matrix, Colour.h, stream glue and fixtures are local. No Erhai layout or calibration used.

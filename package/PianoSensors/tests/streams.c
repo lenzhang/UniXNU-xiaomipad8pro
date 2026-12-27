@@ -14,7 +14,7 @@
 //   amd       piano-sensors-amd=1: the on-change enable (514) with the display known off and the cover detached, one motion wake
 //             per moving edge, the 3 s hold-off, the display-on/cover-attached gates, the SUID absent, amd=0 inert
 //   gyro      piano-sensors-gyro-log=1: one burst at the lowest advertised rate, then "burst logged" and no stream for the boot
-//   guard     no token no request, refusals, missing answers and error events told to the guard; a strike: nothing more, outputs at rest
+//   guard     no token no request, refusals, missing answers and error events told to the guard; service lost: nothing more, outputs at rest
 //   sleep     disables before the sleep; a hub that does not answer: the port closed, a fresh client after the wake
 //   service   a new generation and a new default sensor start over; the level-3 list feeding the streams end to end
 //   log       the stream log's limiter
@@ -38,7 +38,7 @@ static const SscSuid kMag = {31, 32}, kProx = {41, 42};
 static SsEngine eng;
 static uint64_t clock_ms;
 static int allow = 1;
-static uint32_t tokens_taken, results_ok, results_bad, publishes, leaves, closes[SS_TOTAL_STREAMS], trace_lines, motions;
+static uint32_t tokens_taken, results_ok, results_bad, publishes, closes[SS_TOTAL_STREAMS], trace_lines, motions;
 static int allow_extra;
 static int verbose;
 static char last_trace[256];
@@ -83,10 +83,9 @@ static void op_publish(void *c, const SsOutputs *o)
     publishes++;
     if ((o->changed & SS_OUT_EDGE) && edge_count < 64) edges[edge_count++] = o->edge;
 }
-static void op_leave(void *c) {(void)c; leaves++;}
 static void op_close(void *c, int stream) {(void)c; closes[stream]++;}
 static void op_motion(void *c) {(void)c; motions++;}
-static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_leave, op_close, op_may_extra, op_motion};
+static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_close, op_may_extra, op_motion};
 
 // ---------------------------------------------------------------- the simulated hub
 typedef struct {
@@ -452,7 +451,7 @@ static void fresh(const SsConfig *cfg)
     for (int i = 0; i < SS_TOTAL_STREAMS; ++i) hub[i].client = 0x7700 + (uint64_t)i;
     allow = allow_extra = 1;
     memset(port_refuse, 0, sizeof port_refuse);
-    tokens_taken = results_ok = results_bad = publishes = leaves = trace_lines = motions = 0;
+    tokens_taken = results_ok = results_bad = publishes = trace_lines = motions = 0;
     accel_first_samples = accel_requests_logged = 0;
     memset(closes, 0, sizeof closes);
     memset(last_req_length, 0, sizeof last_req_length);
@@ -647,6 +646,56 @@ static void test_light_metadata(void)
     run(100);
     CHECK(out.light_valid && out.light_session != session && out.lux == 300 && out.target == 370);
     puts("PASS ambient_light ignores optional metadata, retains lux and renews after wake");
+}
+
+static void test_light_colour(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    // Synthetic spectral service. Identity mapping of three measured bands for this fixture only.
+    cfg.colour.suid = kLight;
+    for (unsigned i = 0; i < 3; ++i) cfg.colour.columns[i].xyz_q16[i] = 65536;
+    cfg.colour.columns[0].saturation_bits = fb(256);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(1, 0, 1, 1, 0);
+    run(100);
+    CHECK(out.light_valid && out.colour.status == SX_COLOUR_MISSING);
+    const HubEvent warm = sensor_event((float[]){300, 109.85f, 100, 35.585f, NAN}, 5, 3, 1);
+    const HubEvent cool = sensor_event((float[]){300, 96.85f, 100, 112.1f}, 4, 3, 0);
+    const unsigned before = publishes;
+    for (unsigned i = 0; i < 6; ++i) {
+        run(10);
+        report(SS_LIGHT, &kLight, i % 2 ? &cool : &warm, 1);
+        CHECK(out.changed == SS_OUT_COLOUR && out.colour.status == SX_COLOUR_OK);
+        CHECK(out.light_valid && out.target == 370 && out.lux == 300 && out.colour.xyz[1] == 300000);
+        CHECK(abs((int)out.colour.kelvin - (i % 2 ? 6500 : 2856)) < 20);
+    }
+    const uint64_t last = clock_ms;
+    run(10);
+    report(SS_LIGHT, &kLight, &cool, 1);
+    report_at(SS_LIGHT, &kLight, &warm, 1, &last);
+    CHECK(publishes == before + 6 && eng.out.colour.ticks == clock_ms * 19200);
+    const HubEvent clipped = sensor_event((float[]){300, 256, 100, 50}, 4, 3, 1);
+    run(10);
+    report(SS_LIGHT, &kLight, &clipped, 1);
+    CHECK(out.changed == SS_OUT_COLOUR && out.colour.status == SX_COLOUR_SATURATED && !out.colour.kelvin);
+    CHECK(out.light_valid && out.target == 370);
+    run(10);
+    report(SS_LIGHT, &kLight, &warm, 1);
+    CHECK(out.colour.status == SX_COLOUR_OK);
+    ss_sleep(&eng, 1);
+    CHECK(!out.light_valid && !out.colour.ticks && !out.colour.kelvin && (out.changed & SS_OUT_COLOUR));
+    run(100);
+    ss_sleep(&eng, 0);
+    run(100);
+    CHECK(out.light_valid && out.colour.status == SX_COLOUR_MISSING && !out.colour.kelvin);
+    report(SS_LIGHT, &kLight, &cool, 1);
+    CHECK(out.colour.status == SX_COLOUR_OK);
+    const SscSuid replacement = {3, 4};
+    ss_sensor(&eng, SS_LIGHT, 1, &replacement, SSC_STREAM_ON_CHANGE, 0);
+    CHECK(!out.light_valid && !out.colour.ticks && !out.colour.kelvin);
+    puts("PASS calibrated XYZ at fixed lux, clipping, replay, sleep and source replacement");
 }
 
 static void test_light(void)
@@ -1090,7 +1139,7 @@ static void test_accel_ten_sleep_cycles(void)
     puts("PASS ten sleep cycles: each request and first QTimer logged, fresh edge after continuity, jumps and resets");
 }
 
-// ---------------------------------------------------------------- guard and strikes
+// ---------------------------------------------------------------- guard and service loss
 static void test_accel_cover_acquisition(void)
 {
     SsConfig cfg;
@@ -1134,12 +1183,12 @@ static void test_accel_cover_acquisition(void)
     cond.accel_with_cover = 1;
     ss_conditions(&eng, &cond);
     run(600);
-    ss_off(&eng);
+    ss_service(&eng, SS_ACCEL, 0, 2);
     const uint32_t sent = hub[SS_ACCEL].requests, samples = eng.ch[SS_ACCEL].samples;
     run(600);
     CHECK(hub[SS_ACCEL].requests == sent && eng.ch[SS_ACCEL].samples == samples && out.edge == PS_EDGE_NONE);
     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
-    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display, consumer and strike\n");
+    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display, consumer and service loss\n");
 }
 
 static void test_guard(void)
@@ -1190,47 +1239,16 @@ static void test_guard(void)
     run(1200);
     CHECK(hub[SS_LIGHT].enables == enables + 2 && hub[SS_LIGHT].enabled && eng.light.stream.state == PAS_ON && !eng.light.stream.dirty);
     CHECK(clean() == 0);
-    // the hub refuses every enable: the stream fails for the boot; the light's consumer told to leave automatic mode once
+    // The hub refuses more than the old six enables. Service return cancels the backoff.
     hub[SS_LIGHT].refuse = 1;
-    ss_service(&eng, SS_LIGHT, 1, 2);            // a restart of the service: a fresh client, which the hub now refuses
+    ss_service(&eng, SS_LIGHT, 1, 2);
     hub[SS_LIGHT].enabled = 0;
-    run(70000);
-    CHECK(eng.light.stream.state == PAS_FAILED && leaves == 1 && hub[SS_LIGHT].enables == enables + 2 + 6);
-    run(70000);
-    CHECK(hub[SS_LIGHT].enables == enables + 8 && leaves == 1);
+    run(140000);
+    CHECK(eng.light.stream.state == PAS_OFF && !out.light_valid && !out.light_fault && hub[SS_LIGHT].enables > enables + 8);
+    hub[SS_LIGHT].refuse = 0;
     ss_service(&eng, SS_LIGHT, 1, 3);
-    conditions(0, 0, 0, 0, 0);
-    conditions(1, 0, 1, 1, 0);
     run(1000);
-    CHECK(eng.light.stream.state == PAS_FAILED && out.light_fault && !out.light_valid && leaves == 1);
-    // a strike: nothing more is sent, packets are ignored, the outputs at rest; the ports that carried a request are closed when the
-    // glue says the DSP may still be told
-    fresh(&cfg);
-    bring_up(0);
-    conditions(1, 1, 1, 1, 0);
-    hold_pose(0, 9.81f, 0, 600);
-    CHECK(out.edge == PS_EDGE_LEFT && out.target == 370 && hub[0].enabled && hub[1].enabled);
-    const uint32_t sent = hub[0].requests + hub[1].requests, s0 = out.seq;
-    ss_off(&eng);
-    CHECK(out.edge == PS_EDGE_NONE && leaves == 1 && out.seq == s0 + 2 && !out.light_valid && out.light_fault);
-    run(10000);
-    set_lux(5000.0f);
-    conditions(1, 1, 0, 1, 1);
-    run(1000);
-    CHECK(hub[0].requests + hub[1].requests == sent && out.seq == s0 + 2 && out.target == 370 && ss_deadline(&eng) == 0 && ss_idle(&eng));
-    CHECK(eng.ch[SS_LIGHT].ignored > 0 && eng.ch[SS_ACCEL].ignored > 0);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 1 && closes[SS_ACCEL] == 1);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 1);
-    // ... a stream that never sent anything keeps its port (nothing to forget at the hub); no target given: nobody to tell
-    fresh(&cfg);
-    bring_up(0);
-    conditions(0, 1, 1, 1, 0);
-    run(200);
-    ss_off(&eng);
-    ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 0 && closes[SS_ACCEL] == 1 && leaves == 0);
+    CHECK(eng.light.stream.state == PAS_ON && out.light_valid && !out.light_fault);
     // ... and through the real guard: its tokens pace the requests (8 at once, then 4 per second)
     SgGuard g;
     sg_init(&g, NULL);
@@ -1240,8 +1258,7 @@ static void test_guard(void)
     unsigned granted = 0;
     for (unsigned k = 0; k < 40; ++k) granted += (unsigned)sg_may_request(&g, g.cfg.settle_ms);
     CHECK(granted == g.cfg.bucket);
-    printf("PASS guard: no token no request, port and hub refusals, missing answers and error events told to the guard, failed for the "
-           "boot with one leave, a strike: nothing more, outputs at rest, ports closed\n");
+    printf("PASS guard: refusals, timeouts, error events, sustained backoff and reopen on service return\n");
 }
 
 // ---------------------------------------------------------------- sleep
@@ -1656,14 +1673,15 @@ static void test_extra_streams(void)
         respond(SS_PROX, hub[SS_PROX].txn, 1);
         const HubEvent error = error_event(1);
         report(SS_MAG, &kMag, &error, 1);
-        CHECK(!ss_extra_sample(&eng, SS_MAG) && !results_bad && results_ok == 2 && tokens_taken == 2 && !leaves);
+        CHECK(!ss_extra_sample(&eng, SS_MAG) && !results_bad && results_ok == 2 && tokens_taken == 2);
         CHECK(out.seq == base.seq && out.edge == base.edge && out.lux == base.lux && out.target == base.target);
 
-        // Repeated extra transport failures retire only that channel, even after an earlier success.
+        // A refused extra backs off independently and remains available on return.
         port_refuse[SS_MAG] = 1;
         run(2500);
-        CHECK(closes[SS_MAG] == 1 && !ss_can_open(&eng, SS_MAG) && ss_can_open(&eng, SS_PROX));
-        CHECK(!results_bad && tokens_taken == 2 && out.seq == base.seq && !leaves);
+        CHECK(!closes[SS_MAG] && eng.extra[SS_MAG - SS_STREAMS].stream.retry_at > clock_ms);
+        port_refuse[SS_MAG] = 0;
+        CHECK(!results_bad && tokens_taken == 2 && out.seq == base.seq);
 
         ss_sleep(&eng, 1);
         CHECK(!ss_extra_sample(&eng, SS_PROX));
@@ -1695,7 +1713,7 @@ static void test_extra_streams(void)
         const uint64_t first[] = {1};
         report_at(SS_PROX, &replacement, &reading, 1, first);
         CHECK(ss_extra_sample(&eng, SS_PROX) && ss_extra_sample(&eng, SS_PROX)->sample.timestamp == 19200);
-        ss_off(&eng);
+        ss_service(&eng, SS_PROX, 0, 3);
         CHECK(!ss_extra_sample(&eng, SS_PROX));
     }
     printf("PASS extra streams: SUID discovery, opt-in, strict reports, status, independent failures and sleep\n");
@@ -1796,7 +1814,7 @@ static void test_amd(void)
     hub_sample(SS_AMD);
     CHECK(motions == 3);
 
-    // a system sleep holds it; the guard's strike ends it (nothing more sent, no wake)
+    // a system sleep holds it; service loss ends it (nothing more sent, no wake)
     amd_state = 0.0f;
     ss_sleep(&eng, 1);
     CHECK(!eng.amd.want);
@@ -1805,8 +1823,8 @@ static void test_amd(void)
     ss_sleep(&eng, 0);
     CHECK(eng.amd.want);
     run(100);                                              // the fresh enable; the hub reports stationary
-    ss_off(&eng);
-    hub_sample(SS_AMD);                                    // ignored after the strike
+    ss_service(&eng, SS_AMD, 0, 2);
+    hub_sample(SS_AMD);                                    // ignored after service loss
     CHECK(motions == 3 && hub[SS_AMD].disables == 2);
     CHECK(clean() == 0 && results_bad == 0);
 
@@ -1918,6 +1936,7 @@ int main(int argc, char **argv)
     test_bytes();
     test_inert();
     test_light_metadata();
+    test_light_colour();
     test_light();
     test_light_cycles();
     test_accel_gate_contract();

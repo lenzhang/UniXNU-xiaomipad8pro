@@ -91,6 +91,7 @@ void ss_defaults(SsConfig *c)
     sfx_axes_identity(&mag);
     sfx_axes_parse(PS_ACCEL_AXES, &c->axes, &gyro, &mag);
     pas_defaults(&c->stream);
+    c->colour = (SxColourCalibration){0};
 }
 
 /* ---- the log: a budget per stream (SS_LOG_BURST lines, one more every SS_LOG_REFILL_MS), the lines left out counted ---- */
@@ -161,7 +162,7 @@ static void reset_accel(SsEngine *e)
     e->last_accel_ticks = 0;
 }
 
-static void light_target(SsEngine *e, int32_t target, uint64_t at)
+static void light_target(SsEngine *e, int32_t target, uint64_t at, unsigned colour_change)
 {
     unsigned changed = 0;
     if (target >= 0 && (!e->out.light_valid || e->out.light_session != e->light.stream.sessions)) {
@@ -180,17 +181,19 @@ static void light_target(SsEngine *e, int32_t target, uint64_t at)
         changed |= SS_OUT_LUX;
     }
     e->lux_pending = e->light.lux != e->out.lux;
-    publish(e, changed);
+    publish(e, changed | colour_change);
 }
 
 static void light_invalid(SsEngine *e, int fault)
 {
-    const int changed = e->out.light_valid || (fault && !e->out.light_fault);
+    unsigned changed = e->out.light_valid || (fault && !e->out.light_fault) ? SS_OUT_LIGHT_STATE : 0;
+    if (e->out.colour.status != SX_COLOUR_UNMAPPED) changed |= SS_OUT_COLOUR;
+    e->out.colour = (SxColour){0};
     e->out.light_valid = 0;
     if (fault) e->out.light_fault = 1;
     e->lux_pending = 0;
     e->light.tick_at = 0;
-    if (changed) publish(e, SS_OUT_LIGHT_STATE);
+    publish(e, changed);
 }
 
 static void leave(SsEngine *e)
@@ -385,6 +388,7 @@ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t strea
     }
     emit(e, i, &txt, t, 0);
     if (replaced) {
+        if (i == SS_LIGHT) light_invalid(e, 0);
         if (i >= SS_STREAMS) extra_of(e, i)->sample.timestamp = 0;
         close_port(e, i);
     }
@@ -639,7 +643,8 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
             snt_kd(&t, "session", s->sessions);
             emit(e, i, &t, at, 0);
         }
-        light_target(e, target, at);
+        const int colour = sx_colour_update(&e->out.colour, &e->cfg.colour, &ch->suid, se, ticks);
+        light_target(e, target, at, colour ? SS_OUT_COLOUR : 0);
         return;
     }
     if (i == SS_AMD) {
@@ -869,14 +874,14 @@ void ss_tick(SsEngine *e)
         }
         if (i == SS_LIGHT) {
             const int32_t target = pal_tick(&e->light, at);
-            if (target >= 0) light_target(e, target, at);
+            if (target >= 0) light_target(e, target, at, 0);
         } else {
             pas_tick(stream_of(e, i), at);
         }
         observe(e, i, at);
         send_due(e, i, at);
     }
-    if (e->lux_pending && at - e->lux_ms >= SS_LUX_MS) light_target(e, -1, at);
+    if (e->lux_pending && at - e->lux_ms >= SS_LUX_MS) light_target(e, -1, at, 0);
 }
 
 uint64_t ss_deadline(const SsEngine *e)

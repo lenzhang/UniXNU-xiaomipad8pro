@@ -967,8 +967,41 @@ int ssSend(void *, int stream, const uint8_t *data, uint32_t length)
   return piano_qrtr_send(gStreamPort[stream], s.node, s.port, data, length) ? -1 : 0;
 }
 void ssTrace(void *, const char *line) {note("%s", line);}   // the engine limits its own lines
+// Independent diagnostic snapshot. Only a complete reading carries a white point.
+void publishColour(const SsOutputs &out)
+{
+  const SxColour &c = out.colour;
+  const char *status = !out.light_valid ? "inactive" : c.status == SX_COLOUR_UNMAPPED ? "no spectral mapping"
+      : c.status == SX_COLOUR_MISSING ? "missing spectral channels" : c.status == SX_COLOUR_UNRELIABLE ? "unreliable"
+      : c.status == SX_COLOUR_SATURATED ? "saturated" : c.status == SX_COLOUR_DARK ? "dark" : "invalid";
+  if (out.light_valid && !out.light_fault && c.status == SX_COLOUR_OK) {
+    const char *keys[] = {"X-milli", "Y-millilux", "Z-milli", "kelvin", "ticks", "session", "seq"};
+    const uint64_t values[] = {c.xyz[0], c.xyz[1], c.xyz[2], c.kelvin, c.ticks, out.light_session, out.seq};
+    OSDictionary *d = OSDictionary::withCapacity(7);
+    bool complete = d != nullptr;
+    for (unsigned i = 0; complete && i < 7; ++i) {
+      OSNumber *n = OSNumber::withNumber(values[i], 64);
+      complete = n && d->setObject(keys[i], n);
+      OSSafeReleaseNULL(n);
+    }
+    if (complete) complete = gSelf->setProperty("piano-sensors-colour", d);
+    OSSafeReleaseNULL(d);
+    if (complete) {
+      gSelf->setProperty("piano-sensors-colour-status", "valid");
+      return;
+    }
+    status = "snapshot unavailable";
+  }
+  gSelf->removeProperty("piano-sensors-colour");
+  gSelf->setProperty("piano-sensors-colour-status", status);
+}
 void ssPublish(void *, const SsOutputs *o)
 {
+  if (o->changed & (SS_OUT_COLOUR | SS_OUT_LIGHT_STATE)) publishColour(*o);
+  if (o->changed == SS_OUT_COLOUR) {
+    gSelf->setProperty("piano-sensors-seq", o->seq, 64);
+    return;
+  }
   const PalLight &light = gEngine->light;
   const bool lightChange = (o->changed & (SS_OUT_LIGHT_STATE | SS_OUT_TARGET)) != 0;
   static uint64_t lightSeq;
@@ -1109,6 +1142,7 @@ void selectLightCurve(IOService *backlight)
                        uint16_t(floor->unsigned32BitValue()))) {
     SsOutputs &out = gEngine->out;
     out.light_valid = 0;
+    out.colour = {};
     out.target = -1;
     out.changed = SS_OUT_LIGHT_STATE;
     ++out.seq;

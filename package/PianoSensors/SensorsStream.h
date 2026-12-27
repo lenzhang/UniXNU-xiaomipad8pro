@@ -38,6 +38,7 @@
 #include "SensorsSsc.h"
 #include "SensorsClient.h"
 #include "SensorsExtra.h"
+#include "Colour.h"
 #include "SensorsPolicy.h"
 #include "AutoLight.h"
 #ifdef __cplusplus
@@ -45,7 +46,7 @@ extern "C" {
 #endif
 
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_AMD = 2, SS_STREAMS = 3, SS_GYRO = SS_STREAMS, SS_MAG = 4, SS_PROX = 5, SS_TOTAL_STREAMS = 6};
-enum {SS_OUT_LUX = 1, SS_OUT_TARGET = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
+enum {SS_OUT_LUX = 1, SS_OUT_TARGET = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8, SS_OUT_COLOUR = 16};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
 #define SS_ACCEL_BATCH_MS 200u           /* two requested periods, shorter than the orientation hold */
 #define SS_LUX_MS 250u                   /* the lux output moves at most this often between targets */
@@ -62,6 +63,7 @@ typedef struct {
     unsigned changed;                    /* SS_OUT_*: what moved in this publication */
     int light_valid, light_fault;         /* target belongs to this live session; fault latches for the boot */
     uint32_t light_session;
+    SxColour colour;
 } SsOutputs;
 
 typedef struct {
@@ -96,6 +98,7 @@ typedef struct {
     int gyro_log;                        /* 1: the gyro log's one burst (piano-sensors-gyro-log=1), 0 by default */
     SfxAxes axes;                        /* PS_ACCEL_AXES (piano-sensors-axes) */
     PasConfig stream;                    /* AutoStream's defaults */
+    SxColourCalibration colour;          /* measured for the light SUID, zero without a spectral mapping */
 } SsConfig;
 void ss_defaults(SsConfig *c);
 
