@@ -3,6 +3,7 @@
 #define main live_suite_main
 #include <live_host.c>
 #undef main
+#include "n49_stream.h"
 
 static unsigned stage, already_closed;
 static void reopen(uint32_t t)
@@ -38,6 +39,8 @@ static void reopen(uint32_t t)
 
 int main(void)
 {
+    fixture_session_setup = normal_boot;
+    g_setup = paced_config;
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     const struct Scenario sc = {9, 160, 6, 600, 8500, AudioPortsUbuntu, 0, reopen};
     g_fail = "UNMAP 0x55";
@@ -45,7 +48,7 @@ int main(void)
     for (already_closed = 0; already_closed <= 1; ++already_closed) {
         stage = 0;
         run(&sc);
-        CHECK(stage == 4 && !w.violations && !w.map_spk && live.amps->recoveries == 4);
+        CHECK(anchors == 2 && stage == 4 && !w.violations && !w.map_spk && live.amps->recoveries == 4);
     }
     printf("reopen: PASS (%u checks)\n", checks);
 }

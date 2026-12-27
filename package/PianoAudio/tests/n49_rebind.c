@@ -2,6 +2,7 @@
 #define main live_suite_main
 #include <live_host.c>
 #undef main
+#include "n49_stream.h"
 
 static AudioLink link;
 static AudioInbox inbox;
@@ -81,12 +82,14 @@ static void duplex(uint32_t t)
 
 int main(void)
 {
+    fixture_session_setup = normal_boot;
+    g_setup = paced_config;
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     const struct Scenario sc = {10, 160, 6, 600, 3000, AudioPortsUbuntu, 0, duplex};
     for (input_first = 0; input_first <= 1; ++input_first) {
         stage = probes = stopped = 0;
         run(&sc);
-        CHECK(stage == 3 && !w.violations && !w.map_spk && !w.map_mic);
+        CHECK(anchors == 2 && stage == 3 && !w.violations && !w.map_spk && !w.map_mic);
     }
     printf("rebind: PASS (%u checks)\n", checks);
 }
