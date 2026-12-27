@@ -170,7 +170,7 @@ struct NativeGopDisplay {
     size_t fRowBytes = kWidth * 8, fScaledStageBytes = 0;
     bool fDirectEnabled = true, fDirectNeedsShadow = false, fDirectAwaitingBase = false, fScaleTerminal = false, fScaledPixels = false;
     bool fNeedFenced = false, fFrameCovered = false, fUnfinished = false, fVblIdle = false, fDpCursorYield = false;
-    bool fCursorPlaneShown = false, fThumbRequested = false;
+    bool fCursorPlaneShown = false, fThumbRequested = false, fPhysical = false;
     NativeRecovery fNativeRecovery = NativeRecovery::idle;
     uint8_t fDirectSlots = 1, fDirectReadySlots = 1;
     uint32_t fRefreshPolicy = gopcompose::kRefreshUncovered, fGpuFenceWaitMs = 1000, fSurfaceFormat = 1;
@@ -255,7 +255,7 @@ struct NativeGopDisplay {
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                  const Rect &onPanel, bool *complete = nullptr, const ScaledCopy *scaled = nullptr, bool recovering = false,
                  bool *frameCopied = nullptr, bool leasedShadow = false);
-    void queueRefresh(const Job &, bool nativeRecovery = false, bool dpCursorYield = false);
+    void queueRefresh(const Job &, bool nativeRecovery = false);
     void drainFenceCursor_gated() {}
     void retryTick();
     void finish(bool signal);

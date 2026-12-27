@@ -26,7 +26,7 @@ whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static gopdirect::Surface
          'void NativeGopDisplay::dpHeadChanged(', 'bool NativeGopDisplay::pollDpHead(', 'bool NativeGopDisplay::tickDp_gated(',
          'IOService *NativeGopDisplay::dpPort(', 'void NativeGopDisplay::powerDp(', 'bool NativeGopDisplay::runDpJob(',
          'bool NativeGopDisplay::vblankArm(', 'void NativeGopDisplay::vblFired(', 'void NativeGopDisplay::retainJob(',
-         'void NativeGopDisplay::releaseJob(', 'void NativeGopDisplay::queueRefresh(', 'void NativeGopDisplay::noteJobFence(',
+         'void NativeGopDisplay::releaseJob(', 'void NativeGopDisplay::queueRefresh(', 'void NativeGopDisplay::queueRetry(', 'void NativeGopDisplay::noteJobFence(',
          'bool NativeGopDisplay::panelFenceReady(']
 parts = [body(start) for start in whole]
 # The physical display's share of the functions that serve every display.
@@ -38,7 +38,10 @@ parts.append(cut(begin, '    // A thumbnail that is due', tail + '    return kIO
     'const auto [pacedWake, waitingForTime, waitingForHold] = ', ''))
 done = body('void NativeGopDisplay::jobDoneAction(')
 at = done.index('    if (display->fPhysical) {')
-parts.append('void NativeGopDisplay::jobDonePhysical(NativeGopDisplay *display)\n{\n' + done[at:done.index('\n    }\n', at) + 7] + '}\n')
+parts.append('void NativeGopDisplay::jobDonePhysical(NativeGopDisplay *display)\n{\n'
+             '    const bool done = true;\n'
+             '    IOMFBSwapIORequest *swap = display->fWaitingSwap;\n'
+             '    const auto drawSkipped = [] {};\n' + done[at:done.index('\n    }\n', at) + 7] + '}\n')
 # What the worker and the power path hand these functions.
 loop = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
 assert 'flipped = runDpJob(job, retired, covered);' in loop

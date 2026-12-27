@@ -60,6 +60,7 @@ struct IOMemoryDescriptor : OSObject {
 struct IOSurface : OSObject {
   uint64_t width, height, rowBytes;
   uint32_t format = 'BGRA', glyph[4] = {};
+  uint32_t seed = 1;
   mutable IOMemoryDescriptor memory;
   IOSurface(uint64_t w, uint64_t h) : width(w), height(h), rowBytes((w * 4 + 255) & ~255ull), memory(rowBytes * h) {}
 };
@@ -67,6 +68,7 @@ struct IOSurfaceOriginAndExtents { uint32_t words[6]; };
 static uint32_t ioSurfacePlaneCount(const IOSurface *) { return 0; }
 static uint32_t ioSurfacePixelFormat(const IOSurface *s) { return s->format; }
 static IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *s) { return &s->memory; }
+static uint32_t ioSurfaceUnlockSeed(const IOSurface *s) { return s->seed; }
 static uint64_t ioSurfacePlaneOffset(const IOSurface *, unsigned) { return 0; }
 static uint64_t ioSurfaceBaseOffset(const IOSurface *) { return 0; }
 static uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, unsigned) { return 0; }
@@ -174,6 +176,7 @@ struct NativeGopDisplay : OSObject {
     Job queued, refresh;
     gopcompose::VideoInput underlay[gopcompose::kLayers];
     gopcompose::ScanoutSource sources[2];
+    unsigned outstandingCount = 0;
     struct { unsigned left = 0; } completionVbl;
     IOInterruptEventSource *dpHeadEvent = nullptr;
     bool dpHeadWatching = false, hasCursorSwapID = false;
@@ -234,6 +237,12 @@ struct NativeGopDisplay : OSObject {
   void hotPlug_notify(unsigned on) { plugs.push_back(on); }
   bool createDisplayAttributes() { return true; }
   bool readGpuFenceSequence(uint64_t *, uint64_t *) { return false; }
+  bool gpuFence(uint32_t *fence, pianodisplay::Fence *producer = nullptr)
+  {
+    if (producer) *producer = {};
+    if (fence) *fence = 0;
+    return false;
+  }
   bool gpuRetired(uint32_t fence, bool = false) { return int32_t(gpuRetiredFence - fence) >= 0; }
   bool overlayOf(IOSurface *s, int32_t x, int32_t y, gopcompose::Overlay *o)
   {
@@ -264,6 +273,19 @@ struct NativeGopDisplay : OSObject {
     completed.push_back(current);
     current = nullptr;
   }
+  void finishRequest(IOMFBSwapIORequest *swap, bool complete)
+  {
+    if (complete) {
+      swap_complete_gated();
+    } else {
+      auto *&current = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+      if (current == swap) current = nullptr;
+      dropped.push_back(swap);
+    }
+  }
+  void discardInFlight() {}
+  bool swapActive_gated() const { return true; }
+  void swapChanged_gated(uint32_t = 0) {}
   void submit(IOMFBSwapIORequest &swap)
   {
     auto **first = &at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
@@ -346,6 +368,7 @@ struct NativeGopDisplay : OSObject {
   static void retainJob(const Job &);
   static void releaseJob(const Job &);
   void queueRefresh(const Job &, bool = false);
+  void queueRetry();
   void noteJobFence(const Job &, bool);
   bool panelFenceReady();
 };
