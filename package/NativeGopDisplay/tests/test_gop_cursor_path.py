@@ -26,6 +26,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
+           'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(',
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
@@ -544,6 +545,19 @@ static void directBootCover()
   std::puts("NativeGopDisplay direct boot cover: 5 scenarios passed (scene, hold expiry with refresh, boot deadline, display-off, artwork resumed)");
 }
 
+// The tick after a dropped direct frame draws the desktop: neither path waits for another base swap.
+static void drawnByRetry(NativeGopDisplay &d, const Job &dropped)
+{
+  assert(d.fUnfinished && d.fUnfinishedJobs == 1 && !d.fPanel.current);
+  Job retry = dropped;
+  retry.refresh = retry.last = true;
+  retry.fenced = false;
+  d.fRefreshPolicy = kRefreshUncovered;
+  bool flipped = false;
+  const unsigned before = d.legacy;
+  assert(d.runDirectJob(retry, true, false, flipped, nullptr) && d.legacy == before + 1 && !d.fUnfinished);
+}
+
 static void uncoveredCombinedFrame()
 {
   NativeGopDisplay d;
@@ -575,6 +589,7 @@ static void uncoveredCombinedFrame()
     auto move = job;
     move.kind = Job::kCursor;
     assert(shown.runCursorPosition(move) && shown.dpu.x == move.x1 && shown.dpu.y == move.y1 && shown.dpu.visible);
+    drawnByRetry(shown, job);
   }
   std::puts("NativeGopDisplay cursor path: an uncovered combined frame is withheld before any DMA4/DPU call");
 }
@@ -652,6 +667,7 @@ static void droppedBaseOwesItsPosition()
       assert(d.dpu.directFrames == 1);
     }
     assert(d.dpu.x == 44 && d.dpu.y == 55 && !d.scratch.activeCursor.owed);
+    if (stale) drawnByRetry(d, job);
     assert(stale || d.restoreDirect());
   }
 }

@@ -295,7 +295,9 @@ the copies go (every frame it draws is shown; none is skipped).
 when the swap was programmed) and is drawn only once the GPU retired it. Up to the hang guard (`native-gop-display-gpu-fence-ms`,
 1000 ms): a job still unfinished then is not drawn at all (the previous frame stays on the panel; `the GPU had not finished a frame
 ...`), its swap completes so WindowServer is not held longer, and every tick asks for the whole panel again, drawn once the fence
-has passed (a non-blocking check). Before 2026-11-12 the wait gave up after 50 ms and copied the frame as it was: the white bands. A
+has passed (a non-blocking check). A frame skipped because a layer was written again, or because a detached movie was not signalled
+yet, is retried the same way, with the newest revision and that revision's own fence. A movie the CPU path cannot read is left out
+and the desktop is drawn without it. Before 2026-11-12 the wait gave up after 50 ms and copied the frame as it was: the white bands. A
 GPU that does not answer (no PianoA830, or `NotReady` after a device loss) gives no fence to go by: drawn as without fences, as
 before. A frame whose fence wait saw the GPU done needs only the last refresh copy (tick 30, a safety net); a frame drawn without a
 fence gets all six. Refresh copies are fence-checked too. A cacheable input mapping is invalidated over the rows the job reads after its fence wait.
