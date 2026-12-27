@@ -5,18 +5,19 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/charge-host-isolation.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/repo/package/PianoPower/tests" "$work/repo/scripts/ci"
+mkdir -p "$work/repo/package" "$work/repo/scripts/ci" "$work/repo/tooling/pipeline" "$work/repo/tooling/firmware" "$work/repo/firmware"
+# The suite's first step, full-stats/host.py, compiles the production worker and the policy from the tree it runs in.
+cp -R "$here/.." "$work/repo/package/PianoPower"
+cp -R "$here/../../PianoPolicy" "$work/repo/package/PianoPolicy"
+cp -R "$here/../../include" "$work/repo/package/include"
 suite="$work/repo/package/PianoPower/tests/run-charge-host.sh"
 cp "$here/run-charge-host.sh" "$suite"
-mkdir -p "$work/repo/tooling/pipeline"
 cp "$here/../../../tooling/pipeline/compute.sh" "$work/repo/tooling/pipeline/"
 cp "$here/../../../scripts/ci/host-test-jobs.sh" "$work/repo/scripts/ci/host-test-jobs.sh"
 # The suite generates the firmware known-set tables before it compiles (PianoMca.c includes PianoFwSets.h): the generator
 # and the two sets it reads, the committed one and the fixtures beside this test.
-mkdir -p "$work/repo/tooling/firmware" "$work/repo/firmware" "$work/repo/package/PianoPower/tests/fixtures"
 cp "$here/../../../tooling/firmware/make-fwset-header.py" "$work/repo/tooling/firmware/"
 cp -R "$here/../../../firmware/known-sets" "$work/repo/firmware/known-sets"
-cp -R "$here/fixtures/fwsets" "$work/repo/package/PianoPower/tests/fixtures/fwsets"
 
 cat > "$work/cc" <<'EOF'
 #!/bin/bash
