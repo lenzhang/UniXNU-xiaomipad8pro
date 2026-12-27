@@ -948,7 +948,6 @@ struct Pipeline {
     job.refresh = true;
     job.last = true;
     snapshot(job);
-    job.scaledWidth = job.scaledHeight = 0;
     job.serial = ++serial;
     return job;
   }

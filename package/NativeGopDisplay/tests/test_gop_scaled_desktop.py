@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""A desktop of another size than the panel shows whole, with the pointer's tip where WindowServer has it.
+"""A desktop of another size than the panel shows whole, with the pointer's tip where WindowServer has it, whether the DPU's scaler
+takes that size or not.
 
-Runs the production job, composition and recovery methods over the panel's real geometry: the desktops of 175 to 250 %, their
+Runs the production job, composition and recovery methods over the panel's real geometry: the desktops of 150 to 250 %, their
 pitches, the reserved framebuffer, and a model of what the DPU scans out of it."""
 
 from pathlib import Path

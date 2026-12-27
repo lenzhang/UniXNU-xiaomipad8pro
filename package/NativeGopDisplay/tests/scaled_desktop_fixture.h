@@ -5,6 +5,7 @@
 #include "../GopBootCover.h"
 #include "../GopCompose.h"
 #include "../GopDirectScanout.h"
+#include "../GopScale.h"
 #include "../GopVideoPixels.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <cassert>

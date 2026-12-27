@@ -556,7 +556,8 @@ static void scaledSwapSnapshots()
   assert(!scaledBase({1, 0, 2700, 1800}, panel, 2700, 1800).scaled());
   assert(!scaledBase({0, 0, 2700, 1800}, {0, 0, 3199, 2136}, 2700, 1800).scaled());
   assert(!scaledBase({0, 0, 2700, 1800}, panel, 2701, 1800).scaled());
-  assert(!scaledBase({0, 0, 12800, 8544}, panel, 12800, 8544).scaled());
+  // Larger than the reserved framebuffer: still a desktop of another size, which the scaler does not take and the copy stretches.
+  assert(scaledBase({0, 0, 4266, 2848}, panel, 4266, 2848) == (dpu::BaseSize{4266, 2848}) && !dpu::scaledStride({4266, 2848}));
   const auto back = pipe.swapJob({.mask = 1, .surface = {&surface}, .dirty = {}}, true, 3, true, &change);
   assert(offer(slot, back, &displaced) == Offer::Merged && !slot.job.scaledWidth && !slot.job.scaledHeight);
   assert(pipe.forcedRefreshJob(&slot.job) && !slot.job.scaledWidth && !slot.job.scaledHeight);
@@ -597,7 +598,8 @@ static void idleWatchdogRecovery()
   assert(offer(slot, recovery, &job) == Offer::Taken);
   Busy busy;
   assert(takeJob(slot, busy, &job) && job.base == &surface);
-  assert(job.kind == Job::kFull && !job.flip && !job.scaledWidth && !job.scaledHeight);
+  // Drawn by runNativeRecovery, never scaled by the DPU: the size says that the copy has to stretch it (test_gop_scaled_desktop.py).
+  assert(job.kind == Job::kFull && !job.flip && job.scaledWidth == 3600 && job.scaledHeight == 2400);
 
   constexpr uint32_t pitch = 14464, nativePitch = 12800, width = 3200, height = 2136;
   std::vector<uint32_t> source(size_t(pitch / 4) * 2400);

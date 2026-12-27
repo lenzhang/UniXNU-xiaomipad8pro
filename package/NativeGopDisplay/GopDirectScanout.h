@@ -131,13 +131,15 @@ constexpr bool fullPanel(Rect r)
   return r.x == 0 && r.y == 0 && r.w == int32_t(kPanelWidth) && r.h == int32_t(kPanelHeight);
 }
 
+// A desktop of another size than the panel, all of it shown on all of it. Whether the DPU's scaler takes the size at the panel's rate
+// is PianoDpu's answer (requestScale); the copy path stretches what it does not take (GopScale.h).
 constexpr dpu::BaseSize scaledBase(Rect src, Rect dst, uint64_t width, uint64_t height)
 {
   if (!fullPanel(dst) || src.x || src.y || src.w <= 0 || src.h <= 0 ||
       uint64_t(src.w) != width || uint64_t(src.h) != height)
     return {};
-  const dpu::BaseSize size{uint32_t(width), uint32_t(height)};
-  return dpu::scaledStride(size) ? size : dpu::BaseSize{};
+  if (width == kPanelWidth && height == kPanelHeight) return {};
+  return {uint32_t(width), uint32_t(height)};
 }
 constexpr bool baseRole(const Layer &l)
 {

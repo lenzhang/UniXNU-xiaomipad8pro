@@ -7,6 +7,7 @@
 #include "../GopDirectScanout.h"
 #include "../GopFence.h"
 #include "../GopLayerRoles.h"
+#include "../GopScale.h"
 #include "../GopVideoPixels.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <cassert>
@@ -103,8 +104,8 @@ struct NativeGopDisplay {
         const Rect &onPanel;
         const Job &job;
         uint8_t *destination;
-        size_t lineBytes, stride;
-        bool writeCombined;
+        size_t lineBytes, workspaceBytes, stride;
+        bool writeCombined, stretched;
         IOLock *doneLock;
         uint32_t *pending;
     };

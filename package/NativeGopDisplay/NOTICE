@@ -27,3 +27,9 @@ SwapChainTimeline.h and tests/gop_swap_timeline_host.cpp come from
 yzddmr6/onepluspad-2pro-macos 7790343 (drivers/soc/display at e96b233,
 BSD-2-Clause-Patent). NativeGopDisplay.cpp adapts the timeline hooks for
 the family work loop, the Piano copy path and direct scanout leases.
+
+GopScale.h adapts the integer bilinear rows of yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/display/NativeGopDisplay/GopScale.h.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE.GopScale.

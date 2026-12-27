@@ -81,16 +81,46 @@ static void run(NativeGopDisplay &d, const gopcompose::Job &job)
 int main()
 {
     Pointer pointer;
-    // 175, 225 and 250 % of the panel's density, two pixels a point (200 % is the panel's own size and never comes here).
-    for (const auto &size : {pianodpu::overlay::BaseSize{3658, 2442}, {2844, 1898}, {2560, 1708}}) {
+    // 150, 175, 225 and 250 % of the panel's density, two pixels a point (200 % is the panel's own size and never comes here).
+    for (const auto &size : {pianodpu::overlay::BaseSize{4266, 2848}, {3658, 2442}, {2844, 1898}, {2560, 1708}}) {
         Desktop desktop(size.width, size.height);
+        const bool fits = pianodpu::overlay::scaledStride(size);
         std::memset(splash.data(), 0, splash.size());
         NativeGopDisplay d;
+        // The scaler takes it (one larger than the reserved framebuffer it never does).
         run(d, job(desktop, &pointer, {3100, 2050}));
-        CHECK(d.presented == 1, "%u presents", d.presented);
+        CHECK(d.presented == fits, "%u presents", d.presented);
         look(d, "scaler", desktop, {3100, 2050});
         run(d, job(desktop, &pointer, {400, 300}, true));
         look(d, "scaler, pointer moved", desktop, {400, 300});
+        // The panel changes to a rate at which it does not: the copy draws it, over the packed desktop still scanned.
+        d.scalerTakes = false;
+        const unsigned presented = d.presented;
+        run(d, job(desktop, &pointer, {3190, 2130}));
+        CHECK(d.presented == presented && !d.scanned.size.scaled() && !d.fScaledPixels, "%ux%u still scaled", size.width, size.height);
+        look(d, "copy", desktop, {3190, 2130});
+        run(d, job(desktop, &pointer, {1600, 1068}, true));
+        look(d, "copy, pointer moved", desktop, {1600, 1068});
+        d.fGpuPresenterActive = true;   // the GPU's copy is one to one
+        run(d, job(desktop, nullptr, {}));
+        look(d, "copy beside the GPU presenter", desktop, {});
+        d.fGpuPresenterActive = false;
+        // Back at the first rate.
+        d.scalerTakes = true;
+        run(d, job(desktop, &pointer, {20, 2100}));
+        CHECK(d.presented == presented + fits, "%u presents", d.presented);
+        look(d, "scaler again", desktop, {20, 2100});
+        // Flips given up with it on the panel: PianoDpu asks for the panel's own pixels (Pipeline::nativeRecoveryJob).
+        gopcompose::Pipeline pipe;
+        pipe.layers.surface[0] = &desktop;
+        pipe.layers.surface[1] = &pointer;
+        pipe.layers.x1 = 700 - 10;
+        pipe.layers.y1 = 900 - 12;
+        const auto last = job(desktop, nullptr, {});
+        pipe.layers.scaledWidth = last.scaledWidth;
+        pipe.layers.scaledHeight = last.scaledHeight;
+        CHECK(d.runNativeRecovery(pipe.nativeRecoveryJob(), true) && !d.scanned.size.scaled(), "%ux%u", size.width, size.height);
+        look(d, "native recovery", desktop, {700, 900});
     }
     std::printf("NativeGopDisplay scaled desktops: %d of %d checks failed\n", failures, checks);
     return failures != 0;
