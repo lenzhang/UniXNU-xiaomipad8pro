@@ -15,8 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from latewifi_sources import function   # noqa: E402
+LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
 
 ETHERNET = (
     'static void selfNameThread(void *arg, wait_result_t)',
@@ -30,6 +29,20 @@ FRONT = (
     'void PianoWifi80211::attachStep()',
     'void PianoWifi80211::applyInterfaceBinding(bool on)',
 )
+
+
+def function(source, head):
+    lines = source.split('\n')
+    starts = [i for i, line in enumerate(lines) if line == head]
+    if len(starts) != 1:
+        raise SystemExit(f'primary_sources: "{head}" is on {len(starts)} lines, expected 1')
+    depth = 0
+    for last in range(starts[0] + 1, len(lines)):
+        bare = LITERAL.sub('""', lines[last]).split('//')[0]
+        depth += bare.count('{') - bare.count('}')
+        if depth == 0:
+            return '\n'.join(lines[starts[0]:last + 1]) + '\n'
+    raise SystemExit(f'primary_sources: "{head}" does not close')
 
 
 def between(source, begin, end):
