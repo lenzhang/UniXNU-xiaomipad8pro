@@ -41,7 +41,10 @@ def pipeline(directory):
     (directory / "Creation.inc").write_text(
         section(device, "static bool wantsPipelineReflection", "static native::DirectShaderArchiveAccess") +
         section(device, "static NAMDirectComputePipeline* makeDirectComputePipeline", "static void reportAllocationFailure"))
-    build(directory, "pipeline")
+    metal = (DIRECT / "DirectMetal.inc").read_text()
+    (directory / "Entries.inc").write_text(section(metal, "template <typename Visit>\nstatic bool forEachMetallibEntry",
+                                                  "static NSNumber* directRawFunctionEntry"))
+    build(directory, "pipeline", directory / "panel.metallib", directory / "capture.metallib")
 
 
 def pixels(directory):
@@ -57,18 +60,12 @@ def shaders(directory):
     capture = directory / "capture.metal"
     capture.write_text(section(case, '@R"msl(', ')msl"').split("(", 1)[1])
     objects = []
-    exports = set()
     for source in (capture, HERE / "blur.metal"):
         output = directory / source.with_suffix(".air").name
         subprocess.run(["xcrun", "metal", "-std=metal3.1", "-c", source, "-o", output], check=True)
         objects.append(output)
-        symbols = subprocess.check_output(["xcrun", "metal-nm", output], text=True)
-        exports.update(row.split()[-1].lstrip("_") for row in symbols.splitlines() if " T " in row)
     subprocess.run(["xcrun", "metallib", *objects, "-o", directory / "panel.metallib"], check=True)
-    kernels = {"backdrop_capture_tile", "panel_downsample", "panel_horizontal", "panel_vertical"}
-    if kernels - exports:
-        raise RuntimeError(f"missing fixture exports {kernels - exports}")
-    print("PASS offline Metal link, four fixture exports", flush=True)
+    subprocess.run(["xcrun", "metallib", objects[0], "-o", directory / "capture.metallib"], check=True)
 
 
 def login():
@@ -133,7 +130,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=HERE) as tmp:
         os.environ["TMPDIR"] = tmp
         os.environ["CLANG_MODULE_CACHE_PATH"] = str(Path(tmp) / "modules")
-        pipeline(Path(tmp))
         shaders(Path(tmp))
+        pipeline(Path(tmp))
         pixels(Path(tmp))
         replay(Path(tmp), args.history, args.composed)

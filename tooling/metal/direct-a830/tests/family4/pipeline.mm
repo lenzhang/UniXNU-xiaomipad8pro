@@ -5,7 +5,8 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #include <algorithm>
-#include <cassert>
+#include <string>
+#include "Entries.inc"
 #include <cstdio>
 #include "piano_a830_direct.hpp"
 
@@ -20,7 +21,8 @@ namespace piano::direct { enum class FailureReason { dispatch_variant_failed }; 
 @end
 @interface NAMDirectFunction : NAMDirectObject
 @property(nonatomic) MTLFunctionType functionType;
-@property(nonatomic) bool missingExport;
+@property(nonatomic, copy) NSString* name;
+@property(nonatomic, strong) NSData* libraryBytes;
 @end
 @implementation NAMDirectFunction
 @end
@@ -57,7 +59,14 @@ static auto directComputePipelineReflection(MTLComputePipelineDescriptor*) { ret
 @implementation NAMDirectComputePipeline
 - (void)queryInfoWithMaxThreads:(uint32_t)threads archive:(const native::DirectShaderArchiveAccess&)archive
 {
-    if (self.function.missingExport)
+    // Use Direct's metadata reader on the linked fixture. There is no
+    // native A830 compiler in this test.
+    bool found = false;
+    const bool valid = forEachMetallibEntry(self.function.libraryBytes, [&](const std::string& name, int type) {
+        found = type == 2 && name == self.function.name.UTF8String;
+        return !found;
+    });
+    if (!valid || !found)
         throw std::invalid_argument("missing kernel export");
 }
 @end
@@ -116,9 +125,13 @@ static NAMDirectArgument* texture(NSUInteger slot, NSUInteger length, MTLBinding
     return arg;
 }
 
-int main()
+int main(int argc, char** argv)
 {
     @autoreleasepool {
+        require(argc == 3, "full panel and capture-only libraries");
+        NSData* full = [NSData dataWithContentsOfFile:@(argv[1])];
+        NSData* partial = [NSData dataWithContentsOfFile:@(argv[2])];
+        require(full.length && partial.length, "offline link");
         Host* device = [Host new];
         dm180(device, nullptr);
         require([device supportsFamily:MTLGPUFamilyApple3] && ![device supportsFamily:MTLGPUFamilyApple4] &&
@@ -130,6 +143,8 @@ int main()
         auto* fn = [NAMDirectFunction new];
         fn.device = device;
         fn.functionType = MTLFunctionTypeKernel;
+        fn.name = @"backdrop_capture_tile";
+        fn.libraryBytes = partial;
         auto* desc = [MTLComputePipelineDescriptor new];
         desc.computeFunction = (id)fn;
         NSError* error = nil;
@@ -143,14 +158,18 @@ int main()
         auto* capture = create();
         require(capture && !error && info == metadata && capture->readOnlyTextures[0] &&
                 !capture->readOnlyTextures[1], "capture source and destination");
-        fn.missingExport = true;
+        fn.name = @"panel_vertical";
         require(!create() && error && !info, "missing export");
-        fn.missingExport = false;
+        fn.libraryBytes = full;
+        for (NSString* name in @[@"backdrop_capture_tile", @"panel_downsample", @"panel_horizontal", @"panel_vertical"]) {
+            fn.name = name;
+            require(create() && !error && info == metadata, "linked kernel");
+        }
         fn.functionType = MTLFunctionTypeFragment;
         require(![device newComputePipelineStateWithDescriptor:desc error:&error] && error, "wrong stage");
         fn.functionType = MTLFunctionTypeKernel;
         require([device newComputePipelineStateWithFunction:(id)fn error:&error] && !error, "retry after failure");
-        puts("PASS API, legacy sets, capture, missing export, wrong stage, retry");
+        puts("PASS API, legacy sets, four linked exports, missing export, wrong stage, retry");
 
         metadata = nil;
         auto* unknown = create();
@@ -171,15 +190,19 @@ int main()
         }
         puts("PASS reflected texture ranges in both orders");
 
-        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-        __block unsigned calls = 0;
-        [device newComputePipelineStateWithDescriptor:desc completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
-            require(p && !e, "async pipeline");
-            ++calls;
-            dispatch_semaphore_signal(completed);
-        }];
-        require(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) &&
-                calls == 1, "pipeline completion");
-        puts("PASS asynchronous descriptor completion");
+        for (NSData* bytes in @[partial, full]) {
+            fn.libraryBytes = bytes;
+            const bool success = bytes == full;
+            dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+            __block unsigned calls = 0;
+            [device newComputePipelineStateWithDescriptor:desc completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+                require(success ? p && !e : !p && e, "async pipeline result");
+                ++calls;
+                dispatch_semaphore_signal(completed);
+            }];
+            require(!dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) &&
+                    calls == 1, "pipeline completion");
+        }
+        puts("PASS asynchronous error and success completions");
     }
 }
