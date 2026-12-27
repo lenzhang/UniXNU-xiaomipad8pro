@@ -883,7 +883,8 @@ constexpr uint32_t kWmiServiceExtSegmentWords = 4, kWmiServiceExtMaxWords = 12;
 constexpr uint32_t kRegEventWords = 14, kRegExtEventWords = 78;
 constexpr uint32_t kRegRuleWords = 3, kRegRuleExtWords = 4;
 constexpr uint32_t kRegRuleFlagDisabled = 1u << 0, kRegRuleFlagNoIr = 1u << 1, kRegRuleFlagRadar = 1u << 3,
-                   kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9, kRegRuleFlagNo20Mhz = 1u << 11;
+                   kRegRuleFlagNoHt40 = 1u << 4, kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagNo80Mhz = 1u << 7,
+                   kRegRuleFlagIndoorOnly = 1u << 9, kRegRuleFlagNo20Mhz = 1u << 11;
 constexpr unsigned kRegRulesMax = 16;             // per band; a country has a handful
 // The channel list (WMI_SCAN_CHAN_LIST): the fixed structure (channel count, flags, radio), then an array of channel
 // structures, each its header and six words: frequency, the two centre frequencies, the information word, and two of

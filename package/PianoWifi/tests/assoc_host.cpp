@@ -6,6 +6,7 @@
 // expect, which is what P22 was about).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. assoc_host.cpp -o /tmp/assoc_host && /tmp/assoc_host
 #include "WifiAssoc.h"
+#include "WifiRegulatory.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -172,6 +173,60 @@ static void testRegulatory()
     chanListFallback(list, false);
     CHECK(list.count == 13 && list.radar == 0);
   }
+}
+
+// The widths a domain really allows (regChannelMaxBw), and the snapshot and CHANNELS_INFO answer built from them.
+static void testRegulatoryWidths()
+{
+  RegDomain cn;
+  cn.seen = true;
+  cn.alpha2[0] = 'C';
+  cn.alpha2[1] = 'N';
+  cn.maxBw24 = 40;
+  cn.maxBw5 = 160;
+  cn.rules24 = 1;
+  cn.rules5 = 3;
+  cn.ruleCount = 4;
+  cn.rule[0] = {2402, 2482, 40, 20, 0};
+  cn.rule[1] = {5150, 5250, 80, 23, kRegRuleFlagIndoorOnly};
+  cn.rule[2] = {5250, 5350, 80, 20, kRegRuleFlagRadar};
+  cn.rule[3] = {5725, 5850, 80, 33, 0};
+  CHECK(regChannelMaxBw(cn, 5180) == 80 && regChannelMaxBw(cn, 5240) == 80);
+  CHECK(regChannelMaxBw(cn, 5260) == 80 && regChannelMaxBw(cn, 5320) == 80);
+  CHECK(regChannelMaxBw(cn, 5745) == 80 && regChannelMaxBw(cn, 5805) == 80);
+  CHECK(regChannelMaxBw(cn, 5825) == 20);   // channel 165 has no 40 or 80 MHz block
+  CHECK(regChannelMaxBw(cn, 5500) == 0);    // not allowed in CN
+  CHECK(regChannelMaxBw(cn, 2412) == 40 && regChannelMaxBw(cn, 2437) == 40 && regChannelMaxBw(cn, 2472) == 40);
+  RegDomain narrow24 = cn;
+  narrow24.maxBw24 = 20;
+  CHECK(regChannelMaxBw(narrow24, 2412) == 20 && regChannelMaxBw(narrow24, 2437) == 20);
+  RegDomain dropped = cn;
+  dropped.rulesDropped = 1;
+  CHECK(regChannelMaxBw(dropped, 5180) == 20 && regChannelMaxBw(dropped, 2437) == 20);
+  RegDomain noOfdm = cn;
+  noOfdm.rule[0].flags = kRegRuleFlagNoOfdm;
+  CHECK(regChannelMaxBw(noOfdm, 2437) == 20);
+  RegDomain no80 = cn;
+  no80.rule[1].flags |= kRegRuleFlagNo80Mhz;
+  no80.rule[2].flags |= kRegRuleFlagNoHt40;
+  CHECK(regChannelMaxBw(no80, 5180) == 40 && regChannelMaxBw(no80, 5260) == 20);
+  // The publication the front end reads carries them.
+  ChanList list;
+  chanListBuild(list, cn, true, true);
+  static RegulatoryPublication publication;
+  const uint64_t generation = publication.begin();
+  CHECK(publication.update(generation, cn, list));
+  const RegulatorySnapshot &snap = publication.snapshot();
+  CHECK(snap.count == 13 + 4 + 4 + 5);
+  unsigned seen = 0;
+  for (uint32_t i = 0; i < snap.count; ++i) {
+    const RegulatorySnapshot::Channel &c = snap.channels[i];
+    if (c.frequency == 2437) seen += c.maxBwMhz == 40;
+    if (c.frequency == 5180) seen += c.indoor && !c.radar && c.maxBwMhz == 80;
+    if (c.frequency == 5260) seen += !c.indoor && c.radar && c.passive && c.maxBwMhz == 80;
+    if (c.frequency == 5825) seen += !c.indoor && !c.radar && !c.passive && c.maxBwMhz == 20;
+  }
+  CHECK(seen == 4);
 }
 
 static void testChanListCommand()
@@ -659,6 +714,7 @@ static void testHeKeepsVhtWire()
 int main()
 {
   testRegulatory();
+  testRegulatoryWidths();
   testChanListCommand();
   testVdev();
   testPeer();

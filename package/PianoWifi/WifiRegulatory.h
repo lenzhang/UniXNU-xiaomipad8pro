@@ -64,7 +64,7 @@ struct RegulatorySnapshot {
   struct Channel {
     uint16_t frequency = 0;
     bool passive = false, radar = false, indoor = false;
-    uint32_t maxBwMhz = 0;   // wifi-gap: the domain's bandwidth at this channel (WifiAssoc.h regMaxBwMerged, the AUTO-BW reading)
+    uint32_t maxBwMhz = 0;   // the widest channel the domain allows here: 20, 40 or 80 (WifiAssoc.h regChannelMaxBw)
   };
   uint64_t revision = 0;
   char country[3] = {'X', 'X', 0};
@@ -222,7 +222,7 @@ public:
       const uint32_t frequency = list.entry[i].freq;
       RegChannel channel;
       regChannel(domain, frequency, channel, true);
-      const uint32_t bw = regMaxBwMerged(domain, frequency);
+      const uint32_t bw = regChannelMaxBw(domain, frequency, true);
       current.channels[i] = {uint16_t(frequency), channel.passive, channel.radar, channel.indoor, bw};
     }
     return true;

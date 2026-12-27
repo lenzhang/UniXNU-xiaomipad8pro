@@ -1479,19 +1479,17 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const Regulato
     out[kChannelsInfoSpecAt + i * 2u + 1u] = uint8_t(spec >> 8);
     uint32_t bitmap = channel.flags;
     if (!regulatory || !regulatory->channels[i].passive) bitmap |= kChanActive;
+    out[kChannelsInfoChannelAt + i] = uint8_t(channel.channel);
     if (regulatory) {
-      out[kChannelsInfoChannelAt + i] = uint8_t(channel.channel);
       out[kChannelsInfoIndoorAt + i] = regulatory->channels[i].indoor;
       out[kChannelsInfoDfsAt + i] = regulatory->channels[i].radar;
       out[kChannelsInfoPassiveAt + i] = regulatory->channels[i].passive;
       // wifi-gap (20261130-gap-wifi-bands): the channel's width facts. GAPS.md 20261116-wifi-re: the 27.3 parser feeds
       // +0x96e/+0xafe to CHANNELINFO_40MHZ/80MHZ (booleans) — all zeros before, because nothing wrote them; there is no 160
-      // byte in that parser. The domain's AUTO-BW merged width decides (WifiAssoc.h regMaxBwMerged): CN's 5150-5350 rules
-      // merge to 200 MHz, so channels 36-64 report the 80 MHz byte.
+      // byte in that parser. The widest real channel block the domain allows decides (WifiAssoc.h regChannelMaxBw).
       out[kChannelsInfo40At + i] = regulatory->channels[i].maxBwMhz >= 40 ? 1 : 0;
       out[kChannelsInfo80At + i] = regulatory->channels[i].maxBwMhz >= 80 ? 1 : 0;
     } else {
-      out[kChannelsInfoChannelAt + i] = uint8_t(channel.channel);
       if (is5g && channel.channel != 165) out[kChannelsInfo40At + i] = out[kChannelsInfo80At + i] = 1;
     }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)

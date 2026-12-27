@@ -234,6 +234,55 @@ inline bool vht160Allowed(const RegDomain &reg, uint32_t primary, uint32_t cente
   return wideAllowed(reg, primary, center, 160, validated, passive);
 }
 
+// Whether the domain allows one bonded channel of `width` MHz around `center`: every 20 MHz slot of it inside a rule that is
+// not disabled, allows OFDM and that width's bonding, and is itself as wide as the part of the block it covers (rules that
+// touch share a block: ath12k reg.c marks them AUTO-BW), and the band's own largest bandwidth not below it.
+inline bool regBondedBand(const RegDomain &reg, uint32_t center, uint32_t width, bool validated)
+{
+  const uint32_t maximum = center >= 4900 ? reg.maxBw5 : reg.maxBw24;
+  if (!reg.seen || reg.rulesDropped || (maximum && maximum < width)) return false;
+  const uint32_t low = center - width / 2, high = center + width / 2;
+  const uint32_t forbidden = kRegRuleFlagDisabled | kRegRuleFlagNoOfdm | kRegRuleFlagNoHt40 | kRegRuleFlagNo20Mhz |
+                             (width >= 80 ? kRegRuleFlagNo80Mhz : 0u);
+  for (uint32_t freq = low + 10; freq < high; freq += 20) {
+    bool covered = false;
+    for (uint32_t i = 0; i < reg.ruleCount && !covered; ++i) {
+      if (validated && ((i < reg.rules24) != (freq < 4900))) continue;
+      const RegRule &rule = reg.rule[i];
+      if (rule.startKhz > freq - 10 || rule.endKhz < freq + 10) continue;
+      const uint32_t start = rule.startKhz > low ? rule.startKhz : low, end = rule.endKhz < high ? rule.endKhz : high;
+      if ((rule.flags & forbidden) || rule.maxBwMhz < end - start) return false;
+      covered = true;
+    }
+    if (!covered) return false;
+  }
+  return true;
+}
+
+// The widest channel (20, 40 or 80 MHz; 0 when the channel itself is not allowed) the domain allows at `freq`, out of the real
+// channel blocks: channel 165 has none, and 2.4 GHz none wider than 40 MHz. regMaxBwMerged's run of rules is not that answer
+// (60 MHz at 2437, 100 MHz at 5825). macOS 27.3's CHANNELS_INFO has a 40 and an 80 MHz byte and no 160 one; a join decides its
+// 160 MHz itself (wideAllowed).
+inline uint32_t regChannelMaxBw(const RegDomain &reg, uint32_t freq, bool validated = false)
+{
+  RegChannel base;
+  if (!regChannel(reg, freq, base, validated)) return 0;
+  if (freq >= 4900) {
+    constexpr uint32_t kCenters80[] = {5210, 5290, 5530, 5610, 5690, 5775};
+    for (uint32_t c : kCenters80)
+      if (freq + 30 >= c && freq <= c + 30 && regBondedBand(reg, c, 80, validated)) return 80;
+    constexpr uint32_t kCenters40[] = {5190, 5230, 5270, 5310, 5510, 5550, 5590, 5630, 5670, 5710, 5755, 5795};
+    for (uint32_t c : kCenters40)
+      if ((freq + 10 == c || freq == c + 10) && regBondedBand(reg, c, 40, validated)) return 40;
+  } else {
+    // HT40 centres of 2.4 GHz: 2422 (channels 1 and 5) to 2462 (9 and 13)
+    if ((freq + 10 <= 2462 && regBondedBand(reg, freq + 10, 40, validated)) ||
+        (freq >= 2432 && regBondedBand(reg, freq - 10, 40, validated)))
+      return 40;
+  }
+  return 20;
+}
+
 // ------------------------------------------------------------------------------------------------- 702: the channel list
 struct ChanListEntry {
   uint32_t freq = 0, info = 0, reg1 = 0, reg2 = 0;

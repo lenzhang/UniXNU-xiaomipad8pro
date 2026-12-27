@@ -393,7 +393,8 @@ static void testRegulatorySnapshot()
   }
   CHECK(rig.ask(false, kChannelsInfo, kChannelsInfoBytes).wrote == kChannelsInfoBytes);
   CHECK((rig.u32(kChannelsInfoCountAt) & 0xffff) == 22);
-  CHECK(*rig.at(kChannelsInfoChannelAt + 21) == 165);
+  CHECK(*rig.at(kChannelsInfoChannelAt + 1) == 2 && *rig.at(kChannelsInfoChannelAt + 13) == 36 &&
+        *rig.at(kChannelsInfoChannelAt + 21) == 165);
   CHECK(rig.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
 
   renew(link);
@@ -529,7 +530,7 @@ static void testWifiGapWidthsAndPhy()
   snap.country[0] = 'C';
   snap.country[1] = 'N';
   const uint16_t freqs[] = {2412, 2472, 5180, 5260, 5320, 5745, 5825};
-  const uint32_t widths[] = {60, 60, 200, 200, 200, 100, 100};
+  const uint32_t widths[] = {40, 40, 80, 80, 80, 80, 20};
   snap.count = sizeof freqs / sizeof freqs[0];
   for (uint32_t i = 0; i < snap.count; ++i)
     snap.channels[i] = {freqs[i], false, freqs[i] >= 5260 && freqs[i] <= 5320, false, widths[i]};
@@ -1649,7 +1650,8 @@ int main()
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
     CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && (r.u32(kChannelsInfoCountAt) & 0xffff) == 22);
-    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[21] == 165);
+    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[1] == 2 &&
+          r.at(kChannelsInfoChannelAt)[13] == 36 && r.at(kChannelsInfoChannelAt)[21] == 165);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
     r.st.gaps = kGapCountryCode;
