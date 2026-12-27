@@ -251,6 +251,37 @@ static void dm188(id<MTLDevice> device, char** argv)
     draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, videoPipeline, video, plain, MTLLoadActionClear); });
     expect(draws.size() == 3 && draws[1].target == luma, "dm188 a cleared 420v target needs no decode", draws);
 
+    // Drop the producer's reference before the consumer runs. Refill the same frame only after finish()
+    // has waited for its fence. The next encoder must decode again, using the same private image.
+    const auto baseline = readStats();
+    symbol<decltype(&piano_phase3_host_reset_peaks)>("piano_phase3_host_reset_peaks")();
+    @autoreleasepool {
+        id<MTLTexture> frame;
+        {
+            Surface producer('420f', 256, 32, {{256, 32, 1}, {128, 16, 2}}, @"ITU_R_709_2");
+            IOSurfaceSetValue(producer.ref, CFSTR("IOSurfaceChromaLocationTopField"), CFSTR("Left"));
+            frame = [device newTextureWithDescriptor:describe(500, 256, 32) iosurface:producer.ref plane:0];
+            require(frame && frame.iosurface == producer.ref, "dm188 shared frame import");
+        }
+        uint64_t image = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto surface = frame.iosurface;
+            auto* y = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
+            auto* uv = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
+            y[0] = uint8_t(19 + i);
+            uv[0] = uint8_t(103 - i);
+            const auto result = sampling(frame);
+            expect(result.size() == 2 && result[0].sampledCount >= 2 && result[1].sampled[0] == result[0].target &&
+                   (!i || result[0].target == image), "dm188 fresh 420f decode after producer release", result);
+            image = result[0].target;
+            require(y[0] == 19 + i && uv[0] == 103 - i, "dm188 sampling preserves both planes");
+        }
+    }
+    const auto retired = readStats();
+    std::printf("dm-188: frame backing before=%llu peak=%llu after=%llu peak-transient=%llu imports=%llu/%llu\n",
+                baseline.liveBytes, retired.peakLiveBytes, retired.liveBytes, retired.peakTransientBytes,
+                baseline.liveImports, retired.liveImports);
+
     // One decode for each encoder, however many draws use the texture.
     Surface wide('x420', 32, 32, {{32, 32, 2}, {16, 16, 4}});
     auto ten = [device newTextureWithDescriptor:describe(505, 32, 32) iosurface:wide.ref plane:0];
