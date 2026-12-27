@@ -18,3 +18,15 @@ Runner.{h,cpp} and host/test_runner.cpp come from the same conformance
 directory. The judge separates dispositions, preserves every mismatch and
 checks terminal records, peer completion and exit status. Host tests use
 ordinary child processes plus wait-status inputs for crashes and hangs.
+
+All 28 tests/metal/conformance/cases/*.mm translation units, Case.h,
+Gpu.{h,mm}, SharedEventPort.{h,mm}, main.mm, host/{check_shaders.py,
+metal_stdlib} come from the same pin. Registry.h extracts Case.h's
+registration. Live code omits the four fault bodies, their kernels and
+their bystander. Ordinary error tests remain. Piano uses exact selectors,
+isolated matrix output, peer receipts and separate negative queries and
+API refusals. The shader syntax check covers the local cases with at
+most four workers. MetalDevice.{h,mm} keeps only the installed-device
+branch of userland/bench/metal/MetalDevice.{h,mm}. Candidate loading
+belongs to the existing conformance redirect. No driver source, images,
+shared-cache readers or compiler/benchmark payloads are included.
