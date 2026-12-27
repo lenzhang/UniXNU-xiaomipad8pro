@@ -146,7 +146,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index f0f7eae..125e6f6 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -261,24 +261,29 @@ piano_rpmh_line(char *buf, size_t len)
+@@ -261,24 +261,30 @@ piano_rpmh_line(char *buf, size_t len)
   * The LLCC island check, before any ss3. Ubuntu on this tablet found that with the island slice's ways only as bonus ways (the
   * upstream SM8750 table), every system sleep that reached CX collapse reset the SoC (PS_HOLD), and that reserving them (the
   * downstream table) cured it (UniXNU-piano docs/ubuntu-history/kernel.md §2.2; the facts of its llcc-qcom change, GPL, read
@@ -161,6 +161,7 @@ index f0f7eae..125e6f6 100644
  #define PIANO_LLCC_ISLAND1      12
  
 +#include <machine/machine_routines.h>    /* ml_io_read32, for the next */
++#include <vm/memory_types.h>             /* VM_WIMG_IO, for the next */
 +#include <arm64/piano_llcc_slices.h>     /* k27 0204 */
 +
  static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
@@ -179,7 +180,7 @@ index f0f7eae..125e6f6 100644
  		volatile uint32_t *trp = (volatile uint32_t *)ml_io_map(PIANO_LLCC_BROADCAST + PIANO_LLCC_TRP_ATTR, 0x1000);
  		piano_llcc_trp = trp;
  		if (trp == NULL) {
-@@ -297,6 +302,16 @@ piano_llcc_island_ok(void)
+@@ -297,6 +303,16 @@ piano_llcc_island_ok(void)
  	return piano_llcc_island == 1 || piano_llcc_override == 1;
  }
  
@@ -196,7 +197,7 @@ index f0f7eae..125e6f6 100644
  /* ==== k27 0064 begin: the LLCC island at each decision ==== */
  /*
   * piano-llcc-island-live=1: ss3 is decided on the two words read at that decision, not on the boot reading above (which comes
-@@ -383,11 +398,12 @@ static size_t
+@@ -383,11 +399,12 @@ static size_t
  piano_llcc_line(char *buf, size_t len)
  {
  	if (!piano_llcc_live) {
