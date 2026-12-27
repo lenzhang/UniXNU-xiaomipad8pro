@@ -8,9 +8,9 @@
 #include "anegraph.h"
 #include "anenames.h"
 
-enum { kConv, kGoc, kElt, kNeuron, kReduce, kView, kConcat, kPool, kResize, kPad, kReshape, kTranspose, kMatMul, kSoftmax, kSample };
+enum { kConv, kGoc, kElt, kNeuron, kReduce, kView, kConcat, kPool, kResize, kPad, kReshape, kTranspose, kMatMul, kSoftmax, kSample, kNorm };
 enum { kAdd, kMul, kMax, kMin, kSub, kDiv };             // kElt
-enum { kRelu, kClamp, kSigmoid, kRsqrt, kTanh };         // kNeuron
+enum { kRelu, kClamp, kSigmoid, kRsqrt, kTanh, kExp, kGelu, kReplace };      // kNeuron; kGelu: by tanh; kReplace: hi where the value is lo
 enum { kAvg, kSum, kPoolMax };                           // kReduce, kPool
 enum { kLinear, kNearest };                              // kResize
 enum { kHalfPixel, kAlignCorners, kAsymmetric };         // kResize, kSample: where the output grid sits on the input
@@ -41,6 +41,7 @@ typedef struct {
     int perm[3];             // Transpose: perm[destination axis] = source axis
     // Sample: in[1] holds one (x, y) position per output pixel as [height][width][2], from -1 (first sample) to 1 (last);
     // linear between the four neighbours, a neighbour outside the input counts as lo.
+    // Norm: every row (the width) less its mean, by the root of its variance + lo.
 } Unit;
 
 struct AGGraph {

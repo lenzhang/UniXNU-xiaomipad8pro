@@ -32,13 +32,20 @@ enum { kNPGood, kNPRefused, kNPLost };
 int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *err, size_t errlen);
 double np_seconds(const ANPlan *p);          // how long the last np_run's call to the DSP took: its computing and the way there and back
 
-// Runs the plan and the plain executor (anegraph_cpu.h) on the same made-up inputs and compares every output: its elements must
+// Runs the plan and the plain executor (anegraph_cpu.h) on the same made-up inputs and compares every output. The inputs are
+// random numbers with holes, since real tensors have them (black pictures, what a rectifier cut off) and the vector unit has
+// its own ways with zeros. kNPPatches: every input is in patches - random, random with the negative ones cut to 0, all 0;
+// kNPInTurn: the first input is all 0, the second cut off at 0, the third in patches, and so on. Compared: its elements must
 // be finite where the reference is, and differ by no more than `tolerance` of the output's root mean square, on the root mean
-// square. The graph must be the one the plan was built from. *worst: the largest difference found, by that measure.
+// square. An output past that passes up to `most` when the network's own rounding explains it: when the difference is no more
+// than four times the one between the plain executor in float16 and in float32 (a deep network's score that is nearly 0
+// everywhere has few digits left on any float16 engine). most = tolerance: no such exception.
+// The graph must be the one the plan was built from. *worst: the largest difference found, by that measure.
 // Returns like np_run; kNPRefused also when they differ.
-int np_check(ANPlan *p, AGGraph *g, double tolerance, double *worst, char *err, size_t errlen);
+enum { kNPPatches, kNPInTurn };
+int np_check(ANPlan *p, AGGraph *g, int inputs, double tolerance, double most, double *worst, char *err, size_t errlen);
 
-// The session computes: three small programs that between them use every operation np_build can emit, each compared with
-// the plain executor (aneprobe.c). 0, or -1 with the pass and the reason. log: one line per pass, or NULL.
+// The session computes: four small programs that between them use every operation np_build can emit, and zeros of every
+// pattern, each compared with the plain executor (aneprobe.c). 0, or -1 with the pass and the reason. log: one line per pass, or NULL.
 int np_probe(ANDevice *d, void (*log)(const char *line), char *err, size_t errlen);
 #endif

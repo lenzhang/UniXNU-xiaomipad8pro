@@ -101,7 +101,7 @@ class Program(unittest.TestCase):
                 log, routes = self.served(folder)
                 # The kit's DSP child finds no driver on a Mac: its helper is started with --without-dsp then.
                 if not KIT:
-                    self.assertEqual(re.findall(r"(?m)^dsp proof: pass (\d) of 3 ", log), ["1", "2", "3"], log)
+                    self.assertEqual(re.findall(r"(?m)^dsp proof: pass (\d) of 4 ", log), ["1", "2", "3", "4"], log)
                     self.assertRegex(log, r"(?s)\ngate: fastrpc serving after 0\.\d s: stage=8 .*\ndsp up: .*\nready ane-type=0xd0 arch=h16 rc=0x0\n")
                     self.assertRegex(routes, r"(?m)^dsp state=up starts=1 lost=0 builds=1 runs=[1-9]", log)
 

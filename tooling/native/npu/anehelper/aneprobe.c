@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// What a DSP session has to compute before the helper offers an engine: three fixed programs, each run on the DSP and by the
+// What a DSP session has to compute before the helper offers an engine: four fixed programs, each run on the DSP and by the
 // plain executor on the same inputs. Between them they use every operation np_build emits, on the matrix unit and on the
-// vector units, with sizes that are not multiples of the units' own 32 and 64.
+// vector units, with sizes that are not multiples of the units' own 32 and 64, and with inputs that are partly or wholly zero.
 #include <math.h>
 #include <stdlib.h>
 
@@ -59,6 +59,9 @@ static void vectors(AMGraph *m)
     Unit *sigmoid = like(m, kNeuron, kSigmoid, sum), *tanh = like(m, kNeuron, kTanh, both(m, kSub, sigmoid, clamp)), *root = like(m, kNeuron, kRsqrt, sigmoid);
     Unit *share = both(m, kDiv, tanh, root), *relu = like(m, kNeuron, kRelu, share);
     share->scale_s = 0.5f;
+    Unit *rows = like(m, kNorm, 0, sum), *bump = like(m, kNeuron, kGelu, rows), *power = like(m, kNeuron, kExp, clamp), *other = like(m, kNeuron, kReplace, relu);
+    rows->lo = 1e-5f; other->lo = 0; other->hi = 0.125f;
+    am_output(m, bump); am_output(m, power); am_output(m, other);
     for (int axis = 0; axis < 3; axis++) { Unit *s = like(m, kSoftmax, 0, sum); s->axis = axis; am_output(m, s); }
     am_output(m, relu); am_output(m, clamp);
 }
@@ -88,11 +91,23 @@ static void shapes(AMGraph *m)
     am_output(m, framed); am_output(m, mirror);
 }
 
+// Zeros: a sum of nothing but zeros in the vector unit's own format came out as infinity on the tablet (dsp-skel/UPSTREAM),
+// in every second row of a depthwise convolution without a bias, at some sizes only. Each size gets an input of zeros, one
+// a rectifier has cut and one in patches; the last ones go on through the matrix unit's convolutions.
+static void zeros(AMGraph *m)
+{
+    static const int size[5][2] = {{30, 30}, {30, 31}, {64, 64}, {15, 15}, {32, 32}};
+    Unit *x[15], *last = NULL;
+    for (int i = 0; i < 15; i++) x[i] = am_input(m, 36, size[i / 3][0], size[i / 3][1]);
+    for (int i = 0; i < 15; i++) am_output(m, last = conv(m, x[i], 36, 3, 1, 1, 36));
+    am_output(m, conv(m, conv(m, both(m, kMul, last, x[12]), 33, 3, 2, 1, 1), 20, 1, 1, 0, 1));
+}
+
 int np_probe(ANDevice *d, void (*log)(const char *line), char *err, size_t n)
 {
-    static const struct { const char *name; void (*make)(AMGraph *); } pass[3] = {{"matrix unit", matrices}, {"vector units", vectors}, {"shapes", shapes}};
+    static const struct { const char *name; void (*make)(AMGraph *); } pass[] = {{"matrix unit", matrices}, {"vector units", vectors}, {"shapes", shapes}, {"zeros", zeros}};
     static AMGraph m;                            // large; one probe at a time
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         char why[200] = "", line[320];
         int no_memory = 0, result = -1;
         double worst = 0;
@@ -100,9 +115,9 @@ int np_probe(ANDevice *d, void (*log)(const char *line), char *err, size_t n)
         g_used = 0;
         pass[i].make(&m);
         ANPlan *p = np_build(d, am_done(&m), &no_memory, why, sizeof why);
-        if (p) result = np_check(p, &m.g, 0.02, &worst, why, sizeof why);
-        if (result) snprintf(err, n, "pass %d of 3 (%s): %s", i + 1, pass[i].name, why);
-        else if (log) { snprintf(line, sizeof line, "pass %d of 3 (%s): %d operations, within %.2g of the CPU's results", i + 1, pass[i].name, np_operations(p), worst); log(line); }
+        if (p) result = np_check(p, &m.g, pass[i].make == zeros ? kNPInTurn : kNPPatches, 0.02, 0.02, &worst, why, sizeof why);
+        if (result) snprintf(err, n, "pass %d of 4 (%s): %s", i + 1, pass[i].name, why);
+        else if (log) { snprintf(line, sizeof line, "pass %d of 4 (%s): %d operations, within %.2g of the CPU's results", i + 1, pass[i].name, np_operations(p), worst); log(line); }
         np_free(p);
         if (result) return -1;
     }

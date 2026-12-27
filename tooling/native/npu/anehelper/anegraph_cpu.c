@@ -258,9 +258,26 @@ int ag_run(AGGraph *g, const float *const *inputs, float *const *outputs, int fp
                     for (size_t j = 0; j < elems; j++) y[j] = 1.f / (1.f + y[j]);
                     break;
                 case kRsqrt: vvrsqrtf(y, pa, &m); break;
+                case kExp: vvexpf(y, pa, &m); break;
+                case kGelu:
+                    for (size_t j = 0; j < elems; j++) y[j] = 0.7978845608f * (pa[j] + 0.044715f * pa[j] * pa[j] * pa[j]);
+                    vvtanhf(y, y, &m);
+                    for (size_t j = 0; j < elems; j++) y[j] = 0.5f * pa[j] * (1.f + y[j]);
+                    break;
+                case kReplace: for (size_t j = 0; j < elems; j++) y[j] = pa[j] == x->lo ? x->hi : pa[j]; break;
                 default: vvtanhf(y, pa, &m); break;
                 }
                 break; }
+            case kNorm:
+                for (size_t r = 0; r < elems; r += (size_t)x->w) {
+                    double mean = 0, var = 0;
+                    for (int j = 0; j < x->w; j++) mean += pa[r + (size_t)j];
+                    mean /= x->w;
+                    for (int j = 0; j < x->w; j++) var += (pa[r + (size_t)j] - mean) * (pa[r + (size_t)j] - mean);
+                    const double by = 1 / sqrt(var / x->w + x->lo);
+                    for (int j = 0; j < x->w; j++) y[r + (size_t)j] = (float)((pa[r + (size_t)j] - mean) * by);
+                }
+                break;
             case kReduce: if (reduce(x, a, pa, y)) rc = fail(err, n, "out of memory"); break;
             case kView:
                 for (int c = 0; c < x->c; c++) for (int i2 = 0; i2 < x->h; i2++)

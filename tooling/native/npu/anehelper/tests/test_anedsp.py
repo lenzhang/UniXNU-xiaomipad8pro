@@ -389,34 +389,34 @@ class Served(unittest.TestCase):
                 self.assertNotIn("dsp proof: ", out)
 
     def test_probe_by_hand(self):
-        for model, status, said in (("", 0, r"\Askeleton 0x10017/.*\npass 1 of 3 .*\npass 2 of 3 .*\npass 3 of 3 .*\nPASS\n\Z"), ("nofile", 1, r"\AFAIL: libpiano_npu_skel.so did not open"),
-                                    ("wrong@2", 1, r"(?s)\Askeleton .*\nFAIL: pass 2 of 3")):
+        for model, status, said in (("", 0, r"\Askeleton 0x10017/.*\npass 1 of 4 .*\npass 2 of 4 .*\npass 3 of 4 .*\npass 4 of 4 .*\nPASS\n\Z"), ("nofile", 1, r"\AFAIL: libpiano_npu_skel.so did not open"),
+                                    ("wrong@2", 1, r"(?s)\Askeleton .*\nFAIL: pass 2 of 4")):
             with self.subTest(model):
                 r = subprocess.run([self.product, "--probe"], capture_output=True, text=True, env=dict(os.environ, NPU_MODEL=model, ASAN_OPTIONS="detect_leaks=0"))
                 self.assertEqual(r.returncode, status, r.stdout + r.stderr)
                 self.assertRegex(r.stdout, said)
 
     def test_the_dsp_fails_the_proof(self):
-        # The proof's three programs are the session's first graphs: 1, 2, 3.
-        cases = {"wrong": "differs", "wrong@2": "differs", "wrong@3": "differs", "fail@2": "the DSP call ended with|refuses", "abort@1": "the DSP call ended with", "abort@3": "the DSP call ended with"}
+        # The proof's four programs are the session's first graphs: 1 to 4.
+        cases = {"wrong": "differs", "wrong@2": "differs", "wrong@3": "differs", "wrong@4": "differs", "fail@2": "the DSP call ended with|refuses", "abort@1": "the DSP call ended with", "abort@3": "the DSP call ended with"}
         with ThreadPoolExecutor(3) as pool:
             results = list(pool.map(lambda m: self.serve(child=self.product, NPU_MODEL=m, ANECORE_SIM_UP="dsp:state=down"), cases))
         for (model, why), (where, out) in zip(cases.items(), results):
             with self.subTest(model):
                 self.assertEqual(where, self.ALL_CPU)
-                self.assertRegex(out, r"dsp down: pass \d of 3 .*(%s)" % why)
+                self.assertRegex(out, r"dsp down: pass \d of 4 .*(%s)" % why)
                 self.assertNotIn("dsp up:", out)
 
     def test_a_program_the_dsp_computes_wrong_is_refused(self):
         # Good at the proof, wrong from the program's own first run on: the check at the build finds it; no reply is wrong.
-        where, out = self.serve(child=self.product, NPU_MODEL="wrong@4")
+        where, out = self.serve(child=self.product, NPU_MODEL="wrong@5")
         self.assertEqual(where, self.ALL_CPU)
         self.assertIn("dsp up:", out)
         self.assertRegex(out, r"cpu_because=not translated: output \d differs from the CPU's by")
 
     def test_the_dsp_dies_during_requests(self):
-        # Graphs 1 to 3 are the proof, 4 is the program's check, 5 and 6 are rounds; the DSP process dies in the 7th.
-        where, out = self.serve(child=self.product, NPU_MODEL="abort@7")
+        # Graphs 1 to 4 are the proof, 5 is the program's check, 6 and 7 are rounds; the DSP process dies in the 8th.
+        where, out = self.serve(child=self.product, NPU_MODEL="abort@8")
         self.assertEqual(where, "dd" + "c" * (ROUNDS - 2))
         self.assertIn("lost=1", out)
 

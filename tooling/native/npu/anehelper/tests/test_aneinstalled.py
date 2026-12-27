@@ -423,8 +423,8 @@ class Gate(unittest.TestCase):
         p = self.start()
         self.until(r"(?m)^ready ane-type=0xd0 arch=h16 rc=0x0$")
         self.assertFalse(self.mark.exists())
-        self.assertRegex(self.text(), r"(?s)\Astart pid=\d+ advertise=1 control=2\nattached .*\ngate: fastrpc serving after .*\ndsp proof: pass 1 of 3 .*"
-                                      r"\ndsp proof: pass 2 of 3 .*\ndsp proof: pass 3 of 3 .*\ndsp up: .*\nready ")
+        self.assertRegex(self.text(), r"(?s)\Astart pid=\d+ advertise=1 control=2\nattached .*\ngate: fastrpc serving after .*\ndsp proof: pass 1 of 4 .*"
+                                      r"\ndsp proof: pass 2 of 4 .*\ndsp proof: pass 3 of 4 .*\ndsp proof: pass 4 of 4 .*\ndsp up: .*\nready ")
         self.until(r"(?m)^create pid=")                                               # the stand-in's client is let in (its model is not in the installed folders)
         self.assertRegex(self.said.read_text(), r"\Akext: opened\nkext: ready=0 .*\nkext: ready=1 type=0xd0 arch=h16\n")
         if p.poll() is None:
@@ -463,8 +463,8 @@ class Gate(unittest.TestCase):
 
     def test_a_dsp_that_does_not_open_or_computes_wrong(self):
         for model, why in {"nofile": "libpiano_npu_skel.so did not open", "nodriver": "libpiano_npu_skel.so did not open", "version": "not the version",
-                           "nohmx": "no matrix unit", "wrong": "pass 1 of 3", "wrong@2": "pass 2 of 3", "wrong@3": "pass 3 of 3", "fail@3": "pass 3 of 3",
-                           "abort@2": "pass 2 of 3"}.items():
+                           "nohmx": "no matrix unit", "wrong": "pass 1 of 4", "wrong@2": "pass 2 of 4", "wrong@3": "pass 3 of 4", "fail@3": "pass 3 of 4",
+                           "abort@2": "pass 2 of 4"}.items():
             with self.subTest(model):
                 self.setUp()
                 self.child('NPU_MODEL=%s exec "$REAL"' % model)

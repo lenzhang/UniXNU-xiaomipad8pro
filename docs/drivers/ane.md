@@ -242,7 +242,8 @@ is the root helper behind this service. Sources: `tooling/native/npu/anehelper/`
 1. the file `/private/var/db/piano-ane-disabled` does not exist (the emergency switch; it is read at each start);
 2. `machdep.piano_fastrpc_ready` says `stage=8 (serving) up=1`; it is read again after 0.25 s, 0.5 s and so on up to every 8 s, for 180 s;
 3. the DSP child opened the skeleton, which is the version it was built with and holds the matrix unit and its memory;
-4. three proof programs (matrix unit; vector units; shapes) gave the plain CPU executor's results within 2 % of each output's size.
+4. four proof programs (matrix unit; vector units; shapes; zeros) gave the plain CPU executor's results within 2 % of each output's size.
+   The last one is depthwise and plain 3 x 3 convolutions of inputs that are all zero, cut off at zero, or zero in patches.
 
 When one fails, the log has `not ready: REASON`, and the helper stays attached and idle until it is told to stop: no engine is
 published, no call is forwarded (section 2), nothing restarts it, and every client works as on a Mac without a neural engine. Before
@@ -251,7 +252,8 @@ helper never ended (the tablet went down in them), there is no third one.
 
 **After the gate.** Every program is run once when it is built, with made-up inputs, on the DSP and by the plain executor; when an
 output differs by more than 3 %, or the program has a unit the translation does not know, or it is too large to check (20 billion
-multiplications), it is the CPU child's. A DSP call that fails or takes longer than 3 s ends the child, and the CPU answers that
+multiplications), it is the CPU child's. (Up to 10 % passes when it is at most four times what float16 itself makes of that output,
+the plain executor in float16 against float32: a text detector's scores are nearly 0 and have few digits left.) A DSP call that fails or takes longer than 3 s ends the child, and the CPU answers that
 same request; the first call after 30 s starts a new child, which has to pass the proof again. After 30 s without a call the child
 ends, so the DSP sleeps.
 

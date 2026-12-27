@@ -317,9 +317,19 @@ static int neuron(Build *b, const Unit *x, int in, int out)
         const int middle = work(b, 1, x->c, x->h, x->w), hi = scalar(b, x->hi), lo = scalar(b, x->lo);
         return middle < 0 || hi < 0 || lo < 0 || binary(b, X1E_NPU_BIN_MIN, in, hi, middle) || binary(b, X1E_NPU_BIN_MAX, middle, lo, out) ? -1 : 0;
     }
+    if (x->sub == kReplace) {                    // where the comparison gave 1 the new value, else the old one
+        const int same = work(b, 1, x->c, x->h, x->w), what = scalar(b, x->lo), with = scalar(b, x->hi);
+        x1e_npu_graph_op_t *o = same < 0 || what < 0 || with < 0 ? NULL : emit(b, X1E_NPU_GOP_CMP_SELECT, same, 2, (int[]){in, what});
+        if (!o) return -1;
+        PUT(o, X1E_NPU_CMP_EQ);
+        if (!(o = emit(b, X1E_NPU_GOP_CMP_SELECT, out, 3, (int[]){same, with, in}))) return -1;
+        PUT(o, X1E_NPU_CMP_SELECT);
+        return 0;
+    }
+    static const uint16_t act[] = {[kRelu] = X1E_NPU_ACT_RELU, [kSigmoid] = X1E_NPU_ACT_SIGMOID, [kTanh] = X1E_NPU_ACT_TANH, [kRsqrt] = X1E_NPU_ACT_RSQRT, [kExp] = X1E_NPU_ACT_EXP, [kGelu] = X1E_NPU_ACT_GELU};
     x1e_npu_graph_op_t *o = emit(b, X1E_NPU_GOP_UNARY_ACT, out, 1, &in);
     if (!o) return -1;
-    o->act = x->sub == kRelu ? X1E_NPU_ACT_RELU : x->sub == kSigmoid ? X1E_NPU_ACT_SIGMOID : x->sub == kTanh ? X1E_NPU_ACT_TANH : X1E_NPU_ACT_RSQRT;
+    o->act = act[x->sub];
     return 0;
 }
 
@@ -353,6 +363,12 @@ static int unit(Build *b, const Unit *x, int out)
         if (!(o = emit(b, X1E_NPU_GOP_SOFTMAX, out, 1, &in))) return -1;
         PUT(o, d[1 + x->axis], x->axis == 0 ? 1 : x->axis == 1 ? d[1] : d[1] * d[2], x->axis == 0 ? d[2] * d[3] : x->axis == 1 ? d[3] : 1);
         return 0;
+    case kNorm: {
+        uint32_t eps;
+        memcpy(&eps, &x->lo, 4);
+        if (!(o = emit(b, X1E_NPU_GOP_NORM, out, 1, &in))) return -1;
+        PUT(o, X1E_NPU_NORM_LAYER, eps, d[3]);
+        return 0; }
     default: return fail(b->err, b->errlen, "unit %s: no such operation on the DSP (kind %d)", x->name, x->kind);
     }
 }
@@ -531,45 +547,74 @@ int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *e
     return kNPGood;
 }
 
-int np_check(ANPlan *p, AGGraph *g, double tolerance, double *worst, char *err, size_t n)
+// What of a made-up input element is left: 0 all, 1 what is above 0, 2 nothing.
+static int hole(const Unit *x, int inputs, int port, size_t k)
+{
+    if (inputs == kNPInTurn && port % 3 < 2) return 2 - port % 3;
+    const size_t w = (size_t)x->w, h = (size_t)x->h, plane = w * h;
+    // Quarters of every axis, so that a patch of a picture holds whole windows of zeros and a list of numbers has some too.
+    static const int left[4] = {0, 1, 2, 0};
+    return left[(k / plane + 4 * (k % plane / w) / h + 4 * (k % w) / w) % 4];
+}
+
+// The size of got - want, and of want, by their root mean squares; where want is a number. -1: got is none there (*at).
+static double distance(const float *got, const float *want, size_t n, double *size, size_t *at)
+{
+    double square = 0, off = 0;
+    for (size_t k = 0; k < n; k++) {
+        const double w = want[k], v = got[k];
+        if (!isfinite(w)) continue;                                      // past float16 on the engine's own terms
+        if (!isfinite(v)) { *at = k; return -1; }
+        square += w * w; off += (v - w) * (v - w);
+    }
+    *size = sqrt(square / (double)n);
+    return sqrt(off / (double)n);
+}
+
+int np_check(ANPlan *p, AGGraph *g, int inputs, double tolerance, double most, double *worst, char *err, size_t n)
 {
     size_t total = 0;
     int result = kNPRefused;
     *worst = 0;
     for (int i = 0; i < p->n_in; i++) total += p->in_n[i];
-    for (int i = 0; i < p->n_out; i++) total += 2 * p->out_n[i];
+    for (int i = 0; i < p->n_out; i++) total += 3 * p->out_n[i];
     float *data = malloc((total + 1) * sizeof *data), *at = data;
     const float **in = calloc((size_t)p->n_in + 1, sizeof *in);
-    float **got = calloc((size_t)p->n_out + 1, sizeof *got), **want = calloc((size_t)p->n_out + 1, sizeof *want);
-    if (!data || !in || !got || !want) { fail(err, n, "out of memory"); goto done; }
+    float **got = calloc((size_t)p->n_out + 1, sizeof *got), **want = calloc((size_t)p->n_out + 1, sizeof *want), **fine = calloc((size_t)p->n_out + 1, sizeof *fine);
+    int have_fine = 0;
+    if (!data || !in || !got || !want || !fine) { fail(err, n, "out of memory"); goto done; }
     uint32_t seed = 0x9e3779b9;
     for (int i = 0; i < p->n_in; i++) {
         const int bytes = g->in_bytes ? g->in_bytes[i] : 2;
         in[i] = at;
         for (size_t k = 0; k < p->in_n[i]; k++) {
             seed = seed * 1664525u + 1013904223u;
-            *at++ = bytes == 1 ? (float)(seed >> 24) : (float)(int)(seed >> 16) / 32768.f - 1.f;       // a pixel, or -1 to 1
+            const float v = bytes == 1 ? (float)(seed >> 24) : (float)(int)(seed >> 16) / 32768.f - 1.f;       // a pixel, or -1 to 1
+            const int cut = hole(&g->v[i], inputs, i, k);
+            *at++ = cut == 2 || (cut == 1 && v < (bytes == 1 ? 128.f : 0.f)) ? 0.f : v;
         }
     }
-    for (int i = 0; i < p->n_out; i++) { got[i] = at; at += p->out_n[i]; want[i] = at; at += p->out_n[i]; }
+    for (int i = 0; i < p->n_out; i++) { got[i] = at; at += p->out_n[i]; want[i] = at; at += p->out_n[i]; fine[i] = at; at += p->out_n[i]; }
     if ((result = np_run(p, in, got, err, n))) goto done;
     result = kNPRefused;
     if (ag_run(g, in, want, 1, err, n)) goto done;
     for (int i = 0; i < p->n_out; i++) {
-        double square = 0, off = 0;
-        for (size_t k = 0; k < p->out_n[i]; k++) {
-            const double w = want[i][k], v = got[i][k];
-            if (!isfinite(w)) continue;                                  // past float16 on the engine's own terms
-            if (!isfinite(v)) { fail(err, n, "output %d element %zu is not a number, the CPU has %g", i, k, w); goto done; }
-            square += w * w; off += (v - w) * (v - w);
-        }
-        const double count = (double)p->out_n[i], rms = sqrt(square / count), by = sqrt(off / count) / (rms > 1e-3 ? rms : 1e-3);
+        double size, own_size;
+        size_t k = 0;
+        const double off = distance(got[i], want[i], p->out_n[i], &size, &k), by = off / (size > 1e-3 ? size : 1e-3);
+        if (off < 0) { fail(err, n, "output %d element %zu is not a number, the CPU has %g", i, k, want[i][k]); goto done; }
         if (by > *worst) *worst = by;
+        if (by > tolerance && by <= most) {
+            if (!have_fine && ag_run(g, in, fine, 0, err, n)) goto done;
+            have_fine = 1;
+            const double own = distance(want[i], fine[i], p->out_n[i], &own_size, &k);
+            if (own > 0 && off <= 4 * own) continue;
+        }
         if (!(by <= tolerance)) { fail(err, n, "output %d differs from the CPU's by %.3g of its size (at most %.3g)", i, by, tolerance); goto done; }
     }
     result = kNPGood;
 done:
-    free(data); free(in); free(got); free(want);
+    free(data); free(in); free(got); free(want); free(fine);
     return result;
 }
 

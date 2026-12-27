@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // piano-ane-dsp: the helper's child that holds the one DSP session. It opens the skeleton (../dsp-skel) over FastRPC, proves
-// the session with three programs whose results it compares with the plain executor's (aneprobe.c), then translates, checks
+// the session with four programs whose results it compares with the plain executor's (aneprobe.c), then translates, checks
 // and runs what the helper sends (aneworker_wire.h). It sees graphs and float32 tensors, never a surface, a model file or
 // the kernel service. Whatever goes wrong here ends or refuses here, and the helper computes on the CPU.
 // usage: piano-ane-dsp           by the helper only: the socket is on descriptor 3
@@ -21,8 +21,9 @@ enum { kOpenSeconds = 30, kWorkSeconds = PIANO_ANE_DSP_WORK_SECONDS };       // 
 
 // Every program is run once at its build with made-up inputs, on the DSP and by the plain executor, and refused when an
 // output differs by more than this part of its size: the DSP works in float16 with its own rounding, which a deep network
-// adds up. A program whose first run would keep the CPU busy past the helper's patience is not checked, so it is refused.
-static const double kTolerance = 0.03, kMostWork = 2e10;      // multiplications, about a second of them
+// adds up; up to kMostNoise when the network's own float16 rounding is as large (np_check). A program whose first run
+// would keep the CPU busy past the helper's patience is not checked, so it is refused.
+static const double kTolerance = 0.03, kMostNoise = 0.1, kMostWork = 2e10;      // multiplications, about a second of them
 
 typedef struct {
     ANPlan *m;
@@ -92,7 +93,7 @@ static uint32_t build(ANDevice *d, Slot *s, const AWMessage *q, int *fds, AWMess
     s->m = np_build(d, g, &no_memory, a->text, sizeof a->text);
     if (!s->m) { result = no_memory ? kAWNoMemory : kAWRefused; goto done; }
     double worst;
-    const int checked = np_check(s->m, g, kTolerance, &worst, a->text, sizeof a->text);
+    const int checked = np_check(s->m, g, kNPPatches, kTolerance, kMostNoise, &worst, a->text, sizeof a->text);
     if (checked) { result = checked == kNPLost ? kAWFailed : kAWRefused; goto done; }
     a->device_nodes = a->nodes = (uint32_t)np_operations(s->m);
     a->bytes = np_bytes(s->m);

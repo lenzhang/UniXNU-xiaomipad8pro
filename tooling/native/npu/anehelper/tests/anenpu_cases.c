@@ -3,8 +3,9 @@
 // The translation for the DSP (anenpu.c) and the skeleton's own operators (../../dsp-skel, on the model of its units) against
 // the plain executor, over many shapes of every unit kind.
 // usage: anenpu_cases KIND FIRST COUNT     cases FIRST .. FIRST+COUNT-1 of KIND (the case number is the random seed)
-//        anenpu_cases probe                the three programs of a session's start
+//        anenpu_cases probe                the four programs of a session's start
 //        anenpu_cases open                 only opens and closes a session
+//        anenpu_cases entry DIR            the program of a store entry: how many operations, and the comparison
 // Prints one line per case that is refused or wrong, then "KIND cases=N same=N refused=N wrong=N worst=X". Status 1: a wrong one.
 #include <math.h>
 #include <stdio.h>
@@ -88,10 +89,11 @@ static void do_neuron(AMGraph *m)
 {
     Unit *x = am_input(m, size(40), size(40), size(130)), *g = like(m, kGoc, 0, x);
     g->scale_s = (float)in(1, 9);
-    const int sub = in(kRelu, kTanh);
+    const int sub = in(kRelu, kReplace);
     if (sub == kRsqrt) g->bias_s = g->scale_s + 0.5f;   // near zero float16's own rounding is most of the result
     Unit *y = like(m, kNeuron, sub, g);
-    y->lo = one(2) ? 0.f : -1.5f; y->hi = one(2) ? 6.f : 0.5f;
+    if (sub == kReplace && one(2)) g->bias_s = 1;       // the inputs' zeros are then another number
+    y->lo = sub == kReplace ? g->bias_s * g->scale_s : one(2) ? 0.f : -1.5f; y->hi = one(2) ? 6.f : 0.5f;
     am_output(m, y);
 }
 static void do_goc(AMGraph *m)
@@ -99,6 +101,14 @@ static void do_goc(AMGraph *m)
     Unit *x = am_input(m, size(70), size(40), size(130)), *y = like(m, kGoc, 0, x);
     if (one(2)) y->scale = numbers((size_t)y->c, 3); if (one(2)) y->bias = numbers((size_t)y->c, 3);
     if (one(3)) y->scale_s = -1.25f; if (one(3)) y->bias_s = 0.5f;
+    am_output(m, y);
+}
+static void do_norm(AMGraph *m)
+{
+    Unit *x = am_input(m, size(70), size(40), in(2, 200)), *g = like(m, kGoc, 0, x);
+    g->scale_s = (float)in(1, 30); g->bias_s = one(2) ? 0.f : 0.25f;
+    Unit *y = like(m, kNorm, 0, g);
+    y->lo = one(2) ? 1e-5f : 1e-3f;
     am_output(m, y);
 }
 static void do_reduce(AMGraph *m)
@@ -208,10 +218,25 @@ static void do_large(AMGraph *m)
 }
 static void conv1(AMGraph *m) { do_conv(m, 0); }
 static void convd(AMGraph *m) { do_conv(m, 1); }
+// The sizes at which a depthwise 3 x 3 convolution was wrong on the tablet, where a window is all zeros, and those around.
+static void do_window(AMGraph *m)
+{
+    static const int side[] = {15, 16, 30, 31, 32, 33, 48, 63, 64, 65};
+    const int c = size(96), h = side[in(0, 9)], w = one(2) ? h : side[in(0, 9)], p = !one(5), s = one(5) ? 2 : 1;
+    Unit *x[3];
+    for (int i = 0; i < 3; i++) x[i] = am_input(m, c, h, w);
+    for (int i = 0; i < 3; i++) {
+        Unit *y = am_unit(m, kConv, 0, c, (h + 2 * p - 3) / s + 1, (w + 2 * p - 3) / s + 1, 1, x[i]);
+        y->kh = y->kw = 3; y->sy = y->sx = s; y->pt = y->pb = y->pl = y->pr = p; y->groups = c;
+        y->kernel = numbers((size_t)9 * c, 0.5f);
+        if (one(4)) maybe_scale_relu(m, &y);
+        am_output(m, y);
+    }
+}
 static void convg(AMGraph *m) { do_conv(m, 2); }
 
 static const struct { const char *name; void (*make)(AMGraph *); } g_kind[] = {
-    {"conv", conv1}, {"depthwise", convd}, {"groups", convg}, {"pool", do_pool}, {"elementwise", do_elt}, {"neuron", do_neuron}, {"goc", do_goc}, {"reduce", do_reduce},
+    {"conv", conv1}, {"depthwise", convd}, {"groups", convg}, {"window", do_window}, {"pool", do_pool}, {"elementwise", do_elt}, {"neuron", do_neuron}, {"goc", do_goc}, {"norm", do_norm}, {"reduce", do_reduce},
     {"view", do_view}, {"concat", do_concat}, {"resize", do_resize}, {"pad", do_pad}, {"transpose", do_transpose}, {"matmul", do_matmul}, {"softmax", do_softmax}, {"network", do_network}, {"large", do_large}};
 enum { kKinds = sizeof g_kind / sizeof *g_kind };
 
@@ -230,10 +255,20 @@ int main(int argc, char **argv)
         np_close(d);
         return bad;
     }
+    if (argc == 3 && !strcmp(argv[1], "entry")) {
+        double worst = 0;
+        int no_memory = 0, bad = 1;
+        AGGraph *g = ag_load(argv[2], err, sizeof err);
+        ANPlan *p = g ? np_build(d, g, &no_memory, err, sizeof err) : NULL;
+        if (p) bad = np_check(p, g, kNPPatches, 0.004, 0.004, &worst, err, sizeof err);
+        printf("entry: %s, %d operations, worst=%.2g\n", bad ? err : "same", p ? np_operations(p) : 0, worst);
+        np_free(p); ag_free(g); np_close(d);
+        return bad;
+    }
     int k = 0, same = 0, refused = 0, wrong = 0;
     double most = 0;
     while (argc == 4 && k < kKinds && strcmp(argv[1], g_kind[k].name)) k++;
-    if (argc != 4 || k == kKinds) { fprintf(stderr, "usage: anenpu_cases KIND FIRST COUNT | probe | open\n"); return 2; }
+    if (argc != 4 || k == kKinds) { fprintf(stderr, "usage: anenpu_cases KIND FIRST COUNT | probe | open | entry DIR\n"); return 2; }
     const int first = atoi(argv[2]), count = atoi(argv[3]);
     for (int i = first; i < first + count; i++) {
         double worst = 0;
@@ -244,7 +279,7 @@ int main(int argc, char **argv)
         g_kind[k].make(&m);
         ANPlan *p = np_build(d, am_done(&m), &no_memory, err, sizeof err);
         // What is wrong must show: the tolerance here is far below the helper's.
-        if (p) result = np_check(p, &m.g, 0.004, &worst, err, sizeof err);
+        if (p) result = np_check(p, &m.g, i & 1 ? kNPInTurn : kNPPatches, 0.004, 0.004, &worst, err, sizeof err);
         const int is_wrong = p && (worst > 0.004 || strstr(err, "not a number"));
         if (result) {
             printf("%s %d %s: %s |", argv[1], i, is_wrong ? "WRONG" : "refused", err);
