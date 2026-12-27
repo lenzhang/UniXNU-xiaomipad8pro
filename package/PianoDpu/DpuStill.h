@@ -11,10 +11,8 @@
 
 namespace pianodpu::idle {
 
-constexpr unsigned kStillHz = 30;       // the bottom of Piano's stock DFPS group
 constexpr uint32_t kLatchUs = 84000;    // msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS
 constexpr uint32_t kQuietFrames = 12;   // 100 ms at 120 Hz. Even at 144 Hz, a 24 fps film is not still.
-constexpr uint32_t kStillClocks = modes::kPixelClockHz / kStillHz;
 
 // The constant pixel clock gives the same AVR_VTOTAL in every mode, including the
 // two different HFP timings. Never change the line or the selected mode to idle.
@@ -172,7 +170,15 @@ struct Still {
         stretches = false;
         vblank.idleLeft = 0;
       }
-      if (vblank.endFlip()) storeVsync(false);
+      if (vblank.endFlip()) {
+        storeVsync(false);
+        // A polled latch can leave raw TOP status set. Retire it after
+        // masking the last owner, never under a still-armed GOP client.
+        if (!(e.intrEn & kPianoDpuVsyncIntf1)) {
+          e.hw.wr(kMdp + slices::kTopIntrClear, kPianoDpuVsyncIntf1);
+          e.hw.barrier();
+        }
+      }
     });
   }
   void afterFlush()

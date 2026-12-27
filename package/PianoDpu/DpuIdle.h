@@ -7,7 +7,6 @@
 #include <string.h>
 #include "DpuModes.h"
 #include "penrate/PenDemand.h"
-#include "DpuStill.h"
 
 namespace pianodpu {
 namespace idle {
