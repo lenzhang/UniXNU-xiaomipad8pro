@@ -502,7 +502,7 @@ static void testPenBesideFingers()
   const PenBinding binding{9, {17, kPressureReportId, kInputReport}, {18, kButtonsReportId, kInputReport}};
   PenFusion pen(binding, 100, rig.degrees);
   const auto f = penfixture::stylusFrame(1);
-  const PenSolution solved{1, {400, 1800}, -21, 15, Tool::nib, true};
+  const PenSolution solved{1, {400, 1800}, -21, 15, Tool::nib, true, true};
   const auto entry = pen.panelFrame(rig.now, {9, rig.now}, f.data(), f.size(), &solved);
   CHECK(entry.count == 2 && entry.changes[0].phase == Phase::arrive && entry.changes[1].phase == Phase::hover);
   PenSample hover{};

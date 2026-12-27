@@ -261,7 +261,7 @@ inline bool packPenReport(PenSample sample, uint32_t degrees, uint8_t *out, size
 inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
 {
   // The decoded position is in descriptor coordinates before display rotation.
-  if (!data || len != kPenReportBytes || data[0] != kPenReportId) return false;
+  if (!data || len < kPenReportBytes || data[0] != kPenReportId) return false;
   const PenSample p{{le16(data + 2), le16(data + 4)}, detail::decodeAxes(data[1], data[10] & 1, data + 6)};
   if (p.point.x > kXMax || p.point.y > kYMax || (data[10] & ~uint8_t{1}) || !detail::validAxes(p.axes)) return false;
   out = p;
@@ -510,7 +510,24 @@ struct PenSolution {
   int32_t tiltX, tiltY;
   Tool tool;
   bool inRange;
+  bool tiltValid = false;
 };
+
+// Piano reference solver output, in portrait hundredths of a pixel.
+// Only a calibrated tip solution may supply coordinates. The ring can
+// disappear independently. Neither axis uses the finger calibration.
+struct PortraitTilt { int32_t x, y; };
+inline PenSolution m80pSolution(uint16_t frameNo, bool coordinatesValid, int32_t portraitX,
+                                int32_t portraitY, const PortraitTilt *ring)
+{
+  constexpr int32_t units = 100, xMax = kPanelH * units - 1, yMax = kPanelW * units - 1;
+  if (!coordinatesValid || portraitX < 0 || portraitX > xMax || portraitY < 0 || portraitY > yMax)
+    return {frameNo, {}, 0, 0, Tool::nib, false};
+  const PanelPoint xy{portraitY / units, (xMax - portraitX) / units};
+  if (!ring) return {frameNo, xy, 0, 0, Tool::nib, true};
+  return {frameNo, xy, clampRange(ring->y, -kTiltMax, kTiltMax),
+          -clampRange(ring->x, -kTiltMax, kTiltMax), Tool::nib, true, true};
+}
 
 // Proximity changes surround the tablet points. Tool identity survives a
 // neutral release. No mouse, keyboard or OS event is generated here.
@@ -519,6 +536,7 @@ struct PenChange {
   Phase phase;
   Tool tool;
   uint8_t report[kPenReportBytes];
+  bool tiltValid;   // distinguish absent ring from a measured zero in replay
 };
 struct PenUpdate {
   // At most old up/depart and new arrive/point.
@@ -545,16 +563,16 @@ public:
       return out;
     }
     const uint16_t counter = le16(frame + kTransportBytes + 2);
-    if (!transport_.forward(counter) || !planes_.forward(info.frameNo) ||
+    // +2 orders transport packets. +66 identifies the solver answer,
+    // but its step and reset cadence are not a second transport contract.
+    if (!transport_.forward(counter) || planes_.duplicate(info.frameNo) ||
         (near() && earlier(stamp.received, pointTime_))) return poll(now);
     if (!advance(now, out, true) || !fresh(now, stamp)) return out;
     transport_ = {counter, true};
     planes_ = {info.frameNo, true};
     if (!solution || solution->frameNo != info.frameNo || !solution->inRange ||
         (solution->tool != Tool::nib && solution->tool != Tool::rubber) ||
-        solution->point.x < 0 || solution->point.x > kXMax || solution->point.y < 0 || solution->point.y > kYMax ||
-        solution->tiltX < -kTiltMax || solution->tiltX > kTiltMax ||
-        solution->tiltY < -kTiltMax || solution->tiltY > kTiltMax) {
+        solution->point.x < 0 || solution->point.x > kXMax || solution->point.y < 0 || solution->point.y > kYMax) {
       finish(out);
       return out;
     }
@@ -562,7 +580,8 @@ public:
     const bool entering = !near();
     pointTime_ = stamp.received;
     tool_ = solution->tool;
-    sample_ = {solution->point, {kInRange, 0, 0, solution->tiltX, solution->tiltY}};
+    tiltValid_ = solution->tiltValid;
+    sample_ = {solution->point, {kInRange, 0, 0, tiltValid_ ? solution->tiltX : 0, tiltValid_ ? solution->tiltY : 0}};
     if (entering) append(out, Phase::arrive);
     // One report per distinct matrix. Drop expired samples without ever
     // refreshing their age from a later SPI timestamp.
@@ -674,6 +693,7 @@ private:
     PenChange &change = out.changes[out.count++];
     change.phase = phase;
     change.tool = tool_;
+    change.tiltValid = tiltValid_ && phase != Phase::depart;
     packPenReport(sample_, rotation_, change.report, sizeof change.report);
   }
 
@@ -716,7 +736,7 @@ private:
   Tool tool_ = Tool::unknown;
   uint64_t now_ = 0, pointTime_ = 0, endTime_ = 0;
   uint8_t barrels_ = 0;
-  bool started_ = false, closed_ = false, down_ = false, ended_ = false;
+  bool started_ = false, closed_ = false, down_ = false, ended_ = false, tiltValid_ = false;
 };
 
 }  // namespace pianotouch::stylus

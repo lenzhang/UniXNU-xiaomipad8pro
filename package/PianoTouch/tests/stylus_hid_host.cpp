@@ -3,6 +3,7 @@
 // and touch handoff.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. stylus_hid_host.cpp -o /tmp/stylus_hid_host && /tmp/stylus_hid_host
 #include "PenFixture.h"
+#include "../PianoAuto/TouchRotation.h"
 #include <initializer_list>
 #include <algorithm>
 #include <array>
@@ -135,7 +136,8 @@ static void testPenReports()
   CHECK(std::all_of(buffer.begin(), buffer.end(), [](uint8_t b) { return b == guard; }));
   CHECK(packPenReport(sample, 0, buffer.data() + 1, buffer.size() - 1));
   CHECK(buffer.front() == guard && buffer.back() == guard);
-  CHECK(!decodePenReport(buffer.data() + 1, buffer.size() - 1, decoded));
+  CHECK(decodePenReport(buffer.data() + 1, buffer.size() - 1, decoded));
+  CHECK(samePoint(decoded.point, sample.point) && sameAxes(decoded.axes, sample.axes));
   // Reject bad ID, nonzero padding, out-of-range bounds and inconsistent switches.
   const HidBytes invalid[] = {
     {0, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -270,7 +272,7 @@ static PenUpdate panel(PenFusion &m, uint64_t t, uint16_t number, Tool tool = To
                        PanelPoint xy = {10, 12}, int tx = 0, int ty = 0)
 {
   const auto f = stylusFrame(number);
-  const PenSolution solution{number, xy, tx, ty, tool, true};
+  const PenSolution solution{number, xy, tx, ty, tool, true, true};
   return m.panelFrame(t, {owner.epoch, t}, f.data(), f.size(), &solution);
 }
 
@@ -323,7 +325,7 @@ static void testLostOutput()
   PenFusion fresh(owner, 20);
   auto f = stylusFrame();
   std::fill_n(f.data() + 1, 6, 0xfd);
-  PenSolution answer{7, {10, 12}, 0, 0, Tool::nib, true};
+  PenSolution answer{7, {10, 12}, 0, 0, Tool::nib, true, true};
   phases(fresh.panelFrame(4, {42, 4}, f.data(), f.size(), &answer), {});
   phases(panel(fresh, 5, 7), {Phase::arrive, Phase::hover});
   phases(fresh.panelFrame(6, {42, 6}, f.data(), f.size(), &answer), {Phase::depart});
@@ -333,7 +335,7 @@ static void testOrigin()
 {
   PenFusion m(owner, 20);
   auto f = stylusFrame(10);
-  PenSolution answer{10, {0, 0}, -20, 22, Tool::nib, true};
+  PenSolution answer{10, {0, 0}, -20, 22, Tool::nib, true, true};
   phases(m.panelFrame(1, {41, 1}, f.data(), f.size(), &answer), {});
   phases(m.panelFrame(2, {42, 2}, nullptr, f.size(), &answer), {});
   phases(m.panelFrame(3, {42, 3}, f.data(), f.size() - 1, &answer), {});
@@ -344,7 +346,11 @@ static void testOrigin()
   phases(panel(m, 6, 12, Tool::unknown), {});
   phases(panel(m, 7, 13, Tool::nib, {-1, 0}), {});
   phases(panel(m, 8, 14, Tool::nib, {3199, 2136}), {});
-  phases(panel(m, 9, 15, Tool::nib, {10, 12}, 61), {});
+  PenFusion limits(owner, 20);
+  const auto clipped = panel(limits, 9, 15, Tool::nib, {10, 12}, 61);
+  phases(clipped, {Phase::arrive, Phase::hover});
+  CHECK(sample(clipped, 1).axes.tiltX == 60);
+  phases(limits.poll(29), {Phase::depart});
 
   auto bytes = pressurePacket(700);
   phases(m.pressure(10, {41, 10}, bytes.data(), bytes.size()), {});
@@ -417,7 +423,7 @@ static void testExpiry()
   phases(usage(delayed, 1, kBarrelLowerUsage), {});
   phases(force(delayed, 3, 111), {});
   auto f = stylusFrame(1);
-  const PenSolution answer{1, {0, 0}, 0, 0, Tool::nib, true};
+  const PenSolution answer{1, {0, 0}, 0, 0, Tool::nib, true, true};
   phases(delayed.panelFrame(4, {42, 2}, f.data(), f.size(), &answer), {Phase::arrive, Phase::hover});
   phases(panel(delayed, 5, 2), {Phase::down});
   phases(panel(delayed, 21, 3, Tool::rubber), {Phase::up, Phase::depart, Phase::arrive, Phase::hover});
@@ -433,6 +439,55 @@ static void testExpiry()
   phases(force(queue, 14, 8192), {});
   CHECK(sample(panel(queue, 15, 2)).axes.pressure == 3);
   CHECK(sample(panel(queue, 16, 3)).axes.pressure == 4);
+}
+
+static void testPortraitSolution()
+{
+  constexpr int32_t low = std::numeric_limits<int32_t>::min(), high = std::numeric_limits<int32_t>::max();
+  const PortraitTilt extreme{low, high};
+  const auto edge = m80pSolution(1, true, 0, 319999, &extreme);
+  CHECK(edge.inRange && edge.tiltValid && edge.tiltX == 60 && edge.tiltY == 60);
+  CHECK(samePoint(edge.point, {3199, 2135}));
+  CHECK(samePoint(m80pSolution(1, true, 213599, 0, nullptr).point, {0, 0}));
+  CHECK(!m80pSolution(1, true, low, high, &extreme).inRange);
+  CHECK(!m80pSolution(1, true, 213600, 0, nullptr).inRange);
+  CHECK(!m80pSolution(1, true, 0, 320000, nullptr).inRange);
+
+  // Fixed asymmetric point and opposing tilt distinguish swap, sign,
+  // scale, double inversion and a second display rotation.
+  const PortraitTilt tilt{23, -37}, upright{};
+  const PanelPoint desktop[]{{400, 1800}, {335, 400}, {2799, 335}, {1800, 2799}};
+  const int turned[][2]{{-37, -23}, {23, -37}, {37, 23}, {-23, 37}};
+  for (unsigned i = 0; i < 4; ++i) {
+    PenFusion m(owner, 100, i * 90);
+    auto solved = [&](uint16_t counter, uint16_t matrix, bool valid, const PortraitTilt *ring) {
+      auto f = stylusFrame(matrix);
+      writeLe(f.data() + kTransportBytes + 2, counter, 2);
+      const auto solution = m80pSolution(matrix, valid, 33599, 40099, ring);
+      return m.panelFrame(counter, {owner.epoch, counter}, f.data(), f.size(), &solution);
+    };
+    phases(force(m, 1, 564), {});
+    const auto first = solved(2, 100, true, &tilt);
+    phases(first, {Phase::arrive, Phase::down});
+    const auto point = sample(first, 1);
+    CHECK(samePoint(point.point, {400, 1800}));
+    CHECK(first.changes[1].tiltValid && point.axes.tiltX == turned[i][0] && point.axes.tiltY == turned[i][1]);
+    const auto xy = pat_rotate(i * 90, point.point.x, point.point.y, kPanelW, kPanelH);
+    CHECK(xy.x == desktop[i].x && xy.y == desktop[i].y);
+    phases(solved(3, 100, true, nullptr), {});  // same planes in a new transport packet
+    const auto missing = solved(4, 1, true, nullptr);
+    phases(missing, {Phase::drag});
+    CHECK(!missing.changes[0].tiltValid && sameAxes(sample(missing).axes, {kInRange | kTip, 0, 564}));
+    const auto zero = solved(5, 2, true, &upright);
+    phases(zero, {Phase::drag});
+    CHECK(zero.changes[0].tiltValid && sameAxes(sample(zero).axes, sample(missing).axes));
+    const auto lost = solved(6, 3, false, &tilt);
+    phases(lost, {Phase::up, Phase::depart});
+    CHECK(!lost.changes[1].tiltValid && !sample(lost).axes.pressure);
+    phases(solved(7, 4, true, nullptr), {Phase::arrive, Phase::hover});
+    const auto f = stylusFrame(8);
+    phases(m.panelFrame(8, {owner.epoch, 8}, f.data(), f.size(), nullptr), {Phase::depart});
+  }
 }
 
 static void testContinuousForce()
@@ -575,6 +630,7 @@ int main()
   testStylusFrame();
   testLostOutput();
   testOrigin();
+  testPortraitSolution();
   testContinuousForce();
   testTools();
   testExpiry();

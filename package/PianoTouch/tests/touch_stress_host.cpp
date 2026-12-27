@@ -618,7 +618,7 @@ void testPenInterleave()
     const auto burst = penfixture::stylusFrame(2);
     CHECK(r.poll(burst) == ReadResult::otherType && !r.out.count);
     CHECK(r.matrix->lastFrameNo == 1);   // the last finger frame, never +28 of a type-29 packet
-    const PenSolution position{2, {987, 765}, -40, 31, Tool::nib, true};
+    const PenSolution position{2, {987, 765}, -40, 31, Tool::nib, true, true};
     auto readPen = [&] {
       return pen.panelFrame(r.now, {7, r.now}, r.frame.data(), r.frame.size(), &position);
     };
