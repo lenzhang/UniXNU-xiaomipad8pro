@@ -52,17 +52,22 @@ fi
 
 # Each enable stands on its own. If a later enable fails, the first label
 # already belongs to the owner again. A cold launchd loads enabled jobs.
+pending=0
 result=0
 for label in "$main" "$extended"; do
     grep -qxF "$label" "$db/pending" || continue
     [ ! -f "$db/$label" ] || continue
     target=system/$label
     if has_state "$label" off; then
-        launchctl enable "$target"
+        if ! launchctl enable "$target"; then
+            pending=1
+            continue
+        fi
         snapshot
         if ! has_state "$label" on; then
             echo "$target did not enable" >&2
-            exit 1
+            pending=1
+            continue
         fi
     fi
     : > "$db/$label"
@@ -72,5 +77,6 @@ for label in "$main" "$extended"; do
         launchctl bootstrap system "$jobs/$label.plist" || result=1
     fi
 done
+[ "$pending" = 0 ] || exit 1
 mv -f "$db/pending" "$db/restored"
 exit "$result"

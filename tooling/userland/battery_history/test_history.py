@@ -211,6 +211,14 @@ class History(unittest.TestCase):
         self.assertFalse((self.db / 'restored').exists())
         self.assertFalse((self.base / 'history').exists())
 
+    def test_first_enable_error(self):
+        self.install([MAIN, EXT])
+        (self.base / ('fail-' + MAIN)).touch()
+        self.launch(False)
+        self.assertEqual(self.overrides.read_text().splitlines(), [f'{MAIN} disabled', f'{EXT} enabled'])
+        self.assertFalse((self.db / 'restored').exists())
+        self.assertTrue((self.base / ('loaded-' + EXT)).exists())
+
     def test_partial(self):
         self.install([MAIN, EXT])
         failure = self.base / ('fail-' + EXT)
