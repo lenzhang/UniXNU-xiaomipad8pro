@@ -477,10 +477,11 @@ struct DirectArgumentHandles {
         }
     }
 };
-static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDirectFunction* function)
+// `arguments` are a stage's bindings, nil when they are not known.
+static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NSArray<NAMDirectArgument*>* arguments)
 {
     auto result = std::make_shared<DirectArgumentHandles>();
-    for (NAMDirectArgument* argument in directFunctionStageReflection(function)) {
+    for (NAMDirectArgument* argument in arguments) {
         if (argument->binding.type != MTLBindingTypeBuffer || !argument->binding.used)
             continue;
         if (argument->binding.index >= native::buffer_slots) {
@@ -506,6 +507,11 @@ static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDir
     if (result->places.empty() && !result->pointers)
         result->incomplete = true;
     return result;
+}
+
+static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDirectFunction* function)
+{
+    return directArgumentHandles(directFunctionStageReflection(function));
 }
 
 static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePipelineDescriptor* descriptor)
