@@ -64,6 +64,14 @@ def piece(source, begin, end, head, first, tail):
     return f'{head}\n{{\n{first}{source[at:source.index(end, at)]}{tail}\n}}\n'
 
 
+def region(source, begin, end):
+    lines = source.split('\n')
+    first, last = ([i for i, line in enumerate(lines) if line.startswith(head)] for head in (begin, end))
+    if len(first) != 1 or len(last) != 1 or last[0] < first[0]:
+        raise SystemExit(f'latewifi_sources: "{begin}" .. "{end}" are on {len(first)} and {len(last)} lines, expected 1 and 1')
+    return '\n'.join(lines[first[0]:last[0]]) + '\n'
+
+
 def main():
     if len(sys.argv) not in (2, 3):
         raise SystemExit(__doc__)
