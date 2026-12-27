@@ -1,0 +1,52 @@
+{
+  "Realtek RTL8153 and RTL8156 Ethernet to CDC NCM": {
+    "entry": "com.apple.driver.usb.realtek8153patcher",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN26AppleUSBRealtek8153Patcher5probeEP9IOServicePi"]
+  },
+  "iPhone and iPad over USB": {
+    "entry": "com.apple.driver.usb.AppleUSBHostiOSDevice",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN21AppleUSBHostiOSDevice5startEP9IOService"]
+  },
+  "CDC ACM serial ports": {
+    "entry": "com.apple.driver.usb.cdc.acm",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN18AppleUSBACMControl5startEP9IOService", "__ZN15AppleUSBACMData5probeEP9IOServicePi"]
+  },
+  "USB serial family, the library of CDC ACM": {
+    "entry": "com.apple.driver.usb.serial",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN14AppleUSBSerial5startEP9IOService"]
+  },
+  "Magic accessories on a cable": {
+    "entry": "com.apple.driver.AppleUSBTopCaseDriver",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN24AppleUSBTopCaseHIDDriver11handleStartEP9IOService"]
+  },
+  "Magic Keyboard": {
+    "entry": "com.apple.driver.AppleHIDKeyboard",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN29AppleHIDKeyboardEventDriverV25startEP9IOService"]
+  },
+  "Magic Trackpad click": {
+    "entry": "com.apple.driver.AppleActuatorDriver",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN27AppleActuatorHIDEventDriver5startEP9IOService"]
+  },
+  "Magic Mouse and Trackpad of 2009 and 2010": {
+    "entry": "com.apple.driver.AppleBluetoothMultitouch",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN9BNBDevice11handleStartEP9IOService"]
+  },
+  "Bluetooth HID, the library of the 2009 Magic Mouse": {
+    "entry": "com.apple.driver.IOBluetoothHIDDriver",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN20IOBluetoothHIDDriver5probeEP9IOServicePi"]
+  },
+  "USB cameras, the kernel half": {
+    "entry": "com.apple.UVCService",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN10UVCService5startEP9IOService"]
+  }
+}

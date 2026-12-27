@@ -1,0 +1,21 @@
+yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent) is the reference for the accessories of USB and Bluetooth that the
+collection serves. Only bundle identifiers, matching conditions and the builder's rule were taken; no Apple bytes.
+
+Local file                                   Reference at the upstream commit
+------------------------------------------   ----------------------------------------------------------------------------
+kc_prelink.py (normalize_codeless)           tools/build-support/kc/kc-build.py, absorbed in
+                                             112d588a637be2545642ec46a71069056cfc13a7: a bundle without an executable stays
+                                             in the prelink list as long as its libraries do. Here it loses XNU's
+                                             kOSKextCodelessKextLoadAddr first, which our pruning reads as an executable.
+kc-keep.txt (integration hunk)               kernel/config/desktop-kc-keep.txt:
+  usb.realtek8153patcher                       30bb1c108702ad613ccabbdc316d0caca78ae8d4
+  usb.AppleUSBHostiOSDevice, usb.cdc.acm       9fb6032e030a69d3b559a2c3b040f2562b8d1465
+  AppleUSBTopCaseDriver                        a804b66d30425a994da83389f9c4c50c92852183
+  AppleHIDKeyboard                             486d3fd8889ea39ae253990e6acf80638c929350
+  AppleBluetoothMultitouch                     394a018ac5452c9144d7bca40e3112d413b240ca
+  AppleActuatorDriver, com.apple.UVCService    e7c68effaef20b24e9d32bfd89d5e4f9a0931b43
+../k27/check-usbhost-stack.py                our own check; what it asks for follows the commits above
+accessory-fileset-features.json              our own; symbol names of the 26C5035r collection
+
+Not taken: the move of kept code out of the kernel's segments (219fb8a00085abcf02b72681a257bc5d669542b9). None of these
+extensions lies under our kernel.
