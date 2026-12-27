@@ -268,6 +268,12 @@ first request of a configuration is computed by the CPU child (`because=its conf
 read and built; the next ones run on the DSP. Six graphs of one program are held; the four configurations asked for last are read
 again when the program is loaded the next time. An Espresso network with several configurations stays on the CPU.
 
+A configuration's steady run time is measured on each side: the CPU child's first-load run (while its graph is read and
+built) and the DSP's first run (after the background build). When both are measured and the CPU is faster by more than 10 ms and
+by at least a quarter (`cpu_ms * 4 <= dsp_ms * 3`), its later requests go to the CPU child, and one log line says so:
+`route id=... procedure=N name=... to=cpu cpu_ms=X dsp_ms=Y`. Otherwise, and while the CPU's time is not yet measured, the DSP
+stays the default.
+
 By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the session and its proof alone.
 
 ## 8. Tests

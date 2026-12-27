@@ -5,8 +5,9 @@
 // then, so its inputs can be read again when a child is lost.
 //
 // Where a request runs: on the DSP when our translation covers the program and the session is up, else in the CPU child
-// for proven programs. A program whose run did not come back from there is run once more, alone, in the second CPU child,
-// which also makes every first run: a file that brings the runtime down does so among other unproven files only.
+// for proven programs; and in the CPU child for a procedure whose measured CPU run is clearly faster than its measured DSP
+// run. A program whose run did not come back from there is run once more, alone, in the second CPU child, which also makes
+// every first run: a file that brings the runtime down does so among other unproven files only.
 #include "anecore.h"
 
 #include <stdarg.h>
@@ -60,6 +61,8 @@ typedef struct {
     AWProgram *cpu, *alone;
     int first_in, first_out;         // its first symbols
     AWHold hold;                     // failures in this procedure alone (its own proven-child program)
+    double cpu_ms, dsp_ms;           // steady time of a run on each side, measured; 0 = not measured yet
+    int prefer_cpu;                  // both measured and the CPU clearly faster: its requests go to the CPU child
     AGGraph *graph;                  // our own reading, for the DSP. NULL: the CPU computes it
     int *graph_in, *graph_out;       // graph port of each tensor
     AWProgram *dsp;                  // NULL without a DSP or a graph
@@ -106,6 +109,7 @@ typedef struct Work {
     AHSurface *map;                  // inputs, then outputs, in the request's order
     int *port, n_in, n_out;          // the tensor of each
     int no_wait;
+    int first_cpu;                   // a configuration's first-load request: the CPU ran it while its graph is translated
     uint64_t callback, refcon;
     int stage;
     char because[200];
@@ -977,6 +981,26 @@ static int self_check(AHCore *c, Work *w, int place)
 }
 #endif
 
+// A run's steady time (not a build's) on the side that computed it. The CPU's is the first-load run of a configuration
+// (while its graph is read and built); the DSP's is its first run after the background build. When both are measured and
+// the CPU is faster by more than 10 ms and by at least a quarter (cpu <= 3/4 of dsp), later requests of this procedure go
+// to the CPU child; one line in the log gives both times. Until then, and whenever the DSP is faster or tied, it stays the
+// default.
+static void measured(AHCore *c, Work *w, double seconds)
+{
+    Program *p = w->p;
+    Procedure *q = &p->proc[w->proc];
+    if (q->prefer_cpu || !(seconds > 0)) return;
+    const double ms = seconds * 1e3;
+    if (w->stage == kTryDSP) q->dsp_ms = ms;
+    else if (w->stage == kTryCPU && w->first_cpu) q->cpu_ms = ms;
+    else return;
+    if (q->cpu_ms > 0 && q->dsp_ms > q->cpu_ms + 10 && q->cpu_ms * 4 <= q->dsp_ms * 3) {
+        q->prefer_cpu = 1;
+        say(c, "route id=%.16s procedure=%d name=%.100s to=cpu cpu_ms=%.2f dsp_ms=%.2f", c->route[p->route].cache_id, w->proc, p->ports.proc[w->proc].name, q->cpu_ms, q->dsp_ms);
+    }
+}
+
 static void ran(AWCall *call, int result, const char *text)
 {
     Work *w = (Work *)call;
@@ -984,6 +1008,7 @@ static void ran(AWCall *call, int result, const char *text)
     Route *rt = &c->route[w->p->route];
     int place = w->stage == kTryDSP ? kDSP : kCPU;
     if (result == kAWGood) {
+        measured(c, w, w->call.seconds);
         if (!w->open) { end_request(c, w, kAneOK, place, ""); return; }
 #ifdef PIANO_ANE_SELFCHECK
         if (self_check(c, w, place)) return;
@@ -1029,6 +1054,7 @@ static void next_stage(AHCore *c, Work *w)
     if (!w->open) w->stage = kNoMore;                          // nobody waits for it
     if (w->stage == kTryDSP && p->folder && !q->dsp) {         // its first request runs on the CPU, the next ones find the graph
         translate(c, p, w->proc);
+        w->first_cpu = 1;
         snprintf(w->because, sizeof w->because, "%s", q->because[0] ? q->because : q->asked ? "its configuration is being translated" : "not translated: too many configurations in use");
     }
     for (; w->stage < kNoMore; w->stage++) {
@@ -1090,6 +1116,7 @@ static void request(AHCore *c, const AHRequest *r)
     }
     p->proc[proc].used = ++p->uses;
     if (p->folder) remember(&c->route[p->route], (int)proc);
+    w->stage = p->proc[proc].prefer_cpu ? kTryCPU : kTryDSP;      // the DSP unless the hands-on measurement chose the CPU
     next_stage(c, w);
     return;
 refused:

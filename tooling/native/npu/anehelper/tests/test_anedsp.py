@@ -68,11 +68,12 @@ class Served(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         t = Path(cls.tmp.name)
-        cls.exe, cls.child, cls.product = (str(t / n) for n in ("anecore_sim", "child", "product_child"))
+        cls.exe, cls.child, cls.product, cls.timed_child = (str(t / n) for n in ("anecore_sim", "child", "product_child", "timed_child"))
         hostbuild.build(t / "piano-ane-cpu", hostbuild.CPU_CHILD, include=hostbuild.INJECT)
         hostbuild.build(cls.exe, ("tests/anecore_sim.c",) + hostbuild.CORE)
         hostbuild.build(cls.child, hostbuild.DSP_CHILD, include=hostbuild.INJECT)
         hostbuild.build(cls.product, hostbuild.DSP_CHILD)
+        hostbuild.build(cls.timed_child, ("tests/anechild_timed.c",))
         # The worst of both kinds of children: the DSP child is started in every one of these runs too.
         cls.pace = cls.measure(ANECORE_SIM_DSP=cls.child)
         cls.cpu, cls.dsp = (cls.reference(d) for d in (False, True))
@@ -142,17 +143,17 @@ class Served(unittest.TestCase):
         return x, out
 
     def test_a_configuration_is_translated_when_it_is_asked_for(self):
-        """The first request of a configuration has its answer from the CPU, the next ones from the DSP; a program created
+        """The first request of a configuration has its answer from the CPU, the next one from the DSP; a program created
         later has the configuration that was used ready before its first request."""
         with tempfile.TemporaryDirectory() as d:
-            x, out = self.configurations(d, (8, 16), 3, ANECORE_SIM_PROCEDURE="1", ANECORE_SIM_UNTIL="dsp:programs=1 ", again="dsp:builds=2 ")
+            x, out = self.configurations(d, (8, 16), 2, ANECORE_SIM_PROCEDURE="1", ANECORE_SIM_UNTIL="dsp:programs=1 ", again="dsp:builds=2 ")
             self.assertRegex(out, r"ran=cpu procedure=1 name=main_ane_16 .* because=its configuration is being translated\n")
             self.assertRegex(out, r"ran=dsp procedure=1 name=main_ane_16 ")
-            self.assertRegex(out, r" dsp=2/[\d.]+ cpu=1/")
+            self.assertRegex(out, r" dsp=1/[\d.]+ cpu=1/")
             self.assertRegex(out, r"(?m)^dsp state=up starts=1 lost=0 builds=2 runs=\d+ ")
             got = struct.unpack("<128f", (Path(d) / "out" / "y.f32").read_bytes())
-            for a, b in zip(got, x):                                     # the last round's inputs are 1 + 2/8 times x
-                self.assertAlmostEqual(a, 2 * 1.25 * b, delta=0.01 * max(1, abs(2.5 * b)))
+            for a, b in zip(got, x):                                     # the last round's inputs are 1 + 1/8 times x
+                self.assertAlmostEqual(a, 2 * 1.125 * b, delta=0.01 * max(1, abs(2.25 * b)))
 
     def test_only_the_configurations_in_use_are_held(self):
         """Eight configurations in turn, three times: six graphs are held, and every answer is right all the same."""
@@ -165,10 +166,10 @@ class Served(unittest.TestCase):
                 gain = 1 + (16 + k) / 8
                 for a, b in zip(got, x):
                     self.assertAlmostEqual(a, 2 * gain * b, delta=0.01 * max(1, abs(2 * gain * b)))
-            # Six in turn fit: after the first round of each the DSP computes them all.
+            # Six in turn fit: each graph is translated for its first request and the DSP computes its second.
         with tempfile.TemporaryDirectory() as d:
-            _, out = self.configurations(d, widths[:6], 18, ANECORE_SIM_SHARE="6", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ")
-            self.assertRegex(out, r" dsp=12/[\d.]+ cpu=6/")
+            _, out = self.configurations(d, widths[:6], 12, ANECORE_SIM_SHARE="6", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ")
+            self.assertRegex(out, r" dsp=6/[\d.]+ cpu=6/")
 
     def test_a_configuration_that_is_not_translated(self):
         """Its requests stay on the CPU, and it is read once."""
@@ -176,6 +177,69 @@ class Served(unittest.TestCase):
             _, out = self.configurations(d, (8, 16), 3, ANECORE_SIM_PROCEDURE="1", ANECORE_SIM_UNTIL="files:busy=0 waiting=0 ", model={"first": "sin(x = x)"})
             self.assertRegex(out, r" dsp=0/[\d.]+ cpu=3/")
             self.assertIn("cpu_because=not translated: operation sin is not served", out)
+
+    # ---- the CPU child is chosen for a configuration when its measured steady run is clearly faster
+
+    def steady(self, cpu_ms, dsp_ms, build_ms=0, rounds=4, procedure=1, single=False):
+        """Rounds with the timed child: a build sleeps build_ms, a run sleeps cpu_ms in the CPU child or dsp_ms in the DSP
+        child, and each reports the time it slept. Returns the simulator's text."""
+        with tempfile.TemporaryDirectory() as d:
+            if single:
+                cid, x, extra = self.layout(d, extra=two_stages, network=network()), X, {}
+            else:
+                widths = (8, 16)
+                cid = core.Core.flex_program(self, d, widths)[0]
+                x = [0.25 * (i % 61) - 7 for i in range(8 * widths[procedure])]
+                extra = {"ANECORE_SIM_PROCEDURE": str(procedure), "ANECORE_SIM_UNTIL": "dsp:programs=1 "}
+            out = self.sim(d, cid, "ok", x, ANECORE_SIM_DSP=self.timed_child, ANECORE_SIM_CPU=self.timed_child,
+                           ANECORE_SIM_ROUNDS=str(rounds), ANECORE_SIM_PATIENCE="%.0f" % self.pace.wait(120, 6),
+                           ANECORE_SIM_SET="dsp_limit_s=%g" % self.pace.limit(3),
+                           ANE_CHILD_CPU_MS=str(cpu_ms), ANE_CHILD_DSP_MS=str(dsp_ms), ANE_CHILD_BUILD_MS=str(build_ms), **extra)
+        self.assertEqual(len(re.findall(r"(?m)^round=\d+ client=\d+ status=0x0 ", out)), rounds, out)
+        self.assertIn("surfaces still_mapped=0", out)
+        self.assertTrue(out.rstrip().endswith(CLEAN), out[-1500:])
+        return out
+
+    def ran_by(self, out, procedure=1, name="main_ane_16"):
+        return re.findall(r"(?m)^request .* ran=(cpu|dsp) procedure=%d name=%s " % (procedure, name), out)
+
+    def test_a_quicker_cpu_takes_the_configuration(self):
+        """The CPU's first run (37 ms) against the DSP's (69 ms): every later request of that configuration runs on the
+        CPU child, and the log gives both measured times once. (36 and 48: at the ratio's bound it still qualifies.)"""
+        for cpu_ms, dsp_ms in ((37, 69), (36, 48)):
+            with self.subTest(cpu_ms=cpu_ms, dsp_ms=dsp_ms):
+                out = self.steady(cpu_ms, dsp_ms)
+                self.assertEqual(self.ran_by(out), ["cpu", "dsp", "cpu", "cpu"], out)
+                self.assertRegex(out, r" dsp=1/[\d.]+ cpu=3/")
+                self.assertEqual(re.findall(r"(?m)^route id=\S+ procedure=1 name=main_ane_16 to=cpu cpu_ms=([\d.]+) dsp_ms=([\d.]+)$", out),
+                                 [("%.2f" % cpu_ms, "%.2f" % dsp_ms)], out)
+                self.assertRegex(out, r"ran=cpu procedure=1 name=main_ane_16 compute_ms=" + re.escape("%.2f" % cpu_ms) + " ")
+
+    def test_the_dsp_stays_when_it_is_faster(self):
+        """The CPU's run (37 ms) is slower than the DSP's (11 ms), and the DSP's build took 200 ms: the warm build is not
+        a run, and every request after the first translation stays on the DSP."""
+        out = self.steady(37, 11, build_ms=200)
+        self.assertEqual(self.ran_by(out), ["cpu", "dsp", "dsp", "dsp"], out)
+        self.assertRegex(out, r" dsp=3/[\d.]+ cpu=1/")
+        self.assertNotIn("route id=", out)
+
+    def test_a_marginal_difference_keeps_the_dsp(self):
+        """Faster by 9 ms (the quarter met); faster by 11 ms with less than a quarter (100 against 111); faster by exactly
+        10 ms (30 against 40, not more than 10): the DSP stays."""
+        for cpu_ms, dsp_ms in ((20, 29), (100, 111), (30, 40)):
+            with self.subTest(cpu_ms=cpu_ms, dsp_ms=dsp_ms):
+                out = self.steady(cpu_ms, dsp_ms)
+                self.assertEqual(self.ran_by(out), ["cpu", "dsp", "dsp", "dsp"], out)
+                self.assertRegex(out, r" dsp=3/[\d.]+ cpu=1/")
+                self.assertNotIn("route id=", out)
+
+    def test_without_a_cpu_run_the_dsp_stays(self):
+        """A program of one configuration: its requests go to the DSP, so the CPU's time is never measured; the DSP stays
+        however slow its run (200 ms, the CPU would say 1 ms)."""
+        out = self.steady(1, 200, rounds=3, procedure=0, single=True)
+        self.assertEqual(self.ran_by(out, 0, "net"), ["dsp", "dsp", "dsp"], out)
+        self.assertRegex(out, r" dsp=3/[\d.]+ cpu=0/")
+        self.assertNotIn("route id=", out)
 
     def test_the_two_executors_can_be_told_apart(self):
         for a, b in zip(self.cpu, self.dsp):
