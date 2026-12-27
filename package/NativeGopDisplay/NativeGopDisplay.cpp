@@ -920,7 +920,7 @@ private:
                                   const gopdirect::Surface *);
     uint32_t __attribute__((noinline)) callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr,
                                                    bool *cursorVisible = nullptr);
-    uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
+    uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *, bool &);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
     bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
     bool runVideoJob(const Job &, bool covered, bool &shown);
@@ -4892,7 +4892,7 @@ bool NativeGopDisplay::compressedFlip(IOSurface *base, PianoDpuFlipRequest &line
                    ioSurfaceUnlockSeed(surface)};
         u.producerComplete = true;
         if (cursor) IOLockLock(gCursorPlaneLock);
-        const IOReturn status = (!cursor || cursorPlaneEnabled()) ?
+        const IOReturn status = (!cursor || (cursorPlaneEnabled() && !__atomic_load_n(&fCursorDisplayOff, __ATOMIC_ACQUIRE))) ?
             fDpu->callPlatformFunction(fDpuFlipSymbol, false, &u, reinterpret_cast<void *>(kPianoDpuFlipUbwc),
                                        cursor, reinterpret_cast<void *>(fSwapTimeline->fenceObservedUs)) : kIOReturnNotReady;
         if (cursor) IOLockUnlock(gCursorPlaneLock);
@@ -5237,9 +5237,21 @@ void NativeGopDisplay::registerFlipTrace()
            unsigned(sizeof(Entry)));
 }
 
-uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const Job &job, IOSurface *glyph)
+uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const Job &job, IOSurface *glyph, bool &converted)
 {
+    // The producer lease already covers this revision. Hold it over the
+    // transfer, then release it if only the independent product is scanned.
+    auto *base = static_cast<IOSurface *>(request.flip.surface);
+    const bool offer = !fDirectNeedsShadow && ioSurfacePixelFormat(base) == gopcompose::kFormatBGRALossless &&
+                       __atomic_load_n(&fGpuPresenterActive, __ATOMIC_ACQUIRE) && findFlipService();
+    fSwapTimeline->conversionStale = false;
     if (!glyph) {
+        if (offer && !fCursorPlaneShown) {
+            converted = compressedFlip(base, request.flip);
+            if (converted) return kPianoDpuFlipShown;
+            if (fSwapTimeline->conversionStale) return kPianoDpuFlipStale;
+            if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE)) return kPianoDpuFlipIndeterminate;
+        }
         const auto result = callDirect(request);
         if (result == kPianoDpuFlipShown) fCursorPlaneShown = false;
         return result;
@@ -5254,10 +5266,31 @@ uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const
     auto *memory = fillCursorGlyph(cursor, glyph, overlay);
     uint32_t result = kPianoDpuFlipCursorRefused;
     if (memory && memory == job.scanout[1].memory && cursor.glyphSeed == job.scanout[1].seed) {
-        IOLockLock(gCursorPlaneLock);
-        if (cursorPlaneEnabled() && !__atomic_load_n(&fCursorDisplayOff, __ATOMIC_ACQUIRE))
-            result = callDirect(request, &cursor);
-        IOLockUnlock(gCursorPlaneLock);
+        if (offer) {
+            cursor.frame = request.flip;
+            cursor.frame.size = sizeof cursor;
+            cursor.flipFrame = cursor.producerComplete = true;
+            converted = compressedFlip(base, cursor.frame, &cursor);
+            if (converted) {
+                request.flip = cursor.frame;
+                result = kPianoDpuFlipShown;
+            } else {
+                cursor.flipFrame = cursor.producerComplete = false;
+                cursor.frame = {};
+            }
+        }
+        if (!converted) {
+            if (fSwapTimeline->conversionStale)
+                result = kPianoDpuFlipStale;
+            else if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE))
+                result = kPianoDpuFlipIndeterminate;
+            else {
+                IOLockLock(gCursorPlaneLock);
+                if (cursorPlaneEnabled() && !__atomic_load_n(&fCursorDisplayOff, __ATOMIC_ACQUIRE))
+                    result = callDirect(request, &cursor);
+                IOLockUnlock(gCursorPlaneLock);
+            }
+        }
     }
     OSSafeReleaseNULL(memory);
     if (result == kPianoDpuFlipShown)
@@ -6557,6 +6590,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                 request.producer = job.scanout[0].producer;
                 IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
                 // The producer's retained lease covers this backing, seed and fence.
+                bool converted = false;
                 const auto outcome = leasedHandoff(job.scanoutActive, job.scanoutChanged, layer,
                     [&] {
                         leasePixels = &s;
@@ -6581,12 +6615,24 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                     }, [&] {
                         fillRgbFlip(request.flip, s, bgraFetchFormat(s, lossless));
                         __atomic_store_n(&fDirectMayFetch, true, __ATOMIC_RELEASE);
-                        return callDirectFrame(request, job, job.scanoutActive & 2u ? cursor : nullptr);
+                        return callDirectFrame(request, job, job.scanoutActive & 2u ? cursor : nullptr, converted);
                     }, lossless, admitCursor);
                 refusal = outcome.refusal;
                 const auto result = outcome.result;
                 if (request.lease) {
                     auto *lease = static_cast<OSObject *>(request.lease);
+                    if (converted) {
+                        lease->release();
+                        __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
+                        fDirectAwaitingBase = false;
+                        fPanel = {};
+                        fPanel.flipped = flipped = true;
+                        if (shown) *shown = true;
+                        if (job.scanoutActive & 2u) ++fLosslessFlips;
+                        ++fFlips;
+                        noteJobFence(job, true);
+                        return true;
+                    }
                     if (result == kPianoDpuFlipShown) {
                         auto *object = reinterpret_cast<OSObject *>(base);
                         object->retain();
@@ -6727,6 +6773,8 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool covered, bool &shown)
     if (!restoreScaled() || (fPanel.flipped && !dpuFlip(nullptr, &fSwapTimeline->fallbackFlip)))
         return false;
     shown = true;
+    fPanel.flipped = false;
+    fDirectAwaitingBase = false;
     noteJobFence(job, covered);
     gopcompose::commitJob(fPanel, plan, false, onPanel);
     __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
