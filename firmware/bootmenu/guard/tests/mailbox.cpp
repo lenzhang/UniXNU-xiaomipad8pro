@@ -34,4 +34,16 @@ int main()
     assert(m.next(STAGE0_ID_MENU,store,write)==EROFS && m.next(-1,store,write)==EROFS);
     boot_guard_load(&io,&state);
     assert(seq==state.sequence && byte==piano_bootflag_encode(0,1));
+
+    // A device tree without the inventory (older than this kernel): no journal, installed 0. The OS, menu and fastboot
+    // requests are refused, so no shutdown writes the flag either. Clear and the updater's once-maintenance work as before N16.
+    PianoMailbox old;
+    unsigned written=0, flag=0;
+    auto none = [](int) { return ENODEV; };
+    auto count = [&](int r) { ++written; return piano_bootflag_apply(flag,r,&flag); };
+    for (int id = STAGE0_ID_MACOS; id <= STAGE0_ID_FASTBOOT; ++id)
+        assert(old.next(int(id),none,count));
+    assert(!written && !erhai_boot_clear_on_poweroff(old.pending));
+    assert(!old.apply(PIANO_REQ_ONCE_MAINT,0,none,count) && flag==piano_bootflag_encode(PIANO_ONCE_F_MAINT,0));
+    assert(!old.apply(PIANO_REQ_ONCE_CLEAR,0,none,count) && !(flag & 0xfu));
 }
