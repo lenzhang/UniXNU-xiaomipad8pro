@@ -64,10 +64,10 @@ static void testReference()
     PenPosition p;
     const Expected &e = kReference[f];
     const bool ok = solver.process(frames[f].view(), p);
-    const bool match = ok && p.active == bool(e.active) && p.tilt == bool(e.tilt) && p.x == e.x && p.y == e.y && p.tiltX == e.tiltX &&
-                       p.tiltY == e.tiltY;
+    const bool match = ok && p.active == bool(e.active) && p.tilt == bool(e.tilt) && p.x == e.x && p.y == e.y && p.leanY == e.tiltX &&
+                       p.leanX == e.tiltY;
     if (!match && !wrong++)
-      std::printf("frame %u: %d %d %d,%d %d,%d; the reference %d %d %d,%d %d,%d\n", f, p.active, p.tilt, p.x, p.y, p.tiltX, p.tiltY,
+      std::printf("frame %u: %d %d %d,%d %d,%d; the reference %d %d %d,%d %d,%d\n", f, p.active, p.tilt, p.x, p.y, p.leanY, p.leanX,
                   e.active, e.tilt, e.x, e.y, e.tiltX, e.tiltY);
     active += p.active;
     tilted += p.tilt;
@@ -85,10 +85,10 @@ static void testMeaning()
   PenPosition p;
   for (int i = 0; i < 20; ++i) CHECK(solver.process(pen(1000, 1500, 0, 60, 4000, 2500, 0, random).view(), p) && p.active && p.tilt);
   CHECK(std::abs(p.x - 100000) < 1500 && std::abs(p.y - 150000) < 1500);
-  CHECK(p.tiltX > 10 && std::abs(p.tiltY) < 5);
+  CHECK(p.leanY > 10 && std::abs(p.leanX) < 5);
   solver.reset();
   for (int i = 0; i < 20; ++i) CHECK(solver.process(pen(1000, 1500, -60, 0, 4000, 2500, 0, random).view(), p) && p.active);
-  CHECK(p.tiltY < -10 && std::abs(p.tiltX) < 5);
+  CHECK(p.leanX < -10 && std::abs(p.leanY) < 5);
   CHECK(solver.process(Planes{}.view(), p) && !p.active && !p.tilt);
 }
 
@@ -104,7 +104,7 @@ static void testOverflow()
   for (int32_t &at : panel.mapping_60) at += 30000000;   // x 100 units is past 2^31
   CHECK(!solver.process(frame.view(), p) && !p.active);
   panel = kCalibration;
-  CHECK(solver.process(beside.view(), p) && p.active && p.x == first.x && p.y == first.y && p.tiltX == first.tiltX);
+  CHECK(solver.process(beside.view(), p) && p.active && p.x == first.x && p.y == first.y && p.leanY == first.leanY);
 }
 
 int main()

@@ -78,6 +78,33 @@ with tempfile.TemporaryDirectory() as tmp:
     bad(lambda d: d['calibration']['row_map'].__setitem__(0, -1), 'negative position')
     bad(lambda d: d['calibration']['row_map'].__setitem__(0, 1.5), 'non-integer position')
     bad(lambda d: d.update(invert_y=1), 'invert_y not a boolean')
+    # The pen's section: carried field by field in PenCalibration's order; without a usable one the fingers' calibration stays.
+    check(gen.load_pen(HERE / 'synthetic-calibration.json') is None, 'no pen section')
+    check('kSyntheticPenCalibrationPresent = false;' in text and 'kSyntheticPenCalibration = {};' in text, 'header without a pen')
+    pen = {key: list(range(7, 7 + 53 * count, 53)) if key.startswith('mapping') else list(range(count)) if count > 1 else number
+           for number, (key, count) in enumerate(gen.PEN_FIELDS, 3)}
+    pen.update(calibration_enabled=True, edge_40_left=-5)
+    got = gen.load_pen(write(dict(synthetic, m80p=pen)))
+    line = gen.header(cal, '7186ba60', 'kSynthetic', 'test', -1, got).split('kSyntheticPenCalibration = {', 1)[1]
+    check(line.startswith('3, {7, 60,') and '{0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4, 5}, true, 9, 10, 11, 12, -5, 14,' in line and
+          line.split('};')[0].endswith('25, 26, 27, 28, 29'), 'header with a pen')
+
+    def bad_pen(change, why):
+        doc = dict(synthetic, m80p=dict(pen, **change))
+        try:
+            gen.load_pen(write(doc))
+            check(False, f'invalid pen accepted: {why}')
+        except ValueError:
+            check(gen.load(write(doc))['row_map'] == cal['row_map'], f'fingers beside a pen with {why}')
+
+    bad_pen({'mapping_40': pen['mapping_40'][:-1]}, 'a short map')
+    bad_pen({'mapping_60': pen['mapping_60'][:-1] + [3200]}, 'a node past the panel')
+    bad_pen({'tilt_angles': [0, 1, 1, 3, 4, 5]}, 'angles that do not grow')
+    bad_pen({'coordinate_differences': [1, 2, 3, 4, 5, 6]}, 'differences not from 0')
+    bad_pen({'tip_slope_60': 16}, 'a slope of 16')
+    bad_pen({'calibration_enabled': 1}, 'a number for a flag')
+    bad_pen({'kalman_q_min': 0}, 'a zero divisor')
+    bad_pen({'move_lock_dis': None}, 'a missing number')
     doc = copy.deepcopy(synthetic)
     doc['invert_y'] = True
     check(gen.load(write(doc))['invert_y'] == 1, 'invert_y override')
@@ -103,4 +130,4 @@ else:
 if failures:
     print(f'calibration generator tests: {failures} FAILED')
     sys.exit(1)
-print('PASS: calibration generator (synthetic, 13 invalid kinds, fallback header, the Y override)')
+print('PASS: calibration generator (synthetic, 13 invalid kinds, fallback header, the Y override, the pen and 8 invalid kinds of it)')

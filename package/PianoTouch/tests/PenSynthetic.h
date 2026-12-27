@@ -42,7 +42,6 @@ constexpr PenCalibration makeCalibration()
   return c;
 }
 inline constexpr PenCalibration kCalibration = makeCalibration();
-static_assert(penCalibrationValid(kCalibration));
 
 struct Planes {
   int16_t tip40[480] = {}, tip60[480] = {}, ring40[480] = {}, ring60[480] = {};

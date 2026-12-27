@@ -18,7 +18,8 @@ constexpr unsigned kPenNodes40 = 40, kPenNodes60 = 60;      // the portrait x an
 constexpr unsigned kPenLines40 = 12, kPenLines60 = 8;       // the scan groups across each
 constexpr int32_t kPenPixels40 = 2136, kPenPixels60 = 3200;
 
-// The M80p's section of the panel's configuration, field by field as the reference's calibration file names them.
+// The M80p's section of the panel's configuration, field by field as the reference's calibration file names them, checked by
+// tooling/k27/gen-touch-calibration.py as the reference checks it.
 struct PenCalibration {
   int32_t coordinate_resolution;
   int32_t mapping_40[kPenNodes40], mapping_60[kPenNodes60];
@@ -33,23 +34,6 @@ struct PenCalibration {
   int32_t first_lock_dis, stable_lock_dis, move_lock_dis;
 };
 
-template <unsigned N> constexpr bool penIncreasing(const int32_t (&v)[N])
-{
-  for (unsigned i = 1; i < N; ++i)
-    if (v[i] <= v[i - 1]) return false;
-  return true;
-}
-// The reference's validate(), checked when the build embeds a calibration.
-constexpr bool penCalibrationValid(const PenCalibration &c)
-{
-  return c.coordinate_resolution > 0 && penIncreasing(c.mapping_40) && penIncreasing(c.mapping_60) && c.mapping_40[0] >= 0 &&
-         c.mapping_40[kPenNodes40 - 1] < kPenPixels40 && c.mapping_60[0] >= 0 && c.mapping_60[kPenNodes60 - 1] < kPenPixels60 &&
-         !c.coordinate_differences[0] && !c.tilt_angles[0] && penIncreasing(c.coordinate_differences) && penIncreasing(c.tilt_angles) &&
-         c.calibration_threshold >= 0 && c.calibration_rate > 0 && c.tip_slope_40 > 0 && c.tip_slope_40 < 16 && c.tip_slope_60 > 0 &&
-         c.tip_slope_60 < 16 && c.up_threshold > 0 && c.ring_threshold > 0 && c.kalman_q_min > 0 && c.kalman_q_max > 0 &&
-         c.kalman_lambda_min > 0 && c.kalman_lambda_max > 0;
-}
-
 // One frame's planes: tip40 and ring40 are 40 nodes of 12 scan groups each, tip60 and ring60 8 scan groups of 60 nodes each.
 struct PenPlanes {
   const int16_t *tip40, *tip60, *ring40, *ring60;
@@ -60,7 +44,7 @@ struct PenPlanes {
 struct PenPosition {
   bool active = false, tilt = false;
   int32_t x = 0, y = 0;            // portrait, in 1 / coordinate_resolution pixels
-  int32_t tiltX = 0, tiltY = 0;    // portrait, degrees
+  int32_t leanX = 0, leanY = 0;    // degrees: to which side of the tip the ring is along x and y (the reference's tilt_y and tilt_x)
 };
 
 class PenSolver {
@@ -425,8 +409,8 @@ private:
     d.initialized = true;
     out.x = calibrateTip(out.x, d.x);
     out.y = calibrateTip(out.y, d.y);
-    out.tiltX = tiltOf(d.y, false);
-    out.tiltY = tiltOf(d.x, true);
+    out.leanY = tiltOf(d.y, false);
+    out.leanX = tiltOf(d.x, true);
     d.previousX = d.x;
     d.previousY = d.y;
   }
@@ -573,10 +557,10 @@ private:
     out.x = at.x;
     out.y = at.y;
     if (!tilted) return;
-    const Point angle = follow(tiltFollower, kalman(tiltKalman, {out.tiltY, out.tiltX}, processDivisor, covarianceDivisor), true,
+    const Point angle = follow(tiltFollower, kalman(tiltKalman, {out.leanX, out.leanY}, processDivisor, covarianceDivisor), true,
                                special, rate);
-    out.tiltY = angle.x;
-    out.tiltX = angle.y;
+    out.leanX = angle.x;
+    out.leanY = angle.y;
   }
 };
 
