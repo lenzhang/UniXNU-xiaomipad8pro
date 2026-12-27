@@ -801,7 +801,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     if (eventControl_[d]) {
       auto &ds = sched_.domains[d];
       schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
-        target = schedTarget(sched_, ds, schedutil::Policy{g.floorLevel(), ceiling, true, 0}, mach_absolute_time());
+        target = schedTarget(sched_, ds, schedutil::Policy{g.floorLevel(), ceiling, true}, mach_absolute_time());
       });
       g.setLevel(target);
     }
