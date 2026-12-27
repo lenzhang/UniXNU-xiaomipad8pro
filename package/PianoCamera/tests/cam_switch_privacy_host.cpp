@@ -403,9 +403,13 @@ void testModes()
   }
 
   assert(kDiscoveryOrder.front() == kPianoCameraFront && kDiscoveryOrder.back() == kPianoCameraRear);
-  assert(kPianoNativeFps == 15);
-  assert(supportsMode(kPianoCameraFront, {0, Format::bgra, 816, 459, 15, 3264}));
-  assert(supportsMode(kPianoCameraRear, {0, Format::bgra, 1020, 768, 15, 4080}));
+  // The native picture is offered at the sensor's own rate, and at slower ones a client asks for.
+  assert(kPianoNativeFps == 30);
+  for (int32_t fps : {15, 30}) {
+    assert(supportsMode(kPianoCameraFront, {0, Format::bgra, 816, 459, fps, 3264}));
+    assert(supportsMode(kPianoCameraRear, {0, Format::bgra, 1020, 768, fps, 4080}));
+  }
+  assert(!supportsMode(kPianoCameraFront, {0, Format::bgra, 816, 459, 31, 3264}));
   assert(supportsMode(kPianoCameraFront, {1, Format::video420, 640, 480, 30, 640}));
 
   PianoIspLayout isp{};

@@ -214,7 +214,7 @@ void videoRangeContract()
   assert(!pianoOutputBGRAto420v(&sentinel, 816, 459, 3264, &sentinel, 816, &sentinel, 816));
   assert(sentinel == 0xa5);
   assert(pianoOutputDurationValid(1, 1001, 30000));
-  assert(!pianoOutputDurationValid(0, 1001, 30000));
+  assert(pianoOutputDurationValid(0, 1001, 30000) && !pianoOutputDurationValid(0, 1, 31));
   assert(!pianoOutputDurationValid(1, INT64_MAX, INT32_MAX));
   assert(!pianoOutputDurationValid(1, 1, INT32_MAX));
   assert(!pianoOutputSourceFresh(UINT64_MAX, UINT64_MAX - PIANO_OUTPUT_MAX_SOURCE_AGE_NS - 1));
