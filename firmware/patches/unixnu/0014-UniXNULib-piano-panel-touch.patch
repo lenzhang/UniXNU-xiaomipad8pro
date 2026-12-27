@@ -1,0 +1,15 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -42,6 +42,11 @@
+   PianoPicker/piano_tools_logic.h
+   PianoPicker/uefi_picker_record.c
+   PianoPicker/uefi_picker_record.h
++  PianoPicker/touch/pointer.h
++  PianoPicker/touch/pointer.c
++  PianoPicker/touch/controller.h
++  PianoPicker/touch/panel_controller.S
++  PianoPicker/touch/panel_bus.S
+   Toml.c
+   Ui.c
+   Volume.c
