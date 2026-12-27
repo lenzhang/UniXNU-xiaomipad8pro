@@ -140,6 +140,71 @@ class AirPlay420Tests(unittest.TestCase):
                 self.assertEqual(prefs.read_bytes(), merged)
                 self.assertEqual(prefs.stat().st_mtime_ns, mtime)
 
+    def observe(self, log, *args, prefs=None, log_status=0, state='encoder_direct_inputs 90 encoder_staged_inputs 3\nall hw 1\n'):
+        """Run --observe with every tool it calls replaced; any call it should not make fails the test."""
+        with tempfile.TemporaryDirectory(prefix='airplay-observe-') as tmp:
+            tools = Path(tmp)
+            (tools / 'log.txt').write_text(log)
+            (tools / 'state.txt').write_text(state)
+            stubs = {
+                'defaults': f"""[ "$1" = read ] || {{ echo "$*" >> {shlex.quote(tmp)}/writes; exit 1; }}
+case $3 in {''.join(f'{k}) echo {v} ;; ' for k, v in (prefs or {}).items())}*) exit 1 ;; esac""",
+                'log': f'echo "$*" > {shlex.quote(tmp)}/log.args; cat {shlex.quote(tmp)}/log.txt; exit {log_status}',
+                'sysctl': f'cat {shlex.quote(tmp)}/state.txt',
+                'logger': f'echo "$*" >> {shlex.quote(tmp)}/writes',
+            }
+            script = SCRIPT.read_text()
+            for name, body in stubs.items():
+                ts.write(tools / name, f'#!/bin/sh\n{body}\n'.encode()).chmod(0o755)
+                script = script.replace(f'/usr/bin/{name} ', f'{shlex.quote(str(tools / name))} ')
+                script = script.replace(f'/usr/sbin/{name} ', f'{shlex.quote(str(tools / name))} ')
+            res = subprocess.run(['/bin/sh', '-c', script, UNIT, '--observe', *args], capture_output=True, text=True, timeout=30)
+            self.assertFalse((tools / 'writes').exists(), 'observation wrote something')
+            called = (tools / 'log.args').read_text() if (tools / 'log.args').exists() else ''
+            return res, called
+
+    def test_observe_reports_the_encoder_evidence(self):
+        head = '2026-12-27 10:00:00.000 Df kernel[0:123] (PianoVideo) PianoVideoVT encoder '
+        res, called = self.observe(
+            'Timestamp Ty Process[PID:TID]\n'
+            f'{head}pid 321 refused setting ProfileLevel = HEVC_Main444_AutoLevel status -12902\n'
+            f'{head}stream 00000a01 pid 321 first picture after 45 ms: HEVC 4:2:0 8-bit video range 1920x1080 from 420v, fps 60 bitrate 8000000 gop 120\n'
+            f'{head}stream 00000a01 pid 321 end: accepted 18000 delivered 18000 failed 0 longest gap 120 ms pts span 299990 ms wall span 300010 ms input changes 0\n'
+            f'{head}stream 00000a02 pid 321 first picture after 60 ms: HEVC 4:2:0 10-bit full range 1280x720 from xf20, fps 60 bitrate 8000000 gop 120\n',
+            '7', prefs={'receiverSupports444': 0, 'senderSupports4k60444': 1})
+        self.assertEqual((res.returncode, res.stderr), (0, ''))
+        self.assertIn('--last 7m ', called)
+        self.assertEqual(res.stdout.splitlines(), [
+            'preference receiverSupports444: 0 (not a negotiation result)',
+            'preference AVConfBasedMirroringReceiverAllowAllDevices: unset (not a negotiation result)',
+            'preference AVConfBasedMirroringSenderAllowAllDevices: unset (not a negotiation result)',
+            'preference senderSupports4k60444: 1 (not a negotiation result)',
+            'encoder_direct_inputs 90 encoder_staged_inputs 3',
+            'pid 321 refused setting ProfileLevel = HEVC_Main444_AutoLevel status -12902',
+            'stream 00000a01 pid 321 first picture after 45 ms: HEVC 4:2:0 8-bit video range 1920x1080 from 420v, fps 60 bitrate 8000000 gop 120',
+            'stream 00000a01 pid 321 end: accepted 18000 delivered 18000 failed 0 longest gap 120 ms pts span 299990 ms '
+            'wall span 300010 ms input changes 0; picture times lead the wall clock by -20 ms',
+            'stream 00000a02 pid 321 first picture after 60 ms: HEVC 4:2:0 10-bit full range 1280x720 from xf20, fps 60 bitrate 8000000 gop 120',
+            'the sender asked the encoder for 4:4:4 and was refused: 1',
+            'hardware streams: 2 (HEVC 2, ended 1)',
+            'chroma sent by the hardware: 4:2:0 in 2; the negotiated one if screen sending was the only encoder client',
+            'sound: not visible here',
+        ])
+
+    def test_observe_keeps_chroma_unknown_without_a_picture(self):
+        for prefs in ({}, dict.fromkeys(DEFAULTS, 0)):   # preferences alone settle nothing
+            res, called = self.observe('Timestamp Ty Process[PID:TID]\n', prefs=prefs, state='')
+            self.assertEqual((res.returncode, res.stderr), (0, ''))
+            self.assertIn('--last 10m ', called)
+            self.assertIn('encoder inputs since boot: unknown', res.stdout)
+            self.assertIn('negotiated chroma: unknown (the hardware encoded no picture in this time)', res.stdout)
+            self.assertNotIn('4:2:0', res.stdout)
+        res, _ = self.observe('', log_status=1)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn('negotiated chroma: unknown (the kernel log cannot be read)', res.stdout)
+        res, called = self.observe('', '5m')
+        self.assertEqual((res.returncode, called), (64, ''))
+
     def test_install_sh_check_repair_and_rollback(self):
         plan = airplay_plan()
         empty_plan = stage.load_manifest(ROOT / 'configs/userland-none.toml')
