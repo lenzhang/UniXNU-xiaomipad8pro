@@ -89,6 +89,7 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiRddm.h` | portable: the firmware's crash dump (RDDM) over BHIe — the segments and vector table given before the boot, the receive status, and the bounded decode (the header's files, the failure reason, error-like strings only when there is no reason; the serial masked) |
 | `WifiQmi.h` | portable: the QMI message writer and the typed readers over the copied codec's parse |
 | `WifiWlfw.h` | portable: the WLAN firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration and the shadow list, every answer and indication to the owner with its result and error codes, the board file for a board identifier |
+| `WifiRestart.h` | portable: how long a silent firmware is waited for, the back-off between two passes, the wait for the firmware partition, and which join request a late supplicant opens again |
 | `WifiSmmuWindow.h` | portable: the 32-bit window for stream 0x1401 (a translating context bank and its table: 4 KiB leaves over a scattered, wired lease), copies of PianoDpu's and PianoUsbHost's SMMU pieces (`UPSTREAM`) |
 | `WifiQrtr.c/.h` | the IPC router and QMI codec, a copy of PianoPower's with its additions and one change, the flow-control answer naming our port (P21; `UPSTREAM`; PianoPower is not modified) |
 | `WifiFirmware.c/.h` | the firmware ranges read in place from `modem_a` through NativeUfs (no file is held whole) |

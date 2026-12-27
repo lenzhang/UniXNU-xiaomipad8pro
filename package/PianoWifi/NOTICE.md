@@ -9,3 +9,9 @@ bounded waits and per-association ownership. See UPSTREAM and package/PianoWifi/
 Donor root LICENSE: Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 The donor driver LICENSE and package/PianoWifi/LICENSE share the same terms.
 Original controls in package/PianoWifi/tests/{apple80211,net,sta,sae}_host.cpp.
+
+## Late firmware and restarts
+
+WifiRestart.h, tests/latewifi_host.cpp and tests/latewifi_sources.py are new code of this repository (BSD-2-Clause-Patent,
+Copyright (c) 2026 Leo Zhang). The timeouts of drivers/net/wireless/ath/ath12k in yzddmr6/linux-sm8750-piano at b5100d5f2e0b
+(ATH12K_QMI_WLANFW_TIMEOUT_MS, MHI_TIMEOUT_DEFAULT_MS) were read for their behaviour. No code was taken from it.
