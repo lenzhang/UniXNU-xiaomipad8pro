@@ -112,10 +112,11 @@ class ReleaseInstaller(ScratchTest):
     def test_runtime_rows_install_and_misdirected_rows_do_not(self):
         rig = self.rig()
         runtime = '/private/var/piano/npu-dsp/libc++.so.1'
+        skel = '/private/var/piano/npu-dsp/libpiano_npu_skel.so'
         keyboard = '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard'
-        code, output = self.live(rig, [tool(b'dsp', 'piano-npu-dsp', runtime), tool(b'keys', 'piano-osk', keyboard)])
+        code, output = self.live(rig, [tool(b'dsp', 'piano-npu-dsp', runtime), tool(b'skel', 'piano-ane-helper', skel), tool(b'keys', 'piano-osk', keyboard)])
         self.assertEqual(code, 0, output)
-        self.assertEqual((rig.root(runtime).read_bytes(), rig.root(keyboard).read_bytes()), (b'dsp', b'keys'))
+        self.assertEqual(tuple(rig.root(p).read_bytes() for p in (runtime, skel, keyboard)), (b'dsp', b'skel', b'keys'))
         tree = rig.files([tool(b'dsp', 'piano-npu-dsp', runtime)])
         good = tree['manifest.tsv'][0].decode()
         for bad in ('/private/var/piano/npu-dsp/../../db/x', '/System/Library/x', '/private/var/piano/other/x',

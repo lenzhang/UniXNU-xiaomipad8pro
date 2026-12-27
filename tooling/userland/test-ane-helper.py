@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""W-230. Test PianoHelper scheduling and staging in a host scratch tree.
+"""W-230 and the neural engine's files. Test PianoHelper scheduling and staging in a host scratch tree.
 Run after composing configs/userland.toml and startup-jobs/tasks.h. No installer,
-launchd session, device build, signing or real process signalling is involved.
+launchd session, tablet or real process signalling is involved. The four files of the unit are built once as the stager does.
 """
 import hashlib
 from pathlib import Path
@@ -18,7 +18,8 @@ JOBS = Path(__file__).resolve().parent / 'startup-jobs'
 UNIT = 'piano-ane-helper'
 LABEL = 'com.unixnu.piano-aned-helper'
 PROGRAM = '/usr/local/libexec/piano-aned-helper'
-SOURCE = 'tooling/native/npu/anehelper/anehelper_main.c'
+CPU, DSP = '/usr/local/libexec/piano-ane-cpu', '/usr/local/libexec/piano-ane-dsp'
+SKEL = '/private/var/piano/npu-dsp/libpiano_npu_skel.so'
 LOG = '/private/var/log/piano-aned-helper.log'
 
 
@@ -86,20 +87,35 @@ class Helper(unittest.TestCase):
         if not units and LABEL not in (JOBS / 'tasks.h').read_text():
             raise unittest.SkipTest('requires W-230 composer hunks in configs/userland.toml and tasks.h')
         cls.unit, = units
-        cls.file, = cls.unit['files']
+        cls.files = {f['dest']: f for f in cls.unit['files']}
 
-    def test_only_the_inert_program_is_staged(self):
+    def test_on_by_default_and_complete(self):
         self.assertTrue(self.unit['on'] and self.unit['default_on'] and not self.unit['planned'])
-        f = self.file
-        self.assertEqual((f['kind'], f['dest'], f['mode'], f['owner']), ('file', PROGRAM, '0755', 'root:wheel'))
-        self.assertEqual((f['build'], f['sources'], f['arch'], f['trust']), ('cc', [SOURCE], 'arm64', True))
-        self.assertIn('package/PianoAne/PianoAneControl.h', f['inputs'])
-        self.assertTrue({'IOKit', 'CoreFoundation'} <= set(f['frameworks']))
-        subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', *f['cflags'], *f['sources']],
-                       cwd=stage.D, check=True, timeout=30)
+        self.assertEqual(sorted(self.files), sorted((PROGRAM, CPU, DSP, SKEL)))
+        for dest, f in self.files.items():
+            skel = dest == SKEL
+            self.assertEqual((f['kind'], f['mode'], f['owner'], f['build'], f['trust']), ('file', '0644' if skel else '0755', 'root:wheel', 'script', not skel))
+        # The helper looks for its children in its own folder, and the kext takes both files of the DSP's side from one directory.
+        self.assertEqual({str(Path(d).parent) for d in (PROGRAM, CPU, DSP)}, {'/usr/local/libexec'})
+        self.assertEqual((stage.NPU_SKEL, str(Path(SKEL).parent)), (SKEL, stage.NPU_ROOT))
+        self.assertNotIn(Path(SKEL).name, stage.NPU_FILES)                  # the stock files stay exactly the pinned ones
         jobs = [f['dest'] for u in self.plan['units'] for f in u['files'] if stage.view_job(f['dest'])]
         self.assertFalse(any(LABEL in job for job in jobs))
         self.assertTrue(any(job.endswith('/com.unixnu.piano-system.plist') for job in jobs))
+
+    def test_the_files_as_built(self):
+        """build_file on the real manifest: three arm64 programs in the trust cache, one Hexagon library outside it."""
+        with tempfile.TemporaryDirectory() as folder, patch.object(stage, 'unit_cache', return_value=Path(folder) / 'cache'):
+            built = stage.build_all(dict(self.plan, units=[self.unit]), Path(folder) / 'build')
+            rows = {f['dest']: f for f, *_ in built}
+            for dest in (PROGRAM, CPU, DSP):
+                self.assertRegex(rows[dest]['cdhash'], '^[0-9a-f]{40}$')
+                self.assertEqual(Path(rows[dest]['path']).read_bytes()[:8], struct.pack('<II', 0xfeedfacf, 0x0100000c))
+            self.assertIsNone(rows[SKEL]['cdhash'])
+            skel = Path(rows[SKEL]['path'])
+            self.assertEqual((skel.read_bytes()[:5], struct.unpack_from('<HH', skel.read_bytes(), 16)), (b'\x7fELF\x01', (3, 164)))
+            said = subprocess.check_output([rows[PROGRAM]['path'], '--version'], text=True, timeout=30)
+            self.assertEqual(said, 'piano-aned-helper advertise=1 control=2\n')
 
     def test_restart_throttle_clean_stop_and_refresh(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -111,7 +127,7 @@ class Helper(unittest.TestCase):
             self.assertEqual(subprocess.check_output([exe, scratch], text=True, timeout=5).splitlines(), [PROGRAM, LOG])
 
     def stage_version(self, root, version):
-        plan = dict(self.plan, units=[self.unit] if version else [])
+        plan = dict(self.plan, units=[dict(self.unit, files=[self.files[PROGRAM]])] if version else [])
         obj = root / 'fixture'
         data, cdhash = payload(version)
         obj.write_bytes(data)
