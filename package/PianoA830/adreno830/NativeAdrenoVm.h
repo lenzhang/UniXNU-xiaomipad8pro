@@ -100,6 +100,13 @@ struct NativeAdrenoVmPagedConfig {
     uint64_t aperture=0;                     /* the space is [0, aperture) */
     size_t table_cap_pages=NativeAdrenoVmPagedTableCap;
 };
+/* Whether an unmap may reach the SMMU's registers. begin: the GPU is awake and stays so until end. still, asked after a refused
+ * begin: the GPU is asleep or waking, and no client job runs before a submission that calls settle(). Neither may block. */
+struct NativeAdrenoVmPower {
+    bool (*begin)()=nullptr;
+    void (*end)()=nullptr;
+    bool (*still)()=nullptr;
+};
 /* machdep.piano_gpu_pt and the `gpu pt:` line (a copy under the VM lock). */
 struct NativeAdrenoVmPagedStats {
     bool paged,poisoned;
@@ -114,6 +121,7 @@ struct NativeAdrenoVmPagedStats {
     /* review P1: the bound on the chunked backing - the BOs it turned away to the page list, and the live kernel-wired bytes it
      * bounds (native_adreno_chunk_stats[4] and native_adreno_chunk_live, NativeAdrenoMemory.h). */
     uint64_t chunk_over_budget,chunk_live;
+    uint64_t deferred,settles;   /* unmaps that left their TLB entries to settle(), and the invalidations it made */
 };
 /* Coherence level (ARCHITECTURE 4.14.1, 3.6 pagani-gpu-coherent): 0 every GPU mapping non-cacheable; 1 GPU-read-only imports
  * write-back inner-shareable (needs V9a); 2 also GPU-written imports and own BOs a client maps write-back (CachedCoherent, needs
@@ -179,6 +187,11 @@ class NativeAdrenoVm final {
     unsigned budget_=0;
     uint64_t next_handle_=1;
     bool attached_=false,poisoned_=false,distrust_write_combined_=false,coherent_walk_=false;
+    NativeAdrenoVmPower power_{};
+    bool stale_=false;   /* a sleeping GPU's TLB may hold cleared leaves: set before NativeAdrenoVmPower::still, cleared by settle() */
+    enum class TlbSync : uint8_t {Now,Deferred,Refused};
+    TlbSync tlbBegin();
+    void tlbEnd(TlbSync sync) const {if(sync==TlbSync::Now && power_.end)power_.end();}
     NativeAdrenoVmResult result_{};
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: why the last map was refused (written under the VM's lock, read right after the call by its caller). */
@@ -302,8 +315,13 @@ public:
     /* The effective coherence level (min of pagani-gpu-coherent or the S8 default and the proved ceiling), for new mappings. */
     static void setCoherence(unsigned level);
     static unsigned coherence();
-    /* Refused (kIOReturnBusy) while a job holds the mapping or the fence of its last use has not completed. */
+    void setPower(const NativeAdrenoVmPower &power) {power_=power;}
+    /* Refused (kIOReturnBusy) while a job holds the mapping or the fence of its last use has not completed, and while the GPU is
+     * falling asleep or being reset. With a sleeping GPU the leaves go now and the TLB entries at the next settle(): the pages may be
+     * freed at once, since nothing translates until then. */
     IOReturn unmap(uint64_t handle);
+    /* Each submission calls it with the GPU held awake, before the ring: one TLBIASID + TLBSYNC for everything unmapped in the sleep. */
+    IOReturn settle();
     /* Walk the connection's eligible mapping handles twice under the VM lock.
      * A single ASID sync retires the entire batch before any backing can complete. */
     IOReturn unmapForPark(void *cursor,uint64_t (*next)(void *,size_t &));

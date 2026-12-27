@@ -865,6 +865,28 @@ NativeAdrenoVmResult NativeAdrenoVm::lastResult() const
     VM_LOCKED;
     return result_;
 }
+
+/* stale_ goes up before the phase is read: a wake that this unmap misses is over only after it, and its submission sees stale_. */
+NativeAdrenoVm::TlbSync NativeAdrenoVm::tlbBegin()
+{
+    if(!power_.begin || power_.begin())return TlbSync::Now;
+    if(!paged_ || !power_.still)return TlbSync::Refused;
+    __atomic_store_n(&stale_,true,__ATOMIC_SEQ_CST);
+    return power_.still()?TlbSync::Deferred:TlbSync::Refused;
+}
+IOReturn NativeAdrenoVm::settle()
+{
+    if(!__atomic_load_n(&stale_,__ATOMIC_SEQ_CST))return kIOReturnSuccess;
+    VM_LOCKED;   /* after the unmap that set it: its leaves are clear */
+    if(poisoned_)return kIOReturnNotReady;
+    if(!stale_)return kIOReturnSuccess;
+    ArmSmmu4KProgramResult synced;
+    if(const auto status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced))return fail(status);
+    __atomic_store_n(&stale_,false,__ATOMIC_SEQ_CST);
+    ++pg_->stats.settles;
+    NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[1],1);
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
     __atomic_store_n(&native_adreno_trace_stage,10,__ATOMIC_RELAXED);
@@ -873,6 +895,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(!attached_)return kIOReturnNotReady;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=nullptr;
+    struct Sync {
+        NativeAdrenoVm &vm;TlbSync kind=TlbSync::Refused;
+        ~Sync() {vm.tlbEnd(kind);}
+    } sync{*this};
     {
         RECORDS_LOCKED;
         record=find(handle);if(!record)return kIOReturnBadArgument;
@@ -882,6 +908,8 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
             return kIOReturnBusy;
         }
         if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
+        sync.kind=tlbBegin();
+        if(sync.kind==TlbSync::Refused)return kIOReturnBusy;
         record->unmapping=true;   /* no new hold or describe from here: the table work below runs without the records lock */
     }
     PhaseClock clock;
@@ -901,10 +929,11 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     const size_t at=rangeAt(record->iova);
     if(paged_) {   /* GPU-PAGED P1: the leaves of the record's range, its TLB plan, the record */
         __atomic_store_n(&native_adreno_trace_stage,12,__ATOMIC_RELAXED);
-        const IOReturn paged=unmapPagedTables(*record,at);
+        const IOReturn paged=unmapPagedTables(*record,at,sync.kind==TlbSync::Now);
         __atomic_store_n(&native_adreno_trace_stage,13,__ATOMIC_RELAXED);
         if(paged)return paged;
         clock.lap(1,3);
+        if(sync.kind==TlbSync::Deferred)++pg_->stats.deferred;
         erase(at,1,0);record->mapped_spans=0;result_.completed_spans=spans;
     } else {
     if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
@@ -929,7 +958,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     __atomic_store_n(&native_adreno_trace_stage,14,__ATOMIC_RELAXED);
     clock.lap(1,4);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
-    {
+    if(sync.kind==TlbSync::Now) {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
         native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
         native_adreno_vm_kind_us[kind][1]=native_adreno_vm_kind_us[kind][1]+clock.elapsed();
@@ -968,6 +997,11 @@ IOReturn NativeAdrenoVm::unmapForPark(void *cursor,uint64_t (*next)(void *,size_
     if(lock_ && !lockTry(lock_))return kIOReturnBusy;
     Locked locked_scope{this,&NativeAdrenoVm::unlock};
     if(poisoned_)return kIOReturnNotReady;
+    struct Sync {
+        NativeAdrenoVm &vm;TlbSync kind;
+        ~Sync() {vm.tlbEnd(kind);}
+    } sync{*this,tlbBegin()};
+    if(sync.kind==TlbSync::Refused)return kIOReturnBusy;
     bool changed=false;
     size_t at=0;
     while(const uint64_t handle=next(cursor,at)) {
@@ -988,14 +1022,17 @@ IOReturn NativeAdrenoVm::unmapForPark(void *cursor,uint64_t (*next)(void *,size_
             return fail(ArmSmmu4KIoError);
         const IOReturn status=unmapPagedTables(*record,rangeAt(record->iova),false);
         if(status)return status;
+        if(sync.kind==TlbSync::Deferred)++pg_->stats.deferred;
         changed=true;
     }
     if(!changed)return kIOReturnSuccess;
-    ArmSmmu4KProgramResult synced;
-    const auto status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-    if(status)return fail(status);
-    ++pg_->stats.unmap_asid;
-    NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[1],1);
+    if(sync.kind==TlbSync::Now) {
+        ArmSmmu4KProgramResult synced;
+        const auto status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
+        if(status)return fail(status);
+        ++pg_->stats.unmap_asid;
+        NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[1],1);
+    }
     at=0;
     while(const uint64_t handle=next(cursor,at)) {
         Mapping *record=listed(handle);   /* hidden from find since the first pass */

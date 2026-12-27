@@ -586,7 +586,7 @@ static void concurrentClientExit()
         if(wave==exitsAt) {
             const unsigned smmuCalls=mf.calls,smmuSyncs=mf.syncs;
             static bool allowVm=false;
-            clients[dead]->setVmAccess([] {return allowVm;},[] {});
+            p.vm.setPower({[] {return allowVm;},nullptr,nullptr});   /* a reset owns the SMMU */
             CHECK(clients[dead]->releaseAll(&ringclock,0)==kIOReturnBusy && mf.calls==smmuCalls);
             allowVm=true;
             CHECK(!clients[dead]->releaseAll(&ringclock,0) && p.vm.objectCount()==3 && mf.syncs==smmuSyncs+1);
@@ -733,7 +733,8 @@ static void testClientExitDrain()
 }
 
 static NativeAdrenoRecoveryGate renderGate;
-static bool renderVmAccess() {return !renderGate.closed() && !renderGate.deviceLost();}
+static bool renderReady() {return !renderGate.deviceLost();}
+static bool renderVmAccess() {return !renderGate.closed() && renderReady();}
 static void testRenderServerReopenAfterHang()
 {
     Path p;
@@ -743,7 +744,8 @@ static void testRenderServerReopenAfterHang()
     NativeAdrenoUserClient live;
     CHECK(!live.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,32,36));
     CHECK(!live.setScope(NativeAdrenoAbiMaxQueues,liveAddress,4096));
-    p.client.setVmAccess(renderVmAccess,[]{});
+    p.client.setDeviceReady(renderReady);
+    p.vm.setPower({renderVmAccess,nullptr,nullptr});
     const uint64_t deadBo=allocMapped(p.client,4096,Base);
     const uint64_t liveBo=allocMapped(live,4096,liveAddress);
     const size_t allocations=fixture.live.size();
