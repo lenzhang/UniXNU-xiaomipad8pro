@@ -39,3 +39,6 @@ path. Metal4.mm separates a missing object from bad returned properties.
 host/offline.py re-expresses the four destructive cases only as portable
 queue and feedback contracts. Its timings are synthetic boundary inputs
 from Faults.mm and Metal4.mm. There is no live fault implementation.
+
+The host-only metal_stdlib declaration for sampling a texture2d_array
+with a slice is added for Textures.mm's read-without-the-usage shader.
