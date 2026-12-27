@@ -227,7 +227,7 @@ index fd3586ff6..77da709ac 100644
      p.pstate = PowerState::acStrong;
      p.envOn = true;
 diff --git a/package/PianoThermal/tests/thermal_stall_kernel.h b/package/PianoThermal/tests/thermal_stall_kernel.h
-index 3ff089a45..bd747203c 100644
+index 3ff089a45..dd8fe13a7 100644
 --- a/package/PianoThermal/tests/thermal_stall_kernel.h
 +++ b/package/PianoThermal/tests/thermal_stall_kernel.h
 @@ -151,7 +151,8 @@ struct OSString : OSObject {
@@ -281,6 +281,20 @@ index 3ff089a45..bd747203c 100644
    bool isInactive() const { return false; }
    void registerService() {}
    IOService *getProvider() { return nullptr; }
+@@ -198,7 +213,12 @@ struct IOService : OSObject {
+   virtual void systemWillShutdown(IOOptionBits) {}
+   virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
+   virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
+-  IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { hostTouch("registry", 2000); return kIOReturnSuccess; }
++  IOReturn callPlatformFunction(const char *key, bool, void *first, void *, void *, void *)
++  {
++    hostTouch("registry", 2000);
++    if (pressureRecord && !std::strcmp(key, "piano-gpu-power-state")) gpuReported = uint32_t(uintptr_t(first));
++    return kIOReturnSuccess;
++  }
+ };
+ struct IOPlatformExpertDevice : IOService {};
+ #define OSDeclareDefaultStructors(name) public:
 diff --git a/package/PianoThermal/tests/thermal_stall.cpp b/package/PianoThermal/tests/thermal_stall.cpp
 index 57ad87b33..776fdc027 100644
 --- a/package/PianoThermal/tests/thermal_stall.cpp
@@ -316,9 +330,31 @@ index 0388f16d2..e7a811896 100644
    void protect(const PolicyEvent &e);
    void publish(const Monitor &m, bool message);
 diff --git a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
-index d4fdba516..45af750d9 100644
+index d4fdba516..3424ccfdc 100644
 --- a/package/PianoPolicy/Policy.h
 +++ b/package/PianoPolicy/Policy.h
+@@ -4,7 +4,7 @@
+ // the actions; docs/policy.md is the page (signals, the table, what each driver adds).
+ //
+ // Inputs: the cover's hall sensor and attach bit (PianoKeyboard), the power source (PianoPower's AppleSmartBattery), the display
+-// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.piano_policy_lpm, which a userland agent mirrors), whether system sleep
++// power (NativeGopDisplay, a message per change: no polling), Energy Mode (piano-thermald writes machdep.piano_policy_energy), whether system sleep
+ // exists (k27 0062: machdep.piano_sleep "on") with its wake mask, PianoThermal's protection state.
+ // Outputs: IOPMrootDomain power notifications (the clamshell, clamshell sleep allowed or not, the AC adaptor), user-active
+ // requests (display wake), sleep now (the power key), PianoThermal's profile, PianoA830's GPU ceiling (client 1 of its slots).
+@@ -27,10 +27,10 @@
+ //                                       (2026-12-09: a press that begins within kWakeGraceMs of the display lighting by itself, motion
+ //                                       with no cover (raise-to-wake), the cover, a key, is a wake key: it only wakes, never a display
+ //                                       sleep; after that window a press with the display on is today's)
+-//   Low Power Mode or not on AC      -> Power Saver (PianoThermal's battery caps, the GPU ceiling); on AC without it -> Balanced
++//   Low Power Mode                   -> Power Saver on either source. Only this user choice votes for the GPU ceiling.
+ //   piano-policy-profile=2 (2026-11-22, the owner: Low Power Mode is the ONE performance switch): Low Power Mode -> Power Saver,
+ //                                       without it Balanced on battery too (PianoThermal's profile 2; no GPU ceiling)
+-//   macOS High Power Mode (2026-11-22, Energy Mode step E2: machdep.piano_policy_hpm, the agent mirrors
++//   macOS High Power Mode (2026-11-22, Energy Mode step E2: piano-thermald reads
+ //   com.apple.system.highpowermode)     -> High Power (PianoThermal's profile 3, whatever the power source; no GPU ceiling) when
+ //                                       PianoThermal says it takes mode 3 (its piano-thermal-profiles), else Balanced; Low Power
+ //                                       Mode wins when both read 1 (powerd keeps them exclusive, a transient can show both)
 @@ -90,6 +90,8 @@ constexpr uint32_t kDisplayFallbackMs = 2000;
  constexpr uint32_t kWakeGraceMs = 3000;
  constexpr const char *kWakeKeyWhy = "the display lit by itself a moment before the press began (motion, the cover, a key): a wake key only wakes";
@@ -347,19 +383,32 @@ index d4fdba516..45af750d9 100644
    v.keyboardLatch = in.lid == Lid::open && in.attached && in.sleepOn && (in.wakeMask & kWakeKeyboard);
    return v;
 diff --git a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolicy.cpp
-index 0bd82247c..5ef620ae1 100644
+index 0bd82247c..5cd288c68 100644
 --- a/package/PianoPolicy/PianoPolicy.cpp
 +++ b/package/PianoPolicy/PianoPolicy.cpp
-@@ -27,8 +27,7 @@
+@@ -12,7 +12,7 @@
+ //                     display is an event, no polling (docs/policy.md 5.6). Its piano-display-power-messages (or a message seen) says
+ //                     so; a NativeGopDisplay without either (an older KC) is read every 5 s while a keyboard wake could come (the
+ //                     hold-off's timing), and that fallback is logged once
+-//   machdep.piano_policy_energy   The agent mirrors both powerd Energy Mode flags in one write (bit 0 Low Power, bit 1 High Power).
++//   machdep.piano_policy_energy   piano-thermald mirrors both Energy Mode flags in one write (bit 0 Low Power, bit 1 High Power).
+ //                     machdep.piano_policy_lpm and machdep.piano_policy_hpm still read and write the individual flags.
+ //   PianoThermal      piano-thermal-profiles: the highest profile mode it takes (3 = High Power; absent = 2)
+ //   machdep.piano_sleep (k27 0062)   "on" = system sleep exists (piano-sleep=1), and its wake mask; read once at start. A kernel
+@@ -26,10 +26,9 @@
+ //                     kIOPMDisableClamshell (closing sleeps or only locks), kIOPMSetACAdaptorConnected (the power source, so its
  //                     clamshell rules see it), kIOPMSleepNow (the power key); requestUserActive (display wake: cover open, power
  //                     key with the display off, gpio95, AMD motion with the display off and the cover detached)
- //   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 1 Power Saver with Low Power Mode, 0 its own choice
+-//   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 1 Power Saver with Low Power Mode, 0 its own choice
 -//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Power Saver's ceiling (342 MHz), 0 clears; only
 -//                     when PianoA830's own maximum is above it. With PianoA830's slots client 1 (the lowest slot wins: PianoThermal's
-+//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (342 MHz), 0 clears. With PianoA830's slots client 1 (the lowest slot wins: PianoThermal's
- //                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
+-//                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
++//   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 0 by source, 1 Low Power, 2 Balanced, 3 High Power
++//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (342 MHz), 0 clears.
++//                     With slots use client 1 (the lowest slot wins: PianoThermal's passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
  //                     PianoThermal's passive ceiling (the breadcrumb read; since 2026-12-01 its state/report messages wake this
  //                     thread and the put-back is at once — the 5 s tick only while a PianoThermal sends none)
+ // Answers (platform functions on this service, any thread):
 @@ -59,7 +58,7 @@
  //   piano-policy=2          act
  //   piano-policy-lid=1      act on the cover (clamshell, clamshell sleep, AC adaptor). Only once the hall polarity is verified
@@ -443,6 +492,15 @@ index 0bd82247c..5ef620ae1 100644
         fConfig.powerKey ? "on" : "off", fConfig.keyboard ? "on" : "off", fConfig.holdoffMs);
    const char *const state = fSleepOn ? "on" : "off (piano-sleep=1 turns it on)";
    const char *const wakeKey = fWakeMask & kWakePowerKey ? "power key" : "-";
+@@ -529,7 +513,7 @@ bool PianoPolicy::start(IOService *provider)
+           "PianoPolicy: macOS High Power Mode (0/1)");
+   sysctl_register_oid(&gOidHpm);
+   fillOid(gOidEnergy, "piano_policy_energy", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlEnergy, "I",
+-          "PianoPolicy: the agent's Energy Mode snapshot (bit 0 Low Power, bit 1 High Power)");
++          "PianoPolicy: piano-thermald's Energy Mode snapshot (bit 0 Low Power, bit 1 High Power)");
+   sysctl_register_oid(&gOidEnergy);
+   setProperty("piano-policy", gArgs.level, 32);
+   setupSchedule();
 diff --git a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/tests/policy_host.cpp
 index 476059764..1fc3b1229 100644
 --- a/package/PianoPolicy/tests/policy_host.cpp

@@ -4,6 +4,7 @@
 constexpr auto kIOPMThermalLevelWarningKey = "ThermalWarning", kIOPMCPUPowerLimitsKey = "CPUPowerLimits";
 constexpr auto kIOPMCPUPowerLimitProcessorSpeedKey = "Speed", kIOPMCPUPowerLimitProcessorCountKey = "Count";
 constexpr auto kIOPMCPUPowerLimitSchedulerTimeKey = "Scheduler";
+inline uint32_t gpuReported = UINT32_MAX;
 inline bool pressureRecord, refuseLimits;
 inline std::map<std::string, unsigned> pressureProperties;
 // 0..3 state or -1 unknown. Distinct ranges for warning, speed, online and scheduler.

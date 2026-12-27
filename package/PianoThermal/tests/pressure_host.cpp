@@ -123,6 +123,8 @@ void modes()
   pianogpu::CeilingSlots slots;
   OSSymbol key;
   key.s = "piano-thermal-profile";
+  IOService gpu;
+  IOService::all()["PianoA830"] = &gpu;
   w.setLoad(Load::eight);
   loop(w.now + 100 * kMs);
   pressureEvents.clear();
@@ -145,6 +147,12 @@ void modes()
     COUNT(accepted);
     COUNT(pressureProperties.count("low-power-mode") && pressureProperties["low-power-mode"] == low);
     COUNT(slots.khz[pianogpu::kCeilingPolicy] == (low ? 342000u : 0u));
+    // Use the state delivered by gpuPowerStateReport through the same
+    // decoding and independent slot as PianoA830::powerPolicyApply.
+    const auto state = pianogpu::powerStateEffective(gpuReported);
+    const auto mhz = pianogpu::powerCapMhz(state, pianogpu::kLowCapDefaultMhz);
+    COUNT(pianogpu::powerStateValid(gpuReported) && mhz == (low ? 342u : 0u) &&
+          slots.set(pianogpu::kCeilingLowPower, mhz * 1000u, nullptr));
     COUNT(slots.effective == (guarded ? 160000u : low ? 342000u : 0u));
     COUNT(gT->profile_ == (low ? 1u : flags == 2 ? 3u : 2u));
     for (unsigned d = 0; d < 2; ++d) {
@@ -167,6 +175,7 @@ void modes()
   events({1000, 2100, 3008, 4100, 0});
   change(2, false);
   w.setLoad(Load::none);
+  IOService::all().erase("PianoA830");
 }
 
 void guardCaps()
