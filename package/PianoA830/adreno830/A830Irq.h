@@ -245,6 +245,7 @@ class A830Irq final {
     void noteGpuProgress(bool progressed);   /* 332's storm guard; a trip wakes the fence waiters into polling */
     uint32_t gpuRead(uint32_t dword);
     void gpuWrite(uint32_t dword,uint32_t value);
+    void syncFenceFlags();
     void lockMmio();
     void unlockMmio();
     void voteKeepAlive(bool on);

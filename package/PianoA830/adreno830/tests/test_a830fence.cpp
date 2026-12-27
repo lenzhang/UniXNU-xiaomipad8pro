@@ -1322,8 +1322,106 @@ void runs()
     EXPECT(!f.ran(8,&run) && f.ran(9,&run) && run.since==again+9*ms);
 }
 
+/* The page the clients map (NativeAdrenoABI.h) says what WaitFence with no timeout would say, or that it has to be asked. */
+void fencePage()
+{
+    alignas(64) static NativeAdrenoAbiFencePage page;
+    page={};
+    NativeAdrenoRecoveryGate gate;
+    Rig *rig=fresh(true,0,0,0xfffffff0u);
+    EXPECT(NativeAdrenoAbiFencePoll(nullptr,1)==-1);
+    rig->fence.setFencePage(&page,&gate.lost,&gate.recovering);
+    EXPECT(page.magic==NativeAdrenoFencePageMagic && page.version==NativeAdrenoFencePageVersion && !page.reset && !page.flags);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,0)==-1);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,0xfffffff0u)==1 && NativeAdrenoAbiFencePoll(&page,0xfffffff1u)==0);
+    /* each fence interrupt moves it, over the wrap; a late look at an older fence does not move it back */
+    complete(rig,0xffffffffu);
+    EXPECT(page.retired==0xffffffffu && NativeAdrenoAbiFencePoll(&page,2)==0);
+    complete(rig,3);
+    EXPECT(page.retired==3 && NativeAdrenoAbiFencePoll(&page,0xffffffffu)==1 && NativeAdrenoAbiFencePoll(&page,2)==1 &&
+           NativeAdrenoAbiFencePoll(&page,4)==0);
+    /* a fence from another round of the numbers is WaitFence's to judge */
+    EXPECT(NativeAdrenoAbiFencePoll(&page,3u-0x3fffffffu)==1 && NativeAdrenoAbiFencePoll(&page,3u-0x40000000u)==-1);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,3u+0x3fffffffu)==0 && NativeAdrenoAbiFencePoll(&page,3u+0x40000000u)==-1);
+    /* a reset: 4 hung the GPU and is discarded, 5 runs again. The CP restarts at 4, so the number alone would call it complete. */
+    __atomic_store_n(&gate.recovering,1u,__ATOMIC_RELEASE);
+    rig->fence.syncFencePage();
+    EXPECT(page.flags==NativeAdrenoFenceFlagRecovering && NativeAdrenoAbiFencePoll(&page,3)==-1 && NativeAdrenoAbiFencePoll(&page,6)==-1);
+    rig->fence.forceComplete(4);
+    rig->fence.noteFenceReset(5);
+    EXPECT(gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;})==0);
+    rig->fence.syncFencePage();
+    EXPECT(!page.flags && page.retired==4);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,4)==-1 && NativeAdrenoAbiFencePoll(&page,5)==-1 && NativeAdrenoAbiFencePoll(&page,6)==0);
+    complete(rig,6);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,4)==-1 && NativeAdrenoAbiFencePoll(&page,6)==1);
+    /* a lost device: from the shell's gate, and from the fence itself */
+    __atomic_store_n(&gate.lost,1u,__ATOMIC_RELEASE);
+    rig->fence.markLost();
+    EXPECT(page.flags==NativeAdrenoFenceFlagLost && NativeAdrenoAbiFencePoll(&page,6)==-1);
+    (void)gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;});
+    rig->fence.syncFencePage();
+    EXPECT(!page.flags && NativeAdrenoAbiFencePoll(&page,6)==1);
+    /* no fence interrupt any more: nothing moves the page in time, so it stops deciding */
+    rig->irq.fallBack();
+    EXPECT(page.flags==NativeAdrenoFenceFlagPolling && NativeAdrenoAbiFencePoll(&page,6)==-1);
+    rig->fence.setFencePage(nullptr);
+}
+
+/* Readers against 2000 jobs and a reset at every 16th: a discarded job never reads as complete, a completed one is never missed for
+ * good. The recovery's order is native_adreno_recovery_begin's and _end's. */
+void fencePageRacing()
+{
+    alignas(64) static NativeAdrenoAbiFencePage page;
+    page={};
+    static std::atomic<bool> discarded[2100];
+    for(auto &d:discarded)d=false;
+    NativeAdrenoRecoveryGate gate;
+    Rig *rig=fresh(true);
+    rig->fence.setFencePage(&page,&gate.lost,&gate.recovering);
+    std::atomic<uint32_t> issued{0};
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> wrong{0},decided{0};
+    std::thread readers[2];
+    for(auto &reader:readers)reader=std::thread([&] {
+        uint32_t f=1;
+        while(!done.load(std::memory_order_acquire)) {
+            const uint32_t last=issued.load(std::memory_order_acquire);
+            if(!last)continue;
+            f=f<last?f+1:last>40?last-40:1;
+            if(NativeAdrenoAbiFencePoll(&page,f)!=1)continue;
+            ++decided;
+            if(discarded[f].load(std::memory_order_acquire))++wrong;
+        }
+    });
+    for(uint32_t seq=1;seq<=2000;++seq) {
+        issued.store(seq,std::memory_order_release);
+        if(seq%16) {
+            complete(rig,seq);
+            if(seq==8)CHECK(waitFor(handshake_ms,[&] {return decided.load()>0;}));   /* the readers run by now */
+            continue;
+        }
+        __atomic_store_n(&gate.recovering,1u,__ATOMIC_RELEASE);
+        rig->fence.syncFencePage();
+        discarded[seq].store(true,std::memory_order_release);
+        rig->fence.forceComplete(seq);
+        rig->fence.noteFenceReset(seq);
+        (void)gate.reopen([&] {rig->fence.clearLost();},[] {return 0u;});
+        rig->fence.syncFencePage();
+    }
+    done=true;
+    for(auto &reader:readers)reader.join();
+    EXPECT(!wrong.load());
+    EXPECT(page.reset==2000 && NativeAdrenoAbiFencePoll(&page,2000)==-1);
+    complete(rig,2001);
+    EXPECT(NativeAdrenoAbiFencePoll(&page,2001)==1);
+    rig->fence.setFencePage(nullptr);
+}
+
 int main()
 {
+    fencePage();
+    fencePageRacing();
     basics();
     runs();
     racingWakeups();

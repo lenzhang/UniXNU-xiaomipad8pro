@@ -334,7 +334,6 @@ void A830Fence::signal(uint64_t irqAt)
     atomicMax(&irq_wake_max_,wokeAt-irqAt);
     // Account before the retire worker can recycle the timing and ownership records.
     queueCompleted(observedAt,false);
-    if(config_.signalled)config_.signalled(config_.signalled_context);
 }
 
 /* irq_seen_ only moves forward (seqnos wrap at 32 bits): the top half and the watchdog's catch-up may race. */
