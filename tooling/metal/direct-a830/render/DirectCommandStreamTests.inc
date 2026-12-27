@@ -137,7 +137,7 @@ void passes_share_the_stream(std::span<const uint8_t> library)
     require(io->mock.violations().empty(), "command stream: every pass retires intact");
 }
 
-// Between two passes with the same attachments in one job the cache synchronization is a NOP. That is written into the
+// Between two passes of one job that do not depend on each other cache packets are a NOP. That is written into the
 // primaries at submission, and a later submission without the neighbour writes it back.
 void batch_headers_are_written_per_submission(std::span<const uint8_t> library)
 {
@@ -166,8 +166,8 @@ void batch_headers_are_written_per_submission(std::span<const uint8_t> library)
         engine.drain();
         require(io->submits == jobs + 1, "command stream: both passes are in one job");
         for (size_t i = 0; i < 2; ++i)
-            require(changed(passes[i].streams().front().primary, alone[i]) == size_t(same_target),
-                    "command stream: one header per pass is a NOP, between equal attachments only");
+            require(changed(passes[i].streams().front().primary, alone[i]) == 1,
+                    "command stream: one header per pass is a NOP");
         for (size_t i = 0; i < 2; ++i) {
             engine.submit(passes[i]);
             require(!changed(passes[i].streams().front().primary, alone[i]),
