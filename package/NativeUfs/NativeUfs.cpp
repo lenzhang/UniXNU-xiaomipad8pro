@@ -6,6 +6,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/nvram/IONVRAMController.h>
 #include <PianoNvramDisk.h>
+#include "../../firmware/bootmenu/guard/PianoStore.h"
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
@@ -2202,7 +2203,7 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
 }
 
-extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+static int findTypedPartition (const char *name, const uint8_t *type, uint32_t *lun, uint64_t *first, uint64_t *blocks)
 {
   if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
   const size_t length = strnlen (name, 37);
@@ -2236,6 +2237,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
         const uint64_t start = le64 (entry + 32), end = le64 (entry + 40);
         if (start < usableFirst || end < start || end > usableLast) { valid = false; break; }
         if (!gptNameMatches (entry, name, length)) continue;
+        if (type && memcmp (entry, type, 16)) { valid = false; break; }
         if (match.blocks) { valid = false; break; }
         match = { start, end - start + 1 };
       }
@@ -2249,6 +2251,11 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
   }
   IOFreeData (buffer, 4096);
   return found;
+}
+
+extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  return findTypedPartition (name, nullptr, lun, first, blocks);
 }
 
 // Reads `blocks` 4096-byte blocks from lba of the LUN (absolute, as native_ufs_part_find returned them).
@@ -3684,6 +3691,8 @@ static bool shutdownContextSafe ()
   return !panic_active () && !ml_at_interrupt_context () && ml_get_interrupts_enabled () && preemption_enabled ();
 }
 
+static IOReturn pianoJournal (int op);
+
 IOReturn NativeUfs::callPlatformFunction (const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
@@ -3692,6 +3701,8 @@ IOReturn NativeUfs::callPlatformFunction (const OSSymbol *name, bool wait, void 
     return kIOReturnSuccess;  // best effort: the timed reset always proceeds
   }
 #endif
+  if (name && name->isEqualTo (PIANO_BOOT_STORE) && a)
+    return pianoJournal (*static_cast<const int *> (a));
   return IOService::callPlatformFunction (name, wait, a, b, c, d);
 }
 
@@ -4118,6 +4129,73 @@ bool NativeUfs::startRoot (IOService *provider)
 
 #include "NvramController.h"
 
+namespace {
+struct JournalLease {
+  PnIo io;
+  uint8_t block[BOOT_GUARD_SLOT_BYTES];
+  static int read (void *ctx, unsigned slot, uint8_t *out)
+  {
+    auto &j = *static_cast<JournalLease *> (ctx);
+    if (slot >= BOOT_GUARD_SLOTS || !j.io.read (j.io.context, slot, 1, j.block)) return -1;
+    memcpy (out, j.block, BOOT_GUARD_RECORD_BYTES);
+    return 0;
+  }
+  static int write (void *ctx, unsigned slot, const uint8_t *in)
+  {
+    auto &j = *static_cast<JournalLease *> (ctx);
+    if (slot >= BOOT_GUARD_SLOTS) return -1;
+    bzero (j.block, sizeof (j.block));
+    memcpy (j.block, in, BOOT_GUARD_RECORD_BYTES);
+    return j.io.write (j.io.context, slot, 1, j.block) ? 0 : -1;
+  }
+};
+static_assert (PN_BLOCK == BOOT_GUARD_SLOT_BYTES, "one logical block per guard slot");
+static StoreWindow gJournal {};
+static IOLock *gJournalLock;
+}
+
+static IOReturn pianoJournal (int op)
+{
+  if (!gJournalLock) return kIOReturnNotReady;
+  auto *j = static_cast<JournalLease *> (IOMallocData (sizeof (JournalLease)));
+  if (!j) return kIOReturnNoMemory;
+  IOReturn status = kIOReturnNotReady;
+  IOLockLock (gJournalLock);
+  {
+    NvramLease lease (gJournal, NvramLease::Purpose::Guard);
+    if (lease) {
+      j->io = lease.io ();
+      const boot_guard_io io = { JournalLease::read, JournalLease::write, j };
+      status = piano_guard_operation (&io, op) ? kIOReturnIOError : kIOReturnSuccess;
+    }
+  }
+  IOLockUnlock (gJournalLock);
+  IOFreeData (j, sizeof (JournalLease));
+  return status;
+}
+
+static bool openBootJournal ()
+{
+  auto *chosen = IORegistryEntry::fromPath ("/chosen", gIODTPlane);
+  if (!chosen) return false;
+  auto *temporary = OSDynamicCast (OSData, chosen->getProperty ("piano,temporary"));
+  const bool installed = temporary && temporary->getLength () == 4 &&
+                         !le32 (static_cast<const uint8_t *> (temporary->getBytesNoCopy ()));
+  chosen->release ();
+  if (!installed) return false;
+  static constexpr uint8_t type[] = BOOT_GUARD_PART_TYPE_GPT;
+  uint64_t first, blocks;
+  uint32_t lun;
+  if (!findTypedPartition (BOOT_GUARD_PART_NAME, type, &lun, &first, &blocks) ||
+      lun || blocks < BOOT_GUARD_SLOTS) return false;
+  if (!gJournalLock) gJournalLock = IOLockAlloc ();
+  if (!gJournalLock) return false;
+  gJournal = { first, BOOT_GUARD_SLOTS };
+  if (pianoJournal (PianoMarkXnu) != kIOReturnSuccess)
+    IOLog ("NativeUfs: XNU boot stage write failed\n");
+  return true;
+}
+
 void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWindow shared)
 {
   joinPower ();
@@ -4131,6 +4209,7 @@ void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWin
   nativeUfsRegisterEsp (espFirst, espBlocks);
   if (storeMode () == 2 && !gNvramLifecycle) gNvramLifecycle = IOLockAlloc ();
   gStoreGeometryValid = true;
+  if (openBootJournal ()) publishResource (PIANO_BOOT_STORE, this);
   runtimeQueryStart ();
   if (!gWantShared) return;
   IOLog ("NativeUfs: shared: shared=%s source=%s\n", shared.blocks ? "shared_data" : "absent",
@@ -4166,6 +4245,12 @@ void NativeUfs::stop (IOService *provider)
   }
 #endif
   nativeUfsUnregisterEsp ();
+  if (gJournalLock) {
+    getResourceService ()->removeProperty (PIANO_BOOT_STORE);
+    IOLockLock (gJournalLock);
+    gJournal = {};
+    IOLockUnlock (gJournalLock);
+  }
   gStoreGeometryValid = false;
   if (gNvramLifecycle) {
     IOLockLock (gNvramLifecycle);

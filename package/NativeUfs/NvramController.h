@@ -12,9 +12,10 @@ namespace {
 
 class NvramLease {
 public:
-  explicit NvramLease (StoreWindow window) : window (window)
+  enum class Purpose { Nvram, Guard };
+  explicit NvramLease (StoreWindow window, Purpose purpose = Purpose::Nvram) : window (window)
   {
-    held = window.blocks == PN_BLOCKS && gStoreGeometryValid && gHost.ready &&
+    held = window.blocks == (purpose == Purpose::Guard ? BOOT_GUARD_SLOTS : PN_BLOCKS) && gStoreGeometryValid && gHost.ready &&
            !gHost.poisoned && !hostShuttingDown () && hostSlotTryTake (&slot);
   }
 
