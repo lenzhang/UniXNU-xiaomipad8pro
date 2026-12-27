@@ -130,6 +130,15 @@ int main()
     for (auto from : timings)
       for (auto to : timings)
         if (to.hz != from.hz) transition(boe, from, to);
+  // A second startup verifier can find the selected timing already active.
+  for (auto t : timings) {
+    auto io = model::modeSwitchFixture();
+    const m::Options opt{.fixedHz = t.hz};
+    CHECK(!m::switchTiming(io, t.hz, opt).why);
+    const auto again = m::switchTiming(io, t.hz, opt);
+    if (again.why) std::fprintf(stderr, "reverify %u: %s\n", t.hz, again.why);
+    CHECK(!again.why && !again.timingTouched && again.rate.lockstep);
+  }
   failures();
   std::printf("panelcolour rates: 84 directed transitions, %u checks passed\n", checks);
 }

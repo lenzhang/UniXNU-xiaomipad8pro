@@ -75,12 +75,12 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   const bool builtin = argNumber("native-gop-display-builtin", 1, 0, UINT32_MAX) == 1;
   const unsigned dynamic = argNumber("piano-dpu-dyn-refresh", builtin ? 1 : 0, 0, UINT32_MAX);
   const bool pair = dynamic == 1 && args.modeHz == modes::kInheritedModeHz && args.modesEnabled();
-  args.dynamicRefresh = pair && !builtin && !legacyRefresh && refreshDb <= 2;
+  args.dynamicRefresh = pair && !builtin && refreshDb <= 2;
   args.presentationRefresh = pair && builtin;
   const auto dpStream = pianodpd::streamProfile([&](const char *name, uint32_t fallback) {
     return argNumber(name, fallback, 0, UINT32_MAX);
   });
-  args.nativeRefresh = pair && !legacyRefresh && refreshDb <= 2 && dpStream != pianodpd::Stream::pattern;
+  args.nativeRefresh = pair && refreshDb <= 2 && dpStream != pianodpd::Stream::pattern;
   args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1, unsigned(dpStream));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);

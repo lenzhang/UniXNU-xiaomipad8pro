@@ -92,7 +92,10 @@ void cycle(unsigned hz, bool stop)
   CHECK(!io.glitches && !io.desync && !io.commandsInFrame && !io.modeUnderruns());
   const auto live = readPath(io);
   const m::LinkLive links[] = {m::readTiming(io, live.link[0], 0), m::readTiming(io, live.link[1], 1)};
-  CHECK(m::classify(links).hz == hz);
+  CHECK(m::classify(links).hz == hz && m::matchesScanout(io, live, hz));
+  auto split = live;
+  split.link[1].dsiTotal ^= 1u << 16;
+  CHECK(!m::matchesScanout(io, split, hz));
   apply(true);
   // A replacement curve that cannot be represented must drop the stale blue fit.
   for (unsigned i = 0; i < kGammaEntries; ++i) lut[2 * kGammaChannelWords + i + 1] = (i * i * 2) / 255;

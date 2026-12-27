@@ -26,6 +26,22 @@ LinkLive readTiming(Io &io, const Link &link, unsigned l)
   };
 }
 
+// A wake can leave both INTFs scanning the same period while one DSI
+// controller still has the old TOTAL. Check the retained selection on both.
+template <class Io>
+bool matchesScanout(Io &io, const LivePath &path, unsigned hz)
+{
+  if (!path.ok) return false;
+  const auto *listed = modeByHz(hz);
+  const Mode mode = listed ? *listed : familyMode(hz);
+  for (unsigned l = 0; l < 2; ++l) {
+    const auto live = readTiming(io, path.link[l], l);
+    const auto words = plan(geometry(live), mode);
+    if (words.pixelClockHz != kPixelClockHz || firstDifference(words, live)) return false;
+  }
+  return true;
+}
+
 constexpr uint32_t shortWrite(uint8_t command, uint8_t value)
 {
   return 0x00150000u | (uint32_t(value) << 8) | command;  // DCS short write with one parameter, virtual channel 0
@@ -619,7 +635,11 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     r.why = "live rate differs from the published mode";
     return r;
   }
-  if (o.vfpFamily ? !vfpRate(r.from) : (o.runtime || !o.allowUnqualified) && !selectableRate(r.from, o.runtime && o.nativeModes)) {
+  // A fixed caller may reverify its own active timing. Runtime requests
+  // still require the negotiated selector, even for a no-op.
+  const bool sourceReady = o.runtime ? selectableRate(r.from, o.nativeModes)
+                                     : o.allowUnqualified || r.from == hz || dynamicRate(r.from);
+  if (o.vfpFamily ? !vfpRate(r.from) : !sourceReady) {
     r.why = "the inherited mode is not qualified for the boot switch";
     return r;
   }
@@ -652,8 +672,9 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   } else {
     uint64_t began = o.initialCadence ? io.nowUs() : 0;
     r.counters = initCounters(io, p);
-    if (!r.counters.moving && o.initialCadence) {
-      // COUNT_EN can precede the first live vblank on the inherited engine.
+    if (!r.counters.moving && (o.initialCadence || r.from == 30)) {
+      // COUNT_EN can precede live vblank. At 30 Hz the first 50 ms
+      // counter window may contain only one edge. Retry in the next phase.
       began = io.nowUs();
       r.counters = initCounters(io, p);
     }
