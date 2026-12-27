@@ -17,8 +17,9 @@
 #     best-effort runtime bootout for com.apple.mobileactivationd only, which is
 #     already disabled in disabled.plist yet loaded due to launchd force-enabled).
 #   - Preserves Weather, desktop widgets, and core OS and hardware services.
-#   - Gives back what a list no longer names: the receipt entry is retired, and the eight R1
-#     calendar jobs (2026-12-09) are each enabled again once (launchctl enable, no bootstrap).
+#   - Gives back what a list no longer names: the receipt entry is retired to its recorded original
+#     (a job that was off before this policy stays off), the eight R1 calendar jobs (2026-12-09)
+#     are each enabled again once, and so are the R2 services, with a load.
 #
 # Usage:
 #   piano-boot-quiet.sh [--profile recommended|minimal] [--include-home] [--uid 501]
@@ -61,12 +62,9 @@ NOTIFY_DIR=''
 # loads them: com.apple.GameController.gamecontrollerd (system) and the gui/501 agents
 # com.apple.GamePolicyAgent, com.apple.WindowManager.agent (its plist file is
 # com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (owner
-# policy keeps chronod and weatherd on in any case). Genuinely noisy/broken/useless jobs stay put:
-# passd (piano-passd-policy), mobileactivationd (bootout), siriappintentsd, suggestd,
-# PerfPowerServices (k27-deny-exec + the desktop images' LOOPS),
-# xprotectd's respawn loop (the images' LOOPS), fairplayd, mediaanalysisd (buckets).
-# com.apple.duetexpertd left GUI_BLOAT on 2026-12-18 (R2_GUI): it hosts
-# com.apple.proactive.appDirectory for Siri AI's Apps (Launchpad) grid.
+# policy keeps chronod and weatherd on in any case).
+# Off by other parts of piano, not here: passd (piano-passd-policy), watchdogd, PerfPowerServices,
+# xprotectd and fskitd (the seed).
 # The Spotlight indexers (com.apple.metadata.mds, .index, .scan) are likewise never
 # disabled here; piano-spotlight-index clears the VM-era seed's disable of them.
 # ---------------------------------------------------------------------------
@@ -85,7 +83,7 @@ com.apple.lskdd
 com.apple.fairplayd
 '
 
-# Tier 2A: pure telemetry / periodic reporting bloat (system domain)
+# Tier 2A (system domain): telemetry. The owner decides; nothing here depends on a driver.
 # 2026-12-09 (the boot-quiet phase 2 REA, restore batch R1): the four one-shot calendar jobs
 # usbctelemetryd, csrutil.report, logkextloadsd and systemstats.daily left this list (R1_SYS).
 SYS_TELEMETRY='
@@ -99,17 +97,15 @@ SYS_FORCE_ENABLED_BOOTOUT='
 com.apple.mobileactivationd
 '
 
-# Bucket 1 (gui/<uid> domain): agents that crash on every use on piano, in both profiles.
-# com.apple.mediaanalysisd (2026-12-01): with no ANE its models run on the GPU path
-# (NativeAdrenoMetal on PianoA830) and the process dies by a signal within seconds of
-# every GPU session (204 crash reports on 2026-11-29, about 27/h while apps are used,
-# each with a ReportCrash run). Off until the GPU lane closes that crash; the Photos
-# analysis it serves crashes today anyway. Rollback restores the recorded state.
+# Bucket 1 (gui/<uid> domain), both profiles.
+# com.apple.mediaanalysisd (2026-12-01): Live Text, Visual Look Up and the Photos analysis. The crash that put it here was our
+# Metal driver's (newBufferWithIOSurface: answered nil) and is fixed since that evening. It stays until a tablet gives the
+# right answers to the six Vision requests of W-223: the service stores what they answer in the Photos library.
 GUI_BROKEN='
 com.apple.mediaanalysisd
 '
 
-# Tier 2A: pure telemetry / ad-attribution bloat (gui/<uid> domain)
+# Tier 2A (gui/<uid> domain): ad privacy and search feedback. The owner decides.
 # 2026-12-09 (R1): the three one-shot calendar jobs pluginkit.pkreporter, appleseed.seedusaged
 # and loginwindow.LWWeeklyMessageTracer left this list (R1_GUI).
 GUI_TELEMETRY='
@@ -117,41 +113,9 @@ com.apple.ap.adprivacyd
 com.apple.parsec-fbf
 '
 
-# Tier 2B: ANE-less ML / Duet / Siri / Intelligence / bloat agents re-enabled in v13.1y7
-# (Owner policy: keep com.apple.weatherd and chronod/desktop widgets enabled.)
-# com.apple.siriactionsd left this list on 2026-12-01: it serves
-# com.apple.siri.VoiceShortcuts.xpc, without which the Control Center Stage Manager
-# control (WindowManagerControlsExtension) cannot serialize StageManagerToggleIntent and
-# dies in WidgetKit/ControlAction.swift:70 at every login. retire_stale() gives an
-# installed system its recorded state back.
-# com.apple.speech.speechdatainstallerd left this list on 2026-12-09 (R1_GUI): a weekly one-shot.
-# com.apple.duetexpertd left this list on 2026-12-18 (R2_GUI): it is an adaptive on-demand
-# MachService agent hosting com.apple.proactive.appDirectory (ATXAppDirectoryClient), without
-# which Siri AI.app's Apps / Launchpad grid (SpotlightUIShared.AppZKWQuery, shouldUseDefault=NO)
-# fails XPC lookup with NSCocoaErrorDomain 4099 and renders 0 categories and 0 app icons.
-GUI_BLOAT='
-com.apple.amsengagementd
-com.apple.tipsd
-com.apple.newsd
-com.apple.gamed
-com.apple.peopled
-com.apple.assistantd
-com.apple.siriinferenced
-com.apple.siriknowledged
-com.apple.siriappintentsd
-com.apple.suggestd
-com.apple.SiriTTSTrainingAgent
-com.apple.intelligencecontextd
-com.apple.intelligenceflowd
-com.apple.intelligenceplatformd
-com.apple.intelligencetasksd
-com.apple.visualintelligenced
-com.apple.callintelligenced
-com.apple.knowledgeconstructiond
-com.apple.spotlightknowledged
-com.apple.spotlightknowledged.importer
-com.apple.spotlightknowledged.updater
-'
+# Tier 2B is gone (2026-12-27): the 21 Siri, Apple Intelligence, Spotlight knowledge, App Store, Tips, News, Game Center and
+# people agents were off from 2026-11-28 as "bloat", without a crash report or a driver reason. launchd starts them on demand,
+# in both profiles. retire_stale() gives an installed system the state the receipt recorded for each.
 
 # ---------------------------------------------------------------------------
 # Restore batch R1 (2026-12-09, the boot-quiet phase 2 REA): the eight one-shot calendar jobs
@@ -256,11 +220,6 @@ target_list() {
   for l in $GUI_BROKEN $GUI_TELEMETRY; do
     [ -n "$l" ] && printf '%s %s\n' "$GUI_DOMAIN" "$l"
   done
-  if [ "$PROFILE" = recommended ]; then
-    for l in $GUI_BLOAT; do
-      [ -n "$l" ] && printf '%s %s\n' "$GUI_DOMAIN" "$l"
-    done
-  fi
   if [ "$INCLUDE_HOME" = 1 ]; then
     printf '%s %s\n' "$GUI_DOMAIN" "com.apple.homed"
   fi
@@ -271,7 +230,7 @@ all_labels() {
   for l in $SYS_BROKEN $SYS_TELEMETRY; do
     [ -n "$l" ] && printf 'system %s\n' "$l"
   done
-  for l in $GUI_BROKEN $GUI_TELEMETRY $GUI_BLOAT com.apple.homed; do
+  for l in $GUI_BROKEN $GUI_TELEMETRY com.apple.homed; do
     [ -n "$l" ] && printf '%s %s\n' "$GUI_DOMAIN" "$l"
   done
 }
@@ -407,7 +366,7 @@ do_dry_run() {
     while IFS='	' read -r dom label orig; do
       [ -n "$dom" ] || continue
       is_listed "$dom" "$label" || r2_waits "$dom" "$label" ||
-        printf '  RETIRE %-9s %-48s no list names it -> back to %s\n' "$dom" "$label" "$orig"
+        printf '  RETIRE %-9s %-48s no list names it -> %s\n' "$dom" "$label" "$(retire_goal "$orig")"
     done < "$RECEIPT"
   fi
   printf '  R1     one-time enable: %s of 8 label(s) still to look at (launchctl enable only; no bootstrap)\n' "$(r1_open)"
@@ -601,7 +560,7 @@ do_status() {
     [ -n "$dom" ] || continue
     if ! is_listed "$dom" "$label"; then
       r2_waits "$dom" "$label" && continue   # counted by r2_open below
-      say "RETIRE pending $dom/$label: no list names it; the next apply restores '$orig'"
+      say "RETIRE pending $dom/$label: no list names it; next apply: $(retire_goal "$orig")"
       pending=$((pending + 1))
       continue
     fi
@@ -681,11 +640,10 @@ restore_entry() {
       fi
       # Re-bootstrap into live domain when plist exists and domain is active (system or gui).
       plist=$(plist_path "$dom" "$label")
+      # Enabled is what lasts: a load that fails now does not hold up the other labels, as in reenable_r2.
       if [ "$eff_dom" = "$dom" ] && [ -f "$plist" ] && ! job_loaded "$eff_dom" "$label"; then
-        if ! launchctl bootstrap "$eff_dom" "$plist" >/dev/null 2>&1; then
-          say "FAIL $eff_dom/$label: bootstrap of $plist failed"
-          return 1
-        fi
+        launchctl bootstrap "$eff_dom" "$plist" >/dev/null 2>&1 || job_loaded "$eff_dom" "$label" ||
+          say "WARN $eff_dom/$label: enabled, but not loaded now; launchd loads it at the next boot or login"
       fi
       ;;
     *)
@@ -702,6 +660,12 @@ restore_entry() {
 # entry whose user domain does not exist yet waits for the login pass (RETIRE_WAIT). The
 # R1 labels are the one-time enable's (reenable_r1 below): an entry it has not settled
 # stays in the receipt untouched, and is never bootstrapped by hand.
+# A label recorded as `true` was off before this policy: nothing is given back and nothing is written, so it stays off, or
+# on where somebody enabled it since.
+retire_goal() {
+  if [ "$1" = true ]; then echo "left as it is (off before this policy)"; else echo "back to $1"; fi
+}
+
 RETIRED=0
 RETIRE_WAIT=0
 RETIRE_ERRS=0
@@ -718,6 +682,10 @@ retire_stale() {
     fi
     if r1_is_open "$dom" "$label" || r2_waits "$dom" "$label"; then
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
+      continue
+    fi
+    if [ "$orig" = true ]; then
+      say "left $dom/$label as it is: it was off before this policy (launchctl enable $dom/$label turns it on)"
       continue
     fi
     restore_entry "$dom" "$label" "$orig"

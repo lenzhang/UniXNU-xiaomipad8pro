@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +26,19 @@ R1 = set(R1_SYSTEM + R1_GUI)
 R2_SYSTEM = ("com.apple.nfcd", "com.apple.accessoryupdaterd")
 R2_GUI = ("com.apple.duetexpertd",)
 R2 = set(R2_SYSTEM + R2_GUI)
-POLICY_LISTS = ("SYS_BROKEN", "SYS_TELEMETRY", "SYS_FORCE_ENABLED_BOOTOUT", "GUI_BROKEN", "GUI_TELEMETRY", "GUI_BLOAT")
+POLICY_LISTS = ("SYS_BROKEN", "SYS_TELEMETRY", "SYS_FORCE_ENABLED_BOOTOUT", "GUI_BROKEN", "GUI_TELEMETRY")
+# The former GUI_BLOAT (2026-12-27): on-demand agents this policy had off as "bloat". An installed system gets the state its
+# receipt recorded; one recorded as `true` was off before the policy and is left alone.
+RESTORED_GUI = (
+    "com.apple.amsengagementd", "com.apple.tipsd", "com.apple.newsd", "com.apple.gamed", "com.apple.peopled",
+    "com.apple.assistantd", "com.apple.siriinferenced", "com.apple.siriknowledged", "com.apple.siriappintentsd",
+    "com.apple.suggestd", "com.apple.SiriTTSTrainingAgent", "com.apple.intelligencecontextd",
+    "com.apple.intelligenceflowd", "com.apple.intelligenceplatformd", "com.apple.intelligencetasksd",
+    "com.apple.visualintelligenced", "com.apple.callintelligenced", "com.apple.knowledgeconstructiond",
+    "com.apple.spotlightknowledged", "com.apple.spotlightknowledged.importer", "com.apple.spotlightknowledged.updater")
+# Still held of the 28 names of the 2026-12-26 trial: Live Text until W-223 is right on a tablet, the rest for the owner.
+STILL_HELD = {"system": ("com.apple.SubmitDiagInfo", "com.apple.powerdatad"),
+              "gui/501": ("com.apple.mediaanalysisd", "com.apple.ap.adprivacyd", "com.apple.parsec-fbf")}
 
 
 def script_list(*names):
@@ -34,11 +47,10 @@ def script_list(*names):
     return [label for name in names for label in re.search(rf"^{name}='(.*?)'", text, re.M | re.S).group(1).split()]
 
 
-# How many labels a run switches off, from the lists themselves: the system ones, UID 501's in the minimal and in the
-# recommended profile. The rows that need a user agent on the off side name the opt-in com.apple.homed (HOME).
+# How many labels a run switches off, from the lists themselves: the system ones and UID 501's, the same in both profiles.
+# The rows that need a user agent on the off side name the opt-in com.apple.homed (HOME).
 SYS_OFF = len(script_list("SYS_BROKEN", "SYS_TELEMETRY"))
 GUI_MIN = len(script_list("GUI_BROKEN", "GUI_TELEMETRY"))
-GUI_ALL = GUI_MIN + len(script_list("GUI_BLOAT"))
 HOME = "com.apple.homed"
 
 MUST_KEEP = {
@@ -55,8 +67,7 @@ MUST_KEEP = {
     "com.apple.photolibraryd",
     "com.apple.cloudphotod",
     "com.apple.photoanalysisd",
-    # com.apple.mediaanalysisd left this set on 2026-12-01: it crashes on every GPU session on piano
-    # (GUI_BROKEN in the script); it comes back when the GPU lane closes that crash.
+    # com.apple.mediaanalysisd left this set on 2026-12-01 (GUI_BROKEN in the script); it comes back with W-223.
     "com.apple.mobileassetd",
     "com.apple.cloudd",
     "com.apple.syncdefaultsd",
@@ -84,6 +95,7 @@ MUST_KEEP = {
     # Restore batch R2 (2026-12-18): com.apple.duetexpertd serves com.apple.proactive.appDirectory
     # for the Apps (Launchpad) grid and must never be disabled by boot-quiet again.
     *R2,
+    *RESTORED_GUI,
 }
 
 # The --apply pass makes ~170 launchctl stub calls. A "#!/usr/bin/env python3"
@@ -117,6 +129,7 @@ case $cmd in
 print)
   grep -qxF "domain $dom" "$db" || exit 113
   if [ -z "$lbl" ]; then printf '%s = {}\n' "$dom"; exit 0; fi
+  if grep -qxF "idle $dom $lbl" "$db"; then printf '%s/%s = { state = not running, last exit code = 0 }\n' "$dom" "$lbl"; exit 0; fi
   if grep -qxF "loaded $dom $lbl" "$db"; then printf '%s/%s = { state = running }\n' "$dom" "$lbl"; exit 0; fi
   exit 113
   ;;
@@ -250,7 +263,7 @@ class Harness:
         # Create dummy plists for all loaded/common targets so bootstrap tests work.
         for l in (*script_list("SYS_BROKEN", "SYS_TELEMETRY"), *R1_SYSTEM, *R2_SYSTEM):
             (self.root / "System/Library/LaunchDaemons" / f"{l}.plist").write_text("<plist/>")
-        for l in (*script_list("GUI_BROKEN", "GUI_TELEMETRY", "GUI_BLOAT"), *R1_GUI, *R2_GUI, HOME,
+        for l in (*script_list("GUI_BROKEN", "GUI_TELEMETRY"), *RESTORED_GUI, *R1_GUI, *R2_GUI, HOME,
                   "com.apple.weatherd", "com.apple.chronod", "com.apple.siriactionsd"):
             (self.root / "System/Library/LaunchAgents" / f"{l}.plist").write_text("<plist/>")
 
@@ -296,14 +309,14 @@ class Harness:
             data["loaded"].setdefault(dom, [])
         return data
 
-    def run(self, *args, shell="/bin/sh", event="com.unixnu.piano.slim.session"):
+    def run(self, *args, shell="/bin/sh", event="com.unixnu.piano.slim.session", script=SCRIPT):
         env = dict(os.environ)
         env["PATH"] = f"{self.bin}:/usr/bin:/bin"
         env["PIANO_USERLAND_ROOT"] = str(self.root)
         env["PIANO_BOOT_QUIET_NO_ROOT"] = "1"
         env["STUB_DB"] = str(self.db_path)
         env["BOOT_QUIET_EVENT"] = event
-        return subprocess.run([shell, str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=45)
+        return subprocess.run([shell, str(script), *args], env=env, capture_output=True, text=True, timeout=45)
 
 
 def run_tests():
@@ -347,7 +360,7 @@ def run_tests():
         # 2. Apply (recommended): disables + boots out all targets, sets powernap=0, handles mobileactivationd bootout.
         r = h.run("--include-home", "--apply")
         assert r.returncode == 0, r.stdout + r.stderr
-        assert f"PASS applied={SYS_OFF + GUI_ALL + 1} " in r.stdout, r.stdout
+        assert f"PASS applied={SYS_OFF + GUI_MIN + 1} " in r.stdout, r.stdout
         assert "com.apple.mobileactivationd=booted_out" in r.stdout
         db = h.db()
         assert db["ac_powernap"] == 0
@@ -543,6 +556,13 @@ def run_tests():
         assert h.db()["disabled"]["uid/501"]["com.apple.siriactionsd"] == "enabled"
         assert h.run("--rollback").returncode == 0
 
+    print("PARTS 1 TO 13 PASSED (piano-boot-quiet.sh)")
+
+
+def one_time_tests():
+    with tempfile.TemporaryDirectory(prefix="test-boot-quiet-once-") as td:
+        h = Harness(Path(td))
+
         # 14. Restore batch R1 (2026-12-09): the eight one-shot calendar jobs are in no policy list, and the script
         #     enables each of them again exactly once (launchctl enable, its own receipt, no bootstrap) and nothing else.
         state = h.root / "private/var/db/piano-userland/boot-quiet"
@@ -609,7 +629,7 @@ def run_tests():
         assert r_dry.returncode == 0 and "R1     one-time enable: 8 of 8" in r_dry.stdout and not r1_file.exists(), r_dry.stdout
         start = len(h.db()["calls"])
         r = h.run("--apply")
-        assert r.returncode == 0 and f"PASS applied={SYS_OFF + GUI_ALL} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and f"PASS applied={SYS_OFF + GUI_MIN} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
         calls = h.db()["calls"][start:]
         want = [("enable", "system", label) for label in R1_SYSTEM] + [("enable", "gui/501", label) for label in R1_GUI]
         assert sorted(r1_calls(calls)) == sorted(want), r1_calls(calls)
@@ -628,7 +648,7 @@ def run_tests():
         r_again = h.run("--apply")
         assert r_again.returncode == 0 and " r1=" not in r_again.stdout, r_again.stdout
         r_st = h.run("--status")
-        assert r_st.returncode == 0 and f"PASS ok={SYS_OFF + GUI_ALL} " in r_st.stdout and "R1" not in r_st.stdout, r_st.stdout
+        assert r_st.returncode == 0 and f"PASS ok={SYS_OFF + GUI_MIN} " in r_st.stdout and "R1" not in r_st.stdout, r_st.stdout
         d = h.db()
         d["disabled"]["system"]["com.apple.csrutil.report"] = "disabled"
         h.save(d)
@@ -737,7 +757,7 @@ def run_tests():
         assert not [label for label in R1 if label in (state / "receipt.tsv").read_text()]
         start = fresh(gui=False, user=True, disabled=disabled)
         r = h.run("--include-home", "--apply")
-        assert r.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_ALL + 1} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_MIN + 1} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
         assert all(("enable", "user/501", label) in r1_calls(h.db()["calls"][start:]) for label in R1_GUI)
         # nobody logged in at all, the receipt naming the four of UID 501: they wait for the login pass untouched
         # (no enable, no bootstrap), the policy applies, and status says both
@@ -917,8 +937,153 @@ def run_tests():
         r_none = h.run("--status")   # really never applied: the old answer stands
         assert r_none.returncode == 1 and "NOT_APPLIED" in r_none.stdout, r_none.stdout
 
-    print("ALL 16 HOST UNIT TESTS PASSED (piano-boot-quiet.sh)")
+    print("PARTS 14 TO 16 PASSED (piano-boot-quiet.sh)")
+
+
+def former_policy(path):
+    """The policy as installed before 2026-12-27: this helper with the 21 agents and the two system jobs still on its lists."""
+    text = SCRIPT.read_text()
+    for old, new in (("SYS_BROKEN='\n", "SYS_BROKEN='\n" + "\n".join(R2_SYSTEM) + "\n"),
+                     ("GUI_TELEMETRY='\n", "GUI_TELEMETRY='\n" + "\n".join(RESTORED_GUI) + "\n"),
+                     ("R2_SYS='\n" + "\n".join(R2_SYSTEM) + "\n", "R2_SYS='\n")):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    path.write_text(text)
+    return path
+
+
+def restore_tests(part):
+    """17. The restore of 2026-12-27 on an installed system: the 21 agents by their receipt, the two system jobs once.
+    The three parts share nothing, so they run side by side."""
+    tips, game = "com.apple.tipsd", "com.apple.gamed"
+    given = [label for label in RESTORED_GUI if label != tips]
+    held = {(dom, label) for dom, name in (("system", ("SYS_BROKEN", "SYS_TELEMETRY")), ("gui/501", ("GUI_BROKEN", "GUI_TELEMETRY")))
+            for label in script_list(*name)}
+    with tempfile.TemporaryDirectory(prefix="test-boot-quiet-restore-") as td:
+        h = Harness(Path(td))
+        old = former_policy(Path(td) / "former.sh")
+        state = h.root / "private/var/db/piano-userland/boot-quiet"
+
+        def receipt():
+            rows = [line.split("\t") for line in (state / "receipt.tsv").read_text().splitlines()]
+            return {(dom, label): orig for dom, label, orig in rows}
+
+        def writes(start):
+            """(operation, label) of the launchctl calls since start that change something."""
+            return [(c[0], c[-1].rsplit("/", 1)[-1].removesuffix(".plist")) for c in h.db()["calls"][start:]
+                    if c[0] not in ("print", "print-disabled")]
+
+        def is_on(label, table="uid/501", dom="gui/501"):
+            db = h.db()
+            return db["disabled"].get(table, {}).get(label) != "disabled" and label in db["loaded"][dom]
+
+        def installed(originals, **db):
+            """An installed system without running the former helper: its receipt, and everything it names off."""
+            shutil.rmtree(state, ignore_errors=True)
+            state.mkdir(parents=True)
+            (state / "receipt.tsv").write_text("".join(f"{dom}\t{label}\t{orig}\n" for (dom, label), orig in originals.items()))
+            h.reset_db(disabled={"system": {label: "disabled" for dom, label in originals if dom == "system"},
+                                 "uid/501": {label: "disabled" for dom, label in originals if dom != "system"}},
+                       loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.weatherd"]}, **db)
+
+        # The five that stay on a list are exactly the ones named as open; with the restored ones they are the 28.
+        assert {(dom, label) for dom, labels in STILL_HELD.items() for label in labels} <= held
+        assert len(RESTORED_GUI) == 21 and len(set(RESTORED_GUI) | set(R2_SYSTEM) | {l for v in STILL_HELD.values() for l in v}) == 28
+
+        if part == "upgrade":
+            # a. The former helper on a system where a person had Tips off, then this one: 20 agents and the two system jobs are
+            #    enabled and loaded; no launchctl write names Tips; ads, search feedback, telemetry and Live Text stay off.
+            h.reset_db(disabled={"uid/501": {tips: "disabled", "com.apple.newsd": "enabled"}},
+                       loaded={"system": ["com.apple.nfcd"], "gui/501": [game, "com.apple.newsd", "com.apple.weatherd"]})
+            r = h.run("--apply", script=old)
+            assert r.returncode == 0 and f"PASS applied={len(held) + 23} " in r.stdout, r.stdout + r.stderr
+            assert receipt()["gui/501", tips] == "true" and receipt()["gui/501", game] == "default"
+            assert not is_on(game) and not is_on("com.apple.nfcd", "system", "system")
+            r = h.run("--status")
+            assert r.returncode == 0 and f"RETIRE pending gui/501/{tips}: no list names it; next apply: left as it is" in r.stdout, r.stdout
+            assert f"RETIRE pending gui/501/{game}: no list names it; next apply: back to default" in r.stdout, r.stdout
+            start = len(h.db()["calls"])
+            r = h.run("--apply")
+            assert r.returncode == 0 and "retired=20" in r.stdout and " r2=2" in r.stdout, r.stdout + r.stderr
+            assert "WARN" not in r.stdout and f"left gui/501/{tips} as it is" in r.stdout, r.stdout
+            assert all(is_on(label) for label in given) and all(is_on(label, "system", "system") for label in R2_SYSTEM)
+            assert h.db()["disabled"]["uid/501"][tips] == "disabled" and not [w for w in writes(start) if w[1] == tips], writes(start)
+            assert set(receipt()) == held, receipt()
+            for dom, labels in STILL_HELD.items():
+                assert all(h.db()["disabled"]["system" if dom == "system" else "uid/501"][label] == "disabled" for label in labels)
+            assert not [w for w in writes(start) if w[0] == "bootout" and w[1] != "com.apple.mobileactivationd"], writes(start)
+
+            # b. The next boots write nothing about them. An agent that exited normally (loaded, idle, last exit 0) or was
+            #    unloaded is no drift and is not started; one a person switches off afterwards stays off.
+            settled, start = receipt(), len(h.db()["calls"])
+            db = h.db()
+            db["loaded"]["gui/501"].remove("com.apple.suggestd")
+            db["disabled"]["uid/501"]["com.apple.newsd"] = "disabled"
+            h.save(db)
+            with h.db_path.open("a") as f:
+                f.write(f"idle gui/501 {game}\n")
+            for _ in range(2):
+                r = h.run("--apply")
+                assert r.returncode == 0 and "retired=" not in r.stdout and " r2=" not in r.stdout, r.stdout
+            assert not [w for w in writes(start) if w[1] in RESTORED_GUI + R2_SYSTEM], writes(start)
+            assert receipt() == settled and h.db()["disabled"]["uid/501"]["com.apple.newsd"] == "disabled"
+            r = h.run("--status")
+            assert r.returncode == 0 and f"PASS ok={len(held)} drift=0" in r.stdout and "RETIRE" not in r.stdout, r.stdout
+            h.save(h.db())   # drops the idle mark
+
+            # c. The former helper again (a kit rollback) switches them off; this one gives them back again, not Tips or News.
+            assert h.run("--apply", script=old).returncode == 0
+            assert not is_on(game) and receipt()["gui/501", tips] == receipt()["gui/501", "com.apple.newsd"] == "true"
+            r = h.run("--apply")
+            assert r.returncode == 0 and "retired=21" in r.stdout, r.stdout   # 19 agents and the two settled system jobs
+            assert is_on(game) and is_on("com.apple.nfcd", "system", "system")
+            assert h.db()["disabled"]["uid/501"][tips] == h.db()["disabled"]["uid/501"]["com.apple.newsd"] == "disabled"
+
+            # d. --rollback gives back what is still held and leaves the restored ones and Tips as they are.
+            start = len(h.db()["calls"])
+            r = h.run("--rollback")
+            assert r.returncode == 0 and f"RESTORED count={len(held)}" in r.stdout and not (state / "receipt.tsv").exists(), r.stdout
+            assert not [w for w in writes(start) if w[1] in RESTORED_GUI + R2_SYSTEM], writes(start)
+            assert is_on(game) and is_on("com.apple.mediaanalysisd") and h.db()["disabled"]["uid/501"][tips] == "disabled"
+
+        if part == "login":
+            # e. Boot before login. The system pass gives the two system jobs back, one of them recorded `true` by the old seed;
+            #    the agents wait for the login pass. One that does not load now is a WARN and holds up nobody.
+            installed({("system", "com.apple.nfcd"): "true", ("system", "com.apple.accessoryupdaterd"): "default",
+                       ("gui/501", game): "default", ("gui/501", "com.apple.peopled"): "false", ("gui/501", tips): "true"},
+                      gui=False, user=False, fail_ops=[f"bootstrap:gui/501/{game}"])
+            r = h.run("--boot")
+            first, second = r.stdout.split("PENDING applied=", 1)
+            assert r.returncode == 0 and "restored system/com.apple.nfcd" in first and game not in first, r.stdout + r.stderr
+            assert f"WARN gui/501/{game}: enabled, but not loaded now" in second and "retired=2" in second and "PASS" in second, r.stdout
+            assert h.db()["disabled"]["uid/501"][game] == "enabled" and is_on("com.apple.peopled")
+            assert all(is_on(label, "system", "system") for label in R2_SYSTEM) and set(receipt()) == held
+
+        if part == "failure":
+            # f. A failing enable keeps its entry and is tried again; the others are given back. An agent recorded `true` that
+            #    somebody enabled since the last boot stays enabled.
+            installed({("gui/501", game): "default", ("gui/501", "com.apple.peopled"): "default", ("gui/501", tips): "true"},
+                      fail_ops=[f"enable:gui/501/{game}"])
+            db = h.db()
+            db["disabled"]["uid/501"][tips] = "enabled"
+            h.save(db)
+            r = h.run("--apply")
+            assert r.returncode == 1 and f"FAIL gui/501/{game}: launchctl enable failed" in r.stdout and "errors=1" in r.stdout, r.stdout
+            assert is_on("com.apple.peopled") and receipt()["gui/501", game] == "default" and ("gui/501", tips) not in receipt()
+            db = h.db()
+            db["fail_ops"] = []
+            h.save(db)
+            r = h.run("--apply")
+            assert r.returncode == 0 and "retired=1" in r.stdout and is_on(game), r.stdout
+            assert h.db()["disabled"]["uid/501"][tips] == "enabled"
+
+    print(f"PART 17 {part} PASSED (piano-boot-quiet.sh)")
 
 
 if __name__ == "__main__":
-    run_tests()
+    # Independent harnesses, each in its own folder.
+    with ProcessPoolExecutor(5) as pool:
+        for job in [pool.submit(run_tests), pool.submit(one_time_tests),
+                    *(pool.submit(restore_tests, part) for part in ("upgrade", "login", "failure"))]:
+            job.result()
+    print("ALL 17 HOST UNIT TESTS PASSED (piano-boot-quiet.sh)")
