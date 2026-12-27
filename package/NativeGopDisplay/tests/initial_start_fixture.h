@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopSwapAccounting.h"
 #include "../GopModes.h"
 #include "../GopPanelPower.h"
 #include "../GopDpHead.h"
@@ -261,6 +262,7 @@ using io_user_reference_t = uint64_t;
 constexpr unsigned kIOUserNotifyOptionCanDrop = 1;
 constexpr uint64_t kReleaseTime = 1000;
 uint64_t mach_absolute_time() { return kReleaseTime; }
+static void absolutetime_to_nanoseconds(uint64_t value, uint64_t *ns) { *ns = value; }
 struct IOMobileFramebufferLegacy : OSObject {
   alignas(8) uint8_t familyState[9120] = {};
   bool finfo_support_io_shared_queue() { return true; }
@@ -324,6 +326,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
         *fPlugTimer = nullptr;
   // The event sources allocated in start_hardware.
   struct SwapState {
+    gopaccount::Accounting accounting;
     Event *dpHeadEvent = nullptr;
     pianodpd::Request dpHeadQuery, dpHeadConfirm;
     struct DpModeTable {

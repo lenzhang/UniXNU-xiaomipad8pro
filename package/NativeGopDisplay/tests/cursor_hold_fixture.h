@@ -76,7 +76,6 @@ static uint64_t refreshAbsoluteTime(uint64_t ns) { return ns / 1000; }
 namespace gophold {
 static Verdict check(uint64_t submitted, Time time, uint64_t guard, uint32_t swapID = 0) { return holdTable.check(submitted, time, guard, swapID); }
 }
-static bool yuvEnabled() { return false; }
 static bool gVideoRole = false;
 static uint64_t ticketNowUs() { return now.absolute; }
 struct { uint32_t swapID = 0; } gFlipTraceJob;
