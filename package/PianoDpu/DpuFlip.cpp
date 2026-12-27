@@ -693,7 +693,7 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   Cookie *cookie = nullptr;
   uint64_t offset = 0;
   const bool settled = gFlipper.slots.pending < 0 && !gFlipper.directUncertain;
-  if (settled && target.surface && !target.ubwc && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
+  if (settled && target.surface && (!target.ubwc || request->decode) && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
   if (cookie) {
     offset = target.base - smmu::slotIova(unsigned(shown));
@@ -703,9 +703,13 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   IOLockUnlock(lock);
   if (!cookie && !boot) return kIOReturnNotReadable;
 
-  IOMemoryMap *map = cookie ? cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
-  request->error = request->read(request->context, cookie ? cookie->surface : nullptr, map, offset, target.stride);
-  if (map) map->release();
+  if (cookie && target.ubwc) {
+    request->error = request->decode(request->context, cookie->surface, cookie->memory, target.compressed);
+  } else {
+    IOMemoryMap *map = cookie ? cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
+    request->error = request->read(request->context, cookie ? cookie->surface : nullptr, map, offset, target.stride);
+    if (map) map->release();
+  }
   gHw.surfaceRelease(cookie);
   if (request->error) return kIOReturnSuccess;
 

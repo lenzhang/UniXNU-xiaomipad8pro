@@ -4581,6 +4581,7 @@ static constexpr uint64_t kUbwcBytes = kUbwcMetaBytes + kUbwcDataBytes;
 static UbwcRequest ubwcRequest(FakeSurface *surface, uint32_t format = kFourccBgra)
 {
   UbwcRequest u{req(surface, kSplashStride, format), {0, 256, kQcomCompressed, kUbwcMetaBytes, kUbwcDataBytes}};
+  u.plane.seed = surface ? surface->seed : 0;
   u.flip.version = kUbwcVersion;
   u.flip.size = sizeof u;
   u.flip.planes = 2;
@@ -4616,6 +4617,11 @@ static void testLiveUbwcAlias()
   const unsigned writes = r.dpu.flushWrites;
   CHECK(r.f.request(linear, true) == kPianoDpuFlipFormat && r.dpu.flushWrites == writes);
   CHECK(r.f.current.ubwc && surface.refs == 1);
+  CHECK(r.f.current.compressed.metaBytes == kUbwcMetaBytes && r.f.current.compressed.offset == kUbwcMetaBytes);
+  ++surface.seed;
+  CHECK(r.f.requestUbwc(u) == kPianoDpuFlipStale);
+  ++u.plane.seed;
+  CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFormat && r.dpu.flushWrites == writes);
   r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = UINT32_MAX;
   r.f.watch();
   CHECK(r.f.state == State::failed && !surface.refs);
@@ -4658,6 +4664,11 @@ static void testUbwcAdmission()
   invalid([](auto &u) { u.flip.memory = nullptr; }, kPianoDpuFlipMemory);
   invalid([](auto &u) { u.plane.modifier = 0; }, kPianoDpuFlipFormat);
   invalid([](auto &u) { u.plane.modifier ^= 2; }, kPianoDpuFlipFormat);
+  invalid([](auto &u) { ++u.plane.seed; }, kPianoDpuFlipStale);
+  invalid([](auto &u) { u.plane.dataBytes = UINT64_MAX; }, kPianoDpuFlipSize);
+  invalid([](auto &u) { u.plane.metaBytes = UINT64_MAX; }, kPianoDpuFlipSize);
+  invalid([](auto &u) { ++u.plane.metaBytes; }, kPianoDpuFlipSize); // extent overlaps by one
+  invalid([](auto &u) { ++u.plane.dataBytes; }, kPianoDpuFlipSize); // one past descriptor
   invalid([](auto &u) { --u.plane.metaBytes; }, kPianoDpuFlipSize);
   invalid([](auto &u) { --u.plane.dataBytes; }, kPianoDpuFlipSize);
   invalid([](auto &u) { u.flip.planes = 1; }, kPianoDpuFlipPlanes);

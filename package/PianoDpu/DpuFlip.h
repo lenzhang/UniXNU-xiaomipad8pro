@@ -190,6 +190,7 @@ struct Target {
   overlay::BaseSize video{};
   uint32_t base1 = 0, stride1 = 0;
   scaler::Matrix matrix = scaler::Matrix::bt709Limited;
+  PianoDpuCompressed compressed{};
   bool ubwc = false;           // base and stride are the bitstream, base1 and stride1 are metadata
 };
 constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
@@ -205,7 +206,8 @@ inline bool sameProgram(const Target &a, const Target &b)
 inline bool sameTarget(const Target &a, const Target &b)
 {
   return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.scale == b.scale && a.video == b.video &&
-         a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix && a.ubwc == b.ubwc;
+         a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix && a.ubwc == b.ubwc &&
+         a.compressed == b.compressed;
 }
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
@@ -225,7 +227,7 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
     return {kPianoDpuFlipSize};
   const auto align = [](uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); };
   if (r.rowBytes < r.width * 4 || r.rowBytes > UINT16_MAX || r.rowBytes % 256 ||
-      u.metaStride != align((r.width + 15) / 16, 64)) return {kPianoDpuFlipStride};
+      u.metaStride < align((r.width + 15) / 16, 64) || u.metaStride % 64 || u.metaStride > UINT16_MAX) return {kPianoDpuFlipStride};
   if (r.offset % 4096 || u.metaOffset % 64) return {kPianoDpuFlipAlign};
 
   // DPU RGB UBWC reserves padded scanlines and rounds each plane's footprint up to 4 KiB.
@@ -233,9 +235,9 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
   const uint64_t dataBytes = align(r.rowBytes * align(r.height, 16), 4096);
   const uint64_t metaBytes = align(u.metaStride * align((r.height + 3) / 4, 16), 4096);
   if (dataBytes > u.dataBytes || metaBytes > u.metaBytes ||
-      r.offset > limit || u.metaOffset > limit || dataBytes > limit - r.offset || metaBytes > limit - u.metaOffset)
+      r.offset > limit || u.metaOffset > limit || u.dataBytes > limit - r.offset || u.metaBytes > limit - u.metaOffset)
     return {kPianoDpuFlipSize};
-  const uint64_t dataEnd = r.offset + dataBytes, metaEnd = u.metaOffset + metaBytes;
+  const uint64_t dataEnd = r.offset + u.dataBytes, metaEnd = u.metaOffset + u.metaBytes;
   if (r.offset < metaEnd && u.metaOffset < dataEnd) return {kPianoDpuFlipSize};
   const uint64_t start = u.metaOffset < r.offset ? u.metaOffset : r.offset;
   return {kPianoDpuFlipShown, (dataEnd > metaEnd ? dataEnd : metaEnd) - start, start};
@@ -1520,7 +1522,10 @@ class Flipper {
     }
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
-    if (!hw.surfaceBackingCurrent(r)) return refuse(r, kPianoDpuFlipStale);
+    const auto currentBacking = [&] {
+      return hw.surfaceBackingCurrent(r) && (!ubwc || hw.surfaceDirectCurrent(r, ubwc->seed));
+    };
+    if (!currentBacking()) return refuse(r, kPianoDpuFlipStale);
     int s = slots.find(r.surface, r.memory);
     uint64_t mapUs = 0;
     bool mapped = false;
@@ -1580,11 +1585,13 @@ class Flipper {
       t.ubwc = true;
       t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(ubwc->metaOffset);
       t.stride1 = uint32_t(ubwc->metaStride);
+      t.compressed = {uint32_t(r.width), uint32_t(r.height), ubwc->seed, uint32_t(r.offset), t.stride,
+                      uint32_t(ubwc->dataBytes), uint32_t(ubwc->metaOffset), t.stride1, uint32_t(ubwc->metaBytes)};
     }
     if (conflictsWithLiveLayout(r.memory, t)) return refuse(r, kPianoDpuFlipFormat);
     const auto action = cleanForFlip(unsigned(s), r, need, producerComplete, mapped);
     if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
-    if (!hw.surfaceBackingCurrent(r)) {
+    if (!currentBacking()) {
       cleanEpochs[s] = {};
       return refuse(r, kPianoDpuFlipStale);
     }

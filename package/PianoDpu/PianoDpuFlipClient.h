@@ -38,10 +38,19 @@
 #define kPianoDpuScanoutFunction "PianoDpuScanout"
 class OSObject;
 class IOMemoryMap;
+// Only the compressed callback may see a UBWC backing. Offsets are descriptor-relative.
+struct PianoDpuCompressed {
+  uint32_t width = 0, height = 0, seed = 0;
+  uint32_t offset = 0, stride = 0, bytes = 0;
+  uint32_t metaOffset = 0, metaStride = 0, metaBytes = 0;
+  constexpr bool operator==(const PianoDpuCompressed &) const = default;
+};
+class IOMemoryDescriptor;
 struct PianoDpuScanoutRequest {
   int (*read)(void *context, const OSObject *surface, IOMemoryMap *map, uint64_t offset, uint32_t stride);
   void *context;
   int error;                  // callback result
+  int (*decode)(void *, OSObject *, IOMemoryDescriptor *, const PianoDpuCompressed &) = nullptr;
 };
 // Optional second argument to PianoDpuScanout for the boot-gated snapshot diagnostic.
 // A sample is available only when the corresponding try-lock succeeded.
@@ -179,6 +188,7 @@ constexpr uint64_t kQcomCompressed = (5ull << 56) | 1;
 struct UbwcFrame {
   uint64_t metaOffset = 0, metaStride = 0;
   uint64_t modifier = 0, metaBytes = 0, dataBytes = 0;
+  uint32_t seed = 0;  // sampled at handoff, including zero after wrap
 };
 struct UbwcRequest {
   PianoDpuFlipRequest flip;
