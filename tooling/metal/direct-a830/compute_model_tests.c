@@ -314,6 +314,8 @@ tile_fields(const char *path)
             shorts[lane * 16 + 4 + i * step] = in[lane * 4 + i] * 257 + i;
          for (unsigned i = 0; i < 4; ++i)
             bytes[lane * 32 + 20 + ((i * 3 + lane) & 7)] = in[lane * 4 + i];
+         const union { float f; uint32_t u; } whole = {.f = in[lane * 4]};
+         shorts[lane * 16 + 9] = whole.u >> 16;
          shorts[lane * 16 + 14 + (lane & 1)] = 0;
          shorts[128 + lane] = 0x1100 * lane + 7;
          bytes[272 + lane] = 0x30 + lane;

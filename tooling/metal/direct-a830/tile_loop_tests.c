@@ -18,6 +18,7 @@
 #include "dense_copy.h"
 #include "ushort.h"
 #include "native_half.h"
+#include "tile_halves.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1820,6 +1821,42 @@ check_global(unsigned delta, bool ordered)
    ralloc_free(b.shader);
 }
 
+/* The high half of a word stored into the high half of another, whose two shifts folded into a mask. Bits
+ * that leave the field, or that the word keeps, are not the field's. */
+static void
+check_high_half(uint32_t kept, uint32_t stored, bool folds)
+{
+   nir_builder b = fixture();
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *at = nir_ishl_imm(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0), 2);
+   nir_def *bits = nir_iand_imm(&b, x, stored);
+   nir_shared_atomic(&b, 32, at, nir_ior_imm(&b, bits, kept), .atomic_op = nir_atomic_op_iand);
+   nir_shared_atomic(&b, 32, at, bits, .atomic_op = nir_atomic_op_ior);
+   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+   CHECK(nir_shader_intrinsics_pass(b.shader, store_tile_field, nir_metadata_control_flow, ranges) == folds);
+   ralloc_free(ranges);
+   nir_validate_shader(b.shader, "high half");
+   nir_opt_constant_folding(b.shader);
+   unsigned atomics = 0, stores = 0;
+   nir_foreach_block(block, b.impl)
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         atomics += intr->intrinsic == nir_intrinsic_shared_atomic;
+         if (intr->intrinsic != nir_intrinsic_store_shared)
+            continue;
+         stores++;
+         nir_def *half = tile_operand(intr->src[0].ssa, nir_op_u2u16, 0);
+         uint32_t by;
+         CHECK(tile_operand(half, nir_op_ushr, 0) == x && tile_literal(tile_operand(half, nir_op_ushr, 1), &by) && by == 16);
+         CHECK(tile_operand(intr->src[1].ssa, nir_op_iadd, 0) == at &&
+               tile_literal(tile_operand(intr->src[1].ssa, nir_op_iadd, 1), &by) && by == 2);
+      }
+   CHECK(stores == folds && atomics == (folds ? 0 : 2));
+   ralloc_free(b.shader);
+}
+
 static void
 check_saturation(bool saturated, uint32_t bits)
 {
@@ -3057,6 +3094,10 @@ int main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
+   check_high_half(0x0000ffff, 0xffff0000, true);
+   check_high_half(0x0000ffff, 0xfffe0000, false);
+   check_high_half(0x00000fff, 0xfffff000, false);
+   check_high_half(0x0001ffff, 0xffff0000, false);
    for (enum adjacent_case kind = ADJ_OK; kind <= ADJ_BRANCH; ++kind)
       check_adjacent(kind, 2);
    check_adjacent(ADJ_OK, 3);

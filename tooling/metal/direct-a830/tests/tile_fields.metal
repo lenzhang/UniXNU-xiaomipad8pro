@@ -32,6 +32,8 @@ kernel void tile_fields(device const uchar *in [[buffer(0)]], device uint *out [
     threadgroup ushort *at = shorts + lane * 16 + 4;
     for (uint i = 0; i < 3; i++, at += step)
         *at = ushort(in[lane * 4 + i] * 257 + i);
+    // Word 4: a bfloat, the high half of its float, in the high half of the word.
+    reinterpret_cast<threadgroup bfloat *>(words)[lane * 16 + 9] = bfloat(float(in[lane * 4]));
     // Words 5 and 6: bytes, one of them of a word by its high bits.
     for (uint i = 0; i < 4; i++)
         bytes[lane * 32 + 20 + ((i * 3 + lane) & 7)] = in[lane * 4 + i];

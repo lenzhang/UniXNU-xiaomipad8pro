@@ -171,6 +171,9 @@ store_tile_field(nir_builder *b, nir_intrinsic_instr *set, void *ranges)
          value = nir_u2uN(b, nir_ushr_imm(b, whole, start), width);
       else if (!start)
          value = tile_field_value(b, bits, width, ranges);
+      else if (tile_literal(tile_operand(bits, nir_op_iand, 1), &v) && v == ~k)
+         /* What was shifted down to be shifted up: a bfloat is the high half of its float. */
+         value = nir_u2uN(b, nir_ushr_imm(b, tile_operand(bits, nir_op_iand, 0), start), width);
       else if (!tile_literal(tile_operand(bits, nir_op_ishl, 1), &by) || by != start)
          return false;
       else if (start + width == 32) /* the shift drops every bit above the field */
