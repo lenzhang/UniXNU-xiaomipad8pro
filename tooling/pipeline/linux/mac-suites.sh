@@ -24,7 +24,6 @@ suites+=(tooling/k27/run-a830-host-tests.py)
 { python3 -B tooling/k27/stage-piano-gpu-firmware.py && python3 -B tooling/k27/run-a830-host-tests.py --out "$logs/a830"; } > "$logs/$((${#suites[@]} - 1))" 2>&1 & jobs+=($!)
 failed=0
 for i in "${!suites[@]}"; do
-  wait "${jobs[i]}" || { failed=1; echo "FAILED ${suites[i]}"; }
-  tail -n 20 "$logs/$i"
+  if wait "${jobs[i]}"; then tail -n 20 "$logs/$i"; else failed=1; echo "FAILED ${suites[i]}"; cat "$logs/$i"; fi
 done
 exit "$failed"
