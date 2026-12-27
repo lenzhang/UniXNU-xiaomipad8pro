@@ -328,3 +328,15 @@ de0b4eb9e5a383a2db6af4c72ad60f50510155fa, a4ce01cef3280b26b2b7d50e6168fa2d343d2e
 Donor root LICENSE: Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 The donor driver LICENSE and package/PianoWifi/LICENSE share the same terms.
 Original controls in package/PianoWifi/tests/{apple80211,net,sta,sae}_host.cpp.
+
+Data path, A-MSDU and checksums · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Reference: drivers/soc/wifi/Sm8750Wifi/{WifiDp.h,WifiHw.h,WifiHtVht.h}, commits ef8a73078bc2123b7c13ea1185ca765947a4e476,
+3e5b85e27083ff2fef3a187be46ceef2d3a1a671, a808791dcd218b3a0160db104410a54f8755b279,
+63a87ea5956e5ad76830f2f7d85900fb646c0b50 and c9a186e1330303b9d68d12eb2984e78302478194.
+Destination: package/PianoWifi/{WifiDp.h,WifiHw.h}, tests/datapath_host.cpp
+BSD-2-Clause-Patent. Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Taken as design: an A-MSDU's verdict and mpdu_start kept per MPDU, over poll ends and other rings' entries; group DAs inside a
+unicast A-MSDU; the received checksum's conditions. No source excerpts. Ours: the rules follow mac80211 where the reference is
+stricter (EAPOL to this station passes, a subframe for another station takes only itself away, WBM2SW3 has the same rules).
+Facts of Linux ath12k and mac80211 (GPL-2.0-only and BSD-3-Clause-Clear files, read for layouts and rules only, no code):
+wifi7/hal_rx_desc.h, wifi7/hal_desc.h, wifi7/dp_tx.c, wifi7/dp_rx.c, net/mac80211/rx.c, net/wireless/util.c.
