@@ -90,6 +90,7 @@ id<MTLRenderPipelineState> pipeline(NSString *source, void (^configure)(MTLRende
 id<MTLBuffer> buffer(NSUInteger bytes, MTLResourceOptions options) {
     id<MTLBuffer> made = [device newBufferWithLength:bytes options:options];
     requireAPI(made, @"no buffer of %lu bytes", bytes);
+    require(made.length >= bytes, @"%lu bytes returned for a %lu byte request", made.length, bytes);
     if (made.contents) memset(made.contents, 0, bytes);
     return made;
 }
@@ -133,7 +134,9 @@ id<MTLDepthStencilState> depthTest(MTLCompareFunction compare, bool writes) {
     MTLDepthStencilDescriptor *descriptor = [MTLDepthStencilDescriptor new];
     descriptor.depthCompareFunction = compare;
     descriptor.depthWriteEnabled = writes;
-    return [device newDepthStencilStateWithDescriptor:descriptor];
+    id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:descriptor];
+    requireAPI(state, @"no depth/stencil state");
+    return state;
 }
 
 void finish(id<MTLCommandBuffer> commands) {
@@ -145,6 +148,7 @@ void finish(id<MTLCommandBuffer> commands) {
 void submit(void (^record)(id<MTLCommandBuffer>)) {
     @autoreleasepool {
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        requireAPI(commands, @"no command buffer");
         record(commands);
         finish(commands);
     }
@@ -153,6 +157,7 @@ void submit(void (^record)(id<MTLCommandBuffer>)) {
 void render(MTLRenderPassDescriptor *pass, void (^record)(id<MTLRenderCommandEncoder>)) {
     submit(^(id<MTLCommandBuffer> commands) {
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        requireAPI(encoder, @"no command encoder");
         record(encoder);
         [encoder endEncoding];
     });
@@ -161,6 +166,7 @@ void render(MTLRenderPassDescriptor *pass, void (^record)(id<MTLRenderCommandEnc
 void compute(void (^record)(id<MTLComputeCommandEncoder>)) {
     submit(^(id<MTLCommandBuffer> commands) {
         id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        requireAPI(encoder, @"no command encoder");
         record(encoder);
         [encoder endEncoding];
     });
@@ -169,6 +175,7 @@ void compute(void (^record)(id<MTLComputeCommandEncoder>)) {
 void blit(void (^record)(id<MTLBlitCommandEncoder>)) {
     submit(^(id<MTLCommandBuffer> commands) {
         id<MTLBlitCommandEncoder> encoder = [commands blitCommandEncoder];
+        requireAPI(encoder, @"no command encoder");
         record(encoder);
         [encoder endEncoding];
     });
@@ -189,6 +196,7 @@ void multiplyAdd(id<MTLCommandBuffer> commands, id<MTLBuffer> word, uint32_t fac
 kernel void run(device uint &word [[buffer(0)]], constant uint2 &by [[buffer(1)]]) { word = word * by.x + by.y; }
 )metal");
     id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    requireAPI(encoder, @"no compute encoder");
     uint32_t by[] = {factor, added};
     [encoder setComputePipelineState:state];
     [encoder setBuffer:word offset:0 atIndex:0];
@@ -204,18 +212,21 @@ static MTLSize levelSize(id<MTLTexture> texture, NSUInteger level) {
 NSData *bytesOf(id<MTLTexture> texture, NSUInteger bytesPerPixel, NSUInteger level, NSUInteger slice, MTLBlitOption options) {
     MTLSize size = levelSize(texture, level);
     NSUInteger row = size.width * bytesPerPixel, image = row * size.height;
-    id<MTLBuffer> copy = buffer(image * size.depth);
+    NSUInteger bytes = image * size.depth;
+    id<MTLBuffer> copy = buffer(bytes);
+    require(copy.contents, @"inaccessible pixel readback");
     blit(^(id<MTLBlitCommandEncoder> encoder) {
         [encoder copyFromTexture:texture sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
                         toBuffer:copy destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:image options:options];
     });
-    return [NSData dataWithBytes:copy.contents length:copy.length];
+    return [NSData dataWithBytes:copy.contents length:bytes];
 }
 
 void fill(id<MTLTexture> texture, const void *pixels, NSUInteger bytesPerPixel, NSUInteger level, NSUInteger slice) {
     MTLSize size = levelSize(texture, level);
     NSUInteger row = size.width * bytesPerPixel, image = row * size.height;
     id<MTLBuffer> source = [device newBufferWithBytes:pixels length:image * size.depth options:MTLResourceStorageModeShared];
+    requireAPI(source, @"no pixel upload buffer");
     blit(^(id<MTLBlitCommandEncoder> encoder) {
         [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:size
                       toTexture:texture destinationSlice:slice destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];

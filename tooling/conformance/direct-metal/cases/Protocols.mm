@@ -50,6 +50,7 @@ void unrecognized(id self, SEL, SEL method) {
 // crash on zeros, which is no matter here.
 bool onlyRaises(id object, SEL selector, IMP method) {
     pid_t child = fork();
+    require(child >= 0, @"could not fork a protocol probe");
     if (!child) {
         for (int problem : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGALRM}) signal(problem, [](int) { _exit(0); });
         alarm(1);
@@ -58,7 +59,7 @@ bool onlyRaises(id object, SEL selector, IMP method) {
         _exit(0);
     }
     int status = 0;
-    waitpid(child, &status, 0);
+    require(waitpid(child, &status, 0) == child, @"lost protocol probe");
     return WIFEXITED(status) && WEXITSTATUS(status) == raised;
 }
 

@@ -46,3 +46,7 @@ with a slice is added for Textures.mm's read-without-the-usage shader.
 An optional branch now records the actual feature answer (or an optional
 creation probe) independently of its eventual result. Any unsupported
 report without such evidence remains an unexpected refusal.
+
+Gpu.mm treats a missing encoder as a refusal, checks buffer extents before
+copying and reads the requested footprint. Protocols.mm requires a probe
+child to have started and been reaped before using its status.
