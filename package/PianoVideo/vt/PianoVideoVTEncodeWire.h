@@ -231,6 +231,15 @@ public:
     if (!p.value || index >= p.size / refWidth) return Plist::MaxNodes;
     return unsigned(read(p.value + index * refWidth, refWidth));
   }
+  int array(unsigned id) const {
+    const auto p = body(id, 10, refWidth);
+    return p.value ? int(p.size / refWidth) : -1;
+  }
+  unsigned element(unsigned id, unsigned index) const {
+    const auto p = body(id, 10, refWidth);
+    if (!p.value || index >= p.size / refWidth) return Plist::MaxNodes;
+    return unsigned(read(p.value + index * refWidth, refWidth));
+  }
 };
 
 inline int frameOptions(Param param, bool &forceKeyFrame)
@@ -347,8 +356,17 @@ inline int inventoryEntry(Plist &p, bool hevc = false)
 // so a refusal here cannot fall back to the software encoder: accept every
 // value the native session honours (hints included) and refuse the rest.
 // Values are kept as the client sent them; the native settings are derived.
+constexpr uint32_t DefaultBitrate = 2000000;
+
+// The CoreVideo colour names the client gave its content, "" when it gave none.
+struct ColorNames {
+  char primaries[32] = {}, transfer[32] = {}, matrix[32] = {};
+  char *name(unsigned i) { return i == 0 ? primaries : i == 1 ? transfer : matrix; }
+  const char *name(unsigned i) const { return i == 0 ? primaries : i == 1 ? transfer : matrix; }
+};
+
 struct Hints {
-  uint32_t bitrate = 2000000;        // AverageBitRate target, bit/s
+  uint32_t bitrate = DefaultBitrate; // AverageBitRate target, bit/s, 0 = the encoder's choice
   uint32_t fpsMilli = 30000;         // ExpectedFrameRate x 1000
   uint32_t interval = 9;             // MaxKeyFrameInterval, 0 = no limit
   uint32_t intervalMs = 0;           // MaxKeyFrameIntervalDuration, 0 = no limit
@@ -356,15 +374,18 @@ struct Hints {
   uint32_t qualityPct = 0;           // Quality x 100, 0..100 (CQ when set)
   uint64_t fpsBits = 0, durationBits = 0, cbrBits = 0, qualityBits = 0; // client reals, echoed exactly
   bool fpsReal = false, durationReal = false, cbrReal = false, qualityReal = false, qualitySet = false;
-  bool realTime = false, reorder = false, temporal = true;
-  uint32_t hdrTransfer = 0;          // SMPTE_ST_2084 (PQ 16) / ARIB_STD_B67 (HLG 18), 10-bit lane only
+  bool realTime = false, reorder = false, temporal = true, speed = false;
+  uint64_t limitBytes = 0, limitBits = 0;   // DataRateLimits: the tightest pair, its seconds as the client's real
+  uint32_t limitMs = 0;
+  bool limitReal = false;
+  ColorNames color;
   uint8_t profile = 0;               // index into the codec's profile list (0 until the client stages one)
   bool profileSet = false;
-  uint8_t tagged = 0;                // colour keys set, bit per key
 };
 
 enum class Kind : uint8_t { BitRate, FrameRate, Interval, IntervalDuration, Profile, Reorder, Temporal, RealTime,
-                            Entropy, Primaries, Transfer, Matrix, FieldCount, Hardware, ConstantBitRate, Quality };
+                            Entropy, Primaries, Transfer, Matrix, FieldCount, Hardware, ConstantBitRate, Quality,
+                            DataRateLimits, Speed };
 struct Property {
   const char *name;
   Kind kind;
@@ -377,29 +398,22 @@ inline constexpr Property Properties[] = {
   {"H264EntropyMode", Kind::Entropy}, {"ColorPrimaries", Kind::Primaries},
   {"TransferFunction", Kind::Transfer}, {"YCbCrMatrix", Kind::Matrix},
   {"FieldCount", Kind::FieldCount}, {"UsingHardwareAcceleratedVideoEncoder", Kind::Hardware},
-  {"ConstantBitRate", Kind::ConstantBitRate}, {"Quality", Kind::Quality}
+  {"ConstantBitRate", Kind::ConstantBitRate}, {"Quality", Kind::Quality},
+  {"DataRateLimits", Kind::DataRateLimits}, {"PrioritizeEncodingSpeedOverQuality", Kind::Speed}
 };
 constexpr unsigned PropertyCount = sizeof Properties / sizeof *Properties;
-constexpr uint32_t MaxFpsMilli = enc::kMaxFps * 1000, MaxIntervalSeconds = 3600;
-// The VT-side bitrate envelope: the hardware clamps higher (220/160 Mbit), but the qualified
-// envelope stays until sustained tablet runs widen it with evidence.
-constexpr uint32_t kVtMaxBitrateAvc = 40000000, kVtMaxBitrateHevc = 25000000;
-constexpr const char *Bt709 = "ITU_R_709_2";
-// The HDR transfer strings (CoreVideo's kCVImageBufferTransferFunction_* names) and the HFI
-// payload each selects; admitted only on the 10-bit HEVC lane.
+static_assert(PropertyCount <= 32);   // emul keeps one bit per key
+constexpr const char *Bt709 = "ITU_R_709_2", *Bt2020 = "ITU_R_2020";
+// The HDR transfer strings (the values of CoreVideo's kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ and
+// _ITU_R_2100_HLG) and the HFI payload each selects on the 10-bit HEVC lane.
 struct TransferName { const char *name; uint32_t hfi; };
-constexpr TransferName HdrTransfers[] = {{"SMPTE_ST_2084", TransferPq}, {"ARIB_STD_B67", TransferHlg}};
+constexpr TransferName HdrTransfers[] = {{"SMPTE_ST_2084_PQ", TransferPq}, {"ITU_R_2100_HLG", TransferHlg}};
 
 inline bool hevcSettings(const enc::Settings &s) { return s.codec == enc::CodecEncodeHevc; }
-inline uint32_t maxBitrate(const enc::Settings &s)
-{
-  return hevcSettings(s) ? kVtMaxBitrateHevc : kVtMaxBitrateAvc;
-}
+inline uint32_t maxBitrate(const enc::Settings &s) { return enc::maxHfiBitrate(s.codec, s.profile); }
 inline bool available(const Property &p, const enc::Settings &s)
 {
-  if (p.kind == Kind::Entropy) return !hevcSettings(s);
-  if (p.kind == Kind::Transfer) return true;   // the HDR names are validated in setProperty
-  return true;
+  return p.kind != Kind::Entropy || !hevcSettings(s);
 }
 
 inline unsigned property(const char *name)
@@ -411,8 +425,13 @@ inline unsigned property(const char *name)
 
 // The session runs at the client's frame rate. Non-integral hints (29.97)
 // run at the nearest integral rate, exactly as the fixed 30 fps sessions did;
-// the FRAME_RATE property and the per-frame RC budget follow that rate.
-inline uint32_t derivedFps(const Hints &h) { return (h.fpsMilli + 500) / 1000; }
+// the FRAME_RATE property and the per-frame RC budget follow that rate. The key
+// is a hint (VTCompressionProperties.h): a 120 Hz client gets the fastest rate the core has.
+inline uint32_t derivedFps(const Hints &h)
+{
+  const uint32_t fps = uint32_t((uint64_t(h.fpsMilli) + 500) / 1000);
+  return fps < enc::kMinFps ? enc::kMinFps : fps > enc::kMaxFps ? enc::kMaxFps : fps;
+}
 // The RC table over the wire (VTCompressionProperties.h): ConstantBitRate and
 // AverageBitRate are incompatible (VT refuses the combination); a staged
 // ConstantBitRate wins the lane, then Quality (CQ), then plain VBR.
@@ -427,14 +446,19 @@ inline uint64_t effectiveGop(const Hints &h)
   }
   return gop > enc::kMaxGop ? enc::kMaxGop : gop;
 }
-inline bool derive(const Hints &h, enc::Settings &s)
+// The HDR container the native stream can describe: PQ or HLG in BT.2020, on the 10-bit HEVC lane. Every other
+// description travels in the sample's format description alone.
+inline uint32_t hdrTransfer(const ColorNames &c)
+{
+  if ((*c.primaries && strcmp(c.primaries, Bt2020)) || (*c.matrix && strcmp(c.matrix, Bt2020))) return 0;
+  for (const auto &t : HdrTransfers)
+    if (!strcmp(c.transfer, t.name)) return t.hfi;
+  return 0;
+}
+inline void derive(const Hints &h, enc::Settings &s)
 {
   s.fps = derivedFps(h);
-  if (s.fps < enc::kMinFps || s.fps > enc::kMaxFps) return false;
-  const uint32_t target = h.cbrRate ? h.cbrRate : h.bitrate;
   s.rc = stagedRc(h);
-  s.bitrate = target;
-  s.peak = h.cbrRate ? target : 0;
   s.quality = h.qualitySet ? h.qualityPct : 0;
   const unsigned index = h.profileSet && h.profile < profileLevelCount(s)
                            ? h.profile : defaultProfileLevel(s.codec);
@@ -442,12 +466,18 @@ inline bool derive(const Hints &h, enc::Settings &s)
   s.profile = pl.profile;
   s.level = pl.level;
   s.tenBit = hevcSettings(s) && s.profile == enc::HevcMain10;
-  // A staged PQ/HLG transfer implies the described BT.2020 container.
-  s.transfer = h.hdrTransfer;
-  s.primaries = h.hdrTransfer ? enc::PrimariesBt2020 : 0;
-  s.matrixCoeff = h.hdrTransfer ? enc::MatrixBt2020NonConstant : 0;
+  s.transfer = s.tenBit ? hdrTransfer(h.color) : 0;
+  s.primaries = s.transfer ? enc::PrimariesBt2020 : 0;
+  s.matrixCoeff = s.transfer ? enc::MatrixBt2020NonConstant : 0;
   s.gop = uint32_t(effectiveGop(h));
-  return target >= enc::kMinBitrate && target <= maxBitrate(s);
+  // The target meets the client's data rate limit, then the range the core can program.
+  uint64_t target = h.cbrRate ? h.cbrRate : h.bitrate ? h.bitrate : DefaultBitrate;
+  if (h.limitMs && h.limitBytes <= UINT64_MAX / 8000) {
+    const uint64_t limit = h.limitBytes * 8000 / h.limitMs;
+    if (limit < target) target = limit;
+  }
+  s.bitrate = target < enc::kMinBitrate ? enc::kMinBitrate : target > maxBitrate(s) ? maxBitrate(s) : uint32_t(target);
+  s.peak = h.cbrRate ? s.bitrate : 0;
 }
 
 inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s, const Hints &h, int &error)
@@ -468,17 +498,20 @@ inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s,
   case Kind::RealTime: return p.boolean(h.realTime);
   case Kind::Entropy: return p.string(entropyCabac(s.codec, s.profile) ? "CABAC" : "CAVLC");
   case Kind::Primaries: case Kind::Transfer: case Kind::Matrix: {
-    const unsigned bit = 1u << (unsigned(item.kind) - unsigned(Kind::Primaries));
-    if (!(h.tagged & bit)) { error = Unsupported; return -1; }
-    if (item.kind == Kind::Transfer && h.hdrTransfer)
-      for (const auto &t : HdrTransfers)
-        if (t.hfi == h.hdrTransfer) return p.string(t.name);
-    return p.string(Bt709);
+    const char *name = h.color.name(unsigned(item.kind) - unsigned(Kind::Primaries));
+    if (!*name) { error = Unsupported; return -1; }
+    return p.string(name);
   }
   case Kind::FieldCount: return p.integer(1);
   case Kind::Hardware: return p.boolean(true);
   case Kind::ConstantBitRate: return h.cbrReal ? p.real(h.cbrBits) : p.integer(h.cbrRate);
   case Kind::Quality: return h.qualityReal ? p.real(h.qualityBits) : p.integer(h.qualityPct);
+  case Kind::Speed: return p.boolean(h.speed);
+  case Kind::DataRateLimits: {
+    if (!h.limitMs) { error = Unsupported; return -1; }
+    const int pair[] = {p.integer(int64_t(h.limitBytes)), h.limitReal ? p.real(h.limitBits) : p.integer(h.limitMs / 1000)};
+    return p.array(pair, 2);
+  }
   }
   return -1;
 }
@@ -513,15 +546,17 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
       case Kind::BitRate: case Kind::ConstantBitRate: lo = enc::kMinBitrate; hi = maxBitrate(s); break;
       case Kind::FrameRate: lo = enc::kMinFps; hi = enc::kMaxFps; break;
       case Kind::Interval: lo = 0; hi = INT32_MAX; break;
-      case Kind::IntervalDuration: lo = 0; hi = MaxIntervalSeconds; break;
+      case Kind::IntervalDuration: lo = 0; hi = UINT32_MAX / 1000; break;
       case Kind::Quality: lo = 0; hi = enc::kMaxQuality; break;
       default: break;
       }
       const int names[] = {typeKey, accessKey, minKey, maxKey};
       const int fields[] = {number, access, p.integer(lo), p.integer(hi)};
       values[count++] = p.dict(names, fields, 4);
+    } else if (item.kind == Kind::DataRateLimits || (item.kind >= Kind::Primaries && item.kind <= Kind::Matrix)) {
+      values[count++] = p.dict(&accessKey, &access, 1);   // an array, or any CoreVideo name: VT has no type for either
     } else if (item.kind == Kind::Reorder || item.kind == Kind::Temporal || item.kind == Kind::RealTime ||
-               item.kind == Kind::Hardware) {
+               item.kind == Kind::Speed || item.kind == Kind::Hardware) {
       const int names[] = {typeKey, accessKey};
       const int fields[] = {boolean, access};
       values[count++] = p.dict(names, fields, 2);
@@ -530,10 +565,10 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
       unsigned n = 0;
       if (item.kind == Kind::Profile)
         for (; n < profileLevelCount(s) && n < 64; ++n) allowed[n] = p.string(profileLevel(s, n).name);
-      else if (item.kind == Kind::Entropy) {
+      else {
         allowed[n++] = p.string("CABAC");
         if (!entropyCabac(s.codec, s.profile)) allowed[n++] = p.string("CAVLC");
-      } else allowed[n++] = p.string(Bt709);
+      }
       const int names[] = {typeKey, accessKey, listKey};
       const int fields[] = {enumeration, access, p.array(allowed, n)};
       values[count++] = p.dict(names, fields, 3);
@@ -542,37 +577,54 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
   return p.dict(keys, values, count);
 }
 
-// Stage one value. The caller commits staged settings only after the reply.
+// What a running stream takes without the native session: hints and descriptions of the content.
+inline bool describes(Kind kind)
+{
+  switch (kind) {
+  case Kind::FrameRate: case Kind::Reorder: case Kind::RealTime: case Kind::Speed: case Kind::Entropy:
+  case Kind::Primaries: case Kind::Transfer: case Kind::Matrix: case Kind::FieldCount: return true;
+  default: return false;
+  }
+}
+inline bool sameStream(const enc::Settings &a, const enc::Settings &b)
+{
+  return a.bitrate == b.bitrate && a.peak == b.peak && a.gop == b.gop && a.rc == b.rc && a.quality == b.quality &&
+         a.profile == b.profile && a.level == b.level && a.tenBit == b.tenBit;
+}
+
+// Stage one value; s and h change only when it is accepted. Once `started`, s describes the running stream and is
+// read by its worker: a value that would need another stream is read-only, every other one only updates h.
 inline int setProperty(unsigned index, const PropertyList &value, unsigned id, enc::Settings &s, Hints &h, bool started)
 {
   if (index >= PropertyCount || !available(Properties[index], s)) return Unsupported;
   const auto kind = Properties[index].kind;
   if (kind == Kind::Hardware) return ReadOnly;
-  if (started) return ReadOnly;
   auto staged = h;
   char text[48];
   bool flag = false;
   uint64_t scaled = 0, bits = 0;
   bool real = false;
+  // Rates and intervals past what the core can program are met by the nearest one it has (derive).
+  const auto saturated = [&] { return scaled > UINT32_MAX ? UINT32_MAX : uint32_t(scaled); };
   switch (kind) {
   case Kind::BitRate:
-    if (!value.number(id, 1, scaled) || scaled < enc::kMinBitrate || scaled > maxBitrate(s)) return Parameter;
+    if (!value.number(id, 1, scaled)) return Parameter;
     if (staged.cbrRate) return Unsupported;   // incompatible with ConstantBitRate (VTCompressionProperties.h)
-    staged.bitrate = uint32_t(scaled);
+    staged.bitrate = saturated();
     break;
   case Kind::FrameRate:
-    if (!value.number(id, 1000, scaled, &bits, &real) || scaled < 1000 || scaled > MaxFpsMilli) return Parameter;
-    staged.fpsMilli = uint32_t(scaled);
+    if (!value.number(id, 1000, scaled, &bits, &real) || !scaled) return Parameter;
+    staged.fpsMilli = saturated();
     staged.fpsBits = bits;
     staged.fpsReal = real;
     break;
   case Kind::Interval:
-    if (!value.number(id, 1, scaled) || scaled > INT32_MAX) return Parameter;
-    staged.interval = uint32_t(scaled);
+    if (!value.number(id, 1, scaled)) return Parameter;
+    staged.interval = saturated();
     break;
   case Kind::IntervalDuration:
-    if (!value.number(id, 1000, scaled, &bits, &real) || scaled > uint64_t(MaxIntervalSeconds) * 1000) return Parameter;
-    staged.intervalMs = uint32_t(scaled);
+    if (!value.number(id, 1000, scaled, &bits, &real)) return Parameter;
+    staged.intervalMs = saturated();
     staged.durationBits = bits;
     staged.durationReal = real;
     break;
@@ -586,8 +638,8 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     break;
   }
   case Kind::ConstantBitRate:
-    if (!value.number(id, 1, scaled, &bits, &real) || scaled < enc::kMinBitrate || scaled > maxBitrate(s)) return Parameter;
-    staged.cbrRate = uint32_t(scaled);
+    if (!value.number(id, 1, scaled, &bits, &real)) return Parameter;
+    staged.cbrRate = saturated();
     staged.cbrBits = bits;
     staged.cbrReal = real;
     break;
@@ -598,11 +650,29 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     staged.qualityReal = real;
     staged.qualitySet = true;
     break;
-  case Kind::Reorder: case Kind::Temporal: case Kind::RealTime:
+  case Kind::DataRateLimits: {
+    // Pairs of bytes and seconds, each a limit of its own. The tightest one is kept.
+    const int count = value.array(id);
+    if (count < 0 || count % 2) return Parameter;
+    staged.limitMs = 0;
+    for (int i = 0; i < count; i += 2) {
+      uint64_t ms = 0;
+      if (!value.number(value.element(id, unsigned(i)), 1, scaled) || !scaled ||
+          !value.number(value.element(id, unsigned(i + 1)), 1000, ms, &bits, &real) || !ms || ms > UINT32_MAX) return Parameter;
+      if (staged.limitMs && (unsigned __int128)(scaled) * staged.limitMs >= (unsigned __int128)(staged.limitBytes) * ms) continue;
+      staged.limitBytes = scaled;
+      staged.limitMs = uint32_t(ms);
+      staged.limitBits = bits;
+      staged.limitReal = real;
+    }
+    break;
+  }
+  case Kind::Reorder: case Kind::Temporal: case Kind::RealTime: case Kind::Speed:
     if (!value.boolean(id, flag)) return Parameter;
     // Reordering is a permission: the native stream never reorders (B0), which
     // satisfies both values. Temporal compression off means all-IDR.
-    (kind == Kind::Reorder ? staged.reorder : kind == Kind::Temporal ? staged.temporal : staged.realTime) = flag;
+    (kind == Kind::Reorder ? staged.reorder : kind == Kind::Temporal ? staged.temporal
+     : kind == Kind::Speed ? staged.speed : staged.realTime) = flag;
     break;
   case Kind::Entropy: {
     if (!value.string(id, text, sizeof text)) return Parameter;
@@ -610,24 +680,13 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     // (checked against the profile staged in this batch).
     const bool cavlc = !strcmp(text, "CAVLC");
     if (!cavlc && strcmp(text, "CABAC")) return Parameter;
-    const auto &pl = profileLevel(s, staged.profile < profileLevelCount(s) ? staged.profile : 0);
-    if (cavlc && entropyCabac(s.codec, pl.profile)) return Parameter;
+    if (cavlc && staged.profileSet && entropyCabac(s.codec, s.profile)) return Parameter;
     break;
   }
   case Kind::Primaries: case Kind::Transfer: case Kind::Matrix:
-    if (!value.string(id, text, sizeof text)) return Parameter;
-    if (kind == Kind::Transfer && strcmp(text, Bt709)) {
-      // PQ/HLG ride the 10-bit HEVC lane (the gate must be open and the session HEVC).
-      unsigned t = 0;
-      while (t < sizeof HdrTransfers / sizeof *HdrTransfers && strcmp(text, HdrTransfers[t].name)) ++t;
-      if (t == sizeof HdrTransfers / sizeof *HdrTransfers) return Parameter;
-      if (!tenBitLane() || !hevcSettings(s)) return Unsupported;
-      staged.hdrTransfer = HdrTransfers[t].hfi;
-    } else {
-      if (kind == Kind::Transfer) staged.hdrTransfer = 0;
-      else if (strcmp(text, Bt709)) return Parameter;
-    }
-    staged.tagged |= uint8_t(1u << (unsigned(kind) - unsigned(Kind::Primaries)));
+    // The names describe the client's pixels and are never converted, so every one is kept as given.
+    if (!value.string(id, staged.color.name(unsigned(kind) - unsigned(Kind::Primaries)), sizeof staged.color.primaries))
+      return Parameter;
     break;
   case Kind::FieldCount:
     if (!value.number(id, 1, scaled) || scaled != 1) return Parameter;
@@ -636,10 +695,12 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     return ReadOnly;
   }
   auto native = s;
-  if (!derive(staged, native)) return Parameter;
+  derive(staged, native);
   if (!enc::admitted(native)) return Parameter;
+  if (started) {
+    if (native.transfer != s.transfer || (!describes(kind) && !sameStream(native, s))) return ReadOnly;
+  } else s = native;
   h = staged;
-  s = native;
   return 0;
 }
 
@@ -730,7 +791,7 @@ constexpr uint32_t HevcSampleCapacity = enc::HevcFraming::MaxHvcc + 8192;
 
 inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payload, uint32_t codec,
                             const uint8_t *config, uint32_t configBytes, Time pts, Time dur, Plist &p,
-                            uint32_t width, uint32_t height)
+                            uint32_t width, uint32_t height, const ColorNames &color)
 {
   if (!payload.bytes || !configBytes) return 0;
   Atoms a(out, cap);
@@ -777,6 +838,20 @@ inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payloa
   a.end(configPair);
   a.end(description);
   a.end(extensionPair);
+  // The parameter sets leave the colour unspecified, which reads as BT.709. Name anything else here, in the layout of
+  // Sm8750VideoVTEncoder.h serializeSampleBuffer (UPSTREAM).
+  bool described = false;
+  for (unsigned i = 0; i < 3; ++i) described |= *color.name(i) && strcmp(color.name(i), Bt709);
+  constexpr const char *colorKeys[] = {"CVImageBufferColorPrimaries", "CVImageBufferTransferFunction", "CVImageBufferYCbCrMatrix"};
+  for (unsigned i = 0; described && i < 3; ++i) {
+    if (!*color.name(i)) continue;
+    const auto pair = a.begin(cc("keyv"));
+    p.reset();
+    a.plist(cc("strk"), p, p.string(colorKeys[i]));
+    p.reset();
+    a.plist(cc("strk"), p, p.string(color.name(i)));
+    a.end(pair);
+  }
   a.end(dictionary);
   a.end(extensions);
   a.end(format);
@@ -805,26 +880,26 @@ inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payloa
 
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::AvcFraming &avc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
-                       uint32_t width, uint32_t height, bool requireSync = false)
+                       uint32_t width, uint32_t height, bool requireSync = false, const ColorNames &color = {})
 {
   if (cap < SamplePrefix) return 0;
   const auto payload = avc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
   uint8_t config[enc::AvcFraming::MaxAvcC];
   const auto n = avc.writeAvcC(config, sizeof config);
-  return writeSample(out, cap, payload, cc("avc1"), config, n, pts, dur, p, width, height);
+  return writeSample(out, cap, payload, cc("avc1"), config, n, pts, dur, p, width, height, color);
 }
 
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::HevcFraming &hevc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
-                       uint32_t width, uint32_t height, bool requireSync = false)
+                       uint32_t width, uint32_t height, bool requireSync = false, const ColorNames &color = {})
 {
   if (cap < SamplePrefix) return 0;
   const auto payload = hevc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
   uint8_t config[enc::HevcFraming::MaxHvcC];
   const auto n = hevc.writeHvcC(config, sizeof config);
-  return writeSample(out, cap, payload, cc("hvc1"), config, n, pts, dur, p, width, height);
+  return writeSample(out, cap, payload, cc("hvc1"), config, n, pts, dur, p, width, height, color);
 }
 
 inline uint32_t fragment(uint8_t *out, const uint8_t *uuid, uint64_t request, int64_t token, const uint8_t *pixel,

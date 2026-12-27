@@ -88,6 +88,7 @@ struct EncoderSession {
     unsigned long long accepted = 0, delivered = 0, failed = 0;
     int64_t firstPts = 0, lastPts = 0;
   } witness;
+  uint32_t refusedKeys = 0, unknownKeys = 0;     // settings already named in the log: a bit per property, a few others
   uint64_t prepareRequest = 0, flushRequest = 0, flushDeadline = 0, invalidateRequest = 0, invalidateDeadline = 0;
   Time cutoff;
 
@@ -130,6 +131,20 @@ struct EncoderSession {
           "pts span %lld ms wall span %llu ms input changes %u\n", w.sid, client->pid, w.accepted, w.delivered, w.failed,
           (unsigned long long)w.gapMs, (long long)(w.lastPts - w.firstPts), (unsigned long long)(w.lastMs - w.firstMs), w.formats);
   }
+  // Name each refused setting once: this is where a sender asks for something the encoder does not have.
+  void noteRefusal(const char *key, unsigned index, const PropertyList &list, unsigned value, int status) {
+    if (index < PropertyCount ? refusedKeys >> index & 1 : unknownKeys >= 8) return;
+    if (index < PropertyCount) refusedKeys |= 1u << index;
+    else ++unknownKeys;
+    char name[80], text[48];
+    const auto printable = [](char *s) { for (; *s; ++s) if (*s < 32 || *s == 127) *s = '?'; };
+    snprintf(name, sizeof name, "%s", key);
+    if (!list.string(value, text, sizeof text)) text[0] = 0;
+    printable(name);
+    printable(text);
+    IOLog("PianoVideoVT encoder pid %d refused setting %s%s%s status %d\n", client->pid, name, *text ? " = " : "", text, status);
+  }
+
   bool send(const Writer &w, const uint8_t *bytes) {
     return w.ok() && client->send(client->transport, bytes, w.size());
   }
@@ -628,13 +643,14 @@ struct EncoderSession {
     if (rc || !bytes || bytes > geometry.bitstreamBytes || !timestamp) { malfunction("take", rc, bytes); return; }
     for (auto &f : frames) {
       if (!f.timestamp || f.timestamp != timestamp) continue;
+      const ColorNames color = hints.color;   // the client may describe its content anew while the sample is written
       IOLockUnlock(lock);
       samplePlist->reset();
       const uint32_t n = hevc ?
         sample(sampleData, HevcSampleCapacity, *hevc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame) :
+               geometry.width, geometry.height, f.forceKeyFrame, color) :
         sample(sampleData, SampleCapacity, avc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame);
+               geometry.width, geometry.height, f.forceKeyFrame, color);
       IOLockLock(lock);
       if (!n) malfunction("sample", 0, bytes);
       if (!abandon) emit(f, n && !invalid ? 0 : Malfunction, invalid ? 0 : n);
@@ -830,24 +846,24 @@ int propertyRequest(EncoderSession &s, const Message &m)
 {
   const auto type = m.h.type;
   const bool frozen = s.prepared || s.prepareRequest || s.input.request;
+  const bool setting = type == cc("eset") || type == cc("emul");
   auto staged = s.settings;
   auto hints = s.hints;
   Plist *p = nullptr;
   int root = -1, error = 0;
-  bool skipped = false;
   uint32_t key = 0;
   if (type == cc("ecop") || type == cc("eset")) {
-    const bool set = type == cc("eset");
     const PropertyList name(m.get(cc(",key"), cc("=pls")));
     char text[80];
     if (!name.string(name.top, text, sizeof text)) error = Parameter;
     else {
       const auto index = property(text);
-      if (index == PropertyCount || !available(Properties[index], s.settings)) error = Unsupported;
-      else if (set) {
+      if (setting) {
         const PropertyList value(m.get(cc(",val"), cc("=pls")));
         error = setProperty(index, value, value.top, staged, hints, frozen);
-      } else {
+        if (error) s.noteRefusal(text, index, value, value.top, error);
+      } else if (index == PropertyCount || !available(Properties[index], s.settings)) error = Unsupported;
+      else {
         p = new Plist();
         if (p) root = propertyValue(*p, Properties[index], s.settings, s.hints, error);
         key = cc(",val");
@@ -856,24 +872,24 @@ int propertyRequest(EncoderSession &s, const Message &m)
   } else if (type == cc("emul")) {
     const PropertyList list(m.get(cc(",pro"), cc("=pls")));
     const int count = list.dictionary(list.top);
-    // Applications send their whole dictionary, unknown keys included; the
-    // property list reader already bounds the object count.
-    if (count < 0 || count > int(Plist::MaxNodes / 2)) error = Parameter;
-    unsigned seen = 0;
-    for (int i = 0; !error && i < count; ++i) {
+    // Applications send their whole dictionary. As on a stock encoder a key this one does not have is passed over and
+    // one bad value does not discard the others; its error is still the reply. The profile goes first, because the
+    // dictionary has no order and other values are judged against it.
+    if (count < 0) error = Parameter;
+    uint32_t seen = 0;
+    for (int i = 0; i < 2 * count; ++i) {
+      const unsigned at = unsigned(i % count), value = list.reference(list.top, unsigned(count) + at);
       char text[80];
-      if (!list.string(list.reference(list.top, unsigned(i)), text, sizeof text)) error = Parameter;
-      else {
-        const auto index = property(text);
-        const unsigned bit = index < PropertyCount ? 1u << index : 0;
-        const int rc = (seen & bit) ? Parameter :
-          setProperty(index, list, list.reference(list.top, unsigned(count + i)), staged, hints, frozen);
-        // Like VTSessionSetProperties on a stock encoder: an unknown key does
-        // not discard the others, but the caller still sees NotSupported.
-        if (rc == Unsupported) skipped = true;
-        else error = rc;
-        seen |= bit;
-      }
+      if (!list.string(list.reference(list.top, at), text, sizeof text)) continue;
+      const auto index = property(text);
+      const bool profile = index < PropertyCount && Properties[index].kind == Kind::Profile;
+      if (profile != (i < count)) continue;
+      const uint32_t bit = index < PropertyCount ? 1u << index : 0;
+      const int rc = (seen & bit) ? Parameter : setProperty(index, list, value, staged, hints, frozen);
+      seen |= bit;
+      if (!rc) continue;
+      s.noteRefusal(text, index, list, value, rc);
+      if (rc != Unsupported && !error) error = rc;
     }
   } else {
     p = new Plist();
@@ -881,24 +897,23 @@ int propertyRequest(EncoderSession &s, const Message &m)
     key = type == cc("esup") ? cc(",sup") : cc(",pro");
   }
   if (key && !p) error = Allocation;
-  const bool setting = !frozen && (type == cc("eset") || type == cc("emul"));
-  bool advertised = false;
-  if (setting && !error && s.configured && staged.tenBit != s.settings.tenBit) {
+  bool advertised = false, commit = setting;
+  if (setting && s.configured && staged.tenBit != s.settings.tenBit) {
     // ProfileLevel can arrive after esta. Publish the new pool attributes
     // before completing the property write, while the session is still idle.
-    advertised = pixelAttributes(s, staged.tenBit);
+    commit = advertised = pixelAttributes(s, staged.tenBit);
     if (!advertised) error = Malfunction;
   }
   uint8_t bytes[3072];
   Writer w(bytes, sizeof bytes);
   w.header(type, FlagReply, s.uuid, m.h.request);
-  w.s32(cc(",err"), error ? error : skipped ? Unsupported : 0);
+  w.s32(cc(",err"), error);
   if (p && !error) w.plist(key, *p, root);
   const bool sent = s.send(w, bytes);
   // Once Epba is sent, keep the native settings coherent with it even if
   // the property reply could not be queued.
-  if (setting && !error && (sent || advertised)) {
-    s.settings = staged;
+  if (commit && (sent || advertised)) {
+    if (!frozen) s.settings = staged;   // else the worker reads them, and setProperty left them alone
     s.hints = hints;
   }
   delete p;
