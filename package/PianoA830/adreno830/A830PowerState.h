@@ -42,7 +42,9 @@ struct A830PowerIo {
 
 /* Kernel services. nowNs is monotonic; sleepUs may block (thread context); delayUs spins; lock/unlock is the power
  * mutex (sleepable); wait blocks the service thread until wake() or the absolute deadline; wake is interrupt-safe;
- * startThread starts the one service thread (A830Dcvs::run). */
+ * startThread starts the one service thread (A830Dcvs::run). waitEvent blocks (thread context) until wakeEvent(event), ready(argument)
+ * or deadline_ns (0: none); ready is looked at once the wait is armed, so a wake between the caller's look and the block is not lost.
+ * wakeEvent is interrupt-safe. */
 struct A830PowerEnv {
     void *context;
     uint64_t (*nowNs)(void *context);
@@ -53,6 +55,8 @@ struct A830PowerEnv {
     void (*wait)(void *context,uint64_t deadline_ns);
     void (*wake)(void *context);
     IOReturn (*startThread)(void *context,void (*body)(void *argument),void *argument);
+    void (*waitEvent)(void *context,const void *event,bool (*ready)(void *argument),void *argument,uint64_t deadline_ns);
+    void (*wakeEvent)(void *context,const void *event);
 #ifdef ADRENO830_MACOS
     const uint32_t *wakeGeneration=nullptr;
     void (*waitIfUnchanged)(void *context,uint64_t deadline_ns,uint32_t generation)=nullptr;
@@ -411,6 +415,10 @@ public:
     uint32_t retiredSeqno() const {return ops_.retired(ops_.context);}
     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
     bool inFlight() const {return ops_.retired(ops_.context)!=ops_.lastSubmitted(ops_.context);}
+    /* A fence retired (the fence interrupt, any context): wakes a suspend waiting for the work in flight. */
+    void noteRetired() {changed();}
+    /* Until the phase is Active or Lost (a recovery or transition in progress ends), thread context. */
+    void waitSettled();
     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
     bool registerAccessInProgress() const {return __atomic_load_n(&access_,__ATOMIC_SEQ_CST)!=0;}
     uint64_t lastActivityNs() const {return __atomic_load_n(&lastActivity_,__ATOMIC_ACQUIRE);}
@@ -437,6 +445,10 @@ private:
     IOReturn suspendLocked(SuspendInfo *info);   /* UniXNU-piano: one attempt at the full slumber, mutex held */
 #endif
     bool drain(uint32_t us);
+    /* The state waiters look at (phase, holders, the suspend gate, the work in flight) changed: wake them. */
+    void changed() const {if(__atomic_load_n(&waiters_,__ATOMIC_SEQ_CST))env_.wakeEvent(env_.context,&waiters_);}
+    void waitFor(bool (*ready)(void *),uint64_t deadlineNs);
+    void setPhase(A830PowerPhase p) {__atomic_store_n(&phase_,uint8_t(p),__ATOMIC_SEQ_CST);changed();}
     void fail(uint16_t step,IOReturn result,uint8_t cause);
     bool poll(uint8_t window,uint32_t offset,uint32_t mask,uint32_t value,uint32_t timeoutUs,uint32_t stepUs);
     uint32_t rd(uint8_t window,uint32_t offset) const {return io_.read32(io_.context,window,offset);}
@@ -492,6 +504,7 @@ private:
     uint32_t ifpcSampleEpoch_=0;
     bool ifpcSampled_=false;
     bool initialized_=false;
+    uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;
     uint64_t screenOffAt_=0;

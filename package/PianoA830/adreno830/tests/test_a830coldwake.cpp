@@ -241,6 +241,11 @@ struct ColdHarness {
         env.lock = env.unlock = [](void *) {};
         env.wait = [](void *, uint64_t) {};
         env.wake = [](void *) {};
+        env.waitEvent = [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
+            auto *h = static_cast<ColdHarness *>(c);
+            if (!ready(a) && deadline > h->nowNs) h->nowNs = deadline;
+        };
+        env.wakeEvent = [](void *, const void *) {};
 
         A830PowerOps pops{};
         pops.context = this;

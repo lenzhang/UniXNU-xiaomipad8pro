@@ -124,6 +124,15 @@ void testSlumberCxMiscMaskAndRestore()
     env.lock = env.unlock = [](void *) {};
     env.wait = [](void *, uint64_t) {};
     env.wake = [](void *) {};
+    [](auto &e) {   /* a power state that waits on events needs them */
+        if constexpr (requires { e.waitEvent; }) {
+            e.waitEvent = [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
+                auto *x = static_cast<CxRig *>(c);
+                if (!ready(a) && deadline > x->nowNs) x->nowNs = deadline;
+            };
+            e.wakeEvent = [](void *, const void *) {};
+        }
+    }(env);
     A830PowerOps pops{};
     pops.context = r.get();
     pops.cxPowerOn = [](void *) -> IOReturn { return kIOReturnSuccess; };

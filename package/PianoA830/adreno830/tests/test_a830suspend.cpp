@@ -81,7 +81,8 @@ static uint32_t gSinkCause,gSinkCalls;
 static void sink(void *,uint8_t cause,uint64_t) {gSinkCause=cause;++gSinkCalls;}
 static A830PowerState gPower;
 
-/* A clock whose sleeps can finish the work in flight after `retireAfterUs` of them (the wait for quiet polls every millisecond). */
+/* A clock whose waits can finish the work in flight after `retireAfterUs`: a poll finds it at its next look, an event wait is woken
+ * at that moment by the fence interrupt (noteRetired). gBeforeArm runs once between the waiter's look and its armed wait. */
 static uint64_t gRetireAfterUs;
 static bool gRetireArmed;
 static void sleepRetiring(void *,uint32_t us)
@@ -89,12 +90,32 @@ static void sleepRetiring(void *,uint32_t us)
     gEnv.now+=uint64_t(us)*1000;gEnv.slept+=us;
     if(gRetireArmed && gEnv.slept>=gRetireAfterUs) {gOps.retired=gOps.lastSubmitted;gRetireArmed=false;}
 }
-static const A830PowerEnv gSuspendEnv={nullptr,envNow,sleepRetiring,envDelay,envLock,envUnlock,envWait,envWake,nullptr};
+static unsigned gEventWaits,gEventWakes;
+static void (*gBeforeArm)();
+template<class P> static void noteRetired(P &p) {if constexpr(requires {p.noteRetired();})p.noteRetired();}
+static void waitRetiring(void *,const void *,bool (*ready)(void *),void *argument,uint64_t deadline)
+{
+    ++gEventWaits;
+    if(auto *hook=gBeforeArm) {gBeforeArm=nullptr;hook();}
+    if(ready(argument))return;   /* the look after arming (kernelWaitEvent) */
+    const uint64_t left=gRetireAfterUs>gEnv.slept?(gRetireAfterUs-gEnv.slept)*1000:0;
+    if(gRetireArmed && (!deadline || gEnv.now+left<deadline)) {
+        gEnv.now+=left;gEnv.slept+=left/1000;
+        gOps.retired=gOps.lastSubmitted;gRetireArmed=false;
+        const unsigned before=gEventWakes;
+        noteRetired(gPower);
+        CHECK(gEventWakes==before+1);   /* the fence interrupt wakes a sleeping waiter */
+        return;
+    }
+    if(deadline>gEnv.now) {gEnv.slept+=(deadline-gEnv.now)/1000;gEnv.now=deadline;}
+}
+static void wakeCounted(void *,const void *) {++gEventWakes;}
+static const A830PowerEnv gSuspendEnv=powerEnv(sleepRetiring,nullptr,waitRetiring,wakeCounted);
 
 static void boot(const A830PowerConfig &config)
 {
     resetAll();
-    gSinkCause=gSinkCalls=0;gRetireArmed=false;gRetireAfterUs=0;
+    gSinkCause=gSinkCalls=0;gRetireArmed=false;gRetireAfterUs=0;gBeforeArm=nullptr;gEventWaits=gEventWakes=0;
     CHECK(gPower.init(config,gIo,gSuspendEnv,gPowerOps)==kIOReturnSuccess);
     gPower.setFaultSink(sink,nullptr);
     gPower.start(2,2);
@@ -185,6 +206,49 @@ static void testRefusals()
     gOps.fail["rsccSleep"]=kIOReturnTimeout;
     CHECK(gPower.suspend(500000,&info)==kIOReturnIOError && gSinkCalls==1 && gSinkCause==A830FaultSlumber);
     CHECK(gPower.phase()==A830PowerRecovering && !gPower.suspended() && gPower.stats().failures==1 && !gEnv.locked);
+}
+
+/* The waits end on what happened, not on a tick (donor 7a63b708e4). */
+static void testEvents()
+{
+    A830PowerState::SuspendInfo info{};
+    /* The last fence retires 300 us into a millisecond: its interrupt ends the wait there. */
+    boot(A830PowerConfig{});
+    gOps.lastSubmitted=9;
+    gRetireAfterUs=gEnv.slept+120300;gRetireArmed=true;
+    const unsigned before=gEventWaits;
+    CHECK(gPower.suspend(500000,&info)==kIOReturnSuccess && info.waitedUs>=120300 && info.waitedUs<120400);
+    CHECK(gEventWaits==before+1);
+    /* It retires between the look and the armed wait: not lost, no wait at all. */
+    boot(A830PowerConfig{});
+    gOps.lastSubmitted=9;
+    gBeforeArm=[] {gOps.retired=gOps.lastSubmitted;noteRetired(gPower);};
+    CHECK(gPower.suspend(500000,&info)==kIOReturnSuccess && info.waitedUs<1000 && gEventWaits==1);
+    /* The last holder leaves in the same gap. */
+    boot(A830PowerConfig{});
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    gBeforeArm=[] {gPower.release();};
+    CHECK(gPower.suspend(500000,&info)==kIOReturnSuccess && info.waitedUs<1000 && gPower.holders()==0);
+    /* A submitter behind the shut gate, the resume between its look and its wait: it goes on at once. */
+    gBeforeArm=[] {CHECK(gPower.resume(true,nullptr)==kIOReturnSuccess);};
+    const uint64_t shut=gEnv.now;
+    CHECK(gPower.acquire()==kIOReturnSuccess && gEnv.now-shut<1000000 && gPower.phase()==A830PowerActive);
+    gPower.release();
+    /* An interrupt stays pending through the whole wait: one attempt a drain window, the GPU left as it was, no storm. */
+    boot(A830PowerConfig{});
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
+    const unsigned waits=gEventWaits;
+    CHECK(gPower.suspend(200000,&info)==kIOReturnBusy && gPower.phase()==A830PowerActive && !gPower.suspended());
+    CHECK(gEventWaits-waits<=200000/gPower.config().drainUs+1 && gPower.stats().entries==0);
+    /* ... and once it is served: down and up again, many times, every entry with its wake and no vote left behind. */
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=0;
+    for(unsigned i=0;i<100;++i) {
+        gOps.calls.clear();
+        CHECK(gPower.suspend(500000,&info)==kIOReturnSuccess && gOps.calls==kFullEntry);
+        gOps.calls.clear();
+        CHECK(gPower.resume(true,nullptr)==kIOReturnSuccess && gOps.calls==kFullWake && gPower.phase()==A830PowerActive);
+    }
+    CHECK(gPower.stats().entries==100 && gPower.stats().wakes==100 && gPower.holders()==0 && gSinkCalls==0);
 }
 
 static void testFromSlumber()
@@ -353,6 +417,7 @@ int main()
     adreno830_profile_value=A830ProfileDesign;   /* the sequences as test_a830powerstate writes them (annibale: one more oobClear) */
     testFromP0();
     testRefusals();
+    testEvents();
     testFromSlumber();
     std::printf("PASS: system suspend (UniXNU-piano): the rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine in every order with its "
                 "refusals and block, the power state's gate (full slumber from P0, from a CX-keeping slumber, kept from a full one; "

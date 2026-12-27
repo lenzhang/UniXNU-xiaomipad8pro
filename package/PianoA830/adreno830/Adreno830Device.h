@@ -42,6 +42,8 @@ struct Adreno830Os {
     /* Event waits (assert_wait_timeout + thread_block / thread_wakeup); wake is interrupt safe. */
     void (*wait)(const void *event,uint32_t timeout_us);
     void (*wake)(const void *event);
+    /* Until wake(event), ready(argument) or now_us() >= deadline_us (0: none); ready is looked at once the wait is armed. */
+    void (*wait_until)(const void *event,bool (*ready)(void *argument),void *argument,uint64_t deadline_us);
     /* A kernel thread that runs body(argument) once and ends (kernel_thread_start + thread_deallocate). */
     IOReturn (*thread_start)(void (*body)(void *argument),void *argument);
     /* A kernel-high, once-only thread call (thread_call_allocate_with_options); enter is interrupt safe. */

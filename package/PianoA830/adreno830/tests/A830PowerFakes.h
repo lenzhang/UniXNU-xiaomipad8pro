@@ -143,8 +143,25 @@ static void envUnlock(void *) {if(!gEnv.locked){std::fprintf(stderr,"power mutex
 static void envWait(void *,uint64_t deadline) {++gEnv.waits;if(deadline>gEnv.now)gEnv.now=deadline;}
 static void envWake(void *) {++gEnv.wakes;}
 static IOReturn envThread(void *,void (*)(void *),void *) {++gEnv.threads;return kIOReturnSuccess;}
-static const A830PowerEnv gPowerEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,nullptr};
-static const A830PowerEnv gThreadEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,envThread};
+/* One thread: nothing else can make ready true, so the wait runs to its deadline. */
+static void envWaitEvent(void *,const void *,bool (*ready)(void *),void *argument,uint64_t deadline)
+{
+    if(!ready(argument) && deadline>gEnv.now)gEnv.now=deadline;
+}
+static void envWakeEvent(void *,const void *) {}
+/* Only a power state that waits on events has the last two: the same tests then run on the polling one and show what it does. */
+template<class Env=A830PowerEnv> static Env powerEnv(void (*sleep)(void *,uint32_t),IOReturn (*thread)(void *,void (*)(void *),void *),
+                                                     void (*wait)(void *,const void *,bool (*)(void *),void *,uint64_t)=envWaitEvent,
+                                                     void (*wake)(void *,const void *)=envWakeEvent)
+{
+    Env env{};
+    env.nowNs=envNow;env.sleepUs=sleep;env.delayUs=envDelay;env.lock=envLock;env.unlock=envUnlock;env.wait=envWait;env.wake=envWake;
+    env.startThread=thread;
+    if constexpr(requires {env.waitEvent;}) {env.waitEvent=wait;env.wakeEvent=wake;}
+    return env;
+}
+static const A830PowerEnv gPowerEnv=powerEnv(envSleep,nullptr);
+static const A830PowerEnv gThreadEnv=powerEnv(envSleep,envThread);
 
 /* ---- operations of the other modules ----------------------------------------------------------------------------- */
 struct FakeOps {
