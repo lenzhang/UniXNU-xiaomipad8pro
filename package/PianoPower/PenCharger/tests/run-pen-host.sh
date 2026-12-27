@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The pen charger's host tests: the state machine over the wire (pen_charger.cpp) and the whole path with PianoPower's shipping
 # worker code (pen_worker_host.cpp), and the dock pins' shared wake-up (pin_wake_host.cpp). Host only.
-#   run-host.sh [worker]   worker: the PianoPower.cpp whose worker is tested (default: this tree's)
+#   run-pen-host.sh [worker]   worker: the PianoPower.cpp whose worker is tested (default: this tree's)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$here/../../../.." && pwd)

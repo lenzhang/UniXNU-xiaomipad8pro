@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// One thread waiting for all eight dock pins: the shipping summary handler (PianoIrq.h, cut by run-host.sh into pin_wake.inc)
+// One thread waiting for all eight dock pins: the shipping summary handler (PianoIrq.h, cut by run-pen-host.sh into pin_wake.inc)
 // over memory in place of the TLMM. Any of the pins moves the first one's wake-up word; another driver's pin keeps its own.
 #include <cstdint>
 #include <cstdio>

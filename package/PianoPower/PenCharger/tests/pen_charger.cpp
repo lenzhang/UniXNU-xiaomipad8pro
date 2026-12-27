@@ -114,7 +114,7 @@ void decoding()
     const uint8_t raw[8] = {9, 9, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12};
     char text[18];
     formatBleMac(decodeMac(raw), text);
-    CHECK(decodeMac(raw) == kMac && !std::strcmp(text, "12:34:56:78:9A:BC"));
+    CHECK(decodeMac(raw) == kMac && !std::strcmp(text, "12:34:56:78:9A:BC"));  // synthetic; privacy-scan: ok
     const uint8_t zero[8] = {1, 1}, ones[8] = {0, 0, 255, 255, 255, 255, 255, 255};
     CHECK(decodeMac(zero) == 0 && decodeMac(ones) == 0);
     CHECK(!decodeSoc(0, 0).valid && decodeSoc(0, kIrqSoc).valid && decodeSoc(0, kIrqSoc).percent == 0);

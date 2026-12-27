@@ -292,12 +292,11 @@ void blindVbus()
 {
   PenBench b;
   b.charging();
-  b.run(500);
-  gLog.clear();
+  for (const uint64_t due = b.p.fCycleDue; b.p.fCycleDue == due;) b.run(1);
+  b.run(1000);                                                    // the rail's own reading comes first
   b.blind = true;
-  for (unsigned i = 0; i < 5000 && gLog.empty(); ++i) b.run(1);
+  b.run(kPollMs + 500);
   b.blind = false;
-  b.run(500);
   CHECK(!b.chip.railMv && !penPowerDirty() && !b.chip.enable);
   b.run(6000);
   CHECK(b.chip.railMv == 6500 && b.chip.transmitting);
