@@ -73,6 +73,47 @@ class GraphTests(unittest.TestCase):
         self.assertIn('tooling/kc/test-link.py', after['selected'])
         self.assertIn('tooling/persist/test-pair.py', after['selected'])
 
+    def test_generated_shared_header_invalidates_private_prebuilt(self):
+        import release_pair as pair
+        template = 'tooling/native/shared.hpp.in'
+        self.write(template, '#define LEVEL 7\n')
+        base = self.commit()
+        old = graph.plan(self.root, base, self.tests, {}, [])
+        self.write(template, '#define LEVEL 8\n')
+        self.commit()
+        new = graph.plan(self.root, base, self.tests, {}, [])
+        self.assertEqual(new['changed'], [template])
+        self.assertIn('tooling/kernel/test-source.py', new['selected'])
+        self.assertIn('tooling/kc/test-link.py', new['selected'])
+        self.assertTrue(all(old['keys'][k] != new['keys'][k] for k in graph.GROUPS))
+
+        receipts = []
+        for name in ('toolchain', 'context'):
+            path = self.root / '.git' / name
+            path.write_text('private fixture ' + name)
+            receipts.append((name, graph.digest(path.read_bytes()), path))
+        previous = {'panel': 'boe', 'build': pair.provenance(old, receipts, 'boe')}
+        cached = (pair.journal.identity(previous), previous)
+        self.assertEqual(pair.provenance(old, receipts, 'boe', cached)['mode'], 'prebuilt')
+        with self.assertRaisesRegex(pair.Refused, 'stale prebuilt'):
+            pair.provenance(new, receipts, 'boe', cached)
+        # Canonical manifest independent of input and shard order, with no
+        # local paths or receipt content. No product or image is assembled.
+        reports = [{'plan': new, 'results': dict.fromkeys(new['selected'][i::2], 'pass')} for i in range(2)]
+
+        def encode(inputs, shards):
+            build = pair.provenance(new, inputs, 'boe')
+            build['coverage'] = graph.certify(new, shards)
+            return pair.journal.encode(build)
+
+        first = encode(receipts, reports)
+        self.assertEqual(first, encode(receipts[::-1], reports[::-1]))
+        self.assertNotIn(str(self.root).encode(), first)
+        self.assertNotIn(b'private fixture', first)
+        with self.assertRaisesRegex(pair.Refused, 'stale input'):
+            receipts[0][2].write_text('different compiler')
+            encode(receipts, reports)
+
     def test_direct_include_is_a_real_build_input(self):
         header = 'userspace/direct-metal/DirectCoalesce.inc'
         self.write(header, '#define LEVEL 1\n')

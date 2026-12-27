@@ -33,7 +33,9 @@ ROOTS = ('board.toml', 'unixnu.lock', 'feeds.toml', 'configs', 'data', 'dts', 'p
 
 
 def group(path):
-    if path.endswith(('.h', '.hh', '.hpp', '.inc', '.def')):
+    # A template can supply a generated shared header even when the generator
+    # lives in one product's subtree. Check it before choosing a path group.
+    if re.search(r'\.(?:h|hh|hpp|hxx|inc|inl|ipp|tpp|def)(?:\.in)?$', path, re.I):
         return 'inputs'
     if path.startswith(('tooling/metal/', 'tooling/userland/', 'tooling/native/', 'userspace/', 'userland/')):
         return 'desktop'
