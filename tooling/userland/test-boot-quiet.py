@@ -21,9 +21,24 @@ R1 = set(R1_SYSTEM + R1_GUI)
 # (ATXAppDirectoryClient), without which Siri AI's Apps (Launchpad) grid (SpotlightUIShared.AppZKWQuery)
 # gets NSCocoaErrorDomain 4099 and renders 0 categories / 0 icons. Re-enabled once and bootstrapped
 # into a live gui/<uid> session if not loaded.
+R2_SYSTEM = ()
 R2_GUI = ("com.apple.duetexpertd",)
-R2 = set(R2_GUI)
+R2 = set(R2_SYSTEM + R2_GUI)
 POLICY_LISTS = ("SYS_BROKEN", "SYS_TELEMETRY", "SYS_FORCE_ENABLED_BOOTOUT", "GUI_BROKEN", "GUI_TELEMETRY", "GUI_BLOAT")
+
+
+def script_list(*names):
+    """The labels of the script's own lists of these names."""
+    text = SCRIPT.read_text()
+    return [label for name in names for label in re.search(rf"^{name}='(.*?)'", text, re.M | re.S).group(1).split()]
+
+
+# How many labels a run switches off, from the lists themselves: the system ones, UID 501's in the minimal and in the
+# recommended profile. The rows that need a user agent on the off side name the opt-in com.apple.homed (HOME).
+SYS_OFF = len(script_list("SYS_BROKEN", "SYS_TELEMETRY"))
+GUI_MIN = len(script_list("GUI_BROKEN", "GUI_TELEMETRY"))
+GUI_ALL = GUI_MIN + len(script_list("GUI_BLOAT"))
+HOME = "com.apple.homed"
 
 MUST_KEEP = {
     "com.apple.airportd",
@@ -211,24 +226,19 @@ class Harness:
         self.save({
             "domains": domains,
             "disabled": disabled or {
-                "system": {"com.apple.mobileactivationd": "disabled"},
-                "uid/501": {"com.apple.tipsd": "disabled", "com.apple.duetexpertd": "enabled"},
+                "system": {"com.apple.mobileactivationd": "disabled", "com.apple.lskdd": "disabled"},
+                "uid/501": {"com.apple.duetexpertd": "enabled"},
             },
             "loaded": loaded or {
                 "system": [
                     "com.apple.mobileactivationd",
                     "com.apple.prngseedd",
-                    "com.apple.lskdd",
-                    "com.apple.nfcd",
-                    "com.apple.accessoryupdaterd",
-                    "com.apple.SubmitDiagInfo",
                     "com.apple.fairplayd",
                 ],
                 "gui/501": [
                     "com.apple.duetexpertd",
                     "com.apple.weatherd",
-                    "com.apple.ap.adprivacyd",
-                    "com.apple.mediaanalysisd",
+                    HOME,
                 ],
             },
             "ac_powernap": ac_powernap,
@@ -237,22 +247,10 @@ class Harness:
             "pmset_calls": [],
         })
         # Create dummy plists for all loaded/common targets so bootstrap tests work.
-        for l in (
-            "com.apple.prngseedd", "com.apple.lskdd", "com.apple.nfcd",
-            "com.apple.accessoryupdaterd", "com.apple.SubmitDiagInfo",
-            "com.apple.usbctelemetryd", "com.apple.csrutil.report",
-            "com.apple.logkextloadsd", "com.apple.systemstats.daily",
-            "com.apple.powerdatad", "com.apple.fairplayd",
-        ):
+        for l in (*script_list("SYS_BROKEN", "SYS_TELEMETRY"), *R1_SYSTEM, *R2_SYSTEM):
             (self.root / "System/Library/LaunchDaemons" / f"{l}.plist").write_text("<plist/>")
-        for l in (
-            "com.apple.ap.adprivacyd", "com.apple.pluginkit.pkreporter",
-            "com.apple.appleseed.seedusaged", "com.apple.loginwindow.LWWeeklyMessageTracer",
-            "com.apple.parsec-fbf", "com.apple.duetexpertd", "com.apple.weatherd",
-            "com.apple.tipsd", "com.apple.chronod", "com.apple.homed",
-            "com.apple.mediaanalysisd", "com.apple.siriactionsd",
-            "com.apple.speech.speechdatainstallerd",
-        ):
+        for l in (*script_list("GUI_BROKEN", "GUI_TELEMETRY", "GUI_BLOAT"), *R1_GUI, *R2_GUI, HOME,
+                  "com.apple.weatherd", "com.apple.chronod", "com.apple.siriactionsd"):
             (self.root / "System/Library/LaunchAgents" / f"{l}.plist").write_text("<plist/>")
 
     def save(self, db):
@@ -328,18 +326,15 @@ def run_tests():
             assert f" {keep} " not in r.stdout, f"MUST_KEEP leaked into default plan: {keep}"
         assert "com.apple.prngseedd" in r.stdout
         assert "com.apple.lskdd" in r.stdout
-        assert "com.apple.ap.adprivacyd" in r.stdout
-        assert "com.apple.tipsd" in r.stdout
         assert "com.apple.duetexpertd" not in r.stdout
         assert "force-enabled" in r.stdout and "com.apple.mobileactivationd" in r.stdout
-        # 2026-12-01: the two respawn/crash loops are planned in the default profile ...
+        # 2026-12-01: the fairplayd respawn loop is planned in the default profile ...
         assert " system     com.apple.fairplayd " in r.stdout, r.stdout
-        assert " gui/501    com.apple.mediaanalysisd " in r.stdout, r.stdout
         assert h.db()["ac_powernap"] == 1
         # ... and in the minimal one (broken buckets are not optional), with nothing else of the photo stack.
         r_min = h.run("--profile", "minimal", "--dry-run")
         assert r_min.returncode == 0, r_min.stdout + r_min.stderr
-        assert "com.apple.fairplayd" in r_min.stdout and "com.apple.mediaanalysisd" in r_min.stdout
+        assert "com.apple.fairplayd" in r_min.stdout
         for keep in ("com.apple.photoanalysisd", "com.apple.photolibraryd", "com.apple.cloudphotod", "com.apple.fairplaydeviceidentityd"):
             assert keep not in r_min.stdout and keep not in r.stdout, keep
         # Restore batch R1 (2026-12-09): no list plans the eight one-shot calendar jobs, and a dry-run
@@ -349,42 +344,40 @@ def run_tests():
         assert "R1     one-time enable: 8 of 8" in r.stdout and not (h.root / "private/var/db/piano-userland/boot-quiet").exists()
 
         # 2. Apply (recommended): disables + boots out all targets, sets powernap=0, handles mobileactivationd bootout.
-        r = h.run("--apply")
+        r = h.run("--include-home", "--apply")
         assert r.returncode == 0, r.stdout + r.stderr
-        assert "PASS applied=" in r.stdout
+        assert f"PASS applied={SYS_OFF + GUI_ALL + 1} " in r.stdout, r.stdout
         assert "com.apple.mobileactivationd=booted_out" in r.stdout
         db = h.db()
         assert db["ac_powernap"] == 0
         assert db["disabled"]["system"]["com.apple.prngseedd"] == "disabled"
         assert db["disabled"]["system"]["com.apple.lskdd"] == "disabled"
-        assert db["disabled"]["system"]["com.apple.nfcd"] == "disabled"
         assert db["disabled"]["uid/501"]["com.apple.duetexpertd"] == "enabled"
-        assert db["disabled"]["uid/501"]["com.apple.ap.adprivacyd"] == "disabled"
         for call in db["calls"]:
             if call[0] in {"disable", "bootout", "enable"}:
-                assert call[1].rsplit("/", 1)[-1] not in MUST_KEEP, call
+                assert call[1].rsplit("/", 1)[-1] not in MUST_KEEP - {HOME}, call
         assert "com.apple.prngseedd" not in db["loaded"]["system"]
         assert "com.apple.duetexpertd" in db["loaded"]["gui/501"]
         assert "com.apple.mobileactivationd" not in db["loaded"]["system"]
         assert db["disabled"]["system"]["com.apple.fairplayd"] == "disabled"
-        assert db["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "disabled"
+        assert db["disabled"]["uid/501"][HOME] == "disabled"
         assert "com.apple.fairplayd" not in db["loaded"]["system"]
-        assert "com.apple.mediaanalysisd" not in db["loaded"]["gui/501"]
+        assert HOME not in db["loaded"]["gui/501"]
         assert ["disable", "system/com.apple.fairplayd"] in db["calls"]
         assert ["bootout", "system/com.apple.fairplayd"] in db["calls"]
-        assert ["disable", "gui/501/com.apple.mediaanalysisd"] in db["calls"]
-        assert ["bootout", "gui/501/com.apple.mediaanalysisd"] in db["calls"]
-        # Receipt recorded original states accurately (tipsd was true, prngseedd was default; duetexpertd is kept on).
+        assert ["disable", f"gui/501/{HOME}"] in db["calls"]
+        assert ["bootout", f"gui/501/{HOME}"] in db["calls"]
+        # Receipt recorded original states accurately (lskdd was true, prngseedd was default; duetexpertd is kept on).
         receipt = (h.root / "private/var/db/piano-userland/boot-quiet/receipt.tsv").read_text()
         assert "system\tcom.apple.prngseedd\tdefault\n" in receipt
-        assert "gui/501\tcom.apple.tipsd\ttrue\n" in receipt
+        assert "system\tcom.apple.lskdd\ttrue\n" in receipt
         assert "com.apple.duetexpertd" not in receipt
         assert "system\tcom.apple.fairplayd\tdefault\n" in receipt
-        assert "gui/501\tcom.apple.mediaanalysisd\tdefault\n" in receipt
+        assert f"gui/501\t{HOME}\tdefault\n" in receipt
         assert "com.apple.mobileactivationd" not in receipt  # force-enabled never in persistent receipt
 
         # 3. Repeated --apply is idempotent and preserves original receipt values!
-        r2 = h.run("--apply")
+        r2 = h.run("--include-home", "--apply")
         assert r2.returncode == 0, r2.stdout + r2.stderr
         receipt2 = (h.root / "private/var/db/piano-userland/boot-quiet/receipt.tsv").read_text()
         assert receipt2 == receipt, "Repeated --apply clobbered original receipt!"
@@ -399,47 +392,46 @@ def run_tests():
         rs_drift = h.run("--status")
         assert rs_drift.returncode != 0 and "DRIFT system/com.apple.prngseedd" in rs_drift.stdout
 
-        # 5. --rollback restores exact prior state (tipsd stays disabled, duetexpertd & prngseedd enabled + bootstrapped, powernap=1).
+        # 5. --rollback restores exact prior state (lskdd stays disabled, duetexpertd & prngseedd enabled + bootstrapped, powernap=1).
         rb = h.run("--rollback")
         assert rb.returncode == 0 and "RESTORED count=" in rb.stdout, rb.stdout + rb.stderr
         db = h.db()
         assert db["ac_powernap"] == 1
-        assert db["disabled"]["uid/501"]["com.apple.tipsd"] == "disabled"
+        assert db["disabled"]["system"]["com.apple.lskdd"] == "disabled"
         assert db["disabled"]["uid/501"]["com.apple.duetexpertd"] == "enabled"
         assert db["disabled"]["system"]["com.apple.prngseedd"] == "enabled"
         assert "com.apple.prngseedd" in db["loaded"]["system"]
         assert "com.apple.duetexpertd" in db["loaded"]["gui/501"]
-        # The two loop labels come back exactly as they were (no override before -> enabled, loaded again).
+        # A system and a user label come back exactly as they were (no override before -> enabled, loaded again).
         assert db["disabled"]["system"]["com.apple.fairplayd"] == "enabled"
-        assert db["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "enabled"
+        assert db["disabled"]["uid/501"][HOME] == "enabled"
         assert "com.apple.fairplayd" in db["loaded"]["system"]
-        assert "com.apple.mediaanalysisd" in db["loaded"]["gui/501"]
+        assert HOME in db["loaded"]["gui/501"]
         assert not (h.root / "private/var/db/piano-userland/boot-quiet/receipt.tsv").exists()
 
         # 6. Pre-login apply (gui/501 absent) -> PENDING for GUI, system applied; then GUI login completes apply;
         #    rollback without gui/501 succeeds via user/501 fallback!
         h.reset_db(gui=False, user=True)
-        r_pre = h.run("--profile", "minimal", "--apply")
-        assert r_pre.returncode == 0 and "PENDING applied=7 gui_pending=3" in r_pre.stdout, r_pre.stdout + r_pre.stderr
+        r_pre = h.run("--profile", "minimal", "--include-home", "--apply")
+        assert r_pre.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_MIN + 1}" in r_pre.stdout, r_pre.stdout + r_pre.stderr
         assert h.db()["disabled"]["system"]["com.apple.fairplayd"] == "disabled"
-        assert "com.apple.mediaanalysisd" not in h.db()["disabled"].get("uid/501", {})
+        assert HOME not in h.db()["disabled"].get("uid/501", {})
         r_status = h.run("--status")
         assert r_status.returncode == 0 and "PENDING" in r_status.stdout, r_status.stdout + r_status.stderr
         # Now GUI logs in:
         d = h.db()
         d["domains"].append("gui/501")
         h.save(d)
-        r_post = h.run("--profile", "minimal", "--apply")
-        assert r_post.returncode == 0 and "PASS applied=10" in r_post.stdout, r_post.stdout + r_post.stderr
-        assert h.db()["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "disabled"
+        r_post = h.run("--profile", "minimal", "--include-home", "--apply")
+        assert r_post.returncode == 0 and f"PASS applied={SYS_OFF + GUI_MIN + 1} " in r_post.stdout, r_post.stdout + r_post.stderr
+        assert h.db()["disabled"]["uid/501"][HOME] == "disabled"
         # Now log out (gui/501 absent, user/501 present) and rollback:
         d = h.db()
         d["domains"].remove("gui/501")
         h.save(d)
         r_rb = h.run("--rollback")
-        assert r_rb.returncode == 0 and "RESTORED count=10" in r_rb.stdout, r_rb.stdout + r_rb.stderr
-        assert h.db()["disabled"]["uid/501"]["com.apple.ap.adprivacyd"] == "enabled"
-        assert h.db()["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "enabled"
+        assert r_rb.returncode == 0 and f"RESTORED count={SYS_OFF + GUI_MIN + 1}" in r_rb.stdout, r_rb.stdout + r_rb.stderr
+        assert h.db()["disabled"]["uid/501"][HOME] == "enabled"
         assert h.db()["disabled"]["system"]["com.apple.fairplayd"] == "enabled"
 
         # 7. force-enabled mobileactivationd bootout refusal does NOT fail --apply.
@@ -472,11 +464,10 @@ def run_tests():
         # 10. The daemon finishes after login, including a login racing registration.
         for event in ("com.unixnu.piano.slim.session", "com.unixnu.piano.boot-quiet.sync"):
             h.reset_db(gui=False)
-            r_boot = h.run("--profile", "minimal", "--boot", event=event)
-            assert r_boot.returncode == 0 and "PENDING applied=7" in r_boot.stdout and "PASS applied=3" in r_boot.stdout, r_boot.stdout + r_boot.stderr
+            r_boot = h.run("--profile", "minimal", "--include-home", "--boot", event=event)
+            assert r_boot.returncode == 0 and f"PENDING applied={SYS_OFF} " in r_boot.stdout and f"PASS applied={GUI_MIN + 1} " in r_boot.stdout, r_boot.stdout + r_boot.stderr
             assert h.db()["pmset_calls"] == [["-g", "custom"], ["-c", "powernap", "0"]]
-            assert h.db()["disabled"]["uid/501"]["com.apple.ap.adprivacyd"] == "disabled"
-            assert h.db()["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "disabled"
+            assert h.db()["disabled"]["uid/501"][HOME] == "disabled"
             assert h.run("--rollback").returncode == 0
 
         # 11. An unwritable Power Nap receipt must prevent any change to the setting.
@@ -506,7 +497,7 @@ def run_tests():
             (state / "receipt.tsv").write_text(kept + stale)
             h.reset_db(disabled={"system": {"com.apple.prngseedd": "disabled"},
                                  "uid/501": {"com.apple.siriactionsd": "disabled"}},
-                       loaded={"system": ["com.apple.SubmitDiagInfo"], "gui/501": ["com.apple.weatherd"]}, **kw)
+                       loaded={"system": ["com.apple.fairplayd"], "gui/501": ["com.apple.weatherd"]}, **kw)
 
         installed_with_stale()
         r_dry = h.run("--dry-run")
@@ -540,7 +531,7 @@ def run_tests():
         h.save(d)
         r_login = h.run("--profile", "minimal", "--apply")
         assert r_login.returncode == 0 and "retired gui/501/com.apple.siriactionsd" in r_login.stdout, r_login.stdout
-        assert "PASS applied=10" in r_login.stdout, r_login.stdout
+        assert f"PASS applied={SYS_OFF + GUI_MIN} " in r_login.stdout, r_login.stdout
         assert h.db()["disabled"]["uid/501"]["com.apple.siriactionsd"] == "enabled"
         assert "siriactionsd" not in (state / "receipt.tsv").read_text()
 
@@ -617,7 +608,7 @@ def run_tests():
         assert r_dry.returncode == 0 and "R1     one-time enable: 8 of 8" in r_dry.stdout and not r1_file.exists(), r_dry.stdout
         start = len(h.db()["calls"])
         r = h.run("--apply")
-        assert r.returncode == 0 and "PASS applied=31" in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and f"PASS applied={SYS_OFF + GUI_ALL} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
         calls = h.db()["calls"][start:]
         want = [("enable", "system", label) for label in R1_SYSTEM] + [("enable", "gui/501", label) for label in R1_GUI]
         assert sorted(r1_calls(calls)) == sorted(want), r1_calls(calls)
@@ -627,7 +618,6 @@ def run_tests():
         assert all(db["disabled"][table][label] == "enabled" for table, labels in (("system", R1_SYSTEM), ("uid/501", R1_GUI))
                    for label in labels)
         keep_off_three(db)
-        assert db["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "disabled"
         assert r1_lines() == sorted([["system", label, "true"] for label in R1_SYSTEM] +
                                     [["gui/501", label, "true"] for label in R1_GUI]), r1_lines()
         settled = r1_lines()
@@ -637,7 +627,7 @@ def run_tests():
         r_again = h.run("--apply")
         assert r_again.returncode == 0 and " r1=" not in r_again.stdout, r_again.stdout
         r_st = h.run("--status")
-        assert r_st.returncode == 0 and "PASS ok=31" in r_st.stdout and "R1" not in r_st.stdout, r_st.stdout
+        assert r_st.returncode == 0 and f"PASS ok={SYS_OFF + GUI_ALL} " in r_st.stdout and "R1" not in r_st.stdout, r_st.stdout
         d = h.db()
         d["disabled"]["system"]["com.apple.csrutil.report"] = "disabled"
         h.save(d)
@@ -737,16 +727,16 @@ def run_tests():
         (state / "receipt.tsv").write_text("".join(f"system\t{label}\tdefault\n" for label in R1_SYSTEM))
         start = len(h.db()["calls"])
         r = h.run("--profile", "minimal", "--boot")
-        assert r.returncode == 0 and "PENDING applied=7 gui_pending=8" in r.stdout and " r1=4" in r.stdout, r.stdout + r.stderr
-        assert "PASS applied=3" in r.stdout, r.stdout
+        assert r.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_MIN + len(R1_GUI + R2_GUI)} " in r.stdout and " r1=4" in r.stdout, r.stdout + r.stderr
+        assert f"PASS applied={GUI_MIN} " in r.stdout, r.stdout
         assert sorted(r1_calls(h.db()["calls"][start:])) == sorted(want), r1_calls(h.db()["calls"][start:])
         db = h.db()
         assert all(db["disabled"][table][label] == "enabled" for table, labels in (("system", R1_SYSTEM), ("uid/501", R1_GUI))
                    for label in labels)
         assert not [label for label in R1 if label in (state / "receipt.tsv").read_text()]
         start = fresh(gui=False, user=True, disabled=disabled)
-        r = h.run("--apply")
-        assert r.returncode == 0 and "PENDING applied=7 gui_pending=24" in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
+        r = h.run("--include-home", "--apply")
+        assert r.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_ALL + 1} " in r.stdout and " r1=8" in r.stdout, r.stdout + r.stderr
         assert all(("enable", "user/501", label) in r1_calls(h.db()["calls"][start:]) for label in R1_GUI)
         # nobody logged in at all, the receipt naming the four of UID 501: they wait for the login pass untouched
         # (no enable, no bootstrap), the policy applies, and status says both
@@ -754,7 +744,7 @@ def run_tests():
         fresh(gui=False, user=False, disabled=disabled)
         (state / "receipt.tsv").write_text("".join(f"gui/501\t{label}\tdefault\n" for label in R1_GUI))
         r_wait = h.run("--profile", "minimal", "--apply")
-        assert r_wait.returncode == 0 and "PENDING applied=7 gui_pending=8" in r_wait.stdout, r_wait.stdout
+        assert r_wait.returncode == 0 and f"PENDING applied={SYS_OFF} gui_pending={GUI_MIN + len(R1_GUI + R2_GUI)} " in r_wait.stdout, r_wait.stdout
         assert "restored gui/501" not in r_wait.stdout and "r1=" not in r_wait.stdout, r_wait.stdout
         r_st = h.run("--status")
         assert r_st.returncode == 0 and "R1 pending: the one-time enable of 4 label(s)" in r_st.stdout, r_st.stdout
@@ -790,7 +780,8 @@ def run_tests():
         r2_file = state / "r2-restore.tsv"
         for name in POLICY_LISTS:
             block = re.search(rf"^{name}='(.*?)'", SCRIPT.read_text(), re.M | re.S)
-            assert block and not (R2 & set(block.group(1).split())), f"{name} still names com.apple.duetexpertd"
+            assert block and not (R2 & set(block.group(1).split())), f"{name} still names an R2 label"
+        assert (tuple(script_list("R2_SYS")), tuple(script_list("R2_GUI"))) == (R2_SYSTEM, R2_GUI)
 
         # a. Installed system with seed-era `true` in receipt.tsv and live gui/501 (not loaded):
         #    enabled AND bootstrapped into gui/501 once, removed from receipt.tsv.
@@ -798,7 +789,7 @@ def run_tests():
               loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.weatherd"]})
         (state / "receipt.tsv").write_text("gui/501\tcom.apple.duetexpertd\ttrue\nsystem\tcom.apple.prngseedd\tdefault\n")
         r_dry_r2 = h.run("--dry-run")
-        assert r_dry_r2.returncode == 0 and "R2     one-time enable: 1 of 1" in r_dry_r2.stdout and not r2_file.exists(), r_dry_r2.stdout
+        assert r_dry_r2.returncode == 0 and f"R2     one-time enable: {len(R2)} of {len(R2)} " in r_dry_r2.stdout and not r2_file.exists(), r_dry_r2.stdout
         start = len(h.db()["calls"])
         r_r2 = h.run("--apply")
         assert r_r2.returncode == 0 and " r2=1" in r_r2.stdout, r_r2.stdout + r_r2.stderr
@@ -806,7 +797,7 @@ def run_tests():
         assert db["disabled"]["uid/501"]["com.apple.duetexpertd"] == "enabled"
         assert "com.apple.duetexpertd" in db["loaded"]["gui/501"]
         assert "com.apple.duetexpertd" not in (state / "receipt.tsv").read_text()
-        assert r2_file.read_text().strip() == "gui/501\tcom.apple.duetexpertd\ttrue"
+        assert "gui/501\tcom.apple.duetexpertd\ttrue\n" in r2_file.read_text()
         # Owner later disables duetexpertd manually -> subsequent --apply and --rollback leave it disabled.
         db["disabled"]["uid/501"]["com.apple.duetexpertd"] = "disabled"
         db["loaded"]["gui/501"].remove("com.apple.duetexpertd")
@@ -875,7 +866,7 @@ def run_tests():
               fail_ops=["kickstart:gui/501/com.apple.campo"])
         r_kf = h.run("--apply")
         assert r_kf.returncode == 0 and "WARN gui/501/com.apple.campo" in r_kf.stdout, r_kf.stdout + r_kf.stderr
-        assert r2_file.read_text().strip() == "gui/501\tcom.apple.duetexpertd\ttrue"
+        assert "gui/501\tcom.apple.duetexpertd\ttrue\n" in r2_file.read_text()
 
         # e. --status: a label R2 restored reads DRIFT (exit 1) when something disabled it again (on the
         #    tablet: the older installed copy of this helper, which still listed it); enabled, it passes.
