@@ -34,6 +34,13 @@ class LateJoin(unittest.TestCase):
         self.assertIn('late_join_host: 31 scenarios passed', output)
         self.assertNotIn('fixture-secret', output)      # neither the name nor the password, also not from an NSError
 
+    def test_child(self):
+        profile, program = self.path / 'profile', self.path / 'child'
+        profile.write_text('ssid=fixture\nsecurity=open\n')
+        self.run_ok('xcrun', 'clang', *FLAGS, '-fobjc-arc', '-I', ROOT, HERE / 'child_host.m', *FRAMEWORKS, '-o', program)
+        self.run_ok(program, profile)
+
+
 
 if __name__ == '__main__':
     unittest.main()
