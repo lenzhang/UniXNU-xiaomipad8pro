@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""piano-update.sh on macOS's own tools (plutil, openssl, curl, shasum), with stand-ins for what touches the machine; then the whole
+round between it, the server and the updater: update, confirm, fail, fall back."""
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+import fixture
+import updater
+from fixture import keypair, make_package, make_volumes, pad1_disk, starts
+
+HERE = Path(__file__).resolve().parent
+TOOL = HERE.parent / 'piano-update.sh'
+FAKES = {
+    'id': 'echo 0',
+    'sysctl': '''case "$*" in
+      "-n kern.bootargs") cat "$PAD/bootargs" ;;
+      "-w machdep.piano_bootflag=11") [ -e "$PAD/old" ] || echo 176 > "$PAD/flag" ;;
+      "-n machdep.piano_bootflag") cat "$PAD/flag" ;;
+      "-w machdep.piano_bootguard_clear=1") echo 0 > "$PAD/guard" ;;
+      *) exit 1 ;; esac''',
+    'pgrep': 'exit 0', 'logger': 'exit 0', 'sync': 'exit 0', 'diskutil': 'exit 1',
+    'shutdown': 'echo "$*" >> "$PAD/restarts"',
+    'pmset': 'cat "$PAD/battery"',
+    'ifconfig': 'echo "	ether 02:11:22:33:44:55 "',
+    'lockf': 'exit 0',
+}
+# a stand-in for the kit's apply-update.sh: the archive becomes the installed stage, the one before stays as userland.prev
+APPLY = '''P=$PIANO_USERLAND_ROOT/private/var/piano; rm -rf "$P/userland.prev"; mv "$P/userland" "$P/userland.prev"; mkdir "$P/userland"
+cp "$1" "$P/userland/SHA256SUMS"; echo 'exit 0' > "$P/userland/install.sh"
+'''
+
+
+def sha(data):
+    return fixture.hashlib.sha256(data).hexdigest()
+
+
+class Round(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = root = Path(self.tmp.name)
+        self.key, self.public = keypair(root)
+        self.store = root / 'store'
+        self.esp, shared, self.boot = make_volumes(root / 'pad')
+        self.mac = root / 'mac'
+        (self.mac / 'Volumes').mkdir(parents=True)
+        shared.rename(self.mac / 'Volumes/Shared')
+        self.home = self.mac / 'Volumes/Shared/piano-update'
+        for d in ('private/var/piano/userland', 'private/var/db/piano-userland', 'Library/Preferences'):
+            (self.mac / d).mkdir(parents=True)
+        self.stage('stage A')
+        (root / 'bin').mkdir()
+        for name, text in FAKES.items():
+            path = root / 'bin' / name
+            path.write_text('#!/bin/sh\n' + text + '\n')
+            path.chmod(0o755)
+        for name, text in {'bootargs': 'data-persist=2', 'flag': '0', 'guard': '82', 'battery': "Now drawing from 'AC Power'"}.items():
+            (root / name).write_text(text)
+        serve = module_from_spec(spec := spec_from_loader('serve', SourceFileLoader('serve', str(HERE.parents[1] / 'pipeline/serve'))))
+        spec.loader.exec_module(serve)
+        (self.store / 'blobs').mkdir(parents=True)
+        (self.store / 'update-key.pub').write_bytes(self.public.read_bytes())
+        self.server = serve.make_server(self.store, 0, '127.0.0.1')
+        self.server.RequestHandlerClass.log_request = lambda *a: None
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f'http://localhost:{self.server.server_address[1]}/{self.server.token}'
+        self.assertEqual(self.tool('setup', 'pad1', self.url, input='home "net"\npass\\word 1\n')[0], 0)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def stage(self, text):
+        d = self.mac / 'private/var/piano/userland'
+        (d / 'SHA256SUMS').write_text(text)
+        (d / 'install.sh').write_text('exit 0\n')
+
+    def tool(self, *args, input=''):
+        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
+               'PIANO_USERLAND_ROOT': str(self.mac)}
+        done = subprocess.run(['sh', TOOL, *map(str, args)], input=input, env=env, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+    def publish(self, version):
+        data = f'stage {version}'.encode()
+        old = make_package(self.store, version, self.key)
+        blobs = {sha(d): d for d in (data, APPLY.encode())}
+        for name, d in blobs.items():
+            (self.store / 'blobs' / name).write_bytes(d)
+        archive, apply = ({'sha256': sha(d), 'bytes': len(d)} for d in (data, APPLY.encode()))
+        return make_package(self.store, version, self.key, userland={'archive': archive, 'apply': apply, 'stage': sha(data)},
+                            system=old['system'])
+
+    def linux(self):
+        """One start of the maintenance system, as its session does it."""
+        self.assertEqual((self.root / 'flag').read_text().strip(), '176')
+        (self.root / 'flag').write_text('0')
+        tablet = updater.Tablet(self.esp, self.mac / 'Volumes/Shared', self.boot, pad1_disk.ESP)
+
+        class Quiet:
+            def __init__(self, *a): pass
+            def say(self, text=''): pass
+            def progress(self, n): pass
+            def choose(self, *a): raise AssertionError('the updater asks although macOS left a request')
+        kept = {n: getattr(updater, n) for n in ('Screen', 'open_tablet', 'restart', 'join_wifi', 'stick')}
+        updater.Screen, updater.open_tablet, updater.stick = Quiet, lambda: tablet, lambda: None
+        updater.restart, updater.join_wifi = lambda: None, lambda config, screen: self.joined.append(config['wifi'])
+        self.joined = []
+        try:
+            updater.session(self.public)
+        finally:
+            for name, value in kept.items():
+                setattr(updater, name, value)
+
+    def macos(self, entry=None):
+        """One start of the menu's default entry (or ENTRY) up to the desktop; True when it restarts the tablet by itself."""
+        menu = updater.Menu((self.esp / updater.MENU).read_text())
+        (self.root / 'bootargs').write_text(menu.entry(entry or menu.default)['args'])
+        (self.root / 'guard').write_text('82')
+        before = self.restarts()
+        self.assertEqual(self.tool('boot')[0], 0)
+        self.assertEqual((self.root / 'guard').read_text().strip(), '0')
+        while subprocess.run(['/usr/bin/pgrep', '-qf', 'piano-update.sh change']).returncode == 0:   # the part that runs on its own
+            time.sleep(0.05)
+        return self.restarts() > before
+
+    def restarts(self):
+        path = self.root / 'restarts'
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def installed(self):
+        return (self.mac / 'private/var/piano/userland/SHA256SUMS').read_text()
+
+    def update(self, version):
+        self.publish(version)
+        self.assertIn(f'available: {version}', self.tool('check')[1])
+        code, said = self.tool('install')
+        self.assertEqual(code, 0, said)
+        self.linux()
+
+    def test_update_confirm_and_back(self):
+        self.assertFalse(self.macos())                          # installed from the Mac
+        self.update('B')
+        self.assertEqual(self.joined, [{'ssid': 'home "net"', 'psk': 'pass\\word 1', 'mac': '02:11:22:33:44:55'}])
+        self.assertEqual(starts(self.esp), ('B', 'A'))
+        self.assertTrue(self.macos())                           # the new kernel puts its userland in place and restarts once
+        self.assertEqual(self.installed(), 'stage B')
+        self.assertFalse((self.home / 'healthy').read_text().startswith('B'))
+        self.assertFalse(self.macos())
+        self.assertTrue((self.home / 'healthy').read_text().startswith('B '))
+        self.assertIn('up to date: B', self.tool('check')[1])
+        self.assertEqual(self.tool('status')[1], 'running: B\nlast update: done\n')
+        self.assertEqual(self.tool('previous')[0], 0)
+        self.linux()
+        self.assertEqual(starts(self.esp), ('A', 'B'))
+        self.assertTrue(self.macos())
+        self.assertEqual(self.installed(), 'stage A')
+        self.assertFalse(self.macos())
+
+    def test_a_version_that_hangs(self):
+        self.macos()
+        self.update('B')
+        self.assertFalse(self.macos('macos-rollback'))          # B never got to a desktop: the boot guard starts A
+        self.assertIn('B did not start', self.tool('status')[1])
+        self.linux()
+        self.assertEqual(starts(self.esp), ('A', None))
+        self.assertFalse(self.macos())
+        self.assertEqual(self.installed(), 'stage A')
+
+    def test_a_version_that_hangs_after_its_userland(self):
+        self.macos()
+        self.update('B')
+        self.assertTrue(self.macos())
+        self.assertTrue(self.macos('macos-rollback'))           # A puts its own programs back, and restarts into the updater
+        self.assertEqual(self.installed(), 'stage A')
+        self.linux()
+        self.assertEqual(starts(self.esp), ('A', None))
+        self.assertFalse(self.macos())
+
+    def test_a_userland_changed_on_shared_is_not_installed(self):
+        self.macos()
+        self.update('B')
+        for name, data in (('apply-update.sh', 'touch "$PAD/owned"'), ('userland-update.tar', 'x')):
+            good = (self.home / 'B' / name).read_bytes()
+            (self.home / 'B' / name).write_text(data)
+            self.assertFalse(self.macos())
+            self.assertEqual(self.installed(), 'stage A')
+            (self.home / 'B' / name).write_bytes(good)
+        self.assertFalse((self.root / 'owned').exists())
+        self.assertIn('could not be installed', self.tool('status')[1])
+        self.assertTrue(self.macos())
+        self.assertEqual(self.installed(), 'stage B')
+
+    def test_nothing_to_do_and_no_way_to_ask(self):
+        self.publish('B')
+        (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t29%; discharging;")
+        self.assertIn('29 %', self.tool('install')[1])
+        (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t30%; discharging;")
+        (self.root / 'old').touch()                             # a boot_a or kernel from before request 11
+        self.assertIn('boot_a', self.tool('install')[1])
+        self.assertFalse((self.home / 'request.json').exists())
+        self.assertEqual(self.restarts(), 0)
+        (self.root / 'old').unlink()
+        self.assertEqual(self.tool('install', '--no-restart')[0], 0)
+        self.assertEqual(self.restarts(), 0)
+
+
+class Serve(Round):
+    test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
+    test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
+
+    def get(self, path):
+        with socket.create_connection(self.server.server_address) as s:
+            s.sendall(f'GET {path} HTTP/1.0\r\n\r\n'.encode())
+            return int(s.recv(4096).split()[1])
+
+    def test_only_packages_under_the_token(self):
+        self.publish('B')
+        token = self.server.token
+        self.assertEqual(self.get(f'/{token}/pad1/package.json'), 200)
+        for path in ('/', f'/{token}/', f'/{token}/token', f'/{token}/../key.pem', f'/{token}/pad1/../token', '/wrong/pad1/package.json',
+                     '/pad1/package.json', f'/{token}/blobs/'):
+            self.assertEqual(self.get(path), 404, path)
+
+    def test_private_addresses_only(self):
+        local = self.server.RequestHandlerClass.do_GET.__globals__['local']
+        for address in ('10.20.30.40', '172.20.30.40', '169.254.3.4', 'fe80::1', '::ffff:10.20.30.40'):
+            self.assertTrue(local(address), address)
+        for address in ('8.8.8.8', '2606:4700::1111', '::ffff:8.8.8.8'):
+            self.assertFalse(local(address), address)
+
+
+if __name__ == '__main__':
+    unittest.main()

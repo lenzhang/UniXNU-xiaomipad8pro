@@ -17,10 +17,14 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ASKED = re.compile(r'/([A-Za-z0-9_-]+)/(blobs/[0-9a-f]{64}|[A-Za-z0-9_-]+/package\.json)')
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parent / 'update'))
+import package  # noqa: E402
+ASKED = re.compile(r'/([A-Za-z0-9_-]+)/(blobs/[0-9a-f]{64}|[A-Za-z0-9_-]+/package\.json|update-key\.pub)')
 
 
 def local(address):
@@ -42,7 +46,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(os.fstat(f.fileno()).st_size))
             self.end_headers()
-            shutil.copyfileobj(f, self.wfile, 1 << 20)
+            try:
+                shutil.copyfileobj(f, self.wfile, 1 << 20)
+            except ConnectionError:
+                self.close_connection = True        # the tablet went away
 
     def log_request(self, code='-', size='-'):
         print(f'{self.log_date_time_string()} {self.client_address[0]} {self.path.rpartition("/")[2][:16]} {code}', flush=True)
@@ -69,6 +76,7 @@ def main():
         p.error(f'nothing is published in {store}')
     server = make_server(store, args.port)
     name = socket.gethostname().removesuffix('.local') + '.local'
+    print('the key macOS will show at the end of the setup:', package.file_sha(store / 'update-key.pub')[:16])
     for unit in sorted(path.parent.name for path in store.glob('*/package.json')):
         print(f'on {unit}: sudo piano-update setup {unit} http://{name}:{args.port}/{server.token}', flush=True)
     try:

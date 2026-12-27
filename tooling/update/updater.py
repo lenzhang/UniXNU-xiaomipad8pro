@@ -248,8 +248,8 @@ def find_partition(name, sysfs='/sys', controller='1d84000'):
 # ------------------------------------------------------------------------------------------------------------------------ the plan
 class Update:
     """Installs MANIFEST with the pieces of SOURCE (None: every piece is on the tablet already). plan() decides, run() writes."""
-    def __init__(self, tablet, manifest, source, say=print, progress=lambda n: None):
-        self.t, self.m, self.source, self.say, self.progress = tablet, manifest, source, say, progress
+    def __init__(self, tablet, manifest, source, raw=b'', say=print, progress=lambda n: None):
+        self.t, self.m, self.source, self.raw, self.say, self.progress = tablet, manifest, source, raw, say, progress
         self.folder = f"v-{manifest['version']}"
         self.payloads = tablet.esp / PAYLOADS
         self.old = tablet.menu()
@@ -372,6 +372,7 @@ class Update:
             for name, piece in (('userland-update.tar', m['userland']['archive']), ('apply-update.sh', m['userland']['apply'])):
                 if not self.holds(home / name, piece):
                     self.step(f"fetch {name} ({piece['bytes'] / 1e6:.1f} MB)", self.put, home / name, piece)
+            self.step('keep the signed manifest for macOS', self.keep_package, home / 'package.json')   # Shared is not root's alone
 
         # what the running version needs to come back
         live = self.fixed_files()
@@ -425,6 +426,9 @@ class Update:
         with open(self.t.boot_a, 'rb') as data:
             write_file(path, Limited(data, piece['bytes']), piece)
 
+    def keep_package(self, path):
+        replace_file(path, io.BytesIO(self.raw), piece_of(self.raw))
+
     def write_boot_a(self, path, piece):
         with open(path, 'rb') as data:
             write_device(self.t.boot_a, data, piece)
@@ -474,13 +478,14 @@ def healthy(tablet):
 def install(tablet, place, public, *, unit, dry=False, **ui):
     """The newest package of PLACE becomes the version that starts. True when something was installed."""
     source = source_of(place)
-    manifest = package.unseal(source.package(), public)
+    raw = source.package()
+    manifest = package.unseal(raw, public)
     if manifest['unit'] != unit:
         raise Bad(f"this package is for {manifest['unit']}, and this tablet is {unit}")
     if folder_of(tablet.menu().entry(tablet.menu().default)) == f"v-{manifest['version']}":
         ui.get('say', print)(f"{manifest['version']} is the newest version and is installed")
         return False
-    return carry_out(Update(tablet, manifest, source, **ui), dry)
+    return carry_out(Update(tablet, manifest, source, raw, **ui), dry)
 
 
 def previous(tablet, *, dry=False, **ui):

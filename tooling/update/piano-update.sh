@@ -1,0 +1,211 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026, Leo Zhang. All rights reserved.
+# piano-update: the macOS side of the tablet's self-update (docs/tablet-update.md). The kernel and the boot menu are written by the
+# maintenance Linux; this asks for it, and puts the matching userland in place after the restart.
+#
+#   piano-update check                      is there a newer version on the home server?
+#   sudo piano-update install               restart, install the newest version, restart
+#   sudo piano-update install --from FILE|URL    the same from one package file (tooling/pipeline/publish --tar)
+#   sudo piano-update previous              go back to the version before
+#   sudo piano-update setup UNIT URL        once per tablet, the line tooling/pipeline/serve prints; asks for the Wi-Fi's name and password
+#   piano-update status                     what runs, and how the last update ended
+#   piano-update boot                       the startup job (com.unixnu.piano-update)
+#
+# install and previous take --no-restart: the update then happens at the next restart.
+# Installed as /usr/local/bin/piano-update. Host tests (tooling/update/tests/test_piano_update.py): PIANO_USERLAND_ROOT stands for /.
+set -u
+umask 077
+R=${PIANO_USERLAND_ROOT:-}
+U=$R/Volumes/Shared/piano-update
+P=$R/private/var/piano
+STATE=$R/private/var/db/piano-userland
+KEY=$R/Library/Preferences/com.unixnu.piano.update-key.pub
+MIN_BATTERY=30      # percent without a charger, as onepluspad-2pro-macos 8ba1bacd (tools/installer/tablet.py) asks before it writes
+
+die() { echo "piano-update: $*" >&2; exit 1; }
+log() { echo "piano-update: $*"; logger -t piano-update "$*" 2>/dev/null || :; }
+root() { [ "$(id -u)" = 0 ] || die "run as root: sudo piano-update $1"; }
+get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }      # get FILE KEY.PATH
+
+running() {     # the version in the running system's boot line; nothing: installed from the Mac
+  sysctl -n kern.bootargs | tr ' ' '\n' | sed -n 's/^piano-version=//p' | tail -1
+}
+
+stage() {       # stage DIR: the userland stage's name, the hash of its own list
+  [ -f "$1/SHA256SUMS" ] && shasum -a 256 "$1/SHA256SUMS" | cut -d' ' -f1
+}
+
+shared() {
+  [ -d "$R/Volumes/Shared" ] || diskutil mount Shared >/dev/null 2>&1
+  [ -d "$U" ]
+}
+
+put_json() {    # put_json FILE KEY VALUE ...: FILE becomes an object of strings, in one rename (a.b: inside a)
+  file=$1; shift
+  new=$(mktemp) && plutil -create xml1 "$new" >/dev/null || return 1
+  while [ $# -ge 2 ]; do
+    case $1 in *.*) plutil -extract "${1%%.*}" xml1 -o /dev/null "$new" >/dev/null 2>&1 || plutil -insert "${1%%.*}" -dictionary "$new" ;; esac
+    plutil -insert "$1" -string "$2" "$new" || return 1
+    shift 2
+  done
+  plutil -convert json -o "$file.new" "$new" && rm -f "$new" && mv -f "$file.new" "$file"
+}
+
+fetch() {       # fetch URL FILE: prints the server's address, which the maintenance system uses (it has no name service)
+  curl -4 -sS -f --connect-timeout 10 -o "$2" -w '%{remote_ip}' "$1"
+}
+
+numeric() {     # numeric URL ADDRESS: URL with its host replaced
+  printf '%s\n' "$1" | sed "s#^\\(https*://\\)[^/:]*#\\1$2#"
+}
+
+offered() {     # offered URL: fetches the unit's package to $tmp/package and its manifest to $tmp/manifest; prints the server's address
+  fetch "$1/$(get "$U/config.json" unit)/package.json" "$tmp/package" && get "$tmp/package" manifest > "$tmp/manifest"
+}
+
+setup() {
+  root setup
+  [ $# = 2 ] || die 'usage: piano-update setup UNIT URL'
+  shared || mkdir "$U" || die 'the volume Shared is not there'
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  address=$(fetch "$2/update-key.pub" "$tmp/key") || die "$2 does not answer"
+  openssl ec -pubin -in "$tmp/key" -noout 2>/dev/null || die 'the server sent no key'
+  printf 'Wi-Fi name: '; read -r ssid
+  printf 'Wi-Fi password: '; stty -echo 2>/dev/null; read -r psk; stty echo 2>/dev/null; echo
+  mac=$(ifconfig "$(networksetup -listallhardwareports | awk '/Wi-Fi/ {getline; print $2}')" | awk '$1 == "ether" {print $2}')
+  put_json "$U/config.json" unit "$1" name "$2" url "$(numeric "$2" "$address")" wifi.ssid "$ssid" wifi.psk "$psk" wifi.mac "$mac" ||
+    die 'the configuration could not be written'
+  chmod 0644 "$U/config.json"       # check runs without root; the volume keeps no owners anyway
+  install -m 0644 "$tmp/key" "$KEY"
+  echo "set up as $1; the update key is $(shasum -a 256 "$KEY" | cut -c1-16)"
+}
+
+check() {
+  shared && [ -f "$U/config.json" ] || die 'not set up: sudo piano-update setup (docs/tablet-update.md)'
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  offered "$(get "$U/config.json" name)" > /dev/null || die 'the update server does not answer'
+  new=$(get "$tmp/manifest" version) || die 'the update server has no package for this tablet'
+  if [ "$new" = "$(running)" ]; then echo "up to date: $new"; else echo "available: $new $(get "$tmp/manifest" subject)"; fi
+}
+
+power() {       # a restart in the middle of a write is the one thing the plan cannot repair for boot_a
+  info=$(pmset -g batt)
+  case $info in *"'AC Power'"*) return 0 ;; esac
+  percent=$(printf '%s\n' "$info" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)%.*/\1/p' | head -1)
+  [ -z "$percent" ] || [ "$percent" -ge "$MIN_BATTERY" ] || die "the battery is at $percent %: connect the charger"
+}
+
+ask() {         # the next start is the maintenance system (firmware/selector/bootflag.h request 11)
+  sysctl -w machdep.piano_bootflag=11 >/dev/null 2>&1
+  case $(sysctl -n machdep.piano_bootflag) in 176|180|184|188) return 0 ;; esac
+  rm -f "$U/request.json"
+  return 1
+}
+
+request() {     # request ACTION [--no-restart] [--from PLACE]
+  action=$1; shift
+  root "$action"
+  from= now=1
+  while [ $# -gt 0 ]; do
+    case $1 in --no-restart) now=0 ;; --from) from=${2:-}; [ -n "$from" ] || die '--from needs a file or an address'; shift ;;
+      *) die "unknown argument $1" ;; esac
+    shift
+  done
+  shared && [ -f "$U/config.json" ] || die 'not set up: sudo piano-update setup (docs/tablet-update.md)'
+  power
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  if [ "$action" = previous ]; then
+    put_json "$U/request.json" action previous
+  elif [ -n "$from" ]; then
+    case $from in http://*|https://*) curl -sS -f -o "$U/package.tar" "$from" || die "$from does not answer" ;;
+      *) cp "$from" "$U/package.tar" || die "$from cannot be read" ;; esac
+    put_json "$U/request.json" action install file package.tar
+  else
+    name=$(get "$U/config.json" name)
+    address=$(offered "$name") || die 'the update server does not answer'
+    if [ "$(get "$tmp/manifest" version)" = "$(running)" ]; then echo "up to date: $(running)"; exit 0; fi
+    put_json "$U/request.json" action install url "$(numeric "$name" "$address")"
+  fi || die 'the request could not be written'
+  ask || die 'this tablet'\''s boot_a or kernel does not know the maintenance request yet (docs/tablet-update.md, first installation)'
+  sync
+  if [ $now = 1 ]; then log "restarting for $action"; shutdown -r now; else echo 'the next restart does it'; fi
+}
+
+status() {
+  v=$(running)
+  echo "running: ${v:-installed from the Mac}"
+  shared && [ -f "$U/state.json" ] || return 0
+  text=$(get "$U/state.json" result.text)
+  if [ -n "$text" ]; then echo "last update: $text"; else echo 'last update: done'; fi
+}
+
+result() {      # result TEXT: for status and the menu-bar item
+  cp "$U/state.json" "$U/state.new" && plutil -replace result.text -string "$1" "$U/state.new" && mv -f "$U/state.new" "$U/state.json"
+}
+
+apply() {       # apply VERSION: install the userland that came with it. Shared belongs to everybody, so nothing of it is trusted unseen.
+  work=$(mktemp -d "$P/.piano-update.XXXXXXXX") || return 1
+  cp "$U/$1/package.json" "$U/$1/userland-update.tar" "$U/$1/apply-update.sh" "$work/" &&
+    get "$work/package.json" manifest > "$work/text" && printf '%s' "$(cat "$work/text")" > "$work/manifest" &&
+    get "$work/package.json" signature | base64 -D > "$work/signature" &&
+    openssl dgst -sha256 -verify "$KEY" -signature "$work/signature" "$work/manifest" >/dev/null &&
+    [ "$(get "$work/manifest" version)" = "$1" ] &&
+    [ "$(shasum -a 256 "$work/userland-update.tar" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.archive.sha256)" ] &&
+    [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.apply.sha256)" ] &&
+    sh "$work/apply-update.sh" "$work/userland-update.tar"
+  done=$?
+  rm -rf "$work"
+  return $done
+}
+
+go_back() {     # the stage before this one (docs/userland.md 7.4 step 4)
+  PIANO_USERLAND_STAGE=$P/userland.prev sh "$P/userland/install.sh" --live &&
+    mv "$P/userland" "$P/userland.bad" && mv "$P/userland.prev" "$P/userland" && mv "$P/userland.bad" "$P/userland.prev"
+}
+
+change() {      # change VERSION STAGE: make STAGE the installed userland, then restart once (a plugin is seen from the next start on)
+  if [ "$(stage "$P/userland.prev")" = "$2" ]; then go_back; else apply "$1"; fi
+  lockf -k "$STATE/install.lock" true       # the installer runs on by itself and holds this
+  if [ "$(stage "$P/userland")" = "$2" ]; then
+    log "the userland of $1 is in place: restarting"
+    shutdown -r now
+  else
+    log "the userland of $1 could not be installed"
+    result "the programs of $1 could not be installed: $STATE/live.log"
+  fi
+}
+
+boot() {
+  # The desktop is there when launchd starts the agents of the login window or of a session: onepluspad-2pro-macos's own mark
+  # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
+  until pgrep -f 'PianoSupport (aqua|loginwindow)' >/dev/null; do sleep 1; done
+  sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
+  shared || exit 0
+  version=$(running) have=$(stage "$P/userland")
+  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; exit 0; fi
+  default=$(get "$U/state.json" default.version)
+  if [ "$version" = "$default" ]; then want=$(get "$U/state.json" default.stage); else want=$(get "$U/state.json" rollback.stage); fi
+  if [ "$version" != "$default" ] && [ "$(cut -d' ' -f1 "$U/healthy" 2>/dev/null)" != "$default" ]; then
+    # the firmware fell back: the default never reached a desktop. The next restart makes this version the default again.
+    put_json "$U/request.json" action previous && ask
+    result "$default did not start; $version runs instead"
+    log "$default did not start: the next restart makes $version the default"
+  fi
+  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    set -m                                  # its own process group: the installer may restart the job that runs this
+    nohup sh "$0" change "$version" "$want" >/dev/null 2>&1 &
+  elif [ "$version" = "$default" ]; then
+    echo "$version $have" > "$U/healthy"
+    rm -rf "${U:?}/$version" "$U/package.tar"
+    log "$version is healthy"
+  fi
+}
+
+case ${1:-} in
+  check|status|boot) "$1" ;;
+  install|previous) request "$@" ;;
+  setup) shift; setup "$@" ;;
+  change) root change; change "$2" "$3" ;;
+  *) sed -n '6,17s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

@@ -199,6 +199,8 @@ def main():
         offer(store, manifest, key)
         if args.tar:
             write_tar(store, manifest, args.tar)
+    public = subprocess.check_output(['openssl', 'ec', '-in', key, '-pubout'], stderr=subprocess.DEVNULL)
+    (store.path / 'update-key.pub').write_bytes(public)       # for macOS's setup
     sweep(store)
 
 
