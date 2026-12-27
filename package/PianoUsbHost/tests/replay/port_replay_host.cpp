@@ -68,6 +68,10 @@ void dock(uint8_t orientation)
   CHECK(gDisplay.alive() && gDisplay.lanes == 2 && gBoard.usb3Up() && gBoard.phyReverse() == bool(orientation));
   CHECK(gBoard.core.portsc[1] & kPortPed);   // the SuperSpeed root port
   CHECK(says("we sink") && says("USB 3 host") && says("pin D"));
+  // A dock supplies VBUS: the nub publishes a self-powered dock's budget (1500 mA at SuperSpeed, 2100 mA per port), U1/U2 init
+  // disabled and a non-built-in root port.
+  CHECK(PianoXhciHost::nubAvailable == 1500 && PianoXhciHost::nubExtra == 600 && PianoXhciHost::nubMax == 2100 &&
+        PianoXhciHost::nubU1 == 1 && PianoXhciHost::nubU2 == 1 && PianoXhciHost::nubBuiltIn);
   CHECK(gPower.worstAnswerUs < 100000);
   const unsigned passes = gDisplay.passes, entries = gSpiEntries;
   IOSleep(3 * 3600 * 1000);
@@ -101,6 +105,9 @@ void roleSwap()
   CHECK(gPower.notify(kMuxUsb3, 0));
   gPower.status(true, kUfp, kUsb, kWeSource);
   CHECK(sim::until(hosting, 5000));
+  // We source VBUS here on the QMP USB 3 PIPE: the OTG cap (1500 mA) with the 900 mA SuperSpeed tier.
+  CHECK(PianoXhciHost::nubAvailable == 900 && PianoXhciHost::nubExtra == 600 && PianoXhciHost::nubMax == 1500 &&
+        PianoXhciHost::nubU1 == 1 && PianoXhciHost::nubU2 == 1 && PianoXhciHost::nubBuiltIn);
   for (unsigned i = 1; i <= 3; ++i) {
     gPower.status(true, kDfp, kUsb, kDockPowers);
     CHECK(sim::until([] { return gadget() && !PianoXhciHost::live; }, 8000));
@@ -218,6 +225,21 @@ void sleepDuringStart()
   backToGadget();
 }
 
+// After a system wake the controller can take longer than a second to leave halted behind the display's transition: the host
+// session waits for it rather than failing the connection (Snapdragon8Elite-Hackintosh USB-001: 5 s).
+void slowStart()
+{
+  gPlugged.appleStartMs = 2500;
+  boot();
+  gPlugged.device = gPlugged.superSpeed = true;
+  CHECK(gPower.notify(kMuxUsb3, 0));
+  gPower.status(true, kUfp, kUsb, kWeSource);
+  CHECK(sim::until(hosting, 12000));
+  unplug();
+  backToGadget();
+  gPlugged.appleStartMs = 150;
+}
+
 // Interrupt source 0 through its registrations, each completion delivered by the line; then a level nothing takes away: the line goes off
 // for good and the source is polled, so the device goes on.
 void interruptZero()
@@ -272,7 +294,7 @@ const struct {
 } kScenarios[] = {{"dock", dockNormal}, {"dock, reverse", dockReverse}, {"busy gadget", busyGadget}, {"role swap", roleSwap},
                   {"lane change", laneChange}, {"unplug in a transfer", unplugInTransfer}, {"stack hangs", stackHangs},
                   {"sleep and wake", sleepAndWake}, {"sleep during a start", sleepDuringStart}, {"interrupt 0", interruptZero},
-                  {"switch fails", switchFails}, {"plugged at boot", pluggedAtBoot}};
+                  {"slow Apple start", slowStart}, {"switch fails", switchFails}, {"plugged at boot", pluggedAtBoot}};
 
 }  // namespace
 

@@ -172,12 +172,15 @@ struct Plugged {
   bool device = false, superSpeed = false;   // what is on the connector's data pairs
   bool transferring = false;                 // a transfer the device never answers any more
   unsigned stopMs = 20;                      // how long Apple's stack takes to let its devices go
+  unsigned appleStartMs = 150;               // how long Apple's driver takes to leave halted and start the controller
 } gPlugged;
 
 class PianoXhciHost : public IOService {
   SIM_CLASS(PianoXhciHost, IOService)
   static inline PianoXhciHost *live;
   static inline unsigned completions, starts, stuckCommands;
+  static inline uint32_t nubAvailable = ~0u, nubExtra = ~0u, nubMax = ~0u, nubU1 = ~0u, nubU2 = ~0u;
+  static inline bool nubBuiltIn = false;
   bool workLoop = false, stopping = false;
   volatile bool enumerated = false, threadDone = false;
   IOUSBHostDevice *device = nullptr;
@@ -215,7 +218,7 @@ class PianoXhciHost : public IOService {
   void run()
   {
     auto &c = gBoard.core;
-    IOSleep(150);
+    IOSleep(gPlugged.appleStartMs);
     int type = 0;
     CHECK(provider->getInterruptType(0, &type) == kIOReturnSuccess && type == kIOInterruptTypeLevel);
     // The event source registers when it is made, leaves its work loop and joins the controller's.
@@ -269,6 +272,17 @@ class PianoXhciHost : public IOService {
     ++starts;
     const auto *policy = OSDynamicCast(OSNumber, nub->getProperty("UsbHostControllerUSB2LPMPolicy"));
     CHECK(policy && policy->value == 0);
+    const auto num = [nub](const char *key) {
+      const auto *n = OSDynamicCast(OSNumber, nub->getProperty(key));
+      return n ? uint32_t(n->value) : ~0u;
+    };
+    nubAvailable = num("AAPL,current-available");
+    nubExtra = num("AAPL,current-extra");
+    nubMax = num("AAPL,max-port-current");
+    nubU1 = num("u1-init-disable");
+    nubU2 = num("u2-init-disable");
+    const auto *builtIn = OSDynamicCast(OSData, nub->getProperty("built-in"));
+    nubBuiltIn = builtIn && builtIn->getLength() == 1 && static_cast<const uint8_t *>(builtIn->getBytesNoCopy())[0] == 0;
     retain();
     sim::spawn("Apple's xHCI", [this] {
       run();

@@ -33,6 +33,7 @@
 #include "Eusb2Repeater.h"
 #include "HostTrace.h"
 #include "NubInterrupt.h"
+#include "NubPower.h"
 #include "PortNotification.h"
 #include "PortPowerHold.h"        // why Apple's ports suspend under their devices here, and the hold against it
 #include "PortRole.h"
@@ -489,6 +490,8 @@ namespace {
 
 PianoUsbHostNub *gNub;
 IOService *gAppleXhci;   // retained once seen
+pianoucsi::ConnectorStatus gPortStatus;   // the last fresh connector status the port thread read
+bool gNubUsb3;                            // the session is on the QMP USB 3 half
 
 // The holds of the running loan. The publish notification of AppleUSBHostPort (root ports and hub ports are its subclasses; the
 // port's own registerService has done its PMinit before IOKit publishes it) adds one per port below our nub, 100 ms or more
@@ -599,13 +602,35 @@ PianoUsbHostNub *makeNub()
   const OSObject *object = range;
   OSArray *ranges = range ? OSArray::withObjects(&object, 1) : nullptr;
   OSData *zero = OSData::withBytes("\0\0\0\0", 4);
-  bool ok = nub && nub->init() && ranges && zero;
+  const uint8_t builtInByte = 0;
+  OSData *builtIn = OSData::withBytes(&builtInByte, sizeof builtInByte);
+  bool ok = nub && nub->init() && ranges && zero && builtIn;
   if (ok) {
     nub->setDeviceMemory(ranges);
     nub->setName("usb-host0");
     nub->setProperty("bus-number", zero);
+    // The port's power budget as Apple's IOUSBHostFamily nub expects it (NubPower.h): an OTG source is capped by the SC8541,
+    // a dock supplies the port, SuperSpeed uses the 900 mA tier; U1/U2 initiation off.
+    UsbPowerInputs input;
+    input.vbusDirection = gPortStatus.connected ? (gPortStatus.provider ? 1 : 0) : -1;
+    input.externalPowerPresent = gPortStatus.connected && !gPortStatus.provider;
+    input.superSpeedActive = gNubUsb3;
+    const NubPowerProfile power = selectNubPowerProfile(input);
+    nub->setProperty("built-in", builtIn);
+    nub->setProperty("AAPL,current-available", uint64_t(power.currentAvailableMa), 32);
+    nub->setProperty("AAPL,current-extra", uint64_t(power.currentExtraMa), 32);
+    nub->setProperty("AAPL,max-port-current", uint64_t(power.maxCurrentPerPortMa), 32);
+    nub->setProperty("AAPL,current-in-sleep", uint64_t(power.sleepCurrentAvailableMa), 32);
+    nub->setProperty("AAPL,current-available-in-sleep", uint64_t(power.sleepCurrentAvailableMa), 32);
+    nub->setProperty("AAPL,max-port-current-in-sleep", uint64_t(power.sleepMaxPortCurrentMa), 32);
+    nub->setProperty("u1-init-disable", uint64_t(power.disableU1Init), 32);
+    nub->setProperty("u2-init-disable", uint64_t(power.disableU2Init), 32);
+    note("nub: power src %u avail %u mA extra %u mA max %u mA u1_dis %u u2_dis %u", unsigned(power.source),
+         power.currentAvailableMa, power.currentExtraMa, power.maxCurrentPerPortMa, unsigned(power.disableU1Init),
+         unsigned(power.disableU2Init));
     ok = nub->attach(IOService::getPlatform());
   }
+  OSSafeReleaseNULL(builtIn);
   OSSafeReleaseNULL(ranges);
   OSSafeReleaseNULL(range);
   OSSafeReleaseNULL(zero);
@@ -976,6 +1001,7 @@ const char *liveUp(LiveHost &h, int orientation)
 {
   h.sessions++;
   h.usb3 = orientation >= 0 && gPhy.on(kPhyUsb3, false, orientation == 1);
+  gNubUsb3 = h.usb3;
   note("host session %u: %s%s", h.sessions, h.usb3 ? orientation ? "USB 3, reverse" : "USB 3, normal" : "high speed: ",
        h.usb3 ? "" : orientation < 0 ? "no lanes for USB 3" : gPhy.failure);
   traceStep(trace::kSwitch);
@@ -991,7 +1017,10 @@ const char *liveUp(LiveHost &h, int orientation)
   } else {
     traceStep(trace::kApple);
     if (!appleUpTraced(h.x)) failure = "Apple's driver did not start";
-    const uint64_t op = opAt(h.x), readyEnd = nowMs() + 1000;
+    // Up to 5 s for AppleUSBXHCI to leave its halted state: after a system wake IOPMrootDomain queues the new power child behind
+    // the display and Wi-Fi transitions for over 1 s (source: Snapdragon8Elite-Hackintosh USB-001, measured on piano).
+    constexpr uint32_t kAppleStartReadyMs = 5000;
+    const uint64_t op = opAt(h.x), readyEnd = nowMs() + kAppleStartReadyMs;
     while (!failure && (gHal.rd(op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd) IOSleep(10);
     bool powered = true;
     for (unsigned i = 1; i <= h.x.maxPorts && !failure; ++i) powered &= !h.x.ppc || (gHal.rd(portscAt(h.x, i)) & kPortPp);
@@ -1140,6 +1169,7 @@ void portThread(IOService *self)
       piano_usbc_observation(&observed);
       const pianoucsi::ConnectorStatus read = pianoucsi::decodeStatus(observed.status, observed.status_bytes);
       const pianoucsi::ConnectorStatus *status = piano_usbc_observation_fresh(&observed, now) ? &read : nullptr;
+      if (status) gPortStatus = read;
       const uint32_t presence = gPresence->read();
       const PortSession::Step step = hostable ? session.step(status, &presence, now) : PortSession::Step::none;
       if (step == PortSession::Step::start) {

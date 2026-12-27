@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include "ChargeContract.h"
 #include "UsbcObservation.h"
+#include "NubPower.h"
 #include "PortRole.h"
 #include "PianoUsbcContract.h"
 
@@ -304,6 +305,56 @@ void testEveryRun()
   }
 }
 
+// The Apple nub power budget: the OTG source is capped by the SC8541, a dock supplies the port, SuperSpeed draws the 900 mA tier;
+// U1/U2 initiation is off and the root port is not built-in.
+void testNubPower()
+{
+  UsbPowerInputs in;
+  in.vbusDirection = 1;
+  in.superSpeedActive = true;
+  NubPowerProfile p = selectNubPowerProfile(in);
+  check(p.source == UsbPowerSource::otgReverseBoost && p.currentAvailableMa == 900 && p.currentExtraMa == 600 &&
+            p.maxCurrentPerPortMa == 1500 && p.disableU1Init && p.disableU2Init && !p.builtIn &&
+            p.sleepCurrentAvailableMa == 0 && p.sleepMaxPortCurrentMa == 0,
+        "OTG source, SuperSpeed: 900 + 600 under the 1500 mA cap");
+  in.superSpeedActive = false;
+  p = selectNubPowerProfile(in);
+  check(p.currentAvailableMa == 500 && p.currentExtraMa == 1000 && p.maxCurrentPerPortMa == 1500,
+        "OTG source, high speed: the 500 mA tier and the rest as extra");
+  in.sc8541LimitMa = 1200;
+  in.superSpeedActive = true;
+  p = selectNubPowerProfile(in);
+  check(p.currentAvailableMa == 900 && p.currentExtraMa == 300 && p.maxCurrentPerPortMa == 1200,
+        "OTG source honours a lower SC8541 cap");
+  in = {};
+  in.vbusDirection = 0;
+  in.externalPowerPresent = true;
+  in.superSpeedActive = true;
+  p = selectNubPowerProfile(in);
+  check(p.source == UsbPowerSource::selfPoweredDock && p.currentAvailableMa == 1500 && p.currentExtraMa == 600 &&
+            p.maxCurrentPerPortMa == 2100,
+        "self-powered dock, SuperSpeed: 1500 mA available under a 2100 mA port ceiling");
+  in.pdPartnerSourceMa = 3000;
+  in.superSpeedActive = false;
+  p = selectNubPowerProfile(in);
+  check(p.currentAvailableMa == 900 && p.currentExtraMa == 2100 && p.maxCurrentPerPortMa == 3000,
+        "a 3 A PD source raises the ceiling to 3000 mA");
+  in = {};
+  in.vbusDirection = 0;
+  in.sinkHost = true;
+  in.superSpeedActive = true;
+  p = selectNubPowerProfile(in);
+  check(p.source == UsbPowerSource::busPoweredSinkHost && p.currentAvailableMa == 900 && p.currentExtraMa == 600 &&
+            p.maxCurrentPerPortMa == 1500,
+        "sink host without external power: the 1500 mA pool");
+  in.diagnostic = true;
+  in.superSpeedActive = false;
+  p = selectNubPowerProfile(in);
+  check(p.source == UsbPowerSource::diagnostic && p.currentAvailableMa == 500 && p.currentExtraMa == 0 &&
+            p.maxCurrentPerPortMa == 500,
+        "diagnostic: the tier alone, no extra");
+}
+
 }  // namespace
 
 int main()
@@ -314,6 +365,7 @@ int main()
   testRole();
   testNoUcsi();
   testEveryRun();
+  testNubPower();
   if (gFailures) return 1;
   std::printf("usb-host-session: ok\n");
   return 0;
