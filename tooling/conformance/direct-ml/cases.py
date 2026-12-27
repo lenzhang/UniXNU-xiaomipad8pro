@@ -139,7 +139,8 @@ def expected(c):
         out = [sum(x[k*64+i]*(d['q'][r*64+i]*d['scales'][r]+d['biases'][r])
                    for i in range(64)) for k in range(d['m']) for r in range(d['n'])]
         if op == 'narrow6':
-            return dict(out=out, induction=list(range(16))+list(range(-16, 0)))
+            return dict(out=out, induction=list(range(16))+list(range(-16, 1)),
+                        negative=[0]*16+[1]*16)
         return dict(out=out)
     if op == 'attention':
         out = []

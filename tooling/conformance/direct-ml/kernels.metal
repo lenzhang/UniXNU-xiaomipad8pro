@@ -36,17 +36,21 @@ kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)
 kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                 uint row [[thread_position_in_grid]]) {
     device const uint *weights=(device const uint *)(x+68)+row*12;
+    struct Counter { signed int value:5; };
+    Counter counter={0};
     float sum=0;
     for (int i=0; i<32; ++i) {
-        int step=((i+16)&31)-16;
-        if (!row) y[2+i]=step;
+        int step=counter.value;
+        if (!row) {y[2+i]=step; y[35+i]=float(step<0);}
         for (int h=0; h<2; ++h) {
-            uint j=uint(step+16+32*h), bit=j*6, pos=bit/32;
+            uint j=(uint(step+16)&31)+32*h, bit=j*6, pos=bit/32;
             uint q=weights[pos]>>(bit%32);
             if (bit%32>26) q|=weights[pos+1]<<(32-bit%32);
             sum+=x[j]*(float(q&63)*x[64+row]+x[66+row]);
         }
+        counter.value=step+1;
     }
+    if (!row) y[34]=counter.value;
     y[row]=sum;
 }
 #elif defined(TEST_bitcast)

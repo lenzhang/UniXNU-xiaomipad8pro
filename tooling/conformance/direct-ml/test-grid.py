@@ -23,6 +23,13 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(d['x']),64*64)
         self.assertEqual(len(d['q']),64*64)
 
+    def test_signed_five_bit_wrap(self):
+        c=next(c for c in inventory() if c['op']=='narrow6')
+        ref=expected(c)
+        self.assertEqual(ref['induction'][15:17],[15,-16])
+        self.assertEqual(ref['induction'][-2:],[-1,0])
+        self.assertEqual(ref['negative'],[0]*16+[1]*16)
+
     def test_complex_packed_components(self):
         c=next(c for c in inventory() if c['id']=='Metal.complex64')
         self.assertEqual(expected(c),dict(real=[7,0,-20,29],imag=[21,-22,39,-24]))
