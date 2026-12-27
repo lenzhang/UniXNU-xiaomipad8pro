@@ -68,14 +68,10 @@ int main()
   // spin). Every deterministic verdict maps to a terminal errno instead.
   CHECK(exitTraceReadError(0) == ENXIO && exitTraceReadError(0) != EAGAIN);
   CHECK(exitTraceReadError(1000) == 0);
-  CHECK(dcvsInputFloorWriteError(-1) == ENXIO && dcvsInputFloorWriteError(-1) != EAGAIN); // DCVS not running
-  CHECK(dcvsInputFloorWriteError(-2) == EINVAL && dcvsInputFloorWriteError(-2) != EAGAIN); // MHz out of range
-  CHECK(dcvsInputFloorWriteError(0) == 0);
   CHECK(qual607WriteError(-1) == ENXIO && qual607WriteError(-1) != EAGAIN); // qualification inactive
   CHECK(qual607WriteError(-2) == EINVAL && qual607WriteError(-2) != EAGAIN); // refused in the current state
   CHECK(qual607WriteError(1) == 0 && qual607WriteError(15) == 0); // flag words are success
   CHECK(qual607WriteError(0) == EINVAL);                          // the impossible word fails closed
-  CHECK(dcvsInputFloorWriteError(-3) == ENXIO);                   // ditto for the floor
   // machdep.piano_gpu_ext_inflight (ext-inflight-6): 0..6 accepted, everything else refused (EINVAL, never EAGAIN).
   for (int v = 0; v <= 6; ++v) CHECK(extInflightWriteError(v, 6) == 0);
   CHECK(extInflightWriteError(-1, 6) == EINVAL && extInflightWriteError(7, 6) == EINVAL);
@@ -120,7 +116,6 @@ int main()
   CHECK(count("return EAGAIN") == 3);
   CHECK(count("pianogpu::exitTraceReadError(boot)") == 1);
   CHECK(count("pianogpu::qual607WriteError(adreno830_qual607_control(value))") == 1);
-  CHECK(count("pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)))") == 1);
   // The ext-inflight handler bounds its write by the submit object's maximum (6, Adreno830Status.h).
   CHECK(count("pianogpu::extInflightWriteError(value,Adreno830ExtInflightMax)") == 1);
   // The CP-side timing's reset write goes through the same root check, once, and its handler adds no EAGAIN.

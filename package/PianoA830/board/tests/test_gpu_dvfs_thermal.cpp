@@ -718,15 +718,12 @@ void testEnergyModes()
       using namespace pianothermal::perf;
       const PowerState weak = powerState(true, false, false, false, true);
       const uint32_t state = uint32_t(gpuPowerStateGuarded(weak, BatteryHeat::normal, true));
-      const uint32_t floor = pianogpu::powerFloorMhz(state, pianogpu::kAcFloorDefaultMhz);
-      CHECK(weak == PowerState::acWeak && floor == 607);
-      dcvs.setAcFloor(floor * 1000u);
+      CHECK(weak == PowerState::acWeak && state == pianogpu::kPowerFloor && pianogpu::powerStateEffective(state) == pianogpu::kPowerGovernor);
     }
     sensors.tick();
     expectVote(1, 160000);
     input.hpm = false;
     applyEnergyMode(engine, input, kThermalBalanced, 0);
-    dcvs.setAcFloor(0);
     sensors.tick();
     expectVote(1, 160000);
     CHECK(slots.holder() == pianogpu::kCeilingThermal);
@@ -1067,14 +1064,10 @@ std::vector<uint8_t> sweepVotes(int policy, uint32_t boardTable, uint8_t directT
 
 void testEnvelope()
 {
-  // the two kexts' shared numbers: PianoThermal's GpuPowerState / BatteryHeat are PianoA830's kPower* / kBattery*
+  // the two kexts' shared numbers: PianoThermal's GpuPowerState is PianoA830's kPower*
   static_assert(uint32_t(pianothermal::perf::GpuPowerState::governor) == pianogpu::kPowerGovernor &&
                 uint32_t(pianothermal::perf::GpuPowerState::floor) == pianogpu::kPowerFloor &&
                 uint32_t(pianothermal::perf::GpuPowerState::lowCap) == pianogpu::kPowerLowCap);
-  static_assert(uint32_t(pianothermal::perf::BatteryHeat::normal) == pianogpu::kBatteryNormal &&
-                uint32_t(pianothermal::perf::BatteryHeat::warm) == pianogpu::kBatteryWarm &&
-                uint32_t(pianothermal::perf::BatteryHeat::hot) == pianogpu::kBatteryHot &&
-                uint32_t(pianothermal::perf::BatteryHeat::critical) == pianogpu::kBatteryCritical);
   // (1) the rows at run time too: the row whose trigger is the ceiling's is the 48 C one and caps at 734 MHz; the fault is the ceiling
   CHECK(A830R3bThermal::EnvelopeCeilingLevel == 9 && A830R3bThermal::EnvelopeFaultLevel == A830R3bThermal::EnvelopeCeilingLevel);
   for (unsigned i = 0; i < A830R3bThermal::EnvelopeBands; ++i)
@@ -1230,28 +1223,19 @@ void testEnvelope()
     for (const BatteryHeat heat : {BatteryHeat::normal, BatteryHeat::warm, BatteryHeat::hot, BatteryHeat::critical})
       for (const uint32_t lpm : {342u, 0u, 1100u, 222u}) {
         const uint32_t reported = uint32_t(pianothermal::perf::gpuPowerStateGuarded(ps, heat));
-        const uint32_t state = pianogpu::powerStateEffective(reported, false, uint32_t(heat));
-        const uint32_t floor = pianogpu::powerFloorMhz(state, pianogpu::kAcFloorDefaultMhz);
+        const uint32_t state = pianogpu::powerStateEffective(reported);
         const uint32_t cap = pianogpu::powerCapMhz(state, lpm);
-        dcvs.setAcFloor(floor * 1000u);
         setCeiling(pianogpu::kCeilingLowPower, cap * 1000u);
         sensors.tick();
-        if (heat >= BatteryHeat::warm) {
-          CHECK(!floor && state != pianogpu::kPowerFloor);
-          CHECK(state == (ps == PowerState::lowPower ? pianogpu::kPowerLowCap : pianogpu::kPowerGovernor));
-        } else {
-          CHECK(state == uint32_t(pianothermal::perf::gpuPowerState(ps)));
-          if (ps == PowerState::acStrong || ps == PowerState::batteryHigh) CHECK(floor == 607);
-        }
+        CHECK(state == (ps == PowerState::lowPower ? pianogpu::kPowerLowCap : pianogpu::kPowerGovernor));
         if (state != pianogpu::kPowerLowCap) CHECK(dcvs.level() == 14);   // a busy GPU, a cool skin: the whole table
       }
-  dcvs.setAcFloor(0);
   setCeiling(pianogpu::kCeilingLowPower, 0);
   sensors.tick();
   expectThermalVote(14);
 
   // 6. the battery lane under the new rows (independent of the skin table): the pack ladder caps the vote whatever the skin row, a
-  //    missing pack reading keeps a hot rung, and BatteryGuard's heat takes the floor away. Since the pack ladder replaced it
+  //    missing pack reading keeps a hot rung. Since the pack ladder replaced it
   //    (2026-12-05), BatteryGuard's 48 C level no longer caps the GPU at 342 by itself: at 48 C pack and 40 C skin the vote is
   //    1100 MHz in the other Energy Modes; in Low Power the Energy Mode's own 342 MHz ceiling holds.
   {
@@ -1265,13 +1249,12 @@ void testEnvelope()
     BatteryGuard battery;
     pianogpu::PackLadder pack;
     // PianoThermal's report (gpuPowerStateReport: the guarded state, the heat, the pack rung) and PianoA830's two consumers of it
-    // (powerPolicyApply: the floor and the Low Power ceiling; the pack slot of "piano-gpu-power-state")
+    // (powerPolicyApply: the Low Power ceiling; the pack slot of "piano-gpu-power-state")
     const auto report = [&](bool valid, int32_t packMilli, int32_t skinMilli, PowerState mode = PowerState::acStrong) {
       battery.update(valid, packMilli);
       pack.update(valid, packMilli);
       const auto guarded = pianothermal::perf::gpuPowerStateGuarded(mode, battery.level(), true);
-      const uint32_t state = pianogpu::powerStateEffective(uint32_t(guarded), false, uint32_t(battery.level()));
-      dcvs.setAcFloor(pianogpu::powerFloorMhz(state, pianogpu::kAcFloorDefaultMhz) * 1000u);
+      const uint32_t state = pianogpu::powerStateEffective(uint32_t(guarded));
       setCeiling(pianogpu::kCeilingLowPower, pianogpu::powerCapMhz(state, pianogpu::kLowCapDefaultMhz) * 1000u);
       const unsigned rung = pack.activeRung(true);
       bool changed;
@@ -1283,7 +1266,7 @@ void testEnvelope()
     expectVote(14, 1100000);
     report(true, 48000, 40000);
     CHECK(battery.level() == BatteryHeat::hot && pack.rung == 0 && guard.thermal().skinCap == 14);
-    expectVote(14, 1100000);   // BatteryGuard hot alone: the floor is gone, no cap
+    expectVote(14, 1100000);   // BatteryGuard hot alone: no cap
     report(true, 48000, 40000, PowerState::lowPower);
     expectVote(3, 342000);     // Low Power's 342 MHz ceiling under a hot pack, under a 40 C skin
     report(true, 49999, 40000);

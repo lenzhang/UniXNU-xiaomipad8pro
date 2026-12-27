@@ -43,15 +43,6 @@ inline int qual607WriteError(int r) {
   return EINVAL; // -2, and any other non-success word, fail closed
 }
 
-// machdep.piano_gpu_input_floor writes: adreno830_dcvs_set_input_floor() verdicts.
-// 0 = applied; -2 = MHz outside 160..1100; -1 = the DCVS is not running (kAndroidCurve off /
-// the S10 gate). Every refusal is deterministic.
-inline int dcvsInputFloorWriteError(int r) {
-  if (r == 0) return 0;
-  if (r == -2) return EINVAL;
-  return ENXIO; // -1, and any other non-zero word, fail closed
-}
-
 // machdep.piano_gpu_ext_inflight writes (ext-inflight-6, 2026-12-13): 0..max (Adreno830ExtInflightMax,
 // 6) in-flight jobs per external range; anything else is refused unchanged, never clamped.
 inline int extInflightWriteError(int value, uint32_t max) {

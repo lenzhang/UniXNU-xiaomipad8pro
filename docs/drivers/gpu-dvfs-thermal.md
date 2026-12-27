@@ -354,12 +354,9 @@ and the documented daily `piano-policy-profile=2` behavior (`lpmOnly`). An expli
 
 PianoThermal also reports a GPU power policy state to PianoA830 (`piano-gpu-power-state`, `Perf.h::gpuPowerState` of the same
 `Perf.h::PowerState` the CPU's floor and cap use: one computation, one PianoPower read, one battery-balance latch):
-Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`); battery with High Power, or
-external power while the battery is not draining (ac-strong: `perf::BalanceGate`, `perf::acReleased`; a source of 5 W or more),
-selects a 607 MHz floor held 80 ms after
-each submission (`machdep.piano_gpu_ac_floor`, `A830Dcvs::wanted`); otherwise the governor alone. On battery under 30 % state of charge
-(`machdep.piano_gpu_battery_strict_pct`, left at 33 %) the Low Power ceiling applies whatever the mode. The floor sits under every
-ceiling: the thermal ceiling, the skin table and the ceiling slots still bind. Not yet run on the tablet.
+Low Power on any source selects a 342 MHz ceiling in slot 3 (`machdep.piano_gpu_lpm_cap`). In every other mode the governor alone sets
+the clock, on any supply and at any charge. The thermal ceiling, the skin table and the ceiling slots still bind. Not yet run on the
+tablet.
 The actual CPU ceiling is the minimum in [Governor.h](../../package/PianoThermal/Governor.h), `ceilingFor`: allowed
 sustained/top level, configured hard cap, effective source/profile power cap, scene/perf cap and thermal limit. For example,
 the source defaults in `PianoThermal.cpp` are AC 3532.8/4089.6 MHz; a 4320 MHz High Power request cannot exceed a still-lower

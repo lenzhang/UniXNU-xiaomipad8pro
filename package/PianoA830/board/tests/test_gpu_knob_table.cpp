@@ -11,8 +11,6 @@ int main()
   knobs::Table table(kGpuKnobs);
   for (unsigned i = 0; i < knobs::kStates; ++i) {
     table.select(knobs::PowerState(i));
-    assert(table.effective(inputFloor) == 607);
-    assert(table.effective(acFloor) == kAcFloorDefaultMhz);
     assert(table.effective(idleVotes) == 3);
     for (unsigned heat = 0; heat <= 3; ++heat) {
       for (unsigned rung = 0; rung <= packBandsCount; ++rung) {
@@ -24,16 +22,15 @@ int main()
     }
   }
 
-  assert(table.replace("input_floor=0,-5,1,607,1100,65535 ac_floor=1 idle_votes=100"));
-  table.select(knobs::PowerState::acStrong);
-  assert(table.effective(inputFloor) == 0 && table.effective(acFloor) == kAcFloorMinMhz);
+  assert(!table.replace("input_floor=607"));   // a row of an older build
+  assert(table.replace("idle_votes=0,-5,1,2,3,100"));
   table.select(knobs::PowerState::acWeak);
-  assert(table.effective(inputFloor) == 0 && table.effective(idleVotes) == A830IdleVotesAll);
+  assert(table.effective(idleVotes) == 0);
   table.select(knobs::PowerState::batteryHigh);
-  assert(table.effective(inputFloor) == 160);
-  table.setOverride(inputFloor, 342);
+  assert(table.effective(idleVotes) == 1);
+  table.setOverride(idleVotes, 2);
   table.select(knobs::PowerState::batteryLow);
-  assert(table.overrideCount() == 1 && table.effective(inputFloor) == 342);
+  assert(table.overrideCount() == 1 && table.effective(idleVotes) == 2);
   table.clearOverrides();
-  assert(table.effective(inputFloor) == 1100);
+  assert(table.effective(idleVotes) == A830IdleVotesAll);
 }
