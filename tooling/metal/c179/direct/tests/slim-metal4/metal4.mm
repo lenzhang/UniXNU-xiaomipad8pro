@@ -606,6 +606,42 @@ static void errors()
     check(answered == 1 && own && task.status == MTL4CompilerTaskStatusFinished, "compiler error of a task");
 }
 
+// A specialization without constants is the function it names, a stitched or specialized one too.
+@interface HostLibrary : NSObject
+@end
+@implementation HostLibrary
+- (id)newFunctionWithName:(NSString*)name { return name; }
+- (id)newFunctionWithDescriptor:(MTLFunctionDescriptor*)descriptor error:(NSError**)error
+{
+    return [descriptor.name stringByAppendingString:descriptor.specializedName ?: @"/constants"];
+}
+@end
+static void functions()
+{
+    auto* named = [MTL4LibraryFunctionDescriptor new];
+    named.library = (id<MTLLibrary>)[HostLibrary new];
+    named.name = @"kernel";
+    auto* one = [MTL4SpecializedFunctionDescriptor new];
+    one.functionDescriptor = named;
+    one.specializedName = @"/special";
+    auto* two = [MTL4SpecializedFunctionDescriptor new];
+    two.functionDescriptor = one;
+    id made = nil;
+    try {
+        made = direct4Function(device, two);
+    } catch (const std::exception&) {
+    }
+    check([made isEqual:@"kernel/special"], "specialization of a specialization, without constants");
+    two.constantValues = [MTLFunctionConstantValues new];
+    bool refused = false;
+    try {
+        direct4Function(device, two);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    check(refused, "constants for what is not a library function");
+}
+
 int main()
 {
     @autoreleasepool {
@@ -626,6 +662,7 @@ int main()
         events();
         encoders();
         errors();
+        functions();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         return failures != 0;
     }

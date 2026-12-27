@@ -53,6 +53,9 @@ static id<MTLFunction> direct4Function(id<MTLDevice> device, MTL4FunctionDescrip
     if ([descriptor isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
         auto* specialized = (MTL4SpecializedFunctionDescriptor*)descriptor;
         auto* named = (MTL4LibraryFunctionDescriptor*)specialized.functionDescriptor;
+        // Without constants or a name for the result there is nothing to specialize: it is the function itself.
+        if (named && ![named isKindOfClass:MTL4LibraryFunctionDescriptor.class] && !specialized.constantValues && !specialized.specializedName)
+            return direct4Function(device, named);
         if (![named isKindOfClass:MTL4LibraryFunctionDescriptor.class])
             throw std::invalid_argument("Metal 4 specialized function descriptor of something else than a library function");
         auto* request = [MTLFunctionDescriptor functionDescriptor];
