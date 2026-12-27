@@ -24,6 +24,8 @@ fixtures="$tests/simd_matrix_forms"
 nice -n 19 xcrun -sdk macosx metal -c -o "$fixtures/forms.air" "$here/forms.metal"
 nice -n 19 xcrun -sdk macosx metal -fno-fast-math -ffp-contract=off -c "$here/probes.metal" -o "$fixtures/probes.air"
 nice -n 19 xcrun -sdk macosx metal -ffast-math -c "$here/probes.metal" -o "$fixtures/fast.air"
+nice -n 19 xcrun -sdk macosx metal -mmacosx-version-min=15.0 -c "$here/transpose.metal" -o "$fixtures/legacy.air"
+nice -n 19 xcrun -sdk macosx metal -mmacosx-version-min=26.0 -c "$here/transpose.metal" -o "$fixtures/modern.air"
 nice -n 19 llvm-as "$here/windows.ll" -o "$fixtures/windows.air"
 nice -n 19 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -ffp-contract=off \
     -fsanitize=address,undefined -fno-sanitize-recover=all "$here/oracle.cpp" -o "$job/oracle"
@@ -38,3 +40,4 @@ nice -n 19 cargo +nightly-2026-11-15 test --offline --manifest-path "$crate/Carg
 # A missing name filter or assembler must not turn zero examples into a pass.
 if grep -q 'SKIPPED:' "$job/tests.log"; then exit 1; fi
 grep -q 'numeric::scalar_forms ... ok' "$job/tests.log"
+grep -q 'numeric::runtime_transpose ... ok' "$job/tests.log"

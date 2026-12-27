@@ -382,3 +382,38 @@ fn precise_and_fast_functions() {
     }
     assert_eq!(4. * 3f32.powf(1.), 12.);
 }
+
+#[test]
+fn runtime_transpose() {
+    let bytes = |xs: Vec<u16>| xs.into_iter().flat_map(u16::to_le_bytes).collect();
+    for (stride, ox) in [(13usize, 2usize), (16, 5)] {
+        for flags in 0..4 {
+            let mut src: Vec<u16> = (0..10 * stride)
+                .map(|i| (0x3800 + i as u16) | if i % 3 == 0 { 0x8000 } else { 0 })
+                .collect();
+            src[0] = if flags & 1 != 0 { 0xbc00 } else { 0x3c00 };
+            src[1] = if flags & 2 != 0 { 0xbc00 } else { 0x3c00 };
+            src[2] = stride as u16;
+            src[3] = ox as u16;
+            let mut dst = vec![0xa5a5; 192];
+            for r in 0..8 {
+                for c in 0..8 {
+                    let (y, x) = if flags & 1 != 0 { (c, r) } else { (r, c) };
+                    let v = src[(1 + y) * stride + ox + x];
+                    dst[128 + 8 * r + c] = v;
+                    let (y, x) = if flags & 2 != 0 { (c, r) } else { (r, c) };
+                    dst[(3 + y) * 11 + 1 + x] = v;
+                }
+            }
+            for air in ["modern.air", "legacy.air"] {
+                buffers(
+                    air,
+                    "transpose_tile",
+                    &format!("{air} stride {stride} flags {flags}"),
+                    bytes(src.clone()),
+                    bytes(dst.clone()),
+                );
+            }
+        }
+    }
+}
