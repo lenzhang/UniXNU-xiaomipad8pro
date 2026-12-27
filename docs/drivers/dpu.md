@@ -99,7 +99,8 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    types 2/3, an AArch32 bank (CBA2R VA64 0), IDR0 without the stage, IDR2 without 4 KiB AArch64 tables: refused (copies).
 2. *Bank off* (SCTLR.M = 0, sheng's case): TTBR0 (its ASID = the bank's number, every leaf not-global: `package/include/PianoSmmuLeaf.h`), TCR2, MAIR0, TCR; TTBR0/TCR read back (else: "the bank
    ignores our writes", undone); FSR cleared (RESUME when stalled); TLBIALL + TLBSYNC + TLBSTATUS (bounded, never a zero store); then
-   SCTLR = found − CFCFG + M + CFRE + CFIE (0xe0 → 0x61: a fault terminates, never stalls the display); M read back; FSR watched for
+   SCTLR = found − CFCFG + M + CFRE + CFIE + HUPCF (0xe0 → 0x161: a fault terminates its own access, never stalls the display, and the
+   accesses after it go on for both outputs); M read back; FSR watched for
    50 ms of the display's own fetches; a fault (with FAR/FSYNR0 logged) undoes it all to the found values. *Bank on* (ABL's tables
    live): only with `piano-dpu-smmu=3`, after the walk of ABL's tables found the boot framebuffer mapped to itself every 2 MiB and at
    its last page; then the same sequence, through "translation off" first (identity either way, so the panel does not change) instead
@@ -129,8 +130,13 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    timer stops while nothing needs it. Three 10 ms waits in a row without an interrupt → polled for the boot. The underrun bits (26,
    28) are read raw (setup checks that the raw status latches with its enable off; if not, they are enabled so they latch, and the
    handler's cleared bits are kept for the check).
-5. *Safety*: a missed latch, an SMMU fault, or an underrun (at a flip, at a step, or by the watch every `piano-dpu-watch` s while a
-   surface is on the panel) → the pipes back to the boot framebuffer (as found, alpha bit included) and that latch awaited; only then
+5. *Safety*: an SMMU fault, a UBWC decode error, a missed latch or an underrun costs its frame. A fault is charged to the output whose
+   window its address is in, counted, and cleared. A new frame that faults in its own window or does not decode is taken off: the
+   picture before it goes back, both links pass it, the window is let go, and the request answers kPianoDpuFlipFault with no latch
+   time, so the caller copies the frame. Under the frame shown either is counted like an underrun: two checks of the watch in a row
+   give flips up for a while (copies, then a re-arm flip). A direct frame that fails goes back to the shadow and the next one is tried.
+   What names no single output (a write, a stall, an address outside every window, a bank that is not ours, several faults while the
+   external display scans), or a readback that is not what was written → the pipes back to the boot framebuffer (as found, alpha bit included) and that latch awaited; only then
    the bank back as found and every window let go (with a pipe that might still fetch a window, the window and its memory stay:
    translation off would turn its IOVA into a physical address); flips off for the boot ("PianoDpuFlip" answers kPianoDpuFlipOff,
    NativeGopDisplay copies). A revert while idle leaves the last copied frame in the boot framebuffer on the panel until the next swap.
@@ -413,7 +419,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `PianoDpuVblank` (platform function, no boot arg of its own) | — | K11 #6: the vsync as NativeGopDisplay's tick (its `native-gop-display-vblank-irq` decides; docs/drivers/native-gop-display.md). The caller hands its provider-less `IOInterruptEventSource` and the TOP INTR vsync bits it wants (INTF1 27 the panel, INTF0 25 the DP head); while armed this driver keeps those bits on between its flips (a flip's enable-off does not take a client's bit), the SPI 83 handler triggers the source per edge, and the slices' frame waits (`DpuSlices.h` `waitFrameEdge`, `DpuModeSwitch.h` `waitPosition`, the `Io` `waitEdge`) sleep on the same wake instead of their 50/100 us spins. `kIOReturnOffline` when the vsync interrupt is not live (`piano-dpu-irq=0`, a storm, not serving): the caller keeps its timer. Two slots: the panel's and the DP head's instances can be armed at once |
 | `piano-dpu-flush=MASK` | 0 | the CTL_FLUSH bits of a flip instead of the pipes' own (0x3 for VIG0+VIG1); e.g. 0x20003 adds the CTL's bit 17 if the pipes' bits alone do not latch |
 | `piano-dpu-underrun=0` | 1 | ignore underruns during startup and flip recovery |
-| `piano-dpu-latch=MS` | 50 | the latch timeout (10..500): past it, a revert and flips off for the boot |
+| `piano-dpu-latch=MS` | 50 | the latch timeout (10..500): past it, the frame is dropped and the one before it stays |
 | `piano-dpu-yuv=1` | 0 | Fullscreen `420v` video on the base VIG pair (§ YUV base plane, increment 2). Read by NativeGopDisplay (IOMFB YUV keys, the video slot role, `machdep.piano_dpu_yuv` 0/1 at run time) and by PianoDpu (`PianoDpuVideoRequest`, the MM0 video vote). With 0 every published key, flip register write and vote is that of the image without it. PianoDpu reads only the boot-arg: the sysctl stops or re-enables the NativeGopDisplay side |
 | `piano-dpu-pipeline=1` | 0 | NativeGopDisplay's side of the flip path: a queued swap waits for the GPU sequence read when it was queued; live off-control `machdep.piano_dpu_pipeline`. PianoDpu itself is unchanged (one flip per latch). See [native-gop-display.md](native-gop-display.md) §3 and [the swap pipeline](m120-throughput.md#swap-pipeline-2026-11-29). |
 | `piano-dpu-cadence=S` | 0 | two lines every S s of flips, each under the console's 256-byte line: `cadence N:` latched-flip interval percentiles and bands (<=9.5, 9.5-12.5, 12.5-18, 18-26, 26-35, >35 ms), new frames per second; `cadence N cpu:` the clean, the latch wait, the CPU part (map + clean) and the arrival (request after the previous latch: a late frame vs a slow flip) percentiles; the presented cadence of the 120 Hz contract (`native-gop-display-120`) |
@@ -604,7 +610,7 @@ length). In the clean lines `init` counts the first walk of a window, `renewed` 
 `skip` the frames that needed one DSB, and `check-us` the time of the walks and of reading the generation. `fallback` counts the frames
 that were cleaned row by row, by reason: the producer still drawing, a cache mode that is unknown or not write-combined, no generation,
 a page that is not write-combined. Failure lines: `NativeGopDisplay: flip refused (...)` (the first 8, with the reason), `revert:
-...` then `B1b off for the boot: ...` (the copy from then on), `flip: SMMU fault: fsr ... far ...` / `flip: underrun ...` / `watch:
+...` then `B1b off for the boot: ...` (the copy from then on), `SMMU fault at a flip: fsr ... far ..., the panel's` (or `the external output's`, or `owner unclear`) / `flip: underrun ...` / `watch:
 ...`, `vsync: 3 waits of 10 ms in a row with no interrupt ...: polled from now on`. On a qualified route, the periodic line's
 `plane_swaps` and `plane_moves` grow with the pointer visible and the copied and cursor-forced counts stay flat. See the step-5
 probe in §4.2.6 for the geometry and the boot comparison.

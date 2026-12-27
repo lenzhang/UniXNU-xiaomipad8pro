@@ -15,9 +15,10 @@
 //                        is on the panel already. kPianoDpuFlipShown.
 // A missed latch or an underrun costs its frame, not the boot: kPianoDpuFlipLatch (that frame is dropped, the one before it stays)
 // and kPianoDpuFlipUnderrun (only once a streak of them gave flips up) use the boot framebuffer fallback like any refusal, and the
-// next flip is served again. Flips given up answer kPianoDpuFlipOff until a later flip latches again (bounded); a memory fault returns to splash.
-// A single isolated translation fault fetching a newly latched, completed RGB frame can retire after a verified bonded drain.
-// Repeated or uncertain faults, UBWC decode errors and readback failures stop flips for the boot.
+// next flip is served again. Flips given up answer kPianoDpuFlipOff until a later flip latches again (bounded).
+// kPianoDpuFlipFault: the new frame's own memory faulted or its tiles did not decode. It latched, was taken off again (no latch time)
+// and the picture before it is back; the next flip is served. Faults that name no single output, and readback failures, stop flips
+// for the boot.
 // Blocking (a latch wait; up to a few latch timeouts while latches are missing): call it from a thread, never with a command gate
 // or a spinlock held, never from an interrupt.
 // NativeGopDisplay calls it from its copy thread, after the GPU's fence wait.
@@ -134,7 +135,7 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipSlots,         // no window free (all are on screen, pending, or held by a flush that did not latch)
   kPianoDpuFlipClean,         // required pixel clean failed
   kPianoDpuFlipLatch,         // the hardware did not latch in time: this frame is dropped (the one before it stays; flips go on)
-  kPianoDpuFlipFault,         // frame refused, copy to splash. An uncertain retirement retains pins
+  kPianoDpuFlipFault,         // the frame faulted and is off the panel again: copy it. An uncertain retirement retains pins
   kPianoDpuFlipUnderrun,      // the frames underran in a row and flips were given up: the boot framebuffer is back (one underrun
                                // alone leaves the frame on the panel: kPianoDpuFlipShown)
   kPianoDpuFlipVersionMismatch,
