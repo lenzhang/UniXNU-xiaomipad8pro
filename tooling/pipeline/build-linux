@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build the kernel, the kexts and the collection on an x86_64 Linux computer. docs/linux-build.md.
+"""Build the kernel, the kexts and the collection on a Linux computer, x86_64 or arm64. docs/linux-build.md.
 
 On the Linux computer:
     build-linux --check             list everything this computer still lacks (exit 1), change nothing
@@ -53,8 +53,8 @@ def quiet(*command):
 
 def lacks():
     """What this computer still needs for a build, each with what to do about it."""
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        yield f'computer: {platform.system()} {platform.machine()}; the build image is for x86_64 Linux'
+    if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'aarch64'):
+        yield f'computer: {platform.system()} {platform.machine()}; the build image is for x86_64 and arm64 Linux'
     if sys.version_info < (3, 12):
         yield f'python: {platform.python_version()}; 3.12 or later is needed'
     if not shutil.which('git'):
@@ -94,7 +94,7 @@ def lacks():
 def make_image():
     if quiet('docker', 'image', 'inspect', image()).returncode:
         print(f'building {image()} (once; about 4 GiB of downloads)', flush=True)
-        subprocess.run(['docker', 'build', '--platform', 'linux/amd64', '-t', image(), LINUX], check=True)
+        subprocess.run(['docker', 'build', '-t', image(), LINUX], check=True)
 
 
 def setup(store):
@@ -134,7 +134,7 @@ def container(work, *command):
         mounts.append(f'{common}:{common}:ro')
     env = {'HOME': cache / 'home', 'PIANO_PIPELINE_CONFIG': SITE, 'CCACHE_DIR': cache / 'ccache',
            'CCACHE_COMPILERCHECK': f'string:{image()}'}      # the compiler is a script in front of the image's clang
-    return ['docker', 'run', '--rm', '--platform', 'linux/amd64', '--user', f'{os.getuid()}:{os.getgid()}', '--memory', f'{MEMORY_GIB}g',
+    return ['docker', 'run', '--rm', '--user', f'{os.getuid()}:{os.getgid()}', '--memory', f'{MEMORY_GIB}g',
             '--memory-swap', f'{MEMORY_GIB + 6}g', *(x for m in mounts for x in ('-v', m)), *(x for k, v in env.items() for x in ('-e', f'{k}={v}')),
             '-w', str(REPO), image(), *map(str, command)]
 

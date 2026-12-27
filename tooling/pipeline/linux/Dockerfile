@@ -3,10 +3,12 @@
 # Origin: yzddmr6/onepluspad-2pro-macos tools/build-support/Dockerfile at 8ba1bacd, changed 2026-12-27: only what the kernel, the
 # kexts, their host tests and the collection use (no EDK II, GCC cross compiler, Rust, signer or image tools), and our apple-tool.
 #
-# The build machine of tooling/pipeline/build-linux: Ubuntu 26.04 from a fixed archive snapshot, LLVM 21 and Apple's open-source
-# linker and tools (cctools-port ld64-957.1, bootstrap_cmds mig). Nothing in it comes from Xcode, an SDK or a KDK.
+# The build machine of tooling/pipeline/build-linux, for x86_64 and arm64 alike: Ubuntu 26.04 from a fixed archive snapshot, LLVM 21, and
+# Apple's open-source linker and tools built here from source. Nothing in it comes from Xcode, an SDK or a KDK, and no step fetches a
+# program for one processor.
 
-FROM ubuntu@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
+# The digest is the list of all architectures, not one image.
+FROM ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 ARG SNAPSHOT=20261119T000000Z
 # The image has no CA certificates yet; apt checks the archive's signatures either way.
 RUN sed -i "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/#; s#http://security.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/#" /etc/apt/sources.list.d/ubuntu.sources \
@@ -21,9 +23,39 @@ RUN sed -i "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubun
     python3 rsync tcsh unifdef uuid-dev xz-utils zlib1g-dev >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 
-# Apple's open-source linker and tools as the sister project built them (its image erhai-macos-build:72bd104aabefd5bd, from the commits in
-# its tools/build-support/Dockerfile: cctools-port 7c795a05, apple-libtapi 2a570547, apple-libdispatch 75d416fb, bootstrap_cmds f337e600).
-COPY --from=ghcr.io/yzddmr6/erhai-macos-build@sha256:2a4526bd0a841e978948070e511d7506f9031d7107f6970debba4d3dd3dc6c2a /opt/apple-toolchain /opt/apple-toolchain
+# Apple's open-source linker and tools, from the sister project's commits: libtapi, libdispatch, cctools-port (ld64-957.1) and mig.
+# cctools-dev has the headers and libraries that XNU's own build tools use (xnu-linux.mk).
+FROM base AS toolchain
+ARG LIBTAPI=2a5705470a92691520fa2ff589482ea6c4039740
+ARG LIBDISPATCH=75d416fbffb9ef05e94559d193917ffb007c6f0d
+ARG CCTOOLS=7c795a0577400813459beed403ac1399197cd9a5
+ARG BOOTSTRAP_CMDS=f337e600741638896fb6056ce87c6479f74b89a3
+ENV PREFIX=/opt/apple-toolchain CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++
+RUN printf '%s\n' '#!/bin/sh' 'set -e; git init -q "$1"; git -C "$1" fetch -q --depth 1 "https://github.com/$2.git" "$3"; git -C "$1" checkout -q FETCH_HEAD' \
+      >/usr/local/bin/fetch && chmod 755 /usr/local/bin/fetch
+RUN set -eu; fetch /src tpoechtrager/apple-libtapi "$LIBTAPI"; \
+    cmake -G Ninja -S /src/src/llvm -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+      -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_TARGETS_TO_BUILD=AArch64 \
+      -DLLVM_ENABLE_PROJECTS="tapi;clang" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+      -DTAPI_REPOSITORY_STRING=1600.0.11.8 -DTAPI_FULL_VERSION=1600.0.11.8 >/dev/null; \
+    ninja -C /build clangBasic vt_gen; ninja -C /build libtapi; ninja -C /build install-libtapi install-tapi-headers; \
+    install -Dm644 /src/src/llvm/LICENSE.TXT "$PREFIX/share/doc/apple-libtapi/LICENSE.TXT"; rm -rf /src /build
+RUN set -eu; fetch /src tpoechtrager/apple-libdispatch "$LIBDISPATCH"; \
+    cmake -G Ninja -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+      -DCMAKE_INSTALL_PREFIX="$PREFIX" -DENABLE_TESTING=OFF >/dev/null; \
+    ninja -C /build install; install -Dm644 /src/LICENSE "$PREFIX/share/doc/apple-libdispatch/LICENSE"; rm -rf /src /build
+RUN set -eu; fetch /src tpoechtrager/cctools-port "$CCTOOLS"; mkdir /build; cd /build; \
+    /src/cctools/configure --prefix="$PREFIX" --target=aarch64-apple-darwin --with-libtapi="$PREFIX" --with-libdispatch="$PREFIX" \
+      --with-libblocksruntime="$PREFIX" --with-llvm-config=/usr/lib/llvm-21/bin/llvm-config >/dev/null; \
+    make -s -j"$(nproc)"; make -s install; \
+    mkdir -p "$PREFIX/cctools-dev/lib"; cp -a /src/cctools/include "$PREFIX/cctools-dev/"; \
+    cp -a libmacho/.libs/libmacho.a libstuff/.libs/libstuff.a "$PREFIX/cctools-dev/lib/"; \
+    install -Dm644 /src/cctools/APPLE_LICENSE "$PREFIX/share/doc/cctools-port/APPLE_LICENSE"; cd /; rm -rf /src /build
+RUN set -eu; fetch /src markmentovai/bootstrap_cmds "$BOOTSTRAP_CMDS"; cd /src; autoreconf --install; ./configure --prefix="$PREFIX"; \
+    make -j"$(nproc)"; make install; install -Dm644 APPLE_LICENSE "$PREFIX/share/doc/bootstrap_cmds/APPLE_LICENSE"; cd /; rm -rf /src
+
+FROM base
+COPY --from=toolchain /opt/apple-toolchain /opt/apple-toolchain
 RUN echo /opt/apple-toolchain/lib >/etc/ld.so.conf.d/apple-toolchain.conf && ldconfig
 # /opt/cross/bin comes first in PATH: Apple's tool names, and the names our scripts read Mach-O files with. The C compiler of the
 # host tests is the same clang; it stays a plain Linux compiler unless a command names an Apple target.

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -226,6 +227,21 @@ class Recipe(unittest.TestCase):
     def test_the_gpu_tests_linux_skips_run_on_the_mac(self):
         self.assertIn("PIANO_A830_HOST_TESTS='0'", (HERE / 'lane.py').read_text())
         self.assertRegex((HERE / 'mac-suites.sh').read_text(), r'run-a830-host-tests.py --out "\$logs/a830"; }')
+
+    def test_one_image_definition_serves_x86_and_arm64(self):
+        recipe = re.sub(r'^#.*$', '', (HERE / 'Dockerfile').read_text(), flags=re.M)
+        lane = (REPO / 'tooling/pipeline/build-linux').read_text()
+        volumes = (REPO / 'tooling/linux-build/build_linux.py').read_text()
+        for text in (recipe, lane, volumes):
+            self.assertNotIn('linux/amd64', text)
+        self.assertNotRegex(recipe, r'x86_64|amd64|aarch64-unknown|arm64/')
+        self.assertEqual(set(re.findall(r'COPY --from=(\S+)', recipe)), {'toolchain'})       # another image's programs are for one processor
+        for used in re.findall(r'\$\(APPLE_TOOLS\)/cctools-dev/(lib/\w+\.a|include)', (HERE / 'xnu-linux.mk').read_text()):
+            self.assertRegex(recipe, rf'cp -a [^;]*{Path(used).name}')      # what XNU's own tools are built with
+        for machine, refused in (('x86_64', False), ('aarch64', False), ('riscv64', True)):
+            with mock.patch('platform.system', return_value='Linux'), mock.patch('platform.machine', return_value=machine):
+                lacks = list(load('build_linux', REPO / 'tooling/pipeline/build-linux').lacks())
+            self.assertEqual(any(line.startswith('computer:') for line in lacks), refused, machine)
 
     def test_the_lock_names_digests_only(self):
         rows = json.loads((REPO / 'pins/linux-inputs.lock').read_text())
