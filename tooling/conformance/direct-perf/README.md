@@ -9,7 +9,7 @@ What a scene shows per second and what each shown picture costs, and what a prog
 | `collect.zsh` | there, during a scene | the kernel's exports and `ps`, one text file |
 | `perf.py` | anywhere, Python 3.9 | `row`, `check`, `pair`, `replay` |
 
-`OUT`, captures and results stay outside version control: a capture holds a process list.
+Set `MACOSX_DEPLOYMENT_TARGET` to the macOS of the measured machine when it is older than the build machine. `OUT`, captures and results stay outside version control: a capture holds a process list.
 
 ## Host
 
@@ -56,5 +56,5 @@ Write one `run.json` beside the files (`schema/run.schema.json`; `tablet` is a n
 * `value` has a range from the uncertainty of the clocks and reads. `at_most` and `at_least` are bounds: the reads cover more, or less, than the latches. `withheld` says why there is no number. Nothing unknown is 0.
 * GPU time is given to processes only when 99 % of the jobs are timed and the processes add up to the busy counter within 0.30 ms or 5 % per latch. Otherwise the residual is shown and every process has only its lower bound.
 * **First use** has two boundaries, from the start of the process and from `main`. The published 20 ms does not say which.
-* `short job beside` counts only jobs that were committed while a long one was in flight.
+* `short job beside` counts only jobs that were committed while a long one was in flight. Jobs without a GPU time are left out and counted; above 1 % there is no number.
 * The clock check runs before and after each section. When it moves by more than 3 %, GPU times of that section get no difference.

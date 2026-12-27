@@ -11,7 +11,7 @@ import struct
 from pathlib import Path
 from statistics import median
 
-from join import rank
+from join import TIMED, rank
 from sources import Bad, need
 
 HERE = Path(__file__).resolve().parent
@@ -158,50 +158,61 @@ def _pipelines(s):
     return out
 
 
+def timed(unit, samples, good):
+    """Samples that need the job's GPU times. A job without them has 0 there: it is left out, and too many of them leave no number."""
+    n = sum(good)
+    if n < TIMED * len(good):
+        return metric(unit, 'less', withheld=f'{len(good) - n} of {len(good)} jobs have no GPU time between commit and return')
+    return metric(unit, 'less', [x for x, ok in zip(samples, good) if ok], **({} if n == len(good) else dict(count=f'{n} of {len(good)} jobs with a GPU time')))
+
+
 def _record(s):
     out = {}
     for kind, one in s.items():
         need(one['dispatches'] == 2000, f'record {kind}: {one["dispatches"]} dispatches, the reference shape has 2000')
-        for key, name in (('thread_us', 'this thread'), ('process_us', 'process'), ('gpu_us', 'GPU')):
+        for key, name in (('thread_us', 'this thread'), ('process_us', 'process')):
             out[f'dispatch {kind}, {name}'] = metric('us', 'less', one[key])
+        out[f'dispatch {kind}, GPU'] = timed('us', one['gpu_us'], [x > 0 for x in one['gpu_us']])
     return out
 
 
 def _wait(s):
     out = {}
     for rhythm, one in s.items():
-        for key, name in (('total_us', 'total'), ('record_us', 'record'), ('commit_us', 'commit returns'), ('to_gpu_start_us', 'commit to GPU start'),
-                          ('gpu_us', 'GPU'), ('gpu_end_to_return_us', 'GPU end to return')):
-            need(one[key] and len(one[key]) == len(one['total_us']), f'wait {rhythm}: samples are missing')
-            out[f'submit and wait {rhythm}, {name}'] = metric('us', 'less', one[key])
+        parts = ('total_us', 'record_us', 'commit_us', 'to_gpu_start_us', 'gpu_us', 'gpu_end_to_return_us')
+        need(one['total_us'] and all(len(one[k]) == len(one['total_us']) for k in parts), f'wait {rhythm}: samples are missing')
+        good = [a >= 0 and b > 0 and c >= 0 for a, b, c in zip(*(one[k] for k in parts[3:]))]
+        for key, name in zip(parts, ('total', 'record', 'commit returns', 'commit to GPU start', 'GPU', 'GPU end to return')):
+            out[f'submit and wait {rhythm}, {name}'] = timed('us', one[key], good) if key in parts[3:] else metric('us', 'less', one[key])
         out[f'submit and wait {rhythm}, process CPU'] = metric('us', 'less', [one['process_cpu_us']])
     return out
 
 
 def _short(s):
     out = {}
-    long_jobs = sorted((j for r in s['long'] for j in r['jobs']), key=lambda j: j[0])
-    waiting = lambda j: any(l[0] <= j[0] and l[2] > j[0] for l in long_jobs)       # a long job was committed and not finished
+    right = lambda j: len(j) == 4 and j[0] <= j[1] < j[2] <= j[3]
+    long_jobs = [j for r in s['long'] for j in r['jobs'] if right(j)]
+    waiting = lambda j: any(l[0] <= j[0] < l[2] for l in long_jobs)        # a long job was committed and not finished
+    need(any(map(right, s['alone'])), 'short: no job has a GPU time, so its size is unknown')
     for when in ('alone', 'beside'):
-        jobs = s[when]
-        need(jobs, f'short {when}: no job')
-        for j in jobs + (long_jobs if when == 'beside' else []):
-            need(len(j) == 4 and j[0] <= j[1] <= j[2] <= j[3], f'short {when}: GPU times are not between commit and return, so waiting and running cannot be told apart')
-        used = jobs if when == 'alone' else [j for j in jobs if waiting(j)]
-        for key, name, a, b in (('wait', 'commit to GPU start', 0, 1), ('run', 'GPU start to end', 1, 2), ('all', 'commit to return', 0, 3)):
+        need(s[when], f'short {when}: no job')
+        jobs = s[when] if when == 'alone' else [j for j in s[when] if waiting(j)]
+        for name, a, b in (('commit to GPU start', 0, 1), ('GPU start to end', 1, 2), ('commit to return', 0, 3)):
+            ms = [(j[b] - j[a]) / 1e6 for j in jobs]
             name = f'short job {when}, {name}'
-            out[name] = metric('ms', 'less', [(j[b] - j[a]) / 1e6 for j in used]) if used else \
-                metric('ms', 'less', withheld='no short job ran while a long one was in flight')
+            out[name] = metric('ms', 'less', withheld='no short job ran while a long one was in flight') if not jobs else \
+                metric('ms', 'less', ms) if b == 3 else timed('ms', ms, list(map(right, jobs)))
             if when == 'beside':
-                out[name]['count'] = f'{len(used)} of {len(jobs)} beside a long job'
-    size = [(j[2] - j[1]) / 1e3 for j in s['alone']]
+                out[name]['beside'] = f'{len(jobs)} of {len(s[when])} beside a long job'
+    size = [(j[2] - j[1]) / 1e3 for j in s['alone'] if right(j)]
     if abs(median(size) / s['wanted_us'] - 1) > .1:
         for k in out:
             out[k]['size'] = f'the job takes {median(size):.0f} us alone, {s["wanted_us"]:.0f} were wanted'
     for i, r in enumerate(s['long']):
-        need(r['jobs'], 'short: a computing process reported no job')
-        out[f'long job {i + 1}, GPU start to end'] = metric('ms', None, [(j[2] - j[1]) / 1e6 for j in r['jobs']])
-        span = max(j[2] for j in r['jobs']) - min(j[1] for j in r['jobs'])
+        jobs = [j for j in r['jobs'] if right(j)]
+        need(jobs, 'short: a computing process has no job with a GPU time')
+        out[f'long job {i + 1}, GPU start to end'] = metric('ms', None, [(j[2] - j[1]) / 1e6 for j in jobs])
+        span = max(j[3] for j in r['jobs']) - min(j[0] for j in r['jobs'])
         out[f'long client {i + 1}, jobs per second'] = metric('1/s', 'more', [len(r['jobs']) / span * 1e9])
     return out
 

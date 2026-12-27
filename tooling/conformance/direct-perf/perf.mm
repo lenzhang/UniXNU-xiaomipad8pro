@@ -143,6 +143,12 @@ void finish(id<MTLCommandBuffer> commands) {
     completed(commands);
 }
 double gpuTime(id<MTLCommandBuffer> commands) { return commands.GPUEndTime - commands.GPUStartTime; }
+// For a control or a calibration. A driver that could not relate the GPU's clock to the host's leaves both times 0, and a job
+// that seems to take no time would be made longer without end.
+double knownGpuTime(id<MTLCommandBuffer> commands) {
+    if (!(gpuTime(commands) > 0)) quit(@"a completed job has no GPU time, so nothing can be sized by it");
+    return gpuTime(commands);
+}
 
 void dispatch(id<MTLCommandBuffer> commands, id<MTLComputePipelineState> state, id<MTLBuffer> words, NSUInteger threads, const uint32_t *count = nullptr) {
     id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
@@ -163,7 +169,7 @@ NSArray *clockCheck() {
             id<MTLCommandBuffer> commands = [queue commandBuffer];
             dispatch(commands, state, words, 65536);
             finish(commands);
-            if (i >= 4) times.add(gpuTime(commands));      // the first ones wake the clock
+            if (i >= 4) times.add(knownGpuTime(commands)); // the first ones wake the clock
         }
     }
     const auto *got = static_cast<const uint32_t *>(words.contents);
@@ -480,7 +486,7 @@ uint32_t turnsFor(double seconds, id<MTLComputePipelineState> state, id<MTLBuffe
                 id<MTLCommandBuffer> commands = [queue commandBuffer];
                 dispatch(commands, state, words, 4096, &count);
                 finish(commands);
-                least = std::min(least, gpuTime(commands));
+                least = std::min(least, knownGpuTime(commands));
             }
         }
         if (fabs(least / seconds - 1) < 0.05) break;

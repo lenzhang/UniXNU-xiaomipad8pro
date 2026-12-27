@@ -46,6 +46,7 @@ def load_run(path):
         put(results.ml(here / parts['ml']), 'ML')
     if 'driver' in parts:
         put(results.driver(here / parts['driver']), 'driver')
+    notes += [f'{run["id"]} {name}: {m[k]}' for name, m in metrics.items() for k in ('count', 'beside', 'size') if k in m and 'summary' not in m]
     return run, metrics, notes
 
 

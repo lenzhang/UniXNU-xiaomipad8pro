@@ -91,7 +91,7 @@ class Workload(Files):
     def test_only_jobs_beside_long_compute_count(self):
         m, _ = self.of(document())
         self.assertEqual(m['short job beside, commit to GPU start']['samples'], [4.0, 4.0])     # not the third one, which had the GPU alone
-        self.assertEqual(m['short job beside, commit to GPU start']['count'], '2 of 3 beside a long job')
+        self.assertEqual(m['short job beside, commit to GPU start']['beside'], '2 of 3 beside a long job')
         d = document()
         d['sections']['short']['beside'] = d['sections']['short']['beside'][2:]
         self.assertIn('withheld', self.of(d)[0]['short job beside, commit to GPU start'])
@@ -117,10 +117,24 @@ class Workload(Files):
             change(d)
             self.refused(why, self.of, d)
 
-    def test_gpu_times_of_another_clock(self):
+    def test_jobs_without_gpu_time(self):
+        """A driver without a clock sample leaves both GPU times 0. That is not a job of no length."""
         d = document()
-        d['sections']['short']['beside'][0][1] = 5          # GPU start before the commit
-        self.refused('cannot be told apart', self.of, d)
+        d['sections']['short']['beside'][0][1:3] = [0, 0]
+        d['sections']['record']['independent']['gpu_us'][0] = 0
+        d['sections']['wait']['back_to_back']['to_gpu_start_us'][1] = -5e9
+        m, _ = self.of(d)
+        for name in ('short job beside, commit to GPU start', 'dispatch independent, GPU', 'submit and wait back_to_back, commit to GPU start'):
+            self.assertIn('have no GPU time', m[name]['withheld'])
+        for name in ('short job beside, commit to return', 'dispatch independent, this thread', 'submit and wait back_to_back, total', 'short job alone, commit to GPU start'):
+            self.assertIn('samples', m[name])
+        d = document()
+        one = d['sections']['wait']['back_to_back']
+        for key, samples in one.items():
+            one[key] = samples if key == 'process_cpu_us' else [samples[0]] * 200
+        one['gpu_us'][7] = 0
+        got = self.of(d)[0]['submit and wait back_to_back, GPU']
+        self.assertEqual((len(got['samples']), min(got['samples']), got['count']), (199, 4, '199 of 200 jobs with a GPU time'))
 
     def test_stamps_out_of_order(self):
         d = document()
@@ -225,6 +239,7 @@ class Pair(Files):
         self.assertEqual(rows['dispatch concurrent, GPU']['difference'], 'inside the spread of the runs')
         self.assertIn('target without a measurement: MotionMark 1.3.1', notes)
         self.assertFalse(any('drift' in n for n in notes))
+        self.assertIn('b0 short job beside, commit to return: 2 of 3 beside a long job', notes)
         text = pair.markdown(table, notes, runs)
         self.assertIn('| submit and wait back_to_back, total | us | 30.00 30.06 30.12 |', text)
 
