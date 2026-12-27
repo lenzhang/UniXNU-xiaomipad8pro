@@ -20,6 +20,7 @@ void PianoTouch::releaseTouch()
     fScreen->terminate(kIOServiceSynchronous);
     OSSafeReleaseNULL(fScreen);
   }
+  OSSafeReleaseNULL(fReport);
   if (fScreenLock) IOLockFree(fScreenLock);
   if (fUuidLock) IOLockFree(fUuidLock);
   if (fInjectLock) IOLockFree(fInjectLock);
@@ -30,6 +31,7 @@ void PianoTouch::releaseTouch()
     if (fPin.ok) {
       __atomic_store_n(&fPin.s->gpio1[fPin.slot], 0u, __ATOMIC_RELEASE);
       __atomic_fetch_and(&fPin.s->claimed, ~(1u << fPin.slot), __ATOMIC_RELEASE);
+      fPin.ok = false;
     }
     setCtl(kIrq, gPin[kIrq].ctl);
     for (unsigned i = kMiso; i <= kCs; ++i) {
@@ -40,6 +42,11 @@ void PianoTouch::releaseTouch()
   for (auto &pin : gPin) {
     OSSafeReleaseNULL(pin.page.map);
     pin.page.va = 0;
+  }
+  Region *regions[] = {&gGcc, &gSe, &gQup, &gSmmu};
+  for (Region *r : regions) {
+    OSSafeReleaseNULL(r->map);
+    r->va = 0;
   }
   freeFrameBuffers();
 }

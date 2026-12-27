@@ -25,7 +25,10 @@ Paths below are relative to the donor root and destinations are under `package/P
   `package/include/PianoDisplayFollow.h` (existing GPL-2.0-or-later header), TouchDisplaySync.h,
   PianoTouch.cpp, tests/n52_display_fixture.h and tests/n52_display.cpp.
   Retain Piano power keys, D6 distinction, HID identity and first-publish binding.
-  Revisions `4220337596d18cdbdbff9b15fbd3aa30c0d637eb`,
+  Reserve and reuse the report buffer under the screen lock, covered by
+  `package/include/tests/hid_delivery_host.cpp` at the Piano delivery point.
+  Revisions `abbf51fcaf3ffa3361fc7c7a5537657e974f3f04`,
+  `4220337596d18cdbdbff9b15fbd3aa30c0d637eb`,
   `5dbf2bae8e27441912a5d2ce00cc9386fad90b79`,
   `41e71b2fc68bf8139aacbae5b092a8859d279e5a` and
   `8f97cc8b3b9c6da303fae35f3aa6edf01cfe1bfb`.

@@ -10,7 +10,9 @@ bool PianoTouch::watchDisplay()
   if (gArgs.level >= 2) {
     fScreenLock = IOLockAlloc();
     fUuidLock = IOLockAlloc();
-    if (!fScreenLock || !fUuidLock) return false;
+    fReport = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
+    if (!fScreenLock || !fUuidLock || !fReport) return false;
+    fReport->setLength(kScreenReportBytes);
     watchEventServices();
     if (!fPublished) return false;
     if (gArgs.nativeUuid[0]) {
@@ -25,7 +27,7 @@ bool PianoTouch::watchDisplay()
       }, this, [](void *context, IOService *panel) {
         auto *t = static_cast<PianoTouch *>(context);
         if (t->fUuidLock && !gArgs.nativeUuid[0] && t->fUuid.record(panel, t->fUuidLock)) t->wakeWorker();
-      })) return false;
+      })) note("display: failed to watch NativeGopDisplay");
   if (fPower.followDisplay)
     fMutedDark.start(pianodark::kSlotTouch, [](void *context) {
       auto *t = static_cast<PianoTouch *>(context);
