@@ -19,7 +19,7 @@ done
 xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
   "$panel/"{PanelBoot,PianoServices,PianoActions}.swift \
-  "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe,StartupMenuConfig}.swift "${files[@]}" \
+  "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"

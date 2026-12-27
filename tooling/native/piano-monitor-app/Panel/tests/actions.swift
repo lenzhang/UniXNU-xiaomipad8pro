@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
+private struct Inventory: BootTargetProbing {
+  let mask: UInt32
+  func availableSystems() -> Set<StartupSystem> { InstalledBootTargetProbe.systems(in: mask) }
+}
+
 @main
 struct Actions {
   @MainActor
@@ -35,27 +40,8 @@ struct Actions {
     locks.post(name: MonitorModel.screenUnlocked, object: nil)
     precondition(model.samplingInterval == 10 && reads == 3)
     print("PASS Piano units, sampler open, lock, close, unlock")
-    // Exercise the real config parser, ESP probe, target filter and monitor action path.
-    let menu = """
-    version = 1
-    [[entry]]
-    id = "android"
-    type = "action"
-    action = "android"
-    [[entry]]
-    id = "macos"
-    type = "xnu"
-    path = "kernel"
-    [[entry]]
-    id = "ubuntu"
-    type = "linux"
-    path = "Image"
-    """
-    let probe = InstalledBootTargetProbe(run: { _ in fatalError("unexpected process") },
-      nativeESP: { path in
-        guard let path else { return Data(menu.utf8) }
-        return Data([path.hasPrefix("EFI/UniXNU/") ? 1 : 0])
-      })
+    // The firmware's inventory bits, the target filter and the monitor's action path.
+    let probe = Inventory(mask: 14)
     var seen: [String] = []
     var byte = 0
     var fail = ""
@@ -75,8 +61,7 @@ struct Actions {
       ErhaiBootTargetsPresent(spec, state).filter(\.button).map(\.identifier)
     }
     precondition(buttons(boot.snapshot()) == ["ubuntu", "android", "macos", "fastboot"])
-    let absent = InstalledBootTargetProbe(run: { _ in fatalError("unexpected process") },
-      nativeESP: { $0 == nil ? Data("version = 1".utf8) : Data([0]) })
+    let absent = Inventory(mask: 0)
     let empty = PanelBoot(probe: absent, request: send)
     precondition(buttons(empty.snapshot()) == ["fastboot"])
     fail = "bootflag"
