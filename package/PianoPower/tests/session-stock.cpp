@@ -127,11 +127,55 @@ static void fullDuringRetry() {
     }
     Pump r;
     r.open();
-    r.y.done = 1;
+    // During pump ownership a paused buck reporting status 5 is
+    // insufficient. Both full flags still terminate the session.
+    PianoChargeConfig cfg{};
+    PianoChargeState buck{};
+    PianoChargeInput in{};
+    PianoCpSys sys{};
+    in.valid = PIANO_CHG_IN_STATUS;
+    in.chgr_status = 5;
+    in.cp_buck_owned = 1;
+    piano_charge_cp_sys(&cfg, &in, &buck, &sys);
+    r.y.done = sys.done;
+    r.tick(100);
+    CHECK(r.p.state == PIANO_CPS_CC && r.s.curve.ffc);
+    in.both_full = 1;
+    piano_charge_cp_sys(&cfg, &in, &buck, &sys);
+    r.y.done = sys.done;
     r.tick(100);
     CHECK(r.s.curve.done && !r.s.curve.ffc);
     r.stop(PIANO_CPS_EXIT_TAPER);
     CHECK(r.p.latched);
+}
+
+static void entryAndHealth() {
+    Pump r;
+    r.y.soc_entry_max = 77; // 80/75 configuration from piano_charge_cp_sys
+    r.y.soc_high_pct = r.y.soc_pct = 78;
+    r.tick(3000);
+    CHECK(r.s.gate == PIANO_CPS_GATE_SOC);
+    r.y.soc_high_pct = r.y.soc_pct = 76;
+    r.open();
+    r.y.soc_high_pct = r.y.soc_pct = 79;
+    r.tick(700);
+    CHECK(r.p.state == PIANO_CPS_CC);
+    r.y.soc_high_pct = 80;
+    r.y.health_hold = 1;
+    r.tick(100);
+    r.stop(PIANO_CPS_EXIT_HEALTH);
+    CHECK(!r.p.latched && !r.s.curve.done);
+
+    Pump high;
+    high.y.soc_high_pct = high.y.soc_pct = 92;
+    high.tick(3000);
+    CHECK(high.s.gate == PIANO_CPS_GATE_SOC);
+    high.y.soc_pct = piano_charge_weighted_soc(92, 88, 4000, 6000);
+    CHECK(high.y.soc_pct == 90);
+    high.open();
+    high.y.soc_pct = 92;
+    high.tick(700);
+    CHECK(high.p.state == PIANO_CPS_CC);
 }
 
 // The 42% Android snapshot is aggregate only. Replay the two profile
@@ -278,6 +322,7 @@ static void mixedAndTaper() {
 
 int main() {
     fullDuringRetry();
+    entryAndHealth();
     splitAndCrossing();
     scenes();
     mixedAndTaper();
