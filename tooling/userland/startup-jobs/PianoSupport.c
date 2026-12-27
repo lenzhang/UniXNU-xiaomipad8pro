@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Scheduling policy included by PianoHelper.c. This is part of the two
-// helpers, not a separate launchd job.
+// helpers. Only PianoHelper has a launchd job.
 #include <notify.h>
 
 // Earlier kits wrote default-off and unregistered even without a user
@@ -58,6 +58,12 @@ static void watch_login(int queue)
 
 static void refresh(const struct Task *, struct Child *, bool, uint64_t);
 
+static void wake_queue(const struct Task *task, struct Child *child)
+{
+    child->queued = queue_nonempty(task->path);
+    ready(child);
+}
+
 // Use the queue watch slot for a missing executable until it appears.
 // Bind before the second stat to cover arrival between the check and arm.
 // Never poll an absent optional unit, or reload an installed program on
@@ -74,8 +80,10 @@ static void watch_program(int queue, const struct Task *task, struct Child *chil
     if (!child->available)
         return;
     if (task->path) {
-        if (path_event(queue, task, child, watch) < 0)
+        if (path_event(queue, task, child, watch) < 0) {
             task_log(task, LOG_WARNING, "cannot watch queue, errno", errno);
+            child->queued = queue_nonempty(task->path);
+        }
     } else if (watch->fd >= 0) {
         close(watch->fd);
         watch->fd = -1;
