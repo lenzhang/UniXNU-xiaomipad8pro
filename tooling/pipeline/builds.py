@@ -8,12 +8,13 @@ import sys
 import uuid
 from pathlib import Path
 
-from pipelib import Red, clone_file, commit_of, digest_of, remove, run_logged, say, sha256, tree_ids, write_json
+from pipelib import Red, clone_file, commit_of, digest_of, git, remove, run_logged, say, sha256, tree_ids, write_json
 
 KERNEL_INPUTS = ('patches/k27', 'patches/k273', 'patches/armcpu', 'tooling/kernel', 'tooling/kc/kc_layout.py', 'tooling/repro')
-BUNDLE_INPUTS = ('tooling/metal', 'tooling/pipeline/bundle.sh', 'package/PianoA830', 'package/NativeGopDisplay', 'package/NativeSoftMetal',
-                 'package/include', 'tooling/k27/plugin-name.py', 'tooling/k27/check-gpu-abi-match.py', 'tooling/k27/probe.sh',
+BUNDLE_INPUTS = ('tooling/metal', 'tooling/pipeline/bundle.sh', 'package/PianoA830/kits', 'package/NativeSoftMetal', 'package/include',
+                 'tooling/k27/plugin-name.py', 'tooling/k27/check-gpu-abi-match.py', 'tooling/k27/probe.sh',
                  'tooling/kernel/build-kernel.py')
+BUNDLE_HEADERS = ('package/PianoA830', 'package/NativeGopDisplay')      # it reads the drivers' headers, not their code
 KEXT_INPUTS = ('package/', 'tooling/k27/', 'tooling/kc/', 'configs/k27-native-kexts.txt', 'data/', 'firmware/', *KERNEL_INPUTS)
 
 
@@ -85,7 +86,10 @@ def check_native(site, src, logs):
 
 def ensure_bundle(site, commit, logs):
     """The staged GPU userland of COMMIT, kept under its inputs."""
-    key = digest_of(*tree_ids(site.repo, commit, BUNDLE_INPUTS), *(f'{k}={v}' for k, v in sorted(site.section('bundle_env').items())))[:24]
+    headers = [l for l in git(site.repo, 'ls-tree', '-r', '-z', commit, '--', *BUNDLE_HEADERS, strip=False).split('\0')
+               if l.endswith(('.h', '.inc')) and '/tests/' not in l]
+    key = digest_of(*tree_ids(site.repo, commit, BUNDLE_INPUTS), *headers,
+                    *(f'{k}={v}' for k, v in sorted(site.section('bundle_env').items())))[:24]
     entry = site.cache / 'bundle' / key
     if not (entry / 'SOURCE_COMMIT.txt').is_file():
         say(f'GPU userland {key}: building')
