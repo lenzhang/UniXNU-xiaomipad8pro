@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run the USB thread's event service with a working and with a dead interrupt route: the debug shell answers either way."""
+"""Run the USB thread's event service with a working interrupt, one that stops, and one ArmCpu refuses: the debug shell answers either way."""
 import os
 from pathlib import Path
 import subprocess
@@ -19,7 +19,7 @@ def main():
     package = tests.parent
     line = (package.parent / 'common/UsbCompletionIrq.h').read_text()
     driver = (package / 'PianoDwc3.cpp').read_text()
-    loop = driver[driver.index('DeviceCompletionWatchdog completionWatch;'):]
+    loop = driver[driver.index('void usbThread('):]
     parts = {
         'line.inc': between(line, 'class UsbCompletionLine {', '#endif'),
         'interrupt.inc': between(driver, 'void coreInterrupt()\n{', 'void clearDomainSession()'),
@@ -34,7 +34,7 @@ def main():
                         '-fno-sanitize-recover=undefined', *(['-DLINE_IS_MASKED'] if LINE_IS_MASKED else []),
                         '-I', str(package), '-I', temp, str(tests / 'completion_loop_host.cpp'), str(package / 'UsbIdentity.cpp'),
                         '-o', str(binary)], check=True)
-        for route in ('delivered', 'silent'):
+        for route in ('delivered', 'silent', 'refused'):
             subprocess.run([str(binary), route], check=True)
 
 

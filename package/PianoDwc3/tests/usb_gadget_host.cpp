@@ -834,35 +834,6 @@ static unsigned countAfter(const FakeHal &h, size_t from, uint32_t command, unsi
   return n;
 }
 
-static void silentCompletionRescue()
-{
-  FakeHal h;
-  G g{};
-  g.bind(&h, kPorts, kProduct, 0, true);
-  CHECK(g.init() && g.run(10));
-  DeviceCompletionWatchdog watch;
-  CompletionIrqRoute line;
-  const auto device = +[] {};
-  CHECK(line.bind(device) && line.arm(device, true));
-  h.hostReset();
-  h.devEvent(DEVT_CONNECT_DONE);
-  for (unsigned n = 1; n <= CompletionStall::kPeriods; ++n) {
-    const uint64_t now = (n - 1) * CompletionStall::kPeriodMs;
-    CHECK(watch.waitMs(now, 20, true) == 20);
-    CHECK(watch.due(now + 20));
-    CHECK(line.quiesce(device));
-    if (watch.observe(h.rd(GEVNTCOUNT) != 0)) CHECK(g.poll() == 2);
-    else CHECK(h.rd(GEVNTCOUNT) == 8 && g.stats.connects == 0);
-    CHECK(line.arm(device, true));
-  }
-  CHECK(!h.rd(GEVNTCOUNT) && g.stats.connects == 1);
-  CHECK(line.select() == device);
-  line.complete();
-  controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
-  controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
-  CHECK(g.configured() && g.stats.address == 7);
-}
-
 static void wedgeScenarios(bool quiet)
 {
   auto boot = [&](FakeHal &h, G &g, bool net) {
@@ -1583,13 +1554,11 @@ static void suspendedNotConfigured(unsigned state)
 static void stuckNtbIn()
 {
   const uint64_t kStuck = G::kNetInStuckUs;
-  // The USB thread passes every 20 ms on this link, so time goes in steps below G::kNetInPauseUs: a longer pause of the pump (a
-  // sleep, the link suspended) starts the watch over.
+  // The USB thread passes only when the gadget asked for it (tickDueUs), and once at the end.
   auto elapse = [&](FakeHal &h, G &g, uint64_t us) {
-    while (us) {
-      const uint64_t d = us > G::kNetInPauseUs / 2 ? G::kNetInPauseUs / 2 : us;
-      us -= d;
-      h.now += d;
+    for (const uint64_t end = h.now + us; h.now < end;) {
+      const uint64_t due = g.tickDueUs();
+      h.now = !due || due > end ? end : due > h.now ? due : h.now + 1;
       step(g);
     }
   };
@@ -1974,13 +1943,60 @@ static void hostReturn()
   std::puts("host return: debug CDC-NCM enumerated again and the next session released");
 }
 
+// The USB thread sleeps until tickDueUs(): tick() acts then, and a state that names no time needs none.
+// From onepluspad-2pro-macos a5be2fe9 (BSD-2-Clause-Patent), and the suspended link's reconnects.
+static void tickDeadlines()
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, 2, kProduct);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  h.now = 5000000;
+  CHECK(g.init() && g.run(10));
+  step(g);
+  CHECK(!g.hostThere() && g.tickDueUs() == 0);   // running, no host
+  auto connect = [&] {
+    h.devEvent(DEVT_RESET);
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+  };
+  connect();
+  CHECK(g.hostThere());
+  sendSetup(h, g, setupBytes(0x80, 6, 0x0100, 0, 18));   // a status stage that never comes
+  h.complete(1);
+  step(g);
+  h.now = g.tickDueUs() - 1;
+  g.tick();
+  CHECK(g.stats.ep0Timeouts == 0);
+  h.now = g.tickDueUs();
+  g.tick();
+  CHECK(g.stats.ep0Timeouts == 1);
+  controlNoData(h, g, setupBytes(0x00, 5, 5, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  CHECK(g.configured() && g.hostThere() && g.tickDueUs() == 0);   // a configured host that says nothing
+  h.devEvent(DEVT_DISCONNECT);
+  step(g);
+  CHECK(!g.hostThere() && g.tickDueUs() == 0);
+  // A host that stops asking half-way: the reconnects come by the deadlines alone, and the deadlines end.
+  connect();
+  controlNoData(h, g, setupBytes(0x00, 5, 6, 0, 0));
+  unsigned wakes = 0;
+  while (const uint64_t due = g.tickDueUs()) {
+    if (due > h.now) h.now = due;
+    step(g);
+    if (++wakes > 1000) break;
+  }
+  CHECK(g.stats.reconnects == 3 && wakes < 100);
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
+  tickDeadlines();
   hostRoleRefused();
   sleepCycle(false, argc < 2);
   sleepCycle(true, argc < 2);
-  silentCompletionRescue();
   hostReturn();
   wedgeScenarios(argc < 2);
   busSuspend(3);

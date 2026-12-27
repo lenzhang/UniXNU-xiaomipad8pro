@@ -24,7 +24,7 @@ def main():
         temp = Path(temp)
         (temp / 'producer.inc').write_text(producer)
         (temp / 'waiter.inc').write_text(between(waiter, 'inline uint32_t generation(', 'struct Waiter {'))
-        (temp / 'pump.inc').write_text(between(driver, 'struct LogPumpResult {', '// ---------'))
+        (temp / 'pump.inc').write_text(between(driver, 'bool logPump()', '// ---------'))
         binary = temp / 'log_wake_host'
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',

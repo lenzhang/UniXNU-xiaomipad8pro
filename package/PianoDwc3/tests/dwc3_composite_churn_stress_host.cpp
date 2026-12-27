@@ -460,36 +460,22 @@ struct Session {
     configure();
   }
 
-  void sleepWake(bool keep)
+  void sleepWake()
   {
     const Batch b{++serial};
     stage(b);
-    UsbSleep sleep(keep);
-    const auto off = sleep.off(true, g.configured());
-    CHECK(off.halt == !keep && off.kept == keep);
+    UsbSleep sleep;
+    CHECK(sleep.off(true));
     h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
-    const auto commands = h.cmds.size();
-    if (keep) h.devEvent(DEVT_LINK_CHANGE, 3);
-    else {
-      CHECK(g.sleepDisconnect() && !sleep.coreUsable() && (h.rd(DSTS) & DSTS_DEVCTRLHLT));
-      retired(false);
-      injectOldEvents();
-    }
-    h.now += 2000000;   // no USB worker passes during the simulated freeze
+    CHECK(g.sleepDisconnect() && !sleep.coreUsable() && (h.rd(DSTS) & DSTS_DEVCTRLHLT));
+    retired(false);
+    injectOldEvents();
+    h.now += 2000000;   // no USB worker passes while the system sleeps
     const auto stale = g.stats.stale;
     const auto on = sleep.on(true);
-    CHECK(on.touch && on.reconnect == !keep && sleep.takeoverMayRun());
-    if (!keep) {
-      CHECK(g.sleepConnect() && !h.rd(GEVNTCOUNT) && g.stats.stale == stale);
-      enumerate(true);
-      return;
-    }
-    step();
-    CHECK(g.stats.linkState == 3 && h.cmds.size() == commands && g.netLinkUp());
-    h.devEvent(DEVT_LINK_CHANGE, 0);
-    step();
-    CHECK(!g.stats.linkState && g.stats.stale == stale && h.cmds.size() == commands);
-    exchange(b);
+    CHECK(on.touch && on.restore && sleep.takeoverMayRun());
+    CHECK(g.sleepConnect() && !h.rd(GEVNTCOUNT) && g.stats.stale == stale);
+    enumerate(true);
   }
 
   void loan()
@@ -638,8 +624,7 @@ int main()
     s.reconfigure();
     phase = "before suspend and resume";
     s.traffic(kBatchesPerTransition);
-    s.sleepWake(true);
-    s.sleepWake(false);
+    s.sleepWake();
     phase = "before cable unplug and replug";
     s.traffic(kBatchesPerTransition);
     s.reset(true);

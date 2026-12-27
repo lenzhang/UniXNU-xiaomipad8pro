@@ -1,89 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The USB thread's bookkeeping deadlines and completion watchdog. SPI 133 and producer kicks wake the thread between deadlines.
-// Portable (tests/usb_idle_host.cpp).
+// The USB thread's wait between passes. The core's interrupt (SPI 133) and the producers' kicks (console and pipe writers, the
+// network queues, sleep, the hand-off, the USB-C port) end it; a timer runs only for a deadline somebody set, and as the backstop
+// while a host is on the link; with no host, or a host asleep, only a look once a minute. Portable (tests/usb_idle_host.cpp).
+// needsBackstop, linkAsleep and kBackstopMs: https://github.com/yzddmr6/onepluspad-2pro-macos,
+// a5be2fe9ae5f8631f6e310b462d865e67bbb52b4, drivers/soc/usb/Sm8750Dwc3/UsbIdle.h (BSD-2-Clause-Patent).
 #pragma once
 #include "Dwc3Regs.h"
 #include "../common/UsbCompletionIrq.h"
 
 namespace pianousb {
 
-enum class UsbTier : uint8_t { busy, open, attached, idle };
-constexpr const char *tierName(UsbTier t)
+// A lost interrupt, or a log line printed where the kernel may not wake a thread, waits at most this long while a host is there:
+// a host gives a standard request 5 s (USB 2.0 section 9.2.6.4; Linux USB_CTRL_GET_TIMEOUT).
+constexpr uint32_t kBackstopMs = 1000;
+
+// High/full-speed link states (DSTS.USBLNKST): 3 suspend (L2), 4 disconnected, 5 early suspend. No host traffic until a resume or a
+// reset, and those arrive as events.
+constexpr bool linkAsleep(uint32_t state) { return state == dwc3::kLinkDisconnected || dwc3::linkSuspended(state); }
+
+// hostThere: a bus reset or a connection since the last disconnect. lineLive: the interrupt reaches the driver (attached, no storm).
+constexpr bool needsBackstop(bool hostThere, uint32_t linkState, bool lineLive)
 {
-  return t == UsbTier::busy ? "busy" : t == UsbTier::open ? "open" : t == UsbTier::attached ? "attached" : "idle";
+  return !lineLive || (hostThere && !linkAsleep(linkState));
 }
 
-// One pass's view of the link.
-struct UsbActivity {
-  bool configured;            // SET_CONFIGURATION 1
-  bool portOpen;              // a port's DTR set (console, pipe, input port)
-  bool netUp;                 // the NCM data interface selected
-  bool ep0Active;             // a control transfer in its data or status stage
-  bool txPending;             // bytes waiting for an open port whose IN endpoint is free
-  uint32_t linkState;         // DSTS.USBLNKST
-  uint64_t sinceActivityMs;   // since the last pass that saw an event, moved log bytes or was kicked
-  uint64_t sinceEventMs;      // since the last pass that saw an event (or the thread's start)
+// With no deadline the thread still looks once a minute.
+constexpr uint32_t kLongestWaitMs = 60000;
+
+// The first of the deadlines somebody set, in ms; 0: none.
+struct Earliest {
+  uint64_t at = 0;
+  void add(uint64_t t) { if (t && (!at || t < at)) at = t; }
+  uint32_t waitMs(uint64_t now) const { return at && at <= now ? 1 : at && at - now < kLongestWaitMs ? uint32_t(at - now) : kLongestWaitMs; }
 };
 
-constexpr uint32_t kBusyHoldMs = 200, kQuietMs = 3000;
-
-constexpr UsbTier usbTier(const UsbActivity &a)
-{
-  // Pending EP0/IN work cannot make progress until the host resumes.
-  if (dwc3::linkSuspended(a.linkState)) return UsbTier::idle;
-  if (a.ep0Active || a.txPending || a.sinceActivityMs < kBusyHoldMs) return UsbTier::busy;
-  if (a.linkState == dwc3::kLinkDisconnected || (!a.configured && a.sinceEventMs >= kQuietMs)) return UsbTier::idle;
-  if (a.configured && (a.portOpen || a.netUp)) return UsbTier::open;
-  return UsbTier::attached;
-}
-
-constexpr uint32_t usbPeriodMs(UsbTier tier)
-{
-  return tier == UsbTier::busy ? 10 : tier == UsbTier::open ? 250 : tier == UsbTier::attached ? 200 : 1000;
-}
-
-// A kick can shorten the wait or change its tier. It cannot restart an
-// observation interval or be counted as another period of pending events.
-class DeviceCompletionWatchdog {
- public:
-  void delivered() { *this = {}; }
-  void armed(bool value) { armed_ = value; }
-  template <class Pending> bool pollUnarmed(bool live, Pending pending)
-  {
-    if (armed_ || !live) return false;
-    // Producer kicks can keep the masks closed. Pending work on a live
-    // route in that case belongs to this pass, without charging a stall.
-    delivered();
-    return pending();
-  }
-  bool due(uint64_t now) const { return deadline_ && now >= deadline_; }
-  bool observe(bool pending)
-  {
-    deadline_ = 0;
-    return stall_.sample(pending);
-  }
-  uint32_t waitMs(uint64_t now, uint32_t bookkeepingMs, bool live)
-  {
-    uint32_t period = CompletionStall::kPeriodMs;
-    if (live && !stall_.periods && bookkeepingMs > period) period = bookkeepingMs;
-    const uint64_t deadline = now + period;
-    if (!deadline_ || deadline < deadline_) deadline_ = deadline;
-    const uint64_t remaining = deadline_ > now ? deadline_ - now : 1;
-    return remaining < bookkeepingMs ? uint32_t(remaining) : bookkeepingMs;
-  }
-
- private:
-  CompletionStall stall_;
-  uint64_t deadline_ = 0;
-  bool armed_ = false;
-};
-
+// False: a deadline came.
 template <class Wake, class Arm>
-bool waitForDeviceWork(Wake &wake, uint32_t seen, uint32_t period, bool coalesce, Arm arm)
+bool waitForDeviceWork(Wake &wake, uint32_t seen, Earliest due, uint64_t now, Arm arm)
 {
   if (wake.now() != seen) return true;
   arm(seen);
-  return wake.wait(seen, period, coalesce);
+  const uint32_t ms = due.waitMs(now);
+  return wake.wait(seen, ms, ms >= kBackstopMs);
 }
 
 // Once the reset budget is spent, a new session rearms it after an observed

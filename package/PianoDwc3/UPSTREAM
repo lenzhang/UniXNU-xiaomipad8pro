@@ -66,12 +66,27 @@ yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX c
     drivers/soc/usb/PianoDwc3/{UsbCold.h,PianoDwc3.cpp,tests/usb_cold_host.cpp}. UsbCold.h prepareIdentityAtBoot /
     prepareColdStart / finishColdStart and the start()/takeover()/usbThread() hand-over adapted (plus a glue-still-clocked check
     before the finish); the test re-written for this repository's model.
-  3a7ddf2408b37ff7f88eb4326f3cd632ec3bdf7a and 9a47cd20c90591b19da4df22c8ba0de5a607df83 (yzddmr6) "end the device session at a
-    UCSI-confirmed detach", "give the controller recovery its budget back at a USB-C detach": drivers/soc/power/UsbcWake.h
-    (UsbcPresence), drivers/soc/usb/PianoDwc3/{Dwc3Gadget.h,PianoDwc3.cpp,tests/usb_gadget_host.cpp}. The presence word's shape,
-    sessionValid(on) and the budget resets adapted into UsbcPresence.h, Dwc3Gadget.h (portDetached, sessionLive) and PianoDwc3.cpp;
-    the source of the word is this repository's PianoUsbHost (not ErhaiPower), and the follower adds the confirmation window, the
-    publication deadline, the empty-now and live-host guards (UsbcPresence.h header). Linux's dwc3-qcom vbus override order cited
-    as a fact (GPL-2.0, not read for this change).
-  4a3d40fb64a20c787805637f96000017b3855684 (yzddmr6) "one reader of the USB-C presence word for kernel code": the idea of one
-    kernel reader with acquire loads (PianoDwc3.cpp presenceRead/presencePeek); no code taken.
+  3a7ddf2408b37ff7f88eb4326f3cd632ec3bdf7a, 9a47cd20c90591b19da4df22c8ba0de5a607df83, 4a3d40fb64a20c787805637f96000017b3855684
+    (yzddmr6) "end the device session at a UCSI-confirmed detach", "give the controller recovery its budget back at a USB-C detach",
+    "one reader of the USB-C presence word for kernel code": drivers/soc/power/UsbcWake.h (UsbcPresence, UsbcPort), drivers/soc/usb/
+    Sm8750Dwc3/{Dwc3Gadget.h,Sm8750Dwc3.cpp} -> UsbcPresence.h, Dwc3Gadget.h (portDetached, followPort), PianoDwc3.cpp. The word's
+    publisher is this repository's PianoUsbHost; the override is cleared only while the port reads empty and no host drives the bus.
+  As they stand at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/usb/Sm8750Dwc3 and drivers/soc/usb/tests:
+  a5be2fe9ae5f8631f6e310b462d865e67bbb52b4 "run the gadget on its interrupt alone": UsbIdle.h, LogCursor.h, Dwc3Gadget.h (tickDueUs),
+    PianoDwc3.cpp usbThread(), tests/{usb_idle,log_cursor,usb_gadget,completion_loop}_host.cpp. The interrupt line stays
+    package/common/UsbCompletionIrq.h.
+  a3b8bade0bfabdf7c6854c331078b5e32c223690 "disconnect before a system sleep and rebuild the gadget on wake",
+  37f99a3314f08ba3d7ce7ef2c07ca84002b9e44a "gate USB30 clocks and collapse GDSCs on suspend",
+  8b58e9fd1ecd7fef23634f985c307390b0a357de "preserve PWRSTS_RET_ON USB30/PHY GDSCs without SW_COLLAPSE": UsbSleep.h, Dwc3Gadget.h
+    (sleepDisconnect), PianoDwc3.cpp (sleepStep, sleepRestore, takeover), tests/{sleep_clocks_gdsc,usb_sleep,sleep_step}_host.cpp.
+  4a4b331af23104d4bddb3bf66a098994cd0b45b6 "keep the debug shell from stalling on whole packets and full PTY queues",
+    drivers/soc/usb/patches/usb-acm-rx.patch: Dwc3Gadget.h pump(), tests/acm_rx_host.cpp. The relay half is not needed:
+    tooling/native/pianousb-shell relays both ways without blocking already.
+  b3008879f5687475f02d3f39a0a7fd82e4bc26e3, 147f13c76558ea45a2d3489c2184484a47f099d7 (EP0 left with SET STALL, the wedge recovery): the donor
+    took these from this repository; compared, nothing to import.
+  1af9ccaad6c0d9207e2683b1752f5393ebee966e "map only the memory XNU manages in stream 0x40's stage-1 domain", drivers/common/smmu/
+    DramStage1.h and tests/dram_stage1.cpp: DramStage1.h (this repository's not-global leaves), PianoDwc3.cpp identitySetup(),
+    clearLoanFault(), dmaAlloc(), tests/dram_stage1_host.cpp.
+  9e71fc6e5680342de78ae8a8626b14fbd5fb3352,
+    da02c87dd5d2f6e75dbdc932b9545e97f0d58128, 8cdb78d149921a277c3ca50c7acedbe1477f9eec, 335dc45b8ff756543f96838e341ab5e4b1dd535c:
+    UsbDomain.h, UsbHandoff.h and the hand-off in PianoDwc3.cpp.

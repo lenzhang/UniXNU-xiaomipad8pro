@@ -547,53 +547,24 @@ static void resetOrUnplug(bool unplug)
   reconnectWithPendingReset(s);
 }
 
-static void sleepWake(bool keep)
+static void sleepWake()
 {
   Session s;
   prime(s);
-  UsbSleep sleep(keep);
-  const auto off = sleep.off(true, s.g.configured());
-  CHECK(off.kept == keep && off.halt == !keep);
+  UsbSleep sleep;
+  CHECK(sleep.off(true));
   s.h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
-  if (off.halt) {
-    CHECK(s.g.sleepDisconnect());
-    expectTransfersRetired(s);
-    CHECK(!sleep.coreUsable() && !s.h.eps[0].active && (s.h.rd(DSTS) & DSTS_DEVCTRLHLT));
-    for (auto phys : kNetEndpoints) CHECK(s.h.count(CMD_ENDTRANSFER, phys) == 1);
-    postStaleCompletions(s.h);   // wake discards events from the old endpoints
-  } else {
-    CHECK(!sleep.coreUsable() && s.h.stalled && !s.h.gate.needsService());
-    s.h.devEvent(DEVT_LINK_CHANGE, 3);   // U3 while the system is frozen
-  }
+  CHECK(s.g.sleepDisconnect());
+  expectTransfersRetired(s);
+  CHECK(!sleep.coreUsable() && !s.h.eps[0].active && (s.h.rd(DSTS) & DSTS_DEVCTRLHLT));
+  for (auto phys : kNetEndpoints) CHECK(s.h.count(CMD_ENDTRANSFER, phys) == 1);
+  postStaleCompletions(s.h);   // wake discards events from the old endpoints
 
   const auto on = sleep.on(true);
-  CHECK(on.touch && on.reconnect == !keep && sleep.state() == SleepState::awake);
-  if (on.reconnect) {
-    CHECK(s.g.sleepConnect());
-    CHECK(!s.h.rd(GEVNTCOUNT) && !s.g.stats.stale);
-    reconnectWithPendingReset(s);
-    return;
-  }
-
-  s.step();
-  CHECK(s.g.stats.linkState == 3 && s.g.netLinkUp() && s.h.linkEvents == 1 && s.h.eps[kNetInPhys].active);
-  s.h.devEvent(DEVT_LINK_CHANGE, 0);   // U0
-  s.step();
-  CHECK(s.g.stats.linkState == 0 && s.readFrame() == packet(80, kStaleId));
-  unsigned expected = 0;
-  uint16_t sequence = 0;
-  while (s.h.eps[kNetInPhys].active && sequence <= kQueuedFrames) {
-    s.ack(sequence++, [&](std::string_view wire) {
-      CHECK(wire == packet(expected ? kMaxFrame : kChainedFrame, kStaleId + expected));
-      ++expected;
-    });
-    s.h.service();
-    s.h.offerPending();
-    s.step();
-  }
-  CHECK(expected == kQueuedFrames + 1 && !s.h.eps[kNetInPhys].active && !s.h.toHost.used() && s.h.pending.empty());
-  CHECK(s.h.stalls == s.h.restarts && !s.h.flushed && s.h.linkEvents == 1);
-  for (auto phys : kNetEndpoints) CHECK(s.h.count(CMD_ENDTRANSFER, phys) == 0);
+  CHECK(on.touch && on.restore && sleep.state() == SleepState::awake);
+  s.start();   // the wake is a fresh takeover
+  CHECK(!s.h.rd(GEVNTCOUNT) && !s.g.stats.stale);
+  reconnectWithPendingReset(s);
 }
 
 static void controllerLoan()
@@ -612,7 +583,7 @@ static void controllerLoan()
   CHECK(!s.g.softReset(true, &waited) && h.cmds.size() == commands && h.softResets == 1);
   CHECK(handoffDecide(kHoReleased, kAskReclaim) == HandoffDo::reclaim);
   UsbSleep sleep;
-  sleep.off(false, false);
+  sleep.off(false);
   CHECK(!sleep.takeoverMayRun());
   CHECK(sleep.on(true).touch && sleep.takeoverMayRun());
   h.regs[GCTL] = (h.rd(GCTL) & ~GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE;
@@ -634,12 +605,11 @@ static void stuckAfterReset()
   s.enumerate();
   auto &h = s.h;
   const uint64_t kStuck = Gadget<FlowHal>::kNetInStuckUs;
-  // The USB thread passes every 20 ms on this link: time goes in steps below the watchdog's pause.
+  // The USB thread passes only when the gadget asked for it (tickDueUs), and once at the end.
   auto elapse = [&](uint64_t us) {
-    while (us) {
-      const uint64_t d = us > Gadget<FlowHal>::kNetInPauseUs / 2 ? Gadget<FlowHal>::kNetInPauseUs / 2 : us;
-      us -= d;
-      h.now += d;
+    for (const uint64_t end = h.now + us; h.now < end;) {
+      const uint64_t due = s.g.tickDueUs();
+      h.now = !due || due > end ? end : due > h.now ? due : h.now + 1;
       s.step();
     }
   };
@@ -761,9 +731,8 @@ int main()
   retryNotification();
   resetOrUnplug(false);
   resetOrUnplug(true);
-  sleepWake(true);
-  sleepWake(false);
+  sleepWake();
   controllerLoan();
   stuckAfterReset();
-  std::puts("NCM framing, unplug and reset, kept and disconnected sleep, controller loan model and the stuck NTB IN: passed");
+  std::puts("NCM framing, unplug and reset, a system sleep, controller loan model and the stuck NTB IN: passed");
 }

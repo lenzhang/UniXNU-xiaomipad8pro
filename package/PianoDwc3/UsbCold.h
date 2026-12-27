@@ -1011,6 +1011,7 @@ struct Watch {
     sinceMs = nowMs;
   }
   void restarted(uint64_t nowMs) { sinceMs = nowMs; }
+  uint64_t dueMs() const { return armed ? sinceMs + waitMs : 0; }
   void disarm() { armed = false; }
   WatchDo step(uint64_t nowMs, bool host)
   {

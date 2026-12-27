@@ -288,7 +288,11 @@ public:
   // Keep one bulk OUT and one bulk IN transfer queued per port while configured.
   void pump()
   {
-    if (!configured() || wedged_ || busSuspended()) return;
+    if (!configured() || wedged_) return;
+    if (busSuspended()) {
+      netPaused = true;
+      return;
+    }
     for (unsigned p = 0; p < portCount; ++p) {
       const unsigned out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
       // One packet per OUT transfer, as Linux drivers/usb/gadget/function/u_serial.c: the host's cdc_acm sends no zero-length packet
@@ -378,6 +382,30 @@ public:
     }
   }
 
+  // A host on the bus: a bus reset or a connection since the last disconnect.
+  bool hostThere() const { return stats.connects && phase != kIdle; }
+  // When tick() or the NTB IN watchdog has something to do by the clock alone (nowUs()'s time, 0: never): everything else follows an
+  // event. Asked after a pass. From onepluspad-2pro-macos a5be2fe9 (BSD-2-Clause-Patent), with this gadget's two reconnects.
+  uint64_t tickDueUs()
+  {
+    if (!hostThere() || wedged_) return 0;
+    uint64_t due = 0;
+    const auto earliest = [&due](uint64_t t) { if (!due || t < due) due = t; };
+    if (busSuspended()) {
+      if (!suspNotConfigured) return 0;
+      due = suspNotConfiguredSince + kSuspNotConfiguredUs;
+      if (due < suspNextUs) due = suspNextUs;
+      if (suspTimes >= kSuspMaxPerMinute && due < suspTime[suspTimePos] + kSuspWindowUs) due = suspTime[suspTimePos] + kSuspWindowUs;
+      return due;
+    }
+    if (netAlt == 1 && ringFor(kNetInPhys).count) earliest(netInArmedUs + kNetInStuckUs);
+    if (ep0Active()) earliest(ep0Since + 1000001);
+    if (phase == kSetup && !ep[0].busy) earliest(ep0Since + 100001);
+    if (!configured() && snapshots < 30) earliest(lastSnapshot + 2000001);
+    if (stats.setups && !configured() && phase == kSetup && ep[0].busy && reconnects < 3) earliest(lastSetupUs + 10000001);
+    return due;
+  }
+
   // A host drives the bus now: the device role, RUN_STOP on, the device configured and the link ON (L0). A host that is gone leaves
   // no such link: without SOFs the core suspends within 3 ms (state 3), the VBUS/session override held or not. UsbcPresence.h's
   // follower never ends a session for which this holds (a stale USB-C detach).
@@ -450,15 +478,22 @@ public:
   // fresh NTBs in the same pass (pad2, REA-tx-after-busreset.md): after the Mac's port reset and its re-select of alternate 1
   // its NCM poller stopped reading bulk IN, the armed transfer never completed, busy stayed set and netPump returned on it forever:
   // TX idle, and with it the stall/restart of the frame queue (a restart needs the ring drained, the drain needs a pass past that
-  // gate), while RX, gated on its own, went on. Frames in the ended ring are lost. The watch starts over when the pump comes
-  // back from a pause of kNetInPauseUs or more (the link suspended, a system sleep: the host polls only on a live link; the USB
-  // thread's passes are 20 ms apart on this link otherwise).
-  static constexpr uint64_t kNetInStuckUs = 2000000, kNetInPauseUs = 1000000;
+  // gate), while RX, gated on its own, went on. Frames in the ended ring are lost. The watch starts over after a
+  // suspended link: the host polls only on a live one.
+  static constexpr uint64_t kNetInStuckUs = 2000000;
 
-  // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
+  // A system sleep (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
   // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
-  bool sleepDisconnect() { return quiesce(); }
+  // The PHYs are awake and the device's events off before it halts (Linux dwc3_gadget_soft_disconnect, dwc3_gadget_run_stop).
+  bool sleepDisconnect()
+  {
+    if (deviceRole()) {
+      wakePhy();
+      h->wr(dwc3::DEVTEN, 0);
+    }
+    return quiesce(250);
+  }
   bool sleepConnect()
   {
     using namespace dwc3;
@@ -618,7 +653,7 @@ private:
   uint8_t netNotifyPending;    // kNotifySpeed / kNotifyConnect still to send
   uint16_t netSeq;             // wSequence of the next NTB to the host
   uint64_t netInArmedUs = 0;   // the NTB IN watchdog: when the transfer in flight was armed (or when its watch started over)
-  uint64_t netPumpUs = 0;      //   the previous netPump pass on a live link: a pause since then starts the watch over
+  bool netPaused = false;      //   the link was suspended since the last netPump: the watch starts over
   enum : uint8_t { kNotifySpeed = 1, kNotifyConnect = 2 };
 
   void wakePhy()
@@ -652,7 +687,7 @@ private:
   }
   bool busSuspended() { return dwc3::linkSuspended(dwc3::dstsLinkState(h->rd(dwc3::DSTS))); }
 
-  bool quiesce()
+  bool quiesce(unsigned haltMs = 100)
   {
     using namespace dwc3;
     if (!deviceRole()) {
@@ -669,7 +704,7 @@ private:
     h->barrier();
     drainEvents(false);   // validate pending events before issuing any endpoint commands
     if (!wedged_) busReset(false);
-    const bool halted = halt(100);
+    const bool halted = halt(haltMs);
     drainEvents(false);
     if (!halted || (h->rd(GEVNTCOUNT) & 0xffffu))
       markWedged("device quiescence unconfirmed", h->rd(DSTS));
@@ -1576,9 +1611,8 @@ private:
       if (!queueNet(kNetOutPhys, ncm::kNtbMax, false)) break;
     if (wedged_ || !ep[kNetInPhys].configured) return;
     const uint64_t now = h->nowUs();
-    // Pause the watchdog while the host cannot poll (sleep or suspend).
-    if (now - netPumpUs >= kNetInPauseUs) netInArmedUs = now;
-    netPumpUs = now;
+    if (netPaused) netInArmedUs = now;   // the host could not poll
+    netPaused = false;
     if (in.count && now - netInArmedUs >= kNetInStuckUs) {
       ++stats.netInTimeouts;
       if (stats.netInTimeouts <= 8 || !(stats.netInTimeouts % 128))

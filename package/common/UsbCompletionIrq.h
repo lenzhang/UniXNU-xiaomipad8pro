@@ -10,23 +10,6 @@ constexpr bool completionIrqReadback(uint32_t bits)
   return (bits & 7u) == 3u;
 }
 
-// Count consecutive full watchdog periods without delivery. After one
-// service attempt the next must prove its own stall.
-struct CompletionStall {
-  static constexpr uint32_t kPeriodMs = 20;
-  static constexpr unsigned kPeriods = 3;
-  unsigned periods = 0;
-  bool sample(bool pendingWithoutDelivery)
-  {
-    if (!pendingWithoutDelivery) periods = 0;
-    else if (++periods == kPeriods) {
-      periods = 0;
-      return true;
-    }
-    return false;
-  }
-};
-
 using CompletionHandler = void (*)();
 
 // Check a masked level after backoff before reopening it. Keep the longer
@@ -58,14 +41,14 @@ class CompletionStorm {
     } else {
       if (stage_ == Stage::second) parked = trips_;
       stage_ = Stage::parked;
-      deadline_ = now + CompletionStall::kPeriodMs;
+      deadline_ = now + kParkedMs;
     }
     return false;
   }
 
  private:
   enum class Stage : uint8_t { first, second, parked };
-  static constexpr uint32_t kRetryMs = 5000;
+  static constexpr uint32_t kRetryMs = 5000, kParkedMs = 20;
   uint64_t deadline_ = 0;
   uint32_t trips_ = 0;
   Stage stage_ = Stage::first;

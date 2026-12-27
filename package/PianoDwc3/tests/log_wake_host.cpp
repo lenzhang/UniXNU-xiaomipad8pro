@@ -129,7 +129,7 @@ static void IOLockLock(void *) {}
 static void IOLockUnlock(void *) {}
 static void cnotice(const char *, ...) { assert(false); }
 static void consoleWrite(const char *buf, size_t bytes, bool) { sent.append(buf, bytes); }
-static void logSync() { gLog.cur.sync(gLog.pos, nowUs); }
+static void logSync() { gLog.cur.sync(gLog.pos, gLog.cur.cap, nowUs); }
 
 #include "pump.inc"
 
@@ -158,22 +158,23 @@ static void publish(char byte)
 }
 static void waitForLog(uint32_t seen)
 {
-  assert(waitFor(&piano_usb_wake_generation, seen, usbPeriodMs(UsbTier::open)));
+  assert(waitFor(&piano_usb_wake_generation, seen, kBackstopMs));
 }
 static void drainAfterSettle()
 {
   const uint32_t seen = generation(&piano_usb_wake_generation);
-  const LogPumpResult first = logPump();
-  assert(first.needsSettleWait());
+  assert(logPump());
   assert(!waitFor(&piano_usb_wake_generation, seen, LogCursor::kSettleUs / 1000));
-  assert(logPump().moved);
+  const size_t before = sent.size();
+  logPump();
+  assert(sent.size() > before);
 }
 static void fireTimer() { advanceTo(timerAt); }
 
 static void idlePublication(bool msgbuf)
 {
   reset(msgbuf);
-  assert(!logPump().moved && !timerAt);
+  assert(!logPump() && !timerAt);
   advanceTo(nowUs + 20000);
   const uint64_t loggedAt = nowUs;
   const uint32_t seen = generation(&piano_usb_wake_generation);
@@ -187,7 +188,7 @@ static void sleepRace(int stage)
 {
   reset();
   const uint32_t seen = generation(&piano_usb_wake_generation);
-  assert(!logPump().moved);
+  assert(!logPump());
   publish('b');   // just after the pump's empty scan, before it blocks
   if (stage == 0) fireTimer();             // before the waiter's first generation check
   if (stage == 1) beforeAssert = fireTimer; // between the first check and queueing the wait
@@ -201,7 +202,7 @@ static void sleepRace(int stage)
 static void storm()
 {
   reset();
-  assert(!logPump().moved);
+  assert(!logPump());
   const uint32_t initial = generation(&piano_usb_wake_generation);
   publish('x');
   waitForLog(initial);
@@ -227,24 +228,23 @@ static void storm()
 static void streamingTailWait()
 {
   reset();
-  assert(!logPump().moved);
+  assert(!logPump());
   const uint32_t seen = generation(&piano_usb_wake_generation);
   publish('a');
   waitForLog(seen);
-  assert(logPump().needsSettleWait());
+  assert(logPump());
   publish('b');
   assert(!waitFor(&piano_usb_wake_generation, generation(&piano_usb_wake_generation), LogCursor::kSettleUs / 1000));
-  const auto streaming = logPump();
-  assert(streaming.moved && streaming.settling && !streaming.needsSettleWait());
+  assert(logPump() && sent == "a");   // the second byte has yet to settle: another pass, though this one sent something
   const uint32_t next = generation(&piano_usb_wake_generation);
-  assert(!waitFor(&piano_usb_wake_generation, next, usbPeriodMs(UsbTier::busy)));
-  assert(logPump().moved && sent == "ab");
+  assert(!waitFor(&piano_usb_wake_generation, next, LogCursor::kSettleUs / 1000));
+  assert(!logPump() && sent == "ab");
 }
 
 static void publicationDuringSignal()
 {
   reset();
-  assert(!logPump().moved);
+  assert(!logPump());
   const uint32_t seen = generation(&piano_usb_wake_generation);
   publish('a');
   onWake = [] { publish('b'); };
@@ -261,7 +261,7 @@ static void sourceSelection()
   reset(true);
   piano_usb_msgbuf_written();
   assert(!timerAt);
-  assert(!logPump().moved);
+  assert(!logPump());
   piano_usb_log_written(PIANO_USB_LOG_PSTORE);
   inDebugger = true;
   piano_usb_msgbuf_written();
@@ -272,7 +272,7 @@ static void sourceSelection()
   assert(!timerAt);
   publish('a');
   gLive = false;
-  assert(!logPump().moved);
+  assert(!logPump());
   fireTimer();
   assert(!signals);
 }
@@ -280,7 +280,7 @@ static void sourceSelection()
 static void usbKickBeatsLogTimer()
 {
   reset();
-  assert(!logPump().moved);
+  assert(!logPump());
   const uint32_t seen = generation(&piano_usb_wake_generation);
   publish('a');
   afterAssert = [] { kick(&piano_usb_wake_generation); };

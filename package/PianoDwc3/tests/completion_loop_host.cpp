@@ -21,6 +21,7 @@ static int failures;
 // ------------------------------------------------------------------------------------------------ the kernel and the distributor
 static uint64_t gMs;                       // the virtual clock
 static bool gGicDelivers = true;           // false: a dead route, the level never reaches the CPU
+static bool gAttaches = true;              // false: ArmCpu refuses the line
 static bool gGicEnabled;                   // SPI 133's enable bit
 static void (*gSpiHandler)(void *);
 static void *gSpiContext;
@@ -60,6 +61,7 @@ static IOReturn armcpu_spi_mask(uint32_t intid, bool masked)
 static IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *)
 {
   CHECK(intid == 165 && !edge && !gSpiHandler);
+  if (!gAttaches) return kIOReturnNoMemory;
   gSpiHandler = handler;
   gSpiContext = context;
   gGicEnabled = true;
@@ -95,6 +97,7 @@ static void interrupts()
     gSpiHandler(gSpiContext);
   }
 }
+static unsigned gLongWaits;                 // waits for the backstop or longer
 static std::function<void()> gMac;          // what the Mac does in the next millisecond
 struct Waiter {
   uint32_t gen = 0;
@@ -103,6 +106,7 @@ struct Waiter {
   // The timeout ends as late as the kernel may let it: 1/8 of leeway from 20 ms (PianoIrq.h).
   bool wait(uint32_t seen, uint32_t ms, bool coalesce = true)
   {
+    if (ms >= kBackstopMs) ++gLongWaits;
     for (uint64_t end = gMs + ms + (coalesce && ms >= 20 ? ms / 8 : 0);;) {
       interrupts();
       if (gen != seen) return true;
@@ -121,19 +125,16 @@ namespace pianousb {
 
 namespace {
 struct { uintptr_t va = 0; } gDwc;
-struct { bool needsSettleWait() const { return false; } bool moved = false; } gNoLog;
 enum : uint32_t { kAskNone, kAskOff };
 uint32_t gSleepAsk = kAskNone, gColdAsk = 0;
-uint64_t gColdAskAtMs = 0;
+uint64_t gColdAskAtMs = 0, gWedgeSimAtMs = 0;
+struct { uint64_t dueMs() const { return 0; } } gWatch;
 uint64_t gIrqTaken, gIrqStrays;
-uint32_t gIrqMisses;
+uint32_t gIrqLate;
 pianoirq::Waiter gWake;
 UsbCompletionLine gCompletionLine;
 pianoirq::StormGuard gDeviceStorm;
 Gadget<Hal> gGadget;
-UsbTier gTier = UsbTier::idle;
-struct { unsigned used() const { return unsigned(gHal.tx[0].size()); } } gTx[1];
-uint16_t *const gLines = gHal.lines;
 
 uint32_t rd32(uintptr_t a) { return gHal.rd(uint32_t(a)); }
 void wr32(uintptr_t a, uint32_t v) { gHal.wr(uint32_t(a), v); }
@@ -149,16 +150,13 @@ bool gFinished;
 
 void usbThread()
 {
-  uint64_t lastActivity = 0, lastEvent = 0;
-  uint32_t passes[4] = {};
-  bool kicked = false;
-  DeviceCompletionWatchdog completionWatch;
-  uint32_t servicedIrqs = 0;
+  uint32_t taken = 0;
+  bool timedOut = false;
   while (!gFinished) {
     const uint32_t seen = gWake.now();
     const bool clocked = glueClocked();
 #include "service.inc"
-    const auto &log = gNoLog;
+    const bool logAgain = false;
     gGadget.pump();
     gGadget.tick(true, [] { return quiesceDeviceIrq(0); });
     CHECK(!gGadget.wedged());
@@ -166,7 +164,7 @@ void usbThread()
     gShell();
     const uint64_t ns = nowNs();
 #include "wait.inc"
-    (void)kicked;
+    (void)byIrq;
   }
 }
 }  // namespace
@@ -174,7 +172,9 @@ void usbThread()
 // ------------------------------------------------------------------------------------------------ the Mac
 struct Mac {
   static constexpr unsigned kPauseMs = 5000;
-  unsigned commands, step = 0, asked = 0, answered = 0, worst = 0, enumerated = 0;
+  unsigned commands;
+  bool goesSilent;            // the interrupts stop once the port is open
+  unsigned step = 0, asked = 0, answered = 0, worst = 0, enumerated = 0;
   uint64_t due = 50, sentAt = 0;
   bool open = false;
   unsigned in = physOf(bulkEp(0), true), out = physOf(bulkEp(0), false);
@@ -199,7 +199,7 @@ struct Mac {
 
   void millisecond()
   {
-    if (!open && gMs > 10000) gFinished = true;
+    if (!open && gMs > 30000) gFinished = true;
     if (gMs < due) return;
     if (!open) {
       if (step == 0 && !enumerated) {
@@ -212,6 +212,7 @@ struct Mac {
       const std::string requests[] = {setupBytes(0, 5, 7, 0, 0), setupBytes(0, 9, 1, 0, 0), setupBytes(0x21, 0x22, 1, 0, 0)};
       if (control(requests[step / 4]) && step == 12) {
         open = true;
+        gGicDelivers = !goesSilent;
         enumerated = unsigned(gMs);
         due = gMs + kPauseMs;
       }
@@ -239,10 +240,9 @@ struct Mac {
 
 struct Result { Mac mac; uint64_t handled; uint32_t stalls; unsigned logged, resets; };
 
-static Result run(bool delivers, unsigned commands)
+static Result run(bool goesSilent, unsigned commands)
 {
-  gGicDelivers = delivers;
-  Mac mac{commands};
+  Mac mac{commands, goesSilent};
   pianoirq::gMac = [&] { mac.millisecond(); };
   // The monitor: the echo goes out at once, the answer and the prompt come from another thread a little later.
   gShell = [state = 0u]() mutable {
@@ -262,8 +262,8 @@ static Result run(bool delivers, unsigned commands)
   startDeviceIrq();
   usbThread();
   unsigned logged = 0;
-  for (const std::string &line : gLog) logged += line.find("SPI 133 device stall") != std::string::npos;
-  return {mac, gIrqTaken, gIrqMisses, logged, gGadget.stats.resets};
+  for (const std::string &line : gLog) logged += line.find("SPI 133 did not announce") != std::string::npos;
+  return {mac, gIrqTaken, gIrqLate, logged, gGadget.stats.resets};
 }
 
 // The line's other user, PianoUsbHost's nub: does an armed level reach its handler?
@@ -281,9 +281,11 @@ static bool hostRole()
 
 int main(int argc, char **argv)
 {
-  const bool delivers = argc > 1 && !std::strcmp(argv[1], "delivered");
+  const std::string route = argc > 1 ? argv[1] : "delivered";
+  const bool delivers = route == "delivered";
+  gAttaches = route != "refused";
   constexpr unsigned kCommands = 303;
-  const Result r = run(delivers, kCommands);
+  const Result r = run(route == "silent", kCommands);
 #ifdef LINE_IS_MASKED
   const bool handled = false;
   unsigned announced = 0;
@@ -293,16 +295,16 @@ int main(int argc, char **argv)
   const bool handled = delivers;
 #endif
   std::printf("%s route: enumerated and open after %u ms; %u of %u commands answered, the slowest after %u ms; %llu interrupts handled, "
-              "%u stalls, %u logged; %u bus reset(s)\n", delivers ? "working" : "silent", r.mac.enumerated, r.mac.answered, kCommands,
-              r.mac.worst, (unsigned long long)r.handled, r.stalls, r.logged, r.resets);
+              "%u late, %u logged; %u bus reset(s); %u waits of a second or more\n", route.c_str(), r.mac.enumerated, r.mac.answered, kCommands,
+              r.mac.worst, (unsigned long long)r.handled, r.stalls, r.logged, r.resets, pianoirq::gLongWaits);
   CHECK(r.mac.asked == kCommands && r.mac.answered == kCommands && r.resets == 1 && !gGadget.stats.ep0Timeouts);
   if (handled) {
     CHECK(r.handled >= kCommands && !r.stalls && r.mac.worst <= 5);
   } else {
-    // 250 + 20 + 20 ms and the leeway of each wait until the first event is served, then at most one more stall for the echo.
-    CHECK(!r.handled && r.stalls >= kCommands && r.logged && r.mac.worst <= 500);
+    // Each step of a command (the keys, the echo read) waits for one backstop and its leeway. The Mac gives a request 5 s.
+    CHECK((r.handled != 0) == gAttaches && r.stalls >= kCommands && r.logged && r.mac.worst <= 3 * (kBackstopMs + kBackstopMs / 8));
   }
-  CHECK(hostRole() == handled);
+  if (gAttaches) CHECK(hostRole() == handled);
   if (failures) std::printf("completion_loop_host: %d failure(s)\n", failures);
   return failures != 0;
 }
