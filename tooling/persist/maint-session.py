@@ -84,6 +84,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import layout_pad2  # noqa: E402
 import localnet  # noqa: E402
 import unit_profile  # noqa: E402
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'installer'))
@@ -2797,7 +2798,7 @@ def store_fresh(s):
     node, start, blocks = part_geometry(s, e['name'])
     table = s.layout.table
     window, first = table['window_blocks'], s.layout.data_store_lba
-    pages_count = table['seed_gib'] * 262144
+    pages_count = layout_pad2.seed_pages(table)
     bitmap_blocks = common.bitmap_blocks(pages_count)
     s.need(bool(node) and (start, blocks) == (e['first'], e['blocks']),
            f'{e["name"]} is /dev/{node} LBA {start}+{blocks} as the table says (#{e["number"]})')
@@ -2921,7 +2922,7 @@ def store_fresh_back(s):
         raise Stop('store-fresh is the pad2 profile\'s step')
     e = profile_store_part(s)
     table = s.layout.table
-    bitmap_blocks = common.bitmap_blocks(table['seed_gib'] * 262144)
+    bitmap_blocks = common.bitmap_blocks(layout_pad2.seed_pages(table))
     node, start, blocks = part_geometry(s, e['name'])
     s.need(bool(node) and (start, blocks) == (e['first'], e['blocks']), f'{e["name"]} as the table says')
     zeros = s.dir / 'store-blank.img'

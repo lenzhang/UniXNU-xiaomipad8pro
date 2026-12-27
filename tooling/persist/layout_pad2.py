@@ -73,6 +73,11 @@ LINUX_TYPE = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'      # Linux filesystem
 TAIL_MIN = 524288                  # 2 GiB unallocated before the backup GPT
 ENTRY_COUNT = 64                   # stock header value, unchanged
 
+# The boot guard's own partition (N16): two 4 KiB slots, in the least the 8 MiB grid gives. Type and name are what its driver looks for.
+NVRAM_NAME = 'macos_nvram'
+NVRAM_TYPE = '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B'
+NVRAM_BLOCKS = ALIGN
+
 # The "triple-os" layout kind (LAYOUT.md "Layout v3 (triple-OS, owner 2026-12-01)"): pad1's installed structure —
 # userdata | esp | macos_data (ONE APFS pool in a bound store) | linux_rootfs | shared_data (HFSX share) — with a
 # unit profile's explicit sizes, order and reserved tail instead of the size rule's A/B roots. A per-unit profile
@@ -92,6 +97,9 @@ POLICY_TRIPLE_OS = 'triple-os'
 POLICY_FULL_DISK_MACOS = 'full-disk-macos'
 POLICY_SIZE_RULE = 'size-rule'
 POLICIES = (POLICY_TRIPLE_OS, POLICY_FULL_DISK_MACOS)
+# The sizes the user gives, macOS taking what they leave (layout_plan.py, the sister project's planner): a spec of "layout" and the
+# GiB of its systems. Chosen explicitly (--layout), never a default.
+POLICY_SIZES = 'sizes'
 FULL_DISK_MACOS_ORDER = ('userdata', 'esp', 'macos_data')
 ORDERS = {POLICY_TRIPLE_OS: TRIPLE_OS_ORDER, POLICY_FULL_DISK_MACOS: FULL_DISK_MACOS_ORDER}
 # default_spec's policy numbers. None is a disk size: every table is computed from the live block count.
@@ -179,6 +187,20 @@ def uninstallable_names(table):
     """The partition names of TABLE the installed driver refuses (DRIVER_NAMES). Non-empty means unbootable: no install
     tool may build or write such a table (the A/B size rule's macos_root_a/b, macos_store, linux_area)."""
     return sorted({e['name'] for e in table['entries']} - set(DRIVER_NAMES))
+
+
+def nvram_entry(t):
+    """The boot guard's macos_nvram behind table T, in the tail every policy leaves free. It is no part of T: an installed unit's
+    profile stays as it is, and its table takes the partition without moving another one."""
+    last = max(t['entries'], key=lambda e: e['last'])
+    first = align8(last['last'] + 1)
+    return {'index': last['number'], 'number': last['number'] + 1, 'name': NVRAM_NAME, 'first': first,
+            'last': first + NVRAM_BLOCKS - 1, 'blocks': NVRAM_BLOCKS, 'type_guid': NVRAM_TYPE}
+
+
+def seed_pages(t):
+    """The 4 KiB pages of table T's Data store: whole GiB, or what the 'sizes' policy's macos_data holds."""
+    return t.get('seed_pages', t['seed_gib'] * GIB)
 
 
 def unique_guid(disk_guid, name, number):
@@ -376,6 +398,9 @@ def triple_os(spec):
     if not isinstance(spec, dict):
         raise ValueError('the triple-os spec must be a JSON object')
     policy = spec.get('policy', POLICY_TRIPLE_OS)
+    if policy == POLICY_SIZES:
+        import layout_plan
+        return layout_plan.profile_table(spec)
     if policy not in POLICIES:
         raise ValueError(f'policy: expected one of {POLICIES}, got {policy!r}')
     order = spec.get('order', ORDERS[policy])
@@ -455,6 +480,10 @@ def main():
     p.add_argument('--windows-gib', type=int, default=0,
                    help='reserve this many whole GiB at the end of the disk for Windows (default 0; the 1 TB reference '
                         'unit reserves 199 in its own profile)')
+    p.add_argument('--layout', choices=('macos', 'android-macos', 'linux-macos', 'android-linux-macos'),
+                   help='the systems to install, in the sizes below; macOS gets what they leave (layout_plan.py)')
+    for system in ('android', 'linux', 'shared'):
+        p.add_argument(f'--{system}-gib', type=int, help=f'with --layout: whole GiB for {system} (default: the policy\'s)')
     p.add_argument('--triple-os', type=Path, help='a triple-os spec JSON (the committed template, serial filled in): build '
                    'that unit profile\'s explicit layout instead of the default policy')
     p.add_argument('--json', type=Path, help='output: with --triple-os or the default policy the completed unit profile '
@@ -473,7 +502,12 @@ def main():
             if a.policy == POLICY_SIZE_RULE:
                 t = table(a.blocks)
             else:
-                spec = default_spec(a.blocks, a.windows_gib, None if a.policy == 'auto' else a.policy)
+                if a.layout:
+                    spec = {'policy': POLICY_SIZES, 'lun0_blocks': a.blocks, 'layout': a.layout}
+                    spec.update({f'{system}_gib': getattr(a, f'{system}_gib') for system in ('android', 'linux', 'shared')
+                                 if getattr(a, f'{system}_gib') is not None})
+                else:
+                    spec = default_spec(a.blocks, a.windows_gib, None if a.policy == 'auto' else a.policy)
                 t = triple_os(spec)
                 loaded = {'layout_kind': TRIPLE_OS_MARKER, 'serial': '', 'layout_spec': spec,
                           'comment': 'the default policy of layout_pad2.py for this LUN 0 block count (2026-12-07 storage-SKU '
@@ -488,7 +522,7 @@ def main():
              + ('a measured count' if t['capacity_measured'] else
                 'NOT a measured count: the class is a band estimate, a note and never a refusal') + '), '
              f'usable 6-{t["last_usable"]}, {t["entries_used"]} of {ENTRY_COUNT} entries used, policy {t["policy"]}',
-             f'Data seed D = {t["seed_gib"]} GiB, window W = {t["window_blocks"]} blocks, '
+             f'Data seed D = {seed_pages(t) / GIB:g} GiB, window W = {t["window_blocks"]} blocks, '
              f'data-store-lba = {t["data_store_lba"]}, store bounds {t["store_bounds"][0]}..{t["store_bounds"][1]}',
              f'ESP -H {t["esp_first"]}, unallocated tail {t["tail_blocks"]} blocks = {t["tail_blocks"] * B / 2 ** 30:.2f} GiB']
     if t.get('kind') == TRIPLE_OS_MARKER:

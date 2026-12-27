@@ -24,6 +24,7 @@ import uuid
 import zlib
 
 import common
+import layout_pad2
 import nvram_path_b
 import unit_profile
 
@@ -132,7 +133,7 @@ def check_profile(path, record):
     need(len(owners) == 1 and store['partition'] in ('macos_data', 'linux_data'),
          'unit profile does not identify the recorded Data partition')
     owner = owners[0]
-    pages = layout.table['seed_gib'] * 262144
+    pages = layout_pad2.seed_pages(layout.table)
     blocks = common.store_blocks(pages)
     need((esp['first_lba'], esp['blocks']) == (layout.esp_first, layout.esp_blocks) and
          (store['partition_first_lba'], store['partition_last_lba']) == (owner['first'], owner['last']) and

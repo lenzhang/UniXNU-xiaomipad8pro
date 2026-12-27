@@ -315,8 +315,8 @@ class SyntheticStockGpt(unittest.TestCase):
                     self.assertEqual((h['my_lba'], h['alternate_lba'], h['entries_lba']), (my, alt, elba))
                 self.assertEqual(builder.entries_of(tail[B:5 * B], 64), new)                          # both copies agree
                 self.assertEqual([(p['name'], p['first'], p['last']) for p in new_parts],
-                                 [(e['name'], e['first'], e['last']) for e in table['entries'][1:]])
-                plan = {(e['name'], e['first'], e['last']) for e in table['entries']}
+                                 [(e['name'], e['first'], e['last']) for e in table['entries'][1:] + [layout.nvram_entry(table)]])
+                plan = {(e['name'], e['first'], e['last']) for e in table['entries'] + [layout.nvram_entry(table)]}
                 for e in new:                                       # userdata and exactly the plan's entries, nothing else
                     self.assertTrue(e['number'] <= 33 or (e['name'], e['first_lba'], e['last_lba']) in plan, e)
                 self.assertEqual((new[33]['name'], new[33]['first_lba'], new[33]['last_lba']),

@@ -3,7 +3,8 @@
 (the NAS backup's gpt/sda-gpt-head.bin and sda-gpt-tail.bin, 6 x 4096 bytes each) and the size rule (layout-pad2.py).
 
   partition 34 userdata  3632128-257933306  ->  3632128-<shrunk>          (entry index 33: EndingLBA only)
-  partitions 35..39 esp / macos_root_a / macos_root_b / macos_store [/ linux_area]   (entries 34-38 appended from the rule)
+  partitions 35..  the unit profile's (esp, macos_data, linux_rootfs, shared_data)   (appended from its table)
+  the next one     macos_nvram, the boot guard's 8 MiB, in the tail the table leaves free
   entries CRC (header offset 88) and header CRC (offset 16) recomputed in both copies; nothing else changes.
 
 Every stock partition keeps its index, number, LBAs, type GUID, unique GUID and attributes byte for byte; `userdata` keeps its
@@ -181,7 +182,8 @@ def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usab
     blob = bytearray(entries_blob)
     struct.pack_into('<Q', blob, 33 * ENTRY + 40, t['entries'][0]['last'])
     new_parts = []
-    for e in t['entries'][1:]:
+    added = t['entries'][1:] + [layout_pad2.nvram_entry(t)]
+    for e in added:
         guid = guid_overrides.get(e['name']) or layout_pad2.unique_guid(disk_guid, e['name'], e['number'])
         raw = bytearray(ENTRY)
         raw[0:16] = uuid.UUID(e['type_guid']).bytes_le
@@ -212,7 +214,7 @@ def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usab
     # Allowed differences: userdata's EndingLBA, the appended entries 35.., and the two CRCs per copy.
     allowed = {'entry index 33 (partition 34) last_lba', 'header header_crc32', 'header entries_crc32'}
     allowed |= {f'entry index {e["index"]} (partition {e["number"]}) {f}'
-                for e in t['entries'][1:] for f in ('type_guid', 'unique_guid', 'first_lba', 'last_lba', 'attributes', 'name')}
+                for e in added for f in ('type_guid', 'unique_guid', 'first_lba', 'last_lba', 'attributes', 'name')}
     lines = []
     for copy, new_bytes, old_bytes, first_lba, header_offset, entries_offset in (
             ('primary', head, head0, 0, B, 2 * B), ('backup', tail, tail0, blocks - 6, 5 * B, B)):

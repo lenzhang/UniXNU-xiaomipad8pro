@@ -36,6 +36,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/persist'))
 sys.path.insert(0, str(REPO / 'tooling/bootimg/darwinboot'))
 import common  # noqa: E402
+import layout_pad2  # noqa: E402
 import unit_profile  # noqa: E402
 import packed_ramdisk  # noqa: E402
 import camera_seed  # noqa: E402
@@ -200,7 +201,7 @@ def geometry_of(profile_path):
     placement = lay.data_store_lba
     part, = [p for p in lay.table['entries'] if p['first'] <= placement <= p['last']]
     store_first, store_last = part['first'], part['last']
-    pages = lay.table['seed_gib'] * 262144
+    pages = layout_pad2.seed_pages(lay.table)
     bitmap_blocks = common.bitmap_blocks(pages)
     window = lay.table['window_blocks']
     if window != 1 + bitmap_blocks + pages:

@@ -36,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import layout_pad2  # noqa: E402
 import unit_profile  # noqa: E402
 
 B = common.LBA
@@ -112,7 +113,7 @@ def check_esp_record(layout, record_path, kc=None):
     if any(got_store.get(k) != v for k, v in want_store.items()):
         problems.append(f'store {got_store} != the computed bound window {want_store}')
     seed = record.get('seed') or {}
-    if seed.get('store_blocks') != layout.table['window_blocks'] or seed.get('pages') != layout.table['seed_gib'] * 262144:
+    if seed.get('store_blocks') != layout.table['window_blocks'] or seed.get('pages') != layout_pad2.seed_pages(layout.table):
         problems.append(f'seed {seed.get("pages")} pages / store {seed.get("store_blocks")} blocks != the profile\'s '
                         f'{layout.table["seed_gib"]} GiB pool (window {layout.table["window_blocks"]})')
     line = (record.get('cmdlines') or {}).get(record.get('default'), '')
@@ -201,7 +202,7 @@ def main():
         identity = (record.get('seed') or {}).get('identity_sha256')
         if not re.fullmatch(r'[0-9a-f]{64}', identity or ''):
             raise SystemExit(f'{a.esp_record}: its record names no seed identity')
-        pages = layout.table['seed_gib'] * 262144
+        pages = layout_pad2.seed_pages(layout.table)
         block = common.store_header_block(pages, identity, 1, flags=common.BOUND, bound_lba=layout.data_store_lba)
         a.emit_header.write_bytes(block)
         print(f'{a.emit_header}: the fresh store header ({pages} pages, bound to LBA {layout.data_store_lba}, seed '
@@ -268,9 +269,9 @@ def main():
     store_e = entry_of(layout, 'macos_data' if any(e['name'] == 'macos_data' for e in table['entries']) else 'macos_store')
     window, first = table['window_blocks'], layout.data_store_lba
     guard_write(layout, first, window, 'store window')
-    bitmap_blocks = common.bitmap_blocks(table['seed_gib'] * 262144)
+    bitmap_blocks = common.bitmap_blocks(layout_pad2.seed_pages(table))
     store = {'what': f'the fresh bound store on {store_e["name"]} #{store_e["number"]}: window LBA {first}-{first + window - 1} '
-                     f'({window} blocks, W({table["seed_gib"]}) = {table["seed_gib"]}*262144 + 8*{table["seed_gib"]} + 1) below the '
+                     f'({window} blocks: {layout_pad2.seed_pages(table)} pages, {bitmap_blocks} of bitmap, the header) below the '
                      f'1 GiB reserve (ends {store_e["last"] - common.RESERVE_BLOCKS})',
              'step': 'maint-session.py store-fresh --store-header HDR.bin [--store-runs RUNS.txt --store-pages PAGES.img '
                      '[--store-head PACKER-HEAD.img]]',
@@ -284,7 +285,7 @@ def main():
     if a.store_header:
         header = common.store_header(Path(a.store_header).read_bytes())
         if header.get('state') != 'valid' or header.get('bound_lba') != first or \
-                header.get('pages') != table['seed_gib'] * 262144:
+                header.get('pages') != layout_pad2.seed_pages(table):
             raise SystemExit(f'{a.store_header}: not the fresh window\'s header (got {header})')
         store['header'] = {'file': str(a.store_header), 'sha256': sha(a.store_header), 'identity': header.get('identity'),
                            'bitmap_blocks': bitmap_blocks, 'head_bitmap_blocks': 1 + bitmap_blocks}
