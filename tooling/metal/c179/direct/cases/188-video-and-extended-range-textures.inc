@@ -138,6 +138,49 @@ static void dm188(id<MTLDevice> device, char** argv)
                 "dm188 plain texture matrix");
     }
 
+    // Matrix-less load + store is not a codec round trip. The mock does not execute the encode shader,
+    // so check the actual scheduled draws as well as the bytes (including the high bits of 504 and row guards).
+    for (NSUInteger format : {501, 562, 504}) {
+        constexpr NSUInteger width = 128, height = 9;
+        auto* desc = describe(format, width, height);
+        auto* heapDesc = [MTLHeapDescriptor new];
+        heapDesc.storageMode = desc.storageMode;
+        const auto place = [device heapTextureSizeAndAlignWithDescriptor:desc];
+        heapDesc.size = place.size + place.align;
+        auto heap = [device newHeapWithDescriptor:heapDesc];
+        auto state = pipeline(format);
+        for (bool inHeap : {false, true}) {
+            auto texture = inHeap ? [heap newTextureWithDescriptor:desc] : [device newTextureWithDescriptor:desc];
+            require(texture && bool(texture.heap) == inHeap, "dm188 matrix-less target");
+            const auto region = MTLRegionMake2D(0, 0, width, height);
+            const NSUInteger row = width * (format == 504 ? 4 : 2), stride = row + 7;
+            for (unsigned frame = 0; frame < 2; ++frame) {
+                std::vector<uint8_t> bytes(stride * height, 0xa5), back(bytes);
+                for (NSUInteger y = 0; y < height; ++y)
+                    for (NSUInteger x = 0; x < row; ++x)
+                        bytes[stride * y + x] = uint8_t(37 * x + 13 * y + 61 * frame);
+                [texture replaceRegion:region mipmapLevel:0 withBytes:bytes.data() bytesPerRow:stride];
+                const auto empty = run(queue, ^(id<MTLCommandBuffer> commands) {
+                    draw(commands, state, texture, plain, MTLLoadActionLoad, nil, 0);
+                    draw(commands, state, texture, plain, MTLLoadActionLoad, nil, 0);
+                });
+                expect(empty.size() == 2 && empty[0].sampledCount && empty[0].sampled[0] != empty[0].target &&
+                       empty[1].sampled[0] == empty[0].sampled[0] && empty[1].target == empty[0].target,
+                       "dm188 two loads reuse one companion without encoding", empty);
+                [texture getBytes:back.data() bytesPerRow:stride fromRegion:region mipmapLevel:0];
+                require(bytes == back, "dm188 exact matrix-less bytes after idle stores");
+            }
+            const auto mixed = run(queue, ^(id<MTLCommandBuffer> commands) {
+                draw(commands, state, texture, plain, MTLLoadActionLoad);
+                draw(commands, state, texture, plain, MTLLoadActionLoad, nil, 0);
+                draw(commands, state, texture, plain, MTLLoadActionClear, nil, 0);
+            });
+            expect(mixed.size() == 5 && mixed[1].target == mixed[0].target && mixed[2].target == mixed[0].sampled[0] &&
+                   mixed[3].target == mixed[0].target && mixed[4].target == mixed[2].target,
+                   "dm188 only the drawn and cleared encoders store", mixed);
+        }
+    }
+
     // The matrix a descriptor leaves at 0, from the surface's fourcc and IOSurfaceYCbCrMatrix value.
     struct Matrix { uint32_t code; NSString* name; NSUInteger expected; };
     for (const auto& [code, name, expected] : {Matrix{'420v', nil, 5}, {'420f', nil, 6}, {'420v', @"ITU_R_709_2", 7},
