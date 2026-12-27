@@ -131,7 +131,7 @@ std::vector<uint32_t> computeProgram(Mapping& buffer, uint32_t tag = computeTag)
     std::ranges::copy(piano::a830::render::stream_registers(), std::back_inserter(preamble));
     const auto update = SP_UPDATE_CNTL(A8XX, .cs_state = true);
     appendRegister(preamble, update.reg, {static_cast<uint32_t>(update.value)});
-    preamble.insert(preamble.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0),
+    preamble.insert(preamble.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_WAIT_FOR_ME, 0),
         pm4_pkt7_hdr(CP_SET_DRAW_STATE, 3), CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0,
         pm4_pkt7_hdr(CP_SET_AMBLE, 3), 0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE),
         pm4_pkt7_hdr(CP_SET_AMBLE, 3), 0, 0, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE)});
