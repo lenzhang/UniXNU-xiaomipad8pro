@@ -12,13 +12,14 @@ using namespace pianovideo;
 static unsigned checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL %d: %s\n", __LINE__, #x); } } while (0)
 
-// Two tile columns and rows with dependent slice segments enabled.
-static Bytes tiled(const Fixture &f, unsigned width = 0, unsigned height = 0) {
+// Uniform grid, or two columns and rows with explicit first width and height.
+static Bytes tiled(const Fixture &f, unsigned width = 0, unsigned height = 0,
+                   unsigned columns = 2, unsigned rows = 2) {
   Writer p;
   p.ue(0); p.ue(0); p.put(1, 1); p.put(0, 6);
   p.ue(0); p.ue(0); p.se(0); p.put(0, 3); p.se(0); p.se(0); p.put(0, 4);
   p.put(1, 1); p.put(0, 1); // tiles, no WPP
-  p.ue(1); p.ue(1); p.put(!width, 1);
+  p.ue(columns - 1); p.ue(rows - 1); p.put(!width, 1);
   if (width) { p.ue(width - 1); p.ue(height - 1); }
   p.put(0, 5); p.ue(0); p.put(0, 2); p.end();
   Bytes hvcc(f.hvcc.begin(), f.hvcc.begin() + 23);
@@ -85,7 +86,7 @@ static void roundTrip(const codec::Config &c, const Bytes &au, unsigned slices, 
     const unsigned skip = prepend ? 0 : c.parameterBytes();
     const auto n = codec::normalize(au.data(), au.size(), out.data(), cap, c, prepend);
     CHECK(n == cap - skip && std::equal(expected.begin() + skip, expected.end(), out.begin()));
-    CHECK(out[cap] == 0xa5);
+    CHECK(out[cap - skip] == 0xa5);
     CHECK(codec::normalized(out.data(), n, c, &pic, cap) && pic.idr && pic.decodeFrames == 1);
   }
 }
@@ -163,6 +164,18 @@ static void entryTable() {
   reject(c, unit(segment(h, 0, false, 1, 33)));
   reject(c, unit(segment(h, 0, false, 1, 32, UINT32_MAX, 2)));
   roundTrip(c, unit(segment(h, 0, false, 2, 32, 0, 3)), 1);
+
+  // Exercise both last internal boundaries, including uneven division of
+  // 128 by 20 and 68 by 22. Start a second segment one CTB row into each tile.
+  const auto grid = tiled(f, 0, 0, 20, 22);
+  assert(codec::parseHevc(grid.data(), grid.size(), c));
+  Bytes tiles;
+  for (unsigned y = 0; y < 22; ++y) for (unsigned x = 0; x < 20; ++x) {
+    const unsigned start = (y * 68 / 22) * 128 + x * 128 / 20;
+    append(tiles, segment(h, start));
+    append(tiles, segment(h, start + 128, true));
+  }
+  roundTrip(c, tiles, 880);
 }
 
 int main() {
