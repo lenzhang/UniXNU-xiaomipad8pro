@@ -141,16 +141,20 @@ unsigned positive_number(std::string_view arg)
 
 int compile_command(std::span<char*> args)
 {
+    /* What MLX's and MPS's dispatches get: DirectCommands.inc asks for it where every threadgroup is whole. */
+    const bool full = !args.empty() && std::string_view(args.back()) == "--full-threadgroups";
+    if (full)
+        args = args.first(args.size() - 1);
     if (args.size() != 5 &&
         (args.size() != 7 || std::string_view(args[5]) != "--emit-spirv"))
         throw std::invalid_argument("--compile requires INPUT ENTRY LOCAL_X LOCAL_Y LOCAL_Z "
-                                    "[--emit-spirv OUTPUT]");
+                                    "[--emit-spirv OUTPUT] [--full-threadgroups]");
     Engine engine(Backend::mock);
     std::vector<uint32_t> words;
     const auto pipeline = compile_file(engine, args[0], args[1],
                                        {positive_number(args[2]), positive_number(args[3]),
                                         positive_number(args[4])},
-                                       args.size() == 7 ? &words : nullptr);
+                                       args.size() == 7 ? &words : nullptr, full);
     if (args.size() == 7) {
         std::ofstream out(args[6], std::ios::binary);
         out.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
@@ -202,7 +206,7 @@ try {
         std::cerr << "usage: piano-direct-metal-compute --mock|--native SPIRV_FIXTURES\n"
                      "       piano-direct-metal-compute [--mock|--native] [--silicon-verify] [--bench]"
                      " [--iterations N] [FIXTURES]\n"
-                     "       piano-direct-metal-compute --compile INPUT ENTRY X Y Z [--emit-spirv OUTPUT]\n";
+                     "       piano-direct-metal-compute --compile INPUT ENTRY X Y Z [--emit-spirv OUTPUT] [--full-threadgroups]\n";
         return 2;
     }
     if (fixtures.empty())

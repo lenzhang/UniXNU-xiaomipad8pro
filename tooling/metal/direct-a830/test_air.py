@@ -38,6 +38,8 @@ def compile_fixture(runner, validator, source, entry, local, shared, addressing)
         output = Path(work) / "air.spv"
         env = dict(os.environ, TMPDIR=work)
         stdout = run([runner, "--compile", source, entry, *local, "--emit-spirv", output], env=env)
+        whole = run([runner, "--compile", source, entry, *local, "--full-threadgroups"], env=env)
+        assert "binary_bytes=" in whole
         assert f"addressing={addressing}" in stdout
         assert f"local={'x'.join(local)}" in stdout
         assert f"shared_bytes={shared} " in stdout

@@ -71,8 +71,11 @@ void run_xcrun(std::vector<std::string> command)
 } // namespace
 
 Pipeline compile_file(Engine& engine, const fs::path& path, std::string_view entry, Size threads,
-                      std::vector<uint32_t>* translated_spirv)
+                      std::vector<uint32_t>* translated_spirv, bool full_threadgroups)
 {
+    const auto compile_air = [&](const std::vector<std::byte>& air) {
+        return engine.compile_linked_air(air, entry, threads, {}, {}, translated_spirv, full_threadgroups);
+    };
     const auto extension = path.extension();
     if (extension == ".spv") {
         auto words = read_spirv(path);
@@ -82,7 +85,7 @@ Pipeline compile_file(Engine& engine, const fs::path& path, std::string_view ent
         return pipeline;
     }
     if (extension == ".air" || extension == ".metallib")
-        return engine.compile_air(read_air(path), entry, threads, translated_spirv);
+        return compile_air(read_air(path));
     if (extension != ".metal")
         throw std::invalid_argument("expected .metal, .metallib, .air or .spv input");
 
@@ -92,7 +95,7 @@ Pipeline compile_file(Engine& engine, const fs::path& path, std::string_view ent
     run_xcrun({"xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-mmacosx-version-min=14.0",
                "-fno-fast-math", "-c", fs::absolute(path).string(), "-o", air});
     run_xcrun({"xcrun", "-sdk", "macosx", "metallib", air, "-o", library});
-    return engine.compile_air(read_air(library), entry, threads, translated_spirv);
+    return compile_air(read_air(library));
 }
 
 fs::path executable_directory()
