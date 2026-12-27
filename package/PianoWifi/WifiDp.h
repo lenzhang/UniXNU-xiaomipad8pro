@@ -234,6 +234,7 @@ struct Dp {
   bool rxContinuationReo = false, rxContinuationRel = false;
   DpRxMpdu rxMpduReo, rxMpduRel;   // each delivering ring's own, as the chains are
   uint32_t rxDeliveryBuffer = kRxRefillEntries;  // valid only during a REO/WBM Ethernet delivery
+  bool rxChecksumGood = false;                   // of the frame being delivered (dpRxChecksumGood), false between deliveries
 
   DpRingActivity &activity(DpMsiRing ring) { return ringActivity[unsigned(ring)]; }
 };
@@ -768,8 +769,10 @@ inline uint32_t dpTxRoom(Dp &dp)
 
 // The worker has already checked room. Prepare either a direct bus address or
 // the slot's bounce buffer before changing the head or taking ownership.
+// `checksum`: the stack left the frame's TCP or UDP checksum to the chip.
 template <class Prepare>
-inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, void *owner, Prepare prepare)
+inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, void *owner, Prepare prepare,
+                            bool checksum = false)
 {
   using namespace dpdetail;
   const uint32_t buffer = dp.txFree[dp.txFreeHead];
@@ -790,7 +793,7 @@ inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, v
   put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | cookie << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+  put32(e + 16, (length & 0xffffu) | (checksum ? kDpTclChecksums : 0));         // no offset, not to the firmware
   put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
@@ -960,6 +963,17 @@ struct RxBufferView {
   }
 };
 
+// The chip read a whole TCP or UDP packet and every checksum of it is right. Anything it did not read to the end (a fragment, an
+// extension header, another protocol) is the stack's to check.
+inline bool dpRxChecksumGood(const uint8_t *va)
+{
+  constexpr uint32_t ip = kRxDescIpv4 | kRxDescIpv6, l4 = kRxDescTcp | kRxDescUdp, read = kRxDescIpHeader | kRxDescL4Header;
+  const uint32_t info11 = get32(va + kRxDescInfo11), info13 = get32(va + kRxDescInfo13);
+  const uint32_t v = info11 & ip, p = info11 & l4;
+  return (v == kRxDescIpv4 || v == kRxDescIpv6) && (p == kRxDescTcp || p == kRxDescUdp) && (info11 & read) == read &&
+         !(info11 & (kRxDescIpFragment | kRxDescIpExtension)) && !(info13 & (kRxDescL4ChecksumBad | kRxDescIpChecksumBad));
+}
+
 // The addresses and the peer of the MPDU that begins with this buffer.
 inline void beginMpdu(DpRxMpdu &mpdu, const uint8_t *va)
 {
@@ -1058,7 +1072,9 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool 
       ++dp.st.rxEapol;
       dp.st.lastEapolLength = length;
     }
+    dp.rxChecksumGood = dpRxChecksumGood(va);
     deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+    dp.rxChecksumGood = false;
     return true;
   }
   return false;
@@ -1619,7 +1635,9 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
         } else {
           const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
           dp.rxDeliveryBuffer = index;
+          dp.rxChecksumGood = dpRxChecksumGood(va);
           deliverEn0(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+          dp.rxChecksumGood = false;
           dp.rxDeliveryBuffer = kRxRefillEntries;
           ++st.errEn0Reinjected;
         }

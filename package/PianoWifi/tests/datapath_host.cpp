@@ -5,6 +5,8 @@
 //   - a station transfer of lone and aggregated MSDUs, split over polls at any subframe, two rings interleaved, delivered by copy
 //     and by loan with the page allocator failing on and off: every payload whole (a hash of the stream) and in order, every page
 //     owned by one side at a time and returned once;
+//   - the checksum engines: asked for by the packet that needs one and by no other, and a received frame called good only when the
+//     chip read all of it;
 //   - transmit completions out of order, doubled, late after a stop, and late after their slot went to another packet.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. datapath_host.cpp
 #include "WifiDp.h"
@@ -13,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <random>
@@ -60,7 +63,7 @@ struct Msdu {
   uint32_t place = kLone, info13 = 0;
   const uint8_t *ra = kOwn;
   bool amsdu = false, done = true, continues = false;
-  uint32_t decap = kRxDecapEthernet;
+  uint32_t decap = kRxDecapEthernet, info11 = 0;
   uint16_t seq = 0;
 };
 
@@ -117,7 +120,7 @@ struct Rig {
     va[kRxDescInfo5] = uint8_t(info5);
     va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
     put(va + kRxDescInfo10, uint32_t(m.frame.size()));
-    put(va + kRxDescInfo11, m.decap << kRxDescDecapShift);
+    put(va + kRxDescInfo11, m.decap << kRxDescDecapShift | m.info11);
     put(va + kRxDescMpduInfo4, kRxDescFrameCtrlValid | kRxDescAddr1Valid | kRxDescAddr2Valid | kRxDescSeqCtrlValid);
     put(va + 196, first && (m.amsdu || m.place != kLone) ? 1u << 30 : 0);
     put(va + kRxDescMpduInfo3, kRxDescAstValid);
@@ -469,6 +472,43 @@ static void testTransfer(bool loans)
               (unsigned long long)received.value, lent, copied, polls, splits);
 }
 
+// ---- the checksum engines
+static void testChecksums()
+{
+  constexpr uint32_t v4 = 1u << 10, v6 = 1u << 11, tcp = 1u << 12, udp = 1u << 13, read = 1u << 19 | 1u << 21;
+  struct Case { uint32_t info11, info13; bool good; };
+  const Case cases[] = {
+    {v4 | tcp | read, 0, true}, {v4 | udp | read, 0, true}, {v6 | tcp | read, 0, true}, {v6 | udp | read, 0, true},
+    {v4 | tcp | read, 1u << 18, false}, {v4 | tcp | read, 1u << 19, false},   // a wrong checksum: the stack looks and counts
+    {v4 | udp | read | 1u << 14, 0, false}, {v6 | udp | read | 1u << 20, 0, false},
+    {v4 | tcp | 1u << 19, 0, false}, {v4 | tcp | 1u << 21, 0, false}, {v4 | read, 0, false}, {tcp | read, 0, false},
+    {v4 | v6 | tcp | read, 0, false}, {v4 | tcp | udp | read, 0, false}, {0, 0, false},
+  };
+  Rig rig;
+  size_t at = 0;
+  auto deliver = [&](uint32_t, const uint8_t *, uint32_t) {
+    CHECK(rig.dp.rxChecksumGood == cases[at++ % std::size(cases)].good);
+  };
+  for (const Case &c : cases) rig.reo({.frame = frameTo(kOwn, 60, 1), .info13 = c.info13, .info11 = c.info11});
+  for (const Case &c : cases) rig.release({.frame = frameTo(kOwn, 60, 1), .info13 = c.info13, .info11 = c.info11});
+  rig.poll(deliver);
+  CHECK(at == 2 * std::size(cases) && !rig.dp.rxChecksumGood);
+  // transmit: the five enables beside the length, on the packet's own descriptor only
+  Dp &dp = rig.dp;
+  dp.txFreePacket = [](void *) {};
+  const uint8_t bytes[64] = {};
+  auto stage = [&](bool checksum) {
+    CHECK(dpStageTxPacket(dp, 64, false, true, &rig, [&](DpTxBuf &b, uint32_t) { return dpCopyTxBounce(dp.txCache, b, bytes, 64); },
+                          checksum));
+  };
+  stage(true);
+  stage(false);
+  CHECK(dpStageTx(dp, bytes, 64));
+  const uint32_t want[] = {0x001f0040, 0x40, 0x40};
+  for (unsigned i = 0; i < 3; ++i) CHECK(dpdetail::get32(dp.tcl.va + i * dp.tcl.words * 4 + 16) == want[i]);
+  dpReleaseTxAfterFence(dp);
+}
+
 // ---- transmit: who owns a packet, and when
 static void testTransmit()
 {
@@ -583,6 +623,7 @@ int main()
 {
   testAmsduRules();
   testMonitorOther();
+  testChecksums();
   testTransfer(false);
   testTransfer(true);
   testTransmit();

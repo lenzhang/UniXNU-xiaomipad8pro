@@ -1225,6 +1225,9 @@ constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | 
 constexpr uint32_t kDpRbmSw0 = 5, kDpRbmSw1 = 6, kDpRbmIdleDescDev0 = 1;
 constexpr uint32_t kDpTclBankShift = 2, kDpTclCmdNumShift = 16, kDpTclVdevShift = 24, kDpTclTidShift = 4, kDpTclPmacShift = 9;
 constexpr uint32_t kDpTclTidOverwrite = 1u << 0, kDpTclToFw = 1u << 21, kDpTclCacheSetShift = 20;
+// The TCL's checksum engines, word 4: the IPv4 header 16, UDP over IPv4 17 and IPv6 18, TCP over IPv4 19 and IPv6 20. ath12k
+// turns on all five for a frame that asks for any (wifi7/dp_tx.c); the chip picks by the frame's own headers.
+constexpr uint32_t kDpTclChecksums = 0x1fu << 16;
 constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPdevShift = 11;
 // A WBM release entry (8 words, no cookie conversion): the buffer address info (the cookie in 31:12 of word 1, the manager in
 // 11:8), info0 the release source (2:0: 0 TQM, 1 receive DMA, 2 REO, 3 firmware, 4 software), the descriptor type (8:6), the
@@ -1279,6 +1282,13 @@ constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktH
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
 constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
+// What the chip's parser made of the frame's own headers: info11 IPv4 10, IPv6 11, TCP 12, UDP 13, a fragment 14, the IP header
+// read 19, an extension header 20, the TCP or UDP header read 21; info13 18 its TCP or UDP checksum is wrong, 19 the IPv4
+// header's is.
+constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 1u << 12, kRxDescUdp = 1u << 13,
+                   kRxDescIpFragment = 1u << 14, kRxDescIpHeader = 1u << 19, kRxDescIpExtension = 1u << 20,
+                   kRxDescL4Header = 1u << 21;
+constexpr uint32_t kRxDescL4ChecksumBad = 1u << 18, kRxDescIpChecksumBad = 1u << 19;
 // An A-MSDU's marks: info13 15 the chip's parser gave the MPDU up, 22 the subframe's DA or SA does not fit the MPDU's
 // addresses; mpdu_start info6 30 the MPDU's QoS control says A-MSDU (one with a single subframe too).
 constexpr uint32_t kRxDescParserError = 1u << 15, kRxDescAmsduAddrMismatch = 1u << 22, kRxDescAmsduPresent = 1u << 30;
