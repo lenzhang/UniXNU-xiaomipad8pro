@@ -38,7 +38,7 @@ def stage(board):
         inf.write_text(text.replace('MemoryMapLib.c', 'MemoryMapLib.c\n  PianoMemoryFdt.c', 1))
     # RamManagerDxe promotes holes in the descriptor map to conventional RAM
     # from SMEM. SEC already supplied every granted high run and eligible low page.
-    for path in [board / 'piano.fdf', *(board / 'Include').glob('*.inc')]:
+    for path in [*board.glob('*.fdf'), *(board / 'Include').glob('*.inc')]:
         text = path.read_text()
         staged = re.sub(r'(?im)^[ \t]*INF\s+[^\n]*?/RamManagerDxe\.inf\b[^\n]*\n', '', text)
         if staged != text:

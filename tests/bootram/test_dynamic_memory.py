@@ -130,10 +130,14 @@ def compile_host(root):
     (lib / 'MemoryMapLib.inf').write_text('[Sources]\n  MemoryMapLib.c\n')
     fdf = board / 'piano.fdf'
     fdf.write_text('  INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf\n  INF Other.inf\n')
+    include = board / 'Include'
+    include.mkdir()
+    dxe = include / 'DXE.inc'
+    dxe.write_text(fdf.read_text())
     stage = runpy.run_path(str(SOURCE / 'stage.py'))['stage']
     stage(board)
     stage(board)
-    assert fdf.read_text() == '  INF Other.inf\n'
+    assert fdf.read_text() == dxe.read_text() == '  INF Other.inf\n'
     assert (lib / 'MemoryMapLib.inf').read_text().count('PianoMemoryFdt.c') == 1
     # These functions are unchanged in 0007..0011. Compile their real definitions.
     patch = next((ROOT / 'firmware/patches/darwinboot').glob('0006-*')).read_text()
