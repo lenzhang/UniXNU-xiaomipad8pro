@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 16:10:00 +0800
+Subject: [PATCH] k27 0185: show the hung CPU's last suspend phase
+
+A retention level alone can also mean a rejected call followed by WFI.
+Publish the call boundary, raw return and fallback separately. Give
+each sleep iteration an entry number and show both a fresh timer arm
+and the local timer control state. The guard reads only saved memory.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1009,6 +1009,7 @@ ml_read_psci_conduit(void)
+ #include "piano_orderly_policy.h"
+ #include "piano_halt_cause_policy.h"
+ #include "piano_guard_dump.h"
++#include "piano_idle_phase.h"
+ static unsigned halt_owner;
+ static void piano_record_watchdog(unsigned holders);
+ static void (*halt_gpu)(void);
+@@ -1879,6 +1880,7 @@ extern volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
+
+ bool piano_hb_on;
+ static struct piano_hb piano_hb[MAX_CPUS];
++static struct piano_idle_stamp piano_phase[MAX_CPUS];
+ static uint32_t piano_guard_nops[MAX_CPUS];      /* nop IPIs the guard sent each CPU */
+ static uint32_t piano_guard_ticks;               /* ticks that ran the CPU check */
+ static struct piano_guard_spmi_sample {
+@@ -1929,20 +1931,38 @@ piano_hb_idle_enter(cpu_data_t *cdp)
+ 	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	struct piano_idle_stamp *s = &piano_phase[cdp->cpu_number];
++	__atomic_store_n(&s->phase, PI_UPDATING, __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_RELEASE);
+ 	h->idle_at = mach_absolute_time();
+ 	h->idle_level = 0;
+ 	h->idle_param = 0;
+ 	h->flags &= (uint8_t)~PIANO_HB_FLAG_IDLE_PD;
+ 	h->idle_entries++;
+ 	h->in_idle = 1;
++	s->seq = h->idle_entries;
++	s->sleep = false;
++	piano_idle_publish(s, PI_ENTRY, 0);
+ }
+
+ /* piano_idle_do: the state this idle entry is about to enter (LEVEL 0: WFI; PARAM the PSCI power_state). */
+-void
+-piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down)
++struct piano_idle_stamp *
++piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down, bool sleep, bool armed)
+ {
+ 	if (!piano_hb_on || cdp->cpu_number >= MAX_CPUS) {
+-		return;
++		return NULL;
+ 	}
+ 	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	struct piano_idle_stamp *s = &piano_phase[cdp->cpu_number];
++	if (!h->in_idle) {  /* system sleep bypasses cpu_idle. No extra ISB for these ages. */
++		/* Invalidate the old return before changing either record. */
++		__atomic_store_n(&s->phase, PI_UPDATING, __ATOMIC_RELAXED);
++		__atomic_thread_fence(__ATOMIC_RELEASE);
++		h->idle_at = ml_get_speculative_timebase();
++		h->idle_entries++;
++		h->in_idle = 1;
++		s->seq = h->idle_entries;
++		s->sleep = sleep;
++		piano_idle_publish(s, PI_ENTRY, 0);
++	}
+ 	h->idle_level = (uint8_t)level;
+ 	h->idle_param = param;
+ 	if (power_down) {
+@@ -1950,11 +1970,9 @@ piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down)
+ 	} else {
+ 		h->flags &= (uint8_t)~PIANO_HB_FLAG_IDLE_PD;
+ 	}
+-	if (!h->in_idle) {   /* the suspend loops of 0062 enter piano_idle_do without cpu_idle */
+-		h->idle_at = mach_absolute_time();
+-		h->idle_entries++;
+-		h->in_idle = 1;
+-	}
++	s->armed = armed;
++	s->ctl = (uint8_t)__builtin_arm_rsr64("CNTV_CTL_EL0");
++	return s;
+ }
+
+ /* cpu_idle after the WFI, and the reset path of a power-down (piano_cpuidle_reset_resume). */
+@@ -1965,7 +1983,7 @@ piano_hb_idle_exit(cpu_data_t *cdp)
+ 		return;
+ 	}
+ 	struct piano_hb *h = &piano_hb[cdp->cpu_number];
+-	h->exit_at = mach_absolute_time();
++	h->exit_at = piano_phase[cdp->cpu_number].sleep ? ml_get_speculative_timebase() : mach_absolute_time();
+ 	h->in_idle = 0;
+ }
+
+@@ -2011,6 +2029,8 @@ piano_guard_dump(int stuck, uint64_t now_ms)
+ 	piano_hb_format_head(line, sizeof(line), stuck, PIANO_GUARD_QUIET_TICKS, now_ms, (uint64_t)vm_kernel_slide,
+ 	    ml_get_max_cpu_number() + 1);
+ 	piano_hb_line(line);
++	piano_idle_format_phase(line, sizeof(line), stuck, &piano_phase[stuck]);
++	piano_hb_line(line);
+ 	uint64_t nops = 0;
+ 	const int self = cpu_number();
+ 	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+diff --git a/osfmk/arm64/piano_idle_phase.h b/osfmk/arm64/piano_idle_phase.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/piano_idle_phase.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/* k27 0185. Only the local CPU publishes. The guard never waits for a writer. */
++#ifndef PIANO_IDLE_PHASE_H
++#define PIANO_IDLE_PHASE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++enum piano_idle_phase { PI_NONE, PI_UPDATING, PI_ENTRY, PI_WFI, PI_CALL, PI_RETURN, PI_ERROR_WFI };
++
++struct piano_idle_stamp {
++	int64_t rc;
++	uint32_t seq;
++	uint8_t phase, ctl;
++	bool sleep, armed;
++} __attribute__((aligned(64)));
++
++static inline void
++piano_idle_publish(struct piano_idle_stamp *s, enum piano_idle_phase phase, int64_t rc)
++{
++	if (!s) return;
++	if (phase == PI_RETURN) s->rc = rc;
++	__atomic_store_n(&s->phase, (uint8_t)phase, __ATOMIC_RELEASE);
++}
++
++static inline void
++piano_idle_format_phase(char *buf, unsigned size, int cpu, const struct piano_idle_stamp *s)
++{
++	unsigned phase = __atomic_load_n(&s->phase, __ATOMIC_ACQUIRE);
++	static const char *const names[] = {"never", "updating", "entry", "WFI", "before-CPU_SUSPEND", "returned", "error-WFI"};
++	char result[32] = "";
++	if (phase == PI_RETURN || phase == PI_ERROR_WFI)
++		snprintf(result, sizeof(result), " rc=%lld", (long long)s->rc);
++	/* CNTV_CTL_EL0.ENABLE and IMASK describe delivery independently of a fresh arm. */
++	snprintf(buf, size, "piano-boot-guard: dump: cpu %d HUNG: %s seq=%u phase=%s%s timer-armed=%s cntv=%s",
++	    cpu, s->sleep ? "sleep" : "idle", s->seq, names[phase], result,
++	    phase <= PI_ENTRY ? "?" : s->armed ? "yes" : "no",
++	    phase <= PI_ENTRY ? "?" : (s->ctl & 2) ? "masked" : (s->ctl & 1) ? "enabled" : "off");
++}
++#endif
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -65,6 +65,7 @@
+ #include <arm64/piano_rpmh_sleep_policy.h>   /* k27 0086 */
+ #include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
+ #include <arm64/piano_cpuidle_gate_policy.h>  /* k27 0140 */
++#include <arm64/piano_idle_phase.h>            /* k27 0185 */
+ #include <arm64/piano_guard_dump.h>            /* k27 0141 */
+ #include <arm64/piano_cpuidle_wake_policy.h>   /* k27 0150 */
+ #include <arm64/piano_cpuidle_prime_policy.h>  /* k27 0182 */
+@@ -488,7 +489,7 @@ piano_idle_pick(struct piano_idle_cpu *pc, int cpu, int max, uint64_t now, uint6
+  * level that was in force. ALLOW_PD: the idle loop only (a power-down comes back through cpu_idle_exit, into the idle thread).
+  */
+ static int
+-piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0, bool allow_pd)
++piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t power_state, uint64_t t0, bool allow_pd, bool armed)
+ {
+ 	const int cpu = cdp->cpu_number;
+ 	if (level > 0) {
+@@ -505,15 +506,22 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			pc->pd_pending = 1;
+ 			__builtin_arm_dsb(DSB_SY);
+ 		}
+-		piano_hb_idle_state(cdp, level, param, (param & PIANO_PM_POWER_DOWN) != 0);   /* k27 0141: the guard's dump */
++		struct piano_idle_stamp *stamp = piano_hb_idle_state(cdp, level, param,
++		    (param & PIANO_PM_POWER_DOWN) != 0, !allow_pd, armed);
+ 		uint64_t called = piano_counter();
++		piano_idle_publish(stamp, PI_CALL, 0);
+ 		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
++		piano_idle_publish(stamp, PI_RETURN, r);
+ 		if (r == PSCI_E_DENIED && level >= 2) {
+ 			/* OSI: a CPU of the domain was not suspended after all; this CPU's own state instead */
+ 			pc->denied[level]++;
+ 			level = 1;
++			param = pc->table[1].param;
++			stamp = piano_hb_idle_state(cdp, level, param, false, !allow_pd, armed);
+ 			called = piano_counter();
+-			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, pc->table[1].param, piano_resume_pa, (uint64_t)cpu);
++			piano_idle_publish(stamp, PI_CALL, 0);
++			r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
++			piano_idle_publish(stamp, PI_RETURN, r);
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ 		/* Both the OSI retry and ordinary retention return here. */
+@@ -527,6 +535,7 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			if (r == PSCI_E_INVALID && ++pc->consecutive[level] >= 16) {
+ 				pc->disabled[level] = 1;
+ 			}
++			piano_idle_publish(stamp, PI_ERROR_WFI, r);
+ 			__builtin_arm_dsb(DSB_SY);
+ 			__builtin_arm_wfi();
+ 			level = 0;
+@@ -543,13 +552,14 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			pc->quick[level] = 0;
+ 		}
+ 	} else {
+-		piano_hb_idle_state(cdp, 0, 0, false);   /* k27 0141 */
++		piano_idle_publish(piano_hb_idle_state(cdp, 0, 0, false, !allow_pd, armed), PI_WFI, 0);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
+ 	pc->entries[level]++;
+ 	if (!allow_pd) {
+ 		pc->slept[level]++;      /* k27 0182 */
++		piano_hb_idle_exit(cdp); /* pair each park or poll iteration with its own entry */
+ 	}
+ 	pc->ticks[level] += piano_counter() - t0;
+ 	return level;
+@@ -623,7 +633,7 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 		}
+ 	}
+ 	const uint64_t slept_from = mach_absolute_time();
+-	(void)piano_idle_do(cdp, pc, level, param, t0, true);
++	(void)piano_idle_do(cdp, pc, level, param, t0, true, ceiling != 0);
+ 	const uint64_t back = mach_absolute_time();
+ 	switch (piano_iw_ceiling_outcome(ceiling, back - slept_from, ceiling != 0 && piano_iw_work_waiting(cdp))) {
+ 	case PIANO_IW_CEIL_RESCUED:
+@@ -1523,7 +1533,7 @@ piano_park_here(int cpu)
+ 		}
+ 		uint32_t param = 0;
+ 		int level = piano_idle_pick(pc, cpu, piano_park_level, mach_absolute_time(), UINT64_MAX, &param);
+-		(void)piano_idle_do(cdp, pc, level, param, piano_counter(), false);
++		(void)piano_idle_do(cdp, pc, level, param, piano_counter(), false, false);
+ 		if (piano_park_release) {
+ 			break;
+ 		}
+@@ -1753,7 +1763,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		if (l == 3) {
+ 			piano_sleep_last_ss3_asked++;   /* k27 0086 */
+ 		}
+-		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false);
++		(void)piano_idle_do(cdp, pc, l, param, piano_counter(), false, true);
+ 		uint32_t id = piano_take_pending(ipi);
+ 		if (id == PIANO_INTID_VTIMER) {
+ 			piano_sleep_last_polls++;
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -29,7 +29,7 @@ struct piano_hb_gate_view;
+ extern bool piano_hb_on;
+ void piano_hb_sgi(cpu_data_t *cdp);
+ void piano_hb_idle_enter(cpu_data_t *cdp);
+-void piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down);
++struct piano_idle_stamp *piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down, bool sleep, bool armed);
+ void piano_hb_idle_exit(cpu_data_t *cdp);
+ void piano_cpuidle_gate_view(struct piano_hb_gate_view *view);
+ #endif /* MACH_KERNEL_PRIVATE */
