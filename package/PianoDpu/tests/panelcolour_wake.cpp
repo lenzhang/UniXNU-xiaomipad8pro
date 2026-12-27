@@ -17,10 +17,10 @@ constexpr uint64_t ref[9] = {one, 0, 0, 0, one, 0, 0, 0, one};
 constexpr uint64_t warm[9] = {one, 0, 0, 0, one, 0, 0, 0, one / 2};
 constexpr uint64_t blank[9]{};
 
-void compare(model::Dpu &io, const PanelPcc &wanted)
+void compare(model::Dpu &io, const PanelColour &wanted)
 {
-  PanelPcc read;
-  CHECK(capturePanelPcc(io, readPath(io), read) && same(read, wanted));
+  PanelColour read;
+  CHECK(captureColour(io, readPath(io), read) && same(read, wanted));
   CHECK(!io.ctlFlush);
   for (unsigned d = 0; d < 2; ++d) {
     CHECK(io.pccActive[d][0] == unsigned(wanted.dspp[d].enabled));
@@ -44,9 +44,9 @@ void cycle(unsigned hz, bool stop)
       io.pccShadow[d][word] = io.pccActive[d][word] = d ? 0x7000 : 0x1234;
     }
   }
-  PanelPcc base;
-  CHECK(capturePanelPcc(io, path, base));
-  PanelPcc last = base;
+  PanelColour base;
+  CHECK(captureColour(io, path, base));
+  PanelColour last = base;
   NightShift night;
   State profile;
   bool approx = false;
@@ -110,12 +110,51 @@ void cycle(unsigned hz, bool stop)
   CHECK(!applyPanelColour(io, live, base, last, false, 60000).attempted);
 }
 
+void mixers()
+{
+  for (unsigned mask : {1u, 3u, 12u, 15u}) {
+    auto io = model::modeSwitchFixture();
+    io.regs[ctlReg(0, kCtlLayerActive)] = mask;
+    const auto path = readPath(io);
+    PanelColour base;
+    CHECK(captureColour(io, path, base) && base.mask == mask);
+    const auto next = panelPrograms(base, {}, diagonal(kOne, kOne, kOne / 2));
+    auto last = base;
+    CHECK(applyPanelColour(io, path, next, last, false, 60000).result.ok);
+    CHECK(m::replayModePcc(io, path, last, 60000) == m::ColorReplay::verified);
+    for (unsigned d = 0; d < kDsppCount; ++d) {
+      const bool used = mask & (1u << d);
+      CHECK(io.pccActive[d][12] == (used ? 0x4000u : 0u));
+      CHECK(io.storesTo(pccReg(d, 0)) == (used ? 2u : 0u));
+    }
+    auto changed = path;
+    changed.dspps = changed.lms = mask ^ 1;
+    const auto stores = io.stores.size();
+    CHECK(!applyPanelColour(io, changed, next, last, true, 60000).attempted);
+    CHECK(m::replayModePcc(io, changed, last, 60000) == m::ColorReplay::unverified);
+    CHECK(io.stores.size() == stores);
+    if (mask & 8) {
+      auto high = next;
+      high.dspp[3].words.w[2][2] = 0x4100;
+      io.dropStore = pccReg(3, kPccCoef[2][2]);
+      io.dropValue = 0x4100;
+      io.dropCount = 1;
+      const auto r = applyPanelColour(io, path, high, last, false, 60000);
+      CHECK(r.attempted && !r.result.ok && r.restored && same(next, last));
+      CHECK(io.pccActive[3][12] == 0x4000);
+    }
+    changed = path;
+    changed.lms |= 16;
+    CHECK(!captureColour(io, changed, last) && same(last, next));
+  }
+}
+
 void recovery()
 {
   auto io = model::modeSwitchFixture();
   const auto path = readPath(io);
-  PanelPcc last;
-  CHECK(capturePanelPcc(io, path, last));
+  PanelColour last;
+  CHECK(captureColour(io, path, last));
   const auto saved = last;
   NightShift night;
   night.setCorrection(kOne / 2);
@@ -144,6 +183,7 @@ int main()
 {
   for (auto t : m::kPanelModes)
     for (bool stop : {false, true}) cycle(t.hz, stop);
+  mixers();
   recovery();
   std::printf("panelcolour wake: 14 cycles, %u checks passed\n", checks);
 }

@@ -75,10 +75,10 @@ struct Options {
 enum class ColorReplay { verified, restored, unverified };
 inline ColorReplay noColorReplay() { return ColorReplay::verified; }
 
-template <class Io>
-ColorReplay replayModePcc(Io &io, const LivePath &path, const pcc::PanelPcc &last, uint32_t timeoutUs)
+template <class Io, class Colour>
+ColorReplay replayModePcc(Io &io, const LivePath &path, const Colour &last, uint32_t timeoutUs)
 {
-  if (!path.ok || path.ctl < 0 || path.dspps != pcc::kPanelDspps || io.rd(ctlReg(unsigned(path.ctl), kCtlFlush)))
+  if (!pcc::colourRoute(path, pcc::activeMask(last)) || io.rd(ctlReg(unsigned(path.ctl), kCtlFlush)))
     return ColorReplay::unverified;
   timeoutUs = pcc::latchBudget(path, timeoutUs);
   if (pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok) return ColorReplay::verified;
