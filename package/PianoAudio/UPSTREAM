@@ -113,11 +113,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent, copied byte for byte but fo
     a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe): FatVolume.{c,h}.
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): SmmuStream.h, the
     namespace changed.
-  package/PianoKeyboard/BitI2c.h (sha256 c63c87803997d89a4a09be877d7f04712e5d02e3d00bae30f41bb288beb76767): BitI2c.h, the namespace and
-    the include guard changed; SCL polled every 1 us after its release instead of 5; SDA held for half of SCL's low phase before it
-    moves (hold, setup), as Linux (UniXNU linux-sm8750-piano, 7.4-rc2) drivers/i2c/algos/i2c-algo-bit.c splits it (scllo, setsda; facts only).
-  package/PianoBacklight/PianoBacklight.cpp: the open-drain line functions and the pins given back after each burst (re-written in
-    AudioBoard.cpp); package/PianoSensors/PianoSensors.cpp: the ESP read through NativeUfs, the slice mapped write-combined and
+  package/PianoSensors/PianoSensors.cpp: the ESP read through NativeUfs, the slice mapped write-combined and
     zeroed with 8-byte stores, the four exact stream ids of a masked DT entry (re-written).
 
 UniXNU-sheng (main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af), BSD-2-Clause-Patent, facts only: package/AudioProbe.cpp (sha256
@@ -218,3 +214,14 @@ BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
 New code: AudioDisplayHost.h, PianoAudioDisplay.cpp, tests/dp_sound_host.cpp, tests/dp_sound_play_host.cpp.
 Facts from the owner's own copies (read as data): the stock Mi ACDB's graph for DEVICE_RX 0xa2000006 ends in module 0x07001069; the
   stock resource manager runs DISPLAY_PORT-RX-0 with two channels of 24 bits. No ACDB byte is in this repository.
+
+Amplifier control transport (GeniI2c.h, AudioBoard.cpp, tests/amp_bus_host.cpp, 2026-12-27).
+  Linux yzddmr6/linux-sm8750-piano 51d28211803b (GPL-2.0, hardware facts only):
+  arch/arm64/boot/dts/qcom/sm8750.dtsi and sm8750-xiaomi-piano.dts, drivers/pinctrl/qcom/pinctrl-sm8750.c
+  for the master hub, SE0, addresses and pads. drivers/clk/qcom/{gcc-sm8750,clk-rcg2,clk-branch}.c for XO, votes and waits.
+  drivers/interconnect/qcom/{sm8750,bcm-voter,icc-rpmh}.c for paths, scales and vote fields.
+  drivers/i2c/busses/i2c-qcom-geni.c, drivers/soc/qcom/qcom-geni-se.c and include/linux/soc/qcom/geni-se.h
+  for the FIFO, packing, 19.2 MHz Fast-mode counters, command status, byte count and stretch budget.
+  In this repository at d19df5865, PianoDp/DpSm8750.cpp (DIO4485 FIFO command, abort and STOP),
+  PianoTouch/PianoTouch.cpp (shared GCC vote lock), PianoPower/PianoAdsp.cpp (cmd-db and DRV-2 mapping).
+  PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h (MIT) supplies the linked vote and cmd-db interfaces.
