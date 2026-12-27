@@ -41,7 +41,7 @@ def main():
     *display, swap_begin = methods(
         'package/NativeGopDisplay/NativeGopDisplay.cpp',
         ['bool NativeGopDisplay::vblankArm', 'void NativeGopDisplay::vblankTick',
-         'void NativeGopDisplay::vblankIrqFired', 'bool NativeGopDisplay::deferTimedPresent',
+         'void NativeGopDisplay::vblankIrqFired', 'void __attribute__((noinline)) NativeGopDisplay::traceVsync', 'bool NativeGopDisplay::deferTimedPresent',
          'void NativeGopDisplay::vblFired', 'void NativeGopDisplay::publishDisplayPower',
          'IOReturn NativeGopDisplay::swap_complete_gated', 'void NativeGopDisplay::swapEdge_gated',
          'void NativeGopDisplay::completeDisplaySwap_gated',

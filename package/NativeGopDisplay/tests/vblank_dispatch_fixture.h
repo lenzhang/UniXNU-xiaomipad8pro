@@ -3,6 +3,7 @@
 #include "../GopInFlight.h"
 
 #include "../GopCompose.h"
+#include "../GopFrameTrace.h"
 #include "../GopModes.h"
 #include "../GopRefresh.h"
 #include "../GopSubmitDiagnostics.h"
@@ -198,6 +199,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
         bool completingCursor = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
+        uint64_t vsyncStamp = 0;
     } swapState, *fSwapTimeline = &swapState;
     bool dpDisconnected = true;
     IOTimerEventSource timer;
@@ -268,6 +270,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     bool cursorVblankEligible() const;
     bool vblankArm(bool, bool = false);
     void vblankTick(bool);
+    bool tracedPanel() const { return !fExternal && !fPhysical; }
+    void traceVsync();
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
     static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
     static void vblFired(OSObject *, IOTimerEventSource *);

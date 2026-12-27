@@ -50,6 +50,7 @@ struct DisplayQueue {
 };
 
 Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID = 0);
+uint32_t newest();   // the frame timeline's: the newest hold a swap submitted now waits for (0: none)
 Stats snapshot(unsigned *outstanding, Incident (*recent)[kRecentHolds] = nullptr);
 void registerQueue(DisplayQueue &, IOWorkLoop *, OSObject *, IOInterruptEventSource *, DisplayQueue::Drop);
 void unregisterQueue(DisplayQueue &);

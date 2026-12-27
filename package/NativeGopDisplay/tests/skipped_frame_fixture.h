@@ -5,6 +5,7 @@
 #include "../GopBootCover.h"
 #include "../GopCompose.h"
 #include "../GopDirectScanout.h"
+#include "../GopFrameTrace.h"
 #include "../GopFence.h"
 #include "../GopLayerRoles.h"
 #include "../GopScale.h"
@@ -116,7 +117,9 @@ struct NativeGopDisplay {
         unsigned index;
         bool aborted = false;
     };
+    bool tracedPanel() const { return true; }
     struct SwapState {
+        goptrace::Shown shown;
         Job refresh, queued;
         gopcompose::ScanoutSource sources[2] = {};
         gopcompose::VideoInput underlay[gopcompose::kLayers];

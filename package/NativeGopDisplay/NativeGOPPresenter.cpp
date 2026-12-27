@@ -13,6 +13,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "GopFrameTrace.h"
 #include "NativeGOPPresenter.h"
 #include "../include/PianoTemporary.h"
 
@@ -508,6 +509,16 @@ Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID)
     return verdict;
 }
 
+uint32_t newest()
+{
+    if (!holdLock)
+        return 0;
+    IOLockLock(holdLock);
+    const uint64_t ticket = table.newest();
+    IOLockUnlock(holdLock);
+    return uint32_t(ticket);
+}
+
 Stats snapshot(unsigned *outstanding, Incident (*recent)[kRecentHolds])
 {
     if (!holdLock) {
@@ -569,6 +580,8 @@ IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outS
     IOLockLock(holdLock);
     if (taking) {
         hold.ticket = table.take(task, {mach_continuous_time(), mach_absolute_time()});
+        if (hold.ticket)
+            GOP_TRACE(true, kPianoTraceHoldTake, uint32_t(hold.ticket), table.outstanding(), 0);
     } else {
         if (failed)
             while (table.failure().until)
@@ -576,6 +589,7 @@ IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outS
         if (!table.finish(task, hold.ticket, {mach_continuous_time(), mach_absolute_time()})) {
             hold.ticket = 0;
         } else {
+            GOP_TRACE(true, kPianoTraceHoldEnd, uint32_t(hold.ticket & ~kFailedEnd), failed, uint32_t(table.oldest()));
             if (failed) {
                 const auto window = table.failure();
                 const auto through = queueSerial;
@@ -600,8 +614,11 @@ void dropTask(task_t task)
     if (!holdLock)
         return;
     IOLockLock(holdLock);
-    if (table.drop(task))
+    const uint64_t newest = table.newest();
+    if (table.drop(task)) {
+        GOP_TRACE(true, kPianoTraceHoldEnd, uint32_t(newest), 2, uint32_t(table.oldest()));
         kickLocked();
+    }
     IOLockUnlock(holdLock);
 }
 

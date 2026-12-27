@@ -28,6 +28,12 @@ def ordered(code, *markers):
 
 def main():
     display = source("package/NativeGopDisplay/NativeGopDisplay.cpp")
+    # The frame timeline's two points at the family's gate; test_gop_frame_trace.py runs the others.
+    ordered(display.split("IOReturn NativeGopDisplay::swap_submit(", 1)[1].split("\n}", 1)[0],
+            "kPianoTraceSwapSubmit, id, gophold::newest()", "IOMobileFramebufferLegacy::swap_submit(")
+    ordered(display.split("void NativeGopDisplay::prepareProgrammed(", 1)[1].split("\n}", 1)[0], "job.serial = ++fPipe.serial",
+            "kPianoTraceSwapProgram, at<uint32_t>(swap, kSwapID), job.fenced ? job.fence : 0, uint32_t(job.serial)",
+            "admitProgrammed(swap, change)")
     run_job = display.split("bool NativeGopDisplay::runJob(", 1)[1].split("bool NativeGopDisplay::directProducerReady(", 1)[0]
     ordered(run_job, "runCursorJob(", "if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered))",
             "if (!*flipped && plan.count)",

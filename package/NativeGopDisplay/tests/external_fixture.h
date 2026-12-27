@@ -361,6 +361,7 @@ struct NativeGopDisplay : OSObject {
   void powerDp(bool);
   bool runDpJob(const Job &, bool, bool);
   void vblankTick(bool);
+  void traceVsync() {}   // the frame timeline: test_gop_frame_trace.py
   bool vblankArm(bool, bool = false);
   static void vblFired(OSObject *, IOTimerEventSource *);
   IOReturn swap_begin_gated();

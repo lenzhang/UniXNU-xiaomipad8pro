@@ -5,6 +5,7 @@
 #include "../GopBootCover.h"
 #include "../GopCompose.h"
 #include "../GopDirectScanout.h"
+#include "../GopFrameTrace.h"
 #include "../GopScale.h"
 #include "../GopVideoPixels.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
@@ -100,7 +101,9 @@ struct NativeGopDisplay {
     struct BandWorker {
 #include "band_worker.inc"
     };
+    bool tracedPanel() const { return true; }
     struct SwapState {
+        goptrace::Shown shown;
         struct { bool enabled = false; uint64_t coveredUs = 0; } bootCover;
         uint64_t acquiredFence = 0, needFence = 0;
         bool needFenceExact = false, needStrictFence = false, conversionStale = false;

@@ -12,6 +12,8 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
            'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
+           'void NativeGopDisplay::traceFence(',
+           'void __attribute__((noinline)) NativeGopDisplay::traceShown(',
            'void NativeGopDisplay::invalidateCursorHoldImage(',
            'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
            'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',

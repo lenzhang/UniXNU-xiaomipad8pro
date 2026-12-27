@@ -5,6 +5,7 @@
 
 #include "../GopDisplayHold.h"
 #include "../GopFrameInfo.h"
+#include "../GopFrameTrace.h"
 #include "../GopSubmitDiagnostics.h"
 #include "../GopSwapInfo.h"
 #include "../GopSwapTickets.h"
@@ -124,6 +125,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     bool presentationOnline() const { return online; }
     void noteDpuActivity() {}
     IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
+    IOReturn waitForSwap(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int);
+    bool tracedPanel() const { return !fExternal && !fPhysical; }
 
     uint32_t fGpuFenceWaitMs = 1;
     uint64_t fDropped = 0;

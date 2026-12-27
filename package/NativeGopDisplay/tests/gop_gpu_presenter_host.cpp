@@ -125,7 +125,18 @@ static void testHolds(Fixture &f)
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnNoResources);
     CHECK(gophold::check(0, mach_continuous_time(), ~0ull) == gophold::Verdict::wait);
     gophold::unregisterQueue(externalQueue);
+    // The frame timeline: every swap submitted by now waits up to the newest of them, and one end tells that all have gone.
+    static uint64_t newest;
+    static unsigned dropped;
+    newest = gophold::newest();
+    CHECK(newest);
+    goptrace::sink = [](uint64_t, uint32_t kind, uint32_t a, uint32_t b, uint32_t c) {
+        CHECK(kind == kPianoTraceHoldEnd && a == newest && b == 2 && !c);
+        ++dropped;
+    };
     native_gop_handoff_closed(&f.owner);
+    goptrace::sink = nullptr;
+    CHECK(dropped == 1 && !gophold::newest());
     CHECK(panel.interrupts == 2 && external.interrupts == 1);
     unsigned outstanding = 99;
     const gophold::Stats stats = gophold::snapshot(&outstanding);

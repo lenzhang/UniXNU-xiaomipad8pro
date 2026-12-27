@@ -38,8 +38,8 @@ enum {
   kPianoTraceShown = 21,        // a: content, b: bit0 latched (else a completed copy), bit1 a new frame, bit2 the pointer changed,
                                 // bit3 the pointer's plane is flushed and not latched yet (the next vsync takes it);
                                 // c: the refresh period in ticks
-  kPianoTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
-  kPianoTraceSwapWait = 23,     // a: swap id, b: return code, c: kLastCompletedSwap (low 24 bits) | options << 24
+  kPianoTraceSwapStart = 22,    // a: swap id, b: return code, c: the swap completed last
+  kPianoTraceSwapWait = 23,     // a: swap id, b: return code, c: the swap completed last (low 24 bits) | options << 24
   kPianoTraceVsync = 24,        // at the interrupt. a: the vsyncs told so far, b: us since the one before, c: bit0 vblank armed, bit1 hw active
   kPianoTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | (total << 8)
   kPianoTraceHoldTake = 26,     // a: display hold ticket (WindowServer committed a frame whose GPU work is not submitted yet), b: holds now

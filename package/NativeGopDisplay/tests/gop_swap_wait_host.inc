@@ -1,4 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// The frame timeline has each wait with its answer, from the panel alone.
+static void testSwapWaitTimeline()
+{
+    static unsigned waits;
+    waits = 0;
+    goptrace::sink = [](uint64_t time, uint32_t kind, uint32_t a, uint32_t b, uint32_t c) {
+        assert(!time && kind == kPianoTraceSwapWait && a == 7 && b == uint32_t(kIOReturnSuccess) && c == (7u | 8u << 24));
+        ++waits;
+    };
+    for (bool external : {false, true}) {
+        NativeGopDisplay display;
+        display.fExternal = external;
+        display.familyResult = kIOReturnSuccess;   // the family answers an external display's wait
+        display.timeline.noteSubmit(7);
+        display.timeline.noteComplete(7);
+        display.lastCompleted = 7;
+        assert(!display.swap_wait(nullptr, 7, 8, 0));
+    }
+    assert(waits == 1);
+    goptrace::sink = nullptr;
+}
+
 static void testExpiredHoldReleasesBuffer()
 {
     NativeGopDisplay display;
@@ -309,6 +331,7 @@ int main()
             display.timeline.noteSubmit(id);
         assert(display.swap_wait(nullptr, early.id, gopswap::kSwapWaitNonBlocking, 0) == kIOReturnBusy);
     }
+    testSwapWaitTimeline();
     testAbortOrder();
     testFailedHoldUsesFamilyTimestamp();
     testFailedHoldDropsBothQueues();

@@ -191,6 +191,24 @@ public:
         return dropped;
     }
 
+    // The newest and the oldest hold a swap still waits for (0: none); an expired one only drops its swaps.
+    uint64_t newest() const
+    {
+        uint64_t ticket = 0;
+        for (const Entry &entry : fEntries)
+            if (entry.ticket > ticket && !entry.stale)
+                ticket = entry.ticket;
+        return ticket;
+    }
+    uint64_t oldest() const
+    {
+        uint64_t ticket = 0;
+        for (const Entry &entry : fEntries)
+            if (entry.ticket && !entry.stale && (!ticket || entry.ticket < ticket))
+                ticket = entry.ticket;
+        return ticket;
+    }
+
     unsigned outstanding() const
     {
         unsigned count = 0;
