@@ -6,8 +6,8 @@
 // only when IOKit's IOPMFeatureIsAvailable("HighPowerMode") is true on AC and on battery. For a model that is not on IOKit's own
 // list (Mac17,11 is not) that is true only if an IOService of class AppleSMC answers the SMC key 'MSHP' with the byte 1 through its
 // user client (IOKit.framework smcSupportsHPM -> _smcReadKey -> callSMCFunction; 27.3, read on the decoded shared cache). piano has no
-// SMC, so this answers that one key and says "not found" for every other key and command: nothing else is emulated, nothing is
-// stored, no write has an effect. It lists no keys: key by index is "past the last key" (0xb8) for every index, what Apple's driver
+// SMC. This endpoint also serves the ship-limit keys below and CHLS through PianoPower's worker.
+// It lists no keys: key by index is "past the last key" (0xb8) for every index, what Apple's driver
 // answers there. powerlog (PerfPowerServices, over libSMC) counts the index up until exactly that byte; any other answer, and a
 // refused open, keeps it counting for ever on a whole core.
 //
@@ -27,7 +27,7 @@
 //
 // The 27.3 charge-limit trio (the private evidence notes, AppleSmartBatteryManager's readShippingChargeLimitData /
 // writeShippingChargeLimitSystemStatus): 'BSEC' ui8 (bit0 ShipChargeLimitSupported | bit1 Enabled | bit2 Compliant, bit3 pending:
-// 0x7 engaged at the hold, 0x1 supported-off), 'BSCL' ui8 (ShipChargeLimitStatus: 1 off / 2 engaged; the one writable key: a write
+// 0x7 engaged at the hold, 0x1 supported-off), 'BSCL' ui8 (ShipChargeLimitStatus: 1 off / 2 engaged; the trio’s writable key: a write
 // is forwarded into PianoPower's validated, revision-checked charge-limit transaction, byte 1 off, anything else on at 80/75) and
 // 'BSEI' ui8 (ShipChargeLimitUiSoc, the applied stop SoC: answered only while the limit is engaged, never the byte 0). The keys
 // mirror PianoPower's applied state, read through its registry node before the call (the shared contract; no new user-client
@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "../PianoPower/SmcChargeLimit.h"
 
 namespace pianosmc {
 
@@ -95,6 +96,9 @@ struct ShipLimit {
   bool enabled = false;   // the limit is engaged ('BSCL' 2, 'BSEC' bit1)
   bool hold = false;      // at the hold ('BSEC' bit2 Compliant)
   uint8_t stop = 80;      // the applied stop SoC ('BSEI')
+  // One retained PianoPower property gives both bytes of the applied CHLS state.
+  pianopower::SmcChargeState chls{};
+  int (*writeChls)(void *user, unsigned percent, uint8_t flags) = nullptr;
   void *user = nullptr;                          // opaque, handed back to write()
   int (*write)(void *user, uint8_t byte) = nullptr;   // a 'BSCL' write (1 off, else on): 0 queued, nonzero refused
 };
@@ -113,7 +117,7 @@ struct Call {
   bool mshp = false;    // the MSHP byte was given (command 5) or its size (command 9)
   bool ship = false;    // a ship-limit trio key was given (answered, or a 'BSCL' write forwarded)
 };
-constexpr int kBadSize = -1;
+constexpr int kBadSize = -1, kUnsupportedCommand = -2;
 
 // Selector 2 echoes the input header for named keys. An exhausted index returns no key. Buffers may overlap. 'MSHP' is answered
 // exactly as before regardless of the state; the ship-limit trio only with config.shipLimit and a present state (a 'BSCL' write
@@ -133,6 +137,15 @@ inline Call answer(const Config &config, const ShipLimit &ship, const uint8_t *i
     memset(out, 0, outBytes);
     out[kCommandAt] = c.command;
     out[kResultAt] = c.result = kKeyIndexPastEnd;
+    return c;
+  }
+  if (c.key == pianopower::kSmcKeyChls && ship.writeChls) {
+    const pianopower::SmcEndpointArgs args = {kSelCall, in, uint32_t(inBytes), out, uint32_t(outBytes)};
+    const auto r = pianopower::smcEndpointCall(args, ship.chls.limit, ship.chls.flags);
+    if (r.status == pianopower::SmcCallStatus::Unsupported) c.ret = kUnsupportedCommand;
+    else if (r.status != pianopower::SmcCallStatus::Ok ||
+             (r.apply && ship.writeChls(ship.user, r.value.limit, r.value.flags))) c.ret = kBadSize;
+    else c.ship = true;
     return c;
   }
   const uint8_t dataByte = in[kBytesAt];   // before the echo: the buffers may overlap (an in-place call zeroes the data bytes)
