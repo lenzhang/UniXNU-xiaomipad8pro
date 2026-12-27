@@ -36,4 +36,5 @@ logged = re.search(r"^static bool panLogged.*$", source, re.M)
     between("if (fCycleDue && fCycleDue < next) next = fCycleDue;", "if (fPolicyOn && now + floorMs < next) next = now + floorMs;"))
 (out / "portcharge_fwset.inc").write_text(
     between("const PianoFwSet *fw = piano_fwset_active();", "\n}\n", False))
-(out / "portcharge_admission.inc").write_text(between("o.mippsRequired = ", ";"))
+last = re.search(r"^  if \(!gMippsKeys\.count && .*$", source, re.M)
+(out / "portcharge_admission.inc").write_text((last.group() + "\n" if last else "") + between("o.mippsRequired = ", ";"))

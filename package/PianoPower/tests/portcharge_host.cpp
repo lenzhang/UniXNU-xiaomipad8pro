@@ -41,6 +41,7 @@ const char *gCase = "";
 }
 #define CHECK(x) do {++gChecks; if (!(x)) {++gFailed; std::printf("FAIL %s: line %d: %s\n", gCase, __LINE__, #x);}} while (0)
 
+#include "ChargeBench.h"
 using namespace pianopower;
 
 // ---- the kernel's side
@@ -72,6 +73,7 @@ __attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
 
 struct Args {bool dpLive = false, mipps = true, reverseVbus = false, sourceLease = false; uint32_t ucsi = 0, writeMs = 3000;} gArgs;
 [[maybe_unused]] char gMippsText[200];
+[[maybe_unused]] PianoMippsKeys gMippsKeys;
 PianoMipps gMipps;
 bool gMippsActive;
 uint64_t gMippsDoneMs;
@@ -558,6 +560,53 @@ void lifecycle()
   CHECK(sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1 && sentPan(PIANO_MCA_PAN_ACK, 0).empty());
 }
 
+// ---- admission: what the firmware set and the source say, never a name
+void admissionArgs()
+{
+#include "portcharge_fwset.inc"
+}
+
+void admission()
+{
+  gCase = "admission by capability";
+  struct {bool mipps; unsigned keys; bool pump, required;} rows[] = {
+    {true, 2, true, true}, {true, 2, false, true}, {true, 0, true, true},     // unchanged: the exchange, or the pump's fresh proof
+    {true, 0, false, false}, {false, 0, false, false}, {false, 0, true, false}};
+  for (const auto &r : rows) {
+    CpSession session;
+    alignas(Sc8541) uint8_t driver[sizeof(Sc8541)];
+    gCpSess = r.pump ? &session : nullptr;
+    gCpHook = r.pump ? reinterpret_cast<Sc8541 *>(driver) : nullptr;   // only its presence is asked
+    struct {bool mippsRequired;} o{};
+    gArgs.mipps = r.mipps;
+    gMippsKeys.count = r.keys;
+#include "portcharge_admission.inc"
+    if (o.mippsRequired != r.required) std::printf("  MiPPS ids %u, keys %u, pump %u: vendor proof required %u\n", r.mipps, r.keys, r.pump, o.mippsRequired);
+    CHECK(o.mippsRequired == r.required);
+  }
+  gCpSess = nullptr; gCpHook = nullptr;
+  // What the answer means to a plain charger: the shipping policy against the model charger, no vendor exchange at all.
+  for (const auto &charger : {test::fixedOnly(), test::ppsBank()}) {
+    for (const bool required : {true, false}) {
+      test::Options opt;
+      opt.hv = charger.fixed9Object ? 1 : 2; opt.order = opt.caps = opt.stockTable = true;
+      test::Bench plain(charger, opt);
+      plain.link.cfg.mipps_required = required;
+      plain.m.pd_mipps = required;
+      const bool on = plain.untilOn();
+      std::printf("  plain %s, vendor proof %s: %s\n", charger.fixed9Object ? "9 V PD" : "PPS", required ? "awaited" : "not awaited", on ? "9 V" : "5 V");
+      CHECK(on == !required);
+    }
+  }
+  for (const char *name : {"os3", "noid"}) {
+    piano_fwset_use(name);
+    gArgs.mipps = true;
+    admissionArgs();
+    CHECK(gArgs.mipps == (piano_fwset_mipps(piano_fwset_active()) != 0));
+  }
+  piano_fwset_use("os3");
+  gMippsKeys.count = 0;
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -567,7 +616,7 @@ int main(int argc, char **argv)
     {"unanswered", unansweredPort}, {"ports", otherPorts}, {"foldback-pps", [] {foldback(PIANO_MCA_PPS, (9000u / 20) << 16 | 3000u / 50);}},
     {"foldback-icl", [] {foldback(PIANO_MCA_ICL, 1500);}}, {"foldback-lost", [] {foldback(PIANO_MCA_ICL, 1500, true);}}, {"cancelled", cancelled},
     {"queue", queueFull}, {"reverse", reverseHold},
-    {"lifecycle", lifecycle}};
+    {"lifecycle", lifecycle}, {"admission", admission}};
   for (const auto &c : cases) {
     if (!only.empty() && only != c.name) continue;
     const unsigned failed = gFailed;
