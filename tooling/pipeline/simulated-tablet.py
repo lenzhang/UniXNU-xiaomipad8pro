@@ -30,6 +30,8 @@ def simulate(name, args):
 
     if name == 'fastboot':
         if args[2] == 'devices':
+            if s.get('ram_resets') and s.get('ram'):
+                s.update(fastboot=True, ram=False)
             print(f'{args[1]}\tfastboot' if s['fastboot'] else '')
         elif args[2] == 'reboot' and s['fastboot'] and fault != 'stuck':
             boot(s['disk'], False)

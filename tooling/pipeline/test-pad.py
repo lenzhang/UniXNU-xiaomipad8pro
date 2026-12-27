@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""pad-smoke, pad-gate, pad-judge and pad-rollback against a simulated tablet (simulated-tablet.py)."""
+"""pad-smoke, pad-gate and pad-judge against a simulated tablet (simulated-tablet.py)."""
 import json
 import os
 import re
@@ -29,10 +29,8 @@ class Pad(unittest.TestCase):
             (top / 'rows.out').write_text('ROW INFO usb-shell-base: 20 answers, ms median 0.3 max\n')
             (top / 'secret').write_text('x')
             kit = top / 'kit'
-            (kit / 'inst-x/pad-side').mkdir(parents=True)
-            (kit / 'inst-x/rollback-userland/pad1').mkdir(parents=True)
-            for name in ('pad-side/revert-userland-kit.sh', *(f'rollback-userland/pad1/{n}' for n in ('apply-update.sh', 'install-rollback.sh', 'userland-update.tar'))):
-                (kit / 'inst-x' / name).write_text(name)
+            kit.mkdir()
+            (kit / 'inst-x').mkdir()
             (kit / 'manifest.json').write_text(json.dumps({'installed_predecessor': {'kernel': {'uuid': 'OLD'}, 'stage_sums_sha256': 'a' * 64}}))
             state = {'fault': fault, 'kernel': 'OLD', 'disk': 'OLD', 'ram': False, 'fastboot': False, 'session': 1, 'desktop': True,
                      'stage': 'b' * 64, 'starts': 3, 'events': [], **state}
@@ -40,7 +38,7 @@ class Pad(unittest.TestCase):
             env = {**os.environ, 'PAD_STATE': str(top / 'state.json'), 'PIPE_SIM': '1', 'PIPE_SERIAL': 'abcd1234', 'PIPE_LOCK_PID': '77', 'PIPE_PSSH': str(top / 'pssh'),
                    'PIPE_FASTBOOT': str(top / 'fastboot'), 'PIPE_CONSOLE': str(top / 'console'), 'PIPE_HIDLOGIN': str(top / 'login'),
                    'PIPE_UPGATE': str(top / 'upgate'), 'PIPE_SECRET': str(top / 'secret'), 'PIPE_ROWS': str(top / 'rows'), 'PIPE_ROW_BASE': str(top),
-                   'PIPE_CHAIN': str(top / 'chain'), 'PIPE_DESKTOP': str(state.get('desk', 1))}
+                   'PIPE_CHAIN': str(top / 'chain'), 'PIPE_DESKTOP': str(state.get('desk', 1)), 'PIPE_TRIAL': str(state.get('trial', 0))}
             done = subprocess.run(['bash', HERE / f'pad-{script}.sh', 'pad1', *(str(kit) if a == 'KIT' else a for a in args), str(top / 'out')],
                                   env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
             rows = top / 'out/rows.txt'
@@ -116,18 +114,172 @@ class After(Pad):
             with self.subTest(state):
                 self.assertEqual(result[0], want)
 
-    def test_rollback(self):
-        new = {'kernel': 'NEW', 'disk': 'NEW'}
-        code, events, _, out = self.run_pad('rollback', 'KIT', **new)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(events, ['to fastboot', 'chain rollback', 'boot OLD', 'spool', 'userland', 'boot OLD', 'login rollback'])
-        code, events, _, _ = self.run_pad('rollback', 'KIT', **new, stage='a' * 64)
-        self.assertEqual((code, events), (0, ['to fastboot', 'chain rollback', 'boot OLD', 'login rollback']), 'the same userland is left')
-        for fault, (code, _, _, out) in self.each(lambda fault: self.run_pad('rollback', 'KIT', fault=fault, **new), ('chain', 'stuck', 'no-bootloader')):
-            with self.subTest(fault):
-                self.assertEqual(code, 1)
-                self.assertIn('ROLLBACK RED', out)
 
+
+class Trial(Pad):
+    """PIPE_TRIAL=1: the 90 s RAM trial rows are boot, cpus and desktop only; the image resets itself to ABL."""
+    def trial(self, **more):
+        return self.run_pad('smoke', 'image', 'NEW', 'OLD', trial=1, ram_resets=1, **more)
+
+    def test_green(self):
+        code, events, rows, out = self.trial()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(events, ['to fastboot', 'boot NEW ram', 'login smoke', 'boot OLD', 'login back'])
+        self.assertEqual(set(rows), {'boot', 'cpus', 'desktop'})
+        self.assertEqual(set(rows.values()), {'PASS'})
+
+    def test_rows_are_desktop_and_8_cpus_only(self):
+        for fault, row in (('cpu', 'cpus'), ('no-desktop', 'desktop')):
+            code, _, rows, out = self.trial(fault=fault)
+            with self.subTest(fault):
+                self.assertEqual((code, rows[row]), (1, 'FAIL'), out)
+                self.assertEqual(set(rows), {'boot', 'cpus', 'desktop'})
+
+    def test_no_desktop_when_abi_changes(self):
+        code, _, rows, out = self.trial(desk=0)
+        self.assertEqual((code, rows['desktop']), (0, 'INFO'), out)
+
+
+class DirectInstall(unittest.TestCase):
+    """pad-install.sh when the tablet sits in ABL fastboot: matching serial installs through the chain's maint-session.py,
+    unreachable ssh with a different fastboot serial is refused before any write."""
+    UUID = '11111111-2222-3333-4444-555555555555'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='pad-install-')
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name)
+        for d in ('home/bin', 'bin', 'kit/scripts', 'kit/inst-s36p92', 'kit/ul-s36p92/live/staging/userland',
+                  'kit/metal/NativeAdrenoMetal6.bundle/Contents/MacOS', 'out'):
+            (self.top / d).mkdir(parents=True)
+        (self.top / 'home/bin/dwarfdump').write_text(f"#!/bin/sh\necho 'UUID: {self.UUID} (arm64) /x'\n")
+        (self.top / 'home/bin/dwarfdump').chmod(0o755)
+        (self.top / 'secret').write_text('x')
+        for name in ('KC-s36p92.bin', 'K-s36p92.macho', 'K-s36p92.macho.trustcache'):
+            (self.top / 'kit' / name).write_text(name)
+        (self.top / 'kit/manifest.json').write_text(json.dumps({'installed_predecessor': {'stage_sums_sha256': 'a' * 64}}))
+        (self.top / 'kit/scripts/plugin-name.py').write_text("print('NativeAdrenoMetal6.bundle')\n")
+        self.plugin = self.top / 'kit/metal/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal'
+        self.plugin.write_text('new plugin\n')
+        import hashlib
+        self.plugin_sha = hashlib.sha256(self.plugin.read_bytes()).hexdigest()
+        (self.top / 'kit/ul-s36p92/live/staging/userland/SHA256SUMS').write_text('c' * 64 + '  x\n')
+        subprocess.run(['tar', '-cf', str(self.top / 'kit/ul-s36p92/live/userland-update.tar'), '-C',
+                        str(self.top / 'kit/ul-s36p92/live/staging'), 'userland/SHA256SUMS'], check=True)
+        fastboot_py = """import os, sys
+args = sys.argv[1:]
+open(os.path.join(os.environ['STUB_TOP'], 'fastboot.log'), 'a').write(' '.join(args) + '\\n')
+ser = None
+if args and args[0] == '-s':
+    ser, args = args[1], args[2:]
+if args and args[0] == 'devices':
+    for d in filter(None, os.environ.get('FAKE_FB_DEVICES', '').split(',')):
+        if ser is None or d.lower() == ser.lower():
+            print(d + '\\tfastboot')
+sys.exit(0)
+"""
+        (self.top / 'bin/fastboot').write_text('#!' + sys.executable + '\n' + fastboot_py)
+        pssh_py = r"""import base64, json, os, re, sys
+top = os.environ['STUB_TOP']
+st_path = os.path.join(top, 'state.json')
+st = json.load(open(st_path))
+cmd = ' '.join(sys.argv[2:])
+open(os.path.join(top, 'pssh-' + ('disk' if st['mode'] == 'disk' else 'abl') + '.log'), 'a').write(cmd + '\n')
+if st['mode'] != 'disk':
+    sys.exit(255)
+m = re.search(r'echo (\S+) \| /usr/bin/base64 -D', cmd)
+if m:
+    sys.stdin.read()
+    cmd = base64.b64decode(m.group(1)).decode()
+if 'shutdown -r now' in cmd:
+    st['session'] = 's3' if st['session'] == 's2' else 's2'
+    json.dump(st, open(st_path, 'w'))
+elif '/usr/sbin/lsof' in cmd:
+    print('/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal')
+elif 'apply-update.sh' in cmd:
+    print('apply-update.sh: startup handoff complete (live: ok; files and stage both  x; see /state)')
+elif 'PianoMicNS' in cmd:
+    pass
+elif 'test "$(sysctl -n kern.uuid)"' in cmd and 'bootsessionuuid' in cmd:
+    print(st['session'])
+elif 'echo $(( $(date +%s)' in cmd:
+    print(200)
+elif 'pgrep -x WindowServer' in cmd:
+    print(1234)
+elif cmd.startswith('shasum -a 256 /private/var/ngpu'):
+    print(os.environ['KIT_NA_SHA'] + '  ' + cmd.split()[-1])
+elif cmd.startswith('umask 077; mktemp -d /private/tmp/piano-ul-s36p92'):
+    print('/private/tmp/piano-ul-s36p92.Ab12Cd34')
+elif cmd.startswith('tar -xpf - -C'):
+    sys.stdin.buffer.read()
+elif cmd.startswith('test "$(stat -f %u /dev/console)"'):
+    pass
+elif cmd.startswith('nohup /usr/bin/caffeinate') or cmd.startswith('test ! -e /Library'):
+    pass
+elif cmd == 'echo ok':
+    print('ok')
+sys.exit(0)
+"""
+        (self.top / 'bin/pssh').write_text('#!' + sys.executable + '\n' + pssh_py)
+        (self.top / 'bin/upgate').write_text('#!/bin/sh\necho "$@" >> "$STUB_TOP/upgate.log"\n')
+        (self.top / 'bin/console').write_text('#!/bin/sh\necho "$@" >> "$STUB_TOP/console.log"\n')
+        (self.top / 'bin/hidlogin').write_text('#!/bin/sh\necho "$@" >> "$STUB_TOP/hidlogin.log"\n')
+        (self.top / 'maint-session.py').write_text("import sys\nprint('maint-session ' + ' '.join(sys.argv[1:]))\n")
+        chain = """#!/bin/bash
+echo "$*" >> "$STUB_TOP/chain.log"
+if [[ $1 == install ]]; then
+    python3 "$STUB_TOP/maint-session.py" --serial "$PIPE_SERIAL" install >> "$STUB_TOP/chain.log"
+    python3 -c "import json, os; p=os.path.join(os.environ['STUB_TOP'], 'state.json'); s=json.load(open(p)); s['mode']='disk'; json.dump(s, open(p, 'w'))"
+fi
+if [[ $1 == verify ]]; then
+    echo "== verify pad1 TAG t boot deadbeef"
+    echo "-- cold reboot"
+fi
+exit 0
+"""
+        (self.top / 'bin/chain').write_text(chain)
+        for name in ('fastboot', 'pssh', 'upgate', 'console', 'hidlogin', 'chain'):
+            (self.top / 'bin' / name).chmod(0o755)
+        (self.top / 'state.json').write_text(json.dumps({'mode': 'abl', 'session': 's1'}))
+
+    def run_install(self, devices):
+        env = {**os.environ, 'HOME': str(self.top / 'home'), 'STUB_TOP': str(self.top),
+               'FAKE_FB_DEVICES': devices, 'KIT_NA_SHA': self.plugin_sha,
+               'PIPE_SERIAL': 'abcd1234', 'PIPE_LOCK_PID': '77', 'PIPE_SIM': '0',
+               'PIPE_PSSH': str(self.top / 'bin/pssh'), 'PIPE_FASTBOOT': str(self.top / 'bin/fastboot'),
+               'PIPE_CONSOLE': str(self.top / 'bin/console'), 'PIPE_HIDLOGIN': str(self.top / 'bin/hidlogin'),
+               'PIPE_UPGATE': str(self.top / 'bin/upgate'), 'PIPE_SECRET': str(self.top / 'secret'),
+               'PIPE_ROWS': str(self.top), 'PIPE_ROW_BASE': str(self.top), 'PIPE_CHAIN': str(self.top / 'bin/chain')}
+        done = subprocess.run(['bash', HERE / 'pad-install.sh', 'pad1', str(self.top / 'kit'), str(self.top / 'out')],
+                              env=env, cwd=self.top, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        def log(name):
+            p = self.top / name
+            return p.read_text() if p.is_file() else ''
+        return done.returncode, done.stdout + done.stderr, log
+
+    def test_matching_fastboot_serial_skips_ssh_park_and_installs_via_maint_session(self):
+        code, out, log = self.run_install('abcd1234')
+        self.assertEqual(code, 0, out)
+        self.assertIn('DISK INSTALL + VERIFY PASS', out)
+        self.assertIn('maint-session --serial abcd1234 install', log('chain.log'))
+        self.assertEqual(log('upgate.log'), '', 'no pre-park ssh gate')
+        self.assertNotIn('reset fastboot', log('console.log'), 'no console reset into fastboot')
+        self.assertEqual(log('pssh-abl.log').splitlines(), ['echo ok'], 'ssh was probed only to see it unreachable')
+        self.assertNotIn('pre-install', out)
+        fb = log('fastboot.log').splitlines()
+        self.assertFalse(any(w in line.split() for line in fb for w in ('flash', 'erase', 'set_active')), fb)
+
+    def test_ssh_unreachable_mismatched_fastboot_serial_is_refused_before_any_write(self):
+        for devices in ('deadbeef', 'aaaa1111,bbbb2222'):
+            with self.subTest(devices=devices):
+                for name in ('chain.log', 'fastboot.log', 'console.log', 'upgate.log', 'pssh-abl.log'):
+                    (self.top / name).unlink(missing_ok=True)
+                (self.top / 'state.json').write_text(json.dumps({'mode': 'abl', 'session': 's1'}))
+                code, out, log = self.run_install(devices)
+                self.assertEqual(code, 2, out)
+                self.assertIn('fastboot shows', out)
+                self.assertEqual(log('chain.log'), '', 'nothing was installed')
+                self.assertFalse(any(w in log('fastboot.log') for w in ('flash', 'erase', 'set_active')))
 
 if __name__ == '__main__':
     unittest.main()

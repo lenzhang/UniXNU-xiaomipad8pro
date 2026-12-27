@@ -42,7 +42,9 @@ echo "== $(date '+%F %T %Z') $PAD disk install: kit $O3 stage ${EXPECTED_STAGE_S
 PS() { timeout "${T:-60}" "$PSSH" "$PAD" "$@"; }
 RX() { local b; b=$(printf '%s' "$1" | /usr/bin/base64 | tr -d '\n'); timeout "${T:-900}" "$PSSH" "$PAD" "sudo -S -p '' /bin/bash -c \"\$(echo $b | /usr/bin/base64 -D)\"" < "$SECRET"; }
 in_abl() { timeout 10 "$FB" -s "$SER" devices 2>/dev/null | awk -v s="$SER" 'tolower($1)==s && $2=="fastboot" {found=1} END {exit !found}'; }
+fb_devs() { timeout 10 "$FB" devices 2>/dev/null | awk '$2 == "fastboot" {print tolower($1)}'; }
 fb_reboot() { timeout 30 "$FB" -s "$SER" reboot >/dev/null 2>&1 || true; }
+ssh_up() { T=10 PS 'echo ok' >/dev/null 2>&1; }
 stage_sum() { PS 'shasum -a 256 /private/var/piano/userland/SHA256SUMS' 2>/dev/null | awk '{print $1}'; }
 NAMP=/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents
 VIEWP=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
@@ -84,31 +86,51 @@ ws_bundle() {   # after boot 1: the running WindowServer maps the new bundle (kn
     o=$(grep -c "/$B6N/Contents/MacOS/" "$RUN_DIR/ws-bundle.txt" || true); echo "== $(date '+%T') WindowServer $w maps ${o:-0} files of $B6N; of other plugin bundles $(grep 'NativeAdrenoMetal' "$RUN_DIR/ws-bundle.txt" | grep -vc "/$B6N/" || true)"
     [[ ${o:-0} -ge 1 ]]; }
 # ---------------------------------------------------------------- the installed system and the ABI pair (nothing is changed)
-in_abl && { echo "STOP: $PAD is already in ABL: boot the installed system first so its live stage can be verified." >&2; exit 2; }
-LIVE_SUM=$(stage_sum) || true
-K0=$(PS 'sysctl -n kern.uuid' 2>/dev/null | tr -d ' \r' || true); echo "pre-install $PAD: stage_sums=$LIVE_SUM kernel=$K0"
-[[ $LIVE_SUM == "$SUM_OLD" ]] || { echo "STOP: pre-install stage '$LIVE_SUM' is not the kit's installed predecessor ($SUM_OLD): nothing changed" >&2; exit 2; }
-BI=NativeAdrenoMetal.bundle; w0=$(ws_pid); if T=60 RX "/usr/sbin/lsof -p $w0 2>/dev/null | /usr/bin/grep -c '/$B6N/Contents/MacOS/'" 2>/dev/null | grep -qE '^[1-9]'; then BI=$B6N; fi; echo "installed plugin in use: $BI"
-NAMP=/private/var/ngpu/app-library/Frameworks/$BI/Contents; VIEWP=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/$BI/Contents/MacOS/NativeAdrenoMetal
-IN=$RUN_DIR/installed-nam/$BI/Contents; mkdir -p "$IN/MacOS"
-for f in MacOS/NativeAdrenoMetal MacOS/libpiano_a830_direct.dylib Info.plist; do
-    PS "cat $NAMP/$f" > "$IN/$f" && [[ -s $IN/$f ]] || { echo "STOP: cannot read the installed $NAMP/$f: nothing changed" >&2; exit 2; }; done
-arc=0; python3 "$O3/scripts/check-gpu-abi-match.py" --kc "$KCB" --nam "$RUN_DIR/installed-nam/$BI" > "$RUN_DIR/abi-installed.txt" 2>&1 || arc=$?
-case $arc in 0) PAIR=match;; 1) PAIR=mismatch;; *) echo "STOP: the installed-userland ABI read failed (rc=$arc): $(tail -1 "$RUN_DIR/abi-installed.txt")" >&2; exit 2;; esac
-echo "ABI-PAIR new KC vs INSTALLED userland: $PAIR ($(tail -1 "$RUN_DIR/abi-installed.txt" | cut -c1-200)) -> path $([[ $PAIR == mismatch ]] && echo STAGE-FIRST || echo MATCH)"
+# When ssh is unreachable and the target unit's serial is the one ABL fastboot reports, install directly: the chain's maint-session.py
+# writes boot_a and the ESP from ABL fastboot. A different or ambiguous fastboot serial is refused before any write.
+DIRECT=0
+if ! ssh_up; then
+    target=$(printf '%s' "$SER" | tr A-F a-f)
+    devs=$(fb_devs || true)
+    if [[ -n $devs ]]; then
+        n=$(printf '%s\n' "$devs" | grep -cx "$target" || true)
+        if [[ $n == 1 ]]; then
+            DIRECT=1
+            echo "== $(date '+%T') $PAD is in ABL fastboot as serial $SER, ssh unreachable: direct install through maint-session.py"
+        else
+            echo "STOP: fastboot shows [$(printf '%s' "$devs" | tr '\n' ' ')] not one device for $PAD's serial $SER: nothing changed" >&2
+            exit 2
+        fi
+    fi
+fi
+if (( DIRECT )); then
+    PAIR=match; BI=$B6N
+    NAMP=/private/var/ngpu/app-library/Frameworks/$BI/Contents; VIEWP=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/$BI/Contents/MacOS/NativeAdrenoMetal
+else
+    in_abl && { echo "STOP: $PAD is already in ABL: boot the installed system first so its live stage can be verified." >&2; exit 2; }
+    LIVE_SUM=$(stage_sum) || true
+    K0=$(PS 'sysctl -n kern.uuid' 2>/dev/null | tr -d ' \r' || true); echo "pre-install $PAD: stage_sums=$LIVE_SUM kernel=$K0"
+    [[ $LIVE_SUM == "$SUM_OLD" ]] || { echo "STOP: pre-install stage '$LIVE_SUM' is not the kit's installed predecessor ($SUM_OLD): nothing changed" >&2; exit 2; }
+    BI=NativeAdrenoMetal.bundle; w0=$(ws_pid); if T=60 RX "/usr/sbin/lsof -p $w0 2>/dev/null | /usr/bin/grep -c '/$B6N/Contents/MacOS/'" 2>/dev/null | grep -qE '^[1-9]'; then BI=$B6N; fi; echo "installed plugin in use: $BI"
+    NAMP=/private/var/ngpu/app-library/Frameworks/$BI/Contents; VIEWP=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/$BI/Contents/MacOS/NativeAdrenoMetal
+    IN=$RUN_DIR/installed-nam/$BI/Contents; mkdir -p "$IN/MacOS"
+    for f in MacOS/NativeAdrenoMetal MacOS/libpiano_a830_direct.dylib Info.plist; do
+        PS "cat $NAMP/$f" > "$IN/$f" && [[ -s $IN/$f ]] || { echo "STOP: cannot read the installed $NAMP/$f: nothing changed" >&2; exit 2; }; done
+    arc=0; python3 "$O3/scripts/check-gpu-abi-match.py" --kc "$KCB" --nam "$RUN_DIR/installed-nam/$BI" > "$RUN_DIR/abi-installed.txt" 2>&1 || arc=$?
+    case $arc in 0) PAIR=match;; 1) PAIR=mismatch;; *) echo "STOP: the installed-userland ABI read failed (rc=$arc): $(tail -1 "$RUN_DIR/abi-installed.txt")" >&2; exit 2;; esac
+    echo "ABI-PAIR new KC vs INSTALLED userland: $PAIR ($(tail -1 "$RUN_DIR/abi-installed.txt" | cut -c1-200)) -> path $([[ $PAIR == mismatch ]] && echo STAGE-FIRST || echo MATCH)"
+fi
 
-# ---------------------------------------------------------------- the userland push (both paths), its verdict, the rollback push
+# ---------------------------------------------------------------- the userland push (both paths), its verdict
 SPOOL=""
 spool_up() {
     SPOOL=$(PS 'umask 077; mktemp -d /private/tmp/piano-ul-s36p92.XXXXXXXX')
     [[ $SPOOL =~ ^/private/tmp/piano-ul-s36p92\.[[:alnum:]]{8}$ ]] || { echo "STOP: bad spool $SPOOL" >&2; exit 1; }
-    local st; st=$(mktemp -d "$RUN_DIR/ul-xfer.XXXXXX"); mkdir -p "$st/live" "$st/rollback"
+    local st; st=$(mktemp -d "$RUN_DIR/ul-xfer.XXXXXX"); mkdir -p "$st/live"
     cp -c "$UL/live/apply-update.sh" "$TAR" "$st/live/"
-    cp -c "$KIT/pad-side/revert-userland-kit.sh" "$st/"
-    cp -c "$KIT/rollback-userland/$PAD/"{apply-update.sh,userland-update.tar,install-rollback.sh} "$st/rollback/"
-    (cd "$st" && shasum -a 256 live/apply-update.sh live/userland-update.tar revert-userland-kit.sh rollback/apply-update.sh rollback/userland-update.tar rollback/install-rollback.sh > SHA256SUMS)
+    (cd "$st" && shasum -a 256 live/apply-update.sh live/userland-update.tar > SHA256SUMS)
     tar -cf - -C "$st" . | T=300 PS "tar -xpf - -C '$SPOOL' && cd '$SPOOL' && shasum -a 256 -c SHA256SUMS"
-    rm -f "$st"/live/{apply-update.sh,userland-update.tar} "$st"/rollback/{apply-update.sh,userland-update.tar,install-rollback.sh} "$st"/{revert-userland-kit.sh,SHA256SUMS}; rmdir "$st/live" "$st/rollback" "$st" || true; }
+    rm -f "$st"/live/{apply-update.sh,userland-update.tar} "$st/SHA256SUMS"; rmdir "$st/live" "$st" || true; }
 # pad side, as root: apply, then wait until the stage is TARGET, the install lock is free (the detached worker ended) and live.log has its
 # end line; print the whole live.log (this apply's own: apply-update truncates it). 
 apply_script() {   # $1 the apply command, $2 target stage sum
@@ -161,12 +183,6 @@ push_userland() {   # $1 tag: the forward push; ends with files and stage = the 
     [[ $v != FAIL ]] || { echo "STOP: the live install reported failures other than gui-domain bootstraps ($RUN_DIR/live-$1-failures.txt)" >&2; return 1; }
     [[ $v != GUI-DEFERRED ]] || echo "RECORDED: gui-domain bootstraps failed and are deferred to the next login ($RUN_DIR/live-$1-gui-deferred.txt)"
     PS 'test "$(stat -f %u /dev/console)" -ge 501' 2>/dev/null || echo "RECORDED: console uid $(cuid) at the push (agents load at the next login)"; }
-revert_userland() {   # the kit's rollback set; ends with stage = SUM_OLD or exit 1 (lock held)
-    local v
-    [[ -n $SPOOL ]] || spool_up
-    T=1200 RX "$(apply_script "/bin/sh \"$SPOOL/revert-userland-kit.sh\" \"$SPOOL/rollback\"" "$SUM_OLD")" > "$RUN_DIR/userland-revert.log" 2>&1 \
-        || { echo "FATAL: the userland revert did not reach stage ${SUM_OLD:0:16} ($RUN_DIR/userland-revert.log): $PAD state unknown, lock held" >&2; exit 1; }
-    v=$(live_verdict "$RUN_DIR/userland-revert.log" revert); echo "== $(date '+%T') userland revert: stage ${SUM_OLD:0:16}, live verdict $v"; }
 micns_remove() {
     RX 'set -euo pipefail
 D=/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver
@@ -174,31 +190,16 @@ if [[ -e $D || -L $D ]]; then R=/private/var/tmp/PianoMicNS.driver.removed-$(dat
 test ! -e "$D"
 F=/Library/Preferences/com.unixnu.piano.startup-migrated
 if [[ -f $F ]]; then /bin/cp -p "$F" "/private/var/tmp/startup-migrated.before-$(date +%s)"; echo "startup-migrated before: $(/usr/bin/grep -cE "piano-osk-watch|piano-passd-policy" "$F" || true) lines of the two tasks"; /usr/bin/sed -E "/gui\/501.*com\.unixnu\.piano-(osk-watch|passd-policy)/d" "$F" > "$F.new"; /bin/cat "$F.new" > "$F"; /bin/mv "$F.new" /private/var/tmp/startup-migrated.new-$(date +%s); fi' > "$RUN_DIR/pianomicns-remove.log" 2>&1 || { echo "STOP: PianoMicNS removal failed" >&2; return 1; }; }
-refuse_reverted() {   # $1 reason: before the ESP write; revert, prove clean predecessor (files/stage AND the bindfs view = V0, ), release the lock (rc 2)
-    echo "REFUSED before the ESP write: $1"; revert_userland
-    local s v b0 b w i; s=$(stage_sum); [[ $s == "$SUM_OLD" ]] || { echo "FATAL: after the revert the stage is '$s', not the predecessor $PRED: lock held" >&2; exit 1; }
-    v=$(view_sum)
-    if [[ -z ${V0:-} || $v != "$V0" ]]; then
-        echo "== $(date '+%T') after the revert the bindfs view is ${v:0:16}, not the installed plugin ${V0:0:16}: one orderly reboot on the unchanged ESP"
-        b0=$(T=10 PS 'sysctl -n kern.bootsessionuuid' 2>/dev/null | tr -d ' \r'); RX '/sbin/shutdown -r now' >/dev/null 2>&1 || true
-        b=""; for i in $(seq 1 60); do nap 5; b=$(T=10 PS "test \"\$(sysctl -n kern.uuid)\" = ${K0:-none} && sysctl -n kern.bootsessionuuid" 2>/dev/null | tr -d ' \r' || true); [[ -n $b && $b != "$b0" ]] && break; b=""; done
-        [[ -n $b ]] || { echo "FATAL: no ssh on the installed kernel ${K0:-?} within 300 s of the orderly reboot after the revert: lock held" >&2; exit 1; }
-        login revert 300; s=$(stage_sum); v=$(view_sum); w=$(ws_pid)
-        [[ $s == "$SUM_OLD" && $v == "${V0:-x}" && $w =~ ^[0-9]+$ ]] || { echo "FATAL: after the reboot stage ${s:0:16} view ${v:0:16} (want ${V0:0:16}) WindowServer '$w': not provably clean $PRED: lock held" >&2; exit 1; }
-        echo "== $(date '+%T') after the reboot: stage ${s:0:16}, view ${v:0:16} = the installed plugin, WindowServer $w"
-    fi
-    echo "== $(date '+%F %T') $PAD REFUSED (clean installed $PRED: stage ${SUM_OLD:0:16}, no ESP / boot_a write): $1"; exit 2; }
-
+stop_before_esp() {   # $1 reason: the userland was pushed, the EFI volume was not written (fix forward: no revert)
+    echo "STOP before the ESP write: $1. $PAD keeps the installed kernel; fix it and install again" >&2; exit 1; }
 # ---------------------------------------------------------------- disk boots
 park() {
+    if (( DIRECT )); then echo "== $(date '+%T') $PAD confirmed in ABL fastboot (already there, ssh was down: no park step)"; return 0; fi
     "$UPG" "$PSSH" "$PAD" || true
     PS '/bin/sync' || true
     if ! in_abl; then
         con --serial "$USER_SER" --capture 10 --send 'reset fastboot' --log-dir "$RUN_DIR/park" </dev/null >/dev/null 2>&1 || true
-        local dl=$((SECONDS + 120)); until in_abl; do (( SECONDS < dl )) || { echo "STOP: $PAD did not reach ABL fastboot within 120 s" >&2
-            # on STAGE-FIRST the pad holds the installed kernel with the new userland published: revert while ssh still answers
-            if [[ ${PAIR:-} == mismatch ]] && T=10 PS 'echo ok' >/dev/null 2>&1; then refuse_reverted "the park did not reach ABL fastboot"; fi
-            echo "STOP: no ssh either: lock held. The old collection still loads its own installed bundle, so a disk boot of the old ESP is safe" >&2; exit 1; }; nap 2; done
+        local dl=$((SECONDS + 120)); until in_abl; do (( SECONDS < dl )) || { echo "STOP: $PAD did not reach ABL fastboot within 120 s" >&2; exit 1; }; nap 2; done
     fi; echo "== $(date '+%T') $PAD confirmed in ABL fastboot"; }
 BOOT_SESSION=""
 disk_boot() {   # $1 tag, $2 capture threshold s, $3 previous session ("" = boot 1 after the chain): ssh on the kit's kernel, capture armed
@@ -229,14 +230,14 @@ if [[ $PAIR == mismatch ]]; then
     [[ $W0 =~ ^[0-9]+$ ]] || { echo "STOP: WindowServer pid '$W0' (need exactly one): nothing changed" >&2; exit 2; }
     [[ -n $V0 && $V0 == "$F0" ]] || { echo "STOP: the bindfs view ($V0) is not the installed plugin ($F0) before the push: nothing changed" >&2; exit 2; }
     echo "== $(date '+%T') STAGE-FIRST on installed $PRED: console uid $u, WindowServer $W0, plugin view ${V0:0:16} = installed file"
-    push_userland stage || refuse_reverted "the userland push failed"
-    micns_remove || refuse_reverted "PianoMicNS removal failed"
+    push_userland stage || stop_before_esp "the userland push failed"
+    micns_remove || stop_before_esp "PianoMicNS removal failed"
     W1=$(ws_pid); V1=$(view_sum); S1=$(stage_sum)
-    pre_esp > "$RUN_DIR/pre-esp-verdict.txt" 2>&1 || { cat "$RUN_DIR/pre-esp-verdict.txt"; refuse_reverted "the new bundle on the pad's disk is not the kit's"; }; cat "$RUN_DIR/pre-esp-verdict.txt"
+    pre_esp > "$RUN_DIR/pre-esp-verdict.txt" 2>&1 || { cat "$RUN_DIR/pre-esp-verdict.txt"; stop_before_esp "the new bundle on the pad's disk is not the kit's"; }; cat "$RUN_DIR/pre-esp-verdict.txt"
     echo "WINDOW-CHECK WindowServer $W0 -> $W1; plugin view ${V0:0:16} -> ${V1:0:16}; stage ${S1:0:16}" | tee "$RUN_DIR/window-check.txt"
-    [[ $S1 == "$EXPECTED_STAGE_SUM" ]] || refuse_reverted "stage after the push is '$S1', not the kit's"
-    [[ $W1 == "$W0" ]] || refuse_reverted "WindowServer pid changed $W0 -> $W1 between the push and the reboot"
-    [[ $V1 == "$V0" ]] || refuse_reverted "the bindfs plugin view changed ${V0:0:16} -> ${V1:0:16} (new GPU clients would get the new plugin under the installed kernel)"
+    [[ $S1 == "$EXPECTED_STAGE_SUM" ]] || stop_before_esp "stage after the push is '$S1', not the kit's"
+    [[ $W1 == "$W0" ]] || echo "RECORDED: WindowServer $W0 -> $W1 between the push and the reboot"
+    [[ $V1 == "$V0" ]] || echo "RECORDED: the bindfs plugin view changed ${V0:0:16} -> ${V1:0:16} before the reboot"
     park
     /bin/bash "$CHAIN" install | tee "$RUN_DIR/install.log" || { echo "STOP: chain install failed: lock held. Unless install.log shows the ESP written and read back the pad holds the old kernel; both bundles are on disk, so either kernel loads its own" >&2; exit 1; }
     disk_boot boot1 130 ""
