@@ -194,6 +194,7 @@ struct NativeRig {
   TouchRearm rearm;
   FrameRecovery recovery;
   FrameSequence sequence;
+  stylus::StylusStream penStream;
   uint32_t gaps = 0;
   PanelPark park;
   uint64_t now = 0;
@@ -227,7 +228,10 @@ struct NativeRig {
     panel.event = {};
     auto fault = [&](ReadResult rr, FrameResult result = FrameResult::invalid) {
       recovery.observed(result);
-      if (interruptsContact(result) && (trackerLive(tracker) || !nativeIdle(native))) lose();
+      if (interruptsContact(result)) {
+        if (trackerLive(tracker) || !nativeIdle(native)) lose();
+        else penStream.lost();
+      }
       return rr;
     };
     if (rc != kOk) return fault(ReadResult::transportError);
@@ -241,7 +245,7 @@ struct NativeRig {
     FrameSequence candidate = sequence;
     uint32_t missed = 0;
     if (!candidate.accept(fields.counter, missed)) return fault(ReadResult::stale);
-    const Feed feed = matrixFeed(*matrix, packet, chip.payload);
+    const Feed feed = penStream.feed(*matrix, packet, chip.payload);
     if (feed == Feed::badChecksum) return fault(ReadResult::badChecksum);
     if (feed == Feed::skipped) return fault(ReadResult::skipped);
     sequence = candidate;
@@ -268,6 +272,7 @@ struct NativeRig {
 
   void lose()
   {
+    penStream.lost();
     rearm.quiesce();
     trackerCancel(tracker);
     nativeCancel(native, out);
@@ -290,6 +295,7 @@ struct NativeRig {
       CHECK(probeState(chip, &kept) == kOk && kept);
       CHECK(restartPlan(kept, 0) == Restart::keep);
       sequence = {};
+      penStream.lost();
       recovery.resumed(true);
     }
     return step;
@@ -561,6 +567,39 @@ void testSleep()
   }
 }
 
+void testPenStream()
+{
+  NativeRig r;
+  const auto &stream = r.penStream;
+  auto p = penfixture::stylusFrame(65535, 4);
+  CHECK(r.poll(p) == ReadResult::otherType && !r.out.count && !r.matrix->probeCount);
+  CHECK(stream.packets == 1 && stream.valid == 1 && stream.quarters == 8);
+  CHECK(r.poll(p) == ReadResult::duplicate && stream.packets == 1);
+  put16(p.data() + kTransportBytes + 2, 0);  // new transport, repeated pen matrix
+  CHECK(r.poll(p) == ReadResult::otherType && stream.repeated == 1);
+  CHECK(r.powerPass(true, 1) == PowerStep::suspend && !stream.quarters && !stream.planes.haveLast);
+  CHECK(r.powerPass(false, 1) == PowerStep::resume);
+  r.learn();
+  CHECK(r.poll(scene(0)) == ReadResult::decoded && !r.rearm.waiting);   // clear glass after wake
+  const auto one = fingers();
+  CHECK(r.poll(scene(1, std::span(one).first(1))) == ReadResult::decoded && nativeOpen(r.native) == 1);
+  const auto ids = slotIds(r.native);
+  p = penfixture::stylusFrame(2, 1);
+  p[kTransportBytes + 100] ^= 1;
+  seal(p);  // only the outer sum matches
+  CHECK(r.poll(p) == ReadResult::otherType && stream.badTrailer == 1 && !stream.quarters);
+  CHECK(!r.out.count && slotIds(r.native) == ids && !r.native.cancels);
+  CHECK(r.poll(penfixture::stylusFrame(3, 2)) == ReadResult::otherType);
+  CHECK(stream.quarters == 2 && stream.packets == 4 && stream.valid == 3 && stream.planes.last == 3);
+  CHECK(r.matrix->lastFrameNo == 1 && slotIds(r.native) == ids);
+  CHECK(r.powerPass(false, 0) == PowerStep::mute && !stream.quarters && r.native.cancels == 1);
+  CHECK(r.powerPass(false, 1) == PowerStep::unmute && !r.panel.penScanning);
+  CHECK(r.poll(penfixture::stylusFrame(4)) == ReadResult::otherType && stream.quarters == 1);
+  std::fill_n(p.data() + 1, 6, 0xfd);
+  CHECK(r.poll(p) == ReadResult::watchdog && !stream.quarters && !stream.planes.haveLast);
+  CHECK(r.native.cancels == 1 && nativeBalanced(r.native) && !r.out.count);
+}
+
 void testPenInterleave()
 {
   using namespace pianotouch::stylus;
@@ -578,6 +617,7 @@ void testPenInterleave()
     CHECK(!pen.pressure(r.now, {7, r.now}, pressure, sizeof pressure).count);
     const auto burst = penfixture::stylusFrame(2);
     CHECK(r.poll(burst) == ReadResult::otherType && !r.out.count);
+    CHECK(r.matrix->lastFrameNo == 1);   // the last finger frame, never +28 of a type-29 packet
     const PenSolution position{2, {987, 765}, -40, 31, Tool::nib, true};
     auto readPen = [&] {
       return pen.panelFrame(r.now, {7, r.now}, r.frame.data(), r.frame.size(), &position);
@@ -800,6 +840,7 @@ void testCorruptedBursts()
 
 int main()
 {
+  testPenStream();
   testPenInterleave();
   testContactChurn();
   testContendedSlotReuse();

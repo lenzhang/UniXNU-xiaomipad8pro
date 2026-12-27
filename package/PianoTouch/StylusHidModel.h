@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline model for docs/drivers/stylus.md, aligned to the pinned reference
+// Native type-29 routing and offline fusion, aligned to the Piano reference
 // contract (20261202-stylus/STYLUS-FOCUS-PEN-REA.md): Xiaomi Focus Pen (M80p)
 // over BLE HID (pressure report 5, barrel usage report 2) fused with NT36532E
 // SPI type-29 raw matrices (coordinates/tilt come from the solver, stage 3).
@@ -414,6 +414,45 @@ inline bool parseStylusFrame(const uint8_t *p, size_t len, StylusFrameInfo &out)
   out.reject = StylusReject::none;
   return true;
 }
+
+// Owned by the frame worker. A verified type-29 packet establishes only
+// that the controller supplied pen planes. Keep no handwriting, hand data
+// or BLE identity. Quarter coverage describes observations, never a hand
+// snapshot. In particular, it cannot make a finger or open proximity.
+struct StylusStream {
+  uint32_t packets = 0, valid = 0, repeated = 0, badTrailer = 0;
+  FrameSequence planes;
+  unsigned quarters = 0;
+
+  void lost()
+  {
+    planes = {};
+    quarters = 0;
+  }
+
+  // The common transport already verified the outer sum and accepted +2.
+  // A failure inside the pen packet must not revoke independent fingers.
+  // The counter at +66 is distinct from the finger frame number at +28.
+  Feed feed(Matrix &matrix, const uint8_t *packet, uint32_t bytes)
+  {
+    if (!packet) return Feed::skipped;
+    if (bytes < kPacketHeaderBytes || packet[56] != kStylusFrameType)
+      return matrixFeed(matrix, packet, bytes);
+    if (packetWords(packet, bytes) < (kPacketHeaderBytes - kChecksumPrefixBytes) / 4)
+      return Feed::skipped;  // the checksum did not even cover the type
+    ++packets;
+    StylusFrameInfo info;
+    if (!parseStylusFrame(packet, bytes, info)) {
+      if (info.reject == StylusReject::trailerChecksum) ++badTrailer;
+    } else {
+      ++valid;
+      if (planes.duplicate(info.frameNo)) ++repeated;
+      planes = {info.frameNo, true};
+      quarters |= 1u << (info.quarter - 1);
+    }
+    return Feed::otherType;
+  }
+};
 
 // A stale packet may still be present after a controller reset. Check the
 // transport before trusting either checksum or the frame counter.
