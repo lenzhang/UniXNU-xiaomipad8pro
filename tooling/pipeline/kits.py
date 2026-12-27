@@ -22,7 +22,7 @@ def read(path):
 
 def ledger(site, pad):
     """{image, sha256} of the EFI volume the pad runs (written by the installer at the end of an install)."""
-    return read(site.repo / 'out/persistent' / site.pad(pad)['id'] / 'installed.json')
+    return read(site.ledgers / site.pad(pad)['id'] / 'installed.json')
 
 
 def kit_esp(kit, pad):
@@ -121,7 +121,7 @@ def make_kit(site, ready, pad, logs):
                 '--mthp-mode', 1, '--cpuidle', 0, '--pads', pad, '--unit-identity', f"{pad}={unit['identity']}",
                 '--selector-v2', f"{pad}={unit['selector']}", '--selector-key', f"{pad}={unit['selector_key']}",
                 '--boot-logo', f"{pad}={unit['boot_logo']}", '--firmware-volume', common['firmware_volume'],
-                common['base_kit'], kit, site.repo / 'out/persistent', common['avbtool'], unit['android_boot']],
+                common['base_kit'], kit, site.ledgers, common['avbtool'], unit['android_boot']],
                logs / 'compose.log', tree, env, f'{pad} EFI volume')
     run_logged(['python3', '-B', 'tooling/release/derive-step36p16-installers.py', '--step', STEP, common['base_kit'], kit,
                 unit['base_wrappers']], logs / 'derive.log', tree, env, f'{pad} installers')

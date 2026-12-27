@@ -94,6 +94,7 @@ class Site:
         self.work = Path(self.text('work'))
         self.ready = Path(self.text('ready', '{repo}/out/ready'))
         self.cache = Path(self.text('cache', '{work}/cache'))
+        self.ledgers = Path(self.text('ledgers', '{repo}/out/persistent'))
         self.jobs = int(self.data.get('jobs', 4))
         for folder in (self.work, self.cache):
             folder.mkdir(parents=True, exist_ok=True)

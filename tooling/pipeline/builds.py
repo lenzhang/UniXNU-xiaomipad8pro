@@ -40,10 +40,13 @@ def ensure_kernel(site, src, commit, logs):
         subprocess.run(['strip', '-S', '-o', str(new / 'K.macho'), built], check=True, capture_output=True)
         for beside in root.rglob('kernel.build-record.json'):
             shutil.copy2(beside, new)
-        kept = keep_kernel(new, key, tree_ids(src, commit, KERNEL_INPUTS), seconds)
+        uuid_ = kernel_uuid(new / 'K.macho')
+        write_json(new / 'record.json', {'key': key, 'inputs': tree_ids(src, commit, KERNEL_INPUTS), 'sha256': sha256(new / 'K.macho'),
+                                         'uuid': uuid_, 'seconds': round(seconds)})
+        remove(entry)
         new.replace(entry)
         remove(root)
-        say(f"kernel {key}: {kept['uuid']} in {seconds:.0f} s")
+        say(f'kernel {key}: {uuid_} in {seconds:.0f} s')
     return entry / 'K.macho', json.loads(record.read_text())
 
 
@@ -53,22 +56,6 @@ def kernel_uuid(path):
     if not found:
         raise Red(f'{path}: no kernel UUID')
     return found[0]
-
-
-def keep_kernel(folder, key, inputs, seconds=None):
-    record = {'key': key, 'inputs': inputs, 'sha256': sha256(folder / 'K.macho'), 'uuid': kernel_uuid(folder / 'K.macho'),
-              'seconds': seconds}
-    write_json(folder / 'record.json', record)
-    return record
-
-
-def seed_kernel(site, src, commit, kernel):
-    """Keep a kernel that is already built from COMMIT's inputs (the lead's one-time migration step)."""
-    key = kernel_key(src, commit)
-    entry = site.cache / 'kernel' / key
-    entry.mkdir(parents=True, exist_ok=True)
-    clone_file(kernel, entry / 'K.macho')
-    return keep_kernel(entry, key, tree_ids(src, commit, KERNEL_INPUTS))
 
 
 def lane(site, src, kernel, logs, **extra):
