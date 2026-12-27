@@ -126,12 +126,15 @@ package/PianoDpu/tests/dpu_snapshot_host.cpp            # HEADER: DpuDsc.h inclu
 package/NativeGopDisplay/tests/gop_power_shot_model_host.cpp  # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)
 package/NativeGopDisplay/tests/gop_vbl_nightshift_stress_host.cpp # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)
 tooling/k27/test-armcpu-idle.py                         # INPUT: needs ARMCPU_SOURCE, a local ArmCpu checkout a runner does not have
+tooling/k27/test-k27-clutch-ageout.py                   # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-data-systemdata.py                 # INPUT: takes a local read-only XNU tree argument (run by the kernel build, patches applied on top)
 tooling/k27/test-k27-no-global-lv.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-persona-token.py                   # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-root-volgroups.py                  # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-ui-critical-groups.py              # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-volfs.py                           # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-k27-volgrp-ids.py                      # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-work-interval.py                   # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-contpte.py                       # INPUT: extracts leaf writers from a local staged XNU tree
 tooling/k27/test-piano-mthp64k.py                      # INPUT: extracts K-0169 from an applied XNU tree
 tooling/k27/test-piano-timebase.py                      # INPUT: extracts clock routines from a local staged XNU tree
