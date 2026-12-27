@@ -51,17 +51,26 @@ namespace pianoirq {
 struct MissGuard {};
 MissGuard missGuard(int) { return {}; }
 struct Waiter {
+  volatile uint64_t gen = 0;
   unsigned now() { return 0; }
+  void kick() {}
   void wait(unsigned, unsigned, bool) {}
 };
+template<class... A> void waitFor(A...) {}
 namespace tlmm {
+enum class Trigger {};
+constexpr unsigned kSlots = 1;
+struct Shared { volatile uint64_t gen[kSlots]; };
 struct Pin {
+  Shared *s = nullptr;
+  unsigned slot = 0, wakeSlot = 0;
+  bool open(const char *, unsigned, uintptr_t, Trigger, char *, size_t, bool, unsigned) { return false; }
   bool live() { return false; }
   unsigned gen() { return 0; }
   bool latched() { return false; }
   void arm() {}
   void mask() {}
-  void wait(unsigned, unsigned, Waiter &, unsigned) {}
+  void wakeWaiter() {}
 };
 }
 }
@@ -174,6 +183,7 @@ void PianoKeyboard::pollHall2(uint64_t) {}
 void PianoKeyboard::armHallEdge() {}
 void PianoKeyboard::armHallEdge2() {}
 void PianoKeyboard::armIrq() {}
+bool PianoKeyboard::hallChangedOnArm() { return false; }
 void PianoKeyboard::waitForResume() { fSleepWanted = false; ++fSleeps; }
 void PianoKeyboard::lidNotify(bool) {}
 void PianoKeyboard::authAnswer(const Report &) {}

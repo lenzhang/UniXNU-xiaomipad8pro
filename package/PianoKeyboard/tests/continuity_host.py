@@ -26,8 +26,12 @@ def method(name):
     return between(heads[0], '\n}\n') + '\n}\n'
 
 
+# The worker's wait on the shared TLMM event, without PianoIrq.h (the fixture holds the host pins and waiter).
+irq = (root / 'CoverIrq.h').read_text()
+irq = irq[irq.index('struct Earliest {'):irq.index('}  // namespace pianokeyboard')]
+
 # Include the service's fields and prototypes too. Replace only the bus peer.
-parts = [between('struct Args {', 'uint32_t bootArg('), method('readArgs'),
+parts = [irq, between('struct Args {', 'uint32_t bootArg('), method('readArgs'),
          method('PianoKeyboardHID::newReportDescriptor'),
          'struct PianoKeyboard : IOService {',
          between('  PianoKeyboardHID *fHid[2]', '\npublic:').replace('BitI2c fBus;', 'HostBus fBus;'),
