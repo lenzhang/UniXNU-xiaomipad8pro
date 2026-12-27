@@ -422,6 +422,10 @@ static std::string text(MTLType* type)
     std::string out = std::to_string(type.dataType);
     if ([type isKindOfClass:MTLStructType.class])
         out += text((MTLStructType*)type);
+    if ([type isKindOfClass:MTLPointerType.class])
+        out += text((MTLPointerType*)type);
+    if ([type isKindOfClass:MTLTextureReferenceType.class])
+        out += text((MTLTextureReferenceType*)type);
     return out;
 }
 // What a function says of itself, without a pipeline.
@@ -474,6 +478,10 @@ static void functions(const Pair& library)
         return out;
     };
     compare("a stitchable function's signature", stitched(library.ours), stitched(library.apple));
+    for (NSString* name in library.apple.functionNames) {
+        auto hash = [&](id<MTLLibrary> from) { return [NSData dataWithBytes:((NAMDirectFunction*)[from newFunctionWithName:name]).bitCodeHash length:32]; };
+        check([hash(library.ours) isEqual:hash(library.apple)], std::string(name.UTF8String) + " bitcode hash");
+    }
 
     // The argument encoder's own reflection is the buffer's binding.
     MTLArgument *got = nil, *want = nil;

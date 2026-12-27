@@ -12,8 +12,8 @@
 // empty argument vector (SIGSEGV at consolidate+184, Step 74). Real Metal fills
 // them from the stitching descriptor the compiler leaves in the AIR
 // (!air.visible -> !air.stitching_info), which is all this file decodes: a
-// bounds-checked reader for the few LLVM bitcode records that hold metadata, a
-// metallib function lookup, and the MSL type descriptors (struct with its type
+// bounds-checked reader for the few LLVM bitcode records that hold metadata, and
+// the MSL type descriptors (struct with its type
 // name, vector, matrix, texture, sampler, reference) mapped onto the same
 // MTLType family real Metal returns.
 
@@ -377,89 +377,13 @@ static bool parseModule(const uint8_t* data, size_t size, Module& m)
     return !r.bad && !m.unsupported && m.version >= 2;
 }
 
-// The bitcode of one function inside a metallib container ("MTLB"), or the
-// whole buffer when it already is a single module.
-static bool functionBitcode(const uint8_t* data, size_t size, const std::string& name,
-                            const uint8_t*& bitcode, size_t& bitcodeSize, const uint8_t** hash = nullptr)
-{
-    if (hash)
-        *hash = nullptr;
-    if (size < 4 || std::memcmp(data, "MTLB", 4)) {
-        bitcode = data;
-        bitcodeSize = size;
-        return true;
-    }
-    auto u64 = [&](size_t at) -> uint64_t {
-        uint64_t v = 0;
-        if (at <= size && size - at >= 8)
-            std::memcpy(&v, data + at, 8);
-        return v;
-    };
-    if (size < 0x58)
-        return false;
-    const uint64_t listAt = u64(0x18), bitcodeAt = u64(0x48), bitcodeLength = u64(0x50);
-    if (bitcodeAt > size || bitcodeLength > size - bitcodeAt || listAt > size || size - listAt < 4)
-        return false;
-    uint32_t count;
-    std::memcpy(&count, data + listAt, 4);
-    size_t at = size_t(listAt) + 4;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t entry;
-        // The entry size counts its own four bytes; the tag list ends at ENDT,
-        // which (unlike the other tags) carries no length.
-        if (size - at < 4)
-            return false;
-        std::memcpy(&entry, data + at, 4);
-        if (entry < 4 || entry > size - at)
-            return false;
-        const size_t end = at + entry;
-        at += 4;
-        std::string entryName;
-        uint64_t bitcodeOffset = 0, moduleSize = 0;
-        bool haveOffset = false, haveSize = false;
-        const uint8_t* entryHash = nullptr;
-        for (size_t p = at; end - p >= 4;) {
-            if (!std::memcmp(data + p, "ENDT", 4))
-                break;
-            if (end - p < 6)
-                return false;
-            uint16_t length;
-            std::memcpy(&length, data + p + 4, 2);
-            if (length > end - p - 6)
-                return false;
-            const uint8_t* payload = data + p + 6;
-            if (!std::memcmp(data + p, "NAME", 4))
-                entryName.assign(reinterpret_cast<const char*>(payload), strnlen(reinterpret_cast<const char*>(payload), length));
-            else if (!std::memcmp(data + p, "HASH", 4) && length == 32)
-                entryHash = payload;
-            else if (!std::memcmp(data + p, "OFFT", 4) && length >= 24) {
-                std::memcpy(&bitcodeOffset, payload + 16, 8);
-                haveOffset = true;
-            } else if (!std::memcmp(data + p, "MDSZ", 4) && length >= 8) {
-                std::memcpy(&moduleSize, payload, 8);
-                haveSize = true;
-            }
-            p += 6 + length;
-        }
-        if (entryName == name && haveOffset && haveSize && bitcodeOffset <= bitcodeLength &&
-            moduleSize <= bitcodeLength - bitcodeOffset) {
-            bitcode = data + bitcodeAt + bitcodeOffset;
-            bitcodeSize = size_t(moduleSize);
-            if (hash)
-                *hash = entryHash;
-            return true;
-        }
-        at = end;
-    }
-    return false;
-}
-
 } // namespace directVisible
 
 // What real Metal returns: returnType is an MTLType (typeName is a Core Image
-// SPI read), every argument is a by-value binding (type 29 struct, 18
-// scalar/vector) whose dataTypeDescription is the MSL type, and a Core Image
-// Sampler/Destination struct carries its type name and members.
+// SPI read), every argument is a binding (type 29 struct, 28 reference, 18
+// scalar/vector, or a texture or sampler) whose dataTypeDescription is the MSL
+// type, and a Core Image Sampler/Destination struct carries its type name and
+// members.
 @interface NAMDirectVisibleType : MTLType {
 @public
     MTLDataType _dataType;
@@ -642,20 +566,47 @@ static bool convert(const Module& m, const MD& desc, unsigned depth, Converted& 
 }
 
 // The type behind a stitching_type node (its operand 1 is the MSL descriptor).
-static MTLType* typeOf(const Module& m, const MD* stitching, bool& isStruct)
+static bool typeOf(const Module& m, const MD* stitching, Converted& out)
 {
     const MD* desc = stitching && text(m, *stitching, 0) == "air.stitching_type" ? operand(m, *stitching, 1) : nullptr;
-    Converted converted;
-    isStruct = false;
-    if (!desc || !convert(m, *desc, 0, converted))
-        return nil;
-    if (converted.structType) {
-        isStruct = true;
-        return converted.structType;
-    }
+    return desc && convert(m, *desc, 0, out);
+}
+
+static MTLType* description(const Converted& converted)
+{
+    if (MTLType* type = converted.structType ?: converted.pointerType ?: converted.textureType)
+        return type;
     auto* type = [NAMDirectVisibleType new];
     type->_dataType = converted.dataType;
     return type;
+}
+
+// As Metal describes it: a texture and a sampler are what they are, and the rest is a constant by its type.
+static NAMDirectVisibleArgument* argument(const Converted& converted)
+{
+    auto* result = [NAMDirectVisibleArgument new];
+    result->binding = {};
+    switch (converted.dataType) {
+    case MTLDataTypeStruct:
+        result->binding.type = 29;
+        break;
+    case MTLDataTypePointer:
+        result->binding.type = 28;
+        break;
+    case MTLDataTypeSampler:
+        result->binding.type = MTLBindingTypeSampler;
+        return result;   // no description
+    case MTLDataTypeTexture:
+        result->binding.type = MTLBindingTypeTexture;
+        result->binding.access = uint32_t(converted.textureType->_access);
+        result->binding.texture_type = uint32_t(converted.textureType->_textureType);
+        result->binding.data_type = uint32_t(converted.textureType->_textureDataType);
+        break;
+    default:
+        result->binding.type = 18;
+    }
+    result->_typeDescription = description(converted);
+    return result;
 }
 
 static NAMDirectVisibleSignature* decode(NAMDirectFunction* function)
@@ -665,12 +616,10 @@ static NAMDirectVisibleSignature* decode(NAMDirectFunction* function)
     if (!bytes.length || !name.length)
         return nil;
     const std::string wanted = name.UTF8String;
-    const uint8_t* bitcode = nullptr;
-    size_t bitcodeSize = 0;
+    // Not in a library, the bytes are one module.
+    NSData* bitcode = metallibFunctionBitcode(static_cast<const uint8_t*>(bytes.bytes), bytes.length, wanted.c_str()) ?: bytes;
     Module m;
-    const bool found = functionBitcode(static_cast<const uint8_t*>(bytes.bytes), bytes.length, wanted, bitcode, bitcodeSize);
-    const bool parsed = found && parseModule(bitcode, bitcodeSize, m);
-    if (!parsed)
+    if (!parseModule(static_cast<const uint8_t*>(bitcode.bytes), bitcode.length, m))
         return nil;
     auto named = m.named.find("air.visible");
     if (named == m.named.end())
@@ -691,21 +640,16 @@ static NAMDirectVisibleSignature* decode(NAMDirectFunction* function)
             if (!info || text(m, *info, 0) != "air.stitching_info")
                 continue;
             auto* signature = [NAMDirectVisibleSignature new];
-            bool isStruct = false;
-            signature->returnType = typeOf(m, operand(m, *info, 1), isStruct);
+            Converted type;
+            signature->returnType = typeOf(m, operand(m, *info, 1), type) ? description(type) : nil;
             NSMutableArray* arguments = [NSMutableArray array];
             for (size_t a = 2; a < info->ops.size(); ++a) {
-                const MD* argument = operand(m, *info, a);
-                if (!argument || text(m, *argument, 0) != "air.stitching_argument")
+                const MD* node = operand(m, *info, a);
+                Converted type;
+                if (!node || text(m, *node, 0) != "air.stitching_argument" || !typeOf(m, operand(m, *node, 1), type))
                     return nil;
-                MTLType* type = typeOf(m, operand(m, *argument, 1), isStruct);
-                if (!type)
-                    return nil;
-                auto* result = [NAMDirectVisibleArgument new];
-                result->binding = {};
-                result->binding.type = isStruct ? 29 : 18;
-                result->argumentName = [NSString stringWithUTF8String:text(m, *argument, 2).c_str()] ?: @"";
-                result->_typeDescription = type;
+                auto* result = argument(type);
+                result->argumentName = [NSString stringWithUTF8String:text(m, *node, 2).c_str()] ?: @"";
                 [arguments addObject:result];
             }
             signature->arguments = arguments;
@@ -767,11 +711,13 @@ static NSData* directFunctionHash(NAMDirectFunction* function)
             NSData* bytes = function.libraryBytes;
             NSString* name = function.entryName ?: function.name;
             unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {};
-            const uint8_t *bitcode = nullptr, *stored = nullptr;
-            size_t bitcodeSize = 0;
-            if (bytes.length && name.length &&
-                directVisible::functionBitcode(static_cast<const uint8_t*>(bytes.bytes), bytes.length, name.UTF8String,
-                                               bitcode, bitcodeSize, &stored) && stored) {
+            const uint8_t* stored = nullptr;
+            bool found = false;
+            forEachMetallibEntry(bytes, [&](const std::string& entry, int) {
+                found = name.length && entry == name.UTF8String;
+                return !found;
+            }, &stored);
+            if (found && stored) {
                 std::memcpy(digest, stored, sizeof(digest));
             } else {
                 CC_SHA256_CTX context;
