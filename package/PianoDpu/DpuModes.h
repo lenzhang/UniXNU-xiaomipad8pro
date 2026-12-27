@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoDpu: the timing words of each panel refresh mode (144 / 120 / 90 / 60 Hz), per DSI link, as the INTF timing engine and the DSI
+// PianoDpu: the timing words of each panel refresh mode (144 / 120 / 90 / 60 / 50 / 48 / 30 Hz), per DSI link, as the INTF timing engine and the DSI
 // 6G controller hold them. Portable and store-free (host tests in tests/dpu_modes_host.cpp). B1 milestone 1 logs these words next to
 // the live ones (DpuSnapshot.h); milestone 3 writes them (docs/drivers/dpu.md §4.3).
 //
@@ -18,7 +18,7 @@
 //     DISPLAY_HCTL and ACTIVE_H, the skew from DISPLAY_V_START. Only the front porches come from the mode table (halved per link).
 //
 // So DISPLAY_HCTL, DSI ACTIVE_H/ACTIVE_V and DATA_HCTL are the same in every mode; HSYNC_CTL, VSYNC_PERIOD_F0, VSYNC_PULSE_WIDTH_F0,
-// DISPLAY_V_START_F0, DISPLAY_V_END_F0 and DSI TOTAL change with the horizontal front porch; with the vertical one (60 Hz)
+// DISPLAY_V_START_F0, DISPLAY_V_END_F0 and DSI TOTAL change with the horizontal front porch; with the vertical one (60 Hz and below)
 // VSYNC_PERIOD_F0 and DSI TOTAL (DpuRefresh.h's plan writes exactly those) -- and, in both cases, INTF_PROG_FETCH_START when
 // programmable fetch is on:
 //   - programmable fetch (INTF_CONFIG bit 31, start in INTF_PROG_FETCH_START +0x170, a vsync counter in INTF clocks: msm
@@ -33,16 +33,9 @@
 namespace pianodpu {
 namespace modes {
 
-constexpr unsigned kModeCount = sizeof kModes / sizeof kModes[0];
 constexpr uint64_t kPixelClockHz = 159667200;   // 576 x 2310 x 120, the same for every mode
 // The 60/120 profiles use the VFP-only path. Fixed 144 needs the MM0 bandwidth vote.
 constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
-
-constexpr unsigned bootModeHz(uint32_t arg)
-{
-  if (arg == 1 || arg == kBootModeHz) return kBootModeHz;
-  return arg == kInheritedModeHz || arg == kHighModeHz ? arg : 0;
-}
 
 constexpr bool dynamicRate(uintptr_t hz) { return hz == kBootModeHz || hz == kInheritedModeHz; }
 
@@ -72,9 +65,29 @@ static_assert(familyMode(60).vfp == kModes[3].vfp && familyMode(60).hfp == kMode
 static_assert(familyVtotal(10) == 27720 && familyVtotal(30) == 9240 && !vfpRate(90) && !vfpRate(144) && !vfpRate(9) && !vfpRate(29),
               "family rates");
 
+// Piano's stock DFPS group. Keep other integral stretches private to idle.
+// Derive each low rate from the 120 Hz line and panel command group.
+constexpr Mode kPanelModes[] = {kModes[0], kModes[1], kModes[2], kModes[3],
+                                familyMode(50), familyMode(48), familyMode(30)};
+constexpr unsigned kModeCount = sizeof kPanelModes / sizeof kPanelModes[0];
+static_assert(modeVtotal(familyMode(50)) == 5544 && modeVtotal(familyMode(48)) == 5775 &&
+              modeVtotal(familyMode(30)) == 9240, "Piano DFPS lines");
+
+constexpr const Mode *modeByHz(uintptr_t hz)
+{
+  for (const Mode &m : kPanelModes)
+    if (m.hz == hz) return &m;
+  return nullptr;
+}
+
+constexpr unsigned bootModeHz(uint32_t arg)
+{
+  return arg == 1 ? kBootModeHz : modeByHz(arg) ? arg : 0;
+}
+
 constexpr bool selectableRate(uintptr_t hz, bool nativeModes)
 {
-  return dynamicRate(hz) || (nativeModes && (hz == 90 || hz == kHighModeHz));
+  return dynamicRate(hz) || (nativeModes && modeByHz(hz));
 }
 
 constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime, bool nativeModes = false)
@@ -87,7 +100,7 @@ constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime, bool nat
 struct ModeCall {
   bool runtime = false;
   bool dynamicReady = false;
-  bool nativeReady = false; // 60/90/120/144 are live hardware modes
+  bool nativeReady = false; // the full Piano timing group is available
   unsigned previousHz = 0;  // runtime caller's last published rate
 };
 static_assert(sizeof(ModeCall) == 8 && __builtin_offsetof(ModeCall, previousHz) == 4, "PianoDpuMode call layout");
@@ -209,13 +222,6 @@ inline LinkWords plan(const Geometry &g, const Mode &m)
   return w;
 }
 
-inline const Mode *modeByHz(unsigned hz)
-{
-  for (const Mode &m : kModes)
-    if (m.hz == hz) return &m;
-  return nullptr;
-}
-
 // Which word of a plan differs from the live link (nullptr: none).
 inline const char *firstDifference(const LinkWords &w, const LinkLive &l)
 {
@@ -251,7 +257,7 @@ inline Classified classify(const LinkLive live[2], uint32_t skew = 0)
       return c;
     }
   }
-  for (const Mode &m : kModes) {
+  for (const Mode &m : kPanelModes) {
     if (!firstDifference(plan(g[0], m), live[0]) && !firstDifference(plan(g[1], m), live[1])) {
       c.hz = m.hz;
       c.why = "every timing word matches the plan on both links";
@@ -286,7 +292,7 @@ constexpr unsigned kWordHsyncCtl = 1u << 0, kWordPeriod = 1u << 1, kWordVsyncWid
                    kWordProgFetch = 1u << 9;
 
 // ------------------------------------------------------------------------------------------------- the panel's rate group
-// A switch between any two groups (120/60, 144, 90) changes the panel's rate-group registers. The Ubuntu driver writes
+// A switch between any two groups (120 and its VFP modes, 144, 90) changes the panel's rate-group registers. The Ubuntu driver writes
 // them in its init after selecting command page 0x10 (FF 10, FB 01 just before; panel-novatek-nt36532.c piano_init_sequence); the
 // stock driver sends the same values as its timing-switch command set in high speed while video runs (oem-refresh.md:
 // DSI_CMD_SET_TIMING_VIDEO_SWITCH, timing-switch-video-command-state dsi_hs_mode). Module order (Ubuntu c82da418, stock): the BOE

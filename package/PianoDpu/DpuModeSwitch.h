@@ -64,7 +64,7 @@ struct Options {
   bool allowUnqualified = false;  // host model exercise of all hardware timings
   unsigned fixedHz = kBootModeHz;
   bool runtime = false;           // verified 120 Hz boot profile
-  bool nativeModes = false;       // 90 and 144 Hz are admitted through the runtime handshake
+  bool nativeModes = false;       // full Piano group after the runtime handshake
   unsigned previousHz = 0;
   // The idle refresh's internal caller (DpuIdle.h, runtime only): any rate of the 120 Hz VFP family (vfpRate) as source and target,
   // the same verified transaction (no rate-group command: the family shares B2/B3).
@@ -80,6 +80,10 @@ ColorReplay replayModePcc(Io &io, const LivePath &path, const pcc::PanelPcc &las
 {
   if (!path.ok || path.ctl < 0 || path.dspps != pcc::kPanelDspps || io.rd(ctlReg(unsigned(path.ctl), kCtlFlush)))
     return ColorReplay::unverified;
+  // The caller may have budgeted for 60 Hz. Both target and rollback
+  // replay need a complete frame of the timing that actually latched.
+  const uint32_t frameUs = uint32_t((uint64_t(path.link[0].period) * 1000000 + kPixelClockHz - 1) / kPixelClockHz);
+  if (timeoutUs < frameUs + 2000) timeoutUs = frameUs + 2000;
   if (pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok) return ColorReplay::verified;
   if (io.rd(ctlReg(unsigned(path.ctl), kCtlFlush))) return ColorReplay::unverified;
   return pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok ? ColorReplay::restored : ColorReplay::unverified;
@@ -592,7 +596,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
       r.why = !g.ok ? g.why : "unexpected INTF timing skew";
       return r;
     }
-    for (const Mode &m : kModes) {
+    for (const Mode &m : kPanelModes) {
       const auto w = plan(g, m);
       if (w.pixelClockHz == kPixelClockHz && !firstDifference(w, live)) before[l] = w;
     }
