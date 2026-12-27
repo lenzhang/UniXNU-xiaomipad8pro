@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -186,6 +187,34 @@ class Bootstrap(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 handoff(site, '123456789abcdef', 'publish', 'signing-key')
             run.assert_called_once()
+
+    def test_standalone_launcher_clones_main_before_loading_code(self):
+        # No tool installs or network. A local git fixture is the configured server.
+        tools = self.root / 'bin'
+        tools.mkdir()
+        sdk = self.root / 'sdk'
+        (sdk / 'System/Library/Frameworks/Kernel.framework/Headers').mkdir(parents=True)
+        for name, body in {'brew': 'if [ "$1" = --prefix ]; then echo "$HOME"; else echo called > "$HOME/brew-used"; fi',
+                           'xcodebuild': 'exit 0', 'xcrun': 'echo "$HOME/sdk"', 'ipsw': 'exit 0',
+                           'rustup': 'exit 0'}.items():
+            path = tools / name
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o700)
+        server, dest = self.root / 'source tree', self.root / 'checkout'
+        setup = server / 'tooling/pipeline/setup-dev.py'
+        setup.parent.mkdir(parents=True)
+        setup.write_text('from pathlib import Path\nPath("launched").touch()\n')
+        env = dict(HOME=str(self.root), PIANO_GIT=str(server),
+                   PATH=os.pathsep.join([str(tools), str(Path(sys.executable).parent), '/usr/bin', '/bin']))
+        for command in (['git', 'init', '-q', '-b', 'main'], ['git', 'add', 'tooling'],
+                        ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                         'commit', '-qm', 'local bootstrap fixture']):
+            subprocess.run(command, cwd=server, env=env, check=True, capture_output=True)
+        result = subprocess.run(['bash', HERE / 'bootstrap', dest], env=env, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn(bytes(server), result.stdout + result.stderr)
+        self.assertTrue((dest / 'launched').is_file())
+        self.assertTrue((self.root / 'brew-used').is_file())
 
     def test_upstream_recipes(self):
         with mock.patch.object(self.setup, 'run') as run:

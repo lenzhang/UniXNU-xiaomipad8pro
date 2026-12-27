@@ -53,7 +53,8 @@ def upstreams(root):
         run(kind, 'git', '-C', path, 'fetch', '-q', '--depth=1', url, revision)
         run(kind, 'git', '-C', path, 'cat-file', '-e', revision + '^{commit}')
     run('unixnu.lock sources', sys.executable, 'scripts/fetch-pins.py', '--only',
-        'UniXNU,UniXNU-sm8750-common,AdrenoFirmware,uefi-sheng,xnu,ArmCpu,ArmDTPlatform',
+        'UniXNU,UniXNU-sm8750-common,AdrenoFirmware,uefi-sheng,xnu,ArmCpu,ArmDTPlatform,'
+        'DarwinBoot,AppleKeyStoreState,GopFramebuffer,RamBlock,XnuPrelink,ArmSmmu4K,AdrenoPM4',
         env=dict(os.environ, UNIXNU_RESEARCH=str(root)), cwd=REPO)
 
 
@@ -72,6 +73,7 @@ def settings(root, inputs, pins, tools):
                IR_LIB=inputs / 'ir/irlib.bin',
                K27_KC=inputs / 'k27/kc27.bin', K273_INPUTS=root / 'k273',
                K273_BASE_TRUST=inputs / 'kernel.macho.trustcache', PIANO_DTB=inputs / 'piano-boot.dtb',
+               PIANO_BASE_TRUST=inputs / 'kernel.macho.trustcache',
                PIANO_K27_SDK=sdk, K27_KEXT_HEADERS=headers, K27_KEXT_HEADERS_SHA256=kernel.tree_digest(headers.resolve(), kernel.KEXT_HEADERS))
     return dict(repo=str(REPO), work=str(root / 'work'), trunk='main', jobs=4, env=env, kernel_env=kernel_env,
                 collection_env=dict(KC_LINE='k273', KC_COMPACT_LINKEDIT='1', KC_BASE=kernel_env['K273_KC'],
@@ -88,11 +90,9 @@ def add_owner(site, owner, root):
         return
     folder = Path(owner).expanduser()
     if not folder.is_dir() and ':' in owner:
-        folder = root / 'owner'
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            target = Path(tmp) / 'owner'
-            run('Owner copy from development Mac', 'scp', '-qr', '--', owner, target)
-            target.rename(folder)
+        # A previous copy can be the only local rollback record. Leave it intact.
+        folder = Path(tempfile.mkdtemp(prefix='owner-', dir=root)) / 'private'
+        run('Owner copy from development Mac', 'scp', '-qr', '--', owner, folder)
     folder = folder.resolve(strict=True)
     site['env']['PIANO_OWNER_DIR'] = folder
     private = tomllib.loads((folder / 'site.toml').read_text().replace('{owner}', json.dumps(str(folder))[1:-1]))

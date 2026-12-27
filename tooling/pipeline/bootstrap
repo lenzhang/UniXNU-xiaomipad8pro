@@ -15,19 +15,20 @@ for tool in clang metal metallib; do
 done
 
 export HOMEBREW_MAKE_JOBS=4 JOBS=4 CARGO_BUILD_JOBS=4
+prefix=$(brew --prefix)
 missing=()
-for pkg in python@3.15 llvm gnu-sed bison ninja pkgconf mtools dtc zstd nasm mtoc acpica; do
-  [ -d "$(brew --prefix)/opt/$pkg" ] || missing+=("$pkg")
+for pkg in python@3.15 llvm gnu-sed bison ninja pkgconf coreutils mtools dtc zstd nasm mtoc acpica; do
+  [ -d "$prefix/opt/$pkg" ] || missing+=("$pkg")
 done
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if ! command -v rustup >/dev/null; then
   missing+=(rustup)
-  export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
+  export PATH="$prefix/opt/rustup/bin:$PATH"
 fi
 if [ "${#missing[@]}" -gt 0 ]; then
   nice -n 19 brew install "${missing[@]}"
 fi
-export PATH="$(brew --prefix python@3.15)/libexec/bin:$(brew --prefix)/bin:$PATH"
+export PATH="$(brew --prefix python@3.15)/libexec/bin:$PATH"
 if ! command -v ipsw >/dev/null; then nice -n 19 brew install blacktop/tap/ipsw; fi
 
 dest=${1:-$HOME/Developer/UniXNU-piano}

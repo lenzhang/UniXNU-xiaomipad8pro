@@ -105,7 +105,8 @@ PROFILES = {
     'base': {
         'about': 'build-ram-images.py K27_ARGS as committed: ADT vmm-present 1, the input Data seed and trust cache',
         'kc': 'out/k27/kc-k27-native.bin', 'adt': 'out/adt/piano-k27.adt',
-        'trust': 'out/inputs/kernel.macho.trustcache', 'seed': 'out/inputs/scratch-data.img',
+        'trust': os.environ.get('PIANO_BASE_TRUST', 'out/inputs/kernel.macho.trustcache'),
+        'seed': os.environ.get('PIANO_BASE_SEED', 'out/inputs/scratch-data.img'),
         'args': [], 'vmm_present': None, 'kexts': []},
     'softgpu': {
         'about': '2026-11-11 dev additions (docs/drivers/soft-metal.md section 10): ADT vmm-present 0, panic_on_crash_disabled=1, '
