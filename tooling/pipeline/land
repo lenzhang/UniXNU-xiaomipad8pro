@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Put finished branches on the trunk.
+
+    land BRANCH...            rebase each onto the trunk's tip, run the host checks its files touch, fast-forward on green
+    land --queue DIR [--once] land the branch of each DIR/*.done (its first line, or else its name) as it appears
+
+One line per branch on stdout: `landed BRANCH OLD..NEW` or `red BRANCH: CHECK: why`. A red branch stays as it is and the next
+one is tried on the same tip. Exit 1 when one was red. docs/pipeline.md.
+"""
+import argparse
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import KEXT_INPUTS, check_native, ensure_kernel, lane
+from pipelib import Red, Site, changed_paths, commit_of, git, run_logged, say
+
+TRIES = 3
+
+
+def rebase(site, src, branch, tip):
+    """BRANCH's commits on TIP, linear; the tip's own commits and merges drop out."""
+    try:
+        head = commit_of(site.repo, branch)
+    except Red:
+        raise Red('no such branch') from None
+    if git(src, 'merge-base', '--is-ancestor', head, tip, check=False).returncode == 0:
+        raise Red('nothing to land: the trunk has it')
+    git(src, 'checkout', '-q', '--force', '--detach', head)
+    name, mail = git(src, 'log', '-1', '--format=%cn%n%ce', head).split('\n')
+    done = git(src, 'rebase', '-q', tip, check=False, env={'GIT_COMMITTER_NAME': name, 'GIT_COMMITTER_EMAIL': mail, 'GIT_EDITOR': 'true'})
+    if done.returncode:
+        files = git(src, 'diff', '--name-only', '--diff-filter=U').split()
+        git(src, 'rebase', '--abort', check=False)
+        raise Red('rebase: conflict in ' + ' '.join(files[:4]) if files else f'rebase: {done.stderr.strip()[-200:]}')
+    new = commit_of(src, 'HEAD')
+    if new == tip:
+        raise Red('nothing to land: the trunk has the same changes')
+    return new
+
+
+def suites(src, env, touched, builders):
+    """The self-tests of the touched folders: of each file's own folder, else of the nearest one above it that has any (never a
+    top folder). A package suite that one of BUILDERS runs itself is left to it."""
+    out = subprocess.run(['python3', '-B', 'scripts/ci/self-tests.py', '--list'], cwd=src, env=env, capture_output=True, text=True)
+    if out.returncode:
+        raise Red(f'self-tests --list: {out.stderr.strip()[-200:]}')
+    listed = re.findall(r'^run\s+\w+\s+(\S+)', out.stdout, re.M)
+    chosen = set()
+    for path in touched:
+        folder = Path(path).parent
+        while len(folder.parts) > 1:
+            below = {t for t in listed if t.startswith(f'{folder}/')}
+            if below:
+                chosen |= below
+                break
+            folder = folder.parent
+
+    def built(test):
+        package = '/'.join(test.split('/')[:2])
+        return test.startswith('package/') and any(re.search(rf'{package}\b', b) and Path(test).name in b for b in builders)
+    return sorted(t for t in chosen if not built(t))
+
+
+def check(site, src, tip, new, logs):
+    touched = changed_paths(src, tip, new)
+    env = site.build_env(src)
+    run_logged(['python3', '-B', 'tooling/ci/check-licences.py'], logs / 'licences.log', src, env, 'licence check')
+    run_logged(['python3', '-B', 'scripts/ci/privacy-scan.py', '--diff', tip], logs / 'privacy.log', src, env, 'privacy scan')
+    kexts = any(p.startswith(KEXT_INPUTS) for p in touched)
+    builders = [p.read_text() for p in (src / 'tooling/k27').glob('build-native-*.sh')] if kexts else []
+    tests = suites(src, env, touched, builders)
+    if tests:
+        run_logged(['python3', '-B', 'scripts/ci/self-tests.py', '--jobs', site.jobs, *(a for t in tests for a in ('--only', t))],
+                   logs / 'self-tests.log', src, env, 'self-tests')
+    if kexts:
+        kernel, _ = ensure_kernel(site, src, new, logs)
+        lane(site, src, kernel, logs, PIANO_STOP_AFTER='kexts')
+        check_native(site, src, logs)
+    return f"{len(tests)} suites{', kexts' if kexts else ''}"
+
+
+def advance(site, src, tip, new):
+    """Move the trunk from TIP to NEW, or say that it moved meanwhile. A checkout that has the trunk follows with its files."""
+    git(src, 'update-ref', 'refs/heads/pipeline-land', new)
+    git(site.repo, 'fetch', '-q', '--no-tags', src, 'refs/heads/pipeline-land')
+    ref = f'refs/heads/{site.trunk}'
+    if commit_of(site.repo, ref) != tip:
+        return False
+    where, tree = None, None
+    for line in git(site.repo, 'worktree', 'list', '--porcelain').splitlines():
+        if line.startswith('worktree '):
+            tree = line[9:]
+        elif line == f'branch {ref}':
+            where = tree
+    if where:
+        done = git(where, 'merge', '-q', '--ff-only', new, check=False)
+        if done.returncode:
+            raise Red(f'fast-forward: {where} refuses: {done.stderr.strip()[-200:]}')
+        return True
+    return git(site.repo, 'update-ref', ref, new, tip, check=False).returncode == 0
+
+
+def land(site, branch):
+    logs = site.work / 'logs' / time.strftime(f'land-%m%d-%H%M%S-{re.sub(r"[^A-Za-z0-9._-]", "_", branch)}')
+    logs.mkdir(parents=True, exist_ok=True)
+    start = time.time()
+    try:
+        for _ in range(TRIES):
+            tip = commit_of(site.repo, f'refs/heads/{site.trunk}')
+            src = site.tree('land', tip)
+            new = rebase(site, src, branch, tip)
+            say(f'{branch}: {tip[:9]}..{new[:9]}, checks in {logs}')
+            ran = check(site, src, tip, new, logs)
+            if advance(site, src, tip, new):
+                break
+            say(f'{branch}: the trunk moved, again')
+        else:
+            raise Red(f'the trunk moved {TRIES} times during the checks')
+        result = f'landed {branch} {tip[:9]}..{new[:9]} ({ran}, {time.time() - start:.0f} s)'
+    except Red as error:
+        result = f'red {branch}: {error}'
+    with open(site.work / 'land.log', 'a') as log:
+        log.write(time.strftime('%F %T ') + result + '\n')
+    print(result, flush=True)
+    return result
+
+
+def queue(site, folder, once):
+    for name in ('landed', 'red'):
+        (folder / name).mkdir(parents=True, exist_ok=True)
+    while True:
+        for marker in sorted(folder.glob('*.done'), key=lambda p: p.stat().st_mtime):
+            branch = (marker.read_text().strip().splitlines() or [marker.stem])[0].strip()
+            with site.lock('land'):
+                result = land(site, branch)
+            (folder / result.split()[0] / marker.stem).write_text(f'{branch}\n{result}\n')
+            marker.unlink()
+        if once:
+            return
+        time.sleep(20)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('branches', nargs='*', metavar='BRANCH')
+    parser.add_argument('--queue', type=Path, metavar='DIR')
+    parser.add_argument('--once', action='store_true', help='with --queue: what is there now, then stop')
+    args = parser.parse_args()
+    if bool(args.branches) == bool(args.queue):
+        parser.error('name branches, or --queue DIR')
+    site = Site()
+    if args.queue:
+        return queue(site, args.queue, args.once)
+    with site.lock('land'):
+        results = [land(site, branch) for branch in args.branches]
+    return int(any(r.startswith('red') for r in results))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

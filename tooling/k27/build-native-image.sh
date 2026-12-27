@@ -92,7 +92,11 @@ for k in $LIST; do   # the kexts' objects: tooling/k27/build-native-<name>.sh
   case $k in PianoUsbHostStack|PianoUsbHostStackA2|PianoFairPlayStack) continue ;; esac   # codeless (a plist entry only): nothing to build
   case $k in ARMPlatformStandIn) b=standin ;; NativeUfs) b=ufs ;; NativeRamBlock) b=ram-block ;; NativeGopDisplay) b=gop-display ;; PianoDwc3) b=piano-dwc3 ;; PianoInput) b=piano-input ;; PianoNullEthernet) b=null-ethernet ;; PianoPower) b=piano-power ;; PianoCdsp) b=piano-cdsp ;; PianoFastrpc) b=piano-fastrpc ;; PianoAne) b=piano-ane ;; NativeSoftGpu) b=soft-gpu ;; PianoA830) b=piano-a830 ;; PianoBacklight) b=piano-backlight ;; PianoKeyboard) b=piano-keyboard ;; PianoWifi) b=piano-wifi ;; PianoWifiEthernet) b=piano-wifi-ethernet ;; PianoAudio) b=piano-audio ;; PianoTouch) b=piano-touch ;; PianoThermal) b=piano-thermal ;; PianoUsbHost) b=piano-usbhost ;; PianoDpu) b=piano-dpu ;; PianoDp) b=piano-dp ;; PianoVideo) b=piano-video ;; PianoTorch) b=piano-torch ;; PianoIR) b=piano-ir ;; PianoCamera) b=piano-camera ;; PianoSensors) b=piano-sensors ;; PianoBluetooth) b=piano-bluetooth ;; PianoPolicy) b=piano-policy ;; PianoUsbHostStandIn) b=usbhost-standin ;; PianoXhciHost) b=piano-xhcihost ;; SoftwareAES) b=software-aes ;; AppleKeyStoreState) b=apple-keystore-state ;; *) b= ;; esac
   [ -n "$b" ] || { echo "no build script for $k" >&2; exit 1; }
+  # PIANO_KEXT_CACHE=DIR (tooling/pipeline): a builder whose inputs all passed before gives its kept objects; its host suites are most
+  # of the lane's time.
+  if [ -n "${PIANO_KEXT_CACHE:-}" ] && python3 -B tooling/pipeline/kext-cache.py get "$k" "$b"; then continue; fi
   tooling/k27/build-native-$b.sh > "out/k27/build-native-$b.log" 2>&1 || { tail -20 "out/k27/build-native-$b.log" >&2; exit 1; }
+  if [ -n "${PIANO_KEXT_CACHE:-}" ]; then python3 -B tooling/pipeline/kext-cache.py put "$k" "$b"; fi
 done
 # Cross-kext imports of the objects just built (no rebuild): fail the KC build here, with the kext, the symbol and the
 # defining kext in the message, instead of after the link and the host suites.
