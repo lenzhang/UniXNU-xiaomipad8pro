@@ -13,7 +13,8 @@ import plistlib
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-DISABLED = '/usr/local/libexec/piano-disabled-jobs'   # where the unit piano-boot-quiet installs the lists
+HELPER = '/usr/local/libexec/piano-boot-quiet.sh'   # the boot script, and where the unit piano-job-lists installs its lists
+DISABLED = '/usr/local/libexec/piano-disabled-jobs'
 RESTORED = '/usr/local/libexec/piano-restored-jobs'
 OVERRIDES = 'private/var/db/com.apple.xpc.launchd'
 
