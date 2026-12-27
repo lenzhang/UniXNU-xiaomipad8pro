@@ -1077,6 +1077,12 @@ def restore_tests(part):
             assert r.returncode == 0 and "retired=1" in r.stdout and is_on(game), r.stdout
             assert h.db()["disabled"]["uid/501"][tips] == "enabled"
 
+            # g. The plan names every label it still holds, each with its reason.
+            r = h.run("--include-home", "--dry-run")
+            plan = {line.split()[2]: line for line in r.stdout.splitlines() if line.split()[0] in ("PLAN", "BEST")}
+            assert set(plan) == {label for _, label in held} | {HOME, "com.apple.mobileactivationd"}, r.stdout
+            assert all(line.endswith(")") for line in plan.values()) and "no reason recorded" not in r.stdout, r.stdout
+
     print(f"PART 17 {part} PASSED (piano-boot-quiet.sh)")
 
 

@@ -71,7 +71,7 @@ NOTIFY_DIR=''
 
 # Bucket 1 (system domain): jobs with a demonstrated respawn loop because a kernel side is missing. Missing hardware alone is
 # no reason: nfcd and accessoryupdaterd had no loop, a stock Mac without the hardware runs both, and they left on 2026-12-27
-# (R2_SYS).
+# (R2_SYS). keep_reason() below says why each label of the lists is still on one.
 # com.apple.fairplayd (2026-12-01): no FairPlay kernel side on piano (FairPlayIOKit is
 # not in the KC, no AvpFairPlay VirtIO device, no FairPlay keystore, mobileactivationd
 # exec-denied), so it exits at start and launchd re-demands it every 10 s for a client
@@ -116,6 +116,21 @@ com.apple.parsec-fbf
 # Tier 2B is gone (2026-12-27): the 21 Siri, Apple Intelligence, Spotlight knowledge, App Store, Tips, News, Game Center and
 # people agents were off from 2026-11-28 as "bloat", without a crash report or a driver reason. launchd starts them on demand,
 # in both profiles. retire_stale() gives an installed system the state the receipt recorded for each.
+
+# LABEL: why the policy still holds it (--dry-run prints it).
+keep_reason() {
+  case "$1" in
+    com.apple.prngseedd) echo 'no Secure Enclave driver: exits and is started again every 10 s' ;;
+    com.apple.fairplayd) echo 'no FairPlay kernel side: exits and is started again every 10 s' ;;
+    com.apple.lskdd) echo 'exit 92 every 10 s when last read (2026-11-28); one start decides' ;;
+    com.apple.mobileactivationd) echo 'our kernel refuses its exec: started again every 10 s' ;;
+    com.apple.mediaanalysisd) echo 'waits for right Vision answers on a tablet (W-223)' ;;
+    com.apple.SubmitDiagInfo|com.apple.powerdatad) echo "telemetry: the owner's decision" ;;
+    com.apple.ap.adprivacyd|com.apple.parsec-fbf) echo "ads and search feedback: the owner's decision" ;;
+    com.apple.homed) echo 'asked for with --include-home' ;;
+    *) echo 'no reason recorded' ;;
+  esac
+}
 
 # ---------------------------------------------------------------------------
 # Restore batch R1 (2026-12-09, the boot-quiet phase 2 REA): the eight one-shot calendar jobs
@@ -349,18 +364,18 @@ do_dry_run() {
   say "DRY-RUN profile=$PROFILE uid=$TARGET_UID home=$INCLUDE_HOME gui_present=$gui_up"
   target_list | while read -r dom label; do
     if [ "$dom" != system ] && [ "$gui_up" = 0 ]; then
-      printf '  PLAN  %-10s %-48s prior=PENDING (gui absent)\n' "$dom" "$label"
+      printf '  PLAN  %-10s %-48s prior=PENDING (gui absent; %s)\n' "$dom" "$label" "$(keep_reason "$label")"
       continue
     fi
     cur=$(read_override "$dom" "$label" 2>/dev/null || echo "err")
     if job_loaded "$dom" "$label"; then ld=loaded; else ld=unloaded; fi
-    printf '  PLAN  %-10s %-48s prior=%-7s state=%-8s -> disable%s\n' \
-      "$dom" "$label" "$cur" "$ld" "$([ "$ld" = loaded ] && echo '+bootout' || echo '')"
+    printf '  PLAN  %-10s %-48s prior=%-7s state=%-8s -> disable%s (%s)\n' \
+      "$dom" "$label" "$cur" "$ld" "$([ "$ld" = loaded ] && echo '+bootout' || echo '')" "$(keep_reason "$label")"
   done
   for label in $SYS_FORCE_ENABLED_BOOTOUT; do
     [ -n "$label" ] || continue
     if job_loaded system "$label"; then ld=loaded; else ld=unloaded; fi
-    printf '  BEST  %-10s %-48s force-enabled state=%-8s -> runtime bootout only\n' system "$label" "$ld"
+    printf '  BEST  %-10s %-48s force-enabled state=%-8s -> runtime bootout only (%s)\n' system "$label" "$ld" "$(keep_reason "$label")"
   done
   if [ -f "$RECEIPT" ]; then
     while IFS='	' read -r dom label orig; do
