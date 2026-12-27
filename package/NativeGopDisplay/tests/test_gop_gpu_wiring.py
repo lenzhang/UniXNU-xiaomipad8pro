@@ -3,8 +3,11 @@
 """Check the real call sites in addition to the scripted presenter transport."""
 
 from pathlib import Path
+import os
 import subprocess
 import sys
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 ROOT = Path(__file__).resolve().parents[3]
 REV = sys.argv[1] if len(sys.argv) > 1 else None
@@ -12,7 +15,7 @@ REV = sys.argv[1] if len(sys.argv) > 1 else None
 
 def source(path):
     if REV:
-        return subprocess.check_output(["git", "show", f"{REV}:{path}"], cwd=ROOT, text=True)
+        return subprocess.check_output(["git", "show", f"{REV}:{path}"], env=GIT_ENV, cwd=ROOT, text=True)
     return (ROOT / path).read_text()
 
 

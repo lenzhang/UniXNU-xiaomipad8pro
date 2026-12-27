@@ -36,6 +36,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 D = HERE.parents[1]
 SERIAL = '5ca1ab1e'                       # made up: no real unit's
@@ -241,7 +243,7 @@ class NewUnitWithoutOurEnv(unittest.TestCase):
         # compose-step36p16.py (which needs PIANO_PAD{1,2}_SERIAL) seals the maintainer's reference-unit releases: no user
         # document and no installer may call it.
         r = subprocess.run(['git', 'grep', '-l', 'compose-step36p16', '--', 'docs', 'README.md', 'tooling/w49-ultimate-installer',
-                            'tooling/persist', 'tooling/identity', 'tooling/adt', 'tooling/repro'],
+                            'tooling/persist', 'tooling/identity', 'tooling/adt', 'tooling/repro'], env=GIT_ENV,
                            capture_output=True, text=True, cwd=D)
         self.assertEqual([p for p in r.stdout.split() if p != 'tooling/persist/test-new-unit-no-env.py'], [])
 

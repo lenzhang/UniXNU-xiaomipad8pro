@@ -13,12 +13,14 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pad_install  # noqa: E402
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parents[1]
 
 
 class MailboxReader(unittest.TestCase):
     def test_not_committed(self):
-        tracked = subprocess.run(["git", "-C", str(HERE), "ls-files", "read-xnu-mailbox"], capture_output=True, text=True)
+        tracked = subprocess.run(["git", "-C", str(HERE), "ls-files", "read-xnu-mailbox"], env=GIT_ENV, capture_output=True, text=True)
         if tracked.returncode:
             self.skipTest("not a git checkout")
         self.assertEqual(tracked.stdout.strip(), "", "the prebuilt reader must not be committed (it is built from read-xnu-mailbox.S)")

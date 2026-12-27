@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import stage
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCH_DIRS = {'LaunchAgents', 'LaunchDaemons'}
 BTM_WRAPPER = ['/bin/sh', '-c', 'exec "$0" "$@"']
@@ -80,7 +82,7 @@ def check_duplicates(jobs):
 class ManifestAudit(unittest.TestCase):
     def test_tracked_sources_and_staged_manifests(self):
         tracked = subprocess.check_output(
-            ['git', '-C', str(ROOT), 'ls-files', '-z', '--', 'tooling/', 'package/', 'configs/']
+            ['git', '-C', str(ROOT), 'ls-files', '-z', '--', 'tooling/', 'package/', 'configs/'], env=GIT_ENV
         )
         paths = [Path(os.fsdecode(name)) for name in tracked.split(b'\0') if name]
         jobs, plist_bytes = {}, {}

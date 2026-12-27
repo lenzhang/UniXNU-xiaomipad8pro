@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 
 def _candidate_builds():
     repo = Path(__file__).resolve().parents[4]
     roots = [repo]
     git_common = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
+        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"], env=GIT_ENV,
         capture_output=True, text=True, check=False,
     )
     if git_common.returncode == 0:

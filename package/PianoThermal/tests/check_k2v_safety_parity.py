@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Byte-for-byte regression against the device-1 K2V safety implementation."""
 from pathlib import Path
+import os
 import subprocess
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "de27d1f06f92473b31f41f214b1179daacc7686b"
@@ -11,7 +14,7 @@ CPU = "package/PianoThermal/"
 
 
 def original(path):
-    return subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT)
+    return subprocess.check_output(["git", "show", f"{BASE}:{path}"], env=GIT_ENV, cwd=ROOT)
 
 
 class K2VSafetyParity(unittest.TestCase):

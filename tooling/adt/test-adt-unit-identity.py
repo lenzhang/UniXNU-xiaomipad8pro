@@ -19,6 +19,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 DEVICE = Path(__file__).resolve().parents[2]
 TOOLS, IDENTITY = DEVICE / 'tooling/adt', DEVICE / 'tooling/identity'
 BUILD = DEVICE / 'tooling/k27/build-native-image.sh'
@@ -170,7 +172,8 @@ def reference(directory):
     symlinked), or None: where the ref does not resolve, or once it carries --unit-identity. Without the flag the ADT must be
     the bytes that script builds today."""
     try:
-        shown = subprocess.run(['git', '-C', str(DEVICE), 'show', 'claude/next:tooling/adt/make-piano-adt.py'], capture_output=True, check=True)
+        shown = subprocess.run(['git', '-C', str(DEVICE), 'show', 'claude/next:tooling/adt/make-piano-adt.py'],
+                               env=GIT_ENV, capture_output=True, check=True)
     except (subprocess.CalledProcessError, OSError):
         return None, 'claude/next does not resolve here'
     if b'--unit-identity' in shown.stdout:
@@ -181,7 +184,7 @@ def reference(directory):
         (tree / name).symlink_to(DEVICE / name)
     (tree / 'tooling/adt/make-piano-adt.py').write_bytes(shown.stdout)
     for name in ('ram_profiles.py', 'adt_memory_plan.py'):
-        shown = subprocess.run(['git', '-C', str(DEVICE), 'show', f'claude/next:tooling/adt/{name}'], capture_output=True, check=True)
+        shown = subprocess.run(['git', '-C', str(DEVICE), 'show', f'claude/next:tooling/adt/{name}'], env=GIT_ENV, capture_output=True, check=True)
         (tree / 'tooling/adt' / name).write_bytes(shown.stdout)
     return tree, 'claude/next\'s, from before the feature'
 

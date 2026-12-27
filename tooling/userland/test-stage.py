@@ -53,6 +53,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 D = HERE.parents[1]
 sys.path.insert(0, str(HERE))
@@ -541,7 +543,7 @@ def bundle_seal_tests(tmp):
 
 def historical_monitor_agent(name):
     """An agent an older Piano Monitor bundle carried (Step 3.6.92k and before; docs/startup-jobs.md)."""
-    return sh(['git', '-C', str(D), 'show', f'e1176c0aa:tooling/native/piano-monitor-app/LaunchAgents/{name}'], timeout=30,
+    return sh(['git', '-C', str(D), 'show', f'e1176c0aa:tooling/native/piano-monitor-app/LaunchAgents/{name}'], env=GIT_ENV, timeout=30,
               check=True, capture_output=True).stdout
 
 

@@ -12,12 +12,14 @@ import subprocess
 import tempfile
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('stage_tests', HERE / 'test-stage.py')
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 AGENT = subprocess.check_output(['git', 'show', 'a0c924bea:tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist'],
-                                cwd=HERE, timeout=15)
+                                env=GIT_ENV, cwd=HERE, timeout=15)
 
 LAUNCHCTL = '''#!/usr/bin/env python3
 import json, os, pathlib, signal, sys, time

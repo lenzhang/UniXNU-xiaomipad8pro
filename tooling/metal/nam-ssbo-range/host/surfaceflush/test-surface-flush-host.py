@@ -130,7 +130,7 @@ def patched_frontend(work, tree, with_last_patch):
         # The old side is the code immediately before the patch, not the series minus its last file.
         patches = patches[:names.index(spec["last"])]
     target = work / f"{tree}-{'after' if with_last_patch else 'before'}.mm"
-    env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_") and key != "NMB_FRAME_ROWS"}
     run(["python3", "-B", spec["patches"] / "piano-frontend-patch.py", spec["base"] / "NativeBridgeMetalFrontend.mm", target], env=env)
     for patch in patches:
         if patch.name == spec["cycles"]:

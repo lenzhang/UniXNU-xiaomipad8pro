@@ -16,8 +16,11 @@ Needs a Mac with Metal.framework's MTLCompilerService (any macOS 27 host). No ta
 
 import argparse
 from pathlib import Path
+import os
 import subprocess
 import sys
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 here = Path(__file__).resolve().parent
 direct = here.parent
@@ -66,7 +69,7 @@ flags = subprocess.run(["xcrun", "otool", "-hv", fake], check=True, capture_outp
 assert "WEAK_DEFINES" in flags, flags
 
 corpus = sorted(str(root / name) for name in subprocess.run(
-    ["git", "-C", root, "ls-files", "*.metal"], check=True, capture_output=True, text=True).stdout.split())
+    ["git", "-C", root, "ls-files", "*.metal"], env=GIT_ENV, check=True, capture_output=True, text=True).stdout.split())
 shader = root / "tooling/metal/direct-a830/kernels/matmul_tiled.metal"
 env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "NATIVE_METAL_NO_SHADER_CACHE": "1",
        "TMPDIR": str(work / "tmp") + "/", "TEST_SHADER": str(shader)}

@@ -27,6 +27,8 @@ import types
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -493,7 +495,7 @@ class Adts(unittest.TestCase):
         """main's make-piano-adt.py in a tree of its own (dts, configs and board.toml symlinked), or None where `main` does
         not resolve (a checkout without that ref): the bytes main's script builds are the reference the 16g ones must equal."""
         try:
-            shown = subprocess.run(['git', '-C', str(DEVICE), 'show', 'main:tooling/adt/make-piano-adt.py'],
+            shown = subprocess.run(['git', '-C', str(DEVICE), 'show', 'main:tooling/adt/make-piano-adt.py'], env=GIT_ENV,
                                    capture_output=True, check=True)
         except (subprocess.CalledProcessError, OSError):
             return None
@@ -504,7 +506,7 @@ class Adts(unittest.TestCase):
         (tree / 'board.toml').symlink_to(DEVICE / 'board.toml')
         script = tree / 'tooling/adt/make-piano-adt.py'
         script.write_bytes(shown.stdout)
-        dependency = subprocess.run(['git', '-C', str(DEVICE), 'show', 'main:tooling/adt/ram_profiles.py'],
+        dependency = subprocess.run(['git', '-C', str(DEVICE), 'show', 'main:tooling/adt/ram_profiles.py'], env=GIT_ENV,
                                     capture_output=True, check=True)
         (tree / 'tooling/adt/ram_profiles.py').write_bytes(dependency.stdout)
         return script

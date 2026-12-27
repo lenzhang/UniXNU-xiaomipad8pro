@@ -25,6 +25,8 @@ import zlib
 
 import qualify_nvram_pathb as q
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 C = q.common.by_path('path_b_fixtures', q.HERE / 'test-nvram-path-b.py')
 ESP_START, ESP_BLOCKS, DISK_BLOCKS = 325000, 66000, 400000
 BOOT1 = str(uuid.UUID(int=1))
@@ -1013,7 +1015,7 @@ class MarkerTests(unittest.TestCase):
     SPELLINGS = r'piano-[A-Za-z0-9-]*qual[A-Za-z0-9-]*'
 
     def git(self, *args):
-        return subprocess.run(['git', '-C', str(q.ROOT), *args], check=True, text=True, capture_output=True,
+        return subprocess.run(['git', '-C', str(q.ROOT), *args], env=GIT_ENV, check=True, text=True, capture_output=True,
                               timeout=60).stdout
 
     def tracked_spellings(self):

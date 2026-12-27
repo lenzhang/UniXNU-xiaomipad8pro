@@ -13,6 +13,8 @@ import tempfile
 
 from test_gop_vblank_dispatch import ROOT, TESTS
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 CASE = r'''
 #include "gop_wake_dpuidle_fixture.h"
 
@@ -76,7 +78,7 @@ int main()
 def wake_branch(revision):
     path = 'package/NativeGopDisplay/NativeGopDisplay.cpp'
     if revision:
-        source = subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT, text=True)
+        source = subprocess.check_output(['git', 'show', f'{revision}:{path}'], env=GIT_ENV, cwd=ROOT, text=True)
     else:
         source = (ROOT / path).read_text()
     start = source.index('\nvoid NativeGopDisplay::jobDoneAction(')

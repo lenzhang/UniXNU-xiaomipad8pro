@@ -4,11 +4,14 @@
 import plistlib
 from pathlib import Path
 import shutil
+import os
 import subprocess
 import tempfile
 import unittest
 
 from prepare import prepare, stage
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 
 class PrepareOverlay(unittest.TestCase):
@@ -32,7 +35,8 @@ class PrepareOverlay(unittest.TestCase):
         archived_agents.mkdir(parents=True)
         for name in ('osk-watch', 'passd-policy'):
             path = f'tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-{name}.plist'
-            (archived_agents / Path(path).name).write_bytes(subprocess.check_output(['git', 'show', 'a0c924bea:' + path], cwd=stage.D, timeout=15))
+            (archived_agents / Path(path).name).write_bytes(subprocess.check_output(['git', 'show', 'a0c924bea:' + path],
+                                                                                    env=GIT_ENV, cwd=stage.D, timeout=15))
         subprocess.run(['codesign', '--force', '--sign', '-', '-r-', app],
                        input='designated => identifier "com.unixnu.piano-monitor"\n',
                        text=True, check=True, capture_output=True)

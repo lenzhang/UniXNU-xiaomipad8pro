@@ -15,15 +15,18 @@ populates. A case that needs a mechanism the revision does not have (the library
 dependency loop) reports SKIP instead of failing. Expected: the pre-fix branch fails case (a);
 the fixed branch and claude/next exit 0.
 """
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 revision = sys.argv[1] if len(sys.argv) > 1 else "HEAD"
 repo_root = pathlib.Path(__file__).resolve().parents[5]
 source_path = "tooling/metal/c179/direct/DirectMetal.inc"
-source = subprocess.check_output(["git", "show", f"{revision}:{source_path}"], text=True, cwd=repo_root)
+source = subprocess.check_output(["git", "show", f"{revision}:{source_path}"], env=GIT_ENV, text=True, cwd=repo_root)
 current = (repo_root / source_path).read_text()
 
 objects = current[current.index("@interface NAMDirectDynamicLibrary :"):

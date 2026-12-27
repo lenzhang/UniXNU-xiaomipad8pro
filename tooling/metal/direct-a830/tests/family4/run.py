@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parents[1]
 DIRECT = ENGINE.parent / "c179/direct"
@@ -104,7 +106,7 @@ def login():
 def history():
     def show(revision, file):
         path = (DIRECT / file).relative_to(ENGINE.parents[2])
-        return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=HERE, text=True)
+        return subprocess.check_output(["git", "show", f"{revision}:{path}"], env=GIT_ENV, cwd=HERE, text=True)
 
     ladder = section(show("a4a954167", "DirectDevice.inc"), "- (BOOL)supportsFamily:", "- (BOOL)deviceSupportsFeatureSet:")
     predicate = section(show("d76722664^", "DirectMetal.inc"), "const bool storageWritable =", "auto bo =")

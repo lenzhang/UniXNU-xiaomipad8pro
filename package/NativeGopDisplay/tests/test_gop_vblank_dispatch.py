@@ -8,13 +8,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[2]
 
 
 def methods(path, signatures, revision, optional=()):
     if revision:
-        source = subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT, text=True)
+        source = subprocess.check_output(['git', 'show', f'{revision}:{path}'], env=GIT_ENV, cwd=ROOT, text=True)
     else:
         source = (ROOT / path).read_text()
     for signature in (*signatures, *optional):
