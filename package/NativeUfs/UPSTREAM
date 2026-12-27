@@ -17,3 +17,12 @@ specification only, nothing copied):
 - tests/: ShengUfs b11de87's tests/RootCommandsBridge.cpp and tests/RootCommands.cpp with UniXNU-Odin3 6d58c09's link tests and
   fault model (BSD-2-Clause-Patent, blu-sharky), merged into Bridge.h, UfsModel.h and RootCommands.cpp; RootPower.cpp and
   run-tests.sh new.
+
+UniXNU-piano 2026-12-27, storage's memory and CPU votes (W-030):
+- UfsVotes.h (new): what is asked for and when follows onepluspad-2pro-macos 8ba1bacd, drivers/soc/ufs (a8333dca, the memory vote
+  while commands run; 475653ff, the clock floor with it; BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors). No code of
+  theirs is in it: the ownership per doorbell bit, the two receivers and their retries are this repository's. The vote's value and its
+  form (a peak, no average) are the figure ufs_qcom_bw_table[MODE_HS_RB][UFS_HS_G5][UFS_LANE_2] and the icc_set_bw call of Linux
+  drivers/ufs/host/ufs-qcom.c (GPL-2.0, as the specification only); the memory linger is icc-bwmon's 16 windows of 4 ms.
+- RootCommands.h, RootRecover.h, RootPower.h: the hooks; NativeUfs.cpp: the port and its fields of machdep.native_ufs_slots_stats.
+- tests/CommandVotes.cpp: the reference model of before replaced by a test of the tracker over the driver's command path.

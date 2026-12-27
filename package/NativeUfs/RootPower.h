@@ -297,6 +297,7 @@ static bool hostSuspend (void)
   }
   gPower.txAfter = tx;
   IOLockUnlock (gHost.lock);
+  hostOwnPark (true);
   gPower.state = UfsPower::Suspended;
   hostPowerLog ("suspend %u: queue held and drained in %u ms, %s, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us; "
                 "%llu us in all", number, drained,
@@ -352,6 +353,7 @@ static bool hostResume (void)
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;
+  hostOwnPark (false);
   // ufs-iacr (RootQueue.h): the wake re-arms the aggregation before the queue is released (a host reset on the way here
   // cleared it — hostRecoverResumeReset; Hibern8 leaves it alone) and starts its counter empty. Only when it was verified
   // active at the takeover (gUfsIacrActive): after a fallback the register stays 0 (the boot is in the normal unaggregated

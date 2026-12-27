@@ -51,6 +51,7 @@ extern const uint8_t verified_root_key[];
 #include "TransferPoll.h"
 #include "CompletionIrq.h"           // UniXNU-piano: native-ufs-irq=1
 #include "CpuQos.h"                  // UniXNU-piano: the CPU latency hold while commands are waited for (ufs-qos)
+#include "UfsVotes.h"                // UniXNU-piano: storage's own memory vote and CPU clock floor (W-030)
 #include <kern/thread_call.h>
 // NATIVE_UFS_CPU_QOS: tooling/k27/build-native-ufs.sh sets it to 1 when the kernel the KC links exports piano_cpuidle_latency_hold
 // (k27 0061); the KC linker takes no weak imports, so without it the hold is not compiled in (PianoTouch's rule).
@@ -60,6 +61,7 @@ extern const uint8_t verified_root_key[];
 // UniXNU-piano 2026-11-29 (ufs-ahit): the link recovery of RootRecover.h (the SM8750 link commands it needs live in RootQueue.h).
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 #define NATIVE_UFS_RECOVER 1
+#define NATIVE_UFS_VOTES 1
 #endif
 #include "../common/PianoIrq.h"      // ArmCpu's SPI attach with the storm guard (SpiLine), the wake-up word (kick)
 #include "SmmuTakeover.h"
@@ -997,6 +999,75 @@ static void hostQosStart (void)
   gQos.limitUs = us <= 100000 ? us : 100000;
   gQos.lingerUs = (ms >= 1 && ms <= 10000 ? ms : 10) * 1000;
 }
+#if defined(NATIVE_UFS_VOTES) && NATIVE_UFS_VOTES
+// ---- Storage's own votes (UfsVotes.h; W-030) ------------------------------------------------------------------------------------------
+// The memory: PianoA830 owns the applications processor's one DRAM vote and folds this owner in beside PCIe's, video's and the
+// display's ("piano-storage-ddr-floor", kB/s, 0 withdraws). The clock: PianoThermal holds the input boost's floor for storage, under
+// every ceiling ("piano-storage-boost", 1 / 0). Counters in machdep.native_ufs_slots_stats.
+static UfsVotes gVotes;
+static IOSimpleLock *gVotesLock = nullptr;
+static IOLock *gVotesSend = nullptr;
+static thread_call_t gVotesNow = nullptr, gVotesLater = nullptr;   // two: a delayed entry replaces an immediate one still pending
+struct HostVotesPort {
+  uint64_t now () { return mach_absolute_time (); }
+  uint64_t ticks (uint32_t us) { return irqTicks (us); }
+  void lock () { IOSimpleLockLock (gVotesLock); }
+  void unlock () { IOSimpleLockUnlock (gVotesLock); }
+  uint32_t rung (uint32_t bits) { return read32 (gHost.hc, 0x58) & bits; }
+  void sendLock () { IOLockLock (gVotesSend); }
+  void sendUnlock () { IOLockUnlock (gVotesSend); }
+  void kick () { thread_call_enter (gVotesNow); }
+  void arm (uint64_t at) { thread_call_enter_delayed (gVotesLater, at); }
+  UfsVoteReply send (unsigned receiver, bool on)
+  {
+    struct Receiver { const char *service, *function; uint32_t value; };
+    static constexpr Receiver kReceivers[kUfsVoteReceivers] = {
+      { "PianoThermal", "piano-storage-boost", 1 }, { "PianoA830", "piano-storage-ddr-floor", kUfsMemoryKbps } };
+    static IOService *services[kUfsVoteReceivers];   // retained for the boot; under sendLock
+    const Receiver &r = kReceivers[receiver];
+    IOService *&service = services[receiver];
+    if (!service) {
+      OSDictionary *match = IOService::serviceMatching (r.service);
+      service = match ? IOService::copyMatchingService (match) : nullptr;
+      if (match) match->release ();
+      if (!service) return UfsVoteReply::Absent;
+    }
+    const IOReturn status = service->callPlatformFunction (r.function, false, reinterpret_cast<void *> (uintptr_t (on ? r.value : 0)),
+                                                           nullptr, nullptr, nullptr);
+    return status == kIOReturnSuccess ? UfsVoteReply::Taken : status == kIOReturnUnsupported ? UfsVoteReply::Absent : UfsVoteReply::Failed;
+  }
+};
+// Not from a panic: its commands poll alone on a stopped system.
+static bool hostVotesOn (void) { return gVotesLock && !gHostPanic; }
+static void hostOwnBegin (uint32_t bit, bool detached)
+{
+  HostVotesPort port;
+  if (hostVotesOn ()) ufsVotesBegin (port, gVotes, bit, detached);
+}
+static void hostOwnWait (uint32_t bit) { HostVotesPort port; if (hostVotesOn ()) ufsVotesWait (port, gVotes, bit); }
+static void hostOwnEnd (uint32_t bit) { HostVotesPort port; if (hostVotesOn ()) ufsVotesEnd (port, gVotes, bit); }
+static void hostOwnAbandon (uint32_t bit) { HostVotesPort port; if (hostVotesOn ()) ufsVotesAbandon (port, gVotes, bit); }
+static void hostOwnStopped (void) { HostVotesPort port; if (hostVotesOn ()) ufsVotesStopped (port, gVotes); }
+static void hostOwnPark (bool park)
+{
+  HostVotesPort port;
+  if (!hostVotesOn ()) return;
+  if (park) ufsVotesPark (port, gVotes);
+  else ufsVotesUnpark (port, gVotes);
+}
+static void votesNow (thread_call_param_t, thread_call_param_t) { HostVotesPort port; ufsVotesSettle (port, gVotes); }
+static void votesLater (thread_call_param_t, thread_call_param_t) { HostVotesPort port; ufsVotesTimer (port, gVotes); }
+// At the bring-up, before the first command.
+static void hostVotesStart (void)
+{
+  if (gVotesLock) return;
+  gVotesNow = thread_call_allocate (votesNow, nullptr);
+  gVotesLater = thread_call_allocate (votesLater, nullptr);
+  gVotesSend = IOLockAlloc ();
+  if (gVotesNow && gVotesLater && gVotesSend) gVotesLock = IOSimpleLockAlloc ();
+  if (!gVotesLock) IOLog ("NativeUfs: no memory for storage's memory and CPU votes; commands run without them\n");
+}
+#endif
 #if defined(NATIVE_UFS_RECOVER) && NATIVE_UFS_RECOVER
 // ufs-ahit: the hold's linger never outlasts the auto-hibernate idle time (CpuQos.h lingerCapUs).
 static void hostRecoverAhitChanged (uint64_t idleUs)
@@ -1232,7 +1303,7 @@ static int slotStatsSysctl (struct sysctl_oid *, void *, int, struct sysctl_req 
   if (!gQueueDepthRead) snprintf (depth, sizeof (depth), "unread");
   else snprintf (depth, sizeof (depth), "%d", gQueueDepth.device);
   snprintf (lu, sizeof (lu), "%d", gQueueDepthRead ? gQueueDepth.lu : -1);
-  char line[1024];
+  char line[1536];
   const uint64_t *h = take.inflight;
   snprintf (line, sizeof (line), "slots=%u pool=%u limit=%u reserve=%u nutrs=%u dev_qd=%s lu_qd=%s busy=%u held=%08x peak=%u "
             "takes=%llu waits=%llu wait_us=%llu spare_refused=%llu inflight=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
@@ -1254,6 +1325,27 @@ static int slotStatsSysctl (struct sysctl_oid *, void *, int, struct sysctl_req 
             (unsigned long long) gQos.releases,
             (unsigned long long) (hostMicros (gQos.heldTicks +
               (__atomic_load_n (&gQos.handle, __ATOMIC_RELAXED) >= 0 ? mach_absolute_time () - gQos.since : 0)) / 1000));
+#if defined(NATIVE_UFS_VOTES) && NATIVE_UFS_VOTES
+  if (gVotesLock) {
+    IOSimpleLockLock (gVotesLock);
+    const UfsVotes q = gVotes;
+    IOSimpleLockUnlock (gVotesLock);
+    const uint64_t now = mach_absolute_time ();
+    size_t at = strlen (line);
+    snprintf (line + at, sizeof (line) - at, " own=%08x own_detached=%08x own_orphan=%08x own_parked=%d", q.live, q.detached,
+              q.orphan, q.parked ? 1 : 0);
+    static constexpr const char *kNames[kUfsVoteReceivers] = { "cpu", "ddr" };
+    for (unsigned i = 0; i < kUfsVoteReceivers; ++i) {
+      const UfsVote &v = q.vote[i];
+      at = strlen (line);
+      // held: 0 no, 1 in force, 2 asked for or given back without an answer yet
+      snprintf (line + at, sizeof (line) - at, " %s_held=%d %s_holds=%llu %s_releases=%llu %s_failures=%llu %s_held_ms=%llu", kNames[i],
+                !v.held ? 0 : v.confirmed ? 1 : 2, kNames[i], (unsigned long long) v.holds, kNames[i], (unsigned long long) v.releases,
+                kNames[i], (unsigned long long) v.failures, kNames[i],
+                (unsigned long long) (hostMicros (v.heldTicks + (v.held ? now - v.since : 0)) / 1000));
+    }
+  }
+#endif
   return SYSCTL_OUT (req, line, strlen (line) + 1);
 }
 static void slotSysctls (void)
@@ -1685,6 +1777,9 @@ static bool hostBringUp (const char **why)
   if (!gSlotPrds) IOLog ("NativeUfs: PRD workspace unavailable; store I/O uses slot data buffers\n");
   hostSlotPolicyBoot ();
   hostQosStart ();
+#if defined(NATIVE_UFS_VOTES) && NATIVE_UFS_VOTES
+  hostVotesStart ();
+#endif
   // ufs-iacr (the perf audit's Quick Win Q4): native-ufs-iacr=1 arms the completion interrupt aggregation on the legacy
   // request list before the takeover (UTRIACR 0x4c, Linux ufshcd's SDB defaults: 31 completions or 80 us, whichever
   // first; RootQueue.h). Default 0 keeps hostStartQueue's hard disable byte-identical. =1 verifies that IAEN and the

@@ -106,6 +106,23 @@ static inline uint32_t hostLinkEvents (const UfsSlot &, uint32_t) { return 0; }
 static inline bool hostRecoverCold (void) { return false; }
 static inline void hostRecoverCompleted (const UfsSlot &, uint32_t, bool, uint64_t, uint64_t, uint32_t) {}
 #endif
+// UniXNU-piano 2026-12-27 (W-030): who owns the memory and the clock storage asks for (UfsVotes.h; the port's). Without
+// NATIVE_UFS_VOTES nobody is asked. None of these waits for an answer.
+#if defined(NATIVE_UFS_VOTES) && NATIVE_UFS_VOTES
+static void hostOwnBegin (uint32_t bit, bool detached);   // before each doorbell of the bit
+static void hostOwnWait (uint32_t bit);      // a detached command is waited for now
+static void hostOwnEnd (uint32_t bit);       // the command completed
+static void hostOwnAbandon (uint32_t bit);   // its waiter gave up: no proof that the controller did
+static void hostOwnStopped (void);           // the host controller read back disabled
+static void hostOwnPark (bool park);         // a system sleep: on return nothing is held; the wake
+#else
+static inline void hostOwnBegin (uint32_t, bool) {}
+static inline void hostOwnWait (uint32_t) {}
+static inline void hostOwnEnd (uint32_t) {}
+static inline void hostOwnAbandon (uint32_t) {}
+static inline void hostOwnStopped (void) {}
+static inline void hostOwnPark (bool) {}
+#endif
 // Terminal admission is independent of the reversible suspend hold.
 static bool gShutdownStarted;
 static bool hostShuttingDown ()
@@ -205,6 +222,7 @@ static void hostRing (const UfsSlot &slot, bool announced, uint32_t timeoutUs, u
   gSlotTimeoutUs[slot.index] = timeoutUs;
   if (hostRecoverCold ()) __atomic_or_fetch (&gSlotCold, slot.bit, __ATOMIC_RELAXED);
   else if (__atomic_load_n (&gSlotCold, __ATOMIC_RELAXED) & slot.bit) __atomic_and_fetch (&gSlotCold, ~slot.bit, __ATOMIC_RELAXED);
+  hostOwnBegin (slot.bit, __atomic_load_n (&gDetached, __ATOMIC_RELAXED) & slot.bit);
   if (announced) {
     // The doorbell first: the handler reads gOutstanding before the doorbell register, so it never takes a bit not yet rung for a
     // finished command (CompletionIrq.h). The waiter polls its own bit after this in any case.
@@ -362,8 +380,12 @@ static IOReturn hostAwait (const UfsSlot &slot, unsigned direction, uint32_t dat
   hostWaitEnd (cold || round ? 0 : dataBytes, waited, slept);
   hostPerfDepth (-1);
   hostPerfSpan (kUfsPerfDevice, deviceStart, dataBytes);
-  if (end == UfsTransferEnd::Completed)
+  if (end == UfsTransferEnd::Completed) {
+    hostOwnEnd (slot.bit);   // first: an owned command keeps the port from a sleep, so its doorbell may be read
     hostRecoverCompleted (slot, dataBytes, cold, waited, lastPoll, __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE));
+  } else {
+    hostOwnAbandon (slot.bit);
+  }
   gRootDiagnostic.polls = state.polls;
   gRootDiagnostic.dbSeen = state.doorbellSeen;
   gRootDiagnostic.isSeen = state.interruptSeen;
@@ -1174,6 +1196,7 @@ static IOReturn hostStoreEnd (UfsStoreOp &op, bool *live)
 {
   *live = false;
   __atomic_and_fetch (&gDetached, ~op.slot.bit, __ATOMIC_RELAXED);   // collected now: waited for again
+  hostOwnWait (op.slot.bit);
   const unsigned direction = op.write ? 1 : 2;
   const uint32_t bytes = op.blocks * 4096U;
   uint32_t scsi = 0;

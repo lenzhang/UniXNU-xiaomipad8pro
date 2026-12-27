@@ -361,6 +361,7 @@ static bool hostRecoverReset (const char **step, const char **why)
   hostWaitRegister (0x60, 1, 0, 10);
   hostWrite (0x34, 0);
   if (!hostWaitRegister (0x34, 1, 0, 100)) { *why = "HCE did not read 0"; IOLockUnlock (gHost.lock); return false; }
+  hostOwnStopped ();
   *step = "host controller enable";
   hostWrite (0x34, 1);
   if (!hostWaitRegister (0x34, 1, 1, 100) || !hostWaitRegister (0x30, 8, 8, 100)) {
