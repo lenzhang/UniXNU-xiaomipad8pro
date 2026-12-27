@@ -168,10 +168,12 @@ publish; the RAM root keeps booting.
 standard. ShengUfs and the Odin3 fork are reused under their own licences (check `LICENSE` in each repo before
 copying). No Linux code is copied.
 
-## 12. Power: system sleep (`native-ufs-suspend=1`) and auto-hibernate (`native-ufs-ahit=MS`)
+## 12. Power: system sleep and auto-hibernate (`native-ufs-ahit=MS`)
 
-Status 2026-11-11: **built, host-tested, linked into a KC with the k27 0063 kernel; not run on the tablet.** Both are off by default:
-without them NativeUfs is not in the power tree, never holds its queue and AHIT stays 0, as before. The contract this implements:
+Status 2026-11-11: **built, host-tested, linked into a KC with the k27 0063 kernel; not run on the tablet.** Since 2026-12-27
+NativeUfs always takes part in a system sleep, gates its nine GCC clocks in Hibern8 (`UfsSleepClocks.h`) and cancels a sleep it cannot
+join: the kernel withdraws the buses then (`../power.md` §3.8), and a clock left on stalls the SoC until its watchdog. Auto-hibernate at run
+time stays off by default. The contract this implements:
 [`../power.md`](../power.md) §4 and `package/include/PianoPowerContract.h`. Code: `package/NativeUfs/RootPower.h` (the sequence,
 shared with the host harness), `NativeUfs.cpp` (the power-tree join, `setPowerState`, the exports), `RootQueue.h`
 (`hostLinkCommand` also takes DME_HIBERNATE_ENTER), `RootCommands.h` (the hold in `hostSlotTake`), `package/NativeRamBlock/PowerHold.h`
@@ -193,13 +195,14 @@ shared with the host harness), `NativeUfs.cpp` (the power-tree join, `setPowerSt
 | MPHY TX_FSM_STATE (attribute 0x41, TX lane 0) = 1: the lane is in HIBERN8; ufs-qcom checks exactly this of a hibernated link | spec | `ufs-qcom.c` `ufs_qcom_check_hibern8` |
 | Before any driver's off, IOPMrootDomain syncs the file systems (`disk_sync_callout` → `sync_internal`) and suspends the user tasks (`tasks_system_suspend`, then `vm_pageout_wait` up to 10 s): little I/O is left to meet the hold | verified | k27 `IOPMrootDomain.cpp` |
 | Children in the power tree go to off before their parent and come back after it (the parent's will-change notifies the children and waits for them; the did-change of a power rise notifies them after the parent's `setPowerState`); siblings run in parallel | verified | k27 `IOServicePM.cpp` (`notifyRootDomain`, `notifyChildren`) |
-| `setPowerState` returning an error is treated as an acknowledgement (`(result == IOPMAckImplied) \|\| (result < 0)`): a driver cannot cancel a system sleep that way, and k27 0062 has no driver veto (its only abort is a CPU that does not park); k27 0064 adds one, opt-in (`piano-sleep-cancel=1`, `pianopower::cancelSystemSleep` from kOff or PreSleep, `power.md` §3.7); NativeUfs calls it with `native-ufs-suspend-cancel=1` (2026-11-12, §12.3) | verified | k27 `IOServicePM.cpp` `driverSetPowerState`; `patches/k27/0062-*`, `0064-*` |
+| `setPowerState` returning an error is treated as an acknowledgement (`(result == IOPMAckImplied) \|\| (result < 0)`): a driver cannot cancel a system sleep that way, and k27 0062 has no driver veto (its only abort is a CPU that does not park); k27 0064 adds one (`pianopower::cancelSystemSleep` from kOff or PreSleep, `power.md` §3.7); NativeUfs calls it for every sleep it aborts (§12.3) | verified | k27 `IOServicePM.cpp` `driverSetPowerState`; `patches/k27/0062-*`, `0064-*` |
 
 ### 12.2 What NativeUfs holds, and what stays on (the votes are UEFI's)
 
-NativeUfs holds **no** clock, GDSC, regulator, RPMh or interconnect vote: it never writes GCC, TCSR, the QMP PHY or the PMIC
-(`GccUfs.h`: read-only probes; it has no RPMh client). Everything below is as UEFI's UFS driver left it and stays so through a
-sleep, with or without `native-ufs-suspend`:
+While the system is awake NativeUfs holds **no** clock, GDSC, regulator, RPMh or interconnect vote: everything below is as UEFI's
+UFS driver left it (`GccUfs.h`: read-only probes; no RPMh client). For a system sleep, with the link in Hibern8, it gates the
+GCC branches (`UfsSleepClocks.h`, since 2026-12-27) and opens the same ones at the wake, before the link's exit; the two GDSCs and
+the reference clock gate stay as UEFI left them (the header can collapse them; the reference leaves that off too). The state awake:
 
 | Resource | What | State natively |
 |---|---|---|
@@ -209,14 +212,12 @@ sleep, with or without `native-ufs-suspend`:
 | Supplies | vcc `vreg_l17b_2p5`, vccq `vreg_l1d_1p2`, PHY `vreg_l1j_0p91` / `vreg_l3g_1p2` | as UEFI set them |
 | Interconnect | `ufs-ddr`, `cpu-ufs` BCM votes | none from NativeUfs; UEFI's, if it made any |
 
-Consequence (**inferred**): Ubuntu found UFS clocks that never reached a zero reference "ultimately blocking CXO shutdown"
-(`../ubuntu-history/kernel.md` §2.1); natively every one of them stays enabled, so CXO shutdown (aosd), and possibly CX collapse,
-stay out of reach whatever NativeUfs does with the link. Hibern8 saves the link's own power (both M-PHY ends idle, the device's
-link layer down) and is the precondition of any gating. Not done here, each a later, separately gated step with its facts
-qualified first: the GCC branches and the GDSC gated with the link in Hibern8 (Linux: `ufshcd_setup_clocks` off, ufs-qcom's lane
-and device ref clock control), the PHY powered down (only with the link off), the device in UFS-Sleep (START STOP UNIT power
-condition 2 to the device well-known LU) with vcc off. Those would be the first writes NativeUfs ever makes to GCC: a gated branch
-touched again before it is ungated stalls the bus (the DWC3 lesson, `../power.md` §4).
+Why the gate: Ubuntu found UFS clocks that never reached a zero reference "ultimately blocking CXO shutdown"
+(`../ubuntu-history/kernel.md` §2.1), and a clock left on across a sleep whose votes are withdrawn stalls the AOP
+(`../power.md` §3.8). Hibern8 saves the link's own power (both M-PHY ends idle, the device's link layer down) and is the
+precondition of the gate. Not done here: the PHY powered down (only with the link off), the device in UFS-Sleep (START STOP UNIT
+power condition 2 to the device well-known LU) with vcc off. A gated branch touched again before it is ungated stalls the bus (the
+DWC3 lesson, `../power.md` §4): nothing reads the controller between the gate and the wake's ungate.
 
 ### 12.3 The system sleep
 
@@ -242,17 +243,14 @@ NativeUfs on (hostResume): DME_GET; DME_HIBERNATE_EXIT when 1; DME_GET != 1; NOP
 NativeRamBlock on: its held requests released
 ```
 
-- **The abort is NativeUfs's part only, unless asked.** An aborted suspend puts everything back as it was (queue released, AHIT, the
-  link active and proven by a NOP OUT) and the system sleeps with UFS up, which is exactly the behaviour before; the line says so.
-  **Since 2026-11-12, `native-ufs-suspend-cancel=1`** (default 0; host-tested, not run) turns the aborts a sleep must not happen in
-  into a cancel of the whole sleep (k27 0064's `pianopower::cancelSystemSleep` from the kOff, honoured only with
-  `piano-sleep-cancel=1`, `../power.md` §3.7): `RootPower.h` `UfsAbort` records why the suspend was aborted and `ufsCancelWanted`
+- **An abort cancels the sleep.** An aborted suspend puts everything back as it was (queue released, AHIT, the link active and proven
+  by a NOP OUT) and asks the kernel to cancel the whole sleep (`pianopower::cancelSystemSleep` from the kOff, `../power.md` §3.7;
+  until 2026-12-27 only with an argument): `RootPower.h` `UfsAbort` records why the suspend was aborted and `ufsCancelWanted`
   takes a power child's veto (the Data store did not sync: data not yet safe), I/O in flight (commands past the 1000 ms drain, or a
   doorbell set with the queue drained), the cache not synced, and a link that cannot go into Hibern8 (a fatal status, AHIT stuck, the
   UIC refusing, the enter failing: undone first, so the link is up again); not a precondition (the transport not up, quarantined, a
   panic in progress: the disk is no worse asleep). The cancel comes after the undo, so the queue runs again at once; the kernel then
-  wakes every driver as after an aborted park (`piano.cancelled`). Refused (no 0064, `piano-sleep-cancel=0`): the sleep goes on with
-  UFS up, as before. Without the argument such an abort logs that it would have asked. `tests/RootPower.cpp` checks the kind of
+  wakes every driver as after an aborted park (`piano.cancelled`). `tests/RootPower.cpp` checks the kind of
   every abort and which of them cancel.
 - **The Data disk.** Its store's writes are FUA (`PersistOverlay.h`): every acknowledged write is on the medium before it
   completes; the sync is belt and braces. Holding the disk at its own gate (not only in NativeUfs) keeps a multi-block request (the
@@ -294,19 +292,15 @@ sleep and the wake restores it.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `native-ufs-suspend=1` | 0 | NativeUfs (and the Data disk, with its store open read-write) in the power tree: §12.3. Exactly `1`; any other value is off |
 | `native-ufs-ahit=MS` | none (AHIT 0) | the controller's auto-hibernate after MS ms idle: §12.4 |
 | `native-ufs-suspend-abort-test=N` | 0 | a test's switch: suspend N is aborted as "I/O in flight" before anything is held or touched (no hold, drain, sync or UIC command), so the cancel path is proven with the link never in Hibern8 (`../power.md` §6 test C2) |
-| `native-ufs-suspend-cancel=1` | 0 | (with `native-ufs-suspend=1`) a suspend aborted for a state the system must not sleep in (Data store not synced, I/O in flight, cache not synced, the link not into Hibern8) asks the kernel to cancel the whole sleep (k27 0064, `piano-sleep-cancel=1`): §12.3 |
 | `native-ufs-recover=N` | 2 | (2026-11-29) the link recovery of §12.10: 0 none (a fault quarantines the transport as before), 1 link tier only, 2 link tier and host reset, 3 as 2 also when auto-hibernate never went on. Modes 1-2 are armed only once auto-hibernate went on (boot argument or sysctl) |
 
 ```
-NativeUfs: power: native-ufs-suspend=1: in the power tree; a system sleep holds and drains the queue, syncs the cache, turns auto-hibernate off and puts the link into Hibern8; any failure first undoes it and the sleep goes on with UFS up
-   (with native-ufs-suspend-cancel=1: "... and the kernel is asked to cancel the sleep (native-ufs-suspend-cancel=1)")
-NativeUfs: power: suspend 2 aborted (I/O in flight (drain: commands still running after 1000 ms)): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): cancelled, nothing is suspended (1 cancelled, 0 refused)
-NativeUfs: power: suspend 2 aborted (I/O in flight): a sleep that should not happen; native-ufs-suspend-cancel=1 would ask the kernel to cancel it   (without the argument)
+NativeUfs: power: in the power tree; a system sleep holds and drains the queue, syncs the cache, turns auto-hibernate off, puts the link into Hibern8 and gates its clocks; any failure first undoes it and cancels the sleep
+NativeUfs: power: suspend 2 aborted (I/O in flight (drain: commands still running after 1000 ms)): asked the kernel to cancel this sleep: cancelled, nothing is suspended (1 cancelled, 0 refused)
 NativeUfs: power: UFS clocks and GDSCs as UEFI left them (NativeUfs holds no vote to drop): GDSC fa22f800, PHY GDSC ..., AXI 08000001, AHB 88000003, UniPro ..., ICE ..., TX symbol 0 ..., RX symbol 0/1 .../..., PHY aux ..., aggre AXI 08000001
-NativeRamBlock: power: native-ufs-suspend=1: the Data disk is NativeUfs's power child (...)          (the store open read-write only)
+NativeRamBlock: power: the Data disk is NativeUfs's power child (...)          (the store open read-write only)
 NativeUfs: auto-hibernate: on (native-ufs-ahit=1000): AHIT 00000fe8, the controller takes the link into Hibern8 after 1000 ms without a command and back at the next one
 -- per sleep --
 NativeRamBlock: suspend 1: store synced in N us (state 2, generation G, P pages present); new requests held
@@ -356,7 +350,7 @@ everything and why U1 isolates the UFS part with the CPUs in WFI.
 
 | # | Image | Risk | Pass (lines) | On failure |
 |---|---|---|---|---|
-| U1 | `ram-pm-ufssleep0` (600 s; S1 + `native-ufs-suspend=1`) | medium: the first Hibern8 enter by our code; a wake that fails panics | at boot the two `NativeUfs: power:` lines; per cycle (3) `NativeUfs: suspend N: … link into Hibern8 (TX lane 0 5 -> 1)`, 0062's `woke after 30.0 s by timer`, `NativeUfs: resume N: link out of Hibern8 (TX lane 0 1 -> 5), NOP OUT answered`, the desktop and the USB console back; no `ABORTED`, no `FAILED` | an `ABORTED at <step>` line: the step and the registers say which fact was wrong (the sleep went on with UFS up: compare with S1); a panic or a stall after the wake: the mailbox's last `resume` line; keep `native-ufs-suspend` off |
+| U1 | `ram-pm-ufssleep0` (600 s; S1) | medium: the first Hibern8 enter by our code; a wake that fails panics | at boot the two `NativeUfs: power:` lines; per cycle (3) `NativeUfs: suspend N: … link into Hibern8 (TX lane 0 5 -> 1)`, 0062's `woke after 30.0 s by timer`, `NativeUfs: resume N: link out of Hibern8 (TX lane 0 1 -> 5), NOP OUT answered`, the desktop and the USB console back; no `ABORTED`, no `FAILED` | an `ABORTED at <step>` line: the step and the registers say which fact was wrong (the sleep went on with UFS up: compare with S1); a panic or a stall after the wake: the mailbox's last `resume` line |
 | U2 | `ram-pm-ufssleep1` (600 s; S2 + it) | as U1, CPUs in ret | as U1; `machdep.piano_sleep` as in S2 | as U1 |
 | U3 | `ram-pm-ufsahit` (900 s; `native-ufs-ahit=1000`, no sleep) | medium: run-time Hibern8 with no error recovery | `NativeUfs: auto-hibernate: on (native-ufs-ahit=1000): AHIT 00000fe8`; desktop as `base`, no `UFS ROOT FAILURE`, no I/O timeout; 10 min idle at the login window, then a burst (open apps, a large copy); PianoPower's lines for the A/B with `base` (minutes 2-9, cable out) | a timeout panic or a hung desktop: auto-hibernate stays off; record the last lines |
 | U4 | `ram-pm-ufsahitsleep` (600 s) | U1 + U3 | U1's lines with `auto-hibernate off for the sleep` and `auto-hibernate on again`; possibly `already in Hibern8 (auto-hibernate)` (then no enter; the wake still exits) | as U1 / U3 |

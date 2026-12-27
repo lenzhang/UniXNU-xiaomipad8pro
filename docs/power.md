@@ -426,23 +426,21 @@ goes down, and any active vote left in place persists through sleep), the **LLCC
   `piano-llcc-island-ok=1`, and a slice that reads not reserved at a decision keeps ss3 out there (cl5 instead). `piano-cpuidle=3` is
   then accepted at boot even with the slice not reserved yet;
 - the RPMh counters are logged at every suspend entry and wake: the proof, when the votes are gone;
-- the votes are the drivers' (§4); a kernel `rpmh_flush` equivalent (sleep set 0 / wake set restore in the SLEEP/WAKE TCSes,
-  refused while an active TCS is busy) is only needed for votes a driver must keep while awake, and only if DRV2's solver bit is
-  clear (probe line). The solver bit reads clear on this tablet (`solver config 0x4010100`) and most votes must stay while awake:
-  **k27 0086, `piano-sleep-rpmh=1`** is that equivalent (§3.8).
+- the votes: since k27 0205 the kernel owns the APPS RSC and writes its sleep and wake sets at every suspend (§3.8), and since 0206
+  the wake sources outlive CX (§3.8 too).
 
-#### 3.7 A driver's cancel of the suspend in progress (k27 0064, `piano-sleep-cancel=1`)
+#### 3.7 A driver's cancel of the suspend in progress (k27 0064, without an argument since 0207)
 
 Until 0064 a driver could not stop a sleep (0062's only aborts are its own: a CPU that does not park); a driver that could not go down
-put itself back up and the suspend went on without its saving (§4, `PianoPowerContract.h`). 0064 adds a cancel, **off unless
-`piano-sleep-cancel=1`**:
+put itself back up and the suspend went on without its saving (§4, `PianoPowerContract.h`). 0064 adds a cancel; it was behind
+`piano-sleep-cancel=1` until 0207 and is always honoured now:
 
 - **The call.** `pianopower::cancelSystemSleep(who, why)` (`PianoPowerContract.h`): IOPMrootDomain's `callPlatformFunction(
   "piano-sleep-cancel", false, who, why, NULL, NULL)`, so the kext links with any kernel (before 0064 the root domain answers
   `kIOReturnUnsupported`); or `piano_s2idle_cancel(who, why)` by name with a 0064 kernel. Thread context, from the driver's kOff
   (`setPowerState`) or its PreSleep platform action (`IOPlatformSleepAction`). Answers: `kIOReturnSuccess` (0) this suspend will not
   happen (asked now, or already by an earlier driver: the first one's name and reason are kept, later ones counted);
-  `kIOReturnUnsupported` (1) refused, the sleep goes on (`piano-sleep-cancel` not 1, or no `piano-sleep`); `kIOReturnNotReady` (2) no
+  `kIOReturnUnsupported` (1) refused, the sleep goes on (no `piano-sleep`); `kIOReturnNotReady` (2) no
   system sleep in progress; `kIOReturnBusy` (3) too late (frozen; cannot happen from a running driver).
 - **The window** (`piano_s2idle_policy.h`, host-tested): opened by IOPMrootDomain's `willNotifyPowerChildren` for the sleep state (the
   drivers go down next; any earlier request is forgotten), opened again when IOCPUSleepKernel starts, before PreSleep (keeping a
@@ -454,104 +452,78 @@ put itself back up and the suspend went on without its saving (§4, `PianoPowerC
   it under `cancelled`). Nothing was suspended, so nothing of the drivers' hardware state was lost beyond their own kOff.
 - **When to use it**: only for a state the system must not sleep in (a disk link that would not come back, data not yet safe),
   not for a saving lost: a cancel costs the whole suspend (the idle timer sleeps again later).
-- **The callers (2026-11-12, opt-in, default off; host-tested, not run)**:
-  - **NativeUfs**, `native-ufs-suspend-cancel=1` with `native-ufs-suspend=1` (`drivers/ufs.md` §12.3): from its kOff, after a suspend
+- **The callers (host-tested, not run; behind arguments until 2026-12-27)**:
+  - **NativeUfs** (`drivers/ufs.md` §12.3): from its kOff, after a suspend
     it had to abort and undo, for the aborts a sleep must not happen in (`RootPower.h` `UfsAbort` / `ufsCancelWanted`): a power
     child's veto (the Data store did not sync), I/O in flight (commands past the 1000 ms drain, a foreign doorbell), the cache not
     synced, a link that cannot enter Hibern8 (fatal status, AHIT stuck, the UIC refusing, the enter failing); not a precondition (the
     transport not up or quarantined, a panic: the disk is no worse asleep). Line `NativeUfs: power: suspend N aborted (WHY): asked
-    the kernel to cancel this sleep (native-ufs-suspend-cancel=1): cancelled, nothing is suspended (...)`; without the argument
-    `... a sleep that should not happen; native-ufs-suspend-cancel=1 would ask the kernel to cancel it`.
-  - **PianoA830**, `piano-gpu-suspend-cancel=1` with `piano-gpu-suspend=1` (`drivers/gpu.md`): from the kOff thread call, after a
-    failed slumber entry (the recovery had the GPU; waited for up to 3 s, possibly still running), before the acknowledgement; busy,
-    lost or off only lose the GPU's share (`A830SuspendMachine::cancelWanted`). Line `PianoA830: gpu suspend #N: cancel of the
+    the kernel to cancel this sleep: cancelled, nothing is suspended (...)`.
+  - **PianoA830** (`drivers/gpu.md`): from the kOff thread call, after a
+    failed slumber entry (the recovery had the GPU; waited for up to 3 s, possibly still running), before the acknowledgement, and when the
+    GPU is still busy: the kernel takes its rails away in a sleep; lost or off do not cancel (`A830SuspendMachine::cancelWanted`). Line `PianoA830: gpu suspend #N: cancel of the
     sleep: taken, nothing is suspended (a normal wake follows)`.
   - Test switches for an unattended proof with nothing going down: `native-ufs-suspend-abort-test=N` (suspend N aborted as I/O in
     flight before anything is held or touched), `piano-gpu-suspend-fail-test=N` (suspend N counts as a failed entry, the GPU not
-    touched, its suspend off for the boot as after a real failure). Test C2 in §6.
+    touched). Test C2 in §6.
 - **Test**: `piano-sleep-cancel-test=N` makes the kernel ask, through IOPMrootDomain's function as a driver would, at PreSleep of
-  suspend N (C0 refused without `piano-sleep-cancel=1`, C1 honoured; §6).
+  suspend N (C1; §6).
 
 Lines:
 ```
-piano-sleep: a driver may cancel the suspend in progress (piano-sleep-cancel=1): during its kOff or PreSleep, IOPMrootDomain's "piano-sleep-cancel" or piano_s2idle_cancel()
+piano-sleep: a driver may cancel the suspend in progress: during its kOff or PreSleep, IOPMrootDomain's "piano-sleep-cancel" or piano_s2idle_cancel()
 piano-sleep: piano-sleep-cancel-test=2: suspend 2 is cancelled at its PreSleep by the kernel's test caller
 IOCPUSleepKernel enter (piano: suspend-to-idle)
-piano-sleep: suspend 2 cancelled by piano-sleep-cancel-test: the test argument names this suspend (piano-sleep-cancel=1): nothing is suspended, the system wakes
+piano-sleep: suspend 2 cancelled by piano-sleep-cancel-test: the test argument names this suspend: nothing is suspended, the system wakes
 piano-sleep: suspend 2 cancelled before the park by piano-sleep-cancel-test (the test argument names this suspend): nothing suspended, a normal wake follows
 IOCPUSleepKernel exit (piano: cancelled)
 ```
 (during the park instead: `piano-sleep: suspend N cancelled during the park by WHO (WHY): the CPUs released, nothing suspended`);
-refused: `piano-sleep: WHO asks to cancel the suspend (WHY): not honoured (piano-sleep-cancel=0): the sleep goes on (refusal N)`
-(or `no system sleep in progress`, `too late (the CPUs are frozen)`; the first 16 of a boot, then every 64th). `machdep.piano_sleep`:
+refused: `piano-sleep: WHO asks to cancel the suspend (WHY): ...` with `no system sleep in progress` or `too late (the CPUs are
+frozen)` (the first 16 of a boot, then every 64th). `machdep.piano_sleep`:
 `...; wakes: ... keyboard 0 cancelled 1; driver cancels on (1 cancelled, 0 refused); LLCC island ...; rpmh ...`.
 
-#### 3.8 The DRV2 sleep / wake sets (k27 0086 / 0087, `piano-sleep-rpmh=1`)
+#### 3.8 The APPS RPMh votes, the PDC and the timed wake (k27 0205-0208)
 
-Default off. Stage 1 (empty sets) ran on a RAM boot on 2026-11-29: three timer sleeps, `ss3` entered for the whole 30 s each,
-no refusal, both sets disarmed after every wake, the firmware's `apss` sleep count moving with the `ss3` entries. Why: with `piano-sleep-state=1` the CPU subsystem never powers down, and with any state
-nothing wrote the APPS RSC's SLEEP / WAKE TCSes, so every ACTIVE vote (the drivers' and the boot chain's) stayed in force through
-a sleep and the AOP's `aosd` / `cxsd` / `ddr` counters never moved. As Linux's rpmh-rsc does when the system domain goes down:
+Built and host-tested on 2026-12-27, not run on a tablet. Adapted from
+[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (`patches/k27/NOTICE.md`). It replaces 0086 / 0087's
+table, in which each driver had to register each vote for each suspend, and the arguments `piano-sleep-rpmh`, `piano-gpu-sleep-ddr`,
+`piano-sleep-cancel`, `piano-sleep-usb` and `piano-rsc-irq`. Nothing here has a switch: `piano-sleep-state=3` with the LLCC island
+reserved is the whole condition.
 
-1. **The table.** A driver whose hardware is really down registers what one of its DRV2 resources shall be while asleep and after
-   the wake, during its kOff or its PreSleep platform action: `piano_rpmh_sleep_vote(owner, address, asleep, awake)`, or without
-   linking the kernel `IOPMrootDomain::callPlatformFunction("piano-rpmh-sleep-vote", false, owner, address, asleep, awake)`
-   (Success; Unsupported = the argument is off; NotReady = no sleep in progress; Busy = too late; BadArgument = not an ARC / VRM /
-   BCM address, a value its accelerator does not take, or asleep == awake; NoSpace = 32 entries; ExclusiveAccess = another owner has
-   the address). The entries are for the suspend in progress only: 0064's window, and a new sleep starts with an empty table.
-2. **The gate**, after the freeze, on the boot CPU, interrupts masked: `piano-sleep-state=3`; CPU_SUSPEND in OS-initiated mode;
-   `piano-llcc-island-live=1` and the island slice reading reserved at that moment (the override `piano-llcc-island-ok` does not
-   count); DRV2 mapped and as expected (version 3, the DRV's TCS count covering TCS 0-6, hardware solver off, no sleep / wake TCS in
-   AMC mode); no ACTIVE TCS busy (STATUS not 1, CONTROL not 0 or commands armed: a transfer in flight or one that timed out and
-   was left); no sleep / wake TCS armed by someone else (`piano-sleep-rpmh=2` replaces such a set); the table fitting.
-3. **The flush.** Both sets disarmed; each entry's command at the same position of sleep TCS 3-4 and wake TCS 5-6 (registration
-   order, 16 commands a TCS; the sleep set's commands without a response, the wake set's with one (k27 0087, as Linux's rpmh-rsc:
-   the wake set is complete before the CPUs run again); every write read back; the wake set armed before the
-   sleep set. Then the boot CPU's loop asks PSCI for `ss3`; the parked CPUs ask for their cluster's state at most. Before
-   the first request one parked CPU of every other cluster is woken once more and asks for its cluster's state again: in
-   OS-initiated mode that state is granted only to the CPU that is really the last of its cluster to suspend, and one that was
-   DENIED while the CPUs parked would otherwise stay in its CPU state for the whole sleep (Linux's idle loop comes round again;
-   a parked CPU's timer is masked).
-4. **Any doubt:** nothing is written, the loop stays at `cl5`, and the wake prints the reason.
-5. **After the wake**, still frozen, both sets are disarmed: a set written for one suspend cannot play at another power-down of
-   the CPU subsystem. A disarm that does not read back ends the flushes for the boot.
+1. **One owner of the votes (0205, `piano_rpmh.h`).** The kernel keeps, for every resource of cmd-db (0x81c60000) that DRV2 votes for,
+   the value while awake and the value asleep. A driver votes through `piano_rpmh_write()` or records what it wrote itself
+   (`PianoRpmhVote.h`, `Sm8750Rpmh.c`), under the lock word they all share. Asleep a resource is at 0; the exceptions are the
+   keepalive buses (Linux's list), MMCX (the display's registers live on it) and what the SoCCP still needs until it runs.
+   The boot chain's own votes are withdrawn the same way: no driver has to know them.
+2. **The sets.** After the freeze the kernel writes sleep TCS 3-4 and wake TCS 5-6 from that table, grouped by clock domain, reads
+   them back, arms the wake set first, wakes one parked CPU of every other cluster so that it asks for its cluster again, and asks for
+   `ss3`. An ACTIVE transfer in flight, a set that does not read back, or no reserved island: nothing is armed, `cl5` at most, and the
+   wake says why. After the wake both sets are disarmed before anything else.
+   **While 0196 stands, the kernel does not get this far**: cpu0, which runs the suspend's loop, stays in WFI, so `ss3` is not asked for
+   and CX and DDR stay up. The wake sources, the watchdog's feed, the cancel and the record below work all the same (host-tested both ways);
+   the battery gain of CX off waits for 0196's end.
+3. **The wake sources (0206, `piano_pdc.h`).** The GIC is off with CX, so a sampled level or a CPU timer wakes nothing. The PDC stays:
+   the power key and volume-down (PON), the charger (USBIN) and the RTC alarm come through the SPMI arbiter's line (PDC pin 1), the
+   cover on pin 122 (gpio80), the keyboard on pin 128 (gpio95). Each is latched in the PMIC or the PDC, so a plug or press shorter
+   than any poll wakes. A charger's loss is confirmed by a second reading, and our own VBUS is no supply. Where the DSP owns USBIN's
+   interrupt, the plug is seen at the DSP's doorbell or the next feed.
+4. **The timer and the watchdog.** The PMIC's RTC alarm is the suspend's timer. It fires every 10 s at most, for the Gunyah watchdog
+   (bark 30 s, bite 32 s), and at the end of `piano-sleep-max` or of a scheduled wake.
+5. **The doorbells (`piano_ipcc.h`).** What a DSP rings while the pad sleeps is cleared by the suspend's loop, so its level does not
+   hold the CPUs up; PianoAdsp reads the mailboxes after the wake (`piano_adsp_wake_drain`), so nothing it said is lost.
+6. **The record.** Elapsed seconds, returns, the interrupt, the reason and whether CX, DDR and AOSS went off are kept in the PMIC's SDAM
+   (0x68..0x6f), which a reset does not clear. After a sleep that ended in a reset, `tooling/k27/read-sleep-forensics.py` reads it from the
+   pad's Linux.
+7. **The devices.** The kernel now withdraws the buses a device's clocks need, so a clock left on stalls the AOP until the hardware
+   watchdog. UFS gates its nine GCC clocks in Hibern8, USB30 its clocks, PCIe0 goes to L2 and off, the video core
+   collapses, and the GPU's CX/MX votes go to 0 once the panel has stopped. **These drivers and this kernel go together: neither half is
+   safe with the other's old one.**
+8. **The clock (0208).** `settimeofday` also writes the RTC's offset cell (SDAM 0x72), so the time is right at the next boot.
 
-Stage 1 registers nothing: both sets are empty and `ss3` is asked with every vote in place (the system state, its timer wake
-and the watchdog under Gunyah, with no rail, clock or bus vote changed). The stages after it add entries owner by owner (DDR
-first, then the rails and bus votes, then XO with interrupt wakes through the PDC), each only when its hardware is down.
-
-**Stage 2, the DDR** (`piano-gpu-sleep-ddr=1`, default 0, with `piano-gpu-suspend=1`; not run on a tablet yet): PianoA830's host
-SH0 / MC0 / ACV are DRV2's only DDR votes, so at its PreSleep, after the suspend's votes went down (§4, PianoA830), it registers
-them: asleep no bandwidth (valid 0, x = y = 0, as Linux's sleep bucket of a keepalive BCM), after the wake the word in force (the
-keepalive minimum); ordered by clock domain (VCD), the commit bit on the last of each. Only when every DDR user it can see is
-down: the GPU in its full slumber, the display's scan-out stopped (`pianopower::displayScanout`), the USB gadget disconnected
-(PianoDwc3 publishes `piano-usb-quiesced` at its kOff: true only after a soft disconnect that halted the core, which every sleep
-does) and no USB host stack (`piano-usbhost` 0), the DDR vote at the keepalive minimum. Else no
-entry and one line why. Lines: `PianoA830: gpu suspend #N: sleep set: the DDR registered: 2 of 2 entries (address asleep/awake:
-0x50000 0x40000000/0x60004001, 0x50004 ...)` or `... the DDR NOT registered: <reason> (scanout ..., USB gadget ..., piano-usbhost
-..., DDR ... kB/s)`, and the kernel's `piano-sleep: suspend N: rpmh sleep vote by PianoA830: ...` per entry. Until the display
-stops its scan-out at sleep (M5, the panel sleep, whose wake is on HOLD) the scan-out runs through every sleep and the DDR is
-never registered: that is the gate working, not a failure.
-
-Lines: at boot `piano-sleep: the DRV2 sleep / wake sets are written at each suspend's freeze (piano-sleep-rpmh=1): ...`; at a
-suspend's entry the read-only pre-check `piano-sleep: suspend N: rpmh sets (piano-sleep-rpmh=1): V votes registered; pre-check:
-flushed: ... | <reason>: ...` (printed while the console still can: a hang in `ss3` leaves no later line); after the wake
-`piano-sleep: suspend N: rpmh sets: flushed: V votes in sleep TCS 3-4 and wake TCS 5-6 (...); ss3 asked A, entered E (T ms in
-it), denied D, rejected R; both sets disarmed after the wake`, or `... rpmh sets: no flush, cl5 at most: <reason>: ...`, and
-`piano-sleep: suspend N: parked CPUs 0xfe: cl5 entered C, denied D; CPUs 0x40 asked for their cluster's state again after the
-flush`. Reasons:
-`sleep-state`, `psci`, `island-not-live`, `island-not-reserved`, `unmapped`, `layout`, `solver`, `busy-tcs`, `foreign-set`,
-`full`, `write`, `stale-set`. `machdep.piano_sleep` ends with `; rpmh sets on (1): votes V, flushes F, refused R (<reason> n, ...
-last <reason>), disarms D; ss3 asked A, entered E, denied D, rejected R, T ms` (`; rpmh sets off` without the argument).
-
-`machdep.piano_rpmh_tcs` (root, read only, on any boot of this kernel): `drv2 id ... solver config ... config ...: N TCSes, M
-commands each; irq enable ..., status ...; layout ok`, one line per TCS (`tcsN active|sleep|wake|fast-path: status, control,
-wait, enable` with `(idle)` / `(busy)` / `(armed)`), one per command that is armed or has an address, the table (`sleep votes:
-...`, `voteN owner addr sleep wake`), the last suspend's pre-check and flush (`sets: ...`), and the AOP's DDR statistics block
-(`aop ddr stats: ...`). `machdep.piano_rpmh_subsys` (PianoPower; root, read only): the sleep statistics the subsystems publish
-in SMEM (`subsys name=apss|adsp|adsp_island|cdsp|modem|soccp|gpu|display ... count=... accumulated_ms=... asleep_now=...`).
-`piano-sleep-wdt-test=N`: suspend N's loop does not ping the Gunyah watchdog (with a timer above 32 s: a reset means the watchdog
-counts in the suspend's state, a timer wake that it does not).
+`machdep.piano_rpmh_tcs` (root, read only) shows the TCSes, the table with both values and the last suspend's verdict;
+`machdep.piano_rpmh_subsys` (PianoPower) the sleep statistics the subsystems publish. The proof of CX collapse is the AOP's `cxsd` count and time
+across a suspend. Tests: `tooling/k27/test-piano-suspend.py` (the kernel file on a model of the tablet), `tooling/k27/test-piano-rtc-set.py`.
 
 #### 3.9 Scheduled wakes and dark wake (k27 0088, `piano-sleep-sched=1`); the orderly shutdown at critical battery
 
@@ -623,11 +595,11 @@ The following table records the original division of work among drivers.
 | PianoPower | hand charging back as Ubuntu v1.1.0 (the source type's 5 V limits, CP stopped) — level 2 only; the gauges' I2C idle | re-send the full charger state (#18), read the port again | level 1 (read only): nothing; built with `piano-power-policy=1` (charging-policy.md §8), joined only then |
 | PianoWifi | **built** (from `piano-wifi>=2`, where something is first powered): the scan stopped, the virtual device deleted, the copy engine's rings disabled, WLAN_EN low and PERST# asserted; the rails stay voted (Bluetooth shares them) | nothing: the Wi-Fi path stays off until the next boot (`drivers/wifi.md` §10.14) | the ladder's own thread is asked to stop and waited for (2 s), never raced, so `setPowerState` answers with a 4 s deadline and acknowledges when it is done; later: the PCIe link down / root port D3 and an RF clock vote if `drivers/wifi.md` §10.3 needs one |
 | PianoBluetooth | from level 2 (built, `drivers/bluetooth.md` §8): the running ladder aborted, the UART's commands cancelled, its pins to pulled-down inputs, BT_EN low, its QUP2 vote bits withdrawn, the shared rails put (the helper's own enables withdrawn when Wi-Fi does not own them) | the ladder climbs again (firmware reloaded, ~1 s) | below `piano-bt=2` the radio is never powered; polled, no GIC line |
-| NativeUfs | **built with `native-ufs-suspend=1`, host-tested, not run** (`drivers/ufs.md` §12): hold and drain the queue, SYNCHRONIZE CACHE, AHIT 0, the link into Hibern8; any failure undoes it all (link up, NOP OUT, queue released) and the sleep goes on with UFS up (no driver can cancel a system sleep: §12.1). The clocks, GDSCs, ref clocks, supplies and bandwidth votes are **UEFI's**: NativeUfs holds none and gates none yet (§12.2: they stay on) | Hibern8 exit, NOP OUT, AHIT back, queue released; a link that does not come back: 5 logged attempts, then a panic | commands of the sleep window wait and run after the wake; `native-ufs-ahit=MS`: run-time auto-hibernate, opt-in (§12.4) |
+| NativeUfs | **built, host-tested, not run** (`drivers/ufs.md` §12): hold and drain the queue, SYNCHRONIZE CACHE, AHIT 0, the link into Hibern8; any failure undoes it all (link up, NOP OUT, queue released) and the sleep goes on with UFS up (no driver can cancel a system sleep: §12.1). The clocks, GDSCs, ref clocks, supplies and bandwidth votes are **UEFI's**: NativeUfs holds none and gates none yet (§12.2: they stay on) | Hibern8 exit, NOP OUT, AHIT back, queue released; a link that does not come back: 5 logged attempts, then a panic | commands of the sleep window wait and run after the wake; `native-ufs-ahit=MS`: run-time auto-hibernate, opt-in (§12.4) |
 | PianoThermal | tsens lower-threshold interrupts masked (when interrupts are used); no SCMI requests | the first zone update re-arms them | cpufreq: nothing |
 | PianoAudio | release LPASS_HW_MACRO / DCODEC votes when idle (Linux: 100 ms autosuspend) — **only after the LLCC island is confirmed reserved** | — | the island reset is about exactly this |
 | PianoTorch | torch off (four SPMI writes, synchronous in `setPowerState(kOff)`; also `systemWillShutdown`) | stays off (a new request lights it) | level 1: nothing |
-| NativeRamBlock | **built with `native-ufs-suspend=1`, host-tested, not run**, only with the Data store open read-write: NativeUfs's power child (off before the link, on after it); under its gate the store's SYNCHRONIZE CACHE (every acknowledged write is FUA already), then new requests held; a failed sync vetoes NativeUfs's suspend (the link stays up) | requests released | volatile Data: no part (nothing of it is on UFS) |
+| NativeRamBlock | **built, host-tested, not run**, only with the Data store open read-write: NativeUfs's power child (off before the link, on after it); under its gate the store's SYNCHRONIZE CACHE (every acknowledged write is FUA already), then new requests held; a failed sync vetoes NativeUfs's suspend (the link stays up) | requests released | volatile Data: no part (nothing of it is on UFS) |
 | ARMPlatformStandIn | nothing | nothing | — |
 | PianoSensors | level 4 (joined then): both sensor streams disabled (SNS message 10) before the acknowledgement, at most 800 ms; a stream not off by then has its QRTR port closed (the hub drops it), unless PianoPower asks for quiet | fresh streams if their consumers want them | below level 4 nothing; never the DSP (PianoPower's), docs/drivers/sensors.md §5c.4 |
 | NativeRamBlock, ARMPlatformStandIn | nothing | nothing | — |
@@ -649,7 +621,7 @@ without a hardware transition.
 | PianoSensors | at `piano-sensors=4` (joined once its main thread runs) | off: both sensor streams disabled (SNS message 10) and their answers awaited, acknowledged within 800 ms; a stream not off by then has its QRTR port closed (the hub drops a gone client's requests) unless PianoPower asks for quiet; on: fresh streams if their consumers want them | at level 4 | `drivers/sensors.md` §5c.4 |
 | PianoTouch | yes | its own change (the row above, `drivers/touch.md` §16); it reads `piano-display-power`, which NativeGopDisplay now always publishes | – | `drivers/touch.md` |
 | PianoBluetooth | at `piano-bt=2` | off (also `systemWillShutdown`): the running ladder aborted at its next poll, then `safeOff` (the UART's commands cancelled, its pins pulled-down inputs, BT_EN low, its own QUP2 vote bits withdrawn, the shared rails put with RELEASE unless Wi-Fi owns them); on: the ladder climbs again from level 2, asynchronously (the firmware reloaded, ~1 s) | at level 2 | `drivers/bluetooth.md` §8 |
-| NativeUfs | at `native-ufs-suspend=1`, once the root windows are prepared | off: the queue held and drained (≤ 1 s), SYNCHRONIZE CACHE, AHIT 0, the link into Hibern8; any failure undone (link up and proven by a NOP OUT, the queue released) and the sleep goes on with UFS up; on: Hibern8 exit, NOP OUT, AHIT back, the queue released (5 logged attempts, then a panic); an off before the first on is ignored; clocks/GDSCs/RPMh stay UEFI's | opt-in; `native-ufs-ahit=MS` (run-time auto-hibernate) separately | `drivers/ufs.md` §12 |
+| NativeUfs | once the root windows are prepared | off: the queue held and drained (≤ 1 s), SYNCHRONIZE CACHE, AHIT 0, the link into Hibern8; any failure undone (link up and proven by a NOP OUT, the queue released) and the sleep goes on with UFS up; on: Hibern8 exit, NOP OUT, AHIT back, the queue released (5 logged attempts, then a panic); an off before the first on is ignored; clocks/GDSCs/RPMh stay UEFI's | opt-in; `native-ufs-ahit=MS` (run-time auto-hibernate) separately | `drivers/ufs.md` §12 |
 | NativeRamBlock | with NativeUfs's, and only with the Data store open read-write (NativeUfs's power child) | off: the store synced under the disk's gate, new requests held (a failed sync vetoes NativeUfs's suspend); on: released | opt-in | `drivers/ufs.md` §12.3 |
 | PianoA830, PianoWifi, PianoAudio | not part of this change | see their pages | – | – |
 
@@ -717,11 +689,7 @@ Boot arguments of 0062:
 | `piano-sleep-wdt=0` | 1 | no Gunyah watchdog across the suspend |
 | `piano-sleep-test=S` | 0 | kIOPMSleepNow S s after boot completed and after each wake ... |
 | `piano-sleep-test-count=N` | 1 | ... N times |
-| `piano-sleep-cancel=1` (0064) | 0 | a driver's cancel of the suspend in progress is honoured (§3.7); else refused and logged |
 | `piano-sleep-cancel-test=N` (0064) | 0 | the kernel's test caller asks to cancel suspend N at its PreSleep (as a driver would) |
-| `piano-sleep-rpmh=1` (0086) | 0 | the DRV2 sleep / wake sets are written at each suspend's freeze and `ss3` is asked only after that (§3.8); `=2` also replaces a set found armed; needs `piano-sleep-state=3 piano-llcc-island-live=1`, else every flush is refused and the suspend stays at `cl5` |
-| `piano-sleep-wdt-test=N` (0086) | 0 | suspend N's loop does not ping the Gunyah watchdog (a test of its bite while suspended) |
-| `piano-gpu-sleep-ddr=1` (PianoA830, with `piano-gpu-suspend=1`) | 0 | at PreSleep SH0 / MC0 / ACV go into the kernel's DRV2 sleep set (asleep no bandwidth, awake the keepalive minimum) when the GPU is down, the scan-out stopped, the USB gadget disconnected and no USB host stack (§3.8 stage 2); needs `piano-sleep-rpmh=1` |
 | `machdep.piano_sleep_max_next` (0082, sysctl, root read-write) | 0 | a one-shot timer for the next suspend only: root writes S (10..600) and the next suspend attempt wakes after S s by `timer`, in place of `piano-sleep-max` for that suspend; the attempt uses it up whatever its outcome (woken, aborted, cancelled), 0 clears it, an arm no suspend took within 600 s is dropped; out of bounds EINVAL, without `piano-sleep=1` ENOTSUP (nothing changes); the read gives the seconds armed (0 none). Unset, every suspend has `piano-sleep-max`'s timer as before and `machdep.piano_sleep` reads as before (its `max` stays the boot argument's). The installed profile (`piano-sleep-max=0`) gets unattended sleep tests with it |
 
 Lines (0062): `piano-sleep: system sleep is suspend-to-idle: CPUs down to ret while suspended (OS-initiated), wake mask 0x1 (...),
@@ -761,7 +729,7 @@ tooling/k27/test-piano-pm.sh                                               # hos
 K273_KERNEL=<prepared kernel-k273-0062-...-native.macho> PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k273/build-k273-image.sh   # KC + ADT
 tooling/k27/build-pm-test-images.sh            # out/ram-pm-{base,probe,idle1,idle2,idle1pd,idle3,sleep0,sleep1,sleep2,sleepkey,measure}
                                                #   and the storage side's {ufssleep0,ufssleep1,ufsahit,ufsahitsleep,ufsmeasure}
-tooling/k27/build-pm-test-images.sh cancel0 cancel llccsleep llccidle3   # 0064's C0, C1, L2, L3 (a 0064 kernel in the KC)
+tooling/k27/build-pm-test-images.sh cancel llccsleep llccidle3   # 0064's C0, C1, L2, L3 (a 0064 kernel in the KC)
 ```
 (`$K` = `$PIANO_K27_TREE`. Built offline here from an APFS clone of the k27 tree with its own object directory: kernel
 sha256 `24940c6dd10bee7d…`, KC with the 14 native kexts `f0a92af1f3696fc4…`, layout check passed; images `ram-pm-probe`
@@ -785,14 +753,13 @@ run. For `sleepkey` with the cover: `PIANO_EXTRA_KEXTS=$PWD/out/k27/kext/PianoKe
 | L1 (before 0204; its image is gone) | `ram-pm-island` (300 s) | medium: LLCC writes under Gunyah (an abort, or a slice changed under its user: PianoPower level 1 keeps the DSP stopped) | unattended | `llcc: piano-llcc-island=1: programmed and read back; ATTR0 0x7fffffff (AND view 0x7fffffff) ATTR1 0 ...` (or `already reserved`), `llcc: island ready` | `REFUSED ...` / `READ-BACK FAILED ... restored`: the slice stays as found, CX-off sleep off; record the line |
 | G1 | `ram-pm-gsleep1` (600 s) | medium: the GPU down and its votes lowered across S2's suspends | unattended: 3 cycles, 30 s each | per cycle `gpu suspend #n: GPU down in X ms (... CX GDSC collapsed)`, `IOPlatformSleepAction -> PianoA830`, `gpu suspend: votes down ... CX 0x... -> 0x140`, the kernel's suspend lines, `IOPlatformWakeAction -> PianoA830`, `gpu resume: votes back`, `gpu resume #n: GPU awake in X ms (within the 100 ms bound)`; after each wake the desktop draws (`row0 GPU RUN`) | `REFUSED: still busy`: a client kept the GPU busy (rerun with the screen locked); a hang in the suspend: the watchdog resets, the mailbox ends at the last `gpu` line |
 | G2 | `ram-pm-gsleep2` (600 s) | as G1, plus PianoDpu's panel sleep (B1e) | unattended | as G1 with `scanout stopped` and `DDR ... -> 0 MB/s (keepalive minimum)`; the panel back after each wake | `scanout running` after the wait: B1e's own lines (`panel: sleep ...`); raise `piano-gpu-suspend-display-ms` |
-| G3 | `ram-pm-gsleep3` (600 s) | high: the rails' votes gone and ss3 while suspended, the island programmed, the UFS link in Hibern8 (`native-ufs-suspend=1`; USB and PCIe have no kOff yet) | attended, only after L1 showed `island ready` and G1/G2 passed | `CX 0x... -> 0 ... (the rails' votes gone)`; the RPMh line at wake: whether `cxsd` / `ddr` moved (the keepalive BCMs and CN0 still hold the DDR without a SLEEP set) | a reset: keep `piano-gpu-suspend-rails` at its default; the mailbox has the last line |
+| G3 | `ram-pm-gsleep3` (600 s) | high: the rails' votes gone and ss3 while suspended, the island programmed, the UFS link in Hibern8 | attended, only after L1 showed `island ready` and G1/G2 passed | `CX 0x... -> 0 ... (the rails' votes gone)`; the RPMh line at wake: whether `cxsd` / `ddr` moved (the keepalive BCMs and CN0 still hold the DDR without a SLEEP set) | a reset: keep `piano-gpu-suspend-rails` at its default; the mailbox has the last line |
 | GM | `ram-pm-gmeasure` (2400 s) | low (G1 passed) | as M | as M; the suspended current against M's (§6.4 step 3) | — |
-| C0 | `ram-pm-cancel0` (600 s, 0064) | as S2 | unattended: 3 test sleeps of 30 s, `piano-sleep-cancel-test=2` without `piano-sleep-cancel=1` | `piano-sleep: piano-sleep-cancel-test=2: ... (refused: piano-sleep-cancel=0)` at boot; at suspend 2 `piano-sleep: piano-sleep-cancel-test asks to cancel the suspend (...): not honoured (piano-sleep-cancel=0): the sleep goes on (refusal 1)` followed by that suspend's usual lines and `woke after 30.0 s by timer`; three timer wakes, `sysctl machdep.piano_sleep` `cancelled 0; driver cancels off (0 cancelled, 1 refused)` | the suspend does not happen: the default is not off (report the lines) |
-| C1 | `ram-pm-cancel` (600 s, 0064) | as S2 (a cancelled suspend parks nothing) | unattended, as C0 with `piano-sleep-cancel=1` | suspends 1 and 3 as S2; suspend 2: `IOCPUSleepKernel enter (piano: suspend-to-idle)`, `piano-sleep: suspend 2 cancelled by piano-sleep-cancel-test: ...: nothing is suspended, the system wakes`, `piano-sleep: suspend 2 cancelled before the park by piano-sleep-cancel-test (...)`, no `CPUs down to` / RPMh / `woke after` line for it, `IOCPUSleepKernel exit (piano: cancelled)`, the drivers' wake lines (PianoInput, PianoDwc3, PianoThermal ... `wake N`), `piano-sleep: test sleep 3 of 3 in 150 s`; the console continuous; `machdep.piano_sleep` `suspends 3 (aborted 0) ... cancelled 1; driver cancels on (1 cancelled, 0 refused)`; IOPMrootDomain's `piano-wake-reason` `cancelled` (`ioreg -r -n IOPMrootDomain -d 1`) | no wake after the cancel (the console stops): the watchdog is not armed on this path, `piano-reset-after` resets; report the last line |
+| C1 | `ram-pm-cancel` (600 s, 0064) | as S2 (a cancelled suspend parks nothing) | unattended, as S2 with `piano-sleep-cancel-test=2` | suspends 1 and 3 as S2; suspend 2: `IOCPUSleepKernel enter (piano: suspend-to-idle)`, `piano-sleep: suspend 2 cancelled by piano-sleep-cancel-test: ...: nothing is suspended, the system wakes`, `piano-sleep: suspend 2 cancelled before the park by piano-sleep-cancel-test (...)`, no `CPUs down to` / RPMh / `woke after` line for it, `IOCPUSleepKernel exit (piano: cancelled)`, the drivers' wake lines (PianoInput, PianoDwc3, PianoThermal ... `wake N`), `piano-sleep: test sleep 3 of 3 in 150 s`; the console continuous; `machdep.piano_sleep` `suspends 3 (aborted 0) ... cancelled 1; driver cancels on (1 cancelled, 0 refused)`; IOPMrootDomain's `piano-wake-reason` `cancelled` (`ioreg -r -n IOPMrootDomain -d 1`) | no wake after the cancel (the console stops): the watchdog is not armed on this path, `piano-reset-after` resets; report the last line |
 | L2 | `ram-pm-llccsleep` (600 s, 0064) | L1's (the island's writes) + S2's | unattended: 3 test sleeps of 30 s; `piano-llcc-island-live=1`, `piano-sleep-state=1` (no ss3) | the boot line `piano-pm: LLCC ISLAND1 (SCID 12): reserved ways X, bonus ways Y: ...` (the boot reading, before PianoA830), `piano-pm: LLCC ISLAND1 read again at each ss3 decision (piano-llcc-island-live=1) ...`; PianoA830's `llcc: piano-llcc-island=1: programmed and read back ...` (or `already reserved`); at each suspend `piano-sleep: suspend N: LLCC ISLAND1 read at the entry: reserved ways 0x7fffffff, bonus ways 0: reserved (piano-sleep-state < 3: ss3 not asked) (boot reading: NOT reserved)` and the first time `piano-sleep: LLCC ISLAND1 (SCID 12) now reserved: ...`; `machdep.piano_sleep` `LLCC island reserved (live: 3 reads, 3 reserved, last 0x7fffffff/0; boot not reserved)` | the entry reading equals the boot one although PianoA830 says programmed: the kernel reads another view than PianoA830 (report both lines); `REFUSED`/`READ-BACK FAILED` from PianoA830: as L1 |
 | L3 | `ram-pm-llccidle3` (300 s, 0064) | medium-high (I4's: ss3 at run time) | unattended, only after L2 showed the entry reading reserved, and I1/I2 passed | `piano-cpuidle: level 3 with the LLCC island slice not reserved now: ss3 waits for it ...` (or, if already reserved at boot, the usual level-3 line), the first summary's `LLCC ISLAND1 (SCID 12) now NOT reserved ...` then, after PianoA830's programming, `now reserved: ... ss3 allowed`; per-CPU lines with `state ss3 entries N` growing, `rejected 0`; RPMh `aosd` may move; no `piano-llcc-island-ok` in the image | reset or stall: keep N = 2 (as I4); ss3 entries stay 0 with `now reserved`: the system state never fits (busy CPUs, PianoTouch's 2000 µs hold): run at the idle login window |
 | W1 | `ram-p8-idle` (900 s) | low: only the paces of §1.1 change (PianoPolicy at level 1 sends nothing) | unattended, idle login window, Mac cable; the display sleeps by itself (macOS's timer: ~650 s in `ram-pm-idle1`) | `PianoA830: line ring 2048 x 160 bytes, logger thread running (woken by lines and pending row deadlines)`; `PianoA830: display power: following NativeGopDisplay's messages; display off: the mailbox looked at every 250 ms (...)`; `PianoA830: mailbox: a look every 1000 ms while its doorbell rings ...`, then `PianoA830: gpu mailbox: the render server rings the doorbell: a look every 1000 ms, no 1 ms polling (8 requests found after a ring, 0 without)` (or no such line: the plugin does not ring, the poll stays: record which); `PianoPolicy: watching NativeGopDisplay (the display power: a message per change, no tick)`; at the display's sleep `NativeGopDisplay: display off`, `NativeGopDisplay: display off: the VBL tick stopped, nothing queued or to refresh (stop 1; ...)`, PianoPolicy's `inputs: ... display off ...`; the eight `piano-cpuidle: cpuN ...` lines each minute: `ret entries` and residency against `ram-pm-idle1`'s (cpu6/7 ~178k at 34 %), before and after the display's sleep | GPU lines in one-second bursts (the logger printing only at its look): a lost wakeup, report the lines' timestamps; no `woken by lines and pending row deadlines`: an older KC |
-| C2 | `ram-p8-cancel` (600 s, 0064) | as C1: a cancelled suspend parks nothing, and the switches keep the UFS link and the GPU up (refused, the one suspend is S2's with both up) | unattended: one test sleep 150 s after boot; `native-ufs-suspend=1 native-ufs-suspend-cancel=1 native-ufs-suspend-abort-test=1 piano-gpu-suspend=1 piano-gpu-suspend-cancel=1 piano-gpu-suspend-fail-test=1 piano-sleep-cancel=1` | at boot `NativeUfs: power: native-ufs-suspend=1: in the power tree; ... and the kernel is asked to cancel the sleep (native-ufs-suspend-cancel=1)`, `PianoA830: gpu suspend: piano-gpu-suspend-cancel=1: ...`; at the sleep (either driver first) `NativeUfs: power: suspend 1 ABORTED by native-ufs-suspend-abort-test=1 (as I/O in flight; nothing held or touched)`, `NativeUfs: power: suspend 1 aborted (I/O in flight (test: native-ufs-suspend-abort-test)): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): cancelled, nothing is suspended (1 cancelled, 0 refused)`, `PianoA830: gpu suspend #1: REFUSED (piano-gpu-suspend-fail-test=1: a failed entry, the GPU not touched); ...`, `PianoA830: gpu suspend #1: cancel of the sleep: taken, nothing is suspended (a normal wake follows)`; then `IOCPUSleepKernel enter (piano: suspend-to-idle)`, `piano-sleep: suspend 1 cancelled before the park by NativeUfs (...)` (or `by PianoA830`), `IOCPUSleepKernel exit (piano: cancelled)`, the drivers' wake lines, the console continuous, no `woke after` line; `machdep.piano_sleep` `cancelled 1` | `refused (piano-sleep-cancel=0, ...)` from both: the KC's kernel predates 0064 (then a normal S2 suspend and `woke after 30.0 s by timer`); no NativeUfs line at the sleep: it did not join (its boot `power:` line) |
+| C2 | `ram-p8-cancel` (600 s, 0064) | as C1: a cancelled suspend parks nothing, and the switches keep the UFS link and the GPU up (refused, the one suspend is S2's with both up) | unattended: one test sleep 150 s after boot; `native-ufs-suspend-abort-test=1 piano-gpu-suspend=1 piano-gpu-suspend-fail-test=1` | at boot `NativeUfs: power: native-ufs-suspend=1: in the power tree; ... and the kernel is asked to cancel the sleep (native-ufs-suspend-cancel=1)`, `PianoA830: gpu suspend: piano-gpu-suspend-cancel=1: ...`; at the sleep (either driver first) `NativeUfs: power: suspend 1 ABORTED by native-ufs-suspend-abort-test=1 (as I/O in flight; nothing held or touched)`, `NativeUfs: power: suspend 1 aborted (I/O in flight (test: native-ufs-suspend-abort-test)): asked the kernel to cancel this sleep (native-ufs-suspend-cancel=1): cancelled, nothing is suspended (1 cancelled, 0 refused)`, `PianoA830: gpu suspend #1: REFUSED (piano-gpu-suspend-fail-test=1: a failed entry, the GPU not touched); ...`, `PianoA830: gpu suspend #1: cancel of the sleep: taken, nothing is suspended (a normal wake follows)`; then `IOCPUSleepKernel enter (piano: suspend-to-idle)`, `piano-sleep: suspend 1 cancelled before the park by NativeUfs (...)` (or `by PianoA830`), `IOCPUSleepKernel exit (piano: cancelled)`, the drivers' wake lines, the console continuous, no `woke after` line; `machdep.piano_sleep` `cancelled 1` | `refused (piano-sleep-cancel=0, ...)` from both: the KC's kernel predates 0064 (then a normal S2 suspend and `woke after 30.0 s by timer`); no NativeUfs line at the sleep: it did not join (its boot `power:` line) |
 
 The GPU's rows come after S1-S2 passed without the GPU's part and after the stall right after a bring-up is understood
 (`forensics-2026-11-11.md` §5, R3): G1 adds a GPU transition at every suspend and resume. Build: `tooling/k27/build-pm-test-images.sh
@@ -802,20 +769,22 @@ B1e's own test first (`drivers/dpu.md` §8.3, image e0). Built offline here on t
 `ram-pm-gsleep2` `b0ffdee6ce89a3b4…`, `ram-pm-gsleep3` `c33688c73d62fd49…`, `ram-pm-gmeasure` `11ce4501356874a5…`; rebuild in the main
 checkout before a run.
 
+The rows C0 (`ram-pm-cancel0`) and every `piano-sleep-cancel`, `native-ufs-suspend` or `piano-gpu-suspend-cancel` value that a
+recorded line below still quotes belong to kernels before 0207: a cancel is always honoured now (§3.7, §3.8).
+
 **The next unattended queue (2026-11-12; these follow the pol-*/pm-* images already queued).** One KC: `K27_KERNEL=<kernel-k27-0064-native.macho>
 PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-keyboard.sh | tail -1) PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh`,
-then `tooling/k27/build-policy-test-images.sh gpuslot` and `tooling/k27/build-pm-test-images.sh cancel0 cancel llccsleep llccidle3`.
+then `tooling/k27/build-policy-test-images.sh gpuslot` and `tooling/k27/build-pm-test-images.sh cancel llccsleep llccidle3`.
 Each image's own arguments (on top of its script's BASE; `piano-reset-after` is the run's length, every reset into ABL fastboot):
 
 | Order | Image | Its arguments | Proof (console) |
 |---|---|---|---|
 | 1 | `ram-pol-gpuslot` (600 s) | `piano-power=1 piano-thermal=2 piano-policy=2 piano-gpu-dcvs-max=607 piano-policy-lpm=1` | `policy.md` §9 P7: `PianoPolicy: PianoA830: 4 GPU ceiling slots ...: Power Saver's ceiling is client 1 ...`, `PianoPolicy: PianoA830: GPU ceiling 342 MHz (Power Saver's GPU ceiling; client 1, the power profile's slot)`, `PianoA830: gpu ceiling 342 MHz (power profile's; slots thermal 0, power profile 342, 0, 0 MHz; the lowest wins; #1)`, `PianoThermal: [Ns] cpufreq: profile Power Saver (PianoPolicy)`, then `ceiling 1785 MHz (on power; profile Power Saver)` |
-| 2 | `ram-pm-cancel0` (600 s) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=3 piano-sleep-max=30 piano-sleep-cancel-test=2` | C0: `... asks to cancel the suspend (...): not honoured (piano-sleep-cancel=0): the sleep goes on (refusal 1)`, three `woke after 30.0 s by timer` |
-| 3 | `ram-pm-cancel` (600 s) | as 2 plus `piano-sleep-cancel=1` | C1: `piano-sleep: suspend 2 cancelled before the park by piano-sleep-cancel-test (...)`, `IOCPUSleepKernel exit (piano: cancelled)`, `test sleep 3 of 3 in 150 s`, suspends 1 and 3 `woke after 30.0 s by timer` |
-| 4 | `ram-pm-llccsleep` (600 s; after `ram-pm-island`, L1) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=3 piano-sleep-max=30 piano-llcc-island-live=1` | L2: `piano-pm: LLCC ISLAND1 read again at each ss3 decision ...`, PianoA830's `llcc: piano-llcc-island=1: programmed and read back`, each suspend's `LLCC ISLAND1 read at the entry: reserved ways 0x7fffffff, bonus ways 0: reserved (piano-sleep-state < 3: ss3 not asked) (boot reading: NOT reserved)` |
+| 3 | `ram-pm-cancel` (600 s) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=3 piano-sleep-max=30 piano-sleep-cancel-test=2` | C1: `piano-sleep: suspend 2 cancelled before the park by piano-sleep-cancel-test (...)`, `IOCPUSleepKernel exit (piano: cancelled)`, `test sleep 3 of 3 in 150 s`, suspends 1 and 3 `woke after 30.0 s by timer` |
+| 4 | `ram-pm-llccsleep` (600 s; after `ram-pm-island`, L1) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=3 piano-sleep-max=30 piano-llcc-island=1 piano-llcc-island-live=1` | L2: `piano-pm: LLCC ISLAND1 read again at each ss3 decision ...`, PianoA830's `llcc: piano-llcc-island=1: programmed and read back`, each suspend's `LLCC ISLAND1 read at the entry: reserved ways 0x7fffffff, bonus ways 0: reserved (piano-sleep-state < 3: ss3 not asked) (boot reading: NOT reserved)` |
 | 5 | `ram-pm-llccidle3` (300 s; after 4, `ram-pm-idle1`, `ram-pm-idle2`) | `piano-cpuidle=3 piano-llcc-island-live=1` | L3: `piano-cpuidle: level 3 with the LLCC island slice not reserved now: ss3 waits for it ...`, then `piano-cpuidle: LLCC ISLAND1 (SCID 12) now reserved: ... ss3 allowed` and `state ss3 entries N` (N > 0) in the per-CPU lines |
 | 6 | `ram-p8-idle` (900 s) | `piano-cpuidle=1 piano-policy=1` | W1: `logger thread running (woken by lines and pending row deadlines)`, `display off: the VBL tick stopped ...` after the display's sleep, the mailbox's doorbell line (or its absence), `PianoPolicy: watching NativeGopDisplay (the display power: a message per change, no tick)`; the per-CPU `ret entries` against `ram-pm-idle1`'s |
-| 7 | `ram-p8-cancel` (600 s; after C1) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=1 piano-sleep-max=30 piano-sleep-cancel=1 native-ufs-suspend=1 native-ufs-suspend-cancel=1 native-ufs-suspend-abort-test=1 piano-gpu-suspend=1 piano-gpu-suspend-cancel=1 piano-gpu-suspend-fail-test=1` | C2: `NativeUfs: power: suspend 1 aborted (I/O in flight ...): asked the kernel to cancel this sleep ...: cancelled`, `PianoA830: gpu suspend #1: cancel of the sleep: taken`, `piano-sleep: suspend 1 cancelled before the park by NativeUfs (...)` (or PianoA830), `IOCPUSleepKernel exit (piano: cancelled)` |
+| 7 | `ram-p8-cancel` (600 s; after C1) | `piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=1 piano-sleep-max=30 native-ufs-suspend-abort-test=1 piano-gpu-suspend=1 piano-gpu-suspend-fail-test=1` | C2: `NativeUfs: power: suspend 1 aborted (I/O in flight ...): asked the kernel to cancel this sleep ...: cancelled`, `PianoA830: gpu suspend #1: cancel of the sleep: taken`, `piano-sleep: suspend 1 cancelled before the park by NativeUfs (...)` (or PianoA830), `IOCPUSleepKernel exit (piano: cancelled)` |
 
 Build of 6–7 with `tooling/k27/build-pm-test-images.sh p8idle p8cancel` from the same KC (into `out/ram-p8-idle`,
 `-cancel`). The BASEs: pm and p8 images `piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-power=1 piano-power-period=10 piano-usb=2
@@ -913,15 +882,12 @@ the main checkout before a run if the queue's other images are built there.
 - Time: an RTC alarm wake (Linux's rtcwake) is not offered: `piano-sleep-max` is the timer, and `machdep.piano_sleep_max_next`
   (k27 0082) a one-shot one for the next suspend. powerd's scheduled wakes (`pmset schedule/relative wake`, DHCP renewals) are
   still not serviced.
-- The GPU's suspend (§4): its host votes are the system's only CX/MX/DDR votes, lowered at PreSleep while drivers outside the power
-  tree may still run and while UFS (its link in Hibern8 at most, its clocks on: `drivers/ufs.md` §12.2), USB and PCIe stay clocked:
-  the rails' default floor is NOM_L1 for that reason, and `piano-gpu-suspend-rails=0` is safe only once those are gated. A GPU that
-  cannot go down normally stays up and the sleep goes on without its share. The 0064 opt-in cancel covers a failed GPU entry as
-  described in §3.7.
-- Not done: RPMh sleep/wake sets (kernel; SH0/MC0/CN0's keepalive minimum persists through the sleep without them), PDC wake
-  routing, PSCI SYSTEM_SUSPEND (needs CPU_OFF/ON in ArmCpu), macOS dark wakes (every wake is full; a cancelled suspend wakes fully
-  too). Built, not run (0064, opt-in): the kernel's re-read of the LLCC island at each ss3 decision (§3.6, tests L2/L3) and a
-  driver-initiated cancel of a suspend (§3.7, C0/C1); its two callers (NativeUfs, PianoA830) are opt-in too (C2).
+- The GPU's suspend (§4): since 2026-12-27 its CX/MX/DDR votes go to 0 at PreSleep once the panel has stopped, because UFS, USB30 and
+  PCIe0 gate their own clocks (§3.8) and the kernel's sleep set takes the rest away. While the panel scans CX/MX stay at NOM_L1. A GPU that cannot go down cancels the sleep
+  (§3.7).
+- Not done: PSCI SYSTEM_SUSPEND (needs CPU_OFF/ON in ArmCpu), macOS dark wakes (every wake is full; a cancelled suspend wakes fully
+  too). Built, not run (0064, opt-in): the kernel's re-read of the LLCC island at each ss3 decision (§3.6, tests L2/L3); NativeUfs and PianoA830 call the
+  driver's cancel (C2).
 
 ### 8. Files
 

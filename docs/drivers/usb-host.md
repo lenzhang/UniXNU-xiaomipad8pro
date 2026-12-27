@@ -606,8 +606,8 @@ parked `gRunning` is false, so a system sleep is answered by its `setPowerState`
 take within 2 s is withdrawn while still pending. If the worker already claimed it, the host waits for quiescence and attempts
 device reclaim only. An unresolved release is held for the boot guard. A real Apple loan keeps interrupt delivery running for
 endpoint and slot completions until the Apple stack retires. A safe return parks the controller for sleep and lets PianoDwc3
-reclaim it on wake. Published USB media defers voluntary retirement and cancels sleep until ejected. With system sleep enabled,
-real Apple loans require `piano-sleep-cancel=1`.
+reclaim it on wake. Published USB media defers voluntary retirement and cancels sleep until ejected
+(the kernel always honours that cancel since k27 0207).
 
 ### 7. Boot args and component
 

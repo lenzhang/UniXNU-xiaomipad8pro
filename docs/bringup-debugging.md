@@ -150,7 +150,7 @@ details. The series at this revision has no 0072 patch file, and no 0084 here: t
 | [0061](../patches/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch) | Adds PSCI CPU idle states and counters. |
 | [0062](../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch) | Adds suspend-to-idle and wake reporting. |
 | [0063](../patches/k27/0063-k27-piano-boot-guard-SECS-the-installed-system-s-boo.patch) | Adds the installed boot guard and CPU liveness checks. |
-| [0064](../patches/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch) | Checks the live LLCC island reservation and lets drivers cancel a pending suspend. |
+| [0064](../patches/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch) | Checks the live LLCC island reservation and lets drivers cancel a pending suspend (always honoured since 0207). |
 | [0065](../patches/k27/0065-k27-a-failed-contiguous-kmem-allocation-gives-its-pages-back-ungobbled.patch) | Rejects oversized contiguous allocations early and fixes page accounting on failure. |
 | [0066](../patches/k27/0066-k27-piano-boot-args-the-ADT-s-tail-appended-to-the-boot-args.patch) | Appends the selected ADT boot-argument tail before tunable and kext reads. |
 | [0067](../patches/k27/0067-k27-cs-native4k-threads-N-and-cs-native4k-skip-1-the-native-4K-code-signing-pre-hash.patch) | Adds parallel native 4 KiB code-signing pre-hash and its opt-in skip. |
