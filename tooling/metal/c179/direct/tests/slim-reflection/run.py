@@ -45,9 +45,9 @@ with tempfile.TemporaryDirectory(prefix="reflection-") as tmp:
            "-I", out, "-I", direct, "-I", engine, "-I", root / "tooling/metal/turnip-a830/frontend",
            "-I", root / "package/PianoA830/adreno830", "-I", root / "package/NativeGopDisplay"]
     sources = {"reflection": here / "reflection.mm", "tex": engine / "tex/DirectTextureDescriptors.cpp"}
-    metal = "xcrun -sdk macosx metal -std=metal3.1 "
+    metal = "xcrun -sdk macosx metal -std=metal4.0 "
     jobs = [sp.Popen(["sh", "-ec", script, here], env=env, cwd=out) for script in (
-        "".join(f'{metal} -c "$0"/{name}.metal -o {name}.air; xcrun -sdk macosx metallib {name}.air -o {name}.metallib;'
+        "".join(f'{metal} "$0"/{name}.metal -o {name}.metallib;'
                 for name in ("arguments", "linked")),
         f'{metal} -DLIBRARY -dynamiclib -install_name @executable_path/libtone.metallib "$0"/dynamic.metal -o libtone.metallib;'
         f'{metal} "$0"/dynamic.metal -L . -ltone -o preloaded.metallib')]

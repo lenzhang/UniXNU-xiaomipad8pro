@@ -289,6 +289,7 @@ static NAMDirectStructType* directBuildStructType(NSDictionary* json)
 @implementation NAMDirectThreadgroupArgument
 @end
 
+// Not in the interfaces: MTLArgument and MTLBinding declare `type` with two different enumerations.
 static void directRegisterReflectionProtocols()
 {
     static dispatch_once_t once;
@@ -404,53 +405,14 @@ static native::AirInput directStageAir(NAMDirectFunction* function, MTLLinkedFun
             computeConstants(function), linked};
 }
 
-static char kDirectFnRefBindingsKey, kDirectFnRefAnnotationKey;
-
-static Class directFunctionReflectionClass()
-{
-    static Class cls = Nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class base = objc_getClass("MTLFunctionReflection") ?: NSObject.class;
-        Class allocated = objc_allocateClassPair(base, "NAMDirectFunctionReflection", 0);
-        if (!allocated)
-            return;
-        auto bindingsImp = imp_implementationWithBlock(^id(id self) {
-            return objc_getAssociatedObject(self, &kDirectFnRefBindingsKey);
-        });
-        auto annotationImp = imp_implementationWithBlock(^id(id self) {
-            return objc_getAssociatedObject(self, &kDirectFnRefAnnotationKey);
-        });
-        class_addMethod(allocated, @selector(bindings), bindingsImp, "@@:");
-        class_addMethod(allocated, @selector(userAnnotation), annotationImp, "@@:");
-        objc_registerClassPair(allocated);
-        cls = allocated;
-    });
-    return cls;
-}
-
-static id directLibraryFunctionReflection(NAMDirectLibrary* library, NSString* name)
-{
-    if (!library || !name.length)
-        return nil;
-    NSData* bytes = library.bytes;
-    __strong NSDictionary* decoded = nil;
-    if (!piano_nam_air_function_reflection(
-            library.parsedAIR.get(), bytes.bytes, bytes.length, name.UTF8String,
-            &decoded, directTakeReflection) || !decoded)
-        return nil;
-    Class cls = directFunctionReflectionClass();
-    if (!cls)
-        return nil;
-    NAMDirectFunction* fn = (NAMDirectFunction*)[library newFunctionWithName:name];
-    NSArray<NAMDirectArgument*>* bindings = directBuildReflectionArguments(decoded[@"bindings"], fn);
-    id reflection = [cls new];
-    if (bindings.count)
-        objc_setAssociatedObject(reflection, &kDirectFnRefBindingsKey, bindings, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    if (NSString* annotation = decoded[@"userAnnotation"]; [annotation isKindOfClass:NSString.class])
-        objc_setAssociatedObject(reflection, &kDirectFnRefAnnotationKey, annotation, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    return reflection;
-}
+API_AVAILABLE(macos(26.0), ios(26.0))
+@interface NAMDirectFunctionReflection : MTLFunctionReflection
+@property(nonatomic,copy) NSArray<id<MTLBinding>>* bindings;
+@property(nonatomic,copy) NSString* userAnnotation;
+@end
+@implementation NAMDirectFunctionReflection
+@synthesize bindings, userAnnotation;
+@end
 
 static NSArray<NAMDirectArgument*>* directFunctionStageReflection(NAMDirectFunction* function)
 {
@@ -670,66 +632,50 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
 }
 
 @implementation NAMDirectLibrary (NAMDirectReflection)
-- (id)reflectionForFunctionWithName:(NSString*)name
+- (MTLFunctionReflection*)reflectionForFunctionWithName:(NSString*)name API_AVAILABLE(macos(26.0), ios(26.0))
 {
-    return directLibraryFunctionReflection(self, name);
+    NSData* bytes = self.bytes;
+    __strong NSDictionary* decoded = nil;
+    if (!name.length || !piano_nam_air_function_reflection(self.parsedAIR.get(), bytes.bytes, bytes.length, name.UTF8String,
+                                                           &decoded, directTakeReflection) || !decoded)
+        return nil;
+    auto* reflection = [NAMDirectFunctionReflection new];
+    NSArray* bindings = directBuildReflectionArguments(decoded[@"bindings"], (NAMDirectFunction*)[self newFunctionWithName:name]);
+    reflection.bindings = bindings.count ? bindings : nil;   // as Metal does for a function without any
+    reflection.userAnnotation = decoded[@"userAnnotation"];
+    return reflection;
 }
 @end
 
-@interface NAMDirectVertexAttribute : MTLVertexAttribute {
-@public
-    NSString* _attrName;
-    NSUInteger _attributeIndex;
-    MTLDataType _attributeType;
-    BOOL _active;
-    BOOL _patchData;
-    BOOL _patchControlPointData;
-}
-@end
-
-@implementation NAMDirectVertexAttribute
-- (NSString*)name { return _attrName; }
-- (NSUInteger)attributeIndex { return _attributeIndex; }
-- (MTLDataType)attributeType { return _attributeType; }
-- (BOOL)isActive { return _active; }
-- (BOOL)isPatchData { return _patchData; }
-- (BOOL)isPatchControlPointData { return _patchControlPointData; }
-@end
-
-@interface NAMDirectAttribute : MTLAttribute {
-@public
-    NSString* _attrName;
-    NSUInteger _attributeIndex;
-    MTLDataType _attributeType;
-    BOOL _active;
-    BOOL _patchData;
-    BOOL _patchControlPointData;
-}
-@end
-
-@implementation NAMDirectAttribute
-- (NSString*)name { return _attrName; }
-- (NSUInteger)attributeIndex { return _attributeIndex; }
-- (MTLDataType)attributeType { return _attributeType; }
-- (BOOL)isActive { return _active; }
-- (BOOL)isPatchData { return _patchData; }
-- (BOOL)isPatchControlPointData { return _patchControlPointData; }
-@end
+// Metal has two classes for one thing, an input of a stage.
+#define DIRECT_ATTRIBUTE(Name, Base) \
+    @interface Name : Base { \
+    @public \
+        NSString* _attributeName; \
+        NSUInteger _attributeIndex; \
+        MTLDataType _attributeType; \
+        BOOL _active, _patchData, _patchControlPointData; \
+    } \
+    @end \
+    @implementation Name \
+    @synthesize name = _attributeName, attributeIndex = _attributeIndex, attributeType = _attributeType, active = _active, \
+        patchData = _patchData, patchControlPointData = _patchControlPointData; \
+    @end
+DIRECT_ATTRIBUTE(NAMDirectVertexAttribute, MTLVertexAttribute)
+DIRECT_ATTRIBUTE(NAMDirectAttribute, MTLAttribute)
+#undef DIRECT_ATTRIBUTE
 
 @interface NAMDirectFunctionConstant : MTLFunctionConstant {
 @public
-    NSString* _constName;
+    NSString* _constantName;
     MTLDataType _dataType;
-    NSUInteger _constIndex;
+    NSUInteger _constantIndex;
     BOOL _required;
 }
 @end
 
 @implementation NAMDirectFunctionConstant
-- (NSString*)name { return _constName; }
-- (MTLDataType)type { return _dataType; }
-- (NSUInteger)index { return _constIndex; }
-- (BOOL)required { return _required; }
+@synthesize name = _constantName, type = _dataType, index = _constantIndex, required = _required;
 @end
 
 @interface NAMDirectFunctionPropertiesSnapshot : NSObject {
@@ -747,18 +693,16 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
 
 static const char kDirectFnPropertiesSnapshotKey = 0;
 
-static NSArray<MTLVertexAttribute*>* directBuildVertexAttributes(id raw)
+// A function that takes no stage input has null for a list.
+template <typename Attribute>
+static NSArray* directBuildAttributes(id raw)
 {
-    if (![raw isKindOfClass:NSArray.class])
+    if (raw == NSNull.null)
         return nil;
-    NSArray* arr = (NSArray*)raw;
-    auto* out = [NSMutableArray<MTLVertexAttribute*> arrayWithCapacity:arr.count];
-    for (NSDictionary* d in arr) {
-        if (![d isKindOfClass:NSDictionary.class])
-            continue;
-        auto* a = [NAMDirectVertexAttribute new];
-        NSString* name = d[@"name"];
-        a->_attrName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
+    auto* out = [NSMutableArray array];
+    for (NSDictionary* d in (NSArray*)raw) {
+        Attribute* a = [Attribute new];
+        a->_attributeName = d[@"name"];
         a->_attributeIndex = NSUInteger(directJsonU64(d, @"attributeIndex"));
         a->_attributeType = MTLDataType(directJsonU64(d, @"attributeType"));
         a->_active = [d[@"active"] boolValue];
@@ -769,87 +713,42 @@ static NSArray<MTLVertexAttribute*>* directBuildVertexAttributes(id raw)
     return [out copy];
 }
 
-static NSArray<MTLAttribute*>* directBuildStageInputAttributes(id raw)
+static NSDictionary<NSString*, MTLFunctionConstant*>* directBuildFunctionConstants(NSArray<NSDictionary*>* raw)
 {
-    if (![raw isKindOfClass:NSArray.class])
-        return nil;
-    NSArray* arr = (NSArray*)raw;
-    auto* out = [NSMutableArray<MTLAttribute*> arrayWithCapacity:arr.count];
-    for (NSDictionary* d in arr) {
-        if (![d isKindOfClass:NSDictionary.class])
-            continue;
-        auto* a = [NAMDirectAttribute new];
-        NSString* name = d[@"name"];
-        a->_attrName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
-        a->_attributeIndex = NSUInteger(directJsonU64(d, @"attributeIndex"));
-        a->_attributeType = MTLDataType(directJsonU64(d, @"attributeType"));
-        a->_active = [d[@"active"] boolValue];
-        a->_patchData = [d[@"patchData"] boolValue];
-        a->_patchControlPointData = [d[@"patchControlPointData"] boolValue];
-        [out addObject:a];
-    }
-    return [out copy];
-}
-
-static NSDictionary<NSString*, MTLFunctionConstant*>* directBuildFunctionConstants(id raw)
-{
-    if (![raw isKindOfClass:NSArray.class])
-        return @{};
-    NSArray* arr = (NSArray*)raw;
-    auto* out = [NSMutableDictionary<NSString*, MTLFunctionConstant*> dictionaryWithCapacity:arr.count];
-    for (NSDictionary* d in arr) {
-        if (![d isKindOfClass:NSDictionary.class])
-            continue;
+    auto* out = [NSMutableDictionary<NSString*, MTLFunctionConstant*> dictionaryWithCapacity:raw.count];
+    for (NSDictionary* d in raw) {
         auto* c = [NAMDirectFunctionConstant new];
-        NSString* name = d[@"name"];
-        c->_constName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
+        c->_constantName = d[@"name"];
         c->_dataType = MTLDataType(directJsonU64(d, @"type"));
-        c->_constIndex = NSUInteger(directJsonU64(d, @"index"));
+        c->_constantIndex = NSUInteger(directJsonU64(d, @"index"));
         c->_required = [d[@"required"] boolValue];
-        if (c->_constName.length)
-            out[c->_constName] = c;
+        if (c->_constantName.length)
+            out[c->_constantName] = c;
     }
     return [out copy];
 }
 
 static NAMDirectFunctionPropertiesSnapshot* directFunctionProperties(NAMDirectFunction* fn)
 {
-    if (!fn)
-        return nil;
     @synchronized(fn) {
         if (auto* cached = (NAMDirectFunctionPropertiesSnapshot*)objc_getAssociatedObject(fn, &kDirectFnPropertiesSnapshotKey))
             return cached;
 
         auto* snap = [NAMDirectFunctionPropertiesSnapshot new];
-        snap->patchType = MTLPatchTypeNone;
         snap->patchControlPointCount = -1;
-        snap->vertexAttributes = nil;
-        snap->stageInputAttributes = nil;
         snap->functionConstantsDictionary = @{};
 
         NSData* library = fn.libraryBytes;
-        const char* entry = (fn.entryName ?: fn.name).UTF8String;
-        if (entry) {
-            const bool specialized = (fn.constants != nil);
-            const auto values = specialized ? computeConstants(fn) : std::vector<native::FunctionConstant>{};
-            const auto packed = native::air_constants(values);
-            __strong NSDictionary* decoded = nil;
-            if (piano_nam_air_function_properties(
-                    fn.parsedAIR.get(),
-                    library ? library.bytes : nullptr,
-                    library ? library.length : 0,
-                    entry,
-                    specialized,
-                    packed.data(),
-                    packed.size(),
-                    &decoded, directTakeReflection) && decoded) {
-                snap->patchType = MTLPatchType(directJsonU64(decoded, @"patchType"));
-                NSNumber* countNum = decoded[@"patchControlPointCount"];
-                snap->patchControlPointCount = [countNum isKindOfClass:NSNumber.class] ? countNum.integerValue : -1;
-                snap->vertexAttributes = directBuildVertexAttributes(decoded[@"vertexAttributes"]);
-                snap->stageInputAttributes = directBuildStageInputAttributes(decoded[@"stageInputAttributes"]);
-                snap->functionConstantsDictionary = directBuildFunctionConstants(decoded[@"functionConstants"]);
-            }
+        const auto constants = native::air_constants(computeConstants(fn));
+        __strong NSDictionary* decoded = nil;
+        if (piano_nam_air_function_properties(fn.parsedAIR.get(), library.bytes, library.length,
+                                              (fn.entryName ?: fn.name).UTF8String, fn.constants != nil,
+                                              constants.data(), constants.size(), &decoded, directTakeReflection) && decoded) {
+            snap->patchType = MTLPatchType(directJsonU64(decoded, @"patchType"));
+            snap->patchControlPointCount = [decoded[@"patchControlPointCount"] integerValue];
+            snap->vertexAttributes = directBuildAttributes<NAMDirectVertexAttribute>(decoded[@"vertexAttributes"]);
+            snap->stageInputAttributes = directBuildAttributes<NAMDirectAttribute>(decoded[@"stageInputAttributes"]);
+            snap->functionConstantsDictionary = directBuildFunctionConstants(decoded[@"functionConstants"]);
         }
         objc_setAssociatedObject(fn, &kDirectFnPropertiesSnapshotKey, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return snap;
@@ -857,29 +756,12 @@ static NAMDirectFunctionPropertiesSnapshot* directFunctionProperties(NAMDirectFu
 }
 
 @implementation NAMDirectFunction (NAMDirectReflection)
-- (MTLPatchType)patchType
-{
-    NAMDirectFunctionPropertiesSnapshot* snap = directFunctionProperties(self);
-    return snap ? snap->patchType : MTLPatchTypeNone;
-}
-- (NSInteger)patchControlPointCount
-{
-    NAMDirectFunctionPropertiesSnapshot* snap = directFunctionProperties(self);
-    return snap ? snap->patchControlPointCount : -1;
-}
-- (NSArray<MTLVertexAttribute*>*)vertexAttributes
-{
-    NAMDirectFunctionPropertiesSnapshot* snap = directFunctionProperties(self);
-    return snap ? snap->vertexAttributes : nil;
-}
-- (NSArray<MTLAttribute*>*)stageInputAttributes
-{
-    NAMDirectFunctionPropertiesSnapshot* snap = directFunctionProperties(self);
-    return snap ? snap->stageInputAttributes : nil;
-}
+- (MTLPatchType)patchType { return directFunctionProperties(self)->patchType; }
+- (NSInteger)patchControlPointCount { return directFunctionProperties(self)->patchControlPointCount; }
+- (NSArray<MTLVertexAttribute*>*)vertexAttributes { return directFunctionProperties(self)->vertexAttributes; }
+- (NSArray<MTLAttribute*>*)stageInputAttributes { return directFunctionProperties(self)->stageInputAttributes; }
 - (NSDictionary<NSString*, MTLFunctionConstant*>*)functionConstantsDictionary
 {
-    NAMDirectFunctionPropertiesSnapshot* snap = directFunctionProperties(self);
-    return snap ? snap->functionConstantsDictionary : @{};
+    return directFunctionProperties(self)->functionConstantsDictionary;
 }
 @end

@@ -59,7 +59,7 @@ kernel void two_constants(texture2d<float> in [[texture(0)]],
     result[0] = c;
 }
 
-kernel void nested(constant Scene& scene [[buffer(3)]], device float4* result [[buffer(0)]],
+[[user_annotation("reads a scene")]] kernel void nested(constant Scene& scene [[buffer(3)]], device float4* result [[buffer(0)]],
                    uint2 id [[thread_position_in_grid]])
 {
     result[id.x] = scene.layers[0].read(id) + scene.layers[2].read(id) + scene.leaf->image.read(id) +

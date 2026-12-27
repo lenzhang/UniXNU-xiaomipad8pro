@@ -449,6 +449,20 @@ static void functions(const Pair& library)
     for (int color = 0; color < 2; ++color)
         compare("specialized draw_v properties", describe(function(library.ours, @"draw_v", color, -1)), describe(function(library.apple, @"draw_v", color, -1)));
 
+    // The library's reflection of a function it need not make. Metal has it for some builds of a library only.
+    unsigned reflected = 0;
+    for (NSString* name in [library.apple.functionNames arrayByAddingObject:@"missing"]) {
+        MTLFunctionReflection *mine = [library.ours reflectionForFunctionWithName:name], *theirs = [library.apple reflectionForFunctionWithName:name];
+        reflected += theirs != nil;
+        if (theirs) {
+            same(std::string(name.UTF8String) + " library reflection", mine.bindings, theirs.bindings);
+            check(mine.userAnnotation == theirs.userAnnotation || [mine.userAnnotation isEqual:theirs.userAnnotation], "its annotation");
+        } else if (mine) {
+            check(mine.bindings && [mine isKindOfClass:MTLFunctionReflection.class], "a library reflection of Direct's own");
+        }
+    }
+    std::printf("%u of %lu functions have a library reflection in Metal\n", reflected, library.apple.functionNames.count);
+
     // Core Image reads these two of a stitchable function.
     auto stitched = [](id<MTLLibrary> from) {
         auto* f = (NAMDirectFunction*)[from newFunctionWithName:@"stitched"];
