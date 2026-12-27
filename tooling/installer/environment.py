@@ -48,10 +48,17 @@ def set_installer(text, directory, cmdline):
     folder = PurePosixPath(directory).relative_to('EFI/UniXNU')
     want = dict(id=INSTALLER, title='Install and update', type='linux', **{key: f'{folder}/{name}' for key, name in ENTRY.items()},
                 args=cmdline.strip())
-    entry = '[[entry]]\n' + ''.join(f'{key} = {json.dumps(value)}\n' for key, value in want.items())
+    lines = {key: f'{key} = {json.dumps(value)}\n' for key, value in want.items()}
     blocks = re.split(r'^(?=[ \t]*\[)', text, flags=re.M)
-    at = [i for i, block in enumerate(blocks) if re.search(rf"""^\s*id\s*=\s*["']{INSTALLER}["']""", block, re.M)]
-    updated = ''.join([*blocks[:at[0]], entry, *blocks[at[0] + 1:]]) if at else text.rstrip('\n') + '\n' + entry
+    at = next((i for i, block in enumerate(blocks) if re.search(rf"""^\s*id\s*=\s*["']{INSTALLER}["']""", block, re.M)), None)
+    if at is None:
+        blocks.append('\n[[entry]]\n' + ''.join(lines.values()))
+    else:   # the user's comments in it stay
+        for key, line in lines.items():
+            found = re.compile(rf'^[ \t]*{key}[ \t]*=.*\n?', re.M)
+            blocks[at] = found.sub(lambda match: line, blocks[at]) if found.search(blocks[at]) else \
+                blocks[at].replace(lines['id'], lines['id'] + line)   # the id's line is written first
+    updated = ''.join(blocks)
     others = lambda menu: [e for e in menu['entry'] if e['id'] != INSTALLER]  # noqa: E731
     old, new = tomllib.loads(text), tomllib.loads(updated)
     if [e for e in new['entry'] if e['id'] == INSTALLER] != [want] or others(new) != others(old) or \

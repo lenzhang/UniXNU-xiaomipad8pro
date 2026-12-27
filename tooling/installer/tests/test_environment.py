@@ -369,6 +369,11 @@ class Menu(unittest.TestCase):
                         initrd='Installer/b/initramfs.img', dtb='Installer/b/piano.dtb', args=args)])
                 self.assertTrue(after.startswith(MENU) and (tail in before) == (tail in after))
 
+    def test_what_the_user_wrote_in_the_entry_stays(self):
+        note = '# mine: do not touch\n'
+        after = environment.set_installer(MENU + MAINT + note + '[extra]\nkey = 1  # kept\n', environment.DIR + '/b', 'c')
+        self.assertTrue(after.endswith(note + '[extra]\nkey = 1  # kept\n'))
+
 
 if __name__ == '__main__':
     unittest.main()
