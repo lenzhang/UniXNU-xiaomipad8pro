@@ -13,7 +13,6 @@ void storageBoost(bool busy)
   if (!scope.admitted) return;
   for (auto &ds : gScheduler->domains)
     schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
-      if (!busy) ds.idleSinceUpdate = true;   // the level held for storage is not a running thread's
       schedMove(*gScheduler, ds, FastRequest::Demand, mach_absolute_time());
     });
 }
