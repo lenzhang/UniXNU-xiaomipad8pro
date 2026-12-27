@@ -89,6 +89,7 @@ RUN set -eu; mkdir -p /opt/cross/bin /opt/cross/lib /opt/cross/include /opt/cros
     ln -s /usr/bin/sed sed/sed; \
     bin/clang -target arm64e-apple-ios26.0 -mkernel -ffreestanding -O2 -Wall -Werror -c src/cc_kext.c -o lib/cc_kext.o; \
     /opt/apple-toolchain/bin/aarch64-apple-darwin-libtool -static -D -o lib/libcc_kext.a lib/cc_kext.o
+# On Linux clang's address sanitizer also looks for leaks at exit; on a Mac it does not, and the host tests were written there.
 ENV PATH=/opt/cross/bin:/opt/apple-toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LANG=C.UTF-8 CC=clang CXX=clang++ LLVM_BIN=/opt/cross/bin LLVM_AS=/opt/cross/bin/llvm-as LLVM_NM=/opt/cross/bin/llvm-nm \
-    K27_GNU_SED_BIN=/opt/cross/sed DEVELOPER_DIR=/sdk GUNYAH_LINUX=1 GUNYAH_LINUX_MAKEFILE=/opt/cross/xnu-linux.mk
+    K27_GNU_SED_BIN=/opt/cross/sed DEVELOPER_DIR=/sdk GUNYAH_LINUX=1 GUNYAH_LINUX_MAKEFILE=/opt/cross/xnu-linux.mk ASAN_OPTIONS=detect_leaks=0
