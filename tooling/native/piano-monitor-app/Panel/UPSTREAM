@@ -1,0 +1,16 @@
+yzddmr6/onepluspad-2pro-macos
+userland/menubar/ at c5bee20a9044574b9d70caa91ff9fdf89406c2a0
+(last change 70ef6ee1fb6c1eb752b5b0d480868f2049c7c21a)
+boards/erhai/status-profile.json5 at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026 yzddMr6 and contributors. BSD-2-Clause-Patent, see LICENSE.
+See NOTICE.full-panelui-1227.md for the complete history and Piano changes.
+The release archive is external. Its pin is recorded for provenance only.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# ErhaiStatus, the menu bar app, as its repository releases it (https://github.com/yzddmr6/ErhaiStatus): the universal
+# app, which the utilities build re-signs with the Accessibility entitlement.
+
+[erhaistatus]
+version = "1.2.0"
+url = "https://github.com/yzddmr6/ErhaiStatus/releases/download/v1.2.0/ErhaiStatus-1.2.0.zip"
+filename = "ErhaiStatus-1.2.0.zip"
+sha256 = "de139e6c1f404b9d5bb8afb9f1e9afe420950f85ba9e37189508033b936e827d"
