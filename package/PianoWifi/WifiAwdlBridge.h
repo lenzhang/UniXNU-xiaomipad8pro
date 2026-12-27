@@ -233,7 +233,15 @@ struct WifiAwdlBridge {
   AwdlMgmtSlot mgmtSlots[kAwdlMgmtBufCount];
   AwdlDmaBuf reoqDma;
   uint32_t reoqSlotIdx = 0;
+  uint32_t activeReoqOff = 0;   // byte offset of this bringup's TID 0 / TID 16 queue pair in reoqDma
   bool dmaReady = false;
+  // AWDL block-ack recovery (PR #120): the BSSID peer's reorder queue starts at window 1; an ADDBA request moves it to
+  // the agreed window at the peer's sequence number, and a DELBA resets it. Counters for the tests and the diagnostics line.
+  bool baUpdatePending = false;
+  uint8_t baUpdateTid = 0;
+  uint16_t baUpdateWin = 0, baUpdateSsn = 0;
+  uint32_t baReqRx = 0, baRespTx = 0, baDelbaRx = 0, baQueueUpdates = 0;
+  uint16_t baLastWin = 0, baLastSsn = 0;
 
   // Peer lifecycle table (BSSID peer owned by AWDL VDEV 1).
   WifiPeerTable peers;
@@ -293,6 +301,8 @@ struct WifiAwdlBridge {
     dmaReady = false;
     reoqDma = {};
     reoqSlotIdx = 0;
+    activeReoqOff = 0;
+    baUpdatePending = false;
     for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) mgmtSlots[i] = AwdlMgmtSlot{};
     dropQueued();
     peers.reset();
@@ -639,6 +649,7 @@ struct WifiAwdlBridge {
           }
           return true;
         }
+        if (handleBaAction(rx.frame, rx.bytes)) return true;
       }
     }
     return false;
@@ -664,6 +675,7 @@ struct WifiAwdlBridge {
         dmeta.ppdu_ts = meta.ppduTs;
         dmeta.stripped_rfc1042 = view.strippedRfc1042 ? 1u : 0u;
         dmeta.decap_format = uint8_t(meta.decap);
+        dmeta.rssi_dbm = meta.rssiDbm;   // per-frame RX descriptor USER_RSSI, not a status ring value
         io.onRxData(io.ctx, &dmeta, view.payload, view.payloadLen);
       }
     });
@@ -885,7 +897,18 @@ struct WifiAwdlBridge {
         }
       }
       // At most one WMI command per ladder turn so we never exhaust the 2-credit HTC endpoint.
-      bool wmiUsed = processPeerCommands(io);
+      bool wmiUsed = false;
+      if (baUpdatePending) {
+        WmiWriter w;
+        const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid,
+                                                       baUpdateTid, reoqDma.bus + activeReoqOff, baUpdateWin);
+        if (n && io.sendWmi(io.ctx, wmiScratch, n) == 1) {
+          baUpdatePending = false;
+          ++baQueueUpdates;
+          wmiUsed = true;
+        }
+      }
+      if (!wmiUsed) wmiUsed = processPeerCommands(io);
       if (!wmiUsed) wmiUsed = drainActions(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendMifTemplate(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendSyncTemplate(io, nowMs, hostUs);
@@ -1227,6 +1250,7 @@ struct WifiAwdlBridge {
       const uint32_t n =
           assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid, 0, reoqDma.bus + off, 1);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+      activeReoqOff = off;
       subStep = 2;
       return false;
     }
@@ -1498,12 +1522,88 @@ struct WifiAwdlBridge {
     }
   }
 
+  // ---- AWDL block-ack recovery (sqlsec/Snapdragon-Hackintosh PR #120, MIT; see NOTICE.md). A new VDEV's BSSID peer has a
+  // reorder queue of window 1; the peer may already hold a window-64 agreement, so its A-MPDUs would be dropped. An ADDBA
+  // request moves the queue to the agreed window at the peer's sequence number and is answered; a DELBA resets the queue.
+  static uint32_t buildBaResponse(uint8_t *out, uint32_t cap, const uint8_t *da, const uint8_t *sa, const uint8_t *bssid,
+                                  uint8_t token, uint8_t tid, uint16_t win, uint16_t status)
+  {
+    if (!out || !da || !sa || !bssid || cap < 33u) return 0;
+    for (unsigned i = 0; i < 33u; ++i) out[i] = 0;
+    out[0] = 0xd0u;   // Action
+    macCopy(out + 4, da);
+    macCopy(out + 10, sa);
+    macCopy(out + 16, bssid);
+    out[24] = 3u;     // WLAN_CATEGORY_BACK
+    out[25] = 1u;     // ADDBA Response
+    out[26] = token;
+    out[27] = uint8_t(status & 0xffu);
+    out[28] = uint8_t(status >> 8);
+    const uint16_t bap = uint16_t((uint16_t(win & 0x3ffu) << 6) | (uint16_t(tid & 0x0fu) << 2) | (1u << 1));
+    out[29] = uint8_t(bap & 0xffu);
+    out[30] = uint8_t(bap >> 8);
+    return 33u;
+  }
+  bool handleBaAction(const uint8_t *f, uint32_t len)
+  {
+    if (!f || len < 27u) return false;
+    if ((f[0] & 0xfcu) != 0xd0u || f[24] != 3u) return false;
+    if (!macEquals(f + 4, activeSelfMac) && !macIsMulticast(f + 4)) return false;
+    if (!macEquals(f + 16, activeBssid)) return false;
+    const uint8_t action = f[25];
+    if (action == 0u) {   // ADDBA Request
+      if (len < 33u) return false;
+      const uint32_t bap = uint32_t(f[27]) | (uint32_t(f[28]) << 8);
+      const uint8_t tid = uint8_t((bap >> 2) & 0x0fu);
+      const uint16_t asked = uint16_t((bap >> 6) & 0x3ffu);
+      const uint16_t win = (asked > 0u && asked <= 64u) ? asked : 64u;
+      const uint16_t ssn = uint16_t(((uint32_t(f[31]) | (uint32_t(f[32]) << 8)) >> 4) & 0x0fffu);
+      ++baReqRx;
+      baLastWin = win;
+      baLastSsn = ssn;
+      if (tid == 0u && reoqDma.va && activeReoqOff + kReoQueueQosBytes <= reoqDma.bytes) {
+        reoQueuePatchAgreement(reoqDma.va + activeReoqOff, win, ssn);
+        dpdetail::publishBarrier();
+        baUpdatePending = true;
+        baUpdateTid = tid;
+        baUpdateWin = win;
+        baUpdateSsn = ssn;
+      }
+      uint8_t resp[33];
+      const uint32_t rlen = buildBaResponse(resp, sizeof resp, f + 10, activeSelfMac, activeBssid, f[26], tid, win, 0u);
+      if (rlen && enqueueAction(resp, rlen, activeFreq)) ++baRespTx;
+      return true;
+    }
+    if (action == 2u) {   // DELBA: back to a window of one (802.11 9.6.4.4: TID bits 4:7 of the parameter set at 26)
+      if (len < 30u) return false;
+      const uint32_t params = uint32_t(f[26]) | (uint32_t(f[27]) << 8);
+      const uint8_t tid = uint8_t((params >> 4) & 0x0fu);
+      ++baDelbaRx;
+      if (tid == 0u && reoqDma.va && activeReoqOff + kReoQueueQosBytes <= reoqDma.bytes) {
+        reoQueueInit(reoqDma.va + activeReoqOff, 0, 1, 0);
+        dpdetail::publishBarrier();
+        baUpdatePending = true;
+        baUpdateTid = tid;
+        baUpdateWin = 1;
+        baUpdateSsn = 0;
+      }
+      return true;
+    }
+    return action == 1u && len >= 33u;   // ADDBA Response, to a request of ours: it belongs to AWDL
+  }
+
   bool drainActions(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
     if (actionCount == 0) return false;
     AwdlActionItem &it = actionQ[actionHead];
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
+    const bool awdlVendor = it.length >= 29u && it.frame[24] == kAwdlActionCategoryVendor;
     stampAwdlActionTiming(it.frame, it.length, nextSeq, hostUs);
+    if (!awdlVendor) {   // Block-ack and other action frames carry just the 802.11 sequence control here
+      const uint16_t sc = uint16_t((nextSeq & 0x0fffu) << 4);
+      it.frame[22] = uint8_t(sc & 0xffu);
+      it.frame[23] = uint8_t(sc >> 8);
+    }
     if (!submitMgmtFrame(io, it.frame, it.length, it.freqMhz, nowMs)) return false;
     mgmtSeq = nextSeq;
     actionHead = (actionHead + 1) % kAwdlActionQueueCap;

@@ -151,6 +151,22 @@ static uint32_t makeMgmtRx(uint8_t *out, uint32_t cap, uint32_t status, const ui
   return wmiEnd(w);
 }
 
+// A WMI_MGMT_RX event carrying one 33-byte block-ack action frame.
+static uint32_t makeBaMgmtRx(uint8_t *out, uint32_t cap, const uint8_t frame[33])
+{
+  WmiWriter w;
+  wmiBegin(w, out, cap, kWmiEvtMgmtRx);
+  uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+  wmiPut(hdr, 0, 149);
+  wmiPut(hdr, 4, 33);
+  wmiPut(hdr, 5, 0);
+  wmiPut(hdr, 11, uint32_t(-50));
+  wmiPut(hdr, 16, 5745);
+  uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 33);
+  std::memcpy(arr, frame, 33);
+  return wmiEnd(w);
+}
+
 static void testFullLifecycleAndData()
 {
   const uint32_t memBytes = 256 * 1024;
@@ -797,10 +813,12 @@ static void testUnicastNoAckRetryAndAmsduRx()
   HttRx htt;
   uint32_t rxDataCount = 0;
   std::vector<uint32_t> rxDataLens;
+  int8_t rxDataRssi = 99;
   struct RxCtx {
     uint32_t *cnt;
     std::vector<uint32_t> *lens;
-  } rxCtx{&rxDataCount, &rxDataLens};
+    int8_t *rssi;
+  } rxCtx{&rxDataCount, &rxDataLens, &rxDataRssi};
 
   AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan, MockRadio::onPeer, nullptr, nullptr,
                   MockRadio::setRxFilter};
@@ -916,10 +934,11 @@ static void testUnicastNoAckRetryAndAmsduRx()
   // 4. Raw QoS A-MSDU RX delivers both peer subframes (skipping any self-SA subframe) and counts rxAmsduSubframes.
   AwdlBridgeIo rxIo = io;
   rxIo.ctx = &rxCtx;
-  rxIo.onRxData = [](void *c, const piano_wifi_awdl_rx_data *, const uint8_t *, uint32_t len) {
+  rxIo.onRxData = [](void *c, const piano_wifi_awdl_rx_data *meta, const uint8_t *, uint32_t len) {
     auto *rc = static_cast<RxCtx *>(c);
     ++(*rc->cnt);
     rc->lens->push_back(len);
+    *rc->rssi = meta->rssi_dbm;
   };
   {
     std::vector<uint8_t> mpdu(26u, 0u);
@@ -952,9 +971,65 @@ static void testUnicastNoAckRetryAndAmsduRx()
     mpdu.resize(mpdu.size() + 4u, 0x00u);  // FCS
     DpRxMeta rm;
     rm.decap = kRxDecapRaw;
+    rm.rssiDbm = -42;
     assert(bridge->onRxData(rxIo, rm, mpdu.data(), uint32_t(mpdu.size())));
     assert(rxDataCount == 2u && rxDataLens.size() == 2u && rxDataLens[0] == 40u && rxDataLens[1] == 88u);
-    assert(bridge->rxAmsduSubframes == 2u && bridge->stats.rx_data == 2u);
+    assert(bridge->rxAmsduSubframes == 2u && bridge->stats.rx_data == 2u && rxDataRssi == -42);
+  }
+
+  // 4b. AWDL block-ack recovery: the BSSID peer's window-1 queue takes the ADDBA request's window at the peer's SSN, the
+  //     queue setup is sent again, and the response is queued; a DELBA resets the queue.
+  {
+    uint8_t req[33] = {};
+    req[0] = 0xd0u;
+    macCopy(req + 4, selfMac);
+    macCopy(req + 10, peerMac);
+    macCopy(req + 16, kAwdlDefaultBssid);
+    req[24] = 3u;     // WLAN_CATEGORY_BACK
+    req[25] = 0u;     // ADDBA Request
+    req[26] = 0x5au;  // dialog token
+    const uint16_t bap = uint16_t((64u << 6) | (0u << 2) | (1u << 1));
+    req[27] = uint8_t(bap & 0xffu);
+    req[28] = uint8_t(bap >> 8);
+    const uint16_t ssc = uint16_t((1234u << 4) & 0xffffu);
+    req[31] = uint8_t(ssc & 0xffu);
+    req[32] = uint8_t(ssc >> 8);
+    uint8_t ev[256] = {};
+    uint32_t elen = makeBaMgmtRx(ev, sizeof ev, req);
+    assert(bridge->onWmiEvent(kWmiEvtMgmtRx, ev + 4, elen - 4, t * 1000, &io));
+    assert(bridge->baReqRx == 1u && bridge->baRespTx == 1u && bridge->baUpdatePending);
+    assert(bridge->baLastWin == 64u && bridge->baLastSsn == 1234u);
+    uint8_t *q = bridge->reoqDma.va + bridge->activeReoqOff;
+    assert(((wmiGet(q, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 63u);
+    assert(((wmiGet(q, 3) >> kReoQueueSsnShift) & kReoQueueSsnMask) == 1234u);
+    tick(1);   // the reorder-queue update goes to the firmware
+    assert(bridge->baQueueUpdates == 1u && !bridge->baUpdatePending);
+    assert(radio.wmiCmds.back() == kWmiCmdPeerReorderQueueSetup);
+    tick(1);   // the response action frame goes out
+    assert(bridge->mgmtSlots[0].busy);
+    const uint8_t *resp = bridge->mgmtSlots[0].dma.va;
+    assert(resp[0] == 0xd0u && resp[24] == 3u && resp[25] == 1u && resp[26] == 0x5au);
+    assert(resp[27] == 0u && resp[28] == 0u && macEquals(resp + 4, peerMac) && macEquals(resp + 10, selfMac));
+    assert(((uint32_t(resp[29]) | (uint32_t(resp[30]) << 8)) >> 6 & 0x3ffu) == 64u);
+    feedCompl(bridge->mgmtSlots[0].descId, 0u);
+
+    // DELBA (TID 0) resets the queue to a window of one.
+    uint8_t del[33] = {};
+    del[0] = 0xd0u;
+    macCopy(del + 4, selfMac);
+    macCopy(del + 10, peerMac);
+    macCopy(del + 16, kAwdlDefaultBssid);
+    del[24] = 3u;
+    del[25] = 2u;
+    del[26] = 0u;     // parameter set: TID 0 (bits 4:7)
+    del[27] = 0u;
+    del[28] = 0x26u;  // reason
+    elen = makeBaMgmtRx(ev, sizeof ev, del);
+    assert(bridge->onWmiEvent(kWmiEvtMgmtRx, ev + 4, elen - 4, t * 1000, &io));
+    assert(bridge->baDelbaRx == 1u && bridge->baUpdatePending);
+    assert(((wmiGet(q, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 1u);
+    tick(1);
+    assert(bridge->baQueueUpdates == 2u && radio.wmiCmds.back() == kWmiCmdPeerReorderQueueSetup);
   }
 
   // 5. Leaving Running cancels any slot in retryWait cleanly.

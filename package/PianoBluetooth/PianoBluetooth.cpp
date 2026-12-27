@@ -1553,6 +1553,7 @@ int PianoBluetooth::flushRx()
       if (fAudio.changes() != fAudioChanges) audioStats(true);
     }
   }
+  gStock.setNowMs(nowUs() / 1000);
   const size_t taken = gStock.receive(gSplit, gSplitHave, [](const uint8_t *data, size_t size) {
     return qbt_transport_receive(data, uint32_t(size));
   });
@@ -1621,8 +1622,10 @@ int PianoBluetooth::pump()
   // Preserve packet boundaries across open. The first reader gets the whole
   // stream from the UART, including bytes queued before the open.
   if (!qbt_transport_attached()) return kBtOk;
+  gStock.setNowMs(nowUs() / 1000);
   (void)portPoll(p);
   if (const int error = flushRx()) return error;
+  (void)gStock.poll(nowUs() / 1000);   // multi-advertising rotation and step time-out
   const auto send = [&](const uint8_t *data, size_t bytes) {
     const int error = portSend(p, data, bytes, 1000, [](void *context) {
       return static_cast<PianoBluetooth *>(context)->flushRx();
@@ -1706,6 +1709,12 @@ int PianoBluetooth::pump()
     setProperty("piano-bt-h4-le-pb-fixed", h4.pbFixed, 64);
     setProperty("piano-bt-h4-vendor-commands", h4.vendor, 64);
     setProperty("piano-bt-h4-adv-rand-replayed", h4.addressReplays, 64);
+    {
+      char madv[96];
+      snprintf(madv, sizeof madv, "cmds=%llu starts=%llu errors=%llu last=%02x busy=%u",
+               h4.madvCmds, h4.madvStarts, h4.madvErrors, unsigned(h4.madvLastError), gStock.madvBusy() ? 1u : 0u);
+      setProperty("piano-bt-h4-madv", madv);
+    }
     setProperty("piano-bt-scotypes", (unsigned long long)qbt_bt_scotypes, 32);
     setProperty("piano-bt-h4-scotypes-patched", fScoTypes.stats().patched, 64);
     {
@@ -2093,7 +2102,8 @@ void PianoBluetooth::run()
     const bool ready = fTransport && !fBootError && gB.up && !hwCancelled(nullptr);
     // AWDL publishes coexistence as a shared word. While a change in
     // either direction could require replay, keep looking at that word.
-    const bool busy = work || hold || live || gB.port.rawHave || (attached && fLeScanClamp.needsReplay(!ch6));
+    const bool busy = work || hold || live || gStock.madvBusy() || gB.port.rawHave ||
+                      (attached && fLeScanClamp.needsReplay(!ch6));
     if (ready && !busy && attached) rxWakeAvailable();
     const IdleWait idle = idleWait(ready, busy, attached, fRxLine.live(),
                                    __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE) != fRxProofAt);

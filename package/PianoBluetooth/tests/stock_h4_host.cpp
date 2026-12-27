@@ -685,6 +685,229 @@ static void interruptedFile()
   }
 }
 
+// Multi-advertising (0xFD48..0xFD4E) on a controller model with one legacy advertiser (sqlsec/Snapdragon-Hackintosh PR #120).
+static void madv()
+{
+  struct Ctl {
+    bool on = false, scan = false, haveAddr = false, mute = false, needSlow = false;
+    uint8_t failOn = 0;
+    uint8_t params[15] = {}, data[32] = {}, rsp[32] = {}, air[32] = {}, airType = 0;
+    uint16_t airInt = 0;
+    uint32_t starts = 0, cmds = 0, vsc = 0, rspSent = 0;
+  };
+  Port p;
+  Ctl c;
+  uint64_t t = 5000;
+  p.endpoint.setNowMs(t);
+
+  // One own command at a time, answered by the controller model (unless muted).
+  const auto serve = [&]() {
+    for (int guard = 0; guard < 16; ++guard) {
+      const Bytes w = p.send();
+      if (w.empty()) return;
+      CHECK(w[0] == kH4Command && w.size() >= 4);
+      const uint16_t op = le16(&w[1]);
+      uint8_t st = 0;
+      ++c.cmds;
+      if ((op >> 10) == 0x3fu) ++c.vsc;
+      if (op == 0x2005) {
+        if (c.on || c.scan) st = 0x0c;
+        else c.haveAddr = true;
+      } else if (op == 0x2006) {
+        const unsigned lo = w[4] | (w[5] << 8), hi = w[6] | (w[7] << 8);
+        if (w[3] != 15 || c.on) st = w[3] != 15 ? 0x12 : 0x0c;
+        else if (lo < 0x20 || hi > 0x4000 || lo > hi || w[8] > 4 || !(w[17] & 7)) st = 0x12;
+        else if (c.needSlow && w[8] >= 2 && lo < 0xa0) st = 0x12;
+        else if (w[9] == 1 && !c.haveAddr) st = 0x12;
+        else std::memcpy(c.params, w.data() + 4, 15);
+      } else if (op == 0x2008) {
+        if (w[3] == 32) std::memcpy(c.data, w.data() + 4, 32);
+        else st = 0x12;
+      } else if (op == 0x2009) {
+        if (w[3] == 32) { std::memcpy(c.rsp, w.data() + 4, 32); ++c.rspSent; }
+        else st = 0x12;
+      } else if (op == 0x200a) {
+        if (w[4] && c.failOn) { st = c.failOn; c.failOn = 0; }
+        else {
+          if (w[4] && !c.on) {
+            ++c.starts;
+            std::memcpy(c.air, c.data, 32);
+            c.airType = c.params[4];
+            c.airInt = uint16_t(c.params[2] | (c.params[3] << 8));
+          }
+          c.on = w[4] != 0;
+        }
+      } else if (op == 0x200c) {
+        c.scan = w[4] != 0;
+      }
+      if (c.mute) return;
+      p.reply(answer(op, st));
+    }
+    CHECK(false);
+  };
+  const auto tick = [&](unsigned ms) {
+    for (unsigned i = 0; i < ms; i += 50) {
+      t += 50;
+      p.endpoint.setNowMs(t);
+      (void)p.endpoint.poll(t);
+      serve();
+    }
+  };
+  // A host vendor command: local reply only (the host never sees the controller's answers to our own steps).
+  const auto vendor = [&](uint16_t op, const Bytes &args) {
+    p.host.clear();
+    CHECK(p.send(command(op, args)).empty());
+    p.reply();
+    CHECK(p.host.size() >= 7 && p.host[0] == 4 && p.host[1] == 14 && p.host[4] == uint8_t(op) && p.host[5] == uint8_t(op >> 8));
+  };
+  const auto create = [&](uint8_t type) {
+    vendor(0xfd48, {type, 1, 2, 3, 4, 5, 0xc6});
+    if (p.host[6] != 0) return uint8_t(0);
+    CHECK(p.host.size() == 8 && p.host[2] == 5);
+    return p.host[7];
+  };
+  const auto params = [&](uint8_t id, uint16_t iv, uint8_t type) {
+    vendor(0xfd4a, {id, uint8_t(iv), uint8_t(iv >> 8), uint8_t(iv), uint8_t(iv >> 8), type, 7, 0});
+    return p.host[6];
+  };
+  const auto data = [&](uint8_t id, uint8_t tag, uint16_t op = 0xfd4b) {
+    Bytes a(33);
+    a[0] = id; a[1] = 24; a[2] = 0x17; a[3] = 0xff; a[4] = 0x4c; a[5] = 0x00; a[6] = tag;
+    vendor(op, a);
+    return p.host[6];
+  };
+  const auto enable = [&](uint8_t id, uint8_t on) {
+    vendor(0xfd4d, {id, on});
+    return p.host[6];
+  };
+  const auto resetAll = [&]() {
+    p.reset();
+    c = Ctl{};
+    p.endpoint.setMadvEnabled(true);
+    p.endpoint.setNowMs(t);
+  };
+
+  // One instance: what the host asked for goes on air and stays there.
+  const uint8_t a = create(1u), b = create(1u), d = create(0u);
+  CHECK(a == 1u && b == 2u && d == 3u && !c.on && c.cmds == 0u);
+  CHECK(params(b, 0x30u, 3u) == 0u && data(b, 5u) == 0u && !c.on);
+  CHECK(enable(b, 1u) == 0u);
+  serve();
+  CHECK(c.on && c.air[0] == 24u && c.air[5] == 5u && c.airType == 3u && c.airInt == 0x30u);
+  CHECK(c.haveAddr && c.vsc == 0u && p.endpoint.stats().madvStarts >= 1u && p.endpoint.madvBusy());
+  tick(3000u);
+  CHECK(c.on && c.starts == 1u);
+  // New data while on air is picked up, the same data again is not a restart.
+  CHECK(data(b, 6u) == 0u);
+  serve();
+  CHECK(c.on && c.air[5] == 6u && c.starts == 2u);
+  const uint32_t starts6 = c.starts;
+  CHECK(data(b, 6u) == 0u);
+  serve();
+  CHECK(c.starts == starts6);
+
+  // Two instances take turns; both intervals fit a dwell.
+  CHECK(params(a, 0x122u, 0u) == 0u && data(a, 9u) == 0u && enable(a, 1u) == 0u);
+  serve();
+  unsigned seenA = 0, seenB = 0;
+  for (unsigned i = 0; i < 40; ++i) {
+    tick(50u);
+    CHECK(c.on && c.airInt <= 0x60u);
+    if (c.air[5] == 9u) { ++seenA; CHECK(c.airType == 0u); }
+    else { ++seenB; CHECK(c.air[5] == 6u && c.airType == 3u); }
+  }
+  CHECK(seenA >= 12u && seenB >= 12u);
+  // A host standard command between the rotation's own commands goes out and is answered once, in order.
+  p.host.clear();
+  const Bytes scanOn = command(0x200c, {1u, 0u});
+  CHECK(p.send(scanOn) == scanOn);
+  p.reply(answer(0x200c));
+  CHECK(p.host == answer(0x200c));
+  // A connectable instance sends the scan response data stored by 0xFD4C too.
+  CHECK(enable(a, 0u) == 0u);
+  serve();
+  CHECK(c.on && c.air[5] == 6u && c.airInt == 0x30u);
+  CHECK(enable(b, 0u) == 0u);
+  serve();
+  CHECK(!c.on);
+  const uint32_t cmds = c.cmds;
+  tick(2000u);
+  CHECK(c.cmds == cmds);
+
+  // Errors: bad handles and lengths are refused, a rejected enable is retried, a mute controller does not wedge.
+  CHECK(enable(7u, 1u) == 0x12u && enable(0u, 1u) == 0x12u && params(b, 0x30u, 9u) == 0x12u);
+  vendor(0xfd4b, {b});
+  CHECK(p.host[6] == 0x12u);
+  c.failOn = 0x0c;
+  CHECK(enable(b, 1u) == 0u);
+  serve();
+  CHECK(!c.on && p.endpoint.stats().madvErrors == 1u && p.endpoint.stats().madvLastError == 0x0cu);
+  tick(1200u);
+  CHECK(c.on && c.air[5] == 6u);
+  c.mute = true;
+  CHECK(data(b, 8u) == 0u);
+  const Bytes offWire = p.send();   // the off step is on the wire, unanswered
+  CHECK(!offWire.empty() && offWire[0] == kH4Command);
+  t += 600u;
+  p.endpoint.setNowMs(t);
+  (void)p.endpoint.poll(t);
+  CHECK(p.endpoint.stats().madvErrors == 2u && p.endpoint.stats().madvLastError == 0xffu);
+  p.reply(answer(0x200a, 0));   // the late answer to the timed-out step releases the channel-6 filter's command credit
+  p.host.clear();
+  c.on = false;
+  c.mute = false;
+  tick(1500u);
+  CHECK(c.on && c.air[5] == 8u && p.endpoint.stats().madvErrors == 2u);
+
+  // A central connects: the controller has stopped; only the host starts advertising again.
+  Bytes conn(22);
+  conn[0] = kH4Event; conn[1] = 0x3e; conn[2] = 19; conn[3] = 1; conn[4] = 0; conn[5] = 0x40; conn[7] = 1;
+  c.on = false;
+  p.reply(conn);
+  tick(1000u);
+  CHECK(!c.on);
+  CHECK(enable(b, 1u) == 0u);
+  serve();
+  CHECK(c.on);
+  // ... but not when we are the central.
+  Bytes central = conn;
+  central[7] = 0u;
+  p.reply(central);
+  const uint32_t startsCentral = c.starts;
+  tick(300u);
+  CHECK(c.on && c.starts >= startsCentral);
+
+  // Removal, table limit, scan response data, reset, old non-connectable interval limit, off switch.
+  vendor(0xfd49, {b});
+  CHECK(p.host[6] == 0u);
+  serve();
+  CHECK(!c.on && enable(b, 1u) == 0x12u);
+  for (unsigned i = 0; i < 6; ++i) CHECK(create(1u) != 0u);
+  vendor(0xfd48, {1, 1, 2, 3, 4, 5, 0xc6});
+  CHECK(p.host[6] == 0x07u && p.host.size() == 7);
+  resetAll();
+  CHECK(create(0u) == 1u && params(1u, 0x30u, 0u) == 0u && data(1u, 1u) == 0u && data(1u, 7u, 0xfd4c) == 0u);
+  CHECK(enable(1u, 1u) == 0u);
+  serve();
+  CHECK(c.on && c.rspSent == 1u && c.rsp[0] == 24u && c.rsp[5] == 7u);
+  resetAll();
+  c.needSlow = true;
+  CHECK(create(1u) == 1u && params(1u, 0x30u, 3u) == 0u && data(1u, 1u) == 0u && enable(1u, 1u) == 0u);
+  serve();
+  CHECK(c.on && c.airInt == 0xa0u);
+  c.on = false;
+  p.host.clear();
+  CHECK(p.send(command(0x0c03)) == command(0x0c03));
+  p.reply(answer(0x0c03));
+  tick(1000u);
+  CHECK(!c.on && create(1u) == 1u);
+  resetAll();
+  p.endpoint.setMadvEnabled(false);
+  vendor(0xfd48, {1, 0, 0, 0, 0, 0, 0});
+  CHECK(p.host[6] == 0x01u && p.host.size() == 9);
+  CHECK(p.endpoint.poll(t) == 0u && !p.endpoint.madvBusy());
+}
+
 int main()
 {
   toggles();
@@ -697,5 +920,6 @@ int main()
   codec();
   sessions();
   interruptedFile();
-  std::puts("stock_h4_host: 10 groups passed");
+  madv();
+  std::puts("stock_h4_host: 11 groups passed");
 }

@@ -1182,6 +1182,37 @@ static void testDeterministicPeerLifecycle()
   assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
 }
 
+// AWDL per-frame RX RSSI: the frame's own msdu_end info12 USER_RSSI (bits 7:0, signed dBm), not a status ring's value.
+static void testRxDescriptorRssi()
+{
+  uint8_t desc[kRxDescBytes] = {};
+  auto setInfo12 = [&](uint32_t v) { put32(desc + kRxDescInfo12, v); };
+  setInfo12(0xffffffd8u);  // -40 dBm, other bits ignored
+  assert(dpdetail::dpRxUserRssi(desc) == -40);
+  setInfo12(0x000000c4u);  // -60
+  assert(dpdetail::dpRxUserRssi(desc) == -60);
+  setInfo12(0x000000a1u);  // -95, the lowest kept
+  assert(dpdetail::dpRxUserRssi(desc) == -95);
+  setInfo12(0x000000f6u);  // -10, the highest kept
+  assert(dpdetail::dpRxUserRssi(desc) == -10);
+  setInfo12(0);            // none
+  assert(dpdetail::dpRxUserRssi(desc) == 0);
+  setInfo12(kRxDescRssiInvalid);   // 0x80: none
+  assert(dpdetail::dpRxUserRssi(desc) == 0);
+  setInfo12(0x000000a0u);  // -96: out of range
+  assert(dpdetail::dpRxUserRssi(desc) == 0);
+  setInfo12(0x00000050u);  // +80: not a dBm value
+  assert(dpdetail::dpRxUserRssi(desc) == 0);
+
+  // rxMetaOf carries it on the MSDU's metadata (the AWDL data path's source).
+  DpRxMpdu mpdu;
+  mpdu.addrValid = true;
+  setInfo12(0x000000cau);  // -54
+  put32(desc + kRxDescInfo11, kRxDecapNativeWifi << kRxDescDecapShift);
+  const DpRxMeta meta = dpdetail::rxMetaOf(mpdu, desc, true, true, false);
+  assert(meta.rssiDbm == -54 && meta.decap == kRxDecapNativeWifi);
+}
+
 }  // namespace
 
 int main()
@@ -1189,7 +1220,8 @@ int main()
   testWmiMgmtRxTsfAndPeerFlush();
   testAwdlFramingAndRxClassifier();
   testAwdlRx();
+  testRxDescriptorRssi();
   testDeterministicPeerLifecycle();
-  std::puts("awdl_radio_host: WMI TSF/flush, AWDL SNAP/RFC1042, AWDL receive, A-MSDU, and deterministic peer lifecycle PASS");
+  std::puts("awdl_radio_host: WMI TSF/flush, AWDL SNAP/RFC1042, AWDL receive, A-MSDU, RSSI and deterministic peer lifecycle PASS");
   return 0;
 }

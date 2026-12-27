@@ -363,6 +363,15 @@ drivers/soc/wifi/{WifiFirmware.cpp,board-header.py,tests/model_firmware.py}, too
 -> tooling/persist/{board_profile,wifi_board_header}.py and WifiWlfw.h. The generated layout table selects stock
 FAT members. Only declared replacements carry pins. No second-foundry file is identified on Piano.
 
+AirDrop receive RSSI and AWDL block-ack recovery (2026-12-27), from sqlsec/Snapdragon-Hackintosh PR #120 (MIT), commit
+bca6ed3e57199f2fadc501d8ddc7499b9270a628 (MIT text: LICENSES/Snapdragon-Hackintosh-MIT.txt)
+  tools/patches/ath12k-awdl-en0-channel-and-rssi.patch (wifi7/dp_mon.c USER_RSSI hunk) -> WifiHw.h kRxDescInfo12,
+  WifiDp.h dpRxUserRssi/DpRxMeta::rssiDbm, PianoAwdlRadio.h piano_wifi_awdl_rx_data.rssi_dbm, WifiAwdlBridge.h onRxData.
+  tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp / patches overlay (nw_awdl_ba_rx_hook, awdl_hwdp_drain_ba_events,
+  awdl_build_addba_action) -> WifiAwdlBridge.h handleBaAction/buildBaResponse, ADDBA/DELBA queue recovery, tests.
+  Re-expressed in Piano's portable headers over WifiDp's descriptor layout; the data-path stall fallback has no separate
+  hardware data path to close here (WMI data TX retries and slot timeouts remain Piano's).
+
 System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
 contributors. Commits c5e9b6b8dea1a015a8047a973ad92c75defa98a9 and 46a19dd5c4670613c332287d71671f96c2401c51: drivers/soc/wifi/PianoWifi/{WifiBringup.h,
 WifiHw.h,PianoWifi.cpp} -> the same files here (PCIe0 to L2, PERST, the PHY and the clocks off, in Linux's order), and

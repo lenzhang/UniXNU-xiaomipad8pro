@@ -1273,10 +1273,14 @@ constexpr uint32_t kDpRxdmaFatalErrMask = (1u << 0) | (1u << 1) | (1u << 2) | (1
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
 // at 176, the software peer at 186 and address 2 at 210; the 802.11 header's TLV at 264.
 constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80,
-                   kRxDescPeerMeta = 88, kRxDescPpduTsHi = 100, kRxDescPpduTsLo = 108, kRxDescInfo13 = 124,
+                   kRxDescPeerMeta = 88, kRxDescInfo12 = 92, kRxDescPpduTsHi = 100, kRxDescPpduTsLo = 108, kRxDescInfo13 = 124,
                    kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescMpduInfo4 = 176, kRxDescPeerId = 186, kRxDescMpduInfo3 = 188,
                    kRxDescMpduInfo6 = 196, kRxDescFrameCtrl = 200, kRxDescAddr1 = 204, kRxDescAddr2 = 210,
                    kRxDescAddr3 = 216, kRxDescSeqCtrl = 222;
+// msdu_end info12 (at 92): the frame's own USER_RSSI in bits 7:0 (signed dBm, the HAL's RX_MSDU_END_INFO12_USER_RSSI; 0x00 and
+// 0x80 mean none). It belongs to this frame's descriptor, unlike a monitor status ring's RSSI which can trail another PPDU.
+constexpr uint32_t kRxDescUserRssiMask = 0xffu;
+constexpr int8_t kRxDescRssiMinDbm = -95, kRxDescRssiMaxDbm = -10, kRxDescRssiInvalid = 0x80;
 constexpr uint32_t kRxDescAstValid = 1u << 13;  // MPDU start info3: SW peer ID is valid
 constexpr uint32_t kRxDescFrameCtrlValid = 1u, kRxDescAddr1Valid = 1u << 2;
 constexpr uint32_t kRxDescAddr2Valid = 1u << 3, kRxDescAddr3Valid = 1u << 4, kRxDescSeqCtrlValid = 1u << 6,

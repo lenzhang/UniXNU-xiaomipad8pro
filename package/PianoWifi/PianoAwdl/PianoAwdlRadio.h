@@ -55,7 +55,8 @@ struct piano_wifi_awdl_rx_data {
   uint64_t ppdu_ts;
   uint8_t stripped_rfc1042;
   uint8_t decap_format;
-  uint8_t _pad[6];
+  int8_t rssi_dbm;          // the frame's own RX descriptor USER_RSSI; 0 = unknown
+  uint8_t _pad[5];
 };
 
 struct piano_wifi_awdl_stats {

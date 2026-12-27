@@ -42,11 +42,33 @@ class StockH4 {
   bool wideVoice() const { return wideVoice_; }
   // LE links the controller holds now.
   unsigned leLinks() const { return leLinks_; }
+  // Time for the multi-advertising rotation: the worker's monotonic milliseconds.
+  void setNowMs(uint64_t ms) { nowMs_ = ms; }
+  void setMadvEnabled(bool on) { madvEnabled_ = on; }
+  // The rotation needs the worker to keep calling poll() while it is active.
+  bool madvBusy() const { return madvEnabled_ && (madvStep() || madvCountEnabled() > 0u); }
+  // Advances time: times out a step the controller did not answer, then rotates. Returns the ms until it wants to be called
+  // again (0 = nothing to do).
+  uint32_t poll(uint64_t ms)
+  {
+    nowMs_ = ms;
+    if (!madvEnabled_) return 0u;
+    if (madvStep() && ownHave_ == 0u && nowMs_ >= madvStepMs_ + kMadvStepTimeoutMs) {
+      madvOnAir_ = true;   // unknown: switch it off first on the next round
+      madvFail(0xFFu);
+    }
+    madvService();
+    if (madvStep()) return 50u;
+    const uint32_t enabled = madvCountEnabled();
+    return (enabled > 1u || (enabled == 1u && !madvOnAir_)) ? 50u : 0u;
+  }
   // Since the driver started; a reset of the controller does not clear them.
   struct Stats {
     uint64_t masks, masksPatched, maskFrom, maskTo;   // LE Set Event Mask: seen, changed, the last one as sent by the host and here
     uint64_t readySynth;                              // link-ready events the controller did not send
     uint64_t pbFixed, vendor, addressReplays;         // LE data starts corrected, vendor commands, advertising addresses set again
+    uint64_t madvCmds, madvStarts, madvErrors;        // host multi-advertising commands, instances on air, failed steps
+    uint8_t madvLastError;
   };
   const Stats &stats() const { return stats_; }
 
@@ -59,6 +81,7 @@ class StockH4 {
     if (!capacity || local_) return 0;
     if (!sent_) {
       if (await_ || watch_) return 0;
+      if (step_ == Idle) madvService();
       if (step_ != Idle) {
         if (!channel.commandReady()) return 0;
         own();
@@ -235,6 +258,13 @@ class StockH4 {
       wideVoice_ = v && v->wide;
       break;
     }
+    case 0x200a:
+      // The host drives the legacy advertiser itself: the multi-advertising rotation stays out of its way.
+      if (n >= 1) {
+        madvHostAdv_ = p[0] != 0;
+        madvOnAir_ = false;
+      }
+      break;
     default: break;
     }
     return true;
@@ -396,13 +426,16 @@ class StockH4 {
   }
 
   // ---- Our own commands.
-  enum Step : uint8_t { Idle, Address, Stop, Params, Enable, Codecs2, Codecs1, SetAddress };
+  enum Step : uint8_t { Idle, Address, Stop, Params, Enable, Codecs2, Codecs1, SetAddress,
+                        MadvAddr, MadvParams, MadvData, MadvRsp, MadvOff, MadvOn };
+  bool madvStep() const { return step_ >= MadvAddr && step_ <= MadvOn; }
   void own()
   {
     static constexpr uint8_t none[6] = {};
     const bool on = step_ == Enable && scan_.enable;
     const uint8_t enable[6] = {uint8_t(on), uint8_t(!on ? 0 : scan_.duplicates > 2 ? 1 : scan_.duplicates)};
     uint8_t set[7] = {watchHandle_};
+    uint8_t adv[32] = {};
     const uint8_t *p = none;
     uint8_t n = 0;
     switch (step_) {
@@ -416,6 +449,62 @@ class StockH4 {
       p = set;
       n = 7;
       break;
+    case MadvAddr:
+      await_ = kRandomAddress;
+      p = madvRandom_;
+      n = 6;
+      madvStepMs_ = nowMs_;
+      break;
+    case MadvParams: {
+      await_ = 0x2006;   // LE Set Advertising Parameters
+      MadvInst &in = madv_[madvCur_];
+      in.dirty = false;  // a change from here on starts another round
+      uint16_t lo = in.intMin, hi = in.intMax;
+      if (madvCountEnabled() > 1u && hi > kMadvIntRotateMax) hi = kMadvIntRotateMax;
+      if (hi < kMadvIntMin) hi = kMadvIntMin;
+      if (madvSlowNonconn_ && in.advType >= 2u && hi < kMadvIntSlow) lo = hi = kMadvIntSlow;
+      if (lo < kMadvIntMin) lo = kMadvIntMin;
+      if (lo > hi) lo = hi;
+      adv[0] = uint8_t(lo); adv[1] = uint8_t(lo >> 8);
+      adv[2] = uint8_t(hi); adv[3] = uint8_t(hi >> 8);
+      adv[4] = in.advType;
+      adv[5] = in.ownType;
+      adv[13] = in.chanMap;
+      adv[14] = in.filter;
+      p = adv;
+      n = 15;
+      madvStepMs_ = nowMs_;
+      break;
+    }
+    case MadvData:
+      await_ = 0x2008;   // LE Set Advertising Data
+      adv[0] = madv_[madvCur_].dataLen;
+      for (unsigned i = 0; i < 31u; ++i) adv[1 + i] = madv_[madvCur_].data[i];
+      p = adv;
+      n = 32;
+      madvStepMs_ = nowMs_;
+      break;
+    case MadvRsp:
+      await_ = 0x2009;   // LE Set Scan Response Data
+      adv[0] = madv_[madvCur_].rspLen;
+      for (unsigned i = 0; i < 31u; ++i) adv[1 + i] = madv_[madvCur_].rsp[i];
+      p = adv;
+      n = 32;
+      madvStepMs_ = nowMs_;
+      break;
+    case MadvOff:
+      await_ = 0x200a;   // LE Set Advertising Enable, off
+      p = adv;
+      n = 1;
+      madvStepMs_ = nowMs_;
+      break;
+    case MadvOn:
+      await_ = 0x200a;   // LE Set Advertising Enable, on
+      adv[0] = 1;
+      p = adv;
+      n = 1;
+      madvStepMs_ = nowMs_;
+      break;
     default: await_ = 0x2042; p = enable; n = 6; break;
     }
     ownHave_ = uint32_t(h4Command(own_, sizeof own_, await_, p, n));
@@ -424,9 +513,13 @@ class StockH4 {
   void ownAnswer(bool complete, uint8_t status, uint8_t credits)
   {
     await_ = 0;
+    buffered_ = 0;
+    if (madvStep()) {
+      madvAnswer(status);
+      return;
+    }
     const bool ok = complete && !status;
     if (!ok && !status) status = 0x1f;   // a Command Status without an error is no answer to these commands
-    buffered_ = 0;
     switch (step_) {
     case Address:
       addressTried_ = then_ == Idle;     // the frame in frame_ is not held up twice
@@ -469,6 +562,198 @@ class StockH4 {
     }
     step_ = Idle;
     buffered_ = completion(rx_, scan_.host, ok ? 0 : status, credits, scan_.host == kSrs, 4, scan_.sub);
+  }
+
+  // ---- Multi-advertising (Broadcom 0xFD48..0xFD4E, as bluetoothd sends on this chipset family). The WCN7860 takes only the
+  // standard legacy advertising commands, i.e. one advertiser; the enabled instances therefore take turns on air (adapted from
+  // sqlsec/Snapdragon-Hackintosh PR #120, MIT; see NOTICE.md).
+  static constexpr uint16_t kMadvCreate = 0xfd48, kMadvRemove = 0xfd49, kMadvParams = 0xfd4a, kMadvData = 0xfd4b,
+                            kMadvRsp = 0xfd4c, kMadvEnable = 0xfd4d, kMadvAddr = 0xfd4e;
+  static constexpr uint32_t kMadvMax = 8, kMadvDwellMs = 200, kMadvStepTimeoutMs = 500, kMadvRetryMs = 1000;
+  static constexpr uint16_t kMadvIntMin = 0x0020, kMadvIntRotateMax = 0x0060, kMadvIntSlow = 0x00a0;
+  struct MadvInst {
+    bool used, enabled, dirty;
+    uint8_t advType, ownType, chanMap, filter;
+    uint16_t intMin, intMax;
+    uint8_t dataLen, data[31];
+    uint8_t rspLen, rsp[31];
+  };
+  uint32_t madvCountEnabled() const
+  {
+    uint32_t n = 0;
+    for (const MadvInst &in : madv_) n += (in.used && in.enabled) ? 1u : 0u;
+    return n;
+  }
+  static bool sameMadv(const MadvInst &a, const MadvInst &b)
+  {
+    if (a.used != b.used || a.enabled != b.enabled || a.advType != b.advType || a.ownType != b.ownType ||
+        a.chanMap != b.chanMap || a.filter != b.filter || a.intMin != b.intMin || a.intMax != b.intMax ||
+        a.dataLen != b.dataLen || a.rspLen != b.rspLen) return false;
+    for (unsigned i = 0; i < 31; ++i)
+      if (a.data[i] != b.data[i] || a.rsp[i] != b.rsp[i]) return false;
+    return true;
+  }
+  // One host multi-advertising command; returns the status for its reply and the new instance (create).
+  uint8_t madvHostCmd(uint16_t op, const uint8_t *p, unsigned n, uint8_t &id)
+  {
+    ++stats_.madvCmds;
+    id = 0;
+    uint8_t need = 0;
+    switch (op) {
+    case kMadvCreate: need = 7; break;
+    case kMadvRemove: need = 1; break;
+    case kMadvParams: need = 8; break;
+    case kMadvData: case kMadvRsp: need = 33; break;
+    case kMadvEnable: need = 2; break;
+    case kMadvAddr: need = 8; break;
+    default: return 0x01;
+    }
+    if (n < need) return 0x12;
+    if (op == kMadvCreate) {
+      for (uint32_t i = 0; i < kMadvMax && id == 0; ++i)
+        if (!madv_[i].used) id = uint8_t(i + 1u);
+      if (id == 0) return 0x07;   // Memory Capacity Exceeded
+      MadvInst &in = madv_[id - 1u];
+      in = MadvInst{};
+      in.used = true;
+      in.ownType = p[0] & 0x01u;
+      in.advType = 0x03;
+      in.chanMap = 0x07;
+      in.intMin = in.intMax = kMadvIntSlow;
+      for (unsigned i = 0; i < 6; ++i) madvRandom_[i] = p[1 + i];
+      madvRandom_[5] = uint8_t((madvRandom_[5] & 0x3fu) | 0xc0u);   // static random
+      return 0;
+    }
+    const uint8_t idx = p[0];
+    if (idx == 0 || idx > kMadvMax || !madv_[idx - 1u].used) return 0x12;
+    MadvInst &in = madv_[idx - 1u];
+    const MadvInst old = in;
+    if (op == kMadvRemove) {
+      in.used = in.enabled = false;
+    } else if (op == kMadvParams) {
+      uint8_t map = p[6] & 0x07u, filter = p[7];
+      if (map == 0u) { map = 0x07; filter = 0; }
+      if (p[5] > 0x04u || filter > 0x03u) return 0x12;
+      in.intMin = le16(p + 1);
+      in.intMax = le16(p + 3);
+      // Directed advertising needs a peer address the command does not carry.
+      in.advType = (p[5] == 0x01u || p[5] == 0x04u) ? 0x00 : p[5];
+      in.chanMap = map;
+      in.filter = filter;
+    } else if (op == kMadvData || op == kMadvRsp) {
+      if (p[1] > 31u) return 0x12;
+      uint8_t *dst = op == kMadvData ? in.data : in.rsp;
+      uint8_t &len = op == kMadvData ? in.dataLen : in.rspLen;
+      len = p[1];
+      for (unsigned i = 0; i < 31; ++i) dst[i] = i < p[1] ? p[2 + i] : 0;
+    } else if (op == kMadvEnable) {
+      in.enabled = p[1] != 0;
+    } else {   // kMadvAddr
+      in.ownType = p[1] & 0x01u;
+    }
+    if (!sameMadv(old, in)) {
+      in.dirty = true;
+      madvRetryMs_ = 0;
+    }
+    return 0;
+  }
+  void madvFail(uint8_t status)
+  {
+    ++stats_.madvErrors;
+    stats_.madvLastError = status;
+    madvRetryMs_ = nowMs_ + kMadvRetryMs;
+    step_ = Idle;
+    await_ = 0;
+  }
+  void madvService()
+  {
+    if (!madvEnabled_ || madvHostAdv_) return;
+    if (step_ != Idle || await_ || watch_) return;
+    if (nowMs_ < madvRetryMs_) return;
+    const uint32_t enabled = madvCountEnabled();
+    MadvInst &cur = madv_[madvCur_];
+    if (madvOnAir_) {
+      const bool keep = cur.used && cur.enabled && !cur.dirty;
+      if (keep && (enabled == 1u || (nowMs_ >= madvSwitchMs_ && nowMs_ - madvSwitchMs_ < kMadvDwellMs))) return;
+      step_ = MadvOff;
+      return;
+    }
+    if (enabled == 0u) return;
+    for (uint32_t i = 1; i <= kMadvMax; ++i) {
+      const uint32_t k = (madvCur_ + i) % kMadvMax;
+      if (madv_[k].used && madv_[k].enabled) {
+        madvCur_ = uint8_t(k);
+        break;
+      }
+    }
+    madvStepMs_ = nowMs_;
+    step_ = (madv_[madvCur_].ownType == 0x01u && !addressSet_) ? MadvAddr : MadvParams;
+  }
+  // Completion of one step of our own. Its answer is swallowed; the next step follows.
+  void madvAnswer(uint8_t status)
+  {
+    MadvInst &in = madv_[madvCur_];
+    switch (step_) {
+    case MadvOff:
+      // Command Disallowed means it had stopped already.
+      if (status != 0x00u && status != 0x0cu) { madvFail(status); return; }
+      madvOnAir_ = false;
+      step_ = Idle;
+      madvService();
+      return;
+    case MadvAddr:
+      if (status != 0x00u) { madvFail(status); return; }
+      addressKnown_ = addressSet_ = true;
+      copy(address_, madvRandom_);
+      step_ = MadvParams;
+      return;
+    case MadvParams:
+      if ((status == 0x12u || status == 0x11u) && in.advType >= 2u && !madvSlowNonconn_) {
+        madvSlowNonconn_ = true;
+        step_ = MadvParams;
+        return;
+      }
+      if (status != 0x00u) { madvFail(status); return; }
+      step_ = MadvData;
+      return;
+    case MadvData:
+      if (status != 0x00u) { madvFail(status); return; }
+      step_ = (in.advType == 0x00u || in.advType == 0x02u) ? MadvRsp : MadvOn;
+      return;
+    case MadvRsp:
+      if (status != 0x00u) { madvFail(status); return; }
+      step_ = MadvOn;
+      return;
+    case MadvOn:
+      if (status != 0x00u) { madvFail(status); return; }
+      madvOnAir_ = true;
+      madvSwitchMs_ = nowMs_;
+      ++stats_.madvStarts;
+      step_ = Idle;
+      madvService();
+      return;
+    default:
+      step_ = Idle;
+      return;
+    }
+  }
+  // The controller stops advertising by itself once a central has connected.
+  void madvNoteEvent()
+  {
+    if (rx_[1] == 0x3e && buffered_ >= 8 && (rx_[3] == 0x01 || rx_[3] == 0x0a) && !rx_[4] && rx_[7] == 0x01) {
+      if (madvOnAir_) {
+        madvOnAir_ = false;
+        madv_[madvCur_].enabled = false;
+      }
+      madvHostAdv_ = false;
+    }
+  }
+  void madvReset()
+  {
+    for (auto &in : madv_) in = MadvInst{};
+    madvCur_ = 0;
+    madvOnAir_ = madvHostAdv_ = madvSlowNonconn_ = false;
+    madvRetryMs_ = madvStepMs_ = madvSwitchMs_ = 0;
   }
 
   // ---- Vendor commands: Broadcom's and Apple's SRS (0xfdd0, two sub-opcodes first).
@@ -516,6 +801,19 @@ class StockH4 {
       const uint8_t status = lc3 && on ? 0x11 : selectWide();
       local_ = completion(reply_, op, status, credits, status || srs, a, b);
       drop();
+      return false;
+    }
+    if (madvEnabled_ && op >= kMadvCreate && op <= kMadvAddr) {
+      uint8_t id = 0;
+      const uint8_t status = madvHostCmd(op, p, n, id);
+      if (op == kMadvCreate && status == 0x00u) {
+        const uint8_t ret[2] = {status, id};
+        answer(op, credits, ret, 2);
+      } else {
+        answer(op, credits, &status, 1);
+      }
+      drop();
+      madvService();
       return false;
     }
     static constexpr uint8_t version[] = {0, kChip, 1, 0, 1, 1, 0}, loader[] = {0, kChip, 1, 0, 0, 0, 0, 0, 0},
@@ -577,6 +875,7 @@ class StockH4 {
     le_ = length_ = phy_ = {};
     leLinks_ = 0;
     for (auto &e : early_) e = {};
+    madvReset();
     step_ = then_ = Idle;
     await_ = watch_ = 0;
     heldHave_ = 0;
@@ -585,6 +884,7 @@ class StockH4 {
   void event()
   {
     observeLink();
+    madvNoteEvent();
     const bool complete = rx_[1] == kEvCommandComplete;
     if (buffered_ < 7 || (!complete && rx_[1] != kEvCommandStatus)) return;
     const uint16_t op = le16(rx_ + (complete ? 4 : 5));
@@ -635,7 +935,7 @@ class StockH4 {
     }
   }
 
-  uint8_t frame_[5 + 65535] = {}, own_[4 + 8] = {};
+  uint8_t frame_[5 + 65535] = {}, own_[4 + 32] = {};
   uint32_t have_ = 0, sent_ = 0, need_ = 0, ownHave_ = 0;
   uint8_t rx_[3 + 255] = {}, reply_[6 + 9] = {}, held_[16] = {};
   unsigned header_ = 0, buffered_ = 0, delivered_ = 0, payload_ = 0, local_ = 0, heldHave_ = 0;
@@ -657,6 +957,12 @@ class StockH4 {
   uint8_t address_[6] = {}, sentAddress_[6] = {}, spare_[6] = {};   // all zero, as the rest: 64 KiB of zero fill, not of the file
   bool addressKnown_ = false, addressSet_ = false, addressTried_ = false;
   Early early_[16] = {};
+
+  // Multi-advertising on top of the controller's single legacy advertiser.
+  bool madvEnabled_ = true, madvOnAir_ = false, madvHostAdv_ = false, madvSlowNonconn_ = false;
+  MadvInst madv_[kMadvMax] = {};
+  uint8_t madvCur_ = 0, madvRandom_[6] = {};
+  uint64_t madvStepMs_ = 0, madvSwitchMs_ = 0, madvRetryMs_ = 0, nowMs_ = 0;
 
   Step step_ = Idle, then_ = Idle;
   uint16_t await_ = 0, watch_ = 0;   // the opcode of our own command, and of a host command, whose answer comes first

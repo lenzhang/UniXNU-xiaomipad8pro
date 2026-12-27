@@ -71,3 +71,22 @@ package/PadBluetoothHciShim.inc, as of 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 - `drivers/soc/bluetooth/tests/hci_shim.cpp` (same commits) to
   `tests/stock_h4_host.cpp` (`linkReady`, `eventMask`, `counters`): packets and
   expectations, in Piano's split and backpressure harness.
+
+### LE multi-advertising (0xFD48..0xFD4E)
+
+Adapted from sqlsec/Snapdragon-Hackintosh PR #120, commit
+`bca6ed3e57199f2fadc501d8ddc7499b9270a628`, MIT License, Copyright (c) 2026
+sqlsec and the Snapdragon Hackintosh contributors (text in
+`LICENSES/Snapdragon-Hackintosh-MIT.txt`).
+
+- `tools/stage1-kc/native-bt/X1EBtH4.{c,h}` to `StockH4.h`: the Broadcom
+  multi-advertising opcodes (`0xFD48` create, `0xFD49` remove, `0xFD4A`
+  parameters, `0xFD4B` advertising data, `0xFD4C` scan response data, `0xFD4D`
+  enable, `0xFD4E` address), the eight-instance table and the rotation of the
+  controller's single legacy advertiser (200 ms dwell, interval clamps,
+  500 ms step timeout, 1 s retry). Re-expressed in Piano's own-command step
+  machine; the create/address fallback, statistics and property line are
+  Piano's.
+- `tools/stage1-kc/native-bt/test_bt_h4_madv.c` to `tests/stock_h4_host.cpp`
+  (`madv`): the controller model with one legacy advertiser adapted to Piano's
+  `Port` harness.
