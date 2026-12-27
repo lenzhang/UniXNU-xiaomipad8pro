@@ -1,11 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 // What Direct's objects answer, against the protocols and the base device of the Metal this runs on. The frontend is
 // real; nothing here reaches a GPU.
+//
+// The contract follows tests/metal/driver_contract.py of the reference A830 driver: a method a protocol requires is
+// implemented, inherited, reported to the caller (an NSError, or a failed command buffer), or named in `silent` below
+// with what makes its zero harmless. A method that is none of these fails by its name.
 #import <Foundation/Foundation.h>
 #include "DirectMetal.mm"
 #include "DirectFailureAccounting.cpp"
 #include "DriverStats.cpp"
 #include "clock.inc"
+#include <dlfcn.h>
 
 static decltype(&directMetalResidencyStats) residencyStats;
 extern "C" void piano_render_set_metal_residency_stats(decltype(residencyStats) fn) { residencyStats = fn; }
@@ -53,12 +58,8 @@ static void check(bool ok, const char* format, ...)
 }
 static id device;
 
-static Protocol* protocolNamed(std::string name)
-{
-    if (Protocol* found = objc_getProtocol(name.c_str()))
-        return found;
-    return name.ends_with("SPI") ? objc_getProtocol(name.substr(0, name.size() - 3).c_str()) : nil;
-}
+// ---- the contract
+
 using Methods = std::map<std::string, std::string>;
 static void collect(Protocol* protocol, bool required, Methods& out)
 {
@@ -73,6 +74,195 @@ static void collect(Protocol* protocol, bool required, Methods& out)
     for (unsigned i = 0; i < count; ++i)
         collect(parents[i], required, out);
     free(parents);
+}
+
+struct Object {
+    const char* type;
+    const char* protocol;
+};
+static constexpr Object objects[] = {
+    {"NAMDirectDevice", "MTLDeviceSPI"}, {"NAMDirectQueue", "MTLCommandQueueSPI"},
+    {"NAMDirectCommandBuffer", "MTLCommandBufferSPI"}, {"NAMDirectRenderEncoder", "MTLRenderCommandEncoderSPI"},
+    {"NAMDirectComputeEncoder", "MTLComputeCommandEncoderSPI"}, {"NAMDirectBlitEncoder", "MTLBlitCommandEncoderSPI"},
+    {"NAMDirectAccelerationEncoder", "MTLAccelerationStructureCommandEncoderSPI"}, {"NAMDirectBuffer", "MTLBufferSPI"},
+    {"NAMDirectTexture", "MTLTextureSPI"}, {"NAMDirectHeap", "MTLHeapSPI"}, {"NAMDirectSampler", "MTLSamplerStateSPI"},
+    {"NAMDirectDepthStencil", "MTLDepthStencilStateSPI"}, {"NAMDirectRenderPipeline", "MTLRenderPipelineStateSPI"},
+    {"NAMDirectComputePipeline", "MTLComputePipelineStateSPI"}, {"NAMDirectArgumentEncoder", "MTLArgumentEncoderSPI"},
+    {"NAMDirectSharedEvent", "MTLSharedEventSPI"}, {"NAMDirectFence", "MTLFenceSPI"},
+    {"NAMDirectResidencySet", "MTLResidencySetSPI"}, {"NAMDirectBinaryArchive", "MTLBinaryArchiveSPI"},
+    {"NAMDirectLibrary", "MTLLibrarySPI"}, {"NAMDirectDynamicLibrary", "MTLDynamicLibrarySPI"},
+    {"NAMDirectFunction", "MTLFunctionSPI"}, {"NAMDirectFunctionHandle", "MTLFunctionHandleSPI"},
+    {"NAMDirectIndirectCommandBuffer", "MTLIndirectCommandBufferSPI"},
+    {"NAMDirectIndirectRenderCommand", "MTLIndirectRenderCommand"},
+    {"NAMDirectIndirectComputeCommand", "MTLIndirectComputeCommand"},
+    {"NAMDirectAccelerationStructure", "MTLAccelerationStructureSPI"},
+    {"NAMDirectVisibleTable", "MTLVisibleFunctionTableSPI"},
+    {"NAMDirectIntersectionTable", "MTLIntersectionFunctionTableSPI"},
+    {"NAMDirectSamples", "MTLCounterSampleBuffer"}, {"NAMDirectEncoderInfo", "MTLCommandBufferEncoderInfo"},
+    {"NAMDirect4Queue", "MTL4CommandQueueSPI"}, {"NAMDirect4Allocator", "MTL4CommandAllocatorSPI"},
+    {"NAMDirect4CommandBuffer", "MTL4CommandBufferSPI"}, {"NAMDirect4RenderEncoder", "MTL4RenderCommandEncoderSPI"},
+    {"NAMDirect4ComputeEncoder", "MTL4ComputeCommandEncoderSPI"}, {"NAMDirect4ArgumentTable", "MTL4ArgumentTableSPI"},
+    {"NAMDirectCounterHeap", "MTL4CounterHeap"}, {"NAMDirect4Compiler", "MTL4CompilerSPI"},
+    {"NAMDirect4CompilerTask", "MTL4CompilerTask"}, {"NAMDirect4Feedback", "MTL4CommitFeedback"},
+    {"NAMDirectTensor", "MTLTensor"},
+};
+
+// The rest, by what makes the zero they return harmless. An entry that begins with "gap" is one that is not: what it does
+// is missing, and only the log (missing process= class= selector=) says so. A name ending in * is a prefix.
+struct Silent {
+    const char* type;
+    const char* why;
+    const char* selectors;
+};
+static constexpr const char* tools = "for Apple's GPU tools, which are told there is nothing";
+static constexpr const char* noStage = "no tile, object or mesh pipeline is created, and their draws fail by name";
+static constexpr Silent silent[] = {
+    {"NAMDirectCommandBuffer", "no deadline, dashboard or shared indirection table exists here",
+     "deadlineProfile encodeDashboard* setSharedIndirectionTable: sharedIndirectionTable"},
+    {"NAMDirectRenderEncoder", noStage, "setTile* setObject* setMesh* setThreadgroupMemoryLength:offset:atIndex:"},
+    {"NAMDirectRenderEncoder", "supportsRaytracingFromRender is NO",
+     "setVertexAccelerationStructure:atBufferIndex: setFragmentAccelerationStructure:atBufferIndex:"},
+    {"NAMDirectRenderEncoder", "gap: the older form of setVertexAmplificationCount:viewMappings:",
+     "setVertexAmplificationMode:value:"},
+    {"NAMDirectRenderEncoder", tools, "setToolsDispatchBufferSPI:atIndex:stages:"},
+    {"NAMDirectComputeEncoder", tools, "setToolsDispatchBufferSPI:atIndex: newKernelDebugInfo"},
+    {"NAMDirectComputeEncoder", "how an Apple GPU spreads threadgroups over its cores", "setThreadgroupDistributionMode*"},
+    {"NAMDirectComputeEncoder", "no kernel with stage-in attributes is created",
+     "setStageInRegionWithIndirectBuffer:indirectBufferOffset:"},
+    {"NAMDirectBuffer", "nil: the caller makes a texture of its own", "newTiledTextureWithDescriptor:offset:bytesPerRow:"},
+    {"NAMDirectTexture", tools, "compressionMetadata"},
+    {"NAMDirectHeap", "supportsHeapAccelerationStructureAllocation is NO", "newAccelerationStructure*"},
+    {"NAMDirectDepthStencil", "it has no index in a table of Apple's", "resourceIndex"},
+    {"NAMDirectFunctionHandle", "it has no index in a table of Apple's", "resourceIndex"},
+    {"NAMDirectAccelerationStructure", "it has no buffer and no index in a table of Apple's",
+     "accelerationStructureUniqueIdentifier buffer bufferOffset resourceIndex"},
+    {"NAMDirectRenderPipeline", "mesh shaders are not emulated (requiresMeshShaderEmulation is NO)",
+     "emulation* setEmulation* setUsesMeshShaderEmulation: usesMeshShaderEmulation"},
+    {"NAMDirectRenderPipeline", noStage,
+     "meshFunctionHandle* objectFunctionHandle* tileFunctionHandle* newVisibleFunctionTableFromMesh* "
+     "newVisibleFunctionTableFromObject* newVisibleFunctionTableFromTile* newTileIntersection*"},
+    {"NAMDirectRenderPipeline", tools,
+     "vertexDebug* fragmentDebug* meshDebug* objectDebug* tileDebug* vertexGlobal* fragmentGlobal* meshGlobal* objectGlobal* "
+     "tileGlobal* getVertexShaderTelemetryID getFragmentShaderTelemetryID newVertexShaderDebugInfo newFragmentShaderDebugInfo "
+     "pipelineBinaries shaderValidationState textureWriteRoundingMode"},
+    {"NAMDirectRenderPipeline", "nil: the pipeline has no function of that description",
+     "functionHandleWithBinaryFunction:stage: functionHandleWithName:stage: functionReflectionWithFunctionDescriptor:stage: "
+     "reflectionForFunctionDescriptor: newRenderPipelineDescriptorForSpecialization"},
+    {"NAMDirectComputePipeline", tools,
+     "debugInstrumentationData getComputeKernelTelemetryID globalConstants* pipelineBinaries shaderValidationState "
+     "textureWriteRoundingMode recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:"},
+    {"NAMDirectComputePipeline", "nil: the pipeline has no function of that description",
+     "functionHandleWithBinaryFunction: functionHandleWithName: functionReflectionWithFunctionDescriptor:"},
+    {"NAMDirectArgumentEncoder", tools, "layout"},
+    {"NAMDirectArgumentEncoder", "gap: depth-stencil states in argument buffers",
+     "setDepthStencilState:atIndex: setDepthStencilStates:withRange:"},
+    {"NAMDirectBinaryArchive", "a pipeline found in no archive is compiled",
+     "archiveFunctionIds enumerateArchives* keys pipelineCollection store*"},
+    {"NAMDirectLibrary", tools, "bitcodeData libraryIdentifier"},
+    {"NAMDirectDynamicLibrary", tools,
+     "binaryData debugInstrumentationData exported* globalConstants* imported* libraryPath libraryUUID reflectionData "
+     "relocations setDebugInstrumentationData: setRelocations: shaderValidationEnabled"},
+    {"NAMDirectFunction", tools,
+     "bindings debugInstrumentationData filePath imported* lineNumber newFunctionWithPluginData:bitcodeType: relocations "
+     "renderTargetArrayIndexType setRelocations: unpackedFilePath"},
+    {"NAMDirectFunction", "nil: a pipeline's reflection is what this driver makes", "reflectionWithOptions:*"},
+    {"NAMDirectIndirectRenderCommand", "an indirect command buffer for patches or meshes is not created",
+     "drawPatches:* drawIndexedPatches:* drawMesh* setMeshBuffer:offset:atIndex: setObject*"},
+    {"NAMDirectVisibleTable", "gap: buffers and tables bound inside a function table",
+     "bufferAddressAtIndex: gpuAddress setBuffer* setValue:* setVisibleFunctionTable*"},
+    {"NAMDirectIntersectionTable", "gap: buffers and tables bound inside a function table",
+     "bufferAddressAtIndex: setBuffer* setVisibleFunctionTable*"},
+    {"NAMDirectIntersectionTable", "supportsRayTracingCurves is NO", "setOpaqueCurve*"},
+    {"NAMDirect4RenderEncoder", tools, "commandBatchId* filterCounterRange* setToolsDispatchBufferSPI:*"},
+    {"NAMDirect4ComputeEncoder", tools, "commandBatchId* filterCounterRange* setToolsDispatchBufferSPI:*"},
+};
+
+static Protocol* protocolNamed(std::string name)
+{
+    if (Protocol* found = objc_getProtocol(name.c_str()))
+        return found;
+    return name.ends_with("SPI") ? objc_getProtocol(name.substr(0, name.size() - 3).c_str()) : nil;
+}
+static const Silent* silence(const char* type, std::string_view selector)
+{
+    for (const auto& entry : silent) {
+        if (std::strcmp(entry.type, type))
+            continue;
+        std::istringstream names(entry.selectors);
+        for (std::string name; names >> name;)
+            if (name.back() == '*' ? selector.starts_with(std::string_view(name).substr(0, name.size() - 1)) : selector == name)
+                return &entry;
+    }
+    return nullptr;
+}
+// The selectors of a protocol that an object of TYPE loses without a word.
+static std::vector<std::string> lost(const char* type, Protocol* protocol, unsigned (&counts)[6])
+{
+    std::vector<std::string> out;
+    Class cls = objc_getClass(type);
+    Methods required;
+    collect(protocol, true, required);
+    for (const auto& [name, types] : required) {
+        SEL selector = sel_registerName(name.c_str());
+        if (Method method = class_getInstanceMethod(cls, selector)) {
+            const bool base = method_getImplementation(method) == IMP(piano_direct_missing_selector_trampoline);
+            ++counts[base ? 1 : 0];
+        } else if (name.ends_with("error:") || (class_getInstanceMethod(cls, @selector(fail:)) &&
+                                                (directLosesWork(selector) || directEncoderWritesResources(selector)))) {
+            ++counts[2];
+        } else if (const auto* entry = silence(type, name)) {
+            ++counts[std::string_view(entry->why).starts_with("gap") ? 5 : 3];
+        } else {
+            ++counts[4];
+            out.push_back(name);
+        }
+    }
+    return out;
+}
+static void contract()
+{
+    unsigned total[6]{};
+    for (const auto& [type, name] : objects) {
+        Protocol* protocol = protocolNamed(name);
+        check(objc_getClass(type) && protocol, "%s and %s exist", type, name);
+        unsigned counts[6]{};
+        const auto names = lost(type, protocol, counts);
+        for (unsigned i = 0; i < 6; ++i)
+            total[i] += counts[i];
+        std::string list;
+        for (const auto& one : names)
+            list += "\n    " + one;
+        check(names.empty(), "%s loses %zu methods silently:%s", type, names.size(), list.c_str());
+    }
+    std::printf("contract: %u implemented, %u of the base device, %u reported, %u harmless, %u gaps, %u silent\n",
+                total[0], total[1], total[2], total[3], total[5], total[4]);
+    // An entry above that names an implemented method would hide its loss later.
+    for (const auto& [type, why, selectors] : silent) {
+        std::istringstream names(selectors);
+        for (std::string name; names >> name;)
+            check(name.back() == '*' || !class_getInstanceMethod(objc_getClass(type), sel_registerName(name.c_str())),
+                  "%s implements %s, which the silent list still has", type, name.c_str());
+    }
+}
+
+// The checker finds a method nobody wrote, and a call to one is counted and returns zeros.
+@protocol PianoFixture
+- (NSUInteger)pianoFixtureUnimplemented:(NSUInteger)value;
+@end
+static void fixture()
+{
+    unsigned counts[6]{};
+    const auto names = lost("NAMDirectQueue", @protocol(PianoFixture), counts);
+    check(names == std::vector<std::string>{"pianoFixtureUnimplemented:"}, "an unimplemented method is reported by name");
+    auto* object = [NAMDirectObject new];
+    auto* call = [NSInvocation invocationWithMethodSignature:[NSMethodSignature signatureWithObjCTypes:"Q@:Q"]];
+    call.target = object;
+    call.selector = @selector(pianoFixtureUnimplemented:);
+    const auto before = directMissingSelectorCount.load();
+    [object forwardInvocation:call];
+    NSUInteger result = 1;
+    [call getReturnValue:&result];
+    check(!result && directMissingSelectorCount.load() == before + 1, "a call to it is counted and returns zero");
 }
 
 // ---- the device: limits, predicates and families
@@ -176,13 +366,85 @@ static void allocated()
 // ---- what a caller is told
 
 @interface NSObject (MissingMethods)
+- (id)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray*)functions error:(NSError**)error;
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)descriptor error:(NSError**)error;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color;
+- (void)encodeStartIf:(id)buffer offset:(NSUInteger)offset comparison:(NSUInteger)comparison referenceValue:(uint32_t)value;
+- (void)encodeConditionalAbortEvent:(id)event;
+- (id)resourceStateCommandEncoder;
+- (id)debugCommandEncoder;
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index;
+- (void)setPointSize:(float)size;
+- (void)insertSplit;
+- (void)optimizeContentsForTexture:(id)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor;
 - (void)encodeSignalEventScheduled:(id)event value:(uint64_t)value;
+- (void)reflectionWithOptions:(NSUInteger)options completionHandler:(void (^)(id, NSError*))handler;
 @end
 static NAMDirectCommandBuffer* work()
 {
     auto* made = [NAMDirectCommandBuffer new];
     made.device = device;
     return made;
+}
+template <class Encoder>
+static Encoder* encoder(Class cls, NAMDirectCommandBuffer* commands)
+{
+    Encoder* made = [cls new];
+    made.device = device;
+    made.commandBuffer = commands;
+    return made;
+}
+static void reasons()
+{
+    NSError* error = nil;
+    id pipeline = [NAMDirectComputePipeline new], archive = [NAMDirectBinaryArchive new];
+    check(![pipeline newComputePipelineStateWithAdditionalBinaryFunctions:@[] error:&error] &&
+          [error.localizedDescription containsString:@"newComputePipelineStateWithAdditionalBinaryFunctions:error:"],
+          "a pipeline that is not made has a reason: %s", error.description.UTF8String);
+    check(![pipeline newComputePipelineStateWithAdditionalBinaryFunctions:@[] error:nullptr], "nobody asks for the reason");
+    error = nil;
+    check(![archive addTileRenderPipelineFunctionsWithDescriptor:nil error:&error] && error, "nor is an archive entry");
+    __block unsigned called = 0;
+    [(id)[NAMDirectFunction new] reflectionWithOptions:0 completionHandler:^(id reflection, NSError* reason) {
+        called += !reflection && reason;
+    }];
+    check(called == 1, "the completion handler runs once, not %u times", called);
+
+    // A command that is lost fails its command buffer, by its name.
+    const auto fails = [](const char* name, auto&& send) {
+        auto* commands = work();
+        send(commands);
+        check(commands.error && [commands.error.localizedDescription containsString:@(name)], "%s: %s", name,
+              commands.error.localizedDescription.UTF8String ?: "no error");
+    };
+    fails("fillTexture:", [](auto* commands) {
+        [(id)encoder<NAMDirectBlitEncoder>(NAMDirectBlitEncoder.class, commands)
+            fillTexture:nil level:0 slice:0 region:MTLRegionMake2D(0, 0, 1, 1) color:MTLClearColorMake(1, 0, 0, 1)];
+    });
+    fails("encodeStartIf:", [](auto* commands) {
+        [(id)encoder<NAMDirectComputeEncoder>(NAMDirectComputeEncoder.class, commands)
+            encodeStartIf:nil offset:0 comparison:0 referenceValue:1];
+    });
+    fails("encodeConditionalAbortEvent:", [](auto* commands) { [(id)commands encodeConditionalAbortEvent:nil]; });
+    fails("resourceStateCommandEncoder", [](auto* commands) { [(id)commands resourceStateCommandEncoder]; });
+    fails("depth bounds", [](auto* commands) {
+        [encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands) setDepthTestMinBound:.25f maxBound:1];
+    });
+    // State, hints and tools leave it alone.
+    auto* commands = work();
+    id render = encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands);
+    id blit = encoder<NAMDirectBlitEncoder>(NAMDirectBlitEncoder.class, commands);
+    id compute = encoder<NAMDirectComputeEncoder>(NAMDirectComputeEncoder.class, commands);
+    const auto missing = directMissingSelectorCount.load();
+    [render setDepthTestMinBound:0 maxBound:1];
+    [render insertSplit];
+    [blit optimizeContentsForTexture:nil readAccessPattern:0 readAccessor:0];
+    [compute setStageInRegion:MTLRegionMake1D(0, 1)];
+    check(directMissingSelectorCount.load() == missing, "hints are implemented");
+    [render setPointSize:2];
+    [compute setToolsDispatchBufferSPI:0 atIndex:0];
+    [(id)commands debugCommandEncoder];
+    check(!commands.error, "state and tools fail nothing: %s", commands.error.description.UTF8String);
 }
 static void scheduledSignal()
 {
@@ -210,11 +472,14 @@ int main()
         // Its constructor opens a GPU. Nothing below asks for more than the two sizes above.
         state.backend.reset(static_cast<render::MetalBackend*>(std::calloc(1, sizeof(render::MetalBackend))));
         const Class cls = directDeviceClass();
+        contract();
+        fixture();
         device = [[cls alloc] initWithAcceleratorPort:0];
         state.device = device;
         limits();
         predicates();
         allocated();
+        reasons();
         scheduledSignal();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         std::fflush(nullptr);
