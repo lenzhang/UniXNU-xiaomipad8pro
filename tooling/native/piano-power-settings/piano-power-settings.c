@@ -726,6 +726,25 @@ static void fill_state(xpc_object_t reply)
   xpc_dictionary_set_int64(reply, "bootflag", bootflag);
 }
 
+// Keep the one-shot in RAM until the orderly reboot path actually takes it.
+// The selector byte has no Fastboot code. A failed launch must disarm the request.
+static int restart_now(int fastboot)
+{
+  const char *name = "machdep.piano_next_fastboot";
+  if (fastboot) {
+    int err = sysctl_set(name, 1);
+    if (err) return err;
+  }
+  char *const argv[] = {"/sbin/shutdown", "-r", "now", NULL};
+  pid_t pid;
+  int err = gSysctlDir ? 0 : posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+  if (err && fastboot) {
+    int clear = sysctl_set(name, 0);
+    if (clear) say("failed to cancel Fastboot after shutdown launch failed (%s)", strerror(clear));
+  }
+  return err;
+}
+
 // "piano-update install" off the queue (it asks the home server first), its last line as the answer when it did not work.
 static void run_update(xpc_connection_t peer, xpc_object_t reply)
 {
@@ -792,13 +811,12 @@ static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
     xpc_connection_send_message(peer, reply);
     return;
   }
-  if (st == PS_REQ_OK && r.op == PS_OP_RESTART) {   // the OS switch's restart: the reply first, then shutdown -r now as root
-    xpc_dictionary_set_bool(reply, "ok", true);
+  if (st == PS_REQ_OK && (r.op == PS_OP_RESTART || r.op == PS_OP_RESTART_FASTBOOT)) {
+    int err = restart_now(r.op == PS_OP_RESTART_FASTBOOT);
+    xpc_dictionary_set_bool(reply, "ok", err == 0);
+    if (err) xpc_dictionary_set_string(reply, "error", strerror(err));
     xpc_connection_send_message(peer, reply);
-    say("restart requested by uid %u", (unsigned)euid);
-    char *const argv[] = {"/sbin/shutdown", "-r", "now", NULL};
-    pid_t pid;
-    if (!gSysctlDir && posix_spawn(&pid, argv[0], NULL, NULL, argv, environ)) say("restart: shutdown could not be started (%s)", strerror(errno));
+    say("restart requested by uid %u: %s", (unsigned)euid, err ? strerror(err) : "accepted");
     return;
   }
   if (st == PS_REQ_OK && r.op == PS_OP_UPDATE) {

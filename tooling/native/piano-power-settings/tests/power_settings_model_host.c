@@ -160,6 +160,7 @@ int main(void)
     CHECK(ps_request_parse("bootflag-set", NULL, "9", &bfr) == PS_REQ_OK && bfr.value == 9);   // parse ok; the daemon calls it reserved
     CHECK(ps_request_parse("bootflag-set", NULL, "junk", &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("restart", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_RESTART);
+    CHECK(ps_request_parse("restart-fastboot", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_RESTART_FASTBOOT);
     CHECK(ps_request_parse("update", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_UPDATE);
     CHECK(ps_request_parse("bootflag-set", NULL, NULL, &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("bootflag-set", NULL, "1x", &bfr) == PS_REQ_BAD_VALUE);
