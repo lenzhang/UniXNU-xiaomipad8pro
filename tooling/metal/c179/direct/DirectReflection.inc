@@ -550,10 +550,12 @@ static NSArray<NAMDirectArgument*>* directFunctionStageReflection(NAMDirectFunct
 // Where a function finds textures in its argument buffers: the statistics read these handles, and only these.
 struct DirectArgumentHandles {
     static constexpr size_t most = 64;
-    struct Place { uint32_t buffer; uint64_t offset; };
+    // A pointer to records has a reflected pointee size but no element count.
+    // Only its bound view can supply an upper bound, at commit or replay.
+    struct Place { uint32_t buffer; uint64_t offset; uint64_t stride = 0; };
     std::vector<Place> places;
     uint32_t pointers = 0;   // to argument buffers with textures behind another one
-    bool longer = false;     // than `most`: the rest of a bindless array
+    bool incomplete = false;   // reflection or diagnostics left a region uninspected
 
     // One texture, struct or array at `offset`; the arguments are what reflection holds for it, all but one nil.
     void add(uint32_t buffer, uint64_t offset, NAMDirectTextureReferenceType* texture, NAMDirectStructType* record,
@@ -563,13 +565,22 @@ struct DirectArgumentHandles {
             if (places.size() < most)
                 places.push_back({buffer, offset});
             else
-                longer = true;
+                incomplete = true;
         } else if (record) {
-            for (NAMDirectStructMember* one in record->_members)
+            for (NAMDirectStructMember* one in record->_members) {
+                if (one->_offset > UINT64_MAX - offset) {
+                    incomplete = true;
+                    continue;
+                }
                 add(buffer, offset + one->_offset, one->_textureReferenceType, one->_structType, one->_arrayType, one->_pointerType);
+            }
         } else if (array) {
-            for (NSUInteger i = 0; i < array->_arrayLength && !longer; ++i) {
+            for (NSUInteger i = 0; i < array->_arrayLength; ++i) {
                 const auto before = places.size() + pointers;
+                if (i && (!array->_stride || i > (UINT64_MAX - offset) / array->_stride || before >= most)) {
+                    incomplete = true;
+                    break;
+                }
                 add(buffer, offset + i * array->_stride, array->_elementTextureReferenceType, array->_elementStructType,
                     array->_elementArrayType, array->_elementPointerType);
                 if (places.size() + pointers == before)
@@ -578,7 +589,7 @@ struct DirectArgumentHandles {
         } else if (pointer) {
             DirectArgumentHandles behind;
             behind.add(0, 0, nil, pointer->_elementStructType, pointer->_elementArrayType, nil);
-            pointers += !behind.places.empty() || behind.pointers;
+            pointers += !behind.places.empty() || behind.pointers || behind.incomplete;
         }
     }
 };
@@ -588,10 +599,28 @@ static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDir
     for (NAMDirectArgument* argument in directFunctionStageReflection(function)) {
         if (argument->binding.type != MTLBindingTypeBuffer || !argument->binding.used)
             continue;
+        if (argument->binding.index >= native::buffer_slots) {
+            result->incomplete = true;
+            continue;
+        }
         auto* pointer = argument->pointerType;
-        result->add(argument->binding.index, 0, nil, argument->structType ?: pointer ? pointer->_elementStructType : nil,
+        const size_t first = result->places.size();
+        result->add(argument->binding.index, 0, nil, argument->structType ?: (pointer ? pointer->_elementStructType : nil),
                     pointer ? pointer->_elementArrayType : nil, nil);
+        if (pointer && pointer->_elementStructType) {
+            for (size_t i = first; i < result->places.size(); ++i) {
+                auto& place = result->places[i];
+                if (pointer->_dataSize < sizeof(uint64_t) || place.offset > pointer->_dataSize - sizeof(uint64_t))
+                    result->incomplete = true;
+                else
+                    place.stride = pointer->_dataSize;
+            }
+        }
     }
+    // Both callers already know the stage uses the image table. An empty
+    // result (including failed reflection) cannot establish zero lookups.
+    if (result->places.empty() && !result->pointers)
+        result->incomplete = true;
     return result;
 }
 

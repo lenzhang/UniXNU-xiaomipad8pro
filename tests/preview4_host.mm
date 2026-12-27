@@ -130,10 +130,17 @@ static void layouts()
     };
     auto unread = gDirectReach.unread.load();
     scan(nil, {});
-    check(gDirectReach.unread == ++unread, "reflection failure is unread");
+    check(gDirectReach.unread == unread + 1, "reflection failure is unread");
     unread = gDirectReach.unread.load();
     check(scan(@[arg], {nil, bytes, 8}) == std::vector<uint64_t>{101, 102}, "second pointed-to structure");
     check(gDirectReach.unread == unread, "two complete records");
+    check(scan(@[arg], {nil, [NSData dataWithBytes:words length:sizeof(words) - 1], 8}).size() == 1, "partial trailing record skipped");
+    ptr->_dataSize = 0;
+    check(scan(@[arg], {nil, bytes, 8}).size() == 1 && gDirectReach.unread == unread + 1, "unknown stride");
+    ptr->_dataSize = 24;
+    words[5] = 0;
+    scan(@[arg], {nil, [NSData dataWithBytes:words length:sizeof(words)], 8});
+    check(gDirectReach.unread == unread + 2, "unidentified tail is not an empty argument");
     auto* array = [NAMDirectArrayType new];
     array->_stride = 24;
     array->_arrayLength = 2;
@@ -145,10 +152,20 @@ static void layouts()
     arg->structType->_members = @[nested];
     arg->binding.data_size = 48;
     check(scan(@[arg], {nil, bytes, 8}) == std::vector<uint64_t>{101, 102}, "fixed array, padding and offset");
+    unread = gDirectReach.unread.load();
     scan(@[arg], {nil, bytes, UINT64_MAX});
     check(gDirectReach.unread == unread + 2, "offset outside mapping");
     scan(@[arg], {[NAMDirectBuffer new], nil, 0});
     check(gDirectReach.unread == unread + 4, "private binding");
+    scan(@[arg], {});
+    check(gDirectReach.unread == unread + 6, "unbound argument unavailable");
+    array->_stride = UINT64_MAX;
+    check(scan(@[arg], {nil, bytes, 8}) == std::vector<uint64_t>{101} && gDirectReach.unread == unread + 7,
+          "nested offset does not wrap");
+    nested->_arrayType = nil;
+    nested->_pointerType = ptr;
+    scan(@[arg], {nil, bytes, 8});
+    check(gDirectReach.unread == unread + 8, "nested pointer not followed");
     check(!gDirectReach.empty && !gDirectReach.unreachableKernel, "unavailable is not empty or missing");
 }
 int main()
