@@ -122,7 +122,32 @@ def suite_references(root, runnable, candidates):
     return references
 
 
-def plan(root, base, tests, skips, unregistered):
+def classify(root, inventory, runnable, candidates, skips):
+    """Resolve declarations at this checkout. Static mentions alone stay references."""
+    suites, copies, unavailable, obsolete = {}, {}, {}, {}
+    if inventory:
+        for path in candidates:
+            if path in inventory.UNAVAILABLE:
+                unavailable[path] = inventory.UNAVAILABLE[path]
+            elif path in inventory.OBSOLETE:
+                obsolete[path] = inventory.OBSOLETE[path]
+            elif path in inventory.COPIES:
+                original = inventory.COPIES[path]
+                if original in candidates and (root / path).read_bytes() == (root / original).read_bytes():
+                    copies[path] = original
+        # Include old HEADER entries with a working generator in the owning wrapper.
+        sources = candidates | {p for p, why in skips.items() if why.startswith('HEADER:')}
+        for path in sources & inventory.SUITES.keys():
+            owner, token = inventory.SUITES[path]
+            if owner not in runnable:
+                continue
+            lines = (root / owner).read_text().splitlines()
+            if any(token in line.split('#', 1)[0] for line in lines):
+                suites[path] = owner
+    return suites, copies, unavailable, obsolete
+
+
+def plan(root, base, tests, skips, unregistered, inventory=None):
     head = revision(root, 'HEAD')
     base = revision(root, base) if base else None
     if (git(root, 'diff', '--name-only', '-z', head, '--', *ROOTS)
@@ -157,7 +182,12 @@ def plan(root, base, tests, skips, unregistered):
             elif path in ('package/PianoPower/tests/test_sm8750_scm.c',
                           'package/PianoA830/adreno830/tests/adreno_display_lease_host.cpp') and Path(path).name in recipe:
                 suites[path] = gpu
-    references = suite_references(root, runnable, set(unregistered) - suites.keys())
+    candidates = set(unregistered) - suites.keys()
+    members, copies, unavailable, obsolete = classify(root, inventory, runnable, candidates, skips)
+    suites.update(members)
+    pending = candidates - suites.keys() - copies.keys() - unavailable.keys() - obsolete.keys()
+    # A broken explicit association must not silently downgrade to a text hit.
+    references = suite_references(root, runnable, pending - inventory.SUITES.keys() if inventory else pending)
     # Detect turning a previously runnable test into an exclusion, even when
     # the only edited file was the skip list.
     newly_skipped = set(skips).intersection(changed) - suites.keys() if base else set()
@@ -171,6 +201,9 @@ def plan(root, base, tests, skips, unregistered):
                     old.add(path.strip())
         newly_skipped.update(set(skips) - suites.keys() - old)
     selected = {p for p in runnable if group(p) in affected or p.startswith('scripts/ci/')}
+    if inventory:
+        for path in inventory.CONSUMERS.keys() & set(changed):
+            selected.update(runnable.intersection(inventory.CONSUMERS[path]))
     # KC and recipe tests cover composed outputs as well as their own sources.
     selected.update(p for p in runnable if p.startswith(('tooling/kc/', 'tooling/k27/', 'tooling/k273/'))
                     and 'collection' in affected)
@@ -183,7 +216,8 @@ def plan(root, base, tests, skips, unregistered):
             'selected': sorted(selected), 'excluded': skips, 'suites': suites,
             'newly_skipped': sorted(newly_skipped),
             'references': references, 'stale': sorted(stale),
-            'unregistered': sorted(set(unregistered) - suites.keys() - references.keys()),
+            'unregistered': sorted(pending - references.keys()),
+            'duplicates': copies, 'unavailable': unavailable, 'obsolete': obsolete,
             'tiers': {'T1': 'public', 'T2': 'authorized local only', 'T3': 'unavailable'}}
 
 
@@ -197,7 +231,12 @@ def certify(plan, reports):
                 raise ValueError(f'duplicate result for {path}')
             results[path] = status
     problems = list(plan['stale']) + plan['newly_skipped']
-    problems.extend(p for p in plan['unregistered'] if p in plan['changed'])
+    # Preserve the release check for changes to sources with no executable evidence.
+    changed = set(plan['changed'])
+    problems.extend(changed.intersection(plan['unregistered']))
+    if plan['base']:
+        problems.extend(changed.intersection(plan['unavailable']))
+        problems.extend(changed.intersection(plan['obsolete']))
     problems.extend(p for p in plan['selected'] if results.get(p) != 'pass')
     problems.extend(p for p in plan['removed'] if re.search(r'/(?:tests?/|test[-_]|run-.*host)', p))
     if not plan['selected'] or problems:

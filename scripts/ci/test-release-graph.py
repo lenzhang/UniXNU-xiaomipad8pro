@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+import host_inventory as inventory
 import release_graph as graph
 
 
@@ -151,6 +152,53 @@ class GraphTests(unittest.TestCase):
         self.write('package/include/extra.h', '#define EXTRA 1\n')
         with self.assertRaisesRegex(ValueError, 'dirty'):
             self.plan()
+
+    def test_cross_directory_owner_and_broken_recipe(self):
+        member = 'firmware/nvram/test/path-b.c'
+        owner = 'tooling/persist/test-nvram-path-b.py'
+        self.write(member, 'int main() {}')
+        self.write(owner, 'build("path-b.c")')
+        self.commit()
+
+        def plan():
+            return graph.plan(self.root, self.base, self.tests + [owner], {}, [member], inventory)
+
+        self.assertEqual(plan()['suites'], {member: owner})
+        self.assertIn(owner, plan()['selected'])
+        self.assertNotIn(member, plan()['selected'])
+        self.write(owner, '# build("path-b.c")')
+        self.commit()
+        self.assertEqual(plan()['unregistered'], [member])
+
+    def test_copy_requires_same_bytes_and_unavailable_is_not_a_pass(self):
+        copy, original = next(iter(inventory.COPIES.items()))
+        local = 'userspace/direct-metal/test-bundle-mutations.py'
+        old = next(iter(inventory.OBSOLETE))
+        names = [copy, original, local, old]
+        for name in names:
+            self.write(name, 'fixture')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests, {}, names, inventory)
+        self.assertEqual(plan['duplicates'], {copy: original})
+        self.assertEqual(set(plan['unavailable']), {local})
+        self.assertEqual(set(plan['obsolete']), {old})
+        self.assertTrue(set(plan['selected']).isdisjoint(names))
+        with self.assertRaisesRegex(ValueError, local):
+            graph.certify(plan, [{'plan': plan, 'results': dict.fromkeys(plan['selected'], 'pass')}])
+        self.write(copy, 'no longer identical')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests, {}, names, inventory)
+        self.assertIn(copy, plan['unregistered'])
+
+    def test_codec_reader_change_selects_native_writer_check(self):
+        writer = 'package/NativeRamBlock/Test/header-dump.cpp'
+        self.write(writer, 'int main() {}')
+        base = self.commit()
+        self.write('tooling/persist/common.py', 'def store_header_block(): pass')
+        self.commit()
+        plan = graph.plan(self.root, base, self.tests + [writer], {}, [], inventory)
+        self.assertIn(writer, plan['selected'])
+        self.assertNotIn('tooling/kernel/test-source.py', plan['selected'])
 
     def test_coverage(self):
         plan = graph.plan(self.root, None, self.tests, {}, [])
