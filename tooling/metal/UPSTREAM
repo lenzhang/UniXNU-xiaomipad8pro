@@ -319,8 +319,8 @@ Direct memoryless render targets (MIT): the current zero-backing GMEM and bounde
   transient colors are removed after pipeline input/output and format checks. Load, Store, resolve into,
   sampling, views and blits of unbacked memoryless textures are refused. dm-179, dm-215 and the direct-a830
   memoryless/memoryless-scratch render cases are the local regressions. No donor UBWC pool or emitter is shared.
-Installed-lineage plugin 0019 (2026-12-27): nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/plugin/
-  0019-plugin-free-wakeup-minimum-frame-time.patch adapts sqlsec/Snapdragon-Hackintosh d26a3e95fbffde242ab4c4a8cc973cf81fafeb09 and
+Installed-lineage plugin 0019, free wakeup by minimum frame time (2026-12-27): the patch of that number in
+  nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/plugin/ adapts sqlsec/Snapdragon-Hackintosh d26a3e95fbffde242ab4c4a8cc973cf81fafeb09 and
   febb88559296d92bfd8e375a2564c95e39a8ca54 (tools/stage4-native-metal/X1EFreeWakeup.hpp; MIT, Copyright (c) 2026 sqlsec and the
   Snapdragon Hackintosh contributors): per-display free-wakeup state and each display's refresh read from
   -[CAWindowServerDisplay minimumFrameTime] (Q-encoded host ticks or nanoseconds; -maximumRefreshRate is a stub in macOS 27), on
