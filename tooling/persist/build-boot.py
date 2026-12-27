@@ -237,7 +237,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sprite_flags(p)
     p.add_argument('--fd', type=Path)
-    p.add_argument('--dtb', type=Path, default=common.DEVICE / 'out/inputs/piano-boot.dtb')
+    p.add_argument('--dtb', type=Path, default=Path(os.environ.get('PIANO_DTB', common.DEVICE / 'out/inputs/piano-boot.dtb')))
     p.add_argument('--reference', type=Path, default=common.DEVICE / 'out/inputs/ubuntu-boot-ram-maintenance.img')
     p.add_argument('--out', type=Path, default=common.DEVICE / 'out/persistent')
     p.add_argument('--series', type=int, default=4, help='4: the image installed on 2026-11-11 (boot.json); 5 and later: '

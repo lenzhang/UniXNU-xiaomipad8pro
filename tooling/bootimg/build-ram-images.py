@@ -716,7 +716,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--fd', type=Path, required=True)
     p.add_argument('--fd-name', required=True, help='A-bundled or B-own303')
-    p.add_argument('--dtb', type=Path, default=DEVICE / 'out/inputs/piano-boot.dtb')
+    p.add_argument('--dtb', type=Path, default=Path(os.environ.get('PIANO_DTB', DEVICE / 'out/inputs/piano-boot.dtb')))
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--kc', type=Path)
     p.add_argument('--trust', type=Path)
