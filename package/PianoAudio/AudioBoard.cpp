@@ -888,7 +888,7 @@ unsigned loadPrivate(AudioSessionOps &ops, unsigned missing)
 void calibrationSetup(AudioSessionOps &ops)
 {
   audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, gParams.pin);
-  audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, gRe25.pin);
+  audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", SPK_RE25_FILE_BYTES, gRe25.pin);
 #if PIANO_AUDIO_SPK_FILES
   if (!gParams.pin.size && !gRe25.pin.size) {
     gParams = {piano_fw_pianoaudio_spk_prot_pin, piano_fw_pianoaudio_spk_prot, piano_fw_pianoaudio_spk_prot_size, {}};
@@ -970,8 +970,10 @@ void calibrationReader(void *, wait_result_t)
     if (__atomic_load_n(&gStopReader, __ATOMIC_ACQUIRE)) break;
     readMissing();
     const bool loaded = gLate.delivered != 0;
+    const bool complete = gLate.delivered == gLate.missing;
     __atomic_store_n(&gLate.state, AudioDelivered, __ATOMIC_RELEASE);
-    if (loaded) gArgs.wakeOwner();
+    if (loaded && gArgs.wakeOwner) gArgs.wakeOwner();
+    if (complete) break;   // the owner will retire the last missing bits
   }
   __atomic_store_n(&gReader, 0u, __ATOMIC_RELEASE);
 }

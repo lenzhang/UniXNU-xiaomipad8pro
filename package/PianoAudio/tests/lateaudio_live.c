@@ -38,7 +38,7 @@ static void config(AudioLiveConfig *c)
     memset(&g_ns_state, 0, sizeof g_ns_state);
     c->mic_ns_state = &g_ns_state;
     session.ops.late = &late;
-    session.ops.mic_ns_listener = &listener;
+    session.ops.mic_ns_listener = late.missing & AudioPdFile ? &listener : 0;
 }
 static void setup(unsigned missing)
 {
@@ -181,6 +181,30 @@ static void duplex(uint32_t t)
     }
 }
 
+// A valid file wrapper does not make an out-of-range Re25 safe. Late
+// PMNS on a DSP with its own module still needs a readiness transition.
+static void external_module(uint32_t t)
+{
+    play(t >= 2000, 1);
+    if (!stage && t >= 1000) {
+        CHECK(sh.capturing && !sh.mic_ns_active && !live.ops.mic_ns_listener);
+        put32(g_spk_re25, SPK_RE25_MIN - 1);
+        available(AudioProtectionFiles | AudioNsFile);
+        stage++;
+    }
+    if (stage == 1 && t >= 1800) {
+        CHECK(sh.mic_ns_active && live.ns_starts == 1 && live.mic_starts == 2);
+        CHECK(count_cmd("UNMAP 0x77", live_from()) == 1);
+        CHECK(!live.prot_ready && live.prot_why && live.mip_ready);
+        stage++;
+    }
+    if (stage == 2 && t >= 3000) {
+        check_output(15, 0, 0);
+        CHECK(!live.prot_starts && !live.mip_starts && sh.mic_ns_active);
+        stage++;
+    }
+}
+
 static void exercise(unsigned end, void (*hook)(uint32_t), unsigned expected)
 {
     const struct Scenario sc = {10, 243, 1, 600, end, AudioPortsUbuntu, 1, hook};
@@ -201,6 +225,8 @@ int main(void)
     fixture_session_setup = 0;
     setup(AudioPresetFile | AudioNsFile | AudioPdFile);
     exercise(41000, duplex, 6);
+    setup(AudioProtectionFiles | AudioNsFile);
+    exercise(4000, external_module, 3);
     printf("PASS lateaudio live: %u checks\n", checks);
     return 0;
 }
