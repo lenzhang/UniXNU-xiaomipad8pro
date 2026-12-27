@@ -375,7 +375,6 @@ int spkControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     int value = __atomic_load_n(&gShared->spk_prot, __ATOMIC_ACQUIRE);
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
-    if ((value & 1) && !gLive->prot_ready) return ENOENT;   // the private files are missing or mismatched (the log says which)
     if (audio_live_spk_select(gShared, value)) return EINVAL;
     piano_audio_log("PianoSpeakerProtV1: request %d (taken at the next start of the speaker path)", value);
     liveWake();
@@ -387,12 +386,14 @@ int spkState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (!gLive || !gShared) return ENXIO;
     const AudioLive &l = *gLive;
     char line[480];
+    const char *protWhy = __atomic_load_n(&l.prot_why, __ATOMIC_ACQUIRE);
+    const char *mipWhy = __atomic_load_n(&l.mip_why, __ATOMIC_ACQUIRE);
     const int n = snprintf(line, sizeof line, "request %d ready %d active %d failed %d starts %u fallbacks %u live-reads %u vbat-sends %u "
                            "vbat-uv %u speaker %s why %s; miplay request %d ready %d active %d failed %d starts %u fallbacks %u "
-                           "preg %d preg-updates %u why %s", __atomic_load_n(&gShared->spk_prot, __ATOMIC_ACQUIRE), l.prot_ready, l.prot_active,
+                           "preg %d preg-updates %u why %s", __atomic_load_n(&gShared->spk_prot, __ATOMIC_ACQUIRE), __atomic_load_n(&l.prot_ready, __ATOMIC_ACQUIRE), l.prot_active,
                            l.prot_failed, l.prot_starts, l.prot_fallbacks, l.live_reads, l.vbat_sends, l.vbat_uv, audio_live_state(l.spk_state),
-                           l.prot_why ? l.prot_why : "-", __atomic_load_n(&gShared->miplay, __ATOMIC_ACQUIRE), l.mip_ready, l.mip_active,
-                           l.mip_failed, l.mip_starts, l.mip_fallbacks, int(l.preg_sent), l.preg_updates, l.mip_why ? l.mip_why : "-");
+                           protWhy ? protWhy : "-", __atomic_load_n(&gShared->miplay, __ATOMIC_ACQUIRE), __atomic_load_n(&l.mip_ready, __ATOMIC_ACQUIRE), l.mip_active,
+                           l.mip_failed, l.mip_starts, l.mip_fallbacks, int(l.preg_sent), l.preg_updates, mipWhy ? mipWhy : "-");
     return SYSCTL_OUT(req, line, size_t(n < int(sizeof line) ? n : int(sizeof line) - 1) + 1);
 }
 // spk-probe1 (AudioLive.h audio_live_spk_probe): machdep.piano_audio_spk_probe, write S = 1..30:
@@ -423,7 +424,7 @@ int spkProbeControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
     if (!gLive->cfg.spk_probe) return EPERM;
-    if (!gLive->prot_ready) return ENOENT;
+    if (!__atomic_load_n(&gLive->prot_ready, __ATOMIC_ACQUIRE)) return ENOENT;
     const int queued = audio_live_spk_probe(gShared, uint32_t(value));
     if (queued) return queued;
     piano_audio_log("spk-probe1: request %d (taken at the worker's next tick)", value);
@@ -453,7 +454,6 @@ int miplayControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     int value = __atomic_load_n(&gShared->miplay, __ATOMIC_ACQUIRE);
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
-    if (value && !gLive->mip_ready) return ENOENT;   // its private file is missing or mismatched (the log says which)
     if (audio_live_miplay_select(gShared, value)) return EINVAL;
     piano_audio_log("PianoMiplayV1: request %d (taken at the next start of the protection plan)", value);
     liveWake();
@@ -620,7 +620,7 @@ int micNsState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const char *step = __atomic_load_n(&gShared->mic_ns_last_failure, __ATOMIC_ACQUIRE);
     char line[1152];
     snprintf(line, sizeof line, "request %d ready %d listener %d active %d ",
-             __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE), gLive->ns_ready,
+             __atomic_load_n(&gShared->mic_ns, __ATOMIC_ACQUIRE), __atomic_load_n(&gLive->ns_ready, __ATOMIC_ACQUIRE),
              listener ? __atomic_load_n(listener, __ATOMIC_ACQUIRE) : -2,
              __atomic_load_n(&gShared->mic_ns_active, __ATOMIC_ACQUIRE));
     size_t used = strlen(line);
@@ -643,9 +643,10 @@ int micNsControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr) return err;
     if (audio_live_mic_ns_select(gShared, value)) return EINVAL;
-    if (value == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();
+    const bool fluence = value == MicNsFluence && __atomic_load_n(&gLive->ns_ready, __ATOMIC_ACQUIRE);
+    if (fluence) pianoaudio::boardRequestFluence();
     piano_audio_log("mic-ns1: request %d (%s)", value, value == MicNsRaw ? "raw" :
-                    value == MicNsFluence && gLive->ns_ready ? "Endfire with CPU fallback" : "direct capture, CPU on tap");
+                    fluence ? "Endfire with CPU fallback" : "direct capture, CPU on tap");
     liveWake();
     return 0;
 }
@@ -1215,7 +1216,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     ops.log = sessionLog;
     ops.send = sessionSend;
     const pianoaudio::BoardArgs b = {a->level, a->i2cSwap, a->i2cHalfUs, a->smmu, a->micRoute, a->micGain,
-                                   a->lpiPlayback && gShared};
+                                   a->lpiPlayback && gShared, liveWake, c.preset_any};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
     if (a->level >= 5) registerAmps();

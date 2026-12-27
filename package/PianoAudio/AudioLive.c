@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Levels 8-10, the macOS devices on the DSP: see AudioLive.h. */
 #include "AudioLive.h"
+#include "MicTopology.h"
+#include "AudioBoard.h"
 #include <sys/errno.h>
 #include "PianoGpr.h"
 
@@ -370,7 +372,7 @@ uint32_t audio_live_capture(AudioLiveShared *sh, int16_t *buf, uint32_t frames, 
         int16_t *const to = channels == width ? buf + channels * done : sh->in_bounce;
         const uint32_t got = audio_ring_read(&sh->in, to, want);
         if (channels != width)
-            for (uint32_t i = 0; i < want; ++i) buf[done + i] = to[i * width];
+            audio_mic_narrow(buf + done * channels, channels, to, width, want);
         done += want;
         n += got;
     }
@@ -765,12 +767,14 @@ static void plan_expire(AudioLive *l, AudioLivePlan *p, uint32_t now)
  * second sysctl write. A DSP refusal still requires an explicit retry. */
 static int ns_listener(const AudioLive *l)
 {
+    if (!l->ns_ready) return 0;   /* late PMNS is also a readiness transition */
     return l->ops.mic_ns_listener ? load(l->ops.mic_ns_listener) : 1;
 }
 
 static int ns_target(const AudioLive *l, int mode)
 {
-    return mode == MicNsFluence && l->ns_ready && !l->ns_failed && l->ns_listener == 1 && l->sh->in.channels == 2u;
+    return mode == MicNsFluence && l->ns_ready && !l->ns_failed && l->ns_listener == 1 &&
+           audio_mic_endfire_pair(l->sh->in.channels, l->mic_route);
 }
 
 static int ns_changed(AudioLive *l)
@@ -3011,6 +3015,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     if (l->held != l->was_held)
         LOG(l, l->held ? "live: dsp: PianoPower asks for quiet: nothing new goes to the DSP until it ends" : "live: dsp: quiet over");
     l->was_held = l->held;
+    if (l->ops.late) audio_board_refresh(l, mic_wanted(l->sh));
     int hold_retry = 0;
     if (l->sleeping && l->held) {
         /* Shared charger quiet forbids new DSP packets, including undo. Mute
