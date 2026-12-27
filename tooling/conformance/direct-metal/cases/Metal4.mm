@@ -11,15 +11,17 @@ namespace {
 // What a program has one of.
 struct Metal4 {
     id<MTL4CommandQueue> queue;
-    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandAllocator> allocator;
     id<MTL4Compiler> compiler;
     id<MTLResidencySet> resident;
-    id<MTLSharedEvent> done = [device newSharedEvent];
+    id<MTLSharedEvent> done;
     uint64_t commits = 0;
 
     Metal4() {
         if (!advertised([device supportsFamily:MTLGPUFamilyMetal4])) unsupported(@"it is not of the family Metal4");
         NSError *error;
+        allocator = [device newCommandAllocator];
+        done = [device newSharedEvent];
         queue = [device newMTL4CommandQueue];
         compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
         resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
@@ -297,8 +299,10 @@ fragment float4 f(Out in [[stage_in]]) { return in.color; }
 }
 
 CASE("metal4.events") {
+    metal4();
     // Queues of both kinds take turns on one word, told by an event alone, which the CPU holds back at first.
     id<MTL4CommandQueue> other = [device newMTL4CommandQueue];
+    requireAPI(other, @"no second Metal 4 queue");
     [other addResidencySet:metal4().resident];
     id<MTLSharedEvent> turn = [device newSharedEvent];
     id<MTLBuffer> word = used(buffer(4));
@@ -326,10 +330,12 @@ CASE("metal4.events") {
 }
 
 CASE("metal4.frames-in-flight") {
+    metal4();
     // One command buffer for all frames, and three allocators, each reset once the GPU has done the frame before the last two.
     id<MTL4CommandAllocator> allocators[] = {[device newCommandAllocator], [device newCommandAllocator], [device newCommandAllocator]};
     id<MTL4CommandBuffer> commands = [device newCommandBuffer];
     id<MTLSharedEvent> frames = [device newSharedEvent];
+    requireAPI(commands && frames && allocators[0] && allocators[1] && allocators[2], @"missing frame resources");
     id<MTLComputePipelineState> state = made(named(library(@"kernel void run(device uint *word [[buffer(0)]]) { *word += 1; }"), @"run"));
     id<MTLBuffer> word = used(buffer(4));
     id<MTL4ArgumentTable> arguments = table(1);
@@ -353,6 +359,7 @@ CASE("metal4.frames-in-flight") {
 }
 
 CASE("metal4.feedback") {
+    metal4();
     // For a commit of several command buffers once to each handler, on the queue the program names, in the order of the commits.
     static char key;
     MTL4CommandQueueDescriptor *descriptor = [MTL4CommandQueueDescriptor new];
