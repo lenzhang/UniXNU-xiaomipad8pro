@@ -1,0 +1,13 @@
+Origin: yzddmr6/onepluspad-2pro-macos
+Tree: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+See NOTICE-full-perf-1227.md for paths and revision pins. LICENSE is the
+upstream LICENSE. retired-jobs.license is image/disabled-jobs.license.
+retired-jobs contains only the two entries deleted by a5214df9, used as
+the factory seed removal list. It is never a list to disable.
+The project-links system-domain release pass runs under PianoHelper.
+The shared job reconciler owns the rest of launchd policy. The SMC wire
+cases use Piano's real client and host fixture. No charge settings, Apple
+code or OnePlus board parameters are imported.
