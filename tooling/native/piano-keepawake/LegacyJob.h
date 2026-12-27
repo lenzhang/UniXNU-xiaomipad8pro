@@ -13,6 +13,7 @@
 //      then fail (not loaded). Still loaded: the file stays and the daemon tries again later.
 //   4. the file is removed, its directory synced, one line appended to /private/var/db/piano-keepawake/legacy.txt.
 // A job still loaded without its file (removed by hand) is booted out too. With neither file nor job nothing happens.
+// legacy.txt says the job was retired: one that is there after that was put back by the owner and stays.
 #ifndef PIANO_KEEPAWAKE_LEGACY_H
 #define PIANO_KEEPAWAKE_LEGACY_H
 #include <CoreFoundation/CoreFoundation.h>
@@ -239,6 +240,7 @@ static inline void ka_note(const struct ka_legacy_env *e, const char *line)
 
 static inline enum ka_legacy ka_legacy_retire(struct ka_legacy_env *e)
 {
+  char done[1024];
   char plist[1024], dir[1024], sub[1024], copy[1024];
   if (ka_path(e, KA_LEGACY_PLIST, plist, sizeof plist) || ka_path(e, KA_STATE_DIR, dir, sizeof dir) ||
       ka_path(e, KA_LEGACY_DIR, sub, sizeof sub) || ka_path(e, KA_LEGACY_COPY, copy, sizeof copy)) {
@@ -246,6 +248,14 @@ static inline enum ka_legacy ka_legacy_retire(struct ka_legacy_env *e)
     return KA_LEGACY_FAILED;
   }
   struct stat st;
+  if (!ka_path(e, KA_LEGACY_NOTE, done, sizeof done) && !lstat(done, &st)) {
+    if (lstat(plist, &st)) {
+      e->message[0] = 0;
+      return KA_LEGACY_NONE;
+    }
+    ka_say(e, "legacy: %s was retired before (" KA_LEGACY_NOTE ") and is back: the owner's, left alone", KA_LEGACY_PLIST);
+    return KA_LEGACY_LEFT;
+  }
   if (lstat(plist, &st)) {
     if (errno != ENOENT) {
       ka_say(e, "legacy: %s: %s; left", KA_LEGACY_PLIST, strerror(errno));

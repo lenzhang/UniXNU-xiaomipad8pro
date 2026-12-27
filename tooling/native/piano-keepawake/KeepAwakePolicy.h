@@ -5,12 +5,13 @@
 // The rule (docs/userland.md section 6a):
 //   - /private/var/piano/keepawake.force present: the four assertions of `caffeinate -dims`, always (the hand-installed job of
 //     2026-11-17 that this unit replaces). PreventSystemSleep among them keeps a requested sleep in dark wake on AC.
-//   - on external power AND with the USB debug link up (PianoUsbNet's IOLinkStatus valid and active: the Mac runs the NCM data
-//     interface): PreventUserIdleSystemSleep only, so the tablet never idle-sleeps under a remote session. The lid, the power
-//     key and `pmset sleepnow` still sleep it (IOPMLib.h: the system may still sleep for lid close and other sleep reasons; no
+//   - on external power, with the USB debug link up (PianoUsbNet's IOLinkStatus valid and active: the Mac runs the NCM data
+//     interface) AND a debug session on it (DebugSession.h): PreventUserIdleSystemSleep only, so the tablet never idle-sleeps under
+//     a remote session. The lid, the power key and `pmset sleepnow` still sleep it (IOPMLib.h: the system may still sleep for lid close and other sleep reasons; no
 //     effect in dark wake). With /private/var/piano/keepawake.display present also PreventUserIdleDisplaySleep (a webcam-watched
 //     session); the USB console needs no display.
-//   - otherwise (on battery, no cable, a charger that is not the Mac, the power source unknown): nothing; macOS's own idle sleep.
+//   - otherwise (on battery, no cable, a charger that is not the Mac, a Mac that only charges, the power source unknown): nothing;
+//     macOS's own idle sleep, by the owner's timers for that power source.
 #ifndef PIANO_KEEPAWAKE_POLICY_H
 #define PIANO_KEEPAWAKE_POLICY_H
 #include <stdint.h>
@@ -36,6 +37,7 @@ enum { KA_LINK_VALID = 0x1, KA_LINK_ACTIVE = 0x2 };
 struct ka_inputs {
   enum ka_power power;
   enum ka_link link;
+  int session;   // somebody works over the link (DebugSession.h)
   int force;     // keepawake.force present
   int display;   // keepawake.display present
 };
@@ -51,7 +53,7 @@ static inline struct ka_want ka_decide(struct ka_inputs in)
   if (in.force) {
     w.mode = KA_MODE_FORCE;
     w.mask = KA_ALL;
-  } else if (in.power == KA_POWER_EXTERNAL && in.link == KA_LINK_UP) {
+  } else if (in.power == KA_POWER_EXTERNAL && in.link == KA_LINK_UP && in.session) {
     w.mode = KA_MODE_DEBUG;
     w.mask = KA_IDLE_SYSTEM | (in.display ? (unsigned)KA_IDLE_DISPLAY : 0u);
   }

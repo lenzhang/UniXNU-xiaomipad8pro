@@ -35,35 +35,37 @@ static void release(void *ctx, unsigned index, uint32_t id)
   note(ctx, "-", index, id);
 }
 
-static struct ka_want decide(enum ka_power p, enum ka_link l, int force, int display)
+static struct ka_want decide(enum ka_power p, enum ka_link l, int force, int display)   // in a debug session
 {
-  struct ka_inputs in = {p, l, force, display};
+  struct ka_inputs in = {p, l, 1, force, display};
   return ka_decide(in);
 }
 
 int main(void)
 {
-  // 1. The rule, every combination: debug needs external power AND the link up; force wins over everything.
+  // 1. The rule, every combination: debug needs external power, the link up AND a session on it; force wins over everything.
   const enum ka_power powers[] = {KA_POWER_UNKNOWN, KA_POWER_BATTERY, KA_POWER_EXTERNAL};
   const enum ka_link links[] = {KA_LINK_ABSENT, KA_LINK_DOWN, KA_LINK_UP};
   int cases = 0;
   for (unsigned p = 0; p < 3; ++p)
     for (unsigned l = 0; l < 3; ++l)
       for (int force = 0; force < 2; ++force)
-        for (int display = 0; display < 2; ++display) {
-          struct ka_want w = decide(powers[p], links[l], force, display);
+        for (int display = 0; display < 4; ++display) {
+          const int session = display < 2;
+          const struct ka_inputs in = {powers[p], links[l], session, force, display & 1};
+          struct ka_want w = ka_decide(in);
           if (force) {
             assert(w.mode == KA_MODE_FORCE && w.mask == KA_ALL);
-          } else if (powers[p] == KA_POWER_EXTERNAL && links[l] == KA_LINK_UP) {
+          } else if (powers[p] == KA_POWER_EXTERNAL && links[l] == KA_LINK_UP && session) {
             assert(w.mode == KA_MODE_DEBUG);
             assert(w.mask == (display ? (unsigned)(KA_IDLE_SYSTEM | KA_IDLE_DISPLAY) : (unsigned)KA_IDLE_SYSTEM));
             assert(!(w.mask & (KA_SYSTEM | KA_DISK)));   // never PreventSystemSleep: a requested sleep must not stay in dark wake
           } else {
-            assert(w.mode == KA_MODE_NONE && w.mask == 0);   // battery, no cable, a plain charger, unknown power: nothing
+            assert(w.mode == KA_MODE_NONE && w.mask == 0);   // battery, no cable, a plain charger, a Mac that only charges, unknown power
           }
           ++cases;
         }
-  assert(cases == 36);
+  assert(cases == 72);
 
   // 2. IOLinkStatus: valid and active is up; valid alone (no Mac yet, PianoUsbNet::start) or nothing readable is down.
   assert(ka_link_from_status(1, KA_LINK_VALID | KA_LINK_ACTIVE) == KA_LINK_UP);

@@ -6,8 +6,8 @@
 #   2. LegacyJob.h: retiring the hand-installed com.unixnu.piano.keepawake job against a launchctl stand-in
 #   3. the installed build (configs/userland.toml's flags) compiles warning-free and carries none of the host-test hooks
 #   4. the daemon itself, built with its host hooks (a scratch root, simulated power and link, a 200 ms period), with real IOPM
-#      assertions on this Mac checked in `pmset -g assertions`: battery, external power with the link, the display file, the
-#      link down, the force file, unknown power, --check, the legacy job retired at start, SIGTERM releasing everything
+#      assertions on this Mac checked in `pmset -g assertions`: battery, external power with the link, the end and the start of a
+#      debug session, the display file, the link down, the force file, unknown power, --check, the legacy job retired at start, SIGTERM releasing everything
 set -euo pipefail
 cd "$(dirname "$0")"
 . ../../../k27/probe.sh
@@ -123,9 +123,18 @@ grep -qx 'bootout system/com.unixnu.piano.keepawake' "$out/calls" || fail 'no bo
 grep -q 'booted out and its job file removed' "$R/private/var/db/piano-keepawake/legacy.txt" || fail 'no legacy.txt line'
 echo '  ok    the legacy job: copied, booted out, removed'
 
-sim power ac   # the Mac's cable: external power and the NCM link
-wait_status 'power=external' 'usb_link=up' 'mode=debug' 'held=PreventUserIdleSystemSleep'
+sim seconds 5000
+sim session quiet
+sim power ac   # the Mac's cable: external power and the NCM link; a session is assumed at first
+wait_status 'power=external' 'usb_link=up' 'session=1' 'mode=debug' 'held=PreventUserIdleSystemSleep'
 wait_pmset 1 'PreventUserIdleSystemSleep named: "piano-keepawake: USB debug link on external power"'
+
+sim seconds 6900   # 30 min without a sign of use: the Mac only charges the tablet
+wait_status 'usb_link=up' 'session=0' 'held=none' 'mode=none'
+wait_pmset 0
+sim session active   # somebody connects
+wait_status 'session=1' 'mode=debug' 'held=PreventUserIdleSystemSleep'
+wait_pmset 1 'USB debug link on external power'
 
 touch "$R/private/var/piano/keepawake.display"
 wait_status 'display=1' 'held=PreventUserIdleSystemSleep,PreventUserIdleDisplaySleep'
@@ -163,7 +172,7 @@ sim power ac
 wait_status 'held=PreventUserIdleSystemSleep'
 
 check=$("$out/bin/piano-keepawake" --check)
-for line in power=external usb_link=up force=0 decision=debug want=PreventUserIdleSystemSleep legacy_plist=absent \
+for line in power=external usb_link=up session=1 force=0 decision=debug want=PreventUserIdleSystemSleep legacy_plist=absent \
             legacy_loaded=no legacy_copy=present daemon_state=running "daemon_pid=$pid" daemon_held=PreventUserIdleSystemSleep; do
   printf '%s\n' "$check" | grep -qxF "$line" || { printf '%s\n' "$check"; fail "--check: no $line"; }
 done
@@ -181,19 +190,19 @@ if [ "$pmset_ok" = 1 ]; then
 fi
 pid=
 
-# A second start: nothing to retire, nothing new in the calls but the print
+# A second start: nothing to retire, no launchctl call
 : > "$out/calls"
 "$out/bin/piano-keepawake" --run &
 pid=$!
 wait_status 'state=running' 'legacy=none' 'held=PreventUserIdleSystemSleep'
-[ "$(cat "$out/calls")" = 'print system/com.unixnu.piano.keepawake' ] || fail "second start: launchctl calls $(cat "$out/calls")"
-echo '  ok    second start: nothing to retire'
+[ ! -s "$out/calls" ] || fail "second start: launchctl calls $(cat "$out/calls")"
+echo '  ok    second start: retired before, launchctl is not asked again'
 kill -TERM "$pid"
 wait "$pid" || true
 pid=
 
 # The real inputs of this Mac (no simulation): no PianoUsbNet here, so nothing is wanted whatever the power source
-rm -f "$R/sim-power" "$R/sim-link"
+rm -f "$R/sim-power" "$R/sim-link" "$R/sim-session" "$R/sim-seconds"
 check=$("$out/bin/piano-keepawake" --check)
 printf '%s\n' "$check" | grep -qx 'usb_link=absent' || { printf '%s\n' "$check"; fail 'host: a USB debug link on a Mac?'; }
 printf '%s\n' "$check" | grep -qx 'decision=none' || { printf '%s\n' "$check"; fail 'host: a decision without the link'; }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// piano-keepawake: the tablet stays out of idle sleep while it is worked on over the USB debug link, and only then
+// piano-keepawake: the tablet stays out of idle sleep while somebody works on it over the USB debug link, and only then
 // (docs/userland.md section 6a; the rule is KeepAwakePolicy.h's). A root LaunchDaemon (com.unixnu.piano-keepawake: RunAtLoad,
 // restarted on failure). It evaluates at start, on every IOPS power-source notification and every 10 s, and holds its assertions
 // with IOPMAssertionCreateWithName (public IOKit; powerd drops them when the process ends). The inputs:
@@ -8,6 +8,8 @@
 //   link   PianoUsbNet's IOLinkStatus, the standard IONetworkController property, read from the provider of the
 //          IOEthernetInterface that PianoDwc3 publishes with piano-usb-net=1. Valid and active once the Mac has selected the NCM
 //          data interface; down again at a disconnect, a bus reset or when the Mac leaves it (Dwc3Gadget.h netSetAlt/netReset).
+//   session  whether the link is in use (DebugSession.h: connections, traffic, the USB console; 30 min after the last sign). A Mac that
+//          only charges the tablet brings the link up as well: the idle sleep the owner set for external power then applies.
 //   files  /private/var/piano/keepawake.force: the old always-on behaviour; /private/var/piano/keepawake.display: the display
 //          kept on as well while the debug link holds
 // After its first evaluation it retires the hand-installed com.unixnu.piano.keepawake job, once (LegacyJob.h).
@@ -16,6 +18,7 @@
 //
 //   piano-keepawake --run      the daemon (its job's arguments)
 //   piano-keepawake --check    the inputs, the decision, the daemon's status file and the old job's state; changes nothing
+#include "DebugSession.h"
 #include "KeepAwakePolicy.h"
 #include "LegacyJob.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -48,6 +51,7 @@ static unsigned gPeriodMs = KA_PERIOD_MS;
 
 static struct ka_held gHeld;
 static struct ka_inputs gLast;
+static struct ka_session gSession;
 static int gEvaluated, gLastFailed;
 static enum ka_legacy gLegacy = KA_LEGACY_FAILED;
 static int gLegacyDone;
@@ -117,9 +121,10 @@ static enum ka_link controller_link(io_registry_entry_t controller)
 }
 
 // PianoUsbNet itself is attached and started but not registered (only its interface is), so it is found as the interface's
-// provider rather than by matching its class.
-static enum ka_link read_link(void)
+// provider rather than by matching its class. BSD gets the interface's name ("" while it has none).
+static enum ka_link read_link(char *bsd, CFIndex size)
 {
+  bsd[0] = 0;
 #ifdef PIANO_KEEPAWAKE_HOST_TEST
   char v[32];
   if (sim("sim-link", v, sizeof v)) return !strcmp(v, "up") ? KA_LINK_UP : !strcmp(v, "down") ? KA_LINK_DOWN : KA_LINK_ABSENT;
@@ -131,7 +136,14 @@ static enum ka_link read_link(void)
   while ((s = IOIteratorNext(it))) {
     io_registry_entry_t parent = IO_OBJECT_NULL;
     if (IORegistryEntryGetParentEntry(s, kIOServicePlane, &parent) == KERN_SUCCESS) {
-      if (IOObjectConformsTo(parent, KA_USB_NET_CLASS)) link = ka_link_merge(link, controller_link(parent));
+      if (IOObjectConformsTo(parent, KA_USB_NET_CLASS)) {
+        const enum ka_link l = controller_link(parent);
+        CFTypeRef name = l >= link ? IORegistryEntryCreateCFProperty(s, CFSTR("BSD Name"), kCFAllocatorDefault, 0) : NULL;
+        if (name && (CFGetTypeID(name) != CFStringGetTypeID() || !CFStringGetCString((CFStringRef)name, bsd, size, kCFStringEncodingUTF8)))
+          bsd[0] = 0;
+        if (name) CFRelease(name);
+        link = ka_link_merge(link, l);
+      }
       IOObjectRelease(parent);
     }
     IOObjectRelease(s);
@@ -140,9 +152,33 @@ static enum ka_link read_link(void)
   return link;
 }
 
-static struct ka_inputs read_inputs(void)
+static struct ka_signs read_signs(const char *bsd)
 {
-  struct ka_inputs in = {read_power(), read_link(), present(KA_FORCE), present(KA_DISPLAY)};
+#ifdef PIANO_KEEPAWAKE_HOST_TEST
+  char v[32];
+  if (sim("sim-session", v, sizeof v)) return (struct ka_signs){0, !strcmp(v, "active"), 0, UINT64_MAX};
+#endif
+  return ka_signs_read(bsd);
+}
+
+static uint64_t seconds(void)   // runs on while the tablet sleeps
+{
+#ifdef PIANO_KEEPAWAKE_HOST_TEST
+  char v[32];
+  if (sim("sim-seconds", v, sizeof v)) return strtoull(v, NULL, 10);
+#endif
+  return clock_gettime_nsec_np(CLOCK_MONOTONIC) / NSEC_PER_SEC;
+}
+
+// ONCE: a single look (--check), with no earlier one to count traffic or time from.
+static struct ka_inputs read_inputs(int once)
+{
+  char bsd[IFNAMSIZ];
+  struct ka_inputs in = {read_power(), read_link(bsd, sizeof bsd), 0, present(KA_FORCE), present(KA_DISPLAY)};
+  const int usable = in.power == KA_POWER_EXTERNAL && in.link == KA_LINK_UP;
+  const struct ka_signs s = usable ? read_signs(bsd) : (struct ka_signs){0, 0, 0, UINT64_MAX};
+  in.session = once ? usable && (s.unreadable || s.connections > 0 || s.console_idle < KA_SESSION_LINGER_S)
+                    : ka_session_step(&gSession, usable, &s, seconds());
   return in;
 }
 
@@ -213,29 +249,31 @@ static void write_status(const char *state)
   struct tm tm;
   if (gmtime_r(&now, &tm)) strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &tm);
   ka_mask_names(gHeld.mask, held, sizeof held);
-  fprintf(f, "state=%s\npid=%d\nupdated=%s\npower=%s\nusb_link=%s\nforce=%d\ndisplay=%d\nmode=%s\nheld=%s\nfailed=%d\nlegacy=%s\n",
-          state, (int)getpid(), stamp, ka_power_name(gLast.power), ka_link_name(gLast.link), gLast.force, gLast.display,
+  fprintf(f,
+          "state=%s\npid=%d\nupdated=%s\npower=%s\nusb_link=%s\nsession=%d\nforce=%d\ndisplay=%d\nmode=%s\nheld=%s\nfailed=%d\n"
+          "legacy=%s\n",
+          state, (int)getpid(), stamp, ka_power_name(gLast.power), ka_link_name(gLast.link), gLast.session, gLast.force, gLast.display,
           ka_mode_name(held_mode()), held, gLastFailed, legacy_name());
   if (fclose(f) || rename(tmp, path)) unlink(tmp);
 }
 
 static void evaluate(const char *why)
 {
-  struct ka_inputs in = read_inputs();
+  struct ka_inputs in = read_inputs(0);
   struct ka_want want = ka_decide(in);
   const unsigned before = gHeld.mask;
   const enum ka_mode before_mode = held_mode();
   int failed = ka_reconcile(&gHeld, want, &gOps);
-  int changed = !gEvaluated || in.power != gLast.power || in.link != gLast.link || in.force != gLast.force ||
-                in.display != gLast.display || before != gHeld.mask || before_mode != held_mode() || failed != gLastFailed;
+  int changed = !gEvaluated || in.power != gLast.power || in.link != gLast.link || in.session != gLast.session ||
+                in.force != gLast.force || in.display != gLast.display || before != gHeld.mask || before_mode != held_mode() || failed != gLastFailed;
   gLast = in;
   gLastFailed = failed;
   gEvaluated = 1;
   if (!changed) return;
   char held[160];
   ka_mask_names(gHeld.mask, held, sizeof held);
-  syslog(LOG_NOTICE, "%s: power %s, USB debug link %s, force %d, display %d: holding %s (%s)%s", why, ka_power_name(in.power),
-         ka_link_name(in.link), in.force, in.display, held, ka_mode_name(held_mode()), failed ? "; a take failed, retried in 10 s" : "");
+  syslog(LOG_NOTICE, "%s: power %s, USB debug link %s, session %d, force %d, display %d: holding %s (%s)%s", why,
+         ka_power_name(in.power), ka_link_name(in.link), in.session, in.force, in.display, held, ka_mode_name(held_mode()), failed ? "; a take failed, retried in 10 s" : "");
   write_status("running");
 }
 
@@ -305,7 +343,7 @@ static int run(void)
     return 1;
   }
   CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
-  syslog(LOG_NOTICE, "started: rule external power + USB debug link (PianoUsbNet IOLinkStatus) -> PreventUserIdleSystemSleep; "
+  syslog(LOG_NOTICE, "started: rule external power + a session on the USB debug link -> PreventUserIdleSystemSleep; "
                      "override " KA_FORCE "; check every %u ms and on power-source changes", gPeriodMs);
   evaluate("start");
   legacy_step(1);
@@ -315,12 +353,12 @@ static int run(void)
 
 static int check(void)
 {
-  struct ka_inputs in = read_inputs();
+  struct ka_inputs in = read_inputs(1);
   struct ka_want want = ka_decide(in);
   char names[160], path[1024];
   ka_mask_names(want.mask, names, sizeof names);
-  printf("power=%s\nusb_link=%s\nforce=%d\ndisplay=%d\ndecision=%s\nwant=%s\n", ka_power_name(in.power), ka_link_name(in.link),
-         in.force, in.display, ka_mode_name(want.mode), names);
+  printf("power=%s\nusb_link=%s\nsession=%d\nforce=%d\ndisplay=%d\ndecision=%s\nwant=%s\n", ka_power_name(in.power),
+         ka_link_name(in.link), in.session, in.force, in.display, ka_mode_name(want.mode), names);
   struct ka_legacy_env e = {gRoot, gLaunchctl, {0}};
   int loaded = ka_legacy_loaded(&e);
   printf("legacy_plist=%s\nlegacy_loaded=%s\nlegacy_copy=%s\n", present(KA_LEGACY_PLIST) ? "present" : "absent",
