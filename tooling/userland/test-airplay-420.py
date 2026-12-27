@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-"""Offline host tests for the AirPlay 4:2:0 LaunchDaemon and defaults merge."""
+# Origin: yzddmr6/onepluspad-2pro-macos tests/image/test_project_links.py
+# 041e13e343ff6f7f0d35d805c07a1eae7eb6d418 (AirPlay call assertion)
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+"""Offline host tests for the AirPlay 4:2:0 system task and defaults merge."""
 
 import importlib.util
 import plistlib
@@ -28,11 +32,34 @@ DOMAIN = '/Library/Preferences/com.apple.airplay'
 FILES = {
     SCRIPT_DEST: (SCRIPT, '0755', 'file', '-'),
 }
-DEFAULTS = {
+SENDER = 'senderSupports4k60444'
+BOOLEANS = {
     'receiverSupports444': False,
     'AVConfBasedMirroringReceiverAllowAllDevices': False,
     'AVConfBasedMirroringSenderAllowAllDevices': False,
 }
+DEFAULTS = {**BOOLEANS, SENDER: 0}
+
+# A file-backed defaults for the startup test. No host preference domains are opened.
+PREFS_TOOL = r'''import plistlib
+import sys
+from pathlib import Path
+
+prefs = Path('airplay.plist')
+verb, domain, key, *args = sys.argv[1:]
+with open('calls', 'a') as log:
+    print('defaults', *sys.argv[1:], file=log)
+values = plistlib.loads(prefs.read_bytes()) if prefs.exists() else {}
+if verb == 'read':
+    if key not in values:
+        sys.exit(1)
+    print(int(values[key]))
+elif verb == 'write':
+    if key == 'senderSupports4k60444' and Path('deny').exists():
+        sys.exit(1)
+    values[key] = {('-int', '0'): 0, ('-bool', 'false'): False}[tuple(args)]
+    prefs.write_bytes(plistlib.dumps(values))
+'''
 
 
 def airplay_plan():
@@ -97,10 +124,11 @@ class AirPlay420Tests(unittest.TestCase):
     def test_merge_forces_false_preserves_other_keys_and_is_idempotent_with_errexit(self):
         unrelated = {'customPriorKey': {'keep': True}}
         cases = {
-            'missing keys': (unrelated, [f'{key}: unset -> false' for key in DEFAULTS]),
+            'missing keys': (unrelated, [f'{key}: unset -> false' for key in BOOLEANS] + [f'{SENDER}: unset -> 0']),
             'owner values': (
                 {
                     **unrelated,
+                    SENDER: True,
                     'receiverSupports444': True,
                     'AVConfBasedMirroringReceiverAllowAllDevices': '',
                     'AVConfBasedMirroringSenderAllowAllDevices': 1,
@@ -109,6 +137,7 @@ class AirPlay420Tests(unittest.TestCase):
                     'receiverSupports444: 1 -> false',
                     'AVConfBasedMirroringReceiverAllowAllDevices: unset -> false',
                     'AVConfBasedMirroringSenderAllowAllDevices: 1 -> false',
+                    f'{SENDER}: 1 -> 0',
                 ],
             ),
         }
@@ -129,7 +158,8 @@ class AirPlay420Tests(unittest.TestCase):
                 merged = prefs.read_bytes()
                 values = plistlib.loads(merged)
                 self.assertEqual(values, {**initial, **DEFAULTS})
-                for key in DEFAULTS:
+                self.assertIs(type(values[SENDER]), int)
+                for key in BOOLEANS:
                     self.assertIs(values[key], False)
 
                 mtime = prefs.stat().st_mtime_ns
@@ -139,6 +169,58 @@ class AirPlay420Tests(unittest.TestCase):
                 self.assertEqual(second.stderr, '')
                 self.assertEqual(prefs.read_bytes(), merged)
                 self.assertEqual(prefs.stat().st_mtime_ns, mtime)
+
+    def test_airplay_mirrors_without_444(self):
+        """Run PianoHelper's task on the staged script for boot and payload replacement."""
+        keep = {'customPriorKey': {'keep': True}}
+        correct = {**keep, **DEFAULTS}
+        with tempfile.TemporaryDirectory(prefix='airplay-task-') as tmp:
+            root = Path(tmp)
+            caller = root / 'caller'
+            subprocess.run(['xcrun', 'clang', '-Wall', '-Wextra', '-Werror', '-O2',
+                            HERE / 'test-full-airplay-1227.c', '-o', caller], check=True, timeout=60)
+            plan = airplay_plan()
+            tree = stage.staging_tree(plan, stage.build_all(plan, root / 'build'))
+            data, mode = tree[f'files/{UNIT}/{UNIT}']
+            script = data.decode().replace('/usr/bin/defaults ', './defaults ').replace('/usr/bin/logger ', 'echo ')
+            ts.write(root / 'defaults', f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B prefs.py "$@"\n', 0o755)
+            ts.write(root / 'prefs.py', PREFS_TOOL)
+            for name, initial in [('absent', {}), ('upgrade', {**correct, SENDER: True}),
+                                  ('correct', correct), ('denied', keep)]:
+                with self.subTest(case=name):
+                    case = root / name
+                    case.mkdir()
+                    prefs = case / 'airplay.plist'
+                    if initial:
+                        ts.write(prefs, plistlib.dumps(initial))
+                    if name == 'denied':
+                        (case / 'deny').touch()
+                    for tool in ('defaults', 'prefs.py'):
+                        (case / tool).symlink_to(root / tool)
+                    installed = ts.write(case / UNIT, script, mode)
+                    command = [caller, installed]
+                    if name == 'upgrade':
+                        command.append(ts.write(case / 'replacement', script, mode))
+                    result = subprocess.run(command, cwd=case, capture_output=True, text=True, check=True, timeout=30)
+                    calls = (case / 'calls').read_text().splitlines()
+                    self.assertIn(f'defaults read {DOMAIN} {SENDER}', calls)
+                    if name == 'correct':
+                        self.assertFalse(any(' write ' in call for call in calls))
+                        self.assertEqual(result.stdout, '')
+                    else:
+                        self.assertIn('defaults write /Library/Preferences/com.apple.airplay senderSupports4k60444 -int 0', calls)
+                    values = plistlib.loads(prefs.read_bytes())
+                    if name == 'denied':
+                        self.assertIn(f'{SENDER}: write failed', result.stdout)
+                        self.assertEqual(values, {**keep, **BOOLEANS})
+                        continue
+                    self.assertEqual(values, {**initial, **DEFAULTS})
+                    self.assertIs(type(values[SENDER]), int)
+                    for key in BOOLEANS:
+                        self.assertIs(values[key], False)
+                    res, _ = self.observe('', prefs={key: int(values[key]) for key in DEFAULTS})
+                    self.assertIn(f'preference {SENDER}: 0 (not a negotiation result)', res.stdout)
+                    self.assertIn('negotiated chroma: unknown', res.stdout)
 
     def observe(self, log, *args, prefs=None, log_status=0, state='encoder_direct_inputs 90 encoder_staged_inputs 3\nall hw 1\n'):
         """Run --observe with every tool it calls replaced; any call it should not make fails the test."""

@@ -1,23 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-# piano-airplay-420: AirPlay negotiates 4:2:0 video, the only chroma format this tablet's video decoder (Qualcomm Iris, SM8750)
-# accepts. Stock senders otherwise send 4-tile 4:4:4 HEVC ('444f'), which the decoder refuses with -12910
-# (kVTVideoDecoderUnsupportedDataFormatErr). Three stock AirPlay preferences in the system-wide domain
-# /Library/Preferences/com.apple.airplay select classic 4:2:0 receiving and mirroring; no Apple binary is changed.
-# Installed as /usr/local/libexec/piano-airplay-420 and run by the one-shot LaunchDaemon com.unixnu.piano-airplay-420 (RunAtLoad,
-# LaunchOnlyOnce: once per boot).
-#
-# Merge the three keys through cfprefsd (defaults), preserving every other key. A key that already reads false is skipped,
-# so a run with nothing to change writes and logs nothing.
+# Origin: yzddmr6/onepluspad-2pro-macos image/project-links.sh
+# 041e13e343ff6f7f0d35d805c07a1eae7eb6d418 (AirPlay sender preference)
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+# PianoHelper runs this system task at boot and when its payload is replaced.
+# The Iris decoder rejects tiled 4:4:4 HEVC ('444f'). Keep classic receiving and mirroring.
+# A Mac that accepts 4:4:4 can also cause AirPlay to request an encoder profile Iris lacks.
+# The sender capability is an integer. The receiver and AVConf switches are booleans.
+# Merge only the changed keys through cfprefsd, leaving all other preferences alone.
 #
 # piano-airplay-420 --observe [minutes]: report what the last minutes (10) of screen sending really used, and change nothing.
 # A preference is a wish; the encoder's own lines (PianoVideoVTEncoder.h) are the evidence. No AirPlay log is read.
 D=/Library/Preferences/com.apple.airplay
+keys='receiverSupports444 AVConfBasedMirroringReceiverAllowAllDevices AVConfBasedMirroringSenderAllowAllDevices senderSupports4k60444'
 if [ "${1:-}" = --observe ]; then
   m=${2:-10}
   case $m in '' | *[!0-9]*) echo 'usage: piano-airplay-420 --observe [minutes]' >&2; exit 64 ;; esac
-  for k in receiverSupports444 AVConfBasedMirroringReceiverAllowAllDevices AVConfBasedMirroringSenderAllowAllDevices senderSupports4k60444; do
+  for k in $keys; do
     v=$(/usr/bin/defaults read "$D" "$k" 2> /dev/null) || v=unset
     echo "preference $k: $v (not a negotiation result)"
   done
@@ -49,11 +50,15 @@ if [ "${1:-}" = --observe ]; then
     }'
   exit 0
 fi
-for k in receiverSupports444 AVConfBasedMirroringReceiverAllowAllDevices AVConfBasedMirroringSenderAllowAllDevices; do
+for k in $keys; do
   v=$(/usr/bin/defaults read "$D" "$k" 2> /dev/null) || :
   [ "$v" = 0 ] && continue
-  if /usr/bin/defaults write "$D" "$k" -bool false; then
-    /usr/bin/logger -t piano-airplay-420 "$k: ${v:-unset} -> false" || :
+  case $k in
+    senderSupports4k60444) type=-int value=0 ;;
+    *) type=-bool value=false ;;
+  esac
+  if /usr/bin/defaults write "$D" "$k" "$type" "$value"; then
+    /usr/bin/logger -t piano-airplay-420 "$k: ${v:-unset} -> $value" || :
   else
     /usr/bin/logger -t piano-airplay-420 "$k: write failed" || :
   fi
