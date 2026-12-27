@@ -22,6 +22,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/libkern.h>
 #include <PianoDspMemory.h>
@@ -94,7 +95,7 @@ extern "C" void piano_audio_pd_register(PianoAudioPdStart start)
 namespace pianoaudio {
 void boardRequestFluence()
 {
-  if (gPd.data) pdInput(2);
+  if (__atomic_load_n(&gPd.data, __ATOMIC_ACQUIRE)) pdInput(2);
 }
 
 void boardFluenceState(char *line, size_t size)
@@ -723,7 +724,8 @@ PianoFirmware gPresetFw;   // the pinned copy (the boot's addon or the ESP's EFI
 // loader returns nothing that is not the pinned size and SHA-256. True when it gave the file (ops then point at its bytes).
 bool presetPinned(AudioSessionOps &ops, int *noEsp)
 {
-  const int rc = piano_fw_load(&piano_fw_pianoaudio_fs19xx_pin, piano_fw_pianoaudio_fs19xx, piano_fw_pianoaudio_fs19xx_size, 120, &gPresetFw);
+  const int rc = piano_fw_load(&piano_fw_pianoaudio_fs19xx_pin, piano_fw_pianoaudio_fs19xx, piano_fw_pianoaudio_fs19xx_size,
+                               gArgs.level >= 8 ? 0 : 120, &gPresetFw);
   *noEsp = rc == PIANO_FW_NO_ESP;
   if (rc != PIANO_FW_OK) {
     piano_audio_log("preset: %s/%s: %s (%s); then %s", PIANO_FW_DIR, piano_fw_pianoaudio_fs19xx_pin.path, piano_fw_error(rc),
@@ -739,6 +741,14 @@ bool presetPinned(AudioSessionOps &ops, int *noEsp)
   return true;
 }
 
+void releasePreset()
+{
+  if (gPreset) IOFreeData(gPreset, AUDIO_PRESET_MAX_BYTES);
+  gPreset = nullptr;
+  gPresetBytes = 0;
+  piano_fw_release(&gPresetFw);
+}
+
 void presetLoad(AudioSessionOps &ops)
 {
   ops.preset = nullptr;
@@ -747,7 +757,7 @@ void presetLoad(AudioSessionOps &ops)
   int noEsp = 0;
   if (presetPinned(ops, &noEsp)) return;
   if (noEsp) {
-    strlcpy(gPresetText, "no ESP (NativeUfs did not publish \"esp\" within 120 s) and none in this boot's addon", sizeof gPresetText);
+    strlcpy(gPresetText, "no ESP (NativeUfs did not publish \"esp\" in time) and none in this boot's addon", sizeof gPresetText);
     piano_audio_log("preset: %s", gPresetText);
     return;
   }
@@ -756,7 +766,7 @@ void presetLoad(AudioSessionOps &ops)
   uint32_t lun = 0;
   uint64_t first = 0, blocks = 0;
   for (unsigned waited = 0; !native_ufs_part_find(AUDIO_PRESET_PARTITION, &lun, &first, &blocks); ++waited) {
-    if (waited >= 10) {
+    if (gArgs.level >= 8 || waited >= 10) {
       strlcpy(gPresetText, "no ESP (NativeUfs did not publish \"esp\")", sizeof gPresetText);
       piano_audio_log("preset: %s", gPresetText);
       return;
@@ -767,7 +777,8 @@ void presetLoad(AudioSessionOps &ops)
   FatVolume *volume = IOMallocType(FatVolume);
   gPreset = static_cast<uint8_t *>(IOMallocData(AUDIO_PRESET_MAX_BYTES));
   int rc = AP_READ;
-  if (part && volume && gPreset) {
+  if (!part || !volume || !gPreset) strlcpy(gPresetText, "no memory for the legacy preset", sizeof gPresetText);
+  else {
     part->lun = lun;
     part->first = first;
     part->cached = ~0ull;
@@ -778,9 +789,7 @@ void presetLoad(AudioSessionOps &ops)
   if (part) IOFreeType(part, Partition);
   if (volume) IOFreeType(volume, FatVolume);
   if (rc != AP_OK) {
-    if (gPreset) IOFreeData(gPreset, AUDIO_PRESET_MAX_BYTES);
-    gPreset = nullptr;
-    gPresetBytes = 0;
+    releasePreset();
     piano_audio_log("preset: %s", gPresetText);
     return;
   }
@@ -799,9 +808,9 @@ bool audioUnitPin(const char *property, const char *path, uint32_t exactBytes, P
   IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
   if (!chosen) return false;
   OSData *value = OSDynamicCast(OSData, chosen->getProperty(property));
-  const auto *bytes = value && value->getLength() == 36 ? static_cast<const uint8_t *>(value->getBytesNoCopy()) : nullptr;
+  const auto *bytes = value && value->getLength() >= 36 ? static_cast<const uint8_t *>(value->getBytesNoCopy()) : nullptr;
   const uint32_t size = bytes ? uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 | uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24 : 0;
-  const bool valid = size && (exactBytes ? size == exactBytes : size <= 65536);
+  const bool valid = size && (exactBytes ? size == exactBytes : size <= PIANO_FW_MAX_BYTES);
   if (valid) {
     pin = {PIANO_FW_PIN_MAGIC_INIT, {}, size, PIANO_FW_PRIVATE, {}};
     strlcpy(pin.path, path, sizeof pin.path);
@@ -812,146 +821,189 @@ bool audioUnitPin(const char *property, const char *path, uint32_t exactBytes, P
 }
 
 // ------------------------------------------------------------------- speaker protection's private files and the battery
-// The two files of AudioSpkProt.h through the shared loader's PRIVATE pins (this unit's: size and SHA-256 taken at build time from
-// private/audio/, never printed): the boot's addon, then the ESP's EFI/UniXNU/firmware/PianoAudio/. Kept for the boot.
-PianoFirmware gSpkParamsFw, gSpkRe25Fw;
-char gSpkText[200] = "not read";
+// Choose one unit's pins once, before any retries. The worker keeps each
+// verified half of the protection pair but only delivers the pair together.
+struct PrivateFile {
+  PianoFirmwarePin pin;
+  const uint8_t *embedded;
+  uint64_t bytes;
+  PianoFirmware fw;
+};
 
-void spkLoad(AudioSessionOps &ops)
+PrivateFile gParams, gRe25, gDolby, gNs, gModule;
+AudioCalibration gLate;
+unsigned gStopReader, gReader;
+
+bool paused()
 {
-  ops.spk_params = ops.spk_re25 = nullptr;
-  ops.spk_params_bytes = ops.spk_re25_bytes = 0;
-  ops.spk_why = gSpkText;
-  PianoFirmwarePin params{}, re25{};
-  audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, params);
-  audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, re25);
-  const uint8_t *paramsEmbedded = nullptr, *re25Embedded = nullptr;
-  uint64_t paramsBytes = 0, re25Bytes = 0;
-#if PIANO_AUDIO_SPK_FILES
-  if (!params.size && !re25.size) {
-    params = piano_fw_pianoaudio_spk_prot_pin;
-    re25 = piano_fw_pianoaudio_spk_re25_pin;
-    paramsEmbedded = piano_fw_pianoaudio_spk_prot;
-    re25Embedded = piano_fw_pianoaudio_spk_re25;
-    paramsBytes = piano_fw_pianoaudio_spk_prot_size;
-    re25Bytes = piano_fw_pianoaudio_spk_re25_size;
-  }
-#endif
-  if (!params.size || !re25.size) {
-    strlcpy(gSpkText, "speaker protection needs this unit's tuning and Re25 pins", sizeof gSpkText);
-    piano_audio_log("PianoSpeakerProtV1: private files: %s", gSpkText);
-    return;
-  }
-  int rc = piano_fw_load(&params, paramsEmbedded, paramsBytes, 30, &gSpkParamsFw);
-  const char *which = "spk-prot.bin";
-  const char *trail = gSpkParamsFw.trail;
-  if (rc == PIANO_FW_OK) {
-    rc = piano_fw_load(&re25, re25Embedded, re25Bytes, 30, &gSpkRe25Fw);
-    which = "spk-re25.bin";
-    trail = gSpkRe25Fw.trail;
-  }
-  if (rc != PIANO_FW_OK) {
-    snprintf(gSpkText, sizeof gSpkText, "PianoAudio/%s: %s (%s)", which, piano_fw_error(rc), trail[0] ? trail : "no source tried");
-    piano_fw_release(&gSpkParamsFw);
-    piano_fw_release(&gSpkRe25Fw);
-  } else {
-    snprintf(gSpkText, sizeof gSpkText, "PianoAudio/spk-prot.bin (%u bytes) and spk-re25.bin from %s, both matching their private pins",
-             gSpkParamsFw.size, piano_fw_source(gSpkParamsFw.source));
-    ops.spk_params = gSpkParamsFw.data;
-    ops.spk_params_bytes = gSpkParamsFw.size;
-    ops.spk_re25 = gSpkRe25Fw.data;
-    ops.spk_re25_bytes = gSpkRe25Fw.size;
-    ops.spk_why = nullptr;
-  }
-  piano_audio_log("PianoSpeakerProtV1: private files: %s", gSpkText);
+  return __atomic_load_n(&gLate.paused, __ATOMIC_ACQUIRE) || __atomic_load_n(&gStopReader, __ATOMIC_ACQUIRE);
 }
 
-// MIPLAY's private file (AudioSpkProt.h: the owner's ACDB calibration of the Dolby/MiSound subgraph with the Dolby tuning of the owner's
-// dax-default.xml, made by tooling/audio/spk-dolby-extract.py), through its own PRIVATE pin, like the two above. Kept for the boot.
-PianoFirmware gDolbyFw;
-char gDolbyText[200] = "not read";
-
-void dolbyLoad(AudioSessionOps &ops)
+bool loadFile(PrivateFile &f)
 {
-  ops.spk_dolby = nullptr;
-  ops.spk_dolby_bytes = 0;
-  ops.spk_dolby_why = gDolbyText;
-  PianoFirmwarePin pin{};
-  const uint8_t *embedded = nullptr;
-  uint64_t embeddedBytes = 0;
-  if (!audioUnitPin("piano-spk-dolby-pin", "PianoAudio/spk-dolby.bin", 0, pin)) {
-#if PIANO_AUDIO_DOLBY_FILE
-    pin = piano_fw_pianoaudio_spk_dolby_pin;
-    embedded = piano_fw_pianoaudio_spk_dolby;
-    embeddedBytes = piano_fw_pianoaudio_spk_dolby_size;
-#else
-    strlcpy(gDolbyText, "no MIPLAY pin in this unit pack", sizeof gDolbyText);
-    piano_audio_log("PianoMiplayV1: private file: %s", gDolbyText);
-    return;
-#endif
-  }
-  const int rc = piano_fw_load(&pin, embedded, embeddedBytes, 30, &gDolbyFw);
-  if (rc != PIANO_FW_OK) {
-    snprintf(gDolbyText, sizeof gDolbyText, "PianoAudio/spk-dolby.bin: %s (%s)", piano_fw_error(rc), gDolbyFw.trail[0] ? gDolbyFw.trail : "no source tried");
-    piano_fw_release(&gDolbyFw);
-  } else {
-    snprintf(gDolbyText, sizeof gDolbyText, "PianoAudio/spk-dolby.bin (%u bytes) from %s, matching its private pin", gDolbyFw.size,
-             piano_fw_source(gDolbyFw.source));
-    ops.spk_dolby = gDolbyFw.data;
-    ops.spk_dolby_bytes = gDolbyFw.size;
-    ops.spk_dolby_why = nullptr;
-  }
-  piano_audio_log("PianoMiplayV1: private file: %s", gDolbyText);
+  if (f.fw.data) return true;
+  if (paused()) return false;
+  const int rc = piano_fw_load(&f.pin, f.embedded, f.bytes, 0, &f.fw);
+  if (rc == PIANO_FW_OK) return true;
+  piano_audio_log("calibration: %s: %s", f.pin.path, piano_fw_error(rc));
+  piano_fw_release(&f.fw);
+  return false;
 }
 
-// mic-ns1's private file (AudioMicNs.h: the owner's ACDB calibration of the Endfire device-pp subgraph 0xb000003c, made by
-// tooling/audio/mic-ns-extract.py), through its own PRIVATE pin, like the three above. Kept for the boot.
-PianoFirmware gMicNsFw;
-char gMicNsText[200] = "not read";
-
-void micnsLoad(AudioSessionOps &ops)
+unsigned loadPrivate(AudioSessionOps &ops, unsigned missing)
 {
-  ops.mic_ns = nullptr;
-  ops.mic_ns_bytes = 0;
-  ops.mic_ns_why = gMicNsText;
-#if PIANO_AUDIO_MIC_NS_FILE
-  const int rc = piano_fw_load(&piano_fw_pianoaudio_mic_ns_pin, piano_fw_pianoaudio_mic_ns, piano_fw_pianoaudio_mic_ns_size, 30, &gMicNsFw);
-  if (rc != PIANO_FW_OK) {
-    snprintf(gMicNsText, sizeof gMicNsText, "PianoAudio/mic-ns.bin: %s (%s)", piano_fw_error(rc), gMicNsFw.trail[0] ? gMicNsFw.trail : "no source tried");
-    piano_fw_release(&gMicNsFw);
-  } else {
-    snprintf(gMicNsText, sizeof gMicNsText, "PianoAudio/mic-ns.bin (%u bytes) from %s, matching its private pin", gMicNsFw.size,
-             piano_fw_source(gMicNsFw.source));
-    ops.mic_ns = gMicNsFw.data;
-    ops.mic_ns_bytes = gMicNsFw.size;
-    ops.mic_ns_why = nullptr;
-  }
-#else
-  strlcpy(gMicNsText, "this PianoAudio has no pin for it (built without mic-ns.bin: PIANO_AUDIO_MIC_NS)", sizeof gMicNsText);
-#endif
-  piano_audio_log("mic-ns1: private file: %s", gMicNsText);
-#if PIANO_AUDIO_FLUENCE_FILE
-  if (ops.mic_ns && gArgs.level >= 10) {
-    static PianoFirmware module;  // kept even after audio teardown: the PD may still be reading it
-    ops.mic_ns_listener = &gPd.listening;
-    const int result = piano_fw_load(&piano_fw_pianoaudio_fluence_pd_pin, piano_fw_pianoaudio_fluence_pd,
-                                     piano_fw_pianoaudio_fluence_pd_size, 30, &module);
-    if (result == PIANO_FW_OK) {
-      if (!gRpcLock) gRpcLock = IOLockAlloc();
-      if (gRpcLock) gPd.report = recordRpc;
-      else piano_audio_log("mic-ns1: RPC history unavailable, see PianoSensors log");
-      gPd.data = module.data;
-      gPd.bytes = module.size;
-      piano_audio_log("mic-ns1: Endfire module verified from %s (audio pack, %u bytes)", piano_fw_source(module.source), module.size);
-    } else {
-      gPd.listening = -1;
-      piano_audio_log("mic-ns1: Endfire pack unavailable: %s", piano_fw_error(result));
-      piano_fw_release(&module);
+  unsigned done = 0;
+  if (missing & AudioProtectionFiles) {
+    const bool params = loadFile(gParams);
+    const bool re25 = loadFile(gRe25);
+    if (params && re25) {
+      ops.spk_params = gParams.fw.data;
+      ops.spk_params_bytes = gParams.fw.size;
+      ops.spk_re25 = gRe25.fw.data;
+      ops.spk_re25_bytes = gRe25.fw.size;
+      ops.spk_why = nullptr;
+      done |= AudioProtectionFiles;
     }
   }
-#else
-  if (ops.mic_ns) piano_audio_log("mic-ns1: no local Endfire module pin; relying on DSP module availability");
+  if ((missing & AudioDolbyFile) && loadFile(gDolby)) {
+    ops.spk_dolby = gDolby.fw.data;
+    ops.spk_dolby_bytes = gDolby.fw.size;
+    ops.spk_dolby_why = nullptr;
+    done |= AudioDolbyFile;
+  }
+  if ((missing & AudioNsFile) && loadFile(gNs)) {
+    ops.mic_ns = gNs.fw.data;
+    ops.mic_ns_bytes = gNs.fw.size;
+    ops.mic_ns_why = nullptr;
+    done |= AudioNsFile;
+  }
+  if ((missing & AudioPdFile) && gNs.fw.data && loadFile(gModule)) {
+    gPd.bytes = gModule.fw.size;
+    __atomic_store_n(&gPd.data, gModule.fw.data, __ATOMIC_RELEASE);
+    done |= AudioPdFile;
+  }
+  return done;
+}
+
+void calibrationSetup(AudioSessionOps &ops)
+{
+  audioUnitPin("piano-spk-prot-pin", "PianoAudio/spk-prot.bin", 0, gParams.pin);
+  audioUnitPin("piano-spk-re25-pin", "PianoAudio/spk-re25.bin", 16, gRe25.pin);
+#if PIANO_AUDIO_SPK_FILES
+  if (!gParams.pin.size && !gRe25.pin.size) {
+    gParams = {piano_fw_pianoaudio_spk_prot_pin, piano_fw_pianoaudio_spk_prot, piano_fw_pianoaudio_spk_prot_size, {}};
+    gRe25 = {piano_fw_pianoaudio_spk_re25_pin, piano_fw_pianoaudio_spk_re25, piano_fw_pianoaudio_spk_re25_size, {}};
+  }
 #endif
+  if (gParams.pin.size && gRe25.pin.size) {
+    gLate.missing |= AudioProtectionFiles;
+    ops.spk_why = "waiting for matching tuning and Re25";
+  } else ops.spk_why = "speaker protection needs this unit's tuning and Re25 pins";
+
+  audioUnitPin("piano-spk-dolby-pin", "PianoAudio/spk-dolby.bin", 0, gDolby.pin);
+#if PIANO_AUDIO_DOLBY_FILE
+  if (!gDolby.pin.size) gDolby = {piano_fw_pianoaudio_spk_dolby_pin, piano_fw_pianoaudio_spk_dolby, piano_fw_pianoaudio_spk_dolby_size, {}};
+#endif
+  if (gDolby.pin.size) {
+    gLate.missing |= AudioDolbyFile;
+    ops.spk_dolby_why = "waiting for matching MIPLAY data";
+  } else ops.spk_dolby_why = "no MIPLAY pin in this unit pack";
+
+#if PIANO_AUDIO_MIC_NS_FILE
+  if (gArgs.level >= 10) {
+    gNs = {piano_fw_pianoaudio_mic_ns_pin, piano_fw_pianoaudio_mic_ns, piano_fw_pianoaudio_mic_ns_size, {}};
+    gLate.missing |= AudioNsFile;
+    ops.mic_ns_why = "waiting for matching Endfire calibration";
+#if PIANO_AUDIO_FLUENCE_FILE
+    gModule = {piano_fw_pianoaudio_fluence_pd_pin, piano_fw_pianoaudio_fluence_pd, piano_fw_pianoaudio_fluence_pd_size, {}};
+    gLate.missing |= AudioPdFile;
+    // A pinned module that has yet to arrive must never look like an external module.
+    ops.mic_ns_listener = &gPd.listening;
+    if (!gRpcLock) gRpcLock = IOLockAlloc();
+    if (gRpcLock) gPd.report = recordRpc;
+    gLate.fluence = boardRequestFluence;
+#endif
+  }
+#else
+  ops.mic_ns_why = "no mic-ns.bin pin";
+#endif
+  const unsigned done = loadPrivate(ops, gLate.missing);
+  gLate.missing &= ~done;
+  if (!ops.preset && ops.amps.bus) gLate.missing |= AudioPresetFile;
+}
+
+// One reader for this board. Sleeping UFS calls, allocations, firmware checks
+// and FAT lookups never run on the live DSP owner. A paused request can finish
+// an outstanding read, but the owner consumes nothing until it resumes.
+void wakeReader() {thread_wakeup((event_t)&gLate);}
+
+void readMissing()
+{
+  if ((gLate.missing & AudioPresetFile) && !paused()) {
+    AudioSessionOps candidate = {};
+    presetLoad(candidate);
+    if (candidate.preset) {
+      const int r = audio_calibration_preset(&gLate, candidate.preset, candidate.preset_bytes);
+      if (r == AudioPresetOk) {
+        gLate.delivered |= AudioPresetFile;
+        if (audio_preset_known_set()) piano_audio_log("preset: late file matches the active known set");
+      } else {
+        piano_audio_log("preset: %s", audio_preset_error(r));
+        releasePreset();
+      }
+    }
+  }
+  gLate.delivered |= loadPrivate(gLate.files, gLate.missing);
+  if (gLate.delivered) piano_audio_log("calibration: loaded late %#x (1 FS19xx, 2 protection/Re25, 4 Dolby, 8 PMNS, 16 PD)", gLate.delivered);
+}
+
+void calibrationReader(void *, wait_result_t)
+{
+  for (;;) {
+    assert_wait((event_t)&gLate, THREAD_UNINT);
+    if (!__atomic_load_n(&gStopReader, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gLate.state, __ATOMIC_ACQUIRE) != AudioReading) {
+      thread_block(THREAD_CONTINUE_NULL);
+      continue;
+    }
+    clear_wait(current_thread(), THREAD_AWAKENED);
+    if (__atomic_load_n(&gStopReader, __ATOMIC_ACQUIRE)) break;
+    readMissing();
+    const bool loaded = gLate.delivered != 0;
+    __atomic_store_n(&gLate.state, AudioDelivered, __ATOMIC_RELEASE);
+    if (loaded) gArgs.wakeOwner();
+  }
+  __atomic_store_n(&gReader, 0u, __ATOMIC_RELEASE);
+}
+
+void startReader(AudioSessionOps &ops)
+{
+  if (!gLate.missing) return;
+  thread_t t;
+  gLate.wake = wakeReader;
+  __atomic_store_n(&gReader, 1u, __ATOMIC_RELEASE);
+  if (kernel_thread_start(calibrationReader, nullptr, &t) != KERN_SUCCESS) {
+    __atomic_store_n(&gReader, 0u, __ATOMIC_RELEASE);
+    piano_audio_log("calibration: could not start storage reader");
+    return;
+  }
+  thread_deallocate(t);
+  ops.late = &gLate;
+}
+
+void calibrationTeardown()
+{
+  __atomic_store_n(&gStopReader, 1u, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&gReader, __ATOMIC_ACQUIRE)) {
+    wakeReader();
+    while (__atomic_load_n(&gReader, __ATOMIC_ACQUIRE)) IOSleep(1);
+  }
+  releasePreset();
+  piano_fw_release(&gParams.fw);
+  piano_fw_release(&gRe25.fw);
+  piano_fw_release(&gDolby.fw);
+  piano_fw_release(&gNs.fw);
+  // The FastRPC listener can still be serving gModule after audio teardown.
 }
 
 // The battery's voltage: PianoPower's IOPMPowerSource (class AppleSmartBattery, piano-power-ps=1) publishes the gauges' pack
@@ -1012,6 +1064,17 @@ void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
       ops.bus_swap = busSwap;
     }
     presetLoad(ops);
+    // A partial legacy ESP file can be replaced while the system is up.
+    // Do not let its presence prevent a later pinned or valid alternate file.
+    if (args.level >= 8 && ops.preset) {
+      const int r = audio_preset_check(ops.preset, ops.preset_bytes, args.presetAny, nullptr, nullptr);
+      if (r != AudioPresetOk) {
+        strlcpy(gPresetText, audio_preset_error(r), sizeof gPresetText);
+        ops.preset = nullptr;
+        ops.preset_bytes = 0;
+        releasePreset();
+      }
+    }
   }
   if (args.level >= 6) {
     ops.tdm_pins = tdmPins;
@@ -1020,9 +1083,8 @@ void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
   }
   if (args.level >= 10) ops.va_mic = vaMic;
   if (args.level >= 8) {
-    spkLoad(ops);
-    dolbyLoad(ops);
-    micnsLoad(ops);
+    calibrationSetup(ops);
+    startReader(ops);
     ops.battery_uv = batteryUv;
   }
 }
@@ -1051,13 +1113,7 @@ void boardTeardown(bool dmaUncertain, bool retainTdm)
   }
   unmapRegion(gSmmu);
   for (BoardPin &p : gPin) unmapRegion(p.page);
-  if (gPreset) IOFreeData(gPreset, AUDIO_PRESET_MAX_BYTES);
-  gPreset = nullptr;
-  piano_fw_release(&gPresetFw);
-  piano_fw_release(&gSpkParamsFw);
-  piano_fw_release(&gSpkRe25Fw);
-  piano_fw_release(&gDolbyFw);
-  piano_fw_release(&gMicNsFw);
+  calibrationTeardown();
   OSSafeReleaseNULL(gBattery);
 }
 

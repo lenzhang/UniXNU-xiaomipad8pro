@@ -5,7 +5,56 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-#include "AudioSession.h"
+#include "AudioLive.h"
+
+// Called by the live owner after its PM and ADSP observations, before either
+// path chooses a graph. Published storage stays pinned. Never rebuild a running
+// speaker plan or reset an amplifier here. Endfire uses the normal listener
+// transition, including drain, close and unmap on an already open direct Mic.
+static inline void audio_board_refresh(AudioLive *l, int input)
+{
+  AudioCalibration *c = l->ops.late;
+  if (!c) return;
+  const int paused = l->sleeping || l->held || l->sleep_failed || l->aborting || l->off;
+  audio_calibration_tick(c, l->now, l->ledger_epoch, input, paused);
+  if (paused || !c->pending) return;
+  const AudioSessionOps *f = &c->files;
+  if (l->spk_state == LiveDown && !l->amp_transition.phase && !l->amps->started) {
+    audio_calibration_attach(c, l->amps);
+    if (c->pending & AudioProtectionFiles) {
+      const char *why = 0;
+      if (l->spk && !l->prot_ready) {
+        const int ok = !spk_params_parse(&l->spk->prot, f->spk_params, f->spk_params_bytes, &why) &&
+                       !spk_re25_parse(&l->spk->prot, f->spk_re25, f->spk_re25_bytes, &why);
+        __atomic_store_n(&l->prot_why, why, __ATOMIC_RELEASE);
+        __atomic_store_n(&l->prot_ready, ok, __ATOMIC_RELEASE);
+      }
+      c->pending &= ~AudioProtectionFiles;
+    }
+    if (c->pending & AudioDolbyFile) {
+      const char *why = 0;
+      if (l->spk && !l->mip_ready) {
+        const int ok = !spk_mip_parse(&l->spk->mip, f->spk_dolby, f->spk_dolby_bytes, &why);
+        __atomic_store_n(&l->mip_why, why, __ATOMIC_RELEASE);
+        __atomic_store_n(&l->mip_ready, ok, __ATOMIC_RELEASE);
+      }
+      c->pending &= ~AudioDolbyFile;
+    }
+  }
+  if (c->pending & (AudioNsFile | AudioPdFile)) {
+    if ((c->pending & AudioNsFile) && l->nst && !l->ns_ready) {
+      l->ns_why = 0;
+      const int ok = !mic_ns_parse(&l->nst->ns, f->mic_ns, f->mic_ns_bytes, &l->ns_why);
+      __atomic_store_n(&l->ns_ready, ok, __ATOMIC_RELEASE);
+    }
+    if (c->fluence && l->ns_ready && __atomic_load_n(&l->sh->mic_ns, __ATOMIC_ACQUIRE) == MicNsFluence)
+      c->fluence();
+    c->pending &= ~(AudioNsFile | AudioPdFile);
+  }
+  if (!c->missing && !c->pending) l->ops.late = 0;
+}
+
+#ifdef __cplusplus
 
 namespace pianoaudio {
 
@@ -17,6 +66,8 @@ struct BoardArgs {
   int micRoute;        // level 10: initial signed capture route
   uint32_t micGain;     // level 10: the VA decimators' gain (AudioVa.h: 0..124, 84 = 0 dB; 0 means the default 124)
   bool lpiPlayback;
+  void (*wakeOwner)();  // first newly available data wakes an already open stream
+  int presetAny;        // same legacy ESP policy as level 5
 };
 
 // Fills the hardware half of ops (what the level needs; the rest stays null and the session reports it).
@@ -45,3 +96,4 @@ void boardTeardown(bool dmaUncertain, bool retainTdm);
 void boardSummary(char *line, size_t size);
 
 }  // namespace pianoaudio
+#endif
