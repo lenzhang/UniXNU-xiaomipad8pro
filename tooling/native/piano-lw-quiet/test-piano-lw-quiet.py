@@ -27,17 +27,26 @@ while IFS= read -r pid; do
 done < "$MODEL/audio-pids"
 exit "$status"''',
     'ps': '''[ ! -f "$MODEL/ps-fail" ] || exit 1
-if grep -qxF -- "$7" "$MODEL/audio-pids"; then
+if [ "$3" = time= ]; then
+  [ ! -f "$MODEL/time-fail" ] || exit 1
+  grep -qxF -- "$7" "$MODEL/audio-pids" || exit 1
+  cpu=$(cat "$MODEL/cpu")
+  printf '%d:%02d.%02d audiomxd\n' $((cpu / 6000)) $((cpu / 100 % 60)) $((cpu % 100))
+elif grep -qxF -- "$7" "$MODEL/audio-pids"; then
   state=$(/bin/ps -o state= -p "$7") || exit 1
   printf '%s audiomxd\n' "$state"
 else
   exec /bin/ps "$@"
 fi''',
     'mv': '[ ! -f "$MODEL/mv-fail" ] && exec /bin/mv "$@"',
+    'date': '[ ! -f "$MODEL/date-fail" ] && cat "$MODEL/clock"',
     'logger': 'echo "$*" >> "$MODEL/trace"',
     'sleep': '''echo "sleep $1" >> "$MODEL/trace"
 while [ ! -f "$MODEL/step" ]; do /bin/sleep .02; done
-rm -f "$MODEL/step"''',
+rm -f "$MODEL/step"
+# The model's time: this sleep, in which audiomxd used cpu-rate per cent of a core.
+echo $(($(cat "$MODEL/clock") + $1)) > "$MODEL/clock"
+echo $(($(cat "$MODEL/cpu") + $1 * $(cat "$MODEL/cpu-rate"))) > "$MODEL/cpu"''',
 }
 
 
@@ -59,6 +68,9 @@ class LoginWindowQuietTest(unittest.TestCase):
         for name in ('bootargs', 'trace', 'audio', 'audio-pids'):
             (self.root / name).touch()
         self.put('console', 'root')
+        self.put('clock', 1000)
+        self.put('cpu', 5990)      # crosses ps's minute
+        self.put('cpu-rate', 73)   # the loop, as measured on a tablet
         self.env = {**os.environ, 'MODEL': temp.name, 'PATH': f'{temp.name}:/usr/bin:/bin'}
 
     def put(self, name, value):
@@ -90,6 +102,14 @@ class LoginWindowQuietTest(unittest.TestCase):
         (self.root / 'step').touch()
         self.until(lambda: len(self.sleeps()) == count + 1)
 
+    def hold(self, proc, steps=10):
+        """Step until audiomxd is stopped; the number of seconds the daemon took to see the loop."""
+        for count in range(1, steps + 1):
+            self.step()
+            if self.stopped(proc):
+                return count
+        self.fail((self.root / 'trace').read_text())
+
     @staticmethod
     def kill_group(daemon):
         with contextlib.suppress(ProcessLookupError):
@@ -119,34 +139,34 @@ class LoginWindowQuietTest(unittest.TestCase):
     def test_login_logout_replacement_and_shutdown(self):
         daemon = self.start()
         first = self.audio()
-        self.step()
-        self.until(lambda: self.stopped(first))
+        self.assertLessEqual(self.hold(first, 10), 8)
         self.assertEqual(self.pidfile.read_text().strip(), str(first.pid))
         self.assertEqual(self.pidfile.stat().st_mode & 0o777, 0o600)
-        self.step()
-        self.step()
-        self.assertEqual(self.sleeps(), ['sleep 1', 'sleep 2', 'sleep 2', 'sleep 1'])
-        self.assertEqual(self.trace().count('probe'), 2)
+        self.assertIn(f'audiomxd {first.pid} stopped (no console user, 73% of a core)', self.trace()[-2])
+        probes = self.trace().count('probe')
+        for _ in range(5):
+            self.step()
+        self.assertEqual(set(self.sleeps()), {'sleep 1'})      # a login is looked for every second
+        self.assertEqual(self.trace().count('probe'), probes)  # and the stopped process is left alone
 
         self.kill_audio(first)
         second = self.audio()
-        self.step()
-        self.until(lambda: self.stopped(second))
+        self.hold(second, 14)
         self.assertEqual(self.pidfile.read_text().strip(), str(second.pid))
 
         self.put('console', 'owner')
         self.step()
         self.until(lambda: not self.stopped(second))
         self.assertFalse(self.pidfile.exists())
-        probes = self.trace().count('probe')
+        self.assertIn(f'audiomxd {second.pid} continued', self.trace()[-2])
+        probes, sweeps = self.trace().count('probe'), self.trace().count('sweep')
         self.step()
         self.assertEqual(self.trace().count('probe'), probes)
-        self.assertEqual(self.trace().count('sweep'), 2)
+        self.assertEqual(self.trace().count('sweep'), sweeps + 1)
         self.assertEqual(self.sleeps()[-2:], ['sleep 5', 'sleep 5'])
 
         self.put('console', 'loginwindow')
-        self.step()
-        self.until(lambda: self.stopped(second))
+        self.hold(second)
         self.put('pgrep-fail', '')
         self.put('pkill-fail', '')
         # Leave the sleep blocked and signal only the daemon.
@@ -158,12 +178,11 @@ class LoginWindowQuietTest(unittest.TestCase):
     def test_failed_lookup_leaves_the_record_for_login_and_retry(self):
         audio = self.audio()
         self.start()
-        self.until(lambda: self.stopped(audio))
-        self.step()
-        self.step()
+        self.hold(audio)
         self.put('pgrep-fail', '')
         self.put('ps-fail', '')
-        self.step()
+        for _ in range(6):
+            self.step()
         self.assertTrue(self.stopped(audio))
         self.assertEqual(self.pidfile.read_text().strip(), str(audio.pid))
 
@@ -179,7 +198,7 @@ class LoginWindowQuietTest(unittest.TestCase):
     def test_sigkill_and_logged_in_start_recover_with_a_failed_name_sweep(self):
         audio = self.audio()
         daemon = self.start()
-        self.until(lambda: self.stopped(audio))
+        self.hold(audio)
         daemon.kill()
         self.assertEqual(daemon.wait(timeout=2), -signal.SIGKILL)
         self.assertTrue(self.stopped(audio))
@@ -188,23 +207,24 @@ class LoginWindowQuietTest(unittest.TestCase):
         self.put('console', 'owner')
         self.put('pgrep-fail', '')
         self.put('pkill-fail', '')
+        probes = self.trace().count('probe')
         self.start()
         self.until(lambda: not self.stopped(audio))
         self.assertFalse(self.pidfile.exists())
-        self.assertEqual(self.trace().count('probe'), 1)
+        self.assertEqual(self.trace().count('probe'), probes)
 
     def test_failed_record_publish_leaves_audio_running(self):
         audio = self.audio()
         self.put('mv-fail', '')
         self.start()
+        for _ in range(12):
+            self.step()
         self.assertFalse(self.stopped(audio))
         self.assertFalse(self.pidfile.exists())
         self.assertEqual(list(self.root.glob('piano-lw-quiet.pid.*')), [])
-        self.assertEqual(self.sleeps(), ['sleep 1'])
 
         (self.root / 'mv-fail').unlink()
-        self.step()
-        self.until(lambda: self.stopped(audio))
+        self.hold(audio)
         self.assertEqual(self.pidfile.read_text().strip(), str(audio.pid))
 
     def test_logged_in_start_and_exit_sweep_without_a_record(self):
@@ -246,6 +266,55 @@ class LoginWindowQuietTest(unittest.TestCase):
         subprocess.run(['/bin/sh', self.script], env=self.env, check=True, timeout=5)
         self.until(lambda: not self.stopped(audio))
         self.assertEqual(self.trace(), ['sweep'])
+        self.assertFalse(self.pidfile.exists())
+
+    def test_audio_that_does_not_spin_is_never_stopped(self):
+        """The login window of a macOS without the loop, one busy moment included."""
+        audio = self.audio()
+        self.start()
+        for rate in (0, 3, 3, 90, 90, 3, 24, 24, 24, 24):
+            self.put('cpu-rate', rate)
+            self.step()
+            self.assertFalse(self.stopped(audio), rate)
+        self.put('console', 'owner')
+        self.step()
+        self.assertFalse([line for line in self.trace() if 'stopped' in line or 'continued' in line])
+
+    def test_an_unreadable_sample_is_no_evidence(self):
+        audio = self.audio()
+        self.start()
+        for name in ('time-fail', 'date-fail'):
+            self.put(name, '')
+            for _ in range(6):
+                self.step()
+            self.assertFalse(self.stopped(audio))
+            (self.root / name).unlink()
+        self.put('clock', 5)       # the clock is set back while the login window is up
+        self.assertGreaterEqual(self.hold(audio), 3)
+
+    def test_a_login_that_takes_its_time(self):
+        audio = self.audio()
+        self.start()
+        self.hold(audio)
+        self.put('console', '')    # stat cannot say who owns the console: neither a login nor a logout
+        for _ in range(3):
+            self.step()
+            self.assertTrue(self.stopped(audio))
+        self.put('console', 'loginwindow')
+        self.step()
+        self.assertTrue(self.stopped(audio))
+        self.put('console', 'owner')
+        self.step()                # one second later at most
+        self.until(lambda: not self.stopped(audio))
+
+    def test_audiomxd_that_keeps_exiting_is_not_stopped_or_restarted(self):
+        self.start()
+        for _ in range(4):
+            audio = self.audio()
+            self.step()
+            self.step()
+            self.assertFalse(self.stopped(audio))
+            self.kill_audio(audio)
         self.assertFalse(self.pidfile.exists())
 
 

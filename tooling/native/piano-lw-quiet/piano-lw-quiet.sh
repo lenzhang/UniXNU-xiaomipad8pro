@@ -1,17 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# piano-lw-quiet (LT-D10, owner 2026-11-25 09:28: keep the password login, fix the login-window CPU loop).
-# TODO(macos-27.3-ga): remove this temporary workaround after upgrading to a newer macOS release.
-# Temporary workaround for macOS 27.3 beta login-window BTAudioRoutingRequest/audioaccessoryd spin (Owner 2026-12-10).
-# At the login window (nobody owns /dev/console) Apple's audiomxd spins in a BTAudioRoutingRequest retry loop (UpdateAudioState ->
-# "No user logged in" -> "audioaccessoryd died" -> again), ~1.3 cores on piano with configd answering its console-user queries; the
-# same loop is seen on a Mac mini's login window (its audiomxd log quarantined for volume). This daemon keeps audiomxd stopped
-# (SIGSTOP) while no user is logged in and continues it (SIGCONT) the moment one is; a launchd restart of audiomxd (new pid) is
-# handled the same way. Tablet A/B 2026-11-25 09:5x: audiomxd 73 % + configd 45 % -> 0; the login completes, audiomxd resumes,
-# sound plays. Off with boot-arg piano-lw-quiet=0.
+# piano-lw-quiet (LT-D10): keep the password login without its audio loop.
+# TODO(macos-27.3-ga): remove this temporary workaround after upgrading to a newer macOS release (Owner 2026-12-10).
+# With nobody logged in, macOS 27.3's audiomxd asks for the console user's audioaccessoryd, takes "No user logged in" for a dead
+# server and asks again at once: 72-86 % of a core, and about 45 % more in configd, which answers it. After a login it uses less
+# than 1 %. Nothing in PianoAudio takes part in it. So audiomxd runs like any other daemon until it is seen spinning at the login
+# window (SPIN per cent of a core in three samples in a row). Only then is it stopped (SIGSTOP), and it continues (SIGCONT) within a
+# second of a login. A new audiomxd is judged afresh, and one that does not spin is never touched: the login window keeps its sound
+# where Apple has fixed the loop. A value that cannot be read is no evidence, neither of the loop nor of a login.
+# Off with boot-arg piano-lw-quiet=0. This has nothing to do with Wallet: that is piano-passd-policy.
 pidfile=/private/var/run/piano-lw-quiet.pid
 umask 077
+SPIN=25
 audio_check_in=0
+sample_pid='' busy=0
 
 valid_pid() {
   case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
@@ -40,6 +42,30 @@ EOF
   fi
 }
 
+cpu_time() {
+  # audiomxd's CPU time so far in hundredths of a second, from ps's [hours:]minutes:seconds.
+  LC_ALL=C ps -x -o time= -o ucomm= -p "$1" 2>/dev/null | awk '
+    $2 == "audiomxd" && $1 ~ /^[0-9]+(:[0-9]+)*:[0-9]+([.][0-9]+)?$/ {
+      n = split($1, part, ":")
+      for (i = 1; i <= n; i++) total = total * 60 + part[i]
+      printf "%.0f\n", total * 100
+      found = 1
+    }
+    END { exit !found }'
+}
+
+spinning() {
+  # One sample per call. True once three in a row show the loop. The clock may be set while this runs.
+  if ! now=$(date +%s) || ! cpu=$(cpu_time "$1"); then sample_pid=''; busy=0; return 1; fi
+  if [ "$1" != "$sample_pid" ] || [ "$now" -le "$sample_at" ]; then busy=0
+  else
+    share=$(((cpu - sample_cpu) / (now - sample_at)))
+    if [ "$share" -ge "$SPIN" ]; then busy=$((busy + 1)); else busy=0; fi
+  fi
+  sample_pid=$1 sample_at=$now sample_cpu=$cpu
+  [ "$busy" -ge 3 ]
+}
+
 save_pid() {
   # Publish the private record atomically before SIGSTOP so a launchd
   # restart can recover even if SIGKILL interrupts the next instruction.
@@ -66,11 +92,13 @@ resume() {
         ;;
     esac
     rm -f "$pidfile" || return 1
+    logger -t piano-lw-quiet "audiomxd $pid continued"
   fi
   [ "$sweep" -le 1 ]
 }
 
 hold_audio() {
+  # True while audiomxd is stopped by us.
   if [ -e "$pidfile" ]; then
     read_pid || return 1
     state=$(audio_state "$pid") || return 1
@@ -81,8 +109,10 @@ hold_audio() {
   pid=$(pgrep -ox audiomxd 2>/dev/null) && valid_pid "$pid" || return 1
   state=$(audio_state "$pid") || return 1
   case "$state" in gone|Z*) return 1 ;; esac
+  spinning "$pid" || return 1
   save_pid "$pid" && kill -STOP "$pid" 2>/dev/null || return 1
-  logger -t piano-lw-quiet "audiomxd $pid stopped (no console user)"
+  sample_pid='' busy=0
+  logger -t piano-lw-quiet "audiomxd $pid stopped (no console user, $share% of a core)"
 }
 
 trap 'resume || resume || :' EXIT
@@ -96,21 +126,14 @@ while :; do
   case "$u" in
     '') interval=1 ;;
     root|loginwindow)
-      # Keep console checks responsive to login, and probe for a replacement
-      # audiomxd less often once the current process is stopped.
-      interval=2
+      # Look for a login every second, at audiomxd every 2 s and, while it is stopped, for a replacement every 5 s.
+      interval=1
       if [ "$audio_check_in" -le 0 ]; then
-        if hold_audio; then audio_check_in=5
-        else audio_check_in=0
-        fi
+        if hold_audio; then audio_check_in=5; else audio_check_in=2; fi
       fi
-      if [ "$audio_check_in" -eq 0 ]; then interval=1
-      else
-        [ "$interval" -le "$audio_check_in" ] || interval=$audio_check_in
-        audio_check_in=$((audio_check_in - interval))
-      fi
+      audio_check_in=$((audio_check_in - 1))
       ;;
-    *) audio_check_in=0; resume || interval=1 ;; # /dev/console alone detects a subsequent logout.
+    *) audio_check_in=0 sample_pid='' busy=0; resume || interval=1 ;; # /dev/console alone detects a subsequent logout.
   esac
   sleep "$interval" & wait "$!"
 done
