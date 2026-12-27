@@ -178,5 +178,102 @@ class RegistryTests(Fixture):
         self.assertEqual(pad_install.UNITS["pad2"].ram_top, ram.get("24g").run_top)
 
 
+class EspTests(Fixture):
+    unit = Unit(SERIAL, "198.51.100.2", "en99", 256, 1, tuple(GPT), (512, 10), ram_top=ram.get("16g").run_top)
+
+    def read(self, tree=None, *, unit=None, record=None, menu=MENU, count=1, more=None, **options):
+        tree = line(ram.get("16g")) if tree is None else tree
+        image = self.root / "esp.img"
+        image.write_bytes(bytes(MIB))
+        kernel = "EFI/UniXNU/Payloads/k273/kernel.macho"
+        files = {kernel + ".trustcache": cache(count), kernel + ".adt": tree, "EFI/UniXNU/unixnu.toml": menu, **(more or {})}
+        common = SimpleNamespace(
+            fat32_read=lambda path, expected_sha: {"problems": [], "sector_bytes": 4096, "hidden_sectors": 256, "files": files},
+            adt_ram_window=lambda data: ram.adt_facts(data).get("window"), ram_profiles=lambda: ram,
+            OLD_DARWINBOOT_WINDOW_MAX=0x200000000, toml_loads=tomllib.loads, trust_hashes=lambda data: set())
+        return pad_install.read_esp_image(image, sha(bytes(MIB)), unit or self.unit, common, record, **options)
+
+    def on(self, top):
+        return pad_install.replace(self.unit, ram_top=top)
+
+    def test_every_line_that_fits_the_unit_is_accepted(self):
+        lines = {"8g": ram.get("8g"), "12g": ram.get("12g"), "16g": ram.get("16g"), "universal": ram.old_fd_fallback()}
+        fits = {"8g": {"8g", "universal"}, "12g": {"8g", "12g", "universal"}, "16g": set(lines), "24g": set(lines)}
+        for capacity, names in fits.items():
+            for name, profile in lines.items():
+                with self.subTest(unit=capacity, line=name):
+                    check = contextlib.nullcontext() if name in names else self.assertRaisesRegex(Stop, "above this unit's DDR run")
+                    with check:
+                        self.assertEqual(self.read(line(profile), unit=self.on(ram.get(capacity).run_top)).window, profile.owned)
+
+    def test_a_registry_unit_takes_its_own_capacity_line(self):
+        """Formerly every registry unit without a ram_window was pinned to the 16 GB line's exact request."""
+        with self.registry({"third": {**RECORD, "esp_lba": 256, "esp_mib": 1, "data_partition": [512, 10],
+                                      "ram_run_top": ram.get("12g").run_top}}):
+            unit = pad_install.units()["third"]
+        self.assertEqual(self.read(line(ram.get("12g")), unit=unit).window, ram.get("12g").owned)
+        with self.assertRaisesRegex(Stop, "above this unit's DDR run"):
+            self.read(unit=unit)
+
+    def test_a_smaller_request_over_a_larger_run_is_accepted(self):
+        for window in (ram.get("12g").owned, 9000 * MIB, 12288 * MIB, 8192 * MIB, 256 * MIB):
+            with self.subTest(mib=window // MIB):
+                self.assertEqual(self.read(adt(window)).window, window)
+        self.assertEqual(self.read(adt(None)).window, 256 * MIB)     # DarwinBoot's own default
+
+    def test_requests_darwinboot_cannot_parse_are_refused(self):
+        for window in (0, 254 * MIB, 9001 * MIB, 13314 * MIB, 9000 * MIB + 4096):
+            with self.subTest(window=window), self.assertRaisesRegex(Stop, "Unsupported DarwinBoot RAM window"):
+                self.read(adt(window))
+
+    def test_overlapping_memory_is_refused(self):
+        sixteen, twelve = ram.get("16g"), ram.get("12g")
+        cases = (
+            (adt(sixteen.owned + ram.BLOCK), "overlaps /pram"),                        # one block into /pram
+            (adt(sixteen.owned, sixteen.run, twelve.pram_base), "overlaps /pram"),     # /pram in the middle of the window
+            (adt(twelve.owned, twelve.run, sixteen.pram_base), "outside its DRAM run"),
+            (adt(256 * MIB, sixteen.run, ram.RUN_BASE - MIB), "outside its DRAM run"),
+            (adt(twelve.owned, sixteen.run + (1 << 30), twelve.pram_base), "DRAM run ends at"),
+        )
+        for tree, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(Stop, reason):
+                self.read(tree)
+        self.read(adt(sixteen.owned))                                                  # ends exactly where /pram starts
+
+    def test_stale_build_metadata_is_refused(self):
+        good = {"ram_window": ram.get("16g").owned, "default": "macos", "builder": "newer", "extra": {"x": 1}}
+        self.assertEqual(self.read(record=good).record, good)
+        trust = "EFI/UniXNU/Payloads/k273/kernel.macho.trustcache"
+        for change, reason in (({"ram_window": 256 * MIB}, "RAM window differs"), ({"default": "older"}, "default boot entry"),
+                               ({"files": {trust: OLD}}, "trust cache differs")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Stop, reason):
+                self.read(record={**good, **change})
+
+    def test_menu_additions_are_accepted_and_the_default_stays_unique(self):
+        self.read(menu=MENU + b'[[entry]]\ntitle="separator"\n[[entry]]\nid="tools"\ntype="efi"\npath="x.efi"\n')
+        for menu in (MENU.replace(b'"xnu"', b'"efi"'), MENU + MENU[MENU.index(b"[[entry"):]):
+            with self.subTest(menu=menu), self.assertRaisesRegex(Stop, "unique default XNU entry"):
+                self.read(menu=menu)
+
+    def test_module_bound_is_one_caches(self):
+        """Two boot entries with 40 and 30 modules: each kernel is started with its own cache only."""
+        second = "EFI/UniXNU/Payloads/older/kernel.macho.trustcache"
+        self.assertEqual(self.read(count=40, more={second: cache(30)}).modules, 70)
+        with self.assertRaisesRegex(Stop, "41 modules"):
+            self.read(count=40, more={second: cache(41)})
+
+    def test_image_record_without_a_byte_count(self):
+        directory = self.root
+        self.read()                                                                    # writes esp.img
+        digest = sha(bytes(MIB))
+        (directory / "esp.img.sha256").write_text(digest + "\n")
+        with patch.object(pad_install, "read_esp_image", side_effect=lambda image, value, *rest: value):
+            for info, reason in (({}, None), ({"bytes": MIB}, None), ({"bytes": MIB - 1}, "byte length"),
+                                 ({"sha256": OLD}, "checksum"), ({"path": "other.img"}, "does not identify")):
+                (directory / "esp.json").write_text(json.dumps({"image": {"path": "esp.img", "sha256": digest, **info}}))
+                with self.subTest(info=info), (self.assertRaisesRegex(Stop, reason) if reason else contextlib.nullcontext()):
+                    self.assertEqual(pad_install.read_esp(directory, self.unit, None), digest)
+
+
 if __name__ == "__main__":
     unittest.main()

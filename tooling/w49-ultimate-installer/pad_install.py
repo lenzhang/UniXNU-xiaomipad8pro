@@ -352,6 +352,28 @@ def module_count(data):
     return count
 
 
+def check_static_memory(window, facts, ram, ram_top=None):
+    """The memory a boot of this ADT takes as it is, on an FD before firmware/patches/darwinboot/0006 (a later one probes the
+    unit and replaces all of it): the request is one DarwinBoot parses (WindowSize.h DarwinWindowSizeValid), and the window,
+    at the worst kernel offset in its first block, /pram and the DRAM run lie inside one another without overlap and end at
+    or below RAM_TOP, the unit's DDR top (None: not known). FACTS is ram_profiles.adt_facts of the ADT. The capacity the
+    line was made for does not matter: a smaller request over a larger run is as good as that run's own."""
+    require(ram.WINDOW_MIN <= window <= ram.WINDOW_MAX and window % ram.BLOCK == 0,
+            f"Unsupported DarwinBoot RAM window ({window / MIB:.6g} MiB)")
+    base, top = facts["dram_base"], facts["dram_base"] + facts["dram_size"]
+    pram = facts.get("pram_base")
+    if pram is not None:
+        pram_end = pram + facts.get("pram_size", MIB)
+        require(ram_top is None or pram_end <= ram_top,
+                f"ESP ADT /pram {pram:#x} is above this unit's DDR run (top {ram_top or 0:#x})")
+        require(base <= pram and pram_end <= top, f"ESP ADT /pram {pram:#x} is outside its DRAM run {base:#x}..{top:#x}")
+    require(ram_top is None or top <= ram_top,
+            f"ESP ADT DRAM run ends at {top:#x}, above this unit's DDR run (top {ram_top or 0:#x})")
+    end, limit = base + ram.BLOCK + window, top if pram is None else pram
+    require(end <= limit, f"ESP ADT RAM window ({window // MIB} MiB) overlaps {'the end of DRAM' if pram is None else '/pram'}: "
+                          f"it reaches {end:#x}, past {limit:#x}")
+
+
 def read_esp(directory, unit, common):
     image = directory / "esp.img"
     checksum = image.with_suffix(".img.sha256")
@@ -369,7 +391,7 @@ def read_esp(directory, unit, common):
     size = image.stat().st_size
     info = record.get("image")
     if isinstance(info, dict):
-        require(info.get("path") == image.name and info.get("sha256") == sha and info.get("bytes") == size,
+        require(info.get("path") == image.name and info.get("sha256") == sha and info.get("bytes", size) == size,
                 f"{record_path.name} does not identify esp.img, its checksum and byte length")
     else:
         require(info == image.name and record.get("sha256") == sha,
@@ -392,8 +414,9 @@ def read_esp_image(image, sha, unit, common, record=None):
         require(hashlib.sha256(bitmap).hexdigest() == logo["sha256"], "Boot logo differs from its ESP record")
     caches = [data for name, data in files.items() if name.lower().endswith("/kernel.macho.trustcache")]
     require(caches, "Missing kernel trust cache in the ESP")
+    # The 40-module bound is one cache's: a boot loads only the cache beside the kernel it starts, so a second boot entry
+    # brings its own.
     counts = [module_count(cache) for cache in caches]
-    require(sum(counts) <= 40, f"ESP trust caches contain {sum(counts)} modules (cap 40)")
     adts = [data for name, data in files.items() if name.lower().endswith("/kernel.macho.adt")]
     require(adts, "Missing kernel ADT in the ESP")
     windows = [common.adt_ram_window(adt) for adt in adts]
@@ -401,35 +424,18 @@ def read_esp_image(image, sha, unit, common, record=None):
     recorded_window = record.get("ram_window", window)
     require(type(recorded_window) is int and recorded_window == window,
             f"ESP ADT RAM window differs from its build record (ADT {window}, record {recorded_window!r})")
-    # Each ADT's static line is checked as a whole (ram_profiles.window_profile: a window over another capacity's DRAM run
-    # or /pram is refused) and is the voucher for a window above the old DarwinBoot's 8 GiB. No RAM profile is taken from
-    # it (IMPL-WP8): an FD with firmware/patches/darwinboot/0006 probes the unit at boot, so nothing is held against the
-    # unit's SKU here. What stays is geometry an FD before 0006 would use as it is: /pram inside the unit's DDR run.
-    legacy = []
     for adt, adt_window in zip(adts, windows):
         try:
-            row = common.ram_profiles().window_profile(adt_window, adt)
-            pram = common.ram_profiles().adt_facts(adt)
+            facts = common.ram_profiles().adt_facts(adt)
         except ValueError as error:
             raise Stop(f"ESP ADT: {error}") from None
-        legacy.append(row)
-        if unit.ram_top is not None and pram.get("pram_base") is not None:
-            require(pram["pram_base"] + pram.get("pram_size", MIB) <= unit.ram_top,
-                    f"ESP ADT /pram {pram['pram_base']:#x} is above this unit's DDR run (top {unit.ram_top:#x})")
-    # A window above the old DarwinBoot's 8 GiB is taken only as a legacy line's (16g 13308 MiB as before, 12g 9212,
-    # 8g 5116; the universal ADT asks for 5114) and needs the installed FD's darwinboot/0001. A registry unit may also pin
-    # its exact window; the reference units use the static line alone.
-    if window > common.OLD_DARWINBOOT_WINDOW_MAX and unit.ram_window is not None:
-        require(window == unit.ram_window,
-                f"Unsupported DarwinBoot RAM window ({window // MIB} MiB; this unit's is {unit.ram_window // MIB} MiB)")
-    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or any(legacy),
-            f"Unsupported DarwinBoot RAM window ({window // MIB} MiB)")
+        check_static_memory(256 * MIB if adt_window is None else adt_window, facts, common.ram_profiles(), unit.ram_top)
     menu_path = "EFI/UniXNU/unixnu.toml"
     require(menu_path in files, "Missing boot menu in the ESP")
     menu = common.toml_loads(files[menu_path].decode())
     default = menu["boot"]["default"]
     require(record.get("default", default) == default, "ESP build record disagrees with the embedded default boot entry")
-    entries = [entry for entry in menu["entry"] if entry["id"] == default and entry["type"] == "xnu"]
+    entries = [entry for entry in menu["entry"] if entry.get("id") == default and entry.get("type") == "xnu"]
     require(len(entries) == 1, "ESP needs a unique default XNU entry for userland verification")
     kernel = "EFI/UniXNU/" + entries[0]["path"]
     trust_path = kernel + ".trustcache"
