@@ -43,13 +43,13 @@ headers under `UNIXNU_RESEARCH`, the board DTB and pinned firmware.
 See [CI inputs](../../docs/ci.md). The SDK replaces the kext compile tree.
 Each KC still needs its matched linked kernel and Apple collection. For
 the mac17j line, provide the vma2 reference for framebuffer ABI generation.
-Use the pins and xHCI ABI fixture for the selected collection.
+Use the pins of the selected collection.
 
 ```sh
 export K27_KERNEL=/path/to/linked-kernel.macho
 export KC_BASE=/path/to/decoded-mac17j.bin
 export IOMFB_ABI_REFERENCE_KC=/path/to/kc27.bin
-# For alternate inputs also set K273_PINS and PIANO_XHCI_ABI.
+# For alternate inputs also set K273_PINS.
 PIANO_K27_TREE=/nonexistent KC_LINE=k273 KC_COMPACT_LINKEDIT=1 \
   PIANO_KC_ONLY=1 bash tooling/k27/build-native-image.sh
 ```

@@ -2,6 +2,7 @@
 """The AppleUSBXHCI ABI of one kernel collection: the declarations PianoXhciHost compiles against, and the gates that refuse a
 changed collection or a drifted vtable (docs/drivers/usb-host.md §5.4, path A2).
 
+    xhci-abi.py select   KC.bin                                 print the data file of this collection (by its SHA-256)
     xhci-abi.py header   [--abi DATA.json] --out DIR            write OriginalUsbXhciABI.h (a build output, never committed)
     xhci-abi.py check-kc [--abi DATA.json] KC.bin               the collection is the one the data file was made from
     xhci-abi.py derive   [--abi DATA.json] KC.bin --sha256 PIN --out FILE.json
@@ -14,7 +15,7 @@ changed collection or a drifted vtable (docs/drivers/usb-host.md §5.4, path A2)
                                                                 extra slot, a stolen slot and a missing one
     xhci-abi.py show     [--abi DATA.json]                      the overridden slots and the data file's provenance
 
-The data file is `data/usb-xhci/abi-26C5035r-mac17j.json` (numbers and names only, its provenance in `data/usb-xhci/README.md`):
+There is one data file per collection, `data/usb-xhci/abi-BUILD-mac17j.json` (numbers and names only, see its `README.md`):
 the class's 427 vtable slots with the PAC diversity and the symbol each one must reach, the instance size, the synthetic
 declarations of the private slots, the four the Piano subclass implements (slot 292 the desired power state, 395 the primary
 interrupt, 419 the 64-bit register read, 421 the 64-bit register write), and the word that asks for the isochronous drain. The
@@ -29,6 +30,7 @@ The routed collection and discovery listings are local build outputs.
 """
 import argparse
 from bisect import bisect_right
+from datetime import date
 import hashlib
 import json
 import struct
@@ -41,7 +43,9 @@ sys.path.insert(0, str(REPO / 'tooling/kc'))
 from fileset_kc import Kernelcache
 from kc_vtable import Vtables
 
-DEFAULT_ABI = REPO / 'data/usb-xhci/abi-26C5035r-mac17j.json'
+DATA = REPO / 'data/usb-xhci'
+# For the commands without a collection (self-test, show) and as the reference of `derive`.
+DEFAULT_ABI = DATA / 'abi-26C5035r-mac17j.json'
 SUBCLASS = 'PianoXhciHost'
 # The mangled vtable symbol of the subclass, and the two words (offset-to-top, type info) before its address point.
 SUBCLASS_VTABLE = f'__ZTV{len(SUBCLASS)}{SUBCLASS}'
@@ -61,6 +65,16 @@ class IOInterruptEventSource;
 
 class Refused(Exception):
     pass
+
+
+def select_abi(kc):
+    """The data file made from this collection. Its slot addresses belong to one collection, so the collection names it."""
+    digest = hashlib.sha256(Path(kc).read_bytes()).hexdigest()
+    for path in sorted(DATA.glob('abi-*.json')):
+        if json.loads(path.read_text())['provenance']['kernelcache_sha256'] == digest:
+            return path
+    raise Refused(f'{kc}: no data file in data/usb-xhci was made from this collection (sha256 {digest}); make one with '
+                  '`derive` (data/usb-xhci/README.md)')
 
 
 def load_abi(path):
@@ -336,14 +350,22 @@ def derive_abi(reference, kc, expected_sha256, output):
     start, slots = tables.raw(old['class'])
     if tables.owners[start] != old['fileset'] or len(slots) != len(reference['slots']):
         raise Refused(f'{kc}: {old["class"]} has {len(slots)} slots in {tables.owners[start]}')
-    abi = {key: reference[key] for key in ('instance_size', 'base_slots', 'macros', 'methods', 'isochronous_work')}
+    abi = {'about': f'AppleUSBXHCI ABI of {Path(kc).name}: slot numbers, PAC diversities, the introducing declarations and the '
+                    'symbol every inherited slot must reach. Numbers and names only (data/usb-xhci/README.md).'}
+    abi |= {key: reference[key] for key in ('instance_size', 'base_slots', 'macros', 'methods', 'isochronous_work')}
     abi['vtable'] = hex(start + 8 * VTABLE_PREFIX_WORDS)
     abi['slots'] = [[hex(address or 0), diversity, symbol]
                     for (address, _), (_, diversity, symbol) in zip(slots, reference['slots'])]
     abi['provenance'] = {**old, 'kernelcache': Path(kc).name, 'kernelcache_sha256': digest,
-                         'checked': f'Inherited declarations verified against {len(slots)} target slots and the instance size.'}
+                         'checked': f'Inherited declarations verified against {len(slots)} target slots and the instance size.',
+                         'date': date.today().isoformat()}
     check_layout(abi, kc, output)
-    Path(output).write_text(json.dumps(abi, indent=2) + '\n')
+    # The reviewed sites carry over only where the same instruction is at the same place of the same method, and nowhere else.
+    base, start, text, entry = ir_text(collection, kc)
+    sites = reference['interrupter_routing']['sites']
+    routed = ir_rewrites(text, ir_sites(collection, entry, base, text, sites), ir_review(sites))
+    abi['interrupter_routing'] = {'text_sha256': hashlib.sha256(routed).hexdigest(), 'sites': sites}
+    Path(output).write_text(json.dumps(abi, indent=1) + '\n')
 
 
 # Interrupter routing adapted from yzddmr6/onepluspad-2pro-macos
@@ -439,9 +461,8 @@ def ir_rewrites(text, candidates, reviewed=None):
     return result
 
 
-def route_ir0(abi, source, output=None):
-    data = Path(source).read_bytes()
-    collection = Kernelcache(data)
+def ir_text(collection, source):
+    """(address, file offset, bytes) of the driver's __TEXT_EXEC, and its Mach-O."""
     if IR_FILESET not in collection.entries:
         raise Refused(f'{source}: no {IR_FILESET} in the collection')
     entry = collection.macho(IR_FILESET)
@@ -450,7 +471,18 @@ def route_ir0(abi, source, output=None):
         raise Refused('AppleUSBXHCI has no word-aligned, file-backed __TEXT_EXEC')
     base, size = segment['va'], segment['filesize']
     start = collection.file_offset(base, size)
-    text = data[start:start + size]
+    return base, start, bytes(collection.data[start:start + size]), entry
+
+
+def ir_review(sites):
+    return {(name, int(offset, 16)): (kind, int(old, 16), int(new, 16))
+            for name, rows in sites.items() for offset, kind, old, new, _role in rows}
+
+
+def route_ir0(abi, source, output=None):
+    data = Path(source).read_bytes()
+    collection = Kernelcache(data)
+    base, start, text, entry = ir_text(collection, source)
     routing = abi.get('interrupter_routing', {})
     expected = routing.get('text_sha256')
     old_hash = hashlib.sha256(text).hexdigest()
@@ -463,8 +495,7 @@ def route_ir0(abi, source, output=None):
             write_routed_collection(output, data, start, text)
         return 0
     candidates = list(ir_sites(collection, entry, base, text, sites or IR_PREPARE))
-    reviewed = {(name, int(offset, 16)): (kind, int(old, 16), int(new, 16))
-                for name, rows in sites.items() for offset, kind, old, new, _role in rows}
+    reviewed = ir_review(sites)
     roles = {(name, int(offset, 16)): role
              for name, rows in sites.items() for offset, _kind, _old, _new, role in rows}
     routed = ir_rewrites(text, candidates, reviewed.copy() if output is not None else None)
@@ -614,7 +645,7 @@ def thunk_plan(abi, obj):
 
 
 def thunk_assembly(abi, obj):
-    text = ('// Generated by tooling/k27/xhci-abi.py from data/usb-xhci/abi-26C5035r-mac17j.json and the compiled subclass:\n'
+    text = (f'// Generated by tooling/k27/xhci-abi.py from the ABI data of {abi["provenance"]["kernelcache"]} and the compiled subclass:\n'
             '// build output, never committed. Each entry binds one fabricated declaration of OriginalUsbXhciABI.h to the symbol\n'
             '// the kernel collection has in that vtable slot, as a tail branch the collection builder resolves by name.\n'
             '.text\n.p2align 2\n')
@@ -938,12 +969,12 @@ def ir_self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'derive', 'check-object', 'check-imports',
+    parser.add_argument('command', choices=('select', 'header', 'thunks', 'check-kc', 'derive', 'check-object', 'check-imports',
                                             'route-ir0', 'self-test', 'show'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: the kext\'s objects')
     parser.add_argument('--descriptor', type=Path, help='check-imports: tooling/k27/kext/PianoXhciHost.json (its libraries)')
-    parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
+    parser.add_argument('--abi', type=Path, help='another ABI data file (default: route-ir0 the collection\'s own, else 26C5035r\'s)')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--dry-run', action='store_true', help='route-ir0: list instruction candidates without writing')
     parser.add_argument('--sha256', help='derive: verified SHA-256 of the target collection')
@@ -952,6 +983,14 @@ def main():
     if args.dry_run and args.command != 'route-ir0':
         parser.error('--dry-run is only for route-ir0')
     try:
+        if args.command == 'select':
+            if not args.path:
+                parser.error('select needs KC.bin')
+            print(select_abi(args.path))
+            return
+        if args.abi is None:
+            by_collection = args.command == 'route-ir0' and args.path and not args.dry_run
+            args.abi = select_abi(args.path) if by_collection else DEFAULT_ABI
         abi = load_abi(args.abi)
         if args.command == 'header':
             if not args.out:

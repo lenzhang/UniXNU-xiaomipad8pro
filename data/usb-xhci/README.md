@@ -17,7 +17,23 @@ Nothing generated from it is committed either — the declaration header `Origin
 | Overridden slot of IOService | **260** `maxCapabilityForDomainState` (`0x2b52`): the collection's own is `AppleUSBHostController`'s, which ours calls on to |
 | Isochronous work word | `0xf40`: bit 0 tells slot 391 (the isochronous interrupt) that completed requests wait |
 
+One file belongs to one collection. The build picks it by the collection's SHA-256 (`xhci-abi.py select KC.bin`):
+
+| File | Collection of `kernelcache.release.mac17j` | SHA-256 |
+|---|---|---|
+| `abi-26C5035r-mac17j.json` | macOS 27.3, 26C5035r | `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` |
+| `abi-26C60-mac17j.json` | macOS 27.3, 26C60 | `7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e` |
+| `abi-26C91-mac17j.json` | macOS 27.3.1, 26C91 | `0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87` |
+
+The names, diversities, instance size and interrupter sites are the same in all three. Only the addresses move. The
+routed driver text is the same in 26C60 and 26C91. The table above describes the 26C5035r file.
+
 ## Provenance
+
+`abi-26C91-mac17j.json` is `drivers/soc/usb/host/data/usb-xhci/abi-26C91-mac17j.json` of yzddmr6/onepluspad-2pro-macos
+`5b9963ced5759feaf18935c2f136b104ec93a083` (BSD-2-Clause-Patent, `.license` beside it) with our reviewed interrupter rows in place of
+its counts per function. Both give the same routed text. `abi-26C60-mac17j.json` is the output of `derive` from the 26C5035r file.
+The rest of this section is about the 26C5035r file.
 
 The slot roles, the synthetic declaration names and the original bindings come from the reviewed fixture
 `scripts/usb-xhci-26C5035r.json` of **UniXNU-sheng** (`unixnu-research/UniXNU-sheng`, `main`
@@ -45,10 +61,10 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
   virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
   collection.
 
-Use `xhci-abi.py derive TARGET.bin --sha256 PIN --out FILE.json` when the target is a new pinned collection with the same ABI.
-Derivation checks the fileset owner, slot count, every target symbol and PAC setting, and the instance size before writing the target's
-addresses to a generated fixture. Use `PIANO_XHCI_ABI=FILE.json` for the build. The 26C60 collection passes this check against the
-26C5035r declarations with all 427 target addresses relocated. A change in the ABI requires its own reviewed fixture.
+For a new pinned collection with the same ABI, run
+`xhci-abi.py derive TARGET.bin --sha256 PIN --out data/usb-xhci/abi-BUILD-mac17j.json`. Derivation checks the fileset owner, slot
+count, every target symbol and PAC setting, the instance size and the reviewed interrupter sites before it writes the target's
+addresses and routed text hash. The builds then find the file by themselves. A change in the ABI requires its own reviewed fixture.
 
 ## Transfer completion routing
 

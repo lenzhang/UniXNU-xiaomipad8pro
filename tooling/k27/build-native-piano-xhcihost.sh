@@ -18,13 +18,14 @@
 #                                             other slot reaching the recorded symbol - directly or through a checked thunk
 #
 #   environment: KC_BASE (the Apple collection the KC is built from; default the 27.3 mac17j input),
-#                PIANO_XHCI_ABI (a matching ABI fixture; defaults to the 26C5035r fixture), PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler for the tests, default c++)
+#                PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler for the tests, default c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoXhciHost; O=$D/out/native-kexts/PianoXhciHost
 KC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
-ABI=${PIANO_XHCI_ABI:-$D/data/usb-xhci/abi-26C5035r-mac17j.json}
+[ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): the A2 ABI gate needs the collection it is pinned to" >&2; exit 1; }
+ABI=$(python3 "$D/tooling/k27/xhci-abi.py" select "$KC")
 xhci_abi() { python3 "$D/tooling/k27/xhci-abi.py" "$1" --abi "$ABI" "${@:2}"; }
 mkdir -p "$O/host-tests"
 xhci_abi self-test
@@ -33,7 +34,6 @@ for t in reg64_host xhci_dma_ring_model_host; do
     -I "$P" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" -I "$D/package/include" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoXhciHost host test $t failed" >&2; exit 1; }
 done
-[ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): the A2 ABI gate needs the collection it is pinned to" >&2; exit 1; }
 xhci_abi check-kc "$KC"
 xhci_abi header --out "$O"
 python3 "$D/tooling/k27/build-native-kext.py" PianoXhciHost "$P/PianoXhciHost.cpp" -I "$P" -I "$O" --obj "${K27_OBJ:-k27-native-obj}"
