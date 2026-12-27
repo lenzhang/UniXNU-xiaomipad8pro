@@ -214,7 +214,9 @@ static SxColourStatus colour_sample(const SxColourCalibration *cal, const SscSen
     __int128 sum[3] = {0};
     const int32_t *first = 0;
     int spectral = 0;
-    for (unsigned i = 1; i < SSC_MAX_DATA; ++i) {
+    /* Check the highest mapped slot first. A short prefix can contain a
+     * raw ALS count that would look clipped if treated as a spectral band. */
+    for (unsigned i = SSC_MAX_DATA - 1; i > 0; --i) {
         const SxColourColumn *column = &cal->columns[i - 1];
         const int32_t *m = column->xyz_q16;
         if (!(m[0] || m[1] || m[2])) continue;

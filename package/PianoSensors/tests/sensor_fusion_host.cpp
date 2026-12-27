@@ -452,6 +452,7 @@ static void colourArithmetic()
     expect(100, 7, 0.0000152587890625f, 4.5f, SX_COLOUR_SATURATED);
     se.count = 3;
     expect(300, 7, 4, 4.5f, SX_COLOUR_MISSING);
+    expect(300, 900, 4, 4.5f, SX_COLOUR_MISSING);
     se.count = SSC_MAX_DATA;
     for (auto &col : cal.columns) col = {{INT32_MAX, INT32_MAX, INT32_MAX}, INT32_MIN, 0};
     expect(300, 7, 4, 4.5f, SX_COLOUR_UNMAPPED);  // A fixed tint, even with multiple inputs.
