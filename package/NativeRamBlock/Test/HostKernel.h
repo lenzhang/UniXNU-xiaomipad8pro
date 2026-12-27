@@ -3,6 +3,9 @@
 // gives it this file for every <...> header of the kernel's). Memory is counted, threads and locks are real, the service plane is empty.
 #pragma once
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>   // makedev()
+#endif
 #include <sys/param.h>
 #include <unistd.h>
 #include <algorithm>
