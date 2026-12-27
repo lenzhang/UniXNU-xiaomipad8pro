@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0080.
+# Piano modification: a shader's render command also keeps its draw as an Adreno command processor takes it
+# (primitive type, instances, count, index address and limit) and how much each bound buffer holds, so that a
+# consumer copies the words instead of reading the record on the CPU.
+diff --git a/crates/metal2vulkan/src/indirect_commands.rs b/crates/metal2vulkan/src/indirect_commands.rs
+index 65d2a04..ff0e885 100644
+--- a/crates/metal2vulkan/src/indirect_commands.rs
++++ b/crates/metal2vulkan/src/indirect_commands.rs
+@@ -87,10 +87,10 @@ const BUFFER_WORDS: usize = 4;
+ const BUFFER_STAGES: usize = 4;
+ const THREADGROUP_WORD: usize = HEADER_WORDS + BUFFER_STAGES * BINDING_COUNT * BUFFER_WORDS;
+ /// Size of one command record: its words through the threadgroup lengths, then the imageblock
+-/// size's and the pipeline state's (`layout::IMAGEBLOCK`, `layout::STATE`). The storage base must
+-/// be aligned to eight bytes.
+-pub const COMMAND_BYTES: usize =
+-    ((THREADGROUP_WORD + THREADGROUP_COUNT + 2) * 4).next_multiple_of(8);
++/// size's and the pipeline state's (`layout::IMAGEBLOCK`, `layout::STATE`), then a render
++/// command's hardware operands (`layout::EXTENTS`, `layout::draw`). The storage base must be
++/// aligned to eight bytes.
++pub const COMMAND_BYTES: usize = layout::draw::END as usize;
+ /// Host-initialized command count, atomic encoding-fault flag, descriptor flags, and packed binding counts.
+ pub const COMMAND_BUFFER_HEADER_BYTES: usize = 16;
+ 
+@@ -195,6 +195,48 @@ pub(crate) mod layout {
+     pub(crate) const STATE: u64 = IMAGEBLOCK + 4;
+     /// The state word's bit of a retained pipeline.
+     pub(crate) const RETAINED: u32 = 1;
++
++    /// How many bytes a render command's vertex buffers, then its fragment buffers hold from the
++    /// address set (`u32` each, [`BINDING_COUNT`] of a stage): 0 for a null buffer, all ones where
++    /// the writer does not know. These words and [`draw`]'s are what a command processor takes
++    /// from a record as they are. They are operands, not packets: the consumer has those.
++    pub(crate) const EXTENTS: u64 = (STATE + 4).next_multiple_of(8);
++
++    /// The first extent of `stage`, a vertex or a fragment buffer's.
++    pub(crate) const fn extents(stage: BufferStage) -> u64 {
++        EXTENTS + ((stage.index() - 1) * BINDING_COUNT * 4) as u64
++    }
++
++    /// A render command's draw as an Adreno command processor takes it (`u32` each). A command
++    /// has a draw of either kind, and the other's instances and count are 0; all are 0 when it
++    /// draws nothing.
++    pub(crate) mod draw {
++        /// 1 where an index of all ones starts a strip again.
++        pub(crate) const RESTARTS: u64 = super::EXTENTS + (2 * super::BINDING_COUNT * 4) as u64;
++        /// That index.
++        pub(crate) const RESTART_INDEX: u64 = RESTARTS + 4;
++        pub(crate) const BASE_VERTEX: u64 = RESTARTS + 8;
++        pub(crate) const BASE_INSTANCE: u64 = RESTARTS + 12;
++        /// A draw of primitives: its [`topology`], instances and vertices.
++        pub(crate) const PLAIN: u64 = RESTARTS + 16;
++        /// An indexed draw: its [`topology`], with [`WIDE_INDICES`] added where they are, its
++        /// instances and indices.
++        pub(crate) const INDEXED: u64 = RESTARTS + 28;
++        /// The index buffer's address (`u64`), then how many indices it holds.
++        pub(crate) const INDICES: u64 = RESTARTS + 40;
++        pub(crate) const INDEX_LIMIT: u64 = RESTARTS + 48;
++        pub(crate) const END: u64 = RESTARTS + 56;
++
++        /// The hardware's primitive types (`pc_di_primtype`) of `MTLPrimitiveType` 0 to 4, four
++        /// bits each.
++        pub(crate) const PRIMITIVES: u32 = 0x64329;
++        /// The one a [`topology`] of 0 stands for, points, so that a zero record has a valid one.
++        pub(crate) const POINTS: u32 = 9;
++        /// The strips, whose restart Metal always enables, by `MTLPrimitiveType`.
++        pub(crate) const STRIPS: u32 = 0b10100;
++        /// What 32-bit indices add to the initiator of 16-bit ones (`INDEX4_SIZE`, bit 10).
++        pub(crate) const WIDE_INDICES: u32 = 1 << 10;
++    }
+ }
+ 
+ /// The descriptor policy an encoder operation's write requires of the record header: its
+diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulkan/src/lower/access/dynamic.rs
+index d84d7cb..a4620f2 100644
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -1576,3 +1576,41 @@ pub(super) fn address_of(
+ ) -> BResult<SValue> {
+     metal_address(cx, fb, side)
+ }
++
++/// How many bytes the allocation of `side` ([`plan_address`]) holds from its address, as a `u32`:
++/// 0 for null or past the end, all ones for that many or more, and for an address of no resident
++/// allocation, which the writer cannot tell the size of.
++pub(super) fn extent_of(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    side: Side,
++) -> BResult<SValue> {
++    let p = match side {
++        Side::Null => return k32(fb, 0),
++        Side::Ptr(p) => cx.operand(fb, p)?,
++    };
++    let root = fb.composite_extract(p, &[0])?;
++    let off = fb.composite_extract(p, &[1])?;
++    let table = cx.push_field(fb, PushField::RootTableAddress)?;
++    let size = roots::entry_field(fb, table, root, roots::SIZE)?;
++    let bind = roots::entry_field(fb, table, root, roots::BIND_OFFSET)?;
++    let at = fb.binary(BinOp::IAdd, bind, off)?;
++    let zero = k64(fb, 0)?;
++    let most = k64(fb, u64::from(u32::MAX))?;
++    let inside = fb.binary(BinOp::ULessThan, at, size)?;
++    let rest = fb.binary(BinOp::ISub, size, at)?;
++    let rest = fb.select(inside, rest, zero)?;
++    let fits = fb.binary(BinOp::ULessThan, rest, most)?;
++    let rest = fb.select(fits, rest, most)?;
++    // The null root's offset is the address itself.
++    let null = k64(fb, roots::NULL_ROOT)?;
++    let missed = fb.binary(BinOp::IEqual, root, null)?;
++    let named = fb.binary(BinOp::INotEqual, off, zero)?;
++    let unknown = fb.select(named, most, zero)?;
++    let extent = fb.select(missed, unknown, rest)?;
++    let u32_ = fb.module().ty(SType::Int {
++        width: 32,
++        signed: false,
++    })?;
++    fb.convert(ConvOp::UConvert, extent, u32_)
++}
+diff --git a/crates/metal2vulkan/src/lower/access/encode.rs b/crates/metal2vulkan/src/lower/access/encode.rs
+index 2e7d963..68e1c56 100644
+--- a/crates/metal2vulkan/src/lower/access/encode.rs
++++ b/crates/metal2vulkan/src/lower/access/encode.rs
+@@ -689,6 +689,60 @@ fn encoded_primitive_type(
+     fb.select(known, x, point)
+ }
+ 
++/// The hardware operands of a draw (`indirect_commands::layout::draw`), each with its field, for
++/// a primitive type as [`encoded_primitive_type`] gives it. `indices` is an indexed draw's index
++/// type (`MTLIndexType`) with its buffer's address and extent.
++fn hardware_draw(
++    fb: &mut FunctionBuilder<'_>,
++    [primitive_type, count, instances, base_vertex, base_instance]: [SValue; 5],
++    indices: Option<(u32, SValue, SValue)>,
++) -> BResult<Vec<(u64, SValue, Leaf)>> {
++    use layout::draw;
++    // `bits` >> `primitive_type` * `width`, and `mask`.
++    let of_type = |fb: &mut FunctionBuilder<'_>, bits: u32, width: u32, mask: u32| {
++        let bits = k32(fb, bits)?;
++        let width = k32(fb, width)?;
++        let shift = fb.binary(BinOp::IMul, primitive_type, width)?;
++        let shifted = fb.binary(BinOp::ShiftRightLogical, bits, shift)?;
++        let mask = k32(fb, mask)?;
++        fb.binary(BinOp::BitwiseAnd, shifted, mask)
++    };
++    let zero = k32(fb, 0)?;
++    let primitive = of_type(fb, draw::PRIMITIVES, 4, 15)?;
++    let wide = indices.is_some_and(|(index_type, ..)| index_type != 0);
++    let size = if wide { draw::WIDE_INDICES } else { 0 };
++    let from_points = k32(fb, size.wrapping_sub(draw::POINTS))?;
++    let topology = fb.binary(BinOp::IAdd, primitive, from_points)?;
++    let (own, other) = match indices {
++        Some(_) => (draw::INDEXED, draw::PLAIN),
++        None => (draw::PLAIN, draw::INDEXED),
++    };
++    let mut fields = vec![
++        (draw::BASE_VERTEX, base_vertex, WORD),
++        (draw::BASE_INSTANCE, base_instance, WORD),
++        (own, topology, WORD),
++        (own + 4, instances, WORD),
++        (own + 8, count, WORD),
++        (other, zero, WORD),
++        (other + 4, zero, WORD),
++        (other + 8, zero, WORD),
++    ];
++    let restarts = match indices {
++        Some((_, address, extent)) => {
++            let shift = k32(fb, if wide { 2 } else { 1 })?;
++            let limit = fb.binary(BinOp::ShiftRightLogical, extent, shift)?;
++            let restart = k32(fb, if wide { u32::MAX } else { 0xffff })?;
++            fields.push((draw::RESTART_INDEX, restart, WORD));
++            fields.push((draw::INDICES, address, DOUBLE));
++            fields.push((draw::INDEX_LIMIT, limit, WORD));
++            of_type(fb, draw::STRIPS, 1, 1)?
++        }
++        None => zero,
++    };
++    fields.push((draw::RESTARTS, restarts, WORD));
++    Ok(fields)
++}
++
+ /// The guest address the records of the command buffer whose word (its resource ID, a `u64`) is
+ /// `word` start at: `indirect_commands::records_address`, the ID shifted up
+ /// `RECORDS_ADDRESS_SHIFT` bits past `RECORDS_ADDRESS_BASE`. No records start at the null ID's.
+@@ -810,6 +864,12 @@ fn emit_command<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, c: &Comma
+             let slot = cx.operand(fb, *slot)?;
+             let field = indexed(fb, layout::buffers(stage), slot, layout::BINDING)?;
+             let field = at(fb, field)?;
++            if matches!(stage, BufferStage::Vertex | BufferStage::Fragment) {
++                let extent = dynamic::extent_of(cx, fb, *address)?;
++                let to = indexed(fb, layout::extents(stage), slot, 4)?;
++                let to = at(fb, to)?;
++                writes.push((to, extent, WORD));
++            }
+             let address = dynamic::address_of(cx, fb, *address)?;
+             writes.push((field, address, DOUBLE));
+             let eight = k64(fb, layout::STRIDE)?;
+@@ -883,6 +943,7 @@ fn emit_command<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, c: &Comma
+             valid = bound(cx, fb, b, valid, binding, slot)?;
+         }
+         Fields::Draw { arguments } => {
++            let mut words = Vec::new();
+             for (i, a) in arguments.iter().enumerate() {
+                 let x = match i {
+                     0 => encoded_primitive_type(cx, fb, *a)?,
+@@ -890,6 +951,14 @@ fn emit_command<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, c: &Comma
+                 };
+                 let to = fixed(fb, layout::ARGUMENTS + 4 * i as u64)?;
+                 writes.push((to, x, WORD));
++                words.push(x);
++            }
++            let &[primitive_type, start, count, instances, base] = &words[..] else {
++                return Err(cx.fail("a draw of primitives without five arguments"));
++            };
++            let operands = [primitive_type, count, instances, start, base];
++            for (field, x, leaf) in hardware_draw(fb, operands, None)? {
++                writes.push((fixed(fb, field)?, x, leaf));
+             }
+             let to = fixed(fb, layout::ACTION)?;
+             let tag = k32(fb, 3)?;
+@@ -1024,18 +1093,25 @@ fn emit_command<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, c: &Comma
+                 (6, *base_vertex),
+                 (7, *base_instance),
+             ];
+-            for (word, operand) in operands {
++            let mut words = [k32(fb, 0)?; 5];
++            for ((word, operand), held) in operands.into_iter().zip(&mut words) {
+                 let x = match word {
+                     0 => encoded_primitive_type(cx, fb, operand)?,
+                     _ => cx.operand(fb, operand)?,
+                 };
+                 let to = fixed(fb, layout::ARGUMENTS + 4 * word)?;
+                 writes.push((to, x, WORD));
++                *held = x;
+             }
+-            let index_type = k32(fb, *index_type)?;
++            let kind = *index_type;
++            let index_type = k32(fb, kind)?;
+             let to = fixed(fb, layout::ARGUMENTS + 8)?;
+             writes.push((to, index_type, WORD));
++            let extent = dynamic::extent_of(cx, fb, *address)?;
+             let address = dynamic::address_of(cx, fb, *address)?;
++            for (field, x, leaf) in hardware_draw(fb, words, Some((kind, address, extent)))? {
++                writes.push((fixed(fb, field)?, x, leaf));
++            }
+             let to = fixed(fb, layout::ARGUMENTS + 16)?;
+             writes.push((to, address, DOUBLE));
+             let to = fixed(fb, layout::ACTION)?;
+diff --git a/crates/metal2vulkan/src/tests/engine_indirect_commands.rs b/crates/metal2vulkan/src/tests/engine_indirect_commands.rs
+index ee65d74..8049dee 100644
+--- a/crates/metal2vulkan/src/tests/engine_indirect_commands.rs
++++ b/crates/metal2vulkan/src/tests/engine_indirect_commands.rs
+@@ -676,6 +676,22 @@ fn decoded(
+         .collect())
+ }
+ 
++/// What a command processor takes from record `t` of `bytes` as it is: the vertex then the fragment
++/// buffers' extents, and the words of the draw (`layout::draw`).
++fn hardware_operands(bytes: &[u8], t: u32) -> ([[u32; 32]; 2], [u32; 14]) {
++    let at = COMMAND_BUFFER_HEADER_BYTES
++        + t as usize * COMMAND_BYTES
++        + crate::indirect_commands::layout::EXTENTS as usize;
++    let word = |i: usize| u32::from_le_bytes(bytes[at + 4 * i..][..4].try_into().unwrap());
++    (
++        std::array::from_fn(|stage| std::array::from_fn(|i| word(32 * stage + i))),
++        std::array::from_fn(|i| word(64 + i)),
++    )
++}
++
++/// `MTLPrimitiveType` triangle's hardware type from points'.
++const TRIANGLES: u32 = 4u32.wrapping_sub(9);
++
+ fn compiled(name: &str, text: &str) -> Option<Vec<(String, DeviceProfile, Plan, TypedModule)>> {
+     let bc = assemble(name, text)?;
+     let (addressed, _) = profiles();
+@@ -785,6 +801,17 @@ fn encoded_render_records_round_trip_through_the_host_contract() {
+             .collect();
+         let got = decoded(&run.records, &descriptor).unwrap_or_else(|e| panic!("{stem}: {e}"));
+         assert_eq!(got, want, "{stem}");
++        // From each buffer's address to the end of its allocation, and the draw as the command
++        // processor takes it, the indexed one empty.
++        for t in 0..THREADS {
++            let (extents, draw) = hardware_operands(&run.records, t);
++            let mut held = [[0; 32]; 2];
++            held[0][0] = DATA_BYTES as u32 - 16 * t;
++            held[1][1] = DATA_BYTES as u32 - 16 * t;
++            assert_eq!(extents, held, "{stem} {t}");
++            let drawn = [0, 0, 3 * t, 5, TRIANGLES, 2, 3, 0, 0, 0, 0, 0, 0, 0];
++            assert_eq!(draw, drawn, "{stem} {t}");
++        }
+     }
+ }
+ 
+@@ -1977,6 +2004,33 @@ fn encoded_indexed_draws_round_trip_through_the_host_contract() {
+             .collect();
+         let got = decoded(&run.records, &indexed).unwrap_or_else(|e| panic!("{stem}: {e}"));
+         assert_eq!(got, want, "{stem}");
++        let [data, consts] = [DATA_GUEST, CONSTS_GUEST].map(|a| [a as u32, (a >> 32) as u32]);
++        for t in 0..THREADS {
++            let drawn = match t {
++                // A reset command has nothing left of either draw.
++                3 => [0; 14],
++                1 => [
++                    0, u32::MAX, 0, 0, 0, 0, 0, 1 << 10, 1, 4, consts[0], consts[1], 4, 0,
++                ],
++                _ => [
++                    0,
++                    0xffff,
++                    t.wrapping_neg(),
++                    7,
++                    0,
++                    0,
++                    0,
++                    TRIANGLES,
++                    2,
++                    6,
++                    data[0] + 16 * t,
++                    data[1],
++                    (DATA_BYTES as u32 - 16 * t) / 2,
++                    0,
++                ],
++            };
++            assert_eq!(hardware_operands(&run.records, t).1, drawn, "{stem} {t}");
++        }
+         let primitives = CommandDescriptor::Render {
+             draws: RenderDraws::PRIMITIVES,
+             max_vertex_buffer_bind_count: 1,
