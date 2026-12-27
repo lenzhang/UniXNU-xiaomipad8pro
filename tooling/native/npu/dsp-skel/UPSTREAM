@@ -1,0 +1,25 @@
+The DSP side of the neural-engine helper: libpiano_npu_skel.so, built from source by build-skel.sh.
+Licence: BSD-2-Clause-Patent, text in this folder's LICENSE with the two MIT notices.
+
+mccding/Snapdragon8Elite-Hackintosh @ 7e83fa091e64c07256a39d2b0253f63f8efab82b, tooling/cdsp-npu/ (a MIT repository; these files'
+headers say BSD-2-Clause-Patent). Its own origins: the tile layout and the matrix unit's inline assembly follow ggml-hexagon
+(llama.cpp) and haozixu/htp-ops-lib, both MIT, as the headers say.
+
+  npu_skel.c, npu_hmx.h, npu_hmx_ops.h, npu_graph.h, hexagon_skel.lds: taken. Changed, besides the header lines:
+    - the interface string, the version numbers and the plan's structures come from npu_skel_abi.h, which both sides include;
+    - the cycle counter, syncht and pause are in npu_port.h, and npu_hmx.h's tile instructions stand behind
+      NPU_SKEL_HOST_MODEL, so that the host tests compile the same operators (tests/model);
+    - five defects the host tests found:
+      . the matrix unit's scratch limit of 3.75 MiB (a run of tiles across the 4 MiB line of the near memory faults,
+        0x8000040d, upstream's measurement) held for the GEMM only; the convolutions and the 8-bit GEMM keep it too;
+      . the depthwise 3 x 3 path with one load per row wrote as many rows as the input has, past the output when the padding is
+        uneven; it is now taken only when both heights are the same;
+      . the concatenation of 4-byte pieces stored a word at an odd 2-byte address (a fault on the DSP);
+      . exp() shifted a negative number left (undefined; the result is the same);
+      . two address masks were 32 bits wide (no difference on the DSP).
+  npu_skel_abi.h: the numbers and structures of x1e_npu.h that the skeleton and its caller share, reduced to those.
+
+Not taken: libcdsprpc.c, the server (npud), the engine bridge and the installer: this repository has its own FastRPC port
+(../../fastrpc), kernel service (package/PianoAne) and helper (../anehelper). No binary was taken.
+
+Ours: npu_port.h, build-skel.sh, check-skel.py, tests/.
