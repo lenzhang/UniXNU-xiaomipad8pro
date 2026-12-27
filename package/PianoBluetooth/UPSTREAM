@@ -125,7 +125,7 @@ Runtime H4 recovery from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent),
     Local callback error propagation, fault counters and existing cold teardown after the send returns.
     The tty, interrupt, power sequence, simulator integration and board data remain Piano's.
 
-Stock H4 protocol comparison (BSD-2-Clause-Patent, no source copied)
+Stock H4 protocol comparison (BSD-2-Clause-Patent)
   yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
   drivers/soc/bluetooth/ErhaiBtHciShim.h (Copyright (c) 2026 breezeczz and yzddmr6.
   Origin: breezeczz/UniXNU-caihong 53670d214535f8a69907c4aef3f140197b7024f6 package/PadBluetoothHciShim.inc)
@@ -134,3 +134,11 @@ Stock H4 protocol comparison (BSD-2-Clause-Patent, no source copied)
   Original Piano framing, reply, scan and address state, codec query, cold reset and fixtures.
   Protocol values and behavior of the reference: identity replies (0xfc79, 0xfc5a, 0xfdd0 01 17), local acknowledgements,
   erroneous data reporting, LE event mask bits 12 and 40, scan limits, replay of an advertising set's address.
+
+LE link diagnostics (2026-12-27), adapted from the same tree, copyright and Origin (BSD-2-Clause-Patent)
+  05415ef9e720be11f3ce1334d21d571a9a6ec05e, 6728e8517ee2aefb9539c86693694a2f4010d29f,
+  65cf834ee6a53cd6855150b0930e7ed05d0a133a, 387deed02338a5425585a3dd02f35ab925545500
+  drivers/soc/bluetooth/ErhaiBtHciShim.h -> HciH4.h leEventMask, StockH4.h leEvent, synthesize and Stats.
+  drivers/soc/bluetooth/Sm8750Bluetooth.cpp -> PianoBluetooth.cpp registry counters.
+  drivers/soc/bluetooth/tests/hci_shim.cpp -> tests/stock_h4_host.cpp linkReady, eventMask, counters.
+  They replace Piano's own H4LeMaskPatcher and timed LeReadyAssist.

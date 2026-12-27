@@ -15,7 +15,7 @@
 namespace pianobt::host {
 
 enum : uint16_t {
-  kReset = 0x0c03, kSetLeEventMask = H4LeMaskPatcher::kOpcode, kCreate = 0x200d, kExtendedCreate = 0x2043,
+  kReset = 0x0c03, kSetLeEventMask = kOpLeSetEventMask, kCreate = 0x200d, kExtendedCreate = 0x2043,
   kReadRemoteVersion = 0x041d, kReadRemoteFeatures = 0x2016, kDisconnect = 0x0406,
   kNoHandle = 0xffff,
 };
@@ -36,13 +36,10 @@ inline size_t h4FrameSize(std::span<const uint8_t> frame)
   return decoder.idle() && decoder.stats().packets == 1 && bytes == frame.size() ? bytes : 0;
 }
 
-inline bool patchLeEventMask(std::span<uint8_t> frame, bool enabled)
+inline bool patchLeEventMask(std::span<uint8_t> frame)
 {
   if (!h4FrameSize(frame)) return false;
-  if (frame[0] == kH4Command) {
-    H4LeMaskPatcher patcher;
-    patcher.patch(frame.data(), frame.size(), enabled, [](const H4LeMaskPatcher::Seen &) {});
-  }
+  if (frame[0] == kH4Command && le16(&frame[1]) == kOpLeSetEventMask && frame[3] == 8) leEventMask(&frame[4], nullptr);
   return true;
 }
 
@@ -107,8 +104,7 @@ class HciLinkModel {
     switch (opcode) {
     case kSetLeEventMask: {
       if (p.size() != 8 || (state_.power == Power::wakeMask && !(p[0] & 1))) return false;
-      H4LeMaskPatcher patcher;
-      patcher.patch(frame.data(), frame.size(), true, [](const H4LeMaskPatcher::Seen &) {});
+      leEventMask(p.data(), nullptr);
       pendingMask_ = uint64_t(le32(p.data())) | (uint64_t(le32(p.data() + 4)) << 32);
       break;
     }

@@ -10,7 +10,8 @@ reconnects. Host writes, tty opens and the pre-lit callback wake it directly. Th
 real RX interrupt in each power cycle proves delivery. Until then the wait has a 50 ms
 timeout. A refused interrupt attachment keeps the existing timed poll. A live BR/EDR,
 SCO or LE link uses the 1 ms cadence. In `machdep.piano_bt_poll_state`, `idle=uart`
-and `idle=host` indicate a wait without a timer. Compare `turns` across samples to
+and `idle=host` indicate a wait without a timer, except one wake at most 5 s after the last
+traffic, which publishes its counters. Compare `turns` across samples to
 measure idle wakeups, since `wakeups/s` reflects the last completed counting window.
 
 - `piano-bt=1`: a read-only survey: the QUP2 vote word and the five branch clocks of the wrapper and SE6, the SE6 clock source
@@ -55,7 +56,7 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `QbtTty.c`, `qbt_transport.h` | BSD POSIX H4 frontend from UniXNU QcaBluetooth; see `NOTICE.md` |
 | `Address.h` | private-address validation and the domain-separated stable local fallback for level 5 |
 | `BtFirmware.c`, `BtFirmware.h` | `bluetooth_a`/`_b` through NativeUfs's partition reader and PianoPower's FatVolume.c, read only |
-| `StockH4.h` | the endpoint the installed bluetoothd and BlueTool talk to: whole host frames, the replies a Mac's controller gives (version, settings, erroneous data reporting), Apple's scan and wide-band commands as standard ones with the controller's status, random addresses set before they are used, the LE event mask without what the chip does not have; other vendor commands get Unknown HCI Command |
+| `StockH4.h` | the endpoint the installed bluetoothd and BlueTool talk to: whole host frames, the replies a Mac's controller gives (version, settings, erroneous data reporting), Apple's scan and wide-band commands as standard ones with the controller's status, random addresses set before they are used, the LE event mask without what the chip does not have and with the link events bluetoothd waits for, the data length change and PHY update of a link whose peer starts neither, and the counters of all that (`piano-bt-h4-le-*`); other vendor commands get Unknown HCI Command |
 | `HciH4.h` | portable: H4 encoding and the incremental decoder (IBS bytes between packets, resynchronisation, bounded packets), and the check of the raw stream for a failed controller |
 | `QcaCodec.h` | portable: the QCA vendor commands and replies, file names, the NVM tag patcher, the download plan, the controller set-up sequence (steps 400..412) over callbacks |
 | `tests/bt_host.cpp` | host tests: the survey against register models, the plans, the RCG table, H4, the codec, the set-up against a simulated controller with faults |

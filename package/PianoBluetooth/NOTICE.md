@@ -39,7 +39,8 @@ Copyright (c) 2026, Leo Zhang. All rights reserved. The original
 ### Stock jobs and H4
 
 Protocol reference for PianoBluetooth/StockH4.h, HciH4.h, PianoBluetooth.cpp
-and tests/stock_h4_host.cpp, independently implemented for Piano
+and tests/stock_h4_host.cpp, implemented for Piano except the LE link
+diagnostics below
 
 * yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
   drivers/soc/bluetooth/ErhaiBtHciShim.h and Sm8750Bluetooth.cpp
@@ -47,8 +48,26 @@ and tests/stock_h4_host.cpp, independently implemented for Piano
   breezeczz and yzddmr6. Origin: breezeczz/UniXNU-caihong
   53670d214535f8a69907c4aef3f140197b7024f6, package/PadBluetoothHciShim.inc.
   Piano uses its own tty, cold shutdown, scan credit tracking, codec evidence
-  and host tests. No donor source or test body is included. Taken from the
-  reference are protocol values and behavior: the return parameters of 0xfc79,
+  and host tests. Taken from the reference are protocol values and behavior: the return parameters of 0xfc79,
   0xfc5a and 0xfdd0 01 17, the commands answered as already done, the answers
   for erroneous data reporting, LE event mask bits 12 and 40, the limits of the
   scan parameters and the replay of an advertising set's address.
+
+### LE event mask, link-ready events and their counters
+
+Adapted from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, text identical
+to this directory's `LICENSE`), Copyright (c) 2026 breezeczz and yzddmr6,
+Origin: breezeczz/UniXNU-caihong 53670d214535f8a69907c4aef3f140197b7024f6
+package/PadBluetoothHciShim.inc, as of 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+
+- `drivers/soc/bluetooth/ErhaiBtHciShim.h` (05415ef9e720be11f3ce1334d21d571a9a6ec05e,
+  6728e8517ee2aefb9539c86693694a2f4010d29f, 65cf834ee6a53cd6855150b0930e7ed05d0a133a,
+  387deed02338a5425585a3dd02f35ab925545500) to `HciH4.h` (`leEventMask`) and
+  `StockH4.h` (`leEvent`, `synthesize`, `Stats`). Piano keeps one bit per
+  connection handle instead of a table of 32 links, keeps the controller's
+  features over a reset and writes the events into its own event buffer.
+- `drivers/soc/bluetooth/Sm8750Bluetooth.cpp` (same commits) to
+  `PianoBluetooth.cpp`: the registry counters, under Piano's property names.
+- `drivers/soc/bluetooth/tests/hci_shim.cpp` (same commits) to
+  `tests/stock_h4_host.cpp` (`linkReady`, `eventMask`, `counters`): packets and
+  expectations, in Piano's split and backpressure harness.

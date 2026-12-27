@@ -31,11 +31,9 @@
 // piano-bt-nvm-bid=B (level 4+): the board NVM gngbtnv20.bB when the controller reports board id 0x0000/0xffff; default 0x2e, this
 // unit's board (it reports 0); 0 loads the generic gngbtnv20.bin (btqca's rule); a missing file falls back to .bin. At level 5 root may
 // change it through machdep.piano_bt_nvm_bid for the next climb; machdep.piano_bt_nvm and piano-bt-nvm show what the last climb loaded.
-// Level 5 (on by default since bt/hid1; piano-bt-lemask=0 turns it off): the kext ORs LE Data Length Change and LE PHY Update Complete into the host's LE Set Event Mask (bluetoothd's
-// type-zero mask lacks both, and its LE link-ready state machine waits for them: docs/drivers/bluetooth.md, "LE link ready"); machdep.piano_bt_lemask changes it at run time.
-// Level 5: piano-bt-lerdy=1 hands bluetoothd a no-change LE Data Length Change / PHY Update Complete for an LE link that has its
-// remote features but no such event and no GATT/SMP start from the host after 0.75 / 1.5 / 2.25 s (HciH4.h LeReadyAssist);
-// machdep.piano_bt_lerdy changes it at run time (new links' next step).
+// Level 5: StockH4.h rewrites the host's LE event mask to what the controller can do and completes a new LE link's readiness for a
+// peer that starts neither a data length change nor a PHY update (docs/drivers/bluetooth.md 8.5; piano-bt-h4-le-mask-*,
+// piano-bt-h4-le-ready-synth).
 // Level 5: bt-radio1 buckets the RSSI of every advertising and inquiry report (HciH4.h RadioRssi; piano-bt-radio-* properties).
 // bt-classic2 adds the controller's answers to Inquiry and Create Connection (command status, ACL connection complete/request).
 // Level 5: bt-audio1 counts what the H4 stream carries for Bluetooth audio: ACL/SCO packets per direction, BR/EDR ACL credits per
@@ -90,8 +88,6 @@ extern "C" {
 volatile int32_t piano_bt_stage = 0;
 bool qbt_bt_trace_enabled = false;
 bool qbt_bt_wait_baseline = false;
-volatile uint32_t qbt_bt_lemask = 0;
-volatile uint32_t qbt_bt_lerdy = 0;
 volatile uint32_t qbt_bt_scotypes = 0;
 volatile uint32_t qbt_bt_wbs = 0;
 volatile uint32_t qbt_bt_nvm_bid = kNvmBoardDefault;
@@ -1110,7 +1106,9 @@ class PianoBluetooth : public IOService {
   bool fTransport = false, fPowerRequest = false;
   int fBootError = EAGAIN;
   IOService *fRadio = nullptr;
-  uint64_t fNextStats = 0;
+  uint64_t fNextStats = 0, fPublishedTraffic = 0;
+  // Moves with every byte on the wire and every vendor command answered here.
+  uint64_t traffic() const;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0;
   uint64_t fRxOverruns = 0, fHardwareErrors = 0, fVendorCrashes = 0, fFramingLosses = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
@@ -1139,15 +1137,13 @@ class PianoBluetooth : public IOService {
   // FIXLIST 56: the host's configuration commands as last sent (BtHostConfig.h), replayed on a wake climb before the held
   // writes are released; emptied by a host HCI_Reset and when the client closes.
   HostConfigCache fHostConfig;
-  H4LeMaskPatcher fLeMask;
+  uint64_t fLeMasksLogged = 0;
   H4ScoTypesPatcher fScoTypes;   // bt-scotypes1: the synchronous packet-type override
   H4SyncEnhancer fEscoHci;       // bt-escohci1: legacy synchronous set-up -> enhanced with HCI data paths
   H4LeScanClamp fLeScanClamp;    // AWDL M2 Gap 6: 2.4 GHz channel-6 LE scan window/duty clamp
   uint64_t fLeScanClampLogged = 0;
   H4ScoSplitter fScoSplit;       // bt-sco-split: a coalesced SCO rx packet of 2 x rx-len delivered as two rx-len packets
   bool fScoSplitLogged = false;  // the first split's one line
-  LeReadyAssist fLeReady;
-  uint64_t fLeReadyLogged = 0;
   RadioRssi fRssi;             // bt-radio1: the RSSI of every advertising and inquiry report
   uint64_t fRadioLoggedAt = 0, fRadioLoggedReports = ~0ull;
   uint64_t fRadioLoggedClassic = 0;   // bt-classic2: the classic answers already logged
@@ -1186,15 +1182,9 @@ bool PianoBluetooth::start(IOService *provider)
   qbt_bt_trace_enabled = bootArg("piano-bt-reset-trace", 0) == 1;
   qbt_bt_wait_baseline = gArgs.level == 5 && qbt_bt_trace_enabled &&
                         bootArg("piano-bt-wait-baseline", 0) == 1;
-  // On by default at level 5 since bt/hid1 (2026-11-26): the mask fix ran on the tablet on 11-22 (owner-am2: both of bluetoothd's
-  // masks patched to 0x185f, no HCI error) and is the only way an LE link reaches GATT. piano-bt-lemask=0 restores the host's mask.
   // piano-bt-poll-backoff=N (default 10 ms, 0 off): an idle worker may poll as far apart as N ms; see PianoPollBackoff.h.
   qbt_bt_poll_backoff = bootArg("piano-bt-poll-backoff", 10);
   if (qbt_bt_poll_backoff > PianoPollBackoff::kCapMs) qbt_bt_poll_backoff = PianoPollBackoff::kCapMs;
-  qbt_bt_lemask = bootArg("piano-bt-lemask", gArgs.level == 5 ? 1 : 0) == 1 ? 1 : 0;
-  if (gArgs.level == 5) note("bt-lemask1: piano-bt-lemask=%u (machdep.piano_bt_lemask changes it for the next LE Set Event Mask)", qbt_bt_lemask);
-  qbt_bt_lerdy = bootArg("piano-bt-lerdy", 1) == 1 ? 1 : 0;
-  if (gArgs.level == 5) note("bt-lerdy1: piano-bt-lerdy=%u (machdep.piano_bt_lerdy changes it at run time)", qbt_bt_lerdy);
   qbt_bt_scotypes = bootArg("piano-bt-scotypes", 0) & 0xffffu;
   if (gArgs.level == 5)
     note("bt-scotypes1: piano-bt-scotypes=%#x (0 = the host's own; machdep.piano_bt_scotypes changes it for the next call)", qbt_bt_scotypes);
@@ -1397,12 +1387,10 @@ void PianoBluetooth::resetTransportStream()
   gStock.seed(address);
   fTxDecoder.reset();
   fRxDecoder.reset();
-  fLeMask.reset();
   fScoTypes.reset();
   fEscoHci.reset();
   fLeScanClamp.reset();
   fScoSplit.reset();
-  fLeReady.reset();
   fAudio.reset();
 }
 
@@ -1605,7 +1593,6 @@ int PianoBluetooth::flushRx()
         CommandComplete cc;
         if (type == kH4Event && parseCommandComplete(packet, bytes, cc)) {
           ++fCompletions;
-          if (cc.opcode == kOpReset && cc.retLen == 1 && cc.ret[0] == 0) fLeReady.reset();
           if (fCompletions <= 24) {
             note("bt-path1: command complete opcode=%04x status=%02x", cc.opcode, cc.retLen ? cc.ret[0] : 255);
             if (qbt_bt_trace_enabled)
@@ -1615,26 +1602,12 @@ int PianoBluetooth::flushRx()
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
         if (type == kH4Event) {
           linkEvent(packet, bytes);
-          fLeReady.onEvent(packet, bytes, nowUs() / 1000);
           fRssi.onEvent(packet, bytes);
         }
       });
       fSplitSeen = gSplitHave;
       if (fAudio.changes() != fAudioChanges) audioStats(true);
     }
-  }
-  // The link-ready assist hands its event to the host between two controller packets only (the decoders idle at the end of
-  // what they have seen), after every byte received so far, so the stream stays well formed; a full buffer waits for the next
-  // pass. The bytes join the raw stream and reach the host through the splitter on the next turn.
-  LeReadyAssist::Inject inj;
-  if (fRxDecoder.idle() && fScoSplit.idle() && fLeScanClamp.rxIdle() && gRxClampHave == 0 && cl.in == p.rawHave &&
-      p.rawCap - p.rawHave >= sizeof inj.bytes && fLeReady.due(nowUs() / 1000, qbt_bt_lerdy == 1, inj)) {
-    memcpy(gStream + p.rawHave, inj.bytes, inj.len);
-    p.rawHave += inj.len;
-    if (++fLeReadyLogged <= 32)
-      note("bt-lerdy1: injected %s handle=%03x step=%u (no %s from the controller, no GATT/SMP start from the host)",
-           inj.kind == LeReadyAssist::kInjectLength ? "LE data length change 27/328" : "LE PHY update complete 1M/1M", inj.handle,
-           inj.step, inj.kind == LeReadyAssist::kInjectLength ? "length change" : "PHY update");
   }
   const size_t taken = gStock.receive(gSplit, gSplitHave, [](const uint8_t *data, size_t size) {
     return qbt_transport_receive(data, uint32_t(size));
@@ -1644,8 +1617,8 @@ int PianoBluetooth::flushRx()
     gSplitHave -= taken;
     fSplitSeen -= taken;
   }
-  // Compact only what the scan filter took. Keep its backlog, any partial
-  // event and any newly appended readiness event in order.
+  // Compact only what the scan filter took. Keep its backlog and any partial
+  // event in order.
   if (cl.in) {
     memmove(gStream, gStream + cl.in, p.rawHave - cl.in);
     p.rawHave -= cl.in;
@@ -1696,6 +1669,8 @@ void PianoBluetooth::transportFault(int error)
   if (!hwCancelled(nullptr)) qbt_transport_fault_finished();
 }
 
+uint64_t PianoBluetooth::traffic() const { return gB.port.rxBytes + gB.port.txBytes + gStock.stats().vendor; }
+
 int PianoBluetooth::pump()
 {
   Port &p = gB.port;
@@ -1727,12 +1702,12 @@ int PianoBluetooth::pump()
   const uint32_t n = fLeScanClamp.hostTxReady()
       ? gStock.next(gTransportTx, sizeof gTransportTx, fLeScanClamp, qbt_transport_tx_take) : 0;
   if (n) {
-    const bool lemask = qbt_bt_lemask == 1;
-    fLeMask.patch(gTransportTx, n, lemask, [&](const H4LeMaskPatcher::Seen &seen) {
-      if (fLeMask.stats().masks <= 16)
-        note("bt-lemask1: LE event mask %016llx -> %016llx (piano-bt-lemask=%u)", (unsigned long long)seen.from,
-             (unsigned long long)seen.to, lemask ? 1u : 0u);
-    });
+    const StockH4::Stats &h4 = gStock.stats();
+    if (h4.masks != fLeMasksLogged) {
+      fLeMasksLogged = h4.masks;
+      if (h4.masks <= 16)
+        note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)h4.maskFrom, (unsigned long long)h4.maskTo);
+    }
     const uint16_t scotypes = uint16_t(qbt_bt_scotypes);
     fScoTypes.patch(gTransportTx, n, scotypes, [&](const H4ScoTypesPatcher::Seen &seen) {
       if (fScoTypes.stats().commands <= 16)
@@ -1755,7 +1730,6 @@ int PianoBluetooth::pump()
       if (!packet) return;
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
-      if (type == kH4Acl) fLeReady.onHostAcl(packet, bytes);
       if (type == kH4Command) fHostConfig.observe(packet, bytes);
       if (qbt_bt_trace_enabled && fTxPackets <= 24 && type == kH4Command && bytes >= 3)
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
@@ -1770,6 +1744,7 @@ int PianoBluetooth::pump()
   if (!gStock.ownsTx()) qbt_transport_tx_done();
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;
+    fPublishedTraffic = traffic();
     setProperty("piano-bt-h4-rx-bytes", p.rxBytes, 64);
     setProperty("piano-bt-h4-tx-bytes", p.txBytes, 64);
     setProperty("piano-bt-h4-completions", fCompletions, 64);
@@ -1778,11 +1753,15 @@ int PianoBluetooth::pump()
     setProperty("piano-bt-h4-le-length-changes", fLeLengthChanges, 64);
     setProperty("piano-bt-h4-le-phy-updates", fLePhyUpdates, 64);
     setProperty("piano-bt-h4-disconnections", fDisconnections, 64);
-    setProperty("piano-bt-h4-le-masks", fLeMask.stats().masks, 64);
-    setProperty("piano-bt-h4-le-masks-patched", fLeMask.stats().patched, 64);
-    setProperty("piano-bt-h4-le-mask-resyncs", fLeMask.stats().resyncs, 64);
-    setProperty("piano-bt-lemask", (unsigned long long)qbt_bt_lemask, 32);
-    setProperty("piano-bt-lerdy", (unsigned long long)qbt_bt_lerdy, 32);
+    const StockH4::Stats &h4 = gStock.stats();
+    setProperty("piano-bt-h4-le-masks", h4.masks, 64);
+    setProperty("piano-bt-h4-le-masks-patched", h4.masksPatched, 64);
+    setProperty("piano-bt-h4-le-mask-from", h4.maskFrom, 64);
+    setProperty("piano-bt-h4-le-mask-to", h4.maskTo, 64);
+    setProperty("piano-bt-h4-le-ready-synth", h4.readySynth, 64);
+    setProperty("piano-bt-h4-le-pb-fixed", h4.pbFixed, 64);
+    setProperty("piano-bt-h4-vendor-commands", h4.vendor, 64);
+    setProperty("piano-bt-h4-adv-rand-replayed", h4.addressReplays, 64);
     setProperty("piano-bt-scotypes", (unsigned long long)qbt_bt_scotypes, 32);
     setProperty("piano-bt-h4-scotypes-patched", fScoTypes.stats().patched, 64);
     {
@@ -1803,10 +1782,6 @@ int PianoBluetooth::pump()
                cl.commands, cl.clamped, cl.replays, cl.suppressed);
       setProperty("piano-bt-wifi-ch6-coex", coex);
     }
-    setProperty("piano-bt-h4-lerdy-features", fLeReady.stats().features, 64);
-    setProperty("piano-bt-h4-lerdy-host-started", fLeReady.stats().hostStarted, 64);
-    setProperty("piano-bt-h4-lerdy-injected-length", fLeReady.stats().injectedLength, 64);
-    setProperty("piano-bt-h4-lerdy-injected-phy", fLeReady.stats().injectedPhy, 64);
     setProperty("piano-bt-h4-backpressure", p.backpressurePolls, 64);
     const auto &framing = fRxDecoder.stats();
     setProperty("piano-bt-h4-resyncs", framing.resyncs, 64);
@@ -1993,7 +1968,7 @@ void PianoBluetooth::levels(int firmwareStatus)
 // and an A2DP stream are all one of these, so the worker never backs off while one exists.
 bool PianoBluetooth::linksLive() const
 {
-  return fAudio.bredrLinks() || fAudio.syncLinks() || fLeReady.liveLinks();
+  return fAudio.bredrLinks() || fAudio.syncLinks() || gStock.leLinks();
 }
 
 namespace {
@@ -2086,7 +2061,7 @@ void PianoBluetooth::pollPublish(uint64_t nowMs, bool force, IdleWait wait)
   snprintf(line, sizeof line, "max=%u cur=%u base=%u wakeups/s=%u backoffs=%u resets=%u kicks=%u turns=%llu links=%u idle=%s rx-irqs=%u",
            fPoll.maxSeen, parked ? 0u : wait == IdleWait::probe ? rxWakeProbeMs(fPoll.cur) : fPoll.cur, fPoll.base, fPoll.perSecond,
            fPoll.backoffs, fPoll.resets, fPoll.kicks(), (unsigned long long)fPoll.turns,
-           fAudio.bredrLinks() + fAudio.syncLinks() + fLeReady.liveLinks(), mode, __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE));
+           fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks(), mode, __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE));
   qbt_transport_set_poll_state(line);
 }
 
@@ -2181,7 +2156,8 @@ void PianoBluetooth::run()
     if (idle == IdleWait::probe || idle == IdleWait::uart) {
       if (armRxWake()) {
         pollPublish(nowMs, ms != wasMs, idle);
-        waitForWork(seen, idle == IdleWait::probe ? rxWakeProbeMs(ms) : 0u);
+        waitForWork(seen, idle == IdleWait::probe ? rxWakeProbeMs(ms)
+                                                  : idleStatsMs(traffic() != fPublishedTraffic, nowUs(), fNextStats));
       }
       disarmRxWake();
     } else {

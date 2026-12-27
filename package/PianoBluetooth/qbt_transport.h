@@ -15,12 +15,6 @@ struct qbt_transport_ops {
 extern volatile uint32_t qbt_transport_activity[4];
 extern bool qbt_bt_trace_enabled;
 extern bool qbt_bt_wait_baseline;
-/* piano-bt-lemask (docs/drivers/bluetooth.md, "LE link ready"): OR LE Data Length Change and LE PHY Update Complete into the host LE event mask; 0 off, 1 on.
- * The boot argument sets it; root may change it through machdep.piano_bt_lemask (applies to the next LE Set Event Mask). */
-extern volatile uint32_t qbt_bt_lemask;
-/* piano-bt-lerdy (HciH4.h LeReadyAssist): hand the host a no-change LE Data Length Change / PHY Update Complete for an LE link that
- * stalls before GATT; 0 off, 1 on; the boot argument sets it, root may change it through machdep.piano_bt_lerdy. */
-extern volatile uint32_t qbt_bt_lerdy;
 /* piano-bt-scotypes (HciH4.h H4ScoTypesPatcher): the packet types sent in the host's legacy Setup/Accept Synchronous Connection
  * instead of its own (0 = unchanged); the boot argument sets it, root may change it through machdep.piano_bt_scotypes (next call). */
 extern volatile uint32_t qbt_bt_scotypes;

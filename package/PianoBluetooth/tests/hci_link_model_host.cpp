@@ -186,17 +186,16 @@ static void testFramesAndMasks()
   const Packet raw = {1, 1, 0x20, 8, 0x1f, 0x10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
   const Packet patched = {1, 1, 0x20, 8, 0x5f, 0x18, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
   auto mask = raw;
-  CHECK(patchLeEventMask(mask, false) && mask == raw);
-  CHECK(patchLeEventMask(mask, true) && mask == patched);
-  CHECK(patchLeEventMask(mask, true) && mask == patched);
+  CHECK(patchLeEventMask(mask) && mask == patched);
+  CHECK(patchLeEventMask(mask) && mask == patched);
   auto noConnection = raw;
   noConnection[4] &= 0xfe;
   mask = noConnection;
-  CHECK(patchLeEventMask(mask, true) && mask == noConnection);
+  CHECK(patchLeEventMask(mask) && mask == noConnection);
   for (size_t n = 0; n < raw.size(); ++n) {
     Packet prefix(raw.begin(), raw.begin() + n);
     const auto before = prefix;
-    CHECK(!patchLeEventMask(prefix, true) && prefix == before);
+    CHECK(!patchLeEventMask(prefix) && prefix == before);
   }
 
   auto leFeatures = complete(0x2003);
@@ -213,7 +212,7 @@ static void testFramesAndMasks()
                                 command(0x2003), command(0x1003), featureCommand, leFeatures, classicFeatures,
                                 features(), aclLookalike}) {
     auto input = unchanged;
-    CHECK(patchLeEventMask(input, true) && input == unchanged);
+    CHECK(patchLeEventMask(input) && input == unchanged);
   }
   const LeFeatures onlyLength{{0x20}};
   const LeFeatures only2M{{0, 0x01}};

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Offline stock H4 endpoint. Only invented handles and payloads.
+// linkReady's packets and expectations are adapted from yzddmr6/onepluspad-2pro-macos
+// 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/bluetooth/tests/{hci_shim.cpp,h4_att_mtu_replay.cpp}.
 #include "StockH4.h"
 #include "BtTtySession.h"
 #include <algorithm>
@@ -205,24 +207,180 @@ static void replies()
 static void eventMask()
 {
   Port p;
-  const auto mask = [](uint8_t b0, uint8_t b1, uint8_t b5) { return command(0x2001, {b0,b1,0,0,0,b5,0,0}); };
-  CHECK(p.send(mask(31,0,1)) == mask(31,0,0));   // nothing known of the controller yet
+  const auto mask = [](uint8_t b0, uint8_t b1, uint8_t b5, uint8_t b7 = 0) { return command(0x2001, {b0,b1,0,0,0,b5,0,b7}); };
+  const auto counts = [&](uint64_t seen, uint64_t changed, uint64_t from, uint64_t to) {
+    const auto &c = p.endpoint.stats();
+    return c.masks == seen && c.masksPatched == changed && c.maskFrom == from && c.maskTo == to;
+  };
+  CHECK(counts(0, 0, 0, 0));
+  // Nothing known of the controller yet: the two link-ready events, and not the connection event it may not have.
+  CHECK(p.send(mask(31,0,1,0x80)) == mask(0x5f,8,0,0x80));
+  CHECK(counts(1, 1, 0x800001000000001f, 0x800000000000085f));
   p.reply(answer(0x2001));
-  p.reply(answer(0x2003, 0, 1, {0,16,0,0,0,0x65,0,0}));
-  // The controller resets, the host's file does not close and the host does not ask again: what the controller can do stays known.
+  p.reply(answer(0x2003, 0, 1, {0x3f,0x11,0,0,0,0x65,0,0}));
+  uint64_t seen = 1;
+  // The controller resets, the host's file does not close and the host does not ask again: what the controller can do stays known,
+  // and so do the counters.
   for (unsigned i = 0; i < 3; ++i) {
-    CHECK(p.send(mask(31,0,1)) == mask(31,16,0));
+    CHECK(p.send(mask(31,0,1)) == mask(0x5f,0x18,0));
     p.reply(answer(0x2001));
-    CHECK(p.send(mask(29,0,1)) == mask(29,0,0));   // no advertising reports wanted
+    CHECK(p.send(mask(29,0,1)) == mask(0x5d,8,0));   // no advertising reports wanted
     p.reply(answer(0x2001));
+    CHECK(p.send(mask(2,0x10,0)) == mask(2,0x10,0));   // no connections wanted: as the host sent it
+    p.reply(answer(0x2001));
+    seen += 3;
+    CHECK(counts(seen, 1 + 2 * (i + 1), 0x1002, 0x1002));
     if (i) p.reset();
     else p.reply(answer(0x0c03));
   }
-  for (uint8_t responses : {0x08, 0x10}) {
-    p.reply(answer(0x2003, 0, 1, {0,0,0,0,0,responses,0,0}));
-    CHECK(p.send(mask(31,0,1)) == mask(31,0,1));
+  // Only what the controller has: data length changes (feature 5), PHY updates (8 or 11), PAwR (43 or 44).
+  const struct { Bytes features; uint8_t b0, b1, b5; } known[] = {
+    {{0,0,0,0,0,0x08,0,0}, 31, 0, 1}, {{0,0,0,0,0,0x10,0,0}, 31, 0, 1}, {{0x20,0,0,0,0,0,0,0}, 0x5f, 0, 0},
+    {{0,1,0,0,0,0,0,0}, 31, 8, 0}, {{0,8,0,0,0,0,0,0}, 31, 8, 0}, {{0,2,0,0,0,0,0,0}, 31, 0, 0},
+  };
+  for (const auto &k : known) {
+    p.reply(answer(0x2003, 0, 1, k.features));
+    CHECK(p.send(mask(31,0,1)) == mask(k.b0,k.b1,k.b5));
     p.reply(answer(0x2001));
   }
+  // The mask split anywhere, between frames that only look like it. Nothing else changes.
+  const auto before = p.endpoint.stats().masks;
+  p.reply(answer(0x2003, 0, 1, {0x3f,0x11,0,0,0,0x65,0,0}));
+  const auto real = mask(31,0x10,0);
+  Bytes data{kH4Acl,9,0,12,0};
+  data.insert(data.end(), real.begin(), real.end());
+  const Bytes same[] = {command(0x0c01, Bytes(8, 31)), command(0x2001, Bytes(7, 31)), command(0x2001, Bytes(9, 31)), data};
+  for (size_t cut = 0; cut <= real.size(); ++cut) {
+    for (const Bytes &frame : same) {
+      CHECK(p.send(frame) == frame);
+      if (frame[0] == kH4Command) p.reply(answer(le16(&frame[1])));
+    }
+    Bytes wire = p.send(Bytes(real.begin(), real.begin() + cut));
+    if (cut < real.size()) {
+      CHECK(wire.empty());
+      wire = p.send(Bytes(real.begin() + cut, real.end()));
+    }
+    CHECK(wire == mask(0x5f,0x18,0));
+    p.reply(answer(0x2001));
+  }
+  CHECK(p.endpoint.stats().masks == before + real.size() + 1);
+}
+
+static Bytes connection(uint8_t h, uint8_t sub = 1)
+{
+  Bytes b{4,0x3e,uint8_t(sub == 1 ? 19 : 31),sub,0,h,0,0,0,1,2,3,4,5,6};
+  b.resize(3 + b[2]);
+  return b;
+}
+static Bytes remote(uint8_t h, uint8_t f0, uint8_t f1, uint8_t status = 0) { return {4,0x3e,12,4,status,h,0,f0,f1,0,0,0,0,0,0}; }
+static Bytes gone(uint8_t h) { return {4,5,4,0,h,0,0x13}; }
+static Bytes length(uint8_t h) { return {4,0x3e,11,7,h,0,0x1b,0,0x48,1,0x1b,0,0x48,1}; }
+static Bytes phy(uint8_t h) { return {4,0x3e,6,0x0c,0,h,0,1,1}; }
+static Bytes join(std::initializer_list<Bytes> parts)
+{
+  Bytes b;
+  for (const auto &x : parts) b.insert(b.end(), x.begin(), x.end());
+  return b;
+}
+
+// A passive peer: it can do both procedures and starts neither.
+static void linkReady()
+{
+  Port p;
+  const auto synth = [&] { return p.endpoint.stats().readySynth; };
+  const auto from = [&](const Bytes &b) { p.host.clear(); p.reply(b); return p.host; };
+  const Bytes mtu{2,0x40,0x20,7,0,3,0,4,0,2,0x17,0};   // the peer's first data, right behind its features
+  p.reply(answer(0x2003, 0, 1, {0x3f,1,0,0,0,0x65,0,0}));
+
+  // Behind the features and before the data, at once, however the stream and the reader's space are split.
+  const Bytes wire = join({connection(0x40), remote(0x40, 0x20, 1), mtu}),
+              want = join({connection(0x40), remote(0x40, 0x20, 1), length(0x40), phy(0x40), mtu});
+  for (size_t cut = 0; cut <= wire.size(); ++cut) {
+    for (size_t space : {size_t(1), size_t(17), size_t(999)}) {
+      const auto n = synth();
+      p.space = 999999;
+      p.reply(gone(0x40));
+      p.host.clear();
+      Bytes left(wire.begin(), wire.begin() + cut);
+      for (bool second : {false, true}) {
+        if (second) left.insert(left.end(), wire.begin() + cut, wire.end());
+        do {
+          p.space = space;
+          left.erase(left.begin(), left.begin() + p.offer(left.data(), left.size()));
+        } while (!left.empty() || p.endpoint.outputPending());
+      }
+      CHECK(p.host == want && synth() == n + 2 && p.endpoint.leLinks() == 1);
+    }
+  }
+  p.space = 999999;
+  const auto n = synth();
+  CHECK(from(remote(0x40, 0x20, 1)) == remote(0x40, 0x20, 1) && synth() == n);   // once for a link
+
+  // What the controller did report is not reported again, before or after; another link's state is its own.
+  CHECK(p.endpoint.leLinks() == 1);
+  p.reply(connection(0x41, 0x0a));
+  p.reply({4,0x3e,11,7,0x41,0,0xfb,0,0x48,8,0xfb,0,0x48,8});
+  CHECK(from(remote(0x41, 0x20, 1)) == join({remote(0x41, 0x20, 1), phy(0x41)}) && synth() == n + 1);
+  p.reply(connection(0x42, 0x29));
+  p.reply({4,0x3e,6,0x0c,0,0x42,0,2,2});
+  CHECK(from(remote(0x42, 0x20, 1)) == join({remote(0x42, 0x20, 1), length(0x42)}) && synth() == n + 2);
+  CHECK(p.endpoint.leLinks() == 3);
+  const Bytes late{4,0x3e,11,7,0x42,0,0xfb,0,0x48,8,0xfb,0,0x48,8};
+  CHECK(from(late) == late && synth() == n + 2);
+
+  // The peer cannot, its features could not be read, or there is no such link: nothing.
+  p.reply(connection(0x43));
+  for (const Bytes &quiet : {remote(0x43, 1, 0), remote(0x43, 0x20, 1, 0x1a), remote(0x99, 0x20, 1)})
+    CHECK(from(quiet) == quiet && synth() == n + 2);
+  // Nor when the controller cannot.
+  p.reply(answer(0x2003, 0, 1, {0x1f,0,0,0,0,0,0,0}));
+  CHECK(from(remote(0x43, 0x20, 1)) == remote(0x43, 0x20, 1) && synth() == n + 2);
+  p.reply(answer(0x2003, 0, 1, {0x3f,1,0,0,0,0x65,0,0}));
+
+  // A new link on a used handle starts over. A reset forgets the links and keeps the counters.
+  p.reply(gone(0x41));
+  CHECK(p.endpoint.leLinks() == 3);
+  p.reply(gone(0x41));
+  CHECK(p.endpoint.leLinks() == 3);
+  p.reply(connection(0x41));
+  CHECK(from(remote(0x41, 0x20, 1)) == join({remote(0x41, 0x20, 1), length(0x41), phy(0x41)}) && synth() == n + 4);
+  p.reply({4,0x2c,17,0,0x41,0,1,2,3,4,5,6,2,1,0,60,0,60,0,0});
+  CHECK(p.endpoint.leLinks() == 3);
+  p.reply(answer(0x0c03));
+  CHECK(!p.endpoint.leLinks() && synth() == n + 4);
+  CHECK(from(remote(0x42, 0x20, 1)) == remote(0x42, 0x20, 1) && synth() == n + 4);
+  p.reply(connection(0x42));
+  p.reset();
+  CHECK(!p.endpoint.leLinks() && synth() == n + 4);
+}
+
+// The other counters: LE data with the wrong start flag, vendor commands, an advertising set's address sent again.
+static void counters()
+{
+  Port p;
+  const auto &c = p.endpoint.stats();
+  p.reply(connection(7));
+  CHECK(p.send({2,7,0x20,1,0,8}) == Bytes({2,7,0,1,0,8}) && c.pbFixed == 1);
+  CHECK(p.send({2,7,0x10,1,0,8}) == Bytes({2,7,0x10,1,0,8}) && p.send({2,8,0x20,1,0,8}) == Bytes({2,8,0x20,1,0,8}) && c.pbFixed == 1);
+  CHECK(p.send(command(0xfc79)).empty());
+  p.reply();
+  CHECK(p.send(command(0xfdd0, {4,1,0,0,0,0,0,0,0,0,0})) == command(0x2042, Bytes(6)));
+  p.reply(answer(0x2042));
+  CHECK(p.send(command(0x1001)) == command(0x1001));
+  p.reply(answer(0x1001));
+  CHECK(c.vendor == 2 && !c.addressReplays && !c.masks && !c.readySynth);
+  Bytes params(25);
+  params[0] = 3;
+  params[10] = 1;
+  const auto early = command(0x2035, {3,9,8,7,6,5,0xc4});
+  CHECK(p.send(early) == early);
+  p.reply(answer(0x2035, 0x42));
+  CHECK(p.send(command(0x2036, params)) == command(0x2036, params));
+  p.reply(answer(0x2036, 0, 1, {7}));
+  CHECK(p.send() == early && c.addressReplays == 1);
+  p.reply(answer(0x2035));
+  p.reset();
+  CHECK(c.pbFixed == 1 && c.vendor == 2 && c.addressReplays == 1);
 }
 
 // The host uses a random address it has not set, or sets one for an advertising set it has not created.
@@ -532,10 +690,12 @@ int main()
   toggles();
   replies();
   eventMask();
+  linkReady();
+  counters();
   addresses();
   largePackets();
   codec();
   sessions();
   interruptedFile();
-  std::puts("stock_h4_host: 8 groups passed");
+  std::puts("stock_h4_host: 10 groups passed");
 }

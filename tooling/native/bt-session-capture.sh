@@ -63,7 +63,7 @@ export LC_ALL=C
 set +e
 piano_status() {
     /usr/sbin/ioreg -r -c PianoBluetooth -d 1 -l -w0 |
-        /usr/bin/grep -E 'piano-bt-(state|host-ready|h4-le-masks|radio-le-rssi)'
+        /usr/bin/grep -E 'piano-bt-(state|host-ready|h4-le-(mask|ready)|radio-le-rssi)'
 }
 launchd_status() {
     # launchctl indents the job fields with one tab and nested fields with more.
@@ -82,7 +82,7 @@ printf '%s\n' '@@ bootargs'
 /usr/sbin/sysctl -n kern.piano_bootargs | /usr/bin/tr ' ' '\n' |
     /usr/bin/grep -E '^piano-(bt(=|-)|usb-net=|wifi(=|-ps=))'
 printf '%s\n' '@@ sysctl'
-/usr/sbin/sysctl machdep.piano_bt_boot machdep.piano_bt_firmware machdep.piano_bt_lemask machdep.piano_bt_lerdy
+/usr/sbin/sysctl machdep.piano_bt_boot machdep.piano_bt_firmware
 printf '%s\n' '@@ dev'
 /bin/ls -l /dev/cu.BLTH
 printf '%s\n' '@@ pianobt'
@@ -203,7 +203,7 @@ section() {
 }
 export LC_ALL=C
 section /bin/date -u
-section /usr/sbin/sysctl kern.bootsessionuuid machdep.piano_bt_firmware machdep.piano_bt_lemask machdep.piano_bt_lerdy
+section /usr/sbin/sysctl kern.bootsessionuuid machdep.piano_bt_firmware
 section /usr/sbin/ioreg -r -c PianoBluetooth -d 1 -l -w0
 section /usr/bin/pgrep -x bluetoothd
 wifi=$(/usr/sbin/networksetup -listallhardwareports | /usr/bin/awk '/^Hardware Port: Wi-Fi$/ { getline; print $2; exit }')

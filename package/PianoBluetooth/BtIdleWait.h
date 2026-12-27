@@ -20,5 +20,13 @@ inline IdleWait idleWait(bool ready, bool busy, bool attached, bool irq, bool pr
   return proved ? IdleWait::uart : IdleWait::probe;
 }
 
+// How long an idle worker waits: 0 without a time limit. The pump publishes its counters every five seconds while packets move, so
+// what moved after the last time would stay unseen until the next packet; the worker then wakes once more, when they are due.
+inline uint32_t idleStatsMs(bool unpublished, uint64_t nowUs, uint64_t dueUs)
+{
+  if (!unpublished) return 0;
+  return dueUs > nowUs ? uint32_t((dueUs - nowUs + 999) / 1000) : 1;
+}
+
 } // namespace pianobt
 #endif

@@ -5,6 +5,7 @@
 #include "BtHciLinkModel.h"
 #include "BtTtySession.h"
 #include "BtUartRing.h"
+#include "StockH4.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -369,14 +370,16 @@ void testFullDuplexHid()
   std::array<uint8_t, BT_TTY_FIFO> txRing{};
   uint32_t txHead = BT_TTY_FIFO - 2, txQueued = 0;
   bt_tty_fifo_put(txRing.data(), txHead, &txQueued, tx.data(), uint32_t(tx.size()));
-  H4LeMaskPatcher mask;
-  for (uint32_t limit = 5; txQueued; limit = 512) {
+  static StockH4 endpoint;
+  H4LeScanClamp channel;
+  for (uint32_t limit = 5; txQueued || endpoint.ownsTx(); limit = 512) {
     uint8_t chunk[512];
-    const uint32_t count = std::min(txQueued, limit);
-    bt_tty_fifo_get(txRing.data(), &txHead, &txQueued, chunk, count);
-    mask.patch(chunk, count, true, [](const H4LeMaskPatcher::Seen &seen) {
-      CHECK(seen.from == 0x101f && seen.to == 0x185f);
+    const uint32_t count = endpoint.next(chunk, limit, channel, [&](uint8_t *to, uint32_t max) {
+      const uint32_t n = std::min(txQueued, max);
+      bt_tty_fifo_get(txRing.data(), &txHead, &txQueued, to, n);
+      return n;
     });
+    CHECK(count);
     CHECK(portSend(port, chunk, count, 1000, RxService::flush, &service) == kBtOk);
   }
   service.read(BT_TTY_FIFO);
@@ -391,7 +394,8 @@ void testFullDuplexHid()
   }
   tx[4] = 0x5f;
   tx[5] = 0x18;
-  CHECK(wireTx == tx && mask.stats().patched == 1);
+  CHECK(wireTx == tx && endpoint.stats().masksPatched == 1 &&
+        endpoint.stats().maskFrom == 0x101f && endpoint.stats().maskTo == 0x185f);
 
   H4Decoder decoder;
   unsigned keys = 0, moves = 0, ads = 0, hidCredits = 0, audioCredits = 0, voicePackets = 0;

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// The link-ready events, the LE link tracking and the counters are adapted from yzddmr6/onepluspad-2pro-macos
+// 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/bluetooth/ErhaiBtHciShim.h, Copyright (c) 2026 breezeczz and yzddmr6;
+// Origin: breezeczz/UniXNU-caihong 53670d214535f8a69907c4aef3f140197b7024f6 package/PadBluetoothHciShim.inc.
 // Piano's worker-owned stock UART endpoint: what the installed bluetoothd and BlueTool expect of the UART controller of a Mac, over
 // a WCN7860. Protocol references, the values taken from them and their Origin are in NOTICE.md.
 //
@@ -6,6 +9,9 @@
 //     vendor commands are different ones: it is answered here (the version, the settings that are already so, Unknown HCI Command
 //     with the first two parameters) or becomes standard commands (scanning, wide-band speech), whose real status is the answer.
 //   controller -> host: only events need buffering. Data headers and payloads can pass under arbitrary tty backpressure.
+//   LE link ready: bluetoothd holds a new LE link back from GATT until it has seen a data length change and a PHY update, when both
+//     sides can do them. The controller reports neither for a peer that starts neither, so the missing ones follow the peer's
+//     features, with the link's real values (27 octets, 328 us, 1M).
 //   Own commands go out between two host frames, and the host's next frame waits for their answer. The host never sees that answer.
 #pragma once
 #include "HciH4.h"
@@ -34,6 +40,15 @@ class StockH4 {
   bool ownsTx() const { return have_ || ownHave_ || step_ != Idle; }
   bool wireWork() const { return ownHave_ || (!await_ && !watch_ && (step_ != Idle || (need_ && have_ == need_))); }
   bool wideVoice() const { return wideVoice_; }
+  // LE links the controller holds now.
+  unsigned leLinks() const { return leLinks_; }
+  // Since the driver started; a reset of the controller does not clear them.
+  struct Stats {
+    uint64_t masks, masksPatched, maskFrom, maskTo;   // LE Set Event Mask: seen, changed, the last one as sent by the host and here
+    uint64_t readySynth;                              // link-ready events the controller did not send
+    uint64_t pbFixed, vendor, addressReplays;         // LE data starts corrected, vendor commands, advertising addresses set again
+  };
+  const Stats &stats() const { return stats_; }
 
   // The channel-6 filter observes every translated wire command and its real
   // reply. Never borrow a credit from its replay, or swallow a same-opcode
@@ -163,14 +178,17 @@ class StockH4 {
     }
     if (frame_[0] == kH4Acl && (frame_[2] & 0x30) == 0x20) {
       // The start of an LE frame is 00; 10 is BR/EDR's (Vol 4 Part E 5.4.2).
-      const uint16_t h = le16(frame_ + 1) & 0xfff;
-      if (le_[h / 8] & (1u << (h % 8))) frame_[2] &= ~0x20u;
+      if (le_.has(le16(frame_ + 1))) {
+        frame_[2] &= ~0x20u;
+        ++stats_.pbFixed;
+      }
     }
     if (frame_[0] != kH4Command) return true;
     const uint16_t op = le16(frame_ + 1);
     uint8_t *p = frame_ + 4;
     const unsigned n = frame_[3];
     if (op >= 0xfc00 || op == kReadErroneous || op == kWriteErroneous) {
+      ++stats_.vendor;
       if (!vendor(op, p, n, channel)) return false;
       drop();
       return true;
@@ -182,13 +200,13 @@ class StockH4 {
       return true;
     }
     switch (op) {
-    case 0x2001:
-      if (n < 8) break;
-      // Advertising reports of a controller with extended advertising come as Extended Advertising Reports.
-      if ((p[0] & 2) && (features_[1] & 0x10)) p[1] |= 0x10;
-      // LE Enhanced Connection Complete [v2]: the reference measured that a WCN7860, which does not have periodic advertising with
-      // responses, sends the host no LE data any more with this event in the mask.
-      if (!(features_[5] & 0x18)) p[5] &= ~1u;
+    case kOpLeSetEventMask:
+      if (n != 8) break;
+      stats_.maskFrom = uint64_t(le32(p + 4)) << 32 | le32(p);
+      leEventMask(p, featuresKnown_ ? features_ : nullptr);
+      stats_.maskTo = uint64_t(le32(p + 4)) << 32 | le32(p);
+      ++stats_.masks;
+      stats_.masksPatched += stats_.maskTo != stats_.maskFrom;
       break;
     case kRandomAddress:
       if (n >= 6) copy(sentAddress_, p);
@@ -288,16 +306,13 @@ class StockH4 {
   }
   void observeLink()
   {
-    if (rx_[1] == 0x3e && buffered_ >= 7 && !rx_[4] &&
-        (rx_[3] == 1 || rx_[3] == 0x0a || rx_[3] == 0x29)) {
-      const unsigned h = le16(rx_ + 5) & 0xfff;
-      le_[h / 8] |= 1u << (h % 8);
-    }
+    if (rx_[1] == 0x3e) return leEvent();
     if (buffered_ < 7 || rx_[3]) return;
     const uint16_t h = le16(rx_ + 4) & 0xfff;
+    // A handle that is gone, or that a BR/EDR or synchronous link has now, is no LE link.
+    if ((rx_[1] == 5 || rx_[1] == 3 || rx_[1] == 0x2c) && le_.clear(h)) --leLinks_;
     if (rx_[1] == 5) {
       if (auto *v = findVoice(h)) *v = {};
-      le_[h / 8] &= ~(1u << (h % 8));
     } else if (rx_[1] == 3 && buffered_ >= 14 && rx_[12] == 1) {
       Voice *v = findVoice(h);
       if (!v) for (auto &slot : links_) if (!slot.valid) { v = &slot; break; }
@@ -305,6 +320,57 @@ class StockH4 {
       *v = {true, false, h, {}};
       copy(v->peer, rx_ + 6);
     }
+  }
+  // One bit for each of the 4096 connection handles.
+  struct Handles {
+    uint8_t bits[4096 / 8];
+    bool has(uint16_t h) const { return bits[(h & 0xfff) / 8] & 1u << (h % 8); }
+    bool set(uint16_t h)     // true when it was not set
+    {
+      const bool had = has(h);
+      bits[(h & 0xfff) / 8] |= 1u << (h % 8);
+      return !had;
+    }
+    bool clear(uint16_t h)   // true when it was set
+    {
+      const bool had = has(h);
+      bits[(h & 0xfff) / 8] &= ~(1u << (h % 8));
+      return had;
+    }
+  };
+  // An LE Meta event: the links there are, and which of them have had their data length change and PHY update.
+  void leEvent()
+  {
+    const uint8_t sub = rx_[3];
+    if ((sub == 0x01 || sub == 0x0a || sub == 0x29) && buffered_ >= 7 && !rx_[4]) {   // LE (Enhanced) Connection Complete
+      const uint16_t h = le16(rx_ + 5);
+      leLinks_ += le_.set(h);
+      length_.clear(h);
+      phy_.clear(h);
+    } else if (sub == 0x04 && buffered_ == 15 && !rx_[4] && le_.has(le16(rx_ + 5))) {   // LE Read Remote Features Complete
+      const uint8_t lo = rx_[5], hi = rx_[6] & 0x0f;
+      const uint16_t h = le16(rx_ + 5);
+      const bool length = (rx_[7] & 0x20) && (!featuresKnown_ || (features_[0] & 0x20));
+      const bool phy = (rx_[8] & 0x01) && (!featuresKnown_ || (features_[1] & 0x09));
+      if (length && length_.set(h)) {
+        const uint8_t e[] = {kH4Event, 0x3e, 0x0b, 0x07, lo, hi, 0x1b, 0, 0x48, 0x01, 0x1b, 0, 0x48, 0x01};   // 27 octets, 328 us
+        synthesize(e, sizeof e);
+      }
+      if (phy && phy_.set(h)) {
+        const uint8_t e[] = {kH4Event, 0x3e, 0x06, 0x0c, 0, lo, hi, 0x01, 0x01};   // 1M both ways
+        synthesize(e, sizeof e);
+      }
+    } else if (sub == 0x07 && buffered_ == 14) {             // LE Data Length Change
+      length_.set(le16(rx_ + 4));
+    } else if (sub == 0x0c && buffered_ == 9 && !rx_[4]) {   // LE PHY Update Complete
+      phy_.set(le16(rx_ + 5));
+    }
+  }
+  // Behind the event in rx_, so that nothing of the controller's can come between the two.
+  void synthesize(const uint8_t *event, unsigned n)
+  {
+    for (unsigned i = 0; i < n; ++i) rx_[buffered_++] = event[i];
+    ++stats_.readySynth;
   }
   // Does the controller itself code mSBC for a synchronous link? Read Local Supported Codecs [v1] lists codecs, [v2] adds the
   // transports: ACL, SCO/eSCO, CIS, BIS in bits 0..3. A CIS codec cannot establish HFP.
@@ -508,7 +574,8 @@ class StockH4 {
   void restart()
   {
     for (auto &v : links_) v = {};
-    for (auto &b : le_) b = 0;
+    le_ = length_ = phy_ = {};
+    leLinks_ = 0;
     for (auto &e : early_) e = {};
     step_ = then_ = Idle;
     await_ = watch_ = 0;
@@ -536,6 +603,7 @@ class StockH4 {
         if (buffered_ < 15) break;
         rx_[11] &= ~0x20u; // LE bit 37, subrating
         for (unsigned i = 0; i < 8; ++i) features_[i] = rx_[7 + i];
+        featuresKnown_ = true;
         break;
       case 0x100b: case 0x100d:
         if (buffered_ >= 8) codecs(op);
@@ -563,6 +631,7 @@ class StockH4 {
       heldHave_ = buffered_;
       buffered_ = 0;
       step_ = SetAddress;
+      ++stats_.addressReplays;
     }
   }
 
@@ -572,7 +641,9 @@ class StockH4 {
   unsigned header_ = 0, buffered_ = 0, delivered_ = 0, payload_ = 0, local_ = 0, heldHave_ = 0;
 
   Voice links_[16] = {};
-  uint8_t le_[4096 / 8] = {};
+  Handles le_ = {}, length_ = {}, phy_ = {};
+  unsigned leLinks_ = 0;
+  Stats stats_ = {};
   bool wideVoice_ = false;
   enum Codec : uint8_t { Unasked, NoMsbc, Msbc } codec_ = Unasked;
   struct Wide {
@@ -582,6 +653,7 @@ class StockH4 {
   } wide_ = {};
 
   uint8_t features_[8] = {};
+  bool featuresKnown_ = false;
   uint8_t address_[6] = {}, sentAddress_[6] = {}, spare_[6] = {};   // all zero, as the rest: 64 KiB of zero fill, not of the file
   bool addressKnown_ = false, addressSet_ = false, addressTried_ = false;
   Early early_[16] = {};

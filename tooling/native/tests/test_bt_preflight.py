@@ -35,13 +35,13 @@ def mock_reads(counter, daemon):
         "/usr/bin/sw_vers": "ProductName:\tmacOS\nBuildVersion:\t26C5035r",
         "/usr/sbin/sysctl kern.bootsessionuuid": "kern.bootsessionuuid: 11111111-2222-3333-4444-555555555555",
         "/usr/sbin/sysctl -n kern.piano_bootargs": "piano-usb-net=1 piano-wifi=8 piano-bt=5 piano-bt-delay=60",
-        "/usr/sbin/sysctl machdep.piano_bt_boot machdep.piano_bt_firmware machdep.piano_bt_lemask machdep.piano_bt_lerdy": (
-            "machdep.piano_bt_boot: 0\nmachdep.piano_bt_firmware: Test firmware\n"
-            "machdep.piano_bt_lemask: 1\nmachdep.piano_bt_lerdy: 0"
+        "/usr/sbin/sysctl machdep.piano_bt_boot machdep.piano_bt_firmware": (
+            "machdep.piano_bt_boot: 0\nmachdep.piano_bt_firmware: Test firmware"
         ),
         "/bin/ls -l /dev/cu.BLTH": "crw------- 1 root wheel 0x16000000 Jan  1 01:00 /dev/cu.BLTH",
         "/usr/sbin/ioreg -r -c PianoBluetooth -d 1 -l -w0": (
-            f'    "piano-bt-host-ready" = Yes\n    "piano-bt-h4-le-masks-patched" = {counter}'
+            f'    "piano-bt-host-ready" = Yes\n    "piano-bt-h4-le-masks-patched" = {counter}\n'
+            '    "piano-bt-h4-le-mask-to" = 6239\n    "piano-bt-h4-le-ready-synth" = 2'
         ),
         "/usr/sbin/ioreg -r -c IOBluetoothHCIController -d 1 -w0": (
             "+-o IOBluetoothHCIController  <class IOBluetoothHCIController, registered, matched, active>"
@@ -166,6 +166,9 @@ class PreflightTests(unittest.TestCase):
         self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=ready elapsed_seconds=[1-8] wait_seconds=8\n")
         self.assertNotIn("spawn scheduled", data)
         self.assertIn('"piano-bt-h4-le-masks-patched" = 2', data)
+        self.assertIn('"piano-bt-h4-le-mask-to" = 6239', data)
+        self.assertIn('"piano-bt-h4-le-ready-synth" = 2', data)
+        self.assertNotIn("machdep.piano_bt_le", data)
 
     def test_wait_timeout_still_captures(self):
         result = self.capture("stuck", "--wait-seconds", "1")
