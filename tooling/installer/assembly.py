@@ -110,7 +110,8 @@ def collection(output, kernelcache, reader, known):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     os.environ['PIANO_FWSET'] = known['short_name']   # firmware.py checks the images against this set
-    env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1')
+    # The link also lists its symbols for a developer, with llvm-nm, which the environment does not carry.
+    env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1', LLVM_NM='true')
     support['link'](output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(groups, 'release\nprebuilt'), env)
     return output / 'collection/kernelcollection.bin'
 
