@@ -6,16 +6,16 @@
 // +0x1c.., B at +0x28..; enable +0 bit 0), applied to the blended picture before the gamma block, latched with the frame by
 // CTL_DSPP_n_FLUSH bit 4 + CTL_FLUSH bit 29. Both halves of the panel (LM0 -> DSPP0, LM1 -> DSPP1) get the same matrix.
 //
-// What macOS sends (IOMobileFramebufferLegacy, the 27.0.1 ABI's slots 343 and 307; NativeGopDisplay forwards both with
-// piano-dpu-pcc=1, after logging their raw bytes: B1d-0):
+// What macOS sends (IOMobileFramebufferLegacy, the 27.0.1 ABI's slot 343 and ColorSync's set_block; NativeGopDisplay
+// forwards both with piano-dpu-pcc=1):
 //   swap_set_color_matrix(IOMFBColorFixedMatrix *, IOMFBColorMatrixFunction, unsigned): the matrix is taken to be 3x3 64-bit
 //     S31.32 words, row-major [output][input], 1.0 = 1 << 32: the layout Asahi Linux's DCP driver (GPL-2.0 OR MIT, read for the fact)
 //     sends for the same-named type to Apple's display firmware (iomfb_set_matrix_req, identity 1 << 32 on the diagonal). Each
 //     word's sign is accepted as two's complement or as sign-magnitude (DRM's CTM convention, which that driver passes through),
 //     whichever puts it within the PCC's +-4; a word that is neither refuses the matrix. One matrix is kept per function (the
 //     second argument, < 16), and the PCC gets their product (in function order): Night Shift and a colour filter both apply.
-//   set_gamma_table(IOMFBGammaTable *): taken to be 3 channels of (1 word + 256 32-bit entries), 0xc0c bytes, the iOS gamma table
-//     open-source night-light tools wrote (GammaThingy's data[j + 0x001/0x102/0x203]); fitted only with piano-dpu-pcc=2. Three
+//   set_block 0x34, the ICC curve, decoded by GopColorBlock.h into 3 channels of (1 word + 256 32-bit entries), 771 words, the iOS
+//     gamma table layout open-source night-light tools wrote (GammaThingy's data[j + 0x001/0x102/0x203]). Three
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
 // The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma); the PCC works on the encoded values. A
 // diagonal is exact there: d in linear light is d^(1/2.2) encoded, which encodeDiagonal applies (piano-dpu-pcc-encode=0: as sent).

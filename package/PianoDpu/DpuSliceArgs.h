@@ -90,7 +90,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.nightShift = argNumber("native-gop-display-night-shift", 1, 0, UINT32_MAX) == 1;
   // Both sources share the worker's composed program. Keep the standalone
   // writer off whenever Night Shift owns DSPP0/1, including during startup.
-  args.profileLevel = argNumber("piano-dpu-pcc", args.nightShift ? 1u : 0u, 0, 2);
+  args.profileLevel = argNumber("piano-dpu-pcc", args.nightShift ? 1u : 0u, 0, 1);
   args.pcc = args.nightShift ? 0 : args.profileLevel;
   // Light sleep retains the running bonded video path (the lit y12o
   // recovery). Keep the explicit M5 profile's trace and engine selection.

@@ -27,9 +27,10 @@ int main()
   const auto a = startup({});
   CHECK(a.panel && !a.panelEngines && !a.panelTrace && a.panelMode == 1);
   CHECK(a.profileLevel == 1 && !a.pcc && a.nightShift);
-  for (unsigned level : {0u, 1u, 2u})
+  for (unsigned given : {0u, 1u, 2u})   // level 2 read macOS's unsized gamma table: it is 1 now
     for (unsigned night : {0u, 1u}) {
-      const auto c = startup({{"piano-dpu-pcc", level}, {"native-gop-display-night-shift", night}});
+      const unsigned level = given ? 1 : 0;
+      const auto c = startup({{"piano-dpu-pcc", given}, {"native-gop-display-night-shift", night}});
       CHECK(c.profileLevel == level && c.pcc == (night ? 0 : level) && c.nightShift == bool(night));
     }
   CHECK(a.nativeRefresh && a.presentationRefresh && !a.idleRefusal() && a.idleRefusal(true));

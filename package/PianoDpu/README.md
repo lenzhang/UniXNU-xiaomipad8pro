@@ -23,7 +23,7 @@ flips for NativeGopDisplay (`piano-dpu-flip=4` by default).
   `DpuClean.h`), then only what is not write-combined. The flip summary and `machdep.piano_dpu_snapshot` report the clean counters.
   See [the clean policy](../../docs/drivers/dpu-m2-analysis.md#one-walk-for-each-generation-k27-0174).
 - Writing slices, each inert without its own argument (and all on top of `piano-dpu` >= 1): `piano-dpu-refresh=plan|60|120|auto`
-  (B1c: 120 <-> 60 Hz by the vertical front porch, verified, reverted on an anomaly, an idle policy), `piano-dpu-pcc=1|2` (B1d: Night
+  (B1c: 120 <-> 60 Hz by the vertical front porch, verified, reverted on an anomaly, an idle policy), `piano-dpu-pcc=1` (B1d: Night
   Light in the DSPPs' PCC from macOS's colour matrices), `piano-dpu-panel=1` (B1e: the panel's light sleep with display sleep over the
   DSI command FIFO, master-first shared CTL handoff). One thread, its own page maps and a store guard that cannot reach TLMM.
 

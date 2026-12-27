@@ -23,8 +23,8 @@
 //     PCC equivalent: counted, logged, ignored.
 //   - the curve is the sub-type word + 163 s15Fixed16 samples ((0x290 - 4) / 4): one TRC ramp. The 771-word IOMFBGammaTable
 //     layout DpuPcc.h's fitGamma reads (3 channels of 1 header word + 256 entries) is built by linear interpolation over the
-//     samples, the same ramp in all three channels, and handed to PianoDpuGammaTable exactly as set_gamma_table hands its
-//     table: only piano-dpu-pcc=2 fits it, and only three scaled-copy ramps (a white point) become a PCC diagonal - a real
+//     samples, the same ramp in all three channels, and handed to PianoDpuGammaTable: only three
+//     scaled-copy ramps (a white point) become a PCC diagonal - a real
 //     tone curve is refused there (the DPU's gamma block is not built; dpu.md §4.4).
 // A payload that does not decode (a length, sub-type, range or monotonicity violation) is kIOReturnBadArgument: a wrong
 // guess about the layout fails closed, never applied.

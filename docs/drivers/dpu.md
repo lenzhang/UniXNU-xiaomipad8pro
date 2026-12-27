@@ -221,7 +221,8 @@ the DSI shadow offsets are confirmed by B1a's raw `timing words`.
 +0x10/+0x14/+0x18, input G at +0x1c/+0x20/+0x24, and input B at +0x28/+0x2c/+0x30. Enable is +0 bit 0.
 CTL_DSPP0/1_FLUSH bit 4 and CTL_FLUSH bit 29 latch the words with the frame. A warm white point can use a diagonal
 (e.g. 3400 K ≈ 1.0, 0.73, 0.45). macOS reaches the display through IOMFB's `swap_set_color_matrix` (slot
-343) and `set_gamma_table` (slot 307), both stubs in NativeGopDisplay unless `piano-dpu-pcc` is given.
+343), a stub in NativeGopDisplay unless `piano-dpu-pcc` is given, and ColorSync's ICC blocks. `set_gamma_table` (slot 307)
+stays a stub: its table is opaque and unsized, so no driver reads it.
 A per-channel linear gamma ramp maps onto a PCC diagonal. A non-linear one needs GC v2 via REGDMA.
 Re-applied at display-on; no CPU cost per frame. Needs the DSPP in ABL's path (B1a reads the PCC/GC enables; LM n → DSPP n is the
 catalog's wiring). *Implemented* (`DpuPcc.h`): the matrix decoded as S31.32 (each negative word read as two's complement or as
@@ -229,7 +230,7 @@ sign-magnitude, whichever is within ±4; else refused), one per IOMFBColorMatrix
 linear light (where a display pipeline applies it) to the encoded values the PCC sees, d → d^(1/2.2) from a 257-entry table (no
 floating point; `piano-dpu-pcc-encode=0` sends it as is), any other matrix is applied as sent and logged as an approximation;
 negative coefficients clamped to 0 (msm drops the sign when it converts a CTM, so the PCC's negative encoding is unproven;
-`piano-dpu-pcc-negative=1` sends two's complement). With `piano-dpu-pcc=2` a gamma table whose three ramps are scaled copies
+`piano-dpu-pcc-negative=1` sends two's complement). An ICC curve block whose three ramps are scaled copies
 (within 2 %) becomes the diagonal of their scales. The stores: every DSPP of the path the same, the nine words then the enable,
 CTL_DSPP_n_FLUSH bit 4, CTL_FLUSH bit 29, the latch (60 ms) and a read-back. At the start the PCC as found (the identity, normally)
 is written once: the write path checked with no visible change; a found non-identity matrix is kept as the base, macOS's applied
@@ -393,7 +394,7 @@ request and wakes the slices' thread):
 | `PianoDpuSwap` | NativeGopDisplay's `program_hardware_gated`, each frame shown (`piano-dpu-refresh=auto`) | none |
 | `PianoDpuMode` | NativeGopDisplay startup, synchronously (`piano-dpu-modes=1`, `=120` or `=144`) | p1 = configured fixed rate, p2 = optional `unsigned *` for the verified rate |
 | `PianoDpuColorMatrix` | NativeGopDisplay's `swap_set_color_matrix`, each new matrix of a function (`piano-dpu-pcc`) | p1 = the 72 bytes, p2 = the function, p3 = the third argument |
-| `PianoDpuGammaTable` | NativeGopDisplay's `set_gamma_table`, each new table (`piano-dpu-pcc`) | p1 = the words, p2 = 771 with `piano-dpu-pcc=2`, else 0 (logged only) |
+| `PianoDpuGammaTable` | NativeGopDisplay's `set_block` 0x34, the decoded ICC curve | p1 = the words, p2 = 771 |
 | `PianoDpuPanel` | NativeGopDisplay's copy worker, synchronously, outside the display gate (`piano-dpu-panel=1`) | p1 = on |
 
 Properties include `piano-dpu-refresh-hz`, `piano-dpu-panel` (`awake`/`asleep`/`fault`) and `piano-dpu-pcc` (the diagonal in thousandths).
@@ -428,7 +429,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
-| `piano-dpu-pcc=1\|2` | 0 | B1d: 1 the PCC as found written once, then macOS's colour matrices (NativeGopDisplay logs and forwards `swap_set_color_matrix` and `set_gamma_table`); 2 also fits gamma tables (reads 0xc0c bytes) |
+| `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once, then macOS's colour matrices and the ICC blocks (NativeGopDisplay logs and forwards `swap_set_color_matrix` and `set_block`) |
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
 | `piano-dpu-pcc-encode=0`, `piano-dpu-pcc-negative=1` | 1, 0 | a diagonal as sent (default: linear → encoded); negative coefficients as two's complement (default: clamped) |
 | `piano-dpu-pcc-test=R,G,B` | none | a test diagonal in thousandths written as the PCC's values after the start (0..4000 each) |
@@ -684,13 +685,11 @@ PianoDpu: pcc: matrix call 1: function F arg 0x..: (the same words): taken
 PianoDpu: pcc: macOS's matrices [1000 0 0 | 0 9.. 0 | 0 0 7..] (thousandths, [output][input])
 PianoDpu: pcc: macOS's matrices -> dspp mask 3: ok; latched in ... us, 23 stores ...
 ... or:
-NativeGopDisplay: set_gamma_table #1 (call N): ........ (16 words)
-PianoDpu: pcc: gamma call 1: 0 words: piano-dpu-pcc=1: logged only (worst deviation from scaled ramps 0/1000)
+PianoDpu: pcc: gamma call 1: 771 words: ok (worst deviation from scaled ramps N/1000)
 ```
 The point is the raw bytes: the identity must read as `0000000100000000` on the diagonal (S31.32) for the matrix path; any other
 shape (32-bit words, 16.16, a header) is reported and DpuPcc.h's decoder follows it. Night Shift's matrix (if it comes this way) should
-be a diagonal with R ≈ 1000; the panel then warms on both halves equally. For the gamma path, the 16 words show the header and the
-scale: the next image is `piano-dpu-pcc=2` (the fit: `pcc: gamma call N: 771 words: ok (worst deviation ... /1000)`). `matrix call
+be a diagonal with R ≈ 1000; the panel then warms on both halves equally. The gamma line belongs to an ICC curve block. `matrix call
 ...: a word is outside +-4.0 read either way` means the layout is not S31.32.
 
 **d1** (a visible tint without macOS): the identity line, then `pcc: test (piano-dpu-pcc-test) [1000 0 0 | 0 1000 0 | 0 0 500]` and
