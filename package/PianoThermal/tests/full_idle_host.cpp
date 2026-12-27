@@ -6,7 +6,7 @@
 #pragma clang diagnostic ignored "-Wreturn-type"
 #pragma clang diagnostic ignored "-Wunused-function"
 #define main schedutilHostMain
-#include <schedutil_host.cpp>
+#include <tests/schedutil_host.cpp>
 #undef main
 #pragma clang diagnostic pop
 
@@ -68,6 +68,22 @@ void migration()
   switchAt(6, 103000, second, idle);
 }
 
+void saturation()
+{
+  // A migrated hot thread can saturate even with no time on this core yet.
+  const auto full = kUtilOne;
+  ThreadLoad hot{300000, full, full / 4, 0};
+  perfcontrol_thread_data task{7, &hot};
+  auto &ds = scheduler.domains[1];
+  switchAt(7, 300000, idle, task);
+  EXPECT(ds.current == 3);
+  switchAt(7, 300200, task, idle);
+  EXPECT(ds.current == 3 && !scheduler.cores[7].interactiveFloor(nowUs, halfLife));
+  EXPECT(schedTarget(scheduler, ds, ds.policy, nowUs + halfLife) < 3);
+  switchAt(7, 300200 + 10 * halfLife, idle, idle);
+  EXPECT(ds.current == 0);
+}
+
 void accounting()
 {
   auto &ds = scheduler.domains[1];
@@ -102,6 +118,7 @@ int main()
   setup();
   handoff();
   migration();
+  saturation();
   accounting();
   unregisterPerfcontrol(scheduler);
   std::printf("full idle scheduler: %u expectations, %u failures\n", expectations, failed);
