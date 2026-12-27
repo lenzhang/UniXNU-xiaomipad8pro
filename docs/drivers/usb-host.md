@@ -1,14 +1,58 @@
 # USB host / OTG and the Type-C port: PianoUsbHost
 
-## Status as of 2026-11-27
+## The port's owner (2026-12-27; host-tested, not yet run on the tablet)
 
-**USB host / OTG has passed an empty-port RAM loan.** The `v131y12v-usb-phaseu-u3b` A2 loan serviced xHCI events and returned to
-PianoDwc3 on the same boot. Real HID, storage and hub traffic, sourced VBUS and both plug orientations still require attended
-qualification. The native live loan currently uses USB 2. [Fix-image gate](#fix-image-gate) · [Hardware backlog, B7](../BACKLOG-hardware.md#2-backlog-b1b15)
+`package/PianoUsbHost` owns the USB-C port: one driver, one thread. It hears the DSP's port notifications and the connector status PianoPower
+commits, and nothing else acts on the port. The structure is that of the OnePlus Pad 2 Pro port (`package/PianoUsbHost/UPSTREAM`), on
+this board's DIO4485, eUSB2 repeater, rails and notification layout.
 
-**USB device-mode debug works on installed v13.1y12q.** The USB-C console, root shell and SSH work. TX flow control is on by
-default and was active on the November 27 disk check. The same day's `v131y12t-qual1` RAM check passed 66/66 exact transfers
-with zero driver drops. [Installed boot](../results-2026-11-27.md#installed-boot) · [RAM qualification](../results-2026-11-27.md#ram-qualification)
+```
+DSP ── port notification, UCSI status ──> PianoPower ──> PianoUsbHost's thread, one pass:
+        1. the DIO4485 is set for what the pins carry, then the firmware gets its answer
+        2. a USB session that uses lanes the display needs ends
+        3. the display's pass (PianoDp): it trains, stops or leaves its link
+        4. a sleeping port answers the power tree
+        5. the USB session: starts, goes on, ends
+```
+
+| Question | Answer |
+|---|---|
+| When is the tablet the host? | While the partner is a peripheral, a hub or a dock (UCSI partner type 2 or 4), whoever powers the bus. No time limit. |
+| When does a session end? | At an unplug that UCSI confirms, at a data-role change, or when the display takes the lanes USB 3 uses. The gadget is back on the same cable when the partner is a computer again. |
+| Who has the PHY? | The port's thread. USB 3 and a two-lane display share it with one lane map; for four display lanes USB runs at high speed. PianoDp gets it in its pass only (`package/include/PianoUsbcPort.h`). |
+| What does the firmware wait for? | Its answer (`0x15`) goes out once the switch is set. PianoPower does not answer on its own while a driver has claimed the route. |
+| Busy gadget? | The hand-off waits for the gadget's transfers. One that does not end costs no replug: the port asks again. |
+| Unplug during a transfer? | The nub terminates, Apple's `stop()` runs on a helper thread, the controller is halted with confirmation, then PianoDwc3 takes it back. If Apple's stack does not finish, no further session starts in this boot. |
+| Sleep? | Display first, then the port's acknowledgement, then PianoDwc3 (its power parent) stops the PHY's clocks. The session stays. At the wake the controller starts afresh (PianoXhciHost, slot 260) and Apple's stack enumerates its devices again. |
+| Interrupt 0? | One path (`NubInterrupt.h`) through every registration by Apple's driver and through two sessions. |
+| Isochronous completion? | PianoXhciHost slot 395 hands interrupter 0's work on (`data/usb-xhci/README.md`). |
+| VBUS? | The DSP's firmware sources it. This driver writes nothing to the charger. |
+
+Boot arguments: `piano-usbhost` (0 leaves the driver out). `piano-usbhost-handoff`, `piano-usb-handoff` and `piano-usb-smmu` still select
+PianoDwc3's side of the hand-off and its map; their defaults are the working ones. The levels, survey, loan timer, strict gate, source lease and
+the `machdep.piano_usbc` host switches of the sections below are gone.
+
+What it leaves for a report: `ioreg -rc PianoUsbHost` shows `piano-usbhost-port` and `piano-usbhost-last-loan`.
+
+Host tests: `python3 scripts/ci/self-tests.py --only package/PianoUsbHost/tests/`. `tests/run-port-replay-host.sh` runs the real driver and its
+thread on a stand-in port, hub and Apple stack: a dock with a display in both orientations, a busy gadget, role and lane changes on the
+same cable, an unplug during a transfer, a stack that hangs, sleep and wake, interrupt 0, a switch that fails, a dock plugged at boot.
+
+### Observations on the tablet
+
+For the image that carries this driver, PianoXhciHost, PianoDwc3, PianoPower and PianoDp together. Each needs the lines of
+`log show --predicate 'sender CONTAINS "PianoUsbHost"'` (or the boot log) and the two properties above.
+
+| # | Do | Pass | Stop | Missing input |
+|---:|---|---|---|---|
+| 1 | A USB 3 drive on a C-to-A adapter, both plug orientations | it mounts; `piano-usbhost-port` shows USB 3; a 1 GB read completes | a reset of the tablet, an SMMU fault line | an adapter that carries SuperSpeed |
+| 2 | A powered dock with a display, a drive and Ethernet | picture, drive and network together, the battery charges | the display's link retrains again and again | a dock with pin assignment D |
+| 3 | Observation 2, then sleep 5 min and wake | picture, drive and network come back without a replug | the wake takes over 10 s, or the port stays dark | - |
+| 4 | Unplug the drive during a copy, plug the Mac's cable in | the copy fails on its own; the debug console answers within 5 s | `Apple's stack did NOT stop` line | - |
+| 5 | A phone or laptop that swaps the data role on the same cable, five times | each swap starts or ends the session; the last state works | the gadget does not come back | a partner that does role swaps |
+| 6 | Two hours with a keyboard on the port | it still types | the session ends without an unplug | - |
+| 7 | A USB sound card, 10 min of playback | no stop | sound ends after about a second (isochronous completion) | a USB audio class device |
+| 8 | Nothing on the port, asleep for an hour | the battery loses no more than before this change | - | a baseline of the same image without a cable |
 
 ## Ports suspended under their devices: the port power hold (2026-12-13; host-tested, not yet run with a device)
 
@@ -44,92 +88,10 @@ without a port below it in the power plane (a hub's device may count no active c
 general alternative, a platform expert that builds Apple's power tree, changes the kernel and every driver's place in the
 plane; it stays a separate item.
 
-## The source lease follows the firmware's VBUS (2026-12-06; host-tested)
+## Original design and bring-up (2026-11-11 to 2026-11-27, history)
 
-A UFP partner we power (an OTG adapter, a bus-powered hub) needs a source lease from PianoPower before PianoUsbHost releases
-the gadget. On 12-06 (pad2, w49-r5u7b) the lease never came: it waited for the SC8541 reverse gate, which arms only on the
-firmware's OTG boost status (0x200d) and verifies on its OTG gate status (0x200e), and piano's firmware reports neither for
-ordinary OTG while it sources the bus itself (5.08 V, 137 mA). The 10 s admission budget expired and the hand-off was not
-tried again until an unplug.
-
-Now PianoPower grants the permit from the firmware-sourced VBUS (`package/PianoPower/FirmwareSource.h`): the PMIC Type-C block
-attached with the partner's Rd and no Rp, no VBUS error; firmware plug-in 1, sink/source 2, a UFP Type-C mode (5 Rd, 0 Rd + Ra),
-the bus 4.75-5.5 V and at most 1500 mA, LPD dry and no wet notification; the hotter connector thermistor below 60 C (55 C
-release); fresh gauges, no alert, charging settled, own-bus guard, board ACK and a fresh connected-source UCSI contract.
-Readings must be 2.5 s fresh to admit and 6 s fresh to hold; a measured loss (out of range, wet, hot, detach) drops the permit
-at once and the loan returns to device mode. The SC8541 is not written on this path; `piano-power-reverse-vbus=1` keeps only
-our own SC8541 gate (unchanged; it never arms without the boost status). There is no switch: the permit is on whenever the
-charging policy, writes, board configuration, UCSI and the own-bus guard are (`machdep.piano_usbc.source=0` still refuses
-source hosts at run time). A failed admission is retried after 5 s, twice per connection (`PortRole.h`). PianoPower logs
-each charger notification (`mca: notification id N data X`), so a boot shows whether notification 10 arrives.
-
-## Dock concurrency: the connector arbiter and live switches (stage C0, 2026-11-29; host-tested only)
-
-A USB-C dock should give USB 2 host, DisplayPort and charging at once, switched at run time on one image. PianoPower (the sole UCSI
-owner and the PAN receiver) is the connector arbiter: `package/include/PianoUsbcArbiter.h` publishes one connector plan per connector
-epoch (partner, power and data role, PAN mux/pin/orientation/HPD, per-function admitted/held, the lease word) and holds the live
-switches. The board lease word (`PianoUsbComboLease.h`) gains a USB2HOST bit: the UTMI host locks PIPE=UTMI, coexists with 4-lane DP
-(pin C/E) and 2-lane DP, and excludes a USB3 route. A failure in one holder marks only its own function held; only an epoch change (a
-committed detach, partner or power-direction change, a DSP generation change, channel loss) ends both.
-
-What changed for this driver: the strict gate admits PAN mux 1, 2 and 3 (mux 2 removes only the SS lanes); a PAN the arbiter
-committed to the current epoch admits without the 30 s receipt age; a live loan's route is generation + epoch + power direction +
-orientation (a mux change after the USB start re-plans, it does not end the loan); the loan holds the USB2HOST bit from before
-PianoDwc3's release to the device reclaim.
-
-Live root sysctls (`machdep.piano_usbc.<name>`; -1 = the boot value, i.e. today's behaviour; tool: `tooling/native/piano-usbc`):
-
-| Switch | Values | Boot value it replaces |
-|---|---|---|
-| `host` | 0 off, 1 bounded loan, 2 attach-scoped (renewed while the partner stays) | 1 when `piano-usbhost-handoff` is booted |
-| `host_deadline_s` | 1..3600 | `piano-usbhost-back` |
-| `strict` | 0/1 (forced 1 while `source` can be used) | `piano-usbhost-strict-gate` |
-| `sinkhost` | 0/1 | `piano-usbhost-sinkhost` |
-| `repeater` | 0/1, latched per loan | `piano-usbhost-repeater` |
-| `source` | 0/1 (needs the strict probed A2 profile at boot) | 1 |
-| `drswap` | 0/1 (stored; the DR-swap broker is stage C1) | `piano-usbhost-uor` |
-| `dp` | 0 off, 1 AUX+DPCD+EDID, 2 + training, 3 + stream | 2, or 3 with `piano-dp-stream` |
-| `lanes` | 0 any, 4 C/E only, 2 D/F only (an admission policy) | 0 |
-| `dio_usb` | 0/1: DIO4485 USB pair kept on in pin C/E | 1 (Linux's current fsa4480 values) |
-| `lease_s` | 0 no timer, 1..3600: without a renewal the function switches read 0 | 0 |
-| `renew`, `reset` | write 1 | - |
-| `state` | read: the plan, the leases and every switch on one line | - |
-
-Structural parts stay boot-only: the KC (`PIANO_KEXT_PROFILE=usbhost-a2`), `piano-usbhost=4 -handoff=6 -a2=1 -smmu=2 -qmp-init=1`, PianoDwc3's
-hand-off, `piano-dp=2 piano-dp-train=1 piano-dp-live=1`, the DP stream structure and the DPU display profile. The DP live/stream
-profiles no longer exclude `piano-usb=2`, a host loan, UOR or `piano-sleep=1`: on a boot with sleep, DP is admitted only while
-`pmset disablesleep 1` holds (the root domain's `SleepDisabled`). Host tests: `package/PianoPower/tests/arbiter_host.cpp`,
-`tests/b7_loan_host.cpp`, `package/PianoDp/tests/dp_sm8750_host.cpp` (`testUsb2HostBeside`).
-
-## B7 offline role, VBUS and xHCI model
-
-**Fix-image gate HOLD.** Phase U covers the empty-port controls. SC8541 sourcing and discharge, live
-peripheral handoff, and enumeration still require an attended owner session. The header is included by the standalone sanitizer suite.
-[Owner qualification protocol](usb-otg-qual.md) · [Model](../../package/PianoUsbHost/UsbRoleVbusModel.h) · [Host test](../../package/PianoUsbHost/tests/role_vbus_host.cpp)
-
-The model borrows the pinned SM8750 USB stream ID `0x40`, the DWC3 halt and role fields, and the xHCI Run/Stop, Halted and PORTSC
-fields from the existing headers. It reads the owner snapshot's UCSI connector 1 status and a full 32-byte GLINK port 0
-notification. It requires matching orientation when UCSI 2.0 reports it, USB data capability, and the USB-only mux. DFP, UFP and
-powered-cable-plus-UFP determine data role independently of power direction. Only Source/Host qualifies for this loan. The
-fixture pairs PAN with the owner's generation and sequence, uses `0xff` for absent PAN orientation, and requires a fresh
-observation after wake. [SM8750 USB definitions](../../package/PianoDwc3/PianoUsbHw.h) · [DWC3 registers](../../package/PianoDwc3/Dwc3Regs.h) · [xHCI registers](../../package/PianoUsbHost/UsbHostHw.h) · [UCSI and GLINK codec](../../package/PianoUsbHost/Ucsi.h) · [Owner snapshot](../../package/include/PianoUsbcContract.h)
-
-Confirmed gadget release, a matching verified SID and bank, and an unpowered bus with charging and external sink VBUS absent
-permit the synthetic 5 V request. A fault drops the request and starts teardown in the same transition. The host keeps DMA
-ownership until Run/Stop reads clear, Halted reads set, and the bus reports discharged. DWC3 then confirms its device role
-and reclaims the same domain. A missing halt, discharge or reclaim proof leaves the model held. A fault or failed attempt
-requires a clean Type-C detach and a safe bus before re-arming.
-
-The context bank number, correlation tokens, and VBUS levels are fixture inputs. The levels carry no voltage thresholds or
-SC8541 programming values. The synthetic deadlines are 10 ms for attach debounce, 50 ms for device release, 20 ms for VBUS
-ramp, 30 ms per reset attempt with a cap of two attempts, 50 ms for enumeration, 20 ms for halt, 40 ms for discharge, 50 ms for
-reclaim while awake, and 500 ms for the entire host loan from the release request. The xHCI fixture uses default speed IDs 3
-and 4 for High-Speed and SuperSpeed. It models USB2 port reset, USB3 link-up or warm reset, and address and descriptor
-completion. These are synthetic port outcomes, including the SuperSpeed path.
-
-Run the sanitizer suite with `python3 scripts/ci/self-tests.py --only package/PianoUsbHost/tests/`.
-
-## Original design and bring-up (2026-11-11 to 2026-11-14)
+The hardware facts (§2), the collection's stack (§5) and the measured runs below still hold. The levels, boot arguments, role manager,
+loan and `QmpPhy.h` they describe were replaced by the port's owner above, and their files are gone.
 
 > **2026-11-11 build snapshot.** PianoUsbHost was built, host-tested and linked ahead of tablet qualification.
 > `package/PianoUsbHost`, inert without `piano-usbhost`: level 1/2 a read-only survey; **level 5 (H5)** host mode with our own

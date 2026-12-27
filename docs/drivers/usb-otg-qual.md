@@ -1,5 +1,8 @@
 # B7 USB-C OTG static analysis and attended qualification
 
+> **History.** The B7 loan, its gates and its attended protocol were replaced on 2026-12-27 by the port's one owner. The current
+> behaviour and the tablet observations are in [usb-host.md](usb-host.md). The reference analysis below still holds.
+
 Xiaomi Pad 8 Pro (`piano`, SM8750). **Analysis only; no tablet, electrical, or real-peripheral test was performed for this page.**
 The rebased B7 opt-ins provide a guarded, bounded USB2 host loan to Apple's xHCI stack. They do not establish that an OTG adapter
 receives safe VBUS, that a peripheral enumerates, or that USB3 works. USB device debug SSH remains the recovery path that every

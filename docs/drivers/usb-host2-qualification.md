@@ -1,5 +1,8 @@
 # USB host2 integration and Phase U qualification
 
+> **History.** The switches and the Phase U loan described here were replaced on 2026-12-27 by the port's one owner:
+> [usb-host.md](usb-host.md).
+
 The eight audited commits `9a01affe` through `d23ff3d9` extend the bounded host loan to a sink-powered UFP and add the opt-in own-bus charging guard, A2 block storage and keyboard, mouse and consumer HID fallbacks.
 
 On `main`, the own-bus flag uses bit 21. Non-PD, unmapped PD and virtual skin temperature retain bits 18, 19 and 20. The guard discards unsent charge-policy writes, including any queued PPS refresh, when sourced VBUS first becomes known. It preserves active charging stops through the role change and sleep, and excludes sourced VBUS from AC reporting. The A2 HID fallbacks require a `PianoUsbHostNub` ancestor, leaving gadget HID services to their existing matches.
