@@ -36,3 +36,10 @@ PianoInput ancestry. See `package/PianoInput/LICENSE.ErhaiButtons`,
   deadlines and Hall settling in `package/PianoKeyboard/PianoKeyboard.cpp`.
   Behaviour only. Piano retains its own BSD-2-Clause-Patent WN8030 I²C
   implementation, GPIO95 sleep policy and 5/20 ms confirmation.
+- `ac71efbb86863bf91b3e5029f6abc9d68899e126`,
+  `kernel/patches/xnu-12377.121.6/local/arm64-share-one-SPMI-lock-with-the-drivers.patch`
+  (APSL-2.0, original licence sidecar retained), adapted to
+  `patches/k27/0187-k27-full-buttons-rtc-spmi.patch` (topic and sidecar
+  staged in `package/PianoInput/`). Piano already defines the driver lock
+  word in the kernel. The RTC observer uses the same acquire and release
+  as the existing SDAM path. No donor PMIC writes or RTC offset policy.
