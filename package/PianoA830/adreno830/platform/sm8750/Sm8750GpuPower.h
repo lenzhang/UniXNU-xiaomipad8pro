@@ -83,6 +83,36 @@ typedef struct {
 
 Sm8750GpuPowerStatus Sm8750GpuPowerOn(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace);
 
+/* The GPU_CC words the power-up programs and Sm8750GpuPowerOff leaves alone: PLL0's rate and configuration, the CX
+ * GDSC's wait values and RETAIN_FF (not the RCGs' CFG: the power-off parks them on XO, CFG 0, as Linux does). Linux writes them once (gpucc-sm8750.c probe:
+ * clk_lucid_evo_pll_configure, gdsc_init) and relies on GPU_CC keeping them through every GPU power collapse. A word
+ * read at a wake otherwise than after the last power-up therefore means GPU_CC itself lost power in between: CX
+ * collapsed under it, and with it everything in the GPU's CX domain. Reads only; GPU_CC needs gcc_gpu_cfg_ahb_clk,
+ * which the power-up sets and nothing turns off. */
+enum {Sm8750GpuKeptWords = 7};
+extern const uint32_t Sm8750GpuKeptOffsets[Sm8750GpuKeptWords];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadKept(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuKeptWords]);
+
+/* The CX GDSC's three words as they read (GDSCR, CFG_GDSCR, GDS_HW_CTRL), whole: the state its power-up depends on. */
+enum {Sm8750GpuGdscWords = 3};
+extern const uint32_t Sm8750GpuGdscOffsets[Sm8750GpuGdscWords];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuGdscWords]);
+
+/* What else a CX GDSC power-up may wait on, as read: GPU_CC 0x9088, 0x908c and 0x9090 (after CFG_GDSCR), the always-on
+ * branches qcom_cc_really_probe enables (gpucc-sm8750.c gpu_cc_sm8750_critical_cbcrs: 0x9004, 0x9008, 0x9064, 0x90cc,
+ * 0x93a4, 0x93a8), GCC's gcc_gpu_cfg_ahb_clk (0x71004) and GPU_CC's GPLL0 feed (its branch votes, GPLL0's lock). Whole words;
+ * CLK_OFF is bit 31 and the enable bit 0 of each CBCR. GPU_CC's XO comes from bi_tcxo_div2, an RPMh clock with no GCC register. */
+enum {Sm8750GpuDiagCfg = 3, Sm8750GpuDiagAon = 6};
+typedef struct {
+    uint32_t cfg[Sm8750GpuDiagCfg];
+    uint32_t aon[Sm8750GpuDiagAon];
+    uint32_t gcc_ahb;
+    uint32_t gcc_vote;                      /* GCC 0x52000: gcc_gpu_gpll0_clk_src BIT(15), _div_ BIT(16) (HALT_DELAY: no status) */
+    uint32_t gpll0_mode;                    /* GCC GPLL0 MODE: LOCK_DET bit 31 */
+} Sm8750GpuPowerDiag;
+extern const uint32_t Sm8750GpuDiagCfgOffsets[Sm8750GpuDiagCfg], Sm8750GpuDiagAonOffsets[Sm8750GpuDiagAon];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadDiag(const Sm8750GpuPowerIo *io, Sm8750GpuPowerDiag *diag);
+
 /* Reverse of Sm8750GpuPowerOn for slumber (design 4.2.3): branches off, both RCGs
  * parked on XO, PLL0 in standby with its configuration kept, the GPLL0 votes
  * dropped and the CX GDSC collapse requested. Votes are left to the caller, who

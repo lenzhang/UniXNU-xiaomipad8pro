@@ -82,7 +82,7 @@ MUTANTS = {
         '    for (size_t i = 0; i < WaitedCbcrs; i++)\n'
         '        if ((s = branch(c, Sm8750GpuGpuCc, waited_cbcrs[i], 1, HaltWait)))\n            return s;\n'
         '    trace->step = Sm8750GpuStepCxGdsc;')],
-    'gdsc_not_awaited': [('(s = poll(c, Sm8750GpuGpuCc, CxGdsHwCtrl, GdscPwrOn, GdscPwrOn, 2000)) || ', '')],
+    'gdsc_not_awaited': [('(s = poll(c, Sm8750GpuGpuCc, CxCfgGdscr, GdscPowerUpComplete, GdscPowerUpComplete, 2000)) || ', '')],
     'gdsc_no_retain_ff': [(
         ' ||\n        (s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscRetainFf, GdscRetainFf)))', ')')],
     'rcg_root_not_forced': [(

@@ -4,7 +4,7 @@
 // a 32-bit load through an uncached device mapping, and every block is read only when what it needs is on:
 //   GCC                 always on;
 //   GPU_CC              only when GCC_GPU_CFG_AHB_CBCR is enabled (its CLK_OFF is no criterion: hardware clock gated);
-//   SMMU, GMU, RSCC,    only when the CX GDSC is on (GPU_CC_CX_GDS_HW_CTRL or CX_GDSCR PWR_ON) and their clocks run (CLK_OFF clear):
+//   SMMU, GMU, RSCC,    only when the CX GDSC is on (CX_CFG_GDSCR POWER_UP_COMPLETE or CX_GDSCR PWR_ON) and their clocks run (CLK_OFF clear):
 //   CX_MISC, GX GDSC    the SMMU's HLOS1 vote branch; GPU_CC_AHB and CX_GMU for the GMU and its AO block; GPU_CC_AHB for RSCC and
 //                       CX_MISC. The GX block (GPU core registers) is never read: it is only accessible once the GMU powered GX.
 //   DRV-2               the apps RSC's DRV-2 (always on; PianoPower also uses it);
@@ -168,7 +168,7 @@ CxState survey_gpucc()
                              {"HUB_CX_INT", SM8750_GPUCC_HUB_CX_INT_CBCR}, {"CB", SM8750_GPUCC_CB_CBCR},
                              {"RSCC_HUB_AON", SM8750_GPUCC_RSCC_HUB_AON_CBCR}, {"HUB_AON", SM8750_GPUCC_HUB_AON_CBCR}};
   dump("GPU_CC CBCR", w, cbcr, sizeof cbcr / sizeof cbcr[0]);
-  st.cx = (rd(w, SM8750_GPUCC_CX_GDS_HW_CTRL) & SM8750_GDSC_PWR_ON) || (rd(w, SM8750_GPUCC_CX_GDSCR) & SM8750_GDSC_PWR_ON);
+  st.cx = (rd(w, SM8750_GPUCC_CX_CFG_GDSCR) & SM8750_GDSC_CFG_POWER_UP_COMPLETE) || (rd(w, SM8750_GPUCC_CX_GDSCR) & SM8750_GDSC_PWR_ON);
   st.ahb = st.cx && cbcrOn(rd(w, SM8750_GPUCC_AHB_CBCR));
   st.gmu = st.ahb && cbcrOn(rd(w, SM8750_GPUCC_CX_GMU_CBCR)) && cbcrOn(rd(w, SM8750_GPUCC_HUB_CX_INT_CBCR));
   st.smmu = st.cx && cbcrOn(rd(w, SM8750_GPUCC_HLOS1_VOTE_SMMU_CBCR));
