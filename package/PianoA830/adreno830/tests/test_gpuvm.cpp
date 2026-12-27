@@ -64,7 +64,7 @@ struct Gpu {
     NativeAdrenoSubmit submit;
     Budget budget;
     const NativeAdrenoPlaceMap places{UINT64_C(1)<<InputBits};
-    std::vector<uint32_t> regs=std::vector<uint32_t>(0x10000),scratch=std::vector<uint32_t>(1<<16);
+    std::vector<uint32_t> regs=std::vector<uint32_t>(0x10000);
     uint32_t words[8192]{},fences[1024]{};
     struct Job {uint32_t fence,end;};
     std::deque<Job> jobs;   /* in the CP */
@@ -123,7 +123,6 @@ void boot()
         [](void *,unsigned) -> IOReturn {return kIOReturnUnsupported;}};
     NativeAdrenoVmPagedConfig config;
     config.input_bits=InputBits;config.output_bits=36;config.aperture=UINT64_C(1)<<InputBits;
-    config.alias_scratch=g.scratch.data();config.alias_scratch_entries=g.scratch.size();
     uint64_t root=0;
     CHECK(!g.vm.preparePaged(config,&root));
     CHECK(!g.smmu.preparePaged(root,config.aperture,NativeAdrenoSmmuContext::MaxLeaves,0,1,4000,36,InputBits));
