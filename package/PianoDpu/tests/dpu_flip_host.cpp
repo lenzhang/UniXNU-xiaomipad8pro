@@ -84,6 +84,7 @@ struct SmmuModel {
   bool syncStuck = false, ignoreTtbr = false, ignoreSctlrM = false, walkFromLevel0 = false;
   bool ignoreTcr2 = false;
   uint32_t tbiKeep = 0;              // ORed into every TCR2 write: the pads' bank keeps its TBI bits (TCR2 0x60 as found)
+  bool ignoreHupcf = false;           // SCTLR.HUPCF reads back 0
   unsigned faultAfter = 0;            // > 0: the n-th translation from now on faults
   unsigned translations = 0;
   uint32_t cb() const { return (pages + bank) * 4096; }
@@ -141,6 +142,7 @@ struct SmmuModel {
     if (ignoreTcr2 && off == cb() + sm::kTcr2) return;
     if (ignoreSctlrM && off == cb() + sm::kSctlr) v &= ~1u;
     if (off == cb() + sm::kTcr2) v |= tbiKeep;
+    if (ignoreHupcf && off == cb() + sm::kSctlr) v &= ~sm::kSctlrHupcf;
     regs[off] = v;
   }
   bool onlyBankWrites() const
@@ -169,6 +171,7 @@ struct SmmuModel {
       *pa = iova;
       return true;
     }
+    if ((rd(cb() + sm::kFsr) & sm::kFsrFaults) && !(rd(cb()) & sm::kSctlrHupcf)) return false;   // terminated until it is cleared
     if (faultAfter && !--faultAfter) {
       fault(iova, 3, 1u << 1);
       return false;
@@ -895,7 +898,7 @@ static void testPlan()
     const sm::BankRegs found{0xe0, 0, 0x12345000, 0x00030000, 0x80000000, 0xff44, 0};
     const sm::BankRegs w = sm::wantRegs(p, found, 0x8c1000000ull);
     CHECK(w.ttbr0lo == 0xc1000000u && w.ttbr0hi == 0x00020008u && w.tcr == 0x00800020u && w.tcr2 == 0x00038005u && w.mair0 == 0x44);
-    CHECK(w.sctlr == 0x61);   // 0xe0 without CFCFG, with M, CFRE, CFIE: sheng's 0x61
+    CHECK(w.sctlr == 0x161);   // 0xe0 without CFCFG, with M, CFRE, CFIE, HUPCF
   }
   {   // translation on: only with the boot loader's tables verified
     SmmuModel smmu(0x1e5);
@@ -979,7 +982,7 @@ static void testEnable()
     CHECK(ttbr < sync && sync < sctlr && sctlr == r.smmu.writes.size() - 1);
     for (auto &w : r.smmu.writes)   // the TLB operations' ignored values are never 0; MAIR1 is not written
       CHECK((w.second != 0 || (w.first - p.cb != sm::kTlbiAll && w.first - p.cb != sm::kTlbSync)) && w.first - p.cb != sm::kMair1);
-    CHECK(r.smmu.rd(p.cb) == 0x61 && r.smmu.rd(p.cb + sm::kTcr2) == 0x38005 && r.smmu.rd(p.cb + sm::kMair0) == 0x44);
+    CHECK(r.smmu.rd(p.cb) == 0x161 && r.smmu.rd(p.cb + sm::kTcr2) == 0x38005 && r.smmu.rd(p.cb + sm::kMair0) == 0x44);
     // Back as found.
     CHECK(sm::restoreBank(p, found, io));
     const sm::BankRegs now = sm::readBank(io, p.cb);
@@ -1147,7 +1150,7 @@ static void testService()
 {
   Rig r;
   CHECK(r.ready() && r.hw.said("serving flips"));
-  CHECK(r.smmu.rd(r.smmu.cb()) == 0x61);
+  CHECK(r.smmu.rd(r.smmu.cb()) == 0x161);
   FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8f0000000ull, 2136ull * 12800),
       d(0x900000000ull + 0x4000000, 2136ull * 12800), e(0x910000000ull, 2136ull * 12800 + 16384);
   PianoDpuFlipRequest q = req(&a);
@@ -3141,6 +3144,8 @@ static void testSharedBankPrimaryRecovery()
   r.f.watch();
   CHECK(r.f.state == State::ready && surface.refs == 1 && r.ram.cpu == panel);
   CHECK(r.smmu.rd(cb + sm::kFsr) == 1u << 1); // raw fault stays visible to PianoDp
+  r.hw.advance(9000);
+  CHECK(r.dpu.lastFetch.size() == 4);   // and the panel's next frame is whole while it does
   r.smmu.fault(sm::slotIova(0), 3, 1u << 1); // MULTI means attribution is ambiguous
   r.f.watch();
   CHECK(r.f.state == State::failed && r.f.smmuOn && !surface.refs && r.hw.leafInvalidations == 2 * count);
@@ -3843,7 +3848,7 @@ static void testCursorRouteReasons()
       {C::pipeUnpack, 1, 0, 0x03020000, 0x03020000, 0x03020001, dpuReg(vig1 + kUnpack)},
       {C::pipeOpMode, 0, 0, 0, 0, 0x80000000, dpuReg(vig0 + kOpMode)},   // the firmware's override cleared
       {C::pipeFormat, 0, 0, 0x000236ff, 0x000236ff, 0x000237ff, dpuReg(vig0 + kSrcFormat)},
-      {C::smmuSctlr, 0, 0, 0x60, 0x60, 0x61, smmuReg(cb + sm::kSctlr)},
+      {C::smmuSctlr, 0, 0, 0x160, 0x160, 0x161, smmuReg(cb + sm::kSctlr)},
       {C::smmuTtbr0, 0, 0, ttbr ^ 0x1000, ttbr ^ 0x1000, ttbr, smmuReg(cb + sm::kTtbr0Lo)},
       {C::smmuTtbr0, 0, 0, asid ^ 0x10000, asid ^ 0x10000, asid, smmuReg(cb + sm::kTtbr0Hi)},
       {C::smmuTcr, 0, 0, tcr ^ 1, tcr ^ 1, tcr, smmuReg(cb + sm::kTcr)},

@@ -21,6 +21,8 @@
 // facts: bank 3 SCTLR 0xe0 = translation off, TCR2 SEP 0 faulted every address with bit 31 set so SEP must be 7, no ATOS, a fault must
 // terminate (CFCFG 0) rather than stall the display, TLBIALL + TLBSYNC + TLBSTATUS work on the bank page); the apps SMMU's stores come
 // from a general register, never wzr (Qualcomm's trapped SMMU MMIO: PianoDwc3's SmmuStream.h, the kernel glue's wr).
+// A fault that ends its own access only (HUPCF): the idea of yzddmr6/onepluspad-2pro-macos 1169f7094c06 (BSD-2-Clause-Patent,
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.); UPSTREAM.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -47,10 +49,14 @@ constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x
                    kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618,
                    kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
 constexpr uint32_t kTlbival = 0x620, kTlbiipas2l = 0x638;
-// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
-constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
-// FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
-constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
+// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate, HUPCF 1: the accesses after a
+// fault are served although its status is not cleared yet (0: every one of them is terminated, both outputs' alike).
+constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7, kSctlrHupcf = 1u << 8;
+// FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear. Bits
+// 10:9 are the table format, not a fault: a translation fault of a VA64 bank reads 0x402. FSYNR0 bit 4: the access was a write.
+constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30, kFsrMulti = 1u << 31;
+constexpr uint32_t kFsrUnmapped = 7u << 1;   // TF, AFF, PF: that access had no usable translation
+constexpr uint32_t kFsynr0Write = 1u << 4;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23; for stage 2 also SL0 7:6, PS 18:16.
 // TCR2 (stage 1): PASize 2:0, SEP 17:15 (7: the sign extension comes from the upstream bus), TBI 6:5 (top byte ignore, one bit a
 // TTBR: IHI 0062's CB_TCR2, the MMU-500 layout). The pads' bank 2 has both TBI bits set as found and keeps them through our write
@@ -109,6 +115,13 @@ constexpr uint32_t windowIova(unsigned slot)
   return slot < kSlots ? slotIova(slot) : slotIova(kSlots) + (slot - kSlots) * kCursorPages * 4096u;
 }
 constexpr unsigned windowPages(unsigned slot) { return slot < kSlots ? kSlotPages : kCursorPages; }
+// The panel window an address lies in (a surface's or a cursor image's, its guard included), -1: none of them.
+constexpr int windowAt(uint32_t iova)
+{
+  if (iova < kWindowBase || iova >= windowIova(kSlots + kCursorSlots)) return -1;
+  return iova < slotIova(kSlots) ? int((iova - kWindowBase) / kSlotBytes)
+                                 : int(kSlots + (iova - slotIova(kSlots)) / (kCursorPages * 4096u));
+}
 static_assert(kCursorPages == 512);
 static_assert((kWindowBase >> 30) == 0 && ((windowIova(kSlots + kCursorSlots) - 1) >> 30) == 0);
 
@@ -309,7 +322,8 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
   return p;
 }
 
-// What the bank is set to: our table, translation on, faults reported and terminated (never a stalled display fetch).
+// What the bank is set to: our table, translation on, a fault reported and terminated (never a stalled display fetch) and that access's
+// alone (HUPCF, as Linux's qcom_adreno_smmu_write_sctlr keeps the GPU going): one bad fetch does not stop the bank's other output.
 inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tablePa)
 {
   BankRegs w = found;
@@ -323,14 +337,15 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
   } else {
     w.tcr = tcrS2(p.pasize);
   }
-  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie;
+  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie | kSctlrHupcf;
   return w;
 }
 
 // The bank exactly as wantRegs has it, every register compared: the DP path's ownership check (dpBankOwned) of what it reads back.
+// HUPCF is optional in the architecture and may read back 0 (this bank already kept TCR2 bits of its own): it says nothing of the owner.
 inline bool bankMatches(const BankRegs &live, const BankRegs &want)
 {
-  return live.ttbr0lo == want.ttbr0lo && live.ttbr0hi == want.ttbr0hi && live.sctlr == want.sctlr && live.tcr == want.tcr &&
+  return live.ttbr0lo == want.ttbr0lo && live.ttbr0hi == want.ttbr0hi && !((live.sctlr ^ want.sctlr) & ~kSctlrHupcf) && live.tcr == want.tcr &&
          live.tcr2 == want.tcr2 && live.mair0 == want.mair0 && live.mair1 == want.mair1;
 }
 
