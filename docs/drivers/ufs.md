@@ -629,6 +629,12 @@ Counters: `machdep.native_ufs_slots_stats` adds `qos qos_us qos_linger_ms qos_he
 `machdep.native_ufs_irq_stats` adds `auto_bytes auto_inflight auto_lead_us auto_naps auto_deep`. Host tests: `CompletionIrq.cpp`
 (auto, the CPU hold), `LargeStore.cpp` (the zero-copy command halves).
 
+Storage's own votes (W-030, 2026-12-27, `UfsVotes.h`): from before a command's doorbell until it completed or the controller read back
+disabled, NativeUfs asks PianoA830 for 5,836,800 kB/s of DRAM (`piano-storage-ddr-floor`) and PianoThermal for the input boost's clock
+(`piano-storage-boost`), each on its own, from a worker. Given back 64 ms and 10 ms after the last command and before a sleep.
+`machdep.native_ufs_slots_stats` adds `own own_detached own_orphan own_parked` and, for `cpu_` and `ddr_`, `held` (2: no answer yet) `holds releases
+failures held_ms`.
+
 ## 18. Interrupt aggregation on the legacy doorbell (`native-ufs-iacr=1`, 2026-12-02)
 
 Built, host-tested, linked into the KC; **not run on the tablet** (a perf audit's Quick Win Q4: the completion interrupt

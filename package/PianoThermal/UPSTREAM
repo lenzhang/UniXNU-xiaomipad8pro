@@ -79,3 +79,11 @@ kernel (branch piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01):
   The lines (SPI 771-774 "uplow", 484-487 "critical", level high, the GIC as parent) are the piano boot DT's, checked by
   tooling/k27/check-tsens-irq.py at every build. The GIC attach, the storm guard and the wake-up word are this repository's
   package/common/PianoIrq.h (docs/power-irq.md).
+
+StorageVote.inc adapts boostStorage of drivers/soc/thermal/
+SchedulerCallbacks.inc from onepluspad-2pro-macos 475653ff (in 8ba1bacd;
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors). Piano
+moves both clusters through schedMove, gives the clock back at the end
+instead of at the next switch, and takes level and permission from the
+thermal pass (its own input boost's), not the donor's fixed 2.4 GHz.
+StorageVote.h and StorageVoteTest.cpp are new.

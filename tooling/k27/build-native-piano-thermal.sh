@@ -43,6 +43,8 @@ for fixture in "$P"/tests/*_host.cpp; do
     -I "$P" -I "$D/package/include" -I "$RPMH_DIR" "${inputs[@]}" -o "$O/host-tests/$test_name"
   "$O/host-tests/$test_name"
 done
+"${CXX:-c++}" -std=c++20 "${host_flags[@]}" -DSTORAGE_VOTE_GLUE -I "$P" -I "$P/tests" "$P/StorageVoteTest.cpp" -o "$O/host-tests/StorageVoteTest"
+"$O/host-tests/StorageVoteTest"
 python3 "$P/tests/test_thermal_events.py"
 python3 "$P/tests/test_thermal_stall.py"
 if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then
