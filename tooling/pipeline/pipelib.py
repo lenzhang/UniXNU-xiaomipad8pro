@@ -49,6 +49,19 @@ def commit_of(repo, name):
     return git(repo, 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{name}^{{commit}}')
 
 
+def borrow(repo, tree):
+    """Make TREE a repository of its own that reads REPO's objects: what runs in it cannot move a ref of REPO. (`clone --shared`
+    copies instead when REPO is shallow, and then misses every later commit.)"""
+    if not (tree / '.git').exists():
+        tree.mkdir(parents=True, exist_ok=True)
+        git(tree, 'init', '-q')
+    objects = git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+    (tree / '.git/objects/info/alternates').write_text(objects + '\n')
+    shallow = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'shallow'))
+    if shallow.is_file():
+        shutil.copyfile(shallow, tree / '.git/shallow')
+
+
 def sha256(path):
     with open(path, 'rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -148,11 +161,9 @@ class Site:
             yield
 
     def tree(self, name, commit):
-        """This pipeline's own checkout NAME at COMMIT. A shared clone, so that nothing run in it can move a ref of the repository."""
+        """This pipeline's own checkout NAME at COMMIT."""
         tree = self.work / name
-        if not (tree / '.git').exists():
-            tree.parent.mkdir(parents=True, exist_ok=True)
-            git(self.repo, 'clone', '-q', '--shared', '--no-checkout', self.repo, tree)
+        borrow(self.repo, tree)
         git(tree, 'rebase', '--abort', check=False)
         git(tree, 'checkout', '-q', '--force', '--detach', commit)
         git(tree, 'clean', '-qfd')

@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from builds import KIT_KC, KIT_KERNEL, ensure_bundle, ensure_collection
 from kits import installed_kit, make_kit
-from pipelib import Red, Site, clone_file, commit_of, git, remove, say, sha256, write_json
+from pipelib import Red, Site, borrow, clone_file, commit_of, git, remove, say, sha256, write_json
 
 
 def newest(site, but=None):
@@ -91,7 +91,7 @@ def build(site, rev):
         copy_set(collection, ready / 'collection')
         adopt(ready / 'userland', 'SOURCE_COMMIT.txt', commit, bundle.name)
         adopt(ready / 'collection', 'kc-provenance.json', commit, collection.name)
-        git(site.repo, 'clone', '-q', '--shared', '--no-checkout', site.repo, ready / 'tree')
+        borrow(site.repo, ready / 'tree')
         git(ready / 'tree', 'checkout', '-q', '--detach', commit)
         pads = {pad: timed(f'kit {pad}', make_kit, site, ready, pad, logs) for pad in site.data.get('pads', {})}
     except Red as error:
