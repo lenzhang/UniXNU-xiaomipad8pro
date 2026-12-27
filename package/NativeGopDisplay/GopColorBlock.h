@@ -51,9 +51,7 @@ inline uint32_t blockOf(uint32_t first, uint32_t second)
 
 // The gate the three selectors share: what set_block / get_block / get_block_size answer before any decode or hand-off.
 // `haveBuffer` is payload != nullptr (set_block, get_block) or size != nullptr (get_block_size, whose envelope=false skips
-// the scalar and length check: it only names the block). Not ok and not badArgument: the caller answers
-// kIOReturnUnsupported - piano-dpu-pcc=0 (the default, and fDpuNightShift forces it) is exactly the inherited stub, zero
-// behaviour change.
+// buffer size check. The scalar list is unused and extra payload bytes are ignored.
 struct Gate {
   bool ok = false, badArgument = false;
   uint32_t id = 0;
@@ -73,8 +71,8 @@ inline Gate gate(uint32_t pcc, uint32_t first, uint32_t second, unsigned scalarC
     g.badArgument = !haveBuffer;
     return g;
   }
-  const unsigned scalars = g.id == kIccMatrix ? kMatrixScalars : kCurveScalars;
-  if (haveBuffer && scalarCount == scalars && payloadLen == g.size)
+  (void)scalarCount;
+  if (haveBuffer && payloadLen >= g.size)
     g.ok = true;
   else
     g.badArgument = true;

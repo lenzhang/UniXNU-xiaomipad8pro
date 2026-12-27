@@ -476,7 +476,7 @@ uint32_t gInitialWindowRetries;
 uint32_t gSwitches, gSwitchFailures, gSleeps, gPccApplies, gPccFailures;
 pcc::Matrix gPccBase = pcc::identity(), gPccLast = pcc::identity();
 bool gPccLastValid;
-pcc::PanelPcc gNightShiftBase, gNightShiftLast;
+pcc::PanelColour gNightShiftBase, gNightShiftLast;
 bool gDisplayOff;
 uint64_t gRefreshRetryMs;
 refresh::Options gRefreshOptions;
@@ -552,6 +552,11 @@ bool reread(const char *after)
   }
   gPath = p;
   if (!gA.modesEnabled()) gHz = p.link[0].vtotal == kVtotal60 ? 60 : 120;
+  if (gA.modesEnabled()) {
+    note("panel: after %s, %u Hz, INTF periods %u/%u, DSI totals %08x/%08x, underruns %#x", after, gHz,
+         p.link[0].period, p.link[1].period, p.link[0].dsiTotal, p.link[1].dsiTotal, gIo.modeUnderruns());
+    if (gHz && !modes::matchesScanout(gIo, p, gHz)) return false;
+  }
   return true;
 }
 
@@ -791,15 +796,18 @@ void nightShiftUpdateLocked(bool replay, const char *why, uint32_t timeoutUs = 6
   IOLockLock(gLock);
   const bool blankRequested = gS.nightShiftPower == 0;
   const pcc::NightShift state = gS.nightShift;
+  bool approximate = false;
+  const auto profile = gS.color.pcc(gA.pccEncode != 0, &approximate);
+  gS.colorDirty = false;
   IOLockUnlock(gLock);
   if (blankRequested) return;
-  const pcc::PanelPcc wanted = pcc::nightShiftPrograms(gNightShiftBase, state);
+  const auto wanted = pcc::panelPrograms(gNightShiftBase, state, profile);
   const bool changed = !pcc::same(wanted, gNightShiftLast);
   replay = gNightShiftReplay.pending;
   if (!replay && !changed) return;
 
   const LivePath path = readPath(gIo, gA.ahbVote == 1);
-  const pcc::NightShiftApply update = pcc::updateNightShift(gIo, path, wanted, gNightShiftLast, replay, timeoutUs);
+  const pcc::NightShiftApply update = pcc::applyPanelColour(gIo, path, wanted, gNightShiftLast, replay, timeoutUs);
   if (!update.attempted) {
     gNightShiftVerified = false;
     gNightShiftReplay.defer(nowMs());
@@ -812,22 +820,19 @@ void nightShiftUpdateLocked(bool replay, const char *why, uint32_t timeoutUs = 6
   if (a.ok) {
     gNightShiftVerified = true;
     gNightShiftReplay.verified();
-    if (changed) {
-      const auto &l = a.readback[0], &r = a.readback[1];
-      // Ascending offsets +0x10..+0x30, grouped by input R/G/B.
-      note("night shift: PCC read back apply %u, %s, en %x/%x, %d us; DSPP0 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x; "
-           "DSPP1 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
-           gPccApplies, why, a.enable[0], a.enable[1], a.latchUs,
-           l[0][0], l[1][0], l[2][0], l[0][1], l[1][1], l[2][1], l[0][2], l[1][2], l[2][2],
-           r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2]);
-    } else if (replay) {
-      note("night shift: %s, %s; DSPP0/1 read back (enable %x/%x), one CTL flush latched in %d us, apply %u",
-           why, state.neutral() ? "base" : "matrix and correction", a.enable[0], a.enable[1], a.latchUs, gPccApplies);
+    if (changed || replay) {
+      for (unsigned i = 0; i < pianodpu::kDsppCount; ++i) {
+        if (!(wanted.mask & (1u << i))) continue;
+        const auto &w = a.readback[i];
+        note("night shift: PCC read back apply %u, %s, en %x, %d us; DSPP%u %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
+             gPccApplies, why, a.enable[i], a.latchUs, i, w[0][0], w[1][0], w[2][0], w[0][1], w[1][1], w[2][1],
+             w[0][2], w[1][2], w[2][2]);
+      }
     }
   } else {
     ++gPccFailures;
     gNightShiftVerified = update.restored;
-    gPccBroken = !update.restored || gPccFailures >= 3;
+    gPccBroken = !update.restored;
     if (!gPccBroken) gNightShiftReplay.defer(nowMs());
     note("night shift: %s failed: %s; previous PCC restore %s%s", why, a.why, update.restored ? "verified" : "failed",
          gPccBroken ? "; disabled for this boot" : "");
@@ -1205,7 +1210,7 @@ void darkIdleStep()
 {
   switch (gDarkIdle.next()) {
     case pianodark::Action::enter: {
-      if (gIdleRefusal && gA.panel && !gPanelBroken && !panelSleepDecline()) {
+      if (gA.panel && gA.panelEngines && !gPanelBroken && !panelSleepDecline()) {
         // With piano-dpu-panel the display-off mode's scan-out branch is the panel sleep itself (NativeGopDisplay's PianoDpuPanel
         // call stops both timing engines: 0 Hz, published as the slot's value); no rate switch is wanted before it.
         if (!gDarkIdle.enterBegin()) return;
@@ -1260,7 +1265,7 @@ void darkIdleStep()
 uint64_t idleStep()
 {
   darkIdleStep();
-  if (gIdleRefusal) return 0;
+  if (gIdleRefusal || gAsleep || gEnginesStopped || gPanelUnsafe) return 0;
   uint64_t now = nowMs();
   IOLockLock(gLock);
   if (!gS.idle.armed()) {
@@ -1363,13 +1368,11 @@ int idleSettingSysctl(struct sysctl_oid *oidp, void *, int field, struct sysctl_
   IOLockLock(gLock);
   bool rearmed = false;
   if (field == kIdleBits && s.bits && gS.idle.broken()) {
-    // A write of the bits after a failure re-arms, kMaxRearms times a boot, while presentation and M3 are healthy.
-    const char *no = gS.idleStats.rearms >= idle::kMaxRearms ? "the re-arm cap is reached"
-                   : flipPresentationQuarantined() ? "presentation is quarantined"
+    const char *no = flipPresentationQuarantined() ? "presentation is quarantined"
                    : gModeFailure != kIOReturnSuccess ? "an M3 transaction left the scanout unverified" : nullptr;
     if (no) {
       IOLockUnlock(gLock);
-      note("idle: re-arm refused: %s (%u of %u used)", no, gS.idleStats.rearms, idle::kMaxRearms);
+      note("idle: re-arm refused: %s", no);
       return EBUSY;
     }
     gS.idle.rearm();
@@ -1382,7 +1385,7 @@ int idleSettingSysctl(struct sysctl_oid *oidp, void *, int field, struct sysctl_
   const bool broken = gS.idle.broken();
   const uint32_t rearms = gS.idleStats.rearms;
   IOLockUnlock(gLock);
-  if (rearmed) note("idle: re-armed after a failure (%u of %u)", rearms, idle::kMaxRearms);
+  if (rearmed) note("idle: re-armed after a failure (%u)", rearms);
   note("idle: settings bits %u idle %u Hz dark %u Hz idle-ms %u deep-ms %u (sysctl)%s", s.bits, s.idleHz, s.darkHz, s.idleMs, s.deepMs,
        broken ? "; the idle refresh is off for this boot after a failure" : "");
   return 0;
@@ -1433,9 +1436,9 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     add(" why=\"%s\"", gIdleRefusal ? gIdleRefusal : st.lastWhy);
     // The last failure, kept for the boot, and a counter per reason (the kernel log ring can lose the console line).
     const idle::Failure &f = st.fail;
-    add(" rollbacks_in_row=%u/%u rearms=%u/%u fail_reason=\"%s\" fail_restore=\"%s\" fail_outcome=%s fail_decision=%s fail_step=%u->%u fail_rate_mhz=%llu "
+    add(" rollbacks_in_row=%u/%u rearms=%u fail_reason=\"%s\" fail_restore=\"%s\" fail_outcome=%s fail_decision=%s fail_step=%u->%u fail_rate_mhz=%llu "
         "fail_lockstep=%u fail_frames=%u/%u fail_period_us=%u fail_us=%u fail_underruns=%#x fail_flush=%#x fail_age_ms=%llu",
-        gIdleRollbacks, kIdleMaxRollbacks, st.rearms, idle::kMaxRearms, f.why, f.restoreWhy, idle::outcomeName(f.outcome), idle::reasonName(f.reason), f.from, f.to,
+        gIdleRollbacks, kIdleMaxRollbacks, st.rearms, f.why, f.restoreWhy, idle::outcomeName(f.outcome), idle::reasonName(f.reason), f.from, f.to,
         (unsigned long long)f.milliHz, f.lockstep, f.frames[0], f.frames[1], f.periodUs, f.us, f.underruns, f.pendingFlush,
         (unsigned long long)(f.atMs ? now - f.atMs : 0));
     add(" fail_counts=\"");
@@ -1542,13 +1545,13 @@ IOReturn requestMode(uintptr_t hz, unsigned *verified, modes::ModeCall *call)
   // A selected 120 Hz mode may have stretched its vertical blank for idle.
   // Return to the selected rate before using it as the rollback target.
   const unsigned previous = runtime ? call->previousHz : 0;
-  if (!runtime || (native && previous == idle::kHighHz)) idleRestoreForModeCall();
+  if (!runtime || previous == idle::kHighHz) idleRestoreForModeCall();
   const bool preparePair = !runtime && call && (gA.dynamicRefresh || gA.nativeRefresh);
-  status = native && previous == idle::kHighHz && gHz != previous && !flipPresentationQuarantined() ?
+  status = runtime && previous == idle::kHighHz && gHz != previous && !flipPresentationQuarantined() ?
       kIOReturnNotReady : doModeSwitch(unsigned(hz), previous, preparePair, native);
 
   IOLockLock(gLock);
-  if (!runtime || (native && status == kIOReturnSuccess)) {
+  if (!runtime || status == kIOReturnSuccess) {
     if (!gIdleRefusal && status == kIOReturnSuccess && gHz == idle::kHighHz) {
       const uint64_t now = nowMs();
       if (!gS.idle.armed()) {
@@ -1625,8 +1628,7 @@ panel::TraceRing *beginPanelTrace()
 
 void finishPanelTrace(panel::TraceRing *trace, bool on, const panel::Result &r)
 {
-  if (!trace) return;
-  gPanelReport.pending = true;
+  gPanelReport.pending = trace != nullptr;
   gPanelReport.on = on;
   gPanelReport.ok = r.ok;
   gPanelReport.restored = r.restored;
@@ -1930,7 +1932,7 @@ void serve()
     if (autoRefresh && d0.hz != gHz && gRefreshRetryMs > now && gRefreshRetryMs < due) due = gRefreshRetryMs;
     if (colorRetry && gNightShiftReplay.due && gNightShiftReplay.due < due) due = gNightShiftReplay.due;
     bool idleNow = false;   // the idle refresh wants another rate now (idleStep below), or at its next decision time
-    if (!gIdleRefusal && gS.idle.armed()) {
+    if (!gIdleRefusal && !gAsleep && !gEnginesStopped && !gPanelUnsafe && gS.idle.armed()) {
       const idle::Controller::Decision di = gS.idle.decide(now);
       const unsigned want = gS.idle.broken() ? (gIdleRecover ? idle::kHighHz : gHz) : di.hz;
       if (want != gHz) {
@@ -1984,12 +1986,17 @@ void serve()
     // y12m merge (M4 + M5): the panel transition first (M5a), the colour after it (M4's Night Shift replay on a good wake, before the
     // synchronous caller is released, so the display comes back with its PCC), then the result handed to the waiting copy thread
     bool panelOk = true;
-    if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
+    if (want >= 0 && gA.panel) {
+      // Finish an eligible dark VFP change before sending sleep-in. The
+      // sleeping panel keeps its timing until the synchronous wake.
+      if (!want && !gA.panelEngines) idleStep();
+      panelOk = want ? panelWake() : gAsleep || (!panelSleepDecline() && panelSleep());
+    }
     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
     if (gA.nightShift) {
       if (nightShiftPower >= 0) gDisplayOff = !nightShiftPower;
       const bool wake = nightShiftPower == 1 || (want == 1 && panelOk);
-      if ((want != 1 || panelOk) && (wake || modeSet || nightShiftDirty || (colorRetry && gNightShiftReplay.ready(nowMs()))))
+      if ((want != 1 || panelOk) && (wake || modeSet || nightShiftDirty || colorDirty || (colorRetry && gNightShiftReplay.ready(nowMs()))))
         nightShiftUpdate(wake || modeSet, wake ? "display wake" : modeSet ? "display mode set" : "colour update");
       if (nightMatrices != publishedMatrices) {
         gService->setProperty("piano-dpu-night-shift-matrix-calls", nightMatrices, 32);
@@ -2016,7 +2023,7 @@ void serve()
       if (undoLateSleep) {
         // The copy worker is already on backlight-only power. Restore a late sleep on this worker.
         note("panel: sleep finished after its reply deadline; attempting one wake");
-        panelWake();
+        if (panelWake() && gA.nightShift) nightShiftUpdate(true, "late sleep recovery");
         publishPanelTrace();
       }
     }
@@ -2133,12 +2140,12 @@ void worker(void *, wait_result_t)
     pccStart();
   }
   if (gA.nightShift) {
-    gNightShiftVerified = pcc::capturePanelPcc(gIo, gPath, gNightShiftBase);
+    gNightShiftVerified = pcc::captureColour(gIo, gPath, gNightShiftBase);
     gPccBroken = !gNightShiftVerified;
     gNightShiftLast = gNightShiftBase;
     gService->setProperty("piano-dpu-night-shift-matrix-calls", uint64_t(0), 32);
     gService->setProperty("piano-dpu-night-shift-correction-calls", uint64_t(0), 32);
-    note("night shift: %s", gPccBroken ? "PCC base unavailable for DSPP0/1" : "captured base PCC for DSPP0/1");
+    note("night shift: PCC mask %x, %s", gPath.dspps, gPccBroken ? "base unavailable" : "captured base");
   }
   if (gA.refresh) {
     piano_dpu_slices_stage = 4;
@@ -2382,7 +2389,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (name->isEqualTo("PianoDpuColorMatrix")) {
-    if (!gA.pcc || !p1) {
+    if (!gA.profileLevel || !p1) {
       *result = kIOReturnUnsupported;
       return true;
     }
@@ -2408,17 +2415,16 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
   if (name->isEqualTo("PianoDpuGammaTable")) {
     const uint32_t words = uint32_t(uintptr_t(p2));
     pcc::GammaFit f;
-    if (gA.pcc >= 2 && p1 && words >= pcc::kGammaWords) f = pcc::fitGamma(static_cast<const uint32_t *>(p1), words);
+    if (gA.profileLevel && p1 && words >= pcc::kGammaWords) f = pcc::fitGamma(static_cast<const uint32_t *>(p1), words);
     IOLockLock(gLock);
     ++gS.gammaCalls;
-    gS.lastGammaWhy = gA.pcc < 2 ? "piano-dpu-pcc=1: logged only" : f.why;
+    gS.lastGammaWhy = words ? f.why : "no gamma payload";
     gS.gammaWorstMilli = f.worstMilli;
     gS.gammaWords = words;
     gS.gammaLog = gS.wake = true;
     IOLockWakeup(gLock, &gS, false);
-    if (f.ok) {
-      ++gS.gammaFits;
-      gS.color.setGamma(f.m);
+    if (gA.profileLevel && pcc::replaceGamma(gS.color, f, p1, words)) {
+      if (f.ok) ++gS.gammaFits;
       gS.colorDirty = gS.wake = true;
       IOLockWakeup(gLock, &gS, false);
     }

@@ -200,14 +200,14 @@ void nativePanelModes()
     Caller internal{.builtin = true};
     assert(select(true, 120, kColorID, 1003, true).action == Action::change);
     assert(select(true, 120, kColorID, 1003).action == Action::badTiming);
-    assert(count(true, true) == 4 && kTimings[2].id == 1002 && kTimings[2].hz == 144);
+    assert(count(true, true) == 7 && kTimings[2].id == 1002 && kTimings[2].hz == 144);
     for (unsigned i = count(true, true); i; --i) {
         const Timing timing = kTimings[i - 1];
         assert(display.request(timing.id, internal) == success);
         assert(display.activeHz == timing.hz && display.hardwareHz == timing.hz && display.id == timing.id);
         assert(display.due == 500 + 1000000 / timing.hz && !display.parked);
     }
-    assert(!internal.aborts && (display.hardwareRequests == std::vector<unsigned>{90, 144, 60, 120}));
+    assert(!internal.aborts && (display.hardwareRequests == std::vector<unsigned>{30, 48, 50, 90, 144, 60, 120}));
 
     // A verified rollback leaves the old timing ID and both refresh clocks intact.
     Caller caller;
@@ -271,5 +271,5 @@ int main()
     terminalResults();
     deferredModeKeepsPresentationOnline();
     stopWhileWaiting();
-    std::puts("NativeGopDisplay modes: native 60/90/120/144, built-in pacing, saved modes, serialized power/color, terminal results and stop passed");
+    std::puts("NativeGopDisplay modes: native 30/48/50/60/90/120/144, built-in pacing, saved modes, serialized power/color, terminal results and stop passed");
 }

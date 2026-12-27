@@ -197,7 +197,7 @@ class Controller {
   void applied(unsigned hz) { hz_ = hz; }
   unsigned hz() const { return hz_; }
   void disable() { broken_ = true; }
-  void rearm() { broken_ = false; }   // after a failure, on a root write of the bits (capped by the caller: kMaxRearms)
+  void rearm() { broken_ = false; }   // after a failure, on a root write of the bits
   bool broken() const { return broken_; }
   uint64_t frames() const { return frames_; }
   uint64_t cursors() const { return cursors_; }
@@ -313,8 +313,6 @@ class RateClock {
   unsigned used_ = 0, hz_ = 0;
   uint64_t sinceMs_ = 0, otherMs_ = 0;
 };
-
-constexpr unsigned kMaxRearms = 3;   // re-arms by a write of the bits after a failure, per boot
 
 // How a failed attempt ended (the state sysctl's fail_outcome).
 enum class Outcome : uint8_t { none, refused, storeFree, rolledBack, unverified };

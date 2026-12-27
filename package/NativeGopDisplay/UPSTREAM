@@ -20,8 +20,8 @@ are the same as the source file's (its README), and its macOS build binds IOMobi
 the 27.3 (26C5035r) collection, not the 27.0.1 collection this KC uses. Its DPU direct-flip path (dpu-scanout=2) is the later step.
 
 UniXNU-piano (2026-11-11): the PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), new code, each off without its boot argument:
-piano-dpu-pcc (swap_set_color_matrix / set_gamma_table logged and handed to PianoDpuColorMatrix / PianoDpuGammaTable; without it both
-stay the stubs AppleParavirtDisplay has), piano-dpu-panel (each display power change to PianoDpuPanel), piano-dpu-refresh=auto (each
+piano-dpu-pcc (swap_set_color_matrix logged only, ICC blocks handed to PianoDpu; without it and for set_gamma_table always
+the stubs AppleParavirtDisplay has), piano-dpu-panel (each display power change to PianoDpuPanel), piano-dpu-refresh=auto (each
 frame shown to PianoDpuSwap). The service is found by class, as PianoBacklight's.
 
 UniXNU-piano (2026-11-11): PianoDp's D6 probe (docs/drivers/displayport.md D6), new code, off without its boot arguments (piano-dp=1
@@ -69,8 +69,8 @@ _IOMobileFramebufferSwapSetICCCurve, whose body branches on the first payload wo
 0x33's 16 s15Fixed16 words (both negative conventions, +-4 refused) give their top-left 3x3 as nine S31.32 words to
 PianoDpuColorMatrix in the ICC's own function slot 15 (a swap-path slot is never overwritten; fDpuNightShift forces
 fDpuPcc 0, so Night Shift's location-9 set_matrix path cannot both feed the PCC), 0x34's 163 s15Fixed16 samples are
-interpolated into the 771-word IOMFBGammaTable and handed to PianoDpuGammaTable exactly as set_gamma_table hands its table
-(only piano-dpu-pcc=2 fits it, and only three scaled-copy ramps become a PCC diagonal - a real tone curve is refused there,
+interpolated into the 771-word IOMFBGammaTable and handed to PianoDpuGammaTable
+(only three scaled-copy ramps become a PCC diagonal - a real tone curve is refused there,
 the DPU's gamma block is not built). get_block reads the last accepted payload back, get_block_size its fixed size
 (0x40 / 0x290). Off, an unknown block command, a malformed length or scalar count and an undecodable payload answer as the
 stub did (Unsupported) or kIOReturnBadArgument; lengths are exact, nothing reads or writes out of bounds. Needs-live-check
@@ -81,3 +81,32 @@ DISP2, 2026-12-27. New Piano GPL-2.0-or-later code in NativeGopDisplay.cpp, GopV
 handoff and paired DirectScanout.inc. Reference only, onepluspad-2pro-macos
 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent, drivers/common/include/SurfacePixels.h
 and userland/gop-shot/Decompress.m. No donor source copied. Direct's own MIT texture layout is unchanged.
+
+Piano timing IDs and profile delivery (2026-12-27). Original changes for the verified seven-rate panel
+and the shared PCC worker. The worker now composes profiles with Night Shift. The known block payload is
+a minimum size and unused scalars do not affect decoding. Reference comparison only with
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, NativeGopDisplay mode selection.
+Existing origin and licence unchanged. No donor code imported.
+
+UniXNU-piano (2026-12-27): GopSwapAccounting.h, the display accounting hooks and tests/swap_accounting*
+are local GPL-2.0-or-later work. Per-head counters observe queue exits, cursor folds, worker presentations
+and notification delivery. Existing display, timeline and frame-info credits are unchanged.
+
+GopScale.h (2026-12-27, BSD-2-Clause-Patent). Axis, axis, lerp and the two retained source rows come from
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/display/NativeGopDisplay/GopScale.h. Left out: its plan and partial geometry; here all of a desktop goes to all of the
+panel, each band worker has one workspace, and NativeGopDisplay.cpp's compose and composeBands draw with it when PianoDpu's scaler
+does not take the size. overlayOnSource (GopCompose.h) and tests/scaled_desktop* are Piano GPL-2.0-or-later work.
+
+UniXNU-piano (2026-12-27): the USB-C display on its own output, yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp and GopExternal.h (7d96135c, a81cf474, 6879f843, 1732f323) -> NativeGopDisplay.cpp (runDpJob, tickDp_gated, powerDp, the display's attributes) and GopDpHead.h
+  (a dark head stays plugged, settled). WindowServer's surfaces are flipped as they are; its cursor has the output's own plane.
+  Local differences: the head query, generations, swap accounting and work loop are this driver's own. The composition into memory for
+  this display, the yield of the panel's direct scanout and of its cursor plane are gone.
+New code: tests/external_fixture.h, tests/test_gop_external.py.
+
+SurfacePixels.h (2026-12-27). Adapted from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+BSD-2-Clause-Patent, drivers/common/include/SurfacePixels.h (commits e6e7ef40, dd442b98 and 215528b8): the idea of one function
+that both the Metal driver and the display evaluate, the two structures and the UBWC 5.0 sizes. Changed for Piano: only the panel's
+own one-plane '&BGA' frame at offset 0 is compressed, everything else keeps IOSurface's rows. PianoDpu and Direct include it here.

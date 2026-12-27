@@ -2763,7 +2763,7 @@ static void testDirectScanout()
     idle::Controller refresh;
     refresh.configure(startup.idle);
     if (!startup.idleRefusal(r.f.directBusy())) refresh.arm(100);
-    CHECK(refresh.armed() && refresh.bits() == idle::kBitDark && refresh.decide(1500).hz == 120);
+    CHECK(refresh.armed() && refresh.bits() == (idle::kBitDark | idle::kBitStatic) && refresh.decide(1500).hz == 60);
     CHECK(refresh.display(false, 1600) && refresh.decide(1600).hz == 30);
     refresh.setDarkIdle(true);
     CHECK(refresh.darkIdle() && refresh.decide(1600).hz == 30);

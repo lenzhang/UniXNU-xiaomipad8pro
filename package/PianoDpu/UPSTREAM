@@ -53,8 +53,8 @@ The writing slices' facts (specifications only, nothing copied):
     a location word and nine 64-bit words) and iomfb_template.c (the identity as 1 << 32 on the diagonal, DRM's S31.32 CTM passed
     through): the layout taken for IOMFBColorFixedMatrix (DpuPcc.h), to be confirmed by B1d-0's log.
   The iOS gamma table layout (3 x 257 32-bit words, 0xc0c bytes, channels at words 0x001/0x102/0x203) as public open-source iOS
-    night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the hypothesis behind
-    piano-dpu-pcc=2 only, to be confirmed by B1d-0's log.
+    night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the layout
+    NativeGopDisplay builds for PianoDpuGammaTable from the ICC curve; macOS's own unsized table is never read.
 
 Specifications only (no code, comment or table copied; GPL-2.0): the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, branch
 piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01): drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h (sha256
@@ -108,3 +108,56 @@ DISP2, 2026-12-27. DpuFlip.*, PianoDpuFlipClient.h and tests are Piano GPL-2.0-o
 a35edc10d and bd19f0b2a. Selector 7 carries the layout exported by the paired Direct texture on SM8750.
 Reference only, onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent,
 drivers/soc/display/Sm8750Dpu/DpuUbwc.h and drivers/common/include/SurfacePixels.h. No source imported.
+
+Piano stock DFPS and colour replay (2026-12-27, GPL-2.0-or-later). Original changes in DpuModes.h,
+DpuModeSwitch.h, DpuSliceArgs.h, PanelColour.h, the panel worker and panelcolour host tests use this
+package's NT36532 timing, DCS, PCC and live route data. Comparison only with yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent), in particular the timing transaction
+and active mixer handling. No donor source, calibration, electrical values or panel payloads imported.
+
+N69 P81 cold display restore. Adapted from yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent. See
+NOTICE.full-suspendpanel-1227.md for file and revision credits and LICENSE.full-suspendpanel-1227
+for the original terms. DpuCold.h, DpuColdLink.h, DpuSuspend.h, DpuColdKernel.inc, SleepScanout.h,
+the panel rate order and tests use the SM8750 display sequencing with Piano's NT36532, two DSI
+hosts, existing P81 PPS, active colour programming and KTZ8866 display-power handoff.
+
+SMMU faults that cost their own frame (2026-12-27). Mechanism from yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent,
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.: 1169f7094c068780922c86bd37dfdd2f60ec0ecf (SCTLR.HUPCF, a fault
+is told, cleared and the frame stays) and c7efd7cf8c7ebcf799753479950b35c6cbeeb72d (it counts for the output whose window it was in),
+drivers/soc/display/Sm8750Dpu/{DpuSmmu.h,DpuFlip.h}. DpuSmmu.h and DpuFlip.h re-express it for Piano's windows; taking the faulted
+frame off again, the direct lease, the scaled flip and the UBWC decode error are Piano GPL-2.0-or-later work, as is the core clock
+and bandwidth rule for scaled desktops (specification: Linux dpu_plane.c _dpu_plane_calc_clk and _dpu_plane_calc_bw).
+
+The DisplayPort output (2026-12-27; host-tested), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/display/Sm8750Dpu/{DpuOutput.h, DpuCursor.h, DpuUbwc.h, DpuFlip.h} (7d96135c, 7d750869, a81cf474,
+  3c98d558, e7b78fe8, 2dded0f3, c7efd7cf, 7cd8b580) -> DpuExternal.h;
+  drivers/soc/display/Sm8750Dpu/DpuSmmu.h (the pools and their slots) -> DpuExternalDma.h;
+  drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h (the external request) -> PianoDpuFlipClient.h, selector 9;
+  drivers/common/include/Sm8750DpuOutput.h -> package/include/PianoDpuOutput.h;
+  drivers/soc/display/Sm8750Dpu/tests/external_host.cpp (its rig from flip_rig.h and flip_model.h) -> tests/dpu_external_host.cpp.
+  Local differences: this package's translation, windows, clean epochs and waiter are used; the output takes Piano's free blocks (CTL1,
+  LM4 and LM5, MERGE_3D 2, DMA0-2, INTF0); the head, its clock and its bandwidth stay with DpuDpKernel.cpp and the new DpuDpSession.h.
+  This replaces the copy engine and its three-slot arena (DpuDpDma.h, DpuDpScanout.cpp), which shared the panel's lock and pipes.
+
+MDSS top's UBWC decoder words (2026-12-27; host-tested), yzddmr6/onepluspad-2pro-macos dd442b98652b41a21fec65b171d2de1b86985e3e,
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/display/Sm8750Dpu/DpuUbwc.h (kMdssWords, isMdssWord) -> DpuUbwc.h. Checked against Linux drm/msm msm_mdss.c
+  msm_mdss_6x_setup_ubwc, registers/display/mdss.xml and soc/qcom/ubwc_config.c ubwc_5_0_hbb16 (facts only).
+  Local differences: the words are read back and a compressed frame is refused when they do not hold; they are checked at every
+  compressed flip instead of at a change of layout, and the DisplayPort output does the same.
+
+Compressed direct leases (2026-12-27, GPL-2.0-or-later). Original changes in DpuFlip.h, PianoDpuFlipClient.h and the flip and layout
+host tests. The surface's layout comes from package/NativeGopDisplay/SurfacePixels.h, whose origin is in that package's UPSTREAM.
+
+MDP clock restore for a prepared fast mode that never starts (2026-12-27; host-tested), sqlsec/Snapdragon-Hackintosh
+7b21c71240905030d3a953f035db7cb9b46f3c2a (MIT, Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors),
+tools/stage1-kc/native-display/X1EGopDisplay.cpp (restoreMdpClockLocked after detach):
+  DpuModeSwitch.h: when a 120/60 Hz to 144 Hz transaction raised the 575 MHz MDP clock but its timing is not committed (refusal before
+  staging, failed stage before the timing is touched, or a verified rollback), lower the clock and release the high MM0 vote back to
+  the previous mode; tests/dpu_mode_switch_host.cpp fastModeAbortRestoresClock and tests/dpu_dp_kernel_fixture.cpp's fast-mode failures
+  (clock and vote restored when a fast connection fails before it starts).
+
+DP DSC encoders and two-pixel INTF0 timing (2026-12-28): see UPSTREAM.dp-dsc-5k-minrate-1228,
+NOTICE.dp-dsc-5k-minrate-1228.md and LICENSE.dp-dsc-5k-minrate-1228.

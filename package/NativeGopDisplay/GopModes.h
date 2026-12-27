@@ -18,7 +18,8 @@ constexpr bool readyPair(bool requested, bool dpuReady, unsigned verifiedHz)
 struct Timing {
     unsigned id, hz;
 };
-constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}, {kTimingID + 3, 90}};
+constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}, {kTimingID + 3, 90},
+                               {kTimingID + 4, 50}, {kTimingID + 5, 48}, {kTimingID + 6, 30}};
 constexpr unsigned kMaxTimings = sizeof kTimings / sizeof kTimings[0];
 
 constexpr unsigned count(bool paired, bool native = false) { return paired ? (native ? kMaxTimings : 2) : 1; }

@@ -114,7 +114,7 @@ void testStartup()
   for (unsigned hz : {0u, 60u, 90u, 120u, 144u, UINT32_MAX}) {
     boot.numbers["piano-dpu-modes"] = hz;
     args = boot.slices();
-    const bool qualified = hz == 60 || hz == 120 || hz == 144;
+    const bool qualified = hz == 60 || hz == 90 || hz == 120 || hz == 144;
     CHECK(args.modeHz == (qualified ? hz : 0));
     CHECK(args.modesEnabled() == qualified && args.ahbVote == unsigned(qualified));
   }
@@ -176,7 +176,7 @@ void testDynamicStartup()
   boot.numbers["piano-dpu-direct-scanout"] = 1;
   CHECK(stream() == pianodpd::Stream::desktop && boot.slices().nativeRefresh && boot.slices().directScanout);
   boot.numbers.erase("piano-dpu-direct-scanout");
-  CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitDark) && !panel.allowsIdleBits(idle::kBitContent));
+  CHECK(panel.idle.bits == (idle::kBitDark | idle::kBitStatic) && panel.allowsIdleBits(idle::kBitsAll));
   CHECK(!panel.idleRefusal());
   boot.numbers["piano-dp-stream"] = 1;
   CHECK(!boot.slices().nativeRefresh && !boot.slices().directScanout && boot.slices().fixedPanel());
@@ -187,13 +187,13 @@ void testDynamicStartup()
   boot.numbers.erase("piano-dp-stream");
 
   boot.numbers["piano-dpu-idle-refresh"] = idle::kBitsAll;
-  CHECK(boot.slices().idle.bits == idle::kBitDark);
+  CHECK(boot.slices().idle.bits == idle::kBitsAll);
   boot.numbers["piano-dpu-idle-refresh"] = 0;
   CHECK(boot.slices().idle.bits == 0);
   boot.numbers.erase("piano-dpu-idle-refresh");
   boot.numbers["piano-dpu-dyn-refresh"] = 0;
   const auto fixed = boot.slices();
-  CHECK(fixed.idle.bits == 0 && fixed.idleRefusal() && !fixed.nativeRefresh);
+  CHECK(fixed.idle.bits == 0 && !fixed.idleRefusal() && !fixed.nativeRefresh);
   boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dpu-direct-scanout"] = 0;
   CHECK(!boot.slices().idleRefusal());   // dark-idle can still run when the flip path permits it
@@ -208,7 +208,7 @@ void testDynamicStartup()
         for (const char *legacy : {static_cast<const char *>(nullptr), "0", "auto", "plan", "60", "120", "other"}) {
           boot.refresh = legacy;
           const auto args = boot.slices();
-          CHECK(args.dynamicRefresh == (option == 1 && hz == 120 && (db == 1 || db == 2) && (!legacy || !std::strcmp(legacy, "0"))));
+          CHECK(args.dynamicRefresh == (option == 1 && hz == 120 && (db == 1 || db == 2) && (!legacy || !std::strcmp(legacy, "0") || !std::strcmp(legacy, "other"))));
           CHECK(!args.presentationRefresh && args.allowsIdleBits(idle::kBitsAll));
           CHECK(args.nativeRefresh == args.dynamicRefresh);
           for (uintptr_t target : {uintptr_t(60), uintptr_t(90), uintptr_t(120), uintptr_t(144), UINTPTR_MAX}) {
@@ -464,7 +464,7 @@ void testPanelModeArg()
 {
   for (unsigned value : {0u, 1u, 5u, 15u, 16u, UINT32_MAX}) {
     const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-panel", 1}, {"piano-dpu-panel-mode", value}}};
-    CHECK(boot.slices().panelMode == (value > 15 ? 15u : value));
+    CHECK(boot.slices().panelMode == (value & 31u));
   }
   CHECK((BootArgs{{{"piano-dpu", 2}, {"piano-dpu-panel", 1}}}).slices().panelMode == 1);
 }

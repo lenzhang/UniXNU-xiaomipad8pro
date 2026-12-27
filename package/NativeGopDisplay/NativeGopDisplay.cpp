@@ -1987,23 +1987,23 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fWakeFrameSync = fBacklightCallout && wakeFrameSync == 1;
     if (fWakeFrameSync)
         setProperty(pianowakeframe::kSwitch, true);
-    if (!fExternal)
-        PE_parse_boot_argn("piano-dpu-pcc", &fDpuPcc, sizeof(fDpuPcc));
     unsigned colorLog = 0;
     PE_parse_boot_argn("native-gop-display-color-log", &colorLog, sizeof(colorLog));
     unsigned nightShift = 1;   // governed default on: the token leaves the line; an explicit =0 still turns it off
     PE_parse_boot_argn("native-gop-display-night-shift", &nightShift, sizeof(nightShift));
     fDpuNightShift = gopcolor::nightShiftEnabled(nightShift, fExternal);
     fColorLog = (colorLog == 1 && !fExternal) || fDpuNightShift;
+    fDpuPcc = fDpuNightShift ? 1u : 0u;
+    if (!fExternal)
+        PE_parse_boot_argn("piano-dpu-pcc", &fDpuPcc, sizeof(fDpuPcc));
     if (fDpuNightShift) {
-        fDpuPcc = 0;
         GOPLOG("night shift: set_matrix (slot 309, location 9) and setBrightnessCorrection (slot 314) routed to PianoDpu\n");
     } else if (fColorLog)
         GOPLOG("color log: set_matrix (slot 309) and setBrightnessCorrection (slot 314) logged, then answered unsupported as the "
                "family does (native-gop-display-color-log=1; nothing applied)\n");
-    unsigned dpuPanel = 0;   // Use the installed backlight-only path. The panel-sleep test passes =1.
+    unsigned dpuPanel = 1;   // PianoDpu coordinates light sleep with the dark display slot.
     PE_parse_boot_argn("piano-dpu-panel", &dpuPanel, sizeof(dpuPanel));
-    fDpuPanel = dpuPanel == 1 && !fExternal;
+    fDpuPanel = dpuPanel != 0 && !fExternal;
     if (fDpuPanel) {
         unsigned touch = pianoboot::kDefaultTouchLevel;
         PE_parse_boot_argn("piano-touch", &touch, sizeof(touch));
@@ -2498,7 +2498,7 @@ bool NativeGopDisplay::start_hardware()
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
     if (fNativeModes)
-        GOPLOG("M3: display attributes published (60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
+        GOPLOG("M3: display attributes published (30, 48, 50, 60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
     else if (fDynamicRefresh)
         GOPLOG("M3: display attributes published (120 and 60 Hz, 8-bit SDR sRGB, %s)\n",
                hardwarePair() ? "hardware timing pair" : "software pacing over 120 Hz scanout");
@@ -9200,13 +9200,13 @@ IOReturn NativeGopDisplay::get_gamma_table(IOMFBGammaTable *) {return kIOReturnU
 
 // piano-dpu-pcc: the gamma table's first 16 words logged when it changes (its layout is what B1d-0 is for) and the table handed to
 // PianoDpu; with piano-dpu-pcc=2 PianoDpu reads 771 words (3 x 257, the 0xc0c-byte layout DpuPcc.h assumes) and fits a diagonal.
-// Without the argument this is the stub it was (success, nothing done).
+// Only level 2 assumes the raw layout. Decoded blocks supply their own size.
 IOReturn NativeGopDisplay::set_gamma_table(IOMFBGammaTable *table)
 {
-    if (!fDpuPcc || !table)
+    if (fDpuPcc < 2 || !table)
         return kIOReturnSuccess;
     const uint32_t *w = reinterpret_cast<const uint32_t *>(table);
-    const unsigned words = fDpuPcc >= 2 ? kGammaWords : 16;
+    const unsigned words = kGammaWords;
     uint32_t hash = 2166136261u;
     for (unsigned i = 0; i < words; i++)
         hash = (hash ^ w[i]) * 16777619u;
@@ -9217,10 +9217,10 @@ IOReturn NativeGopDisplay::set_gamma_table(IOMFBGammaTable *table)
     if (++fGammaChanges <= 8 || fGammaChanges % 100 == 0)
         GOPLOG("set_gamma_table #%u (call %u): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x%s\n",
               fGammaChanges, fGammaCalls, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
-              w[15], fDpuPcc >= 2 ? " (771 words handed over)" : "");
+              w[15], " (771 words handed over)");
     IOService *dpu = dpuService(true);
     if (dpu)
-        dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w), reinterpret_cast<void *>(uintptr_t(fDpuPcc >= 2 ? kGammaWords : 0)),
+        dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w), reinterpret_cast<void *>(uintptr_t(words)),
                                   nullptr, nullptr);
     return kIOReturnSuccess;
 }
@@ -9235,8 +9235,7 @@ IOReturn NativeGopDisplay::get_color_remap_mode(DisplayColorRemapMode *mode) con
     return kIOReturnSuccess;
 }
 // piano-dpu-pcc: each new matrix of a function logged as its nine 64-bit words (taken to be S31.32, DpuPcc.h; B1d-0 checks that) and
-// handed to PianoDpu's PCC; the same matrix again (it may come with every swap) is only counted. Without the argument this is the
-// stub it was.
+// handed to PianoDpu's PCC; the same matrix again (it may come with every swap) is only counted. The built-in colour worker shares the latch with Night Shift.
 IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, IOMFBColorMatrixFunction function, unsigned int arg)
 {
     if (!fDpuPcc || !matrix)
@@ -9265,10 +9264,7 @@ IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, 
 // (0xE00002C7, kIOReturnUnsupported) and a System Settings profile never reached the panel. With piano-dpu-pcc the two known
 // blocks are decoded and handed to the PCC callouts the family already has: 0x33's matrix to PianoDpuColorMatrix (in its own
 // function slot, so a swap-path slot is never overwritten and Night Shift's location-9 set_matrix path stays untouched - and
-// fDpuNightShift forces fDpuPcc 0, so the two cannot both feed the PCC), 0x34's TRC curve to PianoDpuGammaTable as the
-// 771-word table set_gamma_table hands over (only piano-dpu-pcc=2 fits it; a real tone curve is refused there - the DPU's
-// gamma block is not built). Off, malformed lengths or scalars, an undecodable payload and an unknown block command answer
-// as the stub did (Unsupported) or kIOReturnBadArgument, with no out-of-bounds access: the lengths are exact.
+// the worker composes both before a single PCC latch), 0x34's decoded ramp to the diagonal fit. No GC programming.
 IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int second, unsigned long long const *,
                                      unsigned int scalarCount, unsigned char const *payload, unsigned long payloadLen)
 {
@@ -9278,7 +9274,7 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
     if (!g.ok)
         return kIOReturnUnsupported;   // piano-dpu-pcc=0, or a block command the framework does not send
     if (g.slot == 0) {
-        const gopblock::MatrixDecode m = gopblock::decodeMatrix(payload, unsigned(payloadLen));
+        const gopblock::MatrixDecode m = gopblock::decodeMatrix(payload, g.size);
         if (!m.ok) {
             GOPLOG("set_block %#x: refused: %s\n", g.id, m.why);
             return kIOReturnBadArgument;
@@ -9314,7 +9310,7 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
             [&]() __attribute__((noinline)) {
                 GOPLOG("set_block %#x #%u (call %u): %u scalars, 4x4 s15.16 -> 3x3 S31.32 %016llx %016llx %016llx | %016llx %016llx %016llx | "
                        "%016llx %016llx %016llx (%lld %lld %lld | %lld %lld %lld | %lld %lld %lld thousandths), column 4 words non-zero %u; "
-                       "PianoDpuColorMatrix slot %u -> %#x\n", g.id, changes, calls, gopblock::kMatrixScalars, m.words[0], m.words[1], m.words[2],
+                       "PianoDpuColorMatrix slot %u -> %#x\n", g.id, changes, calls, scalarCount, m.words[0], m.words[1], m.words[2],
                        m.words[3], m.words[4], m.words[5], m.words[6], m.words[7], m.words[8], gopcolor::s3132ToMilli(m.words[0]),
                        gopcolor::s3132ToMilli(m.words[1]), gopcolor::s3132ToMilli(m.words[2]), gopcolor::s3132ToMilli(m.words[3]),
                        gopcolor::s3132ToMilli(m.words[4]), gopcolor::s3132ToMilli(m.words[5]), gopcolor::s3132ToMilli(m.words[6]),
@@ -9323,7 +9319,7 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
         return result;
     }
     PianoTemporary<gopblock::CurveDecode> curve([&] {
-        return gopblock::decodeCurve(payload, unsigned(payloadLen));
+        return gopblock::decodeCurve(payload, g.size);
     });
     if (!curve)
         return kIOReturnNoMemory;
@@ -9357,14 +9353,13 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
     IOService *dpu = dpuService(true);
     if (!dpu)
         return kIOReturnNotReady;
-    // Exactly set_gamma_table's hand-over: 771 words only when piano-dpu-pcc=2 fits them (PianoDpuGammaTable refuses a
-    // curve that is not three scaled-copy ramps, and logs-only answers Unsupported at piano-dpu-pcc=1).
-    const unsigned words = fDpuPcc >= 2 ? gopblock::kGammaWords : 0;
+    // This decoded buffer has a known size, independent of the opaque gamma-table ABI.
+    const unsigned words = gopblock::kGammaWords;
     const IOReturn result = dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(c.gamma),
                                                       reinterpret_cast<void *>(uintptr_t(words)), nullptr, nullptr);
     if (changed && (changes <= 8 || changes % 100 == 0))
         GOPLOG("set_block %#x #%u (call %u): %u scalars, sub-type %u, 163 s15.16 samples -> %u gamma words%s; "
-               "PianoDpuGammaTable -> %#x\n", g.id, changes, calls, gopblock::kCurveScalars, c.type, words,
+               "PianoDpuGammaTable -> %#x\n", g.id, changes, calls, scalarCount, c.type, words,
                c.clamped ? " (negatives clamped)" : "", result);
     return result;
 }

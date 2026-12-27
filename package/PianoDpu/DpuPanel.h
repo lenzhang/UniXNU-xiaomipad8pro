@@ -41,6 +41,7 @@
 #pragma once
 #include "DpuPanelTrace.h"
 #include "DpuDsc.h"
+#include "DpuModes.h"
 
 namespace pianodpu {
 namespace panel {
@@ -381,7 +382,7 @@ Replay sendOnCommand(Io &io, const Options &o, bool commandOnly)
     for (unsigned i = 0; i < len; ++i) payload[i] = paneltables::kOnCommand[at + i];
     // The live rate's group replaces the table's boot-time (120 Hz) B2/B3 bytes when the caller sets a rate.
     if (o.rateHz && len == 2 && (payload[0] == 0xb2 || payload[0] == 0xb3))
-      for (const Mode &m : kModes)
+      for (const Mode &m : modes::kPanelModes)
         if (m.hz == o.rateHz) payload[1] = payload[0] == 0xb2 ? m.b2 : m.b3;
     if (!dcsAllowed(payload[0], true)) {
       rp.failedAt = int(index);

@@ -38,7 +38,7 @@ static uint32_t fixed16(int64_t v) { return uint32_t(v); }
 // The gate --------------------------------------------------------------------------------------------------------------------------------
 static void testGate()
 {
-  // Default off (and fDpuNightShift forces fDpuPcc = 0): every answer is the stub's, nothing is a bad argument.
+  // Explicit off: every answer is the stub's, nothing is a bad argument.
   for (const uint32_t id : {kIccMatrix, kIccCurve, 0x35u, 0u, 0xffffffffu}) {
     const Gate g = gate(0, id, 0, kMatrixScalars, kMatrixPayloadLen, true);
     CHECK(!g.ok && !g.badArgument && g.id == 0);
@@ -55,17 +55,17 @@ static void testGate()
   // An unknown command is the stub's Unsupported, not a bad argument, whichever argument it is.
   const Gate unknown = gate(1, 0x35, 0, 3, 0x40, true);
   CHECK(!unknown.ok && !unknown.badArgument && unknown.id == 0);
-  // The matrix's envelope: exactly 3 scalars, exactly 0x40 bytes, a buffer.
+  // The matrix's envelope: a buffer of at least 0x40 bytes.
   CHECK(gate(1, kIccMatrix, 0, 3, 0x40, true).ok);
-  CHECK(gate(1, kIccMatrix, 0, 2, 0x40, true).badArgument);
-  CHECK(gate(1, kIccMatrix, 0, 4, 0x40, true).badArgument);
-  CHECK(gate(1, kIccMatrix, 0, 3, 0x48, true).badArgument);
+  CHECK(gate(1, kIccMatrix, 0, 2, 0x3f, true).badArgument);
+  CHECK(gate(1, kIccMatrix, 0, 4, 0x40, true).ok);
+  CHECK(gate(1, kIccMatrix, 0, 3, 0x48, true).ok);
   CHECK(gate(1, kIccMatrix, 0, 3, 0x40, false).badArgument);   // payload == nullptr
-  // The curve's envelope: exactly 4 scalars, exactly 0x290 bytes.
+  // The curve's envelope: a buffer of at least 0x290 bytes.
   CHECK(gate(1, 0, kIccCurve, 4, 0x290, true).ok);
-  CHECK(gate(1, 0, kIccCurve, 3, 0x290, true).badArgument);
-  CHECK(gate(1, 0, kIccCurve, 5, 0x290, true).badArgument);
-  CHECK(gate(1, 0, kIccCurve, 4, 0x291, true).badArgument);
+  CHECK(gate(1, 0, kIccCurve, 3, 0x28f, true).badArgument);
+  CHECK(gate(1, 0, kIccCurve, 5, 0x290, true).ok);
+  CHECK(gate(1, 0, kIccCurve, 4, 0x291, true).ok);
   CHECK(gate(1, 0, kIccCurve, 4, 0x290, false).badArgument);
   // The slots and the fixed sizes the readback serves.
   const Gate m = gate(1, kIccMatrix, 0, 3, 0x40, true), c = gate(1, 0, kIccCurve, 4, 0x290, true);
