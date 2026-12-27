@@ -10,6 +10,7 @@ What `../../air/0083-*.patch` must do. `../../air/slim-system/UPSTREAM.md` says 
 | `products.metal`, `products.rs` | The tensor calls of the 26.2, 27.0 and 27.3 deployment targets give the same product |
 | `constants.metal`, `constants.rs` | File-scope constants worked out from function constants, set and unset |
 | `waits.metal`, `waits.rs` | An atomic wait ends once the value has changed |
+| `stencil.metal` | A fragment function that writes stencil, for the whole compiler (`tools/run-corpus.py`) |
 | `half3.c` | A control: a word read from a vector of three halves, and the half after it, through Mesa's `nir_opt_deref` |
 
 `bash host.sh` runs the `.rs` files on the production patch series with the suites of the parts the
