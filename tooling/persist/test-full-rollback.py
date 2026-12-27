@@ -740,7 +740,7 @@ class RestoreAndroid(Case):
 class Update(Case):
     def armed(self, name):
         unit = self.unit(name, 'installed')
-        self.ok(unit, 'abl-check', 'identity-kept', 'map', 'boot-compose', 'trial-arm', options=NEXT)
+        self.ok(unit, 'abl-check', 'identity-kept', 'map', 'boot-compose', 'trial-arm', '--new-backup', options=NEXT)
         self.assertEqual(unit.tablet.writes, [])
         self.assertEqual((unit.disk / GUARD).read_text(), '88')
         return unit, (*NEXT, '--boot-image', state(unit)['boot_image'])
@@ -783,16 +783,22 @@ class Update(Case):
         self.refused(unit, 'serial-number, unique-chip-id would change', 'identity-kept', options=NEXT)
 
     def test_an_android_update_gets_the_selector_again(self):
-        """Android wrote a new boot_a: the next image is made of that one."""
+        """A new Android was flashed, boot_a and what goes with it: the next image is made of that one."""
         unit = self.unit('three', 'installed')
         fresh = android_boot('2026-12-01')
         tp.write_at(unit.lun4, tp.LUN4['boot_a'][1], fresh)
-        self.ok(unit, 'abl-check', 'map', 'backup', 'boot-compose', 'boot-a', '--new-backup', options=FIRST)
+        tp.write_at(unit.lun4, tp.LUN4['vendor_boot_a'][1], os.urandom(B))
+        self.ok(unit, 'abl-check', 'identity-kept', 'map', 'boot-compose', 'trial-arm', '--new-backup', options=FIRST)
+        options = (*FIRST, '--boot-image', state(unit)['boot_image'])
+        (unit.disk / GUARD).write_text('0')
+        self.ok(unit, *self.second[:-3], options=options)
         now, android = ms.boot_hook.read_android(unit.boot_a()), ms.boot_hook.read_android(fresh)
         self.assertEqual((now['kernel'], now['avb']['props']), (android['kernel'], android['avb']['props']))
         self.assertIsNotNone(now['uefi'])
         self.ok(unit, 'map', 'boot-compose', 'boot-a', options=FIRST)
         self.assertEqual(unit.tablet.writes, [])
+        self.ok(unit, 'rollback', 'boot-a', options=options)
+        self.assertEqual(unit.boot_a(), fresh)
 
 
 class Reinstall(Case):

@@ -647,6 +647,7 @@ class Session:
         if a.new_backup and self.execute and not self.interrupted:
             self.state.pop('backup_name', None)
             self.state.pop('backups', None)
+            self.state.pop('companion_pair', None)     # Android may have been flashed anew since: the new set holds what is there now
         if os.environ.get('PIANO_TEST_NO_REAL_DEVICE') != '1':   # a rehearsal's PATH already has the fake shims; never the real platform-tools
             os.environ['PATH'] = PLATFORM_TOOLS + os.pathsep + os.environ['PATH']
         self.gpt = json.loads((OUT / 'gpt.json').read_text()) if (OUT / 'gpt.json').is_file() else None
@@ -772,9 +773,23 @@ class Session:
             return digest
         return self.sim.get('esp') or self.esp_state()[1] or self.ledger_esp()[1]
 
+    def starts_no_esp(self, sha):
+        """Whether these boot_a contents, this set's verified backup, are an Android or Linux of the tablet's own without UEFI: it boots
+        whatever the ESP holds."""
+        if not self.execute or not sha or ((self.state.get('backups') or {}).get('boot_a') or {}).get('sha256') != sha:
+            return False
+        try:
+            image = boot_hook.read_android(saved_boot_a(self).read_bytes())
+        except ValueError:
+            return False
+        return image['uefi'] is None and boot_hook.has_linux(image['kernel'])
+
     def pair(self, boot_sha, esp_record, what):
         """The rule: an ESP whose ADT asks for more than boot_a's DarwinBoot takes never boots (DarwinBoot refuses the ADT). And the
         memory-plan pair rule (pair_plan) for every pair."""
+        if self.starts_no_esp(boot_sha):
+            self.log(f'  info  {what}: boot_a is the tablet\'s own Android or Linux, which starts no ESP')
+            return
         window = self.esp_window(esp_record)
         name, bound = self.boot_identity(boot_sha)
         if not window or window <= common.OLD_DARWINBOOT_WINDOW_MAX or boot_sha == common.BOOT_A_SHA256:
@@ -3960,8 +3975,8 @@ def ram_boot_a(s):
 
 def need_companion_pair(s, vendor_boot, init_boot, what):
     """The slot-A companion pair must be known and must never change between sessions. On pad1 the known pairs are
-    common.slot_a_pairs(); on another profile the first map records this unit's own pair as the baseline and every later
-    session requires the same one. (The write steps keep common.slot_a_pairs until the unit's pair is registered with
+    common.slot_a_pairs(); on another profile the first map of a backup set records this unit's own pair as the baseline and every
+    later session of the set requires the same one. (The write steps keep common.slot_a_pairs until the unit's pair is registered with
     them, MULTICONFIG.md §5.3: they refuse an unknown pair rather than guess.)"""
     if s.layout.legacy or not s.execute:
         return need_known_pair(s, vendor_boot, init_boot, what)
