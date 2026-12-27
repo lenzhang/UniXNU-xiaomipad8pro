@@ -88,9 +88,6 @@ IsRamPayloadVolume (""")
       Entry->Action = UniXNUActionFastboot;
     } else if (AsciiStrCmp (Action, "language") == 0) {
       Entry->Action = UniXNUActionLanguage;""")
-        # A leftover GRUB file must not resurrect an empty direct-boot slot.
-        anchor = '    if ((Entry->Id != NULL) && (AsciiStrCmp (Entry->Id, "ubuntu") == 0) &&'
-        change(anchor, '    if (Entry->Id && AsciiStrCmp (Entry->Id, "linux") == 0) return;\n' + anchor)
         for os in ["Ubuntu", "Windows"]:
             call = f"Add{os}Loader (Config);"
             change(call, "if (!PianoRamSession ()) " + call, 2)
