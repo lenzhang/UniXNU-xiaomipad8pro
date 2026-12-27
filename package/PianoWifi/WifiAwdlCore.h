@@ -1387,8 +1387,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         SHENG_A80211_POWER_STATUS, SHENG_A80211_P2P_STATE,
       };
       if (req_type == SHENG_A80211_AWDL_PEER_PRESENCE) {
-        /* 26C5035r setPOST_PRESENCE_DONE: exactly 12 B, else EINVAL; the peer address is at +4. */
-        if (!buf || len != SHENG_AWDL_PPP_DONE_BYTES) return err->err_inval;
+        /* 26C5035r setPOST_PRESENCE_DONE: 12 B, the peer address at +4. A longer one is a newer one. */
+        if (!buf || len < SHENG_AWDL_PPP_DONE_BYTES) return err->err_inval;
         if (ops->presence_done) ops->presence_done(ops->ctx, buf + 4u, &hw);
         return 0;
       }
@@ -1423,7 +1423,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         return 0;
       }
       if (req_type == SHENG_A80211_VIRTUAL_IF_STATE) {
-        if (!buf || len != SHENG_AWDL_VIRTUAL_IF_STATE_BYTES) return err->err_inval;
+        if (!buf || len < SHENG_AWDL_VIRTUAL_IF_STATE_BYTES) return err->err_inval;
         return 0;
       }
       if (sheng_awdl_in_u16_list(req_type, kSetHighNoop, sizeof(kSetHighNoop) / sizeof(kSetHighNoop[0]))) {
@@ -1646,7 +1646,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     case SHENG_A80211_AWDL_ADVERTISERS: {
       /* Verified 26C5035r awdl_peer_advert_add (IOCTL 229, 44 B):
        * +0x20 top_master[6], +0x26 addr[6]. */
-      if (!buf || len != SHENG_AWDL_ADVERTISER_BYTES) return err->err_inval;
+      if (!buf || len < SHENG_AWDL_ADVERTISER_BYTES) return err->err_inval;
       const uint8_t *addr = buf + 38u;
       if (sheng_awdl_is_zero_mac(addr)) {
         memset(st->advertisers, 0, sizeof(st->advertisers));

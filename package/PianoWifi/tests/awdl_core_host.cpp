@@ -159,7 +159,16 @@ void testPresenceAndTraffic() {
   Mock mk; sheng_awdl_ops o = makeOps(&mk); auto *st = newState();
   uint8_t ppp[SHENG_AWDL_PPP_DONE_BYTES] = {1, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
   CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, sizeof ppp) == 0 && mk.presence == 1 && mk.presenceMac[0] == 0xaa);
-  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, 8) == 22);   // exactly 12 bytes or EINVAL
+  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, ppp, 8) == 22 && mk.presence == 1);   // too short
+  // A longer request is a newer one: what we read is where it was.
+  uint8_t longer[SHENG_AWDL_ADVERTISER_BYTES + 8] = {};
+  memcpy(longer, ppp, sizeof ppp);
+  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_PEER_PRESENCE, longer, sizeof ppp + 4) == 0 && mk.presence == 2 && mk.presenceMac[0] == 0xaa);
+  CHECK(ioctl(st, o, true, SHENG_A80211_VIRTUAL_IF_STATE, longer, SHENG_AWDL_VIRTUAL_IF_STATE_BYTES - 1) == 22);
+  CHECK(ioctl(st, o, true, SHENG_A80211_VIRTUAL_IF_STATE, longer, SHENG_AWDL_VIRTUAL_IF_STATE_BYTES + 4) == 0);
+  memcpy(longer + 38, ppp + 4, 6);
+  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_ADVERTISERS, longer, SHENG_AWDL_ADVERTISER_BYTES - 1) == 22 && !st->active_advertiser_count);
+  CHECK(ioctl(st, o, true, SHENG_A80211_AWDL_ADVERTISERS, longer, sizeof longer) == 0 && st->active_advertiser_count == 1);
   // Node tracker & AF_LINK sockaddr_dl presence/absence lifecycle for real peers:
   //   1. POST_PRESENCE_DONE announces peer; status update populates real peer RSSI & marks seen.
   //   2. Peer disappearance after expiry emits ABSENT; reappearance re-emits PRESENT with fresh RSSI.
