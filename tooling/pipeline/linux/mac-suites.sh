@@ -11,6 +11,7 @@ suites=(
   package/PianoAudio/tests/run-audio-host.sh
   package/PianoAne/tests/run-ane-host.sh
   package/PianoIR/tests/run-driver-host.sh
+  package/PianoThermal/tests/run-driver-host.sh
   package/AppleKeyStoreState/tests/run-host.sh
 )
 logs=$(mktemp -d "${TMPDIR:-/tmp}/mac-suites.XXXXXX")

@@ -15,9 +15,13 @@
 #ifndef IO_NDELAY
 #define IO_NDELAY 0x10
 #endif
-#ifndef __APPLE__
+#ifndef __APPLE__   /* a BSD kernel's names, with its values */
 typedef int64_t user_ssize_t;
 #define __unused __attribute__((unused))
+#define FREAD 1
+#define FWRITE 2
+#define PZERO 22
+#define PCATCH 0x100
 #endif
 struct proc;
 struct bt_termios64 {

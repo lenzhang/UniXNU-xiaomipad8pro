@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// macOS's clock for the drivers' host tests, in nanoseconds.
+// macOS's clock, in nanoseconds, and address type for the drivers' host tests.
 #pragma once
 #include <stdint.h>
 #include <time.h>
+typedef uint64_t mach_vm_address_t;
 static inline uint64_t mach_absolute_time(void)
 {
     struct timespec now;
