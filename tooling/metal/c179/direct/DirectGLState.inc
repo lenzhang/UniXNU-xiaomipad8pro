@@ -8,6 +8,9 @@
 // descriptor answers them; a pipeline that is not OpenGL's has the defaults: no logic operation, every sample,
 // full coverage, a point's coordinates from its upper edge.
 @interface MTLRenderPipelineDescriptor (DirectGLState)
+@property (nonatomic, readonly, getter=isLogicOperationEnabled) BOOL logicOperationEnabled;
+@property (nonatomic, readonly) NSUInteger logicOperation; // MTLLogicOperation: rop::LogicOperation less one
+@property (nonatomic, readonly, getter=isPointCoordLowerLeft) BOOL pointCoordLowerLeft;
 @property (nonatomic, readonly) NSUInteger sampleMask;
 @property (nonatomic, readonly) float sampleCoverage;
 @property (nonatomic, readonly) BOOL sampleCoverageInvert;
@@ -28,5 +31,7 @@ static piano_render_pipeline_desc directGLState(const piano_render_pipeline_desc
     auto stated = desc;
     stated.sample_mask = directGLSampleMask(source.sampleMask, source.sampleCoverage, source.sampleCoverageInvert,
                                             desc.samples);
+    stated.logic_operation = source.logicOperationEnabled ? u8(source.logicOperation + 1) : 0;
+    stated.point_coord_lower_left = source.pointCoordLowerLeft;
     return stated;
 }
