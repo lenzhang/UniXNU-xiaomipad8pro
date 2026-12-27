@@ -270,7 +270,7 @@ class Served(unittest.TestCase):
         self.assertLess(int(re.search(r"fallbacks=(\d+)", out).group(1)), ROUNDS)    # it is asked less and less often
 
     def test_time_out(self):
-        limit = self.pace.limit(0.3)
+        limit = min(self.pace.limit(0.3), 3)             # a build has three times as long, and at 10 s the child ends by itself
         for point in ("run:3", "build:1"):
             with self.subTest(point):
                 where, out = self.serve(point + ":hang", "dsp_limit_s=%g" % limit)
