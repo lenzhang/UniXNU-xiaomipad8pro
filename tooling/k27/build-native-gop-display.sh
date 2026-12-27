@@ -12,7 +12,15 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/probe.sh"
 KC_BASE=${KC_BASE:-$K27_BASE}
 [ -f "$KC_BASE" ] || { echo "Set KC_BASE to the Apple collection for framebuffer ABI generation" >&2; exit 1; }
-export PATH="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}:$PATH"
+# llvm-cxxfilt (gen-iomfb-abi.py): LLVM_BIN, else Homebrew's or /usr/local's llvm on macOS, else PATH (Linux's llvm).
+if [ -n "${LLVM_BIN:-}" ]; then
+  export PATH="$LLVM_BIN:$PATH"
+elif [ -d /opt/homebrew/opt/llvm/bin ]; then
+  export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+elif [ -d /usr/local/opt/llvm/bin ]; then
+  export PATH="/usr/local/opt/llvm/bin:$PATH"
+fi
+if command -v shasum >/dev/null 2>&1; then SHA256=(shasum -a 256); else SHA256=(sha256sum); fi
 P=$D/package/NativeGopDisplay; O=$D/out/native-kexts/NativeGopDisplay
 G=$D/out/native-kexts/PianoDpu/gen
 mkdir -p "$O/host-tests" "$G"
@@ -31,7 +39,7 @@ done
   -I "$P" "$P/tests/gop_shot_host.c" -o "$O/host-tests/gop_shot_host"
 "$O/host-tests/gop_shot_host"
 python3 "$P/tests/test_gop_scaled_desktop.py"
-CACHE=$D/out/k27/iomfb-abi/$(shasum -a 256 "$KC_BASE" | cut -c1-16)
+CACHE=$D/out/k27/iomfb-abi/$("${SHA256[@]}" "$KC_BASE" | cut -c1-16)
 # The family layout the driver's offsets are for (NativeGopDisplay.cpp NATIVE_GOP_IOMFB_ABI): 1, the 27.0.1 vma2 collection's;
 # 2, the 27.3 mac17j collection's (IOMobileFramebufferLegacy 9120 bytes, IOMFBSwapIORequest 4056; tooling/k273/diff-field-offsets.py).
 # A collection without AppleParavirtDisplay (a Mac's: no IOMobileFramebufferLegacy subclass names the pure virtual slots) takes the

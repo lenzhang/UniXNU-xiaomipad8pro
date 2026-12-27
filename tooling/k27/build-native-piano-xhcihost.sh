@@ -38,7 +38,12 @@ xhci_abi check-kc "$KC"
 xhci_abi header --out "$O"
 python3 "$D/tooling/k27/build-native-kext.py" PianoXhciHost "$P/PianoXhciHost.cpp" -I "$P" -I "$O" --obj "${K27_OBJ:-k27-native-obj}"
 xhci_abi thunks "$O/PianoXhciHost.o" --out "$O"
-xcrun clang -arch arm64e -c "$O/xhci-thunks.S" -o "$O/xhci-thunks.o"
+# CLANG picks the assembler's driver (a Linux lane sets it); without it xcrun clang on macOS, clang elsewhere.
+clang=()
+if [ -n "${CLANG:-}" ]; then clang=("$CLANG")
+elif command -v xcrun >/dev/null 2>&1; then clang=(xcrun clang)
+else clang=(clang); fi
+"${clang[@]}" -arch arm64e -c "$O/xhci-thunks.S" -o "$O/xhci-thunks.o"
 xhci_abi check-object "$O/PianoXhciHost.o" --thunks "$O/xhci-thunks.o"
 xhci_abi check-imports "$KC" --objects "$O/PianoXhciHost.o" "$O/xhci-thunks.o" \
   --descriptor "$D/tooling/k27/kext/PianoXhciHost.json"
