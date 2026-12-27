@@ -1076,7 +1076,10 @@ class Pointer {
     put(out, m[1] & 7, int16_t(le16(m + 2)), int16_t(le16(m + 4)), wheel > 127 ? 127 : wheel < -127 ? -127 : wheel, 0);
   }
   static void release(uint8_t out[kPointerBytes]) { put(out, 0, 0, 0, 0, 0); }
-  // A detach: nothing held, nothing pending; the counters stay (the MT tracker's restart, the kext counts its own).
+  // A sleep or Hall close keeps the same pad. Only physical removal
+  // forgets whether the controller has ever supplied a contact count.
+  void disconnect() { countSeen_ = false; }
+  // Nothing held or pending. Keep the diagnostic counters.
   void reset()
   {
     const uint32_t taps = taps_, gestures = gestures_, continuations = continuations_, swipes = swipes_, vetoes = vetoes_;

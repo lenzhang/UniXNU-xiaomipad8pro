@@ -308,6 +308,14 @@ int main() {
     return r.size() == 4 && r[2] == Data({5,0,0,0,0,0,0,0,0}) && r[3] == Data({6,0,0}) &&
            d.fHid[1]->reports.back()[0] == 1 && d.fMtSent == 4;
   });
+  runCase("new cover learns its own contact-count convention", [&](auto &d) {
+    attach(d);
+    input(d,{two,coverState(0x22)});
+    input(d,{coverState(0x23)});
+    input(d,{contacts(0,0,{{1,500,500},{2,700,500}})});
+    auto &r = d.fMtHid->reports;
+    return r.size()==5 && r.back().size()==30 && r.back()[15]>>5 == pianotouch::kMtStateStart;
+  });
   runCase("disabled touchpad survives sleep until disconnect", [&](auto &d) {
     attach(d);
     input(d,{drag,held,padState(0)});
