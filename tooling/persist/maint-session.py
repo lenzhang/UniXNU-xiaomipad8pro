@@ -2837,6 +2837,130 @@ def nvram_part_back(s):
         s.save(gpt_state='new', gpt_writing=None)
 
 
+ANDROID_ROLES = ('init_boot_a', 'vendor_boot_a', 'boot_a')      # boot_a last: until then ABL still starts what it did
+ERASED = 16 * MiB                                               # Android formats a partition whose head is blank
+
+
+def android_set(s):
+    """The full backup --android-set (backup-partitions.sh), checked on the host: of this tablet, every file this needs as its sums say,
+    the table one of this model's, and the boot images Android's. {'folder', 'images': {role: (path, sha256)}, 'table', 'head', 'tail'}."""
+    if not s.a.android_set:
+        raise Stop('--android-set DIR is needed: the full backup of this tablet from before the installation (install-pad2.sh backup)')
+    folder = Path(s.a.android_set).expanduser()
+    try:
+        manifest = json.loads((folder / 'manifest.json').read_text())
+        sums = {}
+        for where in ('', 'android-set/'):
+            path = folder / where / ('SHA256SUMS' if where else 'SHA256SUMS.txt')
+            if path.is_file():
+                sums.update((where + name, sha) for sha, _, name in (line.partition('  ') for line in path.read_text().splitlines()))
+    except (OSError, ValueError) as exc:
+        raise Stop(f'--android-set: no complete backup set ({type(exc).__name__}: manifest.json and SHA256SUMS.txt)') from None
+    s.need(str(manifest.get('serial')) == str(s.serial), 'the backup set is of this tablet (its serial)')
+
+    def stored(name):
+        path = folder / name
+        try:
+            good = sums.get(name) is not None and s.sha_nocache(path) == sums[name]
+        except OSError:
+            good = False
+        if not good:
+            raise Stop(f'--android-set: {name} is missing or is not what the set\'s sums say')
+        return path
+
+    head, tail = (stored(f'sda-gpt-{end}.bin').read_bytes() for end in ('head', 'tail'))
+    tail = tail[B:]
+    try:
+        table = layout_plan.read_gpt(head, tail)
+        kind = layout_plan.validate(table)
+    except ValueError as exc:
+        raise Stop(f'--android-set: its partition table: {exc}') from None
+    refusal = 'no boot_a image'
+    for names in ({role: f'{role}.img' for role in ANDROID_ROLES}, {role: f'android-set/{role[:-2]}.img' for role in ANDROID_ROLES}):
+        if not all(name in sums for name in names.values()):
+            continue
+        boot = stored(names['boot_a'])
+        try:
+            image = boot_hook.read_android(boot.read_bytes())
+        except ValueError as exc:
+            refusal = f'{names["boot_a"]}: {exc}'
+            continue
+        if image['uefi'] is None and boot_hook.has_linux(image['kernel']):
+            s.log(f'  info  Android\'s boot images are the set\'s {", ".join(names.values())}')
+            return {'folder': folder, 'images': {role: (stored(name), sums[name]) for role, name in names.items()},
+                    'table': layout_plan.stock(table) if kind.endswith('macos') else table, 'head': head, 'tail': tail}
+        refusal = f'{names["boot_a"]} starts macOS'
+    raise Stop(f'--android-set: it has no boot image of Android ({refusal})')
+
+
+@step('restore-android', 'maintenance, WRITE Android\'s boot images, its partition table and a blank userdata: this tablet as it was',
+      writes='init_boot_a, vendor_boot_a, boot_a, LUN 0 LBA 0-5 and the last 5 LBAs, userdata, metadata')
+def restore_android(s):
+    """The way back to Android alone, from the full backup of this tablet (--android-set). Everything is checked before the first write:
+    the set, and that its table has this disk's GUID and Android partitions. Then the boot images, boot_a last; the partition table, its
+    backup copy first; then userdata and metadata are erased, and Android sets itself up again. Every write is read back. What already
+    is as the set has it is not written, so a run that was cut off goes on where it stopped, and a second run writes nothing. A set
+    taken while the tablet had Linux beside Android gives that table back and leaves Linux's partitions alone."""
+    saved = android_set(s) if s.execute or s.a.android_set else None
+    mapped = map_nodes(s)
+    lun0 = s.nodes['lun0']
+    if not s.execute:
+        s.write('the set\'s init_boot_a, vendor_boot_a and boot_a, then the table, then blkdiscard of userdata and metadata')
+        return
+    blocks = saved['table'].sectors
+    s.need(blocks == s.layout.lun0_blocks, 'the set and the unit profile are of the same disk size')
+    s.need(mapped.get('lun0_block_size') == str(B) and mapped.get('lun0_bytes') == str(blocks * B) and mapped.get('mounted') == '0',
+           'LUN 0 is unmounted and has the size of the set\'s')
+    head, tail = region_bytes(s, 'lun0-head-now', lun0, 0, 6), region_bytes(s, 'lun0-tail-now', lun0, blocks - 5, 5)
+    try:
+        table = layout_plan.read_either(head, tail)
+    except ValueError as exc:
+        raise Stop(f'the partition table of this tablet: {exc}') from None
+    s.need(table.guid == saved['table'].guid and table.parts[:layout_plan.KEPT] == saved['table'].parts[:layout_plan.KEPT],
+           'the set is of this disk: its GUID and Android\'s 33 partitions are those of the tablet')
+    for role, (path, _) in saved['images'].items():
+        s.need(path.stat().st_size == s.sizes[role], f'{role} is as large as {path.name}')
+    new = layout_plan.render(saved['table'], saved['head'], saved['tail'])
+    now = {role: s.region_sha(s.nodes[role], 0, s.sizes[role] // MiB, MiB, name=f'sha-{role}') for role in ANDROID_ROLES}
+    wrong = [role for role in ANDROID_ROLES if now[role] != saved['images'][role][1]]
+    if not wrong and (head, tail) == new and not s.state.get('android_restoring'):
+        s.log('  ok    the tablet is as the set has it: nothing written')
+        return
+    s.save(android_restoring=str(saved['folder']))
+    for role in wrong:
+        path, sha = saved['images'][role]
+        s.fetch(f'{role}.img', path, sha)
+        s.write(f'{path.name} -> /dev/{s.nodes[role]} ({role})')
+        s.t('write', f'{role}.img', s.nodes[role], 0, MiB, timeout=600)
+        got = s.region_sha(s.nodes[role], 0, s.sizes[role] // MiB, MiB, name=f'check-{role}')
+        s.need(got == sha, f'{role} read back {got[:16]} = {sha[:16]}')
+    if (head, tail) != new:
+        files = [s.dir / 'android-gpt-head.bin', s.dir / 'android-gpt-tail.bin']
+        for path, data in zip(files, new):
+            path.write_bytes(data)
+        write_lun0_tables(s, lun0, *files, *(hashlib.sha256(data).hexdigest() for data in new))
+        reread_lun0(s, lun0)
+    mapped = map_nodes(s)
+    blank = s.dir / 'blank.bin'
+    blank.write_bytes(bytes(ERASED))
+    for name in ('userdata', 'metadata'):
+        node, start, size = mapped.get(name, 'none').split()
+        want = saved['table'].part(name)
+        s.need((int(start), int(size)) == (want.first * 8, want.blocks * 8), f'{name} is /dev/{node}, {start}+{size}, as the table has it')
+        s.write(f'erase /dev/{node} ({name})')
+        if (s.t('discard-info', node) or {}).get('discard') == '1':
+            s.job(f'erase-{name}', 'discard', node, name, start, size, timeout=1800)
+        if s.region_sha(node, 0, ERASED // B, name=f'sha-{name}-head') != zero_sha(ERASED):     # no discards, or old data after one
+            s.fetch('blank.bin', blank, zero_sha(ERASED))
+            s.t('write', 'blank.bin', node, 0, MiB, timeout=600)
+            s.need(s.region_sha(node, 0, ERASED // B, name=f'check-{name}-head') == zero_sha(ERASED), f'{name} begins blank')
+    s.save(android_restoring=None, gpt_state='old', boot_a_written=None, boot_a_writing=None, selector_write_sha256=None, boot_rollback=None,
+           esp_written=None, esp_sha256=None)
+    (OUT / 'installed.json').unlink(missing_ok=True)
+    s.log('  ok    Android\'s boot images and partition table are back; Android sets itself up at the next start. Keep the bootloader '
+          'unlocked: locking it with this backup\'s images can leave a tablet that does not start')
+
+
 def profile_store_part(s):
     """The profile table's store partition: the one that holds data-store-lba with the whole window below its 1 GiB reserve."""
     window = s.layout.table['window_blocks']
@@ -4872,6 +4996,8 @@ def main():
     p.add_argument('--rollback-esp', nargs=2, metavar=('IMAGE', 'SHA256'),
                    help='rollback esp or esp-final: restore a pinned recovery ESP from out/persistent')
     p.add_argument('--boot-image', default='boot-piano-macos-persistent-v4-signed.img', help='the boot_a image (out/persistent)')
+    p.add_argument('--android-set', type=Path, metavar='DIR', help='restore-android: the full backup of this tablet '
+                   '(backup-partitions.sh)')
     p.add_argument('--selector-r1', nargs=2, metavar=('BOOT_SHA256', 'ESP_SHA256'),
                    help='attest an observed write-free selector R1 pass for the signed boot image and live ESP')
     p.add_argument('--companion-dir', type=Path, default=None,
