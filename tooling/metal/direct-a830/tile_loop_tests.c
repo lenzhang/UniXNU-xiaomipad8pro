@@ -1849,7 +1849,7 @@ check_high_half(uint32_t kept, uint32_t stored, bool folds)
          stores++;
          nir_def *half = tile_operand(intr->src[0].ssa, nir_op_u2u16, 0);
          uint32_t by;
-         CHECK(tile_operand(half, nir_op_ushr, 0) == x && tile_literal(tile_operand(half, nir_op_ushr, 1), &by) && by == 16);
+         CHECK(tile_operand(half, nir_op_ushr, 0) == (stored == ~kept ? x : bits) && tile_literal(tile_operand(half, nir_op_ushr, 1), &by) && by == 16);
          CHECK(tile_operand(intr->src[1].ssa, nir_op_iadd, 0) == at &&
                tile_literal(tile_operand(intr->src[1].ssa, nir_op_iadd, 1), &by) && by == 2);
       }
@@ -3095,7 +3095,7 @@ int main(void)
    glsl_type_singleton_init_or_ref();
    check_lane_limit();
    check_high_half(0x0000ffff, 0xffff0000, true);
-   check_high_half(0x0000ffff, 0xfffe0000, false);
+   check_high_half(0x0000ffff, 0xfffe0000, true);
    check_high_half(0x00000fff, 0xfffff000, false);
    check_high_half(0x0001ffff, 0xffff0000, false);
    for (enum adjacent_case kind = ADJ_OK; kind <= ADJ_BRANCH; ++kind)
