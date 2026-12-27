@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Compile the platform actions and GOP caller on a powered register model.
+// The service, time, mappings, RPMh completion and I2C bus below are test-only.
+#include "cold-model.h"
+#include "DpuSuspend.h"
+#include "DpuBandwidth.h"
+#include "DpuNightShift.h"
+#include "DpuModeSwitch.h"
+#include "PianoMmVotes.h"
+#include "tests/Ktz8866Chip.h"
+#include "../../NativeGopDisplay/GopPanelPower.h"
+#include <cstring>
+#include <cstdlib>
+#include <string_view>
+
+using namespace std::literals;
+using IOReturn = int;
+constexpr int kIOReturnSuccess = 0, kIOReturnIOError = -1, kIOReturnNotReady = -2, kIOReturnTimeout = -3;
+constexpr unsigned kMmcxNomL1 = 0x140, testMmcx = 0x30010, testLdo = 0x40030;
+volatile uint32_t piano_mm_votes_owner, piano_mm_votes[PIANO_MM_WORDS];
+using boolean_t = bool;
+constexpr bool FALSE = false;
+bool ml_set_interrupts_enabled(bool) { return true; }
+
+enum Fault { none, blank, stop, captureClock, railDown, halt, vote, activeVote, ccPll, domain, ahb,
+             phy0, phy1, linkPll, byte1, lateByte, railUp, vendor, sleepOut, displayOn, pps, bandwidth,
+             start, timing, colour, external, holder };
+struct Rig {
+  Model m;
+  Fault fault;
+  bool awake = false, full = false, paused = false, touch = false, armed = false;
+  unsigned starts = 0, hz = 0, lit = 0, actions = 0, active = 0;
+  uint64_t late = 0;
+  Boot saved;
+  struct Lamps : pianobacklight::Ics {
+    uint8_t reg[2][pianobacklight::kRegCount]{};
+    bool read(unsigned ic, uint8_t r, uint8_t *v) override { *v = reg[ic][r]; return true; }
+    bool write(unsigned ic, uint8_t r, uint8_t v) override;
+    void done() override {}
+    void log(const char *) override {}
+    uint64_t nowMs() override { return 0; }
+  } bus;
+  pianobacklight::Controller lamps{bus};
+  explicit Rig(Fault f) : fault(f) {}
+} *rig;
+
+bool Rig::Lamps::write(unsigned ic, uint8_t r, uint8_t v)
+{
+  using namespace pianobacklight;
+  if (r == kRegEn && (v & kEnBacklight)) {
+    ++rig->lit;
+    CHECK(rig->full && rig->awake && !rig->touch);
+  }
+  if (r == kRegEn && ic && rig->fault == blank) return false;
+  reg[ic][r] = v;
+  return true;
+}
+extern unsigned gPccApplies;
+struct IOLock { bool held = false; } state, flip, copyLock;
+IOLock *gLock = &state;
+void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
+void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
+void IOLockWakeup(IOLock *l, void *, bool) { CHECK(l->held); }
+IOLock *flipTransactionLock() { return &flip; }
+bool flipPanelPaused() { return rig->paused; }
+void flipPanelEnd(bool paused)
+{
+  if (!paused && rig->full && rig->active) CHECK(gPccApplies && rig->lamps.bothDark());
+  rig->paused = paused;
+}
+bool flipPresentationQuarantined() { return false; }
+namespace pianodpu::dp {
+bool dpOwnsDisplayResources() { return rig->fault == external; }
+bool dpScanoutBlocksDirect() { return false; }
+}
+uint64_t nowUs() { return rig->m.now; }
+uint64_t nowMs() { return nowUs() / 1000; }
+unsigned gHz = 30, gPanelWakes, gPanelWakeFails;
+void IODelay(unsigned us) { rig->m.delayUs(us); }
+uint32_t rd32(uintptr_t a)
+{
+  auto &m = rig->m;
+  uint32_t v = m.rd(a);
+  for (unsigned i = 1; i <= 2; ++i)
+    if (a == slices::intfReg(i, kIntfFrameCount) && m.get(slices::intfReg(i, kIntfStatus)))
+      return uint32_t(m.now * gHz / 1000000);
+  if (a == kDispCc + kCcByte[1] && rig->late && m.now < rig->late) return v | kCbcrOff;
+  if (!rig->awake) {
+    if (rig->fault == captureClock && a == kDispCc + kCcByte[1]) return kCbcrOff;
+    return v;
+  }
+  switch (rig->fault) {
+    case ccPll: if (a == kDispCc + kPllMode) return v & ~kPllLockDet; break;
+    case domain: if (a == kDispCc + kCcGdscCfg) return 0; break;
+    case ahb: if (a == kDispCc + kCcAhb) return kCbcrOff; break;
+    case phy0: if (a == kDsiPhy[0] + kPhyStatus) return 0; break;
+    case phy1: if (a == kDsiPhy[1] + kPhyStatus) return 0; break;
+    case byte1: if (a == kDispCc + kCcByte[1]) return kCbcrOff; break;
+    default: break;
+  }
+  return v;
+}
+void wr32(uintptr_t a, uint32_t v)
+{
+  auto &m = rig->m;
+  if (rig->fault == lateByte && a == kDispCc + kCcByte[1] && (v & 1)) rig->late = m.now + 10;
+  for (unsigned l = 0; l < 2; ++l) {
+    if (a == kDsi[l] + slices::kDsiTrigDma && !m.fifo[l].empty()) {
+      const uint32_t header = m.fifo[l][0];
+      const uint8_t cmd = uint8_t(header);
+      const unsigned type = (header >> 16) & 63;
+      m.failDcs = l == 1 && ((rig->fault == vendor && type == 0x39) ||
+                            (rig->fault == sleepOut && type == 5 && cmd == 0x11) ||
+                            (rig->fault == displayOn && type == 5 && cmd == 0x29) ||
+                            (rig->fault == pps && type == 0x0a));
+    }
+    if (a != slices::intfReg(l+1, kIntfEn)) continue;
+    if (v) {
+      ++rig->starts;
+      CHECK(rig->hz == gHz && rig->lamps.bothDark());
+      if (rig->awake && rig->fault != captureClock) {
+        for (unsigned i = 0; i < 2; ++i) {
+          CHECK(m.get(kDsi[i] + kDsiCtrl) == kCtrlVideo);
+          CHECK(m.get(kDsi[i] + kDsiTotal) == rig->saved.words.at(kDsi[i] + kDsiTotal));
+          CHECK(m.dcs[i].size() >= expectedOn().size() && m.dcs[i].back() == expectedOn().back());
+          CHECK(m.get(kDsiPhy[i] + kPhyRbuf) == 1);
+        }
+        for (unsigned d = 0; d < kDsppCount; ++d) {
+          const auto pa = slices::pccReg(d, kPccCoef[2][2]);
+          CHECK(m.get(pa) == rig->saved.words.at(pa));
+        }
+        for (unsigned d = 0; d < 2; ++d) {
+          const auto pa = kMdp + kDscBase + d*kDscStride + kDscEnc[0] + 0x30;
+          CHECK(m.get(pa) == rig->saved.words.at(pa));
+        }
+      }
+    }
+    m.reg[slices::intfReg(l+1, kIntfStatus)] =
+        (!v && rig->fault == stop) || (v && !(l && rig->fault == start));
+    if (v && l) m.reg[slices::ctlReg(0, kCtlFlush)] = 0;
+  }
+  CHECK(m.wr(a, v));
+}
+struct IOMemoryMap {
+  uintptr_t pa;
+  uintptr_t getVirtualAddress() const { return pa; }
+  void release() {}
+};
+IOMemoryMap *mapVoteRange(uint64_t pa, uint32_t)
+{
+  static std::map<uint64_t, IOMemoryMap> maps;
+  return &maps.emplace(pa, IOMemoryMap{pa}).first->second;
+}
+void *IOMallocData(size_t n) { return std::malloc(n); }
+void IOFreeData(void *p, size_t) { std::free(p); }
+int Sm8750CmdDbCopy(const Sm8750RpmhIo *, Sm8750CmdDb *) { return 0; }
+int Sm8750CmdDbVrm(const Sm8750CmdDb *, const char *name, uint32_t *addr)
+{
+  CHECK(name == "ldob12"sv);
+  *addr = testLdo;
+  return 0;
+}
+int Sm8750CmdDbArc(const Sm8750CmdDb *, const char *name, uint32_t *addr, uint16_t *, unsigned *n)
+{
+  CHECK(name == "mmcx.lvl"sv);
+  *addr = testMmcx;
+  *n = 4;
+  return 0;
+}
+int Sm8750RpmhArcLevel(const Sm8750RpmhArc *, uint32_t v, uint32_t *level)
+{
+  CHECK(v == kMmcxNomL1);
+  *level = 3;
+  return 0;
+}
+int Sm8750RpmhWriteActive(const Sm8750RpmhIo *, const Sm8750RpmhCmd *c, unsigned n, uint32_t wait, Sm8750RpmhResult *)
+{
+  CHECK(n == 1 && wait == 1);
+  if (c->addr == testMmcx) {
+    CHECK(c->data == 3 && piano_mm_votes_owner);
+    ++rig->active;
+    if (rig->fault == activeVote) return -1;
+    rig->m.mmcx = true;
+    return 0;
+  }
+  CHECK(c->addr == testLdo + 4 && rig->lamps.bothDark());
+  if ((c->data && rig->fault == railUp) || (!c->data && rig->fault == railDown)) return -1;
+  return rig->m.vddio(c->data) ? 0 : -1;
+}
+struct OSSymbol {
+  std::string_view name;
+  bool isEqualTo(const char *s) const { return name == s; }
+};
+struct OSDictionary {};
+struct IOService {
+  static IOService *getPMRootDomain();
+  static OSDictionary *serviceMatching(const char *) { static OSDictionary match; return &match; }
+  static IOService *copyMatchingService(OSDictionary *);
+  void setProperty(const char *s, unsigned value, unsigned bits) {
+    CHECK(bits == 32 && value < 100000);
+    if (s == "IOPlatformSleepAction"sv || s == "IOPlatformWakeAction"sv) ++rig->actions;
+  }
+  IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *);
+} root, dpu, backlight, touch;
+IOService *IOService::getPMRootDomain() { return &root; }
+IOService *IOService::copyMatchingService(OSDictionary *) { return &touch; }
+namespace pianobacklight {
+IOService *service() { return &backlight; }
+constexpr auto kFunctionDisplay = "PianoBacklightDisplay";
+}
+namespace pianotouch {
+constexpr auto kServiceClass = "PianoTouch", kFunctionPanel = "PianoTouchPanel";
+}
+struct NativeGopDisplay {
+  bool fPanelNeedsWake = false, fPanelBacklightOnly = false, fPanelWantsTouch = true, fBacklightCallout = true;
+  bool fDirectEnabled = false, fDpuPanel = true;
+  unsigned fPanelSystem = 1, fPanelAPI = 1;
+  IOService *fPanelTouch = nullptr;
+  IOLock *fCopyLock = &copyLock;
+  gopcompose::PanelPower fPanelPower;
+  IOService *dpuService(bool) { return &dpu; }
+  void setPanelPower(bool, uintptr_t, uintptr_t);
+  void copy();
+};
+
+enum class SliceOwner { idle, worker, modeCaller, platform };
+struct {
+  SliceOwner owner;
+  bool panelBusy, colorDirty;
+  int nightShiftPower = -1;
+  pcc::NightShift nightShift;
+  pcc::State color;
+} gS;
+pcc::PanelColour gNightShiftBase, gNightShiftLast;
+bool gPccBroken;
+unsigned gPccApplies, gPccFailures;
+struct { bool modesEnabled() const { return true; } unsigned level = 2, ahbVote = 1, pccEncode = 1; bool directScanout = false; bool panel = true, panelEngines = false, pcc = false, nightShift = true; } gA;
+bool gPanelUnsafe, gAsleep, gEnginesStopped, gPanelBroken, gDisplayOff, gNightShiftVerified;
+pcc::Replay gNightShiftReplay;
+void note(const char *, ...) {}
+int voteScanoutDdr(unsigned hz)
+{
+  if (hz && rig->awake && rig->fault == bandwidth) return -1;
+  rig->hz = hz;
+  return 0;
+}
+void publish() { voteScanoutDdr(gEnginesStopped ? 0 : gHz); }
+bool reread(const char *);
+void pccUpdate(bool, const char *) {}
+void idleStep() {}
+const char *panelSleepDecline() { return nullptr; }
+using slices::LivePath;
+using slices::kDsiIntfSlave;
+LivePath gPath;
+unsigned gSleeps;
+panel::Options gPanelOptions;
+panel::Fetch gPanelFetch;
+void refreshPanelOptions() { gPanelOptions.engines = false; gPanelOptions.rateHz = gHz; }
+panel::TraceRing *beginPanelTrace() { return nullptr; }
+void finishPanelTrace(panel::TraceRing *, bool, const panel::Result &) {}
+void logPanel(const char *, const panel::Result &) {}
+bool flipPanelBegin(bool = false)
+{
+  CHECK(rig->touch && rig->lamps.bothDark());
+  rig->paused = true;
+  return true;
+}
+void IOSleep(unsigned ms) { rig->m.sleepMs(ms); }
+bool panelWake();
+#include "DpuColdKernel.inc"
+#define GOPLOG(...) ((void)0)
+#define OSSafeReleaseNULL(p) ((p) = nullptr)
+#define gIo (rig->m)
+using namespace pianodpu::slices;
+#include "ColdCaller.inc"
+#undef gIo
+
+IOReturn IOService::callPlatformFunction(const char *s, bool, void *p1, void *p2, void *p3, void *p4)
+{
+  if (this == &root) {
+    CHECK(s == "piano-rpmh-sleep-vote"sv && piano_mm_votes_owner);
+    CHECK(uintptr_t(p2) == testMmcx && !p3 && uintptr_t(p4) == 3);
+    CHECK(!rig->m.gdscOn() && !rig->m.vddioOn);
+    rig->armed = rig->fault != vote;
+    return rig->armed ? 0 : -1;
+  }
+  if (this == &backlight) {
+    CHECK(!p1 && p4);
+    rig->lamps.display(false, 0, 0);
+    return rig->lamps.bothDark() ? 0 : -1;
+  }
+  if (this == &touch) {
+    rig->touch = !p1;
+    return 0;
+  }
+  if (s == "PianoDpuPanelWanted"sv) return 0;
+  return transition(p1 != nullptr) ? 0 : -1;
+}
+
+void edge(bool wake)
+{
+  const OSSymbol name{wake ? "IOPlatformWakeAction" : "IOPlatformSleepAction"};
+  int result = -1;
+  const bool handled = dispatch(&name, &result);
+  CHECK(handled && !result);
+}
+
+void scenario(Fault f)
+{
+  Rig r(f);
+  rig = &r;
+  auto &m = r.m;
+  gCold = {};
+  gAsleep = gPanelUnsafe = gEnginesStopped = gPanelBroken = gDisplayOff = false;
+  gPccBroken = false;
+  gPccApplies = gPccFailures = 0;
+  gNightShiftVerified = true;
+  gNightShiftReplay = {};
+  piano_mm_votes[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_VIDEO)] = f == holder;
+  using namespace pianobacklight;
+  for (auto &ic : r.bus.reg) {
+    backlighttest::resetRegs(ic);
+    ic[kRegEn] = 0x7f;
+  }
+  r.lamps.configure({});
+  CHECK(r.lamps.survey() && r.lamps.start());
+  r.lamps.display(true, 1, 1);
+  r.saved = boot(m);
+  auto &b = r.saved;
+  b.set(m, kMdp + kCtlBase + kCtlTop, 0);
+  b.set(m, kMdp + kCtlBase + kCtlLayerActive, 3);
+  b.set(m, kMdp + kCtlBase + kCtlPipeActive, 0x30000);
+  b.set(m, kMdp + kCtlBase + kCtlFetchActive, 0x30000);
+  b.set(m, kMdp + kTopIntrEn, 1u << 27);
+  m.reg[pinIo(kPanelIdGpio)] = 1;
+  for (unsigned i = 0; i < 2; ++i) {
+    b.set(m, slices::intfReg(i+1, kIntfHsyncCtl), (576u << 16) | 16);
+    b.set(m, slices::intfReg(i+1, kIntfVsyncPeriod), 576 * 9240);
+    b.set(m, slices::intfReg(i+1, kIntfConfig), 0);
+    b.set(m, slices::intfReg(i+1, kIntfVsyncWidth), 1152);
+    b.set(m, slices::intfReg(i+1, kIntfDispVStart), 61056);
+    b.set(m, slices::intfReg(i+1, kIntfDispVEnd), 1291391);
+    b.set(m, slices::intfReg(i+1, kIntfDispHctl), 0x01ca0020);
+    b.set(m, kDsi[i] + kDsiActiveV, 0x08c2006a);
+    b.set(m, slices::pccReg(i, 0), 1);
+    for (unsigned o = 0; o < 3; ++o)
+      for (unsigned j = 0; j < 3; ++j) b.set(m, slices::pccReg(i, kPccCoef[o][j]), o == j ? 0x8000 : 0);
+    b.set(m, kDsi[i] + kDsiTotal, (9239u << 16) | 575);
+    b.set(m, kDsi[i] + slices::kDsiTrigCtrl, 0x1004);
+    b.set(m, slices::intfReg(i+1, kIntfCountEn), 3);
+    m.reg[slices::intfReg(i+1, kIntfEn)] = 1;
+    m.reg[slices::intfReg(i+1, kIntfStatus)] = 1;
+  }
+  gPath = slices::readPath(m, true);
+  CHECK(modes::matchesScanout(m, gPath, gHz));
+  CHECK(pcc::captureColour(m, gPath, gNightShiftBase));
+  gNightShiftLast = gNightShiftBase;
+  slaveAsLinux(b);
+  m.failVbif = f == halt;
+  m.failDsiPll = f == linkPll;
+  r.hz = gHz;
+  install(&dpu);
+  CHECK(r.actions == 2);
+  NativeGopDisplay display;
+  CHECK(display.fPanelPower.request(false));
+  display.copy();
+  if (f == blank) {
+    CHECK(!r.touch && !gAsleep && m.stored.empty());
+    return;
+  }
+  CHECK(r.touch && r.lamps.bothDark() && gAsleep);
+  // Do not trust an earlier display blank as the system-off readback.
+  r.bus.reg[1][kRegEn] |= kEnBacklight;
+  r.lamps.sleep(true);
+  CHECK(!(r.bus.reg[1][kRegEn] & kEnBacklight));
+  const unsigned cycles = f == none ? 2 : 1;
+  for (unsigned cycle = 0; cycle < cycles; ++cycle) {
+    r.awake = r.armed = false;
+    r.starts = 0;
+    m.dcs[0].clear();
+    m.dcs[1].clear();
+    edge(false);
+    if (f == stop || f == external) {
+      CHECK(!r.armed && m.gdscOn() && !gEnginesStopped && r.hz == gHz);
+      CHECK(m.get(slices::intfReg(1, kIntfEn)) && m.get(slices::intfReg(2, kIntfEn)));
+      edge(true);
+      noViolations(m);
+      return;
+    }
+    CHECK(gEnginesStopped && !r.hz);
+    if (f == captureClock || f == railDown || f == halt) {
+      CHECK(m.gdscOn() && m.vddioOn && !r.armed);
+    } else {
+      CHECK(!m.gdscOn() && !m.vddioOn);
+      CHECK(r.armed == (f != vote && f != holder));
+      if (r.armed) {
+        m.mmcx = false;
+        m.collapseMmcx();
+      }
+    }
+    if (cycle) CHECK(m.dcs[0] == std::vector<Bytes>({{0x28}, {0x10}}));
+    r.awake = true;
+    edge(true);
+    r.lamps.sleep(false);
+    CHECK(r.lamps.bothDark() && !r.lit && r.touch && !gPccApplies);
+    CHECK(!state.held && !flip.held && !piano_mm_votes_owner);
+    noViolations(m);
+    if (f == captureClock) {
+      CHECK(!r.active && r.starts == 2 && gCold.phase == Suspend::retained);
+      return;
+    }
+    if (f == none || f == lateByte || f == vote || f == holder) {
+      CHECK(r.starts == 2 && r.hz == gHz && gCold.phase == Suspend::dark);
+      CHECK(!differences(m, b, false));
+      if (f == lateByte) CHECK(r.late && m.now > r.late);
+    }
+    if (cycle + 1 < cycles) r.lamps.sleep(true);
+  }
+  const bool shouldLight = f == none || f == vote || f == holder || f == lateByte || f == halt || f == railDown;
+  if (f >= activeVote && f <= bandwidth && f != lateByte) CHECK(!r.starts);
+  if (f == timing) m.reg[kDsi[1] + kDsiTotal] ^= 1;
+  if (f == colour) m.reg[slices::ctlReg(0, kCtlFlush)] = slices::kFlushIntf;
+  if (f == start) CHECK(gEnginesStopped && !r.hz && !m.get(slices::intfReg(1, kIntfEn)));
+  gS.nightShift.setCorrection(pcc::kOne / 2);
+  r.full = true;
+  CHECK(display.fPanelPower.request(true));
+  display.copy();
+  if (display.fPanelPower.wakeComplete) r.lamps.display(true, 1, 1);
+  CHECK(display.fPanelPower.canPresent() == shouldLight);
+  CHECK(r.touch == !shouldLight && r.lamps.bothDark() == !shouldLight);
+  if (shouldLight) {
+    CHECK(r.lit == 2 && gPccApplies == 1 && !r.paused);
+    for (unsigned i = 0; i < 2; ++i) CHECK(m.get(slices::pccReg(i, kPccCoef[2][2])) == 0x4000);
+  } else CHECK(!r.lit);
+  noViolations(m);
+}
+
+int main()
+{
+  for (unsigned f = none; f <= holder; ++f) {
+    const unsigned before = gFailures;
+    scenario(Fault(f));
+    if (gFailures != before) std::fprintf(stderr, "scenario %u failed\n", f);
+  }
+  std::printf("cold-suspend: %u scenarios, %u checks, %u failures, %zu bytes of state\n",
+              unsigned(holder) + 1, gChecks, gFailures, sizeof(Suspend));
+  return gFailures != 0;
+}
