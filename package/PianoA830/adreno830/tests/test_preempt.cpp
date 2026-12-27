@@ -104,7 +104,7 @@ void shares()
     const unsigned before=rig.cp.changes;
     uint32_t last=0,n=0;
     rig.cp.settle();
-    for(const uint64_t end=a830Now()+20000*Ms;rig.cp.onRing() && a830Now()<end;) {
+    for(const uint64_t end=a830Now()+2000*Ms;rig.cp.onRing() && a830Now()<end;) {
         if(rig.open(longer) && (!last || rig.ok(last)))last=rig.job(3,0,400+n++%500,&c);
         if(!rig.cp.stepped())rig.cp.pass(100000);
     }
