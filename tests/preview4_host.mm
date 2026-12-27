@@ -247,9 +247,10 @@ static void aliases()
         puts(line.c_str());
 }
 
+#include "preview4_pool.inc"
 int main()
 {
-    @autoreleasepool { layouts(); aliases(); }
+    @autoreleasepool { layouts(); aliases(); pool::run(); }
     printf("preview host %d checks, %d failed\n", checks, errors);
     return errors != 0;
 }

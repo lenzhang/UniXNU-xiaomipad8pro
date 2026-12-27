@@ -33,9 +33,15 @@ def build(tmp):
     emit('lookup.inc', part('Reflection', 'struct DirectArgumentHandles {', 'static NAMDirectComputeReflection*'),
          part('Commands', 'struct DirectBoundArguments {', 'struct DirectKernelLookups {'),
          part('Arguments', 'static bool directSiblingFound', 'static void directCountKernelLookups'))
+    transport = ENGINE / 'render/DirectRenderTransport.cpp'
+    emit('period.inc', section(transport.with_suffix('.hpp'), 'static constexpr auto sample_period',
+                               'static constexpr uint64_t batch_bytes'))
+    emit('expire.inc', section(transport, 'const auto cutoff = now - TransientCredit::sample_period;',
+                               'if (idle_pool_timer'))
+    emit('take.inc', section(transport, 'const uint64_t needed_mapped = rounded;', 'auto bo = take_cached();'))
     env = dict(os.environ, TMPDIR=str(tmp))
     subprocess.run(['clang++', '-std=c++20', '-fobjc-arc', '-framework', 'Foundation',
-                    '-I', tmp, '-I', ENGINE, '-Wall', '-Werror', '-O1',
+                    '-I', tmp, '-I', ENGINE, '-Wall', '-Werror', '-O0',
                     Path(__file__).with_suffix('.mm'), '-o', tmp / 'host'], env=env, check=True)
 
 
