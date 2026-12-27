@@ -134,6 +134,31 @@ class CExecutor(unittest.TestCase):
         for got, expected in zip(outs, ref):
             self.close(got, expected)
 
+    def test_coreml_fp16_overflow(self):
+        # GGML accumulates/returns float32. This case specifically exercises
+        # the CPU helper's half conversion with a finite Core ML oracle.
+        sys.path.insert(0, str(SRC.parent / "anegraph" / "tests"))
+        try:
+            import coreml_fixture
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory(dir=self.tmp.name) as folder:
+            runner = coreml_fixture.build_reference(folder)
+            k = [8192.] * 17 + [-8192.] * 17
+            x, ref = coreml_fixture.reference(folder, runner, [2, 3, 1, 1, 17], 2, k, 1, 17, 1, 1, 1)
+        net = Net(1, 1, 17)
+        net.net["x"].update(BatchSize=2, InputDepth=3)
+        net.add("r", unit("Neuron", "x", {"Type": "ReLU"}), out=True)
+        net.add("c", unit("Conv", "r", self.conv_params(net, k, 1, 17), OutputChannels=2), out=True)
+        self.assertTrue(all(math.isfinite(v) for v in ref[1]))
+        self.assertGreater(max(ref[1]), 65504)
+        self.assertLess(min(ref[1]), -65504)
+        for fp32 in (True, False):
+            run, outs = CExecutor.run_graph(self, net, x, fp32)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(outs[0], ref[0])
+            self.assertEqual(outs[1], [v if fp32 or abs(v) <= 65504 else math.copysign(math.inf, v) for v in ref[1]])
+
     def test_wide_dilated_layers(self):
         # Three independent regressions. Dilation used to be silently ignored.
         for w, width, dx in ((9, 3, 2), (20, 17, 1), (38, 17, 2)):
@@ -169,6 +194,11 @@ class CExecutor(unittest.TestCase):
                 p.update(bad, Comment="a window")
                 net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
                 self.refused(net, "Conv geometry")
+        net = Net(1, 2, 2)
+        p = self.conv_params(net, [1], 1, 1)
+        p.update(KernelHeight=16384, KernelWidth=16384, PadBot=16382, PadRight=16382)
+        net.add("c", unit("Conv", "x", p, OutputChannels=2), out=True)
+        self.refused(net, "Conv kernel size")
         for key in ("ConstantByteOffset", "ConstantRowStride", "ConstantPlaneStride"):
             net = Net(1, 2, 2)
             net.constant("k", [1.] * 4, 1, 2, 2)

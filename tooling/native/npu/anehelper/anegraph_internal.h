@@ -25,6 +25,7 @@ typedef struct {
     float *data;             // constants: the values (owned)
     // Conv, Pooling
     int kh, kw, sy, sx, pt, pb, pl, pr, groups, cin, exclude_pad;
+    int dy, dx;              // distance between non-inserted convolution taps
     float *kernel;           // [kh][kw][cout][cin/groups]
     // GOC: y = (x + bias) * scale
     float *scale, *bias;     // per channel (or NULL)

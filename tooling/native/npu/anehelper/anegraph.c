@@ -232,10 +232,12 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
                  !dint(p, "KernelIndex", &ki) || !dint(p, "KernelOffset", &ko)) rc = fail(err, n, "Conv parameters");
         int dy, dx;
         if (!rc && (!optional_int(u, "NumGroups", &groups) || groups < 1 || cout < 1 || cout > kMaxDim ||
-                    a->c % groups || cout % groups || window(p, x, a, kh, kw, &dy, &dx)))
+                    a->c % groups || cout % groups || window(p, x, a, kh, kw, &dy, &dx) ||
+                    !shape_ok(a->batch, cout, a->depth, x->h, x->w)))
             rc = fail(err, n, "Conv geometry");
         if (!rc) {
             x->groups = (int)groups; x->cin = a->c; x->c = (int)cout;
+            x->dy = dy; x->dx = dx;
             const int cg = a->c / x->groups;
             const long long channels = cout * cg;
             // The two executors share dense kernels. Materialize dilation once
@@ -270,13 +272,13 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         else {
             if (dget(p, "BiasScalar") && half_bits(p, "BiasScalar", &x->bias_s)) rc = fail(err, n, "scalar");
             if (!rc && dget(p, "ScaleScalar") && half_bits(p, "ScaleScalar", &x->scale_s)) rc = fail(err, n, "scalar");
-            if (!rc && d && dint(d, "ScaleCount", &cnt)) {
-                if ((cnt != a->c && cnt != 1) || !dint(d, "ScaleOffset", &off) || !dint(d, "ScaleIndex", &ind)) rc = fail(err, n, "GOC scale count");
+            if (!rc && d && dget(d, "ScaleCount")) {
+                if (!dint(d, "ScaleCount", &cnt) || (cnt != a->c && cnt != 1) || !dint(d, "ScaleOffset", &off) || !dint(d, "ScaleIndex", &ind)) rc = fail(err, n, "GOC scale count");
                 else if (!(x->scale = weights(g, ind, off, cnt, dget(d, "ScaleType"), err, n))) rc = -1;
                 else if (cnt == 1 && a->c != 1) { x->scale_s = x->scale[0]; free(x->scale); x->scale = NULL; }
             }
-            if (!rc && d && dint(d, "BiasCount", &cnt)) {
-                if ((cnt != a->c && cnt != 1) || !dint(d, "BiasOffset", &off) || !dint(d, "BiasIndex", &ind)) rc = fail(err, n, "GOC bias count");
+            if (!rc && d && dget(d, "BiasCount")) {
+                if (!dint(d, "BiasCount", &cnt) || (cnt != a->c && cnt != 1) || !dint(d, "BiasOffset", &off) || !dint(d, "BiasIndex", &ind)) rc = fail(err, n, "GOC bias count");
                 else if (!(x->bias = weights(g, ind, off, cnt, dget(d, "BiasType"), err, n))) rc = -1;
                 else if (cnt == 1 && a->c != 1) { x->bias_s = x->bias[0]; free(x->bias); x->bias = NULL; }
             }
@@ -365,8 +367,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         // Matrices are [channel x width], one per row (height): out[c, h, w] = sum over k of a[c, h, k] * b[k, h, w].
         long long oc = a->c;
         x->kind = kMatMul;
-        dint(u, "OutputChannels", &oc);
-        if (a->batch != b->batch || a->depth != b->depth || a->w != b->c || a->h != b->h || oc != a->c) rc = fail(err, n, "MatrixMultiplication shapes");
+        if (!optional_int(u, "OutputChannels", &oc) || a->batch != b->batch || a->depth != b->depth || a->w != b->c || a->h != b->h || oc != a->c) rc = fail(err, n, "MatrixMultiplication shapes");
         x->c = a->c; x->h = a->h; x->w = b->w;
     } else if (type && !strcmp(type, "Softmax") && nb == 1) {
         x->kind = kSoftmax; x->axis = axis_of(dget(p, "Dimension"));
@@ -634,12 +635,13 @@ static void round16(float *v, size_t n) { for (size_t i = 0; i < n; i++) v[i] = 
 
 static int conv(const Unit *x, const Unit *a, const float *in, float *out)
 {
-    const int cg = x->cin / x->groups, og = x->c / x->groups, N = x->h * x->w;
+    const int cg = x->cin / x->groups, N = x->h * x->w;
     const int direct = x->sy == 1 && x->sx == 1 && !x->pt && !x->pb && !x->pl && !x->pr;
     float *tap = (x->kh == 1 && x->kw == 1 && direct) ? NULL : malloc((size_t)x->cin * N * sizeof(float));
     if (!(x->kh == 1 && x->kw == 1 && direct) && !tap) return -1;
     memset(out, 0, (size_t)x->c * N * sizeof(float));
-    for (int r = 0; r < x->kh; r++) for (int s = 0; s < x->kw; s++) {
+    // Do not evaluate zero-filled dilation gaps (in particular, 0 * infinity).
+    for (int r = 0; r < x->kh; r += x->dy) for (int s = 0; s < x->kw; s += x->dx) {
         const float *src = in;
         if (tap) {
             for (int c = 0; c < x->cin; c++) for (int oy = 0; oy < x->h; oy++) {
@@ -654,12 +656,8 @@ static int conv(const Unit *x, const Unit *a, const float *in, float *out)
         const float *k = x->kernel + (size_t)(r * x->kw + s) * x->c * cg;
         if (x->groups == 1) {
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, x->c, N, x->cin, 1.f, k, x->cin, src, N, 1.f, out, N);
-        } else if (cg == 1 && og == 1) {
+        } else { // multiplier-one depthwise. General groups were split by convolution().
             for (int c = 0; c < x->c; c++) cblas_saxpy(N, k[c], src + (size_t)c * N, 1, out + (size_t)c * N, 1);
-        } else {
-            for (int gi = 0; gi < x->groups; gi++)
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, og, N, cg, 1.f, k + (size_t)gi * og * cg, cg,
-                            src + (size_t)gi * cg * N, N, 1.f, out + (size_t)gi * og * N, N);
         }
     }
     free(tap);
@@ -682,7 +680,7 @@ static void pool(const Unit *x, const Unit *a, const float *in, float *out)
                 cnt++;
             }
         }
-        // a max window always holds a real element (the geometry check), so -inf never leaves
+        // An all-padding max window keeps the max identity. An empty average contributes zero.
         out[((size_t)c * x->h + oy) * x->w + ox] =
             (float)(x->sub == kPoolMax ? acc : acc / (double)(x->exclude_pad ? (cnt ? cnt : 1) : x->kh * x->kw));
     }
