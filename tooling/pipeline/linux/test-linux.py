@@ -208,9 +208,15 @@ class Recipe(unittest.TestCase):
             if '-framework ' in suite.read_text() and any(f'tests/{suite.name}' in text for text in builders.values()):
                 self.assertIn(suite.relative_to(REPO).as_posix(), listed)
                 self.assertIn('uname -s', suite.read_text(), f'{suite} would fail on Linux')
-        for suite in (REPO / 'package').glob('*/tests/*.sh'):   # and every other one that skips a part
-            if 'uname -' in suite.read_text():
-                self.assertTrue(suite.relative_to(REPO).as_posix() in listed or f'tests/{suite.name}' in on_mac, suite)
+        skipping = {p for p in (REPO / 'package').glob('*/tests/*.sh') if 'uname -' in p.read_text()}
+        by_builders = {p for p in skipping if any(f'{p.parent.parent.name}/tests/{p.name}' in text or
+                       f'$P/tests/{p.name}' in text and f'/{p.parent.parent.name}' in text for text in builders.values())}
+        self.assertEqual({p.relative_to(REPO).as_posix() for p in by_builders}, set(listed))   # each that skips a part, and no other
+        run_by_builders = ''.join(p.read_text() for p in (REPO / 'package').glob('*/tests/*.sh')
+                                  if any(f'tests/{p.name}' in text for text in builders.values()))
+        for suite in skipping - by_builders:   # called by another suite
+            if suite.name in run_by_builders:
+                self.assertIn(suite.name, on_mac)
         for name, text in builders.items():
             for_all = re.sub(r'^if \[\[ \$OSTYPE == darwin\* \]\]; then.*?^fi$', '', text, flags=re.M | re.S)
             self.assertNotIn('-framework ', for_all, f'{name} would fail on Linux')

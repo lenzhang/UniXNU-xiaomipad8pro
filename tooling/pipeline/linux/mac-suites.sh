@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 suites=(
   package/PianoPower/tests/run-battery-health-host.sh
-  package/PianoVideo/tests/run-bringup-host.sh
+  package/PianoVideo/tests/run-serializer-host.sh
   package/PianoAudio/tests/run-audio-host.sh
   package/PianoAne/tests/run-ane-host.sh
   package/PianoIR/tests/run-driver-host.sh
