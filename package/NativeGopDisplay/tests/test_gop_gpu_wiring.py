@@ -36,6 +36,10 @@ def main():
     copy_loop = display.split("void NativeGopDisplay::copyLoop()", 1)[1].split("NativeGopDisplay::surfaceBytes(", 1)[0]
     assert 'append("", "flip-withheld-uncovered", &gFlipWithheldUncovered);' in display
     ordered(copy_loop, "runJob(job,", "if (fCopyStop)", "finishJob(fBusy,", "fJobDone->interruptOccurred(")
+    # A compressed flip needs its own switch, off unless asked for, read before the GPU is asked to encode anything.
+    encode = display.split("bool NativeGopDisplay::compressedFlip(", 1)[1].split("bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(", 1)[0]
+    ordered(encode, "if (!__atomic_load_n(&gFlipCompressed, __ATOMIC_ACQUIRE))", "return false;", "gpuCopySource(base)", "gopgpu::present(")
+    ordered(display, "unsigned compressed = 0;", 'PE_parse_boot_argn("native-gop-display-flip-compressed"')
     startup = display.split("bool NativeGopDisplay::startOnce(", 1)[1].split("void NativeGopDisplay::stop(", 1)[0]
     ordered(startup, "IOMobileFramebufferLegacy::start(provider)", "uint32_t gpuCopy = 1;",
             'PE_parse_boot_argn("sheng-fb-gpu"', "gopgpu::activate(")
