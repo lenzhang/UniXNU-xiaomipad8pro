@@ -199,7 +199,23 @@ public:
     }
 };
 
+// Send attempts describe the notification channel only. Use the first
+// verify as the epoch, including if the first successful send comes late.
+struct Delivery {
+    uint64_t start = 0, firstOK = 0, lastErrorUs = 0, late = 0;
+    void sent(uint64_t packet, bool success, uint64_t elapsedNs)
+    {
+        if (success) {
+            if (!firstOK) firstOK = packet;
+        } else {
+            lastErrorUs = elapsedNs / 1000;
+            late += elapsedNs > 3000000000ULL;
+        }
+    }
+};
+
 struct Accounting {
+    Delivery delivery;
     Queue queue;
     Work work;
     bool cursorOnly = false; // family gate, before stale filtering
