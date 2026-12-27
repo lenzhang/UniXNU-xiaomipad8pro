@@ -15,13 +15,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "corpus"))
 from inventory import arguments, digest, encode, inventory
-from score import HEADER, NON_STAGE, accounting, differences, first_failure, reconcile, stage, totals
+from score import HEADER, NON_STAGE, accounting, differences, directory_counts, first_failure, reconcile, stage, totals
 
 
 def shard(driver, path, options, index, count, timeout):
@@ -126,9 +126,8 @@ def measure(args, manifest, compiler):
     with (out / "results.jsonl").open("wb") as file:
         for row in all_rows:
             file.write(encode(dict(row, compiler=compiler)))
-    summary = dict(libraries=len(libs), complete=not issues, states=Counter(lib["state"] for lib in libs),
-                   unknown_counts=sum(lib["count"] is None for lib in libs),
-                   unresolved_entries=sum((lib["count"] or 0) - len(lib["entries"]) for lib in libs))
+    summary = dict(complete=not issues, **directory_counts(libs))
+    print("inventory", json.dumps(summary, sort_keys=True))
     for group in ("default", "alternate"):
         selected = [r for r in all_rows if r["specialization"] == group]
         by_family = defaultdict(list)

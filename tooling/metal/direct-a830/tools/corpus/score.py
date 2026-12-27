@@ -89,7 +89,8 @@ def expected(lib, alternate):
     for index, (symbol, label, constants) in enumerate(lib["options"]):
         ordinal, kind = listed.get(symbol, (None, None))
         shader = stage(kind) if kind is not None else "-"
-        yield (symbol + "#" + label, shader), (ordinal, symbol, kind, index, label, constants)
+        name = symbol if ordinal is None else symbol + "#" + label
+        yield (name, shader), (ordinal, symbol, kind, index, label, constants)
 
 
 def reconcile(lib, alternate, lines, times=(), absence="missing"):
@@ -151,6 +152,13 @@ def accounting(lib, alternate, lines):
     # cannot enumerate. Keep the independent count even if the tags broke.
     want = len(lib["options"]) if alternate else lib["count"]
     return want, sum(not line.startswith("(file)\t") for line in lines)
+
+
+def directory_counts(libs):
+    return dict(libraries=len(libs), states=Counter(lib["state"] for lib in libs),
+                declared_entries=sum(lib["count"] or 0 for lib in libs),
+                unknown_counts=sum(lib["count"] is None for lib in libs),
+                unresolved_entries=sum((lib["count"] or 0) - len(lib["entries"]) for lib in libs))
 
 
 def first_failure(lines, records, faults):

@@ -163,6 +163,7 @@ class System(unittest.TestCase):
         self.batch("incomplete", "--libraries", paths, status=1)
         summary = json.loads((self.work / "incomplete/summary.json").read_text())
         self.assertEqual(summary["states"], {"missing": 1, "ok": 1, "parse-loss": 1})
+        self.assertEqual(summary["declared_entries"], 8)
         self.assertEqual(summary["unresolved_entries"], 4)
         run = json.loads((self.work / "incomplete/run.json").read_text())
         self.assertEqual(run["tables"]["bad"]["expected"], 4)
@@ -267,6 +268,43 @@ class System(unittest.TestCase):
         self.sets.write_text("repair\tmissing-column\n")
         self.assertIn("option", self.batch("invalid", status=1))
         self.compare("invalid", status=1)
+
+    def test_batch_option_refusal(self):
+        from score import reconcile
+        lib = self.scan()["libraries"][0]
+        lib["options"] = [["absent", "set", ""]]
+        # direct-batch-compile emits the bare name for a missing function.
+        records, faults = reconcile(lib, True, ["absent\t-\tFAIL\tAIR-list\tunknown function\t"])
+        self.assertTrue(faults)
+        self.assertEqual((records[0]["category"], records[0]["reason"]), ("parse-loss", "unknown function"))
+
+    def test_ambiguous_option_owner(self):
+        self.prepare_batch()
+        (self.root / "B").mkdir()
+        (self.root / "B/default.metallib").write_bytes(self.a.read_bytes())
+        # No option owner can be inferred from this basename. Dropping
+        # the sets silently would shrink the denominator.
+        path = self.work / "multi.json"
+        text = self.invoke(DISCOVER, "--root", self.root, "--out", path, "--options", self.options, status=1)
+        self.assertIn("ambiguous", text)
+        owner = json.loads(path.read_text())["libraries"][0]["table"]
+        self.sets.rename(self.options / (owner + ".options.tsv"))
+        self.invoke(DISCOVER, "--root", self.root, "--out", path, "--options", self.options)
+        self.assertEqual([len(l["options"]) for l in json.loads(path.read_text())["libraries"]], [1, 0, 0, 0])
+
+    def test_truncated_cache_and_version(self):
+        import plistlib
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        version.write_bytes(plistlib.dumps({"ProductVersion": "28.0", "FutureField": True}))
+        cache = self.root / "dyld_shared_cache_arm64e.01"
+        cache.write_bytes(b"MTLB" + b"unrelated" + container(("broken", 1))[:-1])
+        manifest = self.scan(1)
+        self.assertEqual(manifest["system"], {"ProductVersion": "28.0"})
+        self.assertEqual(len(manifest["libraries"]), 2)
+        bad = manifest["libraries"][-1]
+        self.assertEqual((bad["state"], bad["offset"], bad["count"]), ("parse-loss", 13, 1))
+        self.assertEqual(bad["declared_size"], bad["size"] + 1)
 
 
 def ok(name, stage, code="ab"):

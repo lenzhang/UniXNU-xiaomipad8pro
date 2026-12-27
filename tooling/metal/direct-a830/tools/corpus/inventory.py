@@ -54,8 +54,9 @@ def lines(path):
     return [line for line in path.read_text().splitlines() if line and not line.startswith("#")]
 
 
-def describe(path, data, offset=None):
-    directory = sweep.export_directory(data)
+def describe(path, data, offset=None, directory=None):
+    if offset is None:
+        directory = sweep.export_directory(data)
     entries = [] if directory is None else directory[1]
     count = len(entries) if directory is not None else None
     state = "ok" if entries else "parsed-zero" if directory else "parse-loss" if data else "empty"
@@ -80,15 +81,17 @@ def embedded(path, relative):
             parsed = sweep.mtlb_directory(data, at)
             if parsed is not None:
                 size, _ = parsed
-                yield describe(relative, data[at:at + size], at)
+                yield describe(relative, memoryview(data)[at:at + size], at, parsed)
                 at += size
             else:
                 # Magic alone also occurs in unrelated data. Retain broken
                 # candidates with the sweep header signature and directory.
                 if at + 88 <= len(data) and data[at + 6:at + 8] in (b"\1\0", b"\2\0"):
                     size, start = struct.unpack_from("<QQ", data, at + 16)
-                    if 88 <= start <= size:
-                        yield describe(relative, data[at:at + size], at)
+                    if 88 <= start <= min(size, len(data) - at):
+                        lib = describe(relative, memoryview(data)[at:at + size], at)
+                        lib["declared_size"] = size
+                        yield lib
                 at += 4
             at = data.find(b"MTLB", at)
 
@@ -145,6 +148,8 @@ def inventory(root, options, libraries=None, names=()):
         table = name
         if counts[name.casefold()] > 1 or not name or name.casefold().endswith("+options"):
             table = digest(encode([lib["path"], lib["offset"]]))
+            if (options / f"{name}.options.tsv").is_file():
+                errors.append([lib["path"], f"ambiguous {name}.options.tsv, use {table}.options.tsv for this path"])
         lib["table"] = table
         sets = options / f"{table}.options.tsv"
         lib["options"] = [line.split("\t", 2) for line in lines(sets)] if sets.is_file() else []

@@ -10,7 +10,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "corpus"))
 from inventory import DEFAULT, RT, digest, encode
-from score import COLUMNS, HEADER, accounting, differences, reconcile, totals
+from score import COLUMNS, HEADER, accounting, differences, directory_counts, reconcile, totals
 
 
 def load(directory, manifest):
@@ -24,6 +24,7 @@ def load(directory, manifest):
     if not manifest["libraries"] or manifest["errors"] or meta["issues"]:
         faults.append("incomplete inventory or run")
     print(directory.name, meta["compiler"], "wall_ns", meta["wall_ns"], "manifest", meta["manifest"])
+    print("inventory", json.dumps(directory_counts(manifest["libraries"]), sort_keys=True))
     functions = {}
     wanted = set()
     for lib in manifest["libraries"]:
