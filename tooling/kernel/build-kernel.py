@@ -147,7 +147,8 @@ def build_platform(root, recipes, plan, pins, env):
                                    input=data, env=source.GIT_ENV, check=True)
             obj = stage / 'objects'
             run(sys.executable, compiler, name, checkout / f'{name}.cpp', '--out', obj,
-                '-I', checkout, env=dict(env, K27_RECIPE_DIR=str(recipes)))
+                '-I', checkout, env=dict({k: v for k, v in env.items() if k != 'PIANO_K27_SDK'},   # this kernel's headers, not the SDK's
+                                         K27_RECIPE_DIR=str(recipes)))
             archive = stage / f'lib{name}.a'
             run('xcrun', 'libtool', '-static', '-D', '-o', archive,
                 *inputs.read_json(obj / 'objects.json'), env=env)
