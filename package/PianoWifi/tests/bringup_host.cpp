@@ -849,13 +849,13 @@ static void test_ddr_floor_waits_for_off_pins()
     m.stuckTlmmOutput = io;
     bool owned = true;
     unsigned fences = 0, releases = 0;
-    uint32_t debug1 = kPortDebug1LinkUp;
+    uint32_t debug1 = kPortDebug1LinkUp, ltssm = kParfLtssmEnable | kLtssmL0;
     bool smmuSynced = false;
     auto put = [&] { owned = false; };
     auto fence = [&] {
       ++fences;
       CHECK(wifiOffPins(hw));
-      return wifiDmaLinkDown(debug1) && smmuSynced;
+      return wifiDmaLinkDown(debug1, ltssm) && smmuSynced;
     };
     auto stop = [&] {
       if (floor.powerOff(hw, power, opt, vote, put, fence)) ++releases;
@@ -874,6 +874,9 @@ static void test_ddr_floor_waits_for_off_pins()
     smmuSynced = true;
     stop();
     CHECK(fences == 4 && !owned && !floor.cleanupNeeded(false) && clears == 1 && releases == 1);
+    CHECK(wifiDmaLinkDown(kPortDebug1LinkUp, kParfLtssmEnable | kLtssmL2Idle));   // L2.Idle keeps the link-up bit
+    CHECK(!wifiDmaLinkDown(kPortDebug1LinkUp, UINT32_MAX) && !wifiDmaLinkDown(UINT32_MAX, kLtssmL2Idle));
+    CHECK(!wifiDmaLinkDown(kPortDebug1LinkUp, kParfLtssmEnable | kLtssmL0));
   }
   std::printf("test_ddr_floor_waits_for_off_pins: passed\n");
 }

@@ -119,6 +119,7 @@ struct Machine {
   uint32_t cfg[2] = {}, io[2] = {};   // WLAN_EN, PERST#
   bool stuck = false;                 // WLAN_EN does not follow the write
   bool linkUp = false, smmuBusy = false, btEnHigh = false;
+  bool l2 = false;                    // the power-down leaves the link in L2.Idle: PORT_DEBUG1 keeps its link-up bit
   bool rail[PIANO_WCN_RAIL_COUNT] = {};
   unsigned powerUps = 0, railCuts = 0, cutsUnderPins = 0, windowsFreed = 0, freedLive = 0;
   unsigned quiesced = 0, quiescedLate = 0, pcieDowns = 0, pcieDownsLive = 0;
@@ -133,6 +134,8 @@ static unsigned pinOf(uint32_t off)
 }
 static uint32_t hwRead(void *, unsigned win, uint32_t off)
 {
+  // The controller answers in the L2 scenario only (pcieAccessible): the others look at the pads and the SMMU.
+  if (machine.l2 && win == kWinGcc) return off == kGccPcie0Gdsc + kGdscCfgOff ? kGdscPowerUpComplete : off == kGccVote8 ? kVote8Bits : 0;
   const unsigned pin = pinOf(off);
   if (win != kWinTlmm || pin > 1) return 0;
   return off % kTlmmStride ? machine.io[pin] : machine.cfg[pin];
@@ -314,7 +317,9 @@ static void wr32(uintptr_t at, uint32_t v)
 static uint32_t rd32(uintptr_t at)
 {
   if (const uint32_t *word = receiverWord(at)) return *word;
-  return machine.linkUp ? kPortDebug1LinkUp : 0;
+  const bool parked = machine.l2 && !wlanEnHigh();
+  if (at == gWin[kWinParf].va + kParfLtssm) return parked ? kLtssmL2Idle : machine.linkUp ? kLtssmL0 : 0;
+  return machine.linkUp || parked ? kPortDebug1LinkUp : 0;
 }
 static MsiSetup gMsi;
 namespace iova {
@@ -768,6 +773,19 @@ static void outstandingDma()
   CHECK(!early && machine.freedLive == 0 && machine.windowsFreed == 1 && machine.cutsUnderPins == 0);
   CHECK(notes("dma: the window stays wired") < 60);   // 50 ms for ever was about 260 lines in this time
   CHECK((railState & PIANO_WCN_CLIENTS) == PIANO_WCN_BT && railsUp());
+}
+static void linkInL2AtSleep()
+{
+  // pad1, 2026-12-28: the chip answered PME_Turn_Off, and L2.Idle kept PORT_DEBUG1's link-up bit. One power-down is enough; a
+  // second one would read the registers of a chip without power.
+  pass(8, false);
+  gPass.opened = true;
+  machine.l2 = true;
+  at(2000, systemSleep);
+  at(3000, [] { CHECK(gParkedFor == 1 && !gDmaBuffer && !gChipHeld && machine.quiesced == 1 && machine.pcieDowns == 1); });
+  at(30000, systemWake);
+  CHECK(restart() > 0 && clockMs == 30000);
+  CHECK(notes("dma: the window stays wired") == 0 && machine.quiescedLate == 0 && machine.pcieDownsLive == 0);
 }
 static void outstandingDmaAtSleepAndOff()
 {
@@ -1236,6 +1254,7 @@ int main()
     {"the router's hello and a channel's start by their events", routerStarts},
     {"mode OFF, the teardown and a scan's stop by their interrupts", quietOff},
     {"PCIe0 not proven down: the park cancels the sleep", pcieDownNotProven},
+    {"the link in L2 at a sleep: one power-down, nothing read again", linkInL2AtSleep},
     {"the 3.5 s park timeout cancels before the acknowledgement", parkTimeoutCancels},
     {"the vote lock held for 50 ms: error and no writes", voteLockTimeout},
   };

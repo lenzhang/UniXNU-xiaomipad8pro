@@ -516,6 +516,15 @@ inline bool pcieAccessible(const Hw &hw)
   return gdscCfgOn(hw, kGccPcie0Gdsc) && (rd(hw, kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit)) != 0;
 }
 
+// The link answers now: the controller is up, PORT_DEBUG1 says link-up and the LTSSM is not parked in L2. In L2.Idle the link-up bit
+// stays set (measured 2026-12-28, pad1), so the bit alone does not mean that the endpoint can be read.
+inline bool pcieLinkLive(const Hw &hw)
+{
+  using namespace detail;
+  if (!pcieAccessible(hw) || !(rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp)) return false;
+  return (rd(hw, kWinParf, kParfLtssm) & kLtssmMask) != kLtssmL2Idle;
+}
+
 struct PcieL2 {
   bool accessible = false, linkUp = false, sent = false, reached = false;
   uint32_t ltssmBefore = 0, ltssmAfter = 0;
@@ -534,8 +543,13 @@ inline PcieL2 pcieEnterL2(const Hw &hw)
   l.accessible = pcieAccessible(hw);
   if (!l.accessible) return l;
   l.ltssmBefore = rd(hw, kWinParf, kParfLtssm);
+  l.ltssmAfter = l.ltssmBefore;
   l.linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0;
   if (!l.linkUp) return l;
+  if ((l.ltssmBefore & kLtssmMask) == kLtssmL2Idle) {   // a power-off tried again: L2 already, nothing is sent
+    l.reached = true;
+    return l;
+  }
   wr(hw, kWinDbi, kElbiSysCtrl, kElbiPmeTurnOff, "ELBI SYS_CTRL: PME_Turn_Off");
   l.sent = true;
   for (unsigned i = 0; i <= kPmeToL2Polls; ++i) {
@@ -587,9 +601,12 @@ inline bool wifiOffPins(const Hw &hw)
   return true;
 }
 
-inline bool wifiDmaLinkDown(uint32_t debug1)
+// No transaction can come from the endpoint: the link is down, or it is in L2.Idle, where PORT_DEBUG1 keeps its link-up bit
+// although only a fundamental reset (or a wake) leaves it. All ones (a register that did not answer) proves nothing.
+inline bool wifiDmaLinkDown(uint32_t debug1, uint32_t ltssm)
 {
-  return debug1 != UINT32_MAX && !(debug1 & kPortDebug1LinkUp);
+  if (debug1 == UINT32_MAX || ltssm == UINT32_MAX) return false;
+  return !(debug1 & kPortDebug1LinkUp) || (ltssm & kLtssmMask) == kLtssmL2Idle;
 }
 
 // An attempted raise can change the provider's floor even when the transport reports failure.

@@ -319,9 +319,28 @@ static void testSuspendWithoutL2()
   }
 }
 
+// pad1, 2026-12-28: the endpoint answered PME_Turn_Off, the link sat in L2.Idle with PORT_DEBUG1 still link-up, the DMA fence
+// refused it as "not down", and the power-off tried again read the unpowered chip's BAR: the bus hung and the watchdog reset it.
+static void testL2IsDownAndNotTouchedAgain()
+{
+  PcieSleepModel m;
+  const Hw hw = m.hw();
+  CHECK(pcieLinkLive(hw));
+  const PcieL2 first = pcieEnterL2(hw);
+  CHECK(first.sent && first.reached && m.linkUp);
+  CHECK(!pcieLinkLive(hw));                                      // the endpoint is not to be read
+  CHECK(wifiDmaLinkDown(m.read(kWinDbi, kPortDebug1), m.read(kWinParf, kParfLtssm)));
+  const size_t writes = m.writes.size();
+  const PcieL2 again = pcieEnterL2(hw);
+  CHECK(again.accessible && again.linkUp && !again.sent && again.reached && again.polls == 0 && m.writes.size() == writes);
+  CHECK(pciePowerDown(hw).ok() && m.badParfAccess == 0);
+  CHECK(!pcieLinkLive(hw) && m.badParfAccess == 0);              // a controller that is down is not touched
+}
+
 int main()
 {
   testSuspendOrder();
+  testL2IsDownAndNotTouchedAgain();
   testSuspendWithoutL2();
   testNominalPowerDown();
   testParkWakeSecondParkCycle();
