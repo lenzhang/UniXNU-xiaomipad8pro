@@ -1,11 +1,13 @@
-# Our binaries on a GitHub-hosted macos-26 runner (no self-hosted runner): the FD (UEFI), the k27 native kernel and our kexts.
+# Our binaries on GitHub-hosted runners (no self-hosted runner): the FD (UEFI), the k27 native kernel and our kexts on macos-26, and the
+# archives and installer.img Maintenance Linux installs macOS from (docs/maintenance-release.md) on ubuntu-24.04.
 # Run by hand (workflow_dispatch) or by release.yml (workflow_call); never on every push. docs/ci.md.
 #
 # Apple content on the runner, and what happens to it:
 #   - Xcode (the runner's): used, never copied out;
 #   - the two pinned Apple kernelcache members and the KDK header subset
 #     stay under RUNNER_TEMP and are removed at the end of the job.
-# The artifacts hold our binaries and SHA-256 manifests only; the FD job uploads only the FD's hash (it bundles third-party DXEs).
+# The artifacts hold our binaries and SHA-256 manifests only; the FD job uploads the FD's hash and its recipe, which
+# has our own bytes and names the third-party DXEs the FD bundles (tooling/firmware/uefi_recipe.py).
 name: build
 
 on:
@@ -25,6 +27,9 @@ on:
       commit:
         description: the commit built
         value: ${{ jobs.kernel-kexts.outputs.commit }}
+      maintenance:
+        description: "'true' with the artifact maint-release"
+        value: ${{ jobs.maint-release.outputs.made }}
 
 permissions:
   contents: read
@@ -42,7 +47,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Host tools
-        run: brew install nasm mtoc acpica 2>&1 | tail -3 || true
+        run: brew install nasm mtoc acpica llvm 2>&1 | tail -3 || true
       - name: UEFI checkouts of unixnu.lock
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/unixnu-research
@@ -50,7 +55,13 @@ jobs:
       - name: FD A (tooling/firmware/build-fd.sh)
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/unixnu-research
-        run: bash tooling/firmware/build-fd.sh
+        run: bash tooling/firmware/build-fd.sh --allow-neutral-sprites
+      - name: The FD's recipe, without the vendor's drivers
+        env:
+          UNIXNU_RESEARCH: ${{ runner.temp }}/unixnu-research
+        run: |
+          bash tooling/ci/boot-dtb.sh "$RUNNER_TEMP/piano-boot.dtb"
+          python3 -B tooling/firmware/release-uefi.py out/fd/piano-uefi-A-bundled.fd "$RUNNER_TEMP/uefi-recipe" --dtb "$RUNNER_TEMP/piano-boot.dtb"
       - name: Hash
         run: |
           mkdir -p "$RUNNER_TEMP/fd"
@@ -61,6 +72,13 @@ jobs:
         with:
           name: fd-hash
           path: ${{ runner.temp }}/fd
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: uefi-recipe
+          path: |
+            ${{ runner.temp }}/uefi-recipe/uefi.recipe.json
+            ${{ runner.temp }}/uefi-recipe/uefi.own.bin
           retention-days: 14
 
   kernel-kexts:
@@ -82,6 +100,8 @@ jobs:
       PIANO_KEYBOARD_NO_FIRMWARE: '1'
       PIANO_TOUCH_NO_FIRMWARE: '1'
       PIANO_POWER_MIPPS: '0'
+      PIANO_AUDIO_SPK: '0'
+      PIANO_AUDIO_MIC_NS: '0'
       PIANO_A830_HOST_TESTS: '0'
     steps:
       - uses: actions/checkout@v7
@@ -99,17 +119,11 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Host tools and SoC headers
         run: |
-          brew install gnu-sed llvm dtc mtools ffmpeg
+          brew install gnu-sed llvm dtc mtools ffmpeg zstd
           python3 scripts/fetch-pins.py --only UniXNU-sm8750-common
       - name: Pinned Piano boot DTB
         run: |
-          mkdir -p "$WORK/inputs"
-          asset=$(python3 -c 'import json; p=json.load(open("tooling/repro/pins.json"))["maintenance_image"]; print(p["release"].replace("/tag/", "/download/") + "/" + p["asset"])')
-          curl -fL --retry 3 -o "$WORK/inputs/boot.zip" "$asset"
-          member=$(python3 -c 'import json; print(json.load(open("tooling/repro/pins.json"))["maintenance_image"]["member"])')
-          unzip -p "$WORK/inputs/boot.zip" "$member" > "$WORK/inputs/maintenance.img"
-          python3 -B tooling/repro/boot-dtb.py "$WORK/inputs/maintenance.img" "$WORK/inputs/piano-boot.dtb"
-          rm -f "$WORK/inputs/boot.zip" "$WORK/inputs/maintenance.img"
+          bash tooling/ci/boot-dtb.sh "$WORK/inputs/piano-boot.dtb"
           echo "PIANO_DTB=$WORK/inputs/piano-boot.dtb" >> "$GITHUB_ENV"
       - name: Verified KDK and kext headers and linker
         env:
@@ -156,6 +170,12 @@ jobs:
             echo "::error::piano-kexts.tar.gz holds more than our kext objects and descriptors"; exit 1
           fi
           ls -la
+      - name: The kernel and kext archives of the maintenance release
+        run: |
+          records=("$K27_BUILD_ROOT"/k273-*/kernel.build-record.json)
+          [ "${#records[@]}" = 1 ] || { echo "::error::${#records[@]} build records of the 27.3 kernel"; exit 1; }
+          python3 -B tooling/release/pack-maint-release.py products --dist "$WORK/maint" \
+            --kernel "$OUT/kernel-k273-native.macho" --record "${records[0]}" --kexts out/native-kexts
       - name: Manifest
         run: |
           cd "$OUT"
@@ -178,6 +198,72 @@ jobs:
             ${{ runner.temp }}/ci/out/SHA256SUMS
             ${{ runner.temp }}/ci/out/BUILD-INFO.txt
           retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maint-products
+          path: |
+            ${{ runner.temp }}/ci/maint/piano-prebuilt-kernel.tar.zst
+            ${{ runner.temp }}/ci/maint/piano-prebuilt-kexts.tar.zst
+          retention-days: 14
       - name: Remove the KDK copy and every leftover input
         if: always()
         run: rm -rf "$WORK/inputs" "$K27_BUILD_ROOT" "$RUNNER_TEMP"/piano-kc.*
+
+  maint-release:
+    # The archives and installer.img of docs/maintenance-release.md. macOS's userland package and the Metal driver bundle are signed on a
+    # Mac, so they come as one pinned archive; without PIANO_USERLAND_URL there is no such release and this job does not run.
+    name: Maintenance Linux release
+    needs: [fd, kernel-kexts]
+    if: vars.PIANO_USERLAND_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      made: ${{ steps.pack.outputs.made }}
+    env:
+      USERLAND_URL: ${{ vars.PIANO_USERLAND_URL }}
+      USERLAND_SHA256: ${{ vars.PIANO_USERLAND_SHA256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Host tools and device tree sources
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang-18 llvm-18 device-tree-compiler zstd
+          echo "UNIXNU_RESEARCH=$RUNNER_TEMP/sources" >> "$GITHUB_ENV"
+          UNIXNU_RESEARCH=$RUNNER_TEMP/sources python3 scripts/fetch-pins.py --only UniXNU,UniXNU-sm8750-common
+      - uses: actions/download-artifact@v8
+        with:
+          name: maint-products
+          path: ${{ runner.temp }}/maint
+      - uses: actions/download-artifact@v8
+        with:
+          name: uefi-recipe
+          path: ${{ runner.temp }}/uefi-recipe
+      - name: Verified userland package and Metal bundle
+        env:
+          BUILD_INPUTS_AUTH: ${{ secrets.PIANO_BUILD_INPUTS_AUTH }}
+        run: |
+          : "${USERLAND_SHA256:?set PIANO_USERLAND_SHA256}"
+          curl -fL --retry 3 ${BUILD_INPUTS_AUTH:+-H "$BUILD_INPUTS_AUTH"} -o "$RUNNER_TEMP/userland.tar.gz" "$USERLAND_URL"
+          echo "$USERLAND_SHA256  $RUNNER_TEMP/userland.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/userland"
+          tar -xzf "$RUNNER_TEMP/userland.tar.gz" -C "$RUNNER_TEMP/userland"
+      - id: pack
+        name: Archives, installer.img and the release gate
+        env:
+          LLVM: /usr/lib/llvm-18/bin
+        run: |
+          python3 -B tooling/release/pack-maint-release.py setup installer check --dist "$RUNNER_TEMP/maint" \
+            --uefi "$RUNNER_TEMP/uefi-recipe" --live "$RUNNER_TEMP/userland/live" --metal "$RUNNER_TEMP"/userland/NativeAdrenoMetal*.bundle \
+            --inputs "$RUNNER_TEMP/installer-inputs" --work "$RUNNER_TEMP/installer-work"
+          echo made=true >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maint-release
+          path: |
+            ${{ runner.temp }}/maint/piano-prebuilt-*.tar.zst
+            ${{ runner.temp }}/maint/prebuilt-manifest.json
+            ${{ runner.temp }}/maint/PREBUILT-SHA256SUMS
+            ${{ runner.temp }}/maint/installer.img
+          retention-days: 14

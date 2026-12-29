@@ -8,7 +8,7 @@ The official actions run on Node.js 24 (`checkout@v7`, `upload-artifact@v7`, `do
 | --- | --- | --- | --- |
 | [`checks.yml`](../.github/workflows/checks.yml) | every pull request, every push to `main`, by hand | ubuntu-24.04, macos-26 | privacy scan, pinned sources, self-tests |
 | `dependencies.yml` | monthly (1st, 05:23 UTC), by hand | ubuntu-24.04, macos-26 | pins still fetch, pins behind upstream (report), Apple OSS pins, the IPSW index, the runner's toolchain |
-| `build.yml` | by hand, or called by `release.yml` | macos-26 | the FD (hash only), the k27 native kernel, our kexts |
+| `build.yml` | by hand, or called by `release.yml` | macos-26, ubuntu-24.04 | the FD (hash and recipe), the k27 native kernel, our kexts, the [maintenance release](maintenance-release.md) |
 | `release.yml` | a pushed `v*` tag, or by hand with a tag | ubuntu-24.04 + `build.yml` | a **draft** release of our binaries, recipes, SHA-256 manifests and the install skill |
 
 `.github/dependabot.yml` adds monthly update pull requests for the actions themselves.
@@ -18,7 +18,8 @@ The official actions run on Node.js 24 (`checkout@v7`, `upload-artifact@v7`, `do
 - **Apple content.** CI fetches the pinned vma2 and mac17j kernelcache members by HTTP range from Apple. The KC bases,
   KDK headers and native header inputs live under the runner's temporary directory. Cleanup runs at the end of the job,
   including after a failure. The upload allowlist contains the two native kernels, native kext objects and build manifests.
-- **The FD.** It bundles third-party DXEs from piano-uefi's `Binaries/piano`, so only its SHA-256 is uploaded and released.
+- **The FD.** It bundles third-party DXEs from piano-uefi's `Binaries/piano`, so only its SHA-256 and its recipe are uploaded and
+  released: our own bytes, and the names and digests of the published files ([maintenance release](maintenance-release.md)).
 
 ## checks.yml
 
@@ -360,8 +361,10 @@ Image builds run that trial link and validate the final KC on the user's side. [
 | `PIANO_KEXT_HEADERS_URL`, `PIANO_KEXT_HEADERS_ARCHIVE_SHA256` | Authorized tar.gz of the four self-contained native header sets, with the archive digest. |
 | `PIANO_KEXT_HEADERS_SHA256` | Content digest of the extracted header sets, using the driver's `--hash-kext-headers`. |
 | `PIANO_LD_CLASSIC_SHA256`, `PIANO_LD_CLASSIC_URL` | Trusted linker digest and optional authorized download URL. The runner can use its installed ld-classic if the digest matches. |
+| `PIANO_USERLAND_URL`, `PIANO_USERLAND_SHA256` | tar.gz with `live/` and the Metal driver bundle, which are signed on a Mac. Without the URL the job `maint-release` does not run. [How to make it](maintenance-release.md#making-one) |
+| `PIANO_ALLOW_NO_INSTALLER` | `1` lets a release go without `installer.img` and its archives |
 
-`PIANO_BUILD_INPUTS_AUTH` can supply an HTTP header for the header archive and linker. Keep the source notices with the
+`PIANO_BUILD_INPUTS_AUTH` can supply an HTTP header for the header archive, the linker and the userland archive. Keep the source notices with the
 header sets and follow the upstream and Apple terms when provisioning them. Obtain the expected digests from a trusted
 producer. CI deletes the inputs after the job.
 
@@ -384,7 +387,8 @@ It never runs on a push to `main`. The `guard` job refuses a tag that is not `v*
 `tooling/ci/release-assets.sh` adds the recipes (`piano-recipes.tar.gz`: pins, patches, build scripts), the install skill
 (`skills/install-piano-macos`, refused when the tag lacks it unless `ALLOW_NO_SKILL=1`), `FD-SHA256.txt`, notes and one
 `SHA256SUMS`, checks that the kernels are plain kernel Mach-Os (no fileset collection), and `gh release create --draft`. The
-maintainer reviews the draft and publishes it. The root image and the kernel collection are built on the user's side by the install
+maintainer reviews the draft and publishes it. The set a tablet installs macOS from goes in whole and only through its own gate
+([maintenance release](maintenance-release.md)); without it the release is refused unless `ALLOW_NO_INSTALLER=1`. The root image and the kernel collection are built on the user's side by the install
 skill from the user's own IPSW.
 
 **Release binaries come only from the clean CI build.** Release-candidate builds made on the development host must never be
@@ -392,7 +396,8 @@ published: the host kext build carries unit-pinned inputs (its logs mark them "n
 release assets must be the objects that the hosted `build.yml` job produced from the public pins — never a host build copied
 into `out/`. The `SHA256SUMS` and `BUILD-INFO.txt` in the release identify the CI run they came from; when in doubt, rebuild
 the assets by re-running the workflow on the tag rather than reusing local artifacts. The kernel Mach-Os, recipes tar, install
-skill and `FD-SHA256.txt` in a release are the complete whitelist — anything else in `out/` stays local.
+skill, `FD-SHA256.txt` and the seven files of the [maintenance release](maintenance-release.md#the-files) are the complete whitelist —
+anything else in `out/` stays local.
 
 ## The kext compile cache (ccache)
 

@@ -58,6 +58,7 @@ ALLOWED_IDS = {
 #   tooling/camera/extension/tests/full_pipeline_transfer_host.c: GPL-2.0-only, a host test kept as ported
 #     (tooling/camera/extension/NOTICE.full-pipeline-1227.md); it is in no shipped binary.
 #   tooling/installer/{layout,sensors}.py: GPL-2.0-only, kept as ported (tooling/installer/NOTICE-full-setup-1227.md).
+#   tooling/persist/volumes/{apfs_vm,installation}.py: GPL-2.0-only, kept as ported (tooling/persist/volumes/NOTICE-full-volume-1227.md).
 #   tooling/k27/piano-pm/piano_llcc_slices.h: APSL-2.0, part of a kernel patch as its origin is; origin yzddmr6/onepluspad-2pro-macos
 #   kernel/patches/xnu-12377.121.6/local/ at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 #   tooling/persist/volumes/{apfs_vm,installation}.py: GPL-2.0-only, kept as ported
@@ -74,6 +75,8 @@ PATH_IDS = {
     'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
     'tooling/camera/extension/tests/full_pipeline_transfer_host.c': 'GPL-2.0-only',
     'tooling/installer/fetch-inputs.py': 'GPL-2.0-only',
+    'tooling/persist/volumes/apfs_vm.py': 'GPL-2.0-only',
+    'tooling/persist/volumes/installation.py': 'GPL-2.0-only',
     'package/PianoUsbHost/gpl-2.0-only/ComboPhy.h': 'GPL-2.0-only',
     'package/PianoUsbHost/tests/combo_phy_host.cpp': 'GPL-2.0-only',
     'tooling/k27/piano-pm/piano_llcc_slices.h': 'APSL-2.0',

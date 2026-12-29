@@ -3,6 +3,7 @@
 """Host tests for release packaging using synthetic binaries and recipes."""
 
 import hashlib
+import importlib.util
 import io
 import os
 import struct
@@ -85,13 +86,13 @@ class ReleaseAssets(unittest.TestCase):
         self.git('rm', '-q', '--', SKILL)
         self.commit_recipes()
 
-    def release(self, allow_no_skill=False):
-        env = dict(GIT_ENV, TAG='v-test', ALLOW_NO_SKILL='1' if allow_no_skill else '0')
+    def release(self, allow_no_skill=False, allow_no_installer=True):
+        env = dict(GIT_ENV, TAG='v-test', ALLOW_NO_SKILL=str(int(allow_no_skill)), ALLOW_NO_INSTALLER=str(int(allow_no_installer)))
         return subprocess.run(['bash', str(SCRIPT), self.assets.name, self.fd.name], cwd=self.root, env=env,
                               capture_output=True, text=True, timeout=15)
 
-    def assert_refused(self, message):
-        result = self.release()
+    def assert_refused(self, message, **options):
+        result = self.release(**options)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(message, result.stdout + result.stderr)
         self.assertEqual((self.assets / 'SHA256SUMS').read_text(), self.build_sums)
@@ -173,6 +174,29 @@ class ReleaseAssets(unittest.TestCase):
         result = self.release(allow_no_skill=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_packaged({'FD-SHA256.txt'})
+
+    def test_requires_the_maintenance_release_unless_overridden(self):
+        self.assert_refused('a release a tablet cannot install from is refused', allow_no_installer=False)
+
+    def test_the_maintenance_release_goes_in_whole_and_through_its_gate(self):
+        spec = importlib.util.spec_from_file_location('test_pack', SCRIPT.parents[1] / 'release/test-pack-maint-release.py')
+        pack = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pack)
+        pack.Built(self.root / 'built').pack(self.root / 'maintenance')
+        made = {path.name: path for path in (self.root / 'maintenance').iterdir()}
+        self.assertEqual(len(made), 7)
+        for name, path in made.items():
+            if name != 'installer.img':
+                (self.assets / name).write_bytes(path.read_bytes())
+        self.assert_refused('the maintenance release is not whole')
+        (self.assets / 'installer.img').write_bytes(b'another image')
+        self.assert_refused('did not pass its gate')
+        (self.assets / 'installer.img').write_bytes(made['installer.img'].read_bytes())
+        for _ in range(2):   # and again over its own output
+            result = self.release(allow_no_installer=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_packaged({'install-piano-macos-skill.tar.gz', 'FD-SHA256.txt', *made})
+        self.assertIn('fastboot boot installer.img', (self.assets / 'RELEASE-NOTES.md').read_text())
 
     def test_retry_removes_stale_optional_assets(self):
         result = self.release()

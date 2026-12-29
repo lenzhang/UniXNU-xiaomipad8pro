@@ -1,6 +1,7 @@
 # A release, made only by hand: push a tag v* after the tablet qualification (or run this with the tag's name). It never runs on a
-# push to main. The release is a DRAFT for the maintainer to publish; it carries only our binaries, the recipes, SHA-256 manifests
-# and the install skill; the root image and the kernel collection are built on the user's side by the skill. docs/ci.md.
+# push to main. The release is a DRAFT for the maintainer to publish; it carries only our binaries, the recipes, SHA-256 manifests,
+# the install skill, and the archives and installer.img with which a tablet installs macOS on itself. Apple's and the vendor's files are
+# put in on the user's side, by the skill or by the tablet. docs/ci.md, docs/maintenance-release.md.
 name: release
 
 on:
@@ -63,7 +64,14 @@ jobs:
         with:
           name: fd-hash
           path: fd-hash
+      - uses: actions/download-artifact@v8
+        if: needs.build.outputs.maintenance == 'true'
+        with:
+          name: maint-release
+          path: assets
       - name: Recipes, skill and manifest
+        env:
+          ALLOW_NO_INSTALLER: ${{ vars.PIANO_ALLOW_NO_INSTALLER }}
         run: bash tooling/ci/release-assets.sh assets fd-hash
       - name: Draft release
         run: |
