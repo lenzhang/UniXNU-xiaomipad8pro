@@ -447,13 +447,22 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-snapshot=1` | 0 | B1 milestone 1 (`DpuSnapshot.h`, `DpuSnapshot.cpp`): `sudo sysctl -n machdep.piano_dpu_snapshot` reads the path's registers at the call (loads only, behind the survey's gate; root; at most once per 100 ms): CTL, INTF1/2 timing, engines and counters, both DSI controllers' TOTAL/ACTIVE, timing-shadow words, command path and clock/lane state, the DSPPs' PCC/GC, the live mode classified against `DpuModes.h` and each mode's 144/120/90/60 Hz words, B1c's VFP verdict; each line also on the console (`PianoDpu: snap: ...`) |
 | `piano-dpu-clkread=1` | 0 | Enables the root snapshot with MDP RCG/PLL0 rates, display CRM configuration and RPMh read responses for apps DRV-2 MM0/SH0/ACV/MC0 and MMCX/MXC. [SM8750 readback](dpu-clkread.md) |
 
-The handoff requires a fresh, full-panel slot 0 submission, a verified linear BGRA layout and a producer lease for the
-exact backing and rendered revision. PianoA830 certifies a drained ring in the current producer epoch and excludes submission
-and cache changes for the leased imported allocation through SMMU retirement. Outside a direct handoff, refusals take the
-ordinary flip or copy path. Retiring a direct window can compose into a private framebuffer and recheck the producer before copying those
-pixels to the shadow. Missing metadata, unsupported slots or an invalid producer revision preserve the previous complete image. A confirmed CTL flush followed by a later boundary on both links precedes retirement. A latch timeout retains both
-windows. An unacknowledged TLB invalidation keeps the affected window pinned and blocks power-off until the shadow handoff and
-invalidation complete.
+The handoff requires a fresh, full-panel slot 0 submission, a verified linear BGRA or UBWC layout and a producer lease for
+the exact backing and rendered revision. PianoA830 certifies a drained ring in the current producer epoch and excludes writes
+and cache changes to the leased allocation. An ordinary refusal can use the flip or copy path. When retiring a known frame,
+the worker can compose privately and recheck the producer before publishing the shadow.
+
+An indeterminate flip can still hold the offered allocation. The worker presents the last complete shadow before any attempt
+to decode those tiles, since the GPU can refuse their import until the display lease ends. CTL acceptance can precede the
+drain on both links. During that interval the pipes can already contain the submitted UBWC program while the last confirmed
+frame is linear. Retirement recognizes both programs and retains both windows until the shadow flush clears and a later
+boundary passes on both links.
+
+A direct window with the same surface, descriptor, length, layout, UBWC modifier and memory attribute generation can be
+reused without listing pages or invalidating the TLB. Only shown and pending frames need producer leases during normal use.
+A superseded window keeps its surface, descriptor and prepare. A window held by an unanswered flush keeps any lease until
+the shadow drains. The bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only
+after unmapping and TLB synchronization. An unacknowledged invalidation blocks power-off until cleanup completes.
 
 PianoDpu publishes one record per latched new surface through the [read-only flip ring](../tools/frametime.md#panel-side-series-the-flip-ring).
 
