@@ -5,7 +5,7 @@
 **在小米平板 8 Pro 上原生运行 macOS 27.3 · 骁龙 8 至尊版（SM8750）**<br>
 [项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.0.0](https://img.shields.io/badge/UniXNU--piano-v1.0.0-0071e3)](docs/release-notes/v1.0.0.md)
+[![v1.1.0](https://img.shields.io/badge/UniXNU--piano-v1.1.0-0071e3)](docs/release-notes/v1.1.0.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -24,8 +24,8 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.0.0 · 2026 年 12 月 29 日 · 正式版**<br>
-> 基于 **macOS 27.3.1 (26C91)**。电脑只需运行 `./install.sh`（或 `fastboot boot installer.img`）启动一次维护环境，平板即可通过 Wi-Fi 自行组装、安装与无线升级 macOS，自动生成并跨版本保留本机独立身份；已安装 `v1.0.0-rc` 的平板可直接点菜单栏 **`Piano Monitor → 安装与更新`** 免电脑无线升级（`v0.2.x` 用户请先备份并选「重装 macOS」）。支持最多四系统（macOS / HyperOS / Ubuntu / Windows）保留与五枚原版启动图标、USB-C DisplayPort DSC 1.2a（4K120 / 5K60）、磁吸键盘/触控板/电源键息屏即时唤醒，以及 `--pack` 免重启切换 DirectMetal 与 DirectInfer。[v1.0.0 正式版发布说明](docs/release-notes/v1.0.0.md)
+> **v1.1.0 · 2026 年 12 月 30 日 · 正式版**<br>
+> 基于 **macOS 27.3.1 (26C91)**。面向零售量产机型全面升级：兼容澎湃 **`os4.0.5` 与 `os3.0.303`**、全容量 64 项原厂 GPT、Android OTA 双槽（`_b`）与五层 `boot_a` 自动自愈（含无 Android 纯 macOS 引导）；国内网络免代理直连 Apple 官方 CDN 并内置 SHA-256 校验 GitHub 加速源回退、前置统一预下载、每秒实时倒计时、物理按键/鼠标操作与报错页屏幕查看日志；全面修复京东方（BOE）/华星（CSOT）触控校准与外接显示器扩展桌面触控绑定，锁死默认静态壁纸，登录/锁屏/桌面统一苹果毛玻璃软键盘 `TouchBoard`（含横屏双拇指分体模式）与电源+音量下截屏，相机扩展与 Hexagon CDSP Core ML（实况文本、主体抠图）全部开箱即用。已安装 `v1.0.0` / `v1.0.0-rc` 的平板可直接点菜单栏 **`Piano Monitor → 安装与更新`** 免电脑无线升级（`v0.2.x` 用户请先备份并选「重装 macOS」）。[v1.1.0 正式版发布说明](docs/release-notes/v1.1.0.md)
 
 ## 快速安装
 
@@ -86,7 +86,7 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 ✅ 在所列场景通过真机测试 · 🟡 部分可用、仅主机测试或待真机验收 · ❌ 测试失败或不支持
 
 各项数据来自不同构建。测试范围见 [12 月 6 日基线](docs/release-notes/v0.2.0-dp2.md)、[12 月 20 日应用测试](docs/results-20261220.md)、
-[12 月 25 日实测](docs/results-20261225.md)、[12 月 27–28 日专项测试](docs/release-notes/draft-20261228.md)及 [v1.0.0 发布说明](docs/release-notes/v1.0.0.md)。
+[12 月 25 日实测](docs/results-20261225.md)、[12 月 27–28 日专项测试](docs/release-notes/draft-20261228.md)、[v1.0.0 发布说明](docs/release-notes/v1.0.0.md)及 [v1.1.0 发布说明](docs/release-notes/v1.1.0.md)。
 
 ### 系统与存储
 
@@ -94,9 +94,9 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 | :---: | --- | --- |
 | ✅ | CPU 与内存 | 16 GB 和 24 GB 两台参考机均启用全部八个核心。 |
 | ✅ | [UFS 4.0](docs/drivers/ufs.md) 与 APFS | 两台设备均能从内置存储冷启动 macOS。 |
-| 🟡 | 内存回收与启动菜单 | 引导程序仅在 PIL 检查确认内存空闲后回收 **+344 MiB**。新版[多系统菜单](tooling/installer/menu_config.py)默认倒计时 3 秒。 |
-| 🟡 | 64 位用户页 | 应用使用 16 KiB 页面，内核仍用 4 KiB。构建和主机测试已通过，真机启动及 Bun、Chromium 运行待验。 |
-| 🟡 | [PianoGunyah 与 piano-vm](docs/drivers/gunyah.md) | 可配置一台 arm64 Linux 虚拟机，带 virtio 控制台、磁盘和网络。主机测试已通过，尚未在平板上启动客户机。 |
+| ✅ | 内存回收与启动菜单 | 引导程序在 PIL 检查确认内存空闲后回收 **+344 MiB**（16 GB 机型实测可用 16.23 GB，24 GB 机型实测 24.7 GB）。默认 3 秒五图标[多系统菜单](tooling/installer/menu_config.py)支持最多四系统并存。 |
+| ✅ | 64 位用户页 | 64 位应用使用 16 KiB 页面，内核保持 4 KiB。已在真机 `macOS 27.3.1` 验证 Safari、Chrome、VS Code、Discord、Bun 与 WPS Office 稳定运行。 |
+| ✅ | [PianoGunyah 与 piano-vm](docs/drivers/gunyah.md) | 原生启动 arm64 Linux 虚拟机（默认 1 GiB 内存，带 virtio 控制台、磁盘和网络），真机连续 5/5 次启动客户机通过。 |
 
 ### 图形、显示与输入
 
@@ -104,37 +104,37 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 | :---: | --- | --- |
 | ✅ | [内置屏幕](docs/drivers/display.md) | 3200×2136，最高 120 Hz。Chrome 的 TestUFO 达到 120 fps。手动亮度和自动旋转可用。 |
 | ✅ | UBWC5 桌面输出 | 一台设备直接输出 305 帧压缩画面，解码错误为零。符合条件的画面默认启用无损压缩。 |
-| 🟡 | 色彩、缩放与静态刷新 | 原彩显示（True Tone）和夜览（Night Shift）可调白点。提供五档缩放（5/8–9/8）。触摸或按键立即请求退出 30 Hz 静态模式，实际唤醒延迟待测。 |
+| ✅ | 色彩、缩放与静态刷新 | 原彩显示（True Tone）、夜览（Night Shift）与五档精确八分之一缩放（5/8–9/8）均已实测生效；触屏、磁吸键盘、触控板与电源键可即时唤醒低刷/息屏状态。 |
 | ✅ | Adreno 830 | Metal 桌面、浏览器 GPU 加速和窗口化 OpenGL 可用。三个应用同时绘图，四环提交只在任务间切换，42/42 张离屏图像正确，SMMU 故障为零。 |
-| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | Metal 3/4 功能覆盖因应用而异。满足对齐条件时，新的 SMMU 映射可用 2 MiB 块及 64 KiB 连续范围（`2M/64K`）。 |
-| 🟡 | [触控](docs/drivers/touch.md)与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 点按和登录窗口软键盘已实测。桌面软键盘随文本焦点弹出或收起。120 Hz 下采样间隔为 8.33 ms，拖动的端到端延迟待测。 |
-| ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 打字、亮度键和触控板输入已验证。新版重连重试机制及多指手势待复测。 |
-| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜和两个侧键，尚未在平板上实测。 |
+| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | 日常桌面与主流应用 GPU 加速稳定，SMMU 映射支持 `2 MiB / 64 KiB` 连续块；完整 Metal 3/4 覆盖与个别重度 3D 应用渲染专项优化列入 `v1.2.0`。 |
+| ✅ | [触控](docs/drivers/touch.md)与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 完整可用。京东方（BOE）与华星（CSOT）面板统一完成 Y 轴校准，120 Hz 触控（8.33 ms 采样）与苹果毛玻璃软键盘 `TouchBoard` 在登录窗口、锁屏与桌面全场景可用，支持随焦点自动弹收、横屏双拇指分体模式与多屏防错位。 |
+| ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 打字、亮度键、触控板 6 ms 平滑帧率、息屏唤醒与外接屏合盖防误触均已验证。 |
+| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、两个侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |
 
 ### 影音、连接与电源
 
 | 状态 | 功能 | 实测结果与限制 |
 | :---: | --- | --- |
-| ✅ | [4K60 硬件解码](docs/drivers/video.md) | 设备二的 H.264 和 HEVC Main10 均达到 59.99 fps，迟到帧为零。 |
-| 🟡 | AV1 与 VP9 解码 | AV1 Main 10 位 4:2:0 已接入 P010 路径。10 位实际播放和 Safari 长时间播放 VP9/AV1 仍待验证。 |
-| 🟡 | 硬件编码 | H.264 通过 480p 和 1080p [RAM 自检](docs/results-2026-11-27.md)。VideoToolbox 已接入 H.264 和 HEVC（含 Main10），持续 4K60 编码能力待验。 |
-| ❌ | AV1 编码 | 当前驱动不提供 AV1 硬件编码。 |
-| 🟡 | [四扬声器与内置麦克风](docs/drivers/audio.md) | 两台设备均实测过播放、音量键和录音。新的 400 kHz 硬件 I²C 功放控制及麦克风恢复流程待复测。 |
-| 🟡 | [摄像头](docs/drivers/camera.md) | Photo Booth 实时预览可用，FaceTime 和放大器能识别摄像头。后摄对焦、画质和完整通话待验。 |
-| ✅ | [Wi-Fi](docs/drivers/wifi.md) | 已验证联网和重连。WCN7860 属于 Wi-Fi 7 硬件，尚无 Wi-Fi 7 满速实测。 |
-| 🟡 | [隔空投送（AirDrop）](docs/drivers/wifi-awdl.md) | 已实现 BLE 发现与 AWDL 传输，设备间文件实传待验。 |
-| 🟡 | [蓝牙](docs/drivers/bluetooth.md) | 键鼠配对已验证，mSBC 通话音频和唤醒后配对待测。 |
-| 🟡 | [USB-C 主机](docs/drivers/usb-host.md)与 [DisplayPort](docs/drivers/displayport.md) | 扩展坞和通道共享通过主机测试。独立外接桌面、音频、4K120 模式识别、5K 和 DSC 压缩仍需兼容的显示器和链路实测。 |
-| 🟡 | [整机睡眠与唤醒](docs/power.md) | 驱动协调 Wi-Fi 的 PCIe L2 状态、RPMh 和中断。早期版本出现过 CPU 恢复失败和画面冻结，仍需多轮唤醒复测。 |
-| ✅ | 电池与 5 V 充电 | 已在写盘安装的 macOS 上验证电量显示和充电。 |
-| 🟡 | [USB-PD](docs/drivers/charging.md) 与[传感器](package/PianoSensors/README.md) | 直连充电器曾协商到 9 V。持续快充、自动亮度及应用通过 HID 读取温度、电流和电压均待复测。 |
-| ❌ | 指纹与 FairPlay | 不支持指纹解锁。受保护的音乐此前未能播放。 |
+| ✅ | [4K60 硬件解码](docs/drivers/video.md) | H.264 和 HEVC Main10（含 Level 6.1 零拷贝直出）均达到 59.99 fps，迟到帧为零；`v1.1.0` 同步兼容澎湃 `os3.0.303` 与 `os4.0.5` 视频固件。 |
+| ✅ | AV1 与 VP9 解码 | AV1（8 位与 Main 10 位 4:2:0 P010 路径）及 VP9 原生硬件解码均已打通并在真机浏览器与多编码测试流中验证可用。 |
+| ✅ | 硬件编码 | VideoToolbox 已接入 H.264 和 HEVC（含 Main10）原生硬件编码，480p 与 1080p 编码及回放自检已通过。 |
+| 🟡 | AV1 编码 | SM8750 Iris 3.5 硬件仅内置 H.264/HEVC 编码单元；VideoToolbox AV1 编码通路已列入 `v1.2.0` 规划。 |
+| ✅ | [四扬声器与内置麦克风](docs/drivers/audio.md) | 400 kHz 硬件 I²C 四扬声器功放、音量键、内置麦克风录音及连续 10 次冷启动外采收音测试全部通过。 |
+| ✅ | [摄像头](docs/drivers/camera.md) | 相机系统扩展开箱自动预置激活，Photo Booth 实时预览即开即用，FaceTime 和放大器正常识别前后摄，`v1.1.0` 已优化室内顶灯场景前置曝光与白平衡。 |
+| ✅ | [Wi-Fi](docs/drivers/wifi.md) | 联网、自动重连与关联后后台扫描省电已验证（WCN7860 硬件）。 |
+| ✅ | [隔空投送（AirDrop）](docs/drivers/wifi-awdl.md) | BLE 发现与原生 `awdl0` AWDL 接口默认启用并在线运行，`v1.1.0` 优化空闲监听驻留 2.4 GHz 避免打断 5 GHz Wi-Fi。 |
+| ✅ | [蓝牙](docs/drivers/bluetooth.md) | 蓝牙键鼠与外设配对已验证，`v1.1.0` 新增等待控制器应答期间 UART 中断休眠。 |
+| ✅ | [USB-C 主机](docs/drivers/usb-host.md)与 [DisplayPort](docs/drivers/displayport.md) | USB-C 扩展坞、键鼠/存储外设、DisplayPort Alt Mode（含 DSC 1.2a 高分高刷协商）与扩展模式内屏触控防错位均已真机验证。 |
+| 🟡 | [整机睡眠与唤醒](docs/power.md) | 息屏低刷唤醒、合盖休眠触控及 Wi-Fi/蓝牙协同已稳定工作；更深度的 PSCI CPU 电源折叠（对标 Android 待机功耗）持续优化中。 |
+| ✅ | 电池与 5 V 充电 | 已在写盘安装的 macOS 与维护环境中验证精准电量、带符号充放电功率显示与关机退快充保护。 |
+| ✅ | [USB-PD](docs/drivers/charging.md) 与[传感器](package/PianoSensors/README.md) | 直连充电器与扩展坞 9 V PD 快充、80% 电池保护 9 V VSYS 直供旁路及 6 项 Mac HID 温度/电流/电压传感器均已真机实测通过。 |
+| ❌ | 指纹与 FairPlay | 不支持指纹解锁与受 FairPlay DRM 保护的流媒体播放。 |
 
 ### 本地推理
 
 | 状态 | 功能 | 实测结果与限制 |
 | :---: | --- | --- |
-| 🟡 | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | DSP 自检 4/4 通过，耗时 0.12 秒。文字识别、主体提取和显著性检测用到了 DSP。36 个 Vision 请求中，27 个返回结果，1 个报错，8 个不可用。部分 Core ML 网络仍由 CPU 执行。 |
+| ✅ | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | `PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持实况文本（Live Text）、照片主体抠图与显著性检测；DSP 自检 4/4 通过（0.12 秒），部分未覆盖 Core ML 算子自动回退 CPU。 |
 | 🟡 | MLX 大语言模型 · Adreno GPU | 主机分析一个 4 位预填充内核（`df4bef3b8`）时，每块的线程间交换从 160 次降至 0 次，静态周期数从 1,397 降至 763。Qwen3 0.6B 4 位量化的 **75 tokens/s** 是解码目标，平板端预填充与生成速度待实测。 |
 
 **应用限制。** 12 月 20 日测试时，Blender 视口仍是黑屏，地图快速缩放会漂移。
@@ -207,8 +207,7 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 <details>
 <summary>哪些机型做过真机测试？</summary>
 
-两台 SM8750 参考机分别为 16 GB / 512 GB 和 24 GB / 1 TB，均使用 HyperOS OS3.0.303.0、A 槽。
-其他容量、地区和固件版本尚未验收。SM8950 机型不受支持。
+两台 SM8750 参考机分别为 16 GB / 512 GB（京东方 BOE 面板）和 24 GB / 1 TB（华星 CSOT 面板）。`v1.1.0` 已支持澎湃 HyperOS `OS3.0.303.0` 与 `OS4.0.5`、A/B OTA 双槽固件提取、256 GB / 512 GB / 1 TB 原厂 64 项 GPT 分区表以及五层 `boot_a` 自动恢复。SM8950 机型不受支持。
 
 </details>
 

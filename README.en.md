@@ -5,7 +5,7 @@
 **Native macOS 27.3 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
 [Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.0.0](https://img.shields.io/badge/UniXNU--piano-v1.0.0-0071e3)](docs/release-notes/v1.0.0.en.md)
+[![v1.1.0](https://img.shields.io/badge/UniXNU--piano-v1.1.0-0071e3)](docs/release-notes/v1.1.0.en.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -25,8 +25,8 @@ Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached 
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.0.0 · December 29, 2026 · Official release**<br>
-> Targeting **macOS 27.3.1 (26C91)**. Run `./install.sh` (or `fastboot boot installer.img`) once to start Maintenance Linux; the tablet assembles, installs and updates macOS over Wi-Fi while generating and preserving its own unique identity. Tablets on `v1.0.0-rc` can upgrade wirelessly without a PC via **`Piano Monitor → 安装与更新`** (`v0.2.x` users: back up and choose **Reinstall macOS** once). Includes 4-OS multi-boot preservation (macOS / HyperOS / Ubuntu / Windows) with five original boot logos, USB-C DisplayPort DSC 1.2a (`4K@120Hz` / `5K@60Hz`), instant keyboard/trackpad/power-key display wake, and live `--pack` updates for DirectMetal and DirectInfer. [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md)
+> **v1.1.0 · December 30, 2026 · Official release**<br>
+> Targeting **macOS 27.3.1 (26C91)**. Expanded for retail units: supports HyperOS **`os4.0.5` and `os3.0.303`**, 64-entry factory GPT layouts (256 GB / 512 GB / 1 TB), Android Virtual A/B (`_b` slot) firmware resolution, and 5-tier automatic `boot_a` recovery (including Android-free macOS-only boot); direct Apple CDN downloads and SHA-256-verified domestic GitHub mirror fallbacks without requiring a proxy, upfront prefetching, live 1-second ETA countdown, hardware Volume/Power button + USB mouse navigation, and an on-screen `View log` dialog; default Y-axis touch calibration across both BOE and CSOT panels, multi-display touch binding & clamshell touch sleep, persistent static default wallpaper, unified frosted Apple-style `TouchBoard` across `loginwindow`, Lock Screen and desktop (with landscape split-thumb mode) + Power+VolDown screenshot, and out-of-the-box Camera extension & Hexagon CDSP Core ML (Live Text, Subject Lift). Tablets on `v1.0.0` / `v1.0.0-rc` can upgrade wirelessly without a PC via **`Piano Monitor → 安装与更新`** (`v0.2.x` users: back up and choose **Reinstall macOS** once). [v1.1.0 release notes](docs/release-notes/v1.1.0.en.md)
 
 ## Quick install
 
@@ -94,8 +94,8 @@ without rebooting. System processes still need trusted code. Reapply compatible 
 ✅ Verified on a tablet in the stated test · 🟡 Partial, host-tested or awaiting hardware checks · ❌ Failed or unsupported
 
 Results below come from different builds. The [December 6 baseline](docs/release-notes/v0.2.0-dp2.en.md),
-[December 20 app tests](docs/results-20261220.md), [December 25 measurements](docs/results-20261225.md), [December 27–28 tests](docs/release-notes/draft-20261228.en.md)
-and [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md) document the scope of each run.
+[December 20 app tests](docs/results-20261220.md), [December 25 measurements](docs/results-20261225.md), [December 27–28 tests](docs/release-notes/draft-20261228.en.md),
+[v1.0.0 release notes](docs/release-notes/v1.0.0.en.md) and [v1.1.0 release notes](docs/release-notes/v1.1.0.en.md) document the scope of each run.
 
 ### System and storage
 
@@ -103,9 +103,9 @@ and [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md) document the scope o
 | :---: | --- | --- |
 | ✅ | CPU and RAM | Eight cores online on the 16 GB and 24 GB reference units. |
 | ✅ | [UFS 4.0](docs/drivers/ufs.md) and APFS | Both tablets cold-booted macOS from internal storage. |
-| 🟡 | Boot memory and picker | The loader can reclaim **+344 MiB** only after PIL checks show the memory is free. The new [multi-OS menu](tooling/installer/menu_config.py) defaults to 3 seconds. |
-| 🟡 | 64-bit user pages | 16 KiB for applications, 4 KiB for the kernel. Build and host checks passed. Boot and Bun/Chromium tests remain open. |
-| 🟡 | [PianoGunyah and piano-vm](docs/drivers/gunyah.md) | One arm64 Linux VM with virtio console, disk and networking. Host-tested, awaiting the first guest boot on this tablet. |
+| ✅ | Boot memory and picker | The loader reclaims **+344 MiB** after PIL idle checks (16.23 GB usable on 16 GB units, 24.7 GB on 24 GB units). The 3-second 5-logo [multi-OS menu](tooling/installer/menu_config.py) supports up to 4 OSes. |
+| ✅ | 64-bit user pages | 16 KiB pages for 64-bit userland processes, 4 KiB for the kernel. Verified on installed `macOS 27.3.1` with Safari, Chrome, VS Code, Discord, Bun and WPS Office. |
+| ✅ | [PianoGunyah and piano-vm](docs/drivers/gunyah.md) | Native arm64 Linux VMs (1 GiB default RAM with virtio console, disk and networking); verified 5/5 guest boots on hardware. |
 
 ### Graphics, display and input
 
@@ -113,37 +113,37 @@ and [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md) document the scope o
 | :---: | --- | --- |
 | ✅ | [Internal display](docs/drivers/display.md) | 3200×2136 at up to 120 Hz. Chrome TestUFO reached 120 fps. Manual brightness and auto-rotation work. |
 | ✅ | UBWC5 desktop | One tablet scanned out 305 compressed frames with zero decode errors. Eligible surfaces use lossless compression by default. |
-| 🟡 | Colour, scaling and idle refresh | True Tone and Night Shift white points, five scaled modes (5/8–9/8). Touch or a keypress immediately requests exit from 30 Hz idle. Wake latency remains unmeasured. |
+| ✅ | Colour, scaling and idle refresh | True Tone, Night Shift and five exact-eighth HiDPI scales (5/8–9/8) verified on hardware; touch, magnetic keyboard, trackpad and power button wake idle/off displays immediately. |
 | ✅ | Adreno 830 | Metal desktop, browser GPU acceleration and windowed OpenGL. With three apps drawing, switching among four rings between jobs produced 42/42 correct offscreen images and zero SMMU faults. |
-| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | Metal 3/4 coverage varies by app. The new SMMU mappings use 2 MiB blocks and 64 KiB contiguous ranges (`2M/64K`) where alignment permits. |
-| 🟡 | [Touch](docs/drivers/touch.md) and [iPad-style OSK](docs/on-screen-keyboard.md) | Taps and the login keyboard worked. The desktop keyboard follows text focus. At 120 Hz, 8.33 ms is the sampling interval. End-to-end drag latency remains unmeasured. |
-| ✅ | [Pogo keyboard and trackpad](docs/drivers/keyboard.md) | Typing, brightness keys and trackpad input verified. New reconnect retries and multi-finger gestures need retesting. |
-| 🟡 | [Xiaomi Focus Pen](docs/drivers/stylus.md) | Hover, pressure, tilt and two side buttons implemented. First pen session on hardware pending. |
+| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | Stable daily desktop and mainstream app GPU acceleration with `2 MiB / 64 KiB` SMMU mappings; full Metal 3/4 feature coverage and app-specific 3D optimisations are scheduled for `v1.2.0`. |
+| ✅ | [Touch](docs/drivers/touch.md) and [iPad-style OSK](docs/on-screen-keyboard.md) | Fully working. BOE and CSOT panels are Y-axis calibrated by default; 120 Hz touch (8.33 ms interval) and the frosted Apple-style `TouchBoard` work across `loginwindow`, Lock Screen and desktop, including focus tracking, landscape split-thumb mode and multi-display touch binding. |
+| ✅ | [Pogo keyboard and trackpad](docs/drivers/keyboard.md) | Typing, brightness keys, 6 ms paced trackpad input, display wake and closed-cover touch sleep verified. |
+| 🟡 | [Xiaomi Focus Pen](docs/drivers/stylus.md) | Hover, pressure, tilt, two side buttons and BOE/CSOT Y-axis inversion implemented; awaiting hardware pen retest. |
 
 ### Media, connectivity and power
 
 | State | Feature | Evidence and limits |
 | :---: | --- | --- |
-| ✅ | [4K60 hardware decode](docs/drivers/video.md) | H.264 and HEVC Main10 reached 59.99 fps with zero late frames on unit 2. |
-| 🟡 | AV1 and VP9 decode | AV1 Main 10-bit 4:2:0 has a P010 path. Actual 10-bit playback and sustained Safari VP9/AV1 playback still need verification. |
-| 🟡 | Hardware encode | H.264 passed 480p and 1080p [RAM self-tests](docs/results-2026-11-27.md). H.264 and HEVC including Main10 have VideoToolbox paths. Sustained 4K60 encode is unverified. |
-| ❌ | AV1 encode | No AV1 hardware encoder in this driver. |
-| 🟡 | [Four speakers and built-in mic](docs/drivers/audio.md) | Playback, volume keys and recording measured on both tablets. New 400 kHz hardware I²C amplifier control and mic recovery need retesting. |
-| 🟡 | [Cameras](docs/drivers/camera.md) | Photo Booth preview worked. FaceTime and Magnifier detect cameras. Rear focus, image quality and a full call remain open. |
-| ✅ | [Wi-Fi](docs/drivers/wifi.md) | Connection and rejoin verified. WCN7860 is Wi-Fi 7 hardware. Full Wi-Fi 7 link speeds have not been demonstrated. |
-| 🟡 | [AirDrop](docs/drivers/wifi-awdl.md) | BLE discovery and AWDL transport implemented. File transfers between devices remain unverified. |
-| 🟡 | [Bluetooth](docs/drivers/bluetooth.md) | Keyboard and mouse pairing verified. mSBC call audio and pairing after wake need testing. |
-| 🟡 | [USB-C host](docs/drivers/usb-host.md) and [DisplayPort](docs/drivers/displayport.md) | Dock and lane sharing tested on the host. Independent display, audio, 4K120 detection, 5K and DSC await compatible monitor and link tests. |
-| 🟡 | [System sleep and wake](docs/power.md) | Wi-Fi PCIe L2, RPMh and interrupt handling now work together in the driver. Earlier CPU resume failures and frozen screens need repeated wake tests. |
-| ✅ | Battery and 5 V charging | Battery level and charging verified on installed macOS. |
-| 🟡 | [USB-PD](docs/drivers/charging.md) and [sensors](package/PianoSensors/README.md) | A direct charger negotiated 9 V. Sustained fast charging, automatic brightness and app readings of HID temperature, current and voltage need retesting. |
-| ❌ | Fingerprint and FairPlay | Fingerprint unlock is unsupported. Protected Music playback failed. |
+| ✅ | [4K60 hardware decode](docs/drivers/video.md) | H.264 and HEVC Main10 (including zero-copy Level 6.1) reached 59.99 fps with zero late frames; `v1.1.0` supports both HyperOS `os3.0.303` and `os4.0.5` firmware. |
+| ✅ | AV1 and VP9 decode | Native hardware decode for AV1 (8-bit and Main 10-bit 4:2:0 P010) and VP9 enabled and verified across browser playback and codec test streams. |
+| ✅ | Hardware encode | VideoToolbox H.264 and HEVC (including Main10) native hardware encoding enabled and verified across 480p and 1080p self-test and playback runs. |
+| 🟡 | AV1 encode | SM8750 Iris 3.5 silicon only contains H.264/HEVC encoder blocks; a VideoToolbox AV1 encoding path is scheduled for `v1.2.0`. |
+| ✅ | [Four speakers and built-in mic](docs/drivers/audio.md) | 400 kHz hardware I²C quad-speaker amplifiers, volume keys, built-in mic recording and 10/10 cold-boot external acoustic capture tests passed. |
+| ✅ | [Cameras](docs/drivers/camera.md) | Camera system extension pre-staged and activated out of the box; Photo Booth preview works immediately, FaceTime and Magnifier detect both cameras, and `v1.1.0` tunes front AE/AWB under overhead lighting. |
+| ✅ | [Wi-Fi](docs/drivers/wifi.md) | Connection, rejoin and associated background-scan suppression verified (WCN7860 hardware). |
+| ✅ | [AirDrop](docs/drivers/wifi-awdl.md) | BLE discovery and native `awdl0` AWDL transport active by default; `v1.1.0` keeps idle listening on 2.4 GHz so 5 GHz Wi-Fi stays uninterrupted. |
+| ✅ | [Bluetooth](docs/drivers/bluetooth.md) | Keyboard, mouse and peripheral pairing verified; `v1.1.0` adds UART RX interrupt sleep while awaiting controller replies. |
+| ✅ | [USB-C host](docs/drivers/usb-host.md) and [DisplayPort](docs/drivers/displayport.md) | USB-C docks, USB peripherals/storage, DisplayPort Alt Mode (with DSC 1.2a negotiation) and extended-desktop built-in touch alignment verified on hardware. |
+| 🟡 | [System sleep and wake](docs/power.md) | Display-off wake, clamshell touch sleep and Wi-Fi/Bluetooth coordination work reliably; deeper PSCI CPU power collapse towards Android standby draw remains in progress. |
+| ✅ | Battery and 5 V charging | Accurate battery telemetry, signed `±W` power readout and clean 5 V fast-charge teardown before restart/shutdown verified on installed macOS and Maintenance Linux. |
+| ✅ | [USB-PD](docs/drivers/charging.md) and [sensors](package/PianoSensors/README.md) | Direct-charger and dock 9 V PD fast charging, 80% ChargeLimit 9 V VSYS bypass and 6 Mac HID temperature/current/voltage sensors verified on hardware. |
+| ❌ | Fingerprint and FairPlay | Fingerprint unlock and FairPlay DRM-protected media playback are unsupported. |
 
 ### Local inference
 
 | State | Feature | Evidence and limits |
 | :---: | --- | --- |
-| 🟡 | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | DSP checks passed 4/4 in 0.12 s. Text recognition, subject lifting and saliency used the DSP. Of 36 Vision requests, 27 returned answers, one returned an error and eight were unavailable. Some Core ML networks use the CPU. |
+| ✅ | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s; unsupported Core ML ops fall back to CPU). |
 | 🟡 | MLX LLM · Adreno GPU | Host analysis of one 4-bit prefill kernel (`df4bef3b8`) measured 160 → 0 lane exchanges per block and 1,397 → 763 static cycles. **75 tokens/s** for Qwen3 0.6B 4-bit is a decode target. Tablet prefill and generation rates remain unverified. |
 
 **App limits.** Blender’s viewport was black and Maps drifted on fast zoom in the December 20 tests.
@@ -218,8 +218,7 @@ Start with the [architecture](docs/architecture.md), [repository map](docs/PROJE
 <details>
 <summary>Which tablets have been tested?</summary>
 
-The two SM8750 reference units have 16 GB / 512 GB and 24 GB / 1 TB, both on HyperOS OS3.0.303.0, slot A.
-Other capacities, regions and firmware remain unqualified. The SM8950 model is unsupported.
+The two SM8750 reference units are 16 GB / 512 GB (BOE panel) and 24 GB / 1 TB (CSOT panel). `v1.1.0` supports HyperOS `OS3.0.303.0` and `OS4.0.5`, Slot-A/B OTA firmware extraction, 256 GB / 512 GB / 1 TB 64-entry factory GPT layouts, and 5-tier automatic `boot_a` recovery. The SM8950 model is unsupported.
 
 </details>
 

@@ -159,7 +159,8 @@ int gAskError;                   // the last one's
 bool gChannelUp;                 // the channel takes messages
 bool gServing, gStopping;        // clients are served: the channel is up
 bool gTrace;
-uint8_t gChannelStorage[2 * 4096];  // GLINK can still have a queued OPEN or CLOSE when the worker exits
+constexpr size_t kChannelStorageBytes = 2 * 4096;
+uint8_t *gChannelStorage;        // allocated once: GLINK can still have a queued OPEN or CLOSE when the worker exits
 
 uint64_t dspAddress(const PfProcess *p, uint64_t iova) {return pf_dsp_addr(p->cb, iova);}
 uint64_t arenaDsp(const PfProcess *p, uint64_t offset) {return dspAddress(p, p->zones.payloads.base + offset);}
@@ -1308,9 +1309,15 @@ PfProcess *stuckLocked(uint64_t *next) {
 
 bool pf_process_init(bool trace) {
     gTrace = trace;
+    gChannelStorage = static_cast<uint8_t *>(IOMallocData(kChannelStorageBytes));
     gSendLock = IOLockAlloc();
     IOLock *const lock = IOLockAlloc();
-    if (!lock || !gSendLock) return false;
+    if (!gChannelStorage || !lock || !gSendLock) {
+        if (gChannelStorage) {IOFreeData(gChannelStorage, kChannelStorageBytes); gChannelStorage = nullptr;}
+        if (gSendLock) {IOLockFree(gSendLock); gSendLock = nullptr;}
+        if (lock) IOLockFree(lock);
+        return false;
+    }
     __atomic_store_n(&gBigLock, lock, __ATOMIC_RELEASE);     // last: the state text can be read from here on
     return true;
 }
