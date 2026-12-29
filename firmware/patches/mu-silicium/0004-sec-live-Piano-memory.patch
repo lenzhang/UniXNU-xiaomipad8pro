@@ -1,0 +1,24 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -21,6 +21,7 @@
+ // First argument (x0) of the previous stage, saved by ModuleEntryPoint.S
+ extern UINT64  gSecEntryArg0;
++BOOLEAN BuildDynamicMemoryMap (CONST VOID *Fdt, UINTN FdtBytes, UINT64 FdtAddress);
+ 
+ #ifndef MDEPKG_NDEBUG
+ STATIC
+ VOID
+@@ -174,5 +175,12 @@ SecEntry (VOID)
+   WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+   WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+ 
++  // Same 16 MiB FDT bound as DarwinBoot. Build before MMU and HOB construction.
++  if (!BuildDynamicMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0, 16U * 1024U * 1024U, gSecEntryArg0)) {
++    DEBUG ((DEBUG_ERROR, "Piano SEC: invalid live memory layout\n"));
++    CpuDeadLoop ();
++    return;
++  }
++
+   // Verify Exception Vector Table
+   ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
