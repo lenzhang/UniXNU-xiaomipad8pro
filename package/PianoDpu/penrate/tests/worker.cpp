@@ -57,8 +57,13 @@ pcc::Replay gNightShiftReplay;
 pcc::PanelColour gNightShiftLast;
 IOReturn gModeFailure = kIOReturnSuccess;
 struct { void value(unsigned) {} } gDarkIdle;
-bool voteFails;
-IOReturn voteScanoutDdr(unsigned) { assert(timingLock.locked); return voteFails ? kIOReturnError : kIOReturnSuccess; }
+// DpuStill.h's side of the hold (full_still_1227.h drives the real one): what the slices told it.
+bool held;
+IOReturn steadyFunction(bool on) { held = on; return kIOReturnSuccess; }
+extern "C" bool steady() { return held; }
+bool flipStillHold() { return true; }
+void flipStillResume(unsigned) {}
+IOReturn voteScanoutDdr(unsigned) { assert(timingLock.locked); return kIOReturnSuccess; }
 bool flipPresentationQuarantined() { return false; }
 void flipQuarantinePresentation() { std::abort(); }
 IOLock *flipTransactionLock() { return &timingLock; }
@@ -88,7 +93,7 @@ extern "C" void boot()
   assert(gNightShiftVerified);
   gIo.sleepMs(gA.idle.idleMs);
   idleStep();
-  assert(gHz == gA.idle.idleHz);
+  assert(gHz == selected);   // DpuStill.h stretches the lit panel's porch, not this worker
 }
 extern "C" void choose(unsigned hz)
 {
@@ -115,10 +120,6 @@ extern "C" unsigned scan()
   }
   return gHz;
 }
-extern "C" void lastPorch()
-{
-  gIo.advanceTo(gIo.intf[1].start + gIo.frameNs(1) - 1);
-}
 extern "C" void *connectPen(unsigned type)
 {
   IOUserClient *c = nullptr;
@@ -136,7 +137,7 @@ extern "C" void closePen(void *p)
   client->release();
   assert(stores == gIo.stores.size());
 }
-extern "C" void quiet() { gIo.sleepMs(gA.idle.idleMs + gA.idle.deepMs); }
+extern "C" void quiet() { gIo.sleepMs(gA.idle.idleMs); }
 extern "C" void power(bool on)
 {
   gS.idle.display(on, nowMs());
@@ -150,28 +151,5 @@ bool extra(const char *name)
     gS.policy.applied(60, nowMs());
     return legacy(nowMs()).hz == 120;
   }
-  if (!strcmp(name, "content")) {
-    gA.idle.bits = idle::kBitContent;
-    gS.idle.configure(gA.idle);
-    return scan() == 120 && !gS.idle.decide(nowMs()).nextMs;
-  }
-  if (!strcmp(name, "vote")) {
-    voteFails = true;
-    const auto stores = gIo.stores.size();
-    const bool refused = scan() == 60 && gS.idleStats.retries == 1 && stores == gIo.stores.size();
-    voteFails = false;
-    quiet();
-    return refused && scan() == 120;
-  }
-  assert(!strcmp(name, "boundary"));
-  // Enter during the extended front porch. The first timing store must
-  // follow the old frame's end. No shortened frame, even on bonded DSI.
-  const auto end = gIo.ns + 1;
-  const auto first = gIo.stores.size();
-  if (!gS.wake || scan() != 120 || first == gIo.stores.size()) return false;
-  const auto last = gIo.stores.size();
-  std::printf("model: first store after %llu ns, transaction %u us, %zu stores, client callbacks 0 stores\n",
-              (unsigned long long)(gIo.stores[first].ns - end + 1), gS.idleStats.lastUs, last - first);
-  quiet();
-  return gIo.stores[first].ns >= end && scan() == 120 && last == gIo.stores.size();
+  return false;
 }

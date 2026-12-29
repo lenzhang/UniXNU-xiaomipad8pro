@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory(dir=args.build) as path:
     exe = work / 'replay'
     subprocess.run(['clang++', *flags, obj, tests / 'cases.cpp', '-o', exe], check=True)
     failures = sum(subprocess.run([exe, name]).returncode != 0
-                   for name in ('boundary', 'selected', 'sleep', 'sessions', 'vote', 'content', 'legacy'))
+                   for name in ('selected', 'sleep', 'sessions', 'legacy'))
     if args.desktop:
         test = args.desktop / 'tooling/native/piano-pen/tests/replay.c'
         agent = work / 'agent.o'

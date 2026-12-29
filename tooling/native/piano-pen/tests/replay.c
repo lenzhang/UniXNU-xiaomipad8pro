@@ -20,6 +20,7 @@ static void replay(void);
 extern void boot(void), choose(unsigned), quiet(void), closePen(void *), power(bool);
 extern void *connectPen(unsigned);
 extern unsigned scan(void);
+extern bool steady(void);
 
 static unsigned checks, opens, closes, releases, restores, sets, cancelled, queries;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -155,7 +156,7 @@ static void proximity(bool on)
 static void fromPiano(bool on)
 {
     proximity(on);
-    CHECK(scan() == (on ? 120 : 60));
+    CHECK(scan() == 120 && steady() == on);
 }
 static void displayChanged(void)
 {
@@ -169,7 +170,7 @@ static void replay(void)
 {
     boot();
     attachPen(session, 0, NULL, device);
-    CHECK(!opens && scan() == 60);
+    CHECK(!opens && !steady());
     input(session, kIOReturnError, NULL, sample);
     input(session, 0, NULL, (IOHIDValueRef)"wrong");
     CHECK(!opens);
@@ -177,7 +178,7 @@ static void replay(void)
     CHECK(opens == 1 && closes == 1);
     proximity(true);
     proximity(true);
-    CHECK(opens == 2 && scan() == 120);
+    CHECK(opens == 2 && scan() == 120 && steady());
     power(false);
     CHECK(scan() == 30);
     power(true);

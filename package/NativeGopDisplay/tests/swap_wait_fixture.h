@@ -122,6 +122,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint64_t fWaitReleased = 0;
 
     bool presentationOnline() const { return online; }
+    void noteDpuActivity() {}
     IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
 
     uint32_t fGpuFenceWaitMs = 1;

@@ -201,9 +201,8 @@ void flushAndCursor()
   auto move = cursorReq(&glyph, 180, 185);
   const auto t = p.hw.now;
   VERIFY(p.f.requestCursor(move, true) == PianoDpuCursorResult::shown && move.moved && move.flushed);
-  VERIFY(p.hw.now == t && p.longScan() && (p.dpu.pendingFlush & overlay::kCursorFlush));
-  p.advance(1);
-  VERIFY(p.normal() && p.elapsed[0] == 9240 && !p.dpu.pendingFlush && !p.cuts);
+  // The worker owns the move until the panel took it: the long scan ends first.
+  VERIFY(p.hw.now > t && p.normal() && p.elapsed[0] == 9240 && !p.dpu.pendingFlush && !p.cuts);
   p.advance(12);
   VERIFY(p.longScan());
   p.line(3000);

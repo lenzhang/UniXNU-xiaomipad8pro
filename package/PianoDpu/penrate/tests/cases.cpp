@@ -7,18 +7,18 @@
 #include <cstring>
 #include <initializer_list>
 extern "C" {
-void boot(), lastPorch(), quiet(), choose(unsigned), closePen(void *), power(bool);
+void boot(), quiet(), choose(unsigned), closePen(void *), power(bool);
 void *connectPen(unsigned);
 unsigned scan();
+bool steady();
 }
 bool extra(const char *);
 int main(int, char **argv)
 {
   const char *name = argv[1];
   boot();
-  if (!strcmp(name, "boundary")) lastPorch();
   void *pen = connectPen(0x70656e72);
-  bool ok = true;
+  bool ok = steady();
   if (!strcmp(name, "selected")) {
     for (unsigned hz : {144u, 90u, 30u, 48u, 50u, 60u, 120u}) {
       choose(hz);
@@ -37,15 +37,15 @@ int main(int, char **argv)
     ok &= scan() == 30;
     power(true);
     quiet();
-    ok &= scan() == 60;
+    ok &= scan() == 120 && !steady();
   } else if (!strcmp(name, "sessions")) {
     void *next = connectPen(0x70656e72);
     closePen(pen);
     pen = next;
-    ok &= scan() == 120;
-  } else ok = extra(name);
+    ok &= scan() == 120 && steady();
+  } else ok &= extra(name);
   closePen(pen);
-  ok &= scan() == 60;
+  ok &= !steady();
   std::printf("%s %s\n", name, ok ? "PASS" : "FAIL");
   return !ok;
 }

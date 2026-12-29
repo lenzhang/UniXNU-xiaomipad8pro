@@ -637,6 +637,8 @@ struct DailyFlipIo {
   explicit DailyFlipIo(model::Dpu &model) : io(model) {}
 
   uint64_t nowUs() { return io.nowUs(); }
+  uint64_t lastVsyncAbs() const { return 0; }
+  uint64_t lastVsyncSeq() const { return 0; }
   uint32_t rd(uint64_t pa) { return io.rd(pa); }
   void wr(uint64_t pa, uint32_t value)
   {

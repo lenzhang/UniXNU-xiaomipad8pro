@@ -12,6 +12,7 @@
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include "../../include/PianoDpDisplay.h"
+#include "../../include/PianoDpuSteady.h"
 
 #include <cassert>
 #include <cstdio>
@@ -94,6 +95,8 @@ IOReturn scaleRecoveryFunction(void *, void *) { return kIOReturnUnsupported; }
 IOReturn scanoutRead(PianoDpuScanoutRequest *, PianoDpuScanoutDiagnostics *) { return kIOReturnUnsupported; }
 bool dpuSlicesPlatformFunction(const OSSymbol *, void *, void *, void *, IOReturn *) { return false; }
 bool vblankFunction(void *, void *, void *, IOReturn *);
+IOReturn steadyFunction(bool) { return kIOReturnSuccess; }
+void flipActivity() {}
 
 // The fixture runs in one thread. The interrupt source hands off work explicitly
 // so the work loop can run at a different time from the hardware edge.
@@ -125,6 +128,10 @@ static struct {
 static struct {
     uint32_t intrEn = 0;
     void writeEn(uint32_t bits) { intrEn = bits; }
+    struct {
+        struct { bool enabled = false; } vblank;
+        void activity() {}
+    } still;
 } gFlipper;
 void fireVblankClients(uint32_t bits);
 
@@ -228,6 +235,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     IOMFBSwapIORequest *fWaitingSwap = nullptr;
     bool runScheduler = false;
     bool presentationOnline() const { return true; }
+    void noteDpuActivity() {}
     const char *logTag() const { return ""; }
     bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
     bool softwarePaced() const { return fDynamicRefresh && !fNativeModes && fBuiltin && fRefreshHz != fDpuModeHz; }

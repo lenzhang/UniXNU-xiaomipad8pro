@@ -46,13 +46,14 @@ for method in METHODS + OPTIONAL:
 # The tick's retry, the end of a job on the copy thread, and the work loop's answer when no waiting swap is done.
 retry = between("    // A swap's job left undrawn", '    // A thumbnail that is due')
 loop = driver.index('void NativeGopDisplay::copyLoop()')
-finish = between('fSwapTimeline->activeCursor = {};\n        if (', 'IOLockLock(fCopyLock);', loop).split('\n', 1)[1]
+finish = between('        if ((signal || ', 'IOLockLock(fCopyLock);', loop)
 action = driver.index('void NativeGopDisplay::jobDoneAction(')
-done = between('    if (!done) {\n        if (swap', '    if (display->fPhysical)', action)
+done = (between('    const auto drawSkipped', '    if (display->fPhysical)', action) +
+        between('    if (!display->completeInFlight())', '    display->swap_begin_gated();', action)
+        .replace('!display->completeInFlight()', '!done'))   # done: a request in flight was on the panel
 bodies.append('void NativeGopDisplay::retryTick()\n{\n    auto &refresh = fSwapTimeline->refresh;\n    refresh = {};\n' + retry + '}')
 bodies.append('void NativeGopDisplay::finish(bool signal)\n{\n' + finish + '}')
-bodies.append('void NativeGopDisplay::jobDone(bool done)\n{\n    auto *display = this;\n    void *swap = nullptr;\n'
-              '    const bool wake = false;\n' + done + '}')
+bodies.append('void NativeGopDisplay::jobDone(bool done)\n{\n    auto *display = this;\n\n' + done + '}')
 text = '\n'.join(bodies).replace('__asm__ volatile("dsb sy" ::: "memory");', ';')
 skip = 'skipChangedFrame(job)' if 'skipChangedFrame(const Job &' in driver else 'skipChangedFrame()'
 

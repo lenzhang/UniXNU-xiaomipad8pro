@@ -72,7 +72,7 @@ def main():
     return kIOReturnSuccess;
 }
 '''
-    scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    const uint64_t pacedWake = 0;\n    // D6: no tick' + schedule
+    scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    const uint64_t pacedWake = 0, frames = fFrames;\n    const bool waitingForTime = false, waitingForHold = false;\n    // D6: no tick' + schedule
     if args.mutate_idle_window:
         scheduler = scheduler.replace('goptimed::VblankPhase::kIdleFrames', '(goptimed::VblankPhase::kSpanFrames + 2)')
     with tempfile.TemporaryDirectory() as temp:
