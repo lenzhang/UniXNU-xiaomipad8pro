@@ -1085,6 +1085,12 @@ build = "copy"
 dest = "/usr/local/libexec/piano-update/enhancement.py"
 mode = "0644"
 
+[[unit.file]]
+source = "tooling/update/stage_system.py"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/stage_system.py"
+mode = "0644"
+
 [[unit]]
 name = "piano-iconcache-sync"
 about = "GPU-driver-keyed invalidation for persistent IconServices and Dock icon caches: hashes every installed ABI-named NativeAdrenoMetal / libpiano_a830_direct binary once per boot (LaunchOnlyOnce) against /private/var/db/piano-userland/iconcache-sync/driver.sha256; unchanged driver touches nothing, while a driver upgrade clears poisoned /Library/Caches/com.apple.iconservices.store and per-user IconServices/Dock caches and kickstarts loaded cache holders; kill switch iconcache-sync/off"

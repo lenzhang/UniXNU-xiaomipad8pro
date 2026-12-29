@@ -772,6 +772,63 @@ static int restart_now(int fastboot)
   return err;
 }
 
+// "piano-update stage-system" off the queue (pre-downloads release into hidden ESP and updates ESP before bootflag=11).
+static void run_stage_update(xpc_connection_t peer, xpc_object_t reply, const char *version, int keep_shared)
+{
+  struct { char v[48]; int keep_shared; } req_box = {"", keep_shared};
+  if (version && *version && ps_stage_version_ok(version)) strlcpy(req_box.v, version, sizeof req_box.v);
+  xpc_retain(peer);
+  xpc_retain(reply);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    char line[256] = "piano-update stage-system could not be started", next[256];
+    bool ok = false;
+    int pfd[2] = {-1, -1};
+    if (!gSysctlDir && pipe(pfd) == 0) {
+      posix_spawn_file_actions_t fa;
+      posix_spawn_file_actions_init(&fa);
+      posix_spawn_file_actions_addclose(&fa, pfd[0]);
+      posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+      posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+      posix_spawn_file_actions_addclose(&fa, pfd[1]);
+      char prog[] = "/usr/local/bin/piano-update";
+      char sub[] = "stage-system";
+      char flag_ver[] = "--version";
+      char flag_keep[] = "--keep-shared";
+      char flag_merge[] = "--merge-shared";
+      char vbuf[48];
+      strlcpy(vbuf, req_box.v, sizeof vbuf);
+      char *argv[6] = {prog, sub, NULL, NULL, NULL, NULL};
+      int ac = 2;
+      if (vbuf[0]) { argv[ac++] = flag_ver; argv[ac++] = vbuf; }
+      if (req_box.keep_shared == 1) argv[ac++] = flag_keep;
+      else if (req_box.keep_shared == 0) argv[ac++] = flag_merge;
+      pid_t pid = -1;
+      int serr = posix_spawn(&pid, prog, &fa, NULL, argv, environ);
+      posix_spawn_file_actions_destroy(&fa);
+      close(pfd[1]);
+      FILE *out = fdopen(pfd[0], "r");
+      if (serr == 0 && out) {
+        while (fgets(next, sizeof next, out)) {
+          next[strcspn(next, "\r\n")] = 0;
+          if (next[0]) strlcpy(line, next, sizeof line);
+        }
+        fclose(out);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      } else {
+        if (out) fclose(out);
+        else close(pfd[0]);
+      }
+    }
+    xpc_dictionary_set_bool(reply, "ok", ok);
+    if (!ok) xpc_dictionary_set_string(reply, "error", line);
+    xpc_connection_send_message(peer, reply);
+    xpc_release(reply);
+    xpc_release(peer);
+  });
+}
+
 // "piano-update install" off the queue (it asks the home server first), its last line as the answer when it did not work.
 static void run_update(xpc_connection_t peer, xpc_object_t reply)
 {
@@ -849,6 +906,12 @@ static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
   if (st == PS_REQ_OK && r.op == PS_OP_UPDATE) {
     say("update requested by uid %u", (unsigned)euid);
     run_update(peer, reply);
+    return;
+  }
+  if (st == PS_REQ_OK && r.op == PS_OP_STAGE_UPDATE) {
+    const char *ver = xpc_dictionary_get_string(msg, "value");
+    say("stage-update (%s, keep_shared=%d) requested by uid %u", ver && *ver ? ver : "latest", r.key, (unsigned)euid);
+    run_stage_update(peer, reply, ver, r.key);
     return;
   }
   if (st == PS_REQ_OK && (r.op == PS_OP_GET || r.op == PS_OP_BF_GET) && !gHaveSettings) apply("get");

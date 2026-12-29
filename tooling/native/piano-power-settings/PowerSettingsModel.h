@@ -282,7 +282,22 @@ static inline int ps_bootflag_decode(int byte, int *once, int *def)
 }
 
 enum ps_request_status { PS_REQ_OK, PS_REQ_BAD_OP, PS_REQ_BAD_KEY, PS_REQ_BAD_VALUE, PS_REQ_DENIED };
-enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET, PS_OP_BF_GET, PS_OP_BF_SET, PS_OP_RESTART, PS_OP_RESTART_FASTBOOT, PS_OP_UPDATE };
+enum ps_op { PS_OP_NONE, PS_OP_GET, PS_OP_SET, PS_OP_BF_GET, PS_OP_BF_SET, PS_OP_RESTART, PS_OP_RESTART_FASTBOOT, PS_OP_UPDATE, PS_OP_STAGE_UPDATE };
+
+static inline int ps_stage_version_ok(const char *value)
+{
+  if (!value || !*value) return 1;   // empty / omitted means latest GitHub release
+  if (value[0] == '-' || value[0] == '.') return 0;
+  size_t len = 0;
+  for (const char *p = value; *p; ++p, ++len) {
+    if (len >= 40) return 0;
+    const char c = *p;
+    const int ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '_' || c == '-';
+    if (!ok) return 0;
+    if (c == '.' && p[1] == '.') return 0;
+  }
+  return 1;
+}
 
 // A request as the Mach service decodes it: OP "get" / "set" / "bootflag" / "bootflag-set", KEY and VALUE strings (null when absent or
 // not a string). For "bootflag-set" VALUE is the boot-flag request number (a number); VALUE is unused by the read.
@@ -313,6 +328,16 @@ static inline enum ps_request_status ps_request_parse(const char *op, const char
   }
   if (!strcmp(op, "update")) {   // piano-update install as root: asks for the maintenance system and restarts (docs/tablet-update.md)
     out->op = PS_OP_UPDATE;
+    return PS_REQ_OK;
+  }
+  if (!strcmp(op, "stage-update")) {   // piano-update stage-system as root: pre-downloads release into hidden ESP and updates ESP
+    if (!ps_stage_version_ok(value)) return PS_REQ_BAD_VALUE;
+    if (key && *key) {
+      if (!strcmp(key, "keep-shared")) out->key = 1;
+      else if (!strcmp(key, "merge-shared")) out->key = 0;
+      else return PS_REQ_BAD_KEY;
+    }
+    out->op = PS_OP_STAGE_UPDATE;
     return PS_REQ_OK;
   }
   if (!strcmp(op, "bootflag-set")) {   // write a request; the whitelist is checked against ps_bootflag_request_check by the daemon

@@ -1575,6 +1575,11 @@ if [ -z "$R" ] && [ "$MODE" != --check ] && [ "$MODE" != --check-retirements ] &
   "$CAMERA_ACTIVATE" || say 'camera extension pre-trust deferred to boot task'
 fi
 
+if [ -z "$R" ] && [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$startup_direction" != rollback ] &&
+   [ -x /usr/local/bin/piano-update ]; then
+  /usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &
+fi
+
 result=ok
 [ "$FAILED" = 0 ] || result=failed
 say "$MODE done: $result (changed:${CHANGED% })"

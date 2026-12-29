@@ -167,11 +167,18 @@
 "update.confirmButton" = "Restart and Update";
 "update.errorTitle" = "Not Updated";
 
-"changelog.restartUpgrade" = "Restart into Online Upgrade Wizard…";
+"changelog.restartUpgrade" = "Prepare & Restart into Upgrade Wizard…";
 "upgrade.precheckTitle" = "Not Ready for Online Upgrade";
-"upgrade.confirmTitle" = "Restart into Online Upgrade Wizard?";
-"upgrade.confirmBody" = "The tablet will restart into the touch-screen Install & Update wizard. Connect to Wi-Fi and tap Update to upgrade the kernel, drivers, and system components without losing any personal data or apps.";
-"upgrade.confirmButton" = "Restart to Upgrade";
+"upgrade.confirmTitle" = "Prepare & Restart to Upgrade?";
+"upgrade.confirmBody" = "macOS will download and SHA-256-verify the new maintenance environment and upgrade packages into the hidden ESP partition (cleaned up automatically after completion), then restart to finish upgrading offline in one pass — keeping all personal data and apps.";
+"upgrade.keepSharedCheckbox" = "Keep Shared volume (%d GB) — uncheck to reclaim & merge into OS storage";
+"upgrade.confirmButton" = "Prepare & Upgrade";
+"upgrade.stagingTitle" = "Preparing Upgrade";
+"upgrade.stagingHeading" = "Downloading & verifying %@…";
+"upgrade.stagingBody" = "Using your active macOS network & proxy to stage verified packages onto the hidden ESP and update the installer. The tablet will restart automatically when ready.";
+"upgrade.stageFailedTitle" = "Pre-Download Did Not Complete";
+"upgrade.stageFailedBody" = "%@\n\nYou can still restart into the touch-screen wizard and connect Wi-Fi there to upgrade.";
+"upgrade.stageFallbackBtn" = "Restart into Wizard Anyway";
 "upgrade.errorTitle" = "Unable to Start Online Upgrade";
 
 "cc.subtitle" = "Xiaomi Pad 8 Pro";

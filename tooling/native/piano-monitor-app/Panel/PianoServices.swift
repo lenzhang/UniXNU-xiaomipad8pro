@@ -165,6 +165,31 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
                                 onAC: onAC)
   }
 
+  func inspectSharedVolume(withOutGib outGib: UnsafeMutablePointer<Int32>?,
+                           outDefaultKeep: UnsafeMutablePointer<ObjCBool>?) -> Bool {
+    let info = PanelBoot.inspectSharedVolume()
+    if let outGib { outGib.pointee = Int32(info.gib) }
+    if let outDefaultKeep { outDefaultKeep.pointee = ObjCBool(info.defaultKeep) }
+    return info.present
+  }
+
+  func stageMaintUpgrade(forVersion version: String?,
+                         keepShared: NSNumber?,
+                         completion: @escaping (Bool, Bool, String?) -> Void) {
+    let ver = (version?.isEmpty == false) ? version : nil
+    let keep = keepShared?.boolValue
+    let req: (String, String?) -> BootFlagReply = { op, val in BootFlagClient.request(op: op, value: val) }
+    let stageReq: (String?, Bool?) -> BootFlagReply = { v, k in BootFlagClient.stageUpdate(version: v, keepShared: k) }
+    Task.detached(priority: .userInitiated) {
+      let probe = InstalledBootTargetProbe()
+      let workerBoot = PanelBoot(probe: probe, request: req, stageRequest: stageReq)
+      let result = workerBoot.stageMaintUpgrade(version: ver, keepShared: keep)
+      await MainActor.run {
+        completion(result.ok, result.unsupported, result.ok ? nil : result.error)
+      }
+    }
+  }
+
   func performMaintUpgrade() -> String? {
     boot.performMaintUpgrade()
   }

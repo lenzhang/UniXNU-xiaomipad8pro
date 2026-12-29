@@ -145,7 +145,37 @@ struct Actions {
     maintSeen = []; maintBfStatus = 0; maintByte = 0xB0; restarts = 0
     precondition(maintBoot.performMaintUpgrade() == nil)
     precondition(maintSeen == ["11"] && restarts == 1)
-    print("PASS bootflag=11 online upgrade precheck, refusal, verify, restart")
+
+    // Pre-reboot stage-update XPC path: staged ok, legacy daemon fallback (.unsupported), and hard failure (.failed).
+    var stageReply = BootFlagReply(ok: true)
+    var stageCalls: [(String, String?)] = []
+    let stageBoot = PanelBoot(probe: probe, request: { op, val in
+      stageCalls.append((op, val))
+      return stageReply
+    })
+    precondition(stageBoot.stageMaintUpgrade(version: "1.2.0") == (true, false, ""))
+    precondition(stageCalls.count == 1 && stageCalls[0].0 == "stage-update" && stageCalls[0].1 == "1.2.0")
+    stageReply = BootFlagReply(ok: false, error: "op must be get, set, bootflag, bootflag-set, restart, restart-fastboot or update")
+    let legacy1 = stageBoot.stageMaintUpgrade(version: "1.2.0")
+    precondition(!legacy1.ok && legacy1.unsupported)
+    stageReply = BootFlagReply(ok: false, error: "unknown operation")
+    let legacy2 = stageBoot.stageMaintUpgrade(version: nil)
+    precondition(!legacy2.ok && legacy2.unsupported)
+    stageReply = BootFlagReply(ok: false, error: "GitHub download timed out")
+    precondition(stageBoot.stageMaintUpgrade(version: "1.2.0") == (false, false, "GitHub download timed out"))
+
+    // Shared volume policy inspection: <= 8 GiB empty defaults to merge (false); > 8 GiB or user files defaults to keep (true).
+    let shTmp = FileManager.default.temporaryDirectory.appendingPathComponent("piano-shared-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: shTmp.appendingPathComponent("piano-update"), withIntermediateDirectories: true)
+    let smallEmpty = PanelBoot.inspectSharedVolume(at: shTmp.path, overrideSizeBytes: 4 * (1 << 30))
+    precondition(smallEmpty.present && smallEmpty.gib == 4 && !smallEmpty.defaultKeep)
+    let largeCustom = PanelBoot.inspectSharedVolume(at: shTmp.path, overrideSizeBytes: 165 * (1 << 30))
+    precondition(largeCustom.present && largeCustom.gib == 165 && largeCustom.defaultKeep)
+    try! Data("keep".utf8).write(to: shTmp.appendingPathComponent("notes.txt"))
+    let smallWithUserFile = PanelBoot.inspectSharedVolume(at: shTmp.path, overrideSizeBytes: 4 * (1 << 30))
+    precondition(smallWithUserFile.present && smallWithUserFile.defaultKeep)
+    try? FileManager.default.removeItem(at: shTmp)
+    print("PASS bootflag=11 online upgrade precheck, stage-update, Shared policy, refusal, verify, restart")
 
     // Integrated Cover & Power Button + Auto-Brightness policy round-trip through MonitorModel.
     var stored = PowerSettingsSnapshot(ok: true, kernelOk: true, lidSleepOnBattery: true,

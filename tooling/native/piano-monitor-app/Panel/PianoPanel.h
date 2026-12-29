@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (PianoBootState *)bootState;
 - (nullable NSString *)performBoot:(NSString *)identifier persistent:(BOOL)persistent;
 - (nullable NSString *)checkMaintUpgradeReadyWithBatteryPercent:(int)percent hasBattery:(BOOL)hasBattery onAC:(BOOL)onAC;
+- (BOOL)inspectSharedVolumeWithOutGib:(int *_Nullable)outGib outDefaultKeep:(BOOL *_Nullable)outDefaultKeep;
+- (void)stageMaintUpgradeForVersion:(nullable NSString *)version
+                         keepShared:(nullable NSNumber *)keepShared
+                         completion:(void (^)(BOOL ok, BOOL unsupported, NSString *_Nullable error))completion;
 - (nullable NSString *)performMaintUpgrade;
 - (void)setChargeLimit:(BOOL)enabled;
 - (void)setLidSleepOnBattery:(BOOL)sleepOnBattery;

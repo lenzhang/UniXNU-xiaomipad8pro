@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Host tests for pre-reboot macOS staging (`tooling/update/stage_system.py` and `piano-update stage-system`)."""
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import lzma
+import os
+from pathlib import Path
+import runpy
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import zipfile
+import zlib
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path[:0] = [str(HERE.parent), str(REPO / 'tooling/installer')]
+import assembly  # noqa: E402
+import macos_release  # noqa: E402
+import stage_system  # noqa: E402
+import transfer  # noqa: E402
+
+TOOL = HERE.parent / 'piano-update.sh'
+ENV_MOD = runpy.run_path(str(REPO / 'tooling/installer/build-environment'))
+HOOK_MOD = runpy.run_path(str(REPO / 'tooling/installer/boot-hook.py'))
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_aea_header(fcs_url):
+    kv = b'com.apple.wkms.fcs-key-url\x00' + fcs_url.encode('utf-8')
+    auth = struct.pack('<I', 4 + len(kv)) + kv
+    return struct.pack('<4sII', b'AEA1', 1, len(auth)) + auth + (b'encrypted-aea-body-' * 64)
+
+
+class RangeServerHandler(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        data = self.server.routes.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(data)))
+        if self.path.endswith('.ipsw'):
+            self.send_header('x-amz-meta-digest-sha256', self.server.ipsw_server_sha)
+        self.end_headers()
+
+    def do_GET(self):
+        data = self.server.routes.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        rng = self.headers.get('Range')
+        if rng and rng.startswith('bytes='):
+            start_s, end_s = rng[len('bytes='):].split('-', 1)
+            start = int(start_s)
+            end = int(end_s) if end_s else len(data) - 1
+            end = min(end, len(data) - 1)
+            piece = data[start:end + 1]
+            self.send_response(206)
+            self.send_header('Content-Length', str(len(piece)))
+            self.send_header('Content-Range', f'bytes {start}-{end}/{len(data)}')
+            self.end_headers()
+            self.wfile.write(piece)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class StageSystemTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='piano-stage-system-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), RangeServerHandler)
+        self.server.routes = {}
+        self.server.ipsw_server_sha = 'server-pinned-digest'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base_url = f'http://127.0.0.1:{self.server.server_port}'
+
+        self.uefi_blob = b'pinned-remote-uefi-driver-' * 32
+        self.uefi_sha = sha256_bytes(self.uefi_blob)
+        self.server.routes['/uefi/Drivers/Test.ffs'] = self.uefi_blob
+
+        recipe = {
+            'sources': {'piano-uefi': f'{self.base_url}/uefi', 'stock': 'tablet://stock'},
+            'files': [
+                {'source': 'piano-uefi', 'path': 'Drivers/Test.ffs', 'sha256': self.uefi_sha, 'bytes': len(self.uefi_blob)},
+                {'source': 'stock', 'path': 'abl.elf', 'sha256': 'c' * 64, 'bytes': 16},
+            ],
+        }
+        setup_tar = io.BytesIO()
+        recipe_raw = json.dumps(recipe).encode('utf-8')
+        with tarfile.open(fileobj=setup_tar, mode='w') as tar:
+            ti = tarfile.TarInfo('setup/uefi.recipe.json')
+            ti.size = len(recipe_raw)
+            tar.addfile(ti, io.BytesIO(recipe_raw))
+        self.setup_zst = subprocess.check_output(['zstd', '-1', '-q', '-c'], input=setup_tar.getvalue())
+
+        self.build = macos_release.build()
+        _, real_members = transfer.apple_members(self.build)
+        self.apple_files = {}
+        ipsw_buf = io.BytesIO()
+        pins_members = []
+        with zipfile.ZipFile(ipsw_buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for comp, m in real_members.items():
+                fn = m['file']
+                if fn.endswith('.aea'):
+                    raw = make_aea_header('https://wkms-public.apple.com/fcs-keys/test-key')
+                else:
+                    raw = f'apple-{comp}-im4p-content-'.encode('utf-8') * 32
+                self.apple_files[comp] = (fn, raw)
+                # Store AEA uncompressed and IM4P deflated to test both ZIP methods!
+                zf.writestr(m['path'], raw, compress_type=zipfile.ZIP_STORED if fn.endswith('.aea') else zipfile.ZIP_DEFLATED)
+                pins_members.append({
+                    'component': comp,
+                    'file': fn,
+                    'path': m['path'],
+                    'size': len(raw),
+                    'sha256': sha256_bytes(raw),
+                    'crc32': f'{zlib.crc32(raw):08x}',
+                })
+        self.ipsw_bytes = ipsw_buf.getvalue()
+        self.server.routes['/apple/Restore.ipsw'] = self.ipsw_bytes
+        self.server.routes['/fcs-keys/test-key'] = b'-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n'
+
+        self.pins = {
+            'ipsw': {
+                'build': self.build,
+                'url': 'https://updates.cdn-apple.com/apple/Restore.ipsw',
+                'size': len(self.ipsw_bytes),
+                'server_sha256': self.server.ipsw_server_sha,
+            },
+            'members': pins_members,
+        }
+
+        self.archives = {
+            'piano-prebuilt-kernel.tar.zst': b'kernel-zst-' * 64,
+            'piano-prebuilt-kexts.tar.zst': b'kexts-zst-' * 64,
+            'piano-prebuilt-setup.tar.zst': self.setup_zst,
+            'piano-prebuilt-userland.tar.zst': b'userland-zst-' * 64,
+        }
+        manifest = {
+            'version': '1.2.0',
+            'archives': {
+                role: {'filename': f'piano-prebuilt-{role}.tar.zst',
+                       'bytes': len(self.archives[f'piano-prebuilt-{role}.tar.zst']),
+                       'sha256': sha256_bytes(self.archives[f'piano-prebuilt-{role}.tar.zst'])}
+                for role in ('kernel', 'kexts', 'setup', 'userland')
+            },
+        }
+        self.manifest_bytes = json.dumps(manifest, indent=2).encode('utf-8')
+        self.top_files = {'prebuilt-manifest.json': self.manifest_bytes, **self.archives}
+        self.embedded_sums = ''.join(f'{sha256_bytes(v)}  {k}\n' for k, v in self.top_files.items())
+        self.installer_bytes = self._make_installer_img(self.embedded_sums)
+        self.full_sums = self.embedded_sums + f'{sha256_bytes(self.installer_bytes)}  installer.img\n'
+
+        for name, data in {**self.top_files, 'installer.img': self.installer_bytes,
+                           'PREBUILT-SHA256SUMS': self.full_sums.encode('utf-8')}.items():
+            self.server.routes[f'/releases/v1.2.0/{name}'] = data
+
+        self.server.routes['/api/releases'] = json.dumps([
+            {
+                'tag_name': 'v1.1.0',
+                'draft': False,
+                'assets': [{'name': 'PREBUILT-SHA256SUMS', 'browser_download_url': f'{self.base_url}/old'},
+                           {'name': 'installer.img', 'browser_download_url': f'{self.base_url}/old/installer.img'}],
+            },
+            {
+                'tag_name': 'v1.2.0',
+                'draft': False,
+                'assets': [
+                    {'name': name, 'browser_download_url': f'{self.base_url}/releases/v1.2.0/{name}'}
+                    for name in ('PREBUILT-SHA256SUMS', 'installer.img', *self.top_files)
+                ],
+            },
+        ]).encode('utf-8')
+
+        self.esp = self.root / 'esp'
+        (self.esp / 'EFI/UniXNU/Installer/1.1.0-deadbeef').mkdir(parents=True)
+        (self.esp / 'EFI/UniXNU/Installer/1.1.0-deadbeef/Image').write_bytes(b'old-kernel')
+        (self.esp / 'EFI/UniXNU/Installer/backup').mkdir(parents=True)
+        (self.esp / 'EFI/UniXNU/Installer/backup/keep.txt').write_text('keep\n')
+        (self.esp / 'EFI/UniXNU/unixnu.toml').write_text(
+            'version = 1\ndefault = "macos"\ntimeout = 3\n\n'
+            '[[entry]]\nid = "macos"\ntype = "darwin-arm64"\ntitle = "macOS"\n\n'
+            '[[entry]]\nid = "maint-linux"\ntype = "linux"\ntitle = "Maintenance Linux"\n'
+            'path = "\\\\EFI\\\\UniXNU\\\\Installer\\\\1.1.0-deadbeef\\\\Image"\n'
+            'initrd = "\\\\EFI\\\\UniXNU\\\\Installer\\\\1.1.0-deadbeef\\\\initramfs.img"\n'
+            'dtb = "\\\\EFI\\\\UniXNU\\\\Installer\\\\1.1.0-deadbeef\\\\piano.dtb"\n'
+            'args = "rdinit=/init"\n'
+        )
+
+    def _make_installer_img(self, sums_text):
+        cpio_dir = self.root / f'cpio-{hashlib.sha256(sums_text.encode()).hexdigest()[:8]}'
+        files = {
+            'init': b'#!/bin/sh\n',
+            'opt/piano/release.json': json.dumps({'version': '1.2.0', 'assets': f'{self.base_url}/releases/v1.2.0'}).encode(),
+            'opt/piano/prebuilt.sha256': sums_text.encode('utf-8'),
+            'opt/piano/src/tooling/repro/pins.json': json.dumps(self.pins).encode('utf-8'),
+        }
+        for rel, data in files.items():
+            p = cpio_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        cpio_out = cpio_dir.with_suffix('.cpio')
+        ENV_MOD['newc'](cpio_dir, cpio_out)
+        ramdisk = lzma.compress(cpio_out.read_bytes(), check=lzma.CHECK_CRC32)
+        initrd_sha = sha256_bytes(ramdisk)
+        cmdline = f'console=tty0 rdinit=/init piano.installer=1 piano.initrd_sha256={initrd_sha}'.encode('ascii')
+        return HOOK_MOD['write_v2_boot'](
+            gzip.compress(b'linux-Image-bytes', mtime=0),
+            ramdisk,
+            b'piano-dtb-bytes',
+            cmdline,
+            0,
+            ENV_MOD['ADDRESSES'],
+        )
+
+    def test_01_stage_release_populates_shared_cache_updates_esp_and_satisfies_offline_ready(self):
+        shared_mount = self.root / 'Volumes/Shared'
+        cache_dir = shared_mount / 'piano-cache'
+        # Put a stale archive in cache_dir to ensure clean_stale_cache removes old bytes.
+        cache_dir.mkdir(parents=True)
+        (cache_dir / 'piano-prebuilt-kernel.tar.zst').write_bytes(b'old-v1.1.0-kernel')
+
+        # Redirect official Apple CDN calls in stage_system to our local Range HTTP server.
+        orig_open = stage_system.open_apple
+
+        def local_apple_open(req, proxies=None, timeout=60):
+            rewritten = req.full_url.replace('https://updates.cdn-apple.com', self.base_url)
+            rewritten = rewritten.replace('https://wkms-public.apple.com', self.base_url)
+            new_req = stage_system.urllib.request.Request(rewritten, headers=dict(req.header_items()), method=req.get_method())
+            resp = stage_system.urllib.request.urlopen(new_req, timeout=timeout)
+            resp.geturl = lambda: req.full_url
+            return resp
+
+        with mock.patch.object(stage_system, 'open_apple', local_apple_open):
+            meta = stage_system.stage_release(
+                cache_dir=cache_dir,
+                esp_root=self.esp,
+                include_apple_full=True,
+                releases_url=f'{self.base_url}/api/releases',
+                proxies={},
+            )
+
+        self.assertEqual(meta['version'], '1.2.0')
+        self.assertEqual(meta['uefi_modules'], 1)
+        self.assertTrue(meta['apple_full'])
+        self.assertTrue((cache_dir / 'CACHE-READY').is_file())
+        self.assertEqual((cache_dir / 'uefi' / self.uefi_sha).read_bytes(), self.uefi_blob)
+
+        # ESP EFI/UniXNU/Installer updated in place, old version removed, backup preserved!
+        self.assertTrue(meta['esp_installer'].startswith('EFI/UniXNU/Installer/1.2.0-'))
+        new_inst_dir = self.esp / meta['esp_installer']
+        folder_tag = new_inst_dir.name
+        self.assertTrue((new_inst_dir / 'Image').is_file())
+        self.assertEqual((new_inst_dir / 'Image').read_bytes(), b'linux-Image-bytes')
+        self.assertEqual((new_inst_dir / 'piano.dtb').read_bytes(), b'piano-dtb-bytes')
+        self.assertFalse((self.esp / 'EFI/UniXNU/Installer/1.1.0-deadbeef').exists())
+        self.assertTrue((self.esp / 'EFI/UniXNU/Installer/backup/keep.txt').is_file())
+        menu_text = (self.esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertIn(folder_tag, menu_text)
+        self.assertNotIn('1.1.0-deadbeef', menu_text)
+
+        # Cross-verify with Maintenance Linux's assembly.offline_ready!
+        fake_apple_members = {
+            m['component']: {**m, 'bytes': m['size'], 'plain': m['file'].endswith('.aea')}
+            for m in self.pins['members']
+        }
+        sums_on_maint = self.root / 'maint-prebuilt.sha256'
+        sums_on_maint.write_text(self.full_sums)
+        with mock.patch.multiple(transfer,
+                                 HOST_CACHE_DIR=self.root / 'no_host',
+                                 SHARED_MOUNT_DIR=shared_mount,
+                                 ESP_MOUNT_DIR=self.root / 'no_esp',
+                                 PARTLABEL_DIR=self.root / 'no_parts',
+                                 USB_SYSFS=self.root / 'no_usb'), \
+                mock.patch.object(transfer, 'apple_members', return_value=({'build': self.build}, fake_apple_members)), \
+                mock.patch.object(transfer.apple_aea, 'archive_key', lambda values, pem: pem):
+            self.assertTrue(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, sums=sums_on_maint))
+            self.assertTrue(assembly.offline_ready('reinstall-macos', esp_has_env=True, sums=sums_on_maint))
+
+    def test_02_rejects_mismatched_internal_installer_sums_without_modifying_esp(self):
+        before_menu = (self.esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        bad_img = self._make_installer_img(self.embedded_sums.replace(
+            sha256_bytes(self.archives['piano-prebuilt-kernel.tar.zst']), '0' * 64))
+        bad_sums = self.embedded_sums + f'{sha256_bytes(bad_img)}  installer.img\n'
+        self.server.routes['/releases/v1.2.0/installer.img'] = bad_img
+        self.server.routes['/releases/v1.2.0/PREBUILT-SHA256SUMS'] = bad_sums.encode('utf-8')
+
+        with self.assertRaisesRegex(stage_system.StageError, 'internal prebuilt.sha256 mismatch'):
+            stage_system.stage_release(
+                cache_dir=self.root / 'bad-cache',
+                esp_root=self.esp,
+                include_apple_update=False,
+                releases_url=f'{self.base_url}/api/releases',
+                proxies={},
+            )
+        self.assertEqual((self.esp / 'EFI/UniXNU/unixnu.toml').read_text(), before_menu)
+
+    def test_03_piano_update_sh_stage_system_hidden_esp_default_battery_guard_and_post_apply_deletion(self):
+        local_rel = self.root / 'local-rel'
+        local_rel.mkdir()
+        for name, data in {**self.top_files, 'installer.img': self.installer_bytes,
+                           'PREBUILT-SHA256SUMS': self.full_sums.encode('utf-8')}.items():
+            (local_rel / name).write_bytes(data)
+
+        mac = self.root / 'mac'
+        (mac / 'private/var/piano/userland').mkdir(parents=True)
+        (mac / 'private/var/db/piano-userland').mkdir(parents=True)
+        # Note: NO /Volumes/Shared directory exists on fresh v1.2.0 tablets! Hidden ESP is used instead.
+        esp_hidden = mac / 'Volumes/ESP'
+        shutil.copytree(self.esp, esp_hidden)
+
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        fakes = {
+            'id': 'echo 0',
+            'pmset': 'cat "$PAD/battery"',
+            'sysctl': '''case "$*" in
+              "-n kern.bootargs") cat "$PAD/bootargs" ;;
+              "-w machdep.piano_bootflag=11") echo 176 > "$PAD/flag" ;;
+              "-n machdep.piano_bootflag") cat "$PAD/flag" ;;
+              "-w machdep.piano_bootguard_clear=1") exit 0 ;;
+              *) exit 1 ;; esac''',
+            'pgrep': 'exit 0',
+            'lockf': 'exit 0',
+            'sync': 'exit 0',
+            'shutdown': 'echo "$*" >> "$PAD/restarts"',
+            'logger': 'exit 0',
+        }
+        for name, body in fakes.items():
+            p = bin_dir / name
+            p.write_text('#!/bin/sh\n' + body + '\n')
+            p.chmod(0o755)
+        (self.root / 'flag').write_text('0\n')
+
+        env = {
+            **os.environ,
+            'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+            'PAD': str(self.root),
+            'PIANO_USERLAND_ROOT': str(mac),
+        }
+
+        # 1) Low battery (<30% on Battery Power) is refused before staging or setting bootflag.
+        (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0\t22%; discharging\n")
+        low = subprocess.run(
+            ['sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(low.returncode, 0)
+        self.assertIn('connect the charger', low.stdout + low.stderr)
+        self.assertFalse((self.root / 'restarts').exists())
+
+        # 2) Sufficient battery stages directly into hidden ESP EFI/UniXNU/Cache + writes auto-update.json + sets bootflag=11!
+        (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0\t85%; discharging\n")
+        (esp_hidden / 'EFI/UniXNU/Cache/uefi').mkdir(parents=True)
+        (esp_hidden / 'EFI/UniXNU/Cache/uefi' / self.uefi_sha).write_bytes(self.uefi_blob)
+        ok = subprocess.run(
+            ['sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual((self.root / 'flag').read_text().strip(), '176')
+        self.assertIn('-r now', (self.root / 'restarts').read_text())
+        self.assertTrue((esp_hidden / 'EFI/UniXNU/Cache/CACHE-READY').is_file())
+        auto_json = json.loads((esp_hidden / 'EFI/UniXNU/Installer/work/auto-update.json').read_text())
+        self.assertEqual((auto_json['mode'], auto_json['version']), ('update', '1.2.0'))
+
+        # 3) On first boot into upgraded v1.2.0 macOS, `piano-update boot` reads EFI/UniXNU/Update/1.2.0/userland-update.tar
+        #    from hidden ESP, installs userland, and IMMEDIATELY deletes both EFI/UniXNU/Update/1.2.0 and EFI/UniXNU/Cache!
+        apply_body = (
+            'P=$PIANO_USERLAND_ROOT/private/var/piano\n'
+            'mkdir -p "$P/userland"\n'
+            'printf "stage-1.2.0\\n" > "$P/userland/SHA256SUMS"\n'
+        ).encode('utf-8')
+        apply_sha = sha256_bytes(apply_body)
+        stage_sha = sha256_bytes(b'stage-1.2.0\n')
+        (esp_hidden / 'EFI/UniXNU/Update/1.2.0').mkdir(parents=True)
+        (esp_hidden / 'EFI/UniXNU/Update/1.2.0/apply-update.sh').write_bytes(apply_body)
+        (esp_hidden / 'EFI/UniXNU/Update/1.2.0/userland-update.tar').write_bytes(b'tarball-bytes-to-delete')
+        (esp_hidden / 'EFI/UniXNU/Update/state.json').write_text(json.dumps({
+            'default': {'version': '1.2.0', 'subject': '', 'stage': stage_sha},
+            'rollback': None,
+            'result': {'ok': True, 'text': ''},
+        }))
+        (mac / 'private/var/piano/userland/SHA256SUMS').write_text('old-stage\n')
+        (self.root / 'bootargs').write_text(f'piano-version=1.2.0 piano-userland={apply_sha}\n')
+        boot_res = subprocess.run(['sh', str(TOOL), 'boot'], env=env, capture_output=True, text=True)
+        self.assertEqual(boot_res.returncode, 0, boot_res.stdout + boot_res.stderr)
+        self.assertEqual((mac / 'private/var/piano/userland/SHA256SUMS').read_text(), 'stage-1.2.0\n')
+        self.assertFalse((esp_hidden / 'EFI/UniXNU/Update/1.2.0').exists(), 'userland tarball must be deleted immediately after apply')
+        self.assertFalse((esp_hidden / 'EFI/UniXNU/Cache').exists(), 'EFI/UniXNU/Cache must be deleted immediately after apply')
+
+        # 4) Migrated Shared user files (shared-migrated.tar on ESP) are unpacked into /Users/Shared/Recovered-From-Shared
+        #    and deleted immediately, while an intentionally kept /Volumes/Shared stays untouched except for piano-update residue!
+        mig_tar = esp_hidden / 'EFI/UniXNU/Update/shared-migrated.tar'
+        with tarfile.open(mig_tar, 'w') as tf:
+            note_bytes = b'user document from shared\n'
+            ti = tarfile.TarInfo('docs/readme.txt')
+            ti.size = len(note_bytes)
+            tf.addfile(ti, io.BytesIO(note_bytes))
+        kept_shared = mac / 'Volumes/Shared'
+        (kept_shared / 'piano-update/old').mkdir(parents=True)
+        (kept_shared / 'my-photo.jpg').write_bytes(b'jpeg-data')
+        hk_res = subprocess.run(['sh', str(TOOL), 'housekeeping'], env=env, capture_output=True, text=True)
+        self.assertEqual(hk_res.returncode, 0, hk_res.stdout + hk_res.stderr)
+        self.assertFalse(mig_tar.exists())
+        self.assertEqual((mac / 'Users/Shared/Recovered-From-Shared/docs/readme.txt').read_bytes(), b'user document from shared\n')
+        self.assertEqual((kept_shared / 'my-photo.jpg').read_bytes(), b'jpeg-data')
+        self.assertFalse((kept_shared / 'piano-update').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

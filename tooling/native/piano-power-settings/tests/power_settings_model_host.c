@@ -174,6 +174,13 @@ int main(void)
     CHECK(ps_request_parse("restart", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_RESTART);
     CHECK(ps_request_parse("restart-fastboot", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_RESTART_FASTBOOT);
     CHECK(ps_request_parse("update", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_UPDATE);
+    CHECK(ps_request_parse("stage-update", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_STAGE_UPDATE);
+    CHECK(ps_request_parse("stage-update", NULL, "", &bfr) == PS_REQ_OK && bfr.op == PS_OP_STAGE_UPDATE);
+    CHECK(ps_request_parse("stage-update", NULL, "v1.2.0", &bfr) == PS_REQ_OK && bfr.op == PS_OP_STAGE_UPDATE);
+    CHECK(ps_request_parse("stage-update", NULL, "1.2.0-rc.1", &bfr) == PS_REQ_OK && bfr.op == PS_OP_STAGE_UPDATE);
+    CHECK(ps_request_parse("stage-update", NULL, "-bad", &bfr) == PS_REQ_BAD_VALUE);
+    CHECK(ps_request_parse("stage-update", NULL, "1.2.0;id", &bfr) == PS_REQ_BAD_VALUE);
+    CHECK(ps_request_parse("stage-update", NULL, "../1.2.0", &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("bootflag-set", NULL, NULL, &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("bootflag-set", NULL, "1x", &bfr) == PS_REQ_BAD_VALUE);
     // the raw byte decodes into what starts next: bootflag.h's baseline, v2 family, 0xB0 maint, the v1 family still honoured, and foreign bytes

@@ -612,12 +612,17 @@ enum BootFlagClient {
   static let service = "com.unixnu.piano.power-settings"
 
   static func request(op: String, value: String?) -> BootFlagReply {
+    requestWithKey(op: op, key: nil, value: value)
+  }
+
+  static func requestWithKey(op: String, key: String?, value: String?) -> BootFlagReply {
     var r = BootFlagReply()
     let c = xpc_connection_create_mach_service(service, nil, 0)
     xpc_connection_set_event_handler(c) { _ in }
     xpc_connection_resume(c)
     let m = xpc_dictionary_create(nil, nil, 0)
     xpc_dictionary_set_string(m, "op", op)
+    if let key = key { xpc_dictionary_set_string(m, "key", key) }
     if let value = value { xpc_dictionary_set_string(m, "value", value) }
     let a = xpc_connection_send_message_with_reply_sync(c, m)
     if xpc_get_type(a) == XPC_TYPE_DICTIONARY {
@@ -638,6 +643,10 @@ enum BootFlagClient {
   static func write(_ req: Int) -> BootFlagReply { request(op: "bootflag-set", value: String(req)) }   // a whitelisted request
 
   static func update() -> BootFlagReply { request(op: "update", value: nil) }   // piano-update install, as root
+  static func stageUpdate(version: String? = nil, keepShared: Bool? = nil) -> BootFlagReply {
+    let key = keepShared.map { $0 ? "keep-shared" : "merge-shared" }
+    return requestWithKey(op: "stage-update", key: key, value: version)
+  }
 
   static func parsePowerSettings(_ a: xpc_object_t) -> PowerSettingsSnapshot {
     var s = PowerSettingsSnapshot()

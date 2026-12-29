@@ -5,6 +5,7 @@
 # maintenance Linux; this asks for it, and puts the matching userland in place after the restart.
 #
 #   piano-update check                      is there a newer version on the home server?
+#   sudo piano-update stage-system [--version TAG] [--from DIR|URL] [--apple] [--restart]   pre-download release + update ESP before restart
 #   sudo piano-update install               restart, install the newest version, restart
 #   sudo piano-update install --from FILE|URL    the same from one package file (tooling/pipeline/publish --tar)
 #   sudo piano-update install --pack directmetal [--from DIR]   apply a local or latest DirectMetal pack without restarting
@@ -18,11 +19,26 @@
 set -u
 umask 077
 R=${PIANO_USERLAND_ROOT:-}
-U=$R/Volumes/Shared/piano-update
 P=$R/private/var/piano
+ESP_MNT=${PIANO_ESP_ROOT:-}
+OWN_ESP_MNT=''
+OWN_SHARED_MNT=''
+U=$R/Volumes/Shared/piano-update
 STATE=$R/private/var/db/piano-userland
 KEY=$R/Library/Preferences/com.unixnu.piano.update-key.pub
 MIN_BATTERY=30      # percent without a charger, as onepluspad-2pro-macos 8ba1bacd (tools/installer/tablet.py) asks before it writes
+
+cleanup_mounts() {
+  if [ -n "$OWN_ESP_MNT" ] && [ -d "$OWN_ESP_MNT" ]; then
+    umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+    rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+  fi
+  if [ -n "$OWN_SHARED_MNT" ] && [ -d "$OWN_SHARED_MNT" ]; then
+    umount "$OWN_SHARED_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_SHARED_MNT" >/dev/null 2>&1 || :
+    rmdir "$OWN_SHARED_MNT" >/dev/null 2>&1 || :
+  fi
+}
+trap cleanup_mounts EXIT
 
 die() { echo "piano-update: $*" >&2; exit 1; }
 log() { echo "piano-update: $*"; logger -t piano-update "$*" 2>/dev/null || :; }
@@ -45,8 +61,150 @@ stage() {       # stage DIR: the userland stage's name, the hash of its own list
   [ -f "$1/SHA256SUMS" ] && shasum -a 256 "$1/SHA256SUMS" | cut -d' ' -f1
 }
 
+mount_hidden_esp() {
+  if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
+    return 0
+  fi
+  for cand in "$R/Volumes/ESP" "$R/Volumes/EFI"; do
+    if [ -d "$cand/EFI/UniXNU" ]; then
+      ESP_MNT=$cand
+      return 0
+    fi
+  done
+  [ -z "$R" ] || return 1
+  esp_ident=$(diskutil list 2>/dev/null | awk '/EFI|PIANOESP/ {print $NF; exit}')
+  [ -n "$esp_ident" ] || return 1
+  mkdir -p "$P" 2>/dev/null || return 1
+  OWN_ESP_MNT=$(mktemp -d "$P/.esp-mount.XXXXXXXX") || return 1
+  if mount_msdos -o nobrowse "/dev/$esp_ident" "$OWN_ESP_MNT" >/dev/null 2>&1 || \
+     diskutil mount nobrowse -mountPoint "$OWN_ESP_MNT" "/dev/$esp_ident" >/dev/null 2>&1; then
+    if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
+      ESP_MNT=$OWN_ESP_MNT
+      return 0
+    fi
+    umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+  fi
+  rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+  OWN_ESP_MNT=''
+  return 1
+}
+
+stage_helper_path() {
+  helper=$R/usr/local/libexec/piano-update/stage_system.py
+  if [ ! -f "$helper" ]; then
+    here_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    [ -f "$here_dir/stage_system.py" ] && helper=$here_dir/stage_system.py
+  fi
+  [ -f "$helper" ] && printf '%s\n' "$helper"
+}
+
+recover_migrated_shared_files() {
+  mig=$1
+  [ -f "$mig" ] || return 0
+  dest=$R/Users/Shared/Recovered-From-Shared
+  mkdir -p "$dest" && tar -xf "$mig" -C "$dest" && rm -f "$mig" &&
+    log "recovered files from merged Shared partition into $dest"
+}
+
+grow_macos_container_if_needed() {
+  [ -z "$R" ] && [ "$(id -u)" = 0 ] || return 0
+  py=/usr/bin/python3
+  [ -x "$py" ] || py=$(command -v python3 2>/dev/null || return 0)
+  grow_target=$("$py" - <<'PY' 2>/dev/null
+import plistlib, subprocess
+raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'list', '-plist'], stderr=subprocess.DEVNULL)
+pl = plistlib.loads(raw)
+for c in pl.get('Containers', ()):
+    vols = c.get('Volumes', ())
+    if not any(v.get('Roles') == ['System'] or v.get('MountPoint') == '/' for v in vols):
+        continue
+    stores = c.get('PhysicalStores', ())
+    if len(stores) != 1:
+        break
+    ident = stores[0].get('DeviceIdentifier', '')
+    info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', ident], stderr=subprocess.DEVNULL))
+    part_sz = int(info.get('TotalSize') or info.get('Size') or 0)
+    cap_sz = int(c.get('CapacityCeiling') or 0)
+    if part_sz > cap_sz + (64 << 20):
+        whole = info.get('ParentWholeDisk') or ''
+        print(f"{whole} {c.get('ContainerReference')}")
+    break
+PY
+)
+  [ -n "$grow_target" ] || return 0
+  whole_disk=${grow_target%% *}
+  cont_ref=${grow_target#* }
+  [ -n "$whole_disk" ] && printf 'y\n' | diskutil repairDisk "$whole_disk" >/dev/null 2>&1 || :
+  if [ -n "$cont_ref" ] && diskutil apfs resizeContainer "$cont_ref" 0 >/dev/null 2>&1; then
+    log "expanded APFS container $cont_ref online to fill merged storage"
+  fi
+}
+
+post_update_housekeeping() {
+  cur_ver=${1:-$(running)}
+  mount_hidden_esp >/dev/null 2>&1 || :
+  if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
+    recover_migrated_shared_files "$ESP_MNT/EFI/UniXNU/Update/shared-migrated.tar"
+    rm -rf "$ESP_MNT/EFI/UniXNU/Cache" "$ESP_MNT/piano-update" 2>/dev/null || :
+    [ -n "$cur_ver" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Update/$cur_ver" 2>/dev/null || :
+  fi
+  if [ -d "$R/Volumes/Shared/EFI/UniXNU" ]; then
+    # One-boot v1.0/v1.1 -> v1.2 ESP bridge after shared_data was deleted & merged: clean up, unmount, and restore PIANOESP label.
+    recover_migrated_shared_files "$R/Volumes/Shared/EFI/UniXNU/Update/shared-migrated.tar"
+    rm -rf "$R/Volumes/Shared/piano-update" "$R/Volumes/Shared/EFI/UniXNU/Cache" 2>/dev/null || :
+    [ -n "$cur_ver" ] && rm -rf "$R/Volumes/Shared/EFI/UniXNU/Update/$cur_ver" 2>/dev/null || :
+    if [ -z "$R" ]; then
+      bridge_dev=$(df /Volumes/Shared 2>/dev/null | awk 'NR==2 {print $1}')
+      diskutil unmount /Volumes/Shared >/dev/null 2>&1 || umount /Volumes/Shared >/dev/null 2>&1 || :
+      helper=$(stage_helper_path || :)
+      if [ -n "$bridge_dev" ] && [ -n "$helper" ]; then
+        raw_dev=$(printf '%s' "$bridge_dev" | sed 's#^/dev/disk#/dev/rdisk#')
+        /usr/bin/python3 "$helper" --relabel-esp "$raw_dev" PIANOESP >/dev/null 2>&1 || :
+      fi
+    fi
+  elif [ -d "$R/Volumes/Shared" ]; then
+    # User intentionally kept their Shared volume: always remove temporary pre-download caches and applied tarballs;
+    # remove /Volumes/Shared/piano-update itself once hidden ESP Update is active and no LAN setup config.json lives there.
+    rm -rf "$R/Volumes/Shared/piano-cache" "$R/Volumes/Shared/piano-update/package.tar" 2>/dev/null || :
+    [ -n "$cur_ver" ] && rm -rf "$R/Volumes/Shared/piano-update/$cur_ver" 2>/dev/null || :
+    if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU/Update" ] && [ ! -f "$R/Volumes/Shared/piano-update/config.json" ]; then
+      rm -rf "$R/Volumes/Shared/piano-update" 2>/dev/null || :
+    fi
+  fi
+  grow_macos_container_if_needed
+}
+
 shared() {
-  [ -d "$R/Volumes/Shared" ] || diskutil mount Shared >/dev/null 2>&1
+  # Prefer hidden ESP (EFI/UniXNU/Update, mounted -o nobrowse so zero drive icons appear on Desktop);
+  # fall back to legacy Shared (mounted -o nobrowse when possible) for v1.0/v1.1 upgrades and host tests.
+  if mount_hidden_esp && [ -d "$ESP_MNT/EFI/UniXNU/Update" ]; then
+    U=$ESP_MNT/EFI/UniXNU/Update
+    return 0
+  fi
+  if [ -d "$R/Volumes/Shared/piano-update" ]; then
+    U=$R/Volumes/Shared/piano-update
+    return 0
+  fi
+  if mount_hidden_esp && [ ! -d "$R/Volumes/Shared" ]; then
+    U=$ESP_MNT/EFI/UniXNU/Update
+    [ -d "$U" ]
+    return $?
+  fi
+  if [ ! -d "$R/Volumes/Shared" ] && [ -z "$OWN_SHARED_MNT" ]; then
+    mkdir -p "$P" 2>/dev/null || :
+    mnt=$(mktemp -d "$P/.shared-mount.XXXXXXXX" 2>/dev/null || echo '')
+    if [ -n "$mnt" ] && diskutil mount nobrowse -mountPoint "$mnt" Shared >/dev/null 2>&1; then
+      OWN_SHARED_MNT=$mnt
+    else
+      [ -n "$mnt" ] && rmdir "$mnt" 2>/dev/null || :
+      diskutil mount Shared >/dev/null 2>&1 || :
+    fi
+  fi
+  if [ -n "$OWN_SHARED_MNT" ] && [ -d "$OWN_SHARED_MNT/piano-update" ]; then
+    U=$OWN_SHARED_MNT/piano-update
+    return 0
+  fi
+  U=$R/Volumes/Shared/piano-update
   [ -d "$U" ]
 }
 
@@ -208,9 +366,13 @@ change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userl
     return 1
   fi
   if [ "${3:-0}" = 1 ] && live_ready; then
+    rm -rf "${U:?}/$1" "$U/package.tar" 2>/dev/null || :
+    [ -n "$ESP_MNT" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Cache" 2>/dev/null || :
     log "the userland of $1 is in place (applied live without restart)"
     return 0
   fi
+  rm -rf "${U:?}/$1" "$U/package.tar" 2>/dev/null || :
+  [ -n "$ESP_MNT" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Cache" 2>/dev/null || :
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
   log "the userland of $1 is in place: restarting"
   shutdown -r now
@@ -243,8 +405,8 @@ boot() {
   # Mount Shared and apply any pending userland update early during system startup, before the user logs into the desktop:
   # unpacking and running install.sh --live after login lags the session, and a restart (when needed) must not interrupt it.
   applied_live=0 checked_early=0
-  tries=30      # Shared may still be checked and mounted while the system starts
-  until shared || [ -d "$R/Volumes/Shared" ]; do tries=$((tries - 1)); [ $tries -gt 0 ] || break; sleep 2; done
+  tries=30      # ESP / legacy Shared may still be checked while the system starts
+  until shared || [ -n "$ESP_MNT" ] || [ -d "$R/Volumes/Shared" ]; do tries=$((tries - 1)); [ $tries -gt 0 ] || break; sleep 2; done
   if [ -d "$U" ]; then
     checked_early=1
     reconcile_boot
@@ -254,18 +416,19 @@ boot() {
   # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
   until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
-  [ -d "$U" ] || shared || exit 0
+  [ -d "$U" ] || shared || { post_update_housekeeping ""; exit 0; }
   if [ "$checked_early" = 0 ]; then
     reconcile_boot
     [ $? = 2 ] && return 0
   fi
   version=$(running) have=$(stage "$P/userland")
-  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; exit 0; fi
+  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; post_update_housekeeping ""; exit 0; fi
   default=$(get "$U/state.json" default.version)
   if [ "$version" = "$default" ]; then want=$(get "$U/state.json" default.stage); else want=$(get "$U/state.json" rollback.stage); fi
   if [ "$version" = "$default" ] && { [ -z "$want" ] || [ "$have" = "$want" ]; }; then
     echo "$version $have" > "$U/healthy"
     rm -rf "${U:?}/$version" "$U/package.tar"
+    post_update_housekeeping "$version"
     if [ "$applied_live" = 1 ]; then
       log "$version is healthy (applied live without restart)"
     else
@@ -274,10 +437,52 @@ boot() {
   fi
 }
 
+housekeeping() {
+  root housekeeping
+  if [ "${1:-}" = --delayed ]; then
+    sleep 3
+    lockf -k "$STATE/install.lock" true 2>/dev/null || :
+  fi
+  post_update_housekeeping "$(running)"
+}
+
+stage_system() { # stage_system [--version TAG] [--from DIR|URL] [--apple] [--no-esp] [--esp-root DIR] [--restart]
+  root stage-system
+  power
+  do_restart=0
+  set -- "$@" --sentinel
+  while [ "$1" != --sentinel ]; do
+    arg=$1; shift
+    if [ "$arg" = --restart ]; then
+      do_restart=1
+    else
+      set -- "$@" "$arg"
+    fi
+  done
+  shift
+  helper=$R/usr/local/libexec/piano-update/stage_system.py
+  if [ ! -f "$helper" ]; then
+    here_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    [ -f "$here_dir/stage_system.py" ] && helper=$here_dir/stage_system.py
+  fi
+  [ -f "$helper" ] || die 'missing stage_system.py helper'
+  py=/usr/bin/python3
+  [ -x "$py" ] || py=$(command -v python3 2>/dev/null || echo python3)
+  "$py" "$helper" "$@" || exit $?
+  if [ "$do_restart" = 1 ]; then
+    ask || die 'this tablet'\''s boot_a or kernel does not know the maintenance request yet (docs/tablet-update.md, first installation)'
+    sync
+    log 'restarting into pre-staged maintenance environment'
+    shutdown -r now
+  fi
+}
+
 case ${1:-} in
   check|status|boot) "$1" ;;
+  housekeeping) shift; housekeeping "$@" ;;
+  stage-system) shift; stage_system "$@" ;;
   install|previous) request "$@" ;;
   setup) shift; setup "$@" ;;
   change) root change; change "$2" "$3"; [ $? != 1 ] ;;
-  *) sed -n '6,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '6,19s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

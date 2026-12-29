@@ -5,6 +5,12 @@ import Foundation
 // Never infer installed systems from the persisted default or a pending byte.
 struct PanelBoot {
   static let minUpgradeBatteryPercent = 30
+  static let stockSharedMaxBytes: Int64 = 8 * (1 << 30)
+  static let systemSharedNames: Set<String> = [
+    "piano-update", "piano-rc-stage", "piano-cache", ".Spotlight-V100", ".fseventsd", ".Trashes",
+    ".TemporaryItems", ".DocumentRevisions-V100", ".PKInstallSandboxManager-SystemSoftware",
+    ".HFS+ Private Directory Data\r", ".journal", ".journal_info_block", ".DS_Store", ".kind",
+  ]
   static let maintConfigPaths = [
     "/Volumes/ESP/EFI/UniXNU/unixnu.toml",
     "/Volumes/EFI/EFI/UniXNU/unixnu.toml",
@@ -12,17 +18,68 @@ struct PanelBoot {
 
   let probe: any BootTargetProbing
   let request: (String, String?) -> BootFlagReply
+  let stageRequest: ((String?, Bool?) -> BootFlagReply)?
   let maintEntryPresent: () -> Bool?
   let restartAE: () -> OSStatus
 
   init(probe: any BootTargetProbing,
        request: @escaping (String, String?) -> BootFlagReply,
+       stageRequest: ((String?, Bool?) -> BootFlagReply)? = nil,
        maintEntryPresent: @escaping () -> Bool? = PanelBoot.detectMaintEntry,
        restartAE: @escaping () -> OSStatus = { PianoRequestAERestart() }) {
     self.probe = probe
     self.request = request
+    self.stageRequest = stageRequest
     self.maintEntryPresent = maintEntryPresent
     self.restartAE = restartAE
+  }
+
+  static func inspectSharedVolume(at path: String = "/Volumes/Shared",
+                                  overrideSizeBytes: Int64? = nil) -> (present: Bool, gib: Int, defaultKeep: Bool) {
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return (false, 0, false) }
+    var efiDir: ObjCBool = false
+    if fm.fileExists(atPath: (path as NSString).appendingPathComponent("EFI/UniXNU"), isDirectory: &efiDir), efiDir.boolValue {
+      return (false, 0, false)
+    }
+    let sizeBytes: Int64
+    if let overrideSizeBytes {
+      sizeBytes = overrideSizeBytes
+    } else if let attrs = try? fm.attributesOfFileSystem(forPath: path),
+              let num = attrs[.systemSize] as? NSNumber {
+      sizeBytes = num.int64Value
+    } else {
+      return (true, 0, true)
+    }
+    var hasUserFiles = false
+    if let entries = try? fm.contentsOfDirectory(atPath: path) {
+      for name in entries where !systemSharedNames.contains(name) && !name.hasPrefix("._") {
+        let full = (path as NSString).appendingPathComponent(name)
+        var subDir: ObjCBool = false
+        if fm.fileExists(atPath: full, isDirectory: &subDir) {
+          if !subDir.boolValue { hasUserFiles = true; break }
+          if let e = fm.enumerator(atPath: full) {
+            while let item = e.nextObject() as? String {
+              let base = (item as NSString).lastPathComponent
+              if base == ".DS_Store" || base.hasPrefix("._") { continue }
+              var leafDir: ObjCBool = false
+              let leafPath = (full as NSString).appendingPathComponent(item)
+              if fm.fileExists(atPath: leafPath, isDirectory: &leafDir), !leafDir.boolValue {
+                hasUserFiles = true
+                break
+              }
+            }
+          }
+          if hasUserFiles { break }
+        }
+      }
+    } else {
+      hasUserFiles = true
+    }
+    let gib = max(1, Int((sizeBytes + (1 << 29)) >> 30))
+    let defaultKeep = sizeBytes > stockSharedMaxBytes || hasUserFiles
+    return (true, gib, defaultKeep)
   }
 
   // Returns nil when the ESP is unmounted (normal macOS state), true/false when mounted and readable.
@@ -82,6 +139,19 @@ struct PanelBoot {
       return "未在 ESP 中检测到触屏升级向导（maint-linux）。请在电脑上运行一次 ./install.sh 补齐在线升级环境。"
     }
     return nil
+  }
+
+  // Pre-downloads the release into hidden ESP (EFI/UniXNU/Cache) and updates ESP EFI/UniXNU/Installer in place
+  // while still in running macOS (using macOS's Wi-Fi & proxy), before setting bootflag=11.
+  // Returns (ok, unsupportedByOlderDaemon, errorMessage).
+  func stageMaintUpgrade(version: String? = nil, keepShared: Bool? = nil) -> (ok: Bool, unsupported: Bool, error: String) {
+    let reply = stageRequest?(version, keepShared) ?? request("stage-update", version)
+    if reply.ok { return (true, false, "") }
+    if reply.error.contains("unknown operation") || reply.error.hasPrefix("op must be ") {
+      return (false, true, reply.error)
+    }
+    let detail = reply.error.isEmpty ? "升级依赖包预下载未完成" : reply.error
+    return (false, false, detail)
   }
 
   // Writes bootflag-set = 11 via piano-power-settings, verifies 0xB0 family, and triggers CoreServices kAERestart.

@@ -167,11 +167,18 @@
 "update.confirmButton" = "重启并更新";
 "update.errorTitle" = "没有更新";
 
-"changelog.restartUpgrade" = "重启进入在线升级向导…";
+"changelog.restartUpgrade" = "准备并重启升级…";
 "upgrade.precheckTitle" = "暂不满足在线升级条件";
-"upgrade.confirmTitle" = "重启进入在线升级向导？";
-"upgrade.confirmBody" = "平板将重启进入触屏「安装与更新」向导，连网后点击「更新」即可无损升级内核、驱动与系统组件（保留全部个人数据与应用）。";
-"upgrade.confirmButton" = "重启进入升级向导";
+"upgrade.confirmTitle" = "准备并重启升级系统？";
+"upgrade.confirmBody" = "平板将先在当前 macOS 网络下预先下载并 SHA-256 校验新版维护环境与升级依赖包至隐藏 ESP 分区（完成后自动删除暂存包），随后自动重启免连网一次完成升级（保留全部个人数据与应用）。";
+"upgrade.keepSharedCheckbox" = "保留 Shared 共享磁盘（%d GB）— 取消勾选将在升级时自动合并回系统盘";
+"upgrade.confirmButton" = "准备并升级";
+"upgrade.stagingTitle" = "正在准备升级";
+"upgrade.stagingHeading" = "正在下载并校验升级包 %@…";
+"upgrade.stagingBody" = "正在复用当前 macOS 网络与代理将升级依赖写入隐藏 ESP 并更新维护环境，准备完成后将自动重启。";
+"upgrade.stageFailedTitle" = "升级包预下载未完成";
+"upgrade.stageFailedBody" = "%@\n\n你也可以直接重启进入触屏升级向导，在向导内连接 Wi-Fi 在线升级。";
+"upgrade.stageFallbackBtn" = "直接重启进入升级向导";
 "upgrade.errorTitle" = "无法启动在线升级";
 
 "cc.subtitle" = "Xiaomi Pad 8 Pro";

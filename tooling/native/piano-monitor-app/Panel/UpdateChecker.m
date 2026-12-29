@@ -212,10 +212,108 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
             id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([obj isKindOfClass:[NSArray class]]) json = (NSArray *)obj;
         }
-        if (!json) NSLog(@"Release check failed: %@ (HTTP %ld)", error ?: @"unexpected response", (long)http.statusCode);
+        if (json) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf handleReleasesJSON:json];
+            });
+            return;
+        }
+        NSLog(@"Direct release API check failed (%@ / HTTP %ld); probing mirror fallback", error ?: @"unexpected response",
+              (long)http.statusCode);
+        [weakSelf fetchFallbackViaMirrors];
+    }];
+    [_task resume];
+}
+
+- (void)fetchFallbackViaMirrors {
+    NSString *repo = [_releasesURL stringByReplacingOccurrencesOfString:@"https://github.com/" withString:@""];
+    repo = [repo stringByReplacingOccurrencesOfString:@"/releases" withString:@""];
+    NSArray<NSString *> *prefixes = @[@"https://ghfast.top/", @"https://gh-proxy.com/", @"https://ghproxy.net/", @""];
+    [self probeMirrorIndex:0 prefixes:prefixes repository:repo];
+}
+
+- (void)probeMirrorIndex:(NSUInteger)index prefixes:(NSArray<NSString *> *)prefixes repository:(NSString *)repo {
+    if (index >= prefixes.count) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf handleReleasesJSON:json];
+            [self handleReleasesJSON:nil];
         });
+        return;
+    }
+    NSString *prefix = prefixes[index];
+    NSString *verURLStr = [NSString stringWithFormat:@"%@https://raw.githubusercontent.com/%@/main/VERSION", prefix, repo];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:verURLStr]];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 6.0;
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    req.HTTPShouldHandleCookies = NO;
+
+    __weak typeof(self) weakSelf = self;
+    _task = [_session dataTaskWithRequest:req
+                        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        NSString *ver = nil;
+        if (!error && http.statusCode == 200 && data.length > 0 && data.length < 64) {
+            ver = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        bool ok = false;
+        if (ver.length > 0) {
+            (void)erhai_version_compare_strings(ver.UTF8String, "0.0.0", &ok);
+        }
+        if (!ok) {
+            [strongSelf probeMirrorIndex:index + 1 prefixes:prefixes repository:repo];
+            return;
+        }
+        NSString *cleanVer = stripLeadingV(ver);
+        NSString *tag = [NSString stringWithFormat:@"v%@", cleanVer];
+        NSString *sumsURLStr = [NSString stringWithFormat:@"%@https://github.com/%@/releases/download/%@/PREBUILT-SHA256SUMS",
+                                prefix, repo, tag];
+        NSMutableURLRequest *sumsReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:sumsURLStr]];
+        sumsReq.HTTPMethod = @"GET";
+        sumsReq.timeoutInterval = 8.0;
+        sumsReq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        sumsReq.HTTPShouldHandleCookies = NO;
+        strongSelf->_task = [strongSelf->_session dataTaskWithRequest:sumsReq
+                                                    completionHandler:^(NSData *sData, NSURLResponse *sResp, NSError *sErr) {
+            typeof(self) self2 = weakSelf;
+            if (!self2) return;
+            NSHTTPURLResponse *sHttp = [sResp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)sResp : nil;
+            NSString *sumsText = (!sErr && sHttp.statusCode == 200 && sData.length > 0)
+                ? [[NSString alloc] initWithData:sData encoding:NSUTF8StringEncoding] : nil;
+            if (!sumsText || [sumsText rangeOfString:@"installer.img"].location == NSNotFound) {
+                [self2 probeMirrorIndex:index + 1 prefixes:prefixes repository:repo];
+                return;
+            }
+            NSString *notesURLStr = [NSString stringWithFormat:@"%@https://raw.githubusercontent.com/%@/main/docs/release-notes/%@.md",
+                                     prefix, repo, tag];
+            NSMutableURLRequest *notesReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:notesURLStr]];
+            notesReq.HTTPMethod = @"GET";
+            notesReq.timeoutInterval = 6.0;
+            notesReq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+            notesReq.HTTPShouldHandleCookies = NO;
+            self2->_task = [self2->_session dataTaskWithRequest:notesReq
+                                              completionHandler:^(NSData *nData, NSURLResponse *nResp, NSError *nErr) {
+                typeof(self) self3 = weakSelf;
+                if (!self3) return;
+                NSHTTPURLResponse *nHttp = [nResp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)nResp : nil;
+                NSString *notes = (!nErr && nHttp.statusCode == 200 && nData.length > 0)
+                    ? [[NSString alloc] initWithData:nData encoding:NSUTF8StringEncoding] : @"";
+                NSArray *synthetic = @[@{
+                    @"tag_name": tag,
+                    @"name": [NSString stringWithFormat:@"UniXNU Piano %@", tag],
+                    @"body": notes ?: @"",
+                    @"html_url": [NSString stringWithFormat:@"https://github.com/%@/releases/tag/%@", repo, tag],
+                    @"draft": @NO,
+                }];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self3 handleReleasesJSON:synthetic];
+                });
+            }];
+            [self2->_task resume];
+        }];
+        [strongSelf->_task resume];
     }];
     [_task resume];
 }
