@@ -101,8 +101,8 @@ ArmSmmu4KStatus ArmSmmu4KLiveUpdateContext(const ArmSmmu4KIo *,unsigned bank,
 /* UpdateContext for several ranges of one region in one transaction: changes are
  * sorted by native IOVA and disjoint; map wants each entirely invalid, unmap
  * each exactly mapped. Every check of UpdateContext covers all of them before
- * the first store; their leaf pages are published once, the ASID synchronized
- * once and both graphs rechecked once. A buffer of scattered physical pages is
+ * the first store. Each split publishes its child and synchronizes the invalid L2 slot before linking it.
+ * After leaf teardown each disjoint expanded hint span is synchronized, then both graphs are rechecked. A buffer of scattered physical pages is
  * one change per page, so its mapping costs one transaction, not one per page.
  * The changes may lie inside the target region's ranges (an unmap). */
 ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *,unsigned bank,

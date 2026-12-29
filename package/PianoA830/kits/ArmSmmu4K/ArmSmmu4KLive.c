@@ -585,10 +585,11 @@ static int live_l2_slot(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape
     *page=l2;*slot=(unsigned)((va>>21)&511);
     return 1;
 }
-/* Split a level-2 block into 512 level-3 leaves in the slot's existing (reserved) table page: the leaves are filled with the
- * block's attributes and bit [52] on each 64 KiB group, then the level-2 entry becomes the table descriptor. */
-static ArmSmmu4KStatus split_block_live(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,uint64_t va,
-    size_t l2page,unsigned l2slot,ArmSmmu4KLiveResult *r)
+/* The reserved L3 is unreachable while the block is mapped. Publish it first, then keep the L2 slot
+ * invalid until every old translation has been invalidated and the context bank reports completion. */
+static __attribute__((noinline)) ArmSmmu4KStatus split_block_live(const ArmSmmu4KLiveArena *a,
+    const ArmSmmu4KResult *shape,uint64_t va,size_t l2page,unsigned l2slot,const ArmSmmu4KLiveVisibility *visibility,
+    const ArmSmmu4KIo *io,uint64_t cb,unsigned asid,unsigned budget,ArmSmmu4KLiveResult *r)
 {
     const uint64_t entry=a->mapping[l2page*512+l2slot];
     if((entry&3u)!=1u || !block_ok(a,entry))return ArmSmmu4KStateMismatch;
@@ -600,8 +601,76 @@ static ArmSmmu4KStatus split_block_live(const ArmSmmu4KLiveArena *a,const ArmSmm
         table[i]=(pa+(uint64_t)i*PAGE)|attrs|3u|ArmSmmu4KContiguous;
         ++r->descriptor_writes;
     }
-    a->mapping[l2page*512+l2slot]=(shape->root_physical+(l3*PAGE))|3u;
-    ++r->descriptor_writes;
+    if(visibility->publish_table_page(visibility->cookie,table,PAGE))return ArmSmmu4KIoError;
+    ++r->published_pages;
+    volatile uint64_t *parent=a->mapping+l2page*512;
+    parent[l2slot]=0;++r->descriptor_writes;
+    if(visibility->publish_table_page(visibility->cookie,parent,PAGE))return ArmSmmu4KIoError;
+    ++r->published_pages;
+    const ArmSmmu4KRange block={va&~(ArmSmmu4KBlockBytes-1),0,ArmSmmu4KBlockBytes,0,0,0};
+    ArmSmmu4KStatus status=ArmSmmu4KSyncContextTlbPagesAll(io,cb,asid,&block,1,budget,&r->synchronization);
+    if(status)return status;
+    parent[l2slot]=(shape->root_physical+l3*PAGE)|3u;++r->descriptor_writes;
+    if(visibility->publish_table_page(visibility->cookie,parent,PAGE))return ArmSmmu4KIoError;
+    ++r->published_pages;
+    return ArmSmmu4KSuccess;
+}
+/* Only boundary groups can have survivors outside a change. Recover their original hints from the verified
+ * pre-update ranges. Merge overlapping/adjacent spans in order, without allocating a range per change on the
+ * kernel stack or invalidating the gaps of a sparse batch. Inclusive last bytes also handle the top of TTBR1. */
+static __attribute__((noinline)) ArmSmmu4KStatus sync_hinted(const ArmSmmu4KIo *io,uint64_t cb,unsigned asid,
+    const ArmSmmu4KRange *before,size_t count,const ArmSmmu4KRange *changes,size_t n,unsigned budget,ArmSmmu4KProgramResult *r)
+{
+    ArmSmmu4KRange span={0};
+    for(size_t i=0;i<n;++i) {
+        uint64_t lo=changes[i].iova,hi=lo+(changes[i].bytes-1);
+        if(expected(before,count,lo)&ArmSmmu4KContiguous)lo&=~(ArmSmmu4KHintBytes-1);
+        if(expected(before,count,hi&~(PAGE-1))&ArmSmmu4KContiguous)hi|=ArmSmmu4KHintBytes-1;
+        if(span.bytes && lo-span.iova>span.bytes) {
+            ArmSmmu4KStatus status=ArmSmmu4KSyncContextTlbPagesAll(io,cb,asid,&span,1,budget,r);
+            if(status)return status;
+            span.bytes=0;
+        }
+        if(!span.bytes)span.iova=lo;
+        span.bytes=hi-span.iova+1;
+    }
+    return ArmSmmu4KSyncContextTlbPagesAll(io,cb,asid,&span,1,budget,r);
+}
+static __attribute__((noinline)) ArmSmmu4KStatus publish_changes(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
+    const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,ArmSmmu4KLiveResult *r)
+{
+    /* Sorted changes reach table pages in order, so each changed level-3 page is published once; then publish newly mapped blocks.
+     * Split parents were already published before their leaf teardown. */
+    size_t last_page=SIZE_MAX;
+    struct leaf_cursor publishes={0};
+    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+        const uint64_t va=changes[i].iova+offset;
+        if(map && range_block_at(&changes[i],va)) {offset+=ArmSmmu4KBlockBytes;continue;}
+        size_t index;
+        ArmSmmu4KStatus status=leaf_index(a,shape,va,&publishes,&index,r);if(status)return status;
+        size_t page=index/512;
+        if(page!=last_page) {
+            if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,PAGE)) return ArmSmmu4KIoError;
+            ++r->published_pages;last_page=page;
+        }
+        offset+=PAGE;
+    }
+    size_t last_l2=SIZE_MAX;
+    if(map)for(size_t i=0;i<change_count;++i) {
+        const ArmSmmu4KRange *ch=&changes[i];
+        for(uint64_t offset=0;offset<ch->bytes;) {
+            const uint64_t va=ch->iova+offset;
+            if(range_block_at(ch,va)) {
+                size_t l2page=0;unsigned l2slot=0;
+                if(!live_l2_slot(a,shape,va,&l2page,&l2slot)) return ArmSmmu4KStateMismatch;
+                if(l2page!=last_l2) {
+                    if(visibility->publish_table_page(visibility->cookie,a->mapping+l2page*512,PAGE))return ArmSmmu4KIoError;
+                    ++r->published_pages;last_l2=l2page;
+                }
+                offset+=ArmSmmu4KBlockBytes;
+            } else offset+=PAGE;
+        }
+    }
     return ArmSmmu4KSuccess;
 }
 static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
@@ -696,14 +765,16 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     /* All validation precedes the first store. Caller keeps every master
      * quiesced and retains both old/new object references through this call. */
     struct leaf_cursor stores={0};
-    int block_touched=0,hint_touched=0;
+    const uint64_t cb=observed?r->synchronization.context_offset:state->context_offset;
+    int block_touched=0;
+    size_t siblings=0;
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
         const uint64_t va=changes[i].iova+offset;
         if(map && range_block_at(&changes[i],va)) {
             size_t l2page=0;unsigned l2slot=0;
             if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
             a->mapping[l2page*512+l2slot]=block_descriptor(&changes[i],va);
-            ++r->descriptor_writes;block_touched=1;
+            ++r->descriptor_writes;
             offset+=ArmSmmu4KBlockBytes;
             continue;
         }
@@ -718,7 +789,8 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
         const uint64_t l2entry=a->mapping[l2page*512+l2slot];
         if((l2entry&3u)==1u) {
-            status=split_block_live(a,&shape,va,l2page,l2slot,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+            status=split_block_live(a,&shape,va,l2page,l2slot,visibility,io,cb,context->asid,budget,r);
+            if(status!=ArmSmmu4KSuccess)goto poisoned;
             block_touched=1;
         } else if(l2entry!=((l2entry&PA_MASK)|3u)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
         size_t index;
@@ -731,65 +803,14 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             const uint64_t span_base=va&~(ArmSmmu4KBlockBytes-1);
             for(unsigned k=gb;k<gb+16;++k)if(k!=leaf && t[k] && (t[k]&ArmSmmu4KContiguous)) {
                 t[k]&=~ArmSmmu4KContiguous;++r->descriptor_writes;
-                if(!find(changes,change_count,span_base+(uint64_t)k*PAGE))hint_touched=1;
+                if(!find(changes,change_count,span_base+(uint64_t)k*PAGE))++siblings;
             }
         }
         if(t[leaf]) {t[leaf]=0;++r->descriptor_writes;}
         offset+=PAGE;
     }
-    /* Sorted changes reach table pages in order, so each changed level-3 page is published once; then the level-2 tables whose
-     * block entry changed or was split (child published before parent). */
-    size_t last_page=SIZE_MAX;
-    struct leaf_cursor publishes={0};
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
-        const uint64_t va=changes[i].iova+offset;
-        if(map && range_block_at(&changes[i],va)) {offset+=ArmSmmu4KBlockBytes;continue;}
-        size_t index;
-        status=leaf_index(a,&shape,va,&publishes,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
-        size_t page=index/512;
-        if(page!=last_page) {
-            if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
-            ++r->published_pages;last_page=page;
-        }
-        offset+=PAGE;
-    }
-    size_t last_l2=SIZE_MAX;
-    for(size_t i=0;i<change_count;++i) {
-        const ArmSmmu4KRange *ch=&changes[i];
-        if(map) {
-            for(uint64_t offset=0;offset<ch->bytes;) {
-                const uint64_t va=ch->iova+offset;
-                if(range_block_at(ch,va)) {
-                    size_t l2page=0;unsigned l2slot=0;
-                    if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
-                    if(l2page!=last_l2) {
-                        if(visibility->publish_table_page(visibility->cookie,a->mapping+l2page*512,4096)) {
-                            status=ArmSmmu4KIoError;goto poisoned;
-                        }
-                        ++r->published_pages;last_l2=l2page;
-                    }
-                    offset+=ArmSmmu4KBlockBytes;
-                } else offset+=PAGE;
-            }
-        } else {
-            uint64_t b=ch->iova&~(ArmSmmu4KBlockBytes-1);
-            const uint64_t span=(ch->iova-b)+ch->bytes;
-            for(uint64_t off=0;off<span;) {
-                if(expected_block(before,count,0,0,0,b)) {
-                    size_t l2page=0;unsigned l2slot=0;
-                    if(!live_l2_slot(a,&shape,b,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
-                    if(l2page!=last_l2) {
-                        if(visibility->publish_table_page(visibility->cookie,a->mapping+l2page*512,4096)) {
-                            status=ArmSmmu4KIoError;goto poisoned;
-                        }
-                        ++r->published_pages;last_l2=l2page;
-                    }
-                }
-                if(span-off<=ArmSmmu4KBlockBytes)break;
-                off+=ArmSmmu4KBlockBytes;b+=ArmSmmu4KBlockBytes;
-            }
-        }
-    }
+    status=publish_changes(a,&shape,visibility,changes,change_count,map,r);
+    if(status!=ArmSmmu4KSuccess)goto poisoned;
     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
      * io-pgtable maps without one). The unmap invalidates the ASID before it reports the translation removed. */
     if(observed) {
@@ -799,11 +820,14 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         /* Up to ArmSmmu4KTlbPageLimit pages are dropped one by one and the rest of the ASID's translations stay cached; a bigger
          * unmap invalidates the ASID (i568: 3622 unmaps each emptied the GPU's TLB). A changed block descriptor or cleared
          * sibling hint needs the all-levels TLBIVA (+0x600): TLBIVAL (+0x620) is leaf-only and would leave a block entry. */
-        status=changed<=ArmSmmu4KTlbPageLimit?
-            ((block_touched||hint_touched)?
-                ArmSmmu4KSyncContextTlbPagesAll(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
-                ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization)):
-            ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
+        if(changed+siblings>ArmSmmu4KTlbPageLimit)
+            status=ArmSmmu4KSyncContextTlb(io,cb,context->asid,0,budget,&r->synchronization);
+        else if(siblings)
+            status=sync_hinted(io,cb,context->asid,before,count,changes,change_count,budget,&r->synchronization);
+        else if(block_touched)
+            status=ArmSmmu4KSyncContextTlbPagesAll(io,cb,context->asid,changes,change_count,budget,&r->synchronization);
+        else
+            status=ArmSmmu4KSyncContextTlbPages(io,cb,context->asid,changes,change_count,budget,&r->synchronization);
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(whole) {

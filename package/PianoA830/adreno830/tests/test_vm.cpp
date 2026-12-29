@@ -7,6 +7,7 @@
  * windows; the coherent table walk of M10; poisoning keeps every reference and FAULTs the streams. No hardware is touched. */
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
+#include "SmmuSplitTrace.h"
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoMeter.h"
 #include <atomic>
@@ -732,10 +733,17 @@ static void liveBlockCases()
           ArmSmmu4KLiveAudit(&s.arena,&s.state,&full,1,&result)==ArmSmmu4KSuccess);
     const uint64_t page=4096,hole=base+3*page;
     const ArmSmmu4KRange one={hole,physical+3*page,page,3,0,2};
-    model.tlbival.clear();model.tlbiva.clear();
-    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,&full,1,&one,0,1000,&result)==
-          ArmSmmu4KSuccess && result.published_pages==2 && model.tlbival.empty() && model.tlbiva.size()==1 &&
-          model.tlbiva[0]==((UINT64_C(1)<<48)|(hole>>12)) && s.state.tables.leaf_pages==511);
+    auto publish=[](void *cookie,volatile uint64_t *table,size_t bytes) {
+        CHECK(bytes==4096);
+        static_cast<SmmuSplitTrace *>(cookie)->publish(table);
+        return 0;
+    };
+    SmmuSplitTrace trace(s.arena.mapping+512+1,base);
+    ArmSmmu4KLiveVisibility traced{&trace,publish};
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&trace.io,0,&s.context,&traced,&full,1,&one,0,1000,&result)==
+          ArmSmmu4KSuccess && result.published_pages==4 && trace.phase==SmmuSplitTrace::Table &&
+          trace.polls==2 && trace.after.size()==16 && s.state.tables.leaf_pages==511);
+    for(unsigned i=0;i<16;++i)CHECK(trace.after[i]==((UINT64_C(1)<<48)|((base>>12)+i)));
     CHECK((s.arena.mapping[512+1]&3u)==3u);
     const volatile uint64_t *leaves=s.arena.mapping+2*512;
     for(unsigned i=0;i<512;++i) {
@@ -750,6 +758,39 @@ static void liveBlockCases()
     CHECK(ArmSmmu4KLiveUpdateContextBatch(&tableIo,0,&s.context,&region,nullptr,0,&s.visibility,rest,2,0,1000,&result)==
           ArmSmmu4KSuccess && s.state.tables.leaf_pages==0 && model.tlbival.size()==511 && model.tlbiva.empty() &&
           ArmSmmu4KLiveAudit(&s.arena,&s.state,nullptr,0,&result)==ArmSmmu4KSuccess);
+    /* Exercise ordinary hinted leaves without a block invalidation to mask missing sibling VAs. Two holes
+     * share the first group, and the last change crosses a group boundary with an untouched group in between. */
+    const auto range=[&](unsigned first,unsigned pages,unsigned permissions=3) {
+        return ArmSmmu4KRange{base+first*page,physical+first*page,pages*page,permissions,0,2};
+    };
+    const ArmSmmu4KRange hinted=range(0,64),holes[]={range(3,1),range(9,1),range(47,2)};
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,nullptr,0,&hinted,1,1000,&result)==
+          ArmSmmu4KSuccess);
+    region.ranges=&hinted;region.count=1;
+    model.tlbival.clear();model.tlbiva.clear();
+    const unsigned asids=model.tlbiasid;
+    CHECK(ArmSmmu4KLiveUpdateContextBatch(&tableIo,0,&s.context,&region,nullptr,0,&s.visibility,holes,3,0,1000,&result)==
+          ArmSmmu4KSuccess && result.translation_removed && model.tlbival.empty() && model.tlbiva.size()==48 &&
+          model.tlbiasid==asids);
+    for(unsigned i=0;i<48;++i)CHECK(model.tlbiva[i]==((UINT64_C(1)<<48)|((base>>12)+i+(i<16?0:16))));
+    const ArmSmmu4KRange kept[]={range(0,3),range(4,5),range(10,37),range(49,15)},ro=range(3,1,1);
+    CHECK(ArmSmmu4KLiveAudit(&s.arena,&s.state,kept,4,&result)==ArmSmmu4KSuccess);
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,kept,4,&ro,1,1000,&result)==
+          ArmSmmu4KSuccess);
+    const ArmSmmu4KRange remapped[]={kept[0],ro,kept[1],kept[2],kept[3]};
+    CHECK(ArmSmmu4KLiveAudit(&s.arena,&s.state,remapped,5,&result)==ArmSmmu4KSuccess);
+    region.ranges=remapped;region.count=5;
+    CHECK(ArmSmmu4KLiveUpdateContextBatch(&tableIo,0,&s.context,&region,nullptr,0,&s.visibility,remapped,5,0,1000,&result)==
+          ArmSmmu4KSuccess && !s.state.tables.leaf_pages);
+
+    /* A failed break must never link the child, tear down a leaf or report that resources can be reused. */
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,nullptr,0,&full,1,1000,&result)==
+          ArmSmmu4KSuccess);
+    SmmuSplitTrace timeout(s.arena.mapping+512+1,base);
+    traced.cookie=&timeout;timeout.stuck=true;
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&timeout.io,0,&s.context,&traced,&full,1,&one,0,4,&result)==
+          ArmSmmu4KTimeout && s.state.poisoned && !*timeout.slot && timeout.polls==4 && timeout.phase==SmmuSplitTrace::Poll &&
+          result.must_retain_resources && !result.translation_removed && !result.complete && (leaves[3]&ArmSmmu4KContiguous));
     CHECK(!object.release());
     release(s);
     fixture.mode=savedMode;fixture.next_physical=savedNext;
