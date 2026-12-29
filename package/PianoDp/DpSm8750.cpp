@@ -354,6 +354,22 @@ bool DpSm8750::release(DpResource r)
   auto &j = journals_[unsigned(r)];
   if (r == DpResource::LinkClocks && pixelUpdate_) return false;
   if (j.count && !dispOn()) return false;
+  if (r == DpResource::LinkClocks && linkClocked()) {
+    // msm/dp dp_ctrl.c (msm_dp_ctrl_off_link, line 2319): REG_DP_SW_RESET needs the DP link clocks
+    // running so the link-clock domain resets before ctrl_link and ctrl_link_iface halt.
+    const uint32_t auxCtrl = read(kDpAux + kAuxCtrl);
+    const bool preserveAux = auxCtrl != UINT32_MAX && (auxCtrl & 1u);
+    const uint32_t auxTimeout = preserveAux ? read(kDpAux + kAuxTimeoutCount) : 0;
+    const uint32_t auxLimits = preserveAux ? read(kDpAux + kAuxLimits) : 0;
+    const uint32_t auxIrq = preserveAux ? read(kDpAhb + kAhbIntrStatus) : 0;
+    if (!pulseDpReset(j, kDpAhb + kAhbSwReset, 1)) return false;
+    if (preserveAux) {
+      if (auxTimeout != UINT32_MAX) write(kDpAux + kAuxTimeoutCount, auxTimeout);
+      if (auxLimits != UINT32_MAX) write(kDpAux + kAuxLimits, auxLimits);
+      write(kDpAux + kAuxCtrl, auxCtrl);
+      if (auxIrq != UINT32_MAX) write(kDpAhb + kAhbIntrStatus, auxIrq & 0x24924924u);
+    }
+  }
   if (!restore(j)) return false;
   if (r == DpResource::AuxClocks && mmcxAttempted_) {
     if (!io_.voteMmcx(io_.mmio.context, false)) return false;
