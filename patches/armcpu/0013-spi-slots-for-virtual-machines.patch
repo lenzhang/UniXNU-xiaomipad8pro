@@ -1,0 +1,76 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -260,10 +260,13 @@
+ // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER, affinity routing is on),
+ // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
+ // An SPI without a handler is counted and disabled instead of being acknowledged forever.
+-#define ARMCPU_SPI_SLOTS 24
++// 24 lines of the drivers; a virtual machine's: the resource manager's two and one for each of eight vCPUs; two spare. More of them, and
++// the text of armcpu_irq_lines_format could outgrow its 4096 bytes.
++#define ARMCPU_SPI_SLOTS 36
+ struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
+ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+-static uint32_t gSpiRoutes[1024];
++static uint64_t gSpiRoutes[1024];   // of an INTID, a bit for each of its slots
++static_assert (ARMCPU_SPI_SLOTS <= 64, "a slot is a bit of gSpiRoutes");
+ static volatile uint32_t gSpiUsed = 0;
+ static uint64_t gBootAffinity = 0;
+ static bool gPianoIrqAffinity = false;
+@@ -401,10 +404,10 @@
+ {
+   bool handled = false;
+   if (intid < 32 || intid >= 1024) { return false; }
+-  uint32_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
+-  const uint32_t first = routes ? __builtin_ctz (routes) : 0;
++  uint64_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
++  const uint32_t first = routes ? __builtin_ctzll (routes) : 0;
+   while (routes) {
+-    const uint32_t slot = __builtin_ctz (routes); routes &= routes - 1;
++    const uint32_t slot = __builtin_ctzll (routes); routes &= routes - 1;
+     ArmCpuSpi &spi = gSpi[slot];
+     spi.count = spi.count + 1;
+     spi.handler (spi.context); handled = true;
+@@ -978,8 +981,9 @@
+   }
+   const uint32_t slots = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   for (uint32_t slot = 0; slot < slots && used < size - 1; ++slot) {
+-    const uint32_t intid = gSpi[slot].id, routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
+-    if (routes == 0 || static_cast<uint32_t> (__builtin_ctz (routes)) != slot) { continue; }   // a further handler of a line above
++    const uint32_t intid = gSpi[slot].id;
++    const uint64_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
++    if (routes == 0 || static_cast<uint32_t> (__builtin_ctzll (routes)) != slot) { continue; }   // a further handler of a line above
+     const ArmCpuSpiGuard &line = gSpiGuard[slot];
+     static const char *const owners[] = {"-", "driver", "guard", "driver+guard"};
+     snprintf (buffer + used, size - used, "irq %u n=%llu storms=%llu deaf=%llu next_ms=%u off=%s\n", intid,
+@@ -1208,7 +1212,7 @@
+   gSpi[used] = {intid, handler, context, 0};
+   gSpiGuard[used].off = kSpiOffDriver;
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+-  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
++  __atomic_fetch_or (&gSpiRoutes[intid], 1ULL << used, __ATOMIC_RELEASE);
+   __asm__ volatile ("dsb sy" ::: "memory");
+   if (!masked) { SpiOwnerHeld held; spiOwnerChange (used, 0, kSpiOffDriver); }
+   if (readback != nullptr) {
+@@ -1270,7 +1274,7 @@
+   else {
+     gSpi[used] = {intid, handler, context, 0};
+     __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+-    __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
++    __atomic_fetch_or (&gSpiRoutes[intid], 1ULL << used, __ATOMIC_RELEASE);
+   }
+   IOLockUnlock (lock); return result;
+ }
+@@ -1281,10 +1285,10 @@
+ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+ {
+   if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
+-  const uint32_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
++  const uint64_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
+   if (!routes) { return kIOReturnNotFound; }
+   SpiOwnerHeld held;
+-  spiOwnerChange (__builtin_ctz (routes), masked ? kSpiOffDriver : 0, masked ? 0 : kSpiOffDriver);
++  spiOwnerChange (__builtin_ctzll (routes), masked ? kSpiOffDriver : 0, masked ? 0 : kSpiOffDriver);
+   return kIOReturnSuccess;
+ }
+ 

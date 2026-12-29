@@ -311,7 +311,7 @@ int main() {
 
     def run_storm(self, name, text, main):
         lines = re.search(r'^extern "C" size_t armcpu_irq_lines_format .*?^}', text, re.DOTALL | re.MULTILINE)
-        spi = re.search(r'^#define ARMCPU_SPI_SLOTS 24\n.*?^static bool spiDispatch .*?^}', text, re.DOTALL | re.MULTILINE).group()
+        spi = re.search(r'^#define ARMCPU_SPI_SLOTS \d+\n.*?^static bool spiDispatch .*?^}', text, re.DOTALL | re.MULTILINE).group()
         owners = re.search(r'^// Readback after configuration.*?^extern "C" uint64_t armcpu_spi_count .*?^}', text,
                            re.DOTALL | re.MULTILINE).group()
         code = (spi + '\n' + owners).replace('__asm__ volatile ("dsb sy" ::: "memory");',
@@ -520,7 +520,9 @@ int main() {
 """)
 
     def test_irq_lines_name_the_storm(self):
-        """machdep.armcpu_irq_lines (0012): one read names the line; the text fits the sysctl's 4096 bytes at every counter's end."""
+        """machdep.armcpu_irq_lines (0012): one read names the line; the text fits the sysctl's 4096 bytes with every slot used
+        and every count that the tablet can reach (0013): 2^48 interrupts take 53 years at the 167,000 a second of a storm, and 2^32
+        storms over a year, as each ends in a pause of 10 ms or more."""
         self.run_storm('lines', self.text, """
 static bool has(const char *text, const char *line) { return strstr(text, line) != nullptr; }
 int main() {
@@ -543,16 +545,16 @@ int main() {
   assert(has(text, "irq 332 n=0 storms=0 deaf=0 next_ms=10 off=driver\\n"));
   assert(has(text, "irq 265 n=1") && strstr(strstr(text, "irq 265") + 1, "irq 265") == nullptr);
   assert(has(text, " none=1\\n") && has(text, "cpu7 spi=0 timer=0 ipi=0 none=0\\n") && !has(text, "unhandled"));
-  // Every counter at its end and every slot used.
+  // Every slot used, and every counter as far as it gets.
   for (unsigned n = 0; n < 8; ++n) {
-    armcpu_core_spi[n] = armcpu_core_empty[n] = UINT64_MAX;
+    armcpu_core_spi[n] = armcpu_core_empty[n] = 1ull << 48;
     armcpu_core_timer[n] = armcpu_core_sgi[n] = UINT32_MAX;
   }
   while (armcpu_spi_attach(1000 - gSpiUsed, false, stuck, nullptr, nullptr, nullptr) == kIOReturnSuccess) {}
   for (unsigned slot = 0; slot < ARMCPU_SPI_SLOTS; ++slot) {
-    gSpi[slot].count = UINT64_MAX;
-    gSpiGuard[slot].storms = UINT64_MAX;
-    gSpiGuard[slot].deaf = UINT64_MAX;
+    gSpi[slot].count = 1ull << 48;
+    gSpiGuard[slot].storms = UINT32_MAX;
+    gSpiGuard[slot].deaf = UINT32_MAX;
     gSpiGuard[slot].level = kStormDoublings;
     gSpiGuard[slot].off = 3;
   }
