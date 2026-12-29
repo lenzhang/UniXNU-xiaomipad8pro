@@ -48,10 +48,13 @@ ALLOWED_IDS = {
 #   yzddmr6/onepluspad-2pro-macos tools/apple_aea.py at d3fd1db2a4f42b64acdaab2bb072695a539c533d.
 #   package/PianoDp/gpl-2.0-only/: the DisplayPort stream arithmetic and sound registers (owner rule 2026-12-22: sister code copied with its
 #   header); origin yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpStreamMath.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+#   package/PianoPower/gpl-2.0-only/PumpWalk.h: the PPS start walk (same owner rule); origin yzddmr6/onepluspad-2pro-macos
+#   drivers/board/erhai/pump/PumpSession.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 PATH_IDS = {
     'package/PianoDp/gpl-2.0-only/DpSoundLink.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpStreamMath.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpTransport.h': 'GPL-2.0-only',
+    'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
 }
 HEAD_BYTES = 4096
