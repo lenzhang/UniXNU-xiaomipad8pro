@@ -207,7 +207,8 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     version = f'{release.version}-{mark}'
     folder = f'{menu_config.PAYLOADS}/v-{version}'
     own = adopted.arguments if adopted else kernel_arguments(Window(**record['store']), known)
-    shipped = [*own, 'piano-version=' + version, 'piano-userland=' + userland_seed.digest(apply.read_bytes())]
+    # First: kern.bootargs, where macOS's piano-update reads them, ends after 1023 bytes.
+    shipped = ['piano-version=' + version, 'piano-userland=' + userland_seed.digest(apply.read_bytes()), *own]
     menu, line = release.menu(folder, ' '.join(shipped))
     keep = adopted.added if adopted else ()
     words, tail = boot_args.fit(line.split(), menu_config.MACOS, extra_tail_keys=keep)
