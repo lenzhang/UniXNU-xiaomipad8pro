@@ -185,3 +185,10 @@ Emergency battery reserve (BSD-2-Clause-Patent)
 yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 drivers/soc/power/PowerValues.h, PowerSourceMap.h, PowerSource.cpp, ErhaiPower.cpp
 and tests. See NOTICE-full-critical-1227.md for exact revisions and adaptations.
+ChargeHistory.h, the completed-charge hooks and publication in PianoPower.cpp,
+tests/full_history_host.cpp and tests/full_history_replay.py adapt
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+drivers/soc/power/{ChargeFacts.h,ChargeModel.h,ChargeSupply.h,ErhaiPower.cpp,tests/charge.cpp}.
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+See LICENSE.full-history-1227 and NOTICE.full-history-1227.md for terms, revisions and changes.
+Piano uses the MCA packed PPS reply and SC8541 ADC under the existing policy worker.

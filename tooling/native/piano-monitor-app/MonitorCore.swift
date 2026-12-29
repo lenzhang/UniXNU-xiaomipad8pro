@@ -49,6 +49,7 @@ struct BatteryState {
   var external: Bool?
   var charging: Bool?
   var path: String?
+  var lastCharge: String?
   var watts: Double? {          // V x A, negative = discharging
     guard let v = voltageMv, let a = instantMa else { return nil }
     return v * a / 1e6
@@ -100,6 +101,43 @@ struct Sample {
 }
 
 enum MonitorParse {
+  // PianoLastCharge is a sibling of PianoCharge. The two peaks can be from different samples.
+  static func lastCharge(_ d: [String: Any]) -> String {
+    func number(_ key: String) -> UInt64? { (d[key] as? NSNumber)?.uint64Value }
+    func value(_ key: String) -> String { number(key).map(String.init) ?? "–" }
+    func watts(_ key: String) -> String {
+      number(key).map { String(format: "%.2f W", Double($0) / 1000) } ?? "–"
+    }
+    func label(_ key: String, _ names: [String]) -> String {
+      guard let i = number(key), i < UInt64(names.count) else { return value(key) }
+      return names[Int(i)]
+    }
+    let path = label("Path", ["Base", "Fixed PD", "Serial pump", "PPS", "QC"])
+    let reason = label("PathReason", ["In use", "Offline", "Non-PD", "List unavailable", "No fixed PDO",
+      "Backoff", "Cell limit", "No input limit", "Pump declined", "Pump backoff", "Pump blocked",
+      "Pump fault", "Pump done", "No APDO", "PPS exhausted"])
+    let protocolName = d["Protocol"] as? String ?? "–"
+    var lines = ["#\(value("Completion")) · \(value("DurationMS")) ms · \(path)",
+                 "Peak input \(watts("PeakMW")) · net \(watts("PeakNetBatteryMW"))",
+                 "Net peak mode \(protocolName) · \(value("Samples")) samples"]
+    if d["PathReason"] != nil { lines.append("Last reason · \(reason)") }
+    if (number("PPSLimitMA") ?? 0) > 0 {
+      lines.append("PPS \(value("PPSMinMV"))–\(value("PPSMaxMV")) mV · \(value("PPSLimitMA")) mA")
+    }
+    if (number("PPSMV") ?? 0) > 0 {
+      lines.append("Accepted \(value("PPSMV")) mV · \(value("PPSMA")) mA")
+    }
+    if let data = d["SourcePDOs"] as? Data, data.count >= 4 {
+      let words = data.withUnsafeBytes { bytes in
+        stride(from: 0, through: bytes.count - 4, by: 4).map {
+          String(format: "%08x", UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: UInt32.self)))
+        }
+      }
+      lines.append("PDOs " + words.joined(separator: " "))
+    }
+    return lines.joined(separator: "\n")
+  }
+
   /* key=value tokenizer; a bare "cN" selects the cluster; '|' sections are skipped over */
   static func cpufreqState(_ s: String) -> (clusters: [Cluster], skinMC: Double?, chargerMw: Double?,
                                             socPct: Double?, battMC: Double?, battValid: Bool,
@@ -264,11 +302,14 @@ enum MonitorRead {
     var parent: io_registry_entry_t = 0
     guard IORegistryEntryGetParentEntry(batt, kIOServicePlane, &parent) == kIOReturnSuccess else { return b }
     defer { IOObjectRelease(parent) }
-    if let pd = dict(parent), let charge = pd["PianoCharge"] as? [String: Any] {
-      b.inputMw = charge["InputMW"] as? Double ?? (charge["InputMW"] as? Int).map(Double.init)
-      b.ibusMa = charge["IBUS"] as? Double ?? (charge["IBUS"] as? Int).map(Double.init)
-      b.vbusMv = charge["VBUS"] as? Double ?? (charge["VBUS"] as? Int).map(Double.init)
-      if b.path == nil { b.path = charge["ChargePathName"] as? String }
+    if let pd = dict(parent) {
+      if let last = pd["PianoLastCharge"] as? [String: Any] { b.lastCharge = MonitorParse.lastCharge(last) }
+      if let charge = pd["PianoCharge"] as? [String: Any] {
+        b.inputMw = charge["InputMW"] as? Double ?? (charge["InputMW"] as? Int).map(Double.init)
+        b.ibusMa = charge["IBUS"] as? Double ?? (charge["IBUS"] as? Int).map(Double.init)
+        b.vbusMv = charge["VBUS"] as? Double ?? (charge["VBUS"] as? Int).map(Double.init)
+        if b.path == nil { b.path = charge["ChargePathName"] as? String }
+      }
     }
     return b
   }
@@ -679,6 +720,17 @@ enum MonitorSelfTest {
       print("\(ok ? "PASS" : "FAIL") \(what)")
       if !ok { fail += 1 }
     }
+
+    let last = MonitorParse.lastCharge([
+      "Completion": 2, "DurationMS": 47300, "Samples": 4, "Protocol": "PPS pump",
+      "PeakMW": 17600, "PeakNetBatteryMW": 9200, "Path": 3, "PathReason": 9,
+      "PPSMinMV": 3300, "PPSMaxMV": 11000, "PPSLimitMA": 3000, "PPSMV": 8800, "PPSMA": 2000,
+      "SourcePDOs": Data([0x2c, 0x91, 1, 0, 0x3c, 0x21, 0xdc, 0xc0])])
+    expect(last.contains("#2 · 47300 ms · PPS") && last.contains("PPS pump · 4 samples"), "history identity")
+    expect(last.contains("17.60 W · net 9.20 W") && last.contains("Pump backoff"), "history peaks and reason")
+    expect(last.contains("3300–11000 mV · 3000 mA") && last.contains("8800 mV · 2000 mA"), "history grant and ACK")
+    expect(last.contains("0001912c c0dc213c"), "history PDO order")
+    expect(MonitorParse.lastCharge(["PeakMW": 2500]).contains("2.50 W · net –"), "history without gauges")
 
     if let txt = read("cpufreq-sample1.txt") {
       let c = MonitorParse.cpufreqState(txt)

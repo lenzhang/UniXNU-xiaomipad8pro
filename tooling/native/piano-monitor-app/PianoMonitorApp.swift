@@ -138,6 +138,10 @@ struct PopoverView: View {
             Text(b.inputDetail)
             Text("电池 / Battery").font(.caption).bold()
             Text(b.batteryDetail)
+            if let last = b.lastCharge {
+              Text("上次充电 / Last charge").font(.caption).bold()
+              Text(last)
+            }
           }
           .font(.system(size: 11, design: .monospaced))
           .fixedSize(horizontal: false, vertical: true)

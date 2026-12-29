@@ -102,7 +102,7 @@ static void fill_charge_dict(struct monitor_battery *b, CFDictionaryRef charge)
   }
 }
 
-static int read_battery_live(struct monitor_battery *b)
+static int read_battery_live(struct monitor_battery *b, CFDictionaryRef *last)
 {
   io_iterator_t it = 0;
   if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"), &it)
@@ -122,6 +122,8 @@ static int read_battery_live(struct monitor_battery *b)
     if (IORegistryEntryCreateCFProperties(parent, &pp, kCFAllocatorDefault, 0) == kIOReturnSuccess && pp) {
       const CFDictionaryRef charge = (CFDictionaryRef)CFDictionaryGetValue(pp, CFSTR("PianoCharge"));
       if (charge && CFGetTypeID(charge) == CFDictionaryGetTypeID()) fill_charge_dict(b, charge);
+      CFDictionaryRef history = CFDictionaryGetValue(pp, CFSTR("PianoLastCharge"));
+      if (history && CFGetTypeID(history) == CFDictionaryGetTypeID()) *last = CFRetain(history);
       CFRelease(pp);
     }
     IOObjectRelease(parent);
@@ -143,6 +145,43 @@ static void json_str(const char *s)
   putchar('"');
 }
 
+/* Completion belongs to the previous physical source, including while a new one is live. */
+static void print_last_charge(CFDictionaryRef d, int json)
+{
+  char protocol[64] = "";
+  long long n;
+  cf_str(d, "Protocol", protocol, sizeof protocol);
+  if (!json) {
+    printf(" | last %s", protocol);
+    if (cf_i64(d, "DurationMS", &n)) printf(" %lld ms", n);
+    if (cf_i64(d, "PeakMW", &n)) printf(" peak in %.2f W", n / 1000.0);
+    if (cf_i64(d, "PeakNetBatteryMW", &n)) printf(" peak net %.2f W", n / 1000.0);
+    return;
+  }
+  printf(",\"last_charge\":{\"protocol\":");
+  json_str(protocol);
+  static const struct { const char *key, *name; } fields[] = {
+    {"Completion", "completion"}, {"DurationMS", "duration_ms"}, {"Samples", "samples"},
+    {"PeakMW", "peak_input_mw"}, {"PeakNetBatteryMW", "peak_net_battery_mw"},
+    {"Path", "path"}, {"PathReason", "path_reason"}, {"PPSMinMV", "pps_min_mv"},
+    {"PPSMaxMV", "pps_max_mv"}, {"PPSLimitMA", "pps_limit_ma"}, {"PPSMV", "pps_mv"}, {"PPSMA", "pps_ma"}
+  };
+  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i)
+    if (cf_i64(d, fields[i].key, &n)) printf(",\"%s\":%lld", fields[i].name, n);
+  CFDataRef data = CFDictionaryGetValue(d, CFSTR("SourcePDOs"));
+  if (data && CFGetTypeID(data) == CFDataGetTypeID()) {
+    printf(",\"source_pdos\":[");
+    const UInt8 *p = CFDataGetBytePtr(data);
+    for (CFIndex i = 0; i < CFDataGetLength(data) / 4; ++i) {
+      uint32_t word;
+      memcpy(&word, p + 4 * i, sizeof word);
+      printf("%s%u", i ? "," : "", CFSwapInt32LittleToHost(word));
+    }
+    printf("]");
+  }
+  printf("}");
+}
+
 static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
 {
   char cputxt[4096] = "", gputxt[320] = "", policytxt[1400] = "";
@@ -162,8 +201,9 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
 
   struct monitor_battery batt;
   memset(&batt, 0, sizeof batt);
+  CFDictionaryRef last = NULL;
   if (force_ireg) batt = *force_ireg;
-  else read_battery_live(&batt);
+  else read_battery_live(&batt, &last);
 
   const double battery_w = monitor_battery_watts(&batt);
   const double pack_w = monitor_pack_watts(&batt);
@@ -198,6 +238,7 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
     if (isfinite(sys_w)) printf(" | sys ~%.1f W", sys_w == 0 ? 0.0 : sys_w);
     else printf(" | sys -");
     if (qual607 >= 0) printf(" | q607 %d", qual607);
+    if (last) { print_last_charge(last, 0); CFRelease(last); }
     printf("\n");
     if (show_policy && have_policy) printf("policy: %s\n", policytxt);
     return 0;
@@ -249,6 +290,7 @@ static int sample(int json, int show_policy, struct monitor_battery *force_ireg)
   else printf(",\"charging\":null");
   if (isfinite(sys_w)) printf(",\"sys_w\":%.2f", sys_w); else printf(",\"sys_w\":null");
   printf("}");
+  if (last) { print_last_charge(last, 1); CFRelease(last); }
   if (have_policy) { printf(",\"policy\":"); json_str(policytxt); }
   printf("}\n");
   return 0;

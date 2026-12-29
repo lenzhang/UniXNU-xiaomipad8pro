@@ -66,8 +66,8 @@ if "supply" in sys.argv[2:]:
 if "charge" in sys.argv[2:]:
     power = (tree / "package/PianoPower/PianoPower.cpp").read_text()
     assert 'setProperty("PianoLastCharge"' in power, 'no completed session survives reconnect'
-    start = power.index("struct ChargeHistory {")
-    code = power[start:power.index("\n};", start) + 3]
+    header = tree / "package/PianoPower/ChargeHistory.h"
+    code = f'#include "{header.resolve()}"\nusing pianopower::ChargeHistory;\n'
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp)
         (path / "session.inc").write_text(code)

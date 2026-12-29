@@ -24,6 +24,7 @@
 #include "ChargePumpMca.h"
 #include "ChargeMipps.h"
 #include "ChargeLink.h"
+#include "ChargeHistory.h"
 #include "GaugeAlerts.h"
 #include "UsbcObservation.h"
 #include "UsbcRelay.h"

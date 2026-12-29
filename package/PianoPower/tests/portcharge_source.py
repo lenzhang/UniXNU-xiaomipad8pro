@@ -24,7 +24,7 @@ def function(name, optional=False):
 
 
 (out / "portcharge_types.inc").write_text(
-    between("struct ChargeHistory {", "\n};") + between("struct SourcePower {", "SourcePower gSourcePower;") +
+    between("struct SourcePower {", "SourcePower gSourcePower;") +
     between("struct CpSession {", "constexpr size_t kPumpText", False) +
     between('extern "C" uint32_t piano_power_offer_poll(void)', "\n}\n"))
 logged = re.search(r"^static bool panLogged.*$", source, re.M)
