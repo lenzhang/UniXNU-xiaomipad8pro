@@ -592,6 +592,9 @@ class PianoDpu : public IOService {
 
 OSDefineMetaClassAndStructors(PianoDpu, IOService)
 
+#ifndef kIOClientPrivilegeConsoleUser
+#define kIOClientPrivilegeConsoleUser "console"   // xnu IOKitKeysPrivate.h, not in the kext headers (as PianoTouch.cpp)
+#endif
 #include "penrate/PenClient.h"
 
 IOService *PianoDpu::probe(IOService *provider, SInt32 *score)
