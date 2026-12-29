@@ -340,6 +340,7 @@ public:
     /* What the GPU bank's leaves send to this page is read from it and never written (partially resident regions): the two address registers,
      * then the bit in ACTLR, as Linux's qcom_adreno_smmu_set_prr_addr() and _bit(). restore() repeats it. kIOReturnUnsupported: the bit reads 0. */
     IOReturn discardPage(uint64_t physical);
+    bool discardIntact() const;
     /* The injected programmer of NativeAdrenoSmmuContext; streams map to A830SmmuStream {slot, bank, sid}. */
     const NativeAdrenoSmmuProgrammer *programmer();
     /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL (including the

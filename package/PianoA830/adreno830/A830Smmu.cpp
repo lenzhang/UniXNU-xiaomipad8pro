@@ -940,6 +940,10 @@ bool A830Smmu::routesIntact()
     }
     /* The stream and TTBR can survive without the write-discard region. Keep
      * the SPIs masked and require a full restore if either part was lost. */
+    return discardIntact();
+}
+bool A830Smmu::discardIntact() const
+{
     return !discarded_ || verifyDiscard(discarded_)==kIOReturnSuccess;
 }
 IOReturn A830Smmu::verifyDiscard(uint64_t physical) const

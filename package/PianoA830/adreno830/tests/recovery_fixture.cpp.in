@@ -132,6 +132,7 @@ struct World {
         ops.lastSubmitted=[](void *c) {return self(c).rig.submit->line().lastSubmitted()+self(c).rig.cp.rings.submitted();};
         ops.retired=[](void *c) {return self(c).rig.submit->line().lowWater()+self(c).rig.cp.rings.retired();};
         if(cx) {
+            ops.discardIntact=[](void *c) {return self(c).cx->smmu.discardIntact();};
             ops.prepareCxCollapse=[](void *) {return gOps.hit("prepareCxCollapse");};
             ops.cxPowerOff=[](void *c,uint32_t *warnings) {
                 SmmuCx &cx=*self(c).cx;
@@ -149,8 +150,10 @@ struct World {
             };
             ops.smmuRestore=[](void *c) {
                 SmmuCx &cx=*self(c).cx;
-                cx.irq.deliverPending(710);cx.irq.deliverPending(712);   /* must ignore the cold registers */
-                CHECK(!cx.smmu.irqCount(0) && !cx.smmu.irqCount(2));
+                if(gOps.count("cxPowerOn")) {
+                    cx.irq.deliverPending(710);cx.irq.deliverPending(712);   /* must ignore the cold registers */
+                    CHECK(!cx.smmu.irqCount(0) && !cx.smmu.irqCount(2));
+                }
                 return opSmmu(nullptr)?kIOReturnIOError:cx.smmu.restore();
             };
         }
@@ -516,11 +519,8 @@ void kernelClient()
     }
 }
 
-/* The GMU does not stop, so CX goes off and on: both SMMU banks come back, their faults are told once, and only the hung job is lost. */
-void coldRestart()
+void initSmmu(SmmuCx *cx)
 {
-    auto cx=std::make_unique<SmmuCx>();
-    World w(cx.get());
     cx->model.boot(50);
     auto config=A830SmmuBoardConfig(cx->model,cx->irq,&adreno830_status);
     A830Smmu &smmu=cx->smmu;
@@ -529,6 +529,43 @@ void coldRestart()
         const ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,uint64_t(route.cb+1)<<48|0x9a000000,0};
         CHECK(!smmu.claimStream(route) && !smmu.programContext(route.cb,image,0x303,0,nullptr) && !smmu.routeStream(route));
     }
+}
+
+/* CX stays clocked in both paths. Exercise the real PRR reads and replay,
+ * including a persistent read fault that prevents a verified restart. */
+void retainedDiscard()
+{
+    for(bool recovery:{false,true})for(uint32_t reg:{A830SmmuModel::cb(0)+4,0x6008u,0x600cu})for(bool unreadable:{false,true}) {
+        auto cx=std::make_unique<SmmuCx>();
+        World w(cx.get());
+        initSmmu(cx.get());
+        CHECK(!cx->smmu.discardPage(0x89a400000));
+        if(!recovery) {
+            World::shading(false);
+            CHECK(!gPower.enterSlumber(A830SlumberCxKeep));
+        }
+        if(unreadable)cx->model.unreadable=reg;
+        else cx->model.at(reg)^=reg==A830SmmuModel::cb(0)+4?0x20u:0x1000u;
+        gOps.during=[&](const std::string &name) {
+            if(name=="gmuStart" || name=="cpStart")CHECK(cx->smmu.discardIntact());
+        };
+        const IOReturn result=recovery?gRecovery.recover(A830FaultGmu,0):gPower.wake(A830WakeExplicit);
+        CHECK(!gOps.count("cxPowerOn") && gOps.count("smmuRestore")==1);
+        if(unreadable) {
+            CHECK(result && !gOps.count("gmuStart") && !gOps.count("cpStart") && gPower.phase()!=A830PowerActive);
+        } else {
+            CHECK(!result && gOps.lastArgs.cxLost && gOps.count("cpStart")==1 && cx->smmu.discardIntact());
+        }
+    }
+}
+
+/* The GMU does not stop, so CX goes off and on: both SMMU banks come back, their faults are told once, and only the hung job is lost. */
+void coldRestart()
+{
+    auto cx=std::make_unique<SmmuCx>();
+    World w(cx.get());
+    initSmmu(cx.get());
+    A830Smmu &smmu=cx->smmu;
     const uint32_t done=w.job(WS,0,1);
     w.rig.cp.run();
     w.rig.hangAt(2);
@@ -618,6 +655,7 @@ int main()
     sharedPages();
     kernelClient();
     coldRestart();
+    retainedDiscard();
     capped();
     rolloverAndSleep();
     std::printf("PASS: a fault through the recovery, the publish shell and four rings: one queue pays, nobody for a lost doorbell or a shader of 8 s, a program "

@@ -125,6 +125,8 @@ struct A830PowerOps {
      * cold boot test for A7xx/A8xx). The entry's own reading (Sm8750GpuOffCxStillOn) cannot see a collapse of the whole
      * CX rail during a system sleep that came after it. May be null (no such reading: the entry's verdict stands). */
     bool (*cxLostFound)(void *context)=nullptr;
+    /* With CX already on, verify the sparse write-discard page before restarting the GPU. */
+    bool (*discardIntact)(void *context)=nullptr;
 };
 
 struct A830IfpcResidency {

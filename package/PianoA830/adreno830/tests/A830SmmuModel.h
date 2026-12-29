@@ -23,6 +23,7 @@ struct A830SmmuModel {
     bool powered=true,sgfsr_write_ignored=true,sacr_write_ignored=false,tlb_stuck=false;
     uint32_t sctlr_ignored[Banks]{};
     unsigned tlb_busy=2;
+    size_t unreadable=Bytes;
     /* observation */
     unsigned aborts=0,violations=0,tlbiasid=0,tlbiall=0,tlbsync=0,writes=0,reads=0;
     std::vector<uint64_t> tlbival,tlbiva;
@@ -42,7 +43,7 @@ struct A830SmmuModel {
     /* Boot state: seed drives the random context banks (every boot differs, ARCHITECTURE 4.5.1). */
     void boot(uint32_t seed,uint32_t sgfsr=0,bool cache_lock=false)
     {
-        powered=true;
+        powered=true;unreadable=Bytes;
         std::memset(r,0,sizeof r);
         on_read32=nullptr;on_read_cookie=nullptr;
         aborts=violations=tlbiasid=tlbiall=tlbsync=writes=reads=0;tlbival.clear();tlbiva.clear();s2cr_writes.clear();
@@ -71,6 +72,7 @@ struct A830SmmuModel {
         A830SmmuModel *m=static_cast<A830SmmuModel *>(cookie);
         MODEL_CHECK(m->powered && offset%4==0 && offset<Bytes && value);
         ++m->reads;
+        if(offset==m->unreadable)return 1;
         if(m->on_read32)m->on_read32(m->on_read_cookie,offset);
         const int bank=m->bankOf(uint32_t(offset));
         if(bank>=0 && (offset&0xFFF)==0x7F4) {
