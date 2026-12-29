@@ -11,6 +11,7 @@
 // therefore make no unit of their own.
 #include "anemil.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -23,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "anecache.h"
 #include "anegraph_internal.h"
 
 enum { kRank = 8, kMaxText = 64 << 20, kMaxDepth = 32, kMaxOps = 100000, kMaxBuilt = 400000 };
@@ -1764,10 +1766,118 @@ static int with_model(const char *model_mil, const AGOpeners *openers, void (*wo
     return rc;
 }
 
+// ---- the graph cache's digest: model.mil, the weight files it names, and the compiled program's tensors
+
+static void digest_u64(CC_SHA256_CTX *c, uint64_t v)
+{
+    unsigned char b[8];
+    for (int i = 0; i < 8; i++) b[i] = (unsigned char)(v >> (8 * i));
+    CC_SHA256_Update(c, b, sizeof b);
+}
+
+static int open_named(const AGOpeners *openers, const char *bundle, const char *rel)
+{
+    if (openers && openers->model) return openers->model(openers->ctx, bundle, rel);
+    char path[2100];
+    if (snprintf(path, sizeof path, "%s/%s", bundle, rel) >= (int)sizeof path) return -1;
+    return open(path, O_RDONLY | O_NONBLOCK);
+}
+
+// SHA-256 of a fixed label, the model.mil's bytes, each weight file's path and bytes (in the text's order), and the
+// procedure's descriptors. 0, or -1 when a file the model names cannot be read.
+static int mil_digest(const char *model_mil, const AHWProgram *program, const AGOpeners *openers, unsigned char out[32])
+{
+    const char *slash = model_mil ? strrchr(model_mil, '/') : NULL;
+    char bundle[1100];
+    if (!slash || slash == model_mil || snprintf(bundle, sizeof bundle, "%.*s", (int)(slash - model_mil), model_mil) >= (int)sizeof bundle) return -1;
+    const int fd = open_named(openers, bundle, slash + 1);
+    struct stat st;
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 1 || st.st_size > kMaxText) { close(fd); return -1; }
+    char *text = malloc((size_t)st.st_size + 1);
+    if (!text || pread(fd, text, (size_t)st.st_size, 0) != st.st_size) { free(text); close(fd); return -1; }
+    close(fd);
+    text[st.st_size] = 0;
+    CC_SHA256_CTX c;
+    CC_SHA256_Init(&c);
+    static const char label[] = "piano-ane-mil-graph 1\n";
+    CC_SHA256_Update(&c, label, sizeof label - 1);
+    digest_u64(&c, (uint64_t)st.st_size);
+    CC_SHA256_Update(&c, text, (CC_LONG)st.st_size);
+    static const char mark[] = "\"@model_path/";
+    const size_t ml = sizeof mark - 1;
+    char seen[16][1024];
+    int n_seen = 0, rc = 0;
+    const char *end_text = text + st.st_size;
+    for (const char *p = text; rc == 0 && p < end_text;) {
+        const char *found = memmem(p, (size_t)(end_text - p), mark, ml);
+        if (!found) break;
+        const char *start = found + ml, *end = memchr(start, '"', (size_t)(end_text - start));
+        p = found + 1;
+        if (!end) continue;
+        const size_t rl = (size_t)(end - start);
+        if (rl < 1 || rl >= sizeof seen[0]) { rc = -1; break; }
+        int dup = 0;
+        for (int i = 0; i < n_seen && !dup; i++) dup = strlen(seen[i]) == rl && !memcmp(seen[i], start, rl);
+        if (dup) continue;
+        if (n_seen == (int)(sizeof seen / sizeof seen[0])) { rc = -1; break; }
+        memcpy(seen[n_seen], start, rl);
+        seen[n_seen][rl] = 0;
+        const int wfd = open_named(openers, bundle, seen[n_seen++]);
+        struct stat wst;
+        if (wfd < 0 || fstat(wfd, &wst) || !S_ISREG(wst.st_mode) || wst.st_size < 0) { if (wfd >= 0) close(wfd); rc = -1; break; }
+        digest_u64(&c, rl); CC_SHA256_Update(&c, seen[n_seen - 1], (CC_LONG)rl);
+        digest_u64(&c, (uint64_t)wst.st_size);
+        char buf[1 << 16];
+        for (off_t at = 0; at < wst.st_size && rc == 0;) {
+            const size_t want = (size_t)(wst.st_size - at) < sizeof buf ? (size_t)(wst.st_size - at) : sizeof buf;
+            const ssize_t k = pread(wfd, buf, want, at);
+            if (k <= 0) rc = -1; else { CC_SHA256_Update(&c, buf, (CC_LONG)k); at += k; }
+        }
+        close(wfd);
+    }
+    free(text);
+    if (rc) return -1;
+    const size_t pl = strlen(program->procedure);
+    digest_u64(&c, (uint64_t)pl); CC_SHA256_Update(&c, program->procedure, (CC_LONG)pl);
+    digest_u64(&c, (uint64_t)program->count);
+    for (int i = 0; i < program->count; i++) {
+        const AHWTensor *t = &program->t[i];
+        const size_t nl = strlen(t->name);
+        digest_u64(&c, (uint64_t)nl); CC_SHA256_Update(&c, t->name, (CC_LONG)nl);
+        digest_u64(&c, (uint64_t)t->output); digest_u64(&c, (uint64_t)t->type); digest_u64(&c, (uint64_t)t->interleave);
+        digest_u64(&c, (uint64_t)t->n); digest_u64(&c, (uint64_t)t->c); digest_u64(&c, (uint64_t)t->h); digest_u64(&c, (uint64_t)t->w);
+        digest_u64(&c, (uint64_t)t->batch); digest_u64(&c, (uint64_t)t->plane); digest_u64(&c, (uint64_t)t->row);
+    }
+    CC_SHA256_Final(out, &c);
+    return 0;
+}
+
 AGGraph *ag_load_mil(const char *model_mil, const AHWProgram *program, const AGOpeners *openers, char *err, size_t errlen)
 {
+    ACConfig cfg;
+    unsigned char d[32];
+    const int cache = openers && openers->cache_root;
+    const int have = cache && mil_digest(model_mil, program, openers, d) == 0;
+    if (cache) cfg = (ACConfig){.root = openers->cache_root, .version = openers->cache_version, .limit = openers->cache_limit};
+    if (have) {
+        size_t len = 0;
+        void *buf = acache_load(&cfg, "graph", d, &len);
+        if (buf) {
+            AGGraph *g = ag_unpack(buf, len);
+            if (g) { g->has_digest = 1; memcpy(g->digest, d, 32); g->from_cache = 1; return g; }
+        }
+    }
     AGGraph *g = NULL;
-    return with_model(model_mil, openers, build, program, &g, err, errlen) ? NULL : g;
+    if (with_model(model_mil, openers, build, program, &g, err, errlen)) return NULL;
+    if (have) {
+        g->has_digest = 1;
+        memcpy(g->digest, d, 32);
+        void *buf = NULL;
+        size_t len = 0;
+        if (!ag_pack(g, &buf, &len)) { acache_store(&cfg, "graph", d, buf, len); free(buf); }
+    }
+    return g;
 }
 
 // ---- the cut

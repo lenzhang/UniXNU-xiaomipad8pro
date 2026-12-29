@@ -12,17 +12,20 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:?usage: build-anehelper.sh OUT_DIR [installed|tools|helper|cpu|dsp]}" what="${2:-installed}"
 case $out in /*) ;; *) out="$PWD/$out" ;; esac
 rpc=../../fastrpc
-flags=(-arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -DACCELERATE_NEW_LAPACK ${ANEHELPER_DEFINES:-})
 cd "$here"
+# The cache's version stamp: a hash of every helper source and the skeleton's ABI header, so a new build's cache
+# folder never shares entries with an older one (anecache.h).
+version="$( { printf 'piano-ane-build 1\n'; for f in $(LC_ALL=C ls *.c *.h | LC_ALL=C sort); do printf '%s\0' "$f"; cat "$f"; done; cat ../dsp-skel/npu_skel_abi.h; } | shasum -a 256 | awk '{print $1}')"
+flags=(-arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -DACCELERATE_NEW_LAPACK "-DPIANO_ANE_BUILD_VERSION=\"$version\"" ${ANEHELPER_DEFINES:-})
 
 helper() {
     xcrun clang "${flags[@]}" -I ../../../../package/PianoAne -o "$1" anehelper_main.c anegate.c anecore.c anestore.c aneworker.c anecpu.c anecut.c aneport.c \
-        anereader.c anegraph_flat.c anegraph.c anemil.c anehwx.c -framework CoreFoundation -framework IOKit -lcompression
+        anereader.c anegraph_flat.c anegraph.c anemil.c anehwx.c anecache.c -framework CoreFoundation -framework IOKit -lcompression
 }
 cpu() { xcrun clang "${flags[@]}" -o "$1" anecpu_child.c -framework CoreFoundation -framework IOSurface; }
 # The port is linked in: the child needs no library of ours beside it.
 dsp() {
-    xcrun clang "${flags[@]}" -I ../dsp-skel -I $rpc/include -I $rpc/src -o "$1" anedsp_child.c anenpu.c aneprobe.c anegraph_cpu.c anegraph_flat.c \
+    xcrun clang "${flags[@]}" -I ../dsp-skel -I $rpc/include -I $rpc/src -o "$1" anedsp_child.c anenpu.c aneprobe.c anegraph_cpu.c anegraph_flat.c anecache.c \
         $rpc/src/remote_darwin.c $rpc/src/rpcmem_darwin.c $rpc/src/transport_ioconnect.c -framework Accelerate -framework CoreFoundation -framework IOKit
 }
 sign() { codesign -s - -f "$@" 2>/dev/null; }
@@ -37,7 +40,7 @@ installed)
 tools)
     mkdir -p "$out"
     # The plain executor, for comparisons: the helper answers no request with it.
-    xcrun clang "${flags[@]}" -o "$out/anegraph_run" tests/anegraph_run.c anegraph_cpu.c anegraph.c anemil.c anehwx.c -framework Accelerate -framework CoreFoundation
+    xcrun clang "${flags[@]}" -o "$out/anegraph_run" tests/anegraph_run.c anegraph_cpu.c anegraph.c anemil.c anehwx.c anecache.c -framework Accelerate -framework CoreFoundation
     xcrun clang -arch arm64 -fobjc-arc -O1 -Wall -o "$out/ane_client_probe" tests/ane_client_probe.m -framework Foundation -framework IOSurface
     # The coverage sweep: every network, Vision request and Core ML request path, engine against the system's CPU runtime.
     xcrun clang -arch arm64 -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=26.0 -o "$out/ane_sweep" tests/ane_sweep.m \

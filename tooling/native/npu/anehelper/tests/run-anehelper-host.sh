@@ -14,7 +14,7 @@ work="$(mktemp -d)"; trap 'rm -r "$work"' EXIT
 mkdir "$work/build"
 export ANEHELPER_TEST_BUILD="$work/build" PYTHONDONTWRITEBYTECODE=1
 # One suite first: its build is the one the others then find.
-suites=(test_anemil test_anecore test_anehelper_main test_aneinstalled test_anecpu test_anehostile test_anenpu test_anedsp:1/3 test_anedsp:2/3 test_anedsp:3/3 test_anemil_reference)
+suites=(test_anemil test_anecore test_anecache test_anehelper_main test_aneinstalled test_anecpu test_anehostile test_anenpu test_anedsp:1/3 test_anedsp:2/3 test_anedsp:3/3 test_anemil_reference)
 failed=0 void=""
 python3 test_anegraph_c.py "$@" || failed=1
 pids=()

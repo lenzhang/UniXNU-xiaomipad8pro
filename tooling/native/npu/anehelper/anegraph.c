@@ -369,17 +369,250 @@ static int build_constant(AGGraph *g, Unit *x, CFDictionaryRef d, char *err, siz
     return 0;
 }
 
+// ---- the disk cache's payload: the whole graph, pointerless
+
+enum { kPackMagic = 0x43504741, kPackVersion = 1 };       // "AGPC"
+typedef struct {
+    uint32_t magic, version, n_in, n_const, n_units, n_out, from_mil, has_digest;
+    char net_name[128];
+    unsigned char digest[32];
+} PackHead;
+
+typedef struct {
+    size_t ov, orow, oplane, irow, iplane, obytes, ibytes, iinter, names, units, blob, stride;
+} PackLay;
+
+static size_t pad8(size_t n) { return (n + 7) & ~(size_t)7; }
+
+static int layer(size_t *at, size_t bytes, size_t *off)
+{
+    if (*at > SIZE_MAX - bytes) return -1;
+    *off = *at;
+    *at = pad8(*at + bytes);
+    return 0;
+}
+
+static int pack_layout(int n_in, int n_const, int n_units, int n_out, PackLay *l)
+{
+    if (n_in < 0 || n_const < 0 || n_units < 0 || n_out < 0) return -1;
+    const size_t total = (size_t)n_in + (size_t)n_const + (size_t)n_units;
+    l->stride = pad8(sizeof(Unit) + 5 * sizeof(uint64_t));
+    size_t at = pad8(sizeof(PackHead));
+    if (layer(&at, (size_t)n_out * sizeof(int), &l->ov) || layer(&at, (size_t)n_out * sizeof(long long), &l->orow) ||
+        layer(&at, (size_t)n_out * sizeof(long long), &l->oplane) || layer(&at, (size_t)n_in * sizeof(long long), &l->irow) ||
+        layer(&at, (size_t)n_in * sizeof(long long), &l->iplane) || layer(&at, (size_t)n_out * sizeof(int), &l->obytes) ||
+        layer(&at, (size_t)n_in * sizeof(int), &l->ibytes) || layer(&at, (size_t)n_in * sizeof(int), &l->iinter) ||
+        layer(&at, (size_t)n_out * sizeof(uint64_t), &l->names)) return -1;
+    if (total > 1u << 24 || total > SIZE_MAX / l->stride) return -1;
+    l->units = at;
+    if (at > SIZE_MAX - total * l->stride) return -1;
+    at = pad8(at + total * l->stride);
+    l->blob = at;
+    return 0;
+}
+
+// Bytes behind pointer k of a unit: 0 name, 1 data, 2 kernel, 3 scale, 4 bias. -1 on a bad shape.
+static int blob_bytes(const Unit *u, int k, size_t *out)
+{
+    *out = 0;
+    if (k == 0) return 0;
+    if (k == 1) {
+        if (u->c < 0 || u->h < 0 || u->w < 0) return -1;
+        *out = (size_t)u->c * (size_t)u->h * (size_t)u->w * sizeof(float);
+        return 0;
+    }
+    if (k == 2) {
+        if (u->c < 0 || u->cin < 0 || u->kh < 0 || u->kw < 0 || u->groups <= 0 || u->cin % u->groups) return -1;
+        *out = (size_t)u->c * (size_t)(u->cin / u->groups) * (size_t)u->kh * (size_t)u->kw * sizeof(float);
+        return 0;
+    }
+    if (u->c < 0) return -1;
+    *out = (size_t)u->c * sizeof(float);
+    return 0;
+}
+
+static void *ptr_of(Unit *u, int k)
+{
+    return k == 0 ? (void *)u->name : k == 1 ? (void *)u->data : k == 2 ? (void *)u->kernel : k == 3 ? (void *)u->scale : (void *)u->bias;
+}
+static void set_ptr(Unit *u, int k, void *p)
+{
+    if (k == 0) u->name = p; else if (k == 1) u->data = p; else if (k == 2) u->kernel = p; else if (k == 3) u->scale = p; else u->bias = p;
+}
+
+int ag_pack(const AGGraph *g, void **out, size_t *len)
+{
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (!g || !out || !len) return -1;
+    PackLay l;
+    if (pack_layout(g->n_in, g->n_const, g->n_units, g->n_out, &l)) return -1;
+    const size_t total = (size_t)g->n_in + (size_t)g->n_const + (size_t)g->n_units;
+    size_t blob_total = 0;
+    for (int i = 0; i < g->n_out; i++) if (g->out_name && g->out_name[i]) {
+        const size_t n = strlen(g->out_name[i]) + 1;
+        if (blob_total > SIZE_MAX - n - 8) return -1;
+        blob_total = pad8(blob_total + n);
+    }
+    for (size_t i = 0; i < total; i++) for (int k = 0; k < 5; k++) {
+        const void *p = ptr_of(&g->v[i], k);
+        if (!p) continue;
+        size_t bytes = 0;
+        if (k == 0) bytes = strlen((const char *)p) + 1;
+        else if (blob_bytes(&g->v[i], k, &bytes)) return -1;
+        if (blob_total > SIZE_MAX - bytes - 8) return -1;
+        blob_total = pad8(blob_total + bytes);
+    }
+    if (l.blob > SIZE_MAX - blob_total) return -1;
+    const size_t whole = l.blob + blob_total;
+    uint8_t *p = calloc(1, whole);
+    if (!p) return -1;
+    PackHead h;
+    memset(&h, 0, sizeof h);
+    h.magic = kPackMagic; h.version = kPackVersion; h.n_in = (uint32_t)g->n_in; h.n_const = (uint32_t)g->n_const; h.n_units = (uint32_t)g->n_units;
+    h.n_out = (uint32_t)g->n_out; h.from_mil = (uint32_t)g->from_mil; h.has_digest = (uint32_t)!!g->has_digest;
+    memcpy(h.net_name, g->net_name, sizeof h.net_name);
+    memcpy(h.digest, g->digest, sizeof h.digest);
+    memcpy(p, &h, sizeof h);
+    if (g->n_out) {
+        if (!g->out_value || !g->out_row || !g->out_plane || !g->out_bytes || !g->out_name) { free(p); return -1; }
+        memcpy(p + l.ov, g->out_value, (size_t)g->n_out * sizeof(int));
+        memcpy(p + l.orow, g->out_row, (size_t)g->n_out * sizeof(long long));
+        memcpy(p + l.oplane, g->out_plane, (size_t)g->n_out * sizeof(long long));
+        memcpy(p + l.obytes, g->out_bytes, (size_t)g->n_out * sizeof(int));
+    }
+    if (g->n_in) {
+        if (!g->in_row || !g->in_plane || !g->in_bytes || !g->in_interleave) { free(p); return -1; }
+        memcpy(p + l.irow, g->in_row, (size_t)g->n_in * sizeof(long long));
+        memcpy(p + l.iplane, g->in_plane, (size_t)g->n_in * sizeof(long long));
+        memcpy(p + l.ibytes, g->in_bytes, (size_t)g->n_in * sizeof(int));
+        memcpy(p + l.iinter, g->in_interleave, (size_t)g->n_in * sizeof(int));
+    }
+    size_t cur = l.blob;
+    for (int i = 0; i < g->n_out; i++) {
+        const char *s = g->out_name[i];
+        uint64_t off = 0;
+        if (s) {
+            const size_t n = strlen(s) + 1;
+            if (cur > SIZE_MAX - n) { free(p); return -1; }
+            off = cur; memcpy(p + cur, s, n); cur = pad8(cur + n);
+        }
+        memcpy(p + l.names + (size_t)i * sizeof off, &off, sizeof off);
+    }
+    for (size_t i = 0; i < total; i++) {
+        Unit u = g->v[i];
+        u.name = NULL; u.data = NULL; u.kernel = NULL; u.scale = NULL; u.bias = NULL;
+        uint8_t *rec = p + l.units + i * l.stride;
+        memcpy(rec, &u, sizeof u);
+        for (int k = 0; k < 5; k++) {
+            const void *src = ptr_of(&g->v[i], k);
+            uint64_t off = 0;
+            if (src) {
+                size_t bytes = 0;
+                if (k == 0) bytes = strlen((const char *)src) + 1;
+                else if (blob_bytes(&g->v[i], k, &bytes)) { free(p); return -1; }
+                if (cur > SIZE_MAX - bytes) { free(p); return -1; }
+                off = cur; memcpy(p + cur, src, bytes); cur = pad8(cur + bytes);
+            }
+            memcpy(rec + sizeof(Unit) + (size_t)k * sizeof off, &off, sizeof off);
+        }
+    }
+    *out = p; *len = whole;
+    return 0;
+}
+
+AGGraph *ag_unpack(void *block, size_t len)
+{
+    PackHead h;
+    PackLay l;
+    AGGraph *g = NULL;
+    uint8_t *p = block;
+    int made_names = 0;
+    if (!p || len < sizeof(PackHead)) goto bad;
+    memcpy(&h, p, sizeof h);
+    if (h.magic != kPackMagic || h.version != kPackVersion || h.n_in > (1u << 16) || h.n_out > (1u << 16) || h.n_const > (1u << 24) || h.n_units > (1u << 24)) goto bad;
+    if ((uint64_t)h.n_in + h.n_const + h.n_units > (1u << 24)) goto bad;
+    if (pack_layout((int)h.n_in, (int)h.n_const, (int)h.n_units, (int)h.n_out, &l) || l.blob > len) goto bad;
+    const size_t total = (size_t)h.n_in + h.n_const + h.n_units;
+    if (!(g = calloc(1, sizeof *g))) goto bad;
+    g->n_in = (int)h.n_in; g->n_const = (int)h.n_const; g->n_units = (int)h.n_units; g->n_out = (int)h.n_out;
+    g->from_mil = (int)(h.from_mil != 0); g->has_digest = (int)(h.has_digest != 0);
+    memcpy(g->net_name, h.net_name, sizeof g->net_name);
+    g->net_name[sizeof g->net_name - 1] = 0;
+    memcpy(g->digest, h.digest, sizeof g->digest);
+    const size_t nin = (size_t)g->n_in ? (size_t)g->n_in : 1, nout = (size_t)g->n_out ? (size_t)g->n_out : 1, nval = total ? total : 1;
+    g->v = calloc(nval, sizeof *g->v); g->out_value = calloc(nout, sizeof *g->out_value);
+    g->out_name = calloc(nout, sizeof *g->out_name); g->out_row = calloc(nout, sizeof *g->out_row); g->out_plane = calloc(nout, sizeof *g->out_plane);
+    g->out_bytes = calloc(nout, sizeof *g->out_bytes); g->in_row = calloc(nin, sizeof *g->in_row); g->in_plane = calloc(nin, sizeof *g->in_plane);
+    g->in_bytes = calloc(nin, sizeof *g->in_bytes); g->in_interleave = calloc(nin, sizeof *g->in_interleave);
+    if (!g->v || !g->out_value || !g->out_name || !g->out_row || !g->out_plane || !g->out_bytes || !g->in_row || !g->in_plane || !g->in_bytes || !g->in_interleave) goto bad;
+    if (g->n_out) {
+        memcpy(g->out_value, p + l.ov, (size_t)g->n_out * sizeof(int));
+        memcpy(g->out_row, p + l.orow, (size_t)g->n_out * sizeof(long long));
+        memcpy(g->out_plane, p + l.oplane, (size_t)g->n_out * sizeof(long long));
+        memcpy(g->out_bytes, p + l.obytes, (size_t)g->n_out * sizeof(int));
+    }
+    if (g->n_in) {
+        memcpy(g->in_row, p + l.irow, (size_t)g->n_in * sizeof(long long));
+        memcpy(g->in_plane, p + l.iplane, (size_t)g->n_in * sizeof(long long));
+        memcpy(g->in_bytes, p + l.ibytes, (size_t)g->n_in * sizeof(int));
+        memcpy(g->in_interleave, p + l.iinter, (size_t)g->n_in * sizeof(int));
+    }
+    for (int i = 0; i < g->n_out; i++) {
+        uint64_t off;
+        memcpy(&off, p + l.names + (size_t)i * sizeof off, sizeof off);
+        if (!off) continue;
+        if (off < l.blob || off >= len || (off & 7) || !memchr(p + off, 0, len - (size_t)off)) goto bad;
+        if (!(g->out_name[i] = strdup((const char *)p + off))) goto bad;
+        made_names++;
+    }
+    for (size_t i = 0; i < total; i++) {
+        Unit *u = &g->v[i];
+        const uint8_t *rec = p + l.units + i * l.stride;
+        memcpy(u, rec, sizeof *u);
+        u->name = NULL; u->data = NULL; u->kernel = NULL; u->scale = NULL; u->bias = NULL;
+        if (u->kind < -2 || u->kind > kNorm || u->n_in < 0 || u->n_in > kMaxInputs || u->c < 0 || u->h < 0 || u->w < 0) goto bad;
+        if ((uint64_t)u->c * u->h * u->w > (uint64_t)kMaxElems) goto bad;
+        for (int k = 0; k < u->n_in; k++) if (u->in[k] < 0 || (size_t)u->in[k] >= total) goto bad;
+        if (u->kind == kConv && (u->groups <= 0 || u->cin < 0 || u->kh < 0 || u->kw < 0 || u->cin % u->groups)) goto bad;
+        for (int k = 0; k < 5; k++) {
+            uint64_t off;
+            memcpy(&off, rec + sizeof(Unit) + (size_t)k * sizeof off, sizeof off);
+            if (!off) continue;
+            if (k == 0) {
+                if (off < l.blob || off >= len || (off & 7) || !memchr(p + off, 0, len - (size_t)off)) goto bad;
+                u->name = (char *)(p + off);
+                continue;
+            }
+            size_t bytes = 0;
+            if (blob_bytes(u, k, &bytes) || !bytes || off < l.blob || (off & 7) || off > len || bytes > len - (size_t)off) goto bad;
+            set_ptr(u, k, p + off);
+        }
+    }
+    for (int i = 0; i < g->n_out; i++) if (g->out_value[i] < 0 || (size_t)g->out_value[i] >= total) goto bad;
+    g->packed = block;
+    return g;
+bad:
+    if (g) {
+        for (int i = 0; i < made_names && g->out_name; i++) free(g->out_name[i]);
+        free(g->out_name); free(g->out_value); free(g->out_row); free(g->out_plane); free(g->out_bytes);
+        free(g->in_row); free(g->in_plane); free(g->in_bytes); free(g->in_interleave); free(g->v); free(g);
+    }
+    free(block);
+    return NULL;
+}
+
 void ag_free(AGGraph *g)
 {
     if (!g) return;
     const int total = g->n_in + g->n_const + g->n_units;
-    for (int i = 0; g->v && i < total; i++) {
+    for (int i = 0; g->v && !g->packed && i < total; i++) {
         free(g->v[i].name); free(g->v[i].kernel); free(g->v[i].scale); free(g->v[i].bias); free(g->v[i].data);
     }
     for (int i = 0; g->out_name && i < g->n_out; i++) free(g->out_name[i]);
     for (int i = 0; i < g->n_wf; i++) if (g->wf[i].base) munmap(g->wf[i].base, g->wf[i].size);
     free(g->v); free(g->out_value); free(g->out_name); free(g->out_row); free(g->out_plane); free(g->in_row); free(g->in_plane); free(g->in_bytes); free(g->in_interleave);
-    free(g->out_bytes); free(g);
+    free(g->out_bytes); free(g->packed); free(g);
 }
 
 // The file of that base name next to the graph; else the absolute path the graph names (a model's own weight file,
@@ -529,3 +762,4 @@ AGPort ag_output(const AGGraph *g, int i)
     return (AGPort){g->out_name[i], x->c, x->h, x->w, g->out_row[i], g->out_plane[i], g->out_bytes[i], 1};
 }
 int ag_is_mil(const AGGraph *g) { return g->from_mil; }
+int ag_from_cache(const AGGraph *g) { return g && g->from_cache; }

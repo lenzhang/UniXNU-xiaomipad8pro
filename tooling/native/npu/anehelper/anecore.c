@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "aneabi.h"
+#include "anecache.h"
 #include "anecpu.h"
 #include "anegraph.h"
 #include "anegraph_flat.h"
@@ -145,6 +146,7 @@ typedef struct {
     char key[130], folder[1700], name[128];
     ASRights rights;
     ASOpened opened;
+    ASConfig store;
     AGGraph *graph;
     char because[200];
 } Translating;
@@ -165,6 +167,7 @@ struct AHCore {
     Work *work;
     uint64_t next_handle;
     char trace_dir[512];
+    char cache_path[1100];           // <store>/cache, the persistent compiled-graph and packed-plan cache
     unsigned trace_left, trace_seq;
     int tracing;                     // the number of the call being handled, 0 = not traced
     struct { uint64_t id, callback, refcon; } client[kMaxClients];   // an application's completion target, from its open
@@ -263,6 +266,11 @@ AHCore *ah_create(const AHTransport *t, const ASConfig *store, const AHChildren 
     c->dsp_limit = children->dsp_limit_s > 0 ? children->dsp_limit_s : 3;
     c->cpu_limit = children->cpu_limit_s > 0 ? children->cpu_limit_s : 10;
     if (ac_root(store, root, sizeof root)) { say(c, "store folder %s cannot be made", store->store_root); free(c); return NULL; }
+    snprintf(c->cache_path, sizeof c->cache_path, "%s/cache", store->store_root);
+    {
+        const ACConfig cc = {.root = c->cache_path, .version = store->cache_version, .limit = store->cache_limit};
+        (void)acache_maint(&cc);                 // a new build's first start drops the old version's entries
+    }
     if (!(c->reader = ar_create())) { say(c, "no thread to read files"); free(c); return NULL; }
     clean_store(c);
     static const char *const plain[] = {"HOME=/var/empty", "PATH=/usr/bin:/bin", NULL};
@@ -281,6 +289,8 @@ AHCore *ah_create(const AHTransport *t, const ASConfig *store, const AHChildren 
             // a second one within 30 s of it starts the child again, so a client that asks more rarely leaves the DSP asleep.
             // After a loss the first request past the retry delay starts it (never the clock alone).
             w.idle_s = 30;
+            w.args[0] = c->cache_path;
+            w.args[1] = store->cache_version ? store->cache_version : acache_default_version();
         } else {
             w.args[0] = root;
             w.confined = w.on_demand = w.patient = 1;
@@ -424,8 +434,9 @@ static AGGraph *read_configuration(const char *entry, const char *name, const AG
 static void read_program(ARJob *job)
 {
     Reading *r = (Reading *)job;
-    const AGOpeners openers = {as_open_weights, as_open_model, &r->client.rights};
-    char entry[1700], err[200] = "", net[1100] = "";
+    char cache[1100], entry[1700], err[200] = "", net[1100] = "";
+    snprintf(cache, sizeof cache, "%s/cache", r->store.store_root);
+    const AGOpeners openers = {as_open_weights, as_open_model, &r->client.rights, cache, r->store.cache_version, r->store.cache_limit};
     as_hold(r->cache_id);
     const int how = as_resolve(&r->store, r->cache_id, &r->client, entry, sizeof entry, r->source, sizeof r->source, err, sizeof err);
     if (how == 1) {
@@ -523,7 +534,9 @@ static void add_dsp(AHCore *c, Program *p, Route *rt, int k)
 static void read_one(ARJob *job)
 {
     Translating *t = (Translating *)job;
-    const AGOpeners openers = {as_open_weights, as_open_model, &t->rights};
+    char cache[1100];
+    snprintf(cache, sizeof cache, "%s/cache", t->store.store_root);
+    const AGOpeners openers = {as_open_weights, as_open_model, &t->rights, cache, t->store.cache_version, t->store.cache_limit};
     t->graph = read_configuration(t->folder, t->name, &openers, t->because, sizeof t->because);
 }
 static void drop_translating(ARJob *job) { Translating *t = (Translating *)job; ag_free(t->graph); free(t); }
@@ -552,7 +565,7 @@ static void translate(AHCore *c, Program *p, int k)
     if (!t) return;
     if (held >= kMostGraphs) drop_graph(&p->proc[oldest]);
     t->job = (ARJob){.key = t->key, .work = read_one, .drop = drop_translating};
-    t->p = p; t->proc = k; t->rights = p->rights; t->rights.opened = &t->opened;
+    t->p = p; t->proc = k; t->rights = p->rights; t->rights.opened = &t->opened; t->store = c->store;
     memcpy(t->key, p->entry, sizeof t->key);
     snprintf(t->folder, sizeof t->folder, "%s", p->folder);
     snprintf(t->name, sizeof t->name, "%s", p->ports.proc[k].name);
@@ -566,6 +579,7 @@ static void have_translated(AHCore *c, Translating *t)
 {
     Program *p = t->p;
     Procedure *q = &p->proc[t->proc];
+    if (t->graph) say(c, "graph cache id=%.16s proc=%d %s", c->route[p->route].cache_id, t->proc, ag_from_cache(t->graph) ? "hit" : "miss");
     if (t->opened.wrong) snprintf(q->because, sizeof q->because, "not translated: the identity its files were opened with");
     else if (!t->graph) memcpy(q->because, t->because, sizeof q->because);
     else if (p->handle) {
@@ -769,6 +783,7 @@ static void have_read(AHCore *c, Reading *r)
         snprintf(rt->compiled, sizeof rt->compiled, "%s", name ? name + 1 : r->program_file);
     }
     memcpy(rt->source, r->source, sizeof rt->source); memcpy(rt->because, r->because, sizeof rt->because); memcpy(reason, r->reason, sizeof reason);
+    if (r->graph) say(c, "graph cache id=%.16s proc=%d %s", rt->cache_id, r->folder[0] ? r->first : 0, ag_from_cache(r->graph) ? "hit" : "miss");
     // One line per create whose model files were opened: the identity the kernel reported for those opens, not the one asked
     // for. Another one than the client's is a refusal, whatever else was found.
     const ASOpened *o = &r->opened;

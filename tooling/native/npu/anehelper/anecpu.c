@@ -156,7 +156,7 @@ static int cut_older(const char *source, ASRights *rights, APProgram *p, Parts *
 
 static int cut_program(ASRights *rights, APProgram *p, Parts *x, char *why, size_t n)
 {
-    const AGOpeners openers = {as_open_weights, as_open_model, rights};
+    const AGOpeners openers = {.weights = as_open_weights, .model = as_open_model, .ctx = rights};
     ACText *t = &x->made[0].text;
     x->made[0].name = kACMilFile;
     FILE *f = open_memstream(&t->text, &t->len);

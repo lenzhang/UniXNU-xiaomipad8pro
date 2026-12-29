@@ -62,7 +62,8 @@ def refused_unit(net):
 
 
 class Served(unittest.TestCase):
-    layout, sim = core.Core.layout, core.Core.sim
+    layout, sim, read, served, ml_program = core.Core.layout, core.Core.sim, core.Core.read, core.Core.served, core.Core.ml_program
+    SHAPE = core.Core.SHAPE
 
     @classmethod
     def setUpClass(cls):
@@ -261,6 +262,95 @@ class Served(unittest.TestCase):
         for compute, total in times:
             self.assertTrue(200 <= float(compute) <= float(total), out)
         print("round trip with a small graph:", re.search(r"^rounds (.*)$", out, re.M).group(1))
+
+    def test_mil_program_cache_warm_hit_and_corruption(self):
+        """An ML Program's lowered graph and the DSP's compiled plan with packed weights persist: the next helper loads
+        both without rebuilding, yields the same digests, and a truncated entry rebuilds cleanly."""
+        with tempfile.TemporaryDirectory() as d:
+            cid = core.Core.flex_program(self, d, (8,))[0]
+            x = [0.25 * (i % 61) - 7 for i in range(8 * 8)]
+            env = {"ANECORE_SIM_DSP": self.product, "ANECORE_SIM_ROUNDS": str(ROUNDS), "ANECORE_SIM_SET": "dsp_limit_s=%g" % self.pace.limit(3),
+                   "ANECORE_SIM_PATIENCE": "%.0f" % self.pace.wait(120, 6)}
+            out = self.sim(d, cid, "ok", x, **env)
+            first = self.digests(out)
+            self.assertEqual(len(first), ROUNDS, out)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            self.assertIn("dsp cache: stored", out)
+            cache = Path(d) / "store" / "cache"
+            graphs, plans = list(cache.rglob("graph-*.bin")), list(cache.rglob("dsp-*.bin"))
+            self.assertEqual((len(graphs), len(plans)), (1, 1))
+            # warm hit: neither the lowered graph nor the packed plan is built again; the outputs are the same
+            out = self.sim(d, cid, "ok", x, **env)
+            self.assertEqual(self.digests(out), first)
+            self.assertIn("graph cache id=%.16s proc=0 hit" % cid, out)
+            self.assertIn("dsp cache: hit", out)
+            # truncated entries: misses, clean rebuilds, identical bytes, then hits again
+            for f in graphs + plans:
+                data = f.read_bytes()
+                f.write_bytes(data[:len(data) // 2])
+            out = self.sim(d, cid, "ok", x, **env)
+            self.assertEqual(self.digests(out), first)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            out = self.sim(d, cid, "ok", x, **env)
+            self.assertEqual(self.digests(out), first)
+            self.assertIn("dsp cache: hit", out)
+
+    def test_ml_program_graph_cache_version_and_digest(self):
+        """A cold ML Program graph and plan are persisted; a warm helper hits both; truncating the graph entry rebuilds
+        only it; a changed model.mil is a new digest; another build version evicts the old folder and rebuilds."""
+        x = [0.25 * i - 2 for i in range(24)]
+        with tempfile.TemporaryDirectory() as d:
+            cid, bundle = self.ml_program(d)
+            env = {"ANECORE_SIM_DSP": self.product, "ANECORE_SIM_SET": "dsp_limit_s=%g" % self.pace.limit(3),
+                   "ANECORE_SIM_PATIENCE": "%.0f" % self.pace.wait(120, 6)}
+            out = self.sim(d, cid, "ok", x, **env)
+            self.served(d, out, x)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            cold = (Path(d) / "out" / "y.f32").read_bytes()
+            cache = Path(d) / "store" / "cache"
+            graphs, plans = list(cache.rglob("graph-*.bin")), list(cache.rglob("dsp-*.bin"))
+            self.assertEqual((len(graphs), len(plans)), (1, 1))
+            self.assertRegex(graphs[0].name, r"^graph-[0-9a-f]{64}\.bin$")
+            self.assertEqual(list(cache.rglob("*.new")), [])
+            # warm hit: neither the graph nor the plan is rebuilt; the output bytes are the same
+            out = self.sim(d, cid, "ok", x, **env)
+            self.served(d, out, x)
+            self.assertIn("graph cache id=%.16s proc=0 hit" % cid, out)
+            self.assertIn("dsp cache: hit", out)
+            self.assertEqual((Path(d) / "out" / "y.f32").read_bytes(), cold)
+            # truncate only the graph entry: the graph is rebuilt, the plan still hits, output unchanged
+            data = graphs[0].read_bytes()
+            graphs[0].write_bytes(data[:len(data) // 2])
+            out = self.sim(d, cid, "ok", x, **env)
+            self.served(d, out, x)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: hit", out)
+            self.assertEqual((Path(d) / "out" / "y.f32").read_bytes(), cold)
+            # a changed model.mil is a new digest: misses, the new output; the old entries are not used
+            milp = bundle / "model.mil"
+            milp.write_text(milp.read_text().replace("mul(x = t, y = w)", "add(x = t, y = w)"))
+            out = self.sim(d, cid, "ok", x, **env)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            self.assertEqual(self.read(d, "y", 24), [v + (3 if i < 12 else 5) for i, v in enumerate(x)])
+            # another build version evicts the old folder and starts clean
+            out = self.sim(d, cid, "ok", x, ANECORE_SIM_CACHE_VERSION="another-build", **env)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            self.assertEqual(len([p for p in cache.iterdir() if p.is_dir()]), 1)
+            self.assertEqual(self.read(d, "y", 24), [v + (3 if i < 12 else 5) for i, v in enumerate(x)])
+            out = self.sim(d, cid, "ok", x, ANECORE_SIM_CACHE_VERSION="another-build", **env)
+            self.assertIn("graph cache id=%.16s proc=0 hit" % cid, out)
+            self.assertIn("dsp cache: hit", out)
+            # back to the build's version: the other folder was evicted, so a clean miss and rebuild
+            out = self.sim(d, cid, "ok", x, **env)
+            self.assertIn("graph cache id=%.16s proc=0 miss" % cid, out)
+            self.assertIn("dsp cache: miss", out)
+            self.assertEqual(len([p for p in cache.iterdir() if p.is_dir()]), 1)
+            self.assertEqual(self.read(d, "y", 24), [v + (3 if i < 12 else 5) for i, v in enumerate(x)])
 
     # ---- the session cannot open
 

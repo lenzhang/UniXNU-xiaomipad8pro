@@ -25,6 +25,12 @@ ANPlan *np_build(ANDevice *d, const AGGraph *g, int *no_memory, char *err, size_
 void np_free(ANPlan *p);
 size_t np_bytes(const ANPlan *p);            // DMA memory it holds
 int np_operations(const ANPlan *p);
+void np_ports(const ANPlan *p, int *n_in, int *n_out);
+
+// The compiled plan and its packed float16 weights, for the persistent disk cache (anecache.c). np_pack allocates *out
+// (free with free()); np_unpack builds a plan for d from it, or returns NULL with a reason (buf stays the caller's).
+int np_pack(const ANPlan *p, void **out, size_t *len);
+ANPlan *np_unpack(ANDevice *d, const void *buf, size_t len, char *err, size_t errlen);
 
 // inputs / outputs: float32 [C, H, W] per port, in the graph's order. The DSP computes in float16.
 // 0; kNPRefused: the skeleton refused the plan (the session is fine); kNPLost: the session is gone.

@@ -23,8 +23,10 @@ static double env_ms(const char *name)
 int main(int argc, char **argv)
 {
     (void)argv;
+    const int cpu = argc == 2;                    // the CPU child has the store folder as its one argument; the DSP has
+                                                  // its cache folder and build version
     const double build_ms = env_ms("ANE_CHILD_BUILD_MS");
-    const double run_ms = env_ms(argc > 1 ? "ANE_CHILD_CPU_MS" : "ANE_CHILD_DSP_MS");
+    const double run_ms = env_ms(cpu ? "ANE_CHILD_CPU_MS" : "ANE_CHILD_DSP_MS");
     void *out[kAWSlots] = {0};
     size_t out_bytes[kAWSlots] = {0};
     AWMessage m = {.kind = kAWUp, .result = kAWGood};
@@ -35,7 +37,7 @@ int main(int argc, char **argv)
         if (m.kind == kAWBuild) {
             ACJob *j = aw_map(&fds[0], m.job_bytes, PROT_READ | PROT_WRITE);
             if (!j) return 1;
-            if (argc > 1) {                       // the CPU child: its job is an ACJob, and its outputs take the input's shape
+            if (cpu) {                            // the CPU child: its job is an ACJob, and its outputs take the input's shape
                 if (!j->n_in) return 1;
                 for (uint32_t i = j->n_in; i < j->n_in + j->n_out; i++) memcpy(j->tensor[i].shape, j->tensor[0].shape, sizeof j->tensor[0].shape);
             }

@@ -10,6 +10,7 @@
 #define PIANO_ANE_INJECT "ANE_DSP_INJECT"          // the variable that asks for failures
 #endif
 #include "anechild.h"
+#include "anecache.h"
 #include "anegraph_flat.h"
 #include "anegraph_internal.h"
 #include "anenpu.h"
@@ -36,6 +37,7 @@ typedef struct {
 } Slot;
 
 static Slot g_slot[kAWSlots];
+static const char *g_cache_root, *g_cache_version;      // the helper's cache folder and build version, if given
 
 static void on_abort(int sig) { (void)sig; _exit(70); }      // a refusal by a library, not a crash of ours: no crash report
 static void say(const char *line) { fprintf(stderr, "dsp proof: %s\n", line); }
@@ -90,6 +92,31 @@ static uint32_t build(ANDevice *d, Slot *s, const AWMessage *q, int *fds, AWMess
     for (int i = 0; i <= g->n_out; i++) s->out_at[i] = ag_flat_port(g, 1, i);
     if (injected("build", "nomem")) { result = kAWNoMemory; snprintf(a->text, sizeof a->text, "injected"); goto done; }
     if (work(g) > kMostWork) { result = kAWRefused; snprintf(a->text, sizeof a->text, "too large to be checked: %.1f billion multiplications", work(g) / 1e9); goto done; }
+    ACConfig cc = {.root = g_cache_root, .version = g_cache_version};
+    unsigned char key[32];
+    const int cache = g_cache_root && g_cache_root[0];
+    if (cache) {
+        if (g->has_digest) memcpy(key, g->digest, 32); else acache_sha256(flat, (size_t)q->job_bytes, key);
+        size_t clen = 0;
+        void *cb = acache_load(&cc, "dsp", key, &clen);
+        if (cb) {
+            ANPlan *loaded = np_unpack(d, cb, clen, a->text, sizeof a->text);
+            int nin = -1, nout = -1;
+            if (loaded) np_ports(loaded, &nin, &nout);
+            free(cb);
+            if (loaded && nin == g->n_in && nout == g->n_out) {
+                s->m = loaded;
+                a->device_nodes = a->nodes = (uint32_t)np_operations(s->m);
+                a->bytes = np_bytes(s->m);
+                a->text[0] = 0;
+                result = kAWGood;
+                fprintf(stderr, "dsp cache: hit bytes=%llu ops=%d\n", (unsigned long long)a->bytes, a->device_nodes);
+                goto done;
+            }
+            if (loaded) np_free(loaded);
+        }
+        fprintf(stderr, "dsp cache: miss\n");
+    }
     s->m = np_build(d, g, &no_memory, a->text, sizeof a->text);
     if (!s->m) { result = no_memory ? kAWNoMemory : kAWRefused; goto done; }
     double worst;
@@ -99,6 +126,14 @@ static uint32_t build(ANDevice *d, Slot *s, const AWMessage *q, int *fds, AWMess
     a->bytes = np_bytes(s->m);
     a->text[0] = 0;
     result = kAWGood;
+    if (cache) {
+        void *packed = NULL;
+        size_t plen = 0;
+        if (!np_pack(s->m, &packed, &plen)) {
+            if (!acache_store(&cc, "dsp", key, packed, plen)) fprintf(stderr, "dsp cache: stored bytes=%zu\n", plen);
+            free(packed);
+        }
+    }
 done:
     ag_flat_close(g);
     if (flat) munmap(flat, (size_t)q->job_bytes);
@@ -120,6 +155,9 @@ static int probe(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
+    if (argc >= 2) g_cache_root = argv[1];              // the helper names its cache folder and build version
+    if (argc >= 3) g_cache_version = argv[2];
+    if (g_cache_root && g_cache_root[0]) { ACConfig cc = {.root = g_cache_root, .version = g_cache_version}; (void)acache_maint(&cc); }
     const int one = 1;
     if (setsockopt(kAWSocket, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) { fprintf(stderr, "piano-ane-dsp is started by piano-aned-helper\n"); return 2; }
     signal(SIGABRT, on_abort);

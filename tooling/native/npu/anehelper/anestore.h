@@ -17,6 +17,8 @@ typedef struct {
     int n_roots;
     const char *store_root;   // the helper's store, e.g. /private/var/piano/ane-store
     uint64_t limit;           // bytes it may hold (as_clean); 0: made from the size of its volume
+    const char *cache_version; // the disk cache's version (anecache.h); NULL: the helper build's
+    uint64_t cache_limit;     // bytes of cached graphs and plans; 0: kACacheDefaultLimit
 } ASConfig;
 
 // What the kernel said while the files of one create were opened (as_open_model): how many opens, how many of them under

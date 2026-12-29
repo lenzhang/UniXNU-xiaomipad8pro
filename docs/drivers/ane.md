@@ -274,6 +274,24 @@ by at least a quarter (`cpu_ms * 4 <= dsp_ms * 3`), its later requests go to the
 `route id=... procedure=N name=... to=cpu cpu_ms=X dsp_ms=Y`. Otherwise, and while the CPU's time is not yet measured, the DSP
 stays the default.
 
+**Compiled graphs and packed plans on disk.** The helper keeps what it compiled from a model in `<store>/cache` (256 MiB at
+most, oldest use out): `<store>/cache/<version>/<kind>-<digest>.bin`, where `<version>` is a hash of the helper build's
+sources and the skeleton's ABI header (`build-anehelper.sh`; a new helper removes folders of other versions at its start)
+and `<digest>` is the content digest. An ML Program's lowered graph (`AGGraph` with its float32 weights) is stored under the
+SHA-256 of `model.mil`, every weight file the model names and the procedure's tensor descriptors (`anemil.c`, kind `graph`);
+the next create or configuration asked for loads it without parsing the model text or converting the weights again. The
+DSP child stores its compiled plan, packed float16 weights and port offsets under the graph's digest (or the SHA-256 of
+the flat graph block for an Espresso graph; kind `dsp`) once `np_check` passed; a later build loads it without `np_build`
+or `np_check`. Entries are written beside the final name and renamed into place, carry a SHA-256 of the payload, and a
+short or corrupt entry is removed and rebuilt cleanly; both files are keyed by the build, so an old build's entry is
+never read by a new one. What a cold helper does before this cache (from the source): `create` calls `ag_cut_mil`
+(parses model.mil, writes the cut MIL for every procedure) and `ac_prepare`, which proves every procedure in the CPU
+child (`build_mil`: one E5RT compile per configuration against the cache folder in `store/run/<hash>/cache`); the first
+request's translation calls `ag_load_mil` (parses model.mil again, converts the weights to float32), then the DSP
+child's `np_build` translates and packs the weights to float16 and `np_check` runs the DSP and the plain executor. The
+system's own compile in the client before a create (41 s of the 42.9 s in the kit16 text-recognition measurement) does
+not reach the helper and is not changed by this cache.
+
 By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the session and its proof alone.
 
 ## 8. Tests

@@ -489,7 +489,8 @@ int main(int argc, char **argv)
     snprintf(beside, sizeof beside, "%s/piano-ane-cpu", dirname(real));
     if (!getenv("ANECORE_SIM_CPU")) setenv("ANECORE_SIM_CPU", beside, 1);
     const AHTransport t = {s, sim_complete, sim_copy_in, sim_copy_out, sim_map, sim_unmap, sim_complete_async, sim_extend, sim_set_abort};
-    const ASConfig cfg = {.daemon_root = {"/nonexistent-root", argv[1]}, .n_roots = 2, .store_root = argv[2], .limit = (uint64_t)setting(NULL, "store_limit", 0)};
+    const ASConfig cfg = {.daemon_root = {"/nonexistent-root", argv[1]}, .n_roots = 2, .store_root = argv[2], .limit = (uint64_t)setting(NULL, "store_limit", 0),
+                          .cache_version = getenv("ANECORE_SIM_CACHE_VERSION"), .cache_limit = (uint64_t)setting(NULL, "cache_limit", 0)};
     const AHChildren children = {.cpu = getenv("ANECORE_SIM_CPU"), .dsp = getenv("ANECORE_SIM_DSP"), 
                                  .dsp_limit_s = setting(NULL, "dsp_limit_s", 0), .cpu_limit_s = setting(NULL, "cpu_limit_s", 0), .proof_limit_s = setting(NULL, "proof_limit_s", 0),
                                  .env = (const char *const *)environ, .tune = tune};
@@ -578,7 +579,7 @@ int main(int argc, char **argv)
         ACNetwork network;
         // The tensors' layout, the way a client learns it from the compiled program: here from the store's entry, or from
         // the compiled file of a program compiled ahead of time.
-        const AGOpeners openers = {as_open_weights, as_open_model, &rights};
+        const AGOpeners openers = {.weights = as_open_weights, .model = as_open_model, .ctx = &rights};
         snprintf(entry, sizeof entry, "%s/%s", argv[2], c->model);
         const int bad = getenv("ANECORE_SIM_FILE") ? ap_read_compiled(getenv("ANECORE_SIM_FILE"), &openers, &c->ports, source, sizeof source, err, sizeof err) :
                         ap_read(entry, &openers, &c->ports, err, sizeof err) || as_resolve(&cfg, c->model, NULL, entry, sizeof entry, source, sizeof source, err, sizeof err);

@@ -521,7 +521,108 @@ void np_free(ANPlan *p)
 
 size_t np_bytes(const ANPlan *p) { size_t s = 0; for (int i = 0; p && i < kBuffers; i++) s += p->bytes[i]; return s; }
 int np_operations(const ANPlan *p) { return p->n_ops; }
+void np_ports(const ANPlan *p, int *n_in, int *n_out) { if (n_in) *n_in = p->n_in; if (n_out) *n_out = p->n_out; }
 double np_seconds(const ANPlan *p) { return p->seconds; }
+
+// ---- the disk cache's payload: the plan and weights buffers, and what np_run needs to find the tensors in them
+
+enum { kNPMagic = 0x43504e41, kNPVersion = 1 };      // "ANPC"
+typedef struct {
+    uint32_t magic, version, n_in, n_out, n_ops, reserved;
+    uint64_t bytes[kBuffers];
+    uint64_t total;
+} NPHead;
+
+static int np_layout(int n_in, int n_out, const uint64_t bytes[kBuffers], size_t *arrays_at, size_t *plan_at, size_t *weights_at, size_t *total)
+{
+    if (n_in < 0 || n_out < 0 || n_in > kMostTensors || n_out > kMostTensors) return -1;
+    if (!bytes[kPlan] || !bytes[kWeights] || !bytes[kWork] || !bytes[kInputs] || !bytes[kOutputs]) return -1;
+    for (int i = 0; i < kBuffers; i++) if (bytes[i] > (1ull << 32)) return -1;
+    size_t at = sizeof(NPHead);
+    *arrays_at = at;
+    const size_t one = 2 * ((size_t)n_in + 1 + (size_t)n_out + 1) * sizeof(uint64_t);
+    if (at > SIZE_MAX - one) return -1;
+    at = (at + one + 7) & ~(size_t)7;
+    *plan_at = at;
+    if (at > SIZE_MAX - bytes[kPlan]) return -1;
+    at = (at + (size_t)bytes[kPlan] + 7) & ~(size_t)7;
+    *weights_at = at;
+    if (at > SIZE_MAX - bytes[kWeights]) return -1;
+    at += (size_t)bytes[kWeights];
+    *total = at;
+    return 0;
+}
+
+int np_pack(const ANPlan *p, void **out, size_t *len)
+{
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (!p || !out || !len || !p->in_at || !p->in_n || !p->out_at || !p->out_n) return -1;
+    uint64_t b[kBuffers];
+    for (int i = 0; i < kBuffers; i++) b[i] = p->bytes[i];
+    size_t arrays_at, plan_at, weights_at, total;
+    if (np_layout(p->n_in, p->n_out, b, &arrays_at, &plan_at, &weights_at, &total) || !p->buffer[kPlan] || !p->buffer[kWeights]) return -1;
+    uint8_t *buf = calloc(1, total);
+    if (!buf) return -1;
+    NPHead h;
+    memset(&h, 0, sizeof h);
+    h.magic = kNPMagic; h.version = kNPVersion; h.n_in = (uint32_t)p->n_in; h.n_out = (uint32_t)p->n_out; h.n_ops = (uint32_t)p->n_ops;
+    for (int i = 0; i < kBuffers; i++) h.bytes[i] = b[i];
+    h.total = total;
+    memcpy(buf, &h, sizeof h);
+    uint64_t *a = (uint64_t *)(void *)(buf + arrays_at);
+    size_t at = 0;
+    for (int i = 0; i <= p->n_in; i++) a[at++] = p->in_at[i];
+    for (int i = 0; i <= p->n_in; i++) a[at++] = p->in_n[i];
+    for (int i = 0; i <= p->n_out; i++) a[at++] = p->out_at[i];
+    for (int i = 0; i <= p->n_out; i++) a[at++] = p->out_n[i];
+    memcpy(buf + plan_at, p->buffer[kPlan], (size_t)b[kPlan]);
+    memcpy(buf + weights_at, p->buffer[kWeights], (size_t)b[kWeights]);
+    *out = buf; *len = total;
+    return 0;
+}
+
+ANPlan *np_unpack(ANDevice *d, const void *buf, size_t len, char *err, size_t errlen)
+{
+    const uint8_t *b = buf;
+    NPHead h;
+    size_t arrays_at, plan_at, weights_at, total;
+    ANPlan *p = NULL;
+    const char *why = "not one this build made";
+    if (!b || len < sizeof h) { why = "short header"; goto bad; }
+    memcpy(&h, b, sizeof h);
+    if (h.magic != kNPMagic || h.version != kNPVersion || h.n_in > kMostTensors || h.n_out > kMostTensors || h.n_ops > kMostOps) { why = "header fields"; goto bad; }
+    if (np_layout((int)h.n_in, (int)h.n_out, h.bytes, &arrays_at, &plan_at, &weights_at, &total) || total != len || h.total != len) { why = "layout"; goto bad; }
+    x1e_npu_graph_hdr_t gh;
+    if (h.bytes[kPlan] < sizeof gh) { why = "plan size"; goto bad; }
+    memcpy(&gh, b + plan_at, sizeof gh);
+    if (gh.magic != X1E_NPU_GRAPH_MAGIC || gh.version != 1 || gh.n_ops != h.n_ops || gh.n_tensors < 1 || gh.n_tensors > kMostTensors) { why = "plan header"; goto bad; }
+    if (!(p = calloc(1, sizeof *p))) goto bad;
+    p->d = d; p->n_in = (int)h.n_in; p->n_out = (int)h.n_out; p->n_ops = (int)h.n_ops;
+    for (int i = 0; i < kBuffers; i++) p->bytes[i] = (size_t)h.bytes[i];
+    p->in_at = calloc((size_t)p->n_in + 1, sizeof(size_t)); p->in_n = calloc((size_t)p->n_in + 1, sizeof(size_t));
+    p->out_at = calloc((size_t)p->n_out + 1, sizeof(size_t)); p->out_n = calloc((size_t)p->n_out + 1, sizeof(size_t));
+    if (!p->in_at || !p->in_n || !p->out_at || !p->out_n) { why = "memory"; goto bad; }
+    const uint64_t *a = (const uint64_t *)(const void *)(b + arrays_at);
+    size_t at = 0;
+    for (int i = 0; i <= p->n_in; i++) p->in_at[i] = (size_t)a[at++];
+    for (int i = 0; i <= p->n_in; i++) p->in_n[i] = (size_t)a[at++];
+    for (int i = 0; i <= p->n_out; i++) p->out_at[i] = (size_t)a[at++];
+    for (int i = 0; i <= p->n_out; i++) p->out_n[i] = (size_t)a[at++];
+    for (int i = 0; i < p->n_in; i++) if (p->in_at[i] > p->bytes[kInputs] || p->in_n[i] > (p->bytes[kInputs] - p->in_at[i]) / 2) { why = "inputs"; goto bad; }
+    for (int i = 0; i < p->n_out; i++) if (p->out_at[i] > p->bytes[kOutputs] || p->out_n[i] > (p->bytes[kOutputs] - p->out_at[i]) / 2) { why = "outputs"; goto bad; }
+    for (int i = 0; i < kBuffers; i++) {
+        if (!(p->buffer[i] = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, p->bytes[i]))) { why = "DMA memory"; goto bad; }
+        if (i != kPlan && i != kWeights) memset(p->buffer[i], 0, p->bytes[i]);
+    }
+    memcpy(p->buffer[kPlan], b + plan_at, (size_t)h.bytes[kPlan]);
+    memcpy(p->buffer[kWeights], b + weights_at, (size_t)h.bytes[kWeights]);
+    return p;
+bad:
+    if (p) np_free(p);
+    if (err && errlen) fail(err, errlen, "compiled plan: %s", why);
+    return NULL;
+}
 
 int np_run(ANPlan *p, const float *const *inputs, float *const *outputs, char *err, size_t n)
 {

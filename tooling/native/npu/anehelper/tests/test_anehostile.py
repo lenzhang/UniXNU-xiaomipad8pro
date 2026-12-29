@@ -330,7 +330,7 @@ class Hostile(unittest.TestCase):
             self.assertEqual(out.count("create status=0x0"), 6)
             left = folders(d)
             self.assertEqual(len(left), 3, left)
-            self.assertEqual({q.name for q in (Path(d) / "store").iterdir()} - set(ids), {"run"})                     # no leftovers
+            self.assertEqual({q.name for q in (Path(d) / "store").iterdir()} - set(ids), {"run", "cache"})            # no leftovers
             self.assertEqual([bytes([i]) in (q / "net" / "model.espresso.weights").read_bytes()[-1:] for i, q in zip((3, 4, 5), left)], [True] * 3)
             # What went is made again when it is asked for, and what is used is not the oldest any more.
             out = self.sim(d, ids[3] + "," + ids[0], ANECORE_SIM_FORGET="1", ANECORE_SIM_SET="store_limit=3500000")

@@ -13,7 +13,7 @@ SRC = HERE.parent
 CHECKED = ("-O1", "-g") if os.environ.get("ANEHELPER_PLAIN") else ("-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined")
 FAST = ("-O2",)
 WARN = ("-Wall", "-Wextra", "-Werror", "-DACCELERATE_NEW_LAPACK")
-GRAPH = ("anegraph.c", "anemil.c", "anehwx.c")
+GRAPH = ("anegraph.c", "anemil.c", "anehwx.c", "anecache.c")
 EXECUTOR = ("anegraph_cpu.c",) + GRAPH            # the plain executor the translations are compared with
 CORE = ("anecore.c", "anestore.c", "aneworker.c", "anecpu.c", "anecut.c", "aneport.c", "anereader.c", "anegraph_flat.c") + GRAPH
 HELPER = ("anehelper_main.c", "anegate.c") + CORE
@@ -21,7 +21,7 @@ CPU_CHILD = ("anecpu_child.c",)
 # The skeleton itself, on the model of the DSP's units and shell (../dsp-skel/tests/model), in the place of the FastRPC port.
 MODEL = ("../dsp-skel/npu_skel.c", "../dsp-skel/tests/model/skel_host.c")
 NPU = ("anenpu.c", "aneprobe.c", "anegraph_cpu.c") + MODEL
-DSP_CHILD = ("anedsp_child.c", "anegraph_flat.c") + NPU
+DSP_CHILD = ("anedsp_child.c", "anegraph_flat.c", "anecache.c") + NPU
 SKEL, RPC = SRC.parent / "dsp-skel", SRC.parents[1] / "fastrpc/include"
 OWN = {"npu_skel.c": ("-DNPU_SKEL_HOST_MODEL", "-I", str(SKEL / "tests/model")), "skel_host.c": ("-I", str(RPC)), "anenpu.c": ("-I", str(RPC), "-I", str(SKEL))}
 INJECT = ("-DPIANO_ANE_CPU_INJECT", "-DPIANO_ANE_DSP_INJECT")     # failures on demand
@@ -34,19 +34,34 @@ SLOWED = ("anecpu_child.c", "anedsp_child.c", "tests/anechild_liar.c")
 FRAMEWORKS = ("-framework", "Accelerate", "-framework", "CoreFoundation", "-framework", "IOSurface", "-lcompression")
 
 
+def build_version():
+    """The cache's version stamp, the same recipe as build-anehelper.sh: a hash of every helper source and the
+    skeleton's ABI header."""
+    h = hashlib.sha256(b"piano-ane-build 1\n")
+    for p in sorted(list(SRC.glob("*.c")) + list(SRC.glob("*.h")), key=lambda p: p.name):
+        h.update(p.name.encode() + b"\0")
+        h.update(p.read_bytes())
+    h.update((SKEL / "npu_skel_abi.h").read_bytes())
+    return h.hexdigest()
+
+
+BUILD_VERSION = build_version()
+VERSION_FLAG = '-DPIANO_ANE_BUILD_VERSION="%s"' % BUILD_VERSION
+
+
 def compile_one(source, mode, include, folder):
     include += OWN.get(source.name, ())
     warn = () if source.name == "npu_skel.c" else WARN
     headers = [f for d in (SRC, HERE) for f in sorted(d.glob("*.h"))]
     if source.name in OWN:
         headers += [f for d in (SKEL, SKEL / "tests/model", RPC) for f in sorted(d.glob("*.h"))]
-    h = hashlib.sha256(repr((mode, warn, include)).encode())
+    h = hashlib.sha256(repr((mode, warn, include, VERSION_FLAG)).encode())
     for f in [source] + headers:
         h.update(f.read_bytes())
     out = folder / ("%s-%s.o" % (source.stem, h.hexdigest()[:20]))
     if not out.is_file():
         part = out.with_suffix(".%d.new" % os.getpid())
-        subprocess.run(["xcrun", "clang", "-c", *mode, *warn, *include, "-o", str(part), str(source)], check=True)
+        subprocess.run(["xcrun", "clang", "-c", *mode, *warn, VERSION_FLAG, *include, "-o", str(part), str(source)], check=True)
         os.replace(part, out)
     return str(out)
 

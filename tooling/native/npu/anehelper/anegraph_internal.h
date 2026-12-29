@@ -57,6 +57,10 @@ struct AGGraph {
     int n_wf;
     ANNames number;          // of a value by its name, while a net.plist is read
     char net_name[128];      // the network's name in the graph file (the procedure name the clients are told)
+    void *packed;            // ag_unpack: the block the units' own memory points into (freed with the graph)
+    unsigned char digest[32];// of the model.mil and weight files the graph was built from (anemil.c): an ML Program
+    int has_digest;          // 1 when digest is set
+    int from_cache;          // 1 when ag_load_mil read the graph from its persistent cache
 };
 
 #endif

@@ -206,7 +206,7 @@ class Core(unittest.TestCase):
             os.utime(g, (2_000_000_000, 2_000_000_000))
             self.sim(d, cid, "ok", x)
             self.assertEqual(self.read(d, "out_9", 24), [4.0] * 24)
-            self.assertEqual(sorted(q.name for q in (Path(d) / "store").iterdir()), sorted([cid, "run"]))
+            self.assertEqual(sorted(q.name for q in (Path(d) / "store").iterdir()), sorted([cid, "run", "cache"]))
 
     KERNEL = struct.pack("<8f", 3.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0)
 

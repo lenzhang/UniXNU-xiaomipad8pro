@@ -29,7 +29,10 @@ AGGraph *ag_load(const char *dir, char *err, size_t errlen);
 typedef int (*AGOpenWeights)(void *ctx, const char *dir, const char *named);
 // The caller's rule for a file of a model folder: rel is relative to bundle, without "..".
 typedef int (*AGOpenModel)(void *ctx, const char *bundle, const char *rel);
-typedef struct { AGOpenWeights weights; AGOpenModel model; void *ctx; } AGOpeners;     // a NULL member: the default rule
+// a NULL member: the default rule. cache_root (NULL: no cache of the lowered graph), cache_version (NULL: the helper's
+// build version) and cache_limit (0: the cache's own bound): the persistent compiled-graph cache of an ML Program.
+typedef struct { AGOpenWeights weights; AGOpenModel model; void *ctx;
+                 const char *cache_root; const char *cache_version; uint64_t cache_limit; } AGOpeners;
 AGGraph *ag_load_with(const char *dir, const AGOpeners *openers, char *err, size_t errlen);
 int ag_is_mil(const AGGraph *g);             // 1: built from a model.mil
 void ag_free(AGGraph *g);
@@ -40,5 +43,12 @@ AGPort ag_input(const AGGraph *g, int i);
 AGPort ag_output(const AGGraph *g, int i);   // name is the output's name ("x@output"); shape known after ag_load
 int ag_unit_count(const AGGraph *g);
 const char *ag_network_name(const AGGraph *g);
+int ag_from_cache(const AGGraph *g);         // 1: ag_load_mil read the graph from its persistent cache
+
+// A graph as one pointerless payload for the disk cache (anecache.c): all fields, units and their weights. ag_pack
+// allocates *out (free with free()); ag_unpack takes ownership of block (also when it returns NULL, when block is not one
+// ag_pack of the same build made). 0, or -1 on an invalid graph or no memory.
+int ag_pack(const AGGraph *g, void **out, size_t *len);
+AGGraph *ag_unpack(void *block, size_t len);
 
 #endif

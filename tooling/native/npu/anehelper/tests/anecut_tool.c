@@ -39,7 +39,7 @@ int main(int argc, char **argv)
     char err[256] = "";
     APProgram p;
     ASRights me = {getuid(), getgid()};
-    const AGOpeners openers = {as_open_weights, as_open_model, &me};
+    const AGOpeners openers = {.weights = as_open_weights, .model = as_open_model, .ctx = &me};
     if (argc < 2) { fprintf(stderr, "usage: anecut_tool ENTRY [NET] [OUTDIR]\n"); return 2; }
     if (ap_read(argv[1], &openers, &p, err, sizeof err)) { printf("refused ports: %s\n", err); return 1; }
     int rc = 0;

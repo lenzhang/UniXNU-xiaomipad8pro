@@ -7,13 +7,15 @@
 
 #include "anegraph_internal.h"
 
-enum { kMagic = 0x31464741, kAlign = 64, kPointers = 5 };      // "AGF1"
+enum { kMagic = 0x32464741, kAlign = 64, kPointers = 5 };      // "AGF2"
 
 typedef struct {
     uint32_t magic, unit_bytes;
     int32_t n_in, n_const, n_units, n_out;
     uint64_t total;                  // of the whole block
     uint64_t out_value, units;       // offsets
+    unsigned char digest[32];        // of the model.mil and weights the graph came from, when has_digest
+    uint32_t has_digest;
 } Header;
 
 static size_t aligned(size_t n) { return (n + kAlign - 1) & ~(size_t)(kAlign - 1); }
@@ -46,7 +48,13 @@ size_t ag_flat_bytes(const AGGraph *g)
 void ag_flat_write(const AGGraph *g, void *block)
 {
     uint8_t *b = block;
-    Header h = {kMagic, sizeof(Unit), g->n_in, g->n_const, g->n_units, g->n_out, 0, aligned(sizeof(Header)), 0};
+    Header h;
+    memset(&h, 0, sizeof h);
+    h.magic = kMagic; h.unit_bytes = sizeof(Unit);
+    h.n_in = g->n_in; h.n_const = g->n_const; h.n_units = g->n_units; h.n_out = g->n_out;
+    h.out_value = aligned(sizeof(Header));
+    memcpy(h.digest, g->digest, sizeof h.digest);
+    h.has_digest = (uint32_t)!!g->has_digest;
     h.units = h.out_value + aligned((size_t)g->n_out * sizeof(int));
     memcpy(b + h.out_value, g->out_value, (size_t)g->n_out * sizeof(int));
     size_t next = h.units + aligned((size_t)values(g) * sizeof(Unit));
@@ -77,6 +85,8 @@ AGGraph *ag_flat_open(void *block, size_t bytes)
     AGGraph *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     g->n_in = h.n_in; g->n_const = h.n_const; g->n_units = h.n_units; g->n_out = h.n_out;
+    memcpy(g->digest, h.digest, sizeof g->digest);
+    g->has_digest = (int)!!h.has_digest;
     g->v = malloc((size_t)values(g) * sizeof *g->v + 1);
     g->out_value = malloc((size_t)g->n_out * sizeof *g->out_value + 1);
     if (!g->v || !g->out_value) { ag_flat_close(g); return NULL; }
