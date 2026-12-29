@@ -227,15 +227,14 @@ architecture follow SetReady while ready.
 ## 7. The helper: what computes, and when an engine is offered
 
 `piano-aned-helper` (unit `piano-ane-helper`, on by default; a task of PianoHelper; log `/private/var/log/piano-aned-helper.log`)
-is the root helper behind this service. Sources: `tooling/native/npu/anehelper/` and, for the DSP's side,
-`tooling/native/npu/dsp-skel/`. Four files are installed:
+is the root helper behind this service. The [verified DirectInfer pack](../directmetal-directinfer.md) supplies four files for this unit.
 
 | File | What it is |
 |---|---|
 | `/usr/local/libexec/piano-aned-helper` | reads the compiler's input graphs, Espresso networks and MIL programs, answers the calls; it computes nothing itself |
-| `/usr/local/libexec/piano-ane-dsp` | its child with the one DSP session: translates a graph into a plan for the skeleton, checks it, runs it (FastRPC: `tooling/native/fastrpc`, linked in) |
+| `/usr/local/libexec/piano-ane-dsp` | its child with the one DSP session: translates a graph into a plan for the skeleton, checks it, runs it (FastRPC linked in) |
 | `/usr/local/libexec/piano-ane-cpu` | its child without rights, with the system's own CPU runtime, for every program the DSP does not cover, and while the DSP child is away |
-| `/private/var/piano/npu-dsp/libpiano_npu_skel.so` | the skeleton: matrix (HMX) and vector (HVX) unit operators, built from source, beside the three stock files (`cdsp.md`) |
+| `/private/var/piano/npu-dsp/libpiano_npu_skel.so` | the skeleton: matrix (HMX) and vector (HVX) unit operators, beside the three stock files (`cdsp.md`) |
 
 **The gate.** The helper attaches and says SetReady 0. SetReady 1 comes only after all of this, in order:
 
@@ -296,7 +295,7 @@ By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the 
 
 ## 8. Tests
 
-The helper: `bash tooling/native/npu/anehelper/tests/run-anehelper-host.sh` and `python3 tooling/native/npu/dsp-skel/tests/test_skel.py`.
+The helper and skeleton operator tests live in [DirectInfer](https://github.com/lenzhang/DirectInfer).
 The skeleton's own operator code runs there on a model of the DSP's units; the model rounds as IEEE does where the vector unit has its
 own format (a sum of zeros included, `dsp-skel/UPSTREAM`), and says nothing about speed.
 

@@ -19,7 +19,7 @@ host test of the Metal blits the browsers encode for them.
 ```
 python3 -m unittest test_workload && python3 dawn/test_cases.py
 dawn/build.sh "$CONFORMANCE_WORK/src/dawn" "$CONFORMANCE_WORK/build/dawn-release" OUT/replay
-host/test-transfers.sh BUNDLE DIRECT-A830-BUILD OUT OUT/replay
+host/test-transfers.sh BUNDLE HOST-MOCK-KIT OUT OUT/replay
 node dawn/record.mjs trace OUT/trace.json 2 && OUT/replay OUT/trace.json OUT/answers.json &&
   node dawn/record.mjs result OUT/trace.json OUT/answers.json OUT/dawn.json && python3 compare.py OUT/dawn.json
 ```
@@ -44,3 +44,5 @@ does not pass: then the workload or the client is wrong, not the driver.
 
 A case that fails in Safari and Chrome but passes in `replay` lies in the browser or in presentation. One that fails in all
 three goes to the first failing layer: `host/transfers.mm` for a copy, a reduced shader for compute and drawing.
+
+The optional host mock kit must supply `DirectBundleHost.hpp`, `mock.dylib` and `metal-service.dylib` matching the bundle. These test fixtures are separate from the DirectMetal release pack.

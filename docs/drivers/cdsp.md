@@ -101,13 +101,9 @@ The D1 kit is one RAM image and one pad check. What it needs:
   after the driver has started; with the shell present the stage-4 park turns into `up=1`.
 - The neural-engine helper's skeleton `libpiano_npu_skel.so` is installed in the same directory by the unit
   `piano-ane-helper` ([ane.md](ane.md) section 7).
-- Calculator: `libcalculator_skel.so` in the same libdir
-  (`tooling/native/fastrpc/build-calculator-skel.sh`) is the B3 round trip and the probe's `htp`
-  line.
-- Probe: `tooling/native/npu-coreml-probe/build.sh` (arm64e, host SDK; the binary is never
-  committed) pushed to the pad over ssh, and the sample model from
-  `tooling/native/npu-coreml-probe/build-sample-model.py` (a venv with coremltools; the compiled
-  `sample.mlmodelc` is a fixture, never committed).
+- The [DirectInfer pack](../directmetal-directinfer.md) supplies `libcdsprpc.dylib`, `piano-fastrpc-hello`
+  and `piano-fastrpc-dspqueue` through `piano-fastrpc-tools`. The earlier calculator skeleton and Core ML
+  probe were development fixtures and are absent from this release.
 - KC space: nothing to add. Both kexts are already linked in the current collection: the KC precheck's KC at
   claude/next 973383f8c (2026-12-16, 31 natives) lists PianoCdsp (DATA 17.1 KiB) and PianoFastrpc (DATA 24.2 KiB),
   with `__DATA` 397.5 KiB free and a largest gap of 228.5 KiB (`kc-space.py --brief`). The exclusion recorded in

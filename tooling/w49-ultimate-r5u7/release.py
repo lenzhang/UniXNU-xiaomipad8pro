@@ -72,7 +72,7 @@ KC_SHA = _kc["sha256"] if VARIANT == "daily" else R5_KC
 KC_COMMIT = _kc["touch_commit"] if VARIANT == "daily" else R5_KC_COMMIT
 OLD_NAM = "cc2791d80c5ec1ccb408b3fde8d0fb2deaea8d11"   # final18-sd2, round 5's NAM
 # A NAM kit directory holds trust-cache.tsv (the rows repack.py checks) and root/<tablet path> (the binaries). The ssbo-range
-# kit is staged from the v0.2.0-dp2 release assets by tooling/metal/fetch-dp2-gpu-assets.sh (checked against the GPU_ASSETS
+# kit is staged from the v0.2.0-dp2 release assets by DirectMetal/fetch-dp2-gpu-assets.sh (checked against the GPU_ASSETS
 # rows of tooling/w49-ultimate-r5u9d/release.py); a relative R5U_NAM_KIT is taken from the repository root. The predecessor
 # kit (nam-r6c-f1) has no public staging: R5U_NAM_KIT_PREVIOUS must name its directory.
 REPO = Path(__file__).resolve().parents[2]

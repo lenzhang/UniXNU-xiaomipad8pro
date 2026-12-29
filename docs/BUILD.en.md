@@ -24,7 +24,7 @@ Resolve `FAIL` before building. Review `WARN` and supply the `GAP` inputs for ea
 | --- | --- |
 | Apple system, kernel and SDK inputs | [Build recipe](building.md), [standalone kernel inputs](ci.md#phase-3-standalone-kernel-build). Obtain IPSW members and AEA keys from Apple. Supply `K27_KDK_HEADERS`, `K27_KEXT_HEADERS` and `LD_CLASSIC` with trusted SHA-256 values. Keep separate `K273_INPUTS` per `K273_PINS`. |
 | RAM maintenance and DTB | [Companion Ubuntu port](https://github.com/yzddmr6/xiaomipad-8pro-mainline), `piano-ubuntu-v1.1.0-boot.zip` checked with `SHA256SUMS.assets`. Set `PIANO_V110` to the unpacked directory. [boot-dtb.py](../tooling/repro/boot-dtb.py) checks both the maintenance image and its DTB. |
-| Desktop and Data | [Metal inputs](../tooling/metal/UPSTREAM), matching `K273_BASE_TRUST` and clean `K273_SEED` with verified digests. For updates retain the installed seed byte for byte, its binding, trust and UUIDs. A new seed can leave you looking at volatile Data. |
+| Desktop and Data | [Metal inputs](directmetal-directinfer.md), matching `K273_BASE_TRUST` and clean `K273_SEED` with verified digests. For updates retain the installed seed byte for byte, its binding, trust and UUIDs. A new seed can leave you looking at volatile Data. |
 | Hardware and identity | [Unit pack](install-per-unit.md) for private stock records, own AVB key and boot profile, Wi-Fi and Bluetooth addresses, touch, sensors, speaker protection and vendor inputs. Confirm region, language, time zone, administrator and login policy for this seed. Never borrow a seed or a signing key. |
 
 ## Layout

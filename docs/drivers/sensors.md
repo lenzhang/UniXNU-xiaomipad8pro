@@ -365,12 +365,12 @@ Staging (the A830 path's seed plus the agent; `PIANO_SEED`/`PIANO_TRUST` make bu
 pipeline (`configs/userland.toml`, `tooling/userland/stage.py`, `docs/userland.md`) installs the same agent with the rest; the
 recipe below stages it alone, with the log loop:
 ```sh
-tooling/metal/build-turnip-a830.sh && printf 'sysmem\n' > out/turnip-a830/tu-debug
+bash tooling/pipeline/bundle.sh out/turnip-a830
 R=$(tooling/k27/build-piano-rotated.sh); A=private/var/piano/rotated
-python3 tooling/k27/stage-soft-metal.py --out out/rotated/stage --file out/turnip-a830/tu-debug:private/var/ngpu/debug/tu-debug \
+python3 tooling/k27/stage-soft-metal.py --out out/rotated/stage \
   --file $R/piano-rotated:$A/piano-rotated --file $R/com.unixnu.piano-rotated.plist:$A/com.unixnu.piano-rotated.plist \
   --file $R/install-piano-rotated.sh:$A/install-piano-rotated.sh --boot-run "sh /$A/install-piano-rotated.sh" \
-  --log-stream 'subsystem == "com.unixnu.piano-rotated"' out/turnip-a830/NativeAdrenoMetal.bundle
+  --log-stream 'subsystem == "com.unixnu.piano-rotated"' out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle
 PIANO_SEED=out/rotated/stage/scratch-data.img PIANO_TRUST=out/rotated/stage/kernel.macho.trustcache PIANO_GPU=2 PIANO_VMM_PRESENT=0 \
   PIANO_RESET_AFTER=900 PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-usb-shell=1 piano-rotate=2 \
   piano-rotate-test=1" tooling/k27/build-native-image.sh

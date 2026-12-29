@@ -582,7 +582,7 @@ the install changes only `unixnu.toml` and the image hash.
 2. The image read back by the independent FAT32 reader: 7 files, each the record's sha256; the payload files are the build
    inputs; `unixnu.toml` parses (default `macos`).
 3. `python3 tooling/persist/base-seed.py show`; `python3 tooling/k27/check-native-kexts.py --self-test` and
-   `check-native-kexts.py <repo> --kc-log out/k27/kc-k27-native.log`; `python3 tooling/metal/check-bundle-paths.py --self-test`
+   `check-native-kexts.py <repo> --kc-log out/k27/kc-k27-native.log`; `python3 tooling/build/check-bundle-paths.py --self-test`
    and on the bundle.
 4. `python3 tooling/persist/test-data-store.py`, `python3 tooling/persist/test-persist.py` (the session against a fake tablet,
    `store-backup` and its rollback included), `python3 tooling/userland/test-stage.py` (the real layer and the empty one on a

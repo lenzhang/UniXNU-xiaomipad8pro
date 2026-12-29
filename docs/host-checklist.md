@@ -31,7 +31,7 @@ Run object builds one at a time and only when the checkout is idle.
 | Boot arguments and guard | `bash tooling/k27/test-piano-bootargs.sh` and `bash tooling/k27/test-piano-guard.sh` | Both exit 0. |
 | Idle and suspend policy | `bash tooling/k27/test-piano-pm.sh` | Exit 0. |
 | Native kext rule | `python3 tooling/k27/check-native-kexts.py --self-test` | Exit 0 on synthetic accepted and refused descriptors and link logs. |
-| Metal bundle paths | `python3 tooling/metal/check-bundle-paths.py --self-test` | Exit 0. |
+| Metal bundle paths | `python3 tooling/build/check-bundle-paths.py --self-test` | Exit 0. |
 
 ## 2. Native kext host tests and object builds
 

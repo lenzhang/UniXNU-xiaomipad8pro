@@ -56,18 +56,19 @@ export UNIXNU_RESEARCH=RESEARCH          # the checkouts of scripts/fetch-pins.p
 tooling/firmware/release-uefi.py out/fd/piano-uefi-A-bundled.fd WORK/uefi --dtb piano-boot.dtb
 tooling/release/pack-maint-release.py --dist DIST \
   --kernel BUILD/kernel.macho --kexts out/native-kexts --uefi WORK/uefi \
-  --live out/userland/live --metal NativeAdrenoMetal6.bundle --inputs WORK/inputs --work WORK/installer
+  --live out/userland/live --inputs WORK/inputs --work WORK/installer
 ```
 
 [pack-maint-release.py](../tooling/release/pack-maint-release.py) takes the steps `products`, `setup`, `installer` and `check` by name, for
 parts made on different computers. `installer` needs Docker, about 14 GB of memory and the network; it took under two minutes with its
 inputs in place. `DIST` must be outside the repository, which holds no built files. Kexts and kernel must come from the same build.
 
-`--live` is what `tooling/userland/stage.py --live DIR` writes, and `--metal` is the Metal driver bundle. Both are signed on a Mac, so CI
-takes them as one archive, made on the Mac with
+Stage `live/` with `tooling/userland/stage.py --live DIR/live` on a Mac. The packer fetches the
+[pinned DirectMetal bundle](directmetal-directinfer.md). An optional `--metal` copy must match it.
+CI takes the live tree as one archive made on the Mac with
 
 ```sh
-tar -czf userland.tar.gz -C DIR live NativeAdrenoMetal6.bundle
+tar -czf userland.tar.gz -C DIR live
 ```
 
 from the repository variables `PIANO_USERLAND_URL` and `PIANO_USERLAND_SHA256`. Without them the job does not run, and

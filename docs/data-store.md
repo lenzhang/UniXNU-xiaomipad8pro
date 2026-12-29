@@ -732,7 +732,7 @@ The identity (`SeedDisk.h seedIdentity`, `common.seed_info`) is SHA-256 over `SH
 | Layer | What | Where it comes from |
 |---|---|---|
 | input seed | the Data volume of the macOS 27.0.1 install (users, preferences, `settime.sh` and its boot job `org.droidvm.run.0`) | `out/inputs/scratch-data.img`, identity `469ed440…` |
-| Metal plugin | `/Library/GPUBundles/NativeAdrenoMetal.bundle`: `Contents/Info.plist`, `MacOS/NativeAdrenoMetal` (plugin, frontend, Rust bridge), `MacOS/libvulkan_freedreno.dylib` (Turnip) | `tooling/metal/build-turnip-a830.sh`, staged by `tooling/k27/stage-soft-metal.py` |
+| Metal plugin | `/Library/GPUBundles/NativeAdrenoMetal.bundle`: `Contents/Info.plist`, `MacOS/NativeAdrenoMetal` (plugin, frontend, Rust bridge), `MacOS/libvulkan_freedreno.dylib` (Turnip) | `DirectMetal/build-turnip-a830.sh`, staged by `tooling/k27/stage-soft-metal.py` |
 | debug file | `/private/var/ngpu/debug/tu-debug` (`PIANO_A830_TU_DEBUG`, default `sysmem`) | `build-native-image.sh` |
 | boot job edits | `--log-errors` loops, Reduce transparency (soft Metal), the userland installer's command | `stage-soft-metal.py`, `tooling/userland/stage.py` |
 | APFS itself | the container superblock, checkpoints, transaction ids, inode times: every staging mounts the volume read-write | the Mac's APFS during the staging |
@@ -824,7 +824,7 @@ change's own worktree built Mesa from scratch and linked the plugin itself, and 
 `d4ffaf27…`, `libvulkan_freedreno.dylib` `8c6958ba…`, `Info.plist` `9595a4d2…`. Its staged test seed did not (`f16615ae…` against
 main's `f6176467…`, with the same staging stamp): APFS again. Two fixes:
 - `build-turnip-a830.sh` sets the build directory up again when meson configured it for another source or build directory.
-- The current `tooling/metal/check-bundle-paths.py` checks the linked inputs before staging. It rejects checkout and input-tree
+- The current `tooling/build/check-bundle-paths.py` checks the linked inputs before staging. It rejects checkout and input-tree
   names, paths climbing out of `out/turnip-a830`, and home or per-user temporary paths. Plugin linking uses `ld -S` to omit the
   archive's debug map. Rust source paths also need to be remapped when building the bridge archive.
   [Metal bridge host audit](drivers/gpu-userspace.md#metal-bridge-host-audit)
@@ -847,7 +847,7 @@ Host tests:
 - `tooling/userland/test-stage.py` parts 1-2: `--gpu-bundle`, `dest_kind`, and the take-over with a kept copy under `/bin/sh` and
   `/bin/dash`: an update, the copy kept as the base's, the base's files back, a file the owner changed left alone, and no take-over
   when no copy can be made.
-- `tooling/metal/check-bundle-paths.py --self-test`.
+- `tooling/build/check-bundle-paths.py --self-test`.
 ## Fix-image gate
 
 **2026-11-28, host audit.** The audited installed configuration is `data-store-concurrent=2 data-store-write-back=1 data-persist=2`.

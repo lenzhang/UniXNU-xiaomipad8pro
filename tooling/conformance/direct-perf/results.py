@@ -286,9 +286,9 @@ def ml(folder):
     return out, []
 
 
-# ---- the driver's own counters (tooling/metal/c179/direct/tools/direct_stats.py)
+# ---- the driver's own counters
 def driver(path):
-    spec = importlib.util.spec_from_file_location('direct_stats', HERE.parents[1] / 'metal/c179/direct/tools/direct_stats.py')
+    spec = importlib.util.spec_from_file_location('direct_stats', HERE / 'direct_stats.py')
     stats = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stats)
     try:

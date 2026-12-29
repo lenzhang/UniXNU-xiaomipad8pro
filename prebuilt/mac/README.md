@@ -1,13 +1,14 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Ready-made outputs that only a Mac can make
 
-Everything here is made from this repository's own sources by `tooling/release/mac-prebuilt.py cut --in-repo`. Do not edit it by hand.
-`manifest.json` has the SHA-256 of every source and every file and the versions of the tools. Two cuts with the same tools give the same
+Refresh this directory with `tooling/release/mac-prebuilt.py cut --in-repo`. The camera builds locally and
+the shaders come from the [verified DirectMetal release](../../docs/directmetal-directinfer.md).
+`manifest.json` records input and output hashes and tool versions. Two cuts with the same tools give the same
 bytes, whatever folder the checkout is in. `mac-prebuilt.py status --in-repo` checks the folder on any computer.
 
 | Folder | Made from | Licence |
 | --- | --- | --- |
-| `metallib/` | the 14 `.metal` files and `generic_private.ll` below `tooling/metal/direct-a830/`, by `metal`, `llvm-as` and `metallib` | MIT |
+| `metallib/` | 15 verified shader libraries retained for the compatibility packer | MIT |
 | `camera/` | `tooling/camera/extension/PianoCameraExtension.m` and its headers, by `clang` and `codesign -s -` | as `tooling/camera/extension/NOTICE` |
 | `iig/` | our own `.iig` files; there are none today, so there is no such folder | |
 

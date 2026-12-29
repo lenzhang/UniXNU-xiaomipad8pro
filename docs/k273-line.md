@@ -44,7 +44,7 @@ Approach (owner, 2026-11-12): migrate everything at once (every native kext of c
 | Root | linux_rootfs: SHNGROOT + OS (27.0.1) + SystemOS (retired and cleared 2026-11-14) | **linux_rootfs since 2026-11-14**: SHNGROOT + OS (27.3 System volume) + SystemOS; `linux_data` held the root before §13.8 and now holds the 200 GiB Data store | `tooling/k273/make-systemos.sh`, `make-root-image.sh`; NativeUfs `native-ufs-root-part=linux_rootfs` |
 | Trust | 27.0.1 bundle | the same own module + 27.3's static, System and App trust caches | `tooling/k273/make-trust.py` |
 | Data seed | out/inputs/scratch-data.img | first images: the same seed (the daily Data as before an update), volatile (`data-persist=0`) | `make-root-image.sh` (`K273_SEED` for another) |
-| GPU userland | Turnip on ABI v2 + NativeAdrenoMetal.bundle | the same bundle, staged into the 27.3 seed copy | `tooling/metal/build-turnip-a830.sh` |
+| GPU userland | DirectMetal | Signed bundle staged into the 27.3 seed copy | `tooling/pipeline/bundle.sh` |
 
 ### Historical kernel collection findings (2026-11-12)
 

@@ -24,7 +24,7 @@ python3 scripts/fetch-pins.py
 | --- | --- |
 | Apple 系统、内核和 SDK | [构建配方](building.md)、[独立内核输入](ci.md#phase-3-standalone-kernel-build)。从 Apple 获取 IPSW 成员和 AEA 密钥。为 `K27_KDK_HEADERS`、`K27_KEXT_HEADERS`、`LD_CLASSIC` 配上可信 SHA-256。每份 `K273_PINS` 使用独立的 `K273_INPUTS`。 |
 | RAM 维护系统和 DTB | [配套 Ubuntu 项目](https://github.com/yzddmr6/xiaomipad-8pro-mainline)的 `piano-ubuntu-v1.1.0-boot.zip`，用 `SHA256SUMS.assets` 校验。将 `PIANO_V110` 指向解压目录。[boot-dtb.py](../tooling/repro/boot-dtb.py) 检查维护镜像和 DTB。 |
-| 桌面和 Data | [Metal 输入](../tooling/metal/UPSTREAM)、匹配的 `K273_BASE_TRUST` 和干净的 `K273_SEED`，核实摘要。更新时逐字节保留原种子及其绑定、信任和 UUID。换种子可能只能看到易失 Data。 |
+| 桌面和 Data | [Metal 输入](directmetal-directinfer.md)、匹配的 `K273_BASE_TRUST` 和干净的 `K273_SEED`，核实摘要。更新时逐字节保留原种子及其绑定、信任和 UUID。换种子可能只能看到易失 Data。 |
 | 硬件和身份 | 按[逐机资料](install-per-unit.md)准备原厂记录、本机 AVB 密钥和启动配置、Wi-Fi 和蓝牙地址、触摸、传感器、扬声器保护和厂商输入。确认种子所用地区、语言、时区、管理员和登录策略。不可借用其他设备的种子或签名密钥。 |
 
 ## 布局

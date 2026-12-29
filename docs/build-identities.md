@@ -13,8 +13,8 @@
 | `35df14c0`、`dcce8fda` | Piano Monitor 的带符号功率读数 | `84cf488df` |
 | `18dd3c375` | 安装器的面板预检 | `81cefb3af` |
 | `145a45bf0`、`3015ccd2` | 静态壁纸、用户态清单条目 | 内容已在标签中 |
-| `bffac679` | Turnip 的空 `cs` 指针保护 | `tooling/metal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch` |
-| `d8c33782`、`f94fec00`、`293b05c2` | Metal 驱动这一线（头提交与两个基点） | 私有构建记录；源码在 `tooling/metal/nam-ssbo-range/` |
+| `bffac679` | Turnip 的空 `cs` 指针保护 | `DirectMetal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch` |
+| `d8c33782`、`f94fec00`、`293b05c2` | Metal 驱动这一线（头提交与两个基点） | 私有构建记录；源码在 `DirectMetal/nam-ssbo-range/` |
 | `624bab39` | metal2vulkan 转换层基线 | 公开：steelbrain/metal2vulkan |
 
 对早先文字的两处更正：

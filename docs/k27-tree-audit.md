@@ -49,8 +49,7 @@ The shell and Python helpers serve only deprecated overrides for existing legacy
 | `sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py` | The repository's exact copy of the packer at the independent DarwinBoot pin supports seed staging and compaction. Firmware still builds from the independently pinned bootloader and native patch series. [Packer attribution](../tooling/bootimg/darwinboot/UPSTREAM) |
 | `overlay/systemos-shims/sbin/fsck` and `mount` | Local byte-identical shims. The mount wrapper preserves the boot-phase exceptions and forwards other requests to Apple's `mount.real`. [Shims and notices](../tooling/k273/systemos-shims/) |
 | Root and seed inputs | `K273_BASE_TRUST` accepts a trust bundle with the reference or supplied digest. `K273_SEED` selects the local Data seed and accepts `K273_SEED_SHA256` from its producer. Root and SystemOS verification retain the pinned IPSW and file-manifest checks. |
-| Metal adapter, transform, IOGPU stub and virtgpu header | The repo carries the plugin source, its patch, the frontend transform, the stub and the pinned MIT header for the dormant backend. The plugin executable always links locally. |
-| Mesa, frontend, weak-bind helper and Rust bridge | Explicit paths with verified SHA-256 before patching, compilation or linking. `TURNIP_TREE` is a path shorthand. The historical bridge pin permits input verification and the final bundle path check rejects embedded build-host strings. [Metal input contract and licenses](../tooling/metal/UPSTREAM) |
+| Metal userland | Verified [DirectMetal release](directmetal-directinfer.md) selected by the local ABI header |
 
 ## UniXNU-piano entry points
 

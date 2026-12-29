@@ -14,7 +14,7 @@
  *   end    after the user words, at the framed fence's BR selection, before the CCU invalidates: the user words are issued;
  *   done   after the BR wait on the BV fence (the full-surface CACHE_CLEAN writeback), before the ring timestamp.
  * CP_REG_TO_MEM stores the counter pair as one 64-bit value and waits for the microengine, not for the shaders, so "end" is
- * issue progress (Mesa tu_query_pool.cc). The packet is the direct profiler's (tooling/metal/direct-a830/GpuTiming.cpp): Mesa
+ * issue progress (Mesa tu_query_pool.cc). The packet is the direct profiler's (DirectMetal/direct-a830/GpuTiming.cpp): Mesa
  * cecc0e96d adreno_pm4.xml CP_REG_TO_MEM, REG 0..17, CNT 18..29, 64B bit 30. A last packet, CP_MEM_WRITE (the S8 self-test's),
  * puts the seqno into the slot: a CPU that reads the tag sees the three stamps, and all of it stands before the framed fence's
  * CACHE_CLEAN|IRQ, so a CPU that sees the fence sees the tag.

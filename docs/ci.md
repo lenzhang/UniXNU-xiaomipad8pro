@@ -66,7 +66,7 @@ containing the pin. The entries below run through test discovery.
 | Kernel collection | [`test-check-kc-output.py`](../tooling/kc/tests/test-check-kc-output.py) exercises fileset, alignment, XML and override preflight checks with synthetic inputs. [`test-owned-kc.py`](../tooling/kc/tests/test-owned-kc.py) tests the owned layout and linker with synthetic collections. [`tests/accessory`](../tooling/kc/tests/accessory/) covers the drivers and matching rules of USB and Bluetooth accessories. [`test-native-image.py`](../tooling/k27/test-native-image.py) covers the build handoff and rejects an invalid final collection after compaction. |
 | Audio and power | [`PianoAudio/tests/run-audio-host.sh`](../package/PianoAudio/tests/run-audio-host.sh), [`PianoPower/tests/run-platform-host.sh`](../package/PianoPower/tests/run-platform-host.sh), and [`test-extractors.py`](../tooling/audio/test-extractors.py). |
 | Camera | [`PianoCamera/tests/run-camera-host.sh`](../package/PianoCamera/tests/run-camera-host.sh), [`tooling/camera/extension/tests/run-camera-provider-host.sh`](../tooling/camera/extension/tests/run-camera-provider-host.sh), [`test-camera-parsers.py`](../tooling/camera/test-camera-parsers.py), and [`test-diagnostic-host.py`](../tooling/camera/diagnostic/test-diagnostic-host.py). |
-| Graphics, video and display | [`test-metal-host.py`](../tooling/metal/test-metal-host.py), [`PianoVideo/tests/run-bringup-host.sh`](../package/PianoVideo/tests/run-bringup-host.sh), [`PianoDp/tests/run-dp-host.sh`](../package/PianoDp/tests/run-dp-host.sh), [`test-dp-phy-tables.py`](../tooling/dp/test-dp-phy-tables.py), and [`piano-frametime/run-tests.sh`](../tooling/native/piano-frametime/run-tests.sh). |
+| Graphics, video and display | [`test-fetch-enhancement-packs.py`](../tooling/build/test-fetch-enhancement-packs.py), [`PianoVideo/tests/run-bringup-host.sh`](../package/PianoVideo/tests/run-bringup-host.sh), [`PianoDp/tests/run-dp-host.sh`](../package/PianoDp/tests/run-dp-host.sh), [`test-dp-phy-tables.py`](../tooling/dp/test-dp-phy-tables.py), and [`piano-frametime/run-tests.sh`](../tooling/native/piano-frametime/run-tests.sh). |
 | IR, brightness and torch | [`build-native-piano-ir.sh`](../tooling/k27/build-native-piano-ir.sh) (runs `PianoIR/tests/ir_host.cpp` and `PianoIR/tests/enc_host.c` under ASan/UBSan, plus `check-pianoir-setpower.py` on the built object — every GCC-map touch in `setPowerState` gGcc-guarded — and `setpower_host.cpp`, the kOn-before-run() mocked-map test, and the FIFO-PIO TX-mode source gate: no SE DMA master, no SMMU bypass apply, no DMA buffer in `PianoIR.cpp`, GeniSpi.c sha256-pinned), [`piano-brightness-sync/tests/run-sync-host.sh`](../tooling/native/piano-brightness-sync/tests/run-sync-host.sh), and [`piano-torch/test-cli.sh`](../tooling/native/piano-torch/test-cli.sh). |
 
 The inventory also covers UFS and durability, DPU readback and scanout, the GOP display and `gop-shot`, input and sensors,
@@ -170,15 +170,14 @@ owned-script candidates and inputs that need independent verification.
    27.3 relink delta at the selected base patch level. The compile-recipe handoff supports the explicit header sets used by
    the native wrappers. [Standalone inputs and verification](#phase-3-standalone-kernel-build)
 4. **Remove the side dependencies and cut over — implementation complete.** Seed tools use the packer from the
-   independent DarwinBoot pin. SystemOS installs the byte-identical local shims. Metal builds the plugin locally with
-   the repository adapter, frontend transform and IOGPU stub, plus verified external Mesa, frontend, bind-helper
-   and bridge inputs. CI, release recipes and the install guides use the standalone paths.
-   [Phase 4 verification](#phase-4-host-verification) · [Metal provenance](../tooling/metal/UPSTREAM)
+   independent DarwinBoot pin. SystemOS installs the byte-identical local shims. The host fetcher verifies the
+   pinned DirectMetal and DirectInfer packs before staging.
+   [Phase 4 verification](#phase-4-host-verification) · [Enhancement inputs](directmetal-directinfer.md)
 
 ### Phase 4 host verification
 
 Run the host fixture suite with an empty home and `PIANO_K27_TREE` unset. It covers seed packing, the installed
-SystemOS shim bytes and command dispatch, explicit Metal input digest refusals, root seed and trust pins, and the
+SystemOS shim bytes and command dispatch, pack input digest refusals, root seed and trust pins, and the
 27.3 image handoff. The userland suite ran its APFS seed, trust and staging cases with the same packer.
 
 ```sh
@@ -197,10 +196,8 @@ A four-kext vma2 collection passed the final fileset and XML checks. The full vm
 temporary collection link. The current A830 object needs `0x3bc10` bytes of contiguous native `__DATA`, while the
 largest gap was `0x29a1c`.
 
-Two cold Metal builds linked byte-identical Turnip and plugin binaries with the historical pinned Rust bridge.
-Both stopped at the bundle path gate because that archive embeds build-host paths. The independent bridge producer
-has host fixtures for its input manifest. Its Rust compilation and a full bundle check with a path-remapped bridge
-remain to be verified. The hosted workflow still needs the input provisioning below. Tablet qualification is pending.
+The current Metal stage checks the release signature and rejects embedded host paths. The pack tests cover
+digest, ABI and member validation. Tablet qualification is separate.
 
 ### Phase 2 host verification
 
@@ -361,7 +358,7 @@ Image builds run that trial link and validate the final KC on the user's side. [
 | `PIANO_KEXT_HEADERS_URL`, `PIANO_KEXT_HEADERS_ARCHIVE_SHA256` | Authorized tar.gz of the four self-contained native header sets, with the archive digest. |
 | `PIANO_KEXT_HEADERS_SHA256` | Content digest of the extracted header sets, using the driver's `--hash-kext-headers`. |
 | `PIANO_LD_CLASSIC_SHA256`, `PIANO_LD_CLASSIC_URL` | Trusted linker digest and optional authorized download URL. The runner can use its installed ld-classic if the digest matches. |
-| `PIANO_USERLAND_URL`, `PIANO_USERLAND_SHA256` | tar.gz with `live/` and the Metal driver bundle, which are signed on a Mac. Without the URL the job `maint-release` does not run. [How to make it](maintenance-release.md#making-one) |
+| `PIANO_USERLAND_URL`, `PIANO_USERLAND_SHA256` | tar.gz with `live/` staged on a Mac. Without the URL the job `maint-release` does not run. [How to make it](maintenance-release.md#making-one) |
 | `PIANO_ALLOW_NO_INSTALLER` | `1` lets a release go without `installer.img` and its archives |
 
 `PIANO_BUILD_INPUTS_AUTH` can supply an HTTP header for the header archive, the linker and the userland archive. Keep the source notices with the
@@ -404,7 +401,7 @@ anything else in `out/` stays local.
 `tooling/k27/build-native-kext.py` — the one place a kext object is compiled — routes the compiler through ccache when
 `ccache` is on PATH and `PIANO_NO_CCACHE` is unset (the KC lane's kext loop recompiles every kext source on every run;
 ccache turns the unchanged ones into hits). The same rule (`tooling/pipeline/ccache.py`, `ccache.sh`) wraps the kernel
-(XNU `CCACHE=`), userland C builds and the Mesa/Direct meson compilers on macOS and Linux; `PIANO_NO_CCACHE=1` disables
+(XNU `CCACHE=`), userland C builds on macOS and Linux; `PIANO_NO_CCACHE=1` disables
 it everywhere; a missing ccache leaves the plain compiler in place and says so. The
 cache is bounded on the internal disk: `CCACHE_DIR` (default `~/Library/Caches/piano-ccache`) and `CCACHE_MAXSIZE`
 (default 20G), both caller-overridable. No sloppiness is set: the recipes' `-fapple-kext`, `-Xclang` and
@@ -429,8 +426,8 @@ unchanged); a semantic edit recompiles exactly the affected translation unit and
    Apple's KDK download requires an Apple Account. Xcode 27 may require the separately supplied ld-classic.
 2. **Hosted workflow execution.** The standalone cutover and release assembly have host fixtures. A complete hosted build and
    release run still need verification.
-3. **Metal.** Build hosts need a path-remapped arm64e Rust bridge with a trusted digest to pass the bundle path gate.
-   [Metal inputs and notices](../tooling/metal/UPSTREAM)
+3. **Metal.** Supply the signed public release through the pack cache or allow the fetcher to download it.
+   [Enhancement inputs](directmetal-directinfer.md)
 4. **Adreno830 local checks.** The local wrapper uses the pinned AdrenoFirmware vote reference and stays on the skip list as
    `SUITE` because CI runs the shared suite. The local wrapper also runs the macOS build mode, board checks, timing tests and
    optional stock firmware checks. [Local wrapper](../tooling/k27/run-a830-host-tests.py) · [Skip list](../scripts/ci/self-tests.skip)

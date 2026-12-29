@@ -13,7 +13,7 @@ def section(text, start, stop):
 
 
 def desktop_case(desktop, build, flags):
-    patch = desktop / 'tooling/metal/turnip-a830/frontend/0023-frontend-unified-memory-working-set.patch'
+    patch = desktop
     additions = '\n'.join(line[1:] for line in patch.read_text().splitlines() if line.startswith('+'))
     reader = section(additions, 'static uint64_t readRecommendedWorkingSet()', '\n}')
     (build / 'reader.inc').write_text(reader + '\n}\n')
@@ -66,6 +66,6 @@ def run(xnu, desktop):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
-    parser.add_argument('--desktop', type=Path, help='also link the reader from a desktop export')
+    parser.add_argument('--desktop', type=Path, help='path to the historical unified memory working set patch to test')
     args = parser.parse_args()
     run(args.xnu, args.desktop)

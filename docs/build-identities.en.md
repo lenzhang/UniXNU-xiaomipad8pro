@@ -14,8 +14,8 @@ row says *private build record*, the source of that binary is not in the public 
 | `35df14c0`, `dcce8fda` | Piano Monitor's signed power readout | `84cf488df` |
 | `18dd3c375` | the installer's panel pre-gate | `81cefb3af` |
 | `145a45bf0`, `3015ccd2` | the still wallpaper, the userland manifest rows | content in the tag |
-| `bffac679` | Turnip's null `cs` to device guard | `tooling/metal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch` |
-| `d8c33782`, `f94fec00`, `293b05c2` | the Metal driver line (head and two bases) | private build record; the source is `tooling/metal/nam-ssbo-range/` |
+| `bffac679` | Turnip's null `cs` to device guard | `DirectMetal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch` |
+| `d8c33782`, `f94fec00`, `293b05c2` | the Metal driver line (head and two bases) | private build record; the source is `DirectMetal/nam-ssbo-range/` |
 | `624bab39` | the metal2vulkan translator base | public: steelbrain/metal2vulkan |
 
 Two corrections to earlier text:

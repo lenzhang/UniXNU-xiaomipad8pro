@@ -166,7 +166,7 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       2026-11-12: test_vm (ADRENO830_MACOS) the refusal reasons and the 524288-range capacity; test_userclient runs whole in the
       ADRENO830_MACOS pass (iPadOS's lists and upstream's 16 GiB layout left out there) with the BoMap refusal records and mapping
       figures; test_vamap (new) the macOS window table and the lines; hostsim HOSTSIM_SLOT_REOPEN (the device's connection in another
-      slot than the probe's, for tooling/metal/check-turnip-a830-host.py's reslot run of Turnip 0006). 2026-11-12, the per-object
+      slot than the probe's, for DirectMetal/check-turnip-a830-host.py's reslot run of Turnip 0006). 2026-11-12, the per-object
       limit (ADRENO830_MACOS pass): test_userclient Query's limit with and without a window, a BO and an import past the window
       refused with the limit and the window in the reason, a 288 MiB BO made, every BoAlloc request refusal's reason and a failed
       allocation's pool figures; test_vamap the BoAlloc and BoImport refusal lines for every reason within the ring's line; test_memory
@@ -176,7 +176,7 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       2026-11-12 (desk-dev): test_memory (ADRENO830_MACOS) a BO cut from several free extents (spans in order, zeroed by span,
       write-combined by flag, every piece given back and merged), a one-span request not cut, more than is free refused with nothing
       taken, 64 pieces made and 65 refused; test_vamap the va/sizes line and the failure counts per process; test_userclient the size
-      classes; deferred_bo's no-memory and idle-trim modes for Turnip 0009 (tooling/metal/check-turnip-a830-host.py).
+      classes; deferred_bo's no-memory and idle-trim modes for Turnip 0009 (DirectMetal/check-turnip-a830-host.py).
       2026-11-12: test_memory (ADRENO830_MACOS) the best-effort pool from 2048 MiB asks 1024 first and nothing of 2 GiB or more,
       reservePool and a contiguous BO of 2 GiB refused unasked, 2 GiB less a page asked, a scattered 2 GiB BO still asked.
   Not compiled into the kext: NativeAdrenoAccelerator.cpp (the iPadOS IOAcceleratorES class), NativeAdrenoClient.cpp and

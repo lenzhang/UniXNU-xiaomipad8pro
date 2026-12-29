@@ -45,8 +45,8 @@ USB 调试网络启用发送流控。已安装系统以 60 Hz 运行，夜览路
 |---|---|---|
 | Xcode 27 | 对 `Xcode.app/Contents/MacOS/Xcode`、工具链的 `clang` 和 `ld` 运行 `file`：`Mach-O 64-bit executable arm64`（没有 x86_64 切片） | 构建调用的编译器和链接器（`xcrun clang`、`xcrun ld`）无法在 Intel 上运行 |
 | macOS 27 | `/usr/bin/kmutil`、`/usr/bin/compression_tool`、`/usr/bin/hdiutil`：只有 `arm64e` 和 `arm64e.x1` 切片 | macOS 27 本身只能在 Apple 芯片上运行。只有少数工具（`aea`、`codesign`、`newfs_apfs`）仍带 x86_64 切片 |
-| 会运行自己编译产物的构建步骤 | `tooling/k27/build-piano-micns.sh` 用 `-arch arm64e` 编译 `plugin_host` 并运行它来加载和评测 CoreAudio 插件。`tooling/metal/check-turnip-a830-host.py` 运行 arm64e 的 Turnip 测试进程 | Intel CPU 无法执行 arm64e 代码（Rosetta 只把 x86_64 翻译到 arm64，不能反过来） |
-| Homebrew 前缀 | `/opt/homebrew`（Apple 芯片的前缀）被写死在 `tooling/metal/build-turnip-a830.sh`、`tooling/kc/build-kc-k27.sh`、`tooling/k27/build-native-gop-display.sh`、`build-native-piano-touch.sh`、`tooling/persist/maint-session.py` 和 k27 内核脚本中 | Intel 的 Homebrew（`/usr/local`）找不到这些路径。部分有覆盖变量（`PYTHON315`、`LLVM_NM`、`LLVM_BIN`），但不是全部 |
+| 会运行自己编译产物的构建步骤 | `tooling/k27/build-piano-micns.sh` 用 `-arch arm64e` 编译 `plugin_host` 并运行它来加载和评测 CoreAudio 插件。| Intel CPU 无法执行 arm64e 代码（Rosetta 只把 x86_64 翻译到 arm64，不能反过来） |
+| Homebrew 前缀 | `/opt/homebrew`（Apple 芯片的前缀）被写死在 `tooling/kc/build-kc-k27.sh`、`tooling/k27/build-native-gop-display.sh`、`build-native-piano-touch.sh`、`tooling/persist/maint-session.py` 和 k27 内核脚本中 | Intel 的 Homebrew（`/usr/local`）找不到这些路径。部分有覆盖变量（`PYTHON315`、`LLVM_NM`、`LLVM_BIN`），但不是全部 |
 | 不构成障碍 | `ld-classic`（ld64-957，内核的链接器）是通用二进制（x86_64 + arm64）。`fastboot` 是通用的。`ipsw` 有 x86_64 版本。不使用 `kmutil`：KC 由仓库内的 Python 构建器链接。临时签名的 `codesign` 两种平台都可用 | - |
 
 注意：只测试过 macOS 27.2.1 加 Xcode 27.2。Xcode 27 声明的最低系统是 macOS 26.6（`LSMinimumSystemVersion`），因此运行 macOS 26.6
@@ -214,7 +214,7 @@ sha256 永远不同。2026-11-25，参考窗口（`a5346509...`，UUID 07AD53B3.
 
 按照构建说明配置已校验的 KDK 头文件、kext 头文件和 `ld-classic`（G1）。启用 A830 时还需准备 Metal 输入（G4）。
 `kernel` 步骤生成 vma2 参考内核，并按 mac17j 的地址重新链接 27.3 内核。
-[独立构建输入](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal 输入](../../tooling/metal/UPSTREAM)
+[独立构建输入](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal 输入](../../docs/directmetal-directinfer.md)
 
 ```sh
 K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh kernel fd image
@@ -334,7 +334,7 @@ RAM 启动把镜像载入内存，不写任何分区。在任何写入之前，�
 | G1 | KDK、kext 头文件和 `ld-classic` | 独立构建会校验内容。 | 按[构建说明](../../docs/ci.md#phase-3-standalone-kernel-build)提供路径及可信 SHA-256。 |
 | G2 | 基础信任包 | 保留本地签名的用户空间模块。 | 使用 `K273_BASE_TRUST` 指定参考信任包，或为自定义信任包提供 `K273_BASE_TRUST_SHA256`。 |
 | G3 | 干净的 Data 种子 | 参考种子包含账户数据。 | 用 `K273_SEED` 指定本机种子。可用 `K273_SEED_SHA256` 校验。 |
-| G4 | Metal 输入 | A830 加速需要 Mesa、前端、绑定脚本及经过路径重映射的 arm64e 桥接库。 | 按 [Metal 输入说明](../../tooling/metal/UPSTREAM)提供路径及可信 SHA-256。 |
+| G4 | Metal 输入 | A830 加速使用已签名的 DirectMetal 包。 | 参见[增强包](../../docs/directmetal-directinfer.md)。 |
 | G5 | 单机数据（2.4）和 MiPPS 密钥 | 每台设备不同，或属于第三方协议资料 | 使用第 2.4 节的工具提取每台设备的数据。设置 `PIANO_POWER_MIPPS=0` 可跳过 MiPPS 密钥进行构建。 |
 | G6 | **写入工具固定为参考设备**：`tooling/persist/common.py`（GPT sha256、LBA、启动分区哈希、`CRITICAL-BACKUP` 路径）、`build-gpt.py`（来自该设备的分区表）、`make-root-image.sh` 的写入计划 | 它是为一台平板写的 | 从本机自己的备份生成设备配置 JSON（`tooling/repro/unit-profile.py` 是只读的起点），由 `common.py` 读取以替代其常量，并对每个配置运行 `test-persist.py` 的模拟平板会话。在此之前，第二台设备上不做任何写入 |
 | G7 | `boot_a` 签名和校验 | `tooling/persist/sign.sh` 委托参考设备的签名主机，`build-boot.py --verify` 要求参考设备的密钥。 | 使用本机的 `boot-signing.pem` 和 `boot-profile.json`（Ubuntu INSTALL §3）建立本地 `avbtool` 流程，并使用本机的公钥验证。 |

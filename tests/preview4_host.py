@@ -9,9 +9,6 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-METAL = ROOT / 'tooling/metal'
-DIRECT = METAL / 'c179/direct'
-ENGINE = METAL / 'direct-a830'
 
 
 def section(path, start, end):
@@ -42,11 +39,18 @@ def idr(y):
 
 
 def build(tmp):
+    # This historical source-level probe is separate from prebuilt pack verification.
+    if not os.getenv('DIRECTMETAL_TEST_FIXTURES'):
+        raise SystemExit('Set DIRECTMETAL_TEST_FIXTURES to the archived c179 and direct-a830 fixture directory')
+    metal = Path(os.environ['DIRECTMETAL_TEST_FIXTURES'])
+    direct = metal / 'c179/direct'
+    engine = metal / 'direct-a830'
+
     def emit(name, *parts):
         (tmp / name).write_text('\n'.join(parts))
 
     def part(file, start, end):
-        return section(DIRECT / f'Direct{file}.inc', start, end)
+        return section(direct / f'Direct{file}.inc', start, end)
 
     emit('ranges.inc', part('Metal', 'struct DirectRange {', 'struct DirectAccess {'),
          part('Stats', 'struct DirectReachStats {', 'struct DirectStatsQueue {'))
@@ -55,7 +59,7 @@ def build(tmp):
     emit('lookup.inc', part('Reflection', 'struct DirectArgumentHandles {', 'static NAMDirectComputeReflection*'),
          part('Commands', 'struct DirectBoundArguments {', 'struct DirectKernelLookups {'),
          part('Arguments', 'static bool directSiblingFound', 'static void directCountKernelLookups'))
-    transport = ENGINE / 'render/DirectRenderTransport.cpp'
+    transport = engine / 'render/DirectRenderTransport.cpp'
     emit('period.inc', section(transport.with_suffix('.hpp'), 'static constexpr auto sample_period',
                                'static constexpr uint64_t batch_bytes'))
     emit('expire.inc', section(transport, 'const auto cutoff = now - TransientCredit::sample_period;',
@@ -64,7 +68,7 @@ def build(tmp):
     env = dict(os.environ, TMPDIR=str(tmp))
     ffmpeg = Path('/opt/homebrew/opt/ffmpeg')
     subprocess.run(['clang++', '-std=c++20', '-fobjc-arc', '-framework', 'Foundation',
-                    '-I', tmp, '-I', ENGINE, '-I', ffmpeg / 'include',
+                    '-I', tmp, '-I', engine, '-I', ffmpeg / 'include',
                     '-L', ffmpeg / 'lib', '-lavcodec', '-lavutil', '-Wall', '-Werror', '-O0',
                     Path(__file__).with_suffix('.mm'), '-o', tmp / 'host'], env=env, check=True)
 

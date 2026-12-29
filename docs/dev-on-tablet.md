@@ -63,10 +63,9 @@ bash tooling/repro/check-host.sh
 bash tooling/kernel/daily-kernel.sh --dry-run
 ```
 
-Bootstrap installs missing Homebrew tools for Python, LLVM, GNU sed, Bison, Mesa, EFI, DTBs, archives
-and IPSW work. It installs the pinned Rust nightly with rust-src, fetches the Direct Mesa and
-translator commits and the required [UniXNU pins](../unixnu.lock). The first builds still need
-network access for Cargo, the builders' Python virtual environments and other public source pins.
+Bootstrap installs missing Homebrew tools for Python, LLVM, GNU sed, Bison, EFI, DTBs, archives
+and IPSW work and fetches the required [UniXNU pins](../unixnu.lock). First builds need network
+access for uncached public inputs.
 A fresh destination gets main with history, needed for the release recipes. An existing checkout
 keeps its branch and files. The launcher runs PianoBacklight's host test and builds two arm64e objects.
 It writes mode 0600 `build.env` and `build-site.toml` under `~/.config/piano/`, leaving the existing
@@ -76,8 +75,7 @@ to exchange source. Keep caches and ready directories local.
 For a complete root rebuild, follow [Building](building.md). The verified KC and base trust bundle
 do not replace IPSW extraction, decryption, privileged APFS image creation or the private Data seed.
 `K273_INPUTS` keeps those products outside the replaceable store. The firmware step fetches Mu and its
-board dependencies. For legacy Turnip work, supply the separate Mesa, frontend and bridge inputs
-documented in [the Turnip script](../tooling/metal/build-turnip-a830.sh). The trunk bundle uses Direct.
+board dependencies. See [prebuilt enhancements](directmetal-directinfer.md) to populate the local cache.
 
 ## What to supply privately
 

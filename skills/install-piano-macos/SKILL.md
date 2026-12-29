@@ -51,8 +51,8 @@ host (macOS 27.2.1 26B131, Xcode 27.2 27B52):
 |---|---|---|
 | Xcode 27 | `file` of `Xcode.app/Contents/MacOS/Xcode`, the toolchain's `clang` and `ld`: `Mach-O 64-bit executable arm64` (no x86_64 slice) | the compiler and linker the build calls (`xcrun clang`, `xcrun ld`) do not run on Intel |
 | macOS 27 | `/usr/bin/kmutil`, `/usr/bin/compression_tool`, `/usr/bin/hdiutil`: `arm64e` and `arm64e.x1` slices only | macOS 27 itself runs only on Apple silicon. Only a few tools (`aea`, `codesign`, `newfs_apfs`) still carry x86_64 slices |
-| Build steps that execute what they compile | `tooling/k27/build-piano-micns.sh` compiles `plugin_host` with `-arch arm64e` and runs it to load and grade the CoreAudio plug-in. `tooling/metal/check-turnip-a830-host.py` runs arm64e Turnip test processes | an Intel CPU cannot execute arm64e code (Rosetta translates x86_64 to arm64, never the other way) |
-| Homebrew prefix | `/opt/homebrew` (Apple silicon's prefix) is hard-coded in `tooling/metal/build-turnip-a830.sh`, `tooling/kc/build-kc-k27.sh`, `tooling/k27/build-native-gop-display.sh`, `build-native-piano-touch.sh`, `tooling/persist/maint-session.py` and the k27 kernel script | Intel Homebrew (`/usr/local`) misses these paths. Some have overrides (`PYTHON315`, `LLVM_NM`, `LLVM_BIN`), not all |
+| Build steps that execute what they compile | `tooling/k27/build-piano-micns.sh` compiles `plugin_host` with `-arch arm64e` and runs it to load and grade the CoreAudio plug-in. | an Intel CPU cannot execute arm64e code (Rosetta translates x86_64 to arm64, never the other way) |
+| Homebrew prefix | `/opt/homebrew` (Apple silicon's prefix) is hard-coded in `tooling/kc/build-kc-k27.sh`, `tooling/k27/build-native-gop-display.sh`, `build-native-piano-touch.sh`, `tooling/persist/maint-session.py` and the k27 kernel script | Intel Homebrew (`/usr/local`) misses these paths. Some have overrides (`PYTHON315`, `LLVM_NM`, `LLVM_BIN`), not all |
 | Not blockers | `ld-classic` (ld64-957, the kernel's linker) is universal (x86_64 + arm64). `fastboot` is universal. `ipsw` has x86_64 releases. `kmutil` is not used: the KC is linked by the repository's Python builder. Ad hoc `codesign` works on either | - |
 
 Caveats: only macOS 27.2.1 with Xcode 27.2 has been tested. Xcode 27 declares macOS 26.6 as its minimum
@@ -235,7 +235,7 @@ caches, pinned) and copies the Data seed (`K273_SEED`, G3). The entry script ref
 
 Set the verified KDK and kext header paths and ld-classic inputs (G1). Supply the Metal inputs for A830 (G4).
 The `kernel` step builds the vma2 reference and the mac17j relink in separate directories under `K27_BUILD_ROOT`.
-[Standalone inputs](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal inputs](../../tooling/metal/UPSTREAM)
+[Standalone inputs](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal inputs](../../docs/directmetal-directinfer.md)
 
 ```sh
 K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh kernel fd image
@@ -365,7 +365,7 @@ Keep unit-specific inputs, keys and seeds private. Resolve each applicable gap b
 | G1 | KDK, kext headers and ld-classic | The standalone build verifies their content. | Set the paths and trusted SHA-256 digests documented in the [build guide](../../docs/ci.md#phase-3-standalone-kernel-build). |
 | G2 | Base trust bundle | Retains the locally signed userland modules. | Set `K273_BASE_TRUST` to the reference bundle or set `K273_BASE_TRUST_SHA256` for an alternate bundle. |
 | G3 | A clean Data seed | The reference seeds contain account data. | Supply your own seed with `K273_SEED` and its digest with `K273_SEED_SHA256`. |
-| G4 | Metal inputs | A830 acceleration requires Mesa, frontend, bind helper and a path-remapped arm64e bridge. | Supply the paths and trusted SHA-256 digests in the [Metal input contract](../../tooling/metal/UPSTREAM). |
+| G4 | Metal inputs | A830 acceleration uses the signed DirectMetal pack. | See [enhancement packs](../../docs/directmetal-directinfer.md). |
 | G5 | Per-device data (2.4) and MiPPS keys | per unit, or third-party protocol material | Extract each unit's data with the tools in 2.4. `PIANO_POWER_MIPPS=0` builds without MiPPS keys. |
 | G6 | **The write tooling is pinned to the reference unit**: `tooling/persist/common.py` (GPT sha256s, LBAs, boot-partition hashes, the `CRITICAL-BACKUP` paths), `build-gpt.py` (from that unit's tables), `make-root-image.sh`'s write plan | it was written for one tablet | a device profile JSON made from the unit's own backups (`tooling/repro/unit-profile.py` is the read-only start), read by `common.py` instead of its constants, with `test-persist.py`'s fake-tablet session run per profile. Until then, no write on a second unit |
 | G7 | `boot_a` signing and verification | `tooling/persist/sign.sh` delegates to the reference signing host and `build-boot.py --verify` expects the reference key. | Use a local `avbtool` workflow with the unit's own `boot-signing.pem` and `boot-profile.json` (Ubuntu INSTALL §3), with verification against that unit's public key. |

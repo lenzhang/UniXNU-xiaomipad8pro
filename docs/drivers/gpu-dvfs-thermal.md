@@ -608,7 +608,7 @@ caps. The 60 Hz result alone cannot release a 120 Hz plus charging gate.
 
 The original audit also passed the display, thermal, policy, frame-time and sustain graders, plus the Turnip/Metal
 host simulators, cache fallback and ANGLE family tests with their matching bundles.
-[Frame-time host runner](../../tooling/native/piano-frametime/run-tests.sh) · [Turnip host simulator](../../tooling/metal/check-turnip-a830-host.py)
+[Frame-time host runner](../../tooling/native/piano-frametime/run-tests.sh) · [Turnip host simulator](https://github.com/lenzhang/DirectMetal)
 
 ## Fix-image gate
 
