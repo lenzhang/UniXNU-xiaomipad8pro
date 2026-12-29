@@ -601,6 +601,229 @@ air_same_guard(const struct air_window *a, const struct air_window *b)
           a->limit_lo == b->limit_lo && a->limit_end == b->limit_end;
 }
 
+/* A checked halfword result is masked wherever its AIR bounds check fails.
+ * The ISAM descriptor already returns zero per out-of-range component, so the
+ * address select is redundant for every use that mask covers. Removing it
+ * exposes adjacent offsets to the wrap-aware join below, including
+ * one-sided tails and offsets that wrap to a valid element in the other read. */
+static bool
+air_half_zero_use(nir_def *value, nir_def *guard, unsigned depth)
+{
+   if (!depth)
+      return false;
+   bool masked = false;
+   nir_foreach_use_including_if(src, value) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(src));
+      if (alu->op == nir_op_bcsel && src == &alu->src[1].src &&
+          alu->src[0].src.ssa == guard && air_literal(alu->src[2].src.ssa, 0)) {
+         masked = true;
+         continue;
+      }
+      const bool convert = (alu->op == nir_op_u2u32 || alu->op == nir_op_mov ||
+                            alu->op == nir_op_ishl || alu->op == nir_op_iand) &&
+                           src == &alu->src[0].src;
+      if (!convert || !air_half_zero_use(&alu->def, guard, depth - 1))
+         return false;
+      masked = true;
+   }
+   return masked;
+}
+
+/* Return b-a for small linear address expressions. OR is addition only on
+ * bits proved clear, exactly as in air_base_offset above. */
+static bool
+air_half_delta(nir_def *a, nir_def *b, int64_t *delta, unsigned depth)
+{
+   if (a == b) {
+      *delta = 0;
+      return true;
+   }
+   if (!a || !b || !depth || a->bit_size != 32 || b->bit_size != 32)
+      return false;
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_def *expr = side ? b : a;
+      for (unsigned i = 0; i < 2; ++i) {
+         uint32_t c;
+         if (!tile_literal(tile_operand(expr, nir_op_iadd, i), &c))
+            continue;
+         nir_def *rest = tile_operand(expr, nir_op_iadd, 1 - i);
+         int64_t d;
+         if (rest && air_half_delta(side ? a : rest, side ? rest : b, &d, depth - 1)) {
+            *delta = side ? d + c : d - c;
+            return true;
+         }
+      }
+   }
+   if (!nir_def_is_alu(a) || !nir_def_is_alu(b))
+      return false;
+   nir_alu_instr *aa = nir_def_as_alu(a), *bb = nir_def_as_alu(b);
+   if (aa->op != bb->op)
+      return false;
+   if (aa->op == nir_op_ishl || aa->op == nir_op_imul) {
+      uint32_t c;
+      if (!tile_literal(aa->src[1].src.ssa, &c) || !air_literal(bb->src[1].src.ssa, c))
+         return false;
+      int64_t d;
+      if (!air_half_delta(aa->src[0].src.ssa, bb->src[0].src.ssa, &d, depth - 1))
+         return false;
+      *delta = aa->op == nir_op_ishl ? d * (int64_t)(UINT64_C(1) << (c & 31)) : d * c;
+      return true;
+   }
+   if (aa->op == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i)
+         if (aa->src[i].src.ssa == bb->src[i].src.ssa)
+            return air_half_delta(aa->src[1 - i].src.ssa, bb->src[1 - i].src.ssa, delta, depth - 1);
+   }
+   if (aa->op == nir_op_ior) {
+      for (unsigned i = 0; i < 2; ++i) {
+         if (aa->src[i].src.ssa != bb->src[i].src.ssa)
+            continue;
+         uint32_t ca, cb;
+         nir_def *other = aa->src[i].src.ssa;
+         if (!tile_literal(aa->src[1 - i].src.ssa, &ca) || !tile_literal(bb->src[1 - i].src.ssa, &cb) ||
+             (ca & ~air_zero_low_bits(other)) || (cb & ~air_zero_low_bits(other)))
+            return false;
+         *delta = (int64_t)cb - ca;
+         return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+air_half_find_guard(nir_def *value, unsigned depth)
+{
+   if (!depth)
+      return NULL;
+   nir_foreach_use_including_if(src, value) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(src));
+      if (alu->op == nir_op_bcsel && src == &alu->src[1].src)
+         return alu->src[0].src.ssa;
+      if ((alu->op == nir_op_u2u32 || alu->op == nir_op_mov || alu->op == nir_op_ishl || alu->op == nir_op_iand) &&
+          src == &alu->src[0].src) {
+         nir_def *guard = air_half_find_guard(&alu->def, depth - 1);
+         if (guard)
+            return guard;
+      }
+   }
+   return NULL;
+}
+
+static nir_def *
+air_half_unchecked(nir_builder *b, nir_def *address, nir_def *guard)
+{
+   if (tile_operand(address, nir_op_bcsel, 0) == guard &&
+       air_literal(tile_operand(address, nir_op_bcsel, 2), 0))
+      return tile_operand(address, nir_op_bcsel, 1);
+   if (!nir_def_is_alu(address))
+      return NULL;
+   nir_alu_instr *alu = nir_def_as_alu(address);
+   const bool identity = alu->op == nir_op_iadd && air_literal(alu->src[0].src.ssa, 0);
+   const bool align = alu->op == nir_op_iand && air_literal(alu->src[1].src.ssa, ~1u);
+   const bool shift = (alu->op == nir_op_ishl || alu->op == nir_op_ushr) &&
+                      air_literal(alu->src[1].src.ssa, 1);
+   if (!identity && !align && !shift)
+      return NULL;
+   nir_def *next = air_half_unchecked(b, alu->src[0].src.ssa, guard);
+   if (!next)
+      return NULL;
+   return align ? next : nir_build_alu2(b, alu->op, next, alu->src[1].src.ssa);
+}
+
+struct air_half {
+   nir_intrinsic_instr *load;
+   nir_def *offset;
+};
+
+static bool
+air_half_read(nir_builder *b, nir_intrinsic_instr *load, struct air_half *out)
+{
+   if (load->intrinsic != nir_intrinsic_load_ssbo || load->def.bit_size != 16 ||
+       load->def.num_components != 1 || nir_intrinsic_offset_shift(load) ||
+       nir_intrinsic_align_mul(load) < 2 || nir_intrinsic_align_offset(load) & 1)
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(load);
+   if (access == (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE)) {
+      *out = (struct air_half){load, load->src[1].ssa};
+      return true;
+   }
+   if (access != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
+      return false;
+   nir_def *guard = air_half_find_guard(&load->def, 8);
+   if (!guard || !air_half_zero_use(&load->def, guard, 8))
+      return false;
+   nir_def *offset = air_half_unchecked(b, load->src[1].ssa, guard);
+   if (!offset)
+      return false;
+   nir_src_rewrite(&load->src[1], offset);
+   nir_intrinsic_set_access(load, ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   *out = (struct air_half){load, offset};
+   return true;
+}
+
+static bool
+air_half_between(nir_instr *first, nir_instr *last)
+{
+   for (nir_instr *instr = nir_instr_next(first); instr != last; instr = nir_instr_next(instr)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_ssbo && intr->intrinsic != nir_intrinsic_load_ubo &&
+          intr->intrinsic != nir_intrinsic_bindless_resource_ir3)
+         return false;
+   }
+   return true;
+}
+
+static bool
+join_adjacent_halves(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      struct air_half halves[128];
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic || count == ARRAY_SIZE(halves))
+            continue;
+         b.cursor = nir_before_instr(instr);
+         if (air_half_read(&b, nir_instr_as_intrinsic(instr), &halves[count]))
+            ++count;
+      }
+      for (unsigned i = 0; i < count; ++i) {
+         for (unsigned j = i + 1; j < count; ++j) {
+            struct air_half *lo = &halves[i], *hi = &halves[j];
+            int64_t delta;
+            if (lo->load->src[0].ssa != hi->load->src[0].ssa ||
+                !air_half_delta(lo->offset, hi->offset, &delta, 12) || delta != 2 ||
+                !air_half_between(&lo->load->instr, &hi->load->instr))
+               continue;
+            b.cursor = nir_before_instr(&lo->load->instr);
+            /* With two-byte alignment, only fffffffe + 2 wraps. Read the
+             * wrapped high half as component zero instead of joining the
+             * two addresses into an out-of-range vector. */
+            nir_def *wrap = nir_ieq_imm(&b, lo->offset, UINT32_MAX - 1);
+            nir_def *offset = nir_bcsel(&b, wrap, nir_imm_int(&b, 0), lo->offset);
+            nir_def *vec = nir_load_ssbo(&b, 2, 16, lo->load->src[0].ssa, offset,
+                                         .align_mul = 2,
+                                         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+            nir_def_rewrite_uses(&lo->load->def, nir_channel(&b, vec, 0));
+            nir_def *high = nir_bcsel(&b, wrap, nir_channel(&b, vec, 0), nir_channel(&b, vec, 1));
+            nir_def_rewrite_uses(&hi->load->def, high);
+            nir_instr_remove(&hi->load->instr);
+            nir_instr_remove(&lo->load->instr);
+            nir_validate_shader(nir, "adjacent halves");
+            return nir_progress(true, impl, nir_metadata_control_flow);
+         }
+      }
+   }
+   return false;
+}
+
 /* Keep runs in one basic block. Use the earliest descriptor so the new
  * instruction dominates every use, even for out-of-order field reads.
  * Never bridge a hole or touch an extra word on a masked-off path. */

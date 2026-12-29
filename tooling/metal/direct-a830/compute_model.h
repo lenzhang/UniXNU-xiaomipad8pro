@@ -395,7 +395,7 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       MODEL_CHECK(a->c[0].u32 >= MODEL_BUFFER_VIEW && a->c[0].u32 - MODEL_BUFFER_VIEW < PIANO_DIRECT_BINDINGS);
       const uint32_t *slot = &m->storage[4 * m->view[a->c[0].u32 - MODEL_BUFFER_VIEW]];
       const uint64_t base = slot[0] | (uint64_t)slot[1] << 32;
-      const uint32_t at = b->c[0].u32 << nir_intrinsic_offset_shift(in);
+      const uint64_t at = (uint64_t)b->c[0].u32 << nir_intrinsic_offset_shift(in);
       /* A buffer view returns zero for an element past its end. */
       for (unsigned i = 0; i < n; ++i)
          if (at + (i + 1) * bits / 8 <= slot[2])

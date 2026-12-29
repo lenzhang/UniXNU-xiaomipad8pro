@@ -406,6 +406,69 @@ buffer_turns(const char *path)
    return wrong;
 }
 
+/* Adjacent checked halves share one vector ISAM read, but never a result
+ * mask. Check every short tail, both halves' guards and wrapped offsets. */
+static unsigned
+adjacent_halves(const char *path)
+{
+   static struct model m;
+   static const uint32_t lengths[] = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 24, 32, 64};
+   static const uint32_t offsets[] = {0, 1, 2, 3, 5, 7, 15, 31, 0x7fffffff, 0xfffffffe, 0xffffffff};
+   const uint32_t local[3] = {4, 1, 1};
+   uint16_t from[32];
+   for (unsigned i = 0; i < ARRAY_SIZE(from); ++i)
+      from[i] = 0x9e37u * (i + 1);
+   unsigned wrong = 0;
+   for (unsigned kind = 0; kind < 2; ++kind) {
+      const struct kernel k = build(path, kind ? "separated_halves" : "adjacent_halves",
+                                    local, UINT32_MAX, 0, NULL, 0);
+      unsigned scalar = 0, vector = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(received)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            scalar += in->intrinsic == nir_intrinsic_load_ssbo && in->def.bit_size == 16 &&
+                      in->def.num_components == 1;
+            vector += in->intrinsic == nir_intrinsic_load_ssbo && in->def.bit_size == 16 &&
+                      in->def.num_components == 2;
+         }
+      }
+      if ((kind ? scalar != 2 || vector : scalar || vector != 1)) {
+         fprintf(stderr, "adjacent-halves: kind %u has %u scalar and %u vector loads\n", kind, scalar, vector);
+         ++wrong;
+      }
+      for (unsigned l = 0; l < ARRAY_SIZE(lengths); ++l) {
+         for (unsigned o = 0; o < ARRAY_SIZE(offsets); ++o) {
+            uint32_t out[8], want[8] = {0};
+            memset(out, 0xa5, sizeof(out));
+            for (unsigned lane = 0; lane < 4; ++lane) {
+               for (unsigned c = 0; c < 2; ++c) {
+                  const uint32_t at = offsets[o] + 4 * lane + c * (kind + 1);
+                  const uint32_t byte = 2 * at;
+                  if (lengths[l] >= 2 && byte <= lengths[l] - 2)
+                     want[2 * lane + c] = from[byte / 2];
+               }
+            }
+            model_begin(&m, received, k.subgroup, k.views);
+            model_buffer(&m, 0, from, lengths[l]);
+            model_buffer(&m, 1, out, sizeof(out));
+            model_buffer(&m, 2, (void *)&offsets[o], sizeof(offsets[o]));
+            model_group(&m, 0, 0, 0);
+            model_end(&m);
+            for (unsigned i = 0; i < ARRAY_SIZE(out); ++i) {
+               if (out[i] == want[i])
+                  continue;
+               fprintf(stderr, "adjacent-halves: kind %u, %u bytes, first %#x: word %u is %08x, not %08x\n",
+                       kind, lengths[l], offsets[o], i, out[i], want[i]);
+               ++wrong;
+            }
+         }
+      }
+   }
+   return wrong;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -413,7 +476,8 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
    const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) :
                           !strcmp(argv[1], "tile-fields") ? tile_fields(argv[2]) :
-                          !strcmp(argv[1], "buffer-turns") ? buffer_turns(argv[2]) : pixel_reads(argv[2]);
+                          !strcmp(argv[1], "buffer-turns") ? buffer_turns(argv[2]) :
+                          !strcmp(argv[1], "adjacent-halves") ? adjacent_halves(argv[2]) : pixel_reads(argv[2]);
    ralloc_free(received);
    glsl_type_singleton_decref();
    printf("%s: %u wrong\n", argv[1], wrong);
