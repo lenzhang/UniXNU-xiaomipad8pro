@@ -251,7 +251,7 @@ class ReleaseAssets(unittest.TestCase):
 
     def test_the_screen_ends_at_the_files_size_and_never_goes_back(self):
         self.server.content, self.server.each = os.urandom(9 * transfer.PIECE + 7), transfer.PIECE // 2
-        screen = shown_progress.Progress(shown_progress.STEPS['update-installer'], {})
+        screen = shown_progress.Progress(('download',), {})   # transfer alone, before installation
         percents = []
 
         def show(*args):

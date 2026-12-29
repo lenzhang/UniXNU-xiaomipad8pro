@@ -26,24 +26,32 @@ def cmdline_words(text):
     return dict(word.split('=', 1) for word in text.split() if '=' in word)
 
 
-def write_image(path, device):
+def write_image(path, device, status=None):
     """Write the partition image PATH to DEVICE from its start and read it back from the disk. Returns the bytes written."""
     size = Path(path).stat().st_size
     with Path(path).open('rb') as image, open(device, 'r+b', buffering=0) as disk:
         if disk.seek(0, os.SEEK_END) < size:
             raise ValueError(f'{path} ({size} B) does not fit {device}')
         disk.seek(0)
+        if status:
+            status('write', 0, size, 'bytes')
         while data := image.read(CHUNK):
             if disk.write(data) != len(data):
                 raise OSError(f'short write to {device}')
+            if status:
+                status('write', image.tell(), size, 'bytes')
         os.fsync(disk.fileno())
         if stat.S_ISBLK(os.fstat(disk.fileno()).st_mode):
             fcntl.ioctl(disk, BLKFLSBUF)   # what is read back comes from the disk, not from this write
         image.seek(0)
         disk.seek(0)
+        if status:
+            status('verify', 0, size, 'bytes')
         while data := image.read(CHUNK):
             if disk.read(len(data)) != data:
                 raise ValueError(f'{device} reads back differently')
+            if status:
+                status('verify', image.tell(), size, 'bytes')
     return size
 
 
@@ -78,7 +86,8 @@ class LocalFastboot:
     discards it as the bootloader's erase unmaps it, and the variables come from ABL's identity arguments. Partitions are found by
     name in sysfs, which follows the table the kernel has read last."""
 
-    def __init__(self, shell, disk):
+    def __init__(self, shell, disk, status=None):
+        self.status = status
         self.shell = shell
         self.disk = disk
 
@@ -127,4 +136,4 @@ class LocalFastboot:
 
     def flash(self, name, path):
         device = self.writable(name)
-        print(f'LOCAL flash {name} ({device}): {write_image(path, self.shell.path(device))} bytes written and read back', flush=True)
+        print(f'LOCAL flash {name} ({device}): {write_image(path, self.shell.path(device), self.status)} bytes written and read back', flush=True)

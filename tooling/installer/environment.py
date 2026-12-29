@@ -78,6 +78,7 @@ class Environment:
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
         nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
+        self.events.status('environment')
         own, directory = self.own_env()
         with self.esp(write=True, table=table) as root:
             if self.channel.run(f'if piano-self-image {shlex.quote(str(root / directory))}; then echo present; fi') == 'present':
@@ -87,6 +88,7 @@ class Environment:
 
     def download_env(self, root, version, url, sha256=None):
         """VERSION's installer.img from URL, put on the ESP for the boot menu: this release's, or, with its SHA256, another's."""
+        self.events.status('image')
         module, staged, image = self.assembly(), self.work / 'installer-env', root / DIR / 'installer.img'
         image.parent.mkdir(parents=True, exist_ok=True)
 
@@ -115,10 +117,13 @@ class Environment:
         self.drop_envs(root, used, None if staged else directory)
         if staged:
             self.need_room(root, [(staged / name).stat().st_size for name in ENV])
-            for name in ENV:
+            self.events.status('env_files', 0, len(ENV))
+            for count, name in enumerate(ENV, 1):
                 self.put(root, f'{directory}/{name}', staged / name)
+                self.events.status('env_files', count, len(ENV))
             self.channel.run('sync')
         if used != directory and text is not None:
+            self.events.status('menu')
             self.put_bytes(root, MENU, set_installer(text, directory, args).encode())
             self.channel.run('sync')
         self.drop_envs(root, directory)
@@ -143,6 +148,7 @@ class Environment:
         """Another release's installer environment in the place of this one, and the next start in the boot menu. The one-time
         requests name the systems and the menu, not an entry of the menu."""
         self.events.step('check')
+        self.events.status('power')
         self.check_power()
         self.events.step('download')
         module, release, sums = self.assembly(), self.target_release, self.work / 'PREBUILT-SHA256SUMS'
@@ -152,6 +158,7 @@ class Environment:
         need(sha256, 'PREBUILT-SHA256SUMS lists no installer.img')
         with self.esp(write=True) as root:
             self.download_env(root, release['version'], release['image_url'], sha256)
+            self.events.status('finish')
         self.channel.run('installer-device set-next-boot menu')
         print(f'Installer environment updated to {release["version"]}.', flush=True)
 

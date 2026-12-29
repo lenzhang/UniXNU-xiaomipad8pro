@@ -9,7 +9,7 @@ prebuilt archives, Apple's own files and this tablet's Android partitions, with 
 
 Every function returns or stages the same things: the ESP files of one version, whose folder below EFI/UniXNU/Payloads the menu names,
 the parts of boot_a, and this repository's programs for macOS's own updater. RELEASE says what they are made for."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import importlib.util
 import json
@@ -42,7 +42,6 @@ from tooling.persist.volumes import apfs_vm, boot, build_volumes, direct, system
 from tooling.persist.volumes.installation import Window, resume  # noqa: E402, F401
 
 BESIDE, SCRATCH, GIB, PAGE = direct.BESIDE, direct.SCRATCH, direct.GIB, direct.PAGE
-STAGES = 8   # of an assembly's progress, each as long as the decryption, which is counted in its bytes
 MODULE = Path('/lib/modules/apfs.ko')
 PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck, macho-inventory and lzma-encode built for the tablet
 SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
@@ -82,6 +81,7 @@ class Release:
     published: str = None  # in place of https://raw.githubusercontent.com, for a test: where the UEFI's vendor modules are published
     module: Path = MODULE
     programs: Path = PROGRAMS
+    status: object = lambda *args: None   # optional event sink, separate from the download/cancel callback
 
     def __post_init__(self):
         self.version = (REPO / 'VERSION').read_text().strip()
@@ -117,13 +117,38 @@ def unpacked(release, cache, work):
     output = work / 'build'
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    tool(PREBUILT.relative_to(REPO))['unpack'](cache, output, ROLES)
+    unpack = tool(PREBUILT.relative_to(REPO))['unpack']
+    for role in ROLES:
+        release.status(role)
+        unpack(cache, output, (role,))
+    release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
     return output
 
 
-def collection(output, kernelcache, reader, known):
+def link_collection(link, output, inputs, groups, env, status):
+    """kc-build.py writes one unbuffered completion line per native kext. Never expose its log on the wire."""
+    log = output / 'collection/kernelcollection.log'
+    status('link')
+    reported = 0
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(link, output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(groups, 'release\nprebuilt'), env)
+        while True:
+            finished, _ = wait([job], timeout=0.25)
+            try:
+                count = log.read_bytes().count(b': linked, header at ')
+            except OSError:   # the linker creates the log after it stages and checks the inputs
+                count = 0
+            if count > reported:
+                reported = count
+                status('link', count)
+            if finished:
+                return job.result()
+
+
+def collection(output, kernelcache, reader, known, status):
     """The kernel collection of the prebuilt kernel and drivers with Apple's, the vendor images its drivers embed filled in."""
+    status('base')
     support = tool('tooling/build/support/collection.py')
     base, inputs = output / 'base-kernelcache.bin', output / 'inputs'
     pin = json.loads(macos_release.PINS.read_text())['kernelcache']['sha256']
@@ -131,14 +156,17 @@ def collection(output, kernelcache, reader, known):
                    stdout=subprocess.DEVNULL)
     groups = support['board']()['GROUPS']
     names = [row['file'] for group in groups.values() for row in group.get('firmware', [])]
-    for name, data in stock_firmware.collect(reader, known, names).items():
+    status('firmware')
+    firmware = stock_firmware.collect(reader, known, names)
+    for count, (name, data) in enumerate(firmware.items(), 1):
         path = inputs / 'firmware' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        status('firmware', count, len(firmware))
     os.environ['PIANO_FWSET'] = known['short_name']   # firmware.py checks the images against this set
     # The link also lists its symbols for a developer, with llvm-nm, which the environment does not carry.
     env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1', LLVM_NM='true')
-    support['link'](output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(groups, 'release\nprebuilt'), env)
+    link_collection(support['link'], output, inputs, groups, env, status)
     return output / 'collection/kernelcollection.bin'
 
 
@@ -190,11 +218,14 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     tree = release.out / 'esp'
     shutil.rmtree(tree, ignore_errors=True)
     setup = output / 'setup'
+    release.status('programs')
     files, records = programs(release, output, work)
     with stock_firmware.stock(release.shell) as reader:
         known = stock_firmware.installed_set(reader)
-        kc = collection(output, kernelcache, reader, known)
+        kc = collection(output, kernelcache, reader, known, release.status)
+        release.status('drivers')
         driver_files(kc, reader, known, tree)
+    release.status('payload')
     apply = setup / userland_seed.APPLY
     if adopted:
         trust = adopted.trust(apple, [*records, *before])
@@ -270,23 +301,27 @@ class Making:
         release = self.release
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
+        release.status('archives')
         transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        release.status('apple')
         images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror)
-        stage = sum(member['plain_bytes'] for member, *_ in encrypted)
-        self.steps = Progress(release.progress, 'assemble', STAGES * stage)
-        self.stage = stage
+        def report(step, done, total):
+            release.status('decrypt', done, total, 'bytes')
+
+        written = Progress(report, 'assemble', sum(member['plain_bytes'] for member, *_ in encrypted))
         for member, archive, key, plain in encrypted:
             if plain:
-                decrypt(member, archive, key, plain, 0, self.steps)
+                decrypt(member, archive, key, plain, 0, written)
                 archive.unlink()
             else:
                 if member['plain_bytes'] > room:
                     raise ValueError(f'{member["plain"]} does not fit the new system disk')
-                decrypt(member, archive, key, disk, offset, self.steps)
+                decrypt(member, archive, key, disk, offset, written)
         self.output = unpacked(release, cache, self.kept)
         self.apple = apple_trust(images)
         self.kernelcache = shutil.copyfile(images['KernelCache'], self.kept / 'kernelcache')
         if self.settings is not None:
+            release.status('overlay')
             tools, archive = apfs_vm.Local(directory, release.module, release.programs), directory / 'originals.tar'
             with archive.open('wb') as out:
                 out.truncate(account_seed.ORIGINALS_SIZE)
@@ -298,29 +333,29 @@ class Making:
             account_seed.overlay(overlay, self.settings, archive)
             userland_seed.add(overlay, userland_seed.read(self.output / 'setup' / userland_seed.PACKAGE))
             self.recipe['overlay'] = overlay
+        release.status('volumes')
         return images
 
     def prepare(self, tools, disk, record, seed):
         """direct.py, with the volumes made and checked: their code scanned, and the boot files that trust it."""
-        self.steps.add(2 * self.stage)
+        self.release.status('inventory')
         stream = self.kept / 'inventory.bin'
         build_volumes.inventory(tools, disk, record, Path(self.release.programs) / 'macho-inventory', stream)
         roots = trust_gate.inventory_records(stream)
         stream.unlink()
-        self.steps.add(self.stage)
         self.result = boot_tree(self.release, self.output, self.kept, record, seed, roots, self.apple, self.kernelcache, self.before)
-        self.steps.add(self.stage)
         return esp_files(self.result['esp'])
 
     before = ()
 
+    copied_bytes = 0
+
     def copied(self, pages):
-        """The pages of a system copied over the installed one, in the stages that are left; the last of them ends with the step."""
-        left = self.steps.total - self.steps.done
-        self.steps.add(min(max(left - (1 << 20), 0), pages * PAGE * (STAGES - 5)))
+        """Only pages actually written to the replacement system count."""
+        self.copied_bytes += pages * PAGE
+        self.release.status('relocate', self.copied_bytes, None, 'bytes')
 
     def done(self):
-        self.steps.add(self.steps.total - self.steps.done)
         shutil.rmtree(self.kept)
         return self.result
 
@@ -344,6 +379,7 @@ def assemble(device, window, recipe, downloads, release):
     the file with the account's settings. DOWNLOADS: an empty directory where the scratch filesystem is mounted. Returns the ESP's
     files in OUT/esp (EFI/UniXNU/scan/disk.json too), the parts of boot_a and the programs."""
     making = Making(release, account_seed.load(recipe))
+    release.status('scratch')
     record = direct.assemble(device, window, downloads, macos_release.build(), release.module, release.programs,
                              making.members, making.recipe, making.prepare)
     (making.result['esp'] / SCAN / 'disk.json').write_text(json.dumps(record, indent=2) + '\n')
@@ -356,6 +392,7 @@ def assemble_beside(device, window, downloads, release, esp, installed):
     the installed system starts from. Returns what assemble() does."""
     making = Making(release)
     making.before = program_records(esp, installed)
+    release.status('scratch')
     direct.assemble_beside(device, window, downloads, macos_release.build(), release.module, release.programs,
                            making.members, making.recipe, making.prepare, esp, making.copied)
     return making.done()
@@ -390,6 +427,7 @@ def update(esp, installed, downloads, release):
         apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
         system.trust(apple, ())
     transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+    release.status('apple')
     archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
     output = unpacked(release, cache, work)
     if system:

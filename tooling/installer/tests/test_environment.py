@@ -128,7 +128,7 @@ class Tablet(environment.Environment):
         self.root, self.store, self.work = folder / 'root', folder / 'esp', work
         self.target_release, self.commands, self.shown = target, [], []
         self.channel, self.fb = self, types.SimpleNamespace(variable=lambda name: hex(BOOT_BYTES))
-        self.events = types.SimpleNamespace(step=lambda name: None, transferred=lambda *args: self.shown.append(args))
+        self.events = types.SimpleNamespace(step=lambda name: None, status=lambda *a: None, transferred=lambda *args: self.shown.append(args))
         work.mkdir(parents=True)
 
     def path(self, name):

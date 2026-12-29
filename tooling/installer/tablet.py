@@ -103,6 +103,9 @@ class Events:
     def transferred(self, name, done, total):
         pass
 
+    def status(self, key, done=0, total=None, unit=None):
+        pass
+
 
 class TabletInstaller(Environment):
     boot_unmarked = False
@@ -112,10 +115,10 @@ class TabletInstaller(Environment):
         """SIZES: the GiB of the systems and Shared an installation makes, where they are not the default."""
         need(mode in MODES, f'Unknown mode {mode}')
         self.channel = shell or LocalSerial()
-        self.fb = fastboot or LocalFastboot(self.channel, CFG['disk'])
+        self.events = events or Events()
+        self.fb = fastboot or LocalFastboot(self.channel, CFG['disk'], self.events.status)
         self.mode, self.region, self.account = mode, region, account or {}
         self.target_release = target_release
-        self.events = events or Events()
         self.assembly_module = assembly
         self.outputs = {}
         self.state = {}
@@ -581,7 +584,7 @@ class TabletInstaller(Environment):
         metadata = fields(RELEASE)
         return self.assembly()['Release'](
             identity=identity.load(self.identity_file().read_bytes()), hw_serial=self.args.serial, menu=menu, shell=self.channel,
-            out=out, progress=self.transferred, source=metadata.get('assets'), archive_sizes=metadata.get('archive_sizes'))
+            out=out, progress=self.transferred, status=self.events.status, source=metadata.get('assets'), archive_sizes=metadata.get('archive_sizes'))
 
     def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is
@@ -632,8 +635,11 @@ class TabletInstaller(Environment):
         menu = files.pop(MENU)
         self.drop_payloads(root)
         self.room(root, [path for rel, path in files.items() if not (root / rel).is_file()])
-        for rel, path in files.items():
+        self.events.status('esp', 0, len(files))
+        for count, (rel, path) in enumerate(files.items(), 1):
             self.put(root, rel, path)
+            self.events.status('esp', count, len(files))
+        self.events.status('menu')
         self.channel.run('sync')
         self.put(root, MENU, menu)
         self.channel.run('sync')
@@ -643,12 +649,16 @@ class TabletInstaller(Environment):
         restart. A new Data volume has them already."""
         made = self.assembled
         version = made['version']
+        self.events.status('shared')
         with self.shared(table) as root:
             place = root / UPDATES
             if whole:
                 self.room(root, [made['userland'][name] for name in ('package', 'apply')])
-                for name in ('package', 'apply'):
+                names = ('package', 'apply')
+                self.events.status('userland', 0, len(names))
+                for count, name in enumerate(names, 1):
                     self.put(root, f'{UPDATES}/{version}/{Path(made["userland"][name]).name}', made['userland'][name])
+                    self.events.status('userland', count, len(names))
             place.mkdir(parents=True, exist_ok=True)
             state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']), rollback=None,
                          result=dict(ok=True, text=''))
@@ -671,6 +681,7 @@ class TabletInstaller(Environment):
     def write_boot(self, keep):
         """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or accepted before a
         power cut left boot_a part written. KEEP: one that already is what this release would write stays."""
+        self.events.status('boot')
         self.boot_inputs()
         live = self.live_boot()
         whole, hooked = self.inspect_boot(live)
@@ -695,6 +706,7 @@ class TabletInstaller(Environment):
     def finish(self):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written.
+        self.events.status('finish')
         self.boot_unmarked = not boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
@@ -703,11 +715,13 @@ class TabletInstaller(Environment):
     # The transactions.
 
     def run_actions(self, actions, handlers):
-        for step, operation, name in actions:
+        pending = [(step, op, name) for step, op, name in actions if op + ':' + name not in self.state['completed']]
+        partitions = sum(step == 'partition' for step, _, _ in pending)
+        for index, (step, operation, name) in enumerate(pending):
             key = operation + ':' + name
-            if key in self.state['completed']:
-                continue
             self.events.step(step)
+            if step == 'partition':
+                self.events.status(operation, index, partitions, 'actions')
             handlers[operation](name)
             self.state['completed'].append(key)
             self.save_state()
@@ -731,7 +745,9 @@ class TabletInstaller(Environment):
     def install(self):
         keep = self.mode == 'reinstall-macos'
         self.events.step('check')
+        self.events.status('power')
         self.check_power()
+        self.events.status('layout')
         self.assembly()['preflight']()
         esp = self.read_esp()
         self.state = self.start(esp)
@@ -763,6 +779,7 @@ class TabletInstaller(Environment):
                 self.keep_installed_files()
             self.sensor_pack()
             self.identity_file()
+            self.events.status('backup')
             record = self.backup(esp)
             if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
                 self.check_aux_boot(record)
@@ -930,7 +947,9 @@ class TabletInstaller(Environment):
 
     def update(self):
         self.events.step('check')
+        self.events.status('power')
         self.check_power()
+        self.events.status('layout')
         change = self.new_macos()
         self.assembly()['preflight']()
         self.args.layout = self.installed_layout()
@@ -990,17 +1009,25 @@ class TabletInstaller(Environment):
         """The original Android triplet first, while the ESP holding the backup is still there; then the original GPT
         and the erase of userdata and metadata."""
         self.events.step('check')
+        self.events.status('power')
         self.check_power()
+        self.events.status('layout')
         backup, record = self.load_backup()
         original = self.original_table(backup, record)
         self.events.step('boot')
-        for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
+        images = ('init_boot_a', 'vendor_boot_a', 'boot_a')
+        for index, name in enumerate(images):
+            self.events.status('restore', index, len(images))
             self.fb.flash(name, backup / 'android' / (name + '.img'))
         self.events.step('partition')
         change = commands(self.table, original)
+        erase = ('userdata', 'metadata')
+        count = len(erase) + bool(change)
         if change:
+            self.events.status('table', 0, count, 'actions')
             self.write_table(self.table, original, change)
-        for name in ('userdata', 'metadata'):
+        for index, name in enumerate(erase, int(bool(change))):
+            self.events.status('erase', index, count, 'actions')
             self.fb.erase(name)
         print('Original Android boot and GPT restored. Complete Android setup again.', flush=True)
 
@@ -1008,6 +1035,7 @@ class TabletInstaller(Environment):
         self.connect()
         try:
             getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
+            self.events.status('readonly')
         finally:
             # If cleanup fails, even a diagnostic log must not reopen the disk.
             try:

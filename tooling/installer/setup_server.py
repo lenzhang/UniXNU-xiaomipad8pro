@@ -236,9 +236,12 @@ class Server(tablet.Events, Network):
 
     def new_progress(self):
         totals = dict(download=self.download_bytes())
+        if self.mode == 'update' and not self.change:
+            totals['assemble'] = NOMINAL_BYTES['boot']   # the boot set alone, no system disk
         if self.mode == 'restore-android':
             totals['boot'] = 200 << 20
-        return Progress(STEPS['new-macos' if self.change else self.mode], totals)
+        mode = 'new-macos' if self.change else self.mode
+        return Progress(STEPS[mode], totals, mode)
 
     def show_progress(self):
         battery, charging = self.probe.power()
@@ -256,12 +259,17 @@ class Server(tablet.Events, Network):
     def transferred(self, name, done, total):
         if name == 'download' and self.network_change.is_set():
             return False
-        if name == 'assemble' and total:
-            # The assembly counts its stages, not bytes: weigh them as the step's nominal bytes.
-            done, total = NOMINAL_BYTES['assemble'] * done // total, NOMINAL_BYTES['assemble']
         self.progress.update(name, done, total)
+        self.refresh()
+
+    def status(self, key, done=0, total=None, unit=None):
+        changed = key != self.progress.status_key
+        self.progress.status(key, done, total, unit)
+        self.refresh(changed or done == total)
+
+    def refresh(self, force=False):
         now = time.monotonic()
-        if now - self.last_sent >= 0.5:
+        if force or now - self.last_sent >= 0.25:
             self.last_sent = now
             self.mark()
             self.show_progress()

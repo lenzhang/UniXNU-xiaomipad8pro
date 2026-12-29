@@ -46,7 +46,16 @@ class Protocol(Case):
         self.assertNotIn('\n', line)
         message = json.loads(line)
         screen = message['screen']
-        self.assertEqual(set(message), {'screen', *self.SCREENS[screen]}, line)
+        if screen == 'progress':
+            self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message))
+            for key in ('stage', 'detail'):
+                if message.get(key):
+                    for lang in ('zh', 'en'):
+                        self.assertTrue(message[key][lang])
+            if 'fraction' in message:
+                self.assertEqual(message['percent'], int(message['fraction'] * 100))
+        else:
+            self.assertEqual(set(message), {'screen', *self.SCREENS[screen]}, line)
         for key, kind in self.SCREENS[screen].items():
             self.assertIsInstance(message[key], kind, f'{screen}.{key}')
         self.assertIn(message.get('mode', 'install'), self.MODES)
@@ -151,6 +160,14 @@ class Protocol(Case):
                          dict(android=100, linux=40, shared=8))
         progress = [m for m in messages if m['screen'] == 'progress']
         self.assertEqual([s['id'] for s in progress[0]['steps']], ['check', 'partition', 'download', 'assemble', 'boot'])
+        fractions = [m['fraction'] for m in progress]
+        self.assertEqual(fractions, sorted(fractions))
+        self.assertEqual(fractions[-1], 1)
+        self.assertLess(fractions[-2], 1)
+        stages = [m['stage']['en'] for m in progress if m['stage']]
+        for stage in ('Device checks', 'Partition table', 'Userland', 'EFI system partition', 'Boot image', 'Finalizing'):
+            self.assertIn(stage, stages)
+        self.assertTrue(any(' / ' in m['detail']['zh'] for m in progress if m['detail']))
         self.assertEqual(progress[-1]['percent'], 100)
         self.assertTrue(all(a['percent'] <= b['percent'] for a, b in zip(progress, progress[1:])))
         self.assertEqual(reboots, ['reboot'])   # the countdown and the button
