@@ -1850,7 +1850,8 @@ void NativeAdrenoVm::noteTrim(uint64_t iova,uint64_t bytes)
     pg_->trim[pg_->trim_count++]={lo,hi-lo};
 }
 /* The unmap's table half: the leaves of the record's range cleared (no table unlinked, so the plan never depends on the walk caches:
- * the TLB rule of REPLAY.md), TLBIVAL of <= 512 pages or TLBIASID, one TLBSYNC; a range that left tables empty is noted for the tick. */
+ * the TLB rule of REPLAY.md), TLBIVAL of <= 512 pages or TLBIASID (TLBIVA when a 2 MiB block was touched: TLBIVAL is leaf-only),
+ * one TLBSYNC; a range that left tables empty is noted for the tick. */
 IOReturn NativeAdrenoVm::unmapPagedTables(const Mapping &record,size_t at,bool sync)
 {
     const uint64_t bytes=record.memory->bytes();
@@ -1866,7 +1867,9 @@ IOReturn NativeAdrenoVm::unmapPagedTables(const Mapping &record,size_t at,bool s
     ArmSmmu4KProgramResult synced;
     if(sync && plan.kind==ArmSmmu4KPagedTlbPages) {
         const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
-        status=ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
+        status=plan.all_levels?
+            ArmSmmu4KSyncContextTlbPagesAll(&io_,context_offset_,context_->asid,&r,1,budget_,&synced):
+            ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
         ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.pages;
     } else if(sync && plan.kind==ArmSmmu4KPagedTlbAsid) {
         status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
@@ -1992,6 +1995,8 @@ void NativeAdrenoVm::pagedStats(NativeAdrenoVmPagedStats *out) const
     out->grow_failures=__atomic_load_n(&pg_->stats.grow_failures,__ATOMIC_RELAXED);
     /* perf lane B2b: the hinted leaf runs of this space and the system-wide chunked-backing counts. */
     out->hint_runs=pg_->space.counters.hint_runs;out->hint_fallbacks=pg_->space.counters.hint_fallbacks;
+    out->blocks_2m=pg_->space.counters.blocks_2m;out->contig_64k=pg_->space.counters.contig_64k;
+    out->splits_2m=pg_->space.counters.splits_2m;out->uncontig_64k=pg_->space.counters.uncontig_64k;
     out->chunk_bos=__atomic_load_n(&native_adreno_chunk_stats[0],__ATOMIC_RELAXED);
     out->chunk_chunks=__atomic_load_n(&native_adreno_chunk_stats[1],__ATOMIC_RELAXED);
     out->chunk_unaligned=__atomic_load_n(&native_adreno_chunk_stats[2],__ATOMIC_RELAXED);

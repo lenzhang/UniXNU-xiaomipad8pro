@@ -31,6 +31,14 @@ enum {ArmSmmu4KRead=1,ArmSmmu4KWrite=2,ArmSmmu4KExecute=4,ArmSmmu4KPrivileged=8}
  * the pad; nothing here claims a TLB-reach gain that has not been measured. */
 #define ArmSmmu4KContiguous UINT64_C(0x0010000000000000)
 #define ArmSmmu4KHintBytes UINT64_C(65536)    /* 16 4 KiB leaves, one TLB entry */
+/* The level-2 block descriptor of the same long-descriptor format (ARM DDI 0487 D8.3, VMSAv8-64, 4 KiB granule): bits [1:0] are
+ * 0b01 and the output address is 2 MiB aligned in bits [47:21] (D8.3.3: bits [20:12] are RES0 in a block descriptor). An SMMU-500
+ * stage-1 context with TCR.TG0 = 0b00 (4 KiB, A830SmmuAnnibaleTcr and the kit's encoder) walks block descriptors at level 2 without
+ * any TCR or other register change; they are pure table entries, so nothing touches the hypervisor-emulated global space. A
+ * block's attributes are the leaf attributes (AF, nG, AP, SH, AttrIndx, PXN/UXN) with the low two bits 0b01 instead of 0b11. */
+#define ArmSmmu4KBlockBytes (UINT64_C(2)<<20)
+#define ArmSmmu4KBlockPA UINT64_C(0x0000ffffffe00000)   /* block descriptor output address, PA[47:21] */
+#define ArmSmmu4KBlockLow UINT64_C(0x00000000001ff000)  /* RES0 PA[20:12] of a block descriptor */
 /* Whether the 4 KiB leaf of va takes the hint in the physically contiguous mapping [iova, iova + bytes) starting at
  * physical: its whole 64 KiB block lies inside the mapping and the block's physical start is 64 KiB aligned. The bit goes on
  * all 16 leaves of the aligned block: it describes the whole set, so a leaf that leaves it off does not join the set. */
@@ -55,7 +63,8 @@ typedef struct {
     unsigned upper_region;        /* 0=Build TTBR0, 1=BuildUpper TTBR1. */
 } ArmSmmu4KResult;
 
-/* Build inactive ARM LPAE stage-1 tables with ONLY 4K level-3 leaves.
+/* Build inactive ARM LPAE stage-1 tables with 4K level-3 leaves, and a 2 MiB level-2 block descriptor for a whole aligned block
+ * whose IOVA, PA and length are 2 MiB aligned and physically contiguous (block descriptors carry no 64 KiB hint bit).
  * Sorted disjoint low IOVA ranges; no sign extension or input conversion.
  * No resource may map the table pool. Conflicting cache/shareability/privilege
  * aliases refuse. Default 1/3 retains unprivileged PXN/UXN behavior. Execute

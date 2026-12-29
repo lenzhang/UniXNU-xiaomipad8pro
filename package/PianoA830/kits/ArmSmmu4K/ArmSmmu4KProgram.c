@@ -187,8 +187,8 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *io,uint64_t context_o
     if(status==ArmSmmu4KSuccess)r->phase=9;
     return status;
 }
-ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,
-    const ArmSmmu4KRange *ranges,size_t count,unsigned budget,ArmSmmu4KProgramResult *r)
+static ArmSmmu4KStatus sync_pages(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned budget,ArmSmmu4KProgramResult *r,uint32_t reg)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KProgramResult){0};r->must_retain_tables=1;
@@ -204,10 +204,10 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t cont
     r->context_offset=context_offset;r->tlb_synchronized=0;
     const size_t cb=(size_t)context_offset;
     if(io->barrier(io->cookie))return ArmSmmu4KIoError;
-    /* TLBIVAL (+0x620), AArch64 format: VA[55:12] in bits 43:0, the ASID in bits 63:48. Leaf entries only: the tables above the leaves
-     * are fixed for the context's life. */
+    /* AArch64 format: VA[55:12] in bits 43:0, the ASID in bits 63:48. TLBIVAL (+0x620) is the leaf-only invalidation (level-3
+     * descriptors); TLBIVA (+0x600) covers every translation level, including a level-2 2 MiB block descriptor. */
     for(size_t i=0;i<count;++i)for(uint64_t offset=0;offset<ranges[i].bytes;offset+=4096)
-        if(write64(io,cb+0x620,(((ranges[i].iova+offset)>>12)&((UINT64_C(1)<<44)-1))|((uint64_t)asid<<48),r))return ArmSmmu4KIoError;
+        if(write64(io,cb+reg,(((ranges[i].iova+offset)>>12)&((UINT64_C(1)<<44)-1))|((uint64_t)asid<<48),r))return ArmSmmu4KIoError;
     if(write32(io,cb+0x7f0,UINT32_MAX,r) || io->barrier(io->cookie))return ArmSmmu4KIoError;
     for(unsigned i=0;i<budget;++i) {
         uint32_t status;++r->poll_reads;
@@ -219,6 +219,12 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t cont
     }
     return ArmSmmu4KTimeout;
 }
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned budget,ArmSmmu4KProgramResult *r)
+{return sync_pages(io,context_offset,asid,ranges,count,budget,r,0x620);}
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPagesAll(const ArmSmmu4KIo *io,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned budget,ArmSmmu4KProgramResult *r)
+{return sync_pages(io,context_offset,asid,ranges,count,budget,r,0x600);}
 ArmSmmu4KStatus ArmSmmu4KSynchronizeOwnedContext(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *config,unsigned budget,ArmSmmu4KProgramResult *r)
 {return synchronize(io,bank,config,0,budget,r);}

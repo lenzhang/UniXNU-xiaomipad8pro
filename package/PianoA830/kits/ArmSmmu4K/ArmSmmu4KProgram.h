@@ -60,9 +60,15 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *,uint64_t context_off
     unsigned poll_budget,ArmSmmu4KProgramResult *);
 /* As ArmSmmu4KSyncContextTlb, but TLBIVAL of every page of the given ranges (4K aligned, at most ArmSmmu4KTlbPageLimit pages) for the ASID
  * instead of TLBIASID, then the bounded TLBSYNC: an unmap drops the translations it removed and keeps every other cached one, as
- * Linux's io-pgtable unmap does (TLBIASID on each unmap emptied the GPU's whole TLB). For leaf changes only. */
+ * Linux's io-pgtable unmap does (TLBIASID on each unmap emptied the GPU's whole TLB). For level-3 leaf changes only (TLBIVAL,
+ * +0x620, is the leaf-only invalidation; a level-2 block descriptor needs ArmSmmu4KSyncContextTlbPagesAll). */
 enum {ArmSmmu4KTlbPageLimit=512};
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned poll_budget,ArmSmmu4KProgramResult *);
+/* The same bounded invalidation with TLBIVA (+0x600, all translation levels) instead of leaf-only TLBIVAL: used when a 2 MiB
+ * block descriptor is removed or split into leaves, so a TLB entry cached from the block is invalidated too. Each operand is
+ * still one 64-bit store (VA[55:12] | ASID << 48) followed by TLBSYNC and the TLBSTATUS wait, DSB ordered. */
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPagesAll(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
     const ArmSmmu4KRange *ranges,size_t count,unsigned poll_budget,ArmSmmu4KProgramResult *);
 /* As ArmSmmu4KSynchronizeOwnedContext, but with TLBIALL for the bank instead of TLBIASID: every cached translation of the bank goes,
  * whatever ASID it was tagged with. */

@@ -33,17 +33,41 @@ static ArmSmmu4KStatus layout(const ArmSmmu4KLiveArena *a,ArmSmmu4KResult *out)
     *out=(ArmSmmu4KResult){a->config.table_physical,0xff44,pages,0,start,a->upper_region};
     return ArmSmmu4KSuccess;
 }
-static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
+static uint64_t range_attrs(const ArmSmmu4KRange *r)
 {
-    uint64_t attrs=(1u<<11)|(1u<<10)|3u|((uint64_t)r->shareability<<8);
+    uint64_t attrs=(1u<<11)|(1u<<10)|((uint64_t)r->shareability<<8);
     if(!(r->permissions&ArmSmmu4KExecute))attrs|=UINT64_C(3)<<53;
     if(!(r->permissions&ArmSmmu4KPrivileged))attrs|=1u<<6;
     if(!(r->permissions&ArmSmmu4KWrite))attrs|=1u<<7;
     if(r->writeback)attrs|=1u<<2;
+    return attrs;
+}
+static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
+{
+    uint64_t attrs=range_attrs(r)|3u;
     /* The same hint ArmSmmu4KBuild writes: every leaf of an aligned, physically contiguous 64 KiB block inside the range
      * carries it, so the walk's verify and the expected descriptor agree (both call this). */
     if(ArmSmmu4KHintLeaf(r->iova,r->physical,r->bytes,iova))attrs|=ArmSmmu4KContiguous;
     return (r->physical+(iova-r->iova))|attrs;
+}
+/* A whole aligned 2 MiB block of one range whose physical start is 2 MiB aligned: emits a level-2 block descriptor. */
+static int range_block_at(const ArmSmmu4KRange *r,uint64_t va)
+{
+    return r && !(va&(ArmSmmu4KBlockBytes-1)) && va>=r->iova && va-r->iova<=r->bytes &&
+        r->bytes-(va-r->iova)>=ArmSmmu4KBlockBytes &&
+        !((r->physical+(va-r->iova))&(ArmSmmu4KBlockBytes-1));
+}
+static uint64_t block_descriptor(const ArmSmmu4KRange *r,uint64_t va)
+{
+    return ((r->physical+(va-r->iova))&ArmSmmu4KBlockPA)|(range_attrs(r)&~UINT64_C(3))|1u;
+}
+static uint64_t leaf_attrs(uint64_t entry) {return entry&~(UINT64_C(0x0000fffffffff000)|ArmSmmu4KContiguous|3u);}
+static int block_ok(const ArmSmmu4KLiveArena *a,uint64_t entry)
+{
+    if((entry&3u)!=1u || (entry&ArmSmmu4KBlockLow) || (entry&ArmSmmu4KContiguous))return 0;
+    if(entry&~(ArmSmmu4KBlockPA|UINT64_C(0xFFC)|(UINT64_C(3)<<53)|1u))return 0;
+    const uint64_t physical=entry&ArmSmmu4KBlockPA,limit=UINT64_C(1)<<a->config.output_bits;
+    return physical<=limit-ArmSmmu4KBlockBytes && !(physical&(ArmSmmu4KBlockBytes-1));
 }
 static const ArmSmmu4KRange *find(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova)
 {
@@ -80,6 +104,42 @@ static uint64_t expected(const ArmSmmu4KRange *ranges,size_t count,uint64_t iova
 {
     const ArmSmmu4KRange *r=find(ranges,count,iova);
     return r?descriptor(r,iova):0;
+}
+static int overlaps_changes(const ArmSmmu4KRange *ranges,size_t count,uint64_t lo,uint64_t hi)
+{
+    size_t low=0,high=count;
+    while(low<high) {
+        size_t mid=low+(high-low)/2;
+        const ArmSmmu4KRange *r=&ranges[mid];
+        if(r->iova+r->bytes<=lo)low=mid+1;else high=mid;
+    }
+    return low<count && ranges[low].iova<hi;
+}
+/* The leaf descriptor expected after the change: the source range (a mapped change, or the range for an unchanged page),
+ * with the contiguous hint only while its 64 KiB block is whole inside that source and no unmap/map change touches the block
+ * (a partial teardown clears bit [52] on every sibling). */
+static uint64_t expected_leaf_from(const ArmSmmu4KRange *c,const ArmSmmu4KRange *r0,
+    const ArmSmmu4KRange *changes,size_t changed,unsigned map,uint64_t va)
+{
+    const ArmSmmu4KRange *source=c?(map?c:0):r0;
+    if(!source)return 0;
+    const uint64_t group=va&~(ArmSmmu4KHintBytes-1);
+    int hint=group>=source->iova && source->bytes-(group-source->iova)>=ArmSmmu4KHintBytes &&
+        !((source->physical+(group-source->iova))&(ArmSmmu4KHintBytes-1));
+    if(hint && !c && overlaps_changes(changes,changed,group,group+ArmSmmu4KHintBytes))hint=0;
+    return (source->physical+(va-source->iova))|range_attrs(source)|3u|(hint?ArmSmmu4KContiguous:0);
+}
+static uint64_t expected_block(const ArmSmmu4KRange *ranges,size_t count,const ArmSmmu4KRange *changes,size_t changed,
+    unsigned map,uint64_t va)
+{
+    if(map) {
+        const ArmSmmu4KRange *c=find(changes,changed,va);
+        return c&&range_block_at(c,va)?block_descriptor(c,va):0;
+    }
+    const ArmSmmu4KRange *r=find(ranges,count,va);
+    if(!r || !range_block_at(r,va))return 0;
+    if(overlaps_changes(changes,changed,va,va+ArmSmmu4KBlockBytes))return 0;
+    return block_descriptor(r,va);
 }
 static ArmSmmu4KStatus validate_range(const ArmSmmu4KLiveArena *a,const ArmSmmu4KRange *r)
 {
@@ -210,6 +270,61 @@ static ArmSmmu4KStatus validate_ranges_checked(const ArmSmmu4KLiveArena *a,
     }
     return aliases && any_conflicting_alias(a,ranges,count,ranges,count)?ArmSmmu4KOverlap:ArmSmmu4KSuccess;
 }
+/* The fixed topology's page numbering (preorder over the reserved tables), so a block split or block map can find the existing
+ * level-3 table page of its 2 MiB slot and the level-2 table page holding the slot. */
+static int reserved_slots(const ArmSmmu4KLiveArena *a,unsigned level,uint64_t begin,uint64_t *first,uint64_t *last)
+{
+    const uint64_t limit=UINT64_C(1)<<a->config.input_bits;
+    const uint64_t low=a->iova&(limit-1),high=low+a->bytes-1;
+    const uint64_t span=UINT64_C(1)<<(39-9*level),end=begin+span*512;
+    if(high<begin || low>=end)return 0;
+    const uint64_t f=low<=begin?0:(low-begin)/span;
+    const uint64_t l=(high-begin)/span,lc=l>511?511:l;
+    if(f>lc || f>=512)return 0;
+    *first=f;*last=lc;return 1;
+}
+static size_t table_reserved_entries(const ArmSmmu4KLiveArena *a,unsigned level,uint64_t begin)
+{
+    uint64_t first=0,last=0;
+    return reserved_slots(a,level,begin,&first,&last)?(size_t)(last-first+1):0;
+}
+/* Table pages in the child subtree of one reserved slot at slot_level (including the child table page itself). */
+static size_t slot_subtree(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,unsigned slot_level,uint64_t begin)
+{
+    (void)shape;
+    size_t pages=1;
+    const unsigned child=slot_level+1;
+    if(child==2)pages+=table_reserved_entries(a,2,begin);
+    else if(child==1) {
+        uint64_t first=0,last=0;
+        if(reserved_slots(a,1,begin,&first,&last)) {
+            const uint64_t span=UINT64_C(1)<<30;
+            for(uint64_t slot=first;slot<=last;++slot)pages+=1+table_reserved_entries(a,2,begin+slot*span);
+        }
+    }
+    return pages;
+}
+static size_t topology_page(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,unsigned target_level,uint64_t va)
+{
+    const uint64_t limit=UINT64_C(1)<<a->config.input_bits;
+    const uint64_t v=va&(limit-1),low=a->iova&(limit-1),high=low+a->bytes-1;
+    size_t next=1;
+    uint64_t prefix=0;
+    for(unsigned level=shape->start_level;level<target_level;++level) {
+        const unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
+        const uint64_t n=UINT64_C(1)<<width,span=UINT64_C(1)<<shift;
+        const unsigned target=(unsigned)((v>>shift)&(n-1));
+        for(unsigned slot=0;slot<target;++slot) {
+            const uint64_t begin=prefix+((uint64_t)slot<<shift);
+            if(begin<=high && low<begin+span)next+=slot_subtree(a,shape,level,begin);
+        }
+        const uint64_t begin=prefix+((uint64_t)target<<shift);
+        if(begin>high || low>=begin+span)return SIZE_MAX;
+        if(level+1==target_level)return next;
+        ++next;prefix=begin;
+    }
+    return SIZE_MAX;
+}
 /* Traverse the actual fixed topology, never generate/copy a reference table.
  * A fixed owned aperture reserves empty intermediate tables; every other slot
  * must be zero. Resource expectations are metadata, not translated page tables. */
@@ -231,23 +346,26 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
         uint64_t begin=prefix+((uint64_t)slot<<shift),value=0;
         int reserved=slot<(1u<<width) && begin<=high && low<begin+(UINT64_C(1)<<shift);
         size_t child=0;
+        int block_entry=0;
         if(level<3 && reserved) {
             child=(*next)++;
             if(child>=shape->table_pages)return ArmSmmu4KStateMismatch;
             value=(a->config.table_physical+child*PAGE)|3u;
+            if(level==2 && !build) {
+                const uint64_t va=a->upper_region ? begin|~(limit-1) : begin;
+                const uint64_t block=expected_block(ranges,count,changes,changed,map,va);
+                if(block) {value=block;block_entry=1;}
+            }
         } else if(level==3 && reserved && !build) {
             uint64_t va=a->upper_region ? begin|~(limit-1) : begin;
             const ArmSmmu4KRange *c=scan(changes,changed,&change_cursor,va);
-            if(c)value=map?descriptor(c,va):0;
-            else {
-                const ArmSmmu4KRange *r0=scan(ranges,count,&range_cursor,va);
-                value=r0?descriptor(r0,va):0;
-            }
+            const ArmSmmu4KRange *r0=c?0:scan(ranges,count,&range_cursor,va);
+            value=expected_leaf_from(c,r0,changes,changed,map,va);
         }
         size_t index=page*512+slot;
         if(build)a->mapping[index]=value;
         else {++r->descriptor_reads;if(a->mapping[index]!=value)return ArmSmmu4KStateMismatch;}
-        if(level<3 && reserved) {
+        if(level<3 && reserved && !block_entry) {
             ArmSmmu4KStatus status=walk(a,shape,level+1,child,begin,next,build,ranges,count,changes,changed,map,r);
             if(status!=ArmSmmu4KSuccess)return status;
         }
@@ -264,17 +382,55 @@ struct leaf_cursor {
 static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
     const ArmSmmu4KResult *shape,uint64_t va,struct leaf_cursor *cursor,size_t *index,ArmSmmu4KLiveResult *r);
 /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
- * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. */
+ * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. A 2 MiB
+ * block map writes one level-2 block descriptor; before it, its 512 leaves must be invalid; an unmap inside a block reads the
+ * still-empty level-3 table (the split rewrites it during the stores). */
 static __attribute__((noinline)) ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
+    const ArmSmmu4KRange *ranges,size_t count,
     const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
 {
     struct leaf_cursor cursor={0};
-    for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
-        const uint64_t va=changes[i].iova+offset;size_t index;
-        ArmSmmu4KStatus status=leaf_index(a,shape,va,&cursor,&index,r);if(status!=ArmSmmu4KSuccess)return status;
-        const uint64_t want=(map==after)?descriptor(&changes[i],va):0;
+    for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+        const uint64_t va=changes[i].iova+offset;
+        if(map && range_block_at(&changes[i],va)) {
+            if(after) {
+                const size_t l2=topology_page(a,shape,2,va);
+                const unsigned slot=(unsigned)((va>>21)&511);
+                if(l2==SIZE_MAX || l2>=shape->table_pages)return ArmSmmu4KStateMismatch;
+                ++r->descriptor_reads;
+                if(a->mapping[l2*512+slot]!=block_descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+            } else {
+                for(unsigned k=0;k<512;++k) {
+                    size_t index;
+                    ArmSmmu4KStatus status=leaf_index(a,shape,va+(uint64_t)k*PAGE,&cursor,&index,r);
+                    if(status!=ArmSmmu4KSuccess)return status;
+                    ++r->descriptor_reads;
+                    if(a->mapping[index])return ArmSmmu4KStateMismatch;
+                }
+            }
+            offset+=ArmSmmu4KBlockBytes;
+            continue;
+        }
+        size_t index;
+        ArmSmmu4KStatus status=leaf_index(a,shape,va,&cursor,&index,r);
+        if(status!=ArmSmmu4KSuccess)return status;
+        uint64_t want=(map==after)?descriptor(&changes[i],va):0;
+        if(!map && !after) {
+            const ArmSmmu4KRange *r0=find(ranges,count,va);
+            if(r0)want=descriptor(r0,va);
+        }
         ++r->descriptor_reads;
-        if(a->mapping[index]!=want)return ArmSmmu4KStateMismatch;
+        if(a->mapping[index]!=want) {
+            if(!map && !after) {   /* a level-2 block descriptor covers the old leaf */
+                const size_t l2=topology_page(a,shape,2,va);
+                const unsigned slot=(unsigned)((va>>21)&511);
+                const uint64_t block=l2==SIZE_MAX?0:expected_block(ranges,count,0,0,0,va&~(ArmSmmu4KBlockBytes-1));
+                if(l2==SIZE_MAX || l2>=shape->table_pages || !block ||
+                   (a->mapping[l2*512+slot]&3u)!=1u || a->mapping[l2*512+slot]!=block)
+                    return ArmSmmu4KStateMismatch;
+            } else return ArmSmmu4KStateMismatch;
+        }
+        offset+=PAGE;
     }
     return ArmSmmu4KSuccess;
 }
@@ -330,6 +486,12 @@ static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
         for(unsigned level=shape->start_level;level<3;++level) {
             unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
             uint64_t entry=a->mapping[page*512+((va>>shift)&((1u<<width)-1))];++r->descriptor_reads;
+            if(level==2 && (entry&3u)==1u) {
+                if(!block_ok(a,entry))return ArmSmmu4KStateMismatch;
+                page=topology_page(a,shape,3,va);
+                if(page==SIZE_MAX || page>=shape->table_pages)return ArmSmmu4KStateMismatch;
+                break;
+            }
             uint64_t physical=entry&PA_MASK;
             if(entry!=(physical|3u) || physical<a->config.table_physical ||
                 physical-a->config.table_physical>=shape->table_pages*PAGE)return ArmSmmu4KStateMismatch;
@@ -416,6 +578,32 @@ static __attribute__((noinline)) ArmSmmu4KStatus recheck_context(const ArmSmmu4K
         after.context_offset!=expected->context_offset)return ArmSmmu4KStateMismatch;
     return ArmSmmu4KSuccess;
 }
+static int live_l2_slot(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,uint64_t va,size_t *page,unsigned *slot)
+{
+    const size_t l2=topology_page(a,shape,2,va);
+    if(l2==SIZE_MAX || l2>=shape->table_pages)return 0;
+    *page=l2;*slot=(unsigned)((va>>21)&511);
+    return 1;
+}
+/* Split a level-2 block into 512 level-3 leaves in the slot's existing (reserved) table page: the leaves are filled with the
+ * block's attributes and bit [52] on each 64 KiB group, then the level-2 entry becomes the table descriptor. */
+static ArmSmmu4KStatus split_block_live(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,uint64_t va,
+    size_t l2page,unsigned l2slot,ArmSmmu4KLiveResult *r)
+{
+    const uint64_t entry=a->mapping[l2page*512+l2slot];
+    if((entry&3u)!=1u || !block_ok(a,entry))return ArmSmmu4KStateMismatch;
+    const size_t l3=topology_page(a,shape,3,va);
+    if(l3==SIZE_MAX || l3>=shape->table_pages)return ArmSmmu4KStateMismatch;
+    const uint64_t pa=entry&ArmSmmu4KBlockPA,attrs=leaf_attrs(entry);
+    volatile uint64_t *table=a->mapping+l3*512;
+    for(unsigned i=0;i<512;++i) {
+        table[i]=(pa+(uint64_t)i*PAGE)|attrs|3u|ArmSmmu4KContiguous;
+        ++r->descriptor_writes;
+    }
+    a->mapping[l2page*512+l2slot]=(shape->root_physical+(l3*PAGE))|3u;
+    ++r->descriptor_writes;
+    return ArmSmmu4KSuccess;
+}
 static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
@@ -474,7 +662,10 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
-        if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+        /* An unmap compares the mapping's attributes and PA; the contiguous bit may differ on a partial range (cleared on all
+         * 16 siblings by the teardown). */
+        if(map?old!=0:(old&~ArmSmmu4KContiguous)!=(descriptor(&changes[i],va)&~ArmSmmu4KContiguous))
+            return ArmSmmu4KStateMismatch;
     }
     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these
@@ -491,7 +682,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             if(status)goto poisoned;
         }
     } else {
-        status=verify_changed(a,&shape,changes,change_count,map,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify_changed(a,&shape,before,count,changes,change_count,map,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
         const uint32_t id0=r->synchronization.id0,id1=r->synchronization.id1,id2=r->synchronization.id2;
@@ -505,21 +696,98 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     /* All validation precedes the first store. Caller keeps every master
      * quiesced and retains both old/new object references through this call. */
     struct leaf_cursor stores={0};
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
-        uint64_t va=changes[i].iova+offset;size_t index;
+    int block_touched=0,hint_touched=0;
+    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+        const uint64_t va=changes[i].iova+offset;
+        if(map && range_block_at(&changes[i],va)) {
+            size_t l2page=0;unsigned l2slot=0;
+            if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+            a->mapping[l2page*512+l2slot]=block_descriptor(&changes[i],va);
+            ++r->descriptor_writes;block_touched=1;
+            offset+=ArmSmmu4KBlockBytes;
+            continue;
+        }
+        if(map) {
+            size_t index;
+            status=leaf_index(a,&shape,va,&stores,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+            a->mapping[index]=descriptor(&changes[i],va);++r->descriptor_writes;
+            offset+=PAGE;
+            continue;
+        }
+        size_t l2page=0;unsigned l2slot=0;
+        if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+        const uint64_t l2entry=a->mapping[l2page*512+l2slot];
+        if((l2entry&3u)==1u) {
+            status=split_block_live(a,&shape,va,l2page,l2slot,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+            block_touched=1;
+        } else if(l2entry!=((l2entry&PA_MASK)|3u)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+        size_t index;
         status=leaf_index(a,&shape,va,&stores,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
-        a->mapping[index]=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
+        volatile uint64_t *t=a->mapping+(index/512)*512;
+        const unsigned leaf=(unsigned)(index&511),gb=leaf&~15u;
+        int hinted=0;
+        for(unsigned k=gb;k<gb+16;++k)if((t[k]&3u)==3u && (t[k]&ArmSmmu4KContiguous)) {hinted=1;break;}
+        if(hinted) {
+            const uint64_t span_base=va&~(ArmSmmu4KBlockBytes-1);
+            for(unsigned k=gb;k<gb+16;++k)if(k!=leaf && t[k] && (t[k]&ArmSmmu4KContiguous)) {
+                t[k]&=~ArmSmmu4KContiguous;++r->descriptor_writes;
+                if(!find(changes,change_count,span_base+(uint64_t)k*PAGE))hint_touched=1;
+            }
+        }
+        if(t[leaf]) {t[leaf]=0;++r->descriptor_writes;}
+        offset+=PAGE;
     }
-    /* Sorted changes reach leaf pages in order, so each changed page is published once. */
+    /* Sorted changes reach table pages in order, so each changed level-3 page is published once; then the level-2 tables whose
+     * block entry changed or was split (child published before parent). */
     size_t last_page=SIZE_MAX;
     struct leaf_cursor publishes={0};
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+        const uint64_t va=changes[i].iova+offset;
+        if(map && range_block_at(&changes[i],va)) {offset+=ArmSmmu4KBlockBytes;continue;}
         size_t index;
-        status=leaf_index(a,&shape,changes[i].iova+offset,&publishes,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=leaf_index(a,&shape,va,&publishes,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         size_t page=index/512;
         if(page!=last_page) {
             if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
             ++r->published_pages;last_page=page;
+        }
+        offset+=PAGE;
+    }
+    size_t last_l2=SIZE_MAX;
+    for(size_t i=0;i<change_count;++i) {
+        const ArmSmmu4KRange *ch=&changes[i];
+        if(map) {
+            for(uint64_t offset=0;offset<ch->bytes;) {
+                const uint64_t va=ch->iova+offset;
+                if(range_block_at(ch,va)) {
+                    size_t l2page=0;unsigned l2slot=0;
+                    if(!live_l2_slot(a,&shape,va,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+                    if(l2page!=last_l2) {
+                        if(visibility->publish_table_page(visibility->cookie,a->mapping+l2page*512,4096)) {
+                            status=ArmSmmu4KIoError;goto poisoned;
+                        }
+                        ++r->published_pages;last_l2=l2page;
+                    }
+                    offset+=ArmSmmu4KBlockBytes;
+                } else offset+=PAGE;
+            }
+        } else {
+            uint64_t b=ch->iova&~(ArmSmmu4KBlockBytes-1);
+            const uint64_t span=(ch->iova-b)+ch->bytes;
+            for(uint64_t off=0;off<span;) {
+                if(expected_block(before,count,0,0,0,b)) {
+                    size_t l2page=0;unsigned l2slot=0;
+                    if(!live_l2_slot(a,&shape,b,&l2page,&l2slot)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+                    if(l2page!=last_l2) {
+                        if(visibility->publish_table_page(visibility->cookie,a->mapping+l2page*512,4096)) {
+                            status=ArmSmmu4KIoError;goto poisoned;
+                        }
+                        ++r->published_pages;last_l2=l2page;
+                    }
+                }
+                if(span-off<=ArmSmmu4KBlockBytes)break;
+                off+=ArmSmmu4KBlockBytes;b+=ArmSmmu4KBlockBytes;
+            }
         }
     }
     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
@@ -529,9 +797,12 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     } else if(!map) {
         /* Up to ArmSmmu4KTlbPageLimit pages are dropped one by one and the rest of the ASID's translations stay cached; a bigger
-         * unmap invalidates the ASID (i568: 3622 unmaps each emptied the GPU's TLB). */
+         * unmap invalidates the ASID (i568: 3622 unmaps each emptied the GPU's TLB). A changed block descriptor or cleared
+         * sibling hint needs the all-levels TLBIVA (+0x600): TLBIVAL (+0x620) is leaf-only and would leave a block entry. */
         status=changed<=ArmSmmu4KTlbPageLimit?
-            ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
+            ((block_touched||hint_touched)?
+                ArmSmmu4KSyncContextTlbPagesAll(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
+                ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization)):
             ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
@@ -542,7 +813,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             if(status)goto poisoned;
         }
     } else {
-        status=verify_changed(a,&shape,changes,change_count,map,1,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify_changed(a,&shape,before,count,changes,change_count,map,1,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
         status=recheck_context(io,bank,context,&r->synchronization);

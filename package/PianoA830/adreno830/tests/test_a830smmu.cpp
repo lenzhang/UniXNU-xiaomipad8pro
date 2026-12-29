@@ -905,6 +905,11 @@ static void sequenceCases()
     uint32_t busy=1;
     for(unsigned i=0;i<4 && busy;++i)CHECK(!io->read32(io->cookie,off0+0x7F4,&busy));
     CHECK(!busy);
+    /* W-324: TLBIVA (+0x600, all levels, used for a 2 MiB block descriptor) is one 64-bit store; design forwards it, annibale
+     * drops every TLBIVA* store and its TLBSYNC sends TLBIASID + TLBSYNC. */
+    stores.clear();
+    CHECK(!io->write64(io->cookie,off0+0x600,uint64_t(1)<<48|0x30000));
+    CHECK(stores==(annibale()?std::vector<Store>{}:std::vector<Store>{{off0+0x600,uint64_t(1)<<48|0x30000,64}}));
     stores.clear();
     CHECK(!io->write32(io->cookie,0x800+4*20,0));
     CHECK(stores==(std::vector<Store>{{0x800+4*20,0,32}}));

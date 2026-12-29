@@ -31,6 +31,9 @@ static inline int NativeAdrenoPagedLine(unsigned row,const NativeAdrenoVmPagedSt
     /* perf lane B2b: the TLB hint runs and the chunked backing that feeds them (machdep.piano_gpu_pt only, not the tick). */
     case 4:return snprintf(out,size,"pt4: hint runs %llu fallbacks %llu; chunks %llu/%llu unaligned %llu BO fallbacks %llu",
         u64(s.hint_runs),u64(s.hint_fallbacks),u64(s.chunk_bos),u64(s.chunk_chunks),u64(s.chunk_unaligned),u64(s.chunk_fallbacks));
+    /* W-324: 2 MiB level-2 block descriptors and 64 KiB contiguous leaf groups (machdep.piano_gpu_pt only). */
+    case 5:return snprintf(out,size,"pt5: blocks_2m %llu contig_64k %llu splits_2m %llu uncontig_64k %llu",
+        u64(s.blocks_2m),u64(s.contig_64k),u64(s.splits_2m),u64(s.uncontig_64k));
     default:return 0;
     }
 }

@@ -706,6 +706,55 @@ static void leafWalksAcrossBoundary()
     release(s);
 }
 
+/* W-324: the live kit's 2 MiB block descriptor, its split on a partial unmap (bit [52] cleared on all 16 siblings of the touched
+ * 64 KiB run) and all-levels TLBIVA in the unmap's TLB plan, audited after the split. */
+static void liveBlockCases()
+{
+    const SegmentMode savedMode=fixture.mode;const uint64_t savedNext=fixture.next_physical;
+    Fixture s;
+    const uint64_t base=0x200000,blockBytes=ArmSmmu4KBlockBytes;
+    CHECK(exposed(s,64,512,base,16)==kIOReturnSuccess && s.state.generation==1);
+    fixture.mode=Contiguous;
+    fixture.next_physical=(fixture.next_physical+blockBytes-1)&~(blockBytes-1);
+    const uint64_t physical=fixture.next_physical;
+    NativeAdrenoMemory object;
+    CHECK(!object.allocate(blockBytes,36,false,blockBytes) && object.spanCount()==1 &&
+          object.spans()[0].physical==physical && !(physical&(blockBytes-1)));
+    s.state.context_offset=A830SmmuModel::cb(0);
+    const ArmSmmu4KRange full={base,physical,blockBytes,3,0,2};
+    ArmSmmu4KLiveResult result;
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,nullptr,0,&full,1,1000,&result)==
+          ArmSmmu4KSuccess && s.state.tables.leaf_pages==512);
+    const ArmSmmu4KPagedAttrs rw={3,0,2};
+    const uint64_t block=ArmSmmu4KPagedBlock(&rw,physical);
+    /* root page 0 -> level-2 table page 1 (root slot 0), its entry 1 for IOVA 0x200000. */
+    CHECK(s.arena.mapping[512+1]==block && result.published_pages==1 &&
+          ArmSmmu4KLiveAudit(&s.arena,&s.state,&full,1,&result)==ArmSmmu4KSuccess);
+    const uint64_t page=4096,hole=base+3*page;
+    const ArmSmmu4KRange one={hole,physical+3*page,page,3,0,2};
+    model.tlbival.clear();model.tlbiva.clear();
+    CHECK(ArmSmmu4KLiveUpdate(&s.arena,&s.state,&tableIo,0,&s.context,&s.visibility,&full,1,&one,0,1000,&result)==
+          ArmSmmu4KSuccess && result.published_pages==2 && model.tlbival.empty() && model.tlbiva.size()==1 &&
+          model.tlbiva[0]==((UINT64_C(1)<<48)|(hole>>12)) && s.state.tables.leaf_pages==511);
+    CHECK((s.arena.mapping[512+1]&3u)==3u);
+    const volatile uint64_t *leaves=s.arena.mapping+2*512;
+    for(unsigned i=0;i<512;++i) {
+        if(i==3) {CHECK(!leaves[i]);continue;}
+        const uint64_t want=ArmSmmu4KPagedLeaf(&rw,physical+(uint64_t)i*page)|(i>=16?ArmSmmu4KContiguous:0);
+        CHECK(leaves[i]==want);
+    }
+    const ArmSmmu4KRange rest[2]={{base,physical,3*page,3,0,2},{base+4*page,physical+4*page,blockBytes-4*page,3,0,2}};
+    CHECK(ArmSmmu4KLiveAudit(&s.arena,&s.state,rest,2,&result)==ArmSmmu4KSuccess);
+    ArmSmmu4KLiveRegion region{&s.arena,&s.state,rest,2};
+    model.tlbival.clear();model.tlbiva.clear();
+    CHECK(ArmSmmu4KLiveUpdateContextBatch(&tableIo,0,&s.context,&region,nullptr,0,&s.visibility,rest,2,0,1000,&result)==
+          ArmSmmu4KSuccess && s.state.tables.leaf_pages==0 && model.tlbival.size()==511 && model.tlbiva.empty() &&
+          ArmSmmu4KLiveAudit(&s.arena,&s.state,nullptr,0,&result)==ArmSmmu4KSuccess);
+    CHECK(!object.release());
+    release(s);
+    fixture.mode=savedMode;fixture.next_physical=savedNext;
+}
+
 /* The kit's own route state is proved once at attach. Its unmap's TLBIVAL goes out as one 64-bit store. */
 static void kitStreams()
 {
@@ -797,6 +846,7 @@ int main()
         "TLBIVAL + TLBSYNC, a stuck unmap sync poisons)\n",synced);
     kitStreams();
     leafWalksAcrossBoundary();
+    liveBlockCases();
     const unsigned threaded=concurrent();
 #ifdef ADRENO830_MACOS
     std::printf("PASS: VM refusal reasons (UniXNU-piano): %u checks (the aperture, the request, a reserved window, an overlap, table ranges "

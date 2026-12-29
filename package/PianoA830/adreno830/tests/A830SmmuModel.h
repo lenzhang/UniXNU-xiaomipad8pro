@@ -25,7 +25,7 @@ struct A830SmmuModel {
     unsigned tlb_busy=2;
     /* observation */
     unsigned aborts=0,violations=0,tlbiasid=0,tlbiall=0,tlbsync=0,writes=0,reads=0;
-    std::vector<uint64_t> tlbival;
+    std::vector<uint64_t> tlbival,tlbiva;
     std::vector<std::pair<uint32_t,uint32_t>> s2cr_writes;   /* (slot, value) in order */
     uint32_t busy_left[Banks]{};
     bool stalled[Banks]{};
@@ -45,7 +45,7 @@ struct A830SmmuModel {
         powered=true;
         std::memset(r,0,sizeof r);
         on_read32=nullptr;on_read_cookie=nullptr;
-        aborts=violations=tlbiasid=tlbiall=tlbsync=writes=reads=0;tlbival.clear();s2cr_writes.clear();
+        aborts=violations=tlbiasid=tlbiall=tlbsync=writes=reads=0;tlbival.clear();tlbiva.clear();s2cr_writes.clear();
         for(auto &b:busy_left)b=0;
         for(auto &b:stalled)b=false;
         for(auto &b:sctlr_ignored)b=0;
@@ -139,7 +139,11 @@ struct A830SmmuModel {
         ++m->writes;
         const uint32_t o=uint32_t(offset);
         const int bank=m->bankOf(o);
-        if(bank>=0 && tlbi64(o&0xFFF)) {if((o&0xFFF)==0x620)m->tlbival.push_back(value);return 0;}
+        if(bank>=0 && tlbi64(o&0xFFF)) {
+            if((o&0xFFF)==0x620)m->tlbival.push_back(value);
+            else if((o&0xFFF)==0x600)m->tlbiva.push_back(value);
+            return 0;
+        }
         if(bank>=0 && ((o&0xFFF)==0x20 || (o&0xFFF)==0x28)) {m->set64(o,value);return 0;}
         ++m->violations;                                                   /* any other 64-bit store */
         return 0;

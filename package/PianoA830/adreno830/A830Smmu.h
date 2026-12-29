@@ -19,10 +19,12 @@
  *
  * Profiles (A830Profile.h, read once by init()):
  *  - annibale (default): what the REDMI K90 port proved on the same SoC (kernel-sequences 7.4-7.6, section 14 rows 9, 11, 12,
- *    13). GPU SCTLR is 0x127 (HUPCF), GMU SCTLR is 0x27, plus CFIE when the bank's SPI is usable. TCR 0x00803519 (T0SZ 25, EPD1),
- *    TTBR1 0 and MAIR0 0xF404FF44; ACTLR is written on the GPU bank only; every TLB invalidation is a 32-bit TLBIASID of
- *    the bank's ASID followed by TLBSYNC (also for the VM's transactions, see tableIo); sACR is never written and sGFSR
- *    never written back. The ASID stays CB + 1 (row 11).
+ *    13). GPU SCTLR is 0x127 (HUPCF), GMU SCTLR is 0x27, plus CFIE when the bank's SPI is usable. TCR 0x00803519 (T0SZ 25, EPD1;
+ *    TG0 is 0b00, 4 KiB: the same walk reads level-2 2 MiB block descriptors and 64 KiB contiguous bit-[52] leaf groups with no
+ *    TCR change), TTBR1 0 and MAIR0 0xF404FF44; ACTLR is written on the GPU bank only; every TLB invalidation is a 32-bit TLBIASID
+ *    of the bank's ASID followed by TLBSYNC (also for the VM's transactions, see tableIo); sACR is never written and sGFSR
+ *    never written back. The ASID stays CB + 1 (row 11). The W-324 block/contiguous entries are table descriptors only, so no
+ *    hypervisor-emulated global register store is added.
  *  - design (0): ARCHITECTURE 4.5.3-4.5.7 as written: SCTLR 0x1167, the kit's TCR (CB0 with the TTBR1 guard fields),
  *    MAIR0 0xFF44, ACTLR on both banks, TLBIALL, sACR.CACHE_LOCK cleared, sGFSR written back, 710/712 attached.
  *
@@ -335,8 +337,9 @@ public:
     IOReturn restore();
     /* The injected programmer of NativeAdrenoSmmuContext; streams map to A830SmmuStream {slot, bank, sid}. */
     const NativeAdrenoSmmuProgrammer *programmer();
-    /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL, TLBIASID and
-     * TLBIALL are not forwarded; every TLBSYNC it writes to a bank goes out as TLBIASID of that bank's ASID, then TLBSYNC = 1,
+    /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL (including the
+     * all-levels TLBIVA of a 2 MiB block unmap), TLBIASID and TLBIALL are not forwarded; every TLBSYNC it writes to a bank goes out
+     * as TLBIASID of that bank's ASID, then TLBSYNC = 1,
      * so the hardware sees K90's only invalidation (kernel-sequences 7.5, 14 #12) and 32-bit stores only (an unmap's and a
      * trim's sync; Linux msm also ends every pagetable unmap with TLBIASID). A map (invalid to valid) issues none in any
      * profile (W-025: Linux io-pgtable-arm writes the PTEs and a wmb only; NativeAdrenoSmmuProgrammer). */

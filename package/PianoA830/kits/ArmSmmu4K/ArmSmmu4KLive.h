@@ -60,7 +60,9 @@ ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *,const ArmSmmu4KLiv
  * descriptors are never overwritten with different valid descriptors.
  * before describes ALL currently mapped resources, sorted by native IOVA.
  * Exact physical graph checks precede/follow changes to the actual pool.
- * No copies/reference table graphs, block mappings or table retirement.
+ * No copies/reference table graphs or table retirement. A whole aligned 2 MiB range with 2 MiB aligned PA is one level-2 block
+ * descriptor; a partial unmap splits it into 512 level-3 leaves in its reserved table page and clears bit [52] on all 16 siblings
+ * of a touched 64 KiB contiguous run (the TLB plan uses all-levels TLBIVA when a block or sibling hint changed).
  *
  * Requires a SINGLE enabled region rooted in this arena, an exclusive powered
  * bank/ASID/stream lease, installed fault handling, and ALL masters quiesced

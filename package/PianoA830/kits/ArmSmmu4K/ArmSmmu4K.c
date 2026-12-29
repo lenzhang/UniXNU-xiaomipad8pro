@@ -55,12 +55,16 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
     size_t required = 1;
     uint64_t last[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
     for (size_t i = 0; i < range_count; ++i) {
-        for (uint64_t offset = 0; offset < ranges[i].bytes; offset += PAGE_BYTES) {
-            uint64_t va = ranges[i].iova + offset;
-            for (unsigned level = start; level < 3; ++level) {
+        const ArmSmmu4KRange *r = &ranges[i];
+        for (uint64_t offset = 0; offset < r->bytes;) {
+            uint64_t va = r->iova + offset;
+            const int block = !(va & (ArmSmmu4KBlockBytes - 1)) && r->bytes - offset >= ArmSmmu4KBlockBytes &&
+                !((r->physical + offset) & (ArmSmmu4KBlockBytes - 1));
+            for (unsigned level = start; level < (block ? 2u : 3u); ++level) {
                 uint64_t prefix = va >> (39 - 9 * level);
                 if (prefix != last[level]) { ++required; last[level] = prefix; }
             }
+            offset += block ? ArmSmmu4KBlockBytes : PAGE_BYTES;
         }
     }
     if (required > capacity) return ArmSmmu4KCapacity;
@@ -74,20 +78,29 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
         if (!(r->permissions & ArmSmmu4KWrite)) attributes |= 1u << 7;
         attributes |= (uint64_t)r->shareability << 8;
         if (r->writeback) attributes |= 1u << 2;
-        for (uint64_t offset = 0; offset < r->bytes; offset += PAGE_BYTES) {
+        for (uint64_t offset = 0; offset < r->bytes;) {
             uint64_t va = r->iova + offset;
+            const int block = !(va & (ArmSmmu4KBlockBytes - 1)) && r->bytes - offset >= ArmSmmu4KBlockBytes &&
+                !((r->physical + offset) & (ArmSmmu4KBlockBytes - 1));
             size_t table = 0;
-            for (unsigned level = start; level < 3; ++level) {
+            for (unsigned level = start; level < (block ? 2u : 3u); ++level) {
                 unsigned shift = 39-9*level;
                 unsigned width = level==start ? config->input_bits-shift : 9;
                 size_t slot = table * 512 + ((va >> shift) & ((1u<<width)-1));
                 if (!tables[slot]) tables[slot] = (pool + PAGE_BYTES * next++) | 3;
                 table = (size_t)(((tables[slot] & ADDRESS_MASK) - pool) / PAGE_BYTES);
             }
+            if (block) {
+                tables[table * 512 + ((va >> 21) & 511)] =
+                    ((r->physical + offset) & ArmSmmu4KBlockPA) | (attributes & ~UINT64_C(3)) | 1u;
+                offset += ArmSmmu4KBlockBytes;
+                continue;
+            }
             /* One TLB entry for the 64 KiB block: every leaf of a hinted block carries it, the others never do (attributes
              * stays what the range's attributes are, so a hinted leaf cannot leak the bit into the leaves after it). */
             const uint64_t hint = ArmSmmu4KHintLeaf(r->iova, r->physical, r->bytes, va) ? ArmSmmu4KContiguous : 0;
             tables[table * 512 + ((va >> 12) & 511)] = (r->physical + offset) | attributes | hint;
+            offset += PAGE_BYTES;
         }
     }
     result->root_physical = pool;

@@ -211,6 +211,20 @@ static uint64_t lookup(const ArmSmmu4KPagedSpace &s,uint64_t va)
     CHECK(ArmSmmu4KPagedLookup(&s,va,&d)==ArmSmmu4KSuccess);
     return d;
 }
+/* The raw table entry at `level` covering va (its parent tables must already exist). */
+static uint64_t *pagedEntry(HostPages &h,const ArmSmmu4KPagedSpace &s,uint64_t va,unsigned level)
+{
+    const uint64_t *t=h.page(s.root_physical);
+    unsigned l=s.start_level;
+    for(;l<level;++l) {
+        const unsigned shift=39-9*l,width=l==s.start_level?s.config.input_bits-shift:9;
+        const uint64_t e=t[(va>>shift)&((UINT64_C(1)<<width)-1)];
+        CHECK((e&3)==3);
+        t=h.page(e&PA_MASK);
+    }
+    const unsigned shift=39-9*l,width=l==s.start_level?s.config.input_bits-shift:9;
+    return const_cast<uint64_t *>(&t[(va>>shift)&((UINT64_C(1)<<width)-1)]);
+}
 static bool mapped(const ArmSmmu4KPagedSpace &s,const Bo &b)
 {
     for(uint64_t i=0;i<b.pages();++i)if(lookup(s,b.iova+i*PG)!=b.leaf(i))return false;
@@ -643,6 +657,321 @@ static unsigned testHints()
     return checks;
 }
 
+/* W-324: 2 MiB level-2 blocks, the 64 KiB contiguous groups in split tables, break-before-make partial teardown and the
+ * counters that prove activation. */
+static unsigned testBlocks()
+{
+    unsigned checks=0;
+    physCounter=0x70000;
+    HostPages h(16384);
+    ArmSmmu4KPagedSpace s=newSpace(h,36);
+    ArmSmmu4KPagedReservation r{};
+    ArmSmmu4KPagedPlan plan;
+    auto alignedBo=[&](uint64_t iova,uint64_t bytes,ArmSmmu4KPagedAttrs attrs)->Bo {
+        physCounter=(physCounter+511)&~UINT64_C(511);
+        return makeBo(iova,bytes,attrs,0);
+    };
+    const ArmSmmu4KPagedAttrs rw{R|W,0,2},ro{R,1,3};
+    const uint64_t base=8*GiB;   /* 2 MiB aligned in IOVA */
+    /* One aligned, physically contiguous 2 MiB mapping: a level-2 block descriptor, no level-3 table page, no leaf hint. */
+    Bo blk=alignedBo(base,2*MiB,rw);
+    CHECK(!(blk.iova&(ArmSmmu4KBlockBytes-1)) && !(blk.physical(0)&(ArmSmmu4KBlockBytes-1)));
+    const uint64_t tablesBefore=s.counters.table_pages,hintsBefore=s.counters.hint_runs,contigBefore=s.counters.contig_64k;
+    CHECK(mapBo(&s,&r,blk,&plan)==ArmSmmu4KSuccess && plan.kind==ArmSmmu4KPagedTlbNone && plan.leaves==512 && plan.tables_new==1);
+    CHECK(s.counters.table_pages==tablesBefore+1 && s.counters.blocks_2m==1 && s.counters.leaves==512 &&
+          s.counters.hint_runs==hintsBefore && s.counters.contig_64k==contigBefore);
+    uint64_t *l2=pagedEntry(h,s,base,2);
+    CHECK(*l2==ArmSmmu4KPagedBlock(&rw,blk.physical(0)) && (*l2&3u)==1u && (*l2&ArmSmmu4KContiguous)==0 &&
+          (*l2&ArmSmmu4KBlockLow)==0 && (blk.physical(0)&(ArmSmmu4KBlockBytes-1))==0);
+    CHECK(lookup(s,base)==*l2 && lookup(s,base+PG)==*l2 && lookup(s,base+511*PG)==*l2);
+    CHECK(auditOk(s,{&blk}));
+    checks+=3;
+    /* Full unmap with no retirement array: the block entry goes, the plan is a whole-block all-levels invalidation, and the
+     * emptied L2 table stays linked for Trim. */
+    CHECK(unmapBo(&s,blk,0,&plan)==ArmSmmu4KSuccess && plan.kind==ArmSmmu4KPagedTlbPages && plan.iova==base && plan.pages==512 &&
+          plan.leaves==512 && plan.all_levels==1 && !plan.walk && plan.kept_empty==1 && !lookup(s,base));
+    CHECK(s.counters.leaves==0 && s.counters.blocks_2m==1 && s.counters.splits_2m==0 && s.counters.uncontig_64k==0);
+    std::vector<uint64_t> retired(16);
+    CHECK(ArmSmmu4KPagedTrim(&s,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess && plan.retired==1);
+    ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+    CHECK(s.counters.table_pages==1 && auditOk(s,{}));
+    checks+=2;
+    /* Partial unmap of one page in a block: split into 512 leaves, clear bit [52] on all 16 siblings of the touched 64 KiB
+     * group, keep the other 31 groups hinted, expand the TLB plan to the whole 2 MiB block and ask for all levels. */
+    blk=alignedBo(base,2*MiB,rw);
+    CHECK(mapBo(&s,&r,blk,&plan)==ArmSmmu4KSuccess && s.counters.blocks_2m==2);
+    const uint64_t tablesBlock=s.counters.table_pages,contigSplitBefore=s.counters.contig_64k;
+    const uint64_t hole=base+3*PG;
+    CHECK(ArmSmmu4KPagedUnmap(&s,hole,PG,&rw,nullptr,0,&plan)==ArmSmmu4KSuccess);
+    CHECK(plan.kind==ArmSmmu4KPagedTlbPages && plan.iova==base && plan.pages==512 && plan.leaves==1 && plan.all_levels==1 &&
+          !plan.walk && s.counters.splits_2m==1 && s.counters.uncontig_64k==1 &&
+          s.counters.contig_64k==contigSplitBefore+31 && s.counters.table_pages==tablesBlock+1);
+    l2=pagedEntry(h,s,base,2);
+    CHECK((*l2&3u)==3u);
+    const uint64_t *leaves=h.page(*l2&PA_MASK);
+    for(unsigned i=0;i<512;++i) {
+        if(i==3) {CHECK(!leaves[i]);continue;}
+        const uint64_t want=ArmSmmu4KPagedLeaf(&rw,blk.physical(i))|(i>=16?ArmSmmu4KContiguous:0);
+        CHECK(leaves[i]==want);
+    }
+    CHECK(lookup(s,hole)==0 && lookup(s,base)==ArmSmmu4KPagedLeaf(&rw,blk.physical(0)) &&
+          lookup(s,base+16*PG)==(ArmSmmu4KPagedLeaf(&rw,blk.physical(16))|ArmSmmu4KContiguous));
+    Bo left=blk;left.bytes=3*PG;
+    Bo right=blk;right.iova=base+4*PG;right.bytes=(512-4)*PG;right.first=blk.first+4;
+    CHECK(auditOk(s,{&left,&right}));
+    checks+=5;
+    /* Remap the hole with other attributes: the mixed group stays unhinted, the new leaf is the only attribute B page. */
+    Bo patch=blk;patch.iova=hole;patch.bytes=PG;patch.first=blk.first+3;patch.attrs=ro;
+    CHECK(mapBo(&s,&r,patch,&plan)==ArmSmmu4KSuccess && plan.leaves==1 && plan.kind==ArmSmmu4KPagedTlbNone);
+    CHECK(lookup(s,hole)==ArmSmmu4KPagedLeaf(&ro,patch.physical(0)));
+    CHECK((lookup(s,base)&ArmSmmu4KContiguous)==0 && (lookup(s,hole+PG)&ArmSmmu4KContiguous)==0 &&
+          (lookup(s,base+16*PG)&ArmSmmu4KContiguous)!=0);
+    Bo mid=patch;
+    CHECK(auditOk(s,{&left,&mid,&right}));
+    /* Unmap the whole mixed range (expect none): the split table and its L2 table are retired, every page back. */
+    CHECK(ArmSmmu4KPagedUnmap(&s,base,2*MiB,nullptr,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess);
+    CHECK(plan.kind==ArmSmmu4KPagedTlbAsid && plan.walk && plan.leaves==512 && plan.retired==2);
+    ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+    CHECK(s.counters.leaves==0 && s.counters.table_pages==1 && !lookup(s,base) && auditOk(s,{}));
+    checks+=3;
+    /* A 64 KiB aligned run in an ordinary level-3 table already carries bit [52] on all 16 leaves; a partial unmap clears it on
+     * the 15 surviving siblings, expands the TLB plan to the whole group and counts the broken run once. */
+    Bo two=alignedBo(base,32*PG,rw);
+    const uint64_t contigTwoBefore=s.counters.contig_64k;
+    CHECK(mapBo(&s,&r,two,&plan)==ArmSmmu4KSuccess && s.counters.contig_64k==contigTwoBefore+2 &&
+          (lookup(s,base)&ArmSmmu4KContiguous) && (lookup(s,base)&3u)==3u);
+    CHECK(ArmSmmu4KPagedUnmap(&s,base,PG,&rw,nullptr,0,&plan)==ArmSmmu4KSuccess);
+    CHECK(plan.kind==ArmSmmu4KPagedTlbPages && plan.iova==base && plan.pages==16 && plan.leaves==1 && !plan.all_levels &&
+          s.counters.uncontig_64k==2 && s.counters.splits_2m==1 && s.counters.contig_64k==contigTwoBefore+2);
+    CHECK(!lookup(s,base));
+    for(unsigned i=1;i<16;++i)CHECK(lookup(s,base+i*PG)==ArmSmmu4KPagedLeaf(&rw,two.physical(i)));
+    for(unsigned i=16;i<32;++i)CHECK(lookup(s,base+i*PG)==(ArmSmmu4KPagedLeaf(&rw,two.physical(i))|ArmSmmu4KContiguous));
+    Bo twoRest=two;twoRest.iova=base+PG;twoRest.bytes=31*PG;twoRest.first=two.first+1;
+    CHECK(auditOk(s,{&twoRest}));
+    CHECK(ArmSmmu4KPagedUnmap(&s,base+PG,31*PG,nullptr,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess &&
+          plan.leaves==31 && plan.all_levels==0);
+    ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+    CHECK(s.counters.leaves==0 && s.counters.table_pages==1);
+    checks+=4;
+    ArmSmmu4KPagedCancel(&s,&r);
+    CHECK(ArmSmmu4KPagedTeardown(&s)==ArmSmmu4KSuccess && !h.outstanding && !h.violations);
+    /* Straddling a 2 MiB boundary with a non-aligned mapping: no block, plain leaves, and a partial unmap of the second
+     * block's 64 KiB run still clears sibling hints. */
+    {
+        HostPages h2(4096);
+        ArmSmmu4KPagedSpace s2=newSpace(h2,36);
+        physCounter=0x90000;
+        Bo straddle=makeBo(base+2*MiB-PG,3*PG,rw,0);   /* iova starts 4 KiB before a 2 MiB line, PA aligned */
+        CHECK(mapBo(&s2,&r,straddle,&plan)==ArmSmmu4KSuccess && s2.counters.blocks_2m==0 &&
+              ArmSmmu4KPagedUnmap(&s2,straddle.iova+2*PG,PG,&rw,nullptr,0,&plan)==ArmSmmu4KSuccess &&
+              plan.kind==ArmSmmu4KPagedTlbPages && !plan.all_levels && s2.counters.splits_2m==0);
+        ArmSmmu4KPagedCancel(&s2,&r);
+        CHECK(ArmSmmu4KPagedTeardown(&s2)==ArmSmmu4KSuccess && !h2.outstanding && !h2.violations);
+        checks+=1;
+    }
+    /* A split needs one table page before any write: an allocator failure refuses with Capacity and writes nothing; then the
+     * same unmap succeeds. A publish failure after a split poisons, keeps no leaked page, and Teardown returns every page. */
+    {
+        physCounter=0xA0000;
+        HostPages h3(256);
+        ArmSmmu4KPagedSpace s3=newSpace(h3,36);
+        Bo b3=alignedBo(base,2*MiB,rw);
+        CHECK(mapBo(&s3,&r,b3,&plan)==ArmSmmu4KSuccess);
+        const auto snap=h3.snapshot();
+        const uint64_t tp=s3.counters.table_pages,af=s3.counters.allocation_failures,sp=s3.counters.splits_2m,uc=s3.counters.uncontig_64k;
+        h3.fail_at=h3.calls+1;
+        CHECK(ArmSmmu4KPagedUnmap(&s3,base+5*PG,PG,&rw,nullptr,0,&plan)==ArmSmmu4KCapacity && h3.same(snap) &&
+              s3.counters.table_pages==tp && s3.counters.splits_2m==sp && s3.counters.uncontig_64k==uc &&
+              s3.counters.allocation_failures==af+1 && lookup(s3,base)==ArmSmmu4KPagedBlock(&rw,b3.physical(0)));
+        h3.fail_at=-1;
+        CHECK(ArmSmmu4KPagedUnmap(&s3,base+5*PG,PG,&rw,nullptr,0,&plan)==ArmSmmu4KSuccess &&
+              s3.counters.splits_2m==sp+1 && s3.counters.table_pages==tp+1);
+        ArmSmmu4KPagedCancel(&s3,&r);
+        CHECK(ArmSmmu4KPagedTeardown(&s3)==ArmSmmu4KSuccess && !h3.outstanding && !h3.violations);
+        HostPages h4(256);
+        ArmSmmu4KPagedSpace s4=newSpace(h4,36);
+        Bo b4=alignedBo(base,2*MiB,rw);
+        CHECK(mapBo(&s4,&r,b4,&plan)==ArmSmmu4KSuccess);
+        h4.publish_fail_at=h4.publishes+1;
+        CHECK(ArmSmmu4KPagedUnmap(&s4,base+PG,PG,&rw,nullptr,0,&plan)==ArmSmmu4KIoError && s4.poisoned);
+        h4.publish_fail_at=-1;
+        ArmSmmu4KPagedCancel(&s4,&r);
+        CHECK(ArmSmmu4KPagedTeardown(&s4)==ArmSmmu4KSuccess && !h4.outstanding && !h4.violations);
+        checks+=2;
+    }
+    /* A malformed run in the second block of a 4 MiB map rolls back the first block descriptor too; no block or hint counts. */
+    {
+        physCounter=0xB0000;
+        HostPages h5(512);
+        ArmSmmu4KPagedSpace s5=newSpace(h5,36);
+        Bo big=makeBo(base,2*2*MiB,rw,512);
+        big.bad_run=512;
+        CHECK(mapBo(&s5,&r,big,&plan)==ArmSmmu4KBadRange && plan.rolled_back && plan.kind==ArmSmmu4KPagedTlbAsid &&
+              !lookup(s5,base) && !lookup(s5,base+2*MiB) && s5.counters.blocks_2m==0 && s5.counters.leaves==0 &&
+              s5.counters.contig_64k==0 && s5.counters.table_pages==1 && auditOk(s5,{}));
+        ArmSmmu4KPagedCancel(&s5,&r);
+        CHECK(ArmSmmu4KPagedTeardown(&s5)==ArmSmmu4KSuccess && !h5.outstanding && !h5.violations);
+        checks+=1;
+    }
+    /* ArmSmmu4KBuild writes the same 2 MiB block descriptor and the same two table pages as the paged kit. */
+    {
+        physCounter=0xC0000;
+        HostPages hb(64);
+        ArmSmmu4KPagedSpace sb=newSpace(hb,36);
+        ArmSmmu4KPagedReservation rb{};
+        Bo eb=alignedBo(base,2*MiB,rw);
+        CHECK(mapBo(&sb,&rb,eb,&plan)==ArmSmmu4KSuccess);
+        const ArmSmmu4KRange range={eb.iova,eb.physical(0),eb.bytes,rw.permissions,rw.writeback,rw.shareability};
+        const ArmSmmu4KConfig cfg={36,40,HostPages::Base,1024};
+        std::vector<uint64_t> image(16*512,0x1111);
+        ArmSmmu4KResult built{};
+        CHECK(ArmSmmu4KBuild(&cfg,&range,1,image.data(),16,&built)==ArmSmmu4KSuccess);
+        CHECK(built.table_pages==sb.counters.table_pages && built.root_physical==sb.root_physical &&
+              built.leaf_pages==512 && !std::memcmp(image.data(),hb.arena,built.table_pages*PG));
+        CHECK((image[8]&3)==3);   /* L1 slot 8 -> the L2 table */
+        CHECK(image[512]==ArmSmmu4KPagedBlock(&rw,eb.physical(0)));   /* its slot 0 is the block */
+        ArmSmmu4KPagedCancel(&sb,&rb);
+        CHECK(ArmSmmu4KPagedTeardown(&sb)==ArmSmmu4KSuccess && !hb.outstanding && !hb.violations);
+        checks+=1;
+    }
+    return checks;
+}
+
+/* W-324 randomized: maps (block and leaf), partial unmaps, remaps/attribute changes, splits, refused runs and the table-page
+ * counter invariant over 240 operations; audited every 20 and at the end; every table page returned. */
+static unsigned testBlocksRandom()
+{
+    rngState=0x32464ull;
+    physCounter=0x70000;
+    HostPages h(4096);
+    ArmSmmu4KPagedSpace s=newSpace(h,36);
+    ArmSmmu4KPagedReservation r{};
+    ArmSmmu4KPagedPlan plan;
+    struct Rec {uint64_t iova,bytes,first;ArmSmmu4KPagedAttrs attrs;};
+    std::map<uint64_t,Rec> recs;
+    const uint64_t base=8*GiB,span=UINT64_C(512)*2*MiB;   /* 512 aligned 2 MiB slots */
+    const ArmSmmu4KPagedAttrs classes[3]={{R|W,0,2},{R,1,3},{R|X,0,2}};
+    uint64_t paFirst=0x200000;   /* page index in Bo::physical's 16 GiB window, far from its wrap */
+    const uint64_t physMask=(UINT64_C(1)<<22)-1;
+    (void)physMask;
+    auto overlaps=[&](uint64_t iova,uint64_t bytes) {
+        auto it=recs.lower_bound(iova);
+        if(it!=recs.end() && it->first<iova+bytes)return true;
+        if(it!=recs.begin()) {--it;if(it->first+it->second.bytes>iova)return true;}
+        return false;
+    };
+    auto makeMap=[&](uint64_t iova,uint64_t bytes,uint64_t first,const ArmSmmu4KPagedAttrs &attrs)->Bo {
+        Bo b;b.iova=iova;b.bytes=bytes;b.first=first;b.attrs=attrs;b.run_pages=0;return b;
+    };
+    auto checkModel=[&] {
+        uint64_t pages=0;
+        for(const auto &kv:recs)pages+=kv.second.bytes/PG;
+        CHECK(s.counters.leaves==pages);
+        CHECK(h.outstanding==s.counters.table_pages+r.pages+s.counters.retired_pending);
+    };
+    auto auditModel=[&] {
+        std::vector<Bo> bos;std::vector<Bo *> ptrs;
+        bos.reserve(recs.size());
+        for(const auto &kv:recs)bos.push_back(makeMap(kv.second.iova,kv.second.bytes,kv.second.first,kv.second.attrs));
+        for(Bo &b:bos) {b.runs={&b,boRun};ptrs.push_back(&b);}
+        CHECK(auditOk(s,ptrs));
+    };
+    std::vector<uint64_t> retired(4096);
+    bool hadBlock=false,hadSplit=false,hadUncontig=false,hadHint=false;
+    for(unsigned op=0;op<240;++op) {
+        const unsigned roll=rng()%100;
+        if(roll<45) {   /* map a fresh range */
+            for(unsigned tries=0;tries<40;++tries) {
+                const unsigned kind=rng()%5;
+                const uint64_t pages=kind<2?512:kind<4?1+rng()%256:16+(rng()%32)*16;
+                const uint64_t bytes=pages*PG;
+                uint64_t iova=base+(rng()%512)*ArmSmmu4KBlockBytes;
+                if(rng()%4)iova+=(rng()%16)*PG;
+                if(iova+bytes>base+span || overlaps(iova,bytes))continue;
+                if(rng()%4)paFirst=(paFirst+511)&~UINT64_C(511);
+                const uint64_t first=paFirst;paFirst+=pages;
+                const ArmSmmu4KPagedAttrs attrs=classes[rng()%3];
+                Bo b=makeMap(iova,bytes,first,attrs);
+                const uint64_t before=s.counters.blocks_2m;
+                CHECK(mapBo(&s,&r,b,&plan)==ArmSmmu4KSuccess && plan.kind==ArmSmmu4KPagedTlbNone);
+                if(s.counters.blocks_2m>before)hadBlock=true;
+                recs[iova]={iova,bytes,first,attrs};
+                break;
+            }
+        } else if(roll<75 && !recs.empty()) {   /* partial unmap and record split */
+            auto it=recs.begin();
+            for(uint64_t n=rng()%recs.size();n;--n)++it;
+            const Rec rec=it->second;
+            const uint64_t pages=rec.bytes/PG;
+            const uint64_t off=rng()%pages;
+            const uint64_t avail=pages-off;
+            const uint64_t len=avail==1?1:1+rng()%std::min<uint64_t>(avail, rng()%3==0?1:rng()%3==0?16:17);
+            const ArmSmmu4KPagedAttrs expect=rec.attrs;
+            const uint64_t splitsBefore=s.counters.splits_2m,uncontigBefore=s.counters.uncontig_64k;
+            CHECK(ArmSmmu4KPagedUnmap(&s,rec.iova+off*PG,len*PG,&expect,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess);
+            ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+            if(s.counters.splits_2m>splitsBefore)hadSplit=true;
+            if(s.counters.uncontig_64k>uncontigBefore)hadUncontig=true;
+            recs.erase(it);
+            if(off)recs[rec.iova]={rec.iova,off*PG,rec.first,rec.attrs};
+            if(off+len<pages)recs[rec.iova+(off+len)*PG]={rec.iova+(off+len)*PG,(pages-off-len)*PG,rec.first+off+len,rec.attrs};
+        } else if(roll<90 && !recs.empty()) {   /* unmap a subrange, remap it with another class (attribute change) */
+            auto it=recs.begin();
+            for(uint64_t n=rng()%recs.size();n;--n)++it;
+            const Rec rec=it->second;
+            const uint64_t pages=rec.bytes/PG;
+            const uint64_t off=rng()%pages;
+            const uint64_t len=pages-off==1?1:1+rng()%std::min<uint64_t>(pages-off,rng()%2?1:16);
+            CHECK(ArmSmmu4KPagedUnmap(&s,rec.iova+off*PG,len*PG,&rec.attrs,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess);
+            ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+            recs.erase(it);
+            if(off)recs[rec.iova]={rec.iova,off*PG,rec.first,rec.attrs};
+            if(off+len<pages)recs[rec.iova+(off+len)*PG]={rec.iova+(off+len)*PG,(pages-off-len)*PG,rec.first+off+len,rec.attrs};
+            ArmSmmu4KPagedAttrs next=rec.attrs;
+            for(unsigned c=0;c<3;++c)if(next.permissions!=classes[c].permissions || next.writeback!=classes[c].writeback ||
+                next.shareability!=classes[c].shareability) {next=classes[(c+op)%3];break;}
+            if(next.permissions==rec.attrs.permissions && next.writeback==rec.attrs.writeback && next.shareability==rec.attrs.shareability)
+                next.permissions^=ArmSmmu4KWrite;
+            Bo b=makeMap(rec.iova+off*PG,len*PG,rec.first+off,next);
+            CHECK(mapBo(&s,&r,b,&plan)==ArmSmmu4KSuccess && plan.kind==ArmSmmu4KPagedTlbNone);
+            recs[rec.iova+off*PG]={rec.iova+off*PG,len*PG,rec.first+off,next};
+        } else if(roll<96) {   /* a refused malformed run: rollback, no table or counter left behind */
+            for(unsigned tries=0;tries<20;++tries) {
+                const uint64_t iova=base+(rng()%512)*ArmSmmu4KBlockBytes;
+                const uint64_t blocksCount=rng()%2?1:2;
+                const uint64_t bytes=blocksCount*ArmSmmu4KBlockBytes;
+                if(iova+bytes>base+span || overlaps(iova,bytes))continue;
+                paFirst=(paFirst+511)&~UINT64_C(511);
+                const uint64_t first=paFirst;paFirst+=bytes/PG;
+                Bo b=makeMap(iova,bytes,first,classes[rng()%3]);
+                b.run_pages=512;b.bad_run=(blocksCount==1 || (rng()%2))?0:512;b.runs={&b,boRun};
+                const ArmSmmu4KPagedCounters before=s.counters;
+                const ArmSmmu4KStatus status=mapBo(&s,&r,b,&plan);
+                CHECK(status==ArmSmmu4KBadRange && plan.rolled_back && s.counters.leaves==before.leaves &&
+                      s.counters.blocks_2m==before.blocks_2m && s.counters.contig_64k==before.contig_64k);
+                break;
+            }
+        }
+        if((op%20)==19) {auditModel();checkModel();}
+        if(s.counters.contig_64k)hadHint=true;
+    }
+    CHECK(hadBlock && hadSplit && hadUncontig && hadHint);
+    auditModel();
+    checkModel();
+    for(auto it=recs.begin();it!=recs.end();it=recs.erase(it)) {
+        const Rec &rec=it->second;
+        CHECK(ArmSmmu4KPagedUnmap(&s,rec.iova,rec.bytes,&rec.attrs,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess);
+        ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+    }
+    CHECK(s.counters.leaves==0);
+    CHECK(ArmSmmu4KPagedTrim(&s,retired.data(),retired.size(),&plan)==ArmSmmu4KSuccess);
+    ArmSmmu4KPagedRelease(&s,retired.data(),plan.retired);
+    ArmSmmu4KPagedCancel(&s,&r);
+    CHECK(auditOk(s,{}) && s.counters.table_pages==1);
+    CHECK(ArmSmmu4KPagedTeardown(&s)==ArmSmmu4KSuccess && !h.outstanding && !h.violations);
+    return 3;
+}
+
 /* 5: the audit against planted faults (each a known-positive), then clean again. */
 static unsigned testAudit()
 {
@@ -672,7 +1001,7 @@ static unsigned testAudit()
     *e=0;expect(ArmSmmu4KPagedAuditMissingLeaf,b2.iova+5*PG);
     *e=saved^(1u<<7);expect(ArmSmmu4KPagedAuditWrongLeaf,b2.iova+5*PG);*e=saved;
     e=slot(0x200400000,2);
-    *e=0x80000000|1;expect(ArmSmmu4KPagedAuditBadTable,0x200400000);   /* a block descriptor */
+    *e=0x80000000|1;expect(ArmSmmu4KPagedAuditStrayLeaf,0x200400000);   /* a valid 2 MiB block with no record */
     *e=0x123000|3;expect(ArmSmmu4KPagedAuditBadTable,0x200400000);      /* a page no allocator gave */
     CHECK(ArmSmmu4KPagedReserve(&s,1,&r)==ArmSmmu4KSuccess);
     std::memset(const_cast<uint64_t *>(h.page(r.head)),0,PG);
@@ -1060,6 +1389,7 @@ int main(int argc,char **argv)
     const unsigned shared=testSharedRoots();
     const unsigned plans=testPlans();
     const unsigned hints=testHints();
+    const unsigned blocks=testBlocks()+testBlocksRandom();
     const unsigned audits=testAudit();
     const unsigned churns=testChurn(&ops);
     const Measure global=replayGlobal(1,true,true),pool=replayGlobal(0,false,true),per=replayPerProcess(true),worst=replayWorst();
@@ -1068,10 +1398,10 @@ int main(int argc,char **argv)
     CHECK(churn.end_tables<=churn.peak_tables);
     std::printf("PASS: paged native4K kit: %u PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit "
                 "(%zu leaves, 7 classes); %u reserve/commit failure cases; %u shared-root checks; %u TLB plan checks; %u hint checks; "
-                "%u audit findings; "
+                "%u block/split checks; %u audit findings; "
                 "%u churn runs (%llu operations, every table page back); gpu-daily3 peak replay %llu objects %llu MiB: %llu table pages "
                 "global, %llu per process (%llu spaces), worst case %llu\n",
-        profiles,leaves,failures,shared,plans,hints,audits,churns,(unsigned long long)ops,(unsigned long long)global.objects,
+        profiles,leaves,failures,shared,plans,hints,blocks,audits,churns,(unsigned long long)ops,(unsigned long long)global.objects,
         (unsigned long long)(global.pages*PG/MiB),(unsigned long long)global.tables,(unsigned long long)per.tables,
         (unsigned long long)per.spaces,(unsigned long long)worst.tables);
     return 0;
