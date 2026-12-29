@@ -47,7 +47,7 @@ def identity_checker():
 
 def unit_identity(kit):
     """(forward ADT, verdicts, missing required verdicts) of the kit's composed forward kernel.macho.adt."""
-    adt = one(kit, 'esp/*/*/kernel.macho.adt')
+    adt = one(kit, 'inst-*/esp/*/*/kernel.macho.adt')      # derive-step36p16-installers.py moves the composed volume there
     done = subprocess.run([sys.executable, '-I', identity_checker(), adt], capture_output=True, text=True)
     verdicts = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
     missing = [name for name in IDENTITY_VERDICTS if verdicts.get(name) != 'PASS']

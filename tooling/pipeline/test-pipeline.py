@@ -811,7 +811,7 @@ class KitGateIdentity(unittest.TestCase):
             dest = f'/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/Contents/MacOS/{name}'
             rows.append({'dest': dest, 'staged': name, 'sha256': hashlib.sha256(content).hexdigest()})
         (live / 'live.json').write_text(json.dumps({'files': rows}))
-        self.adt = self.kit / 'esp/pad1/k12345678/kernel.macho.adt'
+        self.adt = self.kit / 'inst-s36p92/esp/pad1/k12345678/kernel.macho.adt'
         self.adt.parent.mkdir(parents=True)
 
     def run_gate(self, adt):
