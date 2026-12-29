@@ -20,7 +20,7 @@
 struct tile_cell { uint32_t half[2]; };
 
 struct tile_value {
-   struct tile_cell *of; /* by thread; NULL: not known */
+   struct tile_cell *of; /* [thread * components + component]; NULL: not known */
    bool widened;         /* the 32-bit float of the half-precision one in half[0] */
    bool moved;           /* came through an exchange */
 };
@@ -49,8 +49,8 @@ static bool
 tile_source(const struct tile_rows *rows, nir_def *def, unsigned component, unsigned thread, struct tile_cell *cell)
 {
    uint32_t value;
-   if (def->index < rows->lists->defs && rows->values[def->index].of && def->num_components == 1) {
-      *cell = rows->values[def->index].of[thread];
+   if (def->index < rows->lists->defs && rows->values[def->index].of) {
+      *cell = rows->values[def->index].of[thread * def->num_components + component];
       return true;
    }
    *cell = (struct tile_cell){{TILE_ZERO, TILE_ZERO}};
@@ -119,10 +119,12 @@ follow_tile_value(struct tile_rows *rows, nir_instr *instr, uint32_t shared_size
 {
    const struct thread_lists *lists = rows->lists;
    nir_def *def = nir_instr_def(instr);
-   if (!def || def->index >= lists->defs || def->num_components != 1 || (def->bit_size != 32 && def->bit_size != 16))
+   if (!def || def->index >= lists->defs || (def->bit_size != 32 && def->bit_size != 16))
       return;
    struct tile_value value = {0};
    nir_intrinsic_instr *intr = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+   if (def->num_components != 1 && (!intr || intr->intrinsic != nir_intrinsic_load_shared))
+      return;
    nir_alu_instr *alu = instr->type == nir_instr_type_alu ? nir_instr_as_alu(instr) : NULL;
    if (alu) {
       /* The bits of a widened float are no cell's; it can only be chosen among others of its kind. */
@@ -143,9 +145,10 @@ follow_tile_value(struct tile_rows *rows, nir_instr *instr, uint32_t shared_size
    } else if (!intr || (intr->intrinsic != nir_intrinsic_load_shared && intr->intrinsic != nir_intrinsic_shuffle_xor)) {
       return;
    }
-   if (rows->left < lists->threads || !(value.of = ralloc_array(rows->values, struct tile_cell, lists->threads)))
+   const uint32_t cells = lists->threads * def->num_components;
+   if (rows->left < cells || !(value.of = ralloc_array(rows->values, struct tile_cell, cells)))
       return;
-   rows->left -= lists->threads;
+   rows->left -= cells;
    nir_def *from = intr ? intr->src[0].ssa : NULL;
    uint32_t distance = 0;
    if (intr && intr->intrinsic == nir_intrinsic_shuffle_xor) {
@@ -166,9 +169,11 @@ follow_tile_value(struct tile_rows *rows, nir_instr *instr, uint32_t shared_size
          if (!tile_int(rows, from, 0, t, &at))
             return;
          at += nir_intrinsic_base(intr);
-         if (at % (def->bit_size / 8) || at >= shared_size || at + def->bit_size / 8 > shared_size)
+         const unsigned bytes = def->bit_size / 8;
+         if (at % bytes || at >= shared_size || def->num_components * bytes > shared_size - at)
             return;
-         value.of[t] = (struct tile_cell){{at, def->bit_size == 32 ? at + 2 : TILE_ZERO}};
+         for (unsigned c = 0; c < def->num_components; ++c, at += bytes)
+            value.of[t * def->num_components + c] = (struct tile_cell){{at, bytes == 4 ? at + 2 : TILE_ZERO}};
       }
    }
    rows->values[def->index] = value;
@@ -254,10 +259,11 @@ struct tile_sink {
 struct tile_group {
    const struct tile_cell *cells; /* the first sink's */
    unsigned half, sinks, loads;
+   unsigned unit; /* a load's reach: 16 bytes, or the 8 or 4 every thread's cell lies alike in */
 };
 
 /* TILE_REACH is also what the immediate of a load reaches. The cells are 32 MiB. */
-enum { TILE_SINKS = 256, TILE_GROUPS = 16, TILE_REACH = 4096, TILE_CELLS = 1 << 22, TILE_BLOCKS = 1024 };
+enum { TILE_SINKS = 1024, TILE_GROUPS = 16, TILE_REACH = 4096, TILE_CELLS = 1 << 22, TILE_BLOCKS = 1024 };
 
 /* The address of `group`'s lowest word less its value for thread 0, as a sum over the bits of the thread's
  * number: rows and columns of a tile are bit fields of it. Null where it is no such sum, or where a thread's
@@ -332,7 +338,7 @@ read_rows_between(nir_builder *b, struct tile_rows *rows, nir_instr *first, nir_
          bool same = outside && cell[0].half[half] != TILE_ZERO && !(value->widened && (half || word));
          for (unsigned t = 0; same && t < lists->threads; ++t)
             same = cell[t].half[half] != TILE_ZERO &&
-                   cell[t].half[half] % 16 == cell[0].half[half] % 16 &&
+                   cell[t].half[half] % 4 == cell[0].half[half] % 4 &&
                    (word ? cell[t].half[0] % 4 == 0 && cell[t].half[1] == cell[t].half[0] + 2 :
                            cell[t].half[!half] == TILE_ZERO);
          unsigned g = 0;
@@ -346,7 +352,13 @@ read_rows_between(nir_builder *b, struct tile_rows *rows, nir_instr *first, nir_
          }
          if (same && g < TILE_GROUPS && count < TILE_SINKS) {
             if (g == used)
-               groups[used++] = (struct tile_group){.cells = cell, .half = half};
+            {
+               unsigned unit = 16;
+               for (unsigned t = 0; t < lists->threads; ++t)
+                  while (cell[t].half[half] % unit != cell[0].half[half] % unit)
+                     unit /= 2;
+               groups[used++] = (struct tile_group){.cells = cell, .half = half, .unit = unit};
+            }
             sinks[count++] = (struct tile_sink){def, g, (int32_t)(cell[0].half[half] - groups[g].cells[0].half[groups[g].half])};
             groups[g].sinks++;
          }
@@ -355,19 +367,25 @@ read_rows_between(nir_builder *b, struct tile_rows *rows, nir_instr *first, nir_
          break;
    }
 
-   /* Pieces of 16 bytes at multiples of 16, which ir3 keeps every wide load to. */
+   /* Pieces of 16 bytes at multiples of 16, which ir3 keeps every wide load to, or of 8 and 4. */
    for (unsigned g = 0; g < used; ++g) {
       struct tile_group *group = &groups[g];
       const uint32_t start = group->cells[0].half[group->half];
-      BITSET_DECLARE(pieces, 2 * TILE_REACH / 16 + 2) = {0};
-      nir_def *load[2 * TILE_REACH / 16 + 2] = {0};
+      const unsigned unit = group->unit;
+      BITSET_DECLARE(pieces, 2 * TILE_REACH / 4 + 4) = {0};
+      nir_def *load[2 * TILE_REACH / 4 + 4] = {0};
+      uint8_t words[2 * TILE_REACH / 4 + 4] = {0}; /* of each piece, those a sink needs */
       const int32_t floor = (int32_t)(start & ~15u) - TILE_REACH;
       for (unsigned i = 0; i < count; ++i)
-         if (sinks[i].group == g)
-            BITSET_SET(pieces, ((int32_t)start + sinks[i].offset - floor) / 16);
+         if (sinks[i].group == g) {
+            const uint32_t at = (int32_t)start + sinks[i].offset - floor;
+            BITSET_SET(pieces, at / unit);
+            words[at / unit] |= 1 << at % unit / 4;
+         }
       group->loads = BITSET_COUNT(pieces);
-      /* Worth it where a load brings what several exchanges did. */
-      if (group->sinks < 4 * group->loads)
+      /* Worth it where a load brings what several exchanges did: a row, or the two halves of one word that
+       * MLX's attention widens before it sends them. */
+      if (group->sinks < 2 * group->loads)
          continue;
       nir_def *base = tile_address(b, lists, group);
       if (!base)
@@ -377,13 +395,18 @@ read_rows_between(nir_builder *b, struct tile_rows *rows, nir_instr *first, nir_
             continue;
          nir_def *def = sinks[i].def;
          const uint32_t at = start + sinks[i].offset;
-         const unsigned piece = ((int32_t)at - floor) / 16;
+         const unsigned piece = ((int32_t)at - floor) / unit;
          b->cursor = nir_before_instr(nir_def_instr(def));
+         /* One word, two in one half, or all four. */
+         const unsigned need = words[piece], low = ffs(need) - 1;
+         const unsigned size = util_is_power_of_two_nonzero(need) ? 1 : need == 3 || need == 12 ? 2 : 4;
+         const unsigned skip = size == 4 ? 0 : low;
          if (!load[piece]) { /* the first sink of a piece is before its others */
-            const uint32_t row = at & ~15u, near = row < TILE_REACH ? row : 0;
-            load[piece] = nir_load_shared(b, 4, 32, nir_iadd_imm(b, base, row - near), .base = near, .align_mul = 16);
+            const uint32_t row = (at & ~(unit - 1)) + 4 * skip, near = row % TILE_REACH;
+            load[piece] = nir_load_shared(b, size, 32, nir_iadd_imm(b, base, row - near), .base = near,
+                                          .align_mul = unit, .align_offset = 4 * skip);
          }
-         nir_def *word = nir_channel(b, load[piece], at % 16 / 4), *cell = word;
+         nir_def *word = nir_channel(b, load[piece], at % unit / 4 - skip), *cell = word;
          const struct tile_value *value = &rows->values[def->index];
          const bool whole = value->of[0].half[0] != TILE_ZERO && value->of[0].half[1] != TILE_ZERO;
          if (value->widened)

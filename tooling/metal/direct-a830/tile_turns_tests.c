@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* What the products of an unrolled tile rest on: the count of a loop only running it tells (tile_trips.h),
  * exchanges read once (tile_shuffle.h), checks every thread agrees on (tile_lanes.h), exchanges of what
- * threadgroup memory holds (tile_rows.h) and private cells nobody reads (private_unread.h). */
+ * threadgroup memory holds (tile_rows.h), barriers between accesses that never meet (tile_barriers.h) and private cells nobody reads (private_unread.h). */
 #include "tile_trips.h"
 #include "tile_shuffle.h"
 #include "tile_lanes.h"
+#include "tile_barriers.h"
 #include "tile_rows.h"
 #include "private_unread.h"
 #include <stdio.h>
@@ -255,7 +256,7 @@ enum rows {
    ELSEWHERE, /* a write on one of the ways in */
    UNKNOWN,   /* the address comes from memory */
    SCATTERED, /* the row of a thread is no sum over the bits of its number */
-   TWO        /* only two words of the row are used */
+   LONELY     /* only one word of the row is used */
 };
 
 static void
@@ -299,7 +300,7 @@ check_rows(enum rows kind, bool reads)
    for (unsigned i = 0; i < 4; ++i)
       lanes[i] = i ? nir_shuffle_xor(&b, own, nir_imm_int(&b, i)) : own;
    nir_def *out[8];
-   const unsigned words = kind == TWO ? 2 : 4, parts = kind == HALVES ? 2 : 1;
+   const unsigned words = kind == LONELY ? 1 : 4, parts = kind == HALVES ? 2 : 1;
    for (unsigned i = 0; i < words * parts; ++i) {
       nir_def *from[4], *away = nir_ixor(&b, column, nir_imm_int(&b, i / parts));
       for (unsigned k = 0; k < 4; ++k)
@@ -349,6 +350,95 @@ check_rows(enum rows kind, bool reads)
       }
       ralloc_free(lists.of);
    }
+   ralloc_free(b.shader);
+}
+
+/* A column of eight pairs of words, 96 bytes apart: each of four lanes has two, and a pair starts at a
+ * multiple of 8 that depends on the lane. One load of two words brings each pair. */
+static void
+check_pairs(void)
+{
+   nir_builder b = fixture(64);
+   nir_def *lane = nir_load_subgroup_invocation(&b), *zero = nir_imm_int(&b, 0);
+   nir_def *row = nir_iand_imm(&b, lane, 1), *column = nir_iand_imm(&b, nir_ushr_imm(&b, lane, 1), 3);
+   wait_for_all(&b);
+   nir_def *at = nir_iadd(&b, nir_imul_imm(&b, row, 96), nir_ishl_imm(&b, column, 3));
+   nir_def *pair = nir_load_shared(&b, 2, 32, at, .align_mul = 8), *out[4];
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *own = nir_channel(&b, pair, i), *other = nir_shuffle_xor(&b, own, nir_imm_int(&b, 1));
+      out[i] = nir_fneg(&b, nir_bcsel(&b, nir_ieq_imm(&b, row, 0), own, other));
+      out[2 + i] = nir_fneg(&b, nir_bcsel(&b, nir_ieq_imm(&b, row, 0), other, own));
+   }
+   wait_for_all(&b);
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_shared(&b, out[i], zero, .base = 4 * i, .align_mul = 4);
+   CHECK(read_tile_rows(b.shader, 64));
+   nir_validate_shader(b.shader, "pairs");
+   nir_opt_dce(b.shader);
+   CHECK(!count(b.shader, nir_intrinsic_shuffle_xor) && count(b.shader, nir_intrinsic_load_shared) == 2);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_scalar s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(nir_get_scalar(out[i], 0), 0));
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+      CHECK(load->intrinsic == nir_intrinsic_load_shared && load->def.num_components == 2 && s.comp == i % 2);
+      CHECK(nir_intrinsic_base(load) == i / 2 * 96);
+   }
+   ralloc_free(b.shader);
+}
+
+enum copies {
+   APART,     /* MLX's loader: every thread its own cells, 96 bytes a column */
+   LANES,     /* the same between barriers of one wave */
+   MEETING,   /* each thread writes what its neighbour wrote a turn before */
+   READING,   /* each thread reads what its neighbour wrote a turn before */
+   DEVICE,    /* a buffer is written as well */
+   ANYWHERE,  /* the place comes from memory */
+   FARTHER    /* a wave's barrier hides the other wave's read from the one that orders it */
+};
+
+/* Eight stores, a barrier before the first and after each, then a read of all: only the first and the last
+ * barrier order anything where every thread has its own cells. */
+static void
+check_copies(enum copies kind, unsigned stand)
+{
+   nir_builder b = fixture(128);
+   b.shader->info.shared_size = 16384;
+   nir_def *lane = nir_load_subgroup_invocation(&b), *zero = nir_imm_int(&b, 0);
+   nir_def *thread = nir_iadd(&b, nir_imul_imm(&b, nir_load_subgroup_id(&b), 64), lane);
+   const nir_variable_mode modes = nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global;
+#define ORDER(scope) nir_barrier(&b, .execution_scope = scope, .memory_scope = scope, \
+                                 .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes)
+   nir_def *row = nir_ushr_imm(&b, thread, 4), *place = nir_iand_imm(&b, thread, 15);
+   nir_def *first = nir_iadd(&b, nir_imul_imm(&b, place, 8 * 96), nir_ishl_imm(&b, row, 2));
+   if (kind == MEETING || kind == FARTHER)
+      first = nir_ishl_imm(&b, thread, 2);
+   else if (kind == ANYWHERE)
+      first = nir_iand_imm(&b, nir_load_shared(&b, 1, 32, zero, .align_mul = 4), 0xffc);
+   ORDER(SCOPE_WORKGROUP);
+   if (kind == FARTHER) {
+      nir_store_shared(&b, thread, first, .align_mul = 4);
+      ORDER(SCOPE_WORKGROUP);
+      ORDER(SCOPE_SUBGROUP);
+      nir_def *other = nir_load_shared(&b, 1, 32, nir_ixor(&b, first, nir_imm_int(&b, 256)), .align_mul = 4);
+      ORDER(SCOPE_WORKGROUP);
+      nir_store_shared(&b, other, first, .align_mul = 4);
+   } else {
+      for (unsigned i = 0; i < 8; ++i) {
+         const unsigned step = kind == MEETING ? 4 : 96;
+         nir_def *value = thread;
+         if (kind == READING && i)
+            value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, nir_ixor(&b, first, nir_imm_int(&b, 4)), step * (i - 1)),
+                                    .align_mul = 4);
+         nir_store_shared(&b, value, nir_iadd_imm(&b, first, step * i), .align_mul = 4);
+         if (kind == DEVICE)
+            nir_store_ssbo(&b, thread, zero, nir_iadd_imm(&b, first, step * i), .align_mul = 4);
+         ORDER(kind == LANES && i < 7 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP);
+      }
+      nir_store_ssbo(&b, nir_load_shared(&b, 1, 32, nir_imm_int(&b, 96), .align_mul = 4), zero, zero, .align_mul = 4);
+   }
+#undef ORDER
+   CHECK(drop_idle_barriers(b.shader, 64) == (stand < (kind == FARTHER ? 4 : 9)));
+   nir_validate_shader(b.shader, "copies");
+   CHECK(count(b.shader, nir_intrinsic_barrier) == stand);
    ralloc_free(b.shader);
 }
 
@@ -422,14 +512,22 @@ main(void)
    check_place(LOADED, 128, end, false);
    check_place(VARIABLE, 128, end, false);
    check_place(LOCAL, 2048, UINT32_MAX, false);
-   for (enum rows kind = PLAIN; kind <= TWO; ++kind)
+   for (enum rows kind = PLAIN; kind <= LONELY; ++kind)
       check_rows(kind, kind <= FAR);
+   check_pairs();
+   check_copies(APART, 2);
+   check_copies(LANES, 2);
+   check_copies(MEETING, 9);
+   check_copies(READING, 9);
+   check_copies(DEVICE, 9);
+   check_copies(ANYWHERE, 9);
+   check_copies(FARTHER, 3);
    check_unread(ABOVE, 4);
    check_unread(ONE, 1);
    check_unread(WRAPPED, 12);
    check_unread(CASTS, 12);
    check_unread(COPIES, 12);
    glsl_type_singleton_decref();
-   puts("Counted turns, shared exchanges, settled checks, tile rows and unread cells passed");
+   puts("Counted turns, shared exchanges, settled checks, tile rows, idle barriers and unread cells passed");
    return 0;
 }

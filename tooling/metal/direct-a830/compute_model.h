@@ -62,6 +62,9 @@ struct model {
    const nir_block *prev[MODEL_THREADS];
    bool broken[MODEL_THREADS], continued[MODEL_THREADS];
    uint8_t shared[MODEL_SHARED];
+   struct { uint16_t writer, reader, written, read; } touched[MODEL_SHARED]; /* a thread plus one, and at which `step` */
+   uint16_t step;                                    /* counts the barriers of one wave */
+   uint64_t races;                                   /* accesses to threadgroup memory no barrier orders */
    uint32_t storage[PIANO_DIRECT_BINDINGS * 4];      /* PIANO_DIRECT_AIR_STORAGE_UBO */
    uint32_t air[PIANO_DIRECT_AIR_DATA_DWORDS];       /* PIANO_DIRECT_AIR_UBO */
    uint64_t root[PIANO_ROOT_FIRST_SLOT + 2 * PIANO_DIRECT_BINDINGS][4]; /* PIANO_DIRECT_AIR_ROOT_UBO, pm4.cpp pack_roots */
@@ -232,6 +235,25 @@ model_offset(const nir_intrinsic_instr *in, const struct model_value *offset)
    return ((uint64_t)offset->c[0].u32 << nir_intrinsic_offset_shift(in)) + (int64_t)nir_intrinsic_base(in);
 }
 
+/* The model runs its threads in step, so a barrier that is missing changes no answer: count the bytes of
+ * threadgroup memory two threads touch, one of them writing, with no barrier between that orders the two. */
+static void
+model_touch(struct model *m, unsigned t, uint32_t at, unsigned bytes, bool write)
+{
+   for (uint32_t i = at; i < at + bytes; ++i) {
+      const unsigned me = t + 1, w = m->touched[i].writer, r = m->touched[i].reader;
+      /* Another wave's access meets this one whatever this wave's barriers; one of many readers may be in any. */
+      const bool wrote = w && w != me && ((w - 1) / m->subgroup != t / m->subgroup || m->touched[i].written == m->step);
+      const bool read = r && r != me && (r == UINT16_MAX || (r - 1) / m->subgroup != t / m->subgroup ||
+                                         m->touched[i].read == m->step);
+      m->races += wrote || (write && read);
+      if (write)
+         m->touched[i].writer = me, m->touched[i].written = m->step;
+      else
+         m->touched[i].reader = r && r != me ? UINT16_MAX : me, m->touched[i].read = m->step;
+   }
+}
+
 static void
 model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, const bool *live,
                 struct model_value *out)
@@ -383,6 +405,7 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
    case nir_intrinsic_load_shared: {
       const uint32_t at = a->c[0].u32 + nir_intrinsic_base(in);
       MODEL_CHECK(at + n * bits / 8 <= MODEL_SHARED);
+      model_touch(m, t, at, n * bits / 8, false);
       for (unsigned i = 0; i < n; ++i)
          out->c[i] = model_read(m->shared + at + i * bits / 8, bits);
       return;
@@ -392,8 +415,10 @@ model_intrinsic(struct model *m, unsigned t, const nir_intrinsic_instr *in, cons
       const uint32_t at = b->c[0].u32 + nir_intrinsic_base(in);
       MODEL_CHECK(at + in->src[0].ssa->num_components * size <= MODEL_SHARED);
       MODEL_CHECK(!(at % size));
-      u_foreach_bit(i, nir_intrinsic_write_mask(in))
+      u_foreach_bit(i, nir_intrinsic_write_mask(in)) {
          memcpy(m->shared + at + i * size, &a->c[i], size);
+         model_touch(m, t, at + i * size, size, true);
+      }
       return;
    }
    case nir_intrinsic_load_deref: {
@@ -551,6 +576,12 @@ model_block(struct model *m, nir_block *block, const bool *mask)
          if (in->intrinsic == nir_intrinsic_barrier) {
             if (nir_intrinsic_execution_scope(in) == SCOPE_WORKGROUP)
                MODEL_CHECK(n == m->threads);
+            if (nir_intrinsic_memory_modes(in) & nir_var_mem_shared) {
+               if (nir_intrinsic_execution_scope(in) == SCOPE_WORKGROUP)
+                  memset(m->touched, 0, sizeof(m->touched));
+               else if (nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP)
+                  m->step++;
+            }
             break;
          }
          struct model_value out[MODEL_THREADS];
@@ -661,6 +692,7 @@ model_group(struct model *m, unsigned x, unsigned y, unsigned z)
    memset(m->broken, 0, sizeof(m->broken));
    memset(m->continued, 0, sizeof(m->continued));
    memset(m->shared, 0, sizeof(m->shared));
+   memset(m->touched, 0, sizeof(m->touched));
    memset(m->var, 0, sizeof(m->var));
    model_cf(m, &m->impl->body, all);
 }
