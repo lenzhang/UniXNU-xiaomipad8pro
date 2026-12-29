@@ -6,9 +6,6 @@
 # record of an applied list yet; after that they are the user's. A seed built on an older one loses the entries (seed.py).
 # This is history: a job that leaves disabled-jobs from now on needs no line here, the record has it.
 
-com.apple.security.cryptexd  # cryptexes: Xcode mounts Simulator runtimes through it. The VM-era seed
-com.apple.AppSSODaemon  # single sign-on extensions. The VM-era seed
-com.apple.filesystems.fskitd  # FSKit file systems. The VM-era seed
 com.apple.msrpc.lsarpc  # Windows RPC of file sharing, five jobs. The VM-era seed; echosvc is off in Apple's own job file
 com.apple.msrpc.mdssvc
 com.apple.msrpc.netlogon

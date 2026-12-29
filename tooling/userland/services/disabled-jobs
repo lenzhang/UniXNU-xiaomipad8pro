@@ -21,6 +21,9 @@ com.apple.security.xprotectd EndpointSecurityDriver  # EndpointSecurity is absen
 com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same absent driver and kernel-panic hazard; exits 35, started again every 30-70 s
 com.apple.fairplayd com_apple_driver_FairPlayIOKit  # exits without the FairPlay driver; started again every 10 s (360 an hour)
 com.apple.lskdd com_apple_driver_FairPlayIOKit  # same driver: exit 92 every 10 s
+com.apple.AppSSODaemon  # aborts at every start (PlatformSSOCore takes a NULL string); the login window waits for it behind the boot logo
+com.apple.security.cryptexd  # aborts at every start in its own set-up (_codex_init)
+com.apple.filesystems.fskitd  # exits 1 at every start; started again every 10 s
 
 # No harm of the kind above: telemetry, ads and search feedback that this tablet has had off since 2026-11-28. A privacy choice, the
 # owner's: taking a line out turns the job on again.

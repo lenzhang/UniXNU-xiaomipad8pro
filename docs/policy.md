@@ -163,7 +163,8 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 #### 4.1 The power state of background services (slim, 2026-11-22)
 
 The static list of services turned off on piano was the VM-era Data-seed trim (a 4 GiB 27.0.1 guest). Those old VM-only exclusions
-are not the current policy: cryptexd, AppSSODaemon and fskitd are restored, with fskitd available for FSKit FAT/exFAT USB sticks.
+are not the current policy, but cryptexd, AppSSODaemon and fskitd stay off: on pad1 (2026-12-28) each of them ended at every start,
+and the login window waited behind the boot logo for AppSSODaemon.
 The current, receipt-backed list is `tooling/userland/services/disabled-jobs` (`docs/userland.md`, “Boot quiet policy”); it keeps
 only measured native failure/respawn hazards and the owner's explicit telemetry/privacy choices. The RAM boot slim-dyn1
 (2026-11-22) measured the old candidates on 27.3: PerfPowerServices 100 % of a core before the enumeration fix (§12.2, now enabled
