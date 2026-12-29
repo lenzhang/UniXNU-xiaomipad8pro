@@ -214,7 +214,14 @@ QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomQmp gQmp;
 bool gLoadStateSent;
-QcomGlink gGlink;
+// gStarted admits one allocator. Keep the edge for the kext lifetime: stop can
+// return before the worker and its callbacks, and restart resets it in place.
+QcomGlink *gGlink;
+// Only the worker samples the live edge. The sysctl can run before allocation,
+// during qcom_glink_init or after shutdown and still report the last poll.
+struct {
+    uint32_t agreed, broken, rx, tx, unknown, late;
+} gGlinkStatus;
 bool gGlinkStarted;
 volatile uint32_t gPending;
 bool gPollEdge;
@@ -991,10 +998,10 @@ void bridgeDrain() {
         if (b) {
             b->client = s.client;
             b->context = s.client_context;
-            QcomGlinkChannel *ch = qcom_glink_channel(&gGlink, s.name, s.intent_size, s.intent_count, s.storage,
+            QcomGlinkChannel *ch = qcom_glink_channel(gGlink, s.name, s.intent_size, s.intent_count, s.storage,
                                                       &gBridgeClient, b, 1);
             if (ch) {
-                gBridgeByIndex[ch - gGlink.channel] = b;
+                gBridgeByIndex[ch - gGlink->channel] = b;
                 // OPEN was queued after this pass's GLINK poll. Flush it on the next turn.
                 __atomic_fetch_or(&gPending, kEvSend, __ATOMIC_RELEASE);
                 if (ch->ack_due) say("GLINK: %s adopted a pending OPEN (remote %#x, local %#x)", s.name, ch->rcid, ch->lcid);
@@ -1008,20 +1015,20 @@ void bridgeDrain() {
     for (auto &s : gBridge) {
         if (!s.used || s.done) continue;
         QcomGlinkChannel *ch = nullptr;
-        for (auto &candidate : gGlink.channel)
+        for (auto &candidate : gGlink->channel)
             if (candidate.used && !strncmp(candidate.name, s.name, QCOM_GLINK_NAME)) {ch = &candidate; break;}
         if (s.cmd == 2) {
             if (ch) {
                 const bool notify = mach_absolute_time() < s.deadline;
-                if (qcom_glink_unregister(&gGlink, ch, notify) == QcomGlinkAgain) {retrying = true; continue;}
-                Bridge *&bridge = gBridgeByIndex[ch - gGlink.channel];
+                if (qcom_glink_unregister(gGlink, ch, notify) == QcomGlinkAgain) {retrying = true; continue;}
+                Bridge *&bridge = gBridgeByIndex[ch - gGlink->channel];
                 if (bridge) {IOFreeType(bridge, Bridge); bridge = nullptr;}
             }
             bridgeComplete(s, 0);
             continue;
         }
         // A send stays queued until both an intent and FIFO room are available.
-        const int rc = ch ? qcom_glink_send(&gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
+        const int rc = ch ? qcom_glink_send(gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
         if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) {retrying = true; continue;}
         bridgeComplete(s, rc == QcomGlinkOk ? 0 : rc == QcomGlinkAgain ? -1 : -2);
     }
@@ -1035,7 +1042,7 @@ void bridgeTeardown() {
     if (!gBridgeLock) return;
     IOLockLock(gBridgeLock);
     for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k) {
-        if (gGlink.channel[k].used) qcom_glink_unregister(&gGlink, &gGlink.channel[k], 0);
+        if (gGlink->channel[k].used) qcom_glink_unregister(gGlink, &gGlink->channel[k], 0);
         if (gBridgeByIndex[k]) {IOFreeType(gBridgeByIndex[k], Bridge); gBridgeByIndex[k] = nullptr;}
     }
     for (unsigned i = 0; i < kBridgeSlots; ++i)
@@ -1052,23 +1059,27 @@ void bridgeTeardown() {
 
 bool serviceGlink() {
     if (!gGlinkStarted) return false;
-    if (!gGlink.rx.data) {
+    if (!gGlink->rx.data) {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size); rx && size >= 8 && !(size & 7)) {
-            qcom_glink_set_rx(&gGlink, rx, size);
+            qcom_glink_set_rx(gGlink, rx, size);
             say("GLINK: the DSP's FIFO is there (%u bytes)", size);
         }
     }
-    const bool agreed = gGlink.version_agreed;
-    const int received = qcom_glink_poll(&gGlink);
-    if (gGlink.broken) {
-        __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
-        return received != 0;
-    }
-    if (gGlink.version_agreed) bridgeDrain();
-    if (!agreed && gGlink.version_agreed) say("GLINK: version agreed (features %#x)", gGlink.features);
-    if (gGlink.unknown_opens) {static uint32_t seen; if (gGlink.unknown_opens != seen) {seen = gGlink.unknown_opens; note("open: ", gGlink.unknown_names);}}
-    if (gGlink.version_agreed && gStage == PIANO_CDSP_READY) {
+    const bool agreed = gGlink->version_agreed;
+    const int received = qcom_glink_poll(gGlink);
+    if (gGlink->broken) __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
+    else if (gGlink->version_agreed) bridgeDrain();
+    __atomic_store_n(&gGlinkStatus.agreed, gGlink->version_agreed, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGlinkStatus.broken, gGlink->broken, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGlinkStatus.rx, gGlink->rx_messages, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGlinkStatus.tx, gGlink->tx_messages, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGlinkStatus.unknown, gGlink->unknown_opens, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGlinkStatus.late, gGlink->late_opens, __ATOMIC_RELAXED);
+    if (gGlink->broken) return received != 0;
+    if (!agreed && gGlink->version_agreed) say("GLINK: version agreed (features %#x)", gGlink->features);
+    if (gGlink->unknown_opens) {static uint32_t seen; if (gGlink->unknown_opens != seen) {seen = gGlink->unknown_opens; note("open: ", gGlink->unknown_names);}}
+    if (gGlink->version_agreed && gStage == PIANO_CDSP_READY) {
         __atomic_store_n(&gEdgeUp, 1u, __ATOMIC_RELEASE);
         stage(PIANO_CDSP_GLINK);
         if (__atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE)) stage(PIANO_CDSP_HANDOVER);
@@ -1080,7 +1091,7 @@ void service(uint32_t bits) {
     if (!(bits & (cdspirq::kPoll | cdspirq::kPolledBell | kEvSmp2p | kEvGlink | kEvSend))) return;
     const bool smp2p = serviceSmp2p();
     const bool glink = !(gSmp2pEvents & kFatal) && serviceGlink();
-    if (gGlinkStarted) gGlinkWakes.record(bits, glink && !gGlink.broken);
+    if (gGlinkStarted) gGlinkWakes.record(bits, glink && !gGlink->broken);
     if (!__atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE)) return;
     // The handler can race the watchdog while it is reading the edge.
     const bool irq = (bits | __atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) & cdspirq::kDoorbells;
@@ -1315,7 +1326,7 @@ bool startGlink() {
     }
     QcomGlinkFifo tx, rx;
     piano_cdsp_glink_wire(reinterpret_cast<const volatile uint32_t *>(desc), txf, size, &tx, &rx);
-    qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
+    qcom_glink_init(gGlink, tx, rx, kickGlink, nullptr);
     gGlinkStarted = true;
     say("GLINK: our FIFO %u bytes, starting version exchange", size);
     serviceGlink();
@@ -1415,7 +1426,7 @@ void runCdsp() {
             service(waitEvents(1000));
             ddrTick();
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) break;
-            if ((gSmp2pEvents & kFatal) || gGlink.broken) {
+            if ((gSmp2pEvents & kFatal) || gGlink->broken) {
                 fail((gSmp2pEvents & kFatal) ? PIANO_CDSP_READY : PIANO_CDSP_GLINK, -EIO);
                 tearDown();
                 break;
@@ -1476,9 +1487,12 @@ extern "C" void piano_cdsp_start(void) {
         gKnobs.delay, gKnobs.stop, gKnobs.stop ? "" : " (none)", gKnobs.qmp ? "on" : "off", gKnobs.rpmh ? "on" : "off",
         gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup",
         gKnobs.irq ? "on (shared)" : "off (polled)");
+    gGlink = IONewZero(QcomGlink, 1);
+    if (!gGlink) {fail(PIANO_CDSP_MAPPED, -ENOMEM); return;}
     gScmLock = IOLockAlloc();
     if (!gScmLock) {fail(PIANO_CDSP_MAPPED, -12); return;}
-    gBridgeLock = IOLockAlloc();  // the client bridge (PianoCdspGlink.h); its absence only disables the S3 clients
+    // Publish the edge to client entry points before starting the worker.
+    __atomic_store_n(&gBridgeLock, IOLockAlloc(), __ATOMIC_RELEASE);
     if (!gBridgeLock) say("bridge lock: not allocated; no client kext channel");
     mapWindow(gDiagGicd, kDiagGicd, 0x10000);
     mapWindow(gDiagGicr, kDiagGicr, kDiagGicrStride * kDiagCpus);
@@ -1529,8 +1543,10 @@ void statusText(pianoobserve::Text &text) {
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops);
     text.add("slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n",
-             __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
-             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gGlink.late_opens);
+             __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts,
+             __atomic_load_n(&gGlinkStatus.agreed, __ATOMIC_RELAXED), __atomic_load_n(&gGlinkStatus.broken, __ATOMIC_RELAXED),
+             __atomic_load_n(&gGlinkStatus.rx, __ATOMIC_RELAXED), __atomic_load_n(&gGlinkStatus.tx, __ATOMIC_RELAXED),
+             __atomic_load_n(&gGlinkStatus.unknown, __ATOMIC_RELAXED), __atomic_load_n(&gGlinkStatus.late, __ATOMIC_RELAXED));
     text.add("votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u "
              "ddr=%u sessions=%u hot=%u ddr_votes=%u ddr_releases=%u ddr_errors=%u\n",
              gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
@@ -1549,7 +1565,7 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
 
 int piano_cdsp_glink_open(const char *name, uint32_t intentSize, uint32_t intentCount, uint8_t *storage,
                          const PianoCdspGlinkClient *client, void *context) {
-    if (!gBridgeLock || !client || !client->receive || !storage) return -2;
+    if (!__atomic_load_n(&gBridgeLock, __ATOMIC_ACQUIRE) || !client || !client->receive || !storage) return -2;
     IOLockLock(gBridgeLock);
     BridgeSlot *slot = piano_cdsp_glink_up() ? bridgeSlot(0, name) : nullptr;
     if (slot) {
@@ -1565,7 +1581,7 @@ int piano_cdsp_glink_open(const char *name, uint32_t intentSize, uint32_t intent
 }
 
 int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
-    if (!gBridgeLock || !data) return -2;
+    if (!__atomic_load_n(&gBridgeLock, __ATOMIC_ACQUIRE) || !data) return -2;
     IOLockLock(gBridgeLock);
     BridgeSlot *slot = piano_cdsp_glink_up() ? bridgeSlot(1, name) : nullptr;
     if (!slot) {IOLockUnlock(gBridgeLock); return -2;}
@@ -1597,13 +1613,13 @@ int piano_cdsp_glink_up(void) {
 }
 
 int piano_cdsp_glink_close(const char *name) {
-    if (!gBridgeLock || !name || strnlen(name, QCOM_GLINK_NAME) == QCOM_GLINK_NAME) return -2;
+    if (!__atomic_load_n(&gBridgeLock, __ATOMIC_ACQUIRE) || !name || strnlen(name, QCOM_GLINK_NAME) == QCOM_GLINK_NAME) return -2;
     IOLockLock(gBridgeLock);
     BridgeSlot *slot = nullptr;
     while (!slot) {
         bool registered = false;
         for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
-            if (gBridgeByIndex[i] && !strcmp(gGlink.channel[i].name, name)) registered = true;
+            if (gBridgeByIndex[i] && !strcmp(gGlink->channel[i].name, name)) registered = true;
         for (const auto &request : gBridge)
             if (request.used && request.cmd == 0 && !strcmp(request.name, name)) registered = true;
         if (!registered) {IOLockUnlock(gBridgeLock); return 0;}
