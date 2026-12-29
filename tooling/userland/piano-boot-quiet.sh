@@ -175,9 +175,16 @@ com.apple.speech.speechdatainstallerd
 # into the policy by moving its line to a list above (then the regress row and the test name it too).
 # nfcd and accessoryupdaterd (2026-12-27): the old seed had system jobs off before this policy first ran (the R1 note above),
 # so a recorded `true` is not a person's choice for these two either.
+# The SMB RPC services (2026-12-27): the VM-era seed had them off too (docs/boot-time.md section 4). They need no hardware, and
+# the collection keeps smbfs now. com.apple.msrpc.echosvc is not here: Apple's own job file has it disabled on every Mac.
 R2_SYS='
 com.apple.nfcd
 com.apple.accessoryupdaterd
+com.apple.msrpc.lsarpc
+com.apple.msrpc.mdssvc
+com.apple.msrpc.netlogon
+com.apple.msrpc.srvsvc
+com.apple.msrpc.wkssvc
 '
 R2_GUI='
 com.apple.duetexpertd

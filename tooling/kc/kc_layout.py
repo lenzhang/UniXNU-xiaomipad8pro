@@ -28,7 +28,9 @@ BASE = LINK_BASE
 GROWTH = 0x10000
 # The kernel's __DATA gets twice that (2026-12-23, W-084): with 0x10000 it had about 11-16 KB left after k27 0175, and an
 # overflow is a link failure. Only the data parts below __BOOTDATA move down; the other segments keep their places.
-GROWTH_BY_SEGMENT = {'__DATA': 0x20000}
+# __TEXT_EXEC as well since nfs is kept (2026-12-27): its code ends 0xf10c below the estimate of the 0065 reference. With
+# 0x10000 it stayed and the kernel's text started above it, 0xad8000 of room instead of 0xba0000. Now it moves too.
+GROWTH_BY_SEGMENT = {'__DATA': 0x20000, '__TEXT_EXEC': 0x20000}
 GROWABLE = ('__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA', '__BOOTDATA')
 DATA_PARTS = ('__KLDDATA', '__DATA', '__BOOTDATA')
 MARKERS = ('__PRELINK_DATA', '__PRELINK_INFO', '__PLK_TEXT_EXEC', '__PLK_DATA_CONST', '__PLK_LLVM_COV', '__PLK_LINKEDIT')

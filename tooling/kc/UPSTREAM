@@ -41,6 +41,10 @@ the layout check and the builder agree, and code goes only below the kernel's
 __TEXT_EXEC, the range XNU maps for kexts. kc-build.py's overlap check follows
 readback of the same file.
 
+yzddmr6/onepluspad-2pro-macos at 5e80a464860e6de72fb574f6da70cfad8ecb49f1
+(BSD-2-Clause-Patent) added the smbfs, nfs and autofs identifiers to
+kernel/config/desktop-kc-keep.txt. kc-keep.txt takes them.
+
 UniXNU-piano's transition delta is based on the above commit and recorded
 as Git tree 544f9468b660aabbc73ee24638adabd14c274671. Its attribution and
 patch history are in patches/k27-tree/README.md.
