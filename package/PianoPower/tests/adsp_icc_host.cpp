@@ -128,16 +128,24 @@ void *IOMallocData(size_t bytes) { return std::malloc(bytes); }
 void IOFreeData(void *buffer, size_t) { std::free(buffer); }
 // Each proxy gets one release request at startup exit. One rail is still busy until the next timed wait.
 using kern_return_t = int;
+constexpr int KERN_OPERATION_TIMED_OUT = 49, KERN_RESOURCE_SHORTAGE = 6;
 QcomRpmhResource gCx, gMx;
 constexpr uint32_t cxAddr = 0x30000, mxAddr = 0x30010;
 uint32_t busyRail, releases[2], elapsed;
+int installResult[2];
 bool held[2];
 int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
 {
-    assert((addr == cxAddr || addr == mxAddr) && level == UINT32_MAX);
+    assert(addr == cxAddr || addr == mxAddr);
     const unsigned i = addr == mxAddr;
-    ++releases[i]; assert(held[i] && releases[i] <= 2);
-    if (addr == busyRail && !elapsed) return 6; // KERN_RESOURCE_SHORTAGE
+    if (level != UINT32_MAX) {
+        assert(level == 1);
+        held[i] = installResult[i] != KERN_RESOURCE_SHORTAGE;
+        return installResult[i];
+    }
+    ++releases[i];
+    assert(held[i] && releases[i] <= 2);
+    if (addr == busyRail && !elapsed) return KERN_RESOURCE_SHORTAGE;
     held[i] = false;
     return 0;
 }
@@ -225,23 +233,41 @@ int smc(void *, uint64_t regs[8])
 
 void startSoccp(bool)
 {
-    gCx.address = cxAddr;
-    gMx.address = mxAddr;
+    (void)soccpProxy(true);
     (void)soccpProxy(false);
 }
 
 void testSoccpRelease()
 {
     for (bool dsp : {false, true}) {
-        for (uint32_t addr : {cxAddr, mxAddr}) {
+        for (uint32_t addr : {cxAddr, mxAddr, 0u}) {
             Fixture state;
             host = &state;
-            held[0] = held[1] = true;
+            // Two ARC resources, each with levels 0 and 1.
+            auto *db = state.db->snapshot;
+            put(db + 8, Sm8750CmdDbSlaveArc, 2);
+            put(db + 12, 48, 2);
+            put(db + 14, 2, 2);
+            for (unsigned i = 0; i < 2; ++i) {
+                auto *entry = db + Sm8750CmdDbDataOffset + i * 24;
+                std::memcpy(entry, i ? "mx.lvl" : "cx.lvl", 7);
+                put(entry + 16, i ? mxAddr : cxAddr, 4);
+                put(entry + 20, 4, 2);
+                put(entry + 22, 4 * i, 2);
+                put(db + Sm8750CmdDbDataOffset + 48 + 4 * i, 0x10000, 4);
+            }
             busyRail = addr;
+            installResult[0] = addr ? 0 : KERN_RESOURCE_SHORTAGE;
+            installResult[1] = addr ? 0 : KERN_OPERATION_TIMED_OUT;
             elapsed = releases[0] = releases[1] = 0;
             try { runSoccpThread(dsp); } catch (SteadyWait &) { assert(dsp); }
             assert(!held[0] && !held[1] && !gCx.address && !gMx.address);
-            assert(releases[0] == 1u + (addr == cxAddr) && releases[1] == 1u + (addr == mxAddr));
+            if (addr) {
+                assert(releases[0] == 1u + (addr == cxAddr) && releases[1] == 1u + (addr == mxAddr));
+                assert(nowMs() != 0);
+            } else {
+                assert(!releases[0] && releases[1] == 1 && !nowMs());
+            }
         }
     }
     std::puts("PASS: SoCCP retries only the busy proxy after a one-shot release, with or without the DSP");

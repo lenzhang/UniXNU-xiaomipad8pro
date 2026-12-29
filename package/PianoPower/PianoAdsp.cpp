@@ -1376,6 +1376,7 @@ const char *soccpDstateName(uint32_t v) {
 // vote on DRV-2 as it was.
 bool soccpProxy(bool on) {
     if (!on) {
+        if (!gCx.address && !gMx.address) return true;
         // A late ACTIVE IRQ can block just one rail. Keep its address until the restore succeeds.
         const kern_return_t cx = gCx.address ? piano_rpmh_proxy_arc(gCx.address, UINT32_MAX) : 0;
         const kern_return_t mx = gMx.address ? piano_rpmh_proxy_arc(gMx.address, UINT32_MAX) : 0;
@@ -1396,6 +1397,9 @@ bool soccpProxy(bool on) {
     const kern_return_t krc = piano_rpmh_proxy_arc(gCx.address, cx), krm = piano_rpmh_proxy_arc(gMx.address, mx);
     say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.address, cx, krc,
         gMx.address, mx, krm);
+    // An install timeout can still reach the rail. A refused install sent nothing and needs no restore.
+    if (krc && krc != KERN_OPERATION_TIMED_OUT) gCx = {};
+    if (krm && krm != KERN_OPERATION_TIMED_OUT) gMx = {};
     return !krc && !krm;
 }
 
