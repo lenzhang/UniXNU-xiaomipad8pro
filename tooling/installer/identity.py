@@ -8,7 +8,10 @@ Invariant: changing the chip identity invalidates all Apple-side state tied to t
 keys), so an update and a reinstall of macOS keep the file the ESP holds.
 
 A release carries none of these values: its device tree has placeholders, and device_tree.py puts this file's values in when macOS
-is installed. Nothing here is printed, and a refusal names the key and the rule, never the value."""
+is installed. Nothing here is printed, and a refusal names the key and the rule, never the value.
+
+No two tablets share an identity: a file with the build's own chip identity (unit_identity.DEFAULT_ECID) is refused, and ROM is the
+tablet's Wi-Fi address, as on a Mac. adopt() brings an identity from before these rules to them."""
 import re
 import secrets
 import sys
@@ -29,8 +32,8 @@ def _address_ok(value):
     return isinstance(value, str) and len(value) == 12 and bool(_HEX.fullmatch(value)) and not int(value[:2], 16) & 1 and bool(int(value, 16))
 
 
-def load(data):
-    """The values of an identity file's bytes; ValueError for one that is not whole."""
+def parse(data):
+    """The values of an identity file's bytes, each well formed; ValueError for one that is not whole."""
     try:
         table = tomllib.loads(data.decode('ascii'))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
@@ -45,12 +48,41 @@ def load(data):
     return dict(values, **{key: table[key] for key in (CHIP, WIFI, BLUETOOTH)})
 
 
-def render(values):
-    text = ('# This tablet\'s identity, made when macOS was first installed. Private. Updates and a reinstall of macOS keep it.\n' +
+def load(data):
+    """The values of an identity file's bytes; ValueError for one that is not this tablet's alone."""
+    values = parse(data)
+    if values[CHIP] == unit_identity.DEFAULT_ECID:
+        raise ValueError(f'{FILE}: {CHIP} is the one every build shares')
+    if values['rom'].lower() != values[WIFI]:
+        raise ValueError(f'{FILE}: rom is not {WIFI}')
+    return values
+
+
+def adopt(data, wifi=None, new_data=False):
+    """The identity file's bytes DATA as load() takes them. ROM follows the Wi-Fi address, which only services read; an address several
+    tablets were given makes way for WIFI, the tablet's own. macOS's keychain hangs on the chip identity, so a shared one gets a new
+    value only with a new Data volume (NEW_DATA)."""
+    values = parse(data)
+    if unit_identity.shared_wifi_constant(bytes.fromhex(values[WIFI])):
+        values[WIFI] = wifi or random_address()
+    if values[CHIP] == unit_identity.DEFAULT_ECID:
+        if not new_data:
+            raise ValueError('This tablet\'s macOS has the chip identity every build shared. Its keychain hangs on it, so an update cannot '
+                             'change it: choose reinstall-macos, which gives the tablet its own')
+        values[CHIP] = random_chip()
+    return render(dict(values, rom=values[WIFI]))
+
+
+def text(values):
+    return ('# This tablet\'s identity, made when macOS was first installed. Private. Updates and a reinstall of macOS keep it.\n' +
             ''.join(f'{key} = "{values[key]}"\n' for key in KEYS)).encode()
-    if load(text) != values:
+
+
+def render(values):
+    data = text(values)
+    if load(data) != values:
         raise ValueError('incomplete identity')
-    return text
+    return data
 
 
 def random_address():
@@ -73,6 +105,6 @@ def generate(wifi=None, bluetooth=None):
     """A new identity. WIFI, BLUETOOTH: the addresses the tablet left the factory with, where it has them. ROM is the
     Wi-Fi address, as /chosen piano-unit-rom equals /chosen mac-address-wifi0 (docs/identity.md section 10)."""
     chip = random_chip()
-    wifi = wifi or random_address()
-    return render(dict(unit_identity.generate(rom=wifi.lower()), **{CHIP: chip, WIFI: wifi,
-                                                                    BLUETOOTH: bluetooth or random_address()}))
+    wifi = (wifi or random_address()).lower()
+    return render(dict(unit_identity.generate(rom=wifi), **{CHIP: chip, WIFI: wifi,
+                                                            BLUETOOTH: bluetooth or random_address()}))

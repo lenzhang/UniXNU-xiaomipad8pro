@@ -9,6 +9,7 @@ prebuilt archives, Apple's own files and this tablet's Android partitions, with 
 
 Every function returns or stages the same things: the ESP files of one version, whose folder below EFI/UniXNU/Payloads the menu names,
 the parts of boot_a, and this repository's programs for macOS's own updater. RELEASE says what they are made for."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import importlib.util
 import json
@@ -24,6 +25,7 @@ from board import REPO
 import device_tree
 import macos_release
 import menu_config
+import release_files
 import stock_firmware
 import transfer
 from transfer import Progress, download, parse_sha256sums, preflight  # noqa: F401 - environment.Environment takes them from here
@@ -41,12 +43,12 @@ from tooling.persist.volumes.installation import Window, resume  # noqa: E402, F
 BESIDE, SCRATCH, GIB, PAGE = direct.BESIDE, direct.SCRATCH, direct.GIB, direct.PAGE
 STAGES = 8   # of an assembly's progress, each as long as the decryption, which is counted in its bytes
 MODULE = Path('/lib/modules/apfs.ko')
-PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck and macho-inventory built for the tablet
+PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck, macho-inventory and lzma-encode built for the tablet
 SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
 PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
 ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
 SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
-BOOT_PARTS = dict(selector='selector.bin', uefi='uefi.img')   # of the setup archive: what boot_a gets behind Android's kernel
+BOOT_PARTS = dict(selector='selector.bin', uefi=release_files.UEFI)   # of the setup archive: what boot_a gets behind Android's kernel
 
 
 def tool(relative):
@@ -74,6 +76,7 @@ class Release:
     source: str = None     # the release's download URL, or a directory
     sums: Path = SUMS
     mirror: Path = None    # a directory of Apple's members, for a test
+    published: str = None  # in place of https://raw.githubusercontent.com, for a test: where the UEFI's vendor modules are published
     module: Path = MODULE
     programs: Path = PROGRAMS
 
@@ -89,12 +92,30 @@ def store_window(first, pages, part):
     return Window(part.name, (first - part.first) * PAGE, pages, first)
 
 
+def published(release, cache, rows):
+    """The files ROWS, [(url, sha256, bytes)], from their publishers' repositories: what the release's UEFI has of the vendor's."""
+    cache.mkdir(parents=True, exist_ok=True)
+    quiet = Progress(None, 'download', sum(size for *_, size in rows))
+
+    def one(row):
+        url, digest, _ = row
+        if release.published:
+            url = release.published + url.removeprefix('https://raw.githubusercontent.com')
+        path = cache / digest
+        if not path.is_file() or transfer.digest(path) != digest:
+            transfer.get(url, path, quiet, digest)
+        return path.read_bytes()
+    with ThreadPoolExecutor(8) as pool:
+        return list(pool.map(one, rows))
+
+
 def unpacked(release, cache, work):
-    """The release's archives, checked, unpacked into WORK/build."""
+    """The release's archives, checked, unpacked into WORK/build, and its UEFI made whole."""
     output = work / 'build'
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
     tool(PREBUILT.relative_to(REPO))['unpack'](cache, output, ROLES)
+    release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
     return output
 
 
@@ -105,7 +126,7 @@ def collection(output, kernelcache, reader, known):
     pin = json.loads(macos_release.PINS.read_text())['kernelcache']['sha256']
     subprocess.run([sys.executable, REPO / 'tooling/k273/decompress-kernelcache.py', kernelcache, base, '--sha256', pin], check=True,
                    stdout=subprocess.DEVNULL)
-    groups = support['BOARD']['GROUPS']
+    groups = support['board']()['GROUPS']
     names = [row['file'] for group in groups.values() for row in group.get('firmware', [])]
     for name, data in stock_firmware.collect(reader, known, names).items():
         path = inputs / 'firmware' / name
@@ -122,7 +143,7 @@ def driver_files(kc, reader, known, tree):
     """The files the drivers read from the ESP at run time, those the collection's pins name. A pin of one unit's own data has no digest
     a release could know: that file stays what the ESP has."""
     pins = run_time_firmware.pins_in(Path(kc).read_bytes())
-    wanted = {path: pin['sha256'] for path, pin in pins.items() if not pin['private']}
+    wanted = {pin['path']: pin['sha256'] for pin in pins if not pin['private']}
     for name, data in stock_firmware.collect(reader, known, (), wanted).items():
         path = tree / run_time_firmware.ESP_DIR / name
         path.parent.mkdir(parents=True, exist_ok=True)

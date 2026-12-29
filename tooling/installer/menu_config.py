@@ -92,14 +92,10 @@ def relative(directory):
     return str(PurePosixPath(directory).relative_to('EFI/UniXNU'))
 
 
-def set_macos(text, directory, args, keep=False):
-    """The menu starting macOS from DIRECTORY with ARGS. KEEP: the system it started before becomes the rollback, which the boot guard
-    starts by itself after failed starts (firmware/patches/unixnu/0008)."""
-    before = parse(text).get(MACOS)
-    if keep and before and folder(before) != directory:
-        text = set_entry(text, dict(before, id=ROLLBACK, title='macOS, previous version'))
-    elif not keep:
-        text = drop_entry(text, ROLLBACK)
+def set_macos(text, directory, args):
+    """The menu starting macOS from DIRECTORY with ARGS. There is one macOS and no earlier version to go back to: an entry another tool
+    left for one goes. The way back is to Android (tablet.py restore_android)."""
+    text = drop_entry(text, ROLLBACK)
     return set_entry(text, dict(id=MACOS, title='macOS', type='xnu', path=f'{relative(directory)}/{KERNEL}',
                                 initrd=f'{relative(directory)}/{SEED}', args=args), first=True)
 

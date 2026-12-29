@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The files of a release only an installation needs, the programs of a new Data volume, and the settings of its account."""
 import io
+import json
 from pathlib import Path
 import plistlib
 import stat
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
@@ -80,7 +82,7 @@ class ReleaseFiles(Scratch):
         packed = package(live / seed.PACKAGE, **changes.get('package', {}))
         (live / seed.APPLY).write_text(changes.get('apply', f'PACKAGE={seed.digest(packed.read_bytes())}\n'))
         adt = device_tree.personalise(test_board_files.release_tree(), self.values, 'AB12', test_board_files.BOOT)
-        for name, data in (('selector', b'selector'), ('uefi', changes.get('uefi', v4(b'UEFI'))), ('adt', adt)):
+        for name, data in (('selector', b'selector'), ('uefi', changes.get('uefi', v4(b'UEFI'))), ('adt', changes.get('adt', adt))):
             (self.folder / name).write_bytes(data)
         return release_files.stage(self.folder / 'out', *(self.folder / name for name in ('selector', 'uefi', 'adt')), live)
 
@@ -90,7 +92,7 @@ class ReleaseFiles(Scratch):
 
     def test_no_tablets_values_are_in_a_release(self):
         directory = self.stage()
-        self.assertEqual(sorted(p.name for p in directory.iterdir()), sorted(release_files.NAMES))
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), sorted((*release_files.NAMES, release_files.UEFI)))
         tree = (directory / 'kernel.adt').read_bytes()
         for value in (*self.values.values(), 'ab12', *test_board_files.BOOT.values()):
             self.assertNotIn(value.encode(), tree)
@@ -100,10 +102,25 @@ class ReleaseFiles(Scratch):
 
     def test_files_an_installation_could_not_use_are_refused(self):
         for wrong, changes in {'carries a ramdisk': dict(uefi=v4(b'UEFI', b'ramdisk')), 'uefi.img: ': dict(uefi=b'uefi'),
-                               'is not for this': dict(apply='PACKAGE=0\n'), 'differs from its': dict(package=dict(damage=True))}.items():
+                               'is not for this': dict(apply='PACKAGE=0\n'), 'differs from its': dict(package=dict(damage=True)),
+                               'no TrustCache slot': dict(adt=test_board_files.release_tree(slots=['PackedRAMDisk'])),
+                               'has a GpuAddon': dict(adt=test_board_files.release_tree(slots=[*device_tree.SLOTS, 'GpuAddon']))}.items():
             with self.subTest(wrong), self.assertRaisesRegex(ValueError, wrong):
                 self.stage(**changes)
         self.assertEqual(release_files.problems(self.folder / 'none')[0], 'missing selector.bin')
+
+    def test_the_tablet_makes_the_uefi_from_its_recipe(self):
+        """uefi() asks for the published files at their pinned places, and the image stays for the next time."""
+        directory, asked = self.stage(), []
+        (directory / release_files.UEFI).unlink()
+        (directory / release_files.RECIPE[0]).write_text(json.dumps(dict(
+            sources={'vendor': 'https://example.invalid/at'}, files=[dict(source='vendor', path='a/b.efi', sha256='00', bytes=3)])))
+        (directory / release_files.RECIPE[1]).write_bytes(b'own')
+        with mock.patch.object(release_files.uefi_recipe, 'rebuild', lambda recipe, own, files, encoder: v4(own + files[0])):
+            for _ in range(2):
+                made = release_files.uefi(directory, 'encoder', lambda rows: asked.extend(rows) or [b'abc'])
+        self.assertEqual(made.read_bytes(), v4(b'ownabc'))
+        self.assertEqual(asked, [('https://example.invalid/at/a/b.efi', '00', 3)])
 
 
 class Account(Scratch):

@@ -2,6 +2,7 @@
 """The device tree macOS starts with (kernel.macho.adt), made on the tablet from the release's: its placeholders get this tablet's
 identity, and the UUIDs name the volumes of its system disk. The donor's loader does the same at each start, from IDENTITY.BIN and
 BOOT.BIN; this repository's loader reads one finished tree beside the kernel."""
+import os
 import re
 import sys
 
@@ -12,6 +13,8 @@ sys.path.insert(0, str(REPO / 'tooling/adt'))
 import boot_args  # noqa: E402
 
 UUID = re.compile(rb'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+SEED = 'random-seed'   # of /chosen: what XNU's random numbers start from
+SLOTS = ('PackedRAMDisk', 'TrustCache')   # of /chosen/memory-map: the files beside the kernel, scratch-data.img and .trustcache
 _MAC = {'serial-number': 'serial-number', 'mlb-serial-number': 'mlb-serial-number'}   # of the root node: identity key
 
 
@@ -59,6 +62,7 @@ def personalise(template, values, hw_serial, boot):
         raise ValueError('the release\'s device tree has no place for a chip identity')
     put(chosen, 'unique-chip-id', bytes.fromhex(values[identity.CHIP]))
     put(chosen, 'mac-address-wifi0', bytes.fromhex(values[identity.WIFI]))
+    put(chosen, SEED, os.urandom(256))
     arm_io = child(root, 'arm-io')
     if arm_io is None:
         raise ValueError('the release\'s device tree has no /arm-io')
@@ -85,7 +89,7 @@ def blank(data):
     root, chosen = _load(data)
     for node, name, value in ((root, 'serial-number', b'PLACEHOLDER\0'), (root, 'mlb-serial-number', b'PLACEHOLDER\0'),
                               (chosen, 'piano-unit-rom', b'\0'), (chosen, 'piano-hw-serial', b'\0'), (chosen, 'unique-chip-id', bytes(8)),
-                              (chosen, 'mac-address-wifi0', bytes(6)), (chosen, 'boot-uuid', b'\0'), (chosen, 'owner-preboot-uuid', b'\0')):
+                              (chosen, 'mac-address-wifi0', bytes(6)), (chosen, SEED, bytes(256)), (chosen, 'boot-uuid', b'\0'), (chosen, 'owner-preboot-uuid', b'\0')):
         put(node, name, value)
     arm_io = child(root, 'arm-io')
     radio = child(arm_io, 'piano-bt') if arm_io else None
@@ -98,10 +102,19 @@ def blank(data):
     return boot_args.serialize(root)
 
 
+def slot_problems(data):
+    """What keeps the loader from starting macOS with the device tree DATA: it refuses a file without its slot, and a slot without its file."""
+    memory = child(_load(data)[1], 'memory-map')
+    names = {prop[0] for prop in memory[0]} if memory else set()
+    return [f'the device tree has no {name} slot' for name in SLOTS if name not in names] + \
+        ['the device tree has a GpuAddon slot, which is a RAM test\'s'] * ('GpuAddon' in names)
+
+
 def installed_identity(data):
     """The identity file for a tablet this repository's other tools installed, from the device tree DATA it starts macOS with: its
     Apple state is tied to these values. None when the tree carries none of its own. A tree still on the build's shared
-    default unique-chip-id is migrated: a fresh per-unit chip identity and the ROM aligned to its Wi-Fi address."""
+    default unique-chip-id is migrated: a fresh per-unit chip identity and the ROM aligned to its Wi-Fi address.
+    identity.adopt() decides what else of it stays."""
     root, chosen = _load(data)
     text = lambda node, name: (get(node, name) or b'').rstrip(b'\0').decode('ascii', 'replace')  # noqa: E731
     arm_io = child(root, 'arm-io')
@@ -118,6 +131,7 @@ def installed_identity(data):
         if identity._address_ok(wifi):
             values['rom'] = wifi
     try:
-        return identity.render(values)
+        identity.parse(identity.text(values))
     except ValueError:
         return None
+    return identity.text(values)

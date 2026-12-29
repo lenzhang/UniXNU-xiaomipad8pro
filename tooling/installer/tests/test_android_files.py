@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The driver files, sensor configuration and touch configuration read from the tablet's own Android partitions, on synthetic ones."""
 import hashlib
+import importlib.machinery
+import importlib.util
 from pathlib import Path
 import struct
 import sys
@@ -118,6 +120,45 @@ class Android(unittest.TestCase):
         for one in stock_firmware.sets():
             with mock.patch.object(stock_firmware, 'matches', lambda row, data: data is not None and row['sha256'] == data['sha256']):
                 self.assertEqual(stock_firmware.installed_set(Reader(one))['id'], one['id'])
+
+    def test_the_drivers_run_time_files_are_those_the_collection_pins(self):
+        try:
+            import assembly
+        except ImportError as error:
+            self.skipTest(str(error))
+        pin = assembly.run_time_firmware.PIN
+        kc, tree = self.root / 'kc', self.root / 'tree'
+        kc.write_bytes(b'KC' + b'..'.join(
+            pin.pack(assembly.run_time_firmware.MAGIC, name, len(data), private, hashlib.sha256(data).digest())
+            for name, data, private in ((b'audio/amp.fsm', b'amp', 0), (b'PianoPower/mine.bin', b'mine', 1))))
+        self.put('vendor_a/firmware/gpu.fw', b'gpu')
+        self.put('odm_a/firmware/amp.fsm', b'amp')
+        with stock_firmware.stock(self.shell) as reader:
+            assembly.driver_files(kc, reader, self.known(b'gpu'), tree)
+        found = {path.relative_to(tree).as_posix(): path.read_bytes() for path in tree.rglob('*') if path.is_file()}
+        self.assertEqual(found, {assembly.run_time_firmware.ESP_DIR + '/audio/amp.fsm': b'amp'})   # a file of this unit alone stays the ESP's
+
+    def test_the_environments_firmware_comes_from_android(self):
+        loader = importlib.machinery.SourceFileLoader('stage_firmware', str(Path(__file__).resolve().parents[1] / 'stage-firmware'))
+        tool = importlib.util.module_from_spec(importlib.util.spec_from_loader('stage_firmware', loader))
+        loader.exec_module(tool)
+        for partition, folder, _, names in tool.FILES:
+            place = {'modem_a': 'modem_a/', 'odm_a': 'odm_a/'}[partition] + folder
+            for name in ('adsp.mdt', 'adsp.b01', 'adsp_dtb.mbn') if isinstance(names, str) else names:
+                if name not in (*tool.OPTIONAL, 'aux_ucode20.elf'):
+                    self.put(f'{place}/{name}', name.encode())
+        self.put('modem_a/image/cdsp.mdt', b'other')
+        kept = self.shell.path(tool.PLACE) / tool.WIFI / 'board.bin'
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b'built in')
+        with stock_firmware.stock(self.shell) as reader:
+            self.assertEqual(tool.stage(self.shell, reader), ['modem_a:image/peach/aux_ucode20.elf'])
+        place = self.shell.path(tool.PLACE)
+        found = {path.relative_to(place).as_posix(): path.read_bytes() for path in place.rglob('*') if path.is_file()}
+        self.assertEqual(found.pop(tool.WIFI + '/board.bin'), b'built in')
+        self.assertEqual(found.pop(tool.WIFI + '/amss.bin'), b'amss20.bin')
+        self.assertEqual({name.rsplit('/', 1)[1] for name in found if name.startswith('qcom/')}, {'adsp.mdt', 'adsp.b01', 'adsp_dtb.mbn'})
+        self.assertEqual(len([name for name in found if name.startswith('novatek/')]), 2)
 
     def test_an_android_without_the_partition_says_so(self):
         with stock_firmware.stock(self.shell) as reader, self.assertRaisesRegex(ValueError, 'odm_b is not on this tablet'):

@@ -20,11 +20,12 @@ def node(name, props=(), children=()):
             list(children)]
 
 
-def release_tree(tail=b'piano-a=1 piano-b=2\0'):
+def release_tree(tail=b'piano-a=1 piano-b=2\0', slots=device_tree.SLOTS):
     """A small device tree with the places a release's has."""
     matching = (b'<dict><key>IOPropertyMatch</key><dict><key>UUID</key><string>00000000-0000-0000-0000-000000000000</string></dict></dict>\0')
     return device_tree.boot_args.serialize(node('device-tree', [('serial-number', b'PLACEHOLDER\0')], [
-        node('chosen', [('unique-chip-id', bytes(8)), ('root-matching', matching), ('piano-boot-args-macos', tail)]),
+        node('chosen', [('unique-chip-id', bytes(8)), ('root-matching', matching), ('piano-boot-args-macos', tail)],
+             [node('memory-map', [(name, bytes(16)) for name in slots])]),
         node('arm-io')]))
 
 
@@ -40,13 +41,14 @@ class Menu(unittest.TestCase):
     def test_an_update_changes_only_macos(self):
         mine = '# mine\n[[entry]]\nid = "ubuntu"  # with a note\ntitle = "Ubuntu"\ntype = "linux"\npath = "Payloads/ubuntu/Image"\n'
         old = menu_config.set_macos(menu_config.generate(('macos', 'linux')), 'EFI/UniXNU/Payloads/v-1', 'a=1') + mine
-        new = menu_config.set_macos(old, 'EFI/UniXNU/Payloads/v-2', 'a=2', keep=True)
+        new = menu_config.set_macos(old, 'EFI/UniXNU/Payloads/v-2', 'a=2')
         entries = menu_config.parse(new)
         self.assertIn(mine, new)
-        self.assertEqual((entries['macos']['path'], entries['macos-rollback']['path'], entries['macos-rollback']['args']),
-                         ('Payloads/v-2/kernel.macho', 'Payloads/v-1/kernel.macho', 'a=1'))
-        # Another system on the disk: the one before cannot start any more.
-        self.assertNotIn('macos-rollback', menu_config.parse(menu_config.set_macos(new, 'EFI/UniXNU/Payloads/v-3', 'a=3')))
+        self.assertEqual((entries['macos']['path'], entries['macos']['args']), ('Payloads/v-2/kernel.macho', 'a=2'))
+        # There is no way back to the version before, also when an older tool wrote one.
+        self.assertNotIn('Payloads/v-1', new)
+        before = old + '[[entry]]\nid = "macos-rollback"\ntitle = "Before"\ntype = "macos"\npath = "Payloads/v-0/kernel.macho"\n'
+        self.assertNotIn('macos-rollback', menu_config.parse(menu_config.set_macos(before, 'EFI/UniXNU/Payloads/v-2', 'a=2')))
 
     def test_what_the_user_changed_of_the_arguments_stays(self):
         self.assertEqual(menu_config.carry_args('a=1 b c=3', 'a=9 c=3 mine=1', 'a=2 b c=4 d'), 'a=9 c=4 d mine=1')
@@ -59,6 +61,22 @@ class Identity(unittest.TestCase):
         self.assertEqual(first['rom'], first['wifi-address'])
         self.assertEqual(second['rom'], second['wifi-address'])
         self.assertFalse({value for key, value in first.items() if key not in ('wifi-address', 'rom')} & set(second.values()))
+
+    def test_an_identity_every_build_shared_is_not_kept(self):
+        values = identity.load(identity.generate())
+        shared = identity.text(dict(values, **{identity.CHIP: identity.unit_identity.DEFAULT_ECID}))
+        other_rom = identity.text(dict(values, rom='020000000002'))
+        for data, wrong in ((shared, 'every build shares'), (other_rom, 'rom is not wifi-address')):
+            with self.assertRaisesRegex(ValueError, wrong):
+                identity.load(data)
+        # An update cannot change what the keychain hangs on; an installation makes a new Data volume and can.
+        with self.assertRaisesRegex(ValueError, 'reinstall-macos'):
+            identity.adopt(shared)
+        new = identity.load(identity.adopt(shared, new_data=True))
+        self.assertNotEqual(new[identity.CHIP], identity.unit_identity.DEFAULT_ECID)
+        self.assertEqual({k: v for k, v in new.items() if k != identity.CHIP}, {k: v for k, v in values.items() if k != identity.CHIP})
+        self.assertEqual(identity.load(identity.adopt(other_rom)), values)
+        self.assertEqual(identity.adopt(identity.text(values)), identity.text(values))
 
     def test_a_cut_file_is_refused_without_its_values(self):
         data = identity.generate()
@@ -96,6 +114,10 @@ class DeviceTree(unittest.TestCase):
         self.assertEqual(device_tree.get(chosen, 'owner-preboot-uuid'), BOOT['owner-preboot-uuid'].encode() + b'\0')
         self.assertEqual(device_tree.get(chosen, 'piano-hw-serial'), b'ab12\0')
         self.assertEqual(device_tree.boot_args.sets(tree), device_tree.boot_args.sets(release_tree()))
+        # The random numbers of no two tablets start from the same bytes, and a release has none.
+        seeds = {device_tree.get(device_tree._load(t)[1], device_tree.SEED) for t in (tree, device_tree.personalise(release_tree(), values, 'AB12', BOOT))}
+        self.assertEqual([len(seed) for seed in seeds], [256, 256])
+        self.assertEqual(device_tree.get(device_tree._load(device_tree.blank(tree))[1], device_tree.SEED), bytes(256))
         # What another tool of this repository installed keeps its identity: all of it but the unused platform UUID.
         again = identity.load(device_tree.installed_identity(tree))
         self.assertEqual({k: v for k, v in again.items() if k != 'platform-uuid'},
@@ -107,18 +129,18 @@ class DeviceTree(unittest.TestCase):
                                     'x', BOOT)
         self.assertIsNone(device_tree.installed_identity(release_tree()))
 
-    def old_tree(self, chip):
+    def old_tree(self, chip, rom='0e0d0e0f1000'):
         values = {'serial-number': 'TESTSERIAL0', 'mlb-serial-number': 'TESTMLB000000000A',
                   'platform-uuid': '00000000-0000-4000-8000-000000000001',
-                  'rom': '0c0d0e0f1000', 'unique-chip-id': chip,
+                  'rom': rom, 'unique-chip-id': chip,
                   'wifi-address': '0e0d0e0f1000', 'bluetooth-address': '0e0d0e0f1002'}
-        return values, device_tree.personalise(release_tree(), identity.load(identity.render(values)), 'ab12', BOOT)
+        return values, device_tree.personalise(release_tree(), identity.parse(identity.text(values)), 'ab12', BOOT)
 
     def test_an_old_shared_chip_identity_migrates_to_a_unique_chip_and_wifi_rom(self):
         default = identity.unit_identity.DEFAULT_ECID
         for chip in (bytes.fromhex(default).hex(), bytes.fromhex(default)[::-1].hex()):
             with self.subTest(order=chip):
-                values, tree = self.old_tree(chip)
+                values, tree = self.old_tree(chip, '0c0d0e0f1000')
                 migrated = identity.load(device_tree.installed_identity(tree))
                 self.assertEqual(migrated['serial-number'], values['serial-number'])
                 self.assertEqual(migrated['mlb-serial-number'], values['mlb-serial-number'])

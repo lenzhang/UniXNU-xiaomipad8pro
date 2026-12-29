@@ -41,6 +41,7 @@ RECORDS = [dict(path='/image/OS/sbin/launchd', cpu=1, subtype=2, filetype=2, has
 COMMIT = 900   # the block of the macOS partition whose text names the System volume there
 BOOT_NUMBERS = {'boot_a': 12, 'boot_b': 48}
 SMALL_BOOT = 4096 * 4
+FACTORY_WIFI = '020000000001'
 
 
 class Stop(Exception):
@@ -169,6 +170,8 @@ class Shell(LocalSerial):
         if words[:2] == ['installer-device', 'inspect']:
             mounts = ''.join(f'/dev/sda35 /run/{p} vfat rw 0 0\n' for p in ('setup-esp', 'setup-shared') if (t.root / 'run' / p).is_symlink())
             return 'MODEL=xiaomi,piano qcom,sm8750\nTABLE\n' + disks.report(t.disk) + '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounts
+        if words == ['piano-net', 'address']:
+            return FACTORY_WIFI
         if words[:2] == ['installer-device', 'boot-info']:
             return '\n'.join(f'{n} {len(t.boot(n))}\n{sha(t.boot(n))}  /dev/disk/by-partlabel/{n}' for n in tablet.TRIPLET)
         if words[:2] == ['installer-device', 'sensors']:

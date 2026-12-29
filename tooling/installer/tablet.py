@@ -226,13 +226,13 @@ class TabletInstaller(Environment):
 
     @staticmethod
     def installed_identity(root, folder):
-        """The identity macOS has here: the installer's file or, on a tablet this repository's other tools installed, the values in the
-        device tree it starts with. None without a readable one."""
+        """The identity macOS has here, for identity.adopt(): the installer's file or, on a tablet this repository's other tools installed,
+        the values in the device tree it starts with. None without a readable one."""
         try:
             path = root / identity.FILE
             if path.is_file():
                 data = path.read_bytes()
-                identity.load(data)
+                identity.parse(data)
                 return data
             tree = root / (folder or '') / (menu_config.KERNEL + '.adt')
             return device_tree.installed_identity(tree.read_bytes()) if folder and tree.is_file() else None
@@ -456,8 +456,19 @@ class TabletInstaller(Environment):
         """The identity this installation writes to the ESP, kept in work beside the state."""
         path = self.work / 'identity.toml'
         if not path.is_file():
-            path.write_bytes(identity.generate())
+            path.write_bytes(identity.generate(wifi=self.factory_wifi()))
         return path
+
+    def factory_wifi(self):
+        """The Wi-Fi address this tablet left the factory with, which Android keeps in persist; None when it has none there."""
+        try:
+            address = self.channel.run('piano-net address', timeout=60, quiet=True).strip()
+        except RuntimeError:
+            address = ''
+        if re.fullmatch(r'[0-9a-f]{12}', address):
+            return address
+        print('WARNING persist holds no Wi-Fi address of this tablet: it gets one made up', flush=True)
+        return None
 
     def keep_installed_files(self):
         """Before an installation that keeps Android and Linux rewrites the ESP, keep the tablet's identity and the user's menu. An ESP
@@ -467,10 +478,23 @@ class TabletInstaller(Environment):
             data = self.installed_identity(root, menu and menu_config.macos_folder(menu.decode()))
         need(data is not None, 'The EFI volume holds no readable identity of this tablet, which a reinstallation of macOS keeps; nothing was '
              'written. Choose install')
-        (self.work / 'identity.toml').write_bytes(data)
+        self.adopt_identity(data, True)
         if menu:
             (self.work / 'kept').mkdir(exist_ok=True)
             (self.work / 'kept/unixnu.toml').write_bytes(menu)
+
+    def adopt_identity(self, data, new_data):
+        """Keep the installed identity DATA; NEW_DATA: macOS gets a new Data volume with it."""
+        address = None if data == self.exact(data) else self.factory_wifi()
+        (self.work / 'identity.toml').write_bytes(identity.adopt(data, address, new_data))
+
+    @staticmethod
+    def exact(data):
+        """DATA when it is an identity file as this version writes it."""
+        try:
+            return identity.load(data) and data
+        except ValueError:
+            return None
 
     # The boot files.
 
@@ -480,15 +504,15 @@ class TabletInstaller(Environment):
             identity=identity.load(self.identity_file().read_bytes()), hw_serial=self.args.serial, menu=menu, shell=self.channel,
             out=out, progress=self.transferred, source=assets())
 
-    def menu_for(self, text, keep, shipped=''):
+    def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is
-        what the version before had there. KEEP: that version stays as the one before."""
+        what the version before had there."""
         def menu(folder, args):
             live = (menu_config.parse(text).get(menu_config.MACOS) or {}).get('args', '')
             line = menu_config.carry_args(shipped, live, args) if shipped else args
 
             def render(args):
-                return environment.set_installer(menu_config.set_macos(text, folder, args, keep=keep), *self.environment).encode()
+                return environment.set_installer(menu_config.set_macos(text, folder, args), *self.environment).encode()
             return render, line
         return menu
 
@@ -509,8 +533,7 @@ class TabletInstaller(Environment):
 
     @staticmethod
     def drop_payloads(root, keep=()):
-        """Remove the versions no entry of the menu starts, whole or not: what a stopped installation left, and the one before the one
-        before."""
+        """Remove the versions no entry of the menu starts, whole or not: what a stopped installation left, and the one before."""
         text = (root / MENU).read_text() if (root / MENU).is_file() else ''
         used = {menu_config.folder(entry) for entry in menu_config.parse(text).values()} if text else set()
         for path in sorted((root / menu_config.PAYLOADS).glob('v-*')):
@@ -544,15 +567,17 @@ class TabletInstaller(Environment):
         version = made['version']
         with self.shared(table) as root:
             place = root / UPDATES
-            before = fields(place / 'state.json').get('default')
             if whole:
                 self.room(root, [made['userland'][name] for name in ('package', 'apply')])
                 for name in ('package', 'apply'):
                     self.put(root, f'{UPDATES}/{version}/{Path(made["userland"][name]).name}', made['userland'][name])
             place.mkdir(parents=True, exist_ok=True)
-            state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']),
-                         rollback=before if whole and before and before.get('version') != version else None, result=dict(ok=True, text=''))
+            state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']), rollback=None,
+                         result=dict(ok=True, text=''))
             self.put_bytes(root, UPDATES + '/state.json', json.dumps(state, indent=1).encode() + b'\n')
+            for old in place.iterdir():   # the programs of the version before: there is no way back to it
+                if old.is_dir() and old.name != version and (old / Path(made['userland']['apply']).name).is_file():
+                    shutil.rmtree(old)
 
     # boot_a.
 
@@ -743,7 +768,7 @@ class TabletInstaller(Environment):
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             self.assembled = self.assembly()['assemble'](
                 device=self.device(MACOS_NAME, table), window=self.window(table), recipe=recipe, downloads=self.downloads(),
-                release=self.release(self.out(), self.menu_for(text, False, shipped)))
+                release=self.release(self.out(), self.menu_for(text, shipped)))
         finally:
             recipe.unlink(missing_ok=True)
         self.outputs.update(self.assembled['files'])
@@ -832,8 +857,10 @@ class TabletInstaller(Environment):
              'reinstall-macos')
         with self.esp() as root:
             folder = menu_config.macos_folder((root / MENU).read_text())
-            self.identity_file().write_bytes(self.installed_identity(root, folder))
+            data = self.installed_identity(root, folder)
             has_pack = (root / sensors.PACK).is_file()
+        need(data is not None, 'The EFI volume holds no readable identity of this tablet; nothing was written. Choose install')
+        self.adopt_identity(data, False)
         if not has_pack:
             self.sensor_pack()
         # A tablet from before the boot guard gets its partition, behind the last one.
@@ -848,7 +875,7 @@ class TabletInstaller(Environment):
             text = (root / MENU).read_text()
             shipped = fields(root / folder / 'VERSION').get('args', '')
         assembly = self.assembly()
-        release = self.release(self.out(), self.menu_for(text, not change, shipped))
+        release = self.release(self.out(), self.menu_for(text, shipped))
         self.state = dict(mode='update', serial=self.args.serial, layout=self.args.layout, esp=True)
         if change:
             window = self.installed_window()

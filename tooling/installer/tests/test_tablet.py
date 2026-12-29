@@ -146,7 +146,7 @@ class Transactions(Case):
             self.assertIn('kt_fixed_zones=99', esp[tablet.MENU].decode())
         self.cuts(prepare, lambda t: self.app(t, 'reinstall-macos'), check, every=3)
 
-    def test_an_update_keeps_the_data_and_the_version_before(self):
+    def test_an_update_keeps_the_data_and_not_the_version_before(self):
         def prepare():
             t = self.installed('android-macos')
             t.data('userdata').write_bytes(b'photos')
@@ -161,11 +161,16 @@ class Transactions(Case):
         def check(t):
             esp = self.check(t, 'android-macos', '0.3.0')
             self.assertEqual({name: part for name, part in t.parts.items() if name != 'macos_nvram'}, t.before_parts)
-            self.assertEqual(menu_config.folder(menu_config.parse(esp[tablet.MENU].decode())['macos-rollback']), t.before)
+            # Nothing of the version before is left to start.
+            self.assertNotIn('macos-rollback', menu_config.parse(esp[tablet.MENU].decode()))
+            self.assertFalse([name for name in esp if name.startswith(t.before + '/')])
             self.assertEqual((t.data('userdata').read_bytes(), esp[identity.FILE]), (b'photos', t.identity))
             shared = t.files('shared_data')
             state = json.loads(shared['piano-update/state.json'])
             place = f'piano-update/{state["default"]["version"]}/'
+            self.assertIsNone(state['rollback'])
+            self.assertEqual({name.split('/')[1] for name in shared if name.startswith('piano-update/') and name.count('/') > 1},
+                             {state['default']['version']})
             self.assertEqual((shared[place + 'apply-update.sh'], shared[place + 'userland-update.tar']), (b'apply 0.3.0', b'programs 0.3.0'))
             self.assertIn(tablet.hashlib.sha256(b'apply 0.3.0').hexdigest(), esp[tablet.MENU].decode() + str(esp))
             # The programs of the version before are trusted until macOS has installed the new ones.
