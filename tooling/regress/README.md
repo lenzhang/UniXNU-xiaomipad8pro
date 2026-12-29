@@ -107,10 +107,11 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
 * `iconcache-sync-driver-recorded` reads `piano-iconcache-sync --status` as root: the recorded fingerprint is the installed
   Metal driver's, so the icon store was emptied after the last driver change. It FAILs where the unit is not installed (pad1 on
   Step 3.6.75, which kept blank icons of an older driver), never ran, or recorded another driver; the owner's kill switch passes.
-* `video-arena-kva` reads the page-list backing's arena line (`kernel-va-bytes`, a direct session's two views under 32 MiB), a
-  line no pad has printed yet: its healthy form is the host's. On an image whose arenas still hold two kernel mappings each it
-  FAILs, as it should (no line carries a kernel VA, and the third 4K arena's refusal is in the log); a session that copies its
-  pictures out is not judged by the 32 MiB (its line names its RAW views).
+* `video-arena-kva` reads the page-list backing's arena line (`kernel-va-bytes`: 4 views under 33,000,000 bytes, 8 views under
+  300,000,000). A boot with no session arena line at all (a fresh idle cold boot with no aerial decoder session) SKIPs on either
+  pad: nothing was counted. On an image whose arenas still hold a kernel mapping it FAILs, as it should (a line with no
+  kernel-va-bytes at all, a view count other than 4 or 8, or `session arena allocation refused` in the log); a session that
+  copies its pictures out names its RAW views in the count.
 * `wifi-menu-join-600-ping` never SKIPs. It judges the boot's last accepted menu join by the path airportd chose for it, read
   from the accepted SET 20's `h0c` word: `0x00001000` is the SAE lane (`machdep.piano_wifi_sae_state` joins and verified at
   least 1, and every SAE join this boot accepted was verified), `0x00000008` the WPA2-PSK path; both carry the 600-ping soak to

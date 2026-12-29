@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""verify-waivers.py on regress1 outputs shaped like the pad2 S36p45/S36p46 installs (4 known rows) and the cases it must refuse."""
+"""verify-waivers.py on regress1 outputs shaped like the pad2 S36p45/S36p46 installs (3 known rows) and the cases it must refuse."""
 import runpy
 import subprocess
 import sys
@@ -26,44 +26,50 @@ def result(fail=0, timeout=0, error=0):
             "4 attended rows not run; TSV x)")
 
 
-KNOWN4 = [row("FAIL", "backlight-auto"), row("FAIL", "aerial-hw-decode"), row("FAIL", "aerial-one-session"),
-          row("FAIL", "video-arena-kva")]
+KNOWN3 = [row("FAIL", "backlight-auto"), row("FAIL", "aerial-hw-decode"), row("FAIL", "aerial-one-session")]
 PASSES = [row("PASS", "cpus-8-online"), row("PASS", "wifi-menu-join-600-ping")]
 
 
 class Judge(unittest.TestCase):
-    def test_pad2_known_four_are_waived(self):
-        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN4 + [result(fail=4)]), TABLE)
+    def test_pad2_known_three_are_waived(self):
+        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN3 + [result(fail=3)]), TABLE)
         self.assertTrue(waived, message)
         self.assertIn("INSTALL-DISPOSITION 20261216-s36p45-pad2", message)
 
     def test_a_subset_of_the_known_rows_is_waived(self):
-        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN4[1:3] + [result(fail=2)]), TABLE)
+        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN3[1:3] + [result(fail=2)]), TABLE)
         self.assertTrue(waived, message)
 
     def test_any_other_failing_row_blocks(self):
-        text = "\n".join(PASSES + KNOWN4 + [row("FAIL", "wifi-menu-join-600-ping"), result(fail=5)])
+        text = "\n".join(PASSES + KNOWN3 + [row("FAIL", "wifi-menu-join-600-ping"), result(fail=4)])
         waived, message = JUDGE("pad2", text, TABLE)
         self.assertFalse(waived)
         self.assertIn("wifi-menu-join-600-ping", message)
+
+    def test_video_arena_kva_failure_is_not_waived_on_either_pad(self):
+        for unit in ("pad1", "pad2"):
+            with self.subTest(unit=unit):
+                waived, message = JUDGE(unit, "\n".join(PASSES + [row("FAIL", "video-arena-kva"), result(fail=1)]), TABLE)
+                self.assertFalse(waived, message)
+                self.assertIn("video-arena-kva", message)
 
     def test_timeout_or_error_on_a_known_row_name_is_still_a_failing_row_of_that_name(self):
         waived, _ = JUDGE("pad2", "\n".join(PASSES + [row("TIMEOUT", "cpus-8-online"), result(timeout=1)]), TABLE)
         self.assertFalse(waived)
 
     def test_the_waivers_are_per_unit(self):
-        waived, message = JUDGE("pad1", "\n".join(PASSES + KNOWN4 + [result(fail=4)]), TABLE)
+        waived, message = JUDGE("pad1", "\n".join(PASSES + KNOWN3 + [result(fail=3)]), TABLE)
         self.assertFalse(waived)
         self.assertIn("pad1", message)
 
     def test_no_result_line_blocks(self):
-        self.assertFalse(JUDGE("pad2", "\n".join(PASSES + KNOWN4), TABLE)[0])
+        self.assertFalse(JUDGE("pad2", "\n".join(PASSES + KNOWN3), TABLE)[0])
 
     def test_a_stop_blocks(self):
-        self.assertFalse(JUDGE("pad2", "\n".join(KNOWN4 + ["STOP: no ssh to pad2", result(fail=4)]), TABLE)[0])
+        self.assertFalse(JUDGE("pad2", "\n".join(KNOWN3 + ["STOP: no ssh to pad2", result(fail=3)]), TABLE)[0])
 
     def test_counts_must_match_the_rows_read(self):
-        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN4 + [result(fail=5)]), TABLE)
+        waived, message = JUDGE("pad2", "\n".join(PASSES + KNOWN3 + [result(fail=4)]), TABLE)
         self.assertFalse(waived)
         self.assertIn("counts", message)
 
@@ -79,10 +85,10 @@ class Cli(unittest.TestCase):
             return subprocess.run([sys.executable, str(TOOL), unit, str(path)], capture_output=True, text=True)
 
     def test_exit_codes(self):
-        ok = self.run_tool("pad2", "\n".join(PASSES + KNOWN4 + [result(fail=4)]))
+        ok = self.run_tool("pad2", "\n".join(PASSES + KNOWN3 + [result(fail=3)]))
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertTrue(ok.stdout.startswith("VERIFY-WAIVED pad2"))
-        bad = self.run_tool("pad1", "\n".join(PASSES + KNOWN4 + [result(fail=4)]))
+        bad = self.run_tool("pad1", "\n".join(PASSES + KNOWN3 + [result(fail=3)]))
         self.assertEqual(bad.returncode, 1)
         self.assertTrue(bad.stdout.startswith("VERIFY-NOT-WAIVED"))
 

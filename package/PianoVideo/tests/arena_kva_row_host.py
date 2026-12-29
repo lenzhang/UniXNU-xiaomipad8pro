@@ -32,24 +32,39 @@ healthy = {
     'the largest encoder layout admitted': PREFIX + ('session arena reused bytes 400000000 pages 97656 pa-runs 1 '
                                                      'alloc-us 1 kernel-va-bytes 160432128 views 8'),
 }
+# A fresh idle cold boot (pad1 batches B/C/D): the aerial extension is up but has decoded nothing yet, so the boot has no
+# session arena line. Both pads classify it the same way: nothing to count, SKIP (no per-unit waiver).
+idle = {
+    'an idle boot with no arena line': '',
+    'an idle boot whose log show prints its filter header': ('Filtering the log data using "eventMessage CONTAINS '
+                                                            '"PianoVideo: session arena ""\nTimestamp               '
+                                                            'Ty Process[PID:TID]\n'),
+}
 broken = {
     "the row's first guess, views 2": HOST.replace('views 4', 'views 2'),
     'views leaked across a reused arena': PAD1 + '\n' + PAD2.replace('views 8', 'views 12'),
     'a view dropped': PAD2.replace('views 8', 'views 7'),
     'the third concurrent 4K arena refused': HOST.replace(' kernel-va-bytes 14155776 views 4', '') + '\n' + REFUSED,
+    'the old form with no kernel-va-bytes at all': PREFIX + 'session arena allocated bytes 717225984 pages 175104 '
+                                                              'pa-runs 175104 alloc-us 183442',
+    'a refusal alone (no arena line)': REFUSED,
     'a refusal beside a healthy line': PAD2 + '\n' + REFUSED,
     'the arena itself held in kernel VA': PAD2.replace('kernel-va-bytes 100270080', 'kernel-va-bytes 322961408'),
     'four views over 32 MiB': HOST.replace('kernel-va-bytes 14155776', 'kernel-va-bytes 33000000'),
-    'nothing printed': '',
 }
 for name, text in healthy.items():
     status, detail = regress.grade(row, text, 0)
     assert status == 'PASS', (name, status, detail)
+for name, text in idle.items():
+    status, detail = regress.grade(row, text, 0)
+    assert status == 'SKIP', (name, status, detail)
 for name, text in broken.items():
     status, detail = regress.grade(row, text, 0)
     assert status == 'FAIL', (name, status, detail)
 # The count clause names what it saw when no healthy line is there, as the regress table quotes it.
 assert "'n >= 1' is false" in regress.grade(row, broken['the third concurrent 4K arena refused'], 0)[1]
+assert "'n >= 1' is false" in regress.grade(row, broken['a refusal alone (no arena line)'], 0)[1]
 assert 'kernel-va-bytes 14155776 views 4' in row.known_positive
-assert [clause.kind for clause in row.rule] == ['count', 'nore', 'nore', 'nore', 'nore'], row.expected
-print(f'arena row PASS: views 4 and views 8 accepted ({len(healthy)} prints), {len(broken)} refused')
+assert 'CONTAINS "PianoVideo: session arena "' in row.command, 'reused lines are judged too'
+assert [clause.kind for clause in row.rule] == ['skip unless', 'count', 'nore', 'nore', 'nore', 'nore'], row.expected
+print(f'arena row PASS: views 4 and views 8 accepted ({len(healthy)} prints), {len(idle)} idle boots skipped, {len(broken)} refused')
