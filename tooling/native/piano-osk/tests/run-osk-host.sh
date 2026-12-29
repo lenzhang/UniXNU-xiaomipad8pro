@@ -32,7 +32,7 @@ daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
 }
 daemon "$(cd .. && pwd)" "$out/daemon"
 # The stand-ins are all there is: the harness has none of the calls that would change this Mac.
-if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual|IOHIDDevice|IOPMAssertion)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
+if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual|IOHID(Device|Element|CheckAccess|RequestAccess)|IOPMAssertion|CGDisplayIsAsleep)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
   echo 'FAIL: the harness reaches the real system' >&2; exit 1
 fi
 "$out/daemon"
@@ -105,6 +105,9 @@ fault 'its tries go on too' piano-osk.m 'else gUnconfirmed = false;' ''
 fault 'the lock not looked at on waking' piano-osk.m 'gLocked |= locked;' 'gLocked = locked;'
 fault 'a lock forgotten on waking' piano-osk.m 'gLocked |= locked;' ''
 fault 'a held finger wakes the lock screen again' OskPolicy.h '|| wasDown ||' '||'
+fault 'a key release array usage 0 wakes a dark screen' OskPolicy.h 'usage >= OSK_HID_USAGE_KEY_A' 'usage >= 0'
+fault 'the power key wakes an already lit lock screen' OskPolicy.h 'osk_wake_try(wake, displayOff, nowNs)' 'osk_wake_try(wake, wakeGeneral, nowNs)'
+fault 'wake HID devices stay open on the lit unlocked desktop' piano-osk.m 'return gRunning && gActive && (gDisplayOff || gLocked || atLoginWindow());' 'return gRunning && gActive;'
 fault 'a touch leaves a power assertion behind' piano-osk.m 'IOPMAssertionRelease(assertion);' '(void)assertion;'
 fault 'the cover not looked at on waking' piano-osk.m 'refreshCoverAttached();
     drainHid' 'drainHid'
@@ -133,6 +136,7 @@ fi
 codesign --verify --strict "$app"
 codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.developer.hid.virtual.device
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q com.apple.private.accessibility.visuals
+codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q kTCCServiceListenEvent
 for language in en zh-Hans; do plutil -lint -s "$app/Contents/Resources/$language.lproj/InfoPlist.strings"; done
 # The names the build gives the programs and those the system reads are the same.
 for name in "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"; do

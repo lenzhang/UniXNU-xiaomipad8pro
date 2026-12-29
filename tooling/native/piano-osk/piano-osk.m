@@ -7,7 +7,9 @@
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md). Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - IOHIDDevice arrival/termination: external typing keyboards and PianoTouchKeyboard's
-//   - The native screen's Tip Switch edges: local user activity at the login window and while locked
+//   - Local user activity while dark, at the login window, or locked: native screen Tip Switches, magnetic cover /
+//     external keyboard keys, touchpad / pointer motion and buttons, and (when dark) power/wake buttons and root-domain
+//     user-active requests
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
@@ -24,9 +26,12 @@
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOReturn.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -42,11 +47,38 @@
 #include "OskPolicy.h"
 
 _Static_assert(OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
-                   OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
-               "OskPolicy.h HID keyboard usage constants must match IOHIDUsageTables.h");
+                   OSK_HID_USAGE_GD_POINTER == kHIDUsage_GD_Pointer &&
+                   OSK_HID_USAGE_GD_MOUSE == kHIDUsage_GD_Mouse &&
+                   OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard &&
+                   OSK_HID_USAGE_GD_KEYPAD == kHIDUsage_GD_Keypad &&
+                   OSK_HID_USAGE_GD_X == kHIDUsage_GD_X &&
+                   OSK_HID_USAGE_GD_Y == kHIDUsage_GD_Y &&
+                   OSK_HID_USAGE_GD_WHEEL == kHIDUsage_GD_Wheel &&
+                   OSK_HID_PAGE_KEYBOARD_OR_KEYPAD == kHIDPage_KeyboardOrKeypad &&
+                   OSK_HID_USAGE_KEY_A == kHIDUsage_KeyboardA &&
+                   OSK_HID_USAGE_KEY_RIGHT_GUI == kHIDUsage_KeyboardRightGUI &&
+                   OSK_HID_PAGE_BUTTON == kHIDPage_Button &&
+                   OSK_HID_PAGE_CONSUMER == kHIDPage_Consumer &&
+                   OSK_HID_USAGE_CSMR_CONTROL == kHIDUsage_Csmr_ConsumerControl &&
+                   OSK_HID_USAGE_CSMR_POWER == kHIDUsage_Csmr_Power &&
+                   OSK_HID_USAGE_CSMR_RESET == kHIDUsage_Csmr_Reset &&
+                   OSK_HID_USAGE_CSMR_SLEEP == kHIDUsage_Csmr_Sleep &&
+                   OSK_HID_USAGE_CSMR_MENU == kHIDUsage_Csmr_Menu &&
+                   OSK_HID_USAGE_CSMR_LOCK == kHIDUsage_Csmr_ALTerminalLockOrScreensaver &&
+                   OSK_HID_USAGE_CSMR_AC_PAN == kHIDUsage_Csmr_ACPan &&
+                   OSK_HID_PAGE_DIGITIZER == kHIDPage_Digitizer &&
+                   OSK_HID_USAGE_DIG_TOUCH_SCREEN == kHIDUsage_Dig_TouchScreen &&
+                   OSK_HID_USAGE_DIG_TOUCH_PAD == kHIDUsage_Dig_TouchPad &&
+                   OSK_HID_USAGE_DIG_TIP_SWITCH == kHIDUsage_Dig_TipSwitch,
+               "OskPolicy.h HID usage constants must match IOHIDUsageTables.h");
 
 #define COVER_SERVICE "PianoKeyboard"
 #define COVER_ATTACH_KEY "piano-keyboard-attached"
+#define DISPLAY_SERVICE "NativeGopDisplay"
+#define DISPLAY_POWER_KEY "piano-display-power"
+#define DISPLAY_MESSAGES_KEY "piano-display-power-messages"
+#define ROOT_DOMAIN_SERVICE "IOPMrootDomain"
+#define PM_REQUEST_USER_ACTIVE iokit_family_msg(sub_iokit_powermanagement, 0x460)
 #define OWN_DOMAIN CFSTR("com.unixnu.piano")
 // Posted to the distributed center by UAVirtualKeyboardSetEnabled (UniversalAccessCore) after it writes the setting,
 // with the poster's pid in userInfo (libUAPreferences UAPreferencesSendNotification).
@@ -103,9 +135,18 @@ static io_service_t gCoverService = 0;
 static io_object_t gCoverInterest = 0;
 static bool gCoverAttached = false, gCoverKnown = false;
 
+static io_iterator_t gDisplayMatchIter = 0;
+static io_service_t gDisplayService = 0;
+static io_object_t gDisplayInterest = 0;
+static bool gDisplayOff = false, gDisplayKnown = false, gDisplayMarked = false;
+
+static io_iterator_t gRootDomainMatchIter = 0;
+static io_service_t gRootDomainService = 0;
+static io_object_t gRootDomainInterest = 0;
+
 static io_iterator_t gHidMatchIter = 0;
 static io_iterator_t gHidTermIter = 0;
-enum { kMaxExternalKeyboards = 32 };
+enum { kMaxExternalKeyboards = 32, kMaxWakeDevices = 64, kWakeReportBytes = 128 };
 static ExternalKeyboard gExternals[kMaxExternalKeyboards];
 static unsigned gExternalCount = 0;
 static enum OskTouch gTouchKeyboard = OSK_TOUCH_ABSENT;
@@ -115,6 +156,18 @@ static IOHIDDeviceRef gScreen;
 static uint64_t gScreenId;
 static NSMutableIndexSet *gDownTips;
 static OskWake gWake;
+
+typedef struct {
+    bool inUse;
+    uint64_t regId;
+    io_service_t service;
+    enum OskWakeDevice kind;
+    bool isCoverMt;
+    bool denied;
+    IOHIDDeviceRef hid;
+    uint8_t report[kWakeReportBytes];
+} WakeHidEntry;
+static WakeHidEntry gWakeDevices[kMaxWakeDevices];
 
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *fmt, ...) {
@@ -537,6 +590,8 @@ static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CF
 #define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
 #define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
 
+static void syncWakeDevices(void);
+
 static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
                          CFDictionaryRef userInfo) {
     (void)center;
@@ -544,6 +599,7 @@ static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotif
     (void)object;
     (void)userInfo;
     gLocked = CFEqual(name, SCREEN_LOCKED);
+    syncWakeDevices();
     reconcile(gLocked ? "locked" : "unlocked");
 }
 
@@ -573,8 +629,111 @@ static void coverMatchedCallback(void *ctx, io_iterator_t iterator) {
     drainCoverIterator(iterator, true);
 }
 
-// loginwindow's idle screen overlooks direct touch. Each Finger collection has its
-// own Tip Switch. Track even a suppressed down until that same finger lifts.
+static void declareUserActivity(void) {
+    // A single activity event. End it here so no assertion outlives the callback.
+    IOPMAssertionID assertion = kIOPMNullAssertionID;
+    if (IOPMAssertionDeclareUserActivity(CFSTR("PianoTouch"), kIOPMUserActiveLocal, &assertion) == kIOReturnSuccess)
+        IOPMAssertionRelease(assertion);
+}
+
+static void setDisplayOff(bool off) {
+    if (gDisplayOff == off) return;
+    gDisplayOff = off;
+    syncWakeDevices();
+}
+
+static void refreshDisplayOff(void) {
+    bool powerOn = true;
+    if (gDisplayService && readBoolProperty(gDisplayService, CFSTR(DISPLAY_POWER_KEY), &powerOn)) {
+        gDisplayKnown = true;
+        setDisplayOff(!powerOn);
+    } else if (!gDisplayKnown) {
+        setDisplayOff(CGDisplayIsAsleep(CGMainDisplayID()) != 0);
+    }
+}
+
+static void displayInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
+    (void)ctx;
+    (void)service;
+    (void)argument;
+    if (messageType == kIOMessageServiceIsTerminated) {
+        if (gDisplayInterest) IOObjectRelease(gDisplayInterest);
+        if (gDisplayService) IOObjectRelease(gDisplayService);
+        gDisplayInterest = 0;
+        gDisplayService = 0;
+        gDisplayKnown = gDisplayMarked = false;
+        refreshDisplayOff();
+        return;
+    }
+    if (messageType == kIOMessageServicePropertyChange) refreshDisplayOff();
+}
+
+static void drainDisplayIterator(io_iterator_t iterator) {
+    for (io_service_t s; (s = IOIteratorNext(iterator));) {
+        bool marked = false, powerOn = true;
+        readBoolProperty(s, CFSTR(DISPLAY_MESSAGES_KEY), &marked);
+        if (!marked && !readBoolProperty(s, CFSTR(DISPLAY_POWER_KEY), &powerOn)) {
+            IOObjectRelease(s);
+            continue;
+        }
+        if (gDisplayService && (gDisplayMarked || !marked)) {
+            IOObjectRelease(s);
+            continue;
+        }
+        if (gDisplayInterest) IOObjectRelease(gDisplayInterest);
+        if (gDisplayService) IOObjectRelease(gDisplayService);
+        gDisplayInterest = 0;
+        gDisplayService = s;
+        gDisplayMarked = marked;
+        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, displayInterestCallback, NULL, &gDisplayInterest);
+        refreshDisplayOff();
+    }
+}
+
+static void displayMatchedCallback(void *ctx, io_iterator_t iterator) {
+    (void)ctx;
+    drainDisplayIterator(iterator);
+}
+
+// Kernel drivers without a display wrangler (PianoPolicy short power-key wake, cover open, wake-on-plug, PianoKeyboard)
+// ask IOPMrootDomain for user activity via kIOPMMessageRequestUserActive. On macOS 27.3.1 IOMobileFramebuffer stays dark
+// until a local user-activity assertion is declared in user space.
+static void rootDomainCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
+    (void)ctx;
+    (void)service;
+    (void)argument;
+    if (messageType == kIOMessageServiceIsTerminated) {
+        if (gRootDomainInterest) IOObjectRelease(gRootDomainInterest);
+        if (gRootDomainService) IOObjectRelease(gRootDomainService);
+        gRootDomainInterest = 0;
+        gRootDomainService = 0;
+        return;
+    }
+    if (messageType == PM_REQUEST_USER_ACTIVE && gActive &&
+        osk_wake_try(&gWake, gDisplayOff, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))) {
+        declareUserActivity();
+    }
+}
+
+static void drainRootDomainIterator(io_iterator_t iterator) {
+    for (io_service_t s; (s = IOIteratorNext(iterator));) {
+        if (gRootDomainService) {
+            IOObjectRelease(s);
+            continue;
+        }
+        gRootDomainService = s;
+        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, rootDomainCallback, NULL, &gRootDomainInterest);
+    }
+}
+
+static void rootDomainMatchedCallback(void *ctx, io_iterator_t iterator) {
+    (void)ctx;
+    drainRootDomainIterator(iterator);
+}
+
+// loginwindow's idle screen overlooks direct touch, and macOS 27.3.1 display-off overlooks keyboard, touchpad and power-key
+// wake until IOPMAssertionDeclareUserActivity is called. Each Finger collection has its own Tip Switch; track even a
+// suppressed down until that same finger lifts.
 static void screenTip(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
     (void)ctx;
     (void)sender;
@@ -584,12 +743,151 @@ static void screenTip(void *ctx, IOReturn result, void *sender, IOHIDValueRef va
     const bool down = IOHIDValueGetIntegerValue(value) != 0;
     if (down) [gDownTips addIndex:tip];
     else [gDownTips removeIndex:tip];
-    if (!osk_wake_on_tip(&gWake, gLocked || atLoginWindow(), wasDown, down, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))) return;
+    if (!osk_wake_on_tip(&gWake, gDisplayOff || gLocked || atLoginWindow(), wasDown, down,
+                         clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+        return;
+    declareUserActivity();
+}
 
-    // A single activity event. End it here so no assertion outlives the callback.
-    IOPMAssertionID assertion = kIOPMNullAssertionID;
-    if (IOPMAssertionDeclareUserActivity(CFSTR("PianoTouch"), kIOPMUserActiveLocal, &assertion) == kIOReturnSuccess)
-        IOPMAssertionRelease(assertion);
+static void wakeHidValue(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
+    (void)ctx;
+    (void)sender;
+    if (result != kIOReturnSuccess || !gActive) return;
+    IOHIDElementRef element = IOHIDValueGetElement(value);
+    if (!osk_wake_on_hid_value(&gWake, gDisplayOff, gLocked || atLoginWindow(),
+                               IOHIDElementGetUsagePage(element), IOHIDElementGetUsage(element),
+                               IOHIDValueGetIntegerValue(value), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+        return;
+    declareUserActivity();
+}
+
+static void wakeMtReport(void *ctx, IOReturn result, void *sender, IOHIDReportType type,
+                         uint32_t reportId, uint8_t *report, CFIndex reportLength) {
+    (void)ctx;
+    (void)sender;
+    (void)reportId;
+    if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || !gActive || reportLength <= 0) return;
+    if (!osk_wake_on_mt_report(&gWake, gDisplayOff, gLocked || atLoginWindow(),
+                               report, (size_t)reportLength, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+        return;
+    declareUserActivity();
+}
+
+static NSArray<NSDictionary *> *wakeMatchingFor(enum OskWakeDevice kind) {
+    switch (kind) {
+        case OSK_WAKE_KEYBOARD:
+            return @[
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_KeyboardOrKeypad)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer)},
+                @{@kIOHIDElementUsagePageKey: @(OSK_HID_PAGE_APPLE_VENDOR_TOP_CASE),
+                  @kIOHIDElementUsageKey: @(OSK_HID_USAGE_AV_TOP_CASE_KEYBOARD_FN)},
+            ];
+        case OSK_WAKE_POINTER:
+            return @[
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDElementUsageKey: @(kHIDUsage_GD_X)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDElementUsageKey: @(kHIDUsage_GD_Y)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDElementUsageKey: @(kHIDUsage_GD_Wheel)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Button)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer), @kIOHIDElementUsageKey: @(kHIDUsage_Csmr_ACPan)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Digitizer), @kIOHIDElementUsageKey: @(kHIDUsage_Dig_TipSwitch)},
+            ];
+        case OSK_WAKE_CONSUMER:
+            return @[
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer), @kIOHIDElementUsageKey: @(kHIDUsage_Csmr_Power)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer), @kIOHIDElementUsageKey: @(kHIDUsage_Csmr_Reset)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer), @kIOHIDElementUsageKey: @(kHIDUsage_Csmr_Sleep)},
+                @{@kIOHIDElementUsagePageKey: @(kHIDPage_Consumer), @kIOHIDElementUsageKey: @(kHIDUsage_Csmr_Menu)},
+            ];
+        default:
+            return @[];
+    }
+}
+
+static bool wakeArmed(void) {
+    return gRunning && gActive && (gDisplayOff || gLocked || atLoginWindow());
+}
+
+static void closeWakeEntry(WakeHidEntry *entry) {
+    if (!entry->hid) return;
+    IOHIDDeviceRegisterInputValueCallback(entry->hid, NULL, NULL);
+    if (entry->isCoverMt)
+        IOHIDDeviceRegisterInputReportCallback(entry->hid, entry->report, sizeof(entry->report), NULL, NULL);
+    IOHIDDeviceUnscheduleFromRunLoop(entry->hid, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    IOHIDDeviceClose(entry->hid, kIOHIDOptionsTypeNone);
+    CFRelease(entry->hid);
+    entry->hid = NULL;
+}
+
+// Keep keyboard, pointer and button HID devices closed during unlocked lit desktop use so normal typing and cursor
+// movement incur zero callbacks. Open them only while dark, locked, or at the login window.
+static void syncWakeDevices(void) {
+    if (!wakeArmed()) {
+        for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
+            if (!gWakeDevices[i].inUse) continue;
+            closeWakeEntry(&gWakeDevices[i]);
+            gWakeDevices[i].denied = false;
+        }
+        return;
+    }
+    int listenAccess = -1;
+    for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
+        WakeHidEntry *entry = &gWakeDevices[i];
+        if (!entry->inUse || entry->hid || entry->denied) continue;
+        if (entry->kind == OSK_WAKE_KEYBOARD) {
+            if (listenAccess < 0)
+                listenAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted ? 1 : 0;
+            if (!listenAccess) {
+                entry->denied = true;
+                continue;
+            }
+        }
+        IOHIDDeviceRef hid = IOHIDDeviceCreate(kCFAllocatorDefault, entry->service);
+        if (!hid) {
+            entry->denied = true;
+            continue;
+        }
+        IOReturn result = IOHIDDeviceOpen(hid, kIOHIDOptionsTypeNone);
+        if (result != kIOReturnSuccess) {
+            note("wake hid: open %#llx failed (%#x)", (unsigned long long)entry->regId, result);
+            CFRelease(hid);
+            entry->denied = true;
+            continue;
+        }
+        entry->hid = hid;
+        IOHIDDeviceSetInputValueMatchingMultiple(hid, (__bridge CFArrayRef)wakeMatchingFor(entry->kind));
+        IOHIDDeviceRegisterInputValueCallback(hid, wakeHidValue, NULL);
+        if (entry->isCoverMt)
+            IOHIDDeviceRegisterInputReportCallback(hid, entry->report, sizeof(entry->report), wakeMtReport, NULL);
+        IOHIDDeviceScheduleWithRunLoop(hid, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    }
+}
+
+static void addWakeDevice(io_service_t service, const ExternalKeyboard *info, enum OskWakeDevice kind) {
+    int freeSlot = -1;
+    for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
+        if (gWakeDevices[i].inUse && gWakeDevices[i].regId == info->regId) return;
+        if (!gWakeDevices[i].inUse && freeSlot < 0) freeSlot = (int)i;
+    }
+    if (freeSlot < 0) return;
+    IOObjectRetain(service);
+    WakeHidEntry *entry = &gWakeDevices[freeSlot];
+    memset(entry, 0, sizeof(*entry));
+    entry->inUse = true;
+    entry->regId = info->regId;
+    entry->service = service;
+    entry->kind = kind;
+    entry->isCoverMt = strcmp(info->product, "Piano Keyboard Cover Multitouch") == 0;
+}
+
+static void removeWakeDevice(uint64_t regId) {
+    for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
+        WakeHidEntry *entry = &gWakeDevices[i];
+        if (!entry->inUse || entry->regId != regId) continue;
+        closeWakeEntry(entry);
+        IOObjectRelease(entry->service);
+        memset(entry, 0, sizeof(*entry));
+        return;
+    }
 }
 
 static void stopWatchingScreen(void) {
@@ -602,8 +900,6 @@ static void stopWatchingScreen(void) {
     gDownTips = nil;
 }
 
-// Open only the direct-touch digitizer, shared with the system. No keyboard,
-// mouse or touchpad collection requiring Input Monitoring is opened here.
 static void watchScreen(io_service_t service, uint64_t regId) {
     IOHIDDeviceRef screen = IOHIDDeviceCreate(kCFAllocatorDefault, service);
     if (!screen) return;
@@ -624,14 +920,19 @@ static void watchScreen(io_service_t service, uint64_t regId) {
 }
 
 static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
-    bool changed = false;
+    bool changed = false, wakeAdded = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
         ExternalKeyboard info;
         bool isExternal = false;
         inspectHidDevice(s, &info, NULL, &isExternal);
-        if (info.primaryUsagePage == kHIDPage_Digitizer && info.primaryUsage == kHIDUsage_Dig_TouchScreen &&
-            !strcmp(info.product, "Piano Touch Screen (native)"))
+        const enum OskWakeDevice wakeKind =
+            osk_wake_device(info.transport, info.product, TOUCH_KEYBOARD_PRODUCT, info.primaryUsagePage, info.primaryUsage);
+        if (wakeKind == OSK_WAKE_SCREEN) {
             watchScreen(s, info.regId);
+        } else if (wakeKind != OSK_WAKE_NONE && !isTouchKeyboard(&info)) {
+            addWakeDevice(s, &info, wakeKind);
+            wakeAdded = true;
+        }
         IOObjectRelease(s);
         if (isTouchKeyboard(&info)) {
             gTouchDevice = info.regId;
@@ -646,6 +947,7 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
             changed = true;
         }
     }
+    if (wakeAdded && gRunning) syncWakeDevices();
     if (changed && notifyReconcile && gRunning) reconcile("hid-added");
 }
 
@@ -656,6 +958,7 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         IORegistryEntryGetRegistryEntryID(s, &regId);
         IOObjectRelease(s);
         if (regId == gScreenId) stopWatchingScreen();
+        removeWakeDevice(regId);
         if (regId == gTouchDevice) {
             gTouchDevice = 0;
             osk_touch_gone(&gTouchKeyboard);
@@ -687,16 +990,21 @@ static void lookAgain(const char *trigger) {
     const bool locked = gLocked;
     readLocked();
     gLocked |= locked;
+    refreshDisplayOff();
     refreshCoverAttached();
     drainHidTerminated(gHidTermIter, false);
     drainHidMatched(gHidMatchIter, false);
-    note("%s: locked=%d cover=%d ext=%u", trigger, gLocked, gCoverAttached, gExternalCount);
+    syncWakeDevices();
+    note("%s: locked=%d display-off=%d cover=%d ext=%u", trigger, gLocked, gDisplayOff, gCoverAttached, gExternalCount);
     reconcile(trigger);
 }
 
 static void sessionActive(bool active) {
     gActive = active;
-    if (!active) [gDownTips removeAllIndexes];  // lifts may go to another session
+    if (!active) {
+        [gDownTips removeAllIndexes];  // lifts may go to another session
+        syncWakeDevices();
+    }
     if (active) lookAgain("session-active");
     else gUnconfirmed = false;
 }
@@ -786,6 +1094,16 @@ int main(int argc, char **argv) {
             drainCoverIterator(gCoverMatchIter, false);
         }
         if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
+                                             IOServiceMatching(DISPLAY_SERVICE),
+                                             displayMatchedCallback, NULL, &gDisplayMatchIter) == KERN_SUCCESS) {
+            drainDisplayIterator(gDisplayMatchIter);
+        }
+        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
+                                             IOServiceMatching(ROOT_DOMAIN_SERVICE),
+                                             rootDomainMatchedCallback, NULL, &gRootDomainMatchIter) == KERN_SUCCESS) {
+            drainRootDomainIterator(gRootDomainMatchIter);
+        }
+        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
                                              IOServiceMatching("IOHIDDevice"),
                                              hidMatchedCallback, NULL, &gHidMatchIter) == KERN_SUCCESS) {
             drainHidMatched(gHidMatchIter, false);
@@ -801,6 +1119,10 @@ int main(int argc, char **argv) {
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         [workspace addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
                            usingBlock:^(NSNotification *n) { (void)n; lookAgain("wake"); }];
+        [workspace addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil
+                           usingBlock:^(NSNotification *n) { (void)n; setDisplayOff(true); }];
+        [workspace addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
+                           usingBlock:^(NSNotification *n) { (void)n; setDisplayOff(false); }];
         if (!atLoginWindow()) {
             [workspace addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil
                                usingBlock:^(NSNotification *n) { (void)n; sessionActive(false); }];
@@ -808,9 +1130,11 @@ int main(int argc, char **argv) {
                                usingBlock:^(NSNotification *n) { (void)n; sessionActive(true); }];
         }
         readLocked();
+        refreshDisplayOff();
 
         removeOldMarks();
         gRunning = true;
+        syncWakeDevices();
         note("started (session=%s cover=%s ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
              atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
         startPolicy();

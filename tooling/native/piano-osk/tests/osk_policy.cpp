@@ -269,6 +269,55 @@ static void testTouchWake() {
     assert(osk_wake_on_tip(&wake, true, false, true, UINT64_MAX - 500 * ms));
     assert(!osk_wake_on_tip(&wake, true, false, true, 500 * ms - 2));
     assert(osk_wake_on_tip(&wake, true, false, true, 500 * ms - 1));
+
+    // Device classification for display-wake listeners.
+    assert(osk_wake_device("SPI", "Piano Touch Screen (native)", "PianoTouchKeyboard", 13, 4) == OSK_WAKE_SCREEN);
+    assert(osk_wake_device("SPI", "Other screen", "PianoTouchKeyboard", 13, 4) == OSK_WAKE_NONE);
+    assert(osk_wake_device("I2C", "Piano Keyboard Cover", "PianoTouchKeyboard", 1, 6) == OSK_WAKE_KEYBOARD);
+    assert(osk_wake_device("Bluetooth Low Energy", "External Keyboard", "PianoTouchKeyboard", 1, 6) == OSK_WAKE_KEYBOARD);
+    assert(osk_wake_device("USB", "External Keypad", "PianoTouchKeyboard", 1, 7) == OSK_WAKE_KEYBOARD);
+    assert(osk_wake_device("I2C", "PianoTouchKeyboard", "PianoTouchKeyboard", 1, 6) == OSK_WAKE_NONE);
+    assert(osk_wake_device("Virtual", "Software Keyboard", "PianoTouchKeyboard", 1, 6) == OSK_WAKE_NONE);
+    assert(osk_wake_device("I2C", "Piano Keyboard Touchpad", "PianoTouchKeyboard", 1, 2) == OSK_WAKE_POINTER);
+    assert(osk_wake_device("I2C", "Piano Keyboard Cover Multitouch", "PianoTouchKeyboard", 1, 2) == OSK_WAKE_POINTER);
+    assert(osk_wake_device("USB", "USB Pointer", "PianoTouchKeyboard", 1, 1) == OSK_WAKE_POINTER);
+    assert(osk_wake_device("Bluetooth", "Magic Trackpad", "PianoTouchKeyboard", 13, 5) == OSK_WAKE_POINTER);
+    assert(osk_wake_device("Virtual", "Virtual Mouse", "PianoTouchKeyboard", 1, 2) == OSK_WAKE_NONE);
+    assert(osk_wake_device("SPMI", "Piano Buttons", "PianoTouchKeyboard", 12, 1) == OSK_WAKE_CONSUMER);
+    assert(osk_wake_device("Bluetooth Low Energy", "Stylus", "PianoTouchKeyboard", 13, 2) == OSK_WAKE_NONE);
+
+    // Keyboard, pointer and Consumer power/wake events share the 1 s throttle and ignore releases and array-null usages.
+    wake = {};
+    assert(!osk_wake_on_hid_value(&wake, false, false, 7, 4, 1, 0));     // lit unlocked desktop
+    assert(!osk_wake_on_hid_value(&wake, true, true, 7, 0, 1, 0));       // array usage 0 (key release)
+    assert(!osk_wake_on_hid_value(&wake, true, true, 7, 3, 1, 0));       // rollover usage
+    assert(!osk_wake_on_hid_value(&wake, true, true, 7, 4, 0, 0));       // key release (value 0)
+    assert(osk_wake_on_hid_value(&wake, true, false, 7, 4, 1, 0));       // dark unlocked desktop: 'a' press wakes
+    assert(!osk_wake_on_hid_value(&wake, true, true, 1, 0x30, -5, 999 * ms));  // throttled < 1 s
+    assert(osk_wake_on_hid_value(&wake, false, true, 1, 0x30, -5, 1000 * ms)); // locked screen: pointer X delta wakes
+    assert(osk_wake_on_hid_value(&wake, false, true, 9, 1, 1, 2000 * ms));     // mouse button press wakes
+    assert(osk_wake_on_hid_value(&wake, false, true, 0xff, 3, 1, 3000 * ms));  // cover Fn/Globe wakes
+    assert(osk_wake_on_hid_value(&wake, false, true, 7, 0xe1, 1, 4000 * ms));  // Left Shift wakes
+    assert(osk_wake_on_hid_value(&wake, false, true, 12, 0x238, 3, 5000 * ms));// AC Pan horizontal scroll wakes
+
+    // Power / Sleep / Lock keys wake ONLY when displayOff is true, never when already lit.
+    assert(!osk_wake_on_hid_value(&wake, false, false, 12, 0x30, 1, 6000 * ms));
+    assert(!osk_wake_on_hid_value(&wake, false, true, 12, 0x30, 1, 6000 * ms));
+    assert(!osk_wake_on_hid_value(&wake, true, true, 12, 0x30, 0, 6000 * ms)); // power key release
+    assert(!osk_wake_on_hid_value(&wake, true, true, 12, 0, 1, 6000 * ms));    // consumer array usage 0 release
+    assert(osk_wake_on_hid_value(&wake, true, false, 12, 0x30, 1, 6000 * ms)); // dark display: power key wakes
+    assert(!osk_wake_on_hid_value(&wake, false, true, 12, 0x32, 1, 7000 * ms));
+    assert(osk_wake_on_hid_value(&wake, true, true, 12, 0x32, 1, 7000 * ms));  // dark display: sleep/wake key wakes
+    assert(osk_wake_on_hid_value(&wake, false, true, 12, 0x40, 1, 8000 * ms)); // Consumer Menu wakes lock screen
+
+    // Multitouch cover trackpad report 0x02 (MtHid.h).
+    uint8_t mt[21] = {0x02, 0x00, 0, 0, 0, 0, 0, 0x02, 0x31, 0, 0, 0};
+    mt[15] = uint8_t(7u << 5);  // lift with TouchActive 2: idle
+    assert(!osk_wake_on_mt_report(&wake, true, true, mt, sizeof(mt), 9000 * ms));
+    mt[7] = 0x03;               // TouchActive 3, but finger state is still 7 (lift)
+    assert(!osk_wake_on_mt_report(&wake, true, true, mt, sizeof(mt), 9000 * ms));
+    mt[15] = uint8_t(3u << 5);  // finger state 3 (start)
+    assert(osk_wake_on_mt_report(&wake, true, false, mt, sizeof(mt), 9000 * ms));
 }
 
 int main() {

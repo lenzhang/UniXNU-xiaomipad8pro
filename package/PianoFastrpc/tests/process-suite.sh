@@ -23,15 +23,27 @@ groups=("lifecycle capabilities buffers importBuffers lateFence together deaths 
         "lateCreate lateAnswers fullTable lateNotice restarts restartBeforeSend noAddress unconfirmedMemory" "shortages" "storm"
         "manyQueries busyTable ownCalls siege" "wireShape fullDriver unsent sameId oldLibrary")
 [ -n "${CASES:-}" ] && groups=("$CASES")
+limit=${PF_SUITE_JOBS:-}
+if ! [[ $limit =~ ^[1-9][0-9]*$ ]]; then
+    limit=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || limit=1
+    if [[ ${SELFTEST_SUBJOB_LIMIT:-} =~ ^[1-9][0-9]*$ ]] && (( SELFTEST_SUBJOB_LIMIT < limit )); then
+        limit=$SELFTEST_SUBJOB_LIMIT
+    fi
+fi
+(( limit > ${#groups[@]} )) && limit=${#groups[@]}
 jobs=()
 for i in "${!groups[@]}"; do
+    while (( $(jobs -pr | wc -l) >= limit )); do sleep 0.05; done
+    # Record exit status directly: Bash 3.2 can forget a reaped background PID before the final wait loop.
     # shellcheck disable=SC2086 # the case names are separate arguments
-    timeout 180 "$T/process_host" ${groups[$i]} > "$T/group.$i.log" 2>&1 & jobs+=($!)
+    ( timeout 180 "$T/process_host" ${groups[$i]}; echo $? > "$T/group.$i.rc" ) > "$T/group.$i.log" 2>&1 & jobs+=($!)
 done
 bad=0 total=0
 for i in "${!groups[@]}"; do
     log=$T/group.$i.log
-    wait "${jobs[$i]}"; rc=$?
+    wait "${jobs[$i]}" 2>/dev/null || true
+    rc=$(cat "$T/group.$i.rc" 2>/dev/null || echo 125)
     findings=$(grep -ac "runtime error\|ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|WARNING: ThreadSanitizer" "$log")
     checks=$(sed -n 's/^PianoFastrpc process tests: \([0-9]*\) checks.*/\1/p' "$log")
     total=$((total + ${checks:-0}))

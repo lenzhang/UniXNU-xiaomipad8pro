@@ -13,23 +13,140 @@
 extern "C" {
 #endif
 
-// USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06).
+// USB HID Usage Tables 1.4: Generic Desktop (0x01), Keyboard/Keypad (0x07), Button (0x09), Consumer (0x0C), Digitizer (0x0D).
 #define OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
+#define OSK_HID_USAGE_GD_POINTER 0x01u
+#define OSK_HID_USAGE_GD_MOUSE 0x02u
 #define OSK_HID_USAGE_GD_KEYBOARD 0x06u
+#define OSK_HID_USAGE_GD_KEYPAD 0x07u
+#define OSK_HID_USAGE_GD_X 0x30u
+#define OSK_HID_USAGE_GD_Y 0x31u
+#define OSK_HID_USAGE_GD_WHEEL 0x38u
 
-// One cooldown for all fingers, including failed attempts. Subtract unsigned monotonic
+#define OSK_HID_PAGE_KEYBOARD_OR_KEYPAD 0x07u
+#define OSK_HID_USAGE_KEY_A 0x04u
+#define OSK_HID_USAGE_KEY_RIGHT_GUI 0xe7u
+
+#define OSK_HID_PAGE_BUTTON 0x09u
+
+#define OSK_HID_PAGE_CONSUMER 0x0cu
+#define OSK_HID_USAGE_CSMR_CONTROL 0x01u
+#define OSK_HID_USAGE_CSMR_POWER 0x30u
+#define OSK_HID_USAGE_CSMR_RESET 0x31u
+#define OSK_HID_USAGE_CSMR_SLEEP 0x32u
+#define OSK_HID_USAGE_CSMR_MENU 0x40u
+#define OSK_HID_USAGE_CSMR_LOCK 0x019eu
+#define OSK_HID_USAGE_CSMR_AC_PAN 0x0238u
+
+#define OSK_HID_PAGE_DIGITIZER 0x0du
+#define OSK_HID_USAGE_DIG_TOUCH_SCREEN 0x04u
+#define OSK_HID_USAGE_DIG_TOUCH_PAD 0x05u
+#define OSK_HID_USAGE_DIG_TIP_SWITCH 0x42u
+
+#define OSK_HID_PAGE_APPLE_VENDOR_TOP_CASE 0x00ffu
+#define OSK_HID_USAGE_AV_TOP_CASE_KEYBOARD_FN 0x03u
+
+// One cooldown for all local wake inputs, including failed attempts. Subtract unsigned monotonic
 // samples so the one-second interval still works across wrap and at time zero.
 typedef struct {
     uint64_t lastNs;
     bool attempted;
 } OskWake;
 
-static inline bool osk_wake_on_tip(OskWake *wake, bool loginOrLocked, bool wasDown, bool down, uint64_t nowNs) {
-    if (!loginOrLocked || wasDown || !down) return false;
+static inline bool osk_wake_try(OskWake *wake, bool allowed, uint64_t nowNs) {
+    if (!allowed) return false;
     if (wake->attempted && nowNs - wake->lastNs < UINT64_C(1000000000)) return false;
     wake->attempted = true;
     wake->lastNs = nowNs;
     return true;
+}
+
+static inline bool osk_wake_on_tip(OskWake *wake, bool wakeActive, bool wasDown, bool down, uint64_t nowNs) {
+    if (!wakeActive || wasDown || !down) return false;
+    return osk_wake_try(wake, true, nowNs);
+}
+
+enum OskWakeDevice {
+    OSK_WAKE_NONE = 0,
+    OSK_WAKE_SCREEN,    // direct-touch digitizer (watched continuously for Tip Switch press edges)
+    OSK_WAKE_KEYBOARD,  // cover or external keyboard/keypad (opened only while locked, at login, or display-off)
+    OSK_WAKE_POINTER,   // cover touchpad, multitouch trackpad, or external mouse/pointer/trackpad (gated likewise)
+    OSK_WAKE_CONSUMER,  // physical power/wake buttons or standalone consumer control (gated likewise)
+};
+
+static inline enum OskWakeDevice osk_wake_device(const char *transport,
+                                                 const char *product,
+                                                 const char *touchProduct,
+                                                 uint32_t primaryUsagePage,
+                                                 uint32_t primaryUsage) {
+    if (primaryUsagePage == OSK_HID_PAGE_DIGITIZER && primaryUsage == OSK_HID_USAGE_DIG_TOUCH_SCREEN)
+        return product && strcmp(product, "Piano Touch Screen (native)") == 0 ? OSK_WAKE_SCREEN : OSK_WAKE_NONE;
+    if ((transport && strcmp(transport, "Virtual") == 0) ||
+        (product && touchProduct && strcmp(product, touchProduct) == 0))
+        return OSK_WAKE_NONE;
+    if (primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP &&
+        (primaryUsage == OSK_HID_USAGE_GD_KEYBOARD || primaryUsage == OSK_HID_USAGE_GD_KEYPAD))
+        return OSK_WAKE_KEYBOARD;
+    if ((primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP &&
+         (primaryUsage == OSK_HID_USAGE_GD_MOUSE || primaryUsage == OSK_HID_USAGE_GD_POINTER)) ||
+        (primaryUsagePage == OSK_HID_PAGE_DIGITIZER && primaryUsage == OSK_HID_USAGE_DIG_TOUCH_PAD))
+        return OSK_WAKE_POINTER;
+    if (primaryUsagePage == OSK_HID_PAGE_CONSUMER && primaryUsage == OSK_HID_USAGE_CSMR_CONTROL)
+        return OSK_WAKE_CONSUMER;
+    return OSK_WAKE_NONE;
+}
+
+// Key press, pointer movement/scroll/click, or Consumer power/wake press. Releases and zero relative deltas
+// are ignored, as are HID array null/rollover usages (0..3). Power/Sleep/Lock buttons wake only when the
+// display is already off, so pressing the power button on a lit screen still puts it to sleep cleanly.
+static inline bool osk_wake_on_hid_value(OskWake *wake,
+                                         bool displayOff,
+                                         bool loginOrLocked,
+                                         uint32_t page,
+                                         uint32_t usage,
+                                         int64_t value,
+                                         uint64_t nowNs) {
+    if (value == 0) return false;
+    const bool wakeGeneral = displayOff || loginOrLocked;
+    switch (page) {
+        case OSK_HID_PAGE_KEYBOARD_OR_KEYPAD:
+            return usage >= OSK_HID_USAGE_KEY_A && usage <= OSK_HID_USAGE_KEY_RIGHT_GUI &&
+                   osk_wake_try(wake, wakeGeneral, nowNs);
+        case OSK_HID_PAGE_APPLE_VENDOR_TOP_CASE:
+            return usage == OSK_HID_USAGE_AV_TOP_CASE_KEYBOARD_FN &&
+                   osk_wake_try(wake, wakeGeneral, nowNs);
+        case OSK_HID_PAGE_GENERIC_DESKTOP:
+            return (usage == OSK_HID_USAGE_GD_X || usage == OSK_HID_USAGE_GD_Y || usage == OSK_HID_USAGE_GD_WHEEL) &&
+                   osk_wake_try(wake, wakeGeneral, nowNs);
+        case OSK_HID_PAGE_BUTTON:
+            return usage >= 1 && osk_wake_try(wake, wakeGeneral, nowNs);
+        case OSK_HID_PAGE_DIGITIZER:
+            return usage == OSK_HID_USAGE_DIG_TIP_SWITCH && osk_wake_try(wake, wakeGeneral, nowNs);
+        case OSK_HID_PAGE_CONSUMER:
+            if (usage == OSK_HID_USAGE_CSMR_POWER || usage == OSK_HID_USAGE_CSMR_RESET ||
+                usage == OSK_HID_USAGE_CSMR_SLEEP || usage == OSK_HID_USAGE_CSMR_LOCK)
+                return osk_wake_try(wake, displayOff, nowNs);
+            return usage >= OSK_HID_USAGE_CSMR_POWER && osk_wake_try(wake, wakeGeneral, nowNs);
+        default:
+            return false;
+    }
+}
+
+// Piano Keyboard Cover Multitouch report 0x02 (MtHid.h): 12-byte header (byte 1 buttons, byte 7 TouchActive == 3
+// while active) followed by 9-byte finger records (state in top 3 bits of byte +3: 3 start, 4 touching).
+static inline bool osk_wake_on_mt_report(OskWake *wake,
+                                         bool displayOff,
+                                         bool loginOrLocked,
+                                         const uint8_t *report,
+                                         size_t length,
+                                         uint64_t nowNs) {
+    if (!report || length < 12 || report[0] != 0x02 || report[7] != 0x03) return false;
+    bool active = report[1] != 0;
+    for (size_t off = 12; !active && off + 9 <= length; off += 9) {
+        const uint8_t state = report[off + 3] >> 5;
+        active = state == 3 || state == 4;
+    }
+    return active && osk_wake_try(wake, displayOff || loginOrLocked, nowNs);
 }
 
 // First check whether an IOHIDDevice could be an external keyboard. The tablet's own HID services publish Built-In: the cover's keyboard

@@ -8,9 +8,12 @@
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOReturn.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -34,8 +37,9 @@ static struct {
     bool locked, switchControl, cover, probing, launches, dies;
     int opened, ending, panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
     bool lost, slow;  // a write the server never got; the last timer is one of the later ones
-    bool denyScreen, denyActivity;
-    int screenOpens, screenCloses, declarations, releases;
+    bool denyScreen, denyActivity, denyWakeHid, denyListenAccess;
+    bool displayOff, noDisplayService, cgDisplayAsleep;
+    int screenOpens, screenCloses, wakeOpens, wakeCloses, openWakeDevices, declarations, releases;
     uint64_t nowNs;
     IOHIDValueCallback tip;
 } world;
@@ -45,7 +49,7 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *devices;  // the HID dev
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *sources;
 static NSMutableArray<dispatch_block_t> *later;
 static NSMutableArray<NSNumber *> *iterator;
-static const io_service_t kCover = 1;
+static const io_service_t kCover = 1, kDisplay = 2, kRootDomain = 3;
 
 #pragma mark Preferences and Universal Access
 
@@ -136,8 +140,16 @@ static bool selected(void) { return [sources[@TOUCH_KEYBOARD_ID][(__bridge id)kT
 #pragma mark The registry
 
 static id property(io_registry_entry_t entry, CFStringRef key) {
-    if (entry != kCover) return devices[@(entry)][(__bridge id)key];
-    return !world.probing && [(__bridge NSString *)key isEqual:@"piano-keyboard-attached"] ? @(world.cover) : nil;
+    NSString *k = (__bridge NSString *)key;
+    if (entry == kCover) return !world.probing && [k isEqual:@"piano-keyboard-attached"] ? @(world.cover) : nil;
+    if (entry == kDisplay) {
+        if (world.noDisplayService) return nil;
+        if ([k isEqual:@"piano-display-power"]) return @(!world.displayOff);
+        if ([k isEqual:@"piano-display-power-messages"]) return @YES;
+        return nil;
+    }
+    if (entry == kRootDomain) return nil;
+    return devices[@(entry)][k];
 }
 static CFTypeRef createProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
     (void)a, (void)o;
@@ -149,6 +161,7 @@ static CFTypeRef searchProperty(io_registry_entry_t entry, const io_name_t plane
 }
 static kern_return_t entryID(io_registry_entry_t entry, uint64_t *identifier) { *identifier = entry; return KERN_SUCCESS; }
 static kern_return_t className(io_object_t entry, io_name_t name) { (void)entry; strlcpy(name, "IOHIDDevice", sizeof(io_name_t)); return KERN_SUCCESS; }
+static kern_return_t retainObject(io_object_t entry) { (void)entry; return KERN_SUCCESS; }
 static kern_return_t releaseObject(io_object_t entry) { (void)entry; return KERN_SUCCESS; }
 static io_object_t nextObject(io_iterator_t it) {
     (void)it;
@@ -160,39 +173,109 @@ static io_object_t nextObject(io_iterator_t it) {
 static kern_return_t addInterest(IONotificationPortRef port, io_service_t service, const io_name_t type, IOServiceInterestCallback callback,
                                  void *context, io_object_t *notification) {
     (void)port, (void)type, (void)callback, (void)context;
-    assert(service == kCover);
-    *notification = 2;
+    assert(service == kCover || service == kDisplay || service == kRootDomain);
+    *notification = service + 10;
     return KERN_SUCCESS;
 }
 
-#pragma mark Only the native screen's Tip Switches and one-shot user activity
+#pragma mark Wake HID devices and one-shot user activity
 
-static IOHIDDeviceRef createScreen(CFAllocatorRef allocator, io_service_t service) {
+@interface HostHidDevice : NSObject
+@property io_service_t entry;
+@property (strong) NSDictionary *props;
+@property BOOL isScreen;
+@property BOOL opened;
+@property IOHIDValueCallback valueCallback;
+@property void *valueContext;
+@property IOHIDReportCallback reportCallback;
+@property void *reportContext;
+@end
+@implementation HostHidDevice
+@end
+static NSMutableDictionary<NSNumber *, HostHidDevice *> *openWakeByEntry;
+
+static IOHIDAccessType checkHidAccess(IOHIDRequestType type) {
+    assert(type == kIOHIDRequestTypeListenEvent);
+    return world.denyListenAccess ? kIOHIDAccessTypeDenied : kIOHIDAccessTypeGranted;
+}
+static IOHIDDeviceRef createHidDevice(CFAllocatorRef allocator, io_service_t service) {
     (void)allocator;
-    return (IOHIDDeviceRef)CFBridgingRetain(devices[@(service)]);
+    NSDictionary *props = devices[@(service)];
+    if (!props) return NULL;
+    HostHidDevice *dev = [HostHidDevice new];
+    dev.entry = service;
+    dev.props = props;
+    dev.isScreen = [props[@kIOHIDProductKey] isEqual:@"Piano Touch Screen (native)"] &&
+                   [props[@kIOHIDPrimaryUsagePageKey] isEqual:@13] &&
+                   [props[@kIOHIDPrimaryUsageKey] isEqual:@4];
+    return (IOHIDDeviceRef)CFBridgingRetain(dev);
 }
-static IOReturn openScreen(IOHIDDeviceRef screen, IOOptionBits options) {
-    assert(screen && !options);
-    ++world.screenOpens;
-    return world.denyScreen ? kIOReturnNotPermitted : kIOReturnSuccess;
-}
-static void matchTips(IOHIDDeviceRef screen, CFDictionaryRef matching) {
-    NSDictionary *match = (__bridge NSDictionary *)matching;
-    assert(screen && [match[@kIOHIDElementUsagePageKey] isEqual:@13] && [match[@kIOHIDElementUsageKey] isEqual:@0x42]);
-}
-static void registerTip(IOHIDDeviceRef screen, IOHIDValueCallback callback, void *context) {
-    assert(screen && !context);
-    world.tip = callback;
-}
-static void checkLoop(IOHIDDeviceRef screen, CFRunLoopRef loop, CFStringRef mode) {
-    assert(screen && loop == CFRunLoopGetMain() && CFEqual(mode, kCFRunLoopDefaultMode));
-}
-static IOReturn closeScreen(IOHIDDeviceRef screen, IOOptionBits options) {
-    assert(screen && !options && !world.tip);
-    ++world.screenCloses;
+static IOReturn openHidDevice(IOHIDDeviceRef ref, IOOptionBits options) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    assert(dev && !options);
+    if (dev.isScreen) {
+        ++world.screenOpens;
+        if (world.denyScreen) return kIOReturnNotPermitted;
+        dev.opened = YES;
+        return kIOReturnSuccess;
+    }
+    ++world.wakeOpens;
+    if (world.denyWakeHid) return kIOReturnNotPermitted;
+    dev.opened = YES;
+    ++world.openWakeDevices;
+    openWakeByEntry[@(dev.entry)] = dev;
     return kIOReturnSuccess;
 }
-typedef struct { IOHIDElementCookie cookie; bool down; } HostTip;
+static void matchTips(IOHIDDeviceRef ref, CFDictionaryRef matching) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    NSDictionary *match = (__bridge NSDictionary *)matching;
+    assert(dev && dev.isScreen && [match[@kIOHIDElementUsagePageKey] isEqual:@13] && [match[@kIOHIDElementUsageKey] isEqual:@0x42]);
+}
+static void matchMultiple(IOHIDDeviceRef ref, CFArrayRef multiple) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    NSArray *arr = (__bridge NSArray *)multiple;
+    assert(dev && !dev.isScreen && arr.count > 0);
+}
+static void registerHidValue(IOHIDDeviceRef ref, IOHIDValueCallback callback, void *context) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    assert(dev && !context);
+    if (dev.isScreen) world.tip = callback;
+    else dev.valueCallback = callback;
+}
+static void registerHidReport(IOHIDDeviceRef ref, uint8_t *report, CFIndex reportLength, IOHIDReportCallback callback, void *context) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    assert(dev && !dev.isScreen && report && reportLength >= 21 && !context);
+    dev.reportCallback = callback;
+}
+static void checkLoop(IOHIDDeviceRef ref, CFRunLoopRef loop, CFStringRef mode) {
+    assert(ref && loop == CFRunLoopGetMain() && CFEqual(mode, kCFRunLoopDefaultMode));
+}
+static IOReturn closeHidDevice(IOHIDDeviceRef ref, IOOptionBits options) {
+    HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
+    assert(dev && !options && dev.opened);
+    dev.opened = NO;
+    if (dev.isScreen) {
+        assert(!world.tip);
+        ++world.screenCloses;
+    } else {
+        assert(!dev.valueCallback && !dev.reportCallback);
+        [openWakeByEntry removeObjectForKey:@(dev.entry)];
+        --world.openWakeDevices;
+        ++world.wakeCloses;
+    }
+    return kIOReturnSuccess;
+}
+typedef struct {
+    IOHIDElementCookie cookie;
+    uint32_t page;
+    uint32_t usage;
+    CFIndex value;
+} HostHidValue;
+static CGDirectDisplayID mainDisplayID(void) { return 1; }
+static boolean_t displayIsAsleep(CGDirectDisplayID display) {
+    assert(display == 1);
+    return world.cgDisplayAsleep;
+}
 static uint64_t touchClock(clockid_t clock) {
     assert(clock == CLOCK_MONOTONIC_RAW);
     return world.nowNs;
@@ -317,19 +400,27 @@ static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t
 #define IORegistryEntrySearchCFProperty searchProperty
 #define IORegistryEntryGetRegistryEntryID entryID
 #define IOObjectGetClass className
+#define IOObjectRetain retainObject
 #define IOObjectRelease releaseObject
 #define IOIteratorNext nextObject
 #define IOServiceAddInterestNotification addInterest
-#define IOHIDDeviceCreate createScreen
-#define IOHIDDeviceOpen openScreen
+#define IOHIDCheckAccess checkHidAccess
+#define IOHIDDeviceCreate createHidDevice
+#define IOHIDDeviceOpen openHidDevice
 #define IOHIDDeviceSetInputValueMatching matchTips
-#define IOHIDDeviceRegisterInputValueCallback registerTip
+#define IOHIDDeviceSetInputValueMatchingMultiple matchMultiple
+#define IOHIDDeviceRegisterInputValueCallback registerHidValue
+#define IOHIDDeviceRegisterInputReportCallback registerHidReport
 #define IOHIDDeviceScheduleWithRunLoop checkLoop
 #define IOHIDDeviceUnscheduleFromRunLoop checkLoop
-#define IOHIDDeviceClose closeScreen
-#define IOHIDValueGetElement(value) ((const HostTip *)(value))
-#define IOHIDElementGetCookie(element) ((element)->cookie)
-#define IOHIDValueGetIntegerValue(value) (((const HostTip *)(value))->down)
+#define IOHIDDeviceClose closeHidDevice
+#define IOHIDValueGetElement(v) ((IOHIDElementRef)(v))
+#define IOHIDElementGetCookie(e) (((const HostHidValue *)(e))->cookie)
+#define IOHIDElementGetUsagePage(e) (((const HostHidValue *)(e))->page)
+#define IOHIDElementGetUsage(e) (((const HostHidValue *)(e))->usage)
+#define IOHIDValueGetIntegerValue(v) (((const HostHidValue *)(v))->value)
+#define CGMainDisplayID mainDisplayID
+#define CGDisplayIsAsleep displayIsAsleep
 #define clock_gettime_nsec_np touchClock
 #define IOPMAssertionDeclareUserActivity declareActivity
 #define IOPMAssertionRelease releaseActivity
@@ -346,6 +437,16 @@ static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t
 #include PROGRAM
 #undef main
 #undef dispatch_after
+
+static void clearWakeDevices(void) {
+    for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
+        WakeHidEntry *entry = &gWakeDevices[i];
+        if (!entry->inUse) continue;
+        closeWakeEntry(entry);
+        IOObjectRelease(entry->service);
+        memset(entry, 0, sizeof(*entry));
+    }
+}
 
 #pragma mark What happens
 
@@ -383,6 +484,8 @@ static void closeSystemKeyboard(bool tells) {
 static bool touchKeyboard(void) { return selected() && gTouchKeyboard == OSK_TOUCH_THERE; }
 
 static void endSession(void) {
+    stopWatchingScreen();
+    clearWakeDevices();
     for (HostApplication *app in running.copy)
         if (app.user == world.uid) {
             [devices removeObjectForKey:@(app.device)];
@@ -395,9 +498,14 @@ static void endSession(void) {
 
 // The program starts in a session of this user, as its main does after it has set up its notifications.
 static void begin(uid_t uid) {
+    stopWatchingScreen();
+    clearWakeDevices();
     world.uid = uid;
     gRunning = gLocked = gCoverAttached = gCoverKnown = false;
-    gCoverService = 0;
+    gDisplayOff = gDisplayKnown = gDisplayMarked = false;
+    gCoverService = gCoverInterest = 0;
+    gDisplayService = gDisplayInterest = 0;
+    gRootDomainService = gRootDomainInterest = 0;
     gExternalCount = 0;
     gTouchKeyboard = OSK_TOUCH_ABSENT;
     gTouchDevice = 0;
@@ -408,11 +516,17 @@ static void begin(uid_t uid) {
     gTries = 0, gUnconfirmed = gTryDue = false, gActive = true;
     [iterator addObject:@(kCover)];
     drainCoverIterator(0, false);
+    [iterator addObject:@(kDisplay)];
+    drainDisplayIterator(0);
+    [iterator addObject:@(kRootDomain)];
+    drainRootDomainIterator(0);
     [iterator addObjectsFromArray:devices.allKeys];
     drainHidMatched(0, false);
     readLocked();
+    refreshDisplayOff();
     removeOldMarks();
     gRunning = true;
+    syncWakeDevices();
     startPolicy();
     if (atLoginWindow()) settle(15);
     pump(0.1);
@@ -432,7 +546,7 @@ static void fresh(NSString *name) {
     if (running) endSession();
     world = (typeof(world)){.name = name, .launches = true};
     prefs = [NSMutableDictionary new], writes = [NSMutableArray new], devices = [NSMutableDictionary new], sources = [NSMutableDictionary new];
-    later = [NSMutableArray new], iterator = [NSMutableArray new], running = [NSMutableArray new];
+    later = [NSMutableArray new], iterator = [NSMutableArray new], running = [NSMutableArray new], openWakeByEntry = [NSMutableDictionary new];
     addSource(@PINYIN), addSource(@PINYIN ".ITABC");
     printf("  %s\n", name.UTF8String);
 }
@@ -440,10 +554,35 @@ static void fresh(NSString *name) {
 #pragma mark The tests
 
 static void tip(unsigned cookie, bool down, unsigned ms) {
-    HostTip value = {cookie, down};
-    world.nowNs = ms * NSEC_PER_MSEC;
+    HostHidValue value = {cookie, kHIDPage_Digitizer, kHIDUsage_Dig_TipSwitch, down};
+    world.nowNs = (uint64_t)ms * NSEC_PER_MSEC;
     assert(world.tip);
     world.tip(NULL, kIOReturnSuccess, gScreen, (IOHIDValueRef)&value);
+}
+
+static void setDisplayPower(bool on) {
+    world.displayOff = !on;
+    displayInterestCallback(NULL, kDisplay, kIOMessageServicePropertyChange, NULL);
+}
+
+static void hidInput(io_service_t entry, uint32_t page, uint32_t usage, CFIndex val, unsigned ms) {
+    HostHidDevice *dev = openWakeByEntry[@(entry)];
+    assert(dev && dev.valueCallback);
+    HostHidValue value = {1, page, usage, val};
+    world.nowNs = (uint64_t)ms * NSEC_PER_MSEC;
+    dev.valueCallback(NULL, kIOReturnSuccess, (__bridge void *)dev, (IOHIDValueRef)&value);
+}
+
+static void mtReport(io_service_t entry, const uint8_t *bytes, CFIndex length, unsigned ms) {
+    HostHidDevice *dev = openWakeByEntry[@(entry)];
+    assert(dev && dev.reportCallback);
+    world.nowNs = (uint64_t)ms * NSEC_PER_MSEC;
+    dev.reportCallback(NULL, kIOReturnSuccess, (__bridge void *)dev, kIOHIDReportTypeInput, bytes[0], (uint8_t *)bytes, length);
+}
+
+static void rootUserActive(unsigned ms) {
+    world.nowNs = (uint64_t)ms * NSEC_PER_MSEC;
+    rootDomainCallback(NULL, kRootDomain, PM_REQUEST_USER_ACTIVE, NULL);
 }
 
 static void testTouchWake(void) {
@@ -504,6 +643,105 @@ static void testTouchWake(void) {
     assert(world.declarations == 2 && !later.count);
     deviceGoes(25);
     assert(world.screenCloses == 1 && !world.tip);
+}
+
+static void testInputWake(void) {
+    NSDictionary *coverKeyboard = @{@kIOHIDProductKey: @"Piano Keyboard Cover", @kIOHIDTransportKey: @"I2C",
+                                    @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6};
+    NSDictionary *coverTouchpad = @{@kIOHIDProductKey: @"Piano Keyboard Touchpad", @kIOHIDTransportKey: @"I2C",
+                                    @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @2};
+    NSDictionary *coverMt = @{@kIOHIDProductKey: @"Piano Keyboard Cover Multitouch", @kIOHIDTransportKey: @"I2C",
+                              @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @2};
+    NSDictionary *buttons = @{@kIOHIDProductKey: @"Piano Buttons", @kIOHIDTransportKey: @"SPMI",
+                              @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @12, @kIOHIDPrimaryUsageKey: @1};
+    NSDictionary *usbMouse = @{@kIOHIDProductKey: @"USB Mouse", @kIOHIDTransportKey: @"USB",
+                               @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @2};
+
+    fresh(@"display-off wake from magnetic cover keyboard, trackpad, multitouch and power key (W-369)");
+    devices[@30] = coverKeyboard;
+    devices[@31] = coverTouchpad;
+    devices[@32] = coverMt;
+    devices[@33] = buttons;
+    devices[@34] = usbMouse;
+    begin(501);
+    // Zero-overhead gating: unlocked lit desktop keeps all keyboard, pointer and button HID devices closed.
+    assert(world.openWakeDevices == 0 && world.wakeOpens == 0 && !world.declarations);
+    rootUserActive(100);
+    assert(!world.declarations);
+
+    // Entering display-off (even before lock) arms wake listeners immediately.
+    setDisplayPower(false);
+    assert(gDisplayOff && world.openWakeDevices == 5 && world.wakeOpens == 5);
+    // Array usage 0 (key release) and value 0 (key lift) never wake.
+    hidInput(30, kHIDPage_KeyboardOrKeypad, 0, 1, 200);
+    hidInput(30, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardA, 0, 210);
+    assert(!world.declarations);
+    // Cover key press wakes immediately, throttled >= 1.0 s across all inputs.
+    hidInput(30, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardA, 1, 300);
+    assert(world.declarations == 1 && world.releases == 1);
+    hidInput(31, kHIDPage_GenericDesktop, kHIDUsage_GD_X, 8, 1299);
+    assert(world.declarations == 1);
+    // Cover touchpad movement wakes after cooldown.
+    hidInput(31, kHIDPage_GenericDesktop, kHIDUsage_GD_X, 8, 1300);
+    assert(world.declarations == 2 && world.releases == 2);
+    // Cover 2-finger multitouch frame (MtHid.h report 0x02, finger state 3 = start) wakes.
+    uint8_t mt[21] = {0x02, 0x00, 0, 0, 0, 0, 0, 0x03, 0x31, 0, 0, 0};
+    mt[15] = (uint8_t)(7u << 5);  // lift alone does not wake
+    mtReport(32, mt, sizeof(mt), 2300);
+    assert(world.declarations == 2);
+    mt[15] = (uint8_t)(3u << 5);  // start wakes
+    mtReport(32, mt, sizeof(mt), 2300);
+    assert(world.declarations == 3 && world.releases == 3);
+    // Consumer Power button press wakes when dark; release does not.
+    hidInput(33, kHIDPage_Consumer, kHIDUsage_Csmr_Power, 0, 3300);
+    assert(world.declarations == 3);
+    hidInput(33, kHIDPage_Consumer, kHIDUsage_Csmr_Power, 1, 3300);
+    assert(world.declarations == 4 && world.releases == 4);
+    // PianoPolicy short power-key press / cover-open via IOPMrootDomain kIOPMMessageRequestUserActive wakes when dark.
+    rootUserActive(4300);
+    assert(world.declarations == 5 && world.releases == 5);
+
+    // Once the unlocked display turns back on, all wake HID devices close again (zero typing overhead).
+    setDisplayPower(true);
+    assert(!gDisplayOff && world.openWakeDevices == 0 && world.wakeCloses == 5);
+
+    // While locked with the display ON: keyboard and pointer wake (Aerial / idle prompt), but Power button does NOT
+    // declare user activity so pressing Power on a lit lock screen can still put the display to sleep.
+    setLocked(true);
+    assert(world.openWakeDevices == 5);
+    hidInput(33, kHIDPage_Consumer, kHIDUsage_Csmr_Power, 1, 5300);
+    rootUserActive(5300);
+    assert(world.declarations == 5);
+    hidInput(34, kHIDPage_Button, 1, 1, 5300);
+    assert(world.declarations == 6 && world.releases == 6);
+
+    // Inactive background session closes wake devices and ignores root-domain wake messages.
+    setDisplayPower(false);
+    sessionActive(false);
+    assert(world.openWakeDevices == 0);
+    rootUserActive(6300);
+    assert(world.declarations == 6);
+    sessionActive(true);
+    assert(world.openWakeDevices == 5);
+    deviceGoes(32);
+    assert(world.openWakeDevices == 4);
+    setDisplayPower(true);
+    setLocked(false);
+    assert(world.openWakeDevices == 0);
+
+    fresh(@"unentitled fallback skips keyboard IOHIDDeviceOpen without prompting TCC while pointer and root-domain still wake");
+    world.denyListenAccess = true;
+    world.displayOff = true;
+    devices[@40] = coverKeyboard;
+    devices[@41] = coverTouchpad;
+    devices[@42] = buttons;
+    begin(0);
+    // Keyboard (40) is skipped cleanly; touchpad (41) and buttons (42) open without Input Monitoring.
+    assert(world.openWakeDevices == 2 && !openWakeByEntry[@40] && openWakeByEntry[@41] && openWakeByEntry[@42]);
+    rootUserActive(0);
+    assert(world.declarations == 1 && world.releases == 1);
+    hidInput(41, kHIDPage_GenericDesktop, kHIDUsage_GD_Y, -4, 1000);
+    assert(world.declarations == 2 && world.releases == 2);
 }
 
 static NSDictionary *bluetoothKeyboard(void) {
@@ -925,6 +1163,7 @@ int main(void) {
         testTwoUsers();
         testOldMarks();
         testTouchWake();
+        testInputWake();
         puts("osk daemon PASS");
     }
 }

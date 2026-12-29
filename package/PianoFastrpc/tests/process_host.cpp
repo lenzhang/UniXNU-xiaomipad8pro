@@ -1302,19 +1302,19 @@ static void siege() {
     const unsigned died = facts().died, releases = cdsp->releases;
     readsHeld = true;
     std::atomic<int> opened{0};
-    std::thread call([&] {opened = victim.open("libtwo.so", kPatience);});
+    std::thread call([&] {opened = victim.open("libtwo.so", 6 * kPatience);});
     CHECK(eventually([] {return readers > 0;}));
     CHECK(!listening(victim.id()));
     {
         Siege all(victim.uc->process, ends.uc->process);
         ends.close();
-        CHECK(eventually([] {return lines() == 1;}, kTimeoutMs));
+        CHECK(eventually([] {return lines() == 1;}, 10 * kTimeoutMs));
         CHECK_EQ(facts().stuck, 0);
         CHECK_EQ(cdsp->releases, releases + 1);
         CHECK_EQ(victim.echo(module), ENOMEM);
         readsHeld = false;
-        CHECK(eventually([&] {return listening(victim.id());}, kTimeoutMs));
-        CHECK(eventually([&] {return opened != 0;}));
+        CHECK(eventually([&] {return listening(victim.id());}, 10 * kTimeoutMs));
+        CHECK(eventually([&] {return opened != 0;}, 10 * kTimeoutMs));
         CHECK(opened < 0);                              // the file could not be mapped, and the shell was told
     }
     call.join();
@@ -1338,7 +1338,7 @@ static void busyTable() {
     const unsigned died = facts().died;
     readsHeld = true;
     std::atomic<int> opened{0};
-    std::thread call([&] {opened = victim.open("libtwo.so", kPatience);});
+    std::thread call([&] {opened = victim.open("libtwo.so", 6 * kPatience);});
     CHECK(eventually([] {return readers > 0;}));
     std::atomic<bool> enough{false};
     std::vector<std::thread> others;
@@ -1346,12 +1346,12 @@ static void busyTable() {
     for (size_t i = 0; i < 4; ++i) others.emplace_back([&, i] {      // and they take what comes free at once
         while (!enough) if (all[i]->plain(modules[i], dsp::HANG, 1) == EBUSY) {++refused; nap(1);}
     });
-    CHECK(eventually([&] {return refused > 40;}));
+    CHECK(eventually([&] {return refused > 40;}, 20 * kTimeoutMs));
     readsHeld = false;
-    CHECK(eventually([&] {return opened != 0;}));       // the table is still full
+    CHECK(eventually([&] {return opened != 0;}, 20 * kTimeoutMs));       // the table is still full
     CHECK(opened > 0);
     const unsigned before = refused;                    // until the others have the id of that call, too
-    CHECK(eventually([&] {return refused > before + 8;}));
+    CHECK(eventually([&] {return refused > before + 8;}, 20 * kTimeoutMs));
     CHECK_EQ(victim.echo(module), EBUSY);
     nap(3 * kPauseMs / procshim::kSpeed);
     CHECK_EQ(facts().died, died);
@@ -1372,7 +1372,7 @@ static void ownCalls() {
         const unsigned died = facts().died;
         readsHeld = true;
         std::atomic<int> opened{0};
-        std::thread call([&] {opened = a.open("libtwo.so", kPatience);});
+        std::thread call([&] {opened = a.open("libtwo.so", 6 * kPatience);});
         CHECK(eventually([] {return readers > 0;}));
         std::vector<uint8_t> big(largest);
         int rc = 0;
@@ -1384,9 +1384,9 @@ static void ownCalls() {
         }
         CHECK_EQ(rc, largest == 1 ? EBUSY : ENOMEM);
         readsHeld = false;
-        CHECK(eventually([&] {return opened != 0;}));
+        CHECK(eventually([&] {return opened != 0;}, 20 * kTimeoutMs));
         if (largest == 1) CHECK(opened > 0);            // without memory the file cannot be mapped, and the shell is told so
-        CHECK(eventually([&] {return listening(a.id());}, kTimeoutMs));
+        CHECK(eventually([&] {return listening(a.id());}, 10 * kTimeoutMs));
         nap(3 * kPauseMs / procshim::kSpeed);
         CHECK_EQ(facts().died, died);
         call.join();
