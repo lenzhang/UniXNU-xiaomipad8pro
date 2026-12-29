@@ -56,6 +56,6 @@ C = 'extern "C" '
     + section(C + 'int piano_video_native_output_arm(', C + 'int piano_video_native_drain(')
     + section(C + 'int piano_video_native_close(', '// ------'))
 mdt = build / 'vboot_mdt.o'
-subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', *checks, '-c',
-                video / 'QcomMdt.c', '-o', mdt], check=True)
+subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', *checks, '-I', video.parent / 'PianoPower', '-c',
+                video.parent / 'PianoPower/QcomMdt.c', '-o', mdt], check=True)
 run('vboot_native', mdt)

@@ -21,18 +21,14 @@ tail -1 "$O/host-tests.log"
 python3 "$D/package/PianoAuto/tests/run-host-tests.py" --only c --only kernel > "$O/host-tests-auto.log" 2>&1 \
   || { tail -20 "$O/host-tests-auto.log" >&2; echo "Error: PianoAuto host tests failed" >&2; exit 1; }
 tail -1 "$O/host-tests-auto.log"
-# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
-for f in FatVolume.c FatVolume.h; do
-  probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
-    || { echo "Error: package/PianoSensors/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
-done
+# FatVolume.{c,h} is compiled straight from PianoPower; SmmuStream.h stays verified against PianoDwc3.
 probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3/SmmuStream.h" 's/namespace pianosensors/namespace pianousb/' \
   || { echo "Error: package/PianoSensors/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoSensors "$P/PianoSensors.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/SensorsRpc.c" "$P/SensorsArena.c" "$P/SensorsPack.c" "$P/SensorsSsc.c" "$P/SensorsPb.c" "$P/SensorsClient.c" "$P/SensorsGuard.c" \
-  "$P/SensorsPolicy.c" "$P/SensorsFixed.c" "$P/SensorsOrient.c" "$P/SensorsLoad.c" "$P/FatVolume.c" "$P/SensorsStream.c" "$P/SensorsAddon.c" \
+  "$P/SensorsPolicy.c" "$P/SensorsFixed.c" "$P/SensorsOrient.c" "$P/SensorsLoad.c" "$D/package/PianoPower/FatVolume.c" "$P/SensorsStream.c" "$P/SensorsAddon.c" \
   "$P/SensorsExtra.c" \
-  "$D/package/PianoAuto/AutoStream.c" "$D/package/PianoAuto/AutoLight.c" -I "$P" -I "$D/package/PianoAuto" \
+  "$D/package/PianoAuto/AutoStream.c" "$D/package/PianoAuto/AutoLight.c" -I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoAuto" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # Leave room on the 16 KiB thread stack for the storage and kernel frames below the optional ext4 preload.
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoSensors.o" __ZN12PianoSensors3runEv --max 10240 --brief >&2

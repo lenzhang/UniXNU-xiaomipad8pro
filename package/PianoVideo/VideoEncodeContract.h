@@ -301,12 +301,13 @@ public:
     while (at < bytes && !annexB[at]) ++at;
     if (at < 2 || at == bytes || annexB[at++] != 1) return {};
 
-    Nal kept[MaxNals];
+    Nal *kept = keptScratch;
     unsigned count = 0, keptCount = 0;
     uint32_t total = 0, previousMb = 0;
     bool havePicture = false;
     avc::Picture first;
-    avc::Config incoming;
+    avc::Config &incoming = incomingScratch;
+    incoming = {};
 
     for (;;) {
       const uint32_t start = at;
@@ -402,6 +403,8 @@ public:
   }
 
 private:
+  Nal keptScratch[MaxNals]{};
+  avc::Config incomingScratch{};
   static bool validSei(const uint8_t *p, uint32_t n)
   {
     avc::Bits bits{p + 1, n - 1};

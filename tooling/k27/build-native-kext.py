@@ -132,7 +132,8 @@ for source in args.sources:
         command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
     command += ['-Wall', '-Wextra', '-Werror', '-Wformat', '-Werror=format',
                 '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
-                '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+                '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers',
+                '-Wframe-larger-than=2048']
     command += args.extra_flags
     for glob, flag in args.extra_flag_for:
         if fnmatch.fnmatch(source.name, glob):

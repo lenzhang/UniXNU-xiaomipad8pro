@@ -118,7 +118,7 @@ for test in amp_bus_host duplex_timing_model_host audio_glink_spkprot_stress_hos
 done
 
 # Match build-esp.py's FAT32 image with 4096-byte sectors, one per cluster.
-"${C[@]}" "$P/tests/preset_host.c" "$P/AudioPreset.c" "${amps[@]}" "$P/FatVolume.c" -o "$build_dir/preset_host"
+"${C[@]}" -I "$P/../PianoPower" "$P/tests/preset_host.c" "$P/AudioPreset.c" "${amps[@]}" "$P/../PianoPower/FatVolume.c" -o "$build_dir/preset_host"
 if command -v mformat >/dev/null && command -v mmd >/dev/null && command -v mcopy >/dev/null; then
   mkdir "$temp_dir/esp"
   "$build_dir/preset_host" --write "$temp_dir/esp"

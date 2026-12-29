@@ -99,7 +99,7 @@ RTC_SANITIZERS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit
 "$T/critical_host" || { echo "Error: PianoPower critical battery host tests failed" >&2; exit 1; }
 "$T/battery_host" || { echo "Error: PianoPower battery host tests failed" >&2; exit 1; }
 # Reserve and emergency delivery through the worker, publisher and kernel patch fragments.
-nice -n 19 python3 -B "$D/package/PianoSleep/tests/reserve/host.py"
+nice -n 19 python3 -B "$D/package/PianoPower/tests/sleep/reserve/host.py"
 # ChargerData's reasons from the real policy, the root domain's AC adaptor mirror and the external power's debounce (ChargerData.h,
 # AcDebounce.c: piano-power-ps-acsync / piano-power-ps-acdebounce), under ASan/UBSan
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -c "$P/AcDebounce.c" -o "$T/AcDebounce_san.o"

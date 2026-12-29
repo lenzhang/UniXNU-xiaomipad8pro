@@ -27,7 +27,7 @@ struct EncoderSession {
   enc::Geometry geometry;
   uint32_t sid = 0;
   uint64_t serial = 0;
-  uint8_t *raw = nullptr, *annexB = nullptr, *sampleData = nullptr, *fragmentData = nullptr;
+  uint8_t *raw = nullptr, *annexB = nullptr, *sampleData = nullptr, *fragmentData = nullptr, *codecConfig = nullptr;
   Plist *samplePlist = nullptr;
   enc::AvcFraming avc;
   enc::HevcFraming *hevc = nullptr;
@@ -175,6 +175,7 @@ struct EncoderSession {
     if (!annexB) annexB = static_cast<uint8_t *>(IOMalloc(geometry.bitstreamBytes));
     if (!sampleData) sampleData = static_cast<uint8_t *>(IOMalloc(sampleCapacity()));
     if (!fragmentData) fragmentData = static_cast<uint8_t *>(IOMalloc(MessageLimit));
+    if (!codecConfig) codecConfig = static_cast<uint8_t *>(IOMalloc(enc::HevcFraming::MaxHvcC));
     if (!samplePlist) samplePlist = new Plist();
     if (isHevc()) {
       if (!hevc) hevc = new enc::HevcFraming();
@@ -182,7 +183,7 @@ struct EncoderSession {
         hevc->expectAutoLevel(settings.profile, settings.fps, geometry);
       }
     } else avc.expect(settings.profile, settings.level, geometry);
-    return raw && annexB && sampleData && fragmentData && samplePlist && (!isHevc() || hevc);
+    return raw && annexB && sampleData && fragmentData && codecConfig && samplePlist && (!isHevc() || hevc);
   }
   void freeBuffers() {
     if (input.pin) {
@@ -193,9 +194,10 @@ struct EncoderSession {
     if (annexB) IOFree(annexB, geometry.bitstreamBytes);
     if (sampleData) IOFree(sampleData, sampleCapacity());
     if (fragmentData) IOFree(fragmentData, MessageLimit);
+    if (codecConfig) IOFree(codecConfig, enc::HevcFraming::MaxHvcC);
     delete samplePlist;
     delete hevc;
-    raw = annexB = sampleData = fragmentData = nullptr;
+    raw = annexB = sampleData = fragmentData = codecConfig = nullptr;
     samplePlist = nullptr;
     hevc = nullptr;
   }
@@ -566,9 +568,9 @@ struct EncoderSession {
       samplePlist->reset();
       const uint32_t n = hevc ?
         sample(sampleData, HevcSampleCapacity, *hevc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame, color) :
+               geometry.width, geometry.height, f.forceKeyFrame, color, codecConfig) :
         sample(sampleData, SampleCapacity, avc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame, color);
+               geometry.width, geometry.height, f.forceKeyFrame, color, codecConfig);
       IOLockLock(lock);
       if (!n) malfunction("sample", 0, bytes);
       if (!abandon) emit(f, n && !invalid ? 0 : Malfunction, invalid ? 0 : n);
@@ -821,12 +823,18 @@ int propertyRequest(EncoderSession &s, const Message &m)
     commit = advertised = pixelAttributes(s, staged.tenBit);
     if (!advertised) error = Malfunction;
   }
-  uint8_t bytes[3072];
-  Writer w(bytes, sizeof bytes);
+  struct ReplyBuf { uint8_t data[3072]; };
+  auto *buf = new ReplyBuf();
+  if (!buf) {
+    delete p;
+    return Malfunction;
+  }
+  Writer w(buf->data, sizeof buf->data);
   w.header(type, FlagReply, s.uuid, m.h.request);
   w.s32(cc(",err"), error);
   if (p && !error) w.plist(key, *p, root);
-  const bool sent = s.send(w, bytes);
+  const bool sent = s.send(w, buf->data);
+  delete buf;
   // Once Epba is sent, keep the native settings coherent with it even if
   // the property reply could not be queued.
   if (commit && (sent || advertised)) {

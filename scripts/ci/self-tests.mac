@@ -13,7 +13,7 @@ package/PianoMicNS/tests/plugin_host.c  # Apple's toolchain (xcrun, arm64 Mach-O
 package/PianoMicNS/tests/plugin_io_host.c  # macOS headers and frameworks
 package/PianoMicNS/tests/run-micns-host.sh  # macOS headers and frameworks
 package/PianoPower/tests/run-battery-health-host.sh  # macOS headers and frameworks
-package/PianoSleep/tests/test-m2-sleep-args.py  # an old commit's file: the build machine has only the job's tree
+package/PianoPower/tests/sleep/test-m2-sleep-args.py  # an old commit's file: the build machine has only the job's tree
 package/PianoThermal/tests/test_thermal_stall.py  # arm64 code
 package/PianoWifi/tests/apple80211_host.cpp  # macOS headers and frameworks
 package/SoftwareAES/tests/aes_descriptor_host.cpp  # macOS headers and frameworks

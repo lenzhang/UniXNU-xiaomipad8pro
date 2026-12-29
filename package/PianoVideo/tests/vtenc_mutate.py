@@ -54,14 +54,14 @@ def main():
         shutil.copytree(VIDEO.parent / 'common', work / 'common')
         subprocess.run([sys.executable, ROOT / 'tooling/firmware/make-fwset-header.py', '--out-dir', gen], check=True)
         objects = []
-        for source in (gen / 'PianoFwSets.c', video / 'QcomMdt.c'):
+        for source in (gen / 'PianoFwSets.c', VIDEO.parent / 'PianoPower/QcomMdt.c'):
             objects.append(work / (source.stem + '.o'))
-            subprocess.run([os.getenv('CC', 'cc'), '-std=c11', *FLAGS, '-I', gen, '-c', source, '-o', objects[-1]],
+            subprocess.run([os.getenv('CC', 'cc'), '-std=c11', *FLAGS, '-I', gen, '-I', VIDEO.parent / 'PianoPower', '-c', source, '-o', objects[-1]],
                            check=True)
 
         def run(test, label, expected=None):
             binary = work / test
-            subprocess.run([os.getenv('CXX', 'c++'), '-std=c++20', *FLAGS, '-I', video, '-I', video / 'vt',
+            subprocess.run([os.getenv('CXX', 'c++'), '-std=c++20', *FLAGS, '-I', video, '-I', VIDEO.parent / 'PianoPower', '-I', video / 'vt',
                             '-I', VIDEO.parent / 'include', '-I', gen, video / 'tests' / (test + '.cpp'),
                             *objects, '-o', binary], check=True)
             result = subprocess.run([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,

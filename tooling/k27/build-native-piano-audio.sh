@@ -45,11 +45,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 bash "$P/tests/run-dp-sound-host.sh"   # the external display's sound, with PianoDp's half of it
-# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
-for f in FatVolume.c FatVolume.h; do
-  probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
-    || { echo "Error: package/PianoAudio/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
-done
+# FatVolume.{c,h} is compiled straight from PianoPower; SmmuStream.h stays verified against PianoDwc3.
 probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3/SmmuStream.h" 's/namespace pianoaudio/namespace pianousb/' \
   || { echo "Error: package/PianoAudio/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared run-time firmware loader (docs/kc-space.md 6)
@@ -149,9 +145,9 @@ python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P/AudioDsp.cpp" "$P/AudioBoard.cpp" "$P/PianoAudioDevice.cpp" "$P/PianoAudioDisplay.cpp" "$P/PianoAudioTap.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" "$P/PianoGpr.c" "$P/PianoAudioReach.c" "$P/AudioSequence.c" "$P/AudioDisplay.c" "$P/Fs19xx.c" "$P/AudioSha256.c" \
-  "$P/AudioSafety.c" "$P/AudioDspLink.c" "$P/AudioPcm.c" "$P/AudioAmps.c" "$P/AudioSession.c" "$P/AudioPreset.c" "$P/FatVolume.c" \
+  "$P/AudioSafety.c" "$P/AudioDspLink.c" "$P/AudioPcm.c" "$P/AudioAmps.c" "$P/AudioSession.c" "$P/AudioPreset.c" "$D/package/PianoPower/FatVolume.c" \
   "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "$P/AudioTxMacro.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
-  "$O/gen/PianoAudioFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
+  "$O/gen/PianoAudioFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/PianoPower" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # PianoPower, NativeUfs and PianoA830 are listed before PianoAudio. The KC link resolves their imports by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \

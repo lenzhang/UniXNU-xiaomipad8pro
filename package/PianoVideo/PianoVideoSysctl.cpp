@@ -171,9 +171,14 @@ int vtTimingHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 int latencyHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  char text[2560]; // 8 rows, 12 full-width counts per row and their labels
-  piano_video_latency_report(text, sizeof text);
-  return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
+  constexpr size_t size = 2560; // 8 rows, 12 full-width counts per row and their labels
+  if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
+  auto *text = static_cast<char *>(IOMallocData(size));
+  if (!text) return ENOMEM;
+  piano_video_latency_report(text, size);
+  const int rc = SYSCTL_OUT(req, text, strnlen(text, size) + 1);
+  IOFreeData(text, size);
+  return rc;
 }
 extern "C" void piano_video_completion_report(char *, unsigned long);
 int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)

@@ -843,7 +843,7 @@ constexpr uint32_t SamplePrefix = 120; // sbuf + stia, nsmp, ssiz and sdat heade
 constexpr uint32_t SampleCapacity = enc::AvcFraming::MaxAvcc + 8192;
 constexpr uint32_t HevcSampleCapacity = enc::HevcFraming::MaxHvcc + 8192;
 
-inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payload, uint32_t codec,
+__attribute__((noinline)) inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payload, uint32_t codec,
                             const uint8_t *config, uint32_t configBytes, Time pts, Time dur, Plist &p,
                             uint32_t width, uint32_t height, const ColorNames &color)
 {
@@ -934,25 +934,25 @@ inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payloa
 
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::AvcFraming &avc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
-                       uint32_t width, uint32_t height, bool requireSync = false, const ColorNames &color = {})
+                       uint32_t width, uint32_t height, bool requireSync, const ColorNames &color,
+                       uint8_t *config)
 {
-  if (cap < SamplePrefix) return 0;
+  if (cap < SamplePrefix || !config) return 0;
   const auto payload = avc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
-  uint8_t config[enc::AvcFraming::MaxAvcC];
-  const auto n = avc.writeAvcC(config, sizeof config);
+  const auto n = avc.writeAvcC(config, enc::AvcFraming::MaxAvcC);
   return writeSample(out, cap, payload, cc("avc1"), config, n, pts, dur, p, width, height, color);
 }
 
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::HevcFraming &hevc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
-                       uint32_t width, uint32_t height, bool requireSync = false, const ColorNames &color = {})
+                       uint32_t width, uint32_t height, bool requireSync, const ColorNames &color,
+                       uint8_t *config)
 {
-  if (cap < SamplePrefix) return 0;
+  if (cap < SamplePrefix || !config) return 0;
   const auto payload = hevc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
-  uint8_t config[enc::HevcFraming::MaxHvcC];
-  const auto n = hevc.writeHvcC(config, sizeof config);
+  const auto n = hevc.writeHvcC(config, enc::HevcFraming::MaxHvcC);
   return writeSample(out, cap, payload, cc("hvc1"), config, n, pts, dur, p, width, height, color);
 }
 

@@ -48,9 +48,10 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
 POWER = PKG.parent / 'PianoPower'
+POWER = PKG.parent / 'PianoPower'
 AUTO = PKG.parent / 'PianoAuto'   # AutoStream.c, AutoLight.c: the streams' off/on lifecycle and the light chain (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
-            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c', 'SensorsExtra.c')
+            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'SensorsStream.c', 'SensorsAddon.c', 'SensorsExtra.c')
 INCLUDE = PKG.parent / 'include'   # PianoAdspContract.h
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
@@ -136,7 +137,7 @@ def hid_tests(out):
 def extra_tests(out):
     sources = [PKG / f'Sensors{name}.c' for name in ('Extra', 'Pb', 'Ssc', 'Fixed', 'Stream', 'Policy', 'Orient')]
     sources += [AUTO / 'AutoStream.c', AUTO / 'AutoLight.c']
-    includes = ['-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]
+    includes = ['-I', str(PKG), '-I', str(POWER), '-I', str(INCLUDE), '-I', str(AUTO)]
     objects = []
     for source in sources:
         obj = out / (source.stem + '-extra.o')
@@ -400,10 +401,10 @@ def main():
         if 'load' in want:
             image = esp_image(out, pack)
             if image:
-                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')]), image)
+                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c']), image)
         if 'addon' in want:
             addon = addon_checks(pack, scratch)
-            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')], ['-lz']),
+            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c'], ['-lz']),
                 addon, pack)
         if 'kernel' in want:
             # the kernel's constraints: no C library, no floating point registers (AArch64 -mgeneral-regs-only)

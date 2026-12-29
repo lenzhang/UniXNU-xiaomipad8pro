@@ -40,9 +40,9 @@ checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
     '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 cc, cxx = os.environ.get('CC', 'cc'), os.environ.get('CXX', 'c++')
 mdt = build / 'core_restart_mdt.o'
-subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *checks, '-c', video / 'QcomMdt.c', '-o', mdt], check=True)
+subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *checks, '-I', video.parent / 'PianoPower', '-c', video.parent / 'PianoPower/QcomMdt.c', '-o', mdt], check=True)
 binary = build / 'core_restart_host'
-subprocess.run([cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks, '-I', video, '-I', tests, '-I', video.parent / 'include',
+subprocess.run([cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks, '-I', video, '-I', video.parent / 'PianoPower', '-I', tests, '-I', video.parent / 'include',
                 '-I', build, '-I', build / 'gen', tests / 'core_restart_host.cpp', mdt, build / 'PianoFwSets.o', '-o', binary],
                check=True)
 subprocess.run([binary], check=True, env={**os.environ, 'VIDEO_HOST_FW': ''})

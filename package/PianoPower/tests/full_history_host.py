@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as temp:
     driver = power / 'PianoPower.cpp'
     if len(sys.argv) == 1 and 'struct ChargeHistory {' in driver.read_text():
         paths = ('package/PianoPower/PianoPower.cpp', 'package/PianoPower/tests/portcharge_source.py',
-                 'package/PianoPower/tests/portcharge_host.cpp', 'package/PianoSleep/tests/wake_host.py')
+                 'package/PianoPower/tests/portcharge_host.cpp', 'package/PianoPower/tests/sleep/wake_host.py')
         for path in paths:
             (t / path).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(root / path, t / path)
