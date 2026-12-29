@@ -56,8 +56,8 @@
 "boot-manifest-hash" = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
 ["adt"."chosen"."asmb"."u64"]
-# SIP bits as the VM boots (MACOS_LP_SIP0=0x2).
-"lp-sip0" = 2
+# Bit 0 lets sysextd accept the ad-hoc PianoCamera extension. Keep bit 1 for unrestricted FS.
+"lp-sip0" = 3
 
 ["adt"."chosen"."asmb"."u32"]
 "lp-sip1" = 1

@@ -74,7 +74,8 @@
 "mac-address-wifi0" = "025049414e01"
 
 ["adt"."chosen"."asmb"."u64"]
-"lp-sip0" = 2
+# Bit 0 lets sysextd accept the ad-hoc PianoCamera extension. Keep bit 1 for unrestricted FS.
+"lp-sip0" = 3
 
 ["adt"."chosen"."asmb"."u32"]
 "lp-sip1" = 1
