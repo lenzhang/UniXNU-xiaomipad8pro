@@ -599,7 +599,9 @@ void PianoDp::portPass(void *context, const PianoPortDisplay *port)
 
 void PianoDp::runSurvey(bool full)
 {
-  Survey s;
+  // The snapshot of every block and the reports' own buffers are over 3 KiB together: the snapshot is not on the kernel stack.
+  Survey *snapshot = new Survey;
+  Survey &s = *snapshot;
   survey(s, surveyLoad, gArgs.hwGatedAhb);
   if (full) {
     reportGate(s);
@@ -618,6 +620,7 @@ void PianoDp::runSurvey(bool full)
   }
   note("%s: %u MMIO loads, 0 stores; %u pages mapped, %u map failures", full ? "survey done" : "re-read done", s.loads, gPageCount,
        gMapFailures);
+  delete snapshot;
   unmapAll();
 }
 

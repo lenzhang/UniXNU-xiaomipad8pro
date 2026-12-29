@@ -489,10 +489,13 @@ void scmGicLog(bool baseline, const Sm8750SmcResult *r) {
     const PianoCdspGicLine line = {cpu, daif, pmr, hppir1, baseline ? 0 : r->interrupted, baseline ? 0 : r->calls,
                                    baseline ? 0 : r->session, baseline ? 0 : r->resume_min_us,
                                    baseline ? 0 : r->resume_max_us};
-    char text[PIANO_CDSP_GIC_REPORT_MAX];
-    if (baseline) piano_cdsp_gic_baseline_format(text, sizeof text, &line, &snapshot);
-    else piano_cdsp_gic_format(text, sizeof text, &line, &snapshot);
+    // The report is longer than a kernel stack frame may be (2 KiB, build-native-kext.py).
+    char *text = static_cast<char *>(IOMallocData(PIANO_CDSP_GIC_REPORT_MAX));
+    if (!text) return;
+    if (baseline) piano_cdsp_gic_baseline_format(text, PIANO_CDSP_GIC_REPORT_MAX, &line, &snapshot);
+    else piano_cdsp_gic_format(text, PIANO_CDSP_GIC_REPORT_MAX, &line, &snapshot);
     sayLines(text);
+    IOFreeData(text, PIANO_CDSP_GIC_REPORT_MAX);
 }
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
     if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {

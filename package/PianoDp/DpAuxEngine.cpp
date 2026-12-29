@@ -588,7 +588,8 @@ void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
     obs_.emit(line.text);
   }
   const size_t count = result.edid.modeCount <= EdidInfo::kMaxModes ? result.edid.modeCount : EdidInfo::kMaxModes;
-  DpModeVerdict verdicts[EdidInfo::kMaxModes]{};
+  // Beside the mode table that is built for them, the verdicts are too large for a kernel stack frame.
+  DpModeVerdict *verdicts = new DpModeVerdict[EdidInfo::kMaxModes]{};
   size_t admitted = 0;
   if (trained && validDpLink(link)) {
     // Admitted means offered on the best link the port and sink have, which is what the mode list is built from.
@@ -619,6 +620,7 @@ void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
     formatEdidModeLine(line, ctx, i, count, result.edid, result.edid.modes[i], int(i) == firstDtd, verdicts[i]);
     obs_.emit(line.text);
   }
+  delete[] verdicts;
 }
 
 void DpAuxEngine::emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action)
