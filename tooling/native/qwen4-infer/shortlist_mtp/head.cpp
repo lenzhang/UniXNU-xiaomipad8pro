@@ -21,25 +21,30 @@ bool better(Prediction a, Prediction b) {
     return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
 }
 
-template<class Visit>
-std::vector<Prediction> top_k(std::size_t count, Visit visit) {
-    std::vector<Prediction> best;
-    if (!count)
-        return best;
-    best.reserve(count);
-    visit([&](Prediction p) {
-        if (best.size() == count) {
-            if (!better(p, best.front()))
+class TopK {
+public:
+    explicit TopK(std::size_t count) : count_(count) { best_.reserve(count); }
+
+    void offer(Prediction p) {
+        if (best_.size() == count_) {
+            if (!count_ || !better(p, best_.front()))
                 return;
-            std::pop_heap(best.begin(), best.end(), better);
-            best.pop_back();
+            std::pop_heap(best_.begin(), best_.end(), better);
+            best_.pop_back();
         }
-        best.push_back(p);
-        std::push_heap(best.begin(), best.end(), better);
-    });
-    std::sort_heap(best.begin(), best.end(), better);
-    return best;
-}
+        best_.push_back(p);
+        std::push_heap(best_.begin(), best_.end(), better);
+    }
+
+    std::vector<Prediction> finish() {
+        std::sort_heap(best_.begin(), best_.end(), better);
+        return std::move(best_);
+    }
+
+private:
+    std::size_t count_;
+    std::vector<Prediction> best_;
+};
 
 } // namespace
 
@@ -71,13 +76,15 @@ std::vector<Prediction> FullHead::verify(const std::vector<Hidden> &batch) const
 }
 
 std::vector<Prediction> FullHead::top(const Hidden &h, std::size_t count) const {
-    return top_k(std::min<std::size_t>(count, vocab_), [&](auto offer) {
-        Hidden weights;
-        for (Id id = 0; id < vocab_; ++id) {
-            row(id, weights);
-            offer({id, dot(weights, h)});
-        }
-    });
+    if (!count)
+        return {};
+    TopK best(std::min<std::size_t>(count, vocab_));
+    Hidden weights;
+    for (Id id = 0; id < vocab_; ++id) {
+        row(id, weights);
+        best.offer({id, dot(weights, h)});
+    }
+    return best.finish();
 }
 
 PackedRow PackedRow::pack(const Hidden &weights) {
@@ -153,16 +160,33 @@ float Shortlist::logit(Id id, const Hidden &h) const {
     return dot(weights, h);
 }
 
-std::vector<Prediction> Shortlist::draft(const Hidden &h, std::size_t count) const {
-    if (count > size())
-        return full_.top(h, count);
-    return top_k(count, [&](auto offer) {
-        for (std::size_t base = 0; base < size(); base += tile_rows) {
-            const auto end = std::min(base + tile_rows, size());
+std::vector<std::vector<Prediction>> Shortlist::draft_batch(
+    const std::vector<Hidden> &batch, std::size_t count) const {
+    std::vector<std::vector<Prediction>> result(batch.size());
+    if (batch.empty() || !count)
+        return result;
+    if (count > size()) {
+        for (std::size_t j = 0; j < batch.size(); ++j)
+            result[j] = full_.top(batch[j], count);
+        return result;
+    }
+    std::vector<TopK> heaps;
+    for (std::size_t j = 0; j < batch.size(); ++j)
+        heaps.emplace_back(count);
+    for (std::size_t base = 0; base < size(); base += tile_rows) {
+        const auto end = std::min(base + tile_rows, size());
+        for (std::size_t j = 0; j < batch.size(); ++j)
             for (auto i = base; i < end; ++i)
-                offer({ids_[i], rows_[i].dot(h)});
-        }
-    });
+                heaps[j].offer({ids_[i], rows_[i].dot(batch[j])});
+    }
+    for (std::size_t j = 0; j < batch.size(); ++j)
+        result[j] = heaps[j].finish();
+    return result;
+}
+
+std::vector<Prediction> Shortlist::draft(const Hidden &h, std::size_t count) const {
+    auto batch = draft_batch({h}, count);
+    return std::move(batch.front());
 }
 
 } // namespace qwen4::mtp

@@ -56,6 +56,9 @@ public:
     const FullHead &full() const { return full_; }
     bool contains(Id id) const;
     float logit(Id id, const Hidden &h) const;
+    // Score siblings together while their shared weight tile is hot.
+    std::vector<std::vector<Prediction>> draft_batch(
+        const std::vector<Hidden> &batch, std::size_t count) const;
     std::vector<Prediction> draft(const Hidden &h, std::size_t count = 1) const;
 
 private:
