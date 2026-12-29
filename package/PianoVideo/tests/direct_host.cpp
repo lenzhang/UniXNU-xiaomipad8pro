@@ -189,7 +189,7 @@ static void retargetTests()
 {
   Layout layout;
   CHECK(layout.initHevc(3840, 2176, 10));
-  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 4);
+  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 2);
   constexpr uint32_t l1Boundary = 0xc0000000;
   const uint32_t base = ((l1Boundary - slot.off) & ~(kArenaGranule - 1)) - kArenaGranule;
   CHECK(layout.place(base) && slot.iova() < l1Boundary && slot.iova() + slot.capacity > l1Boundary);
@@ -260,7 +260,7 @@ static void retarget8kTests()
   Layout layout;
   ArenaIova iova;
   CHECK(build(layout, kAvc) && iova.placeLayout(layout) && layout.split && layout.base == kArenaBase && layout.base2 == kIovaLowBase);
-  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 4), &input = *layout.find(Bitstream, 0);
+  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 2), &input = *layout.find(Bitstream, 0);
   CHECK(slot.off >= layout.split && slot.base == layout.base2 && slot.iova() >= kIovaLowBase && slot.iova() + slot.capacity <= kIovaBase);
   const uint32_t arenaBytes = layout.arenaBytes();
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), pages(arenaBytes / 4096), uc(vsmmu::kUcPages);

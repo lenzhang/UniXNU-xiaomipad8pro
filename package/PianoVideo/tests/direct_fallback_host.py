@@ -121,6 +121,7 @@ static void run(bool oldMapping, bool restoreTimeout, bool pixelBank)
   auto &core=gBringup;
   NativeOwner owner;
   auto &layout=owner.mem.layout;
+  layout.rawSlots=2;   // one direct slot beside the arena's slot 0: every install retargets that slot
   assert(layout.init(320,240));
   ArenaIova iova;
   if(pixelBank)assert(layout.splitBanks(true)&&iova.placeLayout(layout));

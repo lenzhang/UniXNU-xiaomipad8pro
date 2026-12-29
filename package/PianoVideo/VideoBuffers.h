@@ -54,6 +54,19 @@ constexpr bool pixelRange(uint32_t base, uint32_t bytes)
          base >= kPixelIovaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
 }
 constexpr unsigned kMaxN = 64, kSlots = stream::Inputs + 1 + 2 * 5 + 2 * kMaxN;
+// Direct output (VideoDirect.h) caches a destination under a surface-only RAW slot: each slot reserves rawBytes of the pixel
+// window and no arena RAM. A direct layout asks for DirectSlots::Max slots; populate() sizes the pool from the pixel window
+// while keeping room for kDirectConcurrent sessions of the same picture (the core's load admits several; the wallpaper's high
+// water is three).
+constexpr unsigned kDirectConcurrent = 4;
+// One buffer's layout span before it and its guard: the same step add() and splitBanks() take.
+inline uint64_t layoutSlotSpan(uint32_t capacity) { return ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; }
+// The pixel run's bytes (rounded to 2 MiB blocks as splitBanks/arenaBytes do) for a general layout of d DPB and r RAW slots.
+inline uint64_t directPixelRunBytes(unsigned dpbCount, uint32_t dpbBytes, unsigned rawCount, uint32_t rawBytes)
+{
+  const uint64_t bytes = uint64_t(dpbCount) * layoutSlotSpan(dpbBytes) + uint64_t(rawCount) * layoutSlotSpan(rawBytes);
+  return (bytes + kArenaGranule - 1) & ~uint64_t(kArenaGranule - 1);
+}
 // The kernel views an arena on physical pages takes (VideoArena.h PageArena): one per Bitstream slot (a decoder layout has two,
 // an encoder layout's are four) and one per RAW slot a session reads back, so never more than these.
 constexpr unsigned kViews = kMaxN + 4;
@@ -98,6 +111,7 @@ struct Layout {
   bool pixelBank = false;
   unsigned decoderInputs = stream::DefaultInputs;
   unsigned minDpb = 0, dpbCount = 0, rawCount = 0;
+  unsigned rawSlots = 0;   // direct output: the requested RAW slot pool (Selection::rawSlots); 0 keeps the copy layout's 4
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -277,9 +291,28 @@ struct Layout {
       wantDpb = 16u;
       floorDpb = 4u;
     }
+    if (rawSlots > 1) {   // direct output: the requested pool, slot 0 the arena's
+      wantRaw = rawSlots;
+      floorRaw = 2u;
+    }
 
     for (unsigned d = wantDpb; d >= floorDpb; --d) {
-      for (unsigned r = wantRaw; r >= floorRaw; --r) {
+      unsigned topRaw = wantRaw;
+      if (rawSlots > 1) {
+        const uint64_t mbpf = uint64_t((picWidth() + 15) / 16) * ((picHeight() + 15) / 16);
+        unsigned concurrent = mbpf ? unsigned((2ull * caps::kMaxMbpf) / mbpf) : 1u;
+        if (!concurrent) concurrent = 1u;
+        if (concurrent > kDirectConcurrent) concurrent = kDirectConcurrent;
+        const uint64_t runLimit = (uint64_t(kPixelIovaBytes) / concurrent / kArenaGranule) * kArenaGranule;
+        const uint64_t fixed = uint64_t(decoderInputs) + 1u + 2u * scratchCount() + d;
+        const unsigned room = kSlots > fixed ? unsigned(kSlots - fixed) : 0u;
+        if (topRaw > stream::Raws) topRaw = stream::Raws;
+        if (topRaw > room) topRaw = room;
+        while (topRaw > floorRaw &&
+               directPixelRunBytes(d, dpbBytes(), topRaw, rawBytes()) > runLimit) --topRaw;
+        if (topRaw < floorRaw) topRaw = floorRaw;
+      }
+      for (unsigned r = topRaw; r >= floorRaw; --r) {
         dpbCount = d;
         rawCount = r;
         if (populateRuns(false) || (wide() && populateRuns(true))) return true;
@@ -313,8 +346,8 @@ struct Layout {
       split = uint32_t((uint64_t(bytes) + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1));
       bytes = split;
     }
-    for (unsigned i = 0; i < maxN(); ++i)
-      if (!add(Dpb, i, dpbBytes(), 2) || (i < rawCount && !add(Raw, i, rawBytes(), 2)))
+    for (unsigned i = 0; i < maxN() || i < rawCount; ++i)
+      if ((i < maxN() && !add(Dpb, i, dpbBytes(), 2)) || (i < rawCount && !add(Raw, i, rawBytes(), 2)))
         return false;
     return used == decoderInputs + 1 + 2 * scratchCount() + maxN() + rawCount;
   }

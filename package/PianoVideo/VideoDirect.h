@@ -100,8 +100,10 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
 
 // Which slot takes a destination: the one that already names it, else a free one never used, else the least recently used
 // free one. Slot 0 is the arena's. `busy` slots (queued to the firmware or lent to the consumer) are never chosen.
+// The registry is as wide as the stream's RAW ledger (no arbitrary cap): a direct layout provisions its RAW pool to the
+// pixel window's budget (VideoBuffers.h Layout::populate), and psc.n does not bound it.
 struct DirectSlots {
-  static constexpr unsigned Max = 16;
+  static constexpr unsigned Max = stream::Raws;
   uint64_t identity[Max] = {};            // 0 = arena pages
   uint64_t stamp[Max] = {};
   uint64_t clock = 0;
@@ -118,5 +120,11 @@ struct DirectSlots {
     return best;
   }
 };
+// The destination slots a direct session's layout gives it: every RAW slot past slot 0, bounded by the pixel-window
+// provisioning and the registry. psc.n is the firmware's DPB count, not a limit on destinations.
+inline unsigned directSlotCount(const Layout &layout)
+{
+  return layout.rawCount < DirectSlots::Max ? layout.rawCount : DirectSlots::Max;
+}
 } // namespace session
 } // namespace pianovideo

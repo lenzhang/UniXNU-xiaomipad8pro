@@ -175,6 +175,7 @@ struct Harness {
     gNative={}; gDirectStats={};
 
     auto &layout=owner.mem.layout;
+    layout.rawSlots=slotCount;   // direct output's RAW pool: the slot count this case exercises
     assert(layout.init(320,240));
     ArenaIova iova;
     if(pixelBank)assert(layout.splitBanks(true)&&iova.placeLayout(layout));
