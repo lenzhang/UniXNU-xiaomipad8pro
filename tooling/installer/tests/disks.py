@@ -26,6 +26,18 @@ def factory_disk(path, blocks=BLOCKS, seed='A'):
     return Path(path)
 
 
+def factory_disk_64(path, blocks=64167936, seed='A'):
+    """A retail 64-entry factory GPT without 2-sector tail padding: last usable LBA = blocks - 4 (64167932 on 256 GB UFS)."""
+    factory_disk(path, blocks=blocks, seed=seed)
+    gpt = Gpt(path)
+    gpt.last = blocks - 4
+    raw = bytearray(gpt.entry(34))
+    struct.pack_into('<Q', raw, 40, gpt.last)
+    gpt.put(34, raw)
+    gpt.save()
+    return Path(path)
+
+
 class Gpt:
     """The partition table of the disk image PATH, whole in both copies after every save()."""
 

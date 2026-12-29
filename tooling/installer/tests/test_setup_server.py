@@ -680,6 +680,24 @@ class Protocol(Case):
             self.assertEqual((confirm['screen'], confirm['mode'], confirm['target_version']),
                              ('confirm', 'update-installer', '1.1.0'))
 
+    def test_no_android_kernel_tablet_offers_non_android_layouts_and_installs_standalone_macos(self):
+        t = self.tablet()
+        flashed_installer = (b'ANDROID!' + bytes(56) + b'rdinit=/init piano.installer=1\x00').ljust(len(t.boot()), b'\0')
+        (t.root / 'dev/disk/by-partlabel/boot_a').write_bytes(flashed_installer)
+        server, sent = self.server(t)
+        server.online = lambda: True
+        self.assertFalse(server.can_reboot_android())
+        self.act(server, dict(action='mode', value='install'))
+        layouts_msg = self.check(sent[-1])
+        self.assertEqual(layouts_msg['selected'], 'macos')
+        self.assertEqual([opt['id'] for opt in layouts_msg['options']],
+                         ['macos', 'windows-macos', 'linux-macos', 'windows-linux-macos'])
+        self.act(server, dict(action='layout', id='macos', region='zh_CN'),
+                 dict(action='default_account'), dict(action='confirm'))
+        done = self.check(sent[-1])
+        self.assertEqual((done['screen'], done['mode']), ('done', 'install'))
+        self.assertTrue(t.boot().startswith(b'standalone uefi0.2.0 '))
+
 
 if __name__ == '__main__':
     import unittest

@@ -437,6 +437,8 @@ def update(esp, installed, downloads, release):
     source, members = transfer.apple_members(macos_release.build())
     kernelcache = members['KernelCache']
     system = None if (esp / SCAN / 'disk.json').is_file() else adopted.System.read(esp, installed)
+    if system:
+        system.require_pool_only()
     caches = [members[name] for name in TRUST_CACHES] if system else []
     fetched = transfer.started(release.progress, [kernelcache, *caches], release.source, release.names, release.archive_sizes)
     cache, work = downloads / 'prebuilt', downloads / 'work'

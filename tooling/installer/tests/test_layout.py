@@ -208,6 +208,25 @@ class Layouts(unittest.TestCase):
         read = layout.parse(re.sub(r'Sector size \(logical.*\): 512', 'Sector size (logical/physical): 4096/4096', shown))
         self.assertEqual(read.parts, new.parts[33:])
 
+    def test_factory_64_entry_256gb_gpt_is_accepted_and_planned_below_128_entry_limit(self):
+        """Retail factory 256 GB UFS has 64 GPT entries (sectors=64167936, last=64167932 == sectors - 4). validate() accepts
+        both 64-entry (sectors - 4) and 128-entry (sectors - 6) tables, and plan()/with_nvram() bound partitions <= sectors - 6."""
+        disk256 = self.disk.with_name('factory-256gb-64.img')
+        disks.factory_disk_64(disk256, blocks=64167936)
+        base = layout.parse(disks.report(disk256))
+        self.assertEqual((base.sectors, base.last), (64167936, 64167932))
+        self.assertEqual(layout.validate(base), 'stock')
+        for name in layout.LAYOUTS:
+            with self.subTest(layout=name):
+                planned = layout.plan(base, name)
+                self.assertLessEqual(max(p.last for p in planned.parts), 64167936 - 6)
+                self.assertEqual(layout.validate(layout.replace(planned, last=64167936 - 6)),
+                                 '-'.join(s for s in ('windows', 'linux', 'macos') if s in layout.LAYOUT_SYSTEMS[name]))
+        # Out-of-range last usable LBA is still rejected.
+        for bad_last in (64167936 - 3, 64167936 - 11):
+            with self.assertRaisesRegex(ValueError, 'UFS disk geometries'):
+                layout.validate(layout.replace(base, last=bad_last))
+
 
 if __name__ == '__main__':
     unittest.main()

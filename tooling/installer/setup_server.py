@@ -193,9 +193,11 @@ class Server(tablet.Events, Network):
             name = probe.installed_layout()
             options = [dict(id=name, parts=[[system, gib, None] for system, gib in shares(probe.table, name).items()])]
         else:
+            has_android = probe.has_usable_android_boot(self.esp)
+            allowed = LAYOUTS if has_android else tuple(n for n in LAYOUTS if 'android' not in LAYOUT_SYSTEMS[n])
             options = [dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in
                                             shares(self.planned(name, self.sizes_with(name)), name).items()])
-                       for name in LAYOUTS]
+                       for name in allowed]
         names = [option['id'] for option in options]
         selected = next(name for name in (self.layout, self.stopped.get('layout'), names[0]) if name in names)
         return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
@@ -360,9 +362,12 @@ class Server(tablet.Events, Network):
             return False
         try:
             layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
+            if layout is None:
+                checker = getattr(self.probe, 'has_usable_android_boot', None)
+                return bool(checker(getattr(self, 'esp', None)) if checker else True)
         except Exception:
             return False
-        return layout is None or (isinstance(layout, str) and 'android' in LAYOUT_SYSTEMS.get(layout, ()))
+        return isinstance(layout, str) and 'android' in LAYOUT_SYSTEMS.get(layout, ())
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))

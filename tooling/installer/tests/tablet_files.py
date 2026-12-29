@@ -80,7 +80,7 @@ class Tablet:
     def reset(self):
         """What a restart of the tablet leaves: the storage."""
         self.cut = None
-        for name in ('setup-esp', 'setup-shared'):
+        for name in ('setup-esp', 'setup-shared', 'setup-linux'):
             point = self.root / 'run' / name
             if point.is_symlink():
                 point.unlink()
@@ -309,23 +309,40 @@ class StoreWindow(Window):
 HOOK = '''
 from pathlib import Path
 def read_android(data):
+    if b'piano.installer=1' in data[:4096]:
+        raise ValueError('boot image is the installer environment')
+    return dict(kernel=data)
+def read_android_permissive(data):
+    if b'piano.installer=1' in data[:4096]:
+        raise ValueError('boot image is the installer environment')
     return dict(kernel=data)
 def has_linux(kernel):
     return b' android' in kernel
 def inspect_hooked_boot(data):
+    if b'rooted' in data or b'piano.installer=1' in data[:4096]:
+        raise ValueError('AVB payload digest mismatch')
     if data[:4] not in (b'boot', b'hook') or b' android' not in data[-16:] and b'macos-only' not in data:
         raise ValueError('part written')
     return data.split()[2] if data[:4] == b'hook' else None
 def is_hooked_with(data, selector, uefi):
-    return data.split()[1:3] == [Path(p).read_bytes() for p in (selector, uefi)]
-def hook_boot_image(android, selector, uefi, output, live=None):
+    return data[:4] == b'hook' and data.split()[1:3] == [Path(p).read_bytes() for p in (selector, uefi)]
+def is_standalone_with(data, uefi):
+    return data.startswith(b'standalone ' + Path(uefi).read_bytes() + b' ')
+def hook_boot_image(android, selector, uefi, output, live=None, avb_sources=(), capacity=None, permissive=False):
     data = Path(android).read_bytes()
+    if not permissive and (b'rooted' in data or b'piano.installer=1' in data[:4096]):
+        raise ValueError('AVB payload digest mismatch')
     if b' android' not in data:
         raise ValueError('image_size leaves the FD kernel reservation')
     if data[:4] == b'hook':
         data = data.split(b'|', 1)[1].rjust(len(data), b'.')
+    size = capacity or len(data)
     head = b'hook ' + b' '.join(Path(p).read_bytes() for p in (selector, uefi)) + b' |'
-    Path(output).write_bytes(head + data[len(head):])
+    Path(output).write_bytes((head + data[len(head):]).ljust(size, b'.')[:size])
+    return output
+def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
+    head = b'standalone ' + Path(uefi).read_bytes() + b' '
+    Path(output).write_bytes(head.ljust(capacity, b'.')[:capacity])
     return output
 '''
 

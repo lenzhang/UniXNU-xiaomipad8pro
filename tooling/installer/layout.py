@@ -132,11 +132,17 @@ def _prefix_differs(parts):
     return next((w[0] for w, h in zip(want, have) if w != h), None)
 
 
+def usable_last(table):
+    """Highest sector planned partitions may occupy: leaves room for at least a 128-entry backup GPT (sectors - 6) even
+    when the factory table only reserved 64 entries (sectors - 4)."""
+    return min(table.last, table.sectors - 6)
+
+
 def validate(table):
     """The kind of layout TABLE has: stock, macos, windows-macos, linux-macos or windows-linux-macos (or windows/linux without macOS).
     Its partitions may have been resized since plan() made them, or be an earlier Piano layout: sizes, alignment and order are plan()'s,
     not asked here."""
-    need(pad.capacity_of(table.sectors) and table.last == table.sectors - 6,
+    need(pad.capacity_of(table.sectors) and table.sectors - 10 <= table.last <= table.sectors - 4,
          'Only this tablet\'s UFS disk geometries are accepted; the disk has ' + geometry(table.sectors, SECTOR, table.last))
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
@@ -189,7 +195,7 @@ def made(table, number, first, blocks, name):
 def with_nvram(table):
     """TABLE with macos_nvram after everything else on the disk; unchanged when it has one or nothing is free there."""
     first = pad.align8(max(p.last for p in table.parts) + 1)
-    if table.has(NVRAM_NAME) or first + NVRAM_BLOCKS - 1 > table.last:
+    if table.has(NVRAM_NAME) or first + NVRAM_BLOCKS - 1 > usable_last(table):
         return table
     return replace(table, parts=[*table.parts, made(table, table.parts[-1].number + 1, first, NVRAM_BLOCKS, NVRAM_NAME)])
 
@@ -207,7 +213,7 @@ def plan(table, layout, sizes=None):
     esp_first = pad.align8(user.last + 1)
     macos_first = esp_first + board.ESP_GIB * pad.GIB
     after = sum(wanted.get(system, 0) for system in ('windows', 'linux', 'shared')) * pad.GIB
-    end = (table.last + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
+    end = (usable_last(table) + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
     macos_blocks = end - after - macos_first
     need(macos_blocks >= LEAST_GIB['macos'] * pad.GIB,
          f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB}')

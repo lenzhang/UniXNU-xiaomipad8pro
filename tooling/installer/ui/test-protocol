@@ -106,6 +106,8 @@ def main():
         {'tap': 'Android 64 GB  ·  Windows 64 GB  ·  Ubuntu 128 GB  ·  共享卷 136 GB  ·  macOS 65 GB'},
         {'tap': '调整大小'}, {'key': '\t'}, {'key': '48'}, {'tap': '48 GB'}, {'tap': '81 GB'}, {'key': '\n'},
         {'tap': '返回'},
+        dict(layouts, options=[o for o in layouts['options'] if 'android' not in o['id']], selected='macos'),
+        {'tap': '未检测到澎湃 OS 内核，已为您规划纯 macOS 布局'},
         fixed, {'tap': '继续'}, layouts, {'tap': '保留 HyperOS'}, {'tap': 'macOS'}, {'tap': '继续'},
         first['account'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         key(2, 357), {'tap': at(2400, 470)}, key(0, 340),

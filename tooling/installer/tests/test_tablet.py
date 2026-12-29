@@ -609,6 +609,125 @@ class Transactions(Case):
         self.assertNotIn('id = "ubuntu"', esp2[tablet.MENU].decode())
         self.assertEqual(menu_config.tomllib.loads(esp2[tablet.MENU].decode())['boot']['default'], 'macos')
 
+    def test_factory_64_entry_256gb_tablet_installs_and_restores_android(self):
+        t = self.tablet()
+        disks.factory_disk_64(t.disk, blocks=64167936)
+        t.table = None
+        t.sysfs()
+        self.assertEqual(t.parts['userdata']['last'], 64167932)
+        self.app(t, 'install', 'android-macos').run()
+        self.check(t, 'android-macos')
+        self.assertLessEqual(max(p['last'] for p in t.parts.values()), 64167930)
+
+        # Simulate Linux sgdisk expanding the GPT to 128 entries (last = 64167930) before restore-android runs.
+        gpt = disks.Gpt(t.disk)
+        gpt.last = 64167930
+        gpt.save()
+        t.table = None
+        self.app(t, 'restore-android').run()
+        self.assertEqual(t.parts['userdata']['last'], 64167930)
+        self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
+
+    def test_pre_pool_v02_computer_install_refuses_update_and_reinstall_upgrades_it(self):
+        self.assertLessEqual(len(tablet.adopted.NON_POOL_REFUSAL), 300)
+        t = self.installed('android-linux-macos')
+        t.data('userdata').write_bytes(b'photos')
+        t.data('linux_rootfs').write_bytes(b'ubuntu')
+        esp = t.data('esp')
+        text = (esp / tablet.MENU).read_text()
+        entry = menu_config.parse(text)['macos']
+        old_folder = esp / menu_config.macos_folder(text)
+        legacy = esp / 'EFI/UniXNU/Payloads/k273'
+        legacy.mkdir()
+        for name in ('kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'scratch-data.img'):
+            shutil.copyfile(old_folder / name, legacy / name)
+        # Replace native-ufs-pool-only=1 with v0.2.x non-pool native-ufs-root=1 in both menu args and ADT.
+        legacy_args = [w for w in entry['args'].split()
+                       if w.split('=')[0] not in ('native-ufs-pool-only', 'piano-version', 'piano-userland', 'piano-boot-args')]
+        legacy_args.append('piano-boot-args=macos')
+        (legacy / 'kernel.macho.adt').write_bytes(
+            boot_args.with_set((old_folder / 'kernel.macho.adt').read_bytes(), 'macos', ['native-ufs-root=1']))
+        text = menu_config.set_entry(menu_config.drop_entry(text, 'macos'), dict(
+            id='macos-27.3', title='macOS 27.3', type='xnu', path='Payloads/k273/kernel.macho',
+            initrd='Payloads/k273/scratch-data.img', args=' '.join(legacy_args)))
+        (esp / tablet.MENU).write_text(menu_config.set_default_system(text, 'macos-27.3'))
+        shutil.rmtree(old_folder)
+        shutil.rmtree(esp / tablet.SCAN)
+
+        before_esp = t.files()
+        t.log.clear()
+        with self.assertRaisesRegex(ValueError, 'native-ufs-pool-only=1.*Reinstall macOS'):
+            self.app(t, 'update', release=Release(t, **NEW)).run()
+        self.assertEqual((t.log, t.files()), ([], before_esp))
+
+        # Choosing Reinstall macOS upgrades macos_data to single-pool while preserving Android & Ubuntu!
+        self.app(t, 'reinstall-macos').run()
+        upgraded = self.check(t, 'android-linux-macos')
+        self.assertEqual((t.data('userdata').read_bytes(), t.data('linux_rootfs').read_bytes()), (b'photos', b'ubuntu'))
+        new_entry = menu_config.parse(upgraded[tablet.MENU].decode())['macos']
+        new_folder = menu_config.folder(new_entry)
+        merged_line, _ = boot_args.merged(new_entry['args'], upgraded[f'{new_folder}/kernel.macho.adt'])
+        self.assertIn('native-ufs-pool-only=1', merged_line.split())
+
+    def test_five_tier_automatic_boot_a_recovery_and_standalone_macos(self):
+        self.assertLessEqual(len(tablet.NO_ANDROID_KERNEL), 300)
+
+        # Tier 3: User mistakenly ran `fastboot flash boot installer.img` into boot_a, while boot_b still has stock Android!
+        #         Read-only slot_b fallback recovers stock Android backup, hooks boot_a cleanly, and NEVER writes boot_b!
+        t3 = self.tablet()
+        stock_boot_b = t3.triplet['boot_a']
+        (t3.root / 'dev/disk/by-partlabel/boot_b').write_bytes(stock_boot_b)
+        (t3.root / 'dev/disk/by-partlabel/init_boot_b').write_bytes(t3.triplet['init_boot_a'])
+        (t3.root / 'dev/disk/by-partlabel/vendor_boot_b').write_bytes(t3.triplet['vendor_boot_a'])
+        flashed_installer = (b'ANDROID!' + bytes(56) + b'rdinit=/init piano.installer=1\x00').ljust(len(stock_boot_b), b'\0')
+        (t3.root / 'dev/disk/by-partlabel/boot_a').write_bytes(flashed_installer)
+        self.app(t3, 'install', 'android-macos').run()
+        esp3 = self.check(t3, 'android-macos')
+        self.assertEqual(json.loads(esp3[tablet.BACKUP + '/backup.json'])['android_source'], 'slot_b')
+        self.assertEqual((t3.root / 'dev/disk/by-partlabel/boot_b').read_bytes(), stock_boot_b)
+        self.assertFalse([entry for entry in t3.log if len(entry) > 1 and str(entry[1]).endswith('_b')])
+
+        # Tier 4: Installed Ubuntu linux_rootfs switch archive (/var/lib/piano/switch/android/) recovers stock Android backup!
+        t4 = self.installed('linux-macos')
+        shutil.rmtree(t4.data('esp') / tablet.BACKUP)
+        (t4.root / 'dev/disk/by-partlabel/boot_a').write_bytes(flashed_installer)
+        linux_store = t4.data('linux_rootfs')
+        linux_store.unlink()
+        archive_dir = linux_store / tablet.LINUX_SWITCH_ARCHIVE
+        archive_dir.mkdir(parents=True)
+        (linux_store / '.kind').write_text('ext4')
+        for name, raw in t4.triplet.items():
+            (archive_dir / f'{name}.img').write_bytes(raw)
+        self.app(t4, 'install', 'android-macos').run()
+        esp4 = self.check(t4, 'android-macos')
+        self.assertEqual(json.loads(esp4[tablet.BACKUP + '/backup.json'])['android_source'], 'linux_archive')
+
+        # Tier 5a: Magisk/KernelSU-rooted boot_a on a stock-GPT tablet (no ESP backup, no boot_b) installs android-macos cleanly!
+        t5a = self.tablet()
+        rooted_boot = (b'boot rooted magisk android ').ljust(len(t5a.boot()), b'.')
+        if not rooted_boot.endswith(b' android'):
+            rooted_boot = rooted_boot[:-8] + b' android'
+        (t5a.root / 'dev/disk/by-partlabel/boot_a').write_bytes(rooted_boot)
+        self.assertFalse(tablet.TabletInstaller.original_boot(t5a.root / 'dev/disk/by-partlabel/boot_a'))
+        self.assertTrue(tablet.TabletInstaller.android_boot(t5a.root / 'dev/disk/by-partlabel/boot_a'))
+        self.app(t5a, 'install', 'android-macos').run()
+        esp5a = t5a.files()
+        self.assertIsNone(json.loads(esp5a[tablet.BACKUP + '/backup.json'])['android_source'])
+        self.assertEqual(t5a.boot().split()[:3], [b'hook', b'selector', b'uefi0.2.0'])
+
+        # Tier 5b: Zero Android kernel anywhere on tablet (e.g. Windows / UEFI / installer.img on boot_a, no boot_b, no ESP backup):
+        #          pure 'macos' (and other non-Android layouts) install & update cleanly with standalone sealed UEFI boot_a!
+        t5b = self.tablet()
+        (t5b.root / 'dev/disk/by-partlabel/boot_a').write_bytes(flashed_installer)
+        self.app(t5b, 'install', 'macos').run()
+        self.assertTrue(t5b.boot().startswith(b'standalone uefi0.2.0 '))
+        self.assertEqual(len(t5b.boot()), len(flashed_installer))
+        # Subsequent update & reinstall-macos on standalone-UEFI macos tablet also succeed cleanly!
+        self.app(t5b, 'update', release=Release(t5b, **NEW)).run()
+        self.assertTrue(t5b.boot().startswith(b'standalone uefi0.3.0 '))
+        self.app(t5b, 'reinstall-macos').run()
+        self.assertTrue(t5b.boot().startswith(b'standalone uefi0.2.0 '))
+
 
 if __name__ == '__main__':
     unittest.main()

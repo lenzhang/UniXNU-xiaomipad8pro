@@ -226,6 +226,30 @@ class Android(unittest.TestCase):
         self.assertEqual(Path(command[command.index('--input') + 1]).name, 'piano_nova_csot_thp_config.ini')
         self.assertEqual(command[command.index('--output') + 1], self.root / touch.CALIBRATION.lstrip('/'))
 
+        # Both CSOT and BOE panels get "invert_y": true in /run/piano/thp-calibration.json so BOE Y-axis is upright too.
+        import json as _json
+        xmap = ', '.join(str(r * 50) for r in range(40) for _ in range(60))
+        ymap = ', '.join(str(c * 50) for _ in range(40) for c in range(60))
+        for panel, vendor_id in (('boe', 26), ('csot', 4)):
+            ini = (
+                f'project_vendor_id = {vendor_id}\n'
+                'hal_row_num = 40\nhal_col_num = 60\nnormal_super_resolution = 10\n'
+                'display_x_resolution = 2136\ndisplay_y_resolution = 3200\n'
+                'cfg_lcd_base_edge = 10\n'
+                'cfg_lcd_x_l_edge = 5\ncfg_lcd_x_r_edge = 5\ncfg_lcd_y_u_edge = 5\ncfg_lcd_y_d_edge = 5\n'
+                'cfg_k_x_l_edge = 1\ncfg_k_x_r_edge = 1\ncfg_k_y_u_edge = 1\ncfg_k_y_d_edge = 1\n'
+                f'default_mapping_x = {{ {xmap} }}\n'
+                f'default_mapping_y = {{ {ymap} }}\n'
+            )
+            self.put(f'odm_a/etc/thp/piano_nova_{panel}_thp_config.ini', ini.encode())
+            (node / 'device/panel_vendor').write_text(panel + '\n')
+            (self.root / 'run/piano').mkdir(parents=True, exist_ok=True)
+            touch.calibrate(self.shell, touch.controller(self.shell))
+            cal_file = self.root / touch.CALIBRATION.lstrip('/')
+            doc = _json.loads(cal_file.read_text())
+            self.assertEqual((doc['project_vendor_id'], doc['invert_y']), (vendor_id, True))
+            self.assertEqual(cal_file.stat().st_mode & 0o777, 0o600)
+
     def test_slot_b_super_and_modem_extract_touch_wifi_keyboard_sensors_and_kext_firmware(self):
         """Even after fastboot --set-active=a on a Slot-B OTA tablet (where odm_a/vendor_a have 0 extents and odm_b/vendor_b/modem_b
         hold the system), touch, stage-firmware, sensors and stock_firmware extract everything from Slot B."""

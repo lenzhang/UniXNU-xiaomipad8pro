@@ -18,7 +18,7 @@
 """
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -33,6 +33,7 @@ import tempfile
 import tomllib
 
 import account_recipe
+import adopted
 import board
 import boot_slot
 import device_tree
@@ -56,7 +57,8 @@ LOG = DIR + '/install.log'
 MENU = menu_config.MENU
 SCAN = 'EFI/UniXNU/scan'
 UPDATES = 'piano-update'   # on Shared: what macOS's side of an update reads (tooling/update/piano-update.sh)
-ESP_MOUNT, SHARED_MOUNT = '/run/setup-esp', '/run/setup-shared'
+ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
+LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
 UPDATE_DOWNLOADS = '/run/piano/update-downloads'
 HOOK_TOOL = Path(__file__).resolve().with_name('boot-hook.py')
 ASSEMBLY = Path(__file__).resolve().with_name('assembly.py')
@@ -84,6 +86,12 @@ UPDATING = (
 UNFINISHED = (
     'Android has not finished a system update, and this erases the part of it on userdata: '
     'Android will not start again until its full package has been flashed'
+)
+NO_ANDROID_KERNEL = (
+    '未在平板（boot_a / boot_b / ESP）检测到任何澎湃 OS 启动内核（未写入任何数据）：'
+    '请返回并关闭 Android 选项以直接安装纯 macOS（或多系统），或先刷回澎湃 OS 原厂 boot.img 再装双系统。 / '
+    'No Android kernel found on boot_a/boot_b/ESP: choose a layout without Android (macos), '
+    'or restore the stock boot image first'
 )
 
 
@@ -496,11 +504,11 @@ class TabletInstaller(Environment):
 
     @staticmethod
     def android_boot(path):
-        """Whether the boot_a image at PATH has an Android kernel, hooked or not: write_boot makes the new boot_a around it. The computer's
-        boot_a that starts macOS alone has none (docs/persistent-boot.md), nor has the installer's own image."""
+        """Whether the boot image at PATH has an Android Linux kernel (untouched, hooked, or Magisk/KernelSU-modified)."""
         hook = runpy.run_path(str(HOOK_TOOL))
+        reader = hook.get('read_android_permissive') or hook['read_android']
         try:
-            return hook['has_linux'](hook['read_android'](Path(path).read_bytes())['kernel'])
+            return hook['has_linux'](reader(Path(path).read_bytes())['kernel'])
         except (ValueError, struct.error):
             return False
 
@@ -510,9 +518,82 @@ class TabletInstaller(Environment):
         whole, hooked = TabletInstaller.inspect_boot(path)
         return whole and hooked is None and INSTALLER_MARK not in Path(path).read_bytes()[:PAGE] and TabletInstaller.android_boot(path)
 
+    def read_slot_b_triplet(self, target_dir, info=None, current=None):
+        """Read-only inspection of Slot B boot partitions (never writes _b). Stages boot_b -> boot_a.img, and keeps
+        Slot A's init_boot_a/vendor_boot_a when vendor_boot_a already matches vbmeta_a, else reads init_boot_b/vendor_boot_b."""
+        if not self.path('/dev/disk/by-partlabel/boot_b').exists():
+            return False
+        target_dir.mkdir(parents=True, exist_ok=True)
+        boot_dest = target_dir / 'boot_a.img'
+        self.channel.download('/dev/disk/by-partlabel/boot_b', boot_dest)
+        if info and boot_dest.stat().st_size != info['boot_a']['bytes']:
+            return False
+        keep_a_aux = bool(current and (current / 'vendor_boot_a.img').is_file() and
+                          self.wanted != '-' and slots.goes_with(current / 'vendor_boot_a.img', self.wanted))
+        for stem in ('init_boot', 'vendor_boot'):
+            name_a, dev_b = f'{stem}_a', f'/dev/disk/by-partlabel/{stem}_b'
+            dest = target_dir / f'{name_a}.img'
+            if not keep_a_aux and self.path(dev_b).exists():
+                self.channel.download(dev_b, dest)
+                if info and dest.stat().st_size == info[name_a]['bytes']:
+                    continue
+            if current and (current / f'{name_a}.img').is_file():
+                shutil.copyfile(current / f'{name_a}.img', dest)
+            elif self.path(f'/dev/disk/by-partlabel/{name_a}').exists():
+                self.channel.download(f'/dev/disk/by-partlabel/{name_a}', dest)
+            else:
+                return False
+            if info and dest.stat().st_size != info[name_a]['bytes']:
+                return False
+        return True
+
+    def read_linux_switch_triplet(self, target_dir, info=None):
+        """Read-only inspection of Ubuntu's /var/lib/piano/switch/android/{boot_a,init_boot_a,vendor_boot_a}.img archive."""
+        if not self.table.has(LINUX_NAME):
+            return False
+        try:
+            with self.mounted(self.device(LINUX_NAME), LINUX_MOUNT, 'ext4', '-o ro,noload') as root:
+                archive = root / LINUX_SWITCH_ARCHIVE
+                if not all((archive / f'{name}.img').is_file() for name in TRIPLET):
+                    return False
+                if info and any((archive / f'{name}.img').stat().st_size != info[name]['bytes'] for name in TRIPLET):
+                    return False
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for name in TRIPLET:
+                    shutil.copyfile(archive / f'{name}.img', target_dir / f'{name}.img')
+                return True
+        except RuntimeError:
+            return False
+
+    def has_usable_android_boot(self, esp=None):
+        """Whether any read-only source on this tablet (ESP backup, boot_a, boot_b or linux_rootfs switch archive) holds
+        an Android Linux kernel."""
+        esp = self.read_esp() if esp is None else esp
+        if esp.get('android'):
+            return True
+        probe_dir = self.work / 'probe-boot'
+        try:
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            for part in ('boot_a', 'boot_b'):
+                dev = f'/dev/disk/by-partlabel/{part}'
+                if self.path(dev).exists():
+                    dest = probe_dir / f'{part}.img'
+                    self.channel.download(dev, dest)
+                    if self.original_boot(dest) or self.android_boot(dest):
+                        return True
+            linux_dir = probe_dir / 'linux'
+            if self.read_linux_switch_triplet(linux_dir) and (
+                    self.original_boot(linux_dir / 'boot_a.img') or self.android_boot(linux_dir / 'boot_a.img')):
+                return True
+            return False
+        finally:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+
     def backup(self, esp):
-        """The tablet as it is, in work/backup, with the original Android triplet: the ESP's when an earlier installation left one, or what
-        the tablet has while its boot_a is not hooked, since nothing writes boot_a before the end."""
+        """The tablet as it is, in work/backup, with 5-tier automatic Android boot recovery:
+        1) ESP saved backup, 2) untouched boot_a, 3) untouched boot_b (read-only), 4) linux_rootfs switch archive (read-only),
+        5a) rooted/modified Android boot_a or boot_b (hooks Android kernel without restore-android backup), or
+        5b) standalone UEFI boot_a for non-Android layouts when no Android kernel exists anywhere on the tablet."""
         info, backup = self.boot_info(), self.work / 'backup'
         need(not backup.exists(), 'This session has made a backup already; restart the tablet and try again')
         backup.mkdir(parents=True)
@@ -527,15 +608,37 @@ class TabletInstaller(Environment):
             self.channel.download('/dev/disk/by-partlabel/' + name, path)
             need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
                  f'Incomplete {name} backup; refusing writes')
+        self.android_kernel_boot = None
         original = source = None
+        slot_b_dir = self.work / 'slot-b-triplet'
+        linux_dir = self.work / 'linux-triplet'
+        has_slot_b = has_linux_archive = False
         if esp.get('android'):
             original, source = self.load_backup()[0] / 'android', 'esp'
         elif self.original_boot(current / 'boot_a.img'):
             original, source = current, 'current'
         else:
-            need(self.existing != 'stock' and self.android_boot(current / 'boot_a.img'), 'boot_a is not the original Android one, and '
-                 'no installation on this tablet kept that: restore the stock boot image first')
-            print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
+            has_slot_b = self.read_slot_b_triplet(slot_b_dir, info, current)
+            if has_slot_b and self.original_boot(slot_b_dir / 'boot_a.img'):
+                original, source = slot_b_dir, 'slot_b'
+            else:
+                has_linux_archive = self.read_linux_switch_triplet(linux_dir, info)
+                if has_linux_archive and self.original_boot(linux_dir / 'boot_a.img'):
+                    original, source = linux_dir, 'linux_archive'
+        if original:
+            self.android_kernel_boot = original / 'boot_a.img'
+        else:
+            for candidate in (current / 'boot_a.img',
+                              slot_b_dir / 'boot_a.img' if has_slot_b else None,
+                              linux_dir / 'boot_a.img' if has_linux_archive else None):
+                if candidate is not None and candidate.is_file() and self.android_boot(candidate):
+                    self.android_kernel_boot = candidate
+                    break
+            if self.android_kernel_boot is not None:
+                print('WARNING No untouched original Android boot is on this tablet; restore-android stays unavailable', flush=True)
+            else:
+                need('android' not in LAYOUT_SYSTEMS.get(self.args.layout or '', ()), NO_ANDROID_KERNEL)
+                print('WARNING No Android boot kernel is on this tablet; writing standalone UEFI boot_a', flush=True)
         record = {}
         for name in TRIPLET if original else ():
             path = android / (name + '.img')
@@ -574,6 +677,14 @@ class TabletInstaller(Environment):
     def check_aux_boot(self, record):
         """Android starts with init_boot_a and vendor_boot_a, which no installation writes."""
         changed = [name for name in ('init_boot_a', 'vendor_boot_a') if record['current'][name]['sha256'] != record['android'][name]['sha256']]
+        if not changed:
+            return
+        if record.get('android_source') == 'slot_b':
+            vendor_a = self.work / 'backup/current/vendor_boot_a.img'
+            if self.wanted == '-' or (vendor_a.is_file() and slots.goes_with(vendor_a, self.wanted)):
+                return
+            print(f'WARNING {", ".join(changed)} differ from slot B backup; slot A partitions stay as they are', flush=True)
+            return
         need(not changed, f'{", ".join(changed)} differ from the original Android; restore Android first, or choose a layout without it')
 
     def holds_android(self):
@@ -606,7 +717,11 @@ class TabletInstaller(Environment):
         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:kept]]  # noqa: E731
         need(place(saved) == place(self.table), 'Protected partitions differ from backup')
         saved.parts[:kept] = self.table.parts[:kept]
-        return stock(saved) if kind.endswith('macos') else saved
+        target = stock(saved) if kind.endswith('macos') else saved
+        if target.last != self.table.last:
+            parts = [replace(p, last=min(p.last, self.table.last)) if p.last > self.table.last else p for p in target.parts]
+            target = replace(target, last=self.table.last, parts=parts)
+        return target
 
     def restore_images(self, backup, record):
         """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
@@ -804,9 +919,23 @@ class TabletInstaller(Environment):
                     shutil.copyfile(root / DIR / role, local)
                 self.outputs[role] = local
 
+    def avb_reference_files(self, live):
+        """Read-only partition images from which AVB boot version and rollback index can be recovered."""
+        refs = [live]
+        for folder in (self.work / 'backup/android', self.work / 'backup/current', self.work / 'slot-b-triplet'):
+            for name in TRIPLET:
+                candidate = folder / f'{name}.img'
+                if candidate.is_file():
+                    refs.append(candidate)
+        for part in ('boot_b', 'init_boot_a', 'vendor_boot_a', 'init_boot_b', 'vendor_boot_b'):
+            dev = self.path(f'/dev/disk/by-partlabel/{part}')
+            if dev.exists():
+                refs.append(dev)
+        return refs
+
     def write_boot(self, keep):
-        """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or accepted before a
-        power cut left boot_a part written. KEEP: one that already is what this release would write stays."""
+        """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or a standalone
+        sealed UEFI image when no Android kernel exists on the tablet and the layout does not include Android."""
         self.events.status('boot')
         self.boot_inputs()
         live = self.live_boot()
@@ -815,18 +944,57 @@ class TabletInstaller(Environment):
         if keep and hooked is not None and hook['is_hooked_with'](live.read_bytes(), self.outputs['selector'], self.outputs['uefi']):
             print('this release does not change boot_a; not written', flush=True)
             return
+        is_standalone = hook.get('is_standalone_with')
+        if keep and is_standalone and is_standalone(live.read_bytes(), self.outputs['uefi']):
+            print('this release does not change standalone boot_a; not written', flush=True)
+            return
         backup = self.work / 'backup/android/boot_a.img'
         if not backup.is_file():
             with self.esp() as root:
                 if (root / BACKUP / 'android/boot_a.img').is_file():
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
-        need(whole or backup.is_file(), 'Writing boot_a was cut short, and the EFI volume holds no backup of the original one: write the '
-             'stock boot image with fastboot and try again')
-        target = hook['hook_boot_image'](backup if backup.is_file() else live, self.outputs['selector'], self.outputs['uefi'],
-                                         self.work / 'boot-target.img', live if whole else None)
-        need(Path(target).stat().st_size == live.stat().st_size,
-             f'Hooked boot_a image ({Path(target).stat().st_size} B) differs from boot_a ({live.stat().st_size} B)')
+        kernel_source = None
+        permissive = False
+        if backup.is_file():
+            kernel_source = backup
+        elif getattr(self, 'android_kernel_boot', None) and Path(self.android_kernel_boot).is_file():
+            kernel_source = Path(self.android_kernel_boot)
+            permissive = not whole
+        elif self.android_boot(live):
+            kernel_source = live
+            permissive = not whole
+        else:
+            slot_b = self.work / 'slot-b-boot_a.img'
+            if self.path('/dev/disk/by-partlabel/boot_b').exists():
+                self.channel.download('/dev/disk/by-partlabel/boot_b', slot_b)
+                if self.android_boot(slot_b):
+                    kernel_source = slot_b
+                    permissive = not self.original_boot(slot_b)
+            if kernel_source is None:
+                linux_dir = self.work / 'linux-triplet'
+                if self.read_linux_switch_triplet(linux_dir) and self.android_boot(linux_dir / 'boot_a.img'):
+                    kernel_source = linux_dir / 'boot_a.img'
+                    permissive = not self.original_boot(kernel_source)
+        layout_name = self.args.layout or self.installed_layout() or ''
+        refs = self.avb_reference_files(live)
+        capacity = live.stat().st_size
+        if kernel_source is not None:
+            if permissive:
+                target = hook['hook_boot_image'](kernel_source, self.outputs['selector'], self.outputs['uefi'],
+                                                 self.work / 'boot-target.img', live if whole else None,
+                                                 avb_sources=refs, capacity=capacity, permissive=True)
+            else:
+                target = hook['hook_boot_image'](kernel_source, self.outputs['selector'], self.outputs['uefi'],
+                                                 self.work / 'boot-target.img', live if whole else None)
+        else:
+            need('android' not in LAYOUT_SYSTEMS.get(layout_name, ()),
+                 'Writing boot_a was cut short, and the EFI volume holds no backup of the original one: write the '
+                 'stock boot image with fastboot and try again')
+            target = hook['seal_standalone_boot'](self.outputs['uefi'], self.work / 'boot-target.img',
+                                                  avb_sources=refs, capacity=capacity)
+        need(Path(target).stat().st_size == capacity,
+             f'Hooked boot_a image ({Path(target).stat().st_size} B) differs from boot_a ({capacity} B)')
         self.fb.flash('boot_a', target)
 
     def finish(self):
@@ -949,7 +1117,11 @@ class TabletInstaller(Environment):
         checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
         need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
         actual = parse(self.channel.run('installer-device inspect'))
-        need(actual == new, 'Written GPT differs from plan')
+        validate(actual)
+        need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), 'Written GPT differs from plan')
+        self.table = actual
+        if self.state.get('table'):
+            self.state['table']['last'] = actual.last
 
     def format_esp(self, table, keep):
         """A fresh FAT32 ESP, or the installed one, with the backup, what a resumed installation needs and the state in
@@ -1055,6 +1227,7 @@ class TabletInstaller(Environment):
         with self.esp() as root:
             folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
             if self.adopts(root, folder):
+                adopted.System.read(root, folder).require_pool_only()
                 return None   # assembly.update() tells whether it is this version's macOS, before anything of it is written
             version = fields(root / (folder or '-') / 'VERSION')
             disk, inventory = (fields(root / SCAN / name) for name in ('disk.json', 'root-inventory.json'))

@@ -66,6 +66,16 @@ class BootImage(unittest.TestCase):
         self.assertFalse(original(hook.hook_boot_image(self.android, self.selector, self.uefi, self.folder / 'hooked')))
         # The computer's boot_a that starts macOS alone: BootShim and UEFI behind a Linux Image header (docs/persistent-boot.md).
         self.assertFalse(original(self.sealed('macos-only', '2026-02', banner=b'BootShim')))
+        # Rooted/repacked Android v4 boot_a: either stripped AVB footer or modified payload failing AVB digest.
+        unsealed = self.write('magisk-unsealed', v4(kernel()))
+        tampered_bytes = bytearray(self.android.read_bytes())
+        tampered_bytes[4100] ^= 0xff
+        tampered = self.write('ksu-tampered', bytes(tampered_bytes))
+        for candidate in (unsealed, tampered):
+            self.assertFalse(original(candidate))
+            self.assertTrue(hook.modified_android_boot(candidate.read_bytes()))
+        self.assertFalse(hook.modified_android_boot(self.android.read_bytes()))
+        self.assertFalse(hook.modified_android_boot((self.folder / 'hooked').read_bytes()))
 
     def test_android_comes_back_out_of_a_hooked_image(self):
         image = hook.hook_boot_image(self.android, self.selector, self.uefi, self.folder / 'boot_a')
@@ -111,6 +121,55 @@ class BootImage(unittest.TestCase):
         self.assertEqual(data[576:596], digest.digest())
         with self.assertRaisesRegex(ValueError, '511'):
             hook.write_v2_boot(b'', b'', b'', b'x' * 512, 0, (0, 0, 0, 0))
+
+    def test_permissive_hooking_of_magisk_modified_boot_and_standalone_uefi_boot(self):
+        import tablet
+        # 1) Tier 5a: Magisk/KernelSU modified boot_a:
+        #    - in-place patch (AVB0 intact, payload digest mismatch) -> keeps boot_a's own ('2026-02', 7)
+        #    - grown ramdisk overwriting old AVB0 block at orig -> recovers ('2026-08-01', 9) from vendor_boot_a
+        #    - stripped AVB footer -> recovers ('2026-08-01', 9) from vendor_boot_a
+        inplace_raw = bytearray(self.android.read_bytes())
+        inplace_raw[70000] ^= 0xff
+        magisk_inplace = self.write('magisk-inplace', bytes(inplace_raw))
+        grown_raw = v4(kernel(), b'MAGISK_RAMDISK' * 900)
+        old_footer_tail = self.android.read_bytes()[len(grown_raw):]
+        magisk_overwritten_avb = self.write('magisk-grown', grown_raw + old_footer_tail)
+        magisk_unsealed = self.write('magisk-no-avb', v4(kernel(), b'KSU_RAMDISK' * 500))
+        vendor_ref = hook.seal_boot_image(
+            b'VNDR' * 1024,
+            dict(rollback_index=9, props={
+                'com.android.build.vendor_boot.os_version': '16',
+                'com.android.build.vendor_boot.security_patch': '2026-08-01',
+            }),
+            self.folder / 'vendor_boot_a',
+        )
+        cases = (
+            (magisk_inplace, ('2026-02', 7)),
+            (magisk_overwritten_avb, ('2026-08-01', 9)),
+            (magisk_unsealed, ('2026-08-01', 9)),
+        )
+        for idx, (rooted, want_avb) in enumerate(cases):
+            self.assertFalse(tablet.TabletInstaller.original_boot(rooted))
+            self.assertTrue(tablet.TabletInstaller.android_boot(rooted))
+            out = hook.hook_boot_image(rooted, self.selector, self.uefi, self.folder / f'hooked-rooted-{idx}',
+                                       avb_sources=[vendor_ref], permissive=True)
+            sealed = out.read_bytes()
+            self.assertEqual(len(sealed), pack.BOOT_PARTITION)
+            parsed = hook.read_android(sealed)
+            self.assertEqual(parsed['kernel'], kernel())
+            self.assertEqual(hook.inspect_hooked_boot(sealed)[:80000], b'UEFI' * 20000)
+            self.assertIsNotNone(parsed['avb'])
+            self.assertEqual((parsed['avb']['props'][PATCH], parsed['avb']['rollback_index']), want_avb)
+
+        # 2) Tier 5b: Standalone UEFI boot_a when no Android kernel exists anywhere on the tablet.
+        standalone = hook.seal_standalone_boot(self.uefi, self.folder / 'standalone-boot_a', avb_sources=[vendor_ref])
+        standalone_bytes = standalone.read_bytes()
+        self.assertEqual(len(standalone_bytes), pack.BOOT_PARTITION)
+        avb = hook.parse_avb_footer(standalone_bytes)
+        self.assertEqual((avb['props'][VERSION], avb['props'][PATCH], avb['rollback_index']), ('16', '2026-08-01', 9))
+        self.assertTrue(hook.is_standalone_with(standalone_bytes, self.uefi))
+        self.assertFalse(hook.is_standalone_with(standalone_bytes, self.write('other-uefi', v4(b'NEXT' * 20000))))
+        self.assertFalse(tablet.TabletInstaller.android_boot(standalone))
 
 
 if __name__ == '__main__':

@@ -24,6 +24,12 @@ OLD_WEBKIT_EXEC_ENV = 'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no'
 WEBKIT_EXEC_ENV = ('exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no;'
                    'com.apple.WebKit.WebContent.EnhancedSecurity:GIGACAGE_ENABLED=no;'
                    'com.apple.WebKit.WebContent.CaptivePortal:GIGACAGE_ENABLED=no')
+NON_POOL_REFUSAL = (
+    '检测到旧版 v0.2.x 分卷安装（缺少 native-ufs-pool-only=1，直接更新会触发内核恐慌，未写入任何数据）：'
+    '请返回并选择“重装 macOS”，这会保留 Android/Ubuntu/Windows 和共享卷并升级为单池布局。 / '
+    'Old v0.2.x non-pool install (no native-ufs-pool-only=1): choose "Reinstall macOS" '
+    '(keeps Android/Ubuntu/Windows/Shared).'
+)
 
 
 @dataclass
@@ -54,12 +60,21 @@ class System:
         return args
 
     @property
+    def uses_pool_only(self):
+        return any(word == 'native-ufs-pool-only=1' for word in self.arguments)
+
+    def require_pool_only(self):
+        if not self.uses_pool_only:
+            raise ValueError(NON_POOL_REFUSAL)
+
+    @property
     def added(self):
         """The names of the arguments that are in its device tree: the line of the boot menu has no room for them all."""
         return {boot_args.name_of(word) for word in boot_args.sets(self.adt).get(boot_args.prop_name(menu_config.MACOS), '').split()}
 
     def trust(self, apple, records):
         """The code it trusts and that of RECORDS. APPLE: the trust caches of this version's macOS, all of which it must have."""
+        self.require_pool_only()
         modules, theirs = trust_gate.modules(self.trusted), trust_gate.modules(apple)
         for module in modules:
             trust_gate.check_module(module)

@@ -62,7 +62,7 @@ enum {
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_USB, S_USB_UNPLUG_OK, S_USB_LOW_CHARGING, S_USB_LOW_NEED_PWR, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_OS_KEEP_HYPEROS, S_OS_RESERVE_WINDOWS,
-    S_OS_RESERVE_UBUNTU, S_OS_REQUIRED_MACOS, S_OS_KEEP_HYPEROS_NOTE, S_OS_RESERVE_WINDOWS_NOTE,
+    S_OS_RESERVE_UBUNTU, S_OS_REQUIRED_MACOS, S_OS_KEEP_HYPEROS_NOTE, S_OS_NO_ANDROID_NOTE, S_OS_RESERVE_WINDOWS_NOTE,
     S_OS_RESERVE_UBUNTU_NOTE, S_OS_REQUIRED_MACOS_NOTE, S_OS_OFF, S_TOTAL_GB, S_RESIZE,
     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
@@ -110,6 +110,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_OS_RESERVE_UBUNTU] = { "预留 Ubuntu", "Reserve Ubuntu" },
     [S_OS_REQUIRED_MACOS] = { "macOS（必选）", "macOS (required)" },
     [S_OS_KEEP_HYPEROS_NOTE] = { "保留 Android 系统（将清空用户数据）", "Keeps Android system (erases user data)" },
+    [S_OS_NO_ANDROID_NOTE] = { "未检测到澎湃 OS 内核，已为您规划纯 macOS 布局",
+                               "No Android boot kernel found; offering macOS layouts directly" },
     [S_OS_RESERVE_WINDOWS_NOTE] = { "Basic Data 分区，后续可装 ARM64 Windows", "Basic Data partition; install ARM64 Windows later" },
     [S_OS_RESERVE_UBUNTU_NOTE] = { "预留分区，之后用小米平板 Linux 项目安装", "Reserved; install later via the Linux project" },
     [S_OS_REQUIRED_MACOS_NOTE] = { "自动使用剩余全部存储空间", "Uses all remaining storage" },
@@ -1236,7 +1238,8 @@ static void build_layouts(const cJSON *m)
             else
                 snprintf(a, sizeof a, "%s", T(S_OS_OFF));
             lv_obj_set_pos(text(card, a, F64, on ? C_FG : C_MUTED, 0), 44, 152);
-            lv_obj_set_pos(text(card, T(cards[i].note), F36, C_MUTED, cw - 88), 44, 260);
+            lv_obj_set_pos(text(card, T(!allowed && !cards[i].locked ? S_OS_NO_ANDROID_NOTE : cards[i].note),
+                                F36, !allowed && !cards[i].locked ? C_AMBER : C_MUTED, cw - 88), 44, 260);
         }
     }
 

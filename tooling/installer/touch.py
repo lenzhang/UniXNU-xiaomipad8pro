@@ -3,6 +3,8 @@
 """Touch input of the installation environment. This panel's controller hands the kernel raw frames, and the Linux port's piano-thp-live
 turns them into an input device; it needs the electrode positions of the panel fitted, which this tablet's own Android has in odm."""
 from pathlib import Path
+import json
+import os
 import subprocess
 import sys
 import time
@@ -37,8 +39,21 @@ def configuration(reader, panel):
 
 def calibrate(shell, node):
     panel = (node / 'device/panel_vendor').read_text().strip()
+    output = shell.path(CALIBRATION)
+    output.unlink(missing_ok=True)
     with stock_firmware.stock(shell) as reader:
-        subprocess.run([sys.executable, EXTRACT, '--input', configuration(reader, panel), '--output', shell.path(CALIBRATION)], check=True)
+        subprocess.run([sys.executable, EXTRACT, '--input', configuration(reader, panel), '--output', output], check=True)
+    if output.is_file():
+        document = json.loads(output.read_text())
+        if 'invert_y' not in document:
+            document['invert_y'] = True
+            staged = output.with_name(output.name + '.tmp')
+            staged.unlink(missing_ok=True)
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as stream:
+                json.dump(document, stream, indent=2)
+                stream.write('\n')
+            os.replace(staged, output)
 
 
 def main():
