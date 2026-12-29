@@ -3,10 +3,13 @@
 `fastboot boot installer.img` starts Maintenance Linux from memory. It fetches the rest of the release and macOS over Wi-Fi, puts macOS
 together on the tablet and installs it. A computer is needed for that one command only.
 
-State on 2026-12-28: the archives and `installer.img` were built and passed the gate; `assembly.update()` ran to its end inside the
-environment's own root file system on an arm64 computer. A whole installation has not run on a tablet with this release. The kernel of this
-tree also does not start such a system yet: it does not know `/chosen/owner-preboot-uuid`, so it does not mount the Preboot volume that has
-macOS's cryptexes. The branch `claude/hazfix-volume-1227` has that kernel patch and the store driver's part.
+As of 2026-12-28, the archives and `installer.img` passed the packaging checks. On an arm64 host, `assembly.update()` completed
+inside the maintenance environment's own root filesystem. A full install, first boot and update on a tablet still need Batch G testing.
+
+Since `4672e98a3` on `main`, the kernel mounts the APFS group's Preboot volume before launchd when the device tree supplies
+`/chosen/owner-preboot-uuid`. Otherwise it keeps the existing SystemOS mount. The matching storage driver changes and the
+[DirectMetal and DirectInfer](directmetal-directinfer.md) pack tools are also on `main`. Switching packs on a running tablet
+still needs verification.
 
 ## The files
 
