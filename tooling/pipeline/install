@@ -160,7 +160,7 @@ class Tablet:
         self.pad, self.evidence, self.dry, self.attach = pad, evidence, dry, tools.get('attach', [])
         self.env = {f'PIPE_{k.upper()}': str(tools[k]) for k in ('pssh', 'fastboot', 'console', 'hidlogin', 'upgate', 'secret', 'rows', 'row_base')}
         self.env.update(PIPE_SERIAL=site.pad(pad)['id'], PIPE_LOCK_PID=str(os.getpid()))
-        self.env.update({k: v for k, v in os.environ.items() if k in ('PIPE_SIM', 'PIPE_CHAIN', 'PIPE_HID_DEADLINE')})     # the simulator
+        self.env.update({k: v for k, v in os.environ.items() if k in ('PIPE_SIM', 'PIPE_CHAIN', 'PIPE_HID_DEADLINE', 'PIANO_PRIVATE_BOOTMENU_ICONS')})
 
     def run(self, name, *args, attached=False, **extra):
         """(exit status, last line). ATTACHED: in a login session of its own; the installer's USB network needs one."""

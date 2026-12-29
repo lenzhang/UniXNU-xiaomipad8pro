@@ -513,6 +513,15 @@ class Install(unittest.TestCase):
             self.go({})
         self.assertEqual((self.top / 'pad1.lock/owner').read_text(), 'another job\n')
 
+    def test_private_bootmenu_icons_reach_the_attached_session(self):
+        tools = {k: str(self.top / k) for k in ('pssh', 'fastboot', 'console', 'hidlogin', 'upgate', 'secret', 'rows', 'row_base')}
+        site = mock.Mock()
+        site.section.return_value = tools
+        site.pad.return_value = {'id': 'abcd1234'}
+        with mock.patch.dict(os.environ, {'PIANO_PRIVATE_BOOTMENU_ICONS': '/private/bootmenu-v4-icons'}):
+            tablet = self.tool.Tablet(site, 'pad1', self.top / 'evidence', True)
+        self.assertEqual(tablet.env['PIANO_PRIVATE_BOOTMENU_ICONS'], '/private/bootmenu-v4-icons')
+
 
 class ParallelKexts(unittest.TestCase):
     """The kext builder waves: prerequisites first, dependent kexts after their inputs, independent kexts together, with
