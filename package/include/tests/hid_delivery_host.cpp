@@ -27,6 +27,7 @@
 #include "HidDescriptors.h"
 #include "Wn8030Piano.h"
 #include "CoverPower.h"
+#include "TrackpadDelivery.h"
 #include "../../PianoTouch/TouchNative.h"
 #include "../../PianoBacklight/PianoBacklightClient.h"
 
@@ -122,6 +123,7 @@ struct PianoKeyboard {
   // here (no I2C in this model); an unblank drains what the test says the MCU had pending.
   Pointer fPointer{pointerSettings()};
   Keys fKeyFilter;
+  TrackpadDelivery fDelivery;
   pianobacklight::KeyWatch fBrightness;
   uint8_t fLastKeys[kKeyboardBytes] = {kIdKeyboard};
   CoverPower fCover;
@@ -137,6 +139,8 @@ struct PianoKeyboard {
                 pianokeyboard::Origin origin = pianokeyboard::Origin::cover);
   void sendMt(const pianokeyboard::CoverMtFrame &frame, uint64_t now, pianokeyboard::Origin origin = pianokeyboard::Origin::cover);
   void releaseAll();
+  void releaseTouch();
+  void releaseMt();
   void applyCover(CoverPower::Step step, const char *why);
 };
 #include PIANO_HID_DELIVERY_KEYBOARD

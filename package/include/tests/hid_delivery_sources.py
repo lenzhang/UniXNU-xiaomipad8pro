@@ -34,9 +34,10 @@ FUNCTIONS = (
      'bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)'),
 )
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
-# The origin of a report releaseAll made: the only reports that skip the user-activity tickle (HidDescriptors.h Origin).
+# The origin of a report the release path made: the only reports that skip the user-activity tickle (HidDescriptors.h Origin).
 QUIET_ORIGIN = 'Origin::driver'
 RELEASE_ALL = 'void PianoKeyboard::releaseAll()'
+RELEASE_PATH = (RELEASE_ALL, 'void PianoKeyboard::releaseTouch()', 'void PianoKeyboard::releaseMt()')
 COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
 
 
@@ -59,13 +60,13 @@ def function(source, head):
 
 
 def quiet_route(source):
-    """The origin that skips the user-activity tickle is releaseAll's alone: no report of the cover's is silenced with it."""
+    """The origin that skips the user-activity tickle is for releases alone: no report of the cover's is silenced with it."""
     code = COMMENT.sub('', source)
     written = code.count(QUIET_ORIGIN)
-    inside = COMMENT.sub('', function(source, RELEASE_ALL)).count(QUIET_ORIGIN)
+    inside = sum(COMMENT.sub('', function(source, head)).count(QUIET_ORIGIN) for head in RELEASE_PATH)
     if not inside or written != inside:
         raise SystemExit(f'hid_delivery_sources: "{QUIET_ORIGIN}" is written {written} times in the source, {inside} of them in '
-                         'releaseAll: the reports that skip the user-activity tickle must be releaseAll\'s alone')
+                         'the release path. Only releases may skip the user-activity tickle')
 
 
 def main():
@@ -74,7 +75,9 @@ def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     for name, path, head in FUNCTIONS:
-        (out / name).write_text(function((PACKAGE / path).read_text(), head))
+        source = (PACKAGE / path).read_text()
+        heads = RELEASE_PATH if head == RELEASE_ALL else (head,)
+        (out / name).write_text(''.join(function(source, h) for h in heads))
     quiet_route((PACKAGE / 'PianoKeyboard/PianoKeyboard.cpp').read_text())
 
 

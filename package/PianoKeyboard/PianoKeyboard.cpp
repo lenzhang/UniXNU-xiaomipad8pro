@@ -62,7 +62,7 @@
 //   piano-keyboard-changes   a counter of those changes
 // The panel's brightness keys: with piano-backlight-keys=1 the cover's consumer 0x6F/0x70 and Right Ctrl + 1 / 2 step PianoBacklight
 // (package/PianoBacklight/PianoBacklightClient.h); the reports still go to macOS.
-//   piano-keyboard-fnrow=1      Right Ctrl + 1..0 - = are F1..F12 (Wn8030Piano.h Keys; default 0: keys as the cover sends them)
+//   piano-keyboard-fnrow=1      Right Ctrl + 1..0 - = are F1..F12 (Wn8030Piano.h Keys; default 1, 0 keeps the raw row)
 //   piano-keyboard-hall=0       do not read gpio80 at all
 //   piano-keyboard-hall-sim=1   machdep.piano_keyboard_hall_sim (root writes 0 closed, 1 open, -1 the sensor): a test's cover
 //                               (HallSim.h), accepted and published like gpio80's; a system wake gives the cover back to the
@@ -72,7 +72,7 @@
 //                               Default 0: nothing is sent (native sleep is untested and could hang)
 // Power (docs/policy.md 5.4, docs/power.md 4; CoverPower.h, host-tested):
 //   piano-keyboard-lid-drop=1   key and touchpad reports dropped while the hall sensor reads closed (Linux's input-off-while-
-//                               closed; everything released at the closing). Default 0 until the hall polarity is verified
+//                               closed; everything released at the closing). Default 1
 //   piano-keyboard-blank=1      the MCU's power follows the display (NativeGopDisplay's piano-display-power): off -> 0x25 = 0 and
 //                               the sleep line asserted, no keep-alive, no frame read; on -> the sleep line released, gpio97
 //                               awaited, frames drained, 0x25 = 1, LEDs and backlight; gpio95 rising while blanked wakes the MCU
@@ -110,6 +110,9 @@
 #include "Wn8030Piano.h"
 #include "BitI2c.h"
 #include "HidDescriptors.h"
+#include "CoverHid.h"
+#include "CoverAttach.h"
+#include "TrackpadDelivery.h"
 #include "CmdDb.h"
 #include "HallSim.h"                                 // machdep.piano_keyboard_hall_sim (piano-keyboard-hall-sim=1)
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
@@ -185,7 +188,7 @@ void readArgs()
   gArgs.divide = clampArg(bootArg("piano-keyboard-divide", 1), 1, 16);
   gArgs.mouse = bootArg("piano-keyboard-mouse", 1);
   gArgs.auth = bootArg("piano-keyboard-auth", coverAuthFromDeviceTree()) == 1;
-  gArgs.fnrow = bootArg("piano-keyboard-fnrow", 0);
+  gArgs.fnrow = bootArg("piano-keyboard-fnrow", 1);
   gArgs.hall = bootArg("piano-keyboard-hall", 1);
   gArgs.lid = bootArg("piano-keyboard-lid", 0);
   gArgs.hallPull = bootArg("piano-keyboard-hall-pull", 0);
@@ -210,7 +213,7 @@ void readArgs()
   gArgs.slowPoll = clampArg(bootArg("piano-keyboard-slow-poll", 200), 10, 1000);
 
   gArgs.blank = bootArg("piano-keyboard-blank", 1);
-  gArgs.lidDrop = bootArg("piano-keyboard-lid-drop", 0);
+  gArgs.lidDrop = bootArg("piano-keyboard-lid-drop", 1);
 }
 
 // The touchpad's report descriptor with the declared resolutions of the boot arguments (made in start()).
@@ -584,10 +587,9 @@ OSDefineMetaClassAndStructors(PianoKeyboardHID, IOHIDDevice)
 
 IOReturn PianoKeyboardHID::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 {
-  const DeviceInfo &info = deviceInfo(fKind);
   const bool touchpad = fKind == Kind::touchpad;
-  *descriptor = IOBufferMemoryDescriptor::withBytes(touchpad ? gTouchpad.bytes : info.descriptor,
-                                                    touchpad ? gTouchpad.length : info.descriptorBytes, kIODirectionNone);
+  *descriptor = IOBufferMemoryDescriptor::withBytes(touchpad ? gTouchpad.bytes : kCoverKeyboardDescriptor,
+                                                    touchpad ? gTouchpad.length : sizeof kCoverKeyboardDescriptor, kIODirectionNone);
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
@@ -687,6 +689,7 @@ class PianoKeyboard : public IOService {
   IONotifier *fPublished = nullptr;
   BitI2c fBus;
   Pointer fPointer;
+  TrackpadDelivery fDelivery;
   Keys fKeyFilter;
   Backlight fBacklight;
   PollPlan fPoll;
@@ -727,6 +730,7 @@ class PianoKeyboard : public IOService {
   // power (CoverPower.h): the closed-cover gate, the MCU following the display, PianoPolicy's and NativeGopDisplay's services
   InputGate fGate;
   CoverPower fCover;
+  CoverAttach fSession;
   IOService *fPolicy = nullptr, *fDisplay = nullptr;   // found by class, kept (kexts of the collection never unload)
   IONotifier *fDisplayInterest = nullptr, *fPanelPublished = nullptr;
   volatile uint32_t fDisplayChanged = 0;
@@ -770,7 +774,7 @@ class PianoKeyboard : public IOService {
   bool hallChangedOnArm();
   void pollHall2(uint64_t now);
   bool simHall(uint64_t now, bool edge);
-  void hallOnly();
+  bool hallOnly();
   void waitForResume();
   void lidNotify(bool closed);
   void acceptHall(int level, uint64_t now, const char *when);
@@ -784,6 +788,9 @@ class PianoKeyboard : public IOService {
   static bool panelPublished(void *target, void *, IOService *, IONotifier *);
   static IOReturn displayInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   void releaseAll();
+  void releaseTouch();
+  void releaseMt();
+  IOReturn sendKeys();
   void describe(uint64_t seconds);
   bool romWrite(uint8_t value);
   int romRead();
@@ -897,25 +904,26 @@ void PianoKeyboard::run()
 {
   if (!step(1, "survey (read only): pins, hall sensor, rails, RSC")) return;
   survey();
-  const bool served = step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
-                      step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
-                      step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
-                      step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
-                      step(6, "serving: gpio97 rising interrupt, frames read from register 0x4c");
-  setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
-  if (!served) {
-    armHallEdge();
-    armHallEdge2();
-    hallOnly();
-    return;
-  }
-  armIrq();
   armHallEdge();
   armHallEdge2();
-  if (!publish()) {
-    hallOnly();
-    return;
+  for (;;) {
+    const bool served = step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
+                        step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
+                        step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
+                        step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
+                        step(6, "serving: gpio97 rising interrupt, frames read from register 0x4c");
+    setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
+    if (served) break;
+    // No a2 is possible until the MCU boots. Quiesce a partial ROM transfer
+    // and wait for fresh placement evidence, never a retry deadline.
+    if (piano_keyboard_stage == -4 || piano_keyboard_stage == -5) {
+      drive(kSleep, false);
+      drive(kReset, false);
+    }
+    if (!hallOnly()) return;
   }
+  armIrq();
+  publish();  // keep receiving a2 even when a HID child could not start
   setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
   serve();
 }
@@ -1176,9 +1184,9 @@ void PianoKeyboard::waitForResume()
   IOLockUnlock(fSleepLock);
 }
 
-void PianoKeyboard::hallOnly()
+bool PianoKeyboard::hallOnly()
 {
-  if (fHall < 0) return;
+  if (fHall < 0) return false;
   note("hall: no keyboard (bring-up stopped at step %d)", piano_keyboard_stage);
   fStartMs = nowMs();
   lidNotify(!fHall);
@@ -1191,8 +1199,11 @@ void PianoKeyboard::hallOnly()
       continue;
     }
     const uint64_t now = nowMs();
+    const bool wasOpen = fHall == 1;
     pollHall(now);
     pollHall2(now);
+    if (piano_keyboard_stage < 0 && !wasOpen && fHall == 1 &&
+        !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return true;
     const uint32_t wait = fHallDebounce.waitMs(nowMs(), fIrq.hall.live() ? Earliest::forever : fPoll.config().hallMs);
     fIrq.wait(control, wait, false, [&] {
       return __atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE) || hallChangedOnArm();
@@ -1317,6 +1328,12 @@ bool PianoKeyboard::loadFirmware()
   }
   unsigned blocks = 0;
   for (uint32_t offset = 0; offset < code; ++blocks) {
+    // After a cold-start failure the Hall worker is already in the power
+    // tree. Do not hold its park request behind an entire image transfer.
+    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {
+      stage(-5, "firmware: sleep during setup");
+      return false;
+    }
     const unsigned n = dataCommand(fWire, piano_keyboard_firmware, code, offset);
     r = fBus.write(kAddress, fWire, kDataWire);
     IOSleep(3);
@@ -1360,6 +1377,7 @@ void PianoKeyboard::armIrq()
 bool PianoKeyboard::publish()
 {
   for (unsigned k = 0; k < 2; ++k) {
+    if (fHid[k]) continue;  // a sibling may already have started
     const Kind kind = k ? Kind::touchpad : Kind::keyboard;
     PianoKeyboardHID *hid = OSTypeAlloc(PianoKeyboardHID);
     if (hid) {
@@ -1373,6 +1391,7 @@ bool PianoKeyboard::publish()
       return false;
     }
     hid->setProperty(kIOHIDBuiltInKey, true);
+    if (kind == Kind::keyboard) hid->setProperty("AppleVendorSupported", true);
     if (!hid->attach(this)) {
       OSSafeReleaseNULL(hid);
       stage(-6, "HID device: attach");
@@ -1387,9 +1406,9 @@ bool PianoKeyboard::publish()
     fHid[k] = hid;
     note("HID device %s: vendor %#x product %#x, usage %#x/%#x, %u-byte descriptor, registry ID %#llx", deviceInfo(kind).product,
          kVendorId, kProductId, deviceInfo(kind).usagePage, deviceInfo(kind).usage,
-         k ? gTouchpad.length : deviceInfo(kind).descriptorBytes, hid->getRegistryEntryID());
+         k ? gTouchpad.length : unsigned(sizeof kCoverKeyboardDescriptor), hid->getRegistryEntryID());
   }
-  if (gArgs.mt) {
+  if (gArgs.mt && !fMtHid) {
     PianoKeyboardMT *mt = OSTypeAlloc(PianoKeyboardMT);
     if (mt && mt->init(nullptr)) {
       mt->setProperty(kIOHIDBuiltInKey, true);
@@ -1409,6 +1428,7 @@ bool PianoKeyboard::publish()
     }
     if (!fMtHid) note("multitouch device: FAILED to publish: continuing with the plain pointer only");
   }
+  if (fPublished) return true;
   if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
     fPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, eventServicePublished, this, nullptr);
     matching->release();
@@ -1469,7 +1489,8 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
 {
   if (!fMtHid) return;
   const uint64_t stamp = now + frame.dtMs;
-  if (stamp > fMtLastMs) fMtLastMs = stamp;
+  // A lift sequence and the next start can share one WN8030 drain.
+  fMtLastMs = stamp > fMtLastMs ? stamp : fMtLastMs + 1;
   uint8_t b[pianotouch::kMtMaxReport];
   const unsigned len = pianotouch::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
   gPerfInput.notify(pianoperf::kPointer);
@@ -1477,6 +1498,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
+  fDelivery.result(frame, rc == kIOReturnSuccess);
   if (origin == Origin::cover) {
     pianohid::ActivityContact down[kMtFrameFingers];
     unsigned n = 0;
@@ -1512,22 +1534,35 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
 void PianoKeyboard::releaseAll()
 {
   const uint8_t keyboard[kKeyboardBytes] = {kIdKeyboard}, consumer[kConsumerBytes] = {kIdConsumer};
-  uint8_t pointer[kPointerBytes];
-  Pointer::release(pointer);
-  send(Kind::keyboard, keyboard, sizeof keyboard, Origin::driver);
-  send(Kind::keyboard, consumer, sizeof consumer, Origin::driver);
-  send(Kind::touchpad, pointer, sizeof pointer, Origin::driver);
-  // The multitouch device's end sequence for whatever a detach or a blank leaves tracked (lift, gone, empty).
-  if (fMtHid) {
-    CoverMtOut mo;
-    fPointer.mtRelease(&mo);
-    const uint64_t now = nowMs();
-    for (unsigned i = 0; i < mo.frameCount; ++i) sendMt(mo.frames[i], now, Origin::driver);
-  }
-  fPointer.reset();
-  fKeyFilter.reset();
+  const bool keysUp = send(Kind::keyboard, keyboard, sizeof keyboard, Origin::driver) == kIOReturnSuccess;
+  const bool mediaUp = send(Kind::keyboard, consumer, sizeof consumer, Origin::driver) == kIOReturnSuccess;
+  fKeyFilter.reset(keysUp, mediaUp);
   fBrightness = pianobacklight::KeyWatch();
   memset(fLastKeys + 1, 0, kKeyboardBytes - 1);
+  releaseTouch();
+}
+
+// A pad-only switch must not lift a held key.
+void PianoKeyboard::releaseTouch()
+{
+  uint8_t pointer[kPointerBytes];
+  Pointer::release(pointer);
+  send(Kind::touchpad, pointer, sizeof pointer, Origin::driver);
+  releaseMt();
+  fPointer.reset();
+}
+
+void PianoKeyboard::releaseMt()
+{
+  if (!fMtHid) return;
+  CoverMtOut mo;
+  if (fDelivery.resync) fDelivery.release(&mo);
+  else fPointer.mtRelease(&mo);
+  const uint64_t now = nowMs();
+  for (unsigned i = 0; i < mo.frameCount; ++i) {
+    sendMt(mo.frames[i], now, Origin::driver);
+    if (fDelivery.resync) break;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------------ step 6
@@ -1552,13 +1587,14 @@ bool PianoKeyboard::sendAttachCommands(int light, uint8_t state, const char **at
   // Keep tracing replies even if the refresh changes the raw attach byte.
   fAndroidAttachTrace |= android;
   Command list[kMaxAttachCommands];
-  const unsigned n = attachCommands(fCaps, gArgs.touchpad, light < 0 ? 101u : uint32_t(light), list, state);
+  const unsigned n = attachCommands(fCaps, fSession.pad.command(gArgs.touchpad), light < 0 ? 101u : uint32_t(light), list, state);
   bool sent = true;
   for (unsigned i = 0; i < n; ++i) {
     const bool ok = sendCommand(list[i], android);
     if (attachQuery && list[i].cmd == kCmdQueryAttach) *attachQuery = ok ? "0xa1 = 1 sent" : "0xa1 = 1 write failed";
     sent = sent && ok;
   }
+  fSession.complete(state, sent);
   return sent;
 }
 
@@ -1606,19 +1642,34 @@ void PianoKeyboard::backlight(int value, const char *why)
 void PianoKeyboard::coverAttached(uint8_t state)
 {
   const bool on = connectedBit(state);
-  if (fGate.attach(on)) releaseAll();
-  if (fCover.observeAttach(state)) {
+  const bool changed = fCover.observeAttach(state);
+  const bool start = fSession.begin(fAttached, state, changed);
+  // A failed verdict ends the held set, but bit 0 still owns physical
+  // presence. Keep accepting the same valid WN8030 input as Linux.
+  if (fGate.attach(on) || (changed && fCover.link() == KeyboardLink::failed)) releaseAll();
+  if (changed) {
     const KeyboardLink next = fCover.link();
     setProperty("piano-keyboard-link", linkName(next));
     setProperty("piano-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
     published("piano-keyboard-attached");  // observers read both properties at this edge
   }
-  if (on == fAttached) return;
   fAttached = on;
   if (!on) {
-    fBacklight.detach();
-    return;
+    fPointer.disconnect();
+    fAndroidAttachTrace = false;
   }
+  if (!on || fCover.link() == KeyboardLink::failed) {
+    fTouchSeen = false;
+    fBacklight.detach();
+  }
+  if (!start) return;
+  // Reuse children that started successfully. Never republish them, even
+  // after a failed sibling or an a2 refresh in the unblank drain.
+  if ((!fHid[0] || !fHid[1] || (gArgs.mt && !fMtHid)) && publish()) {
+    stage(6, "serving after HID setup");
+    setProperty("piano-keyboard-stage", uint64_t(6), 32);
+  }
+  fBacklight.detach();
   ++fAttaches;
   sendAttachCommands(fBacklight.attach(nowMs()), state);
   fKeepaliveMs = nowMs() + 12000;
@@ -1657,6 +1708,17 @@ bool PianoKeyboard::readFrame()
   return f == Frame::reports;
 }
 
+IOReturn PianoKeyboard::sendKeys()
+{
+  IOReturn result = kIOReturnSuccess;
+  fKeyFilter.deliver([&](const uint8_t *bytes, unsigned length) {
+    const IOReturn rc = send(Kind::keyboard, bytes, length);
+    if (rc != kIOReturnSuccess) result = rc;
+    return rc == kIOReturnSuccess;
+  });
+  return result;
+}
+
 void PianoKeyboard::dispatch(const Report &r)
 {
   char line[220];
@@ -1664,16 +1726,15 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdKeyboard: {
     ++fKeys;
     if (!fGate.pass()) return;   // the cover closed (piano-keyboard-lid-drop=1)
-    uint8_t out[kKeyboardBytes];
     const uint64_t now = nowMs();
-    const bool rollover = fKeyFilter.filter(r.bytes, out);
+    const bool rollover = fKeyFilter.filter(r.bytes);
     if (!rollover) {
       if (Keys::newKey(fLastKeys, r.bytes)) fPointer.keyTyped(now);   // the typing guard
       if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.keyboard(r.bytes), "the cover");   // raw usages
       memcpy(fLastKeys, r.bytes, kKeyboardBytes);
     }
     backlight(fBacklight.input(now), "backlight (a key after idle)");
-    const IOReturn rc = send(Kind::keyboard, out, kKeyboardBytes);
+    const IOReturn rc = sendKeys();
     if (!fAndroidAttachTrace && (fKeys <= 3 || fKeys % 100 == 0))
       note("key report %u to macOS: %s", fKeys, rc ? "handleReport FAILED" : "handleReport ok");
     if (fAndroidAttachTrace && fHid[0])
@@ -1683,21 +1744,29 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdConsumer: {
     ++fConsumer;
     if (!fGate.pass()) return;
-    const IOReturn rc = send(Kind::keyboard, r.bytes, kConsumerBytes);
-    backlight(fBacklight.consumer(le16(r.bytes + 1), nowMs()), "backlight (keyboard-brightness key)");
-    if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.consumer(le16(r.bytes + 1)), "the cover");
+    if (fKeyFilter.consumer(le16(r.bytes + 1))) {
+      const uint16_t usage = fKeyFilter.consumerUsage();
+      backlight(fBacklight.consumer(usage, nowMs()), "backlight (keyboard-brightness key)");
+      if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.consumer(usage), "the cover");
+    }
+    const IOReturn rc = sendKeys();
     if (fConsumer <= 20)
       note("consumer %u: %s", fConsumer, rc ? "handleReport FAILED" : "handleReport ok");
     return;
   }
   case kIdTouchpad: {
     ++fTouch;
-    if (!fGate.pass()) return;
+    if (!fGate.pass() || fSession.pad.userDisabled) return;
     if (!fTouchSeen) note("touchpad detected (first report 0x19): a cover with a touchpad");
     fTouchSeen = true;
     uint8_t out[2][kPointerBytes];
     CoverMtOut mo;
     const uint64_t now = nowMs();
+    if (fDelivery.resync) {
+      releaseMt();
+      if (fDelivery.resync) return;
+      fPointer.mtRestart();
+    }
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
     const unsigned n = fPointer.touch(r.bytes, now, out, gArgs.mt ? &mo : nullptr);
     for (unsigned i = 0; i < n; ++i) {
@@ -1705,7 +1774,10 @@ void PianoKeyboard::dispatch(const Report &r)
       if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");
     }
     // The claimed frames (two or more counted fingers, through the end sequences) to the multitouch device.
-    for (unsigned i = 0; i < mo.frameCount; ++i) sendMt(mo.frames[i], now);
+    for (unsigned i = 0; i < mo.frameCount; ++i) {
+      sendMt(mo.frames[i], now);
+      if (fDelivery.resync) break;
+    }
     // A three-finger swipe (piano-keyboard-gestures=1): Control + the arrow through the keyboard device.
     const Swipe swipe = fPointer.takeSwipe();
     if (swipe != Swipe::none) {
@@ -1733,7 +1805,7 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdMouse: {
     ++fMouse;
     if (!fGate.pass()) return;
-    if (!gArgs.mouse || fTouchSeen) return;
+    if (!gArgs.mouse || fTouchSeen || fSession.pad.userDisabled) return;
     uint8_t out[kPointerBytes];
     Pointer::mouse(r.bytes, out);
     send(Kind::touchpad, out, kPointerBytes);
@@ -1764,6 +1836,8 @@ void PianoKeyboard::dispatch(const Report &r)
     if (++fAcks <= 12 || fAcks % 100 == 0 || fAndroidAttachTrace)
       note("command ack %u: command %#04x status %u", fAcks, r.bytes[6], r.bytes[7]);
   } else if (v == Vendor::state) {
+    if (fAttached && r.bytes[4] == kCmdTouchpad && r.bytes[5] && fSession.pad.onState(r.bytes[6]))
+      releaseTouch();
     if (++fStates <= 12 || fStates % 100 == 0 || fAndroidAttachTrace)
       note("command state %u: command %#04x = %02x", fStates, r.bytes[4], r.bytes[6]);
   } else if (fAndroidAttachTrace) {
@@ -2022,9 +2096,11 @@ void PianoKeyboard::unblank(const char *why, bool retry)
 {
   drive(kSleep, true);
   const unsigned waited = ReadyWait::run([] { return level(kIrq); }, [](unsigned ms) { IOSleep(ms); });
+  const uint32_t before = fAttaches;
   unsigned drained = 0;
   while (drained < 8 && readFrame()) ++drained;
   fReadAgain = drained == 8;
+  if (fAttached && before != fAttaches) return;  // a2 already restored this session
   if (retry) {
     // The drain may have delivered a detach or a good a2. Leave that edge alone.
     if (fCover.retryPending() && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE) && pianodisplay::readState(fDisplay) == 1) {
