@@ -8,7 +8,9 @@
 // What it adds, all of it public KPI or the families' own exported functions (no Apple class is subclassed, nothing is added to
 // the collection):
 //   - the identity airportd's enumeration and SystemConfiguration look for (the private evidence notes section
-//     4): the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
+//     4): the controller's class chain carries the name IO80211Controller (a class of ours by that name, between PianoWifiEthernet
+//     and this one: IO80211Family is not in our native collection, so the name is free; IOKit matching and IOObjectConformsTo
+//     compare class names), the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
 //     (BSD type 6 / IFT_ETHER, family Ethernet, subfamily 3) through IONetworkInterface::setInterfaceSubType, IONetworkingFamily's
 //     exported setter (not in the SDK header; 27.3 disassembly: it stores the value for attachToDataLinkLayer, which puts it in
 //     ifnet_init_eparams.subfamily, only before the interface is attached; docs/drivers/wifi-menu.md section 5.1);
@@ -17,7 +19,7 @@
 //     occurrence logged;
 //   - the apple80211 kernel events (power, scan, link and association transitions) with kev_post_msg, as UniXNU-sheng's WifiNet.cpp does;
 //   - the controller registered (registerService) once the filter answers, so that launchd's IOKit match for airportd
-//     (IOProviderClass IO80211Controller, which PianoAwdl's controller satisfies) finds en0 answering.
+//     (IOProviderClass IO80211Controller) can fire only when the requests are answered.
 // One log line per distinct request (number, direction, length, result), a summary every 60 s while anything changed. Never a
 // network's name or address in the log.
 #pragma once
@@ -60,10 +62,15 @@ extern "C" bool piano_netif_set_flags(IONetworkInterface *netif, unsigned short 
 #define EJUSTRETURN (-2)   // sys/errno.h's kernel-private value: handled, the caller returns 0 and nothing after runs
 #endif
 
+// The class name airportd's launch match and SystemConfiguration's Wi-Fi test look for. Nothing but the name.
 #include <PianoPowerContract.h>
-#include "PianoAwdl/PianoAwdlRadio.h"
 
-class PianoWifi80211 : public PianoWifiEthernet {
+class IO80211Controller : public PianoWifiEthernet {
+  OSDeclareDefaultStructors(IO80211Controller)
+};
+OSDefineMetaClassAndStructors(IO80211Controller, PianoWifiEthernet)
+
+class PianoWifi80211 : public IO80211Controller {
   OSDeclareDefaultStructors(PianoWifi80211)
 
   using State = pianowifi::a80211::State;
@@ -86,6 +93,13 @@ class PianoWifi80211 : public PianoWifiEthernet {
   char fIfName[16] = {};
   unsigned fAttachTries = 0;
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
+  IOService *fAwdl = nullptr;   // awdl0's controller (retained)
+  // The interface grant list: airportd and wifip2pd always; the AWDL clients (sharingd, wifivelocityd, rapportd) only while
+  // awdl0 runs (level 8 and a successful spawn), so en0 is unchanged without it.
+  const char *awdlGrantList() const
+  {
+    return (fState && fState->awdl) ? "airportd,wifip2pd,sharingd,wifivelocityd,rapportd" : "airportd,wifip2pd";
+  }
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // last DRIVER_AVAILABLE value attempted (-1: none yet); guarded by fSyncLock
   uint64_t fRegulatoryNotified = 0;   // guarded by fSyncLock
@@ -188,7 +202,7 @@ class PianoWifi80211 : public PianoWifiEthernet {
                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
                     IOReturn result, uint64_t calls);
   void noteUcFailure(const char *reason, const IOExternalMethodArguments *args, uint32_t cmd, uint32_t length, uint64_t data,
-                     uint32_t type, int32_t value, IOReturn result);
+                     uint32_t type, int32_t value, const uint8_t *raw, uint32_t rawBytes, IOReturn result);
   static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
   static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
   void setUcMode(uint32_t mode, const char *why);
@@ -203,7 +217,7 @@ class PianoWifi80211 : public PianoWifiEthernet {
 
 #include "PianoWifi80211Uc.h"
 
-OSDefineMetaClassAndStructors(PianoWifi80211, PianoWifiEthernet)
+OSDefineMetaClassAndStructors(PianoWifi80211, IO80211Controller)
 
 // The caller of a request, in its own thread (the ioctl's, or the user client's selector): the kernel's own process, root, and
 // whether the task holds the Wi-Fi entitlement (WifiApple80211.h mayRequest; the upstream fork's babc411, BSD-2-Clause-Patent).
@@ -365,14 +379,14 @@ IOService *PianoWifi80211::probe(IOService *provider, SInt32 *score)
 {
   uint32_t on = 1;
   if (PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) && !on) return nullptr;
-  return PianoWifiEthernet::probe(provider, score);
+  return IO80211Controller::probe(provider, score);
 }
 
 // Inside PianoWifiEthernet::start's attachInterface, before the interface is registered (and so before the network stack
 // attaches it): the subfamily and the role, which the network stack and airportd read once.
 bool PianoWifi80211::configureInterface(IONetworkInterface *netif)
 {
-  if (!PianoWifiEthernet::configureInterface(netif)) return false;
+  if (!IO80211Controller::configureInterface(netif)) return false;
   fNetif = netif;
   // airportd uses the attachment's IFF_UP as its default power preference.
   // Publish administrative availability before that event can be queued; a
@@ -414,6 +428,7 @@ bool PianoWifi80211::start(IOService *provider)
     return false;
   }
   reset(*fState);
+  fState->awdl = PianoWifiAwdl::enabled();   // this en0 is awdl0's parent (caps bit 32, IOC 94/95/450)
   uint32_t accept = 0;
   if (PE_parse_boot_argn("piano-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
   uint32_t gaps = kGapDefault;
@@ -440,7 +455,7 @@ bool PianoWifi80211::start(IOService *provider)
   // synchronous registration in PianoWifiEthernet::start.
   if (fState->sheng & (kShengInterfaceBinding | kShengInterfaceUc)) uc |= kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf;
   fUcMode = uc;
-  if (!PianoWifiEthernet::start(provider)) return false;   // PianoWifiEthernet: the interface, its data path, the link down
+  if (!IO80211Controller::start(provider)) return false;   // PianoWifiEthernet: the interface, its data path, the link down
   IOEthernetAddress mac = {};
   getHardwareAddress(&mac);
   for (unsigned i = 0; i < 6; ++i) fState->mac[i] = mac.bytes[i];
@@ -477,6 +492,13 @@ bool PianoWifi80211::start(IOService *provider)
   arm(fAttachCall, kAttachTickMs);
   armAssociation();
   fAssociationDark.start(pianodark::kSlotWifi80211, associationDarkChanged, this);
+  if (fState->awdl) {
+    // awdl0: a second controller under this one, with its own interface and user client; a refusal leaves en0 untouched.
+    fAwdl = PianoWifiAwdl::spawn(this, fAddress.bytes);
+    note80211("awdl0's control plane %s", fAwdl ? "started" : "FAILED to start");
+    // A failed spawn leaves en0 as without AWDL: no caps bit 32, IOC 94/95/450 refused, the two-process grant list.
+    if (!fAwdl) fState->awdl = false;
+  }
   return true;
 }
 
@@ -533,7 +555,7 @@ void PianoWifi80211::attachStep()
   registerService();
   __atomic_store_n(&fRegistered, true, __ATOMIC_RELEASE);
   setProperty("piano-wifi-apple80211-answering", fIfName);   // the BSD name; the airportd starter waits for this key
-  note80211("%s: the controller is registered (class chain PianoWifi80211 < PianoWifiEthernet): airportd's "
+  note80211("%s: the controller is registered (class chain PianoWifi80211 < IO80211Controller < PianoWifiEthernet): airportd's "
             "IOKit match may fire", fIfName);
   // Publish the completed binding before sending the initial BSD notifications.
   postEvent(pianowifi::a80211::kEvPowerChanged);
@@ -766,7 +788,6 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   const bool sae = piano_wifi_assoc_sae_enabled() != 0;
   const bool saeFlipped = sae != fState->sae;
   fState->sae = sae;
-  fState->awdlEnabled = piano_wifi_airlink_available() != 0;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegulatory ? &regulatory : nullptr, countrySet);
   if (!set && type == kScanResult && !a.error && piano_wifi_assoc_scan_epoch() != fScanEpoch) {
     fState->scan.count = fState->cursor = 0;
@@ -861,10 +882,6 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       note80211("PianoWifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
     syncAssociation(true, powerSetAccepted);
     if (powerSetAccepted) armAssociation();
-  }
-  if (a.effects & kDoVirtualIfCreate) {
-    a.error = piano_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
-    note80211("%s: PianoWifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);
   const bool first = fSeen->first(type, set, length, a.error);
@@ -1233,13 +1250,14 @@ void PianoWifi80211::noteIdentity(const char *why)
   }
   char ifOverride[48] = "(absent)";
   if (fNetif) text(fNetif, "IOClassNameOverride", ifOverride, sizeof ifOverride);
-  note80211("identity (%s): controller class PianoWifi80211, IOClassNameOverride %s; interface class %s, "
+  note80211("identity (%s): controller class PianoWifi80211 < IO80211Controller, IOClassNameOverride %s; interface class %s, "
             "IOClassNameOverride %s, IO80211InterfaceRole %s, IOInterfaceName %s, IOInterfaceNamePrefix %s, IOInterfaceUnit %d; "
             "BSD %s", why, override, ifClass, ifOverride, role, name, prefix, unit, fIfName[0] ? fIfName : "(none yet)");
 }
 
 // IOClassNameOverride = "IO80211Controller" (ADOPTION.md P0): the one discovery input of 27.3's CoreWiFi that we lack. CoreWiFi
-// reads registry properties (it imports no IOObjectConformsTo).
+// reads registry properties (it imports no IOObjectConformsTo), so the class-name chain that satisfies launchd and
+// SystemConfiguration says nothing to it.
 void PianoWifi80211::setOverride(bool on, bool onInterface)
 {
   if (on) setProperty("IOClassNameOverride", "IO80211Controller");
@@ -1273,13 +1291,13 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     setProperty("IO80211InterfaceRole", "Infrastructure");
     if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
     setProperty("IOInterfaceNamePrefix", "en");
-    setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd");
+    setProperty("NativeSandboxGrantProcess", awdlGrantList());
     if (fNetif) {
       fNetif->setProperty(kIOPrimaryInterface, true);
       fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
       fNetif->setProperty("IOInterfaceNamePrefix", "en");
       fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      fNetif->setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd");
+      fNetif->setProperty("NativeSandboxGrantProcess", awdlGrantList());
       if (fUcMode & pianowifi::a80211::kUcOffer)
         fNetif->setProperty("IOUserClientClass", "PianoWifi80211Uc");
     }
@@ -1527,7 +1545,7 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
 {
   const uint32_t mode = ucMode();
   if (!handler) {
-    noteUcFailure("newUserClient handler pointer is null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnBadArgument);
+    noteUcFailure("newUserClient handler pointer is null", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
   if (!(mode & pianowifi::a80211::kUcOffer)) {
@@ -1535,15 +1553,15 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (no client offered: mode 0x1 is off)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnUnsupported);
-    return PianoWifiEthernet::newUserClient(owningTask, security, type, properties, handler);
+    noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
+    return IO80211Controller::newUserClient(owningTask, security, type, properties, handler);
   }
   if (type != 0) {
     IOLockLock(fLock);
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (only IOServiceOpen type 0 is supported)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient type is not zero", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnUnsupported);
+    noteUcFailure("newUserClient type is not zero", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
     return kIOReturnUnsupported;
   }
   PianoWifi80211Uc *client = OSTypeAlloc(PianoWifi80211Uc);
@@ -1553,7 +1571,7 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (no memory)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient allocation or init failed", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNoMemory);
+    noteUcFailure("newUserClient allocation or init failed", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnNoMemory);
     return kIOReturnNoMemory;
   }
   if (!client->attach(this) || !client->start(this)) {
@@ -1563,7 +1581,7 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
     ++fUcRefused;
     IOLockUnlock(fLock);
     noteUserClient("refused (the client did not start)", owningTask, uint32_t(type), 0);
-    noteUcFailure("newUserClient start failed", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnError);
+    noteUcFailure("newUserClient start failed", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnError);
     return kIOReturnError;
   }
   IOLockLock(fLock);
@@ -1584,23 +1602,22 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
   uint32_t cmd = ~0u, length = ~0u, type = ~0u;
   int32_t val = 0;
   uint64_t data = 0;
-  const uint32_t want = large ? kUcLargeBytes : kUcSmallBytes;
-  struct StagedInputGuard {   // the copy may carry a credential (SET 20, SET 3): wiped and freed on every way out
-    uint8_t *buf;
-    uint32_t bytes;
-    ~StagedInputGuard()
-    {
-      if (!buf) return;
-      for (volatile uint8_t *p = buf; p < buf + bytes; ++p) *p = 0;
-      IOFreeData(buf, bytes);
-    }
-  } staged{nullptr, want};
+  uint8_t rawSnapshot[32] = {};
+  uint32_t rawSnapshotBytes = 0;
+  uint8_t *stagedInput = nullptr;
   const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
   uint32_t inputBytes = args->structureInputSize;
+  auto snapshot = [&]() {
+    rawSnapshotBytes = inputBytes < sizeof rawSnapshot ? inputBytes : uint32_t(sizeof rawSnapshot);
+    if (in && rawSnapshotBytes) memcpy(rawSnapshot, in, rawSnapshotBytes);
+  };
   auto fail = [&](const char *reason, IOReturn result) -> IOReturn {
-    noteUcFailure(reason, args, cmd, length, data, type, val, result);
+    noteUcFailure(reason, args, cmd, length, data, type, val, rawSnapshot, rawSnapshotBytes, result);
+    if (stagedInput) IOFreeData(stagedInput, large ? kUcLargeBytes : kUcSmallBytes);
+    stagedInput = nullptr;
     return result;
   };
+  const uint32_t want = large ? kUcLargeBytes : kUcSmallBytes;
   const uint32_t offset = large ? kUcLargeBytes - kUcSmallBytes : 0;
   IOMemoryDescriptor *inputDescriptor = args->structureInputDescriptor;
   const IOByteCount inputDescriptorLength = inputDescriptor ? inputDescriptor->getLength() : 0;
@@ -1615,16 +1632,17 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
     return fail("input descriptor prepare refused", kIOReturnBadArgument);
   }
   if (inputDescriptor) {
-    staged.buf = static_cast<uint8_t *>(IOMallocData(want));
-    if (!staged.buf || !pianowifi::a80211::readDescriptor(inputDescriptor, inputDescriptorLength, staged.buf, want)) {
+    stagedInput = static_cast<uint8_t *>(IOMallocData(want));
+    if (!stagedInput || !pianowifi::a80211::readDescriptor(inputDescriptor, inputDescriptorLength, stagedInput, want)) {
       return fail("input descriptor allocation or read failed", kIOReturnBadArgument);
     }
-    in = staged.buf;
+    in = stagedInput;
     inputBytes = want;
   }
   if (!in || inputBytes < want) {
     return fail("inline input structure is shorter than the selected structure", kIOReturnBadArgument);
   }
+  snapshot();
   // Keep the field reads below inside the structure supplied by IOUserClient.
   // The selector-6 size/offset pair is a host-derived ABI fact and must not be
   // trusted until the 40-byte request fits; a stale large-layout constant must
@@ -1748,6 +1766,7 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
   ++fUcSelectors;
   IOLockUnlock(fLock);
   // The driver's own errno reaches user space here (which the ioctl path cannot do): 5 ends a scan's result list.
+  if (stagedInput) IOFreeData(stagedInput, want);
   if (e == EJUSTRETURN || e == 0) {
     if (cmd == kUcGetCmd && type == kScanResult) {
       IOLockLock(fLock);
@@ -1771,7 +1790,7 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
   }
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
   if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
-    noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, result);
+    noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, rawSnapshot, rawSnapshotBytes, result);
   return result;
 }
 
@@ -1805,10 +1824,11 @@ void PianoWifi80211::noteSelector(uint32_t selector, uint32_t inBytes, uint32_t 
 }
 
 void PianoWifi80211::noteUcFailure(const char *reason, const IOExternalMethodArguments *args, uint32_t cmd, uint32_t length,
-                                   uint64_t data, uint32_t type, int32_t value, IOReturn result)
+                                   uint64_t data, uint32_t type, int32_t value, const uint8_t *raw, uint32_t rawBytes,
+                                   IOReturn result)
 {
   // A malformed caller can hit this path repeatedly while CoreWLAN retries. Keep enough evidence for the next boot without
-  // turning a retry loop into a console flood or logging raw payload bytes (inline SET 20/SET 3 carry credentials).
+  // turning a retry loop into a console flood.
   const uint32_t serial = __atomic_fetch_add(&fUcFailureLogs, 1u, __ATOMIC_RELAXED);
   if (serial >= 32) return;
   auto contains = [](uint64_t pointer, const void *base, uint32_t bytes) {
@@ -1819,8 +1839,16 @@ void PianoWifi80211::noteUcFailure(const char *reason, const IOExternalMethodArg
   const char *where = data == 0 ? "null" : "user address";
   if (args && contains(data, args->structureInput, args->structureInputSize)) where = "inside input";
   else if (args && contains(data, args->structureOutput, args->structureOutputSize)) where = "inside output";
-  note80211("%s: IOUC failure (%s) result %#x cmd %#x len %u data %s type %#x val %d", fIfName, reason,
-            unsigned(result), unsigned(cmd), unsigned(length), where, unsigned(type), int(value));
+  char bytes[65] = {};
+  const char *hex = "0123456789abcdef";
+  const uint32_t count = rawBytes < 32 ? rawBytes : 32;
+  for (uint32_t i = 0; i < count; ++i) {
+    bytes[i * 2] = hex[raw[i] >> 4];
+    bytes[i * 2 + 1] = hex[raw[i] & 0xf];
+  }
+  note80211("%s: IOUC failure (%s) result %#x cmd %#x len %u data %s type %#x val %d request[0..31]=%s", fIfName, reason,
+            unsigned(result), unsigned(cmd), unsigned(length), where, unsigned(type), int(value),
+            count ? bytes : "(unavailable)");
 }
 
 int PianoWifi80211::sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -2005,7 +2033,11 @@ void PianoWifi80211::stop(IOService *provider)
   }
   if (__atomic_load_n(&fRegistered, __ATOMIC_ACQUIRE)) report("at the stop");
   OSSafeReleaseNULL(fWifi);
-  PianoWifiEthernet::stop(provider);
+  if (fAwdl) {   // awdl0's controller is this one's child: it goes first
+    fAwdl->terminate(kIOServiceSynchronous);
+    OSSafeReleaseNULL(fAwdl);
+  }
+  IO80211Controller::stop(provider);
 }
 
 void PianoWifi80211::free()
@@ -2024,5 +2056,5 @@ void PianoWifi80211::free()
   fSyncLock = nullptr;
   if (fLock) IOLockFree(fLock);
   fLock = nullptr;
-  PianoWifiEthernet::free();
+  IO80211Controller::free();
 }

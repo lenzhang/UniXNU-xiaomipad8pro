@@ -340,7 +340,7 @@ static void checkRegulatoryAnswers(Rig &rig, const char *country, std::initializ
   }
   const auto reply = rig.ask(false, kChannelsInfo, kChannelsInfoBytes);
   CHECK(!reply.error && reply.wrote == kChannelsInfoBytes);
-  CHECK((rig.u32(kChannelsInfoCountAt) & 0xffff) == channels.size());
+  CHECK(rig.u32(kChannelsInfoCountAt) == channels.size());
   uint32_t index = 0;
   for (const auto &channel : channels) {
     CHECK(*rig.at(kChannelsInfoChannelAt + index) == channel.channel);
@@ -383,8 +383,8 @@ static void testRegulatorySnapshot()
     CHECK(rig.u32(4) == 22 && rig.u32(16) == (kChan20MHz | kChan2GHz | kChanActive));
   }
   CHECK(rig.ask(false, kChannelsInfo, kChannelsInfoBytes).wrote == kChannelsInfoBytes);
-  CHECK((rig.u32(kChannelsInfoCountAt) & 0xffff) == 22);
-  CHECK(*rig.at(kChannelsInfoChannelAt + 21) == 165);
+  CHECK(rig.u32(kChannelsInfoCountAt) == 22);
+  CHECK(*rig.at(kChannelsInfoChannelAt + 21 * kLegacyChannelsInfoStride) == 165);
   CHECK(rig.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
 
   renew(link);
@@ -467,7 +467,7 @@ static void testRegulatorySnapshot()
   receive(regulatoryEvent("JP", true, 1, 1, {{2402, 2482}, {5170, 5835}, {5945, 7125, 80}}));
   CHECK(link.chanList.count == kAssocChannelCount);
   CHECK(rig.ask(false, kChannelsInfo, kChannelsInfoBytes).wrote == kChannelsInfoBytes);
-  CHECK((rig.u32(kChannelsInfoCountAt) & 0xffff) == kAssocChannelCount);
+  CHECK(rig.u32(kChannelsInfoCountAt) == kAssocChannelCount);
   CHECK(*rig.at(kChannelsInfoChannelAt + kAssocChannelCount - 1) == 165);
   CHECK(!*rig.at(kChannelsInfoChannelAt + kAssocChannelCount));
   const uint64_t beforeReset = rig.regulatory->revision;
@@ -532,13 +532,12 @@ static void testWifiGapWidthsAndPhy()
     CHECK(info[kChannelsInfo80At + i] == (widths[i] >= 80));
     CHECK(info[kChannelsInfoDfsAt + i] == (freqs[i] >= 5260 && freqs[i] <= 5320));
   }
-  // without a snapshot: the same arrays, one byte a channel; no 2.4 GHz channel claims 40 or 80 MHz, and 5 GHz ones do but 165
+  // without a snapshot: the legacy layout stands unchanged — its stride puts channel bytes of 2432 and 2437 exactly on the
+  // 40MHZ/80MHZ offsets (5 and 6); the pre-wifi-gap snapshot path wrote its zeros there
   CHECK(fillChannelsInfo(info, sizeof info, nullptr) == kChannelsInfoBytes);
-  CHECK(info[0] == 1 && info[kChannelsInfoChannelAt + 4] == 5 && info[kChannelsInfoChannelAt + 5] == 6);
-  CHECK(info[kChannelsInfo40At] == 0 && info[kChannelsInfo80At] == 0 && info[kChannelsInfo40At + 13] == 1 &&
-        info[kChannelsInfo80At + 13] == 1 && info[kChannelsInfo80At + 21] == 0);
-  auto spec = [&](unsigned i) { return uint16_t(info[kChannelsInfoSpecAt + 2 * i] | info[kChannelsInfoSpecAt + 2 * i + 1] << 8); };
-  CHECK(spec(0) == 0x1001 && spec(13) == (0xd000 | 36));
+  CHECK(info[kChannelsInfo40At] == 5 && info[kChannelsInfo80At] == 6);
+  CHECK(info[kChannelsInfoChannelAt + 4 * kLegacyChannelsInfoStride] == 5 &&
+        info[kChannelsInfoChannelAt + 5 * kLegacyChannelsInfoStride] == 6);
   // the active PHY mode of an association, and Apple's exact 27.3 bit vocabulary (REA ledger 26)
   CHECK(a80211::kPhyHe == 0x100 && kPhyBe == 0x200 && (kPhySupported & a80211::kPhyHe) && !(kPhySupported & kPhyBe));
   CHECK(kChan20MHz == 0x2 && kChan40MHz == 0x4 && kChan80MHz == 0x400 && kChan160MHz == 0x800 && kChanActive == 0x80);
@@ -1101,35 +1100,45 @@ static void testScanAsks()
   CHECK(ready.current == 1 && !c.pending());
 }
 
-// en0 is awdl0's parent while PianoAwdl's handler is registered: CARD_CAPABILITIES bit 32 and VIRTUAL_IF_CREATE handed on with
-// its address and role; without it both stay as they were. NAN (bit 72) is never set.
+// piano-wifi-awdl=1: en0 is awdl0's parent (CARD_CAPABILITIES bit 32, VIRTUAL_IF_CREATE role 6, VIRTUAL_IF_DELETE, GATEWAY_ADDRESS);
+// with the bit off (the default) none of it changes: no bit 32, the three requests stay unsupported. NAN (bit 72) is never set.
 static void testAwdlParentHooks()
 {
-  Rig r;
-  Answer a = r.ask(false, kCardCapabilities, kCapBytes);
-  CHECK(a.error == 0 && !(r.at(0)[kCapAwdl / 8] & (1u << (kCapAwdl % 8))));
-  CHECK(r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes).error == kErrUnsupported);
-  r.st.awdlEnabled = true;
-  a = r.ask(false, kCardCapabilities, kCapBytes);
-  const uint8_t caps[kCapBytes] = {0x4e, 0x66, 0x4a, 0x20, 0x01, 0x40};   // the plain set, dual band, AWDL; no NAN
-  CHECK(a.error == 0 && a.wrote == kCapBytes && std::memcmp(r.at(0), caps, sizeof caps) == 0);
-  auto request = [&](uint32_t version, uint32_t role, const uint8_t (&mac)[6]) {
-    std::memset(r.user.mem.data(), 0, kVirtualIfCreateBytes);
-    r.put32(0, version);
-    std::memcpy(r.user.mem.data() + 4, mac, sizeof mac);
-    r.put32(12, role);
-    return r.ask(true, kVirtualIfCreate, kVirtualIfCreateBytes);
-  };
-  const uint8_t mac[6] = {0x02, 0xaa, 0, 0, 0, 0x55}, none[6] = {};
-  for (uint32_t version : {0u, 1u}) {
-    a = request(version, kVirtualIfRoleAwdl, mac);
-    CHECK(a.error == 0 && (a.effects & kDoVirtualIfCreate) && a.virtualIfRole == kVirtualIfRoleAwdl &&
-          std::memcmp(a.virtualIfMac, mac, sizeof mac) == 0);
+  {
+    Rig r;   // default: awdl off
+    Answer a = r.ask(false, kCardCapabilities, 23);
+    CHECK(a.error == 0 && !(r.at(0)[kCapAwdl / 8] & (1u << (kCapAwdl % 8))));
+    CHECK(r.ask(true, kVirtualIfCreate, 0, false).error == kErrUnsupported);
+    CHECK(r.ask(true, kVirtualIfDelete, 0, false).error == kErrUnsupported);
+    CHECK(r.ask(true, kGatewayAddress, 0, false).error == kErrUnsupported);
   }
-  CHECK(request(2, kVirtualIfRoleAwdl, mac).error == kErrInval && request(0, 2, mac).error == kErrInval);
-  a = request(0, kVirtualIfRoleAwdl, none);
-  CHECK(a.error == kErrInval && !(a.effects & kDoVirtualIfCreate));
-  CHECK(r.ask(true, kVirtualIfCreate, 16).error == kErrInval);
+  {
+    Rig r;
+    r.st.awdl = true;
+    Answer a = r.ask(false, kCardCapabilities, 23);
+    CHECK(a.error == 0 && a.wrote == 23);
+    CHECK(r.at(0)[4] == 0x01 && r.at(0)[9] == 0 && !(r.at(0)[kCapNan / 8] & (1u << (kCapNan % 8))));   // bit 32 set, 72 clear
+    // the rest of the bitmap is what it was (byte 0..3 and 5..22)
+    const uint8_t plain[23] = {0x4e, 0x66, 0x4a, 0, 0x01, 0x40};
+    CHECK(std::memcmp(r.at(0), plain, 23) == 0);
+    // CREATE with role 6 in the 16-byte record (+12): accepted; another role: EOPNOTSUPP; req_val form when no record
+    for (uint32_t off = 0; off < 16; off += 4) r.put32(off, 0);
+    r.put32(12, kVirtualRoleAwdl);
+    CHECK(r.ask(true, kVirtualIfCreate, 16).error == 0);
+    r.put32(12, 7);
+    CHECK(r.ask(true, kVirtualIfCreate, 16).error == kErrUnsupported);
+    r.put32(12, kVirtualRoleAwdl);
+    CHECK(r.ask(true, kVirtualIfCreate, 0, false).error == kErrUnsupported);   // role 0 in req_val
+    CHECK(r.ask(true, kVirtualIfDelete, 0, false).error == 0);
+    CHECK(r.ask(true, kGatewayAddress, 0, false).error == 0);
+    CHECK(r.ask(false, kVirtualIfRole, 0, false).error == kErrUnsupported);   // en0 itself is not virtual (role stays refused)
+  }
+  // The bitmap helper: bit 32 only when asked, never bit 72; the SAE lane does not touch either.
+  uint8_t caps[23];
+  fillCapabilities(caps, true, false);
+  CHECK(caps[4] == 0 && caps[9] == 0x08);   // WPA3-SAE is bit 75 = byte 9 bit 3
+  fillCapabilities(caps, true, true);
+  CHECK(caps[4] == 0x01 && (caps[9] & 0x01) == 0);
 }
 
 int main()
@@ -1297,7 +1306,7 @@ int main()
     CHECK(a.error == 0 && a.wrote == 23 && r.rq.length == 23 && r.at(23)[0] == 0xa5);
     // sheng's ten bits and the scan's two (22: SCAN_REQ_MULTIPLE; 46: the framework waits for SCAN_DONE), nothing else, byte
     // for byte: the image is written out here (1 2 3 6 | 9 10 13 14 | 17 19 22 | 46)
-    const uint8_t plain[23] = {0x4e, 0x66, 0x4a, 0x20, 0, 0x40};
+    const uint8_t plain[23] = {0x4e, 0x66, 0x4a, 0, 0, 0x40};
     CHECK(std::memcmp(r.at(0), plain, sizeof plain) == 0);
     CHECK(r.at(0)[kCapTkip / 8] & (1u << (kCapTkip % 8)));
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
@@ -1331,7 +1340,7 @@ int main()
       laneBits += c.sae;
       CHECK(c.bit < kCapBytes * 8);
     }
-    CHECK(tableBits == 16 && laneBits == 3);
+    CHECK(tableBits == 15 && laneBits == 3);
     CHECK(kCapNamedScan == 22 && kCapScanDoneEvent == 46);
     // the lane's flip is seen by the next request, both ways
     r.st.sae = false;
@@ -1340,11 +1349,11 @@ int main()
     char line[240] = {};
     capabilityLine(line, sizeof line, true);
     CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
-                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 29 dual band, 46 scan-done event, 48 MFP capable, "
+                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 46 scan-done event, 48 MFP capable, "
                             "52 MFP required, 75 WPA3-SAE") == 0);
     capabilityLine(line, sizeof line, false);
     CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
-                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 29 dual band, 46 scan-done event") == 0);
+                            "17 short guard interval at 20 MHz, 19 TSN, 22 named scans, 46 scan-done event") == 0);
     capabilityLine(line, sizeof line, false, true);
     CHECK(std::strcmp(line, "48 MFP capable, 52 MFP required, 75 WPA3-SAE") == 0);
     // a short buffer is cut and terminated inside it; nothing beyond it is written
@@ -1639,8 +1648,8 @@ int main()
     CHECK(a.error == 0 && std::memcmp(r.at(0), "XX", 3) == 0 && r.rq.length == 3);
     r.user.mem.resize(kChannelsInfoBytes + 64, 0xa5);
     a = r.ask(false, kChannelsInfo, kChannelsInfoBytes);
-    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && (r.u32(kChannelsInfoCountAt) & 0xffff) == 22);
-    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt)[21] == 165);
+    CHECK(a.error == 0 && a.wrote == kChannelsInfoBytes && r.u32(kChannelsInfoCountAt) == 22);
+    CHECK(r.at(kChannelsInfoChannelAt)[0] == 1 && r.at(kChannelsInfoChannelAt + 21 * kLegacyChannelsInfoStride)[0] == 165);
     CHECK(r.u32(kChannelsInfoBitmapAt) == (kChan20MHz | kChan2GHz | kChanActive));
     CHECK(r.u32(kChannelsInfoBitmapAt + 13 * sizeof(uint32_t)) == (kChan20MHz | kChan5GHz | kChanActive));
     r.st.gaps = kGapCountryCode;

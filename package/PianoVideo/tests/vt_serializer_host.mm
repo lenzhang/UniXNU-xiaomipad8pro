@@ -259,9 +259,7 @@ static void chromeVp9Format() {
   assert(!CMBlockBufferCopyDataBytes(description, 0, bytes, parameter + 16));
   pianovideo::codec::Config config;
   contract::FormatReport report;
-  assert(!contract::formatRequest(message.data(), uint32_t(message.size()), report, &config, false));
-  assert(report.declinedEnvelope && !strcmp(report.decision, "vp9-native-envelope"));
-  assert(contract::formatRequest(message.data(), uint32_t(message.size()), report, &config, true));
+  assert(contract::formatRequest(message.data(), uint32_t(message.size()), report, &config));   // the session reads the size
   assert(config.vp9.width == 3840 && config.vp9.height == 2160 && config.vp9.profile == 0 &&
          config.vp9.levelByte == 51 && config.depth == 8);
   CFRelease(description);
@@ -271,7 +269,7 @@ static void chromeVp9Format() {
   CFRelease(bitsPerComponent);
   CFRelease(atoms);
   CFRelease(data);
-  std::puts("Chrome VP9 CoreMedia format PASS: 2160p profile 0 level 5.1 accepted with the wide reservation");
+  std::puts("Chrome VP9 CoreMedia format PASS: 2160p profile 0 level 5.1 accepted");
 }
 
 int main(){

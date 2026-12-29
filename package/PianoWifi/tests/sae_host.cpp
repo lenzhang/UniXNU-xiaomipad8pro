@@ -701,7 +701,6 @@ static void testKeys()
     c.seen = true;
     c.vdevId = 0;
     c.index = 4;
-    c.flags = kWmiKeyGroup;
     for (unsigned i = 0; i < 6; ++i) c.peer[i] = kAp5[i];
     CHECK(netKeysMatches(k, c, 0, kAp5));
     c.index = 5;

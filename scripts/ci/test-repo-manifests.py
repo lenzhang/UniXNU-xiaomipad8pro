@@ -23,7 +23,7 @@ COMPILER = KEXT_TOOLS / 'build-native-kext.py'
 SKIP_FILE = 'scripts/ci/self-tests.skip'
 
 # The Ethernet companion builds from the same package as PianoWifi.
-SOURCE_PACKAGES = {'PianoWifiEthernet': 'PianoWifi', 'PianoAwdl': 'PianoWifi'}
+SOURCE_PACKAGES = {'PianoWifiEthernet': 'PianoWifi'}
 # These two packages use UPSTREAM for their GPL-2.0-or-later license declaration.
 LICENSE_IN_UPSTREAM = {'ARMPlatformStandIn', 'PianoNullEthernet'}
 SHA = re.compile(r'[0-9a-f]{40}')

@@ -232,6 +232,21 @@ inline bool wmiServiceBit(const WmiServiceReady &ready, const WmiServiceAvailabl
   return avail.seen && (bit / 32) < avail.extWords && ((avail.extBitmap[bit / 32] >> (bit % 32)) & 1u) != 0;
 }
 
+constexpr uint8_t kWmiOffchanSvcTxWmi = 1u << 0, kWmiOffchanSvcDataTid = 1u << 1;
+
+inline uint8_t wmiOffchanDataTxServices(const WmiServiceReady &ready, const WmiServiceAvailable &avail)
+{
+  uint8_t mask = 0;
+  if (wmiServiceBit(ready, avail, kWmiServiceOffchanTxWmi)) mask |= kWmiOffchanSvcTxWmi;
+  if (wmiServiceBit(ready, avail, kWmiServiceOffchanDataTidSupport)) mask |= kWmiOffchanSvcDataTid;
+  return mask;
+}
+
+inline bool wmiSupportsOffchanDataTx(const WmiServiceReady &ready, const WmiServiceAvailable &avail)
+{
+  return wmiOffchanDataTxServices(ready, avail) != 0;
+}
+
 // ------------------------------------------------------------------- the firmware's MAC configuration (piano-wifi-sbs)
 // The service-ready-ext event's own structure (tag 0x1ac) begins with the firmware's two default words: the concurrent-scan
 // configuration bits, then the firmware-mode configuration bits. That is where the Linux driver of this chip takes them from
@@ -593,6 +608,9 @@ struct WmiScanRequest {
   uint32_t ssidCount = 0;
   const uint8_t *extraIe = nullptr;
   uint32_t extraIeLength = 0;
+  // Optional scan control / event mask extensions (0 for all STA scans; set for AWDL ROC).
+  uint32_t extraFlags = 0;
+  uint32_t extraEventMask = 0;
 };
 
 // The channel list this level scans: the 2.4 GHz band, then the 5 GHz band's channels that need no radar detection.
@@ -669,14 +687,14 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
     wmiPut(cmd, 2, request.vdevId);
     wmiPut(cmd, 3, kWmiScanPriorityZero);
     wmiPut(cmd, 4, kWmiScanEvStarted | kWmiScanEvCompleted | kWmiScanEvBssChannel | kWmiScanEvForeignChannel |
-                       kWmiScanEvDequeued);
+                       kWmiScanEvDequeued | request.extraEventMask);
     wmiPut(cmd, 5, request.dwellActiveMs);
     wmiPut(cmd, 6, request.dwellPassiveMs);
     wmiPut(cmd, 7, request.minRestMs);
     wmiPut(cmd, 8, kWmiScanMaxRestMs);
     wmiPut(cmd, 12, singleChannel && request.maxScanTimeMs > 1000 ? 1000 : request.maxScanTimeMs);
     wmiPut(cmd, 13, kWmiScanProbeDelayMs);
-    wmiPut(cmd, 14, (request.passive ? kWmiScanFlagPassive : 0u) | kWmiScanFlagChanStatEvent);
+    wmiPut(cmd, 14, (request.passive ? kWmiScanFlagPassive : 0u) | kWmiScanFlagChanStatEvent | request.extraFlags);
     wmiPut(cmd, 16, channelCount);
     wmiPut(cmd, 17, 1);                        // one address to look for, the broadcast one below (this firmware's own host
                                                // always sends it, so that a later active scan's probes carry it)
@@ -727,9 +745,25 @@ inline uint32_t wmiBuildStopScan(WmiWriter &w, uint8_t *buffer, uint32_t capacit
   return wmiEnd(w);
 }
 
+// Stop one scan targeting a specific vdev (used by secondary P2P_DEVICE AWDL ROC).
+inline uint32_t wmiBuildStopScanForVdev(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t requestorId,
+                                        uint32_t scanId, uint32_t vdevId)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdStopScan);
+  uint8_t *cmd = wmiStruct(w, kWmiTagStopScanCmd, 5);
+  if (cmd) {
+    wmiPut(cmd, 0, requestorId);
+    wmiPut(cmd, 1, scanId);
+    wmiPut(cmd, 2, kWmiStopScanOne);
+    wmiPut(cmd, 3, vdevId);
+    wmiPut(cmd, 4, kWmiPdevIdSoc);
+  }
+  return wmiEnd(w);
+}
+
 // ----------------------------------------------------------------------------- 606: the scan's events and its results
 struct WmiScanEvent {
-  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0, tsfTimestamp = 0;
+  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0;
 };
 
 inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_t length)
@@ -743,7 +777,6 @@ inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_
   out.requestorId = wmiGet(ev, 3);
   out.scanId = wmiGet(ev, 4);
   out.vdevId = wmiGet(ev, 5);
-  out.tsfTimestamp = size >= 4 * 7 ? wmiGet(ev, 6) : 0;
   return true;
 }
 
@@ -841,9 +874,6 @@ struct ScanList {
 
 struct WmiMgmtRx {
   uint32_t channel = 0, snr = 0, rate = 0, phyMode = 0, bytes = 0, status = 0, flags = 0, freq = 0;
-  uint32_t tsfDelta = 0, pdevId = 0;
-  uint64_t rxTsf = 0;        // the chip's clock when the frame came, where the firmware's header carries it
-  bool hasTsf = false;
   int32_t rssi = 0;          // the header's own word, kept for the log
   int32_t signalDbm = 0;     // the signal-to-noise ratio plus the noise floor: what a list shows
   const uint8_t *frame = nullptr;
@@ -863,10 +893,6 @@ inline bool wmiParseMgmtRx(WmiMgmtRx &out, const uint8_t *payload, uint32_t leng
   out.status = wmiGet(hdr, 5);
   out.flags = wmiGet(hdr, 10);
   out.rssi = int32_t(wmiGet(hdr, 11));
-  out.tsfDelta = size >= 4 * 13 ? wmiGet(hdr, 12) : 0;
-  out.hasTsf = size >= 4 * 15;
-  out.rxTsf = out.hasTsf ? uint64_t(wmiGet(hdr, 13)) | uint64_t(wmiGet(hdr, 14)) << 32 : 0;
-  out.pdevId = size >= 4 * 16 ? wmiGet(hdr, 15) : 0;
   out.freq = size >= 4 * 17 ? wmiGet(hdr, 16) : 0;
   out.signalDbm = int32_t(out.snr + uint32_t(kNoiseFloorDbm));
   uint32_t frameBytes = 0;

@@ -123,7 +123,7 @@ struct Rig {
     va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
     put(va + kRxDescInfo10, uint32_t(m.frame.size()));
     put(va + kRxDescInfo11, m.decap << kRxDescDecapShift | m.info11);
-    put(va + kRxDescMpduInfo4, kRxDescCoreAddrValid | kRxDescMpduFromDs | kRxDescSeqCtrlValid);
+    put(va + kRxDescMpduInfo4, kRxDescFrameCtrlValid | kRxDescAddr1Valid | kRxDescAddr2Valid | kRxDescSeqCtrlValid);
     put(va + 196, first && (m.amsdu || m.place != kLone) ? 1u << 30 : 0);
     put(va + kRxDescMpduInfo3, kRxDescAstValid);
     va[kRxDescPeerId] = first ? 11 : 77;
@@ -277,20 +277,24 @@ static void testAmsduRules()
   }
 }
 
-// ---- the non-monitor destination ring's MPDUs while AWDL receives: en0's frames come back through the same rules, and the
-// later subframes by their first one's addresses, never by what their own buffers hold
+// ---- the RXDMA error ring's MPDUs (AWDL's monitor path up): en0's frames come back through the same rules, and the later
+// subframes by their first one's addresses, never by what their own buffers hold
 static void testMonitorOther()
 {
   Rig rig;
-  dpAwdlRx(rig.dp, true);
+  rig.rx.moOwned = true;
+  DpRxDedup dedup;
+  DpAwdlMoStats stats;
+  const DpRxAssociation en0{kAp, kOwn, 11, true};
   uint32_t link = 0;
-  auto run = [&](const std::vector<Msdu> &mpdu, std::vector<unsigned> wanted, bool rsn = false) {
+  uint64_t now = 1000000;
+  auto run = [&](const std::vector<Msdu> &mpdu, std::vector<unsigned> wanted) {
     std::vector<Bytes> got, want;
     for (unsigned i : wanted) want.push_back(mpdu[i].frame);
     rig.monitorOther(mpdu, link++);
-    dpPollEx(rig.dp, rig.io, [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *f, uint32_t n) {
-      if (dpAllowEn0Frame(kind, meta, true, rsn, kAp, kOwn, true)) got.emplace_back(f, f + n);
-    }, true);
+    dpPollAwdlMo(rig.dp, rig.io, stats, false, &en0, 5745, now, &dedup,
+                 [](auto...) { return false; }, [](auto...) { return false; },
+                 [&](uint32_t, const uint8_t *f, uint32_t n) { got.emplace_back(f, f + n); });
     rig.inFlight.clear();
     CHECK(got == want);
   };
@@ -304,16 +308,17 @@ static void testMonitorOther()
     return m;
   };
   run({a, b, c}, {0, 1, 2});
-  run({a, b, c}, {}, true);                                                                  // not encrypted, on an RSN network
+  run({a, b, c}, {});                                                                       // the same MPDU again
   run({change(a, kLlc, 0x110), b, c}, {});
   run({change(a, kOwn, 0x120, kOther), b, c}, {});                                           // sent to another station
   run({change(a, kOwn, 0x130), change(b, kOther, 0), c}, {0, 2});
   run({change(a, kOther, 0x140), b, c}, {1, 2});
+  run({change(a, kOther, 0x140), b, c}, {});                                                 // its key was learned all the same
   run({Msdu{.frame = frameTo(kOwn, 80, 5), .seq = 0x150}}, {0});
   Msdu broken = change(a, kOwn, 0x160);
   broken.info7 = 1u << 15;
   run({broken, b, c}, {});
-  CHECK(rig.dp.exceptionLinksReturned == link);
+  CHECK(stats.errLinksReturned == link && stats.errRecycled == stats.errMsdus && !stats.errBadCookie);
 }
 
 // ---- a station transfer

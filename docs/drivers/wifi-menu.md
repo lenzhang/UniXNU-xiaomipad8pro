@@ -86,10 +86,11 @@ and the layouts): static facts, to be confirmed by the probe of §5.8.
 
 `PianoWifi80211` (`package/PianoWifi/PianoWifi80211.h`, compiled into `PianoWifiEthernet.cpp`'s translation unit) is a subclass of
 `PianoWifiEthernet`, so the data path, the link, the join from the profile, the scan list's copy and `piano-wifi-en0` are
-`PianoWifiEthernet`'s, unchanged. Its class chain is `PianoWifi80211 < PianoWifiEthernet < IOEthernetController`. Until 2026-12-27 a
-class of ours named `IO80211Controller` stood in between, for launchd's and SystemConfiguration's class-name checks. Apple's
-IO80211Family is in the collection since then (for PianoAwdl, [wifi-awdl.md](wifi-awdl.md)), and two classes of one name cannot be
-loaded.
+`PianoWifiEthernet`'s, unchanged. Its class chain is `PianoWifi80211 < IO80211Controller < PianoWifiEthernet < IOEthernetController`:
+`IO80211Controller` is a class of ours with nothing but the name, because both launchd's match for airportd (`IOProviderClass`)
+and SystemConfiguration's Wi-Fi test (`IOObjectConformsTo`) compare class names up the OSMetaClass chain. IO80211Family is not in
+our native collection, so the name is free; if the collection ever links Apple's family, our class must be renamed (the kext
+would not load). No Apple class is subclassed and nothing is added to the collection.
 
 Its personality (`tooling/k27/kext/PianoWifiEthernet.json`, `PianoWifi80211`) matches the same resource (`PianoWifiLink`) in the
 same match category as `PianoWifiEthernet`'s, with probe score 1000; its `probe()` declines without the switch, and then
@@ -110,7 +111,7 @@ that moment can launchd's match start airportd, so airportd never meets an inter
 | The bind's user client: `IOServiceOpen` on that object; any failure falls back to the ioctl path (logged by IO80211, not an error) | `IONetworkInterface` offers none: the ioctl path |
 | The ioctl path's only sanity request: `SIOCGA80211` CARD_CAPABILITIES (12) with 23 bytes: 0 binds, anything else fails | a 23-byte raw bitmap, §5.4 |
 | airportd's set-up: an `AF_LINK` address of type 6, the bind, DRIVER_VERSION (43) must answer (else "Unable to retrieve driver version"), the kernel-event monitor must open, then events enabled, CARD_CAPABILITIES, VIRTUAL_IF_ROLE (96: an answer would make the interface a virtual one), INFRA_ENUMERATED (512, set; its result ignored) | §5.4, §5.5 |
-| SystemConfiguration (`networksetup`, Settings): `IOInterfaceType` 6 and the interface's parent conforms to `IO80211Controller` → "Wi-Fi", built in; the MAC from the controller's `IOMACAddress` | until 2026-12-27 the class chain; since then unproven ([wifi-awdl.md](wifi-awdl.md), the tablet check); `IOEthernetController`'s own properties |
+| SystemConfiguration (`networksetup`, Settings): `IOInterfaceType` 6 and the interface's parent conforms to `IO80211Controller` → "Wi-Fi", built in; the MAC from the controller's `IOMACAddress` | the class chain; `IOEthernetController`'s own properties |
 | airportd's start: its job (`com.apple.airportd.plist`) has `LaunchEvents` `com.apple.iokit.matching` {`IOMatchLaunchStream`, `IOProviderClass = IO80211Controller`} and is also a MachServices job (`com.apple.airportd`, `com.apple.corewlan-xpc`, `com.apple.wifi-xpc`, ...), so a CoreWLAN client starts it on demand | the controller's registration; §5.6 |
 
 ### 5.3 The Wi-Fi subfamily
