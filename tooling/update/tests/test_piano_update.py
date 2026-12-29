@@ -4,6 +4,7 @@
 round between it, the server and the updater: update, confirm, fail, fall back."""
 import json
 import os
+import plistlib
 import socket
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ from fixture import keypair, make_package, make_volumes, pad1_disk, starts
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE.parent / 'piano-update.sh'
+# the session job as launchd starts it: what `piano-update boot` waits for
+SESSION = ' '.join(plistlib.loads((HERE.parents[1] / 'userland/startup-jobs/com.unixnu.piano-session.plist').read_bytes())['ProgramArguments']).rpartition('/')[2]
 FAKES = {
     'id': 'echo 0',
     'sysctl': '''case "$*" in
@@ -28,7 +31,7 @@ FAKES = {
       "-n machdep.piano_bootflag") cat "$PAD/flag" ;;
       "-w machdep.piano_bootguard_clear=1") echo 0 > "$PAD/guard" ;;
       *) exit 1 ;; esac''',
-    'pgrep': 'exit 0', 'logger': 'exit 0', 'sync': 'exit 0', 'diskutil': 'exit 1',
+    'pgrep': f'[ "$2" = "{SESSION}" ] || kill $PPID', 'logger': 'exit 0', 'sync': 'exit 0', 'diskutil': 'exit 1',
     'shutdown': 'echo "$*" >> "$PAD/restarts"',
     'pmset': 'cat "$PAD/battery"',
     'ifconfig': 'echo "	ether 02:11:22:33:44:55 "',

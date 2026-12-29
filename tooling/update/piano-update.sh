@@ -179,7 +179,7 @@ change() {      # change VERSION STAGE: make STAGE the installed userland, then 
 boot() {
   # The desktop is there when launchd starts the agents of the login window or of a session: onepluspad-2pro-macos's own mark
   # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
-  until pgrep -f 'PianoSupport (aqua|loginwindow)' >/dev/null; do sleep 1; done
+  until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
   shared || exit 0
   version=$(running) have=$(stage "$P/userland")
