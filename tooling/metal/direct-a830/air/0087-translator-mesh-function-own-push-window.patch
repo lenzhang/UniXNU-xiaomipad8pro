@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0086.
+# Piano modification: an emulated object or mesh function that is a compute pipeline of its own (Direct runs each as a
+# kernel) has the whole push range, as a kernel does. In a linked mesh pipeline the two share the vertex function's 64
+# bytes, and a dispatch region alone (32 bytes) spills into a uniform buffer.
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -1152,9 +1152,9 @@
+ 
+     /// The slots' descriptors in `stage`: their views, and the `ArgumentTable` when the push
+     /// fields spill.
+-    fn counts(&self, stage: crate::pipeline::sym::Stage) -> DescriptorCounts {
++    fn counts(&self, stage: crate::pipeline::sym::Stage, own: bool) -> DescriptorCounts {
+         DescriptorCounts {
+-            uniform_buffers: u32::from(table::spills(stage, &self.fields))
++            uniform_buffers: u32::from(table::spills(stage, own, &self.fields))
+                 .saturating_add(self.uniform),
+             storage_buffers: self.storage,
+             ..DescriptorCounts::default()
+@@ -1334,7 +1334,7 @@
+     let mut viewed = vec![false; memory.slots.len()];
+     for (i, _, _) in order {
+         m.tick(1)?;
+-        let total = cx.descriptors.plus(&census.counts(stage));
++        let total = cx.descriptors.plus(&census.counts(stage, cx.inputs.own_push_window));
+         if total.storage_buffers <= limits.max_per_stage_descriptor_storage_buffers
+             || total.uniform_buffers >= limits.max_per_stage_descriptor_uniform_buffers
+         {
+@@ -1423,7 +1423,7 @@
+         order.sort_by_key(|(index, _)| *index);
+         loop {
+             m.tick(1)?;
+-            let total = cx.descriptors.plus(&census.counts(stage));
++            let total = cx.descriptors.plus(&census.counts(stage, cx.inputs.own_push_window));
+             let storage_bound = matches!(
+                 total.exceeded(limits),
+                 Some((
+@@ -1497,9 +1497,9 @@
+             addressed_slot(cx, *slot);
+         }
+     }
+-    let counts = census.counts(stage);
++    let counts = census.counts(stage, cx.inputs.own_push_window);
+     cx.descriptors = cx.descriptors.plus(&counts);
+-    cx.families.access.argument_table = table::spills(stage, &cx.push);
++    cx.families.access.argument_table = table::spills(stage, cx.inputs.own_push_window, &cx.push);
+     let mut sourced: Vec<pulled::PulledSlot> = own
+         .iter()
+         .map(|&(s, l)| pulled::PulledSlot {
+diff --git a/crates/metal2vulkan/src/lower/access/table.rs b/crates/metal2vulkan/src/lower/access/table.rs
+--- a/crates/metal2vulkan/src/lower/access/table.rs
++++ b/crates/metal2vulkan/src/lower/access/table.rs
+@@ -30,8 +30,8 @@
+ }
+ 
+ /// Whether `stage`'s placement of `fields` spills into the `ArgumentTable` (`push::spills`).
+-pub fn spills(stage: Stage, fields: &BTreeSet<PushField>) -> bool {
+-    push::spills(stage, fields)
++pub fn spills(stage: Stage, own: bool, fields: &BTreeSet<PushField>) -> bool {
++    push::spills(stage, own, fields)
+ }
+ 
+ /// The binding symbol of `stage`'s `ArgumentTable`.
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -32,6 +32,16 @@
+     }
+ }
+ 
++/// The byte range of the push window of a function of `stage` compiled under
++/// `LoweringInputs::own_push_window` (`own`), else [`window`]: an emulated object or mesh function
++/// that shares its push constants with no other stage has all of them, as a kernel does.
++pub const fn window_of(stage: Stage, own: bool) -> (u32, u32) {
++    match stage {
++        Stage::Object | Stage::Mesh if own => window(Stage::Kernel),
++        _ => window(stage),
++    }
++}
++
+ /// The SPIR-V shape of a push field's value.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum FieldShape {
+@@ -150,9 +160,9 @@
+     v.div_ceil(a).saturating_mul(a)
+ }
+ 
+-/// Place `fields` for `stage`.
+-pub fn place(stage: Stage, fields: &BTreeSet<PushField>) -> PushPlacement {
+-    let (start, end) = window(stage);
++/// Place `fields` for `stage`, in the window of [`window_of`].
++pub fn place(stage: Stage, own: bool, fields: &BTreeSet<PushField>) -> PushPlacement {
++    let (start, end) = window_of(stage, own);
+     let mut cursor = start;
+     let mut table = 0u32;
+     let mut spilled = false;
+@@ -188,8 +198,8 @@
+ /// gives it a size. That is the first field with a size that does not fit, so the fields are read
+ /// only up to it, at most the window's worth plus one, however many there are; a step that asks
+ /// once per slot it moves (`access::finish_slots`) then costs no walk of every slot's field.
+-pub fn spills(stage: Stage, fields: &BTreeSet<PushField>) -> bool {
+-    let (start, end) = window(stage);
++pub fn spills(stage: Stage, own: bool, fields: &BTreeSet<PushField>) -> bool {
++    let (start, end) = window_of(stage, own);
+     let mut cursor = start;
+     let mut spilled = false;
+     for &field in fields {
+@@ -223,8 +233,8 @@
+     /// inside the window without overlap, the prefix property (nothing is pushed after the first
+     /// spill), and a push range and table size that cover their fields.
+     fn check(stage: Stage, fields: &BTreeSet<PushField>) -> PushPlacement {
+-        let p = place(stage, fields);
+-        assert_eq!(spills(stage, fields), p.argument_table_size > 0);
++        let p = place(stage, false, fields);
++        assert_eq!(spills(stage, false, fields), p.argument_table_size > 0);
+         let (start, end) = window(stage);
+         assert_eq!(p.stage, stage);
+         let order: Vec<PushField> = p.fields.iter().map(|f| f.field).collect();
+@@ -437,7 +447,7 @@
+                     if root {
+                         fields.insert(PushField::RootTableAddress);
+                     }
+-                    let placement = place(stage, &fields);
++                    let placement = place(stage, false, &fields);
+                     let status = placement
+                         .fields
+                         .iter()
+@@ -501,5 +511,21 @@
+                 .expect("placed");
+             assert_eq!(layout.size, 16);
+         }
++    }
++
++    /// An emulated object or mesh function with push constants of its own holds in them what its
++    /// window of a mesh pipeline's spills: the root table's address and a dispatch region.
++    #[test]
++    fn an_own_window_is_a_kernels() {
++        let fields = BTreeSet::from([PushField::RootTableAddress, PushField::DispatchRegion]);
++        for stage in [Stage::Object, Stage::Mesh] {
++            assert!(spills(stage, false, &fields));
++            assert!(!spills(stage, true, &fields));
++            assert_eq!(
++                place(stage, true, &fields).fields,
++                place(Stage::Kernel, false, &fields).fields
++            );
++        }
++        assert_eq!(window_of(Stage::Vertex, true), window(Stage::Vertex));
+     }
+ }
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1610,7 +1610,7 @@
+     }
+ 
+     stage_io::finish_merged(&mut cx)?;
+-    let placement = push::place(stage, &cx.push);
++    let placement = push::place(stage, cx.inputs.own_push_window, &cx.push);
+     access::accept_placement(&cx, &placement)?;
+ 
+     // A kernel compiled for dispatches with a partial simdgroup emulates its simdgroups whatever
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -473,6 +473,7 @@
+                 group: 1,
+             }),
+             object_payload: Some(64),
++            own_push_window: true,
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -490,6 +490,10 @@
+     if let Some(bytes) = inputs.object_payload {
+         h.bytes(b"object-payload").u64(u64::from(bytes));
+     }
++    // Appended only when set.
++    if inputs.own_push_window {
++        h.bytes(b"own-push-window");
++    }
+     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
+     // prefix keeps the encoding unambiguous.
+     if !linked.is_empty() {
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -723,6 +723,7 @@
+                 .replace(", uniform_varyings: {}", "")
+                 .replace(", instanced_attributes: {}", "")
+                 .replace(", color_group: None", "")
++                .replace(", own_push_window: false", "")
+                 .replace(", object_payload: None", "")
+                 .replace(", tessellation: None", ""),
+             "{derived}"
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2327,6 +2327,7 @@
+             && crate::lower::mesh::payload_size(spec)
+                 .is_some_and(|own| u64::from(bytes) > crate::memory::arena::payload_bytes(own))
+     });
++    out.own_push_window &= matches!(spec.ep.stage, AbiStage::Object { .. } | AbiStage::Mesh { .. });
+     out
+ }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -780,6 +780,12 @@
+     /// arena holds the object function's payload, and for any other function.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub object_payload: Option<u32>,
++    /// An object or mesh function whose compute module is a pipeline of its own, not a stage of a
++    /// linked mesh render pipeline: it shares its push constants with no other stage, so its push
++    /// window is a kernel's (`lower::push::window_of`). A link with the pipeline's other stages
++    /// would overlap their windows. It changes no other function.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub own_push_window: bool,
+     /// A post-tessellation vertex function compiled for a device without `tessellationShader`,
+     /// which runs it as a plain vertex function that draws the tessellator's triangles itself
+     /// (`lower::tessellation`'s emulation), bakes its render pipeline descriptor's tessellation
