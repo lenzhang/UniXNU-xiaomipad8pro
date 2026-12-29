@@ -94,7 +94,10 @@ class Environment:
 
         def arrived(name, done, total):
             self.env_bytes = done
-            return self.events.transferred(name, done, None)   # its total comes with the assembly's
+            # A standalone update has just this image. Otherwise the combined total comes with assembly.
+            if not sha256:
+                self.events.status('image', done, total, 'bytes')
+            return self.events.transferred(name, done, total if sha256 else None)
 
         def check(part):
             if sha256:

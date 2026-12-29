@@ -265,7 +265,7 @@ class Server(tablet.Events, Network):
     def status(self, key, done=0, total=None, unit=None):
         changed = key != self.progress.status_key
         self.progress.status(key, done, total, unit)
-        self.refresh(changed or done == total)
+        self.refresh(changed or (total is not None and done == total))
 
     def refresh(self, force=False):
         now = time.monotonic()

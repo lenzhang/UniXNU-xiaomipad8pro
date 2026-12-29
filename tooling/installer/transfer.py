@@ -208,19 +208,23 @@ def parse_sha256sums(text):
     return want
 
 
-def prebuilt(source, sums, cache, names, progress):
+def prebuilt(source, sums, cache, names, progress, status=None):
     """The release's archives NAMES from SOURCE (a release download URL or a directory) in CACHE, checked against SUMS (the
     installation environment's list)."""
     want = parse_sha256sums(Path(sums).read_text())
     if missing := [n for n in names if n not in want]:
         raise ValueError(f'{sums} lists no {", ".join(missing)}')
     cache.mkdir(parents=True, exist_ok=True)
-    for name in names:
+    for index, name in enumerate(names):
+        if status:
+            status('archives', index, len(names))
         if not _same(Path(source) / name, cache / name) and _have(cache / name, None, want[name]):
             progress.add((cache / name).stat().st_size)
             continue
         url = f'{str(source).rstrip("/")}/{name}' if re.match(r'https?://', str(source)) else Path(source) / name
         get(url, cache / name, progress, want[name])
+    if status:
+        status('archives', len(names), len(names))
     return cache
 
 
@@ -316,13 +320,15 @@ def started(callback, members, source, names=(), archive_sizes=None):
     return Progress(callback, 'download', download_bytes(members, source, names, archive_sizes))
 
 
-def apple_images(source, members, cache, progress, mirror=None):
+def apple_images(source, members, cache, progress, mirror=None, status=None):
     """What an assembly takes from Apple, in CACHE: ({component: file}, [(member, archive, key, plain image)] still to be decrypted).
     What an earlier attempt finished is kept: the system image, which is decrypted straight into the new disk, as the archive, and
     the others as their plain images. The keys come with the archives, so nothing after this needs the network."""
     cache.mkdir(parents=True, exist_ok=True)
     images, encrypted = {}, []
-    for component in ASSEMBLY:
+    for index, component in enumerate(ASSEMBLY):
+        if status:
+            status('apple', index, len(ASSEMBLY))
         member = members[component]
         plain = cache / member['plain'] if member.get('plain') and component != 'OS' else None
         if plain and _have(plain, member['plain_bytes'], member['plain_sha256']):
@@ -335,4 +341,6 @@ def apple_images(source, members, cache, progress, mirror=None):
             images[component] = plain
         else:
             images[component] = archive
+    if status:
+        status('apple', len(ASSEMBLY), len(ASSEMBLY))
     return images, encrypted

@@ -63,8 +63,8 @@ STATUS = {
     'esp': ('EFI 系统分区', 'EFI system partition', '写入并回读启动文件', 'Writing and verifying boot files'),
     'menu': ('启动菜单', 'Boot menu', '同步文件并校验菜单', 'Syncing files and verifying the menu'),
     'boot': ('启动映像', 'Boot image', '检查启动分区和备份', 'Checking the boot partition and backup'),
-    'write': ('启动映像', 'Boot image', '写入分区', 'Writing the partition'),
-    'verify': ('启动映像', 'Boot image', '回读并核对数据', 'Reading back and comparing data'),
+    'write': ('分区映像', 'Partition image', '写入分区', 'Writing the partition'),
+    'verify': ('分区映像', 'Partition image', '回读并核对数据', 'Reading back and comparing data'),
     'restore': ('Android 启动映像', 'Android boot images', '恢复并校验启动分区', 'Restoring and verifying boot partitions'),
     'finish': ('完成安装', 'Finalizing', '同步数据并卸载卷', 'Syncing data and unmounting volumes'),
     'readonly': ('收尾', 'Finalizing', '恢复磁盘只读状态', 'Restoring read-only access'),
@@ -101,7 +101,8 @@ class Progress:
         self.total = {name: totals.get(name, NOMINAL_BYTES.get(name, 1 << 20)) for name in self.steps}
         self.started = {}
         self.samples = {}
-        self.shown = 0.0
+        self.shown = self.fraction = 0.0
+        self.measured = False
         self.current = self.status_key = self.stage = self.detail = None
         self.phases = {}
         if mode == 'update':
@@ -127,6 +128,8 @@ class Progress:
                 self.done[earlier] = self.total[earlier]
         if self.current != name:
             self.current = name
+            self.fraction = 0.0
+            self.measured = False
             self.status_key = self.stage = self.detail = None
         self.state[name] = 'active'
         if name not in self.started:
@@ -141,6 +144,11 @@ class Progress:
         if total:
             self.total[name] = total
         self.done[name] = min(done, self.total[name])
+        if total and self.current == name:
+            self.measured = True
+            self.fraction = self.done[name] / total
+        if name != 'download':
+            return
         now = time.monotonic()
         samples = self.samples[name]
         samples.append((now, self.done[name]))
@@ -158,12 +166,14 @@ class Progress:
         self.stage, self.detail = labels(key, done, total, unit)
         phases = self.phases.get(self.current, ())
         if total and (unit == 'actions' or key == 'restore'):
-            self.update(self.current, self.total[self.current] * done // total, None)
+            self.fraction = done / total
         elif key in phases:
             completed = phases.index(key) + (min(done / total, 1) if total else 0)
-            self.update(self.current, int(self.total[self.current] * completed / len(phases)), None)
+            self.fraction = completed / len(phases)
 
     def finish(self):
+        self.current = None
+        self.fraction = 0.0
         self.status_key = self.stage = self.detail = None
         for name in self.steps:
             self.state[name] = 'done'
@@ -188,8 +198,8 @@ class Progress:
 
     def message(self):
         # Steps have different units. Count completed steps plus the measured fraction of the active one.
-        completed = sum(self.done[n] / self.total[n] for n in self.steps if self.total[n])
-        self.shown = max(self.shown, completed / len(self.steps))
+        completed = sum(state == 'done' for state in self.state.values())
+        self.shown = max(self.shown, (completed + self.fraction) / len(self.steps))
         eta = 0
         steps = []
         for name in self.steps:
@@ -198,10 +208,13 @@ class Progress:
             if state != 'done':
                 # The running step at its measured rate, those not started at their nominal ones.
                 rate = self.rate(name) if state == 'active' else nominal_rate(name)
-                eta = eta + (self.total[name] - self.done[name]) / rate if eta is not None and rate else None
+                remaining = self.total[name] - self.done[name]
+                if name == self.current and name != 'download' and not self.measured:
+                    remaining *= 1 - self.fraction
+                eta = eta + remaining / rate if eta is not None and rate else None
             if name == 'download' and state == 'active':
-                step.update(done_bytes=self.done[name], total_bytes=self.total[name],
+                step.update(done_bytes=self.done[name], total_bytes=self.total[name] if self.measured else None,
                             rate_bps=None if rate is None else int(rate))
             steps.append(step)
-        return dict(screen='progress', percent=int(100 * self.shown), fraction=self.shown, stage=self.stage,
+        return dict(screen='progress', percent=int(100 * self.shown + 1e-9), fraction=self.shown, stage=self.stage,
                     detail=self.detail, eta_s=None if eta is None else int(eta), steps=steps)

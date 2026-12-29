@@ -126,13 +126,18 @@ def unpacked(release, cache, work):
     return output
 
 
-def link_collection(link, output, inputs, groups, env, status):
+def link_collection(link, output, inputs, board, env, status):
     """kc-build.py writes one unbuffered completion line per native kext. Never expose its log on the wire."""
     log = output / 'collection/kernelcollection.log'
-    status('link')
+    # Only descriptors with objects are linked. Codeless extensions contribute no log line.
+    try:
+        total = sum('objects' in json.loads(board['descriptor'](name).read_text()) for name in board['MODULES'])
+    except (OSError, ValueError, TypeError):
+        total = None   # an unreadable count must never prevent the linker from running
+    status('link', 0, total)
     reported = 0
     with ThreadPoolExecutor(1) as pool:
-        job = pool.submit(link, output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(groups, 'release\nprebuilt'), env)
+        job = pool.submit(link, output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(board['GROUPS'], 'release\nprebuilt'), env)
         while True:
             finished, _ = wait([job], timeout=0.25)
             try:
@@ -141,7 +146,7 @@ def link_collection(link, output, inputs, groups, env, status):
                 count = 0
             if count > reported:
                 reported = count
-                status('link', count)
+                status('link', count, total)
             if finished:
                 return job.result()
 
@@ -154,8 +159,8 @@ def collection(output, kernelcache, reader, known, status):
     pin = json.loads(macos_release.PINS.read_text())['kernelcache']['sha256']
     subprocess.run([sys.executable, REPO / 'tooling/k273/decompress-kernelcache.py', kernelcache, base, '--sha256', pin], check=True,
                    stdout=subprocess.DEVNULL)
-    groups = support['board']()['GROUPS']
-    names = [row['file'] for group in groups.values() for row in group.get('firmware', [])]
+    board = support['board']()
+    names = [row['file'] for group in board['GROUPS'].values() for row in group.get('firmware', [])]
     status('firmware')
     firmware = stock_firmware.collect(reader, known, names)
     for count, (name, data) in enumerate(firmware.items(), 1):
@@ -166,7 +171,7 @@ def collection(output, kernelcache, reader, known, status):
     os.environ['PIANO_FWSET'] = known['short_name']   # firmware.py checks the images against this set
     # The link also lists its symbols for a developer, with llvm-nm, which the environment does not carry.
     env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1', LLVM_NM='true')
-    link_collection(support['link'], output, inputs, groups, env, status)
+    link_collection(support['link'], output, inputs, board, env, status)
     return output / 'collection/kernelcollection.bin'
 
 
@@ -301,10 +306,9 @@ class Making:
         release = self.release
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
-        release.status('archives')
-        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
-        release.status('apple')
-        images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror)
+        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, release.status)
+        images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
+
         def report(step, done, total):
             release.status('decrypt', done, total, 'bytes')
 
@@ -347,7 +351,6 @@ class Making:
         return esp_files(self.result['esp'])
 
     before = ()
-
     copied_bytes = 0
 
     def copied(self, pages):
@@ -417,6 +420,7 @@ def update(esp, installed, downloads, release):
     ESP, read only here. A macOS a computer installed has no scan: Apple's trust caches are downloaded too and tell whether it is this
     version's macOS (adopted.py). Returns what assemble() does."""
     esp, downloads = Path(esp), Path(downloads)
+    release.status('archives')
     source, members = transfer.apple_members(macos_release.build())
     kernelcache = members['KernelCache']
     system = None if (esp / SCAN / 'disk.json').is_file() else adopted.System.read(esp, installed)
