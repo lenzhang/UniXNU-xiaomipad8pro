@@ -7,8 +7,8 @@ It holds **numbers and symbol names only**, and only what `package/PianoWifi/Pia
 
 | Field | Value |
 | --- | --- |
-| Kernel collection | macOS **27.3** build **26C5035r**, `kernelcache.release.mac17j` |
-| Collection SHA-256 | `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` |
+| Kernel collection | macOS **27.3** build **26C5035r** (`26C5035r-mac17j.json`) and macOS **27.3.1** build **26C91** (`26C91-mac17j.json`), `kernelcache.release.mac17j` |
+| Collection SHA-256 | `26C5035r`: `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9`; `26C91`: `0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87` |
 | `IO80211Controller` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x128` (296 B), **471** slots (base 400), **12** pure virtuals |
 | `IO80211SkywalkInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x128` (296 B), **475** slots (base 364), 0 pure virtuals |
 | `IO80211VirtualInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **521** slots (base 475), **1** pure virtual (slot 504 `setMacAddress`); `configureIfnet` = slot 492 (`0x11b5`) |

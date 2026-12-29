@@ -17,13 +17,14 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoWifi/PianoAwdl; O=$D/out/native-kexts/PianoAwdl
 KC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
-abi() { python3 "$P/awdl-abi.py" "$@"; }
+[ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): awdl0's ABI gate needs the collection it is pinned to" >&2; exit 1; }
+ABI=$(python3 "$P/awdl-abi.py" select "$KC")
+abi() { python3 "$P/awdl-abi.py" "$1" --abi "$ABI" "${@:2}"; }
 mkdir -p "$O/host-tests" "$O/gen"
 abi self-test
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$P" "$P/tests/awdl_state_host.cpp" -o "$O/host-tests/awdl_state_host"
 "$O/host-tests/awdl_state_host" || { echo "Error: PianoAwdl host test failed (awdl_state_host)" >&2; exit 1; }
-[ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): awdl0's ABI gate needs the collection it is pinned to" >&2; exit 1; }
 abi check-kc "$KC"
 abi header --out "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAwdl "$P/PianoAwdlController.cpp" "$P/PianoAwdlInterface.cpp" \

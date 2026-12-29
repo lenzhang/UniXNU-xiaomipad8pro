@@ -939,6 +939,81 @@ def _kc_instance_size(kc, data, cls, bundle):
     return size
 
 
+# ----------------------------------------------------------------------------- select / derive per-collection ABI
+def select_abi(kc_path):
+    """Return the abi/*-mac17j.json manifest whose pinned SHA-256 matches KC.bin."""
+    digest = hashlib.sha256(Path(kc_path).read_bytes()).hexdigest()
+    for path in sorted((WIFI_DIR / 'abi').glob('*-mac17j.json')):
+        data = json.loads(path.read_text())
+        if data.get('provenance', {}).get('kernelcache_sha256') == digest:
+            return path
+    raise Refused(f'{kc_path}: sha256 {digest} matches no manifest under {WIFI_DIR / "abi"}')
+
+
+def derive_abi(abi, kc_path, build_name, out_path):
+    """Derive a manifest for KC.bin from a verified reference manifest; refuse any slot/PAC/size drift."""
+    import copy
+    raw = Path(kc_path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    kc, _ = open_kernelcache(kc_path)
+    sites = {}
+    for site, _raw, target, auth, diversity, addr_div, key in kc.chained_sites():
+        sites[site] = (target, auth, diversity, addr_div, key)
+
+    symbol_of = {}
+    va_of = {}
+    order = ['com.apple.kernel'] + [n for n in sorted(kc.entries) if n != 'com.apple.kernel']
+    for name in order:
+        if name not in kc.entries:
+            continue
+        for sym, kind, _sect, _desc, value in kc.symbols(kc.macho(name)):
+            if (kind & 0x0e) == 0x0e and not (kind & 0xe0):
+                symbol_of.setdefault(value, sym)
+                va_of.setdefault(sym, value)
+
+    out = copy.deepcopy(abi)
+    out['provenance']['build'] = build_name
+    out['provenance']['kernelcache_sha256'] = digest
+    for cls in KC_CHECK_CLASSES + HEADER_BASE_CLASSES:
+        info = out['classes'][cls]
+        ztv = f'__ZTV{len(cls)}{cls}'
+        if ztv not in va_of:
+            raise Refused(f'{cls}: missing {ztv} in {kc_path}')
+        point = va_of[ztv] + 8 * VTABLE_PREFIX_WORDS
+        info['vtable_address_point'] = hex(point)
+        new_slots = []
+        for slot, want in enumerate(info['slots']):
+            site_va = point + 8 * slot
+            site = sites.get(site_va)
+            if site is None:
+                raise Refused(f'{cls} slot {slot}: no chained fixup at {site_va:#x}')
+            target, auth, diversity, addr_div, key = site
+            if not (auth and addr_div and key == 0):
+                raise Refused(f'{cls} slot {slot}: auth={auth} addr_div={addr_div} key={key}, expected IA + addr')
+            if diversity != int(want[1], 16):
+                raise Refused(f'{cls} slot {slot}: diversity {diversity:#06x}, reference pins {want[1]}')
+            got_sym = symbol_of.get(target, f'+{target:#x}')
+            if got_sym != want[2]:
+                raise Refused(f'{cls} slot {slot}: targets {got_sym}, reference pins {want[2]}')
+            new_slots.append([hex(site_va), hex(diversity), got_sym])
+        info['slots'] = new_slots
+        size = _kc_instance_size(kc, raw, cls, info['bundle'])
+        want_size = int(info['instance_size'], 16)
+        if size != want_size:
+            raise Refused(f'{cls}: instance size {size:#x}, reference pins {want_size:#x}')
+
+    if 'linked_symbols' in out:
+        new_linked = {}
+        for sym in out['linked_symbols']:
+            if sym not in va_of:
+                raise Refused(f'linked_symbols: {sym} missing from {kc_path}')
+            new_linked[sym] = hex(va_of[sym])
+        out['linked_symbols'] = new_linked
+
+    Path(out_path).write_text(json.dumps(out, indent=2) + '\n')
+    return check_kc(out, kc_path, out_path)
+
+
 def check_kc(abi, kc_path, abi_path=DEFAULT_ABI):
     """Verify KC.bin SHA-256, OSMetaClass instance sizes, and all vtable slots/PAC diversities."""
     raw = Path(kc_path).read_bytes()
@@ -1580,10 +1655,11 @@ def self_test(abi):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'check-kc', 'check-object', 'check-imports', 'self-test', 'show'))
+    parser.add_argument('command', choices=('select', 'derive', 'header', 'check-kc', 'check-object', 'check-imports', 'self-test', 'show'))
     parser.add_argument('paths', nargs='*')
     parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
-    parser.add_argument('--out', type=Path, help='header: output directory')
+    parser.add_argument('--build', help='derive: macOS build identifier (e.g. 26C91)')
+    parser.add_argument('--out', type=Path, help='header: output directory; derive: output JSON path')
     parser.add_argument('--class', dest='cls_name',
                         help='check-object: PianoAwdlController, PianoAwdlInterface, or PianoAwdlInfra')
     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: compiled .o files')
@@ -1593,8 +1669,17 @@ def main():
     args = parser.parse_args()
 
     try:
+        if args.command == 'select':
+            if len(args.paths) != 1:
+                sys.exit('select requires KC.bin')
+            print(select_abi(args.paths[0]))
+            return
         abi = load_abi(args.abi)
-        if args.command == 'header':
+        if args.command == 'derive':
+            if len(args.paths) != 1 or not args.build or not args.out:
+                sys.exit('derive requires KC.bin --build BUILD --out FILE.json')
+            print(f'AWDL ABI: derived {args.out}: {derive_abi(abi, args.paths[0], args.build, args.out)}')
+        elif args.command == 'header':
             if not args.out:
                 sys.exit('header requires --out DIR')
             ctrl_h, awdl_h, infra_h = write_headers(abi, args.out)

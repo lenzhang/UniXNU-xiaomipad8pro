@@ -38,7 +38,8 @@ SAME_AS_REFERENCE = ('magic', 'kernel_addr', 'ramdisk_addr', 'second_size', 'sec
                      'header_version', 'os_version', 'name', 'recovery_dtbo_size', 'recovery_dtbo_offset', 'header_size',
                      'dtb_addr')
 ROOT_27_0_1 = b'C73696D4-CAC4-40A0-90CB-7D0463E4E3E6'   # configs/k27-adt.toml root_match_volume_uuid (retired line)
-ROOT_27_3 = b'84581E99-85BE-4957-AC53-2947E887B3E4'     # configs/k273-adt.toml
+ROOT_27_3 = b'F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A'     # configs/k273-adt.toml (26C91 GA)
+ROOT_27_3_BETA = b'84581E99-85BE-4957-AC53-2947E887B3E4' # legacy 26C5035r
 IMAGE_MAX_BYTES = int(os.environ.get('PIANO_IMAGE_MAX_BYTES', '250000000'))   # build-ram-images.py's
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tooling/persist'))
@@ -495,7 +496,8 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected
                 check(bool(root and upper) and root.group(1) != upper.group(1),
                       'pool-only: the ADT names a pool root (root-matching UUID and a different /chosen owner-systemos-uuid)')
             else:
-                check(ROOT_27_3 in raw_adt.upper(), 'the ADT names the 27.3 root (configs/k273-adt.toml root_match_volume_uuid)')
+                check(ROOT_27_3 in raw_adt.upper() or ROOT_27_3_BETA in raw_adt.upper(),
+                      'the ADT names the 27.3/27.3.1 root (configs/k273-adt.toml root_match_volume_uuid)')
     config = files.get('EFI/UniXNU/unixnu.toml', (0, None, None))[2]
     check(bool(config), 'EFI/UniXNU/unixnu.toml present and nonempty')
     if config:
