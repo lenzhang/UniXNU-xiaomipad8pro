@@ -1,0 +1,2 @@
+# A release's source archive knows its commit without .git (tooling/build/project_identity.py).
+tooling/build/project_identity.py export-subst

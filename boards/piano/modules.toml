@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# What a release and its installer take from this board (tooling/build/board.py). Paths are relative to this file's directory.
+board = "../../board.toml"
+device_tree = "../../dts/piano.dts"
+drivers = "../../package"
+kexts = "../../tooling/k27/kext"
+
+# The driver modules of the kernel collection in link order: a list of names, or the file that holds it.
+modules = "../../configs/k27-native-kexts.txt"
+# What the 27.3 collection links after them for the USB host (tooling/k27/build-native-image.sh).
+stack = ["PianoUsbHostStackA2", "PianoXhciHost"]
+
+# The drivers, by what is compiled together. `builder` is the script that compiles the modules, `sources` their
+# directories of `drivers`, and `uses` what they take from elsewhere in `drivers` or in the repository besides what every
+# driver is compiled with. `private` names the variables that point a builder at files of this unit or of its vendor, with their
+# place in INPUTS, and `public` the environment a release is built with, where none of those files is read. `firmware` lists the vendor images
+# a release leaves out, which the consumer's own files fill in before the link (tooling/build/support/firmware.py).
+[group.standin]
+modules = ["ARMPlatformStandIn"]
+builder = "tooling/k27/build-native-standin.sh"
+sources = ["ARMPlatformStandIn", "PianoUsbHostStandIn"]
+
+[group.ufs]
+modules = ["NativeUfs"]
+builder = "tooling/k27/build-native-ufs.sh"
+uses = ["NativeUfsWrite/SharedWrite.h", "PianoPower/FatVolume.c", "PianoPower/FatVolume.h"]
+pins = ["UniXNU-sm8750-common"]
+
+[group.ram-block]
+modules = ["NativeRamBlock"]
+builder = "tooling/k27/build-native-ram-block.sh"
+
+[group.gop-display]
+modules = ["NativeGopDisplay"]
+builder = "tooling/k27/build-native-gop-display.sh"
+uses = ["PianoA830/adreno830/NativeAdrenoSurfaceFence.h", "PianoBacklight/PianoBacklightClient.h", "PianoDp/DpEdid.h",
+        "PianoDp/DpExternalModes.h", "PianoDp/DpFake.h", "PianoDp/DpHw.h", "PianoDp/DpLinkTrain.h",
+        "PianoDp/DpPort.h", "PianoDp/DpSleepGate.h", "PianoDp/DpStream.h", "PianoDpu",
+        "PianoTouch/PianoTouchClient.h", "data/panel", "tooling/panel/panel-tables.py", "tooling/kc/gen-iomfb-abi.py",
+        "tooling/kc/kc_vtable.py", "tooling/k273/check-family-abi.py"]
+
+[group.gpu]
+modules = ["PianoA830"]
+builder = "tooling/k27/build-native-piano-a830.sh"
+uses = ["NativeGopDisplay/NativeGOPWire.h", "PianoDpu/DpuBandwidth.h", "PianoDpu/DpuHw.h", "PianoDpu/DpuModes.h",
+        "PianoDpu/DpuSmmu.h", "PianoDpu/DpuSurvey.h", "PianoDpu/PianoDpuFlipClient.h", "PianoPower",
+        "PianoThermal/KnobTable.h", "PianoThermal/Perf.h", "firmware/known-sets", "tooling/firmware",
+        "tooling/k27/gen-piano-gpu-inputs.py", "tooling/k27/stage-piano-gpu-firmware.py",
+        "tooling/k27/coalesce-weak.py"]
+private = [{ variable = "PIANO_GPU_FW", path = "firmware", files = ["qcom/gen80000_gmu.bin", "qcom/gen80000_sqe.fw",
+             "qcom/gen80000_aqe.fw", "qcom/sm8750/xiaomi/piano/gen80000_zap.mbn"] }]
+public = { PIANO_GPU_NO_FIRMWARE = "1", PIANO_A830_HOST_TESTS = "0" }
+
+[[group.gpu.firmware]]
+module = "PianoA830"
+unit = "PianoA830Firmware"
+file = "qcom/gen80000_gmu.bin"
+symbol = "native_adreno_firmware_image"
+align = 12
+
+[[group.gpu.firmware]]
+module = "PianoA830"
+unit = "PianoA830Firmware"
+file = "qcom/gen80000_sqe.fw"
+symbol = "native_adreno_sqe_firmware_image"
+align = 12
+
+[[group.gpu.firmware]]
+module = "PianoA830"
+unit = "PianoA830Firmware"
+file = "qcom/gen80000_aqe.fw"
+symbol = "native_adreno_aqe_firmware_image"
+align = 12
+
+[[group.gpu.firmware]]
+module = "PianoA830"
+unit = "PianoA830Firmware"
+file = "qcom/sm8750/xiaomi/piano/gen80000_zap.mbn"
+symbol = "native_adreno_zap_image"
+align = 12
+unit_signed = true
+
+[group.backlight]
+modules = ["PianoBacklight"]
+builder = "tooling/k27/build-native-piano-backlight.sh"
+uses = ["PianoAuto/AmbientBacklight.h", "PianoAuto/AndroidBrightness.h", "PianoAuto/HbmPolicy.h"]
+
+[group.dpu]
+modules = ["PianoDpu"]
+builder = "tooling/k27/build-native-piano-dpu.sh"
+uses = ["PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h", "PianoDp/DpEdid.h", "PianoDp/DpExternalModes.h",
+        "PianoDp/DpFake.h", "PianoDp/DpHotplug.h", "PianoDp/DpHw.h", "PianoDp/DpLinkTrain.h", "PianoDp/DpObserve.h",
+        "PianoDp/DpPort.h", "PianoDp/DpSleepGate.h", "PianoDp/DpStream.h", "data/panel",
+        "tooling/panel/panel-tables.py"]
+
+[group.dwc3]
+modules = ["PianoDwc3"]
+builder = "tooling/k27/build-native-piano-dwc3.sh"
+uses = ["PianoA830/adreno830", "PianoBacklight", "PianoBluetooth", "PianoKeyboard", "PianoPower",
+        "PianoUsbHost/SmmuIdentity.h"]
+
+[group.input]
+modules = ["PianoInput"]
+builder = "tooling/k27/build-native-piano-input.sh"
+
+[group.keyboard]
+modules = ["PianoKeyboard"]
+builder = "tooling/k27/build-native-piano-keyboard.sh"
+uses = ["PianoA830/adreno830", "PianoBacklight/PianoBacklightClient.h", "PianoTouch/MtHid.h",
+        "PianoTouch/PianoTouchClient.h"]
+private = [{ variable = "PIANO_KEYBOARD_FW", path = "firmware/nanosic/piano/MCU_Upgrade.bin" }]
+public = { PIANO_KEYBOARD_NO_FIRMWARE = "1" }
+
+[[group.keyboard.firmware]]
+module = "PianoKeyboard"
+unit = "PianoKeyboardFirmware"
+file = "nanosic/piano/MCU_Upgrade.bin"
+symbol = "piano_keyboard_firmware"
+
+[group.power]
+modules = ["PianoPower"]
+builder = "tooling/k27/build-native-piano-power.sh"
+uses = ["PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h", "firmware/known-sets", "tooling/firmware",
+        "tooling/persist/firmware.py"]
+private = [{ variable = "PIANO_POWER_MIPPS_KEYS", path = "unit/mipps-keys.bin" }]
+public = { PIANO_POWER_MIPPS = "0" }
+
+[group.cdsp]
+modules = ["PianoCdsp"]
+builder = "tooling/k27/build-native-piano-cdsp.sh"
+uses = ["PianoA830/adreno830", "PianoA830/board/PianoGpuInputs.h", "PianoPower"]
+
+[group.fastrpc]
+modules = ["PianoFastrpc"]
+builder = "tooling/k27/build-native-piano-fastrpc.sh"
+uses = ["PianoCdsp", "PianoPower", "PianoSensors"]
+
+[group.ane]
+modules = ["PianoAne"]
+builder = "tooling/k27/build-native-piano-ane.sh"
+
+[group.torch]
+modules = ["PianoTorch"]
+builder = "tooling/k27/build-native-piano-torch.sh"
+uses = ["PianoPower"]
+
+[group.ir]
+modules = ["PianoIR"]
+builder = "tooling/k27/build-native-piano-ir.sh"
+uses = ["PianoTouch", "PianoDwc3", "PianoA830/adreno830"]
+
+[group.camera]
+modules = ["PianoCamera"]
+builder = "tooling/k27/build-native-piano-camera.sh"
+uses = ["PianoKeyboard", "PianoPower", "data/camera", "tooling/camera/sensor-tables.py"]
+
+[group.thermal]
+modules = ["PianoThermal"]
+builder = "tooling/k27/build-native-piano-thermal.sh"
+uses = ["PianoA830/adreno830", "PianoPower/CpuIcc.h"]
+
+[group.touch]
+modules = ["PianoTouch"]
+builder = "tooling/k27/build-native-piano-touch.sh"
+uses = ["PianoA830/adreno830", "PianoAuto/TouchRotation.h", "PianoDwc3", "tooling/k27/gen-touch-calibration.py"]
+private = [{ variable = "PIANO_TOUCH_FW_DIR", path = "firmware/novatek/piano", files = [
+               "novatek_nt36532_piano_fw_boe.bin", "novatek_nt36532_piano_fw_csot.bin"] },
+           { variable = "PIANO_TOUCH_CALIBRATION", path = "unit/touch-calibration.json" }]
+public = { PIANO_TOUCH_NO_FIRMWARE = "1", PIANO_TOUCH_CALIBRATION = "", PIANO_TOUCH_INVERT_Y = "" }
+
+[[group.touch.firmware]]
+module = "PianoTouch"
+unit = "PianoTouchFirmware"
+file = "novatek/piano/novatek_nt36532_piano_fw_boe.bin"
+symbol = "piano_touch_firmware_boe"
+digest = true
+
+[[group.touch.firmware]]
+module = "PianoTouch"
+unit = "PianoTouchFirmware"
+file = "novatek/piano/novatek_nt36532_piano_fw_csot.bin"
+symbol = "piano_touch_firmware_csot"
+digest = true
+
+[group.wifi]
+modules = ["PianoWifi"]
+builder = "tooling/k27/build-native-piano-wifi.sh"
+uses = ["PianoPower", "firmware/known-sets", "tooling/firmware", "tooling/k27/kext-shim"]
+
+[group.wifi-ethernet]
+modules = ["PianoWifiEthernet"]
+builder = "tooling/k27/build-native-piano-wifi-ethernet.sh"
+sources = ["PianoWifi"]
+uses = ["tooling/k27/sync-ionetworkinterface-188.py"]
+
+[group.awdl]
+modules = ["PianoAwdl"]
+builder = "tooling/k27/build-native-piano-awdl.sh"
+sources = ["PianoWifi"]
+
+[group.audio]
+modules = ["PianoAudio"]
+builder = "tooling/k27/build-native-piano-audio.sh"
+uses = ["PianoDp/DpSoundClient.h", "PianoDwc3/SmmuStream.h", "PianoKeyboard", "PianoPower", "firmware/known-sets",
+        "tooling/audio", "tooling/firmware", "tooling/persist/firmware.py"]
+public = { PIANO_AUDIO_SPK = "0", PIANO_AUDIO_MIC_NS = "0" }
+
+[group.usb-host]
+modules = ["PianoUsbHost"]
+builder = "tooling/k27/build-native-piano-usbhost.sh"
+uses = ["PianoDwc3", "PianoPower"]
+
+[group.xhci]
+modules = ["PianoXhciHost"]
+builder = "tooling/k27/build-native-piano-xhcihost.sh"
+uses = ["PianoUsbHost", "PianoDwc3", "data/usb-xhci", "tooling/k27/xhci-abi.py"]
+
+[group.video]
+modules = ["PianoVideo"]
+builder = "tooling/k27/build-native-piano-video.sh"
+uses = ["PianoPower", "firmware/known-sets", "tooling/firmware", "tooling/persist/firmware.py"]
+
+[group.sensors]
+modules = ["PianoSensors"]
+builder = "tooling/k27/build-native-piano-sensors.sh"
+uses = ["PianoAuto", "PianoDwc3/SmmuStream.h", "PianoPower"]
+
+[group.dp]
+modules = ["PianoDp"]
+builder = "tooling/k27/build-native-piano-dp.sh"
+uses = ["PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h", "PianoDpu", "PianoDwc3", "PianoPower", "PianoUsbHost",
+        "data/dp", "tooling/dp"]
+
+[group.bluetooth]
+modules = ["PianoBluetooth"]
+builder = "tooling/k27/build-native-piano-bluetooth.sh"
+uses = ["PianoKeyboard", "PianoPower"]
+
+[group.policy]
+modules = ["PianoPolicy"]
+builder = "tooling/k27/build-native-piano-policy.sh"
+
+[group.software-aes]
+modules = ["SoftwareAES"]
+builder = "tooling/k27/build-native-software-aes.sh"
+
+[group.keystore]
+modules = ["AppleKeyStoreState"]
+builder = "tooling/k27/build-native-apple-keystore-state.sh"
