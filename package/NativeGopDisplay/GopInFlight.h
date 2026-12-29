@@ -23,7 +23,7 @@ struct InFlight {
     bool cursor;
     Trace info;
     Result result;
-    bool ready;
+    bool ready, independent;
   };
   Entry entry[N]{};
   unsigned first = 0, count = 0, readers = 0;
@@ -42,13 +42,13 @@ struct InFlight {
   bool mustWait(uint64_t serial, uint64_t done) const { return count || readers || serial > done; }
 
   void push(Swap *swap, uint32_t id, uint64_t serial, uint64_t start, bool cursor,
-            const Trace &info, uint64_t done)
+            const Trace &info, uint64_t done, bool independent = false)
   {
     if (serial < lastSerial()) serial = lastSerial();
     // No new drawing (e.g. a stale priority move) still follows older work.
     const bool ready = serial <= done;
     const Result result = ready && count ? last().result : Result{true, 0, 0, ~uint64_t(0)};
-    entry[(first + count++) % N] = {swap, id, serial, start, cursor, info, result, ready};
+    entry[(first + count++) % N] = {swap, id, serial, start, cursor, info, result, ready, cursor && independent};
   }
 
   // A merged job has its newest serial. A miss is an explicit drop, never
@@ -65,10 +65,30 @@ struct InFlight {
     }
   }
 
+  // The family applies only a swap's own layer mask. An independent
+  // cursor may pass pending base-only swaps after its own verified latch.
+  bool finishCursor(uint64_t serial, Result result)
+  {
+    bool any = false;
+    for (unsigned i = 0; i < count; ++i) {
+      Entry &e = entry[(first + i) % N];
+      if (e.serial > serial) break;
+      if (!e.ready && e.independent) {
+        e.result = result;
+        e.ready = any = true;
+      }
+    }
+    return any;
+  }
+
   bool popDone(Entry &out)
   {
-    if (!count || readers || !front().ready) return false;
-    out = front();
+    if (!count || readers) return false;
+    unsigned at = 0;
+    while (at < count && !entry[(first + at) % N].ready) ++at;
+    if (at == count || (at && !entry[(first + at) % N].independent)) return false;
+    out = entry[(first + at) % N];
+    for (; at; --at) entry[(first + at) % N] = entry[(first + at - 1) % N];
     first = (first + 1) % N;
     --count;
     return true;

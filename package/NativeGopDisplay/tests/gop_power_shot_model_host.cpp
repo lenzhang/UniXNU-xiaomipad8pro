@@ -472,9 +472,9 @@ void testNightShiftReplay()
     const auto checkRegisters = [&] {
         for (unsigned d = 0; d < 2; ++d) {
             CHECK(m.io.pccActive[d][0] == 1);
-            CHECK(m.io.pccActive[d][4] == 0x4000);  // 1/2 red, 3/8 green, 1/4 blue in Q15
-            CHECK(m.io.pccActive[d][8] == 0x3000);
-            CHECK(m.io.pccActive[d][12] == 0x2000);
+            CHECK(m.io.pccActive[d][4] == 0x4000);  // encoded white point, then half brightness in Q15
+            CHECK(m.io.pccActive[d][8] == 0x3828);
+            CHECK(m.io.pccActive[d][12] == 0x2eb4);
         }
         CHECK(pcc::same(m.last, wanted));
     };

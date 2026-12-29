@@ -4,6 +4,7 @@
 
 #include "../GopDisplayHold.h"
 #include "../GopFence.h"
+#include "../../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"
 #include "../GopLayerRoles.h"
 #include "../GopModes.h"
 #include "../GopRefresh.h"
@@ -95,6 +96,9 @@ constexpr bool FALSE = false;
 constexpr int kPEDisableScreen = 0;
 #define GOPLOG(...) ((void)0)
 
+static uint64_t refreshAbsoluteTime(uint64_t ns) { return ns / 1000; }
+static uint32_t gFlipTraceJob;
+static struct { uint64_t lastSwapEntry; } gFlipTrace;
 struct NativeGopDisplay {
   struct SwapDrain { uint64_t pacedWake = 0; bool waitingForTime = false, waitingForHold = false; };
   struct SwapState : gopswap::SwapChainTimeline {
@@ -107,7 +111,7 @@ struct NativeGopDisplay {
     BootHandoff bootHandoff;
     InFlight<IOMFBSwapIORequest> flight;
     bool draining = false, completingCursor = false;
-    Job programmed;
+    Job programmed, current, moving, removedMove;
     Admission admission;
     struct { uint32_t get(uint64_t serial) const { return uint32_t(serial); } } trace;
     uint32_t lastCursorSwapID = 0;
@@ -162,6 +166,35 @@ struct NativeGopDisplay {
   IOLock *fCopyLock = &lock;
   IOMFBSwapIORequest *current = nullptr, *queue = nullptr, **last = &queue;
   uint32_t producerFence = 0;
+  bool fCopyStop = false, fDirectBarrier = false, fShotEnabled = true, fDirectNeedsShadow = false;
+  bool fCursorPlaneShown = true, latch = true, readyGlyph = false;
+  PanelState fPanel;
+  struct { bool canPresent() { return true; } } fPanelPower;
+  struct {
+    bool active = false;
+    void beginWrite() { assert(!active); active = true; }
+    void finishWrite() { assert(active); active = false; }
+  } fCapture;
+  struct Event { void interruptOccurred(void *, void *, int) {} } event, *fJobDone = &event;
+  uint64_t fRelbufInfoLatch = 0, fTimedVblankStamp = 0;
+  int32_t fCursorX = 0, fCursorY = 0;
+  void traceBegin(uint64_t serial) { gFlipTraceJob = uint32_t(serial); }
+  bool directLeaseCurrent() { return true; }
+  uint32_t querySurfaceFence(IOSurface *, NativeAdrenoSurfaceFenceReply &reply) {
+    reply.matched = true;
+    reply.target = 5;
+    reply.retired = readyGlyph ? 5 : 4;
+    return NativeAdrenoSurfaceFenceAnswerReply;
+  }
+  bool overlayOf(IOSurface *, int x, int y, Overlay *o) { *o = {true, x, y, {0,0,64,64}}; return true; }
+  unsigned presented = 0;
+  bool runCursorJob(const Job &move, IOSurface *base, IOSurface *, const Overlay &, Rect, bool, bool &, bool) {
+    assert(!base && !move.base && !lock.held && fCapture.active && move.kind == Job::kCursor);
+    if (latch) { ++presented; fRelbufInfoLatch = now.absolute; }
+    return latch;
+  }
+  uint64_t cursorWaitSlice(uint64_t &);
+  void showWaitingCursor();
   bool cursorHoldIndependent(IOMFBSwapIORequest *);
   IOMFBSwapIORequest *unlinkQueuedSwap_gated(IOMFBSwapIORequest *);
   SwapDrain drainSwaps_gated(uint64_t);

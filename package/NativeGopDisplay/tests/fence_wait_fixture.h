@@ -89,6 +89,7 @@ struct NativeGopDisplay {
         *retired = !older ? 5 : done ? 7 : 6;
         return true;
     }
+    uint64_t cursorWaitSlice(uint64_t &) { return UINT64_MAX; }
     bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
 };
 

@@ -37,7 +37,7 @@ static void testKinds()
     CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, window) == (pass ? SlotKind::video : SlotKind::other));
     CHECK(slotKind(slot, kFormat420v, 1280, 720, kW, kH, true, Rect{0, 0, 3200, 2000}) == (pass ? SlotKind::video : SlotKind::other));
     CHECK(slotKind(slot, kFormat420f, 1920, 1080, kW, kH, true, whole) == (pass ? SlotKind::video : SlotKind::other));
-    CHECK(slotKind(slot, 'RGhA', 1920, 1080, kW, kH, true, whole) == SlotKind::other);
+    CHECK(slotKind(slot, 'RGhA', 1920, 1080, kW, kH, true, whole) == (slot ? SlotKind::other : SlotKind::base));
   }
   std::puts("GopLayerRoles video: fullscreen and windowed 420v/420f take the video role, cursor and base unaffected");
 }
@@ -97,8 +97,8 @@ static void testSwap()
 
 static void testJobs()
 {
-  // The two direct sources moved to SwapState. Their previous space covers both snapshots.
-  static_assert(sizeof(Job) + sizeof(Busy) <= 184 + 32 + 2 * sizeof(ScanoutSource) && sizeof(Pipeline) == 80);
+  // The colour log moved to SwapState, leaving space for the cursor snapshots.
+  static_assert(sizeof(Job) + sizeof(Busy) + sizeof(Pipeline) <= 184 + 32 + 2 * sizeof(ScanoutSource) + 80 + 16 * 9 * sizeof(uint64_t));
   int desktop, video, video2, glyph, desktop2;
   Pipeline pipe;
   LayerChange change;

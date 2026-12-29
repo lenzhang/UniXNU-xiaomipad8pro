@@ -10,6 +10,7 @@ import tempfile
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / "NativeGopDisplay.cpp").read_text()
 methods = (
+    "uint64_t NativeGopDisplay::cursorWaitSlice(", "void NativeGopDisplay::showWaitingCursor(",
     "bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(",
     "IOMFBSwapIORequest *NativeGopDisplay::unlinkQueuedSwap_gated(",
     "gophold::Verdict NativeGopDisplay::holdDefers(",

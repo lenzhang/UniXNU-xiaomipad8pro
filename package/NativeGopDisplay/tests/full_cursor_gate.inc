@@ -160,10 +160,75 @@ static void orderedCases()
   }
 }
 
+static void movesDuringAcquire()
+{
+  Scene s;
+  auto &d = s.d;
+  d.fPanel.flipped = true;
+  auto base = s.base(1);
+  now = {1000, 1000};
+  d.submit(base, false);
+  d.drainSwaps_gated(0);
+  d.state.current = takeBatch(d);
+  const auto serial = d.fBusy.serial;
+  d.fTimedVblankStamp = now.absolute;
+  uint64_t deadline = 0;
+  for (unsigned id = 2; id <= 34; ++id) {
+    auto move = s.move(id, 1200 + id);
+    d.submit(move, true);
+    d.drainSwaps_gated(0);
+    d.latch = false;
+    d.showWaitingCursor();
+    assert(!d.completeInFlight() && d.fSlot.busy && !d.fCapture.active);
+    d.latch = true;
+    d.state.flight.readers = 1;
+    d.cursorWaitSlice(deadline);
+    now = {deadline, deadline};
+    d.cursorWaitSlice(deadline);
+    assert(!d.completeInFlight() && d.state.current.x1 == move.destination[3].x && !d.fSlot.busy);
+    d.state.flight.readers = 0;
+    assert(d.completeInFlight() && d.completed.back() == id && d.stamps.back() == now.absolute);
+    assert(d.state.flight.count == 1 && d.state.isOutstanding(1) && d.fBusy.serial == serial);
+    d.showWaitingCursor();
+    assert(d.presented == id - 1);
+  }
+  // The slot also has a newer frame. Only its independently ready glyph passes.
+  IOSurface replacement{64, 64};
+  auto next = s.base(35), change = s.move(36);
+  change.surface[3] = &replacement;
+  d.submit(next, false);
+  d.submit(change, true);
+  d.drainSwaps_gated(0);
+  d.showWaitingCursor();
+  assert(!d.completeInFlight() && d.fBusy.overlay == &s.glyph);
+  d.readyGlyph = true;
+  d.showWaitingCursor();
+  assert(d.completeInFlight() && d.completed.back() == 36 && d.fBusy.overlay == &replacement);
+  assert(d.fSlot.busy && !d.fSlot.job.overlayChanged && d.fSlot.job.base == next.surface[0]);
+  finishBatch(d, 400000);
+  assert(d.completeInFlight() && d.completed.back() == 1);
+  d.state.current = takeBatch(d);
+  auto hide = s.move(37);
+  hide.surface[3] = nullptr;
+  d.submit(hide, true);
+  d.drainSwaps_gated(0);
+  auto again = s.move(38);
+  d.submit(again, true);
+  d.drainSwaps_gated(0);
+  d.showWaitingCursor();
+  assert(!d.completeInFlight() && d.fSlot.job.ordered && d.presented == 34);
+  finishBatch(d, 500000);
+  assert(d.completeInFlight() && d.completed.back() == 35);
+  takeBatch(d);
+  finishBatch(d, 510000);
+  assert(d.completeInFlight() && d.completed.back() == 38 && d.state.flight.empty());
+}
+
 int main()
 {
+  movesDuringAcquire();
   joined();
   heldAndLate();
   orderedCases();
-  std::puts("N41: 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, nine hold cases");
+  std::puts("N41: 34 early pointer latches, 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, nine hold cases");
 }

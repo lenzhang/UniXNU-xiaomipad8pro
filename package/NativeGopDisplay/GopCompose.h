@@ -479,6 +479,8 @@ struct Job {
   bool scanoutFullscreen = false, scanoutFamilyReady = false;
   bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
   bool cursorPositionOnly = false;   // the overlay change only moves an already mapped DMA4 image
+  uint64_t cursorSerial = 0;   // the cursor change, even when merged into a later desktop
+  bool ordered = false;   // a cursor handover must stay with its frame
   ScanoutSource scanout[2];  // both supported layers, including unchanged layers
   uint32_t scaledWidth = 0, scaledHeight = 0;
   uint64_t fenceSequence = 0;  // full issued sequence for an ordinary PROGRAM snapshot
@@ -502,6 +504,8 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
   j.gpuRepair = j.refresh && (older.gpuRepair || newer.gpuRepair);
+  if (!newer.overlayChanged) j.cursorSerial = older.cursorSerial;
+  j.ordered = older.ordered || newer.ordered;
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   j.cursorPositionOnly = j.overlayChanged && (!older.overlayChanged || older.cursorPositionOnly) &&
                          (!newer.overlayChanged || newer.cursorPositionOnly);
@@ -634,6 +638,45 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   busy.refresh = job->refresh;
   return true;
 }
+// While the base waits, snapshot only the newest independent cursor. Leave
+// the slot intact until the DPU accepts it. The worker retains this overlay
+// under the lock and can then poll its producer without holding the lock.
+inline bool waitingCursor(const Slot &slot, const Job &frame, Job &move)
+{
+  if (frame.kind != Job::kFull || !frame.base || !frame.overlay || frame.video ||
+      frame.refresh || frame.ordered || frame.scaledWidth || frame.scaledHeight) return false;
+  const Job &next = slot.busy && slot.job.overlayChanged ? slot.job : frame;
+  if (!next.overlayChanged || !next.overlay || next.ordered || next.video || next.scaledWidth || next.scaledHeight)
+    return false;
+  move = next;
+  move.serial = next.cursorSerial;
+  move.kind = Job::kCursor;
+  move.base = nullptr;
+  move.underlay = {};
+  return true;
+}
+
+// Transfer the snapshot's reference to the frame. A newer job may already
+// occupy the slot. Only remove the exact cursor-only job we presented.
+inline bool acceptCursor(Slot &slot, Busy &busy, Job &frame, Job &move, Job &removed)
+{
+  const void *old = frame.overlay;
+  frame.overlay = busy.overlay = move.overlay;
+  move.overlay = old;
+  frame.x1 = move.x1;
+  frame.y1 = move.y1;
+  frame.scanout[1] = move.scanout[1];
+  frame.overlayChanged = frame.cursorPositionOnly = false;
+  if (!slot.busy || slot.job.cursorSerial != move.serial) return false;
+  if (slot.job.kind == Job::kCursor) {
+    removed = slot.job;
+    slot = {};
+  } else {
+    slot.job.overlayChanged = slot.job.cursorPositionOnly = false;
+  }
+  return true;
+}
+
 // The job is done (under the lock): *done is its serial; true when a swap waits for it (or for an earlier one).
 inline bool finishJob(Busy &busy, uint64_t *done, uint64_t waitSerial)
 {
@@ -869,10 +912,12 @@ struct Pipeline {
   Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change, unsigned video = kLayers,
               bool videoEdge = false)
   {
+    const bool visible = layers.surface[1] != nullptr;
     *change = applySwap(layers, swap);
     videoSlot = uint8_t(video < kLayers ? video : kLayers);
     const bool videoFrame = video < kLayers && (swap.mask >> video & 1) && layers.surface[video];
     Job job;
+    job.ordered = change->overlay && (change->base || change->baseOff || visible != bool(layers.surface[1]));
     if (change->base || change->baseOff) {
       job.kind = Job::kFull;
       job.frameAll = !(change->base && damage && swap.dirty.known && !afterOff);
@@ -901,6 +946,7 @@ struct Pipeline {
     job.flip = flip;
     snapshot(job);
     job.serial = ++serial;
+    if (job.overlayChanged) job.cursorSerial = job.serial;
     return job;
   }
   // A VBL tick that programmed no new frame: the refresh job due, if any (none while a swap waits, or with nothing on layer 0). It

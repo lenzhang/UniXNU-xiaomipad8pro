@@ -6,3 +6,8 @@ drivers/soc/display/dpu/board-header.py and display size tests -> GopModes.h,
 NativeGopDisplay.cpp, GopLayerRoles.h and tests. Generate the five big-endian
 backing sizes on the internal display. Keep Piano's existing larger buffer
 limits. The driver publishes the list directly on the framebuffer service.
+d3420119279531098f174488039fc85f9abda959 drivers/soc/display/NativeGopDisplay/
+GopCompose.h, NativeGopDisplay.cpp, tests/gop_host.cpp -> GopCompose.h, GopInFlight.h,
+NativeGopDisplay.cpp, tests/full_cursor_gate.inc and fixtures. Use the existing
+Piano fence watch and targeted deadline sleep. Snapshot the cursor separately
+and transfer its reference only on success, preserving reader and lease checks.

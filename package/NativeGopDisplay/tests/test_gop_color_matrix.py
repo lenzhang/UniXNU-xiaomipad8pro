@@ -28,7 +28,7 @@ struct IOService {
 struct NativeGopDisplay {
     static constexpr unsigned kColorFunctions = 16;
     uint32_t fDpuPcc = 1, fColorCalls = 0, fColorChanges = 0, fColorSeen = 0, fColorFunction[kColorFunctions] = {};
-    uint64_t fColorLast[kColorFunctions][9] = {};
+    struct State { uint64_t colorLast[kColorFunctions][9] = {}; } state, *fSwapTimeline = &state;
     IOService dpu;
     IOService *dpuService(bool) { return &dpu; }
     IOReturn swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, IOMFBColorMatrixFunction function, unsigned int arg);
