@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>DisplayVendorID</key>
+    <integer>25001</integer>
+    <key>DisplayProductID</key>
+    <integer>34640</integer>
+    <!-- GopModes.h panel eighths, in backing pixels. Leave IOGFlags unset
+         so WindowServer keeps the generated modes alongside these sizes. -->
+    <key>scale-resolutions</key>
+    <array>
+        <data>AAAOEAAACWM=</data> <!-- 3600 x 2403 -->
+        <data>AAAMgAAACFg=</data> <!-- 3200 x 2136 -->
+        <data>AAAK8AAAB00=</data> <!-- 2800 x 1869 -->
+        <data>AAAJYAAABkI=</data> <!-- 2400 x 1602 -->
+        <data>AAAH0AAABTc=</data> <!-- 2000 x 1335 -->
+    </array>
+</dict>
+</plist>
