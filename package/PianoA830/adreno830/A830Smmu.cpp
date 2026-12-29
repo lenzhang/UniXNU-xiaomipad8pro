@@ -938,7 +938,17 @@ bool A830Smmu::routesIntact()
         if(read32(off+A830_SMMU_CB_SCTLR,&sctlr) || read32(off+A830_SMMU_CB_TTBR0,&lo) || read32(off+A830_SMMU_CB_TTBR0_HI,&hi) ||
             !(sctlr&A830_SMMU_SCTLR_M) || (uint64_t(hi)<<32|lo)!=b.image.ttbr0)return false;
     }
-    return true;
+    /* The stream and TTBR can survive without the write-discard region. Keep
+     * the SPIs masked and require a full restore if either part was lost. */
+    return !discarded_ || verifyDiscard(discarded_)==kIOReturnSuccess;
+}
+IOReturn A830Smmu::verifyDiscard(uint64_t physical) const
+{
+    uint32_t actlr=0,lo=0,hi=0;
+    if(read32(cbOffset(config_.cb_gpu)+A830_SMMU_CB_ACTLR,&actlr) ||
+        read32(A830_SMMU_PRR_CFG_LADDR,&lo) || read32(A830_SMMU_PRR_CFG_UADDR,&hi))return kIOReturnIOError;
+    if(!(actlr&A830_SMMU_ACTLR_PRR))return kIOReturnUnsupported;
+    return (uint64_t(hi)<<32|lo)==physical?kIOReturnSuccess:kIOReturnIOError;
 }
 IOReturn A830Smmu::discardPage(uint64_t physical)
 {
@@ -946,8 +956,8 @@ IOReturn A830Smmu::discardPage(uint64_t physical)
     const uint32_t reg=cbOffset(config_.cb_gpu)+A830_SMMU_CB_ACTLR;
     uint32_t actlr=0;
     if(write32(A830_SMMU_PRR_CFG_LADDR,lo32(physical)) || write32(A830_SMMU_PRR_CFG_UADDR,hi32(physical)) || barrier() ||
-        read32(reg,&actlr) || write32(reg,actlr|A830_SMMU_ACTLR_PRR) || barrier() || read32(reg,&actlr))return kIOReturnIOError;
-    if(!(actlr&A830_SMMU_ACTLR_PRR))return kIOReturnUnsupported;
+        read32(reg,&actlr) || write32(reg,actlr|A830_SMMU_ACTLR_PRR) || barrier())return kIOReturnIOError;
+    if(const IOReturn status=verifyDiscard(physical))return status;
     discarded_=physical;
     return kIOReturnSuccess;
 }

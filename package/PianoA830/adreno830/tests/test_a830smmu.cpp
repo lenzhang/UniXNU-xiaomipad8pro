@@ -844,6 +844,20 @@ static void restoreCases()
     const uint64_t ttbr1=annibale()?0:uint64_t(1)<<48|0x9A300000;
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x28)==ttbr1 && model.at(cb0+0x38)==mair0());
     smmu.suspendFaults();
+    CHECK(smmu.resumeRetainedFaults() && host.lines[0].enabled);
+    smmu.suspendFaults();
+    /* Retained TTBR and streams alone do not protect the shared zero page. */
+    for(const auto reg:{cb0+4,0x6008u,0x600Cu}) {
+        const uint32_t saved=model.at(reg);
+        model.at(reg)^=reg==cb0+4?0x20u:0x1000u;
+        CHECK(!smmu.routesIntact() && !smmu.resumeRetainedFaults() && !host.lines[0].enabled);
+        model.at(reg)=saved;
+    }
+    model.at(cb0+4)&=~0x20u;
+    model.set64(0x6008,0);
+    CHECK(!smmu.resumeRetainedFaults() && !smmu.restore() && smmu.routesIntact());
+    CHECK(model.at64(0x6008)==0x89A400000 && model.at(cb0+4)==0x323 && host.lines[0].enabled);
+    smmu.suspendFaults();
     model.boot(72);   /* CX collapsed: boot values again */
     const uint32_t cb2Actlr=model.at(cb2+4);
     CHECK(!smmu.routesIntact());

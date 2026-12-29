@@ -229,6 +229,7 @@ private:
     Bank *bank(unsigned cb);
     int streamIndex(const A830SmmuStream &stream) const;
     IOReturn tlbSyncAt(uint32_t cb_offset);
+    IOReturn verifyDiscard(uint64_t physical) const;
     IOReturn stopBank(unsigned cb);
     IOReturn disableBank(unsigned cb,uint32_t asid);
     bool stopContext(Bank &bank,uint32_t *sctlr);
