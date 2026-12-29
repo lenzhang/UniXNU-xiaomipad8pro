@@ -150,7 +150,7 @@ class NativeAdrenoVm final {
         uint32_t prev=UINT32_MAX,next=UINT32_MAX;   /* the maintained list (GPU-read-only imports mapped non-cacheable) */
         bool maintained=false;
         bool park_pending=false;
-        bool unmapping=false;   /* an unmap or park took it: find no longer answers for it (records lock) */
+        bool unmapping=false;   /* an unmap, park or sparse rebind took it: find no longer answers for it (records lock) */
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex<NativeAdrenoVmMaxObjects> index_;   /* live handle -> its mappings_ slot */

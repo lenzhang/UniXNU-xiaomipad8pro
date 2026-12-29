@@ -108,15 +108,27 @@ IOReturn NativeAdrenoVm::bindPages(uint64_t handle,NativeAdrenoMemory *source,co
     if(source && !aliasRoom(*source))return kIOReturnNoMemory;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
-    const Mapping *record=nullptr;
+    Mapping *record=nullptr;
     {RECORDS_LOCKED;record=find(handle);}
     if(!record || !record->memory->sparse())return kIOReturnBadArgument;
     uint64_t total=0,end=0;
     if(const IOReturn status=bindable(*record,source,ranges,count,&total,&end))return status;
+    /* As in unmap, exclude new holds in the same critical section that
+     * checks retirement. Never keep the records lock over the table work. */
+    {
+        RECORDS_LOCKED;
+        if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
+        record->unmapping=true;
+    }
     struct Sync {
-        NativeAdrenoVm &vm;TlbSync kind;
-        ~Sync() {vm.tlbEnd(kind);}
-    } sync{*this,tlbBegin()};
+        NativeAdrenoVm &vm;Mapping &record;TlbSync kind;
+        ~Sync() {
+            vm.tlbEnd(kind);
+            vm.lockRecords();
+            record.unmapping=false;
+            vm.unlockRecords();
+        }
+    } sync{*this,*record,tlbBegin()};
     if(sync.kind==TlbSync::Refused)return kIOReturnBusy;
     if(const IOReturn status=holdSource(source,total))return status;
     /* What the CPU wrote reaches memory before the GPU can see it, as in a map. */

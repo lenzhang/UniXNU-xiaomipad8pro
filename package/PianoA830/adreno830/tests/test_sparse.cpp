@@ -328,6 +328,49 @@ void lifetimes()
     audit();
 }
 
+void inFlight()
+{
+    Process p(3),other(4);
+    uint64_t sparse=0,backing=0,ib=0,replacement=0;
+    CHECK(!p.alloc(1,NativeAdrenoBoAllocSparse,&sparse) && !p.map(sparse,100));
+    CHECK(!p.alloc(1,0,&ib) && !p.map(ib,0) && !p.alloc(1,0,&replacement));
+    CHECK(!p.alloc(1,0,&backing) && !p.bind(sparse,backing,{{0,0,1,0}}));
+    const auto old=p.leaf(100);
+    CHECK(!p.free(backing));
+    const auto budget=gpu->budget.inUse();
+    const auto mapping=gpu->vm.handleAt(p.window.start+100*Page);
+    const auto busy=[&] {
+        CHECK(p.bind(sparse,0,{{0,0,1,0}})==kIOReturnBusy);
+        CHECK(p.bind(sparse,replacement,{{0,0,1,0}})==kIOReturnBusy);
+        CHECK(p.leaf(100)==old && p.client.liveObjects()==4 && gpu->budget.inUse()==budget);
+        CHECK(!p.client.memoryOf(replacement)->deviceReferences());
+    };
+    CHECK(!gpu->vm.holdJob(mapping));
+    busy();
+    CHECK(!gpu->vm.retireJobAfterCompletion(mapping));
+    p.client.submitBegin();
+    busy();
+    p.client.submitEnd();
+    /* An indirect read holds the IB only. Test the VM fence separately
+     * with no outstanding job in this connection's queue range. */
+    p.work(ib,0,{100});
+    busy();
+    gpu->complete(1);
+    uint64_t otherIb=0;
+    CHECK(!other.alloc(1,0,&otherIb) && !other.map(otherIb,0));
+    const auto fence=other.work(otherIb,0,{0});
+    CHECK(!gpu->vm.noteUse(mapping,fence));
+    const auto withOther=gpu->budget.inUse();
+    CHECK(p.bind(sparse,0,{{0,0,1,0}})==kIOReturnBusy && p.leaf(100)==old && gpu->budget.inUse()==withOther);
+    gpu->complete(1);
+    other.work(otherIb,0,{0});   /* unrelated work must not block this connection */
+    CHECK(!p.bind(sparse,replacement,{{0,0,1,0}}) && p.leaf(100)==p.physical(replacement,0));
+    CHECK(p.client.liveObjects()==3 && gpu->budget.inUse()==withOther-Page);
+    gpu->complete(1);
+    CHECK(!other.client.releaseAll(&ringClock,1000) && !p.client.releaseAll(&ringClock,1000) && !gpu->budget.inUse());
+    audit();
+}
+
 /* A recursive drain can finish on the host stack but overflow a kernel stack.
  * Observe the range of real frame addresses even with ASan's fake stack. */
 void bulkUnbind()
@@ -420,8 +463,13 @@ void random(unsigned steps)
                 const uint32_t pages=uint32_t(1+below(room));
                 ranges.push_back({uint32_t(page),uint32_t(from),pages,0});page+=pages+below(20);
             }
-            const IOReturn status=p.bind(o.handle,m?m->handle:0,ranges);
+            IOReturn status=p.bind(o.handle,m?m->handle:0,ranges);
             if(phase==Phase::Reset) {CHECK(status==kIOReturnBusy);++refused;break;}
+            if(!gpu->jobs.empty()) {
+                CHECK(status==kIOReturnBusy);
+                gpu->complete(gpu->jobs.size());
+                status=p.bind(o.handle,m?m->handle:0,ranges);
+            }
             CHECK(!status);++binds;
             for(const auto &r:ranges)for(uint32_t i=0;i<r.pages;++i)o.holds[r.page+i]=m?m->physical[r.memory_page+i]:zeros;
         }
@@ -444,7 +492,7 @@ int main()
     fixture.mode=ScatterUnlessContiguous;
     boot();
     gpu->budget.init(UINT64_C(8)<<30);
-    answers();binding();lifetimes();bulkUnbind();random(4000);
+    answers();binding();lifetimes();inFlight();bulkUnbind();random(4000);
     CHECK(!gpu->vm.objectCount());
     std::puts("PASS: sparse objects: capability and refusals, bind/rebind/unbind awake, asleep and in a reset, memory kept by its last page, "
         "4000 random steps against a model");
