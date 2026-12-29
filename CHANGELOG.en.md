@@ -2,9 +2,17 @@
 
 # Changelog
 
-Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH-dpN` (dp = developer
-preview). Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
+Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
+
+## [v1.1.0] — 2026-12-30
+
+Retail compatibility, installer resilience, desktop UX, and power efficiency release:
+
+- **Installer & retail device compatibility**: Cross-set runtime firmware extraction and KC `PianoFw1` repinning across HyperOS `os4.0.5` and `os3.0.303` (`PianoVideo/vpu35_4v.mbn`); 64-entry factory GPT support across all retail UFS capacities; Slot-B / minor-OTA firmware resolution and dual-boot slot protection; 5-tier automatic `boot_a` recovery (read-only `boot_b` and Linux archive fallback, rooted `boot_a` re-sealing, and standalone UEFI `boot_a` for non-Android layouts); upfront GitHub + UEFI module prefetching with SHA-256-verified domestic GitHub mirror fallback (both zero-proxy and broken-proxy bypass) and direct Apple domestic CDN preference; live 1-second ETA countdown & stage timer, hardware Volume/Power key + USB mouse navigation, and on-screen `View log` viewer on the error dialog.
+- **Touch & multi-display**: Default Y-axis inversion enabled for BOE panels alongside CSOT across the installer, UEFI boot picker, and macOS (`PianoTouch` + stylus); fixed external USB-C DisplayPort extended-desktop touch binding (`copyPanel` skips `piano-dp-physical`) and added automatic touch/pen sleep under a closed magnetic keyboard cover.
+- **Desktop UX, Apple-style OSK & camera**: Static Golden Gate wallpaper persisted across sleep, wake, and Lock Screen (`Idle` scope + `StoreIndexMigrationVersion=10`); unified frosted `TouchBoard` across desktop, Lock Screen, and `loginwindow` with landscape split-thumb mode, double-tap modifiers, and legacy `AssistiveControl` retirement; Power + Volume-Down screenshot chord; out-of-the-box `PianoCamera` system extension pre-staging/activation and overhead-lamp front AE/AWB tuning; Cover & Power Button controls integrated into `PianoMonitor.app` with `/Applications` cleanup.
+- **Power efficiency, wireless & out-of-the-box Core ML**: Native read-only `ext4` / `EROFS` `dsp_a`/`dsp_b` mounting in `PianoFastrpc` for out-of-the-box Hexagon CDSP Core ML (Live Text, Subject Lift); GPU video low-clock retention and 607 MHz Low Power Mode ceiling; clean 5 V fast-charge teardown before restart/shutdown; Wi-Fi periodic scan suppression while associated and 2.4 GHz AWDL channel separation; Bluetooth UART interrupt sleep while awaiting controller replies.
 
 ## [v0.2.0-dp2] — 2026-12-06 (candidate, pre-release, source only)
 
