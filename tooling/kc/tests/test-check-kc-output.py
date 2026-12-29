@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kc_fixture import PAGE, kc_bytes, prelink_plist
+from kc_fixture import BASE, PAGE, kc_bytes, prelink_plist
 
 CHECK = Path(__file__).resolve().parents[1] / 'check-kc-output.py'
 CODE = 'com.unixnu.driver.PianoNative'
@@ -106,6 +106,28 @@ class ValidatorTests(unittest.TestCase):
                 struct.pack_into(fmt, broken, offset, value)
                 self.kc.write_bytes(broken)
                 self.assert_refused(self.invoke(self.kc), message)
+
+    def with_kernel(self, subtype=0xc0000002, filetype=2, flags=0x80000085, names=(b'com.apple.kernel',), at=0x1000):
+        blob = bytearray(kc_bytes(prelink_plist('com.apple.kernel')))
+        struct.pack_into('<I', blob, 8, 0xc0000002)
+        count, size = struct.unpack_from('<2I', blob, 16)
+        for name in names:
+            entry = struct.pack('<2I2Q2I', 0x80000035, 56, BASE + at, at, 32, 0) + name.ljust(24, b'\0')
+            blob[32 + size:32 + size + 56] = entry
+            count, size = count + 1, size + 56
+        struct.pack_into('<2I', blob, 16, count, size)
+        blob[0x1000:0x1020] = struct.pack('<8I', 0xfeedfacf, 0x0100000c, subtype, filetype, 0, 0, flags, 0)
+        self.kc.write_bytes(blob)
+        return self.invoke(self.kc)
+
+    def test_the_kernel_member_is_one_the_boot_loader_takes(self):
+        self.assertEqual(self.with_kernel().returncode, 0)
+        self.assert_refused(self.with_kernel(subtype=0x80000002), "CPU subtype 0x80000002 is not the collection's 0xc0000002")
+        self.assert_refused(self.with_kernel(filetype=11), 'file type 11')
+        self.assert_refused(self.with_kernel(flags=5), 'flags 0x5')
+        self.assert_refused(self.with_kernel(names=(b'com.apple.other',)), 'found 0')
+        self.assert_refused(self.with_kernel(names=(b'com.apple.kernel',) * 2), 'found 2')
+        self.assert_refused(self.with_kernel(at=2 * PAGE), 'header out of bounds')
 
     def test_preflight_reads_source_without_importing_it(self):
         self.builder.write_text("raise RuntimeError('must never run')\n"

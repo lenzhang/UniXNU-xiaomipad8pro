@@ -16,6 +16,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -38,7 +39,12 @@ APPLE_ONLY_CC1 = re.compile(r'-clang-vendor-feature=|-fno-odr-hash-protocols$')
 # What Apple's driver adds by itself for `-mkernel` on arm64e and upstream's does not (compared with -###): how function and block
 # pointers and vtables are signed. A kext built without it traps in the first Apple driver it calls. BTI as Apple's default.
 KERNEL_ABI = ['-D__PTRAUTH_INTRINSICS__=1', '-D__ptrauth_abi_version__=0', '-fptrauth-function-pointer-type-discrimination',
-              '-Xclang', '-fptrauth-block-descriptor-pointers', '-Xclang', '-fno-assume-unique-vtables', '-mbranch-protection=bti']
+              '-Xclang', '-fptrauth-block-descriptor-pointers', '-Xclang', '-fno-assume-unique-vtables', '-mbranch-protection=bti',
+              # Apple leaves a destructor in __mod_term_func; upstream registers it with __cxa_atexit, which does nothing in the kernel.
+              '-mllvm', '-disable-atexit-based-global-dtor-lowering']
+# The same driver marks each such object as built for the kernel's pointer signing ABI, and the linker hands the mark on to the kernel's
+# header. Upstream marks it as a user program's and has no option for it. DarwinBoot starts no collection whose kernel has the wrong mark.
+ARM64E_USER, ARM64E_KERNEL = 0x80000002, 0xc0000002
 # The drivers' host tests, compiled for this computer. They are written on a Mac; these make this clang the same kind of compiler.
 HOST = ['-D_DEFAULT_SOURCE',      # -std=c11 hides POSIX here, not on a Mac
         '-Wno-format',      # uint64_t is `unsigned long` here, `unsigned long long` there: every %llx warns. The driver's own compile checks it.
@@ -52,6 +58,24 @@ SOURCE = ('.c', '.cc', '.cpp')
 
 class Unsupported(Exception):
     pass
+
+
+def architecture_macros(args):
+    """__ARM_ARCH_8_2__ and up to the version compiled for: Apple's clang defines them, XNU chooses code by them, upstream has none."""
+    minor = 3       # Apple's default for arm64 and arm64e
+    for value in args:
+        if value.startswith('-mcpu='):
+            raise Unsupported(f'{value}: say which __ARM_ARCH_8_x__ Apple defines for it')
+        if value.startswith('-march='):
+            version = re.match(r'-march=armv([89])(?:\.(\d+))?(?:-?a)?(?:\+|$)', value)
+            if not version:
+                raise Unsupported(value)
+            minor = int(version[2] or 0) + (5 if version[1] == '9' else 0)
+    return [f'-D__ARM_ARCH_8_{n}__=1' for n in range(2, min(minor, 7) + 1)]
+
+
+def for_the_kernel(target, args):
+    return target.startswith('arm64e') and ('-mkernel' in args or '-fapple-kext' in args)
 
 
 def clang_arguments(args, name='clang'):
@@ -79,9 +103,47 @@ def clang_arguments(args, name='clang'):
                 + ([] if {'-c', '-E', '-S', '-M', '-MM', '-fsyntax-only', '-r'} & set(out) else HOST_LINK))
     if not any(v in ('-target', '--target') or v.startswith('--target=') for v in out):
         out[:0] = ['-target', target]
-    if target.startswith('arm64e') and ('-mkernel' in out or '-fapple-kext' in out):
+    if target.startswith('arm64'):      # a recipe that an earlier call recorded already has what follows; LLVM's options may come only once
+        out = [v for v in out if not v.startswith('-D__ARM_ARCH_8_')]
+        out += architecture_macros(out)
+    if for_the_kernel(target, out) and KERNEL_ABI[-1] not in out:
         out += KERNEL_ABI
     return out
+
+
+def mark_kernel_object(path):
+    """Give the object at PATH the pointer signing ABI Apple's driver gives it."""
+    with open(path, 'r+b') as file:
+        magic, _, subtype, kind = struct.unpack('<4I', file.read(16).ljust(16, b'\0'))
+        if (magic, kind) != (0xfeedfacf, 1) or subtype not in (ARM64E_USER, ARM64E_KERNEL):
+            raise Unsupported(f'{path}: not an arm64e object (magic {magic:#x}, subtype {subtype:#x}, type {kind})')
+        file.seek(8)
+        file.write(struct.pack('<I', ARM64E_KERNEL))
+
+
+def name_this_program(recipe):
+    """XNU keeps each call (-MJ) for build-native-kext.py to repeat. Clang writes its own path there: a repeated call must come here."""
+    text, found = re.subn(r'("arguments": \[)"[^"]*"', lambda m: m[1] + json.dumps(str(HERE / 'clang')), Path(recipe).read_text(), count=1)
+    if not found:
+        raise Unsupported(f'{recipe}: no recorded call')
+    Path(recipe).write_text(text)
+
+
+def compile_or_link(name, args):
+    command = clang_arguments(args, name)
+    target = next((v.partition('=')[2] if '=' in v else command[i + 1] for i, v in enumerate(command) if v.startswith(('-target', '--target'))), '')
+    if '-c' not in command or '-emit-llvm' in command or not for_the_kernel(target, command):
+        run(LLVM / name, command)
+    if '-o' not in command:
+        raise Unsupported('a kernel object without -o')
+    done = subprocess.run([LLVM / name, *command])
+    if done.returncode:
+        sys.exit(done.returncode if done.returncode > 0 else 128 - done.returncode)
+    output = command[command.index('-o') + 1]
+    if output != '/dev/null':
+        mark_kernel_object(output)
+    if '-MJ' in command:
+        name_this_program(command[command.index('-MJ') + 1])
 
 
 def sdk(name):
@@ -154,10 +216,10 @@ def xcodebuild(args):
     work.mkdir(parents=True, exist_ok=True)
     headers = [source, kernel / 'Versions/A/PrivateHeaders', kernel / 'Versions/A/Headers', root / 'usr/local/include/os',
                root / 'usr/local/include/firehose', root / 'usr/local/include', ios / 'usr/include', xnu / 'EXTERNAL_HEADERS']
-    command = [LLVM / 'clang', *clang_arguments([
-        '-target', f"{given['ARCHS']}-apple-ios{given['IPHONEOS_DEPLOYMENT_TARGET']}", '-isysroot', str(ios), '-mkernel', '-nostdinc',
+    command = [
+        HERE / 'clang', '-target', f"{given['ARCHS']}-apple-ios{given['IPHONEOS_DEPLOYMENT_TARGET']}", '-isysroot', str(ios), '-mkernel', '-nostdinc',
         '-fpascal-strings', '-fstrict-aliasing', '-Os', '-g', '-std=gnu11', '-DKERNEL=1', '-DDISPATCH_USE_DTRACE=0',
-        '-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1', '-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0']),
+        '-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1', '-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0',
         *(f'-I{path}' for path in headers), '-c', source / 'src/firehose/firehose_buffer.c', '-o', work / 'firehose_buffer.o']
     subprocess.run(list(map(str, command)), check=True)
     out = Path(given['DSTROOT']) / 'usr/local/lib/kernel/liblibfirehose_kernel.a'
@@ -229,7 +291,7 @@ def main():
     name, args = Path(sys.argv[0]).name, sys.argv[1:]
     name = {'cc': 'clang', 'c++': 'clang++'}.get(name, name)
     if name in ('clang', 'clang++'):
-        run(LLVM / name, clang_arguments(args, name))
+        return compile_or_link(name, args)
     tools = {'xcrun': xcrun, 'xcodebuild': xcodebuild, 'iig': iig, 'plutil': plutil, 'ditto': ditto}
     if name not in tools:
         raise Unsupported(f'called as {name}')

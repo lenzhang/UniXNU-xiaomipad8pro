@@ -18,6 +18,10 @@ COMMAND_HEADER = struct.Struct('<2I')
 SEGMENT = struct.Struct('<2I16s4Q4I')
 SECTION = struct.Struct('<16s16sQQ8I')
 LC_SEGMENT_64 = 0x19
+LC_FILESET_ENTRY = 0x80000035
+FILESET_ENTRY = struct.Struct('<2I2Q2I')
+KERNEL = b'com.apple.kernel'
+MH_DYLIB_IN_CACHE = 0x80000000
 PRELINK = b'__PRELINK_INFO'
 
 
@@ -81,6 +85,38 @@ def prelink_extent(kc):
     return prelink
 
 
+def check_kernel_member(kc):
+    """The rule of DarwinBoot's ParseKernel for the kernel's own header. A collection that breaks it never reaches XNU: the loader
+    returns to the firmware, and the tablet to fastboot, without a word on the console."""
+    kc.seek(0)
+    _, _, subtype, _, count, size, _, _ = MACH_HEADER.unpack(kc.read(MACH_HEADER.size))
+    commands = kc.read(size)
+    kernels, members, offset = [], 0, 0
+    for _ in range(count):
+        cmd, cmd_size = COMMAND_HEADER.unpack_from(commands, offset)
+        if cmd == LC_FILESET_ENTRY:
+            if cmd_size < FILESET_ENTRY.size:
+                raise ValueError('truncated LC_FILESET_ENTRY')
+            _, _, _, file_offset, name, _ = FILESET_ENTRY.unpack_from(commands, offset)
+            members += 1
+            if commands[offset + name:offset + cmd_size].split(b'\0', 1)[0] == KERNEL:
+                kernels.append(file_offset)
+        offset += cmd_size
+    if not members:
+        return
+    if len(kernels) != 1:
+        raise ValueError(f'expected one com.apple.kernel member, found {len(kernels)}')
+    kc.seek(kernels[0])
+    header = kc.read(MACH_HEADER.size)
+    if len(header) != MACH_HEADER.size:
+        raise ValueError('com.apple.kernel: header out of bounds')
+    _, _, own, filetype, _, _, flags, _ = MACH_HEADER.unpack(header)
+    if own != subtype:
+        raise ValueError(f'com.apple.kernel: CPU subtype {own:#x} is not the collection\'s {subtype:#x}; the boot loader refuses it')
+    if filetype != 2 or not flags & MH_DYLIB_IN_CACHE:
+        raise ValueError(f'com.apple.kernel: file type {filetype}, flags {flags:#x}; the boot loader refuses it')
+
+
 def check_plist_shape(root):
     """Check the XML structure that plistlib's value decoder can ignore."""
     if root.tag != 'plist' or len(root) != 1 or root[0].tag != 'dict':
@@ -129,6 +165,7 @@ def prelink_bundles(data):
 def validate_kc(stream):
     """Validate a seekable KC and return its XML extent length and bundle identifiers."""
     offset, length = prelink_extent(stream)
+    check_kernel_member(stream)
     stream.seek(offset)
     data = stream.read(length)
     if len(data) != length:

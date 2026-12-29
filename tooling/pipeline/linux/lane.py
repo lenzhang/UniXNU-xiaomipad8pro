@@ -15,6 +15,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from builds import check_native, collection_inputs, ensure_kernel, lane
+from image import image
 from pipelib import Red, Site, clone_file, commit_of, remove, sha256, write_json
 
 LINKER = Path('/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
@@ -29,6 +30,8 @@ def container_site():
     site.repo = Path(__file__).resolve().parents[3]      # this checkout; the file still names the one --setup ran in
     site.data['repo'] = str(site.repo)
     site.data.setdefault('env', {}).update({name: os.environ[name] for name in FROM_IMAGE})
+    # A Mac's cache keys name the sources, not the compiler. Here a changed image is another compiler: what it replaces must not come back.
+    site.cache = site.cache / image().partition(':')[2]
     site.data['kernel_env'].update(LD_CLASSIC=str(LINKER), LD_CLASSIC_SHA256=sha256(LINKER))
     site.jobs = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else site.jobs
     return site
