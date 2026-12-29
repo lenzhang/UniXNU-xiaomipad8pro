@@ -308,7 +308,7 @@ static void raw_terminal(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: piano-vm [-m MiB] [-c vCPUs] [-r] [-a kernel arguments] Image disk.img\n"
-                    "  -m  memory, even, 128 to 8188 (2048)\n  -c  vCPUs, 1 to 8 (4)\n  -r  the disk is read only\n");
+                    "  -m  memory, even, 128 to 8188 (1024)\n  -c  vCPUs, 1 to 8 (4)\n  -r  the disk is read only\n");
     exit(2);
 }
 // The driver has the last word on the memory: half of the tablet's, SHARED included, of which there is at most 16 GiB.
@@ -324,7 +324,7 @@ static uint64_t number(const char *text, uint64_t low, uint64_t high)
 API_AVAILABLE(macos(15.4))
 int main(int argc, char **argv)
 {
-    uint64_t memory = 2048, cpus = 4;
+    uint64_t memory = 1024, cpus = 4;
     const char *extra = "";
     bool readonly = false;
     for (int c; (c = getopt(argc, argv, "m:c:a:r")) != -1;) {

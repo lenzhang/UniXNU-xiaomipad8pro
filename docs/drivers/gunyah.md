@@ -3,7 +3,7 @@
 Gunyah holds EL2 on this tablet, so Apple's Hypervisor.framework cannot work here. Gunyah's resource manager (RM) creates machines for
 the system at EL1 instead, as it does under Android and Ubuntu. `piano-vm` runs one arm64 Linux guest with it:
 
-    sudo piano-vm -m 2048 -c 4 Image disk.img
+    sudo piano-vm -m 1024 -c 4 Image disk.img
 
 Port of yzddmr6/onepluspad-2pro-macos pull request 858 ([origin](../../package/PianoGunyah/UPSTREAM)). Built and host-tested;
 **it has not run on this tablet yet** (below).
