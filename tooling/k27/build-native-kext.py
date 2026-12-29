@@ -38,23 +38,6 @@ parser.add_argument('--recipe-dir', type=Path,
 parser.add_argument('--c-recipe', default=RECIPES['.c'],
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
-# The KC lane's kext loop (tooling/k27/build-native-image.sh) recompiles every kext source on every run; ccache turns the
-# unchanged ones into hits. The shared rule (tooling/pipeline/ccache.py): ccache is used whenever it is on PATH and
-# PIANO_NO_CCACHE is unset; a missing ccache leaves the plain compiler in place and says so. The cache is bounded
-# (CCACHE_DIR, CCACHE_MAXSIZE: the shared defaults unless the caller set them). No sloppiness is set: the recipes'
-# -fapple-kext, -Xclang and --driver-mode=g++ flags are hashed as ordinary arguments (the 2026-12-16 identity gate,
-# docs/ci.md). CCACHE_BASEDIR is forced empty when the caller has not set it: a base_dir rewrites absolute paths under it
-# into relative ones on the command line ccache hands the compiler, which changes __FILE__ and the debug info, i.e. the
-# object (ccache's own "brittle hack" warning, man ccache base_dir).
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
-import ccache as ccache_rule
-ccache = ccache_rule.prepare()
-if ccache:
-    os.environ.setdefault('CCACHE_BASEDIR', '')
-elif 'PIANO_NO_CCACHE' in os.environ:
-    print('ccache: disabled (PIANO_NO_CCACHE is set)', file=sys.stderr)
-else:
-    print('ccache: not on PATH; the kext objects compile without a cache', file=sys.stderr)
 # The firmware known-set tables (piano-fwset) a kext embeds must be exactly what firmware/known-sets generates, never a
 # host-test fixture set: selected by name on a real unit, a fixture's charger (MCA) property ids go on the wire, writes included.
 # tooling/firmware/check-kext-fwsets.py compares every PianoFwSets.c it is given with a fresh generation and fails here, before
@@ -93,6 +76,18 @@ for suffix, name in {**RECIPES, '.c': args.c_recipe}.items():
             del record['arguments'][0]     # this builder wraps the compiler itself
         record['arguments'][0] = compiler
     recipes[suffix] = record
+# The KC lane's kext loop (tooling/k27/build-native-image.sh) recompiles every kext source on every run; ccache turns the
+# unchanged ones into hits. The shared rule (tooling/pipeline/ccache.py): ccache is used whenever it is on PATH and
+# PIANO_NO_CCACHE is unset; a missing ccache leaves the plain compiler in place and says so.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
+import ccache as ccache_rule
+ccache = ccache_rule.prepare()
+if ccache:
+    os.environ.setdefault('CCACHE_BASEDIR', '')
+elif 'PIANO_NO_CCACHE' in os.environ:
+    print('ccache: disabled (PIANO_NO_CCACHE is set)', file=sys.stderr)
+else:
+    print('ccache: not on PATH; the kext objects compile without a cache', file=sys.stderr)
 out = args.out.resolve() if args.out else PIANO / 'out/native-kexts' / args.name
 out.mkdir(parents=True, exist_ok=True)
 if ccache:

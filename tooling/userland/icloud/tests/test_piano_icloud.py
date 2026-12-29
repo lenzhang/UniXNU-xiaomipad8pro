@@ -58,7 +58,9 @@ if name == 'scutil':
     if w['network']: leave()
     if args[-1] != '0': leave(1)
     if w['hang']:
-        w['waiting'] = os.getpid(); json.dump(w, open(path, 'w')); fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(60)
+        w['waiting'] = os.getpid()
+        with open(path + '.new', 'w') as f: json.dump(w, f)
+        os.replace(path + '.new', path); fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(60)
     while not w['network'] and w['events']: advance(10)
     leave(0 if w['network'] else 1)
 if name == 'sntp':
@@ -94,7 +96,9 @@ class World:
                             private=PRIVATE), **state))
 
     def save(self, state):
-        self.world.write_text(json.dumps(state))
+        tmp = self.world.with_name(f'{self.world.name}.{os.getpid()}.new')
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, self.world)
 
     def read(self):
         return json.loads(self.world.read_text())

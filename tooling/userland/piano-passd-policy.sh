@@ -33,7 +33,14 @@ fail() {
 }
 # Only a successful query returns a boolean. A timeout, interrupted read or
 # unrecognised reply is an error, even when a previous login recorded PASS.
-bounded() { LC_ALL=C /usr/bin/timeout --foreground -k 1 5 "$@"; }
+TIMEOUT=/usr/bin/timeout
+if [ ! -x "$TIMEOUT" ]; then
+  if command -v timeout >/dev/null 2>&1; then TIMEOUT=timeout
+  elif [ -x /opt/homebrew/bin/timeout ]; then TIMEOUT=/opt/homebrew/bin/timeout
+  elif [ -x /usr/local/bin/timeout ]; then TIMEOUT=/opt/homebrew/bin/timeout
+  fi
+fi
+bounded() { LC_ALL=C "$TIMEOUT" --foreground -k 1 5 "$@"; }
 read_launchctl() { bounded launchctl "$@"; }
 present() {
   local out rc label newline user

@@ -891,7 +891,10 @@ def dylib_build(path):
         elif cmd == 0xd:
             install = body[struct.unpack_from('<I', body)[0] - 8:].split(b'\0', 1)[0]
         elif cmd == 0x19:
-            segments.append((body[:16], *struct.unpack_from('<QQII', body, 16)))
+            vmaddr, vmsize, foff_lo, foff_hi = struct.unpack_from('<QQII', body, 16)
+            if body[:16].rstrip(b'\0') == b'__LINKEDIT':
+                vmsize = 0
+            segments.append((body[:16], vmaddr, vmsize, foff_lo, foff_hi))
             for index in range(struct.unpack_from('<I', body, 56)[0]):
                 section = body[64 + 80 * index:64 + 80 * (index + 1)]
                 address, length = struct.unpack_from('<QQ', section, 32)

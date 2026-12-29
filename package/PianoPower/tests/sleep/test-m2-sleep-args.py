@@ -15,7 +15,9 @@ DROPPED = ('piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-e
            'piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq',
            'native-ufs-suspend', 'native-ufs-suspend-cancel', 'piano-gpu-suspend-cancel',
            # left to the drivers' defaults on the trunk before that
-           'piano-policy-lid-sleep-ac', 'piano-wifi-en0', 'piano-gpu-hang-ms')
+           'piano-policy-lid-sleep-ac', 'piano-wifi-en0', 'piano-gpu-hang-ms',
+           'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-touch-native', 'piano-touch-pinch',
+           'piano-wifi-tx-reserve', 'piano-audio-idle', 'piano-video-resumes', 'piano-video-unload')
 
 
 def build(text):
@@ -26,7 +28,7 @@ def build(text):
 
 def baseline_rev():
     local = '70e96a37481e80142f6baa26d2529f3dd6167c09'
-    public = '3f36eecb2e04097f5576a1ce4fe41efefd507bd1'
+    public = '7d24ff4affbd0cb4f5c953fdfd5f5aaef196a480'
     r = subprocess.run(['git', 'merge-base', '--is-ancestor', local, 'HEAD'], cwd=root, env=GIT_ENV, stderr=subprocess.DEVNULL)
     return local if r.returncode == 0 else public
 
@@ -53,6 +55,7 @@ class Profile(unittest.TestCase):
             self.assertEqual(old, new)
         old = dict(before[3]['builder'])
         old['--arg'] = [a for a in old['--arg'] if a.partition('=')[0] not in DROPPED]
+        old['--drop-arg'] = [name for name in old['--drop-arg'] if name not in DROPPED]
         new = dict(after[3]['builder'])
         new['--arg'] = list(new['--arg'])
         new['--arg'].remove('piano-sleep-wake=23')

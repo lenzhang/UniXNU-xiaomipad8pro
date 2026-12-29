@@ -1542,8 +1542,16 @@ def attached(raw, readonly=False):
         try:
             yield mount
         finally:
-            sh(['hdiutil', 'detach', whole], timeout=120, check=True, stdout=subprocess.DEVNULL)
-            detached = True
+            import time
+            for attempt in range(6):
+                res = sh(['hdiutil', 'detach', whole], timeout=120, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                if res.returncode == 0:
+                    detached = True
+                    break
+                if attempt < 5:
+                    time.sleep(0.5)
+            if not detached:
+                raise subprocess.CalledProcessError(res.returncode, res.args, stderr=res.stderr)
     finally:
         if not detached:   # the refusal above, or a failed detach: force the image off so nothing is left attached
             sh(['hdiutil', 'detach', '-force', whole], timeout=120, check=False, stdout=subprocess.DEVNULL)

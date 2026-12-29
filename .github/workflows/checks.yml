@@ -75,8 +75,8 @@ jobs:
         run: |
           "${{ steps.python39.outputs.python-path }}" tooling/persist/test-install-preflight-invariants.py
           "${{ steps.python315.outputs.python-path }}" tooling/persist/test-install-preflight-invariants.py
-      - name: Host tools the tests call (mtools for the FAT images, llvm for the freestanding selector build, llvm and lld for the DSP skeleton, ffmpeg for video host tests)
-        run: brew install mtools llvm lld ffmpeg
+      - name: Host tools the tests call (coreutils for timeout on macOS 26, mtools for the FAT images, llvm for the freestanding selector build, llvm and lld for the DSP skeleton, ffmpeg for video host tests)
+        run: brew install coreutils mtools llvm lld ffmpeg
       - name: Fetch the pinned DarwinBoot source for the bootloader host tests
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/self-test-sources

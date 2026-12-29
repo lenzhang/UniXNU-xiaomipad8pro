@@ -38,6 +38,7 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O1 -g \
 xcrun --sdk macosx clang++ -arch arm64 -mmacosx-version-min=15.0 -std=c++17 -O1 -g \
   -Wall -Wextra -Werror -fobjc-arc -fsanitize=address,undefined -fno-sanitize-recover=all \
   "$work/compat-frame.o" ../../diagnostic/FrameEvidence.mm -o "$work/compat-frame-host" \
+  -Wl,-U,_CMIOExtensionPropertyDeviceManufacturer -Wl,-U,_CMIOExtensionPropertyStreamPosition \
   -framework Foundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo \
   -framework IOSurface -framework IOKit -framework CoreGraphics -framework ImageIO -framework Accelerate
 "$work/compat-frame-host" "$work"

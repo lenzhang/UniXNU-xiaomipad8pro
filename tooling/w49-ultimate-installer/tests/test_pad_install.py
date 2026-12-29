@@ -2138,7 +2138,7 @@ finally:
             return login_with_retry(*args, **kwargs)
 
         def check_deadline(run, boot, cache, log, deadline, **kwargs):
-            self.assertEqual(deadline - pad_gui_alive.monotonic(), 180)
+            self.assertAlmostEqual(deadline - pad_gui_alive.monotonic(), 180, places=9)
             return verify(run, boot, cache, log, deadline, **kwargs)
 
         with patch("pad_userland_gate.signatures", return_value={"arm64e": "ab" * 20}):

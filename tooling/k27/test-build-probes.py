@@ -568,7 +568,13 @@ class Case(unittest.TestCase):
                     self.assertEqual(run()[0], 0)
                 self.broken_tool(fixture, 'git', '', run, words=UNDECIDED)
         # Turnip on the host: an arm64e image is skipped in as many words, an unreadable one is not.
-        executable(fixture.tools / 'xcrun', COMPILER.replace('exit 0', 'echo PASS'))
+        # Emit a real Mach-O dylib for -dynamiclib so DYLD_INSERT_LIBRARIES loads cleanly even when SIP is off on VM runners.
+        executable(fixture.tools / 'xcrun',
+                   '#!/bin/sh\ndyn=\nfor a in "$@"; do [ "$a" != -dynamiclib ] || dyn=1; done\n'
+                   'prev=\nfor a in "$@"; do if [ "$prev" = -o ]; then\n'
+                   '  if [ -n "$dyn" ]; then /usr/bin/clang -arch arm64 -arch arm64e -x c -dynamiclib /dev/null -o "$a"\n'
+                   '  else printf "#!/bin/sh\\necho PASS\\n" > "$a"; chmod +x "$a"; fi\n'
+                   'fi; prev=$a; done\n')
         executable(fixture.tools / 'lipo', '#!/bin/sh\necho arm64e\n')
         run = lambda: python(k27 / 'check-a830-abi-host.py', '--turnip', fixture.write('turnip', 'x'), '--out', fixture.root / 'hostsim')
         code, text = run()
@@ -760,7 +766,7 @@ if __name__ == '__main__':
     names = sys.argv[1:] or [f'Case.{name}' for name in loader.getTestCaseNames(Case)]
     with concurrent.futures.ThreadPoolExecutor(4) as jobs:
         results = list(jobs.map(run_one, [loader.loadTestsFromName(name, sys.modules[__name__]) for name in names]))
-    for _, text in results:
+    for _, text in sorted(results, key=lambda r: not r[0]):
         print(text, end='')
     print(f'test-build-probes: {sum(ok for ok, _ in results)} of {len(results)} passed')
     sys.exit(not all(ok for ok, _ in results))
