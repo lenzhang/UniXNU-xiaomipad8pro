@@ -15,9 +15,9 @@ from unittest import mock
 import uuid
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO))
-import system_disk  # noqa: E402
-from packed_ramdisk import data_ranges  # noqa: E402
+sys.path.insert(0, str(REPO.parents[2]))
+from tooling.persist.volumes import system_disk  # noqa: E402
+from tooling.persist.volumes.packed_ramdisk import data_ranges  # noqa: E402
 
 PAGE, GIB = system_disk.PAGE, 1 << 30
 PARTITION = 96 * GIB

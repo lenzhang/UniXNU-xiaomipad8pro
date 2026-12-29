@@ -22,14 +22,12 @@ import os
 from pathlib import Path
 import stat
 import struct
-import sys
 import tempfile
 import uuid
 import zlib
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-from packed_ramdisk import data_ranges, logical_hash  # noqa: E402
+from .packed_ramdisk import data_ranges, logical_hash
 
 PAGE = 4096
 SECTOR = 512
@@ -43,7 +41,7 @@ APFS_ISC = uuid.UUID('69646961-6700-11aa-aa11-00306543ecac')
 # The disk's own GUIDs are derived from these names, so the same inputs give the same bytes.
 NAMESPACE = uuid.UUID('6a1b2c3d-4e5f-4061-8a72-93b4c5d6e7f8')
 # Store header extension flags (PersistOverlay.h): every page of the disk is in the store, and the store is the system disk.
-SELF_CONTAINED, SYSTEM = 1, 4
+SELF_CONTAINED, BOUND, SYSTEM = 1, 2, 4
 
 
 def store_pages(partition_bytes):
@@ -106,10 +104,13 @@ def copy_into(source, disk, offset):
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                if device:   # copy_file_range copies between regular files only
-                    done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
+                if device or not hasattr(os, "copy_file_range"):
+                    copied = os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
                 else:
-                    done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    copied = os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                if not copied:
+                    raise OSError(f'{source}: short copy at {done}')
+                done += copied
 
 
 def volume_tools(mkapfs=None):
@@ -234,13 +235,16 @@ def _crc(data):
     return zlib.crc32(bytes(data))
 
 
-def store_header(pages, present):
+def store_header(pages, present, bound_lba=0):
     """The store's block 0: a version 1 header for the empty seed of this size, generation 1, with the extension saying the
     store is self-contained and is the system disk."""
     block = bytearray(PAGE)
     struct.pack_into('<8sIIQ32sI', block, 0, b'SHNGDATA', 1, 64, pages, bytes.fromhex(logical_hash(pages * PAGE, [])), 1)
     struct.pack_into('<I', block, 60, _crc(block[:60]))
     struct.pack_into('<8sIIQ', block, 64, b'SHNGEXT1', SELF_CONTAINED | SYSTEM, 0, present)
+    if bound_lba:
+        struct.pack_into('<I', block, 72, SELF_CONTAINED | BOUND | SYSTEM)
+        struct.pack_into('<Q', block, 88, bound_lba)
     struct.pack_into('<I', block, 124, _crc(block[:60] + block[64:124]))
     return bytes(block)
 
@@ -254,7 +258,7 @@ SPARSE_MAGIC, RAW, DONT_CARE = 0xED26FF3A, 0xCAC1, 0xCAC3
 RUN = 1024   # pages per RAW chunk (4 MiB)
 
 
-def store_image(disk, destination, partition_bytes):
+def store_image(disk, destination, partition_bytes, bound_lba=0):
     """The Android sparse image that installs the store of DISK on a partition of PARTITION_BYTES, all but its header: a zero
     header block, the whole bitmap (its clear bits too, over whatever the partition held), and each page that holds data; the
     rest is left as it is. store_header_image writes the header after it. Returns (pages, present pages, SHA-256 of the store's
@@ -322,10 +326,10 @@ def store_image(disk, destination, partition_bytes):
         out.write(bitmap)
         out.seek(0)
         out.write(struct.pack('<IHHHHIIII', SPARSE_MAGIC, 1, 0, 28, 12, PAGE, blocks, chunks, 0))
-    return pages, present, hashlib.sha256(store_header(pages, present) + bytes(bitmap)).hexdigest()
+    return pages, present, hashlib.sha256(store_header(pages, present, bound_lba) + bytes(bitmap)).hexdigest()
 
 
-def store_header_image(destination, partition_bytes, pages, present):
+def store_header_image(destination, partition_bytes, pages, present, bound_lba=0):
     """The Android sparse image written after store_image's: the store's header in block 0 and nothing else. It describes the
     whole partition (the rest DONT_CARE): given a shorter image, the bootloader writes zeros over the rest of the partition."""
     blocks = partition_bytes // PAGE
@@ -333,7 +337,7 @@ def store_header_image(destination, partition_bytes, pages, present):
         raise ValueError(f'a partition of {partition_bytes} bytes holds no store')
     with open(destination, 'xb') as out:
         out.write(struct.pack('<IHHHHIIII', SPARSE_MAGIC, 1, 0, 28, 12, PAGE, blocks, 2, 0))
-        out.write(struct.pack('<HHII', RAW, 0, 1, 12 + PAGE) + store_header(pages, present))
+        out.write(struct.pack('<HHII', RAW, 0, 1, 12 + PAGE) + store_header(pages, present, bound_lba))
         out.write(struct.pack('<HHII', DONT_CARE, 0, blocks - 1, 12))
 
 
@@ -363,9 +367,12 @@ class Store:
         if stored != pages or flags & (SELF_CONTAINED | SYSTEM) != SELF_CONTAINED | SYSTEM:
             raise ValueError(f'the installed system disk has {stored} pages (flags {flags:#x}), this one {pages}: install anew')
         blocks = read(range(1, 1 + bitmap_blocks(pages)))
+        self.bound_lba = struct.unpack_from('<Q', header, 88)[0] if flags & BOUND else 0
         self.bitmap = bytearray(b''.join(blocks[b] for b in range(1, 1 + bitmap_blocks(pages))))
 
     def has(self, page):
+        if not 0 <= page < self.pages:
+            raise ValueError(f'page {page} outside the installed store')
         return self.bitmap[page >> 3] >> (page & 7) & 1
 
     def block(self, page):
@@ -449,6 +456,8 @@ class StoreImage:
                 n = min(end, self.starts[i + 1] if i + 1 < len(self.starts) else end) - block
                 out += bytes(n * PAGE)
             block += n
+        if len(out) != count * PAGE:
+            raise OSError(f'{self.handle.name}: short sparse read at page {page}')
         return bytes(out)
 
 
@@ -510,6 +519,8 @@ class StoreUpdate:
                                key=lambda segment: segment[0])
         self.pages = sum(count for _, count, _, _ in self.segments)
         for target, count, _, _ in self.segments:
+            if first + target < 0 or first + target + count > store.pages:
+                raise ValueError('transaction outside the store')
             for page in range(first + target, first + target + count):
                 store.bitmap[page >> 3] |= 1 << (page & 7)
         self.bitmap = {1 + i: bytes(store.bitmap[i * PAGE:(i + 1) * PAGE]) for i in range(len(before) // PAGE)
@@ -639,6 +650,14 @@ class SystemUpdate:
         with self.refusal():
             sources = {index: self.tools.Volume(self.disk, block, apsb, files=True)
                        for index, _, block, apsb in self.tools.Transaction(self.disk).volumes() if index in SYSTEM_SLOTS}
+            if sources.keys() != SYSTEM_SLOTS.keys():
+                raise ValueError('replacement lacks System or Preboot')
+            for slot, source in sources.items():
+                role, = struct.unpack_from('<H', source.apsb, self.tools.APSB_ROLE)
+                at = self.tools.APSB_UUID
+                identity = str(uuid.UUID(bytes=bytes(source.apsb[at:at + 16]))).upper()
+                if role != SYSTEM_SLOTS[slot] or (role, identity) != self.new[slot]:
+                    raise ValueError('replacement and staged boot metadata disagree')
             txn = self.tools.replace_volumes(self.live, sources, self.held)
             writes, commit = txn.commit()
         return dict(installed=self.system(self.installed), new=self.system(self.new), xid=(txn.old_xid, txn.xid),

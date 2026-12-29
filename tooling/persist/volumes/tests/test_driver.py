@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import system_disk as sd
+sys.path.insert(0, str(ROOT))
+from tooling.persist.volumes import system_disk as sd
 
 
 class Store(unittest.TestCase):
