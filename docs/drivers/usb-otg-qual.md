@@ -146,8 +146,8 @@ Apple starts. `PianoUsbHost::appleUp` publishes `PianoUsbHostStack`, waits for h
 [build-native-piano-xhcihost.sh](../../tooling/k27/build-native-piano-xhcihost.sh), not a portable promise across Apple versions.
 The live path uses the nub's 1 ms poll delivery, not a newly acquired host SPI interrupt. `liveUp` requires RUN, not halted,
 powered root ports and readable DMA pointers in the identity window.
-[AppleDmaReadback.h](../../package/PianoUsbHost/AppleDmaReadback.h) deliberately excludes CRCR's read-as-zero pointer from address
-validation. Readable DCBAAP/ERSTBA/ERDP coverage does not establish Apple's command-ring completion or peripheral transfer DMA.
+The check of that time (`AppleDmaReadback.h`, gone since the port has [one owner](usb-host.md#the-ports-owner-2026-12-27-host-tested-not-yet-run-on-the-tablet))
+deliberately excluded CRCR's read-as-zero pointer from address validation. Readable DCBAAP/ERSTBA/ERDP coverage does not establish Apple's command-ring completion or peripheral transfer DMA.
 
 USB2/USB3 port identity comes from xHCI Supported Protocol capabilities (`XhciHost.h:portMajor`), not a guessed port number.
 `UsbHostSurvey.h:surveyQmp` only reads the combo PHY. There is no B7 USB3 SerDes/PCS initialization or orientation actuator:
