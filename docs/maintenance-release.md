@@ -5,7 +5,8 @@ together on the tablet and installs it. A computer is needed for that one comman
 
 State on 2026-12-28: the archives and `installer.img` were built and passed the gate; `assembly.update()` ran to its end inside the
 environment's own root file system on an arm64 computer. A whole installation has not run on a tablet with this release. The kernel of this
-tree also does not start such a system yet: `NativeUfs` and `NativeRamBlock` need the support for the one partition `macos`.
+tree also does not start such a system yet: it does not know `/chosen/owner-preboot-uuid`, so it does not mount the Preboot volume that has
+macOS's cryptexes. The branch `claude/hazfix-volume-1227` has that kernel patch and the store driver's part.
 
 ## The files
 
