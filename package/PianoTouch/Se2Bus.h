@@ -80,37 +80,5 @@ inline uint32_t geniDivider(uint32_t seHz, uint32_t wantHz)
   return div > 0xfff ? 0 : div;
 }
 
-// ----------------------------------------------------------------------------------------------------- SPI by hand (GPIO)
-// Mode 0, MSB first: MOSI set while CLK is low, MISO sampled after CLK rises, CLK low again; CS low around the whole transfer.
-// The GPIO transport is slow (about 1 us a bit with a barrier after every pin write): enough for the ID, the download and frames
-// at a few per second, not for 120 Hz (Project-SunUEFI measured 45 ms for a BOE frame).
-struct PinIo {
-  void *ctx;
-  void (*mosi)(void *ctx, bool high);
-  void (*clk)(void *ctx, bool high);
-  void (*cs)(void *ctx, bool high);
-  bool (*miso)(void *ctx);
-  void (*delayUs)(void *ctx, unsigned us);
-};
-inline void bitSpiTransfer(const PinIo &io, const uint8_t *tx, uint8_t *rx, uint32_t len)
-{
-  io.cs(io.ctx, false);
-  io.delayUs(io.ctx, 2);
-  for (uint32_t i = 0; i < len; ++i) {
-    uint8_t out = tx ? tx[i] : 0, in = 0;
-    for (unsigned b = 0; b < 8; ++b) {
-      io.mosi(io.ctx, out & 0x80);
-      out = uint8_t(out << 1);
-      io.clk(io.ctx, true);
-      in = uint8_t(in << 1 | (io.miso(io.ctx) ? 1 : 0));
-      io.clk(io.ctx, false);
-    }
-    if (rx) rx[i] = in;
-  }
-  io.mosi(io.ctx, false);
-  io.cs(io.ctx, true);
-  io.delayUs(io.ctx, 2);
-}
-
 }  // namespace pianotouch
 #endif

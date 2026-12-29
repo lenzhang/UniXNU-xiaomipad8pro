@@ -88,6 +88,7 @@ fi
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/gen/PianoTouchCalibration.h" ${CAL_ARGS[@]+"${CAL_ARGS[@]}"} >&2
 python3 "$P/tests/calibration_gen_test.py" >&2 || { echo "Error: calibration generator tests failed" >&2; exit 1; }
 python3 "$P/tests/touch_irq_status_test.py" >&2
+nice -n 19 python3 -B "$P/tests/n52_host.py" "$P" "$O/host-tests/n52" >&2
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/host-tests/SyntheticCalibration.h" --name kSynthetic --invert-y none \
   "$P/tests/synthetic-calibration.json" 2> /dev/null
 "$D/package/common/tests/run.sh" >&2   # PianoIrq.h: the TLMM INTR_CFG encoding and the guards the frame loop uses

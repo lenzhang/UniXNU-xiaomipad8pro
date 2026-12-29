@@ -61,6 +61,8 @@ static bool gNoMemory;                       // withBytes answers null: the repo
 static unsigned gReportLength;               // the bytes of the report last built
 struct IOBufferMemoryDescriptor {
   unsigned length;
+  uint8_t storage[pianotouch::kScreenReportBytes] = {};
+  void *getBytesNoCopy() { return storage; }
   static IOBufferMemoryDescriptor *withBytes(const void *, unsigned length, int)
   {
     if (gNoMemory) return nullptr;
@@ -94,6 +96,8 @@ using namespace pianotouch;   // as the kext's source has it
 using PianoTouchScreen = FakeHid;
 struct PianoTouch {
   PianoTouchScreen *fScreen = nullptr;
+  IOBufferMemoryDescriptor reserved{};
+  IOBufferMemoryDescriptor *fReport = &reserved;
   uint32_t fNativeDropped = 0, fNativeSent = 0, fNativeErrors = 0;
   bool sendNative(const uint8_t *bytes, const NativeSource &source);
 };
@@ -241,13 +245,13 @@ static void touchScreen()
   // another refusal
   screen.answer = kIOReturnNotReady;
   CHECK(driver.sendNative(report, finger) == false && gTickles == 2 && driver.fNativeDropped == 1 && driver.fNativeErrors == 2);
-  // the report could not be built: handleReport is never reached
+  // The descriptor was reserved at open. Even when a fresh allocation
+  // would fail, the next accepted movement still reaches the screen.
   screen.answer = kIOReturnSuccess;
   gNoMemory = true;
-  CHECK(driver.sendNative(report, finger) == false && gTickles == 2 && screen.reports == 28 && driver.fNativeErrors == 3);
+  CHECK(driver.sendNative(report, finger) && gTickles == 3 && screen.reports == 29 && driver.fNativeErrors == 2);
+  CHECK(!memcmp(driver.reserved.storage, report, sizeof report) && gLastSender == &screen);
   gNoMemory = false;
-  // taken again: the way since the last tickle still counts, and the gap is long over, so at once
-  CHECK(driver.sendNative(report, finger) == true && gTickles == 3 && gLastSender == &screen);
 }
 
 // W-186: what a finger does on the glass counts, a finger that rests does not, and nothing the driver does.

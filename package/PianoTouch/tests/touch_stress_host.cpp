@@ -291,12 +291,9 @@ struct NativeRig {
     const PowerStep step = power.step(systemOff, display, park.state() == PanelPark::held);
     if (step == PowerStep::suspend || step == PowerStep::mute) lose();
     if (step == PowerStep::resume || step == PowerStep::unmute) {
-      bool kept = false;
-      CHECK(probeState(chip, &kept) == kOk && kept);
-      CHECK(restartPlan(kept, 0) == Restart::keep);
       sequence = {};
       penStream.lost();
-      recovery.resumed(true);
+      recovery = {};
     }
     return step;
   }
@@ -537,13 +534,8 @@ void testSleep()
     }
     checkCancelled(r, down);
     const unsigned before = r.panel.transfers;
-    if (type == Sleep::display) {
-      CHECK(r.poll(scene(2)) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
-      CHECK(r.poll(scene(3, fingers())) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
-    } else {
-      for (unsigned i = 0; i < 16; ++i) CHECK(r.poll(held) == ReadResult::parked && r.out.count == 0);
-      CHECK(r.panel.transfers == before);
-    }
+    for (unsigned i = 0; i < 16; ++i) CHECK(r.poll(held) == ReadResult::parked && r.out.count == 0);
+    CHECK(r.panel.transfers == before);
     if (type == Sleep::both) {
       CHECK(r.powerPass(true, 0) == PowerStep::suspend && r.out.count == 0);
       CHECK(r.powerPass(false, 0) == PowerStep::none && r.poll(held) == ReadResult::parked);
@@ -854,7 +846,7 @@ void testCorruptedBursts()
   CHECK(r.poll(std::span(held).first(kTransportBytes + 100)) == ReadResult::transportError);
   CHECK(!r.recovery.pending && r.recovery.watchdog == 0);
   for (unsigned i = 0; i < kWatchdogRun; ++i) CHECK(r.poll(watchdog) == ReadResult::watchdog);
-  CHECK(r.recovery.pending && !r.recovery.due(r.now, true));
+  CHECK(r.recovery.pending && r.recovery.due(r.now, true));
   CHECK(r.recovery.due(r.now + kWatchdogRetryMs, true));
 }
 

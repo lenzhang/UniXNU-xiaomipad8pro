@@ -14,7 +14,7 @@ class TouchIrqStatus(unittest.TestCase):
         status = driver.split("void PianoTouch::nativeStatus(", 1)[1].split("\n}", 1)[0]
         self.assertRegex(status, r'" irq_events=%u irq_live=%u", serving \? fPin\.gen\(\) : 0u,')
         self.assertNotIn("irqStorm", status.split('" irq_events=', 1)[0])
-        self.assertIn('fPin.open("PianoTouch", 162,', driver)
+        self.assertIn('fPin.open("PianoTouch", 162,', (PACKAGE / "TouchWorker.inc").read_text())
 
         irq = (PACKAGE.parent / "common/PianoIrq.h").read_text()
         self.assertRegex(irq, r'uint32_t gen\(\) const \{ return ok \? generation\(&s->gen\[slot\]\) : 0; \}')

@@ -3,7 +3,8 @@
 // NativeGopDisplay publishes "piano-display-power" (boolean) on every power change call and messages
 // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "piano-display-power-messages" = true says so
 // before it registers. A driver that wants the display's state keeps one pianodisplay::Follow, calls start() once (thread context,
-// after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change.
+// after its own setup), and reads state() whenever it needs it (lock-free, any context). Optional callbacks run on power changes and
+// on adoption, including synchronous publication during start().
 //
 // The callback runs in the sender's context: NativeGopDisplay's gated power change (its work loop). It may only record (atomics,
 // thread_wakeup, IOLockWakeup with a lock the driver never holds while calling NativeGopDisplay): never call back into
@@ -86,15 +87,19 @@ marked(IOService *display)
 class Follow {
 public:
 	using Callback = void (*)(void *context, int state);
+	// Publication and stop adapted from Sm8750DisplayFollow.h, BSD-2-Clause-Patent.
+	using PublishedCallback = void (*)(void *context, IOService *display);
 
 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
 	bool
-	start(Callback callback, void *context)
+	start(Callback callback, void *context, PublishedCallback onPublished = nullptr)
 	{
 		if (lock_ != nullptr) {
 			return true;
 		}
 		callback_ = callback;
+		onPublished_ = onPublished;
+		stopped_ = false;
 		context_ = context;
 		lock_ = IOLockAlloc();
 		if (lock_ == nullptr) {
@@ -102,11 +107,39 @@ public:
 		}
 		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
 		if (match == nullptr) {
+			stop();
 			return false;
 		}
 		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &Follow::published, this, nullptr);
 		match->release();
-		return notifier_ != nullptr;
+		if (!notifier_) {
+			stop();
+			return false;
+		}
+		return true;
+	}
+
+	// Serialized with start. Drain publication before removing interest. Either
+	// notifier may have a callback waiting on lock_ when removal begins.
+	void stop()
+	{
+		if (!lock_) return;
+		IOLockLock(lock_);
+		stopped_ = true;
+		IOLockUnlock(lock_);
+		if (notifier_) notifier_->remove();
+		if (interest_) interest_->remove();
+		notifier_ = interest_ = nullptr;
+		OSSafeReleaseNULL(display_);
+		__atomic_store_n(&state_, kUnknown, __ATOMIC_RELEASE);
+		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&marked_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&messages_, 0u, __ATOMIC_RELEASE);
+		callback_ = nullptr;
+		onPublished_ = nullptr;
+		context_ = nullptr;
+		IOLockFree(lock_);
+		lock_ = nullptr;
 	}
 
 	int state() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
@@ -135,7 +168,7 @@ private:
 		}
 		Follow *self = static_cast<Follow *>(target);
 		IOLockLock(self->lock_);
-		if (provider == self->display_) {
+		if (!self->stopped_ && provider == self->display_) {
 			__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
 			self->update(readState(provider));
 		}
@@ -158,7 +191,7 @@ private:
 	{
 		const bool m = marked(service);
 		IOLockLock(lock_);
-		if (service == display_ || (display_ != nullptr && (marked_ || !m))) {
+		if (stopped_ || service == display_ || (display_ != nullptr && (marked_ || !m))) {
 			IOLockUnlock(lock_);
 			return;
 		}
@@ -172,6 +205,7 @@ private:
 		// notify until its registration is removed below.
 		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
 		update(readState(service));
+		if (onPublished_) onPublished_(context_, service);
 		IOLockUnlock(lock_);
 		if (oldInterest != nullptr) {
 			oldInterest->remove();
@@ -183,6 +217,8 @@ private:
 	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
 	IOService *display_ = nullptr;
 	Callback callback_ = nullptr;
+	PublishedCallback onPublished_ = nullptr;
+	bool stopped_ = false;
 	void *context_ = nullptr;
 	int state_ = kUnknown;
 	uint32_t marked_ = 0, found_ = 0, messages_ = 0;
