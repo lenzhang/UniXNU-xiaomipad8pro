@@ -30,7 +30,7 @@ daily ESP build and disk install on a second unit still depend on G6–G8. [Refe
 | 2 Public build inputs | ready: `scripts/fetch-pins.py` for source, `fetch-ipsw.py` for pinned Apple inputs, and `boot-dtb.py` for the Ubuntu boot DTB |
 | 2 Per-device data | partly ready: extracted from the unit through the Ubuntu install's tools (G5) |
 | 3 Root image rebuild | uses the bundled SystemOS shims and needs the base trust bundle (G2) and a Data seed (G3) |
-| 3 Kernel, KC, RAM images | k27 source fetch is available. Needs the verified standalone kernel inputs (G1), the root inputs above, and Metal inputs for A830 (G4) |
+| 3 Kernel, KC, RAM images | k27 source fetch is available. Needs the verified standalone kernel inputs (G1), the root inputs above, and the signed DirectMetal pack for A830 images (G4) |
 | 4 RAM boot | ready once 3 builds (the `fastboot boot` path takes nothing per unit) |
 | 5 Install | **blocked: the write tooling is pinned to the reference unit (G6)**. `maint-session.py` refuses another unit at `map`. Never force it. |
 | 6 Post-install checks | ready (the same checks as the reference unit) |
@@ -65,10 +65,9 @@ translated shell).
 
 - **Xcode 27** (the app, not only the Command Line Tools): the macOS SDK with `Kernel.framework` and the iphoneos SDK (the k27
   kernel builds with `SDKROOT=iphoneos`). Run `sudo xcode-select -s /Applications/Xcode.app`.
-- **Homebrew** at `/opt/homebrew`. Install `python@3.15 llvm gnu-sed bison mtools dtc zstd`, `blacktop/tap/ipsw` (the AEA key
+- **Homebrew** at `/opt/homebrew`. Install `llvm gnu-sed mtools dtc zstd`, `blacktop/tap/ipsw` (the AEA key
   fetch), and `nasm mtoc acpica` for the FD. The tablet steps also use the cask `android-platform-tools` (`fastboot`).
-- **python3 3.11 or later**. Only the standard library is needed: the Turnip build makes its own venv with pinned meson,
-  mako, PyYAML and packaging.
+- **python3 3.11 or later**. The pack fetcher uses the standard library.
 - **Disk:** about 90 GiB free. The IPSW inputs take up to 32 GB, the root image 21 GB, the SystemOS window 6 GB, and the
   builds and images the rest.
 - **sudo** in an attached Terminal. Only `make-systemos.sh` (newfs_apfs, ditto with ownership) and `volume-manifest.py` (reading

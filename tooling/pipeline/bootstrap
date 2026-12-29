@@ -17,7 +17,7 @@ done
 export HOMEBREW_MAKE_JOBS=4 JOBS=4
 prefix=$(brew --prefix)
 missing=()
-for pkg in python@3.15 llvm gnu-sed bison ninja pkgconf coreutils mtools dtc zstd nasm mtoc acpica; do
+for pkg in python@3.15 llvm gnu-sed ninja pkgconf coreutils mtools dtc zstd nasm mtoc acpica; do
   [ -d "$prefix/opt/$pkg" ] || missing+=("$pkg")
 done
 if [ "${#missing[@]}" -gt 0 ]; then

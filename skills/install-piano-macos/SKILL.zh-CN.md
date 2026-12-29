@@ -25,7 +25,7 @@ USB 调试网络启用发送流控。已安装系统以 60 Hz 运行，夜览路
 | 2 公开构建输入 | 就绪：`scripts/fetch-pins.py` 获取源码，`fetch-ipsw.py` 获取固定版本的 Apple 输入，`boot-dtb.py` 提取 Ubuntu 启动 DTB |
 | 2 单机数据 | 部分就绪：通过 Ubuntu 安装工具从本机提取（G5） |
 | 3 根卷镜像重建 | 需要基础信任包（G2）和 Data 种子（G3） |
-| 3 内核、KC、RAM 镜像 | k27 源码可获取。需要已校验的独立内核输入（G1）和上一行的根卷输入。构建 A830 还需要 Turnip（G4） |
+| 3 内核、KC、RAM 镜像 | k27 源码可获取。需要已校验的独立内核输入（G1）和上一行的根卷输入。构建 A830 用户空间镜像还需要 DirectMetal 增强包（G4） |
 | 4 RAM 启动 | 第 3 节构建完成即可（`fastboot boot` 路径不需要任何单机数据） |
 | 5 安装 | **受阻：写入工具固定为参考设备（G6）**。`maint-session.py` 会在 `map` 步骤拒绝其他设备。绝不要强行绕过。 |
 | 6 安装后检查 | 就绪（与参考设备相同的检查） |
@@ -58,9 +58,9 @@ Rosetta 下运行（`check-host.sh` 会对被翻译的 shell 报 FAIL）。
 
 - **Xcode 27**（完整的应用，不只是命令行工具）：包含 `Kernel.framework` 的 macOS SDK 和 iphoneos SDK（k27 内核用
   `SDKROOT=iphoneos` 构建）。运行 `sudo xcode-select -s /Applications/Xcode.app`。
-- **Homebrew**，位于 `/opt/homebrew`。安装 `python@3.15 llvm gnu-sed bison mtools dtc zstd`、`blacktop/tap/ipsw`（获取 AEA 密钥）
+- **Homebrew**，位于 `/opt/homebrew`。安装 `llvm gnu-sed mtools dtc zstd`、`blacktop/tap/ipsw`（获取 AEA 密钥）
   及构建 FD 所需的 `nasm mtoc acpica`。平板步骤还需要 cask `android-platform-tools`（`fastboot`）。
-- **python3 3.11 或更新版本**。只需要标准库：Turnip 构建会自行创建 venv，并使用固定版本的 meson、mako、PyYAML 和 packaging。
+- **python3 3.11 或更新版本**。增强包下载和校验只需要标准库。
 - **磁盘：** 约 90 GiB 可用空间。IPSW 输入最多 32 GB，根卷镜像 21 GB，SystemOS 窗口 6 GB，其余是构建和镜像。
 - 在前台终端中使用 **sudo**。只有 `make-systemos.sh`（newfs_apfs、保留所有权的 ditto）和 `volume-manifest.py`（读取 0600 的 root 文件）需要它。
 - 在前台终端会话（`open -a Terminal`）中运行与平板相关的步骤。后台进程可能因 macOS 的 “本地网络” 隐私限制而失去 USB 网络。

@@ -539,7 +539,7 @@ data-persist=2 droidvm-utc=<build time> sheng-smp=1
 
 #### 11.3 The system layer
 
-`out/layer-v3` (`stage.py --live ... --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle --installed-trust <the base's>`):
+`out/layer-v3` (`stage.py --live ... --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle --installed-trust <the base's>`):
 `userland-update.tar` `69010daffa42b036e943bda93eb8cca509e485cd04d48ff1da838dba29e0af9c` (17 files, 7 units), `apply-update.sh`
 `f564e7edd4d73b34…` (the archive's sha256 inside), `kernel.macho.trustcache` `a83bbee6…`. The units:
 
@@ -562,7 +562,7 @@ Current images use `tooling/k273/build-k273-image.sh` with `K273_KERNEL`; the cu
 ```sh
 K27_KERNEL=$PIANO_K27_TREE/out/k27/kernel-k27-0064-native.macho PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh   # KC, ADT, Turnip
 python3 tooling/persist/base-seed.py pin --esp <persist checkout>/out/persistent/esp-daily2-macos.img     # once; then: show
-python3 tooling/userland/stage.py --live out/layer-v3 --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle \
+python3 tooling/userland/stage.py --live out/layer-v3 --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle \
         --installed-trust "$(python3 tooling/persist/base-seed.py path trust)"
 python3 tooling/userland/stage.py --manifest configs/userland-none.toml --live out/layer-none --installed-trust out/layer-v3/kernel.macho.trustcache
 python3 tooling/persist/build-esp.py --profile daily --default macos --boot-guard 180 --layer out/layer-v3 --charging 1 \

@@ -86,7 +86,7 @@ The Metal plugin and our userland form the **system layer**, installed as files 
 1. Build and test the change as a RAM image (§4).
 2. Once: pin the installed base, `python3 tooling/persist/base-seed.py pin --esp <persist checkout>/out/persistent/<installed ESP>.img`.
    It checks the identity against `PIANO_INSTALLED_SEED`.
-3. If the plugin or the userland changed: `python3 tooling/userland/stage.py --live out/layer --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle
+3. If the plugin or the userland changed: `python3 tooling/userland/stage.py --live out/layer --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle
    --installed-trust "$(python3 tooling/persist/base-seed.py path trust)"`.
 4. Build the 27.3-only ESP with `python3 tooling/k273/build-k273-esp.py --root-part linux_rootfs`, using the current 200 GiB
    base seed and the other inputs listed in [persistent-boot.md](persistent-boot.md) §13.8. Rebuild just before installing.

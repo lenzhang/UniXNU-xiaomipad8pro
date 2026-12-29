@@ -56,10 +56,8 @@ else bad "python3 3.11 or later is needed (found ${PV:-none})"; fi
 
 # 4 Use the same configured tool directories as the builders.
 prefix=$(brew --prefix 2>/dev/null || true)
-for spec in "python@3.15:${PYTHON315:-$(command -v python3.15)}:the Turnip meson venv (PYTHON315)" \
-            "llvm:${LLVM_NM:-${LLVM_BIN:-$prefix/opt/llvm/bin}/llvm-nm}:llvm-nm and the GOP display build (LLVM_NM, LLVM_BIN)" \
+for spec in "llvm:${LLVM_NM:-${LLVM_BIN:-$prefix/opt/llvm/bin}/llvm-nm}:llvm-nm and the GOP display build (LLVM_NM, LLVM_BIN)" \
             "gnu-sed:${K27_GNU_SED_BIN:-$prefix/opt/gnu-sed/libexec/gnubin}/sed:the k27 kernel's GNU-style sed -i" \
-            "bison:${BISON_BIN:-$prefix/opt/bison/bin}/bison:Mesa's parsers (Turnip)" \
             "mtools:$(command -v mformat):the FAT32 ESP (mformat, mcopy, minfo)" \
             "dtc:$(command -v dtc):device trees" \
             "zstd:$(command -v zstd):release archives"; do

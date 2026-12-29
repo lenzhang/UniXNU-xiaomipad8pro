@@ -44,7 +44,7 @@ files, copied SDKs, completed kits, owner state and credentials never belong in 
 1. On an authorized Mac, install full Xcode from Apple. The reference used Xcode 27, an arm64 shell,
    the macOS SDK with Kernel.framework and the iPhoneOS SDK for XNU. Select the app with
    `sudo xcode-select -s "$XCODE_APP/Contents/Developer"`, launch it to accept the license and finish
-   setup, and install the iOS platform and Metal Toolchain in Components.
+   setup, and install the iOS platform in Components.
    [Apple's component instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
    also cover command-line installation. The Command Line Tools alone lack the required SDKs.
 2. Install Homebrew and enable its shell environment. Arrange access to the private Gitea through an
@@ -63,7 +63,7 @@ bash tooling/repro/check-host.sh
 bash tooling/kernel/daily-kernel.sh --dry-run
 ```
 
-Bootstrap installs missing Homebrew tools for Python, LLVM, GNU sed, Bison, EFI, DTBs, archives
+Bootstrap installs missing Homebrew tools for Python, LLVM, GNU sed, EFI, DTBs, archives
 and IPSW work and fetches the required [UniXNU pins](../unixnu.lock). First builds need network
 access for uncached public inputs.
 A fresh destination gets main with history, needed for the release recipes. An existing checkout
@@ -143,7 +143,7 @@ kit = "{owner}/installed-kit"
 **Compiler status.** [Apple's Xcode and SDK agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)
 limits execution to Apple-branded products running macOS. The Xiaomi tablet does not meet that term.
 A working macOS desktop alone provides no permission or evidence that Xcode platform setup, arm64e
-host executables, signing, Metal compilation or the desktop GPU test work there. Bootstrap does not
+host executables, signing or the desktop GPU test work there. Bootstrap does not
 ship Xcode or emulate the SDKs. A native trial requires separate authorization for the tools on this
 hardware or a compatible licensed replacement. With authorization, use Apple's installer and component
 steps above on the tablet, then the same bootstrap. No compatible alternative has been proven here.
@@ -151,14 +151,14 @@ steps above on the tablet, then the same bootstrap. No compatible alternative ha
 **Capacity.** Both 16 and 24 GB models need a native shell, working virtual memory and adequate free
 Data storage. The build defaults to four workers to match the trunk recipe. The eight cores also run
 macOS and the display. Monitor memory pressure and swap on the 16 GB unit. The 24 GB unit has more
-room for Rust, linking and the desktop. Measure elapsed time under sustained load with ventilation,
+room for linking and the desktop. Measure elapsed time under sustained load with ventilation,
 the display running and power connected. Keep the device's thermal controls enabled. Log throttling,
 peak memory, swap and free space before and after the build.
 
 | Space to budget | Evidence |
 | --- | --- |
 | Shared inputs | 399,025,379 bytes transferred, plus a temporary verified copy on refresh. |
-| Source and build trees | About 97 MB in the main tracked build directories. The donor's XNU, Mesa and translator mirrors total about 1.04 GB. The isolated kernel estimate is 3 GB. Rust, Mesa, Xcode components and public dependencies require additional space. |
+| Source and build trees | The isolated kernel estimate is 3 GB. Allow additional space for Xcode components, public dependencies and the verified pack cache. |
 | Kits | One observed base kit occupies 13.80 GB logical, the installed predecessor 5.51 GB. Allow for the next ready kit, rollback, package archive, its blobs and the copy on Shared. |
 | Full system images | The [host preflight](../tooling/repro/check-host.sh) estimates 90 GiB free for the root path including a roughly 21 GB root, 6 GiB SystemOS and intermediate images. Budget kits, compiler installations and optional caches separately. The kext cache can use 20 GB under the existing ccache default. |
 

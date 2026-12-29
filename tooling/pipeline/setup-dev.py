@@ -34,7 +34,7 @@ def developer_tools():
     llvm = brew('llvm') / 'bin'
     return dict(DEVELOPER_DIR=os.getenv('DEVELOPER_DIR') or run('Xcode selection', 'xcode-select', '-p'),
                 LLVM_BIN=llvm, LLVM_AS=llvm / 'llvm-as', LLVM_NM=llvm / 'llvm-nm',
-                K27_GNU_SED_BIN=brew('gnu-sed') / 'libexec/gnubin', BISON_BIN=brew('bison') / 'bin',
+                K27_GNU_SED_BIN=brew('gnu-sed') / 'libexec/gnubin',
                 PATH=os.environ['PATH'], JOBS='4')
 
 

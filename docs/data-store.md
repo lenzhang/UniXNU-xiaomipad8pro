@@ -732,8 +732,8 @@ The identity (`SeedDisk.h seedIdentity`, `common.seed_info`) is SHA-256 over `SH
 | Layer | What | Where it comes from |
 |---|---|---|
 | input seed | the Data volume of the macOS 27.0.1 install (users, preferences, `settime.sh` and its boot job `org.droidvm.run.0`) | `out/inputs/scratch-data.img`, identity `469ed440…` |
-| Metal plugin | `/Library/GPUBundles/NativeAdrenoMetal.bundle`: `Contents/Info.plist`, `MacOS/NativeAdrenoMetal` (plugin, frontend, Rust bridge), `MacOS/libvulkan_freedreno.dylib` (Turnip) | `DirectMetal/build-turnip-a830.sh`, staged by `tooling/k27/stage-soft-metal.py` |
-| debug file | `/private/var/ngpu/debug/tu-debug` (`PIANO_A830_TU_DEBUG`, default `sysmem`) | `build-native-image.sh` |
+| Metal plugin | `/Library/GPUBundles/NativeAdrenoMetal6.bundle` with the Direct and compiler libraries | `tooling/pipeline/bundle.sh` verifies [DirectMetal](directmetal-directinfer.md) before `tooling/k27/stage-soft-metal.py` installs it |
+| optional debug file | `/private/var/ngpu/debug/tu-debug` when `PIANO_A830_TU_DEBUG` is set | `build-native-image.sh` |
 | boot job edits | `--log-errors` loops, Reduce transparency (soft Metal), the userland installer's command | `stage-soft-metal.py`, `tooling/userland/stage.py` |
 | APFS itself | the container superblock, checkpoints, transaction ids, inode times: every staging mounts the volume read-write | the Mac's APFS during the staging |
 
@@ -774,8 +774,8 @@ Files reach an existing Data volume only through its filesystem, on the running 
    as its starting point. The daily build verifies its desktop layer from `--layer DIR` or `out/userland/live` under
    `--from`. The kernel collection, device tree, arguments and trust cache are separate payload files.
 3. **The files that change are the system layer**: the Metal plugin and our userland. `tooling/userland/stage.py --live DIR
-   --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle --installed-trust <the base's trust cache>` builds the bundle
-   (`userland-update.tar`, `apply-update.sh`). The plugin is one more unit, `gpu-nativeadrenometal`, at
+   --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle --installed-trust <the base's trust cache>` builds the bundle
+   (`userland-update.tar`, `apply-update.sh`). The plugin is one more unit, `gpu-nativeadrenometal6`, at
    `/Library/GPUBundles/NativeAdrenoMetal.bundle/...`, root:wheel. `DIR/kernel.macho.trustcache` is the base's trust cache with one
    module of the layer's new CDHashes first.
 4. **The ESP trusts the layer before the layer is installed**: `build-esp.py --layer DIR` takes `DIR`'s trust cache. It refuses a
@@ -822,8 +822,8 @@ CDHashes are in the trust cache. A worktree on 2026-11-12 built another `libvulk
 Builds from fresh worktrees give main's bytes. Another worktree's fresh build that night gave the same dylib. On 2026-11-12, this
 change's own worktree built Mesa from scratch and linked the plugin itself, and all three files equal main's: `NativeAdrenoMetal`
 `d4ffaf27…`, `libvulkan_freedreno.dylib` `8c6958ba…`, `Info.plist` `9595a4d2…`. Its staged test seed did not (`f16615ae…` against
-main's `f6176467…`, with the same staging stamp): APFS again. Two fixes:
-- `build-turnip-a830.sh` sets the build directory up again when meson configured it for another source or build directory.
+main's `f6176467…`, with the same staging stamp): APFS again. Two fixes for the historical build:
+- The old Turnip builder set the build directory up again when meson configured it for another source or build directory.
 - The current `tooling/build/check-bundle-paths.py` checks the linked inputs before staging. It rejects checkout and input-tree
   names, paths climbing out of `out/turnip-a830`, and home or per-user temporary paths. Plugin linking uses `ld -S` to omit the
   archive's debug map. Rust source paths also need to be remapped when building the bridge archive.
@@ -835,7 +835,8 @@ main's `f6176467…`, with the same staging stamp): APFS again. Two fixes:
 python3 tooling/persist/base-seed.py pin --esp <persist checkout>/out/persistent/esp-daily2-macos.img   # once: out/base/8f3331104e03c970/
 python3 tooling/persist/base-seed.py show                       # checked again
 python3 tooling/persist/base-seed.py diff out/base/8f3331104e03c970/scratch-data.img out/turnip-a830/stage/scratch-data.img
-python3 tooling/userland/stage.py --live out/layer --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle \
+bash tooling/pipeline/bundle.sh out/turnip-a830
+python3 tooling/userland/stage.py --live out/layer --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle \
         --installed-trust out/base/8f3331104e03c970/kernel.macho.trustcache
 python3 tooling/persist/build-esp.py --profile daily --default macos --layer out/layer ...   # docs/persistent-boot.md section 11
 PIANO_SEED=$(python3 tooling/persist/base-seed.py path) ...      # a RAM image with the base (build-native-image.sh)
