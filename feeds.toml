@@ -3,3 +3,23 @@ kind = "soc"
 name = "sm8750"
 git = "https://github.com/IssacL04/UniXNU-sm8750-common.git"
 commit = "feaa135df4763e3c19a155402e6b17b124a12e13"
+
+[[pack]]
+name = "directmetal"
+version = "1.0.0-rc"
+archive_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0-rc/directmetal-1.0.0-rc-arm64e.tar.gz"
+manifest_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0-rc/directmetal.manifest.json"
+pack_sha256 = "ce66a6aaece3b6bb4bee30b0d9dd38782374c9e9fb549a65944ace5baa0ceb26"
+manifest_sha256 = "6b7d2c913d1f57660620d95fe2084f3a299f95dcb796e05536ebd4aafabffe0c"
+abi_key = "a830_user_client"
+abi_version = 6
+
+[[pack]]
+name = "directinfer"
+version = "1.0.0-rc"
+archive_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0-rc/directinfer-1.0.0-rc-arm64e.tar.gz"
+manifest_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0-rc/directinfer.manifest.json"
+pack_sha256 = "b42d82262481d4bfb8d1006ae053ac4029e5f1d8a4fa81fa75d54b0c69302bd0"
+manifest_sha256 = "2684a21b4a2430be2fd5c9794956b370afc64f74a36c3059059aca549771fdc4"
+abi_key = "piano_ane_control"
+abi_version = 2
