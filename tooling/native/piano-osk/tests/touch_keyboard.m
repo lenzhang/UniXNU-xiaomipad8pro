@@ -179,7 +179,7 @@ static void testAway(Keyboard *k, NSData *abc) {
     touch(k, @"one", a), [k.board lift:@"one" at:22];
     assert([typed(abc) isEqual:@"a"]);
 
-    // Rotation and the daemon ending the app on attach must also release a held chord. Late lifts do nothing.
+    // Rotation and the daemon ending the app on lock must also release a held chord. Late lifts do nothing.
     void (^const interrupt[])(void) = {^{ [k screenChanged]; }, ^{ [k letGo]; }};
     for (int i = 0; i < 2; ++i) {
         touch(k, @"shift", keyOf(0xe1)), touch(k, @"letter", a);

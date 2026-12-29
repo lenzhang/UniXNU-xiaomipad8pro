@@ -44,7 +44,7 @@ find_fault() {
   cp ../*.[hm] "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
   if [ "$2" = TouchHands.h ] || [ "$2" = TouchKeys.h ]; then xcrun clang++ -std=c++17 -w -O1 -I "$dir" -DHANDS="\"$dir/TouchHands.h\"" touch_keys.cpp -o "$dir/faulty"
-  elif [[ $2 = Touch*.m ]]; then xcrun clang -O1 -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
+  elif [[ $2 = Touch*.m ]]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
     touch_keyboard.m "$dir/TouchBoard.m" -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
   else daemon "$dir" "$dir/faulty" -w; fi
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
@@ -59,6 +59,12 @@ finish() {
 }
 fault() {
   count=$((count + 1))
+  # The AppKit tests drive real hold timers. Concurrent windows can miss a hold before reaching the fault.
+  if [[ $2 = Touch*.m ]]; then
+    finish
+    find_fault "$@" "$count"
+    return
+  fi
   find_fault "$@" "$count" &
   jobs+=($!)
   [ "${#jobs[@]}" -lt 4 ] || finish

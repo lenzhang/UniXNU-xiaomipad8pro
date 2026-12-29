@@ -90,7 +90,7 @@ static Keyboard *keyboard;
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
-    // piano-osk ends this process beside a physical keyboard: no key stays down in the applications.
+    // Release held keys if piano-osk ends this process on lock with a physical keyboard.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(letGo) name:NSApplicationWillTerminateNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(sleep) name:NSWorkspaceWillSleepNotification object:nil];

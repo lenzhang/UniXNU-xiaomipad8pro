@@ -57,7 +57,7 @@
 //   piano-keyboard-slow-poll=MS detached or closed (default 200); poll only when the corresponding interrupt is unavailable
 // Other drivers can watch (IORegistry properties of this service, each change also a kIOMessageServicePropertyChange):
 //   piano-keyboard-attached  0/1 connected with a usable pogo link      piano-keyboard-hall    0 closed / 1 open (gpio80)
-//   piano-keyboard-link      ok / failed (pogo error) / detached (also while probing)
+//   piano-keyboard-link      ok / failed (pogo error) / detached. Both link and attached are absent until the first report.
 //   piano-keyboard-retry-count  link-recovery cycles started (0x43 pogo error while the display is lit)
 //   piano-keyboard-status    0/1 gpio95 (the MCU's status / wake request line, both edges awake)
 //   piano-keyboard-changes   a counter of those changes

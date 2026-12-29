@@ -36,7 +36,7 @@ window server blurs what is behind the keyboard again when that changes.
 **`piano-osk`** decides which keyboard there is. It is a task of PianoHelper in the desktop session and at the login window
 ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
 `piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. A mouse with programmable keys and no lock LED outputs
-does not suppress automatic typing. With a physical keyboard the desktop keeps the menu bar app running and deselects its input source.
+leaves automatic keyboard display enabled. With a physical keyboard the desktop keeps the menu bar app running and deselects its input source.
 At startup the daemon waits for the first cover report before enabling a keyboard automatically. After five seconds without a report
 it proceeds as if the cover were absent. At the login window it also looks at the switch every 2 s for the first 30 s, because
 `universalaccessd` clears it there about 8 s after the start. After each write of the switch it reads it back from the preferences'
