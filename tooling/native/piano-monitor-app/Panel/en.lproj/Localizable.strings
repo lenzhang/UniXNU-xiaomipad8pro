@@ -166,3 +166,84 @@
 "update.confirmBody" = "The tablet restarts, fetches the new version and starts macOS again. Save your work first.";
 "update.confirmButton" = "Restart and Update";
 "update.errorTitle" = "Not Updated";
+
+"changelog.restartUpgrade" = "Restart into Online Upgrade Wizard…";
+"upgrade.precheckTitle" = "Not Ready for Online Upgrade";
+"upgrade.confirmTitle" = "Restart into Online Upgrade Wizard?";
+"upgrade.confirmBody" = "The tablet will restart into the touch-screen Install & Update wizard. Connect to Wi-Fi and tap Update to upgrade the kernel, drivers, and system components without losing any personal data or apps.";
+"upgrade.confirmButton" = "Restart to Upgrade";
+"upgrade.errorTitle" = "Unable to Start Online Upgrade";
+
+"cc.subtitle" = "Xiaomi Pad 8 Pro";
+"cc.version.upToDate" = "✓ %@";
+"cc.version.available" = "● Update %@";
+"cc.banner.updateTitle" = "New Version %@ Available";
+"cc.banner.updateSub" = "Lossless online upgrade · Keeps all data & apps";
+"cc.banner.upgradeBtn" = "Upgrade Now";
+"cc.banner.thermalTitle" = "Device Warm %@";
+"cc.banner.kbTitle" = "Keyboard Link Interrupted";
+"cc.banner.alertSub" = "Open telemetry drawer to inspect details";
+"cc.banner.telemetryBtn" = "Telemetry";
+
+"cc.tile.rotate" = "Auto-Rotate";
+"cc.tile.rotateOn" = "Enabled";
+"cc.tile.rotateOff" = "Landscape Lock";
+"cc.tile.limit" = "80% Charge Limit";
+"cc.tile.limitOn" = "Bypass at 80%";
+"cc.tile.limitOff" = "Charge to 100%";
+"cc.tile.limitUnavailable" = "Unavailable";
+"cc.tile.torch" = "Flashlight";
+"cc.tile.torchOff" = "Off";
+"cc.tile.torchLow" = "Low · Step 1";
+"cc.tile.torchMed" = "Med · Step 2";
+"cc.tile.torchHigh" = "High · Step 3";
+"cc.tile.torchUnavailable" = "Unavailable";
+"cc.tile.awake" = "Keep Awake";
+"cc.tile.awakeOn" = "Sleep Blocked";
+"cc.tile.awakeOff" = "Off";
+"cc.torch.low" = "Low";
+"cc.torch.med" = "Medium";
+"cc.torch.high" = "High";
+
+"cc.power.title" = "Power & Battery";
+"cc.power.bypass" = "80% bypass powering system directly";
+"cc.power.bypassWithInput" = "80% bypass · Input %@";
+"cc.power.charging" = "%@ · Input %@";
+"cc.power.chargingEta" = "%@ · Input %@ · %@";
+"cc.power.external" = "External power · Input %@";
+"cc.power.batteryDraw" = "On battery · System %@";
+"cc.power.batteryDrawEta" = "On battery · System %@ · %@";
+"cc.power.unavailable" = "Power telemetry unavailable";
+
+"cc.perf.title" = "Performance & Thermal";
+"cc.perf.healthy" = "Healthy %@";
+"cc.perf.warm" = "Warm %@";
+"cc.perf.hot" = "Hot %@";
+"cc.perf.cpu" = "CPU %@";
+"cc.perf.gpu" = "GPU %@";
+"cc.perf.display" = "Display %@";
+
+"cc.boot.title" = "Next Boot";
+"cc.boot.hyperos" = "HyperOS";
+"cc.boot.ubuntu" = "Ubuntu";
+"cc.boot.upgrade" = "Install & Update";
+
+"cc.drawer.packs" = "Updates & Packs";
+"cc.drawer.telemetry" = "Pro Telemetry";
+"cc.packs.system" = "UniXNU-piano OS";
+"cc.packs.check" = "Check";
+"cc.packs.upgrade" = "Upgrade";
+"cc.packs.metal" = "DirectMetal (Graphics)";
+"cc.packs.infer" = "DirectInfer (NPU Stack)";
+"cc.packs.copyCmd" = "Copy Command";
+"cc.packs.copied" = "✓ Copied";
+"cc.packs.latest" = "✓ Up to Date";
+
+"cc.diag.copy" = "Copy Redacted Diagnostics";
+"cc.diag.copied" = "✓ Copied (Serial / IP / MAC Redacted)";
+
+"cc.brand.xhs" = "小红书";
+"cc.brand.name" = "爸爸的魔法工坊";
+"cc.brand.id" = "小红书号：947800577";
+"cc.brand.copyright" = "© 2026 lenzhang · UniXNU-xiaomipad8pro";
+"cc.brand.thanks" = "Upstream & installer credits: © yzddmr6";

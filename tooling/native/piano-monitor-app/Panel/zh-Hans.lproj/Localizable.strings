@@ -166,3 +166,84 @@
 "update.confirmBody" = "平板会重启进入维护系统，从家里的电脑取新版本，装好后再启动 macOS。请先保存工作。";
 "update.confirmButton" = "重启并更新";
 "update.errorTitle" = "没有更新";
+
+"changelog.restartUpgrade" = "重启进入在线升级向导…";
+"upgrade.precheckTitle" = "暂不满足在线升级条件";
+"upgrade.confirmTitle" = "重启进入在线升级向导？";
+"upgrade.confirmBody" = "平板将重启进入触屏「安装与更新」向导，连网后点击「更新」即可无损升级内核、驱动与系统组件（保留全部个人数据与应用）。";
+"upgrade.confirmButton" = "重启进入升级向导";
+"upgrade.errorTitle" = "无法启动在线升级";
+
+"cc.subtitle" = "Xiaomi Pad 8 Pro";
+"cc.version.upToDate" = "✓ %@";
+"cc.version.available" = "● 有新版 %@";
+"cc.banner.updateTitle" = "发现新版本 %@";
+"cc.banner.updateSub" = "保留全部数据与应用 · 免电脑在线升级";
+"cc.banner.upgradeBtn" = "立即升级";
+"cc.banner.thermalTitle" = "机身偏热 %@";
+"cc.banner.kbTitle" = "磁吸键盘连接异常";
+"cc.banner.alertSub" = "可展开专业遥测查看详细信息";
+"cc.banner.telemetryBtn" = "查看遥测";
+
+"cc.tile.rotate" = "自动旋转";
+"cc.tile.rotateOn" = "已开启";
+"cc.tile.rotateOff" = "已锁定横屏";
+"cc.tile.limit" = "80% 电池护航";
+"cc.tile.limitOn" = "达标旁路供电";
+"cc.tile.limitOff" = "充至 100%";
+"cc.tile.limitUnavailable" = "暂不可用";
+"cc.tile.torch" = "手电筒";
+"cc.tile.torchOff" = "已关闭";
+"cc.tile.torchLow" = "弱光 · 1档";
+"cc.tile.torchMed" = "中光 · 2档";
+"cc.tile.torchHigh" = "强光 · 3档";
+"cc.tile.torchUnavailable" = "暂不可用";
+"cc.tile.awake" = "保持唤醒";
+"cc.tile.awakeOn" = "已阻止休眠";
+"cc.tile.awakeOff" = "已关闭";
+"cc.torch.low" = "弱光";
+"cc.torch.med" = "中光";
+"cc.torch.high" = "强光";
+
+"cc.power.title" = "电源与续航";
+"cc.power.bypass" = "80% 护航旁路供电中";
+"cc.power.bypassWithInput" = "80% 护航旁路供电中 · 输入 %@";
+"cc.power.charging" = "%@ · 输入 %@";
+"cc.power.chargingEta" = "%@ · 输入 %@ · %@";
+"cc.power.external" = "外部供电 · 输入 %@";
+"cc.power.batteryDraw" = "电池供电 · 整机功耗 %@";
+"cc.power.batteryDrawEta" = "电池供电 · 整机功耗 %@ · %@";
+"cc.power.unavailable" = "电源遥测不可用";
+
+"cc.perf.title" = "性能与温度";
+"cc.perf.healthy" = "温控健康 %@";
+"cc.perf.warm" = "机身偏暖 %@";
+"cc.perf.hot" = "机身过热 %@";
+"cc.perf.cpu" = "CPU %@";
+"cc.perf.gpu" = "GPU %@";
+"cc.perf.display" = "屏幕 %@";
+
+"cc.boot.title" = "下次启动切换";
+"cc.boot.hyperos" = "HyperOS";
+"cc.boot.ubuntu" = "Ubuntu";
+"cc.boot.upgrade" = "安装与更新";
+
+"cc.drawer.packs" = "更新与增强包";
+"cc.drawer.telemetry" = "专业遥测";
+"cc.packs.system" = "UniXNU-piano 系统";
+"cc.packs.check" = "检查更新";
+"cc.packs.upgrade" = "立即升级";
+"cc.packs.metal" = "DirectMetal（图形驱动）";
+"cc.packs.infer" = "DirectInfer（NPU 推理栈）";
+"cc.packs.copyCmd" = "复制热更命令";
+"cc.packs.copied" = "✓ 已复制";
+"cc.packs.latest" = "✓ 最新";
+
+"cc.diag.copy" = "复制脱敏诊断摘要";
+"cc.diag.copied" = "✓ 已复制脱敏诊断摘要（无序列号/IP）";
+
+"cc.brand.xhs" = "小红书";
+"cc.brand.name" = "爸爸的魔法工坊";
+"cc.brand.id" = "小红书号：947800577";
+"cc.brand.copyright" = "© 2026 lenzhang · UniXNU-xiaomipad8pro";
+"cc.brand.thanks" = "主线与安装界面基础鸣谢：© yzddmr6";

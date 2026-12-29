@@ -114,7 +114,8 @@ struct BatteryState {
   }
   var signedPack: String {
     guard let w = packWatts else { return "-" }
-    let sign = w < 0 ? "−" : w > 0 ? "+" : ""
+    if abs(w) < 0.05 { return "0.0 W" }
+    let sign = w < 0 ? "-" : "+"
     return sign + String(format: "%.1f W", abs(w))
   }
   var menuPower: String {
@@ -400,7 +401,7 @@ struct MenuLabel: Equatable {
     if show("showTemp"), let skin = sample.skinMC {
       append(String(format: "%.0f°C", skin / 1000.0), reserving: "88°C")
     }
-    if includePower && show("showPower") { append(sample.battery.menuPower, reserving: "⚡−88.8 W") }
+    if includePower && show("showPower") { append(sample.battery.menuPower, reserving: "⚡-88.8 W") }
     if parts.isEmpty && includePower { return fallback }
     return MenuLabel(text: parts.joined(separator: " · "), widthSample: widths.joined(separator: " · "))
   }
@@ -672,7 +673,8 @@ struct UpdateState: Equatable, Sendable {
 // The boot flag byte decoded into what starts next, mirroring bootflag.h (v2 encode, the v1 0xA0 family still honoured as input).
 // once is a pending one-shot target or nil; def the persistent default. Android is HyperOS on this tablet.
 enum BootFlag {
-  static let macos = "macOS", android = "HyperOS", ubuntu = "Ubuntu"
+  static let macos = "macOS", android = "HyperOS", ubuntu = "Ubuntu", maint = "安装与更新"
+  static let reqOnceMaint = 11
 
   static func decode(_ byte: Int) -> (ours: Bool, once: String?, def: String) {
     if byte < 0 { return (false, nil, macos) }   // unreadable
@@ -681,6 +683,10 @@ enum BootFlag {
       let of = v & 3, df = (v >> 2) & 3
       let once = of == 1 ? android : of == 2 ? macos : of == 3 ? ubuntu : nil
       return (true, once, df == 1 ? android : df == 2 ? ubuntu : macos)
+    }
+    if (v & 0xF3) == 0xB0 {   // once maintenance (0xB0 | def << 2) -> maint-linux
+      let df = (v >> 2) & 3
+      return (true, maint, df == 1 ? android : df == 2 ? ubuntu : macos)
     }
     if (v & 0xF8) == 0xA0 && (v & 3) != 3 {   // v1 family, ours (0xA3 / 0xA7 both ONCE bits: foreign)
       let once = (v & 1) != 0 ? android : (v & 2) != 0 ? macos : nil
@@ -781,12 +787,12 @@ enum MonitorSelfTest {
     let powerCases = [
       ("power-charging.txt", "⚡+31.2 W", "40.5 W · VBUS 9000 mV · IBUS 4500 mA · PD buck",
        "+31.2 W · 4.100 V · +7500 mA · charging · 65%", "9.3 W"),
-      ("power-weak-charger.txt", "⚡−8.0 W", "0.4 W · VBUS 5000 mV · IBUS 80 mA · USB 5 V",
-       "−8.0 W · 4.000 V · -2010 mA · discharging · 60%", "8.4 W"),
-      ("power-on-battery.txt", "−8.4 W", "- · VBUS - · IBUS - · -",
-       "−8.4 W · 4.000 V · -2100 mA · discharging · -", "8.4 W"),
-      ("power-missing-input.txt", "⚡−7.9 W", "- · VBUS 5000 mV · IBUS 80 mA · -",
-       "−7.9 W · - · - · discharging · -", "-"),
+      ("power-weak-charger.txt", "⚡-8.0 W", "0.4 W · VBUS 5000 mV · IBUS 80 mA · USB 5 V",
+       "-8.0 W · 4.000 V · -2010 mA · discharging · 60%", "8.4 W"),
+      ("power-on-battery.txt", "-8.4 W", "- · VBUS - · IBUS - · -",
+       "-8.4 W · 4.000 V · -2100 mA · discharging · -", "8.4 W"),
+      ("power-missing-input.txt", "⚡-7.9 W", "- · VBUS 5000 mV · IBUS 80 mA · -",
+       "-7.9 W · - · - · discharging · -", "-"),
     ]
     let labelDefaults = UserDefaults(suiteName: "com.unixnu.piano-monitor.selftest.\(UUID())")!
     for (file, menu, input, battery, system) in powerCases {
@@ -832,8 +838,14 @@ enum MonitorSelfTest {
            "bootflag: 0xEF Windows default reserved -> macOS")
     expect(BootFlag.decode(0xA5).ours && BootFlag.decode(0xA5).once == BootFlag.android && BootFlag.decode(0xA5).def == BootFlag.android,
            "bootflag: v1 0xA5 once+default Android still honoured")
-    expect(!BootFlag.decode(0xA3).ours && !BootFlag.decode(0x55).ours && !BootFlag.decode(-1).ours,
-           "bootflag: 0xA3 / 0x55 / -1 foreign or unreadable")
+    expect(BootFlag.decode(0xB0).ours && BootFlag.decode(0xB0).once == BootFlag.maint && BootFlag.decode(0xB0).def == BootFlag.macos,
+           "bootflag: 0xB0 once maintenance, default macOS")
+    expect(BootFlag.decode(0xB4).ours && BootFlag.decode(0xB4).once == BootFlag.maint && BootFlag.decode(0xB4).def == BootFlag.android,
+           "bootflag: 0xB4 once maintenance, default Android")
+    expect(BootFlag.decode(0xB8).ours && BootFlag.decode(0xB8).once == BootFlag.maint && BootFlag.decode(0xB8).def == BootFlag.ubuntu,
+           "bootflag: 0xB8 once maintenance, default Ubuntu")
+    expect(!BootFlag.decode(0xB1).ours && !BootFlag.decode(0xA3).ours && !BootFlag.decode(0x55).ours && !BootFlag.decode(-1).ours,
+           "bootflag: 0xB1 / 0xA3 / 0x55 / -1 foreign or unreadable")
     expect(UpdateState(check: "available: 6ff31f3f6-a7bc97 a subject\n", status: "running: x\nlast update: done\n")
              == UpdateState(check: "available: 6ff31f3f6-a7bc97 a subject"),
            "update: a newer version is offered, a finished update is no failure")
@@ -895,7 +907,7 @@ enum MonitorSelfTest {
       reads += 1
       return reading
     }, session: MonitorSession(), workspace: workspace, lockNotifications: lock)
-    let fullLabel = "CPU 3.1 GHz · GPU 222 MHz · 43°C · ⚡−4.3 W"
+    let fullLabel = "CPU 3.1 GHz · GPU 222 MHz · 43°C · ⚡-4.3 W"
     expect(reads == 1 && model.labelText == fullLabel, "sampling: app starts with a label before opening any popover")
     expect(model.samplingInterval == 5, "sampling: default closed cadence is 5 s")
 
@@ -921,7 +933,7 @@ enum MonitorSelfTest {
     expect(reads == beforeOpen + 1 && model.samplingInterval == 1, "sampling: opening samples immediately and sets 1 s")
     reading.gpu = GpuState()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.6))
-    let partialLabel = "CPU 3.1 GHz · 43°C · ⚡−4.3 W"
+    let partialLabel = "CPU 3.1 GHz · 43°C · ⚡-4.3 W"
     expect(reads > beforeOpen + 1 && !model.sample.gpu.have, "sampling: open timer updates popover data")
     expect(labelChanged.withLock { $0 } && model.labelText == partialLabel,
            "sampling: missing GPU drops only the GPU segment and notifies observers")

@@ -1,7 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 import AppKit
+import IOKit
 import SwiftUI
+
+// Reads installed enhancement pack metadata without root or network.
+private struct PackInfo {
+  let installed: Bool
+  let version: String?
+  let detail: String
+
+  static func read(name: String, abiKey: String, abiLabel: String) -> PackInfo {
+    let manifestPath = "/private/var/piano/userland/files/\(name)/manifest.json"
+    if let data = FileManager.default.contents(atPath: manifestPath),
+       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+      let ver = obj["version"] as? String
+      let abi = (obj["abi_requirements"] as? [String: Any])?[abiKey] as? Int
+      let versionText = ver.map { $0.hasPrefix("v") ? $0 : "v\($0)" } ?? "已安装"
+      let detail = abi.map { "\(versionText) · \(abiLabel) \($0)" } ?? versionText
+      return PackInfo(installed: true, version: versionText, detail: detail)
+    }
+    if name == "directmetal" {
+      let bundleExists = FileManager.default.fileExists(atPath: "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle") ||
+                         FileManager.default.fileExists(atPath: "/Library/GPUBundles/NativeAdrenoMetal6.bundle")
+      if bundleExists {
+        return PackInfo(installed: true, version: "内置", detail: "随系统内置 · \(abiLabel) 6")
+      }
+    } else if FileManager.default.fileExists(atPath: "/usr/local/libexec/piano-aned-helper") {
+      return PackInfo(installed: true, version: "内置", detail: "随系统内置 · \(abiLabel) 2")
+    }
+    return PackInfo(installed: false, version: nil, detail: "未安装 · 可一键热更")
+  }
+}
 
 // The menu and the five-minute view share MonitorModel's sample, history and session lifecycle.
 @MainActor
@@ -10,12 +40,19 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private let boot = PanelBoot(probe: InstalledBootTargetProbe(), request: BootFlagClient.request)
   private let tabletUpdate = TabletUpdate()
   private var clocks = MenuLabel.fallback
+  private var torchService: io_service_t = 0
+  private var torchLevelMa: Int32 = -1
+  private var metalPack = PackInfo(installed: false, version: nil, detail: "未检测")
+  private var inferPack = PackInfo(installed: false, version: nil, detail: "未检测")
+  private var lastBootflagSummary: String?
+  let liveState = PianoLiveState()
+
   var barText: String { clocks.text }
   var barWidthSample: String { clocks.widthSample }
   var sampling: Bool { monitor.samplingInterval != nil }
 
   var historyView: NSView { hosted(PianoHistory(model: monitor)) }
-  var actionsView: NSView { hosted(PianoActions(update: tabletUpdate)) }
+  var actionsView: NSView? { nil }
 
   private func hosted(_ content: some View) -> NSView {
     let view = NSHostingView(rootView: content)
@@ -23,37 +60,176 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     return view
   }
 
+  private func openTorch() {
+    guard torchService == 0 else { return }
+    torchService = pianoTorchOpen()
+    refreshTorchLevel()
+  }
+
+  private func closeTorch() {
+    if torchService != 0 {
+      IOObjectRelease(torchService)
+      torchService = 0
+    }
+    torchLevelMa = -1
+  }
+
+  private func refreshTorchLevel() {
+    if torchService == 0 { torchService = pianoTorchOpen() }
+    torchLevelMa = torchService != 0 ? Int32(pianoTorchLevel(torchService)) : -1
+  }
+
+  private func refreshPacks() {
+    metalPack = PackInfo.read(name: "directmetal", abiKey: "a830_user_client", abiLabel: "A830 ABI")
+    inferPack = PackInfo.read(name: "directinfer", abiKey: "piano_ane_control", abiLabel: "ABI")
+  }
+
   func startSampling(_ tick: @escaping () -> Void) { monitor.onSample = tick }
   func setClosedInterval(_ seconds: Double) { monitor.setClosedInterval(seconds) }
+
   func setPanelOpen(_ open: Bool) {
     if open {
-      monitor.refreshChargeLimit()
+      openTorch()
+      refreshPianoExtras()
       Task { await tabletUpdate.refresh() }
+    } else {
+      closeTorch()
     }
     monitor.setPopoverOpen(open)
   }
+
+  func refreshPianoExtras() {
+    monitor.refreshChargeLimit()
+    refreshTorchLevel()
+    refreshPacks()
+  }
+
+  func setChargeLimit(_ enabled: Bool) {
+    monitor.setChargeLimit(enabled)
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  func setTorchLevel(_ milliamps: Int32) {
+    if torchService == 0 { openTorch() }
+    guard torchService != 0 else { return }
+    let kr = TorchCommands.set(torchService, milliamps)
+    if kr == KERN_SUCCESS {
+      refreshTorchLevel()
+    }
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  func checkMaintUpgradeReady(withBatteryPercent percent: Int32, hasBattery: Bool, onAC: Bool) -> String? {
+    boot.checkMaintUpgradeReady(batteryPercent: hasBattery ? Int(percent) : nil,
+                                hasBattery: hasBattery,
+                                onAC: onAC)
+  }
+
+  func performMaintUpgrade() -> String? {
+    boot.performMaintUpgrade()
+  }
+
   func loginEnabled(_ enabled: Bool) -> String? {
     do { try LoginItems.setMainEnabled(enabled); return nil }
     catch { return error.localizedDescription }
   }
   func setUpdateRequest(_ request: @escaping () -> Void) {
     tabletUpdate.onRequest = request
-    tabletUpdate.onChange = { [weak self] in self?.monitor.onSample?() }   // the panel lays the card out again
+    tabletUpdate.onChange = { [weak self] in
+      self?.syncLiveState(details: nil)
+      self?.monitor.onSample?()
+    }
   }
   func installUpdate(_ done: @escaping (String?) -> Void) {
     Task { done(await tabletUpdate.install()) }
   }
-  func bootState() -> PianoBootState { boot.snapshot() }
+  func bootState() -> PianoBootState {
+    let state = boot.snapshot()
+    lastBootflagSummary = state.status
+    liveState.bootflagSummary = state.status
+    return state
+  }
   func performBoot(_ identifier: String, persistent: Bool) -> String? {
     boot.perform(identifier, persistent: persistent)
   }
 
   func update(_ details: UnsafeMutablePointer<ErhaiPanelDetails>,
-                     power: UnsafeMutablePointer<ErhaiPowerSample>) {
+              power: UnsafeMutablePointer<ErhaiPowerSample>) {
     let s = monitor.sample
     clocks = MenuLabel.reading(sample: s, cpuMhz: s.clusters.compactMap(\.nowMhz).max(),
                                defaults: .standard, includePower: false)
     Self.merge(s, into: &details.pointee, power: &power.pointee)
+    if torchService != 0 { refreshTorchLevel() }
+    syncLiveState(details: details.pointee)
+  }
+
+  private func syncLiveState(details: ErhaiPanelDetails?) {
+    let s = monitor.sample
+    let ls = liveState
+    ls.chargeLimitAvailable = monitor.chargeLimitAvailable
+    ls.chargeLimitOn = monitor.chargeLimit
+    ls.chargeLimitHeld = s.battery.held
+    ls.chargePath = s.battery.path
+    ls.keyboardLinkFailed = s.keyboardLinkFailed
+    ls.powerState = s.powerState
+
+    ls.gpuValid = s.gpu.have
+    ls.gpuMhz = s.gpu.mhz
+    ls.gpuLevel = Int32(s.gpu.lvl)
+    ls.gpuCapMhz = s.gpu.capMhz
+    ls.gpuWhy = s.gpu.why
+    ls.gpuTempValid = s.gpu.have
+    ls.gpuTempC = s.gpu.have ? s.gpu.rawDC / 10.0 : 0.0
+    if let skin = s.skinMC {
+      ls.skinTempValid = true
+      ls.skinTempC = skin / 1000.0
+    } else {
+      ls.skinTempValid = false
+    }
+    if let batt = s.battMC {
+      ls.battTempValid = true
+      ls.battTempC = batt / 1000.0
+    } else {
+      ls.battTempValid = false
+    }
+    if let d = details, d.displayRefreshHz >= 1.0 {
+      ls.displayRefreshValid = true
+      ls.displayRefreshHz = d.displayRefreshHz
+    } else {
+      ls.displayRefreshValid = false
+    }
+
+    ls.clusterSummaries = s.clusters.map { c in
+      "c\(c.id) \(MenuLabel.ghz(c.nowMhz ?? 0))"
+    }
+    if s.clusters.count >= 2 {
+      // SM8750: c0 is Perf (6-core), c1 is Prime (2-core).
+      ls.cpuPerfSummary = s.clusters[0].nowMhz.map { String(format: "%.0f MHz", $0) }
+      ls.cpuPrimeSummary = s.clusters[1].nowMhz.map { String(format: "%.0f MHz", $0) }
+    } else if let first = s.clusters.first?.nowMhz {
+      ls.cpuPerfSummary = String(format: "%.0f MHz", first)
+      ls.cpuPrimeSummary = nil
+    } else {
+      ls.cpuPerfSummary = nil
+      ls.cpuPrimeSummary = nil
+    }
+    ls.policyText = s.policy.isEmpty ? nil : s.policy
+
+    ls.torchAvailable = torchService != 0 && torchLevelMa >= 0
+    ls.torchLevelMa = torchLevelMa > 0 ? torchLevelMa : 0
+
+    ls.directMetalInstalled = metalPack.installed
+    ls.directMetalVersion = metalPack.version
+    ls.directMetalDetail = metalPack.detail
+    ls.directInferInstalled = inferPack.installed
+    ls.directInferVersion = inferPack.version
+    ls.directInferDetail = inferPack.detail
+
+    ls.updateAvailableText = tabletUpdate.state.available
+    ls.updateFailureText = tabletUpdate.state.failure
+    ls.bootflagSummary = lastBootflagSummary
   }
 
   static func merge(_ s: Sample, into d: inout ErhaiPanelDetails, power: inout ErhaiPowerSample) {
@@ -87,90 +263,24 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
 
 private struct PianoHistory: View {
   let model: MonitorModel
-  @AppStorage("showCPU") private var showCPU = true
-  @AppStorage("showGPU") private var showGPU = true
-  @AppStorage("showTemp") private var showTemp = true
-  @AppStorage("showPower") private var showPower = true
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      if model.sample.keyboardLinkFailed {
-        Label("键盘连接失败 / keyboard link failed", systemImage: "exclamationmark.triangle")
-      }
-      if model.sample.clusters.isEmpty && !model.sample.gpu.have {
-        Text("no piano data on this machine")
-          .font(.caption).foregroundStyle(.secondary)
-      }
-      Section {
-        if showCPU {
-          Row(title: "CPU",
-              value: model.sample.clusters.isEmpty
-                ? "n/a"
-                : model.sample.clusters.map { "c\($0.id) \(MenuLabel.ghz($0.nowMhz ?? 0))" }
-                  .joined(separator: "  "),
-              history: model.history, metric: \.cpuMhz, unit: "MHz")
-          if let ps = model.sample.powerState {
-            Text("power_state \(ps)").font(.caption2).foregroundStyle(.secondary)
-          }
-        }
-        if showGPU {
-          Row(title: "GPU",
-              value: model.sample.gpu.have
-                ? String(format: "%.0f MHz  L%.0f  cap %.0f  %@", model.sample.gpu.mhz,
-                         model.sample.gpu.lvl, model.sample.gpu.capMhz,
-                         model.sample.gpu.why.isEmpty ? "-" : model.sample.gpu.why)
-                : "n/a",
-              history: model.history, metric: \.gpuMhz, unit: "MHz")
-        }
-        if showTemp {
-          let skin = model.sample.skinMC.map { $0 / 1000.0 }
-          let gpuRaw = model.sample.gpu.have ? model.sample.gpu.rawDC / 10.0 : nil
-          let batt = model.sample.battMC.map { $0 / 1000.0 }
-          Row(title: "Temps",
-              value: String(format: "skin %@  GPU %@  batt %@",
-                            tempStr(skin), tempStr(gpuRaw), tempStr(batt)),
-              history: model.history, metric: \.skinC, unit: "°C")
-        }
-        if showPower {
-          let b = model.sample.battery
-          VStack(alignment: .leading, spacing: 2) {
-            Text("充电器输入 / Input").font(.caption).bold()
-            Text(b.inputDetail)
-            Text("电池 / Battery").font(.caption).bold()
-            Text(b.batteryDetail)
-            if !b.details.isEmpty { Text(b.details) }
-            if let last = b.lastCharge {
-              Text("上次充电 / Last charge").font(.caption).bold()
-              Text(last)
-            }
-          }
-          .font(.system(size: 11, design: .monospaced))
-          .fixedSize(horizontal: false, vertical: true)
-          Row(title: "系统功耗 / System", value: b.systemDetail,
-              history: model.history, metric: \.watts, unit: "W")
-          if model.chargeLimitAvailable {
-            Toggle("80% 充电上限与旁路 / 80% Charge Limit", isOn: Binding(
-              get: { model.chargeLimit },
-              set: { model.setChargeLimit($0) }
-            ))
-            .font(.caption)
-          }
-        }
-      }
-      if !model.sample.policy.isEmpty {
-        Divider()
-        Text(model.sample.policy)
-          .font(.system(size: 9, design: .monospaced))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+    VStack(alignment: .leading, spacing: 8) {
+      Row(title: "CPU 5 分钟趋势",
+          value: model.sample.clusters.isEmpty
+            ? "—"
+            : model.sample.clusters.map { "c\($0.id) \(MenuLabel.ghz($0.nowMhz ?? 0))" }.joined(separator: "  "),
+          history: model.history, metric: \.cpuMhz, unit: "MHz")
+      Row(title: "GPU 5 分钟趋势",
+          value: model.sample.gpu.have ? String(format: "%.0f MHz", model.sample.gpu.mhz) : "—",
+          history: model.history, metric: \.gpuMhz, unit: "MHz")
+      Row(title: "系统功耗 5 分钟趋势",
+          value: model.sample.battery.systemDetail,
+          history: model.history, metric: \.watts, unit: "W")
     }
     .frame(width: CGFloat(kInnerWidth - 2 * kInset), alignment: .leading)
     .fixedSize(horizontal: false, vertical: true)
   }
-
-  private func tempStr(_ v: Double?) -> String { v.map { String(format: "%.1f°C", $0) } ?? "-" }
-
 }
 
 struct Row: View {
@@ -183,14 +293,13 @@ struct Row: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       HStack {
-        Text(title).font(.caption).bold()
+        Text(title).font(.caption2).bold()
         Spacer()
-        Text(value).font(.system(size: 11, design: .monospaced))
+        Text(value).font(.system(size: 10, design: .monospaced))
       }
       Sparkline(history: history, metric: metric)
-        .frame(height: 28)
+        .frame(height: 22)
         .background(.quinary, in: RoundedRectangle(cornerRadius: 4))
-      Text("5 min · \(unit)").font(.caption2).foregroundStyle(.secondary)
     }
   }
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Local macOS packs only. Keep in sync with package.check_pack and enhancement.py.
+# Local or HTTPS release-hosted macOS packs. Keep in sync with package.check_pack and enhancement.py.
 set -eu
 umask 022
 export LC_ALL=C COPYFILE_DISABLE=1
@@ -35,21 +35,37 @@ case $name in
     directinfer) key=piano_ane_control ;;
     *) die 'expected --pack directmetal or directinfer' ;;
 esac
-[ -n "$place" ] || die '--pack requires --from DIR, ARCHIVE or MANIFEST'
-case $place in /*) ;; *) place=./$place ;; esac
-selected=
-if [ -d "$place" ]; then
-    place=$place/$name.manifest.json
-else
-    case $place in
-        *.tar.gz|*.tar.zst) selected=${place##*/}; place=${place%/*}/$name.manifest.json ;;
+remote=0 base_url='' selected=
+if [ -z "$place" ]; then
+    remote=1
+    case $name in
+        directmetal) base_url=${PIANO_DIRECTMETAL_RELEASE_URL:-https://github.com/lenzhang/DirectMetal/releases/latest/download} ;;
+        directinfer) base_url=${PIANO_DIRECTINFER_RELEASE_URL:-https://github.com/lenzhang/DirectInfer/releases/latest/download} ;;
     esac
+    base_url=${base_url%/}
+    printf '%s\n' "$base_url" | grep -Eq '^https://[^[:space:]/]+(/[^[:space:]]*)?$' ||
+        die "refusing non-HTTPS or invalid pack release URL: $base_url"
+else
+    case $place in /*) ;; *) place=./$place ;; esac
+    if [ -d "$place" ]; then
+        place=$place/$name.manifest.json
+    else
+        case $place in
+            *.tar.gz|*.tar.zst) selected=${place##*/}; place=${place%/*}/$name.manifest.json ;;
+        esac
+    fi
 fi
 
 # Only private snapshots are parsed or extracted, even on a writable shared volume.
 sha() {
     sum=$(/usr/bin/openssl dgst -sha256 -r < "$1") || return 1
     printf '%s\n' "${sum%% *}"
+}
+
+download() {
+    # Require HTTPS for the initial request and every redirect (e.g. GitHub release assets CDN).
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 15 --max-time 300 -o "$2" "$1" ||
+        die "failed to download $3 from $1"
 }
 
 field() {
@@ -138,8 +154,12 @@ check_manifest() {
 
 unpack() {
     archive=$tmp/$filename
-    [ -f "${place%/*}/$filename" ] || die 'missing pack archive'
-    cat "${place%/*}/$filename" > "$archive"
+    if [ "$remote" = 1 ]; then
+        download "$base_url/$filename" "$archive" "$name archive"
+    else
+        [ -f "${place%/*}/$filename" ] || die 'missing pack archive'
+        cat "${place%/*}/$filename" > "$archive"
+    fi
     [ "$(sha "$archive")" = "$archive_sha" ] || die 'archive SHA-256 mismatch'
     # bsdtar auto-detects several other archive filters. Only accept the declared one.
     magic=$(od -An -tx1 -N4 "$archive" | tr -d ' ')
@@ -360,8 +380,12 @@ tmp=$(mktemp -d)
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 manifest=$tmp/manifest.json
-[ -f "$place" ] || die 'missing pack manifest'
-cat "$place" > "$manifest"
+if [ "$remote" = 1 ]; then
+    download "$base_url/$name.manifest.json" "$manifest" "$name manifest"
+else
+    [ -f "$place" ] || die 'missing pack manifest'
+    cat "$place" > "$manifest"
+fi
 if [ -n "$pin" ]; then
     [ "$(sha "$manifest")" = "$pin" ] || die 'manifest SHA-256 mismatch'
 fi

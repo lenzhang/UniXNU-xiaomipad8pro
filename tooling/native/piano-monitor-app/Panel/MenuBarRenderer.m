@@ -12,9 +12,11 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetDualColWidth = 64.0;
 
-// What the power item shows: the charger's input while plugged in, else the system's draw.
+// What the power item shows: signed battery flow (+/-/0.0 W) on battery-equipped tablets, else system draw.
 static NSString *barPower(ErhaiPowerSample power) {
-    return power.valid ? ErhaiWatts(power.online ? power.inputW : power.loadW) : @"--";
+    if (!power.valid) return @"--";
+    if (power.batteryInstalled) return ErhaiSignedWatts(power.batteryW);
+    return ErhaiWatts(power.loadW > 0.0 ? power.loadW : power.inputW);
 }
 
 static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {
@@ -61,7 +63,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     NSDictionary *attrs = @{ NSFontAttributeName: _barFont };
     _pctW = ceil([@"99%" sizeWithAttributes:attrs].width);
     _netW = ceil([@"0.0 MB/s" sizeWithAttributes:attrs].width);
-    _powerW = ceil([@"9.9 W" sizeWithAttributes:attrs].width);
+    _powerW = ceil([@"+88.8 W" sizeWithAttributes:attrs].width);
     _lineH = [@"99%" sizeWithAttributes:attrs].height;
     return self;
 }

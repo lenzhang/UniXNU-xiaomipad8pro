@@ -109,5 +109,42 @@ struct Actions {
     let refused = await TabletUpdate(read: { offered }, send: { BootFlagReply(ok: false, error: "no home server") }).install()
     precondition(refused == "no home server")
     print("PASS update offered, accepted, refused")
+
+    // One-click bootflag=11 online upgrade pre-checks, verification, and CoreServices restart path.
+    var restarts = 0
+    var maintSeen: [String] = []
+    var maintByte = 0
+    var maintBfStatus = 0
+    var maintOk = true
+    var maintEntry: Bool? = nil
+    let maintSend: (String, String?) -> BootFlagReply = { op, value in
+      maintSeen.append(value ?? op)
+      return BootFlagReply(ok: maintOk, error: maintOk ? "" : "daemon offline", bootflag: maintByte, bfstatus: maintBfStatus)
+    }
+    let maintBoot = PanelBoot(probe: probe, request: maintSend, maintEntryPresent: { maintEntry },
+                              restartAE: { restarts += 1; return noErr })
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 25, hasBattery: true, onAC: false)?.contains("30%") == true)
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 20, hasBattery: true, onAC: true) == nil)
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 30, hasBattery: true, onAC: false) == nil)
+    maintOk = false
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 80, hasBattery: true, onAC: false)?.contains("install.sh") == true)
+    maintOk = true; maintByte = -1
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 80, hasBattery: true, onAC: false)?.contains("PS_BF_READ_FAILED") == true)
+    maintByte = 0; maintEntry = false
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 80, hasBattery: true, onAC: false)?.contains("maint-linux") == true)
+    maintEntry = true
+    precondition(maintBoot.checkMaintUpgradeReady(batteryPercent: 80, hasBattery: true, onAC: false) == nil)
+
+    // Refused bootflag=11 never triggers restart.
+    for code in [2, 3, 4, 6] {
+      maintSeen = []; maintBfStatus = code; maintByte = 0; restarts = 0
+      precondition(maintBoot.performMaintUpgrade()?.contains("install.sh") == true)
+      precondition(maintSeen == ["11"] && restarts == 0)
+    }
+    // Successful bootflag=11 verifies 0xB0 and invokes kAERestart closure exactly once.
+    maintSeen = []; maintBfStatus = 0; maintByte = 0xB0; restarts = 0
+    precondition(maintBoot.performMaintUpgrade() == nil)
+    precondition(maintSeen == ["11"] && restarts == 1)
+    print("PASS bootflag=11 online upgrade precheck, refusal, verify, restart")
   }
 }

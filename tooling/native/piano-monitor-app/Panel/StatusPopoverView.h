@@ -30,6 +30,47 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<ErhaiControl *> *controls;
 @end
 
+// Live Piano-specific state fed into the Control Center popover.
+@interface PianoLiveState : NSObject
+@property (nonatomic) BOOL chargeLimitAvailable;
+@property (nonatomic) BOOL chargeLimitOn;
+@property (nonatomic) BOOL chargeLimitHeld;
+@property (nonatomic, copy, nullable) NSString *chargePath;
+@property (nonatomic) BOOL keyboardLinkFailed;
+@property (nonatomic, copy, nullable) NSString *powerState;
+@property (nonatomic) BOOL gpuValid;
+@property (nonatomic) double gpuMhz;
+@property (nonatomic) int gpuLevel;
+@property (nonatomic) double gpuCapMhz;
+@property (nonatomic, copy, nullable) NSString *gpuWhy;
+@property (nonatomic) BOOL gpuTempValid;
+@property (nonatomic) double gpuTempC;
+@property (nonatomic) BOOL skinTempValid;
+@property (nonatomic) double skinTempC;
+@property (nonatomic) BOOL battTempValid;
+@property (nonatomic) double battTempC;
+@property (nonatomic) BOOL displayRefreshValid;
+@property (nonatomic) double displayRefreshHz;
+@property (nonatomic, copy) NSArray<NSString *> *clusterSummaries;
+@property (nonatomic, copy, nullable) NSString *cpuPrimeSummary;
+@property (nonatomic, copy, nullable) NSString *cpuPerfSummary;
+@property (nonatomic, copy, nullable) NSString *policyText;
+@property (nonatomic) BOOL torchAvailable;
+@property (nonatomic) int torchLevelMa;
+@property (nonatomic) BOOL directMetalInstalled;
+@property (nonatomic, copy, nullable) NSString *directMetalVersion;
+@property (nonatomic, copy, nullable) NSString *directMetalDetail;
+@property (nonatomic) BOOL directInferInstalled;
+@property (nonatomic, copy, nullable) NSString *directInferVersion;
+@property (nonatomic, copy, nullable) NSString *directInferDetail;
+@property (nonatomic, copy, nullable) NSString *updateAvailableText;
+@property (nonatomic, copy, nullable) NSString *updateFailureText;
+@property (nonatomic, copy, nullable) NSString *bootflagSummary;
+@end
+
+// Strips serial numbers, UUIDs, IPv4/IPv6 addresses, MAC addresses, SSIDs and home paths.
+NSString *ErhaiRedactDiagnostics(NSString *raw);
+
 // The panel reads the preferences from the store and asks its delegate to change them.
 @protocol ErhaiStatusPopoverDelegate <NSObject>
 - (void)popoverDidChangePrefs:(ErhaiPrefs)prefs;
@@ -42,6 +83,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)popoverRequestBoot:(ErhaiBootTarget *)target;
 - (void)popoverRequestCancelPendingBoot;
 - (void)popoverNeedsDetails;
+@optional
+- (void)popoverRequestToggleChargeLimit:(BOOL)enabled;
+- (void)popoverRequestSetTorchLevel:(int)milliamps;
+- (void)popoverRequestMaintUpgrade;
+- (void)popoverRequestCheckUpdates;
+- (void)popoverRequestOpenURL:(NSURL *)url;
 @end
 
 @interface ErhaiStatusPopoverController : NSViewController
@@ -49,11 +96,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<ErhaiStatusPopoverDelegate> delegate;
 @property (nonatomic, weak, nullable) NSPopover *owningPopover;
 @property (nonatomic, assign, getter=isCustomizeMode) BOOL customizeMode;
-// Whether all parameters show now; the preference only sets it at launch.
+// Whether all parameters / professional telemetry drawer show now.
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL launchAtLogin;
-@property (nonatomic, strong, nullable) NSView *historyView;   // with the details
-@property (nonatomic, strong, nullable) NSView *actionsView;   // always
+@property (nonatomic, strong, nullable) NSView *historyView;   // shown inside telemetry drawer when expanded
+@property (nonatomic, strong, nullable) NSView *actionsView;   // optional legacy slot (nil on Piano Monitor)
 @property (nonatomic, copy, nullable) NSString *bootStatus;
 
 - (instancetype)initWithModel:(ErhaiPanelModel *)model store:(ErhaiPrefStore *)store;
@@ -78,11 +125,13 @@ NS_ASSUME_NONNULL_BEGIN
                 power:(ErhaiPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState;
 
+- (void)updatePianoState:(PianoLiveState *)state;
+
 - (void)updateControls;
 
 - (void)updateBootTargets:(NSArray<ErhaiBootTarget *> *)targets pendingLabel:(nullable NSString *)pendingLabel;
 
-// A newer release of the platform shows on the version pill; of the app, as a dot on the More button.
+// A newer release of the platform shows on the version pill; of the app, as a dot on the gear button.
 - (void)updatePlatformRelease:(ErhaiUpdateState)state latestVersion:(nullable NSString *)latestVersion;
 - (void)setToolUpdateAvailable:(BOOL)available;
 

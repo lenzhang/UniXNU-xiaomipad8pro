@@ -1,18 +1,37 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Apple Control Center–style Bento popover implementation for ErhaiStatus.
+// Apple Control Center–style popover for Piano Monitor (Xiaomi Pad 8 Pro).
+// Three-tier progressive disclosure:
+//   1. Minimal header + conditional alert/update banner + 2x2 quick control tiles
+//   2. Two human-readable health cards (Power & Battery with signed wattage, Performance & Thermal) + 1-click Next Boot strip
+//   3. Collapsible drawers (default collapsed): Updates & Packs, Pro Telemetry (with redacted diagnostics copy), Brand & Copyright
 #import "StatusPopoverView.h"
 #import "StatusFormat.h"
+#import "PanelLayout.h"
 #include <math.h>
 #include <string.h>
 
-#pragma mark - Style
+#pragma mark - Constants & Style
 
-#import "PanelLayout.h"
-static const CGFloat kCardRadius = 12.0;
-static const CGFloat kButtonRadius = 8.0;
+static const CGFloat kCardRadius = 13.0;
+static const CGFloat kButtonRadius = 9.0;
 static const CGFloat kPillRadius = 6.0;
 static const CGFloat kIconRadius = 9.0;
-static const CGFloat kTrackRadius = 4.5;
+static const CGFloat kTileHeightCC = 48.0;
+static const CGFloat kTorchBarHeight = 24.0;
+static const CGFloat kBootStripHeight = 62.0;
+static const CGFloat kBootStripPendingHeight = 86.0;
+static const CGFloat kDrawerToggleHeight = 30.0;
+static const CGFloat kBrandBarHeight = 30.0;
+static NSString *const kRepoURLString = @"https://github.com/lenzhang/UniXNU-xiaomipad8pro";
+static NSString *const kPackMetalCmd = @"sudo piano-update install --pack directmetal";
+static NSString *const kPackInferCmd = @"sudo piano-update install --pack directinfer";
+
+typedef NS_ENUM(NSInteger, ErhaiDrawerMode) {
+    ErhaiDrawerNone = 0,
+    ErhaiDrawerPacks,
+    ErhaiDrawerTelemetry,
+    ErhaiDrawerAbout,
+};
 
 static NSFont *textFont(CGFloat size, NSFontWeight weight) {
     return [NSFont systemFontOfSize:size weight:weight];
@@ -22,12 +41,13 @@ static NSFont *digitFont(CGFloat size, NSFontWeight weight) {
     return [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
 }
 
-static NSFont *titleFont(void) { return textFont(11.5, NSFontWeightMedium); }
+static NSFont *monoFont(CGFloat size, NSFontWeight weight) {
+    return [NSFont monospacedSystemFontOfSize:size weight:weight];
+}
+
 static NSFont *sectionFont(void) { return textFont(11.5, NSFontWeightSemibold); }
 static NSFont *bodyFont(void) { return textFont(11.5, NSFontWeightRegular); }
-static NSFont *pillFont(void) { return textFont(10.5, NSFontWeightMedium); }
 static NSFont *captionFont(void) { return textFont(10.0, NSFontWeightRegular); }
-static NSFont *footerFont(void) { return digitFont(10.5, NSFontWeightRegular); }
 
 static NSColor *dynamicColor(NSColor *light, NSColor *dark) {
     return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
@@ -41,37 +61,72 @@ static NSColor *cardFill(BOOL hovered) {
     static NSColor *normal, *hover;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        normal = dynamicColor([NSColor colorWithWhite:1.0 alpha:0.62], [NSColor colorWithWhite:1.0 alpha:0.065]);
-        hover = dynamicColor([NSColor colorWithWhite:1.0 alpha:0.76], [NSColor colorWithWhite:1.0 alpha:0.095]);
+        normal = dynamicColor([NSColor colorWithWhite:1.0 alpha:0.70], [NSColor colorWithWhite:1.0 alpha:0.07]);
+        hover = dynamicColor([NSColor colorWithWhite:1.0 alpha:0.88], [NSColor colorWithWhite:1.0 alpha:0.11]);
     });
     return hovered ? hover : normal;
+}
+
+static NSColor *drawerFill(void) {
+    static NSColor *color;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        color = dynamicColor([NSColor colorWithWhite:1.0 alpha:0.88], [NSColor colorWithWhite:1.0 alpha:0.095]);
+    });
+    return color;
 }
 
 static NSColor *trackColor(void) {
     static NSColor *color;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        color = dynamicColor([NSColor colorWithWhite:0.0 alpha:0.075], [NSColor colorWithWhite:1.0 alpha:0.09]);
+        color = dynamicColor([NSColor colorWithWhite:0.0 alpha:0.08], [NSColor colorWithWhite:1.0 alpha:0.12]);
     });
     return color;
 }
 
-static NSColor *fastChargeColor(void) {
-    static NSColor *color;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ color = dynamicColor([NSColor systemTealColor], [NSColor systemMintColor]); });
-    return color;
-}
-
 static NSColor *hairlineColor(void) {
-    return [[NSColor separatorColor] colorWithAlphaComponent:0.45];
+    return dynamicColor([NSColor colorWithWhite:0.0 alpha:0.08], [NSColor colorWithWhite:1.0 alpha:0.12]);
 }
 
-static NSColor *levelColor(int level) {
-    if (level >= 4) return [NSColor systemRedColor];
-    if (level >= 2) return [NSColor systemOrangeColor];
-    if (level >= 1) return [NSColor systemYellowColor];
-    return [NSColor systemGreenColor];
+static NSColor *softGreenBg(void) {
+    return dynamicColor([NSColor colorWithRed:0.09 green:0.53 blue:0.29 alpha:0.14],
+                        [NSColor colorWithRed:0.22 green:0.81 blue:0.49 alpha:0.20]);
+}
+static NSColor *softGreenFg(void) {
+    return dynamicColor([NSColor colorWithRed:0.07 green:0.43 blue:0.24 alpha:1.0],
+                        [NSColor colorWithRed:0.35 green:0.89 blue:0.58 alpha:1.0]);
+}
+
+static NSColor *softBlueBg(void) {
+    return dynamicColor([NSColor colorWithRed:0.0 green:0.44 blue:0.89 alpha:0.13],
+                        [NSColor colorWithRed:0.23 green:0.61 blue:1.0 alpha:0.22]);
+}
+static NSColor *softBlueFg(void) {
+    return dynamicColor([NSColor colorWithRed:0.0 green:0.35 blue:0.69 alpha:1.0],
+                        [NSColor colorWithRed:0.46 green:0.75 blue:1.0 alpha:1.0]);
+}
+
+static NSColor *softAmberBg(void) {
+    return dynamicColor([NSColor colorWithRed:0.75 green:0.38 blue:0.0 alpha:0.13],
+                        [NSColor colorWithRed:0.97 green:0.68 blue:0.27 alpha:0.22]);
+}
+static NSColor *softAmberFg(void) {
+    return dynamicColor([NSColor colorWithRed:0.61 green:0.30 blue:0.0 alpha:1.0],
+                        [NSColor colorWithRed:0.99 green:0.77 blue:0.40 alpha:1.0]);
+}
+
+static NSColor *softRedBg(void) {
+    return dynamicColor([NSColor colorWithRed:0.81 green:0.18 blue:0.17 alpha:0.13],
+                        [NSColor colorWithRed:1.0 green:0.42 blue:0.40 alpha:0.22]);
+}
+static NSColor *softRedFg(void) {
+    return dynamicColor([NSColor colorWithRed:0.71 green:0.14 blue:0.13 alpha:1.0],
+                        [NSColor colorWithRed:1.0 green:0.56 blue:0.54 alpha:1.0]);
+}
+
+static NSColor *xhsRed(void) {
+    return [NSColor colorWithRed:1.0 green:0.141 blue:0.259 alpha:1.0]; // #FF2442
 }
 
 static int thermalLevel(NSProcessInfoThermalState state) {
@@ -84,25 +139,39 @@ static int thermalLevel(NSProcessInfoThermalState state) {
     return 0;
 }
 
-static NSString *thermalText(NSProcessInfoThermalState state) {
-    switch (state) {
-        case NSProcessInfoThermalStateNominal: return L(@"thermal.nominal");
-        case NSProcessInfoThermalStateFair: return L(@"thermal.fair");
-        case NSProcessInfoThermalStateSerious: return L(@"thermal.serious");
-        case NSProcessInfoThermalStateCritical: return L(@"thermal.critical");
-    }
-    return L(@"thermal.nominal");
-}
-
-// kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical.
-static int pressureLevel(int level) {
-    return level >= 4 ? 4 : (level >= 2 ? 2 : 0);
-}
-
 static NSString *pressureText(int level) {
     if (level >= 4) return L(@"mem.pressure.critical");
     if (level >= 2) return L(@"mem.pressure.warn");
     return L(@"mem.pressure.normal");
+}
+
+#pragma mark - Redaction Helper
+
+NSString *ErhaiRedactDiagnostics(NSString *raw) {
+    if (!raw.length) return @"";
+    NSMutableString *out = [raw mutableCopy];
+    NSArray<NSArray<NSString *> *> *rules = @[
+        // Serial numbers / SN lines
+        @[@"(?im)^(\\s*(?:serial(?:\\s*number)?|ioplatformserialnumber|sn)\\s*[:=]\\s*).*$", @"$1<redacted>"],
+        // Wi-Fi SSID lines
+        @[@"(?i)(\\b(?:ssid|wifi[_\\s]?name)\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)", @"$1<redacted>"],
+        // UUIDs
+        @[@"\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b", @"<uuid>"],
+        // MAC addresses
+        @[@"\\b(?:[0-9A-Fa-f]{2}[:\\-]){5}[0-9A-Fa-f]{2}\\b", @"<mac>"],
+        // IPv4 addresses
+        @[@"\\b(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}\\b", @"<ip>"],
+        // IPv6 addresses (full, compressed with '::', and optional zone id like %en0)
+        @[@"(?<![A-Za-z0-9_:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9_]+)?(?![A-Za-z0-9_:])", @"<ipv6>"],
+        @[@"(?<![A-Za-z0-9_:])(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?(?:%[A-Za-z0-9_]+)?(?![A-Za-z0-9_:])", @"<ipv6>"],
+        // Home directory usernames
+        @[@"/Users/[^/\\s]+", @"/Users/<redacted>"],
+    ];
+    for (NSArray<NSString *> *rule in rules) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:rule[0] options:0 error:nil];
+        if (re) [re replaceMatchesInString:out options:0 range:NSMakeRange(0, out.length) withTemplate:rule[1]];
+    }
+    return out;
 }
 
 #pragma mark - Helpers
@@ -116,15 +185,22 @@ static NSTextField *makeLabel(NSFont *font, NSColor *color, NSTextAlignment alig
     return lbl;
 }
 
-// Sets the text only when it changed; returns whether it did.
+static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTextAlignment align, NSRect frame) {
+    NSTextField *label = makeLabel(font, color, align);
+    label.frame = frame;
+    [parent addSubview:label];
+    return label;
+}
+
 static BOOL setText(NSTextField *label, NSString *text) {
-    if ([label.stringValue isEqualToString:text]) return NO;
-    label.stringValue = text;
+    NSString *safe = text ?: @"";
+    if ([label.stringValue isEqualToString:safe]) return NO;
+    label.stringValue = safe;
     return YES;
 }
 
-// The width a label needs to show text untruncated (the cell insets its text by 2 points on each side).
 static CGFloat labelWidth(NSTextField *label, NSString *text) {
+    if (!text.length) return 0.0;
     return ceil([text sizeWithAttributes:@{ NSFontAttributeName: label.font }].width) + 4.0;
 }
 
@@ -135,7 +211,6 @@ static NSImage *symbolImage(NSString *name, CGFloat ptSize, NSFontWeight weight)
     return img;
 }
 
-// The image view remembers its symbol in its identifier, so an unchanged symbol is not rebuilt every tick.
 static void setSymbol(NSImageView *view, NSString *name, CGFloat ptSize) {
     if ([view.identifier isEqualToString:name]) return;
     view.identifier = name;
@@ -150,6 +225,12 @@ static NSImageView *makeSymbolView(NSString *name, CGFloat ptSize, NSColor *tint
     return iv;
 }
 
+static NSImage *loadBundlePNG(NSString *name) {
+    NSString *path = [[NSBundle mainBundle] pathForResource:name ofType:@"png"];
+    if (path) return [[NSImage alloc] initWithContentsOfFile:path];
+    return nil;
+}
+
 static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
     CGContextSaveGState(ctx);
@@ -162,45 +243,55 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     CGContextRestoreGState(ctx);
 }
 
+#pragma mark - Model Classes
+
+@implementation PianoLiveState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _clusterSummaries = @[];
+        _torchLevelMa = 0;
+    }
+    return self;
+}
+@end
+
+@implementation ErhaiPanelModel
++ (instancetype)modelWithProfile:(ErhaiProfile *)profile
+                         metrics:(ErhaiMetricsCollector *)metrics
+                        controls:(NSArray<ErhaiControl *> *)controls {
+    ErhaiPanelModel *m = [[ErhaiPanelModel alloc] init];
+    ErhaiPowerSample power = [metrics readPowerFull:NO];
+    m.deviceName = metrics.machineName;
+    m.deviceSymbol = profile.deviceSymbol ?: (power.valid && power.batteryInstalled ? @"ipad.landscape"
+                                                                                      : @"desktopcomputer");
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    m.macOSLabel = v.patchVersion
+        ? [NSString stringWithFormat:@"macOS %ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion]
+        : [NSString stringWithFormat:@"macOS %ld.%ld", (long)v.majorVersion, (long)v.minorVersion];
+    m.platformVersion = profile.platformVersion;
+    m.platformCommit = profile.platformCommit;
+    m.author = profile.platformAuthor ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"ErhaiStatusAuthor"];
+    m.clusterNames = metrics.clusterNames;
+    m.gpuName = metrics.gpuName;
+    m.kernelRelease = metrics.kernelRelease;
+    m.hasBootSwitch = profile.bootSwitch != nil;
+    m.showsLaunchAtLogin = !profile.managesApp;
+    m.controls = controls;
+    return m;
+}
+@end
+
 #pragma mark - Views
 
 @interface ErhaiFlippedView : NSView
 @end
-
 @implementation ErhaiFlippedView
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface ErhaiSquircleIconView : NSView
-@end
-
-@implementation ErhaiSquircleIconView
-
-- (instancetype)initWithFrame:(NSRect)frameRect symbolName:(NSString *)symbolName {
-    self = [super initWithFrame:frameRect];
-    if (!self) return nil;
-    NSImageView *symbol = makeSymbolView(symbolName, 15.5, [NSColor controlAccentColor]);
-    symbol.frame = NSInsetRect(self.bounds, 5.0, 5.0);
-    [self addSubview:symbol];
-    return self;
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:kIconRadius
-                                                      yRadius:kIconRadius];
-    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.16] setFill];
-    [p fill];
-    p.lineWidth = 0.5;
-    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.28] setStroke];
-    [p stroke];
-}
-
-@end
-
 @interface ErhaiHairlineView : NSView
 @end
-
 @implementation ErhaiHairlineView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -209,25 +300,68 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
 }
 @end
 
-@interface ErhaiDotView : NSView
-@property (nonatomic, strong) NSColor *dotColor;
+@interface ErhaiSquircleIconView : NSView
 @end
-
-@implementation ErhaiDotView
-- (void)setDotColor:(NSColor *)dotColor {
-    if ([_dotColor isEqual:dotColor]) return;
-    _dotColor = dotColor;
-    [self setNeedsDisplay:YES];
+@implementation ErhaiSquircleIconView
+- (instancetype)initWithFrame:(NSRect)frameRect symbolName:(NSString *)symbolName {
+    self = [super initWithFrame:frameRect];
+    if (!self) return nil;
+    NSImageView *symbol = makeSymbolView(symbolName, 16.0, [NSColor controlAccentColor]);
+    symbol.frame = NSInsetRect(self.bounds, 5.0, 5.0);
+    [self addSubview:symbol];
+    return self;
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    [_dotColor setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 0.5, 0.5)] fill];
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                      xRadius:kIconRadius yRadius:kIconRadius];
+    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.15] setFill];
+    [p fill];
+    p.lineWidth = 0.5;
+    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.28] setStroke];
+    [p stroke];
+}
+@end
+
+@interface ErhaiCircularImageView : NSView
+@property (nonatomic, strong, nullable) NSImage *image;
+@property (nonatomic, assign) BOOL circle;
+@property (nonatomic, assign) CGFloat cornerRadius;
+@property (nonatomic, assign) BOOL whiteBackdrop;
+@end
+
+@implementation ErhaiCircularImageView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    NSBezierPath *clip = _circle
+        ? [NSBezierPath bezierPathWithOvalInRect:b]
+        : [NSBezierPath bezierPathWithRoundedRect:b xRadius:_cornerRadius yRadius:_cornerRadius];
+    [NSGraphicsContext saveGraphicsState];
+    [clip addClip];
+    if (_whiteBackdrop) {
+        [[NSColor whiteColor] setFill];
+        NSRectFill(b);
+        NSRect inset = NSInsetRect(b, 3.0, 3.0);
+        if (_image) [_image drawInRect:inset fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    } else if (_image) {
+        [_image drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    } else {
+        [[[NSColor labelColor] colorWithAlphaComponent:0.08] setFill];
+        NSRectFill(b);
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    if (_whiteBackdrop || _circle) {
+        clip.lineWidth = 0.75;
+        [hairlineColor() setStroke];
+        [clip stroke];
+    }
 }
 @end
 
 @interface ErhaiBentoCardView : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
+@property (nonatomic, assign) BOOL drawerStyle;
 @end
 
 @implementation ErhaiBentoCardView {
@@ -235,67 +369,53 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     BOOL _hovered;
     BOOL _pressed;
 }
-
 - (BOOL)isFlipped { return YES; }
-
 - (NSView *)hitTest:(NSPoint)point {
     NSView *hit = [super hitTest:point];
     return hit && self.onClick ? self : hit;
 }
-
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_trackingArea) [self removeTrackingArea:_trackingArea];
     if (!self.onClick) return;
-    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                 options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                   owner:self
+                                                userInfo:nil];
     [self addTrackingArea:_trackingArea];
 }
-
 - (void)setOnClick:(void (^)(void))onClick {
     _onClick = [onClick copy];
     [self updateTrackingAreas];
 }
-
-- (void)mouseEntered:(NSEvent *)event { (void)event; _hovered = YES; [self setNeedsDisplay:YES]; }
-- (void)mouseExited:(NSEvent *)event { (void)event; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
-
-- (void)mouseDown:(NSEvent *)event {
-    if (!self.onClick) {
-        [super mouseDown:event];
-        return;
-    }
+- (void)mouseEntered:(NSEvent *)e { (void)e; _hovered = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)e { (void)e; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!self.onClick) { [super mouseDown:e]; return; }
     _pressed = YES;
     [self setNeedsDisplay:YES];
 }
-
-- (void)mouseUp:(NSEvent *)event {
-    if (!self.onClick) {
-        [super mouseUp:event];
-        return;
-    }
+- (void)mouseUp:(NSEvent *)e {
+    if (!self.onClick) { [super mouseUp:e]; return; }
     BOOL wasPressed = _pressed;
     _pressed = NO;
-    _hovered = NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds);
+    _hovered = NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds);
     [self setNeedsDisplay:YES];
     if (wasPressed && _hovered) self.onClick();
 }
-
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:kCardRadius
-                                                         yRadius:kCardRadius];
-    [cardFill(_hovered || _pressed) setFill];
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                         xRadius:kCardRadius yRadius:kCardRadius];
+    [(_drawerStyle ? drawerFill() : cardFill(_hovered || _pressed)) setFill];
     [path fill];
     path.lineWidth = 0.5;
     [hairlineColor() setStroke];
     [path stroke];
 }
-
 @end
 
 @interface ErhaiCircleIconButton : NSView
-// A small accent dot at the top right, for news behind the button.
 @property (nonatomic, assign) BOOL badge;
 @property (nonatomic, copy, nullable) void (^onAction)(NSView *sender);
 @end
@@ -305,30 +425,27 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     BOOL _hovered;
     BOOL _pressed;
 }
-
 - (BOOL)isFlipped { return YES; }
-
 - (instancetype)initWithFrame:(NSRect)frame symbolName:(NSString *)symbolName pointSize:(CGFloat)ptSize {
     self = [super initWithFrame:frame];
     if (!self) return nil;
     NSImageView *icon = makeSymbolView(symbolName, ptSize, [NSColor secondaryLabelColor]);
-    icon.frame = NSInsetRect(self.bounds, 4.0, 4.0);
+    icon.frame = NSInsetRect(self.bounds, 5.0, 5.0);
     [self addSubview:icon];
     return self;
 }
-
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_tracking) [self removeTrackingArea:_tracking];
-    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                               owner:self
+                                            userInfo:nil];
     [self addTrackingArea:_tracking];
 }
-
 - (void)mouseEntered:(NSEvent *)e { (void)e; _hovered = YES; [self setNeedsDisplay:YES]; }
 - (void)mouseExited:(NSEvent *)e { (void)e; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
 - (void)mouseDown:(NSEvent *)e { (void)e; _pressed = YES; [self setNeedsDisplay:YES]; }
-
 - (void)mouseUp:(NSEvent *)e {
     BOOL wasPressed = _pressed;
     _pressed = NO;
@@ -336,29 +453,26 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     [self setNeedsDisplay:YES];
     if (wasPressed && _hovered && self.onAction) self.onAction(self);
 }
-
 - (void)setBadge:(BOOL)badge {
     if (_badge == badge) return;
     _badge = badge;
     [self setNeedsDisplay:YES];
 }
-
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:8.0 yRadius:8.0];
+    CGFloat alpha = _pressed ? 0.14 : (_hovered ? 0.10 : 0.055);
+    [[[NSColor labelColor] colorWithAlphaComponent:alpha] setFill];
+    [bg fill];
     if (_badge) {
-        [[NSColor controlAccentColor] setFill];
+        [[NSColor systemBlueColor] setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(self.bounds.size.width - 7.0, 1.0, 6.0, 6.0)] fill];
     }
-    if (!_hovered && !_pressed) return;
-    [[[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : 0.08)] setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 0.5, 0.5)] fill];
 }
-
 @end
 
-#pragma mark - Pills
+#pragma mark - Pills & Badges
 
-// Small pills label; buttons act.
 typedef NS_ENUM(NSInteger, ErhaiPillSize) {
     ErhaiPillSmall,
     ErhaiPillButton,
@@ -369,7 +483,13 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     ErhaiPillStyleCard,
     ErhaiPillStyleAccentSubtle,
     ErhaiPillStyleAccentSolid,
-    ErhaiPillStyleFastCharge,
+    ErhaiPillStyleGreenSoft,
+    ErhaiPillStyleBlueSoft,
+    ErhaiPillStyleAmberSoft,
+    ErhaiPillStyleRedSoft,
+    ErhaiPillStyleDarkActive,
+    ErhaiPillStyleWhiteOnBanner,
+    ErhaiPillStyleXHS,
     ErhaiPillStylePlain,
 };
 
@@ -377,9 +497,11 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, assign) ErhaiPillStyle style;
 @property (nonatomic, copy, nullable) NSString *symbolName;
+@property (nonatomic, assign) BOOL badgeDot;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) BOOL boldText;
+@property (nonatomic, copy, nullable) NSColor *customFg;
 @property (nonatomic, copy, nullable) void (^onAction)(void);
-// Plain style only: the accent color for the text.
-@property (nonatomic, assign) BOOL accentText;
 - (CGFloat)fittedWidth;
 @end
 
@@ -397,24 +519,37 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     self = [super initWithFrame:NSZeroRect];
     if (!self) return nil;
     BOOL small = size == ErhaiPillSmall;
-    _font = small ? pillFont() : textFont(11.5, style == ErhaiPillStyleAccentSolid ? NSFontWeightSemibold
-                                                                                   : NSFontWeightMedium);
-    _padding = small ? 6.0 : 7.0;
+    _font = small ? digitFont(10.5, NSFontWeightBold) : textFont(11.5, NSFontWeightSemibold);
+    _padding = small ? 7.0 : 8.0;
     _radius = small ? kPillRadius : kButtonRadius;
     _style = style;
     _text = @"";
+    _enabled = YES;
     return self;
 }
 
 - (void)setText:(NSString *)text {
-    if ([_text isEqualToString:text]) return;
-    _text = [text copy];
+    NSString *safe = text ?: @"";
+    if ([_text isEqualToString:safe]) return;
+    _text = [safe copy];
     [self setNeedsDisplay:YES];
 }
 
 - (void)setStyle:(ErhaiPillStyle)style {
     if (_style == style) return;
     _style = style;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setBadgeDot:(BOOL)badgeDot {
+    if (_badgeDot == badgeDot) return;
+    _badgeDot = badgeDot;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    if (_enabled == enabled) return;
+    _enabled = enabled;
     [self setNeedsDisplay:YES];
 }
 
@@ -425,20 +560,21 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     [self setNeedsDisplay:YES];
 }
 
-- (CGFloat)symbolWidth {
-    return _symbol ? _symbol.size.width + 3.5 : 0.0;
-}
+- (CGFloat)symbolWidth { return _symbol ? _symbol.size.width + 4.0 : 0.0; }
 
 - (CGFloat)fittedWidth {
-    return ceil([_text sizeWithAttributes:@{ NSFontAttributeName: _font }].width + [self symbolWidth] + 2.0 * _padding + 2.0);
+    NSFont *f = _boldText ? digitFont(_font.pointSize, NSFontWeightBold) : _font;
+    return ceil([_text sizeWithAttributes:@{ NSFontAttributeName: f }].width + [self symbolWidth] + 2.0 * _padding + 4.0);
 }
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_tracking) [self removeTrackingArea:_tracking];
     if (!self.onAction) return;
-    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                               owner:self
+                                            userInfo:nil];
     [self addTrackingArea:_tracking];
 }
 
@@ -449,21 +585,13 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 
 - (void)mouseEntered:(NSEvent *)e { (void)e; _hovered = YES; [self setNeedsDisplay:YES]; }
 - (void)mouseExited:(NSEvent *)e { (void)e; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
-
 - (void)mouseDown:(NSEvent *)e {
-    if (!_onAction) {
-        [super mouseDown:e];
-        return;
-    }
+    if (!_onAction || !_enabled) { [super mouseDown:e]; return; }
     _pressed = YES;
     [self setNeedsDisplay:YES];
 }
-
 - (void)mouseUp:(NSEvent *)e {
-    if (!_onAction) {
-        [super mouseUp:e];
-        return;
-    }
+    if (!_onAction || !_enabled) { [super mouseUp:e]; return; }
     BOOL wasPressed = _pressed;
     _pressed = NO;
     _hovered = NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds);
@@ -473,9 +601,12 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:_radius
-                                                      yRadius:_radius];
-    BOOL hi = _onAction && (_hovered || _pressed);
+    CGFloat radius = (_style == ErhaiPillStyleGreenSoft || _style == ErhaiPillStyleBlueSoft ||
+                      _style == ErhaiPillStyleAmberSoft || _style == ErhaiPillStyleRedSoft ||
+                      _style == ErhaiPillStyleXHS) ? self.bounds.size.height * 0.5 : _radius;
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                      xRadius:radius yRadius:radius];
+    BOOL hi = _enabled && _onAction && (_hovered || _pressed);
     NSColor *fill = nil, *stroke = nil, *fg = [NSColor labelColor];
     switch (_style) {
         case ErhaiPillStyleCard:
@@ -483,28 +614,50 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
             stroke = hairlineColor();
             break;
         case ErhaiPillStyleAccentSolid:
-            fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.82 : (hi ? 0.92 : 1.0))];
+            fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.80 : (hi ? 0.90 : 1.0))];
             fg = [NSColor whiteColor];
             break;
         case ErhaiPillStyleAccentSubtle:
-            fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.26 : (hi ? 0.20 : 0.13))];
-            stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
-            fg = [NSColor controlAccentColor];
+            fill = softBlueBg();
+            fg = softBlueFg();
             break;
-        case ErhaiPillStyleFastCharge:
-            fill = [fastChargeColor() colorWithAlphaComponent:0.16];
-            stroke = [fastChargeColor() colorWithAlphaComponent:0.34];
-            fg = fastChargeColor();
+        case ErhaiPillStyleGreenSoft:
+            fill = softGreenBg();
+            fg = softGreenFg();
+            break;
+        case ErhaiPillStyleBlueSoft:
+            fill = softBlueBg();
+            fg = softBlueFg();
+            break;
+        case ErhaiPillStyleAmberSoft:
+            fill = softAmberBg();
+            fg = softAmberFg();
+            break;
+        case ErhaiPillStyleRedSoft:
+            fill = softRedBg();
+            fg = softRedFg();
+            break;
+        case ErhaiPillStyleDarkActive:
+            fill = dynamicColor([NSColor colorWithRed:0.11 green:0.14 blue:0.19 alpha:1.0],
+                                [NSColor colorWithWhite:0.94 alpha:1.0]);
+            fg = dynamicColor([NSColor whiteColor], [NSColor colorWithWhite:0.08 alpha:1.0]);
+            break;
+        case ErhaiPillStyleWhiteOnBanner:
+            fill = [NSColor colorWithWhite:1.0 alpha:(_pressed ? 0.82 : (hi ? 0.94 : 1.0))];
+            fg = _customFg ?: [NSColor colorWithRed:0.0 green:0.33 blue:0.68 alpha:1.0];
+            break;
+        case ErhaiPillStyleXHS:
+            fill = xhsRed();
+            fg = [NSColor whiteColor];
             break;
         case ErhaiPillStylePlain:
-            fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.11 : 0.08))];
-            if (_accentText) fg = [NSColor controlAccentColor];
+            fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.11 : 0.065))];
             break;
         case ErhaiPillStyleNeutral:
-            fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.065))];
-            stroke = [[NSColor separatorColor] colorWithAlphaComponent:0.35];
+            fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.055))];
             break;
     }
+    if (!_enabled) fg = [fg colorWithAlphaComponent:0.42];
     [fill setFill];
     [p fill];
     if (stroke) {
@@ -513,15 +666,11 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
         [p stroke];
     }
 
-    static NSParagraphStyle *truncating;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-        ps.lineBreakMode = NSLineBreakByTruncatingTail;
-        truncating = ps;
-    });
-    NSDictionary *attrs = @{ NSFontAttributeName: _font, NSForegroundColorAttributeName: fg,
-                             NSParagraphStyleAttributeName: truncating };
+    NSFont *drawFont = _boldText ? digitFont(_font.pointSize, NSFontWeightBold) : _font;
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{ NSFontAttributeName: drawFont, NSForegroundColorAttributeName: fg,
+                             NSParagraphStyleAttributeName: ps };
     NSSize textSz = [_text sizeWithAttributes:attrs];
     CGFloat symW = [self symbolWidth];
     CGFloat availW = MAX(4.0, self.bounds.size.width - 2.0 * _padding);
@@ -534,154 +683,190 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     }
     [_text drawInRect:NSMakeRect(x, (self.bounds.size.height - textSz.height) * 0.5, textW, ceil(textSz.height))
        withAttributes:attrs];
-}
 
-@end
-
-#pragma mark - Sparkline
-
-@interface ErhaiSparklineView : NSView
-@property (nonatomic, strong) NSColor *primaryColor;
-@property (nonatomic, strong, nullable) NSColor *secondaryColor;
-- (void)setPrimary:(const double *)primary secondary:(nullable const double *)secondary count:(unsigned)count
-          maxScale:(double)maxScale;
-@end
-
-@implementation ErhaiSparklineView {
-    double _primary[kErhaiSparklineCap];
-    double _secondary[kErhaiSparklineCap];
-    unsigned _count;
-    BOOL _hasSecondary;
-    double _maxScale;
-}
-
-- (void)setPrimary:(const double *)primary secondary:(const double *)secondary count:(unsigned)count
-          maxScale:(double)maxScale {
-    _count = MIN(count, (unsigned)kErhaiSparklineCap);
-    _hasSecondary = secondary != NULL;
-    memcpy(_primary, primary, (size_t)_count * sizeof(double));
-    if (secondary) memcpy(_secondary, secondary, (size_t)_count * sizeof(double));
-    _maxScale = maxScale;
-    [self setNeedsDisplay:YES];
-}
-
-static void buildNormalizedPoints(const double *src, unsigned count, double maxScale, NSRect plotRect,
-                                  CGPoint outPts[kErhaiSparklineCap]) {
-    double lead = count > 0 ? src[0] : 0.0;
-    unsigned padCount = kErhaiSparklineCap - count;
-    for (unsigned i = 0; i < kErhaiSparklineCap; ++i) {
-        double v = i < padCount ? lead : src[i - padCount];
-        double norm = maxScale > 0.0 && isfinite(v) ? MAX(0.0, MIN(1.0, v / maxScale)) : 0.0;
-        CGFloat x = plotRect.origin.x + ((CGFloat)i / (CGFloat)(kErhaiSparklineCap - 1)) * plotRect.size.width;
-        outPts[i] = CGPointMake(x, plotRect.origin.y + (CGFloat)norm * plotRect.size.height);
+    if (_badgeDot) {
+        [[NSColor systemBlueColor] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(self.bounds.size.width - 10.0, 5.0, 6.0, 6.0)] fill];
     }
 }
+@end
 
-static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklineCap]) {
-    CGContextMoveToPoint(ctx, pts[0].x, pts[0].y);
-    for (unsigned i = 1; i + 1 < kErhaiSparklineCap; ++i) {
-        CGContextAddQuadCurveToPoint(ctx, pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) * 0.5,
-                                     (pts[i].y + pts[i + 1].y) * 0.5);
-    }
-    CGPoint prev = pts[kErhaiSparklineCap - 2];
-    CGPoint last = pts[kErhaiSparklineCap - 1];
-    CGContextAddQuadCurveToPoint(ctx, prev.x, prev.y, last.x, last.y);
+#pragma mark - Banner View
+
+@interface ErhaiAlertBannerView : NSView
+@property (nonatomic, assign) BOOL warning;
+@property (nonatomic, strong) NSTextField *titleField;
+@property (nonatomic, strong) NSTextField *subField;
+@property (nonatomic, strong) ErhaiPillView *actionBtn;
+@end
+
+@implementation ErhaiAlertBannerView
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _titleField = addLabel(self, textFont(12.0, NSFontWeightBold), [NSColor whiteColor], NSTextAlignmentLeft, NSZeroRect);
+    _subField = addLabel(self, textFont(10.5, NSFontWeightRegular), [[NSColor whiteColor] colorWithAlphaComponent:0.92],
+                         NSTextAlignmentLeft, NSZeroRect);
+    _actionBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleWhiteOnBanner];
+    [self addSubview:_actionBtn];
+    return self;
 }
-
+- (void)layoutSubtree {
+    CGFloat w = self.bounds.size.width;
+    CGFloat btnW = MAX(68.0, _actionBtn.fittedWidth + 4.0);
+    _actionBtn.frame = NSMakeRect(w - 10.0 - btnW, (self.bounds.size.height - 26.0) * 0.5, btnW, 26.0);
+    _actionBtn.customFg = _warning
+        ? [NSColor colorWithRed:0.57 green:0.25 blue:0.05 alpha:1.0]
+        : [NSColor colorWithRed:0.0 green:0.33 blue:0.68 alpha:1.0];
+    CGFloat textW = MAX(40.0, NSMinX(_actionBtn.frame) - 18.0);
+    _titleField.frame = NSMakeRect(12.0, 9.0, textW, 16.0);
+    _subField.frame = NSMakeRect(12.0, 26.0, textW, 14.0);
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSRect b = self.bounds;
-    NSBezierPath *track = [NSBezierPath bezierPathWithRoundedRect:b xRadius:kTrackRadius yRadius:kTrackRadius];
-    [[[NSColor labelColor] colorWithAlphaComponent:0.038] setFill];
-    [track fill];
-
-    CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-    CGContextSaveGState(ctx);
-    [track addClip];
-
-    [[[NSColor separatorColor] colorWithAlphaComponent:0.20] setStroke];
-    NSBezierPath *midLine = [NSBezierPath bezierPath];
-    CGFloat midY = floor(b.size.height * 0.5) + 0.5;
-    [midLine moveToPoint:NSMakePoint(2.0, midY)];
-    [midLine lineToPoint:NSMakePoint(b.size.width - 2.0, midY)];
-    midLine.lineWidth = 0.5;
-    [midLine stroke];
-
-    NSRect plot = NSMakeRect(2.5, 2.5, b.size.width - 5.5, b.size.height - 5.5);
-    if (_hasSecondary) {
-        CGPoint secPts[kErhaiSparklineCap];
-        buildNormalizedPoints(_secondary, _count, _maxScale, plot, secPts);
-        CGContextSaveGState(ctx);
-        CGContextBeginPath(ctx);
-        appendSmoothCurve(ctx, secPts);
-        CGContextSetStrokeColorWithColor(ctx, [_secondaryColor colorWithAlphaComponent:0.78].CGColor);
-        CGContextSetLineWidth(ctx, 1.25);
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextSetLineJoin(ctx, kCGLineJoinRound);
-        CGContextStrokePath(ctx);
-        CGContextRestoreGState(ctx);
-    }
-
-    CGPoint pts[kErhaiSparklineCap];
-    buildNormalizedPoints(_primary, _count, _maxScale, plot, pts);
-
-    // The area under the primary curve, fading downwards.
-    CGContextSaveGState(ctx);
-    CGContextBeginPath(ctx);
-    appendSmoothCurve(ctx, pts);
-    CGContextAddLineToPoint(ctx, pts[kErhaiSparklineCap - 1].x, 0.0);
-    CGContextAddLineToPoint(ctx, pts[0].x, 0.0);
-    CGContextClosePath(ctx);
-    CGContextClip(ctx);
-    NSGradient *fade = [[NSGradient alloc] initWithStartingColor:[_primaryColor colorWithAlphaComponent:0.25]
-                                                     endingColor:[_primaryColor colorWithAlphaComponent:0.02]];
-    [fade drawFromPoint:NSMakePoint(0, b.size.height) toPoint:NSZeroPoint options:0];
-    CGContextRestoreGState(ctx);
-
-    CGContextBeginPath(ctx);
-    appendSmoothCurve(ctx, pts);
-    CGContextSetStrokeColorWithColor(ctx, _primaryColor.CGColor);
-    CGContextSetLineWidth(ctx, 1.5);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGContextStrokePath(ctx);
-    CGPoint last = pts[kErhaiSparklineCap - 1];
-    CGContextSetFillColorWithColor(ctx, _primaryColor.CGColor);
-    CGContextFillEllipseInRect(ctx, CGRectMake(last.x - 2.0, last.y - 2.0, 4.0, 4.0));
-
-    CGContextRestoreGState(ctx);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:kCardRadius yRadius:kCardRadius];
+    NSColor *start = _warning
+        ? [NSColor colorWithRed:0.85 green:0.47 blue:0.02 alpha:1.0]
+        : [NSColor colorWithRed:0.0 green:0.44 blue:0.89 alpha:1.0];
+    NSColor *end = _warning
+        ? [NSColor colorWithRed:0.96 green:0.62 blue:0.04 alpha:1.0]
+        : [NSColor colorWithRed:0.17 green:0.56 blue:1.0 alpha:1.0];
+    NSGradient *g = [[NSGradient alloc] initWithStartingColor:start endingColor:end];
+    [g drawInBezierPath:p angle:35.0];
 }
-
 @end
 
-#pragma mark - Capsule bar
+#pragma mark - Quick Tile (2x2 Control Center)
 
-// A filled share and, lighter after it, a second one.
+@interface ErhaiQuickTileView : NSView
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, strong) NSColor *activeColor;
+@property (nonatomic, copy) NSString *symbolName;
+@property (nonatomic, copy) NSString *titleText;
+@property (nonatomic, copy) NSString *subText;
+@property (nonatomic, copy, nullable) void (^onAction)(void);
+@end
+
+@implementation ErhaiQuickTileView {
+    NSImageView *_icon;
+    NSTextField *_title;
+    NSTextField *_sub;
+    NSTrackingArea *_tracking;
+    BOOL _hovered;
+    BOOL _pressed;
+}
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    _enabled = YES;
+    _activeColor = [NSColor controlAccentColor];
+    _icon = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, 9.0, 30.0, 30.0)];
+    _icon.imageScaling = NSImageScaleProportionallyDown;
+    [self addSubview:_icon];
+    _title = addLabel(self, textFont(11.5, NSFontWeightSemibold), [NSColor labelColor], NSTextAlignmentLeft,
+                      NSMakeRect(46.0, 10.0, frame.size.width - 54.0, 15.0));
+    _sub = addLabel(self, textFont(10.0, NSFontWeightRegular), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
+                    NSMakeRect(46.0, 25.0, frame.size.width - 54.0, 14.0));
+    return self;
+}
+- (void)setFrame:(NSRect)frame {
+    [super setFrame:frame];
+    _icon.frame = NSMakeRect(10.0, (frame.size.height - 30.0) * 0.5, 30.0, 30.0);
+    CGFloat tx = 46.0, tw = MAX(20.0, frame.size.width - tx - 8.0);
+    _title.frame = NSMakeRect(tx, 9.0, tw, 15.0);
+    _sub.frame = NSMakeRect(tx, 24.0, tw, 14.0);
+}
+- (void)setSymbolName:(NSString *)symbolName {
+    _symbolName = [symbolName copy];
+    setSymbol(_icon, symbolName, 13.5);
+    [self syncColors];
+}
+- (void)setTitleText:(NSString *)titleText { _titleText = [titleText copy]; setText(_title, titleText); }
+- (void)setSubText:(NSString *)subText { _subText = [subText copy]; setText(_sub, subText); }
+- (void)setActive:(BOOL)active { _active = active; [self syncColors]; [self setNeedsDisplay:YES]; }
+- (void)setEnabled:(BOOL)enabled { _enabled = enabled; [self syncColors]; [self setNeedsDisplay:YES]; }
+- (void)setActiveColor:(NSColor *)activeColor { _activeColor = activeColor; [self syncColors]; [self setNeedsDisplay:YES]; }
+- (void)syncColors {
+    _icon.contentTintColor = _active ? [NSColor whiteColor] : [self _labelColorOrDimmed:NO];
+    _title.textColor = [self _labelColorOrDimmed:NO];
+    _sub.textColor = [self _labelColorOrDimmed:YES];
+}
+- (NSColor *)_labelColorOrDimmed:(BOOL)secondary {
+    NSColor *base = secondary ? [NSColor secondaryLabelColor] : [NSColor labelColor];
+    return _enabled ? base : [base colorWithAlphaComponent:0.45];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) [self removeTrackingArea:_tracking];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                               owner:self
+                                            userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+- (void)mouseEntered:(NSEvent *)e { (void)e; _hovered = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)e { (void)e; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!_enabled || !_onAction) { [super mouseDown:e]; return; }
+    _pressed = YES;
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseUp:(NSEvent *)e {
+    if (!_enabled || !_onAction) { [super mouseUp:e]; return; }
+    BOOL wasPressed = _pressed;
+    _pressed = NO;
+    _hovered = NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds);
+    [self setNeedsDisplay:YES];
+    if (wasPressed && _hovered) _onAction();
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                      xRadius:kCardRadius yRadius:kCardRadius];
+    [cardFill(_enabled && (_hovered || _pressed)) setFill];
+    [p fill];
+    p.lineWidth = 0.5;
+    [hairlineColor() setStroke];
+    [p stroke];
+
+    NSRect circleRect = NSMakeRect(10.0, (self.bounds.size.height - 30.0) * 0.5, 30.0, 30.0);
+    NSColor *circleFill = _active ? _activeColor : trackColor();
+    if (!_enabled) circleFill = [circleFill colorWithAlphaComponent:0.5];
+    [circleFill setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:circleRect] fill];
+}
+@end
+
+#pragma mark - Capsule Bar (with optional 80% marker tick)
+
 @interface ErhaiCapsuleBarView : NSView
 @property (nonatomic, strong) NSColor *barColor;
-- (void)setPrimary:(double)primary secondary:(double)secondary;
+@property (nonatomic, assign) double markerFraction; // e.g. 0.80 when ChargeLimit is active
+- (void)setPrimary:(double)primary;
 @end
 
 @implementation ErhaiCapsuleBarView {
     double _primary;
-    double _secondary;
 }
-
 - (void)setBarColor:(NSColor *)barColor {
     if ([_barColor isEqual:barColor]) return;
     _barColor = barColor;
     [self setNeedsDisplay:YES];
 }
-
-- (void)setPrimary:(double)primary secondary:(double)secondary {
-    primary = isfinite(primary) ? MAX(0.0, MIN(1.0, primary)) : 0.0;
-    secondary = isfinite(secondary) ? MAX(0.0, MIN(1.0 - primary, secondary)) : 0.0;
-    if (primary == _primary && secondary == _secondary) return;
-    _primary = primary;
-    _secondary = secondary;
+- (void)setMarkerFraction:(double)markerFraction {
+    if (_markerFraction == markerFraction) return;
+    _markerFraction = markerFraction;
     [self setNeedsDisplay:YES];
 }
-
+- (void)setPrimary:(double)primary {
+    primary = isfinite(primary) ? MAX(0.0, MIN(1.0, primary)) : 0.0;
+    if (primary == _primary) return;
+    _primary = primary;
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
@@ -689,195 +874,95 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     NSBezierPath *capsule = [NSBezierPath bezierPathWithRoundedRect:b xRadius:r yRadius:r];
     [trackColor() setFill];
     [capsule fill];
-    if (_primary <= 0.0 && _secondary <= 0.0) return;
-
-    [NSGraphicsContext saveGraphicsState];
-    [capsule addClip];
-    CGFloat totalW = MAX((CGFloat)(_primary + _secondary) * b.size.width, b.size.height);
-    if (_secondary > 0.002) {
-        [[_barColor colorWithAlphaComponent:0.45] setFill];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, totalW, b.size.height), NSCompositingOperationSourceOver);
-    }
     if (_primary > 0.0) {
+        [NSGraphicsContext saveGraphicsState];
+        [capsule addClip];
         [_barColor setFill];
-        CGFloat w = _secondary > 0.002 ? (CGFloat)_primary * b.size.width : totalW;
+        CGFloat w = MAX((CGFloat)_primary * b.size.width, b.size.height);
         NSRectFillUsingOperation(NSMakeRect(0, 0, w, b.size.height), NSCompositingOperationSourceOver);
+        [NSGraphicsContext restoreGraphicsState];
     }
-    [NSGraphicsContext restoreGraphicsState];
-}
-
-@end
-
-#pragma mark - Detail list
-
-// Key and value rows below a hairline. A key takes the width its text needs and the value, right-aligned, the rest;
-// a value that does not fit is truncated.
-@interface ErhaiDetailList : ErhaiFlippedView
-- (instancetype)initWithFontSize:(CGFloat)fontSize;
-- (NSTextField *)addRow:(NSString *)key;
-- (void)setKey:(NSString *)key ofRow:(NSTextField *)row;
-// A nil value hides the row; returns whether the row's visibility changed.
-- (BOOL)setValue:(nullable NSString *)value ofRow:(NSTextField *)row;
-// Places the visible rows and returns the height, 0 when none is visible.
-- (CGFloat)layoutWithWidth:(CGFloat)width;
-@end
-
-@implementation ErhaiDetailList {
-    CGFloat _fontSize;
-    CGFloat _width;
-    ErhaiHairlineView *_line;
-    NSMutableArray<NSTextField *> *_keys;
-    NSMutableArray<NSTextField *> *_values;
-}
-
-- (instancetype)initWithFontSize:(CGFloat)fontSize {
-    self = [super initWithFrame:NSZeroRect];
-    if (!self) return nil;
-    _fontSize = fontSize;
-    _line = [[ErhaiHairlineView alloc] initWithFrame:NSZeroRect];
-    [self addSubview:_line];
-    _keys = [NSMutableArray array];
-    _values = [NSMutableArray array];
-    return self;
-}
-
-- (NSTextField *)addRow:(NSString *)key {
-    NSTextField *k = makeLabel(textFont(_fontSize, NSFontWeightRegular), [NSColor tertiaryLabelColor],
-                               NSTextAlignmentLeft);
-    k.stringValue = key;
-    NSTextField *v = makeLabel(digitFont(_fontSize, NSFontWeightMedium), [NSColor secondaryLabelColor],
-                               NSTextAlignmentRight);
-    k.hidden = v.hidden = YES;
-    [self addSubview:k];
-    [self addSubview:v];
-    [_keys addObject:k];
-    [_values addObject:v];
-    return v;
-}
-
-- (void)setKey:(NSString *)key ofRow:(NSTextField *)row {
-    if (setText(_keys[[_values indexOfObjectIdenticalTo:row]], key) && _width > 0) [self layoutWithWidth:_width];
-}
-
-- (BOOL)setValue:(NSString *)value ofRow:(NSTextField *)row {
-    BOOL hidden = value == nil;
-    if (value) setText(row, value);
-    if (row.hidden == hidden) return NO;
-    row.hidden = _keys[[_values indexOfObjectIdenticalTo:row]].hidden = hidden;
-    return YES;
-}
-
-- (CGFloat)layoutWithWidth:(CGFloat)width {
-    _width = width;
-    CGFloat y = 6.0;
-    for (NSUInteger i = 0; i < _values.count; ++i) {
-        if (_values[i].hidden) continue;
-        CGFloat keyW = labelWidth(_keys[i], _keys[i].stringValue);
-        _keys[i].frame = NSMakeRect(kInset, y, keyW, 14.0);
-        _values[i].frame = NSMakeRect(kInset + keyW + 2.0, y, width - 2.0 * kInset - keyW - 2.0, 14.0);
-        y += kRowPitch;
+    if (_markerFraction > 0.0 && _markerFraction < 1.0) {
+        CGFloat mx = floor(b.size.width * (CGFloat)_markerFraction);
+        [dynamicColor([NSColor colorWithWhite:0.0 alpha:0.55], [NSColor colorWithWhite:1.0 alpha:0.85]) setFill];
+        NSRectFillUsingOperation(NSMakeRect(mx - 0.75, -1.5, 1.5, b.size.height + 3.0), NSCompositingOperationSourceOver);
     }
-    _line.frame = NSMakeRect(kInset, 0, width - 2.0 * kInset, 1.0);
-    return y == 6.0 ? 0.0 : y;
 }
-
 @end
 
-#pragma mark - Quick control button
+#pragma mark - Brand Footer View
 
-// A Control Center–style round button with a caption below: filled with the accent color while on.
-@interface ErhaiControlButton : NSView
-@property (nonatomic, strong) ErhaiControl *control;
-- (void)refresh;
+@interface ErhaiBrandFooterView : NSView
+@property (nonatomic, copy, nullable) void (^onAction)(void);
+@property (nonatomic, strong) NSTextField *chevronField;
 @end
 
-@implementation ErhaiControlButton {
-    ErhaiDotView *_circle;
-    NSImageView *_icon;
-    NSTextField *_caption;
+@implementation ErhaiBrandFooterView {
+    NSTrackingArea *_tracking;
+    BOOL _hovered;
     BOOL _pressed;
 }
-
 - (BOOL)isFlipped { return YES; }
-
-- (instancetype)initWithControl:(ErhaiControl *)control {
-    self = [super initWithFrame:NSZeroRect];
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
     if (!self) return nil;
-    _control = control;
-    _circle = [[ErhaiDotView alloc] initWithFrame:NSZeroRect];
-    [self addSubview:_circle];
-    _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
-    _icon.imageScaling = NSImageScaleProportionallyDown;
-    [self addSubview:_icon];
-    _caption = makeLabel(captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentCenter);
-    _caption.stringValue = control.label;
-    [self addSubview:_caption];
-    self.toolTip = control.label;
+    ErhaiCircularImageView *ava = [[ErhaiCircularImageView alloc] initWithFrame:NSMakeRect(8.0, 6.0, 18.0, 18.0)];
+    ava.circle = YES;
+    ava.image = loadBundlePNG(@"xiaohongshu-avatar");
+    [self addSubview:ava];
+
+    ErhaiPillView *xhs = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleXHS];
+    xhs.text = L(@"cc.brand.xhs");
+    CGFloat xhsW = MAX(42.0, xhs.fittedWidth - 2.0);
+    xhs.frame = NSMakeRect(32.0, 7.0, xhsW, 16.0);
+    [self addSubview:xhs];
+
+    NSTextField *name = addLabel(self, textFont(10.5, NSFontWeightMedium), [NSColor secondaryLabelColor],
+                                 NSTextAlignmentLeft, NSMakeRect(NSMaxX(xhs.frame) + 6.0, 7.0, 128.0, 16.0));
+    name.stringValue = L(@"cc.brand.name");
+
+    _chevronField = addLabel(self, textFont(10.0, NSFontWeightSemibold), [NSColor tertiaryLabelColor],
+                             NSTextAlignmentRight, NSMakeRect(frame.size.width - 20.0, 7.0, 12.0, 16.0));
+    _chevronField.stringValue = @"▴";
+
+    NSTextField *copy = addLabel(self, textFont(10.5, NSFontWeightBold), [NSColor labelColor],
+                                 NSTextAlignmentRight, NSMakeRect(frame.size.width - 104.0, 7.0, 82.0, 16.0));
+    copy.stringValue = @"© lenzhang";
     return self;
 }
-
-- (void)setFrame:(NSRect)frame {
-    [super setFrame:frame];
-    CGFloat cx = floor((frame.size.width - kControlDiameter) / 2.0);
-    _circle.frame = NSMakeRect(cx, 0, kControlDiameter, kControlDiameter);
-    _icon.frame = NSMakeRect(cx + 10.0, 10.0, kControlDiameter - 20.0, kControlDiameter - 20.0);
-    _caption.frame = NSMakeRect(0, kControlDiameter + 4.0, frame.size.width, 14.0);
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) [self removeTrackingArea:_tracking];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                               owner:self
+                                            userInfo:nil];
+    [self addTrackingArea:_tracking];
 }
-
-- (void)mouseDown:(NSEvent *)event {
-    (void)event;
-    _pressed = YES;
-    [self refresh];
-}
-
-- (void)mouseUp:(NSEvent *)event {
+- (void)mouseEntered:(NSEvent *)e { (void)e; _hovered = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)e { (void)e; _hovered = NO; _pressed = NO; [self setNeedsDisplay:YES]; }
+- (void)mouseDown:(NSEvent *)e { (void)e; _pressed = YES; [self setNeedsDisplay:YES]; }
+- (void)mouseUp:(NSEvent *)e {
+    BOOL wasPressed = _pressed;
     _pressed = NO;
-    if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds)) [_control toggle];
-    [self refresh];
+    _hovered = NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds);
+    [self setNeedsDisplay:YES];
+    if (wasPressed && _hovered && self.onAction) self.onAction();
 }
-
-// Off and not yet allowed look the same: a click asks for the permission.
-- (void)refresh {
-    BOOL on = _control.state == ErhaiControlOn;
-    setSymbol(_icon, _control.symbol, 15.0);
-    _icon.contentTintColor = on ? [NSColor whiteColor] : [NSColor labelColor];
-    NSColor *fill = on ? [NSColor controlAccentColor] : [[NSColor labelColor] colorWithAlphaComponent:0.1];
-    _circle.dotColor = _pressed ? [fill colorWithAlphaComponent:fill.alphaComponent * 0.7] : fill;
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                      xRadius:10.0 yRadius:10.0];
+    [dynamicColor([NSColor colorWithWhite:1.0 alpha:(_hovered || _pressed ? 0.88 : 0.52)],
+                  [NSColor colorWithWhite:1.0 alpha:(_hovered || _pressed ? 0.11 : 0.055)]) setFill];
+    [p fill];
+    p.lineWidth = 0.5;
+    [hairlineColor() setStroke];
+    [p stroke];
 }
-
 @end
 
-#pragma mark - Panel model
-
-@implementation ErhaiPanelModel
-
-+ (instancetype)modelWithProfile:(ErhaiProfile *)profile
-                         metrics:(ErhaiMetricsCollector *)metrics
-                        controls:(NSArray<ErhaiControl *> *)controls {
-    ErhaiPanelModel *m = [[ErhaiPanelModel alloc] init];
-    ErhaiPowerSample power = [metrics readPowerFull:NO];
-    m.deviceName = metrics.machineName;
-    m.deviceSymbol = profile.deviceSymbol ?: (power.valid && power.batteryInstalled ? @"laptopcomputer"
-                                                                                      : @"desktopcomputer");
-    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
-    m.macOSLabel = v.patchVersion
-        ? [NSString stringWithFormat:@"macOS %ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion]
-        : [NSString stringWithFormat:@"macOS %ld.%ld", (long)v.majorVersion, (long)v.minorVersion];
-    m.platformVersion = profile.platformVersion;
-    m.platformCommit = profile.platformCommit;
-    m.author = profile.platformAuthor ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"ErhaiStatusAuthor"];
-    m.clusterNames = metrics.clusterNames;
-    m.gpuName = metrics.gpuName;
-    m.kernelRelease = metrics.kernelRelease;
-    m.hasBootSwitch = profile.bootSwitch != nil;
-    m.showsLaunchAtLogin = !profile.managesApp;
-    m.controls = controls;
-    return m;
-}
-
-@end
-
-#pragma mark - Popover controller
+#pragma mark - Popover Controller
 
 typedef struct {
     ErhaiFlag flag;
@@ -906,20 +991,24 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 @implementation ErhaiStatusPopoverController {
     ErhaiPanelModel *_model;
     ErhaiPrefStore *_store;
+    PianoLiveState *_piano;
 
     NSArray<ErhaiBootTarget *> *_bootTargets;
     NSString *_pendingText;
-    NSTextField *_bootInfo;
-    ErhaiBentoCardView *_historyCard;
-    ErhaiBentoCardView *_actionsCard;
-    BOOL _lowPower;
-    NSMutableDictionary<NSString *, ErhaiPillView *> *_bootButtons;
     ErhaiUpdateState _updateState;
     NSString *_latestVersion;
-    BOOL _batteryInstalled;
-    ErhaiAvailable _available;
-    NSString *_thermalState;
-    NSString *_batteryTemp;
+    BOOL _toolUpdateAvailable;
+    BOOL _diagCopied;
+    BOOL _metalCopied;
+    BOOL _inferCopied;
+    ErhaiDrawerMode _drawer;
+
+    ErhaiCpuSample _lastCpu;
+    ErhaiMemSample _lastMem;
+    ErhaiNetSample _lastNet;
+    ErhaiPanelDetails _lastDetails;
+    ErhaiPowerSample _lastPower;
+    NSProcessInfoThermalState _lastThermal;
 
     NSVisualEffectView *_effectView;
     ErhaiFlippedView *_container;
@@ -927,85 +1016,90 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     ErhaiFlippedView *_document;
     CGFloat _availableHeight;
 
+    // Header
     ErhaiFlippedView *_headerRow;
     NSTextField *_titleLabel;
+    NSTextField *_subtitleLabel;
     ErhaiPillView *_versionPill;
-    NSTextField *_macOSField;
-    ErhaiPillView *_authorPill;
     ErhaiCircleIconButton *_moreBtn;
 
+    // Dashboard
     ErhaiFlippedView *_dashboardGroup;
-    ErhaiBentoCardView *_emptyHintCard;
-    NSTextField *_emptyHintLabel;
+    ErhaiAlertBannerView *_alertBanner;
 
-    ErhaiFlippedView *_computeRow;
-    ErhaiBentoCardView *_cpuCard;
-    NSTextField *_cpuPctLabel;
-    ErhaiSparklineView *_cpuSparkView;
-    NSTextField *_cpuFreqLabel;
-    ErhaiDetailList *_cpuDetail;
-    NSTextField *_cpuLoadRow;
-    NSTextField *_cpuSplitRow;
-    NSTextField *_cpuClusterRow[kErhaiMaxClusters];
+    // 2x2 quick control tiles + conditional torch brightness bar
+    ErhaiFlippedView *_tileGrid;
+    ErhaiQuickTileView *_rotateTile;
+    ErhaiQuickTileView *_limitTile;
+    ErhaiQuickTileView *_torchTile;
+    ErhaiQuickTileView *_awakeTile;
+    ErhaiFlippedView *_torchBar;
+    ErhaiPillView *_torchLowBtn;
+    ErhaiPillView *_torchMedBtn;
+    ErhaiPillView *_torchHighBtn;
 
-    ErhaiBentoCardView *_memCard;
-    NSImageView *_memSymbolView;
-    NSTextField *_memPctLabel;
-    ErhaiCapsuleBarView *_memBarView;
-    NSTextField *_memUsedLabel;
-    ErhaiDotView *_memPressureDot;
-    NSTextField *_memPressureLabel;
-    ErhaiDetailList *_memDetail;
-    NSTextField *_memAppRow;
-    NSTextField *_memWiredRow;
-    NSTextField *_memCompRow;
-    NSTextField *_memSwapRow;
-
-    ErhaiBentoCardView *_netCard;
-    NSImageView *_netSymbolView;
-    NSTextField *_netTitleLabel;
-    NSTextField *_netSessionLabel;
-    NSTextField *_netDownArrow;
-    NSTextField *_netDownValueLabel;
-    NSTextField *_netUpArrow;
-    NSTextField *_netUpValueLabel;
-    ErhaiSparklineView *_netSparkView;
-    ErhaiDetailList *_netDetail;
-    NSTextField *_netIfaceRow;
-    NSTextField *_netPacketsRow;
-
+    // Card 1: Power & Battery
     ErhaiBentoCardView *_powerCard;
     NSImageView *_powerSymbolView;
-    NSTextField *_powerStateLabel;
-    ErhaiPillView *_powerBadgePill;
+    NSTextField *_powerTitleLabel;
+    ErhaiPillView *_powerWattBadge;
+    NSTextField *_powerPctLabel;
     ErhaiCapsuleBarView *_powerBarView;
-    NSTextField *_powerTimeLabel;
-    ErhaiDotView *_thermalDot;
-    NSTextField *_thermalLabel;
-    ErhaiDetailList *_powerDetail;
-    NSTextField *_powerInputRow;
-    NSTextField *_powerWattsRow;
-    NSTextField *_powerBatteryRow;
-    NSTextField *_powerThermalRow;
+    NSTextField *_powerStatusLabel;
 
-    ErhaiBentoCardView *_hwCard;
-    ErhaiDetailList *_hwDetail;
-    NSTextField *_hwGpuRow;
-    NSTextField *_hwDisplayRow;
-    NSTextField *_hwStorageRow;
-    NSTextField *_hwUptimeRow;
-    NSTextField *_hwSystemRow;
+    // Card 2: Performance & Thermal
+    ErhaiBentoCardView *_perfCard;
+    NSImageView *_perfSymbolView;
+    NSTextField *_perfTitleLabel;
+    ErhaiPillView *_thermalPill;
+    NSTextField *_perfCpuLabel;
+    NSTextField *_perfGpuLabel;
+    NSTextField *_perfDisplayLabel;
 
-    ErhaiPillView *_expandToggleBtn;
-
-    ErhaiBentoCardView *_controlsCard;
-    NSArray<ErhaiControlButton *> *_controlButtons;
-
+    // Boot & Online Upgrade strip
     ErhaiBentoCardView *_switchCard;
+    NSTextField *_bootTitleLabel;
+    NSTextField *_bootHintLabel;
     ErhaiFlippedView *_pendingBanner;
     NSTextField *_pendingLabel;
     ErhaiPillView *_pendingCancelPill;
+    ErhaiPillView *_bootHyperBtn;
+    ErhaiPillView *_bootUbuntuBtn;
+    ErhaiPillView *_bootUpgradeBtn;
 
+    // Legacy hosted slots (nil in production Piano Monitor; kept for panel_events.m contract)
+    ErhaiBentoCardView *_actionsCard;
+
+    // Drawer toggles (default both collapsed)
+    ErhaiFlippedView *_drawerToggleRow;
+    ErhaiPillView *_packsToggleBtn;
+    ErhaiPillView *_telemetryToggleBtn;
+
+    // Drawer 1: Updates & Packs
+    ErhaiBentoCardView *_packsDrawer;
+    NSTextField *_sysPackTitle;
+    NSTextField *_sysPackSub;
+    ErhaiPillView *_sysPackBtn;
+    NSTextField *_metalPackTitle;
+    NSTextField *_metalPackSub;
+    ErhaiPillView *_metalPackBtn;
+    NSTextField *_inferPackTitle;
+    NSTextField *_inferPackSub;
+    ErhaiPillView *_inferPackBtn;
+
+    // Drawer 2: Pro Telemetry
+    ErhaiBentoCardView *_telemetryDrawer;
+    NSMutableArray<NSTextField *> *_geekKeys;
+    NSMutableArray<NSTextField *> *_geekVals;
+    NSTextField *_policyField;
+    ErhaiBentoCardView *_historyCard;
+    ErhaiPillView *_copyDiagBtn;
+
+    // Drawer 3: Brand & Copyright
+    ErhaiBentoCardView *_aboutDrawer;
+    ErhaiBrandFooterView *_brandFooter;
+
+    // Customize Mode (opened from gear menu)
     ErhaiFlippedView *_customizeGroup;
     ErhaiBentoCardView *_barPrefCard;
     ErhaiBentoCardView *_panelPrefCard;
@@ -1026,9 +1120,9 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     if (!self) return nil;
     _model = model;
     _store = store;
-    _expanded = store.prefs.flags[ErhaiFlagExpandByDefault];
-    _batteryInstalled = YES;
-    _bootButtons = [NSMutableDictionary dictionary];
+    _piano = [PianoLiveState new];
+    _drawer = store.prefs.flags[ErhaiFlagExpandByDefault] ? ErhaiDrawerTelemetry : ErhaiDrawerNone;
+    _expanded = (_drawer == ErhaiDrawerTelemetry);
     return self;
 }
 
@@ -1059,79 +1153,64 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     [self syncCustomize];
     [self syncBootButtons];
     [self refreshVersionPill];
+    [self refreshQuickTiles];
+    [self refreshPacksDrawer];
     [self updateControls];
 
     self.view = _effectView;
     [self relayout];
 }
 
+#pragma mark - Control Lookup
+
+- (nullable ErhaiControl *)controlWithID:(NSString *)identifier {
+    for (ErhaiControl *c in _model.controls) {
+        if ([c.identifier isEqualToString:identifier]) return c;
+    }
+    return nil;
+}
+
 #pragma mark - Building
-
-// A card's symbol and title; returns the symbol view.
-static NSImageView *addCardHeader(NSView *card, NSString *symbol, NSString *title, CGFloat titleWidth,
-                                  NSTextField *__strong *titleLabel) {
-    NSImageView *sym = makeSymbolView(symbol, 12.0, [NSColor controlAccentColor]);
-    sym.frame = NSMakeRect(kInset, 11.0, 15.0, 15.0);
-    [card addSubview:sym];
-    NSTextField *label = makeLabel(titleFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    label.stringValue = title;
-    label.frame = NSMakeRect(kTitleX, 10.0, titleWidth, 16.0);
-    [card addSubview:label];
-    if (titleLabel) *titleLabel = label;
-    return sym;
-}
-
-static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTextAlignment align, NSRect frame) {
-    NSTextField *label = makeLabel(font, color, align);
-    label.frame = frame;
-    [parent addSubview:label];
-    return label;
-}
 
 - (void)buildHeader {
     _headerRow = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(kPadX, kHeaderTop, kInnerWidth, 38.0)];
     [_container addSubview:_headerRow];
     [_headerRow addSubview:[[ErhaiSquircleIconView alloc] initWithFrame:NSMakeRect(0, 2.0, 34.0, 34.0)
-                                                             symbolName:_model.deviceSymbol]];
+                                                             symbolName:_model.deviceSymbol ?: @"ipad.landscape"]];
 
-    _titleLabel = addLabel(_headerRow, textFont(13.5, NSFontWeightSemibold), [NSColor labelColor], NSTextAlignmentLeft,
-                           NSZeroRect);
-    _titleLabel.stringValue = _model.deviceName;
+    _titleLabel = addLabel(_headerRow, textFont(13.5, NSFontWeightSemibold), [NSColor labelColor],
+                           NSTextAlignmentLeft, NSZeroRect);
+    _titleLabel.stringValue = @"Piano Monitor";
+
+    _subtitleLabel = addLabel(_headerRow, textFont(11.0, NSFontWeightRegular), [NSColor secondaryLabelColor],
+                              NSTextAlignmentLeft, NSZeroRect);
+    _subtitleLabel.stringValue = L(@"cc.subtitle");
 
     __weak typeof(self) weakSelf = self;
-    _versionPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
-    _versionPill.onAction = ^{ [weakSelf.delegate popoverRequestShowChangelog]; };
+    _versionPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleGreenSoft];
     _versionPill.hidden = _model.platformVersion == nil;
+    _versionPill.onAction = ^{
+        [weakSelf toggleDrawer:ErhaiDrawerPacks];
+    };
     [_headerRow addSubview:_versionPill];
 
-    _macOSField = addLabel(_headerRow, bodyFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft, NSZeroRect);
-    _macOSField.stringValue = _model.author ? [_model.macOSLabel stringByAppendingString:@" ·"] : _model.macOSLabel;
-
-    _authorPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
-    _authorPill.text = [@"@" stringByAppendingString:_model.author ?: @""];
-    _authorPill.accentText = YES;
-    _authorPill.hidden = _model.author == nil;
-    _authorPill.onAction = ^{ [weakSelf.delegate popoverRequestOpenProjectURL]; };
-    [_headerRow addSubview:_authorPill];
-
     _moreBtn = [[ErhaiCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 26.0, 6.0, 26.0, 26.0)
-                                                 symbolName:@"ellipsis.circle"
-                                                  pointSize:13.5];
+                                                 symbolName:@"gearshape"
+                                                  pointSize:13.0];
     _moreBtn.toolTip = L(@"header.more.tip");
     _moreBtn.onAction = ^(NSView *sender) { [weakSelf.delegate popoverRequestShowMoreMenuFromView:sender]; };
     [_headerRow addSubview:_moreBtn];
 }
 
 - (void)layoutHeader {
-    CGFloat right = NSMinX(_moreBtn.frame) - kGap;
-    CGFloat reserve = _versionPill.hidden ? 0 : _versionPill.fittedWidth + 6.0;
-    CGFloat nameWidth = MIN(labelWidth(_titleLabel, _titleLabel.stringValue), MAX(0, right - 44.0 - reserve));
-    _titleLabel.frame = NSMakeRect(44.0, 1.0, nameWidth, 18.0);
-    CGFloat pillX = NSMaxX(_titleLabel.frame) + 6.0;
-    _versionPill.frame = NSMakeRect(pillX, 2.0, MAX(0, MIN(_versionPill.fittedWidth, right - pillX)), 16.0);
-    _macOSField.frame = NSMakeRect(44.0, 20.0, labelWidth(_macOSField, _macOSField.stringValue), 16.0);
-    CGFloat authorX = NSMaxX(_macOSField.frame) + 4.0;
-    _authorPill.frame = NSMakeRect(authorX, 20.0, MAX(0, MIN(_authorPill.fittedWidth, right - authorX)), 16.0);
+    CGFloat moreX = NSMinX(_moreBtn.frame);
+    CGFloat pillW = _versionPill.hidden ? 0.0 : MIN(_versionPill.fittedWidth, 130.0);
+    if (!_versionPill.hidden) {
+        _versionPill.frame = NSMakeRect(moreX - 6.0 - pillW, 10.0, pillW, 18.0);
+    }
+    CGFloat textMaxW = MAX(40.0, (_versionPill.hidden ? moreX : NSMinX(_versionPill.frame)) - 44.0 - 6.0);
+    _titleLabel.frame = NSMakeRect(44.0, 1.0, textMaxW, 18.0);
+    _subtitleLabel.frame = NSMakeRect(44.0, 20.0, textMaxW, 15.0);
 }
 
 - (void)buildDashboard {
@@ -1139,171 +1218,370 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     [_document addSubview:_dashboardGroup];
     __weak typeof(self) weakSelf = self;
 
-    _emptyHintCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    _emptyHintLabel = addLabel(_emptyHintCard, bodyFont(), [NSColor secondaryLabelColor], NSTextAlignmentCenter,
-                               NSZeroRect);
-    _emptyHintLabel.stringValue = L(@"panel.empty.hint");
-    _emptyHintCard.onClick = ^{ weakSelf.customizeMode = YES; };
-    [_dashboardGroup addSubview:_emptyHintCard];
-
-    [self buildComputeRow];
-    [self buildNetCard];
-    [self buildPowerCard];
-    [self buildHardwareCard];
-    _historyCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    if (_historyView) [_historyCard addSubview:_historyView];
-    [_dashboardGroup addSubview:_historyCard];
-
-    _expandToggleBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleCard];
-    _expandToggleBtn.onAction = ^{
+    // Conditional update / warning banner
+    _alertBanner = [[ErhaiAlertBannerView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 48.0)];
+    _alertBanner.hidden = YES;
+    _alertBanner.actionBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
-        s.expanded = !s.expanded;
+        if (!s) return;
+        if (s->_alertBanner.warning) {
+            [s toggleDrawer:ErhaiDrawerTelemetry];
+        } else if ([s.delegate respondsToSelector:@selector(popoverRequestMaintUpgrade)]) {
+            [s.delegate popoverRequestMaintUpgrade];
+        } else {
+            [s.delegate popoverRequestShowChangelog];
+        }
     };
-    [_dashboardGroup addSubview:_expandToggleBtn];
+    [_dashboardGroup addSubview:_alertBanner];
 
-    _controlsCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    NSMutableArray *buttons = [NSMutableArray array];
-    for (ErhaiControl *control in _model.controls) {
-        ErhaiControlButton *button = [[ErhaiControlButton alloc] initWithControl:control];
-        [_controlsCard addSubview:button];
-        [buttons addObject:button];
-    }
-    _controlButtons = buttons;
-    [_dashboardGroup addSubview:_controlsCard];
+    // 2x2 quick control tiles
+    _tileGrid = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
+    [_dashboardGroup addSubview:_tileGrid];
 
+    _rotateTile = [[ErhaiQuickTileView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, kTileHeightCC)];
+    _rotateTile.symbolName = @"rotate.right";
+    _rotateTile.titleText = L(@"cc.tile.rotate");
+    _rotateTile.activeColor = [NSColor systemBlueColor];
+    _rotateTile.onAction = ^{
+        [[weakSelf controlWithID:@"auto-rotate"] toggle];
+        [weakSelf refreshQuickTiles];
+    };
+    [_tileGrid addSubview:_rotateTile];
+
+    _limitTile = [[ErhaiQuickTileView alloc] initWithFrame:NSMakeRect(kTileWidth + kGap, 0, kTileWidth, kTileHeightCC)];
+    _limitTile.symbolName = @"shield.checkered";
+    _limitTile.titleText = L(@"cc.tile.limit");
+    _limitTile.activeColor = [NSColor systemGreenColor];
+    _limitTile.onAction = ^{
+        ErhaiStatusPopoverController *s = weakSelf;
+        if (!s || !s->_piano.chargeLimitAvailable) return;
+        BOOL nextOn = !s->_piano.chargeLimitOn;
+        s->_piano.chargeLimitOn = nextOn;
+        [s refreshQuickTiles];
+        if ([s.delegate respondsToSelector:@selector(popoverRequestToggleChargeLimit:)]) {
+            [s.delegate popoverRequestToggleChargeLimit:nextOn];
+        }
+    };
+    [_tileGrid addSubview:_limitTile];
+
+    _torchTile = [[ErhaiQuickTileView alloc] initWithFrame:NSMakeRect(0, kTileHeightCC + kGap, kTileWidth, kTileHeightCC)];
+    _torchTile.symbolName = @"flashlight.off.fill";
+    _torchTile.titleText = L(@"cc.tile.torch");
+    _torchTile.activeColor = [NSColor systemOrangeColor];
+    _torchTile.onAction = ^{
+        ErhaiStatusPopoverController *s = weakSelf;
+        if (!s || !s->_piano.torchAvailable) return;
+        int cur = s->_piano.torchLevelMa;
+        int next = 0;
+        if (cur <= 0) next = 100;
+        else if (cur < 200) next = 200;
+        else if (cur < 400) next = 400;
+        else next = 0;
+        [s applyTorchLevel:next];
+    };
+    [_tileGrid addSubview:_torchTile];
+
+    _awakeTile = [[ErhaiQuickTileView alloc] initWithFrame:NSMakeRect(kTileWidth + kGap, kTileHeightCC + kGap, kTileWidth, kTileHeightCC)];
+    _awakeTile.symbolName = @"cup.and.saucer";
+    _awakeTile.titleText = L(@"cc.tile.awake");
+    _awakeTile.activeColor = [NSColor systemBlueColor];
+    _awakeTile.onAction = ^{
+        [[weakSelf controlWithID:@"keep-awake"] toggle];
+        [weakSelf refreshQuickTiles];
+    };
+    [_tileGrid addSubview:_awakeTile];
+
+    // Inline 3-step brightness selector shown while flashlight is ON
+    _torchBar = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, kTorchBarHeight)];
+    CGFloat tbW = floor((kInnerWidth - 2 * 6.0) / 3.0);
+    _torchLowBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
+    _torchLowBtn.text = L(@"cc.torch.low");
+    _torchLowBtn.frame = NSMakeRect(0, 0, tbW, kTorchBarHeight);
+    _torchLowBtn.onAction = ^{ [weakSelf applyTorchLevel:100]; };
+    [_torchBar addSubview:_torchLowBtn];
+
+    _torchMedBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
+    _torchMedBtn.text = L(@"cc.torch.med");
+    _torchMedBtn.frame = NSMakeRect(tbW + 6.0, 0, tbW, kTorchBarHeight);
+    _torchMedBtn.onAction = ^{ [weakSelf applyTorchLevel:200]; };
+    [_torchBar addSubview:_torchMedBtn];
+
+    _torchHighBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
+    _torchHighBtn.text = L(@"cc.torch.high");
+    _torchHighBtn.frame = NSMakeRect(2 * (tbW + 6.0), 0, kInnerWidth - 2 * (tbW + 6.0), kTorchBarHeight);
+    _torchHighBtn.onAction = ^{ [weakSelf applyTorchLevel:400]; };
+    [_torchBar addSubview:_torchHighBtn];
+    [_dashboardGroup addSubview:_torchBar];
+
+    // Card 1: Power & Battery
+    _powerCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _powerCard.onClick = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
+    _powerSymbolView = makeSymbolView(@"battery.100percent", 12.5, [NSColor systemGreenColor]);
+    _powerSymbolView.frame = NSMakeRect(kInset, 10.0, 16.0, 16.0);
+    [_powerCard addSubview:_powerSymbolView];
+    _powerTitleLabel = addLabel(_powerCard, textFont(11.0, NSFontWeightSemibold), [NSColor secondaryLabelColor],
+                                NSTextAlignmentLeft, NSMakeRect(32.0, 10.0, 140.0, 16.0));
+    _powerTitleLabel.stringValue = L(@"cc.power.title");
+    _powerWattBadge = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
+    _powerWattBadge.boldText = YES;
+    [_powerCard addSubview:_powerWattBadge];
+    _powerPctLabel = addLabel(_powerCard, digitFont(22.0, NSFontWeightBold), [NSColor labelColor],
+                              NSTextAlignmentLeft, NSMakeRect(kInset, 30.0, 66.0, 26.0));
+    _powerBarView = [[ErhaiCapsuleBarView alloc] initWithFrame:NSMakeRect(kInset + 72.0, 40.0, kInnerWidth - 2 * kInset - 72.0, 7.0)];
+    _powerBarView.barColor = [NSColor systemGreenColor];
+    [_powerCard addSubview:_powerBarView];
+    _powerStatusLabel = addLabel(_powerCard, textFont(10.5, NSFontWeightRegular), [NSColor secondaryLabelColor],
+                                 NSTextAlignmentLeft, NSMakeRect(kInset, 58.0, kInnerWidth - 2 * kInset, 15.0));
+    [_dashboardGroup addSubview:_powerCard];
+
+    // Card 2: Performance & Thermal
+    _perfCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _perfCard.onClick = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
+    _perfSymbolView = makeSymbolView(@"cpu", 12.5, [NSColor controlAccentColor]);
+    _perfSymbolView.frame = NSMakeRect(kInset, 10.0, 16.0, 16.0);
+    [_perfCard addSubview:_perfSymbolView];
+    _perfTitleLabel = addLabel(_perfCard, textFont(11.0, NSFontWeightSemibold), [NSColor secondaryLabelColor],
+                               NSTextAlignmentLeft, NSMakeRect(32.0, 10.0, 130.0, 16.0));
+    _perfTitleLabel.stringValue = L(@"cc.perf.title");
+    _thermalPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleGreenSoft];
+    [_perfCard addSubview:_thermalPill];
+    CGFloat colW = floor((kInnerWidth - 2 * kInset - 12.0) / 3.0);
+    _perfCpuLabel = addLabel(_perfCard, digitFont(10.5, NSFontWeightSemibold), [NSColor labelColor],
+                             NSTextAlignmentLeft, NSMakeRect(kInset, 34.0, colW + 18.0, 16.0));
+    _perfGpuLabel = addLabel(_perfCard, digitFont(10.5, NSFontWeightSemibold), [NSColor labelColor],
+                             NSTextAlignmentCenter, NSMakeRect(kInset + colW + 16.0, 34.0, colW - 8.0, 16.0));
+    _perfDisplayLabel = addLabel(_perfCard, digitFont(10.5, NSFontWeightSemibold), [NSColor labelColor],
+                                 NSTextAlignmentRight, NSMakeRect(kInnerWidth - kInset - colW + 4.0, 34.0, colW - 4.0, 16.0));
+    [_dashboardGroup addSubview:_perfCard];
+
+    // Next Boot strip: HyperOS | Ubuntu | Install & Update
+    _switchCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _bootTitleLabel = addLabel(_switchCard, textFont(10.5, NSFontWeightSemibold), [NSColor secondaryLabelColor],
+                               NSTextAlignmentLeft, NSMakeRect(kInset, 8.0, 110.0, 14.0));
+    _bootTitleLabel.stringValue = L(@"cc.boot.title");
+    _bootHintLabel = addLabel(_switchCard, captionFont(), [NSColor tertiaryLabelColor],
+                              NSTextAlignmentRight, NSMakeRect(128.0, 8.0, kInnerWidth - kInset - 128.0, 14.0));
+
+    _pendingBanner = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(kInset, 24.0, kInnerWidth - 2 * kInset, 22.0)];
+    _pendingLabel = addLabel(_pendingBanner, textFont(10.5, NSFontWeightSemibold), softBlueFg(), NSTextAlignmentLeft, NSZeroRect);
+    _pendingCancelPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
+    _pendingCancelPill.text = L(@"panel.switch.cancel");
+    _pendingCancelPill.onAction = ^{ [weakSelf.delegate popoverRequestCancelPendingBoot]; };
+    [_pendingBanner addSubview:_pendingCancelPill];
+    _pendingBanner.hidden = YES;
+    [_switchCard addSubview:_pendingBanner];
+
+    _bootHyperBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
+    _bootHyperBtn.text = L(@"cc.boot.hyperos");
+    _bootHyperBtn.onAction = ^{ [weakSelf triggerBootID:@"android"]; };
+    [_switchCard addSubview:_bootHyperBtn];
+
+    _bootUbuntuBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
+    _bootUbuntuBtn.text = L(@"cc.boot.ubuntu");
+    _bootUbuntuBtn.onAction = ^{ [weakSelf triggerBootID:@"ubuntu"]; };
+    [_switchCard addSubview:_bootUbuntuBtn];
+
+    _bootUpgradeBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleAccentSubtle];
+    _bootUpgradeBtn.text = L(@"cc.boot.upgrade");
+    _bootUpgradeBtn.onAction = ^{
+        ErhaiStatusPopoverController *s = weakSelf;
+        if (!s) return;
+        if ([s.delegate respondsToSelector:@selector(popoverRequestMaintUpgrade)]) {
+            [s.delegate popoverRequestMaintUpgrade];
+        }
+    };
+    [_switchCard addSubview:_bootUpgradeBtn];
+    [_dashboardGroup addSubview:_switchCard];
+
+    // Optional legacy actions slot (hidden when nil)
     _actionsCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
     if (_actionsView) [_actionsCard addSubview:_actionsView];
     [_dashboardGroup addSubview:_actionsCard];
 
-    _switchCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    _pendingBanner = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
-    _pendingLabel = addLabel(_pendingBanner, titleFont(), [NSColor controlAccentColor], NSTextAlignmentLeft, NSZeroRect);
-    _pendingCancelPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSubtle];
-    _pendingCancelPill.text = L(@"panel.switch.cancel");
-    _pendingCancelPill.onAction = ^{ [weakSelf.delegate popoverRequestCancelPendingBoot]; };
-    [_pendingBanner addSubview:_pendingCancelPill];
-    [_switchCard addSubview:_pendingBanner];
-    _bootInfo = addLabel(_switchCard, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft, NSZeroRect);
-    _bootInfo.lineBreakMode = NSLineBreakByWordWrapping;
-    _bootInfo.maximumNumberOfLines = 0;
-    [(NSTextFieldCell *)_bootInfo.cell setWraps:YES];
-    [_dashboardGroup addSubview:_switchCard];
+    // Drawer toggle row (2 buttons side-by-side, default both collapsed)
+    _drawerToggleRow = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, kDrawerToggleHeight)];
+    CGFloat half = floor((kInnerWidth - kGap) / 2.0);
+    _packsToggleBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleCard];
+    _packsToggleBtn.text = L(@"cc.drawer.packs");
+    _packsToggleBtn.symbolName = @"shippingbox";
+    _packsToggleBtn.frame = NSMakeRect(0, 0, half, kDrawerToggleHeight);
+    _packsToggleBtn.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerPacks]; };
+    [_drawerToggleRow addSubview:_packsToggleBtn];
+
+    _telemetryToggleBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleCard];
+    _telemetryToggleBtn.text = L(@"cc.drawer.telemetry");
+    _telemetryToggleBtn.symbolName = @"waveform.path.ecg";
+    _telemetryToggleBtn.frame = NSMakeRect(half + kGap, 0, kInnerWidth - half - kGap, kDrawerToggleHeight);
+    _telemetryToggleBtn.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
+    [_drawerToggleRow addSubview:_telemetryToggleBtn];
+    [_dashboardGroup addSubview:_drawerToggleRow];
+
+    [self buildPacksDrawer];
+    [self buildTelemetryDrawer];
+    [self buildBrandSection];
 }
 
-- (void)buildComputeRow {
-    _computeRow = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
-    [_dashboardGroup addSubview:_computeRow];
-    CGFloat contentW = kTileWidth - 2 * kInset;
+- (void)buildPacksDrawer {
+    __weak typeof(self) weakSelf = self;
+    _packsDrawer = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _packsDrawer.drawerStyle = YES;
+    CGFloat w = kInnerWidth - 2 * kInset;
 
-    _cpuCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    [_computeRow addSubview:_cpuCard];
-    addCardHeader(_cpuCard, @"cpu", L(@"panel.cpu.title"), 66.0, NULL);
-    _cpuPctLabel = addLabel(_cpuCard, digitFont(16.5, NSFontWeightBold), [NSColor labelColor], NSTextAlignmentRight,
-                            NSMakeRect(kTileWidth - kInset - 57.0, 7.0, 57.0, 21.0));
-    _cpuSparkView = [[ErhaiSparklineView alloc] initWithFrame:NSMakeRect(kInset, 33.0, contentW, 26.0)];
-    _cpuSparkView.primaryColor = [NSColor controlAccentColor];
-    [_cpuCard addSubview:_cpuSparkView];
-    _cpuFreqLabel = addLabel(_cpuCard, footerFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
-                             NSMakeRect(kInset, 64.0, contentW, 15.0));
-    _cpuDetail = [[ErhaiDetailList alloc] initWithFontSize:10.0];
-    _cpuLoadRow = [_cpuDetail addRow:L(@"panel.cpu.kv.load")];
-    _cpuSplitRow = [_cpuDetail addRow:L(@"panel.cpu.kv.split")];
-    for (unsigned i = 0; i < kErhaiMaxClusters; ++i) _cpuClusterRow[i] = [_cpuDetail addRow:[self clusterName:i]];
-    [_cpuCard addSubview:_cpuDetail];
+    _sysPackTitle = addLabel(_packsDrawer, textFont(11.5, NSFontWeightSemibold), [NSColor labelColor], NSTextAlignmentLeft,
+                             NSMakeRect(kInset, 10.0, w - 84.0, 15.0));
+    _sysPackTitle.stringValue = L(@"cc.packs.system");
+    _sysPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
+                           NSMakeRect(kInset, 25.0, w - 84.0, 14.0));
+    _sysPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSolid];
+    _sysPackBtn.onAction = ^{
+        ErhaiStatusPopoverController *s = weakSelf;
+        if (!s) return;
+        BOOL hasUpdate = [s hasPlatformUpdate];
+        if (hasUpdate && [s.delegate respondsToSelector:@selector(popoverRequestMaintUpgrade)]) {
+            [s.delegate popoverRequestMaintUpgrade];
+        } else if ([s.delegate respondsToSelector:@selector(popoverRequestCheckUpdates)]) {
+            [s.delegate popoverRequestCheckUpdates];
+        }
+    };
+    [_packsDrawer addSubview:_sysPackBtn];
 
-    _memCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    [_computeRow addSubview:_memCard];
-    _memSymbolView = addCardHeader(_memCard, @"square.stack.3d.up", L(@"panel.mem.title"), 66.0, NULL);
-    _memPctLabel = addLabel(_memCard, digitFont(16.5, NSFontWeightBold), [NSColor labelColor], NSTextAlignmentRight,
-                            NSMakeRect(kTileWidth - kInset - 57.0, 7.0, 57.0, 21.0));
-    _memBarView = [[ErhaiCapsuleBarView alloc] initWithFrame:NSMakeRect(kInset, 42.5, contentW, 7.0)];
-    [_memCard addSubview:_memBarView];
-    _memUsedLabel = addLabel(_memCard, footerFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft, NSZeroRect);
-    _memPressureDot = [[ErhaiDotView alloc] initWithFrame:NSZeroRect];
-    [_memCard addSubview:_memPressureDot];
-    _memPressureLabel = addLabel(_memCard, textFont(10.5, NSFontWeightRegular), [NSColor secondaryLabelColor],
-                                 NSTextAlignmentRight, NSZeroRect);
-    _memDetail = [[ErhaiDetailList alloc] initWithFontSize:10.0];
-    _memAppRow = [_memDetail addRow:L(@"panel.mem.kv.app")];
-    _memWiredRow = [_memDetail addRow:L(@"panel.mem.kv.wired")];
-    _memCompRow = [_memDetail addRow:L(@"panel.mem.kv.comp")];
-    _memSwapRow = [_memDetail addRow:L(@"panel.mem.kv.swap")];
-    [_memCard addSubview:_memDetail];
+    ErhaiHairlineView *sep1 = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(kInset, 45.0, w, 1.0)];
+    [_packsDrawer addSubview:sep1];
+
+    _metalPackTitle = addLabel(_packsDrawer, textFont(11.5, NSFontWeightSemibold), [NSColor labelColor], NSTextAlignmentLeft,
+                               NSMakeRect(kInset, 52.0, w - 92.0, 15.0));
+    _metalPackTitle.stringValue = L(@"cc.packs.metal");
+    _metalPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
+                             NSMakeRect(kInset, 67.0, w - 92.0, 14.0));
+    _metalPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSubtle];
+    _metalPackBtn.onAction = ^{ [weakSelf copyPackCommand:kPackMetalCmd isMetal:YES]; };
+    [_packsDrawer addSubview:_metalPackBtn];
+
+    ErhaiHairlineView *sep2 = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(kInset, 87.0, w, 1.0)];
+    [_packsDrawer addSubview:sep2];
+
+    _inferPackTitle = addLabel(_packsDrawer, textFont(11.5, NSFontWeightSemibold), [NSColor labelColor], NSTextAlignmentLeft,
+                               NSMakeRect(kInset, 94.0, w - 92.0, 15.0));
+    _inferPackTitle.stringValue = L(@"cc.packs.infer");
+    _inferPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
+                             NSMakeRect(kInset, 109.0, w - 92.0, 14.0));
+    _inferPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSubtle];
+    _inferPackBtn.onAction = ^{ [weakSelf copyPackCommand:kPackInferCmd isMetal:NO]; };
+    [_packsDrawer addSubview:_inferPackBtn];
+
+    NSTextField *cmdHint = addLabel(_packsDrawer, monoFont(9.0, NSFontWeightRegular), [NSColor tertiaryLabelColor],
+                                    NSTextAlignmentLeft, NSMakeRect(kInset, 129.0, w, 13.0));
+    cmdHint.stringValue = @"sudo piano-update install --pack directmetal | directinfer";
+
+    [_dashboardGroup addSubview:_packsDrawer];
 }
 
-- (void)buildNetCard {
-    _netCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    [_dashboardGroup addSubview:_netCard];
-    NSTextField *title = nil;
-    _netSymbolView = addCardHeader(_netCard, @"network", L(@"panel.net.title"), 110.0, &title);
-    _netTitleLabel = title;
-    _netSessionLabel = addLabel(_netCard, digitFont(10.0, NSFontWeightRegular), [NSColor tertiaryLabelColor],
-                                NSTextAlignmentRight, NSMakeRect(146.0, 11.0, kInnerWidth - kInset - 146.0, 14.0));
-    NSFont *arrowFont = textFont(13.0, NSFontWeightBold), *rateFont = digitFont(14.5, NSFontWeightBold);
-    _netDownArrow = addLabel(_netCard, arrowFont, [NSColor systemCyanColor], NSTextAlignmentLeft,
-                             NSMakeRect(kInset, 41.0, 15.0, 18.0));
-    _netDownArrow.stringValue = @"↓";
-    _netDownValueLabel = addLabel(_netCard, rateFont, [NSColor labelColor], NSTextAlignmentLeft,
-                                  NSMakeRect(26.0, 40.0, 96.0, 20.0));
-    _netUpArrow = addLabel(_netCard, arrowFont, [NSColor systemGreenColor], NSTextAlignmentLeft,
-                           NSMakeRect(124.0, 41.0, 15.0, 18.0));
-    _netUpArrow.stringValue = @"↑";
-    _netUpValueLabel = addLabel(_netCard, rateFont, [NSColor labelColor], NSTextAlignmentLeft,
-                                NSMakeRect(138.0, 40.0, 92.0, 20.0));
-    _netSparkView = [[ErhaiSparklineView alloc] initWithFrame:NSMakeRect(kInnerWidth - kInset - 90.0, 36.0, 90.0, 28.0)];
-    _netSparkView.primaryColor = [NSColor systemCyanColor];
-    _netSparkView.secondaryColor = [NSColor systemGreenColor];
-    [_netCard addSubview:_netSparkView];
-    _netDetail = [[ErhaiDetailList alloc] initWithFontSize:10.5];
-    _netIfaceRow = [_netDetail addRow:L(@"panel.net.kv.iface")];
-    _netPacketsRow = [_netDetail addRow:L(@"panel.net.kv.packets")];
-    [_netCard addSubview:_netDetail];
+- (void)buildTelemetryDrawer {
+    __weak typeof(self) weakSelf = self;
+    _telemetryDrawer = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _telemetryDrawer.drawerStyle = YES;
+    _geekKeys = [NSMutableArray array];
+    _geekVals = [NSMutableArray array];
+
+    // 8 compact monospace rows in a 2-column grid (16 cells total)
+    NSArray<NSString *> *labels = @[
+        @"CPU c0", @"CPU c1",
+        @"GPU", @"Temps",
+        @"VBUS/IBUS", @"Cell",
+        @"Mem/Swap", @"Net",
+    ];
+    for (NSString *lbl in labels) {
+        NSTextField *k = makeLabel(monoFont(9.5, NSFontWeightRegular), [NSColor tertiaryLabelColor], NSTextAlignmentLeft);
+        k.stringValue = lbl;
+        NSTextField *v = makeLabel(monoFont(9.5, NSFontWeightMedium), [NSColor labelColor], NSTextAlignmentRight);
+        v.stringValue = @"--";
+        [_telemetryDrawer addSubview:k];
+        [_telemetryDrawer addSubview:v];
+        [_geekKeys addObject:k];
+        [_geekVals addObject:v];
+    }
+
+    _policyField = makeLabel(monoFont(9.0, NSFontWeightRegular), [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    _policyField.lineBreakMode = NSLineBreakByWordWrapping;
+    _policyField.maximumNumberOfLines = 0;
+    [(NSTextFieldCell *)_policyField.cell setWraps:YES];
+    [_telemetryDrawer addSubview:_policyField];
+
+    // Keep _historyView hosted inside the telemetry drawer so panel_events.m's
+    // c.historyView.superview.hidden invariant holds identically.
+    _historyCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _historyCard.hidden = YES;
+    if (_historyView) [_historyCard addSubview:_historyView];
+    [_telemetryDrawer addSubview:_historyCard];
+
+    _copyDiagBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
+    _copyDiagBtn.symbolName = @"doc.on.doc";
+    _copyDiagBtn.text = L(@"cc.diag.copy");
+    _copyDiagBtn.onAction = ^{ [weakSelf copyRedactedDiagnostics]; };
+    [_telemetryDrawer addSubview:_copyDiagBtn];
+
+    [_dashboardGroup addSubview:_telemetryDrawer];
 }
 
-- (void)buildPowerCard {
-    _powerCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    [_dashboardGroup addSubview:_powerCard];
-    _powerSymbolView = makeSymbolView(@"battery.100percent", 13.0, [NSColor systemGreenColor]);
-    _powerSymbolView.frame = NSMakeRect(kInset, 10.0, 18.0, 18.0);
-    [_powerCard addSubview:_powerSymbolView];
-    _powerStateLabel = addLabel(_powerCard, digitFont(13.0, NSFontWeightSemibold), [NSColor labelColor],
-                                NSTextAlignmentLeft, NSZeroRect);
-    _powerBadgePill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
-    [_powerCard addSubview:_powerBadgePill];
-    _powerBarView = [[ErhaiCapsuleBarView alloc] initWithFrame:NSMakeRect(kInset, 38.0, kInnerWidth - 2 * kInset, 6.0)];
-    [_powerCard addSubview:_powerBarView];
-    _powerTimeLabel = addLabel(_powerCard, digitFont(11.0, NSFontWeightRegular), [NSColor secondaryLabelColor],
-                               NSTextAlignmentLeft, NSZeroRect);
-    _thermalDot = [[ErhaiDotView alloc] initWithFrame:NSZeroRect];
-    [_powerCard addSubview:_thermalDot];
-    _thermalLabel = addLabel(_powerCard, digitFont(11.0, NSFontWeightRegular), [NSColor secondaryLabelColor],
-                             NSTextAlignmentRight, NSZeroRect);
-    _powerDetail = [[ErhaiDetailList alloc] initWithFontSize:10.5];
-    _powerInputRow = [_powerDetail addRow:L(@"panel.power.kv.input")];
-    _powerWattsRow = [_powerDetail addRow:L(@"panel.power.kv.power")];
-    _powerBatteryRow = [_powerDetail addRow:L(@"panel.power.kv.battery")];
-    _powerThermalRow = [_powerDetail addRow:L(@"panel.power.kv.thermal")];
-    [_powerCard addSubview:_powerDetail];
+- (void)buildBrandSection {
+    __weak typeof(self) weakSelf = self;
+    _aboutDrawer = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _aboutDrawer.drawerStyle = YES;
+
+    ErhaiCircularImageView *ava = [[ErhaiCircularImageView alloc] initWithFrame:NSMakeRect(kInset, 12.0, 40.0, 40.0)];
+    ava.circle = YES;
+    ava.image = loadBundlePNG(@"xiaohongshu-avatar");
+    [_aboutDrawer addSubview:ava];
+
+    ErhaiPillView *xhs = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleXHS];
+    xhs.text = L(@"cc.brand.xhs");
+    CGFloat xhsW = MAX(42.0, xhs.fittedWidth - 2.0);
+    xhs.frame = NSMakeRect(60.0, 14.0, xhsW, 16.0);
+    [_aboutDrawer addSubview:xhs];
+
+    NSTextField *brandName = addLabel(_aboutDrawer, textFont(11.5, NSFontWeightBold), [NSColor labelColor],
+                                      NSTextAlignmentLeft, NSMakeRect(NSMaxX(xhs.frame) + 5.0, 14.0, 120.0, 16.0));
+    brandName.stringValue = L(@"cc.brand.name");
+
+    NSTextField *xhsID = addLabel(_aboutDrawer, captionFont(), [NSColor secondaryLabelColor],
+                                  NSTextAlignmentLeft, NSMakeRect(60.0, 32.0, 180.0, 14.0));
+    xhsID.stringValue = L(@"cc.brand.id");
+
+    NSTextField *copyLine = addLabel(_aboutDrawer, textFont(10.0, NSFontWeightSemibold), [NSColor labelColor],
+                                     NSTextAlignmentLeft, NSMakeRect(kInset, 58.0, 236.0, 14.0));
+    copyLine.stringValue = L(@"cc.brand.copyright");
+
+    ErhaiPillView *repoBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
+    repoBtn.text = @"github.com/lenzhang/UniXNU-xiaomipad8pro";
+    repoBtn.frame = NSMakeRect(kInset, 76.0, 234.0, 18.0);
+    repoBtn.onAction = ^{
+        NSURL *url = [NSURL URLWithString:kRepoURLString];
+        if ([weakSelf.delegate respondsToSelector:@selector(popoverRequestOpenURL:)]) {
+            [weakSelf.delegate popoverRequestOpenURL:url];
+        } else if (url) {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    };
+    [_aboutDrawer addSubview:repoBtn];
+
+    NSTextField *thanks = addLabel(_aboutDrawer, textFont(9.5, NSFontWeightRegular), [NSColor secondaryLabelColor],
+                                   NSTextAlignmentLeft, NSMakeRect(kInset, 98.0, 236.0, 14.0));
+    thanks.stringValue = L(@"cc.brand.thanks");
+
+    ErhaiCircularImageView *qr = [[ErhaiCircularImageView alloc] initWithFrame:NSMakeRect(kInnerWidth - kInset - 66.0, 14.0, 66.0, 66.0)];
+    qr.whiteBackdrop = YES;
+    qr.cornerRadius = 7.0;
+    qr.image = loadBundlePNG(@"follow-xiaohongshu");
+    [_aboutDrawer addSubview:qr];
+    [_dashboardGroup addSubview:_aboutDrawer];
+
+    _brandFooter = [[ErhaiBrandFooterView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, kBrandBarHeight)];
+    _brandFooter.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerAbout]; };
+    [_dashboardGroup addSubview:_brandFooter];
 }
 
-- (void)buildHardwareCard {
-    _hwCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
-    [_dashboardGroup addSubview:_hwCard];
-    addCardHeader(_hwCard, @"desktopcomputer", L(@"panel.hw.title"), kInnerWidth - kTitleX - kInset, NULL);
-    _hwDetail = [[ErhaiDetailList alloc] initWithFontSize:10.5];
-    _hwGpuRow = [_hwDetail addRow:L(@"panel.hw.kv.gpu")];
-    _hwDisplayRow = [_hwDetail addRow:L(@"panel.hw.kv.display")];
-    _hwStorageRow = [_hwDetail addRow:L(@"panel.hw.kv.storage")];
-    _hwUptimeRow = [_hwDetail addRow:L(@"panel.hw.kv.uptime")];
-    _hwSystemRow = [_hwDetail addRow:L(@"panel.hw.kv.system")];
-    NSMutableArray *system = [NSMutableArray array];
-    if (_model.kernelRelease) [system addObject:[@"XNU " stringByAppendingString:_model.kernelRelease]];
-    if (_model.platformCommit) [system addObject:[_model.platformCommit substringToIndex:MIN(7u, _model.platformCommit.length)]];
-    [_hwDetail setValue:system.count ? ErhaiJoin(system) : nil ofRow:_hwSystemRow];
-    [_hwCard addSubview:_hwDetail];
-}
+#pragma mark - Customize Mode
 
-// A checkbox per flag, two to a row, the last across the card; returns the bottom.
 - (CGFloat)addFlagBoxes:(const ErhaiFlagBox *)boxes count:(NSUInteger)count to:(NSView *)card {
     CGFloat columnW = (kInnerWidth - 2 * kInset - 6.0) / 2.0;
     for (NSUInteger i = 0; i < count; ++i) {
@@ -1362,14 +1640,11 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     _panelPrefCard.frame = NSMakeRect(0, 0, kInnerWidth, y + 6.0);
     [_panelPrefCard viewWithTag:ErhaiFlagPanelBootSwitch].hidden = !_model.hasBootSwitch;
 
-    // One row per quick control: shown in the panel, and as its own menu bar item.
     _controlsPrefCard = [self addPrefCard:@"cust.controls.section"];
-    NSTextField *panelHead = addLabel(_controlsPrefCard, captionFont(), [NSColor tertiaryLabelColor],
-                                      NSTextAlignmentCenter, NSMakeRect(kInnerWidth - 160.0, 10.0, 70.0, 14.0));
-    panelHead.stringValue = L(@"cust.controls.panel");
-    NSTextField *barHead = addLabel(_controlsPrefCard, captionFont(), [NSColor tertiaryLabelColor],
-                                    NSTextAlignmentCenter, NSMakeRect(kInnerWidth - 84.0, 10.0, 70.0, 14.0));
-    barHead.stringValue = L(@"cust.controls.bar");
+    addLabel(_controlsPrefCard, captionFont(), [NSColor tertiaryLabelColor],
+             NSTextAlignmentCenter, NSMakeRect(kInnerWidth - 160.0, 10.0, 70.0, 14.0)).stringValue = L(@"cust.controls.panel");
+    addLabel(_controlsPrefCard, captionFont(), [NSColor tertiaryLabelColor],
+             NSTextAlignmentCenter, NSMakeRect(kInnerWidth - 84.0, 10.0, 70.0, 14.0)).stringValue = L(@"cust.controls.bar");
     _chkControlPanel = [NSMutableArray array];
     _chkControlBar = [NSMutableArray array];
     y = 30.0;
@@ -1419,6 +1694,94 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 - (void)setLaunchAtLogin:(BOOL)launchAtLogin {
     _launchAtLogin = launchAtLogin;
     _chkLaunchAtLogin.state = launchAtLogin ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+#pragma mark - Actions
+
+- (void)toggleDrawer:(ErhaiDrawerMode)mode {
+    _drawer = (_drawer == mode) ? ErhaiDrawerNone : mode;
+    _expanded = (_drawer == ErhaiDrawerTelemetry);
+    if (_drawer != ErhaiDrawerTelemetry) _diagCopied = NO;
+    if (_drawer != ErhaiDrawerPacks) { _metalCopied = NO; _inferCopied = NO; }
+    if (self.isViewLoaded) {
+        [self refreshPacksDrawer];
+        [self relayout];
+        if (_expanded && !_customizeMode) [self.delegate popoverNeedsDetails];
+    }
+}
+
+- (void)applyTorchLevel:(int)ma {
+    _piano.torchLevelMa = ma;
+    [self refreshQuickTiles];
+    [self relayout];
+    if ([self.delegate respondsToSelector:@selector(popoverRequestSetTorchLevel:)]) {
+        [self.delegate popoverRequestSetTorchLevel:ma];
+    }
+}
+
+- (void)triggerBootID:(NSString *)identifier {
+    for (ErhaiBootTarget *target in _bootTargets) {
+        if ([target.identifier isEqualToString:identifier]) {
+            [self.delegate popoverRequestBoot:target];
+            return;
+        }
+    }
+}
+
+- (void)copyPackCommand:(NSString *)cmd isMetal:(BOOL)isMetal {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:cmd forType:NSPasteboardTypeString];
+    if (isMetal) _metalCopied = YES;
+    else _inferCopied = YES;
+    [self refreshPacksDrawer];
+}
+
+- (void)copyRedactedDiagnostics {
+    NSMutableString *buf = [NSMutableString string];
+    [buf appendFormat:@"Device: Xiaomi Pad 8 Pro (piano)\n"];
+    [buf appendFormat:@"System: %@\n", _model.macOSLabel ?: @"macOS"];
+    [buf appendFormat:@"Platform: %@\n", ErhaiVersionLabel(_model.platformVersion, _model.platformCommit)];
+    if (_model.kernelRelease) [buf appendFormat:@"Kernel: XNU %@\n", _model.kernelRelease];
+    if (_lastPower.valid) {
+        [buf appendFormat:@"Power: %d%% %@ (%@) Input=%.1fW Sys=%.1fW VBUS=%umV IBUS=%umA\n",
+         _lastPower.percent,
+         _lastPower.online ? @"AC" : @"Battery",
+         ErhaiSignedWatts(_lastPower.batteryW),
+         _lastPower.inputW,
+         _lastPower.loadW,
+         _lastPower.inputMv,
+         _lastPower.inputMa];
+    }
+    if (_piano.clusterSummaries.count) {
+        [buf appendFormat:@"CPU: %@\n", [_piano.clusterSummaries componentsJoinedByString:@"  "]];
+    } else if (_lastCpu.valid) {
+        [buf appendFormat:@"CPU: %.0f%%\n", _lastCpu.totalPercent];
+    }
+    if (_piano.gpuValid) {
+        [buf appendFormat:@"GPU: %.0f MHz L%d cap=%.0f MHz why=%@ temp=%.1fC\n",
+         _piano.gpuMhz, _piano.gpuLevel, _piano.gpuCapMhz, _piano.gpuWhy ?: @"-", _piano.gpuTempC];
+    }
+    if (_piano.skinTempValid) [buf appendFormat:@"SkinTemp: %.1fC\n", _piano.skinTempC];
+    if (_piano.battTempValid) [buf appendFormat:@"BattTemp: %.1fC\n", _piano.battTempC];
+    if (_piano.displayRefreshValid) [buf appendFormat:@"Display: %.0f Hz\n", _piano.displayRefreshHz];
+    if (_lastMem.valid) {
+        [buf appendFormat:@"Memory: %@ / %@ GB (%@)\n",
+         ErhaiGiB(_lastMem.usedBytes), ErhaiGiB(_lastMem.totalBytes),
+         pressureText(_lastDetails.pressureValid ? _lastDetails.pressureLevel : 1)];
+    }
+    if (_piano.directMetalDetail) [buf appendFormat:@"DirectMetal: %@\n", _piano.directMetalDetail];
+    if (_piano.directInferDetail) [buf appendFormat:@"DirectInfer: %@\n", _piano.directInferDetail];
+    if (_piano.keyboardLinkFailed) [buf appendString:@"KeyboardLink: FAILED\n"];
+    if (_piano.policyText.length) [buf appendFormat:@"Policy: %@\n", _piano.policyText];
+
+    NSString *redacted = ErhaiRedactDiagnostics(buf);
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:redacted forType:NSPasteboardTypeString];
+    _diagCopied = YES;
+    _copyDiagBtn.text = L(@"cc.diag.copied");
+    _copyDiagBtn.style = ErhaiPillStyleGreenSoft;
 }
 
 #pragma mark - Preferences
@@ -1477,7 +1840,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     [self.delegate popoverRequestLaunchAtLogin:box.state == NSControlStateValueOn];
 }
 
-#pragma mark - Layout
+#pragma mark - State Setters & Layout
 
 - (void)setCustomizeMode:(BOOL)customizeMode {
     if (_customizeMode == customizeMode) return;
@@ -1491,6 +1854,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 - (void)setExpanded:(BOOL)expanded {
     if (_expanded == expanded) return;
     _expanded = expanded;
+    _drawer = expanded ? ErhaiDrawerTelemetry : (_drawer == ErhaiDrawerTelemetry ? ErhaiDrawerNone : _drawer);
     if (self.isViewLoaded) {
         [self relayout];
         if (_expanded && !_customizeMode) [self.delegate popoverNeedsDetails];
@@ -1503,8 +1867,6 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     if (!screen) return;
     NSRect anchor = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
     NSRect visible = screen.visibleFrame;
-    // Stay below the anchor even with a hidden menu bar. Reserve the menu bar's
-    // own thickness for the popover arrow and window edge outside the view.
     _availableHeight = floor(MIN(NSMinY(anchor), NSMaxY(visible)) - NSMinY(visible)
                              - NSStatusBar.systemStatusBar.thickness);
     if (self.isViewLoaded) [self relayout];
@@ -1512,11 +1874,29 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 
 - (void)viewDidLayout {
     [super viewDidLayout];
-    // AppKit may allocate less than requested, e.g. during a display change.
     _scroll.frame = NSMakeRect(0, kContentTop, kPopoverWidth, MAX(0, NSHeight(_container.bounds) - kContentTop));
 }
 
-// Stacks the visible cards, each laid out by its own method, and sizes the popover to them.
+static CGFloat layoutHosted(NSView *view) {
+    if (!view) return 0.0;
+    CGFloat width = kInnerWidth - 2 * kInset;
+    [view setFrameSize:NSMakeSize(width, NSHeight(view.frame))];
+    CGFloat h = ceil(view.fittingSize.height);
+    view.frame = NSMakeRect(kInset, kInset, width, h);
+    return h + 2 * kInset;
+}
+
+- (BOOL)hasPlatformUpdate {
+    return (_updateState == ErhaiUpdateStateAvailable && _latestVersion.length > 0) ||
+           _piano.updateAvailableText.length > 0;
+}
+
+- (NSString *)availableVersionLabel {
+    if (_latestVersion.length > 0) return ErhaiVersionLabel(_latestVersion, nil);
+    NSString *first = [_piano.updateAvailableText componentsSeparatedByString:@" "].firstObject;
+    return first.length ? ([first hasPrefix:@"v"] ? first : [@"v" stringByAppendingString:first]) : @"";
+}
+
 - (void)relayout {
     [self layoutHeader];
     CGFloat bodyH = _customizeMode ? [self layoutCustomize] : [self layoutDashboard];
@@ -1528,8 +1908,6 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     _scroll.frame = NSMakeRect(0, kContentTop, kPopoverWidth, v.clip);
     [_document scrollPoint:NSMakePoint(0, v.offset)];
     NSSize size = NSMakeSize(kPopoverWidth, v.height);
-    // NSPopover resizes its window and content view itself; resizing the content view first leaves it believing the
-    // size already matches, so expanding would clip the top.
     self.preferredContentSize = size;
     if (self.owningPopover) {
         self.owningPopover.contentSize = size;
@@ -1551,38 +1929,162 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     return y + kToggleHeight;
 }
 
-// A hosted SwiftUI view fills its card at the height its content asks for.
-static CGFloat layoutHosted(NSView *view) {
-    if (!view) return 0.0;
+- (CGFloat)layoutAlertBanner {
+    BOOL showUpdate = [self hasPlatformUpdate];
+    BOOL warm = thermalLevel(_lastThermal) >= 2 || (_piano.skinTempValid && _piano.skinTempC >= 43.0);
+    BOOL kbFail = _piano.keyboardLinkFailed;
+    if (!showUpdate && !warm && !kbFail) return 0.0;
+
+    if (showUpdate) {
+        _alertBanner.warning = NO;
+        _alertBanner.titleField.stringValue = [NSString stringWithFormat:L(@"cc.banner.updateTitle"), [self availableVersionLabel]];
+        _alertBanner.subField.stringValue = L(@"cc.banner.updateSub");
+        _alertBanner.actionBtn.text = L(@"cc.banner.upgradeBtn");
+    } else {
+        _alertBanner.warning = YES;
+        if (kbFail) {
+            _alertBanner.titleField.stringValue = L(@"cc.banner.kbTitle");
+        } else {
+            NSString *temp = _piano.skinTempValid ? ErhaiTemp(_piano.skinTempC) : @"";
+            _alertBanner.titleField.stringValue = [NSString stringWithFormat:L(@"cc.banner.thermalTitle"), temp];
+        }
+        _alertBanner.subField.stringValue = L(@"cc.banner.alertSub");
+        _alertBanner.actionBtn.text = L(@"cc.banner.telemetryBtn");
+    }
+    _alertBanner.frame = NSMakeRect(0, 0, kInnerWidth, 48.0);
+    [_alertBanner layoutSubtree];
+    return 48.0;
+}
+
+- (CGFloat)layoutPowerCard {
+    CGFloat right = kInnerWidth - kInset;
+    CGFloat badgeW = MAX(56.0, MIN(_powerWattBadge.fittedWidth, 110.0));
+    _powerWattBadge.frame = NSMakeRect(right - badgeW, 8.0, badgeW, 20.0);
+    _powerTitleLabel.frame = NSMakeRect(32.0, 10.0, NSMinX(_powerWattBadge.frame) - 38.0, 16.0);
+    return 80.0;
+}
+
+- (CGFloat)layoutPerfCard {
+    CGFloat right = kInnerWidth - kInset;
+    CGFloat pillW = MAX(70.0, MIN(_thermalPill.fittedWidth, 128.0));
+    _thermalPill.frame = NSMakeRect(right - pillW, 8.0, pillW, 20.0);
+    _perfTitleLabel.frame = NSMakeRect(32.0, 10.0, NSMinX(_thermalPill.frame) - 38.0, 16.0);
+    return 58.0;
+}
+
+- (CGFloat)layoutBootStrip {
+    BOOL pending = _pendingText.length > 0;
     CGFloat width = kInnerWidth - 2 * kInset;
-    [view setFrameSize:NSMakeSize(width, NSHeight(view.frame))];
-    CGFloat h = ceil(view.fittingSize.height);
-    view.frame = NSMakeRect(kInset, kInset, width, h);
-    return h + 2 * kInset;
+    CGFloat btnY = pending ? 50.0 : 26.0;
+    _pendingBanner.hidden = !pending;
+    if (pending) {
+        _pendingLabel.stringValue = [NSString stringWithFormat:L(@"panel.switch.pending"), _pendingText];
+        CGFloat cancelW = MAX(48.0, _pendingCancelPill.fittedWidth);
+        _pendingCancelPill.frame = NSMakeRect(width - cancelW, 1.0, cancelW, 20.0);
+        _pendingLabel.frame = NSMakeRect(0, 3.0, width - cancelW - 6.0, 16.0);
+    }
+    _bootHintLabel.hidden = pending;
+    _bootHintLabel.stringValue = _bootStatus ?: @"";
+
+    CGFloat w1 = floor((width - 2 * 6.0) * 0.30);
+    CGFloat w2 = floor((width - 2 * 6.0) * 0.30);
+    CGFloat w3 = width - 2 * 6.0 - w1 - w2;
+    _bootHyperBtn.frame = NSMakeRect(kInset, btnY, w1, 28.0);
+    _bootUbuntuBtn.frame = NSMakeRect(kInset + w1 + 6.0, btnY, w2, 28.0);
+    _bootUpgradeBtn.frame = NSMakeRect(kInset + w1 + w2 + 12.0, btnY, w3, 28.0);
+    return pending ? kBootStripPendingHeight : kBootStripHeight;
+}
+
+- (CGFloat)layoutPacksDrawer {
+    if (_drawer != ErhaiDrawerPacks) return 0.0;
+    CGFloat right = kInnerWidth - kInset;
+    CGFloat b1W = MAX(58.0, _sysPackBtn.fittedWidth);
+    _sysPackBtn.frame = NSMakeRect(right - b1W, 16.0, b1W, 22.0);
+    CGFloat b2W = MAX(68.0, _metalPackBtn.fittedWidth);
+    _metalPackBtn.frame = NSMakeRect(right - b2W, 58.0, b2W, 22.0);
+    CGFloat b3W = MAX(68.0, _inferPackBtn.fittedWidth);
+    _inferPackBtn.frame = NSMakeRect(right - b3W, 100.0, b3W, 22.0);
+    return 148.0;
+}
+
+- (CGFloat)layoutTelemetryDrawer {
+    if (_drawer != ErhaiDrawerTelemetry) {
+        _historyCard.hidden = YES;
+        return 0.0;
+    }
+    CGFloat w = kInnerWidth - 2 * kInset;
+    CGFloat colW = floor((w - 12.0) / 2.0);
+    CGFloat y = 10.0;
+    for (NSUInteger i = 0; i < _geekKeys.count; ++i) {
+        NSUInteger row = i / 2, col = i % 2;
+        CGFloat x = kInset + col * (colW + 12.0);
+        CGFloat ry = y + row * 17.0;
+        CGFloat kw = MIN(labelWidth(_geekKeys[i], _geekKeys[i].stringValue), 62.0);
+        _geekKeys[i].frame = NSMakeRect(x, ry, kw, 14.0);
+        _geekVals[i].frame = NSMakeRect(x + kw + 2.0, ry, MAX(20.0, colW - kw - 2.0), 14.0);
+    }
+    y += ((_geekKeys.count + 1) / 2) * 17.0 + 4.0;
+
+    if (_piano.policyText.length) {
+        _policyField.hidden = NO;
+        _policyField.stringValue = _piano.policyText;
+        CGFloat ph = ceil([_policyField.cell cellSizeForBounds:NSMakeRect(0, 0, w, CGFLOAT_MAX)].height);
+        _policyField.frame = NSMakeRect(kInset, y, w, ph);
+        y += ph + 8.0;
+    } else {
+        _policyField.hidden = YES;
+    }
+
+    if (_historyView) {
+        _historyCard.hidden = NO;
+        CGFloat hh = layoutHosted(_historyView);
+        _historyCard.frame = NSMakeRect(0, y, kInnerWidth, hh);
+        y += hh + 8.0;
+    } else {
+        _historyCard.hidden = YES;
+    }
+
+    _copyDiagBtn.frame = NSMakeRect(kInset, y, w, 26.0);
+    return y + 26.0 + 10.0;
 }
 
 - (CGFloat)layoutDashboard {
-    ErhaiPrefs prefs = _store.prefs;
-    NSArray<NSView *> *cards = @[_computeRow, _netCard, _powerCard, _hwCard, _historyCard, _expandToggleBtn, _controlsCard,
-                                 _actionsCard, _switchCard, _emptyHintCard];
+    BOOL showTorchBar = _piano.torchAvailable && _piano.torchLevelMa > 0;
+    _packsToggleBtn.style = (_drawer == ErhaiDrawerPacks) ? ErhaiPillStyleDarkActive : ErhaiPillStyleCard;
+    _telemetryToggleBtn.style = (_drawer == ErhaiDrawerTelemetry) ? ErhaiPillStyleDarkActive : ErhaiPillStyleCard;
+    _packsToggleBtn.badgeDot = [self hasPlatformUpdate] || _toolUpdateAvailable;
+    _brandFooter.chevronField.stringValue = (_drawer == ErhaiDrawerAbout) ? @"▾" : @"▴";
+
+    NSArray<NSView *> *cards = @[
+        _alertBanner,
+        _tileGrid,
+        _torchBar,
+        _powerCard,
+        _perfCard,
+        _switchCard,
+        _actionsCard,
+        _drawerToggleRow,
+        _packsDrawer,
+        _telemetryDrawer,
+        _aboutDrawer,
+        _brandFooter,
+    ];
+    CGFloat tileGridH = kTileHeightCC * 2 + kGap;
     CGFloat heights[] = {
-        prefs.flags[ErhaiFlagPanelCompute] ? [self layoutComputeRow] : 0.0,
-        prefs.flags[ErhaiFlagPanelNetwork] ? [self layoutNetCard] : 0.0,
-        prefs.flags[ErhaiFlagPanelPower] ? [self layoutPowerCard] : 0.0,
-        _expanded ? [self layoutHardwareCard] : 0.0,
-        _expanded ? layoutHosted(_historyView) : 0.0,
-        [self layoutExpandToggle],
-        [self layoutControlsCard],
+        [self layoutAlertBanner],
+        tileGridH,
+        showTorchBar ? kTorchBarHeight : 0.0,
+        [self layoutPowerCard],
+        [self layoutPerfCard],
+        [self layoutBootStrip],
         layoutHosted(_actionsView),
-        prefs.flags[ErhaiFlagPanelBootSwitch] ? [self layoutBootSwitchCard] : 0.0,
-        0.0,
+        kDrawerToggleHeight,
+        [self layoutPacksDrawer],
+        [self layoutTelemetryDrawer],
+        (_drawer == ErhaiDrawerAbout) ? 120.0 : 0.0,
+        kBrandBarHeight,
     };
-    // The hint stands for the modules the Customize page turns on and off.
-    BOOL anyCard = NO;
-    for (NSUInteger i = 0; i < cards.count; ++i) {
-        if (cards[i] != _expandToggleBtn && cards[i] != _controlsCard && cards[i] != _actionsCard && heights[i] > 0) anyCard = YES;
-    }
-    if (!anyCard) heights[cards.count - 1] = [self layoutEmptyHint];
+
     CGFloat y = 0.0;
     for (NSUInteger i = 0; i < cards.count; ++i) {
         cards[i].hidden = heights[i] <= 0.0;
@@ -1592,198 +2094,145 @@ static CGFloat layoutHosted(NSView *view) {
     return y;
 }
 
-// A card's details below its summary, overlapping its bottom padding.
-- (CGFloat)heightWithDetail:(ErhaiDetailList *)list base:(CGFloat)base width:(CGFloat)width {
-    list.hidden = !_expanded;
-    if (!_expanded) return base;
-    CGFloat h = [list layoutWithWidth:width];
-    list.frame = NSMakeRect(0, base - 2.0, width, h);
-    return h > 0.0 ? base - 2.0 + h + kListBottom : base;
-}
-
-- (CGFloat)layoutComputeRow {
-    CGFloat h = MAX([self heightWithDetail:_cpuDetail base:kTileHeight width:kTileWidth],
-                    [self heightWithDetail:_memDetail base:kTileHeight width:kTileWidth]);
-    _cpuCard.frame = NSMakeRect(0, 0, kTileWidth, h);
-    _memCard.frame = NSMakeRect(kTileWidth + kGap, 0, kTileWidth, h);
-    CGFloat right = kTileWidth - kInset;
-    CGFloat pW = labelWidth(_memPressureLabel, _memPressureLabel.stringValue);
-    _memPressureLabel.frame = NSMakeRect(right - pW, 64.0, pW, 15.0);
-    _memPressureDot.frame = NSMakeRect(NSMinX(_memPressureLabel.frame) - 8.5, 68.0, 6.5, 6.5);
-    _memUsedLabel.frame = NSMakeRect(kInset, 64.0, MAX(0.0, NSMinX(_memPressureDot.frame) - 2.0 - kInset), 15.0);
-    return h;
-}
-
-- (CGFloat)layoutNetCard {
-    return [self heightWithDetail:_netDetail base:kNetHeight width:kInnerWidth];
-}
-
-// Expanded, the battery's temperature is in its own row.
-- (NSString *)thermalSummary {
-    if (_lowPower) return [NSString stringWithFormat:L(@"panel.thermal.lowPower"), _thermalState ?: @""];
-    return !_expanded && _batteryTemp ? [NSString stringWithFormat:L(@"panel.thermal.withTemp"), _thermalState, _batteryTemp]
-                                      : [NSString stringWithFormat:L(@"panel.thermal.only"), _thermalState ?: @""];
-}
-
-// The battery's bar and time row, or for a Mac without a battery only the thermal row.
-- (CGFloat)layoutPowerCard {
-    CGFloat right = kInnerWidth - kInset;
-    _powerBarView.hidden = _powerTimeLabel.hidden = !_batteryInstalled;
-    CGFloat badgeW = MIN(_powerBadgePill.fittedWidth, kInnerWidth / 2.0 - kInset);
-    _powerBadgePill.frame = NSMakeRect(right - badgeW, 11.0, badgeW, 16.0);
-    _powerStateLabel.frame = NSMakeRect(34.0, 10.0, NSMinX(_powerBadgePill.frame) - 4.0 - 34.0, 18.0);
-    CGFloat rowY = _batteryInstalled ? 53.0 : 36.0;
-    _thermalLabel.stringValue = [self thermalSummary];
-    CGFloat thW = MIN(labelWidth(_thermalLabel, _thermalLabel.stringValue), kInnerWidth / 2.0);
-    _thermalLabel.frame = NSMakeRect(right - thW, rowY, thW, 16.0);
-    _thermalDot.frame = NSMakeRect(NSMinX(_thermalLabel.frame) - 9.0, rowY + 4.5, 6.5, 6.5);
-    _powerTimeLabel.frame = NSMakeRect(kInset, rowY, NSMinX(_thermalDot.frame) - 4.0 - kInset, 16.0);
-    return [self heightWithDetail:_powerDetail base:rowY + 27.0 width:kInnerWidth];
-}
-
-- (CGFloat)layoutHardwareCard {
-    CGFloat h = [self heightWithDetail:_hwDetail base:kHardwareHeader width:kInnerWidth];
-    return h > kHardwareHeader ? h : 0.0;
-}
-
-- (CGFloat)layoutExpandToggle {
-    _expandToggleBtn.text = L(_expanded ? @"panel.expand.less" : @"panel.expand.more");
-    _expandToggleBtn.symbolName = _expanded ? @"chevron.up" : @"chevron.down";
-    return kToggleHeight;
-}
-
-// Up to four buttons a row, evenly spread across the card.
-- (CGFloat)layoutControlsCard {
-    NSMutableArray<ErhaiControlButton *> *visible = [NSMutableArray array];
-    for (ErhaiControlButton *b in _controlButtons) {
-        b.hidden = ![_store control:b.control.identifier inBar:NO];
-        if (!b.hidden) [visible addObject:b];
-    }
-    if (visible.count == 0) return 0.0;
-    CGFloat columnW = floor((kInnerWidth - 2 * kGap) / (CGFloat)kControlsPerRow);
-    for (NSUInteger i = 0; i < visible.count; ++i) {
-        NSUInteger row = i / kControlsPerRow, col = i % kControlsPerRow;
-        NSUInteger inRow = MIN((NSUInteger)kControlsPerRow, visible.count - row * kControlsPerRow);
-        CGFloat x0 = floor((kInnerWidth - columnW * (CGFloat)inRow) / 2.0);
-        visible[i].frame = NSMakeRect(x0 + columnW * (CGFloat)col, kInset + (kControlHeight + 10.0) * (CGFloat)row,
-                                      columnW, kControlHeight);
-    }
-    NSUInteger rows = (visible.count + kControlsPerRow - 1) / kControlsPerRow;
-    return kInset + (kControlHeight + 10.0) * (CGFloat)rows;
-}
-
-// The targets two to a row, a row stretched when alone, below the pending banner when a restart is pending.
-- (CGFloat)layoutBootSwitchCard {
-    if (!_model.hasBootSwitch) return 0.0;
-    BOOL pending = _pendingText.length > 0;
-    NSMutableArray<NSView *> *buttons = [NSMutableArray array];
-    for (ErhaiBootTarget *target in _bootTargets) {
-        if (target.button) [buttons addObject:_bootButtons[target.identifier]];
-    }
-    if (!pending && buttons.count == 0 && !_bootStatus.length) return 0.0;
-    _pendingLabel.stringValue = pending ? [NSString stringWithFormat:L(@"panel.switch.pending"), _pendingText] : @"";
-    CGFloat width = kInnerWidth - 2 * kInset;
-    _pendingBanner.hidden = !pending;
-    _pendingBanner.frame = NSMakeRect(kInset, 8.0, width, 24.0);
-    CGFloat cancelW = MAX(52.0, _pendingCancelPill.fittedWidth);
-    _pendingCancelPill.frame = NSMakeRect(width - cancelW, 2.0, cancelW, 20.0);
-    _pendingLabel.frame = NSMakeRect(2.0, 4.0, width - cancelW - 8.0, 16.0);
-    for (NSUInteger i = 0; i < buttons.count; ++i) {
-        PanelBox box = panelSwitchButton(i, buttons.count, pending);
-        buttons[i].frame = NSMakeRect(box.x, box.y, box.w, box.h);
-    }
-    CGFloat height = panelSwitchHeight(buttons.count, pending);
-    _bootInfo.hidden = !_bootStatus.length;
-    if (_bootInfo.hidden) return height;
-    _bootInfo.stringValue = _bootStatus;
-    CGFloat h = ceil([_bootInfo.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)].height);
-    _bootInfo.frame = NSMakeRect(kInset, height ?: kGap, width, h);
-    return NSMaxY(_bootInfo.frame) + kGap;
-}
-
-- (CGFloat)layoutEmptyHint {
-    _emptyHintLabel.frame = NSMakeRect(kInset, 20.0, kInnerWidth - 2 * kInset, 18.0);
-    return 58.0;
-}
-
 - (ErhaiDetail)detailsNeeded {
     if (_customizeMode) return 0;
     ErhaiPrefs prefs = _store.prefs;
-    ErhaiAvailable available = _available;
     ErhaiDetail d = 0;
     if (prefs.flags[ErhaiFlagPanelCompute]) {
         d |= ErhaiDetailMemory;
-        if ((available & ErhaiAvailableClusterFreq) || _expanded) d |= ErhaiDetailClusters;
-        if (available & ErhaiAvailableCpuTemp) d |= ErhaiDetailCpuTemp;
-        if (_expanded) d |= ErhaiDetailLoad;
+        if (_expanded) d |= ErhaiDetailClusters | ErhaiDetailLoad;
     }
     if (_expanded) {
         d |= ErhaiDetailHardware;
         if (prefs.flags[ErhaiFlagPanelNetwork]) d |= ErhaiDetailAddresses;
-        if (prefs.flags[ErhaiFlagPanelPower] && (available & ErhaiAvailableSpeedLimit)) d |= ErhaiDetailSpeedLimit;
     }
     return d;
 }
 
-#pragma mark - Updates
+#pragma mark - Refresh Methods
+
+- (void)refreshVersionPill {
+    BOOL hasNew = [self hasPlatformUpdate];
+    if (hasNew) {
+        _versionPill.text = [NSString stringWithFormat:L(@"cc.version.available"), [self availableVersionLabel]];
+        _versionPill.style = ErhaiPillStyleBlueSoft;
+        _versionPill.hidden = NO;
+    } else if (_model.platformVersion.length) {
+        _versionPill.text = [NSString stringWithFormat:L(@"cc.version.upToDate"), ErhaiVersionLabel(_model.platformVersion, nil)];
+        _versionPill.style = ErhaiPillStyleGreenSoft;
+        _versionPill.hidden = NO;
+    } else {
+        _versionPill.hidden = YES;
+    }
+}
+
+- (void)refreshQuickTiles {
+    ErhaiControl *rotate = [self controlWithID:@"auto-rotate"];
+    BOOL rotOn = rotate ? rotate.state == ErhaiControlOn : NO;
+    _rotateTile.enabled = rotate != nil;
+    _rotateTile.active = rotOn;
+    _rotateTile.subText = L(rotOn ? @"cc.tile.rotateOn" : @"cc.tile.rotateOff");
+
+    _limitTile.enabled = _piano.chargeLimitAvailable;
+    _limitTile.active = _piano.chargeLimitAvailable && _piano.chargeLimitOn;
+    _limitTile.subText = !_piano.chargeLimitAvailable
+        ? L(@"cc.tile.limitUnavailable")
+        : L(_piano.chargeLimitOn ? @"cc.tile.limitOn" : @"cc.tile.limitOff");
+
+    int torchMa = _piano.torchAvailable ? _piano.torchLevelMa : 0;
+    BOOL torchOn = _piano.torchAvailable && torchMa > 0;
+    _torchTile.enabled = _piano.torchAvailable;
+    _torchTile.active = torchOn;
+    _torchTile.symbolName = torchOn ? @"flashlight.on.fill" : @"flashlight.off.fill";
+    if (!_piano.torchAvailable) _torchTile.subText = L(@"cc.tile.torchUnavailable");
+    else if (torchMa <= 0) _torchTile.subText = L(@"cc.tile.torchOff");
+    else if (torchMa < 200) _torchTile.subText = L(@"cc.tile.torchLow");
+    else if (torchMa < 400) _torchTile.subText = L(@"cc.tile.torchMed");
+    else _torchTile.subText = L(@"cc.tile.torchHigh");
+
+    _torchLowBtn.style = (torchMa > 0 && torchMa < 200) ? ErhaiPillStyleAmberSoft : ErhaiPillStylePlain;
+    _torchMedBtn.style = (torchMa >= 200 && torchMa < 400) ? ErhaiPillStyleAmberSoft : ErhaiPillStylePlain;
+    _torchHighBtn.style = (torchMa >= 400) ? ErhaiPillStyleAmberSoft : ErhaiPillStylePlain;
+
+    ErhaiControl *awake = [self controlWithID:@"keep-awake"];
+    BOOL awakeOn = awake ? awake.state == ErhaiControlOn : NO;
+    _awakeTile.enabled = awake != nil;
+    _awakeTile.active = awakeOn;
+    _awakeTile.symbolName = awakeOn ? @"cup.and.saucer.fill" : @"cup.and.saucer";
+    _awakeTile.subText = L(awakeOn ? @"cc.tile.awakeOn" : @"cc.tile.awakeOff");
+}
+
+- (void)refreshPacksDrawer {
+    BOOL hasNew = [self hasPlatformUpdate];
+    NSString *curVer = ErhaiVersionLabel(_model.platformVersion, nil);
+    if (hasNew) {
+        _sysPackSub.stringValue = [NSString stringWithFormat:@"%@ → %@", curVer, [self availableVersionLabel]];
+        _sysPackBtn.text = L(@"cc.packs.upgrade");
+        _sysPackBtn.style = ErhaiPillStyleAccentSolid;
+    } else {
+        _sysPackSub.stringValue = [NSString stringWithFormat:@"%@ · %@", curVer, _model.macOSLabel ?: @"macOS"];
+        _sysPackBtn.text = L(@"cc.packs.check");
+        _sysPackBtn.style = ErhaiPillStyleAccentSubtle;
+    }
+
+    _metalPackSub.stringValue = _piano.directMetalDetail ?: L(@"cc.packs.latest");
+    _metalPackBtn.text = _metalCopied ? L(@"cc.packs.copied") : L(@"cc.packs.copyCmd");
+    _metalPackBtn.style = _metalCopied ? ErhaiPillStyleGreenSoft : ErhaiPillStyleAccentSubtle;
+
+    _inferPackSub.stringValue = _piano.directInferDetail ?: L(@"cc.packs.latest");
+    _inferPackBtn.text = _inferCopied ? L(@"cc.packs.copied") : L(@"cc.packs.copyCmd");
+    _inferPackBtn.style = _inferCopied ? ErhaiPillStyleGreenSoft : ErhaiPillStyleAccentSubtle;
+}
+
+- (void)syncBootButtons {
+    BOOL hasAndroid = NO, hasUbuntu = NO;
+    for (ErhaiBootTarget *t in _bootTargets) {
+        if ([t.identifier isEqualToString:@"android"]) hasAndroid = YES;
+        if ([t.identifier isEqualToString:@"ubuntu"]) hasUbuntu = YES;
+    }
+    _bootHyperBtn.enabled = hasAndroid;
+    _bootUbuntuBtn.enabled = hasUbuntu;
+    _bootUpgradeBtn.enabled = YES;
+}
 
 - (void)updateControls {
-    for (ErhaiControlButton *b in _controlButtons) [b refresh];
+    if (!self.isViewLoaded) return;
+    [self refreshQuickTiles];
 }
 
 - (void)setToolUpdateAvailable:(BOOL)available {
-    _moreBtn.badge = available;
+    _toolUpdateAvailable = available;
+    if (self.isViewLoaded) {
+        _moreBtn.badge = available || [self hasPlatformUpdate];
+        _packsToggleBtn.badgeDot = available || [self hasPlatformUpdate];
+    }
 }
 
 - (void)updatePlatformRelease:(ErhaiUpdateState)state latestVersion:(NSString *)latestVersion {
     _updateState = state;
     _latestVersion = [latestVersion copy];
     if (!self.isViewLoaded) return;
+    _moreBtn.badge = _toolUpdateAvailable || [self hasPlatformUpdate];
     [self refreshVersionPill];
-    [self layoutHeader];
-}
-
-- (void)refreshVersionPill {
-    BOOL newer = _updateState == ErhaiUpdateStateAvailable && _latestVersion.length > 0;
-    _versionPill.text = newer ? [@"↑ " stringByAppendingString:ErhaiVersionLabel(_latestVersion, nil)]
-                              : ErhaiVersionLabel(_model.platformVersion, nil);
-    _versionPill.style = newer ? ErhaiPillStyleAccentSolid : ErhaiPillStylePlain;
+    [self refreshPacksDrawer];
+    [self relayout];
 }
 
 - (void)updateBootTargets:(NSArray<ErhaiBootTarget *> *)targets pendingLabel:(NSString *)pendingLabel {
-    BOOL changed = ![_bootInfo.stringValue isEqualToString:_bootStatus ?: @""] || ![_bootTargets isEqualToArray:targets] ||
-                   !(_pendingText == pendingLabel || [_pendingText isEqualToString:pendingLabel]);
     _bootTargets = [targets copy];
     _pendingText = [pendingLabel copy];
-    if (!self.isViewLoaded || !changed) return;
+    if (!self.isViewLoaded) return;
     [self syncBootButtons];
     [self relayout];
 }
 
-// A button for each target that has one; the others' are hidden.
-- (void)syncBootButtons {
-    __weak typeof(self) weakSelf = self;
-    for (ErhaiBootTarget *target in _bootTargets) {
-        if (!target.button || _bootButtons[target.identifier]) continue;
-        ErhaiPillView *b = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
-        b.symbolName = target.symbol;
-        b.text = [NSString stringWithFormat:L(@"panel.switch.restartTo"), target.label];
-        b.onAction = ^{ [weakSelf.delegate popoverRequestBoot:target]; };
-        _bootButtons[target.identifier] = b;
-        [_switchCard addSubview:b];
-    }
-    for (NSString *identifier in _bootButtons) {
-        BOOL present = NO;
-        for (ErhaiBootTarget *target in _bootTargets) present |= [target.identifier isEqualToString:identifier];
-        _bootButtons[identifier].hidden = !present;
-    }
-}
-
-// A name from the profile or the system, localized here once; a cluster without one is numbered.
-- (NSString *)clusterName:(unsigned)index {
-    NSString *raw = index < _model.clusterNames.count ? _model.clusterNames[index] : @"";
-    if (raw.length == 0) return [NSString stringWithFormat:L(@"panel.cpu.cluster"), index + 1];
-    return [NSBundle.mainBundle localizedStringForKey:[@"cluster." stringByAppendingString:raw] value:raw table:nil];
+- (void)updatePianoState:(PianoLiveState *)state {
+    _piano = state ?: [PianoLiveState new];
+    if (!self.isViewLoaded) return;
+    [self refreshQuickTiles];
+    [self refreshVersionPill];
+    [self refreshPacksDrawer];
+    [self relayout];
 }
 
 - (void)updateWithCpu:(ErhaiCpuSample)cpu
@@ -1797,264 +2246,165 @@ static CGFloat layoutHosted(NSView *view) {
              netCount:(unsigned)netCount
                 power:(ErhaiPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState {
+    (void)cpuHistory; (void)cpuCount; (void)rxHistory; (void)txHistory; (void)netCount;
+    _lastCpu = cpu;
+    _lastMem = mem;
+    _lastNet = net;
+    _lastDetails = details;
+    _lastPower = power;
+    _lastThermal = thermalState;
     if (!self.isViewLoaded) return;
-    BOOL reshape = details.available != _available;
-    _available = details.available;
-    reshape |= [self refreshCpu:cpu history:cpuHistory count:cpuCount details:details];
-    reshape |= [self refreshMemory:mem details:details];
-    reshape |= [self refreshNetwork:net details:details rx:rxHistory tx:txHistory count:netCount];
-    reshape |= [self refreshPower:power details:details thermalState:thermalState];
-    reshape |= [self refreshHardware:details];
-    if (_expanded && _historyView && !_customizeMode) {
-        // A newly available reading, charge control or wrapped policy line changes the hosted view.
-        reshape |= NSHeight(_historyView.frame) != ceil(_historyView.fittingSize.height);
-    }
-    if (_actionsView && !_customizeMode) {
-        // An offered update or a flashlight message.
-        reshape |= NSHeight(_actionsView.frame) != ceil(_actionsView.fittingSize.height);
-    }
-    if (reshape) [self relayout];
+
+    [self refreshPowerCard:power];
+    [self refreshPerfCard:cpu details:details thermalState:thermalState];
+    [self refreshTelemetryGrid:cpu mem:mem details:details net:net power:power];
+    [self refreshVersionPill];
+    [self relayout];
 }
 
-// Each refresh returns whether a row appeared or went, so the cards must be stacked again.
-- (BOOL)refreshCpu:(ErhaiCpuSample)cpu history:(const double *)history count:(unsigned)count
-           details:(ErhaiPanelDetails)details {
-    setText(_cpuPctLabel, cpu.valid ? ErhaiPercent(cpu.totalPercent) : @"--");
-    [_cpuSparkView setPrimary:history secondary:NULL count:count maxScale:100.0];
-
-    NSString *split = cpu.valid ? [NSString stringWithFormat:L(@"panel.cpu.userSys"), (int)llround(cpu.userPercent),
-                                   (int)llround(cpu.systemPercent)] : @"--";
-    NSMutableArray<NSString *> *ghz = [NSMutableArray array];
-    for (unsigned i = 0; i < details.clusterCount; ++i) {
-        if (details.clusters[i].freqValid) [ghz addObject:ErhaiGHz(details.clusters[i].mhz)];
-    }
-    NSMutableArray<NSString *> *footer = [NSMutableArray array];
-    if (ghz.count) [footer addObject:[ErhaiJoin(ghz) stringByAppendingString:@" GHz"]];
-    else if (cpu.valid) [footer addObject:split];
-    if (details.cpuTempValid) [footer addObject:ErhaiTemp(details.cpuTempC)];
-    setText(_cpuFreqLabel, footer.count ? ErhaiJoin(footer) : @"--");
-
-    BOOL reshape = [_cpuDetail setValue:details.loadValid ? ErhaiLoad(details.load) : @"--" ofRow:_cpuLoadRow];
-    reshape |= [_cpuDetail setValue:split ofRow:_cpuSplitRow];
-    BOOL haveFreq = _available & ErhaiAvailableClusterFreq;
-    for (unsigned i = 0; i < kErhaiMaxClusters; ++i) {
-        ErhaiClusterInfo c = details.clusters[i];
-        NSString *value = nil;
-        if (i < details.clusterCount) {
-            if (!c.freqValid) value = haveFreq ? @"--" : [NSString stringWithFormat:L(@"panel.cpu.cores"), c.cores];
-            else if (c.limitMhz > 0) value = ErhaiRatio(ErhaiGHz(c.mhz), ErhaiGHz(c.limitMhz), @"GHz");
-            else value = [ErhaiGHz(c.mhz) stringByAppendingString:@" GHz"];
-        }
-        reshape |= [_cpuDetail setValue:value ofRow:_cpuClusterRow[i]];
-    }
-    return reshape;
-}
-
-- (BOOL)refreshMemory:(ErhaiMemSample)mem details:(ErhaiPanelDetails)details {
-    int level = pressureLevel(details.pressureValid ? details.pressureLevel : 1);
-    NSColor *color = levelColor(level);
-    _memSymbolView.contentTintColor = color;
-    _memPressureDot.dotColor = color;
-    _memBarView.barColor = color;
-    BOOL valid = mem.valid && mem.totalBytes > 0;
-    if (valid) {
-        uint64_t active = mem.usedBytes > mem.compressedBytes ? mem.usedBytes - mem.compressedBytes : 0;
-        [_memBarView setPrimary:(double)active / (double)mem.totalBytes
-                      secondary:(double)mem.compressedBytes / (double)mem.totalBytes];
-    }
-    setText(_memPctLabel, valid ? ErhaiPercent(mem.usedPercent) : @"--");
-    setText(_memUsedLabel, valid ? ErhaiRatio(ErhaiGiB(mem.usedBytes), ErhaiGiB(mem.totalBytes), @"GB") : @"--");
-    if (setText(_memPressureLabel, pressureText(level)) && !_computeRow.hidden) [self layoutComputeRow];
-
-    BOOL reshape = [_memDetail setValue:valid ? ErhaiBytes(mem.appBytes) : @"--" ofRow:_memAppRow];
-    reshape |= [_memDetail setValue:valid ? ErhaiBytes(mem.wiredBytes) : @"--" ofRow:_memWiredRow];
-    reshape |= [_memDetail setValue:valid ? ErhaiBytes(mem.compressedBytes) : @"--" ofRow:_memCompRow];
-    reshape |= [_memDetail setValue:details.swapValid ? ErhaiBytes(details.swapUsedBytes) : @"--" ofRow:_memSwapRow];
-    return reshape;
-}
-
-- (BOOL)refreshNetwork:(ErhaiNetSample)net details:(ErhaiPanelDetails)details rx:(const double *)rx
-                    tx:(const double *)tx count:(unsigned)count {
-    setText(_netDownValueLabel, ErhaiRate(net.valid ? net.rxBytesPerSec : 0));
-    setText(_netUpValueLabel, ErhaiRate(net.valid ? net.txBytesPerSec : 0));
-
-    NSString *symbol = @"network", *kind = L(@"panel.net.offline");
-    if (net.activeLink) {
-        switch (net.primaryKind) {
-            case ErhaiNetLinkWiFi:
-                symbol = @"wifi";
-                kind = L(@"panel.net.wifi");
-                break;
-            case ErhaiNetLinkCellular:
-                symbol = @"antenna.radiowaves.left.and.right";
-                kind = L(@"panel.net.cellular");
-                break;
-            case ErhaiNetLinkUSB:
-                kind = L(@"panel.net.usb");
-                break;
-            case ErhaiNetLinkEthernet:
-            case ErhaiNetLinkNone:
-                kind = L(@"panel.net.ethernet");
-                break;
-        }
-    }
-    setSymbol(_netSymbolView, symbol, 12.0);
-    _netSymbolView.contentTintColor = net.activeLink ? [NSColor controlAccentColor] : [NSColor tertiaryLabelColor];
-    setText(_netTitleLabel, kind);
-    setText(_netSessionLabel, [NSString stringWithFormat:L(@"panel.net.session"), ErhaiBytes(net.sessionRxBytes),
-                               ErhaiBytes(net.sessionTxBytes)]);
-    double peak = MAX(erhai_sparkline_peak(rx, count, 65536.0), erhai_sparkline_peak(tx, count, 65536.0));
-    [_netSparkView setPrimary:rx secondary:tx count:count maxScale:peak];
-
-    NSString *iface = details.address[0] ? ErhaiJoin(@[@(details.addressInterface), @(details.address)]) : @"--";
-    BOOL reshape = [_netDetail setValue:iface ofRow:_netIfaceRow];
-    reshape |= [_netDetail setValue:[NSString stringWithFormat:L(@"panel.net.packets.val"), ErhaiCount(net.totalRxPackets),
-                                     ErhaiCount(net.totalTxPackets), ErhaiCount(net.totalErrors)]
-                              ofRow:_netPacketsRow];
-    return reshape;
-}
-
-- (BOOL)refreshPower:(ErhaiPowerSample)power details:(ErhaiPanelDetails)details
-        thermalState:(NSProcessInfoThermalState)thermalState {
-    BOOL battery = power.valid ? power.batteryInstalled : _batteryInstalled;
-    BOOL reshape = battery != _batteryInstalled;
-    _batteryInstalled = battery;
-    NSString *state = thermalText(thermalState);
-    _thermalDot.dotColor = levelColor(thermalLevel(thermalState));
-    _thermalState = state;
-    _lowPower = NSProcessInfo.processInfo.lowPowerModeEnabled;
-    _batteryTemp = power.valid && power.temperatureValid ? ErhaiTemp(power.temperatureC) : nil;
-    BOOL relayoutCard = ![_thermalLabel.stringValue isEqualToString:[self thermalSummary]];
-
-    NSMutableArray<NSString *> *thermal = [NSMutableArray arrayWithObject:state];
-    if (details.speedLimitValid) [thermal addObject:[NSString stringWithFormat:L(@"panel.power.val.limit"),
-                                                     ErhaiPercent(details.speedLimitPct)]];
-    if (details.skinTempValid) [thermal addObject:[NSString stringWithFormat:L(@"panel.power.val.body"),
-                                                   ErhaiTemp(details.skinTempC)]];
-    reshape |= [_powerDetail setValue:ErhaiJoin(thermal) ofRow:_powerThermalRow];
-
+- (void)refreshPowerCard:(ErhaiPowerSample)power {
     if (!power.valid) {
-        setText(_powerStateLabel, L(@"panel.power.unavailable"));
-        _powerBadgePill.hidden = YES;
-        [_powerBarView setPrimary:0.0 secondary:0.0];
-        setText(_powerTimeLabel, @"--");
-        reshape |= [_powerDetail setValue:nil ofRow:_powerInputRow];
-        reshape |= [_powerDetail setValue:nil ofRow:_powerWattsRow];
-        reshape |= [_powerDetail setValue:nil ofRow:_powerBatteryRow];
-        if (relayoutCard && !reshape && !_powerCard.hidden) [self layoutPowerCard];
-        return reshape;
+        setText(_powerPctLabel, @"--");
+        _powerWattBadge.text = @"--";
+        _powerWattBadge.style = ErhaiPillStylePlain;
+        [_powerBarView setPrimary:0.0];
+        _powerBarView.markerFraction = 0.0;
+        setText(_powerStatusLabel, L(@"cc.power.unavailable"));
+        return;
     }
 
-    NSString *symbol = @"battery.100percent";
-    NSColor *color = [NSColor systemGreenColor];
-    if (!power.batteryInstalled || (power.online && !power.charging)) {
-        symbol = @"powerplug";
-    } else if (power.charging) {
-        symbol = @"battery.100percent.bolt";
-        if (power.fastCharging) color = fastChargeColor();
-    } else if (power.percent < 15) {
-        symbol = @"battery.0percent";
-        color = [NSColor systemRedColor];
-    } else if (power.percent < 25) {
-        symbol = @"battery.25percent";
-        color = [NSColor systemOrangeColor];
-    } else if (power.percent < 60) {
-        symbol = @"battery.50percent";
-    } else if (power.percent < 85) {
-        symbol = @"battery.75percent";
-    }
-    setSymbol(_powerSymbolView, symbol, 13.0);
-    _powerSymbolView.contentTintColor = color;
-    _powerBarView.barColor = color;
-    [_powerBarView setPrimary:power.percent / 100.0 secondary:0.0];
+    double bw = power.batteryW;
+    NSString *wattStr = ErhaiSignedWatts(bw);
+    _powerWattBadge.text = wattStr;
 
-    NSString *stateText;
-    if (!power.batteryInstalled) stateText = L(@"panel.power.externalOnly");
-    else if (power.charging) stateText = [NSString stringWithFormat:L(@"panel.power.charging"), power.percent];
-    else if (power.online && power.fullyCharged) stateText = [NSString stringWithFormat:L(@"panel.power.full"), power.percent];
-    else if (power.online) stateText = [NSString stringWithFormat:L(@"panel.power.external"), power.percent];
-    else stateText = [NSString stringWithFormat:L(@"panel.power.battery"), power.percent];
-    setText(_powerStateLabel, stateText);
-
-    NSString *badge;
-    if (!power.batteryInstalled) {
-        badge = [NSString stringWithFormat:L(@"panel.power.systemBadge"),
-                 ErhaiWatts(power.loadW > 0.0 ? power.loadW : power.inputW)];
-    } else if (power.online) {
-        NSString *tag = power.adapterDescription[0] ? @(power.adapterDescription)
-                      : L(power.fastCharging ? @"panel.power.fastTag" : @"panel.power.usbTag");
-        badge = ErhaiJoin(@[tag, ErhaiWatts(power.inputW)]);
+    BOOL heldBypass = power.online && (_piano.chargeLimitHeld || (fabs(bw) < 0.05 && _piano.chargeLimitOn));
+    if (heldBypass && fabs(bw) < 0.05) {
+        _powerWattBadge.style = ErhaiPillStyleBlueSoft;
+    } else if (bw >= 0.05) {
+        _powerWattBadge.style = ErhaiPillStyleGreenSoft;
+    } else if (bw <= -8.0) {
+        _powerWattBadge.style = ErhaiPillStyleRedSoft;
+    } else if (bw <= -0.05) {
+        _powerWattBadge.style = ErhaiPillStyleAmberSoft;
     } else {
-        badge = [NSString stringWithFormat:L(@"panel.power.drawBadge"), ErhaiWatts(power.loadW)];
+        _powerWattBadge.style = ErhaiPillStyleBlueSoft;
     }
-    _powerBadgePill.hidden = NO;
-    _powerBadgePill.symbolName = power.batteryInstalled && power.online ? @"bolt.fill" : nil;
-    _powerBadgePill.style = power.fastCharging ? ErhaiPillStyleFastCharge : ErhaiPillStylePlain;
-    relayoutCard |= ![_powerBadgePill.text isEqualToString:badge];
-    _powerBadgePill.text = badge;
 
-    NSString *time;
-    if (power.charging) time = ErhaiTimeLeft(power.timeToFullMin, YES) ?: L(@"panel.power.chargingSub");
-    else if (power.online) time = L(@"panel.power.externalSub");
-    else time = ErhaiTimeLeft(power.timeToEmptyMin, NO) ?: L(@"panel.power.batterySub");
-    setText(_powerTimeLabel, time);
+    NSColor *barColor = [NSColor systemGreenColor];
+    NSString *symbol = @"battery.100percent";
+    if (heldBypass) {
+        symbol = @"powerplug.fill";
+        barColor = [NSColor systemBlueColor];
+    } else if (power.online && power.charging) {
+        symbol = @"battery.100percent.bolt";
+        barColor = [NSColor systemGreenColor];
+    } else if (power.percent < 20) {
+        symbol = @"battery.25percent";
+        barColor = [NSColor systemRedColor];
+    } else if (power.percent < 50) {
+        symbol = @"battery.50percent";
+        barColor = [NSColor systemOrangeColor];
+    }
+    setSymbol(_powerSymbolView, symbol, 12.5);
+    _powerSymbolView.contentTintColor = barColor;
+    _powerBarView.barColor = barColor;
+    _powerBarView.markerFraction = _piano.chargeLimitOn ? 0.80 : 0.0;
+    [_powerBarView setPrimary:power.percent / 100.0];
+    setText(_powerPctLabel, [NSString stringWithFormat:@"%d%%", power.percent]);
 
-    BOOL fromInput = power.online || !power.batteryInstalled;
-    [_powerDetail setKey:L(fromInput ? @"panel.power.kv.input" : @"panel.power.kv.cell") ofRow:_powerInputRow];
-    NSString *input = fromInput ? (power.inputMv ? ErhaiJoin(@[ErhaiVolts(power.inputMv), ErhaiAmps((int)power.inputMa)]) : nil)
-                    : (power.voltageMv ? ErhaiJoin(@[ErhaiVolts((uint32_t)power.voltageMv), ErhaiAmps(power.amperageMa)]) : nil);
-    reshape |= [_powerDetail setValue:input ofRow:_powerInputRow];
-
-    NSMutableArray<NSString *> *watts = [NSMutableArray array];
-    if (power.batteryInstalled) [watts addObject:[NSString stringWithFormat:L(@"panel.power.val.batt"),
-                                                  ErhaiWattsPrecise(power.batteryW, YES)]];
-    if (power.loadW > 0.0) [watts addObject:[NSString stringWithFormat:L(@"panel.power.val.sys"),
-                                             ErhaiWattsPrecise(power.loadW, NO)]];
-    reshape |= [_powerDetail setValue:watts.count ? ErhaiJoin(watts) : nil ofRow:_powerWattsRow];
-
-    NSMutableArray<NSString *> *health = [NSMutableArray array];
-    if (power.healthValid) [health addObject:[NSString stringWithFormat:L(@"panel.power.val.health"),
-                                              ErhaiPercent(power.healthPct)]];
-    if (power.cyclesValid) [health addObject:[NSString stringWithFormat:L(@"panel.power.val.cycles"), power.cycleCount]];
-    if (power.temperatureValid) [health addObject:ErhaiTemp(power.temperatureC)];
-    reshape |= [_powerDetail setValue:power.batteryInstalled && health.count ? ErhaiJoin(health) : nil
-                                ofRow:_powerBatteryRow];
-    if (relayoutCard && !reshape && !_powerCard.hidden) [self layoutPowerCard];
-    return reshape;
+    NSString *status;
+    if (heldBypass) {
+        status = power.inputW > 0.05
+            ? [NSString stringWithFormat:L(@"cc.power.bypassWithInput"), ErhaiWattsPrecise(power.inputW, NO)]
+            : L(@"cc.power.bypass");
+    } else if (power.online && power.charging) {
+        NSString *path = _piano.chargePath.length ? _piano.chargePath
+                       : (power.adapterDescription[0] ? @(power.adapterDescription) : L(@"panel.power.fastTag"));
+        NSString *eta = ErhaiTimeLeft(power.timeToFullMin, YES);
+        status = eta
+            ? [NSString stringWithFormat:L(@"cc.power.chargingEta"), path, ErhaiWattsPrecise(power.inputW, NO), eta]
+            : [NSString stringWithFormat:L(@"cc.power.charging"), path, ErhaiWattsPrecise(power.inputW, NO)];
+    } else if (power.online) {
+        status = [NSString stringWithFormat:L(@"cc.power.external"), ErhaiWattsPrecise(power.inputW, NO)];
+    } else {
+        NSString *eta = ErhaiTimeLeft(power.timeToEmptyMin, NO);
+        double drawW = power.loadW > 0.0 ? power.loadW : fabs(bw);
+        status = eta
+            ? [NSString stringWithFormat:L(@"cc.power.batteryDrawEta"), ErhaiWattsPrecise(drawW, NO), eta]
+            : [NSString stringWithFormat:L(@"cc.power.batteryDraw"), ErhaiWattsPrecise(drawW, NO)];
+    }
+    setText(_powerStatusLabel, status);
 }
 
-- (BOOL)refreshHardware:(ErhaiPanelDetails)details {
-    NSString *gpu = nil;
-    if (_model.gpuName || (_available & ErhaiAvailableGpuFreq)) {
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        if (_model.gpuName) [parts addObject:_model.gpuName];
-        // The limit over the maximum only while a limit holds the GPU below it.
-        if (details.gpuFreqValid) {
-            BOOL limited = details.gpuLimitMhz > 0 && details.gpuLimitMhz < details.gpuMaxMhz;
-            [parts addObject:limited ? ErhaiRatio(ErhaiMHz(details.gpuLimitMhz), ErhaiMHz(details.gpuMaxMhz), @"MHz")
-                                     : [ErhaiMHz(details.gpuMaxMhz) stringByAppendingString:@" MHz"]];
-        }
-        if (details.gpuTempValid) [parts addObject:ErhaiTemp(details.gpuTempC)];
-        if (details.gpuIrqActive) [parts addObject:@"IRQ"];
-        gpu = ErhaiJoin(parts);
+- (void)refreshPerfCard:(ErhaiCpuSample)cpu details:(ErhaiPanelDetails)details
+           thermalState:(NSProcessInfoThermalState)thermalState {
+    double tempC = _piano.skinTempValid ? _piano.skinTempC
+                 : (details.skinTempValid ? details.skinTempC
+                 : (_piano.battTempValid ? _piano.battTempC : 0.0));
+    BOOL hasTemp = _piano.skinTempValid || details.skinTempValid || _piano.battTempValid;
+    NSString *tempStr = hasTemp ? ErhaiTemp(tempC) : @"--";
+    int tl = thermalLevel(thermalState);
+    if ((hasTemp && tempC >= 46.0) || tl >= 4) {
+        _thermalPill.style = ErhaiPillStyleRedSoft;
+        _thermalPill.text = [NSString stringWithFormat:L(@"cc.perf.hot"), tempStr];
+    } else if ((hasTemp && tempC >= 40.0) || tl >= 2) {
+        _thermalPill.style = ErhaiPillStyleAmberSoft;
+        _thermalPill.text = [NSString stringWithFormat:L(@"cc.perf.warm"), tempStr];
+    } else {
+        _thermalPill.style = ErhaiPillStyleGreenSoft;
+        _thermalPill.text = [NSString stringWithFormat:L(@"cc.perf.healthy"), tempStr];
     }
-    BOOL reshape = [_hwDetail setValue:gpu ofRow:_hwGpuRow];
 
-    NSMutableArray<NSString *> *display = [NSMutableArray array];
-    if (details.displayValid) {
-        [display addObject:ErhaiResolution(details.displayWidthPx, details.displayHeightPx)];
-        if (details.displayRefreshHz >= 1.0) [display addObject:ErhaiHz(details.displayRefreshHz)];
+    NSString *cpuText;
+    if (_piano.cpuPrimeSummary.length && _piano.cpuPerfSummary.length) {
+        cpuText = [NSString stringWithFormat:@"%@ / %@", _piano.cpuPrimeSummary, _piano.cpuPerfSummary];
+    } else if (_piano.cpuPerfSummary.length) {
+        cpuText = _piano.cpuPerfSummary;
+    } else if (cpu.valid) {
+        cpuText = ErhaiPercent(cpu.totalPercent);
+    } else {
+        cpuText = @"--";
     }
-    if (details.brightnessValid) [display addObject:[NSString stringWithFormat:L(@"panel.hw.val.brightness"),
-                                                     ErhaiPercent(details.brightnessPct)]];
-    reshape |= [_hwDetail setValue:display.count ? ErhaiJoin(display) : @"--" ofRow:_hwDisplayRow];
-    reshape |= [_hwDetail setValue:details.storageValid ? ErhaiRatio(ErhaiGiB(details.storageUsedBytes),
-                                                                     ErhaiGiB(details.storageTotalBytes), @"GB")
-                                                        : @"--"
-                             ofRow:_hwStorageRow];
-    reshape |= [_hwDetail setValue:details.uptimeSeconds ? ErhaiDuration(details.uptimeSeconds) : @"--"
-                             ofRow:_hwUptimeRow];
-    return reshape;
+    setText(_perfCpuLabel, [NSString stringWithFormat:L(@"cc.perf.cpu"), cpuText]);
+
+    NSString *gpuText = _piano.gpuValid ? [NSString stringWithFormat:@"%.0f MHz", _piano.gpuMhz]
+                      : (details.gpuFreqValid ? [NSString stringWithFormat:@"%.0f MHz", details.gpuMaxMhz] : @"--");
+    setText(_perfGpuLabel, [NSString stringWithFormat:L(@"cc.perf.gpu"), gpuText]);
+
+    double hz = _piano.displayRefreshValid ? _piano.displayRefreshHz : details.displayRefreshHz;
+    NSString *hzText = hz >= 1.0 ? ErhaiHz(hz) : @"--";
+    setText(_perfDisplayLabel, [NSString stringWithFormat:L(@"cc.perf.display"), hzText]);
+}
+
+- (void)refreshTelemetryGrid:(ErhaiCpuSample)cpu mem:(ErhaiMemSample)mem details:(ErhaiPanelDetails)details
+                         net:(ErhaiNetSample)net power:(ErhaiPowerSample)power {
+    if (_geekVals.count < 8) return;
+    NSString *c0 = _piano.clusterSummaries.count > 0 ? _piano.clusterSummaries[0]
+                 : (cpu.valid ? ErhaiPercent(cpu.totalPercent) : @"--");
+    NSString *c1 = _piano.clusterSummaries.count > 1 ? _piano.clusterSummaries[1]
+                 : (details.loadValid ? ErhaiLoad(details.load) : @"--");
+    NSString *gpu = _piano.gpuValid
+        ? [NSString stringWithFormat:@"%.0f L%d/%@ %@", _piano.gpuMhz, _piano.gpuLevel,
+           ErhaiMHz(_piano.gpuCapMhz), _piano.gpuWhy.length ? _piano.gpuWhy : @"-"]
+        : @"--";
+    NSMutableArray<NSString *> *temps = [NSMutableArray array];
+    if (_piano.skinTempValid) [temps addObject:[@"S" stringByAppendingString:ErhaiTemp(_piano.skinTempC)]];
+    if (_piano.gpuTempValid) [temps addObject:[@"G" stringByAppendingString:ErhaiTemp(_piano.gpuTempC)]];
+    if (_piano.battTempValid) [temps addObject:[@"B" stringByAppendingString:ErhaiTemp(_piano.battTempC)]];
+    NSString *vbus = power.inputMv ? [NSString stringWithFormat:@"%.1fV/%.2fA", power.inputMv / 1000.0, power.inputMa / 1000.0] : @"--";
+    NSString *cell = power.voltageMv ? [NSString stringWithFormat:@"%.2fV/%+.0fmA", power.voltageMv / 1000.0, (double)power.amperageMa] : @"--";
+    NSString *memStr = mem.valid
+        ? [NSString stringWithFormat:@"%@/%@G %@", ErhaiGiB(mem.usedBytes), ErhaiGiB(mem.totalBytes),
+           details.swapValid ? ErhaiBytes(details.swapUsedBytes) : @"0M"]
+        : @"--";
+    NSString *netStr = net.valid
+        ? [NSString stringWithFormat:@"↓%@ ↑%@", ErhaiRate(net.rxBytesPerSec), ErhaiRate(net.txBytesPerSec)]
+        : @"--";
+
+    NSArray<NSString *> *vals = @[c0, c1, gpu, temps.count ? [temps componentsJoinedByString:@" "] : @"--",
+                                  vbus, cell, memStr, netStr];
+    for (NSUInteger i = 0; i < vals.count; ++i) setText(_geekVals[i], vals[i]);
+    if (!_diagCopied) _copyDiagBtn.text = L(@"cc.diag.copy");
 }
 
 @end

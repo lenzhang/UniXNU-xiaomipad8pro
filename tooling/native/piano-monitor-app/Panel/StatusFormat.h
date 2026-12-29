@@ -245,6 +245,22 @@ static inline const char *erhai_format_watts(double watts, char *buf, size_t cap
     return buf;
 }
 
+/* Signed wattage with ASCII '+'/'-' and tenths precision ("+21.9 W", "-10.4 W", "0.0 W"). */
+static inline const char *erhai_format_signed_watts(double watts, char *buf, size_t cap) {
+    if (!buf || cap == 0) return "";
+    if (!isfinite(watts) || fabs(watts) < 0.05) {
+        snprintf(buf, cap, "0.0 W");
+        return buf;
+    }
+    long long tenths = llround(fabs(watts) * 10.0);
+    if (tenths == 0) {
+        snprintf(buf, cap, "0.0 W");
+        return buf;
+    }
+    snprintf(buf, cap, "%c%lld.%lld W", watts < 0.0 ? '-' : '+', tenths / 10, tenths % 10);
+    return buf;
+}
+
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
@@ -271,9 +287,15 @@ static inline NSString *ErhaiWatts(double watts) {
     return @(erhai_format_watts(watts, buf, sizeof(buf)));
 }
 
-/* A detail row's power, to a tenth; signed for power into (+) or out of (-) the battery. */
+static inline NSString *ErhaiSignedWatts(double watts) {
+    char buf[24];
+    return @(erhai_format_signed_watts(watts, buf, sizeof(buf)));
+}
+
+/* A detail row's power, to a tenth; ASCII signed for power into (+) or out of (-) the battery. */
 static inline NSString *ErhaiWattsPrecise(double watts, BOOL sign) {
-    return [NSString stringWithFormat:sign ? @"%+.1f W" : @"%.1f W", fabs(watts) < 0.05 ? 0.0 : watts];
+    if (sign) return ErhaiSignedWatts(watts);
+    return [NSString stringWithFormat:@"%.1f W", fabs(watts) < 0.05 ? 0.0 : watts];
 }
 
 static inline NSString *ErhaiTemp(double celsius) {

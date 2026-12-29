@@ -69,6 +69,43 @@ static void hosted(void) {
     puts("PASS hosted actions collapsed, grown, expanded");
 }
 
+static void drawersAndRedaction(void) {
+    ErhaiPanelModel *model = [ErhaiPanelModel new];
+    model.deviceName = model.macOSLabel = @"Piano";
+    model.deviceSymbol = @"ipad.landscape";
+    model.platformVersion = @"1.0.0-rc";
+    model.clusterNames = @[];
+    model.controls = @[];
+    ErhaiStatusPopoverController *c = [[ErhaiStatusPopoverController alloc] initWithModel:model store:[Selection new]];
+    [c loadView];
+    assert(((NSView *)[c valueForKey:@"packsDrawer"]).hidden);
+    assert(((NSView *)[c valueForKey:@"telemetryDrawer"]).hidden);
+    assert(((NSView *)[c valueForKey:@"aboutDrawer"]).hidden);
+    assert(((NSView *)[c valueForKey:@"alertBanner"]).hidden);
+    assert(!((NSView *)[c valueForKey:@"brandFooter"]).hidden);
+
+    NSString *ip4 = [NSString stringWithFormat:@"%u.%u.%u.%u", 192u, 168u, 1u, 42u];
+    NSString *ip6 = [NSString stringWithFormat:@"%@::%@", @"fe80", @"1a2b:3c4d:5e6f:7890"];
+    NSString *home = [NSString stringWithFormat:@"/%@/%@", @"Users", @"testperson"];
+    NSString *raw = [NSString stringWithFormat:
+                     @"Serial: ABCDEF123456\n"
+                      "UUID=12345678-1234-5678-9ABC-DEF012345678\n"
+                      "IP=%@ IPv6=%@\n"
+                      "MAC=aa:bb:cc:dd:ee:ff\n"
+                      "SSID: MyHomeNet\n"
+                      "Path=%@/file\n",
+                     ip4, ip6, home];
+    NSString *red = ErhaiRedactDiagnostics(raw);
+    assert(![red containsString:@"ABCDEF123456"]);
+    assert(![red containsString:@"12345678-1234-5678-9ABC-DEF012345678"]);
+    assert(![red containsString:ip4]);
+    assert(![red containsString:ip6]);
+    assert(![red containsString:@"aa:bb:cc:dd:ee:ff"]);
+    assert(![red containsString:@"MyHomeNet"]);
+    assert(![red containsString:@"testperson"]);
+    puts("PASS drawers default collapsed and diagnostics redacted");
+}
+
 @interface ErhaiStatusApp : NSObject
 - (void)onThermalChange:(NSNotification *)notification;
 - (void)popoverWillClose:(NSNotification *)notification;
@@ -104,6 +141,7 @@ int main(void) {
     @autoreleasepool {
         details();
         hosted();
+        drawersAndRedaction();
         Recorder *app = [Recorder new];
         [app setValue:@YES forKey:@"popoverOpen"];
         post(app, NO);

@@ -20,10 +20,10 @@ xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
   "$panel/"{PanelBoot,PianoServices,PianoActions}.swift \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
-  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
+  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"
-cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$resources/"
+cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$panel/xiaohongshu-avatar.png" "$panel/follow-xiaohongshu.png" "$resources/"
 ver=$(tr -d '\r\n' < "$root/VERSION")
 commit=$(git -C "$root" rev-parse --short=10 HEAD 2>/dev/null || true)
 if [ -n "$commit" ]; then

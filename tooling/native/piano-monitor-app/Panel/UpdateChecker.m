@@ -325,6 +325,22 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     [root addSubview:hint];
 
     CGFloat buttonX = 16;
+    if (self.onUpgradeAction) {
+        NSButton *upgradeBtn = [NSButton buttonWithTitle:L(@"changelog.restartUpgrade")
+                                                  target:self
+                                                  action:@selector(triggerOnlineUpgrade:)];
+        upgradeBtn.bezelStyle = NSBezelStyleRounded;
+        if (@available(macOS 11.0, *)) {
+            upgradeBtn.bezelColor = [NSColor controlAccentColor];
+        }
+        upgradeBtn.keyEquivalent = @"\r";
+        [upgradeBtn sizeToFit];
+        upgradeBtn.frame = NSMakeRect(buttonX, 10, upgradeBtn.frame.size.width + 12, 24);
+        upgradeBtn.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;
+        [root addSubview:upgradeBtn];
+        buttonX = NSMaxX(upgradeBtn.frame) + 8;
+    }
+
     if (_upgradeURL) {
         NSButton *guideBtn = [NSButton buttonWithTitle:L(@"changelog.upgradeGuide")
                                                 target:self
@@ -385,6 +401,12 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     [self refreshPanelText];
     [_panel makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)triggerOnlineUpgrade:(id)sender {
+    (void)sender;
+    [_panel orderOut:nil];
+    if (self.onUpgradeAction) self.onUpgradeAction();
 }
 
 - (void)openUpgradeGuide:(id)sender {

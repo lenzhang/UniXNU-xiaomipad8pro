@@ -118,6 +118,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         _platformUpdater.onStateChange = ^{
             [weakSelf refreshUpdateState];
         };
+        _platformUpdater.onUpgradeAction = ^{
+            [weakSelf popoverRequestMaintUpgrade];
+        };
     }
 
     [self buildStatusBarAndPopover];
@@ -352,6 +355,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)refreshPopoverTelemetry {
+    [_popoverController updatePianoState:self.services.liveState];
     [_popoverController updateWithCpu:_cpu
                          cpuSparkline:_cpuHistory
                              cpuCount:_cpuHistoryCount
@@ -524,6 +528,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self.services setPanelOpen:YES];
     [self refreshPopoverBootSwitch];
     [self refreshUpdateState];
+    [_popoverController updatePianoState:self.services.liveState];
     [_toolUpdater checkIfDue];
     [_platformUpdater checkIfDue];
 }
@@ -628,20 +633,49 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (err) [self showAlert:L(@"switch.errorTitle") text:err];
 }
 
-- (void)requestUpdate {
+- (void)popoverRequestToggleChargeLimit:(BOOL)enabled {
+    [self.services setChargeLimit:enabled];
+    [_popoverController updatePianoState:self.services.liveState];
+}
+
+- (void)popoverRequestSetTorchLevel:(int)milliamps {
+    [self.services setTorchLevel:milliamps];
+    [_popoverController updatePianoState:self.services.liveState];
+}
+
+- (void)popoverRequestCheckUpdates {
+    if (_platformUpdater) [_platformUpdater checkNow];
+    if (_toolUpdater) [_toolUpdater checkNow];
+}
+
+- (void)popoverRequestOpenURL:(NSURL *)url {
+    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
+- (void)popoverRequestMaintUpgrade {
     if (self.popover.shown) [self.popover performClose:nil];
+    _power = [_metrics readPowerFull:YES];
+    NSString *precheck = [self.services checkMaintUpgradeReadyWithBatteryPercent:_power.percent
+                                                                      hasBattery:_power.valid && _power.batteryInstalled
+                                                                            onAC:_power.online];
+    if (precheck) {
+        [self showAlert:L(@"upgrade.precheckTitle") text:precheck];
+        return;
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = L(@"update.confirmTitle");
-    alert.informativeText = L(@"update.confirmBody");
-    [alert addButtonWithTitle:L(@"update.confirmButton")];
+    alert.messageText = L(@"upgrade.confirmTitle");
+    alert.informativeText = L(@"upgrade.confirmBody");
+    [alert addButtonWithTitle:L(@"upgrade.confirmButton")];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
     [NSApp activateIgnoringOtherApps:YES];
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
-    __weak typeof(self) weakSelf = self;
-    [self.services installUpdate:^(NSString *error) {
-        if (error) [weakSelf showAlert:L(@"update.errorTitle") text:error];
-    }];
+    NSString *err = [self.services performMaintUpgrade];
+    if (err) [self showAlert:L(@"upgrade.errorTitle") text:err];
+}
+
+- (void)requestUpdate {
+    [self popoverRequestMaintUpgrade];
 }
 
 - (void)popoverRequestCancelPendingBoot {

@@ -17,6 +17,7 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
 @property (nonatomic, readonly) ErhaiUpdateState state;
 @property (nonatomic, readonly, copy, nullable) NSString *latestAvailableVersion;
 @property (nonatomic, copy, nullable) void (^onStateChange)(void);
+@property (nonatomic, copy, nullable) void (^onUpgradeAction)(void);
 
 // repository is "owner/repo"; a development build, without a version, has no updater.
 - (instancetype)initWithRepository:(NSString *)repository

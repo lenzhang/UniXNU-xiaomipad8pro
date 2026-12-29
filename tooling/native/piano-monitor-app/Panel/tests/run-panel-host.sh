@@ -22,7 +22,7 @@ app="$work/PianoMonitor.app"
 nice -n 19 bash compile-panel.sh "$app"
 cp "$app/Contents/Resources/"{VERSION,status-profile.json5} "$work/"
 objects=("$app.objects/"*.o)
-frameworks=(-framework AppKit -framework QuartzCore -framework ApplicationServices -framework IOKit
+frameworks=(-framework AppKit -framework CoreServices -framework QuartzCore -framework ApplicationServices -framework IOKit
             -framework ServiceManagement -framework SystemConfiguration)
 nice -n 19 xcrun clang -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"

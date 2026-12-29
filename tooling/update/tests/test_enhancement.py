@@ -316,6 +316,115 @@ exec /bin/mv "$@"
         self.assertEqual((self.stage / 'manifest.packs.tsv').read_bytes(), original)
         self.assertEqual((self.stage / 'files/directmetal' / RELEASE['BUNDLE'] / 'Contents/MacOS/NativeAdrenoMetal').read_text(), 'v1')
 
+    def _install_remote(self, name, *extra, env_extra=None, error=None):
+        request = self.root / 'Volumes/Shared/piano-update/request.json'
+        env = dict(self.env, **(env_extra or {}))
+        result = subprocess.run(['sh', UPDATE / 'piano-update.sh', 'install', '--pack', name, *extra],
+                                env=env, capture_output=True, text=True)
+        if error:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(error, result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(request.exists())
+        self.assertFalse(list(self.stage.glob('.pack-*')))
+        return result
+
+    def _write_mock_curl(self, remote_map, log_file, fail_suffix=None):
+        script = self.root / 'commands/curl'
+        mapping = '\n'.join(f'    "{url}") cp "{path}" "$out" ;;' for url, path in remote_map.items())
+        fail_block = ''
+        if fail_suffix:
+            fail_block = f'case "$url" in *{fail_suffix}) exit 22 ;; esac\n'
+        script.write_text(f"""#!/bin/sh
+out='' url='' proto='' redir=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --proto) proto=$2; shift ;;
+        --proto-redir) redir=$2; shift ;;
+        -o) out=$2; shift ;;
+        https://*|http://*) url=$1 ;;
+    esac
+    shift
+done
+printf '%s\\t%s\\t%s\\n' "$proto" "$redir" "$url" >> "{log_file}"
+{fail_block}[ "$proto" = "=https" ] && [ "$redir" = "=https" ] || exit 1
+case "$url" in
+{mapping}
+    *) exit 22 ;;
+esac
+""")
+        script.chmod(0o755)
+
+    def test_remote_auto_fetch_urls_and_install(self):
+        log = self.root / 'curl.log'
+        cases = (
+            ('directmetal', 'https://github.com/lenzhang/DirectMetal/releases/latest/download', METAL),
+            ('directinfer', 'https://github.com/lenzhang/DirectInfer/releases/latest/download', INFER),
+        )
+        remote_map = {}
+        for name, base, _ in cases:
+            remote_map[f'{base}/{name}.manifest.json'] = self.dist / f'{name}.manifest.json'
+            remote_map[f'{base}/{name}-v1-arm64e.tar.gz'] = self.dist / f'{name}-v1-arm64e.tar.gz'
+        self._write_mock_curl(remote_map, log)
+        for name, base, live in cases:
+            with self.subTest(name):
+                log.write_text('')
+                self._install_remote(name)
+                self.assertEqual((self.root / live).read_text(), 'v1')
+                lines = log.read_text().splitlines()
+                self.assertEqual(lines, [
+                    f'=https\t=https\t{base}/{name}.manifest.json',
+                    f'=https\t=https\t{base}/{name}-v1-arm64e.tar.gz',
+                ])
+
+    def test_remote_rejects_non_https_and_reports_download_failure(self):
+        log = self.root / 'curl.log'
+        self._write_mock_curl({}, log)
+        self._install_remote('directmetal', env_extra={'PIANO_DIRECTMETAL_RELEASE_URL': 'http://example.com/packs'},
+                             error='refusing non-HTTPS')
+        self._install_remote('directinfer', env_extra={'PIANO_DIRECTINFER_RELEASE_URL': 'https://'},
+                             error='refusing non-HTTPS')
+        base = 'https://github.com/lenzhang/DirectInfer/releases/latest/download'
+        self._install_remote('directinfer', error='failed to download directinfer manifest')
+        self._write_mock_curl({
+            f'{base}/directinfer.manifest.json': self.dist / 'directinfer.manifest.json',
+            f'{base}/directinfer-v1-arm64e.tar.gz': self.dist / 'directinfer-v1-arm64e.tar.gz',
+        }, log, fail_suffix='.tar.gz')
+        self._install_remote('directinfer', error='failed to download directinfer archive')
+        self.assertFalse((self.root / INFER).exists())
+
+    def test_remote_abi_mismatch_stops_before_archive_download(self):
+        log = self.root / 'curl.log'
+        base = 'https://github.com/lenzhang/DirectMetal/releases/latest/download'
+        bad_manifest = self.root / 'bad-metal.manifest.json'
+        meta = json.loads((self.dist / 'directmetal.manifest.json').read_text())
+        meta['abi_requirements']['a830_user_client'] += 1
+        bad_manifest.write_text(json.dumps(meta))
+        self._write_mock_curl({
+            f'{base}/directmetal.manifest.json': bad_manifest,
+            f'{base}/directmetal-v1-arm64e.tar.gz': self.dist / 'directmetal-v1-arm64e.tar.gz',
+        }, log)
+        self._install_remote('directmetal', error='kernel ABI mismatch')
+        self.assertEqual(log.read_text().splitlines(), [f'=https\t=https\t{base}/directmetal.manifest.json'])
+        self.assertFalse((self.root / METAL).exists())
+
+    def test_remote_sha256_mismatch_preserves_installed_pack(self):
+        self.install('directinfer', source=self.base / 'v2')
+        log = self.root / 'curl.log'
+        base = 'https://github.com/lenzhang/DirectInfer/releases/latest/download'
+        bad_archive = self.root / 'bad-infer.tar.gz'
+        bad_archive.write_bytes(b'corrupted-payload')
+        self._write_mock_curl({
+            f'{base}/directinfer.manifest.json': self.dist / 'directinfer.manifest.json',
+            f'{base}/directinfer-v1-arm64e.tar.gz': bad_archive,
+        }, log)
+        self._install_remote('directinfer', '--manifest-sha256', '0' * 64, error='manifest SHA-256 mismatch')
+        self._install_remote('directinfer', error='archive SHA-256 mismatch')
+        self.assertEqual((self.root / INFER).read_text(), 'v2')
+        self.assertEqual((self.stage / 'files/directinfer/piano-ane/piano-aned-helper').read_text(), 'v2')
+
 
 if __name__ == '__main__':
     unittest.main()

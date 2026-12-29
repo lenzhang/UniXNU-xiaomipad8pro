@@ -82,6 +82,18 @@ static void test_watts(void) {
     assert(strcmp(erhai_format_watts(9.97, buf, sizeof(buf)), "10 W") == 0);
     assert(strcmp(erhai_format_watts(64.6, buf, sizeof(buf)), "65 W") == 0);
     assert(strcmp(erhai_format_watts(NAN, buf, sizeof(buf)), "0.0 W") == 0);
+
+    assert(strcmp(erhai_format_signed_watts(0.0, NULL, 0), "") == 0);
+    assert(strcmp(erhai_format_signed_watts(0.0, buf, 0), "") == 0);
+    assert(strcmp(erhai_format_signed_watts(0.0, buf, sizeof(buf)), "0.0 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(-0.04, buf, sizeof(buf)), "0.0 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(0.04, buf, sizeof(buf)), "0.0 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(21.9, buf, sizeof(buf)), "+21.9 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(10.5, buf, sizeof(buf)), "+10.5 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(-10.4, buf, sizeof(buf)), "-10.4 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(-4.2, buf, sizeof(buf)), "-4.2 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(NAN, buf, sizeof(buf)), "0.0 W") == 0);
+    assert(strcmp(erhai_format_signed_watts(INFINITY, buf, sizeof(buf)), "0.0 W") == 0);
 }
 
 static void test_sparkline_ring_and_helpers(void) {
