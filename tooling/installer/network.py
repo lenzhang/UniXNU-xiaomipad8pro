@@ -26,10 +26,21 @@ PROXY_TIMEOUT = 5
 
 
 def parse_version(text):
-    """Parse a release tag or version string ('v0.2.0-dp2', a developer preview, or '0.2.0', which comes after its previews) into
-    (major, minor, patch, preview), or None."""
-    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:-dp(\d+))?', (text or '').strip())
-    return match and (*(int(part) for part in match.groups()[:3]), int(match[4]) if match[4] else float('inf'))
+    """Parse a release tag or version string ('v0.2.0-dp2', 'v1.0.0-rc', 'v1.0.0-rc.1', or '0.2.0', which comes after
+    its previews: -dpN < -rc == -rc0 < -rcN == -rc.N < final) into (major, minor, patch, stage, preview), or None."""
+    s = (text or '').strip()
+    match = re.fullmatch(r'[vV]?(\d+)\.(\d+)\.(\d+)(?:-(dp(\d+)|rc(?:\.?(\d+))?))?', s)
+    if not match:
+        return None
+    major, minor, patch, suffix, dp, rc = match.groups()
+    core = (int(major), int(minor), int(patch))
+    if suffix is None:
+        return (*core, 3, 0)
+    if dp is not None:
+        n = int(dp)
+        return None if n > 0xFFFF else (*core, 1, n)
+    n = int(rc) if rc is not None else 0
+    return None if n > 0xFFFF else (*core, 2, n)
 
 
 def latest_release(releases_url=RELEASES_API):

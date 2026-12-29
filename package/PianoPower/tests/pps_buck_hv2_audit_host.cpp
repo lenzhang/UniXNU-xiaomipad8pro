@@ -181,7 +181,9 @@ struct Bench {
     sent.push_back({prop, val});
     switch (prop) {
     case PIANO_MCA_PPS: {
-      CHECK(cpOff && port.sourceSeen && piano_contract_fresh(&contract, now) && !link.st.hold);
+      const bool holdBypass = link.st.hold && link.plan.why_off == PIANO_CHG_OFF_LIMIT && !enable &&
+                              !link.st.hot && !link.st.cold && !link.st.fv_hold && !link.st.cell_hold && !link.cfg.admin_stop;
+      CHECK(cpOff && port.sourceSeen && piano_contract_fresh(&contract, now) && (!link.st.hold || holdBypass));
       const uint32_t ma = (val & 0xffff) * 50;
       const unsigned object = link.st.ladder_obj;
       CHECK(val >> 16 == 450 && ma >= 500 && ma <= 3000);
@@ -475,8 +477,9 @@ static void healthHold() {
   b.decide();
   CHECK(b.link.st.hold && !b.link.plan.charge);
   CHECK(b.mca.queue[0].property == PIANO_MCA_CHARGE_ENABLE && b.mca.queue[0].value == 0);
-  b.withdraw();
-  CHECK(!b.enable);
+  b.drain();
+  b.cycle();
+  CHECK(!b.enable && b.bus == 9000 && b.link.st.hv == PIANO_CHG_HV_ON);
   const size_t first = b.sent.size();
   b.packs[1].socPct = 76;
   b.connected = b.port.sourceSeen = false;
@@ -491,18 +494,20 @@ static void healthHold() {
   CHECK(b.link.st.hold && !b.enable);
   b.packs[0].tempDeciC = 551;
   b.run(4);
-  CHECK(b.link.st.hot && b.link.st.hold && !b.enable);
+  CHECK(b.link.st.hot && b.link.st.hold && !b.enable && b.bus == 5000);
   b.packs[0].tempDeciC = 300;
   b.packsFresh = false;
+  const size_t staleStart = b.sent.size();
   b.run(5);
-  CHECK(b.link.st.hold && !b.enable);
+  CHECK(b.link.st.hold && !b.enable && b.bus == 5000);
+  b.assertNoVoltage(staleStart);
   b.packsFresh = true;
   b.packs[1].socPct = 79;
-  b.run(20);
-  CHECK(!b.link.st.hot && b.link.st.hold && !b.enable);
-  b.assertNoVoltage(first);
+  b.run(25);
+  CHECK(!b.link.st.hot && b.link.st.hold && !b.enable && b.bus == 9000);
   CHECK(!b.count(PIANO_MCA_CHARGE_ENABLE, 1, first));
   b.packs[1].socPct = 75;
+  b.cycle();
   b.on();
   CHECK(b.count(PIANO_MCA_CHARGE_ENABLE, 1, first) == 1);
 }

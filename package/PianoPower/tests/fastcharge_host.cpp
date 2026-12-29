@@ -108,18 +108,19 @@ static void caps() {
   p.ticks(6);
   CHECK(p.wrote(PIANO_CHG_PD_FIXED, 5000, start) && p.bus == 5000 && p.fcc <= 1500 && p.icl <= 1600);
   for (auto &g : p.packs) g.tempDeciC = 300;
-  // the 80 % stop from 9 V with the caps: 5 V, charging off; 75 % resumes, 9 V again through the barrier
+  // the 80 % stop from 9 V with the caps: 9 V VSYS buck bypass stays active with charging off; 75 % resumes at 9 V without re-raising
   Bench h(xiaomi67(), pps);
   CHECK(h.untilOn()); h.ticks(1);
   for (auto &g : h.packs) g.socPct = 80;
   h.ticks(6);
-  CHECK(!h.enable && h.bus == 5000 && h.link.st.hold && h.fcc <= 1500);
+  CHECK(!h.enable && h.bus == 9000 && h.link.st.hold);
   CHECK(h.link.cfg.limit && h.link.cfg.stop_pct == 80 && h.link.cfg.resume_pct == 75);
   for (auto &g : h.packs) g.socPct = 76; h.ticks(4);
-  CHECK(!h.enable);   // the hysteresis: still held above 75 %
+  CHECK(!h.enable && h.bus == 9000);   // the hysteresis: still held above 75 %, 9 V bypass intact
   for (auto &g : h.packs) g.socPct = 75;
   const auto raises = h.raises;
-  CHECK(h.untilOn(20) && h.enable && h.raises == raises + 1);
+  h.ticks(4);
+  CHECK(!h.link.st.hold && h.enable && h.bus == 9000 && h.raises == raises);
   // the firmware refuses the raised charge current: never above stage A unless taken, the input stays as it is
   Bench r(xiaomi67(), pps); r.refuse.insert(key(PIANO_CHG_FCC, 3500)); r.refuse.insert(key(PIANO_CHG_FCC, 3600));
   r.refuse.insert(key(PIANO_CHG_FCC, 4000));

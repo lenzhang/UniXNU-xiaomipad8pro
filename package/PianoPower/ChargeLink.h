@@ -842,7 +842,11 @@ class ChargeLink {
 
   bool unsafeBuckWrites(const PianoMca &m) const
   {
-    for (unsigned i = m.sent_write ? 1 : 0; i < m.queued; ++i) {
+    const unsigned first = m.sent_write ? 1 : 0;
+    if (!plan.charge && plan.writes && plan.write[0].property == PIANO_MCA_CHARGE_ENABLE && !plan.write[0].value &&
+        first < m.queued && !(m.queue[first].property == PIANO_MCA_CHARGE_ENABLE && !m.queue[first].value))
+      return true;
+    for (unsigned i = first; i < m.queued; ++i) {
       const auto &w = m.queue[i];
       if ((w.property == PIANO_MCA_ICL && w.value > plan.icl_ma) ||
           (w.property == PIANO_MCA_FCC && w.value > plan.fcc_ma) ||

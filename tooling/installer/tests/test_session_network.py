@@ -206,11 +206,14 @@ class ReleaseCheck(unittest.TestCase):
         self.assertIsNone(network.parse_version('nightly'))
 
     def test_a_developer_preview_comes_before_its_release(self):
-        order = ['v0.1.9', '0.2.0-dp2', 'v0.2.0-dp10', 'v0.2.0', '0.2.1-dp1']
+        order = ['v0.1.9', '0.2.0-dp2', 'v0.2.0-dp10', '0.2.0-rc', 'v0.2.0-rc1', '0.2.0-rc.2', '0.2.0', '0.2.1-dp1']
         self.assertEqual(sorted(reversed(order), key=network.parse_version), order)
-        entry = dict(tag_name='v0.2.0-dp3', assets=[dict(name=n, browser_download_url=n) for n in ('PREBUILT-SHA256SUMS', 'installer.img')])
+        self.assertEqual(network.parse_version('1.0.0-rc'), network.parse_version('v1.0.0-rc0'))
+        self.assertIsNone(network.parse_version('1.0.0-rc.'))
+        self.assertIsNone(network.parse_version('1.0.0-dp'))
+        entry = dict(tag_name='v1.0.0-rc', assets=[dict(name=n, browser_download_url=n) for n in ('PREBUILT-SHA256SUMS', 'installer.img')])
         with mock.patch.object(network.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps([entry]).encode())):
-            self.assertEqual(network.latest_release()['version'], '0.2.0-dp3')
+            self.assertEqual(network.latest_release()['version'], '1.0.0-rc')
 
     def check(self, latest, online=True):
         folder = tempfile.TemporaryDirectory()

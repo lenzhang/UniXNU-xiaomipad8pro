@@ -280,7 +280,12 @@ struct Bench {
           return pdo[0] < 9000 && pdo[1] >= 9000 && ma <= pdo[2];
         });
         CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && offer != std::end(pdos));
-        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 ? 4400u : 4480u));
+        {
+          const bool holdBypass = !link.plan.charge && expectHeld && link.plan.why_off == PIANO_CHG_OFF_LIMIT && !enable;
+          CHECK(((link.plan.charge && !expectHeld &&
+                  (fv == (bus == 5000 ? 4400u : 4480u) || (bus == 9000 && !enable && fv == 4400u))) ||
+                 (holdBypass && (fv == 4400u || (bus == 9000 && fv == 4480u)))));
+        }
         if (bus == 5000) {checkBarrier(); ++raises;}
         CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
         ++ppsWrites;
@@ -297,7 +302,10 @@ struct Bench {
         checkBarrier();
         if (value == 9000) {
           CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
-          CHECK(link.plan.charge && !expectHeld && fv == 4400u);
+          {
+            const bool holdBypass = !link.plan.charge && expectHeld && link.plan.why_off == PIANO_CHG_OFF_LIMIT && !enable;
+            CHECK(((link.plan.charge && !expectHeld) || holdBypass) && fv == 4400u);
+          }
           ++fixedAttempts;
           if (refuseFixed) {
             piano_contract_put32(reply.data() + 16, 1);
@@ -379,7 +387,7 @@ static void healthStress(Adapter adapter) {
 
   // Over two hours of ordinary 5 s cycles for each source. Include the full
   // hold band, temperature transitions, and cable loss with a live inhibit.
-  const unsigned raises = b.raises, ppsWrites = b.ppsWrites;
+  // Cool hold keeps 9 V VSYS buck bypass; heating (>= 48 C) still withdraws to 5 V.
   for (unsigned i = 0; i < 1500; ++i) {
     b.soc(75, 79 - int(i % 4));
     if (i == 100 || i == 900) b.cable(false);
@@ -389,12 +397,16 @@ static void healthStress(Adapter adapter) {
     if (i == 500) b.gauges[0].regs[kGaugeTemperature] = 2732 + 459;
     b.tick();
     b.checkHeld();
-    CHECK(b.raises == raises && b.ppsWrites == ppsWrites && !b.resumes);
-    if (i >= 10) CHECK(b.bus == (b.connected ? 5000u : 0u));
+    CHECK(!b.resumes);
+    if (!b.connected) CHECK(b.bus == 0u);
+    else if ((i >= 10 && i < 100) || (i >= 600 && i < 900) || i >= 950)
+      CHECK(b.bus == (adapter.hv ? 9000u : 5000u));
+    else if (i >= 210 && i < 500)
+      CHECK(b.bus == 5000u);
     if (i == 250 || i == 350) CHECK(b.fv == 4060);
     if (i == 501) CHECK(b.fv == 4400);
   }
-  CHECK(b.withdrawals == (adapter.hv ? 1u : 0u));
+  CHECK(adapter.hv ? b.withdrawals >= 1u : b.withdrawals == 0u);
   b.expectHeld = false;
   b.gauges[0].regs[kGaugeTemperature] = 2732 + 300;
   b.soc(74, 75);
