@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 yzddmr6 and contributors
 # Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/transport.py (adapted; NOTICE-full-serial-1227.md).
-"""POSIX USB ACM transport, and the local backend for the installer on the tablet; Python standard library only."""
+"""POSIX USB ACM transport: a computer's side of the installer's shell and of the bootloader. The installer on the tablet has the same
+interface in local.py. Python standard library only."""
 import base64
 import binascii
 from collections import deque
@@ -15,7 +16,6 @@ import re
 import secrets
 import select
 import shlex
-import shutil
 import subprocess
 import sys
 import termios
@@ -23,8 +23,6 @@ import time
 import tty
 from xml.parsers.expat import ExpatError
 import zlib
-
-from sparse import write as sparse_write
 
 
 RULE = '70-unixnu-piano-installer.rules'
@@ -314,129 +312,3 @@ class Fastboot:
 
     def flash(self, name, path):
         self.run('-S', '256M', 'flash', name, path)
-
-
-class LocalSerial:
-    """The installer's own shell, for the installer running on the tablet: the commands the host sends over USB run
-    here, and a transfer is a copy. ROOT prefixes the paths this side opens itself (tests give a scratch tree)."""
-
-    def __init__(self, root='/'):
-        self.root = Path(root)
-
-    def path(self, name):
-        return self.root / str(name).lstrip('/')
-
-    def close(self):
-        pass
-
-    def run(self, command, timeout=600, label=None, data=None, quiet=False):
-        if not quiet:
-            print('LOCAL ' + (label or command), flush=True)
-        result = subprocess.run(['sh', '-c', command], input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout)
-        output = result.stdout
-        if data is not None:
-            output = output.removeprefix(b'READY\n')
-        text = output.decode(errors='replace')
-        if result.returncode:
-            raise RuntimeError(text)
-        return text.strip()
-
-    def download(self, remote, local):
-        print(f'LOCAL copy {remote} -> {local}', flush=True)
-        with self.path(remote).open('rb') as src, Path(local).open('xb') as dst:
-            shutil.copyfileobj(src, dst, 4 << 20)
-            dst.flush()
-            os.fsync(dst.fileno())
-
-    def upload(self, local, remote):
-        print(f'LOCAL copy {local} -> {remote}', flush=True)
-        shutil.copyfile(local, self.path(remote))
-
-    def reboot_bootloader(self):
-        """Nothing to restart: the installer on the tablet writes every partition itself."""
-        self.run('sync', quiet=True)
-
-
-ABL_CMDLINE = '/run/erhai/abl-cmdline'
-
-
-def cmdline_words(text):
-    return dict(word.split('=', 1) for word in text.split() if '=' in word)
-
-
-class LocalFastboot:
-    """Fastboot's partition commands done by the installer on the tablet: flash writes the partition through the sparse
-    writer and reads it back, erase discards it as the bootloader's erase unmaps it, and the variables come from ABL's
-    identity arguments. Partitions are found by name in sysfs, which follows the table the kernel has read last."""
-
-    def __init__(self, shell, disk):
-        self.shell = shell
-        self.disk = disk
-        self.base = ['local']
-
-    def run(self, *args):
-        args = tuple(map(str, args))
-        print('LOCAL fastboot ' + shlex.join(args), flush=True)
-        if args[0] == 'getvar':
-            return f'{args[1]}: {self.variable(args[1])}\n'
-        if args[0] == 'erase':
-            self.erase(args[1])
-        elif 'flash' in args:
-            self.flash(args[-2], args[-1])
-        elif args[0] != 'reboot':
-            # The setup server restarts the tablet once the user has seen the result.
-            raise ValueError('Not available on the tablet: fastboot ' + args[0])
-        return ''
-
-    def words(self):
-        """The bootloader's identity arguments, which the installer's init keeps from ABL's command line or, started
-        by the boot menu, from the copy the menu puts in the device tree."""
-        return cmdline_words(self.shell.path(ABL_CMDLINE).read_text())
-
-    def variable(self, name):
-        if name == 'current-slot':
-            return self.active_slot()
-        if name == 'serialno':
-            words = self.words()
-            return words.get('androidboot.serialno') or words['oplusboot.serialno']
-        if name == 'is-userspace':
-            return 'no'
-        if name.startswith('partition-size:'):
-            return hex(int(self.sysfs(name.split(':', 1)[1]).joinpath('size').read_text()) * 512)
-        raise RuntimeError('Missing fastboot variable ' + name)
-
-    def active_slot(self):
-        """The slot whose boot partition has the A/B active attribute (bit 50) in its GPT entry: the one ABL boots. The
-        bootloader's arguments do not say it when the boot menu started this environment."""
-        active = []
-        for slot in ('a', 'b'):
-            uevent = self.sysfs('boot_' + slot).joinpath('uevent').read_text()
-            node = re.search(r'^DEVNAME=(\S+)$', uevent, re.M)[1]
-            number = re.search(r'^PARTN=(\d+)$', uevent, re.M)[1]
-            info = self.shell.run(f'sgdisk -i {number} /dev/{re.sub(r"[0-9]+$", "", node)}')
-            if int(re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)[1], 16) >> 50 & 1:
-                active.append(slot)
-        if len(active) != 1:
-            raise RuntimeError(f'Active boot slots: {active or "none"}')
-        return active[0]
-
-    def sysfs(self, name):
-        for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):
-            if f'PARTNAME={name}\n' in uevent.read_text() + '\n':
-                return uevent.parent
-        raise ValueError(f'No partition named {name}')
-
-    def device(self, name):
-        node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
-        return '/dev/' + node
-
-    def erase(self, name):
-        self.shell.run('blockdev --setrw ' + self.disk)
-        self.shell.run('blkdiscard ' + quote(self.device(name)))
-
-    def flash(self, name, path):
-        self.shell.run('blockdev --setrw ' + self.disk)
-        device = self.device(name)
-        print(f'LOCAL flash {name} ({device}): {sparse_write(path, self.shell.path(device))} bytes written and read back',
-              flush=True)

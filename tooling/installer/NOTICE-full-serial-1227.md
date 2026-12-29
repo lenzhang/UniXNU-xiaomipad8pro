@@ -8,7 +8,6 @@ its source; the licence texts are in `LICENSES/`.
 | --- | --- | --- | --- |
 | `transport.py` | `tools/installer/transport.py` | BSD-2-Clause-Patent | names; `kUSBSerialNumberString` beside `USB Serial Number`; each open names its commands apart (`session`) and settles the server first (`settle`), and an upload's reader stops at the line's end, since the environment here outlives the host's process; `read()` split from `download()` for regions |
 | `server` | `boot/installer/server` | BSD-2-Clause-Patent | also keeps `piano-maint`'s idle limit from running out |
-| `sparse.py` | `tools/installer/sparse.py` | BSD-2-Clause-Patent | none |
 | `70-unixnu-piano-installer.rules` | `tools/installer/70-onepluspad-2pro-macos-installer.rules` | BSD-2-Clause-Patent | product names |
 | `maintenance/installer-channel` | `boot/installer/init` (waits, channel loop) | GPL-2.0-only | the partitions a maintenance session uses; a file of its own that the maintenance image's `/init` starts |
 | `maintenance/usb-diag` | the maintenance image's `initramfs/usb-diag` (xiaomipad-8pro-mainline `9654edb8c`); `boot/installer/init` (serial function, Type-C wait) | GPL-2.0-only | NCM and ACM in one gadget, bound once; the Type-C wait only where the kernel has UCSI |
