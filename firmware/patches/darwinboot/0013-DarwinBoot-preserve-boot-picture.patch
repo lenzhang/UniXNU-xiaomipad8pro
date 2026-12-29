@@ -6,6 +6,7 @@ Copyright (c) 2026, DarwinBoot contributors.
 Piano adaptation of the framebuffer handoff. See ../NOTICE-full-bootbar-1227.md.
 
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 02520e1..177af62 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -8,7 +8,6 @@
@@ -16,12 +17,10 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  #include <Library/UefiLib.h>
  #include <Library/HobLib.h>
  #include <Protocol/UniXNULoader.h>
-@@ -174,20 +173,6 @@
-   }
-   if (EFI_ERROR (Status)) { return Status; }
+@@ -177,20 +176,6 @@ OpenBootLogoRoot (
    return Fs->OpenVolume (Fs, Root);
--}
--
+ }
+ 
 -// Video was validated by DarwinBootVideoFromGop. The final pass runs with the MMU
 -// still on after ExitBootServices and uses only the linear framebuffer mapping.
 -STATIC
@@ -34,13 +33,15 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 -  UINT64 Pitch = Video[2] / sizeof (*Framebuffer);
 -  BootPicturePaint (Framebuffer, Pitch, Video[4], *Picture, Logo);
 -  WriteBackInvalidateDataCacheRange (Framebuffer, Video[2] * Video[4]);
- }
-
+-}
+-
  STATIC
-@@ -703,55 +688,6 @@
+ EFI_STATUS
+ ParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, KERNEL *Kernel)
+@@ -690,55 +675,6 @@ RunEnd (EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, UINT64 Start, UINT
    return End;
  }
-
+ 
 -// Large diagnostic text straight into the GOP framebuffer: the UEFI text console font is too small to
 -// photograph. 5x12 glyphs from DiagFont.h scaled 4x, white on a black box; wraps at the right edge.
 -#include "DiagFont.h"
@@ -93,7 +94,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  STATIC
  EFI_STATUS
  AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
-@@ -766,9 +702,6 @@
+@@ -753,9 +689,6 @@ AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDR
    UINTN                 Offset;
    UINT64                End;
    UINT64                Candidate;
@@ -103,7 +104,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    UINT64                WindowSize;
    UINT64                Fit;
    UINT64                FitBytes;
-@@ -778,8 +711,6 @@
+@@ -765,8 +698,6 @@ AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDR
    *Address = 0;
    Map = NULL;
    Capacity = 0;
@@ -112,7 +113,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
    if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
    Status = EFI_OUT_OF_RESOURCES;
-@@ -788,8 +719,6 @@
+@@ -775,8 +706,6 @@ AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDR
      if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
      End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
                    Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
@@ -121,7 +122,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
      Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
      if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
      Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
-@@ -817,25 +746,15 @@
+@@ -804,25 +733,15 @@ AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDR
        Candidate = FitStart;
        Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (FitBytes), &Candidate);
        if (!EFI_ERROR (Status)) {
@@ -150,7 +151,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    }
    FreePool (Map);
    return Status;
-@@ -1153,11 +1072,6 @@
+@@ -1117,11 +1036,6 @@ Boot (
    UINTN                           Attempt;
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
@@ -159,10 +160,10 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 -  VOID                            *LogoFile = NULL;
 -  EFI_FILE_PROTOCOL               *LogoRoot = NULL;
 -  EFI_HANDLE                      LogoVolume = NULL;
-
+ 
    (VOID)This;
    if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
-@@ -1211,7 +1125,13 @@
+@@ -1169,7 +1083,13 @@ Boot (
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
    if (Video[0] != 0) {
@@ -177,7 +178,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
      Status = OpenBootLogoRoot (Request->Volume, Root, &LogoRoot, &LogoVolume);
      if (!EFI_ERROR (Status)) {
        Status = ReadBootLogo (LogoRoot, &Picture, Video[3], Video[4], &LogoFile, &Logo);
-@@ -1222,7 +1142,11 @@
+@@ -1180,7 +1100,11 @@ Boot (
      DEBUG ((DEBUG_INFO, "DARWINBOOT: boot logo esp=%p path=\\EFI\\UniXNU\\boot-logo.bin status=%r bytes=%lu\n",
              LogoVolume, Status,
              (UINT64)(Logo.Pixels == NULL ? 0 : BootLogoHeaderSize + Logo.Width * Logo.Height)));
@@ -190,7 +191,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    }
    Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
    if (EFI_ERROR (Status)) { goto Fail; }
-@@ -1233,7 +1157,6 @@
+@@ -1191,7 +1115,6 @@ Boot (
      if (PrelinkErr != DARWIN_PRELINK_OK) {
        Print (L"DARWINBOOT: __PRELINK_INFO rejected (%d: %a); refusing boot\n",
               (INT32)PrelinkErr, DarwinPrelinkXmlReason (PrelinkErr));
@@ -198,15 +199,15 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
        Status = EFI_LOAD_ERROR;
        goto Fail;
      }
-@@ -1350,7 +1273,6 @@
+@@ -1321,7 +1244,6 @@ Boot (
                       Kernel.Base & (BLOCK_SIZE - 1));
      if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
        MemoryPlanPrint (&Plan);
--      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
+-      DiagDraw (L"NO WINDOW: live memory unavailable", 0);
        Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
      }
-     // A run the firmware refuses at its address makes this an L1 boot (MemoryPlanAllocate); the placeholders, boot_args and
-@@ -1585,7 +1507,6 @@
+     Status = MemoryPlanAllocate (&Plan, Uefi, UefiCount, Kernel.Base & (BLOCK_SIZE - 1), &Address, &PlanAllocated);
+@@ -1502,7 +1424,6 @@ Boot (
            WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)CleanRuns[Index].base, (UINTN)CleanRuns[Index].size);
          }
        }
@@ -214,7 +215,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
        if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && ((Plan.outside_count != 0) || (FastrpcDma.size != 0))) {
          DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used,
                            TreeAddress + Memory.Outside, Plan.outside_count, FastrpcDma.base, FastrpcDma.size);
-@@ -1598,7 +1519,6 @@
+@@ -1515,7 +1436,6 @@ Boot (
    CpuDeadLoop ();
    return EFI_ABORTED;
  Fail:
@@ -222,22 +223,11 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    if (Root != NULL) { Root->Close (Root); }
    if (Image != NULL) { FreePool (Image); }
    if (Tree != NULL) { FreePool (Tree); }
-diff --git a/Test/boot-picture.c b/Test/boot-picture.c
---- a/Test/boot-picture.c
-+++ b/Test/boot-picture.c
-@@ -67,7 +67,7 @@
-   BootPictureClearBackground(fb, pitch, height, &p);
-   for (unsigned int y = 0; y < height; y++) {
-     for (unsigned int x = 0; x < pitch; x++) {
--      unsigned int expected = black;
-+      unsigned int expected = x < width ? black : canary;
-       if (contains(p.Logo, x, y)) { expected = canary; }
-       if (contains(p.Track, x, y)) {
-         expected = BootPictureTrackPixel(&p, x - p.Track.X, y - p.Track.Y);
 diff --git a/Test/boot-logo.c b/Test/boot-logo.c
+index 12343ef..99d42a3 100644
 --- a/Test/boot-logo.c
 +++ b/Test/boot-logo.c
-@@ -214,7 +214,7 @@
+@@ -214,7 +214,7 @@ check_pixels(void)
      BootPicturePaint(fb, pitch, height, pic, &logo);
      for (unsigned y = 0; y < height; y++) {
        for (unsigned x = 0; x < pitch; x++) {
@@ -246,7 +236,7 @@ diff --git a/Test/boot-logo.c b/Test/boot-logo.c
          if (contains(pic.Logo, x, y)) {
            const unsigned i = (y - pic.Logo.Y) * pic.Logo.Width + x - pic.Logo.X;
            expected |= brightness[rot][i] * 0x010101u;
-@@ -241,7 +241,7 @@
+@@ -241,7 +241,7 @@ check_pixels(void)
      const unsigned int back = fb[(p.Track.Y + p.Track.Height / 2) * pitch + p.Track.X + p.Track.Width / 2] & 0xff;
      assert(((back * 0xd9 + 0x80) >> 8) + (0xff - 0xd9) == 38);
    }
@@ -255,3 +245,16 @@ diff --git a/Test/boot-logo.c b/Test/boot-logo.c
    assert(buf[0] == canary && buf[pitch * height + 1] == canary);
    free(buf);
  }
+diff --git a/Test/boot-picture.c b/Test/boot-picture.c
+index e8a4507..5434167 100644
+--- a/Test/boot-picture.c
++++ b/Test/boot-picture.c
+@@ -67,7 +67,7 @@ check_framebuffer(unsigned int width, unsigned int height, unsigned int rotation
+   BootPictureClearBackground(fb, pitch, height, &p);
+   for (unsigned int y = 0; y < height; y++) {
+     for (unsigned int x = 0; x < pitch; x++) {
+-      unsigned int expected = black;
++      unsigned int expected = x < width ? black : canary;
+       if (contains(p.Logo, x, y)) { expected = canary; }
+       if (contains(p.Track, x, y)) {
+         expected = BootPictureTrackPixel(&p, x - p.Track.X, y - p.Track.Y);

@@ -15,7 +15,7 @@
   `8ba1bacd308cd8c9f370867ffa0f331450a854c4`. Piano keeps the video
   descriptor in boot_args and the existing four-argument entry, with a
   separate entry for extra RAM. The deletion of diagnostic painting is
-  adapted in `firmware/patches/darwinboot/0012-DarwinBoot-preserve-boot-picture.patch`
+  adapted in `firmware/patches/darwinboot/0013-DarwinBoot-preserve-boot-picture.patch`
   and `firmware/patches/mu-silicium/0004-preserve-boot-picture-padding.patch`.
   The installed logo or ring replaces the picker within the visible GOP width.
   Padding and the entire frame at kernel entry are preserved.
