@@ -114,7 +114,7 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color)
   _bootStatus = label(@"正在读取启动标志…", [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
   [root addArrangedSubview:_bootStatus];
   [root setCustomSpacing:18 afterView:_bootStatus];
-  [root addArrangedSubview:label(@"UniXNU-xiaomipad8pro · Copyright © 2026 lenzhang & contributors",
+  [root addArrangedSubview:label(@"爸爸的魔法工坊 · © lenzhang",
                                  [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor)];
   NSButton *repoLink = [NSButton buttonWithTitle:@"GitHub: github.com/lenzhang/UniXNU-xiaomipad8pro"
                                           target:self action:@selector(openProjectGitHub:)];

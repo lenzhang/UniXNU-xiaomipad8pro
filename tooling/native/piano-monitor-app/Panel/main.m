@@ -739,8 +739,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [credits appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:attrs]];
     };
 
-    text([NSString stringWithFormat:@"%@\n%@\n", [NSString stringWithFormat:L(@"about.author"), @"lenzhang · yzddMr6 & contributors"],
-          L(@"about.license")]);
+    text([NSString stringWithFormat:@"爸爸的魔法工坊 · © lenzhang\n%@\n", L(@"about.license")]);
     text(L(@"about.project"));
     link([_toolURL.host stringByAppendingString:_toolURL.path], _toolURL);
     text(@"\n\n");

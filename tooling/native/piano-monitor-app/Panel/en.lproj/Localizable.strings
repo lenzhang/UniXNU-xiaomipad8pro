@@ -245,5 +245,5 @@
 "cc.brand.xhs" = "小红书";
 "cc.brand.name" = "爸爸的魔法工坊";
 "cc.brand.id" = "小红书号：947800577";
-"cc.brand.copyright" = "© 2026 lenzhang · UniXNU-xiaomipad8pro";
-"cc.brand.thanks" = "Upstream & installer credits: © yzddmr6";
+"cc.brand.copyright" = "爸爸的魔法工坊 · © lenzhang";
+"cc.brand.thanks" = "Open Source: UniXNU-xiaomipad8pro · DirectMetal · DirectInfer";
