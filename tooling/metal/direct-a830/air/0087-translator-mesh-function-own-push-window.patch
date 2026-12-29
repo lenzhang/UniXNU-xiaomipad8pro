@@ -223,3 +223,28 @@ diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vul
      /// A post-tessellation vertex function compiled for a device without `tessellationShader`,
      /// which runs it as a plain vertex function that draws the tessellator's triangles itself
      /// (`lower::tessellation`'s emulation), bakes its render pipeline descriptor's tessellation
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -107,7 +107,7 @@
+         stage,
+         slots: BTreeMap::new(),
+         threadgroup: Vec::new(),
+-        push: crate::lower::push::place(stage, &BTreeSet::new()),
++        push: crate::lower::push::place(stage, false, &BTreeSet::new()),
+         descriptors,
+         spec,
+         needs_pointer_translation: false,
+@@ -579,10 +579,11 @@
+         })
+     };
+     let mut vs = iface(Stage::Vertex, Vec::new(), Vec::new());
+-    vs.push = crate::lower::push::place(Stage::Vertex, &BTreeSet::from([sb(Stage::Vertex)]));
++    vs.push = crate::lower::push::place(Stage::Vertex, false, &BTreeSet::from([sb(Stage::Vertex)]));
+     let mut fs = iface(Stage::Fragment, Vec::new(), Vec::new());
+     fs.push = crate::lower::push::place(
+         Stage::Fragment,
++        false,
+         &BTreeSet::from([PushField::RootTableAddress, sb(Stage::Fragment)]),
+     );
+     let (va, fa) = (artifact(vs, None), artifact(fs, None));

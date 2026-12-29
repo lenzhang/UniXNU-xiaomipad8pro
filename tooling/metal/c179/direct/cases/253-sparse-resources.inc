@@ -354,6 +354,32 @@ static void dm253(id<MTLDevice> device, char**)
         }
     }
 
+    // --- Shaders that ask whether a texel has memory, of a kernel and of a fragment function. Their instructions: ir3-residency.
+    {
+        NSError* error = nil;
+        auto shaders = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void ask(texture2d<float> sampled [[texture(0)]], texture2d<float, access::read_write> stored [[texture(1)]],\n"
+            "                device uint* out [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {\n"
+            "    constexpr sampler linear(filter::linear);\n"
+            "    out[at.x] = sampled.sparse_read(at).resident() + stored.sparse_read(at).resident() +\n"
+            "                sampled.sparse_sample(linear, float2(at) / 64).resident() + sampled.sparse_gather(linear, float2(at) / 64).resident();\n"
+            "}\n"
+            "vertex float4 v(uint i [[vertex_id]]) { return float4(float(i % 2) * 4 - 1, float(i / 2) * 4 - 1, 0, 1); }\n"
+            "fragment float4 f(float4 at [[position]], texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+            "    const auto texel = image.sparse_sample(s, at.xy / 256);\n"
+            "    return texel.resident() ? texel.value() : image.sample(s, at.xy / 256, level(4));\n"
+            "}\n" options:nil error:&error];
+        require(shaders != nil, error.localizedDescription.UTF8String ?: "dm253 shaders that ask");
+        require([device newComputePipelineStateWithFunction:[shaders newFunctionWithName:@"ask"] error:&error] != nil,
+                error.localizedDescription.UTF8String ?: "dm253 a kernel that asks");
+        auto* pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexFunction = [shaders newFunctionWithName:@"v"];
+        pipeline.fragmentFunction = [shaders newFunctionWithName:@"f"];
+        pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        require([device newRenderPipelineStateWithDescriptor:pipeline error:&error] != nil,
+                error.localizedDescription.UTF8String ?: "dm253 a fragment function that asks");
+    }
+
     // --- A sparse buffer: copies and fills reach the memory that is there, by way of the GPU, which alone has a view.
     if (@available(macOS 26.0, *)) @autoreleasepool {
         auto* descriptor = [MTLHeapDescriptor new];

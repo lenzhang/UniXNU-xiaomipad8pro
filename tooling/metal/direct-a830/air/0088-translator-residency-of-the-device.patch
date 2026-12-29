@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0087.
+# Piano modification: a device whose pages are Metal's own tiles, and which reads zero where there is none, answers
+# itself whether a texel has memory (sparse_color::resident()): DevicePolicy::residency = Device. Every such access is
+# OpImageSparse*, with no tile map to keep, no constant lanes to set after each access of every shader, and no dropped
+# writes. The default policy's output is as before.
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -310,6 +310,7 @@
+         containment,
+         isolation: policy.isolation,
+         half_chains: policy.half_chains,
++        residency: policy.residency,
+         leaf,
+         subgroup: subgroup_model(desc, deviates(DriverDeviation::MetalVertexSimdgroups)),
+         images,
+diff --git a/crates/metal2vulkan/src/device/mod.rs b/crates/metal2vulkan/src/device/mod.rs
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -71,6 +71,7 @@
+ pub use policy::{
+     BatchOrderPolicy, CompletionPolicy, ContainmentPolicy, DevicePolicy, HalfChainPolicy,
+     HeapCompressionPolicy, HostPageTexturePolicy, PipelineWaitPolicy, RenderLoweringPolicy,
++    ResidencyPolicy,
+ };
+ pub(crate) use profile::whole_point_size;
+ pub use profile::{DeviceProfile, SpirvValidation};
+diff --git a/crates/metal2vulkan/src/device/policy.rs b/crates/metal2vulkan/src/device/policy.rs
+--- a/crates/metal2vulkan/src/device/policy.rs
++++ b/crates/metal2vulkan/src/device/policy.rs
+@@ -55,6 +55,9 @@
+     /// without `shaderFloat16`, rounds where a value leaves it (the default) or at each operation.
+     /// Changes emitted code: the profile carries it.
+     pub half_chains: HalfChainPolicy,
++    /// Who answers whether a texel has memory, on a profile that enables
++    /// `shaderResourceResidency`. Changes emitted code: the profile carries it.
++    pub residency: ResidencyPolicy,
+     /// Whether a render or compute state's creation, and a committed command buffer, wait a
+     /// bound for a pipeline the driver is still making, the command buffer then dropping the
+     /// draws and dispatches whose pipeline is not made (the default), or until it is made. The
+@@ -94,6 +97,7 @@
+         render_lowering: RenderLoweringPolicy::AtCall,
+         host_page_textures: HostPageTexturePolicy::InPlace,
+         half_chains: HalfChainPolicy::AtExits,
++        residency: ResidencyPolicy::SparseImages,
+         pipeline_waits: PipelineWaitPolicy::Bounded,
+         pipeline_creation_wait: Duration::from_millis(4500),
+         pipeline_commit_wait: Duration::from_millis(4500),
+@@ -337,4 +341,20 @@
+     /// Metal compiles there, and a committed command buffer waits for each of its draws' and
+     /// dispatches' pipelines until it is made: no command is dropped for its making's time.
+     Exact,
++}
++
++/// Who answers whether the texels of an access have memory (`DevicePolicy::residency`).
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++pub enum ResidencyPolicy {
++    /// Sparse textures are Vulkan's sparse images, or images with a tile map: the module answers as
++    /// Metal does where the device's blocks and its value of a texel without memory may not.
++    #[default]
++    SparseImages,
++    /// Metal's own tiles are the device's pages, and a texel without memory reads zero there, with
++    /// the constant lanes of its format: an access whose residency the function observes is the
++    /// device's `OpImageSparse*`. No slot has a tile map or sets the constant lanes itself, and a
++    /// write reaches the texels that have memory. The consumer sets `SpecKey::SparseTexture`.
++    Device,
+ }
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -461,6 +461,8 @@
+     pub isolation: GuestIsolation,
+     /// How a fast-math `half` chain rounds without `shaderFloat16` (`DevicePolicy::half_chains`).
+     pub half_chains: crate::device::HalfChainPolicy,
++    /// Who answers whether a texel has memory (`DevicePolicy::residency`).
++    pub residency: crate::device::ResidencyPolicy,
+     pub leaf: LeafCaps,
+     pub subgroup: SubgroupModel,
+     pub images: ImageCaps,
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -2026,19 +2026,15 @@
+     let observed = !matches!(op, SampleOp::Lod { .. } | SampleOp::QueryLevel { .. })
+         && crate::lower::texture::residency(cx, at, image)?;
+     let fetches = matches!(op, SampleOp::Bicubic(_));
+-    let sparse_images = cx
+-        .profile
+-        .fields()
+-        .enabled
+-        .features
+-        .contains(&VkFeature::ShaderResourceResidency);
++    let sparse_images = crate::lower::texture::sparse_images(cx);
+     // Metal's footprint where its measured rule decides it, a constexpr sampler's, on a device
+     // without residency code of its own (no `shaderResourceResidency`), where the slot's tile map
+     // answers the residency. A device with it answers a sample's or gather's residency itself,
+     // its `OpImageSparse*` word (`PrecisionNote::SparseResidency`).
+     let footprint = match (observed, image, sampler) {
+         (true, ImageRef::Slot(_), SamplerArg::Static(SamplerRef::Constexpr(words), _))
+-            if !sparse_images =>
++            if !sparse_images
++                && cx.profile.fields().residency != crate::device::ResidencyPolicy::Device =>
+         {
+             let state = super::constexpr::state_of(words)?;
+             super::footprint::of(&state, &op, shape, integer)
+diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs
+@@ -1475,6 +1475,14 @@
+     }
+ }
+ 
++/// Whether the profile's sparse textures are sparse images whose texels without memory may read
++/// otherwise than Metal's.
++pub(crate) fn sparse_images(cx: &SelectCx<'_>) -> bool {
++    let fields = cx.profile.fields();
++    fields.residency != crate::device::ResidencyPolicy::Device
++        && fields.enabled.features.contains(&crate::device::requirements::VkFeature::ShaderResourceResidency)
++}
++
+ /// Whether an access with a `float` or `half` result reads one texel of one level, its value a
+ /// texel's channels the device converted from their codes.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -2956,12 +2964,7 @@
+     // tile reads the device's value (RADV's alpha 0), where Metal reads a channel the format
+     // lacks as its constant: a color read of four 32-bit held lanes sets them after it, whether
+     // the function reads its residency or not.
+-    let sparse_images = cx
+-        .profile
+-        .fields()
+-        .enabled
+-        .features
+-        .contains(&crate::device::requirements::VkFeature::ShaderResourceResidency);
++    let sparse_images = sparse_images(cx);
+     let constant_lanes = match image {
+         ImageRef::Slot(index)
+             if sparse_images
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1422,6 +1422,8 @@
+         .enabled
+         .features
+         .contains(&VkFeature::ShaderResourceResidency);
++    // Under `ResidencyPolicy::Device` the device's answer is Metal's: no tile map, and no write is dropped.
++    let device = cx.profile.fields().residency == crate::device::ResidencyPolicy::Device;
+     let mut sparse = Vec::new();
+     for (index, s) in &cx.families.texture.slots {
+         if !s.uses.residency {
+@@ -1429,7 +1431,10 @@
+         }
+         let buffer = s.shape.is_some_and(|x| x.dim == ImageDim::Buffer);
+         let atomic = s.uses.atomic;
+-        let tile_map = !s.uses.untiled_residency && !atomic && s.shape.is_some_and(tiled_shape);
++        let tile_map = !device
++            && !s.uses.untiled_residency
++            && !atomic
++            && s.shape.is_some_and(tiled_shape);
+         let sparse_arm = residency && !tile_map && !s.uses.plain_residency && !buffer && !atomic;
+         if tile_map {
+             counts.storage_buffers = counts.storage_buffers.saturating_add(1);
+@@ -1463,7 +1468,7 @@
+             slot: s.slot,
+             atomic: s.uses.atomic,
+         });
+-        written.push((*index, !s.uses.atomic));
++        written.push((*index, !s.uses.atomic && !device));
+     }
+     for (index, sparse_writes) in written {
+         if let Some(s) = cx.families.texture.slots.get_mut(&index) {
+diff --git a/crates/metal2vulkan/src/tests/engine_sparse_unmapped.rs b/crates/metal2vulkan/src/tests/engine_sparse_unmapped.rs
+--- a/crates/metal2vulkan/src/tests/engine_sparse_unmapped.rs
++++ b/crates/metal2vulkan/src/tests/engine_sparse_unmapped.rs
+@@ -656,3 +656,80 @@
+     }
+     assert!(legs.iter().all(|n| *n > 0), "legs {legs:?}");
+ }
++
++/// Under `ResidencyPolicy::Device` every observed access of a slot, a fetch whose texel the shader
++/// names, a sample and a gather, is the device's `OpImageSparse*`, selected by the slot's
++/// `SparseTexture` specialization: no tile map, no constant lanes, no footprint of the module's
++/// own. The fetch runs here: a texel without memory is not resident and reads the device's value.
++#[test]
++fn a_device_with_its_own_residency_answers_every_access() {
++    use crate::device::{Device, DeviceDescription, DevicePolicy, ResidencyPolicy};
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../metal2vulkan-validation/profiles/amd-780m-radv.json");
++    let text = std::fs::read_to_string(path).expect("profile");
++    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
++    let policy = DevicePolicy {
++        residency: ResidencyPolicy::Device,
++        ..DevicePolicy::default()
++    };
++    let device = Device::new(desc, policy).expect("device");
++    let p = device.profile();
++    assert!(sparse_images(p));
++    let legs = [
++        ("fetch", PIXEL_NEAREST, sample("%c"), SAMPLE_DECL),
++        ("sample", LINEAR_ZERO, sample("%uv"), SAMPLE_DECL),
++        ("gather", NEAREST_ZERO, gather(0), GATHER_DECL),
++    ];
++    for (what, sampler, call, decl) in legs {
++        let Some(bc) = assemble(what, &kernel(sampler, &call, decl)) else {
++            return;
++        };
++        ok(compile(&bc, "k", p), p, what);
++        let (plan, m) = typed_module(&bc, "k", p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        assert!(
++            plan.facts.contains(&RuntimeFact::SparseTexture {
++                slot: texture_slot(0),
++                sparse_arm: true,
++                tile_map: false,
++            }),
++            "{what}"
++        );
++        assert!(
++            !plan
++                .facts
++                .iter()
++                .any(|f| matches!(f, RuntimeFact::ConstantLanes { .. })),
++            "{what}"
++        );
++        assert!(
++            format!("{m:?}").contains("ImageSparseTexelsResident"),
++            "{what}"
++        );
++        if what != "fetch" {
++            continue;
++        }
++        let combined = ResourceSlot {
++            stage: Stage::Kernel,
++            kind: ResourceKind::CombinedTextureSampler(CombinedSampler {
++                sampler: SamplerRef::Constexpr([PIXEL_NEAREST, 0]),
++                compare: false,
++                integer: false,
++            }),
++            index: 0,
++        };
++        let mut img = Image::new(combined, [2, 2, 1], 1, 1, 1);
++        for (i, t) in img.texels.iter_mut().enumerate() {
++            *t = [i as u32 + 1; 4];
++        }
++        img.unmapped.extend([1, 3]);
++        let mut res = resources(&plan, &[vec![0; 32 * 4]]);
++        res.spec.insert(SpecKey::SparseTexture(texture_slot(0)), 1);
++        let out = words(&run_both(&m, &res, &[img], [2, 2, 1])[0]);
++        for i in 0..4usize {
++            let mapped = i % 2 == 0;
++            let texel = if mapped { [i as u32 + 1; 4] } else { [0; 4] };
++            assert_eq!(out[8 * i..8 * i + 4], texel, "texel {i}");
++            assert_eq!(out[8 * i + 4], u32::from(mapped), "texel {i}");
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/fast_paths.rs b/crates/metal2vulkan/src/tests/fast_paths.rs
+--- a/crates/metal2vulkan/src/tests/fast_paths.rs
++++ b/crates/metal2vulkan/src/tests/fast_paths.rs
+@@ -72,6 +72,8 @@
+         pipeline_commit_wait: _,
+         // The translator's: how a `half` chain rounds without `shaderFloat16`.
+         half_chains: _,
++        // How a device keeps sparse textures, which is no choice of accuracy.
++        residency: _,
+     } = p;
+     vec![
+         choice!(p.heap_compression: HeapCompressionPolicy { Compressed, Uncompressed }),
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -232,6 +232,7 @@
+         enum RenderLoweringPolicy N;
+         enum HostPageTexturePolicy N;
+         enum HalfChainPolicy N;
++        enum ResidencyPolicy N;
+         enum PipelineWaitPolicy N;
+         struct DeviceProfile O;
+         struct SpirvValidation N;
