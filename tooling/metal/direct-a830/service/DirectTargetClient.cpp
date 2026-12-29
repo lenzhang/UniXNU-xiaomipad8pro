@@ -3,6 +3,7 @@
 // writes a request, sends it to the compiler in Metal's service and reads the reply. Nothing here can compile.
 #include "DirectTargetClient.h"
 #include "DirectTargetCodec.hpp"
+#include "DirectBuildTag.h"
 
 #include <atomic>
 #include <cstdio>
@@ -28,6 +29,7 @@ const std::vector<std::string>& mesa_environment()
         std::vector<std::string> values;
         for (const char* name : {"IR3_SHADER_OVERRIDE_PATH", "IR3_SHADER_DEBUG", "NIR_DEBUG", "IR3_SHADER_BISECT_LO",
                                  "IR3_SHADER_BISECT_HI", "NIR_SHADER_BISECT_LO", "NIR_SHADER_BISECT_HI",
+                                 "FD_DEV_FEATURES", "GCM", "MESA_SPIRV_FORCE_UNSTRUCTURED",
                                  "MESA_SPIRV_READ_PATH", "MESA_SPIRV_DUMP_PATH", "MESA_SPIRV_DEBUG"})
             if (const char* value = std::getenv(name); value && *value)
                 values.push_back(std::string(name) + "=" + value);
@@ -312,5 +314,13 @@ extern "C" bool piano_target_render_native(const gfx_air_stage* const* air, cons
         native_error = failure.what();
         *error = native_error.c_str();
         return false;
+    }
+}
+
+extern "C" void piano_target_identity(uint8_t identity[32])
+{
+    for (unsigned i = 0; i < 32; ++i) {
+        const char byte[] = {PIANO_DIRECT_BUILD_TAG[2 * i], PIANO_DIRECT_BUILD_TAG[2 * i + 1], 0};
+        identity[i] = static_cast<uint8_t>(std::strtoul(byte, nullptr, 16));
     }
 }

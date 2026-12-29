@@ -3,7 +3,6 @@
  * variant, and the facts of the device. No lowering. Moved out of compiler.c, which now runs in Metal's service. */
 #include "DirectTarget.h"
 #include "../DirectRdDump.h"
-#include "DirectBuildTag.h"
 
 #include "adreno_common.xml.h"
 #include "freedreno_dev_info.h"
@@ -317,15 +316,6 @@ piano_target_captured(const struct piano_target_capture *variant)
       scope_tls->capture(scope_tls->context, variant);
    else
       write_captured(dump_isa_dir_path, variant);
-}
-
-void
-piano_target_identity(uint8_t identity[32])
-{
-   for (unsigned i = 0; i < 32; ++i) {
-      const char byte[] = {PIANO_DIRECT_BUILD_TAG[2 * i], PIANO_DIRECT_BUILD_TAG[2 * i + 1], 0};
-      identity[i] = (uint8_t)strtoul(byte, NULL, 16);
-   }
 }
 
 static void
