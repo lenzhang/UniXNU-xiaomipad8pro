@@ -30,7 +30,8 @@ def main():
     kit = Path(sys.argv[1]).resolve()
     kc, trust = one(kit, 'KC-*.bin'), one(kit, 'K-*.macho.trustcache')
     bundle, live = one(kit, 'metal/*.bundle'), one(kit, 'ul-*/live/live.json')
-    machos = [bundle / 'Contents/MacOS' / n for n in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib')]
+    machos = [bundle / 'Contents/MacOS' / n for n in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib',
+                                                      'libpiano_a830_compiler.dylib')]
     rows = {row['dest']: row for row in json.loads(live.read_text())['files']}
     staged = []
     for macho in machos:

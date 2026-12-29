@@ -6,6 +6,8 @@ build=${DIRECT_A830_BUILD:-$tree/out/direct-a830/arm64e}
 mesa="$(dirname "$build")/mesa"
 direct="$root/tooling/metal/direct-a830"
 
+# Metal's compiler service is answered in the host.
+. "$direct/tests/slim-service/metal-service.sh"
 prepare() { # NAME BUNDLE
     local dir=$out/$1 library="$2/Contents/MacOS/libpiano_a830_direct.dylib" arch
     mkdir -p "$dir/home/Library/Preferences"
@@ -22,6 +24,7 @@ prepare() { # NAME BUNDLE
     xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$dir/iokit.dylib" 2>>"$dir/build.log" &&
     xcrun clang++ "${flags[@]}" -fobjc-arc "$here/CompositorCostHost.mm" -framework Foundation -framework Metal \
         -framework QuartzCore -framework CoreGraphics -framework IOSurface -o "$dir/host" >>"$dir/build.log" 2>&1 &&
+    metal_service "$arch" "$dir/metal-service.dylib" 2>>"$dir/build.log" &&
     codesign --force --sign - --timestamp=none "$dir/iokit.dylib" "$dir/host" 2>>"$dir/build.log" ||
         { tail -20 "$dir/build.log"; echo "COMPOSITOR HOST FAIL: host build for $2"; return 1; }
 }
@@ -30,7 +33,7 @@ run() { # NAME BUNDLE SCENE FRAMES IN-FLIGHT [VAR=VALUE]
     shift 5
     tmp=$(mktemp -d "$dir/tmp.XXXXXX") || return 1
     env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_RENDER -u PIANO_DIRECT_MERGE_PASSES -u PIANO_DIRECT_RENDER_MODE "$@" \
-        DYLD_INSERT_LIBRARIES="$dir/iokit.dylib" PIANO_PHASE3_HOST_TMP="$tmp/" CFFIXED_USER_HOME="$dir/home" TMPDIR="$tmp/" \
+        DYLD_INSERT_LIBRARIES="$dir/iokit.dylib:$dir/metal-service.dylib" PIANO_PHASE3_HOST_TMP="$tmp/" CFFIXED_USER_HOME="$dir/home" TMPDIR="$tmp/" \
         NATIVE_METAL_NO_SHADER_CACHE=1 "$dir/host" "$bundle" "$scene" "$frames" "$flight" >"$tmp/run.log" 2>&1
     local rc=$?
     grep '^compositor-cost ' "$tmp/run.log" >>"$dir/lines" && [ "$rc" = 0 ] ||

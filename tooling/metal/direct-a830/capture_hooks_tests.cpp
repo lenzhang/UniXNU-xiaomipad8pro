@@ -698,7 +698,6 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     const std::set<std::string> clean_env{
         "PIANO_DIRECT_DUMP_ISA", "PIANO_DIRECT_RD_DUMP", "PIANO_DIRECT_RD_DUMP_MAX_MB",
         "PIANO_DIRECT_GPU_TIMING", "PIANO_DIRECT_GPU_TIMING_OUT",
-        "PIANO_DIRECT_SHADER_CACHE", "PIANO_DIRECT_SHADER_CACHE_DIR",
     };
 
     // 1. Unset env = no files, no extra allocation on hot path.
@@ -706,10 +705,9 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     fs::create_directories(unset_dir);
     std::string unset_out, empty_out;
     CHECK(spawn_self(exe, {"child-unset", metallib_path.string(), unset_dir.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"}}, clean_env, &unset_out) == 0);
+                     {}, clean_env, &unset_out) == 0);
     CHECK(spawn_self(exe, {"child-unset", metallib_path.string(), unset_dir.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_DUMP_ISA", ""},
+                     {{"PIANO_DIRECT_DUMP_ISA", ""},
                       {"PIANO_DIRECT_RD_DUMP", ""}}, clean_env, &empty_out) == 0);
     CHECK(!unset_out.empty() && unset_out == empty_out);
     CHECK(list_files(unset_dir).empty());
@@ -720,8 +718,7 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     const fs::path timing_path = root / "timing.tsv";
     const fs::path capture_meta = root / "capture.meta";
     CHECK(spawn_self(exe, {"child-capture", metallib_path.string(), spv_path.string(), capture_meta.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_DUMP_ISA", isa_dir.string()},
+                     {{"PIANO_DIRECT_DUMP_ISA", isa_dir.string()},
                       {"PIANO_DIRECT_RD_DUMP", rd_dir.string()},
                       {"PIANO_DIRECT_GPU_TIMING", "2"},
                       {"PIANO_DIRECT_GPU_TIMING_OUT", timing_path.string()}},
@@ -791,21 +788,19 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     maybe_run_cffdump(rd1_path);
 
     CHECK(spawn_self(exe, {"child-chain", spv_path.string(), (root / "chain").string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_RD_DUMP", (root / "chain").string()}}, clean_env) == 0);
+                     {{"PIANO_DIRECT_RD_DUMP", (root / "chain").string()}}, clean_env) == 0);
 
     const auto key_pos = rd1.test_marker.find("keys=");
     CHECK(key_pos != std::string::npos);
     const auto spv_key = rd1.test_marker.substr(key_pos + 5);
     CHECK(isa_keys.contains(spv_key));
     CHECK(spawn_self(exe, {"child-paths", (root / "paths").string(), spv_path.string(), spv_key},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"}, {"PIANO_DIRECT_DUMP_ISA", "captures"},
+                     {{"PIANO_DIRECT_DUMP_ISA", "captures"},
                       {"PIANO_DIRECT_RD_DUMP", "captures"}}, clean_env) == 0);
 
     const auto concurrent = root / "concurrent";
     CHECK(spawn_self(exe, {"child-concurrent", metallib_path.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_DUMP_ISA", (concurrent / "isa").string()},
+                     {{"PIANO_DIRECT_DUMP_ISA", (concurrent / "isa").string()},
                       {"PIANO_DIRECT_RD_DUMP", (concurrent / "rd").string()}}, clean_env) == 0);
     std::set<std::string> concurrent_keys;
     std::map<std::string, std::string> concurrent_locals;
@@ -822,8 +817,7 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     const fs::path rd_cap_dir = root / "rd_cap";
     const fs::path cap_meta = root / "cap.meta";
     CHECK(spawn_self(exe, {"child-rd-cap", spv_path.string(), cap_meta.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_RD_DUMP", rd_cap_dir.string()},
+                     {{"PIANO_DIRECT_RD_DUMP", rd_cap_dir.string()},
                       {"PIANO_DIRECT_RD_DUMP_MAX_MB", "1"}},
                      clean_env) == 0);
     long cap_pid = 0;
@@ -853,30 +847,18 @@ void orchestrate(const char* exe, const fs::path& metallib_path, const fs::path&
     const fs::path rd_zero_dir = root / "rd_zero";
     const fs::path zero_meta = root / "zero.meta";
     CHECK(spawn_self(exe, {"child-rd-cap", spv_path.string(), zero_meta.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "0"},
-                      {"PIANO_DIRECT_RD_DUMP", rd_zero_dir.string()},
+                     {{"PIANO_DIRECT_RD_DUMP", rd_zero_dir.string()},
                       {"PIANO_DIRECT_RD_DUMP_MAX_MB", "0"}},
                      clean_env) == 0);
     CHECK(list_files(rd_zero_dir).empty());
 
-    // 4. Warm disk cache: ISA dump bypasses native hit, and a cached GPU-timing-only run still joins on <key>.
-    const fs::path cache_dir = root / "cache";
+    // 4. Restart: a GPU-timing-only run of another process still joins on <key>.
     const fs::path warm_isa_dir = root / "warm_isa";
     const fs::path warm_timing = root / "warm_timing.tsv";
     CHECK(spawn_self(exe, {"child-warm", metallib_path.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "1"},
-                      {"PIANO_DIRECT_SHADER_CACHE_DIR", cache_dir.string()}},
-                     clean_env) == 0);
+                     {{"PIANO_DIRECT_DUMP_ISA", warm_isa_dir.string()}}, clean_env) == 0);
     CHECK(spawn_self(exe, {"child-warm", metallib_path.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "1"},
-                      {"PIANO_DIRECT_SHADER_CACHE_DIR", cache_dir.string()},
-                      {"PIANO_DIRECT_DUMP_ISA", warm_isa_dir.string()}},
-                     clean_env) == 0);
-    CHECK(spawn_self(exe, {"child-warm", metallib_path.string()},
-                     {{"PIANO_DIRECT_SHADER_CACHE", "1"},
-                      {"PIANO_DIRECT_SHADER_CACHE_DIR", cache_dir.string()},
-                      {"PIANO_DIRECT_GPU_TIMING", "2"},
-                      {"PIANO_DIRECT_GPU_TIMING_OUT", warm_timing.string()}},
+                     {{"PIANO_DIRECT_GPU_TIMING", "2"}, {"PIANO_DIRECT_GPU_TIMING_OUT", warm_timing.string()}},
                      clean_env) == 0);
     std::set<std::string> warm_isa_keys;
     std::map<std::string, std::string> warm_locals;

@@ -62,19 +62,27 @@ if [ -n "$DIRECT_INPUT" ]; then
   EXE=$BUNDLE/Contents/MacOS/NativeAdrenoMetal
   mkdir -p "$BUNDLE/Contents/MacOS"
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
+  # The compiler that Metal's compiler service loads for the driver: its neighbour, never linked (DirectCompilerService.inc).
+  compiler_library=$BUNDLE/Contents/MacOS/libpiano_a830_compiler.dylib
   cp "$DIRECT_INPUT" "$direct_library"
-  # Rust's prebuilt arm64 standard library leaves a Mach-O archive debug map.
-  if codesign -d "$direct_library" 2>/dev/null; then
-    codesign --remove-signature "$direct_library"
-  fi
-  xcrun strip -S "$direct_library"
+  cp "$(dirname "$DIRECT_INPUT")/libpiano_a830_compiler.dylib" "$compiler_library"
+  xcrun lipo -verify_arch "$ARCH" "$compiler_library"
+  for library in "$direct_library" "$compiler_library"; do
+    # Rust's prebuilt arm64 standard library leaves a Mach-O archive debug map.
+    if codesign -d "$library" 2>/dev/null; then
+      codesign --remove-signature "$library"
+    fi
+    xcrun strip -S "$library"
+  done
   mkdir -p "$BUNDLE/Contents/Resources"
   cp "$(dirname "$DIRECT_INPUT")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"
   if [ -n "$ICD_INPUT" ]; then
     cp "$ICD_INPUT" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"
   fi
-  xcrun install_name_tool -id @loader_path/libpiano_a830_direct.dylib "$direct_library"
-  codesign --force --sign - --timestamp=none "$direct_library"
+  for library in "$direct_library" "$compiler_library"; do
+    xcrun install_name_tool -id "@loader_path/${library##*/}" "$library"
+    codesign --force --sign - --timestamp=none "$library"
+  done
   DIRECT_LINK=("$direct_library")
 fi
 

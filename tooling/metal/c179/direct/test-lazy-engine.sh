@@ -134,6 +134,8 @@ includes=(
     -I"$direct_build/src/freedreno/registers/adreno"
 )
 
+source "$root/tooling/metal/direct-a830/tests/slim-service/metal-service.sh"
+metal_service "$arch" "$out/metal-service.dylib"
 for mode in $modes; do
     mode_dir="$out/$mode"
     mkdir -p "$mode_dir/scratch"
@@ -156,6 +158,8 @@ for mode in $modes; do
     fi
 
     mock_for_mode="$(dirname "$lib_for_mode")/libpiano_a830_direct_mock.a"
+    # The driver sends its compiles away. This is the driver with a compiler in the test process, so it links first.
+    compiler_for_mode="$(dirname "$lib_for_mode")/libpiano_a830_direct_loopback.dylib"
 
     echo "=== lazy-session-tests ($arch sanitize=$mode lib=$(basename "$(dirname "$(dirname "$(dirname "$lib_for_mode")")")")) ==="
     xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
@@ -168,11 +172,11 @@ for mode in $modes; do
     xcrun clang++ "${flags[@]}" "${includes[@]}" -x objective-c++ -fobjc-arc \
         "$here/lazy_session_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/lazy-session-tests"
 
-    run_env=(env PIANO_TEST_NO_REAL_DEVICE=1)
+    run_env=(env PIANO_TEST_NO_REAL_DEVICE=1 DYLD_INSERT_LIBRARIES="$out/metal-service.dylib")
     if [ "$mode" = address ]; then
         run_env+=(ASAN_OPTIONS="detect_leaks=0:halt_on_error=1")
     elif [ "$mode" = thread ]; then
@@ -185,7 +189,7 @@ for mode in $modes; do
     xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/failure_accounting_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/failure-accounting-tests"
     "${run_env[@]}" "$mode_dir/failure-accounting-tests" \
@@ -199,7 +203,7 @@ for mode in $modes; do
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/failure_accounting_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/pure-failure-accounting-tests"
     "${run_env[@]}" "$mode_dir/pure-failure-accounting-tests" "$metallib"
@@ -226,7 +230,7 @@ for mode in $modes; do
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/sharedevent_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/sharedevent-tests"
     "${run_env[@]}" "$mode_dir/sharedevent-tests"
@@ -241,7 +245,7 @@ for mode in $modes; do
         -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/ws_sharedevent_verify_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" "$mode_dir/DirectRenderMock.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/ws-sharedevent-verify-tests"
     "${run_env[@]}" "$mode_dir/ws-sharedevent-verify-tests"
@@ -250,7 +254,7 @@ for mode in $modes; do
     xcrun clang++ "${flags[@]}" "${includes[@]}" -Wexit-time-destructors -Werror=exit-time-destructors \
         -x objective-c++ -fobjc-arc "$here/exit_safety_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" \
-        "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/exit-safety-tests"
     "${run_env[@]}" "$mode_dir/exit-safety-tests" \
@@ -267,7 +271,7 @@ for mode in $modes; do
         -x objective-c++ -fobjc-arc \
         "$here/exit_safety_part2_tests.mm" \
         "$root/tooling/metal/nam-ssbo-range/host/glcoreir/GLCoreIRInProcess.mm" \
-        -x none "$mock_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
+        -x none "$mock_for_mode" "$compiler_for_mode" "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
         -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
         -o "$part2_bundle/MacOS/exit-safety-part2-tests"
     "${run_env[@]}" "$part2_bundle/MacOS/exit-safety-part2-tests" \

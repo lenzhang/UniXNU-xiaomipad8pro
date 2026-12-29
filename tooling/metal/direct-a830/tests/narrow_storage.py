@@ -179,7 +179,7 @@ def main(directory):
     if os.environ.get("PIANO_TEST_NO_DISASSEMBLY"):
         subprocess.run(cmd, check=True)
         return
-    env = dict(os.environ, PIANO_DIRECT_SHADER_CACHE="0", IR3_SHADER_DEBUG="disasm",
+    env = dict(os.environ, IR3_SHADER_DEBUG="disasm",
                PIANO_DIRECT_DUMP_ISA=str(directory))
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode:

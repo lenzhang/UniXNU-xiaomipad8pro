@@ -13,8 +13,6 @@
 
 namespace piano::a830::render::detail {
 
-DirectShaderCache::Options render_cache_options();
-
 struct PipelinePrograms;
 
 class PipelineCache {
@@ -72,6 +70,7 @@ public:
     bool compiled = false, translated = false;
     std::vector<std::byte> air, compiled_native;
     std::span<const std::byte> native;
+    // With require_hit, what the binary archive holds for the key.
     std::shared_ptr<const DirectCachedShader> artifact;
 };
 

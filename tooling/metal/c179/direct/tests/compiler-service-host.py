@@ -5,12 +5,12 @@
 Builds compiler-service-host.mm over the real generated DirectSourceCompiler.inc (extract-source-compiler.py on the pinned
 c179 adapter, plus DirectCompilerService.inc) and checks:
   * corpus: every Metal shader in the repository compiles through Apple's MTLCompilerService with the same bytes (or the
-    same failure) as the in-process compiler, and no MTLCompiler/GPUCompiler image enters the client;
+    same failure) as Apple's compiler library called in this process, and no MTLCompiler/GPUCompiler image enters the client;
   * weak-llvm: with an image loaded that exports weak llvm::PassManager<Module>::run and AnalysisManager<Module>::getResultImpl
     definitions that abort (Blender's liboslexec.dylib shape, pad1 Step 78), Metal source still compiles;
   * faults: a service SIGKILLed during a request is replaced and the request resent; a SIGSTOPped service costs one bounded
     request (clean "timed out" error) and the next request runs on a new instance;
-  * unavailable: with no reachable service, requests compile in process.
+  * unavailable: with no reachable service, a request fails with an error and nothing compiles in the client.
 Needs a Mac with Metal.framework's MTLCompilerService (any macOS 27 host). No tablet.
 """
 
@@ -39,7 +39,7 @@ subprocess.run([sys.executable, "-B", direct / "extract-source-compiler.py",
 cxx = ["xcrun", "clang++", "-arch", "arm64", "-std=c++20", "-DTEST_WAIT_MS=30000", "-O1", "-g", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
        "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare",
        "-Wno-missing-field-initializers", "-Wno-unused-but-set-variable", "-Wno-deprecated-declarations",
-       f"-I{work}", f"-I{direct}"]
+       f"-I{work}", f"-I{direct}", f"-I{root}/tooling/metal/direct-a830"]
 if args.sanitize:
     cxx += [f"-fsanitize={args.sanitize}", "-fno-omit-frame-pointer"]
 frameworks = ["-framework", "Foundation", "-framework", "Metal"]

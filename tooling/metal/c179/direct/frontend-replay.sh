@@ -100,6 +100,9 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x obje
     -o "$out/phase3-iokit.dylib" >"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: interposer build"; exit 1; }
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
+# Metal's compiler service is answered in the host.
+. "$direct/tests/slim-service/metal-service.sh"
+metal_service "$arch" "$out/metal-service.dylib" >>"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: metal-service build"; exit 1; }
 # A process name of its own, so the unified-log read below sees this run only.
 host="fr-replay-$$"
 xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++20 -fobjc-arc -Wall -Werror ${sanitizer[@]+"${sanitizer[@]}"} \
@@ -107,7 +110,7 @@ xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++20 -fobjc-arc -Wall -W
     -o "$out/$host" >>"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: replay host build"; exit 1; }
 codesign --force --sign - --timestamp=none "$out/$host" 2>/dev/null
 
-inserted="$out/phase3-iokit.dylib"
+inserted="$out/phase3-iokit.dylib:$out/metal-service.dylib"
 if [ -n "$record_to" ]; then
     mkdir -p "$record_to" "$out/tmp" || exit 1
     record_to=$(cd "$record_to" && pwd)

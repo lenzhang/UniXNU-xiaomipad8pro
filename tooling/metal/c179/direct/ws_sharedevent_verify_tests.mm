@@ -214,7 +214,6 @@ struct VerifyMockBackend {
         if (transport->query(NativeAdrenoMethodGetDeviceInfo, info) != kIOReturnSuccess ||
             !native_adreno_direct_partition(info.va_start, info.va_size, 4096, &upper.base, &upper.bytes))
             throw std::runtime_error("verify mock partition failed");
-        setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1);
         compute = std::make_unique<piano::a830::Engine>(transport, upper);
 
         struct Holder {

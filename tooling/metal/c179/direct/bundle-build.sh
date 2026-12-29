@@ -8,7 +8,7 @@
 #   bundle_build_select ROOT   prints the build; status 1 refuses (with a
 #                              line on stderr), status 2 means no build at all
 
-bundle_build_fixtures=(libpiano_a830_direct.dylib render/DirectRenderTests.metallib gb71_compute.metallib
+bundle_build_fixtures=(libpiano_a830_direct.dylib libpiano_a830_compiler.dylib render/DirectRenderTests.metallib gb71_compute.metallib
                        generic_private.metallib gpu_bvh.metallib)
 
 # Prints what BUILD lacks for the bundle cases, one item per line.

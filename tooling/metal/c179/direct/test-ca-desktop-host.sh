@@ -116,6 +116,9 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x obje
     -o "$out/phase3-iokit.dylib" || { echo "CA-DESKTOP FAIL build: interposer"; exit 1; }
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
+# Metal's compiler service is answered in the host.
+. "$direct/tests/slim-service/metal-service.sh"
+metal_service "$arch" "$out/metal-service.dylib" || { echo "CA-DESKTOP FAIL build: metal-service"; exit 1; }
 xcrun clang++ "${host_flags[@]}" -std=c++17 -fobjc-arc "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
     -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework CoreText -framework ImageIO -o "$out/ca-desktop-host" ||
     { echo "CA-DESKTOP FAIL build: CADesktopHost"; exit 1; }
@@ -152,7 +155,7 @@ for variant; do
     if [ "$variant" = glass-text ]; then scene_size=${CA_DESKTOP_SIZE:-960 540}; fi
     rm -rf "$out/tmp" && mkdir -p "$out/tmp"
     env -u PIANO_METAL_DIRECT -u NMB_DEVICE_BASE_NSOBJECT -u PIANO_METAL_DIRECT_RENDER -u PIANO_METAL_DIRECT_COMPUTE \
-        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
+        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib:$out/metal-service.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
         NATIVE_METAL_NO_SHADER_CACHE=1 PIANO_METAL_DIRECT_STATS=1 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_RT=0 \
         PIANO_DIRECT_HEAP_POISON_ON_FREE="${PIANO_DIRECT_HEAP_POISON_ON_FREE:-1}" \
         WSDRAG_DEVICE_BUNDLE="$bundle" WSDRAG_CENSUS=1 WSDRAG_CENSUS_STREAM=1 ${env_variant[@]+"${env_variant[@]}"} \

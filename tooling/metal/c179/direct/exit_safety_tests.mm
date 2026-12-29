@@ -333,14 +333,7 @@ struct MockHarness {
         });
         uint64_t base = 0, bytes = 0;
         require(native_adreno_direct_partition(va_start, va_size, 16384, &base, &bytes), "partition");
-        const char *savedCache = std::getenv("PIANO_DIRECT_SHADER_CACHE");
-        std::string savedValue = savedCache ? savedCache : "";
-        setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1);
         legacy = std::make_unique<Engine>(wrapTransport(io), IovaWindow{va_start, base - va_start});
-        if (savedCache)
-            setenv("PIANO_DIRECT_SHADER_CACHE", savedValue.c_str(), 1);
-        else
-            unsetenv("PIANO_DIRECT_SHADER_CACHE");
     }
 
     NBBuffer *makeLegacyBuffer(size_t length)

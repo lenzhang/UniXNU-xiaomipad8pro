@@ -354,7 +354,6 @@ def run_dumper(bin_path: pathlib.Path, dylib_dir: pathlib.Path,
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["DYLD_LIBRARY_PATH"] = str(dylib_dir)
-    env["PIANO_DIRECT_SHADER_CACHE"] = "0"
     env["PIANO_METAL_DIRECT_RENDER"] = "1"
     env["PIANO_DIRECT_RENDER_MODE"] = "auto"
     res = subprocess.run(

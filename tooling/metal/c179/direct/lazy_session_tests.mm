@@ -460,14 +460,7 @@ struct MockHarness {
         });
         uint64_t base = 0, bytes = 0;
         require(native_adreno_direct_partition(va_start, va_size, 16384, &base, &bytes), "partition");
-        const char *savedCache = std::getenv("PIANO_DIRECT_SHADER_CACHE");
-        std::string savedValue = savedCache ? savedCache : "";
-        setenv("PIANO_DIRECT_SHADER_CACHE", "0", 1);
         legacy = std::make_unique<Engine>(wrapTransport(io), IovaWindow{va_start, base - va_start});
-        if (savedCache)
-            setenv("PIANO_DIRECT_SHADER_CACHE", savedValue.c_str(), 1);
-        else
-            unsetenv("PIANO_DIRECT_SHADER_CACHE");
     }
 
     void releaseAll()
@@ -692,8 +685,8 @@ void testFirstComputeAndConcurrentQueues(const char *icdPath, FakeIcdHandle& icd
                 "first compute dispatch did not route to Direct");
         require(gHarness.factory_calls == 1 && gDirectState.engine.load() != nullptr,
                 "first compute dispatch did not create engine exactly once");
-        require(gHarness.direct.bo_allocs >= 3 && std::filesystem::exists(lazyCache),
-                "lazy engine did not initialize BOs and shader cache on first compute");
+        require(gHarness.direct.bo_allocs >= 3 && !std::filesystem::exists(lazyCache),
+                "first compute did not initialize BOs, or wrote a shader cache beside Metal's");
 
         // Second dispatch reuses the exact same engine.
         require(work.dispatch(&encoder, {1, 1, 1}, {64, 1, 1}, false) == 1,

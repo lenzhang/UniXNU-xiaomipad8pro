@@ -23,12 +23,9 @@ def main(library, *runners):
         print(f"{output('xcrun', 'lipo', '-archs', binary).strip()} {binary}")
 
     symbols = set(output("xcrun", "nm", "-j", library).splitlines())
-    expected = {
-        "_piano_direct_translate_air", "_spirv_to_nir", "_ir3_compile_shader_nir",
-        "_IOConnectCallStructMethod",
-    }
-    if missing := expected - symbols:
-        raise SystemExit(f"required compiler or native transport symbols missing {sorted(missing)}")
+    # The compiler is a library of its own; service/check_no_compiler.py says which of the two has it.
+    if "_IOConnectCallStructMethod" not in symbols:
+        raise SystemExit("required native transport symbol _IOConnectCallStructMethod missing")
 
 
 if __name__ == "__main__":

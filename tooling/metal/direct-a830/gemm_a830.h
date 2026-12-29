@@ -265,7 +265,7 @@ piano_gemm_build(const struct nir_shader_compiler_options *options, const struct
  * TODO(live check): NN (B stored [K, N], k on the row index) is deliberately
  * not recognised: the observed pipelines are all NT, and the NN indexing and
  * function constants need the pad2 mpsprobe trace first (run the probe with
- * PIANO_METAL_DIRECT_TRACE=1 and a fresh PIANO_DIRECT_SHADER_CACHE, then read
+ * PIANO_METAL_DIRECT_TRACE=1, then read
  * the buffer(29) loads of the cached NDArrayMatrixMultiplyNNA14 variants).
  * Until then an NN pipeline fails the "k is the additive index" proof and
  * takes the translated path; the fixture's gemm_nn_layout checks that.

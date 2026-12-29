@@ -11,7 +11,7 @@ using Clock = std::chrono::steady_clock;
 
 int main(int argc, char** argv)
 {
-    if (argc != 4)
+    if (argc != 3)
         return 2;
     const std::filesystem::path fixtures(argv[1]), generated(argv[2]);
     struct Air {
@@ -63,7 +63,6 @@ int main(int argc, char** argv)
         std::cout << label << ' ' << ns(middle - start) << ' ' << ns(end - middle) << ' ' << ns(end - start)
                   << ' ' << after.hits - before.hits << ' ' << after.misses - before.misses << ' ' << bytes << '\n';
     };
-    run(argv[3]);
-    if (std::string_view(argv[3]) == "disk")
-        run("memory");
+    run("cold");
+    run("memory");
 }

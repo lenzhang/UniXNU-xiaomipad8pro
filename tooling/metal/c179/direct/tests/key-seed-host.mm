@@ -87,10 +87,10 @@ struct Capture {
     native::DirectShaderArchiveAccess access()
     {
         native::DirectShaderArchiveAccess archive;
-        archive.contains = [this](const native::DirectShaderKey& key) {
+        archive.find = [this](const native::DirectShaderKey& key) {
             this->key = key;
             this->seen = true;
-            return true;
+            return std::shared_ptr<const native::DirectCachedShader>();
         };
         return archive;
     }
@@ -150,11 +150,6 @@ int main(int argc, char** argv)
     try {
         @autoreleasepool {
             require(argc == 3, "expected two fixture paths");
-            std::filesystem::path pattern = std::filesystem::temp_directory_path() / "direct-key-seed-XXXXXX";
-            std::vector<char> directory(pattern.string().begin(), pattern.string().end());
-            directory.push_back('\0');
-            require(mkdtemp(directory.data()) != nullptr, "cannot create the cache directory");
-            setenv("PIANO_DIRECT_SHADER_CACHE_DIR", directory.data(), 1);
             fakeBackend.compute = std::make_unique<native::Engine>(native::Backend::mock);
 
             NSData* fixture0 = [NSData dataWithContentsOfFile:@(argv[1])];
@@ -285,7 +280,6 @@ int main(int argc, char** argv)
             require(!directAirFunction(bare, {}, native::LinkedAirVisibility::public_function).content_hash,
                     "a function without a parsed library leaves the hash to the engine");
             std::puts("PASS stage, linked and preloaded libraries hand over their owner's hash");
-            std::filesystem::remove_all(std::filesystem::path(directory.data()));
             std::puts("PASS real-path key seed harness");
         }
     } catch (const std::exception& error) {

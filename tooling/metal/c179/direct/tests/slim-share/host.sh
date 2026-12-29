@@ -31,6 +31,9 @@ xcrun clang++ "${flags[@]}" -DPIANO_BUNDLE_STENCIL_AUDIT -dynamiclib -Wl,-header
 wait "$program"
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/mock.dylib"
 codesign --force --sign - --timestamp=none "$out/mock.dylib"
+# Metal's compiler service is answered in the host.
+. "$engine/tests/slim-service/metal-service.sh"
+metal_service "$arch" "$out/metal-service.dylib"
 
 # One process pair per case and device. The cases share nothing, so they run side by side.
 pids=()
@@ -38,7 +41,7 @@ names=()
 for case; do
     "$out/share" "$case" >"$out/reference-$case.log" 2>&1 &
     pids+=($!); names+=("reference-$case")
-    env DYLD_INSERT_LIBRARIES="$out/mock.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" \
+    env DYLD_INSERT_LIBRARIES="$out/mock.dylib:$out/metal-service.dylib" PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" \
         TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 TU_DARWIN_VIRTGPU=0 \
         "$out/share" --bundle "$bundle" "$case" >"$out/direct-$case.log" 2>&1 &
     pids+=($!); names+=("direct-$case")

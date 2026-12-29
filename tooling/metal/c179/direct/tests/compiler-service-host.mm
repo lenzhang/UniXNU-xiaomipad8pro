@@ -26,6 +26,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "service/DirectTarget.h"
+
 #ifndef TEST_WAIT_MS
 #define TEST_WAIT_MS 8000
 #endif
@@ -46,6 +48,40 @@ static void check(bool condition, const char* what)
     printf("%s %s\n", condition ? "ok  " : "FAIL", what);
     if (!condition)
         gFailures++;
+}
+
+// The reference: the same request answered by Apple's compiler library in this process, on a stack as deep as the service's.
+static NSData* codeGenRequestInProcess(uint32_t type, const std::vector<uint8_t>& request, NSString** warnings, NSString** failure)
+{
+    typedef void (^Reply)(int32_t, const void*, size_t, const char*);
+    void* library = dlopen("/System/Library/PrivateFrameworks/MTLCompiler.framework/MTLCompiler", RTLD_NOW);
+    const auto create = reinterpret_cast<void* (*)(const char*)>(dlsym(library, "MTLCodeGenServiceCreate"));
+    const auto build = reinterpret_cast<void (*)(void*, void*, uint32_t, const void*, size_t, Reply)>(
+        dlsym(library, "MTLCodeGenServiceBuildRequest"));
+    static void* service = create("");
+    __block NSData* metallib = nil;
+    __block NSString *warned = nil, *failed = nil;
+    NSThread* thread = [[NSThread alloc] initWithBlock:^{
+        build(service, nullptr, type, request.data(), request.size(),
+              ^(int32_t status, const void* reply, size_t length, const char* message) {
+                  uint32_t sizes[2]{}; // of the header and of the warnings
+                  if (status || length < 16) {
+                      failed = @(message ?: "no reply");
+                      return;
+                  }
+                  memcpy(sizes, static_cast<const uint8_t*>(reply) + 8, sizeof sizes);
+                  const auto* bytes = static_cast<const uint8_t*>(reply) + sizes[0];
+                  warned = [[NSString alloc] initWithBytes:bytes length:sizes[1] encoding:NSUTF8StringEncoding];
+                  metallib = [NSData dataWithBytes:bytes + sizes[1] length:length - sizes[0] - sizes[1]];
+              });
+    }];
+    thread.stackSize = 16u << 20;
+    [thread start];
+    while (!thread.finished)
+        usleep(500);
+    *warnings = warned;
+    *failure = failed;
+    return metallib;
 }
 
 static std::vector<uint8_t> sourceRequest(NSString* source, NSString* arguments)
@@ -113,8 +149,7 @@ static void corpus(int count, char** files)
         failService.push_back(failure);
     }
     DirectCompilerService& service = directCompilerService();
-    check(service.answered.load() && !service.unavailable.load(), "corpus: the compiler service answered");
-    check(service.fallbacks.load() == 0, "corpus: no request compiled in process");
+    check(service.requests.load() == uint64_t(count), "corpus: every request went to the compiler service");
     check(!compilerImageLoaded(), "corpus: no MTLCompiler/GPUCompiler image in the client after the service compiles");
     unsigned same = 0, compiled = 0;
     for (int i = 0; i < count; i++) {
@@ -233,21 +268,18 @@ static void faults()
     NSData* after = codeGenRequest(13, big, &warnings, &failure);
     check(after && [after isEqualToData:reference], "hang: the next request compiles on a new instance");
     check(servicePid() != stopped, "hang: the stopped instance is no longer used");
-    check(service.fallbacks.load() == 0, "faults: nothing compiled in process");
 }
 
-// unavailable FILE: built with a service name that does not exist: requests compile in process, same bytes.
+// unavailable FILE: built with a service name that does not exist: a request fails and says so.
 static void unavailable(const char* file)
 {
     NSString* source = [NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil];
     NSString *warnings = nil, *failure = nil;
     const auto request = sourceRequest(source, compileArguments(nil));
     NSData* first = codeGenRequest(13, request, &warnings, &failure);
-    NSData* second = codeGenRequest(13, request, &warnings, &failure);
-    DirectCompilerService& service = directCompilerService();
-    check(service.unavailable.load(), "unavailable: the missing service is noted");
-    check(service.fallbacks.load() == 2, "unavailable: both requests compiled in process");
-    check(first.length > 0 && [first isEqualToData:second], "unavailable: in-process compiles still work");
+    printf("     unavailable: %s\n", failure.UTF8String ?: "no error");
+    check(!first && failure.length, "unavailable: the request fails with an error");
+    check(!compilerImageLoaded(), "unavailable: nothing compiled in the client");
 }
 
 // The Versions/N parser: any uint64 the directory name holds, refusing only non-digits, zero and overflow

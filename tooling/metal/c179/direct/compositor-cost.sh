@@ -58,7 +58,7 @@ for round in 1 2; do
 done
 # The memory of a process that never stops drawing. Runs of 20 to 40 frames end before the pass scratch's first period does, and
 # the rows above count GPU memory only: u7-mem and u7-canvas passed them and held 130 MiB more on the tablet. The cold run
-# fills the cache the warm one reads.
+# fills the cache the warm one reads: that of Metal's compiler service, or a bundle's own before slim-service-1227.
 for kind in cold:15 "warm:${COMPOSITOR_COST_MOTION:-120}"; do
     pids=()
     for scene in desktop weather; do
@@ -66,6 +66,7 @@ for kind in cold:15 "warm:${COMPOSITOR_COST_MOTION:-120}"; do
             [ "$side" = installed ] && bundle=$installed || bundle=$new
             mkdir -p "$out/$side/cache-$scene"
             run "$side" "$bundle" "$scene" 1 2 COMPOSITOR_COST_STEADY="$kind" \
+                DIRECT_SERVICE_CACHE="$out/$side/cache-$scene" \
                 PIANO_DIRECT_RENDER_CACHE_DIR="$out/$side/cache-$scene" & pids+=($!)
         done
     done

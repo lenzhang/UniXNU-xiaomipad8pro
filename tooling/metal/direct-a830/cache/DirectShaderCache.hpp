@@ -1,16 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk and in-memory LRU cache for compiled ir3 compute shaders
-// (struct piano_direct_shader). Entries are keyed by SHA-256 over the complete
-// compile input, written atomically and verified by two digests before a load
-// returns them. A damaged or stale entry is a miss: load() returns null and
-// removes it. Bad data and a failing filesystem never throw; only memory
-// exhaustion can. The digests show that an entry is intact, not who wrote it:
-// the cache directory has to be as trusted as the compiler.
+// In-memory LRU cache for what the Direct compiler made (struct
+// piano_direct_shader). Entries are keyed by SHA-256 over the complete compile
+// input. Metal's shader cache is the one that outlives the process: a miss here
+// asks for the compile through it (service/DirectTarget.h). A binary archive
+// keeps its artifacts itself, in the packed form below.
 //
-// Calls may come from any thread. They serialize on one mutex, and a memory
-// hit does no I/O.
+// Calls may come from any thread. They serialize on one mutex.
 
 #include "../compiler.h"
 
@@ -19,7 +16,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -32,13 +28,6 @@ namespace piano::a830 {
 
 namespace detail {
 struct DirectShaderCacheState;
-
-// The directory a process uses for its cache: <configured> when this process can
-// use it, otherwise the first per-user fallback directory that it can use, and
-// empty when none is, which leaves the cache in memory only. A fallback tree is
-// private like the configured one: created with mode 0700, owned by the caller,
-// and never below a group- or other-writable directory.
-std::filesystem::path usable_cache_directory(const std::filesystem::path& configured, bool render);
 } // namespace detail
 
 enum class DirectSourceKind : uint32_t { logical_spirv = 0, physical_air = 1 };
@@ -93,11 +82,16 @@ struct DirectShaderKey {
     bool operator==(const DirectShaderKey&) const = default;
 };
 
-// Archive lookups use the same keys as compilation. With a matcher, an
-// unlisted key or a missing artifact fails before compilation.
+class DirectCachedShader;
+// Archive lookups use the same keys as compilation. With a matcher, a key
+// without an artifact fails before compilation.
 struct DirectShaderArchiveAccess {
-    std::function<bool(const DirectShaderKey&)> contains;
-    DirectShaderKey* recorded = nullptr;
+    std::function<std::shared_ptr<const DirectCachedShader>(const DirectShaderKey&)> find;
+    struct Record {
+        DirectShaderKey key;
+        std::shared_ptr<const DirectCachedShader> shader;
+    };
+    Record* recorded = nullptr;
 };
 
 // The SHA-256 state after the fixed key prefix (domain text, format version,
@@ -157,7 +151,7 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
                                                       const DirectShaderKeySeed* seed = nullptr);
 // Copies every member of the compiler's AIR ABI into the key input.
 void set_air_abi(DirectShaderKeyInput& input, const piano_direct_air_abi& abi);
-// The 64 lowercase hex digits of a key, also its file name without the suffix.
+// The 64 lowercase hex digits of a key.
 std::string to_string(const DirectShaderKey& key);
 
 // One cached shader. meta().binary points into the cache's own copy of the ir3
@@ -178,21 +172,21 @@ private:
     std::vector<std::byte> bytes_;
 };
 
+// One shader as a binary archive stores it: a header with two digests, then the code.
+std::vector<std::byte> pack_shader(const DirectShaderKey& key, const DirectCachedShader& shader);
+// Takes the first shader off bytes. Null, with bytes as they were, for anything this build did not pack.
+std::shared_ptr<const DirectCachedShader> unpack_shader(std::span<const std::byte>& bytes, DirectShaderKey& key);
+
 class DirectShaderCache {
 public:
     struct Options {
-        // Cache root. Empty disables the disk: memory only.
-        std::filesystem::path directory;
-        // Limits of the entries on disk. 0 leaves a limit unset.
-        uint64_t max_disk_bytes = 256u << 20;
-        uint64_t max_entries = 4096;
         // Limit of the shader binaries held in memory. 0 leaves it unset.
         uint64_t max_memory_bytes = 64u << 20;
         // Mesa debugging can substitute mutable code behind a fixed input key.
         bool bypass = false;
     };
 
-    static Options user_options(bool render);
+    static Options user_options();
 
     struct Stats {
         uint64_t hits = 0;
@@ -200,35 +194,19 @@ public:
         // Shaders store() accepted, and the ones it refused as malformed.
         uint64_t stored = 0;
         uint64_t rejected = 0;
-        // Entries removed because they failed verification.
-        uint64_t corrupt = 0;
-        // Entries on disk and the bytes they occupy.
-        uint64_t entries = 0;
-        uint64_t disk_bytes = 0;
         // Shaders held in memory and the bytes of their ir3 binaries.
         uint64_t memory_entries = 0;
         uint64_t memory_bytes = 0;
-        uint64_t disk_queue_depth = 0, disk_queue_peak = 0, disk_queue_dropped = 0;
     };
 
-    // Layout below the root: <first two key digits>/<key>.ir3cache.
     DirectShaderCache();
     explicit DirectShaderCache(Options options);
     ~DirectShaderCache();
 
     // Returns the cached shader for the key, or null on a miss.
     std::shared_ptr<const DirectCachedShader> load(const DirectShaderKey& key);
-    // Retains the output in memory and queues best-effort disk publication.
-    // Returns false when bypassed or when the shader is malformed.
+    // Keeps the output in memory. Returns false when bypassed or when the shader is malformed.
     bool store(const DirectShaderKey& key, const piano_direct_shader& shader);
-    // Wait for queued writes. Compilation and lookup never call this.
-    void flush();
-    uint64_t disk_queue_depth() const noexcept;
-
-    // false while entries are not written: no directory was configured, or the
-    // directory could not be created or written. Reads then still use memory
-    // and any disk entries that are readable.
-    bool persistent() const;
     Stats stats() const;
 
 private:

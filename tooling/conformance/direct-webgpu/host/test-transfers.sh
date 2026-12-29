@@ -38,8 +38,11 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x obje
     -framework IOSurface -framework Metal -o "$out/mock.dylib"
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/mock.dylib"
 codesign --force --sign - --timestamp=none "$out/mock.dylib"
+# Metal's compiler service is answered in the host.
+. "$metal/tests/slim-service/metal-service.sh"
+metal_service "$arch" "$out/metal-service.dylib"
 host=(CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1)
-env "${host[@]}" DYLD_INSERT_LIBRARIES="$out/mock.dylib" "$out/transfers" "$bundle"
+env "${host[@]}" DYLD_INSERT_LIBRARIES="$out/mock.dylib:$out/metal-service.dylib" "$out/transfers" "$bundle"
 [ "$#" -eq 4 ] || exit 0
 xcrun clang++ "${flags[@]}" -fobjc-arc -Wall -Wextra -dynamiclib -undefined dynamic_lookup "$here/metal-device.mm" \
     -framework Foundation -framework Metal -o "$out/device.dylib"
@@ -47,6 +50,6 @@ codesign --force --sign - --timestamp=none "$out/device.dylib"
 copies=$(node -p 'require(process.argv[1]).cases.map(c => c.id).filter(id => /^(buffer|texture|aspect)\.|oversized|neighbours/.test(id)).join()' \
     "$here/../page/workload.js")
 node "$here/../dawn/record.mjs" trace "$out/trace.json" 2 listed "$copies"
-env "${host[@]}" DIRECT_BUNDLE="$bundle" DYLD_INSERT_LIBRARIES="$out/mock.dylib:$out/device.dylib" "$4" "$out/trace.json" "$out/answers.json"
+env "${host[@]}" DIRECT_BUNDLE="$bundle" DYLD_INSERT_LIBRARIES="$out/mock.dylib:$out/metal-service.dylib:$out/device.dylib" "$4" "$out/trace.json" "$out/answers.json"
 node "$here/../dawn/record.mjs" result "$out/trace.json" "$out/answers.json" "$out/dawn.json"
 python3 "$here/../compare.py" "$out/dawn.json"
