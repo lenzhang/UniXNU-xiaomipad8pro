@@ -42,7 +42,7 @@ static int publish(void *cookie, volatile uint64_t *cpu, size_t bytes)
     return ++publishes == fail_publish;
 }
 
-static const ArmSmmu4KPagedPages pages = {NULL, allocate, release, lookup, publish, NULL};
+static const ArmSmmu4KPagedPages pages = {NULL, allocate, release, lookup, publish, NULL, NULL};
 static const ArmSmmu4KPagedConfig narrow = {32, 32, 0, 0};
 
 static void shared_output_width(void)

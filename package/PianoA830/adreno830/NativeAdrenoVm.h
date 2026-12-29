@@ -264,6 +264,7 @@ class NativeAdrenoVm final {
     static void tableRelease(void *,uint64_t,volatile uint64_t *);
     static volatile uint64_t *tableCpu(void *,uint64_t);
     static int tablePublish(void *,volatile uint64_t *,size_t);
+    static ArmSmmu4KStatus tableSyncSplit(void *,uint64_t);
     int chunkAt(uint64_t physical) const;
     bool onTables(uint64_t physical,uint64_t bytes) const;
     IOReturn addChunk(size_t bytes);

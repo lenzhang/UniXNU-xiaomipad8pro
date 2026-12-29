@@ -487,7 +487,6 @@ static ArmSmmu4KStatus split_block(Space *s,volatile uint64_t *table,unsigned in
     if(u->split_used>=u->npartial || u->partial[u->split_used]!=base)return ArmSmmu4KStateMismatch;
     const uint64_t physical=u->split_phys[u->split_used];
     volatile uint64_t *child=u->split_cpu[u->split_used];
-    ++u->split_used;
     for(unsigned i=0;i<512;++i) {
         child[i]=((entry&ArmSmmu4KBlockPA)+(uint64_t)i*PAGE)|leaf_attrs(entry)|3u|ArmSmmu4KContiguous;
         ++s->counters.descriptor_writes;
@@ -499,10 +498,16 @@ static ArmSmmu4KStatus split_block(Space *s,volatile uint64_t *table,unsigned in
         for(unsigned i=g*16;i<g*16+16;++i)if((child[i]&3u)!=3u || !(child[i]&ArmSmmu4KContiguous)) {complete=0;break;}
         if(complete)++u->contig;
     }
-    /* Child published before its table descriptor is linked (break-before-make order: the walker never sees an unpublished table). */
-    if(publish(s,child)) {s->pages.release(s->pages.cookie,physical,child);return ArmSmmu4KIoError;}
-    count_take(s,3);
-    table[index]=physical|3u;++s->counters.descriptor_writes;*wrote=1;
+    /* Until the make store the child is unreachable and stays in the unused reservation on error. */
+    if(publish(s,child))return ArmSmmu4KIoError;
+    table[index]=0;++s->counters.descriptor_writes;
+    if(publish(s,table))return ArmSmmu4KIoError;
+    const ArmSmmu4KStatus status=s->pages.sync_split(s->pages.cookie,base);
+    if(status)return status;
+    table[index]=physical|3u;++s->counters.descriptor_writes;
+    ++u->split_used;count_take(s,3);
+    if(publish(s,table))return ArmSmmu4KIoError;
+    *wrote=0;   /* This publish also covered earlier writes to this parent. The child is nonempty. */
     ++u->splits;u->block=1;
     expand_inv(u,base,base+ArmSmmu4KBlockBytes);
     return ArmSmmu4KSuccess;
@@ -584,6 +589,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedUnmap(Space *s,uint64_t iova,uint64_t bytes,const 
     uint64_t partial[2]={};unsigned npartial=0;
     status=check_walk(s,s->root,s->start_level,iova,iova+bytes,expect,expect?ArmSmmu4KPagedLeaf(expect,0):0,partial,&npartial);
     if(status) {++s->counters.refusals;return status;}
+    if(npartial && !s->pages.sync_split) {++s->counters.refusals;return ArmSmmu4KArgument;}
     Unmap u={};
     u.x=(Retire){retired,capacity,0,0,0};
     u.inv_start=iova;u.inv_end=iova+bytes;u.npartial=npartial;

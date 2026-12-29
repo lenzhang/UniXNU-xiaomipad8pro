@@ -29,8 +29,9 @@ extern "C" {
  * of the attributes compared) and returns the TLB plan: TLBIVAL of each page up to ArmSmmu4KPagedTlbPageLimit pages, else the
  * ASID; when a block descriptor is touched the plan asks for TLBIVA (all levels) over its pages instead of the leaf-only TLBIVAL
  * (plan->all_levels). A partial unmap inside a 2 MiB block splits the block into 512 level-3 leaves (a table page taken from
- * the allocator; child published before its table descriptor is linked; the whole block is in the invalidation range because
- * the old block entry must go) and then unmaps its pages. Touching any page of a hinted 64 KiB run clears bit [52] on all 16
+ * the allocator). The child already excludes the removed pages. Publish the child, publish an invalid L2 slot, synchronously
+ * invalidate the old block through sync_split, then link and publish the table. The final plan still covers the whole block.
+ * Touching any page of a hinted 64 KiB run clears bit [52] on all 16
  * leaves (surviving siblings included) and includes the whole run in the invalidation range, so no stale merged entry can
  * survive; all touched pages of the range are invalidated together. A table left empty is unlinked into the caller's
  * array (none or full: it stays linked and empty for a later Trim); TLBIVAL does not reach the walk caches, so any unlinked
@@ -44,9 +45,9 @@ extern "C" {
  * unmaps, retires or frees anything below a linked slot. The owner keeps mapping there; every root sees it at once (one ASID:
  * the owner's TLB plan covers all roots). Teardown of the owner frees the shared table: unlink it everywhere first.
  *
- * Every function serializes on the caller's lock for the space (and the owner's for a shared subtree). No MMIO, TLB operation,
- * cache maintenance (only the publish hook), allocation besides the hooks (a block split in Unmap takes its table page from the
- * allocate hook before writing), or libc. A publish failure poisons the space (every later change refuses; the caller retains
+ * Every function serializes on the caller's lock for the space (and the owner's for a shared subtree). MMIO and cache maintenance
+ * only through the sync_split and publish hooks. No allocation besides the hooks (a block split in Unmap takes its table page from the
+ * allocate hook before writing), or libc. A publish or sync failure poisons the space (every later change refuses; the caller retains
  * every page). The host tests are not hardware qualification. */
 enum {ArmSmmu4KPagedTlbPageLimit=512};   /* = ArmSmmu4KTlbPageLimit (ArmSmmu4KProgram.h) */
 
@@ -62,6 +63,9 @@ typedef struct {
     int (*publish)(void *cookie,volatile uint64_t *cpu,size_t bytes);
     /* Optional: nonzero when [physical, physical + bytes) touches a page allocate() gave to any space (a leaf never names a table). */
     int (*owns)(void *cookie,uint64_t physical,uint64_t bytes);
+    /* Required only for partial block unmap. With the L2 slot invalid and published, issue all-levels TLBIVA for
+     * the aligned 2 MiB block and wait for TLBSYNC. This cannot be deferred to the final unmap plan. */
+    ArmSmmu4KStatus (*sync_split)(void *cookie,uint64_t base);
 } ArmSmmu4KPagedPages;
 typedef struct {
     unsigned input_bits;            /* 32..48: the root is level 1 up to 39 bits, level 0 above */

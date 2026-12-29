@@ -15,6 +15,7 @@
  * `test_pagedvm --replay` prints the replay tables with times (meaningful only in a build without sanitizers). */
 #include "ArmSmmu4KPaged.h"
 #include "ArmSmmu4KLive.h"
+#include "SmmuSplitTrace.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -48,6 +49,7 @@ struct HostPages {
     long calls=0,fail_at=-1,publishes=0,publish_fail_at=-1;
     unsigned violations=0,order_violations=0;
     bool strict=true;
+    SmmuSplitTrace *trace=nullptr;
     explicit HostPages(size_t pages):capacity(pages),arena(static_cast<uint64_t *>(std::aligned_alloc(4096,pages*4096))),state(pages,0),
         published(pages,0)
     {CHECK(arena);}
@@ -115,6 +117,7 @@ static int hostPublish(void *cookie,volatile uint64_t *cpu,size_t bytes)
         }
         if(bad) {++h->violations;++h->order_violations;}
     }
+    if(h->trace)h->trace->publish(cpu);
     h->published[i]=1;
     return 0;
 }
@@ -123,7 +126,15 @@ static int hostOwns(void *cookie,uint64_t pa,uint64_t bytes)
     auto *h=static_cast<HostPages *>(cookie);
     return pa<HostPages::Base+h->capacity*PG && HostPages::Base<pa+bytes;
 }
-static ArmSmmu4KPagedPages hooks(HostPages &h) {return {&h,hostAllocate,hostRelease,hostCpu,hostPublish,hostOwns};}
+static ArmSmmu4KStatus hostSyncSplit(void *cookie,uint64_t base)
+{
+    auto *trace=static_cast<HostPages *>(cookie)->trace;
+    if(!trace)return ArmSmmu4KSuccess;   /* No walker in the allocator and churn tests. */
+    const ArmSmmu4KRange block={base,0,ArmSmmu4KBlockBytes,0,0,0};
+    ArmSmmu4KProgramResult result;
+    return ArmSmmu4KSyncContextTlbPagesAll(&trace->io,trace->cb,1,&block,1,4,&result);
+}
+static ArmSmmu4KPagedPages hooks(HostPages &h) {return {&h,hostAllocate,hostRelease,hostCpu,hostPublish,hostOwns,hostSyncSplit};}
 
 /* A BO's pages: scattered (one run per page, a bijection over 16 GiB above 4 GiB) or contiguous above 20 GiB (one run, or runs of
  * run_pages pages). bad_run: the run starting at that page is malformed (unaligned, or names bad_physical). */
@@ -702,7 +713,11 @@ static unsigned testBlocks()
     CHECK(mapBo(&s,&r,blk,&plan)==ArmSmmu4KSuccess && s.counters.blocks_2m==2);
     const uint64_t tablesBlock=s.counters.table_pages,contigSplitBefore=s.counters.contig_64k;
     const uint64_t hole=base+3*PG;
+    SmmuSplitTrace trace(pagedEntry(h,s,base,2),base);
+    h.trace=&trace;
     CHECK(ArmSmmu4KPagedUnmap(&s,hole,PG,&rw,nullptr,0,&plan)==ArmSmmu4KSuccess);
+    CHECK(trace.phase==SmmuSplitTrace::Table && trace.polls==2 && trace.after.empty());
+    h.trace=nullptr;
     CHECK(plan.kind==ArmSmmu4KPagedTlbPages && plan.iova==base && plan.pages==512 && plan.leaves==1 && plan.all_levels==1 &&
           !plan.walk && s.counters.splits_2m==1 && s.counters.uncontig_64k==1 &&
           s.counters.contig_64k==contigSplitBefore+31 && s.counters.table_pages==tablesBlock+1);
@@ -798,6 +813,24 @@ static unsigned testBlocks()
         ArmSmmu4KPagedCancel(&s4,&r);
         CHECK(ArmSmmu4KPagedTeardown(&s4)==ArmSmmu4KSuccess && !h4.outstanding && !h4.violations);
         checks+=2;
+    }
+    /* No split without a synchronous hook. A timeout after the break leaves L2 invalid and the child unlinked. */
+    {
+        HostPages pool(16);
+        ArmSmmu4KPagedSpace space=newSpace(pool,36);
+        Bo bo=alignedBo(base,2*MiB,rw);
+        CHECK(mapBo(&space,&r,bo,&plan)==ArmSmmu4KSuccess);
+        SmmuSplitTrace timeout(pagedEntry(pool,space,base,2),base);
+        pool.trace=&timeout;timeout.stuck=true;
+        space.pages.sync_split=nullptr;
+        CHECK(ArmSmmu4KPagedUnmap(&space,hole,PG,&rw,nullptr,0,&plan)==ArmSmmu4KArgument &&
+              !space.poisoned && (*timeout.slot&3)==1);
+        space.pages.sync_split=hostSyncSplit;
+        CHECK(ArmSmmu4KPagedUnmap(&space,hole,PG,&rw,nullptr,0,&plan)==ArmSmmu4KTimeout &&
+              space.poisoned && !*timeout.slot && timeout.phase==SmmuSplitTrace::Poll && timeout.polls==4);
+        ArmSmmu4KPagedCancel(&space,&r);
+        CHECK(ArmSmmu4KPagedTeardown(&space)==ArmSmmu4KSuccess && !pool.outstanding && !pool.violations);
+        checks+=3;
     }
     /* A malformed run in the second block of a 4 MiB map rolls back the first block descriptor too; no block or hint counts. */
     {

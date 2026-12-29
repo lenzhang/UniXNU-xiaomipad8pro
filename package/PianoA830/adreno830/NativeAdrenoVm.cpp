@@ -1496,6 +1496,14 @@ int NativeAdrenoVm::tablePublish(void *cookie,volatile uint64_t *cpu,size_t byte
     if(vm->coherent_walk_) {NativeAdrenoStoreBarrier();return 0;}
     return NativeAdrenoMaintainOwnedPages(const_cast<uint64_t *>(cpu),4096,NativeAdrenoClean)==kIOReturnSuccess?0:1;
 }
+/* A split must finish its break even when the caller batches the final unmap invalidations. */
+ArmSmmu4KStatus NativeAdrenoVm::tableSyncSplit(void *cookie,uint64_t base)
+{
+    NativeAdrenoVm *vm=static_cast<NativeAdrenoVm *>(cookie);
+    const ArmSmmu4KRange block={base,0,ArmSmmu4KBlockBytes,0,0,0};
+    ArmSmmu4KProgramResult synced;
+    return ArmSmmu4KSyncContextTlbPagesAll(&vm->io_,vm->context_offset_,vm->context_->asid,&block,1,vm->budget_,&synced);
+}
 /* One more chunk (the grow lock held, the VM lock not): allocated, held for the device, then indexed and cut into the free list
  * under the VM lock, lowest address handed out first. */
 IOReturn NativeAdrenoVm::addChunk(size_t bytes)
@@ -1579,7 +1587,7 @@ IOReturn NativeAdrenoVm::preparePaged(const NativeAdrenoVmPagedConfig &config,ui
     const IOReturn grown=growTables(first);
     if(!pg_->free_pages)return undo(grown?grown:kIOReturnNoMemory);   /* a short first grow is fine as long as the root has its page */
     const ArmSmmu4KPagedConfig sc={config.input_bits,config.output_bits,0,config.aperture};
-    const ArmSmmu4KPagedPages pages={this,tableAllocate,tableRelease,tableCpu,tablePublish,nullptr};
+    const ArmSmmu4KPagedPages pages={this,tableAllocate,tableRelease,tableCpu,tablePublish,nullptr,tableSyncSplit};
     ArmSmmu4KStatus init;
     {
         VM_LOCKED;
