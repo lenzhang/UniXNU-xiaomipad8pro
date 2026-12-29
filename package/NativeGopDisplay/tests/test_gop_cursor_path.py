@@ -321,6 +321,28 @@ static void windowServerLosslessDesktop()
                 d.dpu.scanned.planes == 1 && !d.dpu.scanned.offset);
     assert(d.restoreDirect() && desktop.lease.refs == before);
   }
+  // The first direct frame after shadow may itself be held. A late shadow must retry retirement on the same serial,
+  // without attempting to decode that leased backing or reporting the failed frame as shown.
+  {
+    NativeGopDisplay d;
+    d.fDirectEnabled = true;
+    d.dpu.holdDirect = d.dpu.stallShadow = true;
+    Job job{};
+    job.base = &desktop;
+    job.kind = Job::kFull;
+    job.serial = job.fence = 1;
+    job.flip = job.fenced = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = 1;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&desktop), desktop.seed};
+    bool flipped = false, shown = false;
+    assert(!d.runDirectJob(job, true, true, flipped, &shown));
+    assert(d.fDirectNeedsShadow && desktop.lease.refs == 1 && d.dpu.scanned.plane.modifier);
+    d.dpu.stallShadow = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown));
+    assert(!shown && !flipped && d.fUnfinished && !d.fDirectNeedsShadow && !desktop.lease.refs);
+    assert(d.dpu.directFrames == 1 && d.dpu.shadowFrames == 2 && !d.copies && !d.legacy);
+    assert(d.fDirectDpuRefused[kPianoDpuFlipIndeterminate] == 1);
+  }
   constexpr uint32_t pixel = 0xff3267a2;
   std::memcpy(decodedBytes.data() + 27340800 - sizeof pixel, &pixel, sizeof pixel);
   const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
