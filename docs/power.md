@@ -257,7 +257,8 @@ Fixes and defaults:
   freezes in the 12-06 release tally), and the reference (Android live DT, the Ubuntu mainline DTS) is plain retention, so the
   experimental path is off until re-qualified; `piano-cpuidle=1` keeps the reference `ret`.
 - **Latency holds:** `piano_cpuidle_latency_hold(max_exit_us)` / `_release(handle)` (8 slots, any context); PianoTouch holds 2000
-  around a DMA read, which keeps ss3 out and leaves cl5 (1983 µs).
+  around a DMA read, which keeps ss3 out and leaves cl5 (1983 µs). The kernel-wide secure-call lock (`docs/scm-lock.md`) holds
+  1 us (WFI only) from a kext's first take to its last give, so no CPU enters PSCI suspend while a yielding SCM call runs.
 - **Counters:** per CPU and state, entries and time (counter ticks); `sysctl machdep.piano_cpuidle` (all of it, with the PSCI
   answers and the RPMh line), `machdep.piano_cpuidle_level` (read-write, 0 .. N: the A/B switch without a reboot); every
   `piano-cpuidle-period` s (60) one console line per CPU and the RPMh line.

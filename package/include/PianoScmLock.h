@@ -26,6 +26,12 @@
 //   beat:  the holder increments sm8750_scm_beat through piano_scm_lock_beat(l) while it owns the word (the SCM layer calls it at
 //          every INTERRUPTED resume of a yielding call and every WAITQ wait slice).
 //   give:  the last holder of the kext compare-exchanges tag -> 0; finding another tag there (taken over) is counted, not undone.
+//   held:  while a kernel holder has the word, idle CPUs stay in WFI. The optional ops->held(context, on) callback is called under
+//          the hold mutex: on = 1 on a kext's first hold (0 -> 1; nested holds only count), on = 0 on its last give (1 -> 0),
+//          before the word is released. A give after a takeover still calls it (the kext's hold is over), so every first hold
+//          has its last give. Upstream: 2 of 84 boots lost a CPU whose first PSCI suspend fell inside the DSP's ~2 ms
+//          authentication call (onepluspad-2pro-macos 3d363530). The kernel lock always wires it (piano_cpuidle_latency_hold(1),
+//          k27 0061).
 //   use:   the kext's Sm8750Scm ops->lock/unlock take and give it around every yielding request (after / before the kext's own SCM
 //          mutex: lock order SCM mutex -> hold mutex), and a multi-call sequence takes it once around the whole sequence (the calls
 //          inside then only count). Fast calls (GET_WQ_CTX in the wait-queue interrupt) take nothing, as before.
@@ -57,6 +63,8 @@ typedef struct PianoScmLockOps {
     void (*sleep_ms)(void *context, uint32_t ms);   // blocks (thread context)
     void (*mutex_lock)(void *context);               // the kext's hold mutex (not its SCM request mutex)
     void (*mutex_unlock)(void *context);
+    // Optional: called with the hold mutex held: 1 on this kext's first hold, 0 on its last give (before the word is released).
+    void (*held)(void *context, int on);
     // Optional: called with the hold mutex held (keep it short: one log line).
     void (*report)(void *context, uint32_t event, uint32_t other, uint32_t waited_ms);
 } PianoScmLockOps;
@@ -146,6 +154,7 @@ static inline int piano_scm_lock_take(PianoScmLock *l)
     if (waited > l->max_wait_ms) l->max_wait_ms = waited;
     l->holds = 1;
     l->takes++;
+    if (l->ops->held) l->ops->held(l->ops->context, 1);
     l->ops->mutex_unlock(l->ops->context);
     return answer;
 }
@@ -159,6 +168,7 @@ static inline void piano_scm_lock_give(PianoScmLock *l)
         l->unbalanced++;
         piano_scm_lock_report(l, PianoScmLockUnbalanced, piano_scm_lock_owner(l), 0);
     } else if (!--l->holds) {
+        if (l->ops->held) l->ops->held(l->ops->context, 0);
         uint32_t expected = l->tag;
         if (!__atomic_compare_exchange_n(l->word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             l->lost++;
@@ -182,12 +192,15 @@ static inline void piano_scm_lock_give(PianoScmLock *l)
 
 extern "C" volatile uint32_t sm8750_scm_owner;   // PianoA830's (board/PianoA830.cpp)
 extern "C" volatile uint32_t sm8750_scm_beat;    // PianoA830's (board/PianoA830.cpp): the holder's liveness beat
+extern "C" int piano_cpuidle_latency_hold(uint32_t max_exit_us);   // k27 0061's (osfmk/arm64/piano_pm.c)
+extern "C" void piano_cpuidle_latency_release(int handle);
 
 struct PianoScmKernelLock {
     PianoScmLock lock;
     PianoScmLockOps ops;
     IOLock *mutex;
     const char *label;
+    int idle;                  // the latency hold's handle, while held (-1 when not)
 };
 
 static inline IOLock *piano_scm_kernel_mutex(PianoScmKernelLock *k)
@@ -202,6 +215,16 @@ static inline IOLock *piano_scm_kernel_mutex(PianoScmKernelLock *k)
 static inline void piano_scm_kernel_sleep(void *, uint32_t ms) { IOSleep(ms); }
 static inline void piano_scm_kernel_mutex_lock(void *c) { IOLockLock(piano_scm_kernel_mutex(static_cast<PianoScmKernelLock *>(c))); }
 static inline void piano_scm_kernel_mutex_unlock(void *c) { IOLockUnlock(static_cast<PianoScmKernelLock *>(c)->mutex); }
+static inline void piano_scm_kernel_held(void *c, int on)
+{
+    PianoScmKernelLock *k = static_cast<PianoScmKernelLock *>(c);
+    if (on) {
+        k->idle = piano_cpuidle_latency_hold(1);   // 1 us: WFI only (ret exits in 129-130 us)
+    } else {
+        piano_cpuidle_latency_release(k->idle);
+        k->idle = -1;
+    }
+}
 static inline void piano_scm_kernel_report(void *c, uint32_t event, uint32_t other, uint32_t waited)
 {
     const PianoScmKernelLock *k = static_cast<const PianoScmKernelLock *>(c);
@@ -218,8 +241,8 @@ static inline void piano_scm_kernel_report(void *c, uint32_t event, uint32_t oth
 #define PIANO_SCM_KERNEL_LOCK(name, tag, label)                                                                                  \
     PianoScmKernelLock name = {{&sm8750_scm_owner, (tag), 0, &name.ops, 0, 0, 0, 0, 0, 0, 0, &sm8750_scm_beat},                  \
                                {&name, piano_scm_kernel_sleep, piano_scm_kernel_mutex_lock, piano_scm_kernel_mutex_unlock,       \
-                                piano_scm_kernel_report},                                                                         \
-                               nullptr, (label)}
+                                piano_scm_kernel_held, piano_scm_kernel_report},                                                  \
+                               nullptr, (label), -1}
 static inline int piano_scm_kernel_take(PianoScmKernelLock *k) { return piano_scm_lock_take(&k->lock); }
 static inline void piano_scm_kernel_give(PianoScmKernelLock *k) { piano_scm_lock_give(&k->lock); }
 #endif

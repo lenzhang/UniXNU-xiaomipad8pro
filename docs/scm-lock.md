@@ -26,6 +26,7 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 | Wait | 1 ms sleeps (callers are in thread context; yielding SCM calls already sleep); one line at the first wait, every second and when it comes free (`<kext>: secure-call lock (sm8750_scm_owner, ours ...): held by ... `) |
 | Bound | 30 s without a beat, then the waiter **takes the word over** (a line, counted): the bound restarts whenever the beat word or the owner changed since the waiter's last look, so a call legitimately still inside the secure world (INTERRUPTED resumes, a WAITQ wait with no deadline) keeps its lock, and only a holder that shows no sign of life (leaked lock; the Gunyah watchdog resets a stuck board soon anyway) is taken over; taking over keeps the system running and gives no caller a new failure path |
 | Give | the kext's last hold compare-exchanges tag → 0; a word taken over meanwhile is counted and left alone |
+| Held | while a kext holds it, idle CPUs stay in WFI: the optional `PianoScmLockOps::held(context, on)` callback is called under the hold mutex with 1 on the kext's first hold and 0 on its last give (also on a lost give after a takeover), so every first hold has its last give. The kernel lock (`PianoScmKernelLock`) always sets it: `piano_cpuidle_latency_hold(1)` on 1 (`k27 0061`, WFI only; 1 us exit limit) and `piano_cpuidle_latency_release(handle)` on 0, so the firmware is not asked to suspend a CPU while a yielding secure call runs (upstream: 2 of 84 boots lost a CPU whose first PSCI suspend fell inside the DSP's ~2 ms authentication; `onepluspad-2pro-macos` `3d363530`). `k27 0214` (cpu0-5 stay in WFI) remains until the tablet confirms `cpuidle=1` is safe |
 | Where | every yielding request: the kext's `Sm8750Scm` `ops->lock`/`unlock` take/give one hold after/before its own SCM mutex (lock order: SCM mutex → hold mutex). Every multi-call sequence: one hold around the whole sequence (the calls inside only count). Fast calls (GET_WQ_CTX in the wait-queue interrupt) take nothing |
 | SCM waits | INTERRUPTED resumes and the WAITQ_SLEEP wait have no deadline (the request budget bounds only the EBUSY retry loop); the holder beats while it waits, so the takeover does not fire on a live call |
 
@@ -47,9 +48,11 @@ descriptor, list it after PianoA830, and add `--library-prefix _sm8750_scm_owner
 
 ## Tests
 
-`package/include/tests/run.sh` (run by the PianoA830 and PianoPower build scripts): nesting, waits and their reports, the bound and
-the take-over (also the liveness beat: a holder that beats is never taken over, a holder that stops is taken over 30 s after its last
-beat, a holder that never beats as before), the lost give, unbalanced gives, bad arguments, and two kexts with one and two threads
-each doing sequences with nested calls and lone calls: never both inside, the word free at the end. On the tablet: a boot with
-`piano-gpu=2` and `piano-power=2` together shows either no lock line (no overlap) or `held by 0x...: waiting` followed by
-`free again`, and no `TAKEN OVER`.
+`package/include/tests/run.sh` (run by the PianoA830, PianoPower and PianoVideo build scripts): nesting, waits and
+their reports, the bound and the take-over (also the liveness beat: a holder that beats is never taken over, a holder that stops is
+taken over 30 s after its last beat, a holder that never beats as before), the lost give, unbalanced gives, bad arguments, the
+optional held callback (nested takes/gives call it only on the first hold and last give, under the hold mutex; a lost give after
+a takeover releases the old holder's hold; a take that still finds its own tag holds once; NULL works), and two kexts with one and
+two threads each doing sequences with nested calls and lone calls: never both inside, every first hold has its last give (held 0
+or 1, never unbalanced), the word free at the end. On the tablet: a boot with `piano-gpu=2` and `piano-power=2` together shows
+either no lock line (no overlap) or `held by 0x...: waiting` followed by `free again`, and no `TAKEN OVER`.
