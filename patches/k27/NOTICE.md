@@ -12,6 +12,11 @@ Patches 0164 and 0165 adapt [sqlsec/Snapdragon-Hackintosh](https://github.com/sq
 
 Patch 0140 uses launchd ordering from yzddmr6/onepluspad-2pro-macos `afa79040fdaec9a2fbef19bb718f8410ef0c78a8`, `kernel/patches/xnu-12377.121.6/local/arm64-suspend-CPUs-only-once-every-CPU-is-up.patch` (APSL-2.0). Copyright (c) 2026 yzddMr6 and contributors. All rights reserved. Piano uses its own VM checkpoint and readiness policy.
 
+Patch 0189 adapts the launchd start and pending-wake verdict from yzddmr6/onepluspad-2pro-macos
+`8ba1bacd308cd8c9f370867ffa0f331450a854c4` under APSL-2.0. Copyright (c) 2026 yzddMr6 and contributors.
+All rights reserved. [Source paths, revisions and test](NOTICE-full-idle-1227.md). This supersedes the readiness
+policy in 0140 and the per-cluster level exception in 0182.
+
 Patch 0186 adapts [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) `fde0d6e4c4d823eb2d64a14861ae45dbe18c915d`, `kernel/patches/xnu-12377.121.6/local/arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch` (APSL-2.0, as this series): the arm step keeps whether the cover reads closed, and a cover that closes later counts too. Its interrupt part is not taken.
 
 Copyright (c) 2026, UniXNU contributors. All rights reserved.

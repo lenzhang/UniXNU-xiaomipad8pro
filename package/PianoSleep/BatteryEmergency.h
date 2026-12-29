@@ -39,7 +39,7 @@ struct BatteryEmergency {
     IOService *root = IOService::getPMRootDomain();
     if (!root) return;
     // Each critical poll reaches the root, even between powerd updates.
-    // 0187 serializes kIOPMPowerEmergency with entry and wake on the PM side.
+    // 0188 serializes kIOPMPowerEmergency with entry and wake on the PM side.
     const IOReturn result = root->callPlatformFunction("piano-battery-emergency", false,
         request ? reinterpret_cast<void *>(uintptr_t(kIOPMPowerEmergency)) : nullptr,
         supply ? reinterpret_cast<void *>(uintptr_t(kIOPMSetValue)) : nullptr, nullptr, nullptr);

@@ -409,7 +409,7 @@ a negative pack current with no charging must persist for 30 seconds first. At o
 The optional display floor does not change the reserve decision. Gauge errors mark telemetry stale.
 
 **Emergency sleep and shutdown.** With the daily sleep profile and `piano-power-crit=2` (default), the worker
-arms 0088's 60 second battery check at critical and signals the root domain. Patch 0187 requests emergency sleep
+arms 0088's 60 second battery check at critical and signals the root domain. Patch 0188 requests emergency sleep
 once per loss of supply. A new plug during entry can cancel it. A wake below reserve keeps the original shutdown
 watch running. Sleep requires an armed check. A failed or cancelled sleep does not restart confirmation.
 

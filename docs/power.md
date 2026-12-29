@@ -236,11 +236,14 @@ Fixes and defaults:
   it) asks for `cl5` when every CPU of the cluster has 9144 µs before its deadline; with `N = 3`, the one that completes the
   system asks for `ss3` (10150 µs), only when the LLCC island is reserved (§3.6: the boot reading; with 0064's
   `piano-llcc-island-live=1` the two words read at that very decision, and only then). An idle mask and per-CPU deadlines are the
-  bookkeeping; a DENIED (a sibling woke) retries at once with the CPU state; a state rejected as invalid 16 times in a row is
-  turned off for that CPU and the summary says so, and so is one that returns at once with nothing pending 64 times in a row
-  (`last error 1`: a CPU_SUSPEND that does not suspend would make the idle loop a spin of SMCs; WFI then blocks again).
-- **Mode:** OS-initiated, set once at boot from the boot CPU before any CPU_SUSPEND (Gunyah's mode switch checks vCPU 0) when
-  FEATURES(CPU_SUSPEND) has bit 0 and N >= 2; `piano-cpuidle-pc=1` keeps platform-coordinated (domain states as votes).
+  bookkeeping. A domain DENIED (-3) retries once at ret. INVALID_PARAMETERS (-2) disables that level
+  on that CPU. Other errors count as rejections and use WFI. A short successful return can mean
+  pending work and keeps the level. The wake guard still checks signals, arms the timer and tracks bursts.
+- **Start and mode.** 0189 leaves all CPUs at WFI through `vm_init_before_launchd()`. In `bsdinit_task`
+  it completes the shared OS-initiated mode request before publishing the selected level. An earlier
+  level write is preserved. CPU readiness polling and the prime-only exception end here. OSI needs
+  FEATURES bit 0 and SET_SUSPEND_MODE support. A refusal or `piano-cpuidle-pc=1` leaves platform coordination.
+  Both clusters may report P. MPIDR selects 560/129 µs or 686/130 µs minimum residency/exit (see §2.1).
 - **Power-down states:** none on this platform (Gunyah hides any physical collapse; the guest's context survives). For the test of
   XNU's path anyway, `piano-cpuidle-pd=1` asks for `ret` with the power-down bit: Gunyah then restarts the vCPU at the reset vector,
   which takes `resume_idle_cpu → start_cpu → arm_init_idle_cpu → cpu_idle_exit(TRUE)` (XNU's power-gated idle path), where
@@ -282,6 +285,8 @@ Fixes and defaults:
 | `piano-llcc-island-live=1` (0064) | 0 | ss3 (idle level 3, `piano-sleep-state=3`) decided on ATTR0/ATTR1 read at each ss3 decision and at each suspend's entry, not on the boot reading (§3.6); read only |
 
 #### 2.4 Lines
+
+Example for level 2 with periodic summaries. Daily idle stays at level 1.
 
 ```
 piano-pm: PSCI version 0x10001; FEATURES: CPU_SUSPEND 3 (extended StateID, OS-initiated mode supported), SYSTEM_SUSPEND 0, SET_SUSPEND_MODE 0, CPU_OFF 0, STAT_COUNT -1

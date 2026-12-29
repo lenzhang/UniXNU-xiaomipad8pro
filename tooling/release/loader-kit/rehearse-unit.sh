@@ -99,7 +99,7 @@ say "4 compose (loader $(basename "$LOADER_IMG") $(shasum -a 256 "$LOADER_IMG" |
 cd "$TMP/tree" || fail cd
 # shellcheck disable=SC2086
 python3 tooling/release/compose-step36p16.py --step "$REL" --predecessor-step "$PRED" --step$PRED "$PREDKIT" \
-  --audited-kc-dir "$KCDIR" --firmware-dir "$KCDIR/firmware" --mthp-mode 1 --cpuidle 0 --pads "$PAD" --unit-identity "$PAD=$IDENT" \
+  --audited-kc-dir "$KCDIR" --firmware-dir "$KCDIR/firmware" --mthp-mode 1 --cpuidle 1 --pads "$PAD" --unit-identity "$PAD=$IDENT" \
   --selector-v2 "$PAD=$LOADER_IMG" --selector-key "$PAD=$LOADER_PUB" $LOGOARG --firmware-volume "$FD_DIR" \
   "$BASE" "out/step36p$REL-$PAD" "$TMP/ledger" "$AVB" "$ANDROID" > "$TMP/logs/compose.log" 2>&1
 rc=$?; echo "compose rc=$rc"; grep -E '^PASS|^FAIL|loader|boot logo' "$TMP/logs/compose.log" | cut -c1-220 | tail -14; [ $rc = 0 ] || { tail -8 "$TMP/logs/compose.log"; fail "compose rc=$rc"; }
