@@ -22,11 +22,13 @@ public:
     IOBufferMemoryDescriptor *share(NativeAdrenoStatus &status,IOOptionBits *options)
     {
         if(!memory_) {
-            memory_=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,IOOptionBits(kIODirectionOut)|IOOptionBits(kIOMemoryKernelUserShared),PAGE_SIZE,PAGE_SIZE);
+            /* As long as the record, in whole pages: this kernel's pages are 4 KiB, the record is almost 16. */
+            const size_t bytes=(sizeof(NativeAdrenoAbiProgress)+PAGE_SIZE-1)&~size_t(PAGE_SIZE-1);
+            memory_=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,IOOptionBits(kIODirectionOut)|IOOptionBits(kIOMemoryKernelUserShared),bytes,PAGE_SIZE);
             if(!memory_)return nullptr;
             static uint64_t generations;
             void *page=memory_->getBytesNoCopy();
-            memset(page,0,PAGE_SIZE);
+            memset(page,0,bytes);
             status.attachProgress(static_cast<NativeAdrenoAbiProgress *>(page),__atomic_add_fetch(&generations,1ull,__ATOMIC_RELAXED));
         }
         memory_->retain();

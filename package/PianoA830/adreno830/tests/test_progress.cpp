@@ -15,8 +15,11 @@
 #include <thread>
 #include <vector>
 #undef PAGE_SIZE
-#define PAGE_SIZE 16384   /* this host's page: the protection case maps the page for real */
+#define PAGE_SIZE 4096    /* the tablet's kernel: the record takes several of its pages */
 #include "NativeAdrenoProgress.h"
+static_assert(sizeof(NativeAdrenoAbiProgress)>PAGE_SIZE);
+#undef PAGE_SIZE
+#define PAGE_SIZE 16384   /* this host's page: the protection case maps the memory for real */
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}++checks;}while(0)
 static unsigned checks;
 #define SMMU_BYTES 0x40000
@@ -67,7 +70,7 @@ struct Client {
     {
         IOOptionBits options=0;
         IOBufferMemoryDescriptor *d=memory.share(status,&options);
-        CHECK(d && options==(kIOMapAnywhere|kIOMapReadOnly));
+        CHECK(d && options==(kIOMapAnywhere|kIOMapReadOnly) && d->getLength()>=sizeof(NativeAdrenoAbiProgress));
         page=static_cast<const NativeAdrenoAbiProgress *>(d->getBytesNoCopy());
         d->release();   /* the box keeps its own reference */
     }
