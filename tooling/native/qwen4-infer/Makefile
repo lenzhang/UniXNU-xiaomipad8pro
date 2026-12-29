@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+OUT := ../../../out/qwen4-infer
+CXX := clang++
+CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -O2 -g
+ifneq ($(SAN),)
+OUT := $(OUT)-$(SAN)
+CXXFLAGS += -O1 -fsanitize=$(SAN) -fno-sanitize-recover=all -fno-omit-frame-pointer
+endif
+export TMPDIR := $(abspath $(OUT))
+KV := $(OUT)/kv_pager/arena.o
+.PHONY: all test sanitize clean
+all: $(OUT)/libkv_pager.a
+$(OUT)/libkv_pager.a: $(KV)
+	$(AR) rcs $@ $^
+$(OUT)/%.o: %.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(OUT)/arena_test: $(OUT)/kv_pager/arena_test.o $(OUT)/libkv_pager.a
+	$(CXX) $(CXXFLAGS) $^ -o $@
+test: $(OUT)/arena_test
+	$(OUT)/arena_test
+sanitize:
+	$(MAKE) SAN=address test
+	$(MAKE) SAN=undefined test
+clean:
+	rm -rf ../../../out/qwen4-infer ../../../out/qwen4-infer-address ../../../out/qwen4-infer-undefined
+-include $(wildcard $(OUT)/*/*.d)
