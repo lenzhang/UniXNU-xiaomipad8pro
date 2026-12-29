@@ -51,9 +51,11 @@ ESP_FILES = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')   # environment.p
 # (tooling/bootimg/build-ram-images.py V2).
 ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
 # The kernel's drivers this environment needs that are modules, in the order init loads them, each after what it depends on: the volume Shared and a USB stick with an update; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
+# The display driver binds only once its DisplayPort half has the USB-C port behind it: pmic_glink waits for the PMIC's ADC, and the port for
+# its switch (fsa4480). Until then the panel, which that driver has reset, stays black.
 STORAGE = ('dm-mod', 'erofs')   # Android's partitions, which hold the firmware the others load
 MODULES = ('hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
-           'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas',
+           'qcom-spmi-adc5-gen3', 'fsa4480', 'qcom-cpucp-mbox', 'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
 # tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.

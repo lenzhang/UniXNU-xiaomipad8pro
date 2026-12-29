@@ -83,6 +83,12 @@ until [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done
+# The interface keeps the framebuffer it opens: the firmware's goes away when the display driver takes the panel.
+i=0
+until [ -e /sys/class/graphics/fb0 ] && set -- /sys/class/drm/card*-DSI-1 && [ -e "$1" ]; do
+    i=$((i+1)); [ "$i" -lt 30 ] || break
+    sleep 1
+done
 python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.log 2>&1 &
 # The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
 python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1 &
