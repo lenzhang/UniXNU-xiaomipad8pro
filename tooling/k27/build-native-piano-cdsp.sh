@@ -24,21 +24,22 @@ if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
   "$T/PianoCdspPlan.o" "$T/QcomRpmh.o" "$T/QcomGlink.o" "$T/QcomSmp2p.o" "$T/Sm8750Scm.o" -o "$T/cdsp_plan_host"
 "$T/cdsp_plan_host" || { echo "Error: PianoCdsp plan host tests failed" >&2; exit 1; }
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$A/Sm8750Rpmh.c" -o "$T/Sm8750Rpmh.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$A" -I "$W" -I "$D/package/include" "$P/tests/rpmh_host.cpp" \
-  "$T/Sm8750Rpmh.o" "$T/QcomRpmh.o" -o "$T/rpmh_host"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$A" -I "$W" -I "$D/package/include" "$P/tests/rpmh_host.cpp" \
+  "$T/Sm8750Rpmh.o" "$T/QcomRpmh.o" "$T/PianoCdspPlan.o" -o "$T/rpmh_host"
 "$T/rpmh_host"
 fi
 host_tests_done
 . "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/PianoCdspPlan.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$W/Sm8750Scm.c" "$W/QcomSmem.c" "$W/QcomSmp2p.c" "$W/QcomGlink.c" "$W/QcomQmp.c" "$W/QcomRpmh.c" "$W/QcomMdt.c" \
-  -I "$P" -I "$W" -I "$A" -I "$D/package/common" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$W" -I "$A" -I "$D/package/common" --obj "${K27_OBJ:-k27-native-obj}" \
+  --extra-flag-for "PianoCdsp*" -Wframe-larger-than=384
 # Compile the shared codecs into this bundle. Several earlier kexts define the same
 # symbols, so resolving these names across bundles would be ambiguous in the KC.
 # The shared firmware reader, mailbox and regulator/SCM locks still have one owner.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoCdsp/objects.json" "$KERNEL" \
   --library-prefix _piano_fw_ --library-prefix _Sm8750RpmhWriteActive --library-prefix _Sm8750RpmhReadActive \
-  --library-prefix _Sm8750RpmhSetIrqOnly \
+  --library-prefix _Sm8750RpmhCdspIcc --library-prefix _Sm8750RpmhSetIrqOnly \
   --library-prefix _adreno830_cdsp_cx_proxy \
   --library-prefix _piano_adsp_ipcc_ \
   --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner \

@@ -488,9 +488,9 @@ int piano_cdsp_ddr_hot(int hot, int32_t milli_c, int valid)
     return hot != 0;
 }
 
-int piano_cdsp_ddr_wanted(uint32_t sessions, int suspended, int hot)
+int piano_cdsp_ddr_wanted(uint32_t sessions, int suspended, int hot, int valid)
 {
-    return sessions > 0 && !suspended && !hot;
+    return sessions > 0 && !suspended && valid && !hot;
 }
 
 /* Two BCM commands in Linux bcm-voter.c's order (ascending VCD, stable for equal VCDs) with a commit on the last of
@@ -514,44 +514,26 @@ static int ddr_words(const PianoCdspDdrBcms *b, const uint32_t raw[2], PianoCdsp
     return 0;
 }
 
-int piano_cdsp_ddr_active_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
-                                PianoCdspDdrWords *out)
+int piano_cdsp_ddr_active_words(const PianoCdspDdrBcms *b, PianoCdspDdrWords *out)
 {
     if (!b || !b->mc0_unit || !b->mc0_width) return -1;
     const uint32_t peak = piano_cdsp_ddr_field(PIANO_CDSP_DDR_PEAK_KBPS, b->mc0_width, b->mc0_unit,
                                                PIANO_CDSP_DDR_MC_BUSWIDTH);
-    const uint32_t mask = PIANO_CDSP_DDR_VOTE_MASK;
-    const uint32_t mx = base_valid ? (base_mc0 >> 14) & mask : 0;
-    const uint32_t my = base_valid ? base_mc0 & mask : 0;
-    const uint32_t acv_y = base_valid ? ((base_acv & mask) | 1u) : 1u;   /* ACV enable_mask BIT(0) */
-    const uint32_t raw[2] = {
-        (1u << 29) | (mx & mask) << 14 | (my > peak ? my : peak),
-        (1u << 29) | (acv_y & mask),
-    };
+    const uint32_t raw[2] = {(1u << 29) | peak, (1u << 29) | 1u};
     return ddr_words(b, raw, out);
 }
 
-int piano_cdsp_ddr_release_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
-                                 PianoCdspDdrWords *out)
+int piano_cdsp_ddr_action(int installed, uint32_t sessions, int suspended, int hot, int valid)
 {
-    const uint32_t raw[2] = {
-        base_valid ? (base_mc0 & 0x3fffffffu) : 0,
-        base_valid ? (base_acv & 0x3fffffffu) : 0,
-    };
-    return ddr_words(b, raw, out);
-}
-
-int piano_cdsp_ddr_action(int installed, uint32_t sessions, int suspended, int hot)
-{
-    const int want = piano_cdsp_ddr_wanted(sessions, suspended, hot);
-    if (want && !installed) return PIANO_CDSP_DDR_APPLY;
-    if (!want && installed) return PIANO_CDSP_DDR_RELEASE;
+    const int want = piano_cdsp_ddr_wanted(sessions, suspended, hot, valid);
+    if (want && installed != PIANO_CDSP_DDR_HELD) return PIANO_CDSP_DDR_APPLY;
+    if (!want && installed != PIANO_CDSP_DDR_OFF) return PIANO_CDSP_DDR_RELEASE;
     return PIANO_CDSP_DDR_NOTHING;
 }
 
 int piano_cdsp_ddr_commit(int installed, int action, int ok)
 {
-    if (action == PIANO_CDSP_DDR_APPLY) return ok ? 1 : installed;
-    if (action == PIANO_CDSP_DDR_RELEASE) return ok ? 0 : installed;
-    return installed;
+    if (action == PIANO_CDSP_DDR_NOTHING) return installed;
+    if (!ok) return PIANO_CDSP_DDR_UNCERTAIN;
+    return action == PIANO_CDSP_DDR_APPLY ? PIANO_CDSP_DDR_HELD : PIANO_CDSP_DDR_OFF;
 }

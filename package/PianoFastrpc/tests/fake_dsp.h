@@ -572,6 +572,7 @@ public:
     std::atomic<bool> unmapsFail{false};             // what a case expects
 };
 inline Dsp *cdsp;
+inline std::atomic<uint32_t> activeClients;
 }  // namespace dsp
 
 extern "C" {
@@ -579,6 +580,7 @@ int piano_cdsp_glink_open(const char *, uint32_t, uint32_t, uint8_t *, const Pia
     return dsp::cdsp->open(client, context);
 }
 int piano_cdsp_glink_send(const char *, const void *data, uint32_t length) {return dsp::cdsp->send(data, length);}
+void piano_cdsp_glink_fastrpc_clients(uint32_t count) {dsp::activeClients = count;}
 int piano_cdsp_glink_up(void) {return dsp::cdsp->up;}
 int piano_cdsp_glink_close(const char *) {dsp::cdsp->close(); return 0;}
 }

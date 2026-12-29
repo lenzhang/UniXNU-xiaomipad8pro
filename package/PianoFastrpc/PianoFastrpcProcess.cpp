@@ -295,9 +295,20 @@ void endMessageLocked(PfMessage *m, int error) {
     m->ended = error;
     IOLockWakeup(gBigLock, m, false);
 }
+// GLINK remains open at idle. Publish transitions under the same lock that orders readiness and death.
+void publishClientsLocked() {
+    unsigned live = 0;
+    for (const PfProcess *q = gProcesses; q; q = q->next) live += q->ready && !q->error;
+    if (live > gFacts.most) gFacts.most = live;
+    piano_cdsp_glink_fastrpc_clients(live);
+}
+
 // From here on the process takes no message, and no call into it goes on waiting.
 void failProcessLocked(PfProcess *p, int error) {
-    if (!p->error) p->error = error;
+    if (!p->error) {
+        p->error = error;
+        if (p->ready) publishClientsLocked();
+    }
     for (PfMessage *m : gMessages) if (m && m->process == p && !m->driver) endMessageLocked(m, p->error);
 }
 void loseChannelLocked() {
@@ -864,9 +875,7 @@ void processThread(void *context, wait_result_t) {
         ++gFacts.created;
         gFacts.create_us_last = us;
         if (us > gFacts.create_us_max) gFacts.create_us_max = us;
-        unsigned live = 0;
-        for (const PfProcess *q = gProcesses; q; q = q->next) live += q->ready && !q->error;
-        if (live > gFacts.most) gFacts.most = live;
+        publishClientsLocked();
     }
     IOLockWakeup(gBigLock, p, false);
     IOLockUnlock(gBigLock);

@@ -111,6 +111,7 @@ static void idleAt(int line) {
         printf("     left: %u processes, %d threads, %lld bytes, %lld objects\n", lines(), (int)procshim::kernelThreads,
                (long long)(procshim::memoryBytes() - idleBytes), (long long)(procshim::objects - idleObjects));
     check(quiet, line, "everything is back at idle");
+    check(!dsp::activeClients, line, "no FastRPC DDR demand at idle");
     check(!dspProcesses(), line, "the DSP has no process left");
     check(!procshim::userDescriptors && !procshim::prepared, line, "all inline mappings released");
     check(!openFiles, line, "no file is open");
@@ -721,6 +722,7 @@ static void together() {
         const int module = only.open("libecho.so");
         CHECK(module > 0);
         CHECK_EQ(facts().limit, 1);
+        CHECK_EQ(dsp::activeClients, 1);
         int32_t handle = 0;
         CHECK_EQ(pf_uc_alloc_buffer(extra.uc, 4096, 0, &handle), EBUSY);
         alignas(4096) uint8_t page[4096] = {};
@@ -729,6 +731,8 @@ static void together() {
         CHECK_EQ(extra.uc->bank, -1);
         CHECK_EQ(only.echo(module), 0);
         only.close();
+        CHECK_EQ(dsp::activeClients, 0);
+        CHECK(pf_process_serving());   // the transport stays open between clients
         CHECK(extra.open("libecho.so") > 0);
         CHECK_EQ(extra.uc->bank, 0);
         procshim::banks = PF_CLIENTS;
@@ -927,6 +931,7 @@ static void replaced() {
     PfProcessLine line;
     CHECK(pf_process_line(1, &line) && line.id == 2 && !strcmp(line.state, "dead"));
     CHECK_EQ(s.client.echo(s.module), ECONNRESET);
+    CHECK_EQ(dsp::activeClients, 1);  // only the bystander remains
     CHECK_EQ(s.client.open("libone.so"), -ECONNRESET);  // the client's own handles are gone: it must learn that
     int32_t status;
     CHECK_EQ(pf_uc_memunmap(s.client.uc, s.buffer, s.va, &status), ECONNRESET);

@@ -32,6 +32,10 @@ int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length);
 /* 1 while the DSP session and the GLINK edge are up (the bring-up's gUp, not a per-channel fact). */
 int piano_cdsp_glink_up(void);
 
+/* FastRPC publishes its ready, live DSP process count under its own lock. This only signals the
+ * CDSP thread. It must never take a bridge lock or wait for RPMh. */
+void piano_cdsp_glink_fastrpc_clients(uint32_t count);
+
 /* Cumulative CDSP GLINK service batches. Count actual IPCC GLINK wakes and
  * polls that recovered RX work separately. Neither is a per-message count. */
 typedef struct {

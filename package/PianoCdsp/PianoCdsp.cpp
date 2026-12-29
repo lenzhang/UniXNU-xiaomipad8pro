@@ -38,7 +38,6 @@
 #include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
-#include <stdarg.h>
 #include <PianoAossMailbox.h>
 #include <PianoDspMemory.h>
 #include <PianoMmVotes.h>
@@ -48,6 +47,7 @@
 #include <PianoRpmhIrqOnly.h>
 #include <PianoPowerContract.h>
 #include "PianoCdspIrq.h"
+#include "PianoCdspDdr.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
 extern "C" {
@@ -121,15 +121,8 @@ bool gServiceStopping, gThreadRunning;
 char gText[96];
 PianoCdspRetryState gRetry;  // the one bounded bring-up retry per boot (PianoCdspPlan.c; sysctl bringup_retries)
 
-void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void say(const char *fmt, ...) {
-    char line[768];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
-    IOLog("PianoCdsp: %s\n", line);
-}
+// All formats are literals. Let IOLog format directly, including under the non-sleeping SCM lock.
+#define say(fmt, ...) IOLog("PianoCdsp: " fmt "\n", ##__VA_ARGS__)
 // A newline-separated report printed one console line at a time: each line keeps the "PianoCdsp: " prefix, and the
 // formatters keep every line within the console line budget (PianoCdspPlan.h, Sm8750Scm.h).
 static void __attribute__((unused)) sayLines(char *text) {
@@ -315,7 +308,7 @@ bool mapAll() {
 }
 
 // ---- the survey: reads only ----
-void survey() {
+__attribute__((noinline)) void survey() {
     gPart = {};
     gHavePart = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart) == 0;
     unsigned items = 0;
@@ -449,14 +442,9 @@ void dropProxyVotes() {
 }
 
 // ---- the active-session DDR bandwidth vote (PianoCdspPlan.h) ----
-// Linux qcom_q6v5 votes icc_set_bw(path, 0, UINT_MAX) while the CDSP session is active and (0, 0) when it ends: MC0's
-// peak field and ACV's enable mask on mc_virt. We add it to the standing host vote while a compute session (a GLINK
-// channel) is open and cool, merged with the base words read from RPMh, and restore the base on close, idle, suspend
-// and heat. All of this runs on the DSP thread, outside any lock: RPMh waits and logs are legal there.
-PianoCdspDdrBcms gDdrBcms;
-unsigned gSessionCount;                     // open compute sessions (GLINK channels up); DSP thread
-int gDdrInstalled, gDdrHot, gDdrBaseValid;
-uint32_t gDdrBaseMc0, gDdrBaseAcv, gDdrVotes, gDdrReleases, gDdrErrors;
+// FastRPC publishes live DSP processes independently of GLINK. All voting runs on the DSP thread.
+PianoCdspDdr gDdr;
+unsigned gSessionCount;
 
 // The hottest fresh skin reading PianoThermal last published (its platform function is lock-free), 1 when valid.
 int thermalMilli(int32_t *milli) {
@@ -482,84 +470,43 @@ int thermalMilli(int32_t *milli) {
     return valid;
 }
 
-void applyDdrVote(bool apply) {
-    if (!gDdrBcms.valid) return;
-    PianoCdspDdrWords words = {};
-    if (apply) {
-        uint32_t mc0 = 0, acv = 0;
-        Sm8750RpmhResult r0 = {}, r1 = {};
-        const int rc0 = Sm8750RpmhReadActive(&kRscIo, gDdrBcms.mc0_addr, &mc0, &r0);
-        const int rc1 = Sm8750RpmhReadActive(&kRscIo, gDdrBcms.acv_addr, &acv, &r1);
-        gDdrBaseValid = !rc0 && !rc1;
-        gDdrBaseMc0 = gDdrBaseValid ? mc0 : 0;
-        gDdrBaseAcv = gDdrBaseValid ? acv : 0;
-        if (piano_cdsp_ddr_active_words(&gDdrBcms, gDdrBaseValid, gDdrBaseMc0, gDdrBaseAcv, &words)) {++gDdrErrors; return;}
-    } else if (piano_cdsp_ddr_release_words(&gDdrBcms, gDdrBaseValid, gDdrBaseMc0, gDdrBaseAcv, &words)) {
-        ++gDdrErrors;
-        return;
-    }
-    Sm8750RpmhCmd cmds[2];
-    for (unsigned i = 0; i < words.count; ++i) cmds[i] = (Sm8750RpmhCmd){words.cmd[i].addr, words.cmd[i].data};
-    Sm8750RpmhResult result = {};
-    const int rc = Sm8750RpmhWriteActive(&kRscIo, cmds, words.count, words.wait_mask, &result);
-    const int action = apply ? PIANO_CDSP_DDR_APPLY : PIANO_CDSP_DDR_RELEASE;
-    gDdrInstalled = piano_cdsp_ddr_commit(gDdrInstalled, action, rc == 0);
-    if (rc) ++gDdrErrors;
-    else if (apply) ++gDdrVotes;
-    else {++gDdrReleases; gDdrBaseValid = 0; gDdrBaseMc0 = gDdrBaseAcv = 0;}
-    say("rsc: DDR %s: %#x=%#x %#x=%#x (count %u wait %#x) rc %d step %u installed %d sessions %u hot %d",
-        apply ? "peak" : "release", words.cmd[0].addr, words.cmd[0].data,
-        words.count > 1 ? words.cmd[1].addr : 0, words.count > 1 ? words.cmd[1].data : 0,
-        words.count, words.wait_mask, rc, result.step, gDdrInstalled,
-        __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED), gDdrHot);
-}
-
-// Called on the DSP thread from the serving loop, at most once a second and at once on a session change.
-void ddrTick() {
-    if (!gKnobs.rpmh || !gDdrBcms.valid) return;
+// Recheck temperature once a second and whenever FastRPC demand changes.
+__attribute__((noinline)) void ddrTick() {
+    if (!gKnobs.rpmh || !gDdr.bcms.valid) return;
     static uint32_t seenSessions = ~0u;
     static uint64_t next;
-    const uint64_t now = mach_absolute_time();
-    const uint32_t sessions = __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED);
-    if (sessions == seenSessions && now < next) return;
+    const uint32_t sessions = __atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE);
+    if (sessions == seenSessions && mach_absolute_time() < next) return;
     seenSessions = sessions;
     clock_interval_to_deadline(1000, kMillisecondScale, &next);
     int32_t milli = 0;
-    const int valid = thermalMilli(&milli);
-    gDdrHot = piano_cdsp_ddr_hot(gDdrHot, milli, valid);
-    const int suspended = !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
-    const int action = piano_cdsp_ddr_action(gDdrInstalled, sessions, suspended, gDdrHot);
-    if (action == PIANO_CDSP_DDR_APPLY) applyDdrVote(true);
-    else if (action == PIANO_CDSP_DDR_RELEASE) applyDdrVote(false);
-}
-
-void releaseDdrVote(const char *why) {
-    __atomic_store_n(&gSessionCount, 0u, __ATOMIC_RELAXED);
-    if (gDdrInstalled && gDdrBcms.valid) {
-        say("DDR vote: releasing on %s", why);
-        applyDdrVote(false);
-    }
-    gDdrBcms.valid = 0;
+    const bool valid = thermalMilli(&milli);
+    const bool suspended = !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
+    const int before = gDdr.installed;
+    const int rc = gDdr.tick(kRscIo, __atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE), suspended, milli, valid);
+    if (rc || before != gDdr.installed)
+        say("rsc: DDR state %d rc %d step %u sessions %u hot %d valid %d", gDdr.installed, rc, gDdr.last.step,
+            sessions, gDdr.hot, valid);
 }
 
 void readDdrBcms(const uint8_t *db) {
-    gDdrBcms = {};
+    gDdr.bcms = {};
     uint32_t ao = 0, al = 0, unit = 0;
     uint16_t width = 0;
     uint8_t vcd = 0;
-    int rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_MC_NAME, PIANO_MM_SLAVE_BCM, &gDdrBcms.mc0_addr, &ao, &al);
-    if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &gDdrBcms.mc0_unit, &gDdrBcms.mc0_width, &vcd);
+    int rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_MC_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.mc0_addr, &ao, &al);
+    if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &gDdr.bcms.mc0_unit, &gDdr.bcms.mc0_width, &vcd);
     if (!rc) {
-        gDdrBcms.mc0_vcd = vcd;
-        rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_ACV_NAME, PIANO_MM_SLAVE_BCM, &gDdrBcms.acv_addr, &ao, &al);
+        gDdr.bcms.mc0_vcd = vcd;
+        rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_ACV_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.acv_addr, &ao, &al);
     }
     if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &unit, &width, &vcd);
     if (!rc) {
-        gDdrBcms.acv_vcd = vcd;
-        gDdrBcms.valid = 1;
+        gDdr.bcms.acv_vcd = vcd;
+        gDdr.bcms.valid = 1;
         say("DDR vote: %s at %#x (unit %u, width %u, vcd %u), %s at %#x (vcd %u)",
-            PIANO_CDSP_DDR_MC_NAME, gDdrBcms.mc0_addr, gDdrBcms.mc0_unit, gDdrBcms.mc0_width, gDdrBcms.mc0_vcd,
-            PIANO_CDSP_DDR_ACV_NAME, gDdrBcms.acv_addr, gDdrBcms.acv_vcd);
+            PIANO_CDSP_DDR_MC_NAME, gDdr.bcms.mc0_addr, gDdr.bcms.mc0_unit, gDdr.bcms.mc0_width, gDdr.bcms.mc0_vcd,
+            PIANO_CDSP_DDR_ACV_NAME, gDdr.bcms.acv_addr, gDdr.bcms.acv_vcd);
     } else {
         say("DDR vote: cmd-db %s/%s unavailable (%d): no active-session DDR vote", PIANO_CDSP_DDR_MC_NAME,
             PIANO_CDSP_DDR_ACV_NAME, rc);
@@ -597,7 +544,8 @@ uint64_t gicDiagRead64(void *, int window, uint32_t offset) {
 void scmGicLog(bool baseline, const Sm8750SmcResult *r) {
     uint64_t daif = 0;
     __asm__ volatile("mrs %0, daif" : "=r"(daif) :: "memory");  // the caller's interrupt-mask state, before masking
-    PianoCdspGicSnapshot snapshot = {};
+    // The baseline runs before the worker starts. Subsequent walks run only in its serialized SCM callback.
+    static PianoCdspGicSnapshot snapshot;
     const boolean_t irq = ml_set_interrupts_enabled(FALSE);
     const uint64_t pmr = __builtin_arm_rsr64("S3_0_C4_C6_0");      // ICC_PMR_EL1
     const uint64_t hppir1 = __builtin_arm_rsr64("S3_0_C12_C12_2");  // ICC_HPPIR1_EL1
@@ -618,7 +566,7 @@ void scmGicLog(bool baseline, const Sm8750SmcResult *r) {
 }
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
     if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
-        char text[384];
+        static char text[384];  // serialized by the SCM lock, no allocation in the callback
         Sm8750ScmFormatEvent(text, sizeof text, event, r);
         sayLines(text);
         return;
@@ -627,7 +575,7 @@ void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
 }
 const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog,
                               scmAlive};
-template <typename F> bool secure(const char *what, F call) {
+template <typename F> __attribute__((noinline)) bool secure(const char *what, F call) {
     say("smc: %s: calling", what);
     IOSleep(20);
     Sm8750SmcResult r = {};
@@ -933,7 +881,8 @@ struct BridgeSlot {
     const void *data;
     uint32_t length;
     uint64_t deadline;        // mach_absolute_time when the send retries stop
-    uint32_t done, status;    // sends and closes complete under gBridgeLock
+    uint32_t done;            // sends and closes complete under gBridgeLock
+    int32_t status;
     uint8_t used;
 };
 BridgeSlot gBridge[kBridgeSlots];
@@ -953,17 +902,11 @@ void bridgeRelease(BridgeSlot &slot) {
     if (gSlotWaiters) IOLockWakeup(gBridgeLock, gBridge, false);
 }
 
-struct Bridge {PianoCdspGlinkClient client; void *context; bool up;};
+struct Bridge {PianoCdspGlinkClient client; void *context;};
 Bridge *gBridgeByIndex[QCOM_GLINK_MAX_CHANNELS];  // live bridges, by QcomGlink channel index (freed at close/stop)
 
 void bridgeState(void *context, QcomGlinkChannel *, int up) {
     Bridge *b = static_cast<Bridge *>(context);
-    const bool on = up != 0;
-    if (b->up != on) {
-        b->up = on;
-        if (on) __atomic_add_fetch(&gSessionCount, 1u, __ATOMIC_RELAXED);
-        else if (__atomic_load_n(&gSessionCount, __ATOMIC_RELAXED)) __atomic_sub_fetch(&gSessionCount, 1u, __ATOMIC_RELAXED);
-    }
     if (b->client.state) b->client.state(b->context, up);
 }
 void bridgeReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -998,7 +941,6 @@ void bridgeDrain() {
         if (b) {
             b->client = s.client;
             b->context = s.client_context;
-            b->up = false;
             QcomGlinkChannel *ch = qcom_glink_channel(&gGlink, s.name, s.intent_size, s.intent_count, s.storage,
                                                       &gBridgeClient, b, 1);
             if (ch) {
@@ -1175,7 +1117,8 @@ bool tearDown() {
     __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
     bridgeTeardown();
-    releaseDdrVote("suspend/teardown");
+    // Start withdrawal before PAS shutdown. A previously triggered TCS may still be completing.
+    gDdr.stop(kRscIo);
     gGlinkStarted = false;
     disarmDoorbells();
     gPollEdge = false;
@@ -1192,7 +1135,13 @@ bool tearDown() {
         say("shutdown incomplete: keeping PAS state, metadata and votes for cleanup retry");
     }
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
-    const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
+    // Try again after shutdown and allow a short bounded interval for lock contention or a late IRQ.
+    for (unsigned retry = 0; gDdr.installed && retry < 3; ++retry) {
+        IOSleep(10);
+        gDdr.stop(kRscIo);
+    }
+    if (gDdr.installed) say("shutdown incomplete: DDR release unconfirmed, keeping BCMs for retry");
+    const bool released = !gDdr.installed && !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
                           !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
                           !gDspImage.meta && !gDspImage.metaPrepared;
     const bool complete = pasDown && released;
@@ -1205,9 +1154,8 @@ bool tearDown() {
 bool bringUp(bool firstBoot) {
     gText[0] = 0;
     gError = 0;
-    if (gDspImage.pasInitialized || gDtbImage.pasInitialized) {
-        tearDown();
-        if (gDspImage.pasInitialized || gDtbImage.pasInitialized) {
+    if (gDdr.installed || gDspImage.pasInitialized || gDtbImage.pasInitialized) {
+        if (!tearDown()) {
             fail(PIANO_CDSP_STOPPED, -EIO);
             return false;
         }
@@ -1345,11 +1293,11 @@ void stopHandshake() {
         say("stop: stop-ack %s", acked && (gSmp2pEvents & PIANO_CDSP_STOP_WAIT) ? "seen" : "absent, proceeding to PAS shutdown");
     }
     if (gStopEntry >= 0 && qcom_smp2p_update(&gP2p, gStopEntry, PIANO_CDSP_STOP_SET, 0)) kickSmp2p();
-    tearDown();
+    const bool complete = tearDown();
     gSlave = 0;
     gP2p = {};
     gStopEntry = -1;
-    if (gDspImage.pasInitialized || gDtbImage.pasInitialized) fail(PIANO_CDSP_STOPPED, -EIO);
+    if (!complete) fail(PIANO_CDSP_STOPPED, -EIO);
     else {
         gStage = PIANO_CDSP_STOPPED;
         gStops = gStops + 1;
@@ -1438,10 +1386,11 @@ void runCdsp() {
             stopHandshake();
         }
         powerAck();  // every stop the power tree asked for is answered here
-        // Parked: nothing runs until the power tree asks for kOn again (a stop asked while parked is answered at once).
+        // Park indefinitely unless a late DDR transaction still needs reconciliation.
         while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
-            waitEvents(0);
+            waitEvents(gDdr.installed ? 1000 : 0);
+            if (gDdr.installed) gDdr.stop(kRscIo);
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {__atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); powerAck();}
         }
     }
@@ -1501,39 +1450,47 @@ extern "C" void piano_cdsp_start(void) {
     thread_deallocate(thread);
 }
 
-// One text block for machdep.piano_cdsp_state (root only): the state the console lines report, in one read.
-extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
+// Write directly to the sysctl reader's buffer. Split the lines to bound the outgoing varargs frame.
+__attribute__((noinline)) void statusDetails(pianoobserve::Text &text) {
     char crash[80];
     readCrashReason(crash, sizeof crash);
+    text.add("scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n",
+             (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
     adspipcc::CdspStats irq;
     piano_adsp_ipcc_cdsp_stats(&irq);
+    text.add("ipcc requested=%u armed=%u entries=%llu taken=%llu cdsp_smp2p=%llu cdsp_glink=%llu watchdogs=%llu poll_wakes=%llu misses=%u\n",
+             gKnobs.irq, __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE) ? 1u : 0u, (unsigned long long)irq.entries,
+             (unsigned long long)irq.taken, (unsigned long long)irq.smp2p, (unsigned long long)irq.glink,
+             (unsigned long long)__atomic_load_n(&gIrqWatchdogs, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gPollWakes, __ATOMIC_RELAXED),
+             __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED));
     char firstFail[48] = "none";
     if (gRetry.failures) {
         snprintf(firstFail, sizeof firstFail, "%d (%s) error=%d", gRetry.first_stage < 0 ? -gRetry.first_stage : gRetry.first_stage,
                  piano_cdsp_stage_name(gRetry.first_stage), (int)gRetry.first_error);
     }
-    snprintf(out, capacity,
-             "piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n"
-             "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n"
-             "votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u "
-             "ddr=%u sessions=%u hot=%u ddr_votes=%u ddr_releases=%u ddr_errors=%u\n"
-             "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n"
-             "ipcc requested=%u armed=%u entries=%llu taken=%llu cdsp_smp2p=%llu cdsp_glink=%llu watchdogs=%llu poll_wakes=%llu misses=%u\n"
-             "bringup retries=%u failures=%u first_fail=%s\n",
+    text.add("bringup retries=%u failures=%u first_fail=%s\n", gRetry.retries, gRetry.failures, firstFail);
+}
+
+void statusText(pianoobserve::Text &text) {
+    text.add("piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
-             __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
+             __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops);
+    text.add("slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n",
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
-             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gGlink.late_opens, gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
+             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gGlink.late_opens);
+    text.add("votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u "
+             "ddr=%u sessions=%u hot=%u ddr_votes=%u ddr_releases=%u ddr_errors=%u\n",
+             gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
              gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
-             (unsigned)gDdrInstalled, __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED), (unsigned)gDdrHot,
-             gDdrVotes, gDdrReleases, gDdrErrors,
-             (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText, gKnobs.irq,
-             __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE) ? 1u : 0u, (unsigned long long)irq.entries,
-             (unsigned long long)irq.taken, (unsigned long long)irq.smp2p, (unsigned long long)irq.glink,
-             (unsigned long long)__atomic_load_n(&gIrqWatchdogs, __ATOMIC_RELAXED),
-             (unsigned long long)__atomic_load_n(&gPollWakes, __ATOMIC_RELAXED),
-             __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED),
-             gRetry.retries, gRetry.failures, firstFail);
+             (unsigned)gDdr.installed, __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED), (unsigned)gDdr.hot,
+             gDdr.votes, gDdr.releases, gDdr.errors);
+    statusDetails(text);
+}
+
+extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
+    pianoobserve::Text text = {out, capacity};
+    statusText(text);
 }
 }  // namespace
 
@@ -1569,6 +1526,10 @@ int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
     bridgeRelease(*slot);
     IOLockUnlock(gBridgeLock);
     return status;
+}
+
+void piano_cdsp_glink_fastrpc_clients(uint32_t count) {
+    if (__atomic_exchange_n(&gSessionCount, count, __ATOMIC_RELEASE) != count) wake(kEvSend);
 }
 
 void piano_cdsp_glink_stats(PianoCdspGlinkStats *out) {
@@ -1618,11 +1579,7 @@ IOService *PianoCdsp::probe(IOService *provider, SInt32 *score)
 // machdep.piano_cdsp_state (root only, read only): the state the console lines report, in one read.
 int sysctlCdspState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    return pianoobserve::readOnly(req, [](pianoobserve::Text &t) {
-        char line[1600];
-        piano_cdsp_status_text(line, sizeof line);
-        t.add("%s", line);
-    });
+    return pianoobserve::readOnly(req, statusText);
 }
 
 bool PianoCdsp::start(IOService *provider)
@@ -1658,7 +1615,7 @@ void PianoCdsp::stop(IOService *provider)
 IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
 {
     if (state == pianopower::kOn) {
-        if (gStops && !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) &&
+        if ((gStops || gStage == -PIANO_CDSP_STOPPED) && !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&gRestartRequested, 1u, __ATOMIC_RELEASE);
             wake(kEvRestart);
