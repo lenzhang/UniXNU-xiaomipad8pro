@@ -163,13 +163,12 @@ void admission() {
     CHECK(avc::config(s.avcc.data(), uint32_t(s.avcc.size()), c, avc::kWide) == (level <= 52));
     CHECK(!avc::config(s.avcc.data(), uint32_t(s.avcc.size()), c));   // the narrow syntax stays V8's
   }
-  // The level rule itself.
-  avc::Sps sps;
-  sps.codedWidth = 3840; sps.codedHeight = 2160; sps.width = 3840; sps.height = 2160; sps.level = 51; sps.refs = 4; sps.maxDpb = 4;
-  CHECK(codec::avcLevelDpb(sps) == 5 && codec::avcWide(sps));
-  sps.level = 52; sps.codedWidth = sps.width = 4096; sps.codedHeight = 2176; CHECK(codec::avcLevelDpb(sps) == 5 && codec::avcWide(sps));
-  sps.level = 50; CHECK(!codec::avcLevelDpb(sps) && !codec::avcWide(sps));
-  sps.level = 53; CHECK(!codec::avcLevelDpb(sps) && !codec::avcWide(sps));
+  // The decoded dimensions govern allocation even when the level understates it.
+  for (uint32_t level : {50u,51u,52u,53u}) {
+    Stream stream(3840,2160,level,4,4);
+    codec::Config c;
+    CHECK(codec::parseAvc(stream.avcc.data(),uint32_t(stream.avcc.size()),c) && codec::nativeAdmitted(c));
+  }
 }
 
 void samples() {
@@ -198,7 +197,7 @@ void samples() {
     vtcontract::InputReport report;
     CHECK(!vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg));
   }
-  // The 1 MiB access-unit bound is unchanged at 4K (AVC-4K.md: the open gap for high-rate 4K IDR pictures).
+  // The first access unit must also fit its parameter prefix.
   const uint32_t bound = vtcontract::kMaxAuBytes - cfg.parameterBytes();
   for (uint32_t size : {bound, bound + 1}) {
     Bytes sample = avcfixture::lengthPrefixed({s.idr(0, 64)});
@@ -206,7 +205,8 @@ void samples() {
     put32(sample.data(), size - 4);
     const auto request = frameMessage(sample);
     vtcontract::InputReport report;
-    CHECK(vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg) == (size <= bound));
+    CHECK(vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg));
+    CHECK((report.picture.annexBytes+report.picture.prefixBytes<=vtcontract::auCapBytes())==(size<=bound));
   }
 }
 

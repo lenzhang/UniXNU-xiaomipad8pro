@@ -21,7 +21,7 @@ static Bytes withArray(Bytes hvcc, uint8_t header, const Bytes &nal) {
 }
 static void sameConfig(const c::Config &cfg, const c::Config &control) {
   assert(cfg.same(control) && cfg.parameterBytes() == control.parameterBytes());
-  assert(cfg.depth == control.depth && cfg.hevc.s.pt.same(control.hevc.s.pt));
+  assert(cfg.depth == control.depth && cfg.hevc.s.profile == control.hevc.s.profile && cfg.hfiTier()==control.hfiTier());
   assert(cfg.s.width == control.s.width && cfg.s.height == control.s.height &&
          cfg.s.codedWidth == control.s.codedWidth && cfg.s.codedHeight == control.s.codedHeight &&
          cfg.s.color == control.s.color && cfg.s.maxDpb == control.s.maxDpb && cfg.s.maxReorder == control.s.maxReorder);
@@ -56,14 +56,14 @@ static void configSeiUnit() {
       assert(std::equal(expected.begin(), expected.end(), output.begin()));
       assert(c::normalized(output.data(), size, cfg));
       std::fill(output.begin(),output.end(),0xa5);
-      assert(h::writeAnnexB(au.data(),au.size(),output.data(),size,cfg.hevc,prepend)==size);
+      assert(c::normalize(au.data(),au.size(),output.data(),size,cfg,prepend)==size);
       assert(std::equal(expected.begin(), expected.end(), output.begin()));
-      assert(!h::writeAnnexB(au.data(),au.size(),output.data(),size-1,cfg.hevc,prepend));
+      assert(!c::normalize(au.data(),au.size(),output.data(),size-1,cfg,prepend));
       auto bad=au;
       bad[0]=0xff;
-      assert(!h::writeAnnexB(bad.data(),bad.size(),output.data(),size,cfg.hevc,prepend));
+      assert(!c::normalize(bad.data(),bad.size(),output.data(),size,cfg,prepend));
       bad=au;bad.push_back(0);
-      assert(!h::writeAnnexB(bad.data(),bad.size(),output.data(),size+1,cfg.hevc,prepend));
+      assert(!c::normalize(bad.data(),bad.size(),output.data(),size+1,cfg,prepend));
       assert(std::all_of(output.begin() + size, output.end(), [](uint8_t byte) { return byte == 0xa5; }));
     }
   }
@@ -219,10 +219,11 @@ static void unit() {
     c::Config same; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), same) && cfg.same(same));
     Bytes temporalVps = f.vps, temporalSps = f.sps, temporalPps = f.pps;
     temporalVps[1] = temporalSps[1] = temporalPps[1] = 2;
+    h::Config syntax; assert(h::config(f.hvcc.data(),f.hvcc.size(),syntax));
     h::Vps v; h::Sps s; h::Pps p;
     assert(!h::vps(temporalVps.data(), temporalVps.size(), v));
-    assert(!h::sps(temporalSps.data(), temporalSps.size(), cfg.hevc.v, s));
-    assert(!h::pps(temporalPps.data(), temporalPps.size(), cfg.hevc.s, p));
+    assert(!h::sps(temporalSps.data(), temporalSps.size(), syntax.v, s));
+    assert(!h::pps(temporalPps.data(), temporalPps.size(), syntax.s, p));
     for (unsigned size = 0; size < f.hvcc.size(); ++size) { c::Config bad; assert(!c::parseHevc(f.hvcc.data(), size, bad) && !bad.valid()); }
     // The SPS determines the pool even when redundant record fields differ.
     for (unsigned at : {1u, 2u, 6u, 12u, 13u, 15u, 16u, 17u, 18u, 21u, 23u}) {
@@ -302,12 +303,13 @@ static void unit() {
 static void corpus(const char *configPath, const char *samplesPath) {
   const Bytes hvcc = readFile(configPath), samples = readFile(samplesPath); c::Config cfg;
   assert(c::parseHevc(hvcc.data(), hvcc.size(), cfg));
+  h::Config syntax; assert(h::config(hvcc.data(),hvcc.size(),syntax));
   c::Config control;
   Bytes controlOut;
   if (hvcc[22] > 3) {
     Bytes threeArrays(hvcc.begin(), hvcc.begin() + 23);
     threeArrays[22] = 3;
-    const auto &h = cfg.hevc;
+    const auto &h = syntax;
     appendConfigArray(threeArrays, 32, {h.vps, h.vps + h.vpsBytes});
     appendConfigArray(threeArrays, 33, {h.sps, h.sps + h.spsBytes});
     appendConfigArray(threeArrays, 34, {h.pps, h.pps + h.ppsBytes});
@@ -343,7 +345,7 @@ static void corpus(const char *configPath, const char *samplesPath) {
   }
   std::cout << "HEVC_CORPUS_PASS samples=" << count << " idrs=" << idrs << " max_au=" << maxAu << " temporal_mask=" << tids << " nal_mask=" << types
     << " width=" << cfg.s.width << " height=" << cfg.s.height << " depth=" << cfg.depth << " profile=" << cfg.s.profile << " level=" << cfg.s.level
-    << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder
+    << " tier=" << cfg.hfiTier() << " RPS=" << syntax.s.numRps << " WPP=" << syntax.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder
     << " hvcc_arrays=" << unsigned(hvcc[22]) << " byte_identical_control_samples=" << (control.valid() ? count : 0) << "\n";
 }
 static void main10Arena()

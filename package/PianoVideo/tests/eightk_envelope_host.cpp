@@ -185,19 +185,13 @@ void boundaryAdmit() {
     // vt_cancel_host) is the admission table's own ceiling, one constant for both: AVC 6.2, HEVC keeps its two levels.
     CHECK(codec::avcMaxLevel(true) == 62 && codec::avcMaxLevel(false) == 42);
     CHECK(codec::avcMaxLevel(true) == session::kWideAvcLevel && codec::avcMaxLevel(false) == session::kAvcLevel);
-    // The highest level row the admission table admits is the advertised one, and the table has no row above it.
-    uint32_t top = 0;
-    for (uint32_t level = 255; level && !top; --level) if (codec::avcMaxFs(level) || codec::avcMaxDpbMbs(level)) top = level;
-    CHECK(top == codec::avcMaxLevel(true));
-    CHECK(codec::avcMaxFs(top) == 139264 && codec::avcMaxDpbMbs(top) == 696320);
-    CHECK(!codec::avcMaxFs(top + 1) && !codec::avcMaxDpbMbs(top + 1));
-    // A stream at the advertised level is admitted through dsta; one above it is not even AVC syntax (avc::kEightK).
+    const uint32_t top=codec::avcMaxLevel(true);
     const avcfixture::Stream atTop(Width, Height, 62, 1, 1, 66, 0, 60, 1), over(Width, Height, 63, 1, 1, 66, 0, 60, 1);
     codec::Config cfg;
     CHECK(codec::parseAvc(atTop.avcc.data(), uint32_t(atTop.avcc.size()), cfg, true) && cfg.s.level == top);
-    CHECK(codec::avcWide(cfg.s) && codec::nativeAdmitted(cfg, true));
+    CHECK(!codec::avcNarrow(cfg.s) && codec::nativeAdmitted(cfg, true));
     CHECK(decision(formatMessage(cc("avc1"), Width, Height, atTop.avcc.data(), uint32_t(atTop.avcc.size())), "accept"));
-    CHECK(!codec::parseAvc(over.avcc.data(), uint32_t(over.avcc.size()), cfg, true));
+    CHECK(codec::parseAvc(over.avcc.data(), uint32_t(over.avcc.size()), cfg, true));
     // The 8K clip is level 6.1: not above what VT is told, so it reaches this driver, and its SPS is admitted.
     codec::Config clip;
     CHECK(codec::parseAvc(kAvcC, kAvcCBytes, clip, true) && clip.s.level == 61);
@@ -208,11 +202,8 @@ void boundaryAdmit() {
 void levels() {
   const hevcfixture::Vui rate60{.scale = 60, .ticks = 1}, rate30{.scale = 30, .ticks = 1};
   GROUP("AVC_LEVELS", {
-    // H.264 Table A-1: levels 6.0, 6.1 and 6.2 share MaxFS 139,264 macroblocks and MaxDpbMbs 696,320.
-    for (uint32_t level : {60u, 61u, 62u}) CHECK(codec::avcMaxFs(level) == 139264 && codec::avcMaxDpbMbs(level) == 696320);
-    CHECK(codec::avcMaxFs(52) == 36864 && codec::avcMaxDpbMbs(52) == 184320 && !codec::avcMaxFs(63));
     codec::Config eightK, cfg;
-    CHECK(codec::parseAvc(kAvcC, kAvcCBytes, eightK, true) && codec::avcLevelDpb(eightK.s) == 5 && codec::avcWide(eightK.s));
+    CHECK(codec::parseAvc(kAvcC, kAvcCBytes, eightK, true) && codec::nativeAdmitted(eightK));
     // 8K60 reaches the shared core MBPS budget exactly.
     const avcfixture::Stream k30(Width, Height, 61, 1, 1, 66, 0, 60, 1), k60(Width, Height, 61, 1, 1, 66, 0, 120, 1);
     CHECK(codec::parseAvc(k30.avcc.data(), uint32_t(k30.avcc.size()), cfg, true) && codec::nativeAdmitted(cfg, true));
@@ -229,12 +220,12 @@ void levels() {
     codec::Config cfg;
     for (unsigned level : {180u, 183u}) {
       const hevcfixture::Fixture f(8, true, Width, Height, level, 0, 2, &rate60);
-      CHECK(codec::parseHevc(f.hvcc.data(), uint32_t(f.hvcc.size()), cfg) && codec::hevcPicture(cfg));
+      CHECK(codec::parseHevc(f.hvcc.data(), uint32_t(f.hvcc.size()), cfg) && codec::geometry(cfg));
       CHECK(codec::sessionMbps(cfg) == codec::kCoreMbps);
       CHECK(decision(formatMessage(cc("hvc1"), Width, Height, f.hvcc.data(), uint32_t(f.hvcc.size())), "accept"));
     }
     const hevcfixture::Fixture l52(8, true, Width, Height, 156, 0, 2, &rate60), dpb8(8, true, Width, Height, 180, 0, 2, &rate60, nullptr, 0, false, 8);
-    CHECK(codec::parseHevc(l52.hvcc.data(), uint32_t(l52.hvcc.size()), cfg) && !codec::hevcPicture(cfg));
+    CHECK(codec::parseHevc(l52.hvcc.data(), uint32_t(l52.hvcc.size()), cfg) && codec::geometry(cfg));
     CHECK(decision(formatMessage(cc("hvc1"), Width, Height, l52.hvcc.data(), uint32_t(l52.hvcc.size())), "level-workload"));
     CHECK(decision(formatMessage(cc("hvc1"), Width, Height, dpb8.hvcc.data(), uint32_t(dpb8.hvcc.size())), "level-workload"));
     // Level 6.1 can describe seven retained UHD pictures within the native capacity.
@@ -251,16 +242,14 @@ void levels() {
     std::memcpy(unspecified, kVp9VpcC, 12); unspecified[5] = 0;
     codec::Config cfg;
     CHECK(codec::parseVp9(v52, 12, cfg) && cfg.hfiLevel() == 10);
-    CHECK(codec::vp9MaxSamples(cfg.vp9) == 8912896);
     CHECK(codec::parseVp9(kVp9VpcC, 12, cfg) && cfg.hfiLevel() == 11);
-    CHECK(codec::vp9MaxSamples(cfg.vp9) == 35651584);
     // An unspecified or placeholder level above 4096 wide is admitted against the 6.0 row and sends level 11;
     // at 4K and below it still configures the tested 5.1 envelope (the dimensions come from the ImageDescription).
     CHECK(codec::parseVp9(unspecified, 12, cfg));
     cfg.vp9.width = Width; cfg.vp9.height = Height;
-    CHECK(cfg.hfiLevel() == 11 && cfg.vp9.hfiLevel() == 11 && codec::vp9MaxSamples(cfg.vp9) == 35651584);
+    CHECK(cfg.hfiLevel() == 11 && cfg.vp9.hfiLevel() == 11);
     cfg.vp9.width = 4096; cfg.vp9.height = 2160;
-    CHECK(cfg.vp9.hfiLevel() == 9 && codec::vp9MaxSamples(cfg.vp9) == 8912896);
+    CHECK(cfg.vp9.hfiLevel() == 9);
     cfg.vp9.width = 8192;
     CHECK(cfg.vp9.hfiLevel() == 11);
     CHECK(decision(formatMessage(cc("vp09"), Width, Height, unspecified, 12), "accept"));

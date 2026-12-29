@@ -142,14 +142,17 @@ static void annexB(Bytes &out, const Bytes &padded) { const Bytes nal = stripped
 
 // The names this test needs that f3e70c571 does not have: there it still builds (-DAVC_CONFIG_BEFORE), and fails on every newly accepted record.
 template <class Report> static const char *reasonOf(const Report &r) { if constexpr (requires { r.avcReason; }) return r.avcReason; else return nullptr; }
-template <class C> static uint32_t grown(const Bytes &b, const C &c) { if constexpr (requires { annexBBytes(b.data(), uint32_t(b.size()), c); }) return annexBBytes(b.data(), uint32_t(b.size()), c); else return uint32_t(b.size()); }
+static uint32_t grown(const Bytes &b,const decode::avc::Config &c) {
+  uint32_t bytes=0;
+  return decode::avc::accessUnit(b.data(),uint32_t(b.size()),c,bytes) ? bytes : 0;
+}
 template <class C> static unsigned lengthOf(const C &c) { if constexpr (requires { c.lengthSize; }) return c.lengthSize; else return 4; }
 
 static bool buffersHold(const codec::Config &c) {
   session::Layout layout;
   const unsigned pictures = (c.s.refs > c.s.maxDpb ? c.s.refs : c.s.maxDpb) + 2;
   return layout.init(c.s.codedWidth, c.s.codedHeight) && pictures <= layout.maxN() && c.s.left + c.s.width <= c.s.codedWidth &&
-    c.s.top + c.s.height <= c.s.codedHeight && c.avc.spsBytes <= sizeof c.avc.sps && c.avc.ppsBytes <= sizeof c.avc.pps;
+    c.s.top + c.s.height <= c.s.codedHeight && c.avc.sets.bytes <= sizeof c.avc.sets.data;
 }
 static void pictures(const Case &c, const codec::Config &cfg) {
   const Pps &p = c.pps[c.use]; const Sps *s = nullptr;
@@ -172,9 +175,9 @@ static void pictures(const Case &c, const codec::Config &cfg) {
     const uint32_t bytes = grown(sample, cfg.avc) + (idr ? cfg.parameterBytes() : 0);
     CHECK(bytes == stream.size());
     std::unique_ptr<uint8_t[]> out(new uint8_t[bytes]);
-    CHECK(avc::writeAnnexB(sample.data(), uint32_t(sample.size()), out.get(), bytes, cfg.avc, idr) == bytes && !memcmp(out.get(), stream.data(), bytes < stream.size() ? bytes : stream.size()));
+    CHECK(codec::normalize(sample.data(), uint32_t(sample.size()), out.get(), bytes, cfg, idr) == bytes && !memcmp(out.get(), stream.data(), bytes < stream.size() ? bytes : stream.size()));
     std::unique_ptr<uint8_t[]> tight(new uint8_t[bytes - 1]);
-    CHECK(!avc::writeAnnexB(sample.data(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg.avc, idr));
+    CHECK(!codec::normalize(sample.data(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg, idr));
     CHECK(codec::normalized(stream.data(), uint32_t(stream.size()), cfg));
     // The bound of one unit counts the grown unit and the parameter sets, whatever the length size.
     const uint32_t bound = grown(sample, cfg.avc) + cfg.parameterBytes();
@@ -194,8 +197,8 @@ static bool sent(const codec::Config &cfg, const Bytes &sample, Bytes *out) {
   for (bool first : {true, false}) {
     const uint32_t body = grown(sample, cfg.avc), bytes = body + (first ? cfg.parameterBytes() : 0);
     std::unique_ptr<uint8_t[]> stream(new uint8_t[bytes]), tight(new uint8_t[bytes - 1]);
-    CHECK2(avc::writeAnnexB(exact.get(), uint32_t(sample.size()), stream.get(), bytes, cfg.avc, first) == bytes);
-    CHECK2(!avc::writeAnnexB(exact.get(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg.avc, first));
+    CHECK2(codec::normalize(exact.get(), uint32_t(sample.size()), stream.get(), bytes, cfg, first) == bytes);
+    CHECK2(!codec::normalize(exact.get(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg, first));
     codec::Picture again; CHECK2(codec::normalized(stream.get(), bytes, cfg, &again) && again.idr == picture.idr);
     if (out) out->assign(stream.get(), stream.get() + bytes);
   }

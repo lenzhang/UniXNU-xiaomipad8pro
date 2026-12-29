@@ -15,8 +15,7 @@ namespace {
 constexpr uint32_t Width = 3840, Height = 2160, CodedHeight = 2176, BottomCrop = 16;
 constexpr uint8_t Padding = 0xa5;
 static_assert(session::kInputBytes == 7077888);
-static_assert(vtcontract::kMaxAuBytes == 1048576 && hevc::MaxAu == vtcontract::kMaxAuBytes);
-static_assert(vtcontract::kMaxAuBytesWide == 4194304);   // Native AU bound, independent of the helper default.
+static_assert(vtcontract::kMaxAuBytes == 8388608);
 static_assert(vtcontract::kMaxSurfaceBytes == 134217728);   // 128 MiB: 8K P010 is 94.9 MiB
 
 size_t appendAtom(Bytes &out, uint32_t type, uint32_t size) {
@@ -111,23 +110,22 @@ void auBoundaries(const hevcfixture::Fixture &fixture, const codec::Config &cfg)
     put32(sample.data(), size - 4);
     const auto request = frameMessage(sample);
     vtcontract::InputReport report;
-    assert(vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg) == (size <= bound));
+    assert(vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg) == (size <= cap));
     assert(report.hasToken && report.token == 109);
     if (size <= bound) {
       assert(report.picture.idr && report.picture.nalType == 20 && report.bytes == size);
       const uint32_t total = size + prefix;
       assert(vtcontract::normalize(report.data, size, normalized.data(), total - 1, cfg, true) == 0);
       assert(vtcontract::normalize(report.data, size, normalized.data(), cap, cfg, true) == total);
-      assert(hevc::normalized(normalized.data(), total, cfg.hevc));
+      assert(codec::normalized(normalized.data(), total, cfg));
       assert(be32(normalized.data() + prefix) == 1);
       assert(!memcmp(normalized.data() + prefix + 4, sample.data() + 4, size - 4));
       assert(normalized[total] == Padding);
     } else {
-      assert(!strcmp(report.decision, "sample-not-qualified") && !report.transportReject);
-      std::fill(normalized.begin(), normalized.end(), Padding);
-      for (bool prepend : {false, true})
-        assert(vtcontract::normalize(sample.data(), size, normalized.data(), cap, cfg, prepend) == 0);
-      assert(std::all_of(normalized.begin(), normalized.end(), [](auto value) { return value == Padding; }));
+      assert(!vtcontract::normalize(sample.data(),size,normalized.data(),cap,cfg,true));
+      if (size<=cap)
+        assert(vtcontract::normalize(sample.data(),size,normalized.data(),cap,cfg,false)==size);
+      else assert(!vtcontract::normalize(sample.data(),size,normalized.data(),cap,cfg,false));
     }
   }
 }
@@ -141,7 +139,7 @@ native::Layout nativeLayout(const codec::Config &cfg) {
   assert(geometry.uvOffset == 8355840 * bytesPerSample && geometry.raw == 12533760 * bytesPerSample);
   const auto *slot0 = arena.find(session::Bitstream, 0);
   const auto *slot1 = arena.find(session::Bitstream, 1);
-  assert(slot0 && slot1 && slot0->capacity == 7077888 && slot1->capacity == 7077888);
+  assert(slot0 && slot1 && slot0->capacity == session::kStreamInputBytes && slot1->capacity == session::kStreamInputBytes);
   assert(slot0->off + slot0->capacity < slot1->off && !arena.find(session::Bitstream, 2));
   assert(arena.find(session::Raw, 0)->capacity == geometry.raw);
 

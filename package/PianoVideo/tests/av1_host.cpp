@@ -646,16 +646,16 @@ int main() {
           !vtcontract::av1RefusalOf(dcan.data(), uint32_t(dcan.size()), report, refused));
     CHECK(vtcontract::formatRequest(request.data(), uint32_t(request.size()), report, &config) && !report.av1Config &&
           !vtcontract::av1RefusalOf(request.data(), uint32_t(request.size()), report, refused));
-    vtcontract::av1Refusal(twelve.data(), uint32_t(twelve.size()), refused);
+    vtcontract::av1Refusal(twelve.data(), uint32_t(twelve.size()), refused, reasonOf(twelve));
     CHECK(refused.bytes == 18 && refused.shown == 18 && !std::strcmp(refused.reason, "bitdepth-or-chroma") &&
           !std::strcmp(refused.hex, "81086c000a0c02000042955dfe1b805f0808"));
     // Bounded to a long record's first 64 bytes; the length is still the record's.
     std::vector<uint8_t> longRecord = {0x81, 0, 0x0c, 0};
     longRecord.insert(longRecord.end(), 96, 0xab);
-    vtcontract::av1Refusal(longRecord.data(), uint32_t(longRecord.size()), refused);
+    vtcontract::av1Refusal(longRecord.data(), uint32_t(longRecord.size()), refused, reasonOf(longRecord));
     CHECK(refused.bytes == 100 && refused.shown == vtcontract::kAv1RefusalBytes && std::strlen(refused.hex) == 128 &&
           !std::strncmp(refused.hex, "81000c00abababab", 16) && !std::strcmp(refused.reason, "obu-forbidden"));
-    vtcontract::av1Refusal(nullptr, 0, refused);
+    vtcontract::av1Refusal(nullptr, 0, refused, reasonOf({}));
     CHECK(refused.bytes == 0 && refused.shown == 0 && !refused.hex[0] && !std::strcmp(refused.reason, "bounds"));
     // A dfrm fdsc: SampleDescriptionExtensionAtoms with the av1C and, after it, a colr entry. The av1C parses
     // into a candidate, so the trailing entry no longer zeroes the incoming config's level and chroma position

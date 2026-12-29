@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// Exercise the production 4 MiB access-unit cap across the VT and HFI boundaries.
+// Exercise the production 8 MiB access-unit cap across the VT and HFI boundaries.
+#include "full_formats_qualification.h"
 #include <cstdio>   // snprintf: VideoSession.h reaches VideoSmmu.h's plan() line; declare before it
 #include "PianoVideoVTContract.h"
 #include "AvcFixture.h"
@@ -23,8 +24,8 @@ using Bytes = std::vector<uint8_t>;
 static int checks, failures;
 #define CHECK(x) do { if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x); ++failures;} else ++checks; } while(0)
 
-static_assert(vtcontract::kMaxAuBytes == 1048576 && avc::MaxAu == vtcontract::kMaxAuBytes && hevc::MaxAu == vtcontract::kMaxAuBytes &&
-              vtcontract::kMaxAuBytesWide == 4194304 && avc::kAuWide == 4194304 && hevc::kAuWide == 4194304);
+static_assert(vtcontract::kFixtureAuBytes == 1048576 && avc::MaxAu == vtcontract::kFixtureAuBytes && hevc::MaxAu == vtcontract::kFixtureAuBytes &&
+              vtcontract::kMaxAuBytes == 8388608);
 
 // dfrm message carrying one sample, as in main8_4k_contract_host.cpp (header + para/sbuf with nsmp/ssiz/stia/sdat).
 static size_t appendAtom(Bytes &out, uint32_t type, uint32_t size) {
@@ -73,48 +74,48 @@ static void avcCase() {
   CHECK(codec::parseAvc(stream.avcc.data(), uint32_t(stream.avcc.size()), cfg));
   const Bytes idr = stream.idr(0, 1400000);
   const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, idr});
-  CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+  CHECK(au.size() > vtcontract::kFixtureAuBytes && au.size() < vtcontract::kMaxAuBytes);
   codec::Picture picture;
-  CHECK(!codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture));   // today's 1 MiB bound refuses the realistic IDR
-  CHECK(codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture, vtcontract::kMaxAuBytesWide) && picture.idr);
-  Bytes wide(vtcontract::kMaxAuBytesWide, 0xa5);
-  const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), wide.data(), vtcontract::kMaxAuBytesWide, cfg, true);
+  CHECK(!codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture,vtcontract::kFixtureAuBytes));   // today's 1 MiB bound refuses the realistic IDR
+  CHECK(codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture, vtcontract::kMaxAuBytes) && picture.idr);
+  Bytes wide(vtcontract::kMaxAuBytes, 0xa5);
+  const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), wide.data(), vtcontract::kMaxAuBytes, cfg, true);
   CHECK(bytes == cfg.parameterBytes() + au.size());
-  CHECK(avc::normalized(wide.data(), bytes, cfg.avc, nullptr, vtcontract::kMaxAuBytesWide));
-  CHECK(!avc::normalized(wide.data(), bytes, cfg.avc));   // the narrow default refuses the same normalized AU
-  Bytes narrow(vtcontract::kMaxAuBytes, 0xa5);
-  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);   // the standalone helper's 1 MiB limit
-  // Exactly 4 MiB + 1 is refused with both caps, in the walk and in the normalize.
+  CHECK(codec::normalized(wide.data(), bytes, cfg, nullptr, vtcontract::kMaxAuBytes));
+  CHECK(!codec::normalized(wide.data(), bytes, cfg,nullptr,vtcontract::kFixtureAuBytes));   // the qualification limit refuses the same normalized AU
+  Bytes narrow(vtcontract::kFixtureAuBytes, 0xa5);
+  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kFixtureAuBytes, cfg, true) == 0);   // the standalone helper's 1 MiB limit
+  // Exactly 8 MiB + 1 is refused with both caps, in the walk and in the normalize.
   const Bytes probe = stream.idr(0, 0);
   const Bytes over = avcfixture::lengthPrefixed({stream.sps, stream.pps,
-      stream.idr(0, payloadFor(vtcontract::kMaxAuBytesWide + 1, 4 + stream.sps.size() + 4 + stream.pps.size() + 4 + probe.size()))});
-  CHECK(over.size() == vtcontract::kMaxAuBytesWide + 1);
+      stream.idr(0, payloadFor(vtcontract::kMaxAuBytes + 1, 4 + stream.sps.size() + 4 + stream.pps.size() + 4 + probe.size()))});
+  CHECK(over.size() == vtcontract::kMaxAuBytes + 1);
   CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg));
-  CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg, nullptr, vtcontract::kMaxAuBytesWide));
-  CHECK(codec::normalize(over.data(), uint32_t(over.size()), wide.data(), vtcontract::kMaxAuBytesWide, cfg, true) == 0);
-  CHECK(codec::normalize(over.data(), uint32_t(over.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
-  // The wire path: the message bound is 4 MiB either way, so the larger message arrives whole; the sample bound gates it.
+  CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg, nullptr, vtcontract::kMaxAuBytes));
+  CHECK(codec::normalize(over.data(), uint32_t(over.size()), wide.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
+  CHECK(codec::normalize(over.data(), uint32_t(over.size()), narrow.data(), vtcontract::kFixtureAuBytes, cfg, true) == 0);
+  // The wire path: the message bound is 8 MiB either way, so the larger message arrives whole; the sample bound gates it.
   const Bytes message = frameMessage(au);
   CHECK(vtcontract::message(message.data(), uint32_t(message.size())));
   vtcontract::InputReport report;
-  CHECK(!vtcontract::inputRequest(message.data(), uint32_t(message.size()), report, &cfg));
+  CHECK(!vtcontract::inputRequest(message.data(), uint32_t(message.size()), report, &cfg,nullptr,vtcontract::kFixtureAuBytes));
   CHECK(!strcmp(report.decision, "sample-not-qualified") && !report.transportReject);
-  CHECK(vtcontract::inputRequest(message.data(), uint32_t(message.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytesWide) &&
+  CHECK(vtcontract::inputRequest(message.data(), uint32_t(message.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytes) &&
         report.bytes == uint32_t(au.size()) && report.picture.idr);
   const Bytes overMessage = frameMessage(over);
-  CHECK(!vtcontract::message(overMessage.data(), uint32_t(overMessage.size())));   // the message itself is above 4 MiB
-  CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg));
-  CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytesWide));
+  CHECK(vtcontract::message(overMessage.data(), uint32_t(overMessage.size())));   // transport can hold the over-limit AU
+  CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg,nullptr,vtcontract::kFixtureAuBytes));
+  CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytes));
   // The no-config wire form (the sample contract) threads the same bound through sample/normalize/normalizedAu.
   const Bytes wire = avcfixture::lengthPrefixed({stream.idr(0, 1400000)});
   CHECK(!vtcontract::sample(wire.data(), uint32_t(wire.size())));   // the standalone helper's 1 MiB limit
-  CHECK(vtcontract::sample(wire.data(), uint32_t(wire.size()), vtcontract::kMaxAuBytesWide));
-  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), wide.data(), vtcontract::kMaxAuBytesWide) ==
+  CHECK(vtcontract::sample(wire.data(), uint32_t(wire.size()), vtcontract::kMaxAuBytes));
+  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), wide.data(), vtcontract::kMaxAuBytes) ==
         wire.size() + vtcontract::kParameterBytes);
-  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), narrow.data(), vtcontract::kMaxAuBytes) == 0);
+  CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), narrow.data(), vtcontract::kFixtureAuBytes) == 0);
   const uint32_t wireBytes = uint32_t(wire.size()) + vtcontract::kParameterBytes;
-  CHECK(vtcontract::normalizedAu(wide.data(), wireBytes, vtcontract::kMaxAuBytesWide));
-  CHECK(!vtcontract::normalizedAu(wide.data(), wireBytes));   // the narrow default still refuses the same bytes
+  CHECK(vtcontract::normalizedAu(wide.data(), wireBytes, vtcontract::kMaxAuBytes));
+  CHECK(!vtcontract::normalizedAu(wide.data(), wireBytes));   // the qualification limit still refuses the same bytes
 }
 
 static void hevcCase() {
@@ -124,50 +125,50 @@ static void hevcCase() {
   const Bytes idr = fixture.slice(20, 2, 0, 0, 1400000);
   Bytes au;
   for (const auto &nal : {fixture.vps, fixture.sps, fixture.pps, idr}) hevcfixture::append(au, nal);
-  CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+  CHECK(au.size() > vtcontract::kFixtureAuBytes && au.size() < vtcontract::kMaxAuBytes);
   codec::Picture picture;
-  CHECK(!codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture));
-  CHECK(codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture, vtcontract::kMaxAuBytesWide) && picture.idr);
-  Bytes wide(vtcontract::kMaxAuBytesWide, 0xa5);
-  const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), wide.data(), vtcontract::kMaxAuBytesWide, cfg, true);
+  CHECK(!codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture,vtcontract::kFixtureAuBytes));
+  CHECK(codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &picture, vtcontract::kMaxAuBytes) && picture.idr);
+  Bytes wide(vtcontract::kMaxAuBytes, 0xa5);
+  const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), wide.data(), vtcontract::kMaxAuBytes, cfg, true);
   CHECK(bytes == cfg.parameterBytes() + au.size());
-  CHECK(hevc::normalized(wide.data(), bytes, cfg.hevc, nullptr, vtcontract::kMaxAuBytesWide));
-  CHECK(!hevc::normalized(wide.data(), bytes, cfg.hevc));
-  Bytes narrow(vtcontract::kMaxAuBytes, 0xa5);
-  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
+  CHECK(codec::normalized(wide.data(), bytes, cfg, nullptr, vtcontract::kMaxAuBytes));
+  CHECK(!codec::normalized(wide.data(), bytes, cfg,nullptr,vtcontract::kFixtureAuBytes));
+  Bytes narrow(vtcontract::kFixtureAuBytes, 0xa5);
+  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kFixtureAuBytes, cfg, true) == 0);
   const Bytes probe = fixture.slice(20, 2, 0, 0, 0);
   Bytes over;
   for (const auto &nal : {fixture.vps, fixture.sps, fixture.pps}) hevcfixture::append(over, nal);
   hevcfixture::append(over, fixture.slice(20, 2, 0, 0,
-      payloadFor(vtcontract::kMaxAuBytesWide + 1, 4 + fixture.vps.size() + 4 + fixture.sps.size() + 4 + fixture.pps.size() + 4 + probe.size())));
-  CHECK(over.size() == vtcontract::kMaxAuBytesWide + 1);
+      payloadFor(vtcontract::kMaxAuBytes + 1, 4 + fixture.vps.size() + 4 + fixture.sps.size() + 4 + fixture.pps.size() + 4 + probe.size())));
+  CHECK(over.size() == vtcontract::kMaxAuBytes + 1);
   CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg));
-  CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg, nullptr, vtcontract::kMaxAuBytesWide));
-  CHECK(codec::normalize(over.data(), uint32_t(over.size()), wide.data(), vtcontract::kMaxAuBytesWide, cfg, true) == 0);
-  CHECK(codec::normalize(over.data(), uint32_t(over.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
+  CHECK(!codec::accessUnit(over.data(), uint32_t(over.size()), cfg, nullptr, vtcontract::kMaxAuBytes));
+  CHECK(codec::normalize(over.data(), uint32_t(over.size()), wide.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);
+  CHECK(codec::normalize(over.data(), uint32_t(over.size()), narrow.data(), vtcontract::kFixtureAuBytes, cfg, true) == 0);
 }
 
 // The kernel's native submit path, end to end: the VT host's staging walk (contract::normalize with the cap, which
 // prepends the parameter sets) feeding piano_video_native_submit's admission sequence (nativeAdmitted, then the
-// normalized walk). The c14t 4K boot ran with piano-video-au-4m=1, but the submit's walk kept the narrow default, so
+// normalized walk). The c14t 4K boot ran with piano-video-au-4m=1, but the submit's walk kept the qualification limit, so
 // the 1394590 B IDR that staging had accepted died at stage 70 (-22) and every later frame fell over with the session
 // dead. This is not only the parser: the same bytes the kernel submits are re-walked the way the kernel walks them.
 static void submitGate() {
-  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytesWide);
+  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);
   {
     const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
     codec::Config cfg;
     CHECK(codec::parseAvc(stream.avcc.data(), uint32_t(stream.avcc.size()), cfg, true));   // the wide envelope parses 4K
     const Bytes idr = stream.idr(0, 1400000);
     const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, idr});
-    CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+    CHECK(au.size() > vtcontract::kFixtureAuBytes && au.size() < vtcontract::kMaxAuBytes);
     CHECK(codec::nativeAdmitted(cfg, true));   // the 4K wide admission the submit gate requires first
-    Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
+    Bytes staging(vtcontract::kMaxAuBytes, 0xa5);
     const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
                                             vtcontract::auCapBytes(), cfg, true);   // the staging walk, cap in force
     CHECK(bytes == cfg.parameterBytes() + au.size());
     codec::Picture picture;
-    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture));   // the c14t walk (narrow default): stage 70 -22
+    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture,vtcontract::kFixtureAuBytes));   // the c14t walk (narrow default): stage 70 -22
     CHECK(codec::normalized(staging.data(), bytes, cfg, &picture, vtcontract::auCapBytes()) && picture.idr);
   }
   {
@@ -177,20 +178,20 @@ static void submitGate() {
     const Bytes idr = fixture.slice(20, 2, 0, 0, 1400000);
     Bytes au;
     for (const auto &nal : {fixture.vps, fixture.sps, fixture.pps, idr}) hevcfixture::append(au, nal);
-    CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
+    CHECK(au.size() > vtcontract::kFixtureAuBytes && au.size() < vtcontract::kMaxAuBytes);
     CHECK(codec::nativeAdmitted(cfg, true));
-    Bytes staging(vtcontract::kMaxAuBytesWide, 0xa5);
+    Bytes staging(vtcontract::kMaxAuBytes, 0xa5);
     const uint32_t bytes = codec::normalize(au.data(), uint32_t(au.size()), staging.data(),
                                             vtcontract::auCapBytes(), cfg, true);
     CHECK(bytes == cfg.parameterBytes() + au.size());
     codec::Picture picture;
-    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture));
+    CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture,vtcontract::kFixtureAuBytes));
     CHECK(codec::normalized(staging.data(), bytes, cfg, &picture, vtcontract::auCapBytes()) && picture.idr);
   }
 }
 
 // The stream submit path itself (session::streamSubmit, VideoSession.h): the scripted firmware peer of
-// stream_host.cpp, so the whole persistent HFI state machine runs against the realistic 1.4 MiB AUs. The
+// stream_host.cpp, so the whole persistent HFI state machine runs against the realistic 1.8 MiB AUs. The
 // c14t clip's FIRST IDR went through nativeInput (the 7 MiB slot bound) but its SECOND, after the finish
 // barrier, hit streamSubmit's narrow constant and ended the session at stage 70 (-22).
 struct StreamHardware {
@@ -322,14 +323,14 @@ struct StreamFixture {
   void close() {CHECK(tx.shutdown()==0);CHECK(peer.stops==2&&peer.closes==1&&tx.r.closed);}
 };
 // The G16 stream submit: the first IDR still enters through nativeInput (its 7 MiB slot bound), then TWO
-// consecutive 1.4 MiB IDRs go through streamSubmit, the second only after the first's completion (EBD+FBD
-// settled and the input slot freed), both succeeding where the c14t session died. 4 MiB + 1 is still refused,
+// consecutive 1.8 MiB IDRs go through streamSubmit, the second only after the first's completion (EBD+FBD
+// settled and the input slot freed), both succeeding where the c14t session died. 8 MiB + 1 is still refused,
 // without mutating the session.
 static void streamSubmitGate() {
   const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
   const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, stream.idr(0, 1400000)});
-  CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
-  const Bytes over(vtcontract::kMaxAuBytesWide + 1, 0x65);   // refused on size before any walk
+  CHECK(au.size() > vtcontract::kFixtureAuBytes && au.size() < vtcontract::kMaxAuBytes);
+  const Bytes over(vtcontract::kMaxAuBytes + 1, 0x65);   // refused on size before any walk
   {
     StreamFixture f;
     CHECK(f.tx.nativeInput(f.sid, au.data(), uint32_t(au.size()), 59));
@@ -354,7 +355,7 @@ static void streamSubmitGate() {
 }
 
 int main() {
-  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytesWide);
+  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);
   avcCase();
   hevcCase();
   submitGate();

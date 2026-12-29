@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Bounded VPU35 AVC/HEVC layouts, from the size facts at the upstream pin in UPSTREAM.
 // The default layout preserves the 320x240 qualification; an explicit geometry
-// selects the separate NV12 mode with at most sixteen reference pictures.
+// selects the separate NV12 mode with SPS-sized reference storage.
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
@@ -56,17 +57,16 @@ constexpr unsigned kMaxN = 64, kSlots = stream::Inputs + 1 + 2 * 5 + 2 * kMaxN;
 // The kernel views an arena on physical pages takes (VideoArena.h PageArena): one per Bitstream slot (a decoder layout has two,
 // an encoder layout's are four) and one per RAW slot a session reads back, so never more than these.
 constexpr unsigned kViews = kMaxN + 4;
-// Size of each native DMA input slot. The VT host separately caps one AU,
-// including the normalized parameter prefix, at 4 MiB (vtcontract::auCapBytes()).
-// That bound fits this slot (VideoSession.h).
+// The one-shot fixture keeps its original allocation. A streaming slot
+// must fit the largest normalized AU including all parameter sets.
+constexpr uint32_t kStreamInputBytes = 8u << 20;
 constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
 // A layout wider than 4096 takes Linux's bitstream slot (iris_buffer.c iris_dec_bitstream_buffer_size, above 4K): the instance MBPF
-// cap x 256 x 3/2 / 4 = 139264 x 96. The AU cap does not move (vtcontract::kMaxAuBytesWide stays inside it); 4096 wide and below keep
-// kInputBytes (VP9: its own slot) byte for byte, and a wide layout is never given a smaller slot than it had at 4K.
+// cap x 256 x 3/2 / 4 = 139264 x 96. Keep the larger VP9 allocation.
 constexpr uint32_t kWideLayoutWidth = 4096, kInputBytesWide = 139264u * 256 * 3 / 2 / 4;
 static_assert(kInputBytesWide == 13369344 && kInputBytesWide % 4096 == 0 && kInputBytesWide > kInputBytes, "the above-4K bitstream slot");
 constexpr uint32_t kInputBytesVp9 = Vp9Geometry::InputBytes, kPersistBytesVp9 = Vp9Geometry::PersistBytes;
-constexpr uint32_t kPersistBytesAv1 = Av1Geometry::PersistBytes;   // AV1's input slot is kInputBytes: no VP9 doubling
+constexpr uint32_t kPersistBytesAv1 = Av1Geometry::PersistBytes;   // AV1 needs no VP9 doubling
 constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
 enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
 constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
@@ -97,6 +97,7 @@ struct Layout {
   uint32_t surfaceStart = 0;
   bool pixelBank = false;
   unsigned decoderInputs = stream::DefaultInputs;
+  unsigned minDpb = 0, dpbCount = 0, rawCount = 0;
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -109,7 +110,7 @@ struct Layout {
   Vp9Geometry vp9Geometry;
   Av1Geometry av1Geometry;
   // Back the full capacity layout, including both scratch generations,
-  // Ncap DPB/RAW pairs and guards, rounded to one L3 table's coverage.
+  // separate DPB and RAW pools and guards, rounded to one L3 table's coverage.
   uint32_t arenaBytes() const {
     if (pixelBank) return (bytes + kArenaGranule - 1) & ~(kArenaGranule - 1);
     return split ? uint32_t((uint64_t(bytes) + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : roundedArenaBytes(bytes);
@@ -145,7 +146,7 @@ struct Layout {
     return true;
   }
   unsigned scratchCount() const { return vp9 ? Vp9Geometry::ScratchCount : av1 ? Av1Geometry::ScratchCount : hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
-  unsigned maxN() const { return vp9 ? Vp9Geometry::MaxN : av1 ? Av1Geometry::MaxN : hevc ? HevcGeometry::MaxN : avcWide ? kWideAvcMaxN : general ? AvcGeometry::MaxN : kMaxN; }
+  unsigned maxN() const { return general ? dpbCount : kMaxN; }
   // The vp9 generations hold BIN and LINE only (no COMV/NON_COMV); the av1 ones hold BIN, COMV,
   // LINE and the AV1-only PARTIAL (no NON_COMV); the AVC/HEVC ones follow scratchType[].
   uint32_t scratchBufType(unsigned i) const {
@@ -159,7 +160,7 @@ struct Layout {
   bool wide() const { return picWidth() > kWideLayoutWidth || picHeight() > 2176; }
   uint32_t inputBytes() const
   {
-    const uint32_t today = vp9 ? kInputBytesVp9 : kInputBytes;
+    const uint32_t today = vp9 ? kInputBytesVp9 : general ? kStreamInputBytes : kInputBytes;
     return wide() && today < kInputBytesWide ? kInputBytesWide : today;
   }
   uint32_t persistBytes() const { return av1 ? kPersistBytesAv1 : vp9 ? kPersistBytesVp9 : hevc ? HevcGeometry::PersistBytes : 498176; }
@@ -245,7 +246,49 @@ struct Layout {
   }
   // One run when it fits a range (every 4K layout, and an 8K one that fits). A layout wider than 4096 that does not is placed as
   // two runs (E6): populate falls back to it, and splitRuns() asks for it when a one-run layout found no hole to place in.
-  bool populate() { return populateRuns(false) || (wide() && populateRuns(true)); }
+  bool populate() {
+    if (!general) {
+      dpbCount = rawCount = kMaxN;
+      return populateRuns(false);
+    }
+    // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
+    // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)
+    // - VP9: up to 16 DPB floored at 11 (venus/hfi_plat_bufs_v6.c:1166-1167), 4 linear RAW
+    // - AVC/HEVC: when SPS maxDpb is known (minDpb > 0), target minDpb + 4
+    //   (clamped [8, 20]) to cover Iris VPU 3.5 4-pipe headroom (observed on
+    //   OPD2413: refs=16 -> firmware N=18, maxDpb=5 -> N=7) while avoiding
+    //   excess reservation on 4K/8K. Use Piano's own arena limits.
+    //   Keep 16 when minDpb is unspecified (0).
+    unsigned wantDpb = 16u, floorDpb = 4u, wantRaw = 4u, floorRaw = 4u;
+    if (av1) {
+      wantDpb = 11u;
+      floorDpb = 11u;
+      floorRaw = 2u;
+    } else if (vp9) {
+      wantDpb = 16u;
+      floorDpb = 11u;
+      floorRaw = 2u;
+    } else if (minDpb) {
+      const unsigned capped = minDpb > 16u ? 16u : minDpb;
+      const unsigned target = capped + 4u;
+      floorDpb = capped < 4u ? 4u : capped;
+      wantDpb = target < 8u ? 8u : (target > 20u ? 20u : target);
+    } else {
+      wantDpb = 16u;
+      floorDpb = 4u;
+    }
+
+    for (unsigned d = wantDpb; d >= floorDpb; --d) {
+      for (unsigned r = wantRaw; r >= floorRaw; --r) {
+        dpbCount = d;
+        rawCount = r;
+        if (populateRuns(false) || (wide() && populateRuns(true))) return true;
+      }
+    }
+    used = bytes = 0;
+    general = false;
+    return false;
+  }
   bool splitRuns() { return wide() && populateRuns(true); }
   bool populateRuns(bool two)
   {
@@ -271,9 +314,9 @@ struct Layout {
       bytes = split;
     }
     for (unsigned i = 0; i < maxN(); ++i)
-      if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
+      if (!add(Dpb, i, dpbBytes(), 2) || (i < rawCount && !add(Raw, i, rawBytes(), 2)))
         return false;
-    return used == decoderInputs + 1 + 2 * scratchCount() + 2 * maxN();
+    return used == decoderInputs + 1 + 2 * scratchCount() + maxN() + rawCount;
   }
   // Group RAW, VPSS and reconstruction by DMA stream, preserving their HFI ports.
   // Keep surface-only RAW slots at the end so the backing descriptor ends before them.

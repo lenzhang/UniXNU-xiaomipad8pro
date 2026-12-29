@@ -499,7 +499,7 @@ static void productionWorkTests() {
   diagnostic::History history;f.tx.history=&history;
   f.start();
   bool pristine=true;
-  for(unsigned i=0;i<f.layout.maxN();++i) {
+  for(unsigned i=0;i<f.layout.rawCount;++i) {
     const auto &raw=*f.layout.find(Raw,i);
     for(unsigned j=0;j<raw.capacity;++j)pristine&=f.peer.arena[raw.off+j]==0x3c;
   }
@@ -1278,7 +1278,13 @@ static void passiveHardwareTests() {
   // Corrupt indices/size must never authorize an out-of-bounds pending-head read.
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
-int main() {
+#include "full_formats_stream.h"
+int main(int argc,char **argv) {
+  fullFormatsStream();
+  if (argc==2 && !strcmp(argv[1],"full-formats")) {
+    std::printf("full-formats stream failures %u\n",failures);
+    return failures?1:0;
+  }
   CHECK(!frameLogging());
   latencyAccounting();stageTranscripts(); stageRejection(); routedErrorTests();
   for (unsigned stage : {1u,2u}) CHECK(stageCadence(stage,false) == stageCadence(stage,true));

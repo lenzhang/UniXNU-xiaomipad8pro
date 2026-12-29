@@ -4,11 +4,12 @@
 // VPU 3.5 size and alignment facts documented at the pin in UPSTREAM.
 #pragma once
 #include <stdint.h>
+#include "vt/PianoVideoCaps.h"
 
 namespace pianovideo { namespace session {
 // Iris vpu3x uses the 8192x4352 macroblock class for per-session MBPF.
-constexpr uint32_t kMaxDecodeWidth = 8192, kMaxDecodeHeight = 4352;
-constexpr uint32_t kMaxDecodeMbpf = (kMaxDecodeWidth / 16) * (kMaxDecodeHeight / 16);
+constexpr uint32_t kMaxDecodeWidth = caps::kMaxWidth, kMaxDecodeHeight = caps::kMaxHeight;
+constexpr uint32_t kMaxDecodeMbpf = caps::kMaxMbpf;
 constexpr uint32_t kWideHevcWidth = kMaxDecodeWidth, kWideHevcHeight = kMaxDecodeHeight;
 constexpr uint32_t kWideHevcCodedHeight = kMaxDecodeHeight, kWideHevcLevel = 153, kWideHevcLevelMax = 186;
 constexpr uint32_t kAvcWidth = 1920, kAvcHeight = 1080, kAvcCodedHeight = 1088, kAvcLevel = 42;
@@ -16,13 +17,12 @@ constexpr uint32_t kWideAvcWidth = kMaxDecodeWidth, kWideAvcHeight = kMaxDecodeH
 constexpr uint32_t kWideAvcCodedHeight = kMaxDecodeHeight, kWideAvcLevel = 62;
 constexpr unsigned kWideAvcMaxN = 10;
 struct AvcGeometry {
-  static constexpr unsigned MaxN = 16, ScratchCount = 4;
+  static constexpr unsigned MaxN = 20, ScratchCount = 4;
   uint32_t width = 0, height = 0, stride = 0, scanlines = 0;
   uint32_t uvOffset = 0, raw = 0, dpb = 0;
   uint32_t bin = 0, comvPerPicture = 0, nonComv = 0, line = 0;
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
-  // Above 1920x1088 the layout holds kWideAvcMaxN pictures.
   static constexpr bool wide(uint32_t w, uint32_t h) { return w > 1920 || h > kAvcCodedHeight; }
   bool configure(uint32_t w, uint32_t h) {
     *this = AvcGeometry{};
@@ -68,7 +68,7 @@ struct AvcGeometry {
 // output is linear NV12/P010. Stride is always bytes, including P010's two
 // bytes per sample; the HFI pixel-stride property must convert it separately.
 struct HevcGeometry {
-  static constexpr unsigned MaxN = 10, ScratchCount = 4;
+  static constexpr unsigned MaxN = 20, ScratchCount = 4;
   // Includes the reference port's bounded three-dimensional SEI userdata.
   static constexpr uint32_t PersistBytes = 422144;
   uint32_t width = 0, height = 0, bitDepth = 0, stride = 0, scanlines = 0;
@@ -143,7 +143,7 @@ struct HevcGeometry {
 struct Vp9Geometry {
   // The firmware's first PSC asks BUFFER_FW_MIN_OUTPUT_COUNT 11 for VP9 (pad1 Safari 1080p, 2026-12-08); Linux adopts the firmware's
   // count (its own 9 is only the pre-PSC table value), so the layout holds 11 DPB/RAW pairs, as AV1's.
-  static constexpr unsigned MaxN = 11, ScratchCount = 2;
+  static constexpr unsigned MaxN = 16, ScratchCount = 2;
   // iris_vpu_buffer.c hfi_buffer_persist_vp9d: 36x3840 probability + COMV-in-PERSIST 128x68x1024 + superframe 256 +
   // UDC 512 + 32x512 tile offsets + 32x6144 frame info + 4096 HDR10. Fixed, resolution-independent.
   static constexpr uint32_t PersistBytes = 9268992;

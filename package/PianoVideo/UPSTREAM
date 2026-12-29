@@ -186,3 +186,13 @@ yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2
   7e4818395d59cb03a471d2f96e65988759d3f630
   Keep Piano's boot, dual banks, release checks and decodeQuiet control. Adapt the firmware
   log history and the host tests to the local models. See tooling/kc/NOTICE-full-log-1227.md.
+Stream tolerance and seeking (full-formats-1227)
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang where indicated.
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+VideoBuffers.h and VideoSession.h adapt the stream DPB and linear output
+counts and PSC response handling from drivers/soc/video/{VideoBuffers,VideoSession}.h.
+PianoVideo.cpp and VideoBringup.h pass the parsed reservation and visibility
+to the existing Piano arena and stream ledger. See drivers/soc/video/Sm8750Video.cpp
+and drivers/soc/video/tests/stream_host.cpp. The independent Piano geometry
+arithmetic is retained. Decoder parser details are in vt/UPSTREAM.

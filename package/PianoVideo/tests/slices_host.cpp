@@ -59,13 +59,11 @@ static Bytes unit(const Bytes &nal) {
 
 // Independent byte-for-byte expectation, including the three parameter NALs.
 static void roundTrip(const codec::Config &c, const Bytes &au, unsigned slices, unsigned seis = 0) {
-  const auto &h = c.hevc;
-  Bytes expected;
+  Bytes expected(c.hevc.sets.data,c.hevc.sets.data+c.hevc.sets.bytes);
   auto add = [&](const uint8_t *p, uint32_t n) {
     expected.insert(expected.end(), {0, 0, 0, 1});
     expected.insert(expected.end(), p, p + n);
   };
-  add(h.vps, h.vpsBytes); add(h.sps, h.spsBytes); add(h.pps, h.ppsBytes);
   unsigned vcl = 0, prefix = 0;
   for (size_t pos = 0; pos < au.size();) {
     assert(au.size() - pos >= 7);
@@ -91,11 +89,10 @@ static void roundTrip(const codec::Config &c, const Bytes &au, unsigned slices, 
   }
 }
 
-static void reject(const codec::Config &c, const Bytes &au) {
-  Bytes out(au.size() + c.parameterBytes(), 0xa5);
-  CHECK(!codec::accessUnit(au.data(), au.size(), c));
-  CHECK(!codec::normalize(au.data(), au.size(), out.data(), out.size(), c, true));
-  CHECK(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xa5; }));
+// Invalid coding syntax remains a negative for the full syntax reader.
+// Only a broken length field is a framing failure for the VT decoder.
+static void reject(const hevc::Config &c, const Bytes &au) {
+  CHECK(!hevc::accessUnit(au.data(),uint32_t(au.size()),c));
 }
 
 static void pictures(unsigned depth) {
@@ -106,26 +103,29 @@ static void pictures(unsigned depth) {
   assert(codec::parseHevc(f.hvcc.data(), f.hvcc.size(), c));
   CHECK(c.s.codedHeight == 1088 && c.pscHeight() == 1080 && c.depth == depth &&
         (c.s.color & avc::kFullRange) && codec::nativeAdmitted(c));
-  const auto &h = c.hevc;
+  hevc::Config h;
+  assert(hevc::config(f.hvcc.data(),f.hvcc.size(),h));
   Bytes many;
   for (unsigned i = 0; i < 64; ++i) append(many, encoderInfoSei(16));
   for (unsigned i = 0; i < 128; ++i) append(many, segment(h, i));
   roundTrip(c, many, 128, 64);
   auto bad = many;
   bad.pop_back();
-  reject(c, bad);
+  CHECK(!codec::accessUnit(bad.data(),bad.size(),c));
+  reject(h, bad);
   bad = many;
   std::fill_n(bad.begin(), 4, 0xff);
-  reject(c, bad);
+  CHECK(!codec::accessUnit(bad.data(),bad.size(),c));
+  reject(h, bad);
   for (unsigned address : {0u, 1u, 127u, 510u}) {
-    bad = many; append(bad, segment(h, address)); reject(c, bad);
+    bad = many; append(bad, segment(h, address)); reject(h, bad);
   }
-  bad = many; append(bad, f.sps); reject(c, bad);
-  bad = unit(f.pps); bad.back() ^= 1; append(bad, segment(h, 0)); reject(c, bad);
+  bad = many; append(bad, f.sps); reject(h, bad);
+  bad = unit(f.pps); bad.back() ^= 1; append(bad, segment(h, 0)); reject(h, bad);
   for (bool uniform : {false, true}) {
     const unsigned col = uniform ? 15 : 5, row = uniform ? 8 : 3;
     const auto hvcc = uniform ? tiled(f) : tiled(f, col, row);
-    assert(codec::parseHevc(hvcc.data(), hvcc.size(), c) && h.p.tiles && h.p.dependent);
+    assert(codec::parseHevc(hvcc.data(),hvcc.size(),c) && hevc::config(hvcc.data(),hvcc.size(),h) && h.p.tiles && h.p.dependent);
     // Each tile has two segments. The next tile can start at a smaller raster address.
     Bytes tiles;
     for (unsigned start : {0u, col, row * 30, row * 30 + col}) {
@@ -134,41 +134,42 @@ static void pictures(unsigned depth) {
     }
     roundTrip(c, tiles, 8);
     roundTrip(c, unit(segment(h, 0, false, 3, 2, 2, 10)), 1);
-    reject(c, unit(segment(h, 0, false, 3, 2, 2, 9)));
+    reject(h, unit(segment(h, 0, false, 3, 2, 2, 9)));
     bad = unit(segment(h, 0));
     append(bad, segment(h, col)); append(bad, segment(h, 30));
-    reject(c, bad); // raster order returns to the previous tile
+    reject(h, bad); // raster order returns to the previous tile
     bad = unit(segment(h, 0)); append(bad, segment(h, 30, true)); append(bad, segment(h, 30));
-    reject(c, bad);
+    reject(h, bad);
   }
   for (auto hvcc : {tiled(f, 30, 3), tiled(f, 5, 17)})
-    CHECK(!codec::parseHevc(hvcc.data(), hvcc.size(), c));
+    CHECK(!hevc::config(hvcc.data(),hvcc.size(),h));
 }
 
 static void entryTable() {
   Fixture f(8, true, 8192, 4352, 183);
   codec::Config c;
   assert(codec::parseHevc(f.hvcc.data(), f.hvcc.size(), c));
-  const auto &h = c.hevc;
+  hevc::Config h;
+  assert(hevc::config(f.hvcc.data(),f.hvcc.size(),h));
   // Exercise the host table reader across its former cutoff. These artificial
   // offsets test framing and emulation prevention, not a conforming WPP encode.
   for (unsigned count : {67u, 8192u, 8193u, h.s.ctbs() - 1}) {
     auto data = segment(h, 0, false, count, 1, 0, count + 1);
     roundTrip(c, unit(data), 1);
     data.pop_back();
-    reject(c, unit(data)); // the last entry needs a nonempty final substream
+    reject(h, unit(data)); // the last entry needs a nonempty final substream
     data.resize(12);
-    reject(c, unit(data)); // truncated table with a valid outer NAL length
+    reject(h, unit(data)); // truncated table with a valid outer NAL length
   }
-  reject(c, unit(segment(h, 0, false, h.s.ctbs(), 1, 0, h.s.ctbs() + 1)));
-  reject(c, unit(segment(h, 0, false, 1, 33)));
-  reject(c, unit(segment(h, 0, false, 1, 32, UINT32_MAX, 2)));
+  reject(h, unit(segment(h, 0, false, h.s.ctbs(), 1, 0, h.s.ctbs() + 1)));
+  reject(h, unit(segment(h, 0, false, 1, 33)));
+  reject(h, unit(segment(h, 0, false, 1, 32, UINT32_MAX, 2)));
   roundTrip(c, unit(segment(h, 0, false, 2, 32, 0, 3)), 1);
 
   // Exercise both last internal boundaries, including uneven division of
   // 128 by 20 and 68 by 22. Start a second segment one CTB row into each tile.
   const auto grid = tiled(f, 0, 0, 20, 22);
-  assert(codec::parseHevc(grid.data(), grid.size(), c));
+  assert(codec::parseHevc(grid.data(),grid.size(),c) && hevc::config(grid.data(),grid.size(),h));
   Bytes tiles;
   for (unsigned y = 0; y < 22; ++y) for (unsigned x = 0; x < 20; ++x) {
     const unsigned start = (y * 68 / 22) * 128 + x * 128 / 20;

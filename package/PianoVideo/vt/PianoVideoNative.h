@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Private kernel boundary, not a user ABI. The descriptor and CPU view name the
 // same V4 arena ledger entry; neither the CPU pointer nor the IOVA is a PA.
@@ -55,10 +56,10 @@ int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens
 // HFI and starts input, with no AU or output. Close also handles zero input.
 int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format);
-// Worker-only. First submit requires an IDR and completes PSC/output setup;
-// subsequent submissions return 1 for input back-pressure, without mutation.
+// Worker-only. The VT host carries parsed visibility through to the first and later ETBs.
+// Subsequent submissions return 1 for input back-pressure, without mutation.
 int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
-                              const pianovideo::codec::Config *format, pianovideo::timing::Submission timing);
+                              pianovideo::stream::Visibility visibility, pianovideo::timing::Submission timing);
 // A null frame pumps without taking another completion. Always pump HFI, including while the guest owes Dbuf/Demt. 0=picture or no-output completion
 // (noOutput with memory=nullptr is an attributed corrupt drop: emit, never frame_release), 1=none.
 int piano_video_native_poll(uint32_t session, pianovideo::native::Frame *frame);

@@ -3,6 +3,8 @@
 // Independent scripted firmware peer: asynchronous commands, reordered PSC/FBD packets, ownership and fault injection.
 // The peer itself (and the IRIS-wake variant of it) lives in SessionPeer.h, shared with irq_host.cpp.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I .. -I ../../include session_host.cpp -o /tmp/session_host && /tmp/session_host
+#include "full_formats_qualification.h"
+#include "full_formats_qualification.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

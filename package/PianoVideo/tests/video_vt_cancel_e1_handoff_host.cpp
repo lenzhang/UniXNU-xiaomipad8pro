@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // Runs the VT selector/worker, resident SMMU remapper and E1 HFI transaction.
 // Apple transport, native decode completions and Iris registers are scripted.
+#include "../VideoFixture.h"
 #include "vt_cancel_kernel_shim.h"
 #include "HEVCFixture.h"
 #include <stdio.h>   // VideoSmmu.h's plan() calls snprintf; the kext gets it from libkern, host TUs declare it here
@@ -257,10 +258,10 @@ int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg) {
   resident->prepareDecode(sid, *cfg);
   return 0;
 }
-int piano_video_native_submit(uint32_t sid, const uint8_t *p, uint32_t n, uint64_t token, const codec::Config *cfg, pianovideo::timing::Submission) {
+int piano_video_native_submit(uint32_t sid, const uint8_t *p, uint32_t n, uint64_t token, pianovideo::stream::Visibility, pianovideo::timing::Submission) {
   auto &r = *resident;
   std::lock_guard lock(r.mutex);
-  assert(r.owner.owns(sid) && !r.cancelled && codec::normalized(p, n, *cfg));
+  assert(r.owner.owns(sid) && !r.cancelled && p && n);
   if (!r.submits) assert(r.owner.start(sid));
   r.pendingDecode.push_back(token);
   ++r.submits;

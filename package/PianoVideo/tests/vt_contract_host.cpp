@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../vt vt_contract_host.cpp -o /tmp/vt_contract_host && /tmp/vt_contract_host
+#include "full_formats_qualification.h"
 #include "PianoVideoVTContract.h"
 #include "PianoVideoVTClient.h"
 #include "HEVCFixture.h"
@@ -159,7 +160,9 @@ static void formatScratchTests() {
   codec::Config avc;
   CHECK(codec::parseAvc(matchingAvc.data(),uint32_t(matchingAvc.size()),avc));
   std::vector<uint8_t> sample;
-  appendNal(sample,picture(avc.avc,2,0,0,0,true));
+  pianovideo::avc::Config syntax;
+  CHECK(pianovideo::avc::config(matchingAvc.data(),matchingAvc.size(),syntax));
+  appendNal(sample,picture(syntax,2,0,0,0,true));
   exercise(avc,sample,matchingAvc,avcc(makeSps(77,0,2,18),makePps()));
   for(unsigned depth:{8u,10u}) {
     hevcfixture::Fixture fixture(depth),changed(depth==8?10:8);
@@ -1127,7 +1130,8 @@ int main() {
   vtwire::put32(p+8,vtwire::cc(",fds"));vtwire::put32(p+12,vtwire::cc("=fds"));
   auto *fds=p+16;vtwire::put32(fds,136);vtwire::put32(fds+4,vtwire::cc("avc1"));fds[32]=1;fds[33]=64;fds[35]=240;
   memcpy(fds+86,ext,46);const uint32_t requestBytes=vtwire::HeaderBytes+16+136;
-  CHECK(vtcontract::formatRequest(request,requestBytes,report)&&report.terminalZero&&!strcmp(report.decision,"accept"));
+  codec::Config fixtureConfig;
+  CHECK(vtcontract::formatRequest(request,requestBytes,report,&fixtureConfig)&&report.terminalZero&&!strcmp(report.decision,"accept"));
   vtwire::put32(request+8,vtwire::cc("dcan"));CHECK(vtcontract::formatRequest(request,requestBytes,report));
   fds[33]=65;CHECK(!vtcontract::formatRequest(request,requestBytes,report)&&!strcmp(report.decision,"dimensions"));fds[33]=64;
   vtwire::put32(fds+4,vtwire::cc("hvc1"));CHECK(!vtcontract::formatRequest(request,requestBytes,report)&&!strcmp(report.decision,"hvcC-missing-or-duplicate"));vtwire::put32(fds+4,vtwire::cc("avc1"));
@@ -1157,17 +1161,17 @@ int main() {
   vtwire::put32(sb+8,32);vtwire::put32(sb+12,vtwire::cc("opts"));
   auto *sd=sb+40;vtwire::put32(sd,8+sizeof sample);vtwire::put32(sd+4,vtwire::cc("sdat"));memcpy(sd+8,sample,sizeof sample);
   const uint32_t fn=fh.size()+16+sampleEnvelope;vtcontract::InputReport input;
-  CHECK(vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&input.token==0x123456789abcdefLL&&input.bytes==252&&!memcmp(input.data,sample,252));
-  vtwire::put32(sd+8,512);CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&!strcmp(input.decision,"sample-not-qualified"));vtwire::put32(sd+8,248);
-  CHECK(!vtcontract::inputRequest(frame.data(),fn-1,input));
-  vtwire::put32(fp+12,vtwire::cc("=dat"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&input.hasToken&&!strcmp(input.decision,"sample-parameter"));vtwire::put32(fp+12,vtwire::cc("=sbf"));
-  vtwire::put32(sd+4,vtwire::cc("free"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&!strcmp(input.decision,"sdat-layout"));vtwire::put32(sd+4,vtwire::cc("sdat"));
+  CHECK(vtcontract::inputRequest(frame.data(),fn,input,&fixtureConfig)&&input.hasToken&&input.token==0x123456789abcdefLL&&input.bytes==252&&!memcmp(input.data,sample,252));
+  vtwire::put32(sd+8,512);CHECK(!vtcontract::inputRequest(frame.data(),fn,input,&fixtureConfig)&&input.hasToken&&!strcmp(input.decision,"sample-not-qualified"));vtwire::put32(sd+8,248);
+  CHECK(!vtcontract::inputRequest(frame.data(),fn-1,input,&fixtureConfig));
+  vtwire::put32(fp+12,vtwire::cc("=dat"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input,&fixtureConfig)&&input.hasToken&&!strcmp(input.decision,"sample-parameter"));vtwire::put32(fp+12,vtwire::cc("=sbf"));
+  vtwire::put32(sd+4,vtwire::cc("free"));CHECK(!vtcontract::inputRequest(frame.data(),fn,input,&fixtureConfig)&&!strcmp(input.decision,"sdat-layout"));vtwire::put32(sd+4,vtwire::cc("sdat"));
   vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=u32"));
-  CHECK(!vtcontract::inputRequest(frame.data(),fn,input)&&!input.hasToken);vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=s64"));
+  CHECK(!vtcontract::inputRequest(frame.data(),fn,input,&fixtureConfig)&&!input.hasToken);vtwire::put32(frame.data()+vtwire::HeaderBytes+12,vtwire::cc("=s64"));
   // Exactly the first tablet request's six bytes, not just a mutated valid AU.
   const uint8_t badSample[]={0,0,2,0,0x65,0x88};
   vtwire::put32(sd,14);memcpy(sd+8,badSample,sizeof badSample);vtwire::put32(sb,54);vtwire::put32(fp,70);
-  CHECK(!vtcontract::inputRequest(frame.data(),fh.size()+70,input)&&input.hasToken&&input.bytes==6&&!strcmp(input.decision,"sample-not-qualified"));
+  CHECK(!vtcontract::inputRequest(frame.data(),fh.size()+70,input,&fixtureConfig)&&input.hasToken&&input.bytes==6&&!strcmp(input.decision,"sample-not-qualified"));
   // Reproduce malformed -> Wait(empty finish) -> oversize -> Wait -> valid
   // -> repeat -> terminal drain. Reject completions retain their own tokens
   // and do not consume or overwrite the accepted AU's completion state.

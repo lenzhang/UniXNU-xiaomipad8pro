@@ -169,7 +169,9 @@ static void siblings() {
   assert(!h.submitLargeFrame(second->uuid,h.token(1),1,au,1));
   while(!h.images)h.pump();
   const auto ack=h.lastImageAck;
-  const auto format=vtfixture::sampleFormatBody(clip.hvcc,false,false,cc("hvc1"),8194,240);
+  // A change to the coded picture really does require another allocation.
+  const hevcfixture::Fixture replacement(8,true,640,480);
+  const auto format=vtfixture::sampleFormatBody(replacement.hvcc,false,false,cc("hvc1"),640,480);
   const auto wire=vtfixture::frameRequest(au,1,1,0,72,&format,3,false,second->uuid);
   assert(h.ingress(wire.data(),unsigned(wire.size()))==kBadState);
   ++h.epoch;
