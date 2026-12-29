@@ -80,10 +80,12 @@ struct PfMessage {
     // Direct arguments and imports the DSP can address indirectly through MEM_MAP.
     PfBufferMemory *pins[kMaxArgs + PF_UC_BUFFERS];
     unsigned pinCount;
+    bool cached;                // WC-only calls need no cache work on either side of the send
     bool returning;             // counted until all cache work ends, even after leaving the table
     void pin(PfBufferMemory *memory) {
         for (unsigned i = 0; i < pinCount; ++i) if (pins[i] == memory) return;
         memory->retain();
+        cached |= memory->isImport();
         pins[pinCount++] = memory;
     }
     void returnToCpu();
@@ -398,7 +400,7 @@ int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, PfWireArg *args, uin
                (unsigned long long)m->reply.context, (unsigned long long)m->offset, (unsigned long long)used);
     // All potentially faulting user reads are done. Finish cleaning before publishing even an output buffer:
     // a dirty CPU line must never evict over the DSP's stores.
-    if (m->pinCount) {
+    if (m->cached) {
         IOLockLock(gBigLock);
         const int cancelled = m->ended;
         if (!cancelled) {

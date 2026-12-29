@@ -62,16 +62,11 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
 #define PF_INVOKE_ARG_BYTES 24u
 #define PF_INVOKE_MAX_ARGS 32u
 #define PF_INVOKE_INDIRECT 0x494e4452u
-/* An indirect trailer adds an eight-byte handle mask to the wait option and tags its flags PF_INVOKE_INDIRECT.
- * Both lengths are distinct from every fixed-size args array. Other extended structures keep their old behaviour.
- * Reads the invoke's wait option. The option is present exactly when structure_bytes is the header, the n args
- * and the option's 8 bytes, never by a prefix match: the first port's transport passes the whole fixed structure
- * (header + 32 args) whatever n says, and that size meets no n's "with option" size. structure is the whole input
- * (header first); the option is read after its n args, and only when the size says it is there (pad2 12-19: the
- * user client handed the args' start as the option, so the first arg's user pointer read as the flags word and
- * every dspqueue wait_signal answered kIOReturnBadArgument).
- * Returns 1 with *timeout_ms read (0: no limit), 0 when there is no option, -1 when the call is bad: n over the
- * maximum, a structure too short for its args, or an option with flags set. */
+/* Read the 8-byte wait option or its 16-byte PF_INVOKE_INDIRECT extension with a handle mask.
+ * Both follow the n args. Neither length matches the first port's fixed array of 32 args.
+ * A prefix match would treat unused slots as flags and timeout (pad2 12-19, dspqueue wait_signal).
+ * Returns 1 with *timeout_ms read (0 means no limit), 0 for no option or an unknown extension,
+ * -1 for too many args, a short input or reserved flags in the legacy 8-byte option. */
 int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *structure, uint32_t *timeout_ms, uint64_t *indirect);
 
 /* The 40-byte invoke message and the 16-byte response (little-endian fields). */

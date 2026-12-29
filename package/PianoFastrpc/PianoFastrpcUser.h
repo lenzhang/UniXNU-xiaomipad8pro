@@ -63,7 +63,8 @@ int pf_uc_end_process(PfClient *client);
 int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t *handle);
 /* Zero-copy import of the caller's own wired pages: [address, address + bytes) in task, 4 KiB aligned and a whole
  * number of pages. Give the DSP exclusive access to the whole import during calls using it (including indirect
- * access through MEM_MAP, declared in indirect bit handle-1). After a timeout wait for completion or confirmed process end before CPU access. */
+ * access through MEM_MAP, declared in bit (handle - 1) of indirect). After a timeout wait for completion or
+ * confirmed process end before CPU access. */
 int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle);
 int pf_uc_free_buffer(PfClient *client, int32_t handle);
 /* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. */

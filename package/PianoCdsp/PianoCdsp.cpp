@@ -475,18 +475,18 @@ __attribute__((noinline)) void ddrTick() {
     if (!gKnobs.rpmh || !gDdr.bcms.valid) return;
     static uint32_t seenSessions = ~0u;
     static uint64_t next;
-    const uint32_t sessions = __atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE);
-    if (sessions == seenSessions && mach_absolute_time() < next) return;
-    seenSessions = sessions;
+    if (__atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE) == seenSessions && mach_absolute_time() < next) return;
     clock_interval_to_deadline(1000, kMillisecondScale, &next);
     int32_t milli = 0;
     const bool valid = thermalMilli(&milli);
     const bool suspended = !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
     const int before = gDdr.installed;
-    const int rc = gDdr.tick(kRscIo, __atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE), suspended, milli, valid);
+    // Clients can change while querying the thermal service. Remember exactly the count used for this vote.
+    seenSessions = __atomic_load_n(&gSessionCount, __ATOMIC_ACQUIRE);
+    const int rc = gDdr.tick(kRscIo, seenSessions, suspended, milli, valid);
     if (rc || before != gDdr.installed)
         say("rsc: DDR state %d rc %d step %u sessions %u hot %d valid %d", gDdr.installed, rc, gDdr.last.step,
-            sessions, gDdr.hot, valid);
+            seenSessions, gDdr.hot, valid);
 }
 
 void readDdrBcms(const uint8_t *db) {
