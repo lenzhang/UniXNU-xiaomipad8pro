@@ -9,6 +9,7 @@ no tablet and no build output are needed; run them with unittest from the reposi
 import concurrent.futures
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -46,6 +47,26 @@ def trust_bundle(modules):
         starts.append(at)
         at += len(module)
     return struct.pack(f'<{count + 1}I', count, *starts) + b''.join(modules)
+
+
+def write_images(inputs, build, payloads):
+    """Write the three IPSW images and the selected build's member pins document for them."""
+    folder = inputs / 'apple' / build
+    folder.mkdir(parents=True, exist_ok=True)
+    members = []
+    for name, component in (('OS.dmg', 'OS'), ('SystemOS.cryptex.dmg', 'Cryptex1,SystemOS'),
+                            ('App.cryptex.dmg', 'Cryptex1,AppOS')):
+        data = payloads[name]
+        (folder / name).write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        member = {'component': component, 'path': name, 'file': name, 'size': len(data), 'sha256': digest}
+        if component != 'Cryptex1,AppOS':
+            member['sha256'] = '0' * 64      # the encrypted member's outer pin; OS.dmg holds the decrypted image
+            member['decrypted'] = {'file': name, 'size': len(data), 'sha256': digest}
+        members.append(member)
+    pins = inputs.parent / f'pins-{build}.json'
+    pins.write_text(json.dumps({'schema': 1, 'ipsw': {'build': build}, 'members': members}))
+    return pins
 
 
 def super_blob(cd_blobs):
@@ -120,18 +141,54 @@ class PreflightAggregation(unittest.TestCase):
         self.assertNotIn('busybox', joined)
 
     def test_clean_macos_passes(self):
-        for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
-            path = self.inputs / 'apple/26C5035r' / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b'')
+        pins = write_images(self.inputs, '26C5035r', {name: b'' for name in
+                                                      ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg')})
         bundle = self.inputs / 'base.trustcache'
         bundle.write_bytes(trust_bundle([trust_module('a' * 40, 2)]))
         stubs = [mock.patch.object(preflight.shutil, 'which', return_value='/usr/bin/tool')]
         for stub in stubs:
             stub.start()
             self.addCleanup(stub.stop)
-        problems = preflight.check('macos', self.inputs, None, bundle, dry_run=True)
+        with mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            problems = preflight.check('macos', self.inputs, None, bundle, dry_run=True)
         self.assertEqual(problems, [])
+
+    def test_selected_build_images_pass_when_they_match_the_pins(self):
+        payloads = {'OS.dmg': b'26C91 OS', 'SystemOS.cryptex.dmg': b'26C91 SystemOS',
+                    'App.cryptex.dmg': b'26C91 App'}
+        pins = write_images(self.inputs, '26C91', payloads)
+        bundle = self.inputs / 'base.trustcache'
+        bundle.write_bytes(trust_bundle([trust_module('a' * 40, 2)]))
+        with mock.patch.object(preflight.shutil, 'which', return_value='/usr/bin/tool'), \
+                mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            self.assertEqual(preflight.apple_dir(), 'apple/26C91')
+            self.assertEqual(preflight.check('macos', self.inputs, None, bundle, dry_run=True), [])
+
+    def test_wrong_build_image_is_rejected_before_apfs_or_trust(self):
+        """Regression (REVIEW-full-capability-1227 finding 1): a valid image of another build must not
+        be combined with the selected build; the three images are checked against the selected pins."""
+        payloads = {'OS.dmg': b'26C91 OS', 'SystemOS.cryptex.dmg': b'26C91 SystemOS',
+                    'App.cryptex.dmg': b'26C91 App'}
+        pins = write_images(self.inputs, '26C91', payloads)
+        bundle = self.inputs / 'base.trustcache'
+        bundle.write_bytes(trust_bundle([trust_module('a' * 40, 2)]))
+        with mock.patch.object(preflight.shutil, 'which', return_value='/usr/bin/tool'), \
+                mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            (self.inputs / 'apple/26C91/OS.dmg').write_bytes(b'26C5035r OS')
+            problems = preflight.check('macos', self.inputs, None, bundle, dry_run=True)
+            self.assertEqual([category for category, _ in problems], ['input'])
+            self.assertIn('apple/26C91/OS.dmg', problems[0][1])
+            self.assertIn('26C91', problems[0][1])
+            self.assertIn(hashlib.sha256(b'26C5035r OS').hexdigest(), problems[0][1])
+            # Decrypted members use decrypted.sha256 (the outer pin is '0' * 64 above); App uses its plain pin.
+            (self.inputs / 'apple/26C91/SystemOS.cryptex.dmg').write_bytes(b'other SystemOS')
+            (self.inputs / 'apple/26C91/App.cryptex.dmg').write_bytes(b'other App')
+            problems = preflight.check('macos', self.inputs, None, bundle, dry_run=True)
+        joined = '\n'.join(message for _, message in problems)
+        for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
+            self.assertIn(name, joined)
+        self.assertIn(hashlib.sha256(b'other SystemOS').hexdigest(), joined)
+        self.assertIn(hashlib.sha256(b'other App').hexdigest(), joined)
 
 
 class PreflightCli(unittest.TestCase):

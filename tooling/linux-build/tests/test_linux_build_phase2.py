@@ -46,12 +46,30 @@ def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', tru
                                 unique_chip_id=unique_chip_id, trust_bundle=bundle, collection=linked)
 
 
+def write_apple_images(inputs, build='26C5035r', payloads=None):
+    """Write the three IPSW images and the selected build's member pins document for them."""
+    payloads = payloads or {name: b'x' * 64 for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg')}
+    base = inputs / 'apple' / build
+    base.mkdir(parents=True, exist_ok=True)
+    members = []
+    for name, component in (('OS.dmg', 'OS'), ('SystemOS.cryptex.dmg', 'Cryptex1,SystemOS'),
+                            ('App.cryptex.dmg', 'Cryptex1,AppOS')):
+        data = payloads[name]
+        (base / name).write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        member = {'component': component, 'path': name, 'file': name, 'size': len(data), 'sha256': digest}
+        if component != 'Cryptex1,AppOS':
+            member['sha256'] = '0' * 64      # the encrypted member's outer pin; OS.dmg holds the decrypted image
+            member['decrypted'] = {'file': name, 'size': len(data), 'sha256': digest}
+        members.append(member)
+    pins = inputs.parent / f'pins-{build}.json'
+    pins.write_text(json.dumps({'schema': 1, 'ipsw': {'build': build}, 'members': members}))
+    return pins
+
+
 def fake_ipsw_members(inputs):
     """The Apple members the apfs stage consumes (names and structure, not contents)."""
-    base = inputs / 'apple' / '26C5035r'
-    base.mkdir(parents=True, exist_ok=True)
-    for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
-        (base / name).write_bytes(b'x' * 64)
+    return write_apple_images(inputs)
 
 
 class StageGraph(unittest.TestCase):
@@ -137,8 +155,9 @@ class DryRunPlans(unittest.TestCase):
         products be validated) after the guest jobs and before assemble-root reads layout.json."""
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         s = settings(tmp, trust_bundle=False)
-        fake_ipsw_members(s.inputs)
-        steps = self.plan('apfs', s)
+        pins = fake_ipsw_members(s.inputs)
+        with mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            steps = self.plan('apfs', s)
         argv_text = [step.argv for step in steps]
         run_index = next(i for i, argv in enumerate(argv_text)
                          if any('apfs_vm.py' in str(a) for a in argv))
@@ -154,12 +173,58 @@ class DryRunPlans(unittest.TestCase):
         self.assertIn('manifest.bin', command)
 
 
+class SelectedImages(unittest.TestCase):
+    def images(self, build='26C91'):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        s = settings(tmp)
+        payloads = {'OS.dmg': b'26C91 OS', 'SystemOS.cryptex.dmg': b'26C91 SystemOS',
+                    'App.cryptex.dmg': b'26C91 App'}
+        pins = write_apple_images(s.inputs, build, payloads)
+        return s, pins, payloads
+
+    def test_matching_selected_images_plan_apfs_and_trust(self):
+        s, pins, _ = self.images()
+        with mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            build_linux.BUILDERS['apfs'](s)
+            plan = (s.output / 'apfs' / 'apfs-plan.json').read_text()
+            self.assertIn(str(s.inputs / 'apple/26C91/OS.dmg'), plan)
+            self.assertIn(str(s.inputs / 'apple/26C91/SystemOS.cryptex.dmg'), plan)
+            apfs = build_linux.apfs_artifact_specs(s)
+            self.assertIn(str(s.inputs / 'apple/26C91/SystemOS.cryptex.dmg'), apfs)
+            trust = build_linux.trust_artifact_specs(s)
+            self.assertIn(str(s.inputs / 'apple/26C91/OS.dmg'), trust)
+            self.assertIn(str(pins), build_linux.STAMP_INPUTS['apfs'](s))
+            self.assertIn(str(pins), build_linux.STAMP_INPUTS['trust'](s))
+            (s.output / 'apfs' / 'systemos.img').write_bytes(b'sys')
+            (s.output / 'apfs' / 'data.img').write_bytes(b'data')
+            build_linux.BUILDERS['trust'](s)
+            inventory = (s.output / 'trust' / 'inventory-plan.json').read_text()
+            self.assertIn(str(s.inputs / 'apple/26C91/OS.dmg'), inventory)
+
+    def test_wrong_build_image_is_rejected_before_apfs_or_trust(self):
+        """Regression (REVIEW-full-capability-1227 finding 1): each selected image is digest-checked
+        against the selected build's member pins before either stage plans."""
+        for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
+            with self.subTest(name=name):
+                s, pins, _ = self.images()
+                (s.inputs / 'apple/26C91' / name).write_bytes(b'26C5035r image')
+                (s.output / 'apfs').mkdir(parents=True, exist_ok=True)
+                (s.output / 'apfs' / 'systemos.img').write_bytes(b'sys')
+                (s.output / 'apfs' / 'data.img').write_bytes(b'data')
+                with mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+                    for stage in ('apfs', 'trust'):
+                        with self.assertRaises(build_linux.PlanError) as caught:
+                            build_linux.BUILDERS[stage](s)
+                        self.assertIn(name, str(caught.exception))
+
+
 class LiveSteps(unittest.TestCase):
     """What the first run on Linux needs beyond a plan that reads well."""
 
     def setUp(self):
         self.s = settings(self.enterContext(tempfile.TemporaryDirectory()))
-        fake_ipsw_members(self.s.inputs)
+        pins = fake_ipsw_members(self.s.inputs)
+        self.enterContext(mock.patch.dict(os.environ, {'K273_PINS': str(pins)}))
 
     def test_the_helper_tools_are_built_once(self):
         steps = build_linux.BUILDERS['apfs'](self.s)
@@ -568,13 +633,24 @@ class StampFreshness(unittest.TestCase):
         self.assertIn(str(Path('/out/trust/kernel.macho.trustcache')), esp)
         self.assertIn(str(Path('/out/adt/piano-k273.adt')), esp)
 
+    def test_selected_pins_file_and_env_are_stamp_inputs(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pins = tmp / 'pins.json'
+        pins.write_text(json.dumps({'schema': 1, 'ipsw': {'build': '26C5035r'}, 'members': []}))
+        s = build_linux.Settings(inputs=Path('/inputs'), output=Path('/out'), collection=Path('/linux/kc'))
+        with mock.patch.dict(os.environ, {'K273_PINS': str(pins)}):
+            self.assertIn(str(pins), build_linux.STAMP_INPUTS['apfs'](s))
+            self.assertIn(str(pins), build_linux.STAMP_INPUTS['trust'](s))
+            self.assertIn('K273_PINS', build_linux.stamp_env(s, 'apfs'))
+
 
 class TrustInventoryStage(unittest.TestCase):
     def make_trust_settings(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         s = settings(tmp)
-        (s.inputs / 'apple' / '26C5035r').mkdir(parents=True, exist_ok=True)
-        (s.inputs / 'apple' / '26C5035r' / 'OS.dmg').write_bytes(b'os')
+        pins = write_apple_images(s.inputs, '26C5035r',
+                                  {'OS.dmg': b'os', 'SystemOS.cryptex.dmg': b'sys', 'App.cryptex.dmg': b'app'})
+        self.enterContext(mock.patch.dict(os.environ, {'K273_PINS': str(pins)}))
         (s.output / 'apfs').mkdir(parents=True, exist_ok=True)
         (s.output / 'apfs' / 'systemos.img').write_bytes(b'sys')
         (s.output / 'apfs' / 'data.img').write_bytes(b'data')

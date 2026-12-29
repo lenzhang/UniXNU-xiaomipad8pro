@@ -16,9 +16,11 @@ download. Every problem is listed at once. The kernel's own list is tooling/pipe
 import argparse
 import ctypes
 import ctypes.util
+import hashlib
 import json
 import os
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -28,7 +30,10 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/pipeline/linux'))
 from image import image  # noqa: E402
 
-IMAGES = 'apple/26C5035r'
+# The three IPSW disk images, the pins members they must match, and what each holds.
+IMAGE_MEMBERS = (('OS.dmg', 'OS', 'the largest image, the system volume'),
+                 ('SystemOS.cryptex.dmg', 'Cryptex1,SystemOS', 'the system cryptex'),
+                 ('App.cryptex.dmg', 'Cryptex1,AppOS', 'the app cryptex'))
 GIB = 1 << 30
 # A full 27.3 root image plus RAM images and build trees plans about 40 GiB (planning estimate).
 FRESH_OUTPUT_GIB = 40
@@ -86,16 +91,62 @@ def static_busybox():
     return None
 
 
+def selected_apple():
+    """The pins of the selected macOS build (K273_PINS, or tooling/repro/pins.json)."""
+    return runpy.run_path(str(REPO / 'tooling/repro/k27-inputs.py'))['load_kc_pins']('k273')
+
+
+def selected_pins_path():
+    """The effective selected pins document (a build stamp input)."""
+    value = os.environ.get('K273_PINS')
+    path = Path(value) if value else REPO / 'tooling/repro/pins.json'
+    return path if path.is_absolute() else REPO / path
+
+
+def apple_dir():
+    """The selected build's folder of decrypted IPSW members in the inputs directory."""
+    return f"apple/{selected_apple()['ipsw']['build']}"
+
+
+def member_sha256(member):
+    """A decrypted member's own digest; an unencrypted member's file digest otherwise."""
+    return member.get('decrypted', member)['sha256']
+
+
+def image_problems(inputs, pins=None):
+    """The three disk images of the selected build, present and checked against that build's member pins."""
+    pins = selected_apple() if pins is None else pins
+    build = pins['ipsw']['build']
+    members = {member.get('component'): member for member in pins.get('members', ())}
+    problems = []
+    for name, component, what in IMAGE_MEMBERS:
+        relative = f'apple/{build}/{name}'
+        path = inputs / relative
+        if not path.is_file():
+            problems.append(('input', f'{relative} missing from {inputs}: {what} of the 27.3 IPSW (the .dmg.aea members, '
+                                      'decrypted with tooling/linux-build/apple_aea.py)'))
+            continue
+        member = members.get(component)
+        expected = member and member_sha256(member)
+        if not expected:
+            problems.append(('input', f'{relative}: the selected {build} pins have no {component} member digest'))
+            continue
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if digest != expected:
+            problems.append(('input', f'{relative} is not the {build} {component} image: sha256 {digest} differs from '
+                                      f'the selected member pin {expected}'))
+    return problems
+
+
 def apple_inputs(inputs):
-    """The three disk images of the IPSW, decrypted, that the apfs and trust stages read."""
-    return [('input', f'{IMAGES}/{name} missing from {inputs}: {what} of the 27.3 IPSW (the .dmg.aea members, decrypted with '
-             'tooling/linux-build/apple_aea.py)') for name, what in
-            (('OS.dmg', 'the largest image, the system volume'), ('SystemOS.cryptex.dmg', 'the system cryptex'),
-             ('App.cryptex.dmg', 'the app cryptex')) if not (inputs / IMAGES / name).is_file()]
+    """The three disk images of the selected IPSW, missing or not the selected build's member."""
+    return image_problems(inputs)
 
 
 def check(kind, inputs, output, trust_bundle, dry_run):
     problems = []
+    images = image_problems(inputs)
     if kind == 'linux':
         if platform.machine() != 'x86_64':
             problems.append(('host', f'x86_64 Linux is required (the build containers and the KVM helper are '
@@ -122,9 +173,8 @@ def check(kind, inputs, output, trust_bundle, dry_run):
         if not os.access('/dev/kvm', os.R_OK | os.W_OK):
             problems.append(('host', '/dev/kvm is missing or not readable and writable by this user '
                             '(APFS helper VM; enable virtualization and add the user to the kvm group)'))
-        missing = apple_inputs(inputs)
         encrypted = list(inputs.rglob('*.aea'))
-        if missing or encrypted:
+        if images or encrypted:
             try:
                 import cryptography  # noqa: F401  apple_aea.py imports it for the FCS key unwrap
             except ImportError:
@@ -155,7 +205,7 @@ def check(kind, inputs, output, trust_bundle, dry_run):
         problems.append(('host', 'the macOS dry check expects the Apple tools xip and aa; install the '
                         'full Xcode command line tools'))
 
-    problems += apple_inputs(inputs)
+    problems += images
     if trust_bundle is None:
         problems.append(('input', 'trust bundle not supplied: the 27.0.1 base bundle is a private local input; pass --trust-bundle'))
     elif not Path(trust_bundle).is_file():

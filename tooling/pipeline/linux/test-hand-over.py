@@ -66,7 +66,7 @@ collection_env = {{ KC_LINE = "k273", KC_BASE = "{self.top}/{name}/base.kc" }}
         site = self.linux
         src = site.tree('build', self.commit)
         self.build_outputs(site, src, None, None)
-        key = builds.kernel_key(src, self.commit)
+        key = builds.kernel_key(src, self.commit, self.linux)
         entry = site.cache / 'kernel' / key
         fill(entry, {'K.macho': 'kernel'})
         pipelib.write_json(entry / 'record.json', {'key': key, 'sha256': pipelib.sha256(entry / 'K.macho'), 'uuid': 'U', 'seconds': 1})
@@ -146,6 +146,68 @@ collection_env = {{ KC_LINE = "k273", KC_BASE = "{self.top}/{name}/base.kc" }}
         kernel = next((self.linux.cache / 'kernel').glob('*/K.macho'))
         with self.assertRaisesRegex(pipelib.Red, 'left no out/k27/kc-k27-native.bin'):
             lane.collect(self.linux, src, self.commit, kernel, {}, self.folder)
+
+
+class SelectedBuildKeys(unittest.TestCase):
+    """Switching the selected macOS build (K273_PINS / selected KC) must move both the kernel and the kext stamps."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.repo = self.top / 'repo'
+        inputs = [p.rstrip('/') for p in builds.KEXT_INPUTS]
+        fill(self.repo, {(p if '.' in Path(p).name else p + '/file'): p for p in inputs})
+        (self.repo / 'tooling/repro/pins.json').write_text('{"build": "26C5035r"}\n')
+        for command in (['init', '-q'], ['add', '-A'],
+                        ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'one']):
+            subprocess.run(['git', '-C', str(self.repo), *command], check=True, env=GIT_ENV)
+        self.commit = pipelib.commit_of(self.repo, 'HEAD')
+        self.pins = self.top / 'pins-26c91.json'
+        self.pins.write_text('{"build": "26C91"}\n')
+
+    def site(self, name, pins=None, kc=b'kc-default'):
+        folder = self.top / name
+        folder.mkdir(exist_ok=True)
+        kc_path = folder / 'base.kc'
+        if not kc_path.exists():
+            kc_path.write_bytes(kc)
+        env_line = f'K273_PINS = "{pins}"' if pins else ''
+        site = folder / 'site.toml'
+        site.write_text(f'''repo = "{self.repo}"
+work = "{folder}/work"
+[env]
+{env_line}
+[kernel_env]
+K273_KC = "{kc_path}"
+[collection_env]
+KC_LINE = "k273"
+KC_BASE = "{kc_path}"
+''')
+        return pipelib.Site(site)
+
+    def keys(self, site):
+        record = {'sha256': 'k' * 64}
+        return (builds.kernel_key(self.repo, self.commit, site),
+                builds.collection_key(self.repo, self.commit, record, site))
+
+    def test_default_to_26c91_stales_kernel_and_kexts(self):
+        default = self.site('default', kc=b'kc-default')
+        switched = self.site('26c91', pins=self.pins, kc=b'kc-26C91')
+        self.assertNotEqual(self.keys(default)[0], self.keys(switched)[0])
+        self.assertNotEqual(self.keys(default)[1], self.keys(switched)[1])
+
+    def test_same_path_pin_and_kc_content_changes_stale_both(self):
+        site = self.site('same', pins=self.pins, kc=b'kc-default')
+        before = self.keys(site)
+        self.pins.write_text('{"build": "26C91", "rev": 2}\n')
+        changed_pins = self.keys(site)
+        self.assertNotEqual(before[0], changed_pins[0])
+        self.assertNotEqual(before[1], changed_pins[1])
+        (self.top / 'same' / 'base.kc').write_bytes(b'kc-new')
+        changed_kc = self.keys(site)
+        self.assertNotEqual(changed_pins[0], changed_kc[0])
+        self.assertNotEqual(changed_pins[1], changed_kc[1])
 
 
 class Check(unittest.TestCase):

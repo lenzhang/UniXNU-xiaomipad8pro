@@ -171,15 +171,15 @@ def check_folder(site, src, folder):
     if differ:
         raise Red(f'the Linux computer built with other inputs: {", ".join(differ)}')
     record = json.loads((folder / 'kernel/record.json').read_text())
-    if record['key'] != kernel_key(src, made['commit']):
+    if record['key'] != kernel_key(src, made['commit'], site):
         raise Red(f"kernel {record['key']} is not the one of {made['commit'][:9]}")
     return made, record
 
 
 def take(site, folder):
     """Finish FOLDER with this Mac's half and put both halves where `build` looks for them."""
-    from builds import KEXT_INPUTS, collection_inputs, ensure_bundle, pack_collection
-    from pipelib import clone_file, digest_of, remove, run_logged, say, tree_ids
+    from builds import collection_key, ensure_bundle, pack_collection
+    from pipelib import clone_file, remove, run_logged, say
     commit = json.loads((folder / 'build.json').read_text())['commit']
     logs = site.work / 'logs-linux' / commit[:9]
     logs.mkdir(parents=True, exist_ok=True)
@@ -197,7 +197,7 @@ def take(site, folder):
                 clone_file(path, target / path.relative_to(source))
         remove(entry)
         new.replace(entry)
-        key = digest_of(*tree_ids(src, commit, [p.rstrip('/') for p in KEXT_INPUTS]), record['sha256'], *collection_inputs(site))[:24]
+        key = collection_key(src, commit, record, site)
         entry = site.cache / 'collection' / key
         new = entry.with_name(key + '.new')
         pack_collection(site, src, site.cache / 'kernel' / record['key'] / 'K.macho', record, bundle, new, logs)

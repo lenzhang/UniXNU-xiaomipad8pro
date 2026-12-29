@@ -31,14 +31,48 @@ BUNDLE_HEADERS = ('package/PianoA830', 'package/NativeGopDisplay')      # it rea
 KEXT_INPUTS = ('package/', 'tooling/k27/', 'tooling/kc/', 'configs/k27-native-kexts.txt', 'data/', 'firmware/', *KERNEL_INPUTS)
 
 
-def kernel_key(repo, commit):
-    return digest_of(*tree_ids(repo, commit, KERNEL_INPUTS))[:24]
+def selected_build_inputs(site=None, repo=None):
+    """The selected macOS build's pins document and base collection, by content digest, for the kernel and kext
+    stamps: switching builds (or changing either file at the same path) stales both."""
+    root = Path(repo or (site.repo if site is not None else '.'))
+    env = clean_env()
+    if site is not None:
+        env.update({k: str(v) for k, v in site.section('env').items()})
+        env.update({k: str(v) for k, v in site.section('kernel_env').items()})
+        env.update({k: str(v) for k, v in site.section('collection_env').items()})
+    pins = env.get('K273_PINS')
+    pin_path = Path(pins) if pins else root / 'tooling/repro/pins.json'
+    if not pin_path.is_absolute():
+        pin_path = root / pin_path
+    yield f'pins {sha256(pin_path) if pin_path.is_file() else "missing"}'
+    seen = set()
+    for name in ('K273_KC', 'KC_BASE'):
+        value = env.get(name)
+        if not value:
+            continue
+        path = Path(value)
+        if not path.is_absolute():
+            path = root / path
+        identity = str(path.resolve()) if path.exists() else str(path)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        yield f'kc {sha256(path) if path.is_file() else value}'
+
+
+def kernel_key(repo, commit, site=None):
+    return digest_of(*tree_ids(repo, commit, KERNEL_INPUTS), *selected_build_inputs(site, repo=repo))[:24]
+
+
+def collection_key(src, commit, record, site):
+    paths = [p.rstrip('/') for p in KEXT_INPUTS]
+    return digest_of(*tree_ids(src, commit, paths), record['sha256'], *collection_inputs(site))[:24]
 
 
 def ensure_kernel(site, src, commit, logs):
     """(kernel, its record) for COMMIT, checked out in SRC. Built only when no kept kernel has these inputs; the build
     root persists so build-kernel.py keeps its staged XNU and object tree and only recompiles what a patch changed."""
-    key = kernel_key(src, commit)
+    key = kernel_key(src, commit, site)
     entry = site.cache / 'kernel' / key
     record = entry / 'record.json'
     if not record.is_file():
@@ -455,8 +489,7 @@ def ensure_collection(site, commit, bundle, logs):
     """(kept collection folder, kernel record) of COMMIT: linked again only when a driver input or the kernel changed."""
     src = site.tree('build', commit)
     kernel, record = ensure_kernel(site, src, commit, logs)
-    paths = [p.rstrip('/') for p in KEXT_INPUTS]
-    key = digest_of(*tree_ids(src, commit, paths), record['sha256'], *collection_inputs(site))[:24]
+    key = collection_key(src, commit, record, site)
     entry = site.cache / 'collection' / key
     if not (entry / 'SHA256SUMS').is_file():
         seconds = lane(site, src, kernel, logs)
@@ -473,3 +506,4 @@ def collection_inputs(site):
     for name, value in sorted({**site.section('collection_env'), **site.section('inputs')}.items()):
         path = Path(value)
         yield f'{name} {sha256(path) if path.is_file() else value}'
+    yield from selected_build_inputs(site)
