@@ -59,7 +59,8 @@ MERGED_SYSCTL_MARKER = b'Piano merged boot arguments (0066 ADT tail)\0'
 READER_ABI = b'kern.piano_bootargs\0PianoBootArgs ABI 1\0'
 EFI_MAP_AUDIT = 'piano-efi-map-audit'  # DarwinBoot reads this before the kernel appends the tail.
 EFI_MAP_AUDIT_BYTES = 32768
-KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', EFI_MAP_AUDIT, PROP)
+KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage',
+        EFI_MAP_AUDIT, PROP, 'piano-version', 'piano-userland')
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 
 MERGED_READERS = {
@@ -594,6 +595,9 @@ def self_test():
     assert line == ['debug=0x14e', 'piano-reset-after=600', 'piano-reset-to=bootloader', 'native-ufs-root=1', 'piano-boot-guard=180',
                     'piano-boot-guard-ping=0', 'data-persist=0', 'piano-boot-args=ram'], line
     assert tail == ['piano-gpu=2', 'piano-audio=1', 'piano-gpu=3'], tail
+    ver_line, ver_tail = fit(['piano-version=1.0.0-rc', 'piano-userland=' + 'a' * 64, 'piano-gpu=2'], 'macos', force=True)
+    assert ver_line == ['piano-version=1.0.0-rc', 'piano-userland=' + 'a' * 64, 'piano-boot-args=macos'], ver_line
+    assert ver_tail == ['piano-gpu=2'], ver_tail
     # a long line splits by itself, and RESERVE counts
     long = ['debug=0x14e'] + [f'piano-x{i}={"y" * 40}' for i in range(30)]
     line, tail = fit(long, 'ram')

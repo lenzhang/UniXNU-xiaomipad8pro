@@ -13,7 +13,8 @@ from unittest.mock import patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
-from tooling.persist.volumes import apfs_vm, build_volumes as build, direct, installation as inst, system_disk as sd
+from tooling.adt import boot_args
+from tooling.persist.volumes import apfs_vm, boot, build_volumes as build, direct, installation as inst, system_disk as sd
 from tooling.persist.volumes.tests.checkpoint import container, tools, P
 
 
@@ -334,6 +335,30 @@ class Files(unittest.TestCase):
                 patch.object(tools, 'empty_volume', empty), patch.object(tools.grow, 'grow_container'):
             layout = sd.assemble(os_path, self.target, size, build.UUID, 'unused')
         self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
+
+    def test_daily_boot_arguments_and_fit(self):
+        args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
+        names = {boot_args.name_of(w) for w in args}
+        for absent in ('-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
+                       'union-hide-lower', 'droidvm-utc', 'sheng-gpu-addon'):
+            self.assertNotIn(absent, names)
+        for present in ('panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1', 'piano-boot-guard=180',
+                        'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100', 'piano-sleep=1',
+                        'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1', 'native-ufs-pool-only=1',
+                        'data-persist=2', 'data-store-part=macos_data', 'data-store-lba=90472434',
+                        'sheng-smp=1', 'smp=1'):
+            self.assertIn(present, args)
+        version = 'piano-version=1.0.0-rc-deadbeef'
+        userland = 'piano-userland=' + 'a' * 64
+        line, tail = boot_args.fit([version, userland, *args], 'macos')
+        line_text = ' '.join(line)
+        tail_text = ' '.join(tail)
+        self.assertLessEqual(len(line_text.encode()), 999)
+        self.assertLess(len(line_text.encode()) + 1 + len(tail_text.encode()), 4095)
+        self.assertIn(version, line)
+        self.assertIn(userland, line)
+        self.assertNotIn(version, tail)
+        self.assertNotIn(userland, tail)
         self.assertEqual([v['role'] for v in layout['main']['volumes']], [tools.ROLES[r] for r in 'SDBV'])
         with self.target.open('rb') as src:
             for offset, data in sd.gpt(size):
@@ -389,6 +414,30 @@ class Files(unittest.TestCase):
         self.assertIn('ro,vol=0', jobs[1][1])
         self.assertEqual(jobs[0][3]['ranges'], {0: (5, 25)})
         self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
+
+    def test_daily_boot_arguments_and_fit(self):
+        args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
+        names = {boot_args.name_of(w) for w in args}
+        for absent in ('-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
+                       'union-hide-lower', 'droidvm-utc', 'sheng-gpu-addon'):
+            self.assertNotIn(absent, names)
+        for present in ('panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1', 'piano-boot-guard=180',
+                        'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100', 'piano-sleep=1',
+                        'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1', 'native-ufs-pool-only=1',
+                        'data-persist=2', 'data-store-part=macos_data', 'data-store-lba=90472434',
+                        'sheng-smp=1', 'smp=1'):
+            self.assertIn(present, args)
+        version = 'piano-version=1.0.0-rc-deadbeef'
+        userland = 'piano-userland=' + 'a' * 64
+        line, tail = boot_args.fit([version, userland, *args], 'macos')
+        line_text = ' '.join(line)
+        tail_text = ' '.join(tail)
+        self.assertLessEqual(len(line_text.encode()), 999)
+        self.assertLess(len(line_text.encode()) + 1 + len(tail_text.encode()), 4095)
+        self.assertIn(version, line)
+        self.assertIn(userland, line)
+        self.assertNotIn(version, tail)
+        self.assertNotIn(userland, tail)
 
 
 if __name__ == '__main__':
