@@ -4,6 +4,7 @@
 // round (PianoUsbHost asks for the release, the thread parks; host mode; the core back in device mode, the reclaim, the takeover).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_handoff_host.cpp -o /tmp/usb_handoff_host && /tmp/usb_handoff_host
 #include "UsbHandoff.h"
+#include "../include/PianoDriverDefaults.h"
 #include <cstdio>
 
 using namespace pianousb;
@@ -70,9 +71,19 @@ static void testReleaseCancellation()
   CHECK(state == kHoDevice);
 }
 
+static void testInstalledDefaults()
+{
+  // Default installed boot-args: level 4 (port owner on), USB level 2, no explicit handoff/smmu/back. The shared identity
+  // bank (2) is the default whenever handoff is on, independent of the old piano-usbhost-handoff selector.
+  CHECK(pianoboot::kDefaultUsbHostLevel == 4 && pianoboot::kDefaultUsbLevel == 2);
+  CHECK(pianousb::defaultSmmu(true) == 2);
+  CHECK(pianousb::defaultSmmu(false) == 1);
+}
+
 int main()
 {
   testReleaseCancellation();
+  testInstalledDefaults();
   // The table.
   CHECK(handoffDecide(kHoDevice, kAskRelease) == HandoffDo::release);
   CHECK(handoffDecide(kHoStarting, kAskRelease) == HandoffDo::nothing);   // the takeover is not through: ask again later

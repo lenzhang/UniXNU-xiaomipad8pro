@@ -21,6 +21,10 @@
 namespace pianousb {
 
 constexpr const char *kHandoffFunction = "piano-usb-handoff";
+// piano-usb-smmu's default: the shared S1 identity bank when the device controller can be handed over (piano-usb-handoff,
+// default 1); the bypass bank only when nothing borrows. The port's owner needs no level or old handoff selector (the
+// installed line carries neither piano-usbhost-handoff nor piano-usb-smmu).
+constexpr uint32_t defaultSmmu(bool handoff) { return handoff ? 2u : 1u; }
 enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
 constexpr uint32_t kReleaseInFlight = 4; // private worker token, never a platform request
 enum HandoffState : uint32_t {

@@ -28,8 +28,8 @@ DSP ── port notification, UCSI status ──> PianoPower ──> PianoUsbHos
 | Isochronous completion? | PianoXhciHost slot 395 hands interrupter 0's work on (`data/usb-xhci/README.md`). |
 | VBUS? | The DSP's firmware sources it. This driver writes nothing to the charger. |
 
-Boot arguments: `piano-usbhost` (0 leaves the driver out). `piano-usbhost-handoff`, `piano-usb-handoff` and `piano-usb-smmu` still select
-PianoDwc3's side of the hand-off and its map; their defaults are the working ones. The levels, survey, loan timer, strict gate, source lease and
+Boot arguments: `piano-usbhost` (0 leaves the driver out). `piano-usb-handoff` and `piano-usb-smmu` select PianoDwc3's side of
+the hand-off and its map; their defaults are the working ones. Nothing reads `piano-usbhost-handoff` any more. The levels, survey, loan timer, strict gate, source lease and
 the `machdep.piano_usbc` host switches of the sections below are gone.
 
 What it leaves for a report: `ioreg -rc PianoUsbHost` shows `piano-usbhost-port` and `piano-usbhost-last-loan`.

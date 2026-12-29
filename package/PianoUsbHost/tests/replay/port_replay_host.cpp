@@ -162,6 +162,28 @@ void unplugInTransfer()
   backToGadget();
 }
 
+// The installed line on the tablet: level 4 (piano-usbhost absent, default 4), USB level 2, no explicit handoff, smmu or back,
+// and the old piano-usbhost-* selectors that the port's one owner no longer reads. A UFP peripheral still gets host mode and
+// the Mac (DFP) still comes back to PianoDwc3.
+void installedDefaults()
+{
+  gBootArgs = {{"piano-usbhost-a2", 1}, {"piano-usbhost-qmp-init", 1}, {"piano-usbhost-repeater", 1},
+               {"piano-usbhost-sinkhost", 1}, {"piano-usbhost-strict-gate", 1}, {"piano-usbhost-teardown-v2", 1}};
+  boot();
+  gPlugged.device = true;
+  CHECK(gPower.notify(kMuxUsb3, 0));
+  gPower.status(true, kUfp, kUsb, kWeSource);
+  CHECK(sim::until(hosting, 5000) && says("we source") && says("host"));
+  unplug();
+  backToGadget();
+  // The Mac: DFP, we sink, USB flag; the controller stays PianoDwc3's (no host session on a computer).
+  CHECK(gPower.notify(kMuxUsb3, 0));
+  gPower.status(true, kDfp, kUsb, kDockPowers);
+  IOSleep(1500);
+  CHECK(gadget() && !PianoXhciHost::live);
+  gPower.status(false);
+}
+
 // A stack that keeps its devices: the controller is taken from it, the gadget runs, and no session starts on the old one's nub.
 void stackHangs()
 {
@@ -292,7 +314,8 @@ const struct {
   const char *name;
   void (*run)();
 } kScenarios[] = {{"dock", dockNormal}, {"dock, reverse", dockReverse}, {"busy gadget", busyGadget}, {"role swap", roleSwap},
-                  {"lane change", laneChange}, {"unplug in a transfer", unplugInTransfer}, {"stack hangs", stackHangs},
+                  {"lane change", laneChange}, {"unplug in a transfer", unplugInTransfer},
+                  {"installed default args", installedDefaults}, {"stack hangs", stackHangs},
                   {"sleep and wake", sleepAndWake}, {"sleep during a start", sleepDuringStart}, {"interrupt 0", interruptZero},
                   {"slow Apple start", slowStart}, {"switch fails", switchFails}, {"plugged at boot", pluggedAtBoot}};
 
