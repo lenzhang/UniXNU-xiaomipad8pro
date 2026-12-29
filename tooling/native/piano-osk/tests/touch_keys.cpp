@@ -27,16 +27,37 @@ static void testFingers() {
     for (const auto &screen : screens) {
         const float w = screen[0], h = touch_height(w, screen[1]);
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-            const TouchRect r = touch_rect(key, w, h);
+            const TouchRect r = touch_rect(key, kTouchWhole, w, h);
             assert(r.w * mm >= 9 && r.h * mm >= 9);
             // The forms of a letter, as many as have room: on the keyboard, over the letter's row, side by side.
             if (kTouchKeys[key].mac == kTouchNoCode || kTouchKeys[key].row == 0) continue;
-            assert(touch_form_room(key) >= 8);
-            for (unsigned count = 2; count <= touch_form_room(key); ++count)
+            assert(touch_form_room(key, kTouchWhole) >= 8);
+            for (unsigned count = 2; count <= touch_form_room(key, kTouchWhole); ++count)
                 for (unsigned form = 0; form < count; ++form) {
-                    const TouchRect f = touch_form_rect(key, form, count, w, h), first = touch_form_rect(key, 0, count, w, h);
+                    const TouchRect f = touch_form_rect(key, form, count, kTouchWhole, w, h);
+                    const TouchRect first = touch_form_rect(key, 0, count, kTouchWhole, w, h);
                     assert(f.x >= -0.01f && f.x + f.w <= w + 0.01f && f.y >= -0.01f && std::fabs(f.y + f.h - r.y) < 0.01f);
                     assert(f.w * mm >= 9 && f.h * mm >= 9 && std::fabs(std::fabs(f.x - first.x) - form * f.w) < 0.01f && first.x == r.x);
+                }
+        }
+    }
+    // Split landscape halves on the 1600 x 1068 panel: square keys >= 9 mm, and every letter's forms stay inside its half.
+    const float tall = 1068.f, splitH = touch_height(tall, tall);
+    for (const TouchPart part : {kTouchLeftHalf, kTouchRightHalf}) {
+        const float partW = tall * kTouchPartQuarters[part] / kTouchRowQuarters;
+        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+            const TouchRect r = touch_rect(key, part, partW, splitH);
+            if (!r.w) continue;
+            assert(r.w * mm >= 9 && r.h * mm >= 9);
+            if (kTouchKeys[key].mac == kTouchNoCode || kTouchKeys[key].row == 0) continue;
+            const unsigned room = touch_form_room(key, part);
+            assert(room >= 4);
+            for (unsigned count = 2; count <= room; ++count)
+                for (unsigned form = 0; form < count; ++form) {
+                    const TouchRect f = touch_form_rect(key, form, count, part, partW, splitH);
+                    const TouchRect first = touch_form_rect(key, 0, count, part, partW, splitH);
+                    assert(f.x >= -0.01f && f.x + f.w <= partW + 0.01f && f.y >= -0.01f && std::fabs(f.y + f.h - r.y) < 0.01f);
+                    assert(f.w * mm >= 9 && std::fabs(std::fabs(f.x - first.x) - form * f.w) < 0.01f && std::fabs(first.x - r.x) < 0.01f);
                 }
         }
     }
@@ -62,19 +83,55 @@ static void testLayout() {
         if (w < screen[1]) assert(std::fabs(h / kTouchRows - w * 4 / kTouchRowQuarters) < 0.01f);
         double area = 0;
         for (unsigned a = 0; a < kTouchKeyCount; ++a) {
-            const TouchRect r = touch_rect(a, w, h);
+            const TouchRect r = touch_rect(a, kTouchWhole, w, h);
             assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= w + 0.01f && r.y + r.h <= h + 0.01f);
             area += double(r.w) * r.h;
-            assert(touch_hit(r.x + r.w / 2, r.y + r.h / 2, w, h) == a);
+            assert(touch_hit(r.x + r.w / 2, r.y + r.h / 2, kTouchWhole, w, h) == a);
             for (unsigned b = 0; b < a; ++b) {
-                const TouchRect o = touch_rect(b, w, h);
+                const TouchRect o = touch_rect(b, kTouchWhole, w, h);
                 assert(r.x + 0.01f >= o.x + o.w || o.x + 0.01f >= r.x + r.w || r.y + 0.01f >= o.y + o.h || o.y + 0.01f >= r.y + r.h);
             }
         }
         // As much as the keyboard and no overlap: no gap either.
         assert(std::fabs(area / (double(w) * h) - 1) < 1e-4);
-        assert(touch_hit(-1, h / 2, w, h) == kTouchKeyCount && touch_hit(w / 2, h, w, h) == kTouchKeyCount);
+        assert(touch_hit(-1, h / 2, kTouchWhole, w, h) == kTouchKeyCount && touch_hit(w / 2, h, kTouchWhole, w, h) == kTouchKeyCount);
     }
+}
+
+// The halves have every key of the whole between them and only the space bar twice, each as large as every other.
+static void testHalves() {
+    const float cell = 1240.f / kTouchRowQuarters, h = touch_height(1240, 1240);
+    assert(h == 400);
+    unsigned both = 0;
+    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+        const TouchRect whole = touch_rect(key, kTouchWhole, 1240, h);
+        float width = 0;
+        unsigned parts = 0;
+        for (const TouchPart part : {kTouchLeftHalf, kTouchRightHalf}) {
+            const float w = cell * kTouchPartQuarters[part];
+            const TouchRect r = touch_rect(key, part, w, h);
+            if (!r.w) continue;
+            ++parts;
+            width += r.w;
+            assert(r.x > -0.01f && r.x + r.w < w + 0.01f && r.y == whole.y && r.h == whole.h);
+            assert(touch_hit(r.x + r.w / 2, r.y + r.h / 2, part, w, h) == key);
+        }
+        assert(std::fabs(width - whole.w) < 0.01f);
+        both += parts == 2;
+        assert(parts == 1 || (parts == 2 && kTouchKeys[key].usage == kTouchSpace));
+    }
+    assert(both == 1);
+    // Left and right edges are straight, the inner ones follow the keys: past them is nothing.
+    const float left = cell * kTouchPartQuarters[kTouchLeftHalf], right = cell * kTouchPartQuarters[kTouchRightHalf];
+    const unsigned leftOf[] = {0x23, 0x17, 0x0a, 0x05, kTouchSpace}, rightOf[] = {0x24, 0x1c, 0x0b, 0x11, kTouchSpace};
+    for (unsigned row = 0; row < kTouchRows; ++row) {
+        const float y = h * (row + 0.5f) / kTouchRows;
+        assert(kTouchKeys[touch_hit(0, y, kTouchLeftHalf, left, h)].row == row);
+        assert(kTouchKeys[touch_hit(right - 1, y, kTouchRightHalf, right, h)].row == row);
+        assert(touch_hit(cell * kTouchCut[row] - 1, y, kTouchLeftHalf, left, h) == keyOf(leftOf[row]));
+        assert(touch_hit(cell * (kTouchCut[row] - kTouchPartStart[kTouchRightHalf]) + 1, y, kTouchRightHalf, right, h) == keyOf(rightOf[row]));
+    }
+    assert(touch_hit(left - 1, h * 0.3f, kTouchLeftHalf, left, h) == kTouchKeyCount);
 }
 
 // The input bits the descriptor declares, and a usage in them at the place the report has it.
@@ -168,9 +225,11 @@ static void testTappedModifiers() {
     h.tap(kA);
     assert(h.idle());
 
-    // Tapped again: not for the next key.
+    // Tapped again: not for the next key, and an application that counts presses sees two.
+    h.sent.clear();
     h.tap(kShift), h.tap(kShift);
-    assert(h.idle());
+    assert(h.idle() && h.sent.size() == 4);
+    for (unsigned i = 0; i < 4; ++i) assert(h.sent[i].modifiers == (i % 2 ? 0 : 2));
     // A tapped one that is then held belongs to the finger.
     h.tap(kShift), h.down(kShift), h.tap(kA), h.tap(kB);
     assert(h.has(kShift));
@@ -218,6 +277,19 @@ static void testRelease() {
     assert(touch_up(&h.state, keyOf(kA), true).count == 0 && touch_up(&h.state, keyOf(kShift), true).count == 0 && h.idle());
 }
 
+static void testShortcut() {
+    TouchReport out[4];
+    touch_shortcut(0x0a, 0x20, out);   // Shift, Command and 3
+    Hands h;
+    for (const TouchReport &report : out) {
+        h.state.now = report;
+        h.take({{report}, 1});
+        assert(h.has(0x20) == (&report == &out[1]));
+        assert((h.has(kShift) && h.has(kCommand)) == (&report != &out[3]));
+    }
+    assert(h.idle());
+}
+
 // What the system types from the reports: the keys that go down, each with the modifiers of that moment.
 struct Typist {
     TouchHands hands = {};
@@ -238,7 +310,7 @@ struct Typist {
     }
     void down(unsigned usage, bool holds = false) { take(touch_press(&hands, keyOf(usage), 800, 400, holds || usage == kTouchSpace)); }
     void up(unsigned usage, bool tapped = true, const TouchStroke *s = nullptr, unsigned n = 0) { take(touch_lift(&hands, keyOf(usage), tapped, s, n)); }
-    void move(unsigned usage, float x, float y) { take(touch_move(&hands, keyOf(usage), x, y, 1600, 427)); }
+    void move(unsigned usage, float x, float y) { take(touch_move(&hands, keyOf(usage), kTouchWhole, x, y, 1600, 427)); }
     std::vector<unsigned> all() { std::vector<unsigned> t; t.swap(typed); return t; }
     bool idle() const { const TouchReport none = {}; return !memcmp(&last, &none, sizeof(none)); }
 };
@@ -298,7 +370,7 @@ static void testForms() {
     assert(t.all() == Text({e}) && t.hands.kind == TOUCH_NO_HOLD);
     // The finger goes to the third form; the letter goes and the form comes, though shift was tapped for the letter.
     t.down(kShift), t.up(kShift), t.down(e, true), t.take(touch_held(&t.hands, 5));
-    const TouchRect third = touch_form_rect(keyOf(e), 2, 5, 1600, 427);
+    const TouchRect third = touch_form_rect(keyOf(e), 2, 5, kTouchWhole, 1600, 427);
     t.move(e, third.x + 1, third.y + 1);
     assert(t.hands.chosen == 2);
     t.move(e, 1599, 0);
@@ -345,12 +417,14 @@ static void testTenFingers() {
 
 int main() {
     testLayout();
+    testHalves();
     testFingers();
     testDescriptor();
     testKeys();
     testTappedModifiers();
     testHeldModifiers();
     testRelease();
+    testShortcut();
     testSpace();
     testCursor();
     testForms();

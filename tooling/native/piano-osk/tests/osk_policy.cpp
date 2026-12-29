@@ -246,9 +246,9 @@ static void testPenFocus() {
     assert(a < kTouchKeyCount);
     for (float w : {1600.f, 1068.f}) {
         const float h = touch_height(w, w == 1600 ? 1068 : 1600);
-        const TouchRect r = touch_rect(a, w, h);
+        const TouchRect r = touch_rect(a, kTouchWhole, w, h);
         const float x = r.x + r.w / 2, y = r.y + r.h / 2;
-        assert(touch_hit(x, y, w, h) == a);
+        assert(touch_hit(x, y, kTouchWhole, w, h) == a);
         const TouchQueue down = touch_press(&hands, a, x, y, true);
         assert(down.count == 1 && down.report[0].keys[0] == (1u << 4));
 

@@ -75,6 +75,7 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     BOOL capsLit, dark;
     CGFloat scale;
     NSSize arranged;
+    TouchPart arrangedPart;
     Cap look[kTouchKeyCount];
     id capPictures[CapCount];
     NSMutableDictionary<NSString *, id> *legendPictures;
@@ -82,6 +83,7 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
+    arrangedPart = (TouchPart)-1;
     fingers = [NSMutableDictionary new];
     texts = upperTexts = @[];
     self.wantsLayer = YES;
@@ -177,7 +179,9 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (NSRect)capOf:(unsigned)key grown:(BOOL)grown {
-    const NSRect cell = [self place:touch_rect(key, (float)NSWidth(self.bounds), (float)NSHeight(self.bounds))];
+    const TouchRect r = touch_rect(key, _part, (float)NSWidth(self.bounds), (float)NSHeight(self.bounds));
+    if (!r.w) return NSZeroRect;
+    const NSRect cell = [self place:r];
     const CGFloat gap = round(self.row * (grown ? 0.015 : 0.05) * scale) / scale;
     return NSInsetRect(cell, gap, gap);
 }
@@ -192,11 +196,21 @@ static Paint ink(Cap look, BOOL dark) {
 - (void)putCap:(unsigned)key {
     look[key] = [self lookOf:key];
     const BOOL letterDown = look[key] == CapLetterDown;
-    [self put:look[key] in:cap[key] over:[self capOf:key grown:letterDown]];
+    const NSRect place = [self capOf:key grown:letterDown];
+    if (NSIsEmptyRect(place)) {
+        cap[key].contents = nil;
+        return;
+    }
+    [self put:look[key] in:cap[key] over:place];
 }
 
 - (void)writeLegend:(unsigned)key {
     const NSRect place = [self capOf:key grown:NO];
+    if (NSIsEmptyRect(place)) {
+        legend[key].contents = nil;
+        upper[key].contents = nil;
+        return;
+    }
     const Paint paint = ink(look[key], dark);
     const CGFloat row = self.row;
     NSString *text = key < texts.count && kTouchKeys[key].usage != kTouchSpace ? texts[key] : @"";
@@ -204,9 +218,9 @@ static Paint ink(Cap look, BOOL dark) {
     if (touch_is_symbol(key)) {
         [self write:[self pictureOf:text symbol:YES size:row * 0.24 ink:paint] in:legend[key] over:place across:0.5 up:0.5];
     } else if (kTouchKeys[key].name) {
-        const TouchRect r = touch_rect(key, (float)NSWidth(self.bounds), 1);
+        const TouchRect whole = touch_rect(key, kTouchWhole, 1, 1);
         [self write:[self pictureOf:text symbol:NO size:row * 0.2 ink:paint] in:legend[key]
-               over:NSInsetRect(place, row * 0.12, row * 0.07) across:r.x + r.w / 2 < NSWidth(self.bounds) / 2 ? 0 : 1 up:0];
+               over:NSInsetRect(place, row * 0.12, row * 0.07) across:whole.x + whole.w / 2 < 0.5f ? 0 : 1 up:0];
     } else {
         const BOOL both = above.length > 0;
         Paint faint = paint;
@@ -230,8 +244,8 @@ static Paint ink(Cap look, BOOL dark) {
     const CGFloat nowScale = self.window ? self.window.backingScaleFactor : 2;
     const BOOL nowDark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
         isEqual:NSAppearanceNameDarkAqua];
-    if (legendPictures && nowScale == scale && nowDark == dark && NSEqualSizes(arranged, self.bounds.size)) return;
-    scale = nowScale, dark = nowDark, arranged = self.bounds.size;
+    if (legendPictures && nowScale == scale && nowDark == dark && NSEqualSizes(arranged, self.bounds.size) && arrangedPart == _part) return;
+    scale = nowScale, dark = nowDark, arranged = self.bounds.size, arrangedPart = _part;
     legendPictures = [NSMutableDictionary new];
     for (unsigned i = 0; i < CapCount; ++i) capPictures[i] = nil;
     if (NSIsEmptyRect(self.bounds)) return;
@@ -241,6 +255,12 @@ static Paint ink(Cap look, BOOL dark) {
         for (unsigned key = 0; key < kTouchKeyCount; ++key) [self putCap:key], [self writeLegend:key];
         [self putForms];
     }];
+}
+
+- (void)setPart:(TouchPart)part {
+    if (_part == part) return;
+    _part = part;
+    [self arrange];
 }
 
 - (void)setFrameSize:(NSSize)size {
@@ -296,14 +316,15 @@ static Paint ink(Cap look, BOOL dark) {
     forms.sublayers = nil;
     if (!formTexts || !arranged.width) return;
     const float width = (float)NSWidth(self.bounds), height = (float)NSHeight(self.bounds);
+    if (!touch_rect(shown.key, _part, width, height).w) return;
     const unsigned count = (unsigned)formTexts.count;
     NSRect all = NSZeroRect;
-    for (unsigned i = 0; i < count; ++i) all = NSUnionRect(all, [self place:touch_form_rect(shown.key, i, count, width, height)]);
+    for (unsigned i = 0; i < count; ++i) all = NSUnionRect(all, [self place:touch_form_rect(shown.key, i, count, _part, width, height)]);
     CALayer *bubble = [CALayer layer];
     [self put:CapForms in:bubble over:all];
     [forms addSublayer:bubble];
     for (unsigned i = 0; i < count; ++i) {
-        const NSRect place = [self place:touch_form_rect(shown.key, i, count, width, height)];
+        const NSRect place = [self place:touch_form_rect(shown.key, i, count, _part, width, height)];
         const Cap which = i == shown.chosen ? CapChosen : CapForms;
         if (which == CapChosen) {
             CALayer *under = [CALayer layer];
@@ -337,16 +358,16 @@ static Paint ink(Cap look, BOOL dark) {
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     if (self.deaf) return;
     const NSSize size = self.bounds.size;
-    const unsigned key = touch_hit((float)p.x, (float)p.y, (float)size.width, (float)size.height);
+    const unsigned key = touch_hit((float)p.x, (float)p.y, _part, (float)size.width, (float)size.height);
     [self lift:finger at:time];
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
-    [self.hands press:key point:p at:time];
+    [self.hands press:key on:self point:p at:time];
 }
 
 - (void)move:(id<NSCopying>)finger point:(NSPoint)p {
     NSNumber *key = fingers[finger];
-    if (key && shown.kind != TOUCH_NO_HOLD && key.unsignedIntValue == shown.key) [self.hands move:shown.key point:p];
+    if (key && shown.kind != TOUCH_NO_HOLD && key.unsignedIntValue == shown.key) [self.hands move:shown.key on:self point:p];
 }
 
 // One event can carry a finger that lifts and one that lands, and then comes twice.
@@ -384,11 +405,12 @@ NSPanel *touchPanel(TouchBoard *board) {
     // Borderless and without activation: it can never be the key window, the text keeps the focus.
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                  backing:NSBackingStoreBuffered defer:YES];
+                                                  backing:NSBackingStoreBuffered defer:NO];
     panel.level = kCGAssistiveTechHighWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
     panel.hidesOnDeactivate = NO;
+    panel.canBecomeVisibleWithoutLogin = YES;
     panel.animationBehavior = NSWindowAnimationBehaviorNone;
     panel.opaque = NO;
     panel.hasShadow = NO;

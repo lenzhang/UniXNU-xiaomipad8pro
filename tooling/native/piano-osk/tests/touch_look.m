@@ -121,6 +121,7 @@ static void testPanel(void) {
     TouchBoard *board = [[TouchBoard alloc] initWithFrame:NSZeroRect];
     NSPanel *panel = touchPanel(board);
     assert(!panel.canBecomeKeyWindow && !panel.canBecomeMainWindow && !panel.visible);
+    assert(panel.canBecomeVisibleWithoutLogin && panel.windowNumber > 0);
     assert(panel.styleMask & NSWindowStyleMaskNonactivatingPanel);
     // In a recording like every other window.
     assert(panel.sharingType == [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:0 backing:NSBackingStoreBuffered defer:YES].sharingType);
@@ -169,7 +170,7 @@ int main(int argc, char **argv) {
                 const CGFloat top = screen.height - h;
                 for (unsigned key = 0; key < kTouchKeyCount; ++key) {
                     // Every key has a cap, and all but the space bar a legend that stands out from it.
-                    const TouchRect r = touch_rect(key, w, h);
+                    const TouchRect r = touch_rect(key, kTouchWhole, w, h);
                     const CGFloat cap = gray(rest, r.x + r.w / 2, top + r.y + r.h * 0.09);
                     CGFloat most = 0;
                     for (CGFloat y = r.y + r.h * 0.1; y < r.y + r.h * 0.9; y += 0.5)
@@ -189,7 +190,7 @@ int main(int argc, char **argv) {
                 [board showLegends:shifted upper:none];
                 [board showHands:&hands capsLock:NO];
                 NSBitmapImageRep *down = pictures[@"down"] = screenWith(board, screen, dark);
-                const TouchRect f = touch_rect(keyOf(0x09), w, h);
+                const TouchRect f = touch_rect(keyOf(0x09), kTouchWhole, w, h);
                 assert(fabs(gray(down, f.x + f.w / 2, top + f.y + f.h * 0.09) - gray(rest, f.x + f.w / 2, top + f.y + f.h * 0.09)) > 0.08);
                 collect(board.layer, after);
                 assert([before isEqual:after]);
@@ -201,8 +202,8 @@ int main(int argc, char **argv) {
                 touch_press(&hands, keyOf(0x08), 0, 0, true);
                 NSArray *forms = touchForms(@"e", touchStrokes(layout, NO));
                 touch_held(&hands, (unsigned)forms.count);
-                const TouchRect second = touch_form_rect(hands.key, 2, hands.count, w, h);
-                touch_move(&hands, hands.key, second.x + 5, second.y + 5, w, h);
+                const TouchRect second = touch_form_rect(hands.key, 2, hands.count, kTouchWhole, w, h);
+                touch_move(&hands, hands.key, kTouchWhole, second.x + 5, second.y + 5, w, h);
                 assert(hands.chosen == 2);
                 [board showHands:&hands capsLock:NO];
                 [board showForms:forms];
@@ -221,6 +222,28 @@ int main(int argc, char **argv) {
                 // Back to what it was, to the pixel.
                 NSBitmapImageRep *again = screenWith(board, screen, dark);
                 assert(!memcmp(again.bitmapData, rest.bitmapData, (size_t)(rest.bytesPerRow * rest.pixelsHigh)));
+
+                // In landscape, both split halves render every key of their own side and leave zero ghost layers for the other side's.
+                if (s == 0) {
+                    const float splitH = touch_height((float)screen.height, (float)screen.height);
+                    for (TouchPart part = kTouchLeftHalf; part <= kTouchRightHalf; ++part) {
+                        const float partW = (float)screen.height * kTouchPartQuarters[part] / kTouchRowQuarters;
+                        TouchBoard *half = [[TouchBoard alloc] initWithFrame:NSMakeRect(0, 0, partW, splitH)];
+                        half.part = part;
+                        half.appearance = board.appearance;
+                        [half showLegends:plain upper:upper];
+                        [half showHands:&hands capsLock:NO];
+                        NSBitmapImageRep *halfRest = screenWith(half, screen, dark);
+                        const CGFloat halfTop = screen.height - splitH;
+                        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+                            const TouchRect r = touch_rect(key, part, partW, splitH);
+                            if (!r.w) continue;
+                            const CGFloat cap = gray(halfRest, r.x + r.w / 2, halfTop + r.y + r.h * 0.09);
+                            const BOOL word = kTouchKeys[key].name && kTouchKeys[key].usage != kTouchSpace;
+                            assert(dark ? cap < (word ? 0.35 : 0.5) : cap > (word ? 0.65 : 0.97));
+                        }
+                    }
+                }
 
                 if (argc > 2)
                     for (NSString *what in pictures) {

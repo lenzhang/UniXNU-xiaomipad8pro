@@ -37,11 +37,26 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 @implementation NoServer
 - (instancetype)initWithName:(NSString *)name bundleIdentifier:(NSString *)identifier { (void)name, (void)identifier; return [self init]; }
 @end
+static NSMutableDictionary<NSString *, NSNumber *> *hostDefaults;
+@interface NoDefaults : NSObject
++ (instancetype)standardUserDefaults;
+- (BOOL)boolForKey:(NSString *)key;
+- (void)setBool:(BOOL)value forKey:(NSString *)key;
+@end
+@implementation NoDefaults
++ (instancetype)standardUserDefaults { return [self new]; }
+- (BOOL)boolForKey:(NSString *)key { return [hostDefaults[key] boolValue]; }
+- (void)setBool:(BOOL)value forKey:(NSString *)key {
+    if (!hostDefaults) hostDefaults = [NSMutableDictionary new];
+    hostDefaults[key] = @(value);
+}
+@end
 static BOOL hostLocked;
 static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(hostLocked)}); }
 #define CGSessionCopyCurrentDictionary copySession
 #define NSStatusBar NoBar
 #define IMKServer NoServer
+#define NSUserDefaults NoDefaults
 #define addBackgroundTouchMonitorWithHandler noMonitorWithHandler
 #define main keyboardMain
 #pragma clang diagnostic push
@@ -57,12 +72,20 @@ static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessio
 + (id)noMonitorWithHandler:(void (^)(void))handler { (void)handler; return nil; }
 @end
 
-static BOOL onScreen;
+static BOOL onScreen, rightOnScreen;
+static NSPanel *rightPanelRef;
 @interface NotedPanel : NSPanel
 @end
 @implementation NotedPanel
-- (void)orderFrontRegardless { onScreen = YES; }
-- (void)orderOut:(id)sender { (void)sender; onScreen = NO; }
+- (void)orderFrontRegardless {
+    if (self == rightPanelRef) rightOnScreen = YES;
+    else onScreen = YES;
+}
+- (void)orderOut:(id)sender {
+    (void)sender;
+    if (self == rightPanelRef) rightOnScreen = NO;
+    else onScreen = NO;
+}
 - (void)setFrame:(NSRect)frame display:(BOOL)display { (void)display; [super setFrame:frame display:NO]; }
 @end
 
@@ -76,14 +99,20 @@ static BOOL onScreen;
 - (TouchHands *)handsNow;
 - (NSArray<NSString *> *)formsNow;
 - (NSPanel *)window;
+- (NSArray<NSPanel *> *)allWindows;
 - (TouchBoard *)board;
+- (NSArray<TouchBoard *> *)allBoards;
+- (BOOL)isSplit;
 @end
 @implementation Keyboard (Test)
 - (void)useLayout:(NSData *)now composes:(BOOL)does { layout = now, composes = does, strokes = nil; [self relabel]; }
 - (TouchHands *)handsNow { return &hands; }
 - (NSArray<NSString *> *)formsNow { return forms; }
-- (NSPanel *)window { return panel; }
-- (TouchBoard *)board { return keys; }
+- (NSPanel *)window { return panels[0]; }
+- (NSArray<NSPanel *> *)allWindows { return panels; }
+- (TouchBoard *)board { return boards[0]; }
+- (NSArray<TouchBoard *> *)allBoards { return boards; }
+- (BOOL)isSplit { return split; }
 @end
 
 static unsigned keyOf(unsigned usage) {
@@ -114,12 +143,14 @@ static NSString *typed(NSData *layout) {
     return text;
 }
 
-// A finger on the window, where the key is.
-static void touch(Keyboard *k, NSString *finger, unsigned key) {
-    const NSSize size = k.board.bounds.size;
-    const TouchRect r = touch_rect(key, (float)size.width, (float)size.height);
-    [k.board press:finger point:NSMakePoint(r.x + r.w / 2, r.y + r.h / 2) at:20];
+// A finger on a board, where the key is.
+static void touchOn(TouchBoard *board, NSString *finger, unsigned key) {
+    const NSSize size = board.bounds.size;
+    const TouchRect r = touch_rect(key, board.part, (float)size.width, (float)size.height);
+    assert(r.w > 0);
+    [board press:finger point:NSMakePoint(r.x + r.w / 2, r.y + r.h / 2) at:20];
 }
+static void touch(Keyboard *k, NSString *finger, unsigned key) { touchOn(k.board, finger, key); }
 static BOOL idle(Keyboard *k) { return !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)); }
 static BOOL slides(Keyboard *k) { return [k.board.superview.layer animationForKey:@"slide"] != nil; }
 
@@ -137,7 +168,8 @@ static void testAway(Keyboard *k, NSData *abc) {
     void (^const tell)(NSNotificationName) = ^(NSNotificationName name) { [workspace postNotificationName:name object:NSWorkspace.sharedWorkspace]; };
     void (^const go[])(void) = {^{ [k lock]; }, ^{ tell(NSWorkspaceWillSleepNotification); }, ^{ tell(NSWorkspaceSessionDidResignActiveNotification); }};
     void (^const back[])(void) = {^{ [k unlock]; }, ^{ tell(NSWorkspaceDidWakeNotification); }, ^{ tell(NSWorkspaceSessionDidBecomeActiveNotification); }};
-    object_setClass(k.window, NotedPanel.class);
+    rightPanelRef = k.allWindows[1];
+    for (NSPanel *p in k.allWindows) object_setClass(p, NotedPanel.class);
     [k toggle];
     for (int way = 0; way < 3; ++way) {
         for (int down = 0; down < 2; ++down) {
@@ -192,6 +224,29 @@ static void testAway(Keyboard *k, NSData *abc) {
     }
 }
 
+static void testSplit(Keyboard *k, NSData *abc) {
+    const unsigned hide = keyOf(kTouchHide), a = keyOf(0x04), n = keyOf(0x11), space = keyOf(kTouchSpace);
+    assert(onScreen && !rightOnScreen && !k.isSplit && k.allBoards[0].part == kTouchWhole);
+    // Holding the hide key splits the keyboard into two halves and remembers the preference.
+    touchOn(k.allBoards[0], @"thumb", hide);
+    [k.allBoards[0] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];
+    assert(k.isSplit && [hostDefaults[@"split"] boolValue]);
+    if (NSScreen.screens.firstObject.frame.size.width > NSScreen.screens.firstObject.frame.size.height) {
+        assert(onScreen && rightOnScreen);
+        assert(k.allBoards[0].part == kTouchLeftHalf && k.allBoards[1].part == kTouchRightHalf);
+        assert(NSMaxX(k.allWindows[0].frame) < NSMinX(k.allWindows[1].frame));
+        touchOn(k.allBoards[0], @"left", a), [k.allBoards[0] lift:@"left" at:20.05];
+        touchOn(k.allBoards[1], @"right", n), [k.allBoards[1] lift:@"right" at:20.05];
+        touchOn(k.allBoards[1], @"space", space), [k.allBoards[1] lift:@"space" at:20.05];
+        assert([typed(abc) isEqual:@"an "]);
+        // Holding the hide key on the right half joins the keyboard back into one window.
+        touchOn(k.allBoards[1], @"thumb", hide);
+        [k.allBoards[1] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];
+        assert(!k.isSplit && ![hostDefaults[@"split"] boolValue]);
+        assert(onScreen && !rightOnScreen && k.allBoards[0].part == kTouchWhole);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -206,45 +261,46 @@ int main(void) {
         assert(holdDelay() < NSEvent.keyRepeatDelay || NSEvent.keyRepeatDelay < 0.19);
         const unsigned e = keyOf(0x08), a = keyOf(0x04), b = keyOf(0x05), shift = keyOf(0xe1), space = keyOf(kTouchSpace);
 
-        [k press:a point:NSZeroPoint at:1], [k lift:a at:1.05];
-        [k press:space point:NSZeroPoint at:1.1], [k press:b point:NSZeroPoint at:1.15], [k lift:space at:1.2], [k lift:b at:1.25];
+        [k press:a on:k.board point:NSZeroPoint at:1], [k lift:a at:1.05];
+        [k press:space on:k.board point:NSZeroPoint at:1.1], [k press:b on:k.board point:NSZeroPoint at:1.15], [k lift:space at:1.2], [k lift:b at:1.25];
         assert([typed(abc) isEqual:@"a b"]);
         pass(hold);
         assert(k.handsNow->kind == TOUCH_NO_HOLD && !sent.count);
 
         // Shift tapped, then an E held: its forms are capitals. The finger goes to the third.
-        [k press:shift point:NSZeroPoint at:2], [k lift:shift at:2.05], [k press:e point:NSZeroPoint at:2.1];
+        [k press:shift on:k.board point:NSZeroPoint at:2], [k lift:shift at:2.05], [k press:e on:k.board point:NSZeroPoint at:2.1];
         pass(hold);
         assert([k.formsNow isEqual:(@[@"E", @"È", @"É", @"Ê", @"Ë"])]);
-        const TouchRect third = touch_form_rect(e, 2, 5, 1600, 427);
-        [k move:e point:NSMakePoint(third.x + 5, third.y + 5)], [k lift:e at:3];
+        const TouchRect third = touch_form_rect(e, 2, 5, kTouchWhole, 1600, 427);
+        [k move:e on:k.board point:NSMakePoint(third.x + 5, third.y + 5)], [k lift:e at:3];
         assert([typed(abc) isEqual:@"E<É"] && !k.formsNow && k.handsNow->kind == TOUCH_NO_HOLD);
         // A letter without forms stays down, to repeat.
-        [k press:b point:NSZeroPoint at:4];
+        [k press:b on:k.board point:NSZeroPoint at:4];
         pass(hold);
         assert(k.handsNow->state.now.keys[0] && !k.formsNow);
         [k lift:b at:5];
         assert([typed(abc) isEqual:@"b"]);
         // With Pinyin a held e is the input method's.
         [k useLayout:abc composes:YES];
-        [k press:e point:NSZeroPoint at:6];
+        [k press:e on:k.board point:NSZeroPoint at:6];
         pass(hold);
         assert(!k.formsNow && k.handsNow->state.fingers[e]);
         [k lift:e at:7];
         assert([typed(abc) isEqual:@"e"]);
         // The space bar held: the cursor, two to the left, and no space.
-        [k press:space point:NSMakePoint(800, 400) at:8];
+        [k press:space on:k.board point:NSMakePoint(800, 400) at:8];
         pass(hold);
-        [k move:space point:NSMakePoint(800 - 427.0 / 5 / 7 * 2.5, 400)], [k lift:space at:9];
+        [k move:space on:k.board point:NSMakePoint(800 - 427.0 / 5 / 7 * 2.5, 400)], [k lift:space at:9];
         assert([typed(abc) isEqual:@"(("]);
         // Sleep, a lock or a change of session while a key is held: it lifts, and the wait does nothing more.
         [k useLayout:abc composes:NO];
-        [k press:e point:NSZeroPoint at:10], [k letGo];
+        [k press:e on:k.board point:NSZeroPoint at:10], [k letGo];
         pass(hold);
         assert([typed(abc) isEqual:@"e"] && !k.formsNow && !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)));
         [k lift:e at:11];
         assert(!sent.count && !k.window.visible);
         testAway(k, abc);
+        testSplit(k, abc);
         puts("touch keyboard PASS");
     }
     return 0;

@@ -66,8 +66,11 @@ static Keyboard *keyboard;
     NSDictionary<NSString *, NSData *> *strokes;  // made when a letter is first held
 
     NSStatusItem *item;
-    NSPanel *panel;
-    TouchBoard *keys;
+    // The whole keyboard or its left half, and the right half.
+    NSArray<NSPanel *> *panels;
+    NSArray<TouchBoard *> *boards;
+    TouchBoard *heldBoard;
+    BOOL split;  // wanted; in portrait it is whole all the same
     BOOL shown, atTop;
 
     TouchFocus focus;  // its client is the controller
@@ -77,9 +80,13 @@ static Keyboard *keyboard;
 - (instancetype)init {
     self = [super init];
     [self publish];
-    keys = [[TouchBoard alloc] initWithFrame:NSZeroRect];
-    keys.hands = self;
-    panel = touchPanel(keys);
+    TouchBoard *left = [[TouchBoard alloc] initWithFrame:NSZeroRect];
+    TouchBoard *right = [[TouchBoard alloc] initWithFrame:NSZeroRect];
+    left.hands = right.hands = self;
+    right.part = kTouchRightHalf;
+    boards = @[left, right];
+    panels = @[touchPanel(left), touchPanel(right)];
+    split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
 
     NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -150,9 +157,10 @@ static Keyboard *keyboard;
         IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&out.report[i], sizeof(TouchReport));
 }
 
-- (void)press:(unsigned)key point:(NSPoint)p at:(NSTimeInterval)time {
+- (void)press:(unsigned)key on:(TouchBoard *)board point:(NSPoint)p at:(NSTimeInterval)time {
     since[key] = time;
     if (kTouchKeys[key].usage == kTouchHide) return;
+    heldBoard = board;
     const uint8_t before = hands.state.now.modifiers;
     // An input method has a use of its own for a letter that is held, and no accents.
     const BOOL holdable = kTouchKeys[key].usage == kTouchSpace || (!composes && kTouchKeys[key].mac != kTouchNoCode && !(before & 0xdd));
@@ -170,28 +178,35 @@ static Keyboard *keyboard;
     const uint8_t before = hands.state.now.modifiers;
     if (!strokes) strokes = touchStrokes(layout, capsLock);
     NSArray *all = touchForms(letter, strokes);
-    const unsigned room = touch_form_room(hands.key);
+    TouchBoard *board = heldBoard ?: boards[0];
+    const unsigned room = touch_form_room(hands.key, board.part);
     if (all.count > room) all = [all subarrayWithRange:NSMakeRange(0, room)];
     [self send:touch_held(&hands, (unsigned)all.count)];
     forms = hands.kind == TOUCH_ALTERNATES ? all : nil;
     [self showFrom:before];
 }
 
-- (void)move:(unsigned)key point:(NSPoint)p {
+- (void)move:(unsigned)key on:(TouchBoard *)board point:(NSPoint)p {
     const unsigned before = hands.chosen;
-    [self send:touch_move(&hands, key, (float)p.x, (float)p.y, (float)keys.bounds.size.width, (float)keys.bounds.size.height)];
-    if (hands.kind == TOUCH_ALTERNATES && hands.chosen != before) [keys showHands:&hands capsLock:capsLock];
+    [self send:touch_move(&hands, key, board.part, (float)p.x, (float)p.y, (float)board.bounds.size.width, (float)board.bounds.size.height)];
+    if (hands.kind == TOUCH_ALTERNATES && hands.chosen != before) [board showHands:&hands capsLock:capsLock];
 }
 
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
     const NSTimeInterval held = time - since[key];
+    // The time after which AppKit's press gesture takes a press for more than a click.
+    const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (kTouchKeys[key].usage == kTouchHide) {
-        focus.choice = TOUCH_LOWER;
+        if (tapped) {
+            focus.choice = TOUCH_LOWER;
+        } else {
+            split = !split;
+            [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+            [self letGo];
+        }
         [self settleAfter:0];
         return;
     }
-    // The time after which AppKit's press gesture takes a press for more than a click.
-    const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (kTouchKeys[key].usage == kTouchCapsLock && held < kCapsLockHold)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kCapsLockHold - held) * NSEC_PER_SEC)), dispatch_get_main_queue(),
                        ^{ [self up:key tapped:tapped]; });
@@ -208,16 +223,21 @@ static Keyboard *keyboard;
 
 - (void)letGo {
     const uint8_t before = hands.state.now.modifiers;
-    [keys forgetFingers];
+    for (TouchBoard *board in boards) [board forgetFingers];
     [self send:touch_let_go(&hands)];
     [self showFrom:before];
 }
 
 - (void)showFrom:(uint8_t)modifiers {
     if (modifiers != hands.state.now.modifiers) [self relabel];
-    [keys showHands:&hands capsLock:capsLock];
-    if (hands.kind != TOUCH_ALTERNATES && forms) forms = nil, [keys showForms:nil];
-    else if (hands.kind == TOUCH_ALTERNATES) [keys showForms:forms];
+    for (TouchBoard *board in boards) [board showHands:&hands capsLock:capsLock];
+    if (hands.kind != TOUCH_ALTERNATES && forms) {
+        forms = nil;
+        for (TouchBoard *board in boards) [board showForms:nil];
+    } else if (hands.kind == TOUCH_ALTERNATES) {
+        TouchBoard *active = heldBoard ?: boards[0];
+        for (TouchBoard *board in boards) [board showForms:board == active ? forms : nil];
+    }
 }
 
 - (void)sourceChanged {
@@ -234,8 +254,11 @@ static Keyboard *keyboard;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
     const UInt32 with = (down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0);
     legends = touchLegends(layout, with | (capsLock ? alphaLock : 0));
-    [keys showLegends:legends upper:touchUpperLegends(layout, with)];
-    [keys showHands:&hands capsLock:capsLock];
+    NSArray<NSString *> *upper = touchUpperLegends(layout, with);
+    for (TouchBoard *board in boards) {
+        [board showLegends:legends upper:upper];
+        [board showHands:&hands capsLock:capsLock];
+    }
 }
 
 #pragma mark Coming and going
@@ -284,7 +307,7 @@ static Keyboard *keyboard;
 // The window stands above the lock screen: it goes at once and not with a slide, and takes no touch from here on.
 - (void)leaveDesktop:(enum TouchAway)why {
     focus.away |= why;
-    keys.deaf = YES;
+    for (TouchBoard *board in boards) board.deaf = YES;
     [self takeAway];
 }
 
@@ -292,7 +315,7 @@ static Keyboard *keyboard;
     focus.away &= ~(unsigned)why;
     // The screen may have locked meanwhile, and the word of that come after this one.
     if (why != TOUCH_LOCKED && screenIsLocked()) focus.away |= TOUCH_LOCKED;
-    keys.deaf = focus.away != 0;
+    for (TouchBoard *board in boards) board.deaf = focus.away != 0;
     [self settleAfter:0];
 }
 
@@ -305,8 +328,10 @@ static Keyboard *keyboard;
 
 - (void)takeAway {
     shown = NO;
-    [panel orderOut:nil];
-    [keys.superview.layer removeAnimationForKey:@"slide"];
+    for (TouchBoard *board in boards) {
+        [board.window orderOut:nil];
+        [board.superview.layer removeAnimationForKey:@"slide"];
+    }
     [self letGo];
 }
 
@@ -322,30 +347,43 @@ static Keyboard *keyboard;
     const BOOL raise = screen && touch_is_up(&focus);
     if (raise) {
         NSRect place = screen.frame;
-        place.size.height = touch_height((float)place.size.width, (float)place.size.height);
+        const CGFloat across = place.size.width, tall = place.size.height;
+        const BOOL halves = split && across > tall;
+        place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
         // A caret may have no width, and then intersects nothing.
         atTop = !NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place);
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
-        [panel setFrame:place display:YES];
+        boards[0].part = halves ? kTouchLeftHalf : kTouchWhole;
+        boards[1].part = kTouchRightHalf;
+        if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
+        [panels[0] setFrame:place display:YES];
+        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+        place.origin.x = NSMaxX(screen.frame) - place.size.width;
+        [panels[1] setFrame:place display:YES];
+        if (shown && !halves) [panels[1] orderOut:nil];
+        else if (shown) [panels[1] orderFrontRegardless];
     }
     if (raise == shown) return;
     shown = raise;
 
-    CALayer *layer = keys.superview.layer;  // the backdrop with its keys
-    const CGFloat below = layer.superlayer.contentsAreFlipped ? panel.frame.size.height : -panel.frame.size.height;
-    const CGFloat away = atTop ? -below : below;
-    CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
-    slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
-    slide.toValue = @(shown ? 0 : away);
-    slide.duration = kSlide;
-    slide.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.8 :0.3 :1];
-    slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
-    slide.fillMode = kCAFillModeBoth;
-    slide.removedOnCompletion = shown;
-    slide.delegate = self;
-    [layer addAnimation:slide forKey:@"slide"];
-    // Before the slide is there, the window would show the keyboard already up.
-    if (shown) [panel orderFrontRegardless];
+    for (TouchBoard *board in boards) {
+        CALayer *layer = board.superview.layer;  // the backdrop with its keys
+        const CGFloat height = board.window.frame.size.height;
+        const CGFloat below = layer.superlayer.contentsAreFlipped ? height : -height;
+        const CGFloat away = atTop ? -below : below;
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
+        slide.toValue = @(shown ? 0 : away);
+        slide.duration = kSlide;
+        slide.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.8 :0.3 :1];
+        slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
+        slide.fillMode = kCAFillModeBoth;
+        slide.removedOnCompletion = shown;
+        slide.delegate = self;
+        [layer addAnimation:slide forKey:@"slide"];
+        // Before the slide is there, the window would show the keyboard already up.
+        if (shown && (board == boards[0] || boards[0].part == kTouchLeftHalf)) [board.window orderFrontRegardless];
+    }
 }
 
 - (void)animationDidStop:(CAAnimation *)slide finished:(BOOL)finished {
@@ -356,7 +394,8 @@ static Keyboard *keyboard;
 }
 @end
 
-// Where the running keyboard has its keys, in points from the top left corner of the main display, for a test to touch them.
+// Where the running keyboard has its keys, in points from the top left corner of the main display, for a test to touch them. The
+// halves are two windows.
 static int printLayout(void) {
     CGDirectDisplayID displays[8];
     uint32_t count = 0;
@@ -369,21 +408,25 @@ static int printLayout(void) {
     }
     NSData *layout = touchCurrentLayout();
     NSArray *plain = touchLegends(layout, 0), *shifted = touchLegends(layout, shiftKey);
+    unsigned found = 0;
+    CGRect at[2] = {CGRectZero, CGRectZero};
     for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
         const pid_t owner = [window[(__bridge id)kCGWindowOwnerPID] intValue];
-        if ([window[(__bridge id)kCGWindowLayer] intValue] != kCGAssistiveTechHighWindowLevel ||
-            ![[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier isEqual:@TOUCH_KEYBOARD_ID])
-            continue;
-        CGRect at = CGRectZero;
-        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at);
-        printf("keyboard %g %g %g %g\n", at.origin.x, at.origin.y, at.size.width, at.size.height);
+        if (found < 2 && [window[(__bridge id)kCGWindowLayer] intValue] == kCGAssistiveTechHighWindowLevel &&
+            [[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier isEqual:@TOUCH_KEYBOARD_ID])
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at[found++]);
+    }
+    for (unsigned i = 0; i < found; ++i) {
+        const TouchPart part = found == 1 ? kTouchWhole : at[i].origin.x < at[1 - i].origin.x ? kTouchLeftHalf : kTouchRightHalf;
+        printf("keyboard %g %g %g %g\n", at[i].origin.x, at[i].origin.y, at[i].size.width, at[i].size.height);
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-            const TouchRect r = touch_rect(key, (float)at.size.width, (float)at.size.height);
-            printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at.origin.x + r.x + r.w / 2, at.origin.y + r.y + r.h / 2,
+            const TouchRect r = touch_rect(key, part, (float)at[i].size.width, (float)at[i].size.height);
+            if (!r.w) continue;
+            printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at[i].origin.x + r.x + r.w / 2, at[i].origin.y + r.y + r.h / 2,
                    [plain[key] UTF8String], [shifted[key] UTF8String]);
         }
-        return 0;
     }
+    if (found) return 0;
     puts("keyboard hidden");
     return 1;
 }

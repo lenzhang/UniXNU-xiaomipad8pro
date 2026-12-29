@@ -78,31 +78,36 @@ static inline unsigned touch_before(unsigned key) {
     return before;
 }
 
-// How many forms have room to one side of the letter, itself among them: eight at least.
-static inline unsigned touch_form_room(unsigned key) {
-    const unsigned right = (kTouchRowQuarters - touch_before(key)) / 4, left = (touch_before(key) + 4) / 4;
+// How many forms have room to one side of the letter inside PART, itself among them.
+static inline unsigned touch_form_room(unsigned key, TouchPart part) {
+    const unsigned start = kTouchPartStart[part], span = kTouchPartQuarters[part];
+    const unsigned before = touch_before(key) >= start ? touch_before(key) - start : 0;
+    const unsigned right = before <= span ? (span - before) / 4 : 0, left = (before + 4) / 4;
     return right > left ? right : left;
 }
 
 // The forms stand in the row above the letter, each as wide as a letter key, the letter over itself and the others to the side where
 // there is room.
-static inline TouchRect touch_form_rect(unsigned key, unsigned form, unsigned count, float width, float height) {
-    TouchRect r = touch_rect(key, width, height);
-    const float cell = width * 4 / kTouchRowQuarters;
-    const bool right = touch_before(key) + 4 * count <= kTouchRowQuarters;
+static inline TouchRect touch_form_rect(unsigned key, unsigned form, unsigned count, TouchPart part, float width, float height) {
+    TouchRect r = touch_rect(key, part, width, height);
+    const unsigned start = kTouchPartStart[part], span = kTouchPartQuarters[part];
+    const unsigned before = touch_before(key) >= start ? touch_before(key) - start : 0;
+    const float cell = width * 4 / span;
+    const bool right = before + 4 * count <= span;
     r.x += right ? cell * form : -cell * form;
     r.y -= r.h;
     r.w = cell;
     return r;
 }
 
-static inline TouchQueue touch_move(TouchHands *h, unsigned key, float x, float y, float width, float height) {
+static inline TouchQueue touch_move(TouchHands *h, unsigned key, TouchPart part, float x, float y, float width, float height) {
     TouchQueue q = {{{0, 0, {0}}}, 0};
     if (h->kind == TOUCH_NO_HOLD || key != h->key) return q;
     if (h->kind == TOUCH_WAITS) {
         h->x = x, h->y = y;
     } else if (h->kind == TOUCH_ALTERNATES) {
-        const TouchRect first = touch_form_rect(key, 0, h->count, width, height), next = touch_form_rect(key, 1, h->count, width, height);
+        const TouchRect first = touch_form_rect(key, 0, h->count, part, width, height);
+        const TouchRect next = touch_form_rect(key, 1, h->count, part, width, height);
         const float along = next.x > first.x ? x - first.x : first.x + first.w - x;
         const int form = along < 0 ? 0 : (int)(along / first.w);
         h->chosen = form < (int)h->count ? (unsigned)form : h->count - 1;

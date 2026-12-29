@@ -15,7 +15,7 @@ xcrun clang "${flags[@]}" -fobjc-arc touch_layout.m -framework Carbon -framework
 "$out/touch_layout"
 xcrun clang "${flags[@]}" -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' touch_keyboard.m ../TouchBoard.m \
   -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$out/touch_keyboard"
-if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|OBJC_CLASS_\$_(NSStatusBar|IMKServer)$'; then
+if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|OBJC_CLASS_\$_(NSStatusBar|IMKServer|NSUserDefaults)$'; then
   echo 'FAIL: the keyboard test reaches the real system' >&2; exit 1
 fi
 "$out/touch_keyboard" &
@@ -96,6 +96,7 @@ fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q
 fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'
 fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 0}}' '{{kTouchSpace, 0}}'
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
+fault 'a modifier tapped twice sends no second press' TouchKeys.h 'touch_set(s, &s->now.modifiers, modifier, false, &out);' ''
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'
 fault 'a refused switch taken for done' piano-osk.m 'return applied;' 'return true;'
 fault 'the tries do not end' piano-osk.m 'if (gTries) --gTries;' ''
@@ -114,10 +115,11 @@ fault 'wake HID devices stay open on the lit unlocked desktop' piano-osk.m 'retu
 fault 'a touch leaves a power assertion behind' piano-osk.m 'IOPMAssertionRelease(assertion);' '(void)assertion;'
 fault 'the cover not looked at on waking' piano-osk.m 'refreshCoverAttached();
     drainHid' 'drainHid'
-fault 'touches taken while the lock screen comes' TouchKeyboard.m 'keys.deaf = YES;' ''
-fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'keys.deaf = YES;
-    [self takeAway];' 'keys.deaf = YES; [self letGo]; [self settleAfter:0];'
+fault 'touches taken while the lock screen comes' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;' ''
+fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;
+    [self takeAway];' 'for (TouchBoard *board in boards) board.deaf = YES; [self letGo]; [self settleAfter:0];'
 fault 'up on waking, before the word of the lock' TouchKeyboard.m 'why != TOUCH_LOCKED && screenIsLocked()' 'false'
+fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
 finish
 echo "$count of $count found"
 

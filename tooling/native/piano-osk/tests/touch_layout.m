@@ -77,7 +77,7 @@ int main(void) {
                         type(text, layout, capsLock, &last, &dead, touch_lift(&h, key, true, NULL, 0));
                         assert(([text isEqual:[NSString stringWithFormat:@"x%@%@", forms[form], touchText(layout, key, capsLock ? alphaLock : 0, NULL)]]));
                         assert(!memcmp(&last, &(TouchReport){0}, sizeof(last)));
-                        assert(forms.count <= touch_form_room(key));
+                        assert(forms.count <= touch_form_room(key, kTouchWhole));
                     }
                 }
             }

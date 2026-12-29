@@ -4,14 +4,17 @@
 #import <AppKit/AppKit.h>
 #include "TouchHands.h"
 
+@class TouchBoard;
+
 @protocol TouchBoardKeys
-- (void)press:(unsigned)key point:(NSPoint)point at:(NSTimeInterval)time;
-- (void)move:(unsigned)key point:(NSPoint)point;
+- (void)press:(unsigned)key on:(TouchBoard *)board point:(NSPoint)point at:(NSTimeInterval)time;
+- (void)move:(unsigned)key on:(TouchBoard *)board point:(NSPoint)point;
 - (void)lift:(unsigned)key at:(NSTimeInterval)time;
 @end
 
 @interface TouchBoard : NSView
 @property (weak) id<TouchBoardKeys> hands;
+@property (nonatomic) TouchPart part;
 @property BOOL deaf;  // no finger that comes down is taken
 // UPPER: a second legend above the first, empty for none.
 - (void)showLegends:(NSArray<NSString *> *)legends upper:(NSArray<NSString *> *)upper;
