@@ -54,7 +54,6 @@ typedef struct {
     uint64_t call_hints[32];
 } mock_vm_map_t;
 
-static int piano_mmap_large_align = 1;
 static uint32_t piano_mmap_large_align_hits = 0;
 
 static int
@@ -198,8 +197,7 @@ sim_mmap_anon(mock_vm_map_t *user_map, vm_map_offset_t *addr_inout,
 #ifndef K27_MMAP_ALIGN_UNPATCHED
     mach_vm_offset_t align_mask = anywhere_mask;
     const vm_map_offset_t orig_user_addr = user_addr;
-    if (piano_mmap_large_align != 0 &&
-        (flags & MAP_FIXED) == 0 &&
+    if ((flags & MAP_FIXED) == 0 &&
         !is_32bit_va &&
         prot == VM_PROT_NONE &&
         is_64bit_proc &&
@@ -284,7 +282,6 @@ test_chromium_electron_oilpan_sequence(void)
 {
     mock_vm_map_t m;
     map_seed_typical_macos_process(&m);
-    piano_mmap_large_align = 1;
     uint32_t hits_before = piano_mmap_large_align_hits;
 
     /*
@@ -326,7 +323,6 @@ test_chromium_electron_oilpan_sequence(void)
 static void
 test_power_of_two_sweep(void)
 {
-    piano_mmap_large_align = 1;
     uint64_t sizes[] = {
         MIB(256), MIB(512), GIB(1), GIB(2), GIB(4), GIB(8),
         GIB(16), GIB(32), GIB(64), GIB(128)
@@ -346,7 +342,6 @@ test_power_of_two_sweep(void)
 static void
 test_guard_padded_and_oversized(void)
 {
-    piano_mmap_large_align = 1;
     struct {
         uint64_t size;
         uint64_t expected_align;
@@ -375,7 +370,6 @@ test_impossible_oversize_termination(void)
 {
     mock_vm_map_t m;
     map_seed_typical_macos_process(&m);
-    piano_mmap_large_align = 1;
     uint32_t hits_before = piano_mmap_large_align_hits;
 
     uint64_t addr = 0x0000100000000000ULL;
@@ -400,8 +394,6 @@ test_impossible_oversize_termination(void)
 static void
 test_fragmentation_halving_and_stock_16k_floor(void)
 {
-    piano_mmap_large_align = 1;
-
     /* Case A: Block every 32 GiB boundary so no 32G-aligned 32G hole exists,
      * leaving [48 GiB, 80 GiB) free (16G-aligned, 32 GiB wide). */
     mock_vm_map_t m;
@@ -437,10 +429,9 @@ test_fragmentation_halving_and_stock_16k_floor(void)
 }
 
 static void
-test_exclusions_and_killswitch(void)
+test_exclusions(void)
 {
     mock_vm_map_t m;
-    piano_mmap_large_align = 1;
     uint32_t hits_before = piano_mmap_large_align_hits;
 
     /* 1. MAP_FIXED untouched */
@@ -487,17 +478,8 @@ test_exclusions_and_killswitch(void)
     assert(kr == KERN_SUCCESS && addr == GIB(14));
     assert(m.call_count == 1 && m.call_masks[0] == MASK_16K);
 
-    /* 7. Kill-switch debug.piano_mmap_large_align=0 reverts immediately. */
-    piano_mmap_large_align = 0;
-    map_seed_typical_macos_process(&m);
-    addr = 0x0000100000000000ULL;
-    kr = sim_mmap_anon(&m, &addr, GIB(32), VM_PROT_NONE, MAP_ANON, false, true);
-    assert(kr == KERN_SUCCESS && addr == GIB(14)); /* Unaligned 14 GiB, exact stock behavior */
-    assert(m.call_count == 2 && m.call_masks[0] == MASK_16K && m.call_masks[1] == MASK_16K);
-
     assert(piano_mmap_large_align_hits == hits_before);
-    piano_mmap_large_align = 1;
-    printf("[PASS] T6 Exclusions (MAP_FIXED/RW/file/<256M/non-pow2/32bit) & kill-switch=0\n");
+    printf("[PASS] T6 Exclusions (MAP_FIXED/RW/file/<256M/non-pow2/32bit)\n");
 }
 
 static void
@@ -509,7 +491,6 @@ test_overflow_safety(void)
 
     mock_vm_map_t m;
     map_seed_typical_macos_process(&m);
-    piano_mmap_large_align = 1;
     uint32_t hits_before = piano_mmap_large_align_hits;
 
     /* A huge power-of-two size takes the capped-alignment path, then terminates. */
@@ -555,7 +536,7 @@ main(void)
     test_guard_padded_and_oversized();
     test_impossible_oversize_termination();
     test_fragmentation_halving_and_stock_16k_floor();
-    test_exclusions_and_killswitch();
+    test_exclusions();
     test_overflow_safety();
     printf("ALL K27 0210 MMAP ALIGNMENT HOST TESTS PASSED (7 groups)!\n");
     return 0;

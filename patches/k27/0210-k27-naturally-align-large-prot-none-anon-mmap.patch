@@ -10,8 +10,8 @@ callers reserve twice the size and trim it, exhausting the 448 GiB VA space.
 Align non-fixed 64-bit PROT_NONE anonymous mappings of at least 256 MiB to
 the largest power-of-two divisor of their size, capped at 128 GiB. A bounded
 halving fallback returns to anywhere_mask, so fragmentation cannot introduce
-a false ENOMEM. debug.piano_mmap_large_align (default 1) is the runtime
-rollback; debug.piano_mmap_large_align_hits counts aligned placements.
+a false ENOMEM. The alignment is always on; debug.piano_mmap_large_align_hits
+counts aligned placements.
 
 Adapted from sqlsec/Snapdragon-Hackintosh PR #124, file 0047, at
 5b9550c9cf16b5802c860c9fe8bde666c0acac55 (MIT; see NOTICE.md).
@@ -27,7 +27,7 @@ diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
 
  #include <sys/syscall.h>
  #include <sys/kdebug.h>
-@@ -136,6 +137,34 @@
+@@ -136,6 +137,30 @@
  #endif
  #include <os/overflow.h>
 
@@ -49,11 +49,7 @@ diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
 +#define K27_MMAP_LARGE_ALIGN_MIN        (1ULL << 28)    /* 256 MiB */
 +#define K27_MMAP_LARGE_ALIGN_MAX        (1ULL << 37)    /* 128 GiB */
 +
-+static int piano_mmap_large_align = 1;
 +static uint32_t piano_mmap_large_align_hits = 0;
-+SYSCTL_INT(_debug, OID_AUTO, piano_mmap_large_align,
-+    CTLFLAG_RW | CTLFLAG_LOCKED, &piano_mmap_large_align, 0,
-+    "Naturally align large PROT_NONE anonymous mmaps on 39-bit arm64 VA");
 +SYSCTL_UINT(_debug, OID_AUTO, piano_mmap_large_align_hits,
 +    CTLFLAG_RD | CTLFLAG_LOCKED, &piano_mmap_large_align_hits, 0,
 +    "Count of large PROT_NONE anonymous mmaps placed with natural alignment");
@@ -62,15 +58,14 @@ diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
  /*
   * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
   * from dyld_priv.h. Basically, we attempt to draw the line of: "was this code
-@@ -811,11 +840,33 @@
+@@ -811,11 +836,32 @@
  			maxprot |= VM_PROT_READ;
  		}
  #endif  /* radar 3777787 */
 +#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
 +		mach_vm_offset_t align_mask = anywhere_mask;
 +		const vm_map_offset_t orig_user_addr = user_addr;
-+		if (piano_mmap_large_align != 0 &&
-+		    (flags & MAP_FIXED) == 0 &&
++		if ((flags & MAP_FIXED) == 0 &&
 +		    !vmk_flags.vmkf_32bit_map_va &&
 +		    prot == VM_PROT_NONE &&
 +		    proc_is64bit(p) &&
@@ -97,7 +92,7 @@ diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
  		    IPC_PORT_NULL, 0, FALSE,
  		    prot, maxprot,
  		    (flags & MAP_SHARED) ?
-@@ -831,6 +882,25 @@
+@@ -831,6 +877,25 @@
  			user_addr = vm_map_page_size(user_map);
  			goto map_anon_retry;
  		}
