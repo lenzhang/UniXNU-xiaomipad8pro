@@ -1,4 +1,7 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline
+# 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, tools/install.py (adapted workflow).
 """Offline install and OS replacement on an exclusively held Piano store window.
 
 All addresses in the APFS code and bundle are window-relative. Only Window
