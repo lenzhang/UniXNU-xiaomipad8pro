@@ -12,6 +12,8 @@
 # the battery check, 0062 / 0082's timer unchanged when first or alone) the same way;
 # k27 0186 changes 0061's header: the cover wakes also when it closed after the suspend began, and ends the keyboard as a source.
 # k27 0204 (piano_llcc_slices.h: the system cache's slices, their order and the windows a guest may touch) the same way.
+# k27 0212 (piano_progress_handoff.h: the kernel progress meter latches at the value userland read, so the boot bar cannot
+# step back across the kernel -> WindowServer handoff) the same way, under osfmk/console/.
 # k27 0140 (piano_cpuidle_gate_policy.h: piano-cpuidle's PSCI states only after the secondary CPUs' bring-up: level 0 until two
 # checks after launchd find all CPUs up. At 30 s warn and keep waiting. 0182 and 0183 add the prime and OSI policy.
 # k27 0150 (piano_cpuidle_wake_policy.h: CPU_SUSPEND's wake guard: the gate before the SMC, the virtual-timer ceiling, the burst
@@ -24,7 +26,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/piano-pm.XXXXXX")
 trap 'rm -rf -- "$T"' EXIT
 S=$D/tooling/k27/piano-pm
 for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_policy \
-    test_piano_sleep_sched_policy test_piano_cpuidle_gate_policy test_piano_cpuidle_wake_policy test_piano_cpuidle_prime_policy test_piano_llcc_slices; do
+    test_piano_sleep_sched_policy test_piano_cpuidle_gate_policy test_piano_cpuidle_wake_policy test_piano_cpuidle_prime_policy \
+    test_piano_llcc_slices test_piano_progress_handoff; do
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -I "$S" "$S/$t.c" -o "$T/$t"
   "$T/$t"
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$S" \
@@ -40,6 +43,8 @@ for pair in 0061,0062:piano_pm_policy.h 0064,0206,0207:piano_s2idle_policy.h 008
   if [ "${pair#*:}" = piano_pm_policy.h ]; then patches+=("$D"/patches/k27/0186-*.patch "$D"/patches/k27/0205-*.patch); fi   # after 0061 and 0062
   python3 "$D/tooling/k27/check-policy-header.py" "osfmk/arm64/${pair#*:}" "$S/${pair#*:}" "${patches[@]}"
 done
+python3 "$D/tooling/k27/check-policy-header.py" osfmk/console/piano_progress_handoff.h "$S/piano_progress_handoff.h" \
+    "$D"/patches/k27/0212-*.patch
 python3 -I "$D/tooling/k27/check-cpuidle-gate-patch.py" "$D"/patches/k27/0140-*.patch
 python3 -I "$D/tooling/k27/check-cpuidle-wake-patch.py" "$D"/patches/k27/0150-*.patch
 python3 -I "$D/tooling/k27/check-cpuidle-ceiling-patch.py" "$D"/patches/k27/0162-*.patch

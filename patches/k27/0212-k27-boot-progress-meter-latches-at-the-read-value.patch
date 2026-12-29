@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 02:20:00 +0800
+Subject: [PATCH] k27 0212: the boot progress meter latches at the value userland read
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+XNU's kernel progress meter (vc_progressmeter, osfmk/console/video_console.c) is
+time-driven and keeps advancing until WindowServer's first frame disables the
+console. Installer Progress and loginwindow read kern.progressmeter (XNU's
+sysctl_progressmeter) once at startup as their starting percentage:
+LoginProgress -[startingPercentage] computes value * (1 / 1024) * 100 and lays
+its stages over the remaining range. Their sample is therefore older than the
+meter's handoff value: measured on pad1 Boot 1 (2026-12-28, W-257), the bar was
+at 7 % when they read it and at 27 % when WindowServer's first frame replaced
+the kernel meter at kernel +5 s, so the userspace bar started 7 % and the
+visible bar stepped back once from 27 % to 7 %, then ran to 100 %.
+
+sysctl_progressmeter's read now calls vc_progressmeter_handoff(): the first read
+while the kernel meter runs latches vc_progressmeter_value as the handed-off
+value and copies it to the reader; vc_progressmeter_task stops rescheduling and
+stays at that value, so the kernel meter on the framebuffer no longer advances
+past what the reader took. Later user-meter writes (vc_set_progressmeter) are
+clamped to max(handed_off, value). Both sides of the handoff are monotonic.
+The policy is osfmk/console/piano_progress_handoff.h = UniXNU-piano
+tooling/k27/piano-pm/piano_progress_handoff.h, host-tested (test-piano-pm.sh).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 0678fbe..f132af0 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1384,6 +1384,10 @@ sysctl_progressmeter
+ 	int error;
+ 	int new_value, changed;
+ 
++	if (req->oldptr != USER_ADDR_NULL) {
++		/* A reader's handoff: latches the kernel meter at the value read (k27 0212). */
++		(void)vc_progressmeter_handoff();
++	}
+ 	error = sysctl_io_number(req, vc_progressmeter_value, sizeof(int), &new_value, &changed);
+ 
+ 	if (changed) {
+diff --git a/osfmk/console/Makefile b/osfmk/console/Makefile
+index 1600e9c..ccce1b5 100644
+--- a/osfmk/console/Makefile
++++ b/osfmk/console/Makefile
+@@ -11,6 +11,7 @@ DATAFILES =
+ PRIVATE_DATAFILES = \
+ 	piano_panic_text.h \
+ 	piano_panic_text_core.h \
++	piano_progress_handoff.h \
+ 	video_console.h \
+ 	serial_protos.h
+ 
+diff --git a/osfmk/console/piano_progress_handoff.h b/osfmk/console/piano_progress_handoff.h
+new file mode 100644
+index 0000000..67375d3
+--- /dev/null
++++ b/osfmk/console/piano_progress_handoff.h
+@@ -0,0 +1,67 @@
++/*
++ * piano (k27 0212): the handoff of XNU's kernel progress meter (osfmk/console/video_console.c) to the userspace boot progress
++ * UI. Installer Progress and loginwindow read kern.progressmeter once (sysctl_progressmeter -> sysctl_io_number) and use the
++ * value as their starting percentage: LoginProgress -[startingPercentage] computes value * (1 / 1024) * 100, and its stages
++ * scale over the remaining range. The kernel meter used to keep advancing on the framebuffer after that read, while the
++ * readers' starting value was already fixed: measured on pad1 Boot 1 (2026-12-28, W-257), the bar fell from 27 % to 7 % at
++ * the WindowServer handoff (kernel +5 s). The reader's value latches the meter at the value read; the kernel steps no further,
++ * and a later user-meter write may not go below the latched value. Both sides of the handoff are therefore monotonic.
++ *
++ * The host test (UniXNU-piano tooling/k27/piano-pm/test_piano_progress_handoff.c) compiles this file.
++ */
++#ifndef PIANO_PROGRESS_HANDOFF_H
++#define PIANO_PROGRESS_HANDOFF_H
++
++#include <stdint.h>
++
++/* kProgressMeterMax in video_console.c: 0 .. 1024 is the meter's full scale, and userland's percentage is value * 100 / 1024. */
++#define PIANO_PROGRESS_METER_MAX 1024u
++
++typedef struct {
++	uint32_t handed_off;   /* the value a reader took as its starting point (0 until latched) */
++	uint8_t latched;       /* a reader has taken handed_off; the kernel meter stays there */
++} PianoProgressHandoff;
++
++/* The kernel meter's next displayed value. Before a reader latches it, the step stands; after, it stays at the handed-off value. */
++static inline uint32_t
++piano_progress_kernel_step(PianoProgressHandoff *h, uint32_t next)
++{
++	if (h->latched) {
++		return h->handed_off;
++	}
++	return next;
++}
++
++/* A reader of kern.progressmeter: the first read latches the current kernel value as handed_off; every read returns it. */
++static inline uint32_t
++piano_progress_latch(PianoProgressHandoff *h, uint32_t current)
++{
++	if (!h->latched) {
++		h->handed_off = current;
++		h->latched = 1;
++	}
++	return h->handed_off;
++}
++
++/* A value a later user-meter write may not undercut: max(handed_off, value). */
++static inline uint32_t
++piano_progress_never_below(const PianoProgressHandoff *h, uint32_t value)
++{
++	if (h->latched && value < h->handed_off) {
++		return h->handed_off;
++	}
++	return value;
++}
++
++/* The userspace bar: it starts at handed_off (not 0) and lays stage (0 .. PIANO_PROGRESS_METER_MAX) over the remainder. */
++static inline uint32_t
++piano_progress_user_value(const PianoProgressHandoff *h, uint32_t stage)
++{
++	const uint32_t start = h->handed_off > PIANO_PROGRESS_METER_MAX ? PIANO_PROGRESS_METER_MAX : h->handed_off;
++	if (stage > PIANO_PROGRESS_METER_MAX) {
++		stage = PIANO_PROGRESS_METER_MAX;
++	}
++	return start + (uint32_t)(((uint64_t)(PIANO_PROGRESS_METER_MAX - start) * stage) / PIANO_PROGRESS_METER_MAX);
++}
++
++#endif /* PIANO_PROGRESS_HANDOFF_H */
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 7df3c8e..1c95ea0 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2,6 +2,7 @@
+ #include <console/piano_panic_text.h>
+ #endif
+ #include <kern/boot_progress.h>
++#include <console/piano_progress_handoff.h>
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -1856,6 +1857,7 @@ static uint64_t                 vc_progressmeter_deadline;
+ static thread_call_data_t       vc_progressmeter_call;
+ static void *                   vc_progressmeter_backbuffer;
+ static uint32_t                 vc_progressmeter_diskspeed = 256;
++static PianoProgressHandoff     vc_progressmeter_handoff_state;
+ 
+ #endif  /* defined(XNU_TARGET_OS_OSX) */
+ 
+@@ -2626,8 +2628,9 @@ vc_progressmeter_task(__unused void *arg0, __unused void *arg)
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 	if (kProgressMeterKernel == vc_progressmeter_enable) {
+ 		uint32_t pos = (vc_progressmeter_count >> 13);
+-		internal_set_progressmeter(vc_progressmeter_range(pos));
+-		if (pos < kProgressMeterEnd) {
++		uint32_t value = piano_progress_kernel_step(&vc_progressmeter_handoff_state, vc_progressmeter_range(pos));
++		internal_set_progressmeter((int)value);
++		if (pos < kProgressMeterEnd && !vc_progressmeter_handoff_state.latched) {
+ 			static uint16_t incr[8] = { 10000, 10000, 8192, 4096, 2048, 384, 384, 64 };
+ 			vc_progressmeter_count += incr[(pos * 8) / kProgressMeterEnd];
+ 
+@@ -3301,6 +3304,9 @@ vc_set_progressmeter(int new_value)
+ {
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
++	if (new_value >= 0 && new_value <= kProgressMeterMax) {
++		new_value = (int)piano_progress_never_below(&vc_progressmeter_handoff_state, (uint32_t)new_value);
++	}
+ 	if (vc_progressmeter_enable) {
+ 		if (kProgressMeterKernel != vc_progressmeter_enable) {
+ 			internal_set_progressmeter(new_value);
+@@ -3312,6 +3318,21 @@ vc_set_progressmeter(int new_value)
+ 	simple_unlock(&vc_progress_lock);
+ }
+ 
++/* sysctl_progressmeter's read: the first kernel-meter reader latches the value it reads as the handoff, and the kernel
++ * meter stops there (piano_progress_handoff.h). vc_progressmeter_value is set to the latched value, which the sysctl copies. */
++uint32_t
++vc_progressmeter_handoff(void)
++{
++	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
++	if (kProgressMeterKernel == vc_progressmeter_enable) {
++		const uint32_t current = vc_progressmeter_value > 0 ? (uint32_t)vc_progressmeter_value : 0u;
++		vc_progressmeter_value = (int)piano_progress_latch(&vc_progressmeter_handoff_state, current);
++	}
++	const uint32_t value = vc_progressmeter_value > 0 ? (uint32_t)vc_progressmeter_value : 0u;
++	simple_unlock(&vc_progress_lock);
++	return value;
++}
++
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ 
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+diff --git a/osfmk/console/video_console.h b/osfmk/console/video_console.h
+index 1bae1d6..acc1ba4 100644
+--- a/osfmk/console/video_console.h
++++ b/osfmk/console/video_console.h
+@@ -138,6 +138,7 @@ int vc_display_lzss_icon(uint32_t dst_x, uint32_t dst_y,
+ 
+ extern void vc_enable_progressmeter(int new_value);
+ extern void vc_set_progressmeter(int new_value);
++extern uint32_t vc_progressmeter_handoff(void);
+ extern int vc_progressmeter_enable;
+ extern int vc_progressmeter_value;
+ extern void vc_progress_setdiskspeed(uint32_t speed);
