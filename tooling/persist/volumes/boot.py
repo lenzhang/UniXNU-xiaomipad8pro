@@ -36,15 +36,16 @@ def bind(adt, record):
 
 def arguments(window):
     # Governed daily installed profile (m2-sleep-args.py + K27_ARGS 3-process WebKit exec-env + acm_fastsim).
-    # No verbose framebuffer console, timed reset, RAM GpuAddon or legacy SystemOS union on the installed entry.
+    # Keep class-C retention flags (-apfs_shared_datavolume and sheng-gpu-addon=1 for k27 0074's
+    # NativeAdrenoMetal6 + @startup App-cryptex views); drop verbose console, timed reset and legacy SystemOS union.
     dropped = {
-        '-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
+        '-v', 'piano-reset-after', 'piano-reset-to',
         'data-persist', 'data-store-part', 'data-store-lba', 'native-ufs-pool-only',
         'native-ufs-shared-part', 'droidvm-utc', 'droidvm-tz', 'vm_compression_limit',
-        'native-ufs-root-part', 'union-hide-lower', 'sheng-gpu-addon',
+        'native-ufs-root-part', 'union-hide-lower',
         'piano-boot-args', 'sheng-smp', 'smp', 'exec-env', 'acm_fastsim',
         'validation_disables', 'amfi_unrestrict_task_for_pid',
-        'piano-cpuidle', 'piano-cpuidle-period',
+        'piano-cpuidle', 'piano-cpuidle-period', 'piano-dpu-dyn-refresh',
     }
     m2 = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'k273/m2-sleep-args.py'))
     m2_words = m2['build']()[0].split()
@@ -56,7 +57,7 @@ def arguments(window):
             args.append(exec_env)
         elif name not in dropped:
             args.append(word)
-    args += ['acm_fastsim=1', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
+    args += ['acm_fastsim=1', 'piano-cpuidle=0', 'piano-cpuidle-period=0', 'piano-dpu-dyn-refresh=0',
              'native-ufs-pool-only=1', 'data-persist=2', 'data-store-part=' + window.partition]
     if window.bound_lba:
         args.append(f'data-store-lba={window.bound_lba}')
