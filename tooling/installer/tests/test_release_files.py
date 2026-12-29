@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import plistlib
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
@@ -110,6 +111,76 @@ class Programs(Scratch):
                          seed.digest(('\n'.join(expected_rows) + '\n').encode()) + '\n')
         self.assertEqual(plistlib.loads(entries['private/var/db/com.apple.xpc.launchd/disabled.plist']),
                          {'com.apple.AppSSODaemon': True})
+
+    def test_first_boot_preseeds_camera_system_extension(self):
+        def fake_macho(ident, payload, team=''):
+            ident_b = ident.encode('ascii') + b'\0'
+            team_b = (team.encode('ascii') + b'\0') if team else b''
+            hdr = 88
+            team_off = hdr + len(ident_b) if team else 0
+            hashes_off = hdr + len(ident_b) + len(team_b)
+            code = payload.ljust(64, b'\0')
+            cd = struct.pack('>9I4B4I4Q', 0xfade0c02, hashes_off + 32, 0x20400, 0, hashes_off, hdr, 0, 1, len(code),
+                             32, 2, 0, 12, 0, 0, team_off, 0, 0, 0, 0, 0) + ident_b + team_b + seed.hashlib.sha256(code).digest()
+            sb = struct.pack('>3I2I', 0xfade0cc0, 20 + len(cd), 1, 0, 20) + cd
+            return (struct.pack('<7I4x', 0xfeedfacf, 16777228, 0, 2, 1, 16, 0)
+                    + struct.pack('<4I', 0x1d, 16, 48 + len(code), len(sb)) + code + sb,
+                    seed.hashlib.sha256(cd).digest()[:20].hex())
+
+        host_bin, host_cdhash = fake_macho('com.unixnu.PianoCamera', b'host-adhoc')
+        ext_bin, ext_cdhash = fake_macho('com.unixnu.PianoCamera.Extension', b'ext-adhoc')
+        ext_info = plistlib.dumps({
+            'CFBundleExecutable': 'com.unixnu.PianoCamera.Extension',
+            'CFBundleShortVersionString': '1.1',
+            'CFBundleVersion': '2',
+            'CMIOExtension': {'CMIOExtensionMachServiceName': 'com.unixnu.PianoCamera.Extension.service'},
+        })
+        cam_files = {
+            **FILES,
+            'cam-host': (host_bin, 0o755),
+            'cam-ext': (ext_bin, 0o755),
+            'cam-info': (ext_info, 0o644),
+        }
+        origin = '/Applications/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension'
+        cam_rows = [
+            *ROWS,
+            ('piano-camera-apps', 'file', '1', '0755', 'root', 'wheel', 'cam-host',
+             '/Applications/PianoCamera.app/Contents/MacOS/PianoCamera'),
+            ('piano-camera-apps', 'file', '1', '0755', 'root', 'wheel', 'cam-ext',
+             origin + '/Contents/MacOS/com.unixnu.PianoCamera.Extension'),
+            ('piano-camera-apps', 'file', '1', '0644', 'root', 'wheel', 'cam-info',
+             origin + '/Contents/Info.plist'),
+        ]
+        manifest = '# unit kind\n' + ''.join(
+            '\t'.join([*r[:6], seed.digest(cam_files[r[6]][0]), *r[6:], 'label']) + '\n' for r in cam_rows
+        )
+        files = {**cam_files, 'manifest.tsv': (manifest.encode(), 0o644)}
+        sums = ''.join(f'{seed.digest(d)}  {n}\n' for n, (d, _) in sorted(files.items()))
+        pkg = self.folder / 'camera-seed.tar'
+        with tarfile.open(pkg, 'w') as tar:
+            for name, (data, mode) in {**files, seed.SUMS: (sums.encode(), 0o644)}.items():
+                entry = tarfile.TarInfo('userland/' + name)
+                entry.size, entry.mode = len(data), mode
+                tar.addfile(entry, io.BytesIO(data))
+        overlay = self.folder / 'camera-overlay.tar'
+        with tarfile.open(overlay, 'w'):
+            pass
+        seed.add(overlay, seed.read(pkg))
+        with tarfile.open(overlay) as tar:
+            members = {m.name: m for m in tar}
+            payloads = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+        self.assertEqual(members['Library/SystemExtensions/.staging'].mode, 0o700)
+        db = plistlib.loads(payloads['Library/SystemExtensions/db.plist'])
+        self.assertEqual(db['version'], 1)
+        self.assertFalse(db['developerMode'])
+        ext = db['extensions'][0]
+        self.assertEqual(ext['state'], 'activated_enabled')
+        self.assertEqual(ext['teamID'], '')
+        self.assertEqual(ext['stagedCdhash'], ext_cdhash)
+        self.assertNotEqual(ext_cdhash, host_cdhash)
+        staged_exec = f"Library/SystemExtensions/{ext['uniqueID']}/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension"
+        self.assertEqual(payloads[staged_exec], ext_bin)
+        self.assertEqual(members[staged_exec].mode, 0o755)
 
 
 class ReleaseFiles(Scratch):

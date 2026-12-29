@@ -76,6 +76,7 @@ PASSD=/usr/local/libexec/piano-passd-policy
 LOGIN_JOB_DIR=/Applications/PianoMonitor.app/Contents/Library/LaunchAgents
 PASSD_AGENT=$LOGIN_JOB_DIR/com.unixnu.piano-passd-policy.plist
 FIRST_LOGIN=/usr/local/libexec/piano-first-login
+CAMERA_ACTIVATE=/usr/local/libexec/piano-camera-activate
 MONITOR_BUNDLE_ID=com.unixnu.piano-monitor
 USER_APP_RECEIPT=$STATE/retired-user-apps.tsv
 BOOT_QUIET_KEEP=0
@@ -1472,6 +1473,15 @@ if [ "$MODE" = --check ] && [ -n "$startup_new" ]; then startup_check || FAILED=
 if [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$first_login_queued" = 1 ] && [ "$startup_direction" != rollback ]; then
   PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" "$R$FIRST_LOGIN" --run-live ||
     { say 'Piano Monitor live registration or launch failed'; FAILED=1; }
+fi
+
+# Pre-stage and pre-trust the installed PianoCamera CMIO extension immediately on a real tablet install or live upgrade
+# so opening Photo Booth or FaceTime right after a v1.1.0 update sees the cameras without a second reboot or approval dialog.
+if [ -z "$R" ] && [ "$MODE" != --check ] && [ "$MODE" != --check-retirements ] && [ "$FAILED" = 0 ] &&
+   [ "$startup_direction" != rollback ] &&
+   awk -F '\t' -v file="$CAMERA_ACTIVATE" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$MANIFEST" &&
+   [ -x "$CAMERA_ACTIVATE" ]; then
+  "$CAMERA_ACTIVATE" || say 'camera extension pre-trust deferred to boot task'
 fi
 
 result=ok

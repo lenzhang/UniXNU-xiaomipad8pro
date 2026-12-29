@@ -70,6 +70,20 @@ arch = "arm64"
 dest = "/usr/local/bin/piano-camera-runtime"
 mode = "0755"
 
+[[unit]]
+name = "piano-camera-activate"
+about = "stages and pre-approves the installed PianoCamera CMIO system extension in /Library/SystemExtensions/db.plist at boot before any camera app opens, waking sysextd to register its LaunchEvents without interactive approval; kill switch /private/var/db/piano-userland/camera-activate/off"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-camera-activate/piano-camera-activate.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Foundation", "SystemExtensions"]
+dest = "/usr/local/libexec/piano-camera-activate"
+mode = "0755"
+
 
 [[unit]]
 name = "piano-bluetooth-firmware"

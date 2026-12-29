@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import struct
 import tempfile
 from pathlib import Path
 
@@ -147,6 +148,113 @@ def adhoc_test(root):
     print("PASS synthetic ad-hoc clone: no Team ID, Mach service without team prefix, staged CDHash, refusals")
 
 
+def fake_signed_macho(ident, payload, team=None):
+    """Construct a minimal thin arm64 Mach-O carrying a real SHA-256 CodeDirectory (v0x20400)."""
+    ident_b = ident.encode('ascii') + b'\0'
+    team_b = (team.encode('ascii') + b'\0') if team else b''
+    header_len = 88
+    ident_off = header_len
+    team_off = header_len + len(ident_b) if team else 0
+    hashes_off = header_len + len(ident_b) + len(team_b)
+    code_bytes = payload.ljust(64, b'\0')
+    code_hash = bake.hashlib.sha256(code_bytes).digest()
+    cd = struct.pack(
+        '>9I4B4I4Q',
+        0xfade0c02,
+        hashes_off + 32,
+        0x20400,
+        0x0002 if not team else 0,
+        hashes_off,
+        ident_off,
+        0,
+        1,
+        len(code_bytes),
+        32,
+        2,
+        0,
+        12,
+        0,
+        0,
+        team_off,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ) + ident_b + team_b + code_hash
+    superblob = struct.pack('>3I2I', 0xfade0cc0, 20 + len(cd), 1, 0, 20) + cd
+    # Mach-O 64 header (32 bytes) + LC_CODE_SIGNATURE (16 bytes) + payload + superblob.
+    sig_off = 48 + len(code_bytes)
+    macho = (
+        struct.pack('<7I4x', 0xfeedfacf, 16777228, 0, 2, 1, 16, 0)
+        + struct.pack('<4I', 0x1d, 16, sig_off, len(superblob))
+        + code_bytes
+        + superblob
+    )
+    return macho, bake.hashlib.sha256(cd).digest()[:20].hex()
+
+
+def synthesize_test(root):
+    for label, team in (('adhoc', None), ('team', bake.team_id())):
+        pkg = root / f'synth-{label}'
+        host_bin = pkg / 'PianoCamera.app/Contents/MacOS/PianoCamera'
+        bundle = pkg / bake.ORIGIN.removeprefix('/Applications/')
+        ext_bin = bundle / 'Contents/MacOS' / bake.EXT
+        host_bin.parent.mkdir(parents=True)
+        ext_bin.parent.mkdir(parents=True)
+        host_bytes, host_cdhash = fake_signed_macho(bake.HOST, b'host-' + label.encode(), team)
+        ext_bytes, ext_cdhash = fake_signed_macho(bake.EXT, b'ext-' + label.encode(), team)
+        host_bin.write_bytes(host_bytes)
+        ext_bin.write_bytes(ext_bytes)
+        service = (f'{team}.' if team else '') + bake.EXT + '.service'
+        info = {
+            'CFBundleExecutable': bake.EXT,
+            'CFBundleShortVersionString': '1.1',
+            'CFBundleVersion': '5',
+            'CMIOExtension': {'CMIOExtensionMachServiceName': service},
+        }
+        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        assert bake.macho_signature(ext_bytes) == (ext_cdhash, team)
+        assert bake.macho_signature(host_bytes) == (host_cdhash, team)
+        record = {
+            'executables': [
+                {'identifier': bake.EXT, 'team': team, 'arch': 'arm64', 'cdhash': ext_cdhash, 'sha256': bake.digest(ext_bytes)},
+                {'identifier': bake.HOST, 'team': team, 'arch': 'arm64', 'cdhash': host_cdhash},
+            ]
+        }
+        boot = '00000000-0000-0000-0000-000000000000'
+        synth = bake.synthesize(pkg, record, boot_uuid=boot)
+        db = plistlib.loads(synth['tree'][bake.ROOT + '/db.plist'][0])
+        assert db['bootUUID'] == boot and db['version'] == 1 and db['developerMode'] is False
+        entry = db['extensions'][0]
+        assert entry['state'] == 'activated_enabled'
+        assert entry['teamID'] == (team or '') and entry['references'][0]['teamID'] == (team or '')
+        assert entry['stagedCdhash'] == ext_cdhash and list(entry['stagedCdhashes']) == [ext_cdhash]
+        assert bake.unarchive(entry['additionalLaunchdPlistEntries']) == bake.expected_extras(info, team)
+        mount = root / f'synth-seed-{label}'
+        bake.seed(mount, synth)
+        assert (mount / bake.ROOT.lstrip('/') / '.staging').stat().st_mode & 0o777 == 0o700
+        staged_exec = mount / synth['record']['staged_path'].lstrip('/') / 'Contents/MacOS' / bake.EXT
+        assert staged_exec.read_bytes() == ext_bytes and staged_exec.stat().st_mode & 0o777 == 0o755
+    # Mismatched signer between host app and extension is refused.
+    bad_pkg = root / 'synth-mismatch'
+    (bad_pkg / 'PianoCamera.app/Contents/MacOS').mkdir(parents=True)
+    bad_bundle = bad_pkg / bake.ORIGIN.removeprefix('/Applications/')
+    (bad_bundle / 'Contents/MacOS').mkdir(parents=True)
+    (bad_pkg / 'PianoCamera.app/Contents/MacOS/PianoCamera').write_bytes(fake_signed_macho(bake.HOST, b'h', None)[0])
+    (bad_bundle / 'Contents/MacOS' / bake.EXT).write_bytes(fake_signed_macho(bake.EXT, b'e', bake.team_id())[0])
+    (bad_bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleShortVersionString': '1.1', 'CFBundleVersion': '1',
+        'CMIOExtension': {'CMIOExtensionMachServiceName': bake.EXT + '.service'}}))
+    try:
+        bake.synthesize(bad_pkg)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError('accepted mismatched host/extension Team IDs')
+    print('PASS capture-free synthesize: Mach-O CodeDirectory CDHash/Team parsing, ad-hoc + team db.plist, and seed modes')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--capture', type=Path)
@@ -236,6 +344,7 @@ def main():
                 raise AssertionError('accepted ' + label)
         print('PASS synthetic clone: sign/version rebasing, unchanged fields, deterministic output, modes, and malformed input refusals')
         adhoc_test(root / 'adhoc')
+        synthesize_test(root / 'synth')
 
 
 if __name__ == '__main__':

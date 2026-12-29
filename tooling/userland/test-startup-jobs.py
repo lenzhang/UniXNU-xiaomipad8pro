@@ -55,6 +55,7 @@ OFF = ['aerial-idle-still', 'camera-default', 'coreimage-restore', 'login-front'
 DELETED = {f'com.unixnu.piano-{name}' for name in ('aerial-idle-still', 'coreimage-restore', 'login-front', 'osk-first-boot')}
 NEW = {   # tasks no earlier layout had
     'com.unixnu.piano-battery-history',
+    'com.unixnu.piano-camera-activate',
     'com.unixnu.piano-pen-rate',
     'com.unixnu.piano-pen',
     'com.unixnu.piano-icloud',

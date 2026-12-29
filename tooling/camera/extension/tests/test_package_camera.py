@@ -27,6 +27,9 @@ spec.loader.exec_module(cache)
 stage_spec = importlib.util.spec_from_file_location("stage_test", REPO / "tooling/userland/stage.py")
 stage = importlib.util.module_from_spec(stage_spec)
 stage_spec.loader.exec_module(stage)
+bake_spec = importlib.util.spec_from_file_location("bake_test", SOURCE / "bake-sysext.py")
+bake = importlib.util.module_from_spec(bake_spec)
+bake_spec.loader.exec_module(bake)
 
 
 def clean_env(**values):
@@ -121,6 +124,90 @@ class AdhocPackage(unittest.TestCase):
                                                 by_path["PianoCamera.app/Contents/Library/SystemExtensions/" + cache.EXT +
                                                         ".systemextension/Contents/MacOS/" + cache.EXT]["cdhash"]]))
         self.assertNotIn(by_path["PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture"]["cdhash"], trust)
+
+    def test_piano_camera_activate_seeds_and_upgrades_adhoc_sysext_db(self):
+        helper = self.tmp / "piano-camera-activate"
+        src = REPO / "tooling/native/piano-camera-activate/piano-camera-activate.m"
+        compile_res = subprocess.run(
+            ["xcrun", "clang", "-arch", "arm64", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+             str(src), "-framework", "Foundation", "-framework", "SystemExtensions", "-o", str(helper)],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(compile_res.returncode, 0, compile_res.stdout + compile_res.stderr)
+
+        root = self.tmp / "fsroot"
+        apps = root / "Applications"
+        apps.mkdir(parents=True)
+        shutil.copytree(self.package / "PianoCamera.app", apps / "PianoCamera.app")
+
+        # Before activation, --check exits 1.
+        chk0 = subprocess.run([str(helper), "--check", "--root", str(root)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(chk0.returncode, 1)
+
+        # Kill switch skips cleanly without writing db.plist.
+        kill_file = root / "private/var/db/piano-userland/camera-activate/off"
+        kill_file.parent.mkdir(parents=True)
+        kill_file.write_text("1\n")
+        skipped = subprocess.run([str(helper), "--root", str(root), "--no-daemons"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+        self.assertFalse((root / "Library/SystemExtensions/db.plist").exists())
+        kill_file.unlink()
+
+        # Seed existing db.plist with an unrelated extension + stale waiting PianoCamera entry & stale UUID folder.
+        stale_uid = "00000000-0000-4000-8000-000000000099"
+        stale_dir = root / "Library/SystemExtensions" / stale_uid / (cache.EXT + ".systemextension/Contents")
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "Info.plist").write_text("stale")
+        other_entry = {"uniqueID": "11111111-1111-4000-8000-111111111111", "identifier": "com.example.other.ext",
+                       "teamID": "EXAMPLE123", "state": "activated_enabled"}
+        old_db = {
+            "version": 1,
+            "developerMode": False,
+            "extensionPolicies": [],
+            "bootUUID": "old-boot",
+            "extensions": [
+                other_entry,
+                {"uniqueID": stale_uid, "identifier": cache.EXT, "teamID": "", "state": "activated_waiting_for_user"},
+            ],
+        }
+        (root / "Library/SystemExtensions/db.plist").write_bytes(plistlib.dumps(old_db))
+
+        # Run activation; verify upgrade, stale cleanup, preserved third-party extension, and parity with bake.synthesize().
+        act = subprocess.run([str(helper), "--root", str(root), "--no-daemons"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(act.returncode, 0, act.stdout + act.stderr)
+        self.assertIn("seeded activated_enabled", act.stdout)
+        self.assertFalse((root / "Library/SystemExtensions" / stale_uid).exists())
+        self.assertEqual((root / "Library/SystemExtensions/.staging").stat().st_mode & 0o777, 0o700)
+
+        synth = bake.synthesize(self.package, cache.package_record(self.package, adhoc=True))
+        synth_db = plistlib.loads(synth["tree"][bake.ROOT + "/db.plist"][0])
+        synth_entry = synth_db["extensions"][0]
+
+        live_db = plistlib.loads((root / "Library/SystemExtensions/db.plist").read_bytes())
+        self.assertEqual(len(live_db["extensions"]), 2)
+        self.assertEqual(live_db["extensions"][0], other_entry)
+        live_entry = live_db["extensions"][1]
+        for key in ("uniqueID", "teamID", "identifier", "bundleVersion", "categories", "originPath",
+                    "container", "stagedBundleURL", "stagedCdhashes", "stagedCdhash", "state", "references"):
+            self.assertEqual(live_entry[key], synth_entry[key], key)
+        self.assertEqual(bake.unarchive(live_entry["additionalLaunchdPlistEntries"]),
+                         bake.unarchive(synth_entry["additionalLaunchdPlistEntries"]))
+        staged_exec = root / synth["record"]["staged_path"].lstrip("/") / "Contents/MacOS" / cache.EXT
+        self.assertTrue(staged_exec.is_file())
+        self.assertEqual(staged_exec.stat().st_mode & 0o777, 0o755)
+
+        # --check now exits 0, and re-running activation is idempotent.
+        chk1 = subprocess.run([str(helper), "--check", "--root", str(root)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(chk1.returncode, 0, chk1.stdout + chk1.stderr)
+        idem = subprocess.run([str(helper), "--root", str(root), "--no-daemons"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(idem.returncode, 0, idem.stdout + idem.stderr)
+        self.assertIn("already active", idem.stdout)
+
+        # Symlink at db.plist is refused.
+        (root / "Library/SystemExtensions/db.plist").unlink()
+        (root / "Library/SystemExtensions/db.plist").symlink_to(self.tmp / "target.plist")
+        refused = subprocess.run([str(helper), "--root", str(root), "--no-daemons"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused.returncode, 1)
 
 
 if __name__ == "__main__":

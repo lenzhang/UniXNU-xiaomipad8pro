@@ -13,6 +13,7 @@ import json
 import os
 import plistlib
 import re
+import struct
 import uuid
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -126,6 +127,168 @@ def expected_extras(info, team=_UNSET):
     return {'LaunchEvents': {'com.apple.cmio.registerassistantservice.system-extensions.matching': {
                 EXT: {'CMIOExtensionBundleIdentifier': EXT}}},
             'ProcessType': 'Interactive', 'MachServices': {service: True}}
+
+
+def archive(value):
+    """Encode CMIO launchd extras in the exact NSKeyedArchiver dictionary graph sysextd writes."""
+    objects = ['$null', {'$classes': ['NSDictionary', 'NSObject'], '$classname': 'NSDictionary'}]
+
+    def add(item):
+        require(isinstance(item, (dict, str, bool)), 'unsupported launch archive value')
+        index = len(objects)
+        objects.append(None)
+        if isinstance(item, dict):
+            keys = [add(k) for k in item]
+            vals = [add(v) for v in item.values()]
+            objects[index] = {'$class': plistlib.UID(1), 'NS.keys': keys, 'NS.objects': vals}
+        else:
+            objects[index] = item
+        return plistlib.UID(index)
+
+    root = add(value)
+    data = plistlib.dumps({'$archiver': 'NSKeyedArchiver', '$version': 100000, '$top': {'root': root},
+                           '$objects': objects}, fmt=plistlib.FMT_BINARY)
+    require(unarchive(data) == value, 'launch archive round-trip mismatch')
+    return data
+
+
+def macho_signature(data):
+    """Extract (cdhash_hex, team_or_None) from a thin arm64 Mach-O's SHA-256 CodeDirectory."""
+    require(isinstance(data, (bytes, bytearray)) and len(data) >= 32 and data[:4] == b'\xcf\xfa\xed\xfe',
+            'not a thin 64-bit Mach-O')
+    _, cputype, cpusubtype, _, ncmds = struct.unpack_from('<5I', data, 0)
+    require(cputype == 16777228 and (cpusubtype & 0xff) == 0, 'expected arm64 Mach-O')
+    offset = 32
+    for _ in range(ncmds):
+        require(offset + 8 <= len(data), 'truncated Mach-O load commands')
+        cmd, cmdsize = struct.unpack_from('<2I', data, offset)
+        require(cmdsize >= 8 and offset + cmdsize <= len(data), 'invalid Mach-O load command size')
+        if cmd == 0x1d:
+            start, size = struct.unpack_from('<2I', data, offset + 8)
+            require(start + size <= len(data) and size >= 12, 'truncated LC_CODE_SIGNATURE')
+            blob = bytes(data[start:start + size])
+            magic, _, count = struct.unpack_from('>3I', blob, 0)
+            require(magic == 0xfade0cc0 and 12 + 8 * count <= len(blob), 'invalid embedded signature superblob')
+            for index in range(count):
+                _, child = struct.unpack_from('>2I', blob, 12 + 8 * index)
+                require(child + 44 <= len(blob), 'truncated code signature slot')
+                cd_magic, cd_length, version = struct.unpack_from('>3I', blob, child)
+                if cd_magic == 0xfade0c02 and blob[child + 37] == 2:
+                    require(child + cd_length <= len(blob), 'truncated SHA-256 CodeDirectory')
+                    cdhash = hashlib.sha256(blob[child:child + cd_length]).digest()[:20].hex()
+                    team = None
+                    if version >= 0x20200 and cd_length >= 52:
+                        team_off, = struct.unpack_from('>I', blob, child + 48)
+                        if team_off:
+                            require(team_off < cd_length, 'invalid CodeDirectory team offset')
+                            end = blob.find(b'\0', child + team_off, child + cd_length)
+                            require(end > child + team_off, 'unterminated CodeDirectory team ID')
+                            raw_team = blob[child + team_off:end].decode('ascii', 'replace')
+                            require(TEAM_RE.fullmatch(raw_team), 'invalid CodeDirectory team ID')
+                            team = raw_team
+                    return cdhash, team
+            raise SystemExit('camera approval: no SHA-256 CodeDirectory')
+        offset += cmdsize
+    raise SystemExit('camera approval: unsigned Mach-O')
+
+
+def staged_uuid(ext_cdhash, host_cdhash):
+    require(HEX.fullmatch(ext_cdhash) and HEX.fullmatch(host_cdhash), 'invalid CDHash for staging UUID')
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f'unixnu-piano-camera:{ext_cdhash}:{host_cdhash}')).upper()
+
+
+def synthesize_entry(info, ext_cdhash, host_cdhash, team=None):
+    """Build a pre-approved 27.3 sysextd extension record directly from the signed bundle metadata."""
+    require(team is None or TEAM_RE.fullmatch(team), 'invalid Team ID')
+    version_keys = ('CFBundleShortVersionString', 'CFBundleVersion')
+    require(all(isinstance(info.get(key), str) and info[key] for key in version_keys), 'invalid signed bundle version')
+    extras = expected_extras(info, team)
+    uid = staged_uuid(ext_cdhash, host_cdhash)
+    staged_path = f'{ROOT}/{uid}/{EXTNAME}'
+    team_str = team or ''
+    return {
+        'uniqueID': uid,
+        'teamID': team_str,
+        'identifier': EXT,
+        'bundleVersion': {key: info[key] for key in version_keys},
+        'categories': ['com.apple.system_extension.cmio'],
+        'originPath': ORIGIN,
+        'container': {'bundlePath': APP},
+        'stagedBundleURL': {'relative': f'file://{staged_path}/'},
+        'stagedCdhashes': {ext_cdhash: {'cputype': 16777228, 'cpusubtype': 0}},
+        'stagedCdhash': ext_cdhash,
+        'state': 'activated_enabled',
+        'references': [{'appRef': f'file://{APP}/', 'teamID': team_str, 'appIdentifier': HOST}],
+        'additionalLaunchdPlistEntries': archive(extras),
+    }
+
+
+def synthesize(package, package_record=None, boot_uuid='00000000-0000-0000-0000-000000000000'):
+    """Prepare the pre-approved /Library/SystemExtensions tree directly from PianoCamera.app without a private capture."""
+    package = Path(package)
+    host_app = package / 'PianoCamera.app'
+    bundle = package / ORIGIN.removeprefix('/Applications/')
+    host_bin = host_app / 'Contents/MacOS/PianoCamera'
+    ext_bin = bundle / 'Contents/MacOS' / EXT
+    require(host_bin.is_file() and ext_bin.is_file() and not host_bin.is_symlink() and not ext_bin.is_symlink(),
+            'missing PianoCamera host or extension executable')
+    ext_bytes = ext_bin.read_bytes()
+    host_bytes = host_bin.read_bytes()
+    ext_cdhash, ext_team = macho_signature(ext_bytes)
+    host_cdhash, host_team = macho_signature(host_bytes)
+    require(ext_team == host_team, 'host and extension Team IDs differ')
+    if package_record is not None:
+        binaries = {e['identifier']: e for e in package_record['executables']}
+        require(binaries[EXT]['cdhash'] == ext_cdhash and binaries[HOST]['cdhash'] == host_cdhash,
+                'package_record CDHash differs from Mach-O CodeDirectory')
+        require(binaries[EXT].get('team') == ext_team and binaries[HOST].get('team') == host_team,
+                'package_record signer differs from Mach-O CodeDirectory')
+        require(digest(ext_bytes) == binaries[EXT]['sha256'], 'extension SHA-256 differs from package_record')
+    info = read_plist((bundle / 'Contents/Info.plist').read_bytes(), 'signed Info.plist')
+    require(info.get('CFBundleExecutable', EXT) == EXT, 'unexpected signed executable name')
+    entry = synthesize_entry(info, ext_cdhash, host_cdhash, ext_team)
+    uid = entry['uniqueID']
+    staged_path = f'{ROOT}/{uid}/{EXTNAME}'
+    db = {
+        'version': 1,
+        'developerMode': False,
+        'extensionPolicies': [],
+        'bootUUID': boot_uuid,
+        'extensions': [entry],
+    }
+    tree = {}
+    root_modes = {
+        ROOT: 0o755,
+        f'{ROOT}/.staging': 0o700,
+        f'{ROOT}/{uid}': 0o755,
+        staged_path: 0o755,
+    }
+    for sub in sorted(bundle.rglob('*')):
+        require(not sub.is_symlink(), 'symlink in signed bundle')
+        rel = sub.relative_to(bundle).as_posix()
+        dest = f'{staged_path}/{rel}'
+        if sub.is_dir():
+            root_modes[dest] = 0o755
+        elif sub.is_file():
+            mode = 0o755 if rel == f'Contents/MacOS/{EXT}' else 0o644
+            tree[dest] = (sub.read_bytes(), mode)
+    require(f'{staged_path}/Contents/Info.plist' in tree and f'{staged_path}/Contents/MacOS/{EXT}' in tree,
+            'incomplete extension bundle')
+    db_bytes = plistlib.dumps(db, fmt=plistlib.FMT_XML, sort_keys=False)
+    tree[f'{ROOT}/db.plist'] = (db_bytes, 0o644)
+    return {
+        'tree': tree,
+        'modes': root_modes,
+        'record': {
+            'format': 1,
+            'synthesized': True,
+            'team': ext_team or '',
+            'staged_cdhash': ext_cdhash,
+            'staged_path': staged_path,
+            'database_sha256': digest(db_bytes),
+            'files': {p: digest(data) for p, (data, _) in sorted(tree.items())},
+        },
+    }
 
 
 def load_capture(folder, team=_UNSET):
