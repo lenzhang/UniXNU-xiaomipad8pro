@@ -157,7 +157,7 @@ class Publisher {
             owner.setProperty("thermal-warning-level", warn, 32);
             owner.setProperty("cpu-speed-limit", r.speed, 32);
             if (next != state && !owner.setProperty("thermal-state", uint64_t(next), 32)) return;
-            IOPMrootDomain *root = getPMRootDomain();
+            IOPMrootDomain *root = IOService::getPMRootDomain();
             if (root && warningKey && warn != warning &&
                 root->systemPowerEventOccurred(warningKey, warn) == kIOReturnSuccess)
                 warning = warn;

@@ -27,7 +27,7 @@ struct IOPMrootDomain {
     return kIOReturnSuccess;
   }
 };
-inline IOPMrootDomain *getPMRootDomain()
+inline IOPMrootDomain *pressureRoot()
 {
   static IOPMrootDomain root;
   return pressureRecord ? &root : nullptr;

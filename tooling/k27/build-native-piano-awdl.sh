@@ -27,7 +27,7 @@ abi self-test
 abi check-kc "$KC"
 abi header --out "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAwdl "$P/PianoAwdlController.cpp" "$P/PianoAwdlInterface.cpp" \
-  "$P/PianoAwdlInfra.cpp" "$P/PianoAwdlQueues.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$O/gen" -I "$P" --obj "${K27_OBJ:-k27-native-obj}"
+  "$P/PianoAwdlInfra.cpp" "$P/PianoAwdlQueues.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$O/gen" -I "$P" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
 LLVM_OBJCOPY=$(command -v llvm-objcopy || true)
 [ -n "$LLVM_OBJCOPY" ] || LLVM_OBJCOPY="$(brew --prefix llvm)/bin/llvm-objcopy"
 [ -x "$LLVM_OBJCOPY" ] || { echo "Error: llvm-objcopy is required for PianoAwdl" >&2; exit 1; }

@@ -174,6 +174,7 @@ struct OSDictionary : OSObject {
 #include "pressure_root.h"
 struct IOPMPowerState {};
 struct IOService : OSObject {
+  static IOPMrootDomain *getPMRootDomain() { return pressureRoot(); }
   std::string name;
   static std::map<std::string, IOService *> &all() { static std::map<std::string, IOService *> m; return m; }
   static OSDictionary *serviceMatching(const char *n) { auto *d = new OSDictionary; d->service = n; return d; }

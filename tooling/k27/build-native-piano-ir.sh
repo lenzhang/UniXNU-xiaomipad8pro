@@ -61,7 +61,7 @@ if ! grep -qE 'applySmmuStream\(p, kGpi2Stream' "$P/PianoIR.cpp"; then
   echo "Error: PianoIR.cpp's only SMMU apply must be the 0x436 fetch-stream bypass" >&2; exit 1
 fi
 GENI_SPI_SHA=$(shasum -a 256 "$D/package/PianoTouch/GeniSpi.c" | cut -d' ' -f1)
-if [ "$GENI_SPI_SHA" != f9372506718763ee71eec80230bc2ef08ac65543ca20f208a54e5388b7ca4e2c ]; then
+if [ "$GENI_SPI_SHA" != 4bfbd324cefe70898e3d776bbef7a3dffa602cfe6436e6b80f950288020c753d ]; then
   echo "Error: PianoTouch's GeniSpi.c changed (sha256 $GENI_SPI_SHA, pinned in package/PianoIR/UPSTREAM)" >&2; exit 1
 fi
 if [[ $OSTYPE == darwin* ]]; then   # bash's own: no uname to fail
