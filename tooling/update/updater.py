@@ -50,9 +50,9 @@ class Server:
     def __init__(self, url):
         self.url = url.rstrip('/')
 
-    def open(self, url):
+    def open(self, url, at=0):
         try:
-            return urllib.request.urlopen(url, timeout=30)
+            return urllib.request.urlopen(urllib.request.Request(url, headers={'Range': f'bytes={at}-'} if at else {}), timeout=30)
         except (OSError, ValueError) as error:
             raise Bad(f'the update server does not answer: {error}') from None
 
@@ -61,7 +61,47 @@ class Server:
             return reply.read()
 
     def blob(self, sha):
-        return self.open(f"{self.url.rpartition('/')[0]}/blobs/{sha}")
+        return Stream(self, f"{self.url.rpartition('/')[0]}/blobs/{sha}")
+
+
+class Stream:
+    """The file at URL on SERVER. A connection the Wi-Fi loses goes on where it stopped, after the waits of the installer's
+    downloads (tooling/linux-build/apple_aea.py persistent())."""
+    TRIES = 12
+
+    def __init__(self, server, url):
+        self.server, self.url, self.at = server, url, 0
+        self.reply = server.open(url)
+        self.size = getattr(self.reply, 'length', None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *failure):
+        self.reply.close()
+
+    def read(self, count):
+        for attempt in range(1, self.TRIES + 1):
+            try:
+                data = self.reply.read(count)
+            except OSError:
+                data = b''
+            if data or self.size is None or self.at >= self.size:
+                self.at += len(data)
+                return data
+            self.reply.close()
+            if attempt > 1:
+                time.sleep(min(30, 1 + 2 ** (attempt - 1)))
+            try:
+                self.reply = self.server.open(self.url, self.at)
+            except Bad as error:
+                failure = error
+                continue
+            if self.at and self.reply.status != 206:      # the whole file again: skip what is here
+                for start in range(0, self.at, CHUNK):
+                    self.reply.read(min(CHUNK, self.at - start))
+            failure = Bad(f'the update server closes the connection after {self.at} of {self.size} bytes')
+        raise failure
 
 
 class Archive:

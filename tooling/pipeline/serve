@@ -42,9 +42,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not local(self.client_address[0]) or not asked or not secrets.compare_digest(asked[1], self.server.token) or not path.is_file():
             return self.send_error(404)
         with open(path, 'rb') as f:
-            self.send_response(200)
+            size = os.fstat(f.fileno()).st_size
+            asked = re.fullmatch(r'bytes=(\d+)-', self.headers.get('Range', ''))     # a lost connection goes on (updater.py Stream)
+            first = int(asked[1]) if asked and int(asked[1]) < size else 0
+            f.seek(first)
+            self.send_response(206 if first else 200)
+            if first:
+                self.send_header('Content-Range', f'bytes {first}-{size - 1}/{size}')
             self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Length', str(os.fstat(f.fileno()).st_size))
+            self.send_header('Content-Length', str(size - first))
             self.end_headers()
             try:
                 shutil.copyfileobj(f, self.wfile, 1 << 20)

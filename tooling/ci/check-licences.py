@@ -61,6 +61,7 @@ PATH_IDS = {
     'package/PianoKeyboard/TrackpadDelivery.h': 'GPL-2.0-only',
     'package/PianoKeyboard/tests/continuity_host.cpp': 'GPL-2.0-only',
     'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
+    'tooling/installer/fetch-inputs.py': 'GPL-2.0-only',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
     'tooling/installer/layout.py': 'GPL-2.0-only',
     'tooling/installer/sensors.py': 'GPL-2.0-only',
