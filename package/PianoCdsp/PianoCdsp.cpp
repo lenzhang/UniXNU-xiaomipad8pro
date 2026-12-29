@@ -67,6 +67,7 @@ extern "C" {
 
 class PianoCdsp : public IOService {
     OSDeclareDefaultStructors(PianoCdsp)
+    IOLock *powerLock = nullptr;
     thread_call_t powerCall = nullptr;
     uint64_t powerDeadline = 0;
     bool resume = false;
@@ -1627,9 +1628,11 @@ bool PianoCdsp::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     setProperty("piano-cdsp", gKnobs.enabled, 32);
+    powerLock = IOLockAlloc();
+    if (!powerLock) return false;
     powerCall = thread_call_allocate_with_options(powerAck, this, THREAD_CALL_PRIORITY_KERNEL_HIGH,
                                                   THREAD_CALL_OPTIONS_ONCE);
-    if (!powerCall) return false;
+    if (!powerCall) {IOLockFree(powerLock); powerLock = nullptr; return false;}
     piano_cdsp_start();
     static struct sysctl_oid stateOid;
     pianoobserve::registerReadOnly(stateOid, "piano_cdsp_state", 0, sysctlCdspState);
@@ -1641,15 +1644,21 @@ bool PianoCdsp::start(IOService *provider)
 void PianoCdsp::stop(IOService *provider)
 {
     const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
+    // Close submission before draining. PMstop synchronizes setPowerState,
+    // but no power method (including an ack) may run after PMstop returns.
+    IOLockLock(powerLock);
     __atomic_store_n(&gServiceStopping, true, __ATOMIC_RELEASE);
+    IOLockUnlock(powerLock);
     __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
     wake(kEvStop);
+    // A running call finishes its own bounded wait. If still queued, take
+    // over that same deadline and acknowledgement. Neither path runs RPMh.
+    if (thread_call_cancel_wait(powerCall)) powerAck(this, nullptr);
     PMstop();
-    // The PM call is the only asynchronous user of this service. It never
-    // runs hardware operations. Neither the DSP worker nor retries use this.
-    thread_call_cancel_wait(powerCall);
     thread_call_free(powerCall);
     powerCall = nullptr;
+    IOLockFree(powerLock);
+    powerLock = nullptr;
     if (!gThreadRunning.waitUntil(deadline, kStopClock))
         say("stop: worker deadline expired after %u ms, static cleanup retains any pending DDR withdrawal",
             PianoCdspStopWait::budgetMs);
@@ -1678,13 +1687,16 @@ IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
         return kIOPMAckImplied;
     }
     const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
-    resume = gActive.suspend();
-    if (!resume) return kIOPMAckImplied;
-    powerDeadline = deadline;
-    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
-    wake(kEvStop);
-    thread_call_enter(powerCall);
-    return PianoCdspStopWait::estimateUs;
+    IOLockLock(powerLock);
+    resume = !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE) && gActive.suspend();
+    if (resume) {
+        powerDeadline = deadline;
+        __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+        wake(kEvStop);
+        thread_call_enter(powerCall);
+    }
+    IOLockUnlock(powerLock);
+    return resume ? PianoCdspStopWait::estimateUs : kIOPMAckImplied;
 }
 
 OSDefineMetaClassAndStructors(PianoCdsp, IOService)

@@ -349,6 +349,29 @@ void stopDeadlines()
     }
 }
 
+void concurrentStopDeadlines()
+{
+    // A stop taking over an already queued PM call must not accumulate two
+    // budgets, even when the worker itself is stalled before the handoff.
+    PianoCdspStopWait active = {}, running = {};
+    active.begin();
+    running.begin();
+    StopClock clock;
+    unsigned acks = 0;
+    Service service{acks};
+    const auto powerDeadline = clock.ms + PianoCdspStopWait::budgetMs;
+    clock.ms += 500;
+    const auto stopStart = clock.ms;
+    const auto stopDeadline = stopStart + PianoCdspStopWait::budgetMs;
+    CHECK(!active.acknowledge(powerDeadline, clock, service));
+    CHECK(acks == 1 && clock.ms == powerDeadline && clock.ms < 8000);
+    CHECK(!running.waitUntil(stopDeadline, clock));
+    CHECK(clock.ms == stopDeadline && clock.ms - stopStart < 8000);
+    active.finish();
+    running.finish();
+    CHECK(acks == 1);
+}
+
 void restartAndSuspend()
 {
     PianoCdspStopWait event = {};
@@ -420,6 +443,7 @@ int main()
     firstSiliconRegression();
     ddrOwnership();
     stopDeadlines();
+    concurrentStopDeadlines();
     restartAndSuspend();
     std::printf("PianoCdsp RPMh host tests: %u checks, %u failures\n", checks, failures);
     return failures != 0;
