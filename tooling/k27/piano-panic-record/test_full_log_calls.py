@@ -115,7 +115,7 @@ class PanicCalls(unittest.TestCase):
             path = Path(tmp) / SERIAL
             path.parent.mkdir(parents=True)
             path.write_text(postimage())
-            subprocess.run(['patch', '-s', '-F', '0', '-p1', '-i', PATCHES / '0187-k27-n63-panic-calls.patch'],
+            subprocess.run(['patch', '-s', '-F', '0', '-p1', '-i', PATCHES / '0192-k27-n63-panic-calls.patch'],
                            cwd=tmp, check=True)
             body = path.read_text()
             body = body[body.index('static uint32_t\npiano_panic_string'):body.index('/* The panic log, when its text')]
