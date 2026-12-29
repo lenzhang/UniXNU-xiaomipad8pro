@@ -4,6 +4,7 @@
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoPoolBypass.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -648,6 +649,42 @@ static unsigned chunkedBudgetReservation()
     return controls;
 }
 
+/* Hold one BoAlloc inside its first prepare. A shortage must stop it even
+ * when another connection frees enough chunks and a parked BO resumes. */
+static void pressureDuringPrepare()
+{
+    reset();
+    constexpr size_t group=NativeAdrenoChunkBytes,block=NativeAdrenoBlockBytes;
+    const uint64_t live=native_adreno_chunk_live;
+    NativeAdrenoMemory held,parked,pending;
+    CHECK(!held.allocateChunked(group,36,group,true));
+    CHECK(!parked.allocateUser(group,36,group,true) && !parked.park());
+    static std::atomic<bool> entered,proceed;
+    entered=false;proceed=false;
+    fixture.prepare_hook=[](size_t bytes) {
+        if(bytes==block) {
+            CHECK(!entered.exchange(true));
+            while(!proceed.load())std::this_thread::yield();
+        }
+        return kIOReturnSuccess;
+    };
+    std::thread alloc([&] {
+        CHECK(pending.allocateChunked(2*block,36,2*block,true)==kIOReturnNoResources);
+    });
+    while(!entered.load())std::this_thread::yield();
+    native_adreno_pressure.note(NativeAdrenoPressureNormal,true);
+    std::thread resume([&] {CHECK(!parked.resume(36));});
+    CHECK(!held.release());
+    proceed=true;
+    alloc.join();resume.join();
+    fixture.prepare_hook=nullptr;
+    CHECK(!pending.backed() && !pending.quarantined() && native_adreno_chunk_live==live);
+    CHECK(parked.parkable() && !parked.release() && native_adreno_pressure.takeShortage());
+    CHECK(fixture.prepared==fixture.completed && fixture.created==fixture.released &&
+          fixture.live.empty() && fixture.metadata.empty() && !fixture.multi_live);
+    std::puts("PASS: pressure during prepare with concurrent resume and release");
+}
+
 static void physicalBatchDispatch()
 {
     reset();
@@ -882,7 +919,7 @@ int main()
 {
     pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
-    chunkedBacking();partialChunks();chunkedBudgetReservation();
+    chunkedBacking();partialChunks();chunkedBudgetReservation();pressureDuringPrepare();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
     importResumeWalkFailure();  // Run last because quarantine intentionally retains the driver's import accounting.
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);
