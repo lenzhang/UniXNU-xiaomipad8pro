@@ -38,7 +38,7 @@ SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'c
            'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/firmware', 'tooling/identity',
            'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
-           'tooling/userland/account-setup')
+           'tooling/userland/account-setup', 'tooling/userland/piano-keyboard-type.sh')
 # The owner's updater, which macOS's Restart and Update starts: in an environment built with --update-key.
 UPDATER = ('updater.py', 'package.py', 'wifi.py')
 # The drivers' metadata and notices, as file name patterns under package/.
