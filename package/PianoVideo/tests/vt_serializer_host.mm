@@ -192,11 +192,8 @@ static unsigned avc4kFormats(bool serializer, void *createFn, void *appendFn, vo
     auto *parameter=message.data()+HeaderBytes;put32(parameter,uint32_t(16+bytes));put32(parameter+4,cc("para"));put32(parameter+8,cc(",fds"));put32(parameter+12,cc("=fds"));
     assert(!CMBlockBufferCopyDataBytes(description,0,bytes,parameter+16));CFRelease(description);
     pianovideo::codec::Config config;contract::FormatReport report;
-    const bool narrow=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,false);
-    std::printf("AVC4K_REAL_FORMAT %ux%u envelope=1080p accepted=%u decision=%s\n",stream.width,stream.height,unsigned(narrow),report.decision);
-    assert(!narrow&&!strcmp(report.decision,"avc-native-envelope"));
-    const bool wide=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,true);
-    std::printf("AVC4K_REAL_FORMAT %ux%u envelope=4K accepted=%u decision=%s coded=%ux%u level=%u\n",stream.width,stream.height,unsigned(wide),
+    const bool wide=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config);
+    std::printf("AVC4K_REAL_FORMAT %ux%u accepted=%u decision=%s coded=%ux%u level=%u\n",stream.width,stream.height,unsigned(wide),
                 report.decision,config.s.codedWidth,config.s.codedHeight,config.s.level);
     assert(wide&&config.s.width==stream.width&&config.s.height==stream.height&&config.s.codedHeight==stream.codedHeight);
     ++admitted;
@@ -285,7 +282,7 @@ int main(){
   auto integer=reinterpret_cast<Int>(dlsym(RTLD_DEFAULT,"VTParavirtualizationMessageAppendSInt64"));
   auto flags=reinterpret_cast<UInt>(dlsym(RTLD_DEFAULT,"VTParavirtualizationMessageAppendUInt32"));
   const bool serializer=create&&append&&integer&&flags;
-  unsigned formats=0,samples=0,declined=0;
+  unsigned formats=0,samples=0,larger=0;
   for(unsigned depth:{8u,10u})for(unsigned envelope=0;envelope<3;++envelope){
     hevcfixture::Fixture f(depth,true,envelope==1?3840:1920,envelope==1?2160:1080,envelope?183:120);
     const uint8_t *sets[]={f.vps.data(),f.sps.data(),f.pps.data()};
@@ -302,23 +299,15 @@ int main(){
     const bool accepted=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config);
     std::printf("V9_REAL_FORMAT depth=%u accepted=%u codec=%08x bytes=%zu decision=%s\n",depth,unsigned(accepted),report.codec,bytes,report.decision);
     if(envelope){
-      assert(!accepted&&!strcmp(report.decision,"hevc-native-envelope"));
-      // dcan and dsta must use the same early rejection, including when a
-      // caller bypasses inventory capability filtering.
-      put32(message.data()+8,cc("dcan"));
-      Header header;assert(vtwire::header(message.data(),uint32_t(message.size()),header)&&header.type==cc("dcan"));
-      assert(!contract::formatRequest(message.data(),uint32_t(message.size()),report,&config));
-      assert(!strcmp(report.decision,"hevc-native-envelope"));
-      ++declined;
-      // Replay the same CoreMedia description under production wide and
-      // high-level settings. The narrow negative control above is intentional.
+      // The session reads the size: dsta and dcan take the same description.
+      assert(accepted);++larger;
       for(auto type:{cc("dsta"),cc("dcan")}){
         put32(message.data()+8,type);
-        assert(contract::formatRequest(message.data(),uint32_t(message.size()),report,&config,true,true,true));
+        assert(contract::formatRequest(message.data(),uint32_t(message.size()),report,&config));
         assert(config.depth==depth&&config.hevcHighLevel&&config.pixelFormat()==cc(depth==10?"x420":"420v"));
         assert(pianovideo::codec::nativeAdmitted(config,true));
       }
-      std::printf("V9_REAL_FORMAT depth=%u accepted=1 wide=1 active=%ux%u level=%u decision=%s\n",
+      std::printf("V9_REAL_FORMAT depth=%u accepted=1 active=%ux%u level=%u decision=%s\n",
                   depth,config.s.width,config.s.height,config.s.level,report.decision);
       CFRelease(format);continue;
     }
@@ -342,9 +331,9 @@ int main(){
     }
     CFRelease(sample);CFRelease(format);
   }
-  assert(formats==2&&declined==4);
+  assert(formats==2&&larger==4);
   const unsigned avc4k=avc4kFormats(serializer,reinterpret_cast<void *>(create),reinterpret_cast<void *>(append),
                                     reinterpret_cast<void *>(integer),reinterpret_cast<void *>(flags));
   assert(avc4k==2);
-  std::printf("V9d_REAL_SERIALIZER formats=%u declined=%u samples=%u avc4k=%u private-sample-wire=%s no-VT-session=1\n",formats,declined,samples,avc4k,serializer?"PASS":"SKIP-unexported");
+  std::printf("V9d_REAL_SERIALIZER formats=%u larger=%u samples=%u avc4k=%u private-sample-wire=%s no-VT-session=1\n",formats,larger,samples,avc4k,serializer?"PASS":"SKIP-unexported");
 }
