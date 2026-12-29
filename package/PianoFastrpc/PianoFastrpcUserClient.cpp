@@ -12,6 +12,7 @@
 #include <sys/errno.h>
 #include <string.h>
 #include "PianoFastrpcInline.h"
+#include "PianoFastrpcDma.h"
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
 
@@ -284,7 +285,8 @@ IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMet
 IOReturn PianoFastrpcUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     IOMemoryDescriptor *const descriptor = pf_uc_buffer_memory(fClient, (int32_t)type);
     if (!descriptor) return kIOReturnBadArgument;
-    if (options) *options = kIOMapWriteCombineCache;
+    // Do not create a write-combined alias of the caller's cached pages.
+    if (options) *options = static_cast<PfBufferMemory *>(descriptor)->isImport() ? kIOMapDefaultCache : kIOMapWriteCombineCache;
     *memory = descriptor;
     return kIOReturnSuccess;
 }

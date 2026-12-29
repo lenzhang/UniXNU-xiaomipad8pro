@@ -108,7 +108,10 @@ inline std::set<IOBufferMemoryDescriptor *> objects; // the live descriptors
 inline unsigned unconfirmed, errors;                 // pf_dma_unconfirmed() calls; broken rules
 inline int failIn;                                   // the n-th call that can fail does
 inline uint64_t nextCluster;
-inline bool lockHeld;
+inline bool lockHeld, pinned;
+inline bool noAlias;
+inline unsigned barriers;
+inline std::function<void(PfCacheOp, uintptr_t)> atCacheLine;
 inline unsigned sources;                             // live imported-range descriptors
 inline unsigned prepares, completes, releases;       // imported-range descriptor calls
 inline std::function<void()> atComplete;             // called inside complete(), after the fence the driver made
@@ -159,6 +162,28 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 namespace pianoram {
 struct Gate {uint64_t top;};
 inline Gate gate() {return {SmmuModel::kTop};}
+inline bool linearMapped(uint64_t pa) {return !dmashim::noAlias && dmashim::wired.count(pa);}
+}
+inline void disable_preemption() {
+    dmashim::rule(!dmashim::pinned && !dmashim::lockHeld, "cache maintenance under a lock");
+    dmashim::pinned = true;
+}
+inline void enable_preemption() {
+    dmashim::rule(dmashim::pinned && !(dmashim::barriers & 1), "unfinished cache pass");
+    dmashim::pinned = false;
+}
+inline uintptr_t cacheLineBytes() {return 64;}
+inline void cacheBarrier() {
+    dmashim::rule(dmashim::pinned, "cache barrier without pinning");
+    ++dmashim::barriers;
+}
+inline uintptr_t phystokv(uint64_t pa) {
+    dmashim::rule(pianoram::linearMapped(pa), "no kernel alias for cache maintenance");
+    return pa + 0x1000000000ull;
+}
+inline void cacheLine(PfCacheOp op, uintptr_t at) {
+    dmashim::rule(dmashim::pinned && (dmashim::barriers & 1), "cache operation outside barriers");
+    if (dmashim::atCacheLine) dmashim::atCacheLine(op, at);
 }
 
 // A caller's virtual range, as PianoA830's BoImport pins one: withAddressRange makes it, prepare() wires its pages,

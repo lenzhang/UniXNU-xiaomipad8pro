@@ -609,15 +609,50 @@ static void importBuffers() {
     CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in + 1, &fd), EINVAL);
     CHECK_EQ(pf_uc_import_buffer(a.uc, nullptr, reinterpret_cast<uintptr_t>(in), sizeof in, &fd), EINVAL);
     CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, 0, sizeof in, &fd), EINVAL);
-    // The fake DSP's echo increments its first argument in place in the caller's page and answers into the second.
+    // The mock has separate CPU and DSP views. Change both after import, including a dirty output tail.
+    auto *result = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(a.uc, outFd));
+    CHECK(result != nullptr);
+    if (!result) return;
+    CHECK_EQ(result->cleans, 1);
+    in[0] = 0x37;
+    out[5000] = 0x8a;
     int32_t status = -1;
     CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO,
                       {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status), 0);
     CHECK_EQ(status, 0);
     for (size_t i = 0; i < 4096; ++i) CHECK_EQ(out[i], (uint8_t)(in[i] + 1));
+    CHECK_EQ(out[0], 0x38);
+    CHECK_EQ(out[5000], 0x8a);
+    CHECK_EQ(result->cleans, 2);
+    CHECK_EQ(result->invalidations, 1);
+    // Registration and indirect access also transfer ownership. A direct argument must not double-count it.
+    uint64_t va = 0;
+    CHECK_EQ(pf_uc_memmap(a.uc, outFd, 2, 0, sizeof out, &va, &status), 0);
+    CHECK_EQ(result->invalidations, 2);
+    CHECK_EQ(a.echo(module), 0);
+    CHECK_EQ(result->invalidations, 3);
+    in[0] = 0x61;
+    CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO,
+                      {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status), 0);
+    CHECK_EQ(out[0], 0x62);
+    CHECK_EQ(result->invalidations, 4);
+    CHECK_EQ(pf_uc_memunmap(a.uc, outFd, va, &status), 0);
+    CHECK_EQ(result->cleans, 6);
+    CHECK_EQ(result->invalidations, 5);
+    // A late response owns the last pin after FREE. No invalidate until the DSP actually writes the answer.
+    in[0] = 0x72;
+    cdsp->slowHeld = 1;
+    CHECK_EQ(a.invoke((uint32_t)module, dsp::SLOW,
+                      {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status, 100), ETIMEDOUT);
+    CHECK_EQ(result->cleans, 7);
+    CHECK_EQ(result->invalidations, 5);
     CHECK_EQ(pf_uc_free_buffer(a.uc, inFd), 0);
     CHECK_EQ(pf_uc_free_buffer(a.uc, inFd), EINVAL);
     CHECK_EQ(pf_uc_free_buffer(a.uc, outFd), 0);
+    cdsp->sync([] {cdsp->heldSlow();});
+    CHECK(eventually([&] {return result->invalidations == 6;}));
+    CHECK_EQ(out[0], 0x73);
+    result->release();
     // The client still owns a handle after its process ends (as allocated buffers do).
     const int kept = a.buffer(4096);
     CHECK(kept > 0);

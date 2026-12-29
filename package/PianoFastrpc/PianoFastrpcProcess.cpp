@@ -76,7 +76,17 @@ struct PfMessage {
     uint64_t offset, bytes;      // the payload in memory()'s pool
     struct PfProcess *process;   // whom it is about (a reference)
     PfMessage *next;             // gAnsweredLate
-    IOMemoryDescriptor *pins[kMaxArgs];
+    // Direct arguments and imports the DSP can address indirectly through MEM_MAP.
+    PfBufferMemory *pins[kMaxArgs + PF_UC_BUFFERS];
+    unsigned pinCount;
+    void pin(PfBufferMemory *memory) {
+        for (unsigned i = 0; i < pinCount; ++i) if (pins[i] == memory) return;
+        memory->retain();
+        pins[pinCount++] = memory;
+    }
+    void returnToCpu() {
+        for (unsigned i = 0; i < pinCount; ++i) pins[i]->invalidateForCpu();
+    }
 };
 
 struct PfProcess {
@@ -252,8 +262,10 @@ void deleteMessage(PfMessage *m) {
 // The message has left the table and nobody waits for it: everything it held goes back.
 void freeMessage(PfMessage *m) {
     PfProcess *const p = m->process;
+    // A timeout does not transfer ownership. For a late call this runs only after a reply or confirmed process end.
+    if (m->late) m->returnToCpu();
     if (!hasPlace(m->kind)) freeSpan(memory(m)->zones.payloads, m->offset, m->bytes);
-    for (IOMemoryDescriptor *pin : m->pins) if (pin) pin->release();
+    for (unsigned i = 0; i < m->pinCount; ++i) m->pins[i]->release();
     deleteMessage(m);
     releaseReference(p);
 }
@@ -281,12 +293,18 @@ void loseChannelLocked() {
     wakeWorkerLocked();
 }
 
+// Only user calls and map requests need these. Keep driver calls' stack frames small.
+struct PfCallBuffers {
+    PfClient *client;
+    const PfKernArg *args;
+    PfBufferMemory *mapping;    // map/unmap requests name the buffer inside the payload
+};
 struct PfCallRules {
     PfMessageKind kind = PF_MESSAGE_CALL;
     bool driver = false;                 // a request to the DSP's root process
-    bool client = false;                 // on a client's thread: its end ends the wait
     uint32_t timeoutMs = kInvokeMs;      // 0: none
-    const PfKernArg *args = nullptr;     // whose mapped buffers the message keeps
+    const PfCallBuffers *buffers = nullptr;
+    PfClient *client() const {return buffers ? buffers->client : nullptr;}
 };
 
 // Everything the message needs, or an errno with nothing taken: EBUSY and ENOMEM can only meet a message without a place.
@@ -351,6 +369,9 @@ int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, PfWireArg *args, uin
     if (gTrace)
         pf_say("invoke: client %u handle %u sc %#x ctx %llx payload +%#llx/%llu", m->process->id, handle, sc,
                (unsigned long long)m->reply.context, (unsigned long long)m->offset, (unsigned long long)used);
+    // All potentially faulting user reads are done. Finish cleaning before publishing even an output buffer:
+    // a dirty CPU line must never evict over the DSP's stores.
+    for (unsigned i = 0; i < m->pinCount; ++i) m->pins[i]->cleanForDsp();
     // One barrier per ownership change covers the whole payload: it is written before its address is published, and read
     // after the answer arrived.
     dmaBarrier();
@@ -381,7 +402,7 @@ int waitLocked(PfMessage *m, const PfCallRules &rules) {
     const bool finite = rules.timeoutMs != 0;
     const uint64_t deadline = finite ? deadlineIn(rules.timeoutMs) : 0;
     return m->reply.wait([m] {return m->ended;}, [&] {
-        if (!rules.client) {
+        if (!rules.client()) {
             if (finite) return IOLockSleepDeadline(gBigLock, m, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
             IOLockSleep(gBigLock, m, THREAD_UNINT);
             return false;
@@ -413,14 +434,23 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     m->process = p;
     m->kind = rules.kind;
     m->driver = rules.driver;
-    int rc = enterTable(m, need, rules.client);
+    PfClient *const client = rules.client();
+    const PfKernArg *const user = rules.buffers ? rules.buffers->args : nullptr;
+    int rc = enterTable(m, need, client != nullptr);
     if (rc) {deleteMessage(m); return rc;}
-    for (uint32_t i = 0; rules.args && i < n; ++i) {
-        if (!rules.args[i].memory) continue;
-        rules.args[i].memory->retain();
-        m->pins[i] = rules.args[i].memory;
+    for (uint32_t i = 0; user && i < n; ++i)
+        if (user[i].memory) m->pin(static_cast<PfBufferMemory *>(user[i].memory));
+    if (rules.buffers && rules.buffers->mapping) m->pin(rules.buffers->mapping);
+    if (client) {
+        // An inline argument can contain a registered DSP VA. Snapshot those imports with the same lifetime as
+        // explicit pins. If the client detached this process, the send check below will cancel the call.
+        IOLockLock(client->lock);
+        if (client->process == p)
+            for (const PfBuffer &b : client->buffers)
+                if (b.registered && b.memory->isImport()) m->pin(b.memory);
+        IOLockUnlock(client->lock);
     }
-    rc = sendMessage(m, handle, sc, n ? args : &none, n, rules.args);
+    rc = sendMessage(m, handle, sc, n ? args : &none, n, user);
 
     IOLockLock(gBigLock);
     m->sent = !rc;
@@ -433,7 +463,7 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     if (m->driver) leaveBusyLocked(p);
     ++p->calls;
     // A local descriptor failure is not a DSP timeout or a reason to touch the bank fault registers.
-    const bool transportError = rc && (!rules.client || m->dispatching || m->ended);
+    const bool transportError = rc && (!rules.client() || m->dispatching || m->ended);
     if (transportError && rc == ETIMEDOUT) {++p->timeouts; ++gFacts.timeouts;}
     const uint64_t context = m->reply.context;
     const int32_t value = m->reply.value;
@@ -446,13 +476,15 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     else leaveTableLocked(m);
     IOLockUnlock(gBigLock);
 
+    // Invalidate before even inline copyout, which can alias the caller's imported pages.
+    if (!keep && m->sent) m->returnToCpu();
     if (!rc) {
         dmaBarrier();
         // The span remains ours until freeMessage. Use only the saved kernel slots, never DSP-returned pointers.
-        if (rules.args) {
+        if (user) {
             for (uint32_t i = 0; !rc && i < n; ++i) {
                 if (!args[i].mapped && args[i].output && args[i].length)
-                    rc = rules.args[i].transfer(const_cast<void *>(args[i].bytes));
+                    rc = user[i].transfer(const_cast<void *>(args[i].bytes));
             }
         } else pf_wire_read_outputs(memory(m)->view + m->offset, n ? args : &none, n);
         *status = value;
@@ -1036,8 +1068,12 @@ int freeBuffer(PfClient *client, int32_t handle) {
 int bufferRequest(PfClient *client, int32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, int32_t *status) {
     PfProcess *const p = client->process;
     client->mapping = handle;
+    PfCallRules rules;
+    rules.driver = true;
+    const PfCallBuffers buffers = {nullptr, nullptr, client->buffers[handle - 1].memory};
+    rules.buffers = &buffers;
     IOLockUnlock(client->lock);
-    const int rc = request(p, sc, args, n, status);
+    const int rc = invoke(p, PF_INIT_HANDLE, sc, args, n, rules, status);
     IOLockLock(client->lock);
     client->mapping = 0;
     IOLockWakeup(client->lock, &client->mapping, false);
@@ -1428,9 +1464,9 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
     if (++gFacts.calls > gFacts.calls_max) gFacts.calls_max = gFacts.calls;
     IOLockUnlock(gBigLock);
     PfCallRules rules;
-    rules.client = true;
+    const PfCallBuffers buffers = {client, args, nullptr};
+    rules.buffers = &buffers;
     rules.timeoutMs = timeoutMs;
-    rules.args = args;
     const uint64_t began = mach_absolute_time();
     const int rc = invoke(p, handle, sc, wire, n, rules, retval);
     uint64_t ns;

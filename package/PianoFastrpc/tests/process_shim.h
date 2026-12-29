@@ -274,7 +274,25 @@ class PfBufferMemory : public IOMemoryDescriptor {
     uint64_t size = 0;
     bool viewed = false;
     bool ownsHost = true;
+    std::vector<uint8_t> dram;  // a non-coherent DSP sees only what cleanForDsp published
 public:
+    std::atomic<unsigned> cleans{0}, invalidations{0};
+    bool isImport() const {return !ownsHost;}
+    uint8_t *device() {return ownsHost ? host : dram.data();}
+    void cleanForDsp() {
+        if (ownsHost) return;
+        procshim::mayBlock("clean under process lock");
+        std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+        memcpy(device(), host, size);
+        ++cleans;
+    }
+    void invalidateForCpu() {
+        if (ownsHost) return;
+        procshim::mayBlock("invalidate under process lock");
+        std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+        memcpy(host, device(), size);
+        ++invalidations;
+    }
     uint8_t *host = nullptr;
     uint64_t iova = 0;
     unsigned bank = 0;
@@ -323,6 +341,8 @@ public:
         m->viewed = false;
         m->ownsHost = false;
         m->host = reinterpret_cast<uint8_t *>(address);
+        m->dram.resize(size);
+        m->cleanForDsp();
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);
         procshim::memory.at[bank][m->iova] = m;
         procshim::memory.bytes += size;
@@ -362,7 +382,7 @@ template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, Copy copy)
         ++memory.faults;
         return false;
     }
-    copy(it->second->host + (iova - it->first));
+    copy(it->second->device() + (iova - it->first));
     return true;
 }
 inline bool dspRead(uint64_t address, void *to, uint64_t bytes) {

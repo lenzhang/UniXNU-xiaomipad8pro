@@ -10,6 +10,8 @@
 #include <IOKit/IOLib.h>
 #include <string.h>
 #include <PianoRam.h>
+#include <kern/cpu_data.h>
+extern "C" vm_offset_t phystokv(uint64_t pa);
 #endif
 
 namespace {
@@ -42,11 +44,21 @@ struct SmmuIo {
     }
 };
 
-// The SMMU walks the tables without looking into the CPU's caches.
-void cleanTable(const uint64_t *entries, uint64_t bytes) {
+uintptr_t cacheLineBytes() {
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15), end = uintptr_t(entries) + bytes;
+    return uintptr_t(4) << ((ctr >> 16) & 15);
+}
+void cacheBarrier() {__asm__ volatile("dsb sy" ::: "memory");}
+void cacheLine(PfCacheOp op, uintptr_t at) {
+    if (op == PfCacheOp::Clean) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    else if (op == PfCacheOp::Invalidate) __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
+    else __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
+}
+
+// The SMMU walks the tables without looking into the CPU's caches.
+void cleanTable(const uint64_t *entries, uint64_t bytes) {
+    const uintptr_t line = cacheLineBytes(), end = uintptr_t(entries) + bytes;
     __asm__ volatile("dsb sy" ::: "memory");
     for (uintptr_t at = uintptr_t(entries) & ~(line - 1); at < end; at += line)
         __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
@@ -55,6 +67,25 @@ void cleanTable(const uint64_t *entries, uint64_t bytes) {
 #endif
 
 using fastrpcsmmu::kPage;
+// The caller may already have unmapped its VA. The immutable SMMU leaves name the prepared physical pages.
+// Use their permanent kernel aliases. Keep the CTR read, line operations and completing barrier on the same CPU,
+// re-enabling preemption every 64 pages even for a multi-GiB import. No DMA or process lock is needed.
+void maintainImport(IOBufferMemoryDescriptor *tables, uint64_t bytes, PfCacheOp op) {
+    const auto *leaf = static_cast<const uint64_t *>(tables->getBytesNoCopy());
+    const uint64_t pages = bytes / kPage;
+    for (uint64_t page = 0; page < pages;) {
+        disable_preemption();
+        const uintptr_t line = cacheLineBytes();
+        cacheBarrier();
+        for (unsigned run = 0; run < 64 && page < pages; ++run, ++page) {
+            const uintptr_t base = phystokv(leaf[page] & fastrpcsmmu::kOutMask);
+            for (uintptr_t off = 0; off < kPage; off += line) cacheLine(op, base + off);
+        }
+        cacheBarrier();
+        enable_preemption();
+    }
+}
+
 constexpr uint64_t kSmmuBytes = 0x100000;
 IOLock *gLock;
 PfDmaBudget gBudget;
@@ -381,12 +412,18 @@ bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
             uint64_t pa = source->getPhysicalSegment(offset, &run, kIOMemoryMapperNone);
             if (!pa || (pa & (kPage - 1)) || run < kPage) {ok = false; break;}
             for (; run >= kPage && offset < bytes; run -= kPage) {
+                // phystokv requires a linear mapping, including on the late completion path.
+                if (!pianoram::linearMapped(pa)) {ok = false; break;}
                 leaf[offset / kPage] = fastrpcsmmu::pageEntry(pa);
                 pa += kPage;
                 offset += kPage;
             }
+            if (!ok) break;
         }
-        if (ok) cleanTable(leaf, blocks * kPage);
+        if (ok) {
+            cleanTable(leaf, blocks * kPage);
+            maintainImport(tables, bytes, PfCacheOp::Clean);
+        }
     }
     if (ok) iova = mapBlocks(bank, bytes, tables);
     if (!ok || !iova) {
@@ -399,6 +436,13 @@ bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
     imported = source;                      // retained and prepared; free() completes it after the SMMU fence
     charged = bytes;
     return true;
+}
+
+void PfBufferMemory::cleanForDsp() {
+    if (imported) maintainImport(tables, charged, PfCacheOp::Clean);
+}
+void PfBufferMemory::invalidateForCpu() {
+    if (imported) maintainImport(tables, charged, PfCacheOp::Invalidate);
 }
 
 IOByteCount PfBufferMemory::getLength() const {
@@ -426,6 +470,8 @@ void PfBufferMemory::free() {
         return;
     }
     if (imported) {
+        // A previous reply already returned ownership. Keep any subsequent CPU stores on this final invalidate.
+        maintainImport(tables, charged, PfCacheOp::CleanInvalidate);
         imported->complete(kIODirectionInOut);
         imported->release();
         imported = nullptr;

@@ -2,6 +2,7 @@
 // The DSP's memory in the kernel: one stage-1 context bank per client compute-cb (FastrpcSmmu.h) and the buffers behind them.
 #pragma once
 #include <stdint.h>
+enum class PfCacheOp {Clean, Invalidate, CleanInvalidate};
 #ifdef PF_DMA_HOST_TEST
 #include "tests/dma_shim.h"
 #else
@@ -49,6 +50,10 @@ public:
     // buffer is their single owner in the budget charge (charged once, returned once on free; kept on an unconfirmed
     // unmap) and never frees them itself.
     static PfBufferMemory *import(task_t task, uint64_t address, uint64_t bytes, unsigned bank = 0);
+    // Full-page ownership transfers. The DSP may write even a nominal input. WC allocations need only dmaBarrier().
+    bool isImport() const {return imported != nullptr;}
+    void cleanForDsp();
+    void invalidateForCpu();
     // Imported pages are read from the source descriptor; an imported buffer has no kernel view of its own.
     IOByteCount getLength() const override;
     addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options = 0) override;
