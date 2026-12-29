@@ -135,7 +135,7 @@ private:
         return nullptr;
     const auto encoders = std::exchange(_encoderLookups, {});
     const auto passes = std::exchange(_passLookups, {});
-    const auto reach = std::make_shared<const DirectReach>(_resident);
+    const auto reach = std::make_shared<const DirectReach>(_commandResidency->resident);
     // The passes added here count as recorded: they and the textures join what the command buffer uses.
     _active = true;
     std::unordered_map<const void*, bool> kept;   // written
