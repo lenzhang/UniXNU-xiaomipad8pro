@@ -428,8 +428,7 @@ inline uint32_t dot11DecapProtectedMgmt(const uint8_t *f, uint32_t length, uint8
 enum Dot11SaQueryKind : uint32_t { kDot11SaQueryNone = 0, kDot11SaQueryIsRequest, kDot11SaQueryIsResponse };
 
 // A normalized frame (above) is an SA Query of the current access point's: individually addressed to us, address 2 and 3 the
-// network's, protected, category 8 and a body of at least the four bytes. `txId` gets the request's identifier (a response's
-// is read too, for the log; nothing answers it).
+// network's, protected, category 8 and a body of at least the four bytes. `txId` gets the transaction identifier.
 inline uint32_t dot11SaQueryParse(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, uint8_t *txId)
 {
   if (!f || !own || !bssid || !txId || length < kDot11HeaderBytes + kDot11SaQueryBodyBytes) return kDot11SaQueryNone;
@@ -445,11 +444,11 @@ inline uint32_t dot11SaQueryParse(const uint8_t *f, uint32_t length, const uint8
   return b[1] == kDot11SaQueryRequest ? kDot11SaQueryIsRequest : kDot11SaQueryIsResponse;
 }
 
-// Our SA Query response: the request's identifier, address 1 and 3 the access point, address 2 us, the Protected bit set and
+// Our SA Query: the transaction identifier, address 1 and 3 the access point, address 2 us, the Protected bit set and
 // the CCMP header (key id 0, `pn`) in place for the firmware to encrypt, and 8 zero bytes of MIC room it fills. 44 bytes, or 0 when
 // it does not fit, an address is missing, or the packet number is 0 or beyond 48 bits.
-inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                          const uint8_t *txId, uint64_t pn)
+inline uint32_t dot11BuildSaQuery(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                  const uint8_t *txId, uint64_t pn, uint8_t action)
 {
   using namespace dot11detail;
   if (!f || capacity < kDot11SaQueryTxBytes || !own || !bssid || !txId || !pn || pn > kDot11PnMask) return 0;
@@ -458,11 +457,32 @@ inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const u
   dot11CcmpWrite(f + kDot11HeaderBytes, pn, 0);
   uint8_t *b = f + kDot11HeaderBytes + kDot11CcmpHeaderBytes;
   b[0] = kDot11CategorySaQuery;
-  b[1] = kDot11SaQueryResponse;
+  b[1] = action;
   b[2] = txId[0];
   b[3] = txId[1];
   for (uint32_t i = 0; i < kDot11CcmpMicBytes; ++i) b[kDot11SaQueryBodyBytes + i] = 0;   // MIC room, filled by the firmware
   return kDot11SaQueryTxBytes;
+}
+
+inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                          const uint8_t *txId, uint64_t pn)
+{
+  return dot11BuildSaQuery(f, capacity, own, bssid, seq, txId, pn, kDot11SaQueryResponse);
+}
+
+// A local loss can leave the peer associated. Give the firmware the same CCMP and MIC space as for SA Query.
+inline uint32_t dot11BuildProtectedLeave(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid,
+                                         uint16_t seq, uint64_t pn)
+{
+  constexpr uint32_t bytes = kDot11HeaderBytes + kDot11CcmpHeaderBytes + 2 + kDot11CcmpMicBytes;
+  if (!f || capacity < bytes || !own || !bssid || !pn || pn > kDot11PnMask) return 0;
+  dot11detail::header(f, kDot11Deauth, bssid, own, bssid, seq);
+  f[1] = kDot11FcProtectedBit;
+  dot11CcmpWrite(f + kDot11HeaderBytes, pn, 0);
+  uint8_t *body = f + kDot11HeaderBytes + kDot11CcmpHeaderBytes;
+  dot11detail::put16(body, kDot11ReasonLeaving);
+  for (uint32_t i = 0; i < kDot11CcmpMicBytes; ++i) body[2 + i] = 0;
+  return bytes;
 }
 
 // The names the log gives the status and reason codes that matter for a first join (802.11's table; anything else is its

@@ -120,7 +120,7 @@ enum StaFrameCheck : uint32_t {
   kStaChkAddr2 = 1u << 1,    // the transmitter is the virtual device's own address
   kStaChkAddr3 = 1u << 2,    // the network is the access point
   kStaChkType = 1u << 3,     // a management frame of the subtype meant
-  kStaChkFlags = 1u << 4,    // no frame-control flags (not to or from DS, not protected, no retry)
+  kStaChkFlags = 1u << 4,    // no unexpected frame-control flags
   kStaChkSeq = 1u << 5,      // the sequence control carries our sequence number, fragment 0
   kStaChkVdev = 1u << 6,     // the command names our device
   kStaChkFreq = 1u << 7,     // the command's frequency is 0: the device's own (started) channel
@@ -151,11 +151,12 @@ enum StaReport : uint32_t {
   kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association (options.kickoutEnds off)
   kStaRepSaeFrame,         // wifi-sae: a: the transaction (1 commit, 2 confirm) out or relayed up, b: the payload's bytes
   kStaRepSaeState,         // wifi-sae: a: SaeRelayState, b: the relay's counters' snapshot low word (commits+confirms)
+  kStaRepPmfRefused, kStaRepSaQuery, kStaRepGroupMissed, kStaRepGroupLost,
 };
 
 enum StaDisconnect : uint32_t {
   kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss,
-  kStaDiscVdevStopped, kStaDiscProbeTimeout,
+  kStaDiscVdevStopped, kStaDiscProbeTimeout, kStaDiscSaQuery, kStaDiscGroupKey,
 };
 enum StaTeardownPiece : uint32_t { kStaTdDeauth = 1, kStaTdDown, kStaTdPeerDelete, kStaTdStop };
 
@@ -211,6 +212,8 @@ inline const char *staDisconnectName(uint32_t kind)
   case kStaDiscBeaconMiss: return "a beacon miss";
   case kStaDiscVdevStopped: return "an unexpected firmware vdev stop";
   case kStaDiscProbeTimeout: return "a connection probe timeout";
+  case kStaDiscSaQuery: return "no answer to SA Query";
+  case kStaDiscGroupKey: return "missed group key change";
   default: return "nothing";
   }
 }
@@ -295,14 +298,22 @@ struct StaPmf {
 //             leaves PN validation to mac80211)
 //   txPn      the packet number of our newest protected management frame on the air (the next one is txPn + 1)
 //   pending   one SA Query request waits for its response (txId); a second one before it is sent is counted, not queued
+// IEEE 802.11 SA Query retry and maximum time (201 TU and 1000 TU), rounded up to milliseconds.
+constexpr uint32_t kSaQueryRetryMs = 206, kSaQueryTries = 5, kSaQueryQuietMs = 10000;
+enum StaPmfRefusal : uint32_t { kPmfOpen, kPmfUnknownStation, kPmfGroup, kPmfReplay, kPmfUnread };
+
 struct StaSaQuery {
+  bool active = false;                  // our probe, independent of the AP request awaiting a response
+  uint16_t firstId = 0, reason = 0;
+  uint32_t attempts = 0, begun = 0, refusals = 0;
+  uint64_t begunAt = 0, nextAt = 0;
   uint64_t rxPn = 0, txPn = 0;
   bool pending = false;
   uint8_t txId[2] = {};
   uint32_t requests = 0, queued = 0, busy = 0, notReady = 0, replays = 0, malformed = 0, responsesSeen = 0, sent = 0, failed = 0;
 };
 
-constexpr uint32_t kSaQuerySlotBytes = 128;      // the SA Query response's DMA frame slot (36 bytes used)
+constexpr uint32_t kSaQuerySlotBytes = 128;      // the SA Query DMA frame slot (44 bytes used)
 constexpr uint32_t kStaRobustNormBytes = 128;   // the normalized protected frame's bound (a deauthentication or an SA Query is far less)
 
 struct Sta {
@@ -439,6 +450,7 @@ inline void say(Sta &s, uint32_t what, uint32_t a, uint32_t b)
 inline void beginTeardown(Sta &s, uint64_t nowMs)
 {
   s.outLength = 0;
+  s.saq.active = s.saq.pending = false;
   enter(s, kStaTeardown, nowMs, s.options.stepMs * 4);
   s.teardownWait = 0;
   s.tdPhase = 0;
@@ -730,7 +742,7 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
     if ((f[0] & kDot11FcTypeMask) == kDot11FcTypeManagement && (f[0] & kDot11FcSubtypeMask) == subtype &&
         (f[0] & 0x03) == 0)
       bits |= kStaChkType;
-    if (f[1] == 0) bits |= kStaChkFlags;
+    if (f[1] == 0 || (subtype == kDot11Deauth && f[1] == kDot11FcProtectedBit)) bits |= kStaChkFlags;
     if (uint32_t(f[22] | f[23] << 8) == uint32_t(s.seq) << kStaFrameSeqShift) bits |= kStaChkSeq;
   }
   if (s.env.ownMac && wmiMacUsable(s.env.ownMac)) bits |= kStaChkOwnUsable;
@@ -1004,8 +1016,7 @@ inline void resetJoin(Sta &s)
   s.tdPhase = 0;
   s.teardownWait = 0;
   saeRelayReset(s.sae);   // wifi-sae: the candidate's exchange is over with the join that carried it (its counters stay)
-  s.saq.rxPn = s.saq.txPn = 0;   // wifi-sa-query: the packet numbers and the waiting request belong to the association
-  s.saq.pending = false;
+  s.saq = StaSaQuery{};
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -1215,6 +1226,8 @@ inline uint16_t staPublicDisconnectReason(const Sta &s)
 {
   switch (s.disconnect) {
   case kStaDiscDeauth:
+  case kStaDiscSaQuery:
+  case kStaDiscGroupKey:
   case kStaDiscDisassoc: return uint16_t(s.disconnectReason);
   case kStaDiscBeaconMiss:
   case kStaDiscProbeTimeout: return kDot11ReasonInactivity;
@@ -1277,6 +1290,39 @@ inline bool staPmfSettled(const Sta &s)
   return stadetail::staPmfActive(s) && s.assocAnswered && s.assocStatus == kDot11StatusSuccess;
 }
 
+inline void staPmfRefused(Sta &s, StaPmfRefusal why, uint32_t detail)
+{
+  if (s.saq.refusals & (1u << why)) return;
+  s.saq.refusals |= 1u << why;
+  stadetail::say(s, kStaRepPmfRefused, why, detail);
+}
+
+// Only an unprotected, individually addressed class 2/3 rejection may start a query. It cannot end the link itself.
+inline void staSaQueryStart(Sta &s, const Dot11Answer &a, uint64_t now)
+{
+  StaSaQuery &q = s.saq;
+  const bool ask = a.toUs && (a.reason == kDot11ReasonClass2 || a.reason == kDot11ReasonClass3);
+  staPmfRefused(s, ask ? kPmfUnknownStation : a.broadcast ? kPmfGroup : kPmfOpen, a.reason);
+  if (!ask || !s.authorized || !s.vdevUp || s.step != kStaAssociated || s.disconnect || q.active ||
+      (q.begun && now - q.begunAt < kSaQueryQuietMs)) return;
+  q.active = true;
+  q.reason = a.reason;
+  q.firstId = uint16_t(q.firstId + q.attempts);
+  q.attempts = 0;
+  q.begunAt = q.nextAt = now;
+  if (++q.begun <= 4) stadetail::say(s, kStaRepSaQuery, kDot11SaQueryRequest, a.reason);
+}
+
+inline void staSaQueryAnswer(Sta &s, const uint8_t *txId)
+{
+  StaSaQuery &q = s.saq;
+  ++q.responsesSeen;
+  const uint16_t id = uint16_t(txId[0] | txId[1] << 8);
+  if (!q.active || uint16_t(id - q.firstId) >= q.attempts) return;
+  q.active = false;
+  if (q.begun <= 4) stadetail::say(s, kStaRepSaQuery, kDot11SaQueryResponse, uint16_t(id - q.firstId) + 1u);
+}
+
 // The access point's SA Query request (normalized frame, packet number already accepted) asks for a response. One response
 // at a time: a request that finds one waiting is counted as busy (the access point asks again with a new identifier and
 // accepts the response to any it sent). Nothing waits for a station that is not yet or no longer authorized.
@@ -1297,12 +1343,13 @@ inline void staSaQueryRequest(Sta &s, const uint8_t *txId)
   ++s.saq.queued;
 }
 
-// A waiting response still stands: the association it answers within is the one that is up.
-inline bool staSaQueryReady(const Sta &s)
+inline bool staSaQueryCanSend(const Sta &s)
 {
-  return s.saq.pending && staPmfSettled(s) && s.step == kStaAssociated && s.vdevUp && s.authorized && !s.disconnect &&
+  return staPmfSettled(s) && s.step == kStaAssociated && s.vdevUp && s.authorized && !s.disconnect &&
          s.saq.txPn < kDot11PnMask;
 }
+
+inline bool staSaQueryReady(const Sta &s) { return s.saq.pending && staSaQueryCanSend(s); }
 
 // The waiting response as the firmware takes it (protected, the CCMP header's key id 0 and packet number txPn + 1, the
 // frame's sequence number s.seq + 1). Nothing is consumed: the owner commits with staSaQuerySent once the command is on the
@@ -1345,21 +1392,35 @@ enum StaSaQueryTurn : int { kSaQueryIdle = 0, kSaQuerySentNow, kSaQueryRetry, kS
 // its completion (or for the hold's end) and never writes over the first.
 template <class Send>
 inline int staSaQueryTurn(Sta &s, StaSaQueryFlight &f, uint8_t *slot, uint32_t slotBytes, uint64_t now, uint32_t descBase,
-                          uint32_t descMask, Send send)
+                          uint32_t descMask, Send send, bool scanning = false)
 {
-  if (!s.saq.pending) return kSaQueryIdle;
-  if (!staSaQueryReady(s)) {
+  StaSaQuery &q = s.saq;
+  if (!q.pending && !q.active) return kSaQueryIdle;
+  const bool request = !q.pending;   // answer the AP first
+  if (!staSaQueryCanSend(s)) {
+    q.active = false;
     s.saq.pending = false;   // the association it asked about is gone or not settled
     ++f.stale;
     return kSaQueryDropped;
   }
+  if (q.active && (scanning || s.outLength)) q.nextAt = now + kSaQueryRetryMs;
+  if (s.outLength || (request && now < q.nextAt)) return kSaQueryIdle;
+  if (request && q.attempts == kSaQueryTries) {
+    staConnectionLost(s, kStaDiscSaQuery, q.reason, now);
+    return kSaQueryIdle;
+  }
   if (f.descId && now < f.sentAt + kSaQueryHoldMs) return kSaQueryIdle;
   if (!slot || slotBytes < kDot11SaQueryTxBytes) {
+    if (request) q.active = false;
     staSaQueryFailed(s);
     ++f.noSlot;
     return kSaQueryDropped;
   }
-  const uint32_t length = staSaQueryBuild(s, slot, slotBytes);
+  const uint16_t id = uint16_t(q.firstId + q.attempts);
+  const uint8_t txId[] = {uint8_t(id), uint8_t(id >> 8)};
+  const uint32_t length = request ? dot11BuildSaQuery(slot, slotBytes, s.env.ownMac, s.bssid, uint16_t(s.seq + 1),
+                                                      txId, q.txPn + 1, kDot11SaQueryRequest)
+                                  : staSaQueryBuild(s, slot, slotBytes);
   const uint32_t descId = descBase | ((f.serial + 1) & ~descMask);
   const int rc = length ? send(static_cast<const uint8_t *>(slot), length, descId) : -1;
   if (rc == 0) {
@@ -1367,11 +1428,17 @@ inline int staSaQueryTurn(Sta &s, StaSaQueryFlight &f, uint8_t *slot, uint32_t s
     return kSaQueryRetry;
   }
   if (rc < 0) {
+    if (request) q.active = false;
     staSaQueryFailed(s);
     return kSaQueryDropped;
   }
   ++f.serial;
-  staSaQuerySent(s);
+  if (request) {
+    ++s.seq;
+    ++q.txPn;
+    ++q.attempts;
+    q.nextAt = now + kSaQueryRetryMs;
+  } else staSaQuerySent(s);
   f.descId = descId;
   f.sentAt = now;
   return kSaQuerySentNow;
@@ -1393,7 +1460,7 @@ inline bool staSaQueryComplete(StaSaQueryFlight &f, uint32_t descId, bool ok)
 inline void staSaQueryNewKey(Sta &s)
 {
   s.saq.rxPn = s.saq.txPn = 0;
-  s.saq.pending = false;
+  s.saq.pending = s.saq.active = false;
 }
 
 // An event of the firmware's message interface: true when it was the join's (the owner then gives it to nobody else).
@@ -1443,7 +1510,15 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     // The ladder's thread only: the parse result and the normalized frame live here, off the event stack.
     static WmiMgmtRx rx;
     rx = WmiMgmtRx{};
-    if (!wmiParseMgmtRx(rx, payload, length) || (rx.status & kWmiRxStatusBad)) return false;
+    if (!wmiParseMgmtRx(rx, payload, length)) return false;
+    if (rx.status & kWmiRxStatusBad) {
+      if (!(rx.status & kWmiRxStatusErrCrc) && s.step == kStaAssociated && staPmfSettled(s)) {
+        const auto bad = dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid);
+        if (bad.toUs && bad.fromBssid && (bad.kind == kDot11AnsDeauth || bad.kind == kDot11AnsDisassoc))
+          staPmfRefused(s, kPmfUnread, rx.status);
+      }
+      return false;
+    }
     ++s.mgmtSeen;
     if (!s.choice.found) return false;
     // wifi-sa-query: on a settled PMF association a protected unicast robust frame of the access point's (a deauthentication,
@@ -1459,7 +1534,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       const uint32_t n = dot11DecapProtectedMgmt(rx.frame, rx.bytes, normalized, sizeof normalized, ccmp);
       if (!n || ccmp.pn <= s.saq.rxPn) {
         n ? ++s.saq.replays : ++s.saq.malformed;
-        if (end) ++s.pmfDrops;
+        if (end) {
+          ++s.pmfDrops;
+          staPmfRefused(s, n ? kPmfReplay : kPmfUnread, rx.status);
+        }
         return true;
       }
       s.saq.rxPn = ccmp.pn;
@@ -1473,7 +1551,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       if (q == kDot11SaQueryIsRequest || q == kDot11SaQueryIsResponse) {
         ++s.mgmtOurs;
         if (q == kDot11SaQueryIsRequest) staSaQueryRequest(s, txId);
-        else ++s.saq.responsesSeen;   // the access point's answer to a request of ours: we send none, nothing answers it
+        else staSaQueryAnswer(s, txId);
         return true;
       }
     }
@@ -1542,6 +1620,8 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       if (staPmfActive(s) && s.assocAnswered && s.assocStatus == kDot11StatusSuccess &&
           !staPmfEndAllowed(s, air, airBytes, a.broadcast)) {
         ++s.pmfDrops;
+        if (!(air[1] & kDot11FcProtectedBit)) staSaQueryStart(s, a, nowMs);
+        else staPmfRefused(s, kPmfGroup, a.reason);
         return true;
       }
       ++s.mgmtOurs;
@@ -1917,10 +1997,14 @@ inline int staRun(Sta &s, uint64_t nowMs)
     switch (s.tdPhase) {
     case 0:
       s.tdPhase = 1;
-      if (s.vdevUp && !s.vdevStopped && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+      if (s.vdevUp && !s.vdevStopped && (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey) &&
+          (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
-        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
+        const bool protect = s.disconnect && staPmfSettled(s);
+        const uint32_t length = protect ? dot11BuildProtectedLeave(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, s.saq.txPn + 1)
+                                        : dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
         if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth)) {
+          if (protect) ++s.saq.txPn;
           s.deauthSent = true;
           s.teardownWait = nowMs + 150;   // the frame leaves before the station goes down
           say(s, kStaRepTeardown, kStaTdDeauth, 1);

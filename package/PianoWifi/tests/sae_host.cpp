@@ -2322,11 +2322,69 @@ struct SaqRing {
   }
 };
 
-static int saqTurn(Model &m, StaSaQueryFlight &fl, std::vector<uint8_t> &slot, SaqRing &ring, uint64_t now)
+static int saqTurn(Model &m, StaSaQueryFlight &fl, std::vector<uint8_t> &slot, SaqRing &ring, uint64_t now, bool scanning = false)
 {
   // the SA Query namespace is 384..447 (PianoWifi.cpp kSaqDescBase): WCN7860 keeps its pending management frames below 512
   return staSaQueryTurn(m.sta, fl, slot.data(), uint32_t(slot.size()), now, 0x180u, 0xffffffc0u,
-                        [&](const uint8_t *f, uint32_t length, uint32_t id) { return ring.send(f, length, id); });
+                        [&](const uint8_t *f, uint32_t length, uint32_t id) { return ring.send(f, length, id); }, scanning);
+}
+
+static void testSaQueryProbe()
+{
+  Model m;
+  joinSaeAssociated(m, saqOptions());
+  Sta &s = m.sta;
+  StaSaQuery &q = s.saq;
+  StaSaQueryFlight fl;
+  SaqRing ring;
+  std::vector<uint8_t> slot(kSaQuerySlotBytes);
+  auto send = [&] { return saqTurn(m, fl, slot, ring, m.now); };
+  auto received = [&](const std::vector<uint8_t> &frame) { m.deliver(frame, m.startFreq); };
+  received(apFrame(kDot11Deauth, {3, 0}));
+  auto broadcast = apFrame(kDot11Deauth, {7, 0});
+  std::memset(broadcast.data() + 4, 0xff, 6);
+  received(broadcast);
+  CHECK(!q.active && staLinkLive(s));
+  received(apFrame(kDot11Disassoc, {6, 0}));
+  CHECK(q.active && !q.attempts && q.reason == 6);
+  m.now += 1500;
+  CHECK(saqTurn(m, fl, slot, ring, m.now, true) == kSaQueryIdle);
+  CHECK(send() == kSaQueryIdle && !q.attempts);
+  m.now += kSaQueryRetryMs;
+  ring.answer = 0;
+  CHECK(send() == kSaQueryRetry && !q.attempts && !q.txPn);
+  ring.answer = 1;
+  received(saQueryRequestFrame(1, 9, 10));
+  CHECK(send() == kSaQuerySentNow && slot[33] == 1 && slot[34] == 9 && !q.attempts);
+  CHECK(send() == kSaQueryIdle && staSaQueryComplete(fl, ring.ids.back(), true));
+  CHECK(send() == kSaQuerySentNow && slot[1] == 0x40 && slot[32] == 8 && slot[33] == 0 && q.txPn == 2);
+  const uint8_t lo = slot[34], hi = slot[35];
+  CHECK(staSaQueryComplete(fl, ring.ids.back(), true) && q.active);
+  received(apFrame(kDot11SubtypeActionFrame, {8, 1, lo, hi}));
+  received(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, lo, hi}, 2, kOwn, kAp2));
+  received(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, uint8_t(lo + 1), hi}, 2));
+  received(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, lo, hi}, 2));
+  CHECK(q.active);
+  m.now += kSaQueryRetryMs;
+  CHECK(send() == kSaQuerySentNow && q.attempts == 2 && slot[34] == lo + 1);
+  CHECK(staSaQueryComplete(fl, ring.ids.back(), false));
+  received(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, lo, hi}, 3));
+  CHECK(!q.active && staLinkLive(s));
+  received(apFrame(kDot11Deauth, {7, 0}));
+  CHECK(!q.active);
+  m.now += kSaQueryQuietMs;
+  received(apFrame(kDot11Deauth, {7, 0}));
+  CHECK(q.active && q.reason == 7);
+  for (unsigned i = 0; i < kSaQueryTries; ++i) {
+    CHECK(send() == kSaQuerySentNow && q.attempts == i + 1 && slot[34] == lo + 2 + i);
+    CHECK(staSaQueryComplete(fl, ring.ids.back(), true));
+    if (!i) received(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, lo, hi}, 4));
+    CHECK(send() == kSaQueryIdle && q.active && staLinkLive(s));
+    m.now += kSaQueryRetryMs;
+  }
+  CHECK(send() == kSaQueryIdle && !staLinkLive(s) && s.disconnect == kStaDiscSaQuery && staPublicDisconnectReason(s) == 7);
+  staRun(s, m.now + 1);
+  CHECK(s.deauthSent && s.env.frame[kStaFrameDeauth].va[1] == kDot11FcProtectedBit);
 }
 
 static void testSaQueryResponse()
@@ -2463,6 +2521,7 @@ int main()
   testPmfJoinReceive();
   testSaQueryReceive();
   testSaQueryResponse();
+  testSaQueryProbe();
   testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();

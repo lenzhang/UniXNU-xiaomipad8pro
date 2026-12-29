@@ -77,7 +77,7 @@ inline uint32_t deafJoinVerdict(const DeafJoinInput &in)
 // How the associations of this boot ended: counts by kind and the last kEndRecords ends. Written by the radio worker only;
 // a reader takes a copy (a torn record costs one line of a diagnostic, nothing else). No network identity is kept: the band
 // and the channel, never a name or an address.
-constexpr unsigned kEndKinds = 8, kEndRecords = 8;
+constexpr unsigned kEndKinds = 10, kEndRecords = 8;
 enum EndKind : uint8_t {
   kEndOurs = 0,       // our leave, a stop, a suspend, the SET20 deadline, a replaced request
   kEndDeauth = 1,     // the access point's deauthentication
@@ -87,6 +87,8 @@ enum EndKind : uint8_t {
   kEndNoAnswer = 5,   // the join never associated (no answer, refused, failed)
   kEndVdevStopped = 6,
   kEndProbeTimeout = 7,
+  kEndSaQuery = 8,
+  kEndGroupKey = 9,
 };
 
 inline const char *endKindName(uint32_t k)
@@ -100,6 +102,8 @@ inline const char *endKindName(uint32_t k)
   case kEndNoAnswer: return "noassoc";
   case kEndVdevStopped: return "vdev-stop";
   case kEndProbeTimeout: return "probe-timeout";
+  case kEndSaQuery: return "sa-query";
+  case kEndGroupKey: return "group-key";
   default: return "?";
   }
 }

@@ -1064,6 +1064,7 @@ constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapSh
                    kDot11CapShortSlot = 0x0400;
 constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50;
 constexpr uint16_t kDot11ReasonUnspecified = 1, kDot11ReasonLeaving = 3, kDot11ReasonInactivity = 4;
+constexpr uint16_t kDot11ReasonClass2 = 6, kDot11ReasonClass3 = 7, kDot11ReasonGroupKeyTimeout = 16;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
