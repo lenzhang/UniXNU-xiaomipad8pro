@@ -20,12 +20,12 @@ int main()
   CHECK(s.effective == 0 && s.holder() == kCeilingClients);
   // PianoThermal's passive trip (client 0, the old callers' null param2): 160 MHz.
   CHECK(s.set(kCeilingThermal, 160000, &changed) && changed && s.effective == 160000 && s.holder() == kCeilingThermal);
-  // Power Saver (client 1) asks 342 MHz: the thermal 160 MHz stays in force.
-  CHECK(s.set(kCeilingPolicy, 342000, &changed) && !changed && s.effective == 160000);
-  // The trip clears: Power Saver's 342 MHz now.
-  CHECK(s.set(kCeilingThermal, 0, &changed) && changed && s.effective == 342000 && s.holder() == kCeilingPolicy);
+  // Power Saver (client 1) asks 607 MHz: the thermal 160 MHz stays in force.
+  CHECK(s.set(kCeilingPolicy, 607000, &changed) && !changed && s.effective == 160000);
+  // The trip clears: Power Saver's 607 MHz now.
+  CHECK(s.set(kCeilingThermal, 0, &changed) && changed && s.effective == 607000 && s.holder() == kCeilingPolicy);
   // A repeat changes nothing.
-  CHECK(s.set(kCeilingPolicy, 342000, &changed) && !changed && s.effective == 342000);
+  CHECK(s.set(kCeilingPolicy, 607000, &changed) && !changed && s.effective == 607000);
   // A lower thermal ceiling under Power Saver wins; Power Saver ending leaves it.
   CHECK(s.set(kCeilingThermal, 222000, &changed) && changed && s.effective == 222000);
   CHECK(s.set(kCeilingPolicy, 0, &changed) && !changed && s.effective == 222000 && s.holder() == kCeilingThermal);
@@ -39,14 +39,14 @@ int main()
     CHECK(!boostArgumentsFit(342, above32, 0));
   }
   CHECK(boostArgumentsFit(342, 80, 967));
-  CHECK(kLowCapDefaultMhz == 342 && lowCapValid(0) && lowCapValid(160) && lowCapValid(342) && lowCapValid(1100));
+  CHECK(kLowCapDefaultMhz == 607 && lowCapValid(0) && lowCapValid(160) && lowCapValid(342) && lowCapValid(607) && lowCapValid(1100));
   CHECK(!lowCapValid(1) && !lowCapValid(159) && !lowCapValid(1101));
   CHECK(powerStateValid(kPowerGovernor) && powerStateValid(kPowerFloor) && powerStateValid(kPowerLowCap) && !powerStateValid(3));
   // Only Low Power sets a ceiling: performance released (kPowerFloor) is the governor alone, a switched-off or invalid value none.
   CHECK(powerStateEffective(kPowerGovernor) == kPowerGovernor && powerStateEffective(kPowerFloor) == kPowerGovernor &&
         powerStateEffective(kPowerLowCap) == kPowerLowCap);
-  CHECK(powerCapMhz(kPowerGovernor, 342) == 0 && powerCapMhz(kPowerFloor, 342) == 0 && powerCapMhz(kPowerLowCap, 342) == 342);
-  CHECK(powerCapMhz(kPowerLowCap, 0) == 0 && powerCapMhz(kPowerLowCap, 100) == 0 && powerCapMhz(7, 342) == 0);
+  CHECK(powerCapMhz(kPowerGovernor, 607) == 0 && powerCapMhz(kPowerFloor, 607) == 0 && powerCapMhz(kPowerLowCap, 607) == 607);
+  CHECK(powerCapMhz(kPowerLowCap, 0) == 0 && powerCapMhz(kPowerLowCap, 100) == 0 && powerCapMhz(7, 607) == 0);
   CeilingSlots packTest = s;
   CHECK(!packTest.set(kCeilingPack, 0, &changed));  // the four public slots cannot write the pack cap
   packTest.setPack(900000, &changed);
@@ -54,13 +54,12 @@ int main()
   CHECK(packTest.set(kCeilingThermal, 0, &changed) && changed && packTest.effective == 900000 && packTest.holder() == kCeilingPack);
   packTest.setPack(0, &changed);
   CHECK(changed && !packTest.effective && packTest.holder() == kCeilingClients);
-  // The fence model picks the default: the 60 Hz ceiling is the lowest level that keeps two heartbeats in every latch phase with
-  // 1 ms of margin.
+  // 607 MHz is the lowest stock OPP that draws the whole desktop (4 Mcycles, 1.1x FrameMargin) within a 120 Hz refresh (8.33 ms - 0.5 ms).
   {
     const uint32_t table[] = {160, 222, 342, 389, 443, 525, 607, 660, 734};
     uint32_t cap = 0;
     for (uint32_t mhz : table) {
-      if (!cap && powerFenceUs(mhz) + kFence60MarginUs <= kFence60Us) cap = mhz;
+      if (!cap && 4000u * 1100u / mhz <= kFence60Us - 500u) cap = mhz;
     }
     CHECK(cap == kLowCapDefaultMhz);
     CHECK(powerFenceUs(222) == 7900 && powerFenceUs(160) > kFence60Us && powerFenceUs(222) <= kFence60Us && powerFenceUs(0) == 0);
@@ -69,11 +68,11 @@ int main()
   {
     CeilingSlots p;
     bool c = false;
-    CHECK(p.set(kCeilingLowPower, 342000, &c) && c && p.effective == 342000 && p.holder() == kCeilingLowPower);
+    CHECK(p.set(kCeilingLowPower, 607000, &c) && c && p.effective == 607000 && p.holder() == kCeilingLowPower);
     CHECK(p.set(kCeilingThermal, 222000, &c) && c && p.effective == 222000 && p.holder() == kCeilingThermal);
     CHECK(p.set(kCeilingLowPower, 0, &c) && !c && p.effective == 222000);
     CHECK(p.set(kCeilingThermal, 0, &c) && c && p.effective == 0);
-    CHECK(!strcmp(ceilingClientName(kCeilingLowPower), "low power 60 Hz"));
+    CHECK(!strcmp(ceilingClientName(kCeilingLowPower), "low power"));
   }
   CHECK(boostArgumentsFit(UINT32_MAX / 1000u, UINT32_MAX, 0));
   CHECK(!boostArgumentsFit(UINT32_MAX / 1000u + 1u, 80, 0));

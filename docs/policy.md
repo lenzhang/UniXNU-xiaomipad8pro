@@ -118,7 +118,7 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 | power key | – | – | – | off; level 1; a long press | macOS's own (PianoInput's HID Power usage, as today) |
 | power key (suspended) | – | – | – | bit 1 | 0062 wakes and swallows the press |
 | profile | – | external, LPM off | – | – | **Balanced**: PianoThermal by the power source (0), no GPU ceiling |
-| profile | – | battery or unknown, or LPM on | – | – | **Power Saver**: PianoThermal's battery caps (`piano-thermal-profile` 1 with LPM), GPU ceiling 342 MHz when PianoA830's own maximum is above it, never over PianoThermal's passive ceiling |
+| profile | – | battery or unknown, or LPM on | – | – | **Power Saver**: PianoThermal's battery caps (`piano-thermal-profile` 1 with LPM), GPU ceiling 607 MHz when PianoA830's own maximum is above it, never over PianoThermal's passive ceiling |
 | idle | – | battery | – | on | macOS's idle sleep after 5 min (§7); PianoPolicy never overrides macOS's timers |
 
 ### 4. Design
@@ -301,7 +301,7 @@ implement the cover-open-only and keyboard-only-when-open rules.
 | `piano-policy-lid=1` | 0 | act on the cover (clamshell, clamshell sleep, AC adaptor); only after the hall polarity is verified, and with `piano-keyboard-lid=0` |
 | `piano-policy-profile=0` | 1 | no PianoThermal profile, no GPU ceiling |
 | `piano-policy-profile=2` | 1 | Low Power Mode is the only switch (2026-11-22): on = Power Saver (PianoThermal profile 1, the GPU ceiling), off = Balanced (profile 2) on battery too, no GPU ceiling |
-| `piano-policy-gpu-mhz=M` | 342 | Power Saver's GPU ceiling (160..1100; 0 none); sent only when `piano-gpu-dcvs-max` (above M) or `piano-gpu-maxlevel` is given |
+| `piano-policy-gpu-mhz=M` | 607 | Power Saver's GPU ceiling (160..1100; 0 none); sent only when `piano-gpu-dcvs-max` (above M) or `piano-gpu-maxlevel` is given |
 | `piano-policy-powerkey=0` | 1 | the power key stays macOS's |
 | `piano-policy-kbd=0` | 1 | no display wake by gpio95 |
 | `piano-policy-kbd-holdoff=MS` | 1000 | the display off at least this long before gpio95 counts (0..10000) |

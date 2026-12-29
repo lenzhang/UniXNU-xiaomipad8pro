@@ -90,7 +90,9 @@ constexpr uint32_t kDisplayFallbackMs = 2000;
 constexpr uint32_t kWakeGraceMs = 3000;
 constexpr const char *kWakeKeyWhy = "the display lit by itself a moment before the press began (motion, the cover, a key): a wake key only wakes";
 
-constexpr uint32_t kPowerSaverGpuKhz = 342000;   // Ubuntu power-saver OPP
+// Power Saver's GPU ceiling: the lowest level that draws the whole desktop, about 4 million cycles, within a 120 Hz refresh.
+// PianoA830 applies the lowest of its ceiling slots.
+constexpr uint32_t kPowerSaverGpuKhz = 607000;
 
 struct Config {
   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)

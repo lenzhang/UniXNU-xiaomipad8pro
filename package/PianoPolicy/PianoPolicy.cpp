@@ -27,7 +27,7 @@
 //                     clamshell rules see it), kIOPMSleepNow (the power key); requestUserActive (display wake: cover open, power
 //                     key with the display off, gpio95, AMD motion with the display off and the cover detached)
 //   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 0 by source, 1 Low Power, 2 Balanced, 3 High Power
-//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (342 MHz), 0 clears.
+//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (607 MHz), 0 clears.
 //                     With slots use client 1 (the lowest slot wins: PianoThermal's passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
 //                     PianoThermal's passive ceiling (the breadcrumb read; since 2026-12-01 its state/report messages wake this
 //                     thread and the put-back is at once — the 5 s tick only while a PianoThermal sends none)

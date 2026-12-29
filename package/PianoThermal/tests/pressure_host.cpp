@@ -174,14 +174,14 @@ void modes()
     onePass();
     COUNT(accepted);
     COUNT(pressureProperties.count("low-power-mode") && pressureProperties["low-power-mode"] == low);
-    COUNT(slots.khz[pianogpu::kCeilingPolicy] == (low ? 342000u : 0u));
+    COUNT(slots.khz[pianogpu::kCeilingPolicy] == (low ? 607000u : 0u));
     // Use the state delivered by gpuPowerStateReport through the same
     // decoding and independent slot as PianoA830::powerPolicyApply.
     const auto state = pianogpu::powerStateEffective(gpuReported);
     const auto mhz = pianogpu::powerCapMhz(state, pianogpu::kLowCapDefaultMhz);
-    COUNT(pianogpu::powerStateValid(gpuReported) && mhz == (low ? 342u : 0u) &&
+    COUNT(pianogpu::powerStateValid(gpuReported) && mhz == (low ? 607u : 0u) &&
           slots.set(pianogpu::kCeilingLowPower, mhz * 1000u, nullptr));
-    COUNT(slots.effective == (guarded ? 160000u : low ? 342000u : 0u));
+    COUNT(slots.effective == (guarded ? 160000u : low ? 607000u : 0u));
     COUNT(gT->profile_ == (low ? 1u : flags == 2 ? 3u : 2u));
     for (unsigned d = 0; d < 2; ++d) {
       const auto &ds = gT->sched_.domains[d];

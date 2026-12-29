@@ -14,6 +14,9 @@ Piano keeps its existing class, admission, direct keys and counters.
 yzddmr6/onepluspad-2pro-macos, commit e137b8fe7d42d0c9f86b0fc032254a768ea124b3 (BSD-2-Clause-Patent; its Sm8750Policy
   derives from this package): drivers/common/policy/Sm8750Policy/{Policy.h,Sm8750Policy.cpp,tests/policy_host.cpp}: a closed cover
   on external power left to macOS's clamshell rule, no demand sleep. Adapted: Piano's battery display-off choice stays.
+yzddmr6/onepluspad-2pro-macos, commit 67ddc545f1500a0e416f9f02e0585a38b0fc5bba (BSD-2-Clause-Patent):
+  drivers/common/policy/Sm8750Policy/{Policy.h,Sm8750Policy.cpp,tests/policy_host.cpp}: Low Power Mode GPU ceiling raised from
+  342 MHz to 607 MHz (the lowest level that draws the whole desktop within a 120 Hz refresh).
 
 Other references:
 

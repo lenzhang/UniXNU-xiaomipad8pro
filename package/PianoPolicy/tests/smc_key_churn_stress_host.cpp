@@ -214,7 +214,7 @@ static void churn()
     const bool reopened = i != 0 && expectedRoot.back() == kClamshellOpened;
     CHECK(userActive == unsigned(reopened));
     CHECK(engine.gpuHeld() == held);
-    if (!held) CHECK(engine.gpuWritten() == (p.lpm ? 342000u : 0u));
+    if (!held) CHECK(engine.gpuWritten() == (p.lpm ? kPowerSaverGpuKhz : 0u));
     CHECK(engine.step(in, i).n == 0);
 
     // Reuse the previous reply as the next request, including an attempted write with a poisoned payload.

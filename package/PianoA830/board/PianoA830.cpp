@@ -1281,7 +1281,7 @@ void registerGpuCacheBatch()
 }
 // ---- the power policy: Low Power's ceiling (PianoGpuCeiling.h; machdep.piano_gpu_lpm_cap, _power_state) ------------------------
 IOReturn ceilingSet(uintptr_t client, uintptr_t khz);
-volatile uint32_t gLowCapMhz;        // the ceiling of kPowerLowCap: 0 off, 160..1100 (default 342)
+volatile uint32_t gLowCapMhz;        // the ceiling of kPowerLowCap: 0 off, 160..1100 (default 607)
 volatile uint32_t gPowerState;       // PianoThermal's last report (pianogpu::kPowerGovernor / kPowerFloor / kPowerLowCap)
 volatile uint32_t gPowerApplied = ~0u, gPowerStateInForce;
 void powerPolicyApply(const char *why)

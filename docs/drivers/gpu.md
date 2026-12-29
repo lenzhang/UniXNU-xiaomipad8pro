@@ -873,8 +873,8 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   table 2 (the same rows 2 C lower), is root's test override `machdep.piano_gpu_skin_profile=1`. The skin table switch
   (`machdep.piano_gpu_skin_table`) decides only with the policy 0 ([thermal.md](thermal.md) §16).
 - **Power policy** (`PianoGpuCeiling.h`; PianoThermal reports the state through `piano-gpu-power-state`, read-only
-  `machdep.piano_gpu_power_state`): **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342, the
-  same tablet's Ubuntu power-saver maximum; root `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise,
+  `machdep.piano_gpu_power_state`): **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 607, the
+  lowest level that draws the whole desktop within a 120 Hz refresh; root `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise,
   whatever the supply and the charge: the GPU's work and the frames the display shows drive the clock (`A830Governor.h`). Until 2026-12-27 external power and High Power held 607 MHz, a 607 MHz input floor held in
   every state, and a battery under 30 % got the Low Power ceiling. The GPU's pack ceiling is the separate pack ladder (`PianoGpuBattery.h`
   `packBands`, the rung in param4 bits 2 and up, ceiling holder 5): 1050 / 900 / 734 / 607 / 342 MHz at 50 / 52 / 54 / 56 / 58 C, each

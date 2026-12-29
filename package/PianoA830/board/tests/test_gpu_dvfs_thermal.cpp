@@ -695,9 +695,9 @@ void testEnergyModes()
     applyEnergyMode(engine, input, kThermalBalanced, 0);
     expectThermalVote(12);
     input.lpm = true;
-    applyEnergyMode(engine, input, kThermalSaver, 342000);
+    applyEnergyMode(engine, input, kThermalSaver, 607000);
     sensors.tick();
-    expectVote(3, 342000);
+    expectVote(7, 607000);
     CHECK(uint8_t(guard.thermalSnapshot()) == 12 && slots.holder() == pianogpu::kCeilingPolicy);
 
     // Thermal slot 0 can lower the cap even during Low Power. High Power and Balanced leave that slot in force.
@@ -706,7 +706,7 @@ void testEnergyModes()
     sensors.tick();
     expectVote(1, 160000);
     input.hpm = true;
-    applyEnergyMode(engine, input, kThermalSaver, 342000, false);
+    applyEnergyMode(engine, input, kThermalSaver, 607000, false);
     sensors.tick();
     expectVote(1, 160000);
     input.lpm = false;
@@ -765,11 +765,11 @@ void testEnergyModeSkinTransitions()
       const auto checkMode = [&](unsigned mode, uint8_t skinLevel, uint8_t passive = 0) {
         input.lpm = mode == low;
         input.hpm = mode == high;
-        applyEnergyMode(engine, input, profiles[mode], input.lpm ? 342000 : 0, mode != previous);
+        applyEnergyMode(engine, input, profiles[mode], input.lpm ? 607000 : 0, mode != previous);
         previous = mode;
         sensors.tick();
         CHECK(uint8_t(guard.thermalSnapshot()) == skinLevel);
-        const uint8_t level = passive ? passive : input.lpm ? 3 : skinLevel;
+        const uint8_t level = passive ? passive : input.lpm ? std::min<uint8_t>(7, skinLevel) : skinLevel;
         expectVote(level, expectedMhz[level - 1] * 1000);
       };
       const int32_t enter = docked ? 55000 : 45000;
@@ -795,6 +795,7 @@ void testEnergyModeSkinTransitions()
       checkMode(low, held, 1);
       input.thermal = Thermal::normal;
       setCeiling(pianogpu::kCeilingThermal, 0);
+      sensors.tick();
       checkMode(low, held);
       checkMode(high, held);
       CHECK(guard.high() && guard.thermal().cause == A830R3bThermal::CauseSkinUnknown);
@@ -835,7 +836,7 @@ void testSimultaneousTripAndModeChange()
               const auto apply = [&](unsigned mode, bool changed) {
                 input.lpm = mode == low;
                 input.hpm = mode == high;
-                applyEnergyMode(engine, input, profiles[mode], input.lpm ? 342000 : 0, changed);
+                applyEnergyMode(engine, input, profiles[mode], input.lpm ? 607000 : 0, changed);
               };
               apply(from, true);
               sensors.tick();
@@ -864,7 +865,7 @@ void testSimultaneousTripAndModeChange()
               uint8_t guardCap = docked ? band.docked : band.mobile;
               if (fault == Fault::staleSkin || fault == Fault::disabledXo)
                 guardCap = std::min<uint8_t>(guardCap, A830R3bThermal::Skin45Level);
-              const uint8_t expected = hard ? 1 : to == low ? 3 : guardCap;
+              const uint8_t expected = hard ? 1 : to == low ? std::min<uint8_t>(7, guardCap) : guardCap;
               CHECK(dcvs.ceiling() == expected && dcvs.level() <= expected && power.votedLevel() <= expected);
               CHECK(guard.high() == !hard && power.qualificationLatched() == hard);
               if (hard) CHECK(lowVotes == 0 && !recovery.pending() && !power.qualificationBlocked());
@@ -1232,7 +1233,7 @@ void testEnvelope()
   // 6. the battery lane under the new rows (independent of the skin table): the pack ladder caps the vote whatever the skin row, a
   //    missing pack reading keeps a hot rung. Since the pack ladder replaced it
   //    (2026-12-05), BatteryGuard's 48 C level no longer caps the GPU at 342 by itself: at 48 C pack and 40 C skin the vote is
-  //    1100 MHz in the other Energy Modes; in Low Power the Energy Mode's own 342 MHz ceiling holds.
+  //    1100 MHz in the other Energy Modes; in Low Power the Energy Mode's own 607 MHz ceiling holds.
   {
     using pianothermal::perf::BatteryGuard;
     boot(1100, 1);
@@ -1263,7 +1264,7 @@ void testEnvelope()
     CHECK(battery.level() == BatteryHeat::hot && pack.rung == 0 && guard.thermal().skinCap == 14);
     expectVote(14, 1100000);   // BatteryGuard hot alone: no cap
     report(true, 48000, 40000, PowerState::lowPower);
-    expectVote(3, 342000);     // Low Power's 342 MHz ceiling under a hot pack, under a 40 C skin
+    expectVote(7, 607000);     // Low Power's 607 MHz ceiling under a hot pack, under a 40 C skin
     report(true, 49999, 40000);
     CHECK(battery.level() == BatteryHeat::hot && guard.thermal().skinCap == 14);
     expectVote(14, 1100000);

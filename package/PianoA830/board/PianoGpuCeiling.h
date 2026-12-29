@@ -20,7 +20,7 @@ inline const char *ceilingClientName(unsigned client)
   switch (client) {
   case kCeilingThermal: return "thermal";
   case kCeilingPolicy: return "power profile";
-  case kCeilingLowPower: return "low power 60 Hz";
+  case kCeilingLowPower: return "low power";
   case kCeilingPack: return "battery temperature";
   default: return "client";
   }
@@ -64,20 +64,15 @@ struct CeilingSlots {
 
 // The GPU's power policy (PianoThermal reports the state through "piano-gpu-power-state"). The chosen Energy Mode bounds the clock,
 // the GPU's work drives it inside that bound:
-//   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 342 MHz, the
-//                   same tablet's Ubuntu power-saver maximum and an OPP of every speed bin) in ceiling slot kCeilingLowPower;
+//   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 607 MHz, the
+//                   lowest level that draws the whole desktop, about 4 million cycles, within a 120 Hz refresh, and an OPP of every
+//                   speed bin) in ceiling slot kCeilingLowPower;
 //   every other     the governor alone, up to the other ceilings. kPowerFloor is PianoThermal's word for performance released (external
 //   state           power, or High Power on battery); neither the supply nor the state of charge moves the GPU's clock.
 // Until 2026-12-27 kPowerFloor held 607 MHz through every submission stream, a second 607 MHz input floor did so in all states, and a
 // battery under 30 % got the Low Power ceiling in every mode. On pad1 607 MHz alone was 54..61 % of the time at 2.8..3.9 % busy
 // (2026-12-22). What a frame needs in time it asks for itself (A830Governor::frame).
-// The ceiling's level comes from one model of the compositor's fence wait: a light desktop's frame took 7.4 ms from WindowServer's
-// heartbeat to the flush at 222 MHz (installed line, fence wait 7-9 ms); with about 1 ms that does not scale with frequency and 0.5 ms
-// of the display worker's 1 ms fence poll: wait = 1.5 + 6.4 x 222 / MHz ms (powerFenceUs).
-//   60 Hz:  one swap is outstanding and the latch comes up to one panel period (8.33 ms) after the flush, so two heartbeats
-//           (16.67 ms) hold in every phase only with a wait of 8.33 ms or less: 160 MHz 10.4 ms (no), 222 MHz 7.9 ms (0.4 ms of
-//           margin, measured as a rigid 60 /s only with the lightest desktop), 342 MHz 5.7 ms -> 342, the lowest level with margin.
-constexpr uint32_t kLowCapDefaultMhz = 342, kLowCapMinMhz = 160, kLowCapMaxMhz = 1100;
+constexpr uint32_t kLowCapDefaultMhz = 607, kLowCapMinMhz = 160, kLowCapMaxMhz = 1100;
 enum : uint32_t { kPowerGovernor = 0, kPowerFloor = 1, kPowerLowCap = 2 };
 constexpr bool powerStateValid(uintptr_t state) { return state <= kPowerLowCap; }
 constexpr bool lowCapValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kLowCapMinMhz && mhz <= kLowCapMaxMhz); }

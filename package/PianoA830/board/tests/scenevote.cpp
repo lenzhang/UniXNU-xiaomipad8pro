@@ -225,8 +225,8 @@ void testModes()
           for (const auto heat : {perf::BatteryHeat::normal, perf::BatteryHeat::warm}) {
             const Scene s{external, external && strong, mode == 1, mode == 2, soc, heat};
             boot(s);
-            const uint32_t top = mode == 1 ? 342 : 1100;
-            EXPECT(gCeiling.effective == (mode == 1 ? 342'000u : 0u), "%s at %d %%: ceiling %u kHz", name(s), soc, gCeiling.effective);
+            const uint32_t top = mode == 1 ? 607 : 1100;
+            EXPECT(gCeiling.effective == (mode == 1 ? 607'000u : 0u), "%s at %d %%: ceiling %u kHz", name(s), soc, gCeiling.effective);
             const Run load = play(flood(), 400 * ms);
             EXPECT(load.highest == top, "%s at %d %%: a saturated GPU reached %u MHz", name(s), soc, load.highest);
             const auto levels = [&] { for (const auto &l : bin2) if (l.khz / 1000 == top) return true; return false; };
@@ -272,8 +272,8 @@ void testSwitch()
     gOps.retired = gOps.lastSubmitted;
   };
   phase(1100, "Automatic");
-  s.low = true;                  phase(342, "Low Power on");
-  s.external = s.strong = true;  phase(342, "Low Power, plugged in");
+  s.low = true;                  phase(607, "Low Power on");
+  s.external = s.strong = true;  phase(607, "Low Power, plugged in");
   s.low = false;                 phase(1100, "Low Power off");
   s.external = false;            phase(1100, "unplugged");
   // The other slots keep winning, whatever the mode says.
@@ -290,7 +290,7 @@ void testSwitch()
   gCeilingLock = nullptr;
   EXPECT(s.report() == kIOReturnNotReady && !gCeiling.effective, "%u kHz", gCeiling.effective);
   gCeilingLock = &ceilingLock;
-  phase(342, "Low Power after the lock");
+  phase(607, "Low Power after the lock");
 }
 
 // Two frames in flight, their fences overlapping, and Low Power chosen between them: the vote stays under the ceiling at once and the
@@ -300,13 +300,13 @@ void testOverlap()
   Scene s;
   boot(s);
   std::vector<Frame> plan;
-  for (unsigned v = 0; v < 120; ++v) plan.push_back({v * vsync + ms, (v + 2) * vsync, 3000});
+  for (unsigned v = 0; v < 120; ++v) plan.push_back({v * vsync + ms, (v + 2) * vsync, 5500});
   uint32_t above = 0;
   const Run r = play(plan, 1'200 * ms, [&](uint64_t t) {
     if (t == 500 * ms) { s.low = true; CHECK(s.report() == kIOReturnSuccess); }
     if (t > 501 * ms) above = std::max(above, mhzNow());
   });
-  EXPECT(r.frames == 120 && r.highest >= 389 && above <= 342, "%u frames, %u MHz before, %u MHz after Low Power", r.frames, r.highest, above);
+  EXPECT(r.frames == 120 && r.highest >= 660 && above <= 607, "%u frames, %u MHz before, %u MHz after Low Power", r.frames, r.highest, above);
   // Two overlapping frames after a pause start at the resume clock, and nothing of it is left once both are done.
   s.low = false;
   boot(s);
@@ -324,14 +324,14 @@ void testFailedVote()
   for (const bool low : {false, true}) {
     const Scene s{.low = low, .soc = 29};
     boot(s, true);
-    const uint32_t top = low ? 342 : 1100;
+    const uint32_t top = low ? 607 : 1100;
     gOps.fail["perfVote"] = kIOReturnTimeout;
     const Run r = play(frames(3000, 2), 2'000 * ms);
     EXPECT(dcvs.stats().voteFailures == 1 && recovery.stats().recoveries == 1 && !recovery.lost(), "%u failures, %u recoveries",
            dcvs.stats().voteFailures, recovery.stats().recoveries);
     EXPECT(r.highest <= top && r.frames >= 200, "%u MHz, %u frames", r.highest, r.frames);
     CHECK(s.report() == kIOReturnSuccess);   // PianoThermal's next report, 10 s apart at the most
-    EXPECT(gCeiling.effective == (low ? 342'000u : 0u), "%u kHz", gCeiling.effective);
+    EXPECT(gCeiling.effective == (low ? 607'000u : 0u), "%u kHz", gCeiling.effective);
   }
 }
 
@@ -351,7 +351,7 @@ void testSlumber()
   EXPECT(power.phase() == A830PowerSlumber && gOps.votes.size() == votes, "a report woke the GPU or voted");
   CHECK(!power.acquire());
   power.release();
-  EXPECT(mhzNow() <= 342, "woke at %u MHz in Low Power", mhzNow());
+  EXPECT(mhzNow() <= 607, "woke at %u MHz in Low Power", mhzNow());
   s.low = false;
   CHECK(s.report() == kIOReturnSuccess);
   play({}, 500 * ms);
