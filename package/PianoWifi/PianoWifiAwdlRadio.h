@@ -205,6 +205,7 @@ __attribute__((noinline)) void awdlEnd()
   auto &a = gAwdlPass->engine;
   const uint64_t deadline = nowMs() + 45;
   while (!gChipDead && gLink.ce) {
+    const uint32_t seen = gMsixWake.now();
     a.shutdown(nowMs());
     if (a.quiet() && !a.deleting) break;
     if (nowMs() >= deadline && a.quiet()) break;
@@ -215,7 +216,7 @@ __attribute__((noinline)) void awdlEnd()
     linkPump(gLink, nowMs());
     const pw_awdl_events noSink = {};
     awdlPollMo(*gAwdlPass, false, false, noSink);
-    IOSleep(1);
+    linkSleep(seen);
   }
   __atomic_store_n(&piano_wcn_wifi_ch6_coex, 0u, __ATOMIC_RELEASE);
   // Distinguish status-only reception from payload delivery at the RAM boot without logging any peer data.
