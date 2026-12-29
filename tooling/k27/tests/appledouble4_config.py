@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 
-GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 ROOT = Path(__file__).resolve().parents[3]
 KERNEL = ROOT / 'tooling/kernel'
@@ -54,7 +53,8 @@ def board_text(baseline):
         for data in changes(baseline):
             subprocess.run(['git', 'apply', '--include=' + BOARD, '--whitespace=nowarn', '-'],
                            cwd=work, input=data, check=True,
-                           env=dict(GIT_ENV, GIT_CEILING_DIRECTORIES=str(ROOT)))
+                           env=dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                                    GIT_CEILING_DIRECTORIES=str(ROOT)))
         yield from (Path(work) / BOARD).read_text().splitlines()
 
 

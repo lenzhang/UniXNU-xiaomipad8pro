@@ -31,7 +31,7 @@ def export(tmp, base, patches):
     for name in ('DarwinBoot.c', 'Entry.S', 'WindowSize.h', 'BootArgs.h'):
         shutil.copyfile(base / name, driver / name)
     # Stage only the sources needed here. Never apply against the enclosing checkout.
-    env = dict(GIT_ENV, GIT_CEILING_DIRECTORIES=str(tmp.parent))
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_')}, GIT_CEILING_DIRECTORIES=str(tmp.parent))
     for series, tree, paths in [
         (patches, 'darwinboot', [str(DRIVER / f) for f in ('DarwinBoot.c', 'Entry.S', 'WindowSize.h')]),
         (patches, 'mu-silicium', [str(MU / 'Include/PianoBoot/*.h'), str(BM / 'EarlyBootPicture.h')]),
