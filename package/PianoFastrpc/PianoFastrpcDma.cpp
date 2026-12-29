@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The DSP's memory in the kernel (PianoFastrpcDma.h). One lock, gLock, covers the budget, the address space, the table, its
-// TLB maintenance, the bank's fault registers and the counters. It is a leaf: nothing here calls out while it is held.
-// The host tests build this file against tests/dma_shim.h: IOKit's descriptors over fake scattered pages, and an SMMU model
-// that walks what cleanTable() published.
+// The DSP's memory in the kernel (PianoFastrpcDma.h). One lock, gLock, covers the budget, the address spaces, every bank's
+// table, its TLB maintenance, the banks' fault registers and the counters. It is a leaf: nothing here calls out while it is
+// held. The host tests build this file against tests/dma_shim.h: IOKit's descriptors over fake scattered pages, and an SMMU
+// model that walks what cleanTable() published.
 #include "PianoFastrpcDma.h"
 #include "FastrpcSmmu.h"
 #ifndef PF_DMA_HOST_TEST
@@ -58,9 +58,12 @@ using fastrpcsmmu::kPage;
 constexpr uint64_t kSmmuBytes = 0x100000;
 IOLock *gLock;
 PfDmaBudget gBudget;
-PfIova gSpace;
-fastrpcsmmu::Bank gBank;
-uint64_t *gRoot;                            // the bank walks it from the start on, so it is never freed
+PfIova gSpace[PF_CLIENTS];                  // one 3.5 GiB 32-bit space per compute-cb bank
+fastrpcsmmu::Bank gBanks[PF_CLIENTS];       // the SMMU state of each bank
+uint64_t *gRoots[PF_CLIENTS];               // each bank walks its root table from the start on, so it is never freed
+IOBufferMemoryDescriptor *gRootMem[PF_CLIENTS];
+uint64_t gRootPa[PF_CLIENTS];               // each root table's physical address (off the start's stack frame)
+unsigned gBanksUp;                          // banks installed and translating
 PfDmaFacts gFacts;                          // the counters and the last fault; pf_dma_facts() fills in the rest
 
 uint64_t pagePa(IOBufferMemoryDescriptor *memory, uint64_t offset, IOByteCount *run = nullptr) {
@@ -77,9 +80,9 @@ IOBufferMemoryDescriptor *tablePages(uint32_t pages) {
 }
 
 // gLock is held. The caller logs the fault once the lock is free.
-fastrpcsmmu::Fault takeFaultLocked() {
+fastrpcsmmu::Fault takeFaultLocked(unsigned bank) {
     SmmuIo io;
-    const fastrpcsmmu::Fault f = fastrpcsmmu::takeFault(gBank, io);
+    const fastrpcsmmu::Fault f = fastrpcsmmu::takeFault(gBanks[bank], io);
     if (f.fsr) {
         ++gFacts.faults;
         gFacts.fsr = f.fsr;
@@ -94,32 +97,32 @@ void sayFault(const fastrpcsmmu::Fault &f) {
 }
 
 // Point the blocks of a buffer at its level-3 tables (null: at nothing). gLock is held.
-void setBlocks(uint64_t iova, uint32_t blocks, IOBufferMemoryDescriptor *tables) {
-    uint64_t *const entry = fastrpcsmmu::blockEntry(gRoot, iova);
+void setBlocks(unsigned bank, uint64_t iova, uint32_t blocks, IOBufferMemoryDescriptor *tables) {
+    uint64_t *const entry = fastrpcsmmu::blockEntry(gRoots[bank], iova);
     for (uint32_t i = 0; i < blocks; ++i) entry[i] = tables ? fastrpcsmmu::tableEntry(pagePa(tables, i * kPage)) : 0;
     cleanTable(entry, blocks * sizeof *entry);
 }
-uint64_t mapBlocks(uint64_t bytes, IOBufferMemoryDescriptor *tables) {
+uint64_t mapBlocks(unsigned bank, uint64_t bytes, IOBufferMemoryDescriptor *tables) {
     IOLockLock(gLock);
-    const uint64_t iova = pf_iova_alloc(&gSpace, bytes);
+    const uint64_t iova = pf_iova_alloc(&gSpace[bank], bytes);
     if (iova) {
-        setBlocks(iova, pf_iova_blocks(bytes), tables);
+        setBlocks(bank, iova, pf_iova_blocks(bytes), tables);
         ++gFacts.maps;
     } else ++gFacts.no_address;
     IOLockUnlock(gLock);
     return iova;
 }
 // False when the SMMU did not confirm: a translation can be left, so the run stays taken.
-bool unmapBlocks(uint64_t iova, uint64_t bytes) {
+bool unmapBlocks(unsigned bank, uint64_t iova, uint64_t bytes) {
     SmmuIo io;
     IOLockLock(gLock);
-    setBlocks(iova, pf_iova_blocks(bytes), nullptr);
-    const bool synced = fastrpcsmmu::bankSync(gBank, io);
+    setBlocks(bank, iova, pf_iova_blocks(bytes), nullptr);
+    const bool synced = fastrpcsmmu::bankSync(gBanks[bank], io);
     if (synced) {
-        pf_iova_free(&gSpace, iova, bytes);
+        pf_iova_free(&gSpace[bank], iova, bytes);
         ++gFacts.unmaps;
     }
-    const fastrpcsmmu::Fault f = takeFaultLocked();
+    const fastrpcsmmu::Fault f = bank < gBanksUp ? takeFaultLocked(bank) : fastrpcsmmu::Fault{};
     IOLockUnlock(gLock);
     sayFault(f);
     return synced;
@@ -141,27 +144,34 @@ void returnBudget(uint64_t bytes, bool failed) {
     IOLockUnlock(gLock);
 }
 
-// One try to take a bank and route the streams to it: nullptr, else what failed, with the SMMU as it was found.
-__attribute__((noinline)) const char *takeBank(uint64_t rootPa, uint32_t *sctlr, uint32_t *actlr) {
+// One try to take a free context bank and route the CB's streams to it: nullptr, else what failed, with the SMMU as it
+// was found. claimed holds the groups of the banks installed before this one; on success the bank joins it.
+__attribute__((noinline)) const char *takeBank(unsigned index, uint64_t rootPa, const uint16_t *streams, unsigned nstreams,
+                                               uint64_t claimed[2], uint32_t *sctlr, uint32_t *actlr) {
     SmmuIo io;
     IOLockLock(gLock);
-    gBank = fastrpcsmmu::plan(io, kSmmuBytes, pianoram::gate().top);
-    const char *error = fastrpcsmmu::install(gBank, rootPa, io);
+    fastrpcsmmu::Bank p = fastrpcsmmu::plan(io, kSmmuBytes, pianoram::gate().top, streams, nstreams, claimed);
+    gBanks[index] = p;                      // for the failure log's bank number; replaced below on success
+    const char *error = fastrpcsmmu::install(p, rootPa, io);
     if (!error) {
-        gFacts.translating = 1;
-        *sctlr = io.rd(gBank.cb() + fastrpcsmmu::kSctlr);
-        *actlr = io.rd(gBank.cb() + fastrpcsmmu::kActlr);
-    } else if (!gBank.error) fastrpcsmmu::withdraw(gBank, rootPa, io);
+        for (unsigned k = 0; k < p.nstreams; ++k) fastrpcsmmu::mark(claimed, p.group[k]);
+        *sctlr = io.rd(p.cb() + fastrpcsmmu::kSctlr);
+        *actlr = io.rd(p.cb() + fastrpcsmmu::kActlr);
+    } else if (!p.error) fastrpcsmmu::withdraw(p, rootPa, io);
     IOLockUnlock(gLock);
     return error;
 }
 } // namespace
 
 bool pf_dma_init(uint64_t ram) {
-    gBank = {};
-    gRoot = nullptr;
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+        gBanks[b] = {};
+        gRoots[b] = nullptr;
+        gRootMem[b] = nullptr;
+        pf_iova_init(&gSpace[b]);
+    }
+    gBanksUp = 0;
     gFacts = {};
-    pf_iova_init(&gSpace);
     pf_dma_budget_init(&gBudget, ram);
     gLock = IOLockAlloc();                  // last: the state text can be read from here on
     return gLock != nullptr;
@@ -169,36 +179,86 @@ bool pf_dma_init(uint64_t ram) {
 
 int pf_dma_start() {
     using namespace fastrpcsmmu;
-    IOBufferMemoryDescriptor *root = tablePages(kRootPages);
-    if (!root || !mapSmmu(kSmmuBytes)) {
-        if (root) root->release();
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+        IOBufferMemoryDescriptor *root = tablePages(kRootPages);
+        if (!root) {
+            for (unsigned k = 0; k < b; ++k) {gRootMem[k]->release(); gRootMem[k] = nullptr;}
+            return -12;
+        }
+        gRootMem[b] = root;
+        uint64_t pa[kRootPages];
+        for (unsigned i = 0; i < kRootPages; ++i) pa[i] = pagePa(root, i * kPage);
+        gRootPa[b] = pa[0];
+        gRoots[b] = static_cast<uint64_t *>(root->getBytesNoCopy());
+        initRoot(gRoots[b], pa);
+        cleanTable(gRoots[b], kRootPages * kPage);
+    }
+    if (!mapSmmu(kSmmuBytes)) {
+        for (unsigned b = 0; b < PF_CLIENTS; ++b) {gRootMem[b]->release(); gRootMem[b] = nullptr;}
         return -12;
     }
-    uint64_t pa[kRootPages];
-    for (unsigned i = 0; i < kRootPages; ++i) pa[i] = pagePa(root, i * kPage);
-    gRoot = static_cast<uint64_t *>(root->getBytesNoCopy());
-    initRoot(gRoot, pa);
-    cleanTable(gRoot, kRootPages * kPage);
-    // Several kexts program this SMMU in the same second and share no lock: a lost race is planned again.
-    for (unsigned attempt = 0; attempt < 5; ++attempt) {
-        if (attempt) IOSleep(50);
+    uint64_t claimed[2] = {};
+    unsigned installed = 0;
+    int failed = 0;
+    for (unsigned b = 0; b < PF_CLIENTS && !failed; ++b) {
+        const PfComputeCb *const cb = pf_compute_cb(b);
+        uint16_t streams[PF_CB_STREAMS];
+        const unsigned nstreams = pf_compute_cb_streams(cb, streams);
         uint32_t sctlr = 0, actlr = 0;
-        const char *const error = takeBank(pa[0], &sctlr, &actlr);
-        if (!error) {
-            IOLog("PianoFastrpc: SMMU: streams %#x %#x %#x %#x translate through bank %u (groups %u %u %u %u, output %u bits, "
-                  "table %#llx, SCTLR %#x, ACTLR %#x)\n", kStream[0], kStream[1], kStream[2], kStream[3], gBank.bank,
-                  gBank.group[0], gBank.group[1], gBank.group[2], gBank.group[3], kPaBits[gBank.pasize],
-                  (unsigned long long)pa[0], sctlr, actlr);
-            return 0;
+        const char *error = nullptr;
+        // Several kexts program this SMMU in the same second and share no lock: a lost race is planned again.
+        for (unsigned attempt = 0; attempt < 5; ++attempt) {
+            if (attempt) IOSleep(50);
+            error = takeBank(b, gRootPa[b], streams, nstreams, claimed, &sctlr, &actlr);
+            if (!error) break;
+            IOLog("PianoFastrpc: SMMU: cb %u bank %d: %s\n", cb->reg, (int)gBanks[b].bank, error);
         }
-        IOLog("PianoFastrpc: SMMU: bank %d: %s\n", (int)gBank.bank, error);
+        if (!error) {
+            IOLog("PianoFastrpc: SMMU: cb %u streams %u translate through bank %u (table %#llx, SCTLR %#x, ACTLR %#x)\n",
+                  cb->reg, nstreams, gBanks[b].bank, (unsigned long long)gRootPa[b], sctlr, actlr);
+            ++installed;
+            continue;
+        }
+        failed = -16;
+        for (unsigned k = 0; k < installed; ++k) {
+            SmmuIo io;
+            IOLockLock(gLock);
+            withdraw(gBanks[k], gRootPa[k], io);
+            IOLockUnlock(gLock);
+        }
     }
-    return -16;                             // the root stays: a bank a foreign stream uses was left on over it
+    if (failed) {
+        // A bank a foreign stream still uses stays on over its root: keep that table, release the rest.
+        SmmuIo io;
+        for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+            bool on = false;
+            if (gRoots[b] && gBanks[b].bank != ~0u) {
+                IOLockLock(gLock);
+                on = fastrpcsmmu::bankOurs(gBanks[b], gRootPa[b], io) && (io.rd(gBanks[b].cb() + kSctlr) & kSctlrM);
+                IOLockUnlock(gLock);
+            }
+            if (on) continue;
+            gRootMem[b]->release();
+            gRootMem[b] = nullptr;
+            gRoots[b] = nullptr;
+        }
+        return failed;
+    }
+    IOLockLock(gLock);
+    gBanksUp = PF_CLIENTS;
+    gFacts.translating = 1;
+    IOLockUnlock(gLock);
+    return 0;
 }
 
 void pf_dma_check_fault() {
+    fastrpcsmmu::Fault f{};
     IOLockLock(gLock);
-    const fastrpcsmmu::Fault f = gFacts.translating ? takeFaultLocked() : fastrpcsmmu::Fault{};
+    if (gFacts.translating)
+        for (unsigned b = 0; b < gBanksUp; ++b) {
+            const fastrpcsmmu::Fault seen = takeFaultLocked(b);
+            if (seen.fsr) f = seen;
+        }
     IOLockUnlock(gLock);
     sayFault(f);
 }
@@ -211,19 +271,24 @@ PfDmaFacts pf_dma_facts() {
     facts.bytes = gBudget.used;
     facts.high = gBudget.high_water;
     facts.limit = gBudget.limit;
-    facts.blocks = gSpace.used;
-    facts.bank = gBank.bank;
+    uint64_t blocks = 0;
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) blocks += gSpace[b].used;
+    facts.blocks = (unsigned)blocks;
+    facts.bank = gBanksUp ? gBanks[0].bank : 0;
+    facts.banks = gBanksUp;
     IOLockUnlock(gLock);
     return facts;
 }
 
 OSDefineMetaClassAndStructors(PfBufferMemory, IOBufferMemoryDescriptor)
 
-PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView) {
+PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsigned bank) {
     const uint64_t bytes = pf_dma_allocation_bytes(requested);
+    if (bank >= PF_CLIENTS) return nullptr;
     if (!chargeBudget(bytes)) return nullptr;
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {
+        memory->bank = bank;
         if (memory->initDma(bytes, kernelView)) return memory;
         memory->release();
     }
@@ -255,18 +320,103 @@ bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
         }
     }
     cleanTable(leaf, blocks * kPage);
-    iova = mapBlocks(bytes, tables);
+    iova = mapBlocks(bank, bytes, tables);
     if (!iova) return false;
     charged = bytes;                        // from here on free() returns the charge
     return true;
 }
 
+PfBufferMemory *PfBufferMemory::import(task_t task, uint64_t address, uint64_t bytes, unsigned bank) {
+    if (!bytes || (bytes & (kPage - 1)) || !address || (address & (kPage - 1)) || bytes > PF_IOVA_BYTES ||
+        bank >= PF_CLIENTS) return nullptr;
+    if (!chargeBudget(bytes)) return nullptr;
+    PfBufferMemory *memory = new PfBufferMemory;
+    if (memory) {
+        memory->bank = bank;
+        if (memory->initImport(task, address, bytes)) return memory;
+        memory->release();
+    }
+    returnBudget(bytes, true);
+    return nullptr;
+}
+
+// The caller's range, pinned in its task: kIOMemoryPersistent keeps the VM object alive while the caller unmaps its VA.
+// The pages are wired (prepare) until free(); the IOBufferMemoryDescriptor base keeps a 4 KiB stub only so its own
+// free() has an initialized object, and the imported pages are exposed through the overrides below.
+bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
+    if (!task) return false;
+    IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
+        address, bytes, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+                             static_cast<IOOptionBits>(kIOMemoryPersistent), task);
+    if (!source) return false;
+    if (source->getLength() != bytes || source->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        source->release();
+        return false;
+    }
+    if (!initWithPhysicalMask(nullptr, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone),
+                              kPage, PF_POOL_ALIGN, 0)) {
+        source->complete(kIODirectionInOut);
+        source->release();
+        return false;
+    }
+    const uint32_t blocks = pf_iova_blocks(bytes);
+    tables = tablePages(blocks);
+    bool ok = tables != nullptr;
+    if (ok) {
+        uint64_t *const leaf = static_cast<uint64_t *>(tables->getBytesNoCopy());
+        for (uint64_t offset = 0; offset < bytes;) {
+            IOByteCount run = 0;
+            uint64_t pa = source->getPhysicalSegment(offset, &run, kIOMemoryMapperNone);
+            if (!pa || (pa & (kPage - 1)) || run < kPage) {ok = false; break;}
+            for (; run >= kPage && offset < bytes; run -= kPage) {
+                leaf[offset / kPage] = fastrpcsmmu::pageEntry(pa);
+                pa += kPage;
+                offset += kPage;
+            }
+        }
+        if (ok) cleanTable(leaf, blocks * kPage);
+    }
+    if (ok) iova = mapBlocks(bank, bytes, tables);
+    if (!ok || !iova) {
+        if (tables) {tables->release(); tables = nullptr;}
+        source->complete(kIODirectionInOut);
+        source->release();
+        iova = 0;
+        return false;
+    }
+    imported = source;                      // retained and prepared; free() completes it after the SMMU fence
+    charged = bytes;
+    return true;
+}
+
+IOByteCount PfBufferMemory::getLength() const {
+    return imported ? charged : IOBufferMemoryDescriptor::getLength();
+}
+addr64_t PfBufferMemory::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options) {
+    if (!imported) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
+    if (offset >= charged) return 0;
+    return imported->getPhysicalSegment(offset, length, options);
+}
+vm_size_t PfBufferMemory::getCapacity() const {
+    return imported ? charged : IOBufferMemoryDescriptor::getCapacity();
+}
+void *PfBufferMemory::getBytesNoCopy() {
+    return imported ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
+}
+
 void PfBufferMemory::free() {
-    if (iova && !unmapBlocks(iova, charged)) {
-        // The DSP can still reach these pages. They stay wired for the rest of the boot.
-        IOLog("PianoFastrpc: buffer at %#llx: the SMMU did not confirm the unmap, memory retained\n", (unsigned long long)iova);
+    // The translation goes first, and only once the SMMU confirmed it is gone may a caller's pages be unwired and
+    // released (imported) or the driver's pages completed. An unconfirmed unmap keeps everything wired.
+    if (iova && !unmapBlocks(bank, iova, charged)) {
+        IOLog("PianoFastrpc: buffer at %#llx (bank %u): the SMMU did not confirm the unmap, memory retained\n",
+              (unsigned long long)iova, bank);
         pf_dma_unconfirmed();
         return;
+    }
+    if (imported) {
+        imported->complete(kIODirectionInOut);
+        imported->release();
+        imported = nullptr;
     }
     if (wired) complete();
     if (tables) tables->release();

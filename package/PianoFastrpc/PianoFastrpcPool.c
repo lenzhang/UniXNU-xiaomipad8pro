@@ -16,8 +16,15 @@ static void iova_mark(PfIova *space, uint32_t first, uint32_t blocks, int taken)
 void pf_iova_init(PfIova *space) {memset(space, 0, sizeof *space);}
 
 static uint64_t iova_take(PfIova *space, uint32_t blocks, uint32_t align) {
-    for (uint32_t slot = (PF_IOVA_BLOCKS - blocks) / align + 1; slot-- > 0;) {
-        const uint32_t first = slot * align;
+    if (blocks > PF_IOVA_BLOCKS) return 0;
+    /* Absolute alignment of the result to align blocks (Linux's "aligned to its size"): the window base is 512 MiB
+     * aligned, so a 1 GiB-aligned run starts at block 256, 768, ... and not at block 0. */
+    const uint64_t span = (uint64_t)align * PF_IOVA_BLOCK;
+    const uint64_t rem = PF_IOVA_BASE % span;
+    const uint32_t start = (uint32_t)((rem ? span - rem : 0) / PF_IOVA_BLOCK);
+    if (start + blocks > PF_IOVA_BLOCKS) return 0;
+    for (uint32_t slot = (PF_IOVA_BLOCKS - blocks - start) / align + 1; slot-- > 0;) {
+        const uint32_t first = start + slot * align;
         uint32_t free = 0;
         while (free < blocks && !iova_taken(space, first + free)) ++free;
         if (free < blocks) continue;
@@ -48,8 +55,8 @@ uint64_t pf_dma_allocation_bytes(uint64_t bytes) {
 }
 
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
-    /* DMA stays wired even under memory pressure. Limit this device to one eighth of managed RAM. */
-    *budget = (PfDmaBudget){(managed_bytes / 8) & ~(PF_POOL_ALIGN - 1), 0, 0};
+    /* The whole managed RAM is the ceiling: a real physical-exhaustion guard, not a fraction of RAM. */
+    *budget = (PfDmaBudget){managed_bytes & ~(PF_POOL_ALIGN - 1), 0, 0};
 }
 
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {

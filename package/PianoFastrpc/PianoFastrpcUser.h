@@ -27,7 +27,8 @@
 #define PF_UC_SEL_MEM_MAP 8u
 #define PF_UC_SEL_MEM_UNMAP 9u
 #define PF_UC_SEL_END_PROCESS 10u
-#define PF_UC_METHOD_COUNT 11u
+#define PF_UC_SEL_IMPORT 11u
+#define PF_UC_METHOD_COUNT 12u
 /* The table entry for a selector, or -1 (out of range, or the reserved 7): kIOReturnUnsupported. */
 static inline int pf_uc_method_index(uint32_t selector)
 {
@@ -58,6 +59,9 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
 int pf_uc_end_process(PfClient *client);
 
 int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t *handle);
+/* Zero-copy import of the caller's own wired pages: [address, address + bytes) in task, 4 KiB aligned and a whole
+ * number of pages. The buffer is a handle of the client like an allocated one; free unaffected. */
+int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle);
 int pf_uc_free_buffer(PfClient *client, int32_t handle);
 /* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. */
 int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t *dsp, IOMemoryDescriptor **memory);

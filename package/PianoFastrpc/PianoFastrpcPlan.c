@@ -3,6 +3,49 @@
 #include "PianoFastrpcPlan.h"
 #include <string.h>
 
+/* The eleven CDSP compute-cb nodes of sm8750.dtsi (remoteproc@32300000/glink-edge/fastrpc), in DT order. */
+static const PfComputeCb kComputeCbs[PF_CLIENTS] = {
+    {1, 3, {{0x19c1, 0}, {0x0c21, 0}, {0x0c01, 0x40}}},
+    {2, 4, {{0x1962, 0}, {0x0c02, 0x20}, {0x0c42, 0}, {0x19c2, 0}}},
+    {3, 4, {{0x1963, 0}, {0x0c23, 0}, {0x0c03, 0x40}, {0x19c3, 0}}},
+    {4, 4, {{0x1964, 0}, {0x0c24, 0}, {0x0c04, 0x40}, {0x19c4, 0}}},
+    {5, 4, {{0x1965, 0}, {0x0c25, 0}, {0x0c05, 0x40}, {0x19c5, 0}}},
+    {6, 4, {{0x1966, 0}, {0x0c06, 0x20}, {0x0c46, 0}, {0x19c6, 0}}},
+    {7, 4, {{0x1967, 0}, {0x0c27, 0}, {0x0c07, 0x40}, {0x19c7, 0}}},
+    {8, 4, {{0x1968, 0}, {0x0c08, 0x20}, {0x0c48, 0}, {0x19c8, 0}}},
+    {12, 4, {{0x196c, 0}, {0x0c2c, 0x20}, {0x0c0c, 0x40}, {0x19cc, 0}}},
+    {13, 5, {{0x196d, 0}, {0x0c0d, 0x20}, {0x0c2e, 0}, {0x0c4d, 0}, {0x19cd, 0}}},
+    {14, 3, {{0x196e, 0}, {0x0c0e, 0x20}, {0x19ce, 0}}},
+};
+
+const PfComputeCb *pf_compute_cb(unsigned index) {
+    return index < PF_CLIENTS ? &kComputeCbs[index] : NULL;
+}
+
+unsigned pf_compute_cb_streams(const PfComputeCb *cb, uint16_t out[PF_CB_STREAMS]) {
+    if (!cb || !out || cb->matches > PF_CB_MATCHES) return 0;
+    unsigned count = 0;
+    for (unsigned i = 0; i < cb->matches; ++i) {
+        const uint32_t id = cb->match[i].id & 0x7fffu, mask = cb->match[i].mask & 0x7fffu;
+        const uint32_t base = id & ~mask;
+        /* Every combination of the ignored bits gives a stream ID the match covers. DT masks are single bits; the
+         * general submask walk also covers a wider mask without a bound. */
+        uint32_t sub = 0;
+        for (;;) {
+            const uint16_t sid = (uint16_t)(base | sub);
+            int seen = 0;
+            for (unsigned k = 0; k < count; ++k) seen |= out[k] == sid;
+            if (!seen) {
+                if (count >= PF_CB_STREAMS) return count;
+                out[count++] = sid;
+            }
+            if (sub == mask) break;
+            sub = (sub - mask) & mask;   /* next submask of mask in ascending order */
+        }
+    }
+    return count;
+}
+
 const char *pf_stage_name(int stage) {
     static const char *const names[] = {
         "off", "waiting for the CDSP", "SMMU translation", "buffer pool", 0, "GLINK channel", 0, 0, "serving", "stopped",

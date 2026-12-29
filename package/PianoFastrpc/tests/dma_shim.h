@@ -109,6 +109,10 @@ inline unsigned unconfirmed, errors;                 // pf_dma_unconfirmed() cal
 inline int failIn;                                   // the n-th call that can fail does
 inline uint64_t nextCluster;
 inline bool lockHeld;
+inline unsigned sources;                             // live imported-range descriptors
+inline unsigned prepares, completes, releases;       // imported-range descriptor calls
+inline std::function<void()> atComplete;             // called inside complete(), after the fence the driver made
+inline const void *task = reinterpret_cast<const void *>(0x7400);
 inline bool fails() {return failIn && --failIn == 0;}
 inline void rule(bool kept, const char *what) {if (!kept) {++errors; printf("dma shim: %s\n", what);}}
 // Runs of four pages, in no order.
@@ -116,18 +120,20 @@ inline std::vector<uint64_t> takePages(uint64_t bytes) {
     std::vector<uint64_t> pages;
     for (uint64_t n = 0; n < bytes / 4096; ++n) {
         if (!(n % 4)) ++nextCluster;
-        pages.push_back(0x880000000 + (nextCluster * 40503 % 0x40000) * 16384 + n % 4 * 4096);
+        pages.push_back(0x880000000 + (nextCluster * 40503 % 0x100000) * 16384 + n % 4 * 4096);
         rule(wired.insert(pages.back()).second, "a page has two owners");
     }
     return pages;
 }
 }  // namespace dmashim
 
-typedef uint64_t IOByteCount;
+typedef uint64_t IOByteCount, addr64_t, vm_size_t;
+typedef uint32_t IODirection;
 typedef uint32_t IOOptionBits, IOReturn;
 typedef const void *task_t;
 struct IOLock {};
-enum {kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800, kIOMapWriteCombineCache = 0x400000};
+enum {kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800,
+      kIOMemoryPersistent = 0x80, kIOMapWriteCombineCache = 0x400000};
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNoMemory = 0xe00002bd;
 inline const int kKernelTask = 0;
 inline const task_t kernel_task = &kKernelTask;
@@ -155,12 +161,75 @@ struct Gate {uint64_t top;};
 inline Gate gate() {return {SmmuModel::kTop};}
 }
 
+// A caller's virtual range, as PianoA830's BoImport pins one: withAddressRange makes it, prepare() wires its pages,
+// getPhysicalSegment walks them, complete() unwires them. Its pages come from the shim's fake physical memory.
+class IOMemoryDescriptor {
+public:
+    uint64_t address = 0, length = 0;
+    IODirection direction = 0;
+    bool persistent = false, prepared = false;
+    int references = 1;
+    std::vector<uint64_t> pages;
+    IOMemoryDescriptor() {++dmashim::sources;}
+    virtual ~IOMemoryDescriptor() {
+        dmashim::rule(!prepared, "imported pages released prepared");
+        if (!prepared) for (const uint64_t pa : pages) {dmashim::wired.erase(pa); dmashim::smmu.dram.erase(pa);}
+        --dmashim::sources;
+    }
+    bool holds() const {return prepared;}
+    static IOMemoryDescriptor *withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task) {
+        if (!user || (user & 4095) || !bytes || (bytes & 4095) || !task) return nullptr;
+        auto *md = new IOMemoryDescriptor;
+        md->address = user;
+        md->length = bytes;
+        md->direction = dir;
+        md->persistent = (dir & kIOMemoryPersistent) != 0;
+        md->pages = dmashim::takePages(bytes);
+        return md;
+    }
+    IOReturn prepare(IODirection dir) {
+        if (dmashim::fails()) return kIOReturnNoMemory;
+        dmashim::rule(!prepared && (dir & 3) == (direction & 3), "bad prepare");
+        prepared = true;
+        ++dmashim::prepares;
+        return kIOReturnSuccess;
+    }
+    IOReturn complete(IODirection dir) {
+        dmashim::rule(prepared && (dir & 3) == (direction & 3), "bad complete");
+        if (dmashim::atComplete) dmashim::atComplete();
+        for (const uint64_t pa : pages) {
+            dmashim::wired.erase(pa);
+            dmashim::smmu.dram.erase(pa);
+        }
+        prepared = false;
+        ++dmashim::completes;
+        return kIOReturnSuccess;
+    }
+    virtual IOByteCount getLength() const {return length;}
+    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits) {
+        const uint64_t n = offset / 4096;
+        if (!prepared || n >= pages.size()) return 0;
+        if (run) {
+            uint64_t end = n + 1;
+            while (end < pages.size() && pages[end] == pages[end - 1] + 4096) ++end;
+            *run = end * 4096 - offset;
+        }
+        return pages[n] + offset % 4096;
+    }
+    void retain() {++references;}
+    void release() {
+        dmashim::rule(references > 0, "a descriptor is released too often");
+        if (!--references) {++dmashim::releases; delete this;}
+    }
+};
+
 class IOBufferMemoryDescriptor {
     int references = 1;
     bool holds = false;                              // the pages are wired by prepare(), or at once without kIOMemoryPageable
     std::vector<uint64_t> pages;
     std::set<uint64_t> known;                        // pages whose address was given out: it does not change while they are wired
     std::vector<uint64_t> view;                      // the kernel's mapping
+    uint64_t length = 0;
 public:
     IOBufferMemoryDescriptor() {dmashim::objects.insert(this);}
     virtual ~IOBufferMemoryDescriptor() {dmashim::objects.erase(this);}
@@ -174,6 +243,7 @@ public:
     bool initWithPhysicalMask(task_t task, IOOptionBits options, uint64_t bytes, uint64_t, uint64_t mask) {
         dmashim::rule(!mask, "a buffer asks for a physical range");
         if (dmashim::fails()) return false;
+        length = bytes;
         if (task) view.assign(bytes / 8, ~0ull);
         pages.resize(bytes / 4096);
         if (!(options & kIOMemoryPageable)) {pages = dmashim::takePages(bytes); holds = true;}
@@ -195,7 +265,8 @@ public:
         holds = false;
     }
     IOReturn complete() {drop(); return kIOReturnSuccess;}
-    uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *run, IOOptionBits) {
+    virtual IOByteCount getLength() const {return length;}
+    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits) {
         const uint64_t n = offset / 4096;
         if (!holds || n >= pages.size() || (!known.count(n) && dmashim::fails())) return 0;
         known.insert(n);
@@ -206,7 +277,8 @@ public:
         }
         return pages[n] + offset % 4096;
     }
-    void *getBytesNoCopy() {return view.empty() ? nullptr : view.data();}
+    virtual vm_size_t getCapacity() const {return length;}
+    virtual void *getBytesNoCopy() {return view.empty() ? nullptr : view.data();}
     // The physical page behind a word of the kernel's mapping, for cleanTable().
     bool publish(const uint64_t *entries, uint64_t bytes) {
         if (view.empty() || entries < view.data() || entries >= view.data() + view.size()) return false;

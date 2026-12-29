@@ -45,7 +45,7 @@ static int64_t build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp, 
     for (uint32_t i = 0; i < n; ++i) {
         const PfWireArg *a = &args[i];
         if (a->mapped) {
-            if (!a->dsp_addr || (a->dsp_addr >> PF_DSP_ADDR_BITS) != PF_BANK) return -4;
+            if (!a->dsp_addr || !pf_compute_cb_reg((uint32_t)(a->dsp_addr >> PF_DSP_ADDR_BITS))) return -4;
             pf_put64(rpra + (size_t)i * 16, a->dsp_addr);
             pf_put64(rpra + (size_t)i * 16 + 8, a->length);
             pf_put32(list + (size_t)i * 8, a->length ? 1 : 0);

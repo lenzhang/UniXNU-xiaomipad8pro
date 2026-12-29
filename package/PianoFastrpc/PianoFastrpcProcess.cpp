@@ -96,6 +96,8 @@ struct PfProcess {
     uint64_t askAt;              // when the worker asks again, after an INIT_RELEASE that was not sent
     bool gone;                   // the DSP confirmed the end
     bool next2Parked;
+    unsigned bank;               // the compute-cb bank (0..PF_CLIENTS-1) and its CB reg (DSP address bits 63:32)
+    uint32_t cb;
     PfBufferMemory *arena;
     uint8_t *view;               // the arena in the kernel
     PfArena zones;
@@ -124,12 +126,14 @@ struct PfClient {
     IOLock *lock;
     bool closed;
     int32_t mapping;             // handle in a client map/unmap transaction, or zero
+    int bank;                    // compute-cb bank held by the client (-1 before its first allocation/process)
     PfProcess *process;
     PfBuffer buffers[PF_UC_BUFFERS];
 };
 
 namespace {
 IOLock *gBigLock, *gSendLock;
+uint32_t gBankUsers;             // bits of the compute-cb banks held by clients (under gBigLock)
 PfProcess *gProcesses;
 PfProcess *gRoot;
 PfMessage *gMessages[256];       // by the id in the context word; 0 is none
@@ -144,8 +148,20 @@ bool gServing, gStopping;        // clients are served: the channel is up
 bool gTrace;
 uint8_t gChannelStorage[2 * 4096];  // GLINK can still have a queued OPEN or CLOSE when the worker exits
 
-uint64_t dspAddress(uint64_t iova) {return pf_dsp_addr(PF_BANK, iova);}
-uint64_t arenaDsp(const PfProcess *p, uint64_t offset) {return dspAddress(p->zones.payloads.base + offset);}
+uint64_t dspAddress(const PfProcess *p, uint64_t iova) {return pf_dsp_addr(p->cb, iova);}
+uint64_t arenaDsp(const PfProcess *p, uint64_t offset) {return dspAddress(p, p->zones.payloads.base + offset);}
+// gBigLock is held. Gives the client the lowest free compute-cb bank; 0 or EBUSY when all PF_CLIENTS are held.
+int bankForLocked(PfClient *client, unsigned *out) {
+    if (client->bank < 0) {
+        int found = -1;
+        for (unsigned b = 0; b < PF_CLIENTS; ++b)
+            if (!(gBankUsers & (1u << b))) {found = (int)b; gBankUsers |= 1u << b; break;}
+        if (found < 0) return EBUSY;
+        client->bank = found;
+    }
+    *out = (unsigned)client->bank;
+    return 0;
+}
 uint64_t deadlineIn(uint32_t milliseconds) {
     uint64_t deadline;
     clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
@@ -175,7 +191,7 @@ void freeSpan(PfPool &zone, uint64_t offset, uint64_t bytes) {
     IOLockUnlock(gBigLock);
 }
 bool makeArena(PfProcess *p, uint64_t bytes, uint64_t fileBytes) {
-    PfBufferMemory *const arena = PfBufferMemory::make(bytes, true);
+    PfBufferMemory *const arena = PfBufferMemory::make(bytes, true, p->bank);
     uint8_t *const view = arena ? static_cast<uint8_t *>(arena->getBytesNoCopy()) : nullptr;
     if (!view) {
         if (arena) arena->release();
@@ -385,7 +401,7 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     if (n > kMaxArgs) return EINVAL;
     uint64_t need = (uint64_t)n * 40 + 8ull * PF_FDLIST_MAX + 4ull * PF_CRCLIST_MAX + 4 + PF_ALIGN;
     for (uint32_t i = 0; i < n; ++i) {
-        if (args[i].mapped && (args[i].dsp_addr >> 32) != PF_BANK) return EINVAL;
+        if (args[i].mapped && (args[i].dsp_addr >> 32) != p->cb) return EINVAL;
         if (!args[i].mapped && args[i].length) need += PF_ALIGN + args[i].length;
     }
     PfMessage *m = newMessage(p, rules.kind);
@@ -498,10 +514,11 @@ void receiveResponse(void *, const uint8_t *data, uint32_t length) {
 PfProcess *processOf(void *context) {return static_cast<PfProcess *>(context);}
 
 // Each reverse heap request is a buffer of its own.
-PfHeapMap *heapAlloc(void *, uint64_t bytes) {
+PfHeapMap *heapAlloc(void *context, uint64_t bytes) {
     auto *span = static_cast<PfHeapMap *>(IOMallocType(PfHeapMap));
     if (!span) return nullptr;
-    PfBufferMemory *const memory = PfBufferMemory::make(bytes);
+    PfProcess *const p = processOf(context);
+    PfBufferMemory *const memory = PfBufferMemory::make(bytes, false, p ? p->bank : 0);
     if (memory) {
         *span = {nullptr, memory, memory->iova, memory->bytes(), 0, 0};
         return span;
@@ -519,7 +536,8 @@ PfHeapMapResult heapMap(void *context, PfHeapMap *span) {
     uint8_t req[24], pages[16], rsp[8] = {};
     PfWireArg args[3];
     int32_t status = 0;
-    const uint32_t sc = pf_mmap_build(req, pages, rsp, args, p->id, PF_MMAP_ADD_PAGES, dspAddress(span->iova), span->bytes);
+    const uint32_t sc = pf_mmap_build(req, pages, rsp, args, p->id, PF_MMAP_ADD_PAGES,
+                                      static_cast<PfBufferMemory *>(span->memory)->dsp(), span->bytes);
     const int rc = request(p, sc, args, 3, &status);
     if (uncertain(rc)) return PF_HEAP_UNCERTAIN;
     if (rc || status) return PF_HEAP_REJECTED;
@@ -803,7 +821,7 @@ void processThread(void *context, wait_result_t) {
 const PfFs gFs = {nullptr, fsOpen, fsRead, fsClose, fsGetenv, fsPrint, &gHeapOps, fsFileMap, fsFileUnmap};
 
 // A new process with the lowest free id, starting. It carries a reference for the caller.
-int newProcess(PfProcess **out) {
+int newProcess(PfClient *client, PfProcess **out) {
     PfProcess *p = static_cast<PfProcess *>(IOMallocType(PfProcess));
     if (!p) return ENOMEM;
     PfFs fs = gFs;
@@ -815,6 +833,11 @@ int newProcess(PfProcess **out) {
     for (const PfProcess *q = gProcesses; q; q = q->next) taken |= 1u << q->id;
     p->id = (uint32_t)__builtin_ctz(~(taken | 1u));
     if (!rc && p->id > PF_CLIENTS) {++gFacts.refused; rc = EBUSY;}
+    if (!rc) {
+        unsigned bank = 0;
+        if (bankForLocked(client, &bank)) {++gFacts.refused; rc = EBUSY;}
+        else {p->bank = bank; p->cb = pf_compute_cb(bank)->reg;}
+    }
     if (!rc) {
         p->refs = 3;                     // the list, the thread, the caller
         p->listed = true;
@@ -938,7 +961,7 @@ void endClientProcess(PfClient *client) {
 int processFor(PfClient *client, PfProcess **out) {
     if (client->closed) return ENOTCONN;
     if (!client->process) {
-        const int rc = newProcess(&client->process);
+        const int rc = newProcess(client, &client->process);
         if (rc) return rc;
     }
     PfProcess *const p = client->process;
@@ -965,9 +988,14 @@ int allocBuffer(PfClient *client, uint64_t bytes, int32_t *handle) {
     if (client->closed) return ENOTCONN;
     const uint64_t size = pf_dma_allocation_bytes(bytes);
     if (!size) return EINVAL;
+    unsigned bank = 0;
+    IOLockLock(gBigLock);
+    const int bankRc = bankForLocked(client, &bank);
+    IOLockUnlock(gBigLock);
+    if (bankRc) return bankRc;
     for (unsigned i = 0; i < PF_UC_BUFFERS; ++i) {
         if (client->buffers[i].memory) continue;
-        PfBufferMemory *const memory = PfBufferMemory::make(size);
+        PfBufferMemory *const memory = PfBufferMemory::make(size, false, bank);
         if (!memory) {
             pf_say("rpcmem: no memory for %llu bytes", (unsigned long long)size);
             return ENOMEM;
@@ -1023,7 +1051,7 @@ int mapRemote(PfClient *client, uint64_t bytes, int32_t *handle, uint64_t *dsp) 
         uint8_t req[24], pages[16], rsp[8] = {};
         PfWireArg args[3];
         int32_t status = 0;
-        const uint32_t sc = pf_mmap_build(req, pages, rsp, args, p->id, PF_MMAP_ADD_PAGES, dspAddress(buffer.memory->iova),
+        const uint32_t sc = pf_mmap_build(req, pages, rsp, args, p->id, PF_MMAP_ADD_PAGES, buffer.memory->dsp(),
                                           buffer.memory->bytes());
         rc = bufferRequest(client, h, sc, args, 3, &status);
         buffer.remoteVa = rc || status ? 0 : pf_get64(rsp);
@@ -1056,8 +1084,8 @@ int unmapRemote(PfClient *client, uint64_t dsp, uint64_t bytes) {
 
 // The pages travel as one entry (the buffer's own DSP address and the asked length, offset aside as on Linux), the fd is the
 // buffer's handle number, and the DSP's answer is what the unmap names.
-int registerBuffer(PfClient *client, int32_t handle, uint32_t flags, uint64_t offset, uint64_t length, uint64_t *vaddr,
-                   int32_t *status) {
+__attribute__((noinline)) int registerBuffer(PfClient *client, int32_t handle, uint32_t flags, uint64_t offset,
+                                             uint64_t length, uint64_t *vaddr, int32_t *status) {
     PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer || !length || offset > buffer->memory->bytes() || length > buffer->memory->bytes() - offset) return EINVAL;
     if (buffer->registered) return EALREADY;         // one registration per buffer (as the reference library's list)
@@ -1067,7 +1095,7 @@ int registerBuffer(PfClient *client, int32_t handle, uint32_t flags, uint64_t of
     uint8_t req[32], pages[16], rsp[8] = {};
     PfWireArg args[4];
     const uint32_t sc = pf_memmap_build(req, pages, rsp, args, p->id, handle, (uint32_t)offset, flags, 0,
-                                        dspAddress(buffer->memory->iova), length);
+                                        buffer->memory->dsp(), length);
     rc = bufferRequest(client, handle, sc, args, 4, status);
     buffer->registered = uncertain(rc) || (!rc && !*status);
     releaseReference(p);
@@ -1197,6 +1225,8 @@ int pf_process_start() {
     PfProcess *root = static_cast<PfProcess *>(IOMallocType(PfProcess));
     if (!root) return ENOMEM;
     root->refs = 1;
+    root->bank = 0;                                          // compute-cb@1, shared with client bank 0
+    root->cb = pf_compute_cb(0)->reg;
     if (!makeArena(root, PF_DRIVER_POOL_BYTES, 0)) {
         IOFreeType(root, PfProcess);
         return ENOMEM;
@@ -1330,6 +1360,7 @@ bool pf_process_line(uint32_t after, PfProcessLine *line) {
 PfClient *pf_uc_open() {
     PfClient *client = static_cast<PfClient *>(IOMallocType(PfClient));
     if (!client) return nullptr;
+    client->bank = -1;
     client->lock = IOLockAlloc();
     if (client->lock) return client;
     IOFreeType(client, PfClient);
@@ -1343,6 +1374,12 @@ void pf_uc_close(PfClient *client) {
     for (PfBuffer &buffer : client->buffers) {
         if (buffer.memory) buffer.memory->release();
         buffer = {};
+    }
+    if (client->bank >= 0) {
+        IOLockLock(gBigLock);
+        gBankUsers &= ~(1u << client->bank);
+        client->bank = -1;
+        IOLockUnlock(gBigLock);
     }
 }
 
@@ -1410,6 +1447,34 @@ int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t, int32_t *hand
     ClientLock hold(client);             // the flags are heap hints: DMA memory has one cache mode
     return allocBuffer(client, bytes, handle);
 }
+// Import the caller's own wired pages as a buffer of its bank: no copy, no new pages. A buffer handle works like an
+// allocated one (invoke args, MEM_MAP, FREE); free unmaps the SMMU translation and only then unwires the caller's pages.
+int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle) {
+    ClientLock hold(client);
+    if (client->closed) return ENOTCONN;
+    if (!task || !address || (address & 0xfff) || !bytes || (bytes & 0xfff)) return EINVAL;
+    unsigned bank = 0;
+    IOLockLock(gBigLock);
+    const int bankRc = bankForLocked(client, &bank);
+    IOLockUnlock(gBigLock);
+    if (bankRc) return bankRc;
+    for (unsigned i = 0; i < PF_UC_BUFFERS; ++i) {
+        if (client->buffers[i].memory) continue;
+        PfBufferMemory *const memory = PfBufferMemory::import(static_cast<task_t>(task), address, bytes, bank);
+        if (!memory) {
+            pf_say("import: no memory for %llu bytes at %#llx", (unsigned long long)bytes, (unsigned long long)address);
+            return ENOMEM;
+        }
+        client->buffers[i] = {};
+        client->buffers[i].memory = memory;
+        *handle = (int32_t)i + 1;
+        if (gTrace)
+            pf_say("import: handle %u, %llu bytes at %#llx (DSP %#llx)", i + 1, (unsigned long long)bytes,
+                   (unsigned long long)address, (unsigned long long)memory->dsp());
+        return 0;
+    }
+    return ENOMEM;
+}
 int pf_uc_free_buffer(PfClient *client, int32_t handle) {
     ClientLock hold(client);
     return freeBuffer(client, handle);
@@ -1420,7 +1485,7 @@ int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t
     if (!buffer || length > buffer->memory->bytes()) return client->closed ? ENOTCONN : EINVAL;
     buffer->memory->retain();
     *memory = buffer->memory;
-    *dsp = dspAddress(buffer->memory->iova);
+    *dsp = buffer->memory->dsp();
     return 0;
 }
 IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle) {

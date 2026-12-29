@@ -44,13 +44,18 @@ constexpr uint32_t tcr2For(unsigned pasize) {return pasize | 7u << 15;}   // SEP
 constexpr uint32_t kMair0Word = 0x44;                               // attribute 0: Normal non-cacheable
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrStalled = 1u << 30;
 constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
+constexpr unsigned kMaxStreams = PF_CB_STREAMS;                      // a compute CB's routed stream IDs (expanded from DT)
 constexpr unsigned kStreams = 4;
 constexpr uint16_t kStream[kStreams] = {PF_STREAM_PRIMARY, PF_STREAM_ALT1, PF_STREAM_ALT2, PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK};
 
 // ---- the table ----
+// The 32-bit input space: one level-1 page (512 entries of 1 GiB, TTBR0) and a level-2 page per GiB (0..3), two pages per
+// 1 GiB. Each bank owns its root pages; a buffer owns the level-3 pages of its 2 MiB blocks. blockEntry(root, iova)
+// is root[0..511] level 1 and root[512 + (iova >> 21)] for the level-2 entry of the 2 MiB block at iova (page 1+g holds
+// the entries of GiB g). PF_IOVA_BYTES spans 3.5 GiB; all four level-2 pages stay allocated so any 32-bit iova indexes.
 constexpr uint64_t kPage = 4096, kOutMask = 0x0000fffffffff000ull;
-constexpr unsigned kRootPages = 1 + PF_IOVA_BLOCKS / 512;           // level 1 (entries of 1 GiB), then a level-2 table per GiB of ours
-static_assert(PF_IOVA_BASE % (1ull << 30) == 0 && PF_IOVA_BLOCKS % 512 == 0);
+constexpr unsigned kL1Entries = 4;
+constexpr unsigned kRootPages = 1 + kL1Entries;
 constexpr uint64_t tableEntry(uint64_t pa) {return (pa & kOutMask) | 3;}
 // nG, AF, outer shareable, read-write, attribute 0, executable (the PD runs code from these pages): io-pgtable-arm.c's word for
 // a non-coherent read-write page. nG ties the TLB entry to our ASID; a global one could answer another bank's lookup.
@@ -59,10 +64,10 @@ constexpr uint64_t pageEntry(uint64_t pa) {return (pa & kOutMask) | 1ull << 11 |
 inline void initRoot(uint64_t *root, const uint64_t pa[kRootPages])
 {
     for (unsigned i = 0; i < kRootPages * 512; ++i) root[i] = 0;
-    for (unsigned i = 1; i < kRootPages; ++i) root[(PF_IOVA_BASE >> 30) + i - 1] = tableEntry(pa[i]);
+    for (unsigned g = 0; g < kL1Entries; ++g) root[g] = tableEntry(pa[1 + g]);
 }
 // The level-2 entry of the 2 MiB block at iova.
-inline uint64_t *blockEntry(uint64_t *root, uint64_t iova) {return root + 512 + (iova - PF_IOVA_BASE) / PF_IOVA_BLOCK;}
+inline uint64_t *blockEntry(uint64_t *root, uint64_t iova) {return root + 512 + (iova >> 21);}
 
 // The address the SMMU translates iova to, 0 when it faults. Table(pa) gives the CPU's view of a table page.
 template <class Table>
@@ -88,11 +93,14 @@ constexpr uint32_t kFoundBankWords[kFoundWords - 2] = {kTcr2, kTcr, kTtbr0Lo, kT
                                                       kMair1, kSctlr};
 struct Bank {
     unsigned groups = 0, pages = 0, banks = 0, bank = ~0u, pasize = 0;
-    unsigned group[kStreams] = {};
-    uint32_t match[kStreams] = {};                          // the SMR each stream uses
-    uint32_t smr[kStreams] = {}, s2cr[kStreams] = {};       // the group's words as plan() found them
+    unsigned nstreams = 0;
+    uint16_t stream[kMaxStreams] = {};                      // the CB's stream IDs this bank translates for
+    unsigned group[kMaxStreams] = {};
+    uint32_t match[kMaxStreams] = {};                       // the SMR each stream uses
+    uint32_t smr[kMaxStreams] = {}, s2cr[kMaxStreams] = {}; // the group's words as plan() found them
     uint32_t words[kFoundWords] = {};                       // the bank's
-    uint8_t existing[kStreams] = {};
+    uint8_t existing[kMaxStreams] = {};
+    uint64_t claimed[2] = {};                               // stream-match groups of the earlier fastrpc banks
     const char *error = nullptr;
     uint32_t cb() const {return (pages + bank) * 4096;}
     uint32_t foundWord(unsigned i) const
@@ -101,7 +109,12 @@ struct Bank {
     }
     bool ours(unsigned g) const
     {
-        for (const unsigned mine : group) if (mine == g) return true;
+        for (unsigned k = 0; k < nstreams; ++k) if (group[k] == g) return true;
+        return false;
+    }
+    bool inStreams(uint32_t sid) const
+    {
+        for (unsigned k = 0; k < nstreams; ++k) if (stream[k] == sid) return true;
         return false;
     }
 };
@@ -110,10 +123,20 @@ inline bool covers(uint32_t smr, uint16_t sid)
 {
     return (smr & kValid) && ((smr ^ sid) & 0x7fffu & ~((smr >> 16) & 0x7fffu)) == 0;
 }
-inline bool onlyOurs(uint32_t smr)
+// True when every stream ID the SMR covers is one of the CB's streams (so the group can be retargeted in place).
+inline bool onlyOurs(uint32_t smr, const uint16_t *streams, unsigned nstreams)
 {
-    const uint32_t mask = (smr >> 16) & 0x7fffu, id = smr & 0x7fffu;
-    return !mask || (mask == PF_STREAM_ALT2_MASK && (id & ~mask) == PF_STREAM_ALT2);
+    const uint32_t mask = (smr >> 16) & 0x7fffu, id = (smr & 0x7fffu) & ~mask;
+    uint32_t sub = 0;
+    for (;;) {
+        const uint16_t sid = (uint16_t)(id | sub);
+        bool mine = false;
+        for (unsigned k = 0; k < nstreams; ++k) mine |= streams[k] == sid;
+        if (!mine) return false;
+        if (sub == mask) break;
+        sub = (sub - mask) & mask;
+    }
+    return true;
 }
 
 inline void mark(uint64_t *set, unsigned n) {set[(n & 127u) / 64] |= 1ull << (n % 64);}
@@ -134,10 +157,18 @@ void activeBanks(const Bank &p, Io &io, uint64_t *active, uint64_t *asid)
     }
 }
 
+// streams: the expanded stream IDs of the compute-cb this bank serves (pf_compute_cb_streams). claimed: the
+// stream-match groups already owned by earlier fastrpc banks (their SMRs stay; a stream shared by two compute-cbs in
+// the DT, 0x0c2e of cb13/cb14, gets its own exact group for the later bank rather than retargeting the earlier one).
 template <class Io>
-Bank plan(Io &io, uint64_t window, uint64_t dramTop)
+__attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, const uint16_t *streams,
+          unsigned nstreams, const uint64_t *claimed = nullptr)
 {
     Bank p;
+    if (!streams || !nstreams || nstreams > kMaxStreams) {p.error = "no compute streams for the bank"; return p;}
+    for (unsigned k = 0; k < nstreams; ++k) p.stream[k] = streams[k];
+    p.nstreams = nstreams;
+    if (claimed) p.claimed[0] = claimed[0], p.claimed[1] = claimed[1];
     const uint32_t idr0 = io.rd(kIdr0), idr1 = io.rd(kIdr1), idr2 = io.rd(kIdr2);
     if (!(idr0 & 1u << 30) || !(idr2 & 1u << 12)) {p.error = "no stage 1 with 4 KiB AArch64 tables"; return p;}
     p.groups = idr0 & 0xffu;
@@ -154,16 +185,17 @@ Bank plan(Io &io, uint64_t window, uint64_t dramTop)
     if (!dramTop || (dramTop - 1) >> kPaBits[p.pasize]) {p.error = "the SMMU's output does not reach all DRAM"; return p;}
 
     uint64_t taken[2] = {}, asid[2] = {};    // banks a stream translates through; ASIDs an active bank holds
-    uint8_t seen[kStreams] = {};
+    uint8_t seen[kMaxStreams] = {};
     for (unsigned g = 0; g < p.groups; ++g) {
         const uint32_t smr = io.rd(smrOffset(g));
         if (!(smr & kValid)) continue;
         const uint32_t s2cr = io.rd(s2crOffset(g));
         if (!((s2cr >> 16) & 3u)) mark(taken, s2cr & 0xffu);
-        for (unsigned k = 0; k < kStreams; ++k) {
-            if (!covers(smr, kStream[k])) continue;
+        if (marked(p.claimed, g)) continue;
+        for (unsigned k = 0; k < nstreams; ++k) {
+            if (!covers(smr, p.stream[k])) continue;
             if (seen[k]++) {p.error = "a compute stream matches several stream-match groups"; return p;}
-            if (!onlyOurs(smr)) {p.error = "a compute stream sits in a wider stream-match group"; return p;}
+            if (!onlyOurs(smr, p.stream, nstreams)) {p.error = "a compute stream sits in a wider stream-match group"; return p;}
             p.group[k] = g;
             p.match[k] = p.smr[k] = smr;
             p.s2cr[k] = s2cr;
@@ -171,13 +203,16 @@ Bank plan(Io &io, uint64_t window, uint64_t dramTop)
         }
     }
     unsigned next = 0;
-    for (unsigned k = 0; k < kStreams; ++k) {
+    for (unsigned k = 0; k < nstreams; ++k) {
         if (p.existing[k]) continue;
-        for (; next < p.groups; ++next) if (!((p.smr[k] = io.rd(smrOffset(next))) & kValid)) break;
+        for (; next < p.groups; ++next) {
+            if (marked(p.claimed, next)) continue;
+            if (!((p.smr[k] = io.rd(smrOffset(next))) & kValid)) break;
+        }
         if (next == p.groups) {p.error = "no free stream-match group"; return p;}
         p.s2cr[k] = io.rd(s2crOffset(next));
         p.group[k] = next++;
-        p.match[k] = kValid | kStream[k];
+        p.match[k] = kValid | p.stream[k];
     }
     activeBanks(p, io, taken, asid);
     for (unsigned b = p.banks - 1; b-- > 0;) {                   // banks - 2 down to 0; our ASID is the bank's number
@@ -214,11 +249,12 @@ const char *groupsChanged(const Bank &p, Io &io)
 {
     for (unsigned g = 0; g < p.groups; ++g) {
         const uint32_t smr = io.rd(smrOffset(g));
-        if (!(smr & kValid) || p.ours(g)) continue;
-        for (const uint16_t sid : kStream) if (covers(smr, sid)) return "another driver routed a compute stream";
+        if (!(smr & kValid) || p.ours(g) || marked(p.claimed, g)) continue;
+        for (unsigned k = 0; k < p.nstreams; ++k)
+            if (covers(smr, p.stream[k])) return "another driver routed a compute stream";
         if ((io.rd(s2crOffset(g)) & kS2crRoute) == p.bank) return "another driver's stream uses the bank";
     }
-    for (unsigned k = 0; k < kStreams; ++k)
+    for (unsigned k = 0; k < p.nstreams; ++k)
         if (io.rd(smrOffset(p.group[k])) != p.smr[k] || io.rd(s2crOffset(p.group[k])) != p.s2cr[k])
             return "another driver took a stream-match group";
     return nullptr;
@@ -254,7 +290,7 @@ template <class Io>
 const char *owned(const Bank &p, uint64_t rootPa, Io &io)
 {
     if (!bankOurs(p, rootPa, io) || !(io.rd(p.cb() + kSctlr) & kSctlrM)) return "another driver took the bank";
-    for (unsigned k = 0; k < kStreams; ++k)
+    for (unsigned k = 0; k < p.nstreams; ++k)
         if (!routeOurs(p, k, io)) return "another driver took a stream-match group";
     return foreignRoute(p, io) ? "another driver's stream uses the bank" : nullptr;
 }
@@ -264,7 +300,7 @@ const char *owned(const Bank &p, uint64_t rootPa, Io &io)
 template <class Io>
 void withdraw(const Bank &p, uint64_t rootPa, Io &io)
 {
-    for (unsigned k = 0; k < kStreams; ++k) {
+    for (unsigned k = 0; k < p.nstreams; ++k) {
         if (!routeOurs(p, k, io)) continue;
         if (p.existing[k]) io.wr(s2crOffset(p.group[k]), p.s2cr[k]);
         else io.wr(smrOffset(p.group[k]), p.match[k] & ~kValid);
@@ -295,7 +331,7 @@ Fault takeFault(const Bank &p, Io &io)
 // Program the bank over the root table, then route the streams to it. nullptr on success, else what failed. PD code must not
 // run on the streams yet: a retargeted entry changes translation at once.
 template <class Io>
-const char *install(const Bank &p, uint64_t rootPa, Io &io)
+__attribute__((noinline)) const char *install(const Bank &p, uint64_t rootPa, Io &io)
 {
     if (p.error) return p.error;
     if (!rootPa || (rootPa & 0xfff) || rootPa >> kPaBits[p.pasize]) return "the table is outside the SMMU's reach";
@@ -319,10 +355,10 @@ const char *install(const Bank &p, uint64_t rootPa, Io &io)
     for (const auto &w : words)
         if ((io.rd(w.off) ^ w.word) & w.mask) return "a bank register does not read back";
     if (const char *lost = groupsChanged(p, io)) return lost;
-    for (const unsigned g : p.group) io.wr(s2crOffset(g), p.bank);
-    for (const unsigned g : p.group)
-        if ((io.rd(s2crOffset(g)) & kS2crRoute) != p.bank) return "a stream's S2CR does not read back";
-    for (unsigned k = 0; k < kStreams; ++k)
+    for (unsigned k = 0; k < p.nstreams; ++k) io.wr(s2crOffset(p.group[k]), p.bank);
+    for (unsigned k = 0; k < p.nstreams; ++k)
+        if ((io.rd(s2crOffset(p.group[k])) & kS2crRoute) != p.bank) return "a stream's S2CR does not read back";
+    for (unsigned k = 0; k < p.nstreams; ++k)
         if (!p.existing[k]) io.wr(smrOffset(p.group[k]), p.match[k]);
     if (!globalSync(io)) return "the global TLB sync did not finish";
     return owned(p, rootPa, io);

@@ -39,6 +39,7 @@ struct PfUcInvokeOpt {         // right after the n args: present exactly when t
 };
 struct PfUcInvokeOut {int32_t retval; uint32_t pad;};
 struct PfUcAllocIn {uint32_t size; uint32_t flags;};
+struct PfUcImportIn {uint64_t address; uint64_t bytes;};
 struct PfUcAllocOut {int32_t fd; uint32_t pad;};
 struct PfUcFreeIn {int32_t fd; uint32_t pad;};
 struct PfUcMmapIn {int32_t fd; uint32_t flags; uint64_t vaddrin; uint64_t size;};
@@ -75,7 +76,8 @@ static IOReturn simpleReply(IOExternalMethodArguments *args, int rc, uint32_t va
 
 static_assert(offsetof(PfUcInvokeIn, args) == PF_INVOKE_HEADER_BYTES && sizeof(PfUcArg) == PF_INVOKE_ARG_BYTES &&
               sizeof(PfUcInvokeOpt) == 8 && sizeof(PfUcMemMapIn) == 24 && sizeof(PfUcMemMapOut) == 16 &&
-              sizeof(PfUcMemUnmapIn) == 24, "the user client's structures: the sizes cdsprpc_darwin.h mirrors");
+              sizeof(PfUcMemUnmapIn) == 24 && sizeof(PfUcImportIn) == 16,
+              "the user client's structures: the sizes cdsprpc_darwin.h mirrors");
 
 // The invoke's input: the header, its n args, and the wait option only when the structure's size is exactly
 // header + args + option (pf_invoke_option's rule: a caller that passes the whole fixed structure never meets
@@ -142,6 +144,14 @@ IOReturn PianoFastrpcUserClient::methodAlloc(PianoFastrpcUserClient *self, void 
     const PfUcAllocIn *in = static_cast<const PfUcAllocIn *>(args->structureInput);
     PfUcAllocOut out = {-1, 0};
     const int rc = pf_uc_alloc_buffer(self->fClient, in->size, in->flags, &out.fd);
+    return reply(args, &out, sizeof out, rc);
+}
+
+IOReturn PianoFastrpcUserClient::methodImport(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
+    if (!args->structureInput || args->structureInputSize < sizeof(PfUcImportIn)) return kIOReturnBadArgument;
+    const PfUcImportIn *in = static_cast<const PfUcImportIn *>(args->structureInput);
+    PfUcAllocOut out = {-1, 0};
+    const int rc = pf_uc_import_buffer(self->fClient, self->fTask, in->address, in->bytes, &out.fd);
     return reply(args, &out, sizeof out, rc);
 }
 
@@ -216,6 +226,7 @@ const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[PF_UC_METHOD_COU
     {reinterpret_cast<IOExternalMethodAction>(&methodMemMap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcMemMapOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodMemUnmap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodEndProcess), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
+    {reinterpret_cast<IOExternalMethodAction>(&methodImport), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcAllocOut)},
 };
 
 PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {

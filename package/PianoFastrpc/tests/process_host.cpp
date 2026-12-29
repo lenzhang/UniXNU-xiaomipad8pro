@@ -584,6 +584,49 @@ static void buffers() {
     CHECK_EQ(pf_uc_free_buffer(a.uc, plain), 0);
 }
 
+// Zero-copy imported buffers: the caller's aligned pages become a client handle; the DSP reads and writes them in place.
+static void importBuffers() {
+    Client a;
+    const int module = a.open("echo");
+    CHECK(module > 0);
+    alignas(4096) uint8_t in[8192], out[8192];
+    for (size_t i = 0; i < sizeof in; ++i) in[i] = (uint8_t)(i * 13 + 5);
+    memset(out, 0, sizeof out);
+    int32_t inFd = 0, outFd = 0, fd = 0;
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in, &inFd), 0);
+    CHECK_EQ(inFd, 1);
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(out), sizeof out, &outFd), 0);
+    CHECK_EQ(outFd, 2);
+    auto *memory = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(a.uc, inFd));
+    CHECK(memory != nullptr);
+    if (memory) {
+        CHECK(memory->host == in);
+        CHECK_EQ(memory->bytes(), sizeof in);
+        CHECK_EQ(memory->dsp() >> 32, pf_compute_cb(memory->bank)->reg);
+        memory->release();
+    }
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in) + 1, sizeof in, &fd), EINVAL);
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in + 1, &fd), EINVAL);
+    CHECK_EQ(pf_uc_import_buffer(a.uc, nullptr, reinterpret_cast<uintptr_t>(in), sizeof in, &fd), EINVAL);
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, 0, sizeof in, &fd), EINVAL);
+    // The fake DSP's echo increments its first argument in place in the caller's page and answers into the second.
+    int32_t status = -1;
+    CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO,
+                      {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status), 0);
+    CHECK_EQ(status, 0);
+    for (size_t i = 0; i < 4096; ++i) CHECK_EQ(out[i], (uint8_t)(in[i] + 1));
+    CHECK_EQ(pf_uc_free_buffer(a.uc, inFd), 0);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, inFd), EINVAL);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, outFd), 0);
+    // The client still owns a handle after its process ends (as allocated buffers do).
+    const int kept = a.buffer(4096);
+    CHECK(kept > 0);
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, kept), 0);
+    a.close();
+    CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in, &fd), ENOTCONN);
+}
+
 // Every client has its own id, thread ids, fds and handles; the DSP model refuses what two of them share.
 static void together() {
     std::vector<std::unique_ptr<Client>> all;
@@ -1373,14 +1416,17 @@ static void shortages() {
     CHECK(s.open("libone.so") > 0);
 }
 
-// The DSP's one GiB of addresses is taken. Who finds none is told so and leaves nothing; the others go on.
+// The DSP's address spaces are taken (all PF_CLIENTS banks). Who finds none is told so and leaves nothing; the others go on.
 static void noAddress() {
-    std::vector<uint64_t> taken;
+    std::vector<std::pair<unsigned, uint64_t>> taken;
     const auto space = [&](uint64_t block, bool take) {
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);
-        PfIova &all = procshim::memory.space;
-        if (take) while (const uint64_t at = pf_iova_alloc(&all, block)) taken.push_back(at);
-        else for (const uint64_t at : taken) pf_iova_free(&all, at, block);
+        if (take) {
+            for (unsigned b = 0; b < PF_CLIENTS; ++b)
+                while (const uint64_t at = pf_iova_alloc(&procshim::memory.spaces[b], block)) taken.push_back({b, at});
+        } else {
+            for (const auto &t : taken) pf_iova_free(&procshim::memory.spaces[t.first], t.second, block);
+        }
         if (!take) taken.clear();
     };
     const auto refused = [] {return (unsigned)procshim::memory.noAddress;};
@@ -1510,10 +1556,10 @@ static void wireShape() {
     }
     static const char *const names[4] = {"INIT_CREATE", "call", "NEXT2", "INIT_RELEASE"};
     static const char *const expected[4] = {
-        "00000000e90300000117010000000000010000000000040700b0267e010000000010000000000000 3e2864edf001a6e0",
-        "01000000d20700000117080000000000650000000001010200b0267e010000000010000000000000 52033d0b476d67b5",
-        "01000000d1070000010c0b000000000003000000000202040000007e010000000010000000000000 468d82d30af1a453",
-        "00000000e903000001010e000000000001000000000001010000e07f010000000010000000000000 ad2aca7747985764",
+        "00000000e90300000117010000000000010000000000040700b026fe010000000010000000000000 457b27c7bad74560",
+        "01000000d20700000117080000000000650000000001010200b026fe010000000010000000000000 52033d0b476d67b5",
+        "01000000d1070000010c0b00000000000300000000020204000000fe010000000010000000000000 468d82d30af1a453",
+        "00000000e903000001010e000000000001000000000001010000e0ff010000000010000000000000 ad2aca7747985764",
     };
     for (int k = 0; k < 4; ++k) {
         char text[128] = "missing";
@@ -1566,7 +1612,7 @@ static void stop() {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    pf_iova_init(&procshim::memory.space);
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) pf_iova_init(&procshim::memory.spaces[b]);
     dsp::Dsp chip;
     cdsp = &chip;
     {PfProcessLine line; CHECK(!pf_process_line(0, &line) && !pf_process_serving() && !facts().live);}   // before the start
@@ -1581,7 +1627,7 @@ int main(int argc, char **argv) {
     idleRoot = gRoot->zones.payloads.used_bytes;
     const struct {const char *name; void (*run)();} cases[] = {
         {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
-        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
+        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"importBuffers", importBuffers}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},

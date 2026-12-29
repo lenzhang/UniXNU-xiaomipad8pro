@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The DSP's memory as pure functions, so the host tests drive the lifetime decisions the kernel shell executes:
-//   - the address space: which 2 MiB blocks of the compute bank's one GiB a buffer owns;
+//   - the address space: which 2 MiB blocks of a compute bank's 3.5 GiB a buffer owns;
 //   - the budget: how much wired memory the DSP's buffers may hold;
 //   - the pool: a first-fit sub-allocator over one zone of an arena. Every allocation is page-aligned and kept
 //     whole; frees coalesce with their neighbours;
@@ -18,15 +18,17 @@ extern "C" {
 #define PF_POOL_MAX_BLOCKS 64u
 #define PF_POOL_ALIGN 0x1000ull
 
-/* The compute bank's address space: 0x40000000-0x7fffffff, in 2 MiB blocks. No buffer gets an address outside it. The other
- * kexts' pages on this SMMU are global, and the architecture lets a global TLB entry answer any bank of the same VMID (ARM
- * IHI 0062D.c, table 2-5): the DSP would then reach another device's memory without a fault. Their ranges lie outside this
- * GiB: 1 GiB identity blocks from 0x80000000 (display, USB) and windows below 0x40000000 (display, camera, Wi-Fi). Only video
- * can grow into it: its pixel bank fills from 0x200000 upwards (VideoBuffers.h) and is here after 1022 MiB of pictures. */
-#define PF_IOVA_BASE 0x40000000ull
+/* A compute bank's address space: [0x20000000, 0x100000000), 3.5 GiB in 2 MiB blocks, one space per context bank.
+ * Every DSP buffer gets an address inside its bank's space. The other kexts' mappings on the apps SMMU are not-global
+ * (PianoSmmuLeaf.h: nG leaves, ASID = the bank's number; every driver of the repo builds its leaves there), so each
+ * of our banks' TLB entries is tagged with its own ASID and cannot answer another bank, and our IOVAs may share a value
+ * with another kext's (display, camera, Wi-Fi, video, USB) without a hit. The low 512 MiB is left to the low firmware
+ * and I/O windows; the top is 4 GiB (the 32-bit DSP space of PF_DSP_ADDR_BITS). */
+#define PF_IOVA_BASE 0x20000000ull
 #define PF_IOVA_BLOCK 0x200000ull
-#define PF_IOVA_BLOCKS 512u
+#define PF_IOVA_BLOCKS 1792u
 #define PF_IOVA_BYTES (PF_IOVA_BLOCKS * PF_IOVA_BLOCK)
+#define PF_IOVA_END (PF_IOVA_BASE + PF_IOVA_BYTES)
 typedef struct {
     uint64_t taken[PF_IOVA_BLOCKS / 64];
     uint32_t used;                         /* blocks owned by buffers */

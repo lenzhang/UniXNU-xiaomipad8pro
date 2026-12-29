@@ -121,8 +121,8 @@ static inline int pf_transport_state_text(char *out, size_t capacity, unsigned r
 typedef struct {
     uint64_t bytes, high, limit;
     uint64_t failed, no_address, maps, unmaps, faults, fault_address;
-    unsigned blocks, bank, fsr, fsynr0;
-    unsigned translating;                  /* the compute bank is ours and on */
+    unsigned blocks, bank, banks, fsr, fsynr0;
+    unsigned translating;                  /* the compute banks are ours and on */
 } PfDmaFacts;
 
 /* The state's last two lines. faults=0 means that the DSP touched only mapped pages since the boot. */
@@ -130,11 +130,11 @@ static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts
     if (!f->translating) return snprintf(out, capacity, "dma off\n");
     return snprintf(out, capacity,
              "dma bytes=%llu high=%llu limit=%llu failed=%llu no_address=%llu maps=%llu unmaps=%llu blocks=%u\n"
-             "smmu bank=%u faults=%llu fsr=%#x fsynr0=%#x fault_address=%#llx\n",
+             "smmu bank=%u banks=%u faults=%llu fsr=%#x fsynr0=%#x fault_address=%#llx\n",
              (unsigned long long)f->bytes, (unsigned long long)f->high, (unsigned long long)f->limit,
              (unsigned long long)f->failed, (unsigned long long)f->no_address,
              (unsigned long long)f->maps, (unsigned long long)f->unmaps, f->blocks,
-             f->bank, (unsigned long long)f->faults, f->fsr, f->fsynr0, (unsigned long long)f->fault_address);
+             f->bank, f->banks, (unsigned long long)f->faults, f->fsr, f->fsynr0, (unsigned long long)f->fault_address);
 }
 
 /* machdep.piano_fastrpc_ready (world readable): exactly one line, "stage=<int> (<stage name>) up=<0|1>

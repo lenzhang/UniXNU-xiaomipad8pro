@@ -4,6 +4,7 @@
 // forgive is a broken rule here (procshim::rule), and procshim keeps count of what is still allocated.
 #ifndef PIANO_FASTRPC_TEST_PROCESS_SHIM_H
 #define PIANO_FASTRPC_TEST_PROCESS_SHIM_H
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include <string>
 #include <thread>
 #include "../PianoFastrpcPool.h"
+#include "../PianoFastrpcPlan.h"
 
 namespace procshim {
 using Clock = std::chrono::steady_clock;
@@ -248,57 +250,91 @@ public:
 };
 class PfBufferMemory;
 namespace procshim {
-// What the DSP can reach: every live buffer by its address. The DSP's accesses hold this lock, so none sees half a free.
+// What the DSP can reach: every live buffer by its bank and address. The DSP's accesses hold this lock, so none sees
+// half a free. Each compute-cb bank has its own 3.5 GiB space and address space, as the kernel's.
 struct Memory {
     std::mutex mutex;
-    std::map<uint64_t, PfBufferMemory *> at;
-    PfIova space;
+    std::array<std::map<uint64_t, PfBufferMemory *>, PF_CLIENTS> at;
+    std::array<PfIova, PF_CLIENTS> spaces;
     uint64_t bytes = 0, high = 0;
     std::atomic<unsigned> noAddress{0};              // refusals for want of a run, PfDmaFacts' no_address
     std::atomic<unsigned> faults{0};                 // the DSP reached for memory that is not there
     std::atomic<bool> unconfirmed{false};            // the SMMU does not confirm the next unmap
 };
 inline Memory memory;
+inline int bankOfSid(uint32_t sid) {
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) if (pf_compute_cb(b)->reg == sid) return (int)b;
+    return -1;
+}
 }  // namespace procshim
 void pf_dma_unconfirmed();
 class PfBufferMemory : public IOMemoryDescriptor {
     uint64_t size = 0;
     bool viewed = false;
+    bool ownsHost = true;
 public:
     uint8_t *host = nullptr;
     uint64_t iova = 0;
+    unsigned bank = 0;
     uint64_t bytes() const {return size;}
+    uint64_t dsp() const {return pf_dsp_addr(pf_compute_cb(bank)->reg, iova);}
     void *getBytesNoCopy() {return viewed ? host : nullptr;}
-    static PfBufferMemory *make(uint64_t requested, bool kernelView = false) {
+    static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0) {
         procshim::mayBlock("allocates DSP memory under the innermost lock");
         const uint64_t bytes = pf_dma_allocation_bytes(requested);
-        if (!bytes || procshim::fails()) return nullptr;
+        if (!bytes || bank >= PF_CLIENTS || procshim::fails()) return nullptr;
         uint64_t iova;
         {
             std::lock_guard<std::mutex> guard(procshim::memory.mutex);
-            iova = pf_iova_alloc(&procshim::memory.space, bytes);
+            iova = pf_iova_alloc(&procshim::memory.spaces[bank], bytes);
         }
         if (!iova) {++procshim::memory.noAddress; return nullptr;}
         auto *m = new PfBufferMemory;
         m->iova = iova;
+        m->bank = bank;
         m->size = bytes;
         m->viewed = kernelView;
         if (posix_memalign(reinterpret_cast<void **>(&m->host), 4096, bytes)) abort();
         memset(m->host, 0, bytes);
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);
-        procshim::memory.at[m->iova] = m;
+        procshim::memory.at[bank][m->iova] = m;
         procshim::memory.bytes += bytes;
+        if (procshim::memory.bytes > procshim::memory.high) procshim::memory.high = procshim::memory.bytes;
+        return m;
+    }
+    // The caller's own pages, no copy: host points at the caller's page-aligned range.
+    static PfBufferMemory *import(task_t task, uint64_t address, uint64_t bytes, unsigned bank = 0) {
+        procshim::mayBlock("imports DSP memory under the innermost lock");
+        if (!task || !address || (address & 0xfff) || !bytes || (bytes & 0xfff) || bank >= PF_CLIENTS ||
+            procshim::fails()) return nullptr;
+        const uint64_t size = pf_dma_allocation_bytes(bytes);
+        uint64_t iova;
+        {
+            std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+            iova = pf_iova_alloc(&procshim::memory.spaces[bank], size);
+        }
+        if (!iova) {++procshim::memory.noAddress; return nullptr;}
+        auto *m = new PfBufferMemory;
+        m->iova = iova;
+        m->bank = bank;
+        m->size = size;
+        m->viewed = false;
+        m->ownsHost = false;
+        m->host = reinterpret_cast<uint8_t *>(address);
+        std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+        procshim::memory.at[bank][m->iova] = m;
+        procshim::memory.bytes += size;
         if (procshim::memory.bytes > procshim::memory.high) procshim::memory.high = procshim::memory.bytes;
         return m;
     }
     ~PfBufferMemory() override {
         {
             std::lock_guard<std::mutex> guard(procshim::memory.mutex);
-            procshim::memory.at.erase(iova);
-            pf_iova_free(&procshim::memory.space, iova, size);
+            procshim::memory.at[bank].erase(iova);
+            pf_iova_free(&procshim::memory.spaces[bank], iova, size);
             procshim::memory.bytes -= size;
         }
-        free(host);
+        if (ownsHost) free(host);
         if (procshim::memory.unconfirmed.exchange(false)) pf_dma_unconfirmed();
     }
 };
@@ -314,9 +350,12 @@ inline uint64_t memoryBytes() {
 template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, Copy copy) {
     if (!bytes) return true;
     const uint64_t iova = address & 0xffffffffu;
+    const int bank = bankOfSid((uint32_t)(address >> 32));
     std::lock_guard<std::mutex> guard(memory.mutex);
-    auto it = memory.at.upper_bound(iova);
-    if (address >> 32 != 1 || it == memory.at.begin() || (--it, iova - it->first >= it->second->bytes()) ||
+    if (bank < 0) {++memory.faults; return false;}
+    auto &at = memory.at[bank];
+    auto it = at.upper_bound(iova);
+    if (it == at.begin() || (--it, iova - it->first >= it->second->bytes()) ||
         bytes > it->second->bytes() - (iova - it->first)) {
         ++memory.faults;
         return false;
