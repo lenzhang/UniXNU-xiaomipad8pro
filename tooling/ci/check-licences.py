@@ -60,6 +60,8 @@ ALLOWED_IDS = {
 #   tooling/installer/{layout,sensors}.py: GPL-2.0-only, kept as ported (tooling/installer/NOTICE-full-setup-1227.md).
 #   tooling/k27/piano-pm/piano_llcc_slices.h: APSL-2.0, part of a kernel patch as its origin is; origin yzddmr6/onepluspad-2pro-macos
 #   kernel/patches/xnu-12377.121.6/local/ at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+#   tooling/persist/volumes/{apfs_vm,installation}.py: GPL-2.0-only, kept as ported
+#     (tooling/persist/volumes/NOTICE-full-volume-1227.md); origin yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 PATH_IDS = {
     'package/PianoTouch/PenFloat.h': 'Apache-2.0',
     'package/PianoTouch/PenSolver.h': 'Apache-2.0',
@@ -78,6 +80,8 @@ PATH_IDS = {
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
     'tooling/persist/layout_plan.py': 'GPL-2.0-only',
     'tooling/persist/test_layout_plan.py': 'GPL-2.0-only',
+    'tooling/persist/volumes/apfs_vm.py': 'GPL-2.0-only',
+    'tooling/persist/volumes/installation.py': 'GPL-2.0-only',
     'tooling/installer/layout.py': 'GPL-2.0-only',
     'tooling/installer/sensors.py': 'GPL-2.0-only',
 }
