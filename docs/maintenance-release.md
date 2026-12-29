@@ -85,3 +85,22 @@ from the repository variables `PIANO_USERLAND_URL` and `PIANO_USERLAND_SHA256`. 
 ([guard.py](../tooling/build/support/guard.py)). It refuses files of Apple's or the vendor's, by digest, name and content; a tablet's or a
 person's values; paths of the build computer; an environment made for other archives; and a set that is not whole. The packer makes a
 driver's firmware empty by its symbol and refuses a touch driver with one tablet's calibration. `release-assets.sh` runs the gate again.
+
+## Preflight and virtual tablet rehearsal
+
+Before publishing or testing a packed `DIST` directory on hardware, run
+[rehearse-release.py](../tooling/release/rehearse-release.py):
+
+```sh
+python3 tooling/release/rehearse-release.py --dist DIST --prev-dist PREV_DIST --kc BOOT_KC.bin
+```
+
+It audits the packed bytes of `DIST` across seven historical pitfall gates (`G1`–`G7`: `installer.img` boot-v2 and initramfs
+metadata/SHA-256 consistency, mandatory runtime tools and charging/display kernel modules, BOE and CSOT touch Y-orientation without
+single-unit overrides, cross-kext symbol resolution and GPU ABI v6 match against `--kc`, userland `SHA256SUMS` plus pre-trusted
+`PianoCamera` system extension and `lp-sip0`, `install.sh` / `install.cmd` syntax and Slot-B protection, and `guard.py` privacy/blob
+compliance), then unpacks `/opt/piano/src/tooling/installer` and `/bin/piano-self-image` from `DIST/installer.img` to rehearse six
+virtual-tablet scenarios over a local mock HTTP server (64-entry factory GPT fresh install, Slot-B / HyperOS 4.0.5 cross-set
+`vpu35_4v.mbn` extraction, modified `boot_a` recovery, two-pass wireless OTA from `--prev-dist` with zero Pass-2 `installer.img`
+re-downloads, custom `Shared` and four-OS Windows/Ubuntu partition preservation, and Mainland China zero-proxy `ghfast.top` mirror
+fallback).
