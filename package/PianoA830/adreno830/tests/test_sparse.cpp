@@ -165,7 +165,7 @@ struct Process {
     }
     uint64_t leaf(uint64_t at) {return gpu->vm.pagedLeaf(window.start+at*Page)&Pages;}
     /* A job in this buffer that reads these pages. */
-    uint32_t work(uint64_t handle,uint64_t at,const std::vector<uint64_t> &pages)
+    uint32_t work(uint64_t handle,uint64_t at,const std::vector<uint64_t> &pages,const Process *target=nullptr)
     {
         gpu->wake();
         NativeAdrenoSubmitCommands request{};
@@ -175,7 +175,7 @@ struct Process {
         CHECK(!client.submit(&request,&reply,&ringClock));
         gpu->jobs.push_back(uint32_t(reply.fence));
         std::vector<uint64_t> addresses;
-        for(uint64_t page:pages)addresses.push_back(window.start+page*Page);
+        for(uint64_t page:pages)addresses.push_back((target?target:this)->window.start+page*Page);
         gpu->run(addresses);
         return uint32_t(reply.fence);
     }
@@ -335,6 +335,9 @@ void inFlight()
     CHECK(!p.alloc(1,NativeAdrenoBoAllocSparse,&sparse) && !p.map(sparse,100));
     CHECK(!p.alloc(1,0,&ib) && !p.map(ib,0) && !p.alloc(1,0,&replacement));
     CHECK(!p.alloc(1,0,&backing) && !p.bind(sparse,backing,{{0,0,1,0}}));
+    uint64_t otherIb=0;
+    other.client.setRenderServer(true);
+    CHECK(!other.alloc(1,0,&otherIb) && !other.map(otherIb,0));
     const auto old=p.leaf(100);
     CHECK(!p.free(backing));
     const auto budget=gpu->budget.inUse();
@@ -366,17 +369,42 @@ void inFlight()
     /* The job holds only the IB. */
     busy();
     gpu->complete(1);
-    uint64_t otherIb=0;
-    CHECK(!other.alloc(1,0,&otherIb) && !other.map(otherIb,0));
-    const auto fence=other.work(otherIb,0,{0});
-    CHECK(!gpu->vm.noteUse(mapping,fence));
-    const auto withOther=gpu->budget.inUse();
-    CHECK(p.bind(sparse,0,{{0,0,1,0}})==kIOReturnBusy && p.leaf(100)==old && gpu->budget.inUse()==withOther);
+    /* Both rings read the owner's page. Only the IB of each connection
+     * is submitted. Once the owner's fence passes, the peer still holds
+     * the old translation in the shared TLB. */
+    const auto own=p.work(ib,0,{100}),peer=other.work(otherIb,0,{100},&p);
+    unsigned a=0,b=0;uint32_t number=0;
+    CHECK(gpu->submit.line().on(own,&a,&number) && gpu->submit.line().on(peer,&b,&number) && a!=b);
     gpu->complete(1);
-    other.work(otherIb,0,{0});   /* unrelated work must not block this connection */
+    busy();
+    retry();
+    CHECK(gpu->submit.outstanding()==1 && gpu->tlb.count(p.window.start+100*Page));
+    gpu->complete(1);
+
+    /* Try admission from the other connection inside the real TLBSYNC. */
+    struct Attempt {Process &peer;uint64_t ib;unsigned tries;} attempt{other,otherIb,0};
+    gpu->model.on_read_cookie=&attempt;
+    gpu->model.on_read32=[](void *cookie,size_t offset) {
+        if(offset!=A830SmmuModel::cb(0)+0x7f4)return;
+        auto &attempt=*static_cast<Attempt *>(cookie);
+        NativeAdrenoSubmitCommands job{};
+        job.buffer_count=1;job.buffers[0]={attempt.ib,attempt.peer.window.start,1024};
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(attempt.peer.client.submit(&job,&reply,&ringClock)==NativeAdrenoSubmitRetry && !reply.fence);
+        ++attempt.tries;
+    };
     CHECK(!p.bind(sparse,replacement,{{0,0,1,0}}) && p.leaf(100)==p.physical(replacement,0));
-    CHECK(p.client.liveObjects()==3 && gpu->budget.inUse()==withOther-Page);
+    CHECK(attempt.tries && p.client.liveObjects()==3 && gpu->budget.inUse()==budget-Page);
+    attempt.tries=0;
+    other.work(otherIb,0,{100},&p);
+    uint64_t sequence=0;
+    CHECK(!p.free(sparse,&sequence) && sequence && !p.client.mapped(sparse));
+    p.client.reclaimRetired();
+    CHECK(p.client.retiring()==1 && p.leaf(100)==p.physical(replacement,0) && !attempt.tries);
     gpu->complete(1);
+    p.client.reclaimRetired();
+    CHECK(attempt.tries && !p.client.retiring() && !p.leaf(100));
+    gpu->model.on_read32=nullptr;gpu->model.on_read_cookie=nullptr;
     CHECK(!other.client.releaseAll(&ringClock,1000) && !p.client.releaseAll(&ringClock,1000) && !gpu->budget.inUse());
     audit();
 }
