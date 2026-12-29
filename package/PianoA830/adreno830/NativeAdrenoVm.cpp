@@ -977,13 +977,17 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
             r.permissions!=record->permissions || r.writeback!=record->writeback || r.shareability!=record->shareability)
             return fail(ArmSmmu4KStateMismatch);
     }
-    ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
-    __atomic_store_n(&native_adreno_trace_stage,12,__ATOMIC_RELAXED);
-    /* Leaves cleared and published, then <= 512 pages by TLBIVAL (one 64-bit store each) or TLBIASID, one TLBSYNC: the pages may
-     * be freed only once that sync completed (the kit returns after it). */
-    const ArmSmmu4KStatus status=ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
-        high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
-    __atomic_store_n(&native_adreno_trace_stage,13,__ATOMIC_RELAXED);
+    /* Keep the fixed-table regions and result out of the paged unmap stack. */
+    const auto status=[&]() __attribute__((noinline)) {
+        ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
+        __atomic_store_n(&native_adreno_trace_stage,12,__ATOMIC_RELAXED);
+        /* Leaves cleared and published, then <= 512 pages by TLBIVAL (one 64-bit store each) or TLBIASID, one TLBSYNC: the pages may
+         * be freed only once that sync completed (the kit returns after it). */
+        const ArmSmmu4KStatus result=ArmSmmu4KLiveUpdateContextBatch(&io_,bank_,context_,lower.arena?&lower:nullptr,
+            high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
+        __atomic_store_n(&native_adreno_trace_stage,13,__ATOMIC_RELAXED);
+        return result;
+    }();
     if(status)return fail(status);
     clock.lap(1,3);
     erase(at,spans,upper);record->mapped_spans=0;resultSpans(result_,spans);
@@ -1693,7 +1697,9 @@ uint64_t NativeAdrenoVm::findConflictIova(uint64_t physical,unsigned mine) const
     }
     return 0;
 }
-IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
+/* Share the only caller's frame across the retry loop and the locked walk. */
+inline __attribute__((always_inline)) IOReturn NativeAdrenoVm::mapPagedLocked(
+    NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
     unsigned shareability,uint64_t *handle)
 {
     if(!handle)return kIOReturnBadArgument;*handle=0;resultClear(result_);pg_->short_pages=0;
@@ -1886,17 +1892,23 @@ IOReturn NativeAdrenoVm::unmapPagedTables(const Mapping &record,size_t at,bool s
     ArmSmmu4KStatus status=ArmSmmu4KPagedUnmap(&pg_->space,record.iova,bytes,&expect,nullptr,0,&plan);
     if(status)return fail(status);
     if(plan.walk || plan.retired)return fail(ArmSmmu4KStateMismatch);
-    ArmSmmu4KProgramResult synced;
-    if(sync && plan.kind==ArmSmmu4KPagedTlbPages) {
-        const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
-        status=plan.all_levels?
-            ArmSmmu4KSyncContextTlbPagesAll(&io_,context_offset_,context_->asid,&r,1,budget_,&synced):
-            ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
-        ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.pages;
-    } else if(sync && plan.kind==ArmSmmu4KPagedTlbAsid) {
-        status=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-        ++pg_->stats.unmap_asid;
-    }
+    /* The final invalidation needs its range and result only after the walk
+     * (including any synchronous block split) has returned. */
+    if(sync)status=[&]() __attribute__((noinline)) {
+        ArmSmmu4KStatus result=ArmSmmu4KSuccess;
+        ArmSmmu4KProgramResult synced;
+        if(plan.kind==ArmSmmu4KPagedTlbPages) {
+            const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
+            result=plan.all_levels?
+                ArmSmmu4KSyncContextTlbPagesAll(&io_,context_offset_,context_->asid,&r,1,budget_,&synced):
+                ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
+            ++pg_->stats.unmap_val;pg_->stats.unmap_val_pages+=plan.pages;
+        } else if(plan.kind==ArmSmmu4KPagedTlbAsid) {
+            result=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
+            ++pg_->stats.unmap_asid;
+        }
+        return result;
+    }();
     if(status)return fail(status);
     if(plan.kept_empty) {pg_->stats.kept_empty+=plan.kept_empty;noteTrim(record.iova,bytes);}
     ++pg_->stats.unmaps;
