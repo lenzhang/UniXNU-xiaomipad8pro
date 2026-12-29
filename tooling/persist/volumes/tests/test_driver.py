@@ -12,11 +12,13 @@ from tooling.persist.volumes import system_disk as sd
 
 
 class Store(unittest.TestCase):
-    def run_case(self, name, *args):
+    def run_case(self, name, *args, include={}):
         with tempfile.TemporaryDirectory() as folder:
+            for file, text in include.items():
+                (Path(folder) / file).write_text(text)
             exe = Path(folder) / name
             src = ROOT / 'package/NativeRamBlock/tests' / (name + '.cpp')
-            subprocess.run(['clang++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', src, '-o', exe], check=True)
+            subprocess.run(['clang++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-I', folder, src, '-o', exe], check=True)
             subprocess.run([exe, *args], check=True)
 
     def test_header_last(self):
@@ -34,6 +36,11 @@ class Store(unittest.TestCase):
 
     def test_unmap(self):
         self.run_case('data-unmap')
+
+    def test_unmap_across_a_sleep(self):
+        text = (ROOT / 'package/NativeRamBlock/NativeRamBlock.cpp').read_text()
+        body = text[text.index('  if (storeUnmap) {', text.index('NativeRamBlock::doUnmap(')):]
+        self.run_case('unmap-suspend', include={'unmap_body.inc': body[:body.index('\n  }\n') + 5]})
 
     def test_reset(self):
         self.run_case('persist_writeback')

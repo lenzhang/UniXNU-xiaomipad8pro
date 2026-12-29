@@ -2258,7 +2258,19 @@ IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 ext
   IOLockLock(gate);
   if (storeUnmap) {
     DirectEnv env{*this};
-    while (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
+    if (commitGate) {
+      // experimentPower holds admission and wakes that channel alone. It changes `held` only under its own fence, so once neither
+      // is set here the fence below is taken at once and the link stays up until it ends.
+      if (admission.online && (admission.fenced || admission.held)) {
+        ++admission.waiting;
+        ++admission.waits;
+        do { env.wait(); } while (admission.online && (admission.fenced || admission.held));
+        --admission.waiting;
+        env.wake();
+      }
+    } else {
+      while (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
+    }
     if (!online || (commitGate && !admission.beginFence(env))) { env.unlock(); return kIOReturnNotReady; }
     // No in-flight write can land after the discard. Keep all presence bits.
     if (!directFailed && !writeState.failed() && overlay.active && !overlay.readOnly) {
