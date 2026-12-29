@@ -2110,6 +2110,46 @@ static void testStartFill()
   }
 }
 
+// Model the observable handoff sequence around the same eligibility state the driver's queued-swap loop uses (W-257).
+static void testBootHandoff()
+{
+  for (uint32_t accepted : {0u, 8u}) {
+    BootHandoff handoff;
+    const void *boot = reinterpret_cast<const void *>(uintptr_t(1));
+    const void *real = reinterpret_cast<const void *>(uintptr_t(2));
+    const void *displayed = boot;
+    bool retained = true;
+    std::vector<char> events;
+    auto swap = [&](bool ready, uint32_t reasons) {
+      if (handoff.beginSwap(ready, reasons)) {
+        CHECK(displayed == boot && retained);
+        displayed = nullptr;                  // unarm the borrowed family pointer before releasing its owner
+        events.push_back('U');
+        retained = false;
+        events.push_back('R');
+      }
+      if (ready && !(reasons & ~8u)) {
+        CHECK(displayed != boot && !retained);
+        displayed = real;                     // family layer handoff/programming follows retirement
+        events.push_back('P');
+      }
+    };
+    for (int tick = 0; tick < 50; ++tick) swap(false, 0); // no swap on a VBL tick or after a rejected submission
+    for (uint32_t reason : {1u, 2u, 4u, 16u, 0xffffffffu}) swap(true, reason);
+    CHECK(!handoff.started && retained && displayed == boot && events.empty());
+    const void *snapshot = displayed;         // WindowServer's first displayed-surface query still sees the boot layer
+    events.push_back('S');
+    CHECK(snapshot == boot);
+    swap(true, accepted);
+    CHECK((events == std::vector<char>{'S', 'U', 'R', 'P'}));
+    CHECK(handoff.started && !retained && displayed == real);
+    swap(false, 0);
+    swap(true, 1);
+    swap(true, accepted);                     // later swaps cannot retire/recreate the boot layer again
+    CHECK((events == std::vector<char>{'S', 'U', 'R', 'P', 'P'}));
+  }
+}
+
 // 2026-11-15 (zcflip1, zcflip-nc1): after the first flips every copied frame was black, with one "IOMemoryDescriptor ... prepared read
 // only" report per frame from this driver and "cannot map a 3200x2136 surface": PianoDpu's windows had prepared WindowServer's three
 // frames read-only first and kept them; the copy's prepare (the memory's own direction) was refused for as long. The copy now prepares
@@ -2504,6 +2544,7 @@ int main()
   testDamage();
   testSimulation();
   testStartFill();
+  testBootHandoff();
   testSharedPrepare();
   testHardwareCursorFallback();
   testDirectCursorHandoff();

@@ -104,6 +104,7 @@ struct NativeGopDisplay {
       uint64_t deferrals = 0, deferredSwaps = 0, cursorBypasses = 0;
     } hold;
     CursorHoldImage cursorHoldImage;
+    BootHandoff bootHandoff;
     InFlight<IOMFBSwapIORequest> flight;
     bool draining = false, completingCursor = false;
     Job programmed;
@@ -166,6 +167,7 @@ struct NativeGopDisplay {
   SwapDrain drainSwaps_gated(uint64_t);
   gophold::Verdict holdDefers(IOMFBSwapIORequest *);
   void program_hardware_gated(bool cursorPositionOnly);
+  void retireBootDisplayedSurface() {}
   bool clean_queue_gated() const { return !current && queue; }
   PianoGpuFrame beginFrame() { return {}; }
   void endFrame(PianoGpuFrame &, uint32_t) {}

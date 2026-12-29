@@ -981,5 +981,17 @@ inline bool textConsole(uint64_t display, bool verbose, uint32_t vcText)
 {
   return !display || verbose || vcText;
 }
+// The boot displayed surface (the mode-sized geometry WindowServer reads on layer 0 before its first swap) is borrowed until
+// the first ready, non-dropped swap replaces it. Empty ticks, rejected submissions and dropped requests do not end the handoff;
+// once it ends no later displayed-surface query may recreate the boot surface over the family's live layers.
+struct BootHandoff {
+  bool started = false;
+  bool beginSwap(bool ready, uint32_t dropReasons)
+  {
+    if (started || !ready || (dropReasons & ~8u)) return false;
+    started = true;
+    return true;
+  }
+};
 
 }  // namespace gopcompose
