@@ -285,13 +285,13 @@ static void fixedNineThenPps() {
   CHECK(!piano_charge_config_transaction(&b.link.cfg, 1, 80, 75, 1, 0));
   for (unsigned i = 0; i < 6 && !b.enable; ++i) b.tick();
   CHECK(b.enable && b.link.cfg.limit && b.link.cfg.stop_pct == 80 && b.link.cfg.resume_pct == 75);
-  // the 80 % stop itself from 9 V: back to 5 V, charging off
+  // the 80 % stop itself from 9 V: keeps 9 V buck bypass for VSYS while charging stays off
   Bench h(true, 1);
   for (unsigned i = 0; i < 14 && h.link.st.hv != PIANO_CHG_HV_ON; ++i) h.tick();
   CHECK(h.link.st.hv == PIANO_CHG_HV_ON);
   for (auto &g : h.packs) g.socPct = 80;
-  for (unsigned i = 0; i < 6 && (h.enable || h.bus != 5000); ++i) h.tick();
-  CHECK(!h.enable && h.bus == 5000 && h.link.st.hold);
+  for (unsigned i = 0; i < 6 && h.enable; ++i) h.tick();
+  CHECK(!h.enable && h.bus == 9000 && h.link.st.hold);
 }
 
 // hv=0 with the stepped Type-C current: a 5 V PD contract now authorizes its RDO current through the guarded steps.

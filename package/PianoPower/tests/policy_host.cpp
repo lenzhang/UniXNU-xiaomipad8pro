@@ -852,14 +852,14 @@ static void testLimit()
   s.soc = 70;
   for (int i = 0; i < 6; ++i) s.step();
   CHECK(s.busMv == 9000 && s.plan.hold_awake && s.plan.charge);
-  // at the limit: the stop first, the source back at 5 V, the 5 V limits, no hold
+  // at the limit: the stop first, 9 V stays active to bypass-power VSYS, no hold
   s.soc = 80;
   s.step();
   CHECK((s.plan.events & PIANO_CHG_EV_LIMIT_STOP) && s.wrote(PIANO_CHG_ENABLE, 0) && s.index(PIANO_CHG_ENABLE) == 0);
-  CHECK(s.wrote(PIANO_CHG_PD_FIXED, 5000) && s.wrote(PIANO_CHG_ICL, 1500));
+  CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && s.busMv == 9000);
   CHECK(!s.plan.hold_awake && !s.plan.charge && s.plan.why_off == PIANO_CHG_OFF_LIMIT);
   s.step();
-  CHECK(s.plan.writes == 0 && s.enable == 0 && s.busMv == 5000);
+  CHECK(s.plan.writes == 0 && s.enable == 0 && s.busMv == 9000);
   // between the thresholds nothing changes; no 9 V while stopped
   for (int soc : {79, 77, 76}) {
     s.soc = soc;
@@ -876,13 +876,13 @@ static void testLimit()
   s.enable = 1;
   s.step(); CHECK(!s.wrote(PIANO_CHG_ENABLE));
   s.step(); CHECK(s.wrote(PIANO_CHG_ENABLE, 0));
-  // resume at 75
+  // resume at 75: charging back on while VBUS remained at 9 V
   s.soc = 75;
   s.step();
   CHECK((s.plan.events & PIANO_CHG_EV_LIMIT_RESUME) && s.wrote(PIANO_CHG_ENABLE, 1) && s.plan.hold_awake);
-  CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000) && s.index(PIANO_CHG_PD_FIXED) < s.index(PIANO_CHG_ENABLE));   // 9 V again, then the resume
+  CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && s.busMv == 9000);
   s.step();
-  CHECK(s.wrote(PIANO_CHG_ICL, 1600) && s.plan.hv == PIANO_CHG_HV_ON);
+  CHECK(s.busMv == 9000 && s.icl == 1600 && s.plan.hv == PIANO_CHG_HV_ON);
   // a firmware 0 the policy never wrote is reported, not overridden
   {
     Sim t;
@@ -2893,11 +2893,27 @@ static void testT14FiveVoltMax()
   {
     StrictSim s; daily(s, 1); s.run(40);
     CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);   // T-14 9 V (a cool connector reads)
-    // the health stop takes it back to 5 V: there the 5 V contract, demand-driven, while held
+    // the 80 % limit keeps 9 V buck bypass active for VSYS while inhibiting battery cell charging (0x2003 = 0)
     s.soc = 80; s.run(30);
-    CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0 && s.icl == 3000 && s.plan.fallback == PIANO_CHG_FALLBACK_HEALTH);
-    s.soc = 75; s.run(30);                                  // resumed: 9 V again, behind the barrier
+    CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0 && s.icl == 2500 && s.plan.charge == 0);
+    s.soc = 75; s.run(30);                                  // resumed: cell charging back on at 9 V
     CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+    // any concurrent safety stop during s->hold withdraws VBUS back to 5 V immediately
+    s.soc = 80; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.temp(46); s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.temp(25); s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.faults = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.faults = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.cfg.admin_stop = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.cfg.admin_stop = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.st.cell_hold = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.st.cell_hold = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.temp(48); s.vbat = 4060; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.temp(25); s.vbat = 3900; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    // pause preserves the current contract/voltage while charging stays stopped
+    s.cfg.pause = 1; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.cfg.pause = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
   }
   // The first eligible request follows the current barrier without waiting for demand.
   {
@@ -3048,10 +3064,10 @@ static void testT14NineVolt()
     StrictSim s; daily(s); at9(s, 3000, 3000);
     s.temp(46); s.run(8); CHECK(s.busMv == 5000 && s.fcc <= 1500 && s.icl <= 1600);
   }
-  {   // 80/75 unchanged: the hold at 80 % (5 V, charging off), 75 % resumes, 9 V again at 2500 behind the barrier
+  {   // 80/75: hold at 80 % keeps 9 V bypass on with cell charging off; 75 % resumes charging
     StrictSim s; daily(s); at9(s, 3000, 3000);
-    s.soc = 80; s.run(20); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
-    s.soc = 76; s.run(4); CHECK(s.st.hold && s.enable == 0);
+    s.soc = 80; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
+    s.soc = 76; s.run(4); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
   }
   {   // without hv_caps nothing changes: the stage-A ceilings at 9 V
@@ -3085,9 +3101,9 @@ static void testT14NineVolt()
     StrictSim s; pps9(s, 2000);
     CHECK(s.busMv == 9000 && s.protocol == 2 && s.icl == 2000);
   }
-  {   // 80/75 unchanged at PPS
+  {   // 80/75 at PPS: hold at 80 % keeps 9 V bypass on with cell charging off; 75 % resumes charging
     StrictSim s; pps9(s, 5000);
-    s.soc = 80; s.run(20); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.soc = 80; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
   }
 }
@@ -3231,11 +3247,11 @@ static void testT14NotifyCycle()
     b.s.conn1Dc = 310; b.s.run(20); CHECK(b.s.icl == 2500);
     b.s.busMv = 7500; b.step(200, true); CHECK(b.s.plan.icl_ma <= 500);
   }
-  {   // the 80 % stop acts in a hold; 75 % resumes on the next fresh decision
+  {   // the 80 % stop writes enable=0 immediately even during a notify hold while keeping 9 V bypass on
     NotifyBench b; daily(b.s); b.s.contractMa = 1600;
     for (unsigned i = 0; i < 40 && b.s.busMv != 9000; ++i) b.s.step();
     b.s.run(6);
-    b.s.soc = 80; b.step(200, true); CHECK(b.s.enable == 0 && !b.s.notifyHeld());   // a stop is no steady state
+    b.s.soc = 80; b.step(200, true); CHECK(b.s.enable == 0 && b.s.busMv == 9000 && b.s.notifyHeld());
   }
   {   // 5 V PD settled (T-14: the 5 V contract, 3 A, the 9 V request not reached) with the same notifications: no dips
     NotifyBench b; daily(b.s); b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; b.s.follows9v = false;

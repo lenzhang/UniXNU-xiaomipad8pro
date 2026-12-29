@@ -2681,7 +2681,16 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
             s->fcc_full = 0;
         }
     }
-    if (notify_hold(c, in, s, &t, now, charge_ok)) {
+    const int warm_fv_unproved = c->hv_caps && s->term_hot &&
+                                 (!(in->valid & PIANO_CHG_IN_FV) ||
+                                  in->fv_raw != piano_charge_fv_raw(PIANO_CHG_FV_HOT));
+    const int hv_bypass_ok = s->hold && p->why_off == PIANO_CHG_OFF_LIMIT &&
+                             !s->contact_trip && !c->pause && !s->hot && !s->cold &&
+                             !s->fv_hold && !warm_fv_unproved && !s->cell_hold &&
+                             !c->admin_stop && !in->faults && !stale_soc_stop(c, in, s) &&
+                             !(c->strict_contract && s->fw_block) && gauge_fresh(in, now);
+    const int input_hv_ok = charge_ok || hv_bypass_ok;
+    if (notify_hold(c, in, s, &t, now, input_hv_ok)) {
         /* T-14b: the limits in force stay; only a board hold may act in this decision. The burst's start is latched as strict_hv
          * does, so its 5 s bound on a notification storm still counts from the first one. */
         s->notify_holds++;
@@ -2694,6 +2703,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         p->cls = (uint8_t)(s->contract_cls ? s->contract_cls :
                            s->hv == PIANO_CHG_HV_ON ? (s->hv_pps ? PIANO_CHG_C_PD_PPS : PIANO_CHG_C_PD) : piano_charge_class(s->type));
         p->charge = (uint8_t)charge_ok;
+        if (!charge_ok && p->why_off != PIANO_CHG_OFF_FIRMWARE) plan_enable(c, in, s, p, now, 0);
         const int pd_hv = pd_buck && s->hv == PIANO_CHG_HV_ON && !s->hv_qc;
         if (pd_hv) p->icl_why = PIANO_CHG_ICL_9V;
         const uint32_t icl_in_force = held_limit(s, PIANO_CHG_S_ICL, s->icl_set);
@@ -2739,8 +2749,8 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (c->strict_contract && charge_ok && status_idle(in) && gauge_fresh(in, now) &&
         (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 && (in->safety & PIANO_CHG_SAFE_CP_OFF))
         s->recover_5v = 1;
-    const int allow_hv = charge_ok && !s->recover_5v;
-    const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, charge_ok) :
+    const int allow_hv = input_hv_ok && !s->recover_5v;
+    const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, input_hv_ok) :
                            qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, allow_hv) :
                            list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, allow_hv) :
                                               strict_hv(c, in, s, p, &t, now, allow_hv);
@@ -2844,7 +2854,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     const uint32_t row_icl = icl;
     if (!pd_hv || ((in->valid & PIANO_CHG_IN_HW_AICL) && in->hw_aicl == 1))
         s->hv_aicl_deadline_ms = 0;
-    if (pd_hv && stock_pd(c) && piano_charge_source_aicl(c) && charge_ok && !cp_buck_owns(in) &&
+    if (pd_hv && stock_pd(c) && piano_charge_source_aicl(c) && input_hv_ok && !cp_buck_owns(in) &&
         !s->contract_transition && (in->valid & PIANO_CHG_IN_HW_AICL)) {
         if (in->hw_aicl != 1 && icl > s->icl_set) {
             const unsigned slot = PIANO_CHG_S_AICL;
