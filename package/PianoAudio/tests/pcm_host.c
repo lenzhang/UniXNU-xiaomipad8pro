@@ -76,6 +76,11 @@ static void testChain(void)
     int16_t quiet[] = {15, -15, 16, -16};
     audio_chain_run(&c, quiet, 1);
     CHECK(quiet[0] == 0 && quiet[1] == 0 && quiet[2] == 1 && quiet[3] == -1);
+    audio_dc_init(&c.dc);
+    audio_chain_set_gain(&c, audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX));
+    int16_t full[] = {32767, -32768, 0, -32767};
+    audio_chain_run(&c, full, 1);
+    CHECK(full[0] == c.ceiling && full[1] == -c.ceiling && !full[2] && full[3] == -c.ceiling && !c.clamped);
     // whatever comes in, nothing above the ceiling goes out (random full-scale noise, one second, at every ceiling tried)
     const int32_t ceilings[4] = {AUDIO_CEILING_TEST, 12000, AUDIO_CEILING_MAX, 99999};
     uint32_t seed = 12345;

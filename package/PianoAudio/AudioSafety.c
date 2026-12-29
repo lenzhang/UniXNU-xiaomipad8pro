@@ -77,7 +77,11 @@ void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
     for (uint32_t i = 0; i < count; ++i) {
         for (unsigned ch = 0; ch < c->channels; ++ch) {
             /* Round both signs to the nearest PCM step before the fade and safety clamp. */
-            const int32_t product = (int32_t)frames[i * c->channels + ch] * c->gain_q15;
+            /* Live gain tops out at the symmetric ceiling. Map the extra negative code to that endpoint
+             * so rounding -32768 never drives this path one step into the safety clamp. */
+            int32_t sample = frames[i * c->channels + ch];
+            if (sample == INT16_MIN && c->gain_q15 == c->ceiling) sample = -AUDIO_Q15_ONE;
+            const int32_t product = sample * c->gain_q15;
             const int32_t half = AUDIO_Q15_ONE / 2;
             int64_t s = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
             s = s * (int64_t)c->fade_pos / (int64_t)c->fade_frames;
