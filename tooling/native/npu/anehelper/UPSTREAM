@@ -1,0 +1,8 @@
+The neural-engine helper is UniXNU-piano work under BSD-2-Clause-Patent.
+The license text is in package/PianoAne/LICENSE.
+Origin: UniXNU-piano b21cde413 (the proof line, now in proof/), 4b702cda6
+(the attach and stop rules, the shared deadline of the children) and
+a46ad6e5e (the core, the readers, the store and the CPU child). The DSP
+child's translation (anenpu.c, aneprobe.c) and the gate (anegate.c) were
+written here. The skeleton it talks to has its own origin:
+../dsp-skel/UPSTREAM. No third-party graph library is linked.

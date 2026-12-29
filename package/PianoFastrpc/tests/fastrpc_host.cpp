@@ -16,9 +16,12 @@
 #include "../PianoFastrpcPlan.h"
 #include "../PianoFastrpcReply.h"
 #include "../PianoFastrpcUser.h"
-// Selector numbers used by the released DirectInfer library.
+// The userland's selector numbers: identical tokens or this file does not compile (-Werror, macro redefinition).
+#include "../../../tooling/native/fastrpc/include/cdsprpc_darwin.h"
 static_assert(PF_UC_SEL_INVOKE == 0 && PF_UC_SEL_ALLOC == 1 && PF_UC_SEL_FREE == 2 &&
-              PF_UC_SEL_MMAP == 3 && PF_UC_SEL_MUNMAP == 4 && PF_UC_SEL_SET_OPTION == 5 && PF_UC_SEL_GET_INFO == 6);
+              PF_UC_SEL_MMAP == 3 && PF_UC_SEL_MUNMAP == 4 && PF_UC_SEL_SET_OPTION == 5 && PF_UC_SEL_GET_INFO == 6 &&
+              PF_UC_SEL_MEM_MAP == 8 && PF_UC_SEL_MEM_UNMAP == 9 && PF_UC_SEL_END_PROCESS == 10 &&
+              PF_UC_SEL_IMPORT == 11 && sizeof(PfDspInvokeIndirect) == 16 && sizeof(PfDspImportIn) == 16);
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
