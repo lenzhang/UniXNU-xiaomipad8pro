@@ -51,8 +51,8 @@ CASES = {
                        "GFX_LINEAR_SLOT = GFX_ID_SLOT + 1"),
     "the target": (OTHER, "package/PianoA830/board/PianoGpuInputs.h", "PIANO_GPU_CHIP_ID 0x44050001u",
                    "PIANO_GPU_CHIP_ID 0x44050002u"),
-    "the last Mesa patch, a device feature in a generated table": (
-        OTHER, last("mesa-ir3"), "+        double_pvtmem_size_quirk = True", "+        double_pvtmem_size_quirk = False"),
+    "a Mesa patch, a device feature in a generated table": (
+        OTHER, last("mesa-ir3", "0039-*"), "+        double_pvtmem_size_quirk = True", "+        double_pvtmem_size_quirk = False"),
     "a NIR patch": (OTHER, last("mesa-ir3", "0028-*"), "replacement = op == nir_op_umax",
                     "replacement = op == nir_op_umin"),
     "an ir3 patch": (OTHER, last("mesa-ir3", "0034-*"),

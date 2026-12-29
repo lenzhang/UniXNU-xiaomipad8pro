@@ -146,6 +146,8 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   1de349c3df97, 9b0a38cabb83, 60e008560fce, 2f052e90bfce, c53e5fee410c, 9232a22c366f.
   0039 (MIT, src/freedreno/common): the device info part of upstream 791d6d0fafe973e8bfbb9af6feed48c88ed252a8
   (QCTDD10982019, twice the private memory in the per-wave layout on the first A8xx generation).
+  0040 (MIT, src/freedreno/ir3, not upstream): sparse bitsets for liveness and next uses, userland/metal/mesa/0056 of
+  yzddmr6/onepluspad-2pro-macos da8ffdfff1355c124cb06be4386c889e25e6299f; direct-a830/UPSTREAM.op-metal-1228.
   Direct's A830 ROP state uses the hardware workaround documented in Mesa
   e9532f4a05d0dc39de45772451b53e654d2616a7 (QCTDD11454083). Triangle draws use
   LINES for PC_DGEN_RAST_CNTL so repeated-index triangles reach downstream rasterization.
