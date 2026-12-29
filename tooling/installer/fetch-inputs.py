@@ -46,7 +46,7 @@ PINS = REPO / 'tooling/repro'
 CHUNK = 32 << 20
 READ = 256 << 10   # match transfer.py
 SMALL = 64 << 20
-OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
+_DEFAULT_OPENER = OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
 
 class Failed(Exception):
@@ -59,7 +59,8 @@ def request(url, start=None, end=None, method='GET'):
     headers = {'Accept-Encoding': 'identity', 'User-Agent': 'fetch-inputs/1'}
     if start is not None:
         headers['Range'] = f'bytes={start}-{end}'
-    response = OPENER(urllib.request.Request(apple_aea.official(url), headers=headers, method=method), timeout=60)
+    req = urllib.request.Request(apple_aea.official(url), headers=headers, method=method)
+    response = apple_aea.open_apple(req, timeout=60) if OPENER is _DEFAULT_OPENER else OPENER(req, timeout=60)
     apple_aea.official(response.geturl())
     return response
 

@@ -66,6 +66,27 @@ class AppleRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_PROXY_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+
+
+def _has_env_proxy():
+    return any(os.environ.get(k, "").strip() for k in _PROXY_KEYS)
+
+
+def open_apple(req, timeout=60, direct_timeout=10):
+    """Open an official Apple HTTPS request. Apple's CDN (updates.cdn-apple.com, wkms-public.apple.com) has fast
+    domestic edge nodes in Mainland China, whereas users often enter an unstable HTTP proxy solely for GitHub.
+    When an HTTP proxy is set, try a direct connection first; if direct fails (for example on a proxy-only
+    intranet with no direct route or DNS), fall back transparently to the configured proxy."""
+    if _has_env_proxy():
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), AppleRedirect()).open
+        try:
+            return direct(req, timeout=min(timeout, direct_timeout))
+        except OSError:
+            pass
+    return urllib.request.build_opener(AppleRedirect()).open(req, timeout=timeout)
+
+
 def persistent(get):
     """GET(), called again while the network fails it: a reset or lost connection, a server error. The last failure is
     raised, as an OSError; a refusal at once."""
@@ -192,11 +213,11 @@ def metadata(path):
 def fcs_key_pem(values, opener=None):
     """The PEM of the FCS private key the archive's metadata names (fetched from Apple)."""
     url = official(values["com.apple.wkms.fcs-key-url"].decode())
-    opener = opener or urllib.request.build_opener(AppleRedirect()).open
+    open_req = opener or open_apple
 
     def get():
-        with opener(urllib.request.Request(url, headers={"Accept-Encoding": "identity"}),
-                    timeout=60) as reply:
+        with open_req(urllib.request.Request(url, headers={"Accept-Encoding": "identity"}),
+                      timeout=60) as reply:
             official(reply.geturl())
             return reply.read(1 << 16)
 
