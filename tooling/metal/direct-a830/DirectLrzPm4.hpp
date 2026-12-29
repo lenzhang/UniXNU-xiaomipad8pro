@@ -40,10 +40,11 @@ inline bool can_clear(const tiler::Attachment& depth)
            clear >= 0.0f && clear <= 1.0f;
 }
 
-inline uint32_t draw_control(uint8_t compare, bool write)
+// write: the draw writes depth. feed: and what it writes may reject the draws in front of it.
+inline uint32_t draw_control(uint8_t compare, bool write, bool feed = true)
 {
     const bool greater = compare == uint8_t(FUNC_GREATER) || compare == uint8_t(FUNC_GEQUAL);
-    return uint32_t(GRAS_LRZ_CNTL(A8XX, .enable = true, .lrz_write = write, .greater = greater,
+    return uint32_t(GRAS_LRZ_CNTL(A8XX, .enable = true, .lrz_write = write && feed, .greater = greater,
                                   .z_write_enable = write, .dir = greater ? LRZ_DIR_GE : LRZ_DIR_LE,
                                   .dir_write = write, .z_func = adreno_compare_func(compare)).value);
 }

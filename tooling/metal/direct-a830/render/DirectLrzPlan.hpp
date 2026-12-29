@@ -16,7 +16,13 @@ struct LrzDraw {
 
 // A binning pass may reject work using depth written by later draws. Only
 // keep the optimization when those writes represent the real render pass.
+//
+// A draw that writes depth but not all of the colors needs what is behind it:
+// from it on no draw may feed LRZ, while the draws in front of it still do and
+// all of them are still tested. Turnip's tu_lrz_disable_write_for_rp.
 struct LrzDraws {
+    bool writes = true; // the last added draw, and those after it, may feed LRZ
+
     LrzReason add(const LrzDraw& draw)
     {
         using C = rop::CompareFunction;
@@ -38,13 +44,17 @@ struct LrzDraws {
         if (draw.attachment_feedback)
             return LrzReason::AttachmentFeedback;
         stencil_kill |= draw.stencil_may_kill;
-        if (draw.depth_write) {
+        if (draw.depth_write && writes) {
             if (stencil_kill)
                 return LrzReason::StencilTest;
             if (draw.coverage)
                 return LrzReason::Coverage;
-            if (draw.partial_color_write || (color_written && !draw.color_write))
-                return LrzReason::ColorWrites;
+            if (draw.partial_color_write || (color_written && !draw.color_write)) {
+                if (!fed) // LRZ would hold no more than the clear.
+                    return LrzReason::ColorWrites;
+                writes = false;
+            }
+            fed = true;
         }
         color_written |= draw.color_write;
         return LrzReason::On;
@@ -53,6 +63,7 @@ struct LrzDraws {
 private:
     std::optional<bool> direction;
     bool color_written = false;
+    bool fed = false;
     bool stencil_kill = false;
 };
 
