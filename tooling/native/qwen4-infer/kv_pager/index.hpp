@@ -26,7 +26,8 @@ public:
     explicit Scorer(const Query &query);
     // Sum of four rectified dot products. Omit the common 1/sqrt(128).
     double exact(const Key &key) const;
-    double upper(const Summary &summary) const;
+    struct Bounds { double lower, upper; };
+    Bounds bounds(const Summary &summary) const;
 
 private:
     Query query_;

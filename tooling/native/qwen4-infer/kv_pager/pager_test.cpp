@@ -78,7 +78,8 @@ static void bounds() {
             for (auto &x : head)
                 x = std::ldexp(value(rng), int(rng() % 180) - 90);
         Scorer scorer(q);
-        assert(scorer.upper(summarize(k)) >= scorer.exact(k));
+        const auto range = scorer.bounds(summarize(k));
+        assert(range.lower <= scorer.exact(k) && range.upper >= scorer.exact(k));
     }
 }
 
@@ -103,6 +104,8 @@ static void exact_after_spill() {
                 });
     Token t = sample(7);
     for (std::size_t b = 0; b < spill_threshold / 4; ++b) {
+        t[2].pooled[0] = b < 64 ? 1 : 100;
+        t[2].pooled[1] = 0.123f; // nonzero residual even on the cold pages
         auto &key = t[9].pooled;
         for (auto &x : key)
             x = value(rng);
@@ -155,6 +158,11 @@ static void exact_after_spill() {
         assert(result[i].score == expected[i].score);
     }
     auto before = reads;
+    Query hot{};
+    hot[0][0] = 1;
+    auto hot_hits = pager.select(2, hot);
+    assert(hot_hits.front().block == 64 && hot_hits.back().block == 575);
+    assert(reads == before);
     auto ties = pager.select(0, {}, 3);
     assert(ties.size() == 3 && ties[2].block == 2 && reads == before);
 }

@@ -110,41 +110,58 @@ std::vector<Match> Pager::select(std::size_t layer, const Query &query,
     };
     std::vector<Match> best;
     best.reserve(count);
-    KeyPage scratch;
-    for (std::size_t chunk = 0; chunk * chunk_blocks < blocks; ++chunk) {
-        const auto &c = *chunks_[chunk];
-        const auto n = std::min(chunk_blocks, blocks - chunk * chunk_blocks);
-        const auto start = layer * chunk_blocks;
-        for (std::size_t first = start; first < start + n; first += keys_per_page) {
-            const KeyPage *keys = nullptr;
-            for (auto i = first; i < std::min(first + keys_per_page, start + n); ++i) {
-                const auto &s = c.index[i];
-                Match m{chunk * chunk_blocks + i - start, scorer.upper(s)};
-                // The worst retained score is exact and can only increase.
-                if (best.size() == count && !better(m, best.front()))
-                    continue;
-                if (s.radius) {
-                    if (!keys) {
-                        if (c.ram) {
-                            keys = &c.ram->originals[first / keys_per_page];
-                        } else {
-                            const auto offset = chunk * sizeof(Chunk::Extent) +
-                                offsetof(Chunk::Extent, originals) + first * sizeof(Key);
-                            arena_.read(offset, &scratch, sizeof(scratch));
-                            keys = &scratch;
-                        }
+    auto offer = [&](Match m) {
+        if (best.size() == count) {
+            if (!better(m, best.front()))
+                return;
+            std::pop_heap(best.begin(), best.end(), better);
+            best.pop_back();
+        }
+        best.push_back(m);
+        std::push_heap(best.begin(), best.end(), better);
+    };
+
+    // Compute the kth lower bound before touching flash. Even when the
+    // winners are at the end, early cold blocks must clear that cutoff.
+    std::vector<double> upper(blocks);
+    bool refine = false;
+    const auto start = layer * chunk_blocks;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const auto &chunk = *chunks_[b / chunk_blocks];
+        auto range = scorer.bounds(chunk.index[start + b % chunk_blocks]);
+        upper[b] = range.upper;
+        refine |= range.lower != range.upper;
+        offer({b, range.lower});
+    }
+    if (refine) {
+        const Match cutoff = best.front();
+        best.clear();
+        KeyPage scratch;
+        std::uint64_t cached = UINT64_MAX;
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Match m{b, upper[b]};
+            if (better(cutoff, m) || (best.size() == count && !better(m, best.front())))
+                continue;
+            const auto chunk = b / chunk_blocks;
+            const auto &c = *chunks_[chunk];
+            const auto i = start + b % chunk_blocks;
+            if (c.index[i].radius) {
+                const auto page = i / keys_per_page;
+                const KeyPage *keys;
+                if (c.ram) {
+                    keys = &c.ram->originals[page];
+                } else {
+                    const auto offset = chunk * sizeof(Chunk::Extent) +
+                        offsetof(Chunk::Extent, originals) + page * page_bytes;
+                    if (offset != cached) {
+                        arena_.read(offset, &scratch, sizeof(scratch));
+                        cached = offset;
                     }
-                    m.score = scorer.exact(keys->keys[i - first]);
+                    keys = &scratch;
                 }
-                if (best.size() == count) {
-                    if (!better(m, best.front()))
-                        continue;
-                    std::pop_heap(best.begin(), best.end(), better);
-                    best.pop_back();
-                }
-                best.push_back(m);
-                std::push_heap(best.begin(), best.end(), better);
+                m.score = scorer.exact(keys->keys[i % keys_per_page]);
             }
+            offer(m);
         }
     }
     std::sort_heap(best.begin(), best.end(), better);

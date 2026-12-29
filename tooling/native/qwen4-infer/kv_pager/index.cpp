@@ -58,14 +58,15 @@ double Scorer::exact(const Key &key) const {
     return score(query_, key);
 }
 
-double Scorer::upper(const Summary &s) const {
-    const double approx = score(query_, s.codes);
+Scorer::Bounds Scorer::bounds(const Summary &s) const {
+    const double approx = std::ldexp(score(query_, s.codes), s.exponent);
     if (!s.radius)
-        return std::ldexp(approx, s.exponent);
+        return {approx, approx};
     // ReLU is 1-Lipschitz. Per-coordinate error <= radius/256 in
     // code units. Cover rounding of both dot sums and the L1 reduction:
     // 2 * 512 * 128 * 2^-52 < 3e-11 in the same units per unit L1.
-    return std::ldexp(approx + norm1_ * (s.radius / 256. + 1e-10), s.exponent);
+    const double error = std::ldexp(norm1_ * (s.radius / 256. + 1e-10), s.exponent);
+    return {std::max(0., approx - error), approx + error};
 }
 
 } // namespace qwen4::kv
