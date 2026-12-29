@@ -84,9 +84,35 @@ static void production_dimensions() {
     }
 }
 
+static void full_vocabulary() {
+    // Within the shortlist a quantized tie reverses the winner. A second
+    // query has an off-list winner in the final vocabulary row.
+    Id reads = 0;
+    FullHead full([&](Id id, Hidden &row) {
+        ++reads;
+        row = {};
+        row[0] = 31;
+        if (id == 1 || id == 2)
+            row[1] = 0.125f * id;
+        if (id == vocabulary - 1)
+            row.back() = 1;
+    });
+    Shortlist list(full, {1, 2});
+    std::vector<Hidden> h(2);
+    h[0][1] = h[1].back() = 1;
+    auto proposals = list.draft_batch(h, 1);
+    assert(proposals[0][0].id == 1 && proposals[1][0].id == 1);
+    reads = 0;
+    auto exact = full.verify(h);
+    assert(reads == vocabulary);
+    assert(exact[0].id == 2 && exact[0].logit == 0.25f);
+    assert(exact[1].id == vocabulary - 1 && exact[1].logit == 1);
+}
+
 int main() {
     packing();
     exact_fallback();
     production_dimensions();
-    std::cout << "head: 3 passed\n";
+    full_vocabulary();
+    std::cout << "head: 4 passed\n";
 }

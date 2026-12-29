@@ -133,6 +133,43 @@ void linear_acceptance() {
     assert(f.forwards == 3);
 }
 
+void greedy_parity() {
+    Fixture f;
+    kv::Pager direct(".", f.budget);
+    // Vary the target by absolute position so the same draft can lead
+    // to primary acceptance, sibling acceptance or an off-list correction.
+    auto target = [](Id id, std::size_t pos) -> Id {
+        return (id * 3 + pos * 7 + 1) % 10;
+    };
+    Forward forward = [&](const kv::Pager &, const Tree &tree,
+                          std::vector<Hidden> &hidden, std::vector<kv::Token> &kv) {
+        for (std::size_t i = 0; i < tree.size(); ++i) {
+            auto id = tree[i].token;
+            hidden[i][target(id, tree[i].position)] = 1;
+            kv[i] = f.token(id);
+        }
+    };
+    Id seed = 0;
+    std::size_t accepted = 0;
+    while (direct.size() < 1024) {
+        auto step = run(f.pager, f.list, seed, {2, 2, 1, 1, 1}, f.draft, forward);
+        accepted += step.accepted();
+        for (auto node : step.path) {
+            assert(step.tree[node].token == seed);
+            direct.append(f.token(seed));
+            seed = target(seed, direct.size() - 1);
+        }
+        assert(step.next == seed && direct.size() == f.pager.size());
+    }
+    assert(accepted > 0);
+    for (std::size_t b = 0; b * 4 < direct.size(); ++b) {
+        kv::Page a, d;
+        kv::BlockScales sa, sd;
+        assert(f.pager.read(0, b, a, sa) == direct.read(0, b, d, sd));
+        assert(a.planes == d.planes && sa == sd);
+    }
+}
+
 void exception_rollback() {
     Fixture f;
     for (int i = 0; i < 3; ++i)
@@ -160,5 +197,6 @@ int main() {
     reject_and_resume();
     linear_acceptance();
     exception_rollback();
-    std::cout << "tree: 4 passed\n";
+    greedy_parity();
+    std::cout << "tree: 5 passed\n";
 }
