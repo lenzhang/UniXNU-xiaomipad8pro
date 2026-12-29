@@ -307,6 +307,18 @@ public:
       std::copy(std::begin(status), std::end(status), bytes);
       return Aux::Ack;
     }
+    if (address == 0x090 && size == 1) {
+      bytes[0] = 0;
+      return Aux::Ack;
+    }
+    if (address == 0x060 && size == 16) {
+      std::fill_n(bytes, size, 0);
+      return Aux::Ack;
+    }
+    if (address == 0x280 && size == 1) {
+      bytes[0] = 0;
+      return Aux::Ack;
+    }
     CHECK(address == 0x200 && size == 8 && external.framebuffer && pattern == Pattern::Disabled);
     ++irqReads;
     const uint8_t irq[]{1, 4, 0x77, 0x77, uint8_t(healthy ? 0x81 : 0x80), 0, 0, 0};
@@ -346,6 +358,12 @@ public:
   }
 
   void setPattern(Pattern next) { pattern = next; }
+
+  template <class Config>
+  bool compress(const Config &)
+  {
+    return false;
+  }
 
   void delayUs(unsigned)
   {

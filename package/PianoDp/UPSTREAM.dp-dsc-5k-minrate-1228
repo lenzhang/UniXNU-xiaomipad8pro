@@ -1,0 +1,30 @@
+The DisplayPort DSC, 5K two-pixel clock and minimum link rate (2026-12-28; host-tested),
+yzddmr6/onepluspad-2pro-macos commits eb17a7c0, 94d3ce3d, 8c5a3517, b564a441, db5285e3, c23b2ad1:
+
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/dp/DpEdid.h -> DpEdid.h: dpCarries (DSC 8 bpp with the 2.4% FEC overhead), dpStreamFits(..., dsc),
+    EdidMode::preferred.
+  drivers/soc/dp/DpLinkTrain.h -> DpLinkTrain.h: bestDpLink, trainWithCaps pixelKhz/dsc, slowest carrying rate first.
+  drivers/soc/dp/DpExternalModes.h -> DpExternalModes.h: two pixels per INTF clock, dpPreferTiming (desktop default policy),
+    dpCarried/dpNeedsDsc/addCompressedModes (compressed modes after the uncompressed ones), preferred first.
+  drivers/soc/dp/DpHotplug.h -> DpHotplug.h: cached EDID on a same-plug mode change or HPD pulse with the link standing,
+    choose(), pick() by preferred, DSC caps read (DPCD 0x090/0x060), compressed training and fallback by a plug.
+  tests/dp_d0_host.cpp -> tests/dp_d0_host.cpp: DSC PPS golden vectors (1.1 and 1.2), compressed TU, minimum rate,
+    compressed-mode ordering, cached-EDID mode switch, 5K and pixel-clock cap.
+  drivers/soc/dp/DpEdid.h (8c5a3517), DpExternalModes.h, DpHotplug.h -> the same files and tests/dp_d6_handoff_host.cpp.
+
+GPL-2.0-only, Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.; Copyright (c) 2026 hvp4cjj6yj:
+  drivers/soc/dp/DpDsc.h -> gpl-2.0-only/DpDsc.h (DpDscSinkCaps, dpDscConfig slices/height/rate control, dpDscPps);
+    DpStreamMath.h dpTransferUnit's dscSlices (Qualcomm's dp_panel_update_tu_timings); DpTransport.h two-pixel clock,
+    half-rate pixel RCG, full-rate MSA and TU with dsc slices; DpSm8750.cpp compression registers, PPS, FEC bits;
+    PianoDp.cpp and DpAuxEngine.{h,cpp} discovery chooser, DSC caps read, compressed train/fallback (DPCD 0x120/0x160/0x280)
+    and mode-change retrain on the standing link.
+  drivers/soc/dp/DpStreamMath.h -> gpl-2.0-only/DpStreamMath.h (adapted; see its header).
+
+c23b2ad1: PLL_IVCO 0x00f4 = 0x07 for the 3 nm PLL (data/dp/qmp-sm8750-dp.tbl) and the HBR3 PLL's MX TURBO rail
+  (DpSm8750::pllRail, DpComboPhy::setPhy, DpSm8750Kernel.cpp voteMx); tests/dp_sm8750_host.cpp testPllRail.
+5f9fe0b0 is covered by 3ddb66b14: the QMP PHY spreads its link clock by 0.223 % on piano, so DOWNSPREAD_CTRL stays.
+
+Local differences: Piano's own ticket, route, injury and DPU session stay; the compressed stream is configured in
+DpSm8750 (journaled registers, PPS, DpDscConfig passed to DpuDpSession) and the DPU's external DSC pair in DpuDpDsc.h;
+HBR2 remains the board's link cap (DpEdid kPianoDpMaxRateKhz).

@@ -29,7 +29,8 @@ in order. The driver uses `qmp_dp_v6_voltage_swing_hbr_rbr` and `qmp_dp_v6_pre_e
 at RBR/HBR, and `qmp_dp_v5_voltage_swing_hbr3_hbr2` and `qmp_dp_v5_pre_emphasis_hbr3_hbr2`
 at HBR2/HBR3. `qmp_combo_offsets_v8` locates the five blocks, and
 `qmp_v3_configure_dp_clocks` supplies the VCO divider selectors and clock rates. HBR3 is retained
-for completeness of the SoC data. Piano's DT allows RBR, HBR and HBR2.
+for completeness of the SoC data. Piano's DT allows RBR, HBR and HBR2. PLL_IVCO (0x00f4) is 0x07: the vendor driver's value
+for this 3 nm PLL (dp_pll_3nm.c, c23b2ad1 of yzddmr6/onepluspad-2pro-macos); Linux carries the 4 nm part's 0x0f.
 
 ### Comparison with the local kernel HEAD
 

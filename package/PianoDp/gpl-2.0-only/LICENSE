@@ -2,5 +2,6 @@ SPDX-License-Identifier: GPL-2.0-only
 
 The files in this directory are GPL-2.0-only (LICENSES/GPL-2.0-only.txt);
 the GPL-2.0-or-later default of package/PianoDp does not extend to them.
-DpStreamMath.h is third-party code with its header kept, DpTransport.h is
-the glue written around it. Origins and commits: ../UPSTREAM, NOTICE.md.
+DpStreamMath.h and DpDsc.h are third-party code with their headers kept,
+DpTransport.h is the glue written around them. Origins and commits:
+../UPSTREAM, NOTICE.md, ../NOTICE.dp-dsc-5k-minrate-1228.md.

@@ -55,6 +55,7 @@ struct Display {
   std::map<uint32_t, uint64_t> tlb;
   std::map<uint32_t, uint32_t> smmu;
   std::vector<uint64_t> foreign;    // stores to a block that is not the output's
+  std::vector<std::pair<uint64_t, uint32_t>> stores;
   Memory root{testram::kWindowStretch + 0x1000000, smmu::kTableBytes}, leaves{testram::kWindowStretch + 0x2000000, kDmaTableBytes};
   uint32_t flush1 = 0, frames1 = 0, status = 0, en = 0;
   unsigned resetReads = 0, syncs = 0;
@@ -69,8 +70,8 @@ struct Display {
   {
     const auto in = [&](uint64_t base, uint64_t bytes) { return pa >= kMdp + base && pa < kMdp + base + bytes; };
     return in(kCtlBase + kCtlStride, kCtlStride) || in(kLmBase + 4 * kLmStride, 2 * kLmStride) || in(kMerge3dBase[2], 0x10) ||
-           in(kIntfBase, kIntfStride) || in(0x24000, 0x344) || in(0x26000, 0x344) || in(0x28000, 0x344) || pa == kMdp + kTopDpPhyIntfSel ||
-           pa == kMdp + flip::kTopIntrClear || ubwc::isMdssWord(pa);
+           in(kDscBase + 2 * kDscStride, kDscStride) || in(kIntfBase, kIntfStride) || in(0x24000, 0x344) || in(0x26000, 0x344) ||
+           in(0x28000, 0x344) || pa == kMdp + kTopDpPhyIntfSel || pa == kMdp + flip::kTopIntrClear || ubwc::isMdssWord(pa);
   }
   uint32_t rd(uint64_t pa)
   {
@@ -84,6 +85,7 @@ struct Display {
   }
   void wr(uint64_t pa, uint32_t v)
   {
+    stores.emplace_back(pa, v);
     if (!own(pa)) foreign.push_back(pa);
     if (pa == kC + kCtlFlush) flush1 |= v;
     else if (pa == kC + kCtlSwReset) {
@@ -180,22 +182,27 @@ struct Display {
   }
   void scan()
   {
-    const uint32_t active = now(kI + kIntfActHctl), htotal = now(kI + kIntfHsyncCtl) >> 16;
-    const uint32_t width = (active >> 16) - (active & 0xffffu) + 1,
+    const uint32_t across_ = now(kI + kIntfActHctl), htotal = now(kI + kIntfHsyncCtl) >> 16;
+    const uint32_t width = ((across_ >> 16) - (across_ & 0xffffu) + 1) * (1 + (now(kI + kIntfConfig2) & 1)),
                    height = (now(kI + kIntfActVEnd) - now(kI + kIntfActVStart) + 1) / htotal;
     across = width;
     down = height;
     if (now(kC + kCtlIntfActive) != 1 || now(kC + kCtlTop) != 0xf0000000u) wrong("CTL1 does not drive INTF0 in video mode");
-    if (now(kI + kIntfConfig2) != 1u << 4) wrong("INTF0 does not send one pixel a clock");
+    if ((now(kI + kIntfConfig2) & ~(external::kConfig2Wide | external::kConfig2DataHctl | external::kConfig2Compressed)) ||
+        (now(kI + kIntfConfig2) & (external::kConfig2Wide | external::kConfig2DataHctl)) !=
+            (external::kConfig2Wide | external::kConfig2DataHctl))
+      wrong("INTF0 does not send two pixels a clock");
     std::vector<unsigned> mixers;
     for (unsigned m = 0; m < kLmCount; ++m)
       if (now(kC + kCtlLayerActive) >> m & 1u) mixers.push_back(m);
     if (mixers.empty() || mixers.size() > 2 || (now(kI + kIntfMux) & 0xfu) != mixers[0]) return wrong("INTF0 has no mixer");
     const unsigned pair = mixers[0] / 2;
-    const bool two = mixers.size() == 2;
+    const bool two = mixers.size() == 2, dsc = now(kI + kIntfConfig2) >> 12 & 1, merges = two && !dsc;
     if (two && mixers[1] != mixers[0] + 1) wrong("the mixers are no pair");
-    if (now(kMdp + kMerge3dBase[pair] + kMerge3dMode) != (two ? 3u : 0u) || now(kC + kCtlMerge3dActive) != (two ? 1u << pair : 0u))
+    if (now(kMdp + kMerge3dBase[pair] + kMerge3dMode) != (merges ? 3u : 0u) ||
+        now(kC + kCtlMerge3dActive) != (merges ? 1u << pair : 0u))
       wrong("MERGE_3D does not fit the mixers");
+    if (now(kC + kCtlDscActive) != (dsc ? 0x30u : 0u) || (dsc && !two)) wrong("the encoders do not fit the picture");
     const uint32_t part = width / unsigned(mixers.size());
     shown.clear();
     pointer.clear();
@@ -450,15 +457,17 @@ static void testMode(const Timing &t, unsigned count)
   FakeSurface a(base, uint64_t(stride) * t.height), b(base + 0x8000000, uint64_t(stride) * t.height), arrow(base + 0x10000000, 64 * 256);
   auto q = frame(&a, t, stride);
   CHECK(p.out.request(q) == kPianoDpuFlipPaused);   // no output yet: the caller keeps the frame
-  CHECK(p.start(t) && p.out.layout.mixers == count);
+  CHECK(p.start(t) && p.out.layout.mixers == mixers(t, false));
   CHECK(p.black() && p.dpu.frames1 && p.empty() && !p.start(t));
-  // INTF0's timing is the sink's.
+  // INTF0's timing is the sink's, in pairs of pixels: blanking halved as a whole, full raster kept for MSA and TU.
   const auto word = [&](uint32_t off) { return p.dpu.now(Display::kI + off); };
-  CHECK(word(kIntfHsyncCtl) == (t.htotal() << 16 | t.hsync) && word(kIntfVsyncPeriod) == t.vtotal() * t.htotal());
-  CHECK(word(kIntfVsyncWidth) == t.vsync * t.htotal() && word(kIntfPolarity) == (t.vsyncLow ? 2u : 0u));
-  CHECK((word(kIntfActHctl) & 0xffffu) == t.hsync + t.hbp && word(kIntfActVStart) == (t.vsync + t.vbp) * t.htotal() + t.hsync + t.hbp);
-  const uint32_t early = t.vsync + t.vbp < 24 ? 24 - t.vsync - t.vbp : 0;   // lines of the front porch, 24 before the picture in all
-  CHECK((word(kIntfConfig) >> 31) == (early != 0) && (!early || word(kIntfProgFetch) == (t.vtotal() - early) * t.htotal() + 1));
+  const uint32_t left = (t.htotal() - t.width) / 2, htotal = left + t.width / 2, vtotal = t.vtotal(), above = vtotal - t.height;
+  const uint32_t across = (htotal - 1) << 16 | left, first = above * htotal + left;
+  CHECK(word(kIntfHsyncCtl) == (htotal << 16 | t.hsync / 2) && word(kIntfVsyncPeriod) == vtotal * htotal);
+  CHECK(word(kIntfVsyncWidth) == t.vsync * htotal && word(kIntfPolarity) == (t.vsyncLow ? 2u : 0u));
+  CHECK(word(kIntfActHctl) == across && word(kIntfActVStart) == first && word(kIntfActVEnd) == first + t.height * htotal - 1);
+  CHECK(word(kIntfDispVEnd) == vtotal * htotal - 1 && word(kIntfConfig2) == (kConfig2DataHctl | kConfig2Wide));
+  CHECK(!(word(kIntfConfig) >> 31));   // no vertical front porch remains for programmable fetch
 
   CHECK(p.out.request(q) == kPianoDpuFlipShown && q.flip.flushMask && p.shows(a, stride));
   CHECK(p.hw.wholeCleans == 1 && p.hw.walks == 1);
@@ -530,6 +539,72 @@ static void testMode(const Timing &t, unsigned count)
   CHECK(p.out.stop() && p.empty() && p.dpu.foreign.empty());   // no block of the panel's was written
   for (const std::string &w : p.dpu.problems) std::printf("FAIL %ux%u: %s\n", t.width, t.height, w.c_str());
   failures += int(p.dpu.problems.size());
+}
+
+// A compressed picture takes the third DSC block, never the panel's two, and the next plain one is started as if there had been none.
+static void testCompressed()
+{
+  const Timing &base = k2160p60;
+  Timing t = base;
+  t.dsc = DscConfig{.slices = 2, .versionMinor = 2, .lineBufDepth = 9, .blockPred = true, .width = 3840, .height = 2160,
+                    .sliceWidth = 1920, .sliceHeight = 108, .initialDecDelay = 1216, .scaleIncrementInterval = 4257,
+                    .scaleDecrementInterval = 26, .nflBpgOffset = 230, .sliceBpgOffset = 68, .finalOffset = 4336};
+  Rig p;
+  const uint32_t stride = (t.width * 4 + 63) & ~63u;
+  const uint64_t at = testram::kWindowStretch + 0x10000000;
+  FakeSurface a(at, uint64_t(stride) * t.height);
+  auto q = frame(&a, t, stride);
+  CHECK(p.start(t) && p.out.layout.mixers == 2 && p.out.layout.dsc.slices == 2);
+  CHECK(p.black() && p.out.request(q) == kPianoDpuFlipShown && p.shows(a, stride));
+  const auto word = [&](uint32_t off) { return p.dpu.now(Display::kI + off); };
+  const uint32_t left = (base.htotal() - base.width) / 2;
+  CHECK(word(kIntfConfig2) == (kConfig2DataHctl | kConfig2Wide | kConfig2Compressed));
+  CHECK(word(kIntfActDataHctl) == ((left + 639u) << 16 | left) && word(kIntfDataHctl) == ((left + 639u) << 16 | left));
+  CHECK(p.dpu.now(Display::kC + kCtlDscActive) == dpdsc::kEncoders && p.dpu.now(Display::kC + kCtlPeriphFlush) == 1u);
+  CHECK(p.out.stop());
+  const uint64_t block = kMdp + kDscBase + 2 * kDscStride;
+  std::map<uint64_t, uint32_t> last;
+  for (const auto &[pa, value] : p.dpu.stores)
+    if (pa >= kMdp + kDscBase && pa < kMdp + kDscBase + kDscCount * kDscStride) {
+      CHECK(pa >= block && pa < block + kDscStride);
+      last[pa] = value;
+    }
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(last.at(block + kDscCtl[i]) == dpdsc::kNoPingpong);
+    CHECK(!last.at(block + kDscCtl[i] + dpdsc::kCfg));
+    CHECK(!last.at(block + kDscEnc[i] + dpdsc::kMainConf));
+  }
+  CHECK(p.dpu.regs[kMdp + kCtlBase + kCtlStride + kCtlDscActive] == 0);
+  // Plain again: the path is started as if there had been no compression.
+  CHECK(p.start(base) && p.black());
+  CHECK(!p.out.layout.dsc.slices && p.out.layout.mixers == 2);
+  CHECK(p.dpu.now(Display::kI + kIntfConfig2) == (kConfig2DataHctl | kConfig2Wide));
+  CHECK(p.out.stop() && p.dpu.foreign.empty());
+  for (const std::string &w : p.dpu.problems) std::printf("FAIL compressed: %s\n", w.c_str());
+  failures += int(p.dpu.problems.size());
+}
+
+// 5120x2880 at 60 Hz over the wide bus: INTF0 counts pairs of pixels, blanking halved as a whole.
+static void testWideBus5k()
+{
+  constexpr Timing wide{5120, 48, 32, 80, 2880, 3, 5, 80, 939000, false, true};
+  static_assert(mixers(wide, false) == 2 && mixers(wide, true) == 2);
+  struct Rec {
+    std::map<uint64_t, uint32_t> regs;
+    uint32_t rd(uint64_t pa) const
+    {
+      auto it = regs.find(pa);
+      return it == regs.end() ? 0 : it->second;
+    }
+    void wr(uint64_t pa, uint32_t v) { regs[pa] = v; }
+  } rec;
+  programTiming(rec, wide, {});
+  const uint32_t left = (wide.htotal() - wide.width) / 2, htotal = left + wide.width / 2;
+  CHECK(rec.rd(intf(kIntfHsyncCtl)) == (htotal << 16 | wide.hsync / 2));
+  CHECK(rec.rd(intf(kIntfVsyncPeriod)) == wide.vtotal() * htotal);
+  CHECK(rec.rd(intf(kIntfConfig2)) == (kConfig2DataHctl | kConfig2Wide));
+  CHECK(rec.rd(intf(kIntfDispVEnd)) == wide.vtotal() * htotal - 1);
+  CHECK(rec.rd(intf(kIntfActVEnd)) == (wide.vtotal() - wide.height) * htotal + left + wide.height * htotal - 1);
 }
 
 static void testTrouble()
@@ -634,6 +709,8 @@ int main()
   testMode(k2160p60, 2);
   testMode(k1440p144, 2);
   testMode(k1366, 1);
+  testCompressed();
+  testWideBus5k();
   testTrouble();
   std::printf(failures ? "%d FAILED\n" : "dpu_external_host: pass\n", failures);
   return failures != 0;

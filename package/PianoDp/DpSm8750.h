@@ -10,6 +10,7 @@ struct DpBoardIo {
   DpMmioOps mmio;
   bool (*voteMmcx)(void *, bool);
   bool (*phy)(void *, bool on, uint8_t lanes, bool reversed);   // piano_port_phy
+  bool (*voteMx)(void *, bool turbo) = nullptr;                 // the PLL's MX rail (TURBO at HBR3)
 };
 
 // All callbacks run on the DP port worker. The register journal records only
@@ -24,6 +25,10 @@ class DpSm8750 {
   // The link's sound (gpl-2.0-only/DpSoundLink.h) of the running stream. False: the registers are not clocked or did not take it.
   bool soundOn(DpLink);
   bool soundOff();
+  // The HBR3 PLL's MX rail (TURBO while the link runs at 8.1 Gbit/s).
+  bool pllRail(bool turbo);
+  // Error correction bits of the running stream's mainlink (DSC); journaled with the stream.
+  bool setFec(bool on);
   // Reads back the source stream configuration actually written (observation only; each word is UINT32_MAX
   // when its block is not clocked/readable).
   bool readStreamSource(DpStreamSourceObs &out) const;
@@ -35,7 +40,7 @@ class DpSm8750 {
     uint64_t rcg;
   };
   struct Journal {
-    Change changes[20];
+    Change changes[72];
     unsigned count = 0;
   };
 
@@ -61,6 +66,7 @@ class DpSm8750 {
   bool updateRcg(uint64_t cmd) const;
   bool set(Journal &journal, uint64_t reg, uint32_t mask, uint32_t value, uint64_t rcg = 0);
   bool restore(Journal &journal);
+  bool writeCompression(const StreamPlan &plan);
   bool accessible(uint64_t address) const;
   bool clocked(uint64_t address) const;
 

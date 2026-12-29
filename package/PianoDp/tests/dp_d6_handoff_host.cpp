@@ -41,8 +41,8 @@ void testPanHandoff()
       deliver(wire);
       h.advance(Handoff::kDebounceMs);
       const bool twoLanes = pin == 4;
-      active(h, kDpHbr2Khz, twoLanes ? 2 : 4, 3840, 2160,
-             twoLanes ? 297000000 : 594000000); // two lanes: best fitting is UHD30, not the 1080p SVD
+      active(h, twoLanes ? kDpHbrKhz : kDpHbr2Khz, twoLanes ? 2 : 4, twoLanes ? 1920 : 3840, twoLanes ? 1080 : 2160,
+             twoLanes ? 148500000 : 594000000); // two lanes: the 1080p60 DTD/CTA is at least 50 Hz
       const QmpRoute expected{uint8_t(twoLanes ? 2 : 4), uint8_t(twoLanes ? 0xf8 : 0xe0),
                              uint8_t((twoLanes ? 0x18 : 0) | (reverse ? 0x60 : 0)), uint8_t(twoLanes ? 3 : 2),
                              uint8_t(reverse ? 3 : 2), uint8_t(reverse ? 0x4c : 0x5c)};
@@ -89,7 +89,7 @@ void testRouteInvalidation()
   extended.back() = 0xa5;
   h.receive(extended.data(), extended.size());
   h.advance(Handoff::kDebounceMs);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   auto foreign = panMessage(false, true, 3, 1);
   h.receive(foreign.data(), 20); // missing the HPD byte
   foreign[12] = 1;
@@ -106,7 +106,7 @@ void testRouteInvalidation()
 
   h.signal(true, false, 3, 1);
   h.advance(Handoff::kDebounceMs);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   unplug(h);
   parked(h);
 }
@@ -114,6 +114,7 @@ void testRouteInvalidation()
 void testOrientationAndTrainingFallback()
 {
   Handoff h;
+  h.sinkEdid = makeEdid(kUhd60, {kCta});
   plug(h);
   CHECK(h.external.submit(1) && h.panel.submit(1));
   const Flip stale = h.external.begin();
@@ -165,7 +166,7 @@ void testDebounceAndIrqStorm()
   h.advance(Handoff::kDebounceMs - 1);
   CHECK(!h.probes && !h.irqReads && h.notices.empty());
   h.advance(1);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   CHECK(h.probes == 1 && h.phyAttempts == 1 && h.edidReads == 8);
 
   CHECK(h.external.submit(1) && h.external.submit(2) && h.external.submit(3));
@@ -206,7 +207,7 @@ void testDebounceAndIrqStorm()
   const Flip interrupted = h.external.begin();
   for (unsigned i = 0; i < 1024; ++i) h.signal(true, true);
   h.run();
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   CHECK(h.irqReads == 4 && h.probes == 3 && h.streamStarts == 3 && h.teardowns == 2);
   CHECK(h.notices.size() == 5 && h.notices[3].generation == interrupted.generation && !h.notices[3].connected);
   CHECK((h.external.completed.back() == Completion{interrupted, false}) && !h.vblank(interrupted));
@@ -229,7 +230,7 @@ void testTrainingUnplugAndStreamRollback()
     CHECK(h.teardowns == 1 && h.notices.empty() && h.external.completed.empty());
     CHECK(h.panel.present(panelFlip));
     plug(h);
-    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+    active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
     unplug(h);
     parked(h);
   }
@@ -248,7 +249,7 @@ void testTrainingUnplugAndStreamRollback()
   unplug(h);
   h.failStart = false;
   plug(h);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   unplug(h);
   parked(h);
 }
@@ -263,10 +264,11 @@ void testModeAdmission()
   unplug(h);
 
   plug(h, 4); // pin D leaves two lanes for DP
-  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
-  CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 297000000);
-  CHECK(h.port.modes().modes[0].refresh16_16 == (30u << 16) && h.port.modes().modes[1].refresh16_16 == (24u << 16));
-  CHECK(h.port.modes().modes[2].pixelHz == 241500000 && h.port.modes().modes[3].pixelHz == 148500000);
+  active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
+  CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 241500000);
+  CHECK(h.port.modes().modes[1].pixelHz == 297000000 && h.port.modes().modes[2].pixelHz == 297000000 &&
+        h.port.modes().modes[3].pixelHz == 148500000);
+  CHECK(h.port.modes().modes[1].refresh16_16 == (30u << 16) && h.port.modes().modes[2].refresh16_16 == (24u << 16));
   CHECK(h.selected == h.port.modes().modes[0]);
   unplug(h);
 
@@ -306,7 +308,7 @@ void testSleepAndWake()
   for (Sleep domain : {Sleep::Display, Sleep::System}) {
     h.sinkEdid = makeEdid(kHd60, {kCta});
     plug(h);
-    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
+    active(h, kDpRbrKhz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
     CHECK(h.panel.submit(1) && h.external.submit(1) && h.external.submit(2));
     const Flip panelFlip = h.panel.begin();
     const Flip stale = h.external.begin();

@@ -20,6 +20,7 @@ namespace {
 constexpr uint32_t kTag = 0x44503041; // DP0A
 constexpr uint32_t kMmcxHbr2 = 0xc0; // DT dp_opp_table: SVS_L1
 constexpr uint32_t kMmcxPanelFloor = 0x140; // existing firmware panel floor (PianoMmVotes.h)
+constexpr uint32_t kMxHbr3 = 0x180; // TURBO, the 3 nm PLL at 8.1 Gbit/s
 
 struct Page {
   uint64_t base;
@@ -28,8 +29,8 @@ struct Page {
 Page gPages[32];
 unsigned gPageCount;
 IOMemoryMap *gRpmhMap;
-Sm8750RpmhArc gMmcx;
-bool gMmcxRequested, gMmcxUncertain;
+Sm8750RpmhArc gMmcx, gMxc;
+bool gMmcxRequested, gMmcxUncertain, gMxcRequested, gMxcUncertain;
 
 IOMemoryMap *mapRange(uint64_t pa, uint64_t size)
 {
@@ -89,17 +90,20 @@ bool loadMmcx()
   auto *db = static_cast<Sm8750CmdDb *>(IOMallocData(sizeof(Sm8750CmdDb)));
   if (!db) return false;
   auto *map = mapRange(pianohw::kCmdDb, Sm8750CmdDbBytes);
-  bool ok = false;
+  bool ok = false, mx = false;
   if (map) {
     const Sm8750RpmhIo io{reinterpret_cast<void *>(map->getVirtualAddress()), rpmhLoad, nullptr, nullptr};
-    unsigned count = 0;
+    unsigned count = 0, mxCount = 0;
     ok = !Sm8750CmdDbCopy(&io, db) &&
          !Sm8750CmdDbArc(db, "mmcx.lvl", &gMmcx.addr, gMmcx.vlvl, &count);
     if (ok) gMmcx.count = uint8_t(count);
+    mx = ok && !Sm8750CmdDbArc(db, "mxc.lvl", &gMxc.addr, gMxc.vlvl, &mxCount);
+    if (mx) gMxc.count = uint8_t(mxCount);
     map->release();
   }
   IOFreeData(db, sizeof(Sm8750CmdDb));
   gMmcx.present = ok;
+  gMxc.present = mx;
   if (ok) gRpmhMap = mapRange(pianohw::kRscDrv2, pianohw::kRscDrv2Bytes);
   return gRpmhMap != nullptr;
 }
@@ -154,9 +158,51 @@ bool voteMmcx(void *, bool on)
   return ok;
 }
 
+bool voteMx(void *, bool turbo)
+{
+  if (gMxcUncertain) return false;
+  if (!turbo && !gMxcRequested) return true;
+  if (!loadMmcx() || !gMxc.present) return false;
+  static const PianoMmVotesOps ops{
+    nullptr,
+    [](void *, unsigned resource) { return resource == PIANO_MM_MXC ? gMxc.addr : 0u; },
+    [](void *, unsigned resource, uint32_t value, uint32_t *level) {
+      return resource == PIANO_MM_MXC ? Sm8750RpmhArcLevel(&gMxc, value, level) : int(Sm8750RpmhArgument);
+    },
+    [](void *, const PianoMmCmd *commands, unsigned count) {
+      if (count != 1) return int(Sm8750RpmhArgument);
+      const Sm8750RpmhCmd cmd{commands[0].addr, commands[0].data};
+      const auto io = rpmhIo();
+      Sm8750RpmhResult result{};
+      const int rc = Sm8750RpmhWriteActive(&io, &cmd, 1, 1, &result);
+      gMxcUncertain = rc == Sm8750RpmhTimeout || rc == Sm8750RpmhIoError;
+      return rc;
+    },
+    [](void *, uint32_t ms) { IOSleep(ms); },
+    nullptr,
+  };
+  PianoMmVotes vote{};
+  vote.words = piano_mm_votes;
+  vote.lock = &piano_mm_votes_owner;
+  vote.tag = kTag;
+  vote.client = PIANO_MM_DISPLAY;
+  vote.bound_ms = 100;
+  vote.ops = &ops;
+  const uint32_t needs[PIANO_MM_RESOURCES] = {turbo ? kMxHbr3 : 0u, 0, 0};
+  if (piano_mm_votes_update(&vote, 1u << PIANO_MM_MXC, needs) != PianoMmOk) return false;
+  gMxcRequested = gMxcRequested || turbo;
+  const auto io = rpmhIo();
+  Sm8750RpmhResult result{};
+  uint32_t actual = UINT32_MAX;
+  const int rc = Sm8750RpmhReadActive(&io, gMxc.addr, &actual, &result);
+  const bool ok = !rc && actual < gMxc.count && (!turbo || gMxc.vlvl[actual] >= kMxHbr3);
+  if (ok && !turbo) gMxcRequested = false;
+  return ok;
+}
+
 bool phy(void *, bool on, uint8_t lanes, bool reversed) { return piano_port_phy(on, lanes, reversed); }
 
-DpSm8750 gBoard({{nullptr, read, write, delay}, voteMmcx, phy});
+DpSm8750 gBoard({{nullptr, read, write, delay}, voteMmcx, phy, voteMx});
 DpComboPhy gCombo(gBoard.ops());
 
 } // namespace

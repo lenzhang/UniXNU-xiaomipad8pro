@@ -34,6 +34,10 @@ struct DpDiscovery {
   DpEdidRead edidRead = DpEdidRead::AuxError;
   EdidStatus edidParse = EdidStatus::Ok;
   DpTrainResult training{.status = DpTrainStatus::InvalidCaps, .link = {}};
+  DpExternalModes modes{};                       // offered modes, built for the best link the port and sink have
+  size_t chosenMode = 0;                         // default among modes (uncompressed preferred unless the client chose otherwise)
+  sm8750dp::DpDscSinkCaps dscSink{};             // read when a mode needs compression
+  pianodpu::external::DscConfig dscConfig{};     // chosen mode's compression; slices 0 uncompressed
   uint8_t capsRetries = 0;    // receiver-caps retries spent in the post-entry window (0..15)
   bool restorePending = false;
   // Lane 2 observation (read only; failures never change the discovery outcome).
@@ -87,7 +91,19 @@ class DpAuxEngine {
   // Service entry point. The gate precedes route acquisition and teardown.
   DpDiscoveryStatus trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
                                    DpDiscovery &result, uint64_t nowMs = 0);
-  bool sendVideo(); // The caller has already configured stream timing and pixel clocks.
+  // The mode the next discovery trains for and starts, when it is offered; cleared after a new plug or unplug.
+  void preferTiming(const DpExternalTiming &timing, bool on = true)
+  {
+    preferred_ = timing;
+    hasPreferred_ = on;
+  }
+  // Retrain the standing link for another mode on the same sink: compressed when dsc.slices, uncompressed else. Stops the mainlink
+  // first. The caller has stopped the stream; the AUX clocks and PHY stay held.
+  bool retrainFor(const DpExternalTiming &mode, const pianodpu::external::DscConfig &dsc, DpLink &link,
+                  DpTrainResult *result = nullptr);
+  // Tell the sink to stop correcting errors and decoding (DPCD 0x160, 0x120); clears the compression state.
+  bool disableCompression();
+  bool sendVideo(bool compressed = false); // The caller has already configured stream timing and pixel clocks.
   bool pushIdle(const DpTrainingTicket *ticket = nullptr);
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
@@ -142,7 +158,14 @@ class DpAuxEngine {
   uint8_t edidChecksum_ = 0;
   uint8_t display_[kEdidMaxBytes]{};
   size_t displayLength_ = 0;
+  DpExternalTiming preferred_{};
+  bool hasPreferred_ = false;
+  pianodpu::external::DscConfig dsc_{};
+  bool dscActive_ = false;
   bool readDisplay(DpDiscovery &result);
+  sm8750dp::DpDscSinkCaps readDsc();
+  bool compress(const pianodpu::external::DscConfig &dsc);
+  DpTrainResult trainFor(DpDiscovery &result, const DpReceiverCaps &caps);
   bool settling_ = false, downstreamPending_ = false;
   uint64_t settleStart_ = 0, nextSample_ = 0;
   bool settleIrq(LinkIrqService &svc, DpDiscovery &result, uint64_t nowMs);
@@ -150,6 +173,7 @@ class DpAuxEngine {
 
   const DpMmioOps &io() const { return combo_->ops_.mmio; }
   bool connected() const { return ticket_ ? ticket_->current() : activeTicket_.current(); }
+  bool linkUsable() const { return owns_ && combo_ && auxOn_ && !closing_ && connected(); }
   void serviceLinkIrq(LinkIrqService &out);
   void observeEdid(DpDiscovery &result, DpLink link, bool trained);
   void emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action);

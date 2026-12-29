@@ -67,6 +67,7 @@ PATH_IDS = {
     'package/PianoTouch/PenFloat.h': 'Apache-2.0',
     'package/PianoTouch/PenSolver.h': 'Apache-2.0',
     'package/PianoDp/gpl-2.0-only/DpSoundLink.h': 'GPL-2.0-only',
+    'package/PianoDp/gpl-2.0-only/DpDsc.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpStreamMath.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpTransport.h': 'GPL-2.0-only',
     'package/PianoKeyboard/KeyState.h': 'GPL-2.0-only',

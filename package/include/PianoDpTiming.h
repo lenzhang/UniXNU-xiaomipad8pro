@@ -13,6 +13,7 @@ struct DpExternalAxis {
 struct DpExternalTiming {
   DpExternalAxis horizontal, vertical;
   uint32_t pixelHz, refresh16_16;
+  bool dsc = false;   // compressed
   constexpr bool operator==(const DpExternalTiming &) const = default;
 };
 

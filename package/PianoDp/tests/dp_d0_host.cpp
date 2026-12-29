@@ -4,6 +4,7 @@
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
 #include "DpQmpPhy.h"
+#include "gpl-2.0-only/DpDsc.h"
 #include "gpl-2.0-only/DpStreamMath.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
 
 using namespace pianodp;
@@ -398,7 +400,8 @@ static void testDisplayId()
     CHECK(!info.modes[1].vic && info.modes[1].rgb &&
           sameTiming(info.modes[1].timing, type7 ? k1440p120 : k1440p60));
     const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
-    CHECK(modes.count == 2 && modes.modes[1].pixelHz == (type7 ? 497750000u : 241500000u));
+    CHECK(modes.count == 2 && modes.modes[0].pixelHz == (type7 ? 497750000u : 241500000u) &&
+          modes.modes[1].pixelHz == 148500000);
 
     auto special = block;
     special[11] = 0x80; // Type I preferred, Type VII rev 2 YCbCr 4:2:0
@@ -558,6 +561,8 @@ struct Sink {
   std::vector<Script> script;
   std::array<uint8_t, 16> caps{0x14, 0x14, 0xc4, 0x01, 0, 0, 1};
   std::array<uint8_t, 16> extendedCaps{};
+  uint8_t fecCap = 0;
+  std::array<uint8_t, 16> dscCaps{};
   std::vector<Fault> faults;
   std::vector<Pattern> patterns;
   std::vector<DpDrive> drives;
@@ -590,6 +595,14 @@ struct Sink {
     if (addr == 0x2200 && size == extendedCaps.size()) {
       CHECK(caps[14] & 0x80);
       std::copy(extendedCaps.begin(), extendedCaps.end(), data);
+      return Aux::Ack;
+    }
+    if (addr == 0x090 && size == 1) {
+      data[0] = fecCap;
+      return Aux::Ack;
+    }
+    if (addr == 0x060 && size == dscCaps.size()) {
+      std::copy(dscCaps.begin(), dscCaps.end(), data);
       return Aux::Ack;
     }
     if (addr == 0x202 && size == 6 && attempt && attempt <= script.size()) {
@@ -710,6 +723,71 @@ static void testTrainSuccess()
   }
 }
 
+// The sets drm_dsc_pps_payload_pack makes of 3840x2160 for DSC 1.2 and of 5120x2880 for DSC 1.1, four slices each.
+static void testDsc()
+{
+  uint8_t caps[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  static constexpr uint8_t uhd[] = {
+    0x12, 0x00, 0x00, 0x89, 0x30, 0x80, 0x08, 0x70, 0x0f, 0x00, 0x00, 0x6c, 0x03, 0xc0, 0x03, 0xc0, 0x02, 0x00, 0x02, 0xe0, 0x00, 0x20,
+    0x0d, 0x8a, 0x00, 0x0d, 0x00, 0x0c, 0x00, 0xe6, 0x00, 0x88, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
+    0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
+    0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xb6, 0x2a, 0xf4, 0x2a, 0xf4, 0x4b, 0x34, 0x63, 0x74};
+  static constexpr uint8_t wide[] = {
+    0x11, 0x00, 0x00, 0x88, 0x10, 0x80, 0x0b, 0x40, 0x14, 0x00, 0x00, 0x10, 0x05, 0x00, 0x05, 0x00, 0x02, 0x00, 0x03, 0x81, 0x00, 0x20,
+    0x02, 0x1f, 0x00, 0x11, 0x00, 0x0c, 0x06, 0x67, 0x02, 0xa5, 0x18, 0x00, 0x10, 0xd0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
+    0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
+    0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6, 0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4};
+  uint8_t pps[kDpPpsBytes];
+  DpDscConfig dsc = dpDscConfig(3840, 2160, 1188000, dpDscSinkCaps(caps));
+  dpDscPps(dsc, pps);
+  CHECK(dsc.slices == 4 && std::equal(std::begin(pps), std::end(pps), std::begin(uhd), std::end(uhd)));
+  CHECK(dpDscConfig(3840, 2160, 594000, dpDscSinkCaps(caps)).slices == 2);   // 340 MHz each
+  CHECK(!dpDscConfig(3840, 2160, 1400000, dpDscSinkCaps(caps)).slices && !dpDscConfig(3840, 2161, 594000, dpDscSinkCaps(caps)).slices);
+  caps[1] = 0x11;
+  caps[5] = 8;
+  caps[6] = 0;
+  dsc = dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps));
+  CHECK(dsc.slices == 4 && dsc.sliceHeight == 16 && dsc.lineBufDepth == 8 && !dsc.blockPred);
+  dpDscPps(dsc, pps);
+  CHECK(std::equal(std::begin(pps), std::end(pps), std::begin(wide), std::end(wide)));
+  // A sink that does not say it: no DSC, a later version, no RGB, not at 8 bits, no throughput, a line too wide.
+  for (const auto &[at, value] : {std::array<uint8_t, 2>{0, 0}, {1, 0x31}, {9, 2}, {10, 4}, {11, 0}, {12, 3}}) {
+    const uint8_t had = std::exchange(caps[at], value);
+    CHECK(!dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps)).slices);
+    caps[at] = had;
+  }
+}
+
+// Minimum link rate: the slowest rate that carries the mode comes first, then faster ones, then lower; lanes last.
+static void testMinRate()
+{
+  const std::vector<StatusBytes> noLock(5, kCrPending);
+  {
+    Sink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbr3Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
+              {{kDpHbr3Khz, 2}, noLock}, {{kDpHbr2Khz, 2}}};
+    sink.caps[1] = 0x1e;   // the sink takes HBR3; the board's test cap allows it
+    const auto result = trainDpLink(sink, 4, 533250, false, kDpHbr3Khz);
+    CHECK(result.status == Train::Trained && result.attempts == 6 && result.link.rateKhz == kDpHbr2Khz && result.link.lanes == 2);
+  }
+  {
+    // 1080p60 on four lanes needs only RBR.
+    Sink sink{{{kDpRbrKhz, 4}}};
+    sink.caps[1] = 0x1e;
+    const auto result = trainDpLink(sink, 4, 148500, false, kDpHbr3Khz);
+    CHECK(result.status == Train::Trained && result.attempts == 1 && result.link.rateKhz == kDpRbrKhz && result.link.lanes == 4);
+    DpReceiverCaps parsed;
+    CHECK(parseDpReceiverCaps(sink.caps.data(), sink.caps.size(), parsed));
+    CHECK(dp_train_detail::bestDpLink(4, parsed, kDpHbr2Khz).rateKhz == kDpHbr2Khz);
+  }
+  {
+    // Compression carries a stream at 8 bits per pixel with 2.4% for error correction.
+    const DpLink two{kDpHbr2Khz, 2};
+    CHECK(!dpCarries(two, 533250, false) && dpCarries(two, 533250, true));
+    const uint64_t limit = uint64_t(2) * kDpHbr2Khz * 8 * 976 / 1000;
+    CHECK(dpCarries(two, uint32_t(limit / 8), true) && !dpCarries(two, uint32_t(limit / 8 + 1), true));
+  }
+}
+
 static void testTrainFallback()
 {
   const std::vector<StatusBytes> noCr(5, kCrPending);
@@ -752,7 +830,7 @@ static void testTrainFallback()
     sink.script.back().cr = {kCrOk};
     sink.caps[1] = 0x1e;
     sink.caps[3] = 0x81;
-    const auto result = trainDpLink(sink, 4, kDpHbr3Khz);
+    const auto result = trainDpLink(sink, 4, UINT32_MAX, false, kDpHbr3Khz);
     CHECK(result.status == Train::Trained && result.attempts == 12 && sink.disableWrites == 12);
     CHECK(result.link.rateKhz == kDpRbrKhz && result.link.lanes == 1 && sink.delays.size() == 57);
   }
@@ -934,6 +1012,10 @@ static void testStreamMath()
   const DpTransferUnit wide = dpTransferUnit(533250, 3840, 160, kDpHbr3Khz, 2), one = dpTransferUnit(241500, 2560, 160, kDpHbr3Khz, 2);
   CHECK(wide.tu == 0x1f && wide.validBoundary == 0xc0020 && wide.validBoundary2 == 0x23003f);
   CHECK(one.tu == 0x23 && one.validBoundary == 0x260011 && one.validBoundary2 == 0x910021);
+  // Qualcomm's _dp_panel_calc_tu, and a compressed line's transfer unit.
+  const DpTransferUnit four = dpTransferUnit(1188000, 3840, 560, kDpHbr3Khz, 4, 4), two = dpTransferUnit(1188000, 3840, 560, kDpHbr3Khz, 2, 4);
+  CHECK(four.tu == 0x34 && four.validBoundary == 0x2b0014 && four.validBoundary2 == 0);
+  CHECK(two.tu == 0x21 && two.validBoundary == 0x15001a && two.validBoundary2 == 0x230033);
   // The PHY spreads its link clock down by 0.223 %: the pixel clock is programmed 0.2235 % up, so the stream runs at the
   // advertised rate (a 120.000 Hz mode had been measured at 119.732 Hz on HBR3).
   CHECK(dpSpreadKhz(0) == 0 && dpSpreadKhz(148500) == 148832 && dpSpreadKhz(533250) == 534442 && dpSpreadKhz(1188000) == 1190655);
@@ -995,18 +1077,18 @@ static void testExternalModes()
     CHECK(full.timingId(i) && full.timingId(i) != kFirstExternalTimingId);
     for (size_t j = 0; j < i; ++j) CHECK(full.timingId(i) != full.timingId(j));
   }
-  // Preferred DTD first, then the remaining fitting timings by descending pixel clock.
-  CHECK(full.modes[0].pixelHz == 533250000 && full.modes[1].pixelHz == 594000000 && full.modes[2].pixelHz == 297000000 &&
+  // The policy's default first, then the remaining fitting timings by descending pixel clock.
+  CHECK(full.modes[0].pixelHz == 594000000 && full.modes[1].pixelHz == 533250000 && full.modes[2].pixelHz == 297000000 &&
         full.modes[3].pixelHz == 241500000 && full.modes[4].pixelHz == 148500000);
-  CHECK(full.nativeWidth == 3840 && full.nativeHeight == 2160 && full.nativeIndex == 0);
+  CHECK(full.nativeWidth == 3840 && full.nativeHeight == 2160 && full.nativeIndex == 1);
   CHECK((full.modes[4] == DpExternalTiming{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true},
                                           148500000, 60u << 16}));
   CHECK(full.modes[3].refresh16_16 == 3928919);  // 241.5 MHz / (2720 * 1481), rounded to 16.16
   const auto limited = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(limited.count == 3 && limited.modes[0] == full.modes[2] && limited.modes[1] == full.modes[3] &&
+  CHECK(limited.count == 3 && limited.modes[0] == full.modes[3] && limited.modes[1] == full.modes[2] &&
         limited.modes[2] == full.modes[4]);
   CHECK(limited.nativeWidth == 3840 && limited.nativeHeight == 2160);
-  CHECK(limited.timingId(0) == full.timingId(2) && limited.timingId(1) == full.timingId(3) &&
+  CHECK(limited.timingId(0) == full.timingId(3) && limited.timingId(1) == full.timingId(2) &&
         limited.timingId(2) == full.timingId(4));
   const auto fallbackRate = buildDpExternalModes(edid, {kDpHbrKhz, 2}, rgb8);
   CHECK(fallbackRate.count == 1 && fallbackRate.modes[0] == full.modes[4] &&
@@ -1032,8 +1114,8 @@ static void testExternalModes()
   std::swap(collision.modes[0], collision.modes[1]);
   collision.preferredMode = 1;
   const auto preferredCollision = buildDpExternalModes(collision, narrow, rgb8);
-  CHECK(preferredCollision.count == 2 && preferredCollision.timingId(0) == sortedCollision.timingId(1) &&
-        preferredCollision.timingId(1) == sortedCollision.timingId(0));
+  CHECK(preferredCollision.count == 2 && preferredCollision.timingId(0) == sortedCollision.timingId(0) &&
+        preferredCollision.timingId(1) == sortedCollision.timingId(1));
 
   // VICs can supply the first mode when every DTD falls outside the link budget.
   const auto base = baseBlock(k4k60Rb, 1);
@@ -1042,7 +1124,7 @@ static void testExternalModes()
   const auto fallback = wireEdid({base, cta});
   CHECK(parseEdid(fallback.data(), fallback.size(), edid) == Edid::Ok);
   const auto ctaModes = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[2] && ctaModes.modes[1] == full.modes[4]);
+  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[4] && ctaModes.modes[1] == full.modes[2]);
 
   edid = {};
   edid.modeCount = 1;
@@ -1056,8 +1138,14 @@ static void testExternalModes()
   ++t.pixelKhz;
   CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
   t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
-  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) &&
-        !buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8, kDpHbr3Khz).count);   // past the pixel clock
+  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) && buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8, kDpHbr3Khz).count == 1);
+  // Two pixels per INTF clock: the half clock ends at 675 MHz.
+  EdidMode pixelMode{};
+  pixelMode.timing = {1350000, 1280, 370, 100, 50, 720, 30, 10, 5, true, true};
+  DpExternalTiming carried{};
+  CHECK(dpCarried(pixelMode, {kDpHbr3Khz, 4}, true, carried) && carried.pixelHz == 1350000000 && carried.dsc);
+  pixelMode.timing.pixelKhz += 2;
+  CHECK(!dpCarried(pixelMode, {kDpHbr3Khz, 4}, true, carried));
   t = k1440p120;
   CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
   t = {586586, 2560, 160, 48, 32, 1440, 83, 3, 5, true, false};   // 1440p at 144 Hz: two mixers
@@ -1153,13 +1241,14 @@ static void testCtaModesOnTrainedLink()
     Sink sink{{link}};
     sink.caps[1] = uint8_t(link.rateKhz / 27000);
     sink.caps[3] = 0x80; // supports TPS4
-    const auto trained = trainDpLink(sink, link.lanes, link.rateKhz);
+    const auto trained = trainDpLink(sink, link.lanes, UINT32_MAX, false, link.rateKhz);
     CHECK(trained.status == Train::Trained && trained.link.rateKhz == link.rateKhz && trained.link.lanes == link.lanes);
     const auto modes = buildDpExternalModes(edid, trained.link, DpPixelFormat::Rgb8, link.rateKhz);
     CHECK(modes.count == (link.lanes == 4 ? 2u : 1u));
-    CHECK(modes.modes[0].pixelHz == 148500000 && modes.modes[0].refresh16_16 == (60u << 16));
+    CHECK(modes.modes[(link.lanes == 4 ? 1 : 0)].pixelHz == 148500000 &&
+          modes.modes[(link.lanes == 4 ? 1 : 0)].refresh16_16 == (60u << 16));
     if (link.lanes == 4)
-      CHECK(modes.modes[1].pixelHz == 594000000 && modes.modes[1].refresh16_16 == (60u << 16));
+      CHECK(modes.modes[0].pixelHz == 594000000 && modes.modes[0].refresh16_16 == (60u << 16));
   }
 
   wire[kEdidBlockBytes + 127] ^= 1;
@@ -1180,7 +1269,8 @@ struct HotplugSink : Sink {
   StatusBytes irqStatus = kEqOk;
   Aux irqReply = Aux::Ack, countReply = Aux::Ack;
   DpExternalTiming runningMode{};
-  bool auxOpen = false, phyOn = false, streamOn = false, failStream = false;
+  sm8750dp::DpDscConfig lastDsc{};
+  bool auxOpen = false, phyOn = false, streamOn = false, failStream = false, failCompress = false, compressed = false;
 
   Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
   {
@@ -1217,7 +1307,7 @@ struct HotplugSink : Sink {
       if (countReply == Aux::Ack) bytes[0] = sinkCount;
       return countReply;
     }
-    if (addr == 0x202) CHECK(nextOffset == edid.size());
+    if (addr == 0x202) CHECK(nextOffset == edid.size() || nextOffset == 0);   // 0: cached EDID on the same plug
     return Sink::auxRead(addr, bytes, size);
   }
 
@@ -1227,11 +1317,19 @@ struct HotplugSink : Sink {
     return Sink::setPhy(rate, lanes, swing, pre);
   }
 
+  bool compress(const sm8750dp::DpDscConfig &config)
+  {
+    compressed = true;
+    lastDsc = config;
+    return !failCompress;
+  }
+
   bool startStream(DpLink link, const DpExternalTiming &mode)
   {
     CHECK(phyOn && !streamOn && current == Pattern::Disabled && mode.pixelHz);
     CHECK(attempt && attempt <= script.size() && script[attempt - 1].link.rateKhz == link.rateKhz &&
           script[attempt - 1].link.lanes == link.lanes);
+    CHECK(mode.dsc == (lastDsc.slices != 0));
     ++starts;
     streamOn = true;
     runningMode = mode;
@@ -1242,8 +1340,10 @@ struct HotplugSink : Sink {
   {
     CHECK(auxOpen && current == Pattern::Disabled);
     ++teardowns;
-    streamOn = phyOn = auxOpen = false;
+    streamOn = phyOn = auxOpen = compressed = false;
     runningMode = {};
+    lastDsc = {};
+    compressed = false;
     nextOffset = 0;
   }
 };
@@ -1264,7 +1364,7 @@ static void testHotplug()
   DpHotplug port;
   const std::vector<StatusBytes> noLock(5, kCrPending);
   HotplugSink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
-                   {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 4}}, {{kDpHbr2Khz, 2}}};
+                   {{kDpHbr2Khz, 2}}, {{kDpRbrKhz, 4}}, {{kDpHbr2Khz, 2}}};
   checkParked(port, sink);
   CHECK(port.hpd(sink, false, true, 4) == Hotplug::Disconnected);
   CHECK(port.hpd(sink, true, false, 3) == Hotplug::InvalidPinLanes);
@@ -1276,7 +1376,7 @@ static void testHotplug()
   CHECK(sink.attempt == 4 && sink.starts == 1 && sink.streamOn && sink.edidReads == 34);
   CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
-  CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 297000000); // best fitting: 4K30, then 1440p, 1080p
+  CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000); // preferred: 1440p60, then 4K30, 1080p
   CHECK(sink.runningMode == port.modes().modes[0]);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
   CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);
@@ -1304,7 +1404,7 @@ static void testHotplug()
   for (unsigned cycle = 0; cycle < 6; ++cycle) {
     const DpTiming &mode = cycle & 1 ? k1440p60 : k1080p60;
     sink.edid = wireEdid({baseBlock(mode)});
-    sink.script.push_back({{kDpHbr2Khz, 2}});
+    sink.script.push_back({{cycle & 1 ? kDpHbr2Khz : kDpHbrKhz, 2}});   // no faster than the mode needs
     CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
     CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == mode.pixelKhz * 1000);
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
@@ -1329,7 +1429,7 @@ static void testHotplugErrors()
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1);
   }
 
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}};
   sink.edid = wireEdid({baseBlock(k1080p60, kEdidMaxBlocks)});
   sink.edid[0] = 1;
   seal(sink.edid.data());
@@ -1342,7 +1442,7 @@ static void testHotplugErrors()
   checkParked(port, sink);
 
   sink.edid = wireEdid({baseBlock(k4k60Cta)});
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && sink.attempt == 1);
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && !sink.attempt);
   checkParked(port, sink);
   sink.edid = wireEdid({baseBlock(k1080p60)});
   sink.failStream = true;
@@ -1388,7 +1488,7 @@ static void testHpdIrq()
 static void testBranchHotplug()
 {
   DpHotplug port;
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
   sink.caps[5] = 0x15; // TMDS branch, detailed port caps
   sink.caps[7] = 2;
   sink.sinkCount = 0x40; // CP_READY alone means zero sinks
@@ -1437,9 +1537,70 @@ static void testBranchHotplug()
   checkParked(port, sink);
 }
 
+static void testCompressedModes()
+{
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, 0xdc, 0x79, 1, 0x84, 0xff, 19, 103, 1, 23, 128, 95, 0,
+              63, 11, 61, 0, 47, 0, 7, 0};
+  sealDisplayId(block);
+  Block cta{2, 3, 6, 0, 0x41, 97};
+  seal(cta.data());
+  const auto wire = wireEdid({baseBlock(k4k60Rb, 2), cta, block});
+  EdidInfo edid;
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::Ok && edid.modeCount == 3);
+  constexpr auto rgb8 = DpPixelFormat::Rgb8;
+  // 5K at 60 Hz fits four HBR3 lanes at two pixels a clock and is the policy's default there.
+  const auto all = buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8, kDpHbr3Khz);
+  CHECK(all.count == 3 && all.modes[0].pixelHz == 967330000 && all.modes[0].horizontal.active == 5120 &&
+        ((all.modes[0].refresh16_16 + 32768) >> 16) == 60 && !all.modes[0].dsc);
+  // Two HBR3 lanes carry only 4K60 CVT-RB uncompressed; 5K and 594 MHz are offered after it, compressed.
+  auto modes = buildDpExternalModes(edid, {kDpHbr3Khz, 2}, rgb8, kDpHbr3Khz);
+  CHECK(modes.count == 1 && modes.modes[0].pixelHz == 533250000 && !modes.modes[0].dsc);
+  const uint8_t dscCaps[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  addCompressedModes(modes, edid, {kDpHbr3Khz, 2}, dpDscSinkCaps(dscCaps));
+  CHECK(modes.count == 3 && modes.preferred == 0);
+  CHECK(modes.modes[0].pixelHz == 533250000 && !modes.modes[0].dsc);   // the uncompressed mode kept its place
+  CHECK(modes.modes[1].horizontal.active == 5120 && modes.modes[1].dsc && modes.modes[1].pixelHz == 967330000);
+  CHECK(modes.modes[2].pixelHz == 594000000 && modes.modes[2].dsc);
+  for (size_t i = 0; i < modes.count; ++i) {
+    CHECK(modes.timingId(i) && modes.timingId(i) != kFirstExternalTimingId);
+    for (size_t j = 0; j < i; ++j) CHECK(modes.timingId(i) != modes.timingId(j));
+  }
+}
+
+static void testCachedEdidModeSwitch()
+{
+  auto base = baseBlock(k1080p60);
+  putDtd(base, 72, k1440p60);
+  seal(base.data());
+  // Preferred DTD 1080p60; the policy's default is the larger 1440p60 (at least 50 Hz).
+  const DpExternalTiming hd{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true}, 148500000, 60u << 16};
+  const DpExternalTiming qhd{{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 3928919};
+  DpHotplug port;
+  HotplugSink sink{{{kDpHbrKhz, 4}}, {{kDpRbrKhz, 4}}, {{kDpHbrKhz, 4}}};
+  sink.edid = wireEdid({base});
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
+  CHECK(sink.edidReads == 8 && sink.starts == 1 && port.modes().preferred == 0 && sink.runningMode == qhd);
+  // Choosing another mode on the same plug keeps the EDID, also when the dock pulses HPD with the change.
+  port.choose(hd);
+  CHECK(port.hpd(sink, true, true, 4) == Hotplug::Active);
+  CHECK(sink.edidReads == 8 && sink.teardowns == 1 && sink.starts == 2 && sink.runningMode == hd);
+  CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 4);
+  // A new plug reads it again and forgets the chosen mode.
+  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
+  CHECK(sink.edidReads == 16 && sink.starts == 3 && sink.runningMode == qhd);
+}
+
 static void testQmpTables()
 {
   static_assert(piano_dp_qmp_piano_max_mbps * 100 == kDpHbr2Khz);
+  // c23b2ad1: the 3 nm PLL's PLL_IVCO (0x00f4) is the vendor driver's 0x07, not Linux's 4 nm 0x0f.
+  {
+    uint32_t ivco = 0;
+    for (const auto &w : piano_dp_qmp_serdes_common)
+      if (w.offset == 0x00f4) ivco = w.value;
+    CHECK(ivco == 0x07);
+  }
   const struct {
     uint32_t rateKhz;
     const PianoDpQmpWrite *overlay;
@@ -1494,13 +1655,17 @@ int main()
   testTrainErrors();
   testReceiverCaps();
   testStreamMath();
+  testDsc();
   testBandwidthMatrix();
   testExternalModes();
   testCtaModesOnTrainedLink();
+  testMinRate();
   testHotplug();
   testHotplugErrors();
   testHpdIrq();
   testBranchHotplug();
+  testCompressedModes();
+  testCachedEdidModeSwitch();
   testQmpTables();
   std::printf("PianoDp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
   return failures != 0;

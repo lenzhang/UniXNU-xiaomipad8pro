@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Adapted portions (yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpLinkTrain.h, commits b564a441, eb17a7c0, 94d3ce3d)
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 // D0 single-sink, 8b/10b DisplayPort link training and stream arithmetic.
 #pragma once
 #include "DpEdid.h"
@@ -275,18 +278,31 @@ struct TrainAttempt {
   }
 };
 
+// The most the port, the sink and the board have between them.
+constexpr DpLink bestDpLink(unsigned pinLanes, const DpReceiverCaps &caps, uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
+{
+  const uint32_t sink = caps.maxRateKhz < sourceMaxRateKhz ? caps.maxRateKhz : sourceMaxRateKhz;
+  return {sink, pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes};
+}
+
+// As i915 and amdgpu do, the slowest rate that carries the mode comes first: it has the most margin and needs the least power.
+// Then the faster ones, then the ones that carry less, the fastest first; fewer lanes last.
 template <typename Io>
-DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps,
-                            uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
+DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps, uint32_t pixelKhz = UINT32_MAX,
+                            bool dsc = false, uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
                        .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
-  constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
-  // Check lower rates before dropping lanes, including when CR passes but EQ fails.
-  for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
-    for (const uint32_t rate : rates) {
-      if (rate > caps.maxRateKhz || rate > sourceMaxRateKhz) continue;
+  constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
+  constexpr unsigned count = sizeof rates / sizeof *rates;
+  static_assert(rates[count - 1] == kDpHbr3Khz);
+  const DpLink best = bestDpLink(pinLanes, caps, sourceMaxRateKhz);
+  for (unsigned lanes = best.lanes; lanes; lanes /= 2) {
+    unsigned enough = 0;
+    while (enough < count && !dpCarries({rates[enough], lanes}, pixelKhz, dsc)) ++enough;
+    for (unsigned i = 0; i < count; ++i) {
+      const uint32_t rate = rates[enough + i < count ? enough + i : count - 1 - i];
+      if (rate > best.rateKhz) continue;
       result.link = {rate, lanes};
       ++result.attempts;
       result.status = TrainAttempt<Io>{io, result, caps}.run();
@@ -305,7 +321,8 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 // An optional connected() lets training check HPD outside AUX transactions.
 // The adapter owns power and timing prerequisites and the source rate limit.
 template <typename Io>
-DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
+DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t pixelKhz = UINT32_MAX, bool dsc = false,
+                          uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidPinLanes, .link = {}};
   if (!validDpLaneCount(pinLanes)) return result;
@@ -314,7 +331,7 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t sourceMaxRateKhz =
     result.status = result.auxStatus == DpAuxStatus::Ack ? DpTrainStatus::InvalidCaps : DpTrainStatus::AuxError;
     return result;
   }
-  return dp_train_detail::trainWithCaps(io, pinLanes, caps, sourceMaxRateKhz);
+  return dp_train_detail::trainWithCaps(io, pinLanes, caps, pixelKhz, dsc, sourceMaxRateKhz);
 }
 
 } // namespace pianodp

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Adapted portions (what a display is offered: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-// drivers/soc/dp/DpExternalModes.h)
+// drivers/soc/dp/DpExternalModes.h, and commits 8c5a3517, b564a441, eb17a7c0, 94d3ce3d)
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The timings a display is offered with. No allocation or I/O.
 #pragma once
 #include "DpLinkTrain.h"
+#include "gpl-2.0-only/DpDsc.h"
 #include "../include/PianoDpuOutput.h"
 
 namespace pianodp {
@@ -15,6 +16,7 @@ enum class DpPixelFormat : uint8_t { Rgb8, Rgb10, Ycbcr420 };
 struct DpExternalModes {
   static constexpr size_t kMaxModes = kMaxExternalTimingModes;
   size_t count = 0;
+  size_t preferred = 0;   // the display's own default among the uncompressed modes
   DpExternalTiming modes[kMaxModes]{};
   uint32_t timingIds[kMaxModes]{};
   // The EDID's true native format: preferred detailed timing when present, else the first native CTA SVD; active size
@@ -25,7 +27,7 @@ struct DpExternalModes {
   constexpr uint32_t timingId(size_t index) const { return index < count ? timingIds[index] : 0; }
 };
 
-constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.c DP_MAX_PIXEL_CLK_KHZ, one pixel a clock
+constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.h DP_MAX_PIXEL_CLK_KHZ, two pixels per INTF clock
 
 // The exact filter that refused a parsed EDID timing in buildDpExternalModes (None: admitted).
 enum class DpModeRefusal : uint8_t {
@@ -50,7 +52,7 @@ constexpr const char *dpModeRefusalName(DpModeRefusal refusal, DpStreamRefusal s
     case DpModeRefusal::ModeCount: return "edid.modeCount > kMaxModes";
     case DpModeRefusal::Tile: return "edid.tile.multiTile()";
     case DpModeRefusal::NotRgb: return "!mode.rgb";
-    case DpModeRefusal::PixelKhzCap: return "pixelKhz > kDpMaxPixelKhz";
+    case DpModeRefusal::PixelKhzCap: return "pixelKhz / 2 > kDpMaxPixelKhz";
     case DpModeRefusal::StreamFits: return dpStreamRefusalName(stream);
     case DpModeRefusal::Refresh: return "refresh not representable in 16.16";
     case DpModeRefusal::Mixers: return "more than two mixers carry";
@@ -107,6 +109,41 @@ inline uint32_t dpEdidTimingId(const EdidInfo &edid, const DpTiming &timing)
   return collision ? 0x60000000u + earlier : id;
 }
 
+// Desktop policy: no larger than the display, at least 50 Hz, then area and refresh. Keep the first descriptor on an exact tie.
+constexpr bool dpPreferTiming(const DpExternalTiming &a, bool aPreferred, const DpExternalTiming &b, bool bPreferred, uint32_t native)
+{
+  auto smooth = [](const DpExternalTiming &t) { return t.refresh16_16 >= (50u << 16); };
+  auto area = [](const DpExternalTiming &t) { return uint32_t(t.horizontal.active) * t.vertical.active; };
+  if ((area(a) > native) != (area(b) > native)) return area(b) > native;
+  if (smooth(a) != smooth(b)) return smooth(a);
+  if (area(a) != area(b)) return area(a) > area(b);
+  if (a.refresh16_16 != b.refresh16_16) return a.refresh16_16 > b.refresh16_16;
+  return aPreferred && !bPreferred;
+}
+
+// Whether a mode goes over the link and through the DPU, compressed or as it is.
+constexpr bool dpCarried(const EdidMode &mode, DpLink link, bool dsc, DpExternalTiming &timing)
+{
+  const DpTiming &t = mode.timing;
+  if (!mode.rgb || !dpStreamFits(t, link, dsc) || t.pixelKhz / 2 > kDpMaxPixelKhz) return false;
+  const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
+  const uint32_t pixelHz = t.pixelKhz * 1000, framePixels = uint32_t(hTotal) * vTotal;
+  const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
+  if (refresh > UINT32_MAX) return false;  // not representable in 16.16
+  timing = {
+    {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
+    {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
+    pixelHz, uint32_t(refresh), dsc,
+  };
+  return pianodpu::external::mixers(pianodpu::external::timing(timing), dsc);
+}
+
+// Whether only compression brings a mode within the link.
+constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &timing)
+{
+  return !dpStreamFits(mode.timing, link) && dpCarried(mode, link, true, timing);
+}
+
 // verdict, when given, receives one entry per parsed EDID mode (indexed like edid.modes).
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
                                             uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz,
@@ -127,6 +164,13 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   if (edid.modeCount > EdidInfo::kMaxModes) { allModes(DpModeRefusal::ModeCount); return table; }
   if (edid.tile.multiTile()) { allModes(DpModeRefusal::Tile); return table; }
 
+  // The largest detailed timing is the display's own size; a larger CTA mode is scaled down and is not the default.
+  uint32_t nativeArea = 0;
+  for (size_t i = 0; i < edid.modeCount; ++i) {
+    const DpTiming &t = edid.modes[i].timing;
+    const uint32_t area = uint32_t(t.hActive) * t.vActive;
+    if (!edid.modes[i].vic && area > nativeArea) nativeArea = area;
+  }
   size_t nativeSource = EdidInfo::kNoMode;
   if (edid.preferredMode < edid.modeCount) nativeSource = edid.preferredMode;
   else {
@@ -144,6 +188,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   // Order: the EDID preferred detailed timing first; then the other timings by descending pixel clock (best video
   // timing the link carries), higher refresh at equal clock, detailed timings before VICs, then EDID / advertisement order.
   bool used[EdidInfo::kMaxModes]{};
+  bool preferredMarked = false;
   for (size_t pass = 0; pass < edid.modeCount; ++pass) {
     size_t i = EdidInfo::kNoMode;
     if (edid.preferredMode < edid.modeCount && !used[edid.preferredMode]) i = edid.preferredMode;
@@ -178,7 +223,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     else if (r != DpStreamRefusal::None) {
       v.refusal = DpModeRefusal::StreamFits;
       v.stream = r;
-    } else if (t.pixelKhz > kDpMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
+    } else if (t.pixelKhz / 2 > kDpMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
     else {
       const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
       const uint32_t pixelHz = t.pixelKhz * 1000, framePixels = uint32_t(hTotal) * vTotal;
@@ -186,7 +231,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
       v.timing = {
         {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
         {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-        pixelHz, uint32_t(refresh),
+        pixelHz, uint32_t(refresh), false,
       };
       size_t index = 0;
       while (index < table.count && table.modes[index] != v.timing) ++index;
@@ -198,11 +243,53 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
     if (!v.admitted) continue;
     if (i == nativeSource) table.nativeIndex = uint32_t(table.count);
+    if (table.count == 0) {
+      table.preferred = 0;
+      preferredMarked = mode.preferred;
+    } else if (dpPreferTiming(v.timing, mode.preferred, table.modes[table.preferred], preferredMarked, nativeArea)) {
+      table.preferred = table.count;
+      preferredMarked = mode.preferred;
+    }
     table.timingIds[table.count] = dpEdidTimingId(edid, t);
     table.modes[table.count++] = v.timing;
-    if (table.count == DpExternalModes::kMaxModes) return table;
+    if (table.count == DpExternalModes::kMaxModes) break;
+  }
+  // The policy's default comes first in the offered list; the other uncompressed modes keep their order.
+  if (table.count && table.preferred) {
+    const size_t from = table.preferred;
+    const DpExternalTiming timing = table.modes[from];
+    const uint32_t id = table.timingIds[from];
+    for (size_t k = from; k; --k) {
+      table.modes[k] = table.modes[k - 1];
+      table.timingIds[k] = table.timingIds[k - 1];
+    }
+    table.modes[0] = timing;
+    table.timingIds[0] = id;
+    if (table.nativeIndex == from) table.nativeIndex = 0;
+    else if (table.nativeIndex < from) ++table.nativeIndex;
+    table.preferred = 0;
   }
   return table;
+}
+
+// The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
+inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const sm8750dp::DpDscSinkCaps &sink)
+{
+  for (unsigned source = 0; source < 2; ++source) {
+    for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
+      const EdidMode &mode = edid.modes[i];
+      const DpTiming &t = mode.timing;
+      DpExternalTiming timing;
+      if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link, timing) ||
+          !sm8750dp::dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink).slices) continue;
+      size_t index = 0;
+      while (index < table.count && table.modes[index] != timing) ++index;
+      if (index == table.count) {
+        table.timingIds[table.count] = dpEdidTimingId(edid, t);
+        table.modes[table.count++] = timing;
+      }
+    }
+  }
 }
 
 } // namespace pianodp

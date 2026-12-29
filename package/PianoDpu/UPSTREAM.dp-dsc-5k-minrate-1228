@@ -1,0 +1,13 @@
+Origin: yzddmr6/onepluspad-2pro-macos (commits eb17a7c0, 94d3ce3d, 8c5a3517)
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.dp-dsc-5k-minrate-1228. Local GPL-2.0-or-later headers remain in place.
+
+drivers/soc/display/Sm8750Dpu/DpuDsc.h -> DpuDpDsc.h (the external DSC pair, encoders 4 and 5 of dce_2 at 0x82000).
+drivers/soc/display/Sm8750Dpu/DpuOutput.h -> DpuExternal.h (two pixels per clock on INTF0, wide bus, DSC path, MERGE_3D
+  off when compressed, the compressed line clocks in INTF_DATA_HCTL).
+drivers/common/include/Sm8750DpuOutput.h -> package/include/PianoDpuOutput.h (DscConfig, mixers(t, dsc)).
+drivers/soc/display/Sm8750Dpu/tests/external_host.cpp -> tests/dpu_external_host.cpp (two-pixel INTF0 timing, 5K wide bus,
+  compressed picture on the third DSC block).
+Local differences: Piano's own timing group, guard words, clean epochs, cursor plane and DpuDpSession interface stay;
+compression is between the DisplayPort driver and the sink (the display layer is unchanged).

@@ -13,9 +13,10 @@ namespace pianodp {
 struct StreamPlan {
   DpLink link{};
   DpExternalTiming mode{};
-  sm8750dp::DpFraction clock{};   // the pixel clock, of the PHY's vco_div
-  sm8750dp::DpMvidNvid mn{};
+  sm8750dp::DpFraction clock{};   // the pixel clock the interface runs at (two pixels a clock), of the PHY's vco_div
+  sm8750dp::DpMvidNvid mn{};      // MSA M/N of the full pixel clock
   sm8750dp::DpTransferUnit tu{};
+  pianodpu::external::DscConfig dsc{};   // slices 0: uncompressed
 
   explicit operator bool() const { return clock.m; }
   bool matches(DpLink l, const DpExternalTiming &t) const
@@ -25,7 +26,7 @@ struct StreamPlan {
 };
 
 // Called only on the DP worker, before taking the DPU request lock: the transfer unit is a search.
-inline StreamPlan planStream(DpLink link, const DpExternalTiming &mode)
+inline StreamPlan planStream(DpLink link, const DpExternalTiming &mode, const pianodpu::external::DscConfig &dsc = {})
 {
   DpQmpPhySettings phy;
   const uint32_t khz = mode.pixelHz / 1000;
@@ -33,12 +34,14 @@ inline StreamPlan planStream(DpLink link, const DpExternalTiming &mode)
   const uint32_t vcoKhz = phy.rate->vco_div_clk_hz / 1000;
   // The PHY's link clock (and its vco_div) runs 0.223 % slow on average: program the pixel RCG and size the TU for the
   // raised pixel clock, and MSA M/N (from the same fraction) follows it, so the sink sees the advertised 120.000 Hz.
+  // INTF0 counts pairs of pixels: the pixel RCG runs at half, MSA and the transfer unit keep the full rate.
   const uint32_t wanted = sm8750dp::dpSpreadKhz(khz);
-  if (wanted > vcoKhz) return {};
-  const auto clock = sm8750dp::dpPixelFraction(wanted, vcoKhz);
+  if (wanted / 2 > vcoKhz) return {};
+  const auto clock = sm8750dp::dpPixelFraction(wanted / 2, vcoKhz);
+  const auto pixel = sm8750dp::dpPixelFraction(wanted, vcoKhz);
   const auto &h = mode.horizontal;
-  return {link, mode, clock, sm8750dp::dpMvidNvid(clock, link.rateKhz),
-          sm8750dp::dpTransferUnit(wanted, h.active, h.total - h.active, link.rateKhz, link.lanes)};
+  return {link, mode, clock, sm8750dp::dpMvidNvid(pixel, link.rateKhz),
+          sm8750dp::dpTransferUnit(wanted, h.active, h.total - h.active, link.rateKhz, link.lanes, dsc.slices), dsc};
 }
 
-} // namespace pianodp
+}  // namespace pianodp

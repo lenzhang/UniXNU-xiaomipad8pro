@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Stream start, PPS and FEC registers adapted from yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpSource.h (commits eb17a7c0,
+// 94d3ce3d, c23b2ad1, GPL-2.0-only); see package/PianoDp/UPSTREAM.dp-dsc-5k-minrate-1228.
 #include "DpSm8750.h"
+#include "gpl-2.0-only/DpDsc.h"
 #include "gpl-2.0-only/DpSoundLink.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "DpuSurvey.h"
@@ -47,6 +50,8 @@ DpComboOps DpSm8750::ops()
     [](void *p, DpResource r, uint32_t hz) { return static_cast<DpSm8750 *>(p)->acquire(r, hz); },
     [](void *p, DpResource r) { return static_cast<DpSm8750 *>(p)->ready(r); },
     [](void *p, DpResource r) { return static_cast<DpSm8750 *>(p)->release(r); },
+    [](void *p, bool turbo) { return static_cast<DpSm8750 *>(p)->pllRail(turbo); },
+    [](void *p, bool on) { return static_cast<DpSm8750 *>(p)->setFec(on); },
   };
 }
 
@@ -179,27 +184,84 @@ bool DpSm8750::startStream(const StreamPlan &plan)
       !updateRcg(rcg) || !set(pixel_, branch, 1, 1) || !wait(branch, kCbcrClkOff, 0))
     return false;
 
-  // INTF_0 supplies the timing, one pixel a clock; P0's TPG and own timing engine are idle.
+  // INTF_0 supplies the timing, two pixels a clock (the pixel RCG runs at half the raster's rate); P0's TPG and own timing
+  // engine are idle, the controller's wide bus on.
   if (!matches(read(kDpP0 + kP0BistEnable), 1, 0) ||
       !matches(read(kDpP0 + kP0TimingEngineEn), 1, 0) ||
-      !set(stream_, kDpP0 + kP0IntfConfig, kP0WideBus, 0) || !set(stream_, kDpP0 + kP0DscDto, UINT32_MAX, 0))
+      !set(stream_, kDpP0 + kP0IntfConfig, kP0WideBus, kP0WideBus) ||
+      (!plan.dsc.slices && !set(stream_, kDpP0 + kP0DscDto, UINT32_MAX, 0)))
     return false;
   const uint32_t version = read(kDpAhb + kAhbHwVersion);
   if (!version || version == UINT32_MAX) return false;
   const auto pair = [](uint32_t h, uint32_t v) { return v << 16 | h; };
   const uint32_t sync = pair(h.syncWidth | (uint32_t(!h.positiveSync) << 15), v.syncWidth | (uint32_t(!v.positiveSync) << 15));
-  return set(stream_, kDpLink + kLinkMainlinkCtrl, 3u << 23, (version >= 0x10020000 ? 3u : 1u) << 23) &&
-         set(stream_, kDpLink + kLinkConfigCtrl, 1, 1) &&
-         set(stream_, kDpLink + kLinkMvid, UINT32_MAX, plan.mn.m) &&
-         set(stream_, kDpLink + kLinkNvid, UINT32_MAX, plan.mn.n) &&
-         set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(h.total, v.total)) &&
-         set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(h.syncWidth + h.backPorch, v.syncWidth + v.backPorch)) &&
-         set(stream_, kDpLink + kLinkSyncWidth, UINT32_MAX, sync) &&
-         set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(h.active, v.active)) &&
-         set(stream_, kDpLink + kLinkMisc, 0xffff, 0x21) &&
-         set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.validBoundary) &&
+  if (!set(stream_, kDpLink + kLinkMainlinkCtrl, 3u << 23, (version >= 0x10020000 ? 3u : 1u) << 23) ||
+      !set(stream_, kDpLink + kLinkConfigCtrl, 1, 1) ||
+      !set(stream_, kDpLink + kLinkMvid, UINT32_MAX, plan.mn.m) ||
+      !set(stream_, kDpLink + kLinkNvid, UINT32_MAX, plan.mn.n) ||
+      !set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(h.total, v.total)) ||
+      !set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(h.syncWidth + h.backPorch, v.syncWidth + v.backPorch)) ||
+      !set(stream_, kDpLink + kLinkSyncWidth, UINT32_MAX, sync) ||
+      !set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(h.active, v.active)) ||
+      !set(stream_, kDpLink + kLinkMisc, 0xffff, 0x21))
+    return false;
+  if (plan.dsc.slices && !writeCompression(plan)) return false;
+  return set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.validBoundary) &&
          set(stream_, kDpLink + kLinkTuModeration, UINT32_MAX, tu.validBoundary2) &&
          set(stream_, kDpLink + kLinkTu, UINT32_MAX, tu.tu);
+}
+
+// Qualcomm's msm/dp/dp_catalog.c dp_catalog_panel_config_ctrl, _config_dto, _dsc_cfg and _pps_flush.
+bool DpSm8750::writeCompression(const StreamPlan &plan)
+{
+  const auto &dsc = plan.dsc;
+  const uint32_t asyncFifo = (read(kDpLink + kLinkMainlinkCtrl) >> 8) & 1;
+  if (!set(stream_, kDpP0 + kP0AsyncFifo, UINT32_MAX, asyncFifo) ||
+      !set(stream_, kDpP0 + kP0TimingEngineEn, kP0CompressedTiming, kP0CompressedTiming) ||
+      !set(stream_, kDpP0 + kP0DscDtoCount, UINT32_MAX, dsc.lineClocks() - 1) ||
+      !set(stream_, kDpP0 + kP0DscDto, UINT32_MAX, 3u << 16 | 1u << 8 | 1u << 3 | 1))
+    return false;
+  uint8_t pps[sm8750dp::kDpPpsBytes];
+  sm8750dp::dpDscPps(dsc, pps);
+  if (!set(stream_, kDpLink + kLinkPpsHeader, UINT32_MAX, 0x7f1000) ||
+      !set(stream_, kDpLink + kLinkPpsParity, UINT32_MAX, 0xa22300))
+    return false;
+  const auto wordParity = [](uint32_t word) {
+    unsigned x0 = 0, x1 = 0;
+    for (unsigned shift = 0; shift < 32; shift += 4) {
+      const unsigned c = (word >> shift & 15) ^ x1, top = c >> 3;
+      x1 = x0 ^ ((c ^ c << 1 ^ top * 3) & 15);
+      x0 = (c << 1 & 15) ^ top * 3;
+    }
+    return uint8_t(x1 | x0 << 4);
+  };
+  uint32_t parity = 0;
+  for (uint32_t i = 0; i < sm8750dp::kDpPpsBytes; i += 4) {
+    const uint32_t word = pps[i] | uint32_t(pps[i + 1]) << 8 | uint32_t(pps[i + 2]) << 16 | uint32_t(pps[i + 3]) << 24;
+    if (!set(stream_, kDpLink + kLinkPps + i, UINT32_MAX, word)) return false;
+    parity |= uint32_t(wordParity(word)) << (i / 4 % 4 * 8);
+    if (i / 4 % 4 != 3 && i + 4 != sm8750dp::kDpPpsBytes) continue;
+    if (!set(stream_, kDpLink + kLinkPpsParity + 4 + i / 16 * 4, UINT32_MAX, parity)) return false;
+    parity = 0;
+  }
+  const uint32_t odd = dsc.width % 3;   // the line's bytes past whole pixels
+  if (!set(stream_, kDpLink + kLinkCompressionCtrl, UINT32_MAX,
+           uint32_t(dsc.sliceWidth) << 16 | 10u << 10 | (dsc.slices - 1u) << 5 | (odd ? 3 - odd : 0) << 3 | 1) ||
+      !set(stream_, kDpLink + kLinkFlush, 0x5, 1) ||
+      !set(stream_, kDpLink + kLinkLevels, 0x1f, sm8750dp::dpSoundLevel(plan.link.lanes)))
+    return false;
+  return true;
+}
+
+bool DpSm8750::pllRail(bool turbo)
+{
+  return !io_.voteMx || io_.voteMx(io_.mmio.context, turbo);
+}
+
+bool DpSm8750::setFec(bool on)
+{
+  if (!pixelUpdate_ || !ready(DpResource::LinkClocks)) return false;
+  return set(stream_, kDpLink + kLinkMainlinkCtrl, kMainlinkFec, on ? kMainlinkFec : 0);
 }
 
 bool DpSm8750::readStreamSource(DpStreamSourceObs &out) const

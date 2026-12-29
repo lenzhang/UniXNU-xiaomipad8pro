@@ -2,6 +2,7 @@
 #include "DpAuxEngine.h"
 #include "PianoUsbcContract.h"
 #include "DpSm8750.h"
+#include "gpl-2.0-only/DpDsc.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "gpl-2.0-only/ComboPhy.h"
 
@@ -35,9 +36,9 @@ struct Board {
   std::vector<std::pair<uint64_t, uint32_t>> stores;
   uint64_t ignoredWrite = 0, blockedRcg = 0, now = 0;
   uint64_t slowBranch = 0;
-  unsigned votes = 0;
+  unsigned votes = 0, mxVotes = 0;
   bool railsOn = true, mmcx = false, failVote = false, failUnvote = false;
-  bool noPhyPower = false;
+  bool noPhyPower = false, mx = false;
 
   // The port owner's PHY half: the real ComboPhy.h (PianoUsbHost) on these registers.
   struct Hal {
@@ -70,6 +71,12 @@ struct Board {
               auto &b = self(p);
               if (on) return b.phy.on(pianousbhost::kPhyDisplay, lanes == 4, reversed);
               b.phy.off(pianousbhost::kPhyDisplay);
+              return true;
+            },
+            [](void *p, bool turbo) {
+              auto &b = self(p);
+              ++b.mxVotes;
+              b.mx = turbo;
               return true;
             }};
   }
@@ -276,10 +283,20 @@ void testTransport()
   const DpLink fastLink{kDpHbr2Khz, 4};
   const auto plan = planStream(fastLink, fast);
   CHECK(plan.clock.m && plan.clock.n && plan.mn.m && plan.mn.n && plan.tu.tu);
+  // INTF0 counts pairs of pixels: the pixel RCG runs at half the raster's rate, MSA and TU keep the full one.
   const double real = 1350000.0 * plan.clock.m / plan.clock.n * (1.0 - 0.00223);
-  CHECK(real > 533250.0 * 0.99999 && real < 533250.0 * 1.00001);
+  CHECK(real > 266625.0 * 0.99999 && real < 266625.0 * 1.00001);
   CHECK(plan.tu.tu == sm8750dp::dpTransferUnit(sm8750dp::dpSpreadKhz(533250), 3840, 560, kDpHbr2Khz, 4).tu);
   CHECK(plan.matches(fastLink, fast) && !plan.matches({kDpHbr3Khz, 4}, fast));
+
+  // A compressed stream's MSA stays at the full rate; its TU follows the slices and FEC.
+  const auto dsc = sm8750dp::dpDscConfig(3840, 2160, 1188000, sm8750dp::DpDscSinkCaps{2, 0x0a, 9, true, 2560, 340000});
+  CHECK(dsc.slices == 4 && dsc.sliceHeight == 108);
+  DpExternalTiming mode4k120{{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 1188000000, 60u << 16, true};
+  const auto compressed = planStream({kDpHbr2Khz, 4}, mode4k120, dsc);
+  CHECK(compressed.clock.m && compressed.mn.m && compressed.dsc.slices == 4);
+  CHECK(compressed.tu.tu == sm8750dp::dpTransferUnit(sm8750dp::dpSpreadKhz(1188000), 3840, 560, kDpHbr2Khz, 4, 4).tu);
+  CHECK(compressed.mn.m == sm8750dp::dpMvidNvid(sm8750dp::dpPixelFraction(sm8750dp::dpSpreadKhz(1188000), 1350000), kDpHbr2Khz).m);
 }
 
 void testPixelAndStream()
@@ -293,7 +310,7 @@ void testPixelAndStream()
     for (uint64_t blocked : {uint64_t(0), rcg, pixel, kDpP0 + kP0IntfConfig, kLink + 0x10}) {
       Board hw;
       hw.regs[rcg + kRcgCfg] = 0x400;
-      hw.regs[kDpP0 + kP0IntfConfig] = 0x12;   // left in wide bus
+      hw.regs[kDpP0 + kP0IntfConfig] = 0x02;   // left without the wide bus
       hw.regs[kDpP0 + kP0DscDto] = 7;
       DpSm8750 board(hw.io());
       const auto ops = board.ops();
@@ -318,9 +335,9 @@ void testPixelAndStream()
         CHECK(clock.cfg == 0x2201 && clock.m == plan.clock.m && uint16_t(~clock.n) == plan.clock.n - plan.clock.m &&
               uint16_t(~clock.d) == plan.clock.n);
         const double real = (rate == 162000 ? 810000.0 : 1350000.0) * plan.clock.m / plan.clock.n * (1.0 - 0.00223);
-        CHECK(real > 148500.0 * 0.99999 && real < 148500.0 * 1.00001);
+        CHECK(real > 74250.0 * 0.99999 && real < 74250.0 * 1.00001);
         CHECK(hw.regs[rcg + kRcgCfg] == 0x2201 && hw.regs[pixel] == 1);
-        CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 2 && !hw.regs[kDpP0 + kP0DscDto] && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
+        CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 0x12 && !hw.regs[kDpP0 + kP0DscDto] && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
         CHECK((hw.regs[kLink + kLinkConfigCtrl] & 1) && hw.regs[kLink + kLinkMisc] == 0x21);
         CHECK(hw.regs[kLink + kLinkMvid] == plan.mn.m && hw.regs[kLink + kLinkNvid] == plan.mn.n);
         CHECK(hw.regs[kLink + kLinkTotalHorVer] == (1125u << 16 | 2200) && hw.regs[kLink + kLinkStartHorVer] == (41u << 16 | 192));
@@ -333,7 +350,7 @@ void testPixelAndStream()
         CHECK(board.readStreamSource(src));
         CHECK(src.pixBranch == 1 && src.pixRcgCmd == 0 && src.pixRcgCfg == 0x2201);
         CHECK(src.pixRcgM == clock.m && src.pixRcgN == clock.n && src.pixRcgD == clock.d);
-        CHECK(src.p0IntfConfig == 2 && src.p0Bist == 0 && src.p0TimingEn == 0);
+        CHECK(src.p0IntfConfig == 0x12 && src.p0Bist == 0 && src.p0TimingEn == 0);
         CHECK(src.hwVersion == 0x10020000 && src.mainlinkReady != UINT32_MAX && src.intrStatus2 != UINT32_MAX);
         CHECK(src.mainlinkCtrl == hw.regs[kLink + kLinkMainlinkCtrl]);
         CHECK(src.laneMap == hw.regs[kLink + kLinkLaneMap] && src.configCtrl == hw.regs[kLink + kLinkConfigCtrl]);
@@ -358,12 +375,60 @@ void testPixelAndStream()
       }
       hw.ignoredWrite = hw.blockedRcg = 0;
       CHECK(board.stopStream() && board.stopStream());
-      CHECK(!hw.regs[pixel] && hw.regs[rcg + kRcgCfg] == 0x400 && hw.regs[kDpP0 + kP0IntfConfig] == 0x12 &&
+      CHECK(!hw.regs[pixel] && hw.regs[rcg + kRcgCfg] == 0x400 && hw.regs[kDpP0 + kP0IntfConfig] == 0x02 &&
             hw.regs[kDpP0 + kP0DscDto] == 7);
       CHECK(!hw.regs[kLink + 0x10] && !hw.regs[kLink + 0x4c] && !hw.regs[rcg + kRcgM]);
       CHECK(ops.release(ops.mmio.context, DpResource::LinkClocks) && aux.close());
     }
   }
+}
+
+void testCompressedStream()
+{
+  const auto dsc = sm8750dp::dpDscConfig(3840, 2160, 1188000, sm8750dp::DpDscSinkCaps{2, 0x0a, 9, true, 2560, 340000});
+  DpExternalTiming mode{{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 1188000000, 60u << 16, true};
+  constexpr uint64_t pixel = kDisp + kCcDpPixel0, rcg = kDisp + kCcDpPixel0Rcg;
+  Board hw;
+  hw.regs[rcg + kRcgCfg] = 0x400;
+  hw.regs[kDpP0 + kP0IntfConfig] = 0x12;
+  DpSm8750 board(hw.io());
+  const auto ops = board.ops();
+  DpComboPhy combo(ops);
+  DpAuxEngine aux(2, combo);
+  const DpLink link{kDpHbr2Khz, 4};
+  const auto plan = planStream(link, mode, dsc);
+  CHECK(plan && plan.dsc.slices == 4 && dsc.lineBufDepth == 9);
+  CHECK(aux.hpd(route(3, false)));
+  CHECK(ops.acquire(ops.mmio.context, DpResource::LinkClocks, 540000000));
+  CHECK(board.startStream(plan));
+  CHECK(hw.regs[pixel] == 1 && hw.regs[kDpP0 + kP0IntfConfig] == 0x12);
+  CHECK(hw.regs[kDpP0 + kP0TimingEngineEn] == kP0CompressedTiming);
+  CHECK(hw.regs[kDpP0 + kP0DscDtoCount] == dsc.lineClocks() - 1 && hw.regs[kDpP0 + kP0DscDto] == 0x30109);
+  CHECK(hw.regs[kLink + kLinkCompressionCtrl] == (960u << 16 | 10u << 10 | 3u << 5 | 1u));
+  CHECK(hw.regs[kLink + kLinkFlush] == 1 && hw.regs[kLink + kLinkLevels] == 5);
+  uint8_t pps[sm8750dp::kDpPpsBytes];
+  sm8750dp::dpDscPps(dsc, pps);
+  for (uint32_t i = 0; i < sm8750dp::kDpPpsBytes; i += 4) {
+    const uint32_t word = pps[i] | uint32_t(pps[i + 1]) << 8 | uint32_t(pps[i + 2]) << 16 | uint32_t(pps[i + 3]) << 24;
+    CHECK(hw.regs[kLink + kLinkPps + i] == word);
+  }
+  CHECK(hw.regs[kLink + kLinkPpsHeader] == 0x7f1000 && hw.regs[kLink + kLinkPpsParity] == 0xa22300);
+  CHECK(board.setFec(true) && (hw.regs[kLink + kLinkMainlinkCtrl] & kMainlinkFec) == kMainlinkFec);
+  CHECK(board.setFec(false) && !(hw.regs[kLink + kLinkMainlinkCtrl] & kMainlinkFec));
+  CHECK(board.stopStream());
+  CHECK(!hw.regs[pixel] && hw.regs[rcg + kRcgCfg] == 0x400 && hw.regs[kDpP0 + kP0IntfConfig] == 0x12 &&
+        !hw.regs[kDpP0 + kP0TimingEngineEn] && !hw.regs[kDpP0 + kP0DscDto] && !hw.regs[kLink + kLinkCompressionCtrl] &&
+        !(hw.regs[kLink + kLinkMainlinkCtrl] & kMainlinkFec));
+  CHECK(ops.release(ops.mmio.context, DpResource::LinkClocks) && aux.close());
+}
+
+void testPllRail()
+{
+  Board hw;
+  DpSm8750 board(hw.io());
+  const auto ops = board.ops();
+  CHECK(ops.pllRail && ops.pllRail(ops.mmio.context, true) && hw.mx && hw.mxVotes == 1);
+  CHECK(ops.pllRail(ops.mmio.context, false) && !hw.mx && hw.mxVotes == 2);
 }
 
 void testGate()
@@ -383,7 +448,7 @@ void testClockLossDuringRetirement()
   for (const auto gate : {kGcc + 0x27004, kDisp + 0x9000, kDisp + 0x80b0, kAuxCbcr,
                           kLinkCbcr, kIntfCbcr, kDisp + kCcDpPixel0, kQmpPower, kQmpAux, kQmpComAux}) {
     Board hw;
-    hw.regs[kDpP0 + kP0IntfConfig] = 0x10;   // left in wide bus: a word to give back on the pixel clock
+    hw.regs[kDpP0 + kP0IntfConfig] = 0x02;   // wide bus off: a word to give back on the pixel clock
     DpSm8750 board(hw.io());
     const auto ops = board.ops();
     DpComboPhy combo(ops);
@@ -417,6 +482,8 @@ int main()
   testFailures();
   testTransport();
   testPixelAndStream();
+  testCompressedStream();
+  testPllRail();
   testClockLossDuringRetirement();
   std::printf("PianoDp SM8750 board provider host tests: %u checks, 0 failures\n", checks);
 }

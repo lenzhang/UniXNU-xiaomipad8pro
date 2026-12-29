@@ -34,8 +34,8 @@ class Session {
   {
     if (owned() || !output.ready()) return Result::busy;
     if (!generation || !from.current(from.context, generation)) return Result::stale;
-    const external::Timing t = external::timing(c.mode);
-    if (!external::mixers(t)) return Result::mode;
+    const external::Timing t = external::timing(c.mode, c.dsc);
+    if (!external::mixers(t, t.dsc.slices != 0)) return Result::mode;
     source = from;
     state = State::partial;
     epoch = generation;

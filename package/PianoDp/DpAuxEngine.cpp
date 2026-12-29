@@ -79,6 +79,13 @@ bool DpAuxEngine::close()
   // Reference order (msm_dp_display_atomic_disable -> _unprepare, dp_display.c:1534-1578): push idle, write D3, then
   // mainlink disable/reset and PHY power off. Best effort: the D3 write never holds the shared route restore.
   if (videoOn_ && connected()) pushIdle(ticket_ ? ticket_ : &activeTicket_);
+  if (dscActive_ && auxOn_ && connected()) {
+    const uint8_t off = 0;
+    transfer(sm8750dp::kDpDscEnable, &off, nullptr, 1, 0);
+    transfer(sm8750dp::kDpFecConfiguration, &off, nullptr, 1, 0);
+  }
+  dscActive_ = false;
+  dsc_ = {};
   if (auxOn_ && trained_) sinkPowerDown();
   if (!stopMainlink()) return false;
   if (auxOn_) {
@@ -413,6 +420,151 @@ DpTrainResult DpAuxEngine::train(const DpReceiverCaps &caps)
   return dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps);
 }
 
+sm8750dp::DpDscSinkCaps DpAuxEngine::readDsc()
+{
+  uint8_t fec = 0, dsc[sm8750dp::kDpDscCapBytes]{};
+  if (auxRead(sm8750dp::kDpFecCapability, &fec, 1) != DpAuxStatus::Ack || !(fec & 1)) return {};
+  return auxRead(sm8750dp::kDpDscSupport, dsc, sizeof dsc) == DpAuxStatus::Ack ? sm8750dp::dpDscSinkCaps(dsc)
+                                                                              : sm8750dp::DpDscSinkCaps{};
+}
+
+bool DpAuxEngine::compress(const pianodpu::external::DscConfig &dsc)
+{
+  if (!linkUsable()) return false;
+  dsc_ = dsc;
+  const uint8_t ready = 1;
+  return auxWrite(sm8750dp::kDpFecConfiguration, &ready, 1) == DpAuxStatus::Ack;
+}
+
+bool DpAuxEngine::disableCompression()
+{
+  dsc_ = {};
+  if (!linkUsable()) {
+    dscActive_ = false;
+    return true;
+  }
+  const uint8_t off = 0;
+  const bool dscOff = auxWrite(sm8750dp::kDpDscEnable, &off, 1) == DpAuxStatus::Ack;
+  const bool fecOff = auxWrite(sm8750dp::kDpFecConfiguration, &off, 1) == DpAuxStatus::Ack;
+  dscActive_ = false;
+  return dscOff && fecOff;
+}
+
+bool DpAuxEngine::retrainFor(const DpExternalTiming &mode, const pianodpu::external::DscConfig &dsc, DpLink &link,
+                             DpTrainResult *result)
+{
+  if (!linkUsable() || !mode.pixelHz) return false;
+  if (!stopMainlink()) return false;
+  const uint32_t khz = mode.pixelHz / 1000;
+  const bool compressed = dsc.slices != 0;
+  if (compressed) {
+    if (!compress(dsc)) return false;
+  } else if (dscActive_) {
+    (void)disableCompression();
+  }
+  TrainingIo training{*this, caps_};
+  DpTrainResult trained{};
+  for (;;) {
+    trained = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps_, khz, compressed);
+    if (trained.status != DpTrainStatus::Trained) break;
+    if (!dpCarries(trained.link, khz, compressed)) break;
+    link = trained.link;
+    link_ = trained.link;
+    trained_ = true;
+    dscActive_ = compressed;
+    if (!compressed) dsc_ = {};
+    if (result) *result = trained;
+    return true;
+  }
+  if (result) *result = trained;
+  if (compressed) {
+    (void)disableCompression();
+  } else {
+    dsc_ = {};
+  }
+  return false;
+}
+
+DpTrainResult DpAuxEngine::trainFor(DpDiscovery &result, const DpReceiverCaps &caps)
+{
+  const DpLink best = dp_train_detail::bestDpLink(pinInfo(pin_).lanes, caps, kPianoDpMaxRateKhz);
+  DpExternalModes modes = buildDpExternalModes(result.edid, best, DpPixelFormat::Rgb8);
+  sm8750dp::DpDscSinkCaps sink{};
+  if (!modes.count) {
+    result.modes = modes;
+    result.chosenMode = 0;
+    result.dscSink = {};
+    result.dscConfig = {};
+    TrainingIo training{*this, caps};
+    return dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps);
+  }
+  DpExternalTiming beyond;
+  for (size_t i = 0; i < result.edid.modeCount && caps.revision >= 0x14; ++i) {
+    if (!dpNeedsDsc(result.edid.modes[i], best, beyond)) continue;
+    sink = readDsc();
+    addCompressedModes(modes, result.edid, best, sink);
+    break;
+  }
+  const auto pickDesired = [&](const DpExternalModes &table) {
+    if (hasPreferred_)
+      for (size_t i = 0; i < table.count; ++i)
+        if (table.modes[i] == preferred_) return i;
+    return table.preferred < table.count ? table.preferred : size_t(0);
+  };
+  size_t chosen = pickDesired(modes);
+  pianodpu::external::DscConfig cfg{};
+  TrainingIo training{*this, caps};
+  DpTrainResult trained{};
+  bool compressedMode = chosen < modes.count && modes.modes[chosen].dsc;
+  if (compressedMode) {
+    cfg = sm8750dp::dpDscConfig(modes.modes[chosen].horizontal.active, modes.modes[chosen].vertical.active,
+                                modes.modes[chosen].pixelHz / 1000, sink);
+    const uint32_t khz = modes.modes[chosen].pixelHz / 1000;
+    if (cfg.slices && compress(cfg)) {
+      trained = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps, khz, true);
+      compressedMode = trained.status == DpTrainStatus::Trained && dpCarries(trained.link, khz, true);
+      if (compressedMode) {
+        dscActive_ = true;
+      } else {
+        const uint8_t off = 0;
+        (void)auxWrite(sm8750dp::kDpFecConfiguration, &off, 1);
+        dsc_ = {};
+        cfg = {};
+      }
+    } else {
+      cfg = {};
+      compressedMode = false;
+    }
+    if (!compressedMode) {
+      dscActive_ = false;
+      modes = buildDpExternalModes(result.edid, best, DpPixelFormat::Rgb8);
+      chosen = pickDesired(modes);
+    }
+  } else {
+    dscActive_ = false;
+  }
+  if (!compressedMode) {
+    const uint32_t khz = modes.modes[chosen].pixelHz / 1000;
+    trained = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps, khz, false);
+    if (trained.status == DpTrainStatus::Trained && !dpCarries(trained.link, khz, false)) {
+      modes = buildDpExternalModes(result.edid, trained.link, DpPixelFormat::Rgb8);
+      if (!modes.count) {
+        result.modes = modes;
+        result.chosenMode = 0;
+        result.dscSink = sink;
+        result.dscConfig = {};
+        return trained;
+      }
+      chosen = pickDesired(modes);
+    }
+  }
+  result.modes = modes;
+  result.chosenMode = chosen;
+  result.dscSink = sink;
+  result.dscConfig = cfg;
+  return trained;
+}
+
 void DpAuxEngine::readSinkStatus(DpSinkStatusObs &out)
 {
   out = {};
@@ -439,7 +591,9 @@ void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
   DpModeVerdict verdicts[EdidInfo::kMaxModes]{};
   size_t admitted = 0;
   if (trained && validDpLink(link)) {
-    buildDpExternalModes(result.edid, link, DpPixelFormat::Rgb8, kPianoDpMaxRateKhz, verdicts);
+    // Admitted means offered on the best link the port and sink have, which is what the mode list is built from.
+    const DpLink offered = dp_train_detail::bestDpLink(pinInfo(pin_).lanes, result.caps, kPianoDpMaxRateKhz);
+    buildDpExternalModes(result.edid, offered, DpPixelFormat::Rgb8, kPianoDpMaxRateKhz, verdicts);
     for (size_t i = 0; i < count; ++i) {
       if (!verdicts[i].evaluated) {
         verdicts[i].evaluated = true;
@@ -567,7 +721,7 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
     return DpDiscoveryStatus::Probed;
   }
 
-  result.training = train(result.caps);
+  result.training = trainFor(result, result.caps);
   observeEdid(result, result.training.link, result.training.status == DpTrainStatus::Trained);
   if (obs_.line) {
     uint8_t power = 0;
@@ -799,7 +953,7 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   return status;
 }
 
-bool DpAuxEngine::sendVideo()
+bool DpAuxEngine::sendVideo(bool compressed)
 {
   if (!trained_ || closing_ || !connected()) return false;
   io().write(kLinkState, kMainlinkSendVideo);
@@ -814,7 +968,27 @@ bool DpAuxEngine::sendVideo()
   videoObs_.intrStatus2 = io().read(kDpAhb + kAhbIntrStatus2);
   videoObs_.mainlinkCtrl = io().read(kMainlink);
   videoObs_.configCtrl = io().read(kDpLink + kLinkConfigCtrl);
-  if (!videoOn_) io().write(kLinkState, 0);
+  bool fec = true;
+  if (videoOn_ && compressed) {
+    // Qualcomm asks three times, as a request can collide with a blanking start (dp_ctrl.c dp_ctrl_fec_setup); the sink has
+    // i915's 200 ms to say that it corrects (intel_ddi.c wait_for_fec_detected). Then it may decompress.
+    uint8_t status = 0;
+    DpAuxStatus aux = DpAuxStatus::Ack;
+    for (unsigned ms = 0; ms < 200 && aux == DpAuxStatus::Ack && !(status & 1); ++ms) {
+      if (ms < 3 && combo_ && combo_->ops_.fec && !combo_->ops_.fec(io().context, true)) {
+        aux = DpAuxStatus::IoError;
+        break;
+      }
+      io().delay(1000);
+      aux = auxRead(sm8750dp::kDpFecStatus, &status, 1);
+    }
+    const uint8_t on = 1;
+    fec = aux == DpAuxStatus::Ack && (status & 1) && auxWrite(sm8750dp::kDpDscEnable, &on, 1) == DpAuxStatus::Ack;
+  }
+  if (!videoOn_ || !fec) {
+    io().write(kLinkState, 0);
+    videoOn_ = false;
+  }
   return videoOn_;
 }
 

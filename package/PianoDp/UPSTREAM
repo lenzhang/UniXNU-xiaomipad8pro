@@ -120,3 +120,6 @@ Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors), tools/sta
   and gpl-2.0-only/DpTransport.h (planStream: 0.2235 % up, the PHY's 0.223 % down; MSA M/N from the same fraction). tests/dp_d0_host.cpp
   testStreamMath and tests/dp_sm8750_host.cpp testTransport, testPlanStream and testPixelAndStream updated; tests/dp_connect_retry_fixture.cpp
   expects the compensated observation line.
+
+DP DSC, 5K two-pixel clock and minimum link rate (2026-12-28): see UPSTREAM.dp-dsc-5k-minrate-1228 and
+NOTICE.dp-dsc-5k-minrate-1228.md.

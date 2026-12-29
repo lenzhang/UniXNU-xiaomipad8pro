@@ -197,11 +197,15 @@ void testAdmission()
   EdidInfo info;
   CHECK(parseEdid(uhd.data(), uhd.size(), info) == EdidStatus::Ok);
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  // Two pixels per INTF clock: 675 MHz is half the pixel clock, and the link carries up to 720 MHz on four HBR2 lanes.
   info.modes[0].timing.pixelKhz = kDpMaxPixelKhz;
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  info.modes[0].timing.pixelKhz = 720000;
+  CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
   ++info.modes[0].timing.pixelKhz;
-  CHECK(dpStreamFits(info.modes[0].timing, fullLink));
+  CHECK(!dpStreamFits(info.modes[0].timing, fullLink));
   CHECK(!buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count);
+  info.modes[0].timing.pixelKhz = 720000;
   CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8).count);
 }
 
@@ -210,6 +214,12 @@ enum class FaultAt { None, Caps, PatternWrite, StatusRead, PatternStop };
 
 constexpr std::array<DpLink, 9> kFallback{{
     {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
+    {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
+    {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
+}};
+// Discovery trains for the 1440p60 default: the slowest rate that carries it comes first.
+constexpr std::array<DpLink, 9> kFallbackMin{{
+    {kDpHbrKhz, 4}, {kDpHbr2Khz, 4}, {kDpRbrKhz, 4},
     {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
     {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
 }};
@@ -231,7 +241,7 @@ struct StressSink {
   std::span<const Aux> burst;
   std::optional<size_t> burstOffset; // absent means repeat the burst at each chunk
   size_t edidOffset = 0, burstReplies = 0;
-  uint32_t expectedPixelHz = 148500000;
+  uint32_t expectedPixelHz = 0;   // 0: any admitted mode (the policy's default depends on the blocks read)
   unsigned edidReads = 0, retryDelays = 0, probeReads = 0, nativeCalls = 0, statusDelays = 0;
   unsigned starts = 0, teardowns = 0;
   bool streaming = false;
@@ -260,6 +270,14 @@ struct StressSink {
       CHECK(size == 16 && ++probeReads == 1 && attempts.empty());
       const std::array<uint8_t, 16> caps{0x14, 0x1e, 0x84, 0, 0, 0, 1}; // HBR3 sink, TPS2, 4 lanes
       return readReply(FaultAt::Caps, caps, bytes);
+    }
+    if (address == 0x090 && size == 1) {
+      bytes[0] = 0;
+      return Aux::Ack;
+    }
+    if (address == 0x060 && size == 16) {
+      std::fill_n(bytes, size, 0);
+      return Aux::Ack;
     }
 
     CHECK(address == 0x202 && size == 6 && !attempts.empty());
@@ -342,6 +360,12 @@ struct StressSink {
 
   void setPattern(Pattern next) { pattern = next; }
 
+  template <class Config>
+  bool compress(const Config &)
+  {
+    return false;
+  }
+
   void delayUs(unsigned us)
   {
     switch (pattern) {
@@ -361,7 +385,7 @@ struct StressSink {
   {
     CHECK(!streaming && ++starts == 1 && pattern == Pattern::Disabled);
     CHECK(!attempts.empty() && link.rateKhz == attempts.back().link.rateKhz && link.lanes == attempts.back().link.lanes);
-    CHECK(mode.pixelHz == expectedPixelHz);
+    CHECK(mode.pixelHz && (!expectedPixelHz || mode.pixelHz == expectedPixelHz));
     streaming = true;
     return true;
   }
@@ -452,13 +476,13 @@ void testNativeAuxErrors()
   }
 }
 
-void checkFallback(const StressSink &sink)
+void checkFallback(const StressSink &sink, const std::array<DpLink, 9> &expected = kFallback)
 {
-  CHECK(sink.attempts.size() == kFallback.size());
+  CHECK(sink.attempts.size() == expected.size());
   CHECK(sink.probeReads == 1 && sink.pattern == Pattern::Disabled);
-  for (size_t i = 0; i < kFallback.size(); ++i) {
+  for (size_t i = 0; i < expected.size(); ++i) {
     const auto &attempt = sink.attempts[i];
-    CHECK(attempt.link.rateKhz == kFallback[i].rateKhz && attempt.link.lanes == kFallback[i].lanes);
+    CHECK(attempt.link.rateKhz == expected[i].rateKhz && attempt.link.lanes == expected[i].lanes);
     CHECK(attempt.stops == 1);
   }
 }
@@ -479,7 +503,7 @@ void testFallbackAndQmp()
       CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
       CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 1 && port.modes().count == 1);
       CHECK(sink.edidReads == 128 && sink.burstReplies == 128 && sink.retryDelays == 96 && sink.edidOffset == edid.size());
-      checkFallback(sink);
+      checkFallback(sink, kFallbackMin);
       for (const auto &attempt : sink.attempts) {
         CHECK(attempt.crPolls == 1 && attempt.eqPolls == 5 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
@@ -549,7 +573,7 @@ void testHpdStorm()
     h.maxTrainedRate = kDpHbrKhz;
     plug(h, pin);
     active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + (pin == 3 ? 6u : 3u));
+    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + (pin == 3 ? 5u : 3u));
     CHECK(h.streamStarts == starts + 1 && h.notices.size() == 2 * i + 1);
     CHECK(h.external.submit(1) && h.vblank(h.external.begin()));
     CHECK(h.external.submit(2) && h.external.submit(3));

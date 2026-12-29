@@ -861,6 +861,64 @@ void testTrainingDiscovery()
   }
 }
 
+// Discovery offers a mode that needs compression after the uncompressed ones; choosing it trains compressed and enables it.
+void testTrainingDsc()
+{
+  Fake f;
+  prepareEdid(f, 1);
+  const uint8_t uhd[] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 176, 88, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e};
+  std::copy(std::begin(uhd), std::end(uhd), f.edid.begin() + 54);
+  uint8_t *const did = f.edid.data() + 128;
+  const uint8_t block[] = {0x70, 0x12, 23, 3, 0, 3, 1, 20, 0xdc, 0x79, 1, 0x84, 0xff, 19, 103, 1, 23, 128, 95, 0,
+                           63, 11, 61, 0, 47, 0, 7, 0};
+  std::copy(std::begin(block), std::end(block), did);
+  unsigned sum = 0;
+  for (unsigned i = 1; i < 28; ++i) sum += did[i];
+  did[28] = uint8_t(0 - sum);
+  sum = 0;
+  for (unsigned i = 0; i < 127; ++i) sum += did[i];
+  did[127] = uint8_t(0 - sum);
+  f.edid[126] = 1;
+  sealEdid(f.edid.data());
+  f.dpcd[0x090] = 1;
+  const uint8_t dscCaps[] = {1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  for (size_t i = 0; i < sizeof dscCaps; ++i) f.dpcd[0x060 + i] = dscCaps[i];
+  f.dpcd[0x280] = 1;
+
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  DpTrainingHpd hpd;
+  const auto plug = event(3, true);
+  const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+  DpDiscovery result;
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+  CHECK(result.modes.count == 2 && !result.modes.modes[0].dsc && result.modes.modes[0].pixelHz == 594000000);
+  CHECK(result.modes.modes[1].dsc && result.modes.modes[1].horizontal.active == 5120 &&
+        result.modes.modes[1].pixelHz == 967330000);
+  const DpExternalTiming uncompressed = result.modes.modes[0], compressed = result.modes.modes[1];
+  CHECK(engine.close());
+
+  DpComboPhy combo2(f.ops());
+  DpAuxEngine engine2(2, combo2);
+  DpTrainingHpd hpd2;
+  const auto plug2 = event(3, true);
+  const DpTrainingTicket ticket2{hpd2, hpd2.observe(plug2)};
+  DpDiscovery chosen;
+  engine2.preferTiming(compressed);
+  CHECK(engine2.trainingEvent(1, plug2, ticket2, chosen) == DpDiscoveryStatus::Trained);
+  CHECK(chosen.chosenMode == 1 && chosen.dscConfig.slices == 4 && chosen.dscConfig.sliceHeight == 16 &&
+        chosen.modes.modes[1].dsc);
+  CHECK(chosen.training.link.rateKhz == kDpHbrKhz && chosen.training.link.lanes == 4);   // 967.33 MHz at 8 bpp + FEC
+  CHECK(f.dpcd[0x120] == 1);   // FEC configuration before training
+  CHECK(engine2.sendVideo(true) && f.dpcd[0x160] == 1);
+  // Back to the uncompressed mode on the standing link: the sink is told to stop correcting and decoding.
+  DpLink link{};
+  CHECK(engine2.retrainFor(uncompressed, {}, link) && link.rateKhz == kDpHbr2Khz && link.lanes == 4);
+  CHECK(f.dpcd[0x160] == 0 && f.dpcd[0x120] == 0);
+  CHECK(engine2.close());
+  checkUsbRestored(f, combo2);
+}
+
 void testTrainingFailures()
 {
   for (unsigned bad : {0u, 1u, 2u, 3u}) {
@@ -1037,9 +1095,9 @@ void testTrainingFallback()
   const auto plug = event(3, true);
   DpDiscovery result;
   CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-  CHECK(result.training.attempts == 4 && result.training.link.lanes == 2 && result.training.link.rateKhz == 540000);
+  CHECK(result.training.attempts == 4 && result.training.link.lanes == 2 && result.training.link.rateKhz == 270000);
   CHECK(f.links == (std::vector<std::pair<uint32_t, unsigned>>{
-    {540000000, 4}, {270000000, 4}, {162000000, 4}, {540000000, 2},
+    {162000000, 4}, {270000000, 4}, {540000000, 4}, {270000000, 2},
   }));
   CHECK(f.statusReads == 18 && f.trainingStatus.empty() && f.dpcd[0x103] == 0);
   for (const auto &req : f.requests)
@@ -1782,7 +1840,7 @@ void directDp(unsigned pin, bool flip)
   port.charging.now += 200;
   CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
   CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.owned());
-  port.connect(297000000);
+  port.connect(148500000);
   CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
   port.retired();
 
@@ -1803,14 +1861,14 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
   CHECK(port.usb3(true));
   const unsigned resets = port.usbBoard.phyResets;
   CHECK(port.pan(pin) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 2);
-  port.connect(297000000);
+  port.connect(148500000);
   CHECK(port.usbBoard.usb3Up() && port.usbBoard.phyResets == resets && port.charging.bus == 9000);   // the display joined a running link
   CHECK(port.charging.icl == 1600 && port.charging.fcc == 3000);
 
   if (unplugMonitorFirst) {
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
     CHECK(port.pan(pin) == DpDiscoveryStatus::Trained);
-    port.connect(297000000);
+    port.connect(148500000);
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
     CHECK(port.usbBoard.usb3Up() && port.usbBoard.phyResets == resets);
     port.charging.ticks(2);
@@ -1847,7 +1905,7 @@ void hubPowerRoleSwap(bool flip)
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
-  port.connect(297000000);
+  port.connect(148500000);
   const auto scanout = port.display.session.generation();
   const auto claims = port.wire.claimCount;
   port.charging.port.sourceSeen = false;
@@ -1874,7 +1932,7 @@ void hubPdRamp(bool flip)
   PortBench port(flip);
   setCable(port.charging, true, qc(PIANO_CHG_T_DCP), true);
   CHECK(port.usb3(true) && port.pan(4) == DpDiscoveryStatus::Trained);
-  port.connect(297000000);
+  port.connect(148500000);
 
   pianousbc::Arbiter arbiter;
   arbiter.ucsi(port.sample(), port.charging.now);
@@ -1907,7 +1965,7 @@ void hotDp4(bool flip)
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
-  port.connect(297000000);
+  port.connect(148500000);
   CHECK(port.pan(5) == DpDiscoveryStatus::RouteError && !port.display.scanout.owned() && port.usbBoard.usb3Up());
   CHECK(port.usb3(false));
   port.aux.forget();
@@ -1948,14 +2006,14 @@ void resumeAttached(bool hub)
   port.charging.hub = hub;
   if (hub) CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(hub ? 4 : 3) == DpDiscoveryStatus::Trained);
-  port.connect(hub ? 297000000 : 594000000);
+  port.connect(hub ? 148500000 : 594000000);
   const auto old = port.display.session.generation();
   CHECK(port.pass(false) == DpDiscoveryStatus::Disconnected);
   port.retired();
   if (hub) CHECK(port.usb3(false));
   CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);
   CHECK(port.pass() == DpDiscoveryStatus::Trained);
-  port.connect(hub ? 297000000 : 594000000);
+  port.connect(hub ? 148500000 : 594000000);
   if (hub) CHECK(port.usb3(true) && port.display.scanout.head().generation);   // USB 3 joins the running display
   CHECK(port.display.session.generation() > old);
   port.retire();
@@ -2248,7 +2306,7 @@ void testObservationEdidModes()
   const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
   DpDiscovery result;
   CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
-  CHECK(result.training.link.lanes == 2 && result.training.link.rateKhz == kDpHbr2Khz);
+  CHECK(result.training.link.lanes == 2 && result.training.link.rateKhz == kDpHbrKhz);
   CHECK(result.edid.modeCount == 4);
   const std::string route = "D3 obs route " + std::to_string(ticket.generation);
   const auto *first = obs.find(route + " edid mode 1/4:");
@@ -2287,7 +2345,7 @@ void testObservationReadFailures()
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(result.training.status == DpTrainStatus::Trained && result.training.link.lanes == 4 &&
-          result.training.link.rateKhz == kDpHbr2Khz);
+          result.training.link.rateKhz == kDpRbrKhz);
     // The NACKed wake read is retried in the caps window; the next power-up stage reads the original D3 state and verifies D0.
     CHECK(result.capsRetries == 1 && result.powerBeforeRead && result.powerBefore == 0x02 && result.powerAfterRead &&
           result.powerAfter == 0x01);
@@ -2313,7 +2371,7 @@ void testObservationReadFailures()
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(result.training.status == DpTrainStatus::Trained && result.training.link.lanes == 4 &&
-          result.training.link.rateKhz == kDpHbr2Khz && result.powerAfterRead);
+          result.training.link.rateKhz == kDpRbrKhz && result.powerAfterRead);
     CHECK(result.linkStatusAfter.aux == DpAuxStatus::Nack && result.linkStatusAfter.sinkStatusAux == DpAuxStatus::Ack);
     CHECK(obs.containing("DPCD 0x200-0x203 after training: read failed (aux Nack); 0x204 unsampled (clear-on-read); 0x205 0x00") == 1);
     CHECK(f.dpcd[0x102] == 0 && f.regs[kState] == 0);
@@ -2728,6 +2786,7 @@ int main()
   testRollback();
   testDefaultOff();
   testTrainingDiscovery();
+  testTrainingDsc();
   testTrainingFailures();
   testSinkCapsRetry();
   testTrainingFallback();

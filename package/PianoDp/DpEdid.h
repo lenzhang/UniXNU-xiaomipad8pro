@@ -50,10 +50,18 @@ constexpr bool validDpTiming(const DpTiming &timing)
 
 constexpr unsigned kDpRgb8BitsPerPixel = 24;
 
-constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
+// 8b/10b: a lane carries rate x 8 / 10 of payload. The blanking is in the pixel clock. DSC leaves 8 bits per pixel, and the error
+// correction it needs takes 2.4% of the link (msm dp_ctrl.c).
+constexpr bool dpCarries(DpLink link, uint32_t pixelKhz, bool dsc = false)
 {
-  return validDpTiming(timing) && validDpLink(link) &&
-         modeFits(timing.pixelKhz, kDpRgb8BitsPerPixel, link.lanes, link.rateKhz / 100);
+  if (!validDpLink(link)) return false;
+  const uint64_t kbps = uint64_t(link.lanes) * link.rateKhz * 8;
+  return dsc ? uint64_t(pixelKhz) * 8 <= kbps * 976 / 1000 : uint64_t(pixelKhz) * kDpRgb8BitsPerPixel <= kbps;
+}
+
+constexpr bool edidModeFits(const DpTiming &timing, DpLink link, bool dsc = false)
+{
+  return validDpTiming(timing) && dpCarries(link, timing.pixelKhz, dsc);
 }
 
 // The first predicate of dpStreamFits that refuses a timing (exact order; logs name it).
@@ -61,11 +69,11 @@ enum class DpStreamRefusal : uint8_t {
   None, InvalidTiming, InvalidLink, Bandwidth, Interlaced, SeparateSync, HSyncWidth, VSyncWidth,
 };
 
-constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink link)
+constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink link, bool dsc = false)
 {
   if (!validDpTiming(timing)) return DpStreamRefusal::InvalidTiming;
   if (!validDpLink(link)) return DpStreamRefusal::InvalidLink;
-  if (!modeFits(timing.pixelKhz, kDpRgb8BitsPerPixel, link.lanes, link.rateKhz / 100)) return DpStreamRefusal::Bandwidth;
+  if (!dpCarries(link, timing.pixelKhz, dsc)) return DpStreamRefusal::Bandwidth;
   if (timing.interlaced) return DpStreamRefusal::Interlaced;
   if (!timing.separateSync) return DpStreamRefusal::SeparateSync;
   if (timing.hSyncWidth > 0x7fff) return DpStreamRefusal::HSyncWidth;
@@ -73,13 +81,13 @@ constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink lin
   return DpStreamRefusal::None;
 }
 
-constexpr const char *dpStreamRefusalName(DpStreamRefusal refusal)
+constexpr const char *dpStreamRefusalName(DpStreamRefusal refusal, bool dsc = false)
 {
   switch (refusal) {
     case DpStreamRefusal::None: return "none";
     case DpStreamRefusal::InvalidTiming: return "!validDpTiming";
     case DpStreamRefusal::InvalidLink: return "!validDpLink(link)";
-    case DpStreamRefusal::Bandwidth: return "!modeFits(RGB8 bandwidth)";
+    case DpStreamRefusal::Bandwidth: return dsc ? "!dpCarries(DSC bandwidth)" : "!modeFits(RGB8 bandwidth)";
     case DpStreamRefusal::Interlaced: return "timing.interlaced";
     case DpStreamRefusal::SeparateSync: return "!timing.separateSync";
     case DpStreamRefusal::HSyncWidth: return "hSyncWidth > 0x7fff";
@@ -88,15 +96,16 @@ constexpr const char *dpStreamRefusalName(DpStreamRefusal refusal)
   return "?";
 }
 
-constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)
+constexpr bool dpStreamFits(const DpTiming &timing, DpLink link, bool dsc = false)
 {
-  return dpStreamFitsRefusal(timing, link) == DpStreamRefusal::None;
+  return dpStreamFitsRefusal(timing, link, dsc) == DpStreamRefusal::None;
 }
 
 struct EdidMode {
   DpTiming timing;
   uint8_t vic = 0; // zero for a detailed timing, otherwise a CTA or CTA-equivalent HDMI VIC
   bool rgb = true;
+  bool preferred = false;
 };
 
 struct EdidTile {
@@ -322,8 +331,10 @@ inline EdidStatus appendDisplayIdTiming(EdidInfo &info, const uint8_t *dtd, bool
     bool(dtd[9] & 0x80), bool(dtd[17] & 0x80), true, bool(dtd[3] & 0x10),
   };
   if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadTiming;
-  const bool y420 = type7 && revision >= 2 && (dtd[3] & 0x80);
-  info.modes[info.modeCount++] = {timing, 0, !y420};
+  // DisplayID Type VII revision 2 repurposes the preferred bit for YCbCr 4:2:0.
+  const bool flag = dtd[3] & 0x80;
+  const bool y420 = type7 && revision >= 2 && flag;
+  info.modes[info.modeCount++] = {timing, 0, !y420, flag && !y420};
   return EdidStatus::Ok;
 }
 
@@ -436,6 +447,8 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (firstBaseDtd == EdidInfo::kNoMode) firstBaseDtd = index;
   }
   if ((bytes[24] & 0x02) && firstBaseDtd != EdidInfo::kNoMode) parsed.preferredMode = firstBaseDtd;
+  if (firstBaseDtd != EdidInfo::kNoMode && (bytes[19] >= 4 || (bytes[24] & 0x02)))
+    parsed.modes[firstBaseDtd].preferred = true;
   unsigned displayIdVersion = 0, displayIdSectionsLeft = 0;
   for (size_t offset = kEdidBlockBytes; offset < length; offset += kEdidBlockBytes) {
     const uint8_t *block = bytes + offset;

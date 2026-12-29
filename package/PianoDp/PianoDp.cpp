@@ -430,9 +430,11 @@ class PianoDp : public IOService {
   DpExternalModes fModes;
   StreamPlan fPlans[DpExternalModes::kMaxModes]{};
   StreamPlan fSelected{};
+  sm8750dp::DpDscSinkCaps fDscSink{};
   pianodpd::HeadMode fPublishedModes[pianodp::kMaxExternalTimingModes]{};
   pianodpd::HeadModes fHeadModes;
   uint32_t fCurrentTimingId = 0;
+  uint32_t fPreferredTimingId = 0;   // the discovery's default mode when the client has chosen none
   uint32_t fChosenTimingId = 0;   // the mode the display's client chose, kept over its sleep and a retrain, until the unplug
   bool fDisplayOn = true;         // the display does not sleep; its client writes it from its own thread
   bool fAnnounced = false;        // the DPU still shows the head of a stream, dark between two of them
@@ -702,8 +704,14 @@ void PianoDp::connectStream()
   // and check cancellation between modes and before publishing anything.
   if (fStreamOnline || fSession.generation()) return;
   IOLockUnlock(fStreamLock);
-  for (size_t i = 0; i < fModes.count && fTicket.current(); ++i)
-    if (!fPlans[i].matches(fLink, fModes.modes[i])) fPlans[i] = planStream(fLink, fModes.modes[i]);
+  for (size_t i = 0; i < fModes.count && fTicket.current(); ++i) {
+    pianodpu::external::DscConfig dsc{};
+    if (fModes.modes[i].dsc) {
+      const auto &m = fModes.modes[i];
+      dsc = sm8750dp::dpDscConfig(m.horizontal.active, m.vertical.active, m.pixelHz / 1000, fDscSink);
+    }
+    if (!fPlans[i].matches(fLink, fModes.modes[i]) || fPlans[i].dsc != dsc) fPlans[i] = planStream(fLink, fModes.modes[i], dsc);
+  }
   IOLockLock(fStreamLock);
   if (!fTicket.current()) return;
   if (!fDpu) {
@@ -735,10 +743,20 @@ void PianoDp::connectStream()
         }
       }
     }
-    // The mode the client chose first, when the link still carries it.
+    // The mode the client chose first, when the link still carries it; else the discovery's default.
     size_t chosen = 0;
+    bool matched = false;
     for (size_t m = 0; m < fModes.count; ++m)
-      if (fChosenTimingId && fModes.timingId(m) == fChosenTimingId) chosen = m;
+      if (fChosenTimingId && fModes.timingId(m) == fChosenTimingId) {
+        chosen = m;
+        matched = true;
+      }
+    if (!matched)
+      for (size_t m = 0; m < fModes.count; ++m)
+        if (fPreferredTimingId && fModes.timingId(m) == fPreferredTimingId) {
+          chosen = m;
+          break;
+        }
     const auto at = [chosen](size_t n) { return n == 0 ? chosen : n <= chosen ? n - 1 : n; };
     size_t i = 0;
     for (; i < fModes.count; ++i) {
@@ -747,9 +765,10 @@ void PianoDp::connectStream()
         untriedWhy = "route ticket no longer current";
         break;
       }
-      const auto &timing = fModes.modes[at(i)];
+      const size_t modeIndex = at(i);
+      const auto &timing = fModes.modes[modeIndex];
       Request request;
-      const Connection connection{fSink, timing, fLink, fModes.timingId(at(i)), fHeadModes};
+      const Connection connection{fSink, timing, fLink, fModes.timingId(modeIndex), fHeadModes, fPlans[modeIndex].dsc};
       reason = connectMode(connection, request);
       if (reason != Result::busy) ++fConnectTries;
       if (reason != Result::ok && reason != Result::busy)
@@ -821,7 +840,10 @@ pianodpd::Result PianoDp::connectMode(const pianodpu::dp::Connection &connection
       auto *dp = static_cast<PianoDp *>(p);
       return dp->fTicket.current() && dpBoard().startStream(dp->fSelected);
     },
-    [](void *p) { return static_cast<PianoDp *>(p)->fAux->sendVideo(); },
+    [](void *p) {
+      auto *dp = static_cast<PianoDp *>(p);
+      return dp->fAux->sendVideo(dp->fSelected.dsc.slices != 0);
+    },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->quiesceVideo(); },
     [](void *) { return dpBoard().stopStream(); },
   };
@@ -919,13 +941,49 @@ IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
     return status == kIOReturnSuccess && !query.head.generation ? kIOReturnOffline : status;
   }
 
+  const auto configFor = [this](const DpExternalTiming &t) {
+    if (!t.dsc) return pianodpu::external::DscConfig{};
+    return sm8750dp::dpDscConfig(t.horizontal.active, t.vertical.active, t.pixelHz / 1000, fDscSink);
+  };
+  const pianodpu::external::DscConfig targetCfg = configFor(target->timing);
+  if (target->timing.dsc && !targetCfg.slices) return kIOReturnBadArgument;
+  const pianodpu::external::DscConfig prevCfg = configFor(previous->timing);
+  const bool prevDsc = previous->timing.dsc;
   // Keep the trained link and its ticket. The source idles, the DPU stops and
   // the pixel clock goes; the connect then starts the new timing on black
   // behind a new stream generation.
   if (!drainStream(true)) return fStreamOnline ? kIOReturnBusy : kIOReturnIOError;
   if (!fTicket.current()) return kIOReturnOffline;
+  const auto replan = [this, &configFor] {
+    for (size_t i = 0; i < fModes.count; ++i) fPlans[i] = planStream(fLink, fModes.modes[i], configFor(fModes.modes[i]));
+  };
+  // The offered list is what the best link carries: a compressed mode, or one faster than the current link, trains again.
+  const bool needRetrain = target->timing.dsc || prevDsc || !dpCarries(fLink, target->timing.pixelHz / 1000, false);
+  if (needRetrain) {
+    DpLink next{};
+    if (!fAux->retrainFor(target->timing, targetCfg, next)) {
+      DpLink back{};
+      if (fAux->retrainFor(previous->timing, prevCfg, back)) {
+        fLink = back;
+        replan();
+      }
+      Request retry;
+      if (connectMode({fSink, previous->timing, fLink, previous->id, fHeadModes, prevCfg}, retry) == Result::ok)
+        selection.head = retry.head;
+      else if (!fSession.generation() && fTicket.current()) {
+        fConnectTries = 0;
+        fNextConnect = nowMs() + kConnectRetryMs;
+      }
+      return kIOReturnAborted;
+    }
+    fLink = next;
+    replan();
+  } else {
+    for (size_t i = 0; i < fModes.count; ++i)
+      if (fModes.timingId(i) == target->id) fPlans[i] = planStream(fLink, target->timing, targetCfg);
+  }
   Request attempt;
-  const Result result = connectMode({fSink, target->timing, fLink, target->id, fHeadModes}, attempt);
+  const Result result = connectMode({fSink, target->timing, fLink, target->id, fHeadModes, targetCfg}, attempt);
   if (result == Result::ok) {
     fChosenTimingId = target->id;
     selection.head = attempt.head;
@@ -934,7 +992,7 @@ IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
   // A held DPU lease is still owned by the retirement path. Only reconnect
   // if the failed attempt completely released its resources.
   if (!fSession.generation() && fTicket.current()) {
-    if (connectMode({fSink, previous->timing, fLink, previous->id, fHeadModes}, attempt) == Result::ok)
+    if (connectMode({fSink, previous->timing, fLink, previous->id, fHeadModes, prevCfg}, attempt) == Result::ok)
       selection.head = attempt.head;
     else if (!fSession.generation() && fTicket.current()) {
       fConnectTries = 0;
@@ -1071,13 +1129,25 @@ bool PianoDp::closeRoute(DpAuxEngine &aux)
 
 void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &ticket)
 {
+  // A mode the client chose survives its sleep and a retrain on the same display; discovery trains for it.
+  bool preferred = false;
+  if (fChosenTimingId)
+    for (size_t m = 0; m < fModes.count && !preferred; ++m)
+      if (fModes.timingId(m) == fChosenTimingId) {
+        aux.preferTiming(fModes.modes[m]);
+        preferred = true;
+      }
+  if (!preferred) aux.preferTiming({}, false);
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery, nowMs());
   const auto &result = fDiscovery;
   char caps[48] = "";
   if (result.capsRetries)
     snprintf(caps, sizeof caps, "; receiver caps after %u retr%s", unsigned(result.capsRetries), result.capsRetries == 1 ? "y" : "ies");
   if (status == DpDiscoveryStatus::Trained) {
-    fModes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
+    fModes = result.modes.count ? result.modes : buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
+    fDscSink = result.dscSink;
+    const size_t defaultMode = result.modes.count && result.chosenMode < fModes.count ? result.chosenMode : 0;
+    fPreferredTimingId = fModes.timingId(defaultMode);
     note("D3: CR/EQ and alignment, %u lanes at %u kHz after %u attempts; DPCD %#x, EDID %u blocks, %u RGB8 timings, audio %s%s",
          result.training.link.lanes, result.training.link.rateKhz, result.training.attempts, result.caps.revision,
          1u + result.edid.extensionCount, unsigned(fModes.count),

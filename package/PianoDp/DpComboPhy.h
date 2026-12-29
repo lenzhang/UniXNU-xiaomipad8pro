@@ -22,6 +22,10 @@ struct DpComboOps {
   bool (*acquire)(void *, DpResource, uint32_t);
   bool (*ready)(void *, DpResource);
   bool (*release)(void *, DpResource);
+  // The PLL's rail at HBR3 (TURBO) and back; optional in models.
+  bool (*pllRail)(void *, bool turbo) = nullptr;
+  // Error correction bits of the running stream's mainlink; optional in models.
+  bool (*fec)(void *, bool on) = nullptr;
 };
 
 class DpAuxEngine;

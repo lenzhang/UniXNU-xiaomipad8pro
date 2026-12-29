@@ -95,6 +95,7 @@ bool DpComboPhy::powerOff()
     io.write(kPhy + kDpPhyPdCtl, kPdPoweredOff);
     if (!qmpIs(io.read(kPhy + kDpPhyPdCtl), kPdPoweredOff)) return failRestore("DP PHY PD_CTL power-off read-back");
   }
+  if (ops_.pllRail && !ops_.pllRail(io.context, false)) return failRestore("DP PLL rail not released");
   phyOn_ = false;
   link_ = {};
   return true;
@@ -128,6 +129,7 @@ bool DpComboPhy::setPhy(DpLink link, DpDrive drive, const DpTrainingTicket *tick
     }
 
     const uint32_t pair = reversed_ ? kPdLane01 : kPdLane23;
+    if (ops_.pllRail && !ops_.pllRail(io.context, link.rateKhz == kDpHbr3Khz)) return false;
     io.write(kPhy + kDpPhyPdCtl, kPhyAuxPower | (link.lanes == 4 ? kPdLane01 | kPdLane23 : pair));
     phyOn_ = true;
     io.write(kPhy + kDpPhyCfg1, 0x0f);
