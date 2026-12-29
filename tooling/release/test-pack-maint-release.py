@@ -174,7 +174,7 @@ class Release(unittest.TestCase):
         self.assertEqual({path.name for path in self.dist.iterdir()},
                          {*prebuilt.ARCHIVE_NAMES.values(), prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME})
         kexts = self.members('kexts')
-        self.assertEqual(sum(name.endswith('/objects.json') for name in kexts), 32)
+        self.assertEqual(sum(name.endswith('/objects.json') for name in kexts), 33)
         self.assertEqual(set(self.members('setup')), {'setup/' + name for name in (*maint.release_files.NAMES, *maint.release_files.RECIPE)})
         prebuilt.verify_clean_prebuilt(self.dist)
 
