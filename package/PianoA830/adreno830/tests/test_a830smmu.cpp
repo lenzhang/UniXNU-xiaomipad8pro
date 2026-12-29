@@ -347,6 +347,17 @@ static void takeOverCases(uint32_t aperture_gib)
     if(aperture_gib>=16)for(unsigned slot=0;slot<rootSlots;++slot)CHECK(arena->mapping[slot]&1);   /* every 1 GiB slot has its table */
     NativeAdrenoVm *vm=gpu.vm();
     CHECK(vm && NativeAdrenoGpuContextVm()==vm && vm->bank()==0);
+    /* The S8 self-test's three probe pages map beside the kernel buffers, not over them: the four memptrs pages end at
+     * GpuMemptrsIova + GpuRings*GpuPageBytes, so the same VM maps all three probe addresses and then frees them. */
+    {
+        NativeAdrenoMemory probe;
+        CHECK(!probe.allocate(GpuPageBytes,36,false,GpuPageBytes));
+        uint64_t probeHandles[3]={};
+        for(unsigned mode=0;mode<3;++mode)
+            CHECK(vm->map(&probe,0,GpuProbeIova+uint64_t(mode)*GpuPageBytes,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&probeHandles[mode])==kIOReturnSuccess &&
+                  probeHandles[mode]);
+        for(unsigned mode=0;mode<3;++mode)CHECK(vm->unmap(probeHandles[mode])==kIOReturnSuccess);
+    }
     /* Client mappings: write-combined own BOs non-cacheable outer shareable (0x0060...E43). */
     NativeAdrenoMemory bo,big,gmem,nullPage;
     CHECK(!bo.allocate(0x4000,36,false,0x4000) && !bo.makeWriteCombined());
@@ -981,6 +992,16 @@ static void wideFallbackCases()
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==tcrOfInput(c.bits) && model.aborts==0 && model.violations==0);
         NativeAdrenoVm *vm=gpu.vm();
         CHECK(vm && vm->paged());
+        /* The three self-test probe pages are free in the paged space too (the ring memptrs pages are mapped there). */
+        {
+            NativeAdrenoMemory probe;
+            CHECK(!probe.allocate(GpuPageBytes,36,false,GpuPageBytes));
+            uint64_t probeHandles[3]={};
+            for(unsigned mode=0;mode<3;++mode)
+                CHECK(vm->map(&probe,0,GpuProbeIova+uint64_t(mode)*GpuPageBytes,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&probeHandles[mode])==kIOReturnSuccess &&
+                      probeHandles[mode]);
+            for(unsigned mode=0;mode<3;++mode)CHECK(vm->unmap(probeHandles[mode])==kIOReturnSuccess);
+        }
         /* null reads one page of zeros everywhere, read-only and unprivileged, and stays closed to clients */
         const uint64_t zeros=vm->pagedLeaf(0);
         for(uint64_t at=0;at<GpuNullBytes;at+=0x1000)CHECK(vm->pagedLeaf(at)==zeros);
