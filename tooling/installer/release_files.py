@@ -81,7 +81,7 @@ def problems(directory):
     return found
 
 
-def stage(output, selector, image, adt, live, sources=None, encoder=None):
+def stage(output, selector, image, adt, live, sources=None, encoder=None, tablet=None):
     """Put the files in OUTPUT/setup, the device tree without a tablet's values. IMAGE: the UEFI or the folder with its recipe. SOURCES: {name: checkout} (uefi_recipe.SOURCES)."""
     directory = Path(output) / 'setup'
     shutil.rmtree(directory, ignore_errors=True)
@@ -92,7 +92,7 @@ def stage(output, selector, image, adt, live, sources=None, encoder=None):
     elif found := _image_problems(Path(image).read_bytes()):
         raise ValueError('; '.join(found))
     elif sources:
-        uefi_recipe.write(directory, Path(image).read_bytes(), sources, encoder)
+        uefi_recipe.write(directory, Path(image).read_bytes(), sources, encoder, tablet)
     else:
         shutil.copyfile(image, directory / UEFI)
     for name, source in zip(NAMES, (selector, adt, Path(live) / userland_seed.PACKAGE, Path(live) / userland_seed.APPLY)):
@@ -109,11 +109,12 @@ def main():
     for name in ('selector', 'uefi', 'adt', 'live'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--uefi-sources', type=Path)
+    parser.add_argument('--stock-firmware', type=Path, default=uefi_recipe.default_tablet())
     args = parser.parse_args()
     sources = args.uefi_sources and {name: args.uefi_sources / name for name in uefi_recipe.SOURCES}
     with tempfile.TemporaryDirectory() as tmp:
         encoder = uefi_recipe.compile_encoder(tmp) if sources else None
-        print(stage(args.output, args.selector, args.uefi, args.adt, args.live, sources, encoder))
+        print(stage(args.output, args.selector, args.uefi, args.adt, args.live, sources, encoder, args.stock_firmware))
 
 
 if __name__ == '__main__':

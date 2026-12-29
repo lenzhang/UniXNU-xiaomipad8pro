@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import lzma
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -29,9 +30,49 @@ FORMAT = 1
 # Pins of unixnu.lock, and the folder of each that a FD takes files nobody can build from: Qualcomm's drivers, and Microsoft's UFP program.
 SOURCES = {'piano-uefi': 'uefi/Binaries', 'Device-Binaries': 'dodge',
            'Mu-Silicium': 'Silicon/Silicium/SiliciumPkg/Applications/UFP'}
+TABLET_SOURCE, TABLET_BASE = 'tablet', 'tablet://stock'
+TOUCH_FIRMWARE = ('novatek_nt36532_piano_fw_boe.bin', 'novatek_nt36532_piano_fw_csot.bin')
+KNOWN_SETS = REPO / 'firmware/known-sets'
 LZMA = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le      # the GUIDed section EDK II's tools_def calls LZMA
 BLOCK = 64
 LEFT = 4096      # what a vendor module may differ by from its published file: headers, and this project's own patches of a few bytes
+
+
+def default_tablet():
+    """Local stock touch firmware folder when present on the build computer, else None."""
+    env = os.environ.get('PIANO_TOUCH_FW_DIR')
+    if env:
+        return Path(env)
+    candidate = REPO.parent / 'xiaomipad-8pro-mainline/firmware/novatek/piano'
+    return candidate if candidate.is_dir() else None
+
+
+def _known_digests():
+    digests = set()
+    for path in sorted(KNOWN_SETS.glob('*.json')):
+        for row in json.loads(path.read_text())['files']:
+            if row['name'] in TOUCH_FIRMWARE:
+                digests.add((row['name'], row['bytes'], row['sha256']))
+    return digests
+
+
+def tablet_files(folder):
+    """[(name, bytes)] of pinned stock touch firmware files present in FOLDER."""
+    if not folder:
+        return []
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise ValueError(f'no stock firmware folder {folder}')
+    known = _known_digests()
+    found = []
+    for name in TOUCH_FIRMWARE:
+        path = folder / name
+        if path.is_file():
+            data = path.read_bytes()
+            if (name, len(data), sha256(data)) not in known:
+                raise ValueError(f'{name} does not match firmware/known-sets pins')
+            found.append((name, data))
+    return found
 
 
 def sha256(data):
@@ -130,11 +171,11 @@ def modules(plain):
         at = start + (at - start + size + 7 & ~7)
 
 
-def leftovers(plain, runs, files=()):
+def leftovers(plain, runs, files=(), vendor_indices=None):
     """The vendor's modules (most of whose bytes are in FILES) that keep more than LEFT bytes of their own: [(module, bytes)]."""
     taken, at = bytearray(len(plain)), 0
     for number, _, length in runs:
-        if number is not None:
+        if number is not None and (vendor_indices is None or number in vendor_indices):
             taken[at:at + length] = b'\1' * length
         at += length
     found = []
@@ -149,8 +190,8 @@ def leftovers(plain, runs, files=()):
 OPEN = ('GraphicsConsoleDxe',)
 
 
-def make(image, sources):
-    """(recipe, own bytes) of IMAGE. SOURCES: {name: checkout}."""
+def make(image, sources, tablet=None):
+    """(recipe, own bytes) of IMAGE. SOURCES: {name: checkout}. TABLET: optional folder holding pinned stock touch firmware."""
     names, files = [], []
     for name, folder in SOURCES.items():
         root = Path(sources[name])
@@ -158,16 +199,23 @@ def make(image, sources):
             if path.is_file():
                 names.append((name, path.relative_to(root).as_posix()))
                 files.append(path.read_bytes())
+    for name, data in tablet_files(tablet):
+        names.append((TABLET_SOURCE, name))
+        files.append(data)
     start, end, plain = volume(image)
     runs = cover(plain, files)
-    if left := leftovers(plain, runs):
+    vendor_indices = {idx for idx, (src, _) in enumerate(names) if src != TABLET_SOURCE}
+    if left := leftovers(plain, runs, vendor_indices=vendor_indices):
         raise ValueError('vendor modules with bytes the published files do not have: ' +
                          ', '.join(f'{name} ({size})' for name, size in left))
     used = sorted({number for number, *_ in runs if number is not None})
     place = {number: at for at, number in enumerate(used)}
     own = image[:start] + image[end:] + b''.join(plain[at:at + length] for number, at, length in runs if number is None)
+    recipe_sources = {name: base(name) for name in SOURCES}
+    if any(names[n][0] == TABLET_SOURCE for n in used):
+        recipe_sources[TABLET_SOURCE] = TABLET_BASE
     recipe = dict(format=FORMAT, image=dict(bytes=len(image), sha256=sha256(image)), volume=dict(start=start, end=end, bytes=len(plain)),
-                  own=dict(bytes=len(own), sha256=sha256(own)), sources={name: base(name) for name in SOURCES},
+                  own=dict(bytes=len(own), sha256=sha256(own)), sources=recipe_sources,
                   files=[dict(source=names[n][0], path=names[n][1], bytes=len(files[n]), sha256=sha256(files[n])) for n in used],
                   runs=[[length] if number is None else [length, place[number], at] for number, at, length in runs])
     return recipe, own
@@ -203,7 +251,8 @@ def problems(directory):
     """What keeps the recipe in DIRECTORY from being a release's; [] for a good one."""
     recipe, own = json.loads((Path(directory) / RECIPE).read_text()), (Path(directory) / OWN).read_bytes()
     found = [] if sha256(own) == recipe['own']['sha256'] else [f'{OWN} is not the one {RECIPE} names']
-    if recipe['sources'] != {name: base(name) for name in SOURCES}:
+    expected = {name: base(name) for name in SOURCES}
+    if recipe['sources'] not in (expected, {**expected, TABLET_SOURCE: TABLET_BASE}):
         found.append(f'{RECIPE} names other sources than unixnu.lock')
     try:
         volume(own)
@@ -213,15 +262,23 @@ def problems(directory):
     return found
 
 
-def local(recipe, sources):
-    """The files of RECIPE in the checkouts SOURCES."""
-    return [(Path(sources[row['source']]) / row['path']).read_bytes() for row in recipe['files']]
+def local(recipe, sources, tablet=None):
+    """The files of RECIPE in the checkouts SOURCES (and stock touch firmware folder TABLET for tablet entries)."""
+    out = []
+    for row in recipe['files']:
+        if row['source'] == TABLET_SOURCE:
+            if not tablet:
+                raise ValueError(f'{row["path"]} requires --tablet (stock touch firmware directory)')
+            out.append((Path(tablet) / row['path']).read_bytes())
+        else:
+            out.append((Path(sources[row['source']]) / row['path']).read_bytes())
+    return out
 
 
-def write(directory, image, sources, encoder):
+def write(directory, image, sources, encoder, tablet=None):
     """The recipe of IMAGE in DIRECTORY, once a restore from it gave the same image."""
-    recipe, own = make(image, sources)
-    rebuild(recipe, own, local(recipe, sources), encoder)
+    recipe, own = make(image, sources, tablet)
+    rebuild(recipe, own, local(recipe, sources, tablet), encoder)
     (directory / RECIPE).write_text(json.dumps(recipe, separators=(',', ':')) + '\n')
     (directory / OWN).write_bytes(own)
     return recipe
@@ -233,17 +290,18 @@ def main():
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--sources', type=Path, required=True)
+    parser.add_argument('--tablet', type=Path, default=None, help='folder with pinned stock touch firmware (novatek_nt36532_piano_fw_*.bin)')
     args = parser.parse_args()
     sources = {name: args.sources / name for name in SOURCES}
     with tempfile.TemporaryDirectory() as tmp:
         encoder = compile_encoder(tmp)
         if args.step == 'make':
             args.output.mkdir(parents=True, exist_ok=True)
-            recipe = write(args.output, args.input.read_bytes(), sources, encoder)
-            print(f'{len(recipe["files"])} published files, {recipe["own"]["bytes"]} own bytes, image {recipe["image"]["sha256"]}')
+            recipe = write(args.output, args.input.read_bytes(), sources, encoder, args.tablet)
+            print(f'{len(recipe["files"])} external files, {recipe["own"]["bytes"]} own bytes, image {recipe["image"]["sha256"]}')
         else:
             recipe = json.loads((args.input / RECIPE).read_text())
-            args.output.write_bytes(rebuild(recipe, (args.input / OWN).read_bytes(), local(recipe, sources), encoder))
+            args.output.write_bytes(rebuild(recipe, (args.input / OWN).read_bytes(), local(recipe, sources, args.tablet), encoder))
             print(args.output)
 
 

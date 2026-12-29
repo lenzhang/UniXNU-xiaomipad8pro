@@ -49,6 +49,8 @@ def main():
     parser.add_argument('fd', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--dtb', type=Path, default=os.environ.get('PIANO_DTB', REPO / 'out/inputs/piano-boot.dtb'))
+    parser.add_argument('--stock-firmware', type=Path, default=uefi_recipe.default_tablet(),
+                        help='folder with pinned stock touch firmware (defaults to PIANO_TOUCH_FW_DIR or ../xiaomipad-8pro-mainline/firmware/novatek/piano)')
     args = parser.parse_args()
     import board_fdt
     import common
@@ -58,8 +60,8 @@ def main():
         kernel = field.read_bytes()
         runpy.run_path(str(REPO / 'tooling/bootmenu/picker_assets.py'))['verify_firmware'](kernel, policy='bundled')
         args.output.mkdir(parents=True, exist_ok=True)
-        recipe = uefi_recipe.write(args.output, boot_image(kernel), sources(work), uefi_recipe.compile_encoder(work))
-    print(f'{len(recipe["files"])} published files, {recipe["own"]["bytes"]} own bytes, image {recipe["image"]["sha256"]}')
+        recipe = uefi_recipe.write(args.output, boot_image(kernel), sources(work), uefi_recipe.compile_encoder(work), args.stock_firmware)
+    print(f'{len(recipe["files"])} external files, {recipe["own"]["bytes"]} own bytes, image {recipe["image"]["sha256"]}')
 
 
 if __name__ == '__main__':

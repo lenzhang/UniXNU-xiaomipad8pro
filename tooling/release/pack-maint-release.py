@@ -121,7 +121,7 @@ def setup(output, args):
             encoder = uefi_recipe.compile_encoder(tmp)
             sources = {name: args.uefi_sources / name for name in uefi_recipe.SOURCES}
         release_files.stage(output, args.selector or selector(Path(tmp)), args.uefi, args.adt or device_tree(Path(tmp)), args.live,
-                            sources, encoder)
+                            sources, encoder, args.stock_firmware)
     place = output / prebuilt.FOLDERS['userland']
     bundle = pinned_bundle(args.metal)
     shutil.copytree(bundle, place / bundle.name)
@@ -145,6 +145,8 @@ def main():
     parser.add_argument('--dist', type=Path, required=True)
     for name in ('kernel', 'record', 'kexts', 'selector', 'uefi', 'adt', 'live', 'metal', 'uefi-sources', 'inputs', 'work'):
         parser.add_argument('--' + name, type=Path)
+    parser.add_argument('--stock-firmware', type=Path, default=uefi_recipe.default_tablet(),
+                        help='folder with pinned stock touch firmware to strip out of uefi.own.bin')
     parser.add_argument('--no-installer', action='store_true', help='check the archives alone, before there is an installer.img')
     parser.add_argument('--enhancement-packs', action='store_true', help='also copy both verified standalone packs')
     args = parser.parse_args()

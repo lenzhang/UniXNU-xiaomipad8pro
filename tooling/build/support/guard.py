@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import lzma
+import os
 from pathlib import Path, PurePosixPath
 import re
 import struct
@@ -114,6 +115,22 @@ class Guard:
             if row['sha256'] != hashlib.sha256(bytes(row['bytes'])).hexdigest():   # two segments of the DSP's are all zero
                 self.vendor.setdefault(row['bytes'], {})[row['sha256']] = row['name']
         self.names = {row['name'].lower() for row in rows} - {'regdb.bin'}
+        self.embedded_probes = []
+        touch_dir = os.environ.get('PIANO_TOUCH_FW_DIR')
+        touch_root = Path(touch_dir) if touch_dir else REPO.parent / 'xiaomipad-8pro-mainline/firmware/novatek/piano'
+        if touch_root.is_dir():
+            for name in ('novatek_nt36532_piano_fw_boe.bin', 'novatek_nt36532_piano_fw_csot.bin'):
+                path = touch_root / name
+                if path.is_file():
+                    blob = path.read_bytes()
+                    probes = 0
+                    for at in range(0, len(blob) - 256, 4096):
+                        chunk = blob[at:at + 256]
+                        if len(set(chunk)) > 64:
+                            self.embedded_probes.append((name, chunk))
+                            probes += 1
+                            if probes >= 4:
+                                break
         self.scan = _scan()
 
     def member(self, name, data, inside=()):
@@ -137,6 +154,10 @@ class Guard:
             yield 'a vendor firmware file'
         if VENDOR_UEFI.search(data):
             yield 'holds UEFI drivers of the vendor or Microsoft'
+        for fw_name, probe in self.embedded_probes:
+            if probe in data:
+                yield f'holds embedded vendor firmware ({fw_name})'
+                break
         yield from self.personal(name, data)
         for program in slices(data):
             try:

@@ -96,12 +96,25 @@ def store_window(first, pages, part):
 
 
 def published(release, cache, rows):
-    """The files ROWS, [(url, sha256, bytes)], from their publishers' repositories: what the release's UEFI has of the vendor's."""
+    """The files ROWS, [(url, sha256, bytes)], from their publishers' repositories (or this tablet's Android for tablet://stock/)."""
     cache.mkdir(parents=True, exist_ok=True)
-    quiet = Progress(None, 'download', sum(size for *_, size in rows))
+    tablet_prefix = 'tablet://stock/'
+    tablet_wanted = [row[0].removeprefix(tablet_prefix) for row in rows if row[0].startswith(tablet_prefix)]
+    tablet_data = {}
+    if tablet_wanted:
+        with stock_firmware.stock(release.shell) as reader:
+            known = stock_firmware.installed_set(reader)
+            tablet_data = stock_firmware.collect(reader, known, tablet_wanted)
+    remote = [row for row in rows if not row[0].startswith(tablet_prefix)]
+    quiet = Progress(None, 'download', sum(size for *_, size in remote))
 
     def one(row):
-        url, digest, _ = row
+        url, digest, size = row
+        if url.startswith(tablet_prefix):
+            data = tablet_data[url.removeprefix(tablet_prefix)]
+            if len(data) != size or userland_seed.digest(data) != digest:
+                raise ValueError(f'{url} does not match the UEFI recipe')
+            return data
         if release.published:
             url = release.published + url.removeprefix('https://raw.githubusercontent.com')
         path = cache / digest

@@ -113,6 +113,24 @@ class Recipe(unittest.TestCase):
             subprocess.run([sys.executable, '-B', tool, step, source, target, '--sources', self.folder / 'sources'], check=True, capture_output=True)
         self.assertEqual((self.output / 'again').read_bytes(), self.image)
 
+    def test_tablet_touch_firmware_stripped_and_restored(self):
+        from unittest import mock
+        tablet_dir = self.output / 'tablet'
+        tablet_dir.mkdir()
+        fw_name = recipe.TOUCH_FIRMWARE[0]
+        fw_bytes = noise(42, 8192)
+        (tablet_dir / fw_name).write_bytes(fw_bytes)
+        mods = dict(modules(), UniXNU=noise(9, 10000) + fw_bytes + noise(10, 4000))
+        img = firmware(self.encoder, mods)
+        with mock.patch.object(recipe, '_known_digests', return_value={(fw_name, len(fw_bytes), recipe.sha256(fw_bytes))}):
+            made = recipe.write(self.output / 'made', img, self.sources, self.encoder, tablet_dir) if (self.output / 'made').mkdir() is None else None
+            own = (self.output / 'made' / recipe.OWN).read_bytes()
+            self.assertEqual(made['sources'][recipe.TABLET_SOURCE], recipe.TABLET_BASE)
+            self.assertIn(fw_name, [row['path'] for row in made['files'] if row['source'] == recipe.TABLET_SOURCE])
+            self.assertFalse(any(fw_bytes[at:at + 64] in own for at in range(0, len(fw_bytes) - 64, 64)))
+            self.assertEqual(recipe.rebuild(made, own, recipe.local(made, self.sources, tablet_dir), self.encoder), img)
+            self.assertEqual(recipe.problems(self.output / 'made'), [])
+
 
 if __name__ == '__main__':
     unittest.main()
