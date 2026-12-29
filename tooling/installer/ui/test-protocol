@@ -241,6 +241,40 @@ def main():
     ]
     if kbd_run.returncode or kbd_got != kbd_want:
         sys.exit(f'keyboard walkthrough failed: exit {kbd_run.returncode}\n{kbd_run.stderr}\ngot  {kbd_got}\nwant {kbd_want}')
+    # Physical tablet buttons (Volume Up=115, Volume Down=114, Power=116 with 2 s hold) + USB relative mouse cursor & click.
+    fallback_feed = [
+        first['welcome'],
+        {'btn_ev': [114, 1]}, {'btn_ev': [114, 0]},   # Volume Down -> English button
+        {'btn_ev': [114, 1]}, {'btn_ev': [114, 0]},   # Volume Down -> Restart button
+        {'btn_ev': [115, 1]}, {'btn_ev': [115, 0]},   # Volume Up -> back to English button
+        {'btn_ev': [116, 1]}, {'btn_ev': [116, 0]},   # Power tap -> switch to English (redraws with Start focused)
+        {'btn_ev': [116, 1]}, {'btn_ev': [116, 0]},   # Power tap -> Start -> mode=install
+        first['confirm'],
+        {'btn_ev': [116, 1]}, {'wait': 1000}, {'btn_ev': [116, 0]},   # Power 1 s hold -> does not fire confirm
+        {'btn_ev': [116, 1]}, {'wait': 2200},                         # Power 2.2 s hold -> fires confirm
+        progress, {'btn_ev': [116, 0]},
+        # USB relative mouse: clamp past (-9999, -9999) to (0, 0), then move to layouts Back button at(380, 2055) and click.
+        first['layouts'],
+        {'rel': [-9999, -9999]},
+        {'rel': at(380, 2055)},
+        {'mouse_btn': 1}, {'mouse_btn': 0},
+        # Clamp past (+9999, +9999) to (3199, 2135), then move back to Continue button at(W - 480, 2055) and click.
+        {'rel': [9999, 9999]},
+        {'rel': [at(W - 480, 2055)[0] - 3199, at(W - 480, 2055)[1] - 2135]},
+        {'mouse_btn': 1}, {'mouse_btn': 0},
+    ]
+    fb_run = subprocess.run(command, input='\n'.join(json.dumps(x, ensure_ascii=False) for x in fallback_feed) + '\n',
+                            text=True, capture_output=True)
+    fb_got = [json.loads(line) for line in fb_run.stdout.splitlines()]
+    fb_want = [
+        {'action': 'lang', 'value': 'en'},
+        {'action': 'mode', 'value': 'install'},
+        {'action': 'confirm'},
+        {'action': 'back'},
+        {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN', 'sizes': {'android': 64, 'shared': 4}},
+    ]
+    if fb_run.returncode or fb_got != fb_want:
+        sys.exit(f'button/mouse fallback walkthrough failed: exit {fb_run.returncode}\n{fb_run.stderr}\ngot  {fb_got}\nwant {fb_want}')
     for label in ('重试', '关机', '重启'):   # nothing there may end what the computer does
         check = subprocess.run(command, input=f'{json.dumps(host_busy)}\n{json.dumps({"tap": label})}\n', text=True,
                                capture_output=True)

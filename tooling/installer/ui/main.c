@@ -28,9 +28,11 @@
 #include <sys/stat.h>
 #include <linux/input.h>
 #endif
+#include "input_map.h"
 
 #define SCREEN_W 3200
 #define SCREEN_H 2136
+#define CURSOR_SIZE 28
 
 static int headless;
 static uint32_t fake_ms;
@@ -44,6 +46,12 @@ static uint32_t key_cur;
 static int headless_key_held;
 static uint32_t headless_held_code;
 static lv_indev_t *headless_kbd;
+static btn_state_t headless_btn_st;
+static lv_indev_t *headless_btn;
+static mouse_pos_t mouse_pos;
+static mouse_btn_t headless_mouse_btn;
+static lv_indev_t *headless_mouse;
+static lv_obj_t *mouse_cursor;
 
 static uint32_t tick_ms(void)
 {
@@ -64,6 +72,28 @@ void ui_send(cJSON *msg)
         free(s);
     }
     cJSON_Delete(msg);
+}
+
+static void mouse_sync_cursor(void)
+{
+    if (!mouse_pos.moved || !disp)
+        return;
+    if (!mouse_cursor) {
+        mouse_cursor = lv_obj_create(lv_display_get_layer_sys(disp));
+        lv_obj_remove_style_all(mouse_cursor);
+        lv_obj_set_size(mouse_cursor, CURSOR_SIZE, CURSOR_SIZE);
+        lv_obj_set_style_radius(mouse_cursor, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(mouse_cursor, lv_color_hex(0xF2F4F8), 0);
+        lv_obj_set_style_bg_opa(mouse_cursor, LV_OPA_90, 0);
+        lv_obj_set_style_border_color(mouse_cursor, lv_color_hex(0x0A0B0E), 0);
+        lv_obj_set_style_border_width(mouse_cursor, 4, 0);
+        lv_obj_set_clickable(mouse_cursor, false);
+        lv_obj_set_scrollable(mouse_cursor, false);
+        lv_obj_set_ignore_layout(mouse_cursor, true);
+        lv_obj_set_floating(mouse_cursor, true);
+    }
+    lv_obj_set_pos(mouse_cursor, mouse_pos.x - CURSOR_SIZE / 2, mouse_pos.y - CURSOR_SIZE / 2);
+    lv_obj_set_hidden(mouse_cursor, false);
 }
 
 static void advance(uint32_t ms)
@@ -191,6 +221,19 @@ static int test_line(cJSON *j)
     } else if (cJSON_GetObjectItem(j, "key_up")) {
         headless_key_held = 0;
         advance(40);
+    } else if ((v = cJSON_GetObjectItem(j, "btn_ev")) && cJSON_IsArray(v) && cJSON_GetArraySize(v) == 2) {
+        uint16_t code = (uint16_t)cJSON_GetArrayItem(v, 0)->valueint;
+        int32_t val = cJSON_GetArrayItem(v, 1)->valueint;
+        btn_feed_key(&headless_btn_st, code, val, LV_KEY_PREV, LV_KEY_NEXT, LV_KEY_ENTER);
+        advance(80);
+    } else if ((v = cJSON_GetObjectItem(j, "rel")) && cJSON_IsArray(v) && cJSON_GetArraySize(v) == 2) {
+        mouse_pos_move(&mouse_pos, REL_X, cJSON_GetArrayItem(v, 0)->valueint);
+        mouse_pos_move(&mouse_pos, REL_Y, cJSON_GetArrayItem(v, 1)->valueint);
+        mouse_sync_cursor();
+        advance(80);
+    } else if ((v = cJSON_GetObjectItem(j, "mouse_btn"))) {
+        mouse_btn_feed(&headless_mouse_btn, v->valueint ? 1 : 0);
+        advance(80);
     } else if ((v = cJSON_GetObjectItem(j, "wait"))) {
         advance((uint32_t)v->valueint);
     } else if ((v = cJSON_GetObjectItem(j, "shot"))) {
@@ -254,6 +297,30 @@ static void headless_key_read(lv_indev_t *indev, lv_indev_data_t *data)
     }
 }
 
+static void headless_btn_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    uint32_t k = 0;
+    int pressed = 0, more = 0;
+    (void)indev;
+    btn_pull_key(&headless_btn_st, &k, &pressed, &more, LV_KEY_ENTER);
+    data->key = k;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (more)
+        data->continue_reading = true;
+}
+
+static void headless_mouse_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    int pressed = 0, more = 0;
+    (void)indev;
+    mouse_btn_pull(&headless_mouse_btn, &pressed, &more);
+    data->point.x = mouse_pos.x;
+    data->point.y = mouse_pos.y;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (more)
+        data->continue_reading = true;
+}
+
 #ifdef PIANO_UI_DEVICE
 /* PIANO_UI_TOUCH takes "swap", "flipx" and "flipy" for a touch frame that does not match the
  * panel's scan frame; the shipped kernel already reports in the scan frame. */
@@ -307,8 +374,6 @@ static void touch_scan(lv_timer_t *timer)
         return;
     }
 }
-
-#define EV_TEST_BIT(arr, bit) (((arr)[(bit) / (8 * sizeof(unsigned long))] >> ((bit) % (8 * sizeof(unsigned long)))) & 1UL)
 
 /* LVGL 9.6.1's lv_evdev returns code + 0xFFFF for non-navigation keys, so map Linux EV_KEY codes
  * to ASCII (US QWERTY + Shift + CapsLock) directly for USB and Xiaomi Pogo magnetic keyboards. */
@@ -518,10 +583,10 @@ static void kbd_scan(lv_timer_t *timer)
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0)
             continue;
-        unsigned long keys[(KEY_MAX + 1) / (8 * sizeof(unsigned long)) + 1] = { 0 };
+        unsigned long keys[EV_LONGS(KEY_MAX)] = { 0 };
         int ok = fstat(fd, &st) == 0 &&
                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
-                 EV_TEST_BIT(keys, KEY_A) && EV_TEST_BIT(keys, KEY_ENTER);
+                 input_is_full_kbd(keys);
         if (!ok) {
             close(fd);
             continue;
@@ -539,10 +604,194 @@ static void kbd_scan(lv_timer_t *timer)
     }
 }
 
+/* Physical tablet keys (gpio-keys Volume Up/Down and pm8941_pwrkey Power): Volume navigates focus, Power clicks or holds 2 s. */
+typedef struct {
+    int fd;
+    ino_t ino;
+    lv_indev_t *indev;
+    btn_state_t st;
+} btn_dev_t;
+
+static btn_dev_t btn_devs[32];
+
+static void btn_drop(btn_dev_t *d)
+{
+    if (d->indev) {
+        lv_indev_delete(d->indev);
+        d->indev = NULL;
+    }
+    if (d->fd >= 0) {
+        close(d->fd);
+        d->fd = -1;
+    }
+    d->ino = 0;
+    btn_state_reset(&d->st);
+}
+
+static void btn_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    btn_dev_t *d = lv_indev_get_user_data(indev);
+    if (!d || d->fd < 0) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    struct input_event ev;
+    while (read(d->fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+        if (ev.type == EV_KEY)
+            btn_feed_key(&d->st, ev.code, ev.value, LV_KEY_PREV, LV_KEY_NEXT, LV_KEY_ENTER);
+    }
+    uint32_t k = 0;
+    int pressed = 0, more = 0;
+    btn_pull_key(&d->st, &k, &pressed, &more, LV_KEY_ENTER);
+    data->key = k;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (more)
+        data->continue_reading = true;
+}
+
+static void btn_scan(lv_timer_t *timer)
+{
+    (void)timer;
+    lv_group_t *grp = lv_group_get_default();
+    for (int i = 0; i < 32; i++) {
+        char path[32];
+        struct stat st;
+        btn_dev_t *d = &btn_devs[i];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        if (d->indev) {
+            if (stat(path, &st) == 0 && st.st_ino == d->ino) {
+                if (grp)
+                    lv_indev_set_group(d->indev, grp);
+                continue;
+            }
+            btn_drop(d);
+        }
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long keys[EV_LONGS(KEY_MAX)] = { 0 };
+        int ok = fstat(fd, &st) == 0 &&
+                 ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
+                 input_is_tablet_keys(keys);
+        if (!ok) {
+            close(fd);
+            continue;
+        }
+        d->fd = fd;
+        d->ino = st.st_ino;
+        btn_state_reset(&d->st);
+        d->indev = lv_indev_create();
+        lv_indev_set_type(d->indev, LV_INDEV_TYPE_KEYPAD);
+        lv_indev_set_read_cb(d->indev, btn_read);
+        lv_indev_set_user_data(d->indev, d);
+        lv_indev_set_display(d->indev, disp);
+        if (grp)
+            lv_indev_set_group(d->indev, grp);
+        fprintf(stderr, "btn %s\n", path);
+    }
+}
+
+/* USB mice and relative trackpads (EV_REL REL_X + REL_Y + BTN_LEFT, excluding multitouch panels). */
+typedef struct {
+    int fd;
+    ino_t ino;
+    lv_indev_t *indev;
+    mouse_btn_t btn;
+} mouse_dev_t;
+
+static mouse_dev_t mouse_devs[32];
+
+static void mouse_drop(mouse_dev_t *d)
+{
+    if (d->indev) {
+        lv_indev_delete(d->indev);
+        d->indev = NULL;
+    }
+    if (d->fd >= 0) {
+        close(d->fd);
+        d->fd = -1;
+    }
+    d->ino = 0;
+    mouse_btn_reset(&d->btn);
+}
+
+static void mouse_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    mouse_dev_t *d = lv_indev_get_user_data(indev);
+    if (!d || d->fd < 0) {
+        data->point.x = mouse_pos.x;
+        data->point.y = mouse_pos.y;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    struct input_event ev;
+    uint8_t moved_before = mouse_pos.moved;
+    int32_t x_before = mouse_pos.x, y_before = mouse_pos.y;
+    while (read(d->fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+        if (ev.type == EV_REL && (ev.code == REL_X || ev.code == REL_Y))
+            mouse_pos_move(&mouse_pos, ev.code, ev.value);
+        else if (ev.type == EV_KEY && ev.code == BTN_LEFT)
+            mouse_btn_feed(&d->btn, ev.value);
+    }
+    if (mouse_pos.moved != moved_before || mouse_pos.x != x_before || mouse_pos.y != y_before)
+        mouse_sync_cursor();
+    int pressed = 0, more = 0;
+    mouse_btn_pull(&d->btn, &pressed, &more);
+    data->point.x = mouse_pos.x;
+    data->point.y = mouse_pos.y;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (more)
+        data->continue_reading = true;
+}
+
+static void mouse_scan(lv_timer_t *timer)
+{
+    (void)timer;
+    for (int i = 0; i < 32; i++) {
+        char path[32];
+        struct stat st;
+        mouse_dev_t *d = &mouse_devs[i];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        if (d->indev) {
+            if (stat(path, &st) == 0 && st.st_ino == d->ino)
+                continue;
+            mouse_drop(d);
+        }
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long rel[EV_LONGS(REL_MAX)] = { 0 };
+        unsigned long keys[EV_LONGS(KEY_MAX)] = { 0 };
+        unsigned long abs_bits[EV_LONGS(ABS_MAX)] = { 0 };
+        (void)ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_bits), abs_bits);
+        int ok = fstat(fd, &st) == 0 &&
+                 ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel) >= 0 &&
+                 ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
+                 input_is_rel_mouse(rel, keys, abs_bits);
+        if (!ok) {
+            close(fd);
+            continue;
+        }
+        d->fd = fd;
+        d->ino = st.st_ino;
+        mouse_btn_reset(&d->btn);
+        d->indev = lv_indev_create();
+        lv_indev_set_type(d->indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(d->indev, mouse_read);
+        lv_indev_set_user_data(d->indev, d);
+        lv_indev_set_display(d->indev, disp);
+        fprintf(stderr, "mouse %s\n", path);
+    }
+}
+
 static void device_init(void)
 {
-    for (int i = 0; i < 32; i++)
+    mouse_pos_init(&mouse_pos, SCREEN_W, SCREEN_H);
+    for (int i = 0; i < 32; i++) {
         kbd_devs[i].fd = -1;
+        btn_devs[i].fd = -1;
+        mouse_devs[i].fd = -1;
+    }
     /* Keep fbcon's cursor and messages off the installer. */
     int tty = open("/dev/tty0", O_RDWR | O_CLOEXEC);
     if (tty >= 0)
@@ -562,11 +811,16 @@ static void device_init(void)
     lv_display_set_rotation(disp, rot);
     lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
     lv_timer_ready(lv_timer_create(kbd_scan, 1000, NULL));
+    lv_timer_ready(lv_timer_create(btn_scan, 1000, NULL));
+    lv_timer_ready(lv_timer_create(mouse_scan, 1000, NULL));
 }
 #endif
 
 static void headless_init(void)
 {
+    mouse_pos_init(&mouse_pos, SCREEN_W, SCREEN_H);
+    btn_state_reset(&headless_btn_st);
+    mouse_btn_reset(&headless_mouse_btn);
     disp = lv_display_create(SCREEN_W, SCREEN_H);
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_XRGB8888);
     size_t size = (size_t)SCREEN_W * SCREEN_H * 4;
@@ -581,6 +835,14 @@ static void headless_init(void)
     lv_indev_set_type(headless_kbd, LV_INDEV_TYPE_KEYPAD);
     lv_indev_set_read_cb(headless_kbd, headless_key_read);
     lv_indev_set_display(headless_kbd, disp);
+    headless_btn = lv_indev_create();
+    lv_indev_set_type(headless_btn, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb(headless_btn, headless_btn_read);
+    lv_indev_set_display(headless_btn, disp);
+    headless_mouse = lv_indev_create();
+    lv_indev_set_type(headless_mouse, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(headless_mouse, headless_mouse_read);
+    lv_indev_set_display(headless_mouse, disp);
 }
 
 static void usage(void)
@@ -618,6 +880,8 @@ int main(int argc, char **argv)
         return 1;
     if (headless_kbd && lv_group_get_default())
         lv_indev_set_group(headless_kbd, lv_group_get_default());
+    if (headless_btn && lv_group_get_default())
+        lv_indev_set_group(headless_btn, lv_group_get_default());
 
     fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
     static char buf[1 << 16];
