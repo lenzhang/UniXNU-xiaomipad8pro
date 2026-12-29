@@ -54,6 +54,7 @@ REQUIRED_METALLIBS = tuple(f'metallib/{name}.metallib' for name in (
 SHADER_INPUTS = frozenset(['feeds.toml'])
 CAMERA_INPUTS = frozenset([
     'tooling/camera/extension/package-camera.py',
+    'tooling/camera/extension/camera_icon.py',
     'tooling/camera/extension/PianoCameraExtension.m',
     'tooling/camera/extension/PianoCameraApp.m',
     'tooling/camera/extension/PianoCameraCapture.m',

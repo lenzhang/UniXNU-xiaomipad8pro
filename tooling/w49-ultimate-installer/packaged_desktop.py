@@ -16,6 +16,10 @@ DESKTOP_BUNDLES = {
     "/Applications/PianoTabletSettings.app": "/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings",
     "/Library/PreferencePanes/PianoTablet.prefPane": "/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet",
 }
+REQUIRED_DESKTOP_BUNDLES = frozenset((
+    MONITOR_APP,
+    "/Library/PreferencePanes/PianoTablet.prefPane",
+))
 MACHO_MAGIC = {
     bytes.fromhex(value) for value in (
         "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "bfbafeca"
@@ -115,7 +119,7 @@ def verify_bundles(entries, *, required=False, trusted=None, reseal_monitor=Fals
     for bundle, exe in DESKTOP_BUNDLES.items():
         prefix = bundle + "/"
         members = {dest.removeprefix(prefix): value for dest, value in files.items() if dest.startswith(prefix)}
-        if not members and not required:
+        if not members and (not required or bundle not in REQUIRED_DESKTOP_BUNDLES):
             continue
         for name in (exe.removeprefix(prefix), "Contents/Info.plist", SEAL):
             if name not in members:

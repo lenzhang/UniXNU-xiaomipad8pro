@@ -386,11 +386,11 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|/Applications/RecognizeMe.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoCamera.app/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|/Applications/RecognizeMe.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
-    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app|PianoMonitor.app|RecognizeMe.app|PianoTouchKeyboard.app) return 0 ;; esac
+    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoCamera.app|PianoTabletSettings.app|PianoMonitor.app|RecognizeMe.app|PianoTouchKeyboard.app) return 0 ;; esac
     bd=$(dirname "$bd")
   done
 }
@@ -1392,6 +1392,43 @@ retire_stale_user_app() {
   fi
   say "$user_app: stale per-user copy moved to $backup (revert in $USER_APP_RECEIPT)"
 }
+
+# Clean retired white-icon standalone apps from /Applications on upgrade (v1.1.0: Cover & Power Button lives inside PianoMonitor.app,
+# PianoRemote is held back for redesign, PianoCameraCapture is diagnostic-only), and mark PianoCamera.app (sysextd's container) hidden
+# in Finder so /Applications shows only PianoMonitor.app while sysextd and System Settings keep PianoCamera.app and its AppIcon.icns.
+clean_applications_dir() {
+  local app
+  for app in /Applications/PianoTabletSettings.app /Applications/PianoCameraCapture.app /Applications/PianoRemote.app; do
+    awk -F '\t' -v p="$app/" '!/^#/ && index($9, p) == 1 {found=1} END {exit !found}' "$MANIFEST" && continue
+    [ -e "$R$app" ] || [ -L "$R$app" ] || continue
+    if [ "$MODE" = --check ]; then
+      say "$app: stale retired application bundle still present"
+      FAILED=1
+      continue
+    fi
+    if ! safe_parents "$app"; then
+      say "$app: symbolic link in parent path; stale bundle kept"
+      FAILED=1
+      continue
+    fi
+    if [ -d "$R$app" ] && [ ! -L "$R$app" ]; then
+      rmdir "$R$app/Contents/MacOS" "$R$app/Contents/Resources" "$R$app/Contents/_CodeSignature" \
+            "$R$app/Contents" "$R$app" 2>/dev/null || true
+    fi
+    if [ -e "$R$app" ] || [ -L "$R$app" ]; then
+      aside "$R$app" || { FAILED=1; continue; }
+    else
+      say "$app: retired application bundle directory removed"
+    fi
+  done
+  if [ "$MODE" != --check ] && [ -d "$R/Applications/PianoCamera.app" ] && [ ! -L "$R/Applications/PianoCamera.app" ]; then
+    if safe_parents /Applications/PianoCamera.app; then
+      /usr/bin/chflags -h hidden "$R/Applications/PianoCamera.app" 2>/dev/null || true
+    fi
+  fi
+}
+
+clean_applications_dir
 
 first_login_queued=0
 # A rollback has handed the registrations over already (startup_restore_choices).

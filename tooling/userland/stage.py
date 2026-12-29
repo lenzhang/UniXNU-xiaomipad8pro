@@ -123,7 +123,7 @@ from boot_args import merged_reader_destinations  # noqa: E402
 sys.path.insert(0, str(D / 'tooling/w49-ultimate-installer'))
 from packaged_desktop import AGENT_DIR, MONITOR, MONITOR_APP, desktop_destination, directory_entries, verify_archive, verify_bundles  # noqa: E402
 
-DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-app', 'piano-tablet-settings-pane', 'piano-first-login'))
+DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-pane', 'piano-first-login'))
 FORMAT = 4   # checksum-bound desktop staging sidecar for a packed seed
 SEED_CHARGE_LIMIT = 'off'   # factory preference; the live installer leaves the owner's setting alone
 INSTALLER = D / 'tooling/userland/install.sh'
@@ -177,7 +177,7 @@ MONITOR_RESOURCE = re.compile(
 CAMERA_BUNDLE_FILE = re.compile(
     r'/Applications/(?:PianoCamera|PianoCameraCapture|PianoMonitor)\.app/Contents/'
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
-    r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|_CodeSignature/CodeResources)')
+    r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|Resources/[A-Za-z0-9_+-][A-Za-z0-9._+-]*|_CodeSignature/CodeResources)')
 # RecognizeMe-piano ("Face ID", docs/userland.md): an owner's separately built add-on, GPL-3.0-only with non-commercial models. Its files
 # are never in this repository; --recognizeme-dir (PIANO_RECOGNIZEME_DIR) names a local build outside it (add_recognizeme).
 RECOGNIZEME_UNIT = 'recognizeme'
@@ -202,6 +202,9 @@ STARTUP_SUPERSEDED_UNITS = frozenset(('piano-system-support', 'piano-session-sup
                                       'piano-login-front', 'piano-aerial-idle-still', 'piano-slim-session'))
 # The Bluetooth runtime of earlier kits: the installed bluetoothd replaces it, and its receipt never brings it back.
 RETIRED_BT = 'piano-bluetooth-path1'
+# White-icon /Applications standalone apps retired in v1.1.0 (Cover & Power Button integrated into PianoMonitor.app; PianoRemote
+# held back for redesign; PianoCameraCapture diagnostic bundle dropped from /Applications).
+RETIRED_DESKTOP_UNITS = frozenset(('piano-tablet-settings-app', 'piano-remote-app'))
 # macOS records every plist here and announces it (Background Task Management): with PianoHelper no kit of ours has one.
 OWN_LIBRARY_JOB = re.compile(r'/Library/Launch(?:Daemons|Agents)/com\.unixnu\.piano[a-z0-9.-]*\.plist')
 
@@ -574,8 +577,8 @@ def add_camera_package(plan):
     if not package.is_relative_to(D / 'out'):
         raise SystemExit('PIANO_CAMERA_PACKAGE must be built under this worktree’s out/')
     apps = (plan.get('camera') or {}).get('apps')
-    if apps != ['PianoCamera.app', 'PianoCameraCapture.app']:
-        raise SystemExit('The camera package needs both app bundles in the manifest')
+    if apps not in (['PianoCamera.app'], ['PianoCamera.app', 'PianoCameraCapture.app']):
+        raise SystemExit('The camera package apps list in the manifest must be ["PianoCamera.app"] (or include "PianoCameraCapture.app")')
     verify = ['python3', '-I', str(D / 'tooling/camera/extension/package-camera.py'), str(package), '--verify']
     try:
         declared = json.loads((package / 'cdhashes.json').read_text())
@@ -587,6 +590,7 @@ def add_camera_package(plan):
     sh(verify, timeout=60, check=True)
     record = json.loads((package / 'cdhashes.json').read_text())
     hashes = {f['path']: f['cdhash'] for f in record['executables']}
+    expected_hashes = {p for p in hashes if any(p.startswith(app + '/') for app in apps)}
     unit = {'name': 'piano-camera-apps', 'about': 'signed Piano camera publisher and AVFoundation client',
             'on': True, 'default_on': True, 'planned': False, 'files': []}
     problems = []
@@ -614,7 +618,7 @@ def add_camera_package(plan):
             if inside in hashes:
                 found.add(inside)
             unit['files'].append(file)
-    if problems or found != set(hashes):
+    if problems or found != expected_hashes:
         raise SystemExit('Camera bundle layout:\n  ' + '\n  '.join(problems))
     plan['units'].append(unit)
     if os.environ.get('PIANO_CAMERA_APPROVAL'):
@@ -940,7 +944,9 @@ def carry_units(a, plan, built):
             problems.append(f'--drop {name}: not installed in the carried staging')
         elif name in names:
             problems.append(f'--drop {name}: the plan has it (use --exclude {name} to leave it out)')
-    superseded = {RETIRED_BT} | (STARTUP_SUPERSEDED_UNITS if STARTUP_UNIT in names else set())
+    superseded = ({RETIRED_BT}
+                  | (STARTUP_SUPERSEDED_UNITS if STARTUP_UNIT in names else set())
+                  | ((RETIRED_DESKTOP_UNITS - set(a.carry_unit)) if 'piano-monitor-app' in names else set()))
     report['dropped'].extend(sorted(superseded.intersection(installed) - names - set(a.drop)))
     pruned = [n for n in installed if n not in names and n not in report['carried'] and n not in report['dropped']]
     if pruned:
@@ -969,10 +975,14 @@ def carry_units(a, plan, built):
     for d in extra.values():
         if d.casefold() not in installed_dests:
             problems.append(f'--carry-dest {d}: no installed row has this destination')
+    camera_apps = set((plan.get('camera') or {}).get('apps') or ('PianoCamera.app', 'PianoCameraCapture.app'))
     out = []
     for unit, kind, on, mode, user, group, digest, staged, dest, label in rows:
         if unit == RETIRED_BT or (STARTUP_UNIT in names and announced_job(dest)):
             continue   # an earlier layout's startup job (a loose overlay copy): its task is a row of tasks.h
+        if unit == 'piano-camera-apps' and dest.startswith('/Applications/PianoCameraCapture.app/') and \
+                'PianoCameraCapture.app' not in camera_apps and dest.casefold() not in extra:
+            continue   # v1.1.0 retires diagnostic PianoCameraCapture.app from /Applications
         loose = (keep_loose and kind == 'agent' and staged == 'files/pad-install' + dest and dest.startswith('/Library/LaunchAgents/')
                  and dest.rpartition('/')[2] in bundled)
         if unit not in report['carried'] and dest.casefold() not in extra and not loose:
@@ -1826,12 +1836,16 @@ def seed_ownership(raw, mount, *, camera, plists=(), directories=()):
                 if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
                     raise SystemExit('desktop seed bootstrap directory must be owned by root and writable only by root')
         if camera:
-            paths = [mount / p for p in ('Library/SystemExtensions', 'Applications/PianoCamera.app',
-                                         'Applications/PianoCameraCapture.app')]
+            paths = [mount / 'Library/SystemExtensions',
+                     *(mount / p for p in ('Applications/PianoCamera.app', 'Applications/PianoCameraCapture.app')
+                       if (mount / p).exists())]
             # /Applications can also be newly created on a sparse Data seed.
             sh(['sudo', '-n', 'chown', '0:0', str(mount / 'Applications')], timeout=60, check=True)
             sh(['sudo', '-n', 'chown', '-R', '0:0', *map(str, paths)], timeout=60, check=True)
             sh(['sudo', '-n', 'xattr', '-cr', *map(str, paths)], timeout=60, check=True)
+            if (mount / 'Applications/PianoCamera.app').is_dir():
+                sh(['sudo', '-n', '/usr/bin/chflags', '-h', 'hidden', str(mount / 'Applications/PianoCamera.app')],
+                   timeout=60, check=True)
             for root in paths:
                 for path in (root, *root.rglob('*')):
                     st = path.lstat()

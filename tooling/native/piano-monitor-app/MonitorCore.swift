@@ -441,11 +441,14 @@ final class MonitorModel {
   var labelText: String { label.text }
   private(set) var sample = Sample()
   private(set) var history: [HistoryPoint] = []
-  private(set) var chargeLimit = false
-  private(set) var chargeLimitAvailable = false
+  private(set) var powerSettings = PowerSettingsSnapshot()
+  var chargeLimit: Bool { powerSettings.chargeLimit }
+  var chargeLimitAvailable: Bool { powerSettings.ok }
 
   private let defaults: UserDefaults
   private let readSample: () -> Sample
+  private let readSettings: () -> PowerSettingsSnapshot
+  private let writeSetting: (String, String) -> PowerSettingsSnapshot
   @ObservationIgnored private var closedInterval: TimeInterval
   @ObservationIgnored var onSample: (() -> Void)?
 
@@ -461,10 +464,14 @@ final class MonitorModel {
   var samplingInterval: TimeInterval? { timer?.timeInterval }
 
   init(defaults: UserDefaults = .standard, readSample: @escaping () -> Sample = MonitorRead.sample,
+       readSettings: @escaping () -> PowerSettingsSnapshot = BootFlagClient.readPowerSettings,
+       writeSetting: @escaping (String, String) -> PowerSettingsSnapshot = BootFlagClient.setPowerSetting,
        session: MonitorSession = .current, workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
        lockNotifications: NotificationCenter = DistributedNotificationCenter.default()) {
     self.defaults = defaults
     self.readSample = readSample
+    self.readSettings = readSettings
+    self.writeSetting = writeSetting
     self.session = session
     let configured = defaults.double(forKey: "closedPollIntervalSeconds")
     closedInterval = configured.isFinite && configured >= 1 ? configured : 5
@@ -527,15 +534,37 @@ final class MonitorModel {
     }
   }
 
+  func refreshPowerSettings() {
+    powerSettings = readSettings()
+  }
+
   func refreshChargeLimit() {
-    let c = BootFlagClient.readChargeLimit()
-    chargeLimitAvailable = c.ok
-    if c.ok { chargeLimit = c.on }
+    refreshPowerSettings()
   }
 
   func setChargeLimit(_ on: Bool) {
-    let r = BootFlagClient.setChargeLimit(on)
-    if r.ok { chargeLimit = on }
+    applyPowerSetting(key: "ChargeLimit", value: on ? "on" : "off")
+  }
+
+  func setLidSleepOnBattery(_ sleepOnBattery: Bool) {
+    applyPowerSetting(key: "LidCloseOnBattery", value: sleepOnBattery ? "sleep" : "displayOff")
+  }
+
+  func setPowerKeyDisplayOff(_ displayOff: Bool) {
+    applyPowerSetting(key: "PowerKeyShortPress", value: displayOff ? "displayOff" : "sleep")
+  }
+
+  func setAutoBrightness(_ enabled: Bool) {
+    applyPowerSetting(key: "AutomaticBrightness", value: enabled ? "on" : "off")
+  }
+
+  private func applyPowerSetting(key: String, value: String) {
+    let reply = writeSetting(key, value)
+    if reply.ok {
+      powerSettings = reply
+    } else {
+      powerSettings.error = reply.error.isEmpty ? "请求未完成" : reply.error
+    }
   }
 
   private func tick() {
@@ -558,6 +587,19 @@ final class MonitorModel {
 }
 
 /* ---- the OS switch's boot flag (firmware/selector/bootflag.h) through the piano-power-settings daemon ---- */
+
+struct PowerSettingsSnapshot: Equatable, Sendable {
+  var ok = false
+  var error = ""
+  var kernelOk = false
+  var lidSleepOnBattery = true
+  var powerKeyDisplayOff = true
+  var autoBrightness = true
+  var chargeLimit = false
+  var backlightRequested: Int = -1
+  var displayOffRequests: UInt64 = 0
+  var displayOffServed: Int64 = -1
+}
 
 struct BootFlagReply {
   var ok = false
@@ -597,42 +639,74 @@ enum BootFlagClient {
 
   static func update() -> BootFlagReply { request(op: "update", value: nil) }   // piano-update install, as root
 
-  static func readChargeLimit() -> (ok: Bool, on: Bool) {
+  static func parsePowerSettings(_ a: xpc_object_t) -> PowerSettingsSnapshot {
+    var s = PowerSettingsSnapshot()
+    if xpc_get_type(a) == XPC_TYPE_DICTIONARY {
+      s.ok = xpc_dictionary_get_bool(a, "ok")
+      if let e = xpc_dictionary_get_string(a, "error") { s.error = String(cString: e) }
+      if s.ok {
+        s.kernelOk = xpc_dictionary_get_bool(a, "kernel")
+        if let v = xpc_dictionary_get_string(a, "LidCloseOnBattery") {
+          s.lidSleepOnBattery = String(cString: v) != "displayOff"
+        }
+        if let v = xpc_dictionary_get_string(a, "PowerKeyShortPress") {
+          s.powerKeyDisplayOff = String(cString: v) != "sleep"
+        }
+        if let v = xpc_dictionary_get_string(a, "AutomaticBrightness") {
+          s.autoBrightness = String(cString: v) != "off"
+        }
+        if let v = xpc_dictionary_get_string(a, "ChargeLimit") {
+          s.chargeLimit = String(cString: v) == "on"
+        }
+        s.backlightRequested = xpc_dictionary_get_value(a, "backlight") != nil
+          ? Int(xpc_dictionary_get_int64(a, "backlight")) : -1
+        s.displayOffRequests = xpc_dictionary_get_uint64(a, "requests")
+        s.displayOffServed = xpc_dictionary_get_int64(a, "served")
+      }
+    } else if xpc_get_type(a) == XPC_TYPE_ERROR {
+      s.ok = false
+      s.error = a === XPC_ERROR_CONNECTION_INVALID
+        ? "piano-power-settings 未运行" : "piano-power-settings 未响应"
+    } else {
+      s.error = "piano-power-settings 未响应"
+    }
+    return s
+  }
+
+  static func readPowerSettings() -> PowerSettingsSnapshot {
     let c = xpc_connection_create_mach_service(service, nil, 0)
     xpc_connection_set_event_handler(c) { _ in }
     xpc_connection_resume(c)
     let m = xpc_dictionary_create(nil, nil, 0)
     xpc_dictionary_set_string(m, "op", "get")
     let a = xpc_connection_send_message_with_reply_sync(c, m)
-    var ok = false, on = false
-    if xpc_get_type(a) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(a, "ok") {
-      if let v = xpc_dictionary_get_string(a, "ChargeLimit") {
-        ok = true
-        on = String(cString: v) == "on"
-      }
-    }
+    let s = parsePowerSettings(a)
     xpc_connection_cancel(c)
-    return (ok, on)
+    return s
   }
 
-  static func setChargeLimit(_ on: Bool) -> (ok: Bool, error: String) {
+  static func setPowerSetting(key: String, value: String) -> PowerSettingsSnapshot {
     let c = xpc_connection_create_mach_service(service, nil, 0)
     xpc_connection_set_event_handler(c) { _ in }
     xpc_connection_resume(c)
     let m = xpc_dictionary_create(nil, nil, 0)
     xpc_dictionary_set_string(m, "op", "set")
-    xpc_dictionary_set_string(m, "key", "ChargeLimit")
-    xpc_dictionary_set_string(m, "value", on ? "on" : "off")
+    xpc_dictionary_set_string(m, "key", key)
+    xpc_dictionary_set_string(m, "value", value)
     let a = xpc_connection_send_message_with_reply_sync(c, m)
-    var ok = false, err = ""
-    if xpc_get_type(a) == XPC_TYPE_DICTIONARY {
-      ok = xpc_dictionary_get_bool(a, "ok")
-      if let e = xpc_dictionary_get_string(a, "error") { err = String(cString: e) }
-    } else {
-      err = "daemon did not answer"
-    }
+    let s = parsePowerSettings(a)
     xpc_connection_cancel(c)
-    return (ok, err)
+    return s
+  }
+
+  static func readChargeLimit() -> (ok: Bool, on: Bool) {
+    let s = readPowerSettings()
+    return (s.ok, s.chargeLimit)
+  }
+
+  static func setChargeLimit(_ on: Bool) -> (ok: Bool, error: String) {
+    let s = setPowerSetting(key: "ChargeLimit", value: on ? "on" : "off")
+    return (s.ok, s.error)
   }
 
   // the restart goes through the root daemon: /sbin/shutdown -r now as a user exits 1 (owner 2026-12-13, "shutdown status 1")

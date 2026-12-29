@@ -84,6 +84,29 @@ static void drawersAndRedaction(void) {
     assert(((NSView *)[c valueForKey:@"alertBanner"]).hidden);
     assert(!((NSView *)[c valueForKey:@"brandFooter"]).hidden);
 
+    // Cover & Power Button card shows when ErhaiFlagPanelPower is on, and reflects live state & selection updates.
+    ErhaiPanelModel *pm = [ErhaiPanelModel new];
+    pm.deviceName = pm.macOSLabel = @"Piano";
+    pm.deviceSymbol = @"ipad.landscape";
+    pm.platformVersion = @"1.1.0";
+    pm.clusterNames = @[];
+    pm.controls = @[];
+    ErhaiPrefStore *powerPrefs = [[ErhaiPrefStore alloc] initWithProfileDefaults:@{@"ShowPanelPower": @YES}];
+    ErhaiStatusPopoverController *pc = [[ErhaiStatusPopoverController alloc] initWithModel:pm store:powerPrefs];
+    [pc loadView];
+    NSView *policyCard = [pc valueForKey:@"tabletPolicyCard"];
+    assert(!policyCard.hidden && NSHeight(policyCard.frame) == 170.0);
+    PianoLiveState *ls = [PianoLiveState new];
+    ls.powerSettingsAvailable = YES;
+    ls.powerSettingsKernelOk = YES;
+    ls.lidSleepOnBattery = NO;
+    ls.powerKeyDisplayOff = YES;
+    ls.autoBrightnessOn = NO;
+    [pc updatePianoState:ls];
+    NSTextField *lidDesc = [pc valueForKey:@"lidDescLabel"];
+    NSTextField *keyDesc = [pc valueForKey:@"keyDescLabel"];
+    assert(lidDesc.stringValue.length > 0 && keyDesc.stringValue.length > 0);
+
     NSString *ip4 = [NSString stringWithFormat:@"%u.%u.%u.%u", 192u, 168u, 1u, 42u];
     NSString *ip6 = [NSString stringWithFormat:@"%@::%@", @"fe80", @"1a2b:3c4d:5e6f:7890"];
     NSString *home = [NSString stringWithFormat:@"/%@/%@", @"Users", @"testperson"];

@@ -106,7 +106,7 @@ class DesktopBundleTests(unittest.TestCase):
     def test_desktop_preflight_rejects_missing_required_rows(self):
         self.verify()
         for dest in (MONITOR, MONITOR_APP + "/Contents/Info.plist", MONITOR_APP + "/" + SEAL,
-                     DESKTOP_BUNDLES["/Applications/PianoTabletSettings.app"]):
+                     DESKTOP_BUNDLES["/Library/PreferencePanes/PianoTablet.prefPane"]):
             with self.subTest(dest=dest):
                 row = self.entries.pop(dest)
                 with self.assertRaisesRegex(ValueError, "Desktop userland is missing"):

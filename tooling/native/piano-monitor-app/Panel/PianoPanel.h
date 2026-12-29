@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <AppKit/AppKit.h>
+#include <notify.h>
 #import "BootSwitch.h"
 #import "../../piano-power-settings/PowerSettingsModel.h"
 #import "StatusPopoverView.h"
@@ -14,6 +15,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)checkMaintUpgradeReadyWithBatteryPercent:(int)percent hasBattery:(BOOL)hasBattery onAC:(BOOL)onAC;
 - (nullable NSString *)performMaintUpgrade;
 - (void)setChargeLimit:(BOOL)enabled;
+- (void)setLidSleepOnBattery:(BOOL)sleepOnBattery;
+- (void)setPowerKeyDisplayOff:(BOOL)displayOff;
+- (void)setAutoBrightness:(BOOL)enabled;
 - (void)setTorchLevel:(int)milliamps;
 - (void)refreshPianoExtras;
 // "Restart and Update": the hosted button asks through the request; the reply's error is nil when the tablet restarts.

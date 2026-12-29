@@ -251,6 +251,10 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     if (self) {
         _clusterSummaries = @[];
         _torchLevelMa = 0;
+        _lidSleepOnBattery = YES;
+        _powerKeyDisplayOff = YES;
+        _autoBrightnessOn = YES;
+        _backlightRequested = -1;
     }
     return self;
 }
@@ -1056,6 +1060,24 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     NSTextField *_perfGpuLabel;
     NSTextField *_perfDisplayLabel;
 
+    // Card 3: Cover & Power Button (integrated tablet policy controls)
+    ErhaiBentoCardView *_tabletPolicyCard;
+    NSImageView *_policySymbolView;
+    NSTextField *_policyTitleLabel;
+    ErhaiPillView *_policyBadgePill;
+    NSTextField *_lidTitleLabel;
+    ErhaiPillView *_lidSleepBtn;
+    ErhaiPillView *_lidScreenOffBtn;
+    NSTextField *_lidDescLabel;
+    NSTextField *_keyTitleLabel;
+    ErhaiPillView *_keyLockBtn;
+    ErhaiPillView *_keySleepBtn;
+    NSTextField *_keyDescLabel;
+    ErhaiPillView *_lockPrefsBtn;
+    NSTextField *_brightTitleLabel;
+    ErhaiPillView *_brightAutoBtn;
+    ErhaiPillView *_brightManualBtn;
+
     // Boot & Online Upgrade strip
     ErhaiBentoCardView *_switchCard;
     NSTextField *_bootTitleLabel;
@@ -1154,6 +1176,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     [self syncBootButtons];
     [self refreshVersionPill];
     [self refreshQuickTiles];
+    [self refreshTabletPolicyCard];
     [self refreshPacksDrawer];
     [self updateControls];
 
@@ -1354,6 +1377,9 @@ static const ErhaiFlagBox kPanelBoxes[] = {
                                  NSTextAlignmentRight, NSMakeRect(kInnerWidth - kInset - colW + 4.0, 34.0, colW - 4.0, 16.0));
     [_dashboardGroup addSubview:_perfCard];
 
+    // Card 3: Cover & Power Button (integrated tablet scenario settings)
+    [self buildTabletPolicyCard];
+
     // Next Boot strip: HyperOS | Ubuntu | Install & Update
     _switchCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
     _bootTitleLabel = addLabel(_switchCard, textFont(10.5, NSFontWeightSemibold), [NSColor secondaryLabelColor],
@@ -1419,6 +1445,106 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     [self buildPacksDrawer];
     [self buildTelemetryDrawer];
     [self buildBrandSection];
+}
+
+- (void)buildTabletPolicyCard {
+    __weak typeof(self) weakSelf = self;
+    _tabletPolicyCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _policySymbolView = makeSymbolView(@"keyboard", 12.5, [NSColor controlAccentColor]);
+    _policySymbolView.frame = NSMakeRect(kInset, 10.0, 16.0, 16.0);
+    [_tabletPolicyCard addSubview:_policySymbolView];
+
+    _policyTitleLabel = addLabel(_tabletPolicyCard, textFont(11.0, NSFontWeightSemibold), [NSColor secondaryLabelColor],
+                                 NSTextAlignmentLeft, NSMakeRect(32.0, 10.0, 150.0, 16.0));
+    _policyTitleLabel.stringValue = L(@"cc.policy.title");
+
+    _policyBadgePill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleGreenSoft];
+    [_tabletPolicyCard addSubview:_policyBadgePill];
+
+    CGFloat contentW = kInnerWidth - 2 * kInset;
+    CGFloat segX = 104.0;
+    CGFloat segW = floor((kInnerWidth - kInset - segX - 6.0) / 2.0);
+    CGFloat seg2W = kInnerWidth - kInset - segX - segW - 6.0;
+
+    // Row 1: Cover close action on battery (Clamshell on AC + external display stays automatic)
+    _lidTitleLabel = addLabel(_tabletPolicyCard, textFont(11.5, NSFontWeightMedium), [NSColor labelColor],
+                              NSTextAlignmentLeft, NSMakeRect(kInset, 36.0, segX - kInset - 4.0, 16.0));
+    _lidTitleLabel.stringValue = L(@"cc.policy.lid");
+
+    _lidSleepBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSolid];
+    _lidSleepBtn.symbolName = @"moon.zzz.fill";
+    _lidSleepBtn.text = L(@"cc.policy.lidSleep");
+    _lidSleepBtn.frame = NSMakeRect(segX, 32.0, segW, 24.0);
+    _lidSleepBtn.onAction = ^{ [weakSelf selectLidSleepOnBattery:YES]; };
+    [_tabletPolicyCard addSubview:_lidSleepBtn];
+
+    _lidScreenOffBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleNeutral];
+    _lidScreenOffBtn.symbolName = @"display";
+    _lidScreenOffBtn.text = L(@"cc.policy.lidScreenOff");
+    _lidScreenOffBtn.frame = NSMakeRect(segX + segW + 6.0, 32.0, seg2W, 24.0);
+    _lidScreenOffBtn.onAction = ^{ [weakSelf selectLidSleepOnBattery:NO]; };
+    [_tabletPolicyCard addSubview:_lidScreenOffBtn];
+
+    _lidDescLabel = addLabel(_tabletPolicyCard, captionFont(), [NSColor secondaryLabelColor],
+                             NSTextAlignmentLeft, NSMakeRect(kInset, 59.0, contentW, 14.0));
+
+    [_tabletPolicyCard addSubview:[[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(kInset, 78.0, contentW, 1.0)]];
+
+    // Row 2: Power key short press (screen off & lock with 3s wake anti-mistouch vs immediate sleep)
+    _keyTitleLabel = addLabel(_tabletPolicyCard, textFont(11.5, NSFontWeightMedium), [NSColor labelColor],
+                              NSTextAlignmentLeft, NSMakeRect(kInset, 88.0, segX - kInset - 4.0, 16.0));
+    _keyTitleLabel.stringValue = L(@"cc.policy.powerKey");
+
+    _keyLockBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSolid];
+    _keyLockBtn.symbolName = @"lock.fill";
+    _keyLockBtn.text = L(@"cc.policy.keyLock");
+    _keyLockBtn.frame = NSMakeRect(segX, 84.0, segW, 24.0);
+    _keyLockBtn.onAction = ^{ [weakSelf selectPowerKeyDisplayOff:YES]; };
+    [_tabletPolicyCard addSubview:_keyLockBtn];
+
+    _keySleepBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleNeutral];
+    _keySleepBtn.symbolName = @"moon.fill";
+    _keySleepBtn.text = L(@"cc.policy.keySleep");
+    _keySleepBtn.frame = NSMakeRect(segX + segW + 6.0, 84.0, seg2W, 24.0);
+    _keySleepBtn.onAction = ^{ [weakSelf selectPowerKeyDisplayOff:NO]; };
+    [_tabletPolicyCard addSubview:_keySleepBtn];
+
+    _keyDescLabel = addLabel(_tabletPolicyCard, captionFont(), [NSColor secondaryLabelColor],
+                             NSTextAlignmentLeft, NSMakeRect(kInset, 111.0, contentW - 70.0, 14.0));
+
+    _lockPrefsBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
+    _lockPrefsBtn.text = L(@"cc.policy.lockPrefs");
+    _lockPrefsBtn.onAction = ^{
+        ErhaiStatusPopoverController *s = weakSelf;
+        if (!s) return;
+        if ([s.delegate respondsToSelector:@selector(popoverRequestOpenLockScreenSettings)]) {
+            [s.delegate popoverRequestOpenLockScreenSettings];
+        }
+    };
+    [_tabletPolicyCard addSubview:_lockPrefsBtn];
+
+    [_tabletPolicyCard addSubview:[[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(kInset, 130.0, contentW, 1.0)]];
+
+    // Row 3: Ambient light automatic brightness (replaces standalone PianoTabletSettings brightness group)
+    _brightTitleLabel = addLabel(_tabletPolicyCard, textFont(11.5, NSFontWeightMedium), [NSColor labelColor],
+                                 NSTextAlignmentLeft, NSMakeRect(kInset, 140.0, segX - kInset - 4.0, 16.0));
+    _brightTitleLabel.stringValue = L(@"cc.policy.brightness");
+
+    _brightAutoBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSolid];
+    _brightAutoBtn.symbolName = @"sun.max.fill";
+    _brightAutoBtn.text = L(@"cc.policy.brightAuto");
+    _brightAutoBtn.frame = NSMakeRect(segX, 136.0, segW, 24.0);
+    _brightAutoBtn.onAction = ^{ [weakSelf selectAutoBrightness:YES]; };
+    [_tabletPolicyCard addSubview:_brightAutoBtn];
+
+    _brightManualBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleNeutral];
+    _brightManualBtn.symbolName = @"slider.horizontal.3";
+    _brightManualBtn.text = L(@"cc.policy.brightManual");
+    _brightManualBtn.frame = NSMakeRect(segX + segW + 6.0, 136.0, seg2W, 24.0);
+    _brightManualBtn.onAction = ^{ [weakSelf selectAutoBrightness:NO]; };
+    [_tabletPolicyCard addSubview:_brightManualBtn];
+
+    [_dashboardGroup addSubview:_tabletPolicyCard];
 }
 
 - (void)buildPacksDrawer {
@@ -1719,6 +1845,36 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     }
 }
 
+- (void)selectLidSleepOnBattery:(BOOL)sleepOnBattery {
+    if (!_piano.powerSettingsAvailable) return;
+    _piano.lidSleepOnBattery = sleepOnBattery;
+    _piano.powerSettingsError = nil;
+    [self refreshTabletPolicyCard];
+    if ([self.delegate respondsToSelector:@selector(popoverRequestSetLidSleepOnBattery:)]) {
+        [self.delegate popoverRequestSetLidSleepOnBattery:sleepOnBattery];
+    }
+}
+
+- (void)selectPowerKeyDisplayOff:(BOOL)displayOff {
+    if (!_piano.powerSettingsAvailable) return;
+    _piano.powerKeyDisplayOff = displayOff;
+    _piano.powerSettingsError = nil;
+    [self refreshTabletPolicyCard];
+    if ([self.delegate respondsToSelector:@selector(popoverRequestSetPowerKeyDisplayOff:)]) {
+        [self.delegate popoverRequestSetPowerKeyDisplayOff:displayOff];
+    }
+}
+
+- (void)selectAutoBrightness:(BOOL)enabled {
+    if (!_piano.powerSettingsAvailable) return;
+    _piano.autoBrightnessOn = enabled;
+    _piano.powerSettingsError = nil;
+    [self refreshTabletPolicyCard];
+    if ([self.delegate respondsToSelector:@selector(popoverRequestSetAutoBrightness:)]) {
+        [self.delegate popoverRequestSetAutoBrightness:enabled];
+    }
+}
+
 - (void)triggerBootID:(NSString *)identifier {
     for (ErhaiBootTarget *target in _bootTargets) {
         if ([target.identifier isEqualToString:identifier]) {
@@ -1773,6 +1929,12 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     if (_piano.directMetalDetail) [buf appendFormat:@"DirectMetal: %@\n", _piano.directMetalDetail];
     if (_piano.directInferDetail) [buf appendFormat:@"DirectInfer: %@\n", _piano.directInferDetail];
     if (_piano.keyboardLinkFailed) [buf appendString:@"KeyboardLink: FAILED\n"];
+    if (_piano.powerSettingsAvailable) {
+        [buf appendFormat:@"TabletPolicy: LidBattery=%@ PowerKey=%@ AutoBrightness=%@\n",
+         _piano.lidSleepOnBattery ? @"sleep" : @"displayOff",
+         _piano.powerKeyDisplayOff ? @"displayOff" : @"sleep",
+         _piano.autoBrightnessOn ? @"on" : @"off"];
+    }
     if (_piano.policyText.length) [buf appendFormat:@"Policy: %@\n", _piano.policyText];
 
     NSString *redacted = ErhaiRedactDiagnostics(buf);
@@ -1972,6 +2134,19 @@ static CGFloat layoutHosted(NSView *view) {
     return 58.0;
 }
 
+- (CGFloat)layoutTabletPolicyCard {
+    if (!_store.prefs.flags[ErhaiFlagPanelPower]) return 0.0;
+    CGFloat right = kInnerWidth - kInset;
+    CGFloat badgeW = MAX(56.0, MIN(_policyBadgePill.fittedWidth, 118.0));
+    _policyBadgePill.frame = NSMakeRect(right - badgeW, 8.0, badgeW, 20.0);
+    _policyTitleLabel.frame = NSMakeRect(32.0, 10.0, NSMinX(_policyBadgePill.frame) - 38.0, 16.0);
+
+    CGFloat lockW = MAX(58.0, MIN(_lockPrefsBtn.fittedWidth, 92.0));
+    _lockPrefsBtn.frame = NSMakeRect(right - lockW, 109.0, lockW, 17.0);
+    _keyDescLabel.frame = NSMakeRect(kInset, 111.0, MAX(60.0, NSMinX(_lockPrefsBtn.frame) - kInset - 6.0), 14.0);
+    return 170.0;
+}
+
 - (CGFloat)layoutBootStrip {
     BOOL pending = _pendingText.length > 0;
     CGFloat width = kInnerWidth - 2 * kInset;
@@ -2061,6 +2236,7 @@ static CGFloat layoutHosted(NSView *view) {
         _torchBar,
         _powerCard,
         _perfCard,
+        _tabletPolicyCard,
         _switchCard,
         _actionsCard,
         _drawerToggleRow,
@@ -2076,6 +2252,7 @@ static CGFloat layoutHosted(NSView *view) {
         showTorchBar ? kTorchBarHeight : 0.0,
         [self layoutPowerCard],
         [self layoutPerfCard],
+        [self layoutTabletPolicyCard],
         [self layoutBootStrip],
         layoutHosted(_actionsView),
         kDrawerToggleHeight,
@@ -2162,6 +2339,50 @@ static CGFloat layoutHosted(NSView *view) {
     _awakeTile.subText = L(awakeOn ? @"cc.tile.awakeOn" : @"cc.tile.awakeOff");
 }
 
+- (void)refreshTabletPolicyCard {
+    BOOL ready = _piano.powerSettingsAvailable;
+    BOOL lidSleep = _piano.lidSleepOnBattery;
+    BOOL keyLock = _piano.powerKeyDisplayOff;
+    BOOL autoBright = _piano.autoBrightnessOn;
+
+    if (!ready) {
+        _policyBadgePill.text = L(@"cc.policy.offline");
+        _policyBadgePill.style = ErhaiPillStylePlain;
+    } else if (_piano.powerSettingsError.length > 0) {
+        _policyBadgePill.text = L(@"cc.policy.error");
+        _policyBadgePill.style = ErhaiPillStyleRedSoft;
+    } else if (!_piano.powerSettingsKernelOk) {
+        _policyBadgePill.text = L(@"cc.policy.saved");
+        _policyBadgePill.style = ErhaiPillStyleAmberSoft;
+    } else {
+        _policyBadgePill.text = L(@"cc.policy.active");
+        _policyBadgePill.style = ErhaiPillStyleGreenSoft;
+    }
+
+    _lidSleepBtn.enabled = ready;
+    _lidScreenOffBtn.enabled = ready;
+    _lidSleepBtn.style = lidSleep ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+    _lidScreenOffBtn.style = !lidSleep ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+    if (_piano.powerSettingsError.length > 0) {
+        setText(_lidDescLabel, _piano.powerSettingsError);
+        _lidDescLabel.textColor = softRedFg();
+    } else {
+        setText(_lidDescLabel, L(lidSleep ? @"cc.policy.lidSleepDesc" : @"cc.policy.lidScreenOffDesc"));
+        _lidDescLabel.textColor = [NSColor secondaryLabelColor];
+    }
+
+    _keyLockBtn.enabled = ready;
+    _keySleepBtn.enabled = ready;
+    _keyLockBtn.style = keyLock ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+    _keySleepBtn.style = !keyLock ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+    setText(_keyDescLabel, L(keyLock ? @"cc.policy.keyLockDesc" : @"cc.policy.keySleepDesc"));
+
+    _brightAutoBtn.enabled = ready;
+    _brightManualBtn.enabled = ready;
+    _brightAutoBtn.style = autoBright ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+    _brightManualBtn.style = !autoBright ? ErhaiPillStyleAccentSolid : ErhaiPillStyleNeutral;
+}
+
 - (void)refreshPacksDrawer {
     BOOL hasNew = [self hasPlatformUpdate];
     NSString *curVer = ErhaiVersionLabel(_model.platformVersion, nil);
@@ -2230,6 +2451,7 @@ static CGFloat layoutHosted(NSView *view) {
     _piano = state ?: [PianoLiveState new];
     if (!self.isViewLoaded) return;
     [self refreshQuickTiles];
+    [self refreshTabletPolicyCard];
     [self refreshVersionPill];
     [self refreshPacksDrawer];
     [self relayout];

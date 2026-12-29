@@ -223,6 +223,26 @@
 "cc.perf.gpu" = "GPU %@";
 "cc.perf.display" = "屏幕 %@";
 
+"cc.policy.title" = "键盘盖与电源键";
+"cc.policy.active" = "✓ 实时生效";
+"cc.policy.saved" = "已保存";
+"cc.policy.offline" = "服务未就绪";
+"cc.policy.error" = "未完成";
+"cc.policy.lid" = "电池合盖";
+"cc.policy.lidSleep" = "省电休眠";
+"cc.policy.lidScreenOff" = "仅关内屏";
+"cc.policy.lidSleepDesc" = "随行合盖立即休眠 · 接电源连外接屏自动合盖办公";
+"cc.policy.lidScreenOffDesc" = "合盖仅熄灭内屏并锁定 · 后台任务与外接屏保持运行";
+"cc.policy.powerKey" = "电源键短按";
+"cc.policy.keyLock" = "息屏锁定";
+"cc.policy.keySleep" = "整机休眠";
+"cc.policy.keyLockDesc" = "亮屏 3 秒防误触 · 长按 1.5 秒电源菜单";
+"cc.policy.keySleepDesc" = "短按整机立即休眠 · 长按 1.5 秒电源菜单";
+"cc.policy.lockPrefs" = "锁屏设置";
+"cc.policy.brightness" = "屏幕感光";
+"cc.policy.brightAuto" = "自动调节";
+"cc.policy.brightManual" = "手动固定";
+
 "cc.boot.title" = "下次启动切换";
 "cc.boot.hyperos" = "HyperOS";
 "cc.boot.ubuntu" = "Ubuntu";

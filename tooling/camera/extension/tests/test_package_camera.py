@@ -71,6 +71,15 @@ class AdhocPackage(unittest.TestCase):
             binary = self.package / rows[identifier]["path"]
             self.assertEqual(rows[identifier]["cdhash"], cache.macho_cdhash(binary.read_bytes()))
 
+        # PianoCamera.app carries a deterministic AppIcon.icns sealed into the signed bundle.
+        host_info = plistlib.loads((self.package / "PianoCamera.app/Contents/Info.plist").read_bytes())
+        self.assertEqual(host_info.get("CFBundleIconFile"), "AppIcon")
+        icon_file = self.package / "PianoCamera.app/Contents/Resources/AppIcon.icns"
+        self.assertTrue(icon_file.is_file())
+        icon_bytes = icon_file.read_bytes()
+        self.assertEqual(icon_bytes[:4], b"icns")
+        self.assertEqual(icon_bytes, cache._ICON_MOD.build_icns())
+
         # --verify and --verify-adhoc accept the package with no Team ID in the environment.
         env = clean_env(PIANO_CAMERA_TEAM_FILE=str(self.tmp / "no-team-file"))
         verified = subprocess.run([sys.executable, "-I", str(SOURCE / "package-camera.py"), str(self.package), "--verify"],
@@ -96,34 +105,38 @@ class AdhocPackage(unittest.TestCase):
         package = temp / "package"
         cache.build_adhoc_package(package, "1.1", "2")
         (package / "cdhashes.json").write_text(json.dumps(cache.package_record(package, adhoc=True), indent=2) + "\n")
-        manifest = temp / "userland.toml"
-        manifest.write_text('format = 1\nstaging = "/private/var/piano/userland"\n'
-                            '[camera_package]\napps = ["PianoCamera.app", "PianoCameraCapture.app"]\n')
-        env = clean_env(PIANO_CAMERA_PACKAGE=str(package))
-        with mock.patch.dict(os.environ, env, clear=True):
-            plan = stage.load_manifest(manifest)
-            plan = stage.add_camera_package(plan)
-            built = stage.build_all(plan, temp / "build")
-        record = json.loads((package / "cdhashes.json").read_text())
-        by_path = {row["path"]: row for row in record["executables"]}
-        unit = next(u for u in plan["units"] if u["name"] == "piano-camera-apps")
-        self.assertGreaterEqual(len(unit["files"]), len(by_path))
-        trust = []
-        for f, _ in built:
-            if f["unit"] != "piano-camera-apps":
-                continue
-            rel = f["dest"].removeprefix("/Applications/")
-            expected = by_path.get(rel)
-            self.assertEqual(f["verified_cdhash"], expected["cdhash"] if expected else None)
-            if f["trust"] and expected:
-                self.assertEqual(f["cdhash"], expected["cdhash"])
-                trust.append(f["cdhash"])
-            else:
-                self.assertIsNone(f["cdhash"])
-        self.assertEqual(sorted(trust), sorted([by_path["PianoCamera.app/Contents/MacOS/PianoCamera"]["cdhash"],
-                                                by_path["PianoCamera.app/Contents/Library/SystemExtensions/" + cache.EXT +
-                                                        ".systemextension/Contents/MacOS/" + cache.EXT]["cdhash"]]))
-        self.assertNotIn(by_path["PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture"]["cdhash"], trust)
+        for apps_cfg in (["PianoCamera.app"], ["PianoCamera.app", "PianoCameraCapture.app"]):
+            manifest = temp / "userland.toml"
+            manifest.write_text('format = 1\nstaging = "/private/var/piano/userland"\n'
+                                f'[camera_package]\napps = {json.dumps(apps_cfg)}\n')
+            env = clean_env(PIANO_CAMERA_PACKAGE=str(package))
+            with mock.patch.dict(os.environ, env, clear=True):
+                plan = stage.load_manifest(manifest)
+                plan = stage.add_camera_package(plan)
+                built = stage.build_all(plan, temp / "build")
+            record = json.loads((package / "cdhashes.json").read_text())
+            by_path = {row["path"]: row for row in record["executables"]}
+            unit = next(u for u in plan["units"] if u["name"] == "piano-camera-apps")
+            staged_dests = {f["dest"] for f in unit["files"]}
+            self.assertIn("/Applications/PianoCamera.app/Contents/Resources/AppIcon.icns", staged_dests)
+            self.assertEqual("/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture" in staged_dests,
+                             "PianoCameraCapture.app" in apps_cfg)
+            trust = []
+            for f, _ in built:
+                if f["unit"] != "piano-camera-apps":
+                    continue
+                rel = f["dest"].removeprefix("/Applications/")
+                expected = by_path.get(rel)
+                self.assertEqual(f["verified_cdhash"], expected["cdhash"] if expected else None)
+                if f["trust"] and expected:
+                    self.assertEqual(f["cdhash"], expected["cdhash"])
+                    trust.append(f["cdhash"])
+                else:
+                    self.assertIsNone(f["cdhash"])
+            self.assertEqual(sorted(trust), sorted([by_path["PianoCamera.app/Contents/MacOS/PianoCamera"]["cdhash"],
+                                                    by_path["PianoCamera.app/Contents/Library/SystemExtensions/" + cache.EXT +
+                                                            ".systemextension/Contents/MacOS/" + cache.EXT]["cdhash"]]))
+            self.assertNotIn(by_path["PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture"]["cdhash"], trust)
 
     def test_piano_camera_activate_seeds_and_upgrades_adhoc_sysext_db(self):
         helper = self.tmp / "piano-camera-activate"

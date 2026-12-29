@@ -223,6 +223,26 @@
 "cc.perf.gpu" = "GPU %@";
 "cc.perf.display" = "Display %@";
 
+"cc.policy.title" = "Cover & Power Button";
+"cc.policy.active" = "✓ Active";
+"cc.policy.saved" = "Saved";
+"cc.policy.offline" = "Offline";
+"cc.policy.error" = "Error";
+"cc.policy.lid" = "Cover Close";
+"cc.policy.lidSleep" = "Sleep";
+"cc.policy.lidScreenOff" = "Screen Off";
+"cc.policy.lidSleepDesc" = "Sleeps on battery · Clamshell mode on AC + external display";
+"cc.policy.lidScreenOffDesc" = "Turns built-in screen off · Tasks & external display stay on";
+"cc.policy.powerKey" = "Power Key";
+"cc.policy.keyLock" = "Lock Screen";
+"cc.policy.keySleep" = "Sleep";
+"cc.policy.keyLockDesc" = "3s wake anti-mistouch · Hold 1.5s for power menu";
+"cc.policy.keySleepDesc" = "Sleeps immediately · Hold 1.5s for power menu";
+"cc.policy.lockPrefs" = "Lock Prefs";
+"cc.policy.brightness" = "Brightness";
+"cc.policy.brightAuto" = "Auto";
+"cc.policy.brightManual" = "Manual";
+
 "cc.boot.title" = "Next Boot";
 "cc.boot.hyperos" = "HyperOS";
 "cc.boot.ubuntu" = "Ubuntu";

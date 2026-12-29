@@ -252,7 +252,9 @@ def build(a, out=None):
         raise SystemExit(f'{out}: not empty (a build starts from an empty directory)')
     state = source_state(a.allow_dirty)
     carry_files(a)   # a malformed --carry-file is refused before anything is built
-    if 'piano-remote-app' not in a.exclude:
+    plan_units = {u['name'] for u in stage.load_manifest(D / 'configs/userland.toml')['units'] if not u['planned']}
+    has_remote = 'piano-remote-app' in plan_units and 'piano-remote-app' not in a.exclude
+    if has_remote:
         preflight_irlib(a.irlib, a.irlib_sha256)
     out.mkdir(parents=True, exist_ok=True)
     run_stage(a, out)
@@ -262,7 +264,7 @@ def build(a, out=None):
     record = {**record, **state, 'excluded': sorted(a.exclude), 'carry_dests': sorted(getattr(a, 'carry_dest', [])),
               'keep_loose_agents': bool(getattr(a, 'keep_loose_agents', False)), 'carry_files': carry_files(a),
               'toolchain_sha256': sha(stage.toolchain().encode()),
-              'irlib_sha256': None if 'piano-remote-app' in a.exclude else IRLIB_SHA256}
+              'irlib_sha256': IRLIB_SHA256 if has_remote else None}
     (out / 'full-userland.json').write_text(json.dumps(record, indent=1, sort_keys=True) + '\n')
     print(f'{out / "full-userland.json"}: {len(record["rows"])} rows, {len(record["units"])} units, commit {state["commit"][:12]}, '
           f'archive {record["archive_sha256"][:16]}, trust {record["trust"]["final"]["sha256"][:16]} '

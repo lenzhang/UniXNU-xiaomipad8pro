@@ -146,5 +146,42 @@ struct Actions {
     precondition(maintBoot.performMaintUpgrade() == nil)
     precondition(maintSeen == ["11"] && restarts == 1)
     print("PASS bootflag=11 online upgrade precheck, refusal, verify, restart")
+
+    // Integrated Cover & Power Button + Auto-Brightness policy round-trip through MonitorModel.
+    var stored = PowerSettingsSnapshot(ok: true, kernelOk: true, lidSleepOnBattery: true,
+                                       powerKeyDisplayOff: true, autoBrightness: true, chargeLimit: false)
+    var writes: [(String, String)] = []
+    var failWrite = false
+    let policyModel = MonitorModel(
+      readSample: { s },
+      readSettings: { stored },
+      writeSetting: { key, value in
+        writes.append((key, value))
+        if failWrite { return PowerSettingsSnapshot(ok: false, error: "not allowed") }
+        switch key {
+        case "LidCloseOnBattery": stored.lidSleepOnBattery = (value != "displayOff")
+        case "PowerKeyShortPress": stored.powerKeyDisplayOff = (value != "sleep")
+        case "AutomaticBrightness": stored.autoBrightness = (value != "off")
+        case "ChargeLimit": stored.chargeLimit = (value == "on")
+        default: break
+        }
+        return stored
+      },
+      session: MonitorSession(), workspace: NotificationCenter(), lockNotifications: NotificationCenter()
+    )
+    policyModel.refreshPowerSettings()
+    precondition(policyModel.powerSettings.ok && policyModel.powerSettings.lidSleepOnBattery)
+    policyModel.setLidSleepOnBattery(false)
+    precondition(!policyModel.powerSettings.lidSleepOnBattery && writes.last! == ("LidCloseOnBattery", "displayOff"))
+    policyModel.setPowerKeyDisplayOff(false)
+    precondition(!policyModel.powerSettings.powerKeyDisplayOff && writes.last! == ("PowerKeyShortPress", "sleep"))
+    policyModel.setAutoBrightness(false)
+    precondition(!policyModel.powerSettings.autoBrightness && writes.last! == ("AutomaticBrightness", "off"))
+    policyModel.setChargeLimit(true)
+    precondition(policyModel.chargeLimit && writes.last! == ("ChargeLimit", "on"))
+    failWrite = true
+    policyModel.setLidSleepOnBattery(true)
+    precondition(!policyModel.powerSettings.lidSleepOnBattery && policyModel.powerSettings.error == "not allowed")
+    print("PASS integrated Cover & Power Button settings round-trip and refusal")
   }
 }

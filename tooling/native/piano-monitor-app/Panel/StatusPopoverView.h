@@ -35,6 +35,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL chargeLimitAvailable;
 @property (nonatomic) BOOL chargeLimitOn;
 @property (nonatomic) BOOL chargeLimitHeld;
+@property (nonatomic) BOOL powerSettingsAvailable;
+@property (nonatomic) BOOL powerSettingsKernelOk;
+@property (nonatomic) BOOL lidSleepOnBattery;
+@property (nonatomic) BOOL powerKeyDisplayOff;
+@property (nonatomic) BOOL autoBrightnessOn;
+@property (nonatomic) int backlightRequested;
+@property (nonatomic, copy, nullable) NSString *powerSettingsError;
 @property (nonatomic, copy, nullable) NSString *chargePath;
 @property (nonatomic) BOOL keyboardLinkFailed;
 @property (nonatomic, copy, nullable) NSString *powerState;
@@ -85,6 +92,10 @@ NSString *ErhaiRedactDiagnostics(NSString *raw);
 - (void)popoverNeedsDetails;
 @optional
 - (void)popoverRequestToggleChargeLimit:(BOOL)enabled;
+- (void)popoverRequestSetLidSleepOnBattery:(BOOL)sleepOnBattery;
+- (void)popoverRequestSetPowerKeyDisplayOff:(BOOL)displayOff;
+- (void)popoverRequestSetAutoBrightness:(BOOL)enabled;
+- (void)popoverRequestOpenLockScreenSettings;
 - (void)popoverRequestSetTorchLevel:(int)milliamps;
 - (void)popoverRequestMaintUpgrade;
 - (void)popoverRequestCheckUpdates;

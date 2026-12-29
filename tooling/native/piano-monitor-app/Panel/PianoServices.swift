@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 import AppKit
+import Darwin
 import IOKit
 import SwiftUI
 
@@ -45,7 +46,26 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var metalPack = PackInfo(installed: false, version: nil, detail: "未检测")
   private var inferPack = PackInfo(installed: false, version: nil, detail: "未检测")
   private var lastBootflagSummary: String?
+  private var powerSettingsToken: Int32 = -1
   let liveState = PianoLiveState()
+
+  override init() {
+    super.init()
+    var token: Int32 = -1
+    let status = notify_register_dispatch(PS_NOTIFY_CHANGED, &token, DispatchQueue.main) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.monitor.refreshPowerSettings()
+        self.syncLiveState(details: nil)
+        self.monitor.onSample?()
+      }
+    }
+    if status == UInt32(NOTIFY_STATUS_OK) { powerSettingsToken = token }
+  }
+
+  deinit {
+    if powerSettingsToken != -1 { notify_cancel(powerSettingsToken) }
+  }
 
   var barText: String { clocks.text }
   var barWidthSample: String { clocks.widthSample }
@@ -99,13 +119,31 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   }
 
   func refreshPianoExtras() {
-    monitor.refreshChargeLimit()
+    monitor.refreshPowerSettings()
     refreshTorchLevel()
     refreshPacks()
   }
 
   func setChargeLimit(_ enabled: Bool) {
     monitor.setChargeLimit(enabled)
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  func setLidSleepOnBattery(_ sleepOnBattery: Bool) {
+    monitor.setLidSleepOnBattery(sleepOnBattery)
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  func setPowerKeyDisplayOff(_ displayOff: Bool) {
+    monitor.setPowerKeyDisplayOff(displayOff)
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  func setAutoBrightness(_ enabled: Bool) {
+    monitor.setAutoBrightness(enabled)
     syncLiveState(details: nil)
     monitor.onSample?()
   }
@@ -168,9 +206,17 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private func syncLiveState(details: ErhaiPanelDetails?) {
     let s = monitor.sample
     let ls = liveState
-    ls.chargeLimitAvailable = monitor.chargeLimitAvailable
-    ls.chargeLimitOn = monitor.chargeLimit
+    let ps = monitor.powerSettings
+    ls.chargeLimitAvailable = ps.ok
+    ls.chargeLimitOn = ps.chargeLimit
     ls.chargeLimitHeld = s.battery.held
+    ls.powerSettingsAvailable = ps.ok
+    ls.powerSettingsKernelOk = ps.kernelOk
+    ls.lidSleepOnBattery = ps.lidSleepOnBattery
+    ls.powerKeyDisplayOff = ps.powerKeyDisplayOff
+    ls.autoBrightnessOn = ps.autoBrightness
+    ls.backlightRequested = Int32(ps.backlightRequested)
+    ls.powerSettingsError = ps.error.isEmpty ? nil : ps.error
     ls.chargePath = s.battery.path
     ls.keyboardLinkFailed = s.keyboardLinkFailed
     ls.powerState = s.powerState

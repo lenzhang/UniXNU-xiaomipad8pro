@@ -638,6 +638,27 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_popoverController updatePianoState:self.services.liveState];
 }
 
+- (void)popoverRequestSetLidSleepOnBattery:(BOOL)sleepOnBattery {
+    [self.services setLidSleepOnBattery:sleepOnBattery];
+    [_popoverController updatePianoState:self.services.liveState];
+}
+
+- (void)popoverRequestSetPowerKeyDisplayOff:(BOOL)displayOff {
+    [self.services setPowerKeyDisplayOff:displayOff];
+    [_popoverController updatePianoState:self.services.liveState];
+}
+
+- (void)popoverRequestSetAutoBrightness:(BOOL)enabled {
+    [self.services setAutoBrightness:enabled];
+    [_popoverController updatePianoState:self.services.liveState];
+}
+
+- (void)popoverRequestOpenLockScreenSettings {
+    if (self.popover.shown) [self.popover performClose:nil];
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"];
+    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
 - (void)popoverRequestSetTorchLevel:(int)milliamps {
     [self.services setTorchLevel:milliamps];
     [_popoverController updatePianoState:self.services.liveState];

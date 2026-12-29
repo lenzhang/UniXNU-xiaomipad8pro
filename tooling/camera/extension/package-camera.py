@@ -4,6 +4,7 @@
 Team ID configured the package is ad hoc around prebuilt/mac's extension."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parent
 REPO = SOURCE.parents[2]
+_ICON_SPEC = importlib.util.spec_from_file_location("camera_icon", SOURCE / "camera_icon.py")
+_ICON_MOD = importlib.util.module_from_spec(_ICON_SPEC)
+_ICON_SPEC.loader.exec_module(_ICON_MOD)
 TEAM_ENV = "PIANO_CAMERA_TEAM"
 TEAM_FILE_ENV = "PIANO_CAMERA_TEAM_FILE"
 TEAM_RE = re.compile(r"[A-Z0-9]{10}")
@@ -147,8 +151,13 @@ def setup(bundle, identifier, executable, version, build, service=SERVICE):
         info["LSUIElement"] = True
         info["CFBundleDisplayName"] = "Piano Camera" if identifier == HOST else "Piano Camera Capture"
         if identifier == HOST:
+            info["CFBundleIconFile"] = "AppIcon"
+            info["CFBundleIconName"] = "AppIcon"
             info["NSCameraUsageDescription"] = "Shows the selected camera and saves photos to Pictures."
             info["NSSystemExtensionUsageDescription"] = "Installs the Piano camera system extension."
+            resources = contents / "Resources"
+            resources.mkdir(parents=True, exist_ok=True)
+            (resources / "AppIcon.icns").write_bytes(_ICON_MOD.build_icns())
         else:
             info["NSCameraUsageDescription"] = "Captures and saves test frames from the Piano cameras."
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
@@ -345,6 +354,10 @@ def verify_package(package, adhoc=None):
                   and expected_service.startswith(expected_group + "."))
         if identifier in (HOST, CAPTURE):
             check(info.get("NSCameraUsageDescription"))
+        if identifier == HOST:
+            icon_path = bundle / "Contents/Resources/AppIcon.icns"
+            check(info.get("CFBundleIconFile") == "AppIcon" and icon_path.is_file()
+                  and icon_path.read_bytes()[:4] == b"icns")
         binary = bundle / "Contents/MacOS" / executable
         data = binary.read_bytes()
         check(data[:4] == b"\xcf\xfa\xed\xfe" and has_der(data))
