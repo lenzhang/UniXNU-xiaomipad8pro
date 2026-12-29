@@ -1793,7 +1793,8 @@ static void testAcEvidence()
     CHECK(code.find("McaBusVoltage) && fMca.value[McaBusVoltage] >= 4000000") == std::string::npos);
     // the one evidence override, and the debounce's hold (AcDebounce.h, piano-power-ps-acdebounce): the latter only keeps a 1
     // the debounce itself published while a drop of the online flag awaits confirmation (tests/chargerdata_acsync_host.cpp)
-    CHECK(countIn(code, "v.external =") == 2);
+    // and BatteryReserve.h's verdict for an online charger that the battery drains under (batteryReserve below)
+    CHECK(countIn(code, "v.external =") == 3 && countIn(code, "v.external = batteryReserve().external;") == 1);
     CHECK(code.find("if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;") != std::string::npos);
     CHECK(code.find("  if (s.published && !raw) {\n    v.external = v.chargeCapable = v.acHeld = true;\n") != std::string::npos);
     CHECK(countIn(code, "v.chargeCapable =") == 2);   // ... on those same lines

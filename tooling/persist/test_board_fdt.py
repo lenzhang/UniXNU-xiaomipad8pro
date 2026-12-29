@@ -43,7 +43,6 @@ class BootTree(unittest.TestCase):
     def test_every_soc_and_memory(self):
         import board_fdt as fdt
         planner = mem['MemoryPlan']()
-        self.addCleanup(planner._tmp.cleanup)
         for size in ('16g', '24g'):
             before = tree([BASE], size)
             out = fdt.list_socs(before, [BASE, (999, 1), *MORE, MORE[0]])
