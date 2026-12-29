@@ -489,7 +489,7 @@ private:
 
     // Validate index references before enumerating leaf records in logical order.
     // The supported layouts have a root and at most one interior level.
-    Result validateHtree(const Inode &dir)
+    __attribute__((noinline)) Result validateHtree(const Inode &dir)
     {
         constexpr size_t rootEntries = 32, nodeEntries = 8;
         Result rc = loadDirectoryBlock(dir, 0);
@@ -507,7 +507,6 @@ private:
 
         const uint32_t blocks = uint32_t(dir.size_ / blockSize_);
         uint8_t seen[MaxDirectoryBytes / 1024 / 8] = {1}; // root is already visited
-        uint8_t interiors[sizeof seen] = {};
         uint32_t visited = 1;
         const auto markChild = [&](uint32_t child) {
             if (child >= blocks) return false;
@@ -522,7 +521,6 @@ private:
             const uint32_t child = htreeChild(rootEntries, i);
             if (!markChild(child)) return Result::Corrupt;
             children[i] = uint16_t(child);
-            if (depth) interiors[child / 8] |= 1u << (child % 8);
         }
         if (depth) {
             for (unsigned i = 0; i < rootCount; ++i) {
@@ -540,7 +538,9 @@ private:
         if (metadataCsum_) {
             // A checksummed leaf has space reserved for its tail, even when empty.
             for (uint32_t leaf = 1; leaf < blocks; ++leaf) {
-                if (interiors[leaf / 8] & (1u << (leaf % 8))) continue;
+                bool interior = false;
+                if (depth) for (unsigned i = 0; i < rootCount; ++i) if (children[i] == leaf) { interior = true; break; }
+                if (interior) continue;
                 rc = loadDirectoryBlock(dir, leaf);
                 if (rc != Result::Ok) return rc;
                 if (htreeInterior()) return Result::Corrupt;

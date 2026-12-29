@@ -36,7 +36,10 @@ Result walkRegistry(Reader &image, Visit visit)
         size_t length;
         bool hasFiles;
     };
-    Frame stack[MaxDepth - 1]; // /sensors/registry already uses two components
+    // 31 Frames (Inode 112 plus fields) are ~4 KiB: off the stack beside path and DirEntry.
+    Frame *stack = new Frame[MaxDepth - 1];
+    if (!stack) return Result::Limit;
+    struct FrameGuard { Frame *p; ~FrameGuard() { delete[] p; } } guard{stack};
     Result rc = image.lookup(ImageRegistry, sizeof ImageRegistry - 1, stack[0].dir);
     if (rc != Result::Ok) return rc;
     if (!stack[0].dir.directory()) return Result::Corrupt;

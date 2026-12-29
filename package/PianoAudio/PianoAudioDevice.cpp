@@ -186,6 +186,7 @@ public:
     uint32_t timingMode = PIANO_AUDIO_TIMING_LEGACY;
     uint32_t volumePercent = 100;
     bool masterMute = false;
+    alignas(int32_t) int16_t period[PIANO_AUDIO_PERIOD_FRAMES * InputChannelsMax];   // run()'s period buffer, off the stack
     /* mic-dual1/mic-quad1: the input stream's channel count the HAL last saw (1, 2 or 4). Latched only where a HAL connection is
      * established (attach and each user client start) so the published format and every engine run of that connection agree by
      * construction; machdep.piano_audio_mic_dual and machdep.piano_audio_mic_quad take effect at the next Mic reconnect. */
@@ -759,8 +760,7 @@ void PianoAudioDevice::run() {
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
     const uint32_t ch = frameBytes() / 2;   // 16-bit words in a frame: its channels, or twice as many for the display's 32-bit samples
     const TimingProfile &tp = timingProfile(timingMode);
-    // The widest input layout (mic-quad1's four channels), or the display's two of 32 bits.
-    alignas(int32_t) int16_t period[PIANO_AUDIO_PERIOD_FRAMES * InputChannelsMax];
+    // The widest input layout (mic-quad1's four channels), or the display's two of 32 bits: period is the device's member.
     uint64_t done = 0, soundPeriods = 0, latePeriods = 0, maxLate = 0;
     uint64_t inputDelivered = 0, firstInput = 0;
     for (;;) {

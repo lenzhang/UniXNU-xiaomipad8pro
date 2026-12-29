@@ -1156,7 +1156,7 @@ static int slotStatsSysctl (struct sysctl_oid *, void *, int, struct sysctl_req 
   if (!gQueueDepthRead) snprintf (depth, sizeof (depth), "unread");
   else snprintf (depth, sizeof (depth), "%d", gQueueDepth.device);
   snprintf (lu, sizeof (lu), "%d", gQueueDepthRead ? gQueueDepth.lu : -1);
-  char line[1536];
+  char line[1280];   // worst case 1262 bytes: under the 2048 B frame limit
   const uint64_t *h = take.inflight;
   snprintf (line, sizeof (line), "slots=%u pool=%u limit=%u reserve=%u nutrs=%u dev_qd=%s lu_qd=%s busy=%u held=%08x peak=%u "
             "takes=%llu waits=%llu wait_us=%llu spare_refused=%llu inflight=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "

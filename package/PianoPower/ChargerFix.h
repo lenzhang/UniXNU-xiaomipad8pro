@@ -286,7 +286,8 @@ class ChargerWatch {
     if (haveLast && s.chgrOk() && last.chgrOk() && s.chgrState() != last.chgrState()) {
       moved = true;
       transitions++;
-      CxTransition x;
+      CxTransition scratch;
+      CxTransition &x = t ? *t : scratch;
       x.from = last.chgrState();
       x.to = s.chgrState();
       x.fromMs = last.ms;
@@ -298,7 +299,6 @@ class ChargerWatch {
         lastStopMs = s.ms;
       }
       x.changed = cxDiff(last, s, x.diff, sizeof x.diff, false);   // the status part only: both readings have it
-      if (t) *t = x;
     }
     if (s.chgrOk()) {
       last = s;

@@ -805,27 +805,28 @@ void undoOff(Io &io, const LivePath &p, const Options &o, Result &r, bool sleepi
 }
 
 template <class Io>
-Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = nullptr)
+__attribute__((noinline)) Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = nullptr)
 {
   Result r;
   Trace trace{ring, unsigned(p.ctl)};
   const uint64_t t0 = io.nowUs();
-  auto finish = [&](const char *why) {
+  auto done = [&](const char *why) {
     r.why = why;
     trace.boundary(io, TraceStep::end);
-    return r;
   };
   if (o.engines) {
     const unsigned ctl = unsigned(p.ctl);
     if (!p.ok || p.intfActive != kIntfFlushDsi || p.intfMaster != kDsiIntfMaster) {
       r.safeAwake = true;
-      return finish("INTF1 is not the master of the validated two-link CTL");
+      done("INTF1 is not the master of the validated two-link CTL");
+    return r;
     }
     trace.boundary(io, TraceStep::drain);
     Frames edge;
     if (waitFlush(io, ctl, UINT32_MAX, kEngineStopUs, trace) < 0 || !waitFrameEdge(io, kEngineStopUs, &edge, trace)) {
       r.safeAwake = true;
-      return finish("the master did not drain a frame with no pending CTL flush");
+      done("the master did not drain a frame with no pending CTL flush");
+    return r;
     }
   }
   r.step = 1;
@@ -836,7 +837,8 @@ Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = n
   if (!r.dcs[0].ok) {
     r.safeAwake = !r.dcs[0].stores ||
                   (r.dcs[0].waitedBlanking && r.dcs[0].done[0] && r.dcs[0].done[1] && !r.dcs[0].refused);
-    return finish(r.dcs[0].why);
+    done(r.dcs[0].why);
+    return r;
   }
   io.sleepMs(o.displayOffMs);
   r.step = 2;
@@ -847,12 +849,14 @@ Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = n
   if (!r.dcs[1].ok) {
     if (!r.dcs[1].stores || (r.dcs[1].done[0] && r.dcs[1].done[1] && !r.dcs[1].refused))
       undoOff(io, p, o, r, !r.dcs[1].waitedBlanking && r.dcs[1].stores, trace);
-    return finish(r.dcs[1].why);
+    done(r.dcs[1].why);
+    return r;
   }
   io.sleepMs(o.sleepInMs);
   if (!o.engines) {
     r.ok = true;
-    return finish("ok (DCS only: the timing engines keep running)");
+    done("ok (DCS only: the timing engines keep running)");
+    return r;
   }
   r.step = 3;
   r.tUs[2] = io.nowUs() - t0;
@@ -864,25 +868,29 @@ Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = n
   r.engines.us[0] = stopEngine(io, 1, r.engines, trace);
   if (r.engines.us[0] < 0) {
     undoOff(io, p, o, r, true, trace);
-    return finish(r.engines.refused ? "the store guard refused a store" : "the master did not stop both timing engines within 40 ms");
+    done(r.engines.refused ? "the store guard refused a store" : "the master did not stop both timing engines within 40 ms");
+    return r;
   }
   r.step = 4;
   r.tUs[3] = io.nowUs() - t0;
   if (!resetPanelCtl(io, p, r.engines, trace)) {
     undoOff(io, p, o, r, true, trace);
-    return finish("could not reset the stopped CTL for the slave handoff");
+    done("could not reset the stopped CTL for the slave handoff");
+    return r;
   }
   trace.boundary(io, TraceStep::handoff);
   r.engines.latchUs = submitPanelRoute(io, p, kDsiIntfSlave, 0, r.engines, trace);
   if (r.engines.latchUs < 0) {
     undoOff(io, p, o, r, true, trace);
-    return finish("the slave handoff did not flush");
+    done("the slave handoff did not flush");
+    return r;
   }
   trace.boundary(io, TraceStep::stopSlave);
   r.engines.us[1] = stopEngine(io, 2, r.engines, trace);
   if (r.engines.us[1] < 0 || io.rd(intfReg(1, kIntfEn)) != 0 || !timingQuiescent(io)) {
     undoOff(io, p, o, r, true, trace);
-    return finish(r.engines.refused ? "the store guard refused a store" : "INTF2 did not quiesce after the handoff");
+    done(r.engines.refused ? "the store guard refused a store" : "INTF2 did not quiesce after the handoff");
+    return r;
   }
   // Keep prefetch active for the last scanned frame. The wake flush latches
   // the restored configuration before the first complete frame is sent.
@@ -890,45 +898,53 @@ Result panelOff(Io &io, const LivePath &p, const Options &o, TraceRing *ring = n
   trace.boundary(io, TraceStep::fetchOff);
   if (!programFetch(io, r.fetch, false, r.engines)) {
     undoOff(io, p, o, r, true, trace);
-    return finish("could not disable programmable fetch");
+    done("could not disable programmable fetch");
+    return r;
   }
   r.tUs[4] = io.nowUs() - t0;
   r.enginesStopped = true;
   r.ok = true;
-  return finish("ok");
+  done("ok");
+    return r;
 }
 
 template <class Io>
-Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped, const Fetch &fetch, TraceRing *ring = nullptr)
+__attribute__((noinline)) Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped, const Fetch &fetch, TraceRing *ring = nullptr)
 {
   Result r;
   Trace trace{ring, unsigned(p.ctl)};
   const uint64_t t0 = io.nowUs();
-  auto finish = [&](const char *why) {
+  auto done = [&](const char *why) {
     r.why = why;
     trace.boundary(io, TraceStep::end);
-    return r;
   };
   r.step = 1;
   DsiHost saved[2] = {};
   if (enginesStopped) {
-    if (!p.ok || p.intfActive != kIntfFlushDsi || p.intfMaster != kDsiIntfMaster)
-      return finish("the saved bonded video path is unavailable");
+    if (!p.ok || p.intfActive != kIntfFlushDsi || p.intfMaster != kDsiIntfMaster) {
+      done("the saved bonded video path is unavailable");
+      return r;
+    }
     for (unsigned l = 0; l < 2; ++l) {
       saved[l] = {io.rd(dsiReg(l, kDsiCtrl)), io.rd(dsiReg(l, kDsiClkCtrl))};
       r.dsiBeforeReset[l] = io.rd(dsiReg(l, kDsiStatus0));
       if (saved[l].ctrl != p.link[l].dsiCtrl || saved[l].clocks == UINT32_MAX ||
-          io.rd(dsiReg(l, kDsiTpgCtrl)) || (r.dsiBeforeReset[l] & kStatusDmaBusy))
-        return finish("the retained DSI host configuration changed");
+          io.rd(dsiReg(l, kDsiTpgCtrl)) || (r.dsiBeforeReset[l] & kStatusDmaBusy)) {
+        done("the retained DSI host configuration changed");
+        return r;
+      }
     }
-    if (!resetDsiHosts(io, p.ctl, saved, trace))
-      return finish("the stopped DSI hosts did not reset");
+    if (!resetDsiHosts(io, p.ctl, saved, trace)) {
+      done("the stopped DSI hosts did not reset");
+      return r;
+    }
     if (!setDsiMode(io, saved, true)) {
       if (setDsiMode(io, saved, false)) {
         r.engines = startEngines(io, p, fetch, trace);
         r.scanoutRestored = r.engines.ok;
       }
-      return finish("the DSI hosts did not enter the stopped command window");
+      done("the DSI hosts did not enter the stopped command window");
+      return r;
     }
   }
 
@@ -948,7 +964,10 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
     readClean &= clean;
   };
   if (enginesStopped && o.powerRead) powerRead(r.power[0]);
-  if (!readClean) return finish("the DSI hosts did not come back after an unfinished power-mode read");
+  if (!readClean) {
+    done("the DSI hosts did not come back after an unfinished power-mode read");
+    return r;
+  }
 
   // The M5 grey wake replay (bit 4): the panel's on-command prefix BEFORE 0x11, the order every reference sends it in
   // (piano_init_sequence, the stock DT block qcom,mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid, the loader's DSIInitSequence,
@@ -970,7 +989,10 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
         for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.replay.fail.before[l], false, wr);
         clean = clean && setDsiMode(io, saved, true);
       }
-      if (!clean) return finish("the DSI hosts did not come back after a replay record");
+      if (!clean) {
+        done("the DSI hosts did not come back after a replay record");
+        return r;
+      }
     }
   }
 
@@ -1006,7 +1028,10 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
         auto wr = [&](uint64_t addr, uint32_t value) { ppsClean &= io.wr(addr, value); };
         for (unsigned l = 0; l < 2; ++l) restoreDcsLink(io, l, r.pps.before[l], false, wr);
       }
-      if (!ppsClean) return finish("the DSI hosts did not come back after the PPS");
+      if (!ppsClean) {
+        done("the DSI hosts did not come back after the PPS");
+        return r;
+      }
     }
   }
   if (enginesStopped) {
@@ -1020,14 +1045,17 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
           restoreDcsLink(io, l, last.before[l], false, wr);
       }
     }
-    if (!clean || !readClean || !setDsiMode(io, saved, false, last.ok && o.videoOnly))
-      return finish("could not restore the DSI hosts after wake DCS");
+    if (!clean || !readClean || !setDsiMode(io, saved, false, last.ok && o.videoOnly)) {
+      done("could not restore the DSI hosts after wake DCS");
+      return r;
+    }
     if (last.ok) trace.hostBoundary(io, TraceStep::afterMode);
     r.engines = startEngines(io, p, fetch, trace, last.ok, o.fullLatch);
     r.scanoutRestored = r.engines.ok;
     if (!r.engines.ok && last.ok) {
       r.step = 4;
-      return finish(r.engines.why);
+      done(r.engines.why);
+      return r;
     }
     if (last.ok) trace.hostBoundary(io, TraceStep::afterEnable);
     // videoDisplayOn: the display-on command once more through the video-mode transfer that lit y12o's rollback (front porch, both
@@ -1037,10 +1065,14 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
       r.videoDisplayOn = sendDcs(io, kDcsDisplayOn, o, false);
     }
   }
-  if (!last.ok) return finish(last.why);
+  if (!last.ok) {
+    done(last.why);
+    return r;
+  }
   r.scanoutRestored = true;
   r.ok = true;
-  return finish("ok");
+  done("ok");
+  return r;
 }
 
 }  // namespace panel

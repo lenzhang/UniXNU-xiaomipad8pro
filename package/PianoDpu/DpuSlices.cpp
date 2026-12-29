@@ -1415,9 +1415,12 @@ void appendf(char *text, size_t cap, size_t &n, const char *fmt, ...)
 int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char text[1800];
+  // The text is longer than a 2 KiB kernel stack frame allows beside the idle statistics: allocate it.
+  constexpr size_t kTextBytes = 1800;
+  char *text = static_cast<char *>(IOMalloc(kTextBytes));
+  if (!text) return ENOMEM;
   size_t n = 0;
-#define add(...) appendf(text, sizeof text, n, __VA_ARGS__)
+#define add(...) appendf(text, kTextBytes, n, __VA_ARGS__)
   if (!gLock) {
     add("state=off why=%s", gIdleRefusal ? gIdleRefusal : "no worker");
   } else {
@@ -1464,8 +1467,10 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     IOLockUnlock(gLock);
   }
 #undef add
-  if (n >= sizeof text) n = sizeof text - 1;
-  return SYSCTL_OUT(req, text, n + 1);
+  if (n >= kTextBytes) n = kTextBytes - 1;
+  const int out = SYSCTL_OUT(req, text, n + 1);
+  IOFree(text, kTextBytes);
+  return out;
 }
 
 int stillSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
