@@ -34,10 +34,12 @@ def unpack(archive, manifest, payload):
     """Copy only verified regular files into a private empty tree. Never interpret a tar link or extract metadata."""
     mode = 'r:zst'
     if sys.version_info < (3, 14):
-        if not shutil.which('zstd'):
-            raise Bad('zstd is required to unpack .tar.zst with this Python')
+        # sudo's PATH has no Homebrew folder.
+        zstd = shutil.which('zstd', path=os.environ.get('PATH', os.defpath) + ':/usr/local/bin:/opt/homebrew/bin')
+        if not zstd:
+            raise Bad('zstd is required to unpack .tar.zst with this Python (Homebrew: brew install zstd)')
         plain = archive.with_suffix('')
-        subprocess.run(['zstd', '-qd', archive, '-o', plain], check=True)
+        subprocess.run([zstd, '-qd', archive, '-o', plain], check=True)
         archive, mode = plain, 'r:'
     expected = {row['path']: row for row in manifest['files']}
     payload.mkdir()

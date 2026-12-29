@@ -24,9 +24,13 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
 import urllib.request
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:   # Apple's Python 3.9 in macOS, where only packs are installed: the boot menu is the maintenance system's
+    tomllib = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package  # noqa: E402

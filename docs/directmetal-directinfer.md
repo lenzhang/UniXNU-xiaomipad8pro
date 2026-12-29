@@ -29,7 +29,7 @@ and/or `infer/{piano-ane,fastrpc,...}`. CI checks the input digest, runs the pac
 
 ## Install in macOS on the tablet
 
-Use a userland with the pack-aware `piano-update`, Python 3.11+ and either Python's Zstandard support (3.14+) or `zstd`.
+Use a userland with the pack-aware `piano-update`, Python 3.9+ (macOS's own is enough) and either Python's Zstandard support (3.14+) or `zstd`, for example from Homebrew.
 Copy the selected archive and manifest into one local directory. These manifests are unsigned. Take the manifest digest from
 a trusted release's `SHA256SUMS`, especially when the files reside on Shared. Set the variables below to the respective digests.
 

@@ -23,8 +23,11 @@ class Bad(Exception):
 
 
 def file_sha(path):
+    digest = hashlib.sha256()   # hashlib.file_digest needs Python 3.11; macOS has Apple's 3.9
     with open(path, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def openssl(*args):
