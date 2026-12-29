@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 using IOReturn=int;
@@ -120,6 +121,7 @@ inline void fixtureMetadataFree(void *p) {
 class IOBufferMemoryDescriptor {
 public:
     void *raw=nullptr;
+    std::shared_ptr<void> host_view;   // only when a host client maps a multi-descriptor
     size_t bytes=0;
     uint64_t mask=0;
     uint64_t physical_base=0;
@@ -223,7 +225,7 @@ public:
         std::lock_guard<std::recursive_mutex> guard(lock());
         if(--references)return;
         ++fixture.released;auto at=std::find(fixture.live.begin(),fixture.live.end(),this);
-        if(at==fixture.live.end())std::abort();fixture.live.erase(at);std::free(raw);delete this;
+        if(at==fixture.live.end())std::abort();fixture.live.erase(at);if(!host_view)std::free(raw);delete this;
     }
     void *getBytesNoCopy() {return vm_object || fixture.null_mapping?nullptr:static_cast<char *>(raw)+(fixture.unaligned_mapping?8:0);}
     size_t getLength() {return bytes+(fixture.wrong_length?4096:0);}
@@ -261,6 +263,23 @@ public:
     }
     void retain() {++references;}
     size_t getLength() const {size_t n=0;for(auto *d:parts)n+=d->bytes;return n;}
+    // The host service hands its client one pointer. Model the contiguous virtual view
+    // by moving storage once at first map, leaving each part's modeled PA unchanged.
+    void *mapWiredParts() const {
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+        if(parts.empty() || parts.front()->vm_object)return nullptr;
+        if(parts.size()==1 || parts.front()->host_view)return parts.front()->raw;
+        void *base=nullptr;
+        if(posix_memalign(&base,4096,getLength()))return nullptr;
+        std::shared_ptr<void> storage(base,std::free);
+        auto *next=static_cast<unsigned char *>(base);
+        for(auto *d:parts) {
+            std::memcpy(next,d->raw,d->bytes);
+            std::free(d->raw);
+            d->host_view=storage;d->raw=next;next+=d->bytes;
+        }
+        return base;
+    }
     void release() {
         std::lock_guard<std::recursive_mutex> guard(fixtureLock());
         if(--references)return;
