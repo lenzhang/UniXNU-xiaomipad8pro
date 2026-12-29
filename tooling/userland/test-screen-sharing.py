@@ -110,6 +110,25 @@ class ScreenSharing(unittest.TestCase):
         self.assertEqual(self.calls.read_text().splitlines().count(write), 2)
         self.assertEqual(connect(self.prefs()), 'Standard')
 
+    def test_the_kit_installs_it_and_leaves_the_preferences_and_services_to_the_boot(self):
+        fixtures, stage, dest = startup.fixtures, startup.stage, '/usr/local/libexec/piano-screen-sharing'
+        startup.compile_program(startup.JOBS / 'test-scheduler.c', self.tmp / 'scheduler')
+        [row] = [row for row in startup.inventory(self.tmp / 'scheduler') if row[1] == 'com.unixnu.piano-screen-sharing']
+        self.assertEqual((row[0], int(row[2]), row[11:]), ('system', 1 | 2, [dest]))   # at load, once a boot
+        plan = stage.load_manifest(ROOT / 'configs/userland.toml')
+        plan['units'] = [unit for unit in plan['units'] if unit['name'] == 'piano-screen-sharing']
+        self.assertEqual([unit['on'] for unit in plan['units']], [True])
+        rig = fixtures.Rig(self.tmp / 'rig', '/bin/sh')
+        stage.sync_tree(rig.tmp / 'stage', stage.staging_tree(plan, stage.build_all(plan, rig.tmp / 'build')))
+        before = plistlib.dumps({'hostSettings': {'preventCopyFilesFromHost': True}})
+        prefs = fixtures.write(rig.root(f'{DOMAIN}.plist'), before)
+        for mode in ('--boot', '--live', '--check'):
+            status, text = rig.run(mode)
+            self.assertEqual(status, 0, text)
+            self.assertFalse([call for call in rig.calls if 'screensharing' in call.lower()])
+        self.assertEqual((rig.root(dest).read_bytes(), rig.root(dest).stat().st_mode & 0o777), (SCRIPT.read_bytes(), 0o755))
+        self.assertEqual(prefs.read_bytes(), before)
+
 
 if __name__ == '__main__':
     unittest.main()
