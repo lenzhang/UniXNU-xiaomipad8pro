@@ -11,7 +11,7 @@
     "entry": "com.unixnu.driver.PianoA830",
     "section": ["__TEXT_EXEC", "__text"],
     "symbols": [
-      "__ZN18NativeAdrenoSubmit16retireRangeSinceEjjjjPbPj",
+      "__ZN18NativeAdrenoSubmit16retireRangeSinceEjjjyPbPy",
       "__ZN19AGXDeviceUserClient6submitEjPKvmPvmP25NativeAdrenoSubmitRefusalP20NativeAdrenoPinTable"
     ]
   },
