@@ -273,6 +273,32 @@ void testAnotherSeedsStoreKept (const Case &c)
 
 }  // namespace
 
+// native-ufs-pool-only=1 on macos_data or linux_data (not the dedicated macos): the store an earlier version made, bound and
+// without kSystem, and the installer's system disk are both resumed; neither open writes.
+void testPoolOnlyWindow (const Case &c)
+{
+  constexpr uint64_t lba = 12345;
+  for (int system = 0; system < 2; ++system) {
+    Device d = systemStore (c);
+    persist::encodeHeader (d.blocks.data (), c.pages, c.empty, 7, system ? persist::kSelfContained | persist::kSystem : 0,
+                           system ? c.pages : 0, lba);
+    const std::vector<uint8_t> before = d.blocks;
+    persist::Overlay o;
+    std::vector<uint8_t> bits (persist::bitmapBlocks (c.pages) * persist::kBlock, 0);
+    assert (o.open (d, c.pages, c.empty, false, bits.data (), false, 0, lba, lba, persist::openPolicy (false, true)) ==
+            persist::Open::Resumed);
+    assert (o.active && o.system == bool (system) && o.present == c.pages && d.writes == 0 && d.blocks == before);
+    // A system disk without every page of its own is still refused.
+    if (system) {
+      persist::encodeHeader (d.blocks.data (), c.pages, c.empty, 7, persist::kSystem, c.pages, lba);
+      assert (o.open (d, c.pages, c.empty, false, bits.data (), false, 0, lba, lba, persist::openPolicy (false, true)) ==
+              persist::Open::Failed && !o.active);
+    }
+  }
+  assert (persist::openPolicy (true, true) == persist::OpenPolicy::System);
+  assert (persist::openPolicy (false, false) == persist::OpenPolicy::Normal);
+}
+
 int main (int argc, char **argv)
 {
   if (argc != 6) {
@@ -293,6 +319,7 @@ int main (int argc, char **argv)
   testEmptySeedMakesNoStore (c);
   testOrdinaryStoresUnchanged (c);
   testAnotherSeedsStoreKept (c);
+  testPoolOnlyWindow (c);
   const std::vector<uint8_t> disk = readFile (argv[3]);
   assert (disk.size () == c.pages * persist::kBlock);
   testInterruptedInstall (c, disk, readFile (argv[4]), readFile (argv[5]));

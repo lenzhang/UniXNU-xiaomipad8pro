@@ -525,7 +525,7 @@ public:
         // (ResumeOnly then refuses a store whose header is not bound to exactly this window).
         const uint64_t requested = bindRequested();
         const uint64_t bind = dedicated ? 0 : (requested ? requested : first);
-        const auto policy = systemSeed ? persist::OpenPolicy::System : resumeOnly ? persist::OpenPolicy::ResumeOnly : persist::OpenPolicy::Normal;
+        const auto policy = persist::openPolicy(dedicated, resumeOnly);
         const auto result = overlayBits && setup.data
           ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, setup.data, discardRequested(), replaceRequested(),
                          bind, first, policy)

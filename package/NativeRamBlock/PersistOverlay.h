@@ -136,6 +136,12 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
 enum class Open { Resumed, Fresh, Blank, Failed, Kept, Missing };
 enum class OpenPolicy { Normal, ResumeOnly, System };
+// The store this boot asks for: the dedicated macos partition holds a system disk only. A pool-only macos_data or linux_data holds
+// either an earlier pool-only store or a system disk, and both are only ever resumed.
+inline OpenPolicy openPolicy (bool dedicated, bool poolOnly)
+{
+  return dedicated ? OpenPolicy::System : poolOnly ? OpenPolicy::ResumeOnly : OpenPolicy::Normal;
+}
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
@@ -204,7 +210,7 @@ struct Overlay {
         header = 3;
       }
       system = flags & kSystem;
-      if (system != systemSeed || (system && (!sameSeed || !(flags & kSelfContained)))) header = 3;
+      if ((!resumeOnly && system != systemSeed) || (system && (!sameSeed || !(flags & kSelfContained)))) header = 3;
       selfContained = header == 0 && (flags & kSelfContained);
     }
     if (resumeOnly && (header || !sameSeed)) return Open::Failed;
