@@ -151,11 +151,11 @@ public:
     // For the next changes().
     void put(const SparseTile& tile, Place place)
     {
+        changed_.push_back(tile);
         if (place.memory)
             places_[tile.key()] = std::move(place);
         else
             places_.erase(tile.key());
-        changed_.push_back(tile);
     }
 
     struct Change {
@@ -163,7 +163,9 @@ public:
         std::vector<PagePair> pages;    // Ascending, each page once.
     };
 
-    // What the kernel has to be told since the last call: one change for each memory.
+    // A snapshot, one change per memory. A bind can fail partway through a
+    // batch. Keep every dirty tile so retrying publishes the latest desired
+    // mapping even for pages that a previous request already changed.
     std::vector<Change> changes()
     {
         std::ranges::sort(changed_, {}, &SparseTile::key);
@@ -176,11 +178,13 @@ public:
                 change = result.insert(result.end(), Change{place.memory, {}});
             add_pages(tile, place.tile * (tile_bytes / sparse_page), change->pages);
         }
-        changed_.clear();
         for (auto& change : result)
             std::ranges::sort(change.pages, {}, &PagePair::page);
         return result;
     }
+
+    // Only after the last BoBind of the snapshot has succeeded.
+    void acknowledge() { changed_.clear(); }
 
     // Leaves no tile in place, and changes no page.
     template <typename Function>

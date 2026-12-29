@@ -12,6 +12,30 @@ struct DirectSparseMemory {
     BufferHandle backing;
     std::vector<uint32_t> free;   // the tiles of a sparse heap that nothing has, the next one last
     NSUInteger tileBytes = 0;     // of a sparse heap
+    // A move can leave two resources referring to a tile until the source
+    // unbind succeeds. Count both, including changes still awaiting a reply.
+    std::vector<uint32_t> references = {};
+    struct Released {
+        std::function<bool()> reclaimed;
+        std::vector<uint32_t> tiles;
+    };
+    std::vector<Released> released = {};
+
+    void drop(uint32_t tile)
+    {
+        if (!--references[tile])
+            free.push_back(tile); // capacity for the whole heap was allocated at creation
+    }
+    void collect()
+    {
+        std::erase_if(released, [&](const Released& batch) {
+            if (!batch.reclaimed())
+                return false;
+            for (auto tile : batch.tiles)
+                drop(tile);
+            return true;
+        });
+    }
 };
 
 static bool directSparseSupported()
@@ -37,32 +61,56 @@ struct DirectSparse {
     DirectSparse(auto&& shape, uint32_t tileBytes) : tiles(shape, tileBytes) {}
     DirectSparse(const DirectSparse&) = delete;
     DirectSparse& operator=(const DirectSparse&) = delete;
+    std::vector<uint32_t> retiring; // heap tiles still reachable through the old leaves
+
     ~DirectSparse()
     {
-        // The kernel drops the pages with the addresses. A tile's next owner gets it from the worker, which waits for the GPU first.
+        if (!heap)
+            return;
         std::lock_guard lock(directSparseLock());
-        if (heap)
-            tiles.take_all([&](const Tiles::Place& place) { heap->free.push_back(place.tile); });
+        // Other views or jobs can keep the address BO alive. Even its last
+        // release can be deferred by the kernel. Never recycle on a failed free.
+        try {
+            tiles.take_all([&](const Tiles::Place& place) { retiring.push_back(place.tile); });
+            if (!retiring.empty()) {
+                heap->collect();
+                heap->released.push_back({render::unwrap(addresses.get()).sparse_reclaimed(), std::move(retiring)});
+            }
+        } catch (...) {
+            // Without a retirement record the heap must keep the tiles reserved.
+        }
     }
 
     // The rest is for the worker, under the lock.
+    void place(const tex::SparseTile& tile, uint32_t index)
+    {
+        tiles.put(tile, {heap, index});
+        ++heap->references[index];
+    }
     bool map(const tex::SparseTile& tile)
     {
         if (tiles.place_of(tile).memory)
             return true;
         if (heap->free.empty())
+            heap->collect();
+        if (heap->free.empty())
             return false;
-        tiles.put(tile, {heap, heap->free.back()});
+        place(tile, heap->free.back());
         heap->free.pop_back();
         return true;
     }
     void unmap(const tex::SparseTile& tile)
     {
-        const auto place = tiles.place_of(tile);
-        if (!place.memory)
+        const auto old = tiles.place_of(tile);
+        if (!old.memory)
             return;
-        heap->free.push_back(place.tile);
-        tiles.put(tile, {});
+        retiring.push_back(old.tile);
+        try {
+            tiles.put(tile, {});
+        } catch (...) {
+            retiring.pop_back();
+            throw;
+        }
     }
     void bind()
     {
@@ -70,6 +118,12 @@ struct DirectSparse {
         for (const auto& change : tiles.changes())
             engine.bind_pages(render::unwrap(addresses.get()),
                               change.memory ? render::unwrap(change.memory->backing.get()) : render::RenderBuffer{}, change.pages);
+        // A throw from any BoBind, including a later batch, leaves both
+        // lists intact. Replaying the desired mappings is idempotent.
+        tiles.acknowledge();
+        for (auto tile : retiring)
+            heap->drop(tile);
+        retiring.clear();
     }
 };
 

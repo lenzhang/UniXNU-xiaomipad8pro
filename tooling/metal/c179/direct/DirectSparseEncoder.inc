@@ -51,6 +51,9 @@ static void directMapTiles(NAMDirectTexture* texture, MTLSparseTextureMappingMod
             return;
         }
     }
+    // A later mapping in this encoder may need the same heap space.
+    if (mode == MTLSparseTextureMappingModeUnmap)
+        sparse.bind();
 }
 
 static void directMoveTiles(DirectSparse& source, const std::vector<tex::SparseTile>& from,
@@ -60,8 +63,8 @@ static void directMoveTiles(DirectSparse& source, const std::vector<tex::SparseT
         const auto place = source.tiles.place_of(from[i]);
         if (!place.memory || destination.tiles.place_of(to[i]).memory)
             continue;
-        source.tiles.put(from[i], {});
-        destination.tiles.put(to[i], place);
+        source.unmap(from[i]);
+        destination.place(to[i], place.tile);
     }
 }
 

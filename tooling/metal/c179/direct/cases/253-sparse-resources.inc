@@ -518,4 +518,50 @@ static void dm253(id<MTLDevice> device, char**)
         planes.usage = MTLTextureUsageRenderTarget;
         require([small newTextureWithDescriptor:planes] == nil, "dm253 a format of two planes cannot be sparse");
     }
+
+    // A destroyed texture can leave its address BO waiting on the kernel.
+    const auto defer = symbol<decltype(&piano_phase3_host_defer_frees)>("piano_phase3_host_defer_frees");
+    auto delayed = sparseHeap(device, 1);
+    @autoreleasepool {
+        auto image = sparse(delayed, inTiles(device, 1, 1));
+        submit([&](id<MTLResourceStateCommandEncoder> encoder) {
+            [encoder updateTextureMapping:image mode:map region:one(0, 0) mipLevel:0 slice:0];
+        });
+        defer(true);
+    }
+    require(delayed.usedSize == tile16, "dm253 a deferred free holds the heap tile");
+    defer(false);
+    require(!delayed.usedSize, "dm253 the progress page released the heap tile");
+
+    // A real transport retry timeout. The only tile remains bound to the
+    // first image. A no-op unmap must replay the unsent change exactly once.
+    @autoreleasepool {
+        const auto busy = symbol<decltype(&piano_phase3_host_busy_binds)>("piano_phase3_host_busy_binds");
+        auto pool = sparseHeap(device, 1);
+        auto image = sparse(pool, inTiles(device, 1, 1));
+        auto other = sparse(pool, inTiles(device, 1, 1));
+        const auto update = [&](id<MTLTexture> texture, MTLSparseTextureMappingMode mode) {
+            submit([&](id<MTLResourceStateCommandEncoder> encoder) {
+                [encoder updateTextureMapping:texture mode:mode region:one(0, 0) mipLevel:0 slice:0];
+            });
+        };
+        update(image, map);
+        const auto before = pagesOf(image);
+        require(mapped(image) == tile16 / page, "dm253 all pages initially bound");
+        busy(true);
+        auto commands = [queue commandBuffer];
+        change(commands, [&](id<MTLResourceStateCommandEncoder> encoder) {
+            [encoder updateTextureMapping:image mode:unmap region:one(0, 0) mipLevel:0 slice:0];
+        });
+        [commands commit];
+        [commands waitUntilCompleted];
+        require(busy(false) > 1 && commands.status == MTLCommandBufferStatusError, "dm253 BoBind retries expired");
+        require(pagesOf(image) == before && pool.usedSize == tile16, "dm253 failed unbind keeps the original tile reserved");
+        update(other, map);
+        require(!mapped(other) && pagesOf(image) == before, "dm253 another texture cannot reuse a still-bound tile");
+        update(image, unmap);
+        require(!mapped(image) && !pool.usedSize, "dm253 retry delivers the pending unbind");
+        update(other, map);
+        require(pagesOf(other) == before && pool.usedSize == tile16, "dm253 one reuse after acknowledgement");
+    }
 }
