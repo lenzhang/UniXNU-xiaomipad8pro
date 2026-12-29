@@ -1,0 +1,1 @@
+| `tooling/installer/ui/xiaohongshu.h` | GPL-2.0-or-later, Copyright (c) 2026 Leo Zhang | QR modules sampled from this project's `docs/media/follow-xiaohongshu.png` (commit `dde475e76a`). The installer draws the quiet zone and badge with LVGL. |

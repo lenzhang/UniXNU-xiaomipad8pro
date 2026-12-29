@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "ui.h"
+#include "xiaohongshu.h"
 
 /* The screens were laid out for a panel 2400 px high. PX is a length of theirs on this one, UNITS the way back. */
 #define PANEL_W 3200
@@ -55,7 +56,7 @@
 /* ---- text ---- */
 
 enum {
-    S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
+    S_HEADER, S_FOOTER, S_RED, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
@@ -74,6 +75,7 @@ enum {
 static const char *const STR[S_COUNT][2] = {
     [S_HEADER] = { "小米平板 8 Pro · macOS 安装", "Xiaomi Pad 8 Pro · macOS Installer" },
     [S_FOOTER] = { "© yzddmr6, UniXNU-piano · " REPO_URL, "© yzddmr6, UniXNU-piano · " REPO_URL },
+    [S_RED] = { "爸爸的魔法工坊（小红书号：947800577）", "爸爸的魔法工坊 · RED ID: 947800577" },
     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
     [S_START] = { "开始", "Start" },
@@ -356,13 +358,47 @@ static void hline(lv_obj_t *p, int w)
     box(p, 0, 0, w, 2, C_BDR, -1, 0, 0);
 }
 
-static void frame(void)
+/* Draw whole runs in physical pixels, with four blank modules on every side. */
+enum { QR_SIDE = sizeof xhs_rows / sizeof *xhs_rows, QR_PX = 7, QR_SIZE = (QR_SIDE + 8) * QR_PX };
+
+static void draw_qr(lv_event_t *e)
+{
+    lv_area_t area;
+    lv_obj_get_coords(lv_event_get_target_obj(e), &area);
+    lv_draw_rect_dsc_t ink;
+    lv_draw_rect_dsc_init(&ink);
+    ink.bg_color = lv_color_black();
+    ink.bg_opa = LV_OPA_COVER;
+    for (int y = 0; y < QR_SIDE; y++) {
+        int top = area.y1 + (4 + y) * QR_PX;
+        for (int x = 0; x < QR_SIDE; x++) {
+            if (!(xhs_rows[y] & (1u << x)))
+                continue;
+            int start = x;
+            while (x + 1 < QR_SIDE && (xhs_rows[y] & (1u << (x + 1))))
+                x++;
+            lv_area_t run = { area.x1 + (4 + start) * QR_PX, top, area.x1 + (5 + x) * QR_PX - 1, top + QR_PX - 1 };
+            lv_draw_rect(lv_event_get_layer(e), &ink, &run);
+        }
+    }
+}
+
+static void frame(int follow)
 {
     lv_obj_t *l = text(root, T(S_HEADER), F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 38);
     box(root, 0, 138, W, 2, C_BDR, -1, 0, 0);
     l = text(root, T(S_FOOTER), F44, C_MUTED, 0);
-    lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -48);
+    lv_obj_align(l, follow ? LV_ALIGN_BOTTOM_LEFT : LV_ALIGN_BOTTOM_MID, follow ? M : 0, -48);
+    if (follow) {
+        lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 32);
+        lv_obj_align(row, LV_ALIGN_BOTTOM_RIGHT, -M, -48);
+        lv_obj_t *badge = box(row, 0, 0, 184, 84, 0xFF2442, -1, 0, 42);
+        lv_obj_center(text(badge, "小红书", F52, 0xFFFFFF, 0));
+        text(row, T(S_RED), F44, C_FG, 0);
+        lv_obj_t *qr = box(row, 0, 0, UNITS(QR_SIZE) + 1, UNITS(QR_SIZE) + 1, 0xFFFFFF, -1, 0, 0);
+        lv_obj_add_event_cb(qr, draw_qr, LV_EVENT_DRAW_MAIN, NULL);
+    }
 }
 
 /* ---- state ---- */
@@ -1011,7 +1047,7 @@ static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
     lv_obj_set_pos(t, x, y);
     lv_obj_set_size(t, w, 140);
     lv_textarea_set_one_line(t, true);
-    lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_set_click_focusable(t, false);
     lv_obj_set_style_text_font(t, font[F52], 0);
     lv_obj_set_style_text_color(t, lv_color_hex(C_FG), 0);
     lv_obj_set_style_text_color(t, lv_color_hex(C_MUTED), LV_PART_TEXTAREA_PLACEHOLDER);
@@ -1382,13 +1418,13 @@ static void step_icon(lv_obj_t *row, const char *state)
 static void fill_steps(const cJSON *m)
 {
     lv_obj_clean(pg_steps);
-    lv_obj_add_flag(pg_network, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(pg_network, true);
     const cJSON *s;
     cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(m, "steps")) {
         const char *state = jstr(s, "state") ? jstr(s, "state") : "pending";
         lv_obj_t *row = box(pg_steps, 0, 0, 1132, 156, -1, -1, 0, 0);
         if (!strcmp(state, "active") && jstr(s, "id") && !strcmp(jstr(s, "id"), "download"))
-            lv_obj_remove_flag(pg_network, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(pg_network, false);
         step_icon(row, state);
         int pending = strcmp(state, "done") && strcmp(state, "active");
         lv_obj_t *l = text(row, name_of(STEP_NAMES, jstr(s, "id")), F52, pending ? C_MUTED : C_FG, 0);
@@ -1569,7 +1605,7 @@ static void draw(const cJSON *m, int entering)
     pg_steps = NULL;
     hold_fill = NULL;
     ta = proxy_ta = kb = NULL;
-    frame();
+    frame(!strcmp(s, "welcome") || !strcmp(s, "progress") || !strcmp(s, "done"));
     if (!strcmp(s, "welcome"))
         build_welcome(m);
     else if (!strcmp(s, "layouts"))
@@ -1709,6 +1745,6 @@ int ui_init(lv_display_t *disp, const char *font_path, int english)
     lv_obj_set_style_text_color(root, lv_color_hex(C_FG), 0);
     lv_timer_create(hold_tick, 30, NULL);
     done_timer = lv_timer_create(done_tick, 1000, NULL);
-    frame();
+    frame(0);
     return 0;
 }
