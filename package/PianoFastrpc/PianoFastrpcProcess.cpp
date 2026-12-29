@@ -1118,7 +1118,8 @@ int freeBuffer(PfClient *client, int32_t handle) {
 // One outstanding client request to the root, as before. Its process is already ready. Keep the
 // handle and process stable until the caller commits the DSP outcome under the lock. Other handles
 // can be pinned, and ordinary calls can take process references, even if this reply is slow.
-int bufferRequest(PfClient *client, int32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, int32_t *status) {
+// noinline: its call rules stay off the frames of the callers, which hold the request (384-byte limit).
+__attribute__((noinline)) int bufferRequest(PfClient *client, int32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, int32_t *status) {
     PfProcess *const p = client->process;
     client->mapping = handle;
     PfCallRules rules;
