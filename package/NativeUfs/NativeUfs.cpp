@@ -1574,6 +1574,7 @@ static bool hostBringUp (const char **why)
 
 namespace {
 #include "RootLayout.h"
+#include "EspVirtualGpt.h"
 #include "XblLogSnapshot.h"
 #include "RootWindowRead.h"
 #include "RootDirectRead.h"
@@ -2437,6 +2438,95 @@ IOReturn NativeUfsSharedBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UIn
   return kIOReturnSuccess;
 }
 
+class NativeUfsEspBlock : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors (NativeUfsEspBlock)
+  StoreWindow window{};
+  uint8_t *meta = nullptr;
+public:
+  bool start (IOService *provider) override {
+    if (!IOBlockStorageDevice::start (provider)) return false;
+    window = gEspWindow;
+    if (!window.blocks) return false;
+    meta = static_cast<uint8_t *> (IOMallocData (kEspGptMetaBlocks * 4096));
+    if (!meta) return false;
+    espVirtualBuildMeta (window, meta);
+    registerService ();
+    return true;
+  }
+  void free () override {
+    if (meta) {
+      IOFreeData (meta, kEspGptMetaBlocks * 4096);
+      meta = nullptr;
+    }
+    IOBlockStorageDevice::free ();
+  }
+  IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
+  IOReturn doFormatMedia (UInt64) override { return kIOReturnUnsupported; }
+  UInt32 doGetFormatCapacities (UInt64 *, UInt32) const override { return 0; }
+  char *getVendorString () override { return const_cast<char *> ("Native"); }
+  char *getProductString () override { return const_cast<char *> ("UFS EFI"); }
+  char *getRevisionString () override { return const_cast<char *> ("1.0"); }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 EFI System Partition"); }
+  IOReturn reportBlockSize (UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = espVirtualTotalBlocks (window.blocks) - 1; return kIOReturnSuccess; }
+  IOReturn reportMediaState (bool *present, bool *changed) override {
+    *present = gHost.ready && !isInactive ();
+    if (changed) *changed = false;
+    return kIOReturnSuccess;
+  }
+  IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
+  IOReturn doSynchronizeCache () override { return isInactive () ? kIOReturnNotReady : hostSyncCache (); }
+  IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
+  IOReturn doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                             IOStorageAttributes *, IOStorageCompletion *completion) override {
+    const uint64_t total = espVirtualTotalBlocks (window.blocks);
+    if (!buffer || !completion || !completion->action || !count || block >= total || count > total - block ||
+        buffer->getLength () < count * 4096) return kIOReturnBadArgument;
+    if (isInactive () || !gHost.ready || !meta) return kIOReturnNotReady;
+    const auto direction = buffer->getDirection ();
+    if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
+    if (direction == kIODirectionOut) {
+      uint64_t physLba = 0;
+      if (!espVirtualWriteAllowed (window, block, count, &physLba)) return kIOReturnNotWritable;
+      return ufsWriteShared (buffer, physLba, count, completion, true);
+    }
+    const size_t stagingBytes = count <= kDataMax / 4096 ? count * 4096 : kDataMax;
+    auto *staging = static_cast<uint8_t *> (IOMallocData (stagingBytes));
+    if (!staging) return kIOReturnNoMemory;
+    IOReturn status = kIOReturnSuccess;
+    uint64_t done = 0;
+    while (count) {
+      if (const uint8_t *metaBlock = espVirtualMetaBlock (window, meta, block)) {
+        if (buffer->writeBytes (done, metaBlock, 4096) != 4096) { status = kIOReturnIOError; break; }
+        done += 4096;
+        ++block;
+        --count;
+        continue;
+      }
+      const uint64_t physEnd = kEspGptPreBlocks + window.blocks;
+      uint64_t run = physEnd - block;
+      if (run > count) run = count;
+      if (run > stagingBytes / 4096) run = stagingBytes / 4096;
+      const uint32_t blocks = static_cast<uint32_t> (run);
+      const size_t bytes = blocks * 4096;
+      status = hostRead4k (0, window.first + (block - kEspGptPreBlocks), blocks, staging);
+      if (status == kIOReturnSuccess && buffer->writeBytes (done, staging, bytes) != bytes) status = kIOReturnIOError;
+      if (status != kIOReturnSuccess) break;
+      done += bytes;
+      block += blocks;
+      count -= blocks;
+    }
+    IOFreeData (staging, stagingBytes);
+    completion->action (completion->target, completion->parameter, status, done);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors (NativeUfsEspBlock, IOBlockStorageDevice)
+
 #if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
 // The source runtime owns registration and attachment after IOStorageFamily
 // has loaded. No second IOKit personality starts this service in that mode.
@@ -3202,6 +3292,28 @@ static void publishThread (void *, wait_result_t)
     rootDiagnosticFailure (reason);
   }
   gPendingProvider->release ();  // Balanced with successful thread dispatch.
+}
+
+static void publishEspThread (void *argument, wait_result_t)
+{
+  auto *owner = static_cast<NativeUfs *> (argument);
+  if (OSDictionary *matching = IOService::serviceMatching ("IOResources")) {
+    if (const OSSymbol *bsd = OSSymbol::withCString (kIOBSDKey)) { matching->setObject ("IOResourceMatched", bsd); bsd->release (); }
+    if (IOService *resources = IOService::waitForMatchingService (matching, 60ULL * kSecondScale)) resources->release ();
+    matching->release ();
+  }
+  NativeUfsEspBlock *device = OSTypeAlloc (NativeUfsEspBlock);
+  const bool attached = gStoreGeometryValid && !owner->isInactive () && native_ufs_store_gpt_check () == 0 &&
+                        device && device->init (static_cast<OSDictionary *> (nullptr)) && device->attach (owner);
+  if (attached && device->start (owner)) {
+    IOLog ("NativeUfs: published hidden EFI System Partition at LBA %llu, %llu blocks (4 KiB)\n", gEspWindow.first, gEspWindow.blocks);
+  } else {
+    if (attached) device->detach (owner);
+    gEspOpen = false;
+    IOLog ("NativeUfs: EFI System Partition service could not be published\n");
+  }
+  OSSafeReleaseNULL (device);
+  owner->release ();
 }
 
 static void publishSharedThread (void *argument, wait_result_t)
@@ -3990,6 +4102,23 @@ void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWin
   gStoreGeometryValid = true;
   if (openBootJournal ()) publishResource (PIANO_BOOT_STORE, this);
   runtimeQueryStart ();
+  if (espFirst && espBlocks && StoreWindow::canWrite (storeMode ())) {
+    IOLockLock (gHost.lock);
+    const bool espOpened = hostEspOpen ({ espFirst, espBlocks });
+    IOLockUnlock (gHost.lock);
+    if (espOpened) {
+      thread_t espThread = nullptr;
+      retain ();
+      if (kernel_thread_start (publishEspThread, this, &espThread) == KERN_SUCCESS) thread_deallocate (espThread);
+      else {
+        release ();
+        gEspOpen = false;
+        IOLog ("NativeUfs: EFI System Partition publisher thread creation failed\n");
+      }
+    } else {
+      IOLog ("NativeUfs: EFI System Partition write window refused\n");
+    }
+  }
   if (!gWantShared) return;
   IOLog ("NativeUfs: shared: shared=%s source=%s\n", shared.blocks ? "shared_data" : "absent",
          gSharedArgs ? "arg" : "derived");
@@ -4037,6 +4166,7 @@ void NativeUfs::stop (IOService *provider)
     IOLockUnlock (gNvramLifecycle);
   }
   gSharedOpen = false;
+  gEspOpen = false;
   gHost.ready = false;
   gPowerJoin = -1;
   hostIrqStop ();

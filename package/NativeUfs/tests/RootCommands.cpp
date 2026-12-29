@@ -219,6 +219,15 @@ int main ()
   assert (hostWrite4k (0, 301, 2, out.data (), true, nullptr, true) == kIOReturnBadArgument && !m.doorbells);
   assert (hostWrite4k (0, 301, 1, out.data (), true, nullptr, true) == kIOReturnSuccess);
   assert (m.device[ufsSlotUcdOffset (0) + 17] == 8 && hostSyncCache () == 0 && m.syncs == 1);
+  // ESP write window: strictly disjoint from store, log and shared windows.
+  assert (!hostEspOpen ({300, 1}) && !hostEspOpen ({120, 4}));
+  assert (hostEspOpen ({500, 8}));
+  assert (!hostStoreOpen (504, 4) && !hostSharedOpen ({507, 2}) && !hostLogOpen (499, 2));
+  assert (hostWrite4k (0, 500, 1, out.data (), true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 500, 1, out.data (), true, nullptr, true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 499, 2, out.data (), true, nullptr, false, true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 507, 2, out.data (), true, nullptr, false, true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 500, 2, out.data (), true, nullptr, false, true) == kIOReturnSuccess);
   reset (Fault::Timeout);
   assert (hostSharedOpen ({300, 2}));
   assert (hostWrite4k (0, 300, 1, out.data (), true, nullptr, true) != 0);

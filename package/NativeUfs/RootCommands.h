@@ -1011,23 +1011,36 @@ static IOReturn hostReadPrd (uint8_t lun, uint64_t lba, uint32_t blocks, const U
 
 // ---- LUN 0 write windows -------------------------------------------------------------------------------------------
 // Callers validate the layout before opening a write window. The transport checks every WRITE(10) against the open windows.
-static UfsAtomicField<bool, true> gStoreOpen, gLogOpen, gSharedOpen;
+static UfsAtomicField<bool, true> gStoreOpen, gLogOpen, gSharedOpen, gEspOpen;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
-static StoreWindow gSharedWindow;
+static StoreWindow gSharedWindow, gEspWindow;
 
 static bool hostSharedOpen (StoreWindow window)
 {
   if (gSharedOpen || !ufsRangeFitsRead10 (window.first, window.blocks) ||
       (gStoreOpen && window.overlaps (gStoreFirst, gStoreBlocks)) ||
-      (gLogOpen && window.overlaps (gLogFirst, gLogBlocks))) return false;
+      (gLogOpen && window.overlaps (gLogFirst, gLogBlocks)) ||
+      (gEspOpen && window.overlaps (gEspWindow.first, gEspWindow.blocks))) return false;
   gSharedWindow = window;
   gSharedOpen = true;
   return true;
 }
 
+static bool hostEspOpen (StoreWindow window)
+{
+  if (gEspOpen || !ufsRangeFitsRead10 (window.first, window.blocks) ||
+      (gStoreOpen && window.overlaps (gStoreFirst, gStoreBlocks)) ||
+      (gLogOpen && window.overlaps (gLogFirst, gLogBlocks)) ||
+      (gSharedOpen && window.overlaps (gSharedWindow.first, gSharedWindow.blocks))) return false;
+  gEspWindow = window;
+  gEspOpen = true;
+  return true;
+}
+
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
-  if (gLogOpen || !ufsRangeFitsRead10 (first, blocks) || (gSharedOpen && gSharedWindow.overlaps (first, blocks))) return false;
+  if (gLogOpen || !ufsRangeFitsRead10 (first, blocks) || (gSharedOpen && gSharedWindow.overlaps (first, blocks)) ||
+      (gEspOpen && gEspWindow.overlaps (first, blocks))) return false;
   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
   gLogFirst = first;
   gLogBlocks = blocks;
@@ -1048,8 +1061,9 @@ static bool hostDevWritableOpen (uint64_t first, uint64_t blocks)
 }
 #endif
 
-static bool hostInWindow (uint64_t lba, uint32_t blocks, bool shared = false)
+static bool hostInWindow (uint64_t lba, uint32_t blocks, bool shared = false, bool esp = false)
 {
+  if (esp) return gEspOpen && lba >= gEspWindow.first && gEspWindow.contains (lba - gEspWindow.first, blocks);
   if (shared) return gSharedOpen && lba >= gSharedWindow.first && gSharedWindow.contains (lba - gSharedWindow.first, blocks);
 #if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT
   for (unsigned i = 0; i < gDevWritableCount; ++i)
@@ -1071,7 +1085,8 @@ static bool storeUnmapAllowed (const UfsSlot &slot, unsigned direction, unsigned
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
-  if (gStoreOpen || !ufsRangeFitsRead10 (first, blocks) || (gSharedOpen && gSharedWindow.overlaps (first, blocks))) return false;
+  if (gStoreOpen || !ufsRangeFitsRead10 (first, blocks) || (gSharedOpen && gSharedWindow.overlaps (first, blocks)) ||
+      (gEspOpen && gEspWindow.overlaps (first, blocks))) return false;
   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
   gStoreFirst = first;
   gStoreBlocks = blocks;
@@ -1081,10 +1096,10 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false,
-                            bool *live = nullptr, bool shared = false)
+                            bool *live = nullptr, bool shared = false, bool esp = false)
 {
   if (live) *live = false;
-  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks, shared)) {
+  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks, shared, esp)) {
     return kIOReturnBadArgument;
   }
   return hostTransfer4k (lun, lba, blocks, nullptr, src, fua, live, false);
@@ -1239,9 +1254,9 @@ static IOReturn hostStoreBeginPages (UfsStoreOp &op, uint64_t lba, uint32_t bloc
 static bool hostAnyWritable (void)
 {
 #if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT
-  return gStoreOpen || gLogOpen || gSharedOpen || gDevWritableCount;
+  return gStoreOpen || gLogOpen || gSharedOpen || gEspOpen || gDevWritableCount;
 #else
-  return gStoreOpen || gLogOpen || gSharedOpen;
+  return gStoreOpen || gLogOpen || gSharedOpen || gEspOpen;
 #endif
 }
 

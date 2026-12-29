@@ -5,7 +5,8 @@
 
 // Included after RootCommands.h. The caller checked the descriptor and shared
 // window. Preserve its per-command snapshot boundary, shared LUN check and FUA.
-static IOReturn ufsWriteShared (IOMemoryDescriptor *source, uint64_t lba, uint64_t blocks, IOStorageCompletion *completion)
+static IOReturn ufsWriteShared (IOMemoryDescriptor *source, uint64_t lba, uint64_t blocks, IOStorageCompletion *completion,
+                                bool esp = false)
 {
   const size_t capacity = blocks <= kDataMax / 4096 ? blocks * 4096 : kDataMax;
   // As for NativeRamBlock stages, only this request owns the wired allocation.
@@ -27,7 +28,8 @@ static IOReturn ufsWriteShared (IOMemoryDescriptor *source, uint64_t lba, uint64
 
     // hostTransfer4k maps the entire chunk or copies it to the slot. It owns
     // cache ordering, retries and the wait. No refill until that wait succeeds.
-    status = hostWrite4k (0, lba, n, stage, true, &live, true);
+    status = esp ? hostWrite4k (0, lba, n, stage, true, &live, false, true)
+                 : hostWrite4k (0, lba, n, stage, true, &live, true);
     if (status != kIOReturnSuccess) break;
     done += bytes;
     lba += n;

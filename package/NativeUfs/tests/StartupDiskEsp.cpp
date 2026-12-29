@@ -51,6 +51,7 @@ void SHA256_Final(uint8_t *, SHA256_CTX *) { assert(false); }
 UfsRootDiagnostics gRootDiagnostic;
 void rootStage(const char *) {}
 #include "../RootLayout.h"
+#include "../EspVirtualGpt.h"
 
 void put16(uint8_t *p, uint16_t x) {
     p[0] = uint8_t(x);
@@ -495,14 +496,67 @@ void fuzzFat() {
         assert(!reads.empty() && reads.size() <= 4096);
     }
 }
+void checkEspVirtualGpt() {
+    StoreWindow phys{90'139'648, 524'288};
+    std::vector<uint8_t> meta(kEspGptMetaBlocks * kBlock);
+    espVirtualBuildMeta(phys, meta.data());
+    const uint64_t total = espVirtualTotalBlocks(phys.blocks);
+    assert(total == phys.blocks + 11);
+
+    // Load virtual metadata blocks into our mock disk and validate MBR, primary GPT and alternate GPT.
+    disk.clear();
+    for (uint64_t v = 0; v < kEspGptPreBlocks; ++v)
+        memcpy(disk[v].data(), espVirtualMetaBlock(phys, meta.data(), v), kBlock);
+    for (uint64_t v = kEspGptPreBlocks + phys.blocks; v < total; ++v)
+        memcpy(disk[v].data(), espVirtualMetaBlock(phys, meta.data(), v), kBlock);
+    assert(espVirtualMetaBlock(phys, meta.data(), kEspGptPreBlocks) == nullptr);
+    assert(espVirtualMetaBlock(phys, meta.data(), kEspGptPreBlocks + phys.blocks - 1) == nullptr);
+
+    assert(disk[0][446 + 4] == 0xee && disk[0][510] == 0x55 && disk[0][511] == 0xaa);
+    const uint8_t *hdr = disk[1].data();
+    assert(!memcmp(hdr, "EFI PART", 8) && le32(hdr + 8) == 0x00010000U && le32(hdr + 12) == 92U);
+    assert(rootCrc32(hdr, 92, true) == le32(hdr + 16));
+    assert(le64(hdr + 24) == 1 && le64(hdr + 32) == total - 1);
+    assert(le64(hdr + 40) == kEspGptPreBlocks && le64(hdr + 48) == kEspGptPreBlocks + phys.blocks - 1);
+    assert(le64(hdr + 72) == 2 && le32(hdr + 80) == 128 && le32(hdr + 84) == 128);
+    assert(rootCrc32(meta.data() + 2 * kBlock, 128 * 128) == le32(hdr + 88));
+
+    static constexpr uint8_t kEfiType[16] = {
+        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+        0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b
+    };
+    const uint8_t *entry0 = disk[2].data();
+    assert(!memcmp(entry0, kEfiType, 16) && rootEntryUsed(entry0));
+    assert(le64(entry0 + 32) == kEspGptPreBlocks && le64(entry0 + 40) == kEspGptPreBlocks + phys.blocks - 1);
+    assert(gptNameMatches(entry0, "EFI System Partition", sizeof("EFI System Partition") - 1));
+
+    uint8_t scratch[131072];
+    gScratch = scratch;
+    RootLayout parsed{};
+    parsed.gptEntryCount = 128;
+    parsed.gptEntriesCrc = le32(hdr + 88);
+    assert(checkAlternateGpt(&parsed, total - 1, kEspGptPreBlocks, kEspGptPreBlocks + phys.blocks - 1, hdr + 56, 4));
+
+    uint64_t physLba = 0;
+    assert(!espVirtualWriteAllowed(phys, 0, 1, &physLba));
+    assert(!espVirtualWriteAllowed(phys, 5, 1, &physLba));
+    assert(!espVirtualWriteAllowed(phys, 5, 2, &physLba));
+    assert(!espVirtualWriteAllowed(phys, kEspGptPreBlocks + phys.blocks, 1, &physLba));
+    assert(!espVirtualWriteAllowed(phys, kEspGptPreBlocks + phys.blocks - 1, 2, &physLba));
+    assert(espVirtualWriteAllowed(phys, kEspGptPreBlocks, 1, &physLba) && physLba == phys.first);
+    assert(espVirtualWriteAllowed(phys, kEspGptPreBlocks + phys.blocks - 1, 1, &physLba) &&
+           physLba == phys.first + phys.blocks - 1);
+}
+
 } // namespace
 
 int main() {
     checkGpt();
     checkPartitionNames();
     checkPoolAndShared();
+    checkEspVirtualGpt();
     checkFat(512);
     checkFat(4096);
     fuzzFat();
-    puts("PASS legacy GPT/ESP, pool-only and shared_data validation, FAT32 geometry, LFN, truncated/cyclic chains and 4,000 mutations");
+    puts("PASS legacy GPT/ESP, pool-only and shared_data validation, virtual EFI GPT wrapper, FAT32 geometry, LFN, truncated/cyclic chains and 4,000 mutations");
 }
