@@ -134,7 +134,8 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
     first, workspace = workspace_of(window.size, window.pages)
     _, main = system_disk.geometry(logical)
     grown = (workspace * PAGE - main[0]) // CHUNK * CHUNK
-    system_disk.geometry(workspace * PAGE)  # the installed size can fit while downloads leave too little room
+    if grown <= 0:
+        raise ValueError('no main container space after reserving 24 GiB for downloads')
     tail = window.size - (first + workspace) * PAGE
     start = window.offset + first * PAGE
     with open(device, 'r+b', buffering=0) as dest:

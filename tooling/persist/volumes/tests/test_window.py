@@ -329,6 +329,20 @@ class Files(unittest.TestCase):
             self.assertEqual(struct.unpack_from('<QQ', header, 24), (at//512, (size-at)//512))
         self.assertEqual(sd.gpt_pages(size, size-sd.MIB)[size//P-1][-512:], parts[size-512])
 
+    def test_packed_piano_seed(self):
+        packed = self.root/'seed'
+        packed.write_bytes(struct.pack('<8sIIQQQQ', b'DBRDISK1', 1, P, 8*P, 1, 2*P, P) + b'X'*P)
+        seen = []
+        def capture(tools, name, script, disks, log, **kw):
+            if name == 'Data':
+                self.assertIn('org.unixnu.piano.data-template.plist', script)
+                self.assertFalse(disks[-1][1])
+                seen.append(Path(disks[-1][0]).read_bytes())
+        with patch.object(apfs_vm, 'job', capture):
+            build.stage_data(None, (self.target, P, 8*P), None, self.root, {'data_seed': packed})
+        self.assertEqual(seen, [bytes(2*P)+b'X'*P+bytes(5*P)])
+        self.assertEqual(packed.read_bytes()[:8], b'DBRDISK1')
+
     def test_placement_and_boot(self):
         backend = apfs_vm.Local(self.root, 'module', self.root)
         jobs = []

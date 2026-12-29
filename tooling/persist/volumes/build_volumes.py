@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the Piano system disk from the verified IPSW members and the desktop owner's Data seed."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
 import tempfile
 
-from . import system_disk
+from . import packed_ramdisk, system_disk
 from .apfs_vm import HERE, Local, job, q, volume_job
 
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': '0BAB6062-B9B4-4F63-BA6D-B774C1509568',
@@ -19,12 +20,34 @@ ARCHIVE_OPTIONS = """export TAR_OPTIONS='--xattrs --xattrs-include=trusted.apfs.
 """
 
 
+@contextmanager
+def seed_image(seed, tmp):
+    """Piano ESP seeds are raw or DBRDISK1. Expose the same APFS bytes to the read-only mount."""
+    if not seed:
+        yield None
+        return
+    with open(seed, 'rb') as src:
+        if src.read(8) != b'DBRDISK1':
+            yield seed
+            return
+    logical, extents = packed_ramdisk.regions(Path(seed).read_bytes())
+    if not extents:  # the installer seed describes only the capacity
+        yield None
+        return
+    with tempfile.TemporaryDirectory(dir=tmp) as folder:
+        raw = Path(folder) / 'seed.apfs'
+        with raw.open('xb') as dst:
+            dst.truncate(logical)
+            for start, data in extents:
+                dst.seek(start)
+                dst.write(data)
+        yield raw
+
+
 def stage_data(tools, container, os_image, tmp, recipe):
     """Use Piano's prepared Data APFS volume or the setup owner's tar over Apple's template."""
     work = tmp.parent
     inputs = {'os': (os_image, 'apfs') if os_image else (VOLUME['System'], 'volume')}
-    if recipe.get('data_seed'):
-        inputs['seed'] = recipe['data_seed'], 'apfs'
     if recipe.get('overlay'):
         inputs['overlay'] = recipe['overlay'], 'file'
     env = {'SEED_USER': recipe.get('user', ''), 'SEED_TEMPLATES': ' '.join(recipe.get('templates', []))}
@@ -33,8 +56,10 @@ def stage_data(tools, container, os_image, tmp, recipe):
                          ('Library/LaunchDaemons/org.unixnu.piano.data-template.plist', 'data-template.plist')):
         script += f"mkdir -p {Path(path).parent}\ncat > {path} <<'PIANO_EOF'\n{(HERE/source).read_text()}PIANO_EOF\n"
     script += 'chmod 755 usr/local/libexec/piano-data-template\n'
-    volume_job(tools, 'Data', container, VOLUME['Data'], script,
-               work/'Data.log', inputs=inputs, env=env)
+    with seed_image(recipe.get('data_seed'), tmp) as seed:
+        if seed:
+            inputs['seed'] = seed, 'apfs'
+        volume_job(tools, 'Data', container, VOLUME['Data'], script, work/'Data.log', inputs=inputs, env=env)
     verify = '''if test -n "${overlay:-}"; then /usr/bin/tar -df "$overlay"; fi
 test -d private/var/db/dslocal/nodes/Default/users
 ls -ld Library/Apple Users Volumes private/var
