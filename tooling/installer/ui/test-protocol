@@ -70,8 +70,11 @@ def main():
     restore = [step for m, labels in zip([m for m in samples if m.get('mode') == 'restore-android'],
                                          [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android']])
                for step in (m, *({'tap': label} for label in labels))]
+    FOOTER = '© lenzhang · © yzddmr6 · github.com/lenzhang/UniXNU-xiaomipad8pro'
+    BRAND = '爸爸的魔法工坊（小红书号：947800577）'
+    WINDOWS_NOTE = 'Windows：预留分区（Microsoft Basic Data），后续可自行安装 ARM64 Windows'
     feed = [
-        first['welcome'], {'tap': '小红书'}, {'tap': '爸爸的魔法工坊（小红书号：947800577）'},
+        first['welcome'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         {'tap': 'English'}, {'tap': '爸爸的魔法工坊 · RED ID: 947800577'}, {'tap': '中文'}, {'tap': '开始'},
         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=boot)),
         {'tap': '默认系统'}, {'tap': '点选即保存'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
@@ -82,27 +85,42 @@ def main():
                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
           for step in (m, {'tap': label})),
         {'tap': '重装 macOS'},
-        first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'},
+        first['layouts'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
+        {'tap': '预留 Ubuntu'}, {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'},
         {'tap': '调整大小'}, {'press': bar(64)}, {'move': bar(120)}, {'release': 1}, {'tap': '120 GB'}, {'tap': '72 GB'},
         # Continue does nothing while the number is out of range.
         *digits('1'), {'tap': '继续'}, BACKSPACE, *digits('99'), {'tap': '102 GB'},
         {'tap': '继续'}, {'press': bar(355)}, {'move': bar(379)}, {'release': 1}, {'tap': '78 GB'},
         {'press': bar(219)}, {'move': at(5000, 620)}, {'release': 1}, {'tap': '258 GB'}, {'tap': '返回'},
         {'tap': 'Android 120 GB  ·  Ubuntu 258 GB  ·  共享卷 1 GB  ·  macOS 78 GB'}, {'tap': '继续'},
-        {'tap': 'Ubuntu + macOS'}, {'tap': 'Android + Ubuntu + macOS'},
-        {'tap': 'Android 64 GB  ·  Ubuntu 128 GB  ·  共享卷 136 GB  ·  macOS 129 GB'}, {'tap': '返回'},
-        fixed, {'tap': '继续'}, layouts, {'tap': 'macOS'}, {'tap': '继续'},
-        first['account'], key(2, 357), {'tap': at(2400, 470)}, key(0, 340),
+        {'tap': '保留 HyperOS'}, {'tap': 'Ubuntu + macOS'}, {'tap': '保留 HyperOS'},
+        {'tap': 'Android 64 GB  ·  Ubuntu 128 GB  ·  共享卷 136 GB  ·  macOS 129 GB'},
+        {'tap': '预留 Windows'}, {'tap': 'Android + Windows + Ubuntu + macOS'},
+        {'tap': 'Android 64 GB  ·  Windows 64 GB  ·  Ubuntu 128 GB  ·  共享卷 136 GB  ·  macOS 65 GB'},
+        {'tap': '调整大小'}, {'key': '\t'}, {'key': '48'}, {'tap': '48 GB'}, {'tap': '81 GB'}, {'key': '\n'},
+        {'tap': '返回'},
+        fixed, {'tap': '继续'}, layouts, {'tap': '保留 HyperOS'}, {'tap': 'macOS'}, {'tap': '继续'},
+        first['account'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
+        key(2, 357), {'tap': at(2400, 470)}, key(0, 340),
         {'tap': at(2400, 670)}, key(0, 340), {'tap': '继续'},
         dict(first['account'], error='password'), {'tap': '使用默认账户'},
-        dict(wifi, download_mib=96), {'tap': '安装需要下载约 96 MiB，请连接可以上网的网络。'},
+        {'screen': 'account', 'error': None}, {'key': 'leo\tpw123\b4\tpw124\n'},
+        dict(wifi, download_mib=96), {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
+        {'tap': '安装需要下载约 96 MiB，请连接可以上网的网络。'},
         dict(wifi, error=None), {'tap': '刷新'}, {'tap': 'Home-5G'},
         # a, shift, S, shift, s, backspace, d; in the proxy 1, symbols, :, 2; back in the password, backspace
         key(2, 357), key(3, 412), key(2, 692), key(3, 412), key(2, 692), key(3, 2980), key(2, 1026),
         PROXY, key(0, 340), key(4, 442), key(2, 3050), key(0, 641), {'tap': '显示'}, PASSWORD, key(3, 3050),
-        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None), wifi, dict(wifi, error='dhcp'),
+        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None),
+        # Physical keyboard typing into Wi-Fi password and open Wi-Fi one-tap connect.
+        dict(wifi, error=None), {'tap': 'Home-5G'}, {'key': 'abc\bd\n'},
+        dict(wifi, error=None), {'tap': '咖啡馆 Wi‑Fi'}, {'tap': '开放网络，无需输入密码'}, {'tap': '连接'},
+        wifi, dict(wifi, error='dhcp'),
         dict(wifi, error='timeout'), dict(wifi, error='dns'), dict(wifi, error='proxy'), dict(wifi, networks=[]),
-        *reserved, first['confirm'], {'tap': '返回'}, {'press': '按住 2 秒开始'}, {'wait': 1000}, {'release': 1},
+        *reserved, first['confirm'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
+        next(m for m in reserved if 'windows' in m['reserved'] and m['screen'] == 'confirm'),
+        {'tap': WINDOWS_NOTE},
+        first['confirm'], {'tap': '返回'}, {'press': '按住 2 秒开始'}, {'wait': 1000}, {'release': 1},
         {'press': '按住 2 秒开始'}, {'wait': 2200}, {'release': 1},
         progress, {'tap': '电量 74%'}, {'tap': '小红书'},
         {'tap': 'macOS 组件'}, {'tap': '获取并校验系统文件'}, {'tap': '48%'},
@@ -127,8 +145,10 @@ def main():
         *restore,
         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
           for step in (m, {'tap': label})), {'tap': '重启'},
-        errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
-        host_busy, {'tap': '电脑正在操作这台平板'}, {'tap': '请在电脑上查看进度，完成前不要关机。'},
+        errors[0], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND}, {'tap': '重试'},
+        errors[1], {'tap': '关机'},
+        host_busy, {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
+        {'tap': '电脑正在操作这台平板'}, {'tap': '请在电脑上查看进度，完成前不要关机。'},
         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
         {'screen': 7}, 'not json', '[1,2]',
         {'screen': 'layouts', 'selected': 'x', 'options': [{'id': 'x', 'parts': [5, ['macos'], ['a', 'b', 'c'], ['macos', 1, 9]] * 2}]},
@@ -144,10 +164,15 @@ def main():
         {'action': 'mode', 'value': 'install'}, {'action': 'change_network'}, {'action': 'check_update'},
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux, 'shared': shared}}
-          for android, linux, shared in ((64, 128, 136), (120, 99, 136), (120, 258, 1))), {'action': 'back'},
+          for android, linux, shared in ((64, 128, 136), (120, 99, 136), (120, 258, 1))),
+        {'action': 'layout', 'id': 'android-windows-linux-macos', 'region': 'en_US',
+         'sizes': {'android': 64, 'windows': 48, 'linux': 128, 'shared': 136}},
         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN', 'sizes': {'shared': 4}},
         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
+        {'action': 'account', 'user': 'leo', 'password': 'pw124', 'confirm': 'pw124'},
         {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
+        {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aSabd', 'proxy': '1:2'},
+        {'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '1:2'},
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'},
@@ -155,6 +180,26 @@ def main():
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
+    # Open Wi-Fi must hide the password field and touch keyboard until the proxy field is tapped.
+    for label in ('密码', '显示'):
+        check = subprocess.run(command, input=f'{json.dumps(wifi, ensure_ascii=False)}\n{json.dumps({"tap": "咖啡馆 Wi‑Fi"}, ensure_ascii=False)}\n'
+                                              f'{json.dumps({"tap": label}, ensure_ascii=False)}\n', text=True, capture_output=True)
+        if check.returncode != 3:
+            sys.exit(f'{label} on open Wi-Fi: exit {check.returncode}\n{check.stderr}')
+    proxy_check = subprocess.run(
+        command,
+        input='\n'.join(json.dumps(x, ensure_ascii=False) for x in [
+            dict(wifi, error=None), {'tap': '咖啡馆 Wi‑Fi'},
+            key(0, 340),  # keyboard is hidden, so tapping key '1' does nothing
+            {'tap': at(2506, 920)},  # tap HTTP proxy -> keyboard pops up & focuses proxy
+            key(0, 340),  # touch key '1' types into proxy now
+            {'key': '27.0.0.1:7890\n'},
+        ]) + '\n',
+        text=True, capture_output=True,
+    )
+    proxy_got = [json.loads(line) for line in proxy_check.stdout.splitlines()]
+    if proxy_check.returncode or proxy_got != [{'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '127.0.0.1:7890'}]:
+        sys.exit(f'open Wi-Fi proxy keyboard check failed: exit {proxy_check.returncode}\n{proxy_check.stderr}\n{proxy_got}')
     for label in ('重试', '关机', '重启'):   # nothing there may end what the computer does
         check = subprocess.run(command, input=f'{json.dumps(host_busy)}\n{json.dumps({"tap": label})}\n', text=True,
                                capture_output=True)

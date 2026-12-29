@@ -38,7 +38,7 @@ class Protocol(Case):
         'error': {'step': str, 'detail': str, 'log': (str, NONE)},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, NONE), 'charging': bool, 'systems': list}
-    DATA = {'android_data', 'android_system', 'macos_data', 'linux_data', 'shared_data', 'all'}
+    DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'all'}
     STEPS = {'check', 'partition', 'download', 'assemble', 'boot'}
     MODES = {'update', 'reinstall-macos', 'install', 'restore-android', 'update-installer'}
 
@@ -82,7 +82,7 @@ class Protocol(Case):
                 self.assertEqual(set(network), {'ssid', 'signal', 'secure'})
         elif screen in ('confirm', 'done'):
             self.assertLessEqual(set(message.get('erase', [])) | set(message.get('keep', [])), self.DATA)
-            self.assertLessEqual(set(message['reserved']), {'linux'})
+            self.assertLessEqual(set(message['reserved']), {'windows', 'linux'})
         elif screen == 'progress':
             self.assertTrue(0 <= message['percent'] <= 100)
             for step in message['steps']:
@@ -184,7 +184,10 @@ class Protocol(Case):
         again, _ = self.server(t)
         self.act(again, dict(action='mode', value='install'))
         self.assertEqual({o['id']: o['parts'][0][:2] for o in again.current()['options'] if 'android' in o['id']},
-                         {'android-macos': ['android', 64], 'android-linux-macos': ['android', 100]})
+                         {'android-macos': ['android', 64],
+                          'android-windows-macos': ['android', 64],
+                          'android-linux-macos': ['android', 100],
+                          'android-windows-linux-macos': ['android', 64]})
 
     def test_what_is_erased_and_kept_is_said_before_it_starts(self):
         t = self.installed('android-linux-macos')
@@ -203,6 +206,48 @@ class Protocol(Case):
             'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data', 'shared_data']),
             'restore-android': (['all'], ['android_system']),
             'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data', 'shared_data'])})
+
+    def test_windows_layout_flow_and_erase_keep(self):
+        t = self.tablet()
+        server, sent = self.server(t)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'))
+        layouts_msg = self.check(sent[-1])
+        self.assertEqual([opt['id'] for opt in layouts_msg['options']], list(LAYOUT_SYSTEMS))
+        full = next(opt for opt in layouts_msg['options'] if opt['id'] == 'android-windows-linux-macos')
+        self.assertEqual([name for name, *_ in full['parts']], ['android', 'windows', 'linux', 'shared', 'macos'])
+        self.assertEqual(full['parts'][1][2], 32)
+        self.act(server,
+                 dict(action='layout', id='android-windows-linux-macos', region='zh_CN',
+                      sizes=dict(android=64, windows=48, linux=48, shared=8)),
+                 dict(action='default_account'))
+        confirm = self.check(sent[-1])
+        self.assertEqual(confirm['reserved'], ['windows', 'linux'])
+        self.assertEqual(confirm['sizes'][1:], [['shared', 8], ['linux', 48], ['windows', 48], ['android', 64]])
+        self.act(server, dict(action='confirm'))
+        done = self.check(sent[-1])
+        self.assertEqual((done['screen'], done['reserved']), ('done', ['windows', 'linux']))
+        self.assertEqual({k: v for k, v in shares(server.installer.table, 'android-windows-linux-macos').items() if k != 'macos'},
+                         dict(android=64, windows=48, linux=48, shared=8))
+        self.assertIn(('erase', 'windows_data'), t.log)
+        # Re-open on the installed 4-OS tablet and verify erase/keep lists + remembered sizes.
+        again, sent2 = self.server(t)
+        again.online = lambda: True
+        self.assertEqual(self.check(sent2[-1])['installed']['layout'], 'android-windows-linux-macos')
+        account = dict(action='default_account')
+        said = {}
+        for mode, more in (('install', [dict(action='layout', id='macos'), account]),
+                           ('update', []),
+                           ('restore-android', []),
+                           ('reinstall-macos', [dict(action='layout', id='android-windows-linux-macos'), account])):
+            self.act(again, dict(action='mode', value=mode), *more)
+            msg = self.check(sent2[-1])
+            said[mode] = sorted(msg['erase']), sorted(msg['keep'])
+        self.assertEqual(said, {
+            'install': (['android_data', 'linux_data', 'macos_data', 'shared_data', 'windows_data'], []),
+            'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data', 'shared_data', 'windows_data']),
+            'restore-android': (['all'], ['android_system']),
+            'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data', 'shared_data', 'windows_data'])})
 
     def test_the_account_is_asked_only_for_a_new_data_volume(self):
         server = setup.Server(lambda line: None, mark=lambda: None)

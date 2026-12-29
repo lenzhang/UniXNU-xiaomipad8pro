@@ -33,19 +33,52 @@ class Layouts(unittest.TestCase):
         return new
 
     def test_every_layout_is_written_and_recognised(self):
-        kinds = {'macos': 'macos', 'android-macos': 'macos', 'linux-macos': 'linux-macos', 'android-linux-macos': 'linux-macos'}
+        kinds = {
+            'macos': 'macos',
+            'android-macos': 'macos',
+            'windows-macos': 'windows-macos',
+            'android-windows-macos': 'windows-macos',
+            'linux-macos': 'linux-macos',
+            'android-linux-macos': 'linux-macos',
+            'windows-linux-macos': 'windows-linux-macos',
+            'android-windows-linux-macos': 'windows-linux-macos',
+        }
+        self.assertEqual(set(kinds), set(layout.LAYOUTS))
         self.assertEqual(layout.validate(self.table()), 'stock')
         for name, kind in kinds.items():
             with self.subTest(name):
                 new = self.apply(name)
                 self.assertEqual(layout.validate(new), kind)
-                self.assertEqual([p.name for p in new.parts[33:]], ['userdata', 'esp', 'macos_data', *(['linux_rootfs'] if 'linux' in name
-                                                                    else []), 'shared_data', 'macos_nvram'])
+                want_tail = ['userdata', 'esp', 'macos_data',
+                             *(['windows_data'] if 'windows' in name else []),
+                             *(['linux_rootfs'] if 'linux' in name else []),
+                             'shared_data', 'macos_nvram']
+                self.assertEqual([p.name for p in new.parts[33:]], want_tail)
+                if 'windows' in name:
+                    self.assertEqual(new.part('windows_data').kind, 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7')
                 self.assertEqual(new.parts[:33], layout.stock(new).parts[:33])
                 first, pages = layout.pool(new.part('macos_data'))
                 macos = new.part('macos_data')
                 self.assertGreaterEqual(first, macos.first)
                 self.assertLessEqual(first + pad.window_blocks(pages // GIB) + pad.STORE_RESERVE - 1, macos.last)
+
+    def test_all_eight_layouts_across_measured_capacities(self):
+        for blocks, (label, _) in sorted(pad.MEASURED.items()):
+            disk = self.disk.with_name(f'disk-{label}.img')
+            disks.factory_disk(disk, blocks=blocks)
+            base = layout.parse(disks.report(disk))
+            for name in layout.LAYOUTS:
+                with self.subTest(capacity=label, layout=name):
+                    new = layout.plan(base, name)
+                    got = layout.shares(new, name)
+                    self.assertGreaterEqual(got['macos'], layout.LEAST_GIB['macos'])
+                    self.assertEqual(list(got)[-1], 'macos')
+                    want_kind = '-'.join(s for s in ('windows', 'linux', 'macos') if s in layout.LAYOUT_SYSTEMS[name])
+                    self.assertEqual(layout.validate(new), want_kind)
+                    if 'windows' in name:
+                        self.assertEqual(new.part('windows_data').kind, 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7')
+                        self.assertEqual(got['windows'], 48 if label == '256GB' else 64)
+                    self.assertEqual(layout.pool(new.part('macos_data'))[1] % 256, 0)
 
     def test_the_store_is_whole_mib(self):
         """The volumes in the store are laid out in whole MiB (tooling/persist/volumes/system_disk.py geometry), which is asked only
@@ -82,12 +115,14 @@ class Layouts(unittest.TestCase):
         self.assertIs(layout.with_nvram(table), table)
 
     def test_sizes_the_user_chose(self):
-        new = self.apply('android-linux-macos', dict(android=100, linux=64, shared=8))
-        made = layout.shares(new, 'android-linux-macos')
-        self.assertEqual((made['android'], made['linux'], made['shared']), (100, 64, 8))
-        for sizes, message in ((dict(linux=1), 'linux needs at least'), (dict(android=460), 'macOS needs at least')):
+        new = self.apply('android-windows-linux-macos', dict(android=64, windows=48, linux=64, shared=8))
+        made = layout.shares(new, 'android-windows-linux-macos')
+        self.assertEqual((made['android'], made['windows'], made['linux'], made['shared']), (64, 48, 64, 8))
+        for sizes, message in ((dict(windows=16), 'windows needs at least'),
+                               (dict(linux=1), 'linux needs at least'),
+                               (dict(android=460), 'macOS needs at least')):
             with self.assertRaisesRegex(ValueError, message):
-                layout.plan(new, 'android-linux-macos', sizes)
+                layout.plan(new, 'android-windows-linux-macos', sizes)
 
     def test_the_other_type_bk07_has_on_some_tablets(self):
         table = self.table()
@@ -111,7 +146,7 @@ class Layouts(unittest.TestCase):
     def test_the_real_sgdisk_takes_the_commands(self):
         """The host's sgdisk counts an image file in 512-byte sectors: the entries after the protected ones, on a table of their own."""
         old = self.table()
-        new = layout.plan(old, 'android-linux-macos')
+        new = layout.plan(old, 'android-windows-linux-macos')
         image = self.disk.with_name('sectors.img')
         with image.open('wb') as out:
             out.truncate(disks.BLOCKS * 512)

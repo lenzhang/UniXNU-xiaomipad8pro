@@ -206,16 +206,18 @@ class Server(tablet.Events, Network):
         shared = ['shared_data'] if probe.table.has(SHARED_NAME) else []
         keep, erase = [], []
         if self.mode == 'install':
-            erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had] + shared
+            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + shared
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
         elif self.mode == 'reinstall-macos':
             erase = ['macos_data']
-            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
+            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'),
+                                   ('windows', 'windows_data'), ('linux', 'linux_data'))
                     if s in had] + shared
             table = probe.table
         elif self.mode in ('update', 'update-installer'):
-            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'),
+            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'),
+                                   ('windows', 'windows_data'), ('linux', 'linux_data'),
                                    ('macos', 'macos_data')) if s in had] + shared
             table = probe.table if self.mode == 'update' else None
         else:
@@ -232,7 +234,7 @@ class Server(tablet.Events, Network):
 
     def reserved(self, layout):
         """The systems whose partitions an installation creates empty, for their own projects to install."""
-        return ['linux'] if self.mode == 'install' and 'linux' in LAYOUT_SYSTEMS[layout] else []
+        return [s for s in ('windows', 'linux') if self.mode == 'install' and s in LAYOUT_SYSTEMS[layout]]
 
     def new_progress(self):
         totals = dict(download=self.download_bytes())

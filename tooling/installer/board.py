@@ -13,9 +13,10 @@ MODEL = dict(name='piano', product='Xiaomi Pad 8 Pro')
 SLOT = 'a'
 BOOT_BYTES = 100663296        # boot_a, boot_b: tooling/switch/pack-selector.py BOOT_PARTITION
 ESP_GIB = 2                   # layout_pad2.ESP_BLOCKS
-# The least each system can be given. Android's is layout_pad2's floor and Linux's its MIN_ROOT_BLOCKS. macOS's holds what the
-# assembly needs at once: the 40 GiB it fills and the 24 GiB scratch filesystem behind it (assembly.py WORKSPACE, SCRATCH).
-LEAST_GIB = dict(android=layout_pad2.USERDATA_GIB_MIN, linux=layout_pad2.MIN_ROOT_BLOCKS // layout_pad2.GIB, shared=1, macos=64)
+# The least each system can be given. Android's is layout_pad2's floor, Windows's leaves room for ARM64 Windows, and Linux's is
+# layout_pad2's MIN_ROOT_BLOCKS. macOS's holds what the assembly needs at once: the 40 GiB it fills and the 24 GiB scratch filesystem
+# behind it (assembly.py WORKSPACE, SCRATCH).
+LEAST_GIB = dict(android=layout_pad2.USERDATA_GIB_MIN, windows=32, linux=layout_pad2.MIN_ROOT_BLOCKS // layout_pad2.GIB, shared=1, macos=64)
 SHARED_GIB = 4                # Shared without Linux: two update packages of about 1 GiB (tooling/update), and room for files
 ESP_LABEL = 'PIANOESP'        # tooling/persist/build-esp.py LABEL
 

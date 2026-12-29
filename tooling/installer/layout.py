@@ -17,20 +17,31 @@ GIB = 1024 ** 3
 MIB = 1024 ** 2
 ALIGN = pad.ALIGN
 KEPT = len(board.PROTECTED)   # the entries before userdata
-ESP_NAME, MACOS_NAME, LINUX_NAME, SHARED_NAME = 'esp', 'macos_data', 'linux_rootfs', 'shared_data'
+ESP_NAME, MACOS_NAME, WINDOWS_NAME, LINUX_NAME, SHARED_NAME = 'esp', 'macos_data', 'windows_data', 'linux_rootfs', 'shared_data'
+WINDOWS_TYPE = pad.DATA_TYPE   # Microsoft Basic Data (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7)
 # The boot guard's counters: two 4 KiB slots in the 8 MiB the partition grid gives. The boot menu finds it by this type and name.
 NVRAM_NAME, NVRAM_TYPE, NVRAM_BLOCKS = 'macos_nvram', '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B', ALIGN
 LEGACY_LINUX = 'linux_data'   # of the layouts before the single pool; an installation replaces it with everything else
 # The systems of each layout, in the order of the boot menu.
-LAYOUT_SYSTEMS = {'macos': ('macos',), 'android-macos': ('macos', 'android'), 'linux-macos': ('macos', 'linux'),
-                  'android-linux-macos': ('macos', 'linux', 'android')}
+LAYOUT_SYSTEMS = {
+    'macos': ('macos',),
+    'android-macos': ('macos', 'android'),
+    'windows-macos': ('macos', 'windows'),
+    'android-windows-macos': ('macos', 'windows', 'android'),
+    'linux-macos': ('macos', 'linux'),
+    'android-linux-macos': ('macos', 'linux', 'android'),
+    'windows-linux-macos': ('macos', 'windows', 'linux'),
+    'android-windows-linux-macos': ('macos', 'windows', 'linux', 'android'),
+}
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 # macOS last: what the others leave is its own. Shared is in every layout: it is the volume all systems open, and an update's programs
 # reach macOS through it (tooling/update/piano-update.sh).
-PARTITIONS = {'android': ('userdata',), 'linux': (LINUX_NAME, LEGACY_LINUX), 'shared': (SHARED_NAME,), 'macos': (MACOS_NAME,)}
+PARTITIONS = {'android': ('userdata',), 'windows': (WINDOWS_NAME,), 'linux': (LINUX_NAME, LEGACY_LINUX),
+              'shared': (SHARED_NAME,), 'macos': (MACOS_NAME,)}
 LEAST_GIB = board.LEAST_GIB
-TYPES = {'userdata': pad.USERDATA_TYPE, ESP_NAME: pad.ESP_TYPE, MACOS_NAME: pad.MACOS_DATA_TYPE, LINUX_NAME: pad.LINUX_TYPE,
-         LEGACY_LINUX: pad.LINUX_TYPE, SHARED_NAME: pad.SHARED_TYPE, NVRAM_NAME: NVRAM_TYPE}
+TYPES = {'userdata': pad.USERDATA_TYPE, ESP_NAME: pad.ESP_TYPE, MACOS_NAME: pad.MACOS_DATA_TYPE,
+         WINDOWS_NAME: WINDOWS_TYPE, LINUX_NAME: pad.LINUX_TYPE, LEGACY_LINUX: pad.LINUX_TYPE,
+         SHARED_NAME: pad.SHARED_TYPE, NVRAM_NAME: NVRAM_TYPE}
 CFG = dict(disk=board.DISK)
 
 
@@ -116,8 +127,9 @@ def _prefix_differs(parts):
 
 
 def validate(table):
-    """The kind of layout TABLE has: stock, linux, macos or linux-macos. Its partitions may have been resized since plan() made
-    them, or be an earlier Piano layout: sizes, alignment and order are plan()'s, not asked here."""
+    """The kind of layout TABLE has: stock, macos, windows-macos, linux-macos or windows-linux-macos (or windows/linux without macOS).
+    Its partitions may have been resized since plan() made them, or be an earlier Piano layout: sizes, alignment and order are plan()'s,
+    not asked here."""
     need(pad.capacity_of(table.sectors) and table.last == table.sectors - 6,
          'Only this tablet\'s UFS disk geometries are accepted; the disk has ' + geometry(table.sectors, SECTOR, table.last))
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
@@ -139,7 +151,7 @@ def validate(table):
         need(part.kind == TYPES[part.name], f'Wrong type for {part.name}')
     names = {p.name for p in tail}
     need(MACOS_NAME not in names or ESP_NAME in names, 'macos_data without an esp')
-    kind = [system for system, name in (('linux', LINUX_NAME), ('macos', MACOS_NAME)) if name in names]
+    kind = [system for system, name in (('windows', WINDOWS_NAME), ('linux', LINUX_NAME), ('macos', MACOS_NAME)) if name in names]
     return '-'.join(kind) or 'stock'
 
 
@@ -148,6 +160,8 @@ def default_gib(table, layout):
     systems = LAYOUT_SYSTEMS[layout]
     spec = pad.default_spec(table.sectors, policy=pad.POLICY_TRIPLE_OS if 'linux' in systems else pad.POLICY_FULL_DISK_MACOS)
     sizes = dict(android=spec['userdata_gib'] if 'android' in systems else LEAST_GIB['android'], shared=board.SHARED_GIB)
+    if 'windows' in systems:
+        sizes['windows'] = 64 if table.sectors * SECTOR >= 450 * GIB else 48
     if 'linux' in systems:
         entries = {e['name']: e['blocks'] for e in pad.triple_os(spec)['entries']}
         sizes.update(linux=spec['linux_rootfs_gib'], shared=entries[SHARED_NAME] // pad.GIB)
@@ -178,14 +192,16 @@ def plan(table, layout, sizes=None):
     user = replace(table.part('userdata'), last=pad.USERDATA_FIRST + wanted['android'] * pad.GIB - 1)
     esp_first = pad.align8(user.last + 1)
     macos_first = esp_first + board.ESP_GIB * pad.GIB
-    after = sum(wanted.get(system, 0) for system in ('linux', 'shared')) * pad.GIB
+    after = sum(wanted.get(system, 0) for system in ('windows', 'linux', 'shared')) * pad.GIB
     end = (table.last + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
     macos_blocks = end - after - macos_first
     need(macos_blocks >= LEAST_GIB['macos'] * pad.GIB,
          f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB}')
     parts = table.parts[:KEPT] + [user]
     cursor = esp_first
-    for name, blocks in ((ESP_NAME, board.ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks), (LINUX_NAME, wanted.get('linux', 0) * pad.GIB),
+    for name, blocks in ((ESP_NAME, board.ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks),
+                         (WINDOWS_NAME, wanted.get('windows', 0) * pad.GIB),
+                         (LINUX_NAME, wanted.get('linux', 0) * pad.GIB),
                          (SHARED_NAME, wanted.get('shared', 0) * pad.GIB)):
         if blocks:
             parts.append(made(table, len(parts) + 1, cursor, blocks, name))

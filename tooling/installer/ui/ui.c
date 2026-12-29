@@ -60,13 +60,15 @@ enum {
     S_HEADER, S_FOOTER, S_RED, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
-    S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
+    S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_OS_KEEP_HYPEROS, S_OS_RESERVE_WINDOWS,
+    S_OS_RESERVE_UBUNTU, S_OS_REQUIRED_MACOS, S_OS_KEEP_HYPEROS_NOTE, S_OS_RESERVE_WINDOWS_NOTE,
+    S_OS_RESERVE_UBUNTU_NOTE, S_OS_REQUIRED_MACOS_NOTE, S_OS_OFF, S_TOTAL_GB, S_RESIZE,
     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
-    S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
+    S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_OPEN_WIFI_NOTE, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
     S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP,
-    S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
+    S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
@@ -75,7 +77,7 @@ enum {
 
 static const char *const STR[S_COUNT][2] = {
     [S_HEADER] = { "小米平板 8 Pro · macOS 安装", "Xiaomi Pad 8 Pro · macOS Installer" },
-    [S_FOOTER] = { "© yzddmr6, UniXNU-piano · " REPO_URL, "© yzddmr6, UniXNU-piano · " REPO_URL },
+    [S_FOOTER] = { "© lenzhang · © yzddmr6 · " REPO_URL, "© lenzhang · © yzddmr6 · " REPO_URL },
     [S_RED] = { "爸爸的魔法工坊（小红书号：947800577）", "爸爸的魔法工坊 · RED ID: 947800577" },
     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
@@ -98,6 +100,16 @@ static const char *const STR[S_COUNT][2] = {
     [S_UNFINISHED] = { "上次没有装完 · %s", "Not finished last time · %s" },
     [S_THIS_RELEASE] = { "本版 %s · macOS %s", "This release %s · macOS %s" },
     [S_LAYOUT_TITLE] = { "选择布局", "Choose a layout" },
+    [S_OS_KEEP_HYPEROS] = { "保留 HyperOS", "Keep HyperOS" },
+    [S_OS_RESERVE_WINDOWS] = { "预留 Windows", "Reserve Windows" },
+    [S_OS_RESERVE_UBUNTU] = { "预留 Ubuntu", "Reserve Ubuntu" },
+    [S_OS_REQUIRED_MACOS] = { "macOS（必选）", "macOS (required)" },
+    [S_OS_KEEP_HYPEROS_NOTE] = { "保留 Android 系统（将清空用户数据）", "Keeps Android system (erases user data)" },
+    [S_OS_RESERVE_WINDOWS_NOTE] = { "Basic Data 分区，后续可装 ARM64 Windows", "Basic Data partition; install ARM64 Windows later" },
+    [S_OS_RESERVE_UBUNTU_NOTE] = { "预留分区，之后用小米平板 Linux 项目安装", "Reserved; install later via the Linux project" },
+    [S_OS_REQUIRED_MACOS_NOTE] = { "自动使用剩余全部存储空间", "Uses all remaining storage" },
+    [S_OS_OFF] = { "未启用", "Off" },
+    [S_TOTAL_GB] = { "共 %d GB", "%d GB total" },
     [S_RESIZE] = { "调整大小", "Adjust sizes" },
     [S_RESIZE_TITLE] = { "分配空间", "Divide the storage" },
     [S_RESIZE_NOTE] = { "拖动分隔条，或选一个系统输入数字，其余归 macOS。",
@@ -113,6 +125,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_SCAN] = { "刷新", "Refresh" },
     [S_NO_NETWORKS] = { "没有找到网络", "No networks found" },
     [S_OPEN] = { "开放", "Open" },
+    [S_OPEN_WIFI_NOTE] = { "开放网络，无需输入密码", "Open network — no password required" },
     [S_NETWORK] = { "网络", "Network" },
     [S_PICK_NETWORK] = { "在左边选择网络", "Choose a network on the left" },
     [S_ACCOUNT] = { "macOS 管理员", "macOS administrator" },
@@ -144,6 +157,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_KEEP] = { "保留", "Kept" },
     [S_SIZES] = { "分配：%s", "Sizes: %s" },
     [S_CHANGE] = { "macOS %s，需要两段各 %d GiB 的空闲空间", "macOS %s; needs two free pieces of %d GiB" },
+    [S_WINDOWS_LATER] = { "Windows：预留分区（Microsoft Basic Data），后续可自行安装 ARM64 Windows",
+                          "Windows: partition reserved (Microsoft Basic Data); install ARM64 Windows later" },
     [S_LINUX_LATER] = { "Ubuntu：预留分区，之后用小米平板 Linux 项目安装\n" LINUX_URL,
                         "Ubuntu: partitions reserved; install it later with the Xiaomi Pad Linux project\n" LINUX_URL },
     [S_MINUTES] = { "预计约 %d 分钟", "About %d min" },
@@ -191,13 +206,14 @@ static const char *const STR[S_COUNT][2] = {
 struct name { const char *id, *zh, *en; };
 
 static const struct name SYSTEM_NAMES[] = {
-    { "android", "Android", "Android" }, { "linux", "Ubuntu", "Ubuntu" },
+    { "android", "Android", "Android" }, { "windows", "Windows", "Windows" }, { "linux", "Ubuntu", "Ubuntu" },
     { "shared", "共享卷", "Shared" }, { "macos", "macOS", "macOS" }, { NULL, NULL, NULL },
 };
 static const struct name DATA_NAMES[] = {
     { "android_data", "Android 的应用和数据", "Android apps and data" },
     { "android_system", "Android 系统", "The Android system" },
     { "macos_data", "macOS 的全部数据", "All macOS data" },
+    { "windows_data", "Windows 预留分区", "The Windows reservation" },
     { "linux_data", "Ubuntu 的全部数据", "All Ubuntu data" },
     { "shared_data", "共享卷里的文件", "The files on Shared" },
     { "all", "这台平板上的全部数据", "Everything on this tablet" },
@@ -389,8 +405,8 @@ static void frame(int follow)
     lv_obj_t *l = text(root, T(S_HEADER), F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 38);
     box(root, 0, 138, W, 2, C_BDR, -1, 0, 0);
-    l = text(root, T(S_FOOTER), F44, C_MUTED, 0);
-    lv_obj_align(l, follow ? LV_ALIGN_BOTTOM_LEFT : LV_ALIGN_BOTTOM_MID, follow ? M : 0, -48);
+    l = text(root, T(S_FOOTER), follow ? F44 : F36, C_MUTED, 0);
+    lv_obj_align(l, LV_ALIGN_BOTTOM_LEFT, M, follow ? -48 : -46);
     if (follow) {
         lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 32);
         lv_obj_align(row, LV_ALIGN_BOTTOM_RIGHT, -M, -48);
@@ -400,6 +416,17 @@ static void frame(int follow)
         text(row, T(S_RED), F44, C_FG, 0);
         lv_obj_t *qr = box(row, 0, 0, UNITS(QR_SIZE) + 1, UNITS(QR_SIZE) + 1, 0xFFFFFF, -1, 0, 0);
         lv_obj_add_event_cb(qr, draw_qr, LV_EVENT_DRAW_MAIN, NULL);
+    } else {
+        lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 16);
+        lv_obj_align(row, LV_ALIGN_BOTTOM_RIGHT, -M, -32);
+        lv_obj_t *img = lv_image_create(row);
+        lv_image_set_src(img, &xhs_avatar);
+        lv_obj_set_size(img, 72, 72);
+        lv_image_set_scale(img, 128);
+        lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CENTER);
+        lv_obj_t *badge = box(row, 0, 0, 148, 64, 0xFF2442, -1, 0, 32);
+        lv_obj_center(text(badge, "小红书", F36, 0xFFFFFF, 0));
+        text(row, T(S_RED), F36, C_FG, 0);
     }
 }
 
@@ -409,14 +436,16 @@ static cJSON *cur;
 static char cur_screen[32];
 static char sel_layout[64], sel_region[16];
 /* The systems of the selected layout, in the order of their partitions: what each gets, and the least it can. macOS is the last. */
-static struct { const char *id; int gb, least; } share[4];
+static struct { const char *id; int gb, least; } share[5];
 static int shares, resizable, resizing;
 /* The system whose number the keys enter, the number, and whether the next key starts it anew. */
-static int entered, entry, entry_whole;
+static int entered, entry, entry_whole, syncing_size_ta, drawing;
+static size_t size_ta_prev_len;
 #define FIELD_MAX 128
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
-static lv_obj_t *ta, *proxy_ta, *kb, *focused_field;
+static lv_group_t *input_group;
+static lv_obj_t *ta, *proxy_ta, *kb, *focused_field, *size_ta;
 static lv_obj_t *username, *password, *repeat_password;
 static int countdown;
 static lv_timer_t *done_timer;
@@ -649,10 +678,44 @@ static uint32_t part_color(const char *id)
     if (id && !strcmp(id, "macos"))
         return C_BDR_SEL;
     if (id && !strcmp(id, "android"))
-        return C_MUTED;
+        return 0x34A86B;
+    if (id && !strcmp(id, "windows"))
+        return 0x2F8AE8;
     if (id && !strcmp(id, "linux"))
-        return 0x545A66;
-    return 0x3A3F4A;
+        return 0xE07A3D;
+    return 0x6E7482;
+}
+
+static int layout_has(const char *id, const char *sys)
+{
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s", id ? id : "");
+    for (char *save = NULL, *p = strtok_r(tmp, "-", &save); p; p = strtok_r(NULL, "-", &save))
+        if (!strcmp(p, sys))
+            return 1;
+    return 0;
+}
+
+static const cJSON *find_layout(const cJSON *m, const char *id)
+{
+    const cJSON *opt;
+    cJSON_ArrayForEach(opt, cJSON_GetObjectItemCaseSensitive(m, "options"))
+        if (jstr(opt, "id") && !strcmp(jstr(opt, "id"), id))
+            return opt;
+    return NULL;
+}
+
+static void compose_layout(int android, int windows, int linux_os, char *out, size_t n)
+{
+    snprintf(out, n, "%s%s%smacos", android ? "android-" : "", windows ? "windows-" : "", linux_os ? "linux-" : "");
+}
+
+static int share_gb_of(const char *id)
+{
+    for (int i = 0; i < shares; i++)
+        if (share[i].id && !strcmp(share[i].id, id))
+            return share[i].gb;
+    return 0;
 }
 
 static void select_layout(const cJSON *m, const char *id)
@@ -665,7 +728,7 @@ static void select_layout(const cJSON *m, const char *id)
             continue;
         cJSON_ArrayForEach(p, cJSON_GetObjectItemCaseSensitive(opt, "parts")) {
             const cJSON *system = cJSON_GetArrayItem(p, 0), *gb = cJSON_GetArrayItem(p, 1), *least = cJSON_GetArrayItem(p, 2);
-            if (shares == 4 || !cJSON_IsString(system) || !cJSON_IsNumber(gb))
+            if (shares == 5 || !cJSON_IsString(system) || !cJSON_IsNumber(gb))
                 break;
             share[shares].id = system->valuestring;
             share[shares].gb = gb->valueint;
@@ -677,12 +740,24 @@ static void select_layout(const cJSON *m, const char *id)
         resizable |= share[i].gb > share[i].least;
 }
 
-static void on_layout(lv_event_t *e)
+static void on_layout_toggle(lv_event_t *e)
 {
-    const char *id = lv_event_get_user_data(e);
-    if (strcmp(id, sel_layout))
-        select_layout(cur, id);
-    redraw();
+    const char *sys = lv_event_get_user_data(e);
+    int a = layout_has(sel_layout, "android");
+    int w = layout_has(sel_layout, "windows");
+    int l = layout_has(sel_layout, "linux");
+    if (!strcmp(sys, "android"))
+        a = !a;
+    else if (!strcmp(sys, "windows"))
+        w = !w;
+    else if (!strcmp(sys, "linux"))
+        l = !l;
+    char next[64];
+    compose_layout(a, w, l, next, sizeof next);
+    if (find_layout(cur, next)) {
+        select_layout(cur, next);
+        redraw();
+    }
 }
 
 static void on_region(lv_event_t *e)
@@ -716,7 +791,7 @@ static void on_layout_go(lv_event_t *e)
 #define BAR_W (W - 2 * M)
 #define SNAP_GB 8
 
-static lv_obj_t *part_bar[4], *divider[3], *part_number[4], *part_range[4], *size_go;
+static lv_obj_t *part_bar[5], *divider[4], *part_number[5], *part_range[5], *size_go;
 static int dragged;
 
 static int total_gb(void)
@@ -738,6 +813,20 @@ static int entry_fits(void)
     return entry >= share[entered].least && entry <= most_gb(entered);
 }
 
+static void sync_size_input(void)
+{
+    if (!size_ta)
+        return;
+    char a[16];
+    snprintf(a, sizeof a, "%d", entry);
+    if (!strcmp(lv_textarea_get_text(size_ta), a))
+        return;
+    syncing_size_ta = 1;
+    lv_textarea_set_text(size_ta, a);
+    syncing_size_ta = 0;
+    size_ta_prev_len = strlen(a);
+}
+
 static void show_sizes(void)
 {
     char a[64];
@@ -745,7 +834,7 @@ static void show_sizes(void)
     for (int i = 0; i < shares; i++) {
         int bad = i == entered && !entry_fits();
         before += share[i].gb;
-        int end = (int)((int64_t)BAR_W * before / all);
+        int end = all > 0 ? (int)((int64_t)BAR_W * before / all) : 0;
         lv_obj_set_x(part_bar[i], x);
         lv_obj_set_width(part_bar[i], end - x);
         if (i < shares - 1)
@@ -759,6 +848,7 @@ static void show_sizes(void)
         lv_label_set_text(part_range[i], i < shares - 1 ? a : T(S_REST));
         lv_obj_set_style_text_color(part_range[i], lv_color_hex(bad ? C_AMBER : C_MUTED), 0);
     }
+    sync_size_input();
     lv_obj_set_style_bg_opa(size_go, entry_fits() ? LV_OPA_COVER : LV_OPA_40, 0);
 }
 
@@ -838,11 +928,63 @@ static void on_digit(lv_event_t *e)
     show_sizes();
 }
 
+static void on_size_card_focused(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (drawing || idx == entered)
+        return;
+    enter_size(idx);
+    redraw();
+}
+
+static void on_size_ta_changed(lv_event_t *e)
+{
+    (void)e;
+    if (syncing_size_ta || !size_ta)
+        return;
+    const char *s = lv_textarea_get_text(size_ta);
+    size_t len = s ? strlen(s) : 0;
+    if (entry_whole) {
+        entry_whole = 0;
+        if (len > size_ta_prev_len && s) {
+            uint32_t pos = lv_textarea_get_cursor_pos(size_ta);
+            char ch = s[pos > 0 && pos <= len ? pos - 1 : len - 1];
+            char one[2] = { ch, 0 };
+            syncing_size_ta = 1;
+            lv_textarea_set_text(size_ta, one);
+            syncing_size_ta = 0;
+            size_ta_prev_len = 1;
+            entry = atoi(one);
+        } else {
+            size_ta_prev_len = len;
+            entry = len ? atoi(s) : 0;
+        }
+    } else {
+        size_ta_prev_len = len;
+        entry = len ? atoi(s) : 0;
+    }
+    if (entry_fits()) {
+        share[shares - 1].gb += share[entered].gb - entry;
+        share[entered].gb = entry;
+    }
+    show_sizes();
+}
+
+static void on_size_ta_ready(lv_event_t *e)
+{
+    (void)e;
+    if (entry_fits())
+        on_layout_go(NULL);
+}
+
 static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb);
 
 static void build_sizes(void)
 {
     static const char *const DIGITS[] = { "1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n", "←", "0", "" };
+    int compact = shares >= 5;
+    int gap = compact ? 32 : 48;
+    int pad_x = compact ? 36 : 56;
     lv_obj_set_pos(text(root, T(S_RESIZE_TITLE), F96, C_FG, 0), M, 200);
     lv_obj_set_pos(text(root, T(S_RESIZE_NOTE), F44, C_MUTED, 0), M, 345);
 
@@ -852,7 +994,7 @@ static void build_sizes(void)
     lv_obj_set_ext_click_area(bar, 60);
     lv_obj_add_event_cb(bar, on_bar, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(bar, on_bar, LV_EVENT_PRESSING, NULL);
-    int cw = (BAR_W - (shares - 1) * 48) / shares;
+    int cw = (BAR_W - (shares - 1) * gap) / shares;
     for (int i = 0; i < shares; i++) {
         int sel = i == entered;
         part_bar[i] = box(bar, 0, 0, 0, 200, (int32_t)part_color(share[i].id), -1, 0, 0);
@@ -861,24 +1003,97 @@ static void build_sizes(void)
             divider[i] = box(root, 0, BAR_Y - 30, 40, 260, C_FG, C_BG, 8, 20);
             lv_obj_set_clickable(divider[i], false);
         }
-        lv_obj_t *card = box(root, M + i * (cw + 48), 820, cw, 330, sel ? C_SEL : i < shares - 1 ? C_IDLE : -1,
+        lv_obj_t *card = box(root, M + i * (cw + gap), 820, cw, 330, sel ? C_SEL : i < shares - 1 ? C_IDLE : -1,
                              sel ? C_BDR_SEL : C_BDR, sel ? 5 : 2, 32);
         if (i < shares - 1) {
             lv_obj_set_clickable(card, true);
             lv_obj_add_event_cb(card, on_size_card, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
-        box(card, 56, 58, 36, 36, (int32_t)part_color(share[i].id), -1, 0, 18);
-        lv_obj_set_pos(text(card, name_of(SYSTEM_NAMES, share[i].id), F44, C_FG, 0), 116, 44);
-        part_number[i] = text(card, "", F96, C_FG, 0);
-        lv_obj_set_pos(part_number[i], 56, 110);
-        part_range[i] = text(card, "", F44, C_MUTED, 0);
-        lv_obj_set_pos(part_range[i], 56, 238);
+        box(card, pad_x, 58, 36, 36, (int32_t)part_color(share[i].id), -1, 0, 18);
+        lv_obj_set_pos(text(card, name_of(SYSTEM_NAMES, share[i].id), F44, C_FG, 0), pad_x + 52, 44);
+        part_number[i] = text(card, "", compact ? F64 : F96, C_FG, 0);
+        lv_obj_set_pos(part_number[i], pad_x, compact ? 124 : 110);
+        part_range[i] = text(card, "", compact ? F36 : F44, C_MUTED, 0);
+        lv_obj_set_pos(part_range[i], pad_x, 238);
+        if (sel && i < shares - 1) {
+            char init[16];
+            snprintf(init, sizeof init, "%d", entry);
+            size_ta = lv_textarea_create(card);
+            lv_obj_set_pos(size_ta, cw - pad_x - 160, 214);
+            lv_obj_set_size(size_ta, 160, 76);
+            lv_textarea_set_one_line(size_ta, true);
+            lv_textarea_set_accepted_chars(size_ta, "0123456789");
+            lv_textarea_set_max_length(size_ta, 4);
+            lv_obj_set_click_focusable(size_ta, false);
+            lv_obj_set_style_text_font(size_ta, font[F36], 0);
+            lv_obj_set_style_text_color(size_ta, lv_color_hex(C_FG), 0);
+            lv_obj_set_style_text_align(size_ta, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_bg_color(size_ta, lv_color_hex(C_WELL), 0);
+            lv_obj_set_style_bg_opa(size_ta, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_color(size_ta, lv_color_hex(C_BDR_SEL), 0);
+            lv_obj_set_style_border_width(size_ta, 2, 0);
+            lv_obj_set_style_radius(size_ta, 16, 0);
+            lv_obj_set_style_pad_hor(size_ta, 12, 0);
+            lv_obj_set_style_pad_ver(size_ta, 14, 0);
+            lv_obj_set_style_border_color(size_ta, lv_color_hex(C_FG), LV_PART_CURSOR | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_width(size_ta, 3, LV_PART_CURSOR | LV_STATE_FOCUSED);
+            lv_obj_set_style_border_side(size_ta, LV_BORDER_SIDE_LEFT, LV_PART_CURSOR | LV_STATE_FOCUSED);
+            syncing_size_ta = 1;
+            lv_textarea_set_text(size_ta, init);
+            syncing_size_ta = 0;
+            size_ta_prev_len = strlen(init);
+            lv_obj_add_event_cb(size_ta, on_size_ta_changed, LV_EVENT_VALUE_CHANGED, NULL);
+            lv_obj_add_event_cb(size_ta, on_size_ta_ready, LV_EVENT_READY, NULL);
+            if (input_group)
+                lv_group_add_obj(input_group, size_ta);
+            lv_obj_add_state(size_ta, LV_STATE_FOCUSED);
+        } else if (i < shares - 1 && input_group) {
+            lv_group_add_obj(input_group, card);
+            lv_obj_add_event_cb(card, on_size_card_focused, LV_EVENT_FOCUSED, (void *)(intptr_t)i);
+        }
     }
+    if (size_ta && input_group)
+        lv_group_focus_obj(size_ta);
     keys(DIGITS, NULL, W / 2 - 650, 1210, 1300, 720, on_digit);
     lv_obj_set_pos(button(root, 360, 150, T(S_BACK), 0, on_resized, NULL), M, 1990);
     size_go = button(root, 560, 150, T(S_CONTINUE), 1, on_layout_go, NULL);
     lv_obj_set_pos(size_go, W - M - 560, 1990);
     show_sizes();
+}
+
+static void layout_parts_text(const cJSON *opt, int use_share, char *out, size_t n, double *total_out)
+{
+    const cJSON *p;
+    double total = 0;
+    int k = 0;
+    out[0] = 0;
+    cJSON_ArrayForEach(p, cJSON_GetObjectItemCaseSensitive(opt, "parts")) {
+        const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
+        double gb = use_share && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
+        k++;
+        total += gb;
+        size_t len = strlen(out);
+        snprintf(out + len, n - len, "%s%s %d GB", len ? "  ·  " : "",
+                 name_of(SYSTEM_NAMES, cJSON_IsString(pid) ? pid->valuestring : "?"), (int)gb);
+    }
+    if (total_out)
+        *total_out = total;
+}
+
+static void draw_preview_bar(lv_obj_t *parent, int x, int y, int bw, int bh, const cJSON *opt, int use_share, double total)
+{
+    const cJSON *parts = cJSON_GetObjectItemCaseSensitive(opt, "parts"), *p;
+    int n = cJSON_GetArraySize(parts), k = 0, px = 0;
+    lv_obj_t *bar = box(parent, x, y, bw, bh, C_WELL, -1, 0, bh / 2);
+    lv_obj_set_style_clip_corner(bar, true, 0);
+    cJSON_ArrayForEach(p, parts) {
+        const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
+        double gb = use_share && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
+        int w = (++k == n || total <= 0) ? bw - px : (int)(bw * gb / total);
+        if (w > 8)
+            box(bar, px, 0, w - (k == n ? 0 : 6), bh, part_color(cJSON_IsString(pid) ? pid->valuestring : NULL), -1, 0, 0);
+        px += w;
+    }
 }
 
 static void build_layouts(const cJSON *m)
@@ -889,59 +1104,75 @@ static void build_layouts(const cJSON *m)
         return;
     }
     lv_obj_t *l = text(root, T(S_LAYOUT_TITLE), F96, C_FG, 0);
-    lv_obj_set_pos(l, M, 200);
+    lv_obj_set_pos(l, M, 190);
 
-    int i = 0;
-    const cJSON *opt;
-    cJSON_ArrayForEach(opt, cJSON_GetObjectItemCaseSensitive(m, "options")) {
-        const char *id = jstr(opt, "id");
-        if (!id || i >= 4)
-            continue;
-        int sel = !strcmp(id, sel_layout);
-        int cw = (W - 2 * M - 72) / 2, ch = 520;
-        lv_obj_t *card = box(root, M + (i % 2) * (cw + 72), 400 + (i / 2) * (ch + 56), cw, ch,
-                             sel ? C_SEL : C_IDLE, sel ? C_BDR_SEL : C_BDR, sel ? 5 : 2, 32);
-        lv_obj_set_clickable(card, true);
-        lv_obj_add_event_cb(card, on_layout, LV_EVENT_CLICKED, (void *)id);
-        l = text(card, layout_text(id, b, sizeof b), F64, C_FG, 0);
-        lv_obj_set_pos(l, 64, 56);
+    const cJSON *opts = cJSON_GetObjectItemCaseSensitive(m, "options");
+    const cJSON *sel_opt = find_layout(m, sel_layout);
+    int multi = cJSON_GetArraySize(opts) > 1;
+    if (multi) {
+        struct { const char *id; int title, note, locked; } cards[4] = {
+            { "android", S_OS_KEEP_HYPEROS, S_OS_KEEP_HYPEROS_NOTE, 0 },
+            { "windows", S_OS_RESERVE_WINDOWS, S_OS_RESERVE_WINDOWS_NOTE, 0 },
+            { "linux", S_OS_RESERVE_UBUNTU, S_OS_RESERVE_UBUNTU_NOTE, 0 },
+            { "macos", S_OS_REQUIRED_MACOS, S_OS_REQUIRED_MACOS_NOTE, 1 },
+        };
+        int gap = 36, cw = (W - 2 * M - 3 * gap) / 4, ch = 420;
+        int has_a = layout_has(sel_layout, "android");
+        int has_w = layout_has(sel_layout, "windows");
+        int has_l = layout_has(sel_layout, "linux");
+        for (int i = 0; i < 4; i++) {
+            int on = cards[i].locked || layout_has(sel_layout, cards[i].id);
+            char target[64];
+            compose_layout(!strcmp(cards[i].id, "android") ? !has_a : has_a,
+                           !strcmp(cards[i].id, "windows") ? !has_w : has_w,
+                           !strcmp(cards[i].id, "linux") ? !has_l : has_l, target, sizeof target);
+            int allowed = !cards[i].locked && find_layout(m, target) != NULL;
+            lv_obj_t *card = box(root, M + i * (cw + gap), 360, cw, ch,
+                                 on ? C_SEL : C_IDLE, on ? (int32_t)part_color(cards[i].id) : C_BDR, on ? 4 : 2, 32);
+            if (allowed) {
+                lv_obj_set_clickable(card, true);
+                lv_obj_add_event_cb(card, on_layout_toggle, LV_EVENT_CLICKED, (void *)cards[i].id);
+            }
+            lv_obj_t *mark = box(card, 44, 48, 56, 56, on ? (int32_t)part_color(cards[i].id) : C_WELL,
+                                 on ? -1 : C_BDR, 2, 28);
+            if (on)
+                check(mark, 56);
+            lv_obj_set_pos(text(card, T(cards[i].title), F52, on ? C_FG : C_MUTED, cw - 156), 120, 44);
+            if (on)
+                snprintf(a, sizeof a, "%d GB", share_gb_of(cards[i].id));
+            else
+                snprintf(a, sizeof a, "%s", T(S_OS_OFF));
+            lv_obj_set_pos(text(card, a, F64, on ? C_FG : C_MUTED, 0), 44, 152);
+            lv_obj_set_pos(text(card, T(cards[i].note), F36, C_MUTED, cw - 88), 44, 260);
+        }
+    }
 
-        const cJSON *parts = cJSON_GetObjectItemCaseSensitive(opt, "parts"), *p;
+    if (sel_opt) {
         double total = 0;
-        a[0] = 0;
-        int k = 0;
-        cJSON_ArrayForEach(p, parts) {
-            const cJSON *v = cJSON_GetArrayItem(p, 1);
-            double gb = sel && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
-            k++;
-            total += gb;
-            size_t len = strlen(a);
-            const cJSON *pid = cJSON_GetArrayItem(p, 0);
-            snprintf(a + len, sizeof a - len, "%s%s %d GB", len ? "  ·  " : "",
-                     name_of(SYSTEM_NAMES, cJSON_IsString(pid) ? pid->valuestring : "?"), (int)gb);
+        int py = multi ? 860 : 400;
+        int ph = multi ? 480 : 560;
+        lv_obj_t *preview = box(root, M, py, W - 2 * M, ph, C_IDLE, C_BDR, 2, 32);
+        l = text(preview, layout_text(sel_layout, b, sizeof b), F64, C_FG, 0);
+        lv_obj_set_pos(l, 64, 52);
+        layout_parts_text(sel_opt, 1, a, sizeof a, &total);
+        snprintf(b, sizeof b, T(S_TOTAL_GB), (int)total);
+        lv_obj_align(text(preview, b, F44, C_MUTED, 0), LV_ALIGN_TOP_RIGHT, -64, 62);
+        lv_obj_set_pos(text(preview, a, F44, C_MUTED, W - 2 * M - 128), 64, 162);
+        draw_preview_bar(preview, 64, 272, W - 2 * M - 128, 92, sel_opt, 1, total);
+        lv_obj_t *legend = stack(preview, LV_FLEX_FLOW_ROW, 40);
+        lv_obj_set_pos(legend, 64, 402);
+        for (int i = 0; i < shares; i++) {
+            lv_obj_t *item = stack(legend, LV_FLEX_FLOW_ROW, 14);
+            box(item, 0, 0, 26, 26, (int32_t)part_color(share[i].id), -1, 0, 13);
+            snprintf(a, sizeof a, "%s %d GB", name_of(SYSTEM_NAMES, share[i].id), share[i].gb);
+            text(item, a, F36, C_FG, 0);
         }
-        l = text(card, a, F44, C_MUTED, 0);
-        lv_obj_set_pos(l, 64, 170);
-
-        int bw = cw - 128, x = 0, n = cJSON_GetArraySize(parts);
-        k = 0;
-        lv_obj_t *bar = box(card, 64, ch - 64 - 64, bw, 64, C_WELL, -1, 0, 32);
-        lv_obj_set_style_clip_corner(bar, true, 0);
-        cJSON_ArrayForEach(p, parts) {
-            const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
-            double gb = sel && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
-            int w = (++k == n || total <= 0) ? bw - x : (int)(bw * gb / total);
-            if (w > 8)
-                box(bar, x, 0, w - (k == n ? 0 : 6), 64, part_color(cJSON_IsString(pid) ? pid->valuestring : NULL), -1, 0, 0);
-            x += w;
-        }
-        i++;
     }
 
     l = text(root, T(S_REGION), F44, C_MUTED, 0);
-    lv_obj_set_pos(l, M, 1580);
+    lv_obj_set_pos(l, M, 1480);
     lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 28);
-    lv_obj_set_pos(row, M, 1660);
+    lv_obj_set_pos(row, M, 1568);
     const cJSON *r;
     cJSON_ArrayForEach(r, cJSON_GetObjectItemCaseSensitive(m, "regions")) {
         if (!cJSON_IsString(r))
@@ -955,11 +1186,11 @@ static void build_layouts(const cJSON *m)
     }
 
     lv_obj_t *bk = button(root, 360, 150, T(S_BACK), 0, on_action, "back");
-    lv_obj_set_pos(bk, M, 1990);
+    lv_obj_set_pos(bk, M, 1980);
     if (resizable)
-        lv_obj_set_pos(button(root, 480, 150, T(S_RESIZE), 0, on_resize, NULL), W - M - 560 - 40 - 480, 1990);
+        lv_obj_set_pos(button(root, 480, 150, T(S_RESIZE), 0, on_resize, NULL), W - M - 560 - 40 - 480, 1980);
     lv_obj_t *go = button(root, 560, 150, T(S_CONTINUE), 1, on_layout_go, NULL);
-    lv_obj_set_pos(go, W - M - 560, 1990);
+    lv_obj_set_pos(go, W - M - 560, 1980);
 }
 
 /* ---- wifi ---- */
@@ -1004,11 +1235,14 @@ static const lv_buttonmatrix_ctrl_t KB_CTRL[3][45] = {
       WD(2), WD(7), WD(1), WD(1), WD(1) },
 };
 
+static void on_connect(lv_event_t *e);
+static void on_account(lv_event_t *e);
+
 static void on_key(lv_event_t *e)
 {
     lv_obj_t *bm = lv_event_get_target(e);
     uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-    if (id == LV_BUTTONMATRIX_BUTTON_NONE)
+    if (id == LV_BUTTONMATRIX_BUTTON_NONE || !focused_field)
         return;
     const char *k = lv_buttonmatrix_get_button_text(bm, id);
     if (!k)
@@ -1032,18 +1266,65 @@ static void on_field_text(lv_event_t *e)
     snprintf(lv_event_get_user_data(e), FIELD_MAX, "%s", lv_textarea_get_text(lv_event_get_target(e)));
 }
 
+static void on_field_focused(lv_event_t *e)
+{
+    if (drawing)
+        return;
+    lv_obj_t *t = lv_event_get_target(e);
+    if (focused_field && focused_field != t)
+        lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
+    focused_field = t;
+    typing_proxy = t == proxy_ta;
+}
+
+static void on_field_ready(lv_event_t *e)
+{
+    lv_obj_t *t = lv_event_get_target(e);
+    if (!strcmp(cur_screen, "wifi")) {
+        if (sel_ssid[0])
+            on_connect(NULL);
+    } else if (!strcmp(cur_screen, "account")) {
+        if (t == username && password) {
+            if (focused_field)
+                lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
+            focused_field = password;
+            if (input_group)
+                lv_group_focus_obj(password);
+            lv_obj_add_state(password, LV_STATE_FOCUSED);
+        } else if (t == password && repeat_password) {
+            if (focused_field)
+                lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
+            focused_field = repeat_password;
+            if (input_group)
+                lv_group_focus_obj(repeat_password);
+            lv_obj_add_state(repeat_password, LV_STATE_FOCUSED);
+        } else if (t == repeat_password) {
+            on_account(NULL);
+        }
+    }
+}
+
 /* The keyboard types into the field tapped last. */
 static void on_field_tap(lv_event_t *e)
 {
-    lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
-    focused_field = lv_event_get_target(e);
+    lv_obj_t *target = lv_event_get_target(e);
+    int need_redraw = target == proxy_ta && !kb;
+    if (focused_field)
+        lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
+    focused_field = target;
+    typing_proxy = target == proxy_ta;
+    if (need_redraw) {
+        redraw();
+        return;
+    }
+    if (input_group)
+        lv_group_focus_obj(focused_field);
     lv_obj_add_state(focused_field, LV_STATE_FOCUSED);
-    typing_proxy = focused_field == proxy_ta;
 }
 
 /* A one-line text field over BUF, with a cursor while focused. Focus is set here, not by LVGL's click focus, which
  * a key tap would take away. */
-static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
+static lv_obj_t *field_ex(int x, int y, int w, char *buf, int focused, int in_group)
 {
     lv_obj_t *t = lv_textarea_create(root);
     lv_obj_set_pos(t, x, y);
@@ -1068,21 +1349,51 @@ static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
         lv_textarea_set_text(t, buf);
         lv_obj_add_event_cb(t, on_field_text, LV_EVENT_VALUE_CHANGED, buf);
     }
+    if (in_group && input_group)
+        lv_group_add_obj(input_group, t);
+    else
+        lv_group_remove_obj(t);
+    lv_obj_add_event_cb(t, on_field_focused, LV_EVENT_FOCUSED, NULL);
+    lv_obj_add_event_cb(t, on_field_ready, LV_EVENT_READY, NULL);
     if (focused) {
         focused_field = t;
+        if (in_group && input_group)
+            lv_group_focus_obj(t);
         lv_obj_add_state(t, LV_STATE_FOCUSED);
+    } else {
+        lv_obj_remove_state(t, LV_STATE_FOCUSED);
     }
     lv_obj_add_event_cb(t, on_field_tap, LV_EVENT_CLICKED, NULL);
     return t;
 }
 
+static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
+{
+    return field_ex(x, y, w, buf, focused, 1);
+}
+
 static void on_ssid(lv_event_t *e)
 {
     const char *s = lv_event_get_user_data(e);
-    if (strcmp(s, sel_ssid))
+    if (strcmp(s, sel_ssid)) {
         psk[0] = 0;
+        typing_proxy = 0;
+    }
     snprintf(sel_ssid, sizeof sel_ssid, "%s", s);
     redraw();
+}
+
+static int selected_wifi_is_open(const cJSON *m)
+{
+    if (!sel_ssid[0])
+        return 0;
+    const cJSON *n;
+    cJSON_ArrayForEach(n, cJSON_GetObjectItemCaseSensitive(m, "networks")) {
+        const char *ssid = jstr(n, "ssid");
+        if (ssid && !strcmp(ssid, sel_ssid))
+            return !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(n, "secure"));
+    }
+    return 0;
 }
 
 static void on_show(lv_event_t *e)
@@ -1161,26 +1472,39 @@ static void build_wifi(const cJSON *m)
     }
 
     int rx = 1820, rw = W - M - rx;
+    int is_open = selected_wifi_is_open(m);
     l = text(root, T(S_NETWORK), F44, C_MUTED, 0);
     lv_obj_set_pos(l, rx, 200);
     l = text(root, sel_ssid[0] ? sel_ssid : T(S_PICK_NETWORK), F64, sel_ssid[0] ? C_FG : C_MUTED, 0);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_width(l, rw);
     lv_obj_set_pos(l, rx, 260);
-    l = text(root, T(S_PASSWORD), F44, C_MUTED, 0);
-    lv_obj_set_pos(l, rx, 400);
-    ta = field(rx, 470, rw - 300, psk, !typing_proxy);
-    lv_textarea_set_password_bullet(ta, "•");
-    lv_textarea_set_password_mode(ta, !psk_shown);
-    lv_obj_t *show = button(root, 276, 140, T(psk_shown ? S_HIDE : S_SHOW), 0, on_show, NULL);
-    lv_obj_set_pos(show, W - M - 276, 470);
-    l = text(root, T(S_PROXY), F44, C_MUTED, 0);
-    lv_obj_set_pos(l, rx, 650);
-    proxy_ta = field(rx, 720, rw, proxy, typing_proxy);
-    lv_textarea_set_placeholder_text(proxy_ta, T(S_PROXY_HINT));
+    int go_y = 910, status_y = 1100;
+    if (is_open) {
+        lv_obj_t *note = box(root, rx, 410, rw, 120, 0x14241C, 0x2B6B49, 2, 24);
+        lv_obj_align(text(note, T(S_OPEN_WIFI_NOTE), F44, 0x86EFAC, 0), LV_ALIGN_LEFT_MID, 36, 0);
+        go_y = 570;
+        status_y = 1040;
+        l = text(root, T(S_PROXY), F44, C_MUTED, 0);
+        lv_obj_set_pos(l, rx, 780);
+        proxy_ta = field_ex(rx, 850, rw, proxy, typing_proxy, typing_proxy);
+        lv_textarea_set_placeholder_text(proxy_ta, T(S_PROXY_HINT));
+    } else {
+        l = text(root, T(S_PASSWORD), F44, C_MUTED, 0);
+        lv_obj_set_pos(l, rx, 400);
+        ta = field(rx, 470, rw - 300, psk, !typing_proxy);
+        lv_textarea_set_password_bullet(ta, "•");
+        lv_textarea_set_password_mode(ta, !psk_shown);
+        lv_obj_t *show = button(root, 276, 140, T(psk_shown ? S_HIDE : S_SHOW), 0, on_show, NULL);
+        lv_obj_set_pos(show, W - M - 276, 470);
+        l = text(root, T(S_PROXY), F44, C_MUTED, 0);
+        lv_obj_set_pos(l, rx, 650);
+        proxy_ta = field(rx, 720, rw, proxy, typing_proxy);
+        lv_textarea_set_placeholder_text(proxy_ta, T(S_PROXY_HINT));
+    }
 
     lv_obj_t *go = button(root, rw, 150, T(S_CONNECT), 1, on_connect, NULL);
-    lv_obj_set_pos(go, rx, 910);
+    lv_obj_set_pos(go, rx, go_y);
     if (!sel_ssid[0] || connecting)
         lv_obj_set_style_bg_opa(go, LV_OPA_40, 0);
     if (connecting)
@@ -1192,14 +1516,17 @@ static void build_wifi(const cJSON *m)
     else
         a[0] = 0;
     l = text(root, a, F44, connecting ? C_FG : C_AMBER, rw);
-    lv_obj_set_pos(l, rx, 1100);
+    lv_obj_set_pos(l, rx, status_y);
 
-    keyboard();
+    if (!is_open || typing_proxy)
+        keyboard();
 }
 
 static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb)
 {
     lv_obj_t *k = lv_buttonmatrix_create(root);
+    lv_obj_set_click_focusable(k, false);
+    lv_group_remove_obj(k);
     lv_obj_set_pos(k, x, y);
     lv_obj_set_size(k, w, h);
     lv_obj_set_style_pad_all(k, 0, 0);
@@ -1299,12 +1626,12 @@ static void on_hold(lv_event_t *e)
     }
 }
 
-/* The Linux partitions this installation creates and leaves for the Linux project's own installer. */
-static int reserves_linux(const cJSON *m)
+/* The systems whose partitions this installation creates and leaves empty for their own projects. */
+static int reserves(const cJSON *m, const char *system)
 {
     const cJSON *it;
     cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(m, "reserved"))
-        if (cJSON_IsString(it) && !strcmp(it->valuestring, "linux"))
+        if (cJSON_IsString(it) && !strcmp(it->valuestring, system))
             return 1;
     return 0;
 }
@@ -1329,10 +1656,10 @@ static void build_confirm(const cJSON *m)
 {
     char a[256];
     lv_obj_t *card = box(root, 0, 0, 1900, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 40);
-    lv_obj_set_style_pad_all(card, 96, 0);
+    lv_obj_set_style_pad_all(card, 76, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(card, 24, 0);
-    lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
+    lv_obj_set_style_pad_row(card, 18, 0);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
     if (mode_is(m, "update-installer")) {
         snprintf(a, sizeof a, T(S_CONFIRM_INSTALLER), jstr(m, "target_version") ? jstr(m, "target_version") : "");
         text(card, a, F96, C_FG, 0);
@@ -1362,17 +1689,19 @@ static void build_confirm(const cJSON *m)
     }
     if (*sizes) {
         snprintf(a, sizeof a, T(S_SIZES), sizes);
-        text(card, a, F44, C_MUTED, 0);
+        text(card, a, F44, C_MUTED, 1748);
     }
     if (change_text(m, a, sizeof a))
-        text(card, a, F44, C_MUTED, 1708);
-    if (reserves_linux(m))
-        text(card, T(S_LINUX_LATER), F44, C_MUTED, 1708);
+        text(card, a, F44, C_MUTED, 1748);
+    if (reserves(m, "windows"))
+        text(card, T(S_WINDOWS_LATER), F44, C_MUTED, 1748);
+    if (reserves(m, "linux"))
+        text(card, T(S_LINUX_LATER), F44, C_MUTED, 1748);
     snprintf(a, sizeof a, T(S_MINUTES), (int)jnum(m, "minutes", 0));
     text(card, a, F44, C_MUTED, 0);
-    box(card, 0, 0, 1, 60, -1, -1, 0, 0);
+    box(card, 0, 0, 1, 40, -1, -1, 0, 0);
 
-    lv_obj_t *row = box(card, 0, 0, 1708, 150, -1, -1, 0, 0);
+    lv_obj_t *row = box(card, 0, 0, 1748, 150, -1, -1, 0, 0);
     lv_obj_t *bk = button(row, 400, 150, T(S_BACK), 0, on_action, "back");
     lv_obj_align(bk, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_t *hold = box(row, 0, 0, 820, 150, C_FG, -1, 0, 24);
@@ -1567,7 +1896,11 @@ static void build_done(const cJSON *m)
         snprintf(a, sizeof a, T(S_REBOOT_IN), countdown);
         text(col, a, F52, C_MUTED, 0);
     }
-    if (reserves_linux(m)) {
+    if (reserves(m, "windows")) {
+        lv_obj_t *l = text(col, T(S_WINDOWS_LATER), F44, C_MUTED, 2400);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    if (reserves(m, "linux")) {
         lv_obj_t *l = text(col, T(S_LINUX_LATER), F44, C_MUTED, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
@@ -1634,10 +1967,14 @@ static void draw(const cJSON *m, int entering)
         update_progress(m);
         return;
     }
+    drawing = 1;
+    if (input_group)
+        lv_group_remove_all_objs(input_group);
     lv_obj_clean(root);
     pg_steps = NULL;
     hold_fill = NULL;
-    ta = proxy_ta = kb = NULL;
+    ta = proxy_ta = kb = focused_field = size_ta = NULL;
+    username = password = repeat_password = NULL;
     frame(!strcmp(s, "welcome") || !strcmp(s, "progress") || !strcmp(s, "done"));
     if (!strcmp(s, "welcome"))
         build_welcome(m);
@@ -1657,6 +1994,7 @@ static void draw(const cJSON *m, int entering)
         build_error(m);
     else if (!strcmp(s, "host_busy"))
         build_host_busy();
+    drawing = 0;
 }
 
 static void redraw_now(void *unused)
@@ -1778,6 +2116,8 @@ int ui_init(lv_display_t *disp, const char *font_path, int english)
     lv_obj_set_style_text_color(root, lv_color_hex(C_FG), 0);
     lv_timer_create(hold_tick, 30, NULL);
     done_timer = lv_timer_create(done_tick, 1000, NULL);
+    input_group = lv_group_create();
+    lv_group_set_default(input_group);
     frame(0);
     return 0;
 }

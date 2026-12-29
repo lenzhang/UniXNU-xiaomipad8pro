@@ -39,8 +39,8 @@ import device_tree
 import environment
 from environment import DIR, Environment
 import identity
-from layout import CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, MACOS_NAME, NVRAM_NAME, SHARED_NAME, Partition, Table, commands, mkfs_esp, \
-    need, parse, plan, pool, shares, show, stock, validate, with_nvram
+from layout import CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, NVRAM_NAME, SHARED_NAME, WINDOWS_NAME, Partition, \
+    Table, commands, mkfs_esp, need, parse, plan, pool, shares, show, stock, validate, with_nvram
 from local import LocalFastboot, LocalSerial
 import macos_release
 import menu_config
@@ -339,11 +339,11 @@ class TabletInstaller(Environment):
     def installed_layout(self):
         """The layout installed now, from the GPT and the boot menu, or None when macOS is not installed. boot_a does not say it: it holds
         Android's kernel in every layout. The donor's holds none without Android, which its boot_a tells."""
-        if self.existing not in ('macos', 'linux-macos'):
+        if self.existing not in ('macos', 'linux-macos', 'windows-macos', 'windows-linux-macos'):
             return None
         esp = self.read_esp()
         android = 'android' in (LAYOUT_SYSTEMS.get((esp.get('state') or {}).get('layout')) or esp.get('menu', ()))
-        return ('android-' if android else '') + ('linux-' if self.existing == 'linux-macos' else '') + 'macos'
+        return ('android-' if android else '') + self.existing
 
     def modes(self, esp=None):
         esp = self.read_esp() if esp is None else esp
@@ -789,9 +789,10 @@ class TabletInstaller(Environment):
         actions.append(('partition', 'format', ESP_NAME))
         if not keep:
             actions += [('partition', 'erase', 'userdata'), ('partition', 'erase', 'metadata'), ('partition', 'share', SHARED_NAME)]
-            # Reserved for Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
-            if 'linux' in LAYOUT_SYSTEMS[self.args.layout]:
-                actions.append(('partition', 'erase', 'linux_rootfs'))
+            # Reserved for Windows / Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
+            for system, part_name in (('windows', WINDOWS_NAME), ('linux', LINUX_NAME)):
+                if system in LAYOUT_SYSTEMS[self.args.layout]:
+                    actions.append(('partition', 'erase', part_name))
         if new.has(NVRAM_NAME):
             actions.append(('partition', 'flash', NVRAM_NAME))
         actions += [('download', 'environment', ESP_NAME), ('download', 'assemble', MACOS_NAME), ('boot', 'files', ESP_NAME),

@@ -7,7 +7,7 @@
  *
  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
  * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
- * {"tap":"label"}, {"press":"label"},
+ * {"tap":"label"}, {"press":"label"}, {"key":"text"}, {"keycode":N},
  * {"wait":ms} and {"shot":"file.ppm"}, points in pixels; time then advances only through them. */
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +25,7 @@
 #ifdef PIANO_UI_DEVICE
 #include <linux/kd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <linux/input.h>
 #endif
 
@@ -37,6 +38,10 @@ static lv_display_t *disp;
 static uint8_t *shot_buf;
 static lv_point_t ptr_pt;
 static int ptr_down;
+static uint32_t key_q[512];
+static int key_head, key_tail, key_pressed;
+static uint32_t key_cur;
+static lv_indev_t *headless_kbd;
 
 static uint32_t tick_ms(void)
 {
@@ -90,6 +95,26 @@ static void write_shot(const char *path)
     fclose(f);
 }
 
+static void push_key(uint32_t k)
+{
+    int cap = (int)(sizeof key_q / sizeof key_q[0]);
+    int next = (key_tail + 1) % cap;
+    if (next != key_head) {
+        key_q[key_tail] = k;
+        key_tail = next;
+    }
+}
+
+static void flush_keys(void)
+{
+    uint32_t guard = 0;
+    while ((key_pressed || key_head != key_tail) && guard < 20000) {
+        advance(40);
+        guard += 40;
+    }
+    advance(40);
+}
+
 static int test_line(cJSON *j)
 {
     cJSON *v;
@@ -116,6 +141,32 @@ static int test_line(cJSON *j)
     } else if (cJSON_GetObjectItem(j, "release")) {
         ptr_down = 0;
         advance(100);
+    } else if ((v = cJSON_GetObjectItem(j, "key")) && cJSON_IsString(v)) {
+        for (const unsigned char *p = (const unsigned char *)v->valuestring; *p; p++) {
+            if (*p == '\b' || *p == 0x7f)
+                push_key(LV_KEY_BACKSPACE);
+            else if (*p == '\n' || *p == '\r')
+                push_key(LV_KEY_ENTER);
+            else if (*p == '\t')
+                push_key(LV_KEY_NEXT);
+            else
+                push_key(*p);
+        }
+        flush_keys();
+    } else if ((v = cJSON_GetObjectItem(j, "keycode"))) {
+        if (cJSON_IsNumber(v))
+            push_key((uint32_t)v->valueint);
+        else if (cJSON_IsString(v)) {
+            if (!strcmp(v->valuestring, "enter"))
+                push_key(LV_KEY_ENTER);
+            else if (!strcmp(v->valuestring, "backspace"))
+                push_key(LV_KEY_BACKSPACE);
+            else if (!strcmp(v->valuestring, "tab"))
+                push_key(LV_KEY_NEXT);
+            else if (!strcmp(v->valuestring, "esc"))
+                push_key(LV_KEY_ESC);
+        }
+        flush_keys();
     } else if ((v = cJSON_GetObjectItem(j, "wait"))) {
         advance((uint32_t)v->valueint);
     } else if ((v = cJSON_GetObjectItem(j, "shot"))) {
@@ -153,6 +204,26 @@ static void headless_read(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     data->point = ptr_pt;
     data->state = ptr_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+static void headless_key_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    int cap = (int)(sizeof key_q / sizeof key_q[0]);
+    (void)indev;
+    if (key_pressed) {
+        data->key = key_cur;
+        data->state = LV_INDEV_STATE_RELEASED;
+        key_pressed = 0;
+    } else if (key_head != key_tail) {
+        key_cur = key_q[key_head];
+        key_head = (key_head + 1) % cap;
+        data->key = key_cur;
+        data->state = LV_INDEV_STATE_PRESSED;
+        key_pressed = 1;
+    } else {
+        data->key = key_cur;
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
 }
 
 #ifdef PIANO_UI_DEVICE
@@ -208,8 +279,205 @@ static void touch_scan(lv_timer_t *timer)
     }
 }
 
+#define EV_TEST_BIT(arr, bit) (((arr)[(bit) / (8 * sizeof(unsigned long))] >> ((bit) % (8 * sizeof(unsigned long)))) & 1UL)
+
+/* LVGL 9.6.1's lv_evdev returns code + 0xFFFF for non-navigation keys, so map Linux EV_KEY codes
+ * to ASCII (US QWERTY + Shift + CapsLock) directly for USB and Xiaomi Pogo magnetic keyboards. */
+typedef struct {
+    int fd;
+    ino_t ino;
+    lv_indev_t *indev;
+    uint8_t shift;
+    uint8_t caps;
+    uint32_t q[64];
+    int q_head, q_tail;
+    uint8_t pressed;
+    uint32_t cur;
+} kbd_dev_t;
+
+static kbd_dev_t kbd_devs[32];
+
+static uint32_t kbd_map_key(kbd_dev_t *d, uint16_t code)
+{
+    int shift = d->shift != 0;
+    int alpha_upper = shift ^ (d->caps != 0);
+    switch (code) {
+    case KEY_BACKSPACE: return LV_KEY_BACKSPACE;
+    case KEY_DELETE: return LV_KEY_DEL;
+    case KEY_ENTER:
+    case KEY_KPENTER: return LV_KEY_ENTER;
+    case KEY_TAB: return LV_KEY_NEXT;
+    case KEY_ESC: return LV_KEY_ESC;
+    case KEY_LEFT: return LV_KEY_LEFT;
+    case KEY_RIGHT: return LV_KEY_RIGHT;
+    case KEY_HOME: return LV_KEY_HOME;
+    case KEY_END: return LV_KEY_END;
+    case KEY_SPACE: return ' ';
+    case KEY_1: return shift ? '!' : '1';
+    case KEY_2: return shift ? '@' : '2';
+    case KEY_3: return shift ? '#' : '3';
+    case KEY_4: return shift ? '$' : '4';
+    case KEY_5: return shift ? '%' : '5';
+    case KEY_6: return shift ? '^' : '6';
+    case KEY_7: return shift ? '&' : '7';
+    case KEY_8: return shift ? '*' : '8';
+    case KEY_9: return shift ? '(' : '9';
+    case KEY_0: return shift ? ')' : '0';
+    case KEY_MINUS: return shift ? '_' : '-';
+    case KEY_EQUAL: return shift ? '+' : '=';
+    case KEY_LEFTBRACE: return shift ? '{' : '[';
+    case KEY_RIGHTBRACE: return shift ? '}' : ']';
+    case KEY_SEMICOLON: return shift ? ':' : ';';
+    case KEY_APOSTROPHE: return shift ? '"' : '\'';
+    case KEY_GRAVE: return shift ? '~' : '`';
+    case KEY_BACKSLASH: return shift ? '|' : '\\';
+    case KEY_COMMA: return shift ? '<' : ',';
+    case KEY_DOT: return shift ? '>' : '.';
+    case KEY_SLASH: return shift ? '?' : '/';
+    case KEY_KP0: return '0';
+    case KEY_KP1: return '1';
+    case KEY_KP2: return '2';
+    case KEY_KP3: return '3';
+    case KEY_KP4: return '4';
+    case KEY_KP5: return '5';
+    case KEY_KP6: return '6';
+    case KEY_KP7: return '7';
+    case KEY_KP8: return '8';
+    case KEY_KP9: return '9';
+    case KEY_KPDOT: return '.';
+    case KEY_KPMINUS: return '-';
+    case KEY_KPPLUS: return '+';
+    case KEY_KPSLASH: return '/';
+    case KEY_KPASTERISK: return '*';
+    default: break;
+    }
+    static const struct { uint16_t code; char ch; } LETTERS[] = {
+        { KEY_Q, 'q' }, { KEY_W, 'w' }, { KEY_E, 'e' }, { KEY_R, 'r' }, { KEY_T, 't' },
+        { KEY_Y, 'y' }, { KEY_U, 'u' }, { KEY_I, 'i' }, { KEY_O, 'o' }, { KEY_P, 'p' },
+        { KEY_A, 'a' }, { KEY_S, 's' }, { KEY_D, 'd' }, { KEY_F, 'f' }, { KEY_G, 'g' },
+        { KEY_H, 'h' }, { KEY_J, 'j' }, { KEY_K, 'k' }, { KEY_L, 'l' },
+        { KEY_Z, 'z' }, { KEY_X, 'x' }, { KEY_C, 'c' }, { KEY_V, 'v' }, { KEY_B, 'b' },
+        { KEY_N, 'n' }, { KEY_M, 'm' },
+    };
+    for (size_t i = 0; i < sizeof LETTERS / sizeof LETTERS[0]; i++) {
+        if (LETTERS[i].code == code)
+            return (uint32_t)(alpha_upper ? LETTERS[i].ch - ('a' - 'A') : LETTERS[i].ch);
+    }
+    return 0;
+}
+
+static void kbd_drop(kbd_dev_t *d)
+{
+    if (d->indev) {
+        lv_indev_delete(d->indev);
+        d->indev = NULL;
+    }
+    if (d->fd >= 0) {
+        close(d->fd);
+        d->fd = -1;
+    }
+    d->ino = 0;
+    d->shift = d->caps = d->pressed = 0;
+    d->q_head = d->q_tail = 0;
+}
+
+static void kbd_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    kbd_dev_t *d = lv_indev_get_user_data(indev);
+    if (!d || d->fd < 0) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    struct input_event ev;
+    int cap = (int)(sizeof d->q / sizeof d->q[0]);
+    while (read(d->fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+        if (ev.type != EV_KEY)
+            continue;
+        if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) {
+            uint8_t bit = ev.code == KEY_LEFTSHIFT ? 1 : 2;
+            if (ev.value)
+                d->shift |= bit;
+            else
+                d->shift &= (uint8_t)~bit;
+            continue;
+        }
+        if (ev.code == KEY_CAPSLOCK && ev.value == 1) {
+            d->caps ^= 1;
+            continue;
+        }
+        if (ev.value == 1 || ev.value == 2) {
+            uint32_t k = kbd_map_key(d, ev.code);
+            int next = (d->q_tail + 1) % cap;
+            if (k && next != d->q_head) {
+                d->q[d->q_tail] = k;
+                d->q_tail = next;
+            }
+        }
+    }
+    if (d->pressed) {
+        data->key = d->cur;
+        data->state = LV_INDEV_STATE_RELEASED;
+        d->pressed = 0;
+    } else if (d->q_head != d->q_tail) {
+        d->cur = d->q[d->q_head];
+        d->q_head = (d->q_head + 1) % cap;
+        data->key = d->cur;
+        data->state = LV_INDEV_STATE_PRESSED;
+        d->pressed = 1;
+    } else {
+        data->key = d->cur;
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+    if (d->pressed || d->q_head != d->q_tail)
+        data->continue_reading = true;
+}
+
+/* Attach USB and Xiaomi Pogo magnetic keyboards as they appear, and drop vanished nodes so replug works. */
+static void kbd_scan(lv_timer_t *timer)
+{
+    (void)timer;
+    lv_group_t *grp = lv_group_get_default();
+    for (int i = 0; i < 32; i++) {
+        char path[32];
+        struct stat st;
+        kbd_dev_t *d = &kbd_devs[i];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        if (d->indev) {
+            if (stat(path, &st) == 0 && st.st_ino == d->ino) {
+                if (grp)
+                    lv_indev_set_group(d->indev, grp);
+                continue;
+            }
+            kbd_drop(d);
+        }
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long keys[(KEY_MAX + 1) / (8 * sizeof(unsigned long)) + 1] = { 0 };
+        int ok = fstat(fd, &st) == 0 &&
+                 ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
+                 EV_TEST_BIT(keys, KEY_A) && EV_TEST_BIT(keys, KEY_ENTER);
+        if (!ok) {
+            close(fd);
+            continue;
+        }
+        d->fd = fd;
+        d->ino = st.st_ino;
+        d->indev = lv_indev_create();
+        lv_indev_set_type(d->indev, LV_INDEV_TYPE_KEYPAD);
+        lv_indev_set_read_cb(d->indev, kbd_read);
+        lv_indev_set_user_data(d->indev, d);
+        lv_indev_set_display(d->indev, disp);
+        if (grp)
+            lv_indev_set_group(d->indev, grp);
+        fprintf(stderr, "kbd %s\n", path);
+    }
+}
+
 static void device_init(void)
 {
+    for (int i = 0; i < 32; i++)
+        kbd_devs[i].fd = -1;
     /* Keep fbcon's cursor and messages off the installer. */
     int tty = open("/dev/tty0", O_RDWR | O_CLOEXEC);
     if (tty >= 0)
@@ -228,6 +496,7 @@ static void device_init(void)
         rot = (lv_display_rotation_t)((atoi(r) / 90) & 3);
     lv_display_set_rotation(disp, rot);
     lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
+    lv_timer_ready(lv_timer_create(kbd_scan, 1000, NULL));
 }
 #endif
 
@@ -243,6 +512,10 @@ static void headless_init(void)
     lv_indev_set_type(p, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(p, headless_read);
     lv_indev_set_display(p, disp);
+    headless_kbd = lv_indev_create();
+    lv_indev_set_type(headless_kbd, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb(headless_kbd, headless_key_read);
+    lv_indev_set_display(headless_kbd, disp);
 }
 
 static void usage(void)
@@ -278,6 +551,8 @@ int main(int argc, char **argv)
     }
     if (ui_init(disp, font, !strcmp(lang, "en")) != 0)
         return 1;
+    if (headless_kbd && lv_group_get_default())
+        lv_indev_set_group(headless_kbd, lv_group_get_default());
 
     fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
     static char buf[1 << 16];

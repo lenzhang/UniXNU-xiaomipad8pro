@@ -25,8 +25,13 @@ class Transactions(Case):
     def check(self, t, layout, version='0.2.0', system=None):
         """The tablet is one whole installation of LAYOUT: what boots, what it boots, and nothing of a stopped run."""
         esp = t.files()
+        expected = {'macos_nvram'}
+        if 'windows' in layout:
+            expected.add('windows_data')
+        if 'linux' in layout:
+            expected.add('linux_rootfs')
         self.assertEqual(set(t.parts) - {p[1] for p in tablet.board.PROTECTED} - {'userdata', 'esp', 'macos_data', 'shared_data'},
-                         {'linux_rootfs', 'macos_nvram'} if 'linux' in layout else {'macos_nvram'})
+                         expected)
         self.assertEqual(esp['EFI/UniXNU/boot-logo.bin'], (assembly.REPO / 'tooling/installer/boot-logo.pblg').read_bytes())
         menu = menu_config.parse(esp[tablet.MENU].decode())
         folder = menu_config.folder(menu['macos'])
@@ -131,6 +136,8 @@ class Transactions(Case):
                 self.assertEqual(t.data('macos_nvram').read_bytes(), bytes(8 << 20))
                 self.assertLess(t.log.index(('assemble', tablet.CFG['disk'] + '36')), t.log.index(('flash', 'boot_a')))
                 self.assertIn(('erase', 'userdata'), t.log)
+                if 'windows' in layout:
+                    self.assertIn(('erase', 'windows_data'), t.log)
 
     def test_the_sizes_chosen_are_made(self):
         t = self.installed(sizes=dict(android=40, linux=30, shared=2))
