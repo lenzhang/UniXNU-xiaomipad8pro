@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <functional>
+#include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -218,34 +221,116 @@ void ddrOwnership()
         else CHECK(!d.tick(io, 1, false, 48000, true));
         CHECK(!d.installed && m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
     }
-    // Suspend with a stalled withdrawal, and final service stop with a stalled apply.
-    // Deliver the IRQ from the worker's sleep hook, after all three short retries.
-    for (bool lateApply : {false, true}) {
+}
+
+struct StopClock {
+    uint64_t ms = 0;
+    std::function<void()> step;
+    uint64_t now() const { return ms; }
+    void sleepUntil(PianoCdspStopWait &, uint64_t deadline) {
+        // Include spurious wakes. None may restart the budget.
+        ms = std::min(ms + 1000, deadline);
+        if (step) step();
+    }
+};
+
+struct Service {
+    unsigned &acks;
+    void acknowledgeSetPowerState() { ++acks; }
+};
+
+struct RetryCall {
+    unsigned delay = 0, disposed = 0;
+    void schedule(unsigned ms) {
+        CHECK(!disposed && !delay && ms == 1000);
+        delay = ms;
+    }
+    void dispose() {
+        CHECK(!disposed && !delay);
+        ++disposed;
+    }
+    void fire(StopClock &clock, PianoCdspDdr &d, const Sm8750RpmhIo &io) {
+        CHECK(!disposed && delay == 1000);
+        clock.ms += delay;
+        delay = 0;
+        const bool done = d.retryWithdrawal(io, *this);
+        CHECK(done == !!disposed && !Sm8750RpmhDrv2Owner());
+    }
+};
+
+void stopDeadlines()
+{
+    constexpr auto budget = PianoCdspStopWait::budgetMs;
+    static_assert(budget * 1000 < PianoCdspStopWait::estimateUs && PianoCdspStopWait::estimateUs <= 8000000);
+    // Run every case with both an unconfirmed peak and an unconfirmed withdrawal.
+    // The normal IRQ at 2.03 s must still precede the ack. Otherwise keep the
+    // TCS stalled through both watchdogs, including after destroying the service.
+    enum Scenario { Normal, Stalled, SlowWorker };
+    for (auto scenario : {Normal, Stalled, SlowWorker}) for (bool lateApply : {false, true}) {
         Rsc m(1);
         const auto io = m.io();
         PianoCdspDdr d = {};
-        d.bcms = bcms;
-        volatile uint32_t up = 1, pending = lateApply ? 0u : 1u;
+        d.bcms = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
         m.holdWrite = lateApply;
         CHECK(d.tick(io, 1, false, 42000, true) == (lateApply ? Sm8750RpmhTimeout : Sm8750RpmhOk));
         m.holdWrite = true;
-        CHECK(!d.stop(io));  // before PAS shutdown
-        unsigned waits = 0;
-        d.finishStop(io, up, [&](unsigned ms) {
-            CHECK(__atomic_load_n(&up, __ATOMIC_ACQUIRE));  // no implied suspend ack
-            CHECK(!d.takePowerAck(pending));
-            CHECK(pending == (lateApply ? 0u : 1u));
-            CHECK(d.bcms.valid && d.installed && !d.releases);
-            CHECK(m.ddrWrites == (lateApply ? 1u : 2u));
-            CHECK(ms == (waits < 3 ? 10u : 1000u));
-            if (++waits == 5) m.completeLate();
+        PianoCdspStopWait active = {}, running = {};
+        active.begin();
+        running.begin();
+        unsigned acks = 0;
+        auto service = std::unique_ptr<Service>(new Service{acks});
+        StopClock clock;
+        RetryCall call;
+        CHECK(!d.stop(io));
+        d.finishStop(io, [&](unsigned ms) {
+            CHECK(ms == 10 && clock.ms < 30 && !acks && active.active());
+            clock.ms += ms;
         });
-        // Only here can the worker acknowledge suspend or return to the service-stop join.
-        CHECK(waits == 5 && !__atomic_load_n(&up, __ATOMIC_ACQUIRE));
-        CHECK(d.takePowerAck(pending) == !lateApply);
-        CHECK(!d.takePowerAck(pending));
+        CHECK(clock.ms == 30 && !Sm8750RpmhDrv2Owner());
+        if (scenario == SlowWorker) clock.ms += 5500;  // handshake, PAS, QMP or delayed scheduling
+        clock.step = [&] {
+            CHECK(!acks && d.installed && d.bcms.valid && !d.releases);
+            CHECK(m.ddrWrites == (lateApply ? 1u : 2u));
+            if (scenario == Normal && clock.ms == 2030) m.completeLate();
+            if (d.stop(io)) active.finish();
+            CHECK(!Sm8750RpmhDrv2Owner());
+        };
+        CHECK(active.acknowledge(budget, clock, *service) == (scenario == Normal));
+        CHECK(acks == 1 && clock.ms == (scenario == Normal ? 2030 : budget));
+        CHECK(clock.ms < 8000 && clock.ms < 30000);
+        CHECK(active.active() == (scenario != Normal));
+        const auto stopStart = clock.ms;
+        auto workerExit = [&] {
+            d.handoff(call);
+            active.finish();
+            running.finish();
+        };
+        clock.step = [&] { if (scenario != SlowWorker) workerExit(); };
+        CHECK(running.waitUntil(stopStart + budget, clock) == (scenario != SlowWorker));
+        CHECK(clock.ms - stopStart < 8000 && clock.ms - stopStart < 30000);
+        service.reset();
+        clock.step = {};
+        if (scenario == SlowWorker) {
+            CHECK(running.active() && d.installed && !call.delay && !call.disposed);
+            // The worker can finish after even the service-stop deadline.
+            std::thread lateExit(workerExit);
+            lateExit.join();
+        }
+        CHECK(!running.active());
+        if (scenario != Normal) {
+            for (unsigned i = 0; i < 35; ++i) {
+                call.fire(clock, d, io);
+                CHECK(d.bcms.valid && d.installed && !d.releases && !call.disposed);
+                CHECK(m.ddrWrites == (lateApply ? 1u : 2u));
+            }
+            CHECK(clock.ms > stopStart + 30000 && acks == 1);
+            m.completeLate();
+            call.fire(clock, d, io);
+        }
+        CHECK(acks == 1 && call.disposed == 1 && !call.delay);
         CHECK(!d.installed && !d.bcms.valid && d.releases == 1);
         CHECK(m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
+        CHECK(!m.word(kIrqStatus) && !m.word(m.base + kEnable));
     }
 }
 
@@ -290,6 +375,7 @@ int main()
     for (unsigned slot = 0; slot < 3; ++slot) votes(slot);
     firstSiliconRegression();
     ddrOwnership();
+    stopDeadlines();
     std::printf("PianoCdsp RPMh host tests: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

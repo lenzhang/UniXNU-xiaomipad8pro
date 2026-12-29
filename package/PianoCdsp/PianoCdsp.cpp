@@ -23,7 +23,7 @@
 // DTB image (PAS 0x25) and then the DSP image (PAS 18), "ready" on SMP2P, then the GLINK edge; at handover the proxy
 // votes go off (the nsp_noc vote stays). The stop is the reverse: master-kernel stop bit, wait stop-ack, PAS shutdown
 // of 18 then 0x25, the BCM vote dropped. setPowerState(kOff) runs that stop before the system sleeps and acknowledges
-// from the DSP thread; kOn boots the DSP again.
+// on completion or at a bounded deadline. kOn queues a restart after withdrawal.
 //
 // Boot arguments (read once): piano-cdsp=1 (the gate), piano-cdsp-delay=S (default 15), piano-cdsp-stop=N,
 // piano-cdsp-qmp=0, piano-cdsp-rpmh=0, piano-cdsp-trace=0, piano-cdsp-map=N (0 write-combined, 1 Device-nGnRE,
@@ -33,6 +33,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
 #include <machine/machine_routines.h>
@@ -66,6 +67,10 @@ extern "C" {
 
 class PianoCdsp : public IOService {
     OSDeclareDefaultStructors(PianoCdsp)
+    thread_call_t powerCall = nullptr;
+    uint64_t powerDeadline = 0;
+    bool resume = false;
+    static void powerAck(void *, void *);
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
@@ -111,13 +116,32 @@ uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uin
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
 
 // ---- status for the sysctl and the console ----
-PianoCdsp *gService;
 volatile int32_t gStage, gError, gSlaveBits = -1;
 volatile uint32_t gReadyMs, gRestarts, gStops;
 int64_t gScmX0;
 uint64_t gScmX1;
-volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gPowerAckPending, gHandedOver, gStarted;
-bool gServiceStopping, gThreadRunning;
+volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gHandedOver, gStarted;
+bool gServiceStopping;
+PianoCdspStopWait gActive, gThreadRunning;
+
+struct StopClock {
+    uint64_t now() const { return mach_absolute_time(); }
+    uint64_t deadline(unsigned ms) const {
+        uint64_t at;
+        clock_interval_to_deadline(ms, kMillisecondScale, &at);
+        return at;
+    }
+    void sleepUntil(PianoCdspStopWait &event, uint64_t at) const {
+        if (assert_wait_deadline(&event, THREAD_UNINT, at) != THREAD_WAITING) return;
+        if (event.active()) thread_block(THREAD_CONTINUE_NULL);
+        else clear_wait(current_thread(), THREAD_AWAKENED);
+    }
+    void finish(PianoCdspStopWait &event) const {
+        event.finish();
+        thread_wakeup(&event);
+    }
+};
+constexpr StopClock kStopClock = {};
 char gText[96];
 PianoCdspRetryState gRetry;  // the one bounded bring-up retry per boot (PianoCdspPlan.c; sysctl bringup_retries)
 
@@ -442,9 +466,22 @@ void dropProxyVotes() {
 }
 
 // ---- the active-session DDR bandwidth vote (PianoCdspPlan.h) ----
-// FastRPC publishes live DSP processes independently of GLINK. All voting runs on the DSP thread.
+// FastRPC publishes live DSP processes independently of GLINK. The DSP thread alone applies votes.
 PianoCdspDdr gDdr;
 unsigned gSessionCount;
+
+// Reserve one call before the first vote, so final exit cannot fail to hand
+// off an uncertain TCS under memory pressure. gRsc and kRscIo are boot-lived.
+// ONCE serializes retries and the final callback frees its own call.
+struct Withdrawal {
+    thread_call_t call;
+    void schedule(unsigned ms) { thread_call_enter_delayed(call, kStopClock.deadline(ms)); }
+    void dispose() { thread_call_free(call); call = nullptr; }
+} gWithdrawal;
+
+void retryWithdrawal(void *, void *) {
+    if (gDdr.retryWithdrawal(kRscIo, gWithdrawal)) say("rsc: deferred DDR withdrawal confirmed");
+}
 
 // The hottest fresh skin reading PianoThermal last published (its platform function is lock-free), 1 when valid.
 int thermalMilli(int32_t *milli) {
@@ -1134,12 +1171,12 @@ bool tearDown() {
         say("shutdown incomplete: keeping PAS state, metadata and votes for cleanup retry");
     }
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
-    // Neither powerAck() nor the worker exit may pass a pending withdrawal.
-    gDdr.finishStop(kRscIo, gUp, [](unsigned ms) { IOSleep(ms); });
+    gDdr.finishStop(kRscIo, [](unsigned ms) { IOSleep(ms); });
+    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
     const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
                           !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
                           !gDspImage.meta && !gDspImage.metaPrepared;
-    const bool complete = pasDown && released;
+    const bool complete = pasDown && released && !gDdr.installed;
     if (complete) __atomic_store_n(&gSlaveBits, -1, __ATOMIC_RELEASE);  // the cached inbound bits are stale after a full tear-down
     return complete;
 }
@@ -1292,17 +1329,13 @@ void stopHandshake() {
     gSlave = 0;
     gP2p = {};
     gStopEntry = -1;
+    if (gDdr.installed) say("rsc: DDR withdrawal pending, retaining ownership and deferring restart");
     if (!complete) fail(PIANO_CDSP_STOPPED, -EIO);
     else {
         gStage = PIANO_CDSP_STOPPED;
         gStops = gStops + 1;
         say("stop: the CDSP is down");
     }
-}
-
-void powerAck() {
-    if (!gDdr.takePowerAck(gPowerAckPending)) return;
-    if (PianoCdsp *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE)) service->acknowledgeSetPowerState();
 }
 
 void runCdsp() {
@@ -1325,13 +1358,13 @@ void runCdsp() {
     }
     bool first = true;
     while (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
+        gActive.begin();
         __atomic_store_n(&gBringingUp, 1u, __ATOMIC_RELEASE);
         if (first && gKnobs.delay) {
             say("waiting %u s before the bring-up (piano-cdsp-delay)", gKnobs.delay);
             for (uint32_t s = 0; s < gKnobs.delay && !__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE); ++s) waitEvents(1000);
         }
         first = false;
-        __atomic_store_n(&gRestartRequested, 0u, __ATOMIC_RELEASE);
         bool up = false;
         if (bringUp(first)) {
             up = startGlink();
@@ -1380,19 +1413,27 @@ void runCdsp() {
             __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
             stopHandshake();
         }
-        powerAck();  // every stop the power tree asked for is answered here
-        while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE) &&
-               !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
-            waitEvents(0);
-            if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {__atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); powerAck();}
+        // Keep kOn queued through a timed-out suspend. No new bring-up can
+        // replace the BCM parameters before the old vote is withdrawn.
+        while (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
+            if (!gDdr.installed) {
+                if (gActive.active()) kStopClock.finish(gActive);
+                if (__atomic_exchange_n(&gRestartRequested, 0u, __ATOMIC_ACQ_REL)) break;
+            }
+            waitEvents(gDdr.installed ? PianoCdspDdr::retryMs : 0);
+            __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
+            if (gDdr.installed && !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE) && gDdr.stop(kRscIo))
+                say("rsc: deferred DDR withdrawal confirmed");
         }
     }
 }
 
 void cdspThread(void *, wait_result_t) {
     runCdsp();
-    __atomic_store_n(&gThreadRunning, false, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gThreadRunning);
+    if (gDdr.installed) say("stop: DDR withdrawal still pending, transferring to delayed retry");
+    gDdr.handoff(gWithdrawal);
+    kStopClock.finish(gActive);
+    kStopClock.finish(gThreadRunning);
 }
 
 extern "C" void piano_cdsp_start(void) {
@@ -1434,9 +1475,13 @@ extern "C" void piano_cdsp_start(void) {
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     piano_cdsp_retry_init(&gRetry);
     thread_t thread = nullptr;
-    __atomic_store_n(&gThreadRunning, true, __ATOMIC_RELEASE);
+    gWithdrawal.call = thread_call_allocate_with_options(retryWithdrawal, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                         THREAD_CALL_OPTIONS_ONCE);
+    if (!gWithdrawal.call) {fail(PIANO_CDSP_MAPPED, -ENOMEM); return;}
+    gThreadRunning.begin();
     if (kernel_thread_start(cdspThread, nullptr, &thread) != KERN_SUCCESS) {
-        __atomic_store_n(&gThreadRunning, false, __ATOMIC_RELEASE);
+        gWithdrawal.dispose();
+        kStopClock.finish(gThreadRunning);
         fail(PIANO_CDSP_MAPPED, -7);
         return;
     }
@@ -1579,7 +1624,9 @@ bool PianoCdsp::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     setProperty("piano-cdsp", gKnobs.enabled, 32);
-    __atomic_store_n(&gService, this, __ATOMIC_RELEASE);
+    powerCall = thread_call_allocate_with_options(powerAck, this, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+                                                  THREAD_CALL_OPTIONS_ONCE);
+    if (!powerCall) return false;
     piano_cdsp_start();
     static struct sysctl_oid stateOid;
     pianoobserve::registerReadOnly(stateOid, "piano_cdsp_state", 0, sysctlCdspState);
@@ -1590,39 +1637,51 @@ bool PianoCdsp::start(IOService *provider)
 
 void PianoCdsp::stop(IOService *provider)
 {
-    PMstop();
+    const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
     __atomic_store_n(&gServiceStopping, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
     wake(kEvStop);
-    while (__atomic_load_n(&gThreadRunning, __ATOMIC_ACQUIRE)) {
-        assert_wait((event_t)&gThreadRunning, THREAD_UNINT);
-        if (__atomic_load_n(&gThreadRunning, __ATOMIC_ACQUIRE)) thread_block(THREAD_CONTINUE_NULL);
-        else clear_wait(current_thread(), THREAD_AWAKENED);
-    }
-    __atomic_store_n(&gService, static_cast<PianoCdsp *>(nullptr), __ATOMIC_RELEASE);
+    PMstop();
+    // The PM call is the only asynchronous user of this service. It never
+    // runs hardware operations. Neither the DSP worker nor retries use this.
+    thread_call_cancel_wait(powerCall);
+    thread_call_free(powerCall);
+    powerCall = nullptr;
+    if (!gThreadRunning.waitUntil(deadline, kStopClock))
+        say("stop: worker deadline expired after %u ms, static cleanup retains any pending DDR withdrawal",
+            PianoCdspStopWait::budgetMs);
     IOService::stop(provider);
 }
 
-// kOff runs the stop handshake (the stop bit, stop-ack, the PAS shutdowns, the votes) on the DSP thread before the
-// system sleeps and acknowledges from there after DDR withdrawal. kOn boots the DSP again after a stop.
+// IOPM serializes changes. A separate waiter covers the entire stop, even
+// when the worker is still in PAS or QMP. Completion never calls back twice.
+void PianoCdsp::powerAck(void *context, void *)
+{
+    auto *service = static_cast<PianoCdsp *>(context);
+    const bool done = gActive.acknowledge(service->powerDeadline, kStopClock, *service);
+    if (!done) say("suspend: %u ms deadline expired, acknowledged with cleanup and any DDR withdrawal still owned",
+                   PianoCdspStopWait::budgetMs);
+}
+
 IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
 {
+    if (__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) return kIOPMAckImplied;
     if (state == pianopower::kOn) {
-        if ((gStops || gStage == -PIANO_CDSP_STOPPED) && !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) {
+        if (resume) {
+            resume = false;
             __atomic_store_n(&gRestartRequested, 1u, __ATOMIC_RELEASE);
             wake(kEvRestart);
         }
         return kIOPMAckImplied;
     }
-    // Bring-up publishes gUp before clearing gBringingUp. Teardown keeps gUp set through DDR withdrawal.
-    if (__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gPowerAckPending, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
-        wake(kEvStop);
-        return 8 * 1000 * 1000;  // PM estimate. A late TCS can outlive it and still needs withdrawal.
-    }
-    return kIOPMAckImplied;
+    const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
+    resume = __atomic_exchange_n(&gRestartRequested, 0u, __ATOMIC_ACQ_REL) || gActive.active();
+    if (!resume) return kIOPMAckImplied;
+    powerDeadline = deadline;
+    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+    wake(kEvStop);
+    thread_call_enter(powerCall);
+    return PianoCdspStopWait::estimateUs;
 }
 
 OSDefineMetaClassAndStructors(PianoCdsp, IOService)

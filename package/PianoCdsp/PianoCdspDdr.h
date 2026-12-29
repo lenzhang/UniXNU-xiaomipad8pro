@@ -1,9 +1,37 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// CDSP thread only. The shared DRV-2 voter owns the baseline and any transaction still in flight.
+// The shared DRV-2 voter owns the baseline and any transaction still in flight.
 #pragma once
 #include "PianoCdspPlan.h"
 #include "Sm8750Rpmh.h"
 
+// Separate events for suspension and worker exit. Both callers budget from request
+// entry, including any handshake, PAS, QMP and RPMh time. A timeout only ends
+// the wait, never the operation. The port rechecks busy after registering a wait.
+struct PianoCdspStopWait {
+    static constexpr unsigned estimateUs = 8000000;
+    static constexpr unsigned budgetMs = 6000;
+    bool busy;
+
+    void begin() { __atomic_store_n(&busy, true, __ATOMIC_RELEASE); }
+    bool active() const { return __atomic_load_n(&busy, __ATOMIC_ACQUIRE); }
+    void finish() { __atomic_store_n(&busy, false, __ATOMIC_RELEASE); }
+
+    template <typename Port>
+    bool waitUntil(uint64_t deadline, Port &port) {
+        while (active() && port.now() < deadline)
+            port.sleepUntil(*this, deadline);
+        return !active();
+    }
+
+    template <typename Port, typename Service>
+    bool acknowledge(uint64_t deadline, Port &port, Service &service) {
+        const bool done = waitUntil(deadline, port);
+        service.acknowledgeSetPowerState();
+        return done;
+    }
+};
+
+// One writer, the DSP worker until it hands off to a serialized delayed call on final exit.
 struct PianoCdspDdr {
     PianoCdspDdrBcms bcms;
     int installed, hot;
@@ -28,23 +56,30 @@ struct PianoCdspDdr {
         return true;
     }
 
-    // Called after the first stop attempt and PAS shutdown. The worker owns the vote
-    // through service stop too. Publish down (allowing an implied PM ack) only after
-    // any late apply has been reaped and its withdrawal confirmed.
+    // The first attempt precedes PAS shutdown. Bound inline retries even if
+    // the TCS never completes. The parked worker can retry once per second.
+    static constexpr unsigned retryMs = 1000;
     template <typename Sleep>
-    void finishStop(const Sm8750RpmhIo &io, volatile uint32_t &up, Sleep sleep) {
-        unsigned quick = 3;
-        while (installed) {
-            sleep(quick ? 10u : 1000u);
-            if (quick) --quick;
+    void finishStop(const Sm8750RpmhIo &io, Sleep sleep) {
+        for (unsigned i = 0; installed && i < 3; ++i) {
+            sleep(10u);
             stop(io);
         }
-        __atomic_store_n(&up, 0u, __ATOMIC_RELEASE);
     }
 
-    // Both the active and parked worker paths consume an outstanding PM request here.
-    bool takePowerAck(volatile uint32_t &pending) const {
-        return !installed && __atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL);
+    // Only the departing worker and then the call itself may use this port.
+    // No service, worker stack or PM callback is needed after the handoff.
+    template <typename Port>
+    void handoff(Port &port) const {
+        if (installed) port.schedule(retryMs);
+        else port.dispose();
+    }
+
+    template <typename Port>
+    bool retryWithdrawal(const Sm8750RpmhIo &io, Port &port) {
+        const bool done = stop(io);
+        handoff(port);
+        return done;
     }
 
 private:
