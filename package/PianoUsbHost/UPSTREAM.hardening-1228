@@ -1,0 +1,6 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Origin: onepluspad-2pro-macos 5c9cf0831c18dba7b538827f5d337f2ac9838089
+drivers/soc/usb/host/Sm8750UsbHost/ -> package/PianoUsbHost/
+XhciHost.h,tests/xhcihost_host.cpp
+Guard QSCRATCH reads, modifications and snapshots in both directions, including EXTRA_INP. Test clock loss at every glue read and preserve the existing PIPE enable check.
+The upstream portions retain the terms in LICENSE.hardening-1228.

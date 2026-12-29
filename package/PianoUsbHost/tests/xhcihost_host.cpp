@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // XhciHost.h: the DWC3 role switch there and back and the xHCI's stop, against CoreModel.h.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include xhcihost_host.cpp -o /tmp/xhcihost_host && /tmp/xhcihost_host
 #include "CoreModel.h"
@@ -12,7 +13,13 @@ namespace {
 
 struct TestHal {
   Model &m;
-  uint32_t rd(uint64_t pa) { return m.rd(pa); }
+  unsigned qsReads = 0, loseClockAfterRead = 0;
+  uint32_t rd(uint64_t pa)
+  {
+    const uint32_t word = m.rd(pa);
+    if (pa >= kQscratch && pa < kQscratch + 0x200 && ++qsReads == loseClockAfterRead) m.aggre = false;
+    return word;
+  }
   void wr(uint64_t pa, uint32_t v) { m.wr(pa, v); }
   void delayUs(uint32_t us) { m.timeUs += us; }
   void sleepMs(uint32_t ms) { m.timeUs += 1000ull * ms; }
@@ -152,11 +159,8 @@ void testGates()
       d.dropClockAfterStores = at;
       TestHal h{d};
       const SwitchResult sw = hostSwitch(h, usb3);
-      bool offClock = false;
-      for (const std::string &v : d.violations) offClock |= v.find("QSCRATCH") != std::string::npos;
-      CHECK(!offClock);
+      CHECK(clean(d));
       if (sw.ok) continue;
-      d.violations.clear();
       d.dropClockAfterStores = -1;
       d.aggre = true;
       d.phyClock = false;
@@ -189,6 +193,44 @@ void testGates()
   cold.cfgNoc = false;
   const size_t before = cold.stores.size();
   CHECK(sc.ok && !backToDevice(hc, sc).ok && cold.stores.size() == before);
+}
+
+void testGlueReads()
+{
+  Model off;
+  off.sleep = false;
+  TestHal h{off};
+  unsigned stores = 0, glue = 0;
+  CHECK(!selectPipeClock(h, false, stores, glue) && !h.qsReads && off.stores.empty());
+  for (bool usb3 : {false, true}) {
+    Model disabled;
+    disabled.phyClock = usb3;
+    disabled.qsGeneral = (usb3 ? 0 : kUtmiAsPipe) | kQsPipeUtmiClkDis;
+    TestHal pipe{disabled};
+    CHECK(selectPipeClock(pipe, usb3, stores, glue) && disabled.pipeClock() && clean(disabled));
+
+    // Drop the clock after each QSCRATCH read in turn, including readbacks, override RMWs and EXTRA_INP.
+    for (bool reverse : {false, true}) {
+      unsigned reads = 0;
+      for (unsigned drop = 0; drop <= reads; ++drop) {
+        Model m;
+        m.phyClock = usb3;
+        if (usb3) m.qsGeneral = kUtmiAsPipe, m.qsExtra = kQscratchSsDisable;
+        TestHal hal{m};
+        SwitchResult sw;
+        if (reverse) {
+          sw = hostSwitch(hal, usb3);
+          CHECK(sw.ok);
+          hal.qsReads = 0;
+        }
+        hal.loseClockAfterRead = drop;
+        const bool ok = reverse ? backToDevice(hal, sw).ok : hostSwitch(hal, usb3).ok;
+        if (!drop) reads = hal.qsReads;
+        CHECK(ok == !drop && clean(m));
+        CHECK(drop ? hal.qsReads == drop : reads > 0);
+      }
+    }
+  }
 }
 
 // Model the running controller after Apple sets up its DMA registers.
@@ -259,6 +301,7 @@ int main()
   testCoreReset();
   testHostWords();
   testGates();
+  testGlueReads();
   testXhciStop();
   if (failures) {
     std::printf("xhcihost_host: %d failure(s)\n", failures);

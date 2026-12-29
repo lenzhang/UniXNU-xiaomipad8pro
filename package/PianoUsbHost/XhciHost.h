@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // The DWC3 from its device role to host mode and back, and the xHCI's capability words and stop. Portable (host tests in
 // tests/xhcihost_host.cpp against a register model of the core, the glue and the xHCI): every access goes through the Hal.
 // The specification is behaviour only: Linux drivers/usb/dwc3/{core.c,drd.c,host.c,dwc3-qcom.c} and drivers/usb/host/xhci*.c
@@ -14,7 +15,7 @@
 //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v)   32-bit MMIO; the kernel's wr is followed by a dsb
 //   void delayUs(uint32_t us); void sleepMs(uint32_t ms)
 //   bool glueClocked()     the USB30 GDSC and its four branch clocks (master, sleep, cfg_noc AXI, aggre AXI) re-read, all on: the
-//                          gate of every QSCRATCH store (Ubuntu's K:7dffd78b342d: a VBUS-override store with the glue clocks off
+//                          gate of every QSCRATCH access (Ubuntu's K:7dffd78b342d: a VBUS-override store with the glue clocks off
 //                          reset the SoC) and of the whole switch
 //
 // Rules this file keeps (and the tests check): nothing is stored unless glueClocked() read true first; a QSCRATCH store only right
@@ -90,10 +91,16 @@ struct CoreWords {
   uint32_t gctl = 0, gsts = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0,
            qsExtra = 0;
 };
-template <class Hal> CoreWords readCoreWords(Hal &h)
+template <class Hal> bool glueRead(Hal &h, uint32_t off, uint32_t &value)
+{
+  if (!h.glueClocked()) return false;
+  value = h.rd(pianohw::kQscratch + off);
+  return true;
+}
+template <class Hal> bool readCoreWords(Hal &h, CoreWords &w)
 {
   using namespace pianohw;
-  CoreWords w;
+  if (!h.glueClocked()) return false;
   w.gctl = h.rd(kDwc3 + kGctl);
   w.gsts = h.rd(kDwc3 + kGsts);
   w.guctl1 = h.rd(kDwc3 + kGuctl1);
@@ -102,11 +109,8 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
   w.dctl = h.rd(kDwc3 + kDctl);
   w.dsts = h.rd(kDwc3 + kDsts);
-  w.qsGeneral = h.rd(kQscratch + kQsGeneralCfg);
-  w.qsHs = h.rd(kQscratch + kQsHsPhyCtrl);
-  w.qsSs = h.rd(kQscratch + kQsSsPhyCtrl);
-  w.qsExtra = h.rd(kQscratch + kQscratchExtraInp);
-  return w;
+  return glueRead(h, kQsGeneralCfg, w.qsGeneral) && glueRead(h, kQsHsPhyCtrl, w.qsHs) &&
+         glueRead(h, kQsSsPhyCtrl, w.qsSs) && glueRead(h, kQscratchExtraInp, w.qsExtra) && h.glueClocked();
 }
 constexpr uint32_t kOverrideHs = pianohw::kQsUtmiOtgVbusValid | pianohw::kQsSwSessvldSel, kOverrideSs = pianohw::kQsLane0PwrPresent;
 
@@ -131,22 +135,30 @@ template <class Hal> bool glueStore(Hal &h, uint32_t off, uint32_t v, unsigned &
   ++glueStores;
   return true;
 }
+// The clock may disappear between the load and the store. Check both sides of the update.
+template <class Hal> bool glueModify(Hal &h, uint32_t off, uint32_t clear, uint32_t set, unsigned &stores, unsigned &glueStores)
+{
+  uint32_t word;
+  return glueRead(h, off, word) && glueStore(h, off, (word & ~clear) | set, stores, glueStores);
+}
 // The core's PIPE clock: the USB 3 PHY's, or the UTMI clock in its place (dwc3-qcom's sequence: the PIPE clock off, both selects, the
 // PIPE clock on, 100 us each), with SuperSpeed training stopped while there is no USB 3 PHY behind it.
 template <class Hal> bool selectPipeClock(Hal &h, bool usb3, unsigned &stores, unsigned &glueStores)
 {
   using namespace pianohw;
-  const uint64_t cfg = kQscratch + kQsGeneralCfg, extra = kQscratch + kQscratchExtraInp;
+  uint32_t cfg, extra;
   const uint32_t selects = usb3 ? 0 : kUtmiAsPipe, training = usb3 ? 0 : kQscratchSsDisable;
-  if ((h.rd(cfg) & (kUtmiAsPipe | kQsPipeUtmiClkDis)) != selects) {
-    if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!glueRead(h, kQsGeneralCfg, cfg)) return false;
+  if ((cfg & (kUtmiAsPipe | kQsPipeUtmiClkDis)) != selects) {
+    if (!glueStore(h, kQsGeneralCfg, cfg | kQsPipeUtmiClkDis, stores, glueStores)) return false;
     h.delayUs(100);
-    if (!glueStore(h, kQsGeneralCfg, (h.rd(cfg) & ~kUtmiAsPipe) | selects, stores, glueStores)) return false;
+    if (!glueModify(h, kQsGeneralCfg, kUtmiAsPipe, selects, stores, glueStores)) return false;
     h.delayUs(100);
-    if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
+    if (!glueModify(h, kQsGeneralCfg, kQsPipeUtmiClkDis, 0, stores, glueStores)) return false;
   }
-  if ((h.rd(extra) & kQscratchSsDisable) == training) return true;
-  return glueStore(h, kQscratchExtraInp, (h.rd(extra) & ~kQscratchSsDisable) | training, stores, glueStores);
+  if (!glueRead(h, kQscratchExtraInp, extra)) return false;
+  if ((extra & kQscratchSsDisable) == training) return h.glueClocked();
+  return glueStore(h, kQscratchExtraInp, (extra & ~kQscratchSsDisable) | training, stores, glueStores);
 }
 
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
@@ -175,7 +187,10 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
     r.why = "GSNPSID is not a DWC_usb3x core's: nothing written";
     return r;
   }
-  r.found = readCoreWords(h);
+  if (!readCoreWords(h, r.found)) {
+    r.why = "glue clocks lost while reading the initial role";
+    return r;
+  }
   const uint32_t mode = prtcap(r.found.gctl);
   if (mode != kPrtcapHost) {
     wr(kGevntSiz, r.found.gevntsiz | kGevntSizIntMask);
@@ -190,23 +205,21 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
   }
   if (mode != kPrtcapHost && !r.devHalted) {
     r.why = "device halt unconfirmed: host switch refused";
-    r.now = readCoreWords(h);
+    readCoreWords(h, r.now);
     return r;
   }
   auto clearOverride = [&](uint32_t reg, uint32_t mask, uint32_t found, bool &cleared) {
     if (!(found & mask)) return true;
-    cleared = glueStore(h, reg, h.rd(kQscratch + reg) & ~mask, r.stores, r.glueStores);
+    cleared = glueModify(h, reg, mask, 0, r.stores, r.glueStores);
     return cleared;
   };
   if (!clearOverride(kQsSsPhyCtrl, kOverrideSs, r.found.qsSs, r.ssOverrideCleared) ||
       !clearOverride(kQsHsPhyCtrl, kOverrideHs, r.found.qsHs, r.hsOverrideCleared)) {
-    r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-    r.now = readCoreWords(h);
+    r.why = "the glue clocks read off before a QSCRATCH access: not written (K:7dffd78b342d)";
     return r;
   }
   if (!selectPipeClock(h, usb3, r.stores, r.glueStores)) {
-    r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-    r.now = readCoreWords(h);
+    r.why = "the glue clocks read off before a QSCRATCH access: not written (K:7dffd78b342d)";
     return r;
   }
   if (mode != kPrtcapHost) {
@@ -214,7 +227,7 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
     r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
     if (!r.csftrst) {
       r.why = "DCTL.CSFTRST did not clear within 250 ms (no PIPE clock?)";
-      r.now = readCoreWords(h);
+      readCoreWords(h, r.now);
       return r;
     }
     h.sleepMs(50);   // the PHY-domain synchronisation DWC_usb31 1.80a and before need after the soft reset; harmless later
@@ -239,7 +252,10 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, bool usb3)
   if (usb3) guctl1 |= kGuctl1ParkmodeDisableSs;
   wr(kGuctl1, guctl1);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
-  r.now = readCoreWords(h);
+  if (!readCoreWords(h, r.now)) {
+    r.why = "glue clocks lost during role readback";
+    return r;
+  }
   if (prtcap(r.now.gctl) != kPrtcapHost) {
     r.why = "GCTL.PRTCAPDIR does not read host";
     return r;
@@ -277,7 +293,7 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw)
     return b;
   }
   if (!selectPipeClock(h, false, b.stores, b.glueStores)) {
-    b.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
+    b.why = "the glue clocks read off before a QSCRATCH access: not written (K:7dffd78b342d)";
     return b;
   }
   if (needsGctlSoftReset(sw.gsnpsid, sw.gversion)) {
@@ -293,21 +309,22 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw)
   if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (prtcap(rd(kGctl)) != kPrtcapDevice || !waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 0, 10000, 100, nullptr)) {
     b.why = "GCTL.PRTCAPDIR or GSTS.CURMOD does not read the device role";
-    b.now = readCoreWords(h);
+    readCoreWords(h, b.now);
     return b;
   }
   auto restoreOverride = [&](uint32_t reg, uint32_t mask, uint32_t found, bool cleared) {
     if (!cleared) return true;
-    const uint32_t cfg = h.rd(kQscratch + reg);
-    return glueStore(h, reg, (cfg & ~mask) | (found & mask), b.stores, b.glueStores);
+    return glueModify(h, reg, mask, found & mask, b.stores, b.glueStores);
   };
   if (!restoreOverride(kQsSsPhyCtrl, kOverrideSs, sw.found.qsSs, sw.ssOverrideCleared) ||
       !restoreOverride(kQsHsPhyCtrl, kOverrideHs, sw.found.qsHs, sw.hsOverrideCleared)) {
-    b.why = "the glue clocks read off before a QSCRATCH store: the override is not restored (K:7dffd78b342d)";
-    b.now = readCoreWords(h);
+    b.why = "the glue clocks read off before a QSCRATCH access: the override is not restored (K:7dffd78b342d)";
     return b;
   }
-  b.now = readCoreWords(h);
+  if (!readCoreWords(h, b.now)) {
+    b.why = "glue clocks lost during role readback";
+    return b;
+  }
   if (((b.now.qsSs ^ sw.found.qsSs) & kOverrideSs) || ((b.now.qsHs ^ sw.found.qsHs) & kOverrideHs)) {
     b.why = "the VBUS/session override did not read back";
     return b;
