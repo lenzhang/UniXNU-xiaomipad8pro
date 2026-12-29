@@ -50,10 +50,10 @@ before and after.
 Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0024-x1e-ui-critical-tg-and-strict-timers.patch
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
-Piano: 0187 carries the interval changes using 0104. Compute the floor
+Piano: 0193 carries the interval changes using 0104. Compute the floor
 once per score, including stale reads after a group has been marked.
 Expose the arithmetic to XNU's scheduler harness too. The native AMP
-consumer follows in 0189. See NOTICE-full-spm-1227.md.
+consumer follows in 0195. See NOTICE-full-spm-1227.md.
 
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 index 768efa7f2..1e9e47266 100644

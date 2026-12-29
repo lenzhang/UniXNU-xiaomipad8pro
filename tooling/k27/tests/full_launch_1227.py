@@ -75,10 +75,10 @@ def stage_context(tree, baseline, plan, config):
         data = patch.read_bytes()
         if any(f'+++ b/{f}\n'.encode() in data for f in (PAGER, BOARD)):
             apply(tree, patch, PAGER, BOARD)
-    # Stock guard and Makefile contexts are the removed/context lines of 0187.
+    # Stock guard and Makefile contexts are the removed/context lines of 0190.
     for name in (IPC, IOKIT, PANIC):
         sparse(tree, name, hunks(config, name))
-    # The two console include blocks come from Piano, independently of 0187.
+    # The two console include blocks come from Piano, independently of 0190.
     def console(n):
         return list(hunks(next((ROOT / 'patches/k27').glob(n + '-*.patch')), CONSOLE, True))
     head = console('0175')[0]

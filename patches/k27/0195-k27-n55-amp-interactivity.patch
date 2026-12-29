@@ -2,7 +2,7 @@ Subject: k27: use Clutch group interactivity in Piano's AMP chooser
 
 The Oryon build sets CONFIG_SCHED_EDGE_OPT_OUT. Preserve its two
 AMP queues, placement policy, fixed and bound precedence and urgency.
-Apply 0188 to the unbound timeshare candidates at AMP's best priority.
+Apply 0194 to the unbound timeshare candidates at AMP's best priority.
 Use Clutch's group history across psets, including FG and IN separately,
 without changing the AMP bucket numbers used by the power controller.
 
