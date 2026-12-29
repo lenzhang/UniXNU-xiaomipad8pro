@@ -111,7 +111,7 @@ def unit_options(tree, installed):
                 options += ['--drop-unit', unit, '--add-unit', unit]
                 did['rebuilt'].append(unit)
                 built[unit] = head
-        elif unit in before:
+        elif unit in before or unit == stager.stage.RETIRED_BT:     # retired: no layer carries it (docs/userland.md)
             options += ['--drop-unit', unit]
             did['dropped'].append(unit)
             del built[unit]

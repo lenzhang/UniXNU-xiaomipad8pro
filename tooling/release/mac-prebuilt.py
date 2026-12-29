@@ -535,8 +535,11 @@ def privacy_classes():
     return load_module('privacy_scan', REPO / 'scripts/ci/privacy-scan.py').CLASSES
 
 
-def team_id():
-    return re.search(r'^TEAM = "(\w+)"', (REPO / 'tooling/camera/extension/package-camera.py').read_text(), re.M)[1].encode()
+def team_id(repo=REPO):
+    """The camera Team ID bytes from PIANO_CAMERA_TEAM or the local camera-team config, else b'' (not configured)."""
+    module = load_module('package_camera_team', Path(repo) / 'tooling/camera/extension/package-camera.py')
+    team = module.configured_team()
+    return team.encode('ascii') if team else b''
 
 
 def require_adhoc(name, data):
@@ -579,7 +582,7 @@ def vet(name, data, classes, team):
     if APPLE_SOURCE.search(data):
         raise ValueError(f'{name}: carries an Apple copyright or licence header; not an own-source output')
     for what, found in (('a home or build folder path', HOME_PATH.search(data)), ('a signing certificate', CERTIFICATE.search(data)),
-                        ('the Team ID', team in data)):
+                        ('the Team ID', bool(team) and team in data)):
         if found:
             raise ValueError(f'{name}: carries {what}')
     for run_ in re.findall(rb'[\x20-\x7e]{6,}', data):
@@ -630,7 +633,7 @@ def vendored(repo=REPO):
     differ = sorted(set(there) ^ set(members))
     if differ:
         raise ValueError(f'{IN_REPO}: files differ from the manifest: {", ".join(differ)}')
-    classes, team = privacy_classes(), team_id()
+    classes, team = privacy_classes(), team_id(repo)
     for name, path in sorted(there.items()):
         if path.is_symlink():
             raise ValueError(f'{name}: a link')
@@ -709,7 +712,7 @@ def command_cut_in_repo(repo=REPO):
         if targets['iig']['inputs']:
             make_iig(repo, targets['iig']['inputs'], made / 'iig')
         make_camera(made / CAMERA_BUNDLE)
-        classes, team, members = privacy_classes(), team_id(), {}
+        classes, team, members = privacy_classes(), team_id(repo), {}
         for path in sorted(path for path in made.rglob('*') if path.is_file()):
             name = path.relative_to(made).as_posix()
             path.chmod(member_mode(name))

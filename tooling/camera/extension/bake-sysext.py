@@ -17,7 +17,38 @@ import uuid
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-TEAM = 'VAELT5D9YC'
+REPO = Path(__file__).resolve().parents[3]
+TEAM_ENV = 'PIANO_CAMERA_TEAM'
+TEAM_FILE_ENV = 'PIANO_CAMERA_TEAM_FILE'
+TEAM_RE = re.compile(r'[A-Z0-9]{10}')
+
+
+def configured_team():
+    """The Team ID from PIANO_CAMERA_TEAM or a local config file, else None (no personal literal in the repository)."""
+    value = os.environ.get(TEAM_ENV)
+    if value is None:
+        explicit = os.environ.get(TEAM_FILE_ENV)
+        paths = (Path(explicit),) if explicit else (REPO / 'private/camera-team', Path.home() / '.config/piano/camera-team')
+        for path in paths:
+            if path.is_file():
+                value = path.read_text()
+                break
+    if value is None:
+        return None
+    team = value.strip()
+    if not TEAM_RE.fullmatch(team):
+        raise SystemExit('camera approval: PIANO_CAMERA_TEAM / local camera-team config must be a 10-character Apple Team ID')
+    return team
+
+
+def team_id():
+    team = configured_team()
+    if team is None:
+        raise SystemExit('camera approval: set PIANO_CAMERA_TEAM or write the Team ID in private/camera-team')
+    return team
+
+
+TEAM = configured_team()
 HOST = 'com.unixnu.PianoCamera'
 EXT = HOST + '.Extension'
 APP = '/Applications/PianoCamera.app'
@@ -85,7 +116,7 @@ def unarchive(data):
 def expected_extras(info):
     require(isinstance(info, dict) and isinstance(info.get('CMIOExtension'), dict), 'missing signed CMIO metadata')
     service = info['CMIOExtension'].get('CMIOExtensionMachServiceName')
-    require(service == TEAM + '.' + EXT + '.service', 'signed Mach service differs')
+    require(service == team_id() + '.' + EXT + '.service', 'signed Mach service differs')
     return {'LaunchEvents': {'com.apple.cmio.registerassistantservice.system-extensions.matching': {
                 EXT: {'CMIOExtensionBundleIdentifier': EXT}}},
             'ProcessType': 'Interactive', 'MachServices': {service: True}}
@@ -93,6 +124,7 @@ def expected_extras(info):
 
 def load_capture(folder):
     """Every key is retained; unfamiliar schema or incomplete capture fails closed."""
+    team = team_id()
     folder = Path(folder)
     evidence = {}
     captured = {}
@@ -115,7 +147,7 @@ def load_capture(folder):
     required = {'uniqueID', 'teamID', 'identifier', 'bundleVersion', 'categories', 'originPath', 'state',
                 'references', 'stagedBundleURL', 'additionalLaunchdPlistEntries'}
     require(required <= set(e), 'incomplete extension record')
-    require(e['teamID'] == TEAM and e['identifier'] == EXT and e['state'] == 'activated_enabled', 'capture is not approved B-TC')
+    require(e['teamID'] == team and e['identifier'] == EXT and e['state'] == 'activated_enabled', 'capture is not approved B-TC')
     require(e['categories'] == ['com.apple.system_extension.cmio'], 'unexpected category')
     require(e['originPath'] == ORIGIN, 'origin path differs')
     version = e['bundleVersion']
@@ -132,7 +164,7 @@ def load_capture(folder):
     ref = refs[0]
     require(isinstance(ref, dict) and set(ref) <= {'appRef', 'teamID', 'appIdentifier'} and
             {'teamID', 'appIdentifier'} <= set(ref), 'invalid reference fields')
-    require(ref['teamID'] == TEAM and ref['appIdentifier'] == HOST, 'reference identity differs')
+    require(ref['teamID'] == team and ref['appIdentifier'] == HOST, 'reference identity differs')
     require('appRef' not in ref or isinstance(ref['appRef'], str) and ref['appRef'].startswith('file:///'), 'unknown app reference')
     require(isinstance(e['uniqueID'], str), 'invalid staged UUID')
     try:
@@ -202,6 +234,7 @@ def differences(before, after, path=''):
 
 
 def prepare(folder, package, package_record):
+    team = team_id()
     db, old_path, metadata, sums, evidence = load_capture(folder)
     bundle = Path(package) / ORIGIN.removeprefix('/Applications/')
     info = read_plist((bundle / 'Contents/Info.plist').read_bytes(), 'signed Info.plist')
@@ -210,7 +243,7 @@ def prepare(folder, package, package_record):
     version_keys = ('CFBundleShortVersionString', 'CFBundleVersion')
     require(all(isinstance(info.get(key), str) and info[key] for key in version_keys), 'invalid signed bundle version')
     binaries = {e['identifier']: e for e in package_record['executables']}
-    require(binaries[EXT]['team'] == TEAM and binaries[HOST]['team'] == TEAM, 'final package signer differs')
+    require(binaries[EXT]['team'] == team and binaries[HOST]['team'] == team, 'final package signer differs')
     require(binaries[EXT]['arch'] == 'arm64', 'final extension architecture differs')
     cdhash = binaries[EXT]['cdhash']
     require(HEX.fullmatch(cdhash), 'invalid final CDHash')

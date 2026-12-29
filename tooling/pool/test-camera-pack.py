@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+os.environ.setdefault('PIANO_CAMERA_TEAM', 'TESTTEAM12')
 import camera_seed
 import pack_store
 

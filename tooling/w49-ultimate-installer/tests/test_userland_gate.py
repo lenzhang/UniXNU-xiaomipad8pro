@@ -446,9 +446,18 @@ class RecognizeMeGateTests(unittest.TestCase):
         with self.subTest(name="no untrusted record"):
             with self.assertRaisesRegex(ValueError, "absent from the ESP trust cache"):
                 expected_userland(fixture.esp(trusted))
-        with self.subTest(name="recorded hash in trust cache is ordinary"):
-            expected = expected_userland(fixture.esp(trusted | {client}, {RECOGNIZEME_CLIENT: {"thin": "0" * 40}}))
-            self.assertFalse(expected[RECOGNIZEME_CLIENT.casefold()].untrusted)
+        with self.subTest(name="recorded hash in trust cache is refused"):
+            with self.assertRaisesRegex(ValueError, "untrusted main binary.*trust cache"):
+                expected_userland(fixture.esp(trusted | {client}, fixture.untrusted()))
+
+    def test_untrusted_main_binary_in_trust_cache_is_refused(self):
+        fixture = self.fixture()
+        trusted = self.trusted(fixture)
+        client = next(iter(signatures(fixture.main).values()))
+        with self.assertRaisesRegex(ValueError, "untrusted main binary.*trust cache"):
+            expected_userland(fixture.esp(trusted | {client}, fixture.untrusted()))
+        with self.assertRaisesRegex(ValueError, "untrusted main binary.*trust cache"):
+            expected_userland(fixture.esp(trusted | {client}, {RECOGNIZEME_CLIENT: {"thin": "0" * 40}}))
 
     def test_untrusted_record_only_applies_to_the_client_path(self):
         fixture = self.fixture()

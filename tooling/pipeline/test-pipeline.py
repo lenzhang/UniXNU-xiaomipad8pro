@@ -826,5 +826,71 @@ class KitGateIdentity(unittest.TestCase):
         self.assertIn('rom_matches_wifi0=FAIL', result.stdout)
 
 
+class Kits(unittest.TestCase):
+    """unit_options on a small tree whose stager only records what it would be asked to drop and add."""
+
+    def test_upgrading_an_older_kit_drops_retired_bluetooth_path1_before_adding_probe(self):
+        import kits
+        tmp = tempfile.TemporaryDirectory(prefix='kits-')
+        self.addCleanup(tmp.cleanup)
+        tree = Path(tmp.name) / 'tree'
+        for name, text in {
+                'tooling/userland/stage.py': '''\
+import json, tomllib
+from pathlib import Path
+RETIRED_BT = 'piano-bluetooth-path1'
+STAGER_UNITS = ('gpu-nativeadrenometal',)
+def load_manifest(path):
+    doc = tomllib.loads(Path(path).read_text())
+    return {'units': [{'name': u['name'], 'planned': u.get('status') == 'planned', 'on': True, 'files': []}
+                      for u in doc.get('unit', [])]}
+def read_staging(staging):
+    return json.loads((Path(staging) / 'rows.json').read_text()), {}
+''',
+                'tooling/release/stage-step36p16.py': '''\
+import json, sys
+from pathlib import Path
+TREE = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(TREE / 'tooling/userland'))
+import stage
+STAGER_UNITS = stage.STAGER_UNITS
+def unit_sources(manifest):
+    return json.loads((Path(manifest).parent / 'sources.json').read_text())
+def changed_paths(freeze, paths):
+    return list(paths)
+''',
+                'configs/userland.toml': 'addons = ["piano-bluetooth-path1"]\n[[unit]]\nname = "piano-bluetooth-firmware"\n',
+                'configs/sources.json': '{"piano-bluetooth-path1": ["docs/bluetooth.md"]}\n',
+        }.items():
+            path = tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git = lambda *a: subprocess.run(['git', '-C', str(tree), *a], check=True, capture_output=True, text=True,
+                                        env=ENV).stdout.strip()
+        git('init', '-q', '-b', 'main')
+        git('add', '-A')
+        git('commit', '-qm', 'older kit')
+        older = git('rev-parse', 'HEAD')
+        (tree / 'configs/userland.toml').write_text('[[unit]]\nname = "piano-bt-probe"\ndefault_on = true\n')
+        git('add', '-A')
+        git('commit', '-qm', 'new tree')
+        head = git('rev-parse', 'HEAD')
+        installed = Path(tmp.name) / 'installed'
+        (installed / 'ul-s36p92/live/staging').mkdir(parents=True)
+        (installed / 'manifest.json').write_text(json.dumps({'source_head': older}))
+        row = ['piano-bluetooth-path1', 'file', '1', '0755', 'root', 'wheel', '0' * 64,
+               'files/piano-bluetooth-path1/runtime', '/usr/local/libexec/piano-bluetooth-path1', '-']
+        (installed / 'ul-s36p92/live/staging/rows.json').write_text(json.dumps([row]))
+        saved_path, saved_modules = list(sys.path), {k: sys.modules.get(k) for k in ('stage-step36p16', 'stage')}
+        self.addCleanup(lambda: (sys.path.__setitem__(slice(None), saved_path),
+                                 [sys.modules.__setitem__(k, v) if v is not None else sys.modules.pop(k, None)
+                                  for k, v in saved_modules.items()]))
+        options, did, built = kits.unit_options(tree, installed)
+        self.assertEqual(options, ['--drop-unit', 'piano-bluetooth-path1', '--add-unit', 'piano-bt-probe'])
+        self.assertEqual(did, {'rebuilt': [], 'added': ['piano-bt-probe'], 'dropped': ['piano-bluetooth-path1'], 'old': {}})
+        self.assertEqual(built, {'piano-bt-probe': head})
+        self.assertFalse(any('piano-bt-probe' in o for o in options[:2]))
+
+
 if __name__ == '__main__':
     unittest.main()

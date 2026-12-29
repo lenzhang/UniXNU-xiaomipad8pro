@@ -10,6 +10,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import os
 import plistlib
 import tempfile
 from pathlib import Path
@@ -40,25 +41,26 @@ def archive(value):
 
 
 def fixture(root):
+    team = bake.team_id()
     capture, package = root / 'capture', root / 'package'
     capture.mkdir()
     bundle = package / bake.ORIGIN.removeprefix('/Applications/')
     (bundle / 'Contents/MacOS').mkdir(parents=True)
     info = {'CFBundleShortVersionString': '1.1', 'CFBundleVersion': '4',
-            'CMIOExtension': {'CMIOExtensionMachServiceName': bake.TEAM + '.' + bake.EXT + '.service'}}
+            'CMIOExtension': {'CMIOExtensionMachServiceName': team + '.' + bake.EXT + '.service'}}
     (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     (bundle / 'Contents/MacOS' / bake.EXT).write_bytes(b'synthetic final executable')
     old_hash = 'a' * 40
     old_id = '00000000-0000-4000-8000-000000000001'
     old_path = bake.ROOT + '/' + old_id + '/' + bake.EXTNAME
     db = {'version': 1, 'developerMode': False, 'extensionPolicies': [], 'bootUUID': 'old-test-boot', 'extensions': [{
-        'uniqueID': old_id, 'teamID': bake.TEAM, 'identifier': bake.EXT,
+        'uniqueID': old_id, 'teamID': team, 'identifier': bake.EXT,
         'bundleVersion': {'CFBundleShortVersionString': '1.1', 'CFBundleVersion': '3'},
         'categories': ['com.apple.system_extension.cmio'], 'originPath': bake.ORIGIN,
         'container': {'bundlePath': bake.APP}, 'stagedBundleURL': {'relative': 'file://' + old_path + '/'},
         'stagedCdhashes': {old_hash: {'cputype': 16777228, 'cpusubtype': 0}}, 'stagedCdhash': old_hash,
         'state': 'activated_enabled', 'references': [{'appRef': 'file:///.file/id=synthetic-old-volume/',
-                'teamID': bake.TEAM, 'appIdentifier': bake.HOST}],
+                'teamID': team, 'appIdentifier': bake.HOST}],
         'additionalLaunchdPlistEntries': archive(bake.expected_extras(info))}]}
     (capture / 'sysext-db.xml').write_bytes(plistlib.dumps(db))
     boot = '00000000-0000-4000-8000-000000000002'
@@ -76,9 +78,9 @@ def fixture(root):
     for name, text in [('sysext-changed-files.txt', 'post-approval changes capture complete'),
                        ('sysext-marker.txt', 'sysext marker ready'), ('sysext-before.txt', 'SystemExtensions')]:
         (capture / name).write_text((boot + '\n' if name != 'sysext-before.txt' else '') + text)
-    record = {'executables': [{'identifier': bake.EXT, 'team': bake.TEAM, 'arch': 'arm64', 'cdhash': 'b' * 40,
+    record = {'executables': [{'identifier': bake.EXT, 'team': team, 'arch': 'arm64', 'cdhash': 'b' * 40,
                               'sha256': bake.digest((bundle / 'Contents/MacOS' / bake.EXT).read_bytes())},
-                             {'identifier': bake.HOST, 'team': bake.TEAM, 'arch': 'arm64', 'cdhash': 'c' * 40}]}
+                             {'identifier': bake.HOST, 'team': team, 'arch': 'arm64', 'cdhash': 'c' * 40}]}
     return capture, package, db, record
 
 
@@ -100,6 +102,8 @@ def main():
         a.record.write_text(json.dumps(prepared['record'], indent=2) + '\n')
         print('PASS genuine capture: every preserved field and every derived field checked')
         return
+    if bake.configured_team() is None:
+        os.environ['PIANO_CAMERA_TEAM'] = 'TESTTEAM12'
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         capture, package, db, record = fixture(root)

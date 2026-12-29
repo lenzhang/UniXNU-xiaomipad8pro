@@ -29,7 +29,8 @@ SPEC = importlib.util.spec_from_file_location('mac_prebuilt', CLI)
 mac = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mac)
 
-TEAM = 'VAELT5D9YC'
+TEST_TEAM = 'TESTTEAM12'
+TEAM = os.environ.setdefault('PIANO_CAMERA_TEAM', TEST_TEAM)
 CERT_DER = b'piano-mac-prebuilt-test-cert'
 CERT_SHA1 = hashlib.sha1(CERT_DER).hexdigest().upper()
 GROUP = TEAM + '.com.unixnu.PianoCamera'
@@ -560,6 +561,20 @@ class InRepo(unittest.TestCase):
                 (name, bytes.fromhex('cafebabe') + program, 'not a thin')):
             with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
                 mac.vet(member, data, classes, team)
+
+    def test_the_team_id_comes_from_environment_or_local_config(self):
+        with mock.patch.dict(os.environ, {'PIANO_CAMERA_TEAM': 'ENVTEAM123'}, clear=False):
+            self.assertEqual(mac.team_id(self.repo), b'ENVTEAM123')
+        saved = os.environ.pop('PIANO_CAMERA_TEAM', None)
+        try:
+            config = self.repo / 'private/camera-team'
+            config.parent.mkdir()
+            config.write_text('LOCALTEAM1\n')
+            with mock.patch.dict(os.environ, {'PIANO_CAMERA_TEAM_FILE': ''}, clear=False):
+                self.assertEqual(mac.team_id(self.repo), b'LOCALTEAM1')
+        finally:
+            if saved is not None:
+                os.environ['PIANO_CAMERA_TEAM'] = saved
 
     def test_the_shader_flags_are_mesons(self):
         for name in ('tooling/metal/direct-a830/meson.build', 'tooling/metal/direct-a830/render/meson.build'):

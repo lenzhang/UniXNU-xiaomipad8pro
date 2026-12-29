@@ -348,9 +348,13 @@ def expected_paths(esp, rows, files, owners, links, *, pad=None, untrusted=None)
         hashes[key] = signatures(source)
         values = set(hashes[key].values())
         outside = values - cache
-        if outside and dest == RECOGNIZEME_CLIENT:
+        if dest == RECOGNIZEME_CLIENT:
+            present = values & cache
+            check(not present,
+                  f"{dest}: the untrusted main binary CDHash {', '.join(sorted(present))} must stay out of the ESP trust cache"
+                  " (only the nested Mach-Os belong there)")
             recorded = untrusted.get(RECOGNIZEME_CLIENT.casefold())
-            check(recorded is not None and values == recorded and not (values & cache),
+            check(recorded is not None and values == recorded,
                   f"{dest}: expected CDHash {', '.join(sorted(outside))} is absent from the ESP trust cache"
                   + ("" if recorded is None else " or differs from the recorded untrusted CDHash"))
             untrusted_keys.add(key)

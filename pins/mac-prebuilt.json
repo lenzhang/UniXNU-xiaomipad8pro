@@ -1,11 +1,11 @@
 {
   "archive": {
-    "bytes": 247640,
+    "bytes": 247743,
     "filename": "piano-mac-prebuilt-0.2.0-dp2.tar.zst",
-    "sha256": "628b262ae5d1d36aabf0114fefe2f66db3ebfebe44942d8eb77e7e05173d0477"
+    "sha256": "a6dab67305827f0c7eb181044fdd407b45b07714e5012afb9e80e0c151303713"
   },
   "format": 1,
-  "input_digest": "70e6e47c089da312ce899a0714377bbde962489fb5c5baff853937f4c7610da9",
+  "input_digest": "4d788bfe78327a7b9a8130ea4aace0f5487d051ea684bc71712eeee93ad0a43c",
   "inputs": {
     "package/PianoCamera/CameraIsp.h": "7ecfb8c5986ff64f9c290d96f4f59f7aa7a6f12034eb0cae271c6e906254b12a",
     "package/PianoCamera/PianoCameraABI.h": "0135cd10d488c5a9e59a8c5e2ea927bebd82c991a6bfad7808110b162277d9d1",
@@ -13,18 +13,18 @@
     "tooling/camera/CameraLiveIsp.h": "496e38e52bcbf3de52cb6264b4616fc818443bee3ed70fcda129b578a5749aeb",
     "tooling/camera/extension/CameraAntiBanding.h": "25eb859080d80002dbe0573d867f10e1c79d3f937cfd87616f0cb1713e509396",
     "tooling/camera/extension/CameraLiveParallel.h": "60c8fc1f11b057627675f8c375cd30ab49c9dfeb5abcc0e20fd54b8798b2aaa6",
-    "tooling/camera/extension/CameraOutput.h": "450d7409962d87b02d0cdd8a5b327e1bf077edc2cdcc0e7f4b6d36455cb5385d",
+    "tooling/camera/extension/CameraOutput.h": "fed9061407972707c084554eb08b517483c842e931b95480e229732be0c4b3d9",
     "tooling/camera/extension/Devices.h": "c20319e5e86e9ee51579514c07617dca51daabd6c899dd2da5a2ddbe9ea4a878",
     "tooling/camera/extension/PianoCameraApp.m": "d7092d005fdfa1cab63a4a5bddaf25fae60bf177ddc2d718c18d31884e82dd57",
     "tooling/camera/extension/PianoCameraCapture.m": "14d62b97b8009cd177ed06c7995108f4ca69e629a8e211bc82d095b8c9c31e0b",
-    "tooling/camera/extension/PianoCameraExtension.m": "97a4687bd5733451c64077e08f39b88a950b15b1224f17f6d76ac454b74b318e",
+    "tooling/camera/extension/PianoCameraExtension.m": "c96ef1347641d33ca6c61561350deabcfef20500ceb2e5a7309cda214e2c58f1",
     "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
     "tooling/camera/extension/PianoPreview.m": "93b5f91488f78d63d793d86e7f7899e5534a8f385c14f1430697535244e89893",
-    "tooling/camera/extension/package-camera.py": "510d87e2b9352558b10160b6049f81301ffa40a3f5cf33fd6952827768198e55",
-    "tooling/metal/c179/direct/bundle-build.sh": "ba065cf4215de599781f56b7c4ceeb37f621bc57bfc07b8b430b96cd1e0877fb",
-    "tooling/metal/c179/relink-plugin.sh": "01132753ed1120c58000626239e4a07fb9225e0a83c981a5bf4d7d8f5b51bbf1",
-    "tooling/metal/direct-a830/build-air.sh": "5bef4e07a35eb11835c328c602eb7f6de0a0a22bcdb59f221d3f0aafd4f9eca1",
-    "tooling/metal/direct-a830/build.sh": "6ab24c90b4ec17576ce409ea984845d9eceeedf84d76d4239a39ae29ba378b90",
+    "tooling/camera/extension/package-camera.py": "90083bf8c4077ecaeeed45187690eaaf5405184bfc5e0642be43c8ffbefae167",
+    "tooling/metal/c179/direct/bundle-build.sh": "fef1f95f802088ba5639ac794fd66ed7996dc9a3746183632e95055b9c7eee5f",
+    "tooling/metal/c179/relink-plugin.sh": "fa3361151c620405a615f1998b6a982b8faaf0f06684bb528a5076c67f5adfab",
+    "tooling/metal/direct-a830/build-air.sh": "338337ee4f66d7a46f09d1c5d3c16be463f99058719cfc1610b02116fd91b334",
+    "tooling/metal/direct-a830/build.sh": "99eed95d541317018706e045c2e1374943cda774c60f4bf480f810cf253ce863",
     "tooling/metal/direct-a830/kernels/gaussian_blur.metal": "e51247e8c8990faffe346a3ad23bf4cdb689b48d24492f656efecb3150299154",
     "tooling/metal/direct-a830/kernels/gb71_compute.metal": "5b4b4275ccd8594b23a735fffab8798efb413220fc5593d304e39070c71552bd",
     "tooling/metal/direct-a830/kernels/generate_mipmaps.metal": "7d5560e7b094a919195a2f8d3077b70b9da2f5d637774964e490dd0f795143bb",
@@ -37,10 +37,10 @@
     "tooling/metal/direct-a830/kernels/vector_add.metal": "4c1ccafb51aee4c518f6469c761c7868b265c48d67070c44f6cbe1ff4c3e72a2",
     "tooling/metal/direct-a830/kernels/video_codec.h": "dd0e849d970d95bfe6ff6821e4d67e9fdb933a053b30cdccc9377eccff5deb04",
     "tooling/metal/direct-a830/kernels/video_codec.metal": "87e95198a717038229b9cead2ae325e7e9350fafaf744072d0ee287c1a4fbc62",
-    "tooling/metal/direct-a830/meson.build": "0f0963c49e750cc7bdb5fee2b1c09662603e5046af9901af504a583aef196237",
+    "tooling/metal/direct-a830/meson.build": "38dd55eb592f9a2640118da8d59029a6f9051a99bb4d939f663dd03a9c1e7ad1",
     "tooling/metal/direct-a830/present/DirectScanoutKernels.metal": "7f962d928772d95d201db0f886948e7661b29845be28720f3b4131ecf3572098",
     "tooling/metal/direct-a830/render/DirectRenderTests.metal": "212643cf39288cfcfa182e73a028ce1313d5a163218187c3ed5fc82bbf42c7fe",
-    "tooling/metal/direct-a830/render/meson.build": "4ff031af2e2ea9c85dfcb2579ba18b74f6cc699f6b13da461f9237d4d878ea48",
+    "tooling/metal/direct-a830/render/meson.build": "3279e4d9253259800338319504ac9df9f3c111f864e5cc8b0b28508587e15302",
     "tooling/metal/direct-a830/rt/gpu_bvh.hpp": "516aef63a56dfdbf7e3137aa06709dce0fec4f5a11d252a2ea110fbddbd1665a",
     "tooling/metal/direct-a830/rt/gpu_bvh_kernels.metal": "80baf04c8b4431f541307c485d851cc5ace19bc5ae6c294498c22877d8b15873",
     "tooling/metal/direct-a830/rt/intersector.metal": "a3b20286f615b9f8c384944443dd4cc9f8f50fed88996562fdd15a89ee0617fa"
@@ -48,7 +48,7 @@
   "manifest": {
     "bytes": 9143,
     "filename": "piano-mac-prebuilt-0.2.0-dp2.manifest.json",
-    "sha256": "032711bb843ea06cdbc70662dbe319a2baf96f60970d9f83f03dca23d25c78c5"
+    "sha256": "6f3e096a21d712997f708537353a62bec936655c5fd8645c7e5d4539bea9a68c"
   },
   "members": {
     "camera/PianoCamera.app/Contents/Info.plist": {
@@ -60,8 +60,8 @@
       "sha256": "7efcda465374b252c50d2aaf1169c099dbcb6744ec1dab8e29ef17316091b25e"
     },
     "camera/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension": {
-      "bytes": 148720,
-      "sha256": "92ec258152b9fac65c21ba30acf87eebb6cf03ea0e88cab02eb0e4c14ce9c927"
+      "bytes": 148816,
+      "sha256": "1c35a141d343133006d57cf8389284a2f4466169023f1369ec6b0fa5922db374"
     },
     "camera/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/_CodeSignature/CodeResources": {
       "bytes": 2200,
@@ -69,11 +69,11 @@
     },
     "camera/PianoCamera.app/Contents/MacOS/PianoCamera": {
       "bytes": 126976,
-      "sha256": "7ab40f0d420b3ad3545b6bcce8c70f825cb19ad1f72189ffb729cf107b34619a"
+      "sha256": "ecedf5934cbb52305fbc244601f8c040ef51ca1075dbd79742fcece4ebc28318"
     },
     "camera/PianoCamera.app/Contents/_CodeSignature/CodeResources": {
       "bytes": 2899,
-      "sha256": "88646081fa65d07dd2773e529b7d556784b5ebd1b71a508426e7d85a23da827b"
+      "sha256": "82df50fc83bf168bf97c3bb55c566a78effb071af4eff62089421a3eb2e034c5"
     },
     "camera/PianoCameraCapture.app/Contents/Info.plist": {
       "bytes": 956,
@@ -81,7 +81,7 @@
     },
     "camera/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture": {
       "bytes": 102896,
-      "sha256": "65fa71b95a5044b019b7348512aacd4d21314bd95646a9d26166116b8b6db651"
+      "sha256": "c034e250763ccdc209ad58311776a085c240b388c36db58aab693738f5a719a6"
     },
     "camera/PianoCameraCapture.app/Contents/_CodeSignature/CodeResources": {
       "bytes": 2200,
@@ -89,7 +89,7 @@
     },
     "camera/cdhashes.json": {
       "bytes": 1163,
-      "sha256": "767378498e34d1221193d197a94b9c2c1bb87e76186a62133bdd3e8ab5803a69"
+      "sha256": "c299485e1ced85cb3fa2b6f1e06428b3e5b4fdacdc8ca8f494e8969897036482"
     },
     "metallib/DirectRenderTests.metallib": {
       "bytes": 476829,

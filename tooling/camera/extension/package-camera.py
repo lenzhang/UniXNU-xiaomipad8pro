@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build and verify the native arm64 B-TC camera package. Identity details stay in memory."""
+"""Build and verify the native arm64 B-TC camera package. Identity details stay in the environment or local config."""
 import argparse
 import hashlib
 import json
@@ -14,11 +14,34 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parent
 REPO = SOURCE.parents[2]
-TEAM = "VAELT5D9YC"
+TEAM_ENV = "PIANO_CAMERA_TEAM"
+TEAM_FILE_ENV = "PIANO_CAMERA_TEAM_FILE"
+TEAM_RE = re.compile(r"[A-Z0-9]{10}")
+
+
+def configured_team():
+    """The Team ID from PIANO_CAMERA_TEAM or a local config file, else None (no personal literal in the repository)."""
+    value = os.environ.get(TEAM_ENV)
+    if value is None:
+        explicit = os.environ.get(TEAM_FILE_ENV)
+        paths = (Path(explicit),) if explicit else (REPO / "private/camera-team", Path.home() / ".config/piano/camera-team")
+        for path in paths:
+            if path.is_file():
+                value = path.read_text()
+                break
+    if value is None:
+        return None
+    team = value.strip()
+    if not TEAM_RE.fullmatch(team):
+        raise SystemExit(f"{TEAM_ENV} / local camera-team config must be a 10-character Apple Team ID")
+    return team
+
+
+TEAM = configured_team()
 HOST = "com.unixnu.PianoCamera"
 EXT = HOST + ".Extension"
 CAPTURE = HOST + "Capture"
-GROUP = TEAM + "." + HOST
+GROUP = (TEAM + "." if TEAM else "") + HOST
 SERVICE = GROUP + ".Extension.service"
 INSTALL = "com.apple.developer.system-extension.install"
 GROUPS = "com.apple.security.application-groups"
@@ -48,7 +71,15 @@ def quiet(args, label, *, data=None):
     return result
 
 
+def team_id():
+    team = TEAM or configured_team()
+    if team is None:
+        raise SystemExit(f"camera team: set {TEAM_ENV} or write the Team ID in private/camera-team")
+    return team
+
+
 def identity():
+    team = team_id()
     text = quiet(["security", "find-identity", "-v", "-p", "codesigning"], "identity lookup").stdout
     valid = set(re.findall(rb'^\s*\d+\) ([0-9A-Fa-f]{40}) ', text, re.M))
     certs = quiet(["security", "find-certificate", "-a", "-p", "-c", "Apple Development"], "certificate lookup").stdout
@@ -60,7 +91,7 @@ def identity():
             continue
         subject = quiet(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
                         "certificate OU check", data=pem).stdout
-        if re.search(rb'(?:^|[,=])OU=' + TEAM.encode() + rb'(?:,|\s*$)', subject):
+        if re.search(rb'(?:^|[,=])OU=' + team.encode() + rb'(?:,|\s*$)', subject):
             matches.add(digest.decode())
     if len(matches) != 1:
         raise SystemExit("Expected one valid Apple Development signing identity for the configured team")
@@ -178,6 +209,7 @@ def has_der(data):
 
 
 def verify_package(package):
+    team = team_id()
     manifest = []
     for identifier, bundle, executable in entries(package):
         label = str(bundle)
@@ -185,7 +217,7 @@ def verify_package(package):
         display = quiet(["codesign", "-dvvv", "--arch", "arm64", label], f"{identifier} signing metadata").stderr.decode()
         fields = dict(re.findall(r"^(Identifier|TeamIdentifier|CDHash|Format|Hash type)=(.+)$", display, re.M))
         check = lambda condition: None if condition else fail(identifier)
-        check(fields.get("Identifier") == identifier and fields.get("TeamIdentifier") == TEAM
+        check(fields.get("Identifier") == identifier and fields.get("TeamIdentifier") == team
               and re.fullmatch("[0-9a-f]{40}", fields.get("CDHash", "")))
         rights = quiet(["codesign", "-d", "--arch", "arm64", "--entitlements", ":-", label],
                        f"{identifier} signed entitlements").stdout
@@ -202,7 +234,7 @@ def verify_package(package):
         binary = bundle / "Contents/MacOS" / executable
         data = binary.read_bytes()
         check(data[:4] == b"\xcf\xfa\xed\xfe" and has_der(data))
-        manifest.append({"identifier": identifier, "team": TEAM, "arch": "arm64", "cdhash": fields["CDHash"],
+        manifest.append({"identifier": identifier, "team": team, "arch": "arm64", "cdhash": fields["CDHash"],
                          "sha256": hashlib.sha256(data).hexdigest(), "path": binary.relative_to(package).as_posix()})
     return manifest
 
