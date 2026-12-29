@@ -260,3 +260,7 @@ System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f37086
 contributors. Commits 0b18a992819c5a9125e9a16d58bb3d38ee3966bd (a GPU that stays up cancels the sleep, no block for the boot),
 91a7d6bc0cb22bc42c71e98abb29658dd4ebbde9 (the suspend rails' default of 0) and ce14afb663b786d6b18aa0535eadba9586bfbf94 (the driver's own sleep
 set gone). The transaction engine stays; platform/sm8750/Sm8750Rpmh.c records what it completed with the kernel (k27 0205).
+
+onepluspad-2pro-macos, drivers/soc/gpu/Sm8750Gpu/adreno830/ (MIT, adreno830/LICENSE)
+5ad7e1b41a0d78fcc410b42c42944013ffe27a87  A830PowerState.cpp and tests/test_a830powerstate.cpp, drain wakeups.
+1817a656d78408d0497d74798214687c52a1c305  tests/test_a830irq.cpp only, GX-off KEEPALIVE regression.

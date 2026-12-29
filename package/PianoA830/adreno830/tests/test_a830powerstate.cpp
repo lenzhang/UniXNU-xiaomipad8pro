@@ -545,6 +545,27 @@ static void testRecoveryInterface()
     CHECK(gPower.targetLevel()==9 && gPower.targetBus()==8);
 }
 
+/* A reader that comes while drain() waits, and leaves again as the phase is no longer Active, wakes it as accessEnd() does. */
+static void testAccessBeginBackoffWakesDrain()
+{
+    static unsigned wakes;
+    resetAll();
+    wakes=0;
+    A830PowerEnv env=gPowerEnv;
+    env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t) {
+        gPower.accessEnd(false);
+        CHECK(wakes==1);
+        CHECK(!gPower.accessBegin(false));
+        CHECK(wakes==2 && ready(arg));
+    };
+    env.wakeEvent=[](void *,const void *) {++wakes;};
+    CHECK(gPower.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
+    gPower.setFaultSink(sink,nullptr);
+    gPower.start(2,2);
+    CHECK(gPower.accessBegin(false));
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+}
+
 int main()
 {
     /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
@@ -558,6 +579,7 @@ int main()
     testAborts();
     testFailures();
     testIfpc();
+    testAccessBeginBackoffWakesDrain();
     testRecoveryInterface();
     testScreenRule();
     testAnnibale();
