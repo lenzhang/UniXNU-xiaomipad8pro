@@ -44,9 +44,11 @@ void host_startup_piano_llcc_init(void);   /* k27 0204: the slices at early boot
 #define piano_rpmh_write(state, addr, data) (-1)
 #else
 #define HAVE_RPMH true
+#include "Sm8750Rpmh.h"
 struct piano_rpmh_cmd { uint32_t addr, data, wait; };
 extern uint32_t sm8750_rpmh_drv2_owner;
 kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
 uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
 kern_return_t piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
 kern_return_t piano_rpmh_proxy_arc_vote(uint32_t voter, uint32_t addr, uint32_t level);
@@ -495,6 +497,7 @@ static uint32_t rsc[0x4000 / 4];
 #define VRM_LDO         0x40100u
 static uint32_t aop_cx_active;           /* what the AOP last took from us */
 static unsigned active_sent;
+static bool defer_active;
 static uint32_t *stats;
 static uint32_t soccp = 0x8;
 /* A test's readback fault: the armed write to CMD_ENABLE of RSC_LAG_TCS reads the old word for 1000 reads (a sync write timeout). */
@@ -505,6 +508,21 @@ static bool rsc_lag_nonzero;
 static bool cmddb_map_fail, cmddb_bad_magic;
 static int spi_mask_fail_intid = -1;
 static bool cpu_idle3;
+
+static void
+rsc_complete(uint32_t t)
+{
+	for (uint32_t c = 0; c < 16; c++) {
+		if (rsc[TCS(t, 0x2c)] >> c & 1) {
+			active_sent++;
+			if (rsc[CMD(t, c, 0x38)] == ARC_CX) {
+				aop_cx_active = rsc[CMD(t, c, 0x3c)];
+			}
+		}
+	}
+	rsc[TCS(t, 0x28)] = 1;
+	rsc[(0xd00 + 4) / 4] |= 1u << t;
+}
 
 static void
 rsc_store(uint32_t off, uint32_t v)
@@ -523,15 +541,11 @@ rsc_store(uint32_t off, uint32_t v)
 			if (t > 2) {
 				broken("a SLEEP or WAKE TCS was triggered", t);
 			}
-			for (uint32_t c = 0; c < 16; c++) {
-				if (rsc[TCS(t, 0x2c)] >> c & 1) {
-					active_sent++;
-					if (rsc[CMD(t, c, 0x38)] == ARC_CX) {
-						aop_cx_active = rsc[CMD(t, c, 0x3c)];
-					}
-				}
+			if (defer_active) {
+				rsc[TCS(t, 0x28)] = 0;
+			} else {
+				rsc_complete(t);
 			}
-			rsc[(0xd00 + 4) / 4] |= 1u << t;
 		}
 		if (off / 4 == TCS(t, 0x2c) && t > 2) {
 			trace(t < 5 ? (v ? 'S' : 's') : (v ? 'W' : 'w'));
@@ -1949,6 +1963,56 @@ s_late_reap(void)
 	check(cx_stays ? aop_cx_active == 6 : aop_cx_active == 9, "the late vote is in the wake set");
 }
 
+#ifndef PIANO_NO_RPMH
+static uint32_t direct_read(void *ctx, uint32_t off) { (void)ctx; return rsc[off / 4]; }
+static void direct_write(void *ctx, uint32_t off, uint32_t data) { (void)ctx; rsc_store(off, data); }
+static void direct_delay(void *ctx, unsigned us) { (void)ctx; delay(us); }
+
+static void
+proxy_sleep(uint32_t expected)
+{
+	at(now + SEC(15), e_power, 1);
+	at(now + SEC(15) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(14), SEC(16));
+	cx_off(ss3_entries != 0, "the system state was entered");
+	check(cx_stays || aop_cx_active == expected, "WAKE restores the underlying CX word");
+}
+
+/* Time out with a new vote hidden by a floor. Exercise both the suspend and the release as first observer of the IRQ. */
+static void
+proxy_timeout(bool direct)
+{
+	boot();
+	votes();
+	check(piano_rpmh_proxy_arc(ARC_CX, 10) == 0 && aop_cx_active == 10, "proxy holds CX over the old vote of 6");
+	defer_active = true;
+	if (direct) {
+		const Sm8750RpmhIo io = { NULL, direct_read, direct_write, direct_delay };
+		const Sm8750RpmhCmd cmds[] = { { ARC_MX, 7 }, { ARC_CX, 3 } };
+		Sm8750RpmhResult result;
+		check(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &result) == Sm8750RpmhTimeout, "direct write timed out");
+	} else {
+		const struct piano_rpmh_cmd cmds[] = { { ARC_MX, 7, 1 }, { ARC_CX, 3, 1 } };
+		check(piano_rpmh_write_batch(0, cmds, 2) == KERN_OPERATION_TIMED_OUT, "kernel write timed out");
+	}
+	defer_active = false;
+	check(rsc[TCS(0, 0x28)] == 0 && rsc[TCS(0, 0x2c)] == 3 && rsc[CMD(0, 1, 0x3c)] == 10,
+	    "the timed-out TCS still carries the raised second word");
+	check(piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) == KERN_RESOURCE_SHORTAGE, "no release before completion");
+	rsc_complete(0);
+	check(aop_cx_active == 10, "the late hardware vote includes the floor");
+	if (!direct) {
+		proxy_sleep(3);
+	}
+	check(piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) == 0 && aop_cx_active == 3, "release restores the late CX vote of 3");
+	proxy_sleep(3);
+}
+
+static void s_proxy_late_kernel(void) { proxy_timeout(false); }
+static void s_proxy_late_direct(void) { proxy_timeout(true); }
+#endif
+
 static void
 s_late_irq(void)
 {
@@ -2010,6 +2074,9 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "busy-tcs", s_busy_tcs }, { "driver-votes", s_driver_votes }, { "soccp", s_soccp }, { "denied", s_denied }, { "cancel", s_cancel }, { "record", s_record }, { "reserve", s_reserve },
 	{ "seed-map", s_seed_map }, { "seed-magic", s_seed_magic }, { "flush-sync", s_flush_sync },
 	{ "late-reap", s_late_reap }, { "late-irq", s_late_irq }, { "disarm-ss3", s_disarm_ss3 },
+#ifndef PIANO_NO_RPMH
+	{ "proxy-late-kernel", s_proxy_late_kernel }, { "proxy-late-direct", s_proxy_late_direct },
+#endif
 	{ "pdc-open-fail", s_pdc_open_fail },
 };
 

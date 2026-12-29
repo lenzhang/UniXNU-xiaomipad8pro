@@ -23,6 +23,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(os.path.dirname(HERE))
 MODEL = os.path.join(HERE, 'piano-suspend')
+SM8750 = os.path.join(TOP, 'package/PianoA830/adreno830/platform/sm8750')
 PM = 'osfmk/arm64/piano_pm.c'
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 JOBS = 4      # compile jobs; a PART run has one, so four of them side by side keep to it
@@ -131,13 +132,20 @@ def build(tree, out, old=False, model=None):
         open(os.path.join(inc, n), 'w').close()
     exe, r = os.path.join(out, 'suspend'), None
     model_o, pm_o = model or os.path.join(out, 'model.o'), os.path.join(out, 'piano_pm.o')
-    for source, obj in [(os.path.join(tree, PM), pm_o)] + ([] if model else [(os.path.join(MODEL, 'suspend_host.c'), model_o)]):
+    sources = [(os.path.join(tree, PM), pm_o)]
+    if not model:
+        sources.append((os.path.join(MODEL, 'suspend_host.c'), model_o))
+    # Run the direct writer against the same RSC and kernel as the suspend model.
+    direct = [] if old else [os.path.join(os.path.dirname(model_o), 'Sm8750Rpmh.o')]
+    if direct and not model:
+        sources.append((os.path.join(SM8750, 'Sm8750Rpmh.c'), direct[0]))
+    for source, obj in sources:
         r = run('xcrun', 'clang', '-std=gnu17', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-sign-compare',
                 '-fno-builtin-printf', *(['-DPIANO_NO_RPMH'] if old else []), '-include', os.path.join(MODEL, 'kernel_stub.h'),
-                '-I', inc, '-I', os.path.join(tree, 'osfmk'), '-c', source, '-o', obj)
+                '-I', inc, '-I', SM8750, '-I', os.path.join(tree, 'osfmk'), '-c', source, '-o', obj)
         if r.returncode:
             return exe, r
-    return exe, run('xcrun', 'clang', pm_o, model_o, '-o', exe)
+    return exe, run('xcrun', 'clang', pm_o, model_o, *direct, '-o', exe)
 
 
 def scenario(exe, name, *mode):
