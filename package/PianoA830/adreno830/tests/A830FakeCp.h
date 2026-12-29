@@ -60,7 +60,7 @@ class FakeCp {
         if(reg-A8XX_CP_CONTEXT_SWITCH_SMMU_INFO<2)half(r->smmu_info_,reg!=A8XX_CP_CONTEXT_SWITCH_SMMU_INFO);
         if(reg-A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR<2)half(r->restore_,reg!=A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR);
         if(reg==A8XX_CP_CONTEXT_SWITCH_CNTL) {
-            CHECK(!r->leaving() && value==0x341 && r->keepalive_ && r->smmu_info_==GpuSmmuInfoIova);
+            CHECK(!r->leaving() && value==A830_CP_CONTEXT_SWITCH_CNTL_VALUE && r->keepalive_ && r->smmu_info_==GpuSmmuInfoIova);
             r->cntl_=value;
         }
         return 0;
