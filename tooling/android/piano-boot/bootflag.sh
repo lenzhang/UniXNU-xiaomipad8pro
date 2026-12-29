@@ -101,9 +101,9 @@ describe() {
 
 SYS=${PIANO_BOOTFLAG_SYS:-/sys}
 
-nvmem_dev() {  # the auto-detected sdam@7100 nvmem device directory
+nvmem_dev() {  # the auto-detected sdam@7100 (or Linux 7.4 nvram@7100) nvmem device directory
   for d in "$SYS"/bus/nvmem/devices/*; do
-    case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100) echo "$d"; return ;; esac
+    case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100|*nvram@7100) echo "$d"; return ;; esac
   done
   return 1
 }
@@ -111,7 +111,7 @@ nvmem_dev() {  # the auto-detected sdam@7100 nvmem device directory
 nvmem() {
   if [ -n "${PIANO_BOOTFLAG_NVMEM:-}" ]; then echo "$PIANO_BOOTFLAG_NVMEM"; return; fi
   for d in "$SYS"/bus/nvmem/devices/*; do
-    case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100) echo "$d/nvmem"; return ;; esac
+    case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100|*nvram@7100) echo "$d/nvmem"; return ;; esac
   done
   return 1
 }
