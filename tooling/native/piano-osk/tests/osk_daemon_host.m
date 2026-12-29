@@ -296,6 +296,7 @@ static void deviceGoes(io_service_t entry) {
     [devices removeObjectForKey:@(entry)];
     [iterator addObject:@(entry)];
     hidTerminatedCallback(NULL, 0);
+    if (world.ending) assert(gTouchKeyboard == OSK_TOUCH_STOPPING);  // HID removal precedes process exit
 }
 static void setCover(bool on) {
     world.probing = false;
