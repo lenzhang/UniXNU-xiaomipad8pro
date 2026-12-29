@@ -2059,7 +2059,13 @@ FrameResult PianoTouch::frame(uint32_t readUs)
          fMatrix->rows, fMatrix->cols, fGood);
   if (!fPower.reporting() || inputQuiescing()) return FrameResult::usable;
   if (fPen.near()) fPenHand.quiesce();
-  if (!fRearm.report(fMatrix->pointCount) || !fPenHand.report(fMatrix->pointCount)) return FrameResult::usable;
+  bool resampleRearm = false;
+  const bool rearmed = fRearm.report(fMatrix->pointCount, &resampleRearm);
+  if (resampleRearm && fMatrix->haveReference) {
+    matrixClearReference(*fMatrix);
+    fQuiet.started(fLastReadMs);
+  }
+  if (!rearmed || !fPenHand.report(fMatrix->pointCount)) return FrameResult::usable;
   const uint64_t now = fLastReadMs;
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);

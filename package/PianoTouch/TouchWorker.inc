@@ -89,8 +89,7 @@ bool PianoTouch::restore(const MatrixConfig &mc)
   }
   if (pianotouch::identify(fChip) || !firmware() || !startScanning() || inputQuiescing()) return false;
   if (piano_touch_stage != 7) stage(7, "frames restored");
-  if (!fMatrix->haveReference || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum)
-    matrixReset(*fMatrix, mc);
+  if (fMatrix->refType < 0 || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum) matrixReset(*fMatrix, mc);
   fSequence = {};
   fStall = {};
   fLastReadMs = fLastInteraction = nowMs();

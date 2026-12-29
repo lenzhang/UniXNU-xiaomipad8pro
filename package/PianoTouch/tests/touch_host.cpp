@@ -2034,6 +2034,47 @@ static void testIrqIdleEdge()
   std::printf("pre-N52 settled touch timer wakes/min: %u -> %u\n", 60000 / kIdleReadMs, 60000 / quiet);
 }
 
+static void testRearmResample()
+{
+  auto m = std::make_unique<Matrix>();
+  MatrixConfig cfg;
+  matrixReset(*m, cfg);
+  uint16_t no = 0;
+  auto feed = [&](int32_t (*extra)(uint32_t, uint32_t)) {
+    const std::vector<uint8_t> p = packet(1, no++, extra);
+    return matrixFeed(*m, p.data(), uint32_t(p.size()));
+  };
+  for (unsigned n = 0; n < kProbeFrames + kRefFrames; ++n) CHECK(feed(nullptr) == Feed::learning);
+  CHECK(m->haveReference && m->refType == 1);
+
+  // Simulate post-cover-wake raw baseline shift (+984 peak after controller idle-baseline recalibration):
+  // drift is frozen (>= threshold / 2) and TouchRearm stays blocked until kResampleFrames triggers a fresh reference.
+  auto shiftedGlass = [](uint32_t r, uint32_t c) -> int32_t {
+    if (r == 18 && c == 28) return 984;
+    return (r >= 17 && r <= 19 && c >= 27 && c <= 29) ? 420 : 0;
+  };
+  TouchRearm rearm;
+  rearm.quiesce();
+  for (unsigned i = 0; i < TouchRearm::kResampleFrames; ++i) {
+    CHECK(feed(shiftedGlass) == Feed::decoded && m->pointCount > 0);
+    bool resample = false;
+    CHECK(!rearm.report(m->pointCount, &resample));
+    CHECK(resample == (i + 1 == TouchRearm::kResampleFrames));
+    if (resample) matrixClearReference(*m);
+  }
+  CHECK(!m->haveReference && m->refType == 1);
+  for (unsigned n = 0; n < kRefFrames; ++n) CHECK(feed(shiftedGlass) == Feed::learning);
+  CHECK(m->haveReference);
+  bool resample = false;
+  CHECK(feed(shiftedGlass) == Feed::decoded && m->pointCount == 0);
+  CHECK(!rearm.report(m->pointCount, &resample) && !rearm.waiting && !resample);
+  auto shiftedPlusFinger = [](uint32_t r, uint32_t c) -> int32_t {
+    const int32_t base = (r == 18 && c == 28) ? 984 : ((r >= 17 && r <= 19 && c >= 27 && c <= 29) ? 420 : 0);
+    return base + blob(r, c);
+  };
+  CHECK(feed(shiftedPlusFinger) == Feed::decoded && m->pointCount == 1 && rearm.report(m->pointCount));
+}
+
 int main(int argc, char **argv)
 {
   testParse();
@@ -2052,6 +2093,7 @@ int main(int argc, char **argv)
   testTracker();
   testBurstHold();
   testPower();
+  testRearmResample();
   testCorruptFramesDuringContact();
   testSilentContactStall();
   testRealPathTransitions();

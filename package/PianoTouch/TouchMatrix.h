@@ -203,6 +203,21 @@ inline void matrixReset(Matrix &m, const MatrixConfig &cfg)
   m.calibrated = cfg.cal && calibrationValid(*cfg.cal);
 }
 
+// Keep the learned frame type and geometry across a controller SRAM reload, while discarding the
+// pre-reload raw baseline so the reloaded controller's post-calibration baseline is re-sampled.
+inline void matrixClearReference(Matrix &m)
+{
+  m.refCount = 0;
+  m.haveReference = false;
+  m.maxDelta = 0;
+  m.peaks = 0;
+  m.touching = false;
+  m.frames = 0;
+  m.pointCount = 0;
+  m.blobCount = 0;
+  m.blobNodes = 0;
+}
+
 namespace detail {
 inline void sort(int32_t *v, uint32_t n)
 {

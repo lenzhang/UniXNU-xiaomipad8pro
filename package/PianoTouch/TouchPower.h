@@ -13,13 +13,26 @@
 namespace pianotouch {
 
 // Cancel on quiesce or loss. Only an intact decoded frame with clear glass can open the next input epoch.
+// If decoded frames stay non-empty for kResampleFrames (~1 s at 120 Hz, e.g. a cover or palm lifted after
+// reference sampling), request one fresh reference sample so a shifted baseline cannot wedge rearm.
 struct TouchRearm {
+  static constexpr unsigned kResampleFrames = 120;
   bool waiting = false;
-  void quiesce() { waiting = true; }
-  bool report(unsigned points)
+  unsigned blockedFrames = 0;
+  void quiesce() { waiting = true; blockedFrames = 0; }
+  bool report(unsigned points, bool *resample = nullptr)
   {
+    if (resample) *resample = false;
     if (!waiting) return true;
-    if (!points) waiting = false;
+    if (!points) {
+      waiting = false;
+      blockedFrames = 0;
+      return false;
+    }
+    if (++blockedFrames >= kResampleFrames) {
+      blockedFrames = 0;
+      if (resample) *resample = true;
+    }
     return false;
   }
 };
