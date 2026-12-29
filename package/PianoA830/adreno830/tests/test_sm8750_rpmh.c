@@ -32,6 +32,14 @@ struct piano_rpmh_cmd {
 enum { ToldMax = 64 };
 static struct piano_rpmh_cmd Told[ToldMax];
 static unsigned ToldCount;
+static uint32_t cxFloor;
+uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
+uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own)
+{
+    CHECK(__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0);
+    CHECK((addr >> 16) == Sm8750CmdDbSlaveArc);
+    return addr == 0x30000 && own < cxFloor ? cxFloor : own;
+}
 void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
 void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count)
 {
@@ -1205,6 +1213,22 @@ static void test_tcs_irq_rule(void)
     free(m);
 }
 
+static void test_proxy(void)
+{
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhResult r;
+    const Sm8750RpmhCmd rails[] = {{0x30010, 4}, {0x30000, 2}};
+    const unsigned before = ToldCount;
+    cxFloor = 8;
+    CHECK(!Sm8750RpmhWriteActive(&io, rails, 2, 3, &r));
+    CHECK(m->sent[0].data[0] == 4 && m->sent[0].data[1] == 8);
+    CHECK(ToldCount == before + 2 && Told[(before + 1) % ToldMax].data == 2);
+    cxFloor = 0;
+    CHECK(!Sm8750RpmhWriteActive(&io, rails, 2, 3, &r) && m->sent[1].data[1] == 2);
+    free(m);
+}
+
 static void test_tcs_wide(void)
 {
     Rsc *m = rsc_new(2, 16);
@@ -1949,6 +1973,7 @@ int main(void)
     test_tcs_timeout(1);
     test_tcs_timeout(0);
     test_tcs_irq_rule();
+    test_proxy();
     test_tcs_wide();
     test_tcs_irq_bits();
     test_lock();

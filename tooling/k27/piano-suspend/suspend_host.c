@@ -47,6 +47,9 @@ void host_startup_piano_llcc_init(void);   /* k27 0204: the slices at early boot
 struct piano_rpmh_cmd { uint32_t addr, data, wait; };
 extern uint32_t sm8750_rpmh_drv2_owner;
 kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
+kern_return_t piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+kern_return_t piano_rpmh_proxy_arc_vote(uint32_t voter, uint32_t addr, uint32_t level);
 void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
 #endif
 
@@ -1725,6 +1728,25 @@ s_driver_votes(void)
 	votes();
 	check(HAVE_RPMH, "the kernel has a transport");
 #ifndef PIANO_NO_RPMH
+	check(piano_rpmh_proxy_arc(ARC_CX, 10) == 0 && aop_cx_active == 10, "startup holds CX");
+	check(piano_rpmh_proxy_arc_vote(1, ARC_CX, 8) == 0 && aop_cx_active == 10, "another proxy shares CX");
+	check(piano_rpmh_write(0, ARC_CX, 3) == 0 && aop_cx_active == 10, "kernel idle vote keeps both proxies");
+	check(piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) == 0 && aop_cx_active == 8, "only the startup proxy leaves");
+	/* A pending command bars a different word. Failed release must leave the proxy standing. */
+	rsc[TCS(1, 0x28)] = 0;
+	rsc[TCS(1, 0x2c)] = 1;
+	rsc[CMD(1, 0, 0x38)] = ARC_CX;
+	rsc[CMD(1, 0, 0x3c)] = 8;
+	check(piano_rpmh_proxy_arc_vote(1, ARC_CX, 0) == 6, "busy rail refuses release");
+	rsc[TCS(1, 0x28)] = 1;
+	rsc[TCS(1, 0x2c)] = 0;
+	sm8750_rpmh_drv2_owner = 0x41383330;
+	const struct piano_rpmh_cmd idle = { .addr = ARC_CX, .data = 2 };
+	aop_cx_active = piano_rpmh_active_word_locked(idle.addr, idle.data);
+	check(aop_cx_active == 8, "the direct driver still observes the proxy");
+	piano_rpmh_record_active_locked(&idle, 1);
+	sm8750_rpmh_drv2_owner = 0;
+	check(piano_rpmh_proxy_arc_vote(1, ARC_CX, 0) == 0 && aop_cx_active == 2, "latest own vote restored");
 	const struct piano_rpmh_cmd own[] = { { .addr = ARC_CX, .data = 9 } };
 	sm8750_rpmh_drv2_owner = 0x41383330;
 	aop_cx_active = 9;

@@ -167,9 +167,20 @@ test_table(void)
 	CHECK(!piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x4f000, 1) && cache.count == PIANO_RPMH_MAX_CACHE);
 	CHECK(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x40000, 77) && cache.entries[0].wake_val == 77);
 
-	/* A proxy's word is never under the table's own vote; taking it back sends the table's. */
-	CHECK(piano_rpmh_proxy_word(&cache, 0x40000, 80) == 80 && piano_rpmh_proxy_word(&cache, 0x40000, 5) == 77);
-	CHECK(piano_rpmh_proxy_word(&cache, 0x40000, NONE) == 77 && piano_rpmh_proxy_word(&cache, 0x4f000, NONE) == 0);
+	/* The proxy slots are separate from the full cache and keyed by both voter and rail. */
+	CHECK(piano_rpmh_own_vote(&cache, 0x40000) == 77 && piano_rpmh_own_vote(&cache, CX) == 0);
+	for (uint32_t i = 0; i < PIANO_RPMH_MAX_PROXIES; ++i) {
+		struct piano_rpmh_proxy *slot = piano_rpmh_proxy_slot(&cache, i, CX);
+		CHECK(slot != NULL);
+		*slot = (struct piano_rpmh_proxy){i, CX, i + 1};
+	}
+	CHECK(!piano_rpmh_proxy_slot(&cache, 0, CX + 4));
+	CHECK(piano_rpmh_raised(&cache, CX, 1) == PIANO_RPMH_MAX_PROXIES);
+	CHECK(piano_rpmh_raised(&cache, CX, 20) == 20 && piano_rpmh_raised(&cache, CX + 4, 1) == 1);
+	struct piano_rpmh_proxy *first = piano_rpmh_proxy_slot(&cache, 0, CX);
+	first->level = 0;
+	CHECK(piano_rpmh_proxy_slot(&cache, 1, CX) != first);
+	CHECK(piano_rpmh_proxy_slot(&cache, 1, CX + 4) == first);
 }
 
 static void

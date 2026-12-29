@@ -109,7 +109,9 @@ def series(tree, last, wfi=False):
     patches = []
     for patch in sorted(glob.glob(os.path.join(TOP, 'patches/k27/0*.patch'))):
         name = os.path.basename(patch)
-        if int(name[:4]) <= last and (wfi or name[:4] != '0196') and name not in held and re.search(r'^\+\+\+ b/osfmk/(arm64|kern)/piano_', open(patch).read(), re.M):
+        # Exercise the same proxy aggregation with each post-0205 idle policy, including the pre-0209 variants.
+        proxy = last >= 205 and name.endswith('-rpmh-proxy-votes.patch')
+        if (int(name[:4]) <= last or proxy) and (wfi or name[:4] != '0196') and name not in held and re.search(r'^\+\+\+ b/osfmk/(arm64|kern)/piano_', open(patch).read(), re.M):
             patches.append(patch)
     r = run('git', '-C', tree, 'apply', '--include=osfmk/arm64/piano_*', '--include=osfmk/kern/piano_*', *patches)
     if r.returncode:

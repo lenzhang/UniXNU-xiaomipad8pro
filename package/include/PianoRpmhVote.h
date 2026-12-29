@@ -16,10 +16,14 @@ struct piano_rpmh_cmd {
 };
 // State 0 (active) waits for the resource; 2 (sleep) only updates the cache the suspend flushes.
 int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+// Direct ACTIVE writers hold sm8750_rpmh_drv2_owner, apply proxies on the wire and record their original words.
+uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
 // ACTIVE words a TCS transaction of the caller's own completed; the caller holds sm8750_rpmh_drv2_owner (PianoA830's Sm8750Rpmh.c).
 void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
 // A remote processor's proxy vote on an ARC while it starts: `level` at least, over the HLOS's own vote; UINT32_MAX takes it back.
 int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+// Independent ARC votes. Voter zero is the legacy caller above. Level zero releases this voter's slot.
+int piano_rpmh_proxy_arc_vote(uint32_t voter, uint32_t addr, uint32_t level);
 void piano_rpmh_adsp_handover(void);
 uint32_t piano_soccp_dstate(void);
 #ifdef __cplusplus

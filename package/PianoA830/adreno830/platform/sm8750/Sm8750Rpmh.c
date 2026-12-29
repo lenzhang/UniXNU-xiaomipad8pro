@@ -17,6 +17,14 @@ __attribute__((weak)) void piano_rpmh_record_active_locked(const struct piano_rp
     (void)count;
 }
 
+/* Piano's kernel and direct TCS writers share the same proxy votes under the DRV-2 lock. */
+uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
+__attribute__((weak)) uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own)
+{
+    (void)addr;
+    return own;
+}
+
 /* DRV-2 registers outside the TCSes */
 enum {
     RscId = 0x00,                           /* version major [23:16] */
@@ -605,8 +613,12 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
         rc = wr_checked(c, at, response ? Sm8750RpmhMsgIdRead : Sm8750RpmhMsgIdWrite);
         if (!rc)
             rc = wr_checked(c, at + 4, cmds[i].addr);
-        if (!rc && !response)
-            rc = wr_checked(c, at + 8, cmds[i].data);
+        if (!rc && !response) {
+            /* Keep cmds intact for record() and late completion. Only the wire word includes the proxy. */
+            const uint32_t word = (cmds[i].addr >> 16) == Sm8750CmdDbSlaveArc ?
+                piano_rpmh_active_word_locked(cmds[i].addr, cmds[i].data) : cmds[i].data;
+            rc = wr_checked(c, at + 8, word);
+        }
     }
     if (!rc)
         rc = wr_checked(c, base + l.wait, wait_mask);

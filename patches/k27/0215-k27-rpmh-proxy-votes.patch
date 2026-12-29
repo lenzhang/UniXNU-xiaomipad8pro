@@ -1,0 +1,230 @@
+Subject: [PATCH] k27: keep proxy votes across kernel and direct DRV-2 writes
+
+SPDX-License-Identifier: APSL-2.0
+Adapted from onepluspad-2pro-macos 8a3f9a214cbf8dd4692e874f22470cc2706f5090.
+See NOTICE.rail-1228.md and UPSTREAM.rail-1228.
+
+Retain the existing startup caller's ABI and cache the driver's underlying
+vote even when a proxy raises the word sent through its own TCS.
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 7b79bd8..306598d 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -577,7 +577,12 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 			}
+ 			bool rec = (off == 0u && !piano_rpmh_first_logged);
+ 			struct piano_rpmh_tx_diag diag = { 0 };
+-			kr = piano_rpmh_amc_send_chunk_locked(&cmds[off], chunk, &diag);
++			struct piano_rpmh_cmd sent[PIANO_RPMH_MAX_NCPT];
++			for (uint32_t c = 0; c < chunk; c++) {
++				sent[c] = cmds[off + c];
++				sent[c].data = piano_rpmh_active_word_locked(sent[c].addr, sent[c].data);
++			}
++			kr = piano_rpmh_amc_send_chunk_locked(sent, chunk, &diag);
+ 			if (kr != KERN_SUCCESS) {
+ 				piano_rpmh_tx_err++;
+ 				break;
+@@ -591,6 +596,7 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 			}
+ 			piano_rpmh_tx_count += chunk;
+ 			if (rec) {
++				first_d = sent[0].data;
+ 				piano_rpmh_first_logged = true;
+ 				piano_rpmh_first_tcs = diag.tcs;
+ 				piano_rpmh_first_addr = first_a;
+@@ -632,6 +638,13 @@ piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data)
+ 	return piano_rpmh_write_batch(state, &cmd, 1u);
+ }
+
++/* Direct TCS users hold the same DRV-2 owner word. Apply floors only to the wire data. */
++uint32_t
++piano_rpmh_active_word_locked(uint32_t addr, uint32_t own)
++{
++	return piano_rpmh_raised(&piano_rpmh_cache, addr, own);
++}
++
+ /*
+  * ACTIVE words a driver's own TCS transaction completed, told by the holder of sm8750_rpmh_drv2_owner before it lets go
+  * (PianoA830's Sm8750Rpmh.c, which merges the GPU's, the ADSP's and the CPU's words of one bus vote and keeps a late
+@@ -655,11 +668,12 @@ piano_soccp_dstate(void)
+ }
+
+ /*
+- * A remote processor's proxy vote on an ARC while it starts (Linux's proxy power domains): level at least, over the
+- * HLOS's own vote, then (level UINT32_MAX) that vote again; neither enters the cache (piano_rpmh_proxy_word).
++ * A vote on an ARC besides the HLOS's own (piano_rpmh_raised): a processor's while it starts, a PHY's while its rate
++ * asks for it. Level 0 takes it back, which its voter does before the system sleeps: the sleep and wake sets know only
++ * the HLOS's own votes.
+  */
+ kern_return_t
+-piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
++piano_rpmh_proxy_arc_vote(uint32_t voter, uint32_t addr, uint32_t level)
+ {
+ 	piano_rpmh_ensure_init();
+ 	if (piano_rsc_drv2 == NULL) {
+@@ -669,22 +683,36 @@ piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
+ 	if (!piano_rpmh_lock_acquire(&istate)) {
+ 		return KERN_OPERATION_TIMED_OUT;
+ 	}
+-	const struct piano_rpmh_cmd cmd = {
+-		.addr = addr,
+-		.data = piano_rpmh_proxy_word(&piano_rpmh_cache, addr, level),
+-		.wait = 1u,
+-	};
+-	struct piano_rpmh_tx_diag diag = { 0 };
+-	const kern_return_t kr = piano_rpmh_amc_send_chunk_locked(&cmd, 1u, &diag);
+-	if (kr != KERN_SUCCESS) {
+-		piano_rpmh_tx_err++;
+-	} else {
+-		piano_rpmh_tx_count++;
++	kern_return_t kr = KERN_RESOURCE_SHORTAGE;
++	struct piano_rpmh_proxy *slot = piano_rpmh_proxy_slot(&piano_rpmh_cache, voter, addr);
++	if (slot != NULL) {
++		const struct piano_rpmh_proxy before = *slot;
++		*slot = (struct piano_rpmh_proxy){ voter, addr, level };
++		const struct piano_rpmh_cmd cmd = {
++			.addr = addr,
++			.data = piano_rpmh_raised(&piano_rpmh_cache, addr, piano_rpmh_own_vote(&piano_rpmh_cache, addr)),
++			.wait = 1u,
++		};
++		struct piano_rpmh_tx_diag diag = { 0 };
++		kr = piano_rpmh_amc_send_chunk_locked(&cmd, 1u, &diag);
++		if (kr != KERN_SUCCESS) {
++			*slot = before;
++			piano_rpmh_tx_err++;
++		} else {
++			piano_rpmh_tx_count++;
++		}
+ 	}
+ 	piano_rpmh_lock_release(istate);
+ 	return kr;
+ }
+
++/* Preserve PianoPower's two-argument ABI. Voter zero owns the existing SoCCP votes. */
++kern_return_t
++piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
++{
++	return piano_rpmh_proxy_arc_vote(0u, addr, level == UINT32_MAX ? 0u : level);
++}
++
+ /*
+  * At a suspend's entry, with interrupts on, the one place the gate is set (piano_rpmh_soccp_gate): the SoCCP's D-state
+  * decides whether this sleep set holds its path vote and the boot chain's bus votes. One line says which.
+@@ -4358,12 +4386,24 @@ piano_rpmh_write(uint32_t state __unused, uint32_t addr __unused, uint32_t data
+ 	return KERN_FAILURE;
+ }
+
++uint32_t
++piano_rpmh_active_word_locked(uint32_t addr __unused, uint32_t own)
++{
++	return own;
++}
++
+ kern_return_t
+ piano_rpmh_proxy_arc(uint32_t addr __unused, uint32_t level __unused)
+ {
+ 	return KERN_FAILURE;
+ }
+
++kern_return_t
++piano_rpmh_proxy_arc_vote(uint32_t voter __unused, uint32_t addr __unused, uint32_t level __unused)
++{
++	return KERN_FAILURE;
++}
++
+ void
+ piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds __unused, uint32_t count __unused)
+ {
+diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
+index fbed8a9..1bc30eb 100644
+--- a/osfmk/arm64/piano_rpmh.h
++++ b/osfmk/arm64/piano_rpmh.h
+@@ -65,6 +65,8 @@ void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t
+ void piano_rpmh_adsp_handover(void);
+ uint32_t piano_soccp_dstate(void);
+ kern_return_t piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
++kern_return_t piano_rpmh_proxy_arc_vote(uint32_t voter, uint32_t addr, uint32_t level);
++uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
+ #endif
+
+ /* sm8750.dtsi apps_rsc@16500000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+@@ -84,6 +86,7 @@ kern_return_t piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
+ #define PIANO_RPMH_WAKE_TCS_CNT     2u
+ #define PIANO_RPMH_TOTAL_TCS        7u
+ #define PIANO_RPMH_MAX_NCPT         16u
++#define PIANO_RPMH_MAX_PROXIES      8u
+ #define PIANO_RPMH_SLEEP_SLOTS_MAX  (PIANO_RPMH_SLEEP_TCS_CNT * PIANO_RPMH_MAX_NCPT)
+
+ /*
+@@ -195,7 +198,15 @@ struct piano_rpmh_name {
+ 	char     name[9];
+ };
+
++/* A voter's level on an ARC besides the HLOS's own vote (piano_rpmh_proxy_arc); level 0: free. */
++struct piano_rpmh_proxy {
++	uint32_t voter;
++	uint32_t addr;
++	uint32_t level;
++};
++
+ struct piano_rpmh_cache {
++	struct piano_rpmh_proxy       proxies[PIANO_RPMH_MAX_PROXIES];
+ 	struct piano_rpmh_bcm_meta    bcms[PIANO_RPMH_MAX_BCMS];
+ 	uint32_t                      bcm_count;
+ 	struct piano_rpmh_cache_entry entries[PIANO_RPMH_MAX_CACHE];
+@@ -1823,21 +1834,46 @@ piano_rpmh_emit_boot_votes(const struct piano_rpmh_cache *c, piano_rpmh_line_emi
+ }
+
+ /*
+- * What a proxy vote on an ARC sends through the AMC (piano_rpmh_proxy_arc): at least level over the HLOS's own awake
+- * vote in the cache, or with level UINT32_MAX that vote again (0 when no one named it). Linux's proxy power domains
+- * are one more vote rpmhpd aggregates with the others; DRV-2 keeps one word per ARC, so the proxy is the maximum
+- * with the cache's word and never enters the cache, and taking it back sends the cache's word.
++ * Linux's rpmhpd aggregates every consumer's vote on a rail; DRV-2 keeps one word per ARC. A proxy vote is one more
++ * consumer's: what goes out for the ARC is at least its level, whatever the HLOS's own vote is or becomes.
+  */
+ static inline uint32_t
+-piano_rpmh_proxy_word(const struct piano_rpmh_cache *c, uint32_t addr, uint32_t level)
++piano_rpmh_raised(const struct piano_rpmh_cache *c, uint32_t addr, uint32_t own)
++{
++	for (uint32_t i = 0; i < PIANO_RPMH_MAX_PROXIES; i++) {
++		if (c->proxies[i].addr == addr && c->proxies[i].level > own) {
++			own = c->proxies[i].level;
++		}
++	}
++	return own;
++}
++
++/* The HLOS's own awake vote on an ARC as the cache has it, 0 when no one named it. */
++static inline uint32_t
++piano_rpmh_own_vote(const struct piano_rpmh_cache *c, uint32_t addr)
+ {
+-	uint32_t own = 0u;
+ 	for (uint32_t i = 0; i < c->count; i++) {
+ 		if (c->entries[i].addr == addr && c->entries[i].wake_val != UINT32_MAX) {
+-			own = c->entries[i].wake_val;
++			return c->entries[i].wake_val;
++		}
++	}
++	return 0u;
++}
++
++/* The voter's slot for an ARC, or a free one; NULL when none is left. */
++static inline struct piano_rpmh_proxy *
++piano_rpmh_proxy_slot(struct piano_rpmh_cache *c, uint32_t voter, uint32_t addr)
++{
++	struct piano_rpmh_proxy *free_slot = NULL;
++	for (uint32_t i = 0; i < PIANO_RPMH_MAX_PROXIES; i++) {
++		struct piano_rpmh_proxy *p = &c->proxies[i];
++		if (p->level == 0u) {
++			free_slot = free_slot != NULL ? free_slot : p;
++		} else if (p->voter == voter && p->addr == addr) {
++			return p;
+ 		}
+ 	}
+-	return level == UINT32_MAX || level < own ? own : level;
++	return free_slot;
+ }
+
+ /*

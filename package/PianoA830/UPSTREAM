@@ -264,3 +264,7 @@ set gone). The transaction engine stays; platform/sm8750/Sm8750Rpmh.c records wh
 onepluspad-2pro-macos, drivers/soc/gpu/Sm8750Gpu/adreno830/ (MIT, adreno830/LICENSE)
 5ad7e1b41a0d78fcc410b42c42944013ffe27a87  A830PowerState.cpp and tests/test_a830powerstate.cpp, drain wakeups.
 1817a656d78408d0497d74798214687c52a1c305  tests/test_a830irq.cpp only, GX-off KEEPALIVE regression.
+
+platform/sm8750/Sm8750Rpmh.c and tests/test_sm8750_rpmh.c (MIT, adreno830/LICENSE)
+use the Piano kernel's active vote helper under the shared DRV-2 lock. Kernel source
+and terms in patches/k27/UPSTREAM.rail-1228. The driver records its own level.

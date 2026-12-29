@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Build package/PianoA830 (the Adreno830 A830 kernel GPU driver with piano's board glue, docs/drivers/gpu.md) as a k27 native kext:
 #   1. the board inputs: package/PianoA830/board/PianoGpuInputs.h must match piano's boot DT and the recorded live-DT values
 #      (tooling/k27/gen-piano-gpu-inputs.py --check);
@@ -63,10 +64,10 @@ rm -f "$O"/*.o
 # coalescer keeps A830Irq.cpp's weak defaults and the KC's native linker binds kArmCpu to them (the fence line INTID 332 then
 # never attaches): externalize the two so kc-build.py resolve_native() takes the kernel's symbols. armcpu_spi_mask (the lines off
 # for the GPU's sleep) has no default in the driver at all; check-kext-imports.py below fails the build when the kernel lacks one of them.
-# The same rule applies to the display hand-off, which NativeGopDisplay exports, and to the DRV-2 owner word and the record of
-# finished votes, which the kernel's RPMh transport exports (k27 0205): with the weak ones no vote would reach its sleep and wake sets.
+# The same rule applies to the display hand-off, which NativeGopDisplay exports, and to the DRV-2 owner word and the kernel RPMh helpers
+# for applying proxy votes and recording finished votes in the sleep and wake sets (k27 0205, 0215).
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
-  --externalize sm8750_rpmh_drv2_owner --externalize piano_rpmh_record_active_locked \
+  --externalize sm8750_rpmh_drv2_owner --externalize piano_rpmh_record_active_locked --externalize piano_rpmh_active_word_locked \
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed
 python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_gop_handoff_call --library-prefix _native_gop_handoff_memory --library-prefix _native_gop_handoff_closed \
