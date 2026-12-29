@@ -10,6 +10,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
@@ -40,7 +43,7 @@ class RecipeInputs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         used = {row.split('\t')[3] for row in result.stdout.splitlines()}
         self.assertLessEqual({path.as_posix() for path in LIVE}, used)
-        tracked = subprocess.check_output(['git', '-C', ROOT, 'ls-files', '--', f'{REBASE}/*.patch'], text=True).split()
+        tracked = subprocess.check_output(['git', '-C', ROOT, 'ls-files', '--', f'{REBASE}/*.patch'], text=True, env=GIT_ENV).split()
         unread = [path for path in tracked if path not in used]
         self.assertEqual(unread, [], f'{len(unread)} patches no recipe reads')
 

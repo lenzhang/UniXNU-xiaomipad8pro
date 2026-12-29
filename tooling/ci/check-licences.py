@@ -50,10 +50,15 @@ ALLOWED_IDS = {
 #   header); origin yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpStreamMath.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 #   package/PianoPower/gpl-2.0-only/PumpWalk.h: the PPS start walk (same owner rule); origin yzddmr6/onepluspad-2pro-macos
 #   drivers/board/erhai/pump/PumpSession.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+#   package/PianoKeyboard/{KeyState.h,TrackpadDelivery.h,tests/continuity_host.cpp}: key state and trackpad delivery (same owner rule); origin
+#   yzddmr6/onepluspad-2pro-macos drivers/board/erhai/keyboard/ at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 PATH_IDS = {
     'package/PianoDp/gpl-2.0-only/DpSoundLink.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpStreamMath.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpTransport.h': 'GPL-2.0-only',
+    'package/PianoKeyboard/KeyState.h': 'GPL-2.0-only',
+    'package/PianoKeyboard/TrackpadDelivery.h': 'GPL-2.0-only',
+    'package/PianoKeyboard/tests/continuity_host.cpp': 'GPL-2.0-only',
     'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
 }

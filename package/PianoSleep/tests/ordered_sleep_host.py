@@ -11,6 +11,9 @@ import re
 import subprocess as sp
 import sys
 import tempfile
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 here = Path(__file__).resolve().parent
 root = here.parents[2]
@@ -52,7 +55,7 @@ def apply(dest):
         if not selected:
             continue
         sp.run(["git", f"--git-dir={dest / '.git'}", "apply", "--no-index", "--whitespace=nowarn",
-                *("--include=" + f for f in sorted(selected)), patch], cwd=dest, check=True)
+                *("--include=" + f for f in sorted(selected)), patch], cwd=dest, check=True, env=GIT_ENV)
         applied.append(n)
     print("ordered", len(files | {vm}), "paths", *applied, flush=True)
     assert {61, 62, 88, 101, 105, 140, 141, 150, 162, 182, 183, 184, 185, 186} <= set(applied)

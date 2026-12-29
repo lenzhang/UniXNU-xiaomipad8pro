@@ -12,6 +12,8 @@ import shlex
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[2]
 DRIVER = 'package/NativeGopDisplay/NativeGopDisplay.cpp'
@@ -27,7 +29,7 @@ parser = ArgumentParser(description=__doc__)
 parser.add_argument('--revision', help='read the production methods from this Git revision')
 parser.add_argument('--case', type=int, default=-1, help='run only this case')
 args = parser.parse_args()
-driver = (subprocess.check_output(['git', 'show', f'{args.revision}:{DRIVER}'], cwd=ROOT, text=True)
+driver = (subprocess.check_output(['git', 'show', f'{args.revision}:{DRIVER}'], cwd=ROOT, text=True, env=GIT_ENV)
           if args.revision else (ROOT / DRIVER).read_text())
 
 

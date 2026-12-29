@@ -83,7 +83,6 @@ package/PianoVideo/tests/bringup_host.cpp              # SUITE: package/PianoVid
 package/PianoVideo/tests/enc_hevc_host.cpp             # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/airplay_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/enc_host.cpp                  # SUITE: package/PianoVideo/tests/run-bringup-host.sh
-package/PianoVideo/tests/hevc_random_access_host.cpp   # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/main8_4k_contract_host.cpp     # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/video_vt_cancel_e1_handoff_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh
 package/PianoVideo/tests/vt_encode_e2_contract_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)

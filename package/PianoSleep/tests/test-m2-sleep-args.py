@@ -3,6 +3,9 @@
 from pathlib import Path
 import subprocess
 import unittest
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 root = Path(__file__).resolve().parents[3]
 builder = 'tooling/k273/m2-sleep-args.py'
@@ -19,7 +22,7 @@ def build(text):
 class Profile(unittest.TestCase):
     def test_mask(self):
         before = build(subprocess.check_output(['git', 'show', '70e96a37481e80142f6baa26d2529f3dd6167c09:' + builder],
-                                               cwd=root, text=True))
+                                               cwd=root, text=True, env=GIT_ENV))
         after = build((root / builder).read_text())
         for a in (before, after):
             self.assertIn('piano-sleep-poll=100', a[0].split())

@@ -15,6 +15,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -31,7 +34,7 @@ FILES = (BOARD, PAGER, IPC, IOKIT, PANIC, CONSOLE)
 
 def apply(tree, patch, *files):
     subprocess.run(['git', '--git-dir=/dev/null', 'apply', '--no-index', '--whitespace=nowarn',
-                    *('--include=' + f for f in files), patch], cwd=tree, check=True)
+                    *('--include=' + f for f in files), patch], cwd=tree, check=True, env=GIT_ENV)
 
 
 def hunks(patch, name, after=False):

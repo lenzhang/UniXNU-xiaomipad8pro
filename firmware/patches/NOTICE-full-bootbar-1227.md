@@ -1,7 +1,7 @@
 ### Piano boot framebuffer handoff
 
 - [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos),
-  BSD-2-Clause-Patent ([licence](LICENSES/BSD-2-Clause-Patent.txt)).
+  BSD-2-Clause-Patent ([licence](../../LICENSES/BSD-2-Clause-Patent.txt)).
   Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
   Its NOTICE credits UniXNU/DarwinBoot
   `8544957e04bdc43e2aac9243764ac16979f15c42`,

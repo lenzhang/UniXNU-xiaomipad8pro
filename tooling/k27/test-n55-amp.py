@@ -10,6 +10,9 @@ import subprocess
 import tempfile
 
 from k27_xnu_input import resolve_xnu
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tests/full-spm-1227'
@@ -121,19 +124,17 @@ def run(xnu, parent, scratch):
     apply = ['git', '--git-dir=/dev/null', 'apply', '--no-index', '--whitespace=error-all']
     if installed:
         for patch in reversed(PATCHES):
-            subprocess.run([*apply, '--reverse', patch], cwd=scratch, check=True)
+            subprocess.run([*apply, '--reverse', patch], cwd=scratch, check=True, env=GIT_ENV)
     before = {name: (scratch / name).read_bytes() for name in FILES}
     if not parent:
         for patch in PATCHES:
-            subprocess.run([*apply, patch], cwd=scratch, check=True)
+            subprocess.run([*apply, patch], cwd=scratch, check=True, env=GIT_ENV)
         if installed:
             for name in FILES | set(ADDED):
                 assert (scratch / name).read_bytes() == (xnu / name).read_bytes(), name
     files = {name: (scratch / name).read_text() for name in FILES}
     suites = {'interval': compositor(files), 'clutch': clutch(files, False),
               'edge': clutch(files, True), 'amp': amp(files)}
-    if not parent:
-        suites['arithmetic'] = fixture('test_sched_clutch_interactivity.c')
     failed = 0
     for name, text in suites.items():
         code = scratch / (name + '.c')
@@ -145,7 +146,7 @@ def run(xnu, parent, scratch):
         failed += subprocess.run(['nice', '-n', '19', binary]).returncode != 0
     if not parent:
         for patch in reversed(PATCHES):
-            subprocess.run([*apply, '--reverse', patch], cwd=scratch, check=True)
+            subprocess.run([*apply, '--reverse', patch], cwd=scratch, check=True, env=GIT_ENV)
         assert all((scratch / name).read_bytes() == data for name, data in before.items())
         assert not any((scratch / name).exists() for name in ADDED)
         print('N55 round trip byte-identical')

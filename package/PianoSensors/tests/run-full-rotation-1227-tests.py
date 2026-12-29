@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[3]
 TOPICS = ROOT / 'package/PianoSensors/full-rotation-1227'
 FLAGS = ['-mmacosx-version-min=14.0', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
@@ -31,8 +33,8 @@ def replay(tree):
     # Apply from the checkout root so git cannot silently skip paths outside cwd.
     apply = ['git', 'apply', '--no-index', '--directory=' + tree.name]
     if 'SensorsWorker.h' not in (sensors / 'PianoSensors.cpp').read_text():
-        subprocess.run([*apply, '--check', *patches], cwd=ROOT, check=True)
-        subprocess.run([*apply, *patches], cwd=ROOT, check=True)
+        subprocess.run([*apply, '--check', *patches], cwd=ROOT, check=True, env=GIT_ENV)
+        subprocess.run([*apply, *patches], cwd=ROOT, check=True, env=GIT_ENV)
     assert 'SensorsWorker.h' in (sensors / 'PianoSensors.cpp').read_text()
     assert 'gSubscription' in (auto / 'daemon/piano-rotated.m').read_text()
 

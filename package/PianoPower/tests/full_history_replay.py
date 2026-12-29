@@ -11,13 +11,16 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import os
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 PIN = '8ba1bacd308cd8c9f370867ffa0f331450a854c4'
 POWER = 'drivers/soc/power/'
 
 
 def blob(name):
-    return subprocess.check_output(['git', '-C', sys.argv[1], 'show', PIN + ':' + name])
+    return subprocess.check_output(['git', '-C', sys.argv[1], 'show', PIN + ':' + name], env=GIT_ENV)
 
 
 def replay():

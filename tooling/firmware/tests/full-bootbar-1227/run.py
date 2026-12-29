@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 BARS = '0ee61e88c88d2d99decca9da04de58f524f3fe61'
@@ -29,7 +31,7 @@ def export(tmp, base, patches):
     for name in ('DarwinBoot.c', 'Entry.S', 'WindowSize.h', 'BootArgs.h'):
         shutil.copyfile(base / name, driver / name)
     # Stage only the sources needed here. Never apply against the enclosing checkout.
-    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp.parent))
+    env = dict(GIT_ENV, GIT_CEILING_DIRECTORIES=str(tmp.parent))
     for series, tree, paths in [
         (patches, 'darwinboot', [str(DRIVER / f) for f in ('DarwinBoot.c', 'Entry.S', 'WindowSize.h')]),
         (patches, 'mu-silicium', [str(MU / 'Include/PianoBoot/*.h'), str(BM / 'EarlyBootPicture.h')]),
@@ -102,7 +104,7 @@ def run(tmp):
     scorer = tmp / 'score.py'
     for name in ('score.py', 'frames.py', 'timeline.py'):
         (tmp / name).write_bytes(subprocess.check_output(
-            ['git', 'show', f'{BARS}:tooling/display/boot-bars/{name}'], cwd=ROOT))
+            ['git', 'show', f'{BARS}:tooling/display/boot-bars/{name}'], cwd=ROOT, env=GIT_ENV))
     cc = ['cc', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-I', tmp / MU / 'Include']
     errors = []
     for name in ('boot-picture', 'boot-logo'):

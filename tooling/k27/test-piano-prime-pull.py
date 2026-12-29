@@ -214,7 +214,7 @@ def main():
         if "piano_amp_interactivity.inc" in (kern / "sched_amp.c").read_text():
             amp_patch, = PATCH.parent.glob("*-k27-n55-amp-interactivity.patch")
             subprocess.run([*apply, "--reverse", "--include=osfmk/kern/sched_amp.c",
-                            "--include=osfmk/kern/priority.c", amp_patch], check=True)
+                            "--include=osfmk/kern/priority.c", amp_patch], check=True, env=GIT_ENV)
         # Newest first: 0181 and 0180 sit on top of 0153.
         for marker, patch in (("k27 0181", FIXED), ("piano_oryon_ws_time", WS_TIME)):
             if marker in (kern / "sched_amp.c").read_text():

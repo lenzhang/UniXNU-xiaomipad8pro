@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[3]
 
 CASE = r'''
@@ -154,7 +156,7 @@ def main():
             tree.mkdir()
             packages = ['package/' + name for name in ('NativeGopDisplay', 'PianoDpu', 'PianoA830/adreno830/platform', 'include')]
             archive = subprocess.run(['git', 'archive', args.revision, *packages], cwd=ROOT, check=True,
-                                     stdout=subprocess.PIPE).stdout
+                                     stdout=subprocess.PIPE, env=GIT_ENV).stdout
             subprocess.run(['tar', '-xf', '-', '-C', tree], input=archive, check=True)
             fixture = 'package/NativeGopDisplay/tests/panel_power_fixture.h'
             (tree / fixture).write_text((ROOT / fixture).read_text())
