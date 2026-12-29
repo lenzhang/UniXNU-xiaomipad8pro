@@ -45,7 +45,7 @@ The original BSD terms are in `tooling/persist/volumes/LICENSE.onepluspad`. The 
 | `drivers/soc/ufs/RootUnmap.h` | `c7c8bc3c40e627668345686c4714264a855904aa` | BSD-2-Clause-Patent | `package/NativeRamBlock/RootUnmap.h` | Descriptor and provisioning checks |
 | `drivers/common/ramblock/LICENSE` | `19f23120fc0c3237cd4418a692ac57f5c283caae` | BSD-2-Clause-Patent | `package/NativeRamBlock/LICENSE` | Existing identical licence with sidecar |
 | `drivers/soc/ufs/LICENSE` | `19f23120fc0c3237cd4418a692ac57f5c283caae` | BSD-2-Clause | `package/NativeUfs/LICENSE` | Existing identical licence with sidecar |
-| `kernel/patches/xnu-12377.121.6/local/bsd-mount-the-Preboot-volume-before-launchd-instead-of-a-Sys.patch` | `cf3b9c2f2faad4447b2fdb3a8cf56ef5333829c9` | APSL-2.0 | `patches/k27-full-volume/preboot-1227.patch` | Piano union compatibility, real volume IDs, cache and mount lifetime |
+| `kernel/patches/xnu-12377.121.6/local/bsd-mount-the-Preboot-volume-before-launchd-instead-of-a-Sys.patch` | `cf3b9c2f2faad4447b2fdb3a8cf56ef5333829c9` | APSL-2.0 | `patches/k27-full-volume/0001-preboot-mounts-before-launchd.patch` | Piano union compatibility, real volume IDs, cache and mount lifetime |
 
 The APFS scripts and apfsck patch retain the distribution terms and ORIGIN.toml of
 Droid-VM/macOS-DroidVM `524d27bf57ae92375aa39e3a81e11727c08973ff` (lateautumn233 and contributors,
