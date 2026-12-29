@@ -27,4 +27,4 @@ c23b2ad1: PLL_IVCO 0x00f4 = 0x07 for the 3 nm PLL (data/dp/qmp-sm8750-dp.tbl) an
 
 Local differences: Piano's own ticket, route, injury and DPU session stay; the compressed stream is configured in
 DpSm8750 (journaled registers, PPS, DpDscConfig passed to DpuDpSession) and the DPU's external DSC pair in DpuDpDsc.h;
-HBR2 remains the board's link cap (DpEdid kPianoDpMaxRateKhz).
+HBR3 is enabled as the board's link cap (DpHw kRateMaxMbps, DpEdid kPianoDpMaxRateKhz).

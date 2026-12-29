@@ -499,12 +499,15 @@ DpTrainResult DpAuxEngine::trainFor(DpDiscovery &result, const DpReceiverCaps &c
     return dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps);
   }
   DpExternalTiming beyond;
+  bool dscRead = false;
   for (size_t i = 0; i < result.edid.modeCount && caps.revision >= 0x14; ++i) {
     if (!dpNeedsDsc(result.edid.modes[i], best, beyond)) continue;
     sink = readDsc();
+    dscRead = true;
     addCompressedModes(modes, result.edid, best, sink);
     break;
   }
+  addFallback4k30Mode(modes, result.edid, best);
   const auto pickDesired = [&](const DpExternalModes &table) {
     if (hasPreferred_)
       for (size_t i = 0; i < table.count; ++i)
@@ -538,6 +541,7 @@ DpTrainResult DpAuxEngine::trainFor(DpDiscovery &result, const DpReceiverCaps &c
     if (!compressedMode) {
       dscActive_ = false;
       modes = buildDpExternalModes(result.edid, best, DpPixelFormat::Rgb8);
+      addFallback4k30Mode(modes, result.edid, best);
       chosen = pickDesired(modes);
     }
   } else {
@@ -548,6 +552,17 @@ DpTrainResult DpAuxEngine::trainFor(DpDiscovery &result, const DpReceiverCaps &c
     trained = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps, khz, false);
     if (trained.status == DpTrainStatus::Trained && !dpCarries(trained.link, khz, false)) {
       modes = buildDpExternalModes(result.edid, trained.link, DpPixelFormat::Rgb8);
+      // Step-down (e.g. HBR3 -> HBR2 on a 2-lane dock) may expose modes that now need DSC.
+      for (size_t i = 0; i < result.edid.modeCount && caps.revision >= 0x14; ++i) {
+        if (!dpNeedsDsc(result.edid.modes[i], trained.link, beyond)) continue;
+        if (!dscRead) {
+          sink = readDsc();
+          dscRead = true;
+        }
+        addCompressedModes(modes, result.edid, trained.link, sink);
+        break;
+      }
+      addFallback4k30Mode(modes, result.edid, trained.link);
       if (!modes.count) {
         result.modes = modes;
         result.chosenMode = 0;
@@ -556,6 +571,44 @@ DpTrainResult DpAuxEngine::trainFor(DpDiscovery &result, const DpReceiverCaps &c
         return trained;
       }
       chosen = pickDesired(modes);
+      if (chosen < modes.count && modes.modes[chosen].dsc) {
+        const uint32_t dscKhz = modes.modes[chosen].pixelHz / 1000;
+        cfg = sm8750dp::dpDscConfig(modes.modes[chosen].horizontal.active, modes.modes[chosen].vertical.active,
+                                    dscKhz, sink);
+        bool stepDsc = false;
+        if (cfg.slices && compress(cfg)) {
+          const DpTrainResult dscTrained = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps, dscKhz, true);
+          stepDsc = dscTrained.status == DpTrainStatus::Trained && dpCarries(dscTrained.link, dscKhz, true);
+          if (stepDsc) {
+            trained = dscTrained;
+            dscActive_ = true;
+          } else {
+            const uint8_t off = 0;
+            (void)auxWrite(sm8750dp::kDpFecConfiguration, &off, 1);
+            dsc_ = {};
+            cfg = {};
+          }
+        } else {
+          cfg = {};
+        }
+        if (!stepDsc) {
+          dscActive_ = false;
+          const DpLink fallbackLink = trained.link;
+          modes = buildDpExternalModes(result.edid, fallbackLink, DpPixelFormat::Rgb8);
+          addFallback4k30Mode(modes, result.edid, fallbackLink);
+          chosen = modes.count ? pickDesired(modes) : 0;
+          if (modes.count) {
+            const uint32_t fbKhz = modes.modes[chosen].pixelHz / 1000;
+            const DpTrainResult fb = dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps, fbKhz, false);
+            trained = fb;
+            if (fb.status == DpTrainStatus::Trained && !dpCarries(fb.link, fbKhz, false)) {
+              modes = buildDpExternalModes(result.edid, fb.link, DpPixelFormat::Rgb8);
+              addFallback4k30Mode(modes, result.edid, fb.link);
+              chosen = modes.count ? pickDesired(modes) : 0;
+            }
+          }
+        }
+      }
     }
   }
   result.modes = modes;

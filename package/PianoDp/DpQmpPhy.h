@@ -6,7 +6,7 @@
 
 namespace pianodp {
 
-static_assert(piano_dp_qmp_piano_max_mbps * 100u == kPianoDpMaxRateKhz);
+static_assert(piano_dp_qmp_rates[3].link_mbps * 100u == kPianoDpMaxRateKhz);
 
 struct DpQmpPhySettings {
   const PianoDpQmpRate *rate = nullptr;

@@ -329,12 +329,13 @@ static void testDecoder()
 
 static void testPins()
 {
-  // 4K60 needs pins C/E (four lanes at HBR2), which carry no USB 3: USB 2 only.
+  // 4K60 fits on four lanes at HBR2 and on two lanes at HBR3 (which piano now supports alongside USB 3 on pins D/F).
   for (uint8_t pin = 1; pin <= 6; ++pin) {
     const PinInfo p = pinInfo(pin);
     const bool fourK = p.supported && (fittingModes(p.lanes) & 1u);
-    CHECK(fourK == (p.letter == 'C' || p.letter == 'E'));
-    if (fourK) CHECK(!p.usb3);
+    CHECK(fourK == p.supported);
+    if (p.supported) CHECK(((fittingModes(p.lanes, kRateHbr2) & 1u) != 0) == (p.letter == 'C' || p.letter == 'E'));
+    if (p.letter == 'C' || p.letter == 'E') CHECK(!p.usb3);
   }
   CHECK(!pinInfo(1).supported && !pinInfo(2).supported && !pinInfo(0).supported && !pinInfo(7).supported);
   CHECK(pinInfo(3).lanes == 4 && pinInfo(4).lanes == 2 && pinInfo(5).lanes == 4 && pinInfo(6).lanes == 2);
@@ -343,11 +344,14 @@ static void testPins()
   CHECK(pinInfo(3).dioEnable == 0xe0 && dioSelect(pinInfo(3), false) == 0x00 && dioSelect(pinInfo(3), true) == 0x60);
   CHECK(pinInfo(4).dioEnable == 0xf8 && dioSelect(pinInfo(4), false) == 0x18 && dioSelect(pinInfo(4), true) == 0x78);
   CHECK(kDioUsbEnable == 0x98 && kDioUsbSelect == 0x18);
-  // the budget: 4 x HBR2 = 17.28 Gbit/s, 2 x HBR2 = 8.64; 4K60 (12.8) only on four lanes, 4K30 and 1440p60 on two
+  // the budget: 4 x HBR3 = 25.92 Gbit/s, 2 x HBR3 = 12.96, 1 x HBR3 = 6.48; 4K60 (12.8) fits on 2 lanes at HBR3
   CHECK(payloadMbps(4, kRateHbr2) == 17280 && payloadMbps(2, kRateHbr2) == 8640);
+  CHECK(payloadMbps(4, kRateHbr3) == 25920 && payloadMbps(2, kRateHbr3) == 12960);
   CHECK(fittingModes(4) == 0xf);
-  CHECK(fittingModes(2) == 0xe);
-  CHECK(fittingModes(1) == 0x8);   // one lane: 1080p60 (3.56 of 4.32 Gbit/s)
+  CHECK(fittingModes(2) == 0xf);
+  CHECK(fittingModes(2, kRateHbr2) == 0xe);
+  CHECK(fittingModes(1) == 0xa);   // one lane at HBR3: 1440p60 and 1080p60 (6.48 Gbit/s)
+  CHECK(fittingModes(1, kRateHbr2) == 0x8);   // one lane at HBR2: 1080p60 (3.56 of 4.32 Gbit/s)
   CHECK(!(fittingModes(4, kRateHbr) & 1u));   // at HBR, four lanes (8.64) do not carry 4K60
   CHECK(modeFits(533250, 24, 4, kRateHbr2) && !modeFits(533250, 30, 2, kRateHbr2) && !modeFits(533250, 24, 2, kRateHbr2));
 }
@@ -383,7 +387,7 @@ static void testStateMachine()
     PortStep r = portStep(s, dec(notify(0, 1, kMuxUsb3Dp, kSvidDp, dpExt(4, true, false))));
     CHECK(r.changes == (kChAttach | kChDpEnter | kChHpdUp));
     const PlugPlan p = plugPlan(s);
-    CHECK(p.lanes == 2 && p.usb3 && p.qmpMode == 3 && p.dioEnable == 0xf8 && p.dioSelect == 0x78 && !(p.modes & 1u) && (p.modes & 2u));
+    CHECK(p.lanes == 2 && p.usb3 && p.qmpMode == 3 && p.dioEnable == 0xf8 && p.dioSelect == 0x78 && (p.modes & 1u) && (p.modes & 2u));
     r = portStep(s, dec(notify(0, 0, kMuxNone, 0, 0)));
     CHECK(r.changes == (kChDetach | kChDpExit | kChHpdDown));
     r = portStep(s, dec(notify(0, 0, kMuxUsb3Dp, kSvidDp, dpExt(4, true, false))));

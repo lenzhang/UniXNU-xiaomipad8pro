@@ -165,7 +165,7 @@ bool DpSm8750::auxClocks(Journal &j)
 
 bool DpSm8750::linkClocks(Journal &j, uint32_t hz)
 {
-  if (!ready(DpResource::AuxClocks) || (hz != 162000000 && hz != 270000000 && hz != 540000000)) return false;
+  if (!ready(DpResource::AuxClocks) || (hz != 162000000 && hz != 270000000 && hz != 540000000 && hz != 810000000)) return false;
   return set(j, kDisp + kCcDpLinkRcg + 4, kRcgMask, kRcgDpLink, kDisp + kCcDpLinkRcg) &&
          set(j, kDisp + kCcDpLink, 1, 1) && set(j, kDisp + kCcDpLinkIntf, 1, 1);
 }

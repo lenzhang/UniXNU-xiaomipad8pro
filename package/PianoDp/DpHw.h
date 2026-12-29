@@ -120,8 +120,8 @@ enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kM
 constexpr uint8_t kDioDevice = 0x80, kDioSbu = 0x60, kDioUsb = 0x18, kDioSelSbuReverse = 0x60, kDioSelUsb = 0x18;
 
 // ------------------------------------------------------------------------------------------------------- the link (DT)
-// The endpoint's link-frequencies: 1.62, 2.7, 5.4 GHz: piano's stock cap is HBR2 (Ubuntu dts K:b364e5a90e68); data-lanes 0..3.
-// 8b/10b: a lane carries rate x 8 / 10 of payload.
-constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = kRateHbr2;
+// The endpoint's link-frequencies in the stock Ubuntu DT list 1.62, 2.7, 5.4 GHz (K:b364e5a90e68); data-lanes 0..3.
+// SM8750 QMP PHY tuning tables and MX TURBO rail also cover HBR3 (8.1 GHz). 8b/10b: a lane carries rate x 8 / 10 of payload.
+constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateHbr3 = 8100, kRateMaxMbps = kRateHbr3;
 
 }  // namespace pianodp

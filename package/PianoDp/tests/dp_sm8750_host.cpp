@@ -166,7 +166,7 @@ void testRoutes()
           for (size_t i = usbStores; i < hw.stores.size(); ++i)
             CHECK(hw.stores[i].first < kQmp || hw.stores[i].first >= kQmp + 0x3000);
 
-        for (uint32_t hz : {162000000u, 270000000u, 540000000u}) {
+        for (uint32_t hz : {162000000u, 270000000u, 540000000u, 810000000u}) {
           CHECK(ops.acquire(ops.mmio.context, DpResource::LinkClocks, hz));
           CHECK(ops.ready(ops.mmio.context, DpResource::LinkClocks));
           CHECK(hw.regs[kDisp + 0x81ec] == 0x101);
@@ -269,7 +269,8 @@ void testTransport()
           p.tu.validBoundary == v.boundary && p.tu.validBoundary2 == v.moderation);
     CHECK(p.matches(link, mode) && !p.matches({270000, v.lanes}, mode));
   }
-  for (auto bad : {DpLink{}, DpLink{540000, 0}, DpLink{0, 2}, DpLink{810000, 4}}) CHECK(!planStream(bad, kTest1080p60));
+  for (auto bad : {DpLink{}, DpLink{540000, 0}, DpLink{0, 2}, DpLink{810000, 3}}) CHECK(!planStream(bad, kTest1080p60));
+  CHECK(planStream({810000, 2}, kTest1080p60));
   auto mode = kTest1080p60;
   mode.pixelHz = 0;
   CHECK(!planStream({540000, 2}, mode));

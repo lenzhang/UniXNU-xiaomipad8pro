@@ -272,9 +272,13 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   return table;
 }
 
-// The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
+// The modes only compression brings within the link, in the same order after the others. When uncompressed modes do not
+// reach the EDID's native resolution (e.g. a 2-lane dock carrying 2560x1440 uncompressed on a 4K DSC monitor), promote the
+// best native DSC mode (>= 50 Hz, preferring 50..65 Hz and EDID preferred within that band for reliable initial training)
+// to modes[0] as the default.
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const sm8750dp::DpDscSinkCaps &sink)
 {
+  const size_t before = table.count;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
       const EdidMode &mode = edid.modes[i];
@@ -290,6 +294,75 @@ inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpL
       }
     }
   }
+  if (table.count > before && table.nativeWidth && table.nativeHeight) {
+    const uint64_t nativeArea = uint64_t(table.nativeWidth) * table.nativeHeight;
+    const uint64_t defaultArea = before ? uint64_t(table.modes[0].horizontal.active) * table.modes[0].vertical.active : 0;
+    if (defaultArea < nativeArea) {
+      const auto isSmooth = [](const DpExternalTiming &t) { return t.refresh16_16 >= (50u << 16); };
+      const auto inInitialBand = [](const DpExternalTiming &t) {
+        return t.refresh16_16 >= (50u << 16) && t.refresh16_16 <= (65u << 16);
+      };
+      const auto isEdidPreferred = [&](const DpExternalTiming &t) {
+        if (edid.preferredMode >= edid.modeCount) return false;
+        const DpTiming &pt = edid.modes[edid.preferredMode].timing;
+        return t.horizontal.active == pt.hActive && t.vertical.active == pt.vActive && t.pixelHz == pt.pixelKhz * 1000u;
+      };
+      size_t bestIdx = table.count;
+      for (size_t i = before; i < table.count; ++i) {
+        const DpExternalTiming &cand = table.modes[i];
+        if (uint64_t(cand.horizontal.active) * cand.vertical.active != nativeArea || !isSmooth(cand)) continue;
+        if (bestIdx == table.count) {
+          bestIdx = i;
+          continue;
+        }
+        const DpExternalTiming &cur = table.modes[bestIdx];
+        const bool candBand = inInitialBand(cand), curBand = inInitialBand(cur);
+        const bool candPref = isEdidPreferred(cand), curPref = isEdidPreferred(cur);
+        if (candBand != curBand) {
+          if (candBand) bestIdx = i;
+        } else if (candBand && candPref != curPref) {
+          if (candPref) bestIdx = i;
+        } else if (cand.refresh16_16 > cur.refresh16_16) {
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < table.count) {
+        const DpExternalTiming timing = table.modes[bestIdx];
+        const uint32_t id = table.timingIds[bestIdx];
+        for (size_t k = bestIdx; k; --k) {
+          table.modes[k] = table.modes[k - 1];
+          table.timingIds[k] = table.timingIds[k - 1];
+        }
+        table.modes[0] = timing;
+        table.timingIds[0] = id;
+        table.preferred = 0;
+        table.nativeIndex = 0;
+      }
+    }
+  }
+}
+
+// When a 4K display offers no 3840x2160 mode fitting the link (for example a monitor without VIC 95), append CTA-861
+// 3840x2160@30 (VIC 95, 297 MHz) if the link and DPU carry it.
+inline void addFallback4k30Mode(DpExternalModes &table, const EdidInfo &edid, DpLink link)
+{
+  if (table.nativeWidth != 3840 || table.nativeHeight != 2160 || table.count >= DpExternalModes::kMaxModes) return;
+  for (size_t i = 0; i < table.count; ++i)
+    if (table.modes[i].horizontal.active == 3840 && table.modes[i].vertical.active == 2160) return;
+  const DpTiming t = edid_detail::vicTiming(95);
+  if (!t.pixelKhz || dpStreamFitsRefusal(t, link) != DpStreamRefusal::None) return;
+  const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
+  const uint32_t pixelHz = t.pixelKhz * 1000, framePixels = uint32_t(hTotal) * vTotal;
+  const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
+  if (refresh > UINT32_MAX) return;
+  const DpExternalTiming timing{
+    {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
+    {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
+    pixelHz, uint32_t(refresh), false,
+  };
+  if (!pianodpu::external::mixers(pianodpu::external::timing(timing))) return;
+  table.timingIds[table.count] = dpEdidTimingId(edid, t);
+  table.modes[table.count++] = timing;
 }
 
 } // namespace pianodp

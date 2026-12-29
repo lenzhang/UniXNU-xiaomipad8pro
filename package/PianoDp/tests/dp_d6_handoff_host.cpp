@@ -133,8 +133,8 @@ void testOrientationAndTrainingFallback()
   h.advance(1);
   active(h, kDpRbrKhz, 4, 1920, 1080, 148500000);
   CHECK(h.qmpRoute && h.qmpRoute->typec == 3 && h.qmpRoute->phyMode == 0x4c);
-  // The sink advertised HBR3, but the piano cap applies before the first attempt.
-  constexpr uint32_t rates[]{kDpHbr2Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
+  // The sink advertised HBR3, which piano now supports (first plug HBR2, then HBR2 -> HBR3 -> HBR -> RBR).
+  constexpr uint32_t rates[]{kDpHbr2Khz, kDpHbr2Khz, kDpHbr3Khz, kDpHbrKhz, kDpRbrKhz};
   CHECK(h.phySelections.size() == std::size(rates));
   for (size_t i = 0; i < std::size(rates); ++i)
     CHECK(h.phySelections[i].rateKhz == rates[i] && h.phySelections[i].lanes == 4);
@@ -277,7 +277,7 @@ void testModeAdmission()
   const unsigned attempts = h.phyAttempts;
   plug(h); // four lanes routed, but the sink trains at HBR on two lanes
   active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-  CHECK(h.phyAttempts == attempts + 5 && h.port.modes().count == 1);
+  CHECK(h.phyAttempts == attempts + 7 && h.port.modes().count == 1);
   unplug(h);
 
   h.maxTrainedRate = kDpHbr2Khz;

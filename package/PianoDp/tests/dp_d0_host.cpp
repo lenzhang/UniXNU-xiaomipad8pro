@@ -700,13 +700,13 @@ static void testTrainSuccess()
     CHECK(sink.delays.size() == 7);
   }
   {
-    Sink sink{{{kDpHbr2Khz, 2}, {{0, 0, 0, 0, 0, 0xff}, {0x11}}, {{0x77, 0, 1}}}};
+    Sink sink{{{kDpHbr3Khz, 2}, {{0, 0, 0, 0, 0, 0xff}, {0x11}}, {{0x77, 0, 1}}}};
     sink.caps = {0x12, 0x0a, 0x84, 0, 0, 0, 1};
     sink.caps[14] = 0xff; // base interval is superseded by the extended block
     sink.extendedCaps = {0x14, 0x1e, 0x84, 0x80, 0, 0, 1};
     sink.extendedCaps[14] = 2;
     const auto result = trainDpLink(sink, 2);
-    CHECK(result.status == Train::Trained && result.link.rateKhz == kDpHbr2Khz && result.link.lanes == 2);
+    CHECK(result.status == Train::Trained && result.link.rateKhz == kDpHbr3Khz && result.link.lanes == 2);
     CHECK(!result.downspread && (sink.patterns == std::vector{Pattern::Tps1, Pattern::Tps4, Pattern::Disabled}));
     CHECK((sink.delays == std::vector{100u, 100u, 8000u}) && sink.reads == 5);
     CHECK((sink.drives == std::vector<DpDrive>{{0, 0}})); // Ignore inactive lanes 2 and 3.
@@ -1059,7 +1059,8 @@ static void testBandwidthMatrix()
   edid.modes[0].timing = k4k60Cta;
   edid.modes[1].timing = k1440p120;
   CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]);
-  CHECK(!buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count); // piano's board cap
+  CHECK(!buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8, kDpHbr2Khz).count); // explicit sourceMaxRateKhz cap
+  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count == 1); // HBR3 enabled on piano
   edid.modes[1].timing.interlaced = true;
   CHECK(!preferredFittingMode(edid, {kDpHbr3Khz, 2}));
 }
@@ -1565,6 +1566,64 @@ static void testCompressedModes()
     CHECK(modes.timingId(i) && modes.timingId(i) != kFirstExternalTimingId);
     for (size_t j = 0; j < i; ++j) CHECK(modes.timingId(i) != modes.timingId(j));
   }
+  // (a) HBR3 2-lane carries 4K60 CVT-RB uncompressed as modes[0].
+  {
+    const auto edid4kWire = wireEdid({baseBlock(k4k60Rb)});
+    EdidInfo edid4k;
+    CHECK(parseEdid(edid4kWire.data(), edid4kWire.size(), edid4k) == Edid::Ok);
+    const auto hbr3_2 = buildDpExternalModes(edid4k, {kDpHbr3Khz, 2}, rgb8);
+    CHECK(hbr3_2.count == 1 && !hbr3_2.modes[0].dsc && hbr3_2.modes[0].horizontal.active == 3840 &&
+          hbr3_2.modes[0].vertical.active == 2160 && hbr3_2.modes[0].pixelHz == 533250000);
+  }
+  // (b) HBR2 2-lane + DSC sink promotes 3840x2160@60 DSC over 2560x1440@60 uncompressed to modes[0],
+  // (d) non-DSC 4K monitor lacking VIC 95 gets 3840x2160@30 appended, and
+  // (e) 4-lane link fitting native uncompressed leaves modes[0] uncompressed.
+  {
+    auto base = baseBlock(k4k60Rb);
+    putDtd(base, 72, k1440p60);
+    seal(base.data());
+    const auto wire4k = wireEdid({base});
+    EdidInfo edid4k;
+    CHECK(parseEdid(wire4k.data(), wire4k.size(), edid4k) == Edid::Ok);
+    auto m2 = buildDpExternalModes(edid4k, {kDpHbr2Khz, 2}, rgb8);
+    CHECK(m2.count == 1 && m2.modes[0].horizontal.active == 2560 && !m2.modes[0].dsc);
+    addCompressedModes(m2, edid4k, {kDpHbr2Khz, 2}, dpDscSinkCaps(dscCaps));
+    CHECK(m2.count == 2 && m2.preferred == 0 && m2.nativeIndex == 0);
+    CHECK(m2.modes[0].dsc && m2.modes[0].horizontal.active == 3840 && m2.modes[0].vertical.active == 2160 &&
+          m2.modes[0].pixelHz == 533250000);
+    CHECK(!m2.modes[1].dsc && m2.modes[1].horizontal.active == 2560 && m2.modes[1].vertical.active == 1440);
+    CHECK(m2.timingId(0) != m2.timingId(1));
+
+    // (b') High-refresh 4K120 + 4K60 in CTA: prefers 50..65 Hz (4K60) for reliable initial training.
+    Block cta4k{2, 3, 7, 0, 0x42, 97, 118};
+    seal(cta4k.data());
+    auto baseHi = baseBlock(k4k60Cta, 1);
+    putDtd(baseHi, 72, k1440p60);
+    seal(baseHi.data());
+    const auto wireHi = wireEdid({baseHi, cta4k});
+    EdidInfo edidHi;
+    CHECK(parseEdid(wireHi.data(), wireHi.size(), edidHi) == Edid::Ok);
+    auto mHi = buildDpExternalModes(edidHi, {kDpHbr2Khz, 2}, rgb8);
+    CHECK(mHi.count == 1 && mHi.modes[0].horizontal.active == 2560 && !mHi.modes[0].dsc);
+    addCompressedModes(mHi, edidHi, {kDpHbr2Khz, 2}, dpDscSinkCaps(dscCaps));
+    CHECK(mHi.count >= 2 && mHi.preferred == 0 && mHi.nativeIndex == 0);
+    CHECK(mHi.modes[0].dsc && mHi.modes[0].horizontal.active == 3840 && mHi.modes[0].pixelHz == 594000000);
+
+    // (d) Non-DSC HBR2 2-lane 4K monitor lacking VIC 95 gets 3840x2160@30 appended.
+    auto mNoDsc = buildDpExternalModes(edid4k, {kDpHbr2Khz, 2}, rgb8);
+    CHECK(mNoDsc.count == 1 && mNoDsc.modes[0].horizontal.active == 2560);
+    addFallback4k30Mode(mNoDsc, edid4k, {kDpHbr2Khz, 2});
+    CHECK(mNoDsc.count == 2 && mNoDsc.modes[1].horizontal.active == 3840 && mNoDsc.modes[1].vertical.active == 2160 &&
+          !mNoDsc.modes[1].dsc && mNoDsc.modes[1].pixelHz == 297000000 && mNoDsc.timingId(1) != 0);
+    addFallback4k30Mode(mNoDsc, edid4k, {kDpHbr2Khz, 2});
+    CHECK(mNoDsc.count == 2);   // idempotent once a 3840x2160 mode exists
+
+    // (e) 4-lane link fitting native uncompressed leaves modes[0] uncompressed even when DSC modes are added.
+    auto m4 = buildDpExternalModes(edid4k, {kDpHbr2Khz, 4}, rgb8);
+    addCompressedModes(m4, edid4k, {kDpHbr2Khz, 4}, dpDscSinkCaps(dscCaps));
+    CHECK(m4.count >= 1 && m4.preferred == 0 && !m4.modes[0].dsc &&
+          m4.modes[0].horizontal.active == 3840 && m4.modes[0].vertical.active == 2160);
+  }
 }
 
 static void testCachedEdidModeSwitch()
@@ -1632,8 +1691,9 @@ static void testQmpTables()
       }
     }
   }
-  for (uint32_t rate : {0u, kDpRbrKhz - 1, kDpHbr2Khz + 1, kDpHbr3Khz, kDpHbr3Khz + 1, UINT32_MAX}) {
+  for (uint32_t rate : {0u, kDpRbrKhz - 1, kDpHbr2Khz + 1, kDpHbr3Khz + 1, UINT32_MAX}) {
     CHECK(lookupDpQmpPhy(kDpHbr2Khz, {1, 0}, settings));
+    CHECK(lookupDpQmpPhy(kDpHbr3Khz, {1, 0}, settings));
     CHECK(!lookupDpQmpPhy(rate, {0, 0}, settings));
     CHECK(!settings.rate && !settings.swing && !settings.preemphasis);
   }

@@ -213,7 +213,7 @@ struct Fake {
     gets.push_back(resource);
     readyAt[i] = us + 500;
     if (resource == DpResource::LinkClocks) {
-      CHECK(hz == 162000000 || hz == 270000000 || hz == 540000000);
+      CHECK(hz == 162000000 || hz == 270000000 || hz == 540000000 || hz == 810000000);
       CHECK(regs[kPhy + 0x18] != 2 && us >= phyAt);
       activeHz = hz;
     } else CHECK(!hz);
@@ -484,7 +484,7 @@ struct Fake {
       const unsigned pattern = dpcd[0x102] & 0xf;
       const unsigned lanes = dpcd[0x101] & 0x1f;
       const bool cr = pattern == 1;
-      const bool recovery = !(forceFallback && activeHz == 540000000) &&
+      const bool recovery = !(forceFallback && activeHz >= 540000000) &&
                             (!requireAdjust || (dpcd[0x103] & 3));
       const bool eq = !cr && (!forceFallback || (activeHz == 162000000 && lanes == 2));
       const uint8_t lane = recovery ? (eq ? 7 : 1) : 0;
@@ -545,14 +545,14 @@ void testRoutes()
 
       const auto trained = engine.train();
       CHECK(trained.status == DpTrainStatus::Trained && trained.attempts == 1);
-      CHECK(trained.link.rateKhz == 540000 && trained.link.lanes == (four ? 4u : 2u));
+      CHECK(trained.link.rateKhz == 810000 && trained.link.lanes == (four ? 4u : 2u));
       CHECK(f.regs[kPhy + 0x18] == (four ? 0x7du : reversed ? 0x6du : 0x75u));
-      CHECK(f.regs[kPhy + 0x70] == 2 && f.regs[kLane] == 0xe4);
+      CHECK(f.regs[kPhy + 0x70] == 0 && f.regs[kLane] == 0xe4);
       CHECK(f.regs[kConfig] == (four ? 0x4177u : 0x4157u));
       CHECK(f.regs[kMain] == 0x2000001 && f.regs[kState] == 0 && f.dpcd[0x102] == 0);
       CHECK(f.states == (std::vector<uint32_t>{1, pin == 5 ? 8u : pin == 6 ? 2u : 4u}));
       DpQmpPhySettings settings;
-      CHECK(lookupDpQmpPhy(kDpHbr2Khz, {1, 1}, settings));
+      CHECK(lookupDpQmpPhy(kDpHbr3Khz, {1, 1}, settings));
       for (uint64_t bank : {kTxA, kTxB}) {
         CHECK(f.regs[bank + 0x14] == (settings.swing | 0x20u));
         CHECK(f.regs[bank + 0x0c] == (settings.preemphasis | 0x20u));
@@ -657,9 +657,10 @@ void testFallback()
   DpAuxEngine engine(2, combo);
   CHECK(engine.hpd(event(3, true)));
   const auto trained = engine.train();
-  CHECK(trained.status == DpTrainStatus::Trained && trained.attempts == 6);
+  CHECK(trained.status == DpTrainStatus::Trained && trained.attempts == 8);
   const std::vector<std::pair<uint32_t, unsigned>> expected{
-    {540000000, 4}, {270000000, 4}, {162000000, 4}, {540000000, 2}, {270000000, 2}, {162000000, 2},
+    {810000000, 4}, {540000000, 4}, {270000000, 4}, {162000000, 4},
+    {810000000, 2}, {540000000, 2}, {270000000, 2}, {162000000, 2},
   };
   CHECK(f.links == expected && trained.link.rateKhz == 162000 && trained.link.lanes == 2);
   CHECK(f.regs[kPhy + 0x18] == 0x6d && f.regs[kPhy + 0x70] == 1);
@@ -880,6 +881,7 @@ void testTrainingDsc()
   did[127] = uint8_t(0 - sum);
   f.edid[126] = 1;
   sealEdid(f.edid.data());
+  f.dpcd[0x001] = 0x14; // HBR2 sink: 5K60 needs DSC over 4 lanes.
   f.dpcd[0x090] = 1;
   const uint8_t dscCaps[] = {1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
   for (size_t i = 0; i < sizeof dscCaps; ++i) f.dpcd[0x060 + i] = dscCaps[i];
@@ -917,6 +919,51 @@ void testTrainingDsc()
   CHECK(f.dpcd[0x160] == 0 && f.dpcd[0x120] == 0);
   CHECK(engine2.close());
   checkUsbRestored(f, combo2);
+}
+
+// (c) HBR3 -> HBR2 step-down on a 2-lane dock enables DSC on a 4K DSC monitor and promotes 3840x2160@60 DSC to modes[0].
+void testHbr3ToHbr2DscStepDown()
+{
+  Fake f;
+  prepareEdid(f, 1);
+  // Preferred DTD: 4K60 CVT-RB (533,250 kHz, fits 2-lane HBR3 uncompressed, needs DSC on 2-lane HBR2).
+  // Second DTD: 2560x1440@60 CVT-RB (241,500 kHz, fits 2-lane HBR2 uncompressed).
+  const uint8_t uhdRb[] = {0x4d, 0xd0, 0x00, 0xa0, 0xf0, 0x70, 0x3e, 0x80, 0x30, 0x20, 0x35, 0x00, 0, 0, 0, 0, 0, 0x1a};
+  const uint8_t qhdRb[] = {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0, 0, 0, 0, 0, 0x1a};
+  std::copy(std::begin(uhdRb), std::end(uhdRb), f.edid.begin() + 54);
+  std::copy(std::begin(qhdRb), std::end(qhdRb), f.edid.begin() + 72);
+  sealEdid(f.edid.data());
+  f.dpcd[0x000] = 0x14;
+  f.dpcd[0x001] = 0x1e; // sink advertises HBR3
+  f.dpcd[0x090] = 1;    // FEC capable
+  const uint8_t dscCaps[] = {1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  for (size_t i = 0; i < sizeof dscCaps; ++i) f.dpcd[0x060 + i] = dscCaps[i];
+  f.dpcd[0x280] = 1;
+  // Simulate a 2-lane dock/cable where HBR3 fails CR/EQ, forcing step-down to HBR2.
+  f.trainingStatus.assign(6, {0, 0, 0, 0, 1});
+  f.trainingStatus.push_back({0x11});
+  f.trainingStatus.push_back({0x77, 0, 1});
+  // Second train (DSC 4K60) tries HBR2 2-lane first and locks immediately.
+  f.trainingStatus.push_back({0x11});
+  f.trainingStatus.push_back({0x77, 0, 1});
+
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  DpTrainingHpd hpd;
+  const auto plug = event(4, false); // Pin D: 2 DP lanes + USB 3.0
+  const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+  DpDiscovery result;
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+  CHECK(result.training.link.rateKhz == kDpHbr2Khz && result.training.link.lanes == 2);
+  CHECK(result.chosenMode == 0 && result.modes.preferred == 0 && result.modes.count == 2);
+  CHECK(result.modes.modes[0].dsc && result.modes.modes[0].horizontal.active == 3840 &&
+        result.modes.modes[0].vertical.active == 2160 && result.modes.modes[0].pixelHz == 533250000);
+  CHECK(!result.modes.modes[1].dsc && result.modes.modes[1].horizontal.active == 2560 &&
+        result.modes.modes[1].vertical.active == 1440);
+  CHECK(result.dscConfig.slices != 0 && f.dpcd[0x120] == 1);
+  CHECK(engine.sendVideo(true) && f.dpcd[0x160] == 1);
+  CHECK(engine.close());
+  checkUsbRestored(f, combo);
 }
 
 void testTrainingFailures()
@@ -1086,7 +1133,7 @@ void testTrainingFallback()
   prepareEdid(f, 1);
   // The first attempt raises swing before failing five polls at that level.
   f.trainingStatus.assign(6, {0, 0, 0, 0, 1});
-  f.trainingStatus.resize(16); // Five more failed polls at each remaining four-lane rate.
+  f.trainingStatus.resize(21); // Five more failed polls at each remaining four-lane rate (HBR, HBR2, HBR3).
   f.trainingStatus.push_back({0x11});
   f.trainingStatus.push_back({0x77, 0, 1});
   DpComboPhy combo(f.ops());
@@ -1095,11 +1142,11 @@ void testTrainingFallback()
   const auto plug = event(3, true);
   DpDiscovery result;
   CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-  CHECK(result.training.attempts == 4 && result.training.link.lanes == 2 && result.training.link.rateKhz == 270000);
+  CHECK(result.training.attempts == 5 && result.training.link.lanes == 2 && result.training.link.rateKhz == 270000);
   CHECK(f.links == (std::vector<std::pair<uint32_t, unsigned>>{
-    {162000000, 4}, {270000000, 4}, {540000000, 4}, {270000000, 2},
+    {162000000, 4}, {270000000, 4}, {540000000, 4}, {810000000, 4}, {270000000, 2},
   }));
-  CHECK(f.statusReads == 18 && f.trainingStatus.empty() && f.dpcd[0x103] == 0);
+  CHECK(f.statusReads == 23 && f.trainingStatus.empty() && f.dpcd[0x103] == 0);
   for (const auto &req : f.requests)
     if (!req.read && req.address == 0x102 && req.payload[0] == 0x21)
       CHECK(std::all_of(req.payload.begin() + 1, req.payload.end(), [](uint8_t drive) { return drive == 0; }));
@@ -1835,12 +1882,12 @@ void directDp(unsigned pin, bool flip)
   CHECK(!port.usb3(true));   // the display has all lanes; high speed needs none of them
   port.connect(594000000);
   port.wire.dpcd[0x202] = port.wire.dpcd[0x203] = port.wire.dpcd[0x204] = 0;
-  port.wire.trainingStatus.assign(5, {}); // Fail HBR2 clock recovery, then accept HBR at four lanes.
+  port.wire.trainingStatus.assign(10, {}); // Fail HBR2 and HBR3 clock recovery, then accept HBR at four lanes.
   port.wire.holdIdle = true;
   CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Ignored && port.display.scanout.owned());
   port.charging.now += 200;
   CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
-  CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.owned());
+  CHECK(port.discovery.training.attempts == 3 && !port.display.scanout.owned());
   port.connect(148500000);
   CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
   port.retired();
@@ -2788,6 +2835,7 @@ int main()
   testDefaultOff();
   testTrainingDiscovery();
   testTrainingDsc();
+  testHbr3ToHbr2DscStepDown();
   testTrainingFailures();
   testSinkCapsRetry();
   testTrainingFallback();
