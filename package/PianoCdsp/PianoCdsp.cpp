@@ -67,9 +67,15 @@ extern "C" {
 
 class PianoCdsp : public IOService {
     OSDeclareDefaultStructors(PianoCdsp)
-    IOLock *powerLock = nullptr;
+    friend struct PianoCdspPower;
+    PianoCdspPower power;
+    void queuePower(uint64_t at) {
+        if (at) thread_call_enter_delayed(powerCall, at);
+        else thread_call_enter(powerCall);
+    }
+    void rejected(IOReturn result, bool retry);
+    void expired();
     thread_call_t powerCall = nullptr;
-    uint64_t powerDeadline = 0;
     bool resume = false;
     static void powerAck(void *, void *);
 public:
@@ -1628,11 +1634,9 @@ bool PianoCdsp::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     setProperty("piano-cdsp", gKnobs.enabled, 32);
-    powerLock = IOLockAlloc();
-    if (!powerLock) return false;
     powerCall = thread_call_allocate_with_options(powerAck, this, THREAD_CALL_PRIORITY_KERNEL_HIGH,
                                                   THREAD_CALL_OPTIONS_ONCE);
-    if (!powerCall) {IOLockFree(powerLock); powerLock = nullptr; return false;}
+    if (!powerCall) return false;
     piano_cdsp_start();
     static struct sysctl_oid stateOid;
     pianoobserve::registerReadOnly(stateOid, "piano_cdsp_state", 0, sysctlCdspState);
@@ -1644,59 +1648,68 @@ bool PianoCdsp::start(IOService *provider)
 void PianoCdsp::stop(IOService *provider)
 {
     const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
-    // Close submission before draining. PMstop synchronizes setPowerState,
-    // but no power method (including an ack) may run after PMstop returns.
-    IOLockLock(powerLock);
     __atomic_store_n(&gServiceStopping, true, __ATOMIC_RELEASE);
-    IOLockUnlock(powerLock);
     __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
     wake(kEvStop);
-    // A running call finishes its own bounded wait. If still queued, take
-    // over that same deadline and acknowledgement. Neither path runs RPMh.
-    if (thread_call_cancel_wait(powerCall)) powerAck(this, nullptr);
-    PMstop();
-    thread_call_free(powerCall);
-    powerCall = nullptr;
-    IOLockFree(powerLock);
-    powerLock = nullptr;
+
+    // PMstop can spend 15 s waiting on an already dispatched driver call.
+    // Transfer a reference to the last ONCE invocation, including when the
+    // ack is running. Both waits below spend the same absolute budget.
+    retain();
+    power.close(deadline, *this);
+    if (!power.draining.waitUntil(deadline, kStopClock))
+        say("stop: PM teardown still running on retained service");
     if (!gThreadRunning.waitUntil(deadline, kStopClock))
         say("stop: worker deadline expired after %u ms, static cleanup retains any pending DDR withdrawal",
             PianoCdspStopWait::budgetMs);
     IOService::stop(provider);
 }
 
-// IOPM serializes changes. A separate waiter covers the entire stop, even
-// when the worker is still in PAS or QMP. Completion never calls back twice.
+void PianoCdsp::rejected(IOReturn result, bool retry)
+{
+    say("suspend: acknowledgement rejected (0x%x), %s", static_cast<unsigned>(result),
+        retry ? "pending retry" : "closing PM with acknowledgement unaccepted");
+}
+
+void PianoCdsp::expired()
+{
+    say("suspend: deadline expired, acknowledgement queued with cleanup and any DDR withdrawal still owned");
+}
+
 void PianoCdsp::powerAck(void *context, void *)
 {
     auto *service = static_cast<PianoCdsp *>(context);
-    const bool done = gActive.acknowledge(service->powerDeadline, kStopClock, *service);
-    if (!done) say("suspend: %u ms deadline expired, acknowledged with cleanup and any DDR withdrawal still owned",
-                   PianoCdspStopWait::budgetMs);
+    if (!service->power.run(gActive, kStopClock, *service)) return;
+    service->PMstop();
+    thread_call_free(service->powerCall);
+    kStopClock.finish(service->power.draining);
+    service->release();
 }
 
 IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
 {
-    if (__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) return kIOPMAckImplied;
-    if (state == pianopower::kOn) {
-        if (resume) {
-            resume = false;
-            gActive.requestRestart();
-            wake(kEvRestart);
-        }
-        return kIOPMAckImplied;
-    }
+    // PMstop's timeout is not a lifetime barrier. Pin even a call paused
+    // between the stopping check and submission. Closing rejects it without
+    // touching the retired thread call.
+    retain();
+    IOReturn result = kIOPMAckImplied;
     const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
-    IOLockLock(powerLock);
-    resume = !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE) && gActive.suspend();
-    if (resume) {
-        powerDeadline = deadline;
-        __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
-        wake(kEvStop);
-        thread_call_enter(powerCall);
+    if (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
+        if (state == pianopower::kOn) {
+            power.resumed();
+            if (resume) {
+                resume = false;
+                gActive.requestRestart();
+                wake(kEvRestart);
+            }
+        } else if ((resume = gActive.suspend())) {
+            __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+            wake(kEvStop);
+            if (power.submit(deadline, *this)) result = PianoCdspStopWait::estimateUs;
+        }
     }
-    IOLockUnlock(powerLock);
-    return resume ? PianoCdspStopWait::estimateUs : kIOPMAckImplied;
+    release();
+    return result;
 }
 
 OSDefineMetaClassAndStructors(PianoCdsp, IOService)
