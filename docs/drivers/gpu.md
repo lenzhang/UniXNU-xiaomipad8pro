@@ -174,6 +174,7 @@ are built and staged as a pair. The offline handshake runs in
 | 21 BoSetPurgeable | Sets the purgeable state of an eligible owned BO. |
 | 22 GetTransientInfo | No input; a 24-byte reply with the ring-wide overlap budget, the ring-wide in-flight transient charge, the connection's job slots and the memory pressure. |
 | 23 SubmitJob | One variable-length record: a 48-byte header, up to 128 executable IBs (24 bytes each), up to 60 tagged access entries for surface-write fences (24 bytes each) and up to the queried pin ceiling (16,384) of 64-bit BO handles, at most 135,632 bytes. The header carries the job's transient charge against the overlap budget. A record of up to 4,088 bytes travels in band; a larger one out of line. The kernel copies each part once. |
+| 26 ComputeHold | Optional, outside the ABI version (a kernel without it answers `kIOReturnUnsupported`). An 8-byte `{mhz_or_level, hold_ms}` and no reply: the connection holds the GPU at a clock floor, awake and with GX powered, for at most 10 s per call. See "GPU compute hold" below. |
 
 `sysctl machdep.piano_adreno_submit_retry` (read-only) counts the kernel's Busy and retry answers to submissions since boot, one per
 answer, by reason: `transient` (the shared transient budget is over), `ring` (no ring room), `slot` (no job slot for the range),
@@ -997,3 +998,71 @@ The meter line's `lk` gains a fifth figure: connection / Ring / Memory / VM tabl
 
 Scenes: idle desktop 60 s, a Maps pan, a window drag. Then a 15 min mixed run with camera, Wi-Fi and GPU: the SMMU fault counters
 (`smmu_cb0_watchdog_faults`, `smmu_cb0_irqs` above) must stay at 0.
+
+#### GPU compute hold (W-396, 2026-12-30)
+
+- **Why.** A program that computes on the GPU in bursts (an inference engine: a few hundred microseconds to a few milliseconds of
+  work, then gaps of the same order up to tens of milliseconds) is no load the governor or the idle states see. Measured on the
+  tablet, the same 64 MiB compute job: 33.9 GB/s submitted back to back, 26.9 after 1 ms of idle, 18.2 after 5 ms, 9.6 after 30 ms
+  and 2.7 after 200 ms. The windows are mostly idle, so the clock is at the floor; GX collapses 300 us after each burst (IFPC);
+  the 100 ms P1 slumber takes the whole GPU down. The kernel's own boost (`adreno830_dcvs_boost`, at most 5 s, the clock alone)
+  has no entry for a process and keeps the GPU out of neither idle state.
+- **The method.** `NativeAdrenoMethodComputeHold = 26` (`NativeAdrenoABI.h`), optional as PerfCounters (24) and BoBind (25) are:
+  `NativeAdrenoAbiVersion` stays 6, and a kernel without the method answers `kIOReturnUnsupported` (the client then computes
+  without the hold). Any connection of the accelerator may call it (`IOServiceMatching("AGXAccelerator")`, open type `0x64147`):
+  a process needs no root and no sysctl, and it may open a connection of its own beside its Metal ones. Structure input
+  `NativeAdrenoAbiComputeHold {uint32_t mhz_or_level; uint32_t hold_ms;}` (8 bytes), no output, no scalars; selector 26 directly
+  or through the NTNL tunnel.
+  - `mhz_or_level`: 0 gives the lease back now; 1..16 is a GMU level (one beyond this bin's table: its top); above 16 a floor
+    in MHz, the lowest level at or above it (above every level: the top, so 1100 asks for the top of any bin).
+  - `hold_ms`: 0 gives the lease back now; else the lease's length from this call, at most 10000. A longer one is refused
+    (`kIOReturnBadArgument`), not shortened: a client that asked for more than it gets would renew too late.
+  - A call replaces the connection's lease (its floor and its end). The client renews every few seconds while it computes.
+  - Answers: success; `kIOReturnBadArgument` (a record of another size, an output, `hold_ms` above 10000);
+    `kIOReturnNoResources` (16 other connections hold a lease now); `kIOReturnNotReady` (the governor has not started);
+    `kIOReturnAborted` (the connection is closing); `kIOReturnUnsupported` (a hand-off connection, or an older kernel).
+- **Lifetime.** The lease is the connection's. It ends when its time is over, at a call with a zero, and when the connection
+  closes: `clientClose` gives it back, so a process that exits or is killed holds nothing afterwards. Of several connections'
+  leases the highest floor counts, each until its own end.
+- **What a lease does** (`A830ComputeHold.h`; the leases live in `A830PowerState`, under its mutex for writers and lock-free for
+  the service thread):
+  - *The clock.* `A830Dcvs::wanted` raises its level to the lease's before it clamps to `ceiling()`, as a boost does. Every
+    ceiling still wins: the knob, the thermal loop, the guard, PianoThermal's and the battery's external slots, Low Power Mode.
+    The service thread is woken by the call and again at the lease's end, where the clock falls back. A fixed level
+    (`pagani-gpu-dcvs=0`) stays fixed.
+  - *No slumber.* `A830PowerState::tick` enters no slumber while a lease applies (the P1 time, the run-time switch, the screen
+    rule and the dark mode alike), and counts the quiet time again from the lease's end. A GPU asleep when the lease is taken is
+    woken in the call (`A830WakeExplicit`), as a submission would wake it. The active-idle vote below the demand floor and the
+    host's idle votes (`ops_.idleTick`) stay away for the lease.
+  - *GX.* With IFPC the power state machine holds one OOB_GPU reference for however many leases there are, taken in the first
+    call and given back with the last lease or at its end. A GMU that refuses it is asked again by the next call, not on every
+    tick; the lease then holds the clock and the slumber only.
+  - A lease is not an activity reference (`acquire()`), so no transition waits for one. A slumber entry gives the OOB_GPU
+    reference back before its S2 (S3 could not reach the idle level under it); a recovery forgets it (the GMU restart drops every
+    reference) and the lease takes a new one when the GPU is back.
+- **System sleep.** A lease is not in force while the suspend gate is shut or the board's sleep marker is set: `suspend()` goes
+  down with its usual sequence and never answers Busy for a lease, and without the gate (`piano-gpu-suspend=0`) `systemSleep()`
+  gives the reference back before the system sleeps. No call wakes a GPU behind the shut gate. The kernel clock does not run
+  during the sleep, so what was left of a lease applies again after the wake: the service thread restores the floor and, once
+  the GPU is up, the reference. A GPU the resume left asleep comes up with the next call or the first submission.
+- **The line.** `sysctl machdep.piano_gpu_compute_hold` (read-only, any user; reads no register and takes no lock):
+  `status` (0, or -1 before the governor runs), `leases` (connections holding now), `level` and `mhz` (the highest floor asked
+  for, before the ceilings), `remaining_ms` (until the last lease ends), `in_force` (0 while the system sleeps), `oob` (the
+  OOB_GPU reference is held), then since boot `sets` (leases taken or renewed), `releases`, `refused` (the table was full),
+  `wakes` (slumbers a call ended), `oob_takes` and `oob_failures`. `level` and `mhz` are what was asked for: the level the
+  governor votes is that or the ceiling below it (the status row's clock).
+- **Cost of holding.** While a lease applies the GPU draws what it draws at that floor with GX on and nothing voted down: a
+  client that stops computing should give the lease back (a zero) and not wait for its end.
+- **Host tests**: `test_a830hold`, in both passes (the upstream one and `--macos`): the lease table (the highest of several, a
+  slot back at its end, 16 owners), the arguments, the floor under the knob, guard, external and thermal ceilings, a close and a
+  zero at the next tick, a 10 s lease back at 10 s on the tick the service thread asked for, no P1 slumber and the wake by the
+  call, a lease taken while the thread is on its way into the slumber, the OOB_GPU reference (one for many, back at the end,
+  before S2, forgotten by a recovery, a refusal not retried per tick); in the `--macos` pass also `suspend()` / `resume()`
+  during a lease (never Busy for it; 20 cycles with IFPC and P1), a lease that ended during the sleep, the sleep marker without
+  the gate, the active-idle vote and the host's idle votes.
+- **Not compiled here, not yet run on the tablet.** The IOKit wrapper's part (`NativeAdrenoPublish.cpp`: the table entry, the
+  call, the two releases) and the sysctl (`board/PianoA830.cpp`) are kernel-only and no host test builds them. On the tablet:
+  the bandwidth of the 64 MiB job at 1, 5, 30 and 200 ms gaps under a lease (the goal: 30 GB/s or more at 30 and 200 ms);
+  `oob 1` and a flat `machdep.piano_gpu_ifpc` entry count while a lease applies; a killed client's lease gone at once
+  (`leases 0`); a lid close and open during a lease (the sleep taken, `in_force` back to 1 after the wake); the temperature and
+  the thermal ceiling over a long hold.

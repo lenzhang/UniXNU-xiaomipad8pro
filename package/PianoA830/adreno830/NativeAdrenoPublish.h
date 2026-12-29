@@ -443,7 +443,7 @@ static inline const char *NativeAdrenoMethodName(uint32_t method)
     static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree",nullptr,"WaitFence","GetTimestamp","GetStatus",
                                       "SetMetadata","GetMetadata","CreateQueue","CloseQueue","BoCpuMap","BoCpuUnmap","GetDeviceInfo",
                                       "BoImport","SetPriority","Note",nullptr,"GetSurfaceGen","BoSetPurgeable",
-                                      "GetTransientInfo","SubmitJob","PerfCounters","BoBind"};
+                                      "GetTransientInfo","SubmitJob","PerfCounters","BoBind","ComputeHold"};
     return method<sizeof names/sizeof names[0]?names[method]:nullptr;
 }
 /* IOReturn.h's name of the codes the shell and its core answer, null for another. */

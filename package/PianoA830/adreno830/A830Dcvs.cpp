@@ -347,6 +347,31 @@ void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
     env_.wake(env_.context);
 }
 
+IOReturn A830Dcvs::computeHold(uint64_t owner,uint32_t mhzOrLevel,uint32_t holdMs)
+{
+    if(holdMs>A830ComputeHoldMaxMs)return kIOReturnBadArgument;
+    if(!mhzOrLevel || !holdMs) {releaseComputeHold(owner);return kIOReturnSuccess;}
+    /* A GMU level of a longer table than this bin's is its top; MHz above every level too (levelAtLeast). */
+    const uint8_t level=mhzOrLevel<=Adreno830LevelMax?min8(uint8_t(mhzOrLevel),table_.count)
+                                                     :levelAtLeast(mhzOrLevel>UINT32_MAX/1000u?UINT32_MAX:mhzOrLevel*1000u);
+    const IOReturn result=power_->setComputeHold(owner,level,holdMs);
+    /* The service thread votes the floor now and looks again when the lease ends (serviceTick). */
+    if(result==kIOReturnSuccess)env_.wake(env_.context);
+    return result;
+}
+
+void A830Dcvs::releaseComputeHold(uint64_t owner)
+{
+    /* The OOB_GPU reference went back in the call; the floor and the idle votes follow on the service thread, now. */
+    if(power_->releaseComputeHold(owner))env_.wake(env_.context);
+}
+
+void A830Dcvs::computeHoldState(A830ComputeHoldState *out) const
+{
+    power_->computeHoldState(out);
+    out->mhz=khz(min8(uint8_t(out->level),table_.count))/1000;
+}
+
 void A830Dcvs::noteUnderruns(uint32_t total)
 {
 #ifdef ADRENO830_MACOS
@@ -422,9 +447,13 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
+    /* A compute hold in force (A830ComputeHold.h): its floor is in wanted(); here it counts as work for the idle states below,
+     * which see none between a client's bursts. Only while the GPU is up: a lease does not keep an idle vote of a GPU asleep. */
+    uint64_t holdUntil=0;
+    const bool held=active && power_->computeHoldLevel(now,&holdUntil)!=0;
 #ifdef ADRENO830_MACOS
     if(activeIdleFloor_) {
-        if(!active || power_->holders() || power_->inFlight())activeIdleQuietSince_=0;
+        if(!active || held || power_->holders() || power_->inFlight())activeIdleQuietSince_=0;
         else if(!activeIdleQuietSince_)activeIdleQuietSince_=env_.nowNs(env_.context);
     }
 #endif
@@ -472,6 +501,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         lookAt(touchUntil_);
         lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         lookAt(__atomic_load_n(&boostCapUntilNs_,__ATOMIC_ACQUIRE));
+        if(held)lookAt(holdUntil);   /* the first lease's end: the floor falls back, the idle states count again */
 #ifdef ADRENO830_MACOS
         if(activeIdleQuietSince_ && activeIdleFloor_) {
             const uint64_t quietSince=power_->lastActivityNs();
@@ -517,7 +547,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     uint64_t idleNext=0;
     if(ops_.idleTick) {
         const A830PowerPhase phase=power_->phase();
-        const bool quiet=(phase==A830PowerActive || phase==A830PowerSlumber) && !power_->inFlight() && !power_->holders();
+        const bool quiet=(phase==A830PowerActive || phase==A830PowerSlumber) && !power_->inFlight() && !power_->holders() && !held;
         if(ops_.noteLevel) {
             const bool active=phase==A830PowerActive;
             ops_.noteLevel(ops_.context,active?power_->votedLevel():uint8_t(0),active?workBandwidth():0u);
@@ -650,6 +680,8 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
     uint8_t level=idleMin?1:asked();
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
+    /* A compute hold's floor (A830ComputeHold.h): a floor as the boosts are, so every ceiling below still wins. */
+    if(const uint8_t hold=power_->computeHoldLevel(now))level=max8(level,min8(hold,table_.count));
     /* Clamp against one snapshot so a concurrent release cannot raise the request. */
     return min8(level,ceiling());
 }
@@ -1093,6 +1125,26 @@ extern "C" int adreno830_dcvs_boost_capped(uint32_t mhz_or_level,uint32_t hold_m
     if(mhz_or_level && mhz_or_level<=Adreno830LevelMax)khz=dcvs->khz(uint8_t(mhz_or_level));
     else if(mhz_or_level)khz=mhz_or_level*1000u;
     dcvs->requestBoost(khz,hold_ms,cap_mhz*1000u);
+    return 0;
+}
+
+extern "C" IOReturn adreno830_compute_hold(uint64_t owner,uint32_t mhz_or_level,uint32_t hold_ms)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    return dcvs?dcvs->computeHold(owner,mhz_or_level,hold_ms):kIOReturnNotReady;
+}
+
+extern "C" void adreno830_compute_hold_release(uint64_t owner)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->releaseComputeHold(owner);
+}
+
+extern "C" int adreno830_compute_hold_state(A830ComputeHoldState *out)
+{
+    *out={};
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    dcvs->computeHoldState(out);
     return 0;
 }
 

@@ -1801,6 +1801,34 @@ void registerGpuPerfctr()
   oid.oid_descr="GPU performance counters programmed for clients: groups, connections, references, select writes, re-applications";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+// machdep.piano_gpu_compute_hold (W-396, read-only): the GPU compute hold's leases (adreno830/A830ComputeHold.h, the connections'
+// NativeAdrenoMethodComputeHold): the connections holding now, the highest floor asked for and its clock, the time until the last
+// lease ends, whether a lease applies (not while the system sleeps) and whether the OOB_GPU reference that keeps GX up is held; since
+// boot the leases taken or renewed, given back and refused, the slumbers a lease ended, the references taken and those the GMU
+// refused. A copy of atomics: no register is read, no lock taken, the GPU is not woken.
+int sysctlGpuComputeHold(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  if(req->newptr)return EPERM;
+  // The state and the line live in the temporary (both together are close to the kext's 384-byte frame cap).
+  struct Scratch {A830ComputeHoldState state;char line[A830ComputeHoldLineBytes];};
+  PianoTemporary<Scratch> storage;
+  if(!storage)return ENOMEM;
+  auto &scratch=storage.get();
+  const int status=adreno830_compute_hold_state(&scratch.state);
+  auto &line=scratch.line;
+  const int n=A830ComputeHoldLine(line,sizeof line,status,scratch.state);   // fields: adreno830/A830ComputeHold.h
+  if(n<=0)return EIO;
+  return SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+}
+void registerGpuComputeHold()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="piano_gpu_compute_hold";oid.oid_handler=sysctlGpuComputeHold;oid.oid_fmt="A";
+  oid.oid_descr="GPU compute hold: connections holding, floor, time left, in force, OOB_GPU held; leases, releases, refusals, wakes";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+}
 // machdep.piano_gpu_memory_limit_mib (W-393; anyone reads, root writes): the limit of the memory the connections' buffers and imports
 // may hold wired together (NativeAdrenoGpuBudget.h; "memory-limit-MiB" of machdep.piano_gpu_places). The default follows from the memory.
 // A write takes whole MiB from 4096 up to 2 GiB below the memory and answers EINVAL outside that; it lasts until the next boot. The
@@ -2544,7 +2572,8 @@ void resumeGpu()
 // qualification guard first (checkLease/tickR3b judge no staleness or expiry, the capped vote's lease cannot lapse, while marked);
 // kOn runs the guard's refresh (resumeAfter, the recorded entry time) before the marker clears - the wake route's early checks see
 // the marker, the first check after it a fresh heartbeat. With the gate, resume()'s refresh inside resumeGpu() consumed the sleep:
-// the marker adds nothing, one refresh per sleep. Only the enabled suspend's own work runs; nothing here blocks.
+// the marker adds nothing, one refresh per sleep. Only the enabled suspend's own work runs; nothing here blocks, but for the power
+// mutex when a GPU compute hold has GX up at that moment (W-396: systemSleep() gives its OOB_GPU reference back before the sleep).
 void systemSleepEnter()
 {
   A830PowerState *power = adreno830_power_state();
@@ -2861,6 +2890,7 @@ bool PianoA830::start(IOService *provider)
   registerGpuFrames();
   registerGpuCpTiming();   // the CP-side timing of every framed submission (on by default)
   registerGpuPerfctr();    // the client performance counters (read only)
+  registerGpuComputeHold();   // the connections' compute hold (W-396, read only)
   registerGpuTrace();      // the GPU's ring of the frame timeline (off by default)
   registerGpuLegacyBoard();
   // ext-inflight default 5 (2026-12-13): an installed boot admits five in-flight jobs per external range out of the box (the

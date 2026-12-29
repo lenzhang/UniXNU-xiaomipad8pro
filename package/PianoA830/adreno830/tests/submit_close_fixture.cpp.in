@@ -18,6 +18,8 @@
 /* NativeAdrenoPublish.cpp's weak default for the perf-counter release (under ADRENO830_MACOS) is not among the
  * extracted clientClose methods; its declaration is file-local there, so the fixture carries the same weak default. */
 extern "C" __attribute__((weak)) void adreno830_perfctr_release(uint64_t) {}
+/* The same for the compute hold's release (W-396; declared by A830ComputeHold.h there, defined by A830Dcvs.cpp). */
+extern "C" __attribute__((weak)) void adreno830_compute_hold_release(uint64_t) {}
 
 struct IOLock {
     std::mutex mutex;

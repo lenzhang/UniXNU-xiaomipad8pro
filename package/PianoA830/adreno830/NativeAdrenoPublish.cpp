@@ -511,6 +511,9 @@ extern "C" __attribute__((weak)) IOReturn adreno830_perfctr_call(uint64_t,const 
     return kIOReturnUnsupported;
 }
 extern "C" __attribute__((weak)) void adreno830_perfctr_release(uint64_t) {}
+/* GPU compute hold (A830Dcvs.cpp over A830PowerState, A830ComputeHold.h); without the DCVS the method is unsupported. */
+extern "C" __attribute__((weak)) IOReturn adreno830_compute_hold(uint64_t,uint32_t,uint32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak)) void adreno830_compute_hold_release(uint64_t) {}
 extern "C" __attribute__((weak)) IOReturn adreno830_smmu_discard(uint64_t) {return kIOReturnUnsupported;}
 #endif
 
@@ -987,6 +990,7 @@ class AGXDeviceUserClient : public AGXDeviceUserClientSuper {
         NativeAdrenoSubmitRefusal *refusal=nullptr,NativeAdrenoPinTable *pins=nullptr);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
     IOReturn perfCounters(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn computeHold(const void *input,size_t input_size,size_t output_size);
 public:
 #ifdef ADRENO830_MACOS
     uint64_t lastActivity() const {return __atomic_load_n(&last_activity_us_,__ATOMIC_RELAXED);}
@@ -1644,6 +1648,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     IOLockUnlock(g.lock);
     closeCore(NativeAdrenoClientCloseTimeoutUs);
     adreno830_perfctr_release(uint64_t(uintptr_t(this)));   /* the counters this connection reserved (a dying client too) */
+    adreno830_compute_hold_release(uint64_t(uintptr_t(this)));   /* and its compute hold: the GPU's floor and GX go back now */
     if(mailbox)mailbox->release();
     handoffClosed();
     terminate();
@@ -1747,6 +1752,7 @@ void AGXDeviceUserClient::free()
         closeCore(0);
     }
     adreno830_perfctr_release(uint64_t(uintptr_t(this)));
+    adreno830_compute_hold_release(uint64_t(uintptr_t(this)));
     if(box_ && !live_) {delete box_;box_=nullptr;}
     if(lock_) {IOLockFree(lock_);lock_=nullptr;}
     /* memory policy A1: after closeCore, so every BO gave back its own reference first */
@@ -2414,6 +2420,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         return kIOReturnUnsupported;
     }
     if(method==NativeAdrenoMethodPerfCounters)return perfCounters(input,input_size,output,output_size);
+    if(method==NativeAdrenoMethodComputeHold)return computeHold(input,input_size,output_size);
 #ifndef ADRENO830_MACOS
     if(method==NativeAdrenoMethodBoImport)return importBo(input,input_size,output,output_size);
     return runCore(this,method,input,input_size,output,output_size,nullptr,nullptr,record);
@@ -2472,6 +2479,21 @@ IOReturn AGXDeviceUserClient::perfCounters(const void *input,size_t input_size,v
     NativeAdrenoAbiPerfCountersReply reply;
     const IOReturn status=adreno830_perfctr_call(uint64_t(uintptr_t(this)),&closing_,&request,&reply);
     memcpy(output,&reply,sizeof reply);
+    return status;
+}
+/* NativeAdrenoMethodComputeHold (A830ComputeHold.h): connection level, outside the core's lock, as PerfCounters is. The lease is this
+ * connection's: clientClose gives it back (and free, for a connection freed without a close), so a client that exits or is killed
+ * holds nothing. The close sets closing_ before its release and this call looks at it after its own: a lease set while the close
+ * runs is given back by one of the two. May wait for the power mutex (a GPU asleep is woken here, as a submission wakes it). */
+IOReturn AGXDeviceUserClient::computeHold(const void *input,size_t input_size,size_t output_size)
+{
+    static_assert(uint32_t(NativeAdrenoAbiComputeHoldMaxMs)==uint32_t(A830ComputeHoldMaxMs),"the ABI's bound is the lease table's");
+    if(!input || input_size!=sizeof(NativeAdrenoAbiComputeHold) || output_size)return kIOReturnBadArgument;
+    if(closing())return NativeAdrenoReturnAborted;
+    NativeAdrenoAbiComputeHold request;
+    memcpy(&request,input,sizeof request);
+    const IOReturn status=adreno830_compute_hold(uint64_t(uintptr_t(this)),request.mhz_or_level,request.hold_ms);
+    if(closing())adreno830_compute_hold_release(uint64_t(uintptr_t(this)));
     return status;
 }
 IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArguments *arguments)
@@ -2566,9 +2588,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,0,0,sizeof(NativeAdrenoAbiTransientInfo)},
         {},   /* 23: SubmitJob, routed before the table (NativeAdrenoEntryRouteOf) */
         {&action,0,sizeof(NativeAdrenoAbiPerfCounters),0,sizeof(NativeAdrenoAbiPerfCountersReply)},
-        {&action,0,sizeof(NativeAdrenoAbiBoBind),0,0}};
-    static_assert(sizeof(table)/sizeof(table[0])==NativeAdrenoMethodBoBind && NativeAdrenoMethodSubmitJob==23,
-                  "SubmitJob's slot stays empty; the optional PerfCounters (24) and BoBind (25) end the table");
+        {&action,0,sizeof(NativeAdrenoAbiBoBind),0,0},
+        {&action,0,sizeof(NativeAdrenoAbiComputeHold),0,0}};
+    static_assert(sizeof(table)/sizeof(table[0])==NativeAdrenoMethodComputeHold && NativeAdrenoMethodSubmitJob==23,
+                  "SubmitJob's slot stays empty; the optional PerfCounters (24), BoBind (25) and ComputeHold (26) end the table");
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     if(!arguments)return kIOReturnBadArgument;

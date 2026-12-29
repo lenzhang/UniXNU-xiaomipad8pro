@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef A830_POWER_STATE_H
 #define A830_POWER_STATE_H
+#include "A830ComputeHold.h"
 #include "A830ExitTrace.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
@@ -27,7 +28,10 @@
  * reference is held and every submitted seqno has retired. Short register readers (DCVS busy counter, timer, watchdog)
  * use accessBegin/accessEnd, which never wake the GPU and never block; a transition waits for them to drain. Both use
  * an increment-then-check protocol against the phase (sequentially consistent), so a racing transition either sees the
- * reference or the holder sees the transition and backs off. */
+ * reference or the holder sees the transition and backs off.
+ * A compute hold (A830ComputeHold.h) is neither: its leases keep the GPU out of slumber and GX up, but they are no activity
+ * reference and no reader, so no transition waits for them: a slumber entry, a recovery and a system sleep take the hold's
+ * OOB_GPU reference back themselves. */
 
 /* Register windows of A830PowerIo (byte offsets: A830_GPU_REG_BYTE, A830_GMU_REG_BYTE, A830_RSCC_REG_BYTE,
  * A830_CX_MISC_REG_BYTE of A830Regs.h). */
@@ -285,10 +289,15 @@ public:
      * expiry while marked, and the capped vote's lease cannot lapse: exactly like a shut gate) and setPowerState(kOn) runs the
      * guard's refresh (qualificationResume, the resumeAfter hook) while the marker is still set, then clears it - so no thawed
      * DCVS/wake/HFI thread judges the sleep's time as run time. With the gate too, the gate's own refresh (resume(), the failed
-     * entry's reopen) consumes the sleep: the marker adds nothing, one refresh per sleep. Any thread. */
+     * entry's reopen) consumes the sleep: the marker adds nothing, one refresh per sleep. Any thread; thread context while a
+     * compute hold has GX (the board's power thread), for the mutex. */
     void systemSleep() {
         __atomic_store_n(&systemSleeping_,true,__ATOMIC_SEQ_CST);
         __atomic_store_n(&systemSleepAtNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
+        /* A compute hold is not in force while the marker is set (computeHoldLevel): its OOB_GPU goes back now, for without the
+         * gate nothing else would take it before the system sleeps, and GX would stay up for the whole sleep. The marker went
+         * first: syncComputeHold either sees it, or stored holdOob_ before this look. */
+        if(__atomic_load_n(&holdOob_,__ATOMIC_SEQ_CST)) {lock();dropComputeHoldOob();unlock();}
     }
     void systemWake() {
         if(!__atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST))return;
@@ -296,10 +305,35 @@ public:
         const uint64_t at=__atomic_exchange_n(&systemSleepAtNs_,0ull,__ATOMIC_ACQ_REL);
         if(qualificationResume_)qualificationResume_(qualificationResumeContext_,now,at && now>at?now-at:0);
         __atomic_store_n(&systemSleeping_,false,__ATOMIC_SEQ_CST);
+        /* A compute hold's lease that outlived the sleep is in force again: the service thread looks now, as after resume(). */
+        if(hold_.level(now))env_.wake(env_.context);
     }
     bool systemSleeping() const {return __atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST);}
 #endif
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
+
+    /* GPU compute hold (A830ComputeHold.h): `owner` (nonzero, one per connection) holds GMU level `level` (1 and up) as a floor for
+     * holdMs (1..A830ComputeHoldMaxMs) from now, in place of the lease it had. A GPU asleep in a slumber of the service thread's is
+     * woken here as a submission wakes it (A830WakeExplicit; a failed wake goes to the recovery, and the lease stands), and with
+     * IFPC the hold's one OOB_GPU reference is taken. kIOReturnBadArgument for an argument outside those ranges,
+     * kIOReturnNoResources when A830ComputeHoldLeases other owners hold a live lease. Thread context; takes the mutex. */
+    IOReturn setComputeHold(uint64_t owner,uint8_t level,uint32_t holdMs);
+    /* The owner's lease ends now; false: it had none (nothing done, no mutex). With the last lease the OOB_GPU reference goes back
+     * before this returns. Thread context; takes the mutex. */
+    bool releaseComputeHold(uint64_t owner);
+    /* The floor in force at `now`: the highest level of the live leases, 0 without one and while the system sleeps (the suspend
+     * gate shut or the board's marker set: a lease never keeps a sleeping system's GPU up; what is left of it applies again after the
+     * wake). *next: when the answer may change (the first live lease's end), 0 with the answer 0. Lock-free, any thread. */
+    uint8_t computeHoldLevel(uint64_t now,uint64_t *next=nullptr) const
+    {
+        if(next)*next=0;
+#ifdef ADRENO830_MACOS
+        if(__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST) || __atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST))return 0;
+#endif
+        return hold_.level(now,next);
+    }
+    /* machdep.piano_gpu_compute_hold: every field but mhz (the DCVS's table). Lock-free, any thread. */
+    void computeHoldState(A830ComputeHoldState *out) const;
 
     /* DCVS: the level of the next GMU start (HFI M9), and the start level after a submission/touch wake (boosts). */
     void setTarget(uint8_t level,uint8_t bus);
@@ -445,6 +479,15 @@ private:
 #ifdef ADRENO830_MACOS
     IOReturn suspendLocked(SuspendInfo *info);   /* UniXNU-piano: one attempt at the full slumber, mutex held */
 #endif
+    /* The compute hold's OOB_GPU reference follows what is in force (mutex held): taken while a lease applies, the GPU is up and
+     * IFPC would collapse GX; given back otherwise. dropComputeHoldOob: given back whatever the leases say (a transition's). */
+    void syncComputeHold(uint64_t now);
+    void dropComputeHoldOob();
+    bool computeHoldOobWanted(uint64_t now) const
+    {
+        return phase()==A830PowerActive && ifpcActive() && ops_.oobSet && ops_.oobClear &&
+               !__atomic_load_n(&holdOobFailed_,__ATOMIC_ACQUIRE) && computeHoldLevel(now);
+    }
     bool drain(uint32_t us);
     /* The state waiters look at (phase, holders, the suspend gate, the work in flight) changed: wake them. */
     void changed() const {if(__atomic_load_n(&waiters_,__ATOMIC_SEQ_CST))env_.wakeEvent(env_.context,&waiters_);}
@@ -506,6 +549,11 @@ private:
     bool ifpcSampled_=false;
     bool initialized_=false;
     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
+    /* the compute hold (A830ComputeHold.h): the leases; whether its OOB_GPU reference is held; a take the GMU refused (not tried
+     * again before the next lease call); the counters of A830ComputeHoldState */
+    A830ComputeHold hold_;
+    bool holdOob_=false,holdOobFailed_=false;
+    uint32_t holdSets_=0,holdReleases_=0,holdRefused_=0,holdWakes_=0,holdOobTakes_=0,holdOobFailures_=0;
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;
     uint64_t screenOffAt_=0;

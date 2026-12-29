@@ -66,6 +66,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     activeIdleVoted_=false;activeIdleRestore_=nullptr;activeIdleContext_=nullptr;
 #endif
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
+    hold_.reset();holdOob_=holdOobFailed_=false;
+    holdSets_=holdReleases_=holdRefused_=holdWakes_=holdOobTakes_=holdOobFailures_=0;
     qualificationCheck_=nullptr;qualificationContext_=nullptr;
     qualificationLimits_=0;
     qualificationLease_=0;
@@ -290,8 +292,16 @@ uint64_t A830PowerState::tick(uint64_t now)
     /* A seqno written since the last look is activity even if the writer did not stamp it (release()). */
     const uint32_t submitted=ops_.lastSubmitted(ops_.context);
     if(submitted!=seenSubmitted_) {seenSubmitted_=submitted;__atomic_store_n(&lastActivity_,now,__ATOMIC_RELEASE);}
+    /* The compute hold (A830ComputeHold.h): its OOB_GPU reference as the leases stand now (a lease that ended gives it back here),
+     * and no slumber of this thread's while one applies. The quiet time starts over when the last lease ends, as after work. */
+    uint64_t holdNext=0;
+    const bool held=computeHoldLevel(now,&holdNext)!=0;
+    if(computeHoldOobWanted(now)!=__atomic_load_n(&holdOob_,__ATOMIC_SEQ_CST)) {lock();syncComputeHold(now);unlock();}
     const bool quiet=!holders() && ops_.retired(ops_.context)==submitted;
-    if(!quiet) {idleSince_=0;return now+idleNs;}
+    if(!quiet || held) {
+        idleSince_=0;
+        return held && holdNext<now+idleNs?holdNext:now+idleNs;
+    }
     if(!idleSince_)idleSince_=now;
     const uint64_t last=lastActivityNs();
     const uint64_t since=last>idleSince_?last:idleSince_;
@@ -323,7 +333,11 @@ uint64_t A830PowerState::tick(uint64_t now)
      * stamped its activity later. The quiet time counts from that stamp; an unsigned now - from would wrap and slumber at once. */
     if(from>now || now-from<wait)return from+wait;
     screenEntering_=screen;
-    if(enterSlumber(mode)==kIOReturnSuccess && screen)++stats_.screenEntries;
+    /* A lease taken since the look above keeps the GPU up: its call holds the mutex, so the look under it is the last word. */
+    lock();
+    const IOReturn entered=computeHoldLevel(this->now())?kIOReturnBusy:enterLocked(mode,this->now());
+    unlock();
+    if(entered==kIOReturnSuccess && screen)++stats_.screenEntries;
     screenEntering_=false;
     return now+idleNs;
 }
@@ -367,6 +381,89 @@ void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
     __atomic_store_n(&votedBus_,bus,__ATOMIC_RELAXED);
 }
 
+/* ---- compute hold (A830ComputeHold.h) ---------------------------------------------------------------------------- */
+
+IOReturn A830PowerState::setComputeHold(uint64_t owner,uint8_t level,uint32_t holdMs)
+{
+    if(!initialized_)return kIOReturnNotReady;
+    if(!owner || !level || !holdMs || holdMs>A830ComputeHoldMaxMs)return kIOReturnBadArgument;
+    checkQualification();   /* as wake() does before its mutex */
+    lock();
+    uint64_t at=now();
+    const bool taken=hold_.set(owner,level,at+uint64_t(holdMs)*NsPerMs,at);
+    if(taken) {
+        __atomic_fetch_add(&holdSets_,1u,__ATOMIC_RELAXED);
+        __atomic_store_n(&holdOobFailed_,false,__ATOMIC_RELEASE);   /* a new lease asks the GMU again */
+        /* Asleep in a slumber of the service thread's (during the system's the lease is not in force): up now, as the first
+         * submission would find it, so that the hold starts with the lease and not with the work. A failed wake went to the
+         * recovery (fail); the lease stands for when the GPU is back. */
+        if(phase()==A830PowerSlumber && computeHoldLevel(at)) {
+            if(wakeLocked(A830WakeExplicit)==kIOReturnSuccess)__atomic_fetch_add(&holdWakes_,1u,__ATOMIC_RELAXED);
+            at=now();
+        }
+        syncComputeHold(at);
+    } else {
+        __atomic_fetch_add(&holdRefused_,1u,__ATOMIC_RELAXED);
+    }
+    unlock();
+    return taken?kIOReturnSuccess:kIOReturnNoResources;
+}
+
+bool A830PowerState::releaseComputeHold(uint64_t owner)
+{
+    /* Every connection's close asks: without a slot of this owner's there is nothing to serialize. */
+    if(!initialized_ || !owner || !hold_.has(owner))return false;
+    lock();
+    const bool released=hold_.release(owner);
+    if(released)__atomic_fetch_add(&holdReleases_,1u,__ATOMIC_RELAXED);
+    syncComputeHold(now());
+    unlock();
+    return released;
+}
+
+void A830PowerState::syncComputeHold(uint64_t now)
+{
+    /* Only an Active GPU has a GMU to ask, and the reference is held in no other phase: every way out of Active gave it back
+     * (enterLocked, beginRecovery) or forgot it with the GPU (markLost). */
+    if(phase()!=A830PowerActive)return;
+    const bool want=computeHoldOobWanted(now);
+    if(want==__atomic_load_n(&holdOob_,__ATOMIC_SEQ_CST))return;
+    if(!want) {dropComputeHoldOob();return;}
+    if(ops_.oobSet(ops_.context)!=kIOReturnSuccess) {
+        /* The GMU did not take it (A830Gmu recorded why): GX collapses between the bursts as without a hold. Not asked again on
+         * every tick: the next lease call does. */
+        __atomic_store_n(&holdOobFailed_,true,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&holdOobFailures_,1u,__ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&holdOob_,true,__ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&holdOobTakes_,1u,__ATOMIC_RELAXED);
+    /* systemSleep() sets its marker, then looks at holdOob_ without the mutex: stored above first, so one of the two sees the other. */
+    if(!computeHoldLevel(now))dropComputeHoldOob();
+}
+
+void A830PowerState::dropComputeHoldOob()
+{
+    if(__atomic_exchange_n(&holdOob_,false,__ATOMIC_SEQ_CST))ops_.oobClear(ops_.context);
+}
+
+void A830PowerState::computeHoldState(A830ComputeHoldState *out) const
+{
+    *out={};
+    const uint64_t at=now();
+    uint64_t last=0;
+    out->level=hold_.level(at,nullptr,&last,&out->leases);
+    out->remainingMs=last>at?uint32_t((last-at+NsPerMs-1)/NsPerMs):0;
+    out->inForce=computeHoldLevel(at)?1u:0u;
+    out->oob=__atomic_load_n(&holdOob_,__ATOMIC_SEQ_CST)?1u:0u;
+    out->sets=__atomic_load_n(&holdSets_,__ATOMIC_RELAXED);
+    out->releases=__atomic_load_n(&holdReleases_,__ATOMIC_RELAXED);
+    out->refused=__atomic_load_n(&holdRefused_,__ATOMIC_RELAXED);
+    out->wakes=__atomic_load_n(&holdWakes_,__ATOMIC_RELAXED);
+    out->oobTakes=__atomic_load_n(&holdOobTakes_,__ATOMIC_RELAXED);
+    out->oobFailures=__atomic_load_n(&holdOobFailures_,__ATOMIC_RELAXED);
+}
+
 /* ---- slumber (4.17 P1: S1..S10) ---------------------------------------------------------------------------------- */
 
 bool A830PowerState::poll(uint8_t window,uint32_t offset,uint32_t mask,uint32_t value,uint32_t timeoutUs,uint32_t stepUs)
@@ -388,6 +485,7 @@ void A830PowerState::fail(uint16_t step,IOReturn result,uint8_t cause)
 #endif
     /* The GPU is in an unknown state: nobody may use it until the recovery has run (or for good without one). */
     setPhase(sink_?A830PowerRecovering:A830PowerLost);
+    __atomic_store_n(&holdOob_,false,__ATOMIC_SEQ_CST);   /* a compute hold's OOB_GPU: as beginRecovery forgets it */
     if(sink_)sink_(sinkContext_,cause,uint64_t(step)<<32|uint32_t(result));
 }
 
@@ -402,6 +500,10 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
         setPhase(A830PowerActive);
         return kIOReturnBusy;
     }
+    /* A compute hold's OOB_GPU reference would keep the GMU from its idle level (S3): it goes back for every entry, the system
+     * suspend's too, which therefore never waits for a lease. After an entry that gives up the service thread takes it again
+     * (syncComputeHold). */
+    dropComputeHoldOob();
     const uint64_t begin=env_.nowNs(env_.context);
     /* S2: GX up under OOB_GPU; give up if an enabled interrupt is pending or the GPU is still busy. */
     IOReturn result=ops_.oobSet(ops_.context);
@@ -740,6 +842,9 @@ IOReturn A830PowerState::resume(bool wakeNow,uint32_t *wakeUs)
         /* Left asleep: the quiet time counts from now (the first submission wakes it). */
         __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
     }
+    /* A compute hold's lease that outlived the sleep is in force again: the service thread looks now (its floor, and its OOB_GPU
+     * once the GPU is up; left asleep: with the next wake). No GMU request is made here, in the system's wake. */
+    if(hold_.level(now()))env_.wake(env_.context);
     unlock();
     return result;
 }
@@ -756,6 +861,10 @@ void A830PowerState::publishSlumber(uint64_t now)
 IOReturn A830PowerState::beginRecovery()
 {
     setPhase(A830PowerRecovering);
+    /* A compute hold's OOB_GPU reference is forgotten, not given back: the GMU may be the fault, and no register is written for it
+     * here. A830Gmu forgets its references with every force-off and every start, the only ways from here back to Active; a lease
+     * still live takes a new one then (syncComputeHold). */
+    __atomic_store_n(&holdOob_,false,__ATOMIC_SEQ_CST);
     /* A caller with an unfinished MMIO/table operation still owns access. */
     return drain(config_.drainUs)?kIOReturnSuccess:kIOReturnTimeout;
 }
@@ -787,7 +896,12 @@ void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)
     setPhase(A830PowerActive);
 }
 
-void A830PowerState::markLost() {setPhase(A830PowerLost);}
+void A830PowerState::markLost()
+{
+    setPhase(A830PowerLost);
+    /* No GMU to give a compute hold's OOB_GPU reference back to: forgotten, as A830Gmu forgets it at its next start. */
+    __atomic_store_n(&holdOob_,false,__ATOMIC_SEQ_CST);
+}
 
 /* ---- kernel services ---------------------------------------------------------------------------------------------- */
 

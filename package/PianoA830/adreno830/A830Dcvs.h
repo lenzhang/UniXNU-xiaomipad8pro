@@ -27,6 +27,7 @@
  *       thread; the work starts again at twice what the last asked for, at 700 MHz or more;
  *   touch boost: a new touch (PaganiInput's pagani_input_touch_events) -> at least 525 MHz until 300 ms after the last;
  *   requestBoost: a floor and a cap of the caller's for its hold;
+ *   compute hold: a floor of a connection's for its lease (A830ComputeHold.h), which also keeps the GPU out of its idle states;
  *   ceiling: pagani-gpu-dcvs-max (734 MHz while ACD is off; with ACD on and no explicit maximum, the table top) and the
  *       thermal ceiling below.
  * Thermal ceiling of the design profile (4.16, 2026-10-30): a closed loop around a target temperature instead of step caps.
@@ -230,6 +231,12 @@ public:
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
     void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
+    /* GPU compute hold (A830ComputeHold.h, adreno830_compute_hold): the owner's lease in this table's levels, kept by
+     * A830PowerState; wanted() takes the floor from there, under every ceiling. A fixed level (no governor) stays fixed: the lease
+     * then holds the GPU awake and GX up only. Thread context (the power mutex); both wake the service thread. */
+    IOReturn computeHold(uint64_t owner,uint32_t mhzOrLevel,uint32_t holdMs);
+    void releaseComputeHold(uint64_t owner);
+    void computeHoldState(A830ComputeHoldState *out) const;
     /* gpu/fullopp1: a boost's cap (Android's launch hint: max_pwrlevel 2 = 967 MHz for the launch), in force until the boost ends;
      * 0 = none. The lowest cap of overlapping requests wins. */
     uint32_t boostCap(uint64_t now) const;

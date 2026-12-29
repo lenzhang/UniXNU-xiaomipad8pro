@@ -55,6 +55,10 @@ enum {
     NativeAdrenoMethodPerfCounters = 24,
     /* Optional in the same way: only for a kernel that answers NativeAdrenoParamsSparse. See NativeAdrenoAbiBoBind. */
     NativeAdrenoMethodBoBind = 25,
+    /* Optional as PerfCounters is: a kernel without it answers kIOReturnUnsupported and the client computes without the hold. See
+     * NativeAdrenoAbiComputeHold. */
+    NativeAdrenoMethodComputeHold = 26,
+    NativeAdrenoAbiComputeHoldMaxMs = 10000,
     NativeAdrenoAbiMaxBindRanges = 128,
     NativeAdrenoAbiPerfMaxEntries = 16,
     NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
@@ -157,6 +161,23 @@ struct NativeAdrenoAbiBoBind {
 static_assert(sizeof(NativeAdrenoAbiBindRange) == 16 && sizeof(NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
 #else
 _Static_assert(sizeof(struct NativeAdrenoAbiBindRange) == 16 && sizeof(struct NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
+#endif
+/* ComputeHold (method 26): this connection holds the GPU ready for work that comes in bursts, which neither the frequency governor nor
+ * the idle states see as load. While the lease is live the GPU's clock is at least the floor asked for (every thermal, battery and
+ * Low Power ceiling still wins), the GPU does not slumber and GX stays powered between the bursts. A call replaces the connection's
+ * lease; the client renews it every few seconds while it computes. The lease ends when hold_ms is over, at a call with a zero in
+ * either field, and when the connection closes (an exit or a crash included). Of several connections' leases the highest floor
+ * counts. A system sleep does not wait for a lease; what is left of it applies again after the wake. No reply.
+ * kIOReturnBadArgument: hold_ms above NativeAdrenoAbiComputeHoldMaxMs; kIOReturnNoResources: 16 other connections hold a lease now;
+ * kIOReturnNotReady: the GPU's governor has not started. */
+struct NativeAdrenoAbiComputeHold {
+    uint32_t mhz_or_level;        /* 0: release now; 1..16: a GMU level (beyond the table: its top); above 16: a floor in MHz */
+    uint32_t hold_ms;             /* 0: release now; else the lease's length from this call, at most NativeAdrenoAbiComputeHoldMaxMs */
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiComputeHold) == 8 && NativeAdrenoMethodComputeHold == 26, "ABI compute hold layout");
+#else
+_Static_assert(sizeof(struct NativeAdrenoAbiComputeHold) == 8 && NativeAdrenoMethodComputeHold == 26, "ABI compute hold layout");
 #endif
 enum {
     NativeAdrenoPurgeableKeepCurrent = 1,

@@ -136,11 +136,12 @@ int main()
         {NativeAdrenoMethodBoCpuMap, "BoCpuMap"}, {NativeAdrenoMethodBoCpuUnmap, "BoCpuUnmap"},
         {NativeAdrenoMethodGetDeviceInfo, "GetDeviceInfo"}, {NativeAdrenoMethodBoImport, "BoImport"},
         {NativeAdrenoMethodGetTransientInfo, "GetTransientInfo"}, {NativeAdrenoMethodSubmitJob, "SubmitJob"},
-        {NativeAdrenoMethodPerfCounters, "PerfCounters"}, {NativeAdrenoMethodBoBind, "BoBind"}};
+        {NativeAdrenoMethodPerfCounters, "PerfCounters"}, {NativeAdrenoMethodBoBind, "BoBind"},
+        {NativeAdrenoMethodComputeHold, "ComputeHold"}};
     for (const auto &m : methods)
         check(NativeAdrenoMethodName(m.method) && !std::strcmp(NativeAdrenoMethodName(m.method), m.name), m.name);
     check(!NativeAdrenoMethodName(0) && !NativeAdrenoMethodName(5) && !NativeAdrenoMethodName(19) &&
-          !NativeAdrenoMethodName(NativeAdrenoMethodBoBind + 1) && !NativeAdrenoMethodName(0x7000), "no name for another number");
+          !NativeAdrenoMethodName(NativeAdrenoMethodComputeHold + 1) && !NativeAdrenoMethodName(0x7000), "no name for another number");
     check(!std::strcmp(NativeAdrenoReturnName(code(0xe00002edu)), "NotResponding") && !NativeAdrenoReturnName(0), "IOReturn names");
     const char run1[] = "GPU RUN 160M b0 g1/b2 s1606 f0 h0 r23 p1 47C", run2[] = "GPU RUN 342M b57 g1/b3 s1700 f0 h0 r23 p1 56C",
                fault[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h0 r23 p1 56C", hang[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h1 r23 p1 56C",
