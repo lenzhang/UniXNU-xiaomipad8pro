@@ -131,6 +131,8 @@ K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_u
             # Root from UFS (package/NativeUfs): the SHNGROOT windows OS/SystemOS in linux_rootfs, read only, unverified
             # build (no NATIVE_VERIFIED_BLOCK: development tablet); diagnostics in the console log.
             'native-ufs-root=1', 'native-ufs-diagnostics=1',
+            # Core retention cpuidle (qualified in cat-b-wave2-args.py: both clusters, warm-reset power-down off).
+            'piano-cpuidle=1', 'piano-cpuidle-pd=0',
             # NativeRamBlock's changed Data pages in NativeUfs's store window at the end of linux_rootfs (2: read and write). A RAM image
             # takes the value data_store_args gives (PIANO_DATA_PERSIST, else from the installed seed); build-esp.py sets its own.
             'data-persist=' + os.environ.get('PIANO_DATA_PERSIST', '2')]

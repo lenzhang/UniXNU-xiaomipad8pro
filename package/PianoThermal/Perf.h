@@ -55,14 +55,23 @@ inline Skin virtualSkin(const int32_t milliC[kSkinInputs], uint32_t validMask, b
 }
 
 constexpr int32_t kExteriorSkinBiasMilli = 2000;
+constexpr int32_t kExteriorChilledGapMilli = 10000;
+constexpr int32_t kExteriorChilledFloorOffsetMilli = 6500;
 
 // Quiet tracks the enclosure. Add headroom for the warmest contact surface and retain the stock input
-// qualification so a partial ADC failure cannot release a cap. The exported skin range ends at 125 C.
+// qualification so a partial ADC failure cannot release a cap. If an external cooler chills the back
+// cover more than 10.0 C below the internal comfort blend, keep a 6.5 C floor under comfort so hot
+// internal thermistors still engage envelope steps. The exported skin range ends at 125 C.
 inline Skin envelopeSkin(Skin comfort, const int32_t milliC[kSkinInputs], uint32_t validMask)
 {
   if (!comfort.valid || !(validMask & (1u << kSkinQuiet))) return comfort;
   const int32_t quiet = milliC[kSkinQuiet];
-  comfort.milliC = quiet >= 125000 - kExteriorSkinBiasMilli ? 125000 : quiet + kExteriorSkinBiasMilli;
+  int32_t est = quiet >= 125000 - kExteriorSkinBiasMilli ? 125000 : quiet + kExteriorSkinBiasMilli;
+  if (comfort.milliC - est > kExteriorChilledGapMilli) {
+    const int32_t floor = comfort.milliC - kExteriorChilledFloorOffsetMilli;
+    if (floor > est) est = floor;
+  }
+  comfort.milliC = est > 125000 ? 125000 : est;
   return comfort;
 }
 

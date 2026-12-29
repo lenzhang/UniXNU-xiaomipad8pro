@@ -59,14 +59,18 @@ public:
         if(ask>top_khz)ask=top_khz;
         if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
     }
-    /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
-     * An animation opens with its heaviest frame, so never below ResumeKhz. */
-    void pause() {resuming_=true;}
+    /* The GPU went idle: decay one stale ask when consecutive pauses happen before a window closes, and resume at max(most, ResumeKhz)
+     * instead of doubling (doubling pinned short browser/desktop wakes to 1100 MHz). */
+    void pause()
+    {
+        if(resuming_)asks_[next_++%Windows]={0,0};
+        resuming_=true;
+    }
     uint32_t khz() const
     {
         uint32_t most=0;
         for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
-        return !resuming_?most:most*2>ResumeKhz?most*2:ResumeKhz;
+        return !resuming_?most:most>ResumeKhz?most:ResumeKhz;
     }
 
 private:

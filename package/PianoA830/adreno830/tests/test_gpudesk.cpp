@@ -115,12 +115,14 @@ static void testIdleAndResume()
     CHECK(running>=443000);
     g.desk.run(nullptr,130);
     CHECK(g.dcvs.isIdle() && g.dcvs.level()==1);
-    // Only the status rows look at an idle GPU; the first submission does, and starts at twice what the load needed before.
+    // Only the status rows look at an idle GPU; the first submission does, and starts at max(what the load needed before, ResumeKhz)
+    // rather than doubling (which pinned short wakes to 1100 MHz).
     const uint32_t votes=g.dcvs.stats().votes,windows=g.dcvs.stats().windows;
     g.desk.run(nullptr,3000);
     CHECK(g.dcvs.stats().votes==votes && g.dcvs.stats().windows<=windows+3);
     g.desk.run(&video,17);
-    CHECK(!g.dcvs.isIdle() && g.khz()>running);
+    CHECK(!g.dcvs.isIdle() && g.khz()>=running && g.khz()>=A830Governor::ResumeKhz &&
+          (running<A830Governor::ResumeKhz || g.khz()==running));
     g.desk.run(&video,600);
     CHECK(g.khz()==running);
     // A light one does not inherit it: the resume is from what was asked last, for the one window that measures it.

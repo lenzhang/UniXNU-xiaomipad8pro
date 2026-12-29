@@ -161,6 +161,14 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   CHECK(envelopeSkin(loggedBlend, in, kSkinMask).milliC == 36700);
   CHECK(envelopeSkin(loggedBlend, in, kSkinMask & ~(1u << kSkinQuiet)).milliC == 44008);
 
+  // External cooler chilling the back cover > 10.0 C below internal comfort keeps a 6.5 C floor under comfort.
+  const Skin chilledBlend{true, 42800, kSkinMask};
+  int32_t chilledIn[kSkinInputs] = {40100, 30600, 37300, 36600, 61400};
+  CHECK(envelopeSkin(chilledBlend, chilledIn, kSkinMask).milliC == 36300);
+  // A gap <= 10.0 C still follows quiet + 2 C unchanged.
+  chilledIn[kSkinQuiet] = 32500;
+  CHECK(envelopeSkin(chilledBlend, chilledIn, kSkinMask).milliC == 34500);
+
   // A charging pack can reach its threshold while the enclosure is cool and both CPU clusters have no skin cap.
   BatteryGuard guard;
   CHECK(batteryDemoted(PowerState::acStrong, guard.update(true, 43700)) == PowerState::acStrong);
