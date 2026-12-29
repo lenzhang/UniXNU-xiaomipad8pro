@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 class Scratch(unittest.TestCase):
     def test_environment_is_clear_of_the_addon_mounts(self):
-        text = (ROOT / 'patches/k27-full-volume/preboot-1227.patch').read_text()
+        text = (ROOT / 'patches/k27-full-volume/0001-preboot-mounts-before-launchd.patch').read_text()
         block = text[text.index('+	if (native_owner_preboot) {'):text.index('+		*envp = ')]
         cache = re.search(r'\*cache = "(.*?)"', block)[1]
         string = int(re.search(r'vector\[2\] = \{scratch \+ (0x\w+)', block)[1], 16)
