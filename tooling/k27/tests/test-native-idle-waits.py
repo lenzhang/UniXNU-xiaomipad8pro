@@ -21,7 +21,9 @@ def fixture():
     shared = between("common/PianoIrq.h", "inline uint32_t generation(", "// One GIC SPI through ArmCpu.")
     wifi = "PianoWifi/PianoWifi.cpp"
     park = between(wifi, "gRestartWake.wait(seen);", "continue;", "bool PianoWifi::restartWait")
-    restart = between(wifi, "if (untilWake || systemParkRequested", "\n  }\n  if (__atomic", "bool PianoWifi::restartWait")
+    wait = between(wifi, "WifiRestartWait wait;", "// A power-down that cannot be confirmed")
+    restart = between(wifi, "if (next == WifiRestartWait::Idle || systemParkRequested",
+                     "\n  }\n  if (__atomic", "bool PianoWifi::restartWait")
     printer = between(wifi, "void deferPrinter(", "void deferStart(")
     pressure = between(wifi, "void pressureWindow(", "void finishRadioStop(")
     apple80211 = (PACKAGE / "PianoWifi/PianoWifi80211.h").read_text()
@@ -30,8 +32,8 @@ def fixture():
     association = between("PianoWifi/PianoWifi80211.h", "void PianoWifi80211::armAssociation()",
                           "void PianoWifi80211::associationDarkChanged(")
     cdsp = between("PianoCdsp/PianoCdsp.cpp", "uint32_t waitEvents(", "void ipccWrite(")
-    dpu_watch = between("PianoDpu/DpuFlip.cpp", "if (watching) gWatch.wait(", "\n  }")
-    slices = between("PianoDpu/DpuSlices.cpp", "uint64_t due =", "while (gS.owner == SliceOwner::modeCaller ||", "void serve()")
+    dpu_watch = between("PianoDpu/DpuFlip.cpp", "if ((watching || outputRuns) && cfg.watchS)", "\n  }")
+    slices = between("PianoDpu/DpuSlices.cpp", "uint64_t due =", "\n    while (gS.owner ==", "void serve()")
     dwc = "PianoDwc3/PianoDwc3.cpp"
     reclaim = between(dwc, "gWake.wait(seen);", "\n  }", "void handoffPark()")
     hid = between(dwc, "if (!gRx2.used() && !gHidReleaseWanted)", "const uint32_t n = gRx2.get")
@@ -58,6 +60,10 @@ struct UserControl {{
     bool radioStop() const {{ return off; }}
 }} gUserControl;
 void wifiRestart(uint32_t seen, bool untilWake, bool systemParkRequested, uint64_t until) {{
+    WifiRestartWait::Kind next = untilWake ? WifiRestartWait::Idle : WifiRestartWait::Retry;
+    const uint64_t ended = nowMs();
+    const uint32_t waitMs = until > ended ? uint32_t(until - ended) : 0;
+    {wait}
     {restart}
 }}
 bool gSoftParked = true, gRadioStopped = false;
@@ -103,14 +109,17 @@ void updateDoorbells() {{}}
 
 void watch(uint32_t seen, bool watching) {{
     struct {{ uint32_t watchS = 10; }} cfg;
+    const bool outputRuns = false;
     {dpu_watch}
 }}
 enum class SliceOwner {{ idle, modeCaller }};
 struct Controller {{
     using Decision = pianodpu::idle::Controller::Decision;
+    struct {{ bool steady() const {{ return false; }} }} pen;
     bool armed() const {{ return false; }}
     bool broken() const {{ return false; }}
     Decision decide(uint64_t) const {{ return {{120, 0, pianodpu::idle::Reason::none}}; }}
+    Decision decide(uint64_t, bool) const {{ return {{120, 0, pianodpu::idle::Reason::none}}; }}
 }};
 struct {{
     SliceOwner owner = SliceOwner::idle;
@@ -122,6 +131,7 @@ struct {{ int refresh = 0; bool nightShift = false; }} gA;
 struct {{ uint64_t due = 0; }} gNightShiftReplay;
 constexpr int kRefreshAuto = 1;
 constexpr bool gRefreshBroken = false, gAsleep = false, gPanelUnsafe = false, gDisplayOff = false;
+constexpr bool gEnginesStopped = false;
 constexpr bool gPccBroken = false, gIdleRecover = false;
 bool flipPresentationQuarantined() {{ return false; }}
 const char *gIdleRefusal = "idle disabled";
@@ -211,6 +221,8 @@ struct Bt {{
     pianoirq::Waiter wake;
     struct {{ bool live() const {{ return true; }} }} fRxLine;
     uint32_t fRxIrqs = 1, fRxProofAt = 0;
+    uint64_t fPublishedTraffic = 0, fNextStats = 0;
+    uint64_t traffic() const {{ return 0; }}
     bool armRxWake() {{ return true; }}
     void disarmRxWake() {{}}
     void pollPublish(uint64_t, bool, IdleWait) {{}}
@@ -238,7 +250,9 @@ HEADER = r"""
 #include "PianoCdsp/PianoCdspIrq.h"
 #include "PianoDpu/DpuIdle.h"
 #include "PianoBluetooth/BtIdleWait.h"
+#include "PianoWifi/WifiRestart.h"
 
+using namespace pianowifi;
 using event_t = uintptr_t;
 using wait_result_t = int;
 constexpr uint64_t Never = UINT64_MAX;

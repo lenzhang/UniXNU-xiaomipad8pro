@@ -14,17 +14,6 @@ MIRRORS = {
 RENAMED_MIRRORS = {
     ('PianoAudio', 'SmmuStream.h'): ('PianoDwc3', ((b'namespace pianoaudio', b'namespace pianousb'),)),
     ('PianoSensors', 'SmmuStream.h'): ('PianoDwc3', ((b'namespace pianosensors', b'namespace pianousb'),)),
-    ('PianoAudio', 'BitI2c.h'): ('PianoKeyboard', ((b'namespace pianoaudio', b'namespace pianokeyboard'),
-                                                  (b'PIANO_AUDIO_BIT_I2C_H', b'PIANO_KEYBOARD_BIT_I2C_H'),
-                                                  # The amplifier bus looks at SCL every 1 us, the keyboard's every 5
-                                                  # (build-native-piano-audio.sh allows the same lines), and holds SDA after
-                                                  # SCL's falling edge: the lines with None are its own.
-                                                  (b'readScl(io_.ctx); ++waited)', b'readScl(io_.ctx); waited += 5)'),
-                                                  (b'io_.delayUs(io_.ctx, 1);', b'io_.delayUs(io_.ctx, 5);'),
-                                                  (b"  // Linux's bit-banged master splits SCL's low phase", None),
-                                                  (b'  // second. When it moves with SCL', None),
-                                                  (b'  void hold() ', None), (b'  void setup() ', None),
-                                                  (b'    hold();', None), (b'    setup();', b'    wait();'))),
 }
 
 

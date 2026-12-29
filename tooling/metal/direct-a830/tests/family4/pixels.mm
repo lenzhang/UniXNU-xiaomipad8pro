@@ -44,14 +44,14 @@ struct Box {
     Size local;
     int bindings;
     Size groups;
-    int bound;
+    const int* bound;
     void* indirect = nullptr;
     unsigned offset = 0;
     detail::DispatchRegion region{};
 };
 static void regions(std::vector<Box>& work, Size grid, Size nominal)
 {
-    constexpr int pipeline = 0, bindings = 0, bound = 0;
+    static constexpr int pipeline = 0, bindings = 0, bound = 0;
     const auto variant = [](int, Size local, bool, int) { return local; };
 #include "Geometry.inc"
 }
