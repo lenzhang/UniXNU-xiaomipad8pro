@@ -304,6 +304,7 @@ class Bringup {
     const uint8_t *db = hw.cmdDb(&bytes);
     res = rpmh::resources(db, bytes);
     if (res.error) {
+      sessionRefused = true;
       hw.note("rpmh: cmd-db %s: %s (error %d): nothing powered", db ? "read" : "not readable", res.missing ? res.missing : "-", res.error);
       return finish(kStepRails, kErrRpmh);
     }
@@ -713,8 +714,14 @@ class Bringup {
   {
     sessionRefused = false;
     if (!firstHfi || !fst.loaded || !dmaHeld) return kErrHfi;
-    if (const int rc = resumeResident()) return rc;
-    if (!domainPowerReady()) return kErrHfi;
+    if (const int rc = resumeResident()) {
+      if (residentCollapsed && !quarantineReason && !arenasLive()) sessionRefused = true;
+      return rc;
+    }
+    if (!domainPowerReady()) {
+      if (!arenasLive() && !pst.on && pst.offVerified && !pst.railsUp && !pst.busOn) sessionRefused = true;
+      return kErrHfi;
+    }
     if (s.arena) return kErrSmmu;
     if (!prepareSession(s)) return kErrNoMemory;
     watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
@@ -1035,10 +1042,12 @@ class Bringup {
     return kOk;
   }
   // iris_hfi_pm_resume: on, SET_REMOTE_STATE(1), the boot words, hardware mode, interframe power collapse.
-  int resume()
+  int resume(bool *powerOnly = nullptr)
   {
+    if (powerOnly) *powerOnly = true;
     hw.stage(kStepResume, "resume: power on");
     if (const int rc = on()) return rc;
+    if (powerOnly) *powerOnly = false;
     hw.stage(kStepRemoteResume, "SET_REMOTE_STATE(1, 0)");
     if (hw.scmRemoteState(kRemoteStateResume)) return kErrScm;
     hw.stage(kStepReboot, "the boot words again (no PAS: the firmware stayed)");
@@ -1057,13 +1066,15 @@ class Bringup {
   int resumeResident()
   {
     if (!residentCollapsed) return kOk;
-    int rc = resume();
+    bool powerOnly = false;
+    int rc = resume(&powerOnly);
     if (!rc) {
       // No translation of before the collapse survives in either context bank.
       hw.barrier();
       if (!vsmmu::tlbSync(ops, plan.cb()) || (pixelRouted.bank && !vsmmu::tlbSync(ops, pixelPlan.cb()))) rc = kErrSmmu;
     }
-    if (rc) {   // the core's failure, whoever asked for it first
+    if (rc) {   // the core's failure, unless power-on refused before remote resume on an idle collapsed core
+      if (powerOnly && !arenasLive() && !pst.on && pst.offVerified && !pst.railsUp && !pst.busOn) return rc;
       quarantine(rc);
       if (!coreFault) coreFault = rc;
       return rc;
@@ -1098,7 +1109,19 @@ class Bringup {
     rc = on();
     phase("power-on", rc);
     if (rc || frameLogging()) powerTrace();
-    if (rc) return v3fail(pst.failedStep, rc, &session);
+    if (rc) {
+      if (!routed.bank && !routed.group[0] && !routed.group[1] && !pixelRouted.bank && !pixelRouted.group[1] &&
+          !fst.loaded && !fst.initDone && !pst.on && (!pst.ccConfigured || pst.offVerified) && !pst.railsUp && !pst.busOn) {
+        (void)session::unmapLayout(tables, session.layout, &dma.pixel);
+        arenaIova.releaseLayout(session.layout);
+        hw.arenaFree(session.arena, true);
+        arenaReleased(session.layout.base);
+        plan = pixelPlan = vsmmu::Plan{};
+        sessionRefused = true;
+        return fail(pst.failedStep, rc);
+      }
+      return v3fail(pst.failedStep, rc, &session);
+    }
     coreTrace("after-power");
     if (watchdogSeen) return v3fail(kStepBoot, kErrWatchdog, &session);
     rc = smmuApply();

@@ -2799,7 +2799,7 @@ static void holderLifetimeCase(){
   while(!holderFreed&&std::chrono::steady_clock::now()<freeDeadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
   assert(!holderFreed);   // unpatched: destroy frees H here; the paused selector then locks freed memory
   gate.resume();selector.join();closer.join();
-  assert(holderFreed&&playerResult==0&&replyStatus(player)==kDecodeError);   // the close won; a controlled busy refusal is safe
+  assert(holderFreed&&playerResult==0&&replyStatus(player)==kDecoderUnavailable);   // the close won; a controlled busy refusal falls back to software
   player.requestType(cc("-dec"),150);
   wideHeld=false;pianovideo::decodeHevcL61=0;native.reset();
   std::puts("Row 66 holder lifetime PASS: destroy waits for busyStart's holder lock section");
@@ -2937,7 +2937,7 @@ static void yieldAndReturnCase(){
   Harness second(false);nameClient(second,"QuickTime");
   assert(!second.createDecoder(cc("avc1"))&&replyStatus(second)==0);
   const auto nativeBusy=gVt.nativeBusy;
-  assert(!second.startDecoder()&&replyStatus(second)==kDecodeError&&nativeHolder()==playerSession&&
+  assert(!second.startDecoder()&&replyStatus(second)==kDecoderUnavailable&&nativeHolder()==playerSession&&
     gVt.nativeBusy==nativeBusy+1&&!second.session()->started);
   second.requestType(cc("-dec"),150);assert(!second.client->live[0]);
 
@@ -3425,7 +3425,7 @@ static void multiSessionCases(){
     assert(!first.startDecoder()&&replyStatus(first)==0&&counters().live==1);
     assert(!second.createDecoder(cc("avc1"))&&replyStatus(second)==0);
     second.messages.clear();
-    assert(!second.startDecoder()&&replyStatus(second)==kDecodeError&&!second.session()->started&&counters().live==1&&
+    assert(!second.startDecoder()&&replyStatus(second)==kDecoderUnavailable&&!second.session()->started&&counters().live==1&&
            gVt.nativeBusy==busy+1&&native.opens==1);
     assert(logged(log,"PianoVideoVT state: dsta pid 1 native lease refused -16 (another session holds the core): this session falls back\n")==1);
     assert(!sendTo(second,second.session()->uuid,cc("-dec"),300)&&!second.client->live[0]);
@@ -4342,7 +4342,7 @@ static void arenaPressureCase()
     std::vector<std::string> log;
     ioLogCapture = &log;
     assert(!h.startAvc(3840, 2160, main10.hvcc.data(), unsigned(main10.hvcc.size()), true));
-    assert(replyStatus(h) == (aerials ? 0 : kDecodeError));
+    assert(replyStatus(h) == (aerials ? 0 : kDecoderUnavailable));
     auto *s = h.session();
     assert(s && s->leasePending == aerials && !s->workerRunning && !s->native && !nativeHolder());
     assert(native.opens==1 && native.prepares==1 && native.closes==1 && !native.submits);
@@ -4353,7 +4353,43 @@ static void arenaPressureCase()
     ioLogCapture = nullptr;
     wideHeld = false;
   }
-  std::puts("VT arena refusal PASS: aerial keeps native decoder pending, player receives a decode error");
+  std::puts("VT arena refusal PASS: aerial keeps native decoder pending, player receives kDecoderUnavailable for software fallback");
+}
+
+static void unpoweredFallbackCase()
+{
+  const hevcfixture::Fixture main10(10, true, 3840, 2160, 150);
+  // 1. Unpowered / power-transition prepare failures return kDecoderUnavailable (-12913) to ALL clients
+  //    (including WallpaperAerialsExtension) so VideoToolbox falls back to software instead of #000000 black frames,
+  //    and once hardware power returns the next session decodes natively.
+  for (const char *name : {kAerialsName, "QuickTime", "com.apple.WebKit"}) {
+    for (int err : {pianovideo::kErrRpmh, pianovideo::kErrGdsc, pianovideo::kErrHfi}) {
+      const vtclient::Identity id = !std::strcmp(name, "com.apple.WebKit")
+          ? vtclient::Identity{vtclient::Kind::WebKitGpu, true} : vtclient::Identity{};
+      Harness h(false, id);
+      native.reset();
+      std::strcpy(h.client->name, name);
+      assert(!h.createDecoder(cc("hvc1")) && replyStatus(h) == 0);
+      native.prepareStatus = err;
+      wideHeld = true;
+      assert(!h.startAvc(3840, 2160, main10.hvcc.data(), unsigned(main10.hvcc.size()), true));
+      assert(replyStatus(h) == kDecoderUnavailable);
+      assert(!h.session()->started && !h.session()->leasePending && !h.session()->native && !nativeHolder());
+      assert(native.opens == 1 && native.prepares == 1 && native.closes == 1);
+      h.requestType(cc("-dec"), 90);
+      assert(!h.client->live[0]);
+      // Hardware power returns: the next session starts natively without any wedged lease.
+      native.prepareStatus = 0;
+      ++h.epoch;
+      assert(!h.createDecoder(cc("hvc1")) && replyStatus(h) == 0);
+      assert(!h.startAvc(3840, 2160, main10.hvcc.data(), unsigned(main10.hvcc.size()), true));
+      assert(replyStatus(h) == 0 && h.session()->started && nativeHolder() == h.session());
+      h.removeUuid(h.session()->uuid);
+      h.workerThread.join();
+      wideHeld = false;
+    }
+  }
+  std::puts("VT unpowered prepare fallback PASS: all clients receive kDecoderUnavailable and recover hardware decode");
 }
 
 // The share policy follows the arena, not the native lease (REA ledger1-aerial-hw-r2 section 8). Real aerial geometry: 3840x2160
@@ -5496,6 +5532,7 @@ int main(int argc,char **argv){
   hevcAtBudget(true);
   hevcAtBudget(false);
   arenaPressureCase();
+  unpoweredFallbackCase();
   gridtest::negotiation();
   gridtest::suite();
   return 0;

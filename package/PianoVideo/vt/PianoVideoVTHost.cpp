@@ -1775,7 +1775,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
     ++gVt.nativeBusy;gVt.lastNativeBusy=rc;gVt.lastBusyPid=s->client->pid;
     if(arbitrate&&rc==-16){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
     if(answer)IOLog("PianoVideoVT state: dsta pid %d native lease refused %d (another session holds the core): this session falls back\n",s->client->pid,rc);
-    return answer?startError(s,h,webKitFallback(s)?kDecoderUnavailable:kDecodeError):rc;
+    return answer?startError(s,h,kDecoderUnavailable):rc;
   }
   s->leased=s->native;s->closeError=0;
   if(timingLock){
@@ -1801,7 +1801,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
       if(!replied)fenceAbandoned(s);
       return replied?0:kDecodeError;
     }
-    return answer?startError(s,h,capacity&&webKitFallback(s)?kDecoderUnavailable:kDecodeError):kDecodeError;
+    return answer?startError(s,h,kDecoderUnavailable):kDecoderUnavailable;
   }
   countAdmission(s);
   ++gVt.started;s->lastFrameMs=nowMs();
@@ -1875,7 +1875,7 @@ void completeLeaseHandoff(Session *s){
   Header h;h.type=cc("dsta");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
   IOLockLock(next->lock);const bool abandoned=next->abandoning;IOLockUnlock(next->lock);
   if(!abandoned){
-    if(handoffError){releaseNative(next);startError(next,h,webKitFallback(next)?kDecoderUnavailable:kDecodeError);}
+    if(handoffError){releaseNative(next);startError(next,h,kDecoderUnavailable);}
     else startNative(next,h,false,true);
   }else releaseNative(next);
   IOLockLock(next->lock);next->yieldWanted=false;IOLockWakeup(next->lock,&next->yieldWanted,false);IOLockUnlock(next->lock);

@@ -104,12 +104,15 @@ class Power {
   // ----------------------------------------------------------------------------------------------------------------- on
   int on()
   {
+    const bool wasOffVerified = st.offVerified && !st.railsUp && !st.busOn && !st.ctrlGdsc && !st.codecGdsc;
     st.offVerified = false;
     int rc = onSteps();
     if (rc) {
       failureRaw(st.failedStep, rc);
       ops.hw.note("power: %s at step %d (last value %08x): powering everything down", errorName(rc), st.failedStep, st.failedValue);
+      const bool gdscUntouched = wasOffVerified && !st.ctrlGdsc && !st.codecGdsc;
       off();
+      if (gdscUntouched && !st.railsUp && !st.busOn) st.offVerified = true;
       st.error = rc;
       return rc;
     }

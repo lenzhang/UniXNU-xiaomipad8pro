@@ -263,6 +263,83 @@ void suspendEncode()
   CHECK(piano_video_native_encoder_close(old.sid) == kErrArgument && source.released == 1);
   next.close();
 }
+
+// During display-sleep / power-idle transitions (both cold start and resident-collapsed after system sleep),
+// a failed power-on / readability check must cleanly unwind slot 0 to Owner::Idle (never wedge in phase 4 / -45)
+// and allow subsequent sessions to start in hardware as soon as power returns.
+void unpoweredPrepareUnwindsSlot()
+{
+  void (*faults[])(Faults &) = {
+    [](Faults &f) { f.noCmdDb = true; },
+    [](Faults &f) { f.rpmhNoComplete = true; },
+    [](Faults &f) { f.rpmhLockBusy = true; },
+    [](Faults &f) { f.gdscStuck = true; },
+    [](Faults &f) { f.codecGdscStuck = true; },
+    [](Faults &f) { f.pllNoLock = true; },
+    [](Faults &f) { f.rcgStuck = true; },
+    [](Faults &f) { f.wrongDivider = true; },
+    [](Faults &f) { f.branchStuck = true; },
+  };
+  const auto activePhase = [](bool encode) {
+    return encode ? stream::Owner::Running : stream::Owner::Reserved;
+  };
+  for (bool encode : {false, true}) {
+    for (auto inject : faults) {
+      Boot w;
+      inject(w.hw.f);
+      for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        Request r(encode);
+        CHECK(r.start() != 0);
+        r.close();
+        CHECK(gNative.lease[0].phase == stream::Owner::Idle && !w.core.quarantineReason && piano_video_native_ready());
+        CHECK(w.hw.arenas.empty() && !w.core.arenasLive() && w.hw.allOff());
+      }
+      w.hw.f = Faults{};
+      w.hw.f.sessionAnswers = true;
+      Request ok(encode);
+      CHECK(!ok.start() && gNative.lease[0].phase == activePhase(encode) && w.core.firstHfi && w.core.pst.on && piano_video_native_ready());
+      ok.close();
+      CHECK(gNative.lease[0].phase == stream::Owner::Idle);
+    }
+  }
+  // Resident-collapsed core after sleep/wake with 0 live sessions: repeated failed power-on during wake/lock
+  // leaves residentCollapsed intact and slot 0 Idle (never phase 4), then resumes cleanly without re-auth.
+  for (bool encode : {false, true}) {
+    for (unsigned kind = 0; kind < 6; ++kind) {
+      Boot w;
+      {
+        Request warm(false);
+        CHECK(!warm.start());
+        warm.close();
+      }
+      {
+        NativeOp op;
+        CHECK(!w.core.suspendResident() && w.core.residentCollapsed && !w.core.pst.on && w.core.pst.offVerified);
+      }
+      const unsigned auths = w.hw.count("scm auth");
+      if (kind == 0) w.hw.f.rpmhNoComplete = true;
+      if (kind == 1) w.hw.f.rpmhLockBusy = true;
+      if (kind == 2) w.hw.f.gdscStuck = true;
+      if (kind == 3) w.hw.f.codecGdscStuck = true;
+      if (kind == 4) w.hw.f.pllNoLock = true;
+      if (kind == 5) w.hw.f.branchStuck = true;
+      for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        Request r(encode);
+        CHECK(r.start() != 0);
+        r.close();
+        CHECK(gNative.lease[0].phase == stream::Owner::Idle && w.core.residentCollapsed);
+        CHECK(!w.core.quarantineReason && !w.core.coreFault && piano_video_native_ready());
+        CHECK(w.hw.arenas.empty() && !w.core.arenasLive() && w.hw.allOff());
+      }
+      w.hw.f = Faults{};
+      w.hw.f.sessionAnswers = true;
+      Request resumed(encode);
+      CHECK(!resumed.start() && gNative.lease[0].phase == activePhase(encode) && !w.core.residentCollapsed && w.core.pst.on && w.hw.count("scm auth") == auths);
+      resumed.close();
+      CHECK(gNative.lease[0].phase == stream::Owner::Idle && piano_video_native_ready());
+    }
+  }
+}
 }
 
 int main()
@@ -283,6 +360,7 @@ int main()
   publicationRace();
   refusedArena();
   suspendEncode();
+  unpoweredPrepareUnwindsSlot();
   if (failures) return 1;
   std::printf("vboot native PASS (%u cases)\n", cases);
   return 0;

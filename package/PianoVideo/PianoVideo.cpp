@@ -2082,10 +2082,12 @@ static int closeNativeEncoder(uint32_t sid, enc::RetiredInputs &retired)
          unsigned(tx.r.stopRaw), unsigned(tx.r.stopBitstream), unsigned(tx.r.closed));
     tx.takeRetiredInputs(retired);
     gNativeDispatcher.detach(tx);
-    if (!rc) {
+    const bool noSessionDma = !owner->mem.arena && !tx.openSent;
+    if (!rc || noSessionDma) {
       delete owner;
       slot = {};
-      videoClockEvaluate();
+      if (!rc) videoClockEvaluate();
+      rc = 0;
     }
   } else slot = {};
   gNative.closed(index, rc && core.dmaHeld, rc);
@@ -2850,6 +2852,11 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
          unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
          unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr);
     closed = owner->tx.r.closed || stopped();
+    const bool noSessionDma = !owner->mem.arena && !directMappedCount(*owner) && !owner->tx.openSent;
+    if (noSessionDma) {
+      closed = true;
+      rc = 0;
+    }
     // Off the dispatcher either way: a quarantined owner is held with its arena, and nothing may route into it again.
     gNativeDispatcher.detach(owner->tx);
     if (!rc) {
@@ -2857,7 +2864,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       gNative.owner[slot] = nullptr;
       // CLOSE answered: the core's operating point for the sessions that remain (still under the core-op lock, after this
       // session's last exchange). A failed core keeps whatever it runs; it is never touched.
-      videoClockEvaluate();
+      if (!noSessionDma) videoClockEvaluate();
     } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
   // Allocation refusal left no owner and never reached firmware.
