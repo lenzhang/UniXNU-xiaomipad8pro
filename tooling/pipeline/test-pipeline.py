@@ -542,6 +542,8 @@ class ParallelKexts(unittest.TestCase):
         repo = self.top / name
         repo.mkdir(parents=True)
         self.git(repo, 'init', '-q', '-b', 'main')
+        # The parallel-cache test copies .git immediately after committing.
+        self.git(repo, 'config', 'maintenance.auto', 'false')
         files = {'configs/k27-native-kexts.txt': ''.join(f'{k}\n' for k, _, _ in entries),
                  'tooling/k27/build-native-image.sh': 'case $k in\n' + ''.join(f'  {k}) b={b} ;;\n' for k, b, _ in entries) + 'esac\n',
                  'tooling/pipeline/kext-cache.py': (HERE / 'kext-cache.py').read_text(),

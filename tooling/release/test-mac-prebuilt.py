@@ -3,9 +3,8 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Host tests for tooling/release/mac-prebuilt.py: status/plan/cut/fetch with stubbed Apple tools.
 
-The stubs stand for xcrun (metal, metallib, clang), llvm-as, security, openssl and codesign so a cut runs in about a
-second and the archive bytes are deterministic without rebuilding the GPU bundle. Negative cases cover a changed
-.metal input, a wrong hash, path traversal and a missing .metallib."""
+The camera toolchain is stubbed. The shader inputs are the pinned feed and checked release files.
+Negative cases cover changed inputs, wrong hashes, path traversal and a missing .metallib."""
 import gzip
 import hashlib
 import importlib.util
@@ -50,23 +49,12 @@ ENTITLEMENTS = {
 }
 
 XCRUN_STUB = '''#!@PY@
-import hashlib
 import sys
 from pathlib import Path
 args = sys.argv[1:]
 def output():
     return Path(args[args.index('-o') + 1])
-if 'metal' in args:
-    source = Path(args[args.index('-c') + 1])
-    target = output()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b'AIR:' + source.read_bytes())
-elif 'metallib' in args:
-    source = Path(args[args.index('-o') - 1])
-    target = output()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b'MTLB' + hashlib.sha256(source.read_bytes()).digest())
-elif 'clang' in args:
+if 'clang' in args:
     der = b'der'
     slot = (0xfade7172).to_bytes(4, 'big') + (8 + len(der)).to_bytes(4, 'big') + der
     # A SHA-256 CodeDirectory stub: hash type 2 at byte 37, so package-camera.py reads its CDHash from the bytes.
@@ -86,16 +74,6 @@ elif 'clang' in args:
     target.write_bytes(header + command + superblob)
 else:
     sys.exit('xcrun stub: ' + repr(args))
-'''
-
-LLVM_AS_STUB = '''#!@PY@
-import sys
-from pathlib import Path
-args = sys.argv[1:]
-source = Path(args[0])
-target = Path(args[args.index('-o') + 1])
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_bytes(b'AIR:' + source.read_bytes())
 '''
 
 SECURITY_STUB = '''#!@PY@
@@ -160,7 +138,6 @@ def make_stubs(root):
     binary.mkdir(parents=True)
     texts = {
         'xcrun': XCRUN_STUB,
-        'llvm-as': LLVM_AS_STUB,
         'security': SECURITY_STUB.replace('@HASH@', CERT_SHA1),
         'openssl': OPENSSL_STUB.replace('@DER@', repr(CERT_DER)).replace('@TEAM@', TEAM),
         'codesign': CODESIGN_STUB.replace('@ENTS@', repr(ENTITLEMENTS)).replace('@TEAM@', TEAM).replace('@CDHASH@', TEST_CDHASH),

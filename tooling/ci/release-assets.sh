@@ -19,6 +19,7 @@ for f in "${binaries[@]}" BUILD-INFO.txt; do
   [ -f "$A/$f" ] || { echo "no $A/$f (build.yml's kernel-kexts artifact)" >&2; exit 1; }
 done
 # The upload step takes the whole assets directory. Admit the build inputs and the outputs of an earlier run.
+previous_packs=()
 shopt -s dotglob
 for f in "$A"/*; do
   [ -f "$f" ] && [ ! -L "$f" ] || die "not a regular release asset: ${f##*/}"
@@ -27,6 +28,8 @@ for f in "$A"/*; do
       piano-recipes.tar.gz|install-piano-macos-skill.tar.gz|FD-SHA256.txt|RELEASE-NOTES.md|\
       installer.img|PREBUILT-SHA256SUMS|prebuilt-manifest.json|piano-prebuilt-kernel.tar.zst|piano-prebuilt-kexts.tar.zst|\
       piano-prebuilt-setup.tar.zst|piano-prebuilt-userland.tar.zst) ;;
+    directmetal-*.tar.gz|directinfer-*.tar.gz|directmetal.manifest.json|directinfer.manifest.json)
+      previous_packs+=("${f##*/}") ;;
     *) die "unexpected release asset: ${f##*/}" ;;
   esac
 done
@@ -92,6 +95,9 @@ if [ "${INCLUDE_ENHANCEMENT_PACKS:-0}" = 1 ]; then
   python3 -B "$(dirname "$0")/../build/fetch-enhancement-packs.py" --dist "$stage"
   for f in "$stage"/direct*.tar.gz "$stage"/direct*.manifest.json; do packs+=("${f##*/}"); done
 fi
+for f in ${previous_packs[@]+"${previous_packs[@]}"}; do
+  [ -f "$stage/$f" ] || die "unexpected release asset: $f"
+done
 # Take recipes and the skill from the release commit so local files and edits stay out of the archives.
 git archive --format=tar.gz -o "$stage/piano-recipes.tar.gz" HEAD -- \
   unixnu.lock feeds.toml board.toml patches configs tooling package firmware dts scripts docs

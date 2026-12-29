@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise the real release commands with synthetic programs and the in-tree shaders."""
+"""Exercise the packaging fixtures and the pinned release consumers."""
 import hashlib
 import json
 import os
@@ -129,6 +129,35 @@ class Packs(unittest.TestCase):
         stray.symlink_to('../qwen4-infer')
         self.pack('--infer', self.infer, error='symlink')
 
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('PIANO_PACKS_DIR'), 'requires cached packs and codesign')
+    def test_pipeline_and_release_stager_use_the_same_packs(self):
+        out = self.root / 'stage'
+        subprocess.run(['bash', 'tooling/pipeline/bundle.sh', out], cwd=REPO, check=True)
+        bench = out / 'piano-direct-metal'
+        for folder in (out, bench):
+            subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+        stage = runpy.run_path(str(HERE / 'stage-step36p16.py'))
+        stage['pinned_metal'](out, bench)
+        commit, _, direct = stage['staged_producer'](out)
+        self.assertEqual(commit, subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip())
+        self.assertEqual(direct, stage['digest'](bench / 'libpiano_a830_direct.dylib'))
+        plugin = out / 'pure-direct' / stage['BUNDLE']
+        stage['verify'](plugin, '--deep')
+        for library in bench.glob('*.dylib'):
+            self.assertEqual(stage['identity'](library)['architectures'], ['arm64e'])
+        (bench / 'libpiano_a830_direct.dylib').write_bytes(b'changed')
+        with self.assertRaisesRegex(SystemExit, 'standalone files'):
+            stage['pinned_metal'](out, bench)
+
+        rows, tools = stage['pinned_infer'](self.root / 'build')
+        manifest = json.loads((REPO / 'out/packs/directinfer/directinfer.manifest.json').read_bytes())
+        expected = {Path(f['path']).name: f['sha256'] for f in manifest['files']}
+        actual = {Path(row['dest']).name: row['sha256'] for row, _ in rows}
+        required = {'piano-aned-helper', 'piano-ane-cpu', 'piano-ane-dsp', 'libpiano_npu_skel.so',
+                    'libcdsprpc.dylib', 'piano-fastrpc-hello', 'piano-fastrpc-dspqueue'}
+        self.assertEqual(actual, {name: expected[name] for name in required})
+        self.assertEqual(set(tools), {'libcdsprpc.dylib', 'piano-fastrpc-hello', 'piano-fastrpc-dspqueue'})
+
     @unittest.skipUnless(os.getenv('PIANO_PACKS_DIR'), 'requires cached public release packs')
     def test_release_assets_include_the_guarded_pair(self):
         assets = runpy.run_path(str(REPO / 'tooling/ci/test-release-assets.py'))
@@ -136,8 +165,9 @@ class Packs(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         assets['GIT_ENV']['INCLUDE_ENHANCEMENT_PACKS'] = '1'
-        result = case.release()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for _ in range(2):  # Re-running the release replaces its previous verified pack outputs.
+            result = case.release()
+            self.assertEqual(result.returncode, 0, result.stderr)
         expected = {'FD-SHA256.txt', 'install-piano-macos-skill.tar.gz'}
         for pack in tomllib.loads((REPO / 'feeds.toml').read_text())['pack']:
             for key, sha in [('archive_url', 'pack_sha256'), ('manifest_url', 'manifest_sha256')]:
