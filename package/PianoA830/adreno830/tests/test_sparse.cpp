@@ -351,9 +351,19 @@ void inFlight()
     p.client.submitBegin();
     busy();
     p.client.submitEnd();
-    /* An indirect read holds the IB only. Test the VM fence separately
-     * with no outstanding job in this connection's queue range. */
+    /* No output buffer: Busy leaves the handle usable. Let a second
+     * indirect job land before the first retires, then retry the free. */
+    const NativeAdrenoAbiBoFree request{sparse};
+    const auto retry=[&] {
+        CHECK(p.client.dispatch(NativeAdrenoMethodBoFree,&request,sizeof request,nullptr,0,&ringClock)==kIOReturnBusy);
+        CHECK(p.client.mapped(sparse) && p.leaf(100)==old && gpu->budget.inUse()==budget);
+    };
     p.work(ib,0,{100});
+    retry();
+    p.work(ib,0,{100});
+    gpu->complete(1);
+    retry();
+    /* The job holds only the IB. */
     busy();
     gpu->complete(1);
     uint64_t otherIb=0;

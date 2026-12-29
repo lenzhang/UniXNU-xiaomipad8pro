@@ -567,18 +567,25 @@ static void freeTrips()
         bool gone=false;
         for(unsigned job=0;job<4 && !gone;++job) {
             if(reply) {if(!calls) {++calls;CHECK(give(r.a,bo.handle)==1);}}
-            else {++calls;gone=r.a.core.freeBo(&request)==kIOReturnSuccess;}
+            else {
+                ++calls;
+                CHECK(r.a.core.freeBo(&request)==kIOReturnBusy && r.a.core.mapped(bo.handle));
+            }
             const uint32_t next=r.a.submit();
             r.complete(fence);fence=next;
             retire(r);
             if(reply)gone=r.a.page->reclaimed==1;
         }
-        CHECK(gone);
-        (reply?accepted:refused)=calls;
         r.complete(fence);
+        if(!reply) {
+            ++calls;
+            gone=r.a.core.freeBo(&request)==kIOReturnSuccess;
+        }
+        CHECK(gone && !r.a.core.mapped(bo.handle));
+        (reply?accepted:refused)=calls;
     }
     std::printf("BoFree calls for one object in use: %u refused and asked again, %u accepted\n",refused,accepted);
-    CHECK(refused==2 && accepted==1);
+    CHECK(refused==5 && accepted==1);
 }
 static void freesHeld()
 {
