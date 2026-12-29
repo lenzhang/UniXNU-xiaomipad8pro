@@ -201,7 +201,8 @@ boot() {
   # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
   until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
-  shared || exit 0
+  tries=30      # Shared is checked and mounted while the desktop comes up: an update's programs wait on it
+  until shared; do tries=$((tries - 1)); [ $tries -gt 0 ] || exit 0; sleep 2; done
   version=$(running) have=$(stage "$P/userland")
   if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; exit 0; fi
   default=$(get "$U/state.json" default.version)
