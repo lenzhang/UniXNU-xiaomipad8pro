@@ -6,7 +6,7 @@ The following XNU patches from `yzddmr6/onepluspad-2pro-macos` are APSL-2.0
 `8ba1bacd308cd8c9f370867ffa0f331450a854c4`. Existing XNU notices remain in place.
 
 - `kernel/patches/xnu-12377.121.6/local/config-build-without-the-assertions-and-boot-self-tests.patch`
-  at `f8b058b55fca630ebb07d5d94625a8f60f56cf11` → `patches/k27/0187-k27-full-launch-1227-development.patch`.
+  at `f8b058b55fca630ebb07d5d94625a8f60f56cf11` → `patches/k27/0190-k27-full-launch-1227-development.patch`.
   Adapted the BCM2837 context, retained Piano's KASAN and SPTM checks and
   kept the retained console's platform include independent of POST.
   The DEVELOPMENT sanitizer and tracking work in
@@ -15,7 +15,7 @@ The following XNU patches from `yzddmr6/onepluspad-2pro-macos` are APSL-2.0
   Piano 0161 and 0167. No second copy was imported.
 - `kernel/patches/xnu-12377.121.6/local/vm-preserve-transient-shared-cache-page-faults.patch`
   at `53f550569498f0d5481a3b2beb739e848ed1fb51`, corrected by
-  `07cedfb8756b498515f056006e7b00a2b2ce96ef` → `patches/k27/0188-k27-full-launch-1227-shared-cache.patch`.
+  `07cedfb8756b498515f056006e7b00a2b2ce96ef` → `patches/k27/0191-k27-full-launch-1227-shared-cache.patch`.
   Retained the final fault results, cleanup and whole-slide bounds on top of
   Piano's 0002, 0009 and 0013. Empty context lines use Piano patch formatting.
   Original work by 绫猫 in `GuangYiDing/UniXNU`,
