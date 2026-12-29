@@ -2017,6 +2017,26 @@ proxy_timeout(bool direct)
 static void s_proxy_late_kernel(void) { proxy_timeout(false); }
 static void s_proxy_late_direct(void) { proxy_timeout(true); }
 
+/* Even the release itself can time out. A proxy-only handoff has no cache address to match. */
+static void
+s_proxy_release_retry(void)
+{
+	boot();
+	votes();
+	check(!piano_rpmh_proxy_arc(ARC_CX, 10), "install CX proxy");
+	defer_active = true;
+	for (unsigned t = 0; t < 3; t++) {
+		check(piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) == KERN_OPERATION_TIMED_OUT, "release timed out");
+	}
+	defer_active = false;
+	check(piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) == KERN_RESOURCE_SHORTAGE, "all slots still in flight");
+	for (unsigned t = 0; t < 3; t++) {
+		rsc_complete(t);
+	}
+	check(!piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX), "retry recovers completed proxy slots without a suspend");
+	check(!piano_rpmh_write(0, ARC_CX, 2) && aop_cx_active == 2, "no floor remains after retry");
+}
+
 /* A completed CPU bandwidth change is drained at suspend. The next ARC timeout uses exactly that slot. */
 static void
 icc_slot_reuse(bool direct)
@@ -2178,7 +2198,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "late-reap", s_late_reap }, { "late-irq", s_late_irq }, { "disarm-ss3", s_disarm_ss3 },
 #ifndef PIANO_NO_RPMH
 	{ "proxy-late-kernel", s_proxy_late_kernel }, { "proxy-late-direct", s_proxy_late_direct },
-	{ "proxy-late-overlap", s_proxy_late_overlap },
+	{ "proxy-late-overlap", s_proxy_late_overlap }, { "proxy-release-retry", s_proxy_release_retry },
 	{ "icc-slot-reuse", s_icc_slot_reuse }, { "icc-kernel-reuse", s_icc_kernel_reuse },
 	{ "late-explicit-wake", s_late_explicit_wake }, { "icc-explicit-wake", s_icc_explicit_wake },
 #endif
