@@ -10,7 +10,11 @@ c179 adapter, plus DirectCompilerService.inc) and checks:
     definitions that abort (Blender's liboslexec.dylib shape, pad1 Step 78), Metal source still compiles;
   * faults: a service SIGKILLed during a request is replaced and the request resent; a SIGSTOPped service costs one bounded
     request (clean "timed out" error) and the next request runs on a new instance;
-  * unavailable: with no reachable service, a request fails with an error and nothing compiles in the client.
+  * unavailable: with no reachable service, a request fails with an error and nothing compiles in the client;
+  * llvm-version: NAMDirectCompilerDevice's reported llvmVersion and the request's llvmVersion are the compiler version
+    Metal.framework names and its devices report (32023 on macOS 27.2/27.3), not MTLCompiler.framework/Versions/Current
+    (32024), and the real service accepts it. A harness staging the plugin for the real service must put it under
+    /System/Library (the service sandbox refuses /private/tmp; run_turnmetal.dylib compiles in process).
 Needs a Mac with Metal.framework's MTLCompilerService (any macOS 27 host). No tablet.
 """
 
@@ -97,6 +101,7 @@ print(f"info in-process compile with the weak LLVM image: rc={informational.retu
       f"{' (called the fake LLVM: the failing shape)' if 'FAKE-LLVM-CALLED' in informational.stderr else ''}")
 run("faults", [harness, "faults"])
 run("decimal", [harness, "decimal"])
+run("llvm-version", [harness, "llvm-version"])
 run("unavailable", [absent, "unavailable", shader])
 print("PASS compiler-service-host" if not failed else f"FAIL compiler-service-host ({failed})")
 sys.exit(1 if failed else 0)

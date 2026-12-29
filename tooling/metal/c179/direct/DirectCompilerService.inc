@@ -118,20 +118,15 @@ static bool directFileUuid(const char* path, unsigned char uuid[16])
     return false;
 }
 
-// Which compiler the service is to load, found without loading it: the top-level MTLCompiler is the Versions/Current
-// link's target; then the first version Metal.framework itself names among its C strings; then the highest version
-// directory. Then that version's LC_UUID from the shared cache (or the file).
+// Which compiler the service is to load and a device reports (llvmVersion), found without loading it: first the
+// version the loaded Metal.framework names among its C strings (the compiler Metal itself uses, and its devices report:
+// 32023 on macOS 27.2 and 27.3); then the Versions/Current link's target (32024 on those systems, which is not the
+// llvmVersion devices report: the real MTLCompilerService refuses it with "Cannot compile for given LLVM version");
+// then the highest version directory. Then that version's LC_UUID from the shared cache (or the file).
 static DirectCompilerIdentity directCompilerIdentity()
 {
     DirectCompilerIdentity identity;
-    char link[64] = {};
-    const std::string current = std::string(kDirectCompilerFramework) + "/Versions/Current";
-    const ssize_t linked = readlink(current.c_str(), link, sizeof link - 1);
-    if (linked > 0) {
-        link[linked] = 0;
-        directDecimal(link, &identity.version);
-    }
-    if (!identity.version) {
+    {
         static const char kPrefix[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/";
         for (uint32_t i = 0, n = _dyld_image_count(); i < n && !identity.version; i++) {
             const char* name = _dyld_get_image_name(i);
@@ -152,6 +147,15 @@ static DirectCompilerIdentity directCompilerIdentity()
                 }
                 at += length + 1;
             }
+        }
+    }
+    if (!identity.version) {
+        char link[64] = {};
+        const std::string current = std::string(kDirectCompilerFramework) + "/Versions/Current";
+        const ssize_t linked = readlink(current.c_str(), link, sizeof link - 1);
+        if (linked > 0) {
+            link[linked] = 0;
+            directDecimal(link, &identity.version);
         }
     }
     if (!identity.version) {

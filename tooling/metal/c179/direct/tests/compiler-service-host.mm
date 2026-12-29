@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <signal.h>
@@ -37,6 +38,10 @@ struct TestWaitSite {
 };
 static TestWaitSite directCompilerWait;
 static constexpr auto directCompileWaitLimit = std::chrono::milliseconds(TEST_WAIT_MS);
+
+// The driver's side of the Direct compiler transport, present for the device class's methods.
+extern "C" void piano_target_connect(piano_target_transport, void*) {}
+extern "C" void piano_target_identity(uint8_t identity[32]) { memset(identity, 0, 32); }
 
 namespace {
 #include "DirectSourceCompiler.inc"
@@ -295,6 +300,81 @@ static void versionDecimal()
           !directDecimal("0", &v), "decimal: non-digits, empty, null and zero refused");
 }
 
+// The first MTLCompiler version directory Metal.framework itself names among its C strings: the compiler Metal
+// loads and the version its devices report (32023 on macOS 27.2 and 27.3, while MTLCompiler.framework/Versions/Current
+// is 32024).
+static uint64_t metalNamedCompilerVersion()
+{
+    static const char kPrefix[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/";
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+        const char* name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "/Metal.framework/") || strcmp(strrchr(name, '/'), "/Metal"))
+            continue;
+        unsigned long size = 0;
+        const char* strings = reinterpret_cast<const char*>(getsectiondata(
+            reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(i)), "__TEXT", "__cstring", &size));
+        for (unsigned long at = 0; strings && at + sizeof kPrefix < size;) {
+            const char* text = strings + at;
+            const size_t length = strnlen(text, size - at);
+            if (!strncmp(text, kPrefix, sizeof kPrefix - 1) && length > sizeof kPrefix &&
+                !strcmp(text + length - 12, "/MTLCompiler")) {
+                uint64_t version = 0;
+                const std::string number(text + sizeof kPrefix - 1, length - (sizeof kPrefix - 1) - 12);
+                if (directDecimal(number.c_str(), &version))
+                    return version;
+            }
+            at += length + 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t gpuCompilerCurrentVersion()
+{
+    char link[64] = {};
+    const ssize_t linked = readlink("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/Current",
+                                    link, sizeof link - 1);
+    uint64_t version = 0;
+    if (linked > 0) {
+        link[linked] = 0;
+        if (!directDecimal(link, &version))
+            version = 0;
+    }
+    return version;
+}
+
+// llvm-version: NAMDirectCompilerDevice reports, and every service request names, the llvmVersion of the compiler
+// the system's Metal and its devices use (32023 on macOS 27.2/27.3), not MTLCompiler.framework/Versions/Current
+// (32024): on macOS 27.3 26C5035r the real MTLCompilerService refuses 32024 with "Cannot compile for given LLVM
+// version" and compiles with 32023. A harness staging libpiano_a830_compiler.dylib for the real service must put it
+// under /System/Library: the service sandbox refuses /private/tmp (run_turnmetal.dylib compiles in process).
+static void llvmVersionContract()
+{
+    const uint64_t named = metalNamedCompilerVersion();
+    const uint64_t gpu = gpuCompilerCurrentVersion();
+    const uint64_t reported = directCompiler().version;
+    const uint64_t identified = directCompilerIdentity().version;
+    printf("     llvm-version: Metal names %llu, GPUCompiler Current %llu, directCompiler %llu, identity %llu\n",
+           (unsigned long long)named, (unsigned long long)gpu, (unsigned long long)reported, (unsigned long long)identified);
+    check(named != 0, "llvm-version: Metal.framework names a compiler version");
+    check(reported == named, "llvm-version: directCompiler reports the version Metal names");
+    check(identified == named, "llvm-version: the request identity is the version Metal names");
+    if (gpu)
+        check(reported == gpu, "llvm-version: the version is the system GPUCompiler LLVM");
+    Class cls = directTargetDeviceClass();
+    Method method = cls ? class_getInstanceMethod(cls, sel_registerName("llvmVersion")) : nullptr;
+    const auto imp = method ? reinterpret_cast<int (*)(id, SEL)>(method_getImplementation(method)) : nullptr;
+    const uint64_t deviceReports = imp ? uint64_t(imp(reinterpret_cast<id>(cls), sel_registerName("llvmVersion"))) : 0;
+    check(imp && deviceReports == named, "llvm-version: NAMDirectCompilerDevice reports the version Metal names");
+    NSString* source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                        "kernel void k(device float* a [[buffer(0)]]) { a[0] = 1.0f; }\n";
+    NSString *warnings = nil, *failure = nil;
+    NSData* library = codeGenRequest(13, sourceRequest(source, compileArguments(nil)), &warnings, &failure);
+    check(library.length > 0, "llvm-version: the real MTLCompilerService accepts the reported version");
+    if (!library.length)
+        printf("     llvm-version: %s\n", failure.UTF8String ?: "no error");
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -313,6 +393,8 @@ int main(int argc, char** argv)
             faults();
         else if (mode == "decimal")
             versionDecimal();
+        else if (mode == "llvm-version")
+            llvmVersionContract();
         else if (mode == "unavailable" && argc == 3)
             unavailable(argv[2]);
         else
