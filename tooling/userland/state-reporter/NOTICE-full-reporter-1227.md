@@ -18,7 +18,7 @@
   `0956dd10b5876157e260d8e8125748e267a17bc2`.
   The frame walk and trace formatter from
   `kernel/patches/xnu-12377.121.6/local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch`
-  became `patches/k27/0187-k27-piano-panic-trace.patch` (APSL-2.0, copyright
+  became `patches/k27/0196-k27-piano-panic-trace.patch` (APSL-2.0, copyright
   2026 yzddmr6, with the BSD-2-Clause-Patent inline formatter). The trace
   cases from `tests/kernel/test_panic_record.c` became
   `tooling/k27/piano-panic-record/test_piano_trace.c` (BSD-2-Clause-Patent,

@@ -1,0 +1,100 @@
+Subject: [PATCH] k27: keep the callers of a panic before the full log is ready
+SPDX-License-Identifier: APSL-2.0
+SPDX-FileCopyrightText: 2026 yzddmr6
+Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+kernel/patches/xnu-12377.121.6/local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch
+Trace revision 0956dd10b5876157e260d8e8125748e267a17bc2.
+
+Write 0175's BEGIN before walking any frames. Append return addresses to
+the panic line and retain the most recent console bytes in the same slot.
+The PMIC trail, ring layout, boot marks, nested panic and LOG are unchanged.
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -546,6 +546,8 @@
+  */
+ #define PPR_NOW()               mach_absolute_time()
+ #include "piano_panic_record.h"
++#include <machine/machine_routines.h>
++#include <mach/vm_param.h>
+ #define PSTORE_EARLY_BYTES      (32u * 1024u)
+ _Alignas(8) char piano_last_console_tail[PPR_REPORT_BYTES];
+ static volatile uint32_t *console_pstore_hdr;
+@@ -696,4 +698,55 @@
+ 	n += message < room ? message : room - 1;       /* vsnprintf returns the length it wanted */
+ 	text[n++] = '\n';                       /* over the NUL */
+ 	return n;
++}
++
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
++ * Origin: yzddmr6/onepluspad-2pro-macos 0956dd10b5876157e260d8e8125748e267a17bc2
++ * erhai_panic_trace, adapted to the newline and following console of Piano's BEGIN.
++ * Save the low 32 bits of unslid return addresses above the caller, newest first.
++ * Reserve eight addresses for a long message, otherwise print as many as fit.
++ */
++#define PPR_TRACE_MIN 8u
++static inline bool
++ppr_trace(uint8_t *text, struct ppr_head *head, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	if (first == n) {
++		return false;
++	}
++	const uint32_t arrow = 3, one = 9, count = n - first < PPR_TRACE_MIN ? n - first : PPR_TRACE_MIN;
++	const uint32_t cut = PPR_STRING_BYTES - 1 - arrow - count * one;
++	uint32_t len = head->string - 1;  /* piano_panic_string ends with LF */
++	while (len && (text[len - 1] == '\n' || text[len - 1] == '\r')) {
++		len--;
++	}
++	len = len < cut ? len : cut;
++	const uint32_t room = (PPR_STRING_BYTES - 1 - len - arrow) / one;
++	const uint32_t keep = n - first < room ? n - first : room;
++	const uint32_t string = len + arrow + keep * one + 1;
++	uint32_t console = head->bytes - head->string;
++	if (console > PPR_BEGIN_TEXT - string) {
++		console = PPR_BEGIN_TEXT - string;
++	}
++	/* Move the most recent console bytes before formatting over the old boundary. */
++	memmove(text + string, text + head->bytes - console, console);
++	for (uint32_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (unsigned i = 0; i < keep; i++) {
++		const uint32_t pc = (uint32_t)(pcs[first + i] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	text[len] = '\n';
++	head->string = string;
++	head->bytes = head->total = string + console;
++	return true;
+ }
+@@ -720,6 +773,20 @@
+ 		/* A line another CPU is writing at this moment may still reach a few of the copies: the vote takes that. */
+ 		os_atomic_store(&console_pstore_copies, PPR_RING_PANIC_COPIES, relaxed);
+ 		ppr_write(piano_panic_area, PPR_BEGIN, &head, piano_panic_first);
++		/*
++		 * The first copy is safe before walking a possibly damaged interrupt stack.
++		 * 0175's BEGIN owns this buffer even during a nested panic. Leave LOG alone.
++		 */
++		uintptr_t pcs[40];
++		unsigned calls = 0;
++		for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) &&
++		    VM_KERNEL_ADDRESS(fp) && ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp));
++		    fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++			pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++		}
++		if (ppr_trace(piano_panic_first, &head, pcs, calls, caller, vm_kernel_slide)) {
++			ppr_write(piano_panic_area, PPR_BEGIN, &head, piano_panic_first);
++		}
+ 	} else if (nth == 2 && ppr_log_claim(&piano_panic_gate, 0)) {
+ 		const uint32_t string = piano_panic_string(piano_panic_text, format, args, caller);
+ 		struct ppr_head head = piano_panic_head(2, string, string);
