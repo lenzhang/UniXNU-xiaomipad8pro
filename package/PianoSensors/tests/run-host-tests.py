@@ -6,6 +6,7 @@
   wire     PaganiSensors' protobuf and SNS vectors (unchanged test), vector 4 framed by PianoPower's own QcomQrtr.c
   fixed    the integer float conversions and axis maps (PaganiSensors' test)
   orient   the orientation state machine (PaganiSensors' test)
+  hid      Mac HID temperature and power services over TSENS and dual-gauge snapshots
   extra    opt-in gyro/mag/proximity: strict payloads, accuracy, units, axes, request vectors and QMI reports (C++ host)
   persist  read-only ext4 extraction and byte equivalence to production-tool packs made from synthetic registries
   rpc      the FastRPC file service against PaganiSensors' simulated DSP, then a pack made by tools/make-sensor-pack.py
@@ -116,6 +117,20 @@ def persist_tests(out, scratch):
         run(exe, '--verify-pack', pack, base, image)
     else:
         print('SKIP mke2fs synthetic fixture: mke2fs unavailable')
+
+
+def hid_tests(out):
+    stubs = out / 'hid-stubs'
+    for name in ('IOKit/IOLib', 'IOKit/IOService', 'IOKit/IOTypes', 'IOKit/hidevent/IOHIDEventService',
+                 'kern/clock', 'libkern/c++/OSObject', 'libkern/c++/OSBoolean', 'libkern/c++/OSData', 'libkern/c++/OSString'):
+        header = stubs / (name + '.h')
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text('#include "hid_sensor_fixture.h"\n')
+    exe = out / 'hid_sensor_host'
+    includes = [stubs, HERE, PKG / 'hid', POWER, PKG.parent / 'PianoThermal', INCLUDE]
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', *CFLAGS[1:], *('-I' + str(d) for d in includes),
+                    str(HERE / 'hid_sensor_host.cpp'), '-o', str(exe)], check=True)
+    run(exe)
 
 
 def extra_tests(out):
@@ -325,7 +340,7 @@ def addon_checks(pack, scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    suites = ('wire', 'fixed', 'orient', 'extra', 'persist', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel')
+    suites = ('wire', 'fixed', 'orient', 'hid', 'extra', 'persist', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel')
     parser.add_argument('--only', action='append', default=[], choices=suites)
     args = parser.parse_args()
     done = elsewhere(['python3', 'package/PianoSensors/tests/run-host-tests.py', *(f'--only={name}' for name in args.only)])
@@ -341,6 +356,8 @@ def main():
             run(build(out, 'fixed', [HERE / 'fixed.c', *src('SensorsFixed.c')], ['-lm']))
         if 'orient' in want:
             run(build(out, 'orient', [HERE / 'orient.c', *src('SensorsOrient.c')], ['-lm']))
+        if 'hid' in want:
+            hid_tests(out)
         if 'extra' in want:
             extra_tests(out)
         pack = None

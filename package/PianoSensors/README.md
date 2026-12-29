@@ -1,6 +1,30 @@
 # PianoSensors
 
-Piano's sensors for native macOS 27: ambient light (automatic brightness through PianoBacklight), the accelerometer (display rotation,
+## Mac temperature and battery sensors
+
+PianoThermal and PianoPower publish six built-in `IOHIDEventService` children by default.
+Apps such as 3DMark can query them independently of the SSC streams and sensor pack.
+Both event queries read the provider's latest registry snapshot and return signed 16.16 values.
+
+| Measurement | Usage page | Usage | Event type | Unit |
+|---|---|---|---|---|
+| CPU cluster 0, CPU cluster 1, GPU, battery | `0xff00` | 5 | 15 | °C |
+| Net battery current | `0xff08` | 2 | 25, power type 1 | A, positive while charging |
+| Battery voltage | `0xff08` | 3 | 25, power type 2 | V |
+
+Each CPU or GPU service selects the hottest usable passive zone from `SensorsDeciC`.
+`BatteryHIDSample` supplies the warmer pack temperature, mean voltage and summed current.
+A single responding pack can supply temperature and voltage. Current requires both packs.
+A missed sample from both gauges or a charger restart withdraws all three readings until
+the next gauge sample. The services remain discoverable and return no event for missing data.
+The power readings describe the battery only. Individual SoC rail measurements are unavailable.
+
+Run `python3 package/PianoSensors/tests/run-host-tests.py --only hid` for discovery, conversion,
+loss and recovery tests. See [the port notice](NOTICE.mac-hid-1228.md) for provenance.
+
+## SSC sensor hub
+
+Piano's SSC streams for native macOS 27 include ambient light (automatic brightness through PianoBacklight), the accelerometer (display rotation,
 the normal landscape while the keyboard cover is attached), opt-in proximity and magnetic heading telemetry, and gyroscope inventory. Every sensor
 hangs off the audio DSP's sensor hub (the SSC in `msm/adsp/sensor_pd`), so this is three things on PianoPower's running DSP:
 
