@@ -5,9 +5,11 @@
 import argparse
 import ctypes
 import math
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from picker_assets import MASTERS, PRIVATE_OUT, icon_directory, private_output, 
 
 ROOT = Path(__file__).resolve().parents[2]
 FIRMWARE = ROOT / "firmware/bootmenu"
+BOOT_LOGO = ROOT / "tooling/installer/boot-logo.pblg"
 RESOURCES = ROOT / "userland/piano-startup-disk/Sources/PianoStartupDisk/Resources"
 NAMES = tuple(MASTERS)
 SIZE = 256
@@ -54,6 +57,18 @@ def extract_sprite(path):
             raise ValueError(f"{path.name}: expected an isolated, black-backed icon")
         rgba.putalpha(alpha)
     return fit_sprite(rgba, path.name)
+
+
+def boot_logo(sprite):
+    """Pack the macOS silhouette like generate-boot-logo.js for Mu and DarwinBoot."""
+    from PIL import Image
+
+    # Match the 2× glyph bounds in DarwinBoot's boot-logo test. The installer
+    # runs on Linux, so it ships this mask instead of rendering a system font.
+    width, height = 153, 188
+    mask = sprite.getchannel("A")
+    pixels = mask.crop(mask.getbbox()).resize((width, height), Image.Resampling.LANCZOS).tobytes()
+    return struct.pack("<4s7I", b"PBLG", 1, width, height, 1, width, len(pixels), zlib.crc32(pixels)) + pixels
 
 
 def array(name, values):
@@ -278,6 +293,7 @@ def main():
     # The no-argument public maintainer command never reads private masters.
     sprites = load_sprites(FIRMWARE / "icons")
     (FIRMWARE / "picker_sprites.h").write_text(header_text(sprites), encoding="utf-8")
+    BOOT_LOGO.write_bytes(boot_logo(sprites["macos"]))
     if not args.sprites_only:
         font = subprocess.check_output(["swift", str(Path(__file__).with_name("bake-labels.swift"))])
         (FIRMWARE / "picker_font.h").write_bytes(font)

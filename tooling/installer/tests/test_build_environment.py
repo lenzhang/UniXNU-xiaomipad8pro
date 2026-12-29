@@ -61,6 +61,10 @@ class Environment(unittest.TestCase):
             target = copy / path.relative_to(BUILD['REPO'])
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+        logo = (copy / 'tooling/installer/boot-logo.pblg').read_bytes()
+        validator = runpy.run_path(str(BUILD['REPO'] / 'tooling/release/loader-kit/boot-logo.py'))
+        validator['validate'](logo)
+        self.assertEqual((min(logo[32:]), max(logo[32:])), (0, 255))
         # Up to the cryptography package, which a computer that runs the tests may not have.
         code = BUILD['PYTHON_CHECK'].split('from cryptography')[0].replace('/opt/piano/src', str(copy))
         result = subprocess.run([sys.executable, '-B', '-I', '-c', code], capture_output=True, text=True, cwd=self.folder)

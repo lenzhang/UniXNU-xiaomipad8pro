@@ -33,6 +33,10 @@ Three things are left out of the release, and the tablet puts them in ([assembly
   `uefi.own.bin` has the bytes that are ours. The tablet makes the same image again, byte for byte
   ([uefi_recipe.py](../tooling/firmware/uefi_recipe.py)).
 
+On install and update, the installer writes `EFI/UniXNU/boot-logo.bin` for the early firmware and DarwinBoot. The
+[asset baker](../tooling/bootmenu/bake-assets.py) makes the installer's PBLG v1 alpha mask from the macOS picker logo.
+The full-color menu lives in the FD. Rebuild the FD and its recipe when the picker artwork changes.
+
 The tablet also makes its own `EFI/UniXNU/identity.toml`, and keeps it at every update. Its chip identity is never the default of the
 builds, and its `rom` is the Wi-Fi address. Boot partition and ESP are read back after they are written. The way back is to Android: no
 older macOS is kept.
@@ -45,7 +49,7 @@ macOS of the release. Any other one is refused, with macOS unchanged. The entry 
 ## Making one
 
 CI makes it in [build.yml](../.github/workflows/build.yml), in the jobs `fd`, `kernel-kexts` and `maint-release`. On one computer, after a
-build of the kernel, the kexts and the FD (`tooling/firmware/build-fd.sh --allow-neutral-sprites`):
+build of the kernel, the kexts and the FD (`tooling/firmware/build-fd.sh`):
 
 ```sh
 export UNIXNU_RESEARCH=RESEARCH          # the checkouts of scripts/fetch-pins.py

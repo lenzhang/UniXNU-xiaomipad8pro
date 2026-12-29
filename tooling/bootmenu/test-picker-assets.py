@@ -113,6 +113,7 @@ class Payload(unittest.TestCase):
         baker = runpy.run_path(str(HERE / 'bake-assets.py'))
         sprites = baker['load_sprites'](PUBLIC.parent / 'icons')
         self.assertTrue(baker['header_text'](sprites) == PUBLIC.read_text(), 'rebake picker_sprites.h')
+        self.assertTrue(baker['boot_logo'](sprites['macos']) == baker['BOOT_LOGO'].read_bytes(), 'rebake boot-logo.pblg')
         for name in tuple(MASTERS)[:-1]:
             with Image.open(baker['RESOURCES'] / f'icon-{name}.png') as icon:
                 self.assertEqual(icon.tobytes(), sprites[name].tobytes(), name)

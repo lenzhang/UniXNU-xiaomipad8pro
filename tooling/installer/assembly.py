@@ -220,6 +220,8 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     parts['.adt'] = adt
     place = tree / folder
     place.mkdir(parents=True)
+    # Both firmware readers use this fixed ESP path, outside the versioned payload.
+    shutil.copyfile(Path(__file__).with_name('boot-logo.pblg'), tree / 'EFI/UniXNU/boot-logo.bin')
     kernel = place / menu_config.KERNEL
     shutil.copyfile(kc, kernel)
     for suffix, data in parts.items():

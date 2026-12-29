@@ -27,6 +27,7 @@ class Transactions(Case):
         esp = t.files()
         self.assertEqual(set(t.parts) - {p[1] for p in tablet.board.PROTECTED} - {'userdata', 'esp', 'macos_data', 'shared_data'},
                          {'linux_rootfs', 'macos_nvram'} if 'linux' in layout else {'macos_nvram'})
+        self.assertEqual(esp['EFI/UniXNU/boot-logo.bin'], (assembly.REPO / 'tooling/installer/boot-logo.pblg').read_bytes())
         menu = menu_config.parse(esp[tablet.MENU].decode())
         folder = menu_config.folder(menu['macos'])
         self.assertTrue(folder.startswith(f'EFI/UniXNU/Payloads/v-{version}-'), folder)
@@ -181,6 +182,12 @@ class Transactions(Case):
             self.assertIn(mine, esp[tablet.MENU].decode())
             self.assertIn('kt_fixed_zones=99', esp[tablet.MENU].decode())
         self.cuts(prepare, lambda t: self.app(t, 'reinstall-macos'), check, every=3)
+
+    def test_update_adds_the_logo_to_an_older_esp(self):
+        t = self.installed('android-macos')
+        (t.data('esp') / 'EFI/UniXNU/boot-logo.bin').unlink()
+        self.app(t, 'update', release=Release(t, **NEW)).run()
+        self.check(t, 'android-macos', '0.3.0')
 
     def test_an_update_keeps_the_data_and_not_the_version_before(self):
         def prepare():

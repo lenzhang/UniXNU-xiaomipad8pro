@@ -37,6 +37,7 @@ sys.path.insert(0, str(REPO / 'tooling/installer/tests'))
 import test_board_files  # noqa: E402
 import test_release_files  # noqa: E402
 from test_boot_image import v4  # noqa: E402
+picker = load('picker_assets', 'tooling/bootmenu/picker_assets.py')
 firmware = load('test_uefi_recipe', 'tooling/firmware/test-uefi-recipe.py')
 prebuilt, guard, recipe = maint.prebuilt, maint.guard, maint.uefi_recipe
 BOARD = runpy.run_path(str(REPO / 'tooling/build/board.py'))
@@ -107,7 +108,10 @@ class Built:
         self.write('selector.bin', b'selector')
         self.write('kernel.adt', test_board_files.release_tree())
         self.sources = firmware.checkouts(root / 'sources')
-        self.write('uefi.img', v4(firmware.firmware(recipe.compile_encoder(root), firmware.modules())))
+        modules = firmware.modules()
+        sprites = picker.sprite_arrays(picker.PUBLIC.read_text())
+        modules['UniXNU'] += b'picker: bundled sprites\0' + b''.join(part for tile in sprites.values() for part in tile.values())
+        self.write('uefi.img', v4(firmware.firmware(recipe.compile_encoder(root), modules)))
 
     def write(self, name, data):
         path = self.root / name
@@ -123,7 +127,9 @@ class Built:
         def run(command, **options):
             if str(command[1]).endswith('build-environment'):
                 (r / 'work').mkdir(exist_ok=True)
-                return (r / 'work/installer.img').write_bytes(installer_image(command[-1]))
+                logo = 'tooling/installer/boot-logo.pblg'
+                image = installer_image(command[-1], **{guard.SOURCES + logo: (REPO / logo).read_bytes()})
+                return (r / 'work/installer.img').write_bytes(image)
             return real(command, **options)
         real = subprocess.run
         with mock.patch.object(maint.sys, 'argv', argv), mock.patch.object(maint, 'subprocess', types.SimpleNamespace(
@@ -304,7 +310,9 @@ class Release(unittest.TestCase):
             output = assembly.unpacked(release, self.dist, work)
             assembly.unpacked(release, self.dist, work)   # the second time from the cache
         self.assertEqual(len(fetched), 3)
-        self.assertEqual((output / 'setup/uefi.img').read_bytes(), (self.base / 'built/uefi.img').read_bytes())
+        image = (output / 'setup/uefi.img').read_bytes()
+        self.assertEqual(image, (self.base / 'built/uefi.img').read_bytes())
+        self.assertEqual(picker.verify_firmware(image)['sprites'], 'bundled-v4')
         self.assertEqual((output / prebuilt.KERNEL).read_bytes(), self.members('kernel')[prebuilt.KERNEL])
         self.assertEqual(json.loads((output / 'native-kexts/PianoTorch/objects.json').read_text()), ['PianoTorch.o'])
         self.assertEqual(assembly.device_tree.blank((output / 'setup/kernel.adt').read_bytes()), (output / 'setup/kernel.adt').read_bytes())

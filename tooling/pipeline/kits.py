@@ -163,12 +163,13 @@ def make_kit(site, ready, pad, logs):
                 '--strict'], logs / 'userland-check.log', tree, env, f'{pad} userland check')
     identity = ensure_unit_identity(site, tree, pad, unit, common, env, logs)
     shutil.copytree(installed / f'camera-{KIT}', kit / f'camera-{KIT}', symlinks=True)
+    logo = unit.get('boot_logo', tree / 'tooling/installer/boot-logo.pblg')
     stage_sums = sha256(installed / f'ul-{KIT}/live/staging/SHA256SUMS')
     run_logged(['python3', '-B', 'tooling/release/compose-step36p16.py', '--step', STEP, '--installed-kit', installed,
                 '--installed-stage-sum', stage_sums, '--audited-kc-dir', collection, '--firmware-dir', collection / 'firmware',
                 '--mthp-mode', 1, '--cpuidle', 0, '--pads', pad, '--unit-identity', f'{pad}={identity}',
                 '--selector-v2', f"{pad}={unit['selector']}", '--selector-key', f"{pad}={unit['selector_key']}",
-                '--boot-logo', f"{pad}={unit['boot_logo']}", '--firmware-volume', common['firmware_volume'],
+                '--boot-logo', f'{pad}={logo}', '--firmware-volume', common['firmware_volume'],
                 common['base_kit'], kit, site.ledgers, common['avbtool'], unit['android_boot']],
                logs / 'compose.log', tree, env, f'{pad} EFI volume')
     run_logged(['python3', '-B', 'tooling/release/derive-step36p16-installers.py', '--step', STEP, common['base_kit'], kit,
