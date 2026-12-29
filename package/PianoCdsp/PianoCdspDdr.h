@@ -28,6 +28,20 @@ struct PianoCdspDdr {
         return true;
     }
 
+    // Called after the first stop attempt and PAS shutdown. The worker owns the vote
+    // through service stop too. Publish down (allowing an implied PM ack) only after
+    // any late apply has been reaped and its withdrawal confirmed.
+    template <typename Sleep>
+    void finishStop(const Sm8750RpmhIo &io, volatile uint32_t &up, Sleep sleep) {
+        unsigned quick = 3;
+        while (installed) {
+            sleep(quick ? 10u : 1000u);
+            if (quick) --quick;
+            stop(io);
+        }
+        __atomic_store_n(&up, 0u, __ATOMIC_RELEASE);
+    }
+
 private:
     int send(const Sm8750RpmhIo &io, bool apply) {
         if (!apply) return Sm8750RpmhCdspIcc(&io, nullptr, 0, &last);

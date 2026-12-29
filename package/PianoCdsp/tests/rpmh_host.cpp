@@ -218,19 +218,30 @@ void ddrOwnership()
         else CHECK(!d.tick(io, 1, false, 48000, true));
         CHECK(!d.installed && m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
     }
-    {
+    // Suspend with a stalled withdrawal, and final service stop with a stalled apply.
+    // Deliver the IRQ from the worker's sleep hook, after all three short retries.
+    for (bool lateApply : {false, true}) {
         Rsc m(1);
         const auto io = m.io();
         PianoCdspDdr d = {};
         d.bcms = bcms;
-        CHECK(!d.tick(io, 1, false, 42000, true));
+        volatile uint32_t up = 1;
+        m.holdWrite = lateApply;
+        CHECK(d.tick(io, 1, false, 42000, true) == (lateApply ? Sm8750RpmhTimeout : Sm8750RpmhOk));
         m.holdWrite = true;
-        CHECK(!d.stop(io));
-        CHECK(d.installed && d.bcms.valid);
-        CHECK(!d.stop(io));
-        m.completeLate();
-        CHECK(d.stop(io));
-        CHECK(!d.installed && !d.bcms.valid && m.ddrWrites == 2);
+        CHECK(!d.stop(io));  // before PAS shutdown
+        unsigned waits = 0;
+        d.finishStop(io, up, [&](unsigned ms) {
+            CHECK(__atomic_load_n(&up, __ATOMIC_ACQUIRE));  // no implied suspend ack
+            CHECK(d.bcms.valid && d.installed && !d.releases);
+            CHECK(m.ddrWrites == (lateApply ? 1u : 2u));
+            CHECK(ms == (waits < 3 ? 10u : 1000u));
+            if (++waits == 5) m.completeLate();
+        });
+        // Only here can the worker acknowledge suspend or return to the service-stop join.
+        CHECK(waits == 5 && !__atomic_load_n(&up, __ATOMIC_ACQUIRE));
+        CHECK(!d.installed && !d.bcms.valid && d.releases == 1);
+        CHECK(m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
     }
 }
 

@@ -1115,7 +1115,6 @@ bool shutdownDsp() {
 // The order is the reverse of bring-up: PAS (DSP then DTB), votes, load_state, metadata.
 bool tearDown() {
     __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
     bridgeTeardown();
     // Start withdrawal before PAS shutdown. A previously triggered TCS may still be completing.
     gDdr.stop(kRscIo);
@@ -1135,13 +1134,9 @@ bool tearDown() {
         say("shutdown incomplete: keeping PAS state, metadata and votes for cleanup retry");
     }
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
-    // Try again after shutdown and allow a short bounded interval for lock contention or a late IRQ.
-    for (unsigned retry = 0; gDdr.installed && retry < 3; ++retry) {
-        IOSleep(10);
-        gDdr.stop(kRscIo);
-    }
-    if (gDdr.installed) say("shutdown incomplete: DDR release unconfirmed, keeping BCMs for retry");
-    const bool released = !gDdr.installed && !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
+    // Neither powerAck() nor the worker exit may pass a pending withdrawal.
+    gDdr.finishStop(kRscIo, gUp, [](unsigned ms) { IOSleep(ms); });
+    const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
                           !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
                           !gDspImage.meta && !gDspImage.metaPrepared;
     const bool complete = pasDown && released;
@@ -1386,11 +1381,9 @@ void runCdsp() {
             stopHandshake();
         }
         powerAck();  // every stop the power tree asked for is answered here
-        // Park indefinitely unless a late DDR transaction still needs reconciliation.
         while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
-            waitEvents(gDdr.installed ? 1000 : 0);
-            if (gDdr.installed) gDdr.stop(kRscIo);
+            waitEvents(0);
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {__atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); powerAck();}
         }
     }
@@ -1611,7 +1604,7 @@ void PianoCdsp::stop(IOService *provider)
 }
 
 // kOff runs the stop handshake (the stop bit, stop-ack, the PAS shutdowns, the votes) on the DSP thread before the
-// system sleeps and acknowledges from there (worst case 8 s); kOn boots the DSP again after a stop.
+// system sleeps and acknowledges from there after DDR withdrawal. kOn boots the DSP again after a stop.
 IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
 {
     if (state == pianopower::kOn) {
@@ -1622,11 +1615,12 @@ IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
         }
         return kIOPMAckImplied;
     }
-    if (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE)) {
+    // Bring-up publishes gUp before clearing gBringingUp. Teardown keeps gUp set through DDR withdrawal.
+    if (__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) || __atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gPowerAckPending, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
         wake(kEvStop);
-        return 8 * 1000 * 1000;  // worst case: 2 s stop-ack, the shutdown calls, the last vote
+        return 8 * 1000 * 1000;  // PM estimate. A late TCS can outlive it and still needs withdrawal.
     }
     return kIOPMAckImplied;
 }
