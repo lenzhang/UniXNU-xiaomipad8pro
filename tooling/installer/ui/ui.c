@@ -13,6 +13,7 @@
 
 #include "ui.h"
 #include "xiaohongshu.h"
+#include "xiaohongshu_avatar.h"
 
 /* The screens were laid out for a panel 2400 px high. PX is a length of theirs on this one, UNITS the way back. */
 #define PANEL_W 3200
@@ -393,6 +394,7 @@ static void frame(int follow)
     if (follow) {
         lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 32);
         lv_obj_align(row, LV_ALIGN_BOTTOM_RIGHT, -M, -48);
+        lv_image_set_src(lv_image_create(row), &xhs_avatar);
         lv_obj_t *badge = box(row, 0, 0, 184, 84, 0xFF2442, -1, 0, 42);
         lv_obj_center(text(badge, "小红书", F52, 0xFFFFFF, 0));
         text(row, T(S_RED), F44, C_FG, 0);
