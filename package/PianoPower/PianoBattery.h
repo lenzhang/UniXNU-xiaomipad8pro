@@ -12,6 +12,7 @@
 // each is updated without the other, and a gauge value that is not known is taken out. owner: the service it is attached under.
 // Returns true once published.
 bool pianoBatteryUpdate(IOService *owner, const pianopower::BatteryValues &v);
-void pianoBatteryInvalidate();
+inline constexpr char kBatteryHidKey[] = "BatteryHIDSample";
+void pianoBatteryInvalidate(IOService *owner);
 
 #endif

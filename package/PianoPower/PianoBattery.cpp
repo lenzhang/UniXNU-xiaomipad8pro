@@ -503,8 +503,9 @@ const ReserveView &pianopower::batteryReserve()
   return gLevel;
 }
 
-void pianoBatteryInvalidate()
+void pianoBatteryInvalidate(IOService *owner)
 {
+  owner->removeProperty(kBatteryHidKey);
   if (gBattery) gBattery->stale();
 }
 

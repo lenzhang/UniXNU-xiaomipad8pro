@@ -188,16 +188,22 @@ else
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
   echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: eligible third-party PPS can still use the pump)" >&2
 fi
+k27_hidevent_headers
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$P/PenCharger/PenPower.cpp" \
   "$P/PenCharger/PianoPenCharger.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
   "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$P/AcDebounce.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
-  -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$D/package/common" -I "$O/gen" \
+  -I "$D/package/PianoSensors/hid" -I "$K27_HEADER_ROOT/inc-hid" -I "$HIDEVENT" -I "$K27_HEADER_ROOT/inc-gfx" \
+  -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's secure-call
 # lock word (package/include/PianoScmLock.h, docs/scm-lock.md).
 # The kernel must define the remaining imports.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoPower/objects.json" "$KERNEL" --library-prefix _piano_log_verbose \
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoPower/objects.json" "$KERNEL" \
+  --library-prefix __ZN17IOHIDEventService --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService \
+  --library-prefix __ZN10IOHIDEvent16temperatureEvent --library-prefix __ZN10IOHIDEvent10powerEvent \
+  --library-prefix _piano_log_verbose \
   --library-prefix _native_ufs_part_ --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat \
   --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm \

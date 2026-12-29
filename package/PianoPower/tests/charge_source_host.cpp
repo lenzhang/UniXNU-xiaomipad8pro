@@ -232,7 +232,7 @@ ReserveView gLevel = {true, false, false, kTimeUnknown};
 }  // namespace
 
 namespace pianopower {const ReserveView &batteryReserve() {return gLevel;}}
-[[maybe_unused]] static void pianoBatteryInvalidate() {}
+[[maybe_unused]] static void pianoBatteryInvalidate(void *) {}
 class PianoPower;
 static bool pianoBatteryUpdate(PianoPower *, const BatteryValues &v)
 {

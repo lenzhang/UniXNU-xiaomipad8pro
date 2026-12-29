@@ -1,0 +1,20 @@
+Origin: yzddmr6/onepluspad-2pro-macos ec07de40c45028ae8206e43ae18df29df86126fd
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.mac-hid-1228 (upstream LICENSE). Existing local licences remain in place.
+
+drivers/common/hid/ to package/PianoSensors/
+Sm8750HidSensor.h -> hid/HidSensor.h, with retained parent and OSData snapshot reads.
+IOKit/hid/IOHIDEvent.h -> hid/IOKit/hid/IOHIDEvent.h, temperature and power declarations.
+tests/hid_sensor_fixture.h and tests/hid_sensor_host.cpp -> tests/ under the same names.
+tests/host-tests.toml -> tests/run-host-tests.py (hid).
+
+drivers/soc/power/ErhaiPowerHid.h and ErhaiPower.cpp -> package/PianoPower/
+PianoPowerHid.h, BatteryHidSample.h, PianoPower.cpp and PianoBattery.cpp/.h.
+drivers/soc/thermal/Sm8750ThermalHid.h and Sm8750Thermal.cpp -> package/PianoThermal/
+PianoThermalHid.h and PianoThermal.cpp. The passive zones use the local Tsens.h map.
+
+ErhaiPower.json, Sm8750Thermal.json, drivers/soc/power/compile.py and
+tools/build-support/drivers.py -> tooling/k27/kext/Piano{Power,Thermal}.json
+and tooling/k27/build-native-piano-{power,thermal}.sh (IOHIDFamily and macOS ABI).
+docs/ARCHITECTURE{,.en}.md sensor entries -> package/PianoSensors/README.md.

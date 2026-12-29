@@ -132,6 +132,12 @@ class OSArray : public OSObject {
 typedef int IOReturn;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnUnsupported = int(0xe00002c7);
 class IOPMrootDomain;
+class OSData : public OSObject {
+ public:
+  std::vector<uint8_t> bytes;
+  OSData(const uint8_t *data, unsigned len) : bytes(data, data + len) {}
+};
+
 class IOService : public OSObject {
  public:
   OSDictionary registry;   // what ioreg shows
@@ -142,6 +148,13 @@ class IOService : public OSObject {
   void detach(IOService *) { attached = false; }
   void registerService(unsigned = 0) { registered = true; }
   bool setProperty(const char *key, OSObject *value) { return registry.setObject(key, value); }
+  bool setProperty(const char *key, void *bytes, unsigned length)
+  {
+    auto *data = new OSData(static_cast<uint8_t *>(bytes), length);
+    const bool ok = setProperty(key, data);
+    data->release();
+    return ok;
+  }
   bool setProperty(const char *key, uint64_t value, unsigned bits)
   {
     OSNumber *number = OSNumber::withNumber(value, bits);

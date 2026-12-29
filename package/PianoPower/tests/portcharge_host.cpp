@@ -82,7 +82,8 @@ __attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
   if (gVerbose) std::printf("%8llu %s\n", (unsigned long long)gNow, line);
 }
 
-[[maybe_unused]] static void pianoBatteryInvalidate() {}
+static unsigned batteryInvalidations;
+static void pianoBatteryInvalidate(void *) { ++batteryInvalidations; }
 struct Args {bool ps = true, mipps = true, reverseVbus = false, sourceLease = false; uint32_t ucsi = 0, writeMs = 3000;} gArgs;
 [[maybe_unused]] char gMippsText[200];
 [[maybe_unused]] PianoMippsKeys gMippsKeys;
@@ -574,12 +575,14 @@ void lifecycle()
   b.notify(1);
   b.run(2500);
   CHECK(sentPan(PIANO_MCA_PAN_ACK, 1).size() == 3);
+  batteryInvalidations = 0;
   gPdUp = false;
   b.p.fLinkChanged = 1;
   b.run(50);
   gFw.sent.clear();
   b.run(5000);
   CHECK(gFw.sent.empty());
+  CHECK(batteryInvalidations == 1);
   gPdUp = true; ++gPdUps;
   gFw.mutedPorts = 0;
   b.p.fLinkChanged = 1;
@@ -621,7 +624,9 @@ void lifecycle()
   b.run(100);
   gFw.mutedPorts = 0;
   gFw.sent.clear();
+  batteryInvalidations = 0;
   b.p.relinkMca(gNow, "test");
+  CHECK(batteryInvalidations == 1);
   b.run(1500);
   CHECK(sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1 && sentPan(PIANO_MCA_PAN_ACK, 0).empty());
 }

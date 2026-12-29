@@ -134,6 +134,8 @@ def build(source, out, flags):
     (tree / 'include/PianoPowerContract.h').write_text(POWER)
     (tree / 'include/PianoDisplayFollow.h').write_text(FOLLOW)
     thermal = tree / 'PianoThermal'
+    # The stall harness models the polling thread. PianoSensors exercises the HID children separately.
+    (thermal / 'PianoThermalHid.h').write_text('namespace pianothermal { inline void publishThermalHid(IOService *) {} }\n')
     for name, edits in HOOKS.items():
         text = (thermal / name).read_text()
         for old, new in edits:

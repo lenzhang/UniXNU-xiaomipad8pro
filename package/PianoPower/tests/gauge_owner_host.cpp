@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include "PianoBattery.cpp"
+#include "BatteryHidSample.h"
 #include "ChargeLog.h"
 #include "ChargerFix.h"
 #include "ChargePumpSession.h"
@@ -217,9 +218,16 @@ void missedAndRestored()
   Bench b;
   b.step(0);
   const long long stamp = b.num("UpdateTime");
+  CHECK(b.p->registry.getObject(kBatteryHidKey));
+  pianoBatteryInvalidate(b.p);
+  b.publish();  // a decision with pre-restart readings cannot refresh HID
+  CHECK(!b.p->registry.getObject(kBatteryHidKey));
+  b.sample();
+  CHECK(b.p->registry.getObject(kBatteryHidKey));
   b.gauges(false, false);
   b.step(5000);                                                   // one miss: the last sample stands, marked
   CHECK(b.off("TelemetryValid"));
+  CHECK(!b.p->registry.getObject(kBatteryHidKey));
   CHECK(b.num("Temperature") == 3150 && b.num("CycleCount") == 172 && b.num("UpdateTime") == stamp);
   b.step(5000);                                                   // 10 s old: still within two sample periods
   CHECK(b.num("Temperature") == 3150 && b.off("TelemetryValid"));
