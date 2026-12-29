@@ -723,7 +723,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
 {
     if(!handle)return kIOReturnBadArgument;*handle=0;resultClear(result_);
 #ifdef ADRENO830_MACOS
-    refusal_={};   /* UniXNU-piano: this call's refusal only */
+    __builtin_memset(&refusal_,0,sizeof(refusal_));   /* UniXNU-piano: this call's refusal only */
 #endif
     if(!attached_ || poisoned_)return VM_REFUSE(NotReady,kIOReturnNotReady,attached_,poisoned_,0,memory);
     PhaseClock clock;
@@ -869,7 +869,7 @@ IOReturn NativeAdrenoVm::mapClient(NativeAdrenoMemory *memory,uint64_t iova,unsi
             );
     VM_LOCKED;
 #ifdef ADRENO830_MACOS
-    refusal_={};
+    __builtin_memset(&refusal_,0,sizeof(refusal_));
     const auto finish=[&](IOReturn status) {
         if(refusal) {
             *refusal=status?refusal_:NativeAdrenoVmRefusal{};
@@ -1704,7 +1704,7 @@ inline __attribute__((always_inline)) IOReturn NativeAdrenoVm::mapPagedLocked(
 {
     if(!handle)return kIOReturnBadArgument;*handle=0;resultClear(result_);pg_->short_pages=0;
 #ifdef ADRENO830_MACOS
-    refusal_={};
+    __builtin_memset(&refusal_,0,sizeof(refusal_));
 #endif
     if(!attached_ || poisoned_)return VM_REFUSE(NotReady,kIOReturnNotReady,attached_,poisoned_,0,memory);
     PhaseClock clock;
@@ -1757,12 +1757,15 @@ inline __attribute__((always_inline)) IOReturn NativeAdrenoVm::mapPagedLocked(
         if(checked) {ArmSmmu4KPagedCancel(&pg_->space,&reservation);return fail(ArmSmmu4KIoError);}
     }
     clock.lap(0,2);
-    PagedSpans cursor={memory->spans(),memory->spanCount(),0};
-    const ArmSmmu4KPagedRuns runs={&cursor,pagedRun};
-    const ArmSmmu4KPagedAttrs attrs={permissions,writeback,shareability};
-    ArmSmmu4KPagedPlan plan;
-    status=ArmSmmu4KPagedMap(&pg_->space,&reservation,iova,bytes,&runs,&attrs,&plan);
-    ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* what the map did not take (nothing, as Need counted it) */
+    status=[&]() __attribute__((noinline)) {
+        PagedSpans cursor={memory->spans(),memory->spanCount(),0};
+        const ArmSmmu4KPagedRuns runs={&cursor,pagedRun};
+        const ArmSmmu4KPagedAttrs attrs={permissions,writeback,shareability};
+        ArmSmmu4KPagedPlan plan;
+        const ArmSmmu4KStatus mapped=ArmSmmu4KPagedMap(&pg_->space,&reservation,iova,bytes,&runs,&attrs,&plan);
+        ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* what the map did not take (nothing, as Need counted it) */
+        return mapped;
+    }();
     if(status)return fail(status);
     /* No TLB maintenance: ArmSmmu4KPagedMap wrote only descriptors that were invalid (W-025, NativeAdrenoSmmuProgrammer). */
     clock.lap(0,3);
@@ -1838,7 +1841,7 @@ IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsig
                 if(status==kIOReturnNoResources && pg_->short_pages)++pg_->stats.refused_tables;
 #ifdef ADRENO830_MACOS
                 if(refusal) {
-                    *refusal=status?refusal_:NativeAdrenoVmRefusal{};
+                    if(status)*refusal=refusal_;else __builtin_memset(refusal,0,sizeof(*refusal));
                     refusal->objects=objects_;refusal->spans=spanCount();refusal->capacity=capacity_;refusal->bytes=bytes_;
                 }
 #endif
