@@ -8,7 +8,6 @@ Every one of them goes on where an earlier attempt or a lost connection stopped,
 gets its name. The HTTP proxy of the session (network.Network.use_proxy) and the system's certificates hold for all of them."""
 import errno
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -43,7 +42,7 @@ def preflight():
 
 
 class Progress:
-    """Bytes done of a step's total, reported through CALLBACK(step, done, total)."""
+    """Bytes done of a step's total, reported through CALLBACK(step, done, total). Where that returns False, a download ends."""
 
     def __init__(self, callback, step, total):
         self.callback, self.step, self.total, self.done = callback or (lambda *a: None), step, total, 0
@@ -51,7 +50,7 @@ class Progress:
 
     def add(self, count):
         self.done += count
-        self.callback(self.step, min(self.done, self.total), self.total)
+        return self.callback(self.step, min(self.done, self.total), self.total)
 
 
 def _have(path, size, sha256):
@@ -104,11 +103,14 @@ class Piece(threading.Thread):
     def __init__(self, url, start):
         super().__init__(daemon=True)
         self.url, self.first = str(url), start
+        self.stopped = False
         self.data, self.error = bytearray(), None
         self.end = self.size = None   # of this piece and of the file, once the server has answered
         self.start()
 
     def take(self):
+        if self.stopped:
+            return
         at = self.first + len(self.data)
         request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
         try:
@@ -127,6 +129,8 @@ class Piece(threading.Thread):
                 self.end = self.size = stream.length
                 skip = at
             while block := stream.read1(min(skip, READ) or READ):
+                if self.stopped:
+                    return
                 if skip:
                     skip -= len(block)
                 else:
@@ -166,7 +170,13 @@ def download(url, destination, progress, check):
                 raise RuntimeError(f'{destination.name}: {error}') from error   # asking again would not help
             done += len(data)
             arrived = done + sum(len(piece.data) for piece in pieces[1:])
-            progress.add(arrived - told)   # also without news: the session ends after a while without a sign
+            try:
+                if progress.add(arrived - told) is False:   # called also without news: the session ends after a while without a sign
+                    raise InterruptedError('download interrupted')
+            except BaseException:
+                for piece in pieces:
+                    piece.stopped = True   # memory only; the caller owns the file
+                raise
             told = arrived
             while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
                 pieces.append(Piece(url, last.end))
@@ -226,35 +236,50 @@ def download_member(source, member, directory, progress, mirror=None):
     hashes to its pin; a partial download resumes."""
     final = directory / member['file']
     if _have(final, member['bytes'], member['sha256']):
-        progress.add(member['bytes'])
+        progress.add(member.get('compressed', member['bytes']))
         return final
     if mirror:
         get(Path(mirror) / member['file'], final, progress, member['sha256'])
         return final
     fetch = _fetch_inputs()
+    # Piano's pins give the extracted size. The ZIP directory supplies the wire size on the first request.
+    estimated = member.get('compressed', member['bytes'])
     part = directory / (member['file'] + '.part.json')
-    done = threading.Event()
+    done, stop = threading.Event(), threading.Event()
     result = {}
+    received = 0
+
+    def arrived(count):
+        nonlocal received
+        received = count
 
     def run():
         try:
-            result['part'] = fetch['download'](source, member, directory, 4)
+            result['part'] = fetch['download'](source, member, directory, 4, arrived, stop)
         except BaseException as error:   # noqa: BLE001 - carried to the caller
             result['error'] = error
         done.set()
     threading.Thread(target=run, daemon=True).start()
     reported = 0
-    while not done.wait(1):
+    while True:
+        finished = done.wait(1)
+        if finished and 'error' in result:
+            raise result['error']
+        if 'compressed' in member:
+            progress.total += member['compressed'] - estimated
+            estimated = member['compressed']
+        got = member['compressed'] if finished else received   # repeat stalled counts so the rate falls to zero
         try:
-            got = len(json.loads(part.read_text()).get('done', [])) * fetch['CHUNK']
-        except (OSError, ValueError):
-            continue
-        if got > reported:
-            progress.add(min(got, member['bytes']) - reported)
-            reported = min(got, member['bytes'])
-    if 'error' in result:
-        raise result['error']
-    progress.add(member['bytes'] - reported)
+            if progress.add(got - reported) is False:
+                raise InterruptedError('download interrupted')
+        except BaseException:
+            # The scratch filesystem is unmounted next: no thread may still hold the part.
+            stop.set()
+            done.wait()
+            raise
+        if finished:
+            break
+        reported = got
     content, found = fetch['finish'](member, result['part'], final)
     if found != member['sha256']:
         # A chunk that resumed wrong would fail every later attempt the same way: the next one starts the member afresh.
@@ -280,7 +305,7 @@ def started(callback, members, source, names=()):
     """The Progress of a download of MEMBERS and of the archives NAMES from SOURCE."""
     local = [Path(source) / name for name in names]
     archives = sum(path.stat().st_size for path in local) if local and Path(str(source)).is_dir() else PREBUILT
-    return Progress(callback, 'download', archives + sum(m['bytes'] for m in members))
+    return Progress(callback, 'download', archives + sum(m.get('compressed', m['bytes']) for m in members))
 
 
 def apple_images(source, members, cache, progress, mirror=None):
@@ -293,7 +318,7 @@ def apple_images(source, members, cache, progress, mirror=None):
         member = members[component]
         plain = cache / member['plain'] if member.get('plain') and component != 'OS' else None
         if plain and _have(plain, member['plain_bytes'], member['plain_sha256']):
-            progress.add(member['bytes'])
+            progress.add(member.get('compressed', member['bytes']))
             images[component] = plain
             continue
         archive = download_member(source, member, cache, progress, mirror)

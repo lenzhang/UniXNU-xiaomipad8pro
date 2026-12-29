@@ -44,6 +44,7 @@ import apple_aea  # noqa: E402
 
 PINS = REPO / 'tooling/repro'
 CHUNK = 32 << 20
+READ = 256 << 10   # match transfer.py
 SMALL = 64 << 20
 OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
@@ -68,12 +69,23 @@ def head(url):
         return int(response.headers['Content-Length']), response.headers.get('x-amz-meta-digest-sha256')
 
 
-def get_range(url, start, end, total=None):
+def get_range(url, start, end, total=None, progress=None, stop=None):
+    """Bytes START to END. PROGRESS(count) hears of what has arrived; STOP, an Event, ends the request at its next read."""
+    def go_on():
+        if stop and stop.is_set():
+            raise Failed('download interrupted')
+
     def get():
+        go_on()
         with request(url, start, end) as response:
             if response.status != 206 or (total and response.headers.get('Content-Range') != f'bytes {start}-{end}/{total}'):
                 raise OSError(f'not the requested range ({response.status} {response.headers.get("Content-Range")})')
-            data = response.read()
+            data = bytearray()
+            while block := response.read1(READ):
+                go_on()
+                data += block
+                if progress:
+                    progress(len(data))
         if len(data) != end - start + 1:
             raise OSError('short range response')
         return data
@@ -89,11 +101,11 @@ def get_range(url, start, end, total=None):
 class Ipsw:
     """The central directory of a remote ZIP (ZIP64 aware), read with two or three range requests."""
 
-    def __init__(self, url):
+    def __init__(self, url, stop=None):
         self.url = url
         self.size, self.server_sha256 = head(url)
         tail_start = max(0, self.size - (1 << 16) - 22)
-        tail = get_range(url, tail_start, self.size - 1, self.size)
+        tail = get_range(url, tail_start, self.size - 1, self.size, stop=stop)
         at = tail.rfind(b'PK\x05\x06')
         if at < 0:
             raise Failed('no ZIP end of central directory')
@@ -101,11 +113,11 @@ class Ipsw:
         if 0xffff in (count,) or 0xffffffff in (cd_size, cd_offset):
             locator = tail.rfind(b'PK\x06\x07', 0, at)
             (record_at,) = struct.unpack_from('<Q', tail, locator + 8)
-            record = get_range(url, record_at, record_at + 55, self.size)
+            record = get_range(url, record_at, record_at + 55, self.size, stop=stop)
             if record[:4] != b'PK\x06\x06':
                 raise Failed('bad ZIP64 end of central directory')
             count, cd_size, cd_offset = struct.unpack_from('<QQQ', record, 32)
-        directory = get_range(url, cd_offset, cd_offset + cd_size - 1, self.size)
+        directory = get_range(url, cd_offset, cd_offset + cd_size - 1, self.size, stop=stop)
         self.entries, at = {}, 0
         while at < len(directory):
             if directory[at:at + 4] != b'PK\x01\x02':
@@ -147,8 +159,8 @@ class Ipsw:
         raise Failed(f'no Erase identity for {device_class}')
 
 
-def data_start(url, header, method, total):
-    local = get_range(url, header, header + 29, total)
+def data_start(url, header, method, total, stop=None):
+    local = get_range(url, header, header + 29, total, stop=stop)
     if local[:4] != b'PK\x03\x04':
         raise Failed(f'{url}: no local header at {header}: the IPSW no longer has the pinned layout')
     (local_method,) = struct.unpack_from('<H', local, 8)
@@ -178,12 +190,12 @@ def pins(directory=PINS):
     return sources
 
 
-def locate(source, member):
+def locate(source, member, stop=None):
     """Add to MEMBER where SOURCE's server holds it: header, method and compressed size. The directory is read once a run."""
     if 'compressed' in member:
         return
     if 'entries' not in source:
-        ipsw = Ipsw(source['url'])
+        ipsw = Ipsw(source['url'], stop)
         if (ipsw.size, ipsw.server_sha256) != (source['bytes'], source['server_sha256']):
             raise Failed(f'{source["url"]}: the server now has another file ({ipsw.size} bytes, {ipsw.server_sha256})')
         source['entries'] = ipsw.entries
@@ -226,9 +238,10 @@ def remember(path, sha256):
         json.dumps({'bytes': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': sha256}) + '\n')
 
 
-def download(source, member, directory, jobs):
-    """The member's stored bytes into NAME.part, chunk by chunk; return the part file."""
-    locate(source, member)
+def download(source, member, directory, jobs, progress=None, stop=None):
+    """The member's stored bytes into NAME.part, chunk by chunk; return the part file. PROGRESS(bytes) hears of every read,
+    from the threads that make it; STOP: get_range's."""
+    locate(source, member, stop)
     name, total = member['file'], member['compressed']
     part, state_path = directory / (name + '.part'), directory / (name + '.part.json')
     state = {}
@@ -245,7 +258,7 @@ def download(source, member, directory, jobs):
     need = sum(min(CHUNK, total - i * CHUNK) for i in missing)
     if shutil.disk_usage(directory).free < need + (1 << 30):
         raise Failed(f'{name}: not enough free space in {directory} for {need >> 20} MiB')
-    start = state.get('start') or data_start(source['url'], member['header'], member['method'], source['bytes'])
+    start = state.get('start') or data_start(source['url'], member['header'], member['method'], source['bytes'], stop)
     lock, errors, received = threading.Lock(), [], [total - need]
     queue = list(missing)
     fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -256,7 +269,17 @@ def download(source, member, directory, jobs):
                                          'done': sorted(done)}))
         os.replace(temporary, state_path)
 
+    arrived = total - need   # with what incomplete chunks have so far, which a retry fetches again
+
     def worker():
+        def advance(count):
+            nonlocal arrived, high
+            if count > high:
+                with lock:
+                    arrived += count - high
+                    progress(arrived)
+                high = count
+
         try:
             while not errors:
                 with lock:
@@ -265,7 +288,11 @@ def download(source, member, directory, jobs):
                     index = queue.pop(0)
                 first = index * CHUNK
                 length = min(CHUNK, total - first)
-                os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1, source['bytes']), first)
+                high = 0
+                written = os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1,
+                                                  source['bytes'], advance if progress else None, stop), first)
+                if written != length:
+                    raise OSError(f'short write at {first}: {written} of {length} bytes')
                 with lock:
                     done.add(index)
                     received[0] += length
@@ -276,6 +303,8 @@ def download(source, member, directory, jobs):
     try:
         os.ftruncate(fd, total)
         save()
+        if progress:
+            progress(arrived)
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(jobs, len(missing))))]
         began, last = time.monotonic(), time.monotonic()
         first_received = received[0]
@@ -299,20 +328,31 @@ def download(source, member, directory, jobs):
 
 def finish(member, part, final):
     """Check the downloaded entry against the ZIP CRC-32; return (path of the content, its sha256)."""
+    def reject(reason):
+        for path in {part, content}:
+            path.unlink(missing_ok=True)
+        part.with_name(part.name + '.json').unlink(missing_ok=True)
+        raise Failed(f'{member["file"]}: {reason}: removed, run again')
+
     crc, sha, size = 0, hashlib.sha256(), 0
     if member['method'] == 8:
         content = final.with_name(final.name + '.inflate')
         engine = zlib.decompressobj(-15)
-        with open(part, 'rb') as source, open(content, 'wb') as out:
-            while block := source.read(16 << 20):
-                data = engine.decompress(block)
+        try:
+            with open(part, 'rb') as source, open(content, 'wb') as out:
+                while block := source.read(16 << 20):
+                    data = engine.decompress(block)
+                    crc, size = zlib.crc32(data, crc), size + len(data)
+                    sha.update(data)
+                    out.write(data)
+                data = engine.flush()
                 crc, size = zlib.crc32(data, crc), size + len(data)
                 sha.update(data)
                 out.write(data)
-            data = engine.flush()
-            crc, size = zlib.crc32(data, crc), size + len(data)
-            sha.update(data)
-            out.write(data)
+            if not engine.eof:
+                reject('incomplete deflate stream')
+        except zlib.error as error:
+            reject(error)
     elif member['method'] == 0:
         content = part
         with open(part, 'rb') as source:
@@ -322,11 +362,7 @@ def finish(member, part, final):
     else:
         raise Failed(f'{member["file"]}: ZIP method {member["method"]}')
     if size != member['bytes'] or f'{crc:08x}' != member['crc32']:
-        for path in {part, content}:
-            path.unlink(missing_ok=True)
-        part.with_name(part.name + '.json').unlink(missing_ok=True)
-        raise Failed(f'{member["file"]}: {size} bytes, CRC-32 {crc:08x}; the ZIP says {member["bytes"]}, '
-                     f'{member["crc32"]}: removed, run again')
+        reject(f'{size} bytes, CRC-32 {crc:08x}; the ZIP says {member["bytes"]}, {member["crc32"]}')
     return content, sha.hexdigest()
 
 
@@ -392,7 +428,7 @@ def decrypt_member(member, archive, directory, verify):
 
 def command_list(sources, args):
     for name, source in sources.items():
-        ipsw = Ipsw(source['url'])
+        ipsw = Ipsw(source['url'], stop)
         manifest = plistlib.loads(ipsw.read('BuildManifest.plist'))
         print(f'{name}: {manifest["ProductVersion"]} ({manifest["ProductBuildVersion"]}), {ipsw.size} bytes, '
               f'server sha256 {ipsw.server_sha256}')
