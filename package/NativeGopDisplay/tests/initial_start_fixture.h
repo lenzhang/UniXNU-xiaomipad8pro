@@ -75,6 +75,7 @@ struct {
 uint64_t gRetriedPanel;
 void registerInitialModeSysctl() {}
 unsigned lastNativeWidth, lastNativeHeight;
+unsigned lastVendor, lastProduct;
 uint64_t lastAspect;
 unsigned lastColorSpace, lastMinScale, lastMaxScale;   // ioavColorWithCapabilities' sixth word; RGBLayer_{MinScaleFraction,MaxScale}
 bool lastSRGB;
@@ -98,13 +99,13 @@ struct IOService {
 };
 class OSObject {};
 struct OSData : OSObject {
+  uint32_t width, height;
   static OSData *withBytes(const void *bytes, size_t size) {
     static OSData data;
-    static unsigned index;
-    constexpr unsigned widths[] = {3600, 3200, 2800, 2400, 2000};
+    assert(size == 8);
     const auto *pair = static_cast<const uint32_t *>(bytes);
-    const uint32_t w = __builtin_bswap32(pair[0]), h = __builtin_bswap32(pair[1]);
-    assert(size == 8 && w == widths[index++ % 5] && w * 2136 == h * 3200);
+    data.width = __builtin_bswap32(pair[0]);
+    data.height = __builtin_bswap32(pair[1]);
     return &data;
   }
 };
@@ -149,6 +150,12 @@ struct OSArray : OSObject {
     return &array;
   }
   void release() {}
+  OSData backings[5] = {};
+  bool setObject(OSData *data) {
+    assert(count < 5);
+    backings[count++] = *data;
+    return true;
+  }
   unsigned sizes[4] = {};
   bool setObject(OSNumber *n) {
     assert(count < 4);
@@ -183,6 +190,10 @@ bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, uns
     lastNativeWidth = unsigned(value);
   if (!strcmp(key, "NativeFormatVerticalPixels"))
     lastNativeHeight = unsigned(value);
+  if (!strcmp(key, "LegacyManufacturerID"))
+    lastVendor = unsigned(value);
+  if (!strcmp(key, "ProductID"))
+    lastProduct = unsigned(value);
   if (!strcmp(key, "PreciseAspectRatio"))
     lastAspect = value;
   if (!strcmp(key, "RGBLayer_MinScaleFraction"))
@@ -425,9 +436,18 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool prepareRefreshPair() { return (fModeIDs = OSArray::withCapacity(1)) != nullptr; }
   void get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) {}
   void nightShiftCall(const char *) {}
+  unsigned panelPublications = 0;
   bool setProperty(const char *key, OSArray *array)
   {
-    if (!strcmp(key, "scale-resolutions")) assert(!fExternal && !fPhysical && array->getCount() == 5);
+    if (!strcmp(key, "scale-resolutions")) {
+      assert(!fExternal && !fPhysical && array->getCount() == 5);
+      for (unsigned i = 0; i < 5; ++i) {
+        const auto &size = array->backings[i];
+        assert(size.width == 400 * (9 - i) && size.height == 267 * (9 - i));
+        assert(size.width * 2136 == size.height * 3200);
+      }
+      ++panelPublications;
+    }
     if (!strcmp(key, "TimingElements"))
       timingCount = array->getCount();
     return true;
@@ -1236,8 +1256,11 @@ int main()
     d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
     d.status = kIOReturnSuccess;
     d.reportedHz = 120;
+    lastVendor = lastProduct = 0;
     assert(d.start(&nub) && d.registered && d.connected);
     assert(d.fNativeModes && d.timingCount == 7 && elements.size() == 7 && d.fRefreshHz == 120);
+    assert(d.panelPublications == 1 && lastVendor == 0x61a9 && lastProduct == 0x8750);
+    assert(lastNativeWidth == 3200 && lastNativeHeight == 2136 && lastAspect == ((uint64_t(3200) << 16) / 2136));
     assert(elements[0].hz == 120 && elements[0].id == 1000 && elements[0].hfp == 234);
     assert(elements[1].hz == 60 && elements[1].id == 1001 && elements[1].hfp == 234);
     assert(elements[2].hz == 144 && elements[2].id == 1002 && elements[2].hfp == 42);

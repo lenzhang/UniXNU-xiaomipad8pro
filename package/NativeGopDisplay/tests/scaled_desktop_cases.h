@@ -101,7 +101,7 @@ int main()
     }
     // Exercise the four non-native eighths as well as existing arbitrary desktop sizes.
     for (const auto &size : {pianodpu::overlay::BaseSize{4266, 2848}, {3658, 2442}, {2844, 1898}, {2560, 1708},
-                             {3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}}) {
+                             {3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}, {2048, 1368}}) {
         Desktop desktop(size.width, size.height);
         const bool fits = pianodpu::overlay::scaledStride(size);
         std::memset(splash.data(), 0, splash.size());

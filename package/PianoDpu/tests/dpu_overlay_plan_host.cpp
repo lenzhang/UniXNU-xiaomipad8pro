@@ -135,7 +135,9 @@ static void scaledBase()
   constexpr Topology path{true, 6};
   const auto native = makePlan(path);
   assert(native.ok && !native.base[0].scaler && !native.base[1].scaler);
-  for (const BaseSize size : {BaseSize{2700, 1800}, {3600, 2400}, {2701, 1801}, {3201, 2136}, {12800, 534}, {800, 8544}}) {
+  // The non-native panel eighths (including odd heights) and macOS's 1024 x 684 HiDPI desktop.
+  for (const BaseSize size : {BaseSize{3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}, {2048, 1368},
+                              {2700, 1800}, {3600, 2400}, {2701, 1801}, {3201, 2136}, {12800, 534}, {800, 8544}}) {
     const auto plan = makePlan(path, 0, nullptr, size);
     assert(plan.ok && scaledStride(size) && plan.flush == native.flush && plan.fetchActive == native.fetchActive);
     assert(plan.base[0].src.x == 0 && plan.base[0].src.w == int32_t(size.width / 2));

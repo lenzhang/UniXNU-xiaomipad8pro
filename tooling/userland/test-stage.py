@@ -134,6 +134,7 @@ def manifest_tests(tmp):
     print('1. manifest')
     plan = stage.load_manifest(D / 'configs/userland.toml')
     names = {u['name']: u for u in plan['units']}
+    display_scale_tests(tmp / 'display', dict(plan, units=[names['piano-display-scales']]))
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
                          'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-job-lists', 'piano-keepawake',
                          'piano-swap-vm', 'piano-vm'}, 'configs/userland.toml: the expected units')
@@ -512,6 +513,32 @@ class Rig:
 
     def root(self, dest):
         return self.tmp / 'root' / dest.lstrip('/')
+
+
+def display_scale_tests(tmp, plan):
+    """Install the real manifest unit into a scratch Data volume and read it by the panel's IOAV identity."""
+    vendor, product = 0x61a9, 0x8750
+    dest = f'/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
+    tree = stage.staging_tree(plan, stage.build_all(plan, tmp / 'build'))
+    rows = [s.split('\t') for s in tree['manifest.tsv'][0].decode().splitlines() if s and not s.startswith('#')]
+    check([r[:6] + [r[8]] for r in rows] == [['piano-display-scales', 'file', '1', '0644', 'root', 'wheel', dest]],
+          'display override ships enabled at the panel vendor/product path')
+    rig = Rig(tmp, '/bin/sh')
+    stage.sync_tree(tmp / 'stage', tree)
+    code, log = rig.run('--live')
+    check(code == 0 and rig.root(dest).is_file(), 'display override installed by the live layer' + (log if code else ''))
+    with rig.root(dest).open('rb') as stream:
+        override = plistlib.load(stream)
+    check((override['DisplayVendorID'], override['DisplayProductID']) == (vendor, product)
+          and not (override.get('IOGFlags', 0) & 4) and 'default-resolution' not in override,
+          'panel keeps generated modes (including 1024x684) and native default selection')
+    pixels = [struct.unpack('>II', pair) for pair in override['scale-resolutions']]
+    check(pixels == [(400 * n, 267 * n) for n in (9, 8, 7, 6, 5)],
+          'five distinct exact-eighth backings without aspect or height rounding')
+    # SkyLight rounds positive half points up after dividing the backing by the scale.
+    check([((w + 1) // 2, (h + 1) // 2) for w, h in pixels] ==
+          [(1800, 1202), (1600, 1068), (1400, 935), (1200, 801), (1000, 668)],
+          'HiDPI point dimensions, including all three odd pixel heights')
 
 
 def charge_default_tests(tmp):
