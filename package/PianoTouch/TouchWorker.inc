@@ -172,8 +172,9 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   const bool blank = __atomic_exchange_n(&fBlankPending, false, __ATOMIC_ACQ_REL);
   const bool systemOff = __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE);
   const bool held = fPanelPark.state() != PanelPark::released;
+  const bool coverClosed = fHallFollow.dark();
   const int display = displayState();
-  fPower.step(systemOff, display, held || blank);
+  fPower.step(systemOff, display, held || blank || coverClosed);
   flushReleases();
   if (fScreenLock && __atomic_load_n(&fAxesWant, __ATOMIC_RELAXED) >= 0) {
     IOLockLock(fScreenLock);
@@ -211,7 +212,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   }
   // An entire off/on pair can arrive during DMA. Consume the off first,
   // then process the current lit state without sleeping on the old event.
-  if (blank && display != pianodisplay::kOff && !held && !systemOff) return 0;
+  if (blank && display != pianodisplay::kOff && !coverClosed && !held && !systemOff) return 0;
   if (fNativeDelivery.retry && wait > 1000) wait = 1000;  // waitParked release retry
   if (fMachine.phase != WakePhase::Active || inputQuiescing()) return wait;
 

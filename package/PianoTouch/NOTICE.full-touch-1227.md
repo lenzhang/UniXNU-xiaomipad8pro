@@ -30,8 +30,10 @@ Paths below are relative to the donor root and destinations are under `package/P
   Revisions `abbf51fcaf3ffa3361fc7c7a5537657e974f3f04`,
   `4220337596d18cdbdbff9b15fbd3aa30c0d637eb`,
   `5dbf2bae8e27441912a5d2ce00cc9386fad90b79`,
-  `41e71b2fc68bf8139aacbae5b092a8859d279e5a` and
-  `8f97cc8b3b9c6da303fae35f3aa6edf01cfe1bfb`.
+  `41e71b2fc68bf8139aacbae5b092a8859d279e5a`,
+  `8f97cc8b3b9c6da303fae35f3aa6edf01cfe1bfb` and
+  `5d7229a54befafdd4f37c872b8ac83462125d6b6` (closed keyboard cover hall-sensor follow in
+  `PianoDisplayFollow.h`, `TouchDisplay.inc`, `TouchWorker.inc`, `TouchRelease.inc` and `PianoTouch.cpp`).
   HID integration derived from ErhaiTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
   Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (package/PianoTouch/PianoTouch.cpp).
 * `drivers/common/touch/TouchWake.h`, `drivers/board/erhai/touch/Nt36536.cpp`,

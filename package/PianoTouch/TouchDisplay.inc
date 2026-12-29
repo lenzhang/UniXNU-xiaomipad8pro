@@ -28,6 +28,10 @@ bool PianoTouch::watchDisplay()
         auto *t = static_cast<PianoTouch *>(context);
         if (t->fUuidLock && !gArgs.nativeUuid[0] && t->fUuid.record(panel, t->fUuidLock)) t->wakeWorker();
       })) note("display: failed to watch NativeGopDisplay");
+  if (!fHallFollow.start([](void *context, int state) {
+        auto *t = static_cast<PianoTouch *>(context);
+        t->displayKick(state == pianodisplay::kOff);
+      }, this)) note("hall: failed to watch PianoKeyboard");
   if (fPower.followDisplay)
     fMutedDark.start(pianodark::kSlotTouch, [](void *context) {
       auto *t = static_cast<PianoTouch *>(context);

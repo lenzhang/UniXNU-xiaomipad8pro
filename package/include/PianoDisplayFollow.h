@@ -14,6 +14,9 @@
 // piano-dp-fake, shares the class and publishes no display power). Without the property (a NativeGopDisplay from before 2026-11-12)
 // the messages still arrive if it sends them (from 2026-11-11); state() is then what the property says, read at each message and at
 // start. Use it from one translation unit of a kext (its functions are inline).
+//
+// Follow(service, key) follows a boolean or number property of a board's own driver the same way: the driver sets it, then sends its
+// name (adapted from yzddmr6/onepluspad-2pro-macos 5d7229a54befafdd4f37c872b8ac83462125d6b6, BSD-2-Clause-Patent).
 #ifndef PIANO_DISPLAY_FOLLOW_H
 #define PIANO_DISPLAY_FOLLOW_H
 
@@ -44,9 +47,9 @@ copyPanel()
 		while (auto *service = OSDynamicCast(IOService, services->getNextObject())) {
 			OSObject *role = service->copyProperty("NativeGopDisplayRole");
 			OSString *name = OSDynamicCast(OSString, role);
-			const bool fake = name != nullptr && name->isEqualTo("piano-dp-fake");
+			const bool external = name != nullptr && (name->isEqualTo("piano-dp-fake") || name->isEqualTo("piano-dp-physical"));
 			OSSafeReleaseNULL(role);
-			if (!fake) {
+			if (!external) {
 				panel = service;
 				panel->retain();
 				break;
@@ -59,12 +62,12 @@ copyPanel()
 
 // The property as a state: -1 absent (no NativeGopDisplay, or before WindowServer's first power call), 0 off, 1 on.
 inline int
-readState(IOService *display)
+readState(IOService *display, const char *key = kPowerKey)
 {
 	if (display == nullptr) {
 		return kUnknown;
 	}
-	OSObject *o = display->copyProperty(kPowerKey);
+	OSObject *o = display->copyProperty(key);
 	int r = kUnknown;
 	if (OSBoolean *b = OSDynamicCast(OSBoolean, o)) {
 		r = b->isTrue() ? kOn : kOff;
@@ -89,8 +92,11 @@ marked(IOService *display)
 class Follow {
 public:
 	using Callback = void (*)(void *context, int state);
-	// Publication and stop adapted from Sm8750DisplayFollow.h, BSD-2-Clause-Patent.
+	// Publication, stop and service/key constructor adapted from Sm8750DisplayFollow.h, BSD-2-Clause-Patent.
 	using PublishedCallback = void (*)(void *context, IOService *display);
+
+	constexpr Follow() = default;
+	constexpr Follow(const char *service, const char *key) : service_(service), key_(key) {}
 
 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
 	bool
@@ -107,7 +113,7 @@ public:
 		if (lock_ == nullptr) {
 			return false;
 		}
-		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+		OSDictionary *match = IOService::serviceMatching(service_ ? service_ : "NativeGopDisplay");
 		if (match == nullptr) {
 			callback_ = nullptr;
 			onPublished_ = nullptr;
@@ -187,14 +193,14 @@ private:
 			return kIOReturnUnsupported;
 		}
 		const char *name = static_cast<const char *>(arg);
-		if (name == nullptr || strcmp(name, kPowerKey) != 0) {
+		Follow *self = static_cast<Follow *>(target);
+		if (name == nullptr || strcmp(name, self->key_) != 0) {
 			return kIOReturnSuccess;
 		}
-		Follow *self = static_cast<Follow *>(target);
 		IOLockLock(self->lock_);
 		if (!self->stopped_ && provider == self->display_) {
 			__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
-			self->update(readState(provider));
+			self->update(readState(provider, self->key_));
 		}
 		IOLockUnlock(self->lock_);
 		return kIOReturnSuccess;
@@ -230,7 +236,7 @@ private:
 		// Serialize the first read with callbacks. An old provider can still
 		// notify until its registration is removed below.
 		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
-		update(readState(service));
+		update(readState(service, key_));
 		IOLockUnlock(lock_);
 		if (oldInterest != nullptr) {
 			oldInterest->remove();
@@ -242,6 +248,7 @@ private:
 		}
 	}
 
+	const char *service_ = nullptr, *key_ = kPowerKey;
 	IOLock *lock_ = nullptr;
 	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
 	IOService *display_ = nullptr;

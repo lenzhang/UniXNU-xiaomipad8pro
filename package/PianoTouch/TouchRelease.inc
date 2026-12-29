@@ -14,6 +14,7 @@ void PianoTouch::releaseTouch()
   }
   fMutedDark.stop();
   fDisplayFollow.stop();
+  fHallFollow.stop();
   if (fPublished) { fPublished->remove(); fPublished = nullptr; }
   OSSafeReleaseNULL(fEventService);
   if (fScreen) {

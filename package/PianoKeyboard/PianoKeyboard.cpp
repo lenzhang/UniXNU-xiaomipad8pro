@@ -855,6 +855,7 @@ void PianoKeyboard::surveyHall()
        p.ctl, (p.ctl >> 2) & 15, p.ctl & 3, p.ctl & kOe ? "output" : "input", p.io, p.intrCfg, p.io & 1,
        fHall ? "open" : "closed", fHall, gArgs.lid ? "" : "; macOS is not told (piano-keyboard-lid=0)");
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
+  messageClients(kIOMessageServicePropertyChange, const_cast<char *>("piano-keyboard-hall"));
   fCover.setLidClosed(gArgs.lidDrop != 0 && fHall == 0);
   __atomic_store_n(&gHallPresent, 1u, __ATOMIC_RELEASE);
 }

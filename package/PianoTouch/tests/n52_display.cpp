@@ -143,6 +143,90 @@ testPanelReplacementUpdatesScreenAndEventService()
     assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
 }
 
+// The keyboard cover's hall sensor: a number of PianoKeyboard, 0 with the cover closed, unread counts as open.
+void
+testKeyboardCoverHallFollow()
+{
+    host_iokit::reset();
+    const char *const key = "piano-keyboard-hall";
+    auto *panel = new IOService("NativeGopDisplay");
+    panel->setProp(pianodisplay::kMessagesKey, new OSBoolean(true));
+    panel->setProp(pianodisplay::kPowerKey, new OSBoolean(true));
+    host_iokit::publishService(panel);
+
+    struct HallRig {
+        int calls = 0;
+        int last = pianodisplay::kUnknown;
+        static void onHall(void *ctx, int state)
+        {
+            auto *self = static_cast<HallRig *>(ctx);
+            ++self->calls;
+            self->last = state;
+        }
+    } rig;
+
+    pianodisplay::Follow hall{"PianoKeyboard", key};
+    assert(hall.start(&HallRig::onHall, &rig));
+    assert(!hall.found() && !hall.dark() && rig.calls == 0);
+
+    // Published before GPIO80 is read: kUnknown, not closed.
+    auto *keyboard = new IOService("PianoKeyboard");
+    host_iokit::publishService(keyboard);
+    assert(hall.found() && hall.state() == pianodisplay::kUnknown && !hall.dark() && rig.calls == 0);
+
+    // Unrelated property messages do not move the hall state.
+    keyboard->setProp(key, new OSNumber(0));
+    keyboard->messagePropertyChange(pianodisplay::kPowerKey);
+    assert(!hall.dark() && rig.calls == 0);
+
+    // Cover closed (0) while panel stays lit (external display clamshell) -> dark() true.
+    keyboard->messagePropertyChange(key);
+    assert(hall.dark() && rig.calls == 1 && rig.last == pianodisplay::kOff);
+
+    // Cover opened (1) -> dark() false.
+    keyboard->setProp(key, new OSNumber(1));
+    keyboard->messagePropertyChange(key);
+    assert(!hall.dark() && rig.calls == 2 && rig.last == pianodisplay::kOn);
+
+    hall.stop();
+    assert(keyboard->interestCount() == 0);
+    keyboard->release();
+    panel->release();
+    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+}
+
+void
+testCopyPanelSkipsPhysicalAndFakeExternalHeads()
+{
+    host_iokit::reset();
+    auto *fake = new IOService("NativeGopDisplay");
+    fake->setProperty("NativeGopDisplayRole", "piano-dp-fake");
+    fake->setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
+    host_iokit::publishService(fake);
+
+    auto *physical = new IOService("NativeGopDisplay");
+    physical->setProperty("NativeGopDisplayRole", "piano-dp-physical");
+    physical->setProperty("IOMFBUUID", "BFD67FC9-9200-453A-AA29-7B4469948A27");
+    host_iokit::publishService(physical);
+
+    // Neither external display head is mistaken for the built-in panel.
+    assert(pianodisplay::copyPanel() == nullptr);
+
+    auto *builtin = new IOService("NativeGopDisplay");
+    builtin->setProp(pianodisplay::kMessagesKey, new OSBoolean(true));
+    builtin->setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
+    host_iokit::publishService(builtin);
+
+    IOService *picked = pianodisplay::copyPanel();
+    assert(picked == builtin);
+    OSSafeReleaseNULL(picked);
+
+    builtin->release();
+    physical->release();
+    fake->release();
+    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+}
+
 }  // namespace
 
 int
@@ -162,6 +246,8 @@ main()
     assert(!host_iokit::liveLocks && !host_iokit::liveNotifiers && !host_iokit::liveObjects);
     testLatePublishAndInvalidUuidRejection();
     testPanelReplacementUpdatesScreenAndEventService();
+    testKeyboardCoverHallFollow();
+    testCopyPanelSkipsPhysicalAndFakeExternalHeads();
     std::printf("PASS touch display-sync host\n");
     return 0;
 }

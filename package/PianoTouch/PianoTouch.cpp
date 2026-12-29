@@ -43,8 +43,8 @@
 //   piano-touch-baseline=0   no idle-baseline update command (default: sent with 1, as the stock driver and Ubuntu; 0 before
 //                            2026-11-12)
 //   piano-touch-threshold=T  the contact threshold of the decoder (default 200)
-//   piano-touch-flip=B       auto (default: by the panel, BOE as processor Y, CSOT Y reversed; the calibration's panel wins over
-//                            gpio100 for this, and its invert_y over both); 0..3 explicit: bit 0 X, bit 1 Y flipped
+//   piano-touch-flip=B       auto (default: Y reversed on both BOE and CSOT panels; the calibration's panel wins over
+//                            gpio100 for panel selection, and its invert_y over both); 0..3 explicit: bit 0 X, bit 1 Y flipped
 //   piano-touch-poll=MS      wait for a busy SE2 when parking the panel (default 1)
 //   piano-wake-log=S         the "idle: N wakeups" line every S seconds (default 60, 0 none; shared with the other drivers)
 //   piano-touch-trace=1      more frame headers, and contact positions at level 2
@@ -588,7 +588,7 @@ class PianoTouch : public IOService {
   PanelPark fPanelPark;
   bool fJoined = false;
 
-  pianodisplay::Follow fDisplayFollow;
+  pianodisplay::Follow fDisplayFollow, fHallFollow{"PianoKeyboard", "piano-keyboard-hall"};   // 0: the cover is closed
   pianopower::DarkPoller fMutedDark;
   bool watchDisplay();
   void displayKick(bool off);
@@ -1930,7 +1930,7 @@ void PianoTouch::endInjected(uint64_t now)
 bool PianoTouch::inputQuiescing() const
 {
   return stopping() || __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE) || fPanelPark.state() != PanelPark::released ||
-         __atomic_load_n(&fBlankPending, __ATOMIC_ACQUIRE) || displayState() == pianodisplay::kOff;
+         __atomic_load_n(&fBlankPending, __ATOMIC_ACQUIRE) || fHallFollow.dark() || displayState() == pianodisplay::kOff;
 }
 
 // The CPU latency hold of a read burst (TouchPace.h BurstHold): taken when the panel turns busy, released 1.5 s after it was last
@@ -2143,7 +2143,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
   __atomic_store_n(&fInjectPending, false, __ATOMIC_RELEASE);
   IOLockUnlock(fInjectLock);
   const InjectScript &sc = *fInjectPlay;
-  const char *why = fMachine.phase != WakePhase::Active || !touchAccepting() || fRearm.waiting ? "touch is muted or waiting for clear glass"
+  const char *why = fMachine.phase != WakePhase::Active || !touchAccepting() || fRearm.waiting ? "touch is muted, cover is closed, or waiting for clear glass"
                     : trackerLive(fTracker) ? "a finger is on the panel"
                     : !nativeIdle(fNative) ? "a touch is going on" : nullptr;
   if (why) {

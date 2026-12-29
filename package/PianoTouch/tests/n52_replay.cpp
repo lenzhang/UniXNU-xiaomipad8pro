@@ -294,7 +294,7 @@ static bool bound(IOService *s, const char *uuid) {
     return value && value->isEqualTo(uuid);
 }
 
-enum Scenario { idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError };
+enum Scenario { idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, coverClamshell, startupError };
 static void replay(Scenario scenario) {
     host_iokit::reset();
     chip = {};
@@ -317,10 +317,11 @@ static void replay(Scenario scenario) {
     gArgs.confirm = 2;
     gArgs.flip = 4;
     gArgs.cpuHoldUs = 2000;
-    IOService panel("NativeGopDisplay"), replacement("NativeGopDisplay"), child("IOHIDEventService");
+    IOService panel("NativeGopDisplay"), replacement("NativeGopDisplay"), child("IOHIDEventService"), keyboard("PianoKeyboard");
     panel.setProperty("IOMFBUUID", uuidA);
     panel.setProperty(pianodisplay::kPowerKey, scenario != darkBoot);
     if (scenario != late) host_iokit::publishService(&panel);
+    if (scenario == coverClamshell) host_iokit::publishService(&keyboard);
     PianoTouch t;
 #if N52_CURRENT
     assert(t.watchDisplay());
@@ -342,6 +343,10 @@ static void replay(Scenario scenario) {
     auto power = [&](bool lit) {
         panel.setProperty(pianodisplay::kPowerKey, lit);
         panel.messagePropertyChange(pianodisplay::kPowerKey);
+    };
+    auto hall = [&](unsigned open) {
+        keyboard.setProp("piano-keyboard-hall", new OSNumber(open));
+        keyboard.messagePropertyChange("piano-keyboard-hall");
     };
     unsigned before = 0, phase = 0;
     bool darkIdle = false, stopped = false;
@@ -432,6 +437,45 @@ static void replay(Scenario scenario) {
                 finish();
             }
             break;
+        case coverClamshell: {
+            // External monitor connected: panel stays lit (kOn) while magnetic keyboard cover closes (hall=0),
+            // cancelling live touch and sleeping controller; opening cover (hall=1) reloads SRAM and resumes touch.
+            const unsigned down = kProbeFrames + kRefFrames + 3;
+            if (phase < down) {
+                produce(phase >= down - 3);
+                ++phase;
+                clockMs += 12;
+            } else if (phase == down) {
+                assert(t.fNative.downs == 1 && !nativeIdle(t.fNative));
+                hall(0);
+                before = writes;
+                latched = true;   // phantom contact from closed cover against glass must not be read
+                ++phase;
+                clockMs += 12;
+            } else if (phase == down + 1) {
+                darkIdle = !armed && writes == before && ms == 60000 && t.fMachine.phase == WakePhase::Asleep &&
+                           t.fNative.cancels == 1 && nativeIdle(t.fNative) && nativeBalanced(t.fNative);
+                hall(1);
+                ++phase;
+                clockMs += 50;
+            } else if (phase == down + 2) {
+                // Controller reloaded after cover opened; clear glass rearms, then fresh finger lands cleanly.
+                assert(armed && chip.bootChecks == 2 && t.fMachine.wakes == 1 && t.fMachine.reloads == 1);
+                produce();
+                ++phase;
+                clockMs += 12;
+            } else if (phase < down + 6) {
+                produce(true);
+                ++phase;
+                clockMs += 12;
+            } else {
+                check("closed cover sleeps lit panel touch, cancels contact and wakes cleanly",
+                      darkIdle && armed && chip.bootChecks == 2 && t.fMachine.wakes == 1 && t.fMachine.reloads == 1 &&
+                      t.fNative.downs == 2 && t.fNative.cancels == 1 && nativeBalanced(t.fNative));
+                finish();
+            }
+            break;
+        }
         case drop: case wake: case coalesced: case lostImage: case retry:
             if (!phase++) {
                 power(false);
@@ -537,7 +581,7 @@ static void replay(Scenario scenario) {
 }
 int main() {
     setbuf(stdout, nullptr);
-    for (auto s : {idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError}) replay(s);
+    for (auto s : {idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, coverClamshell, startupError}) replay(s);
     printf("N52 real caller: %u passed, %u failed\n", passed, failures);
     return failures ? 1 : 0;
 }
