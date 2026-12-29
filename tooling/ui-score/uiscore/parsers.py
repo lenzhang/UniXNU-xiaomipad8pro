@@ -115,7 +115,7 @@ def percentile(values, p):
     return s[min(k, len(s)) - 1]
 
 
-def frame_stats(times_us, start_us, end_us, period_ms=1000.0 / 60, active_gap_ms=250.0):
+def frame_stats(times_us, start_us, end_us, period_ms=1000.0 / 60, active_gap_ms=250.0, keep_intervals=False):
     """Presented-frame statistics of the latches inside [start, end).
 
     Intervals longer than active_gap_ms split the window into active segments (content stopped changing: not a miss).
@@ -134,7 +134,8 @@ def frame_stats(times_us, start_us, end_us, period_ms=1000.0 / 60, active_gap_ms
         if 0 <= i < seconds:
             per_second[i] += 1
     shown = len(active) + missed
-    return {
+    extra = {"intervals": [round(d, 3) for d in active]} if keep_intervals else {}
+    return {**extra,
         "latches": len(kept),
         "rate_hz": len(kept) / span_s,
         "active_intervals": len(active),

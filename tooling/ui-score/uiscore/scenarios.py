@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: MIT
+"""The scripted scenarios (SPEC.md): desktop S1-S10 and common apps A1-A11. Each runs inside Run.measure().
+Input only through HID; apps start through /usr/bin/open as the console user (uiprobe launch); no AppleScript."""
+import math
+import plistlib
+import shlex
+import time
+
+from . import content
+from .pad import now_us
+from .runner import MEDIA, P60, AERIAL_DIR, STORE
+
+AERIAL_A = "4C108785-A7BA-422E-9C79-B0129F1D5550"   # Tahoe Day
+AERIAL_B = "F604AF56-EA77-4960-AEF7-82533CC1A8B3"   # London
+AERIAL_FILES = {AERIAL_A: "4C10.mov", AERIAL_B: "F604.mov"}
+
+
+# ------------------------------------------------------------------------------------------------------ helpers
+def center_of(run, owner):
+    w = run.windows(owner)
+    if not w:
+        return None
+    _, x, y, ww, hh = w[0]
+    return x + ww // 2, y + hh // 2
+
+
+def scroll_block(run, m, seconds, notch=-1, every=0.016, kind="scroll"):
+    end = time.time() + seconds
+    while time.time() < end:
+        m.event(run.hid.scroll(notch, kind=kind), kind)
+        time.sleep(every)
+
+
+def scroll_probes(run, m, count=15, gap=0.45, notch=-1):
+    with m.phase("null-before-scroll-probes"):
+        time.sleep(2.0)
+    for i in range(count):
+        m.event(run.hid.scroll(notch if i % 2 == 0 else -notch, kind="probe-scroll"), "probe-scroll")
+        time.sleep(gap)
+
+
+def stage_media(run, local_dir):
+    """Long page, PDF, WAV pushed to the pad (deleted by cleanup)."""
+    run.pad.run(f"/bin/mkdir -p {MEDIA}")
+    content.long_html(f"{local_dir}/long.html")
+    content.pdf(f"{local_dir}/doc.pdf", 50)
+    content.wav(f"{local_dir}/tone.wav", 30)
+    with open(f"{local_dir}/note.txt", "w") as f:
+        f.write("ui-score typing test\n")
+    for n in ("long.html", "doc.pdf", "tone.wav", "note.txt"):
+        run.pad.push(f"{local_dir}/{n}", f"{MEDIA}/{n}")
+
+
+# ------------------------------------------------------------------------------------------------------ desktop
+def s1_idle_static(run, seconds=25):
+    with run.measure("S1", title="idle desktop, static wallpaper") as m:
+        m.extra["providers"] = run.wallpaper_providers()
+        with m.phase("null-idle"):
+            time.sleep(seconds)
+
+
+def s3_window_drag(run, seconds=20):
+    with run.measure("S3", procs=["Finder"], title="window drag (Finder, circles)") as m:
+        rec = run.launch(m, "Finder", ["-a", "Finder", "/System/Library"], "window")
+        time.sleep(1.5)
+        w = run.windows("Finder")
+        if not w:
+            m.note("no Finder window")
+            return
+        _, x, y, ww, hh = w[0]
+        grabbed = False
+        for fx, dy in ((0.5, 12), (0.62, 12), (0.5, 26), (0.3, 8)):
+            run.mouse_to(x + int(ww * fx), y + dy)
+            run.hid.button(True)
+            for _ in range(8):
+                run.hid.drag_step(5, 0)
+                time.sleep(0.01)
+            run.hid.button(False)
+            time.sleep(0.4)
+            w2 = run.windows("Finder")
+            if w2 and (w2[0][1], w2[0][2]) != (x, y):
+                grabbed = True
+                _, x, y, ww, hh = w2[0]
+                m.extra["grab_point"] = [fx, dy]
+                break
+        m.extra["grabbed"] = grabbed
+        if not grabbed:
+            m.note("could not grab a Finder title bar; drag phase measures pointer drags only")
+        run.hid.button(True)
+        with m.phase("drag"):
+            t_end = time.time() + seconds
+            k = 0
+            while time.time() < t_end:
+                a0, a1 = 2 * math.pi * k / 90, 2 * math.pi * (k + 1) / 90
+                dx = int(round(160 * (math.cos(a1) - math.cos(a0))))
+                dy = int(round(160 * (math.sin(a1) - math.sin(a0))))
+                m.event(run.hid.drag_step(dx, dy, kind="drag"), "drag")
+                time.sleep(0.008)
+                k += 1
+        with m.phase("null-drag-hold"):
+            time.sleep(1.5)
+        for i in range(15):
+            m.event(run.hid.drag_step(14 if i % 2 == 0 else -14, 0, kind="probe-drag"), "probe-drag")
+            time.sleep(0.4)
+        run.hid.button(False)
+        run.hid.key("cmd+w")
+
+
+def s4_scroll(run, seconds=8):
+    with run.measure("S4", procs=["Safari", "Finder"], title="scroll: Safari local long page, Finder list") as m:
+        rec = run.launch(m, "Safari", ["-a", "Safari", f"{MEDIA}/long.html"], "page")
+        time.sleep(3)
+        c = center_of(run, "Safari")
+        if c:
+            run.mouse_to(*c)
+        with m.phase("safari-scroll"):
+            scroll_block(run, m, seconds, -1)
+            scroll_block(run, m, seconds, 1)
+        scroll_probes(run, m)
+        run.quit_app("Safari")
+        run.launch(m, "Finder", ["-a", "Finder", "/System/Library/Frameworks"], "list")
+        time.sleep(1.0)
+        run.hid.key("cmd+2")   # list view
+        time.sleep(1.0)
+        c = center_of(run, "Finder")
+        if c:
+            run.mouse_to(*c)
+        with m.phase("finder-scroll"):
+            scroll_block(run, m, seconds, -1)
+            scroll_block(run, m, seconds / 2, 1)
+        run.hid.key("cmd+w")
+
+
+def s5_mission_control(run, n=5):
+    with run.measure("S5", procs=["Dock"], title="Mission Control open/close x5") as m:
+        with m.phase("mission-control"):
+            for _ in range(n):
+                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+                time.sleep(1.4)
+                m.event(run.hid.key("ctrl+up", kind="probe-mc"), "probe-mc")
+                time.sleep(1.4)
+
+
+def s6_spotlight(run, n=3):
+    with run.measure("S6", procs=["Spotlight"], title="Spotlight open, type (Launchpad: none on 27)") as m:
+        with m.phase("spotlight"):
+            for _ in range(n):
+                m.event(run.hid.key("cmd+space", kind="probe-open"), "probe-open")
+                time.sleep(1.0)
+                for t in run.hid.type("terminal", gap_s=0.15, kind="probe-type"):
+                    m.event(t, "probe-type")
+                time.sleep(1.0)
+                run.hid.key("esc")
+                time.sleep(0.4)
+                run.hid.key("esc")
+                time.sleep(1.0)
+
+
+def s7_launches(run):
+    apps = [("Safari", ["-a", "Safari", f"{run_media()}/long.html"]), ("System Settings", ["-a", "System Settings"]),
+            ("Terminal", ["-a", "Terminal"])]
+    with run.measure("S7", procs=[a for a, _ in apps] + ["Finder"], title="app launch cold then warm") as m:
+        # Finder runs always: its 'launch' is a new window; cold = a restarted Finder
+        run.pad.run("/usr/bin/killall Finder")
+        time.sleep(0.3)
+        run.pad.root("/usr/sbin/purge", timeout=120)
+        run.launch(m, "Finder", ["-a", "Finder", "/Applications"], "cold")
+        time.sleep(1.0)
+        run.hid.key("cmd+w")
+        time.sleep(1.0)
+        run.launch(m, "Finder", ["-a", "Finder", "/Applications"], "warm")
+        time.sleep(0.5)
+        run.hid.key("cmd+w")
+        for owner, args in apps:
+            run.cold_warm(m, owner, args)
+
+
+def run_media():
+    return MEDIA
+
+
+def s9_sleep_wake(run, sleep_s=12, safety_s=50):
+    """pmset sleepnow with an RTC wake as the safety net; a HID key wakes it; wake -> first new latch, display on, WS answers."""
+    with run.measure("S9", title="sleep/wake: wake to usable desktop") as m:
+        run.pad.root(f"/usr/bin/pmset relative wake {safety_s}")
+        run.pad.root("/usr/bin/pmset sleepnow")
+        time.sleep(sleep_s)
+        t_wake = run.hid.key("shift", kind="wake")
+        back = None
+        for _ in range(120):
+            r = run.pad.run("/usr/sbin/sysctl -n machdep.piano_dpu_idle_state", timeout=10)
+            if r.returncode == 0:
+                back = now_us()
+                break
+            time.sleep(0.5)
+        run.clock.sync()
+        # host times after the wake map with the new offset (the pad's mach clock paused while asleep)
+        m.event(t_wake, "probe-wake")
+        m.extra["ssh_back_ms"] = (back - t_wake) / 1000 if back else None
+        lit = None
+        for _ in range(40):
+            if run.pad.run("/usr/sbin/sysctl -n machdep.piano_dpu_idle_state").stdout.find("display=on") >= 0:
+                lit = now_us()
+                break
+            time.sleep(0.25)
+        m.extra["display_on_ms"] = (lit - t_wake) / 1000 if lit else None
+        t0 = now_us()
+        front = run.probe("front")
+        m.extra["ws_answer_ms"] = (now_us() - t_wake) / 1000 if front.strip() else None
+        m.extra["sleep_line"] = run.pad.run("/usr/sbin/sysctl -n machdep.piano_sleep").stdout[:400]
+        time.sleep(2)
+
+
+# ------------------------------------------------------------------------------------------------------ wallpaper
+def store_path(run):
+    return f"{run.home}/{STORE}"
+
+
+def wallpaper_backup(run, local_dir):
+    data = run.pad.run(f"/bin/cat {shlex.quote(store_path(run))} | /usr/bin/base64", timeout=60).stdout
+    import base64
+    raw = base64.b64decode("".join(data.split()))
+    plistlib.loads(raw)   # a valid plist or raise: never write over the store without a good backup
+    with open(f"{local_dir}/Index.plist.orig", "wb") as f:
+        f.write(raw)
+    run.pad.run(f"/bin/cp -p {shlex.quote(store_path(run))} {PAD_DIR_Q()}/Index.plist.orig")
+    run.store_orig = raw
+    return raw
+
+
+def PAD_DIR_Q():
+    from .pad import PAD_DIR
+    return PAD_DIR
+
+
+def wallpaper_write(run, local_dir, raw, name):
+    p = f"{local_dir}/{name}"
+    with open(p, "wb") as f:
+        f.write(raw)
+    run.pad.push(p, f"{PAD_DIR_Q()}/{name}")
+    run.pad.run(f"/bin/cp {PAD_DIR_Q()}/{name} {shlex.quote(store_path(run))} && /usr/bin/killall WallpaperAgent")
+
+
+def stage_aerials(run, assets_dir):
+    vdir = f"{run.home}/{AERIAL_DIR}"
+    run.pad.run(f"/bin/mkdir -p {shlex.quote(vdir)}")
+    for aid, fname in AERIAL_FILES.items():
+        dst = f"{vdir}/{aid}.mov"
+        if run.pad.run(f"/bin/test -e {shlex.quote(dst)}").returncode == 0:
+            run.log(f"  aerial {aid} already on the pad: kept, not removed later")
+            continue
+        run.log(f"  pushing aerial {fname} -> {dst}")
+        run.pad.push(f"{assets_dir}/{fname}", dst)
+        run.added_aerials.append(dst)
+
+
+def s8_s2_s10(run, local_dir, assets_dir, soak_min=10, s2_seconds=25):
+    orig = wallpaper_backup(run, local_dir)
+    stage_aerials(run, assets_dir)
+    a_raw, n = content.aerial_index(orig, AERIAL_A)
+    b_raw, _ = content.aerial_index(orig, AERIAL_B)
+    try:
+        with run.measure("S8a", procs=["WallpaperAgent", "WallpaperAerialsExtension", "VTDecoderXPCService"],
+                         title="wallpaper switch static -> aerial (Tahoe)") as m:
+            m.extra["desktops_set"] = n
+            with m.phase("switch"):
+                m.event(now_us(), "switch")
+                wallpaper_write(run, local_dir, a_raw, "Index.plist.a")
+                time.sleep(15)
+        time.sleep(3)
+        with run.measure("S2", procs=["WallpaperAerialsExtension", "VTDecoderXPCService"], period_ms=1000 / 30,
+                         title="idle desktop, aerial playing") as m:
+            with m.phase("aerial-idle"):
+                time.sleep(s2_seconds)
+        with run.measure("S8b", procs=["WallpaperAgent", "WallpaperAerialsExtension", "VTDecoderXPCService"],
+                         title="wallpaper switch aerial -> aerial (London)") as m:
+            with m.phase("switch"):
+                wallpaper_write(run, local_dir, b_raw, "Index.plist.b")
+                time.sleep(15)
+        if soak_min:
+            s10_soak(run, soak_min)
+    finally:
+        with run.measure("S8c", procs=["WallpaperAgent"], title="wallpaper switch aerial -> static (restore)") as m:
+            with m.phase("switch"):
+                run.pad.run(f"/bin/cp -p {PAD_DIR_Q()}/Index.plist.orig {shlex.quote(store_path(run))} && /usr/bin/killall WallpaperAgent")
+                time.sleep(10)
+            back = run.pad.run(f"/bin/cat {shlex.quote(store_path(run))} | /usr/bin/base64").stdout
+            import base64
+            cur = base64.b64decode("".join(back.split()))
+            m.extra["restored_providers"] = content.wallpaper_providers(cur)
+        for path in run.added_aerials:
+            run.pad.run(f"/bin/rm -f {shlex.quote(path)}")
+            run.log(f"  removed {path}")
+        run.added_aerials = []
+
+
+def s10_soak(run, minutes):
+    with run.measure("S10", procs=["WallpaperAerialsExtension", "Safari", "Finder"], period_ms=P60,
+                     title=f"soak {minutes} min: aerial + periodic drag/scroll") as m:
+        t_end = time.time() + minutes * 60
+        k = 0
+        while time.time() < t_end:
+            # periodic S3: a 10 s pointer circle with the button up over the desktop (no window needed)
+            with m.phase(f"circle-{k}"):
+                end = time.time() + 10
+                j = 0
+                while time.time() < end:
+                    a0, a1 = 2 * math.pi * j / 90, 2 * math.pi * (j + 1) / 90
+                    run.hid.move(int(round(120 * (math.cos(a1) - math.cos(a0)))), int(round(120 * (math.sin(a1) - math.sin(a0)))))
+                    time.sleep(0.008)
+                    j += 1
+            # periodic S4: Safari scroll 10 s
+            if k % 2 == 0:
+                run.launch(m, "Safari", ["-a", "Safari", f"{MEDIA}/long.html"], f"soak-{k}")
+                time.sleep(2)
+                c = center_of(run, "Safari")
+                if c:
+                    run.mouse_to(*c)
+                with m.phase(f"scroll-{k}"):
+                    scroll_block(run, m, 5, -1)
+                    scroll_block(run, m, 5, 1)
+                run.quit_app("Safari")
+            m.checkpoint_ring()
+            rest = min(40, max(0, t_end - time.time()))
+            with m.phase(f"aerial-{k}"):
+                time.sleep(rest)
+            m.checkpoint_ring()
+            k += 1
+
+
+# ------------------------------------------------------------------------------------------------------ apps
+def a1_safari(run, youtube_url, web_url):
+    def use(m):
+        c = center_of(run, "Safari")
+        if c:
+            run.mouse_to(*c)
+        with m.phase("scroll-local"):
+            scroll_block(run, m, 6, -1)
+            scroll_block(run, m, 6, 1)
+        scroll_probes(run, m, count=10)
+        with m.phase("tabs"):
+            run.hid.key("cmd+t")
+            time.sleep(1.5)
+            for _ in range(5):
+                m.event(run.hid.key("ctrl+tab", kind="probe-tab"), "probe-tab")
+                time.sleep(0.8)
+        run.pad.asuser(f"/usr/bin/open -a Safari {shlex.quote(web_url)}")
+        time.sleep(6)
+        with m.phase("scroll-web"):
+            scroll_block(run, m, 6, -1)
+        run.pad.asuser(f"/usr/bin/open -a Safari {shlex.quote(youtube_url)}")
+        time.sleep(8)
+        c = center_of(run, "Safari")
+        run.hid.key("k")   # YouTube's play/pause key: a user gesture for the autoplay policy
+        time.sleep(3)
+        with m.phase("video-youtube"):
+            time.sleep(30)
+
+    with run.measure("A1", procs=["Safari", "com.apple.WebKit.WebContent", "com.apple.WebKit.GPU"], title="Safari") as m:
+        run.cold_warm(m, "Safari", ["-a", "Safari", f"{MEDIA}/long.html"], use=use)
+
+
+def a2_textedit(run, chars=200):
+    def use(m):
+        c = center_of(run, "TextEdit")
+        if c:
+            run.mouse_to(*c)
+            run.hid.click()
+        time.sleep(0.5)
+        run.hid.key("cmd+down")
+        with m.phase("null-before-typing"):
+            time.sleep(2.0)
+        text = ("the quick brown fox jumps over the lazy dog " * 6)[:chars]
+        with m.phase("typing"):
+            for t in run.hid.type(text, gap_s=0.09, kind="probe-key"):
+                m.event(t, "probe-key")
+        with m.phase("scroll"):
+            scroll_block(run, m, 4, 1)
+
+    with run.measure("A2", procs=["TextEdit"], title="TextEdit typing (Notes: launch only, no notes written)") as m:
+        run.cold_warm(m, "TextEdit", ["-a", "TextEdit", f"{MEDIA}/note.txt"], use=use)
+        if "Notes" in run.apps_present:
+            run.cold_warm(m, "Notes", ["-a", "Notes"])
+
+
+def a3_preview(run):
+    def use(m):
+        c = center_of(run, "Preview")
+        if c:
+            run.mouse_to(*c)
+        with m.phase("page-through"):
+            for _ in range(20):
+                m.event(run.hid.key("pagedown", kind="probe-page"), "probe-page")
+                time.sleep(0.35)
+        with m.phase("scroll"):
+            scroll_block(run, m, 5, -1)
+        with m.phase("zoom"):
+            for k in ("cmd+=", "cmd+=", "cmd+=", "cmd+minus", "cmd+minus", "cmd+minus"):
+                m.event(run.hid.key(k, kind="probe-zoom"), "probe-zoom")
+                time.sleep(0.6)
+
+    with run.measure("A3", procs=["Preview"], title="Preview 50-page PDF") as m:
+        run.cold_warm(m, "Preview", ["-a", "Preview", f"{MEDIA}/doc.pdf"], use=use)
+
+
+def launch_only(run, sid, owners, title):
+    present = [o for o in owners if o in run.apps_present]
+    with run.measure(sid, procs=present, title=title) as m:
+        m.extra["missing"] = [o for o in owners if o not in run.apps_present]
+        for o in present:
+            def use(m, o=o):
+                c = center_of(run, o)
+                if c:
+                    run.mouse_to(*c)
+                with m.phase(f"scroll-{o}"):
+                    scroll_block(run, m, 4, -1)
+            run.cold_warm(m, o, ["-a", o], use=use)
+
+
+def a5_media(run):
+    with run.measure("A5", procs=["QuickTime Player", "VTDecoderXPCService", "coreaudiod"], period_ms=1000 / 30,
+                     title="QuickTime 4K HEVC clip + local audio") as m:
+        clip = run.qt_clip
+        if not clip:
+            m.note("no 4K HEVC clip on the pad: video part skipped")
+        else:
+            rec = run.launch(m, "QuickTime Player", ["-a", "QuickTime Player", clip], "cold-video")
+            time.sleep(2)
+            run.hid.key("space")
+            with m.phase("video-4k-hevc"):
+                time.sleep(30)
+            run.quit_app("QuickTime Player")
+        run.launch(m, "QuickTime Player", ["-a", "QuickTime Player", f"{MEDIA}/tone.wav"], "audio")
+        time.sleep(1.5)
+        run.hid.key("space")
+        with m.phase("audio"):
+            time.sleep(10)
+        run.quit_app("QuickTime Player")
+        if "Music" in run.apps_present:
+            run.cold_warm(m, "Music", ["-a", "Music"])
+
+
+def a6_maps(run):
+    def use(m):
+        c = center_of(run, "Maps")
+        if c:
+            run.mouse_to(*c)
+        with m.phase("pan"):
+            run.hid.button(True)
+            for i in range(300):
+                run.hid.drag_step(4 if (i // 75) % 2 == 0 else -4, 2 if (i // 150) == 0 else -2)
+                time.sleep(0.008)
+            run.hid.button(False)
+        with m.phase("zoom"):
+            scroll_block(run, m, 4, 1, every=0.03)
+            scroll_block(run, m, 4, -1, every=0.03)
+
+    with run.measure("A6", procs=["Maps"], title="Maps pan/zoom") as m:
+        run.cold_warm(m, "Maps", ["-a", "Maps"], use=use)
+
+
+def a8_terminal(run):
+    def use(m):
+        time.sleep(1)
+        run.hid.type("ls -R /System/Library | head -20000")
+        with m.phase("ls-scroll"):
+            run.hid.key("return")
+            time.sleep(10)
+
+    with run.measure("A8", procs=["Terminal"], title="Terminal ls -R scroll") as m:
+        run.cold_warm(m, "Terminal", ["-a", "Terminal"], use=use)
+
+
+SETTINGS_PANES = ["com.apple.Displays-Settings.extension", "com.apple.Sound-Settings.extension",
+                  "com.apple.wifi-settings-extension", "com.apple.Battery-Settings.extension",
+                  "com.apple.Keyboard-Settings.extension"]
+
+
+def a9_settings(run):
+    def use(m):
+        with m.phase("panes"):
+            for p in SETTINGS_PANES:
+                m.event(now_us(), "probe-pane")
+                run.pad.asuser(f"/usr/bin/open {shlex.quote('x-apple.systempreferences:' + p)}")
+                time.sleep(2.0)
+
+    with run.measure("A9", procs=["System Settings", "App Store"], title="System Settings 5 panes, App Store") as m:
+        run.cold_warm(m, "System Settings", ["-a", "System Settings"], use=use)
+        if "App Store" in run.apps_present:
+            run.cold_warm(m, "App Store", ["-a", "App Store"])
+
+
+def a10_camera(run):
+    with run.measure("A10", procs=["Photo Booth", "FaceTime"], period_ms=1000 / 30, title="Photo Booth / FaceTime camera preview") as m:
+        for o in ("Photo Booth", "FaceTime"):
+            if o not in run.apps_present:
+                continue
+            run.quit_app(o)
+            rec = run.launch(m, o, ["-a", o], "cold")
+            with m.phase(f"preview-{o}"):
+                time.sleep(10)
+            run.quit_app(o)
+
+
+def a11_third_party(run, limit=5):
+    names = run.third_party[:limit]
+    with run.measure("A11", procs=names, title="third-party apps (launch)") as m:
+        m.extra["third_party"] = run.third_party
+        for o in names:
+            run.cold_warm(m, o, ["-a", o])
