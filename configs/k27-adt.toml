@@ -88,7 +88,7 @@
 # "Apple M1 Pro". The model identifier and every compatible/target-type value above stay the VM's.
 "product-name" = "Xiaomi Pad 8 Pro"
 "product-description" = "Xiaomi Pad 8 Pro · github.com/lenzhang/UniXNU-xiaomipad8pro (© 2026 lenzhang)"
-"product-soc-name" = "Snapdragon 8 Elite · © lenzhang (github.com/lenzhang/UniXNU-xiaomipad8pro)"
+"product-soc-name" = "Snapdragon 8 Elite"
 
 ["adt"."product"."u32"]
 "artwork-device-subtype" = 0
