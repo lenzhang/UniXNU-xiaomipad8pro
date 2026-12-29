@@ -221,8 +221,7 @@ static void dm253(id<MTLDevice> device, char**)
         require(tilesOf(image, heap, tile16).size() == 2 && heap.usedSize == 2 * tile16, "dm253 two tiles by the GPU's arguments");
     }
 
-    // --- Moved: the memory goes along, but not to a tile that has some. The hardware swaps the 1 KiB halves of each 2 KiB in every other
-    // column of pages: a tile that is an odd number of pages wide or high and changes its column keeps its texels only if they are swapped.
+    // --- Moved: even and odd tile columns keep the same byte order.
     @autoreleasepool {
         const auto check = [&](NSUInteger by) {
             auto descriptor = inTiles(device, 4, 1);
@@ -244,9 +243,7 @@ static void dm253(id<MTLDevice> device, char**)
             require(!mapped(from) && tilesOf(to, heap, tile16) == tiles && heap.usedSize == tile16, "dm253 a tile's memory moved");
             std::vector<uint32_t> now(words.size());
             tileWords(to, now, false);
-            const NSUInteger swapped = by % 2 * 256;   // a tile of 32-bit texels is one page of 64 by 16 across
-            for (size_t i = 0; i < words.size(); ++i)
-                require(now[i] == words[i ^ swapped], "dm253 a tile keeps its texels at its new place");
+            require(now == words, "dm253 a tile keeps its texels at its new place");
         };
         check(2);
         check(1);
@@ -444,6 +441,26 @@ static void dm253(id<MTLDevice> device, char**)
         require(!std::memcmp(bytes, words.data(), 4096) && !bytes[4096] &&
                 std::all_of(bytes + 4097, bytes + 5120, [](uint8_t byte) { return byte == 0x5a; }) && !bytes[5120],
                 "dm253 what is copied and filled is there");
+
+        // A placement copy from an even to an odd tile column must alias all
+        // four pages. R32 pages are 64 by 16, and an odd page column would
+        // reverse the 1 KiB halves inside each 2 KiB of the alias.
+        auto* pair = inTiles(device, 2, 1);
+        pair.placementSparsePageSize = MTLSparsePageSize16;
+        auto aliases = [device newTextureWithDescriptor:pair];
+        require(aliases && (pair.width / 2) % (2 * 64) == 0, "dm253 same swizzle in adjacent R32 tiles");
+        const MTL4UpdateSparseTextureMappingOperation left = {map, one(0, 0), 0, 0, 0};
+        [queue4 updateTextureMappings:aliases heap:memory operations:&left count:1];
+        settle();
+        const auto original = pagesOf(aliases);
+        const MTL4CopySparseTextureMappingOperation right = {one(0, 0), 0, 0, MTLOriginMake(1, 0, 0), 0, 0};
+        [queue4 copyTextureMappingsFromTexture:aliases toTexture:aliases operations:&right count:1];
+        settle();
+        const auto both = pagesOf(aliases);
+        require(mapped(aliases) == 8, "dm253 adjacent aliases");
+        for (size_t i = 0; i < original.size(); ++i)
+            if (original[i])
+                require(both[i] == original[i] && std::ranges::count(both, original[i]) == 2, "dm253 each page is shared");
 
         // --- Textures of Metal 4, their tail too.
         auto* placed = inTiles(device, 3, 2, 16, MTLPixelFormatR32Uint, MTLSparsePageSize64);

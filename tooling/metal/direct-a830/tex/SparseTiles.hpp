@@ -26,9 +26,19 @@ struct TileShape {
     bool operator==(const TileShape&) const = default;
 };
 
+// One 4 KiB macrotile in format blocks, matching Transfer::copy.
+constexpr TileShape sparse_page_shape(const FormatInfo& format, uint32_t samples, bool mutable_format)
+{
+    const uint32_t bytes = format.bytes * samples;
+    const bool narrow = bytes == 1 || (format.rg8() && samples == 1 && !mutable_format);
+    const uint32_t height = (narrow ? 8 : bytes == 32 ? 2 : 4) * 4;
+    return {sparse_page / (bytes * height), height};
+}
+
 // In format blocks. Only formats whose texels the GPU keeps tiled, in one plane, can be sparse. The XR formats are left out: the
 // frontend converts them on the CPU, which has no view of a sparse texture.
-constexpr std::optional<TileShape> sparse_tile_shape(const FormatInfo& format, TextureType type, uint32_t samples, uint32_t tile_bytes)
+constexpr std::optional<TileShape> sparse_tile_shape(const FormatInfo& format, TextureType type, uint32_t samples, uint32_t tile_bytes,
+                                                     bool mutable_format = false)
 {
     const bool one_row = type == TextureType::d1 || type == TextureType::d1_array || type == TextureType::buffer;
     const bool two_planes = format.format == Format::depth32_stencil8 || format.format == Format::x32_stencil8 ||
@@ -38,6 +48,14 @@ constexpr std::optional<TileShape> sparse_tile_shape(const FormatInfo& format, T
         samples > 8 || format.numeric == Numeric::Video || format.numeric == Numeric::XR ||
         (tile_bytes != 16384 && tile_bytes != 65536 && tile_bytes != 262144))
         return std::nullopt;
+    // Below 16 bytes, Mesa's block_x/y_xormask swaps 1 KiB halves inside each page
+    // according to its column and row. A copied mapping must alias the original
+    // bytes, so every tile must start in an even column AND row. The larger
+    // sizes already do. For four pages use 2x2 instead of a possible 1x4.
+    if (tile_bytes == 4 * sparse_page && format.bytes * samples < 16) {
+        const auto page = sparse_page_shape(format, samples, mutable_format);
+        return TileShape{2 * page.width, 2 * page.height};
+    }
     const uint32_t doublings = uint32_t(std::countr_zero(tile_bytes / (format.bytes * samples)));
     return TileShape{1u << (doublings + 1) / 2, 1u << doublings / 2};
 }
@@ -75,12 +93,11 @@ struct PageGrid {
         const auto& format = format_info(spec.format);
         const auto& mip = layout.mips()[level];
         const uint32_t bytes = format.bytes * spec.samples;
-        const bool narrow = bytes == 1 || (format.rg8() && spec.samples == 1 && !spec.mutable_format);
-        const uint32_t height = (narrow ? 8 : bytes == 32 ? 2 : 4) * 4; // 64 bytes: 1x4 sectors, see Transfer::copy
-        PageGrid grid{sparse_page / (bytes * height), height, 0, 0, 0};
+        const auto page = sparse_page_shape(format, spec.samples, spec.mutable_format);
+        PageGrid grid{page.width, page.height, 0, 0, 0};
         grid.pitch = mip.row_pitch / (grid.block_width * bytes);
         grid.rows = uint32_t(mip.slice_bytes / (uint64_t(grid.pitch) * sparse_page));
-        const uint32_t banks = narrow ? 32 : 16;
+        const uint32_t banks = page.height == 32 ? 32 : 16;
         grid.bank_mask = (grid.pitch % banks ? 0 : 1) | (grid.pitch % (2 * banks) ? 0 : 2);
         return grid;
     }
@@ -98,7 +115,7 @@ public:
     SparseTiles(const TextureLayout& layout, uint32_t tile_bytes) : tile_bytes(tile_bytes), layout_(layout)
     {
         const auto& spec = layout.spec();
-        const auto shape = sparse_tile_shape(format_info(spec.format), spec.type, spec.samples, tile_bytes);
+        const auto shape = sparse_tile_shape(format_info(spec.format), spec.type, spec.samples, tile_bytes, spec.mutable_format);
         if (!shape || layout.mips()[0].mode != LayoutMode::tiled || !layout.tile_all())
             throw std::invalid_argument("a texture of this format, type or layout cannot be sparse");
         shape_ = *shape;
@@ -202,20 +219,19 @@ public:
         }
     }
 
-    // Formats below 16 bytes swap the two halves of each 2 KiB in every other column of pages, and in every fourth row of sectors
-    // (Mesa's block_x_xormask and block_y_xormask). Where a tile is an odd number of pages wide, its bytes depend on its place.
-    bool swaps_halves(const SparseTile& tile) const
+    // Metal 4 copies mappings, including holes. Snapshot the places before
+    // changing any of them because source and destination can overlap.
+    bool copy_mappings(const SparseTiles& source, std::span<const SparseTile> from, std::span<const SparseTile> to)
     {
-        if (!layout_ || tile.level >= tail_level || format_info(layout_->spec().format).bytes * layout_->spec().samples >= 16)
+        if (from.size() != to.size() || source.tile_bytes != tile_bytes)
             return false;
-        const auto grid = PageGrid::of(*layout_, tile.level);
-        return (tile.x * (shape_.width / grid.block_width) ^ tile.y * (shape_.height / grid.block_height)) & 1;
-    }
-
-    static void swap_halves(std::span<std::byte> memory)
-    {
-        for (size_t at = 0; at + 2048 <= memory.size(); at += 2048)
-            std::swap_ranges(memory.begin() + ptrdiff_t(at), memory.begin() + ptrdiff_t(at + 1024), memory.begin() + ptrdiff_t(at + 1024));
+        std::vector<Place> places;
+        places.reserve(from.size());
+        for (const auto& tile : from)
+            places.push_back(source.place_of(tile));
+        for (size_t i = 0; i < to.size(); ++i)
+            put(to[i], std::move(places[i]));
+        return true;
     }
 
     const uint32_t tile_bytes;

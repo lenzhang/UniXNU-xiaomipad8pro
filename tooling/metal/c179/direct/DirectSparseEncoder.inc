@@ -5,8 +5,7 @@
 // changes are the driver's work between two parts of the command buffer, after the jobs before them.
 //
 // Adapted from https://github.com/yzddmr6/onepluspad-2pro-macos b0ce91f9 and 5d6a7e1a, userland/metal/driver/ResourceStateEncoder.mm
-// and metal4/Queue4.mm (BSD-2-Clause-Patent; tooling/metal/UPSTREAM). Changed: Direct's own tasks, and a move keeps what is in tiles
-// whose halves the hardware swaps.
+// and metal4/Queue4.mm (BSD-2-Clause-Patent; tooling/metal/UPSTREAM). Changed: Direct's own tasks and page-aligned tile geometry.
 
 static void directSparseIgnored(const char* cause)
 {
@@ -57,23 +56,13 @@ static void directMapTiles(NAMDirectTexture* texture, MTLSparseTextureMappingMod
 static void directMoveTiles(DirectSparse& source, const std::vector<tex::SparseTile>& from,
                             DirectSparse& destination, const std::vector<tex::SparseTile>& to)
 {
-    std::vector<uint32_t> swapped;
     for (size_t i = 0; i < std::min(from.size(), to.size()); ++i) {
         const auto place = source.tiles.place_of(from[i]);
         if (!place.memory || destination.tiles.place_of(to[i]).memory)
             continue;
         source.tiles.put(from[i], {});
         destination.tiles.put(to[i], place);
-        if (source.tiles.swaps_halves(from[i]) != destination.tiles.swaps_halves(to[i]))
-            swapped.push_back(place.tile);
     }
-    if (swapped.empty())
-        return;
-    // While nothing has these tiles. The memory of a heap has a CPU view, whatever its storage mode is.
-    source.bind();
-    const NSUInteger bytes = source.heap->tileBytes;
-    for (const uint32_t tile : swapped)
-        DirectSparse::Tiles::swap_halves(render::unwrap(source.heap->backing.get()).contents().subspan(tile * bytes, bytes));
 }
 
 // Metal 4: the tiles get those of a heap from the one at `offset` on, or lose what they have.
@@ -87,19 +76,12 @@ static void directPlaceTiles(DirectSparse& sparse, const std::vector<tex::Sparse
     for (const auto& tile : tiles)
         sparse.tiles.put(tile, maps ? DirectSparse::Tiles::Place{memory, u32(offset++)} : DirectSparse::Tiles::Place{});
 }
-// Metal 4: the same memory at two places. Texels below 16 bytes read back in order only where both tiles are in columns and rows of
-// pages of the same parity (SparseTiles::swaps_halves); no page table can change that.
+// SparseTiles aligns tile origins to the same page parity, so both aliases keep their texels.
 static void directCopyTiles(const DirectSparse& source, const std::vector<tex::SparseTile>& from,
                             DirectSparse& destination, const std::vector<tex::SparseTile>& to)
 {
-    if (from.size() != to.size() || source.tiles.tile_bytes != destination.tiles.tile_bytes)
-        return directSparseIgnored("tiles_of_another_size");
-    std::vector<DirectSparse::Tiles::Place> places;   // first, for the two may be one resource's and overlap
-    places.reserve(from.size());
-    for (const auto& tile : from)
-        places.push_back(source.tiles.place_of(tile));
-    for (size_t i = 0; i < to.size(); ++i)
-        destination.tiles.put(to[i], std::move(places[i]));
+    if (!destination.tiles.copy_mappings(source.tiles, from, to))
+        directSparseIgnored("tiles_of_another_size");
 }
 
 @interface NAMDirectResourceStateEncoder : NAMDirectEncoder <MTLResourceStateCommandEncoder>
