@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[3]
 
 CASE = r'''
@@ -50,7 +52,7 @@ def main():
     parser.add_argument('--revision', help='read the production method from this Git revision')
     args = parser.parse_args()
     path = 'package/NativeGopDisplay/NativeGopDisplay.cpp'
-    source = (subprocess.check_output(['git', 'show', f'{args.revision}:{path}'], cwd=ROOT, text=True) if args.revision
+    source = (subprocess.check_output(['git', 'show', f'{args.revision}:{path}'], cwd=ROOT, text=True, env=GIT_ENV) if args.revision
               else (ROOT / path).read_text())
     begin = source.index('\nIOReturn NativeGopDisplay::swap_set_color_matrix(')
     method = source[begin:source.index('\n}\n', begin) + 3]

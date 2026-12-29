@@ -24,6 +24,8 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / 'tooling/k27'))
 from k27_xnu_input import resolve_xnu  # noqa: E402
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 PATCHES = {name[:4]: ROOT / 'patches/k273' / name for name in (
     '0002-k273-pipe2-retval-abi.patch', '0003-k273-pipe2-clofork.patch',
     '0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch')}
@@ -169,7 +171,7 @@ def failures(work, code, types, include, leases=1, sanitize=False):
 
 
 def reverse(tree, number):
-    subprocess.run(['git', '-C', tree, '--git-dir=/dev/null', 'apply', '--reverse', '--whitespace=nowarn', PATCHES[number]], check=True)
+    subprocess.run(['git', '-C', tree, '--git-dir=/dev/null', 'apply', '--reverse', '--whitespace=nowarn', PATCHES[number]], check=True, env=GIT_ENV)
 
 
 def main():

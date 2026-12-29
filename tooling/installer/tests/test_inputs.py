@@ -16,6 +16,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import inputs  # noqa: E402
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 
 class Inputs(unittest.TestCase):
     def setUp(self):
@@ -26,12 +28,12 @@ class Inputs(unittest.TestCase):
 
     def repository(self, name, text):
         path = self.root / name
-        subprocess.run(['git', 'init', '-q', path], check=True)
+        subprocess.run(['git', 'init', '-q', path], check=True, env=GIT_ENV)
         (path / 'a.txt').write_text(text)
-        subprocess.run(['git', '-C', path, 'add', 'a.txt'], check=True)
+        subprocess.run(['git', '-C', path, 'add', 'a.txt'], check=True, env=GIT_ENV)
         subprocess.run(['git', '-C', path, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c',
-                        'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'pin'], check=True)
-        return path, subprocess.check_output(['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip()
+                        'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'pin'], check=True, env=GIT_ENV)
+        return path, subprocess.check_output(['git', '-C', path, 'rev-parse', 'HEAD'], text=True, env=GIT_ENV).strip()
 
     def test_a_failed_fetch_leaves_nothing_at_the_destination(self):
         upstream, commit = self.repository('upstream', 'pinned')

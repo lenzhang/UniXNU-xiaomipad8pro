@@ -13,6 +13,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_ROOT = ROOT / 'patches/k273'
@@ -35,7 +37,7 @@ class Darwin26AbiTests(unittest.TestCase):
     def test_setfd_clofork_helper(self):
         with TemporaryDirectory(prefix='piano-fd-clofork-') as out:
             subprocess.run(['git', '-C', out, '--git-dir=/dev/null', 'apply', '--include=bsd/kern/k27_fd_clofork.h',
-                            PATCH_ROOT / COMPLETION], check=True)
+                            PATCH_ROOT / COMPLETION], check=True, env=GIT_ENV)
             subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', f'-I{out}/bsd/kern',
                             ROOT / 'tooling/k273/fd-abi/test_fd_clofork.c', '-o', f'{out}/t'], check=True)
