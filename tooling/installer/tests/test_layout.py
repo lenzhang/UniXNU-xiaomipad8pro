@@ -89,6 +89,18 @@ class Layouts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 layout.plan(new, 'android-linux-macos', sizes)
 
+    def test_the_other_type_bk07_has_on_some_tablets(self):
+        table = self.table()
+        bk07 = table.part('bk07')
+        for changed, fine in ((layout.replace(bk07, kind=layout.board.ALSO['bk07']), True), (layout.replace(bk07, kind='X'), False),
+                              (layout.replace(bk07, kind=layout.board.ALSO['bk07'], last=bk07.last - 1), False)):
+            other = layout.replace(table, parts=[changed if p is bk07 else p for p in table.parts])
+            if fine:
+                self.assertEqual(layout.validate(other), 'stock')
+            else:
+                with self.assertRaisesRegex(ValueError, 'Protected partition 24'):
+                    layout.validate(other)
+
     def test_a_table_that_is_not_this_tablets_is_refused(self):
         table = disks.Gpt(self.disk)
         table.sgdisk('--change-name=20:other')

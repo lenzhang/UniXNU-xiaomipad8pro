@@ -56,3 +56,6 @@ PROTECTED = (
     (32, 'rescue', 191488, 224255, '5594C694-C871-4B5F-90B1-690A6F68E0F7'),
     (33, 'super', 224256, 3632127, '89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38'),
 )
+# The type of a protected partition that tablets have two of: bk07's was read as the one above on the unit the table comes from, and is
+# this one on the first tablet the installer ran on. Its place and size are the same.
+ALSO = {'bk07': '18E5CA2F-A642-488B-82D3-96E444258252'}

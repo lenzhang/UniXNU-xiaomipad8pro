@@ -100,6 +100,7 @@ class Android(unittest.TestCase):
         self.assertEqual(table, f'0 16 linear {stock_firmware.SUPER} 4096\n16 4 linear {stock_firmware.SUPER} 9000\n')
         created = [c for c in self.shell.commands if c.startswith('dmsetup')]
         self.assertTrue(created and all('--readonly' in c for c in created))
+        self.assertTrue(all(c.index('dmsetup mknodes') < c.index('[ -e ') for c in created))   # nothing else makes the node: no udev
         self.assertTrue(all('-o ro' in part for c in self.shell.commands if 'mount -t' in c for part in c.split(';')[1].split('||')))
         self.assertEqual(list((self.root / 'run/stock').glob('*_a')), [])   # every mount is gone
 
@@ -108,7 +109,8 @@ class Android(unittest.TestCase):
         with mock.patch.object(stock_firmware, 'sets', lambda: [self.known(b'old'), self.known(b'new')]):
             with self.assertRaisesRegex(ValueError, 'none this version knows'), stock_firmware.stock(self.shell) as reader:
                 stock_firmware.installed_set(reader)
-        self.assertIn('umount /run/stock/vendor_a', self.shell.commands[-1])
+        self.assertIn('umount /run/stock/vendor_a', self.shell.commands[-2])
+        self.assertIn('dmsetup remove stock-vendor_a', self.shell.commands[-1])
 
     def test_the_sets_of_this_repository_can_be_told_apart(self):
         class Reader:

@@ -116,6 +116,12 @@ class Plans(unittest.TestCase):
 
     def test_another_table_is_refused(self):
         table = plan.factory(DISKS[0])
+        kind = {True: plan.ALSO['bk07'], False: 'X'}   # bk07 has one of two types
+        other = {fine: plan.replace(table, parts=[plan.replace(p, kind=kind[fine]) if p.name == 'bk07' else p for p in table.parts])
+                 for fine in kind}
+        self.assertEqual(plan.validate(other[True]), 'stock')
+        with self.assertRaisesRegex(ValueError, 'Protected partition 24'):
+            plan.validate(other[False])
         moved = plan.replace(table, parts=[plan.replace(p, last=p.last - 1) if p.name == 'rescue' else p for p in table.parts])
         with self.assertRaisesRegex(ValueError, 'Protected partition 32'):
             plan.validate(moved)

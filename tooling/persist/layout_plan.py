@@ -68,6 +68,8 @@ PROTECTED = (
     ('super', 3632127, '89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38'),
 )
 KEPT = len(PROTECTED)         # the entries before userdata
+# The other type a protected partition has on some tablets (tooling/installer/board.py ALSO): bk07's place and size are the same.
+ALSO = {'bk07': '18E5CA2F-A642-488B-82D3-96E444258252'}
 
 
 def need(condition, message):
@@ -243,6 +245,8 @@ def _prefix_differs(parts):
     pair may carry their type GUIDs in either order."""
     want, first = [], 6
     for number, (name, last, kind) in enumerate(PROTECTED, 1):
+        if number <= len(parts) and parts[number - 1].name == name and parts[number - 1].kind == ALSO.get(name):
+            kind = ALSO[name]
         want.append((number, name, first, last, kind))
         first = last + 1
     have = [(p.number, p.name, p.first, p.last, p.kind) for p in parts[:KEPT]]

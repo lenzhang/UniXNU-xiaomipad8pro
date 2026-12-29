@@ -135,6 +135,10 @@ modules = ["PianoFastrpc"]
 builder = "tooling/k27/build-native-piano-fastrpc.sh"
 uses = ["PianoCdsp", "PianoPower", "PianoSensors"]
 
+[group.gunyah]
+modules = ["PianoGunyah"]
+builder = "tooling/k27/build-native-piano-gunyah.sh"
+
 [group.ane]
 modules = ["PianoAne"]
 builder = "tooling/k27/build-native-piano-ane.sh"

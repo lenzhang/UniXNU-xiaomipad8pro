@@ -105,6 +105,9 @@ def _prefix_differs(parts):
     pair may carry their type GUIDs in either order."""
     want = list(board.PROTECTED)
     have = [(p.number, p.name, p.first, p.last, p.kind) for p in parts[:KEPT]]
+    for i, (*place, _) in enumerate(want[:len(have)]):
+        if have[i][4] == board.ALSO.get(place[1]):
+            want[i] = (*place, have[i][4])
     for i in range(len(want) - 1):
         a, b = want[i], want[i + 1]
         if a[1].endswith('_a') and b[1] == a[1][:-2] + '_b' and [h[4] for h in have[i:i + 2]] == [b[4], a[4]]:

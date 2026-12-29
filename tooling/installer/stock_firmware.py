@@ -67,19 +67,28 @@ class Stock:
             table = f'{MOUNTS}/{partition}.table'
             self.shell.path(table).parent.mkdir(parents=True, exist_ok=True)
             self.shell.path(table).write_text(device_table(*self.logical, partition, SUPER))
-            self.shell.run(f'dmsetup create --readonly stock-{partition} {table}')
+            # No udev runs here: mknodes makes the device's node, and clears those of removed ones.
+            self.shell.run(f'dmsetup create --readonly stock-{partition} {table}; dmsetup mknodes; [ -e /dev/mapper/stock-{partition} ]')
             device, kinds = f'/dev/mapper/stock-{partition}', ('erofs', 'ext4')
         else:
             device, kinds = f'/dev/disk/by-partlabel/{partition}', ('vfat', 'ext4')
         attempts = ' || '.join(f'mount -t {kind} -o ro{",noload" if kind == "ext4" else ""} {device} {place}' for kind in kinds)
-        self.shell.run(f'mkdir -p {place}; {attempts}')
+        try:
+            self.shell.run(f'mkdir -p {place}; {attempts}')
+        except RuntimeError:
+            self.unmap(partition)
+            raise
         self.mounted[partition] = self.shell.path(place)
         return self.mounted[partition]
 
     def close(self):
         for partition in list(self.mounted):
-            self.shell.run(f'umount {MOUNTS}/{partition}; [ ! -e /dev/mapper/stock-{partition} ] || dmsetup remove stock-{partition}')
+            self.shell.run(f'umount {MOUNTS}/{partition}')
+            self.unmap(partition)
             del self.mounted[partition]
+
+    def unmap(self, partition):
+        self.shell.run(f'[ ! -e /dev/mapper/stock-{partition} ] || {{ dmsetup remove stock-{partition}; dmsetup mknodes; }}')
 
     def read(self, row):
         """The bytes of a known set's file ROW, None when the tablet has none at its place."""

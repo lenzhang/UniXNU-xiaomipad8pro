@@ -252,6 +252,9 @@ def _verify_kexts(filename, members, violations):
             name = f'native-kexts/{image["module"]}/{image["unit"]}.o'
             if len(members.get(name, b'')) > 4096:
                 violations.append(f'{filename}: {name} ({len(members[name])} bytes) holds a vendor image')
+    # The tablet links the whole list: a driver in no group is one a release forgets.
+    if forgotten := sorted(set(board['MODULES']) - set(board['STACK']) - wanted):
+        violations.append(f'{filename}: drivers no group of modules.toml has: {forgotten}')
     for name, data in members.items():
         if name.endswith('.o') and any(pin['private'] for pin in pins_in(data)):
             violations.append(f'{filename}: {name} asks for a file only its builder has')
