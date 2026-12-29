@@ -88,6 +88,8 @@ struct FakeHid {
 namespace pianoperf { enum Source : uint32_t { kTouch = 1, kKeyboard = 2, kPointer = 3, kButtons = 4 }; }
 static struct { unsigned calls; void notify(uint32_t) { ++calls; } } gPerfInput;
 static struct { unsigned calls; void note() { ++calls; } } gGpuBoost;
+static unsigned gDisplayInputs;
+extern "C" void piano_dpu_display_input(void) { ++gDisplayInputs; }
 template <class... A> static void note(const char *, A...) {}
 
 // ----------------------------------------------------------------------------------------------------------------- PianoTouch.cpp
@@ -166,6 +168,7 @@ static void reset()
 {
   gNowNs = 3600000000000ull;
   gTickles = 0;
+  gDisplayInputs = 0;
   gLastSender = nullptr;
   gLastType = -1;
 }
@@ -782,6 +785,27 @@ static void coverPowerChanges()
   CHECK(counts().keys == c0.keys + 4 && counts().pad == c0.pad + 2 && gTickles == c1 + 3);
 }
 
+// PR #964's input path, compiled from each production delivery function: touch, a key and a cover multitouch frame all notify
+// PianoDpu. full_still_1227.h's input case proves the other side: that notification re-arms vsync and resets the quiet countdown.
+static void displayInputDelivery()
+{
+  using namespace pianotouch;
+  using namespace pianokeyboard;
+  reset();
+  FakeHid screen, keys, mt;
+  touch::PianoTouch touch;
+  touch.fScreen = &screen;
+  uint8_t report[kScreenReportBytes] = {};
+  CHECK(touch.sendNative(report, NativeSource{NativeOrigin::finger, 0, 0}) && gDisplayInputs == 1);
+  PianoKeyboard keyboard;
+  keyboard.fHid[0] = &keys;
+  const uint8_t key[kKeyboardBytes] = {};
+  CHECK(keyboard.send(Kind::keyboard, key, sizeof key) == kIOReturnSuccess && gDisplayInputs == 2);
+  keyboard.fMtHid = &mt;
+  keyboard.sendMt(twoFingers(), gNowMs);
+  CHECK(gDisplayInputs == 3);
+}
+
 static void usbPointer()
 {
   reset();
@@ -826,6 +850,7 @@ int main()
   coverTrackpadMultitouch();
   coverTrackpadRefused();
   coverPowerChanges();
+  displayInputDelivery();
   usbPointer();
   if (failures) {
     fprintf(stderr, "hid_delivery_host: %d failure(s)\n", failures);

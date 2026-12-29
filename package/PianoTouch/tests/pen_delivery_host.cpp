@@ -142,6 +142,7 @@ namespace pianohid { struct SystemUserActivity : UserActivity { SystemUserActivi
 namespace pianoperf { enum { kTouch }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
+extern "C" void piano_dpu_display_input(void) {}
 
 // --------------------------------------------------------------------------------------------------------------- the controller
 struct Panel {

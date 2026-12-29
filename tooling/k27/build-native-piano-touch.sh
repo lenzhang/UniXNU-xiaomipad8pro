@@ -120,13 +120,13 @@ else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_c
 python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
   -I "$P" -I "$O/gen" -I "$D/package/PianoDwc3" -I "$HID" -I "$HIDEVENT" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
-# The symbols of IOHIDDevice, of the pen's IOHIDEventService, IOHIDInterface and IOHIDEvent, and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the GCC lock word from PianoA830 (both
-# libraries of the descriptor), resolved by the KC link.
+# The symbols of IOHIDDevice, of the pen's IOHIDEventService, IOHIDInterface and IOHIDEvent, and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the GCC lock word from PianoA830 and the
+# display-input notification from PianoDpu (libraries of the descriptor), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix __ZN17IOHIDEventService \
   --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService --library-prefix __ZN14IOHIDInterface \
   --library-prefix __ZN10IOHIDEvent18vendorDefinedEvent --library-prefix _IOHIDSystemActivityTickle \
-  --library-prefix _sm8750_gcc_vote_owner | cut -c1-160 >&2
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoTouch.json" --out "$D/out/k27/kext/PianoTouch.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoTouch.json"

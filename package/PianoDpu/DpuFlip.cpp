@@ -933,6 +933,10 @@ void flipActivity()
     gHw.withIntrLock([] { gFlipper.still.activity(); });
 }
 
+// PianoTouch and PianoKeyboard, in their non-sleeping delivery contexts: input is activity like a submitted picture. Re-arm the
+// frame-start interrupt and count twelve quiet frames anew; the long frame under way ends at its own boundary, never cut short.
+extern "C" void piano_dpu_display_input(void) { flipActivity(); }
+
 IOReturn steadyFunction(bool on)
 {
   if (!vblankGate()) return kIOReturnNoMemory;

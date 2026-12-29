@@ -160,6 +160,7 @@ void modesAndInput()
     const auto end = p.hw.nextFrame;
     p.input();
     VERIFY(p.longScan() && !p.leaves && p.hw.nextFrame == end && p.f.bondedDirect());
+    VERIFY(p.f.still.vblank.idleLeft == idle::kQuietFrames && (p.dpu.en & kVsyncIntf1));
     p.hw.advance(end - p.hw.now - 1);
     VERIFY(p.longScan());
     p.hw.advance(1);

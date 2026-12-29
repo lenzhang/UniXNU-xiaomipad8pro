@@ -78,6 +78,7 @@ namespace pianoperf { enum { kKeyboard, kPointer }; }
 namespace pianohid { struct ActivityContact { uint8_t id; int x,y; bool start; }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
+extern "C" void piano_dpu_display_input(void) {}
 TouchpadDescriptor gTouchpad = kTouchpadDefault;
 
 using Data = std::vector<uint8_t>;

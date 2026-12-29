@@ -95,6 +95,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <PianoGpuBoost.h>   // boost342: each report handed to macOS asks PianoA830 for its input boost (50 ms apart)
+extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/hid/IOHIDDevice.h>
@@ -1319,6 +1320,7 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, O
   PianoKeyboardHID *hid = fHid[kind == Kind::keyboard ? 0 : 1];
   if (!hid) return kIOReturnNotReady;
   gPerfInput.notify(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
+  piano_dpu_display_input();
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
   const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
@@ -1346,6 +1348,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
   uint8_t b[pianotouch::kMtMaxReport];
   const unsigned len = pianotouch::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
   gPerfInput.notify(pianoperf::kPointer);
+  piano_dpu_display_input();
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(b, len, kIODirectionNone);
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);

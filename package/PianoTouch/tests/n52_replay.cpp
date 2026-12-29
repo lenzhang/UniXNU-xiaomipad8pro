@@ -235,6 +235,7 @@ struct InputBoostSender { void note() {} };
 }
 static pianoperf::InputNotifier gPerfInput;
 static pianogpuboost::InputBoostSender gGpuBoost;
+extern "C" void piano_dpu_display_input(void) {}
 struct PianoTouch : Parent {
 #include "fields.inc"
 #if N52_CURRENT
