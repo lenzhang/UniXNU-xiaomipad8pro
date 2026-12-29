@@ -1,0 +1,7 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Origin: onepluspad-2pro-macos 7035e4c446be6292f9c2b0b8417569a5e675637f
+drivers/soc/usb/Sm8750Dwc3/ -> package/PianoDwc3/
+Dwc3Gadget.h,tests/Dwc3FakeHal.h,tests/usb_gadget_host.cpp
+Also e87f1387876cd665b657c46da5e3f5baf41cae1b. Fault injection from tests/usb_gadget_host.cpp is split across the shared fixture and gadget test.
+Count successful restarts only. Leave EP0 alone on a command timeout. Reuse the existing wedge and TRB retirement paths.
+The upstream portions retain the terms in LICENSE.hardening-1228.

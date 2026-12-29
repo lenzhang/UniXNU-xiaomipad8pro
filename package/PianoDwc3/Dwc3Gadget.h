@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // A minimal DWC3 device-mode (gadget) core for the piano debug channel: one event buffer, EP0 control transfers (chapter 9 and
 // the CDC-ACM class requests), and one bulk IN + one bulk OUT transfer in flight per ACM port; optionally a CDC-NCM network
 // function (NCM class requests, its alternate setting, notifications, multi-slot NTB16 rings). Polled, single-threaded:
@@ -564,7 +565,7 @@ public:
     if (pause() || !softReset(dwc31, waitedUs) || pause()) return false;
     const bool ok = init();   // clears wedged_; DEPSTARTCFG, EP0, the transfer resources, the TX FIFO plan
     const bool running = restartDevice(kept, ok && !pause());
-    ++stats.recoveries;
+    if (running) ++stats.recoveries;
     return running;
   }
 
@@ -862,6 +863,7 @@ private:
   // SETUP_PENDING data stage and a bus reset in the middle of a transfer.
   void restartControl()
   {
+    if (wedged_) return;   // only the controller reset can retire the pending control transfer
     endXfer(0);
     endXfer(1);
     cmd(0, dwc3::CMD_SETSTALL, 0, 0, 0, nullptr);

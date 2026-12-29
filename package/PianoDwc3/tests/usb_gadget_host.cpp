@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // Host test of the PianoDwc3 gadget core (Dwc3Gadget.h + UsbDescriptors.h) against a model of the DWC3's command, TRB and
 // event interface: enumeration as macOS does it, SET_ADDRESS timing, configuration, CDC-ACM class requests, bulk IN (with the
 // zero-length packet rule) and OUT, stall of unknown requests, bus reset, full speed. Without the network function every
@@ -1018,7 +1019,7 @@ static void wedgeScenarios(bool quiet)
     h.now += 1500000;
     step(g);
     step(g);
-    CHECK(h.cmds.size() == wedgedAt && h.tx[0] == "more" && h.tx[1] == "still queued");
+    CHECK(g.inBusy(0) && h.cmds.size() == wedgedAt && h.tx[0] == "more" && h.tx[1] == "still queued");
     const unsigned resets = g.stats.resets, setups = g.stats.setups, links = h.linkEvents;
     uint32_t waited = 0;
     CHECK(g.recover(true, &waited));
@@ -1028,6 +1029,48 @@ static void wedgeScenarios(bool quiet)
     CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
     enumerate(h, g, 7);
     CHECK(g.stats.resets == resets + 1);
+  }
+  // A reset alone does not restore the link. Both restart stages can fail, then succeed on the next attempt.
+  {
+    FakeHal h;
+    G g{};
+    boot(h, g, false);
+    enumerate(h, g, 9);
+    h.timeoutNextStartPhys = 0;
+    const size_t mark = h.cmds.size();
+    sendSetup(h, g, setupBytes(0x21, 0x20, 0, 0, 7));   // SET_LINE_CODING, OUT data
+    CHECK(g.wedged() && h.cmds.size() == mark + 1 && !g.stats.cmdSkipped);
+    CHECK((h.trb(0)[3] & TRB_HWO) && h.trbType(0) == TRBCTL_CONTROL_DATA);
+    uint32_t waited = 0;
+    h.rejectStartCfg = true;
+    CHECK(!g.recover(true, &waited) && g.wedged() && !g.stats.recoveries && g.stats.cmdErrors == 1);
+    h.rejectStartCfg = false;
+    h.holdHalt = true;
+    CHECK(!g.recover(true, &waited) && g.wedged() && !g.stats.recoveries);
+    h.holdHalt = false;
+    CHECK(g.recover(true, &waited) && !g.wedged() && g.stats.recoveries == 1);
+    enumerate(h, g, 10);
+  }
+  // A rejected START has no resource. The previous bulk IN resource must never be ended a second time.
+  {
+    FakeHal h;
+    G g{};
+    boot(h, g, false);
+    enumerate(h, g, 11);
+    const unsigned in = physOf(bulkEp(0), true);
+    h.tx[0] = "ok";
+    step(g);
+    CHECK(h.eps[in].active && h.complete(in) == "ok");
+    step(g);
+    const size_t mark = h.cmds.size();
+    h.rejectNextStartPhys = in;
+    h.tx[0] = "lost";
+    step(g);
+    CHECK(!g.wedged() && !g.inBusy(0) && !countAfter(h, mark, CMD_ENDTRANSFER, in));
+    CHECK(g.stats.startErrors == 1 && g.takeInUnconfirmed(0) == 4 && !g.takeInUnconfirmed(0));
+    h.tx[0] = "next";
+    step(g);
+    CHECK(h.eps[in].active && h.complete(in) == "next");
   }
   // A silent wedge: four EP0 recoveries with no control transfer completed in between mark the gadget wedged.
   {

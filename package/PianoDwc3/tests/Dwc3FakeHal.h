@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // Shared host fixture for the DWC3 register, event-ring, and DMA interface.
 #pragma once
 #include "Dwc3Gadget.h"
@@ -28,6 +29,7 @@ struct FakeHal {
   uint16_t lines[kPorts] = {};
   bool haltNeedsAck = false, endBeforeHalt = false;
   bool stuckEventCount = false, stuckSoftReset = false;
+  bool rejectStartCfg = false, holdHalt = false;
   unsigned rejectEndPhys = 32, rejectNextStartPhys = 32;
   unsigned rejectStartCount = 1, timeoutNextStartPhys = 32;
   bool quiet = true;
@@ -59,7 +61,7 @@ struct FakeHal {
         evWrite = 0;
       }
       v &= ~DCTL_CSFTRST;
-      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT;
+      if ((v & DCTL_RUN_STOP) && !holdHalt) regs[DSTS] &= ~DSTS_DEVCTRLHLT;
       else if (!haltNeedsAck || !regs[GEVNTCOUNT]) regs[DSTS] |= DSTS_DEVCTRLHLT;
     }
     regs[off] = v;
@@ -77,6 +79,9 @@ struct FakeHal {
     }
     uint32_t result = v & ~DEPCMD_CMDACT;
     switch (c.command) {
+    case CMD_DEPSTARTCFG:
+      if (rejectStartCfg) result |= 1 << 12;
+      break;
     case CMD_STARTTRANSFER:
       if (phys == timeoutNextStartPhys) {
         timeoutNextStartPhys = 32;
