@@ -31,6 +31,10 @@ FRAME='-Wframe-larger-than=384 -Werror'
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -I "$W" -c "$P/DspVolume.c" -o "$T/DspVolume.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" -I "$W" "$P/tests/dsp_volume_host.c" "$P/DspVolume.c" "$W/FatVolume.c" -o "$T/dsp_volume_host"
+"$T/dsp_volume_host" || { echo "Error: PianoFastrpc DspVolume host tests failed" >&2; exit 1; }
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -DPF_VFS_HOST_TEST -c "$P/PianoFastrpcVfs.c" -o "$T/Vfs.o"
 # -O1: without optimisation the SMMU templates' temporaries alone pass the limit. The kext build below checks the real frames.
 "${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra $FRAME -I "$P" -DPF_DMA_HOST_TEST -c "$P/PianoFastrpcDma.cpp" -o "$T/Dma.o"
@@ -46,9 +50,9 @@ host_tests_done
 . "$D/tooling/k27/k27-sdk-env.sh"
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   "$P/PianoFastrpc.cpp" "$P/PianoFastrpcProcess.cpp" "$P/PianoFastrpcDma.cpp" "$P/PianoFastrpcUserClient.cpp" \
-  "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
+  "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$P/DspVolume.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}" \
-  --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384
+  --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384 --extra-flag-for "DspVolume*" -Wframe-larger-than=384
 # Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.
 # Imports are the NativeUfs partition API and the PianoCdsp GLINK bridge.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoFastrpc/objects.json" "$KERNEL" \

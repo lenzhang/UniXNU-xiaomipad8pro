@@ -3776,6 +3776,7 @@ static void shell_sources(void)
     // The staged copy answers only a missing file of another library directory.
     CHECK(!strcmp(PF_LIBDIR_DEFAULT, "/usr/lib/npu-dsp"));
     CHECK(!strcmp(PF_LIBDIR_STAGED, "/private/var/piano/npu-dsp"));
+    CHECK(!strcmp(PF_LIBDIR_APPS, "/usr/local/lib/piano-dsp"));
     CHECK_EQ(pf_libdir_fallback(ENOENT, PF_LIBDIR_DEFAULT), 1);
     CHECK_EQ(pf_libdir_fallback(ENOENT, "/usr/local/share/npu"), 1);   // piano-fastrpc-libdir names its own
     CHECK_EQ(pf_libdir_fallback(ENOENT, PF_LIBDIR_STAGED), 0);        // the library directory is the staged copy: not twice
@@ -3785,6 +3786,18 @@ static void shell_sources(void)
     CHECK_EQ(pf_libdir_fallback(ENAMETOOLONG, PF_LIBDIR_DEFAULT), 0);
     CHECK_EQ(pf_libdir_fallback(0, PF_LIBDIR_DEFAULT), 0);
     CHECK_EQ(pf_libdir_fallback(ENOENT, nullptr), 0);
+
+    // Search order: piano-fastrpc-libdir -> /private/var/piano/npu-dsp -> /usr/local/lib/piano-dsp (deduplicated).
+    const char *dirs[3] = {};
+    CHECK_EQ(pf_libdir_search(PF_LIBDIR_DEFAULT, dirs), 3u);
+    CHECK(!strcmp(dirs[0], PF_LIBDIR_DEFAULT) && !strcmp(dirs[1], PF_LIBDIR_STAGED) && !strcmp(dirs[2], PF_LIBDIR_APPS));
+    CHECK_EQ(pf_libdir_search(PF_LIBDIR_STAGED, dirs), 2u);
+    CHECK(!strcmp(dirs[0], PF_LIBDIR_STAGED) && !strcmp(dirs[1], PF_LIBDIR_APPS));
+    CHECK_EQ(pf_libdir_search(PF_LIBDIR_APPS, dirs), 2u);
+    CHECK(!strcmp(dirs[0], PF_LIBDIR_APPS) && !strcmp(dirs[1], PF_LIBDIR_STAGED));
+    CHECK_EQ(pf_libdir_search("", dirs), 3u);
+    CHECK(!strcmp(dirs[0], PF_LIBDIR_DEFAULT));
+    CHECK_EQ(pf_libdir_search(nullptr, nullptr), 0u);
 
 }
 

@@ -22,3 +22,8 @@ Idle-wakeup comparison (2026-12-27), no source text copied: sqlsec/Snapdragon-Ha
 poll to back off: replies, channel loss and process teardown complete PfMessage under gBigLock and IOLockWakeup ends the wait.
 Driver waits without a timeout use IOLockSleep; client waits use event-driven 500 ms slices solely to notice owner death,
 with earlier caller deadlines preserved. tests/fastrpc_host.cpp owner_death_wait pins those slice calculations and wakeups.
+
+Read-only ext4 and EROFS dsp_a / dsp_b reader (DspVolume.{h,c}, tests/dsp_volume_host.c): original UniXNU-piano code
+(BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang), written from the public ext4 and EROFS on-disk format specifications
+to read cdsp/{fastrpc_shell_unsigned_3,libc++.so.1,libc++abi.so.1} directly from the tablet's stock dsp_a / dsp_b partition
+alongside the shared PianoPower FatVolume reader.

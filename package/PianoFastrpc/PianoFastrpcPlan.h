@@ -10,12 +10,11 @@
 //   - the GLINK channel "fastrpcglink-apps-dsp" on PianoCdsp's edge "cdsp" (the S2 bring-up owns the edge; PianoCdsp
 //     offers the channel to this kext through PianoCdspGlink.h);
 //   - the unsigned PD's shell fastrpc_shell_unsigned_3 and its libc++ pair, read in place from the device's dsp_a
-//     partition (cdsp/ in its FAT root; sha256 recorded in the host's inputs/firmware/npu/source.json, never a repo
-//     blob). Ubuntu reads the same files from the same partition (firmware/npu/source.json of xiaomipad-8pro-mainline).
-//     The stock OS3.0.303.0 dsp_a is not a FAT volume (pad2-cdsp.qkMXxr75: the reader mounts neither slot), so a
-//     mounted system opens the same three files from a VFS directory: the one piano-fastrpc-libdir names, else the
-//     installed system's staged copy of that set (PF_LIBDIR_STAGED: tooling/userland/stage.py's unit piano-npu-dsp
-//     puts the owner's local copy there, every file checked against source.json);
+//     partition (cdsp/ in its ext4, EROFS or FAT root through DspVolume; sha256 recorded in the host's
+//     inputs/firmware/npu/source.json, never a repo blob). Ubuntu reads the same files from the same partition
+//     (firmware/npu/source.json of xiaomipad-8pro-mainline). When neither partition slot carries a file (and for
+//     skeletons outside the dsp_a set), a mounted system opens it from VFS directories in order: piano-fastrpc-libdir,
+//     PF_LIBDIR_STAGED (/private/var/piano/npu-dsp), and PF_LIBDIR_APPS (/usr/local/lib/piano-dsp);
 //   - compute context banks (sm8750.dtsi's fastrpc subtree): the CDSP has eleven compute-cb nodes (reg 1..8, 12, 13,
 //     14). We omit cb14 because its masked stream overlaps cb13. Each client gets its own
 //     context bank and its own 32-bit address space, with the CB's apps-SMMU streams (expanded from the DT iommus
@@ -84,17 +83,20 @@ static inline int pf_compute_cb_reg(uint32_t reg)
 #define PF_CHANNEL_NAME "fastrpcglink-apps-dsp"
 
 /* ---- where the files come from on a mounted system ----
- * A file is tried on dsp_a and dsp_b (the FAT reader over NativeUfs), then in a VFS directory: the one piano-fastrpc-libdir
- * names (PF_LIBDIR_DEFAULT), and when that answers PF_FILE_ENOENT and is another directory, the installed system's staged
- * copy of the device's own dsp_a set (PF_LIBDIR_STAGED). Every process start reads the shell again, so files that the
- * userland installs after this driver started are found by the next client. */
+ * The dsp_a set (shell + libc++ pair) is tried first on dsp_a and dsp_b (ext4, EROFS or FAT over NativeUfs). Any file
+ * not served from dsp_a/dsp_b is searched in VFS directories in order: the directory piano-fastrpc-libdir names
+ * (PF_LIBDIR_DEFAULT when omitted), the system staged directory (PF_LIBDIR_STAGED), and the application DSP library
+ * directory (PF_LIBDIR_APPS), skipping duplicates and stopping on the first hit or non-ENOENT error. */
 #define PF_LIBDIR_DEFAULT "/usr/lib/npu-dsp"
 #define PF_LIBDIR_STAGED "/private/var/piano/npu-dsp"
+#define PF_LIBDIR_APPS "/usr/local/lib/piano-dsp"
 #define PF_FILE_ENOENT 2   /* Darwin's ENOENT as data (PianoFastrpc.cpp binds it to <sys/errno.h> with a static_assert) */
 
 /* 1 when a file the library directory LIBDIR could not open (it answered ERROR) is tried in the staged copy: only a
  * missing file, and only when the library directory is not the staged copy itself. */
 int pf_libdir_fallback(int error, const char *libdir);
+/* Fills OUT with up to 3 distinct VFS library directories to search in order for LIBDIR. Returns the count (2 or 3). */
+unsigned pf_libdir_search(const char *libdir, const char *out[3]);
 
 /* ---- the FastRPC wire constants (the ABI Linux's driver and the DSP shell agree on; data, not text) ---- */
 #define PF_INIT_HANDLE 1u

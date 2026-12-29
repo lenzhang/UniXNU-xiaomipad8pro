@@ -48,13 +48,14 @@ Wake restarts PianoCdsp. FastRPC currently requires a fresh boot after losing
 the CDSP edge.
 
 The unsigned PD's shell (`fastrpc_shell_unsigned_3`) and the libc++ pair come
-from `dsp_a` and `dsp_b` through the FAT reader. The stock OS3.0.303.0 `dsp_a`
-is not a FAT volume (pad2, 2026-12-11: `stage=-4`, error 2), so on a mounted
-system the driver opens the same files from a directory: the one
-`piano-fastrpc-libdir` names (default `/usr/lib/npu-dsp`) and, when that
-answers `ENOENT`, `/private/var/piano/npu-dsp`. `tooling/userland/stage.py`
-fills that directory from the owner's local copy of the set
-(`../userland.md` section 3, unit `piano-npu-dsp`).
+in place from `dsp_a` and `dsp_b` through `DspVolume` (read-only ext4,
+uncompressed EROFS and FAT16/FAT32 over `NativeUfs`), so a fresh install or OTA
+update serves the tablet's own stock `dsp_a:/cdsp/` files out of the box without
+bundling vendor binaries. When a file is outside the `dsp_a` set (such as
+`libpiano_npu_skel.so` or an application DSP library), or if neither partition
+slot carries it, the driver searches VFS directories in order: the one
+`piano-fastrpc-libdir` names (default `/usr/lib/npu-dsp`),
+`/private/var/piano/npu-dsp`, and `/usr/local/lib/piano-dsp`.
 
 That copy is installed after the driver has started. A shell that is still
 missing after the bring-up's 30 tries no longer ends the driver for the rest

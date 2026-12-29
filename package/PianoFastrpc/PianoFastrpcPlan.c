@@ -103,3 +103,19 @@ int pf_libdir_fallback(int error, const char *libdir) {
      * twice, and any other answer (an unreadable or empty file, a name that does not fit) stays final. */
     return error == PF_FILE_ENOENT && libdir && strcmp(libdir, PF_LIBDIR_STAGED) != 0;
 }
+
+unsigned pf_libdir_search(const char *libdir, const char *out[3]) {
+    const char *const candidates[3] = {
+        (libdir && libdir[0]) ? libdir : PF_LIBDIR_DEFAULT,
+        PF_LIBDIR_STAGED,
+        PF_LIBDIR_APPS,
+    };
+    unsigned count = 0;
+    if (!out) return 0;
+    for (unsigned i = 0; i < 3u; ++i) {
+        int dup = 0;
+        for (unsigned k = 0; k < count; ++k) dup |= strcmp(out[k], candidates[i]) == 0;
+        if (!dup) out[count++] = candidates[i];
+    }
+    return count;
+}

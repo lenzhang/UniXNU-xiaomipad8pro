@@ -5,10 +5,10 @@
 // PianoFastrpcUserClient.cpp; the compute-cb@1 streams and the DSP's buffers are PianoFastrpcDma.cpp's.
 //
 // Where the DSP's files come from (the shell fastrpc_shell_unsigned_3 at every process start, the libc++ pair and the
-// libraries through each process's reverse file service): dsp_a and dsp_b through the FAT reader, else the VFS library
-// directory (piano-fastrpc-libdir), else, when that answers ENOENT, the installed system's staged copy of the same dsp_a set
-// (/private/var/piano/npu-dsp: tooling/userland/stage.py's unit piano-npu-dsp). That copy is installed by the userland,
-// after this driver has started: a client that comes earlier gets ENOENT for its process, the next one finds the files.
+// libraries through each process's reverse file service): dsp_a and dsp_b in place through DspVolume (ext4, EROFS or
+// FAT), else the VFS library directories in order: piano-fastrpc-libdir, /private/var/piano/npu-dsp (PF_LIBDIR_STAGED,
+// holding libpiano_npu_skel.so and any optional staged overrides), and /usr/local/lib/piano-dsp (PF_LIBDIR_APPS,
+// application DSP libraries).
 //
 // Inert unless the boot arguments piano-cdsp=1 AND piano-fastrpc=1: the personality refuses to match and
 // pf_start refuses again, so no SMMU stream is touched, no memory allocated and no channel opened without
@@ -33,7 +33,7 @@
 #include <string.h>
 #include <PianoObserveSysctl.h>
 extern "C" {
-#include "FatVolume.h"      /* FAT reader from PianoPower */
+#include "DspVolume.h"      /* read-only ext4, EROFS and FAT reader for dsp_a / dsp_b */
 #include "PianoCdspGlink.h"
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcVfs.h"
@@ -96,12 +96,13 @@ bool beginStage(int stage_) {
     return true;
 }
 
-// ---- Firmware files. Stock piano puts the CDSP user ELFs in dsp_a:/cdsp. ----
+// ---- Firmware files. Stock piano puts the CDSP user ELFs in dsp_a:/cdsp (ext4/EROFS). ----
 struct DspPartition {
     uint32_t lun;
     uint64_t first, blocks, cached;
-    FatVolume volume;
+    DspVolume volume;
     uint8_t block[4096];
+    bool probed;
 };
 const char *const kDspPartitions[] = {"dsp_a", "dsp_b"};
 DspPartition *gDsp[sizeof kDspPartitions / sizeof kDspPartitions[0]];
@@ -134,39 +135,53 @@ int dspPartitionRead(void *context, uint64_t offset, void *to, size_t length) {
 }
 
 DspPartition *mountDsp(unsigned slot) {
-    if (gDsp[slot]) return gDsp[slot];
+    if (gDsp[slot]) return gDsp[slot]->volume.kind ? gDsp[slot] : nullptr;
     DspPartition *p = static_cast<DspPartition *>(IOMallocType(DspPartition));
     if (!p) return nullptr;
-    if (!native_ufs_part_find(kDspPartitions[slot], &p->lun, &p->first, &p->blocks) ||
-        !p->blocks || p->blocks > UINT64_MAX / 4096 || p->first > UINT64_MAX - p->blocks) {
+    if (!native_ufs_part_find(kDspPartitions[slot], &p->lun, &p->first, &p->blocks)) {
         IOFreeType(p, DspPartition);
+        return nullptr;  // NativeUfs may still be probing LUNs: retry on the next open
+    }
+    if (!p->blocks || p->blocks > UINT64_MAX / 4096 || p->first > UINT64_MAX - p->blocks) {
+        p->probed = true;
+        gDsp[slot] = p;
         return nullptr;
     }
     p->cached = UINT64_MAX;
-    if (fat_mount(&p->volume, p->blocks * 4096, dspPartitionRead, p)) {
-        IOFreeType(p, DspPartition);
+    if (const int rc = dsp_volume_mount(&p->volume, p->blocks * 4096, dspPartitionRead, p)) {
+        if (rc == DspVolReadError) {
+            IOFreeType(p, DspPartition);
+            return nullptr;
+        }
+        p->volume.kind = DspFsNone;
+        p->probed = true;
+        gDsp[slot] = p;
+        pf_say("%s: LUN %u, %llu blocks of 4 KiB (unrecognised filesystem, rc=%d)",
+               kDspPartitions[slot], p->lun, (unsigned long long)p->blocks, rc);
         return nullptr;
     }
+    p->probed = true;
     gDsp[slot] = p;
-    pf_say("%s: LUN %u, %llu blocks of 4 KiB", kDspPartitions[slot], p->lun, (unsigned long long)p->blocks);
+    pf_say("%s: %s on LUN %u, %llu blocks of 4 KiB", kDspPartitions[slot],
+           dsp_volume_kind_name(p->volume.kind), p->lun, (unsigned long long)p->blocks);
     return p;
 }
 
 struct DspFile {
     DspPartition *partition;
-    FatFile fat;
+    DspVolumeFile vol;
     uint64_t size;
     char path[192];                 // VFS path only. No vnode survives an open or read.
 };
 
-bool openOnPartition(const char *fatpath, DspFile &file) {
+bool openOnPartition(const char *relpath, DspFile &file) {
     bool found = false;
     IOLockLock(gDspLock);
     for (unsigned slot = 0; !found && slot < sizeof gDsp / sizeof gDsp[0]; ++slot) {
         DspPartition *p = mountDsp(slot);
-        if (!p || fat_open(&p->volume, fatpath, &file.fat)) continue;
+        if (!p || dsp_volume_open(&p->volume, relpath, &file.vol)) continue;
         file.partition = p;
-        file.size = file.fat.size;
+        file.size = file.vol.size;
         found = true;
     }
     IOLockUnlock(gDspLock);
@@ -174,14 +189,16 @@ bool openOnPartition(const char *fatpath, DspFile &file) {
 }
 
 int openInDirectory(const char *base, DspFile &file) {
-    int n = snprintf(file.path, sizeof file.path, "%s/%s", gLibDir, base);
-    if (n < 0 || (size_t)n >= sizeof file.path) return ENAMETOOLONG;
-    const int rc = pf_vfs_size(file.path, &file.size);
-    if (!pf_libdir_fallback(rc, gLibDir)) return rc;
-    // A missing file of the library directory: the installed system's staged copy of the dsp_a set.
-    n = snprintf(file.path, sizeof file.path, "%s/%s", PF_LIBDIR_STAGED, base);
-    if (n < 0 || (size_t)n >= sizeof file.path) return rc;
-    return pf_vfs_size(file.path, &file.size);
+    const char *dirs[3];
+    const unsigned count = pf_libdir_search(gLibDir, dirs);
+    int rc = ENOENT;
+    for (unsigned i = 0; i < count; ++i) {
+        const int n = snprintf(file.path, sizeof file.path, "%s/%s", dirs[i], base);
+        if (n < 0 || (size_t)n >= sizeof file.path) return ENAMETOOLONG;
+        rc = pf_vfs_size(file.path, &file.size);
+        if (rc != ENOENT) return rc;
+    }
+    return rc;
 }
 } // namespace
 
@@ -211,7 +228,7 @@ int pf_file_read(void *file, uint64_t offset, void *to, uint32_t n) {
     if (offset > f.size || n > f.size - offset) return EIO;
     if (!f.partition) return pf_vfs_read(f.path, offset, to, n);
     IOLockLock(gDspLock);
-    const int rc = fat_read(&f.partition->volume, &f.fat, offset, to, n);
+    const int rc = dsp_volume_read(&f.partition->volume, &f.vol, offset, to, n);
     IOLockUnlock(gDspLock);
     return rc ? EIO : 0;
 }
