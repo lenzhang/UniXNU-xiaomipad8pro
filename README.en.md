@@ -1,19 +1,22 @@
-[简体中文](README.md) | English
+<div align="center">
 
 # UniXNU-piano
 
-**Native macOS 27.3 on the Xiaomi Pad 8 Pro (Snapdragon 8 Elite, SM8750).** XNU runs directly on the tablet at EL1 (Gunyah
-stays at EL2), with drivers written for this hardware: no virtual machine, no emulation. Repository:
-https://github.com/lenzhang/UniXNU-xiaomipad8pro (local checkout name UniXNU-piano), a [UniXNU](https://github.com/UniXNU/UniXNU)
-device repository.
+**Native macOS 27.3 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
+[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-> [!WARNING]
-> **Step 3.6.79 developer-preview candidate (source only; public version and tag to be assigned).** Experimental, not for daily
-> use, not for non-developers. Installing needs an unlocked bootloader (which wipes the tablet) and a disk install can lose data;
-> installing to the disk of a unit other than the developers' two reference units is **not supported yet**. Installed Step 79
-> acceptance has passed on unit 1 (21 PASS / 0 FAIL). Unit 2 is installed and verified, but its runner is HOLD on an NPU RAM
-> helper's lock-owner-name check (a test-script bug). Per-unit identity enforcement is still open. Read the [install guide](docs/INSTALL.en.md), the
-> [December 20 results](docs/results-20261220.md), and the disclaimer at the end of this page first.
+[![v1.0.0-rc](https://img.shields.io/badge/UniXNU--piano-v1.0.0--rc-0071e3)](docs/release-notes/draft-20261228.en.md)
+![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
+![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
+[![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
+
+[Quick install](#quick-install) · [Updates](#updates) · [Hardware](#hardware-and-feature-support) · [Gallery](#screenshots) · [Build](#build-from-source) · [FAQ](#faq) · [Acknowledgements](#acknowledgements)
+
+</div>
+
+XNU runs directly on the tablet at EL1, with Gunyah at EL2. On December 25, both reference tablets
+[cold-booted from internal storage](docs/results-20261225.md) with all eight CPU cores online.
+Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached **119.6–119.8 fps** on one tablet.
 
 <p align="center">
   <img src="docs/media/r5u6-02-about.jpg" width="49%" alt="About This Mac">
@@ -21,18 +24,138 @@ device repository.
 </p>
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
-## Highlights
+> [!IMPORTANT]
+> **v1.0.0-rc · December 28, 2026 · Developer release candidate**<br>
+> One computer command, `fastboot boot installer.img`, starts Maintenance Linux. The tablet installs and updates
+> macOS over Wi-Fi, generates its own unique identity and keeps it across updates. Choose a layout with Android
+> to keep HyperOS in the **3-second boot picker**. Use `--pack` to update DirectMetal or DirectInfer independently while macOS runs.<br>
+> **Batch G hardware qualification is ongoing.** Packaging checks passed and update assembly ran on an arm64 host.
+> A complete tablet install, first boot, update and live pack switches still need end-to-end testing.
+> [Release notes and test evidence](docs/release-notes/draft-20261228.en.md)
 
-- **Native macOS 27.3 (26C5035r) boots from the tablet's own storage** as Mac17,11; a boot selector next to Android, and it
-  boots without the keyboard cover.
-- **120/60 Hz dynamic refresh on the desktop:** 101.5 Hz with an 8.3 ms median frame time after a reboot (unit 1, 2026-12-06,
-  frame-time sampler).
-- **Adreno 830 GPU acceleration:** a Metal driver on Vulkan (Turnip); GPU acceleration and WebGPU in Chrome and Safari.
-- **4K60 AVC and HEVC Main10 hardware decode:** 59.99 fps, 0 late frames (unit 2, 2026-12-05, decode benchmark).
-- **Drivers for touch, keyboard cover and trackpad, Wi-Fi, speakers, built-in microphone, cameras and USB-PD charging** (state of
-  each in the table below).
+## Quick install
 
-## Screenshots / 截图
+> [!WARNING]
+> **Back up every OS and Shared off the tablet before unlocking.** Unlocking wipes the tablet. A clean install
+> repartitions storage and **erases all user data, including Android data**, even when you keep HyperOS bootable.
+> Earlier disk installs were tested only on the two reference configurations. This experimental build can leave the tablet unbootable.
+> [What to back up](docs/FAQ.en.md#backups) · [Recovery](docs/INSTALL.en.md#recover)
+
+1. **Check the hardware and files.** Use an unlocked `piano` with a working stock slot A, a USB-C data cable,
+   reliable power, internet Wi-Fi and a computer with Android Platform-Tools. No Mac or Xcode is needed for this route.
+   Use a [project release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases) that includes the
+   [complete maintenance set](docs/maintenance-release.md). Verify `installer.img` against that release’s trusted `SHA256SUMS`.
+2. **Start the installer in RAM.** Hold power and volume down to enter bootloader fastboot. Connect only the intended
+   tablet and run this from the directory containing the image.
+
+   ```sh
+   fastboot boot installer.img
+   ```
+
+3. **Continue on the touchscreen.** Choose **Clean install**, the layout and sizes, region, administrator account and Wi-Fi.
+   Select **Android + macOS** for dual boot. An Ubuntu layout reserves space for a separate Linux installation.
+   Review **Will be erased** and **Kept** before holding the confirmation button for two seconds.
+4. **Keep power connected.** The tablet checks four prebuilt archives, fetches macOS components from Apple,
+   reads firmware from its Android partitions and creates [its own identity](docs/identity.md). After write verification,
+   restart into macOS. On a multi-OS layout use the volume keys and power to select a system before the countdown ends.
+   Change the public default password immediately if you chose the default account.
+
+## Updates
+
+### Full system update on the tablet
+
+Back up first. In the boot picker open **Install and update** (under **Tools** as **Maintenance Linux** on some menus).
+The installer runs from the EFI system partition (ESP). Join Wi-Fi, choose **Check for update**, review the version
+and select **Update to …**. If the installer updates itself first, reopen **Install and update** after it restarts.
+
+| Operation | Effect on your files |
+| --- | --- |
+| Update | Designed to keep user data and identity while replacing the kernel, boot files and managed programs. |
+| Reinstall macOS | Erases macOS accounts and files. Other systems and Shared stay in place. |
+| Restore Android | Removes macOS, restores the stock layout and erases user data. |
+
+The [maintenance installer](docs/maintenance-release.md) keeps **no previous macOS for rollback**.
+For an older Mac-served development kit, follow [its own update procedure](docs/tablet-update.md).
+
+### Hot-switch DirectMetal or DirectInfer
+
+This repo uses verified prebuilt packs from [DirectMetal](https://github.com/lenzhang/DirectMetal) and [DirectInfer](https://github.com/lenzhang/DirectInfer). [feeds.toml](feeds.toml) pins both releases.
+Put the selected `<name>-<version>-arm64e.tar.gz` and `<name>.manifest.json` together in `./packs`.
+On macOS, a pack-aware `piano-update` uses the built-in tar. **Manifests are unsigned.** Set `METAL_SHA256` or
+`INFER_SHA256` to the corresponding `manifest_sha256` in the trusted feed. Choose one command. Add `--dry-run` to verify only.
+
+```sh
+sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
+sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$INFER_SHA256"
+```
+
+The updater checks file hashes and the running driver ABI. A compatible pack replaces only its userland files,
+leaving the kernel, trust cache and ESP untouched. Reopen apps or restart affected services to load the change
+without rebooting. System processes still need trusted code. Reapply compatible packs after a full update if needed.
+[Pack contents, build and compatibility](docs/directmetal-directinfer.md)
+
+## Hardware and feature support
+
+✅ Verified on a tablet in the stated test · 🟡 Partial, host-tested or awaiting hardware checks · ❌ Failed or unsupported
+
+Results below come from different builds. The [December 6 baseline](docs/release-notes/v0.2.0-dp2.en.md),
+[December 20 app tests](docs/results-20261220.md), [December 25 measurements](docs/results-20261225.md)
+and [December 27–28 tests](docs/release-notes/draft-20261228.en.md) document the scope of each run.
+
+### System and storage
+
+| State | Feature | Evidence and limits |
+| :---: | --- | --- |
+| ✅ | CPU and RAM | Eight cores online on the 16 GB and 24 GB reference units. |
+| ✅ | [UFS 4.0](docs/drivers/ufs.md) and APFS | Both tablets cold-booted macOS from internal storage. |
+| 🟡 | Boot memory and picker | The loader can reclaim **+344 MiB** only after PIL checks show the memory is free. The new [multi-OS menu](tooling/installer/menu_config.py) defaults to 3 seconds. |
+| 🟡 | 64-bit user pages | 16 KiB for applications, 4 KiB for the kernel. Build and host checks passed. Boot and Bun/Chromium tests remain open. |
+| 🟡 | [PianoGunyah and piano-vm](docs/drivers/gunyah.md) | One arm64 Linux VM with virtio console, disk and networking. Host-tested, awaiting the first guest boot on this tablet. |
+
+### Graphics, display and input
+
+| State | Feature | Evidence and limits |
+| :---: | --- | --- |
+| ✅ | [Internal display](docs/drivers/display.md) | 3200×2136 at up to 120 Hz. Chrome TestUFO reached 120 fps. Manual brightness and auto-rotation work. |
+| ✅ | UBWC5 desktop | One tablet scanned out 305 compressed frames with zero decode errors. Eligible surfaces use lossless compression by default. |
+| 🟡 | Colour, scaling and idle refresh | True Tone and Night Shift white points, five scaled modes (5/8–9/8). Touch or a keypress immediately requests exit from 30 Hz idle. Wake latency remains unmeasured. |
+| ✅ | Adreno 830 | Metal desktop, browser GPU acceleration and windowed OpenGL. With three apps drawing, switching among four rings between jobs produced 42/42 correct offscreen images and zero SMMU faults. |
+| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | Metal 3/4 coverage varies by app. The new SMMU mappings use 2 MiB blocks and 64 KiB contiguous ranges (`2M/64K`) where alignment permits. |
+| 🟡 | [Touch](docs/drivers/touch.md) and [iPad-style OSK](docs/on-screen-keyboard.md) | Taps and the login keyboard worked. The desktop keyboard follows text focus. At 120 Hz, 8.33 ms is the sampling interval. End-to-end drag latency remains unmeasured. |
+| ✅ | [Pogo keyboard and trackpad](docs/drivers/keyboard.md) | Typing, brightness keys and trackpad input verified. New reconnect retries and multi-finger gestures need retesting. |
+| 🟡 | [Xiaomi Focus Pen](docs/drivers/stylus.md) | Hover, pressure, tilt and two side buttons implemented. First pen session on hardware pending. |
+
+### Media, connectivity and power
+
+| State | Feature | Evidence and limits |
+| :---: | --- | --- |
+| ✅ | [4K60 hardware decode](docs/drivers/video.md) | H.264 and HEVC Main10 reached 59.99 fps with zero late frames on unit 2. |
+| 🟡 | AV1 and VP9 decode | AV1 Main 10-bit 4:2:0 has a P010 path. Actual 10-bit playback and sustained Safari VP9/AV1 playback still need verification. |
+| 🟡 | Hardware encode | H.264 passed 480p and 1080p [RAM self-tests](docs/results-2026-11-27.md). H.264 and HEVC including Main10 have VideoToolbox paths. Sustained 4K60 encode is unverified. |
+| ❌ | AV1 encode | No AV1 hardware encoder in this driver. |
+| 🟡 | [Four speakers and built-in mic](docs/drivers/audio.md) | Playback, volume keys and recording measured on both tablets. New 400 kHz hardware I²C amplifier control and mic recovery need retesting. |
+| 🟡 | [Cameras](docs/drivers/camera.md) | Photo Booth preview worked. FaceTime and Magnifier detect cameras. Rear focus, image quality and a full call remain open. |
+| ✅ | [Wi-Fi](docs/drivers/wifi.md) | Connection and rejoin verified. WCN7860 is Wi-Fi 7 hardware. Full Wi-Fi 7 link speeds have not been demonstrated. |
+| 🟡 | [AirDrop](docs/drivers/wifi-awdl.md) | BLE discovery and AWDL transport implemented. File transfers between devices remain unverified. |
+| 🟡 | [Bluetooth](docs/drivers/bluetooth.md) | Keyboard and mouse pairing verified. mSBC call audio and pairing after wake need testing. |
+| 🟡 | [USB-C host](docs/drivers/usb-host.md) and [DisplayPort](docs/drivers/displayport.md) | Dock and lane sharing tested on the host. Independent display, audio, 4K120 detection, 5K and DSC await compatible monitor and link tests. |
+| 🟡 | [System sleep and wake](docs/power.md) | Wi-Fi PCIe L2, RPMh and interrupt handling now work together in the driver. Earlier CPU resume failures and frozen screens need repeated wake tests. |
+| ✅ | Battery and 5 V charging | Battery level and charging verified on installed macOS. |
+| 🟡 | [USB-PD](docs/drivers/charging.md) and [sensors](package/PianoSensors/README.md) | A direct charger negotiated 9 V. Sustained fast charging, automatic brightness and app readings of HID temperature, current and voltage need retesting. |
+| ❌ | Fingerprint and FairPlay | Fingerprint unlock is unsupported. Protected Music playback failed. |
+
+### Local inference
+
+| State | Feature | Evidence and limits |
+| :---: | --- | --- |
+| 🟡 | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | DSP checks passed 4/4 in 0.12 s. Text recognition, subject lifting and saliency used the DSP. Of 36 Vision requests, 27 returned answers, one returned an error and eight were unavailable. Some Core ML networks use the CPU. |
+| 🟡 | MLX LLM · Adreno GPU | Host analysis of one 4-bit prefill kernel (`df4bef3b8`) measured 160 → 0 lane exchanges per block and 1,397 → 763 static cycles. **75 tokens/s** for Qwen3 0.6B 4-bit is a decode target. Tablet prefill and generation rates remain unverified. |
+
+**App limits.** Blender’s viewport was black and Maps drifted on fast zoom in the December 20 tests.
+Heavy clouds in Weather ran at 22–27 fps on December 25. Heat under sustained load remains a concern.
+[Earlier issues](docs/known-issues.md) · [Test history](docs/STATUS.md)
+
+## Screenshots
 
 Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured at about 10-12 fps, slower than the panel. Sources and privacy edits: [docs/media/SOURCES.md](docs/media/SOURCES.md).
 
@@ -59,7 +182,7 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
   </tr>
 </table>
 
-**GIFs / 动图**
+**GIFs**
 
 <table>
   <tr>
@@ -67,173 +190,84 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
     <td align="center" width="50%"><img src="docs/media/r5u6-g3-safari-scroll.gif" alt="Safari scroll"><br>Scrolling in Safari</td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="docs/media/r5u6-g4-stk-race.gif" alt="SuperTuxKart"><br>SuperTuxKart 比赛<br><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></td>
+    <td align="center" width="50%"><img src="docs/media/r5u6-g4-stk-race.gif" alt="SuperTuxKart"><br>SuperTuxKart race<br><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></td>
     <td align="center" width="50%"><img src="docs/media/r5u6-g5-video-4k.gif" alt="4K video"><br>4K60 video playback<br><sub>Big Buck Bunny © 2008 Blender Foundation, CC BY 3.0, blender.org</sub></td>
   </tr>
 </table>
 
-## Support status
+## Build from source
 
-✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. The current
-candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only). Both reference units are
-installed and verified: unit 1's runner passed 21/0, while unit 2's runner is HOLD only on the NPU RAM helper lock-name issue.
-New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
-measurement date: **it was not re-tested on Step 3.6.79**. Historical per-feature results: [docs/STATUS.md](docs/STATUS.md);
-this round's evidence and host-test counts: [December 20 results](docs/results-20261220.md); the public release-notes draft:
-[English](docs/release-notes/draft-step-3.6.79-20261220.en.md) / [中文](docs/release-notes/draft-step-3.6.79-20261220.md).
+The boot path is ABL → BootShim → UEFI → UniXNU picker → DarwinBoot → XNU with native drivers.
+Start with the [architecture](docs/architecture.md), [repository map](docs/PROJECT-MAP.md) and [driver index](docs/drivers/README.md).
 
-| Status | Feature | Notes |
-|---|---|---|
-| ✅ | Boot from disk | the release kernel collection: 5 of 7 boots clean on both units (2026-12-06); now and then a boot freezes early and returns to fastboot by itself — reboot from fastboot or hold the power button (3 in about 50 boots on 12-06) |
-| ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
-| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM and installed cold-boot videos; unit 2 loader RAM boot plus installed cold-boot GUI gate, 12-19/20) |
-| ✅ | Desktop and Apps grid | the desktop stays clean after opening many apps; the Apps grid and icons work (unit 1 installed after-tour 36/36, 12-20). Grid composition still runs hot: Step 79 measured 168 render-server jobs/s with GPU median 1,100 MHz |
-| ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
-| ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
-| ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
-| ✅ | Touch screen | dead touch fixed (the driver slowed its reads while the controller was still scanning): the owner's 19 taps on unit 1 all registered (12-06); gestures not re-run on this build |
-| ✅ | Keyboard cover and trackpad | typing and the brightness keys work (unit 1, 12-06); trackpad verified 2026-11-26 |
-| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, 12-06). **Dragging over the bare desktop is only 17-22 fps** (unit 1, Step 78, 12-19) |
-| ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
-| ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (both units, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
-| ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (12-06) |
-| ✅ | Built-in microphone | two test tones 21.6 / 15.4 dB over the silent take (unit 2) and 26.2 / 12.4 dB (unit 1) (12-06) |
-| 🟡 | Cameras | Magnifier, Photo Booth and FaceTime find the built-in cameras (12-19/20); Photo Booth's live preview was verified earlier. Picture quality, rear-camera daylight focus and a complete call were not re-checked on this candidate |
-| 🟡 | Hardware video decode | QuickTime's black video is fixed and shows a picture (12-19/20); 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05). **Safari VP9/AV1 hardware decode fails after some uptime**; the chunked-allocation fix waits for the next kernel collection. Chrome previously decoded 4K VP9/AV1 in software |
-| ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow |
-| ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |
-| ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, 12-06); some apps still recompile shaders on the 2nd launch |
-| ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, 12-06) |
-| ❌ | Firefox | the window stays blank, no crash (unit 2, 12-06); use Safari or Chrome |
-| ✅ | Windowed OpenGL | Chess shows its board and 32 pieces, and glwin ran 412 frames in 14 s (unit 1 targeted proof, 12-19); installed Step 79 Chess re-check passed (12-20). The GL renderer name still reads `(null)` |
-| 🟡 | Blender | starts without the old in-process shader-compiler crash (12-19); installed Step 79 stayed alive 40 s with 0 new crash reports. **Its 3D viewport is still black**, and the remaining refusal fixes are not in Step 79 |
-| 🟡 | Weather | starts; particles are not drawn yet and that fix is pending. Step 79 measured Weather at 181.1 % CPU, WindowServer 36.0 %, CPU median 104.8 °C / peak 107.3 °C: **the heat is not fixed** |
-| 🟡 | Maps | renders the map; its camera drifts on fast zoom (12-19). Installed Step 79 recorded 0 visibility overflows and 0 direct failures; camera drift remains open |
-| ❌ | Music (FairPlay) | does not work |
-| 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, 12-06) |
-| ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
-| 🟡 | Fast charging (USB-PD 9 V) | a direct PD charger negotiates 9 V (unit 2, Apple 140 W, 12-06); charging stuck at ~0.2 A after a renegotiation is fixed (host replay; tablet re-check pending); the charge pump is off by default; a computer USB port gives limited power |
-| ❌ | Sleep / wake | `pmset sleepnow` wakes after ~2 s (unit 2, 12-06); lid and power-button sleep not yet checked |
-| ✅ | Auto-rotate | owner hands-on on the installed system (2026-11-30) |
-| ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |
-| ❌ | USB host / OTG | the port is powered, but USB keyboards, mice and hubs fail to enumerate (unit 1, 12-06); in progress, ships later as a patch |
-| ❌ | External display, stylus, fingerprint | not supported in this release |
-| 🟡 | NPU / Hexagon low-level calls | unit 2 RAM and installed proofs: `rpcmem_alloc2`, FastRPC mapping, `dspqueue` create/export/write/close and 2.5 MB inline work; installed probe B, checksum and killed-client exit passed (12-19/20). **Not connected to Core ML**. Approximately 10 MB inline and queue re-creation after killing a client still fail; HTP model execution is unproven |
+1. For the [Mac build](docs/BUILD.en.md#host), prepare Apple silicon, full Xcode, Python 3.11+, about 90 GiB of build space
+   and separate backup storage. Check out the release’s recorded commit and set `UNIXNU_RESEARCH` to your dependency directory.
+   From the repository root, check the host and preview the pinned dependencies before fetching them.
 
-> **Step 79 thermal re-check (unit 1, 60 s):** Apps-grid render-server jobs/s = **168**; Weather process CPU = **181.1 %**.
-> Submission rates fell, but temperature did not improve. Smoothness and heat remain release-priority issues; do not claim a fix.
+   ```sh
+   bash tooling/repro/check-host.sh
+   python3 scripts/fetch-pins.py --dry-run
+   python3 scripts/fetch-pins.py
+   ```
 
-## Install
-
-**[docs/INSTALL.en.md](docs/INSTALL.en.md)** ([中文](docs/INSTALL.md)): prepare (tablet, computers and inputs, what gets written and
-what never does), install (a read-only RAM-boot preview first), upgrade, recover (back to Android). In short:
-
-1. Install the companion Ubuntu port first ([xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline)): it
-   unlocks, backs up, partitions and collects your unit's own data.
-2. Identify the unit read-only and generate its own Mac identity **before building**: `python3
-   tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml`. The file is written once, mode 0600,
-   never printed and never committed.
-3. Build on an Apple-silicon Mac (macOS 27.2 + Xcode 27.2): `bash tooling/repro/check-host.sh`, then
-   `bash tooling/repro/fetch-and-build.sh --dry-run`.
-4. RAM-boot with `fastboot boot` (nothing written).
-5. Disk install: reference units only in this release.
-
-**Identity gap (release blocker):** the current builder does not refuse a missing identity file; it falls back to the legacy
-shared serial. `IOPlatformUUID` also needs a separate per-unit `UNIQUE_CHIP_ID` decision. For now, manually create the file
-first and check that the build passes it; automatic per-unit identity is **not** complete. See
-[identity.md, section 10](docs/identity.md#10-the-per-unit-mac-identity-file-2026-12-13).
-
-**Not possible yet:** a complete build still needs four inputs that are not public; units other than the reference units cannot
-be written; no Linux build host. Details: INSTALL.en.md, "Not yet in place". Nothing from Apple and no vendor firmware is in this
-repository or its releases: the root image and kernel collection are built on your own Mac from the IPSW you download from Apple.
-What is attached to a release and what can be rebuilt from the source: [How to build](#how-to-build).
-
-## How to build
-
-**What is downloadable.** No binary for installation is attached to a release, and none will be: an image carries Apple software
-(macOS, the kernel collection, the trust cache), Microsoft boot files, vendor firmware and per-unit calibration, none of which may
-be redistributed, so every user builds those on their own Mac from their own IPSW and their own tablet. The only binaries attached
-to `v0.2.0-dp2` are the three GPU driver bundle files, `NativeAdrenoMetal`, `nam-gl-compiler` and `libvulkan_freedreno.dylib` with
-`SHA256SUMS`: the trust cache identifies a driver by its CDHash, so the reference build's driver identities should be checkable.
-`tooling/metal/fetch-dp2-gpu-assets.sh` downloads them and checks each against the rows in `tooling/w49-ultimate-r5u9d/release.py`.
-
-What can be rebuilt, in three tiers:
-
-| Tier | What | Needs | Recipe |
-|---|---|---|---|
-| T1 | every userland tool and app; the Turnip Vulkan driver; the Metal driver (`NativeAdrenoMetal`) and its GL compiler | the tag and public sources the scripts fetch | `tooling/userland/stage.py` with `configs/userland.toml`; `tooling/metal/build-turnip-a830.sh` (Mesa `cecc0e96`, Droid-VM/UniXNU `527b8b7a`, the macOS-DroidVM patches and 0001–0023, `MESA_PIN 72651a5e`); [tooling/metal/nam-ssbo-range/README.md](tooling/metal/nam-ssbo-range/README.md) |
-| T2 | the kernel collection | T1 plus Apple's files you supply yourself: the KDK, `ld-classic`, the kext header sets and the IPSW's base kernel collection | [docs/building.md](docs/building.md) |
-| T3 | a bootable image | not yet: the KDK headers and `ld-classic`, the base trust bundle and a clean Data seed are not public (the fourth gap, the GPU driver inputs, is closed by T1) | [docs/INSTALL.en.md](docs/INSTALL.en.md#not-yet-in-place-for-new-users) |
-
-The Metal driver of the reference build was not public before; its complete source (the bridge manifest with its 116 byte-pinned
-patches, the adapter and frontend trees, the plugin and frontend series, the link recipe and the GL compiler) is now under
-`tooling/metal/nam-ssbo-range/`. The kernel collection of the reference build was linked from the developers' private tree, not
-from the tag (see [docs/build-identities.en.md](docs/build-identities.en.md)).
-
-**Build identities.** The private commit hashes quoted in docs and records, their public counterparts on GitHub, and two corrections to earlier text: [docs/build-identities.en.md](docs/build-identities.en.md).
+2. Follow the [kernel and driver recipe](docs/building.md) with your own KDK, headers, `ld-classic` and IPSW inputs.
+   The Mac preview also needs private trust, seed and device inputs. Review the stages with
+   `bash tooling/repro/fetch-and-build.sh --dry-run`. [Linux builds](docs/linux-build.md) can compile the kernel and drivers.
+   Booting the corrected Linux-built collection on a tablet still needs verification.
+3. To build `installer.img`, pair the kernel and kexts from one build with the UEFI recipe, signed userland and Metal bundle.
+   Follow the [maintenance packaging and checks](docs/maintenance-release.md) or [CI workflow](.github/workflows/build.yml).
+   The installer stage needs Docker, networking and about 14 GB of memory. [Build the optional packs separately](docs/directmetal-directinfer.md).
 
 ## FAQ
 
-| Device | Variant | Firmware | State |
-|---|---|---|---|
-| Xiaomi Pad 8 Pro (`piano`), 25091RP04C | 16 GB / 512 GB | HyperOS OS3.0.303.0, China, slot A | reference unit 1 |
-| Xiaomi Pad 8 Pro (`piano`) | 24 GB / 1 TB | HyperOS OS3.0.303.0, slot A | reference unit 2 |
-| Xiaomi Pad 8 Pro | other RAM (8 / 12 GB) or storage (128 / 256 GB, ...), other regions or HyperOS versions | unlocked bootloader | expected to work, not verified on a real unit: RAM and storage size do not matter by themselves; the partition layout has to be adapted to your own partition table (an AI assistant can do this with your table and [docs/INSTALL.en.md](docs/INSTALL.en.md)) |
-| Xiaomi Pad 8 Pro, SM8950 model | | | not supported (different SoC) |
+<details>
+<summary>Which tablets have been tested?</summary>
 
-- **Why is there no image to download?** Apple's software may not be redistributed, and an image carries per-unit calibration.
-  Everyone downloads the IPSW from Apple and builds on their own Mac.
-- **iCloud, App Store, system updates?** The project pins macOS 27.3 (26C5035r); system updates are not supported; Apple account
-  services: [docs/FAQ.md](docs/FAQ.md).
-- **Can it damage the tablet? Can I go back to Android?** The project never writes firmware, calibration or any `_b` partition;
-  you can go back to Android at any time with your own Android boot set (INSTALL.en.md, "Recover").
-- More: [docs/FAQ.md](docs/FAQ.md), [docs/known-issues.md](docs/known-issues.md), [release-notes draft](docs/release-notes/draft-step-3.6.79-20261220.en.md).
+The two SM8750 reference units have 16 GB / 512 GB and 24 GB / 1 TB, both on HyperOS OS3.0.303.0, slot A.
+Other capacities, regions and firmware remain unqualified. The SM8950 model is unsupported.
 
-## How it works
+</details>
 
-ABL → BootShim → UEFI firmware (Mu-Silicium / piano-uefi's `pianoPkg` with this repository's deltas) → the UniXNU payload and menu
-→ DarwinBoot → XNU 27.3 (the k27 source tree + `patches/k27`, `patches/k273`) with this repository's native kexts. The kernel
-collection links only this repository's kexts (`configs/k27-native-kexts.txt`, checked before and after the link by
-`tooling/k27/check-native-kexts.py`). UniXNU, Mu-Silicium, piano-uefi, DarwinBoot and the SoC module are pinned dependencies
-(`unixnu.lock`, `feeds.toml`), not forks. Architecture: [docs/architecture.md](docs/architecture.md); boot chain and debugging
-without a screen: [docs/bringup-debugging.md](docs/bringup-debugging.md); repository map: [docs/PROJECT-MAP.md](docs/PROJECT-MAP.md);
-drivers: [docs/drivers/README.md](docs/drivers/README.md); building: [docs/building.md](docs/building.md); CI and releases:
-[docs/ci.md](docs/ci.md).
+<details>
+<summary>Why is installer.img smaller than macOS?</summary>
 
-| Path | What |
-|---|---|
-| `package/` | the native kexts (each inert without its boot argument) |
-| `patches/`, `firmware/` | the k27/k273 kernel series; the deltas to the UEFI, Mu-Silicium and UniXNU |
-| `configs/`, `dts/` | the kext list, the ADT identity and display node, the kernel config; the hardware description for the ADT |
-| `tooling/` | builds, RAM images, the install (`persist/`), the test loop (`native/`), reproduction (`repro/`), compiling on x86_64 Linux (`pipeline/build-linux`), the volume stages on Linux (`linux-build/`) |
-| `skills/install-piano-macos/` | the command-level install guide for a coding agent |
-| `private/`, `out/` | ignored by git: keys, per-unit data; build outputs |
+It boots Maintenance Linux. The tablet assembles the OS using Apple downloads, project archives and firmware
+from the device. Keep the assembled images, calibration and identity private. DirectInfer also excludes model
+weights and the device’s DSP runtime.
 
-A RAM boot image is at most 250,000,000 bytes (ABL loads the whole image into a 256 MiB region; `IMAGE_MAX_BYTES` in
-`tooling/bootimg/build-ram-images.py`).
+</details>
 
-## Contributing and reporting
+<details>
+<summary>How do I return to HyperOS or recover a failed install?</summary>
 
-[CONTRIBUTING.md](CONTRIBUTING.md); security issues: [SECURITY.md](SECURITY.md). Use the issue forms and remove serial numbers, MAC
-addresses, calibration files, keys and Wi-Fi network names before posting. Changes: [CHANGELOG.en.md](CHANGELOG.en.md).
+Choose HyperOS in the picker if the layout includes Android. **Restore Android** erases user data.
+If a write was interrupted, keep the original backups and follow [recovery](docs/INSTALL.en.md#recover) before
+changing slots or partitions. [More installation questions](docs/FAQ.en.md)
 
-## Credits
+</details>
 
-UniXNU, Mu-Silicium and piano-uefi, DarwinBoot, macOS-DroidVM, Mesa/Turnip, metal2vulkan and AdrenoMetal, the companion Ubuntu port,
-and every project listed with its licence in [NOTICE.md](NOTICE.md). `scripts/fetch-pins.py` was first written by
-SorasakiHinaHusband (pull request #2).
+## Acknowledgements
 
-## Licence and disclaimer
+Special thanks to **UniXNU** for the boot framework, **yzddmr6** / **onepluspad-2pro-macos** for shared driver and
+installer work, **sqlsec** / **Snapdragon-Hackintosh** for work on Snapdragon macOS, **xiaomipad-8pro-mainline** for
+the tablet’s Linux groundwork, and **Mesa Freedreno / Turnip** for Adreno graphics.
 
-GPL-2.0-or-later, Copyright (c) 2026 Leo Zhang, unless a file's SPDX header, a package's `LICENSE` or an `UPSTREAM` file says
-otherwise; our patch series for the BSD-licensed UniXNU/EDK2 trees stay BSD-2-Clause-Patent; every exception is in
-[NOTICE.md](NOTICE.md). Vendor firmware, Apple software, partition images, keys, per-unit calibration and local network or
-storage details are never in this repository; what you build from Apple's files is for your own device and may not be
-redistributed.
+Thank you to Mu-Silicium, piano-uefi, DarwinBoot, macOS-DroidVM, metal2vulkan, AdrenoMetal, SorasakiHinaHusband
+for the original pin-fetching script, and **all upstream and community contributors**, including testers and documentation authors.
 
-This project is not affiliated with, endorsed by or sponsored by Apple, Qualcomm or Xiaomi. macOS and Mac are trademarks of
-Apple Inc.; Snapdragon is a trademark of Qualcomm; Xiaomi is a trademark of Xiaomi. Use at your own risk; no warranty. Using
-macOS is subject to Apple's software licence agreement.
+[Contribute](CONTRIBUTING.md) · [Report security issues](SECURITY.md) · [Changelog](CHANGELOG.en.md)<br>
+Remove device identifiers, network details, calibration and keys from reports before posting.
+
+## Disclaimer and licences
+
+Experimental software, provided without warranty. Use at your own risk. This independent project has no affiliation
+with or endorsement from Apple, Qualcomm or Xiaomi. Their trademarks belong to their respective owners.
+Use of macOS is subject to Apple’s software licence. Do not redistribute assembled images containing Apple software,
+vendor firmware or device-specific data.
+
+Copyright © 2026 Leo Zhang. The default licence is [GPL-2.0-or-later](LICENSE). Patches for the BSD-licensed
+UniXNU/EDK2 trees retain [BSD-2-Clause-Patent](LICENSES/BSD-2-Clause-Patent.txt). File-level SPDX headers,
+package licences and upstream notices take precedence. [Third-party notices and exceptions](NOTICE.md)
 
 ## 关注与支持 / Follow & Support
 

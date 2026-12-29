@@ -1,5 +1,8 @@
 # Using native macOS on piano (operator's guide)
 
+For installation, updates and recovery, use the [current guide](INSTALL.en.md).
+The partition examples and manual ESP commands below document a historical reference layout.
+
 Run host commands from the repository root on the Mac connected to the tablet by USB-C. Keep device-specific settings in your
 local environment. See the [install design](persistent-boot.md), [driver index](drivers/README.md) and
 [bring-up guide](bringup-debugging.md), including [the standalone build inputs](ci.md#phase-3-standalone-kernel-build).

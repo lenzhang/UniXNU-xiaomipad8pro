@@ -1,12 +1,8 @@
 # Quick start (for humans)
 
-Status: 2026-12-06, v0.2.0-dp2 (reference build `w49-r5u6`). The step-by-step guide with what is and is not possible yet
-is [INSTALL.en.md](INSTALL.en.md) ([中文](INSTALL.md)); this page is the short version. The command-level reference remains the agent guide
-[skills/install-piano-macos/SKILL.md](../skills/install-piano-macos/SKILL.md); this page summarizes and links.
-
-The shape of the path, in order:
-
-**Ubuntu first → build on a Mac → qualify on a RAM boot (nothing written) → install (owner-assisted for now).**
+Start at [Install](INSTALL.en.md) ([中文](INSTALL.md)) or the [assistant procedure](AGENT-INSTALL.en.md).
+Use [the Mac procedure](BUILD.en.md) for current commands. The December 6 notes below describe
+an older Ubuntu-first deployment. Do not use them as a write plan for a new unit.
 
 > [!WARNING]
 > **Read this before touching the tablet.**

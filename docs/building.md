@@ -2,16 +2,15 @@
 
 The local image build targets macOS 27.3 (`26C5035r`) using the `mac17j` kernel collection base. Run the commands from the
 repository root on an Apple silicon Mac in a native arm64 shell. The build produces local files under `out/`. For the full
-input recovery procedure and installation prerequisites, see the [27.3 line](k273-line.md) and the [install guide](../skills/install-piano-macos/SKILL.md). An x86_64 Linux computer can do the compiling: [linux-build](linux-build.md).
+input recovery procedure and installation prerequisites, see the [27.3 line](k273-line.md) and the [computer procedure](BUILD.en.md). An x86_64 Linux computer can do the compiling: [linux-build](linux-build.md).
 
 ## Host tools and inputs
 
 - Run `bash tooling/repro/check-host.sh`. It checks the host, Xcode SDKs, tools and local input gaps. Use the full Xcode 27
   toolchain with the macOS and iPhoneOS SDKs. Check the `ld-classic` entry for the kernel linker. [Host preflight](../tooling/repro/check-host.sh)
-- Put Python **3.11 or newer** on `PATH` for the build. The Turnip builder has a separate virtual environment interpreter
-  selected by `PYTHON315`. It defaults to Homebrew's `python@3.15`. The build preflight lists Homebrew's `llvm`, `gnu-sed`,
-  `bison`, `mtools`, `dtc` and `zstd`, and the `ipsw` utility for AEA key lookup.
-  [Turnip build](../tooling/metal/build-turnip-a830.sh) · [Host preflight](../tooling/repro/check-host.sh)
+- Put Python **3.11 or newer** on `PATH`. The preflight lists Homebrew's `llvm`, `gnu-sed`,
+  `mtools`, `dtc` and `zstd`, and the `ipsw` utility for AEA key lookup.
+  [Prebuilt enhancements](directmetal-directinfer.md) · [Host preflight](../tooling/repro/check-host.sh)
 - Run `python3 scripts/fetch-pins.py` with `UNIXNU_RESEARCH` set to the pinned checkout parent.
   Supply verified KDK and kext headers and ld-classic for the standalone kernel build. The build stages pinned XNU
   sources and patches under `K27_BUILD_ROOT`. [Lockfile](../unixnu.lock) · [Standalone inputs](ci.md#phase-3-standalone-kernel-build)
@@ -54,15 +53,17 @@ With the root, seed, trust cache and IPSW-derived inputs in place, the main buil
 For another 27.3 build, set `K273_PINS` to its pins document and `K273_INPUTS` to a separate directory. The directory holds
 the IPSW members under their build number, the decoded KC at `kc/kc273-mac17j.bin`, and the matching root under `root/`.
 `tooling/k273/ipsw-members.py fetch --archive VERIFIED.ipsw --out DIR` stages members from a local IPSW after its whole-file
-SHA-256 has been checked. The xHCI build takes a fixture for the selected collection through `PIANO_XHCI_ABI`.
+SHA-256 has been checked. The xHCI build finds the ABI data of the collection by its SHA-256
+([ABI data](../data/usb-xhci/README.md)).
 Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready, and `PIANO_KC_OUT` to place the
 collection and its link records on a separate volume.
-The RC pins are in `tooling/repro/pins-26c60.json`. Images built with these pins target the windowed root on `linux_rootfs`
-by default. Pass `--root-record PATH/root.json` to the RAM verifier to check that the packed ADT names both windows.
+The RC (26C60) pins are in `tooling/repro/pins-26c60.json`, those of macOS 27.3.1 (26C91) in `tooling/repro/pins-26c91.json`.
+Images built with these pins target the windowed root on `linux_rootfs` by default. Nobody has built the SystemOS volume of 26C91
+yet, so its file manifest is not pinned: the `systemos` step prints the digest and leaves it in `root/systemos.manifest.json`. Pass `--root-record PATH/root.json` to the RAM verifier to check that the packed ADT names both windows.
 
 ## Kernel collection and staged userland
 
-The default collection lists **27 native kexts**, including `PianoIR`. Wrapper scripts compile the sources under `package/`
+The default collection lists **30 native kexts**, including `PianoIR`. Wrapper scripts compile the sources under `package/`
 into `out/native-kexts/`. The image recipe resolves `@OUT@` in the descriptors and passes them to
 `tooling/kc/build-kc-k27.sh KERNEL OUTPUT.bin`. The 27.3 wrapper selects the matching `KC_BASE` and
 `KC_LINE=k273` and enables `__LINKEDIT` compaction by default.
