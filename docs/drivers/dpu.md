@@ -454,12 +454,6 @@ ordinary flip or copy path. Retiring a direct window can compose into a private 
 pixels to the shadow. Missing metadata, unsupported slots or an invalid producer revision preserve the previous complete image. A confirmed CTL flush followed by a later boundary on both links precedes retirement. A latch timeout retains both
 windows. An unacknowledged TLB invalidation keeps the affected window pinned and blocks power-off until the shadow handoff and
 invalidation complete.
-A direct window is cached in the slot table across frames: one retained for the same surface, memory descriptor, backing length,
-layout and UBWC modifier is shown again without listing its pages or invalidating the TLB (the frame shown holds the producer
-lease; a superseded cached window keeps the surface, descriptor and `prepare()` only, since the producer lease has two display
-slots: shown and pending). A changed layout or a new descriptor/page list unmaps the old window with its TLB invalidation
-acknowledged before the new pages are mapped; the bounded LRU evicts only a window that is neither shown, pending nor held, and
-releases its descriptor only after `unmap` and the sync succeed.
 
 PianoDpu publishes one record per latched new surface through the [read-only flip ring](../tools/frametime.md#panel-side-series-the-flip-ring).
 
