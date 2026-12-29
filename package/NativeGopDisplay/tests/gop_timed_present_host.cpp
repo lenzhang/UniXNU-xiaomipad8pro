@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using namespace goptimed;
 
@@ -149,6 +150,23 @@ static void testCalibratedPrediction()
     assert(decide(nearEdge, clock) == Decision::NeedsPhase);
 }
 
+static void testQuantizedTargets()
+{
+    // A 120 Hz panel's ProMotion intervals are whole multiples of half a period:
+    // 120, 80, 60, 48, 40, 30, 24 Hz are half = 2,3,4,5,6,8,10. A target on that grid is
+    // rounded to the nearest edge (ties to the earlier edge), never held for an extra refresh.
+    for (uint64_t half : {2u, 3u, 4u, 5u, 6u, 8u, 10u}) {
+        const uint64_t target = edge + half * P / 2;
+        Clock atEdge{edge, edge, edge, P, H, edge, true};
+        const Decision first = decide(target, atEdge);
+        assert(first == (half <= 3 ? Decision::Due : Decision::Early));
+        Clock nextEdge{edge + P, edge + P, edge + P, P, H, edge + P, true};
+        const Decision second = decide(target, nextEdge);
+        assert(second == (half <= 5 ? Decision::Due : Decision::Early));
+        assert(!deferred(second) || half > 5);
+    }
+}
+
 static void testTraceFields()
 {
     constexpr uint64_t requested = 0x123456789abcdef0ull;
@@ -171,6 +189,7 @@ int main()
     testPeriodEstimator();
     testRearmWithPendingIrq();
     testCalibratedPrediction();
+    testQuantizedTargets();
     testTraceFields();
-    std::puts("NativeGopDisplay timed-present: 7 cases passed");
+    std::puts("NativeGopDisplay timed-present: 8 cases passed");
 }

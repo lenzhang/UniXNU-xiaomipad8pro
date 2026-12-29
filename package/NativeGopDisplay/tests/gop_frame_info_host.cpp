@@ -237,6 +237,53 @@ static void testSendSwitch()
     CHECK(cold.samples == 0 && cold.last == 0 && coldDrift > 7e-3);
 }
 
+// CADisplayLink quantization on a 120 Hz panel picks ProMotion intervals whose length is a whole
+// number of half-refresh periods: 24, 30, 40, 48, 60, 80 and 120 Hz. A presented flip lands on the
+// panel's latch grid (so 48/80 alternate 2,3 and 1,2 refresh periods); the phase-stamped times
+// must still keep the consumer averaged at the panel's real period with no phase drift.
+static void testProMotionRates()
+{
+    const double nominal = 1.0 / 120, panel = 1.0 / 119.9984, tick = 1.0 / 24e6;
+    const uint64_t P = 200000;
+    const double rates[] = {24, 30, 40, 48, 60, 80, 120};
+    for (double hz : rates) {
+        for (int phaseUs : {0, 500}) {
+            Consumer ca(nominal);
+            const int64_t phase = int64_t(phaseUs) * 24;
+            uint64_t previous = 0, sent = 0, edge = 1;
+            double worst = 0;
+            const double ratio = 120.0 / hz;   // refresh periods between requested presents
+            unsigned k = 0;
+            while (k < 240 * 200) {           // 200 s at 120 Hz
+                const double exact = 1 + k * ratio;
+                const uint64_t wantEdge = uint64_t(std::llround(exact));
+                if (edge < wantEdge) {
+                    ++edge;
+                    continue;                 // no flip at this refresh
+                }
+                const double latch = 100 + double(edge) * panel + ((k * 2654435761u) >> 20 & 0xff) * 1e-6 / 4;
+                const uint64_t seen = uint64_t(latch / tick);
+                const uint64_t s = stamp(seen, P, phase);
+                const Packet p = pack(3, k + 1, s, previous);
+                CHECK(p.count == 4);
+                CHECK(s && s * tick <= latch + 1e-9);
+                previous = s;
+                ++sent;
+                ca.add(s * tick, (seen + 240) * tick);
+                const double next = ca.tickAfter(latch + 100e-6), want = latch + phaseUs * 1e-6;
+                double off = std::fmod(next - want, panel);
+                if (off > panel / 2) off -= panel;
+                if (off < -panel / 2) off += panel;
+                if (k > 600 && std::fabs(off) > worst) worst = std::fabs(off);
+                ++k;
+            }
+            CHECK(ca.refused == 0 && sent > 200);
+            CHECK(std::fabs(1 / ca.period - 119.9984) < 0.05);
+            CHECK(worst < 150e-6);
+        }
+    }
+}
+
 static void testStatsFormat()
 {
     CHECK(!hasAsyncPort(0) && !hasAsyncPort(1) && !hasAsyncPort(2) && !hasAsyncPort(3));
@@ -270,6 +317,7 @@ int main()
     testRelbufInfo();
     testStamp();
     testPhaseLock();
+    testProMotionRates();
     testSendSwitch();
     testStatsFormat();
     std::printf("gop_frame_info_host: %d checks, %d failures\n", checks, failures);

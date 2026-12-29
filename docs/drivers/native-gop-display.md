@@ -567,7 +567,9 @@ the end of the job on the external display, which draws it into the picture. The
 **Use.** Both rings are off until root asks: `piano-bench trace capture 10` turns them on, waits, reads and turns them off. While off,
 a trace point is one relaxed load and a branch. By hand: `machdep.piano_trace_{gpu,display}_on` (1 clears and starts, 0 stops) and
 `machdep.piano_trace_{gpu,display}` (the bytes). Only the built-in panel writes the display ring. The figures' names are in
-`tooling/benchmarks/README.md`.
+`tooling/benchmarks/README.md`. For W-260, `tooling/regress/w260-counters.py` decodes a display-ring dump (SwapPace decisions,
+requested interval classes at the 120 Hz ProMotion rates 24/30/40/48/60/80/120, shown and vsync counters) and reads the
+`timed-present`, `frame info` and `period` counters from a kernel log; `--self-test` runs on the host.
 
 **Host tests.** `tests/gop_frame_trace_host.cpp` (which presentations are new), `tests/test_gop_frame_trace.py` (the presenter, the hold,
 the copy thread's loop, the GPU fence and interrupt code and `piano-bench`, end to end over a few scripted frames), `test_gop_swap_wait.py`,

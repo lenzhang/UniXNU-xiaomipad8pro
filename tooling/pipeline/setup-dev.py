@@ -38,6 +38,16 @@ def developer_tools():
                 PATH=os.environ['PATH'], CARGO_BUILD_JOBS='4', JOBS='4')
 
 
+# The checkouts the configured site and check-host.sh rely on: kernel mirror (xnu and the platform/Apple
+# pins K27_PLATFORM_SOURCE_ROOT reads), the UEFI check-host pair (UniXNU and Mu-Silicium-piano), and the
+# kits and modules the native kext builders and A830 host tests stage.
+UPSTREAM_PINS = (
+    'UniXNU', 'UniXNU-sm8750-common', 'Mu-Silicium', 'AdrenoFirmware', 'uefi-sheng', 'xnu', 'ArmCpu',
+    'ArmDTPlatform', 'libdispatch', 'libplatform', 'AvailabilityVersions', 'DarwinBoot', 'AppleKeyStoreState',
+    'GopFramebuffer', 'RamBlock', 'XnuPrelink', 'ArmSmmu4K', 'AdrenoPM4',
+)
+
+
 def upstreams(root):
     # Keep the Direct builders' revision and fetch source together. c179 uses the
     # same translator archive as build-air, outside that builder's temporary tree.
@@ -52,9 +62,7 @@ def upstreams(root):
         run(kind, 'git', 'init', '-q', '--bare', path)
         run(kind, 'git', '-C', path, 'fetch', '-q', '--depth=1', url, revision)
         run(kind, 'git', '-C', path, 'cat-file', '-e', revision + '^{commit}')
-    run('unixnu.lock sources', sys.executable, 'scripts/fetch-pins.py', '--only',
-        'UniXNU,UniXNU-sm8750-common,AdrenoFirmware,uefi-sheng,xnu,ArmCpu,ArmDTPlatform,'
-        'DarwinBoot,AppleKeyStoreState,GopFramebuffer,RamBlock,XnuPrelink,ArmSmmu4K,AdrenoPM4',
+    run('unixnu.lock sources', sys.executable, 'scripts/fetch-pins.py', '--only', ','.join(UPSTREAM_PINS),
         env=dict(os.environ, UNIXNU_RESEARCH=str(root)), cwd=REPO)
 
 

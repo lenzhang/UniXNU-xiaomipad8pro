@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import urllib.request
 import piano_inputs as inputs
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
 
 
 class Store(unittest.TestCase):
@@ -230,6 +232,24 @@ class Bootstrap(unittest.TestCase):
         for cmd in fetches:
             self.assertRegex(cmd[-1], r'^[a-f0-9]{40}$')
         self.assertIn('rust-src', run.call_args_list[0].args)
+
+    def test_pins_and_documentation_references(self):
+        lock = tomllib.loads((ROOT / 'unixnu.lock').read_text())['pin']
+        self.assertLessEqual(set(self.setup.UPSTREAM_PINS), set(lock))
+        # check-host.sh wants UniXNU and Mu-Silicium-piano; the kernel mirror uses xnu and
+        # K27_PLATFORM_SOURCE_ROOT's Arm*/Apple pins, all fetched by bootstrap.
+        required = {'UniXNU', 'Mu-Silicium', 'xnu', 'ArmCpu', 'ArmDTPlatform',
+                    'libdispatch', 'libplatform', 'AvailabilityVersions'}
+        self.assertLessEqual(required, set(self.setup.UPSTREAM_PINS))
+        doc = ROOT / 'docs/dev-on-tablet.md'
+        text = doc.read_text()
+        count = re.search(r'contains (\d+) logical names', text)
+        self.assertEqual(int(count[1]), len(json.loads((ROOT / 'pins/inputs.lock').read_text())))
+        for target in re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)', text):
+            if '://' not in target:
+                self.assertTrue((doc.parent / target).exists(), target)
+        for path in re.findall(r'`((?:tooling|scripts)/[^`\s]+)`', text):
+            self.assertTrue((ROOT / path).exists(), path)
 
 
 if __name__ == '__main__':
