@@ -125,7 +125,7 @@ def main():
                         help='require the loader\'s FD: no debug text on the panel (the plan and the guard log through DEBUG, no '
                              'DarwinBoot ConOut line outside failure paths) and both boot logo readers')
     picker = parser.add_mutually_exclusive_group()
-    picker.add_argument('--require-picker', action='store_true', help='require the picker with neutral sprites')
+    picker.add_argument('--require-picker', action='store_true', help='verify the five bundled v4 logos')
     picker.add_argument('--private-picker', '--require-private-sprites', action='store_true',
                         help='verify all five local v4 sprites in the FD')
     parser.add_argument('--icon-dir', type=Path, help='private v4 icon masters')
@@ -279,14 +279,10 @@ def main():
                         'built FD contains the live plan or legacy extended window'),
                        (GUARD_ARM_FD_MARKER in volume, 'built FD contains the guard arm line (DEBUG, no ConOut)')])
         if args.require_picker or args.private_picker:
-            flavor, other = ('private', 'neutral') if args.private_picker else ('neutral', 'private')
-            checks.append((f'picker: {flavor} sprites\0'.encode() in volume and
-                           f'picker: {other} sprites\0'.encode() not in volume,
-                           f'built FD contains the picker with {flavor} sprites'))
             sys.path.insert(0, str(R / 'tooling/bootmenu'))
             from picker_assets import verify_volume
             try:
-                record = verify_volume(volume, allow_neutral=args.require_picker, icon_dir=args.icon_dir)
+                record = verify_volume(volume, policy='private' if args.private_picker else 'bundled', icon_dir=args.icon_dir)
                 for name, digest in record['sprite_sha256'].items():
                     checks.append((True, f"{record['sprites']} {name} sprite sha256 {digest}"))
             except (OSError, ValueError) as error:

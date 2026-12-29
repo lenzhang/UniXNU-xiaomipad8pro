@@ -25,9 +25,9 @@ SPRITE_FLAGS ?=
 SPRITE_STAMP = $(OUT)/.sprite-mode
 HEADERS = apple_picker.h picker_font.h picker_sprites.h $(SPRITE_STAMP)
 
-# A caller can supply an already baked directory. Otherwise discover the
-# shared masters even in a linked worktree. Never interpret an error as public.
-ifneq ($(filter --allow-neutral-sprites,$(SPRITE_FLAGS)),)
+# A caller can supply an already baked directory. Otherwise use the
+# bundled header unless the caller requested a local override.
+ifneq ($(filter --bundled-sprites --allow-neutral-sprites,$(SPRITE_FLAGS)),)
 override PRIVATE_SPRITE_DIR :=
 endif
 ifneq ($(MAKECMDGOALS),clean)
@@ -36,7 +36,7 @@ SPRITES := $(shell python3 $(BAKER) --discover $(SPRITE_FLAGS))
 ifeq ($(SPRITES),private-v4)
 PRIVATE_SPRITE_DIR := $(OUT)/private-assets
 AUTO_HEADER := $(PRIVATE_SPRITE_DIR)/picker_private_sprites.h
-else ifneq ($(SPRITES),neutral)
+else ifneq ($(SPRITES),bundled-v4)
 $(error Cannot select picker sprites)
 endif
 endif
@@ -48,7 +48,7 @@ else
 ifneq ($(filter --require-private-sprites,$(SPRITE_FLAGS)),)
 $(error --require-private-sprites needs private artwork)
 endif
-PREVIEW_CHECK = --neutral-exact
+PREVIEW_CHECK = --bundled-exact
 endif
 endif
 

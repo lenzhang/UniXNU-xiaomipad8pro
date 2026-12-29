@@ -68,8 +68,8 @@ macOS/Android/Ubuntu only.
 directory/empty loaders (no tile), explicit-volume matching (partguid byte
 order, label case, conjunctive), the 4/5-tile layouts, Windows selection from
 keys and volume keys, and the four-tile behavior staying intact without
-detection. The neutral preview set gains `uefi-v5-windows*.png` and the
-`NEUTRAL_V5` reference digest is re-pinned.
+detection. The default preview check includes `uefi-v5-windows*.png` in the
+`BUNDLED_V5` reference digest.
 
 ## Zero-write RAM test plan (no tablet writes; `fastboot boot` only)
 

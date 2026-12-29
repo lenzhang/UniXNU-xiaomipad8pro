@@ -162,7 +162,7 @@ def native(path, tmp):
         # Only the native mock target. Disable discovery of private artwork.
         binary = tmp / stem.replace('_', '-')
         subprocess.run(['make', '-C', 'firmware/bootmenu', f'OUT={tmp}', 'PRIVATE_SPRITE_DIR=',
-                        'SPRITE_FLAGS=--allow-neutral-sprites', binary], check=True)
+                        'SPRITE_FLAGS=--bundled-sprites', binary], check=True)
         subprocess.run([binary], check=True)
         return
     if suite in ('NativeGopDisplay', 'PianoDpu'):

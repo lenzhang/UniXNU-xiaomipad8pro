@@ -55,7 +55,7 @@ jobs:
       - name: FD A (tooling/firmware/build-fd.sh)
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/unixnu-research
-        run: bash tooling/firmware/build-fd.sh --allow-neutral-sprites
+        run: bash tooling/firmware/build-fd.sh
       - name: The FD's recipe, without the vendor's drivers
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/unixnu-research

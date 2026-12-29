@@ -7,9 +7,9 @@
 #                                                  series 5 and later: boot-piano-macos-persistent-vN.img only (build-boot.py --series)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
-policy=--require-private-sprites
+policy=
 case ${1:-} in
-  --allow-neutral-sprites|--require-private-sprites) policy=$1; shift ;;
+  --bundled-sprites|--allow-neutral-sprites|--require-private-sprites) policy=$1; shift ;;
 esac
 O=${1:-out/persistent}
 S=${2:-4}
@@ -19,6 +19,6 @@ for n in $NAMES; do
   [ -f "$O/$n.img" ] || { echo "$O/$n.img is missing: run tooling/persist/build-boot.py --series $S (or build-all.sh)" >&2; exit 1; }
   IMAGES+=("$O/$n.img")
 done
-tooling/bootimg/sign-on-remote.sh "$policy" "${IMAGES[@]}"
-python3 tooling/persist/build-boot.py "$policy" --verify --series "$S" --out "$O"
+tooling/bootimg/sign-on-remote.sh ${policy:+"$policy"} "${IMAGES[@]}"
+python3 tooling/persist/build-boot.py ${policy:+"$policy"} --verify --series "$S" --out "$O"
 (cd "$O" && for n in $NAMES; do shasum -a 256 "$n-signed.img"; done)

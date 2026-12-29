@@ -85,9 +85,8 @@ def with_footer(img, props, rollback=1769904000, alg=2, part=100663296, name='bo
 PROPS = {'com.android.build.boot.os_version': '15', 'com.android.build.boot.security_patch': '2026-02-01'}
 
 
-def run(*args, public=True):
-    policy = ['--allow-neutral-sprites'] if public else []
-    return subprocess.run([sys.executable, '-I', PACK, *policy] + list(args), capture_output=True, text=True, timeout=30)
+def run(*args):
+    return subprocess.run([sys.executable, '-I', PACK] + list(args), capture_output=True, text=True, timeout=30)
 
 
 def main(t):
@@ -100,13 +99,15 @@ def main(t):
     sys.path.insert(0, str(Path(HERE).parent / 'bootmenu'))
     from picker_assets import PUBLIC, sprite_arrays
     arrays = sprite_arrays(PUBLIC.read_text())
-    volume = b'picker: neutral sprites\0' + b''.join(
+    volume = b'picker: bundled sprites\0' + b''.join(
         data for tile in arrays.values() for data in tile.values())
-    fixture = runpy.run_path(os.path.join(HERE, 'test-check-fd-patch.py'))['image'](volume)
-    uefi = fixture.ljust(3293356, b'\xff')
+    image = runpy.run_path(os.path.join(HERE, 'test-check-fd-patch.py'))['image']
+    uefi = image(volume).ljust(3293356, b'\xff')
+    neutral = image(volume.replace(b'bundled', b'neutral')).ljust(len(uefi), b'\xff')
+    open(p('neutral.img'), 'wb').write(boot(neutral))
     open(p('macos.img'), 'wb').write(boot(uefi))
 
-    r = run(p('android.img'), sel, p('macos.img'), '-o', p('out.img'), public=False)
+    r = run(p('android.img'), sel, p('neutral.img'), '-o', p('out.img'))
     check(r.returncode != 0 and 'neutral picker refused' in r.stderr and not os.path.exists(p('out.img')),
           'default boot seal refuses neutral firmware before writing output')
     r = run(p('android.img'), sel, p('macos.img'), '-o', p('out.img'))
@@ -114,9 +115,9 @@ def main(t):
     check(r.returncode == 0, 'pack synthetic: ' + (r.stdout + r.stderr).strip()[:160])
     out = open(p('out.img'), 'rb').read()
     meta = json.load(open(p('out.img.avb.json')))
-    check(meta['sprites'] == 'neutral' and meta['sprite_sha256'] == {
+    check(meta['sprites'] == 'bundled-v4' and meta['sprite_sha256'] == {
         name: hashlib.sha256(b''.join(parts.values())).hexdigest() for name, parts in arrays.items()},
-        'public CI records all five verified sprite hashes')
+        'default seal records all five verified sprite hashes')
     kn = struct.unpack_from('<I', out, 8)[0]
     k2 = out[PAGE:PAGE + kn]
     code1 = struct.unpack_from('<I', k2, 4)[0]
@@ -144,7 +145,8 @@ def main(t):
 
     # check-signed: a footer with the stock props passes, a wrong patch level / rollback / no footer fails
     open(p('good.img'), 'wb').write(with_footer(out, PROPS))
-    r = run('--check-signed', p('good.img'), p('android.img'), public=False)
+    open(p('neutral-signed.img'), 'wb').write(with_footer(out.replace(uefi, neutral), PROPS))
+    r = run('--check-signed', p('neutral-signed.img'), p('android.img'))
     check(r.returncode != 0 and 'neutral picker refused' in r.stderr,
           'default signed-image check rejects a neutral selector with valid stock props')
     check(run('--check-signed', p('good.img'), p('android.img')).returncode == 0, 'check-signed accepts the stock props')

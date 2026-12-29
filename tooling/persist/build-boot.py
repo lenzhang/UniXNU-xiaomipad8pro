@@ -19,8 +19,7 @@ both stamps of tooling/firmware/build-fd.sh, and the record keeps its DarwinBoot
 maint-session.py keeps the pair on the tablet bootable: an ESP whose ADT asks for more than boot_a's DarwinBoot takes never boots.
 Series 5 = the FD with firmware/patches/darwinboot/0001 (XNU's RAM window up to 13 GiB, docs/persistent-boot.md section 12).
 
-  Local builds and verification require private sprites. The default FD directory is PIANO_PRIVATE_FD_DIR or
-  out/fd/private-picker. Public CI can use --allow-neutral-sprites and the neutral FD in out/fd.
+  Use the bundled logos in out/fd by default. Local icon overrides use PIANO_PRIVATE_FD_DIR or out/fd/private-picker.
   build-boot.py [--series N] [--fd FILE] [--dtb out/inputs/piano-boot.dtb] [--out out/persistent]
                 [--same-kernel-as RECORD]   RECORD: a build-ram-images.py record (build-<fd>.json) whose RAM images ran on the
                                             tablet: the kernel field must be theirs byte for byte (the same shim, FD and DTB)
@@ -118,7 +117,7 @@ def build(a):
         dtb_sha256 = common.sha(tree)
         kernel, info = ram.kernel_field(a.fd, tree, work, 'persistent')
         field = kernel.read_bytes()
-        sprites = verify_firmware(field, allow_neutral=a.allow_neutral_sprites)
+        sprites = verify_firmware(field, policy=a.sprite_policy)
         print(f"picker sprites: {sprites['sprites']}")
         shutil.copyfile(kernel, a.out / field_name)
         v4 = a.out / f'{name}.img'
@@ -185,7 +184,7 @@ def verify(a):
             continue
         data = image.read_bytes()
         kernel = (v4_sections if name == main_name else v2_sections)(data)['kernel']
-        sprites = verify_firmware(kernel, allow_neutral=a.allow_neutral_sprites)
+        sprites = verify_firmware(kernel, policy=a.sprite_policy)
         record.update(sprites)
         before = len(failures)
         print(f'== {image.name}  {len(data)} bytes  sha256 {common.sha(image)}')
@@ -250,7 +249,7 @@ def main():
         p.error('--series starts at 4')
     if a.fd is None:
         directory = common.DEVICE / 'out/fd'
-        if not a.allow_neutral_sprites:
+        if a.sprite_policy == 'private' or (not a.sprite_policy and os.environ.get('PIANO_PRIVATE_BOOTMENU_ICONS')):
             directory = Path(os.environ.get('PIANO_PRIVATE_FD_DIR') or directory / 'private-picker')
         a.fd = directory / 'piano-uefi-A-bundled.fd'
     try:

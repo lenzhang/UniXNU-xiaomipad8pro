@@ -106,7 +106,8 @@ PIANO_AUDIO_FLUENCE = "{owner}/audio/vendor-dsp.tgz"
 base_kit = "{owner}/base"
 fastrpc_stage = "{owner}/fastrpc"
 firmware_volume = "{owner}/firmware-volume"
-menu_icons = "{owner}/icons"
+# Optional override for the bundled OS logos
+# menu_icons = "{owner}/icons"
 
 [pads.UNIT]
 id = "LOCAL_LEDGER_ID"

@@ -5,7 +5,7 @@
 #                                      UniXNU's edk2 feed is the same commit)
 #   Mu-Silicium-piano/Binaries/        Device-Binaries a1501e0c, sparse: dodge/MdeModulePkg + the dodge QcomPkg references
 #   piano-uefi-UniXNU-piano/           worktree of piano-uefi 31545f9 (branch unixnu) + firmware/patches/*.patch
-#   UniXNU/                            + firmware/patches/unixnu/*.patch and the neutral picker sources
+#   UniXNU/                            + firmware/patches/unixnu/*.patch and the bundled picker sources
 #   links: Platforms/Xiaomi/pianoPkg, Resources/Configs/piano.toml, Binaries/piano, Resources/MuPatches/piano-mu-basecore.patch
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)

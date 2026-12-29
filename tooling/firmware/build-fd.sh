@@ -7,8 +7,8 @@
 #                            a per-SKU window request. tooling/bootimg/build-ram-images.py uses this only for old-ADT compatibility.
 #   <fd>.memory-plan         its SHA-256 and plan version 1: DarwinBoot.efi has firmware/patches/darwinboot/0006 (FDT/UEFI probe).
 # The previous FD is kept as <fd>.prev (with its stamps): the rollback when the new one does not boot.
-#   tooling/firmware/build-fd.sh          Auto-discover v4 masters. JOBS defaults to 10. Logs are beside the FD.
-#   --require-private-sprites             Require all five v4 masters. --allow-neutral-sprites selects the public build.
+#   tooling/firmware/build-fd.sh          Use the bundled v4 logos. JOBS defaults to 10. Logs are beside the FD.
+#   --require-private-sprites             Require local artwork. --bundled-sprites ignores local overrides.
 #   tooling/firmware/build-fd.sh --icon-dir DIR   Build with local icon masters and save the FD in a separate private directory.
 #   PIANO_PRIVATE_FD_DIR=/absolute/path           Override the default out/fd/private-picker location.
 #   PIANO_SPLASH_LOGO=/absolute/path/logo.png     Optional private pre-picker boot splash logo (never committed).
@@ -18,10 +18,10 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 M=$R/Mu-Silicium-piano
 B=$M/Build/pianoPkg/DEBUG_CLANGPDB
-# The baker validates all five masters before setup touches the build tree.
-# It handles --icon-dir, --require-private-sprites and --allow-neutral-sprites.
+# The baker validates any local override before setup touches the build tree.
+# It handles --icon-dir, --require-private-sprites and --bundled-sprites.
 if [ "${1:-}" = --help ]; then
-  echo "usage: ${0##*/} [--icon-dir DIR] [--require-private-sprites | --allow-neutral-sprites]"
+  echo "usage: ${0##*/} [--icon-dir DIR] [--require-private-sprites | --bundled-sprites]"
   exit 0
 fi
 icon_dir=
@@ -30,7 +30,7 @@ while [ "$#" -gt 0 ]; do
   case $1 in
     --icon-dir) icon_dir=$(cd "${2:?missing icon directory}" && pwd)
                 sprite_args+=("$1" "$icon_dir"); shift 2 ;;
-    --require-private-sprites|--allow-neutral-sprites) sprite_args+=("$1"); shift ;;
+    --require-private-sprites|--bundled-sprites|--allow-neutral-sprites) sprite_args+=("$1"); shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -38,7 +38,7 @@ cd "$D"
 PRIVATE_SPRITE_DIR="$D/out/switch-apple-ui/bootmenu/private-assets"
 sprites=$(python3 tooling/bootmenu/bake-assets.py --output-dir "$PRIVATE_SPRITE_DIR" "${sprite_args[@]}")
 case $sprites in
-  private-v4|neutral) echo "picker sprites: $sprites" ;;
+  private-v4|bundled-v4) echo "picker sprites: $sprites" ;;
   *) echo "unable to select picker sprites" >&2; exit 1 ;;
 esac
 FD_DIR=out/fd

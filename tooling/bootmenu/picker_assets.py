@@ -17,16 +17,18 @@ MASTERS = dict(macos='macos', android='hyperos', ubuntu='ubuntu', windows='windo
 
 def sprite_flags(parser):
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--require-private-sprites', action='store_true',
-                       help='require all five local v4 sprites (default for boot seals)')
-    group.add_argument('--allow-neutral-sprites', action='store_true',
-                       help='build neutral assets or permit a verified neutral image for public CI')
+    group.add_argument('--require-private-sprites', dest='sprite_policy', action='store_const', const='private',
+                       help='require all five local v4 sprites')
+    group.add_argument('--bundled-sprites', '--allow-neutral-sprites', dest='sprite_policy', action='store_const',
+                       const='bundled', help='use the five committed logos even when local overrides are set')
 
 
 def icon_directory(explicit=None, *, required=False, root=ROOT):
     override = explicit or os.environ.get('PIANO_PRIVATE_BOOTMENU_ICONS')
     if override:
         directory = Path(override).expanduser().resolve()
+    elif not required:
+        return None
     else:
         common = subprocess.run(['git', 'rev-parse', '--git-common-dir'], cwd=root,
                                 text=True, capture_output=True)
@@ -35,13 +37,11 @@ def icon_directory(explicit=None, *, required=False, root=ROOT):
         directory = main / relative
         if not directory.exists():
             directory = root / relative
-        if not directory.exists() and not required:
-            return None
     missing = [f'v4-logo-{name}.png' for name in MASTERS.values()
                if not (directory / f'v4-logo-{name}.png').is_file()]
     if missing:
         raise ValueError(f'private picker missing {", ".join(missing)} in {directory}. '
-                         'Set PIANO_PRIVATE_BOOTMENU_ICONS or use --allow-neutral-sprites for public CI.')
+                         'Set PIANO_PRIVATE_BOOTMENU_ICONS or use --bundled-sprites.')
     return directory
 
 
@@ -73,36 +73,38 @@ def sprite_arrays(header):
     return result
 
 
-def verify_volume(volume, *, allow_neutral=False, icon_dir=None):
-    """Derive provenance from the payload. A private build marker alone can hide fallback tiles."""
-    private = b'picker: private sprites\0' in volume
-    neutral = b'picker: neutral sprites\0' in volume
-    if private == neutral:
+def verify_volume(volume, *, policy=None, icon_dir=None):
+    """Verify each tile from the payload, including older kits with a private marker."""
+    markers = [name for name in ('bundled', 'private', 'neutral') if f'picker: {name} sprites\0'.encode() in volume]
+    if len(markers) != 1:
         raise ValueError('missing or conflicting picker sprite markers')
-    if neutral and not allow_neutral:
-        raise ValueError('neutral picker refused for boot_a. Use --allow-neutral-sprites only for public CI.')
-    public = sprite_arrays(PUBLIC.read_text())
-    expected = public
-    if private:
-        directory = icon_directory(icon_dir, required=True)
+    flavor = markers[0]
+    if flavor == 'neutral':
+        raise ValueError('neutral picker refused: rebuild the FD with the bundled logos')
+    if policy and flavor != policy:
+        raise ValueError(f'expected {policy} picker sprites, found {flavor}')
+    # An inherited private FD can contain exactly the now-published tiles.
+    # Without a local override, verify those bytes directly from the header.
+    directory = icon_directory(icon_dir, required=policy == 'private') if flavor == 'private' else None
+    if directory:
         baker = runpy.run_path(str(Path(__file__).with_name('bake-assets.py')))
-        expected = sprite_arrays(baker['header_text'](baker['private_sprites'](directory)))
+        expected = sprite_arrays(baker['header_text'](baker['load_sprites'](directory)))
+    else:
+        expected = sprite_arrays(PUBLIC.read_text())
     digests = {}
     for name, components in expected.items():
-        if private and (components == public[name] or public[name]['indices'] in volume):
-            raise ValueError(f'neutral {name} sprite in private picker')
         for part, data in components.items():
             if not data or data not in volume:
                 raise ValueError(f'picker sprite mismatch: {name} {part}')
         digests[name] = hashlib.sha256(b''.join(components.values())).hexdigest()
-    return {'sprites': 'private-v4' if private else 'neutral', 'sprite_sha256': digests}
+    return {'sprites': flavor + '-v4', 'sprite_sha256': digests}
 
 
-def verify_firmware(payload, *, allow_neutral=False):
+def verify_firmware(payload, *, policy=None):
     """Accept a standalone FD or the BootShim + FD + DTB kernel field."""
     reader = runpy.run_path(str(ROOT / 'tooling/switch/check-fd-patch.py'))
     try:
         volume = reader['piano_firmware_volume'](payload)
     except lzma.LZMAError as error:
         raise ValueError(f'invalid firmware volume: {error}') from error
-    return verify_volume(volume, allow_neutral=allow_neutral)
+    return verify_volume(volume, policy=policy)

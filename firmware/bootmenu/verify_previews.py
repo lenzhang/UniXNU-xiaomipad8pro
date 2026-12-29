@@ -16,9 +16,9 @@ RIM = (58, 58, 60)
 SELECTED = (245, 245, 247)
 UNSELECTED = (142, 142, 147)
 HINT = (99, 99, 102)
-# Decoded neutral v5 scanlines with the numeric countdown (five tiles: the
+# Decoded bundled v5 scanlines with the numeric countdown (five tiles: the
 # Windows tile sits between Ubuntu and Options).
-NEUTRAL_V5 = "0f9db38560b1bdb695cb0d7c1fa423940b3c38e395354501ac5e85f3e49e676d"
+BUNDLED_V5 = "ad8b352a59950b44591f0007f7ffcfcc511ad4fc78a634cd9b4ec0758dc6b701"
 
 
 def decode(path, scale):
@@ -87,7 +87,10 @@ def verify(path, scale, selected, digest):
                    for x, rgb in enumerate(zip(row[0::3], row[1::3], row[2::3]))
                    if max(abs(a - b) for a, b in zip(rgb, background)) > 12]
         assert len(visible) > 2000 * scale ** 2, (path, center, "artwork")
-        extent = max(max(axis) - min(axis) + 1 for axis in zip(*visible))
+        axes = list(zip(*visible))
+        for axis in axes:
+            assert abs(min(axis) + max(axis) + 1 - 144 * scale) <= 2 * scale, (path, center, "icon alignment")
+        extent = max(max(axis) - min(axis) + 1 for axis in axes)
         assert 136 * scale <= extent <= 142 * scale, (path, center, "icon size", extent)
         allowed.append(box)
         return zlib.crc32(b"".join(data))
@@ -134,7 +137,7 @@ def verify(path, scale, selected, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--neutral-exact", action="store_true", help="check decoded pixels against the v5 neutral renders")
+    parser.add_argument("--bundled-exact", action="store_true", help="check decoded pixels against the v5 bundled renders")
     args = parser.parse_args()
     digest = hashlib.sha256()
     for scale, suffix in ((2, ".png"), (1, "-1600x1068.png")):
@@ -147,10 +150,10 @@ def main():
             artwork = verify(args.directory / f"uefi-v5-{scene}{suffix}", scale, x, digest)
             for center, fingerprint in artwork.items():
                 assert reference.setdefault(center, fingerprint) == fingerprint, (scene, center, "unselected icon changed")
-    if args.neutral_exact:
-        assert digest.hexdigest() == NEUTRAL_V5, \
-            f"neutral preview pixels differ from the v5 reference (got {digest.hexdigest()})"
-        print("PASS: all twelve neutral previews match the v5 reference pixel for pixel")
+    if args.bundled_exact:
+        assert digest.hexdigest() == BUNDLED_V5, \
+            f"bundled preview pixels differ from the v5 reference (got {digest.hexdigest()})"
+        print("PASS: all twelve bundled previews match the v5 reference pixel for pixel")
 
 
 if __name__ == "__main__":

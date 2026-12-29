@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Bake neutral picker assets or a separate header from local sRGB icon masters."""
+"""Bake the bundled picker and Startup Disk artwork, or stage a local override."""
 
 import argparse
 import ctypes
@@ -54,41 +54,6 @@ def extract_sprite(path):
             raise ValueError(f"{path.name}: expected an isolated, black-backed icon")
         rgba.putalpha(alpha)
     return fit_sprite(rgba, path.name)
-
-
-def neutral_sprite(name):
-    from PIL import Image, ImageDraw
-
-    image = Image.new("RGBA", (1024, 1024))
-    draw = ImageDraw.Draw(image)
-
-    def polygon(points, color):
-        draw.polygon([(16 * x, 16 * y) for x, y in points], fill=color)
-
-    def rectangle(bounds, color):
-        draw.rounded_rectangle(tuple(16 * v for v in bounds), radius=48, fill=color)
-
-    if name == "macos":
-        polygon(((32, 4), (60, 32), (32, 60), (4, 32)), "#6298E5")
-        polygon(((32, 4), (32, 60), (4, 32)), "#91BBF3")
-    elif name == "android":
-        rectangle((4, 28, 18, 60), "#70BBA6")
-        rectangle((25, 16, 39, 60), "#86CFBA")
-        rectangle((46, 4, 60, 60), "#9CE0CB")
-    elif name == "ubuntu":
-        polygon(((32, 4), (49, 36), (15, 36)), "#F0A56F")
-        polygon(((12, 42), (52, 42), (61, 60), (3, 60)), "#CD794C")
-    elif name == "windows":
-        # A plain four-pane window in the shared flat language: upright
-        # rounded panes in two glass blues, lighter where a reflection sits.
-        rectangle((6, 6, 28, 28), "#7FA9E8")
-        rectangle((36, 6, 58, 28), "#5B87CE")
-        rectangle((6, 36, 28, 58), "#5B87CE")
-        rectangle((36, 36, 58, 58), "#7FA9E8")
-    else:
-        for x, y in ((5, 5), (36, 5), (5, 36), (36, 36)):
-            rectangle((x, y, x + 23, y + 23), "#9B9BA1")
-    return fit_sprite(image, name)
 
 
 def array(name, values):
@@ -255,26 +220,26 @@ struct picker_sprite {{
     return data + "#endif\n"
 
 
-def private_sprites(directory):
+def load_sprites(directory):
     try:
         return {name: extract_sprite(directory / f"v4-logo-{master}.png")
                 for name, master in MASTERS.items()}
     except ModuleNotFoundError as error:
-        raise ValueError("private picker builds need Pillow 13 in the active Python environment") from error
+        raise ValueError("baking picker assets needs Pillow 13 in the active Python environment") from error
 
 
 def prepare(args):
-    if args.allow_neutral_sprites and args.icon_dir:
-        raise ValueError("--icon-dir conflicts with --allow-neutral-sprites")
-    directory = None if args.allow_neutral_sprites else icon_directory(
-        args.icon_dir, required=args.require_private_sprites)
+    if args.sprite_policy == "bundled" and args.icon_dir:
+        raise ValueError("--icon-dir conflicts with --bundled-sprites")
+    directory = None if args.sprite_policy == "bundled" else icon_directory(
+        args.icon_dir, required=args.sprite_policy == "private")
     if directory is None:
-        print("neutral")
+        print("bundled-v4")
         return
     if args.discover:
         print("private-v4")
         return
-    sprites = private_sprites(directory)
+    sprites = load_sprites(directory)
     if args.app_resources:
         for name in NAMES[:-1]:
             target = private_output(args.app_resources / f"icon-{name}.png")
@@ -294,13 +259,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sprite_flags(parser)
     parser.add_argument("--icon-dir", type=Path, help="Directory of private v4-logo-*.png masters")
+    parser.add_argument("--sprites-only", action="store_true", help="rebake the bundled icons without Swift or system fonts")
     parser.add_argument("--prepare", action="store_true", help="auto-select local masters or public assets")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--discover", action="store_true", help="print the selected mode without writing files")
     output.add_argument("--output-dir", type=Path, help="Output directory for the private sprite header")
     output.add_argument("--app-resources", type=Path, help="Overlay private OS icons in a staged app bundle")
     args = parser.parse_args()
-    if any(vars(args).values()):
+    if any(value for key, value in vars(args).items() if key != "sprites_only"):
+        if args.sprites_only:
+            parser.error("--sprites-only regenerates bundled assets and takes no other options")
         try:
             prepare(args)
         except (OSError, ValueError) as error:
@@ -308,10 +276,11 @@ def main():
         return
 
     # The no-argument public maintainer command never reads private masters.
-    font = subprocess.check_output(["swift", str(Path(__file__).with_name("bake-labels.swift"))])
-    sprites = {name: neutral_sprite(name) for name in NAMES}
+    sprites = load_sprites(FIRMWARE / "icons")
     (FIRMWARE / "picker_sprites.h").write_text(header_text(sprites), encoding="utf-8")
-    (FIRMWARE / "picker_font.h").write_bytes(font)
+    if not args.sprites_only:
+        font = subprocess.check_output(["swift", str(Path(__file__).with_name("bake-labels.swift"))])
+        (FIRMWARE / "picker_font.h").write_bytes(font)
     for name in NAMES[:-1]:
         sprites[name].save(RESOURCES / f"icon-{name}.png", optimize=True)
 

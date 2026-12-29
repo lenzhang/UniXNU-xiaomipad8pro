@@ -55,8 +55,8 @@ func count(_ columns: Range<Int>, _ rows: Range<Int>, matching: (RGB) -> Bool) -
 }
 
 let iconRows = 270..<434
-let macOS = count(178..<338, iconRows) { $0.b > $0.r + 30 && $0.b > $0.g + 15 }
-let hyperOS = count(600..<760, iconRows) { $0.g > $0.r + 20 && $0.g > $0.b + 10 }
+let macOS = count(178..<338, iconRows) { $0.r > 185 && $0.r < 245 && $0.b > $0.r + 2 && $0.b < $0.r + 20 }
+let hyperOS = count(600..<760, iconRows) { $0.b > $0.r + 30 && $0.b > $0.g + 15 }
 let ubuntu = count(1022..<1182, iconRows) { $0.r > 90 && $0.r > $0.g + 25 && $0.g > $0.b + 15 }
 guard min(macOS, hyperOS, ubuntu) > 1_000 else { fail("One or more volume icons are missing.") }
 let restart = count(1105..<1295, (height - 126)..<(height - 63)) { $0.r < 25 && $0.g > 80 && $0.b > 220 }

@@ -6,8 +6,7 @@ BOOTFLAG = ../../tooling/switch/bootflag.sh
 ICONS = PianoStartupDisk_PianoStartupDisk.bundle
 
 .PHONY: app release-app test preview
-# The OS icons the app shows: the private v4 masters when bake-assets.py finds them, else the neutral public set. The
-# selected mode is printed and kept beside the app (sprite-mode); release-app refuses to fall back to neutral icons.
+# Swift bundles the committed v4 icons. Only explicit local overrides need an overlay.
 app:
 	swift build --scratch-path "$(SCRATCH)" -c release
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
@@ -21,8 +20,7 @@ app:
 	codesign --force --sign - "$(APP)"
 
 release-app:
-	$(MAKE) app SPRITE_FLAGS=--require-private-sprites
-	test "$$(cat "$(OUT)/sprite-mode")" = private-v4
+	$(MAKE) app
 
 test:
 	swift test --scratch-path "$(SCRATCH)"

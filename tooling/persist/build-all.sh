@@ -14,11 +14,14 @@ PROFILE=${ESP_PROFILE:-base}
 UTC=${ESP_UTC:-$(date +%s)}
 FROM=${ESP_FROM:-$D}
 mkdir -p "$O" out/fd logs/fd
-policy=${1:---require-private-sprites}
+policy=${1:-}
+if [ -z "$policy" ]; then
+  if [ -n "${PIANO_PRIVATE_BOOTMENU_ICONS:-}" ]; then policy=--require-private-sprites; else policy=--bundled-sprites; fi
+fi
 case $policy in
   --require-private-sprites) FD_FILE=${PIANO_PRIVATE_FD_DIR:-out/fd/private-picker}/piano-uefi-A-bundled.fd ;;
-  --allow-neutral-sprites) FD_FILE=out/fd/piano-uefi-A-bundled.fd ;;
-  *) echo "usage: $0 [--require-private-sprites | --allow-neutral-sprites]" >&2; exit 2 ;;
+  --bundled-sprites|--allow-neutral-sprites) FD_FILE=out/fd/piano-uefi-A-bundled.fd ;;
+  *) echo "usage: $0 [--require-private-sprites | --bundled-sprites]" >&2; exit 2 ;;
 esac
 if [ "${FD:-0}" = 1 ]; then
   # setup-mu.sh, the build, the checks of firmware/patches/unixnu/0001 and darwinboot/0001, the stamps, the old FD as .prev

@@ -12,7 +12,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     policy = parser.add_mutually_exclusive_group()
-    policy.add_argument("--allow-neutral-sprites", action="store_true")
+    policy.add_argument("--bundled-sprites", "--allow-neutral-sprites", action="store_true")
     policy.add_argument("--require-private-sprites", action="store_true")
     parser.add_argument("--icon-dir", type=Path, help="Directory of private v4-logo-*.png masters")
     parser.add_argument("preview_directory", type=Path)
@@ -21,10 +21,10 @@ def main():
     firmware = Path(__file__).resolve().parent
     root = firmware.parents[1]
     make = ["make", "-C", str(firmware), "previews", f"DEST={args.preview_directory.resolve()}"]
-    if args.allow_neutral_sprites and args.icon_dir:
-        parser.error("--allow-neutral-sprites conflicts with --icon-dir")
-    if args.allow_neutral_sprites:
-        make.append("SPRITE_FLAGS=--allow-neutral-sprites")
+    if args.bundled_sprites and args.icon_dir:
+        parser.error("--bundled-sprites conflicts with --icon-dir")
+    if args.bundled_sprites:
+        make.append("SPRITE_FLAGS=--bundled-sprites")
     if args.require_private_sprites:
         make.append("SPRITE_FLAGS=--require-private-sprites")
     if args.icon_dir is None:

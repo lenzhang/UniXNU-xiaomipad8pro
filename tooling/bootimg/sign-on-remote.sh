@@ -3,7 +3,7 @@
 # add_hash_footer, SHA256_RSA4096, partition "boot", rollback index and properties of boot-profile.json), with the key that
 # signed this tablet's boot_a (AVB public key sha1 f5151930dc69791637b2a48505cb175f5f78a522). The private key never leaves
 # the signing host: the unsigned image goes there, the signed one and the public key come back, the copies there are removed.
-#   v4 boot images require private sprites by default. For public CI place --allow-neutral-sprites before --props-from or IMG.
+#   The default checks the five v4 logos in the image. A sprite policy may precede --props-from or IMG.
 #   sign-on-remote.sh IMG...        -> IMG-signed.img next to each, plus out/keys/piano-boot-signing.{avbpubkey,pub.pem} (public halves)
 #   sign-on-remote.sh --props-from IMG.avb.json IMG...
 #                                   the rollback index, properties and partition size from that file instead of boot-profile.json:
@@ -15,9 +15,9 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=/dev/null
 [ -f "$HOME/.config/piano/env" ] && . "$HOME/.config/piano/env"
-policy=--require-private-sprites
+policy=
 case ${1:-} in
-  --allow-neutral-sprites|--require-private-sprites) policy=$1; shift ;;
+  --bundled-sprites|--allow-neutral-sprites|--require-private-sprites) policy=$1; shift ;;
 esac
 FIXED_PART=
 if [ "${1:-}" = --props-from ]; then
@@ -41,9 +41,9 @@ fi
 # selectors with no sprite provenance. Never authorize from a sidecar alone.
 for img in "$@"; do
   if [ -n "$FIXED_PART" ]; then
-    python3 -I "$D/tooling/switch/pack-selector.py" "$policy" --check-sprites "$img"
+    python3 -I "$D/tooling/switch/pack-selector.py" ${policy:+"$policy"} --check-sprites "$img"
   else
-    python3 -I "$D/tooling/switch/pack-selector.py" "$policy" --check-boot-sprites "$img"
+    python3 -I "$D/tooling/switch/pack-selector.py" ${policy:+"$policy"} --check-boot-sprites "$img"
   fi
 done
 H=${SIGN_HOST:-${PIANO_SIGN_HOST:?set PIANO_SIGN_HOST (user@host of the signing host) in ~/.config/piano/env}}

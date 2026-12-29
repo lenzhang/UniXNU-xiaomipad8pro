@@ -56,9 +56,7 @@ def main():
         work = Path(tmp)
         field, _ = common.ram_images().kernel_field(args.fd, board_fdt.prepare(args.dtb, work), work, 'persistent')
         kernel = field.read_bytes()
-        picker = runpy.run_path(str(REPO / 'tooling/bootmenu/picker_assets.py'))['verify_firmware'](kernel, allow_neutral=True)
-        if picker['sprites'] != 'neutral':
-            raise ValueError('the FD has private picker sprites: build it with --allow-neutral-sprites')
+        runpy.run_path(str(REPO / 'tooling/bootmenu/picker_assets.py'))['verify_firmware'](kernel, policy='bundled')
         args.output.mkdir(parents=True, exist_ok=True)
         recipe = uefi_recipe.write(args.output, boot_image(kernel), sources(work), uefi_recipe.compile_encoder(work))
     print(f'{len(recipe["files"])} published files, {recipe["own"]["bytes"]} own bytes, image {recipe["image"]["sha256"]}')

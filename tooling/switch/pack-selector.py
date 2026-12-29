@@ -279,9 +279,9 @@ def selector_uefi(kernel):
     return kernel[offset:offset + size]
 
 
-def selector_sprites(image, *, allow_neutral=False):
+def selector_sprites(image, *, policy=None):
     kernel = read_boot(read_input(image, BOOT_PARTITION))['kernel']
-    return verify_firmware(selector_uefi(kernel), allow_neutral=allow_neutral)
+    return verify_firmware(selector_uefi(kernel), policy=policy)
 
 
 def pack(a):
@@ -304,7 +304,7 @@ def pack(a):
     meta = dict(lay, android_sha256=hashlib.sha256(adata).hexdigest(), selector_sha256=hashlib.sha256(sel).hexdigest(),
                 uefi_kernel_sha256=hashlib.sha256(uefi).hexdigest(), unsigned_sha256=hashlib.sha256(img).hexdigest(),
                 unsigned_bytes=len(img), avb={k: avb[k] for k in ('partition_name', 'partition_size', 'rollback_index', 'props')})
-    meta.update(verify_firmware(uefi, allow_neutral=a.allow_neutral_sprites))
+    meta.update(verify_firmware(uefi, policy=a.sprite_policy))
     write_outputs(a.output, img, meta)
     print(f"picker sprites: {meta['sprites']}")
     print(f"selector at {lay['selector_offset']:#x}, UEFI at {lay['uefi_offset']:#x}, image_size "
@@ -328,7 +328,7 @@ def check_signed(a):
             errs.append('signed payload differs from the packed unsigned image')
         body = read_boot(s[:si['original_size']])['kernel']
         if not errs:
-            record = verify_firmware(selector_uefi(body), allow_neutral=a.allow_neutral_sprites)
+            record = verify_firmware(selector_uefi(body), policy=a.sprite_policy)
             print(json.dumps(record, sort_keys=True))
     for e in errs:
         print('FAIL ' + e)
@@ -359,10 +359,10 @@ def main():
                 kernel = read_boot(read_input(a.android, BOOT_PARTITION))['kernel']
                 if META_MAGIC in kernel:
                     kernel = selector_uefi(kernel)
-                print(json.dumps(verify_firmware(kernel, allow_neutral=a.allow_neutral_sprites), sort_keys=True))
+                print(json.dumps(verify_firmware(kernel, policy=a.sprite_policy), sort_keys=True))
             return
         if a.check_sprites:
-            print(json.dumps(selector_sprites(a.android, allow_neutral=a.allow_neutral_sprites), sort_keys=True))
+            print(json.dumps(selector_sprites(a.android, policy=a.sprite_policy), sort_keys=True))
             return
         if a.unsigned:
             ap.error('--unsigned requires --check-signed')

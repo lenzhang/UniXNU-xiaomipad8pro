@@ -51,6 +51,23 @@ class FdMarkers(unittest.TestCase):
                                     text=True, timeout=60)
         return result.returncode, result.stdout
 
+    def test_bundled_picker_checks_the_artwork_and_marker(self):
+        sys.path.insert(0, str(check_fd_patch.R / 'tooling/bootmenu'))
+        from picker_assets import PUBLIC, sprite_arrays
+        tiles = sprite_arrays(PUBLIC.read_text())
+        volume = (PLAIN + b'picker: bundled sprites\0picker: detected OS mask 0x%x\0pogo: %a (%a)\0'
+                  b'fastboot: handoff cancelled, Pogo quiesce failed\n\0tools: registered %u built-in piano tool(s)\0'
+                  b'fastboot: USB suspend %r\n\0fastboot: USB resume %r\n\0'
+                  + b''.join(part for tile in tiles.values() for part in tile.values()))
+        rc, out = self.run_tool(volume, '--require-picker')
+        self.assertEqual((rc, out.count('sprite sha256')), (0, 5), out)
+        for broken, error in ((volume.replace(tiles['windows']['indices'], b''), 'windows indices'),
+                              (volume.replace(b'bundled', b'private'), 'expected bundled'),
+                              (volume.replace(b'bundled', b'neutral'), 'neutral picker refused')):
+            rc, out = self.run_tool(broken, '--require-picker')
+            self.assertEqual(rc, 1, out)
+            self.assertIn(error, out)
+
     def test_the_reader_takes_the_synthetic_volume(self):
         self.assertEqual(check_fd_patch.piano_firmware_volume(image(PLAIN + EXTRA_RAM)), PLAIN + EXTRA_RAM)
 

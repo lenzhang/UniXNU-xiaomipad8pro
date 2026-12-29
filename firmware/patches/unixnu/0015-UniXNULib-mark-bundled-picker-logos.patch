@@ -1,0 +1,12 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -550,7 +550,7 @@ UniXNUPickerMenuRun (
+ #ifdef PICKER_PRIVATE_SPRITES
+   UniXNULog ("picker: private sprites");
+ #else
+-  UniXNULog ("picker: neutral sprites");
++  UniXNULog ("picker: bundled sprites");
+ #endif
+   PogoBackend = mPogoActive ? &mPogoSession.backend : NULL;
+   Status = uefi_picker_run_with_sm8750 (
