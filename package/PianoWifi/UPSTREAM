@@ -378,3 +378,7 @@ WifiHw.h,PianoWifi.cpp} -> the same files here (PCIe0 to L2, PERST, the PHY and 
 drivers/soc/wifi/tests/pcie_sleep_host.cpp -> tests/pcie_sleep_host.cpp.
 The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
 the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.
+
+Connected background scan diet and AWDL channel schedule, 2026-12-29 · yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors):
+  d86c31cb9387281d2f22fe01c85b44be523b9803 drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp -> PianoWifi.cpp (periodic 120 s background scan runs only while unassociated; connected scans stay on explicit refresh and weakening beacons).
+  6c62c82c4010312c9ceab38d8a9576af101cceef drivers/soc/wifi/Sm8750Wifi/{WifiAwdlBridge.h,Sm8750WifiAwdlGlue.h,tests/awdl_bridge_host.cpp,tests/awdl_transfer_host.cpp} -> WifiAwdlBridge.h, PianoWifiAwdlGlue.h, tests/awdl_bridge_host.cpp, tests/awdl_transfer_host.cpp (AWDL follows the system channel sequence and picks the radio en0 is not using when tied at rest, stamping the active channel in outgoing SyncParams/MIF TLVs).

@@ -715,14 +715,8 @@ IOReturn PianoAwdlInterface::setAWDL_ELECTION_METRIC(apple80211_awdl_election_me
 IOReturn PianoAwdlInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     apple80211_awdl_sync_channel_sequence *arg)
 {
-  const uint32_t prevCh = piano_awdl::selectOperatingChannel(state_);
   if (!piano_awdl::handleSetChanSeq(state_, arg)) return kIOReturnBadArgument;
-  const uint32_t nextCh = piano_awdl::selectOperatingChannel(state_);
-  pushSyncFrame();
-  pushMifFrame();
-  if (nextCh != prevCh) {
-    pushRadioConfig(true);
-  }
+  pushRadioConfig(true);
   return kIOReturnSuccess;
 }
 
@@ -770,10 +764,7 @@ IOReturn PianoAwdlInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *ar
     const uint32_t flen = piano_awdl::buildAwdlActionFrame(
         state_, mac_.octet, dstMac, piano_awdl::kAwdlSubtypeMif,
         payload, payloadLen, actionTxScratch_, sizeof(actionTxScratch_));
-    if (flen > 0u) {
-      const uint32_t freqMhz = piano_awdl::channelToFreqMhz(piano_awdl::selectOperatingChannel(state_));
-      (void)piano_wifi_awdl_send_action(actionTxScratch_, flen, freqMhz);
-    }
+    if (flen > 0u) (void)piano_wifi_awdl_send_action(actionTxScratch_, flen);
   }
   return kIOReturnSuccess;
 }

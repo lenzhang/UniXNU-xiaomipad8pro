@@ -170,7 +170,7 @@ struct Args {
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest;
   bool sleepRelease, wcnSleepRelease, txStats;
-  uint32_t restart, crashTest, fastRestart, haltWatch, ps, psIdleMs, l8stats, bgScanS, phy, apple80211;
+  uint32_t restart, crashTest, fastRestart, haltWatch, ps, psIdleMs, l8stats, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, aspm, deafRestart, reg11d, txPowerCap, wifi160, wifiHe, wifiSae;
   int32_t sbs;
   uint32_t cal, calTimeoutMs, softoff;
@@ -448,11 +448,7 @@ void readArgs()
     PE_parse_boot_argn("piano-wifi-sbs", &sbs, sizeof sbs);
     gArgs.sbs = sbs <= 1 ? int32_t(sbs) : kSbsArgAbsent;
   }
-  // piano-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
-  // menu's snapshot; by default 120 with the menu binding on (piano-wifi-apple80211=1), 0 (only a fast pass's one) without.
   gArgs.apple80211 = bootArg("piano-wifi-apple80211", 1);
-  gArgs.bgScanS = bootArg("piano-wifi-bgscan", gArgs.apple80211 ? 120 : 0);
-  if (gArgs.bgScanS && gArgs.bgScanS < 30) gArgs.bgScanS = 30;
   if (gArgs.sleepOff == 2 && !(gArgs.level >= 8 && gArgs.restart)) gArgs.sleepOff = 1;   // no restart: nothing brings it back
   // piano-wifi-cal=1 (2026-11-29, WifiCal.h, docs/drivers/wifi.md "Cold-boot calibration"): the boot's first pass runs the
   // firmware's cold-boot calibration (mode 7, the done indication within piano-wifi-caltimeout ms, mode OFF), then the firmware is
@@ -5477,7 +5473,7 @@ WmiScanCoverage gBgScanCoverage;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, PianoWifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
-constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000;
+constexpr uint32_t kBgScanIdleS = 120, kBgScanQuickS = 30, kBgScanQuickMs = 600000;
 bool gBgSuspectSet, gBgScanResetList;
 uint8_t gBgSuspect[6];
 uint64_t gBgScanQuickUntil;
@@ -7272,7 +7268,7 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
     v.beaconGeneration = v.requestedGeneration;
     // A link that turns weak refreshes the scan list, so that a stronger access point of the network is known to macOS.
     if (gL8.live && v.requestedGeneration == gNetLink.generation &&
-        gL8.beacon.update(v.beaconRssi, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
+        gL8.beacon.update(v.beaconRssi, gL8.linkUpTold && gSta.authorized) && gArgs.apple80211 && gBgScan == kBgScanOver)
       gBgScan = kBgScanArmed;
     if (gL8.rxFirmwarePending) {
       gL8.rxFirmwarePending = false;
@@ -7795,7 +7791,7 @@ void level8Follow(uint64_t now)
   }
   if (live && up && gSta.authorized && (!managed || (gL8.eapTold && gDp.txReady)) &&
       (!request.nativeOwner || result == 1) && !gL8.linkUpTold) {
-    if (gBgScan == kBgScanNone && (gPass.fast || gArgs.bgScanS)) gBgScan = kBgScanArmed;
+    if (gBgScan == kBgScanNone && (gPass.fast || gArgs.apple80211)) gBgScan = kBgScanArmed;
     gL8.linkUpTold = true;
     gL8.authorizedAt = now;
     gL8.disconnectGraceUntil = 0;
@@ -8616,7 +8612,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
          gLink.scan.count, expired, committed ? "published" : "cache unchanged");
     return;
   }
-  const bool periodic = (gBgScan == kBgScanArmed || (gBgScanNext && now >= gBgScanNext)) && mayScan;
+  // The timer is for the idle radio. Beside an association a scan takes the radio off the channel, so only the system's ask
+  // (gScanRefresh) and a weakening signal (gL8.beacon) arm one.
+  const bool periodic = (gBgScan == kBgScanArmed || (idle && gBgScanNext && now >= gBgScanNext)) && mayScan;
   IOLockLock(gScanLock);
   const bool due = gScanRefresh.due(now, safe, periodic);
   IOLockUnlock(gScanLock);
@@ -8705,8 +8703,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   } else {
     settleFailedBgScan(nowMs());
   }
-  const uint32_t every = idle && now < gBgScanQuickUntil && gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS;
-  gBgScanNext = every ? sendAt + uint64_t(every) * 1000 : 0;
+  gBgScanNext = sendAt + uint64_t(now < gBgScanQuickUntil ? kBgScanQuickS : kBgScanIdleS) * 1000;
   note("PianoWifiScanRefreshV1 %s scan %u: %u channel(s), %s", notify ? "requested/recovery" : "periodic", gBgScanIdNow,
        request.channelCount, rc == 1 ? "submitted" : "submission failed");
 }
@@ -9382,7 +9379,7 @@ int level7(IOService *owner)
   const char *why = nullptr;
   uint32_t sendWaits = 0;
   // A fast pass skipped level 6's scan. Refresh at its first safe slot.
-  gBgScan = gPass.fast || gArgs.bgScanS ? kBgScanArmed : kBgScanNone;
+  gBgScan = gPass.fast || gArgs.apple80211 ? kBgScanArmed : kBgScanNone;
   gBgScanNext = gBgScanSendBy = 0;
   nameScanEnd(gNameScan);   // a scan for names of an earlier pass ended with it (its ticket settled by that pass's cancel)
   gBgScanResetList = gPass.fast;
@@ -9438,7 +9435,7 @@ int level7(IOService *owner)
       invalidateRegulatory();
     }
     if (gLink.step == kLinkStopped || gChipDead) { why = "the idle firmware stopped"; break; }
-    if (gArgs.bgScanS && gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
+    if (gArgs.apple80211 && gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
     bgScanTurn(owner, now, true, !joining, true);
     if (gBgScan == kBgScanSent && gBgScanFlight.needsRestart(now, scanPowerAvailable())) {
       gPass.scanUnconfirmed = true;
@@ -9676,7 +9673,7 @@ int level7(IOService *owner)
     if (gBgScan == kBgScanOver || gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
     note("level 7: PianoWifiScanExpireV1 join %u ended by %s: the next idle scan looks for its access point (idle scans every "
          "%u s for %u min)", joins, gSta.disconnect ? staDisconnectName(gSta.disconnect) : "no answer from the access point",
-         gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS, kBgScanQuickMs / 60000);
+         kBgScanQuickS, kBgScanQuickMs / 60000);
   }
   if (gArgs.level >= 8) level8Follow(nowMs());
   // PianoWifiDeafJoinV1 (20261130-wifi-h06/ANALYSIS.md): how this join ended goes into machdep.piano_wifi_ends; with

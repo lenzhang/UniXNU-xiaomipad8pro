@@ -268,7 +268,6 @@ struct World {
     piano_wifi_awdl_config c{};
     c.enabled = c.sync_enabled = 1;
     c.master_channel = 149;
-    c.bw_mhz = 80;
     macCopy(c.self_mac, kOwn);
     macCopy(c.bssid, kAwdlDefaultBssid);
     bridge->setRadioReady(true, 2, 0);

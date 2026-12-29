@@ -24,6 +24,7 @@ Imported revisions (all of this feature's hunks in these files):
 0f232afe26a6a6ed61196a10de782af0c056efb4  the manifest trimmed to what the gate reads and checks
 1322185f2989cad56185cef8760b2df6396057ca  the sync template's period from the PSF interval in TU
 bf8b4fa065c34978b51fe13292285b4c0e3250d9  queues and link driven by enable / disable
+6c62c82c4010312c9ceab38d8a9576af101cceef  AirDrop follows the system's channel schedule, off Wi-Fi's radio (#906)
 
 Adaptation:
 - Names: Sm8750AirLink* -> PianoAwdl*, sm8750_wifi_* -> piano_wifi_*, Sm8750Wifi -> PianoWifi, bundle com.unixnu.driver.PianoAwdl,

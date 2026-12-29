@@ -88,6 +88,40 @@ inline uint32_t awdlCenter80OfChannel(uint32_t ch)
   return 0;
 }
 
+// The one channel awdl0 stays on: the radio cannot follow the system's schedule slot by slot, so it stays where the schedule
+// spends the most slots. The card has one radio for 2.4 GHz and one for 5 GHz, and only two channels on the same one divide its
+// time, so among equals the channel that does not divide the Wi-Fi network's radio is taken, then the higher one.
+// `staFreq`: the network's, 0 without one. Its channel in the schedule means a slot left to Wi-Fi, unless it is a social one.
+inline uint8_t awdlChannelFor(const piano_wifi_awdl_config &cfg, uint32_t staFreq)
+{
+  const uint8_t social[2] = {uint8_t(cfg.master_channel), uint8_t(cfg.secondary_channel)};
+  const auto divides = [&](uint8_t ch) {
+    const uint32_t freq = awdlFreqOfChannel(ch);
+    return staFreq && freq != staFreq && (freq >= 4900) == (staFreq >= 4900);
+  };
+  const auto most = [&](const uint8_t *list, unsigned count) -> uint8_t {
+    uint8_t best = 0;
+    unsigned bestVotes = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      const uint8_t ch = list[i];
+      const uint32_t freq = awdlFreqOfChannel(ch);
+      if (!freq || (freq == staFreq && ch != social[0] && ch != social[1])) continue;
+      unsigned votes = 0;
+      for (unsigned k = 0; k < count; ++k) votes += list[k] == ch;
+      const bool ahead = divides(ch) != divides(best) ? !divides(ch) : ch > best;
+      if (votes > bestVotes || (votes == bestVotes && ahead)) {
+        best = ch;
+        bestVotes = votes;
+      }
+    }
+    return best;
+  };
+  if (const uint8_t ch = most(cfg.slots, cfg.slot_count < PIANO_WIFI_AWDL_MAX_SLOTS ? cfg.slot_count : PIANO_WIFI_AWDL_MAX_SLOTS))
+    return ch;
+  const uint8_t ch = most(social, 2);
+  return ch ? ch : 149;
+}
+
 enum class AwdlState : uint8_t {
   Off = 0,
   CreatingVdev,
@@ -127,7 +161,6 @@ struct AwdlMgmtSlot {
 };
 
 struct AwdlActionItem {
-  uint32_t freqMhz = 0;
   uint16_t length = 0;
   uint8_t frame[PIANO_WIFI_AWDL_MAX_ACTION] = {};
 };
@@ -164,6 +197,8 @@ struct WifiAwdlBridge {
   uint32_t desiredFreq = 5745;
   uint8_t desiredChannel = 149;
   uint8_t desiredBwMhz = 80;
+  piano_wifi_awdl_config desiredConfig = {};
+  uint32_t stationFreq = 0;
   uint32_t desiredSyncEnabled = 0;
   uint32_t desiredPresenceMode = 0;
   uint8_t desiredSelfMac[6] = {};
@@ -200,7 +235,6 @@ struct WifiAwdlBridge {
   uint32_t mgmtComplCount = 0;
   uint32_t dataWmiComplCount = 0;
   uint32_t lastMgmtTxLen = 0;
-  uint32_t lastMgmtTxFreq = 0;
   bool bssPeerCreated = false;
   bool vdevCreated = false;
   bool vdevStarted = false;
@@ -277,7 +311,6 @@ struct WifiAwdlBridge {
     mgmtComplCount = 0;
     dataWmiComplCount = 0;
     lastMgmtTxLen = 0;
-    lastMgmtTxFreq = 0;
     bssPeerCreated = false;
     vdevCreated = false;
     vdevStarted = false;
@@ -347,20 +380,8 @@ struct WifiAwdlBridge {
     desiredEnabled = cfg.enabled != 0;
     desiredSyncEnabled = cfg.sync_enabled;
     desiredPresenceMode = cfg.presence_mode;
-    const uint32_t ch = (cfg.master_channel >= 36u && awdlFreqOfChannel(cfg.master_channel))
-                            ? cfg.master_channel
-                            : ((cfg.secondary_channel >= 36u && awdlFreqOfChannel(cfg.secondary_channel))
-                                   ? cfg.secondary_channel
-                                   : (cfg.master_channel ? cfg.master_channel
-                                                         : (cfg.secondary_channel ? cfg.secondary_channel : 149u)));
-    const uint32_t freq = awdlFreqOfChannel(ch);
-    if (freq) {
-      desiredChannel = uint8_t(ch);
-      desiredFreq = freq;
-    }
-    desiredBwMhz = (cfg.bw_mhz == 80 || cfg.bw_mhz == 40 || cfg.bw_mhz == 20)
-                       ? cfg.bw_mhz
-                       : uint8_t(desiredFreq >= 4900 && awdlCenter80OfChannel(desiredChannel) ? 80 : 20);
+    desiredConfig = cfg;
+    chooseChannel();
     uint8_t macOr = 0;
     for (unsigned i = 0; i < 6; ++i) macOr |= cfg.self_mac[i];
     if (macOr) macCopy(desiredSelfMac, cfg.self_mac);
@@ -371,6 +392,24 @@ struct WifiAwdlBridge {
     configDirty = true;
     bringupFailures = 0;
     bringupBackoffUntilMs = 0;
+  }
+
+  void chooseChannel()
+  {
+    const uint8_t ch = awdlChannelFor(desiredConfig, stationFreq);
+    if (ch == desiredChannel) return;
+    desiredChannel = ch;
+    desiredFreq = awdlFreqOfChannel(ch);
+    desiredBwMhz = awdlCenter80OfChannel(ch) ? 80 : 20;
+    configDirty = true;
+  }
+
+  // The network's frequency, 0 without one: the ladder's thread, each turn.
+  void setStationFreq(uint32_t freq)
+  {
+    if (freq == stationFreq) return;
+    stationFreq = freq;
+    chooseChannel();
   }
 
   void setSyncTemplate(const uint8_t *frame, uint32_t len, uint32_t intervalMs)
@@ -398,11 +437,10 @@ struct WifiAwdlBridge {
     nextMifTxMs = 0;  // Emit fresh DNS-SD / ServiceResponse MIF on the next ladder turn
   }
 
-  bool enqueueAction(const uint8_t *frame, uint32_t len, uint32_t freqMhz)
+  bool enqueueAction(const uint8_t *frame, uint32_t len)
   {
     if (!frame || len < 24 || len > PIANO_WIFI_AWDL_MAX_ACTION || actionCount >= kAwdlActionQueueCap) return false;
     AwdlActionItem &it = actionQ[(actionHead + actionCount) % kAwdlActionQueueCap];
-    it.freqMhz = freqMhz;
     it.length = uint16_t(len);
     __builtin_memcpy(it.frame, frame, len);
     ++actionCount;
@@ -1395,7 +1433,7 @@ struct WifiAwdlBridge {
     return -1;
   }
 
-  bool submitMgmtFrame(const AwdlBridgeIo &io, const uint8_t *frame, uint32_t len, uint32_t freqMhz, uint64_t nowMs)
+  bool submitMgmtFrame(const AwdlBridgeIo &io, const uint8_t *frame, uint32_t len, uint64_t nowMs)
   {
     if (!frame || len < 24 || len > kAwdlMgmtBufBytes) return false;
     const int slot = allocActionSlot();
@@ -1408,8 +1446,7 @@ struct WifiAwdlBridge {
     MgmtTx tx;
     tx.vdevId = kAwdlVdevId;
     tx.descId = descId;
-    // WMI_MGMT_TX_SEND chanfreq=0 transmits on the VDEV's operating channel (matching WifiSta/ADDBA).
-    tx.freq = (freqMhz && freqMhz != activeFreq) ? freqMhz : 0u;
+    tx.freq = 0;   // the VDEV's operating channel
     tx.bus = s.dma.bus;
     tx.frame = s.dma.va;
     tx.bytes = len;
@@ -1418,7 +1455,6 @@ struct WifiAwdlBridge {
     if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
     mgmtDescSeq = nextSeq;
     lastMgmtTxLen = len;
-    lastMgmtTxFreq = tx.freq;
     s.busy = true;
     s.orphaned = false;
     s.descId = descId;
@@ -1489,9 +1525,9 @@ struct WifiAwdlBridge {
     return true;
   }
 
-  // Stamp 802.11 SeqCtrl, AWDL PhyTxTime/TargetTxTime, and live SyncParams TLV 0x04 timing fields.
+  // Stamp 802.11 SeqCtrl, AWDL PhyTxTime/TargetTxTime, and the SyncParams TLV 0x04's times and channels: the radio's, now.
   // Caller commits mgmtSeq = seqNum only after submitMgmtFrame succeeds.
-  void stampAwdlActionTiming(uint8_t *frame, uint32_t len, uint16_t seqNum, uint64_t hostUs)
+  void stampAwdlAction(uint8_t *frame, uint32_t len, uint16_t seqNum, uint64_t hostUs)
   {
     if (len < 40 || (frame[0] & 0xfcu) != 0xd0u || frame[24] != kAwdlActionCategoryVendor || frame[25] != 0x00u ||
         frame[26] != 0x17u || frame[27] != 0xf2u || frame[28] != kAwdlActionType) {
@@ -1518,6 +1554,11 @@ struct WifiAwdlBridge {
         frame[40 + 0x13] = uint8_t((remTu >> 8) & 0xffu);
         frame[40 + 0x20] = uint8_t(nextAwSeq & 0xffu);
         frame[40 + 0x21] = uint8_t((nextAwSeq >> 8) & 0xffu);
+      }
+      // PianoAwdlState.h buildAwdlActionFrame's own layout: 16 slots of one byte.
+      if (tlvLen == 55u && 40u + 3u + 55u <= len && frame[40 + 0x24] == 15u && frame[40 + 0x25] == 0u) {
+        frame[40 + 0x03] = frame[40 + 0x06] = activeChannel;
+        for (unsigned i = 0; i < 16; ++i) frame[40 + 0x2a + i] = activeChannel;
       }
     }
   }
@@ -1571,7 +1612,7 @@ struct WifiAwdlBridge {
       }
       uint8_t resp[33];
       const uint32_t rlen = buildBaResponse(resp, sizeof resp, f + 10, activeSelfMac, activeBssid, f[26], tid, win, 0u);
-      if (rlen && enqueueAction(resp, rlen, activeFreq)) ++baRespTx;
+      if (rlen && enqueueAction(resp, rlen)) ++baRespTx;
       return true;
     }
     if (action == 2u) {   // DELBA: back to a window of one (802.11 9.6.4.4: TID bits 4:7 of the parameter set at 26)
@@ -1598,13 +1639,13 @@ struct WifiAwdlBridge {
     AwdlActionItem &it = actionQ[actionHead];
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
     const bool awdlVendor = it.length >= 29u && it.frame[24] == kAwdlActionCategoryVendor;
-    stampAwdlActionTiming(it.frame, it.length, nextSeq, hostUs);
+    stampAwdlAction(it.frame, it.length, nextSeq, hostUs);
     if (!awdlVendor) {   // Block-ack and other action frames carry just the 802.11 sequence control here
       const uint16_t sc = uint16_t((nextSeq & 0x0fffu) << 4);
       it.frame[22] = uint8_t(sc & 0xffu);
       it.frame[23] = uint8_t(sc >> 8);
     }
-    if (!submitMgmtFrame(io, it.frame, it.length, it.freqMhz, nowMs)) return false;
+    if (!submitMgmtFrame(io, it.frame, it.length, nowMs)) return false;
     mgmtSeq = nextSeq;
     actionHead = (actionHead + 1) % kAwdlActionQueueCap;
     --actionCount;
@@ -1619,8 +1660,8 @@ struct WifiAwdlBridge {
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
-    stampAwdlActionTiming(txScratch, mifTemplateLen, nextSeq, hostUs);
-    if (!submitMgmtFrame(io, txScratch, mifTemplateLen, activeFreq, nowMs)) return false;
+    stampAwdlAction(txScratch, mifTemplateLen, nextSeq, hostUs);
+    if (!submitMgmtFrame(io, txScratch, mifTemplateLen, nowMs)) return false;
     mgmtSeq = nextSeq;
     nextMifTxMs = nowMs + mifIntervalMs;
     if (nextSyncTxMs <= nowMs) nextSyncTxMs = nowMs + (mifIntervalMs / 2u);
@@ -1635,8 +1676,8 @@ struct WifiAwdlBridge {
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
-    stampAwdlActionTiming(txScratch, syncTemplateLen, nextSeq, hostUs);
-    if (!submitMgmtFrame(io, txScratch, syncTemplateLen, activeFreq, nowMs)) return false;
+    stampAwdlAction(txScratch, syncTemplateLen, nextSeq, hostUs);
+    if (!submitMgmtFrame(io, txScratch, syncTemplateLen, nowMs)) return false;
     mgmtSeq = nextSeq;
     nextSyncTxMs = nowMs + syncIntervalMs;
     return true;
