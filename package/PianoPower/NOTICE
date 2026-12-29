@@ -15,3 +15,7 @@ BSD-2-Clause-Patent. See NOTICE-full-critical-1227.md and LICENSE.
 
 ChargeContract.h and tests/contract_host.cpp adapt the final ACK handling from
 onepluspad-2pro-macos 068bb634 (UPSTREAM). BSD-2-Clause-Patent, see LICENSE and file headers.
+
+ChargePolicy and host tests use the USB PD source reset interval and backoff
+from onepluspad-2pro-macos 5150f923. See UPSTREAM and LICENSE.full-history-1227
+for the BSD-2-Clause-Patent notice and terms.

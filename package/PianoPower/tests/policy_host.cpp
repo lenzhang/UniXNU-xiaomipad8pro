@@ -692,6 +692,34 @@ static void testNineVolt()
     for (int i = 0; i < 4; ++i) s.step();
     CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
   }
+  // A source cuts VBUS 750 ms after each 9 V request. Even the immediate-ask path must let it recover.
+  {
+    Sim s;
+    s.cfg.hv = s.cfg.hv_parity = 1;
+    s.pd(kPd5and9);
+    s.follows9v = false;
+    s.step(100);
+    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
+    for (unsigned wait : {15000u, 30000u, 60000u, 120000u, 240000u, 480000u, 480000u}) {
+      s.source = false; s.step(750);
+      const unsigned gap = wait == 30000 ? 1925 : 1100;
+      s.source = true; s.step(gap);
+      CHECK(!s.wrote(PIANO_CHG_PD_FIXED, 9000) && s.plan.charge && s.plan.bus_mv == 5000);
+      s.step(wait - gap - 1);
+      CHECK(!s.wrote(PIANO_CHG_PD_FIXED, 9000));
+      s.step(1);
+      CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
+    }
+    s.source = false; s.step(750);
+    s.step(1900);  // repeated offline samples must not restart the absence
+    s.source = true; s.follows9v = true; s.step(26);
+    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
+    s.step(500);
+    CHECK(s.st.hv == PIANO_CHG_HV_ON);
+    s.source = false; s.step(750);
+    s.source = true; s.busMv = 5000; s.step(1100);
+    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));  // the previous request reached 9 V
+  }
   // a detach while 9 V is asked (a hard reset): not asked again for 60 s
   {
     Sim s;

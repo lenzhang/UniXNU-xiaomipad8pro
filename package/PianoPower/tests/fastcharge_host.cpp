@@ -240,6 +240,24 @@ static void ppsRefresh() {
   CHECK(stuck.count(PIANO_CHG_PD_FIXED) == 3);
 }
 
+// VBUS falls first, with CC and the last PD contract still present. A normal 5 V withdrawal
+// must not erase the failed request. Run the installed policy with its reduced-current barrier.
+static void resetDuringRaise() {
+  Options o; o.order = o.caps = o.installed = o.stockTable = true;
+  Bench b(fixedOnly(), o);
+  b.ch.nineVoltBus = 5000;
+  for (unsigned i = 0; i < 12 && !b.raises; ++i) b.tick();
+  CHECK(b.raises == 1 && b.link.st.hv == PIANO_CHG_HV_ASKED);
+  b.now += 750; b.bus = 0; b.decide();
+  CHECK(b.link.st.attached && b.link.st.hv_backoff_until_ms == b.now + 15000);
+  b.now += 1100; b.bus = 5000; b.rdo = fixedRdo(1, 3000); b.observe(); b.decide();
+  b.ticks(2);
+  CHECK(b.bus == 5000 && b.raises == 1 && b.enable);
+  b.ch.nineVoltBus = 9000;
+  CHECK(b.untilOn() && b.raises == 2 && !b.barrierFails);
+  CHECK(!b.link.st.hv_backoff_ms && !b.link.st.hv_backoff_until_ms);
+}
+
 static void ppsLifecycle() {
   Bench b(ppsBank(), ppsOptions());
   CHECK(b.untilOn());
@@ -843,6 +861,7 @@ int main() {
   caps();
   ppsBounds();
   ppsRefresh();
+  resetDuringRaise();
   ppsLifecycle();
   ppsThermals();
   batteryDrivenBudget();

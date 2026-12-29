@@ -311,6 +311,8 @@ typedef struct {
     uint64_t hv_derate_due_ms, hv_cool_since_ms, pd_detach_since_ms;
     /* For PPS, the initial plan time, then the plan time of the last acknowledged write. */
     uint64_t hv_asked_ms, hv_retry_ms;
+    uint64_t hv_lost_ms, hv_backoff_until_ms;
+    uint32_t hv_backoff_ms;  /* repeated source resets before the requested voltage arrives */
     /* Preserve Battery Health */
     uint8_t hold, hot, cold, disabled, soc_lost, stop_noted, fw_noted;
     uint64_t soc_lost_ms, off_since_ms;

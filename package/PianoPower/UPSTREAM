@@ -234,3 +234,9 @@ the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TC
 onepluspad-2pro-macos, drivers/soc/power/Sm8750Power/ (BSD-2-Clause-Patent, LICENSE)
 068bb634e6dd96c073d7a3e8a1442e99b5c65325  ChargeContract.h and tests/contract_host.cpp.
 Piano also checks the status and PDOs finally published for a disconnected port.
+
+onepluspad-2pro-macos 5150f9230da7d88c1fbe3c16493464e6e401a131
+drivers/soc/power/{ChargeSupply.h,ChargeModel.h,tests/charge.cpp} ->
+ChargePolicy.c, ChargePolicy.h and tests/{policy_host,fastcharge_host}.cpp.
+BSD-2-Clause-Patent, see LICENSE.full-history-1227. Adapted to the existing 60 s wait,
+immediate-ask mode and the case where VBUS drops before the connector changes.

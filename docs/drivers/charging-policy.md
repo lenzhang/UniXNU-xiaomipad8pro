@@ -133,7 +133,10 @@ above it only with one below 50 °C; the sag, the quick detach and a refusal eac
 | on | anything else (bus 6–8 V, above 9.6 V, offer gone) | blocked: 5000 |
 | blocked | detach; or a PD type back after an Unknown sample, within the same 3-retry budget | off |
 
-A detach while asked (a hard reset in answer looks like one) holds the next request off for 60 s. A failed PDO read changes
+A detach while waiting for 9 V keeps the existing 60 s cooldown where enabled. If VBUS drops before 9 V arrives,
+even the immediate-request mode waits 15 s before trying again. Repeated resets double that delay up to 480 s.
+A return within 1925 ms counts as the same source (USB PD tSafe0V + tSrcRecover max + tSrcTurnOn).
+A longer disconnect or a successful raise clears the exponential delay. A failed PDO read changes
 nothing. 5 V is always requested as the fixed 5 V PDO, also of a PPS source (stock). The battery-health stop, the sleep and the
 shutdown go back to 5 V.
 
