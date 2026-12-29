@@ -30,7 +30,7 @@ def release_tree(tail=b'piano-a=1 piano-b=2\0'):
 
 class Menu(unittest.TestCase):
     def test_a_new_menu_starts_the_first_system(self):
-        for systems, timeout in ((('macos',), 0), (('macos', 'linux', 'android'), 5)):
+        for systems, timeout in ((('macos',), 0), (('macos', 'linux', 'android'), 3)):
             menu = menu_config.set_macos(menu_config.generate(systems), 'EFI/UniXNU/Payloads/v-1', 'a=1 b')
             data = tomllib.loads(menu)
             self.assertEqual((data['boot']['default'], data['boot']['timeout'], data['entry'][0]['id']), ('macos', timeout, 'macos'))
