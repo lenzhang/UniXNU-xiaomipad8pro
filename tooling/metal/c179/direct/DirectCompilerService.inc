@@ -29,9 +29,10 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <uuid/uuid.h>
 
+// Declared here: this file is read inside a namespace, where <sys/sysctl.h> would declare a second struct timespec.
+extern "C" int sysctlbyname(const char*, void*, size_t*, void*, size_t);
 extern "C" char* sandbox_extension_issue_file(const char* extension_class, const char* path, uint32_t flags);
 extern "C" const char* const APP_SANDBOX_READ_WRITE;
 struct DirectSharedCacheText {
