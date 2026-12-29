@@ -91,7 +91,7 @@ def persist_tests(out, scratch):
     pack = out / 'SensorsPack.o'
     subprocess.run([os.environ.get('CC', 'cc'), *CFLAGS, '-c', str(PKG / 'SensorsPack.c'), '-o', str(pack)], check=True)
     exe = out / 'persist_ext4_ro_host'
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', *CFLAGS[1:], str(HERE / 'persist_ext4_ro_host.cpp'),
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', *CFLAGS[1:], '-I', str(POWER), str(HERE / 'persist_ext4_ro_host.cpp'),
                     str(pack), '-o', str(exe)], check=True)
     run(exe)
 
