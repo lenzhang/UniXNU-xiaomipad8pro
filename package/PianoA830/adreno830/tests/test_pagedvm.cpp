@@ -393,6 +393,36 @@ static unsigned testEquality(size_t *leaves_checked)
     return profiles;
 }
 
+/* A range crossing a 512 GiB boundary must pop through L0 and descend
+ * again. Fail inside the last L3 with one sibling already linked under a
+ * new, still-unlinked L2. The first L0 subtree stays linked but empty. */
+static void testFourLevels()
+{
+    constexpr uint64_t edge=UINT64_C(1)<<39;
+    HostPages h(16);
+    ArmSmmu4KPagedSpace s=newSpace(h,48);
+    ArmSmmu4KPagedReservation r{};
+    ArmSmmu4KPagedPlan plan{};
+    Bo b{};
+    b.iova=edge-PG;b.bytes=ArmSmmu4KBlockBytes+3*PG;
+    b.bad_run=long(b.pages()-1);
+    CHECK(mapBo(&s,&r,b,&plan)==ArmSmmu4KBadRange && plan.rolled_back && plan.tables_new==3);
+    CHECK(unmapped(s,b) && auditOk(s,{}) && r.pages==4 && h.outstanding==8 && !h.violations);
+    b.bad_run=-1;
+    CHECK(mapBo(&s,&r,b,&plan)==ArmSmmu4KSuccess && !r.pages && mapped(s,b) && auditOk(s,{&b}));
+    CHECK(unmapBo(&s,b,0,&plan)==ArmSmmu4KSuccess && unmapped(s,b) && auditOk(s,{}));
+    uint64_t retired[8];
+    CHECK(ArmSmmu4KPagedTrimRange(&s,edge,PG,retired,8,&plan)==ArmSmmu4KSuccess && plan.retired==1);
+    ArmSmmu4KPagedRelease(&s,retired,plan.retired);
+    CHECK(ArmSmmu4KPagedTrimRange(&s,edge-PG,PG,retired,8,&plan)==ArmSmmu4KSuccess && plan.retired==3);
+    ArmSmmu4KPagedRelease(&s,retired,plan.retired);
+    CHECK(ArmSmmu4KPagedTrim(&s,retired,8,&plan)==ArmSmmu4KSuccess && plan.retired==3);
+    ArmSmmu4KPagedRelease(&s,retired,plan.retired);
+    CHECK(h.outstanding==1 && auditOk(s,{}));
+    CHECK(mapBo(&s,&r,b,&plan)==ArmSmmu4KSuccess && !r.pages && auditOk(s,{&b}));
+    CHECK(ArmSmmu4KPagedTeardown(&s)==ArmSmmu4KSuccess && !h.outstanding && !h.violations);
+}
+
 /* 2: reserve-then-commit. T needs 6 new tables beside one existing level-3 table (A's): blocks 510 (A's) and 511 of GiB 0 and
  * blocks 0-3 of GiB 1. */
 static unsigned testFailures()
@@ -1418,6 +1448,7 @@ int main(int argc,char **argv)
     size_t leaves=0;
     uint64_t ops=0;
     const unsigned profiles=testEquality(&leaves);
+    testFourLevels();
     const unsigned failures=testFailures();
     const unsigned shared=testSharedRoots();
     const unsigned plans=testPlans();
