@@ -412,7 +412,7 @@ static void addresses()
     CHECK(p.send(user) == first);
     CHECK(p.send(command(0x1001)).empty());
     p.reply(answer(0x2005));
-    CHECK(p.host.empty() && p.endpoint.wireWork() && p.send() == user);   // the host never sees the answer
+    CHECK(p.host.empty() && p.endpoint.wireWork(p.coex) && p.send() == user);   // the host never sees the answer
     p.reply(answer(op));
     CHECK(p.host == answer(op) && p.send() == command(0x1001));
     p.reply(answer(0x1001));
@@ -931,6 +931,77 @@ static void madv()
   CHECK(p.endpoint.poll(t) == 0u && !p.endpoint.madvBusy());
 }
 
+// Held scan commands, multi-step translated scans, standard credit waits and coexistence replays sleep until the controller replies.
+static void workerSleep()
+{
+  CHECK(H4LeScanClamp::scanCommand(0x200b) && H4LeScanClamp::scanCommand(0x200c) &&
+        H4LeScanClamp::scanCommand(0x2041) && H4LeScanClamp::scanCommand(0x2042) &&
+        !H4LeScanClamp::scanCommand(0x1001) && !H4LeScanClamp::scanCommand(0xfdd0));
+
+  Port p;
+  const auto stop = command(0x2042, Bytes(6));
+  const auto srsScan = command(0xfdd0, {4, 1, 1, 0, 1, 1, 0, 0x60, 0, 0x30, 0});
+  const auto tail = command(0x1001);
+
+  // 1. Standard scan disable in flight + translated SRS scan + another host command queued behind it in the tty FIFO:
+  //    wireWork(..., hostQueued=true) must be false until 0x2042 completes, then true immediately.
+  CHECK(p.send(stop) == stop);
+  CHECK(p.send(srsScan).empty());
+  p.queue.insert(p.queue.end(), tail.begin(), tail.end());
+  CHECK(p.cursor < p.queue.size());
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2042));
+  CHECK(p.endpoint.wireWork(p.coex, true));
+  // Step 1 of SRS scan (random address 0x2005) goes out; while awaiting 0x2005, worker sleeps even with tail queued.
+  CHECK(p.send() == command(0x2005, {1, 2, 3, 4, 5, 6}));
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2005));
+  CHECK(p.endpoint.wireWork(p.coex, true));
+  // Step 2 (0x2041 params) goes out -> sleeps until answer.
+  CHECK(p.send() == command(0x2041, {1, 0, 1, 1, 0x60, 0, 0x30, 0}));
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2041));
+  CHECK(p.endpoint.wireWork(p.coex, true));
+  // Step 3 (0x2042 enable) goes out -> sleeps until answer.
+  CHECK(p.send() == command(0x2042, {1, 0, 0, 0, 0, 0}));
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2042));
+  // Now SRS scan completion is delivered and the queued tail command is ready to go out!
+  CHECK(p.endpoint.wireWork(p.coex, true));
+  CHECK(p.send() == tail);
+  CHECK(!p.endpoint.wireWork(p.coex, false));
+  p.reply(answer(0x1001));
+
+  // 2. Standard command held in frame_ waiting for credit while another command sits in the tty FIFO: sleeps until reply.
+  p.reset();
+  const auto params = command(0x2041, {0, 0, 1, 1, 0x60, 0, 0x30, 0});
+  const auto enable = command(0x2042, {1, 1, 0, 0, 0, 0});
+  CHECK(p.send(params) == params);
+  CHECK(p.send(enable).empty());
+  p.queue.insert(p.queue.end(), tail.begin(), tail.end());
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2041));
+  CHECK(p.endpoint.wireWork(p.coex, true));
+  CHECK(p.send() == enable);
+  CHECK(p.send().empty());
+  CHECK(!p.endpoint.wireWork(p.coex, false));
+  p.reply(answer(0x2042));
+  CHECK(p.endpoint.wireWork(p.coex, false));
+  CHECK(p.send() == tail);
+  p.reply(answer(0x1001));
+
+  // 3. Channel-6 coexistence synthetic replay in flight (suppressPending == 1 -> !hostTxReady()): sleeps until reply.
+  CHECK(p.send(stop) == stop);
+  p.reply(answer(0x2042));
+  CHECK(p.coex.needsReplay(true));
+  uint8_t replay[H4LeScanClamp::kMaxSaved];
+  CHECK(p.coex.nextReplay(true, replay, sizeof replay) > 0);
+  CHECK(p.coex.suppressPending() == 1u && !p.coex.hostTxReady());
+  CHECK(!p.endpoint.wireWork(p.coex, true));
+  p.reply(answer(0x2041));
+  CHECK(p.coex.suppressPending() == 0u && p.coex.hostTxReady());
+}
+
 int main()
 {
   toggles();
@@ -944,5 +1015,6 @@ int main()
   sessions();
   interruptedFile();
   madv();
-  std::puts("stock_h4_host: 11 groups passed");
+  workerSleep();
+  std::puts("stock_h4_host: 12 groups passed");
 }

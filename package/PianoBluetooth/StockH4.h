@@ -38,7 +38,21 @@ class StockH4 {
   }
   bool outputPending() const { return local_ || (delivered_ < buffered_ && !header_); }
   bool ownsTx() const { return have_ || ownHave_ || step_ != Idle; }
-  bool wireWork() const { return ownHave_ || (!await_ && !watch_ && (step_ != Idle || (need_ && have_ == need_))); }
+  // True only when next() can emit or gather TX bytes right now; false whenever a held command, own-command step or
+  // coexistence replay waits for the controller's RX reply, so the worker sleeps on the UART RX interrupt.
+  bool wireWork(const H4LeScanClamp &channel, bool hostQueued = false) const
+  {
+    if (!channel.hostTxReady() || local_) return false;
+    if (sent_ || ownHave_) return true;
+    if (await_ || watch_) return false;
+    if (step_ != Idle) return channel.commandReady();
+    if (!need_ || have_ < need_) return hostQueued;
+    if (frame_[0] != kH4Command) return true;
+    const uint16_t op = le16(frame_ + 1);
+    if (op == 0x0c35 || op >= 0xfc00 || op == kReadErroneous || op == kWriteErroneous) return true;
+    if (!channel.credits()) return false;
+    return !needsAddress(op, frame_ + 4, frame_[3]) || channel.commandReady();
+  }
   bool wideVoice() const { return wideVoice_; }
   // LE links the controller holds now.
   unsigned leLinks() const { return leLinks_; }

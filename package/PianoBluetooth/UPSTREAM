@@ -154,3 +154,10 @@ bca6ed3e57199f2fadc501d8ddc7499b9270a628 (MIT text: LICENSES/Snapdragon-Hackinto
 RPMh votes, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
 contributors. The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
 the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.
+
+Idle sleep while awaiting controller replies and scan refusal logging, 2026-12-29 · yzddmr6/onepluspad-2pro-macos 848ba02e97fd22514b42e72eacf7fe3f992c52a5
+(BSD-2-Clause-Patent, Copyright (c) 2026 breezeczz and yzddmr6):
+  drivers/soc/bluetooth/{ErhaiBtHciShim.h,Sm8750Bluetooth.cpp,tests/hci_shim.cpp}
+  -> package/PianoBluetooth/{HciH4.h,StockH4.h,PianoBluetooth.cpp,tests/stock_h4_host.cpp}:
+  wireWork accounts for held scan/standard commands, own-command credit waits and channel-6 replay suppression so the worker
+  sleeps on the UART RX interrupt instead of waking every millisecond, and refused scan commands log bounded status diagnostics.

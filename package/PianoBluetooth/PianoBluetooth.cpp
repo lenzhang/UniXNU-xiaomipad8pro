@@ -1054,6 +1054,7 @@ class PianoBluetooth : public IOService {
   // Moves with every byte on the wire and every vendor command answered here.
   uint64_t traffic() const;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0;
+  uint32_t fScanRefusals = 0;
   uint64_t fRxOverruns = 0, fHardwareErrors = 0, fVendorCrashes = 0, fFramingLosses = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
@@ -1541,6 +1542,9 @@ int PianoBluetooth::flushRx()
             note("bt-path1: command complete opcode=%04x status=%02x", cc.opcode, cc.retLen ? cc.ret[0] : 255);
             if (qbt_bt_trace_enabled)
               note("bt-reset-phase: HCI RX complete opcode=%04x bytes=%zu", cc.opcode, bytes);
+          } else if (cc.retLen && cc.ret[0] && H4LeScanClamp::scanCommand(cc.opcode) && ++fScanRefusals <= 64) {
+            note("bt-path1: the controller refused scan command %04x: status %02x, %s before it", cc.opcode, cc.ret[0],
+                 fLeScanClamp.scanning() ? "scanning" : "not scanning");
           }
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
@@ -2091,9 +2095,11 @@ void PianoBluetooth::run()
     // Work: bytes moved on the wire this turn (a packet either way) or still queued above. Hold: a link exists (a keyboard, a
     // mouse, a headset, an A2DP stream) or the turn did a bring-up: the worker never backs off then.
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
-    const bool work = gB.port.rxBytes + gB.port.txBytes != io0 || qbt_transport_tx_pending() != 0 ||
-                      gStock.wireWork() || gStock.outputPending() || gSplitHave || gRxClampHave ||
-                      fLeScanClamp.needsReplay(ch6) || fLeScanClamp.suppressPending() != 0;
+    const bool txWork = attached &&
+                        (gStock.wireWork(fLeScanClamp, qbt_transport_tx_pending() != 0) ||
+                         (!gStock.ownsTx() && fEscoHci.txIdle() && !gB.port.rawHave && fLeScanClamp.needsReplay(ch6)));
+    const bool work = gB.port.rxBytes + gB.port.txBytes != io0 || txWork ||
+                      gStock.outputPending() || gSplitHave || gRxClampHave;
     const uint64_t nowMs = nowUs() / 1000;
     const uint32_t wasMs = fPoll.cur;
     const uint32_t cap = pollCap();
@@ -2103,7 +2109,7 @@ void PianoBluetooth::run()
     // AWDL publishes coexistence as a shared word. While a change in
     // either direction could require replay, keep looking at that word.
     const bool busy = work || hold || live || gStock.madvBusy() || gB.port.rawHave ||
-                      (attached && fLeScanClamp.needsReplay(!ch6));
+                      (attached && !gStock.ownsTx() && fLeScanClamp.needsReplay(!ch6));
     if (ready && !busy && attached) rxWakeAvailable();
     const IdleWait idle = idleWait(ready, busy, attached, fRxLine.live(),
                                    __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE) != fRxProofAt);

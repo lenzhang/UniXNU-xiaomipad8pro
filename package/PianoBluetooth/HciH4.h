@@ -1178,6 +1178,11 @@ class H4LeScanClamp {
   static constexpr uint16_t kOpSetExtScanParams = 0x2041;
   static constexpr uint16_t kOpSetScanEnable = 0x200c, kOpSetExtScanEnable = 0x2042;
   static constexpr uint16_t kOpReset = 0x0c03;
+  // LE Set (Extended) Scan Parameters and Enable: Bluetooth Core Vol 4 Part E 7.8.10, 7.8.11, 7.8.64, 7.8.65.
+  static bool scanCommand(uint16_t op)
+  {
+    return op == kOpSetScanParams || op == kOpSetScanEnable || op == kOpSetExtScanParams || op == kOpSetExtScanEnable;
+  }
   static constexpr uint16_t kMinWindow = 4;              // 2.5 ms (4 * 0.625 ms)
   static constexpr uint16_t kMaxWindow = 16;             // 10.0 ms (16 * 0.625 ms)
   static constexpr uint16_t kLegacyMaxInterval = 0x4000; // Core Spec §7.8.10 upper bound
