@@ -121,10 +121,15 @@ IOReturn Machine::resources()
   uint32_t request = vmid;
   IOReturn rc = rm.transact(kVmGetHypResources, &request, sizeof request, &list.count, sizeof list.count);
   if (rc != kIOReturnSuccess) return rc;
-  if (list.count > kVcpus + kBells) return kIOReturnOverrun;
-  rc = rm.transact(kVmGetHypResources, &request, sizeof request, &list, sizeof list.count + list.count * sizeof(HypResource));
+  const uint32_t count = list.count;
+  if (count > kVcpus + kBells) return kIOReturnOverrun;
+  const size_t expected = sizeof list.count + count * sizeof(HypResource);
+  size_t received;
+  rc = rm.transact(kVmGetHypResources, &request, sizeof request, &list, expected, &received);
   if (rc != kIOReturnSuccess) return rc;
-  for (uint32_t i = 0; i < list.count; ++i) {
+  // A second snapshot can change both the count and the payload beyond the prefix we copied.
+  if (list.count > kVcpus + kBells || list.count != count || received != expected) return kIOReturnOverrun;
+  for (uint32_t i = 0; i < count; ++i) {
     const HypResource &r = list.entry[i];
     if (r.type == kVcpu && vcpuCount < kVcpus) {
       Line *line = rm.line(r.virq);

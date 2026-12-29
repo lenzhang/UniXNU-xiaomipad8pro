@@ -120,6 +120,7 @@ struct FakeRm {
   Fail how = Fail::none;
   uint32_t failed = 0;
   bool silent = false, idle = false, guestExits = false, reject = false;
+  std::function<void(std::vector<uint8_t> &)> secondResources;
   std::vector<uint32_t> seen;
 
   void post(uint8_t type, uint16_t seq, uint32_t message, const std::vector<uint8_t> &payload)
@@ -240,6 +241,7 @@ struct FakeRm {
         put(answer, uint32_t(vm->caps.size() + 2));
         for (uint64_t cap : vm->caps) put(answer, HypResource{kVcpu, 0, 0, 0, 0, cap, 0, cpus[cap].virq, 0, 0});
         for (uint32_t b = 0; b < 2; ++b) put(answer, HypResource{kBellTx, 0, 0, 0, 0x40 + b, kBell + b, 0, 0, 0, 0});
+        if (secondResources && seen.size() >= 2 && seen[seen.size() - 2] == message) secondResources(answer);
         return 0;
       }
       case kVmStart: {
@@ -703,6 +705,24 @@ static void bounds()
   books.balance("bounds");
 }
 
+static void malformedResources()
+{
+  boot();
+  const Books books;
+  const auto reject = [&](auto change, IOReturn error) {
+    gRm.secondResources = change;
+    Process p;
+    CHECK(p.open() == 0 && p.begin() == error);
+    CHECK(gSpis.size() == books.lines);   // no vCPU interrupt attached, even temporarily
+    p.close();
+    books.balance("second resources reply");
+  };
+  for (uint32_t count : {17u, 7u, 5u})
+    reject([count](auto &data) { memcpy(data.data(), &count, sizeof count); }, kIOReturnOverrun);
+  reject([](auto &data) { data.push_back(0); }, kIOReturnOverrun);
+  reject([](auto &data) { data.pop_back(); }, kIOReturnIPCError);
+}
+
 // 64 KiB pieces with a gap after each: more runs than one request holds, so the parcel takes appends.
 static void fragmented()
 {
@@ -828,7 +848,8 @@ int main(int argc, char **argv)
   std::vector<std::pair<std::string, std::function<void()>>> all = {
       {"not-described", notDescribed}, {"never-answered", neverAnswered}, {"20-cycles", [] { twentyCycles(false); }},
       {"20-kills", [] { twentyCycles(true); }}, {"allocations", brokenAllocations}, {"bounds", bounds}, {"fragmented", fragmented},
-      {"sleep", sleepAndWake}, {"still-mapped", stillMapped}, {"two", twoAtOnce}, {"guest-exits", guestLeaves}};
+      {"malformed-resources", malformedResources}, {"sleep", sleepAndWake}, {"still-mapped", stillMapped}, {"two", twoAtOnce},
+      {"guest-exits", guestLeaves}};
   for (Fail how : {Fail::refuse, Fail::lose, Fail::unsent})
     for (unsigned at = 0; at < 13; ++at)
       all.push_back({std::string(how == Fail::refuse ? "refused-" : how == Fail::lose ? "lost-" : "unsent-") + std::to_string(at),

@@ -112,7 +112,8 @@ struct Rm {
   bool prepare(const uint8_t *property, size_t bytes);
   bool connect();
   bool send(uint32_t message, const void *payload, size_t bytes);
-  IOReturn transact(uint32_t message, const void *payload, size_t bytes, void *answer = nullptr, size_t answerBytes = 0);
+  IOReturn transact(uint32_t message, const void *payload, size_t bytes, void *answer = nullptr, size_t answerBytes = 0,
+                    size_t *receivedBytes = nullptr);
   void received();
   void abandoned(uint64_t bytes);
   Line *line(uint32_t virq);

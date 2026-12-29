@@ -131,7 +131,7 @@ bool Rm::send(uint32_t message, const void *payload, size_t bytes)
 
 // Like Linux, without a time limit: what the RM did with the request must be known before anything else may be decided.
 // kIOReturnIOError: refused. kIOReturnNotResponding: never sent. kIOReturnIPCError: the reply was lost, the outcome is unknown.
-IOReturn Rm::transact(uint32_t message, const void *payload, size_t bytes, void *answer, size_t answerBytes)
+IOReturn Rm::transact(uint32_t message, const void *payload, size_t bytes, void *answer, size_t answerBytes, size_t *receivedBytes)
 {
   if (bytes > kMaxRequest) return kIOReturnMessageTooLarge;
   IOLockLock(call);
@@ -153,6 +153,7 @@ IOReturn Rm::transact(uint32_t message, const void *payload, size_t bytes, void 
       rc = kIOReturnIPCError;
     } else {
       rc = kIOReturnSuccess;
+      if (receivedBytes) *receivedBytes = replyBytes;
     }
     if (rc == kIOReturnSuccess && answer) memcpy(answer, reply, answerBytes);
   }
