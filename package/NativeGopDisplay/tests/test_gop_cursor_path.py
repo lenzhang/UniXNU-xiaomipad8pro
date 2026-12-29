@@ -10,7 +10,8 @@ import tempfile
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
-           'static gopdirect::Surface ioSurfacePackedRgb(', 'static PackedRows __attribute__((noinline)) readPackedRows(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
+           'static bool ioSurfaceUbwcInitialized(', 'static gopdirect::Surface ioSurfacePackedRgb(',
+           'static PackedRows __attribute__((noinline)) readPackedRows(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
            'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
            'void NativeGopDisplay::traceFence(',
            'void __attribute__((noinline)) NativeGopDisplay::traceShown(',
@@ -387,6 +388,26 @@ static void windowServerLosslessDesktop()
     assert(!swap(tiled) && tiled.dpu.calls.empty() && !tiled.dpu.compressedFrames && tiled.fLosslessFlips == 0);
     assert(!tiled.openSource(&desktop, &source, &mapped, true));
     desktop.tiled = false;
+  }
+  {
+    // Boot 1: old pre-UBWC userland drew rows into CA's lossless-tagged surface and left no marker (mode 0x400 alone
+    // is not proof). Boot 2: the Direct plugin marked the surface and the allocation is write-combined (mode 0x400).
+    desktop.compression = 2;
+    for (const auto &[mode, marked, tiles] : {std::tuple{0x400u, false, false}, {0u, true, false}, {0x400u, true, true}}) {
+      desktop.cacheMode = mode;
+      desktop.ubwcInitialized = marked;
+      gGpu = {};
+      NativeGopDisplay shown;
+      assert(swap(shown) && shown.fLosslessFlips == 1 && shown.dpu.compressedFrames == tiles && !gGpu.offers);
+      if (tiles) expectOwnTiles(shown.dpu, desktop);
+      else {
+        assert(!shown.dpu.calls.empty());
+        const auto &f = shown.dpu.calls.back().frame;
+        assert(f.surface == &desktop && f.format == kFormatBGRA && f.planes == 1 && !f.offset && f.rowBytes == 12800);
+      }
+    }
+    desktop.cacheMode = 0x400;
+    desktop.ubwcInitialized = true;
   }
   {
     // The boot cover keeps the logo WindowServer drew in tiles: PianoDpu's read decodes them.

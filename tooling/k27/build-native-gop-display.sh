@@ -76,7 +76,7 @@ fi
 # The allocation layout accessors have to bind in the actual target IOSurface.
 probe_answer accessors "IOSurface layout accessors" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" \
   --bundle com.apple.iokit.IOSurface "$KC_BASE" __ZN9IOSurface7isTiledEv __ZNK9IOSurface25getCompressionTypeOfPlaneEj \
-  __ZNK9IOSurface12getAllocSizeEv
+  __ZNK9IOSurface12getAllocSizeEv __ZNK9IOSurface12getCacheModeEv __ZNK9IOSurface9copyValueEPKcPj
 IOSURFACE_LAYOUT=1
 if [ "$accessors" = absent ]; then
   IOSURFACE_LAYOUT=0

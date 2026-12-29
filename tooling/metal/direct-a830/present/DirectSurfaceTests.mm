@@ -136,6 +136,9 @@ static void desktop()
     auto* first = importSurface(nil, surface, error);
     auto* second = importSurface(nil, surface, error);
     CHECK(first && second && imports == 1 && first->backing == second->backing);
+    const void* marked = IOSurfaceCopyValue(surface, CFSTR(SurfaceUbwcValueKeyLiteral));
+    CHECK(marked != nullptr);
+    if (marked) CFRelease(marked);
     CHECK(first->backing->address == IOSurfaceGetBaseAddress(surface) && first.iosurface == surface &&
           first->backing->length == IOSurfaceGetAllocSize(surface));
     compressionType = 0;

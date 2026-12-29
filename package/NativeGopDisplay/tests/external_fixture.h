@@ -83,6 +83,8 @@ static uint64_t ioSurfaceBytesPerElement(const IOSurface *) { return 4; }
 static uint64_t ioSurfaceBytesPerRow(const IOSurface *s) { return s->rowBytes; }
 static bool ioSurfaceIsTiled(IOSurface *) { return false; }
 static uint32_t ioSurfaceCompressionType(const IOSurface *, uint32_t) { return 0; }
+static uint32_t ioSurfaceCacheMode(const IOSurface *) { return 0x400; }
+static OSObject *ioSurfaceCopyValue(const IOSurface *, const char *, uint32_t *) { return nullptr; }
 static uint64_t ioSurfaceWidth(const IOSurface *s) { return s->width; }
 static uint64_t ioSurfaceHeight(const IOSurface *s) { return s->height; }
 

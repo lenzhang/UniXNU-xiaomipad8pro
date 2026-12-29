@@ -101,6 +101,10 @@ static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface
                 state.surfaceImportCount.store(imports.size(), std::memory_order_relaxed);
                 return nil;
             }
+            // A surface this plugin draws as UBWC5 tiles: the display's guard (SurfacePixels.h) accepts it over
+            // a pre-UBWC plugin's rows in the same lossless-tagged surface.
+            if (directSurfacePixels(surface).compressed())
+                IOSurfaceSetValue(surface, CFSTR(SurfaceUbwcValueKeyLiteral), kCFBooleanTrue);
             cached = buffer->backing;
             std::erase_if(imports, [](const auto& item) { return item.second.expired(); });
             state.surfaceImportCount.store(imports.size(), std::memory_order_relaxed);

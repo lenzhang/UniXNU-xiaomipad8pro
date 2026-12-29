@@ -53,8 +53,10 @@ def main():
     assert source("package/NativeGopDisplay/NativeGOPPresenter.cpp").count("goptiles::Desktop goptiles::desktop;") == 1
     assert "goptiles::Desktop goptiles::desktop;" not in display
     packed = display.split("static gopdirect::Surface ioSurfacePackedRgb(", 1)[1].split("\n}\n", 1)[0]
-    ordered(packed, "gopdirect::placeLossless(", "goptiles::desktop.active())")
-    ordered(source("tooling/metal/c179/direct/DirectSurface.inc"), "return surfacePixels(", "directDesktopTiles())")
+    ordered(packed, "gopdirect::placeLossless(", "gopdirect::ubwcTiles(goptiles::desktop.active(),",
+            "ioSurfaceCacheMode(surface)", "ioSurfaceUbwcInitialized(surface))")
+    ordered(source("tooling/metal/c179/direct/DirectSurface.inc"), "return surfacePixels(", "directDesktopTiles())",
+            "if (directSurfacePixels(surface).compressed())", "IOSurfaceSetValue(surface, CFSTR(SurfaceUbwcValueKeyLiteral), kCFBooleanTrue)")
     publish = source("package/PianoA830/adreno830/NativeAdrenoPublish.cpp")
     ordered(publish.split("IOReturn AGXDeviceUserClient::mount(", 1)[1], "render_server?uint32_t(proc_selfpid()):0u", "setDesktopTiles(",
             "gDisplayHandoff.call(HandoffDesktopTiles,")

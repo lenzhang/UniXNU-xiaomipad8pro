@@ -295,6 +295,14 @@ constexpr Layout storageLayout(bool tiled, uint32_t compression)
   return compression ? Layout::compressed : Layout::linear;
 }
 
+// Tiles need the desktop switch, the Direct plugin's marker (old pre-UBWC userland drew rows into CA's lossless-tagged
+// surface; its metadata is identical) and a write-combined allocation (IOSurface cache mode 0x400).
+constexpr uint32_t kSurfaceWriteCombinedCacheMode = 0x400;
+constexpr bool ubwcTiles(bool desktopTiles, uint32_t cacheMode, bool initialized)
+{
+  return desktopTiles && cacheMode == kSurfaceWriteCombinedCacheMode && initialized;
+}
+
 // An '&BGA' surface advertises Apple's lossless compression. What Direct drew there is surfacePixels' answer, which both ends
 // evaluate: UBWC in the panel's own frames, else BGRA rows in plane 0 (any aux data lies beyond the visible pixels).
 constexpr void placeLossless(Surface &s, uint32_t compressionType, uint64_t surfaceBytes, bool tiles)

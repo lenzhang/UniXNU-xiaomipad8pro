@@ -26,7 +26,7 @@ UNDECIDED = 'could not decide'
 HOLD = '_piano_cpuidle_latency_hold'
 USB_LOG = ('_piano_usb_log_select', '_piano_usb_wake_generation')
 LAYOUT = ('__ZN9IOSurface7isTiledEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj',
-          '__ZNK9IOSurface12getAllocSizeEv')
+          '__ZNK9IOSurface12getAllocSizeEv', '__ZNK9IOSurface12getCacheModeEv', '__ZNK9IOSurface9copyValueEPKcPj')
 SURFACE_ID = '__ZNK9IOSurface12getSurfaceIDEv'
 CACHE_MODE = '__ZNK9IOSurface12getCacheModeEv'
 BASE_VA = 0xffffffe001004000
@@ -197,7 +197,7 @@ class Case(unittest.TestCase):
             fixture.write(path, (REPO / path).read_bytes())
         executable(fixture.root / script, imports.object_step_script((REPO / script).read_text(), REPO, None))
         fixture.kernel = fixture.write('inputs/kernel', macho([HOLD, *USB_LOG]))
-        fixture.kc = fixture.write('inputs/kc', collection([*LAYOUT, SURFACE_ID, CACHE_MODE]))
+        fixture.kc = fixture.write('inputs/kc', collection([*LAYOUT, SURFACE_ID]))
         fixture.env.update(K27_KERNEL=fixture.kernel, KC_BASE=fixture.kc, PIANO_TOUCH_NO_FIRMWARE='1', PIANO_TOUCH_CALIBRATION='',
                            LLVM_BIN=str(fixture.tools), LLVM_NM='/usr/bin/false')
 

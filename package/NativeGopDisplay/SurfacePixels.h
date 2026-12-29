@@ -17,6 +17,11 @@
  * the RGB scaler and an external head's composition all read rows, and none of them takes a frame of this size from '&BGA'. */
 enum : uint32_t { SurfacePanelWidth = 3200, SurfacePanelHeight = 2136 };
 enum : uint32_t { SurfaceLosslessBgra = 0x26424741u };   /* '&BGA' */
+/* IOSurface value the Direct plugin sets when it binds a compressed desktop surface as UBWC tiles. Core Animation's
+ * lossless tag and cache mode describe the room, not what was drawn: Boot 1's pre-UBWC plugin drew rows in the same
+ * tagged surface, so the display accepts tiles only when this marker is present (and the cache mode is write-combined). */
+#define SurfaceUbwcValueKeyLiteral "piano.ubwc5"
+static constexpr const char *SurfaceUbwcValueKey = SurfaceUbwcValueKeyLiteral;
 
 struct SurfacePlane {                                   /* as IOSurface describes it */
     uint32_t pixelFormat, planes, compressionType;

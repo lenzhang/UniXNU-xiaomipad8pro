@@ -565,6 +565,44 @@ static void windowServerLosslessLayout()
   }
 }
 
+static void desktopUbwcGuard()
+{
+  // Boot 1: old pre-UBWC userland drew rows into CA's lossless-tagged surface and left no UBWC5 marker;
+  // it also had no proven write-combined mode. The flip must fall back to linear rows (plane 0, offset 0).
+  assert(!ubwcTiles(true, 0x400, false));
+  assert(!ubwcTiles(true, 0, true));
+  assert(!ubwcTiles(true, 0x700, true));
+  // Boot 2: the Direct plugin marked the surface and the allocation is write-combined (IOSurface mode 0x400):
+  // the panel's frame is accepted as UBWC5 tiles at data offset 139264.
+  assert(ubwcTiles(true, 0x400, true));
+  assert(!ubwcTiles(false, 0x400, true));
+  Layer desktop = fullscreen();
+  auto setup = [&](Surface &s) {
+    s = {};
+    s.fourcc = gopcompose::kFormatBGRALossless;
+    s.planes = 1;
+    s.bytesPerElement = 4;
+    s.width = 3200;
+    s.height = 2136;
+    s.allocation = 27983872;
+    s.rowBytes = 12800;
+    s.layout = Layout::compressed;
+  };
+  Layer rows = desktop, tiles = desktop;
+  setup(rows.surface);
+  placeLossless(rows.surface, 2, rows.surface.allocation, ubwcTiles(true, 0x400, false));
+  rows.surface.layout = packedRgbLayout(rows.surface.layout, rows.surface);
+  assert(rows.surface.layout == Layout::linear && !rows.surface.ubwc.compressed() && rows.surface.offset == 0 &&
+         rows.surface.rowBytes == 12800 && bgraFetchFormat(rows.surface) == gopcompose::kFormatBGRA &&
+         !compressedPlane(rows.surface, 3).modifier);
+  setup(tiles.surface);
+  placeLossless(tiles.surface, 2, tiles.surface.allocation, ubwcTiles(true, 0x400, true));
+  tiles.surface.layout = packedRgbLayout(tiles.surface.layout, tiles.surface);
+  assert(tiles.surface.layout == Layout::compressed && tiles.surface.ubwc.compressed() && tiles.surface.offset == 139264 &&
+         tiles.surface.rowBytes == 12800 && bgraFetchFormat(tiles.surface) == gopcompose::kFormatBGRALossless &&
+         compressedPlane(tiles.surface, 3).modifier == 0x0500000000000001ull);
+}
+
 static void scaledSwapSnapshots()
 {
   using namespace gopcompose;
@@ -799,6 +837,7 @@ int main()
   allocationLayout();
   desktopTilesSwitch();
   windowServerLosslessLayout();
+  desktopUbwcGuard();
   scaledSwapSnapshots();
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();

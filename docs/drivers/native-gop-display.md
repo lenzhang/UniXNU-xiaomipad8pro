@@ -102,6 +102,14 @@ relaunched 6 times in 240 s. Without it and without a display, WindowServer laun
 | `piano-dpu-refresh=auto` | off | (PianoDpu's, §4.3) each frame shown is reported to PianoDpu (`PianoDpuSwap`: its 60/120 Hz policy) |
 | `piano-dp=1` + `piano-dp-fake=S` / `piano-dp-fake-boot=1` | off | (PianoDp's D6, [displayport.md](displayport.md) §8.1) the nub reports 2 display ports and a second instance (`NativeGopDisplayExternal`, lines `NativeGopDisplay-ext:`) with a RAM surface, hot-plugged S s after its start (or connected from it); `-unplug`, `-cycles`, `-mode`, `-mm`, `-primary` shape it. No hardware, no `piano-display-power` of its own; the panel's instance is unchanged. Drivers that find this display by class may find the second one: D6 runs without them |
 
+**Boot 1's desktop tiles.** Core Animation's 3200x2136 `&BGA` surface describes room, not what was drawn: the old pre-UBWC
+Direct plugin drew linear rows into it with identical IOSurface metadata (plane 0 offset 0, row 12800, cache mode `0x400`,
+27983872 bytes). On pad2 Batch E Boot 1 (01:19:20–01:21:57, 2026-12-28) 30 swaps flipped as UBWC, last frame `0.0%` non-black
+and no `PianoDpu: clean map ... mode 0x400` line, and the panel showed black-and-white stripes until Boot 2 loaded the new
+userland (then `clean map 1..8 ... mode 0x400` and `99.7%` non-black). A surface is tiles only when the WindowServer tiles
+switch is on, the IOSurface cache mode is `0x400` and Direct set its `piano.ubwc5` value (`GopDirectScanout.h: ubwcTiles`);
+otherwise the flip reads plane 0 as linear BGRA rows. The Direct plugin sets the value when it imports a compressed surface.
+
 **The display power for other drivers.** The work loop publishes `piano-display-power` and sends `kIOMessageServicePropertyChange`
 with the property name when it changes. PianoPolicy and PianoKeyboard's `piano-keyboard-blank=1` consume this message. With
 `piano-dpu-panel=1`, publishing on waits for the panel wake to finish. The backlight callout requires `piano-backlight=2`.

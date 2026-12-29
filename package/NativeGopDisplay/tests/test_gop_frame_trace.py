@@ -17,7 +17,7 @@ DISPLAY = 'package/NativeGopDisplay/NativeGopDisplay.cpp'
 N = 'bool __attribute__((noinline)) NativeGopDisplay::'
 V = 'void __attribute__((noinline)) NativeGopDisplay::'
 SOURCES = ['uint32_t traceID', 'uint8_t traceCursorOp', 'static gopdirect::Layout ioSurfaceLayout', 'static bool ioSurfaceLinear',
-           'static gopdirect::Surface ioSurfacePackedRgb', 'static gopbootcover::Picture bootPicture',
+           'static bool ioSurfaceUbwcInitialized', 'static gopdirect::Surface ioSurfacePackedRgb', 'static gopbootcover::Picture bootPicture',
            'static PackedRows __attribute__((noinline)) readPackedRows', 'static OSObject *decodeFrame', 'template <class Read>\nstatic int readDecoded']
 METHODS = [N + 'compressedFlip', N + 'openDecoded', 'void NativeGopDisplay::dropDecoded', 'int NativeGopDisplay::saveBootArtwork',
            'int NativeGopDisplay::decodeBootArtwork', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip', 'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph',

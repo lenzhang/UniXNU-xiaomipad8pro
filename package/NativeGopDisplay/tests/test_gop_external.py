@@ -20,7 +20,8 @@ def cut(text, end, rest):
     return text[:text.index(end)] + rest
 
 
-whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static gopdirect::Surface ioSurfacePackedRgb(',
+whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceUbwcInitialized(',
+         'static gopdirect::Surface ioSurfacePackedRgb(',
          'IOReturn NativeGopDisplay::queryDpHead(', 'void NativeGopDisplay::finishWaitingSwap(', 'bool NativeGopDisplay::clearDpFrames(',
          'bool NativeGopDisplay::removeDpHead(', 'void NativeGopDisplay::setDpGeometry(', 'bool NativeGopDisplay::installDpHead(',
          'void NativeGopDisplay::dpHeadChanged(', 'bool NativeGopDisplay::pollDpHead(', 'bool NativeGopDisplay::tickDp_gated(',
