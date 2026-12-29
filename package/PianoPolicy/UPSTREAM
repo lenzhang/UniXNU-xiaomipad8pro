@@ -1,4 +1,10 @@
-PianoPolicy is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). Nothing is copied from anywhere. What it is based on:
+PianoPolicy is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). The empty index reply in Smc.h
+adapts drivers/soc/power/SmcChargeLimit.h from yzddmr6/onepluspad-2pro-macos,
+7c40bbe96f74dff9dc4e0356670258a181b3ed81 at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+See LICENSES/BSD-2-Clause-Patent.txt.
+Piano keeps its existing class, admission, direct keys and counters. Other references:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoKeyboard: its published properties (piano-keyboard-hall, -attached, -status, kIOMessageServicePropertyChange) and

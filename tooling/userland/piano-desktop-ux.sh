@@ -21,7 +21,7 @@
 # bootstrap the exact plist path, so a label that differs from its file name (WindowManager) still resolves cleanly.
 #
 # All five are event-driven user-facing services with no idle timer of their own; the genuinely noisy or broken jobs
-# (passd, mobileactivationd, PerfPowerServices, xprotectd, fairplayd and the rest) stay where the policies have them
+# (passd, mobileactivationd, xprotectd, fairplayd and the rest) stay where the policies have them
 # (docs/userland.md, the boot quiet policy).
 # A job whose plist is missing is skipped with a log line, never an error: the label list is what a stock macOS 27.x
 # ships, and a system update that renames one must not fail the boot run.

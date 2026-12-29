@@ -404,7 +404,7 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   ShipLimit ship;
   IOService *peer = nullptr;
   if (gSmc.config.shipLimit && args->structureInput && args->structureInputSize >= kMinBytes &&
-      !args->structureInputDescriptor) {
+      !args->structureInputDescriptor && static_cast<const uint8_t *>(args->structureInput)[kCommandAt] != kCmdKeyByIndex) {
     const uint32_t key = getU32(static_cast<const uint8_t *>(args->structureInput) + kKeyAt);
     if (key == kKeyBSEC || key == kKeyBSCL || key == kKeyBSEI) {
       peer = shipLimitPeer();

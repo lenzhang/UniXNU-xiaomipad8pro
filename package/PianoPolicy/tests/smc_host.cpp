@@ -131,7 +131,8 @@ static void sizeBoundaries()
         CHECK(separate.key == kKeyMSHP && inplace.key == kKeyMSHP && separate.command == command && inplace.command == command);
         CHECK(std::equal(out.begin(), out.end() - 1, staged.begin()));
         CHECK(out.back() == 0xee && staged[outBytes] == guard);
-        CHECK(getU32(out.data() + kKeyAt) == kKeyMSHP && out[kCommandAt] == command && out[kStatusAt] == 0);
+        CHECK(getU32(out.data() + kKeyAt) == (command == kCmdKeyByIndex ? 0 : kKeyMSHP));
+        CHECK(out[kCommandAt] == command && out[kStatusAt] == 0);
         CHECK(out[kResultAt] == result && getU32(out.data() + kDataSizeAt) == (supported ? 1u : 0u));
         CHECK(getU32(out.data() + kDataTypeAt) == (supported ? kTypeUi8 : 0u));
         CHECK(out[kDataAttrAt] == (supported ? kAttrRead : 0));

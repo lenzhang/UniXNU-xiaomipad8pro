@@ -115,7 +115,7 @@ struct Call {
 };
 constexpr int kBadSize = -1;
 
-// One selector-2 call: echo the input header, then write the result and payload. The buffers may overlap. 'MSHP' is answered
+// Selector 2 echoes the input header for named keys. An exhausted index returns no key. Buffers may overlap. 'MSHP' is answered
 // exactly as before regardless of the state; the ship-limit trio only with config.shipLimit and a present state (a 'BSCL' write
 // runs the sink in the caller's thread, outside every lock of the kext's own counters).
 inline Call answer(const Config &config, const ShipLimit &ship, const uint8_t *in, size_t inBytes, uint8_t *out, size_t outBytes)
@@ -127,6 +127,14 @@ inline Call answer(const Config &config, const ShipLimit &ship, const uint8_t *i
   }
   c.key = getU32(in + kKeyAt);
   c.command = in[kCommandAt];
+  // Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/power/SmcChargeLimit.h (UPSTREAM).
+  // GET_KEY_FROM_INDEX has no key, size or data to echo, even with a reused input frame.
+  if (c.command == kCmdKeyByIndex) {
+    memset(out, 0, outBytes);
+    out[kCommandAt] = c.command;
+    out[kResultAt] = c.result = kKeyIndexPastEnd;
+    return c;
+  }
   const uint8_t dataByte = in[kBytesAt];   // before the echo: the buffers may overlap (an in-place call zeroes the data bytes)
   if (out != in) memmove(out, in, kBytesAt);
   memset(out + kBytesAt, 0, outBytes - kBytesAt);
@@ -141,7 +149,7 @@ inline Call answer(const Config &config, const ShipLimit &ship, const uint8_t *i
     putU32(out + kDataSizeAt, 0);
     putU32(out + kDataTypeAt, 0);
     out[kDataAttrAt] = 0;
-    out[kResultAt] = c.result = c.command == kCmdKeyByIndex ? kKeyIndexPastEnd : kKeyNotFound;
+    out[kResultAt] = c.result = kKeyNotFound;
     return c;
   }
   if (!shipKey) c.mshp = true;

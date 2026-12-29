@@ -14,10 +14,7 @@
 #            com.apple.mobileactivationd    exec denied by the kernel (k27-deny-exec's default), so launchd's spawn fails (xpcproxy
 #                                           exit 78) every 10 s for as long as a client keeps its request queued
 #            com.apple.security.xprotectd   KeepAlive, exits 1 at once at every start: one spawn every 10 s (25 a boot)
-#            com.apple.PerfPowerServices    powerlog: 1.7 cores of user time at the idle login window in every boot
-#                                           (docs/power.md 1.2, fast1's pc-sample)
-#            watchdogd and PerfPowerServices are also denied by k27-deny-exec, in case 27.0.1 names a job differently (then the
-#            job's spawn fails every 10 s instead of crashing or spinning);
+#            watchdogd is also denied by k27-deny-exec. Powerlog now finishes SMC enumeration (docs/policy.md §12).
 #          - the keyboard type of our two HID keyboards (the cover, vendor 0x1af4 product 0x504b; the Mac's keyboard through
 #            PianoDwc3, product 0x5055) as ANSI (40, DESK_KEYBOARD_TYPE) in /Library/Preferences/com.apple.keyboardtype.plist, written
 #            by the boot job as root: Keyboard Setup Assistant asks for an unknown keyboard's type, and it came up after every login
@@ -128,8 +125,8 @@ TOUCH=${DESK_TOUCH:-2}
 [ "$TOUCH" = 0 ] || PROFILE="$PROFILE piano-touch=$TOUCH"
 [ -z "${DESK_RTC_OFFSET:-}" ] || PROFILE="$PROFILE piano-rtc=1 piano-rtc-offset=$DESK_RTC_OFFSET"
 PROFILE="$PROFILE ${DESK_EXTRA:-}"
-LOOPS="com.apple.watchdogd com.apple.mobileactivationd com.apple.security.xprotectd com.apple.PerfPowerServices"
-DENY_DESK=/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices
+LOOPS="com.apple.watchdogd com.apple.mobileactivationd com.apple.security.xprotectd"
+DENY_DESK=/usr/libexec/watchdogd
 # The cover (0x504b = 20555) and PianoDwc3's keyboard (0x5055 = 20565), vendor 0x1af4 = 6900: "product-vendor-0" => type.
 KEYBOARDS="defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add 20555-6900-0 -int $KBTYPE 20565-6900-0 -int $KBTYPE"
 ORDER="desk"

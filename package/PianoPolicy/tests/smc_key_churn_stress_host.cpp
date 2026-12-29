@@ -62,7 +62,7 @@ static void checkReply(const Call &call, const Request &req, bool present, const
     CHECK(false);
   }
   uint8_t key[4];
-  wireU32(key, req.key);
+  wireU32(key, req.command == kCmdKeyByIndex ? 0 : req.key);
   CHECK(std::equal(key, key + sizeof key, bytes + kKeyAt));
   CHECK(bytes[kCommandAt] == req.command && bytes[kStatusAt] == 0 && bytes[kResultAt] == result);
   CHECK(std::equal(info, info + sizeof successInfo, bytes + kDataSizeAt));

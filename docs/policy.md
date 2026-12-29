@@ -162,9 +162,9 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 #### 4.1 The power state of background services (slim, 2026-11-22)
 
 The static list of services turned off on piano was the VM-era Data-seed trim (a 4 GiB 27.0.1 guest); natively only the labels with
-native evidence stay off (class A: watchdogd, xprotectd, mobileactivationd, PerfPowerServices, cryptexd, AppSSODaemon,
+native evidence stay off (class A: watchdogd, xprotectd, mobileactivationd, cryptexd, AppSSODaemon,
 routined; fskitd until a retest of its own). The RAM boot slim-dyn1 (2026-11-22) measured them on 27.3: PerfPowerServices 100 % of a
-core, xprotectd exit 1 in a respawn loop, AppSSODaemon SIGABRT every 10 s once the login window asks for it (the login did not
+core before the enumeration fix (§12.2, now enabled for Battery history), xprotectd exit 1 in a respawn loop, AppSSODaemon SIGABRT every 10 s once the login window asks for it (the login did not
 complete), routined an on-demand respawn every ~10 s (exit 0). Siri.agent is Apple's: its override follows the Siri setting
 (disabled while Siri is off, as on any Mac). The other 33 user and 8 system services are enabled again by an install step, and the
 agent adds a power state on top:

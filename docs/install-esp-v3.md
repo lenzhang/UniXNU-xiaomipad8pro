@@ -63,7 +63,7 @@ The 27.3-only migration retired the 27.0.1 volume and store. The commands and ex
 | **`piano-usb-shell=1`** (a root shell on the cable) | no | yes makes later layer updates possible without you at the keyboard, but anyone with the cable gets root |
 | **Backup of the Data store** (then 12.9 GB; the current store is 200 GiB) | not taken | historical v3 option; current backup and rollback: persistent-boot.md §13.8 |
 | **The system layer** (GPU plugin with today's fixes, the still login wallpaper, our tools) | not installed | once, after v3, with you typing your password (§4) |
-| **The quieting** (`launchctl disable` of four looping system jobs: PerfPowerServices alone takes 1.7 cores at the idle login window) | not done | optional, in the same Terminal session as the layer |
+| **The quieting** (`launchctl disable` of four looping system jobs in the historical procedure. Current builds leave PerfPowerServices on for Battery history) | not done | optional, in the same Terminal session as the layer |
 | **Verbose boot text** (`-v`) | off (`--fast-boot 1`) | on only with a rebuild (`--fast-boot 0`) |
 
 ### 2. Before the session (historical Mac checklist; the 27.0.1 image must not be installed)

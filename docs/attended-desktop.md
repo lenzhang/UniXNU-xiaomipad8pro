@@ -186,6 +186,10 @@ frame ([boot-time.md](boot-time.md) §3.1). The desktop images have neither (§3
 | The desktop images: desk, quiet, plain, diag | `tooling/k27/build-desktop-images.sh` | built in a worktree (§3) |
 | The diag image's boot-job report | `tooling/k27/desk-reports.sh` | `tooling/k27/test-desk-reports.py` |
 
+The following November recipe and recorded command line predate the SMC enumeration fix.
+Current desktop builds leave PerfPowerServices enabled for Battery history (see [policy §12](policy.md#122-what-the-stand-in-is)).
+Leave it out of the historical Terminal steps as well.
+
 The desk seed's launchd overrides (disabled, so launchd never loads them and their Mach services are not advertised; a client
 gets an invalid connection at once): `com.apple.watchdogd`, `com.apple.mobileactivationd`, `com.apple.security.xprotectd`,
 `com.apple.PerfPowerServices` (and `com.apple.audiomxd` in quiet), with `k27-deny-exec` for watchdogd and PerfPowerServices as well;

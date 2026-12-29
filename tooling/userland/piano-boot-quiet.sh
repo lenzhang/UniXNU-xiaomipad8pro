@@ -63,7 +63,7 @@ NOTIFY_DIR=''
 # com.apple.GamePolicyAgent, com.apple.WindowManager.agent (its plist file is
 # com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (owner
 # policy keeps chronod and weatherd on in any case).
-# Off by other parts of piano, not here: passd (piano-passd-policy), watchdogd, PerfPowerServices,
+# Off by other parts of piano, not here: passd (piano-passd-policy), watchdogd,
 # xprotectd and fskitd (the seed).
 # The Spotlight indexers (com.apple.metadata.mds, .index, .scan) are likewise never
 # disabled here; piano-spotlight-index clears the VM-era seed's disable of them.

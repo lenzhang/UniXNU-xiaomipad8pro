@@ -678,7 +678,8 @@ root shell and no network job, so the first time needs the owner at the keyboard
    `live.log` lists each file `installed`, the base's three plugin files `kept as /private/var/db/piano-userland/prev/...`, the
    jobs loaded, `--live done: ok`; `--check` exits 0. `cat /private/var/log/piano-still-wallpaper.log`: `login picture written`,
    `replaced ours` or `kept the user's` per account (the stock default still picture; only our earlier choice is replaced).
-5. Optional, the same Terminal (attended-desktop.md §3; each undone with `launchctl enable` and a restart):
+5. The old four-job workaround below predates the SMC enumeration fix. On current builds leave PerfPowerServices enabled for Battery history.
+   Historical procedure, optional in the same Terminal (attended-desktop.md §3; each undone with `launchctl enable` and a restart):
    `sudo launchctl disable system/com.apple.PerfPowerServices` (1.7 cores at the idle login window), likewise
    `system/com.apple.watchdogd`, `system/com.apple.mobileactivationd`, `system/com.apple.security.xprotectd`.
 6. Apple menu › Restart: past 180 s the guard has set the reason back to normal, so the installed v3 boots. WindowServer loads the
