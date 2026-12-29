@@ -191,9 +191,9 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano_cpufreq_gpu_floor_mhz"]
   },
-  "PianoThermal schedutil saturated-core telemetry (load curve since 27810dcf7)": {
+  "PianoThermal schedutil saturated-core telemetry (headroom and boost shares)": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["saturated_permille=0 saturated_snaps=%llu sat_curve=8/16/32ms:%u/%u/1000"]
+    "strings": ["saturated_snaps=%llu target_permille=%u boost_permille=%u"]
   }
 }
