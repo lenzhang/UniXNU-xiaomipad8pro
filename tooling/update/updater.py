@@ -5,9 +5,10 @@ home server, or takes one from a file, writes it next to the running version and
 
   updater.py run                      what init starts: does what macOS asked for (request.json on Shared), else shows a menu
   updater.py install [--from FILE|URL] [--dry-run]
+  updater.py install --pack directmetal|directinfer --from DIR [--dry-run]  (in macOS)
   updater.py previous [--dry-run]     make the version kept as the rollback set the default again
 
-It writes the EFI volume (partition esp), boot_a, and the folder piano-update on shared_data. Nothing else is ever opened for writing.
+OS updates write the EFI volume (partition esp), boot_a, and the folder piano-update on shared_data. Packs write only macOS userland.
 A version's folder is complete and read back from the medium before the menu names it, so a power cut leaves the menu on a version
 that is whole. The one exception is boot_a, of which there is one copy: a cut inside its write needs fastboot."""
 import argparse
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.request
@@ -515,6 +517,32 @@ def healthy(tablet):
         return '', ''
 
 
+def install_pack(name, place, *, dry=False, manifest_sha256=None):
+    """Local, explicitly selected macOS pack. No tablet, maintenance state or boot devices are opened."""
+    import enhancement
+    source = Path(place)
+    if source.is_dir():
+        source /= f'{name}.manifest.json'
+    raw = source.read_bytes()
+    if manifest_sha256 and hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise Bad(f'{name}: manifest SHA-256 mismatch')
+    manifest = json.loads(raw)
+    filename = package.check_pack(manifest, name, enhancement.running_abi(name))
+    root = Path(os.environ.get('PIANO_USERLAND_ROOT') or '/')
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        # Verify a private copy, including the exact member set, before publishing even one file.
+        archive = work / 'pack.tar.zst'
+        shutil.copyfile(source.with_name(filename), archive)
+        if package.file_sha(archive) != manifest['pack_sha256']:
+            raise Bad(f'{filename}: archive SHA-256 mismatch')
+        payload = work / 'payload'
+        enhancement.unpack(archive, manifest, payload)
+        if not dry:
+            enhancement.activate(root, payload, manifest, raw)
+    print(f"{name} {manifest['version']}: {'verified' if dry else 'installed'}")
+
+
 def install(tablet, place, public, *, unit, dry=False, **ui):
     """The newest package of PLACE becomes the version that starts. True when something was installed."""
     source = source_of(place)
@@ -730,9 +758,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', choices=('run', 'install', 'previous'))
     p.add_argument('--from', dest='place', help='a package file, or the server\'s address')
+    p.add_argument('--pack', choices=package.PACK_ABI, help='install only this userland pack from a local directory or manifest')
+    p.add_argument('--manifest-sha256', help='trusted digest of the standalone manifest')
     p.add_argument('--dry-run', action='store_true', help='print every step, write nothing')
     p.add_argument('--key', default=str(Path(__file__).with_name('update-key.pub')), help='the owner\'s public key')
     args = p.parse_args()
+    if args.pack:
+        if args.action != 'install' or not args.place:
+            p.error('--pack requires install --from DIR or --from MANIFEST')
+        try:
+            return install_pack(args.pack, args.place, dry=args.dry_run, manifest_sha256=args.manifest_sha256)
+        except (Bad, OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+            sys.exit(f'{args.pack}: {error}')
+    if args.manifest_sha256 is not None:
+        p.error('--manifest-sha256 requires --pack')
     if args.action == 'run':
         return session(args.key)
     try:

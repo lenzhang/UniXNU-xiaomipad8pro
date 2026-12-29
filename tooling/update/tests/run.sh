@@ -5,7 +5,7 @@
 cd "$(dirname "$0")" || exit 1
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
-for t in test_updater.Install test_updater.Refusal test_updater.Partitions test_updater.PowerLoss.test_install_over_the_macs_version \
+for t in test_enhancement test_stream test_updater.Install test_updater.Refusal test_updater.Partitions test_updater.PowerLoss.test_install_over_the_macs_version \
          test_updater.PowerLoss.test_install_over_an_update test_updater.PowerLoss.test_going_back \
          $(sed -nE 's/^    def (test_only_packages|test_private)([a-z_]*).*/test_piano_update.Serve.\1\2/p; t
                    s/^    def (test_[a-z_]*).*/test_piano_update.Round.\1/p' test_piano_update.py); do

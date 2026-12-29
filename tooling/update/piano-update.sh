@@ -7,6 +7,7 @@
 #   piano-update check                      is there a newer version on the home server?
 #   sudo piano-update install               restart, install the newest version, restart
 #   sudo piano-update install --from FILE|URL    the same from one package file (tooling/pipeline/publish --tar)
+#   sudo piano-update install --pack directmetal|directinfer --from DIR    apply a local pack without restarting
 #   sudo piano-update previous              go back to the version before
 #   sudo piano-update setup UNIT URL        once per tablet, the line tooling/pipeline/serve prints; asks for the Wi-Fi's name and password
 #   piano-update status                     what runs, and how the last update ended
@@ -114,6 +115,14 @@ ask() {         # the next start is the maintenance system (firmware/selector/bo
 request() {     # request ACTION [--no-restart] [--from PLACE]
   action=$1; shift
   root "$action"
+  for option in "$@"; do
+    case "$option" in --pack|--pack=*)
+      [ "$action" = install ] || die '--pack requires install'
+      # These run in macOS. Never create a maintenance request or set the boot flag for a pack.
+      umask 022
+      exec python3 -I -B "$R/usr/local/libexec/piano-update/updater.py" install "$@" ;;
+    esac
+  done
   from= now=1
   while [ $# -gt 0 ]; do
     case $1 in --no-restart) now=0 ;; --from) from=${2:-}; [ -n "$from" ] || die '--from needs a file or an address'; shift ;;
@@ -219,5 +228,5 @@ case ${1:-} in
   install|previous) request "$@" ;;
   setup) shift; setup "$@" ;;
   change) root change; change "$2" "$3" ;;
-  *) sed -n '6,17s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '6,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
