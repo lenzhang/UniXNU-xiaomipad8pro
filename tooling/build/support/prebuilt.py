@@ -173,9 +173,24 @@ def pack(output, dist, revision, roles=tuple(ARCHIVE_NAMES)):
 def seal(dist, revision):
     """The manifest and the sums of the four archives in DIST."""
     board = runpy.run_path(str(REPO / 'tooling/build/board.py'))
+    remote_uefi = []
+    setup_path = dist / ARCHIVE_NAMES['setup']
+    if setup_path.is_file():
+        with setup_path.open('rb') as stream:
+            magic = stream.read(4)
+        setup_members = read_archive(setup_path) if magic == b'(\xb5/\xfd' else {}
+        if 'setup/uefi.img' not in setup_members and 'setup/uefi.recipe.json' in setup_members:
+            recipe = json.loads(setup_members['setup/uefi.recipe.json'].decode('utf-8'))
+            seen_sha = set()
+            for row in recipe.get('files', ()):
+                base_url = recipe['sources'][row['source']]
+                if not base_url.startswith('tablet://stock') and row['sha256'] not in seen_sha:
+                    seen_sha.add(row['sha256'])
+                    remote_uefi.append(dict(url=f"{base_url}/{row['path']}", sha256=row['sha256'], bytes=int(row['bytes'])))
     manifest = dict(format=MANIFEST_FORMAT, version=_version(), commit=revision, os_profile=board['CONFIG']['board']['os_profile'],
                     archives={role: dict(filename=name, bytes=(dist / name).stat().st_size, sha256=sha256_file(dist / name))
-                              for role, name in ARCHIVE_NAMES.items()})
+                              for role, name in ARCHIVE_NAMES.items()},
+                    remote_uefi=remote_uefi)
     (dist / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return write_sums(dist)
 

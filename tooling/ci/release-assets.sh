@@ -21,16 +21,19 @@ done
 # The upload step takes the whole assets directory. Admit the build inputs and the outputs of an earlier run.
 previous_packs=()
 launchers=()
+host_bundles=()
 shopt -s dotglob
 for f in "$A"/*; do
   [ -f "$f" ] && [ ! -L "$f" ] || die "not a regular release asset: ${f##*/}"
   case ${f##*/} in
     kernel-k27-native.macho|kernel-k273-native.macho|piano-kexts.tar.gz|BUILD-INFO.txt|SHA256SUMS|BUILD-SHA256SUMS|\
-      piano-recipes.tar.gz|install-piano-macos-skill.tar.gz|FD-SHA256.txt|RELEASE-NOTES.md|\
+      piano-recipes.tar.gz|install-piano-macos-skill.tar.gz|FD-SHA256.txt|RELEASE-NOTES.md|HOST-BUNDLES-SHA256SUMS|\
       installer.img|PREBUILT-SHA256SUMS|prebuilt-manifest.json|piano-prebuilt-kernel.tar.zst|piano-prebuilt-kexts.tar.zst|\
       piano-prebuilt-setup.tar.zst|piano-prebuilt-userland.tar.zst) ;;
     install.sh|install.cmd)
       launchers+=("${f##*/}") ;;
+    UniXNU-piano-*-windows.zip|UniXNU-piano-*-macos.zip|UniXNU-piano-*-linux.zip)
+      host_bundles+=("${f##*/}") ;;
     directmetal-*.tar.gz|directinfer-*.tar.gz|directmetal.manifest.json|directinfer.manifest.json)
       previous_packs+=("${f##*/}") ;;
     *) die "unexpected release asset: ${f##*/}" ;;
@@ -134,6 +137,9 @@ fi
   if [ "${#launchers[@]}" -gt 0 ]; then
     echo "| \`install.sh\`, \`install.cmd\` | host preflight launchers (checks fastboot, SHA-256, piano, unlock, slot A) before \`fastboot boot installer.img\` |"
   fi
+  if [ "${#host_bundles[@]}" -gt 0 ]; then
+    echo "| \`UniXNU-piano-*-{windows,macos,linux}.zip\` | all-in-one host starter bundles carrying \`installer.img\`, the OS launcher and pre-cached GitHub dependencies |"
+  fi
   for f in ${packs[@]+"${packs[@]}"}; do echo "| \`$f\` | standalone userland pack or manifest (docs/directmetal-directinfer.md) |"; done
   echo "| \`SHA256SUMS\` | every asset's SHA-256 |"
   echo
@@ -142,7 +148,7 @@ fi
   echo
   sed 's/^/    /' "$A/BUILD-INFO.txt"
 } > "$stage/RELEASE-NOTES.md"
-outputs=(BUILD-SHA256SUMS BUILD-INFO.txt RELEASE-NOTES.md "${binaries[@]}" piano-recipes.tar.gz ${have[@]+"${have[@]}"} ${launchers[@]+"${launchers[@]}"})
+outputs=(BUILD-SHA256SUMS BUILD-INFO.txt RELEASE-NOTES.md "${binaries[@]}" piano-recipes.tar.gz ${have[@]+"${have[@]}"} ${launchers[@]+"${launchers[@]}"} ${host_bundles[@]+"${host_bundles[@]}"})
 if [ "${#packs[@]}" -gt 0 ]; then outputs+=("${packs[@]}"); fi
 for f in FD-SHA256.txt install-piano-macos-skill.tar.gz; do
   if [ -f "$stage/$f" ]; then outputs+=("$f"); else rm -f -- "$A/$f"; fi

@@ -157,6 +157,9 @@ def main():
                         help='folder with pinned stock touch firmware to strip out of uefi.own.bin')
     parser.add_argument('--no-installer', action='store_true', help='check the archives alone, before there is an installer.img')
     parser.add_argument('--enhancement-packs', action='store_true', help='also copy the verified DirectMetal standalone pack')
+    parser.add_argument('--host-bundles', action='store_true',
+                        help='also pack UniXNU-piano-<version>-{windows,macos,linux}.zip bundles')
+    parser.add_argument('--bundles-dir', type=Path, help='output folder for --host-bundles (default: --dist)')
     args = parser.parse_args()
     steps = args.steps or list(STEPS)
     if unknown := [step for step in steps if step not in STEPS]:
@@ -186,6 +189,15 @@ def main():
         print((dist / prebuilt.SUMS_NAME).read_text(), end='')
     if args.enhancement_packs:
         subprocess.run([sys.executable, '-B', FETCH, '--dist', dist], check=True)
+    if args.host_bundles:
+        if args.no_installer:
+            parser.error('--host-bundles requires installer.img (cannot combine with --no-installer)')
+        bundles_out = args.bundles_dir.resolve() if args.bundles_dir else dist
+        cmd = [sys.executable, '-B', REPO / 'tooling/release/pack-host-bundles.py',
+               '--dist', dist, '--output', bundles_out]
+        if args.uefi_sources:
+            cmd += ['--uefi-sources', args.uefi_sources]
+        subprocess.run(cmd, check=True)
 
 
 if __name__ == '__main__':

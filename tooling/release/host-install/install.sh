@@ -1,16 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Host preflight launcher for Xiaomi Pad 8 Pro (piano) macOS Maintenance Linux.
+# Host preflight launcher, dependency pre-downloader, and USB cache importer
+# for Xiaomi Pad 8 Pro (piano) macOS Maintenance Linux.
 # Checks fastboot, installer.img + SHA-256, Fastboot connection, board/unlock state,
-# and active Slot A before RAM-booting installer.img (`fastboot boot`).
+# and active Slot A before RAM-booting installer.img (`fastboot boot`), then
+# automatically imports ./cache/ into Maintenance Linux over USB if present.
 
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 IMAGE="$SCRIPT_DIR/installer.img"
+CACHE_DIR=""
 SERIAL="${ANDROID_SERIAL:-}"
+USB_PORT="${PIANO_USB_SERIAL_PORT:-}"
 FIX_SLOT_A=0
 SKIP_SHA256=0
+PREFETCH=0
+PREFETCH_APPLE=0
+PREFETCH_ONLY=0
+NO_USB_CACHE=0
 
 print_banner() {
   printf '%s\n' '================================================================'
@@ -27,13 +35,21 @@ usage() {
 选项:
   -s, --serial SERIAL   指定目标 Fastboot 设备序列号（也支持环境变量 ANDROID_SERIAL）
       --image PATH      指定 installer.img 路径（默认：脚本同目录下的 installer.img）
+      --cache-dir DIR   指定本地安装依赖缓存目录（默认：installer.img 同目录下的 cache/）
+      --prefetch        启动前在电脑上预下载并 SHA-256 校验全部 GitHub 依赖包、UEFI 模块及内核缓存到 cache/
+      --prefetch-apple  在电脑上预下载全部安装文件（含约 13.5 GB Apple macOS 系统镜像与解密密钥到 cache/apple/）
+      --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘
+      --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache/ 缓存
+      --usb-port PORT   指定维护环境 USB 串口路径（默认按序列号自动识别）
       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
       --skip-sha256     跳过 PREBUILT-SHA256SUMS 中的 installer.img SHA-256 校验
   -h, --help            显示此帮助信息并退出
 
 说明:
   本脚本仅在本地调用 fastboot 执行启动前检查，并以 `fastboot boot` 方式从内存启动
-  installer.img（不会直接刷写任何分区）。不打印、不上传、不保存任何凭据或私钥。
+  installer.img（不会直接刷写任何分区）。若同目录存在预下载的 cache/ 目录（如整包 zip），
+  启动后会自动通过 USB 将安装依赖包导入平板内存并校验 SHA-256，平板端免配代理即可安装。
+  不打印、不上传、不保存任何凭据或私钥。
 EOF
 }
 
@@ -48,6 +64,16 @@ die() {
 
 to_lower() {
   printf '%s' "$1" | tr 'A-Z' 'a-z'
+}
+
+find_python3() {
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  elif [ -x /usr/bin/python3 ]; then
+    printf '%s\n' '/usr/bin/python3'
+  else
+    printf '%s' ''
+  fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -72,6 +98,44 @@ while [ "$#" -gt 0 ]; do
       [ -n "$IMAGE" ] || die "选项 --image 不能为空。"
       shift
       ;;
+    --cache-dir)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "选项 --cache-dir 需要一个目录路径参数。"
+      CACHE_DIR="$2"
+      shift 2
+      ;;
+    --cache-dir=*)
+      CACHE_DIR="${1#--cache-dir=}"
+      [ -n "$CACHE_DIR" ] || die "选项 --cache-dir 不能为空。"
+      shift
+      ;;
+    --usb-port)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "选项 --usb-port 需要一个串口路径参数。"
+      USB_PORT="$2"
+      shift 2
+      ;;
+    --usb-port=*)
+      USB_PORT="${1#--usb-port=}"
+      [ -n "$USB_PORT" ] || die "选项 --usb-port 不能为空。"
+      shift
+      ;;
+    --prefetch)
+      PREFETCH=1
+      shift
+      ;;
+    --prefetch-apple)
+      PREFETCH=1
+      PREFETCH_APPLE=1
+      shift
+      ;;
+    --prefetch-only)
+      PREFETCH=1
+      PREFETCH_ONLY=1
+      shift
+      ;;
+    --no-usb-cache)
+      NO_USB_CACHE=1
+      shift
+      ;;
     --fix-slot-a)
       FIX_SLOT_A=1
       shift
@@ -94,6 +158,878 @@ done
 
 print_banner
 
+check_installer_image() {
+  [ -f "$IMAGE" ] || die "未找到启动镜像：$IMAGE" \
+                         "请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。"
+
+  IMG_DIR=$(CDPATH= cd -- "$(dirname -- "$IMAGE")" && pwd)
+  IMG_NAME=$(basename -- "$IMAGE")
+  IMAGE="$IMG_DIR/$IMG_NAME"
+  [ -n "$CACHE_DIR" ] || CACHE_DIR="$IMG_DIR/cache"
+  SUMS_FILE="$IMG_DIR/PREBUILT-SHA256SUMS"
+  [ -f "$SUMS_FILE" ] || [ ! -f "$CACHE_DIR/PREBUILT-SHA256SUMS" ] || SUMS_FILE="$CACHE_DIR/PREBUILT-SHA256SUMS"
+
+  if [ "$SKIP_SHA256" -eq 1 ]; then
+    printf '      已按 --skip-sha256 跳过 SHA-256 校验。\n'
+  elif [ -f "$SUMS_FILE" ]; then
+    EXPECTED_HASH=$(awk -v target="installer.img" '
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        if (length(line) >= 67) {
+          h = substr(line, 1, 64)
+          sep = substr(line, 65, 2)
+          f = substr(line, 67)
+          if (h ~ /^[0-9A-Fa-f]+$/ && (sep == "  " || sep == " *") && f == target) {
+            print tolower(h)
+            found = 1
+            exit
+          }
+        }
+      }
+      END { if (!found) exit 1 }
+    ' "$SUMS_FILE") || EXPECTED_HASH=""
+
+    [ -n "$EXPECTED_HASH" ] || die "在 $SUMS_FILE 中未找到 installer.img 的校验记录。" \
+                                   "请重新下载完整的发布包，或仅在确认镜像可信时使用 --skip-sha256。"
+
+    if command -v shasum >/dev/null 2>&1; then
+      ACTUAL_HASH=$(shasum -a 256 "$IMAGE" | awk '{print tolower($1)}')
+    elif command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL_HASH=$(sha256sum "$IMAGE" | awk '{print tolower($1)}')
+    else
+      die "未找到 shasum 或 sha256sum 工具，无法校验 installer.img。" \
+          "请安装 coreutils/perl-Digest-SHA，或仅在确认镜像可信时使用 --skip-sha256。"
+    fi
+
+    if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+      die "installer.img SHA-256 校验失败！" \
+          "期望值：$EXPECTED_HASH" \
+          "实际值：$ACTUAL_HASH" \
+          "镜像可能下载不完整或已损坏，请重新下载发布包中的 installer.img 后重试。"
+    fi
+    printf '      SHA-256 校验通过：%s\n' "$ACTUAL_HASH"
+  else
+    printf '      提示：未在镜像旁找到 PREBUILT-SHA256SUMS，跳过 SHA-256 校验。\n'
+  fi
+}
+
+run_host_prefetch() {
+  PY_BIN=$(find_python3)
+  [ -n "$PY_BIN" ] || die "执行 --prefetch 需要 Python 3（python3）。" \
+                          "macOS: xcode-select --install 或 brew install python" \
+                          "Linux: sudo apt install python3"
+  printf '\n[预下载] 正在电脑上预下载并校验安装依赖至：%s\n' "$CACHE_DIR"
+  PIANO_HOST_IMAGE="$IMAGE" \
+  PIANO_HOST_CACHE="$CACHE_DIR" \
+  PIANO_HOST_APPLE_FULL="$PREFETCH_APPLE" \
+  "$PY_BIN" - <<'PY' || die "预下载安装依赖未完成，请检查电脑网络或代理设置后重试（支持断点续传）。"
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import http.client
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+
+IMAGE = Path(os.environ['PIANO_HOST_IMAGE'])
+CACHE = Path(os.environ['PIANO_HOST_CACHE'])
+APPLE_FULL = os.environ.get('PIANO_HOST_APPLE_FULL') == '1'
+RELEASE_BASE_OVERRIDE = os.environ.get('PIANO_HOST_RELEASE_BASE', '').strip()
+APPLE_MIRROR = os.environ.get('PIANO_HOST_APPLE_MIRROR', '').strip()
+
+PAGE = 4096
+READ_CHUNK = 256 << 10
+RANGE_CHUNK = 32 << 20
+GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
+GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+ARCHIVE_NAMES = (
+    'piano-prebuilt-kernel.tar.zst',
+    'piano-prebuilt-kexts.tar.zst',
+    'piano-prebuilt-setup.tar.zst',
+    'piano-prebuilt-userland.tar.zst',
+)
+UPDATE_APPLE = ('KernelCache', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')
+FULL_APPLE = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS',
+              'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache', 'KernelCache')
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def parse_sums(text):
+    out = {}
+    for line in text.splitlines():
+        m = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](\S+)', line.strip())
+        if m:
+            out[m.group(2)] = m.group(1).lower()
+    return out
+
+
+def cpio_files(data):
+    files, at = {}, 0
+    while at + 110 <= len(data) and data[at:at + 6] == b'070701':
+        fields = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+        mode, fsize, nsize = fields[1], fields[6], fields[11]
+        name = data[at + 110:at + 110 + nsize - 1].decode('utf-8', 'replace')
+        start = (at + 110 + nsize + 3) & ~3
+        if name == 'TRAILER!!!':
+            break
+        if (mode & 0o170000) == 0o100000:
+            files[name] = data[start:start + fsize]
+        at = (start + fsize + 3) & ~3
+    return files
+
+
+def read_embedded(image_path):
+    raw = image_path.read_bytes()
+    if len(raw) < PAGE or raw[:8] != b'ANDROID!' or struct.unpack_from('<I', raw, 40)[0] != 2:
+        raise RuntimeError('installer.img 不是有效的 Android v2 启动镜像')
+    ksize = struct.unpack_from('<I', raw, 8)[0]
+    rsize = struct.unpack_from('<I', raw, 16)[0]
+    roff = PAGE + (-(-ksize // PAGE) * PAGE)
+    ramdisk = raw[roff:roff + rsize]
+    embedded = cpio_files(lzma.decompress(ramdisk))
+    release = json.loads(embedded['opt/piano/release.json'].decode('utf-8'))
+    sums = parse_sums(embedded['opt/piano/prebuilt.sha256'].decode('utf-8'))
+    pins = json.loads(embedded['opt/piano/src/tooling/repro/pins.json'].decode('utf-8')) \
+        if 'opt/piano/src/tooling/repro/pins.json' in embedded else None
+    feeds_text = embedded['opt/piano/src/feeds.toml'].decode('utf-8') \
+        if 'opt/piano/src/feeds.toml' in embedded else ''
+    return release, sums, pins, feeds_text
+
+
+def mirror_urls(url):
+    text = str(url)
+    if not text.startswith(GITHUB_PREFIXES):
+        return [text]
+    return [text, *(f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS)]
+
+
+def has_env_proxy():
+    return any(os.environ.get(k, '').strip() for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY'))
+
+
+def download_checked(url, dest, expected_sha, expected_size=None):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        if (expected_size is None or dest.stat().st_size == expected_size) and sha256_file(dest) == expected_sha:
+            return dest
+        dest.unlink(missing_ok=True)
+    part = dest.with_name(dest.name + '.part')
+    if not re.match(r'^https?://', str(url)):
+        src = Path(url)
+        shutil.copyfile(src, part)
+        if sha256_file(part) != expected_sha:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f'{dest.name}: SHA-256 校验失败')
+        os.replace(part, dest)
+        return dest
+    last_err = None
+    for idx, cand in enumerate(mirror_urls(url)):
+        opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  if (idx > 0 and has_env_proxy()) else urllib.request.build_opener())
+        for attempt in range(1, 4):
+            try:
+                at = part.stat().st_size if part.is_file() else 0
+                hdrs = {'User-Agent': 'piano-host-prefetch/1.2'}
+                if at > 0:
+                    hdrs['Range'] = f'bytes={at}-'
+                with opener.open(urllib.request.Request(cand, headers=hdrs), timeout=45) as resp:
+                    mode = 'ab' if (at > 0 and getattr(resp, 'status', 200) == 206) else 'wb'
+                    with open(part, mode) as out:
+                        while True:
+                            blk = resp.read(READ_CHUNK)
+                            if not blk:
+                                break
+                            out.write(blk)
+                if (expected_size is not None and part.stat().st_size != expected_size) or sha256_file(part) != expected_sha:
+                    part.unlink(missing_ok=True)
+                    raise ValueError(f'{dest.name}: SHA-256 不匹配')
+                os.replace(part, dest)
+                return dest
+            except (OSError, http.client.HTTPException, ValueError) as err:
+                last_err = err
+                if isinstance(err, urllib.error.HTTPError) and err.code == 416:
+                    part.unlink(missing_ok=True)
+                    continue
+                if isinstance(err, urllib.error.HTTPError) and err.code == 404 and idx == 0:
+                    raise
+                if isinstance(err, ValueError):
+                    break
+                time.sleep(attempt)
+    raise RuntimeError(f'{dest.name}: 下载失败 ({last_err})')
+
+
+def read_uefi_rows(setup_zst, manifest_path=None):
+    if manifest_path is not None and Path(manifest_path).is_file():
+        try:
+            manifest = json.loads(Path(manifest_path).read_text('utf-8'))
+            if isinstance(manifest.get('remote_uefi'), list):
+                return [(r['url'], r['sha256'], int(r['bytes'])) for r in manifest['remote_uefi']]
+        except Exception:
+            pass
+    recipe = None
+    has_img = False
+    try:
+        from compression import zstd as _py_zstd
+    except ImportError:
+        _py_zstd = None
+    if _py_zstd is not None:
+        import io as _io
+        with tarfile.open(fileobj=_io.BytesIO(_py_zstd.decompress(Path(setup_zst).read_bytes())), mode='r:') as tar:
+            for m in tar.getmembers():
+                if not m.isfile():
+                    continue
+                if m.name == 'setup/uefi.img':
+                    has_img = True
+                elif m.name == 'setup/uefi.recipe.json':
+                    recipe = json.loads(tar.extractfile(m).read().decode('utf-8'))
+    else:
+        zstd_bin = shutil.which('zstd', path=os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin')
+        if zstd_bin:
+            proc = subprocess.Popen([zstd_bin, '-d', '-q', '-c', str(setup_zst)], stdout=subprocess.PIPE)
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+                    for m in tar:
+                        if not m.isfile():
+                            continue
+                        if m.name == 'setup/uefi.img':
+                            has_img = True
+                        elif m.name == 'setup/uefi.recipe.json':
+                            recipe = json.loads(tar.extractfile(m).read().decode('utf-8'))
+            finally:
+                proc.stdout.close()
+                if proc.wait() != 0:
+                    raise RuntimeError('解压 piano-prebuilt-setup.tar.zst 失败')
+        else:
+            tar_bin = '/usr/bin/tar' if Path('/usr/bin/tar').is_file() else (shutil.which('tar') or 'tar')
+            names = {ln.strip() for ln in subprocess.check_output([tar_bin, '-tf', str(setup_zst)], text=True).splitlines()}
+            if 'setup/uefi.img' in names:
+                has_img = True
+            elif 'setup/uefi.recipe.json' in names:
+                raw = subprocess.check_output([tar_bin, '-xOf', str(setup_zst), 'setup/uefi.recipe.json'])
+                recipe = json.loads(raw.decode('utf-8'))
+    if has_img or not recipe:
+        return []
+    out = []
+    for row in recipe.get('files', ()):
+        u = f"{recipe['sources'][row['source']]}/{row['path']}"
+        if not u.startswith('tablet://stock/'):
+            out.append((u, row['sha256'], int(row['bytes'])))
+    return out
+
+
+def parse_pack_feeds(text):
+    packs = []
+    for blk in re.split(r'^\s*\[\[pack\]\]\s*$', text, flags=re.M)[1:]:
+        kv = dict(re.findall(r'^\s*([a-z0-9_]+)\s*=\s*"([^"]+)"', blk, flags=re.M))
+        if {'name', 'archive_url', 'manifest_url', 'pack_sha256', 'manifest_sha256'} <= set(kv):
+            packs.append(kv)
+    return packs
+
+
+def official_apple(url):
+    p = urllib.parse.urlsplit(url)
+    h = p.hostname or ''
+    if p.scheme != 'https' or not (h in ('apple.com', 'cdn-apple.com') or h.endswith(('.apple.com', '.cdn-apple.com'))):
+        raise RuntimeError(f'非 Apple 官方地址: {url}')
+    return url
+
+
+def open_apple(req, timeout=60):
+    if has_env_proxy():
+        try:
+            return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=min(timeout, 12))
+        except OSError:
+            pass
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def apple_range(url, start, end, total):
+    hdrs = {'Accept-Encoding': 'identity', 'User-Agent': 'fetch-inputs/1', 'Range': f'bytes={start}-{end}'}
+    last = None
+    for attempt in range(1, 6):
+        try:
+            with open_apple(urllib.request.Request(official_apple(url), headers=hdrs), timeout=60) as resp:
+                official_apple(resp.geturl())
+                if resp.status != 206:
+                    raise OSError(f'HTTP {resp.status}')
+                data = resp.read()
+                if len(data) != end - start + 1:
+                    raise OSError('short range')
+                return data
+        except (OSError, http.client.HTTPException) as err:
+            last = err
+            time.sleep(min(10, attempt * 2))
+    raise RuntimeError(f'Apple CDN 分段下载失败: {last}')
+
+
+def prefetch_apple(pins, components):
+    ipsw = pins['ipsw']
+    build = ipsw['build']
+    by_comp = {m['component']: m for m in pins['members']}
+    out_dir = CACHE / 'apple' / build
+    out_dir.mkdir(parents=True, exist_ok=True)
+    entries = None
+    for comp in components:
+        pin = by_comp[comp]
+        final = out_dir / pin['file']
+        sidecar = final.with_name(final.name + '.sha256')
+        present = False
+        if final.is_file() and final.stat().st_size == pin['size']:
+            if sidecar.is_file():
+                try:
+                    st = final.stat()
+                    if json.loads(sidecar.read_text()) == {'bytes': st.st_size, 'mtime_ns': st.st_mtime_ns, 'sha256': pin['sha256']}:
+                        present = True
+                except ValueError:
+                    pass
+            if not present and sha256_file(final) == pin['sha256']:
+                st = final.stat()
+                sidecar.write_text(json.dumps({'bytes': st.st_size, 'mtime_ns': st.st_mtime_ns, 'sha256': pin['sha256']}) + '\n')
+                present = True
+        if not present:
+            if APPLE_MIRROR:
+                cand = Path(APPLE_MIRROR) / build / pin['file']
+                if not cand.is_file():
+                    cand = Path(APPLE_MIRROR) / pin['file']
+                download_checked(cand, final, pin['sha256'], pin['size'])
+            else:
+                if entries is None:
+                    req = urllib.request.Request(official_apple(ipsw['url']),
+                                                 headers={'Accept-Encoding': 'identity', 'User-Agent': 'fetch-inputs/1'},
+                                                 method='HEAD')
+                    with open_apple(req, timeout=60) as resp:
+                        size = int(resp.headers['Content-Length'])
+                        ssha = resp.headers.get('x-amz-meta-digest-sha256')
+                    if (size, ssha) != (ipsw['size'], ipsw['server_sha256']):
+                        raise RuntimeError('Apple CDN IPSW 元数据与固定校验值不一致')
+                    tail = apple_range(ipsw['url'], max(0, size - (1 << 16) - 22), size - 1, size)
+                    at = tail.rfind(b'PK\x05\x06')
+                    cnt, cdsz, cdoff = struct.unpack_from('<HII', tail, at + 10)
+                    if cnt == 0xffff or cdsz == 0xffffffff or cdoff == 0xffffffff:
+                        loc = tail.rfind(b'PK\x06\x07', 0, at)
+                        rec_at, = struct.unpack_from('<Q', tail, loc + 8)
+                        rec = apple_range(ipsw['url'], rec_at, rec_at + 55, size)
+                        cnt, cdsz, cdoff = struct.unpack_from('<QQQ', rec, 32)
+                    cd = apple_range(ipsw['url'], cdoff, cdoff + cdsz - 1, size)
+                    entries, pos = {}, 0
+                    while pos < len(cd):
+                        mth, crc, csz, usz = struct.unpack_from('<H4xIII', cd, pos + 10)
+                        nl, el, cl = struct.unpack_from('<HHH', cd, pos + 28)
+                        off, = struct.unpack_from('<I', cd, pos + 42)
+                        nm = cd[pos + 46:pos + 46 + nl].decode('utf-8')
+                        ex, e = cd[pos + 46 + nl:pos + 46 + nl + el], 0
+                        while e + 4 <= len(ex):
+                            tg, ln = struct.unpack_from('<HH', ex, e)
+                            if tg == 1:
+                                vs = list(struct.unpack_from('<' + 'Q' * (ln // 8), ex, e + 4))
+                                if usz == 0xffffffff:
+                                    usz = vs.pop(0)
+                                if csz == 0xffffffff:
+                                    csz = vs.pop(0)
+                                if off == 0xffffffff:
+                                    off = vs.pop(0)
+                            e += 4 + ln
+                        entries[nm] = {'header': off, 'method': mth, 'compressed': csz, 'bytes': usz, 'crc32': f'{crc:08x}'}
+                        pos += 46 + nl + el + cl
+                ent = entries[pin['path']]
+                lh = apple_range(ipsw['url'], ent['header'], ent['header'] + 29, ipsw['size'])
+                nl, el = struct.unpack_from('<HH', lh, 26)
+                dstart = ent['header'] + 30 + nl + el
+                total = ent['compressed']
+                part = out_dir / (pin['file'] + '.part')
+                st_path = out_dir / (pin['file'] + '.part.json')
+                st_obj = json.loads(st_path.read_text()) if (part.is_file() and st_path.is_file()) else {}
+                if st_obj.get('path') != pin['path'] or st_obj.get('bytes') != total or st_obj.get('chunk') != RANGE_CHUNK:
+                    st_obj = {}
+                chunks = (total + RANGE_CHUNK - 1) // RANGE_CHUNK
+                done = set(st_obj.get('done', ()))
+                missing = [i for i in range(chunks) if i not in done]
+                print(f'      正在下载 Apple {comp} ({pin["file"]}, {total >> 20} MiB)...', flush=True)
+                lock, errs, q = threading.Lock(), [], list(missing)
+                fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
+
+                def save_st():
+                    tmp = st_path.with_name(st_path.name + '.new')
+                    tmp.write_text(json.dumps({'path': pin['path'], 'chunk': RANGE_CHUNK, 'bytes': total, 'done': sorted(done)}))
+                    os.replace(tmp, st_path)
+
+                def work():
+                    while not errs:
+                        with lock:
+                            if not q:
+                                return
+                            idx = q.pop(0)
+                        first = idx * RANGE_CHUNK
+                        ln = min(RANGE_CHUNK, total - first)
+                        try:
+                            b = apple_range(ipsw['url'], dstart + first, dstart + first + ln - 1, ipsw['size'])
+                            os.pwrite(fd, b, first)
+                            with lock:
+                                done.add(idx)
+                                save_st()
+                        except Exception as exc:  # noqa: BLE001
+                            errs.append(exc)
+                            return
+
+                try:
+                    os.ftruncate(fd, total)
+                    save_st()
+                    ts = [threading.Thread(target=work, daemon=True) for _ in range(max(1, min(6, len(missing) or 1)))]
+                    for t in ts:
+                        t.start()
+                    for t in ts:
+                        t.join()
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if errs or len(done) != chunks:
+                    raise RuntimeError(f'{pin["file"]} 下载中断，再次运行可断点续传')
+                crc, sha, sz = 0, hashlib.sha256(), 0
+                if ent['method'] == 8:
+                    inf = final.with_name(final.name + '.inflate')
+                    eng = zlib.decompressobj(-15)
+                    with open(part, 'rb') as s, open(inf, 'wb') as d:
+                        while True:
+                            blk = s.read(16 << 20)
+                            if not blk:
+                                break
+                            dec = eng.decompress(blk)
+                            crc, sz = zlib.crc32(dec, crc), sz + len(dec)
+                            sha.update(dec)
+                            d.write(dec)
+                        dec = eng.flush()
+                        crc, sz = zlib.crc32(dec, crc), sz + len(dec)
+                        sha.update(dec)
+                        d.write(dec)
+                    cpath = inf
+                else:
+                    cpath = part
+                    with open(part, 'rb') as s:
+                        while True:
+                            blk = s.read(16 << 20)
+                            if not blk:
+                                break
+                            crc, sz = zlib.crc32(blk, crc), sz + len(blk)
+                            sha.update(blk)
+                if sz != pin['size'] or f'{crc:08x}' != pin['crc32'] or sha.hexdigest() != pin['sha256']:
+                    for p in {part, cpath, st_path}:
+                        Path(p).unlink(missing_ok=True)
+                    raise RuntimeError(f'{pin["file"]} SHA-256 或 CRC-32 校验失败')
+                os.replace(cpath, final)
+                part.unlink(missing_ok=True)
+                st_path.unlink(missing_ok=True)
+            st = final.stat()
+            sidecar.write_text(json.dumps({'bytes': st.st_size, 'mtime_ns': st.st_mtime_ns, 'sha256': pin['sha256']}) + '\n')
+
+        if pin['file'].endswith('.aea'):
+            kdir = out_dir / 'keys'
+            kdir.mkdir(exist_ok=True)
+            kpem = kdir / (pin['file'] + '.fcs.pem')
+            if not kpem.is_file():
+                if APPLE_MIRROR:
+                    for c in (Path(APPLE_MIRROR) / build / 'keys' / kpem.name, Path(APPLE_MIRROR) / 'keys' / kpem.name):
+                        if c.is_file():
+                            shutil.copyfile(c, kpem)
+                            break
+                if not kpem.is_file():
+                    with open(final, 'rb') as f:
+                        mg, _pf, msz = struct.unpack('<4sII', f.read(12))
+                        auth = f.read(msz)
+                    at, vals = 0, {}
+                    while at < len(auth):
+                        ln, = struct.unpack_from('<I', auth, at)
+                        k, _, v = auth[at + 4:at + ln].partition(b'\0')
+                        vals[k.decode('utf-8', 'replace')] = v
+                        at += ln
+                    kurl = official_apple(vals['com.apple.wkms.fcs-key-url'].decode('utf-8'))
+                    with open_apple(urllib.request.Request(kurl, headers={'Accept-Encoding': 'identity'}), timeout=60) as r:
+                        pem = r.read(1 << 16)
+                    kpem.write_bytes(pem)
+
+
+release, sums, pins, feeds_text = read_embedded(IMAGE)
+CACHE.mkdir(parents=True, exist_ok=True)
+base = RELEASE_BASE_OVERRIDE or release['assets']
+is_local = not re.match(r'^https?://', str(base))
+
+for name in ('prebuilt-manifest.json', *ARCHIVE_NAMES):
+    want = sums[name]
+    src = (Path(base) / name) if is_local else f'{base.rstrip("/")}/{name}'
+    print(f'      校验/下载 {name}...', flush=True)
+    download_checked(src, CACHE / name, want)
+
+sums_lines = [f'{sums[n]}  {n}\n' for n in sorted(sums)] + [f'{sha256_file(IMAGE)}  installer.img\n']
+(CACHE / 'PREBUILT-SHA256SUMS').write_text(''.join(sums_lines), encoding='utf-8')
+
+uefi_rows = read_uefi_rows(CACHE / 'piano-prebuilt-setup.tar.zst', CACHE / 'prebuilt-manifest.json')
+unique_uefi = {}
+for row in uefi_rows:
+    unique_uefi.setdefault(row[1], row)
+if unique_uefi:
+    (CACHE / 'uefi').mkdir(exist_ok=True)
+    print(f'      校验/下载 {len(unique_uefi)} 个 UEFI 固件组件...', flush=True)
+
+    def get_uefi(row):
+        u, d, sz = row
+        if is_local and (Path(base) / 'uefi' / d).is_file():
+            u = Path(base) / 'uefi' / d
+        download_checked(u, CACHE / 'uefi' / d, d, sz)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(get_uefi, unique_uefi.values()))
+
+if feeds_text and not is_local:
+    for pack in parse_pack_feeds(feeds_text):
+        m_name = f"{pack['name']}.manifest.json"
+        a_name = Path(urllib.parse.urlsplit(pack['archive_url']).path).name
+        print(f'      校验/下载增强包 {pack["name"]}...', flush=True)
+        download_checked(pack['manifest_url'], CACHE / m_name, pack['manifest_sha256'])
+        download_checked(pack['archive_url'], CACHE / a_name, pack['pack_sha256'])
+
+if pins:
+    prefetch_apple(pins, FULL_APPLE if APPLE_FULL else UPDATE_APPLE)
+
+cache_records = []
+for p in sorted(CACHE.rglob('*')):
+    if p.is_file() and p.name != 'CACHE-SHA256SUMS' and not p.name.endswith(('.part', '.part.json', '.sha256')):
+        rel = p.relative_to(CACHE).as_posix()
+        cache_records.append(f'{sha256_file(p)}  {rel}\n')
+(CACHE / 'CACHE-SHA256SUMS').write_text(''.join(cache_records), encoding='utf-8')
+print(f'      预下载完成：共校验 {len(cache_records)} 个缓存文件 -> {CACHE}', flush=True)
+PY
+}
+
+run_usb_cache_push() {
+  PY_BIN=$(find_python3)
+  if [ -z "$PY_BIN" ]; then
+    printf '\n[提示] 未检测到 python3，跳过通过 USB 导入本地 cache/（平板仍可连接 Wi-Fi 在线下载）。\n'
+    return 0
+  fi
+  printf '\n[USB 缓存导入] 正在等待平板维护环境就绪并导入本地安装依赖包（请暂勿拔线）...\n'
+  PIANO_HOST_IMAGE="$IMAGE" \
+  PIANO_HOST_CACHE="$CACHE_DIR" \
+  PIANO_HOST_SERIAL="$SELECTED_SERIAL" \
+  PIANO_HOST_PORT="$USB_PORT" \
+  PIANO_USB_WAIT_SECONDS="${PIANO_USB_WAIT_SECONDS:-35}" \
+  "$PY_BIN" - <<'PY'
+import base64
+from collections import deque
+import glob
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import select
+import shlex
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+IMAGE = Path(os.environ['PIANO_HOST_IMAGE'])
+CACHE = Path(os.environ['PIANO_HOST_CACHE'])
+SERIAL_NO = os.environ.get('PIANO_HOST_SERIAL', '').strip()
+EXPLICIT_PORT = os.environ.get('PIANO_HOST_PORT', '').strip()
+WAIT_SECONDS = float(os.environ.get('PIANO_USB_WAIT_SECONDS', '35'))
+REMOTE_RUN = os.environ.get('PIANO_REMOTE_RUN_DIR', '/run').rstrip('/') or '/run'
+MAX_FILE_BYTES = 128 << 20
+HEADROOM_BYTES = 1536 << 20
+CHUNK = 2 << 20
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def parse_sums(path):
+    out = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors='ignore').splitlines():
+        m = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](\S+)', line.strip())
+        if m:
+            out[m.group(2)] = m.group(1).lower()
+    return out
+
+
+def linux_usb_serial(tty_name):
+    try:
+        return Path('/sys/class/tty', tty_name, 'device', '..', 'serial').read_text().strip()
+    except OSError:
+        return None
+
+
+def macos_ports(serial_no):
+    try:
+        out = subprocess.check_output(['/usr/sbin/ioreg', '-alir', '-c', 'IOUSBHostDevice'], stderr=subprocess.DEVNULL)
+        roots = plistlib.loads(out) if out else []
+    except Exception:
+        return set()
+    ports = set()
+    pending = [(r, None) for r in (roots if isinstance(roots, list) else ())]
+    while pending:
+        entry, owner = pending.pop()
+        if 'IOUSBHostDevice' in entry.get('IOObjectInheritance', ()):
+            owner = entry.get('USB Serial Number', entry.get('kUSBSerialNumberString'))
+        if owner == serial_no and 'IOCalloutDevice' in entry:
+            ports.add(entry['IOCalloutDevice'])
+        pending.extend((c, owner) for c in entry.get('IORegistryEntryChildren', ()))
+    return ports
+
+
+def find_ports():
+    if EXPLICIT_PORT:
+        return [EXPLICIT_PORT] if Path(EXPLICIT_PORT).exists() else []
+    linux = [p for p in glob.glob('/dev/ttyACM*') if not SERIAL_NO or linux_usb_serial(Path(p).name) == SERIAL_NO]
+    if linux and Path('/run/udev/control').exists():
+        done = {os.path.realpath(lk) for lk in glob.glob('/dev/serial/by-id/*')}
+        linux = [p for p in linux if p in done]
+    mac = glob.glob('/dev/cu.usbmodem*')
+    if mac and SERIAL_NO:
+        matches = macos_ports(SERIAL_NO)
+        mac = [p for p in mac if p in matches]
+    return [p for p in (linux + mac) if Path(p).exists()]
+
+
+class UsbChannel:
+    def __init__(self, port):
+        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        tty.setraw(self.fd)
+        st = termios.tcgetattr(self.fd)
+        st[4] = st[5] = termios.B115200
+        termios.tcsetattr(self.fd, termios.TCSANOW, st)
+        self.partial = b''
+        self.lines = deque()
+        self.seq = 0
+        self.session = secrets.randbits(32)
+
+    def close(self):
+        os.close(self.fd)
+
+    def write_all(self, data, deadline):
+        view = memoryview(data)
+        while view:
+            rem = max(0.0, deadline - time.monotonic())
+            if not select.select([], [self.fd], [], rem)[1]:
+                raise TimeoutError('USB 写入超时')
+            view = view[os.write(self.fd, view):]
+
+    def read_line(self, deadline):
+        while not self.lines:
+            rem = max(0.0, deadline - time.monotonic())
+            if not select.select([self.fd], [], [], rem)[0]:
+                raise TimeoutError('USB 响应超时')
+            chunk = os.read(self.fd, 1 << 20)
+            if not chunk:
+                raise ConnectionError('USB 连接已断开')
+            *complete, self.partial = (self.partial + chunk).split(b'\n')
+            self.lines.extend(complete)
+        return self.lines.popleft().rstrip(b'\r')
+
+    def settle(self, deadline):
+        tok = f'I{self.session}-0'
+        probe = f'\n{tok} :\n'.encode()
+        self.write_all(probe, deadline)
+        while True:
+            line = self.read_line(deadline)
+            if line == f'END {tok} 0'.encode():
+                return
+            if line.startswith(b'END I'):
+                self.write_all(probe, deadline)
+
+    def run(self, command, data=None, timeout=120):
+        self.seq += 1
+        tok = f'I{self.session}-{self.seq}'
+        deadline = time.monotonic() + timeout
+        if self.seq == 1:
+            self.settle(deadline)
+        self.write_all((tok + ' ' + command + '\n').encode(), deadline)
+        out = bytearray()
+        started = False
+        while True:
+            line = self.read_line(deadline)
+            if line == f'BEGIN {tok}'.encode():
+                started = True
+                continue
+            if not started:
+                continue
+            if data is not None and line == b'READY':
+                self.write_all(data, deadline)
+                data = None
+                continue
+            if line.startswith(f'END {tok} '.encode()):
+                rc = int(line.split()[-1])
+                if rc != 0:
+                    raise RuntimeError(out.decode('utf-8', 'replace').strip() or f'exit {rc}')
+                return out.decode('utf-8', 'replace').strip()
+            out += line + b'\n'
+
+
+known_sums = {}
+known_sums.update(parse_sums(IMAGE.parent / 'PREBUILT-SHA256SUMS'))
+known_sums.update(parse_sums(CACHE / 'PREBUILT-SHA256SUMS'))
+known_sums.update(parse_sums(CACHE / 'CACHE-SHA256SUMS'))
+
+items = []
+large_skipped = []
+if IMAGE.is_file() and IMAGE.stat().st_size <= MAX_FILE_BYTES:
+    img_sha = sha256_file(IMAGE)
+    want_img = known_sums.get('installer.img')
+    if not want_img or want_img == img_sha:
+        items.append((IMAGE, 'installer.img', img_sha, IMAGE.stat().st_size))
+
+for path in sorted(CACHE.rglob('*')):
+    if not path.is_file() or path.is_symlink():
+        continue
+    if path.name.endswith(('.part', '.part.json', '.NEW', '.tmp')):
+        continue
+    rel = path.relative_to(CACHE).as_posix()
+    if rel == 'installer.img' and any(r == 'installer.img' for _, r, _, _ in items):
+        continue
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        large_skipped.append((rel, size))
+        continue
+    actual = sha256_file(path)
+    expected = known_sums.get(rel) or known_sums.get(path.name)
+    if rel.startswith('uefi/') and re.fullmatch(r'[0-9a-f]{64}', path.name):
+        expected = path.name
+    if expected and actual != expected:
+        print(f'      [警告] 跳过本地校验不匹配的文件: cache/{rel}', flush=True)
+        continue
+    items.append((path, rel, actual, size))
+
+if not items:
+    sys.exit(0)
+
+deadline = time.monotonic() + WAIT_SECONDS
+port = None
+while time.monotonic() < deadline:
+    ports = find_ports()
+    if len(ports) == 1:
+        port = ports[0]
+        break
+    time.sleep(1.0)
+
+if not port:
+    print('      [提示] 未在超时时间内检测到维护环境 USB 通道，已跳过电脑缓存导入；平板可连接 Wi-Fi 继续安装。', flush=True)
+    sys.exit(0)
+
+chan = UsbChannel(port)
+try:
+    q_run = shlex.quote(REMOTE_RUN)
+    q_cache = shlex.quote(f'{REMOTE_RUN}/piano/cache')
+    sha_cmd = '(command -v sha256sum >/dev/null 2>&1 && sha256sum "$1" || shasum -a 256 "$1") | cut -d" " -f1'
+    free_raw = chan.run(f"mkdir -p {q_cache} && df -Pk {q_run} | awk 'NR==2 {{print $4}}'")
+    try:
+        free_bytes = int(free_raw.strip().splitlines()[-1]) * 1024
+    except (ValueError, IndexError):
+        free_bytes = 4 << 30
+    budget = max(256 << 20, free_bytes - HEADROOM_BYTES)
+    total_bytes = sum(sz for *_, sz in items)
+    if total_bytes > budget:
+        trimmed, acc = [], 0
+        for row in items:
+            if acc + row[3] <= budget:
+                trimmed.append(row)
+                acc += row[3]
+        items = trimmed
+        total_bytes = acc
+
+    sent_bytes = 0
+    for src, rel, sha, size in items:
+        remote_final = f'{REMOTE_RUN}/piano/cache/{rel}'
+        remote_part = f'{remote_final}.part'
+        parent = str(Path(remote_final).parent)
+        have = chan.run(
+            f'mkdir -p {shlex.quote(parent)}; '
+            f'if [ -f {shlex.quote(remote_final)} ]; then sh -c {shlex.quote(sha_cmd)} -- {shlex.quote(remote_final)}; fi'
+        )
+        if have.strip() == sha:
+            sent_bytes += size
+            continue
+        chan.run(f': > {shlex.quote(remote_part)}')
+        with open(src, 'rb') as stream:
+            while True:
+                chunk = stream.read(CHUNK)
+                if not chunk:
+                    break
+                payload = base64.b64encode(chunk) + b'\n'
+                chan.run(
+                    f"printf 'READY\\n'; head -n 1 | (base64 -d 2>/dev/null || base64 -D) >> {shlex.quote(remote_part)}",
+                    data=payload,
+                )
+                sent_bytes += len(chunk)
+        got = chan.run(f'sh -c {shlex.quote(sha_cmd)} -- {shlex.quote(remote_part)}').strip()
+        if got != sha:
+            chan.run(f'rm -f {shlex.quote(remote_part)}')
+            raise RuntimeError(f'{rel}: 平板端 SHA-256 校验失败 ({got} != {sha})')
+        chan.run(f'mv -f {shlex.quote(remote_part)} {shlex.quote(remote_final)}')
+        pct = sent_bytes * 100 // max(1, total_bytes)
+        print(f'      已导入 [{pct:3d}%] {rel} ({size >> 10} KiB)', flush=True)
+
+    q_ready = shlex.quote(f'{REMOTE_RUN}/piano/cache/CACHE-READY')
+    q_host = shlex.quote(f'{REMOTE_RUN}/installer-host')
+    q_done = shlex.quote(f'{REMOTE_RUN}/piano/host-cache-done')
+    chan.run(
+        f"printf 'ok\\n' >{q_ready}; "
+        f"(sleep 0.2; rm -f {q_host}; : >{q_done}) >/dev/null 2>&1 &"
+    )
+finally:
+    chan.close()
+
+print(f'      [完成] 已通过 USB 导入 {len(items)} 个安装依赖文件（{total_bytes >> 20} MiB，100% SHA-256 校验通过）！', flush=True)
+if large_skipped:
+    print('      [提示] cache/apple/ 中的超大系统镜像（>128 MiB）未写入平板内存；如需全离线全新安装，可将整个目录拷入 USB-C 闪存盘插到平板上自动读取。', flush=True)
+PY
+  if [ "$?" -ne 0 ]; then
+    printf '      [提示] USB 缓存导入中断，平板仍可通过 Wi-Fi 在线完成下载。\n'
+  fi
+}
+
+if [ "$PREFETCH_ONLY" -eq 1 ]; then
+  printf '\n[1/2] 检查 installer.img 与 SHA-256 校验...\n'
+  check_installer_image
+  printf '\n[2/2] 预下载并校验安装依赖包...\n'
+  run_host_prefetch
+  printf '\n[完成] 安装依赖包已准备就绪：%s\n' "$CACHE_DIR"
+  exit 0
+fi
+
 # [1/5] fastboot check
 printf '\n[1/5] 检查 fastboot 工具...\n'
 FASTBOOT=""
@@ -111,56 +1047,10 @@ printf '      已找到：%s\n' "$FASTBOOT"
 
 # [2/5] installer.img & SHA-256 check
 printf '\n[2/5] 检查 installer.img 与 SHA-256 校验...\n'
-[ -f "$IMAGE" ] || die "未找到启动镜像：$IMAGE" \
-                       "请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。"
+check_installer_image
 
-IMG_DIR=$(CDPATH= cd -- "$(dirname -- "$IMAGE")" && pwd)
-IMG_NAME=$(basename -- "$IMAGE")
-IMAGE="$IMG_DIR/$IMG_NAME"
-SUMS_FILE="$IMG_DIR/PREBUILT-SHA256SUMS"
-
-if [ "$SKIP_SHA256" -eq 1 ]; then
-  printf '      已按 --skip-sha256 跳过 SHA-256 校验。\n'
-elif [ -f "$SUMS_FILE" ]; then
-  EXPECTED_HASH=$(awk -v target="installer.img" '
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      if (length(line) >= 67) {
-        h = substr(line, 1, 64)
-        sep = substr(line, 65, 2)
-        f = substr(line, 67)
-        if (h ~ /^[0-9A-Fa-f]+$/ && (sep == "  " || sep == " *") && f == target) {
-          print tolower(h)
-          found = 1
-          exit
-        }
-      }
-    }
-    END { if (!found) exit 1 }
-  ' "$SUMS_FILE") || EXPECTED_HASH=""
-
-  [ -n "$EXPECTED_HASH" ] || die "在 $SUMS_FILE 中未找到 installer.img 的校验记录。" \
-                                 "请重新下载完整的发布包，或仅在确认镜像可信时使用 --skip-sha256。"
-
-  if command -v shasum >/dev/null 2>&1; then
-    ACTUAL_HASH=$(shasum -a 256 "$IMAGE" | awk '{print tolower($1)}')
-  elif command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_HASH=$(sha256sum "$IMAGE" | awk '{print tolower($1)}')
-  else
-    die "未找到 shasum 或 sha256sum 工具，无法校验 installer.img。" \
-        "请安装 coreutils/perl-Digest-SHA，或仅在确认镜像可信时使用 --skip-sha256。"
-  fi
-
-  if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
-    die "installer.img SHA-256 校验失败！" \
-        "期望值：$EXPECTED_HASH" \
-        "实际值：$ACTUAL_HASH" \
-        "镜像可能下载不完整或已损坏，请重新下载发布包中的 installer.img 后重试。"
-  fi
-  printf '      SHA-256 校验通过：%s\n' "$ACTUAL_HASH"
-else
-  printf '      提示：未在镜像旁找到 PREBUILT-SHA256SUMS，跳过 SHA-256 校验。\n'
+if [ "$PREFETCH" -eq 1 ]; then
+  run_host_prefetch
 fi
 
 # [3/5] Connected Fastboot device check
@@ -302,5 +1192,8 @@ printf -- '----------------------------------------------------------------\n'
 fb boot "$IMAGE" || die "fastboot boot 失败，请检查 USB 连接与平板屏幕状态后重试。"
 
 printf '\n[完成] installer.img 已发送至平板。\n'
+if [ "$NO_USB_CACHE" -eq 0 ] && [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" -maxdepth 3 -type f 2>/dev/null | head -n 1)" ]; then
+  run_usb_cache_push
+fi
 printf '       维护环境仅在内存中启动，不改写分区；平板亮屏进入触屏向导后即可\n'
 printf '       在平板上完成后续安装或更新（可保留数据线充电或拔线）。\n'

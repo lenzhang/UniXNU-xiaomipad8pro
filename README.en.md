@@ -5,7 +5,7 @@
 **Native macOS 27.3 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
 [Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.1.0](https://img.shields.io/badge/UniXNU--piano-v1.1.0-0071e3)](docs/release-notes/v1.1.0.en.md)
+[![v1.2.0](https://img.shields.io/badge/UniXNU--piano-v1.2.0-0071e3)](docs/release-notes/v1.2.0.en.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -25,8 +25,8 @@ Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached 
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.1.0 · December 30, 2026 · Official release**<br>
-> Targeting **macOS 27.3.1 (26C91)**. Expanded for retail units: supports HyperOS **`os4.0.5` and `os3.0.303`**, 64-entry factory GPT layouts (256 GB / 512 GB / 1 TB), Android Virtual A/B (`_b` slot) firmware resolution, and 5-tier automatic `boot_a` recovery (including Android-free macOS-only boot); direct Apple CDN downloads and SHA-256-verified domestic GitHub mirror fallbacks without requiring a proxy, upfront prefetching, live 1-second ETA countdown, hardware Volume/Power button + USB mouse navigation, and an on-screen `View log` dialog; default Y-axis touch calibration across both BOE and CSOT panels, multi-display touch binding & clamshell touch sleep, persistent static default wallpaper, unified frosted Apple-style `TouchBoard` across `loginwindow`, Lock Screen and desktop (with landscape split-thumb mode) + Power+VolDown screenshot, and out-of-the-box Camera extension & Hexagon CDSP Core ML (Live Text, Subject Lift). Tablets on `v1.0.0` / `v1.0.0-rc` can upgrade wirelessly without a PC via **`Piano Monitor → 安装与更新`** (`v0.2.x` users: back up and choose **Reinstall macOS** once). [v1.1.0 release notes](docs/release-notes/v1.1.0.en.md)
+> **v1.2.0 · December 30, 2026 · Official release**<br>
+> Targeting **macOS 27.3.1 (26C91)**. Introduces **per-OS all-in-one `.zip` bundles for Windows, macOS and Linux** (pre-packaging all GitHub prebuilt archives and UEFI modules and pushing them over USB so the tablet never needs GitHub access and only pulls macOS from Apple's official CDN), **1-click single-flow offline OTA from `v1.2.0` onwards** (pre-downloading verified packages into the hidden `ESP` partition inside running macOS, updating the resident installer in place, upgrading offline in one reboot, and deleting temporary archives immediately afterwards), and **smart `Shared` partition reclamation** (fresh installs no longer allocate an unwanted `Shared` partition; upgrades automatically delete and merge empty `<= 8 GB` `v1.0.0` `Shared` partitions back into OS storage while preserving custom `> 8 GB` or user-populated `Shared` volumes intact, with an explicit toggle on the confirmation screen). [v1.2.0 release notes](docs/release-notes/v1.2.0.en.md)
 
 ## Quick install
 
@@ -36,16 +36,18 @@ Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached 
 > Earlier disk installs were tested only on the two reference configurations. This experimental build can leave the tablet unbootable.
 > [What to back up](docs/FAQ.en.md#backups) · [Recovery](docs/INSTALL.en.md#recover)
 
-1. **Check the hardware and files.** Use an unlocked `piano` with a working stock slot A, a USB-C data cable,
-   reliable power, internet Wi-Fi and a computer with Android Platform-Tools. No Mac or Xcode is needed for this route.
-   Use a [project release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases) that includes the
-   [complete maintenance set](docs/maintenance-release.md). Verify `installer.img` against that release’s trusted `SHA256SUMS`.
-2. **Start the installer in RAM.** Hold power and volume down to enter bootloader fastboot. Connect only the intended
-   tablet and run this from the directory containing the image.
+1. **Download the OS-specific bundle.** Use an unlocked `piano` with a working stock slot A. From [GitHub Releases](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases), download the all-in-one bundle for your computer:
+   - Windows: `UniXNU-piano-<version>-windows.zip` (`install.cmd`, `installer.img` and pre-packaged `cache/`)
+   - macOS: `UniXNU-piano-<version>-macos.zip` (`install.sh`, `installer.img` and pre-packaged `cache/`)
+   - Linux: `UniXNU-piano-<version>-linux.zip` (`install.sh`, udev rules, `installer.img` and pre-packaged `cache/`)
+   Each `.zip` pre-packages every GitHub release archive and pinned UEFI module so the tablet only pulls Apple's OS payload directly from Apple's official CDN (or run `./install.sh --prefetch-apple` beforehand to cache Apple's payload onto a USB drive as well).
+2. **Run preflight and start the installer in RAM.** Hold power and volume down to enter bootloader fastboot, connect the tablet over USB and run from the extracted folder:
 
    ```sh
-   fastboot boot installer.img
+   ./install.sh          # On Windows, run install.cmd
    ```
+
+   The launcher verifies `installer.img`'s SHA-256, board model, unlock state and active slot A, boots Maintenance Linux in RAM, and automatically imports `./cache/` into tablet RAM over USB ("Cache imported · Safe to unplug").
 
 3. **Continue on the touchscreen.** Choose **Clean install**, the layout and sizes, region, administrator account and Wi-Fi.
    Select **Android + macOS** for dual boot. An Ubuntu layout reserves space for a separate Linux installation.
@@ -59,14 +61,21 @@ Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached 
 
 ### Full system update on the tablet
 
-Back up first. In the boot picker open **Install and update** (under **Tools** as **Maintenance Linux** on some menus).
-The installer runs from the EFI system partition (ESP). Join Wi-Fi, choose **Check for update**, review the version
-and select **Update to …**. If the installer updates itself first, reopen **Install and update** after it restarts.
+### Installation and upgrade modes at a glance
+
+Back up important files first. Updates preserve your macOS user accounts, apps and device identity, and **upgrades never create any new partition**:
+
+| Scenario | Recommended method | Flow & experience | `Shared` partition handling |
+| --- | --- | --- | --- |
+| **Clean install / Reinstall macOS** | Download `UniXNU-piano-1.2.0-{windows,macos,linux}.zip` for your PC and run `install.cmd` / `./install.sh` | All GitHub archives & UEFI modules are pre-packaged in the `.zip` and imported over USB; the tablet only pulls macOS from Apple's CDN with zero proxy needed | Fresh installs **do not create** `Shared` by default (100% of storage goes to your OS layout) |
+| **Upgrade `v1.0.0` / `v1.1.0` → `v1.2.0` (Route A: Tablet Wireless OTA)** | Click **`Piano Monitor → 安装与更新`** → join Wi-Fi → **Check for update** (zero-proxy mirror discovery built in) | Because `1.0/1.1` still runs the older resident updater, wireless OTA takes **2 enters**: Pass 1 updates ESP's installer to `1.2.0` (rebooting back to your old desktop after Pass 1 is expected); enter a 2nd time and tap **Update to 1.2.0** | Empty `<= 8 GB` `v1.0.0` `Shared` defaults to **non-destructive delete & merge into OS storage**; custom `> 8 GB` `Shared` or any `Shared` containing user files **defaults to Kept** (toggleable on Confirm) |
+| **Upgrade `v1.0.0` / `v1.1.0` → `v1.2.0` (Route B: PC USB `.zip`)** | Boot tablet to Fastboot, run `v1.2.0` `.zip` launcher on PC, then tap **Update to 1.2.0** on tablet | PC pushes all GitHub dependencies over USB in seconds; **completes in 1 single pass** | Same smart default as above, with an explicit Keep / Merge toggle on the Confirm screen |
+| **Future Wireless OTA from `v1.2.0` onwards** | Click **`Piano Monitor → 安装与更新`** (or `sudo piano-update stage-system --restart`) | **True 1-click single flow**: macOS pre-downloads verified packages into hidden `ESP` and updates ESP's installer in place, reboots once to upgrade 100% offline without Wi-Fi prompt, and deletes temporary packages automatically | No unwanted Desktop drive icons; any intentionally kept `Shared` volume stays untouched |
 
 | Operation | Effect on your files |
 | --- | --- |
-| Update | Designed to keep user data and identity while replacing the kernel, boot files and managed programs. |
-| Reinstall macOS | Erases macOS accounts and files. Other systems and Shared stay in place. |
+| Update | Designed to keep user data and identity while replacing the kernel, boot files and managed programs (temporary packages are deleted automatically after completion). |
+| Reinstall macOS | Erases macOS accounts and files. Other systems and existing partitions stay in place. |
 | Restore Android | Removes macOS, restores the stock layout and erases user data. |
 
 The [maintenance installer](docs/maintenance-release.md) keeps **no previous macOS for rollback**.

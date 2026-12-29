@@ -5,7 +5,7 @@
 **在小米平板 8 Pro 上原生运行 macOS 27.3 · 骁龙 8 至尊版（SM8750）**<br>
 [项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.1.0](https://img.shields.io/badge/UniXNU--piano-v1.1.0-0071e3)](docs/release-notes/v1.1.0.md)
+[![v1.2.0](https://img.shields.io/badge/UniXNU--piano-v1.2.0-0071e3)](docs/release-notes/v1.2.0.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -24,8 +24,8 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.1.0 · 2026 年 12 月 30 日 · 正式版**<br>
-> 基于 **macOS 27.3.1 (26C91)**。面向零售量产机型全面升级：兼容澎湃 **`os4.0.5` 与 `os3.0.303`**、全容量 64 项原厂 GPT、Android OTA 双槽（`_b`）与五层 `boot_a` 自动自愈（含无 Android 纯 macOS 引导）；国内网络免代理直连 Apple 官方 CDN 并内置 SHA-256 校验 GitHub 加速源回退、前置统一预下载、每秒实时倒计时、物理按键/鼠标操作与报错页屏幕查看日志；全面修复京东方（BOE）/华星（CSOT）触控校准与外接显示器扩展桌面触控绑定，锁死默认静态壁纸，登录/锁屏/桌面统一苹果毛玻璃软键盘 `TouchBoard`（含横屏双拇指分体模式）与电源+音量下截屏，相机扩展与 Hexagon CDSP Core ML（实况文本、主体抠图）全部开箱即用。已安装 `v1.0.0` / `v1.0.0-rc` 的平板可直接点菜单栏 **`Piano Monitor → 安装与更新`** 免电脑无线升级（`v0.2.x` 用户请先备份并选「重装 macOS」）。[v1.1.0 正式版发布说明](docs/release-notes/v1.1.0.md)
+> **v1.2.0 · 2026 年 12 月 30 日 · 正式版**<br>
+> 基于 **macOS 27.3.1 (26C91)**。推出 **Windows / macOS / Linux 全平台开箱即用离线依赖一键包 `.zip`**（内置全部 GitHub 预编译包与 UEFI 固件组件并通过 USB 秒级直传平板，彻底告别 GitHub 网络卡顿，平板仅需直连国内 Apple 官方 CDN）、**`v1.2.0+` 单流程免连 Wi-Fi 一键无线升级**（在当前 macOS 后台将升级包预下载进隐藏 `ESP` 分区并原地更新维护环境，一次重启离线完成，用完即删暂存包），以及**智能清理/合并桌面多余 `Shared` 分区**（全新安装默认不再创建多余 `Shared` 分区；旧版升级时对默认的 4 GB 空 `Shared` 分区自动无损删除并合并回系统盘，对大于 8 GB 的自定义大容量 `Shared` 或存有个人文件的分区默认完整保留，也可在确认界面手动切换）。[v1.2.0 正式版发布说明](docs/release-notes/v1.2.0.md)
 
 ## 快速安装
 
@@ -34,14 +34,18 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 > **即使保留 HyperOS 启动项，也会清除包括 Android 在内的全部用户数据**。此前仅在两种参考配置上做过写盘安装测试。
 > 实验版本可能导致平板无法启动。[备份清单](docs/FAQ.md#备份) · [恢复步骤](docs/INSTALL.md#恢复)
 
-1. **核对机型和文件。** 确认平板为已解锁的 `piano`，原厂系统能从 A 槽正常启动。准备 USB-C 数据线、稳定电源、可上网的 Wi-Fi
-   和装有 Android Platform-Tools 的电脑。这条安装路线无需 Mac 或 Xcode。选择带有[完整维护包](docs/maintenance-release.md)的
-   [项目发布版](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases)，用该版本可信的 `SHA256SUMS` 核对 `installer.img`。
-2. **从内存启动安装器。** 同时按住电源键和音量下键进入引导程序的 fastboot 模式。电脑只连接目标平板，在镜像所在目录运行以下命令。
+1. **下载对应系统的完整安装包。** 确认平板为已解锁的 `piano`，原厂系统能从 A 槽正常启动。在 [项目发布页](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases)（或国内网盘镜像）下载对应电脑系统的整包：
+   - Windows：`UniXNU-piano-<版本>-windows.zip`（含 `install.cmd`、`installer.img` 与预打包 `cache/` 依赖目录）
+   - macOS：`UniXNU-piano-<版本>-macos.zip`（含 `install.sh`、`installer.img` 与预打包 `cache/` 依赖目录）
+   - Linux：`UniXNU-piano-<版本>-linux.zip`（含 `install.sh`、udev 规则、`installer.img` 与预打包 `cache/` 依赖目录）
+   整包内置全部 GitHub 预编译包与 UEFI 固件组件，平板端仅需免代理直连 Apple 官方国内 CDN 拉取 macOS 镜像（也可提前执行 `./install.sh --prefetch-apple` 在电脑上把 Apple 镜像一并预下好拷入 U 盘）。
+2. **一键自检并从内存启动安装器。** 同时按住电源键和音量下键进入引导程序的 fastboot 模式，USB 数据线连接电脑后在解压目录运行：
 
    ```sh
-   fastboot boot installer.img
+   ./install.sh          # Windows 双击或命令行运行 install.cmd
    ```
+
+   脚本会自动校验 `installer.img` SHA-256、机型、解锁状态与 A 槽，内存启动维护环境并通过 USB 自动将本地 `cache/` 依赖包导入平板内存（提示「依赖已导入 · 数据线已可拔下」后即可拔线）。
 
 3. **在触屏上继续。** 选择「全新安装」，设置系统布局、空间分配、地区、管理员账户和 Wi-Fi。
    想保留双启动，请选 **Android + macOS**。含 Ubuntu 的布局只为 Linux 预留分区，需另行安装。
@@ -53,13 +57,21 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 
 ### 更新整个系统
 
-先备份。开机选择「安装与更新」（部分菜单在「工具」下显示为 Maintenance Linux），从 EFI 系统分区（ESP）启动维护环境。
-连接 Wi-Fi，点「检查新版本」，核对版本后选「更新到…」。如果安装环境先更新了自身，重启后再次进入「安装与更新」继续。
+### 安装与升级方式速查
+
+先备份重要数据。所有「更新」操作均保留 macOS 用户账户、应用数据与本机身份，且**升级绝不会新建任何多余分区**：
+
+| 你的当前场景 | 推荐方式 | 体验与步骤 | `Shared` 共享分区处理 |
+| --- | --- | --- | --- |
+| **全新安装 / 重装 macOS** | 电脑下载对应系统的 `UniXNU-piano-1.2.0-{windows,macos,linux}.zip` 解压运行 `install.cmd` / `./install.sh` | GitHub 依赖包已内置在 `.zip` 中并经 USB 直传平板，免配代理；平板仅直连国内 Apple 官方 CDN 拉取系统镜像，一步完成 | 全新安装默认**不再创建** `Shared` 分区，100% 空间归系统盘 |
+| **从 `v1.0.0` / `v1.1.0` 升级到 `v1.2.0`（方式 A：平板无线 OTA）** | 菜单栏点 **`Piano Monitor → 安装与更新`** → 连 Wi-Fi 点「检查新版本」（内置国内镜像免代理直连） | 因旧版驻留安装器尚未带前置预下载，需**进入两次**：第 1 次先把 ESP 维护环境升至 `1.2.0`（重启回旧版桌面属正常现象），再点第 2 次选择「更新到 1.2.0」完成系统升级 | 旧版自动创建的 4 GB 空 `Shared` 默认**无损删除并合并回系统盘**；大容量自定义 `Shared`（`> 8 GB`）或存有个人文件的 `Shared` **默认完整保留**（确认页可自由切换） |
+| **从 `v1.0.0` / `v1.1.0` 升级到 `v1.2.0`（方式 B：电脑插线 `.zip`）** | 平板进 Fastboot，电脑解压运行 `v1.2.0` `.zip` 脚本，在平板触屏点 **「更新到 1.2.0」** | 电脑经 USB 秒传全部 GitHub 依赖包，**一次进入一步直达 `v1.2.0`** | 同上（确认页可随时一键切换「保留」或「删除并合并回系统盘」） |
+| **升上 `v1.2.0` 之后的后续无线 OTA** | 菜单栏点 **`Piano Monitor → 安装与更新`**（或 `sudo piano-update stage-system --restart`） | **真正的一键单流程**：在已联网的 macOS 后台先预下载进隐藏 `ESP` 并原地更新维护环境，仅重启一次免连 Wi-Fi 离线极速完成，用完即删暂存包 | 无多余桌面磁盘图标；若保留了自定义 `Shared` 则原样保留 |
 
 | 操作 | 对数据的影响 |
 | --- | --- |
-| 更新 | 按设计保留用户数据和本机身份，更换内核、启动文件和项目管理的程序。 |
-| 重装 macOS | 清除 macOS 账户和文件，保留其他系统及共享卷。 |
+| 更新 | 按设计保留用户数据和本机身份，更换内核、启动文件和项目管理的程序（更新后临时包自动清理）。 |
+| 重装 macOS | 清除 macOS 账户和文件，保留其他系统与已有分区。 |
 | 恢复 Android | 移除 macOS，恢复原厂分区布局，清除用户数据。 |
 
 [维护环境安装器](docs/maintenance-release.md)**不保留可供回退的旧版 macOS**。

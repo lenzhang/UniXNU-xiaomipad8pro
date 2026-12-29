@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import struct
 import tarfile
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 SETS = REPO / 'firmware/known-sets'
@@ -209,22 +210,68 @@ class Guard:
         return None
 
     def installer(self, image, sums):
-        """installer.img: an environment without vendor firmware or keys, made for the archives SUMS lists."""
+        """installer.img: an environment without vendor firmware or keys, made for the archives SUMS lists, with matching
+        /etc/piano-installer.json version, URL, kernel/DTB digests and cmdline piano.initrd_sha256."""
         data = Path(image).read_bytes()
         try:
             magic, kernel, _, ramdisk = struct.unpack_from('<8s3I', data)
-            if magic != b'ANDROID!' or struct.unpack_from('<2I', data, 36) != (4096, 2):   # its page size and header version
+            if magic != b'ANDROID!' or len(data) < 4096 or struct.unpack_from('<2I', data, 36) != (4096, 2):
                 raise ValueError('no boot image of version 2')
+            dtb_size, = struct.unpack_from('<I', data, 1648)
+            kernel_gz = data[4096:4096 + kernel]
             start = 4096 + (kernel + 4095 & ~4095)
-            files = {name: body for name, mode, body in cpio(lzma.decompress(data[start:start + ramdisk]))
+            ramdisk_bytes = data[start:start + ramdisk]
+            dtb_start = start + (ramdisk + 4095 & ~4095)
+            dtb_bytes = data[dtb_start:dtb_start + dtb_size]
+            cmdline = data[64:576].split(b'\0', 1)[0].decode('ascii', 'replace')
+            kernel_plain = zlib.decompress(kernel_gz, wbits=31)
+            if not kernel_plain or not ramdisk_bytes or not dtb_bytes:
+                raise ValueError('empty kernel, initramfs or DTB segment')
+            files = {name: body for name, mode, body in cpio(lzma.decompress(ramdisk_bytes))
                      if mode & 0o170000 == 0o100000}
-        except (ValueError, lzma.LZMAError, struct.error) as error:
+        except (ValueError, lzma.LZMAError, zlib.error, struct.error) as error:
             return [f'not an installation environment: {error}']
         found = []
         listed = files.get('opt/piano/prebuilt.sha256', b'').decode().splitlines()
         want = [line for line in Path(sums).read_text().splitlines() if not line.endswith('  ' + Path(image).name)]
         if listed != want:
             found.append('made for other archives than these')
+        manifest_path = Path(sums).with_name('prebuilt-manifest.json')
+        expected_version = (REPO / 'VERSION').read_text().strip()
+        if manifest_path.is_file():
+            try:
+                expected_version = json.loads(manifest_path.read_text()).get('version') or expected_version
+            except (OSError, ValueError):
+                pass
+        meta_raw = files.get('etc/piano-installer.json')
+        if not meta_raw:
+            found.append("'etc/piano-installer.json': missing from initramfs")
+        else:
+            try:
+                meta = json.loads(meta_raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError) as error:
+                found.append(f"'etc/piano-installer.json': invalid JSON ({error})")
+                meta = {}
+            if meta:
+                if meta.get('version') != expected_version:
+                    found.append(f"'etc/piano-installer.json': version drift ({meta.get('version')!r} != {expected_version!r})")
+                if f'/v{expected_version}/installer.img' not in str(meta.get('url', '')):
+                    found.append(f"'etc/piano-installer.json': url does not name /v{expected_version}/installer.img")
+                if meta.get('kernel_sha256') != hashlib.sha256(kernel_plain).hexdigest():
+                    found.append("'etc/piano-installer.json': kernel_sha256 differs from unpacked Image")
+                if meta.get('dtb_sha256') != hashlib.sha256(dtb_bytes).hexdigest():
+                    found.append("'etc/piano-installer.json': dtb_sha256 differs from unpacked piano.dtb")
+        cmd_kv = dict(word.split('=', 1) for word in cmdline.split() if '=' in word)
+        if cmd_kv.get('piano.initrd_sha256') != hashlib.sha256(ramdisk_bytes).hexdigest():
+            found.append('cmdline piano.initrd_sha256 differs from initramfs.img')
+        if rel_raw := files.get('opt/piano/release.json'):
+            try:
+                rel_meta = json.loads(rel_raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                found.append("'opt/piano/release.json': invalid JSON")
+            else:
+                if rel_meta.get('version') != expected_version:
+                    found.append(f"'opt/piano/release.json': version drift ({rel_meta.get('version')!r} != {expected_version!r})")
         for name, data in files.items():
             if name.startswith(FIRMWARE):
                 found.append(f'{name!r}: firmware, which the environment takes from the tablet\'s own Android')

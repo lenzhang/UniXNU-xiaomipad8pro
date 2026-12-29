@@ -168,7 +168,9 @@ class HostInstallTest(unittest.TestCase):
     def test_01_help(self):
         result = self.run_sh('--help', include_fastboot=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for token in ('Xiaomi Pad 8 Pro (piano)', '--serial', '--image', '--fix-slot-a', '--skip-sha256', 'ANDROID_SERIAL'):
+        for token in ('Xiaomi Pad 8 Pro (piano)', '--serial', '--image', '--cache-dir', '--prefetch',
+                      '--prefetch-apple', '--prefetch-only', '--no-usb-cache', '--usb-port',
+                      '--fix-slot-a', '--skip-sha256', 'ANDROID_SERIAL'):
             self.assertIn(token, result.stdout)
         self.assertEqual(self.read_log(), [])
 
@@ -355,6 +357,12 @@ class HostInstallTest(unittest.TestCase):
             'ANDROID_SERIAL',
             '--serial',
             '--image',
+            '--cache-dir',
+            '--prefetch',
+            '--prefetch-apple',
+            '--prefetch-only',
+            '--no-usb-cache',
+            '--usb-port',
             '--fix-slot-a',
             '--skip-sha256',
             '--help',
@@ -436,6 +444,207 @@ class HostInstallTest(unittest.TestCase):
         )
         self.assertNotIn('install.sh', listed)
         self.assertNotIn('install.cmd', listed)
+
+    def test_13_host_prefetch_only_verifies_release_uefi_packs_and_apple_cache(self):
+        import http.server
+        import io
+        import lzma
+        import runpy
+        import struct
+        import tarfile
+        import threading
+
+        env_mod = runpy.run_path(str(REPO / 'tooling/installer/build-environment'))
+        hook_mod = runpy.run_path(str(REPO / 'tooling/installer/boot-hook.py'))
+
+        uefi_blob = b'uefi-driver-ffs-payload-' * 16
+        uefi_sha = sha256_bytes(uefi_blob)
+        pack_blob = b'enhancement-pack-targz-' * 16
+        pack_sha = sha256_bytes(pack_blob)
+        pack_meta = json.dumps({'name': 'directmetal', 'pack_sha256': pack_sha}).encode('utf-8')
+        pack_meta_sha = sha256_bytes(pack_meta)
+
+        served = {}
+        server = http.server.ThreadingHTTPServer(
+            ('127.0.0.1', 0),
+            type('H', (http.server.BaseHTTPRequestHandler,), {
+                'do_GET': lambda h: (
+                    h.send_response(200) if h.path in served else h.send_error(404),
+                    h.send_header('Content-Length', str(len(served[h.path]))) if h.path in served else None,
+                    h.end_headers() if h.path in served else None,
+                    h.wfile.write(served[h.path]) if h.path in served else None,
+                ),
+                'log_message': lambda *a: None,
+            }),
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base_url = f'http://127.0.0.1:{server.server_port}'
+
+        recipe = {
+            'sources': {'piano-uefi': f'{base_url}/uefi-src', 'stock': 'tablet://stock'},
+            'files': [
+                {'source': 'piano-uefi', 'path': 'Drivers/Test.ffs', 'sha256': uefi_sha, 'bytes': len(uefi_blob)},
+                {'source': 'stock', 'path': 'xbl_config.elf', 'sha256': 'b' * 64, 'bytes': 32},
+            ],
+        }
+        setup_tar = io.BytesIO()
+        recipe_raw = json.dumps(recipe).encode('utf-8')
+        with tarfile.open(fileobj=setup_tar, mode='w') as tar:
+            ti = tarfile.TarInfo('setup/uefi.recipe.json')
+            ti.size = len(recipe_raw)
+            tar.addfile(ti, io.BytesIO(recipe_raw))
+        setup_zst = subprocess.check_output(['zstd', '-1', '-q', '-c'], input=setup_tar.getvalue())
+
+        release_files = {
+            'prebuilt-manifest.json': json.dumps({'version': '1.2.0'}).encode('utf-8'),
+            'piano-prebuilt-kernel.tar.zst': b'kernel-zst-data',
+            'piano-prebuilt-kexts.tar.zst': b'kexts-zst-data',
+            'piano-prebuilt-setup.tar.zst': setup_zst,
+            'piano-prebuilt-userland.tar.zst': b'userland-zst-data',
+        }
+        for name, data in release_files.items():
+            served[f'/rel/{name}'] = data
+        served['/uefi-src/Drivers/Test.ffs'] = uefi_blob
+        served['/packs/directmetal.manifest.json'] = pack_meta
+        served['/packs/directmetal-1.0.tar.gz'] = pack_blob
+
+        apple_mirror = self.root / 'apple-mirror/26C91'
+        (apple_mirror / 'keys').mkdir(parents=True)
+        apple_members = []
+        for comp in ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS',
+                     'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache', 'KernelCache'):
+            fn = f'{comp.replace(",", "_")}.aea' if 'OS' in comp else f'{comp.replace(",", "_")}.im4p'
+            data = f'apple-payload-{comp}'.encode('utf-8')
+            (apple_mirror / fn).write_bytes(data)
+            if fn.endswith('.aea'):
+                (apple_mirror / 'keys' / f'{fn}.fcs.pem').write_bytes(f'PEM-{comp}'.encode('utf-8'))
+            apple_members.append({'component': comp, 'file': fn, 'path': fn,
+                                  'size': len(data), 'sha256': sha256_bytes(data), 'crc32': '00000000'})
+
+        sums_embedded = ''.join(f'{sha256_bytes(v)}  {k}\n' for k, v in release_files.items()).encode('utf-8')
+        feeds_toml = (
+            '[[pack]]\n'
+            'name = "directmetal"\n'
+            f'manifest_url = "{base_url}/packs/directmetal.manifest.json"\n'
+            f'archive_url = "{base_url}/packs/directmetal-1.0.tar.gz"\n'
+            f'manifest_sha256 = "{pack_meta_sha}"\n'
+            f'pack_sha256 = "{pack_sha}"\n'
+        ).encode('utf-8')
+        pins_json = json.dumps({
+            'ipsw': {'build': '26C91', 'url': 'https://updates.cdn-apple.com/test.ipsw', 'size': 100, 'server_sha256': 's'},
+            'members': apple_members,
+        }).encode('utf-8')
+
+        cpio_root = self.root / 'cpio_root'
+        embedded_map = {
+            'init': b'#!/bin/sh\n',
+            'opt/piano/release.json': json.dumps({'version': '1.2.0', 'assets': f'{base_url}/rel'}).encode('utf-8'),
+            'opt/piano/prebuilt.sha256': sums_embedded,
+            'opt/piano/src/feeds.toml': feeds_toml,
+            'opt/piano/src/tooling/repro/pins.json': pins_json,
+        }
+        for rel, data in embedded_map.items():
+            p = cpio_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        cpio_file = self.root / 'initramfs.cpio'
+        env_mod['newc'](cpio_root, cpio_file)
+        img_bytes = hook_mod['write_v2_boot'](
+            b'kernel', lzma.compress(cpio_file.read_bytes(), check=lzma.CHECK_CRC32),
+            b'dtb', b'', 0, env_mod['ADDRESSES'],
+        )
+        self.image.write_bytes(img_bytes)
+        self.write_sums(sha256_bytes(img_bytes))
+
+        res = self.run_sh('--prefetch-only', '--prefetch-apple', include_fastboot=False,
+                          env_override={'PIANO_HOST_APPLE_MIRROR': str(self.root / 'apple-mirror')})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cache_dir = self.dist / 'cache'
+        for name, data in release_files.items():
+            self.assertEqual((cache_dir / name).read_bytes(), data)
+        self.assertEqual((cache_dir / 'uefi' / uefi_sha).read_bytes(), uefi_blob)
+        self.assertEqual((cache_dir / 'directmetal-1.0.tar.gz').read_bytes(), pack_blob)
+        self.assertEqual((cache_dir / 'apple/26C91/OS.aea').read_bytes(), b'apple-payload-OS')
+        self.assertEqual((cache_dir / 'apple/26C91/keys/OS.aea.fcs.pem').read_bytes(), b'PEM-OS')
+        self.assertTrue((cache_dir / 'CACHE-SHA256SUMS').is_file())
+
+        # Corrupting a served archive fails SHA-256 verification cleanly.
+        served['/rel/piano-prebuilt-kernel.tar.zst'] = b'tampered-bytes'
+        bad_cache = self.root / 'bad-cache'
+        bad = self.run_sh('--prefetch-only', '--cache-dir', str(bad_cache), include_fastboot=False,
+                          env_override={'PIANO_HOST_APPLE_MIRROR': str(self.root / 'apple-mirror')})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse((bad_cache / 'piano-prebuilt-kernel.tar.zst').exists())
+
+    def test_14_usb_cache_handoff_over_pty_to_installer_server(self):
+        import pty
+        import time
+
+        cache_dir = self.dist / 'cache'
+        (cache_dir / 'uefi').mkdir(parents=True)
+        k_data = b'usb-pushed-kernel-' * 1024
+        u_data = b'usb-pushed-uefi-' * 256
+        u_sha = sha256_bytes(u_data)
+        (cache_dir / 'piano-prebuilt-kernel.tar.zst').write_bytes(k_data)
+        (cache_dir / 'uefi' / u_sha).write_bytes(u_data)
+        (cache_dir / 'corrupt.tar.zst').write_bytes(b'corrupted-local-file')
+        (cache_dir / 'PREBUILT-SHA256SUMS').write_text(
+            f'{sha256_bytes(self.image_bytes)}  installer.img\n'
+            f'{sha256_bytes(k_data)}  piano-prebuilt-kernel.tar.zst\n'
+            f'{"f" * 64}  corrupt.tar.zst\n'
+        )
+
+        remote_run = self.root / 'remote_run'
+        remote_run.mkdir()
+        server_script = self.root / 'test-server.sh'
+        raw_server = (REPO / 'tooling/installer/server').read_text()
+        patched_server = (
+            raw_server
+            .replace('export PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C', 'export LC_ALL=C')
+            .replace('/run/', f'{remote_run}/')
+            .replace('</proc/uptime', f'<{remote_run}/uptime')
+        )
+        (remote_run / 'uptime').write_text('42.10 0.00\n')
+        server_script.write_text(patched_server)
+        server_script.chmod(0o755)
+
+        master_fd, slave_fd = pty.openpty()
+        slave_name = os.ttyname(slave_fd)
+        srv_proc = subprocess.Popen(
+            ['sh', str(server_script)],
+            stdin=master_fd,
+            stdout=master_fd,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        try:
+            res = self.run_sh(
+                '--usb-port', slave_name,
+                env_override={
+                    'PIANO_REMOTE_RUN_DIR': str(remote_run),
+                    'PIANO_USB_WAIT_SECONDS': '5',
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('100% SHA-256 校验通过', res.stdout)
+            self.assertEqual((remote_run / 'piano/cache/installer.img').read_bytes(), self.image_bytes)
+            self.assertEqual((remote_run / 'piano/cache/piano-prebuilt-kernel.tar.zst').read_bytes(), k_data)
+            self.assertEqual((remote_run / 'piano/cache/uefi' / u_sha).read_bytes(), u_data)
+            self.assertFalse((remote_run / 'piano/cache/corrupt.tar.zst').exists())
+            self.assertTrue((remote_run / 'piano/cache/CACHE-READY').is_file())
+            for _ in range(30):
+                if (remote_run / 'piano/host-cache-done').exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue((remote_run / 'piano/host-cache-done').is_file())
+            self.assertFalse((remote_run / 'installer-host').exists())
+        finally:
+            srv_proc.terminate()
+            os.close(slave_fd)
+            os.close(master_fd)
+            srv_proc.wait(timeout=5)
 
 
 if __name__ == '__main__':

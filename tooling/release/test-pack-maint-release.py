@@ -4,6 +4,8 @@
 """A release from a synthetic build, through the gate and back: what the packer leaves out, what the gate refuses, and that the tablet's
 assembly.py unpacks the same files and puts the UEFI together."""
 import contextlib
+import gzip
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -64,16 +66,33 @@ def signed(identifier, platform):
     return struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0) + struct.pack('<4I', 0x1d, 16, 48, len(blob)) + blob
 
 
-def installer_image(sums, **more):
+def installer_image(sums, kernel_plain=b'kernel', dtb=b'dtb', cmdline=None, **more):
     """installer.img as build-environment packs it, with the files MORE."""
+    version = (REPO / 'VERSION').read_text().strip()
+    meta = json.dumps(dict(
+        version=version,
+        url=f'{prebuilt.DEFAULT_RELEASE_BASE}/v{version}/installer.img',
+        kernel_sha256=hashlib.sha256(kernel_plain).hexdigest(),
+        dtb_sha256=hashlib.sha256(dtb).hexdigest(),
+        kernel_release='7.4.0-piano',
+    )).encode()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'root'
-        for name, data in {'init': b'#!/bin/sh\n', 'opt/piano/prebuilt.sha256': Path(sums).read_bytes(), **more}.items():
+        defaults = {
+            'init': b'#!/bin/sh\n',
+            'opt/piano/prebuilt.sha256': Path(sums).read_bytes(),
+            'etc/piano-installer.json': meta,
+        }
+        for name, data in {**defaults, **more}.items():
+            if data is None:
+                continue
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes(data)
         ENVIRONMENT['newc'](root, Path(tmp) / 'cpio')
         initramfs = lzma.compress((Path(tmp) / 'cpio').read_bytes(), check=lzma.CHECK_CRC32)
-    return HOOK['write_v2_boot'](b'kernel', initramfs, b'dtb', b'', 0, ENVIRONMENT['ADDRESSES'])
+    initrd_sha = hashlib.sha256(initramfs).hexdigest()
+    boot_cmd = f'piano.installer=1 piano.initrd_sha256={initrd_sha}'.encode() if cmdline is None else cmdline
+    return HOOK['write_v2_boot'](gzip.compress(kernel_plain, mtime=0), initramfs, dtb, boot_cmd, 0, ENVIRONMENT['ADDRESSES'])
 
 
 LLVM = Path(os.environ.get('LLVM', '/opt/homebrew/opt/llvm/bin'))
@@ -267,10 +286,24 @@ class Release(unittest.TestCase):
         own = '\n'.join(sums.read_text().splitlines()[:-1]) + '\n'
         (self.root / 'own').write_text(own)
         (self.root / 'other').write_text(own.replace('  piano', '  other'))
+        version = (REPO / 'VERSION').read_text().strip()
+        stale_meta = lambda **overrides: json.dumps({
+            'version': version,
+            'url': f'{prebuilt.DEFAULT_RELEASE_BASE}/v{version}/installer.img',
+            'kernel_sha256': hashlib.sha256(b'kernel').hexdigest(),
+            'dtb_sha256': hashlib.sha256(b'dtb').hexdigest(),
+            'kernel_release': '7.4.0-piano',
+            **overrides,
+        }).encode()
         for image, wrong in ((installer_image(self.root / 'other'), 'other archives'), (b'ANDROID!', 'not an installation environment'),
                              (installer_image(self.root / 'own', **{'usr/lib/firmware/a/wifi.bin': b'V'}), 'firmware'),
                              (installer_image(self.root / 'own', **{'opt/piano/src/tooling/a.py': HOME}), 'home path'),
-                             (installer_image(self.root / 'own', **{'opt/piano/src/tooling/a.py': b'10.' + b'1.2.3'}), 'LAN address')):
+                             (installer_image(self.root / 'own', **{'opt/piano/src/tooling/a.py': b'10.' + b'1.2.3'}), 'LAN address'),
+                             (installer_image(self.root / 'own', **{'etc/piano-installer.json': stale_meta(version='1.0.0')}), 'version drift'),
+                             (installer_image(self.root / 'own', **{'etc/piano-installer.json': stale_meta(url='https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.0.0/installer.img')}), 'url does not name'),
+                             (installer_image(self.root / 'own', **{'etc/piano-installer.json': stale_meta(kernel_sha256='0' * 64)}), 'kernel_sha256 differs'),
+                             (installer_image(self.root / 'own', **{'etc/piano-installer.json': stale_meta(dtb_sha256='0' * 64)}), 'dtb_sha256 differs'),
+                             (installer_image(self.root / 'own', cmdline=b'piano.installer=1 piano.initrd_sha256=' + b'0' * 64), 'piano.initrd_sha256 differs')):
             (self.dist / prebuilt.INSTALLER_NAME).write_bytes(image)
             prebuilt.write_sums(self.dist)
             with self.subTest(wrong), self.assertRaisesRegex(ValueError, wrong):
