@@ -246,6 +246,8 @@ typedef struct {
     bool keyboard;       // the cover's or an external one
     bool coverUnknown;   // waiting for the first WN8030 report
     bool loginOrLocked;  // no input method runs there, the system's keyboard does
+    bool displayOff;     // never launch or keep Assistive Control behind a dark panel
+    bool lockNeedsInput; // at loginwindow, or keybag is locked so a password prompt will stand
     enum OskTouch touchKeyboard;
 } OskFacts;
 
@@ -263,8 +265,11 @@ static inline OskTarget osk_target(OskFacts now) {
         target.touch = target.system = OSK_OFF;
     } else {
         if (!now.loginOrLocked) target.touch = OSK_ON;
-        // Not while ours is starting: the system's would stand on the desktop after every login.
-        target.system = now.loginOrLocked || now.touchKeyboard == OSK_TOUCH_FAILED ? OSK_ON : OSK_OFF;
+        const bool lockSystem = now.loginOrLocked && now.lockNeedsInput;
+        // Not while ours is starting, nor while dark or in a grace-period dim without a password prompt.
+        target.system = !now.displayOff && (lockSystem || (!now.loginOrLocked && now.touchKeyboard == OSK_TOUCH_FAILED))
+            ? OSK_ON
+            : OSK_OFF;
     }
     return target;
 }

@@ -38,7 +38,7 @@ static struct {
     int opened, ending, panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
     bool lost, slow;  // a write the server never got; the last timer is one of the later ones
     bool denyScreen, denyActivity, denyWakeHid, denyListenAccess;
-    bool displayOff, noDisplayService, cgDisplayAsleep;
+    bool displayOff, noDisplayService, cgDisplayAsleep, unsealed;
     int screenOpens, screenCloses, wakeOpens, wakeCloses, openWakeDevices, declarations, releases;
     uint64_t nowNs;
     IOHIDValueCallback tip;
@@ -78,6 +78,10 @@ static Boolean synchronize(CFStringRef domain) {
 
 static Boolean uaIsEnabled(void) { return [prefs[@UA "virtualKeyboardOnOff"] boolValue]; }
 static Boolean uaSwitchControl(void) { return world.switchControl; }
+static int mkbDeviceLockState(CFDictionaryRef options) {
+    (void)options;
+    return world.unsealed ? 0 : 1;
+}
 // What Apple's function does with its arguments (W-243; the sister port's 486cc9b0).
 static void uaSetEnabled(Boolean enabled, Boolean dwell, Boolean assistiveControl, Boolean dwellToo) {
     assert(assistiveControl && dwellToo);
@@ -95,6 +99,7 @@ static void *symbol(void *library, const char *name) {
     assert(library == &world);
     if (!strcmp(name, "UAVirtualKeyboardIsEnabled")) return (void *)uaIsEnabled;
     if (!strcmp(name, "UAVirtualKeyboardSetEnabled")) return (void *)uaSetEnabled;
+    if (!strcmp(name, "MKBGetDeviceLockState")) return (void *)mkbDeviceLockState;
     assert(!strcmp(name, "UASwitchControlIsEnabled"));
     return (void *)uaSwitchControl;
 }
@@ -502,6 +507,7 @@ static void begin(uid_t uid) {
     clearWakeDevices();
     world.uid = uid;
     gRunning = gLocked = gCoverAttached = gCoverKnown = false;
+    gKeybagLocked = true;
     gDisplayOff = gDisplayKnown = gDisplayMarked = false;
     gCoverService = gCoverInterest = 0;
     gDisplayService = gDisplayInterest = 0;
@@ -523,6 +529,7 @@ static void begin(uid_t uid) {
     [iterator addObjectsFromArray:devices.allKeys];
     drainHidMatched(0, false);
     readLocked();
+    refreshKeybagLocked();
     refreshDisplayOff();
     removeOldMarks();
     gRunning = true;
@@ -1156,6 +1163,43 @@ static void testOldMarks(void) {
     }
 }
 
+static void testDarkAndGraceLock(void) {
+    fresh(@"display-dim grace lock never spawns Assistive Control, and password lock closes on keybag unlock");
+    begin(501);
+    assert(touchKeyboard() && !systemKeyboard() && world.panelCalls == 0);
+
+    // 1. Screen dims/sleeps within the 5-minute ask-for-password grace window (keybag stays unlocked).
+    world.unsealed = true;
+    setDisplayPower(false);
+    setLocked(true);
+    assert(!systemKeyboard() && world.panelCalls == 0);
+    // Waking the display before com.apple.screenIsUnlocked arrives (~1.1 s later on macOS 27.3) still keeps
+    // Assistive Control off because the keybag is unlocked and no password prompt will stand.
+    setDisplayPower(true);
+    assert(!systemKeyboard() && world.panelCalls == 0);
+    setLocked(false);
+    assert(touchKeyboard() && !systemKeyboard() && world.panelCalls == 0);
+
+    // 2. Sleeping past the grace window locks the keybag in the dark: Assistive Control still stays off while dark,
+    // opens only once the display lights on the password lock screen, and closes as soon as the keybag unlocks
+    // (before loginwindow drops the shield and posts com.apple.screenIsUnlocked).
+    world.unsealed = true;
+    setDisplayPower(false);
+    setLocked(true);
+    assert(!systemKeyboard() && world.panelCalls == 0);
+    world.unsealed = false;
+    keybagCallback(NULL, NULL, KEYBAG_LOCK_STATUS, NULL, NULL);
+    assert(!systemKeyboard() && world.panelCalls == 0);
+    setDisplayPower(true);
+    assert(systemKeyboard() && world.panelCalls == 1);
+    world.unsealed = true;
+    keybagCallback(NULL, NULL, KEYBAG_LOCK_STATUS, NULL, NULL);
+    assert(!systemKeyboard() && world.panelCalls == 2);
+    setLocked(false);
+    assert(touchKeyboard() && !systemKeyboard() && world.panelCalls == 2 && !later.count);
+    onlyOurs();
+}
+
 int main(void) {
     @autoreleasepool {
         atexit(endChildren);
@@ -1174,6 +1218,7 @@ int main(void) {
         testOldMarks();
         testTouchWake();
         testInputWake();
+        testDarkAndGraceLock();
         puts("osk daemon PASS");
     }
 }

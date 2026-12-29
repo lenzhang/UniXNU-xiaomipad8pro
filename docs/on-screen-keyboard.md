@@ -8,7 +8,8 @@ screen; a tap elsewhere, or a keyboard, sends it away. The code is `tooling/nati
 | --- | --- |
 | the cover attached, or a USB or Bluetooth keyboard | menu bar toggle on the desktop, no automatic keyboard |
 | desktop | `PianoTouchKeyboard`, in `/Library/Input Methods` |
-| login window, lock screen | the system's Accessibility Keyboard: no input method runs there |
+| login window, lit password lock screen | the system's Accessibility Keyboard: no input method runs there |
+| display off, or display-dim grace shield (keybag unlocked) | none: Accessibility Keyboard stays off while dark and when no password is asked |
 | desktop, when `PianoTouchKeyboard` does not start or dies | the system's Accessibility Keyboard, until ours is back |
 | Switch Control on | left alone: it draws its own |
 

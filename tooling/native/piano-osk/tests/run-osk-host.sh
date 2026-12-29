@@ -89,6 +89,8 @@ fault 'the login keyboard opens before the cover reports' OskPolicy.h 'now.cover
 fault 'the touch keyboard stays beside a physical one while locked' OskPolicy.h 'return OSK_STOP;' 'return OSK_NO_STEP;'
 fault 'started before the old process has ended' OskPolicy.h 'if (*touch == OSK_TOUCH_THERE) *touch = OSK_TOUCH_FAILED;' '*touch = *touch == OSK_TOUCH_STOPPING ? OSK_TOUCH_ABSENT : OSK_TOUCH_FAILED;'
 fault 'closed on the lock screen it does not come back' OskPolicy.h 'else if (wanted == OSK_ON || wanted' 'else if (wanted'
+fault 'the black system keyboard pre-spawns behind a dark panel' OskPolicy.h '!now.displayOff &&' ''
+fault 'the black system keyboard spawns during the display-dim grace period' OskPolicy.h '&& now.lockNeedsInput' ''
 fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q);
     h->kind = holds' 'h->kind = holds'
 fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'

@@ -85,16 +85,17 @@ constexpr OskTouch kStates[] = {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_
 
 static void testRules() {
     // Every row of the rules, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 16; ++bits) {
+    for (unsigned bits = 0; bits < 64; ++bits) {
         for (const OskTouch touch : kStates) {
             const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4, unknown = bits & 8;
+            const bool displayOff = bits & 16, lockNeedsInput = bits & 32;
             OskTarget want;
             if (switchControl || (unknown && !keyboard)) want = {OSK_LEAVE, OSK_LEAVE};
             else if (keyboard) want = {OSK_OFF, OSK_OFF};
-            else if (loginOrLocked) want = {OSK_LEAVE, OSK_ON};
-            else if (touch == OSK_TOUCH_FAILED) want = {OSK_ON, OSK_ON};
+            else if (loginOrLocked) want = {OSK_LEAVE, (!displayOff && lockNeedsInput) ? OSK_ON : OSK_OFF};
+            else if (touch == OSK_TOUCH_FAILED) want = {OSK_ON, displayOff ? OSK_OFF : OSK_ON};
             else want = {OSK_ON, OSK_OFF};
-            const OskFacts facts = {switchControl, keyboard, unknown, loginOrLocked, touch};
+            const OskFacts facts = {switchControl, keyboard, unknown, loginOrLocked, displayOff, lockNeedsInput, touch};
             assert(osk_wants_touch_app(facts) == (!switchControl && !loginOrLocked));
             const OskTarget target = osk_target(facts);
             assert(target.touch == want.touch && target.system == want.system);
@@ -231,7 +232,7 @@ static void testFocus() {
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
     const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", "Pen", 0, 0, 1, 6) && osk_types_letters(kPen, sizeof(kPen));
-    OskFacts now = {false, pen, false, false, OSK_TOUCH_THERE};
+    OskFacts now = {false, pen, false, false, false, true, OSK_TOUCH_THERE};
     assert(osk_target(now).touch == OSK_ON && osk_target(now).system == OSK_OFF);
     int field = 0, next = 0;
     TouchFocus f = {};

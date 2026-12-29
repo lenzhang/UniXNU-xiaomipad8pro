@@ -94,6 +94,7 @@ typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
                                        Boolean dwell,
                                        Boolean startStopAssistiveControl,
                                        Boolean startStopDwell);
+typedef int (*MKBGetDeviceLockStateFn)(CFDictionaryRef options);
 
 typedef struct {
     bool ready;
@@ -101,6 +102,7 @@ typedef struct {
     UABoolGetFn isEnabled;
     UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
+    MKBGetDeviceLockStateFn deviceLockState;
     char error[160];
 } UaBackend;
 
@@ -152,6 +154,7 @@ static unsigned gExternalCount = 0;
 static enum OskTouch gTouchKeyboard = OSK_TOUCH_ABSENT;
 static uint64_t gTouchDevice = 0;  // registry ID of its HID device
 static bool gLocked = false;
+static bool gKeybagLocked = true;
 static IOHIDDeviceRef gScreen;
 static uint64_t gScreenId;
 static NSMutableIndexSet *gDownTips;
@@ -198,6 +201,8 @@ static bool loadUaBackend(void) {
         gUa.isEnabled = isEn;
         gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
+        void *mkb = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", RTLD_LAZY | RTLD_LOCAL);
+        if (mkb) gUa.deviceLockState = (MKBGetDeviceLockStateFn)dlsym(mkb, "MKBGetDeviceLockState");
         return true;
     }
     snprintf(gUa.error, sizeof(gUa.error),
@@ -364,12 +369,26 @@ static void refreshCoverAttached(void) {
     }
 }
 
+// MobileKeyBag lock states: 0 unlocked (e.g. display-dim shield within the ask-for-password grace window,
+// where loginwindow auto-unlocks on user activity without showing a password field), 1 locked, 2 locking,
+// 3 disabled (no passcode). Any negative error or unavailable symbol conservatively assumes input is needed.
+static void refreshKeybagLocked(void) {
+    if (!gUa.deviceLockState) {
+        gKeybagLocked = true;
+        return;
+    }
+    const int state = gUa.deviceLockState(NULL);
+    gKeybagLocked = (state != 0 && state != 3);
+}
+
 static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gUa.switchControlEnabled && gUa.switchControlEnabled(),
         .keyboard = gCoverAttached || gExternalCount > 0,
         .coverUnknown = !gCoverKnown,
         .loginOrLocked = gLocked || atLoginWindow(),
+        .displayOff = gDisplayOff,
+        .lockNeedsInput = atLoginWindow() || gKeybagLocked,
         .touchKeyboard = gTouchKeyboard,
     };
 }
@@ -470,9 +489,9 @@ static bool fitSystemKeyboard(const char *trigger) {
         known = readSystemKeyboard(&after);
     }
     const bool applied = osk_applied(&gSystem, wanted, known, after);
-    note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d%s", trigger, now.keyboard,
-         now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(wanted), before, after,
-         applied ? "" : known ? ", not applied" : ", not known");
+    note("trigger=%s keyboard=%d login-or-locked=%d display-off=%d lock-input=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d%s",
+         trigger, now.keyboard, now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchKeyboard == OSK_TOUCH_THERE,
+         stateName(wanted), before, after, applied ? "" : known ? ", not applied" : ", not known");
     return applied;
 }
 
@@ -590,6 +609,7 @@ static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CF
 
 #define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
 #define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
+#define KEYBAG_LOCK_STATUS CFSTR("com.apple.mobile.keybagd.lock_status")
 
 static void syncWakeDevices(void);
 
@@ -600,8 +620,21 @@ static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotif
     (void)object;
     (void)userInfo;
     gLocked = CFEqual(name, SCREEN_LOCKED);
+    refreshKeybagLocked();
     syncWakeDevices();
     reconcile(gLocked ? "locked" : "unlocked");
+}
+
+static void keybagCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
+                           CFDictionaryRef userInfo) {
+    (void)center;
+    (void)observer;
+    (void)name;
+    (void)object;
+    (void)userInfo;
+    const bool prev = gKeybagLocked;
+    refreshKeybagLocked();
+    if (gRunning && prev != gKeybagLocked) reconcile("keybag");
 }
 
 static void readLocked(void) {
@@ -640,7 +673,9 @@ static void declareUserActivity(void) {
 static void setDisplayOff(bool off) {
     if (gDisplayOff == off) return;
     gDisplayOff = off;
+    refreshKeybagLocked();
     syncWakeDevices();
+    if (gRunning) reconcile(off ? "display-off" : "display-on");
 }
 
 static void refreshDisplayOff(void) {
@@ -991,6 +1026,7 @@ static void lookAgain(const char *trigger) {
     const bool locked = gLocked;
     readLocked();
     gLocked |= locked;
+    refreshKeybagLocked();
     refreshDisplayOff();
     refreshCoverAttached();
     drainHidTerminated(gHidTermIter, false);
@@ -1014,6 +1050,8 @@ static void probe(void) {
     gCoverKnown = true;  // one-shot snapshot
     gTouchKeyboard = OSK_TOUCH_FAILED;
     readLocked();
+    refreshKeybagLocked();
+    refreshDisplayOff();
     io_service_t cover = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(COVER_SERVICE));
     if (cover) readBoolProperty(cover, CFSTR(COVER_ATTACH_KEY), &gCoverAttached);
 
@@ -1046,7 +1084,8 @@ static void probe(void) {
     const OskFacts now = facts();
     const OskTarget target = osk_target(now);
     printf("  external-keyboards: %u\n", gExternalCount);
-    printf("  login-or-locked=%d touch-keyboard=%d\n", now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE);
+    printf("  login-or-locked=%d display-off=%d lock-needs-input=%d touch-keyboard=%d\n",
+           now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchKeyboard == OSK_TOUCH_THERE);
     printf("  target: touch=%s system=%s\n", stateName(target.touch), stateName(target.system));
 }
 
@@ -1117,6 +1156,8 @@ int main(int argc, char **argv) {
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockCallback, SCREEN_UNLOCKED,
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, keybagCallback, KEYBAG_LOCK_STATUS,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         [workspace addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
                            usingBlock:^(NSNotification *n) { (void)n; lookAgain("wake"); }];
@@ -1131,6 +1172,7 @@ int main(int argc, char **argv) {
                                usingBlock:^(NSNotification *n) { (void)n; sessionActive(true); }];
         }
         readLocked();
+        refreshKeybagLocked();
         refreshDisplayOff();
 
         removeOldMarks();
