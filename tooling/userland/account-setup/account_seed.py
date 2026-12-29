@@ -42,8 +42,9 @@ DONE = 'private/var/db/.AppleSetupDone'
 SOFTWARE_UPDATE = 'Library/Preferences/com.apple.SoftwareUpdate.plist'
 WALLPAPER_DB = 'private/var/db/Wallpapers'
 WALLPAPER_STORE = 'Library/Application Support/com.apple.wallpaper/Store/Index.plist'
-WALLPAPER_STAMP = 'private/var/db/piano-userland/still-wallpaper-v100-static'
-WALLPAPER_STOCK = 'file://' + quote('/System/Library/CoreServices/DefaultDesktop.heic')
+WALLPAPER_PREFS = 'Library/Preferences/com.apple.wallpaper.plist'
+WALLPAPER_STAMP = 'private/var/db/piano-userland/still-wallpaper-v110-static'
+WALLPAPER_STOCK = 'file://' + quote('/System/Library/Wallpapers/.default/DefaultAerial.jpg')
 WALLPAPER_WHEN = datetime.datetime(2026, 11, 12, 0, 0, 0)
 ASSISTANT_PREFS = 'Library/Preferences/com.apple.assistant.support.plist'
 SIRI_PREFS = 'Library/Preferences/com.apple.Siri.plist'
@@ -135,8 +136,9 @@ def still_wallpaper_assets():
     linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
                          'LastSet': WALLPAPER_WHEN, 'LastUse': WALLPAPER_WHEN}, 'Type': 'linked'}
     metadata = bplist({'Content': {'Choices': [choice], 'OptionValues': '$null', 'Shuffle': '$null',
-                                   'UseAsDesktopWallpaperAndScreenSaverWallpaper': False}})
-    index = bplist({'AllSpacesAndDisplays': linked, 'Displays': {}, 'Spaces': {}, 'SystemDefault': linked})
+                                   'UseAsDesktopWallpaperAndScreenSaverWallpaper': True},
+                       'ImageFormatVersion': 1, 'IsSystemDefault': False})
+    index = bplist({'AllSpacesAndDisplays': linked, 'Displays': {}, 'Idle': linked, 'Spaces': {}, 'SystemDefault': linked})
     return png, metadata, index
 
 
@@ -222,6 +224,8 @@ def files(settings, originals):
         yield f'{WALLPAPER_DB}/{record["generateduid"][0]}/Wallpaper.png', still_png, 0o644, 0, 0
         yield f'{WALLPAPER_DB}/{record["generateduid"][0]}/Metadata.plist', still_meta, 0o644, 0, 0
         yield f'{home}/{WALLPAPER_STORE}', still_index, 0o644, uid, 20
+        yield f'{home}/{WALLPAPER_PREFS}', plistlib.dumps(
+            {'SonomaFirstRunMigrationPerformed': True, 'StoreIndexMigrationVersion': 10}, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
         yield WALLPAPER_STAMP, b'', 0o644, 0, 0
         # Keep Siri / Apple Intelligence background daemons idle on first boot until the user enables them in System Settings.
         yield f'{home}/{ASSISTANT_PREFS}', plistlib.dumps({'Assistant Enabled': False}, fmt=plistlib.FMT_BINARY), 0o600, uid, 20

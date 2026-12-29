@@ -72,6 +72,7 @@ NEW = {   # tasks no earlier layout had
     'com.unixnu.piano-computer-name',
     'com.unixnu.piano-update-notices',
     'com.unixnu.piano-panel-rate',
+    'com.unixnu.piano-wallpaper-sync',
 }
 FLAGS = {'AT_LOAD': 1, 'ONLY_ONCE': 2, 'ALWAYS': 4, 'ON_FAILURE': 8, 'QUEUE': 16, 'BOOT_ONLY': 32, 'RELAY': 64, 'SUPERVISED': 128}
 

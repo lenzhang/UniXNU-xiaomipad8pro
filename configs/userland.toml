@@ -757,13 +757,22 @@ mode = "0755"
 
 [[unit]]
 name = "piano-still-wallpaper"
-about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): writes absent wallpaper choices and replaces our earlier UniXNU Still/generated choices; every other choice, an Aerial too, is the user's and never touched"
+about = "Apple's stock Golden Gate still picture (the system volume's DefaultAerial.jpg, converted once a boot; one-colour fallback) plus the Aqua session sync helper: writes absent wallpaper choices, migrates pre-v1.1.0 DefaultDesktop.heic/default/Aerial stores once across Desktop, Idle and SystemDefault, and preserves every subsequent user choice"
 default_on = true
 
 [[unit.file]]
 source = "tooling/k27/still-wallpaper.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-still-wallpaper"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/k27/piano-wallpaper-sync.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["AppKit", "Foundation", "CoreFoundation"]
+dest = "/usr/local/libexec/piano-wallpaper-sync"
 mode = "0755"
 
 [[unit.file]]

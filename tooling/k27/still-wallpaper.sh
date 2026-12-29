@@ -9,33 +9,32 @@
 #    the login window shows for that account, for every local account (uid 501 or more; the GeneratedUID read from its record in the
 #    local directory node, which only root may read, at boot: it is not known when the seed is staged) and for root's and
 #    _securityagent's own ids (the login window's fallback for its process's uid).
-#  - The account's wallpaper store ~/Library/Application Support/com.apple.wallpaper/Store/Index.plist, the same stock picture as its
-#    choice, so the desktop after the login is still as well.
-#  - The picture comes from macOS 27.3's own /System/Library/CoreServices/DefaultDesktop.heic, converted once per boot by sips to the
-#    panel's 3200x2136 PNG (scaled to its height, the middle cropped: no stretching). Nothing from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback
-#    when the stock picture is absent or sips cannot convert it.
+#  - The account's wallpaper store ~/Library/Application Support/com.apple.wallpaper/Store/Index.plist, the same stock picture pinned
+#    across AllSpacesAndDisplays, Idle and SystemDefault, plus StoreIndexMigrationVersion=10 in com.apple.wallpaper.plist so
+#    WallpaperAgent neither runs Sonoma content migration nor falls back to Golden Gate Aerial video on lock/wake.
+#  - The picture comes from macOS 27.3's own /System/Library/Wallpapers/.default/DefaultAerial.jpg (fallback DefaultDesktop.heic),
+#    converted once per boot by sips to the panel's 3200x2136 PNG (scaled to its height, the middle cropped: no stretching). Nothing
+#    from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback when the stock picture is
+#    absent or sips cannot convert it.
 # An absent choice is written, and our earlier ochre choice (the string "UniXNU Still" in its binary plist) or the current generated
-# choice is replaced. Once per install/upgrade (tracked by /private/var/db/piano-userland/still-wallpaper-v100-static), an existing
-# store or login Metadata.plist that still names WallpaperAerials / com.apple.wallpaper.choice.aerials or Provider 'default' (which
-# made WallpaperAgent load WallpaperAerialsExtension and rewrite Index.plist before v1.0.0) is also replaced with the static stock
-# picture; once stamped, any later manual choice by the user — including an Aerial picked in System Settings — stays byte for byte.
-# One line per account on the console (stderr-log=1):
-# "still-wallpaper: uid 501: login picture replaced ours, store replaced ours" (or written / kept the user's).
-# The installed system (the owner's Data, whose seed is the store's base and never restaged: docs/data-store.md section 9) gets the
-# same script and files from the system layer instead (configs/userland.toml unit piano-still-wallpaper): the script as
-# /usr/local/libexec/piano-still-wallpaper, its files in /usr/local/share/piano/wallpaper, run once a boot by its launchd job. The
-# files are taken from the directory given as $1, else the first of those two places that has all three.
-# Host tests may override the wallpaper database, stock picture, local-directory users path and migration stamp with
-# PIANO_WALLPAPER_DB, PIANO_WALLPAPER_STOCK, PIANO_WALLPAPER_DSLOCAL and PIANO_WALLPAPER_STAMP; PIANO_WALLPAPER_NOCHOWN=1 leaves
-# ownership alone on the fake root.
+# choice is replaced. Once per install/upgrade (tracked by /private/var/db/piano-userland/still-wallpaper-v110-static), an existing
+# store or login Metadata.plist from our v1.0.0 DefaultDesktop.heic seed or naming WallpaperAerials / aerials / Provider 'default' is
+# migrated to the static stock picture and pre-cached aerials/videos/*.mov files are removed; once stamped, any later manual choice by
+# the user — including an Aerial picked in System Settings — stays byte for byte.
 S=
 for d in ${1:+"$1"} /private/var/piano/wallpaper /usr/local/share/piano/wallpaper; do
   [ -f "$d/still.png" ] && [ -f "$d/Metadata.plist" ] && [ -f "$d/Index.plist" ] && { S=$d; break; }
 done
 W=${PIANO_WALLPAPER_DB:-/private/var/db/Wallpapers}
-STOCK=${PIANO_WALLPAPER_STOCK:-/System/Library/CoreServices/DefaultDesktop.heic}
+if [ -n "${PIANO_WALLPAPER_STOCK:-}" ]; then
+  STOCK=$PIANO_WALLPAPER_STOCK
+elif [ -f /System/Library/Wallpapers/.default/DefaultAerial.jpg ]; then
+  STOCK=/System/Library/Wallpapers/.default/DefaultAerial.jpg
+else
+  STOCK=/System/Library/CoreServices/DefaultDesktop.heic
+fi
 DSLOCAL=${PIANO_WALLPAPER_DSLOCAL:-/private/var/db/dslocal/nodes/Default/users}
-STAMP=${PIANO_WALLPAPER_STAMP:-${PIANO_USERLAND_ROOT:-}/private/var/db/piano-userland/still-wallpaper-v100-static}
+STAMP=${PIANO_WALLPAPER_STAMP:-${PIANO_USERLAND_ROOT:-}/private/var/db/piano-userland/still-wallpaper-v110-static}
 RO='-o root -g wheel'
 [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && RO=
 [ -n "$S" ] || { echo "still-wallpaper: no files in ${1:+$1, }/private/var/piano/wallpaper or /usr/local/share/piano/wallpaper"; exit 0; }
@@ -44,8 +43,9 @@ MIGRATE=0
 [ -e "$STAMP" ] || MIGRATE=1
 T="$W/.piano-still-wallpaper.$$.png"
 NEED_FILE="$W/.piano-still-need.$$"
-trap 'rm -f "$T" "$NEED_FILE"' 0 1 2 3 15
-rm -f "$NEED_FILE"
+PREF_TMP="$W/.piano-still-prefs.$$.plist"
+trap 'rm -f "$T" "$NEED_FILE" "$PREF_TMP"' 0 1 2 3 15
+rm -f "$NEED_FILE" "$PREF_TMP"
 I="$S/still.png"
 CONVERTED=0
 CONVERT_TRIED=0
@@ -68,12 +68,52 @@ ensure_stock_image() {
   fi
 }
 is_aerial_or_default() {
-  grep -a -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh)' "$1" ||
-    plutil -p "$1" 2>/dev/null | grep -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh)|"Provider" => "default"'
+  grep -a -Eq 'WallpaperAerials|com\.apple\.wallpaper\.(extension\.aerials|choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh))' "$1" ||
+    plutil -p "$1" 2>/dev/null | grep -Eq 'WallpaperAerials|com\.apple\.wallpaper\.(extension\.aerials|choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh))|"Provider" => "default"'
+}
+is_v100_default_desktop() {
+  grep -a -Fq 'file:///System/Library/CoreServices/DefaultDesktop.heic' "$1" ||
+    plutil -p "$1" 2>/dev/null | grep -Fq 'file:///System/Library/CoreServices/DefaultDesktop.heic'
 }
 replaces_choice() {
   [ -f "$1" ] || return 1
-  grep -a -Fq 'UniXNU Still' "$1" || cmp -s "$1" "$2" || { [ "$MIGRATE" = 1 ] && is_aerial_or_default "$1"; }
+  grep -a -Fq 'UniXNU Still' "$1" || cmp -s "$1" "$2" ||
+    { [ "$MIGRATE" = 1 ] && { is_v100_default_desktop "$1" || is_aerial_or_default "$1"; }; }
+}
+ensure_wallpaper_prefs() {
+  p="$1"; uo="$2"
+  pdir="${p%/*}"
+  [ -d "$pdir" ] || install -d $uo -m 700 "$pdir" || return 1
+  ver=$(plutil -extract StoreIndexMigrationVersion raw -o - "$p" 2>/dev/null || echo 0)
+  done_flag=$(plutil -extract SonomaFirstRunMigrationPerformed raw -o - "$p" 2>/dev/null || echo false)
+  case "$ver:$done_flag" in
+    1[0-9]*:true|1[0-9]*:1) return 0 ;;
+  esac
+  rm -f "$PREF_TMP"
+  if [ -f "$p" ] && plutil -lint "$p" >/dev/null 2>&1; then
+    cp "$p" "$PREF_TMP" || return 1
+  else
+    plutil -create binary1 "$PREF_TMP" || return 1
+  fi
+  if plutil -replace StoreIndexMigrationVersion -integer 10 "$PREF_TMP" >/dev/null 2>&1 &&
+      plutil -replace SonomaFirstRunMigrationPerformed -bool YES "$PREF_TMP" >/dev/null 2>&1 &&
+      plutil -convert binary1 "$PREF_TMP" >/dev/null 2>&1 &&
+      install $uo -m 600 "$PREF_TMP" "$p"; then
+    rm -f "$PREF_TMP"
+    return 0
+  fi
+  rm -f "$PREF_TMP"
+  return 1
+}
+clean_aerial_videos() {
+  for vdir in \
+      "$1/Library/Application Support/com.apple.wallpaper/aerials/videos" \
+      "$1/Library/Containers/com.apple.wallpaper.agent/Data/Library/Application Support/com.apple.wallpaper/aerials/videos"; do
+    [ -d "$vdir" ] || continue
+    for mov in "$vdir"/*.mov; do
+      [ -f "$mov" ] && [ ! -L "$mov" ] && rm -f "$mov"
+    done
+  done
 }
 # The login window's picture of one GeneratedUID: absent and ours are written; a different existing choice is the user's.
 # Fast path: on first boot or migration, immediately stage still.png + Metadata.plist (<5 ms) before sips runs so SecurityAgent
@@ -141,8 +181,16 @@ for f in "$DSLOCAL"/*.plist; do
       UO="-o $u -g $gid"
       [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && UO=
       [ -d "$L" ] || install -d $UO -m 700 "$L"
-      install -d $UO -m 755 "$L/com.apple.wallpaper" "$L/com.apple.wallpaper/Store" &&
-        install $UO -m 644 "$S/Index.plist" "$i" || { store=failed; failed=1; }
+      if install -d $UO -m 755 "$L/com.apple.wallpaper" "$L/com.apple.wallpaper/Store" &&
+          install $UO -m 644 "$S/Index.plist" "$i"; then
+        ensure_wallpaper_prefs "$h/Library/Preferences/com.apple.wallpaper.plist" "$UO" || true
+        if [ -d "$h/Library/Containers/com.apple.wallpaper.agent/Data/Library" ]; then
+          ensure_wallpaper_prefs "$h/Library/Containers/com.apple.wallpaper.agent/Data/Library/Preferences/com.apple.wallpaper.plist" "$UO" || true
+        fi
+        [ "$MIGRATE" != 1 ] || clean_aerial_videos "$h"
+      else
+        store=failed; failed=1
+      fi
     fi
   fi
   echo "still-wallpaper: uid $u: login picture $login, store $store"
@@ -157,7 +205,7 @@ fi
 if [ "$MIGRATE" = 1 ] && [ "$saw_store" = 1 ] && [ "$failed" = 0 ]; then
   install -d $RO -m 755 "${STAMP%/*}" && install $RO -m 644 /dev/null "$STAMP" || true
   if [ -z "${PIANO_WALLPAPER_NOCHOWN:-}" ]; then
-    for pid in $(ps -axo pid,comm 2>/dev/null | awk '/WallpaperAgent$/ {print $1}'); do
+    for pid in $(ps -axo pid=,comm= 2>/dev/null | awk '/\/(WallpaperAgent|WallpaperAerialsExtension)$|^(WallpaperAgent|WallpaperAerialsExtension)$/ {print $1}'); do
       kill -TERM "$pid" 2>/dev/null || true
     done
   fi

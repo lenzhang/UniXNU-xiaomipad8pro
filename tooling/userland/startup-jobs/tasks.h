@@ -178,4 +178,7 @@ static const struct Task tasks[] = {
     { .scope = AQUA, .label = "com.unixnu.piano-store-apps",
       .argv = (const char *const[]){"/usr/local/libexec/piano-store-apps", NULL},
       .flags = AT_LOAD },
+    { .scope = AQUA, .label = "com.unixnu.piano-wallpaper-sync",
+      .argv = (const char *const[]){"/usr/local/libexec/piano-wallpaper-sync", "--apply", NULL},
+      .flags = AT_LOAD | ONLY_ONCE },
 };

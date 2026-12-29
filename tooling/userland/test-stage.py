@@ -203,11 +203,12 @@ def manifest_tests(tmp):
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
     check(loose == set(), 'no loose /Library agent (docs/startup-jobs.md)')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
-    check(sorted(wall) == ['/usr/local/libexec/piano-still-wallpaper',
+    check(sorted(wall) == ['/usr/local/libexec/piano-still-wallpaper', '/usr/local/libexec/piano-wallpaper-sync',
                            '/usr/local/share/piano/wallpaper/Index.plist', '/usr/local/share/piano/wallpaper/Metadata.plist',
                            '/usr/local/share/piano/wallpaper/still.png'] and
+          wall['/usr/local/libexec/piano-wallpaper-sync']['trust'] and
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
-          'piano-still-wallpaper: the script and its three data files (0644, no CDHash)')
+          'piano-still-wallpaper: the boot script, Aqua sync Mach-O and three data files (0644, no CDHash)')
     check(names['piano-wifi']['planned'] and {n for n, u in names.items() if u['planned']} == {'piano-wifi'},
           'piano-wifi is the planned unit (the settings app, the pane\'s fallback, is staged since combined13)')
     check(all(u['on'] for u in plan['units']), 'every unit is on')
@@ -1908,6 +1909,7 @@ def live_tests(tmp):
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
+                              '/usr/local/libexec/piano-wallpaper-sync',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
                               '/usr/local/bin/piano-gpu-microbench', '/usr/local/bin/piano-pixel-regression',

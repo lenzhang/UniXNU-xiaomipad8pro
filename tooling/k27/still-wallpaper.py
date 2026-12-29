@@ -7,17 +7,18 @@ tooling/k27/still-wallpaper.sh installs at boot, written here once, the same byt
 
 - still.png: the fallback picture, one colour (#5A4A2E, a dark ochre: neither the grey of an undrawn wallpaper nor black nor the boot
   screen's blue), 3200x2136 (the panel), about 20 KB. The login window normally shows a PNG made at boot from macOS 27.3's own
-  /System/Library/CoreServices/DefaultDesktop.heic; this fallback is used only when that stock picture is missing or cannot be converted.
+  /System/Library/Wallpapers/.default/DefaultAerial.jpg; this fallback is used only when that stock picture is missing or cannot be converted.
   The login window reads /var/db/Wallpapers/<GeneratedUID>/Wallpaper.png before it falls back to the default aerial video (macOS 26's
   code; macOS 27's console of run 20261112-104004: SecurityAgent "Failed to load wallpaper image for user with UUID ...", ImageIO
   "can't open '/var/db/Wallpapers/...'", then the video's decoder).
 - Metadata.plist: what wallpaperexportd writes beside that picture, the choice it was exported from (an image file choice of the stock
-  picture on the system volume): the wallpaper agent compares it with the account's choice at login and exports again when they differ.
+  Golden Gate still picture on the system volume, avoiding DefaultDesktop.heic which WallpaperAgent's SonomaTransformer remaps to dynamic):
+  UseAsDesktopWallpaperAndScreenSaverWallpaper is True with ImageFormatVersion 1 and IsSystemDefault False so lock/idle export agrees.
   No Apple picture or property list is stored in this repository or staged; the stock picture is read on the tablet at run time.
-- Index.plist: the account's wallpaper store (~/Library/Application Support/com.apple.wallpaper/Store/Index.plist) with the same choice
-  for every space and display and for SystemDefault, for the desktop and idle/lock screen after login; written where the account has
-  none, the existing choice is ours, or (once on upgrade to v1.0.0) the store still points at Provider 'default' or Aerials.
-The formats are those of macOS 26's own files (binary property lists); macOS 27.3's stock picture path was read on the tablet.
+- Index.plist: the account's wallpaper store (~/Library/Application Support/com.apple.wallpaper/Store/Index.plist) with the same static
+  choice pinned across AllSpacesAndDisplays, Idle and SystemDefault, for both desktop and lock/idle wake after login; written where the
+  account has none, the existing choice is ours, or (once on upgrade to v1.1.0) the store still points at our v1.0.0 DefaultDesktop.heic
+  seed, Provider 'default', or Aerials.
 """
 import datetime
 import plistlib
@@ -29,7 +30,7 @@ from urllib.parse import quote
 
 WIDTH, HEIGHT = 3200, 2136
 COLOR = (0x5A, 0x4A, 0x2E)
-PICTURE_PATH = '/System/Library/CoreServices/DefaultDesktop.heic'
+PICTURE_PATH = '/System/Library/Wallpapers/.default/DefaultAerial.jpg'
 PICTURE = 'file://' + quote(PICTURE_PATH)
 # A fixed time for the store's LastSet/LastUse: the staged seed keeps its identity across rebuilds.
 WHEN = datetime.datetime(2026, 11, 12, 0, 0, 0)
@@ -59,10 +60,14 @@ def main():
     files = {
         'still.png': png(WIDTH, HEIGHT, COLOR),
         'Metadata.plist': binary({'Content': {'Choices': [choice], 'OptionValues': '$null', 'Shuffle': '$null',
-                                              'UseAsDesktopWallpaperAndScreenSaverWallpaper': False}}),
+                                              'UseAsDesktopWallpaperAndScreenSaverWallpaper': True},
+                                  'ImageFormatVersion': 1,
+                                  'IsSystemDefault': False}),
         'Index.plist': binary({
             'AllSpacesAndDisplays': linked,
-            'Displays': {}, 'Spaces': {},
+            'Displays': {},
+            'Idle': linked,
+            'Spaces': {},
             'SystemDefault': linked}),
     }
     for name, data in files.items():

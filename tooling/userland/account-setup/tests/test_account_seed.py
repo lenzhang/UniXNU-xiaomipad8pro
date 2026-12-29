@@ -121,6 +121,11 @@ class Account(unittest.TestCase):
         self.assertEqual(wp_owner, [0o644, 501, 20])
         self.assertEqual(wp_store['SystemDefault']['Linked']['Content']['Choices'][0]['Provider'],
                          'com.apple.wallpaper.choice.image')
+        self.assertEqual(wp_store['Idle']['Linked']['Content']['Choices'][0]['Provider'],
+                         'com.apple.wallpaper.choice.image')
+        wp_prefs, *wp_prefs_owner = entries[f'{HOME}/{seed.WALLPAPER_PREFS}']
+        self.assertEqual(wp_prefs_owner, [0o600, 501, 20])
+        self.assertEqual(wp_prefs, {'SonomaFirstRunMigrationPerformed': True, 'StoreIndexMigrationVersion': 10})
         self.assertIs(entries[f'{HOME}/{seed.ASSISTANT_PREFS}'][0]['Assistant Enabled'], False)
         self.assertIs(entries[seed.SOFTWARE_UPDATE][0]['AutomaticDownload'], False)
 
