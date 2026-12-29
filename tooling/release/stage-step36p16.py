@@ -26,6 +26,9 @@ DIRECT_SOURCE_23 = '4aacb16e59601ab27369d472a4bd1ba37bd69b54'
 DIRECT_SOURCE_24 = '0d747e02438c22232c37167b331817caed6bcc05'
 # The Merge #168 producer of Step 3.6.25 (the Direct Metal chunk-retirement fix), pinned by its signed bytes below.
 DIRECT_SOURCE_25 = '3e1b9ff2b56babf81f1d4e7292958c587e002f62'
+# The unified Merge #207 producer of Step 3.6.26, built at Merge #208 (BUILD-s36p26-metal-m207.md), pinned by its signed
+# bytes below.
+DIRECT_SOURCE_26 = '556ad9a3e91b1f0a95ee72b9e20c8af812057c03'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -62,6 +65,10 @@ UNIFIED_EXECUTABLES = {
         'hybrid': '52bfab33fe6d3f031067885effcceb7b065c62cfc459e25afa8f1802ec0c1723',
         'pure-direct': 'e9457571248df518f2d424689dc49354d7b3839e34fe1f1ee9e5ae9ac49de7ef',
     },
+    26: {
+        'hybrid': '9d8f21c97dc426a5e147c7dac5662b28715579b2d0f00c08d9a43c9cb7383eb5',
+        'pure-direct': 'a674c3153fb2f5ffd35813efc47199c9e51c0a1b8a3953a423fd2d9bce87ddee',
+    },
 }
 # The signed Direct dylib that both bundles of a step carry, by release step. The producers of Step 3.6.22 and
 # Step 3.6.23 stage it beside the bundles as well.
@@ -70,14 +77,22 @@ DIRECT_DYLIBS = {
     23: 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934',
     24: '73d197f390ffbf3562f0b434d4e0f1bdd521f06ba866024283aed3415e4f658b',
     25: 'b70037ad452030078d937f974b178d9928739d70279d3987fe6dc845463ec7dc',
+    26: '7a8dcbf30ade8711655badd621a4eca2067e94eb62cb1c5a37c5f12ff2910ddf',
 }
 # {release step: installed predecessor step}. A release reads the installed trust through --step<N>, where N is this
 # table's entry: the kit's ul-s36p<N>/live and K-s36p<N>.macho.trustcache. Step 3.6.24 was held at NO-GO and never
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
-# before it.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23}
+# before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
+# From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
+# remote-call library and the calculator skel the CLI's handle_invoke URI needs, plus the arm64e builds when staged.
+FASTRPC_STEP = 26
+FASTRPC_UNIT = 'piano-fastrpc-tools'
+FASTRPC_DEST = '/usr/local/libexec/piano-fastrpc'
+FASTRPC_FILES = ('piano-fastrpc-hello', 'libcdsprpc.dylib', 'libcalculator_skel.so')
+FASTRPC_OPTIONAL = ('arm64e/piano-fastrpc-hello', 'arm64e/libcdsprpc.dylib')
 # The first step whose carried rows must be as fresh as the tree: from Step 3.6.23 on, a carried unit whose sources
 # changed after the carried bytes were built is rebuilt (--rebuild-unit), replaced (--replace-bundle) or explicitly
 # accepted (--accept-stale UNIT=REASON); it is never shipped stale silently.
@@ -92,8 +107,10 @@ ADDON_SOURCES = {
     'piano-camera-apps': ('tooling/camera/extension', 'tooling/camera/CameraIspPolish.h',
                           'tooling/camera/CameraLiveIsp.h', 'tooling/camera/CameraStill.h'),
 }
-# Rows that are never carried: the stager rebuilds them from the producers below.
-STAGER_UNITS = (GPU_UNIT, 'piano-direct-pure', 'piano-direct-metal', 'vtenc-probe')
+# Rows that are never carried: the stager rebuilds them from the producers below. The freshness gate skips the units
+# the stager owns outright; the carried vtenc-probe row only has its bytes swapped, so it stays under the gate.
+STAGER_OWNED = (GPU_UNIT, 'piano-direct-pure', 'piano-direct-metal', FASTRPC_UNIT)
+STAGER_UNITS = (*STAGER_OWNED, 'vtenc-probe')
 
 
 def unit_sources(manifest):
@@ -317,17 +334,47 @@ def verify_archive(live, tree, bundles):
     print(f'PASS {len(files)} files read back from the live archive')
 
 
+def fastrpc_rows(stage_dir):
+    """([(row, bytes)], {name: identity}) for the _modver=1.0 FastRPC userland in STAGE_DIR: its SHA256SUMS verified,
+    the three required files and any arm64e builds installed under FASTRPC_DEST, every Mach-O's signature read."""
+    sums = stage_dir / 'SHA256SUMS'
+    if not sums.is_file():
+        raise SystemExit(f'--fastrpc-stage {stage_dir}: no SHA256SUMS')
+    subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=stage_dir, check=True)
+    listed = {line.split(None, 1)[1].strip().lstrip('*') for line in sums.read_text().splitlines() if line.strip()}
+    names = [*FASTRPC_FILES, *(name for name in FASTRPC_OPTIONAL if (stage_dir / name).is_file())]
+    missing = [name for name in names if name not in listed]
+    if missing:
+        raise SystemExit(f'--fastrpc-stage {stage_dir}: not in its SHA256SUMS: {", ".join(missing)}')
+    rows, record = [], {}
+    for name in names:
+        path = stage_dir / name
+        data = path.read_bytes()
+        if hashes(name, data):
+            record[name] = identity(path)
+        else:
+            record[name] = {'bytes': len(data), 'sha256': stage.sha(data)}
+        rows.append((file_row(FASTRPC_UNIT, f'{FASTRPC_DEST}/{name}', name, data), data))
+    if not all(name in record and 'cdhash' in record[name] for name in FASTRPC_FILES[:2]):
+        raise SystemExit(f'--fastrpc-stage {stage_dir}: piano-fastrpc-hello and libcdsprpc.dylib are signed Mach-Os')
+    return rows, record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
     parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Steps 3.6.24 and 3.6.25')
+    parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
+    parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
+                        help=f'Step 3.6.{FASTRPC_STEP} on: the _modver=1.0 FastRPC userland (SHA256SUMS inside) '
+                        f'installed under {FASTRPC_DEST}')
     parser.add_argument('--rebuild-unit', action='append', default=[], metavar='UNIT',
                         help='Step 3.6.23 on: rebuild a carried configs/userland.toml unit from this tree')
     parser.add_argument('--replace-bundle', action='append', default=[], metavar='UNIT=DIR',
@@ -354,6 +401,8 @@ def main():
         if (getattr(args, f'step{prior_step}') is not None) != (args.step in followers):
             parser.error(f'--step{prior_step} is required only for Step 3.6.{followers[0]}'
                          + (f' and Step 3.6.{followers[-1]}' if len(followers) > 1 else ''))
+    if (args.step >= FASTRPC_STEP) != (args.fastrpc_stage is not None):
+        parser.error(f'--fastrpc-stage is required only from Step 3.6.{FASTRPC_STEP} on')
     release = f's36p{args.step}'
     out = args.out.resolve()
     prior = args.predecessor / 'ul-s36p15/live'
@@ -482,7 +531,9 @@ def main():
     probe_data = probe.read_bytes()
     dest = '/usr/local/bin/vtenc-probe'
 
-    kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))]
+    fastrpc_stage_rows, fastrpc_tools = fastrpc_rows(args.fastrpc_stage) if args.fastrpc_stage else ([], {})
+    kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))
+            and not (fastrpc_stage_rows and row[8].startswith(FASTRPC_DEST + '/'))]
     by_unit = {}
     for row in kept:
         by_unit.setdefault(row[0], []).append(row[8])
@@ -499,7 +550,7 @@ def main():
             replacements.update({target: (unit, f'bundle {Path(directory).name}', data) for target, data in
                                  bundle_replacement(unit, by_unit[unit], Path(directory).resolve()).items()})
         freeze = args.carried_freeze or json.loads((args.predecessor / 'manifest.json').read_text())['source_freeze']
-        carried_units = set(by_unit) - set(STAGER_UNITS[:3])
+        carried_units = set(by_unit) - set(STAGER_OWNED)
         report = freshness(carried_units, unit_sources(REPO / 'configs/userland.toml'),
                            set(args.rebuild_unit) | set(replace_bundles), accepted,
                            lambda paths: changed_paths(freeze, paths))
@@ -531,7 +582,7 @@ def main():
         carried.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                              sha256=checksum, staged=staged, dest=target, label=label), data))
     assert not replacements, sorted(replacements)
-    items = [*carried, *gpu_rows, *pure_rows, *bench_rows]
+    items = [*carried, *gpu_rows, *pure_rows, *bench_rows, *fastrpc_stage_rows]
     tree = stage.staging_tree({}, items)
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
@@ -548,7 +599,8 @@ def main():
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
-    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21 or args.step22 or args.step23
+    trust_predecessor = (getattr(args, f'step{INSTALLED_PREDECESSOR[args.step]}')
+                         if args.step in INSTALLED_PREDECESSOR else None)
     if trust_predecessor:
         trust_step = INSTALLED_PREDECESSOR[args.step]
         trust_base = f'Step 3.6.{trust_step}'
@@ -567,6 +619,11 @@ def main():
     assert installed == prior_hashes | {bytes.fromhex(cdhash) for cdhash in wanted}
     untrusted = sorted(cdhash for cdhash in overlay if bytes.fromhex(cdhash) not in installed)
     assert not untrusted
+    if fastrpc_tools:
+        # Every FastRPC Mach-O the release installs is in the trust cache it ships.
+        assert all(bytes.fromhex(entry['cdhash']) in installed for entry in fastrpc_tools.values() if 'cdhash' in entry)
+        fastrpc_tools = {'destination': FASTRPC_DEST, 'unit': FASTRPC_UNIT, 'files': fastrpc_tools,
+                         'stage_sums_sha256': digest(args.fastrpc_stage / 'SHA256SUMS')}
     for path in (live / 'kernel.macho.trustcache', out / f'K-{release}.macho.trustcache'):
         path.write_bytes(trust)
 
@@ -581,7 +638,7 @@ def main():
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
                             21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24,
-                            25: DIRECT_SOURCE_25}[args.step],
+                            25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
@@ -616,6 +673,7 @@ def main():
                                              'rebuilt': dest},
                              **({'carried_freshness': report, 'rebuilt_carried': rebuilt}
                                 if args.step >= FRESH_STEP else {}),
+                             **({'fastrpc_m197_tools': fastrpc_tools} if fastrpc_tools else {}),
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),

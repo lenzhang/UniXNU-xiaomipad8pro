@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Host tests for the Step 3.6.23 composer gate: every firmware file the forward collection pins is on the forward ESP."""
 import hashlib
+import json
+import os
 from pathlib import Path
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -180,7 +183,7 @@ class InstalledPredecessor(unittest.TestCase):
              '--step22 is required only for Step 3.6.23'),
             (['--step', '24', '--audited-kc-dir', 'k'], refused),
             (['--step', '25', '--audited-kc-dir', 'k', '--step24', 'x'], 'unrecognized arguments: --step24'),
-            (['--step', '25'], '--audited-kc-dir is required only for Steps 3.6.18 through 3.6.25'),
+            (['--step', '25'], '--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26'),
         ):
             with self.subTest(argv=argv):
                 result = self.compose(*argv, 'p', 'o', 'l', 'a', 'b')
@@ -195,13 +198,302 @@ class InstalledPredecessor(unittest.TestCase):
         self.assertIn('FileNotFoundError', result.stderr)
 
     def test_the_tables_name_the_installed_step_of_each_release(self):
-        self.assertEqual(COMPOSE['INSTALLED_PREDECESSOR'], {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        self.assertEqual({step: prior for step, prior in COMPOSE['INSTALLED_PREDECESSOR'].items() if step <= 25},
+                         {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
         compose = COMPOSER.read_text()
         self.assertIn('alternate_step = str(INSTALLED_PREDECESSOR[args.step])', compose)
         self.assertIn("f\"esp-{alternate_release}-{pad}-{alternate_pins['tag']}.img\"", compose)
         # The Step 3.6.23 live stage the wrappers verify is the table's entry for both steps that follow it.
         self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['23'],
                          '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618')
+
+
+class Step26Options(unittest.TestCase):
+    """The composer's gate for Step 3.6.26: the installed Step 3.6.25 kit (--step25) and the mTHP boot default."""
+
+    def compose(self, *argv):
+        return subprocess.run([sys.executable, '-B', str(COMPOSER), *argv, 'p', 'o', 'l', 'a', 'b'],
+                              capture_output=True, text=True)
+
+    def test_refusals(self):
+        for argv, message in (
+            (['--step', '26', '--audited-kc-dir', 'k'], '--step25 is required only for Step 3.6.26'),
+            (['--step', '26', '--audited-kc-dir', 'k', '--step23', 'x'],
+             '--step23 is required only for Step 3.6.24 and Step 3.6.25'),
+            (['--step', '25', '--audited-kc-dir', 'k', '--step23', 'x', '--step25', 'y'],
+             '--step25 is required only for Step 3.6.26'),
+            (['--step', '25', '--audited-kc-dir', 'k', '--step23', 'x', '--mthp-mode', '1'],
+             '--mthp-mode is for Step 3.6.26 on'),
+            (['--step', '26', '--audited-kc-dir', 'k', '--step25', 'x', '--mthp-mode', '2'],
+             "argument --mthp-mode: invalid choice: '2'"),
+            (['--step', '26'], '--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26'),
+            (['--step', '27'], "argument --step: invalid choice: '27'"),
+        ):
+            with self.subTest(argv=argv):
+                result = self.compose(*argv)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_step_26_passes_the_option_gate_with_step_3_6_25(self):
+        for mode in ([], ['--mthp-mode', '0'], ['--mthp-mode', '1'], ['--mthp-mode', '3']):
+            with self.subTest(mode=mode):
+                result = self.compose('--step', '26', '--step25', 'x', '--audited-kc-dir', 'k', *mode)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn('is required only for', result.stderr)
+                self.assertIn('FileNotFoundError', result.stderr)
+
+    def test_tables(self):
+        self.assertEqual(COMPOSE['INSTALLED_PREDECESSOR'][26], 25)
+        self.assertEqual(COMPOSE['PREDECESSOR_STAGE_SUMS']['25'],
+                         'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f')
+        self.assertEqual((COMPOSE['FORWARD_BOOT_STEP'], COMPOSE['MTHP_DEFAULT'], COMPOSE['MTHP_MODES']),
+                         (26, 3, (0, 1, 3)))
+        compose = COMPOSER.read_text()
+        self.assertIn('25: 25, 26: 26}.get(args.step, 17)', compose)
+        self.assertIn('replaced=sorted(pad_replacements)', compose)
+        self.assertIn("qualify-nvram-pathb.sh', '--check'", compose)
+        self.assertIn("check-fastrpc-boot-pair.py',", compose)
+
+
+class AlternateEsp(unittest.TestCase):
+    """The installed ESP of the predecessor kit: Path B provisioning left esp-<release>-<pad>-<tag>-pathb.img."""
+
+    def setUp(self):
+        self.persist = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.persist)
+        self.find = COMPOSE['alternate_esp_path']
+
+    def touch(self, *names):
+        for name in names:
+            (self.persist / name).write_bytes(b'esp')
+
+    def test_pins_name_the_image(self):
+        self.touch('esp-s36p25-pad1-k407eba08.img', 'esp-s36p25-pad1-k407eba08-pathb.img')
+        pad = {'new_image': 'esp-s36p25-pad1-k407eba08-pathb.img'}
+        self.assertEqual(self.find(self.persist, 's36p25', 'pad1', 'k407eba08', pad).name, pad['new_image'])
+        pad = {'new_image': 'esp-s36p25-pad1-k407eba08.img'}
+        self.assertEqual(self.find(self.persist, 's36p25', 'pad1', 'k407eba08', pad).name, pad['new_image'])
+
+    def test_the_path_b_image_beside_the_forward_esp_wins(self):
+        self.touch('esp-s36p25-pad2-k407eba08.img', 'esp-s36p25-pad2-k407eba08-pathb.img')
+        self.assertEqual(self.find(self.persist, 's36p25', 'pad2', 'k407eba08', {}).name,
+                         'esp-s36p25-pad2-k407eba08-pathb.img')
+
+    def test_a_kit_without_path_b_keeps_its_forward_esp(self):
+        self.touch('esp-s36p23-pad1-k5bac90d8.img')
+        self.assertEqual(self.find(self.persist, 's36p23', 'pad1', 'k5bac90d8', {'new': 'x'}).name,
+                         'esp-s36p23-pad1-k5bac90d8.img')
+
+    def test_a_missing_image_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, 'no installed s36p25 ESP'):
+            self.find(self.persist, 's36p25', 'pad1', 'k407eba08', {})
+        self.touch('esp-s36p25-pad1-k407eba08.img')
+        with self.assertRaisesRegex(SystemExit, 'pathb.img'):
+            # A pinned image never falls back to another one.
+            self.find(self.persist, 's36p25', 'pad1', 'k407eba08', {'new_image': 'esp-s36p25-pad1-k407eba08-pathb.img'})
+
+
+BOOT_ARGS = COMPOSE['boot_args']
+PATH_B = COMPOSE['nvram_path_b']
+LINE = ('debug=0x14e native-ufs-root=1 piano-boot-guard=180 data-persist=2 native-ufs-pool-only=1 '
+        'piano-boot-args=macos droidvm-utc=1794497308 piano-dpu-dyn-refresh=1')
+DIAG = LINE.replace('piano-boot-args=macos', 'piano-boot-args=macos piano-reset-after=240 piano-reset-to=bootloader')
+FASTBOOT = 'debug=0x14e data-persist=0 piano-reset-after=1 piano-reset-to=bootloader piano-gpu=0'
+
+
+def menu(main=LINE, diag=DIAG, timeout=0, drop=()):
+    entries = [('macos-27.3', 'xnu', main), ('macos-27.3-diag', 'xnu', diag), ('maint-linux', 'linux', 'rdinit=/init'),
+               ('fastboot', 'xnu', FASTBOOT)]
+    text = f'# fixture\nversion = 1\n[boot]\ntimeout = {timeout}\ndefault = "macos-27.3"\n[kits]\nautoload = false\n'
+    for name, kind, args in entries:
+        if name in drop:
+            continue
+        text += (f'[[entry]]\nid = "{name}"\ntitle = "{name}"\ntype = "{kind}"\n'
+                 f'path = "Payloads/k273/kernel.macho"\nargs = "{args}"\n')
+    text += '[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
+    return text.encode()
+
+
+class ForwardMenu(unittest.TestCase):
+    """forward_menu: validation_disables=0x800 leads the two macOS lines; nothing else in the menu changes."""
+
+    def test_only_the_two_macos_lines_change(self):
+        old = menu()
+        new, lines = COMPOSE['forward_menu'](old)
+        self.assertEqual(lines, {'macos-27.3': f'validation_disables=0x800 {LINE}',
+                                 'macos-27.3-diag': f'validation_disables=0x800 {DIAG}'})
+        changed = [(a, b) for a, b in zip(old.decode().split('\n'), new.decode().split('\n')) if a != b]
+        self.assertEqual(changed, [(f'args = "{LINE}"', f'args = "validation_disables=0x800 {LINE}"'),
+                                   (f'args = "{DIAG}"', f'args = "validation_disables=0x800 {DIAG}"')])
+        self.assertIn(f'args = "{FASTBOOT}"', new.decode())
+        parsed = COMMON.toml_loads(new.decode())
+        self.assertEqual((parsed['boot']['timeout'], parsed['boot']['default']), (0, 'macos-27.3'))
+        # Idempotent: a menu that already leads with the key is left as it is.
+        self.assertEqual(COMPOSE['forward_menu'](new), (new, lines))
+
+    def test_refusals(self):
+        for data, message in (
+            (menu(main=LINE + ' piano-reset-after=60'), 'must not carry piano-reset-after'),
+            (menu(main='validation_disables=0x0 ' + LINE), 'another validation_disables'),
+            (menu(diag=DIAG.replace(' piano-dpu-dyn-refresh=1', '')), 'lacks piano-dpu-dyn-refresh=1'),
+            (menu(main=LINE + ' x' * 440), 'over 1023'),
+            (menu(timeout=5), 'timeout = 0'),
+            (menu(drop=('macos-27.3-diag',)), 'expected one args line'),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(SystemExit, message):
+                    COMPOSE['forward_menu'](data)
+
+
+def adt(tail=b'piano-rtc=1 piano-vm-mthp64k=1 piano-pon-history=1\0', handoff=None):
+    props = [('name', b'chosen\0'), ('nvram-proxy-data', bytes(8192)),
+             ('nvram-bank-size', struct.pack('<I', 8192)), ('nvram-bank-count', struct.pack('<I', 1))]
+    if tail:
+        props.append(('piano-boot-args-macos', tail))
+    if handoff:
+        props.append((PATH_B.PROP, handoff))
+    chosen = [[[name, len(value), value, None] for name, value in props], []]
+    return BOOT_ARGS.serialize([[['name', 12, b'device-tree\0', None]], [chosen]])
+
+
+class ForwardAdt(unittest.TestCase):
+    """forward_adt: piano-oryon-prime-pull=1 and piano-vm-mthp64k=<mode> in the line's ADT tail, never repeated."""
+
+    def tail(self, data):
+        return BOOT_ARGS.sets(data)['piano-boot-args-macos'].split()
+
+    def test_modes(self):
+        line = f'validation_disables=0x800 {LINE}'
+        for mode, expected in (
+            (3, ['piano-rtc=1', 'piano-vm-mthp64k=3', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
+            (1, ['piano-rtc=1', 'piano-vm-mthp64k=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
+            (0, ['piano-rtc=1', 'piano-pon-history=1', 'piano-oryon-prime-pull=1']),
+        ):
+            with self.subTest(mode=mode):
+                new = COMPOSE['forward_adt'](adt(), line, mode)
+                self.assertEqual(self.tail(new), expected)
+                merged, status = BOOT_ARGS.merged(line, new)
+                self.assertEqual(status, 'appended')
+                self.assertTrue(merged.startswith('validation_disables=0x800 ') and merged.endswith(' '.join(expected)))
+                # Applying it again changes nothing: one token per key.
+                self.assertEqual(COMPOSE['forward_adt'](new, line, mode), new)
+
+    def test_duplicates_collapse_and_absent_keys_are_added(self):
+        new = COMPOSE['forward_adt'](adt(b'piano-oryon-prime-pull=0 a830-x=1 piano-oryon-prime-pull=0\0'), LINE, 3)
+        self.assertEqual(self.tail(new), ['piano-oryon-prime-pull=1', 'a830-x=1', 'piano-vm-mthp64k=3'])
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(SystemExit, 'selects no piano-boot-args set'):
+            COMPOSE['forward_adt'](adt(), LINE.replace('piano-boot-args=macos', ''), 3)
+        with self.assertRaisesRegex(SystemExit, 'selects no piano-boot-args set'):
+            COMPOSE['forward_adt'](adt(), LINE.replace('piano-boot-args=macos', 'piano-boot-args=0'), 3)
+        with self.assertRaisesRegex(SystemExit, 'no /chosen/piano-boot-args-macos'):
+            COMPOSE['forward_adt'](adt(tail=None), LINE, 3)
+
+
+LBA, PAGES = 90734586, 33554432
+IDENTITY = bytes(range(32))
+
+
+def binding_bytes(magic=PATH_B.MAGIC, lba=LBA):
+    return magic + b'\x11' * 16 + b'\x22' * 16 + IDENTITY + struct.pack('<QQII', lba, PAGES, 1, 0)
+
+
+class PathB(unittest.TestCase):
+    """stage_path_b: the ledger's provisioned binding becomes one 120-byte /chosen/piano-nvram-path-b."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.binding = self.directory / 'nvram-binding.bin'
+        self.binding.write_bytes(binding_bytes())
+        self.seed = {'identity_sha256': IDENTITY.hex(), 'pages': PAGES}
+        self.store = {'partition': 'macos_data', 'first_lba': LBA, 'reserve_blocks': 262144}
+        self.kc = b'\xcf\xfa\xed\xfe' + PATH_B.KC_MARKER
+
+    def stage(self, data, **change):
+        values = {'binding': self.binding, 'seed': self.seed, 'store': self.store,
+                  'line': f'validation_disables=0x800 {LINE}', 'kc': self.kc, **change}
+        return COMPOSE['stage_path_b'](data, values['binding'], values['seed'], values['store'], values['line'],
+                                       values['kc'])
+
+    def test_the_binding_is_staged_once_with_120_bytes(self):
+        base = COMPOSE['forward_adt'](adt(), LINE, 3)
+        staged, record, handoff = self.stage(base)
+        self.assertEqual(len(handoff), 120)
+        self.assertEqual(handoff, binding_bytes() + bytes(24))
+        self.assertEqual(record['binding_sha256'], hashlib.sha256(binding_bytes()).hexdigest())
+        self.assertEqual(record['data_first_lba'], LBA)
+        self.assertFalse(record['requires_self_contained_data'])
+        self.assertEqual(COMPOSE['installed_handoff'](staged), handoff)
+        self.assertIsNone(COMPOSE['installed_handoff'](base))
+        self.assertEqual(len(staged) - len(base), 36 + 120)
+        # Re-staging the same binding over a Path B ADT leaves one property, byte for byte the same ADT.
+        self.assertEqual(self.stage(staged)[0], staged)
+        # The boot-args set survives the handoff.
+        self.assertIn('piano-oryon-prime-pull=1', BOOT_ARGS.sets(staged)['piano-boot-args-macos'].split())
+
+    def test_refusals(self):
+        base = adt()
+        self.binding.write_bytes(binding_bytes(magic=b'XNVRMAP1'))
+        with self.assertRaisesRegex(SystemExit, 'NVRAM binding requires'):
+            self.stage(base)
+        self.binding.write_bytes(binding_bytes(lba=LBA + 1))
+        with self.assertRaisesRegex(SystemExit, 'NVRAM binding requires'):
+            self.stage(base)
+        self.binding.write_bytes(binding_bytes())
+        with self.assertRaisesRegex(SystemExit, 'NVRAM binding requires'):
+            self.stage(base, kc=b'\xcf\xfa\xed\xfe no marker')
+        with self.assertRaisesRegex(SystemExit, 'NVRAM binding requires'):
+            self.stage(base, line=LINE.replace('data-persist=2', 'data-persist=0'))
+        with self.assertRaises(FileNotFoundError):
+            self.stage(base, binding=self.directory / 'missing.bin')
+
+
+# The host's real records, named by the environment (the test is skipped without them): PIANO_RELEASE_LEDGER_ROOT
+# (out/persistent: <serial>/installed.json, nvram-binding.bin and the installed Path B ESPs) and
+# PIANO_RELEASE_STEP15_KIT (the sealed out/step36p15).
+PERSISTENT = Path(os.environ.get('PIANO_RELEASE_LEDGER_ROOT', '/nonexistent'))
+STEP15 = Path(os.environ.get('PIANO_RELEASE_STEP15_KIT', '/nonexistent')) / 'inst-s36p15'
+ROOT = COMPOSE['ROOT']
+REAL = {'pad1': 'private:pad1', 'pad2': 'private:pad2'}
+
+
+@unittest.skipUnless(shutil.which('mtype') and STEP15.is_dir() and all(
+    (PERSISTENT / serial / f'esp-s36p25-{pad}-k407eba08-pathb.img').is_file() for pad, serial in REAL.items()),
+    'PIANO_RELEASE_STEP15_KIT and PIANO_RELEASE_LEDGER_ROOT name the real records')
+class RealPathB(unittest.TestCase):
+    """On the real units' records: the forward ADT re-stages the installed 120-byte handoff byte for byte, and the
+    Step 3.6.15 ADT staged with the ledger's binding is exactly the installed Path B ADT."""
+
+    def test_each_unit(self):
+        for pad, serial in REAL.items():
+            with self.subTest(pad=pad):
+                old_meta = json.loads((STEP15 / f'persist/{pad}/esp-s36p15-{pad}-kf7267aa9.json').read_text())
+                folder = STEP15 / f'esp/{pad}/kf7267aa9'
+                old_adt, old_menu = (folder / 'kernel.macho.adt').read_bytes(), (folder / 'unixnu.toml').read_bytes()
+                pathb = PERSISTENT / serial / f'esp-s36p25-{pad}-k407eba08-pathb.img'
+                installed_adt = subprocess.check_output(['mtype', '-i', pathb, '::/' + ROOT + '.adt'])
+                kc = subprocess.check_output(['mtype', '-i', pathb, '::/' + ROOT])
+                binding = PERSISTENT / serial / 'nvram-binding.bin'
+                new_menu, lines = COMPOSE['forward_menu'](old_menu)
+                line = lines['macos-27.3']
+                self.assertTrue(line.startswith('validation_disables=0x800 ') and len(line.encode()) <= 1023)
+                staged, record, handoff = COMPOSE['stage_path_b'](old_adt, binding, old_meta['seed'],
+                                                                  old_meta['store'], line, kc)
+                self.assertEqual(staged, installed_adt)
+                self.assertEqual(handoff, COMPOSE['installed_handoff'](installed_adt))
+                forward = COMPOSE['forward_adt'](old_adt, line, 3)
+                staged, record, handoff = COMPOSE['stage_path_b'](forward, binding, old_meta['seed'],
+                                                                  old_meta['store'], line, kc)
+                self.assertEqual(handoff, COMPOSE['installed_handoff'](installed_adt))
+                self.assertEqual(len(handoff), 120)
+                tail = BOOT_ARGS.sets(staged)['piano-boot-args-macos'].split()
+                self.assertEqual([w for w in tail if w.startswith(('piano-oryon-prime-pull', 'piano-vm-mthp64k'))],
+                                 ['piano-oryon-prime-pull=1', 'piano-vm-mthp64k=3'])
+                merged, status = BOOT_ARGS.merged(line, staged)
+                self.assertEqual(status, 'appended')
+                self.assertLessEqual(len(merged), BOOT_ARGS.MERGED_MAX)
 
 
 if __name__ == '__main__':

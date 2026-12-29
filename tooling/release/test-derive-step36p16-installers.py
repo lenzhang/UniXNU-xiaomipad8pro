@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise generated Bash stage guards using a scratch stage transition."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 from textwrap import indent
 import unittest
@@ -20,6 +22,7 @@ STEP20_SUM = '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65'
 STEP21_SUM = '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f'
 STEP22_SUM = '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a'
 STEP23_SUM = '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618'
+STEP25_SUM = 'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f'
 OLD_TEMPLATE_LIVE = 'a' * 64
 NEW_STAGE = b'new stage fixture\n'
 EXPECTED = hashlib.sha256(NEW_STAGE).hexdigest()
@@ -227,9 +230,9 @@ remote_command() {{
         derive = (release / 'derive-step36p16-installers.py').read_text()
         self.assertIn(f"'23': '{STEP23_SUM}'", compose)
         # Step 3.6.24 follows the installed Step 3.6.23; the Step 3.6.25 entry extends the same table.
-        self.assertIn('24: 23, 25: 23}', compose)
-        self.assertIn('24: 24, 25: 25}.get(args.step, 17)', compose)
-        self.assertIn('24: 23, 25: 23}', derive)
+        self.assertIn('24: 23, 25: 23', compose)
+        self.assertIn('24: 24, 25: 25', compose)
+        self.assertIn('24: 23, 25: 23', derive)
 
     def test_step25_live_predecessors(self):
         # Step 3.6.24 was held at NO-GO and never installed: both units are still on Step 3.6.23 (installed.json
@@ -252,12 +255,172 @@ remote_command() {{
         # installed Step 3.6.23 (never-installed Step 3.6.24 has no live stage to verify), and no step follows 3.6.24
         # or 3.6.25.
         table = GENERATOR['INSTALLED_PREDECESSOR']
-        self.assertEqual(table, {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        self.assertEqual({step: prior for step, prior in table.items() if step <= 25},
+                         {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
         self.assertNotIn(24, set(table.values()))
-        self.assertNotIn(25, set(table.values()))
-        self.assertNotIn(26, table)
         self.assertIn('alternate_step = INSTALLED_PREDECESSOR.get(step)',
                       (Path(__file__).parent / 'derive-step36p16-installers.py').read_text())
+
+    def test_step26_live_predecessors(self):
+        # Both units run Step 3.6.25 + Path B (installed.json names esp-s36p25-{pad1,pad2}-k407eba08-pathb.img and the
+        # live stage sums read back b957c795...): Step 3.6.26 admits that stage beside Step 3.6.15's and refuses the
+        # Step 3.6.23 one.
+        self.check_live_predecessors(25, STEP25_SUM, STEP23_SUM)
+
+    def test_step26_pins_the_installed_stage(self):
+        for pad in ('pad1', 'pad2'):
+            script = REQUIRE_LIVE_STAGE(BIND(wrapper_fixture(pad), LIVE_SUM, EXPECTED, (25, STEP25_SUM)),
+                                        pad, 15, 25)
+            self.assertIn(f'LIVE_SUMS_25={STEP25_SUM}\n', script)
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.25 first', script)
+            self.assertIn('[[ $LIVE_SUM == "$LIVE_SUMS" || $LIVE_SUM == "$LIVE_SUMS_25" ]]', script)
+            self.assertNotIn('LIVE_SUMS_23=', script)
+
+    def test_step26_follows_the_installed_step_3_6_25(self):
+        table = GENERATOR['INSTALLED_PREDECESSOR']
+        self.assertEqual(table[26], 25)
+        self.assertNotIn(26, set(table.values()))
+        self.assertEqual(GENERATOR['FORWARD_BOOT_STEP'], 26)
+        compose = (Path(__file__).parent / 'compose-step36p16.py').read_text()
+        self.assertIn(f"'25': '{STEP25_SUM}'", compose)
+        self.assertIn('25: 23, 26: 25}', compose)
+        self.assertIn('25: 25, 26: 26}.get(args.step, 17)', compose)
+
+
+# The CHECK_ESP block of install-s36p15.sh as rename() and the KC-and-trust rewrite leave it for Step 3.6.26 (the
+# digests are fixtures).
+ROOT = 'EFI/UniXNU/Payloads/k273/kernel.macho'
+OLD_MENUS = {'pad1': 'a657fc532c3ea9b31aa29169edbc197c918c6c107b478e580186aefa9584fdb4',
+             'pad2': 'f9c314b74d73a92fe23a8dd0a8a08a4ad53c7fdb105e880766b367c2d84732ab'}
+NEW_MENUS = {'pad1': '1' * 64, 'pad2': '2' * 64}
+KC, TRUST, UUID = 'c' * 64, 'd' * 64, '00000000-1111-2222-3333-444444444444'
+CHECK_FIXTURE = ("""    python3 - "$set/esp.json" "$(jget "$I/pins.json" kernel uuid)" <<'CHECK_ESP' >/dev/null 2>&1 """
+                 """&& item OK "ESP delta" "Step 3.6.26 KC and trust over the pinned Step 3.6.15 ESP" """
+                 """|| item BAD "ESP delta" "unexpected payloads"\n""" + f"""import json, sys
+record = json.load(open(sys.argv[1]))
+root = "{ROOT}"
+assert record["step36"]["replaced"] == [root, root + ".trustcache"]
+assert record["step36"]["timeout"] == 0
+assert record["step36"]["display_arg"] == "piano-dpu-dyn-refresh=1"
+assert record["files"]["EFI/UniXNU/unixnu.toml"] == {OLD_MENUS!r}[record["pad"]]
+assert record["files"][root] == "{KC}"
+assert record["files"][root + ".trustcache"] == "{TRUST}"
+assert record["kc"]["kernel"]["uuid"] == sys.argv[2]
+CHECK_ESP
+""")
+
+
+def check_esp(body):
+    """The Python of BODY's CHECK_ESP heredoc."""
+    return re.search(r"<<'CHECK_ESP'[^\n]*\n(.*?)\nCHECK_ESP\n", body, re.DOTALL)[1]
+
+
+def esp_record(pad, menu, replaced=None):
+    return {'pad': pad, 'step36': {'replaced': replaced or sorted([ROOT, ROOT + '.adt', ROOT + '.trustcache',
+                                                                   'EFI/UniXNU/unixnu.toml']),
+                                   'timeout': 0, 'display_arg': 'piano-dpu-dyn-refresh=1'},
+            'files': {'EFI/UniXNU/unixnu.toml': menu, ROOT: KC, ROOT + '.trustcache': TRUST},
+            'kc': {'kernel': {'uuid': UUID}}}
+
+
+class ForwardBootCheck(unittest.TestCase):
+    """Step 3.6.26's installer ESP check: the four replaced payloads and the menu digests the composer pinned."""
+
+    def run_check(self, code, record):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'esp.json'
+            path.write_text(json.dumps(record))
+            return subprocess.run([sys.executable, '-I', '-c', code, str(path), UUID], capture_output=True).returncode
+
+    def bound(self):
+        pins = {'pads': {pad: {'menu_sha256': menu} for pad, menu in NEW_MENUS.items()}}
+        return GENERATOR['bind_forward_boot'](CHECK_FIXTURE, pins, 26, 15)
+
+    def test_the_block(self):
+        body = self.bound()
+        self.assertIn('"ESP delta" "Step 3.6.26 KC, trust, Path B ADT and menu over the pinned Step 3.6.15 ESP"', body)
+        self.assertIn('assert record["step36"]["replaced"] == sorted([root, root + ".adt", root + ".trustcache", '
+                      '"EFI/UniXNU/unixnu.toml"])', body)
+        self.assertIn(f'assert record["files"]["EFI/UniXNU/unixnu.toml"] == {NEW_MENUS!r}[record["pad"]]', body)
+        for menu in OLD_MENUS.values():
+            self.assertNotIn(menu, body)
+        code = check_esp(body)
+        for pad in ('pad1', 'pad2'):
+            with self.subTest(pad=pad):
+                self.assertEqual(self.run_check(code, esp_record(pad, NEW_MENUS[pad])), 0)
+                # The Step 3.6.15 menu, the other unit's menu and the two-payload delta are refused.
+                self.assertNotEqual(self.run_check(code, esp_record(pad, OLD_MENUS[pad])), 0)
+                other = NEW_MENUS['pad2' if pad == 'pad1' else 'pad1']
+                self.assertNotEqual(self.run_check(code, esp_record(pad, other)), 0)
+                self.assertNotEqual(self.run_check(code, esp_record(pad, NEW_MENUS[pad], [ROOT, ROOT + '.trustcache'])),
+                                    0)
+                self.assertNotEqual(self.run_check(code, esp_record(
+                    pad, NEW_MENUS[pad], [ROOT, ROOT + '.adt', ROOT + '.trustcache'])), 0)
+        # The Step 3.6.15 block itself refuses the Step 3.6.26 record: the two releases' checks differ.
+        self.assertNotEqual(self.run_check(check_esp(CHECK_FIXTURE), esp_record('pad1', NEW_MENUS['pad1'])), 0)
+
+    def test_a_template_without_the_lines_is_refused(self):
+        pins = {'pads': {pad: {'menu_sha256': menu} for pad, menu in NEW_MENUS.items()}}
+        for line in ('assert record["step36"]["replaced"]', 'assert record["files"]["EFI/UniXNU/unixnu.toml"]'):
+            with self.subTest(line=line), self.assertRaises(AssertionError):
+                GENERATOR['bind_forward_boot'](re.sub(re.escape(line) + '.*\n', '', CHECK_FIXTURE), pins, 26, 15)
+
+
+# The host's real Step 3.6.15 kit and its install wrappers, named by the environment (the test is skipped without
+# them): PIANO_RELEASE_STEP15_KIT (the sealed out/step36p15) and PIANO_RELEASE_WRAPPERS (the directory of
+# run-pad{1,2}-s36p15-install.sh).
+STEP15_KIT = Path(os.environ.get('PIANO_RELEASE_STEP15_KIT', '/nonexistent'))
+OLD_WRAPPERS = Path(os.environ.get('PIANO_RELEASE_WRAPPERS', '/nonexistent'))
+
+
+@unittest.skipUnless((STEP15_KIT / 'inst-s36p15/install-s36p15.sh').is_file() and all(
+    (OLD_WRAPPERS / f'run-{pad}-s36p15-install.sh').is_file() for pad in ('pad1', 'pad2')),
+    'PIANO_RELEASE_STEP15_KIT and PIANO_RELEASE_WRAPPERS name the real kit')
+class RealStep26Derivation(unittest.TestCase):
+    """The derivation on the real Step 3.6.15 installer for a Step 3.6.26 kit whose pins are fixtures."""
+
+    def test_derive(self):
+        prior = json.loads((STEP15_KIT / 'inst-s36p15/pins.json').read_text())
+        pins = json.loads(json.dumps(prior))
+        pins.update(archive_sha256='a1' * 32, apply_sha256='a2' * 32, trust_sha256=TRUST,
+                    stage_sums_sha256='a3' * 32, kc_sha256=KC, kc_26c60_sha256='a4' * 32, checks_sha256='a5' * 32,
+                    kernel={'sha256': 'a6' * 32, 'uuid': UUID}, kernel_26c60={'sha256': 'a7' * 32, 'uuid': 'X'},
+                    predecessor_stage_sums_sha256=prior['stage_sums_sha256'],
+                    live_predecessors={'15': prior['stage_sums_sha256'], '25': STEP25_SUM})
+        for pad, entry in pins['pads'].items():
+            entry.update(menu_sha256=NEW_MENUS[pad],
+                         rollback={'image': f'esp-s36p15-{pad}-kf7267aa9.img', 'sha256': prior['pads'][pad]['new']},
+                         rollback_boot={'boot_a': f'boot-piano-selector-s36p15-v12-{pad}-signed.img',
+                                        'esp': f'esp-s36p15-{pad}-kf7267aa9.img',
+                                        'sha256': prior['pads'][pad]['signed_boot']['sha256']},
+                         live_esps={'15': {'image': f'esp-s36p15-{pad}-kf7267aa9.img',
+                                           'sha256': prior['pads'][pad]['new']},
+                                    '25': {'image': f'esp-s36p25-{pad}-k407eba08-pathb.img',
+                                           'sha256': pad[-1] * 64}})
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / 'inst-s36p26').mkdir()
+            (out / 'inst-s36p26/pins.json').write_text(json.dumps(pins))
+            derive = Path(__file__).with_name('derive-step36p16-installers.py')
+            result = subprocess.run([sys.executable, '-B', str(derive), STEP15_KIT, out, OLD_WRAPPERS, '--step', '26'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body = (out / 'inst-s36p26/install-s36p26.sh').read_text()
+            wrappers = {pad: (out / f'scripts/run-{pad}-s36p26-install.sh').read_text() for pad in ('pad1', 'pad2')}
+        self.assertIn('Step 3.6.26 KC, trust, Path B ADT and menu over the pinned Step 3.6.15 ESP', body)
+        self.assertIn(f'LIVE_SUMS_25={STEP25_SUM}', body)
+        for pad in ('pad1', 'pad2'):
+            self.assertIn(f'LEDGER_IMG_25=esp-s36p25-{pad}-k407eba08-pathb.img; LEDGER_SHA_25={pad[-1] * 64}', body)
+            self.assertIn(f'LIVE_SUMS_25={STEP25_SUM}\n', wrappers[pad])
+            self.assertIn('Boot Step 3.6.15 or Step 3.6.25 first', wrappers[pad])
+        self.assertNotIn('3.6.23', body)
+        code = check_esp(body)
+        checker = ForwardBootCheck()
+        for pad in ('pad1', 'pad2'):
+            self.assertEqual(checker.run_check(code, esp_record(pad, NEW_MENUS[pad])), 0, code)
+            self.assertNotEqual(checker.run_check(code, esp_record(pad, OLD_MENUS[pad])), 0)
+            self.assertNotEqual(checker.run_check(code, esp_record(pad, NEW_MENUS[pad], [ROOT, ROOT + '.trustcache'])),
+                                0)
 
 
 if __name__ == '__main__':

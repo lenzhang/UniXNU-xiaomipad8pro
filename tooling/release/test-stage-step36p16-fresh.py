@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import runpy
@@ -329,7 +330,8 @@ class Options(unittest.TestCase):
         # Step 3.6.24 was held at NO-GO and never installed: both units are on Step 3.6.23. Step 3.6.25 therefore
         # reads the installed trust from the Step 3.6.23 kit through --step23, the option Step 3.6.24 takes, and no
         # release reads the Step 3.6.24 kit.
-        self.assertEqual(G['INSTALLED_PREDECESSOR'], {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
+        self.assertEqual({step: prior for step, prior in G['INSTALLED_PREDECESSOR'].items() if step <= 25},
+                         {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23})
         self.assertNotIn(24, set(G['INSTALLED_PREDECESSOR'].values()))
         source = STAGER.read_text()
         self.assertIn('trust_step = INSTALLED_PREDECESSOR[args.step]', source)
@@ -342,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '26', '--step24', 'x'), "argument --step: invalid choice: '26' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25')"),
+            (('--step', '27', '--step24', 'x'), "argument --step: invalid choice: '27' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26')"),
         ):
             with self.subTest(argv=argv):
                 result = self.run_stager(*argv)
@@ -359,6 +361,71 @@ class Options(unittest.TestCase):
         self.assertNotIn('pin the signed', result.stderr)
         self.assertIn('FileNotFoundError', result.stderr)
 
+    def test_step_26_needs_pinned_producers(self):
+        # The same gate for Step 3.6.26: its pins are taken out for this one call only.
+        unified, direct = G['UNIFIED_EXECUTABLES'], G['DIRECT_DYLIBS']
+        pins = unified.pop(26), direct.pop(26)
+        self.addCleanup(lambda: (unified.__setitem__(26, pins[0]), direct.__setitem__(26, pins[1])))
+        argv, stderr = sys.argv, io.StringIO()
+        sys.argv = [str(STAGER), '--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', 'p', 'b', 'c', 'o']
+        try:
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                G['main']()
+        finally:
+            sys.argv = argv
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('pin the signed Step 3.6.26', stderr.getvalue())
+
+    def test_step_26_producers_are_pinned_to_the_merge_207_producer(self):
+        # BUILD-s36p26-metal-m207.md: the unified Merge #207 producer built at Merge #208.
+        self.assertEqual(G['UNIFIED_EXECUTABLES'][26], {
+            'hybrid': '9d8f21c97dc426a5e147c7dac5662b28715579b2d0f00c08d9a43c9cb7383eb5',
+            'pure-direct': 'a674c3153fb2f5ffd35813efc47199c9e51c0a1b8a3953a423fd2d9bce87ddee'})
+        self.assertEqual(G['DIRECT_DYLIBS'][26], '7a8dcbf30ade8711655badd621a4eca2067e94eb62cb1c5a37c5f12ff2910ddf')
+        self.assertEqual(G['DIRECT_SOURCE_26'], '556ad9a3e91b1f0a95ee72b9e20c8af812057c03')
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_26'], 'HEAD'])
+        self.assertEqual(merged.returncode, 0)
+        self.assertIn("26: DIRECT_SOURCE_26}[args.step]", STAGER.read_text())
+
+    def test_step_26_takes_the_installed_step_3_6_25_and_the_fastrpc_stage(self):
+        # Both units run Step 3.6.25 + Path B: Step 3.6.26 reads the installed trust from the Step 3.6.25 kit
+        # (--step25) and installs the _modver=1.0 FastRPC userland (--fastrpc-stage), which no earlier step takes.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][26], 25)
+        self.assertEqual(G['FASTRPC_STEP'], 26)
+        for argv, message in (
+            (('--step', '26', '--fastrpc-stage', 'f'), '--step25 is required only for Step 3.6.26'),
+            (('--step', '26', '--step23', 'x', '--fastrpc-stage', 'f'),
+             '--step23 is required only for Step 3.6.24 and Step 3.6.25'),
+            (('--step', '25', '--step23', 'x', '--step25', 'y'), '--step25 is required only for Step 3.6.26'),
+            (('--step', '26', '--step25', 'x'), '--fastrpc-stage is required only from Step 3.6.26 on'),
+            (('--step', '25', '--step23', 'x', '--fastrpc-stage', 'f'),
+             '--fastrpc-stage is required only from Step 3.6.26 on'),
+            (('--step', '24', '--step23', 'x', '--fastrpc-stage', 'f'),
+             '--fastrpc-stage is required only from Step 3.6.26 on'),
+        ):
+            with self.subTest(argv=argv):
+                result = self.run_stager(*argv)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, '-B', str(STAGER), '--step', '26', '--step25', 'x',
+                                     '--fastrpc-stage', 'f', 'p', 'b', 'c', 'o'], cwd=directory,
+                                    capture_output=True, text=True)
+            self.assertTrue((Path(directory) / 'o/ul-s36p26/live').is_dir())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('is required only', result.stderr)
+        self.assertIn('FileNotFoundError', result.stderr)
+
+    def test_the_stager_owns_the_fastrpc_unit(self):
+        # The freshness gate never asks for a disposition of a unit the stager writes itself; vtenc-probe, whose
+        # carried row only has its bytes swapped, stays under it.
+        self.assertIn(G['FASTRPC_UNIT'], G['STAGER_UNITS'])
+        self.assertIn(G['FASTRPC_UNIT'], G['STAGER_OWNED'])
+        self.assertNotIn('vtenc-probe', G['STAGER_OWNED'])
+        self.assertEqual(set(G['STAGER_UNITS']) - set(G['STAGER_OWNED']), {'vtenc-probe'})
+        self.assertIn('carried_units = set(by_unit) - set(STAGER_OWNED)', STAGER.read_text())
+        self.assertEqual(G['FASTRPC_DEST'], '/usr/local/libexec/piano-fastrpc')
+
     def test_one_disposition_per_unit(self):
         for argv in (('--rebuild-unit', 'u', '--accept-stale', 'u=r'), ('--rebuild-unit', 'u', '--rebuild-unit', 'u'),
                      ('--replace-bundle', 'u=d', '--rebuild-unit', 'u')):
@@ -366,6 +433,146 @@ class Options(unittest.TestCase):
                 result = self.run_stager('--step', '23', '--step22', 'x', *argv)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('rebuilt, replaced or accepted once', result.stderr)
+
+SKEL = b'\x7fELF\x01\x01\x01' + bytes(9) + b'hexagon calculator skel fixture'
+
+
+def fastrpc_stage(directory, arm64e=True, listed=True):
+    """A FastRPC stage like fastrpc-m197-tools: two signed arm64 Mach-Os, the Hexagon skel, optional arm64e builds."""
+    stage_dir = Path(directory) / 'fastrpc'
+    (stage_dir / 'arm64e').mkdir(parents=True)
+    for name, arch, inside in (('hello', 'arm64', 'piano-fastrpc-hello'), ('cdsprpc', 'arm64', 'libcdsprpc.dylib'),
+                               ('hello-e', 'arm64e', 'arm64e/piano-fastrpc-hello'),
+                               ('cdsprpc-e', 'arm64e', 'arm64e/libcdsprpc.dylib')):
+        if inside.startswith('arm64e/') and not arm64e:
+            continue
+        built = compile_macho(directory, name, arch)
+        subprocess.run(['codesign', '--force', '--sign', '-', '--timestamp=none', built], check=True,
+                       capture_output=True)
+        built.rename(stage_dir / inside)
+    (stage_dir / 'libcalculator_skel.so').write_bytes(SKEL)
+    (stage_dir / 'MANIFEST.txt').write_text('fixture\n')
+    names = sorted(p.relative_to(stage_dir).as_posix() for p in stage_dir.rglob('*') if p.is_file())
+    if not listed:
+        names = [name for name in names if not name.startswith('arm64e/')]
+    (stage_dir / 'SHA256SUMS').write_text(''.join(f'{G["digest"](stage_dir / n)}  {n}\n' for n in names))
+    return stage_dir
+
+
+class FastRpcStage(unittest.TestCase):
+    """--fastrpc-stage: the _modver=1.0 FastRPC userland is verified, installed under FASTRPC_DEST and identified."""
+
+    def test_rows_and_identities(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = fastrpc_stage(directory)
+            rows, record = G['fastrpc_rows'](stage_dir)
+        dest = G['FASTRPC_DEST']
+        by_dest = {row['dest']: row for row, _ in rows}
+        self.assertEqual(sorted(by_dest), sorted(f'{dest}/{name}' for name in (
+            'piano-fastrpc-hello', 'libcdsprpc.dylib', 'libcalculator_skel.so',
+            'arm64e/piano-fastrpc-hello', 'arm64e/libcdsprpc.dylib')))
+        self.assertTrue(all(row['unit'] == 'piano-fastrpc-tools' and row['owner'] == 'root:wheel'
+                            for row in by_dest.values()))
+        self.assertEqual(by_dest[f'{dest}/libcalculator_skel.so']['mode'], '0644')
+        self.assertEqual(by_dest[f'{dest}/arm64e/piano-fastrpc-hello']['mode'], '0755')
+        self.assertEqual(by_dest[f'{dest}/arm64e/piano-fastrpc-hello']['staged'],
+                         'files/piano-fastrpc-tools/arm64e/piano-fastrpc-hello')
+        self.assertEqual(record['piano-fastrpc-hello']['architectures'], ['arm64'])
+        self.assertEqual(record['arm64e/libcdsprpc.dylib']['architectures'], ['arm64e'])
+        self.assertEqual(record['libcalculator_skel.so'], {'bytes': len(SKEL), 'sha256': G['stage'].sha(SKEL)})
+        machos = [name for name in record if 'cdhash' in record[name]]
+        self.assertEqual(len(machos), 4)
+        for row, data in rows:
+            # Each Mach-O row's CDHash is the one its identity reads: the overlay the trust cache must take.
+            name = row['dest'][len(dest) + 1:]
+            self.assertEqual(G['hashes'](name, data), {record[name]['cdhash']} if name in machos else set())
+
+    def test_the_arm64e_builds_are_optional(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows, record = G['fastrpc_rows'](fastrpc_stage(directory, arm64e=False))
+        self.assertEqual(sorted(record), ['libcalculator_skel.so', 'libcdsprpc.dylib', 'piano-fastrpc-hello'])
+        self.assertEqual(len(rows), 3)
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = fastrpc_stage(directory)
+            (stage_dir / 'libcalculator_skel.so').write_bytes(SKEL + b'x')
+            with self.assertRaises(subprocess.CalledProcessError):
+                G['fastrpc_rows'](stage_dir)
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = fastrpc_stage(directory)
+            (stage_dir / 'SHA256SUMS').unlink()
+            with self.assertRaisesRegex(SystemExit, 'no SHA256SUMS'):
+                G['fastrpc_rows'](stage_dir)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(SystemExit, 'not in its SHA256SUMS: arm64e/'):
+                G['fastrpc_rows'](fastrpc_stage(directory, listed=False))
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = fastrpc_stage(directory)
+            (stage_dir / 'libcalculator_skel.so').unlink()
+            with self.assertRaises((SystemExit, subprocess.CalledProcessError)):
+                G['fastrpc_rows'](stage_dir)
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = fastrpc_stage(directory, arm64e=False)
+            (stage_dir / 'piano-fastrpc-hello').write_bytes(b'#!/bin/sh\n')
+            names = ('libcalculator_skel.so', 'libcdsprpc.dylib', 'piano-fastrpc-hello', 'MANIFEST.txt')
+            (stage_dir / 'SHA256SUMS').write_text(''.join(f'{G["digest"](stage_dir / n)}  {n}\n' for n in names))
+            with self.assertRaisesRegex(SystemExit, 'signed Mach-Os'):
+                G['fastrpc_rows'](stage_dir)
+
+
+# The host's real release inputs, named by the environment (the test is skipped without them):
+# PIANO_RELEASE_STAGING (the Step 3.6.26 staging directory: step36p25-predecessor/, fastrpc-m197-tools/,
+# direct-metal-m207-unified/), PIANO_RELEASE_STEP15_KIT (the sealed out/step36p15) and PIANO_RELEASE_MICNS (the
+# signed Merge #141 PianoMicNS.driver with its build.json).
+STAGING = Path(os.environ.get('PIANO_RELEASE_STAGING', '/nonexistent'))
+STEP15_KIT = Path(os.environ.get('PIANO_RELEASE_STEP15_KIT', '/nonexistent'))
+MICNS = Path(os.environ.get('PIANO_RELEASE_MICNS', '/nonexistent'))
+REAL = (STAGING / 'step36p25-predecessor/SHA256SUMS', STAGING / 'fastrpc-m197-tools/SHA256SUMS',
+        STAGING / 'direct-metal-m207-unified/SHA256SUMS', STEP15_KIT / 'manifest.json', MICNS)
+
+
+@unittest.skipUnless(all(path.exists() for path in REAL),
+                     'PIANO_RELEASE_STAGING, PIANO_RELEASE_STEP15_KIT and PIANO_RELEASE_MICNS name the real inputs')
+class RealStep26(unittest.TestCase):
+    """The stager on the real Step 3.6.26 inputs: the Step 3.6.25 predecessor kit, the Merge #207 producer and the
+    FastRPC m197 tools. Host only; the output is a temporary directory."""
+
+    def test_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'out'
+            result = subprocess.run([
+                sys.executable, '-B', str(STAGER), '--step', '26', '--step25', STAGING / 'step36p25-predecessor',
+                '--fastrpc-stage', STAGING / 'fastrpc-m197-tools', '--rebuild-unit', 'piano-top',
+                '--replace-bundle', f'audio-pianomicns={MICNS}',
+                '--accept-stale', 'piano-rotated=host test: build-piano-rotated.sh compiles none of SensorsRpc.c',
+                STEP15_KIT, STAGING / 'direct-metal-m207-unified',
+                STAGING / 'direct-metal-m207-unified/piano-direct-metal',
+                out], capture_output=True, text=True, env={**os.environ, 'PIANO_TEST_NO_REAL_DEVICE': '1'})
+            self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-3000:])
+            live = json.loads((out / 'ul-s36p26/live/live.json').read_text())
+        self.assertEqual(live['installed_trust'], 'Step 3.6.25')
+        self.assertEqual(live['installed_trust_sha256'],
+                         'a2aeebc39780f930e78d3521e13af4c5e34a56b92423125f377477d8c5e428d4')
+        self.assertEqual(live['untrusted_as_installed'], 0)
+        self.assertEqual(live['metal']['merge'], G['DIRECT_SOURCE_26'])
+        tools = live['fastrpc_m197_tools']
+        self.assertEqual(tools['destination'], '/usr/local/libexec/piano-fastrpc')
+        self.assertEqual({name: entry['sha256'] for name, entry in tools['files'].items()}, {
+            'piano-fastrpc-hello': '3997217ddb8f75a99bf9f31a709ebb29b044cb46ce0320bbda4a28bddfff11fb',
+            'libcdsprpc.dylib': '88a4d99a14565da09c7d836372c302452a485beaacc2ad9dae715a3cd516b600',
+            'libcalculator_skel.so': '565de974e21504468c79b4c89148896b1fc74364708e74c06e62623503ac731d',
+            'arm64e/piano-fastrpc-hello': 'f2ada98be9684998885717e5e04eb223958840059371f16e0a80848c9fbd91ce',
+            'arm64e/libcdsprpc.dylib': '73abbe2073c15bef02a4be58a639e25984420008315bd06e2cd50a8a0c640226'})
+        # arm64 libcdsprpc's CDHash is already in the installed Step 3.6.25 trust; the other three are added.
+        added = set(live['trust']['added_cdhashes'])
+        self.assertLessEqual({'ab92d3f1b6ce446e6af7d701298b4e09575e51b2', '6eb999c3f28a2f33045b93741ecd05ae0b96377d',
+                              '67b1c801b6c823f1a09042af21b65587a1a1de0a'}, added)
+        self.assertNotIn('9a881a7745803c63f5765b47f6af55818ab9e3e9', added)
+        self.assertEqual(live['trust']['predecessor_count'], 19023)
+        rows = [row for row in live['files'] if row['dest'].startswith('/usr/local/libexec/piano-fastrpc/')]
+        self.assertEqual(len(rows), 5)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -10,8 +10,13 @@ import subprocess
 REPO = Path(__file__).resolve().parents[2]
 # {release step: installed predecessor step}: the step whose live stage the wrappers accept beside Step 3.6.15's and
 # whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
-# follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23}
+# follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it. Step 3.6.26 follows the installed
+# Step 3.6.25 (the Path B ESPs its pins name).
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
+# From Step 3.6.26 on the forward ESP replaces its ADT and boot menu as well (compose-step36p16.py FORWARD_BOOT_STEP):
+# the installer's ESP check takes the four replaced payloads and the menu digests the composer pinned per unit.
+FORWARD_BOOT_STEP = 26
+MENU = 'EFI/UniXNU/unixnu.toml'
 
 
 def replace_once(text, pattern, value):
@@ -22,6 +27,19 @@ def replace_once(text, pattern, value):
 
 def rename(text, previous, step):
     return text.replace(f'3.6.{previous}', f'3.6.{step}').replace(f's36p{previous}', f's36p{step}')
+
+
+def bind_forward_boot(body, pins, step, previous):
+    """The CHECK_ESP block of a release whose forward ESP carries its own ADT and menu."""
+    body = replace_once(body, r'^assert record\["step36"\]\["replaced"\] == \[root, root \+ "\.trustcache"\]$',
+                        'assert record["step36"]["replaced"] == sorted([root, root + ".adt", root + ".trustcache", '
+                        f'"{MENU}"])')
+    menus = {pad: pins['pads'][pad]['menu_sha256'] for pad in ('pad1', 'pad2')}
+    body = replace_once(body, r'^assert record\["files"\]\["EFI/UniXNU/unixnu\.toml"\] == '
+                        r'\{[^\n]*\}\[record\["pad"\]\]$',
+                        f'assert record["files"]["{MENU}"] == {menus!r}[record["pad"]]')
+    return replace_once(body, rf'Step 3\.6\.{step} KC and trust over the pinned Step 3\.6\.{previous} ESP',
+                        f'Step 3.6.{step} KC, trust, Path B ADT and menu over the pinned Step 3.6.{previous} ESP')
 
 
 def bind_stage_pins(wrapper, live_sum, expected_sum, alternate_stage=None):
@@ -152,6 +170,8 @@ def main():
         body = body.replace('== [root, root + ".trustcache"]', '== [root + ".trustcache"]')
     else:
         body = body.replace('== [root + ".trustcache"]', '== [root, root + ".trustcache"]')
+    if step >= FORWARD_BOOT_STEP:
+        body = bind_forward_boot(body, pins, step, previous)
     checks = pins["checks_sha256"]
     body = re.sub(r'tooling/regress/run-regress\.py "\$PAD"(?! --checks)',
                   'tooling/regress/run-regress.py "$PAD" --checks "$I/checks.tsv"', body)

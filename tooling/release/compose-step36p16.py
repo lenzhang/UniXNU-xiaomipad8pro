@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import stat
@@ -17,8 +18,10 @@ import types
 REPO = Path(__file__).resolve().parents[2]
 for name in ('persist', 'adt', 'bootmenu'):
     sys.path.insert(0, str(REPO / 'tooling' / name))
+import boot_args
 import common
 import firmware
+import nvram_path_b
 from picker_assets import sprite_flags
 from payload_update import Fat32Image
 
@@ -37,11 +40,22 @@ PREDECESSOR_STAGE_SUMS = {
     '21': '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f',
     '22': '14614bcb7f89bfa23ee651972819d5083bc8e42987e374aeed03f5d90981b35a',
     '23': '826b6b0a7504fc139b84f33d8fec8a494795b602e2235bd84b92f64ea47d7618',
+    '25': 'b957c7956518affef6cf9649a050aeac4ed377d5ad514f8dbe3c23774fe14c2f',
 }
 # {release step: installed predecessor step}. A release admits the live stage and the ESP records of the step this
 # names beside the Step 3.6.15 rollback pairs, through --step<N>. Step 3.6.24 was held at NO-GO and never installed, so
 # Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step before it.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23}
+# Step 3.6.26 follows the installed Step 3.6.25 through --step25: both units run its Path B ESPs.
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25}
+# From Step 3.6.26 on the forward ESP also carries its own boot menu and ADT: the governed boot defaults (the static-if
+# validation_disables=0x800 on the two macOS lines, piano-oryon-prime-pull=1 and piano-vm-mthp64k=<mode> in the ADT
+# tail) and the unit's provisioned Path B NVRAM binding, re-staged from the ledger as the installed ADT carries it.
+FORWARD_BOOT_STEP = 26
+FORWARD_ENTRIES = ('macos-27.3', 'macos-27.3-diag')
+VALIDATION_DISABLES = 'validation_disables=0x800'
+DISPLAY_ARG = 'piano-dpu-dyn-refresh=1'
+MTHP_MODES = (0, 1, 3)
+MTHP_DEFAULT = 3
 
 
 def sha(data):
@@ -192,24 +206,129 @@ def check_fat(image):
     return check.stdout.splitlines()
 
 
+def alternate_esp_path(persist, release, pad, tag, alternate_pad):
+    """The installed ESP of the predecessor kit's unit: the image its pins name (new_image), else the Path B image a
+    provisioning round left beside it, else the forward ESP the predecessor composed."""
+    names = ([alternate_pad['new_image']] if alternate_pad.get('new_image') else
+             [f"esp-{release}-{pad}-{tag}-pathb.img", f"esp-{release}-{pad}-{tag}.img"])
+    for name in names:
+        if (persist / name).is_file():
+            return persist / name
+    raise SystemExit(f'{pad}: no installed {release} ESP in {persist} ({", ".join(names)})')
+
+
+def forward_menu(data):
+    """(menu bytes, {entry id: args}): the boot menu DATA with validation_disables=0x800 leading the args of the two
+    macOS entries and nothing else changed. The installed invariants are refused if they do not hold."""
+    lines, entry, lines_args = data.decode().split('\n'), None, {}
+    for index, line in enumerate(lines):
+        if line.strip() == '[[entry]]':
+            entry = None
+        named = re.fullmatch(r'id = "([^"\\]*)"', line.strip())
+        if named:
+            entry = named[1]
+        quoted = re.fullmatch(r'args = "([^"\\]*)"', line)
+        if quoted and entry in FORWARD_ENTRIES:
+            if entry in lines_args:
+                raise SystemExit(f'unixnu.toml: {entry} has two args lines')
+            words = quoted[1].split()
+            if VALIDATION_DISABLES not in words:
+                if any(boot_args.name_of(word) == 'validation_disables' for word in words):
+                    raise SystemExit(f'unixnu.toml: {entry} sets another validation_disables')
+                words = [VALIDATION_DISABLES, *words]
+            lines_args[entry] = ' '.join(words)
+            lines[index] = f'args = "{lines_args[entry]}"'
+    new = '\n'.join(lines).encode()
+    before, after = common.toml_loads(data.decode()), common.toml_loads(new.decode())
+    entries = {item['id']: item for item in after['entry']}
+    if sorted(lines_args) != sorted(FORWARD_ENTRIES) or any(entries[k]['args'] != v for k, v in lines_args.items()):
+        raise SystemExit(f'unixnu.toml: expected one args line in each of {", ".join(FORWARD_ENTRIES)}')
+    if (after['boot'] != before['boot'] or after['boot'].get('timeout') != 0 or
+            after['boot'].get('default') != FORWARD_ENTRIES[0]):
+        raise SystemExit('unixnu.toml: the forward menu must keep timeout = 0 and default = "macos-27.3"')
+    if [{**item, 'args': None} if item['id'] in FORWARD_ENTRIES else item for item in after['entry']] != \
+            [{**item, 'args': None} if item['id'] in FORWARD_ENTRIES else item for item in before['entry']] or \
+            {k: v for k, v in after.items() if k != 'entry'} != {k: v for k, v in before.items() if k != 'entry'}:
+        raise SystemExit('unixnu.toml: only the two macOS args lines may change')
+    for name, line in lines_args.items():
+        words = line.split()
+        if len(line.encode()) > boot_args.LEGACY_MAX:
+            raise SystemExit(f'unixnu.toml: {name} args are {len(line.encode())} bytes, over {boot_args.LEGACY_MAX}')
+        if DISPLAY_ARG not in words:
+            raise SystemExit(f'unixnu.toml: {name} lacks {DISPLAY_ARG}')
+    if any(boot_args.name_of(word) == 'piano-reset-after' for word in lines_args[FORWARD_ENTRIES[0]].split()):
+        raise SystemExit(f'unixnu.toml: the installed default {FORWARD_ENTRIES[0]} must not carry piano-reset-after')
+    return new, lines_args
+
+
+def forward_adt(adt, line, mthp_mode):
+    """ADT bytes whose /chosen/piano-boot-args-<set of LINE> sets piano-oryon-prime-pull=1 and, for a non-zero
+    MTHP_MODE, piano-vm-mthp64k=MTHP_MODE (mode 0 drops the key: the kernel's default is off). A key already in the
+    set is replaced where it stands, never repeated."""
+    set_name = boot_args.selector(line.split())
+    if set_name in (None, '0'):
+        raise SystemExit('the macOS line selects no piano-boot-args set')
+    current = boot_args.sets(adt).get(boot_args.prop_name(set_name))
+    if not current:
+        raise SystemExit(f'the ADT has no /chosen/{boot_args.prop_name(set_name)}')
+    wanted = {'piano-oryon-prime-pull': '1', 'piano-vm-mthp64k': str(mthp_mode) if mthp_mode else None}
+    words, placed = [], set()
+    for word in current.split():
+        name = boot_args.name_of(word)
+        if name in wanted:
+            if name in placed or wanted[name] is None:
+                continue
+            word = f'{name}={wanted[name]}'
+            placed.add(name)
+        words.append(word)
+    words += [f'{name}={value}' for name, value in wanted.items() if value is not None and name not in placed]
+    new = boot_args.with_set(adt, set_name, words)
+    merged, status = boot_args.merged(line, new)
+    if status != 'appended' or not all(word in merged.split() for word in words):
+        raise SystemExit(f'the macOS line does not take the ADT tail ({status})')
+    return new
+
+
+def stage_path_b(adt, binding, seed, store, line, kc):
+    """(ADT bytes, record, property) with the unit's provisioned Path B binding staged in /chosen as the loader takes
+    it: one 120-byte piano-nvram-path-b."""
+    staged, record = nvram_path_b.stage(boot_args, adt, binding, seed, store, line.split(), kc)
+    if record is None:
+        raise SystemExit('the Path B binding was not staged')
+    handoff = [p[2] for p in boot_args.chosen(boot_args.load(staged))[0] if p[0] == nvram_path_b.PROP]
+    if len(handoff) != 1 or len(handoff[0]) != nvram_path_b.HANDOFF_BYTES:
+        raise SystemExit(f'/chosen/{nvram_path_b.PROP}: expected one {nvram_path_b.HANDOFF_BYTES}-byte property')
+    return staged, record, handoff[0]
+
+
+def installed_handoff(adt):
+    """The /chosen/piano-nvram-path-b of an installed ADT, or None."""
+    found = [p[2] for p in boot_args.chosen(boot_args.load(adt))[0] if p[0] == nvram_path_b.PROP]
+    return found[0] if len(found) == 1 else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sprite_flags(parser)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.25 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 or 3.6.20 through 3.6.26 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
     parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     parser.add_argument('--step22', type=Path, help='verified Step 3.6.22 predecessor kit for Step 3.6.23')
     parser.add_argument('--step23', type=Path, help='verified Step 3.6.23 predecessor kit for Steps 3.6.24 and 3.6.25')
+    parser.add_argument('--step25', type=Path, help='verified Step 3.6.25 predecessor kit for Step 3.6.26')
+    parser.add_argument('--mthp-mode', type=int, choices=MTHP_MODES,
+                        help=f'Step 3.6.{FORWARD_BOOT_STEP} on: the vm.piano_mthp64k boot default the forward ADT sets '
+                        f'(piano-vm-mthp64k; 0 leaves it off; default {MTHP_DEFAULT})')
     parser.add_argument('--firmware-dir', type=Path, help='Step 3.6.23 on: checked copies (DIR/<pin path>) of the firmware '
                         'files the collection pins and the predecessor ESP lacks, e.g. DIR/PianoAudio/mic-ns.bin')
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.25')
+        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.26')
     for prior_step in sorted(set(INSTALLED_PREDECESSOR.values())):
         followers = [step for step, prior in INSTALLED_PREDECESSOR.items() if prior == prior_step]
         if (getattr(args, f'step{prior_step}') is not None) != (args.step in followers):
@@ -217,6 +336,10 @@ def main():
                          + (f' and Step 3.6.{followers[-1]}' if len(followers) > 1 else ''))
     if args.firmware_dir is not None and (args.step < ESP_FIRMWARE_STEP or not args.firmware_dir.is_dir()):
         parser.error(f'--firmware-dir is a directory, from Step 3.6.{ESP_FIRMWARE_STEP} on')
+    if args.mthp_mode is not None and args.step < FORWARD_BOOT_STEP:
+        parser.error(f'--mthp-mode is for Step 3.6.{FORWARD_BOOT_STEP} on')
+    if args.step >= FORWARD_BOOT_STEP and args.mthp_mode is None:
+        args.mthp_mode = MTHP_DEFAULT
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -241,7 +364,8 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
-    alternate = args.step18 or args.step19 or args.step20 or args.step21 or args.step22 or args.step23
+    alternate = (getattr(args, f'step{INSTALLED_PREDECESSOR[args.step]}')
+                 if args.step in INSTALLED_PREDECESSOR else None)
     if alternate:
         alternate = alternate.resolve()
         alternate_step = str(INSTALLED_PREDECESSOR[args.step])
@@ -262,7 +386,7 @@ def main():
     del sys.modules['release']
     if args.audited_kc_dir:
         copy_audited_kernels(args.audited_kc_dir, out, release,
-                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25}.get(args.step, 17))
+                             {20: 20, 21: 21, 22: 22, 23: 23, 24: 24, 25: 25, 26: 26}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
@@ -292,9 +416,12 @@ def main():
         old_meta = read(old_esp.with_suffix('.json'))
         if alternate:
             old_pins['live_esps'] = {'15': {'image': old_esp.name, 'sha256': old_pins['new']}}
-            alternate_esp = alternate_kit / 'persist' / pad / f"esp-{alternate_release}-{pad}-{alternate_pins['tag']}.img"
-            alternate_meta = read(alternate_esp.with_suffix('.json'))
             alternate_pad = alternate_pins['pads'][pad]
+            # The composed forward ESP, f"esp-{alternate_release}-{pad}-{alternate_pins['tag']}.img", unless the unit
+            # runs a later image of the same release (Path B provisioning: new_image, or the -pathb.img beside it).
+            alternate_esp = alternate_esp_path(alternate_kit / 'persist' / pad, alternate_release, pad,
+                                               alternate_pins['tag'], alternate_pad)
+            alternate_meta = read(alternate_esp.with_suffix('.json'))
             assert alternate_meta['sha256'] == alternate_pad['new'] == digest(alternate_esp)
             assert alternate_meta['seed'] == old_meta['seed']
             assert alternate_pad['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
@@ -318,7 +445,27 @@ def main():
         local.mkdir(parents=True)
         final.mkdir(parents=True)
         image = local / f'esp-{release}-{pad}-{tag}.img'
-        layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], replacements)
+        pad_replacements, cmdlines, nvram_meta = dict(replacements), {}, None
+        if args.step >= FORWARD_BOOT_STEP:
+            old_files = common.fat32_read(old_esp, expected_sha=old_pins['new'])['files']
+            new_menu, cmdlines = forward_menu(old_files[MENU])
+            line = cmdlines[FORWARD_ENTRIES[0]]
+            binding = args.ledger_root / serial / 'nvram-binding.bin'
+            if 'nvram_path_b_binding_sha256' in ledger:
+                assert digest(binding) == ledger['nvram_path_b_binding_sha256'], binding
+            new_adt, nvram_meta, handoff = stage_path_b(forward_adt(old_files[ROOT + '.adt'], line, args.mthp_mode),
+                                                        binding, old_meta['seed'], old_meta['store'], line,
+                                                        replacements[ROOT])
+            if alternate:
+                # The installed Path B ADT carries this binding: the forward ADT re-stages the same 120 bytes.
+                carried = installed_handoff(subprocess.check_output(['mtype', '-i', alternate_esp,
+                                                                     '::/' + ROOT + '.adt']))
+                assert carried in (None, handoff), f'{pad}: the staged Path B handoff is not the installed one'
+            pad_replacements.update({ROOT + '.adt': new_adt, MENU: new_menu})
+            print(f'PASS {pad}: forward menu ({VALIDATION_DISABLES}), ADT piano-oryon-prime-pull=1 '
+                  f'piano-vm-mthp64k={args.mthp_mode}, Path B handoff {len(handoff)} bytes '
+                  f'(binding {nvram_meta["binding_sha256"][:16]})', flush=True)
+        layout, extents, unchanged = replace(Fat32Image, old_esp, image, old_meta['files'], pad_replacements)
         added = {}
         if args.step >= ESP_FIRMWARE_STEP:
             added = esp_firmware_additions(replacements[ROOT], common.fat32_read(image)['files'], args.firmware_dir)
@@ -331,10 +478,12 @@ def main():
         assert not fat['problems'] and all(fat[k] == v for k, v in old_meta['fat32'].items())
         files = fat['files']
         hashes = {name: sha(data) for name, data in files.items()}
-        assert hashes == {**old_meta['files'], **{name: sha(data) for name, data in {**replacements, **added}.items()}}
+        assert hashes == {**old_meta['files'],
+                          **{name: sha(data) for name, data in {**pad_replacements, **added}.items()}}
         if args.step >= ESP_FIRMWARE_STEP:
             assert not esp_firmware_additions(replacements[ROOT], files, None)
-        assert common.check_esp_payloads(files, old_meta) == old_meta['ram_window']
+        new_cmdlines = {**old_meta['cmdlines'], **cmdlines}
+        assert common.check_esp_payloads(files, dict(old_meta, cmdlines=new_cmdlines)) == old_meta['ram_window']
         fsck = check_fat(image)
         print(f'PASS {pad}: forward ESP fsck_msdos -n', flush=True)
         for name, wanted in hashes.items():
@@ -360,8 +509,12 @@ def main():
         if new_kernels:
             metadata['kc'] = {'sha256': new_kernels['kc_sha256'], 'kernel': new_kernels['kernel']}
         metadata['adt'] = dict(old_meta['adt'], path=str(final / 'kernel.macho.adt'))
+        if args.step >= FORWARD_BOOT_STEP:
+            metadata.update(cmdlines=new_cmdlines, nvram_path_b=nvram_meta)
+            metadata['adt'].update(bytes=len(files[ROOT + '.adt']), sha256=sha(files[ROOT + '.adt']))
+            old_pins['menu_sha256'] = sha(files[MENU])
         metadata['step36'] = dict(old_meta['step36'], base_sha256=old_meta['sha256'],
-                                  base_path=str(old_esp), replaced=sorted(replacements), layout=layout,
+                                  base_path=str(old_esp), replaced=sorted(pad_replacements), layout=layout,
                                   **({'added_from_firmware_dir': sorted(added)} if added else {}),
                                   changed_ranges=extents, outside_bytes_verified=unchanged,
                                   fat_files_mtype_verified=len(hashes), fsck=fsck)
@@ -372,6 +525,15 @@ def main():
         os.chflags(image, stat.UF_IMMUTABLE)
         (final / 'esp.img').symlink_to(os.path.relpath(image, final))
         (out / f'esp-{release}-{pad}').symlink_to(os.path.relpath(final, out), target_is_directory=True)
+        if args.step >= FORWARD_BOOT_STEP:
+            # The installer's own offline gates, on the forward set: DarwinBoot writes the ADT's memory plan and the
+            # signed image carries the FD; the Path B loader and kernel receipts take the new ADT with the unit's Data.
+            subprocess.run([sys.executable, '-I', REPO / 'tooling/persist/check-fastrpc-boot-pair.py',
+                            '--adt', final / 'kernel.macho.adt', '--fd', kit / 'fd' / f'fd-{release}.fd',
+                            '--boot-image', selector], check=True)
+            subprocess.run(['/bin/sh', REPO / 'tooling/persist/qualify-nvram-pathb.sh', '--check', '--unit', pad,
+                            '--record', final / 'esp.json', '--esp', final / 'esp.img', '--firmware', selector],
+                           check=True)
         for source in (old_esp, old_esp.with_suffix('.json'), old_selector, selector, unsigned):
             clone(source, local / source.name)
         if alternate:
