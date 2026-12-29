@@ -265,8 +265,8 @@ void stopDeadlines()
     // Run every case with both an unconfirmed peak and an unconfirmed withdrawal.
     // The normal IRQ at 2.03 s must still precede the ack. Otherwise keep the
     // TCS stalled through both watchdogs, including after destroying the service.
-    enum Scenario { Normal, Stalled, SlowWorker };
-    for (auto scenario : {Normal, Stalled, SlowWorker}) for (bool lateApply : {false, true}) {
+    enum Scenario { Normal, Resume, Stalled, SlowWorker };
+    for (auto scenario : {Normal, Resume, Stalled, SlowWorker}) for (bool lateApply : {false, true}) {
         Rsc m(1);
         const auto io = m.io();
         PianoCdspDdr d = {};
@@ -281,6 +281,7 @@ void stopDeadlines()
         auto service = std::unique_ptr<Service>(new Service{acks});
         StopClock clock;
         RetryCall call;
+        CHECK(active.suspend());
         CHECK(!d.stop(io));
         d.finishStop(io, [&](unsigned ms) {
             CHECK(ms == 10 && clock.ms < 30 && !acks && active.active());
@@ -299,6 +300,20 @@ void stopDeadlines()
         CHECK(acks == 1 && clock.ms == (scenario == Normal ? 2030 : budget));
         CHECK(clock.ms < 8000 && clock.ms < 30000);
         CHECK(active.active() == (scenario != Normal));
+        if (scenario == Resume) {
+            active.requestRestart();
+            for (unsigned i = 0; i < 35; ++i) {
+                clock.ms += PianoCdspDdr::retryMs;
+                CHECK(!d.stop(io) && !active.takeRestart());
+                CHECK(d.installed && d.bcms.valid && !d.releases && acks == 1);
+            }
+            CHECK(clock.ms > 30000);
+            m.completeLate();
+            CHECK(d.stop(io));
+            active.finish();
+            CHECK(active.takeRestart() && active.active());
+            CHECK(!active.takeRestart() && acks == 1);
+        }
         const auto stopStart = clock.ms;
         auto workerExit = [&] {
             d.handoff(call);
@@ -317,7 +332,7 @@ void stopDeadlines()
             lateExit.join();
         }
         CHECK(!running.active());
-        if (scenario != Normal) {
+        if (scenario == Stalled || scenario == SlowWorker) {
             for (unsigned i = 0; i < 35; ++i) {
                 call.fire(clock, d, io);
                 CHECK(d.bcms.valid && d.installed && !d.releases && !call.disposed);
@@ -331,6 +346,35 @@ void stopDeadlines()
         CHECK(!d.installed && !d.bcms.valid && d.releases == 1);
         CHECK(m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
         CHECK(!m.word(kIrqStatus) && !m.word(m.base + kEnable));
+    }
+}
+
+void restartAndSuspend()
+{
+    PianoCdspStopWait event = {};
+    CHECK(!event.suspend());
+    // kOff before or after a restart is claimed, including during a slow drain.
+    event.begin();
+    event.requestRestart();
+    CHECK(event.suspend() && event.active());
+    event.finish();
+    CHECK(!event.takeRestart());
+    event.requestRestart();
+    CHECK(event.suspend() && !event.active() && !event.takeRestart());
+    event.requestRestart();
+    CHECK(event.takeRestart() && event.suspend() && event.active());
+    event.finish();
+
+    // Exercise the claim/cancel race under TSan. Both orderings must report
+    // work to kOff and agree on whether a new stop handshake is required.
+    for (unsigned i = 0; i < 32; ++i) {
+        event.requestRestart();
+        bool claimed = false;
+        std::thread worker([&] { claimed = event.takeRestart(); });
+        CHECK(event.suspend());
+        worker.join();
+        CHECK(event.active() == claimed && !event.takeRestart());
+        event.finish();
     }
 }
 
@@ -376,6 +420,7 @@ int main()
     firstSiliconRegression();
     ddrOwnership();
     stopDeadlines();
+    restartAndSuspend();
     std::printf("PianoCdsp RPMh host tests: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

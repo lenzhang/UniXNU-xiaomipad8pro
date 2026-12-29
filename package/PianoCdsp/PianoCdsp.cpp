@@ -120,7 +120,7 @@ volatile int32_t gStage, gError, gSlaveBits = -1;
 volatile uint32_t gReadyMs, gRestarts, gStops;
 int64_t gScmX0;
 uint64_t gScmX1;
-volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gHandedOver, gStarted;
+volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gHandedOver, gStarted;
 bool gServiceStopping;
 PianoCdspStopWait gActive, gThreadRunning;
 
@@ -476,7 +476,7 @@ unsigned gSessionCount;
 struct Withdrawal {
     thread_call_t call;
     void schedule(unsigned ms) { thread_call_enter_delayed(call, kStopClock.deadline(ms)); }
-    void dispose() { thread_call_free(call); call = nullptr; }
+    void dispose() { if (call) thread_call_free(call); call = nullptr; }
 } gWithdrawal;
 
 void retryWithdrawal(void *, void *) {
@@ -528,6 +528,7 @@ __attribute__((noinline)) void ddrTick() {
 
 void readDdrBcms(const uint8_t *db) {
     gDdr.bcms = {};
+    if (!gWithdrawal.call) return;  // no safe way to retire a stalled vote on service stop
     uint32_t ao = 0, al = 0, unit = 0;
     uint16_t width = 0;
     uint8_t vcd = 0;
@@ -1147,8 +1148,8 @@ bool shutdownDsp() {
     return !gDspImage.pasInitialized && !gDtbImage.pasInitialized;
 }
 
-// Returns true only when the whole tear-down completed: DSP and DTB PAS shutdown returned final ok (or were not
-// initialized), every proxy vote and the AOSS load_state are off, and both images' files and metadata are released.
+// Returns true when PAS, proxy votes, load_state and the images are down.
+// DDR may still need asynchronous cleanup. A restart requires both.
 // The order is the reverse of bring-up: PAS (DSP then DTB), votes, load_state, metadata.
 bool tearDown() {
     __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
@@ -1176,7 +1177,7 @@ bool tearDown() {
     const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
                           !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
                           !gDspImage.meta && !gDspImage.metaPrepared;
-    const bool complete = pasDown && released && !gDdr.installed;
+    const bool complete = pasDown && released;
     if (complete) __atomic_store_n(&gSlaveBits, -1, __ATOMIC_RELEASE);  // the cached inbound bits are stale after a full tear-down
     return complete;
 }
@@ -1187,7 +1188,7 @@ bool bringUp(bool firstBoot) {
     gText[0] = 0;
     gError = 0;
     if (gDdr.installed || gDspImage.pasInitialized || gDtbImage.pasInitialized) {
-        if (!tearDown()) {
+        if (!tearDown() || gDdr.installed) {
             fail(PIANO_CDSP_STOPPED, -EIO);
             return false;
         }
@@ -1358,7 +1359,6 @@ void runCdsp() {
     }
     bool first = true;
     while (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
-        gActive.begin();
         __atomic_store_n(&gBringingUp, 1u, __ATOMIC_RELEASE);
         if (first && gKnobs.delay) {
             say("waiting %u s before the bring-up (piano-cdsp-delay)", gKnobs.delay);
@@ -1373,7 +1373,7 @@ void runCdsp() {
             // One bounded retry after a full tear-down (PianoCdspPlan.c): once per boot, not after a stop, and only
             // when tearDown() released the PAS images, votes, load_state and metadata.
             const int firstStage = gStage, firstError = gError;
-            const bool complete = tearDown();
+            const bool complete = tearDown() && !gDdr.installed;
             const bool stop = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;
             const int firstStep = firstStage < 0 ? -firstStage : firstStage;
             if (piano_cdsp_retry_after_teardown(&gRetry, complete ? 1 : 0, stop ? 1 : 0, firstStage, firstError)) {
@@ -1382,7 +1382,7 @@ void runCdsp() {
                 up = bringUp(false) && startGlink();
                 if (!up) {
                     const int secondStage = gStage, secondError = gError;
-                    const bool complete2 = tearDown();
+                    const bool complete2 = tearDown() && !gDdr.installed;
                     piano_cdsp_retry_after_teardown(&gRetry, complete2 ? 1 : 0, 0, secondStage, secondError);
                     say("bring-up retry failed: parking (step %d (%s), error %d; first failure step %d (%s), error %d%s)",
                         secondStage < 0 ? -secondStage : secondStage, piano_cdsp_stage_name(secondStage), secondError, firstStep,
@@ -1418,10 +1418,10 @@ void runCdsp() {
         while (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
             if (!gDdr.installed) {
                 if (gActive.active()) kStopClock.finish(gActive);
-                if (__atomic_exchange_n(&gRestartRequested, 0u, __ATOMIC_ACQ_REL)) break;
+                __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
+                if (gActive.takeRestart()) break;
             }
             waitEvents(gDdr.installed ? PianoCdspDdr::retryMs : 0);
-            __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
             if (gDdr.installed && !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE) && gDdr.stop(kRscIo))
                 say("rsc: deferred DDR withdrawal confirmed");
         }
@@ -1477,10 +1477,12 @@ extern "C" void piano_cdsp_start(void) {
     thread_t thread = nullptr;
     gWithdrawal.call = thread_call_allocate_with_options(retryWithdrawal, nullptr, THREAD_CALL_PRIORITY_KERNEL,
                                                          THREAD_CALL_OPTIONS_ONCE);
-    if (!gWithdrawal.call) {fail(PIANO_CDSP_MAPPED, -ENOMEM); return;}
+    if (!gWithdrawal.call) say("rsc: no withdrawal call, disabling active-session DDR votes");
+    gActive.begin();
     gThreadRunning.begin();
     if (kernel_thread_start(cdspThread, nullptr, &thread) != KERN_SUCCESS) {
         gWithdrawal.dispose();
+        kStopClock.finish(gActive);
         kStopClock.finish(gThreadRunning);
         fail(PIANO_CDSP_MAPPED, -7);
         return;
@@ -1521,8 +1523,9 @@ void statusText(pianoobserve::Text &text) {
              "ddr=%u sessions=%u hot=%u ddr_votes=%u ddr_releases=%u ddr_errors=%u\n",
              gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
              gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
-             (unsigned)gDdr.installed, __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED), (unsigned)gDdr.hot,
-             gDdr.votes, gDdr.releases, gDdr.errors);
+             (unsigned)__atomic_load_n(&gDdr.installed, __ATOMIC_RELAXED), __atomic_load_n(&gSessionCount, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gDdr.hot, __ATOMIC_RELAXED), __atomic_load_n(&gDdr.votes, __ATOMIC_RELAXED),
+             __atomic_load_n(&gDdr.releases, __ATOMIC_RELAXED), __atomic_load_n(&gDdr.errors, __ATOMIC_RELAXED));
     statusDetails(text);
 }
 
@@ -1669,13 +1672,13 @@ IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
     if (state == pianopower::kOn) {
         if (resume) {
             resume = false;
-            __atomic_store_n(&gRestartRequested, 1u, __ATOMIC_RELEASE);
+            gActive.requestRestart();
             wake(kEvRestart);
         }
         return kIOPMAckImplied;
     }
     const uint64_t deadline = kStopClock.deadline(PianoCdspStopWait::budgetMs);
-    resume = __atomic_exchange_n(&gRestartRequested, 0u, __ATOMIC_ACQ_REL) || gActive.active();
+    resume = gActive.suspend();
     if (!resume) return kIOPMAckImplied;
     powerDeadline = deadline;
     __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);

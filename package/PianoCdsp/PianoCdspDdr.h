@@ -10,11 +10,21 @@
 struct PianoCdspStopWait {
     static constexpr unsigned estimateUs = 8000000;
     static constexpr unsigned budgetMs = 6000;
-    bool busy;
+    enum : unsigned { Busy = 1, Restart = 2 };
+    unsigned state;
 
-    void begin() { __atomic_store_n(&busy, true, __ATOMIC_RELEASE); }
-    bool active() const { return __atomic_load_n(&busy, __ATOMIC_ACQUIRE); }
-    void finish() { __atomic_store_n(&busy, false, __ATOMIC_RELEASE); }
+    void begin() { __atomic_store_n(&state, Busy, __ATOMIC_RELEASE); }
+    bool active() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & Busy; }
+    void finish() { __atomic_fetch_and(&state, ~Busy, __ATOMIC_RELEASE); }
+
+    // On the suspend event, kOn can arrive before withdrawal finishes. A
+    // second kOff must either cancel the restart or see an active worker.
+    void requestRestart() { __atomic_fetch_or(&state, Restart, __ATOMIC_RELEASE); }
+    bool suspend() { return __atomic_fetch_and(&state, ~Restart, __ATOMIC_ACQ_REL) != 0; }
+    bool takeRestart() {
+        unsigned expected = Restart;
+        return __atomic_compare_exchange_n(&state, &expected, Busy, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
 
     template <typename Port>
     bool waitUntil(uint64_t deadline, Port &port) {
@@ -39,14 +49,14 @@ struct PianoCdspDdr {
     Sm8750RpmhResult last;
 
     int tick(const Sm8750RpmhIo &io, unsigned clients, bool suspended, int32_t milli, bool valid) {
-        hot = piano_cdsp_ddr_hot(hot, milli, valid);
+        // The status sysctl can sample these fields during a deferred retry.
+        __atomic_store_n(&hot, piano_cdsp_ddr_hot(hot, milli, valid), __ATOMIC_RELAXED);
         const int action = piano_cdsp_ddr_action(installed, clients, suspended, hot, valid);
         if (action == PIANO_CDSP_DDR_NOTHING) return 0;
         const int rc = send(io, action == PIANO_CDSP_DDR_APPLY);
-        installed = piano_cdsp_ddr_commit(installed, action, !rc);
-        if (rc) ++errors;
-        else if (action == PIANO_CDSP_DDR_APPLY) ++votes;
-        else ++releases;
+        __atomic_store_n(&installed, piano_cdsp_ddr_commit(installed, action, !rc), __ATOMIC_RELAXED);
+        auto &counter = rc ? errors : action == PIANO_CDSP_DDR_APPLY ? votes : releases;
+        __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED);
         return rc;
     }
 
