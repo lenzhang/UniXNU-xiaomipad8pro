@@ -193,6 +193,86 @@ static void testUpDown()
     CHECK(gDcvs.level()>1);
 }
 
+static void testFenceDeadline()
+{
+    boot();
+    settle();
+    const uint64_t ms=1000000;
+    const uint8_t floor=gDcvs.floorLevel();
+    const uint8_t boost=gDcvs.levelAtLeast(gDcvs.khz(floor)*2);
+    ++gOps.lastSubmitted;
+    const uint32_t fence=gOps.lastSubmitted;
+    const uint64_t deadline=gEnv.now+8*ms;
+    adreno830_dcvs_fence_deadline(fence,deadline);
+    CHECK(gDcvs.serviceTick(gEnv.now)==deadline-3*ms && gDcvs.level()==floor);
+    gEnv.now=deadline-3*ms;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==boost && gDcvs.stats().deadlineBoosts==1);
+    CHECK(gDcvs.bus()==kTable.levels[boost-1].bus_max);
+    gOps.retired=fence;
+    step(0,false,ms);
+    CHECK(gDcvs.level()==floor && gDcvs.bus()==gDcvs.busOf(floor));
+
+    ++gOps.lastSubmitted;
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+2*ms);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==boost);
+    step(0,false,2*ms);
+    CHECK(gDcvs.level()==floor);
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==floor);
+
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+2*ms);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==boost);
+    adreno830_dcvs_set_deadline_boost(0);
+    CHECK(adreno830_dcvs_deadline_boost_enabled()==0);
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+2*ms);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==floor && gDcvs.floorLevel()==floor);
+    adreno830_dcvs_set_deadline_boost(1);
+    CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==floor);
+
+    // A queued notification from before a rapid off/on toggle cannot revive the boost.
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+2*ms);
+    adreno830_dcvs_set_deadline_boost(0);
+    adreno830_dcvs_set_deadline_boost(1);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==floor);
+
+    // The half-range sequence comparison accepts a pending fence across rollover.
+    gOps.retired=UINT32_MAX;gOps.lastSubmitted=1;
+    adreno830_dcvs_fence_deadline(1,gEnv.now+2*ms);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==boost);
+    gOps.retired=1;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==floor);
+
+    // With no valid sensor reading the design governor is thermally capped at 607 MHz.
+    A830DcvsConfig c;c.minMhz=443;c.acd=true;c.wakeBoostKhz=0;
+    boot(c,false);
+    steps(10,0,false);
+    CHECK(gDcvs.ceiling()==7);
+    ++gOps.lastSubmitted;
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+2*ms);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==gDcvs.ceiling());
+    gPower.setQualificationCeiling(3,gDcvs.busOf(3));
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==3);
+    gPower.setQualificationCeiling(0,0);
+#ifdef ADRENO830_MACOS
+    adreno830_dcvs_set_ceiling(342000);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==3 && gDcvs.level()==gDcvs.ceiling());
+    adreno830_dcvs_set_ceiling(0);
+#endif
+}
+
 static void testBoosts()
 {
     boot();
@@ -1699,6 +1779,7 @@ int main()
     testCapReleaseKeepsDemandBound();
     testUpDown();
     testBoosts();
+    testFenceDeadline();
     testThermalSettle();
     testThermalRules();
     testThermalPressure();
@@ -1727,7 +1808,7 @@ int main()
     testScreen();
     testPark();
     std::printf("PASS: A830 DCVS on busy and temperature traces: up 90 %%/x1.25 and x1.1, down 4/6 windows, idle 64 ms, "
-                "wake/touch/late boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "
+                "wake/touch/late/fence deadline boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "
                 "MHz, one level more per 12 saturated windows, late frames do not climb, a boost ends at the load's level); %u "
                 "frame-headroom cases (+-30 %% frames in their 8.3 ms and no vote at every load up to 540 MHz of work, late frames at 85 %% "
                 "busy or past 734 MHz's target); design "

@@ -23,6 +23,8 @@ constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 // Leave one 10 ms KGSL window beyond the 400 ms gaps seen between frames.
 constexpr uint32_t FloorIdleMs=410;
 A830Dcvs *gDcvs;
+// Low bit is enabled; the remaining bits invalidate queued work across toggles.
+uint64_t gDeadlineBoostGeneration=1;
 bool gParkRequested;  // The critical park may arrive before S5 or before the DCVS starts.
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
@@ -40,6 +42,7 @@ static_assert(ticksToNs(A830_XO_HZ)==NsPerS,"XO tick length");
 uint64_t ms(uint32_t value) {return uint64_t(value)*NsPerMs;}
 uint8_t max8(uint8_t a,uint8_t b) {return a>b?a:b;}
 uint8_t min8(uint8_t a,uint8_t b) {return a<b?a:b;}
+bool fencePassed(uint32_t retired,uint32_t fence) {return uint32_t(retired-fence)<0x80000000u;}
 
 void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
 }
@@ -92,6 +95,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
+    for(auto &slot:deadlineInbox_)slot={};
+    for(auto &entry:deadlines_)entry={};
+    deadlineGeneration_=0;deadlineBoostUntil_=0;deadlineBoostLevel_=0;
 #ifdef ADRENO830_MACOS
     displayFloor_=0;
     for(uint8_t level=1;level<=table_.count;++level) {
@@ -287,6 +293,25 @@ void A830Dcvs::noteVsync()
 
 void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);}
 
+void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
+{
+    const uint64_t generation=__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
+    if(!fence || !(generation&1u) || deadlineNs<=env_.nowNs(env_.context))return;
+    // Slot states: free, producer-owned, published. Only the service thread consumes published slots.
+    for(auto &slot:deadlineInbox_) {
+        uint32_t expected=0;
+        if(__atomic_compare_exchange_n(&slot.state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            slot.fence=fence;
+            slot.generation=generation;
+            slot.deadlineNs=deadlineNs;
+            __atomic_store_n(&slot.state,2u,__ATOMIC_RELEASE);
+            env_.wake(env_.context);
+            return;
+        }
+    }
+    env_.wake(env_.context);
+}
+
 uint32_t A830Dcvs::boostCap(uint64_t now) const
 {
     const uint32_t cap=__atomic_load_n(&boostCapKhz_,__ATOMIC_ACQUIRE);
@@ -421,7 +446,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
                              :now-lastWindow_>=ms(config_.windowMs);
 #endif
         if(due || !haveSample_)window(now);
-        /* Boosts can start between windows (first submission after idle, a touch): apply them right away. */
+        uint64_t nextDeadlineTrigger=0;
+        checkDeadlineBoost(now,&nextDeadlineTrigger);
+        /* Boosts can start between windows (first submission after idle, a touch, fence deadline): apply them right away. */
         steer(now);
 #ifdef ADRENO830_MACOS
         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
@@ -432,6 +459,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
 #endif
         if(windowNext<next)next=windowNext;
+        if(nextDeadlineTrigger && nextDeadlineTrigger<next)next=nextDeadlineTrigger;
+        if(deadlineBoostUntil_>now && deadlineBoostUntil_<next)next=deadlineBoostUntil_;
 #ifdef ADRENO830_MACOS
         /* Time explicit boosts independently of the stretched idle window. */
         const uint64_t boostEnd=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
@@ -441,6 +470,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
          * the next GMU start (HFI M9) gets the floor or a boost still running (A830PowerState adds its wake boosts). */
         haveSample_=false;
+        deadlineBoostLevel_=0;deadlineBoostUntil_=0;
+        for(auto &entry:deadlines_)entry={};
         account(now);
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
@@ -660,6 +691,69 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     return min8(max8(policy,floor_),ceiling());
 }
 
+bool A830Dcvs::deadlineBoostActive(uint64_t now) const
+{
+    return deadlineBoostLevel_ && now<deadlineBoostUntil_ &&
+           deadlineGeneration_==__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
+}
+
+void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
+{
+    *nextTrigger=0;
+    const uint64_t generation=__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
+    if(generation!=deadlineGeneration_) {
+        for(auto &entry:deadlines_)entry={};
+        deadlineGeneration_=generation;
+    }
+    deadlineBoostUntil_=0;deadlineBoostLevel_=0;
+    const uint32_t retired=power_->retiredSeqno();
+    for(auto &entry:deadlines_)
+        if(entry.fence && (now>=entry.deadlineNs || fencePassed(retired,entry.fence)))entry={};
+    for(auto &slot:deadlineInbox_) {
+        if(__atomic_load_n(&slot.state,__ATOMIC_ACQUIRE)!=2u)continue;
+        const uint32_t fence=slot.fence;
+        const uint64_t deadline=slot.deadlineNs,submittedGeneration=slot.generation;
+        __atomic_store_n(&slot.state,0u,__ATOMIC_RELEASE);
+        if(!(generation&1u) || submittedGeneration!=generation || deadline<=now || fencePassed(retired,fence))continue;
+        DeadlineEntry *match=nullptr,*freeSlot=nullptr,*latest=nullptr;
+        for(auto &entry:deadlines_) {
+            if(entry.fence==fence) {match=&entry;break;}
+            if(!entry.fence)freeSlot=&entry;
+            else if(!latest || entry.deadlineNs>latest->deadlineNs)latest=&entry;
+        }
+        if(match) {
+            if(deadline<match->deadlineNs) {
+                match->deadlineNs=deadline;
+                if(match->boostUntil>deadline)match->boostUntil=deadline;
+            }
+        } else if(freeSlot) {
+            *freeSlot={fence,deadline,0,0};
+        } else if(latest && deadline<latest->deadlineNs) {
+            *latest={fence,deadline,0,0};
+        }
+    }
+    const uint64_t lead=ms(config_.deadlineLeadMs),hold=ms(config_.deadlineBoostHoldMs);
+    for(auto &entry:deadlines_) {
+        if(!entry.fence)continue;
+        const uint64_t trigger=entry.deadlineNs>lead?entry.deadlineNs-lead:0;
+        uint64_t next=trigger;
+        if(now>=trigger) {
+            if(!entry.boostUntil && config_.governor && hold) {
+                const uint64_t doubled=uint64_t(khz(max8(level_,wanted(now,false))))*2u;
+                entry.level=min8(levelAtLeast(doubled>UINT32_MAX?UINT32_MAX:uint32_t(doubled)),ceiling());
+                entry.boostUntil=entry.deadlineNs-now>hold?now+hold:entry.deadlineNs;
+                ++stats_.deadlineBoosts;
+            }
+            if(entry.boostUntil>now) {
+                deadlineBoostLevel_=max8(deadlineBoostLevel_,entry.level);
+                if(!deadlineBoostUntil_ || entry.boostUntil<deadlineBoostUntil_)deadlineBoostUntil_=entry.boostUntil;
+            }
+            next=entry.deadlineNs;
+        }
+        if(!*nextTrigger || next<*nextTrigger)*nextTrigger=next;
+    }
+}
+
 void A830Dcvs::steer(uint64_t now)
 {
     /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
@@ -677,7 +771,8 @@ void A830Dcvs::steer(uint64_t now)
     idleMin=activeIdleFloor_ && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && activeIdleDue(now);
 #endif
     const uint8_t level=wanted(now,idleMin);
-    vote(now,level,busOf(level),lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
+    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
+    vote(now,level,bus,lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
@@ -687,6 +782,7 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
+    if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     if(!idleMin)level=max8(level,floor_);
     if(!idleMin && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && __atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)) {
@@ -1098,6 +1194,26 @@ extern "C" void adreno830_dcvs_vsync(void)
 extern "C" void adreno830_dcvs_late_frame(uint32_t late_us)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteLateFrame(late_us);
+}
+
+extern "C" void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFenceDeadline(fence,deadline_ns);
+}
+
+extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t enabled)
+{
+    uint64_t previous=__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
+    const uint64_t on=enabled?1u:0u;
+    while((previous&1u)!=on &&
+          !__atomic_compare_exchange_n(&gDeadlineBoostGeneration,&previous,(previous+1u),false,
+                                       __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->deadlineBoostChanged();
+}
+
+extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
+{
+    return uint32_t(__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE)&1u);
 }
 
 extern "C" int adreno830_dcvs_set_input_floor(uint32_t mhz)

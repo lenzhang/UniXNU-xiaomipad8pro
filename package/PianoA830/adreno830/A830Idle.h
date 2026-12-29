@@ -15,9 +15,8 @@
  *
  * The levels:
  *   0: as before.
- *   1: the DCVS floor: no wake boost (an isolated frame runs at the floor: 2.5 ms of 342 MHz work is about 5 ms at 160 MHz, inside a
- *      120 Hz frame; a sustained load still climbs through the governor's up rules within a window or two), and while the governor sits
- *      idle at the floor its window is windowMs (250 ms) instead of 16 ms: the first submission wakes the thread anyway
+ *   1: while the governor sits idle at the floor its window is windowMs (250 ms) instead of 16 ms; the first submission
+ *      retains the wake boost and wakes the thread
  *      (A830Dcvs::noteSubmit), so nothing waits for that window.
  *   2: 1, and the boot bandwidth vote goes once the GMU votes the GPU's own (Linux on this GPU drops its boot vote the same way; a
  *      kept one holds the DDR at its top speed): at S10 the host DDR vote falls to the display's floor for the rest of the boot
