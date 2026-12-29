@@ -35,6 +35,8 @@ NEW_FIELDS = (
     "submit_call_us",         # total time inside SubmitJob (the kernel's transient sleep is spent there)
     "submit_call_max_us",     # longest single SubmitJob since process start
     "kernel_busy_own_over",   # Busy while own unretired transient bytes + the job exceeded overlap_bytes
+    "batched_computes",       # compute IBs that ran inside a job of the render queue
+    "split_dispatches",       # jobs ended because their dispatches reached the limit of one job
 )
 FIELDS = OLD_FIELDS + NEW_FIELDS
 

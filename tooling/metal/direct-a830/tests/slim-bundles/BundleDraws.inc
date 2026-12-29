@@ -271,6 +271,8 @@ static void dm238(id<MTLDevice> device, char**)
             [writing useResource:icb usage:MTLResourceUsageWrite];
             [writing dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
             [writing endEncoding];
+            [commands commit]; // The fake kernel reads a job's draws as it takes the job, before the callback of an IB in it.
+            commands = [queue commandBuffer];
             const NSRange ranges[] = {NSMakeRange(0, 20), NSMakeRange(30, 34)};
             const NSRange* run = ranges;
             const auto found = draws(commands, 1, "a pass that writes its commands is not split", ^(id<MTLRenderCommandEncoder> encoder) {

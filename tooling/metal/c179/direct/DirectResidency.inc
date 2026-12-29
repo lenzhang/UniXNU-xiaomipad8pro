@@ -140,7 +140,7 @@ private:
 {
     struct Recording {
         NSMutableArray<void (^)(void)>* tasks = [NSMutableArray array];
-        std::unordered_set<NSUInteger> renders, copies;
+        std::unordered_set<NSUInteger> renders, copies, computes;
         native::Engine::Batch compute;
         std::shared_ptr<DirectComputeTask> computeTask;
         std::vector<DirectSceneRef> scenes;
@@ -155,6 +155,7 @@ private:
         std::swap(_tasks, other.tasks);
         std::swap(_pipelinedRenderTasks, other.renders);
         std::swap(_pipelinedBlitTasks, other.copies);
+        std::swap(_computeTasks, other.computes);
         std::swap(_compute, other.compute);
         std::swap(_computeTask, other.computeTask);
         std::swap(_scenes, other.scenes);
@@ -179,7 +180,7 @@ private:
     swap();
     DirectAddedPasses result;
     for (NSUInteger i = 0; i < other.tasks.count; ++i)
-        result.passes.push_back({other.tasks[i], other.renders.contains(i) || other.copies.contains(i)});
+        result.passes.push_back({other.tasks[i], other.renders.contains(i) || other.copies.contains(i) || other.computes.contains(i)});
     return result;
 }
 - (std::shared_ptr<const DirectReach>)settleLookups
@@ -317,6 +318,7 @@ private:
         directFinishConversions(encoder);
     }];
     encoder->_commandBuffer = nil;
+    _hostCompute |= !before.passes.empty() || !after.passes.empty();
     if (!before.passes.empty())
         lookups.first.task->cuts[lookups.first.dispatch].before.append(std::move(before));
     if (!after.passes.empty())

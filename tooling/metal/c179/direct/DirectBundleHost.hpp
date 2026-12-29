@@ -44,6 +44,7 @@ struct DirectHostStats {
     unsigned kernelCalls = 0, boAllocs = 0, boFrees = 0, submits = 0, sleepingWaits = 0, freesRefused = 0;
     uint64_t liveBytes = 0, peakLiveBytes = 0, transientBytes = 0, peakTransientBytes = 0;
     unsigned refusedLeft = 0;
+    unsigned joinedComputes = 0; // compute IBs that ran inside a job of the render queue; compute counts jobs of the compute engine
 };
 
 struct DirectHostFenceEvent {

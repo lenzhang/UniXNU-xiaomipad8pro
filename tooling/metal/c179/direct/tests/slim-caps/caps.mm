@@ -115,11 +115,11 @@ struct Silent {
     const char* selectors;
 };
 static constexpr const char* tools = "for Apple's GPU tools, which are told there is nothing";
-static constexpr const char* noStage = "no tile, object or mesh pipeline is created, and their draws fail by name";
+static constexpr const char* noStage = "no object or mesh pipeline is created, a tile one takes no such argument, and their draws fail by name";
 static constexpr Silent silent[] = {
     {"NAMDirectCommandBuffer", "no deadline, dashboard or shared indirection table exists here",
      "deadlineProfile encodeDashboard* setSharedIndirectionTable: sharedIndirectionTable"},
-    {"NAMDirectRenderEncoder", noStage, "setTile* setObject* setMesh* setThreadgroupMemoryLength:offset:atIndex:"},
+    {"NAMDirectRenderEncoder", noStage, "setTileVisible* setTileIntersection* setTileAcceleration* setObject* setMesh* setThreadgroupMemoryLength:offset:atIndex:"},
     {"NAMDirectRenderEncoder", "supportsRaytracingFromRender is NO",
      "setVertexAccelerationStructure:atBufferIndex: setFragmentAccelerationStructure:atBufferIndex:"},
     {"NAMDirectRenderEncoder", tools, "setToolsDispatchBufferSPI:atIndex:stages:"},

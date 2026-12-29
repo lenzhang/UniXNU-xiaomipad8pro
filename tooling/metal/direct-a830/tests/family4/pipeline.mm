@@ -57,6 +57,7 @@ static int directArgumentHandles(NSArray*) { return 0; }
 @property(nonatomic) int argumentHandles;
 @property(nonatomic, copy) NSArray *linkedFunctions, *privateFunctions, *binaryFunctions, *preloadedLibraries;
 @property(nonatomic, copy) NSString* label;
+@property(nonatomic, copy) NSData* tileInputs;
 @end
 @implementation NAMDirectComputePipeline
 - (void)queryInfoWithMaxThreads:(uint32_t)threads archive:(const native::DirectShaderArchiveAccess&)archive
@@ -96,6 +97,8 @@ static Result makeMetal(NSError** error, NSString* domain, piano::direct::Failur
     }
 }
 
+static NAMDirectComputePipeline* makeDirectComputePipeline(id<MTLDevice>, MTLComputePipelineDescriptor*,
+                                                           const native::DirectShaderArchiveAccess&, NSData* tileInputs = nil);
 #include "Creation.inc"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wprotocol"

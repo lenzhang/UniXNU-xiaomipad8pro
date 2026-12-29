@@ -44,7 +44,7 @@ def pipeline(directory):
         section((DIRECT / "DirectReflection.inc").read_text(), "static void directReadOnlySlots",
                 "static NAMDirectComputeReflection* directComputePipelineReflection") +
         section(device, "static bool wantsPipelineReflection", "static native::DirectShaderArchiveAccess") +
-        section(device, "static NAMDirectComputePipeline* makeDirectComputePipeline", "static void reportAllocationFailure"))
+        section(device, "static NAMDirectComputePipeline* makeDirectComputePipeline", "static NAMDirectTilePipeline*"))
     metal = (DIRECT / "DirectMetal.inc").read_text()
     (directory / "Entries.inc").write_text(section(metal, "template <typename Visit>\nstatic bool forEachMetallibEntry",
                                                   "static NSNumber* directRawFunctionEntry"))

@@ -62,6 +62,7 @@ auto* gDirectDeviceState = &testDeviceState;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* privateFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* binaryFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectDynamicLibrary*>* preloadedLibraries;
+@property(nonatomic,copy) NSData* tileInputs;
 @property(nonatomic) native::ComputePipelineInfo computeInfo;
 - (void)queryInfoWithMaxThreads:(uint32_t)maxThreads archive:(const native::DirectShaderArchiveAccess&)archive;
 @end

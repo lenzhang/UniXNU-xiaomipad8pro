@@ -17,6 +17,9 @@
 //                    them all, so this one does follow the set, and most of the worker's number is the mock's check of
 //                    each descriptor: to compare two drivers, not in compositor-cost.sh
 //
+// COMPOSITOR_COST_APPLE4=0|1 replaces the device's answer for MTLGPUFamilyApple4 alone: the fragment and the compute backdrop
+// blur in one and the same bundle.
+//
 // COMPOSITOR_COST_STEADY=NAME:SECONDS runs a process that never stops drawing instead, as WindowServer does: SECONDS at
 // 60 frames per second (motion), 8 s with one frame per second (slow: a desktop at rest that still draws a blur now and then),
 // 6 s without any (rest), and prints at the end of each what the process holds: its GPU memory (_mib) and its own heap (_heap_mib).
@@ -27,6 +30,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <libproc.h>
+#include <objc/runtime.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
@@ -255,6 +259,15 @@ int main(int argc, char** argv)
         if (!bundle) { std::printf("FAIL: dlopen %s\n", dlerror()); return 1; }
         id<MTLDevice> device = [[NSClassFromString(@"NativeAdrenoMetalDevice") alloc] initWithAcceleratorPort:0x1000u];
         if (!device) { std::puts("FAIL: no device"); return 1; }
+        if (const char* answer = getenv("COMPOSITOR_COST_APPLE4")) {
+            Method method = class_getInstanceMethod(object_getClass(device), @selector(supportsFamily:));
+            auto original = reinterpret_cast<BOOL (*)(id, SEL, MTLGPUFamily)>(method_getImplementation(method));
+            const BOOL apple4 = atoi(answer) != 0;
+            class_replaceMethod(object_getClass(device), @selector(supportsFamily:),
+                imp_implementationWithBlock(^BOOL(id self, MTLGPUFamily family) {
+                    return family == MTLGPUFamilyApple4 ? apple4 : original(self, @selector(supportsFamily:), family);
+                }), method_getTypeEncoding(method));
+        }
         void* engine = dlopen([@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libpiano_a830_direct.dylib"].fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW);
         auto* fetches = reinterpret_cast<decltype(&piano_render_fbf_sync_stats)>(engine ? dlsym(engine, "piano_render_fbf_sync_stats") : nullptr);
         if (!fetches) { std::puts("FAIL: no piano_render_fbf_sync_stats in the engine"); return 1; }
@@ -459,12 +472,13 @@ int main(int argc, char** argv)
         const auto idle = stats();
         const auto per = [&](double v) { return v / frames; };
         std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u main_minsn=%.3f worker_minsn=%.3f kernel_calls=%.1f submits=%.2f "
-                    "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f flushes=%.1f transient_mib=%.2f "
+                    "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f flushes=%.1f compute_jobs=%.2f joined_computes=%.1f transient_mib=%.2f "
                     "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u ring_late_ms=%.2f ring_latest_ms=%.2f",
                     scene.c_str(), frames, inFlight, W, H, failed, per(ended.main - began.main), per(ended.workers - began.workers), per(after.kernelCalls - before.kernelCalls),
                     per(after.submits - before.submits), per(after.waits - before.waits), per(after.sleepingWaits - before.sleepingWaits),
                     per(after.boAllocs - before.boAllocs), per(after.boFrees - before.boFrees), per(after.freesRefused - before.freesRefused), per(after.boMaps - before.boMaps),
                     per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles), per(fetched.sysmem_flushes - fetchedBefore.sysmem_flushes),
+                    per(after.compute - before.compute), per(after.joinedComputes - before.joinedComputes),
                     per((after.transientBytes - before.transientBytes) / 1048576.0), after.peakTransientBytes / 1048576.0,
                     after.peakLiveBytes / 1048576.0, after.liveBytes / 1048576.0, idle.liveBytes / 1048576.0, handed, early, early ? lateMs / early : 0, latestMs);
         if (blocks)
