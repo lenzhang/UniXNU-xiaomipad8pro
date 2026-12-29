@@ -995,7 +995,7 @@ def derive_abi(abi, kc_path, build_name, out_path):
             got_sym = symbol_of.get(target, f'+{target:#x}')
             if got_sym != want[2]:
                 raise Refused(f'{cls} slot {slot}: targets {got_sym}, reference pins {want[2]}')
-            new_slots.append([hex(site_va), hex(diversity), got_sym])
+            new_slots.append([hex(target), hex(diversity), got_sym])
         info['slots'] = new_slots
         size = _kc_instance_size(kc, raw, cls, info['bundle'])
         want_size = int(info['instance_size'], 16)
