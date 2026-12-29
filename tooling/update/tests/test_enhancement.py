@@ -32,6 +32,10 @@ class Standalone(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.base = Path(tmp.name)
         metal, infer = RELEASE['products'](cls.base / 'inputs')
+        for relative in ('_CodeSignature/CodeResources', 'Resources/Helper.bundle/Contents/MacOS/helper'):
+            path = metal / 'Contents' / relative
+            path.parent.mkdir(parents=True)
+            path.write_text('fixture')
         for version in ('v1', 'v2'):
             if version == 'v2':
                 (infer / 'mlx/settings.json').unlink()
@@ -270,6 +274,7 @@ exec /bin/mv "$@"
                 self.install('directinfer', error=error)
         self.assertFalse((self.stage / 'files').exists())
 
+    @unittest.skipUnless(shutil.which('zstd'), 'building a legacy pack requires host zstd')
     def test_legacy_zstd_requires_decoder(self):
         subprocess.run([sys.executable, '-B', RELEASE['PACK'], '--dist', self.dist, '--version', 'legacy',
                         '--infer', self.base / 'inputs/infer', '--compression', 'zstd'], check=True, stdout=subprocess.DEVNULL)

@@ -225,7 +225,7 @@ prepare() {
             n=$((n + 1))
             kind=file rel=$path want=$digest
             case $dest in
-                /private/var/ngpu/addons/*/Contents/MacOS/*)
+                /private/var/ngpu/addons/"$bundle"/Contents/MacOS/*)
                     kind=link rel=links/$path mode=0755
                     link=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/$path
                     mkdir -p "$prepared/${rel%/*}"
