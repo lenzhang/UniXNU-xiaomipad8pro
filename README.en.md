@@ -127,7 +127,6 @@ Results below come from different builds. The [December 6 baseline](docs/release
 | ✅ | [4K60 hardware decode](docs/drivers/video.md) | H.264 and HEVC Main10 (including zero-copy Level 6.1) reached 59.99 fps with zero late frames; `v1.1.0` supports both HyperOS `os3.0.303` and `os4.0.5` firmware. |
 | ✅ | AV1 and VP9 decode | Native hardware decode for AV1 (8-bit and Main 10-bit 4:2:0 P010) and VP9 enabled and verified across browser playback and codec test streams. |
 | ✅ | Hardware encode | VideoToolbox H.264 and HEVC (including Main10) native hardware encoding enabled and verified across 480p and 1080p self-test and playback runs. |
-| 🟡 | AV1 encode | SM8750 Iris 3.5 silicon only contains H.264/HEVC encoder blocks; a VideoToolbox AV1 encoding path is scheduled for `v1.2.0`. |
 | ✅ | [Four speakers and built-in mic](docs/drivers/audio.md) | 400 kHz hardware I²C quad-speaker amplifiers, volume keys, built-in mic recording and 10/10 cold-boot external acoustic capture tests passed. |
 | ✅ | [Cameras](docs/drivers/camera.md) | Camera system extension pre-staged and activated out of the box; Photo Booth preview works immediately, FaceTime and Magnifier detect both cameras, and `v1.1.0` tunes front AE/AWB under overhead lighting. |
 | ✅ | [Wi-Fi](docs/drivers/wifi.md) | Connection, rejoin and associated background-scan suppression verified (WCN7860 hardware). |

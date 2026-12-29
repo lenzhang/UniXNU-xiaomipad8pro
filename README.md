@@ -118,7 +118,6 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 | ✅ | [4K60 硬件解码](docs/drivers/video.md) | H.264 和 HEVC Main10（含 Level 6.1 零拷贝直出）均达到 59.99 fps，迟到帧为零；`v1.1.0` 同步兼容澎湃 `os3.0.303` 与 `os4.0.5` 视频固件。 |
 | ✅ | AV1 与 VP9 解码 | AV1（8 位与 Main 10 位 4:2:0 P010 路径）及 VP9 原生硬件解码均已打通并在真机浏览器与多编码测试流中验证可用。 |
 | ✅ | 硬件编码 | VideoToolbox 已接入 H.264 和 HEVC（含 Main10）原生硬件编码，480p 与 1080p 编码及回放自检已通过。 |
-| 🟡 | AV1 编码 | SM8750 Iris 3.5 硬件仅内置 H.264/HEVC 编码单元；VideoToolbox AV1 编码通路已列入 `v1.2.0` 规划。 |
 | ✅ | [四扬声器与内置麦克风](docs/drivers/audio.md) | 400 kHz 硬件 I²C 四扬声器功放、音量键、内置麦克风录音及连续 10 次冷启动外采收音测试全部通过。 |
 | ✅ | [摄像头](docs/drivers/camera.md) | 相机系统扩展开箱自动预置激活，Photo Booth 实时预览即开即用，FaceTime 和放大器正常识别前后摄，`v1.1.0` 已优化室内顶灯场景前置曝光与白平衡。 |
 | ✅ | [Wi-Fi](docs/drivers/wifi.md) | 联网、自动重连与关联后后台扫描省电已验证（WCN7860 硬件）。 |
