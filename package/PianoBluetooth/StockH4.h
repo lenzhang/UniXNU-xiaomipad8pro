@@ -843,7 +843,8 @@ class StockH4 {
     const bool multi = p[1] == 0x39;
     const bool start = multi ? p[9] && p[18] : p[2] != 0;
     if (start && multi && n < 25) return false;
-    scan_ = {op, p[1], uint8_t(start), uint8_t(start ? p[multi ? 13 : 3] : 0), {}};
+    // Both SRS layouts put duplicate filtering at byte 3. MultiCore byte 13 is the priority.
+    scan_ = {op, p[1], uint8_t(start), uint8_t(start ? p[3] : 0), {}};
     step_ = Enable;
     if (!start) return true;
     // Below the shortest scan interval or window (2.5 ms) the daemon leaves the choice to the controller.

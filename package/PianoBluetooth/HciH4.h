@@ -32,7 +32,7 @@ inline uint32_t le32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) 
 // keeps a sync word at each half's start). The namespace has no state; the kext counts with it only while the
 // switch is on, so a CVSD call and the default-off stream stay byte for byte what they were.
 namespace H4Wbs {
-enum : uint8_t { kAirCvsd = 0x02, kAirTransparent = 0x03 };
+enum : uint8_t { kAirCvsd = 0x02, kAirTransparent = 0x03, kAirMsbc = 0x05 };
 inline bool h2Sync(const uint8_t *p) { return p[0] == 0x01 && (p[1] == 0x08 || p[1] == 0x38 || p[1] == 0xc8 || p[1] == 0xf8); }
 inline bool transparentVoice(uint16_t voice) { return (voice & 0x3u) == 0x3u; }
 inline bool cvsdVoice(uint16_t voice) { return voice == 0x0060; }
@@ -219,6 +219,8 @@ inline void leEventMask(uint8_t *mask, const uint8_t *features)
   // Bits 6 and 11, LE Data Length Change and LE PHY Update Complete: the 27.3 bluetoothd waits for both before GATT and asks a
   // controller of this type for neither. Features 5, and 8 or 11 (2M, Coded).
   if (mask[0] & 0x01) {
+    // The sleep mask can survive wake. A reconnect needs LE Connection Update Complete to finish its interval change.
+    mask[0] |= 0x04;
     if (!features || (features[0] & 0x20)) mask[0] |= 0x40;
     if (!features || (features[1] & 0x09)) mask[1] |= 0x08;
   }
@@ -741,12 +743,8 @@ class H4ScoTypesPatcher {
 // data paths 0x00. Any other voice setting goes out unchanged (counted as skipped). The controller's Command Status (or Command
 // Complete) for a converted command carries the enhanced opcode; the filter writes the legacy opcode back into it, so bluetoothd
 // sees the answer to the command it sent. The Synchronous Connection Complete event is the same for both variants.
-// Wideband (piano-bt-wbs): the wbs argument arms the mSBC detection — every conversion names the air coding it sent
-// in Seen::air (H4Wbs::kAirCvsd / kAirTransparent), and while wbs is on a transparent (mSBC) conversion is counted
-// in Stats::msbc. The wideband lane's conversion is the same code as the CVSD one: the transparent parameters (air
-// coding transparent 0x03 both ways, host coding transparent, codec frame 60, 8000 B/s, transport unit 1) and the
-// host's eSCO T2/T1 latency and packet types pass exactly as without the switch, so the wire bytes never depend on
-// it; a CVSD call is untouched either way.
+// StockH4 confirms controller mSBC support and selection for this ACL. In that case setup with transparent air coding
+// also needs linear PCM over HCI. A transparent accept still selects a host codec. piano-bt-wbs controls counters only.
 // Host side: a stream filter (the converted command is longer, so it writes to its own buffer of outCap(n) bytes), stateful
 // across split writes. A command header is held until its opcode is known only while the switch is on; with the switch off the
 // output is the input, byte for byte. Controller side: in place, on whole events only (H4ControllerRx keeps an unfinished one), so
@@ -929,15 +927,16 @@ class H4SyncEnhancer {
     p += 4;
     for (size_t k = 0; k < len; ++k) p[k] = k < head ? q[k] : 0;
     uint8_t *t = p + head;
-    const bool encode = cvsd && controllerMsbc;
-    t[0] = encode ? 0x05 : cvsd ? 0x02 : 0x03;  // controller mSBC, CVSD, transparent
+    const bool encode = controllerMsbc && (cvsd || (setup && transparent));
+    const bool pcm = cvsd || encode;
+    t[0] = encode ? H4Wbs::kAirMsbc : cvsd ? H4Wbs::kAirCvsd : H4Wbs::kAirTransparent;  // controller mSBC, CVSD, transparent
     t[5] = t[0];                 // receive coding format
     put16(t + 10, 60);           // transmit / receive codec frame size
     put16(t + 12, 60);
     const uint32_t hostRate = encode ? 32000 : cvsd ? 16000 : 8000;   // PCM at 16 or 8 kHz, or transparent
     put32(t + 14, hostRate);     // input / output bandwidth
     put32(t + 18, hostRate);
-    t[22] = cvsd ? 0x04 : 0x03;  // input / output coding format: linear PCM, or transparent
+    t[22] = pcm ? 0x04 : 0x03;  // input / output coding format: linear PCM, or transparent
     t[27] = t[22];
     put16(t + 32, 16);           // input / output coded data size (bits)
     put16(t + 34, 16);
@@ -947,7 +946,7 @@ class H4SyncEnhancer {
     t[39] = 0;
     t[40] = 0x00;                // input / output data path: HCI
     t[41] = 0x00;
-    t[42] = cvsd ? 16 : 1;       // input / output transport unit size
+    t[42] = pcm ? 16 : 1;       // input / output transport unit size
     t[43] = t[42];
     put16(t + 44, latency);
     put16(t + 46, types);
@@ -956,7 +955,7 @@ class H4SyncEnhancer {
     else ++pendAccept_;
     ++stats_.converted;
     seen.sent = sent;
-    seen.air = encode ? 0x05 : transparent ? H4Wbs::kAirTransparent : H4Wbs::kAirCvsd;
+    seen.air = t[0];
     if (wbs && (transparent || encode)) ++stats_.msbc;
     return size_t(4) + len;
   }

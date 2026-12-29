@@ -1573,7 +1573,7 @@ int PianoBluetooth::flushRx()
 }
 
 // piano-bt-wbs=1 (HciH4.h H4Wbs): the wideband lane's detection over the packets the rx decoder hands out — the
-// controller's Synchronous Connection Complete (0x2c) names the link's air coding (transparent 0x03 = mSBC, CVSD
+// controller's Synchronous Connection Complete (0x2c) names the link's air coding (transparent 0x03 or mSBC 0x05, CVSD
 // 0x02 = the narrowband call), and an H2-framed mSBC SCO packet starts with the sync byte 0x01 and one of the four
 // sequence words. Counts only; no byte of the stream changes and a CVSD call reads exactly as before.
 void PianoBluetooth::wbsObserve(uint8_t type, const uint8_t *packet, size_t bytes)
@@ -1585,7 +1585,7 @@ void PianoBluetooth::wbsObserve(uint8_t type, const uint8_t *packet, size_t byte
       note("bt-wbs1: H2-framed SCO rx (the wideband lane is live; counters in piano-bt-h4-wbs)");
     }
   } else if (type == kH4Event && bytes == 19 && packet[0] == 0x2c && packet[2] == 0) {   // [code][17][status][handle 2][addr 6][link][interval][window][rx-len 2][tx-len 2][air]
-    if (packet[18] == H4Wbs::kAirTransparent) ++fWbsMsbcLinks;
+    if (packet[18] == H4Wbs::kAirTransparent || packet[18] == H4Wbs::kAirMsbc) ++fWbsMsbcLinks;
     else if (packet[18] == H4Wbs::kAirCvsd) ++fWbsCvsdLinks;
   }
 }

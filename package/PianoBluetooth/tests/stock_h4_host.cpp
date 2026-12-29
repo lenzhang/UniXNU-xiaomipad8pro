@@ -109,7 +109,11 @@ static void toggles()
   const auto atomic = command(0xfdd0, {4,1,1,1,1,0,0,96,0,24,0,77});
   CHECK(p.send(atomic) == command(0x2042, Bytes(6)));
   p.reply(answer(0x2042, 0x12));
-  CHECK(p.host == answer(0xfdd0, 0x12, 1, {4,1}) && p.send().empty());
+  CHECK(p.host == answer(0xfdd0, 0x12, 1, {4,1}) && p.send().empty() && p.coex.scanning());
+  p.host.clear();
+  CHECK(p.send(command(0xfdd0, {4,1,0,0,0,0,0,0,0,0,0})) == command(0x2042, Bytes(6)));
+  p.reply(answer(0x2042, 0x0c));
+  CHECK(p.host == answer(0xfdd0, 0x0c, 1, {4,1}) && p.send().empty() && p.coex.scanning());
   p.host.clear();
   CHECK(p.send(atomic) == command(0x2042, Bytes(6)));
   p.reply(answer(0x2042, 0, 0));
@@ -125,8 +129,15 @@ static void toggles()
   p.reset();
   Bytes multi(27);
   multi[0] = 4; multi[1] = 0x39;
-  multi[9] = multi[13] = multi[18] = multi[20] = 1;
+  multi[3] = multi[9] = multi[18] = multi[20] = 1;
+  multi[13] = 2;   // priority
   multi[21] = 96; multi[23] = 24;
+  CHECK(p.send(command(0xfdd0, multi)) == params);
+  p.reply(answer(0x2041));
+  CHECK(p.send() == on);
+  p.reply(answer(0x2042));
+  CHECK(p.host == answer(0xfdd0, 0, 1, {4,0x39}));
+  p.reset();
   CHECK(p.send(command(0xfdd0, multi)) == params);
   p.reply({4,15,4,12,1,0x41,0x20});
   CHECK(p.host == answer(0xfdd0, 0x0c, 1, {4,0x39}) && p.send().empty());
@@ -233,6 +244,8 @@ static void eventMask()
     if (i) p.reset();
     else p.reply(answer(0x0c03));
   }
+  CHECK(p.send(command(0x2001, {0x7b,0x1a,6,0,0,0,0,0})) == command(0x2001, {0x7f,0x1a,6,0,0,0,0,0}));
+  p.reply(answer(0x2001));
   // Only what the controller has: data length changes (feature 5), PHY updates (8 or 11), PAwR (43 or 44).
   const struct { Bytes features; uint8_t b0, b1, b5; } known[] = {
     {{0,0,0,0,0,0x08,0,0}, 31, 0, 1}, {{0,0,0,0,0,0x10,0,0}, 31, 0, 1}, {{0x20,0,0,0,0,0,0,0}, 0x5f, 0, 0},
@@ -598,24 +611,34 @@ static void codec()
     auto b = p.send(request);
     const size_t at = accept ? 18 : 14;
     CHECK(b.size() == at + 49 && b[at] == air && b[at + 5] == air);
-    CHECK(le32(&b[at + 14]) == rate && !b[at + 40] && !b[at + 41]);
+    CHECK(le32(&b[at + 14]) == rate && le32(&b[at + 18]) == rate && !b[at + 40] && !b[at + 41]);
+    CHECK(b[at + 22] == (air == 3 ? 3 : 4) && b[at + 27] == b[at + 22]);
     p.host.clear();
     p.reply({4,15,4,0x0c,1,b[1],4});
     CHECK(p.host == Bytes({4,15,4,0x0c,1,request[1],4}));
   };
   check(set(9,0x60), 5, 32000);
   check(set(8,0x60), 2, 16000);
-  check(set(9,0x63), 3, 8000);
+  check(set(9,0x63), 5, 32000);
+  check(set(8,0x63), 3, 8000);
   Bytes accept{1,3,5,7,9,11};
   accept.resize(21);
   accept[16] = 0x60;
   check(command(0x429, accept), 5, 32000);
+  accept[16] = 0x63;
+  check(command(0x429, accept), 3, 8000);
+  accept[16] = 0x60;
   accept[0] ^= 1;
   check(command(0x429, accept), 2, 16000);
   choose(command(0xfdd0, {7,4,0,9,0}), 0);
   check(set(9,0x60), 2, 16000);
+  check(set(9,0x63), 3, 8000);
+  choose(command(0xfdd0, {7,4,1,9,0}), 0);
+  check(set(9,0x63), 5, 32000);
   p.reply({4,5,4,0,9,0,19});
   choose(select, 2);
+  p.reply(link);
+  check(set(9,0x63), 3, 8000);
 }
 
 static void sessions()
