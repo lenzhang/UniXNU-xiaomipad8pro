@@ -4,7 +4,7 @@
 #   CONFORMANCE_WORK=/path/on/external/disk  recipes/suites.sh fetch|build|stage NAME
 #   CONFORMANCE_WORK=...                      recipes/suites.sh manifest
 #
-# NAME: dawn | vkgl | moltenvk | piglit | angle | metalmatrix
+# NAME: dawn | vkgl | moltenvk | piglit | angle | metalmatrix | direct-metal
 # Everything (sources, build trees, caches, staged binaries, result sets) lives under $CONFORMANCE_WORK;
 # the repository holds only this recipe, pins.txt and the runner. Builds run under nice -n 19 with -j4.
 set -euo pipefail
@@ -51,7 +51,7 @@ fetch() {
       [ -d "$W/src/angle/.git" ] || git clone -q "$url" "$W/src/angle"
       git -C "$W/src/angle" checkout -q "$rev"
       (cd "$W/src/angle" && angle_env && python3 scripts/bootstrap.py && nice -n 19 gclient sync -j2 --no-history --shallow) ;;
-    metalmatrix) : ;;
+    metalmatrix|direct-metal) : ;;
     *) echo "unknown suite $1" >&2; exit 2 ;;
   esac
 }
@@ -91,6 +91,8 @@ build() {
         -DCMAKE_DISABLE_FIND_PACKAGE_PNG=ON -DCMAKE_BUILD_RPATH=@executable_path/../lib -DCMAKE_SKIP_BUILD_RPATH=OFF
       nice -n 19 ninja -C "$W/build/piglit-tablet" -j"$JOBS" ;;
     moltenvk) : ;;
+    direct-metal)
+      nice -n 19 make -C "$CF/direct-metal" BUILD="$W/build/direct-metal" check workflow "$W/build/direct-metal/piano-metal" ;;
     metalmatrix)
       mkdir -p "$W/build/metalmatrix"
       nice -n 19 clang -arch arm64 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
@@ -104,6 +106,8 @@ stage() { # copy into $W/bin/<bundle>, the folder the runner pushes to a tablet
   case $1 in
     dawn) mkdir -p "$W/bin/dawn-end2end"
           cp "$W/build/dawn-release/dawn_end2end_tests" "$W/bin/dawn-end2end/" ;;
+    direct-metal) mkdir -p "$W/bin/direct-metal"
+          cp "$W/build/direct-metal/piano-metal" "$CF/direct-metal/"{LICENSE,NOTICE,UPSTREAM} "$W/bin/direct-metal/" ;;
     metalmatrix) mkdir -p "$W/bin/metalmatrix"
           cp "$W/build/metalmatrix/mtlmatrix" "$CF/metalmatrix/shaders.metal" "$W/bin/metalmatrix/" ;;
     vkgl)

@@ -20,14 +20,21 @@ CF=$(cd "$(dirname "$0")" && pwd)
 SPECS=${CONFORMANCE_SUITES:-$CF/suites}
 PY=${CONFORMANCE_PYTHON:-python3}
 "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null || { echo "night: $PY is not Python 3.12 or later (set CONFORMANCE_PYTHON)"; exit 2; }
-SUITES=${*:-metalmatrix dawn-end2end angle-gles2 angle-gles3 angle-end2end glcts-gl41 vk-cts-sel1}
+SUITES=${*:-direct-metal metalmatrix dawn-end2end angle-gles2 angle-gles3 angle-end2end glcts-gl41 vk-cts-sel1}
 read -r -a EXTRA <<< "${CONFORMANCE_NIGHT_ARGS---max-hold-min 0}"
 read -r -a RUNX <<< "${CONFORMANCE_RUN_ARGS-}"
 summary=()
 for s in $SUITES; do
+  R=$W/runs/$s-$PAD-${CONFORMANCE_TAG:-night}
+  if [ "$s" = direct-metal ]; then
+    # Independent expectations. Never rerun or continue past a bad shard.
+    "$PY" "$CF/conformance.py" run --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --bin-root "$W/bin" \
+      --max-wait-min 30 ${EXTRA[@]+"${EXTRA[@]}"} ${RUNX[@]+"${RUNX[@]}"} || exit $?
+    summary+=("$s: see $R/ledger.json")
+    continue
+  fi
   O=$(ls -td "$W"/oracle/"$s"-mac-r* 2>/dev/null | head -1)
   [ -n "$O" ] || { echo "night: no Mac oracle for $s under $W/oracle: skipped"; summary+=("$s: no oracle"); continue; }
-  R=$W/runs/$s-$PAD-${CONFORMANCE_TAG:-night}
   SEL=()
   [ "$s" = vk-cts-sel1 ] && SEL=(--oracle-select "$O:pass,fail")   # MoltenVK's NotSupported two thirds stay out
   echo "night: $s on $PAD (oracle $O, run $R)"

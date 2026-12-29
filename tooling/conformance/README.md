@@ -1,5 +1,8 @@
 # Conformance by comparison
 
+[Direct Metal](direct-metal/README.md) uses independent expectations, stops on the first defect and writes a paired ledger.
+It runs first in the default int sweep. Supply WORK/pair.json before starting. The following comparison model applies to the other suites.
+
 The same test binary and the same case list run on an Apple-silicon Mac (the **oracle**: Apple's GPU and driver) and on the
 tablet (our userland Metal driver "Direct" over the PianoA830 GPU kext). A case that passes on the Mac and fails, crashes,
 hangs or differs in pixels on the tablet is a defect of ours, or a capability we report differently; `report` classifies it.
@@ -10,7 +13,7 @@ conformance.py run    --suite suites/S.json --target mac|padN --run-dir DIR --bi
 conformance.py report --oracle ORACLE_DIR --run DIR [--expectations expectations/S.txt] [--out DIR]
 conformance.py triage --suite suites/S.json --target padN --run-dir DIR [--per-group 2]
 conformance.py status --run-dir DIR
-recipes/suites.sh fetch|build|stage dawn|vkgl|moltenvk|metalmatrix ; recipes/suites.sh manifest
+recipes/suites.sh fetch|build|stage dawn|vkgl|moltenvk|metalmatrix|direct-metal ; recipes/suites.sh manifest
 tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SANITIZE=1 for ASan/UBSan
 ```
 
@@ -86,6 +89,7 @@ expectation rows that now pass (FIXED) or match nothing (stale).
 
 | spec | suite | cases | notes |
 |---|---|---|---|
+| `direct-metal.json` | Direct public Metal contracts | 232 ordinary | Four more offline only. No Mac oracle or live recovery probes. |
 | `metalmatrix.json` | our Metal matrix | 1,438 | seconds; image-exact; `attach.*` and `iosurf.*` port the host bundle's attachment/IOSurface scenarios |
 | `dawn-end2end.json` | Dawn `dawn_end2end_tests` (Metal) | 17,325 | adapter names normalized to `Metal_GPU`; Dawn shortens long parameter names at an adapter-dependent cut, so `param_index: 100` keys a case by its first 100 parameter characters + gtest index |
 | `angle-gles2.json`, `angle-gles3.json` | ANGLE (Metal) dEQP-GLES2/3 | 17,165 / 44,8xx | NotSupported arrives as OK after "Not supported!" (`skip_marker`) |
@@ -101,7 +105,7 @@ Suites that open windows (ANGLE, piglit, Dawn's surface tests) need `--gui-sessi
 `night.sh PAD WORK [SUITE ...]` runs the suites one after another against their newest Mac oracle
 (`WORK/oracle/SUITE-mac-r*`): run (resumable), report, triage of the NEW groups, report again. GUI-DOWN ends the night at once
 (exit 4); a resumable stop (wait limit, setup failure) moves on to the next suite, and calling `night.sh` again continues every
-suite where it stopped. Default order: metalmatrix, dawn-end2end, angle-gles2, angle-gles3, angle-end2end, glcts-gl41,
+suite where it stopped. The default order starts with direct-metal, metalmatrix, dawn-end2end, angle-gles2, angle-gles3, angle-end2end, glcts-gl41,
 vk-cts-sel1 (the last with `--oracle-select ORACLE:pass,fail`).
 
 ```

@@ -30,6 +30,7 @@ import collections
 import datetime as dt
 import fnmatch
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -88,6 +89,7 @@ class Suite:
         self.spec = spec
         self.path = path
         self.name = spec['name']
+        self.direct = importlib.import_module('direct-metal.ledger') if self.name == 'direct-metal' else None
         self.kind = spec['kind']
         if self.kind not in ('gtest', 'deqp', 'percase', 'matrix'):
             raise ValueError(f'unknown suite kind {self.kind}')
@@ -183,7 +185,12 @@ class Suite:
         return out
 
     # -- results: {actual: dict(status, ms, detail, ...)}, culprit (the case in progress when the process ended)
-    def parse_run(self, files):
+    def parse_run(self, files, cases=None, meta=None):
+        if self.direct:
+            name, = cases
+            result = self.direct.shard_result(name, files.get('out', b''), meta)
+            culprit = name if result['status'] in ('crash', 'timeout') else None
+            return {name: result}, culprit, []
         out = files.get('out', b'').decode('utf-8', 'replace')
         if self.kind == 'gtest':
             return parse_gtest_run(out, self.skip_rx)
@@ -694,7 +701,7 @@ def run_shard(target, suite, bin_root, state, run_id, sid, cases, env, log_pred=
     meta['ips'] = ips_summary(files.get('ips', b'').decode(errors='replace'))
     meta['stderr_head'] = [ln for ln in files.get('err', b'').decode(errors='replace').splitlines()
                            if ln.strip() and not re.search(r'KEY|TOKEN|SECRET|PASSWORD', ln)][:8]
-    res, culprit, culprit_detail = suite.parse_run(files)
+    res, culprit, culprit_detail = suite.parse_run(files, cases, meta)
     recs = []
     for actual in cases:
         if actual in res:
@@ -834,13 +841,17 @@ def cmd_run(args):
             env['PIANO_ALT_NAM_EXEC'] = str(cand / 'Contents/MacOS/NativeAdrenoMetal')
     pred = args.log_predicate or (f'(subsystem == "com.unixnu.piano.direct" AND process == "{suite.log_process}") OR '
                                   f'(sender == "PianoA830") OR (process == "{suite.log_process}" AND messageType >= 16)')
+    prog = Path(args.bin_root, suite.bundle, suite.program)
+    digest = sha256_file(prog) if prog.exists() else None
+    if suite.direct:
+        suite.shard_size = 1
+        suite.direct.bind_run(state, args.bin_root, args.target, digest)
     state.meta.update({'run_id': run_id, 'suite': suite.name, 'suite_spec': suite.spec, 'target': args.target,
                        'pad_root': target.root, 'env': env, 'bin_root': str(Path(args.bin_root).resolve()),
                        'gui_session': bool(target.gui_secret)})
     state.meta.setdefault('started', now_iso())
-    prog = Path(args.bin_root, suite.bundle, suite.program)
-    if prog.exists():
-        state.meta['program_sha256'] = sha256_file(prog)
+    if digest:
+        state.meta['program_sha256'] = digest
     state.save_meta()
     lock = None
     if target.remote:
@@ -888,6 +899,8 @@ def cmd_run(args):
         suite.learn_order(cases)
         log(f'{len(cases)} cases on {args.target}' + (f'; adapters {state.meta.get("adapters")}' if suite.adapter_rx else ''))
         sel = select_cases(cases, suite, args)
+        if suite.direct:
+            suite.direct.select(state, cases, sel)
         pending = collections.deque(c for c in sel if c not in state.done or
                                     (args.retry_deferred and state.done[c].get('status') == 'deferred'))
         log(f'{len(sel)} selected, {len(pending)} still to run, shard size {suite.shard_size}, case timeout {suite.case_timeout} s')
@@ -999,7 +1012,12 @@ def cmd_run(args):
                     stop.set()
                     return
 
-        jobs = 1 if target.remote else max(1, args.jobs)
+                if suite.direct and (reason := suite.direct.stop_reason(recs[0])):
+                    stop_reason = f'{shard[0]} ({recs[0]["owner"]}): {reason}'
+                    stop.set()
+                    return
+
+        jobs = 1 if target.remote or suite.direct else max(1, args.jobs)
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
         started[0] = True
         for t in threads:
@@ -1021,10 +1039,11 @@ def cmd_run(args):
     state.meta['counts'] = dict(counts)
     state.save_meta()
     log(f'RUN-END {run_id}: {dict(counts)} stop={stop_reason or "complete"}')
+    incomplete = suite.direct and suite.direct.write(state.dir)
     if stop_reason and stop_reason.startswith('GUI-DOWN'):
         log('GUI-DOWN: the tablet desktop stopped; do not reboot from here, tell the lead')
         return 4
-    return 0 if not stop_reason else 2
+    return 0 if not (stop_reason or incomplete) else 2
 
 
 # ----------------------------------------------------------------------------------------------------------------------------
