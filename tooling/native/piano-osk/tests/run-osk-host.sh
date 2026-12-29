@@ -32,7 +32,7 @@ daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
 }
 daemon "$(cd .. && pwd)" "$out/daemon"
 # The stand-ins are all there is: the harness has none of the calls that would change this Mac.
-if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
+if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual|IOHIDDevice|IOPMAssertion)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
   echo 'FAIL: the harness reaches the real system' >&2; exit 1
 fi
 "$out/daemon"
@@ -104,6 +104,8 @@ fault 'a session behind another one goes on' piano-osk.m '|| !gActive' ''
 fault 'its tries go on too' piano-osk.m 'else gUnconfirmed = false;' ''
 fault 'the lock not looked at on waking' piano-osk.m 'gLocked |= locked;' 'gLocked = locked;'
 fault 'a lock forgotten on waking' piano-osk.m 'gLocked |= locked;' ''
+fault 'a held finger wakes the lock screen again' OskPolicy.h '|| wasDown ||' '||'
+fault 'a touch leaves a power assertion behind' piano-osk.m 'IOPMAssertionRelease(assertion);' '(void)assertion;'
 fault 'the cover not looked at on waking' piano-osk.m 'refreshCoverAttached();
     drainHid' 'drainHid'
 fault 'touches taken while the lock screen comes' TouchKeyboard.m 'keys.deaf = YES;' ''
@@ -114,11 +116,13 @@ finish
 echo "$count of $count found"
 
 # At rest nothing of the keyboard runs: no timer that repeats, no display link, no layer that draws itself.
-# An idle tablet may sleep: neither program can hold a power assertion.
+# Only the daemon may declare one-shot touch activity. The harness checks its release.
 bash ../build.sh "$out/built" 2> /dev/null
 app=$out/built/PianoTouchKeyboard.app
 for program in "$out/built/piano-osk" "$app/Contents/MacOS/PianoTouchKeyboard"; do
-  if { nm -u "$program"; strings -a "$program"; } | grep -E 'IOPMAssertion|beginActivityWithOptions|performActivityWithOptions|UpdateSystemActivity|caffeinate'; then
+  if { nm -u "$program"; strings -a "$program"; } |
+    awk -v name="${program##*/}" 'name != "piano-osk" || !/^_IOPMAssertion(DeclareUserActivity|Release)$/' |
+    grep -E 'IOPMAssertion|beginActivityWithOptions|performActivityWithOptions|UpdateSystemActivity|caffeinate'; then
     echo "FAIL: ${program##*/} can keep the tablet awake" >&2; exit 1
   fi
 done

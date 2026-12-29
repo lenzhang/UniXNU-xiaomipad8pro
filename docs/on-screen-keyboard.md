@@ -54,7 +54,10 @@ Control, Alternate Control Methods). That watcher's marks and settings (`osk...`
 start; its round button and the setup script are gone. To do without the keyboard, switch the task off
 ([startup-jobs.md](startup-jobs.md), "Switching a task off").
 
-**Sleep.** Neither program holds a power assertion. The keyboard's window stands above the lock screen, so before a
+**Sleep.** At the login window or in the active locked session, `piano-osk` reports a new finger on the native screen as
+local user activity so the idle screen can reveal the password prompt. It watches only the digitizer's Tip Switches, reports
+at most once a second and releases each successful assertion immediately. Holding a finger down does not renew activity.
+The keyboard's window stands above the lock screen, so before a
 lock, sleep and a change of session it goes at once, without its slide: keys that are down are released and no further touch counts.
 After the unlock it is there again where it was.
 

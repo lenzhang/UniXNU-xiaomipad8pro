@@ -7,13 +7,14 @@
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md). Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - IOHIDDevice arrival/termination: external typing keyboards and PianoTouchKeyboard's
+//   - The native screen's Tip Switch edges: local user activity at the login window and while locked
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
 //   - Waking, and the session's turn after another user's
 //   - While the system keyboard's switch is not as it should be, tries 2 s apart, later 5 s (tryAgain); none once it is
 //
-// It writes the system keyboard's own switch and its own input source, and no other setting; it holds no power assertion.
+// It writes the system keyboard's own switch and its own input source, and no other setting.
 //
 // Diagnostics:
 //   piano-osk --probe | --stderr
@@ -24,7 +25,9 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -34,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "OskPolicy.h"
 
@@ -107,6 +111,10 @@ static unsigned gExternalCount = 0;
 static enum OskTouch gTouchKeyboard = OSK_TOUCH_ABSENT;
 static uint64_t gTouchDevice = 0;  // registry ID of its HID device
 static bool gLocked = false;
+static IOHIDDeviceRef gScreen;
+static uint64_t gScreenId;
+static NSMutableIndexSet *gDownTips;
+static OskWake gWake;
 
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *fmt, ...) {
@@ -565,12 +573,65 @@ static void coverMatchedCallback(void *ctx, io_iterator_t iterator) {
     drainCoverIterator(iterator, true);
 }
 
+// loginwindow's idle screen overlooks direct touch. Each Finger collection has its
+// own Tip Switch. Track even a suppressed down until that same finger lifts.
+static void screenTip(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
+    (void)ctx;
+    (void)sender;
+    if (result != kIOReturnSuccess || !gActive) return;
+    const NSUInteger tip = IOHIDElementGetCookie(IOHIDValueGetElement(value));
+    const bool wasDown = [gDownTips containsIndex:tip];
+    const bool down = IOHIDValueGetIntegerValue(value) != 0;
+    if (down) [gDownTips addIndex:tip];
+    else [gDownTips removeIndex:tip];
+    if (!osk_wake_on_tip(&gWake, gLocked || atLoginWindow(), wasDown, down, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))) return;
+
+    // A single activity event. End it here so no assertion outlives the callback.
+    IOPMAssertionID assertion = kIOPMNullAssertionID;
+    if (IOPMAssertionDeclareUserActivity(CFSTR("PianoTouch"), kIOPMUserActiveLocal, &assertion) == kIOReturnSuccess)
+        IOPMAssertionRelease(assertion);
+}
+
+static void stopWatchingScreen(void) {
+    if (!gScreen) return;
+    IOHIDDeviceRegisterInputValueCallback(gScreen, NULL, NULL);
+    IOHIDDeviceUnscheduleFromRunLoop(gScreen, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    IOHIDDeviceClose(gScreen, kIOHIDOptionsTypeNone);
+    CFRelease(gScreen);
+    gScreen = NULL;
+    gDownTips = nil;
+}
+
+// Open only the direct-touch digitizer, shared with the system. No keyboard,
+// mouse or touchpad collection requiring Input Monitoring is opened here.
+static void watchScreen(io_service_t service, uint64_t regId) {
+    IOHIDDeviceRef screen = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+    if (!screen) return;
+    IOReturn result = IOHIDDeviceOpen(screen, kIOHIDOptionsTypeNone);
+    if (result != kIOReturnSuccess) {
+        note("touch wake: screen open failed (%#x)", result);
+        CFRelease(screen);
+        return;
+    }
+    stopWatchingScreen();  // the new service can arrive before the old one's termination
+    gScreen = screen;
+    gScreenId = regId;
+    gDownTips = [NSMutableIndexSet indexSet];
+    NSDictionary *tips = @{@kIOHIDElementUsagePageKey: @(kHIDPage_Digitizer), @kIOHIDElementUsageKey: @(kHIDUsage_Dig_TipSwitch)};
+    IOHIDDeviceSetInputValueMatching(screen, (__bridge CFDictionaryRef)tips);
+    IOHIDDeviceRegisterInputValueCallback(screen, screenTip, NULL);
+    IOHIDDeviceScheduleWithRunLoop(screen, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+}
+
 static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
     bool changed = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
         ExternalKeyboard info;
         bool isExternal = false;
         inspectHidDevice(s, &info, NULL, &isExternal);
+        if (info.primaryUsagePage == kHIDPage_Digitizer && info.primaryUsage == kHIDUsage_Dig_TouchScreen &&
+            !strcmp(info.product, "Piano Touch Screen (native)"))
+            watchScreen(s, info.regId);
         IOObjectRelease(s);
         if (isTouchKeyboard(&info)) {
             gTouchDevice = info.regId;
@@ -594,6 +655,7 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         uint64_t regId = 0;
         IORegistryEntryGetRegistryEntryID(s, &regId);
         IOObjectRelease(s);
+        if (regId == gScreenId) stopWatchingScreen();
         if (regId == gTouchDevice) {
             gTouchDevice = 0;
             osk_touch_gone(&gTouchKeyboard);
@@ -634,6 +696,7 @@ static void lookAgain(const char *trigger) {
 
 static void sessionActive(bool active) {
     gActive = active;
+    if (!active) [gDownTips removeAllIndexes];  // lifts may go to another session
     if (active) lookAgain("session-active");
     else gUnconfirmed = false;
 }

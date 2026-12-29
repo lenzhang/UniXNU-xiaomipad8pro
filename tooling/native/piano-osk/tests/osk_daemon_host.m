@@ -9,7 +9,9 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -32,6 +34,10 @@ static struct {
     bool locked, switchControl, cover, probing, launches, dies;
     int opened, ending, panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
     bool lost, slow;  // a write the server never got; the last timer is one of the later ones
+    bool denyScreen, denyActivity;
+    int screenOpens, screenCloses, declarations, releases;
+    uint64_t nowNs;
+    IOHIDValueCallback tip;
 } world;
 static NSMutableDictionary<NSString *, id> *prefs;
 static NSMutableArray<NSString *> *writes;
@@ -159,6 +165,49 @@ static kern_return_t addInterest(IONotificationPortRef port, io_service_t servic
     return KERN_SUCCESS;
 }
 
+#pragma mark Only the native screen's Tip Switches and one-shot user activity
+
+static IOHIDDeviceRef createScreen(CFAllocatorRef allocator, io_service_t service) {
+    (void)allocator;
+    return (IOHIDDeviceRef)CFBridgingRetain(devices[@(service)]);
+}
+static IOReturn openScreen(IOHIDDeviceRef screen, IOOptionBits options) {
+    assert(screen && !options);
+    ++world.screenOpens;
+    return world.denyScreen ? kIOReturnNotPermitted : kIOReturnSuccess;
+}
+static void matchTips(IOHIDDeviceRef screen, CFDictionaryRef matching) {
+    NSDictionary *match = (__bridge NSDictionary *)matching;
+    assert(screen && [match[@kIOHIDElementUsagePageKey] isEqual:@13] && [match[@kIOHIDElementUsageKey] isEqual:@0x42]);
+}
+static void registerTip(IOHIDDeviceRef screen, IOHIDValueCallback callback, void *context) {
+    assert(screen && !context);
+    world.tip = callback;
+}
+static void checkLoop(IOHIDDeviceRef screen, CFRunLoopRef loop, CFStringRef mode) {
+    assert(screen && loop == CFRunLoopGetMain() && CFEqual(mode, kCFRunLoopDefaultMode));
+}
+static IOReturn closeScreen(IOHIDDeviceRef screen, IOOptionBits options) {
+    assert(screen && !options && !world.tip);
+    ++world.screenCloses;
+    return kIOReturnSuccess;
+}
+typedef struct { IOHIDElementCookie cookie; bool down; } HostTip;
+static uint64_t touchClock(clockid_t clock) {
+    assert(clock == CLOCK_MONOTONIC_RAW);
+    return world.nowNs;
+}
+static IOReturn declareActivity(CFStringRef name, IOPMUserActiveType type, IOPMAssertionID *assertion) {
+    assert(CFEqual(name, CFSTR("PianoTouch")) && type == kIOPMUserActiveLocal && *assertion == kIOPMNullAssertionID);
+    *assertion = ++world.declarations;
+    return world.denyActivity ? kIOReturnError : kIOReturnSuccess;
+}
+static IOReturn releaseActivity(IOPMAssertionID assertion) {
+    assert(!world.denyActivity && assertion == (IOPMAssertionID)world.declarations);
+    ++world.releases;
+    return kIOReturnSuccess;
+}
+
 #pragma mark Applications and the session
 
 static void deviceComes(io_service_t entry, NSDictionary *what);
@@ -271,6 +320,19 @@ static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t
 #define IOObjectRelease releaseObject
 #define IOIteratorNext nextObject
 #define IOServiceAddInterestNotification addInterest
+#define IOHIDDeviceCreate createScreen
+#define IOHIDDeviceOpen openScreen
+#define IOHIDDeviceSetInputValueMatching matchTips
+#define IOHIDDeviceRegisterInputValueCallback registerTip
+#define IOHIDDeviceScheduleWithRunLoop checkLoop
+#define IOHIDDeviceUnscheduleFromRunLoop checkLoop
+#define IOHIDDeviceClose closeScreen
+#define IOHIDValueGetElement(value) ((const HostTip *)(value))
+#define IOHIDElementGetCookie(element) ((element)->cookie)
+#define IOHIDValueGetIntegerValue(value) (((const HostTip *)(value))->down)
+#define clock_gettime_nsec_np touchClock
+#define IOPMAssertionDeclareUserActivity declareActivity
+#define IOPMAssertionRelease releaseActivity
 #define NSRunningApplication HostApplication
 #define NSWorkspace HostWorkspace
 #define getuid userID
@@ -339,6 +401,7 @@ static void begin(uid_t uid) {
     gExternalCount = 0;
     gTouchKeyboard = OSK_TOUCH_ABSENT;
     gTouchDevice = 0;
+    gWake = (OskWake){0};
     if (gExit) dispatch_source_cancel(gExit);
     gExit = nil;
     gSystem = (OskSystem){OSK_LEAVE, true};
@@ -375,6 +438,73 @@ static void fresh(NSString *name) {
 }
 
 #pragma mark The tests
+
+static void tip(unsigned cookie, bool down, unsigned ms) {
+    HostTip value = {cookie, down};
+    world.nowNs = ms * NSEC_PER_MSEC;
+    assert(world.tip);
+    world.tip(NULL, kIOReturnSuccess, gScreen, (IOHIDValueRef)&value);
+}
+
+static void testTouchWake(void) {
+    NSDictionary *screen = @{@kIOHIDProductKey: @"Piano Touch Screen (native)", @kIOHIDPrimaryUsagePageKey: @13,
+                             @kIOHIDPrimaryUsageKey: @4};
+    fresh(@"touch wake at login, including a screen republished during a hold");
+    devices[@20] = screen;
+    begin(0);
+    assert(world.screenOpens == 1 && !world.declarations);
+    tip(15, true, 0);
+    assert(world.declarations == 1 && world.releases == 1);
+    tip(32, true, 999);
+    tip(15, false, 1000);
+    tip(32, true, 2000);  // suppressed finger is still down
+    assert(world.declarations == 1);
+    deviceComes(21, screen);
+    deviceGoes(20);
+    tip(32, true, 2001);
+    assert(world.declarations == 2 && world.releases == 2);
+    deviceGoes(21);
+    assert(world.screenCloses == 2 && !world.tip);
+
+    fresh(@"touch wake in a locked session, including denied HID and power calls");
+    begin(501);
+    NSMutableDictionary *other = screen.mutableCopy;
+    other[@kIOHIDProductKey] = @"Other screen";
+    deviceComes(22, other);
+    other = screen.mutableCopy;
+    other[@kIOHIDPrimaryUsageKey] = @5;
+    deviceComes(23, other);
+    assert(!world.screenOpens);
+    world.denyScreen = true;
+    deviceComes(24, screen);
+    assert(world.screenOpens == 1 && !world.tip && touchKeyboard());
+    deviceGoes(24);
+    world.denyScreen = false;
+    deviceComes(25, screen);
+    tip(15, true, 0);
+    setLocked(true);
+    tip(15, true, 1000);
+    tip(15, false, 1001);
+    sessionActive(false);
+    tip(15, true, 1002);
+    assert(!world.declarations);
+    sessionActive(true);
+    world.denyActivity = true;
+    tip(15, true, 1003);
+    tip(15, false, 1004);
+    tip(15, true, 2002);
+    assert(world.declarations == 1 && !world.releases && !later.count);
+    world.denyActivity = false;
+    tip(15, false, 2003);
+    tip(15, true, 2003);
+    assert(world.declarations == 2 && world.releases == 1 && systemKeyboard());
+    setLocked(false);
+    tip(15, false, 3003);
+    tip(15, true, 3003);
+    assert(world.declarations == 2 && !later.count);
+    deviceGoes(25);
+    assert(world.screenCloses == 1 && !world.tip);
+}
 
 static NSDictionary *bluetoothKeyboard(void) {
     const uint8_t keys[] = {0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0};
@@ -794,6 +924,7 @@ int main(void) {
         testLookAgain();
         testTwoUsers();
         testOldMarks();
+        testTouchWake();
         puts("osk daemon PASS");
     }
 }
