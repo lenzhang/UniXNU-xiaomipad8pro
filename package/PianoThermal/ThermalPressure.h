@@ -21,20 +21,13 @@ namespace pianothermal::pressure {
 
 enum class Stage : uint8_t { Nominal = 0, Fair = 1, Serious = 2, Critical = 3 };
 
-// Thermal_Level_Warning. Only Warning (100) and Trap (110) act: IOPMrootDomain sets thermalWarningState, powerd creates
-// /private/var/run/thermal/.thermalpressure, ThermalTrap shows its warning and sleeps the system or traps the screen.
-// Linux takes no action before the critical trip, which halts here, so neither is sent.
-constexpr uint32_t iopmThermalWarningLevel(Stage s)
+// Thermal_Level_Warning (<IOKit/pwr_mgt/IOPM.h>: kIOPMThermalLevelNormal = 0, kIOPMThermalLevelDanger = 5,
+// kIOPMThermalLevelCrisis = 10). Sending Danger (5) or Crisis (10) causes IOPMrootDomain / powerd to post
+// com.apple.system.power.thermal_warning, spawn ThermalTrap.app (blanking the display), and latch powerd into
+// Thermal Emergency Sleep ("Cannot sustain full wake due to emergency sleep"). Per UPSTREAM and docs/drivers/thermal.md
+// section 5, root-domain thermal warnings and emergency sleep are never used; critical trips halt directly.
+constexpr uint32_t iopmThermalWarningLevel(Stage)
 {
-    switch (s) {
-    case Stage::Nominal:
-        return 0u;
-    case Stage::Fair:
-    case Stage::Serious:
-        return 5u;
-    case Stage::Critical:
-        return 10u;
-    }
     return 0u;
 }
 
@@ -85,8 +78,8 @@ struct Reading {
                 raise(cap.step() >= int(perf::kEnvelopeCeiling) ? Stage::Serious : Stage::Fair);
             if (!ready[c]) continue;
             unsigned level = protection == State::critical ? 0 : g.limit();
-            if (level < g.count() - 1)
-                raise(!level && passive ? Stage::Serious : Stage::Fair);
+            if (!level && passive)
+                raise(Stage::Serious);
             if (envelope && cap.khz() && !cap.fault() && cap.khz() < g.khz(level))
                 level = g.fastestAtMost(cap.khz());
             const auto pct = cpuSpeedLimitPercent(g.khz(level), g.khz(g.count() - 1));

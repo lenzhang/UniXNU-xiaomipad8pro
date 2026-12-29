@@ -474,7 +474,7 @@ perf::Skin hookSkin(int32_t milliC[perf::kSkinInputs], uint32_t &validMask)
   if (!gHook.level || !readSnapshot(s)) return {};
   piano_skin_temps t{};
   t.version = PIANO_SKIN_TEMPS_VERSION;
-  fillSkinTemps(s, sampleUs(), &t, kFreshPeriods);
+  fillSkinTemps(s, sampleUs(), &t, kFreshPeriods, 0, gpuTransitionPeriodMs(s, gAdcDark.active()));
   validMask = t.valid & perf::kSkinMask;
   for (unsigned i = 0; i < perf::kSkinInputs; ++i) milliC[i] = validMask & (1u << i) ? t.milli_c[i] : 0;
   return {t.virtual_valid != 0, t.virtual_milli_c, t.virtual_used};
