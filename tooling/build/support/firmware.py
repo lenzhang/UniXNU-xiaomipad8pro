@@ -18,6 +18,15 @@ SETS = runpy.run_path(str(REPO / 'tooling/firmware/fwsets.py'))
 OBJECT = runpy.run_path(str(REPO / 'tooling/build/support/data_object.py'))   # the installer on the tablet has no compiler
 
 
+def _matches_set(fwset, row, name, data, digest):
+    known = SETS['find'](fwset, name)
+    if not known:
+        return False
+    if (row.get('unit_signed') or known.get('informational')) and known['bytes'] == len(data):
+        return True
+    return SETS['matches'](known, len(data), digest)
+
+
 def checked(row, inputs):
     """(path, digest) of a vendor image, by the same known sets the drivers' own builders accept (tooling/firmware/fwsets.py)."""
     path = inputs / 'firmware' / row['file']
@@ -25,10 +34,11 @@ def checked(row, inputs):
         raise ValueError(f'input: {path} is missing: {row["module"]} embeds it and a release does not carry it')
     data = path.read_bytes()
     digest, active = hashlib.sha256(data).hexdigest(), SETS['active_set']()
-    known = SETS['find'](active, path.name)
-    # The zap shader is signed for the unit, so off the build's own set its length is all a table can hold.
-    signed = row.get('unit_signed') and active['short_name'] != 'os3' and known and known['bytes'] == len(data)
-    if not signed and not SETS['matches'](known, len(data), digest):
+    candidates = [active]
+    real_sets = [json.loads(p.read_text()) for p in sorted(SETS['SETS_DIR'].glob('*.json'))]
+    if any(s.get('id') == active.get('id') for s in real_sets):
+        candidates += [s for s in real_sets if s.get('id') != active.get('id')]
+    if not any(_matches_set(fwset, row, path.name, data, digest) for fwset in candidates):
         raise ValueError(f'input: {path} ({len(data)} bytes, sha256 {digest}) is not in the {active["id"]} firmware set (PIANO_FWSET)')
     return path, digest
 

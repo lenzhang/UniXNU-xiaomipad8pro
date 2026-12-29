@@ -226,6 +226,110 @@ class Android(unittest.TestCase):
         self.assertEqual(Path(command[command.index('--input') + 1]).name, 'piano_nova_csot_thp_config.ini')
         self.assertEqual(command[command.index('--output') + 1], self.root / touch.CALIBRATION.lstrip('/'))
 
+    def test_slot_b_super_and_modem_extract_touch_wifi_keyboard_sensors_and_kext_firmware(self):
+        """Even after fastboot --set-active=a on a Slot-B OTA tablet (where odm_a/vendor_a have 0 extents and odm_b/vendor_b/modem_b
+        hold the system), touch, stage-firmware, sensors and stock_firmware extract everything from Slot B."""
+        (self.root / stock_firmware.SUPER.lstrip('/')).write_bytes(
+            super_image({'odm_a': [], 'odm_b': [(8, 2048)], 'vendor_a': [], 'vendor_b': [(16, 4096)]}))
+        self.put('vendor_b/firmware/gpu.fw', b'new')
+        self.put('vendor_b/firmware/zap.mbn', b'ZAP')
+        self.put('odm_b/firmware/amp.fsm', b'amp')
+        self.put('dsp_b/image/dsp.mbn', b'dsp')
+        self.put('vendor_b/etc/sensors/config/a.json', b'vendor')
+        self.put('odm_b/etc/sensors/config/b.json', b'odm')
+        self.put('odm_b/etc/thp/piano_nova_boe_thp_config.ini', b'boe')
+
+        loader = importlib.machinery.SourceFileLoader('stage_firmware_b', str(Path(__file__).resolve().parents[1] / 'stage-firmware'))
+        tool = importlib.util.module_from_spec(importlib.util.spec_from_loader('stage_firmware_b', loader))
+        loader.exec_module(tool)
+        for partition, folder, _, names in tool.FILES:
+            place = {'modem_a': 'modem_b/', 'odm_a': 'odm_b/'}[partition] + folder
+            for name in ('adsp.mdt', 'adsp.b01', 'adsp_dtb.mbn') if isinstance(names, str) else names:
+                if name not in tool.OPTIONAL:
+                    self.put(f'{place}/{name}', name.encode())
+        mdt = bytearray(64 + 56 * 2)
+        mdt[:6] = b'\x7fELF\x02\x01'
+        struct.pack_into('<Q', mdt, 32, 64)
+        struct.pack_into('<HH', mdt, 54, 56, 2)
+        struct.pack_into('<II6Q', mdt, 64, 0, 0, 0, 0, 0, 0x100, 0x100, 0x1000)
+        struct.pack_into('<II6Q', mdt, 64 + 56, 1, 0, 0x1000, 0, 0, 4, 4, 0x1000)
+        self.put('modem_b/image/devauth.mdt', bytes(mdt))
+        self.put('modem_b/image/devauth.b00', bytes(mdt))
+        self.put('modem_b/image/devauth.b01', b'auth')
+
+        node = self.root / 'sys/class/misc/nvt-thp-0'
+        (node / 'device').mkdir(parents=True)
+        (node / 'device/panel_vendor').write_text('boe\n')
+        with mock.patch.object(touch.subprocess, 'run') as run:
+            touch.calibrate(self.shell, touch.controller(self.shell))
+        self.assertIn('/run/stock/odm_b/', str(run.call_args.args[0][run.call_args.args[0].index('--input') + 1]))
+
+        with stock_firmware.stock(self.shell) as reader:
+            self.assertEqual(tool.stage(self.shell, reader), [])
+        self.assertTrue((self.shell.path(tool.PLACE) / tool.WIFI / 'amss.bin').is_file())
+        self.assertTrue((self.shell.path(tool.PLACE) / 'novatek/piano/novatek_nt36532_piano_fw_boe.bin').is_file())
+        self.assertTrue((self.shell.path(tool.PLACE) / 'nanosic/piano/MCU_Upgrade.bin').is_file())
+        self.assertEqual(self.shell.path(tool.DEVAUTH_TARGET).read_bytes()[0x1000:0x1004], b'auth')
+
+        with mock.patch.object(stock_firmware, 'sets', lambda: [self.known(b'old'), self.known(b'new')]):
+            with stock_firmware.stock(self.shell) as reader:
+                known = stock_firmware.installed_set(reader)
+                self.assertEqual(known['id'], 'new')
+                found = stock_firmware.collect(reader, known, ['gpu.fw', 'zap.mbn', 'dsp.mbn', 'amp.fsm'])
+                self.assertEqual(found['gpu.fw'], b'new')
+                self.assertEqual(found['dsp.mbn'], b'dsp')
+        self.assertTrue(any('stock-odm_b' in c for c in self.shell.commands))
+        self.assertTrue(any('stock-vendor_b' in c for c in self.shell.commands))
+        self.assertEqual(list((self.root / 'run/stock').glob('*_b')), [])
+
+    def test_cross_set_minor_ota_firmware_matching_and_majority_short_name(self):
+        """A minor HyperOS OTA whose files span os3 and os4 (or whose telling files changed while shared files still match)
+        accepts every file matching any known set, chooses short_name by whichever set matched more files, and fails only
+        when a required driver firmware binary matches no known set."""
+        os3 = dict(id='os3.0.303', short_name='os3', files=[
+            row('sqe.fw', 'vendor_a:/vendor/firmware/sqe.fw', b'sqe3', pin='gpu-sqe'),
+            row('aqe.fw', 'vendor_a:/vendor/firmware/aqe.fw', b'aqe3', pin='gpu-aqe'),
+            row('vpu.mbn', 'vendor_a:/vendor/firmware/vpu.mbn', b'vpu3', pin='video-vpu'),
+            row('amp.fsm', 'odm_a:/odm/firmware/amp.fsm', b'amp-shared', pin='audio-preset'),
+            row('zap.mbn', 'odm_a:/odm/firmware/zap.mbn', b'zap0', pin='gpu-zap', informational=True),
+        ])
+        os4 = dict(id='os4.0.5', short_name='os4', files=[
+            row('sqe.fw', 'vendor_a:/vendor/firmware/sqe.fw', b'sqe4', pin='gpu-sqe'),
+            row('aqe.fw', 'vendor_a:/vendor/firmware/aqe.fw', b'aqe4', pin='gpu-aqe'),
+            row('vpu.mbn', 'vendor_a:/vendor/firmware/vpu.mbn', b'vpu4', pin='video-vpu'),
+            row('amp.fsm', 'odm_a:/odm/firmware/amp.fsm', b'amp-shared', pin='audio-preset'),
+            row('zap.mbn', 'odm_a:/odm/firmware/zap.mbn', b'zap1', pin='gpu-zap', informational=True),
+        ])
+        # Minor OTA: first telling key ('gpu-aqe') still has os3's binary, while sqe.fw + vpu.mbn have os4's (2 os4 vs 1 os3).
+        self.put('vendor_a/firmware/aqe.fw', b'aqe3')
+        self.put('vendor_a/firmware/sqe.fw', b'sqe4')
+        self.put('vendor_a/firmware/vpu.mbn', b'vpu4')
+        self.put('odm_a/firmware/amp.fsm', b'amp-shared')
+        self.put('odm_a/firmware/zap.mbn', b'UNIT')   # unit-signed 4-byte zap
+        with mock.patch.object(stock_firmware, 'sets', lambda: [os3, os4]):
+            with stock_firmware.stock(self.shell) as reader:
+                known = stock_firmware.installed_set(reader)
+                self.assertEqual(known['short_name'], 'os4')
+                # Even if a caller started with os3, collect() accepts cross-set files and updates short_name to os4 (majority).
+                started_os3 = dict(os3)
+                found = stock_firmware.collect(reader, started_os3, ['aqe.fw', 'sqe.fw', 'vpu.mbn', 'amp.fsm', 'zap.mbn'])
+                self.assertEqual(found, {'aqe.fw': b'aqe3', 'sqe.fw': b'sqe4', 'vpu.mbn': b'vpu4',
+                                         'amp.fsm': b'amp-shared', 'zap.mbn': b'UNIT'})
+                self.assertEqual((started_os3['id'], started_os3['short_name']), ('os4.0.5', 'os4'))
+
+                # If telling files changed in a minor OTA, installed_set() still succeeds via shared vendor/odm files,
+                # and collect() accepts matching files and fails ONLY when a requested file matches NO known set.
+                self.put('vendor_a/firmware/aqe.fw', b'aqe-ota')
+                self.put('vendor_a/firmware/sqe.fw', b'sqe-ota')
+                self.put('vendor_a/firmware/vpu.mbn', b'vpu4')
+                known2 = stock_firmware.installed_set(reader)
+                self.assertIn(known2['short_name'], ('os3', 'os4'))
+                ok = stock_firmware.collect(reader, known2, ['vpu.mbn', 'amp.fsm', 'zap.mbn'])
+                self.assertEqual(ok['vpu.mbn'], b'vpu4')
+                self.assertEqual(known2['short_name'], 'os4')
+                with self.assertRaisesRegex(ValueError, 'do not hold aqe.fw'):
+                    stock_firmware.collect(reader, known2, ['vpu.mbn', 'aqe.fw'])
+
 
 if __name__ == '__main__':
     unittest.main()

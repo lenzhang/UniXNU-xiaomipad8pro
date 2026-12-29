@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""The vendor files macOS's drivers need, read from this tablet's own Android partitions, which every layout keeps: super's vendor_a
-and odm_a, and the image partitions the known sets name. A release carries none of them. firmware/known-sets has the digests: a tablet's
-set is the one its files are.
+"""The vendor files macOS's drivers need, read from this tablet's own Android partitions, which every layout keeps: super's vendor_{a,b}
+and odm_{a,b}, and the image partitions the known sets name. A release carries none of them. firmware/known-sets has the digests: each
+driver file is checked against the known sets, and short_name follows the set that matches more of this tablet's files.
 
 The donor ships its vendor files; this repository keeps the owner's own (firmware/known-sets/README.md), so the installer reads them where
 a build on a computer takes them from the owner's backup."""
@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 from board import REPO
+import slots
 
 SETS = REPO / 'firmware/known-sets'
 SECTOR = 512
@@ -35,54 +36,151 @@ def device_table(partitions, extents, name, device):
     return ''.join(lines)
 
 
+def _runs_table(runs, device):
+    """The device-mapper table of [(sectors, target_sector), ...] on DEVICE."""
+    lines, at = [], 0
+    for sectors, target in runs:
+        lines.append(f'{at} {sectors} linear {device} {target}\n')
+        at += sectors
+    return ''.join(lines)
+
+
 def location(path):
     """(partition, path in its file system) of a known set's 'vendor_a:/vendor/firmware/x'. An Android system image holds its files
     from its own root, which Android mounts at /vendor or /odm."""
     partition, _, inside = path.partition(':')
     if not inside:
         return None
-    mount = '/' + partition.removesuffix('_a') + '/'
+    base = partition.removesuffix('_a').removesuffix('_b')
+    mount = '/' + base + '/'
     return partition, inside[len(mount):] if inside.startswith(mount) else inside.lstrip('/')
 
 
 class Stock:
-    """The tablet's Android partitions, mounted read-only one after the other as files of them are asked for."""
+    """The tablet's Android partitions, mounted read-only one after the other as files of them are asked for.
+
+    When Android was updated into slot B (even if active slot was moved to A with fastboot), odm_a and vendor_a in super
+    have 0 extents (or stale overwritten blocks) while odm_b, vendor_b, modem_b and bluetooth_b hold the intact system:
+    root('odm_a') / root('vendor_a') / root('modem_a') / root('bluetooth_a') resolve to the populated slot automatically."""
 
     def __init__(self, shell):
         self.shell = shell
         self.mounted = {}
-        self.logical = None
+        self.resolved = {}
+        self.slot_runs = None
+        self.logical_names = None
+        self.preferred_slot = None
 
-    def root(self, partition):
-        if partition in self.mounted:
-            return self.mounted[partition]
-        if self.logical is None:
-            with self.shell.path(SUPER).open('rb') as stream:
+    def _load_super(self):
+        if self.slot_runs is not None:
+            return
+        with self.shell.path(SUPER).open('rb') as stream:
+            try:
+                per_slot = {}
+                for slot in ('a', 'b'):
+                    raw = slots.extents(stream, slot)
+                    per_slot[slot] = {name: [(size // SECTOR, first // SECTOR) for first, size in runs]
+                                      for name, runs in raw.items()}
+            except (ValueError, struct.error, OSError) as error:
                 try:
-                    self.logical = lpunpack.parse_metadata(stream)[:2]
-                except SystemExit as error:
-                    raise ValueError(f'super: {error}') from None
-        place = f'{MOUNTS}/{partition}'
-        if any(name == partition for name, *_ in self.logical[0]):
-            table = f'{MOUNTS}/{partition}.table'
+                    stream.seek(0)
+                    partitions, ext = lpunpack.parse_metadata(stream)[:2]
+                except SystemExit as lp_error:
+                    raise ValueError(f'super: {lp_error}') from None
+                raise ValueError(f'super: {error}') from None
+        self.slot_runs = per_slot
+        self.logical_names = set(per_slot['a']) | set(per_slot['b'])
+
+    def _detect_slot(self):
+        if self.preferred_slot is not None:
+            return self.preferred_slot
+        self._load_super()
+        path = lambda name: self.shell.path('/dev/disk/by-partlabel/' + name)  # noqa: E731
+        whole_a, whole_b = slots.whole(path, 'a'), slots.whole(path, 'b')
+        if whole_b is True and not whole_a:
+            self.preferred_slot = 'b'
+            return 'b'
+        if whole_a is True and not whole_b:
+            self.preferred_slot = 'a'
+            return 'a'
+        has_a = any(self.slot_runs['a'].get(f'{p}_a') for p in ('odm', 'vendor', 'system'))
+        has_b = any(self.slot_runs['b'].get(f'{p}_b') or self.slot_runs['a'].get(f'{p}_b')
+                    for p in ('odm', 'vendor', 'system'))
+        self.preferred_slot = 'b' if (has_b and not has_a) else 'a'
+        return self.preferred_slot
+
+    def _runs_for(self, name, slot):
+        other = 'b' if slot == 'a' else 'a'
+        return self.slot_runs[slot].get(name) or self.slot_runs[other].get(name) or []
+
+    def _candidates(self, partition):
+        self._load_super()
+        slotted_a = partition.endswith('_a')
+        base = partition[:-2] if slotted_a else partition
+        is_ab_logical = f'{base}_a' in self.logical_names or f'{base}_b' in self.logical_names
+        if slotted_a or (not partition.endswith('_b') and (is_ab_logical or base in ('modem', 'bluetooth', 'dsp'))):
+            prefer = self._detect_slot()
+            order = ('b', 'a') if prefer == 'b' else ('a', 'b')
+            if is_ab_logical:
+                found = [(f'{base}_{s}', runs) for s in order if (runs := self._runs_for(f'{base}_{s}', s))]
+                if not found:
+                    raise ValueError(f'Android\'s {partition} is not on this tablet: start Android once, or restore it, and try again')
+                return found
+            return [(f'{base}_{s}', None) for s in order]
+        if partition in self.logical_names:
+            slot = 'b' if partition.endswith('_b') else 'a'
+            runs = self._runs_for(partition, slot)
+            if not runs:
+                raise ValueError(f'Android\'s {partition} is not on this tablet: start Android once, or restore it, and try again')
+            return [(partition, runs)]
+        return [(partition, None)]
+
+    def _mount_one(self, actual, runs, check_target=False):
+        place = f'{MOUNTS}/{actual}'
+        if runs is not None:
+            table = f'{MOUNTS}/{actual}.table'
             self.shell.path(table).parent.mkdir(parents=True, exist_ok=True)
-            self.shell.path(table).write_text(device_table(*self.logical, partition, SUPER))
+            self.shell.path(table).write_text(_runs_table(runs, SUPER))
             # No udev runs here: mknodes makes the device's node, and clears those of removed ones.
-            self.shell.run(f'dmsetup create --readonly stock-{partition} {table}; dmsetup mknodes; [ -e /dev/mapper/stock-{partition} ]')
-            device, kinds = f'/dev/mapper/stock-{partition}', ('erofs', 'ext4')
+            self.shell.run(f'dmsetup create --readonly stock-{actual} {table}; dmsetup mknodes; [ -e /dev/mapper/stock-{actual} ]')
+            device, kinds = f'/dev/mapper/stock-{actual}', ('erofs', 'ext4')
         else:
-            device, kinds = f'/dev/disk/by-partlabel/{partition}', ('vfat', 'ext4')
+            device, kinds = f'/dev/disk/by-partlabel/{actual}', ('vfat', 'ext4')
         attempts = ' || '.join(f'mount -t {kind} -o ro{",noload" if kind == "ext4" else ""} {device} {place}' for kind in kinds)
         try:
             self.shell.run(f'mkdir -p {place}; {attempts}')
+            if check_target and not self.shell.path(place).exists():
+                self.shell.run(f'umount {place}')
+                raise RuntimeError(f'{actual} is not mounted')
         except RuntimeError:
-            self.unmap(partition)
+            self.unmap(actual)
             raise
-        self.mounted[partition] = self.shell.path(place)
-        return self.mounted[partition]
+        self.mounted[actual] = self.shell.path(place)
+        return self.mounted[actual]
+
+    def root(self, partition):
+        if partition in self.resolved:
+            return self.mounted[self.resolved[partition]]
+        if partition in self.mounted:
+            self.resolved[partition] = partition
+            return self.mounted[partition]
+        candidates = self._candidates(partition)
+        last_error = None
+        for index, (actual, runs) in enumerate(candidates):
+            if actual in self.mounted:
+                self.resolved[partition] = actual
+                return self.mounted[actual]
+            try:
+                mounted = self._mount_one(actual, runs, check_target=index + 1 < len(candidates))
+                self.resolved[partition] = actual
+                return mounted
+            except RuntimeError as error:
+                last_error = error
+        raise last_error
 
     def close(self):
-        for partition in list(self.mounted):
+        self.resolved.clear()
+        for partition in reversed(list(self.mounted)):
             self.shell.run(f'umount {MOUNTS}/{partition}')
             self.unmap(partition)
             del self.mounted[partition]
@@ -97,6 +195,9 @@ class Stock:
             return None
         path = self.root(place[0]) / place[1]
         return path.read_bytes() if path.is_file() else None
+
+
+import struct  # noqa: E402
 
 
 @contextmanager
@@ -116,36 +217,91 @@ def matches(row, data):
     return data is not None and len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
 
 
+def _row_matches(row, data):
+    if data is None or not row:
+        return False
+    return len(data) == row['bytes'] if row.get('informational') else matches(row, data)
+
+
 def installed_set(reader):
-    """The known set of the Android on this tablet: the one whose files it has where the sets differ."""
+    """The best-matching known set for the Android on this tablet. On a minor HyperOS OTA whose telling files are mixed or
+    partially updated, choose the set matching more files in vendor/odm rather than refusing up front; collect() then checks
+    each actually required driver firmware binary against every known set."""
     known = sets()
-    rows = [{(row['pin'], row['path']): row for row in one['files'] if row.get('path') and not row.get('informational')} for one in known]
-    shared = set.intersection(*map(set, rows))
-    telling = sorted(key for key in shared if len({one[key]['sha256'] for one in rows}) == len(rows) and
-                     location(key[1])[0] in ('vendor_a', 'odm_a'))
+    rows = [{(row['pin'], row['path']): row for row in one['files'] if row.get('path') and not row.get('informational')}
+            for one in known]
+    shared = set.intersection(*map(set, rows)) if rows else set()
+    in_super = lambda path: (location(path) or ('',))[0].removesuffix('_a').removesuffix('_b') in ('vendor', 'odm')  # noqa: E731
+    telling = sorted(key for key in shared if len({one[key]['sha256'] for one in rows}) == len(rows) and in_super(key[1]))
+    cache = {}
+
+    def cached_read(sample_row):
+        path = sample_row['path']
+        if path not in cache:
+            cache[path] = reader.read(sample_row)
+        return cache[path]
+
+    scores = [0] * len(known)
     for key in telling:
-        data = reader.read(rows[0][key])
-        for one, files in zip(known, rows):
+        data = cached_read(rows[0][key])
+        for idx, files in enumerate(rows):
             if matches(files[key], data):
-                return one
+                scores[idx] += 1
+    if any(scores):
+        best = max(range(len(known)), key=lambda idx: scores[idx])
+        return dict(known[best])
+
+    # Minor OTA fallback: telling files changed or were mixed; score all vendor/odm known-set files before giving up.
+    for idx, files in enumerate(rows):
+        for key, row in sorted(files.items()):
+            if in_super(key[1]) and matches(row, cached_read(row)):
+                scores[idx] += 1
+    if any(scores):
+        best = max(range(len(known)), key=lambda idx: scores[idx])
+        return dict(known[best])
     raise ValueError('The Android on this tablet is none this version knows (' + ', '.join(one['id'] for one in known) +
                      '): its drivers\' files cannot be told apart. Update or restore Android and try again')
 
 
 def collect(reader, known, names, digests=()):
-    """{key: bytes}: NAMES, by the last part of each, and DIGESTS, {path: SHA-256} of files a kernel collection asks for. A file signed
-    for one tablet (the zap shader, "informational" in the sets) is known by its length."""
-    by_name = {row['name']: row for row in known['files'] if row.get('path')}
-    by_digest = {row['sha256']: row for row in known['files'] if row.get('path')}
+    """{key: bytes}: NAMES, by the last part of each, and DIGESTS, {path: SHA-256} of files a kernel collection asks for.
+    Each requested file is accepted when it matches ANY known set (with unit-signed 'informational' files checked by byte
+    length), updating known['short_name'] / known['id'] to whichever set matched more files, and failing only if an actually
+    required driver firmware binary matches no known set."""
+    candidates = [known, *(one for one in sets() if one.get('id') != known.get('id'))]
+    by_name_sets = [{row['name']: row for row in one.get('files', ()) if row.get('path')} for one in candidates]
+    by_digest_sets = [{row['sha256']: row for row in one.get('files', ()) if row.get('path')} for one in candidates]
+    read_cache = {}
+
+    def cached_read(row):
+        path = row['path']
+        if path not in read_cache:
+            read_cache[path] = reader.read(row)
+        return read_cache[path]
+
+    wanted = [(name, [table.get(Path(name).name) for table in by_name_sets]) for name in names]
+    wanted += [(path, [table.get(digest) for table in by_digest_sets]) for path, digest in dict(digests).items()]
     found, missing = {}, []
-    wanted = [(name, by_name.get(Path(name).name)) for name in names]
-    wanted += [(path, by_digest.get(digest)) for path, digest in dict(digests).items()]
-    for key, row in wanted:
-        data = row and reader.read(row)
-        if data is None or not (len(data) == row['bytes'] if row.get('informational') else matches(row, data)):
+    scores = [0] * len(candidates)
+    for key, candidate_rows in wanted:
+        matched_data = None
+        for idx, row in enumerate(candidate_rows):
+            if not row:
+                continue
+            data = cached_read(row)
+            if _row_matches(row, data):
+                if matched_data is None:
+                    matched_data = data
+                scores[idx] += 1
+        if matched_data is None:
             missing.append(key)
         else:
-            found[key] = data
+            found[key] = matched_data
     if missing:
         raise ValueError(f'Android\'s partitions ({known["id"]}) do not hold {", ".join(sorted(missing))}')
+    if any(scores):
+        best = max(range(len(candidates)), key=lambda idx: scores[idx])
+        if scores[best] > scores[0]:
+            known['id'] = candidates[best]['id']
+            known['short_name'] = candidates[best]['short_name']
     return found

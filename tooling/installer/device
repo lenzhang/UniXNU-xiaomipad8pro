@@ -13,6 +13,7 @@ inspect)
     printf 'MODEL='; tr '\000' ' ' </sys/firmware/devicetree/base/compatible; echo
     printf 'CMDLINE='; cat /proc/cmdline
     printf 'SECTOR='; blockdev --getss "$DISK"
+    python3 /opt/piano/src/tooling/installer/slots.py
     echo TABLE
     sgdisk --print "$DISK"
     for n in $(sgdisk --print "$DISK" | awk '$1 ~ /^[0-9]+$/ {print $1}'); do

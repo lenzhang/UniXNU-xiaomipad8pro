@@ -113,7 +113,7 @@ PROBES = {
 PYTHON_CHECK = '''
 import sys
 sys.path.insert(0, '/opt/piano/src/tooling/installer')
-import setup_server, tablet, assembly
+import setup_server, slots, tablet, assembly
 for name in ('tooling/build/support/collection.py', 'tooling/build/support/firmware.py', 'tooling/build/support/prebuilt.py'):
     assembly.tool(name)
 assembly.imported('make_trust', 'tooling/k273/make-trust.py')
