@@ -18,7 +18,7 @@ extern "C" void host_statistics_init();
 extern "C" int host_statistics64_from_user(int, int, host_info64_t, mach_msg_type_number_t *);
 constexpr int KERN_SUCCESS = 0;
 constexpr uint64_t memory = 1ULL << 30;
-constexpr vm_size_t page_size = 4096;
+constexpr vm_size_t page_size = 16384;
 static unsigned released;
 
 static int sysctlbyname(const char *name, void *value, size_t *size, void *, size_t)
@@ -61,7 +61,7 @@ int main()
     const auto native = current::readRecommendedWorkingSet();
     const auto extended = newer::readRecommendedWorkingSet();
     assert(released == 2);
-    constexpr auto expected = memory - 411 * page_size;
+    constexpr auto expected = memory - 102 * page_size;
     const bool ok = native == expected && extended == expected;
     printf("%s desktop: native=%llu newer=%llu expected=%llu releases=%u\n",
            ok ? "PASS" : "FAIL", native, extended, expected, released);

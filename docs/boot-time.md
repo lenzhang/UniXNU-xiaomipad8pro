@@ -334,15 +334,15 @@ split per task, the hottest kernel pcs, launchd's threads and their kernel stack
 0 = verification as before). Trade-off: the system boots without the ~37 s pre-hash, and in exchange the contents of the pages of
 every file signed with 16 KiB pages (all of Apple's arm64e code, the dyld cache included) are no longer checked against their
 signatures on this 4 KiB-page kernel; each signature's own checks (code directory, cdhash, trust cache) still run. To turn the
-verification back on: remove `cs-native4k-skip=1` from the line (or set `cs-native4k-skip=0`); `cs-native4k-threads=6` keeps it on
-and parallel instead. The boot says `code-signature pre-hash skipped (cs-native4k-skip=1): N files, M MiB not hashed (P 4 KiB pages
+verification back on: remove `cs-native4k-skip=1` from the line (or set `cs-native4k-skip=0`); since k27 0223 it then runs on six
+threads without another argument. The boot says `code-signature pre-hash skipped (cs-native4k-skip=1): N files, M MiB not hashed (P 4 KiB pages
 accepted without a hash so far)` once, 120 s after the first skip (`cs-native4k-skip-report=S`).
 
 | Kernel argument (k27 0067) | Default | Effect |
 |---|---|---|
 | `cs-native4k-skip=1` | 0 | no pre-hash; pages of 16 KiB-page signatures accepted unhashed (above) |
 | `cs-native4k-skip-report=S` | 120 | seconds from the first skip to the one summary line |
-| `cs-native4k-threads=N` | 1 | the pre-hash on N participants (1..16, at most the CPUs); 1: the original loop |
+| `cs-native4k-threads=N` | 6 (1 before k27 0223) | the pre-hash on N participants (1..16, at most the CPUs); 1: the original loop |
 | `cs-native4k-read-kib=K` | 0 | the parallel pass's read size (0: 1024 KiB); any value takes the parallel path |
 | `cs-native4k-log=MiB` | 0 | one line per pre-hashed signature of at least MiB (`cs_native4k: NAME: ... in T ms, N threads ...`) |
 

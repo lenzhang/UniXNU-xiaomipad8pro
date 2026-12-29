@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0217: madvise and mincore keep to the pages their callers mean
+
+With 0216 a process has pages of 16 KiB and the kernel pages of 4 KiB, and
+user space knows both sizes. madvise() rounded the range out to the process's
+pages before mach_vm_behavior_set() could align it to the kernel's, and live
+data next to a piece that malloc() gave back was thrown away. mincore()
+answered one byte for each of the kernel's pages into a vector sized by
+getpagesize(), and wrote past its end.
+
+Adapted from yzddmr6/onepluspad-2pro-macos f30a19bc8f3868e3255f3e7c4ebf0ea50399281f
+kernel/patches/xnu-12377.121.6/local/vm-keep-madvise-and-mincore-to-the-pages-their-callers-mean.patch
+(APSL-2.0). Taken as it is.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/kern/kern_mman.c | 23 +++++++++--------------
+ 1 file changed, 9 insertions(+), 14 deletions(-)
+
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 5901626..073fa0f 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -1455,8 +1455,13 @@ madvise_sanitize(
+ 	addr_u = vm_sanitize_canonicalize_ut_addr(user_map, addr_u);
+ #endif /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+ 
++	/*
++	 * malloc() gives back pages of the kernel's size. mach_vm_behavior_set()
++	 * aligns to what each behavior needs; no wider than that here.
++	 */
+ 	return vm_sanitize_addr_size(addr_u, len_u, VM_SANITIZE_CALLER_MADVISE,
+-	           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
++	           MIN(vm_map_page_mask(user_map), PAGE_MASK), user_map,
++	           VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
+ }
+ 
+ int
+@@ -1614,19 +1619,9 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		return vm_sanitize_get_kr(kr) ? EINVAL : 0;
+ 	}
+ 
+-	/*
+-	 * On systems with 4k kernel space and 16k user space, we will
+-	 * use the kernel page size to report back the residency information.
+-	 * This is for backwards compatibility since we already have
+-	 * processes that depend on this behavior.
+-	 */
+-	if (vm_map_page_shift(map) < PAGE_SHIFT) {
+-		effective_page_shift = vm_map_page_shift(map);
+-		effective_page_size = vm_map_page_size(map);
+-	} else {
+-		effective_page_shift = PAGE_SHIFT;
+-		effective_page_size = PAGE_SIZE;
+-	}
++	/* One byte for each page of the process, as its vector was sized. */
++	effective_page_shift = vm_map_page_shift(map);
++	effective_page_size = vm_map_page_size(map);
+ 
+ 	/*
+ 	 * We are going to loop through the whole 'req_vec_size' pages

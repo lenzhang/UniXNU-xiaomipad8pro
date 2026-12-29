@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0221: copies between maps keep to the pages of each
+
+Memory that a program sends to the kernel is held as whole 16 KiB pages. The
+kernel mapped them all and gave back the 4 KiB pages its data was on: up to
+24 KiB of its address space and a reference to the memory leaked with each.
+Such a copy is trimmed to the kernel pages of its data. A copy made page by
+page for a map of larger pages is as long as those pages, and out-of-line
+memory of a message counts as aligned by the pages of the receiver.
+
+Adapted from yzddmr6/onepluspad-2pro-macos 8b97e7445787fa50753fddcfe4c07615040c7dd6
+kernel/patches/xnu-12377.121.6/local/vm-keep-copies-between-maps-to-the-pages-of-each.patch
+(APSL-2.0). Taken as it is.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/ipc/ipc_kmsg.c |  4 ++--
+ osfmk/vm/vm_map.c    | 40 +++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..c67073e 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3805,8 +3805,8 @@ ipc_kmsg_copyout_ool_descriptor(
+ 		}
+ 
+ 		if ((copy->type == VM_MAP_COPY_ENTRY_LIST) &&
+-		    (trunc_page(copy->offset) != copy->offset ||
+-		    round_page(dsc->size) != dsc->size)) {
++		    (vm_map_trunc_page(copy->offset, VM_MAP_PAGE_MASK(map)) != copy->offset ||
++		    vm_map_round_page(dsc->size, VM_MAP_PAGE_MASK(map)) != dsc->size)) {
+ 			misaligned = TRUE;
+ 		}
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index aacf2c3..f0b1b3b 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -329,6 +329,10 @@ static boolean_t        vm_map_fork_copy(
+ 	vm_map_t          new_map,
+ 	int               vm_map_copyin_flags);
+ 
++static void             vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map);
++
+ static kern_return_t    vm_map_remap_extract(
+ 	vm_map_t                map,
+ 	vm_map_offset_t         addr,
+@@ -10925,6 +10929,9 @@ vm_map_copyout_internal(
+ 			copy = target_copy;
+ 		}
+ 		copy_size = copy->size;
++		if (VM_MAP_COPY_PAGE_SHIFT(copy) > VM_MAP_PAGE_SHIFT(dst_map)) {
++			vm_map_copy_trim_to_target(copy, dst_map);
++		}
+ 	}
+ 
+ 	/*
+@@ -16348,7 +16355,7 @@ vm_map_copy_to_physcopy(
+ 	}
+ 
+ 	/* allocate new VM object */
+-	size = VM_MAP_ROUND_PAGE(copy_map->size, PAGE_MASK);
++	size = VM_MAP_ROUND_PAGE(copy_map->size, MAX(PAGE_MASK, VM_MAP_PAGE_MASK(target_map)));
+ 	new_object = vm_object_allocate(size, VM_MAP_SERIAL_NONE);
+ 	assert(new_object);
+ 
+@@ -16544,6 +16551,37 @@ vm_map_copy_trim(
+ 	copy_map->cpy_hdr.page_shift = copy_page_shift;
+ }
+ 
++/*
++ * A copy holds whole pages of the map it came from.  In a map of smaller
++ * pages it keeps the pages its data is on: whoever unmaps the data knows of
++ * no others.
++ */
++static void
++vm_map_copy_trim_to_target(
++	vm_map_copy_t   copy_map,
++	vm_map_t        target_map)
++{
++	uint16_t        target_page_shift = (uint16_t)VM_MAP_PAGE_SHIFT(target_map);
++	vm_map_offset_t target_page_mask = VM_MAP_PAGE_MASK(target_map);
++	vm_map_offset_t copy_page_mask = VM_MAP_COPY_PAGE_MASK(copy_map);
++	vm_map_size_t   size = copy_map->size;
++	vm_map_offset_t start, data_start, data_end, end;
++
++	start = vm_map_trunc_page(copy_map->offset, copy_page_mask);
++	data_start = vm_map_trunc_page(copy_map->offset, target_page_mask);
++	data_end = vm_map_round_page(copy_map->offset + size, target_page_mask);
++	end = vm_map_round_page(copy_map->offset + size, copy_page_mask);
++
++	if (data_end < end) {
++		vm_map_copy_trim(copy_map, target_page_shift, data_end - start, end - start);
++	}
++	if (start < data_start) {
++		vm_map_copy_trim(copy_map, target_page_shift, 0, data_start - start);
++	}
++	copy_map->size = size;
++	copy_map->cpy_hdr.page_shift = target_page_shift;
++}
++
+ /*
+  * Make any necessary adjustments to "copy_map" to allow it to be
+  * mapped into "target_map".

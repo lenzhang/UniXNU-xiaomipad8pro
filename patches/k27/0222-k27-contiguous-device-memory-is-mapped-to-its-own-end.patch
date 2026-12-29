@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0222: contiguous device memory is mapped to its own end
+
+A fault on physically contiguous device memory maps the whole map entry in
+one go, from the object's first physical page on. With 0216 an entry of a
+program ends on a page of 16 KiB, and an object whose size is not a multiple
+of that ends before it: up to 12 KiB of the physical memory behind it, some
+other owner's, became readable and writable for the program. A buffer object
+of the GPU that lies in one physical run is mapped that way. 0219 does not
+reach it, for the object is not internal: it cannot grow.
+
+Map to the object's end. A touch behind it asks the device pager, which
+refuses an offset past its size, so the program gets a memory error.
+
+Piano's own.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/vm/vm_fault.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 0f490a2..88e6c1c 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4931,6 +4931,20 @@ rollback:
+ 	return VM_PAGE_NULL;
+ }
+ 
++/*
++ * A block of contiguous memory is mapped in one go, to the end of the map
++ * entry.  The entry ends on a page of the map, which can lie behind the end
++ * of the object; what memory follows there is somebody else's.
++ */
++static inline vm_map_offset_t
++vm_fault_block_to_object_end(
++	vm_map_offset_t         length,
++	vm_object_offset_t      offset,
++	vm_object_size_t        object_size)
++{
++	return offset < object_size ? MIN(length, object_size - offset) : length;
++}
++
+ kern_return_t
+ vm_fault_internal(
+ 	vm_map_t           map,
+@@ -7236,6 +7250,8 @@ handle_copy_delay:
+ 		}
+ 		assert(object != VM_OBJECT_NULL);
+ 		assert(VME_OBJECT(entry) == object);
++		hdelta = vm_fault_block_to_object_end(hdelta,
++		    VME_OFFSET(entry) + (laddr - entry->vme_start), object->vo_size);
+ 
+ 		if (!object->pager_created &&
+ 		    object->phys_contiguous &&

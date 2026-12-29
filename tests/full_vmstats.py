@@ -33,8 +33,10 @@ def run(xnu, desktop):
     info = (osfmk / 'mach/host_info.h').read_text()
     host = (osfmk / 'kern/host.c').read_text()
 
-    # Keep the actual layouts, sizeof/offsetof counts and truncation rule.
+    # Keep the actual layouts, sizeof/offsetof counts, truncation rule and units of the page counts (k27 0218).
+    param = (osfmk / 'mach/vm_param.h').read_text()
     abi = [
+        section(param, '#define VM_USER_PAGES(count)', '#include <kern/debug.h>'),
         section(vm, 'struct vm_statistics {', 'typedef struct vm_purgeable_stat'),
         section(info, 'typedef integer_t       *host_info_t;', '#define KERNEL_VERSION_MAX'),
         section(info, '#define HOST_LOAD_INFO ', 'struct host_preferred_user_arch {'),

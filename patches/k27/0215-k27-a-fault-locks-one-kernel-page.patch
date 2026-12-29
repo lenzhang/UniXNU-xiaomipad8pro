@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0215: a fault in a map of larger pages locks one kernel page
+
+A fault in a map of 16 KiB pages on the 4 KiB kernel starts at the 4 KiB page
+that was touched, but locked 16 KiB from there. In the last page of a guarded
+slot that reached past the slot's end, which counts as an access to another
+object, and the process is killed. Lock what the fault maps.
+
+Adapted from yzddmr6/onepluspad-2pro-macos 6b9e2943e3e7c56597d4931ef2dc99e86286291d
+kernel/patches/xnu-12377.121.6/local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch
+(APSL-2.0). Taken as it is.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/vm/vm_fault.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index f040a67..0f490a2 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4620,7 +4620,7 @@ vm_map_lookup_object_and_lock_entry(
+ 	} else {
+ 		vm_map_t tmp_map = original_map;
+ 		kr = vm_map_range_sh_lock(ctx, &tmp_map, vaddr,
+-		    vaddr + VM_MAP_PAGE_SIZE(tmp_map), flags);
++		    vaddr + fault_page_mask + 1, flags);
+ 		if (kr != KERN_SUCCESS) {
+ 			return kr;
+ 		}

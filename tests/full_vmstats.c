@@ -12,6 +12,9 @@ typedef uint32_t natural_t, mach_msg_type_number_t;
 #define PRIVATE 1
 #define XNU_TARGET_OS_OSX 1
 #define CPU_STATE_MAX 4
+// The kernel counts pages of 4 KiB and answers in the 16 KiB pages of a process.
+#define PAGE_SHIFT 12
+#define PAGE_MAX_SHIFT 14
 #include "abi.inc"
 
 #define host_statistics test_host_statistics
@@ -98,12 +101,12 @@ _Static_assert(HOST_VM_INFO_REV0_COUNT == 12 && HOST_VM_INFO_REV1_COUNT == 14 &&
 
 // Independent little-endian word images. The non-MTE tag counters are zero.
 static const uint32_t full[62] = {
-    107, 212, 300, 411, 1, 1, 2, 0, 3, 2, 4, 0, 5, 3, 6, 0, 7, 0, 8, 0,
-    9, 4, UINT32_MAX, 7, 11, 5, 12, 6, 13, 7, 14, 8, 73, 5, 55, 47, 72, 0, 71, 0
+    26, 53, 75, 102, 0x40000000, 0, 0, 0, 0x80000000, 0, 1, 0, 5, 3, 6, 0, 7, 0, 8, 0,
+    2, 1, 0x40000002, 1, 0x40000002, 1, 0x80000003, 1, 0xc0000003, 1, 3, 2, 18, 1, 13, 11, 18, 0, 17, 0
 };
 static const uint32_t legacy[] = {
-    107, 212, 300, 411, UINT32_MAX, 2, UINT32_MAX, 4, UINT32_MAX, 6, 7, 8,
-    UINT32_MAX, UINT32_MAX, 7
+    26, 53, 75, 102, 0x40000000, 0, 0x80000000, 1, UINT32_MAX, 6, 7, 8,
+    0x40000002, UINT32_MAX, 1
 };
 typedef kern_return_t (*reader_t)(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *);
 static unsigned calls;
@@ -142,12 +145,12 @@ static void layouts(void)
         assert(samples == before);
         for (unsigned n = 12; n <= 16; ++n) {
             unsigned words = n < 14 ? 12 : n < 15 ? 14 : 15;
-            check(host_statistics_from_user, HOST, HOST_VM_INFO, n, KERN_SUCCESS, words, 107);
-            check(host_statistics64_from_user, HOST, HOST_VM_INFO, n, KERN_SUCCESS, words, 107);
+            check(host_statistics_from_user, HOST, HOST_VM_INFO, n, KERN_SUCCESS, words, 26);
+            check(host_statistics64_from_user, HOST, HOST_VM_INFO, n, KERN_SUCCESS, words, 26);
         }
         for (unsigned n = 24; n <= 104; ++n) {
             unsigned words = n < 38 ? 24 : n < 40 ? 38 : n < 62 ? 40 : 62;
-            check(host_statistics64_from_user, HOST, HOST_VM_INFO64, n, KERN_SUCCESS, words, 107);
+            check(host_statistics64_from_user, HOST, HOST_VM_INFO64, n, KERN_SUCCESS, words, 26);
         }
     }
 }
@@ -159,7 +162,7 @@ static bool warnings(void)
     bool ok = true;
     for (unsigned i = 0; i < 6; ++i) {
         unsigned capacity = i == 0 ? sizeof(vm_statistics64_data_t) : 105;
-        check(host_statistics64_from_user, HOST, HOST_VM_INFO64, capacity, KERN_SUCCESS, 62, 107);
+        check(host_statistics64_from_user, HOST, HOST_VM_INFO64, capacity, KERN_SUCCESS, 62, 26);
         char expected[64];
         snprintf(expected, sizeof(expected), "(actual:%u > 104)", capacity);
         if (actual != capacity || limit != 104 || !strstr(warning, expected)) ok = false;
@@ -178,15 +181,15 @@ static void readers(void)
         now += host_statistics_time_window;
         unsigned before = samples;
         for (unsigned i = 1; i <= 104; ++i) {
-            vm_page_free_count = i;
+            vm_page_free_count = 4 * i;
             platform = false;
-            unsigned cached = (i > quota ? quota : i) + 7;
+            unsigned cached = (i > quota ? quota : i) + 1;   // and the 7 speculative pages
             check(host_statistics64_from_user, HOST, HOST_VM_INFO64, i % 2 ? 104 : 62,
                   KERN_SUCCESS, 62, cached);
             check(host_statistics64_from_user, HOST, HOST_VM_INFO64, 39, KERN_SUCCESS, 38, cached);
             check(host_statistics_from_user, HOST, HOST_VM_INFO, 15, KERN_SUCCESS, 15, cached);
             platform = true;
-            check(host_statistics64_from_user, HOST, HOST_VM_INFO64, 104, KERN_SUCCESS, 62, i + 7);
+            check(host_statistics64_from_user, HOST, HOST_VM_INFO64, 104, KERN_SUCCESS, 62, i + 1);
         }
         assert(samples - before == 3 * quota + 104);
     }

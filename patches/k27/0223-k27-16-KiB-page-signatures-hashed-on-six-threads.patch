@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0223: 16 KiB-page signatures are hashed on six threads
+
+The kernel's pages are 4 KiB, and it cannot check them one by one against a
+signature over 16 KiB pages, so it reads and hashes all that such a signature
+covers before the file's first use, by default on one thread and 16 KiB at a
+time. 0067 can split the work, and nothing asked for it. Six threads are the
+default now: the count measured on this board (docs/boot-time.md, 9.1) and
+upstream's. A file takes up to six buffers of 1 MiB while it is hashed. Every
+16 KiB block is still verified, and one failure still refuses the file.
+
+cs-native4k-skip=1 still wins: with it there is no pre-hash to split.
+
+The case is yzddmr6/onepluspad-2pro-macos
+e6a31a8b9c05978945b5fa5eb74e79c1ba1416cf (tools/build passes
+cs-native4k-threads=6); the changed default is Piano's.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/kern/ubc_subr.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 98aa688..3662bd7 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5878,11 +5878,11 @@ unsigned long cs_native4k_ready_blobs = 0;
+  * chunks of cs-native4k-read-kib (default 1024) and read each with one vn_rdwr per buffer, verify every 16 KiB block against the
+  * signature and derive its 4 KiB digests into their slots (cs_native4k_policy.h, host-tested: tooling/k27/test-cs-native4k.sh).
+  * The first error stops the pass and is returned; nothing is published until every helper has finished and no error was recorded,
+- * so the result is the one-thread pass's (the same table, the same refusals). cs-native4k-threads=1 and no read size (the default):
+- * the original loop, unchanged. cs-native4k-log=MiB: one console line per signature of at least that many MiB (its time, threads,
++ * so the result is the one-thread pass's (the same table, the same refusals). Six threads are the default; cs-native4k-threads=1 and no
++ * read size: the original loop, unchanged. cs-native4k-log=MiB: one console line per signature of at least that many MiB (its time, threads,
+  * read size, result) with running totals; 0 (default) logs nothing.
+  */
+-static TUNABLE(uint32_t, cs_native4k_threads, "cs-native4k-threads", 1);
++static TUNABLE(uint32_t, cs_native4k_threads, "cs-native4k-threads", 6);
+ static TUNABLE(uint32_t, cs_native4k_read_kib, "cs-native4k-read-kib", 0);
+ static TUNABLE(uint32_t, cs_native4k_log_mib, "cs-native4k-log", 0);
+ uint64_t cs_native4k_prepare_count = 0, cs_native4k_prepare_bytes = 0, cs_native4k_prepare_ns = 0;

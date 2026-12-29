@@ -122,7 +122,8 @@ same day) are listed at the bottom.
 - **Switching front/back camera inside Chrome fails** (verified 2026-12-01); the first camera open and the first
   switch in Camera-aware apps work (192 frames, clean, 2026-12-01).
 - **Edge, VS Code and Spotify helper processes crash** — Chromium assumes 16 KiB pages and this kernel uses 4 KiB
-  (verified 2026-11-30; a 16 KiB probe build exists, first tablet run pending as of 2026-12-01).
+  (verified 2026-11-30; a 16 KiB probe build exists, first tablet run pending as of 2026-12-01). k27 0216 gives 64-bit processes
+  16 KiB pages on the 4 KiB kernel (2026-12-28; built and host-tested, no tablet run).
 - **VLC cannot play** (no OpenGL/CGL on this port; verified 2026-11-30). The fix ships later as one combined
   userland + kernel-collection step (noted 2026-12-01).
 - **Historical, superseded for the current candidate:** Blender crashed on launch on 2026-11-30. It starts after the 12-19
