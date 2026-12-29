@@ -305,7 +305,7 @@ enum StaPmfRefusal : uint32_t { kPmfOpen, kPmfUnknownStation, kPmfGroup, kPmfRep
 struct StaSaQuery {
   bool active = false;                  // our probe, independent of the AP request awaiting a response
   uint16_t firstId = 0, reason = 0;
-  uint32_t attempts = 0, begun = 0, refusals = 0;
+  uint32_t attempts = 0, probesSent = 0, begun = 0, refusals = 0;
   uint64_t begunAt = 0, nextAt = 0;
   uint64_t rxPn = 0, txPn = 0;
   bool pending = false;
@@ -355,7 +355,7 @@ struct Sta {
   uint32_t pmfDrops = 0;                // the ends of the association refused by the receive rule (the log's)
   StaGroupWatch group;
   uint64_t groupLostAt = 0;   // hold off another group loss across rejoins
-  StaSaQuery saq;                       // wifi-sa-query: the association's management PN and its SA Query answer
+  StaSaQuery saq;                       // wifi-sa-query: the association's management PN and SA Query state
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -1393,18 +1393,20 @@ inline void staSaQueryFailed(Sta &s)
   s.saq.pending = false;
 }
 
-// The owner's side of the response: the frame in flight (its DMA slot is the firmware's to read until the completion, so
+// The owner's side of the exchange: the frame in flight (its DMA slot is the firmware's to read until the completion, so
 // nothing is written to it for kSaQueryHoldMs) and the counters of the log.
 constexpr uint64_t kSaQueryHoldMs = 500;
 struct StaSaQueryFlight {
   uint64_t sentAt = 0;
   uint32_t descId = 0;
   uint32_t serial = 0, acked = 0, notAcked = 0, unmatched = 0, ringFull = 0, noSlot = 0, stale = 0;
+  bool probe = false;
+  uint32_t probeAcks = 0;   // link acknowledgements of our current query, independent of its protected answer
 };
 
 enum StaSaQueryTurn : int { kSaQueryIdle = 0, kSaQuerySentNow, kSaQueryRetry, kSaQueryDropped };
 
-// One turn of the owner: send the waiting response, if there is one and the slot is free. `send(frame, length, descId)`
+// Send a waiting response first, then our own probes as the slot becomes free. `send(frame, length, descId)`
 // puts the management-transmit command on the ring and answers as the link's send does: 1 sent, 0 the ring is full (try
 // again at the next turn), negative failed. The packet number and sequence number are consumed only by a send that took the
 // command (a full ring re-sends the very same frame later); a response in flight keeps the slot, a second request waits for
@@ -1452,7 +1454,10 @@ inline int staSaQueryTurn(Sta &s, StaSaQueryFlight &f, uint8_t *slot, uint32_t s
     return kSaQueryDropped;
   }
   ++f.serial;
+  f.probe = request;
   if (request) {
+    if (!q.attempts) f.probeAcks = 0;
+    ++q.probesSent;
     ++s.seq;
     ++q.txPn;
     ++q.attempts;
@@ -1463,13 +1468,14 @@ inline int staSaQueryTurn(Sta &s, StaSaQueryFlight &f, uint8_t *slot, uint32_t s
   return kSaQuerySentNow;
 }
 
-// The completion of a response of ours (its id matched by the owner's namespace): counted, the slot freed.
+// The completion of an SA Query frame of ours (its id matched by the owner's namespace): counted, the slot freed.
 inline bool staSaQueryComplete(StaSaQueryFlight &f, uint32_t descId, bool ok)
 {
   if (!f.descId || f.descId != descId) {
     ++f.unmatched;
     return false;
   }
+  if (ok && f.probe) ++f.probeAcks;
   ok ? ++f.acked : ++f.notAcked;
   f.descId = 0;
   return true;
@@ -1787,8 +1793,10 @@ inline int staRun(Sta &s, uint64_t nowMs)
     return s.step;
   }
   if (s.outLength) {
-    // a command is still waiting for the transport; only a step's deadline moves the machine meanwhile
-    if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
+    // An established link has no command deadline. Its hold deadline may already have passed.
+    if (s.step == kStaAssociated) {
+      if (s.saq.active) s.saq.nextAt = nowMs + kSaQueryRetryMs;
+    } else if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
     return s.step;
   }
   const bool paced = nowMs >= s.pace;

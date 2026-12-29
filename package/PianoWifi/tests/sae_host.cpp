@@ -2469,7 +2469,14 @@ static void testSaQueryProbe()
   CHECK(!q.active && staLinkLive(s));
   received(apFrame(kDot11Disassoc, {6, 0}));
   CHECK(q.active && !q.attempts && q.reason == 6);
+  const uint64_t deadline = s.deadline;
+  s.deadline = m.now;
+  s.outLength = 4;
   m.now += 1500;
+  CHECK(staRun(s, m.now) == kStaAssociated && q.active && !q.attempts);
+  s.outLength = 0;
+  s.deadline = deadline;
+  CHECK(send() == kSaQueryIdle);
   CHECK(saqTurn(m, fl, slot, ring, m.now, true) == kSaQueryIdle);
   CHECK(send() == kSaQueryIdle && !q.attempts);
   m.now += kSaQueryRetryMs;
@@ -2504,6 +2511,7 @@ static void testSaQueryProbe()
     CHECK(send() == kSaQueryIdle && q.active && staLinkLive(s));
     m.now += kSaQueryRetryMs;
   }
+  CHECK(fl.probeAcks == kSaQueryTries && q.probesSent == 2 + kSaQueryTries);
   CHECK(send() == kSaQueryIdle && !staLinkLive(s) && s.disconnect == kStaDiscSaQuery && staPublicDisconnectReason(s) == 7);
   staRun(s, m.now + 1);
   CHECK(s.deauthSent && s.env.frame[kStaFrameDeauth].va[1] == kDot11FcProtectedBit);
