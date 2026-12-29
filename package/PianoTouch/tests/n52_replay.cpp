@@ -12,6 +12,7 @@
 #include "TouchInject.h"
 #include "PenEvents.h"
 #include "../common/PianoIrq.h"
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <algorithm>
@@ -57,7 +58,7 @@ static const char *hex(const uint8_t *, unsigned, char *, size_t) { return ""; }
 static bool kUnitCalibrationPresent = false;
 static Calibration kUnitCalibration{};
 static int kUnitInvertYOverride = -1;
-static unsigned gDelayCalls;
+[[maybe_unused]] static unsigned gDelayCalls;
 static bool opened, latched, high, race, early, broken;
 static unsigned opens, waits, samples, arms, writes, fullDuplex, rxOnly, idleResets;
 static uint32_t generationCount;
