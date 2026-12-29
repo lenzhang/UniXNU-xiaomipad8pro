@@ -42,6 +42,7 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
 | – | [torch.md](torch.md) | `PianoTorch`: PM8550 flash LED control, read-back, time limit and thermal guard | Rear flashlight | PianoPower `SpmiObserver.h` and PianoBacklight |
 | – | [ir.md](ir.md) | `PianoIR`: opt-in SE15 IR remote transmitter | Built and host-tested | PianoTouch GENI SPI and PianoDwc3 SMMU helpers |
 | – | [bluetooth.md](bluetooth.md) | `PianoBluetooth`: WCN7860 over UART, shared rails with PianoWifi and HCI transport to macOS | Keyboards, mice and audio | UniXNU-sheng `BluetoothProbe` / `WcnPower` and PianoWifi |
+| – | [gunyah.md](gunyah.md) | `PianoGunyah` and `piano-vm`: arm64 Linux guests under the stock Gunyah hypervisor | Built and host-tested; first run on the tablet pending | onepluspad-2pro-macos pull request 858 and linux-sm8750 `drivers/virt/gunyah` |
 | – | [usb-device-debug.md](usb-device-debug.md) | `PianoDwc3`: USB device mode with console, monitor and user pipe | Debugging and maintenance | Native gadget core and Project-SunUEFI takeover order |
 
 ## Implementation and qualification notes

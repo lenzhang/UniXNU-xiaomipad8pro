@@ -27,6 +27,7 @@ stack entries. [Native kext manifest](../configs/k27-native-kexts.txt) · [Nativ
 | `PianoPower` | Reports battery and charger state, manages the DSP charger path, and relays Type-C port events. [Charging](drivers/charging.md) · [Charging policy](drivers/charging-policy.md) |
 | `PianoTorch` | Controls the PM8550 rear flash LED with read-back, a time limit and a thermal guard. [Torch](drivers/torch.md) |
 | `PianoIR` | Opt-in SE15 infrared transmitter. Level 1 is a read-only survey. Level 2 adds GENI DMA and an emission-free loopback before enabling administrator sends. [IR transmitter](drivers/ir.md) |
+| `PianoGunyah` | Runs arm64 Linux guests under the stock Gunyah hypervisor for `piano-vm`: lends their memory, runs their vCPUs, takes everything back. [Virtual machines](drivers/gunyah.md) |
 | `PianoCamera` | Drives the front and rear sensors and RAW capture. The userspace camera provider adds software ISP and a CMIOExtension. [Camera](drivers/camera.md) |
 | `PianoThermal` | Supplies TSENS temperatures, thermal protection and SCMI CPU-frequency control. [Thermal](drivers/thermal.md) |
 | `PianoTouch` | Drives the NT36532E touch panel over GENI SPI, including contact tracking and palm rejection. [Touch](drivers/touch.md) |

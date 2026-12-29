@@ -1,0 +1,15 @@
+Origin: yzddmr6/onepluspad-2pro-macos 490580ff615646c17072fccf57d9bae7520f336d (pull request 858)
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.
+
+userland/virt/ to tooling/native/piano-vm/
+erhai-virt.c -> piano-vm.c; Devices.h, GuestTree.h, Virtio.h; guest/{build.sh,disk.sh,init,kernel.sh};
+tests/{devices_host.c,virtio_host.c,device.sh,benchmark.cmd}. Only the names are changed.
+
+GuestTree.h is adapted there from TongHuaQWQ/UniXNU-Gunyah 2ee68bdc, vmm/uke_fdt.h (BSD-2-Clause-Patent,
+Copyright (c) 2026, UniXNU-Gunyah contributors): the nodes of the guest's device tree and their values, gunyah-vm-config
+included, and the builder that writes them.
+
+build.sh and tests/run.sh are Piano's own. guest/ makes a Debian kernel and root disk on the user's own computer; nothing of
+Debian or Linux is in this repository.
