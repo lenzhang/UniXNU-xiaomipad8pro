@@ -69,7 +69,20 @@ jobs:
         with:
           name: maint-release
           path: assets
-      - name: Recipes, skill and manifest
+      - name: Optional signed Mac products for DirectMetal and DirectInfer
+        if: vars.PIANO_ENHANCEMENT_URL != ''
+        env:
+          INPUT_URL: ${{ vars.PIANO_ENHANCEMENT_URL }}
+          INPUT_SHA256: ${{ vars.PIANO_ENHANCEMENT_SHA256 }}
+          BUILD_INPUTS_AUTH: ${{ secrets.PIANO_BUILD_INPUTS_AUTH }}
+        run: |
+          : "${INPUT_SHA256:?set PIANO_ENHANCEMENT_SHA256}"
+          curl -fL --retry 3 ${BUILD_INPUTS_AUTH:+-H "$BUILD_INPUTS_AUTH"} -o "$RUNNER_TEMP/packs.tar.gz" "$INPUT_URL"
+          echo "$INPUT_SHA256  $RUNNER_TEMP/packs.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/packs"
+          tar -xzf "$RUNNER_TEMP/packs.tar.gz" -C "$RUNNER_TEMP/packs"
+          echo "ENHANCEMENT_INPUTS=$RUNNER_TEMP/packs" >> "$GITHUB_ENV"
+      - name: Recipes, skill, optional enhancement packs and manifest
         env:
           ALLOW_NO_INSTALLER: ${{ vars.PIANO_ALLOW_NO_INSTALLER }}
         run: bash tooling/ci/release-assets.sh assets fd-hash

@@ -86,6 +86,18 @@ PY
 stage=$(mktemp -d "$A/.release-assets.XXXXXX")
 trap 'rm -rf -- "$stage" ${set_dir:+"$set_dir"}' EXIT
 cp -- "$A/$build_sums" "$stage/BUILD-SHA256SUMS"
+# Only the packer's guarded outputs enter the release, never the downloaded build directory.
+packs=()
+if [ -n "${ENHANCEMENT_INPUTS:-}" ]; then
+  inputs=()
+  for bundle in "$ENHANCEMENT_INPUTS"/NativeAdrenoMetal*.bundle; do
+    [ ! -d "$bundle" ] || inputs+=(--metal "$bundle")
+  done
+  [ ! -d "$ENHANCEMENT_INPUTS/infer" ] || inputs+=(--infer "$ENHANCEMENT_INPUTS/infer")
+  [ "${#inputs[@]}" -gt 0 ] || die "no enhancement pack inputs"
+  python3 -B "$(dirname "$0")/../release/pack-enhancement-packs.py" --dist "$stage" "${inputs[@]}"
+  for f in "$stage"/direct*.tar.zst "$stage"/direct*.manifest.json; do packs+=("${f##*/}"); done
+fi
 # Take recipes and the skill from the release commit so local files and edits stay out of the archives.
 git archive --format=tar.gz -o "$stage/piano-recipes.tar.gz" HEAD -- \
   unixnu.lock feeds.toml board.toml patches configs tooling package firmware dts scripts docs
@@ -116,6 +128,7 @@ fi
     echo "| \`piano-prebuilt-*.tar.zst\` | what it installs besides Apple's files: the kernel, the kext objects, our userland, and the selector, UEFI recipe and device tree |"
     echo "| \`prebuilt-manifest.json\`, \`PREBUILT-SHA256SUMS\` | what it checks them against |"
   fi
+  for f in ${packs[@]+"${packs[@]}"}; do echo "| \`$f\` | standalone userland pack or manifest (docs/directmetal-directinfer.md) |"; done
   echo "| \`SHA256SUMS\` | every asset's SHA-256 |"
   echo
   echo "No Apple software is in these assets: the kernelcache and the Kernel Debug Kit headers the build read were deleted on the runner."
@@ -124,6 +137,7 @@ fi
   sed 's/^/    /' "$A/BUILD-INFO.txt"
 } > "$stage/RELEASE-NOTES.md"
 outputs=(BUILD-SHA256SUMS BUILD-INFO.txt RELEASE-NOTES.md "${binaries[@]}" piano-recipes.tar.gz ${have[@]+"${have[@]}"})
+if [ "${#packs[@]}" -gt 0 ]; then outputs+=("${packs[@]}"); fi
 for f in FD-SHA256.txt install-piano-macos-skill.tar.gz; do
   if [ -f "$stage/$f" ]; then outputs+=("$f"); else rm -f -- "$A/$f"; fi
 done

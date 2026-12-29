@@ -131,6 +131,8 @@ def main():
     for name in ('kernel', 'record', 'kexts', 'selector', 'uefi', 'adt', 'live', 'metal', 'uefi-sources', 'inputs', 'work'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--no-installer', action='store_true', help='check the archives alone, before there is an installer.img')
+    parser.add_argument('--enhancement-packs', action='store_true', help='also publish standalone packs for --metal and/or --infer')
+    parser.add_argument('--infer', type=Path, help='build products with piano-ane/ and fastrpc/')
     args = parser.parse_args()
     steps = args.steps or list(STEPS)
     if unknown := [step for step in steps if step not in STEPS]:
@@ -158,6 +160,9 @@ def main():
     if 'check' in steps:
         prebuilt.verify_clean_prebuilt(dist, installer=not args.no_installer)
         print((dist / prebuilt.SUMS_NAME).read_text(), end='')
+    if args.enhancement_packs:
+        inputs = [arg for key in ('metal', 'infer') if getattr(args, key) for arg in ('--' + key, getattr(args, key))]
+        subprocess.run([sys.executable, '-B', Path(__file__).with_name('pack-enhancement-packs.py'), '--dist', dist, *inputs], check=True)
 
 
 if __name__ == '__main__':
