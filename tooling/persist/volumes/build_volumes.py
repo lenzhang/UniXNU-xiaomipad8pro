@@ -132,6 +132,7 @@ def bundle(tools, window, images, recipe, output):
         system_disk.empty_seed(tmp/'scratch-disk.img', logical)
         record['header_bitmap_sha256'] = digest
         (tmp/'disk.json').write_text(json.dumps(record, indent=2) + '\n')
+        (output / 'root-code.json').unlink(missing_ok=True)
         for name in ('disk.img', 'scratch-disk.img', 'store.sparse', 'header.sparse', 'disk.json'):
             (tmp/name).chmod(0o600)
             (tmp/name).replace(output/name)

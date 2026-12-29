@@ -23,6 +23,14 @@ PAGE = sd.PAGE
 SCAN = Path('EFI/UniXNU/scan/disk.json')
 
 
+def bundle_record(bundle):
+    record = json.loads((bundle / 'disk.json').read_text())
+    code = bundle / 'root-code.json'
+    if code.exists():
+        record['root_code_sha256'] = json.loads(code.read_text())['root_code_sha256']
+    return record
+
+
 @dataclass(frozen=True)
 class Window:
     partition: str
@@ -95,7 +103,7 @@ class Window:
         if os.lseek(fd, 0, os.SEEK_END) < self.offset + self.size:
             raise ValueError('partition shorter than the store window')
         bundle = Path(bundle)
-        record = json.loads((bundle / 'disk.json').read_text())
+        record = bundle_record(bundle)
         if record['store'] != vars(self):
             raise ValueError('bundle and destination store windows differ')
         self.write(fd, 0, bytes(PAGE))
@@ -130,7 +138,7 @@ class Window:
     def update(self, partition, bundle, esp, files, mkapfs, progress=None):
         """Install the bundle's System and Preboot over an existing group, in either direction."""
         bundle = Path(bundle)
-        record = json.loads((bundle / 'disk.json').read_text())
+        record = bundle_record(bundle)
         with open(partition, 'r+b', buffering=0) as target:
             disk = sd.StoreImage(bundle / 'store.sparse', record['store']['pages'])
             try:
@@ -144,16 +152,16 @@ class Window:
         extra = system.complete_isc(mkapfs, UUID)
         if extra:
             self.publish(fd, extra)
-        if not system.differs():
-            return None
-        plan, update = system.replace()
         # Only the selected volumes move. Keep the installed geometry and Data/VM identities.
         current = Path(esp) / SCAN
         previous = json.loads(current.read_text()) if current.exists() else record
+        if not system.differs() and previous.get('root_code_sha256') == record.get('root_code_sha256'):
+            return None
+        plan, update = system.replace()
         keep = {v['index']: v for v in previous['main']['volumes'] if v['index'] not in sd.SYSTEM_SLOTS}
         keep.update({v['index']: v for v in record['main']['volumes'] if v['index'] in sd.SYSTEM_SLOTS})
         _, main = sd.geometry(self.pages * PAGE)
-        installed = dict(record, store=vars(self), main=dict(offset=main[0], size=main[1],
+        installed = dict(record, switch_xid=plan['xid'][1], store=vars(self), main=dict(offset=main[0], size=main[1],
                          volumes=[keep[k] for k in sorted(keep)]))
         installed.pop('header_bitmap_sha256', None)
         if 'boot' in installed:
@@ -162,7 +170,8 @@ class Window:
                 raise ValueError('new System does not name the preserved Data group')
         stage(esp, installed, files)
         self.publish(fd, update, progress)
-        resume(esp, self.installed(fd))
+        if not resume(esp, self.installed(fd)):
+            raise OSError('replacement checkpoint not selected')
         return plan
 
 
@@ -210,6 +219,9 @@ def resume(esp, system):
     if not marker.exists():
         return False
     record = json.loads(marker.read_text())
+    # The volume UUIDs alone cannot distinguish a same-UUID Preboot repair.
+    if record.get('switch_xid', system.xid) != system.xid:
+        return False
     if sd.system_volumes(record) != system.system(system.installed):
         return False
     for rel in [*record['staged'], SCAN]:

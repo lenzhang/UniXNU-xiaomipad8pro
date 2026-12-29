@@ -267,6 +267,24 @@ class Files(unittest.TestCase):
                 direct.assemble(self.target, self.window, downloads, 'old', 'apfs', self.root, members, {}, prepare)
             zero.assert_called_once()
 
+    def test_same_uuid_new_code(self):
+        self.populate()
+        root = self.bundle(self.data)
+        scan = root/'disk.json'
+        scan.write_text(json.dumps(dict(json.loads(scan.read_text()), root_code_sha256='changed')))
+        real = inst.Window.write
+        def stop(w, fd, block, data):
+            if block == self.start + self.cut:
+                raise InterruptedError
+            real(w, fd, block, data)
+        with patch.object(inst.Window, 'write', stop), self.assertRaises(InterruptedError):
+            self.window.update(self.target, root, self.esp, self.files, 'unused')
+        self.assertFalse(inst.resume(self.esp, self.window.installed(self.fd)))
+        self.assertEqual((self.esp/'boot').read_bytes(), b'27.3')
+        self.assertEqual(self.window.update(self.target, root, self.esp, self.files, 'unused')['xid'], (1, 2))
+        self.assertIsNone(self.window.update(self.target, root, self.esp, self.files, 'unused'))
+        self.assertEqual(self.window.installed(self.fd).xid, 2)
+
     def test_staging_failure(self):
         self.populate()
         with patch.object(inst.json, 'dump', side_effect=InterruptedError), self.assertRaises(InterruptedError):

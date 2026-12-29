@@ -8,6 +8,8 @@ The original BSD terms are in `tooling/persist/volumes/LICENSE.onepluspad`. The 
 |---|---|---|---|---|
 | `LICENSE` | `d6ecf1defbb9bfba307c3325df04db50d251b84b` | BSD-2-Clause-Patent | `tooling/persist/volumes/LICENSE.onepluspad` | Original terms |
 | `boards/erhai/board.toml` | `6a54c5e7bd811de79a84e3c77da35f79b83ba870` | BSD-2-Clause-Patent | `tooling/persist/volumes/build_volumes.py` | Logical Preboot and group UUIDs only |
+| `image/macos_release.py` | `ce052afba45b2ff1ff082cac90779c1208b5616b` | BSD-2-Clause-Patent | `tooling/persist/volumes/macos_release.py` | Release identity supplied by the verified caller |
+| `tests/image/test_macos_release.py` | `ce052afba45b2ff1ff082cac90779c1208b5616b` | BSD-2-Clause-Patent | `tooling/persist/volumes/tests/test_macos_release.py` | Identity regression using a synthetic pin |
 | `image/system_disk.py` | `b541988e616aa3b8a72cb663dcdf00082fddd042` | BSD-2-Clause-Patent | `tooling/persist/volumes/system_disk.py` | Piano LBA binding, scoped mappings, short I/O and slot identity checks |
 | `image/build_volumes.py` | `90273fc3d346dea1167642719b0fdb3df0f2ec5c` | BSD-2-Clause-Patent | `tooling/persist/volumes/build_volumes.py` | Final group, cryptex, Data and inventory on the Piano seed |
 | `image/system-cryptex.sh` | `3102c9e96e1015eab984278d1c96588cf775960c` | BSD-2-Clause-Patent | `tooling/persist/volumes/system-cryptex.sh` | Preboot copies |

@@ -8,6 +8,7 @@ import tempfile
 
 from tooling.adt import boot_args
 from tooling.persist import common
+from . import macos_release
 from .build_volumes import boot_properties
 from .installation import SCAN, Window
 
@@ -72,6 +73,9 @@ def package(bundle, table, kc, adt, trust, esp):
     record = json.loads((bundle / 'disk.json').read_text())
     if vars(Window.layout(table)) != record['store']:
         raise ValueError('disk and ESP are for different store windows')
+    inventory = json.loads(Path(str(trust) + '.inventory.json').read_text())
+    code = dict(root_code_sha256=macos_release.system_code(inventory['records']))
+    record.update(code)
     with tempfile.TemporaryDirectory(dir=esp.parent) as folder:
         payload(folder, record, bundle / 'scratch-disk.img', kc, adt, trust)
         subprocess.run(['mformat', '-C', '-F', '-S', '5', '-M', '4096', '-h', '1', '-s', '1', '-c', '1',
@@ -79,3 +83,4 @@ def package(bundle, table, kc, adt, trust, esp):
                         '-T', str(table['esp_blocks']), '-i', esp, '::'], check=True)
         common.set_esp_hiddsec(esp, table['esp_first'])
         subprocess.run(['mcopy', '-s', '-i', esp, Path(folder)/'EFI', '::/'], check=True)
+    (bundle / 'root-code.json').write_text(json.dumps(code) + '\n')
