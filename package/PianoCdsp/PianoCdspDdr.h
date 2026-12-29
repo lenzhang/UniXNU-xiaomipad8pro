@@ -42,6 +42,11 @@ struct PianoCdspDdr {
         __atomic_store_n(&up, 0u, __ATOMIC_RELEASE);
     }
 
+    // Both the active and parked worker paths consume an outstanding PM request here.
+    bool takePowerAck(volatile uint32_t &pending) const {
+        return !installed && __atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL);
+    }
+
 private:
     int send(const Sm8750RpmhIo &io, bool apply) {
         if (!apply) return Sm8750RpmhCdspIcc(&io, nullptr, 0, &last);

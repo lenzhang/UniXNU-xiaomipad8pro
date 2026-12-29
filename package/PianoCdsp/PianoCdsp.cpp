@@ -1301,7 +1301,7 @@ void stopHandshake() {
 }
 
 void powerAck() {
-    if (!__atomic_exchange_n(&gPowerAckPending, 0u, __ATOMIC_ACQ_REL)) return;
+    if (!gDdr.takePowerAck(gPowerAckPending)) return;
     if (PianoCdsp *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE)) service->acknowledgeSetPowerState();
 }
 
