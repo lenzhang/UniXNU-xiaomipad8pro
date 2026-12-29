@@ -1,6 +1,14 @@
 # Rear torch: PianoTorch (B12)
 
-## Status (2026-11-27)
+## Foreground control (2026-12-27)
+
+See the [current interface and board limits](../../package/PianoTorch/README.md).
+Control starts enabled with the lamp off. Piano Monitor and the CLI accept requests
+from root and the console user. A duration is optional. The PMIC reports opens
+separately from shorts. The diagnostic boot options and example commands below
+are historical and no longer apply. Optical qualification remains outstanding.
+
+## Historical status (2026-11-27)
 
 - **Owner decisions `OWNER-0717` & `OWNER-0801`.** The configured torch-on current and default cap are **400 mA total**
   (2 x 200 mA per channel, ITARGET 39, TORCH_CLAMP 39) — both `piano-torch-ma` and `piano-torch-max-ma` default to 400 mA

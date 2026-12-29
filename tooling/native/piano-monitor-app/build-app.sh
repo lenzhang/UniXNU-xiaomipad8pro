@@ -21,6 +21,8 @@ rm -rf "$app/Contents/Library"   # an earlier build's agents: no agent is sealed
 mkdir -p "$bin"
 if ! xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
+  -import-objc-header tooling/native/piano-torch/piano-torch-client.h \
+  tooling/native/piano-torch/TorchCommands.swift tooling/native/piano-torch/TorchPanel.swift \
   tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"; then
   echo "PianoMonitor: Swift compilation failed. If SwiftUI or Observation macros are missing, set DEVELOPER_DIR to a full Xcode installation's Contents/Developer." >&2
   exit 1

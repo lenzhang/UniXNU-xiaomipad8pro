@@ -156,17 +156,6 @@ dest = "/usr/local/libexec/piano-state"
 mode = "0755"
 
 [[unit]]
-name = "piano-state"
-about = "Report the previous reset and current boot crashes until the desktop settles"
-default_on = true
-
-[[unit.file]]
-source = "tooling/userland/state-reporter/piano-state.pl"
-build = "copy"
-dest = "/usr/local/libexec/piano-state"
-mode = "0755"
-
-[[unit]]
 name = "pianousb-shell"
 about = "the root shell on PianoDwc3's user pipe (docs/drivers/usb-device-debug.md section 6); exits at once without the kernel argument piano-usb-shell=1"
 default_on = true

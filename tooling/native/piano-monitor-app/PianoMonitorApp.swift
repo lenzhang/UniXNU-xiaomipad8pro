@@ -200,6 +200,8 @@ struct PopoverView: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Divider()
+      TorchPanel()
+      Divider()
       UpdateSection()
       BootFlagSection(model: model)
     }

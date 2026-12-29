@@ -3,7 +3,7 @@
 # read-back after every write, a time limit and a thermal guard) as a k27 native kext: the host tests first (tests/torch_host.cpp:
 # the SPMI arbiter model, what is read and written, the allowlist, the sequences, the guard), a store check of the portable
 # headers, then the objects in out/native-kexts/PianoTorch for tooling/k27/kext/PianoTorch.json, and on a Mac the user-space tool
-# (tooling/native/piano-torch) compiled for the host as a build check. Inert without the boot argument piano-torch
+# (tooling/native/piano-torch) compiled for the host as a build check. Requests enabled by default, lamp initially off
 # (docs/drivers/torch.md). PianoPower's SPMI observer header is included, not copied.
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), CC (host compiler for the tool, default cc), K27_KERNEL (for the import check; skipped
