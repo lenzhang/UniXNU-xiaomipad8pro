@@ -10,7 +10,7 @@ Keep timed-out command words under the DRV-2 lock until the kernel or
 direct writer consumes the completion. Reap before restoring a rail.
 ---
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 7b79bd8d4..51dba857e 100644
+index 7b79bd8d4..f5f523973 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -325,6 +325,11 @@ static bool piano_rpmh_seeded;         /* the cmd-db mapped and seeded the cache
@@ -101,7 +101,20 @@ index 7b79bd8d4..51dba857e 100644
  				piano_rpmh_first_logged = true;
  				piano_rpmh_first_tcs = diag.tcs;
  				piano_rpmh_first_addr = first_a;
-@@ -632,6 +680,13 @@ piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data)
+@@ -607,7 +655,11 @@ piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32
+ 		}
+ 	} else {
+ 		for (uint32_t c = 0; c < count; c++) {
+-			(void)piano_rpmh_cache_update(&piano_rpmh_cache, state, cmds[c].addr, cmds[c].data);
++			/* Explicit WAKE and ACTIVE share wake_val. SLEEP is independent. */
++			if (piano_rpmh_cache_update(&piano_rpmh_cache, state, cmds[c].addr, cmds[c].data) &&
++			    state == PIANO_RPMH_STATE_WAKE) {
++				piano_rpmh_supersede_locked(cmds[c].addr);
++			}
+ 		}
+ 	}
+
+@@ -632,6 +684,13 @@ piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data)
  	return piano_rpmh_write_batch(state, &cmd, 1u);
  }
 
@@ -115,7 +128,7 @@ index 7b79bd8d4..51dba857e 100644
  /*
   * ACTIVE words a driver's own TCS transaction completed, told by the holder of sm8750_rpmh_drv2_owner before it lets go
   * (PianoA830's Sm8750Rpmh.c, which merges the GPU's, the ADSP's and the CPU's words of one bus vote and keeps a late
-@@ -642,6 +697,7 @@ piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t coun
+@@ -642,6 +701,7 @@ piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t coun
  {
  	piano_rpmh_ensure_init();
  	for (uint32_t c = 0; c < count; c++) {
@@ -123,7 +136,7 @@ index 7b79bd8d4..51dba857e 100644
  		(void)piano_rpmh_cache_update(&piano_rpmh_cache, PIANO_RPMH_STATE_ACTIVE, cmds[c].addr, cmds[c].data);
  	}
  }
-@@ -654,12 +710,30 @@ piano_soccp_dstate(void)
+@@ -654,12 +714,30 @@ piano_soccp_dstate(void)
  	return piano_soccp_dstate_reg != NULL ? *piano_soccp_dstate_reg : UINT32_MAX;
  }
 
@@ -157,7 +170,7 @@ index 7b79bd8d4..51dba857e 100644
  {
  	piano_rpmh_ensure_init();
  	if (piano_rsc_drv2 == NULL) {
-@@ -669,22 +743,39 @@ piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
+@@ -669,22 +747,39 @@ piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
  	if (!piano_rpmh_lock_acquire(&istate)) {
  		return KERN_OPERATION_TIMED_OUT;
  	}
@@ -208,7 +221,7 @@ index 7b79bd8d4..51dba857e 100644
  /*
   * At a suspend's entry, with interrupts on, the one place the gate is set (piano_rpmh_soccp_gate): the SoCCP's D-state
   * decides whether this sleep set holds its path vote and the boot chain's bus votes. One line says which.
-@@ -727,7 +818,7 @@ piano_rpmh_adsp_handover(void)
+@@ -727,7 +822,7 @@ piano_rpmh_adsp_handover(void)
  }
 
  /*
@@ -217,7 +230,7 @@ index 7b79bd8d4..51dba857e 100644
   * the hardware then finished (IRQ_STATUS bit set) while the TCS still reads triggered (CONTROL, CMD_ENABLE, WAIT_FOR_CMPL) and
   * the cache never learned its words. Record them as ACTIVE and give the TCS back idle. True: drained.
   */
-@@ -738,8 +829,9 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
+@@ -738,8 +833,9 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
  	const uint32_t irq_st_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS;
  	const uint32_t irq_clr_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_CLEAR;
  	const uint32_t irq_en_off = PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE;
@@ -228,7 +241,7 @@ index 7b79bd8d4..51dba857e 100644
  	}
  	if ((piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_STATUS)) & 1u) == 0u) {
  		return false;
-@@ -750,7 +842,12 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
+@@ -750,7 +846,12 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
  			continue;
  		}
  		const uint32_t addr = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR));
@@ -242,7 +255,7 @@ index 7b79bd8d4..51dba857e 100644
  		if (addr != 0u) {
  			(void)piano_rpmh_cache_update(&piano_rpmh_cache, PIANO_RPMH_STATE_ACTIVE, addr, data);
  		}
-@@ -770,10 +867,14 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
+@@ -770,10 +871,14 @@ piano_rpmh_reap_late_completion_irqs_off(uint32_t t)
  	}
  	piano_rsc_wr32(irq_clr_off, bit);
  	const uint32_t ie = piano_rsc_rd32(irq_en_off);
@@ -259,7 +272,7 @@ index 7b79bd8d4..51dba857e 100644
  }
 
  /*
-@@ -4358,12 +4459,29 @@ piano_rpmh_write(uint32_t state __unused, uint32_t addr __unused, uint32_t data
+@@ -4358,12 +4463,29 @@ piano_rpmh_write(uint32_t state __unused, uint32_t addr __unused, uint32_t data
  	return KERN_FAILURE;
  }
 

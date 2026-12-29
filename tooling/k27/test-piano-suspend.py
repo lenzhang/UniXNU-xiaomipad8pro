@@ -66,6 +66,8 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
      'late-reap'),
     ('the late completion recorded at the proxy floor', PM,
      'p->count != 0u ? p->cmds[c].data :', '', 'proxy-late-kernel'),
+    ('a later WAKE ignored at late completion', PM, 'state == PIANO_RPMH_STATE_WAKE) {',
+     'false) {', 'late-explicit-wake'),
     ('the late completion IRQ not drained', PM, 'piano_rsc_wr32(irq_clr_off, bit);', '(void)irq_clr_off;', 'late-irq'),
     ('an active TCS checked for STATUS and CMD_ENABLE only', PM,
      '\tif (!piano_rpmh_active_tcs_idle_irqs_off()) {\n\t\tpiano_rpmh_flush_busy++;',
