@@ -316,6 +316,20 @@ struct StaSaQuery {
 constexpr uint32_t kSaQuerySlotBytes = 128;      // the SA Query DMA frame slot (44 bytes used)
 constexpr uint32_t kStaRobustNormBytes = 128;   // the normalized protected frame's bound (a deauthentication or an SA Query is far less)
 
+// The access point's group frames under the group key installed. When it changes the key and we miss the handshake, none
+// decrypts any more: the association ends after kGroupMissedFrames over kGroupMissedMs with not one read between them. An
+// access point that keeps a group key for each VLAN sends us frames we never could read, between ones we do: `others` counts
+// those, and as many of them mean that missed frames say nothing here. As that takes time to see, one end by this rule holds
+// the next one off for kGroupHoldOffMs, so that such a network is not left again and again. The three numbers are ours, not
+// measured ones.
+constexpr uint32_t kGroupMissedFrames = 16, kGroupMissedMs = 5000, kGroupHoldOffMs = 600000;
+
+struct StaGroupWatch {
+  bool keyed = false, read = false, said = false;   // a key is installed; it has read a frame
+  uint32_t missed = 0, others = 0;                  // since the last one read; followed by one read
+  uint64_t since = 0;
+};
+
 struct Sta {
   StaOptions options;
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
@@ -339,6 +353,8 @@ struct Sta {
   SaeRelay sae;
   StaPmf pmf;                           // the IGTK of this PMF association (the receive rule below), the owner fills it
   uint32_t pmfDrops = 0;                // the ends of the association refused by the receive rule (the log's)
+  StaGroupWatch group;
+  uint64_t groupLostAt = 0;   // hold off another group loss across rejoins
   StaSaQuery saq;                       // wifi-sa-query: the association's management PN and its SA Query answer
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
@@ -1017,6 +1033,7 @@ inline void resetJoin(Sta &s)
   s.teardownWait = 0;
   saeRelayReset(s.sae);   // wifi-sae: the candidate's exchange is over with the join that carried it (its counters stay)
   s.saq = StaSaQuery{};
+  s.group = StaGroupWatch{};
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -1131,7 +1148,9 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool bssidGiven = s.bssidGiven;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
+  const uint64_t groupLostAt = s.groupLostAt;
   renew(s);
+  s.groupLostAt = groupLostAt;
   s.note = note;
   s.report = report;
   s.ctx = ctx;
@@ -1718,6 +1737,42 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   default:
     return false;
   }
+}
+
+// Only a confirmed GTK installation starts a new watch. IGTK protects management traffic separately.
+inline void staGroupKeyInstalled(Sta &s)
+{
+  const uint32_t others = s.group.others;
+  s.group = StaGroupWatch{};
+  s.group.keyed = true;
+  if (others >= kGroupMissedFrames) s.group.others = others;
+}
+
+// What a turn of the data path saw of the access point's group frames: how many decrypted, how many did not and the key index
+// the last of those names.
+inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyIndex, uint64_t nowMs)
+{
+  StaGroupWatch &g = s.group;
+  if (s.step != kStaAssociated || !s.authorized || !g.keyed) return;
+  if (read) {
+    g.others += g.missed + missed;
+    g.missed = 0;
+    g.read = true;
+    return;
+  }
+  if (!missed) return;
+  if (!g.missed) g.since = nowMs;
+  g.missed += missed;
+  if (!g.said) {
+    g.said = true;
+    stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+  }
+  if (!g.read || g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+      (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+    return;
+  s.groupLostAt = nowMs;
+  stadetail::say(s, kStaRepGroupLost, g.missed, uint32_t(nowMs - g.since));
+  staConnectionLost(s, kStaDiscGroupKey, kDot11ReasonGroupKeyTimeout, nowMs);
 }
 
 // One turn: the step's own progress, its deadline, the next command into the outbox. Returns the step.

@@ -2329,6 +2329,128 @@ static int saqTurn(Model &m, StaSaQueryFlight &fl, std::vector<uint8_t> &slot, S
                         [&](const uint8_t *f, uint32_t length, uint32_t id) { return ring.send(f, length, id); }, scanning);
 }
 
+struct GroupRig {
+  Model m;
+  Sta &s = m.sta;
+  uint64_t &now = m.now;
+
+  explicit GroupRig(uint8_t akm = kRsnAkmSae)
+  {
+    StaOptions o = saqOptions();
+    o.holdMs = 1200000;
+    joinSaeAssociated(m, o);
+    s.akm = akm;
+    s.saeActive = akm == kRsnAkmSae;
+  }
+  bool stays() const { return staLinkLive(s); }
+  void run(uint32_t ms) { now += ms; staRun(s, now); }
+  unsigned count(uint32_t report, uint32_t detail) const
+  {
+    unsigned n = 0;
+    for (const auto &r : m.reports)
+      if (std::get<0>(r) == report && std::get<1>(r) == detail) ++n;
+    return n;
+  }
+};
+// `count` group frames of the access point's that do not decrypt, one every `everyMs`.
+static void missGroup(GroupRig &r, uint32_t count, uint32_t everyMs)
+{
+  for (uint32_t i = 0; i < count && r.stays(); ++i) {
+    r.run(everyMs);
+    staGroupFrames(r.s, 0, 1, 2, r.now);
+  }
+}
+
+static void testStaleGroupKey()
+{
+  // the group key changed without us: the end after 5 s and 16 frames, not before either, with or without frame protection
+  for (const uint8_t akm : {uint8_t(kRsnAkmSae), uint8_t(kRsnAkmPsk)}) {
+    GroupRig r(akm);
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 3, 0, 0, r.now);
+    missGroup(r, 50, 100);
+    CHECK(r.stays());
+    missGroup(r, 1, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey && r.s.disconnectReason == kDot11ReasonGroupKeyTimeout);
+    r.run(10);
+    CHECK(r.s.deauthSent && (r.s.env.frame[kStaFrameDeauth].va[1] == kDot11FcProtectedBit) == (akm == kRsnAkmSae));
+    CHECK(r.count(kStaRepGroupMissed, 2) == 1 && r.count(kStaRepGroupLost, 51) == 1);
+    GroupRig few(akm);
+    staGroupKeyInstalled(few.s);
+    staGroupFrames(few.s, 3, 0, 0, few.now);
+    missGroup(few, 15, 1000);
+    CHECK(few.stays());
+    few.run(60000);   // no frame at all, as while dozing, scanning or on AWDL's channel, says nothing
+    CHECK(few.stays());
+    missGroup(few, 1, 10);
+    CHECK(!few.stays());
+  }
+  // the frames before the group key is installed, and under a key that has read nothing yet
+  {
+    GroupRig r;
+    missGroup(r, 200, 100);
+    CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
+    staGroupKeyInstalled(r.s);
+    missGroup(r, 200, 100);
+    CHECK(r.stays());
+  }
+  // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
+  {
+    GroupRig r;
+    for (int hour = 0; hour < 24; ++hour) {
+      staGroupKeyInstalled(r.s);
+      staGroupFrames(r.s, 1, 0, 0, r.now);
+      missGroup(r, 45, 100);
+      CHECK(r.stays());
+    }
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 60, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey);
+  }
+  // forged frames beside the real ones, or another VLAN's: one read between them, in the same turn too, starts the count again
+  {
+    GroupRig r;
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 15, 1000);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 15, 1000);
+    staGroupFrames(r.s, 1, 1, 2, r.now);
+    CHECK(r.stays());
+    // by now it is plain that this access point sends frames we never could read: they end nothing any more, nor after a
+    // change of the key
+    missGroup(r, 500, 100);
+    CHECK(r.stays());
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 500, 100);
+    CHECK(r.stays());
+  }
+  // one end holds the next one off for ten minutes, over the rejoin
+  {
+    GroupRig r;
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 60, 100);
+    CHECK(!r.stays());
+    const StaEnv env = r.s.env;
+    const StaOptions options = r.s.options;
+    staBegin(r.s, options, env, r.now);
+    r.s.assocAnswered = true;
+    r.s.assocStatus = kDot11StatusSuccess;
+    r.s.rsn = r.s.vdevUp = r.s.authorized = true;
+    stadetail::enter(r.s, kStaAssociated, r.now, options.holdMs);
+    staGroupKeyInstalled(r.s);
+    staGroupFrames(r.s, 1, 0, 0, r.now);
+    missGroup(r, 590, 1000);
+    CHECK(r.stays());
+    missGroup(r, 20, 1000);
+    CHECK(r.s.disconnect == kStaDiscGroupKey);
+  }
+}
+
+
 static void testSaQueryProbe()
 {
   Model m;
@@ -2522,6 +2644,7 @@ int main()
   testSaQueryReceive();
   testSaQueryResponse();
   testSaQueryProbe();
+  testStaleGroupKey();
   testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();
