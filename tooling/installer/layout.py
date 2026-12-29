@@ -18,7 +18,11 @@ MIB = 1024 ** 2
 ALIGN = pad.ALIGN
 KEPT = len(board.PROTECTED)   # the entries before userdata
 ESP_NAME, MACOS_NAME, WINDOWS_NAME, LINUX_NAME, SHARED_NAME = 'esp', 'macos_data', 'windows_data', 'linux_rootfs', 'shared_data'
+WINDOWS_MSR_NAME, WINDOWS_C_NAME, WINDOWS_WINRE_NAME = 'windows_msr', 'windows_c', 'windows_winre'
+WINDOWS_SPLIT_NAMES = (WINDOWS_MSR_NAME, WINDOWS_C_NAME, WINDOWS_WINRE_NAME)
 WINDOWS_TYPE = pad.DATA_TYPE   # Microsoft Basic Data (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7)
+WINDOWS_MSR_TYPE = 'E3C9E316-0B5C-4DB8-817D-F92DF00215AE'
+WINDOWS_WINRE_TYPE = 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC'
 # The boot guard's counters: two 4 KiB slots in the 8 MiB the partition grid gives. The boot menu finds it by this type and name.
 NVRAM_NAME, NVRAM_TYPE, NVRAM_BLOCKS = 'macos_nvram', '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B', ALIGN
 LEGACY_LINUX = 'linux_data'   # of the layouts before the single pool; an installation replaces it with everything else
@@ -36,12 +40,14 @@ LAYOUT_SYSTEMS = {
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 # macOS last: what the others leave is its own. Shared is in every layout: it is the volume all systems open, and an update's programs
 # reach macOS through it (tooling/update/piano-update.sh).
-PARTITIONS = {'android': ('userdata',), 'windows': (WINDOWS_NAME,), 'linux': (LINUX_NAME, LEGACY_LINUX),
+PARTITIONS = {'android': ('userdata',), 'windows': (WINDOWS_NAME, *WINDOWS_SPLIT_NAMES), 'linux': (LINUX_NAME, LEGACY_LINUX),
               'shared': (SHARED_NAME,), 'macos': (MACOS_NAME,)}
 LEAST_GIB = board.LEAST_GIB
 TYPES = {'userdata': pad.USERDATA_TYPE, ESP_NAME: pad.ESP_TYPE, MACOS_NAME: pad.MACOS_DATA_TYPE,
-         WINDOWS_NAME: WINDOWS_TYPE, LINUX_NAME: pad.LINUX_TYPE, LEGACY_LINUX: pad.LINUX_TYPE,
+         WINDOWS_NAME: WINDOWS_TYPE, WINDOWS_MSR_NAME: WINDOWS_MSR_TYPE, WINDOWS_C_NAME: WINDOWS_TYPE,
+         WINDOWS_WINRE_NAME: WINDOWS_WINRE_TYPE, LINUX_NAME: pad.LINUX_TYPE, LEGACY_LINUX: pad.LINUX_TYPE,
          SHARED_NAME: pad.SHARED_TYPE, NVRAM_NAME: NVRAM_TYPE}
+ALSO_TYPES = {WINDOWS_WINRE_NAME: (WINDOWS_TYPE,)}
 CFG = dict(disk=board.DISK)
 
 
@@ -78,7 +84,7 @@ class Table:
         return found[0]
 
     def has(self, name):
-        return any(p.name == name and p.kind == TYPES[name] for p in self.parts)
+        return any(p.name == name and p.kind in (TYPES[name], *ALSO_TYPES.get(name, ())) for p in self.parts)
 
 
 def geometry(sectors, sector, last):
@@ -148,10 +154,18 @@ def validate(table):
     tail = table.parts[KEPT + 1:]
     for part in tail:
         need(part.name in TYPES, f'Unrecognized partition {part.name}')
-        need(part.kind == TYPES[part.name], f'Wrong type for {part.name}')
+        need(part.kind in (TYPES[part.name], *ALSO_TYPES.get(part.name, ())), f'Wrong type for {part.name}')
     names = {p.name for p in tail}
     need(MACOS_NAME not in names or ESP_NAME in names, 'macos_data without an esp')
-    kind = [system for system, name in (('windows', WINDOWS_NAME), ('linux', LINUX_NAME), ('macos', MACOS_NAME)) if name in names]
+    win_split = names & set(WINDOWS_SPLIT_NAMES)
+    has_windows = False
+    if WINDOWS_NAME in names or win_split:
+        need((WINDOWS_NAME in names) != bool(win_split) and
+             (not win_split or {WINDOWS_MSR_NAME, WINDOWS_C_NAME} <= win_split),
+             'Incomplete or conflicting Windows partitions')
+        has_windows = True
+    kind = [system for system, present in (('windows', has_windows), ('linux', LINUX_NAME in names),
+                                           ('macos', MACOS_NAME in names)) if present]
     return '-'.join(kind) or 'stock'
 
 

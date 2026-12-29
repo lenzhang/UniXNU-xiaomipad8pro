@@ -92,7 +92,7 @@ pgrep() {
 }
 launchctl() { [[ $* == 'print gui/501' ]]; }
 ioreg() { echo IOConsoleUsers; }
-csreq() { [[ $1 == -r- && $2 == -b ]] && printf '\x00\x01\xa2\xff' > "$3"; }
+csreq() { [[ $1 == -r- && $2 == -b ]] && cat >/dev/null && printf '\x00\x01\xa2\xff' > "$3"; }
 kill() { printf '%s\n' "$*" >> "$FIXTURE_EVENTS"; }
 sqlite3() { command "$FIXTURE_SQLITE" -init /dev/null "$@"; }
 """)

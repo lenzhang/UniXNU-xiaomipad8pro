@@ -14,6 +14,7 @@ import tablet_files
 from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
 from tooling.adt import boot_args
 import disks
+import layout
 import menu_config
 
 NEW = dict(version='0.3.0')
@@ -27,7 +28,10 @@ class Transactions(Case):
         esp = t.files()
         expected = {'macos_nvram'}
         if 'windows' in layout:
-            expected.add('windows_data')
+            if {'windows_msr', 'windows_c'} <= set(t.parts):
+                expected |= {'windows_msr', 'windows_c'} | ({'windows_winre'} & set(t.parts))
+            else:
+                expected.add('windows_data')
         if 'linux' in layout:
             expected.add('linux_rootfs')
         self.assertEqual(set(t.parts) - {p[1] for p in tablet.board.PROTECTED} - {'userdata', 'esp', 'macos_data', 'shared_data'},
@@ -42,7 +46,8 @@ class Transactions(Case):
         for entry in menu.values():
             for key in ('path', 'initrd'):
                 if key in entry:
-                    self.assertIn('EFI/UniXNU/' + entry[key], esp)
+                    rel = entry[key].lstrip('/') if entry[key].startswith('/') else 'EFI/UniXNU/' + entry[key]
+                    self.assertIn(rel, esp)
         self.assertEqual('android' in menu, 'android' in layout)
         # The kernel is told of the volumes that are on the disk, and the disk of this ESP.
         disk = json.loads(esp[tablet.SCAN + '/disk.json'])
@@ -189,6 +194,98 @@ class Transactions(Case):
             self.assertIn(mine, esp[tablet.MENU].decode())
             self.assertIn('kt_fixed_zones=99', esp[tablet.MENU].decode())
         self.cuts(prepare, lambda t: self.app(t, 'reinstall-macos'), check, every=3)
+
+    def test_installed_windows_partitions_survive_reinstall_and_update(self):
+        win_entry = ('[[entry]]\nid = "windows"\ntitle = "Windows 11"\ntype = "efi"\n'
+                     'path = "/EFI/Microsoft/Boot/bootmgfw.efi"\n')
+        t = self.installed('android-windows-linux-macos')
+        old = tablet.parse(disks.report(t.disk))
+        win = old.part('windows_data')
+        msr_blocks = 16 * 1024 * 1024 // 4096
+        winre_blocks = 496 * 1024 * 1024 // 4096
+        c_blocks = (win.last - win.first + 1) - msr_blocks - winre_blocks
+        split_parts = []
+        for p in old.parts:
+            if p.name != 'windows_data':
+                split_parts.append(p)
+                continue
+            msr = layout.made(old, 0, win.first, msr_blocks, layout.WINDOWS_MSR_NAME)
+            c_part = layout.made(old, 0, msr.last + 1, c_blocks, layout.WINDOWS_C_NAME)
+            winre = layout.made(old, 0, c_part.last + 1, winre_blocks, layout.WINDOWS_WINRE_NAME)
+            split_parts.extend([msr, c_part, winre])
+        split = layout.replace(old, parts=[layout.replace(p, number=i) for i, p in enumerate(split_parts, 1)])
+        disks.Gpt(t.disk).sgdisk(*tablet.commands(old, split)[1:-1])
+        t.table = None
+        t.sysfs()
+
+        t.data('userdata').write_bytes(b'photos')
+        t.data('windows_msr').write_bytes(b'msr-reserved')
+        t.data('windows_c').write_bytes(b'ntfs-windows-11')
+        t.data('windows_winre').write_bytes(b'winre-wim')
+        t.data('linux_rootfs').write_bytes(b'ubuntu')
+        esp_dir = t.data('esp')
+        (esp_dir / 'EFI/Microsoft/Boot').mkdir(parents=True)
+        (esp_dir / 'EFI/Microsoft/Boot/bootmgfw.efi').write_bytes(b'bootmgfw')
+        (esp_dir / tablet.MENU).write_text((esp_dir / tablet.MENU).read_text() + win_entry)
+        before_parts = t.parts
+        before_id = t.files()[identity.FILE]
+
+        reinstall = self.app(t, 'reinstall-macos')
+        reinstall.connect()
+        self.assertEqual(reinstall.installed_layout(), 'android-windows-linux-macos')
+        self.assertIn('reinstall-macos', reinstall.modes())
+        self.assertIn('update', reinstall.modes())
+        reinstall.run()
+
+        esp = self.check(t, 'android-windows-linux-macos')
+        self.assertEqual(t.parts, before_parts)
+        self.assertEqual(t.data('windows_msr').read_bytes(), b'msr-reserved')
+        self.assertEqual(t.data('windows_c').read_bytes(), b'ntfs-windows-11')
+        self.assertEqual(t.data('windows_winre').read_bytes(), b'winre-wim')
+        self.assertEqual(t.data('userdata').read_bytes(), b'photos')
+        self.assertEqual(t.data('linux_rootfs').read_bytes(), b'ubuntu')
+        self.assertEqual(esp['EFI/Microsoft/Boot/bootmgfw.efi'], b'bootmgfw')
+        self.assertEqual(esp[identity.FILE], before_id)
+        self.assertIn('id = "windows"', esp[tablet.MENU].decode())
+
+        self.app(t, 'update', release=Release(t, **NEW)).run()
+        esp = self.check(t, 'android-windows-linux-macos', '0.3.0')
+        self.assertEqual(t.parts, before_parts)
+        self.assertEqual(t.data('windows_msr').read_bytes(), b'msr-reserved')
+        self.assertEqual(t.data('windows_c').read_bytes(), b'ntfs-windows-11')
+        self.assertEqual(t.data('windows_winre').read_bytes(), b'winre-wim')
+        self.assertEqual(esp['EFI/Microsoft/Boot/bootmgfw.efi'], b'bootmgfw')
+        self.assertIn('id = "windows"', esp[tablet.MENU].decode())
+
+    def test_reinstalling_a_computer_installed_macos_adopts_kept_menu(self):
+        extra = '[[entry]]\nid = "ubuntu"\ntitle = "Ubuntu"\ntype = "linux"\npath = "Ubuntu/Image"\n'
+        t = self.installed('android-linux-macos')
+        esp_dir = t.data('esp')
+        (esp_dir / 'EFI/UniXNU/Ubuntu').mkdir()
+        (esp_dir / 'EFI/UniXNU/Ubuntu/Image').write_bytes(b'linux')
+        text = (esp_dir / tablet.MENU).read_text().replace('timeout = 3', 'timeout = 7')
+        entry = menu_config.parse(text)['macos']
+        old_folder = esp_dir / menu_config.macos_folder(text)
+        legacy_folder = esp_dir / 'EFI/UniXNU/Payloads/k273'
+        legacy_folder.mkdir()
+        for name in ('kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'scratch-data.img'):
+            shutil.copyfile(old_folder / name, legacy_folder / name)
+        text = menu_config.set_entry(menu_config.drop_entry(text, 'macos'), dict(
+            id='macos-27.3', title='macOS 27.3', type='xnu', path='Payloads/k273/kernel.macho',
+            initrd='Payloads/k273/scratch-data.img', args=entry['args']))
+        text = menu_config.set_default_system(text + extra, 'macos-27.3')
+        (esp_dir / tablet.MENU).write_text(text)
+        shutil.rmtree(old_folder)
+
+        self.app(t, 'reinstall-macos').run()
+        esp = self.check(t, 'android-linux-macos')
+        final_text = esp[tablet.MENU].decode()
+        parsed = menu_config.parse(final_text)
+        loaded = menu_config.tomllib.loads(final_text)
+        self.assertEqual(loaded['boot']['default'], 'macos')
+        self.assertEqual(loaded['boot']['timeout'], 7)
+        self.assertNotIn('macos-27.3', parsed)
+        self.assertIn('ubuntu', parsed)
 
     def test_update_adds_the_logo_to_an_older_esp(self):
         t = self.installed('android-macos')

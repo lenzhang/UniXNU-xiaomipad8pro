@@ -142,6 +142,56 @@ class Layouts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Protected partition 20'):
             layout.validate(self.table())
 
+    def test_installed_windows_partitions_are_recognised_and_measured(self):
+        planned = self.apply('android-windows-linux-macos')
+        win = planned.part('windows_data')
+        msr_blocks = 16 * layout.MIB // layout.SECTOR
+        winre_blocks = 496 * layout.MIB // layout.SECTOR
+        for with_winre, winre_type in ((False, None), (True, layout.WINDOWS_WINRE_TYPE), (True, layout.WINDOWS_TYPE)):
+            with self.subTest(with_winre=with_winre, winre_type=winre_type):
+                c_blocks = (win.last - win.first + 1) - msr_blocks - (winre_blocks if with_winre else 0)
+                split_parts = []
+                for p in planned.parts:
+                    if p.name != 'windows_data':
+                        split_parts.append(p)
+                        continue
+                    msr = layout.made(planned, 0, win.first, msr_blocks, layout.WINDOWS_MSR_NAME)
+                    c_part = layout.made(planned, 0, msr.last + 1, c_blocks, layout.WINDOWS_C_NAME)
+                    split_parts.extend([msr, c_part])
+                    if with_winre:
+                        winre = layout.replace(layout.made(planned, 0, c_part.last + 1, winre_blocks, layout.WINDOWS_WINRE_NAME),
+                                               kind=winre_type)
+                        split_parts.append(winre)
+                numbered = [layout.replace(p, number=i) for i, p in enumerate(split_parts, 1)]
+                split = layout.replace(planned, parts=numbered)
+                self.assertEqual(layout.validate(split), 'windows-linux-macos')
+                self.assertTrue(split.has(layout.WINDOWS_MSR_NAME) and split.has(layout.WINDOWS_C_NAME))
+                if with_winre:
+                    self.assertTrue(split.has(layout.WINDOWS_WINRE_NAME))
+                self.assertEqual(layout.shares(split, 'android-windows-linux-macos')['windows'], 64)
+                self.assertEqual(layout.with_nvram(split), split)
+                without_nvram = layout.replace(split, parts=split.parts[:-1])
+                self.assertEqual(layout.validate(without_nvram), 'windows-linux-macos')
+                added = layout.with_nvram(without_nvram)
+                self.assertEqual(added.parts[:-1], without_nvram.parts)
+                self.assertTrue(added.has(layout.NVRAM_NAME))
+
+        # Incomplete or conflicting Windows partition combinations are refused.
+        msr_only = [layout.replace(p, name=layout.WINDOWS_MSR_NAME, kind=layout.WINDOWS_MSR_TYPE)
+                    if p.name == 'windows_data' else p for p in planned.parts]
+        c_only = [layout.replace(p, name=layout.WINDOWS_C_NAME, kind=layout.WINDOWS_TYPE)
+                  if p.name == 'windows_data' else p for p in planned.parts]
+        winre_only = [layout.replace(p, name=layout.WINDOWS_WINRE_NAME, kind=layout.WINDOWS_WINRE_TYPE)
+                      if p.name == 'windows_data' else p for p in planned.parts]
+        for bad_parts in (msr_only, c_only, winre_only):
+            with self.assertRaisesRegex(ValueError, 'Incomplete or conflicting Windows partitions'):
+                layout.validate(layout.replace(planned, parts=bad_parts))
+        both = [p for p in planned.parts if p.name != 'macos_nvram']
+        extra_msr = layout.made(planned, len(both) + 1, planned.parts[-1].first, msr_blocks, layout.WINDOWS_MSR_NAME)
+        extra_c = layout.made(planned, len(both) + 2, extra_msr.last + 1, msr_blocks, layout.WINDOWS_C_NAME)
+        with self.assertRaisesRegex(ValueError, 'Incomplete or conflicting Windows partitions'):
+            layout.validate(layout.replace(planned, parts=[*both, extra_msr, extra_c]))
+
     @unittest.skipUnless(shutil.which('sgdisk'), 'no sgdisk on this host')
     def test_the_real_sgdisk_takes_the_commands(self):
         """The host's sgdisk counts an image file in 512-byte sectors: the entries after the protected ones, on a table of their own."""

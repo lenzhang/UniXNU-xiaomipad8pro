@@ -564,14 +564,14 @@ class TabletInstaller(Environment):
         """Before an installation that keeps Android and Linux rewrites the ESP, keep the tablet's identity and the user's menu. An ESP
         without a readable identity is an installation stopped before it wrote the identity back: refused."""
         with self.esp() as root:
-            menu = (root / MENU).read_bytes() if (root / MENU).is_file() else b''
-            data = self.installed_identity(root, menu and menu_config.macos_folder(menu_config.adopt(menu.decode())))
+            menu = menu_config.adopt((root / MENU).read_bytes().decode()) if (root / MENU).is_file() else ''
+            data = self.installed_identity(root, menu and menu_config.macos_folder(menu))
         need(data is not None, 'The EFI volume holds no readable identity of this tablet, which a reinstallation of macOS keeps; nothing was '
              'written. Choose install')
         self.adopt_identity(data, True)
         if menu:
             (self.work / 'kept').mkdir(exist_ok=True)
-            (self.work / 'kept/unixnu.toml').write_bytes(menu)
+            (self.work / 'kept/unixnu.toml').write_bytes(menu.encode())
 
     def adopt_identity(self, data, new_data):
         """Keep the installed identity DATA; NEW_DATA: macOS gets a new Data volume with it."""

@@ -114,7 +114,8 @@ class Tablet:
             (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
             (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
             store = self.data(name)
-            if name in ('userdata', 'macos_data', 'windows_data', 'linux_rootfs', 'metadata') and not store.exists():
+            if name in ('userdata', 'macos_data', 'windows_data', 'windows_msr', 'windows_c', 'windows_winre',
+                        'linux_rootfs', 'metadata') and not store.exists():
                 with store.open('wb') as stream:
                     stream.truncate(8 << 20)
             if name == 'macos_nvram' and not store.exists():
