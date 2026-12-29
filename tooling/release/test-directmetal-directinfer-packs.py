@@ -16,6 +16,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 PACK = HERE / 'pack-enhancement-packs.py'
 REPO = HERE.parents[1]
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 BUNDLE = 'NativeAdrenoMetal6.bundle'
 HOME = b'/home/' + b'packbuilder/'
 
@@ -132,14 +133,14 @@ class Packs(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('PIANO_PACKS_DIR'), 'requires cached packs and codesign')
     def test_pipeline_and_release_stager_use_the_same_packs(self):
         out = self.root / 'stage'
-        subprocess.run(['bash', 'tooling/pipeline/bundle.sh', out], cwd=REPO, check=True)
+        subprocess.run(['bash', 'tooling/pipeline/bundle.sh', out], cwd=REPO, env=GIT_ENV, check=True)
         bench = out / 'piano-direct-metal'
         for folder in (out, bench):
             subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=folder, check=True, stdout=subprocess.DEVNULL)
         stage = runpy.run_path(str(HERE / 'stage-step36p16.py'))
         stage['pinned_metal'](out, bench)
         commit, _, direct = stage['staged_producer'](out)
-        self.assertEqual(commit, subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip())
+        self.assertEqual(commit, subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, env=GIT_ENV, text=True).strip())
         self.assertEqual(direct, stage['digest'](bench / 'libpiano_a830_direct.dylib'))
         plugin = out / 'pure-direct' / stage['BUNDLE']
         stage['verify'](plugin, '--deep')
