@@ -1123,18 +1123,18 @@ template <typename F> bool waitUntil(uint32_t ms, F done, bool interruptible = t
 // ---- the bring-up ----
 // The firmware comes from the device's own firmware partition ("modem:", modem_a then modem_b, read in place through
 // PianoAdspFirmware's reader: image/cdsp_dtb.mdt + .bNN, image/cdsp.mdt + .bNN; never a blob in the repo).
-int openPair(Image &dtb, Image &dsp, char *path, size_t size) {
-    snprintf(path, size, "modem:cdsp_dtb");
+int openPair(Image &dtb, Image &dsp, const char *&path) {
+    path = "modem:cdsp_dtb";
     int rc = openImage(dtb, path);
     if (rc) return rc;
-    snprintf(path, size, "modem:cdsp");
+    path = "modem:cdsp";
     if ((rc = openImage(dsp, path))) release(dtb);
     return rc;
 }
-int openFirmware(Image &dtb, Image &dsp, char *path, size_t size) {
+int openFirmware(Image &dtb, Image &dsp, const char *&path) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
     for (unsigned i = 0;; ++i) {
-        const int rc = openPair(dtb, dsp, path, size);
+        const int rc = openPair(dtb, dsp, path);
         if (!rc) return 0;
         if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;
         if (i == sizeof pauses / sizeof pauses[0]) return rc;
@@ -1216,11 +1216,11 @@ bool bringUp(bool firstBoot) {
             return false;
         }
     }
-    char path[80];
+    const char *path = nullptr;
     PianoCdspImage images[2];
     piano_cdsp_images(images);
     if (!begin(PIANO_CDSP_FIRMWARE, "modem_a (else modem_b) image/ through NativeUfs, read only")) return false;
-    int rc = openFirmware(gDtbImage, gDspImage, path, sizeof path);
+    int rc = openFirmware(gDtbImage, gDspImage, path);
     if (rc == -88) return false;  // a stop during the retries
     if (rc) {note("fw: ", path); fail(PIANO_CDSP_FIRMWARE, rc); return false;}
     say("firmware: %s (%u KiB, %u segments; DTB image %u segments)", path, (uint32_t)(gDspImage.size >> 10), gDspImage.mdt.count,
