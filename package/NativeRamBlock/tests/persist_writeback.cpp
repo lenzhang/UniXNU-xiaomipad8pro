@@ -152,7 +152,8 @@ static void readLogicalPage (const FakeSeed &seed, const persist::Overlay &ov, c
   if (ov.has (pageIndex)) {
     assert (dev.read (persist::pageBlock (ov.pages, pageIndex), 1, out));
   } else {
-    memcpy (out, seed.find (pageIndex), 4096);
+    if (ov.selfContained) memset (out, 0, 4096);
+    else memcpy (out, seed.find (pageIndex), 4096);
   }
 }
 
@@ -180,12 +181,18 @@ static void testResetAtEveryCommandKeepsWhatAFlushCompleted ()
     DirectWriteState state;
     uint8_t snapshot[4096];
     batch.configure (dirty.data (), persist::bitmapBlocks (kPages), 0);
-    assert (ov.open (fua, kPages, seedHash, false, bits.data ()) == persist::Open::Fresh);
+    // Alternate legacy seed and bound system store through exactly the same publication machinery.
+    const bool system = run & 1;
+    const uint64_t bind = system ? 37713919 : 0;   // layout_pad2, installed pool window
+    const auto policy = system ? persist::OpenPolicy::System : persist::OpenPolicy::Normal;
+    if (system) persist::encodeHeader (dev.nand.data (), kPages, seedHash, 1, persist::kSystem | persist::kSelfContained, 0, bind);
+    assert (ov.open (fua, kPages, seedHash, false, bits.data (), false, 0, bind, bind, policy) ==
+            (system ? persist::Open::Resumed : persist::Open::Fresh));
 
     // What each page may read after a reset: its value at the last completed flush, or one written since.
     std::vector<uint8_t> flushed (kPages), current (kPages);
     std::vector<std::vector<uint8_t>> since (kPages);
-    for (uint64_t i = 0; i < kPages; ++i) flushed[i] = current[i] = seed.find (i)[0];
+    for (uint64_t i = 0; i < kPages; ++i) flushed[i] = current[i] = system ? 0 : seed.find (i)[0];
     struct Point {
       VolatileCacheDevice dev;
       std::vector<uint8_t> flushed;
@@ -233,7 +240,9 @@ static void testResetAtEveryCommandKeepsWhatAFlushCompleted ()
         FuaOps reopenedOps { crashed };
         std::vector<uint8_t> rbits (bits.size (), 0);
         persist::Overlay reopened;
-        assert (reopened.open (reopenedOps, kPages, seedHash, false, rbits.data ()) == persist::Open::Resumed);
+        assert (reopened.open (reopenedOps, kPages, seedHash, false, rbits.data (), false, 0, bind, bind, policy) ==
+                persist::Open::Resumed);
+        assert (reopened.system == system && reopened.boundLba == bind);
         for (uint64_t i = 0; i < kPages; ++i) {
           uint8_t page[4096];
           readLogicalPage (seed, reopened, crashed, i, page);

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/PersistOverlay.h
+// leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #pragma once
 // Persistent overlay over a seeded sparse disk. The seed (the packed RAM disk the loader provides) stays the immutable base; the
 // pages a running system changes are stored in a window of 4096-byte blocks on some other medium and put back on the next boot.
