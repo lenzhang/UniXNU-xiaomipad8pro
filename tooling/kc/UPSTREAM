@@ -87,3 +87,7 @@ yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2
   tools/build-support/kc/kc-build.py and tests/collection/test_native_uuid.py
   Native UUID generation in kc_prelink.py, installed by kc-build.py after kmod placement.
   Tests in tests/test_native_uuid.py use synthetic Piano Mach-O inputs.
+
+yzddmr6/onepluspad-2pro-macos pull request 858 at 490580ff615646c17072fccf57d9bae7520f336d (BSD-2-Clause-Patent)
+  added com.apple.iokit.IOUserEthernet to kernel/config/desktop-kc-keep.txt: vmnet, the network of a virtual machine
+  (tooling/native/piano-vm), makes its interface with it. kc-keep.txt takes it.

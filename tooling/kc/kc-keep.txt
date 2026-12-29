@@ -35,3 +35,4 @@ com.apple.driver.AppleHIDKeyboard
 com.apple.driver.AppleActuatorDriver
 com.apple.driver.AppleBluetoothMultitouch
 com.apple.UVCService
+com.apple.iokit.IOUserEthernet
