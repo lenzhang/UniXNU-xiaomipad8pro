@@ -1,1 +1,0 @@
-census 1 device <ExampleDevice>

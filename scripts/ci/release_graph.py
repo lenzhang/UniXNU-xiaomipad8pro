@@ -37,7 +37,7 @@ def group(path):
     # lives in one product's subtree. Check it before choosing a path group.
     if re.search(r'\.(?:h|hh|hpp|hxx|inc|inl|ipp|tpp|def)(?:\.in)?$', path, re.I):
         return 'inputs'
-    if path.startswith(('tooling/metal/', 'tooling/userland/', 'tooling/native/', 'userspace/', 'userland/')):
+    if path.startswith(('tooling/benchmarks/', 'tooling/userland/', 'tooling/native/', 'userspace/', 'userland/')):
         return 'desktop'
     if path.startswith(('tooling/persist/', 'tooling/release/', 'tooling/pool/')):
         return 'pair'

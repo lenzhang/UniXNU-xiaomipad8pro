@@ -56,9 +56,9 @@ DAILY = '''echo kernel >> "$BUILT"
 mkdir -p "$K27_BUILD_ROOT"; cp patches/k27/one.patch "$K27_BUILD_ROOT/kernel"; echo '{}' > "$K27_BUILD_ROOT/kernel.build-record.json"
 echo "$K27_BUILD_ROOT/kernel"
 '''
-BUNDLE = '''grep -q broken tooling/metal/shader.txt && { echo 'Error: shader'; exit 1; }
-echo bundle >> "$BUILT"; cp tooling/metal/shader.txt "$1/"
-(cd "$1" && shasum -a 256 shader.txt > SHA256SUMS); git rev-parse HEAD > "$1/SOURCE_COMMIT.txt"
+BUNDLE = '''grep -q broken feeds.toml && { echo 'Error: shader'; exit 1; }
+echo bundle >> "$BUILT"; cp feeds.toml "$1/"
+(cd "$1" && shasum -a 256 feeds.toml > SHA256SUMS); git rev-parse HEAD > "$1/SOURCE_COMMIT.txt"
 '''
 
 
@@ -86,7 +86,7 @@ class Scratch(unittest.TestCase):
                  'tooling/k27/build-native-image.sh': IMAGE, 'tooling/k27/render-native-kexts.py': '',
                  'tooling/k27/check-native-kexts.py': '', 'configs/k27-native-kexts.txt': 'PianoOne\nPianoTwo\n',
                  'tooling/kernel/daily-kernel.sh': DAILY, 'patches/k27/one.patch': 'k1\n',
-                 'tooling/metal/shader.txt': 's1\n', 'tooling/pipeline/bundle.sh': BUNDLE, 'tooling/thing/test-thing.sh': '! grep -q broken tooling/thing/tool.sh\n',
+                 'feeds.toml': 's1\n', 'tooling/pipeline/bundle.sh': BUNDLE, 'tooling/thing/test-thing.sh': '! grep -q broken tooling/thing/tool.sh\n',
                  'tooling/thing/tool.sh': 'ok\n', 'docs/a.md': 'one\n', '.gitignore': '/out/\n', 'CHANGELOG.md': '# Log\n\n## [1.0]\n\n- old\n'}
         for name in ('PianoOne', 'PianoTwo'):
             script = 'piano-' + name[5:].lower()
@@ -232,7 +232,7 @@ class Build(Scratch):
             return {'natives': 2}
 
         def kit(site, ready, pad, logs):
-            return {'stage_sums_sha256': pipelib.sha256(ready / 'userland/shader.txt'), 'path': f'tree/out/{pad}'}
+            return {'stage_sums_sha256': pipelib.sha256(ready / 'userland/feeds.toml'), 'path': f'tree/out/{pad}'}
         for target, name, stand_in in ((builds, 'pack_collection', pack), (builds, 'kernel_uuid', lambda path: path.read_text().strip()),
                                        (self.build, 'make_kit', kit)):
             patch = mock.patch.object(target, name, stand_in)
@@ -269,12 +269,12 @@ class Build(Scratch):
         _, kext, built = self.make()
         self.assertEqual((built, kext['changed']), (['PianoTwo'], ['collection']), 'a kext change never builds the kernel')
         self.assertEqual(kext['previous'], first['commit'][:9])
-        self.commit({'tooling/metal/shader.txt': 's2\n'})
+        self.commit({'feeds.toml': 's2\n'})
         _, userland, built = self.make()
         self.assertEqual((built, userland['changed']), (['bundle'], ['userland']))
         self.commit({'package/PianoA830/Gpu.cpp': 'code\n'})
         self.assertEqual(self.make()[2], [], "the GPU driver's code is not the userland's")
-        self.commit({'package/PianoA830/Abi.h': 'abi\n'})
+        self.commit({'package/PianoA830/adreno830/NativeAdrenoABI.h': 'abi\n'})
         self.assertEqual(self.make()[2], ['bundle'], 'its headers are')
         self.commit({'docs/a.md': 'two\n'})
         _, doc, built = self.make()
@@ -329,11 +329,11 @@ class Build(Scratch):
         self.assertEqual(self.git('-C', str(folder / 'tree'), 'rev-parse', 'HEAD'), manifest['commit'])
 
     def test_a_red_build_is_not_ready(self):
-        self.commit({'tooling/metal/shader.txt': 'broken\n'})
+        self.commit({'feeds.toml': 'broken\n'})
         code, manifest, _ = self.make()
         self.assertEqual((code, manifest), (1, None))
         self.assertIn('GPU userland: exit 1: Error: shader', next(self.site.ready.glob('*/FAILED')).read_text())
-        self.commit({'tooling/metal/shader.txt': 's3\n'})
+        self.commit({'feeds.toml': 's3\n'})
         self.assertEqual(self.make()[0], 0)
 
     def test_watch_builds_the_newest_tip(self):

@@ -1,4 +1,0 @@
-census 7 call render drawSample: <LayerA>
-census 5 call render drawSample: <LayerC>
-census 2 call render clearSample <LayerD>
-census 1 call futureEncoder drawSample: <FutureA>

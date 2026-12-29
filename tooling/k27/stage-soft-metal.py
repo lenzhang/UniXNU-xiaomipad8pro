@@ -10,7 +10,7 @@
                         [--file SOURCE:DEST]... [BUNDLE]
 
 Any Metal plugin bundle: tooling/k27/build-native-image.sh also stages the A830 GPU path's NativeAdrenoMetal.bundle with it
-(tooling/metal/build-turnip-a830.sh, --out out/turnip-a830/stage).
+(tooling/pipeline/bundle.sh out/directmetal, --out out/directmetal/stage).
 --file copies a file of this Mac to DEST on the Data volume (relative to its root: private/var/ngpu/debug/tu-debug is
 /private/var/ngpu/debug/tu-debug), mode 644 and owner 99 as the bundle's, its directories made as needed.
 

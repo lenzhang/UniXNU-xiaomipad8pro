@@ -1,4 +1,0 @@
-gap	selector	translator	translator_ref	direct	direct_ref	note	protocol
-GAP	drawSample:	yes	-	no	-	missing	MTLRenderCommandEncoder
-	presentSample	yes	-	yes	-	shared	MTLDevice
-direct-only	submitSample	no	-	yes	-	available	MTLCommandQueue

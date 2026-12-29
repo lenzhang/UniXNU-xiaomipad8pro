@@ -24,10 +24,10 @@ KEXT_DEPENDS = {
 }
 CODELESS_KEXTS = ('PianoUsbHostStack', 'PianoUsbHostStackA2')
 _UNSET = object()
-BUNDLE_INPUTS = ('tooling/metal', 'tooling/pipeline/bundle.sh', 'package/PianoA830/kits', 'package/NativeSoftMetal', 'package/include',
-                 'tooling/k27/plugin-name.py', 'tooling/k27/check-gpu-abi-match.py', 'tooling/k27/probe.sh',
-                 'tooling/kernel/build-kernel.py')
-BUNDLE_HEADERS = ('package/PianoA830', 'package/NativeGopDisplay')      # it reads the drivers' headers, not their code
+BUNDLE_INPUTS = ('feeds.toml', 'tooling/build/fetch-enhancement-packs.py', 'tooling/build/support/guard.py',
+                 'tooling/build/check-bundle-paths.py', 'tooling/update/package.py', 'scripts/ci/privacy-scan.py',
+                 'firmware/known-sets', 'tooling/pipeline/bundle.sh', 'tooling/k27/plugin-name.py',
+                 'package/PianoA830/adreno830/NativeAdrenoABI.h')
 KEXT_INPUTS = ('package/', 'tooling/k27/', 'tooling/kc/', 'configs/k27-native-kexts.txt', 'data/', 'firmware/', *KERNEL_INPUTS)
 
 
@@ -360,70 +360,17 @@ def check_native(site, src, logs):
                logs / 'check-native-kexts.log', src, env, 'check-native-kexts')
 
 
-def _matching_ids(repo, commit, roots, suffixes):
-    out = git(repo, 'ls-tree', '-r', '-z', commit, '--', *roots, strip=False)
-    return [line for line in out.split('\0') if line and Path(line.split('\t', 1)[1]).suffix in suffixes]
-
-
-BUNDLE_RUST_FILES = (
-    'tooling/metal/direct-a830/build-air.sh',
-    'tooling/metal/direct-a830/rt/air.rs',
-    'tooling/metal/direct-a830/gfx/air.rs',
-    'tooling/metal/direct-a830/render/air.rs',
-    'tooling/metal/direct-a830/render/GraphicsSpecialization.rs',
-    'tooling/metal/direct-a830/render/graphics-texel-buffer.patch',
-    'tooling/metal/direct-a830/render/standalone-stage.patch',
-    'tooling/metal/c179/bridge-inputs/arm64e-apple-darwin.json',
-    'tooling/metal/c179/direct/NAMLibraryAir.rs',
-)
-BUNDLE_RUST_DIRS = ('tooling/metal/direct-a830/air', 'tooling/metal/translator-rebase/fork',
-                    'tooling/metal/nam-ssbo-range/source/bridge-inputs/patches')
-BUNDLE_MESA_FILES = ('tooling/metal/direct-a830/build.sh', 'tooling/metal/direct-a830/mesa-build.patch',
-                     'tooling/metal/direct-a830/meson.build')
-BUNDLE_MESA_DIRS = ('tooling/metal/direct-a830/mesa-ir3',)
-BUNDLE_DIRECT_FILES = ('tooling/metal/direct-a830/build.sh', 'tooling/metal/direct-a830/build-air.sh',
-                       'tooling/metal/direct-a830/meson.build', 'tooling/metal/turnip-a830/frontend/NativeAdrenoDirectShared.h',
-                       'tooling/metal/translator-rebase/sweep/corpus.py',
-                       'package/PianoA830/adreno830/NativeAdrenoABI.h', 'package/PianoA830/board/PianoGpuInputs.h',
-                       'package/PianoA830/kits/AdrenoPM4/AdrenoPM4.h', 'package/PianoA830/kits/AdrenoPM4/AdrenoPM4.c')
-BUNDLE_DIRECT_DIRS = ('tooling/metal/direct-a830', 'tooling/metal/c179/direct', 'tooling/metal/turnip-a830/frontend',
-                      'package/PianoA830', 'package/NativeGopDisplay', 'package/NativeSoftMetal')
-DIRECT_SUFFIXES = ('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.inc', '.m', '.mm', '.S', '.rs')
-
-
-def bundle_layers(repo, commit, env=None):
-    """The four independently keyed layers of the GPU userland build of COMMIT: their persistent directories are reused
-    while their own inputs are unchanged. A Direct C++ edit moves only `direct`."""
-    options = sorted(f'{k}={v}' for k, v in (env or {}).items())
-    rust = digest_of(*tree_ids(repo, commit, BUNDLE_RUST_FILES),
-                     *_matching_ids(repo, commit, BUNDLE_RUST_DIRS, ('.rs', '.toml', '.lock', '.patch')))[:24]
-    mesa = digest_of(*tree_ids(repo, commit, BUNDLE_MESA_FILES),
-                     *_matching_ids(repo, commit, BUNDLE_MESA_DIRS, ('.patch',)), *options)[:24]
-    shader = digest_of(*_matching_ids(repo, commit, ('tooling/metal/direct-a830',), ('.metal',)))[:24]
-    direct = digest_of(*tree_ids(repo, commit, BUNDLE_DIRECT_FILES),
-                       *_matching_ids(repo, commit, BUNDLE_DIRECT_DIRS, DIRECT_SUFFIXES),
-                       *_matching_ids(repo, commit, ('tooling/metal/c179/direct',), ('.patch',)))[:24]
-    return {'rust': rust, 'mesa': mesa, 'shader': shader, 'direct': direct}
-
-
 def ensure_bundle(site, commit, logs):
-    """The staged GPU userland of COMMIT, kept under its inputs; the four build layers persist under their own keys."""
-    headers = [l for l in git(site.repo, 'ls-tree', '-r', '-z', commit, '--', *BUNDLE_HEADERS, strip=False).split('\0')
-               if l.endswith(('.h', '.inc')) and '/tests/' not in l]
-    key = digest_of(*tree_ids(site.repo, commit, BUNDLE_INPUTS), *headers,
-                    *(f'{k}={v}' for k, v in sorted(site.section('bundle_env').items())))[:24]
+    """Cache the verified GPU userland by feed, ABI and verification inputs."""
+    key = digest_of(*tree_ids(site.repo, commit, BUNDLE_INPUTS))[:24]
     entry = site.cache / 'bundle' / key
     if not (entry / 'SOURCE_COMMIT.txt').is_file():
         say(f'GPU userland {key}: building')
         src = site.tree('bundle', commit)
         remove(entry)
         entry.mkdir(parents=True)
-        layers = bundle_layers(site.repo, commit, site.section('bundle_env'))
-        layer_env = {'PIANO_BUNDLE_LAYERS': str(site.cache / 'bundle-layers'),
-                     'PIANO_LAYER_KEY_RUST': layers['rust'], 'PIANO_LAYER_KEY_MESA': layers['mesa'],
-                     'PIANO_LAYER_KEY_SHADER': layers['shader'], 'PIANO_LAYER_KEY_DIRECT': layers['direct']}
         seconds = run_logged(['bash', 'tooling/pipeline/bundle.sh', entry], logs / 'bundle.log', src,
-                             site.build_env(src, {**site.section('bundle_env', src=src), **layer_env}), 'GPU userland')
+                             site.build_env(src), 'GPU userland')
         say(f'GPU userland {key}: built in {seconds:.0f} s')
     return entry
 

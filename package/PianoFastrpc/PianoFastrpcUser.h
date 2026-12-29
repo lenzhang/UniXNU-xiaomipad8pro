@@ -15,8 +15,7 @@
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
 
-/* The user client's selectors (PianoFastrpcUserClient.cpp's table, indexed by selector). The numbers are the userland's
- * (tooling/native/fastrpc/include/cdsprpc_darwin.h); the host test includes both headers, so a drift does not compile. */
+/* The user client's selectors (PianoFastrpcUserClient.cpp's table, indexed by selector). These numbers are shared with DirectInfer. */
 #define PF_UC_SEL_INVOKE 0u
 #define PF_UC_SEL_ALLOC 1u
 #define PF_UC_SEL_FREE 2u

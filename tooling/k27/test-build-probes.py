@@ -405,24 +405,11 @@ class Case(unittest.TestCase):
         self.assertIn(built, run()[1])
         self.broken_tool(fixture, 'grep', 'piano_s2idle_cancel_window', run)
 
-    def test_turnip_environment(self):
-        """The driver's own variables never reach the build; no failed env or grep keeps them."""
-        fixture = self.fixture()
-        script = 'tooling/metal/build-turnip-a830.sh'
-        body = self.lines(script, 'for v in $(', 'export PATH=')
-        check = 'echo "left:${IR3_SHADER_DEBUG-}${TU_DEBUG-}${MESA_SHADER_CACHE_DIR-}${NIR_DEBUG-}${FD_MESA_DEBUG-}:${MESA_OTHER-}"'
-        env = dict(IR3_SHADER_DEBUG='a', TU_DEBUG='b', MESA_SHADER_CACHE_DIR='c', NIR_DEBUG='d', FD_MESA_DEBUG='two words', MESA_OTHER='kept')
-        for tool in (None, 'grep', 'env'):
-            with self.subTest(broken=tool):
-                undo = fixture.break_tool(tool) if tool else lambda: None
-                self.assertIn('left::kept\n', self.shell(fixture, body, check, **env)[1])
-                undo()
-
     def test_stamps(self):
         """The input lists that decide "nothing changed": a list that could not be made is no stamp."""
         fixture = self.fixture()
         for name in ('src/a/x', 'src/k/x', 'src/tests/x', 'src/piano-gpu-firmware.json', 'seed', 'trust', 'out/turnip-a830/tu-debug-gfx-n',
-                     'out/soft-metal/NativeSoftMetal.bundle/x', 'metal/bundle/x', 'out/wallpaper/x'):
+                     'out/soft-metal/NativeSoftMetal.bundle/x', 'metal/bundle/x', 'metal/pure-direct/bundle/x', 'out/wallpaper/x'):
             fixture.write(name, name)
         names = {'A': 'src/a', 'K': 'src/k', 'B': 'src', 'D': str(fixture.root), 'BASE_SEED': 'seed', 'BASE_TRUST': 'trust',
                  'METAL_OUT': 'metal', 'A830_BUNDLE': 'bundle', 'A830_TU_DEBUG': 'sysmem', 'INPUT_SEED': 'seed', 'INPUT_TRUST': 'trust',
@@ -431,7 +418,7 @@ class Case(unittest.TestCase):
         for script, first, end, broken in (
                 ('tooling/k27/build-native-piano-a830.sh', 'STAMP=$( {', 'if [ "$HT"', (('find', 'src/tests'), ('shasum', 'src/a/x'))),
                 (image, 'STAMP=$( {', end, (('shasum', 'stage-soft-metal.py'), ('find', 'NativeSoftMetal'), ('shasum', 'bundle/x'))),
-                (image, 'find "$METAL_OUT', end, (('shasum', 'stage-soft-metal.py'), ('find', 'metal/bundle'), ('shasum', 'bundle/x'))),
+                (image, 'find "$METAL_OUT', end, (('shasum', 'stage-soft-metal.py'), ('find', 'metal/pure-direct/bundle'), ('shasum', 'bundle/x'))),
                 ('tooling/k27/build-gfx-test-images.sh', 'stamp=$( {', end,
                  (('shasum', 'stage-soft-metal.py'), ('find', 'metal/bundle'), ('shasum', 'bundle/x'), ('shasum', 'still-wallpaper.sh')))):
             body = self.lines(script, first, end)
@@ -664,31 +651,6 @@ class Case(unittest.TestCase):
                 self.stopped(result, 'build-ram-images.py' in fixture.called)
                 self.assertIn('broken on purpose', result[1])
 
-    # F5
-    def test_turnip_abi_version(self):
-        header = 'package/PianoA830/adreno830/NativeAdrenoABI.h'
-        script = 'tooling/metal/build-turnip-a830.sh'
-        fixture = self.fixture(header)
-        real = (REPO / header).read_bytes()
-        env = {'TREE_DIGEST': 'tree', 'TURNIP_MESA_DIR_SHA256': 'tree', 'TURNIP_FRONTEND_DIR_SHA256': 'tree'}
-        for name, path in (('TURNIP_MESA_DIR', 'mesa/meson.build'), ('PIANO_METAL_BRIDGE', 'bridge.a'),
-                           ('TURNIP_FRONTEND_DIR', 'frontend/NativeBridgeMetalFrontend.mm'), ('TURNIP_BIND_HELPER', 'bind.py')):
-            path = Path(fixture.write(f'inputs/{path}', name))
-            env[name] = str(path.parent if name.endswith('_DIR') else path)
-            env.setdefault(f'{name}_SHA256', hashlib.sha256(name.encode()).hexdigest())
-        override = dict(PIANO_A830_ABI=fixture.write('override.h', real), PIANO_A830_ABI_SHA256=hashlib.sha256(real).hexdigest())
-        fixture.write(header, real)
-        for extra in ({}, override):
-            self.passed(fixture.run(script, '--check-inputs', **env, **extra))
-        fixture.write(header, 'enum {};\n')          # the lookup fails: the override must not be compared with itself
-        for extra in ({}, override):
-            with self.subTest(override=bool(extra)):
-                result = fixture.run(script, '--check-inputs', **env, **extra)
-                self.stopped(result, 'Metal inputs verified' in result[1])
-        (fixture.root / header).unlink()             # no checkout header at all: the override is the one version there is
-        self.passed(fixture.run(script, '--check-inputs', **env, **override))
-
-    # F6
     def test_installer_boot_image(self):
         fixture = self.fixture()
         fixture.write('bin-fake/piano-fake-shims', '')
@@ -721,32 +683,6 @@ class Case(unittest.TestCase):
         result, sessions = stage('gpt', None)
         self.passed(result)
         self.assertNotIn('--boot-image', sessions[0])
-
-    # F7
-    def test_relink_release_marker(self):
-        fixture = self.fixture()
-        header = 'package/PianoA830/adreno830/NativeAdrenoABI.h'
-        fixture.write(f'prepared/work/piano/{header}', (REPO / header).read_bytes())
-        fixture.write('prepared/work/frontend/source.mm', '')
-        script = 'tooling/metal/c179/relink-plugin.sh'
-        pins = [line.split('=')[1].strip() for line in (REPO / script).read_text().splitlines() if 'FRONTEND_PIN=' in line]
-        bridge_pin, installed_pin = pins
-
-        def relink(marker, digest):
-            path = fixture.root / 'prepared/release'
-            path.unlink(missing_ok=True)
-            if marker is not None:
-                path.write_text(marker)
-            return fixture.run(script, fixture.root / 'prepared', fixture.root / 'bridge.a', TREE_DIGEST=digest)
-        mismatch = 'FRONTEND_DIR digest mismatch'
-        for marker, pin, other in (('c178\n', bridge_pin, installed_pin), ('c179\n', bridge_pin, installed_pin),
-                                   ('installed-direct\n', installed_pin, bridge_pin)):
-            with self.subTest(marker=marker):   # the marker picks the pin, as before
-                self.assertNotIn(mismatch, relink(marker, pin)[1])
-                self.assertIn(mismatch, relink(marker, other)[1])
-        for marker in (None, '', 'installed-dir'):
-            with self.subTest(marker=marker):
-                self.stopped(relink(marker, bridge_pin), (fixture.root / 'prepared/NativeAdrenoMetal').exists())
 
     def test_platform_options_patch(self):
         """prepare-k27-tree.sh: a patch file git cannot read is not "the patch is not in the tree"."""

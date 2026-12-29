@@ -1,6 +1,0 @@
-# Host migration candidate. Use UPSTREAM_PINS with tooling/upstream/upstream-check.sh.
-# Keep the qualified release pins during tablet qualification.
-translator e9d9337a18e15d795098956750f0f5313d945d08
-translator-fork c1aa0bfd5bd6a870cc925a0b4a748c07e4553403
-adapter bfb49d4e7230e03898a51dea0d51c2ba79e69645
-mesa cecc0e96d7193c72356a31abb0cc589e4fc0415e

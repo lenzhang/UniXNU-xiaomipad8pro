@@ -4,7 +4,7 @@
  * project's (drivers/soc/gpu/tests/gpu-device.cpp).
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "SubmitRig.h"
-#include "../../../../tooling/metal/direct-a830/tiler/DirectStreams.h"   /* what Direct submits; its own test keeps it up to date */
+#include "DirectStreams.h"
 #include <algorithm>
 
 namespace {

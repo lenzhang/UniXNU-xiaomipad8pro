@@ -1,2 +1,0 @@
-census 1 call render drawSample: <App Helper>
-census 1 call render drawSample: <App>

@@ -34,8 +34,7 @@
 #
 # Inputs (this repository's out/ unless set): GFX_KC (out/k27/kc-k27-native.bin, built with PianoA830 linked, e.g.
 # `PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh`), GFX_ADT (out/adt/piano-k27.adt), GFX_FD, GFX_INPUT_SEED
-# (out/inputs/scratch-data.img), GFX_INPUT_TRUST (out/inputs/kernel.macho.trustcache), GFX_BUNDLE (out/turnip-a830/NativeAdrenoMetal6.bundle,
-# tooling/metal/build-turnip-a830.sh; rebuilt here when missing), GFX_EXTRA (added to every image), GFX_RESET (piano-reset-after,
+# (out/inputs/scratch-data.img), GFX_INPUT_TRUST (out/inputs/kernel.macho.trustcache), GFX_BUNDLE (legacy Turnip test fixture with nofbflush), GFX_EXTRA (added to every image), GFX_RESET (piano-reset-after,
 # default 720), GFX_SLEEP (the test sleep, default 240 s; 0 none).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
@@ -45,7 +44,7 @@ ADT=${GFX_ADT:-out/adt/piano-k27.adt}
 FD=${GFX_FD:-out/fd/piano-uefi-A-bundled.fd}
 INPUT_SEED=${GFX_INPUT_SEED:-out/inputs/scratch-data.img}
 INPUT_TRUST=${GFX_INPUT_TRUST:-out/inputs/kernel.macho.trustcache}
-BUNDLE=${GFX_BUNDLE:-out/turnip-a830/NativeAdrenoMetal6.bundle}
+BUNDLE=${GFX_BUNDLE:?these historical Turnip tests require a nofbflush fixture}
 LOG=${GFX_LOG-'process == "WindowServer" OR process == "SecurityAgent" OR process == "loginwindow"'}
 WALLPAPER=${DESK_WALLPAPER:-still}
 case $WALLPAPER in still|video) ;; *) echo "build-gfx-test-images: DESK_WALLPAPER=$WALLPAPER: still or video" >&2; exit 1 ;; esac
@@ -56,9 +55,8 @@ while read -r flag spec; do STILL+=("$flag" "$spec"); done <<< "$files"
 STILL+=(--boot-run "sh /private/var/piano/still-wallpaper.sh")
 for f in "$KC" "$ADT" "$FD" "$INPUT_SEED" "$INPUT_TRUST"; do [ -f "$f" ] || { echo "build-gfx-test-images: $f is missing" >&2; exit 1; }; done
 grep -a -q com.unixnu.driver.PianoA830 "$KC" || { echo "build-gfx-test-images: $KC has no PianoA830" >&2; exit 1; }
-[ -f "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib" ] || tooling/metal/build-turnip-a830.sh > out/k27/build-turnip-a830.log 2>&1
 grep -a -q nofbflush "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib" \
-  || { echo "build-gfx-test-images: $BUNDLE's Turnip has no 0007 (nofbflush): rebuild it (tooling/metal/build-turnip-a830.sh)" >&2; exit 1; }
+  || { echo "build-gfx-test-images: $BUNDLE's Turnip has no 0007 (nofbflush)" >&2; exit 1; }
 BASE="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-input=1 piano-power=1 piano-power-ps=1"
 BASE="$BASE piano-power-period=10 piano-thermal=1 piano-cpufreq=2 piano-keyboard=2 piano-backlight=2 exec-log=1 stderr-log=1"
 BASE="$BASE ${GFX_EXTRA:-}"

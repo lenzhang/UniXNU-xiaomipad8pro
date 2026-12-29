@@ -9,22 +9,17 @@ command -v brew >/dev/null || die 'Install Homebrew and run its shellenv first. 
 xcodebuild -version >/dev/null 2>&1 && xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1 &&
   [ -d "$(xcrun -sdk macosx --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers" ] ||
   die 'Select full Xcode with iOS and macOS platforms, accept its license and run first launch.'
-for tool in clang metal metallib; do
+for tool in clang; do
   xcrun -sdk macosx --find "$tool" >/dev/null 2>&1 ||
-    die "Missing $tool. Install the Metal toolchain in Xcode Components."
+    die "Missing $tool."
 done
 
-export HOMEBREW_MAKE_JOBS=4 JOBS=4 CARGO_BUILD_JOBS=4
+export HOMEBREW_MAKE_JOBS=4 JOBS=4
 prefix=$(brew --prefix)
 missing=()
 for pkg in python@3.15 llvm gnu-sed bison ninja pkgconf coreutils mtools dtc zstd nasm mtoc acpica; do
   [ -d "$prefix/opt/$pkg" ] || missing+=("$pkg")
 done
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-if ! command -v rustup >/dev/null; then
-  missing+=(rustup)
-  export PATH="$prefix/opt/rustup/bin:$PATH"
-fi
 if [ "${#missing[@]}" -gt 0 ]; then
   nice -n 19 brew install "${missing[@]}"
 fi

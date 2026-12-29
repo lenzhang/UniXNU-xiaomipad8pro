@@ -31,8 +31,8 @@ class GraphTests(unittest.TestCase):
             'configs/k27-native-kexts.txt': 'PianoA830\n',
             'package/include/version.h': '#define LEVEL 7\n',
             'package/PianoA830/shared.h': '#include "../include/version.h"\n',
-            'tooling/metal/client.c': '#include "shared.h"\nint main(void) { return LEVEL != 7; }\n',
-            'tooling/metal/test-client.py': '',
+            'tooling/benchmarks/client.c': '#include "shared.h"\nint main(void) { return LEVEL != 7; }\n',
+            'tooling/benchmarks/test-client.py': '',
             'tooling/kc/test-link.py': '',
             'tooling/persist/test-pair.py': '',
             'tooling/kernel/test-source.py': '',
@@ -63,7 +63,7 @@ class GraphTests(unittest.TestCase):
         out = self.root / '.git' / name
         out.mkdir()
         binary = out / 'client'
-        subprocess.run(['cc', '-Ipackage/PianoA830', '-c', 'tooling/metal/client.c', '-o', binary],
+        subprocess.run(['cc', '-Ipackage/PianoA830', '-c', 'tooling/benchmarks/client.c', '-o', binary],
                        check=True, cwd=self.root)
         return graph.digest(binary.read_bytes()), graph.canonical(self.plan())
 
@@ -77,7 +77,7 @@ class GraphTests(unittest.TestCase):
         before, after = json.loads(a[1]), json.loads(b[1])
         for name in ('drivers', 'desktop', 'collection', 'pair'):
             self.assertNotEqual(before['keys'][name], after['keys'][name], name)
-        self.assertIn('tooling/metal/test-client.py', after['selected'])
+        self.assertIn('tooling/benchmarks/test-client.py', after['selected'])
         self.assertIn('tooling/kc/test-link.py', after['selected'])
         self.assertIn('tooling/persist/test-pair.py', after['selected'])
 
@@ -122,8 +122,8 @@ class GraphTests(unittest.TestCase):
             receipts[0][2].write_text('different compiler')
             encode(receipts, reports)
 
-    def test_direct_include_is_a_real_build_input(self):
-        header = 'userspace/direct-metal/DirectCoalesce.inc'
+    def test_benchmark_include_is_a_real_build_input(self):
+        header = 'tooling/benchmarks/shared.inc'
         self.write(header, '#define LEVEL 1\n')
         self.commit()
         old = self.plan()
@@ -134,7 +134,7 @@ class GraphTests(unittest.TestCase):
         self.assertIn(header, new['changed'])
 
     def test_newly_skipped_test_is_not_proof(self):
-        path = 'tooling/metal/test-new.py'
+        path = 'tooling/benchmarks/test-new.py'
         self.write(path, 'assert True\n')
         self.commit()
         plan = graph.plan(self.root, self.base, self.tests + [path], {path: 'INPUT: no local kit'}, [])
@@ -156,15 +156,15 @@ class GraphTests(unittest.TestCase):
         self.assertNotEqual(fresh['keys']['pair'], self.plan()['keys']['pair'])
 
     def test_history_rename_delete_and_revert(self):
-        self.git('mv', 'tooling/metal/client.c', 'tooling/kernel/renamed.c')
+        self.git('mv', 'tooling/benchmarks/client.c', 'tooling/kernel/renamed.c')
         self.commit()
         self.git('rm', 'tooling/kernel/renamed.c')
         self.commit()
         plan = self.plan()
-        self.assertIn('tooling/metal/test-client.py', plan['selected'])
+        self.assertIn('tooling/benchmarks/test-client.py', plan['selected'])
         self.assertIn('tooling/kernel/test-source.py', plan['selected'])
         self.assertIn('tooling/kernel/renamed.c', plan['changed'])
-        self.assertIn('tooling/metal/client.c', plan['removed'])
+        self.assertIn('tooling/benchmarks/client.c', plan['removed'])
 
     def test_orphan_stale_and_suite_owner(self):
         member = 'package/PianoA830/tests/host.cpp'
@@ -193,7 +193,7 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(set(members).intersection(plan['selected']))
 
     def test_skip_only_edit_and_untracked_header(self):
-        path = 'tooling/metal/test-client.py'
+        path = 'tooling/benchmarks/test-client.py'
         self.write('scripts/ci/self-tests.skip', path + ' # INPUT: needs a kit\n')
         self.commit()
         plan = graph.plan(self.root, self.base, self.tests, {path: 'INPUT: needs a kit'}, [])
@@ -220,9 +220,13 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(plan()['unregistered'], [member])
 
     def test_copy_requires_same_bytes_and_unavailable_is_not_a_pass(self):
-        copy, original = next(iter(inventory.COPIES.items()))
-        local = 'userspace/direct-metal/test-bundle-mutations.py'
-        old = next(iter(inventory.OBSOLETE))
+        copy, original = 'tooling/native/copy.cpp', 'tooling/native/original.cpp'
+        old = 'tooling/native/old.cpp'
+        for table, items in ((inventory.COPIES, {copy: original}), (inventory.OBSOLETE, {old: 'retired'})):
+            fixture = patch.dict(table, items)
+            fixture.start()
+            self.addCleanup(fixture.stop)
+        local = 'tooling/native/piano-remote/tests/engine_host.c'
         names = [copy, original, local, old]
         for name in names:
             self.write(name, 'fixture')

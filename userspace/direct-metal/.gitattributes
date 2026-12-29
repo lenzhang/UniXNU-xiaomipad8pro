@@ -1,2 +1,0 @@
-# A unified diff uses a space for blank lines of context.
-*.patch whitespace=-blank-at-eol,-blank-at-eof

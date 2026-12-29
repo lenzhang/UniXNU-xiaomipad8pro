@@ -30,64 +30,14 @@ def tool(path):
 sys.path.insert(0, str(HERE))
 
 
-class BundleLayers(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix='bundle-layers-')
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(os.path.realpath(tmp.name))
-        self.repo = self.root / 'repo'
-        self.repo.mkdir()
-        self.git('init', '-q', '-b', 'main')
-        self.write({
-            'tooling/metal/direct-a830/build.sh': 'revision=cecc0e96d7193c72356a31abb0cc589e4fc0415e\n',
-            'tooling/metal/direct-a830/build-air.sh': '#!/bin/bash\n',
-            'tooling/metal/direct-a830/air/Cargo.toml': '[package]\nname = "air"\n',
-            'tooling/metal/direct-a830/air/air.rs': 'pub fn air() {}\n',
-            'tooling/metal/direct-a830/mesa-build.patch': 'mesa\n',
-            'tooling/metal/direct-a830/mesa-ir3/0001.patch': 'ir3\n',
-            'tooling/metal/direct-a830/meson.build': 'project("mesa")\n',
-            'tooling/metal/direct-a830/kernels/tiled_mipmaps.metal': 'kernel void tile() {}\n',
-            'tooling/metal/direct-a830/engine.cpp': 'int engine;\n',
-            'tooling/metal/c179/direct/DirectCompute.inc': '// direct compute\n',
-            'tooling/metal/c179/direct/NAMLibraryAir.rs': 'pub fn nam() {}\n',
-            'tooling/metal/c179/bridge-inputs/arm64e-apple-darwin.json': '{}\n',
-        })
-        self.commit('base')
-        self.builds = tool('builds.py')
-
-    def write(self, files):
-        for name, text in files.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-
-    def git(self, *args):
-        return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True, text=True, env=ENV).stdout.strip()
-
-    def commit(self, message):
-        self.git('add', '-A')
-        self.git('commit', '-qm', message)
-        return self.git('rev-parse', 'HEAD')
-
-    def edit(self, files, message):
-        self.write(files)
-        return self.commit(message)
-
-    def test_a_direct_source_edit_moves_only_the_direct_layer(self):
-        first = self.builds.bundle_layers(self.repo, self.git('rev-parse', 'HEAD'))
-        second = self.builds.bundle_layers(self.repo, self.edit({'tooling/metal/direct-a830/engine.cpp': 'int engine = 2;\n'}, 'direct'))
-        self.assertNotEqual(first['direct'], second['direct'])
-        self.assertEqual((first['rust'], first['mesa'], first['shader']), (second['rust'], second['mesa'], second['shader']))
-        third = self.builds.bundle_layers(self.repo, self.edit(
-            {'tooling/metal/direct-a830/kernels/tiled_mipmaps.metal': 'kernel void tile() { int x = 1; }\n'}, 'metal'))
-        self.assertNotEqual(second['shader'], third['shader'])
-        self.assertEqual((second['rust'], second['mesa'], second['direct']), (third['rust'], third['mesa'], third['direct']))
-        fourth = self.builds.bundle_layers(self.repo, self.edit({'tooling/metal/direct-a830/mesa-ir3/0001.patch': 'ir3 2\n'}, 'mesa'))
-        self.assertNotEqual(third['mesa'], fourth['mesa'])
-        self.assertEqual((third['rust'], third['shader'], third['direct']), (fourth['rust'], fourth['shader'], fourth['direct']))
-        fifth = self.builds.bundle_layers(self.repo, self.edit({'tooling/metal/direct-a830/air/Cargo.toml': '[package]\nname = "air2"\n'}, 'rust'))
-        self.assertNotEqual(fourth['rust'], fifth['rust'])
-        self.assertEqual((fourth['mesa'], fourth['shader'], fourth['direct']), (fifth['mesa'], fifth['shader'], fifth['direct']))
+class BundleInputs(unittest.TestCase):
+    def test_pack_inputs(self):
+        inputs = tool('builds.py').BUNDLE_INPUTS
+        for path in ('feeds.toml', 'tooling/build/fetch-enhancement-packs.py', 'tooling/update/package.py',
+                     'package/PianoA830/adreno830/NativeAdrenoABI.h'):
+            self.assertIn(path, inputs)
+        for path in inputs:
+            self.assertTrue((HERE.parents[1] / path).exists(), path)
 
 
 class FeatureGateKey(unittest.TestCase):

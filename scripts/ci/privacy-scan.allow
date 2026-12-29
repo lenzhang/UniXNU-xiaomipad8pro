@@ -43,7 +43,6 @@ tooling/persist/maint-session.py ^192\.168\.88\.(2|10)$  # fixed compatibility e
 tooling/persist/maint-session.py ^02:00:00:88:00:0[12]$  # fixed compatibility endpoint used by the maintenance image
 tooling/persist/test-prepared-maint-image.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
 patches/k27/README.md private/host-checks  # privacy-scan: ok. The series rows' why-references name the analysis that motivated a patch (0094 like 0090-0093 before it), audited host-check notes, not a maintainer private path
-tooling/metal/c179/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
 tooling/userland/spotlight-scope/fixtures/data.plist ^is[.]internal$  # Spotlight volume-attribute key in the boot store fixture
 tooling/userland/spotlight-scope/fixtures/boot.plist ^is[.]internal$  # Spotlight volume-attribute key in the boot store fixture
 tooling/userland/spotlight-scope/fixtures/boot.plist ^is\.internal$  # Spotlight's integer volume-attribute key in the byte-pinned boot store fixture
@@ -58,13 +57,6 @@ scripts/ci/privacy-scan.allow ^02:00:00:00:00:00$  # the literal all-zero fixtur
 # The nam-ssbo-range bridge inputs are byte-pinned: bridge-manifest.json carries the SHA-256 of every patch and feeds them
 # into the runtime ID the shipped executable carries, and the adapter trees are digested whole. Their text is therefore
 # carried as is, and the two shapes below are entered per file (same practice as patches/k27/0083 above).
-tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/adapter-nam-census-gap-bridges.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
-tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/bridge-base-limits.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
-tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-device-answers-abi.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
-tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-raster-order-capability.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/AdrenoMetal/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
-tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
-tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs.orig ^device\.private$  # the same method in the backup the manifest digest covers
 package/PianoWifi/PianoAwdl/PianoAwdlRadio.h ^00:25:00:[fF][fF]:94:7[3]$  # Apple's fixed AWDL BSSID, a protocol constant of the on-air format, not a device address
 tooling/update/tests/rehearse.py ^10\.0\.2\.(2|15)$  # QEMU's fixed user-network host and guest addresses in the update rehearsal
 tooling/update/tests/test_piano_update.py ^(10|172)\.20\.30\.40$  # synthetic private addresses the update server's address test checks

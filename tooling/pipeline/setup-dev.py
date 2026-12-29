@@ -35,7 +35,7 @@ def developer_tools():
     return dict(DEVELOPER_DIR=os.getenv('DEVELOPER_DIR') or run('Xcode selection', 'xcode-select', '-p'),
                 LLVM_BIN=llvm, LLVM_AS=llvm / 'llvm-as', LLVM_NM=llvm / 'llvm-nm',
                 K27_GNU_SED_BIN=brew('gnu-sed') / 'libexec/gnubin', BISON_BIN=brew('bison') / 'bin',
-                PATH=os.environ['PATH'], CARGO_BUILD_JOBS='4', JOBS='4')
+                PATH=os.environ['PATH'], JOBS='4')
 
 
 # The checkouts the configured site and check-host.sh rely on: kernel mirror (xnu and the platform/Apple
@@ -49,19 +49,6 @@ UPSTREAM_PINS = (
 
 
 def upstreams(root):
-    # Keep the Direct builders' revision and fetch source together. c179 uses the
-    # same translator archive as build-air, outside that builder's temporary tree.
-    metal = REPO / 'tooling/metal'
-    toolchain = json.loads((metal / 'c179/bridge-inputs/c179.json').read_text())['rust_toolchain']
-    run('Rust and rust-src', 'rustup', 'toolchain', 'install', toolchain, '--profile', 'minimal', '--component', 'rust-src')
-    for kind, script in [('translator', 'build-air.sh'), ('mesa', 'build.sh')]:
-        text = (metal / 'direct-a830' / script).read_text()
-        revision = re.search(r'^revision=(\w+)$', text, re.M)[1]
-        url = re.search(r'fetch --depth=1 (\S+) "\$revision"', text)[1]
-        path = root / (kind + '.git')
-        run(kind, 'git', 'init', '-q', '--bare', path)
-        run(kind, 'git', '-C', path, 'fetch', '-q', '--depth=1', url, revision)
-        run(kind, 'git', '-C', path, 'cat-file', '-e', revision + '^{commit}')
     run('unixnu.lock sources', sys.executable, 'scripts/fetch-pins.py', '--only', ','.join(UPSTREAM_PINS),
         env=dict(os.environ, UNIXNU_RESEARCH=str(root)), cwd=REPO)
 
@@ -87,8 +74,6 @@ def settings(root, inputs, pins, tools):
                 collection_env=dict(KC_LINE='k273', KC_COMPACT_LINKEDIT='1', KC_BASE=kernel_env['K273_KC'],
                                     PIANO_KEXT_PROFILE='usbhost-a2', IOMFB_ABI_REFERENCE_KC=env['K27_KC']),
                 inputs={'piano-boot.dtb': env['PIANO_DTB']},
-                bundle_env=dict(DIRECT_A830_TRANSLATOR_GIT=upstream / 'translator.git',
-                                DIRECT_A830_MESA_GIT=upstream / 'mesa.git'),
                 kit={'avbtool': inputs / 'v110' / AVB})
 
 
@@ -129,7 +114,7 @@ def toml(data):
 def configure(site, config):
     config.mkdir(parents=True, exist_ok=True)
     site_file = config / 'build-site.toml'
-    env = {k: str(v) for section in ('env', 'kernel_env', 'bundle_env') for k, v in site[section].items()}
+    env = {k: str(v) for section in ('env', 'kernel_env') for k, v in site[section].items()}
     env['PIANO_PIPELINE_CONFIG'] = str(site_file)
     content = toml(site)
     tomllib.loads(content)
@@ -171,7 +156,7 @@ def main():
         if dest.exists():
             dest.rename(Path(tmp) / 'old')
         fresh.rename(dest)
-    print('Preparing pinned public sources and Rust', flush=True)
+    print('Preparing pinned public sources', flush=True)
     upstreams(root / 'sources')
     site = settings(root, dest, pins, tools)
     add_owner(site, owner, root)

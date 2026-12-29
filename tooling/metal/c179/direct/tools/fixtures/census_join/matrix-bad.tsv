@@ -1,2 +1,0 @@
-protocol	selector	translator	translator_ref	direct	direct_ref
-MTLRenderCommandEncoder	drawSample:	yes	-	no	-

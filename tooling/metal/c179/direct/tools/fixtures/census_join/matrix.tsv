@@ -1,8 +1,0 @@
-protocol	selector	translator	translator_ref	direct	direct_ref	gap
-MTLRenderCommandEncoder	drawSample:	yes	-	no	-	GAP
-MTLRenderCommandEncoder	clearSample	yes	-	no	-	GAP
-MTLDevice	makeSample	yes	-	no	-	GAP
-MTLDevice	presentSample	yes	-	yes	-	
-MTLCommandQueue	submitSample	no	-	yes	-	direct-only
-MTLDevice	unusedSample	yes	-	no	-	GAP
-?	drawSample:	yes	-	no	-	GAP

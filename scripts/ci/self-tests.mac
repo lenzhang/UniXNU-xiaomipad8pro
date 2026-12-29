@@ -40,32 +40,7 @@ tooling/k27/test-still-wallpaper.py  # fails there; cause not looked into
 tooling/k27/tests/test-prepare-kext-sdk.py  # clang 19's warning names: the build machine has clang 18
 tooling/k273/test-esp-split.py  # Linux's mtools do not give the same image twice (cause not looked into)
 tooling/kernel/test-armcpu-self-ipi.py  # a kit from GitHub: the build machine has no way out
-tooling/metal/c179/direct/test-ca-glass-text-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/c179/direct/tools/test-front-record.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/direct-a830/tools/test-decode-direct-images.py  # package the build machine lacks: python3-pil
-tooling/metal/nam-ssbo-range/host/boundreplay/test-bound-replay-host.py  # package the build machine lacks: rustc, cargo
-tooling/metal/nam-ssbo-range/host/debugmarker/test-debug-marker-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-inproc-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/imageblock/test-compute-imageblock-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/keptoken/test-keptoken-heap-host.sh  # a translator tree in /private/tmp
-tooling/metal/nam-ssbo-range/host/shadercache/test-shader-cache-host.py  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/nam-ssbo-range/host/sharedevent/test-sharedevent-machport-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/stitchdump/test-stitch-air-dump-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/surfaceflush/test-surface-flush-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/nam-ssbo-range/host/tile/test-tile-host.py  # Apple's patch: GNU patch refuses these hunks
-tooling/metal/probes/clockprobe/test-clockprobe.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/probes/dualsource/test-dualsource.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/probes/perfrows/test-perfrows.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/probes/sdfprobe/test-sdfprobe.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/test-metal-host.py  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/tests/zero-buffer/test-zero-buffer-host.py  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/metal/turnip-a830/test-turnip-abi-contracts.py  # Apple's patch: GNU patch refuses these hunks
 tooling/native/gop-shot/tests/test_capture_ssh.py  # BSD's stat -f
-tooling/native/npu/anegraph/tests/test_graph.py  # package the build machine lacks: python3-numpy
-tooling/native/npu/anehelper/tests/run-anehelper-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/native/npu/anehelper/tests/test_anecore.py  # Apple's toolchain (xcrun, arm64 Mach-O)
-tooling/native/npu/anehelper/tests/test_anegraph_c.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-bluetooth/tests/test-probe-util.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-bluetooth/tests/test-start-runtime.py  # BSD's tty constants (run-tty-host.py)
 tooling/native/piano-brightness-sync/tests/run-sync-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)

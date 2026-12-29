@@ -174,13 +174,6 @@ class Bootstrap(unittest.TestCase):
             check.assert_not_called()
             self.assertEqual(Path(site['inputs']['piano-boot.dtb']).read_bytes(), b'fixture')
 
-    def test_bridge_respects_selected_tools_on_first_build(self):
-        script = HERE.parent / 'metal/nam-ssbo-range/build-env.sh'
-        subprocess.run(['/bin/bash', '-eu', '-c', '. "$1"; test "$DEVELOPER_DIR" = selected; test "$LLVM_AS" = assembler; '
-                        'test "${CARGO_NET_OFFLINE:-false}" = false; test "$PATH" = cargo/bin:llvm:bin',
-                        'test', script], env=dict(DEVELOPER_DIR='selected', LLVM_AS='assembler', LLVM_BIN='llvm',
-                                                  CARGO_HOME='cargo', PATH='bin'), check=True)
-
     def test_local_update_hands_off_only_a_successful_publish(self):
         handoff = runpy.run_path(str(HERE / 'update-local'))['handoff']
         site = mock.Mock(ready=self.root / 'ready', work=self.root)
@@ -227,11 +220,9 @@ class Bootstrap(unittest.TestCase):
     def test_upstream_recipes(self):
         with mock.patch.object(self.setup, 'run') as run:
             self.setup.upstreams(self.root)
-        fetches = [call.args for call in run.call_args_list if 'fetch' in call.args]
-        self.assertEqual([cmd[0] for cmd in fetches], ['translator', 'mesa'])
-        for cmd in fetches:
-            self.assertRegex(cmd[-1], r'^[a-f0-9]{40}$')
-        self.assertIn('rust-src', run.call_args_list[0].args)
+        run.assert_called_once()
+        self.assertIn('scripts/fetch-pins.py', run.call_args.args)
+
 
     def test_pins_and_documentation_references(self):
         lock = tomllib.loads((ROOT / 'unixnu.lock').read_text())['pin']

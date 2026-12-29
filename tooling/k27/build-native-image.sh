@@ -208,12 +208,7 @@ if [ "$SOFT_METAL" = 1 ]; then
   PIANO_TRUST=${PIANO_TRUST:-out/soft-metal/kernel.macho.trustcache}
 fi
 # The A830 GPU path (docs/drivers/gpu-userspace.md): when PianoA830 is linked (the list or PIANO_EXTRA_KEXTS; PIANO_A830_METAL=0
-# leaves this out, =1 forces it), the VM's NativeAdrenoMetal.bundle with Turnip rebuilt on Adreno830's ABI v2
-# (tooling/metal/build-turnip-a830.sh) is staged into a copy of the Data seed and the trust cache (out/turnip-a830/stage), which the
-# image then takes unless PIANO_SEED / PIANO_TRUST name others; redone only when its inputs change (out/turnip-a830/stage/stamp).
-# PIANO_A830_TU_DEBUG (default sysmem: no GMEM for the first bring-up) is staged as /private/var/ngpu/debug/tu-debug, Turnip's
-# TU_DEBUG in every Metal process without one; PIANO_A830_TU_DEBUG= stages none. NativeSoftGpu and PianoA830 are exclusive: Metal
-# takes the first accelerator it finds, and SkyLight the first device's port.
+# leaves this out, =1 forces it), stage the verified DirectMetal plugin in the seed and trust cache.
 A830_METAL=${PIANO_A830_METAL:-}
 if [ -z "$A830_METAL" ]; then
   case " $LIST ${PIANO_EXTRA_KEXTS:-} " in *PianoA830*) A830_METAL=1 ;; *) A830_METAL=0 ;; esac
@@ -222,16 +217,15 @@ if [ "$A830_METAL" = 1 ]; then
   case "$SOFT_METAL $LIST ${PIANO_EXTRA_KEXTS:-} " in 1*|*NativeSoftGpu*)
     echo "NativeSoftGpu (or PIANO_SOFT_METAL=1) and PianoA830 together: Metal takes the first accelerator; leave NativeSoftGpu out" >&2
     exit 1 ;; esac
-  METAL_OUT=${TURNIP_BUILD_DIR:-out/turnip-a830}
-  tooling/metal/build-turnip-a830.sh > out/k27/build-turnip-a830.log 2>&1 \
-    || { grep -E "error|FAILED|^no |not ABI" out/k27/build-turnip-a830.log | head; exit 1; }
-  A830_TU_DEBUG=${PIANO_A830_TU_DEBUG-sysmem}
+  METAL_OUT=out/directmetal
+  bash tooling/pipeline/bundle.sh "$METAL_OUT" > out/k27/directmetal.log
+  A830_TU_DEBUG=${PIANO_A830_TU_DEBUG:-}
   # PIANO_A830_LOG=PREDICATE: the seed's boot job also prints the os_log errors and faults of the processes PREDICATE names
   # (stage-soft-metal.py --log-errors, as PIANO_SOFT_METAL_LOG): a WindowServer, Dock or Finder that aborts after the login says why
   # there (SkyLight, Core Animation, Metal), not on stderr. Off by default; a changed predicate is a new seed.
   A830_BUNDLE=$(python3 tooling/k27/plugin-name.py --header package/PianoA830/adreno830/NativeAdrenoABI.h --bundle)
   STAMP=$( { "${SHA256[@]}" "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py &&
-             find "$METAL_OUT/$A830_BUNDLE" -type f -exec "${SHA256[@]}" {} + | LC_ALL=C sort && echo "tu-debug $A830_TU_DEBUG" &&
+             find "$METAL_OUT/pure-direct/$A830_BUNDLE" -type f -exec "${SHA256[@]}" {} + | LC_ALL=C sort && echo "tu-debug $A830_TU_DEBUG" &&
              if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | "${SHA256[@]}" | cut -c1-16)
   if [ "$(cat "$METAL_OUT/stage/stamp" 2>/dev/null)" != "$STAMP" ] || [ ! -f "$METAL_OUT/stage/scratch-data.img" ]; then
     FILES=()
@@ -240,7 +234,7 @@ if [ "$A830_METAL" = 1 ]; then
       FILES=(--file "$METAL_OUT/tu-debug":private/var/ngpu/debug/tu-debug)
     fi
     python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out "$METAL_OUT/stage" ${PIANO_A830_LOG:+--log-errors "$PIANO_A830_LOG"} \
-      ${FILES[@]+"${FILES[@]}"} "$METAL_OUT/$A830_BUNDLE" \
+      ${FILES[@]+"${FILES[@]}"} "$METAL_OUT/pure-direct/$A830_BUNDLE" \
       > out/k27/stage-turnip-a830.log 2>&1 || { tail -5 out/k27/stage-turnip-a830.log; exit 1; }
     echo "$STAMP" > "$METAL_OUT/stage/stamp"
   fi

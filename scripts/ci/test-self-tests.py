@@ -56,7 +56,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(self_tests.runtime_skip(line))
 
     def test_filtered_list_explains_unavailable_source_once(self):
-        local = 'userspace/direct-metal/test-bundle-mutations.py'
+        local = 'tooling/native/piano-remote/tests/engine_host.c'
         output = io.StringIO()
         for i in (1, 2):
             with patch.object(self_tests, 'tracked', return_value=[local]), \
@@ -95,13 +95,13 @@ class ReleaseTests(unittest.TestCase):
 
 class SuiteTests(unittest.TestCase):
     def test_extra_recipes_are_specific_to_their_project_paths(self):
-        names = ['userspace/direct-metal/test-policy.py', 'tooling/metal/direct-a830/cache/test_cache.sh',
+        names = ['tooling/build/test-fetch-enhancement-packs.py', 'package/PianoFastrpc/tests/run-fastrpc-host.sh',
                  'tooling/example/test_cache.sh', 'firmware/bootmenu/test/piano_tools_test.c',
                  'tooling/example/test-new.py']
         with patch.object(self_tests, 'tracked', return_value=names):
             tests, missing = self_tests.collect(None, {})
         self.assertEqual(missing, [names[2]])
-        self.assertEqual(tests, [('py', names[0], None), ('sh', names[1], 'DIRECT_CACHE_TEST_OUT'),
+        self.assertEqual(tests, [('py', names[0], None), ('sh', names[1], None),
                                  ('native', names[3], None), ('py', names[4], None)])
 
     def test_generated_header_replaces_only_matching_exclusion(self):

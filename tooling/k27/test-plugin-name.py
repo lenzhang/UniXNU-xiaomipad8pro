@@ -177,46 +177,18 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
                 plugin.check_json(HEADER, bad)
 
     def test_peripheral_bundle_defaults_follow_this_abi6_tree(self):
-        gfx = (HERE / 'build-gfx-test-images.sh').read_text()
-        stitch = (ROOT / 'tooling/metal/nam-ssbo-range/host/stitchdag/test-stitch-dag-host.sh').read_text()
         stage = (ROOT / 'tooling/userland/stage.py').read_text()
         seed = (ROOT / 'tooling/userland/seed-gpu-addon.py').read_text()
         camera = (ROOT / 'tooling/camera/diagnostic/DiagClient.mm').read_text()
-        self.assertIn('out/turnip-a830/NativeAdrenoMetal6.bundle', gfx)
-        self.assertIn('out/metal-unified/hybrid/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal', stitch)
         self.assertIn("os.environ.get('PIANO_GPU_ADDON_NAME', 'NativeAdrenoMetal6')", stage)
         self.assertIn("p.add_argument('--name', default='NativeAdrenoMetal6')", seed)
         self.assertIn('/Library/GPUBundles/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal', camera)
 
-    def test_userland_builders_name_the_bundle_from_their_own_header(self):
-        """The prepared c179 tree (prepare-bridge.sh: work/piano) has no NativeAdrenoABI.h, so no builder may need one there."""
-        direct = ROOT / 'tooling/metal/c179/direct'
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            prepared = folder / 'prepared'
-            (prepared / 'work/piano').mkdir(parents=True)
-            (prepared / 'NativeAdrenoMetal6.bundle').mkdir()   # relink refuses to overwrite: its first use of the name
-            run = subprocess.run(['bash', ROOT / 'tooling/metal/c179/relink-plugin.sh', '--no-vulkan-icd', prepared,
-                                  folder / 'none.dylib'], text=True, capture_output=True)
-            self.assertEqual(run.returncode, 1)
-            self.assertRegex(run.stderr, r'^output already exists: .*/NativeAdrenoMetal6\.bundle\n$')
-            tree = folder / 'tree'
-            header = tree / 'package/PianoA830/adreno830/NativeAdrenoABI.h'
-            header.parent.mkdir(parents=True)
-            for text, name in ((HEADER.read_text(), 'NativeAdrenoMetal6'), (abi5_header(), 'NativeAdrenoMetal')):
-                header.write_text(text)
-                run = subprocess.run(['bash', direct / 'frontend-replay.sh', 'none.pfr', tree],
-                                     text=True, capture_output=True)
-                self.assertEqual(run.returncode, 1)
-                self.assertTrue(run.stdout.strip().endswith(f'/out/metal-unified/pure-direct/{name}.bundle'), run.stdout)
-        # The adaptive variant's copy of relink-plugin.sh finds plugin-name.py through this link.
-        self.assertIn('for path in package tooling/k27 ', (ROOT / 'userspace/direct-metal/prepare.sh').read_text())
-        for path in (direct / 'test-bundle-host.sh', direct / 'test-ca-desktop-host.sh', direct / 'frontend-replay.sh',
-                     ROOT / 'tooling/metal/c179/relink-plugin.sh', ROOT / 'userspace/direct-metal/package-universal.sh',
-                     ROOT / 'userspace/direct-metal/test-bundle-mutations.py', ROOT / 'tooling/metal/probes/fieldprobe/fieldprobe.mm'):
-            text = path.read_text()
-            self.assertNotRegex(text, r'NativeAdrenoMetal\d*\.bundle/|/NativeAdrenoMetal\d*\.bundle|@"NativeAdrenoMetal\d*\.bundle', path)
-            self.assertNotIn('work/piano/package/PianoA830', text, path)
+    def test_pack_stager_uses_header_selector(self):
+        script = (ROOT / 'tooling/pipeline/bundle.sh').read_text()
+        self.assertIn('plugin-name.py --header package/PianoA830/adreno830/NativeAdrenoABI.h --bundle', script)
+        self.assertIn('codesign --verify --deep --strict "$B"', script)
+        self.assertIn('B=$PACK/$NAME', script)
 
     def test_kernel_consumers_and_frameworks_probe(self):
         start = (ROOT / 'package/PianoA830/adreno830/Adreno830Start.cpp').read_text()
