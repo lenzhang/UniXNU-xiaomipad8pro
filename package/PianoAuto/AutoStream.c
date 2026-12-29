@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
 /* One sensor stream's on/off lifecycle: see AutoStream.h. */
 #include "AutoStream.h"
@@ -10,7 +11,6 @@ void pas_defaults(PasConfig *c)
     c->rearms = 2;
     c->retry_first_ms = 1000;
     c->retry_max_ms = 32000;
-    c->failures = 6;
 }
 
 void pas_init(PasStream *s, const PasConfig *c)
@@ -33,7 +33,6 @@ static void failure(PasStream *s, uint64_t now)
     if (!s->backoff_ms) s->backoff_ms = s->cfg.retry_first_ms;
     else s->backoff_ms = s->backoff_ms > s->cfg.retry_max_ms / 2 ? s->cfg.retry_max_ms : s->backoff_ms * 2;
     s->retry_at = now + s->backoff_ms;
-    if (s->fails >= s->cfg.failures) s->state = PAS_FAILED;
 }
 
 static void success(PasStream *s)
@@ -46,7 +45,11 @@ void pas_want(PasStream *s, int want, uint64_t now_ms)
 {
     (void)now_ms;
     want = want != 0;
-    if (want && !s->want) s->rearms_left = s->cfg.rearms;    /* a new period of wanting it */
+    if (want && !s->want) {                                    /* a new open: earlier failures do not hold it back */
+        s->rearms_left = s->cfg.rearms;
+        s->fails = s->backoff_ms = 0;
+        s->retry_at = 0;
+    }
     s->want = want;
     if (!want && s->outstanding != PAS_ACT_DISABLE) s->rearm = 0;   /* the disable that goes out now is no re-arm */
 }
@@ -54,7 +57,7 @@ void pas_want(PasStream *s, int want, uint64_t now_ms)
 /* What would go out if nothing waited (the backoff, the guard). */
 static int wanted_action(const PasStream *s)
 {
-    if (s->state == PAS_FAILED || s->outstanding != PAS_ACT_NONE) return PAS_ACT_NONE;
+    if (s->outstanding != PAS_ACT_NONE) return PAS_ACT_NONE;
     if (s->dirty) return PAS_ACT_DISABLE;
     if (s->state == PAS_OFF) return s->want ? PAS_ACT_ENABLE : PAS_ACT_NONE;
     if (s->state == PAS_ON) return !s->want || s->rearm ? PAS_ACT_DISABLE : PAS_ACT_NONE;
@@ -87,7 +90,6 @@ void pas_response(PasStream *s, int ok, uint64_t now_ms)
     const int was = s->outstanding;
     if (was == PAS_ACT_NONE) return;           /* late (after its timeout) or not ours */
     s->outstanding = PAS_ACT_NONE;
-    if (s->state == PAS_FAILED) return;        /* an error event ended it while the request was out */
     if (was == PAS_ACT_ENABLE) {
         if (ok) {
             s->state = PAS_ON;
@@ -126,7 +128,6 @@ int pas_event(PasStream *s, uint64_t now_ms)
 
 void pas_error(PasStream *s, uint64_t now_ms)
 {
-    if (s->state == PAS_FAILED) return;
     s->dirty = 1;
     s->rearm = s->waiting = 0;
     if (s->outstanding == PAS_ACT_NONE) s->state = PAS_OFF;
@@ -135,7 +136,6 @@ void pas_error(PasStream *s, uint64_t now_ms)
 
 void pas_tick(PasStream *s, uint64_t now_ms)
 {
-    if (s->state == PAS_FAILED) return;
     if (s->outstanding != PAS_ACT_NONE) {
         if (now_ms - s->sent_ms < s->cfg.response_ms) return;
         ++s->timeouts;
@@ -160,7 +160,6 @@ void pas_tick(PasStream *s, uint64_t now_ms)
 
 uint64_t pas_deadline(const PasStream *s, uint64_t now_ms)
 {
-    if (s->state == PAS_FAILED) return 0;
     if (s->outstanding != PAS_ACT_NONE) return s->sent_ms + s->cfg.response_ms;
     uint64_t best = 0;
     if (s->state == PAS_ON && s->waiting) best = s->on_ms + s->cfg.first_event_ms;
@@ -178,7 +177,6 @@ const char *pas_state_name(int state)
     case PAS_ENABLING: return "enabling";
     case PAS_ON: return "on";
     case PAS_DISABLING: return "disabling";
-    case PAS_FAILED: return "failed";
     }
     return "?";
 }

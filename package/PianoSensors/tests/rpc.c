@@ -74,6 +74,7 @@ static void op_trace(void *x, const char *line)
     CHECK(!strncmp(line, "[sensors] ", 10) && n < (audio ? PIANO_AUDIO_RPC_LINE : 240));
     pthread_mutex_lock(&lock);
     if (logused + n + 2 < sizeof logbuf) {memcpy(logbuf + logused, line, n); logused += n; logbuf[logused++] = '\n'; logbuf[logused] = 0;}
+    pthread_cond_broadcast(&turn);
     pthread_mutex_unlock(&lock);
 }
 static void dump_log(void) {fprintf(stderr, "---- log (end) ----\n%s", logused > 4000 ? logbuf + logused - 4000 : logbuf);}
@@ -104,12 +105,16 @@ static int op_pack_read(void *x, uint64_t offset, void *to, uint32_t length)
 static void *op_alloc(void *x, uint32_t bytes) {(void)x; return malloc(bytes);}
 
 /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
+static int parked;                     /* the service sleeps in a next2: it has read the clock */
 static void op_wait(void *x, uint32_t ms)
 {
     (void)x;
     pthread_mutex_lock(&lock);
     if (dsp.waiting) {
+        parked = 1;
+        pthread_cond_broadcast(&turn);
         pthread_cond_wait(&turn, &lock);
+        parked = 0;
     } else {
         __atomic_fetch_add(&now_ms, (uint64_t)ms, __ATOMIC_RELEASE);
     }
@@ -1014,15 +1019,12 @@ static void rationing(void)
     }
     CHECK(count_lines("rpc open /sys") == 32 && count_lines("rpc missing /no") == 64 && core.status.opens == 200 && core.status.missing == 200);
     CHECK(!logged("rpc quiet"));
-    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_mutex_lock(&lock);
+    while (!parked) pthread_cond_wait(&turn, &lock);
+    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&turn);
+    while (!strstr(logbuf, "rpc quiet")) pthread_cond_wait(&turn, &lock);
     pthread_mutex_unlock(&lock);
-    while (!logged("rpc quiet")) {
-        pthread_mutex_lock(&lock);
-        pthread_cond_broadcast(&turn);
-        pthread_mutex_unlock(&lock);
-    }
     CHECK(logged("rpc quiet calls=") && logged("opens=200 missing=200"));
     finish(thread);
 }

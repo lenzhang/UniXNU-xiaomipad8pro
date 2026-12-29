@@ -17,9 +17,9 @@ Interfaces: `sensors.md` section 5a.
 | `AutoStream.c/.h` | one sensor stream's on/off lifecycle: one request outstanding, no nested close, first events kept, re-arm, timeouts, the hub's error events (Ubuntu's v1.1.1 fix as a rule) | PianoSensors' kext (S4) |
 | `AutoLight.c/.h` | the ambient light chain: the stream with the display and the lid, `ps_als_step`'s curve and smoothing, a fresh start after each off/on, targets for PianoBacklight | PianoSensors' kext (S4) |
 | `AmbientBacklight.h` | PianoBacklight's automatic mode: targets to codes, the brightness keys as a kept offset on PianoBacklight's own step ladder, manual/automatic | PianoBacklight (`piano-backlight-auto=1`) |
-| `daemon/piano-rotated.m` | the launchd agent (login window and user sessions): PianoSensors' edge and PianoKeyboard's cover in, WindowServer's own rotation out (MonitorPanel's setter by name, read back with the public `CGDisplayRotation`), PianoTouch told; inert without the boot argument `piano-rotate` | native macOS |
+| `daemon/piano-rotated.m` | the launchd agent (login window and user sessions): PianoSensors' edge and PianoKeyboard's cover in, WindowServer's own rotation out (MonitorPanel's setter by name, read back with the public `CGDisplayRotation`), PianoTouch told; rotation and touch by default, disabled by `piano-rotate=0` | native macOS |
 | `daemon/com.unixnu.piano-rotated.plist`, `daemon/install-piano-rotated.sh` | its global LaunchAgent job and the on-tablet install (root) | |
 | `tests/` | `run-host-tests.py`: `auto_host.c` with `stream_tests.h`, `ambient_host.cpp` (ASan/UBSan), the agent's compile, the kernel's no-FP/no-libc compile | |
 
 Run: `python3 package/PianoAuto/tests/run-host-tests.py`. Build the agent: `tooling/k27/build-piano-rotated.sh` (the tests, then
-`out/piano-rotated/`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+`out/piano-rotated/`). Sources and licences: `UPSTREAM`, `LICENSE` (GPL-2.0-or-later with BSD-2-Clause-Patent portions).

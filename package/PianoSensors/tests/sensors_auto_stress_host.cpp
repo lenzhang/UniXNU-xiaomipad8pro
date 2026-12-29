@@ -50,7 +50,6 @@ struct Hub {
     std::array<uint16_t, SS_STREAMS> txn{};
     std::array<unsigned, SS_STREAMS> sends{};
     unsigned errors = 0;
-    unsigned leaves = 0;
     const SsOps ops{
         .context = this,
         .now_ms = [](void *ctx) {return static_cast<Hub *>(ctx)->now;},
@@ -74,7 +73,6 @@ struct Hub {
             CHECK(!out->light_valid || (out->target >= 0 && out->target <= 1000));
             h.published = *out;
         },
-        .leave = [](void *ctx) {++static_cast<Hub *>(ctx)->leaves;},
         .close_port = nullptr,
         .may_extra = nullptr,
     };
@@ -488,7 +486,7 @@ void testRecovery(bool sampleTime)
         CHECK(h.sensors.accel.outstanding == PAS_ACT_ENABLE);
         h.reply(SS_ACCEL, h.txn[SS_ACCEL]);
         h.settle(right, PS_EDGE_NONE, PS_EDGE_RIGHT);
-        CHECK(h.sensors.accel.state == PAS_ON && !h.sensors.accel.dirty && !h.sensors.accel.fails && !h.leaves);
+        CHECK(h.sensors.accel.state == PAS_ON && !h.sensors.accel.dirty && !h.sensors.accel.fails);
         CHECK(h.poll().apply == -1);
         h.light(100000);
     }

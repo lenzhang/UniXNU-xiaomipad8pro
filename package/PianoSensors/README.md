@@ -17,7 +17,7 @@ guard, the FastRPC channel, the SNS service, the pack on the ESP, the SMMU entri
 pack (its arena by default the sensors slice of `package/include/PianoDspMemory.h`'s split, the `camera@9b300000` carveout), `=3` the SNS
 sensor list, `=4` the
 streams: the ambient light on change and the accelerometer at 10 Hz, each on a QMI client of its own and only while a consumer needs it,
-published as `piano-sensors-lux`, `-light-target`, `-edge`, `-seq`; without `piano-sensors` the driver declines in probe(). Design,
+published as `piano-sensors-lux`, `-light-target`, `-edge`, `-seq`; level 4 is the default and `piano-sensors=0` disables the driver. Design,
 facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors.md` (level 4: section 5c).
 
 | File | What |
@@ -28,9 +28,9 @@ facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors
 | `SensorsPack.c/.h`, `tools/make-sensor-pack.py` | the read-only file pack and its builder (builder derived: piano's archives, no serials, never in a repository) |
 | `SensorsFixed.c/.h`, `SensorsOrient.c/.h` | integer float conversions, axis maps, the orientation state machine (PaganiSensors, unchanged) |
 | `PianoSensors.cpp` | the kext: two threads, PianoPower's contract (channel, QRTR port, health, quiet), the pack, the arena, the SMMU streams, the properties |
-| `SensorsGuard.c/.h`, `SensorsHealth.h` | new: when the client may act at all (charger first, tokens, backoff, one strike on any DSP trouble); PianoPower's report as its input |
+| `SensorsGuard.c/.h`, `SensorsHealth.h` | new: when the client may act at all (charger first, tokens, backoff, generation changes and recovery); PianoPower's report as its input |
 | `SensorsClient.c/.h` | new: level 3's SNS client on one QRTR port (SUID lookups, attributes) |
-| `SensorsStream.c/.h` | new: level 4's streams, each on its own QRTR port: the requests (514 / 513 / 10), the reports (1025, 768, 130), PianoAuto's AutoStream rules and AutoLight chain, the outputs, the sleep and strike teardown, a rate-limited log |
+| `SensorsStream.c/.h` | new: level 4's streams, each on its own QRTR port: the requests (514 / 513 / 10), the reports (1025, 768, 130), PianoAuto's AutoStream rules and AutoLight chain, the outputs, the sleep and service teardown, a rate-limited log |
 | `SensorsLoad.c/.h`, `FatVolume.c/.h` | new: the pack read whole from the ESP and checked; PianoPower's FAT reader (copy) |
 | `SensorsAddon.c/.h`, `tools/sensor_addon.py` | new: the pack carried by a RAM test image (`PIANO_SENSOR_PACK`): UniXNU's boot addon container in DarwinBoot's `GpuAddon` slot, its writer and its checked reader (sensors.md §5b) |
 | `SmmuStream.h` | PianoDwc3's bypass-bank planner (copy) for the sensors PD's four stream ids |
@@ -71,8 +71,7 @@ backlight's nominal millinit conversion. [Host suite](tests/sensor_fusion_host.c
 
 The SSC wire IDs, 19.2 MHz clock and Android SDR anchors in `SensorsPolicy.c` are pinned references. The test SUIDs, stream
 ranges, generation tags, strict timestamp ordering and two-reading ALS confirmation belong to the fixture. It simulates
-recoverable SSC service outages and independent errors on gyro, magnetometer and proximity inputs. The live DSP guard strike is
-boot-latched. [Sensor contracts](../../docs/drivers/sensors.md)
+recoverable SSC service outages and independent errors on gyro, magnetometer and proximity inputs. The live DSP guard resumes on readiness. [Sensor contracts](../../docs/drivers/sensors.md)
 
 **Fix-image gate: HOLD.** Qualify the real bright-to-dark lux span and verify untethered four-edge rotation and physical cover
 transitions on the tablet. [Attended rotation checks](../../docs/drivers/auto-rotate.md#attended-ram-checks)

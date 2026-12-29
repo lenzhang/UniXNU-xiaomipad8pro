@@ -1401,19 +1401,34 @@ int ssr_core_audio(SsrCore *c, const uint8_t *pack, uint32_t bytes, uint64_t hea
     return 0;
 }
 
+int ssr_core_retry(SsrCore *c)
+{
+    /* Reuse the parsed pack, never reset callback-owned atomics or context IDs.
+     * A release not acknowledged needs a new channel, not another attach. */
+    if (c->phase != PhaseStopped) return 1;
+    if (c->status.release != SSR_RELEASE_NONE && c->status.release != SSR_RELEASE_DONE)
+        return 0;
+    forget_session(c);
+    c->phase = PhaseChannel;
+    c->status.stage = SsrStChannel;
+    c->status.release = SSR_RELEASE_NONE;
+    return 1;
+}
+
 int ssr_core_step(SsrCore *c)
 {
     SntText t;
     const uint32_t changes = __atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE);
     if (changes != c->seen_changes) {
         c->seen_changes = changes;
-        if (c->phase > PhaseChannel && c->phase != PhaseStopped) {
+        if (c->phase > PhaseChannel && !(c->audio_heap_bytes && c->phase == PhaseStopped)) {
             begin(c, &t, "channel went away: the session is over");
             end(c);
             if (c->audio_heap_bytes) {
                 c->attached = 0;
                 return stop(c, SsrStChannel, InvokeLink, "audio PD lost its link");
             }
+            c->status.release = SSR_RELEASE_NONE;
             forget_session(c);
             c->phase = PhaseChannel;
             c->status.stage = SsrStChannel;

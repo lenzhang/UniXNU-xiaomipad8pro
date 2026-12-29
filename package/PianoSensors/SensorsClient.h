@@ -8,7 +8,7 @@
  * One connection serves all of it (a client may ask about any SUID; the events name the sensor they are about): one request at a time,
  * the next after its response (a response only says "received"; the data come in reports). The guard (SensorsGuard.h) is asked for
  * each request and told each outcome: a refused request, a missing response (2 s) or an error event counts as a failure, so the
- * guard's backoff paces the retries and its strikes end them. A SUID or attribute event that does not come within 5 s is asked again,
+ * guard's backoff paces the retries. A SUID or attribute event that does not come within 5 s is asked again,
  * three times at most (a lookup given up counts as none found). A service that goes and comes back (a new generation) starts everything over. */
 #ifndef SENSORS_CLIENT_H
 #define SENSORS_CLIENT_H

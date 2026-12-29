@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
+// Service matching adapted from sm8750-rotated.m, SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano-rotated: automatic display rotation on native macOS for piano (docs/drivers/sensors.md section 5a). A launchd agent
 // (com.unixnu.piano-rotated.plist: the login window's session and each user's, so it acts at the login window too) that
 //   reads    PianoSensors' "piano-sensors-edge" (its level 4: "top", "left", "bottom", "right", "none"; a number 0..3 is taken
-//            too) whenever its "piano-sensors-seq" moves, polled every 250 ms only while that can matter (PianoSensors at level 4,
-//            the cover permits rotation; every 5 s while the display sleeps): PianoSensors notifies on edge changes
-//            and is found by class even unregistered; PianoKeyboard's "piano-keyboard-attached" (0/1) on each
-//            kIOMessageServicePropertyChange it sends;
+//            too) on service matching and property change. An open connection expresses rotation demand until termination or
+//            agent exit. PianoKeyboard's "piano-keyboard-attached" (0/1) is read on the same events.
 //   decides  AutoRotate.c over SensorsPolicy's ps_rotation_step, the functions the host tests run;
 //   rotates  WindowServer's own rotation of the panel's display, the one System Settings > Displays > Rotation sets. No public API
 //            sets it (CoreGraphics only reads it: CGDisplayRotation); the setter used is MonitorPanel's (a private framework):
@@ -17,13 +16,12 @@
 //   tells    PianoTouch the rotation shown (its "piano-touch-rotation" property, TouchRotation.h), never one only asked for;
 //            and steers the speakers' stereo orientation to the rotation shown: machdep.piano_audio_miplay_rot (PianoAudio's
 //            user-writable rotation-only sysctl, AudioSpkProt.h's +16 x (r + 1) rotation of the MIPLAY request in force; the
-//            mapping AutoRotate.c par_audio_rotation) is written when what the display shows changes, so the quad pair the
+//            mapping AutoRotate.c par_audio_rotation) follows the displayed angle on policy events, so the quad pair the
 //            stereo lands on is the physically left/right one at the next speaker start. That sysctl takes any user's write
 //            (CTLFLAG_ANYBODY), so both the agent's LoginWindow and Aqua instances steer it; the full request
-//            (machdep.piano_audio_miplay, root-only) is none of this run's business. Without PianoAudio (unreadable or ENXIO),
-//            or with its MIPLAY off (the read answers -1), the pushes end for the run; a refused write says so and the next
-//            rotation tries again. Nothing of this at level 1 (observe).
-// Nothing runs unless the kernel boot argument piano-rotate is 1 or more (sysctl kern.piano_bootargs):
+//            (machdep.piano_audio_miplay, root-only) is none of this run's business.
+//            An absent control or disabled MIPLAY needs no write. Nothing of this at level 1 (observe).
+// The default is 3. The merged piano-rotate argument overrides it, including 0 to exit.
 //   piano-rotate=1   observe: inputs and decisions logged, nothing changed
 //   piano-rotate=2   + WindowServer's rotation
 //   piano-rotate=3   + PianoTouch told
@@ -69,7 +67,6 @@
 // NativeGopDisplay's ProductAttributes: ManufacturerID "XMI" (EISA: X=24, M=13, I=9), ProductID 0x8750.
 // With native-gop-display-builtin=1, macOS 27.3 SkyLight synthesizes the internal fallback identity 0x610 / 0x756e6b6e ("unkn").
 static const uint32_t kPanelVendor = (24u << 10) | (13u << 5) | 9u, kPanelModel = 0x8750;
-static const uint32_t kBuiltinPanelVendor = 0x610, kBuiltinPanelModel = 0x756e6b6e;
 
 static os_log_t gLog;
 static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
@@ -130,6 +127,12 @@ static long bootNumber(const char *name, long fallback, long lo, long hi)
     return n < lo ? lo : n > hi ? hi : n;
 }
 
+static int rotationLevel(void)
+{
+    size_t length;
+    return pianoBootArgValue(gBootArgs, "piano-rotate", &length) ? (int)bootNumber("piano-rotate", 0, 0, 3) : 3;
+}
+
 static void configure(ParConfig *c)
 {
     par_defaults(c);
@@ -171,7 +174,7 @@ static CGDirectDisplayID panelDisplay(void)
         if (vendor == kPanelVendor && model == kPanelModel) {
             exact = d;
             ++exactMatches;
-        } else if (vendor == kBuiltinPanelVendor && model == kBuiltinPanelModel && CGDisplayIsBuiltin(d)) {
+        } else if (CGDisplayIsBuiltin(d)) {
             builtin = d;
             ++builtinMatches;
         }
@@ -336,21 +339,27 @@ static int readEdge(io_service_t s)
     return edge;
 }
 
-// A service by class even when it never called registerService (matching finds registered ones only): the service plane, walked.
-static io_service_t findByClass(const char *cls)
+// Registration is the source of service lifetime. The open connection carries no samples.
+static io_connect_t gSubscription;
+
+static void subscribe(void)
 {
-    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
-    io_iterator_t it = 0;
-    io_service_t found = 0;
-    if (root && IORegistryEntryCreateIterator(root, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
-        for (io_object_t o; !found && (o = IOIteratorNext(it));) {
-            if (IOObjectConformsTo(o, cls)) found = o;
-            else IOObjectRelease(o);
-        }
-        IOObjectRelease(it);
+    if (!gRunning || gTestEdges || !gSensors.service || gSubscription) return;
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(gSensors.service, mach_task_self(), 0, &connection);
+    if (kr == KERN_SUCCESS) gSubscription = connection;
+    else note("could not subscribe to PianoSensors (%#x)", kr);
+}
+
+static void releaseService(Watched *w)
+{
+    if (w == &gSensors && gSubscription) {
+        IOServiceClose(gSubscription);
+        gSubscription = IO_OBJECT_NULL;
     }
-    if (root) IOObjectRelease(root);
-    return found;
+    if (w->interest) IOObjectRelease(w->interest);
+    if (w->service) IOObjectRelease(w->service);
+    w->interest = w->service = 0;
 }
 
 // Three failures at one angle end retries until the angle or the service changes.
@@ -382,29 +391,19 @@ static int pushTouch(int degrees)
 // ------------------------------------------------------------------------------------------------------------- the speakers' orientation
 // PianoAudio takes a new rotation at its next speaker start, so it follows the rotation shown (never one only asked for):
 // machdep.piano_audio_miplay_rot carries the rotation alone (0..3, or -1 while MIPLAY is off), and the kext keeps the perf and
-// pregain bits of the request in force (AudioLive.c audio_live_miplay_rotation_select). Fail-safe, one attempt and one line per
-// rotation change: the sysctl unreadable (no PianoAudio) or its read -1 (MIPLAY off) ends this run's pushes; a refused write just
-// says so, and the next rotation tries again. The read also makes the writes idempotent: only a rotation not in force is sent.
+// pregain bits of the request in force (AudioLive.c audio_live_miplay_rotation_select).
+// AudioDsp registers this control after the live handoff. Compare against the active request on each policy event:
+// it may have appeared since login, or another session may have steered the speakers in the meantime.
 #define AUDIO_MIPLAY_ROT_SYSCTL "machdep.piano_audio_miplay_rot"
-static int gAudioAbsent, gAudioOff;
 
 static void pushAudio(int degrees)
 {
-    if (gAudioAbsent || gAudioOff || !par_valid_degrees(degrees)) return;
+    if (!par_valid_degrees(degrees)) return;
     const int rotation = par_audio_rotation(degrees);
     int current = 0;
     size_t size = sizeof current;
-    if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, &current, &size, NULL, 0) != 0 || size != sizeof current) {
-        gAudioAbsent = 1;
-        note(AUDIO_MIPLAY_ROT_SYSCTL " is not readable (%s): the speakers keep their orientation this run", strerror(errno));
-        return;
-    }
-    if (current < 0) {   // MIPLAY off: the rotation sysctl never turns it on
-        gAudioOff = 1;
-        note(AUDIO_MIPLAY_ROT_SYSCTL " is %d: MIPLAY off; the speakers keep their orientation", current);
-        return;
-    }
-    if (current == rotation) return;   // already at the rotation shown
+    if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, &current, &size, NULL, 0) != 0 || size != sizeof current) return;
+    if (current < 0 || current == rotation) return;   // MIPLAY off, or already at the rotation shown
     int value = rotation;
     if (sysctlbyname(AUDIO_MIPLAY_ROT_SYSCTL, NULL, NULL, &value, sizeof value) != 0) {
         note(AUDIO_MIPLAY_ROT_SYSCTL " = %d refused (%s): the speakers keep their orientation", rotation, strerror(errno));
@@ -416,10 +415,8 @@ static void pushAudio(int degrees)
 
 // ------------------------------------------------------------------------------------------------------------- the policy
 static const uint64_t kCoverReadbackMs = 1000;
-static CFRunLoopTimerRef gTimer, gSensorsTimer;
+static CFRunLoopTimerRef gTimer;
 static uint64_t gCoverReadbackAt;
-static long gSensorsSeq = -1;
-static unsigned gSensorsLookups;
 static int gInPolicy, gAgain, gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2;
 static CGDirectDisplayID gLastDisplay;
 static const char *gLastWhy;
@@ -441,7 +438,7 @@ static void schedule(uint64_t deadline)
 static int coverReadbackWanted(int can)
 {
     return can && gAgent.cfg.cover_lock == PAR_LOCK_HOLD && gAgent.cover == PAR_COVER_ATTACHED &&
-           gAgent.shown == 0 && !gAgent.gave_up;
+           gAgent.shown == 0;
 }
 
 static void schedulePolicy(uint64_t now, int can)
@@ -472,7 +469,6 @@ static void runPolicy(void)
             gLastDisplay = display;
             gLastShown = shown;
             gTouchFailures = 0;
-            if (gLevel >= 2) pushAudio(shown);   // the speakers follow what is shown (also a rotation made by someone else)
         }
         can = gLevel >= 2 && gMp.ready && active;
         readInputs(active);
@@ -498,6 +494,7 @@ static void runPolicy(void)
         }
         if (!gAgain) break;
     }
+    if (gLevel >= 2) pushAudio(gLastShown);   // once per event, after reading back the displayed angle
     gInPolicy = 0;
     const uint64_t now = nowMs();
     if (!coverReadbackWanted(can)) {
@@ -547,36 +544,9 @@ static void readInputs(int active)
     if (cover != gLastCover) {
         note("keyboard cover %s", coverName(cover));
         gLastCover = cover;
-        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());   // polling starts or stops
     }
     par_cover(&gAgent, cover, now);
     par_edge(&gAgent, edge, now);
-}
-
-static void takeService(Watched *w, io_service_t service);
-
-// Also poll PianoSensors' sequence while an edge can matter. Look for unregistered services every 30 s, up to 20 times.
-static void sensorsTick(void)
-{
-    double next = 0;
-    if (!gSensors.service && !gTestEdges && gSensorsLookups < 20) {
-        ++gSensorsLookups;
-        io_service_t service = findByClass(gSensors.cls);
-        if (service) takeService(&gSensors, service);
-        else next = 30;
-    }
-    long level = 0, seq = -1;
-    const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) &&
-                       level >= 4 && (gLastCover != PAR_COVER_ATTACHED || gAgent.cfg.cover_lock == PAR_LOCK_IGNORE);
-    if (wanted) {
-        const CGDirectDisplayID d = panelDisplay();
-        next = d && CGDisplayIsAsleep(d) ? 5 : 0.25;
-        if (readNumber(gSensors.service, SEQ_PROPERTY, &seq) && seq != gSensorsSeq) {
-            gSensorsSeq = seq;
-            runPolicy();
-        }
-    }
-    if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
 }
 
 static void reloadPrefs(void)
@@ -612,26 +582,22 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
     if (service != w->service) return;
     if (type == kIOMessageServiceIsTerminated) {
         note("%s went away", w->cls);
-        if (w->interest) IOObjectRelease(w->interest);
-        if (w->service) IOObjectRelease(w->service);
-        w->interest = w->service = 0;
+        releaseService(w);
     }
-    if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
-        if (w == &gSensors && !w->service) {
-            gSensorsLookups = 0;
-            CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());
-        }
-        runPolicy();
-    }
+    if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) runPolicy();
 }
 
 static void takeService(Watched *w, io_service_t service)
 {
     w->service = service;
-    IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, interest, w, &w->interest);
+    kern_return_t kr = IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, interest, w, &w->interest);
+    if (kr != KERN_SUCCESS) {
+        note("could not watch %s (%#x)", w->cls, kr);
+        releaseService(w);
+        return;
+    }
     if (w == &gSensors) {
-        gSensorsSeq = -1;
-        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());
+        subscribe();
     } else if (w == &gTouch) {
         gTouchFailures = 0;
         gAgent.touch = -1;
@@ -710,10 +676,9 @@ static void unwatchSignal(dispatch_source_t source, int sig, const struct sigact
 
 static void unwatch(Watched *w)
 {
-    if (w->interest) IOObjectRelease(w->interest);
-    if (w->service) IOObjectRelease(w->service);
+    releaseService(w);
     if (w->matching) IOObjectRelease(w->matching);
-    w->interest = w->service = w->matching = 0;
+    w->matching = 0;
 }
 
 static int runDaemon(void)
@@ -722,23 +687,18 @@ static int runDaemon(void)
         (void)t;
         runPolicy();
     });
-    gSensorsTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {
-        (void)t;
-        sensorsTick();
-    });
     struct sigaction previousHup, previousTerm, previousInt;
-    dispatch_source_t hup = gTimer && gSensorsTimer ? watchSignal(SIGHUP, &previousHup) : NULL;
+    dispatch_source_t hup = gTimer ? watchSignal(SIGHUP, &previousHup) : NULL;
     dispatch_source_t term = hup ? watchSignal(SIGTERM, &previousTerm) : NULL;
     dispatch_source_t interrupt = term ? watchSignal(SIGINT, &previousInt) : NULL;
     int result = 1;
     if (interrupt && CGDisplayRegisterReconfigurationCallback(reconfigured, NULL) == kCGErrorSuccess) {
         CFRunLoopAddTimer(CFRunLoopGetMain(), gTimer, kCFRunLoopDefaultMode);
-        CFRunLoopAddTimer(CFRunLoopGetMain(), gSensorsTimer, kCFRunLoopDefaultMode);
         const int prefsToken = watchNotification(PREFS_NOTIFICATION, ^{ prefsChanged(); });
         const int displayToken = watchNotification(DISPLAY_NOTIFICATION, ^{ runPolicy(); });
         gRunning = 1;
+        subscribe();
         runPolicy();
-        sensorsTick();
         CFRunLoopRun();
         gRunning = 0;
         if (displayToken >= 0) notify_cancel(displayToken);
@@ -747,11 +707,6 @@ static int runDaemon(void)
         result = 0;
     } else {
         note("could not set up rotation timers, signal handlers or display notifications");
-    }
-    if (gSensorsTimer) {
-        CFRunLoopTimerInvalidate(gSensorsTimer);
-        CFRelease(gSensorsTimer);
-        gSensorsTimer = NULL;
     }
     if (gTimer) {
         CFRunLoopTimerInvalidate(gTimer);
@@ -770,7 +725,7 @@ static void probe(void)
     CGDirectDisplayID ids[8];
     uint32_t n = 0;
     if (CGGetOnlineDisplayList(8, ids, &n) != kCGErrorSuccess) n = 0;
-    printf("piano-rotated --probe: level %d (boot arguments: piano-rotate=%ld), test edges %d\n", gLevel, bootNumber("piano-rotate", 0, 0, 3),
+    printf("piano-rotated --probe: level %d (boot arguments: piano-rotate=%ld), test edges %d\n", gLevel, (long)rotationLevel(),
            gTestEdges);
     const CGDirectDisplayID d = panelDisplay();
     for (uint32_t i = 0; i < n; ++i) {
@@ -788,7 +743,6 @@ static void probe(void)
                display ? ((int (*)(id, SEL))objc_msgSend)(display, gMp.get) : -1, mpBool(display, gMp.sensor, -1));
     }
     long v = -1;
-    if (!gSensors.service) gSensors.service = findByClass(gSensors.cls);
     long level = 0, seq = -1;
     printf("  PianoSensors: %s, level %ld, %s %s, %s %ld\n", gSensors.service ? "found" : "not found",
            readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) ? level : 0L, EDGE_PROPERTY,
@@ -869,9 +823,9 @@ int main(int argc, char **argv)
             }
         }
         readBootArgs();
-        gLevel = level >= 0 ? level : (int)bootNumber("piano-rotate", 0, 0, 3);
+        gLevel = level >= 0 ? level : rotationLevel();
         if (!gLevel && !doProbe && set < 0) {
-            note("piano-rotate is 0 or absent: not running");
+            note("piano-rotate is 0: not running");
             return 0;
         }
         ParConfig config;

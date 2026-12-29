@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Synthetic boot arguments, preferences, display and cover. Never load the real rotation backend.
+#define IOServiceOpen fixture_open
+#define IOServiceClose fixture_close
+#define IOServiceAddInterestNotification fixture_interest
+#define IOObjectRelease fixture_release
+#define IOIteratorNext fixture_next
 #define main rotated_main
 #define sysctlbyname fixture_sysctlbyname
 #define dlopen unexpected_dlopen
@@ -23,6 +28,42 @@
 #include <math.h>
 #include <unistd.h>
 #include "check.h"
+
+static const uint32_t kBuiltinPanelVendor = 0x610, kBuiltinPanelModel = 0x756e6b6e;
+static int opened, closed, released, sensor_edge;
+static io_service_t next_service;
+static IOServiceInterestCallback callback;
+static void *callback_ctx;
+
+kern_return_t fixture_open(io_service_t service, task_port_t task, uint32_t type, io_connect_t *connection)
+{
+    CHECK(service == gSensors.service && task == mach_task_self() && !type);
+    *connection = 100 + ++opened;
+    return KERN_SUCCESS;
+}
+kern_return_t fixture_close(io_connect_t connection)
+{
+    CHECK(connection == (io_connect_t)(101 + closed));
+    ++closed;
+    return KERN_SUCCESS;
+}
+kern_return_t fixture_interest(IONotificationPortRef port, io_service_t service, const io_name_t name,
+                               IOServiceInterestCallback fn, void *ctx, io_object_t *token)
+{
+    CHECK(port == gPort && service && !strcmp(name, kIOGeneralInterest));
+    callback = fn;
+    callback_ctx = ctx;
+    *token = service + 100;
+    return KERN_SUCCESS;
+}
+kern_return_t fixture_release(io_object_t object) { CHECK(object); ++released; return KERN_SUCCESS; }
+io_object_t fixture_next(io_iterator_t iterator)
+{
+    CHECK(iterator == 10);
+    io_service_t s = next_service;
+    next_service = 0;
+    return s;
+}
 
 static char merged[PIANO_BOOT_ARGS_MAX];
 static const char *legacy;
@@ -94,6 +135,13 @@ Boolean fixture_lock(CFStringRef key, CFStringRef app, Boolean *valid)
 
 CFTypeRef fixture_property(io_registry_entry_t service, CFStringRef key, CFAllocatorRef allocator, IOOptionBits options)
 {
+    if (service == gSensors.service && service) {
+        CHECK(!options);
+        int level = 4;
+        if (CFEqual(key, CFSTR(SENSORS_LEVEL_PROPERTY))) return CFNumberCreate(allocator, kCFNumberIntType, &level);
+        CHECK(CFEqual(key, CFSTR(EDGE_PROPERTY)));
+        return CFNumberCreate(allocator, kCFNumberIntType, &sensor_edge);
+    }
     CHECK(service == 1 && CFEqual(key, CFSTR(COVER_PROPERTY)) && !options);
     return CFNumberCreate(allocator, kCFNumberIntType, &cover_attached);
 }
@@ -502,9 +550,8 @@ static void test_agent(void)
     fire_policy_timer();
     expect_policy_idle();
 
-    // Fail-safe: MIPLAY off (the read answers -1: the agent never turns it on), an unusable request in force and a refused
-    // write (one line and a retry at the next rotation: a refusal does not disable the agent), and the sysctl absent (no
-    // PianoAudio: latched for the run) — each gets one look per shown change, a line at most, and the rotations go on.
+    // The MIPLAY sysctl can arrive after login. Never turn on MIPLAY, and check
+    // its current rotation again on real events even if the panel did not move.
     const int safe_writes = audio_writes, safe_reads = audio_reads, safe_attempts = audio_attempts;
     panel_angle = 180;
     audio_miplay = 0;   // MIPLAY off
@@ -514,31 +561,30 @@ static void test_agent(void)
     panel_angle = 270;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 1);   // off: latched after the first look
-    gAudioOff = 0;   // white-box: the next failure kind in a fresh agent run
+    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 2);
     audio_miplay = 9;   // an unusable request in force: the read still decodes a rotation (Android's 1), the write is refused
     panel_angle = 0;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 2 && audio_attempts == safe_attempts);
+    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 3 && audio_attempts == safe_attempts);
     panel_angle = 180;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 3 && audio_attempts == safe_attempts + 1);
+    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 4 && audio_attempts == safe_attempts + 1);
     panel_angle = 270;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 4 && audio_attempts == safe_attempts + 2);
+    CHECK(gAgent.shown == 270 && audio_writes == safe_writes && audio_reads == safe_reads + 5 && audio_attempts == safe_attempts + 2);
     audio_miplay = 33;
     audio_refuses = 1;
     panel_angle = 0;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 5 && audio_attempts == safe_attempts + 2);
+    CHECK(gAgent.shown == 0 && audio_writes == safe_writes && audio_reads == safe_reads + 6 && audio_attempts == safe_attempts + 2);
     panel_angle = 180;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 6 && audio_attempts == safe_attempts + 3);
+    CHECK(gAgent.shown == 180 && audio_writes == safe_writes && audio_reads == safe_reads + 7 && audio_attempts == safe_attempts + 3);
     audio_refuses = 0;
     panel_angle = 270;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
@@ -548,13 +594,47 @@ static void test_agent(void)
     panel_angle = 0;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 0 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 8);
+    CHECK(gAgent.shown == 0 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 9);
     panel_angle = 90;
     reconfigured(panel_id, kCGDisplaySetModeFlag, NULL);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-    CHECK(gAgent.shown == 90 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 8);   // absent: latched too
+    CHECK(gAgent.shown == 90 && audio_writes == safe_writes + 1 && audio_reads == safe_reads + 10);
+    audio_absent = 0;
+    runPolicy();
+    CHECK(audio_writes == safe_writes + 2 && audio_miplay == 17);
+    runPolicy();
+    CHECK(audio_writes == safe_writes + 2);  // already current
+    audio_miplay = 33;   // another console session steered the speakers
+    runPolicy();
+    CHECK(audio_writes == safe_writes + 3 && audio_miplay == 17);
     expect_policy_idle();
 
+    // Drive the actual matching and interest callbacks with overlapping/stale messages.
+    gTestEdges = 0;
+    gLevel = 1;
+    panel_angle = 0;
+    cover_attached = 0;
+    par_init(&gAgent, &config);
+    for (unsigned cycle = 0; cycle < 12; ++cycle) {
+        sensor_edge = PS_EDGE_NONE;
+        next_service = cycle + 20;
+        matched(&gSensors, 10);
+        CHECK(gSubscription && callback && opened == (int)cycle + 1);
+        callback(callback_ctx, cycle + 19, kIOMessageServiceIsTerminated, NULL);
+        CHECK(gSensors.service == cycle + 20);
+        sensor_edge = PS_EDGE_LEFT;
+        callback(callback_ctx, gSensors.service, kIOMessageServicePropertyChange, NULL);
+        CHECK(gAgent.edge == PS_EDGE_LEFT);
+        time_ms += config.rot.settle_ms;
+        runPolicy();
+        CHECK(gLastWant == 90 && !par_deadline(&gAgent, time_ms, 0));
+        callback(callback_ctx, gSensors.service, kIOMessageServiceIsTerminated, NULL);
+        CHECK(!gSubscription && !gSensors.service && gAgent.edge == PS_EDGE_NONE && closed == opened);
+    }
+    next_service = 40;
+    matched(&gSensors, 10);
+    unwatch(&gSensors);
+    CHECK(opened == 13 && closed == opened && released == 2 * closed);
     gRunning = 0;
     CFRunLoopTimerInvalidate(gTimer);
     CFRelease(gTimer);
@@ -562,7 +642,7 @@ static void test_agent(void)
     CFRelease(published_edge);
     CFRelease(cached_edge);
     puts("PASS daemon policy: preferences, four angles, edge bounce, cover recovery, display replacement, detach race, idle and "
-         "the audio steering (rotation follows shown, idempotent, MIPLAY off/unusable/refused/absent fail-safes)");
+         "the audio steering (rotation follows shown, idempotent, MIPLAY off/unusable/refused/absent and return)");
 }
 
 static void test_stop_signal(int sig)
@@ -588,7 +668,8 @@ static void test_stop_signal(int sig)
 int main(void)
 {
     strcpy(merged, "piano-auto-rotate=0 piano-rotated=3 piano-rotate-test=1");
-    expect_off();
+    readBootArgs();
+    CHECK(rotationLevel() == 3);
     strcpy(merged, "piano-rotate=2 piano-rotate=0");
     expect_off();
     strcpy(merged, "piano-rotate=2junk");
@@ -618,8 +699,9 @@ int main(void)
     readBootArgs();
     CHECK(bootNumber("piano-rotate", 0, 0, 3) == 1 && legacy_reads == 1);
     merged_error = EPERM;
-    expect_off();
-    CHECK(legacy_reads == 1);                  // a failing merged read cannot enable the agent via legacy args
+    readBootArgs();
+    CHECK(!gBootArgs[0]);
+    CHECK(legacy_reads == 1);                  // a failed merged read never consumes stale legacy arguments
 
     CHECK(panelDisplay() == 0);               // external-only configuration
     char why[100];
@@ -647,7 +729,7 @@ int main(void)
     CHECK(degreesShown(panelDisplay()) == -1);
     gDisplayOverride = 1;
     CHECK(panelDisplay() == 1);
-    printf("PASS daemon: default-off before backend setup, exact late arguments, legacy fallback, panel selection and read-back\n");
+    printf("PASS daemon: default rotation and explicit off before backend setup, exact late arguments, legacy fallback, panel selection and read-back\n");
     test_agent();
     test_stop_signal(SIGTERM);
     test_stop_signal(SIGINT);

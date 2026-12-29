@@ -22,15 +22,14 @@
  *
  * The off/on rules are AutoStream.h's (Ubuntu v1.1.1's fix as a rule): one request outstanding per client, no nested close, the first
  * event kept also before the enable's answer, a re-arm when it never comes, a disable first when the hub's state is unknown. The
- * outputs change only when their value does; a sequence number moves with every change (the consumers poll it, sensors.md section 5).
+ * outputs change only when their value does; a sequence number moves with every change (edge and light consumers receive change notifications).
  * Stream on/off and its failures are logged through a limiter per stream (a burst of 8 lines, then one per 30 s, the lines left out
  * counted in the next one); the counters in ss_status are always complete.
  *
  * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables all
  * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
- * QRTR DEL_CLIENT); the guard's strike (ss_off) sends nothing more: the outputs go to rest (the edge "none", the light's consumer told
- * to leave automatic mode once), every later packet is ignored, and the ports that carried a stream are closed when the glue says the
- * DSP may still be told (ss_close_all). Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
+ * QRTR DEL_CLIENT). A service change invalidates the session and its readings.
+ * Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
  * library; host-tested against a simulated hub (tests/streams.c). */
 #ifndef SENSORS_STREAM_H
 #define SENSORS_STREAM_H
@@ -61,7 +60,7 @@ typedef struct {
     int edge;                            /* piano-sensors-edge: PS_EDGE_* (ps_edge_name), PS_EDGE_NONE while the stream is off */
     uint64_t seq;                        /* piano-sensors-seq: moves with every change of the three */
     unsigned changed;                    /* SS_OUT_*: what moved in this publication */
-    int light_valid, light_fault;         /* target belongs to this live session; fault latches for the boot */
+    int light_valid, light_fault;         /* target belongs to this live session; fault retained for the backlight ABI */
     uint32_t light_session;
     SxColour colour;
 } SsOutputs;
@@ -78,12 +77,9 @@ typedef struct {
     void (*trace)(void *context, const char *line);
     /* The outputs changed (SsOutputs.changed says which). */
     void (*publish)(void *context, const SsOutputs *out);
-    /* The light's consumer is told to leave automatic mode (PianoBacklightAmbient -1): the stream failed for the boot or the guard
-     * struck after a target was given. At most once per boot. */
-    void (*leave)(void *context);
     /* Close the stream's port (the glue's piano_qrtr_close: DEL_CLIENT); a later ss_port_opened gives it a new one. */
     void (*close_port)(void *context, int stream);
-    /* Read-only guard admission for extra traffic. These requests have their own pacing and failure budget. */
+    /* Read-only guard admission for extra traffic. These requests have their own pacing and backoff. */
     int (*may_extra)(void *context);
     /* An AMD moving state while armed (display off, cover detached, awake), rate-limited: PianoPolicy's user-active request. */
     void (*motion)(void *context);
@@ -118,7 +114,7 @@ typedef struct {
 } SsLog;
 
 typedef struct {
-    int open;                            /* the glue has a port for it (0 after ss_force_off / ss_close_all until ss_port_opened) */
+    int open;                            /* the glue has a port for it (0 after ss_force_off until ss_port_opened) */
     int up;                              /* the port's view of service 400 */
     uint32_t generation;
     int found;                           /* the level-3 list has its default sensor */
@@ -133,7 +129,6 @@ typedef struct {
     uint32_t rearmed_seen;               /* ... and its re-arms already logged */
     uint32_t sample_session;             /* the session whose first sample was logged */
     int last_state;                      /* the stream's state as last logged */
-    int ever_sent;                       /* a request went out on this port (its client exists at the hub) */
     const char *why;                     /* why it is not wanted (the off line's reason) */
     SsLog log;
     uint32_t requests, refused_port, responses, refused_hub, timeouts, reports, samples, unreliable, physical, errors;
@@ -147,7 +142,6 @@ typedef struct {
     SxSample sample;                     /* timestamp 0 before this session's first sample */
     uint64_t last_ticks;                  /* most recent accepted SSC timestamp in this session */
     uint64_t request_at;                 /* extra requests are paced independently of light and accel */
-    unsigned failures;                   /* boot-latched budget, across ports and sessions */
     int close_pending;                   /* a refused disable left a subscription possibly active */
     int32_t heading_mdeg;
 } SsExtra;
@@ -171,9 +165,6 @@ typedef struct {
     int gyro_logged;                     /* the gyro log's burst is done: its stream stays off for the boot */
     int gyro_first_logged;               /* its first sample line went out */
     int asleep;                          /* ss_sleep: a system sleep is under way */
-    int off;                             /* ss_off: the guard struck (for the rest of the boot) */
-    int left;                            /* ops->leave was called */
-    int target_given;                    /* a target was published (leaving automatic mode then means something) */
     SsOutputs out;
     int lux_pending;
     uint64_t lux_ms;
@@ -181,7 +172,6 @@ typedef struct {
 
 void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config);
 int ss_enabled(const SsEngine *e, int stream);
-int ss_can_open(const SsEngine *e, int stream);
 /* Last sample of an acknowledged extra session, or null. Includes unreliable status. */
 const SsExtra *ss_extra_sample(const SsEngine *e, int stream);
 /* Sleep acknowledgement depends on the base streams. Close remaining extras at the same boundary. */
@@ -200,7 +190,7 @@ void ss_from_list(SsEngine *e, const ScClient *list);
 void ss_conditions(SsEngine *e, const SsConditions *c);
 /* Set only the two accelerometer demand fields from the level-4 mode and piano-rotated's existing settings. */
 void ss_rotation_demand(SsConditions *c, unsigned mode, unsigned agent, int test_edges, int ignore_cover, int bench_cover);
-/* The level-4 accelerometer gate: consumer, display on, and MCU cover detached unless the consumer needs docked samples. */
+/* The level-4 accelerometer gate: consumer, display on, lid open, and MCU cover detached unless the consumer needs docked samples. */
 int ss_accel_wanted(const SsConditions *c);
 /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */
 const char *ss_accel_blocker(const SsConditions *c);
@@ -221,10 +211,6 @@ uint64_t ss_deadline(const SsEngine *e);
 int ss_idle(const SsEngine *e);
 /* The sleep's wait is over: each stream not idle has its port closed (the hub drops its requests) and starts afresh on a new one. */
 void ss_force_off(SsEngine *e);
-/* The guard struck: nothing more is sent, the outputs go to rest, every later packet is ignored (for the rest of the boot). */
-void ss_off(SsEngine *e);
-/* After ss_off, when the DSP may still be told: the ports that carried a request are closed (the hub forgets their streams). */
-void ss_close_all(SsEngine *e);
 /* One line about the stream for the status property. */
 void ss_status(const SsEngine *e, int stream, char *out, uint32_t size);
 const char *ss_stream_name(int stream);

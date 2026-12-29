@@ -5,7 +5,7 @@
 # tooling/k27/stage-soft-metal.py --boot-run). Puts the agent from DIR (default /private/var/piano/rotated, where stage-soft-metal.py
 # --file stages it) at /usr/local/libexec/piano-rotated and its launchd job in /Library/LaunchAgents, both owned by root (launchd
 # refuses a job file that is not), then loads it into the console user's session if someone is logged in; otherwise the next login
-# window or login takes it. The agent still does nothing without the kernel boot argument piano-rotate (docs/drivers/sensors.md 5a).
+# window or login takes it. Rotation and touch default on. Set piano-rotate=0 to disable the agent.
 # Undo: launchctl bootout gui/<uid>/com.unixnu.piano-rotated; rm /Library/LaunchAgents/com.unixnu.piano-rotated.plist
 #       /usr/local/libexec/piano-rotated
 set -eu

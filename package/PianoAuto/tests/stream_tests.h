@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Included by auto_host.c:
 //   stream   AutoStream.c: one request outstanding, no nested close, the first event never dropped (also before the enable's answer),
 //            readings resume after every off/on (Ubuntu v1.1.1's bug, 20 cycles), re-arm on a missing first event, timeouts and late
-//            answers, the hub's error events, backoff and giving up, deadlines
+//            answers, the hub's error events, bounded backoff, deadlines
 //   light    AutoLight.c over SensorsPolicy's ps_als_step: the first sample at once, smoothing to the curve with ticks only while moving,
 //            the stream off with the display or the lid, and the fresh start at wake (no fade from the level before the sleep)
 #ifndef PIANO_AUTO_STREAM_TESTS_H
@@ -148,30 +149,33 @@ static void test_stream(void)
     CHECK(send_now(&st, 1010) == PAS_ACT_DISABLE);
     pas_response(&st, 1, 1020);
     CHECK(send_now(&st, 1020) == PAS_ACT_ENABLE);
-    // errors in a row end it; a late answer then changes nothing
-    pas_init(&st, &c);
-    pas_want(&st, 1, 0);
-    for (unsigned i = 0; i < c.failures; ++i) pas_error(&st, 0);
-    CHECK(st.state == PAS_FAILED);
-    pas_init(&st, &c);
-    pas_want(&st, 1, 0);
-    send_now(&st, 0);
-    for (unsigned i = 0; i < c.failures; ++i) pas_error(&st, 0);
-    pas_response(&st, 1, 10);
-    CHECK(st.state == PAS_FAILED && st.outstanding == PAS_ACT_NONE && send_now(&st, 100000) == PAS_ACT_NONE);
-
-    // refused enables: backoff 1, 2, 4, 8, 16 s, then failed for the boot
+    // refused enables: backoff 1, 2, 4, 8, 16, 32, 32 s while wanted, never an end
     pas_init(&st, &c);
     pas_want(&st, 1, 0);
     uint64_t t = 0;
-    for (uint32_t i = 0, backoff = 1000; i < 6; ++i, backoff *= 2) {
+    for (uint32_t i = 0, backoff = 1000; i < 12; ++i, backoff = backoff * 2 > 32000 ? 32000 : backoff * 2) {
         CHECK(send_now(&st, t) == PAS_ACT_ENABLE);
         pas_response(&st, 0, t);
-        if (i < 5) CHECK(st.state == PAS_OFF && st.retry_at == t + backoff && send_now(&st, t + backoff - 1) == PAS_ACT_NONE);
+        CHECK(st.state == PAS_OFF && st.retry_at == t + backoff && send_now(&st, t + backoff - 1) == PAS_ACT_NONE);
+        CHECK(pas_deadline(&st, t) == t + backoff);
         t = st.retry_at;
     }
-    CHECK(st.state == PAS_FAILED && st.errors == 6 && send_now(&st, t + 100000) == PAS_ACT_NONE && pas_deadline(&st, t) == 0);
-    CHECK(pas_event(&st, t) == PAS_EV_DROP);
+    CHECK(st.errors == 12 && send_now(&st, t) == PAS_ACT_ENABLE);
+    pas_response(&st, 1, t + 5);
+    CHECK(st.state == PAS_ON && st.fails == 0 && pas_event(&st, t + 6) == PAS_EV_FIRST);
+    // the next open asks at once, whatever failed before
+    pas_init(&st, &c);
+    pas_want(&st, 1, 0);
+    for (unsigned i = 0; i < 6; ++i) {
+        send_now(&st, st.retry_at);
+        pas_response(&st, 0, st.retry_at);
+    }
+    t = st.retry_at - 1;
+    pas_want(&st, 0, t);
+    pas_want(&st, 1, t);
+    CHECK(send_now(&st, t) == PAS_ACT_ENABLE);
+    pas_response(&st, 1, t + 1);
+    CHECK(st.state == PAS_ON);
 
     // 20 off/on cycles (the S4 test on the host): every session's readings resume, each first sample marked
     pas_init(&st, &c);

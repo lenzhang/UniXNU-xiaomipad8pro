@@ -3,8 +3,8 @@
 <!-- UniXNU-piano: automatic display rotation on native macOS (docs/drivers/sensors.md section 5a). A global launch agent: install as
      /Library/LaunchAgents/com.unixnu.piano-rotated.plist (root:wheel 644) with the binary at /usr/local/libexec/piano-rotated
      (root:wheel 755); install-piano-rotated.sh does both. It runs in the login window's session and in each user's (WindowServer's
-     display configuration is a per-session service), and does nothing unless the kernel boot argument piano-rotate is 1 or more:
-     without it the agent exits at once with status 0 and launchd does not start it again (KeepAlive SuccessfulExit false). -->
+     display configuration is a per-session service). The default is rotation with touch.
+     With piano-rotate=0 the agent exits successfully and launchd leaves it stopped. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.unixnu.piano-rotated</string>

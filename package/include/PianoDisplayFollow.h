@@ -84,6 +84,8 @@ marked(IOService *display)
 	return m;
 }
 
+// Publication and stop portions SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
 class Follow {
 public:
 	using Callback = void (*)(void *context, int state);
@@ -99,52 +101,74 @@ public:
 		}
 		callback_ = callback;
 		onPublished_ = onPublished;
-		stopped_ = false;
 		context_ = context;
+		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
 		lock_ = IOLockAlloc();
 		if (lock_ == nullptr) {
 			return false;
 		}
 		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
 		if (match == nullptr) {
-			stop();
+			callback_ = nullptr;
+			onPublished_ = nullptr;
+			context_ = nullptr;
+			IOLockFree(lock_);
+			lock_ = nullptr;
 			return false;
 		}
 		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &Follow::published, this, nullptr);
 		match->release();
-		if (!notifier_) {
+		if (notifier_ == nullptr) {
 			stop();
 			return false;
 		}
 		return true;
 	}
 
-	// Serialized with start. Drain publication before removing interest. Either
-	// notifier may have a callback waiting on lock_ when removal begins.
-	void stop()
+	// Thread context, serialized with start(). Drains both notifiers before freeing the lock.
+	void
+	stop()
 	{
-		if (!lock_) return;
+		if (lock_ == nullptr) {
+			return;
+		}
 		IOLockLock(lock_);
-		stopped_ = true;
+		__atomic_store_n(&stopped_, 1u, __ATOMIC_RELEASE);
+		IONotifier *notifier = notifier_;
+		notifier_ = nullptr;
 		IOLockUnlock(lock_);
-		if (notifier_) notifier_->remove();
-		if (interest_) interest_->remove();
-		notifier_ = interest_ = nullptr;
-		OSSafeReleaseNULL(display_);
+		if (notifier != nullptr) {
+			notifier->remove();
+		}
+		IOLockLock(lock_);
+		IONotifier *interest = interest_;
+		IOService *display = display_;
+		interest_ = nullptr;
+		display_ = nullptr;
+		IOLockUnlock(lock_);
+		if (interest != nullptr) {
+			interest->remove();
+		}
+		OSSafeReleaseNULL(display);
 		__atomic_store_n(&state_, kUnknown, __ATOMIC_RELEASE);
-		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&marked_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&interested_, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&messages_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gen_, 0u, __ATOMIC_RELEASE);
 		callback_ = nullptr;
 		onPublished_ = nullptr;
 		context_ = nullptr;
-		IOLockFree(lock_);
+		IOLock *lock = lock_;
 		lock_ = nullptr;
+		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
+		IOLockFree(lock);
 	}
 
 	int state() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
 	bool dark() const { return state() == kOff; }
 	bool found() const { return __atomic_load_n(&found_, __ATOMIC_ACQUIRE) != 0; }
+	bool interested() const { return __atomic_load_n(&interested_, __ATOMIC_ACQUIRE) != 0; }
 	bool evented() const { return __atomic_load_n(&marked_, __ATOMIC_ACQUIRE) != 0 || changes() != 0; }
 	uint32_t changes() const { return __atomic_load_n(&messages_, __ATOMIC_ACQUIRE); }
 
@@ -197,20 +221,25 @@ private:
 		}
 		IOService *old = display_;
 		IONotifier *oldInterest = interest_;
+		const uint32_t gen = __atomic_add_fetch(&gen_, 1u, __ATOMIC_ACQ_REL);
 		service->retain();
 		display_ = service;
 		__atomic_store_n(&marked_, m ? 1u : 0u, __ATOMIC_RELEASE);
 		interest_ = service->registerInterest(gIOGeneralInterest, &Follow::interest, this, nullptr);
+		__atomic_store_n(&interested_, interest_ != nullptr ? 1u : 0u, __ATOMIC_RELEASE);
 		// Serialize the first read with callbacks. An old provider can still
 		// notify until its registration is removed below.
 		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
 		update(readState(service));
-		if (onPublished_) onPublished_(context_, service);
 		IOLockUnlock(lock_);
 		if (oldInterest != nullptr) {
 			oldInterest->remove();
 		}
 		OSSafeReleaseNULL(old);
+		if (onPublished_ && !__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) == gen) {
+			onPublished_(context_, service);
+		}
 	}
 
 	IOLock *lock_ = nullptr;
@@ -218,10 +247,9 @@ private:
 	IOService *display_ = nullptr;
 	Callback callback_ = nullptr;
 	PublishedCallback onPublished_ = nullptr;
-	bool stopped_ = false;
 	void *context_ = nullptr;
 	int state_ = kUnknown;
-	uint32_t marked_ = 0, found_ = 0, messages_ = 0;
+	uint32_t marked_ = 0, found_ = 0, interested_ = 0, messages_ = 0, gen_ = 0, stopped_ = 0;
 };
 
 } // namespace pianodisplay

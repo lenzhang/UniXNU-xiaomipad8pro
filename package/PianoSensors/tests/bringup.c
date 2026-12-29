@@ -14,7 +14,7 @@
 // the tid the client id), the tablet's failure reproduced with PaganiSensors' framing and the session released, the ladder (pag ->
 // meta, meta -> meta+ctx4 -> meta+ctx4+tid, the framing kept for next2), the ladder exhausted (released, no next2), the release withheld
 // from a DSP the glue says may not be told, the deadline (an open never answered: released well inside the PD's minute), an abort by
-// the glue, no release after a link loss, and the guard's file-service strike.
+// the glue, no release after a link loss, and recovery on a new channel.
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -407,6 +407,12 @@ static void tablet_failure(void)
     CHECK(dsp.order[dsp.messages - 1] == (1u << 8 | 1));                                 /* the release is the last message */
     CHECK(!ssr_core_step(&core) && dsp.messages == 6);                                   /* stopped: nothing more */
 
+    const uint32_t last_id = core.next_id;
+    dsp.init_rule = INIT_ALWAYS;
+    CHECK(ssr_core_retry(&core) && core.next_id == last_id && core.pack_done);
+    CHECK(run(100) && dsp.attaches == 2 && dsp.releases == 1 && dsp.next2s == 1);
+    CHECK(core.status.stage == SsrStListen);
+
     /* PaganiSensors' framing with the ladder (piano-sensors-rpc-frame=0): the control, then Linux's page in the same session */
     start(SSR_FRAME_PAG, 0, INIT_NEEDS_PAGE);
     CHECK(run(100) && dsp.next2s == 1 && dsp.inits == 2 && !dsp.init_page[0] && dsp.init_page[1] && dsp.releases == 0);
@@ -448,6 +454,14 @@ static void withheld_and_deadline(void)
     dsp.tell = 0;
     CHECK(!run(100) && dsp.releases == 0 && core.status.release == SSR_RELEASE_WITHHELD && logged("release withheld"));
 
+    CHECK(!ssr_core_retry(&core) && dsp.attaches == 1);
+    ssr_core_channel(&core, 0);
+    CHECK(ssr_core_step(&core) && core.status.stage == SsrStChannel);
+    dsp.tell = 1;
+    dsp.init_rule = INIT_ALWAYS;
+    ssr_core_channel(&core, 1);
+    CHECK(run(100) && dsp.attaches == 2 && dsp.next2s == 1 && core.status.stage == SsrStListen);
+
     /* an open never answered: 5 s per try, 1 s apart; the deadline (15 s after the attach) releases the session */
     start(0, 0, INIT_ALWAYS);
     dsp.silent_open = 1;
@@ -456,7 +470,7 @@ static void withheld_and_deadline(void)
     CHECK(dsp.release_at - dsp.attach_at >= SSR_DEADLINE_MS && dsp.release_at - dsp.attach_at < SSR_DEADLINE_MS + 7000);   /* < 59 s */
     CHECK(logged("the listener was not up within the deadline") && core.status.stage == -SsrStRegister);
 
-    /* the glue's abort while the bring-up is held (the guard struck, or quiet ran past the deadline) */
+    /* the glue's abort while the bring-up is held (quiet ran past the deadline) */
     start(0, 0, INIT_ALWAYS);
     dsp.silent_open = 1;
     for (unsigned i = 0; i < 50 && !dsp.opens; ++i) CHECK(ssr_core_step(&core));
@@ -582,21 +596,6 @@ static void controls(void)
     printf("PASS controls: a direct read of the arena faults, an unaligned word is refused, aligned words and bytes pass\n");
 }
 
-static void guard_strike(void)
-{
-    SgGuard g;
-    sg_init(&g, 0);
-    sg_strike(&g, SG_REASON_FILES);
-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILES && !sg_serve_files(&g) && !sg_may_request(&g, 1));
-    CHECK(!strcmp(sg_reason_name(SG_REASON_FILES), "the file service failed after the attach"));
-    sg_init(&g, 0);
-    const SgDsp fatal = {1, 1, 0, SG_CHARGER_UP, 1, 0, 0};
-    CHECK(sg_observe(&g, &fatal, 1) == SG_OFF && g.reason == SG_REASON_FATAL);
-    sg_strike(&g, SG_REASON_FILES);
-    CHECK(g.reason == SG_REASON_FATAL);                                                  /* the first reason stays */
-    printf("PASS guard: the file service's strike, off for the boot; an earlier reason kept\n");
-}
-
 int main(void)
 {
     void *map = mmap(NULL, SSR_ARENA_BYTES, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -610,7 +609,6 @@ int main(void)
     ladder();
     withheld_and_deadline();
     odd_offsets();
-    guard_strike();
     CHECK(arena_depth == 0);
     munmap(map, SSR_ARENA_BYTES);
     free(shadow);

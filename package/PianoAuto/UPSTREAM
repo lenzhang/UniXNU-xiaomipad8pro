@@ -1,4 +1,9 @@
-PianoAuto is UniXNU-piano's own code (GPL-2.0-or-later, LICENSE), written for this repository. Nothing is copied from elsewhere.
+PianoAuto is UniXNU-piano's own code (GPL-2.0-or-later, LICENSE), written for this repository.
+
+Recovery portions in AutoRotate.c/.h, AutoStream.c/.h, daemon/piano-rotated.m, tests/auto_host.c and tests/stream_tests.h
+derive from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/sensors/Sm8750Rotate (BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.).
+Piano retains its session, display, touch and speaker interfaces and takes edges on notification. See NOTICE.md.
 
 Uses, unchanged and from their own package (compiled from package/PianoSensors, not copied): SensorsPolicy.c/.h (ps_rotation_step,
 ps_rotation_defaults, the edges; ps_als_step, ps_als_curve: the light policy), SensorsOrient.c/.h and SensorsFixed.c/.h (which

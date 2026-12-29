@@ -1,6 +1,12 @@
 PianoSensors is UniXNU-piano's sensor package (BSD-2-Clause-Patent, LICENSE) built on the portable protocol code of PaganiSensors, the
 UniXNU community's sensor driver for another SM8750 device (OnePlus 13T, iOS). What it takes from other work, and from where:
 
+Sensor service lifetime and subscription changes derive from yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/sensors/Sm8750Sensors and drivers/soc/sensors/tests.
+The publication helper and fixture derive from drivers/common/include/Sm8750DisplayFollow.h and tests/display_follow_fixture.h.
+BSD-2-Clause-Patent. Copyright (c) 2026, Leo Zhang and UniXNU contributors. All rights reserved.
+See NOTICE.md for the mapping. These changes supersede the original boot-latched guard and add session recovery.
+
 UniXNU-Pagani-Drivers (github.com/Shad0w23333/UniXNU-Pagani-Drivers, 3d570b7653bf9831def8fe49b339b42990508d83, the revision the UniXNU
 board record for that device names), BSD-2-Clause-Patent (LICENSE sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b,
 the same text as UniXNU-sheng's). Host-tested there only ("nothing here has met the hardware yet"); its facts come from Qualcomm's BSD-3
