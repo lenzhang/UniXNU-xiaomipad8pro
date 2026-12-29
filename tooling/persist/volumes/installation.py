@@ -153,6 +153,10 @@ class Window:
         installed = dict(record, store=vars(self), main=dict(offset=main[0], size=main[1],
                          volumes=[keep[k] for k in sorted(keep)]))
         installed.pop('header_bitmap_sha256', None)
+        if 'boot' in installed:
+            from .build_volumes import boot_properties
+            if installed['boot'] != boot_properties(installed):
+                raise ValueError('new System does not name the preserved Data group')
         stage(esp, installed, files)
         self.publish(fd, update, progress)
         resume(esp, self.installed(fd))
@@ -183,6 +187,9 @@ def stage(esp, record, files):
             shutil.copyfileobj(src, out)
             out.flush()
             os.fsync(out.fileno())
+        with open(source, 'rb') as src, dest.open('rb') as saved:
+            if hashlib.file_digest(src, 'sha256').digest() != hashlib.file_digest(saved, 'sha256').digest():
+                raise OSError(f'ESP readback mismatch for {rel}')
         _sync_dir(dest.parent)
     temp = marker.with_suffix('.tmp')
     with temp.open('w') as out:

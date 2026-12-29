@@ -9,7 +9,7 @@ tab=$(printf '\t')
 while IFS="$tab" read -r source target; do
     if test -e "/in/os$source"; then mkdir -p "$target"; fi
 done < /in/os/usr/share/firmlinks
-for path in tmp log run vm folders db/dslocal/nodes/Default; do mkdir -p "private/var/$path"; done
+for path in tmp log run vm folders db/dslocal/nodes/Default/users; do mkdir -p "private/var/$path"; done
 mkdir -p private/tmp
 chmod 1777 private/var/tmp private/tmp Volumes
 if test -n "$SEED_USER"; then

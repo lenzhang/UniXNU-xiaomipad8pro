@@ -109,6 +109,17 @@ def store_commit(window, fd, prefix, extra):
     return present
 
 
+def plain_members(images):
+    """N12 already supplied plain members. Copy the OS once and leave both cryptexes as mount sources."""
+    def put(directory, disk, offset, length):
+        source = Path(images['OS'])
+        if source.stat().st_size > length:
+            raise ValueError('OS does not fit the main container')
+        system_disk.copy_into(source, disk, offset)
+        return dict(images, OS=None)
+    return put
+
+
 def make_system(disk, size, grown, directory, tools, members, recipe):
     """members writes verified OS directly at the main offset, returning paths of both plain cryptexes."""
     _, main = system_disk.geometry(size)

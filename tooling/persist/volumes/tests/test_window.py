@@ -220,6 +220,18 @@ class Files(unittest.TestCase):
             self.assertEqual(self.state()[1][1::2], hashes[1::2])
             self.assertEqual((self.esp/'boot').read_bytes(), b'27.3.1')
 
+    def test_direct_plain_members(self):
+        os_image = self.root/'os'
+        os_image.write_bytes(b'A'*P)
+        images = {'OS': os_image, 'Cryptex1,SystemOS': self.root/'os-cry', 'Cryptex1,AppOS': self.root/'app'}
+        self.target.write_bytes(b'B'*P*3)
+        deliver = direct.plain_members(images)
+        with self.assertRaises(ValueError):
+            deliver(self.root, self.target, P, P-1)
+        self.assertEqual(self.target.read_bytes(), b'B'*P*3)
+        self.assertEqual(deliver(self.root, self.target, P, P), dict(images, OS=None))
+        self.assertEqual(self.target.read_bytes(), b'B'*P+b'A'*P+b'B'*P)
+
     def test_direct_install(self):
         w = inst.Window('macos_data', P, (48 << 30)//P, 12345)
         with self.target.open('wb') as out:
@@ -262,6 +274,46 @@ class Files(unittest.TestCase):
         self.assertFalse(inst.resume(self.esp, self.window.installed(self.fd)))
         self.assertEqual(self.window.installed(self.fd).xid, 1)
         self.assertEqual((self.esp/'boot').read_bytes(), b'27.3')
+
+    def test_offline_group_and_gpt_on_file(self):
+        # Only the formatter and grow operation need stand-ins. Write the actual checkpoint and both tables.
+        os_path = self.root/'os'
+        def write_container(path, pages):
+            with path.open('wb') as out:
+                out.truncate(512*P)
+                for i, data in pages.items():
+                    os.pwrite(out.fileno(), data, i*P)
+        single = container('original', 'S')
+        apsb = bytearray(single[40])
+        apsb[1008:1024] = bytes(16)
+        single[40] = tools.seal(apsb)
+        write_container(os_path, single)
+        def isc(t, mkapfs, path, ids):
+            write_container(path, self.isc)
+        def empty(path, name, sensitive, identity):
+            pages = container('mock', {'Data':'D', 'Preboot':'B', 'VM':'V'}[name])
+            class Read:
+                def read(self, nums):
+                    return {n: pages.get(n, bytes(P)) for n in nums}
+                def data(self, start, count):
+                    return b''.join(self.read(range(start, start+count)).values())
+            return tools.Volume(Read(), 40, pages[40], files=True)
+        size = 24 << 30
+        with patch.object(sd, 'volume_tools', return_value=tools), patch.object(sd, 'isc_container', isc), \
+                patch.object(tools, 'empty_volume', empty), patch.object(tools.grow, 'grow_container'):
+            layout = sd.assemble(os_path, self.target, size, build.UUID, 'unused')
+        self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
+        self.assertEqual([v['role'] for v in layout['main']['volumes']], [tools.ROLES[r] for r in 'SDBV'])
+        with self.target.open('rb') as src:
+            for offset, data in sd.gpt(size):
+                self.assertEqual(os.pread(src.fileno(), len(data), offset), data)
+
+    def test_bad_esp_readback_precedes_checkpoint(self):
+        self.populate()
+        with patch.object(inst.shutil, 'copyfileobj', side_effect=lambda src, out: out.write(b'bad')), \
+                self.assertRaisesRegex(OSError, 'ESP readback'):
+            self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        self.assertEqual(self.state()[0].xid, 1)
 
     def test_pair_gpt(self):
         size = 24 << 30
