@@ -10,8 +10,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
+#include <cstdlib>
+#include <latch>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -434,7 +434,7 @@ void concurrentStopDeadlines()
 {
     // Stop before dispatch, while waiting, or inside the XNU call itself.
     // The latter two must leave closure to the next ONCE invocation.
-    for (unsigned stage : {0u, 1u, 2u}) for (unsigned reject : {0u, 1u, ~0u}) {
+    for (unsigned stage : {0u, 1u, 2u, 3u}) for (unsigned reject : {0u, 1u, ~0u}) {
         PianoCdspStopWait active = {}, running = {};
         active.begin();
         running.begin();
@@ -449,13 +449,13 @@ void concurrentStopDeadlines()
             end = clock.deadline(6000);
             service.power.close(end, service);
         };
-        clock.ms = 500;
-        if (!stage) stop();
+        clock.ms = stage == 3 ? 0 : 500;
+        if (!stage || stage == 3) stop();
         if (stage == 1) clock.step = stop;
         if (stage == 2) service.duringAck = stop;
         service.fire(active, clock);
         CHECK(clock.ms == 6000 && service.attempts == 1 && end);
-        if (stage) CHECK(!service.closed && service.queued);
+        if (stage == 1 || stage == 2) CHECK(!service.closed && service.queued);
         while (service.queued && clock.ms <= end) service.fire(active, clock);
         CHECK(service.closed && !service.queued && clock.ms <= end);
         CHECK(acks == (reject != ~0u) && service.expiredLogs == acks);
@@ -465,6 +465,129 @@ void concurrentStopDeadlines()
         CHECK(active.active() && running.active());
     }
 }
+
+// Run the driver entry points with a real clock, a serialized call queue and
+// reference-counted service. Only the main test thread makes CHECKs.
+namespace threaded {
+using IOReturn = int32_t;
+constexpr auto kIOPMAckImplied = 0;
+namespace pianopower { constexpr unsigned kOn = 1; }
+constexpr unsigned kEvStop = 1, kEvRestart = 2;
+bool gServiceStopping;
+unsigned gStopRequested;
+PianoCdspStopWait gActive, gThreadRunning;
+using Steady = std::chrono::steady_clock;
+// Spend 6.8 s in ordinary builds. PIANO_CDSP_REALTIME=1 uses unscaled
+// 6 s worker, 6 s drain and 15 s XNU waits on the same monotonic clock.
+const auto tick = std::chrono::microseconds(std::getenv("PIANO_CDSP_REALTIME") ? 1000 : 250);
+struct Clock {
+    Steady::time_point origin = Steady::now();
+    uint64_t now() const { return (Steady::now() - origin) / tick; }
+    uint64_t deadline(unsigned delay) const { return now() + delay; }
+    void sleepUntil(PianoCdspStopWait &, uint64_t at) const {
+        std::this_thread::sleep_until(origin + tick * at);
+    }
+    void finish(PianoCdspStopWait &event) const { event.finish(); }
+} kStopClock;
+
+std::latch accepted{1}, returnFromAck{1}, paused{1}, resumeOff{1};
+std::atomic<unsigned> pending, destroyed, retired, attempts;
+uint64_t acceptedAt, pmElapsed;
+void wake(unsigned event) {
+    if (event == kEvStop && !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE) && accepted.try_wait()) {
+        paused.count_down();
+        resumeOff.wait(); // paused after the stopping check, before submit
+    }
+}
+void thread_call_free(int *call) {
+    delete call;
+    ++retired;
+}
+struct IOService {
+    void stop(IOService *) {}
+};
+struct PianoCdsp : IOService {
+    PianoCdspPower power;
+    bool resume = false;
+    int *powerCall = new int(0);
+    std::atomic<unsigned> references{1};
+    void retain() { ++references; }
+    void release() { if (--references == 0) { ++destroyed; delete this; } }
+    void queuePower(uint64_t at) {
+        *powerCall = 1; // ASan checks the lifetime on a late submission
+        if (at) kStopClock.sleepUntil(gActive, at);
+        ++pending;
+    }
+    int32_t acknowledgeSetPowerState() {
+        if (++attempts == 1) return kIOReturnNoMemory;
+        acceptedAt = kStopClock.now();
+        accepted.count_down(); // XNU can process the ack before the call returns
+        returnFromAck.wait();
+        return 0;
+    }
+    void PMstop() {
+        const auto start = kStopClock.now();
+        kStopClock.sleepUntil(power.draining, start + 15000);
+        pmElapsed = kStopClock.now() - start;
+    }
+    static void powerAck(void *, void *);
+    void stop(IOService *);
+    IOReturn setPowerState(unsigned long, IOService *);
+    void rejected(IOReturn, bool);
+    void expired();
+};
+void log(const char *, ...) {}
+#define say(...) log(__VA_ARGS__)
+#include "../PianoCdspPower.h"
+#undef say
+
+void contention()
+{
+    Rsc m(1);
+    const auto io = m.io();
+    PianoCdspDdr d = {};
+    d.bcms = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
+    CHECK(!d.tick(io, 1, false, 42000, true));
+    m.holdWrite = true;
+    CHECK(!d.stop(io) && d.installed);
+    gActive.begin();
+    gThreadRunning.begin();
+    auto *service = new PianoCdsp;
+    const auto start = kStopClock.now();
+    CHECK(service->setPowerState(0, nullptr) == 8000000);
+    std::thread callback([&] {
+        while (pending) {
+            --pending;
+            PianoCdsp::powerAck(service, nullptr);
+        }
+    });
+    accepted.wait();
+    CHECK(attempts == 2 && acceptedAt >= start + 6000 && acceptedAt < start + 8000);
+    CHECK(service->setPowerState(pianopower::kOn, nullptr) == kIOPMAckImplied);
+    IOReturn result = -1;
+    std::thread driver([&] { result = service->setPowerState(0, nullptr); });
+    paused.wait();
+    const auto stopStart = kStopClock.now();
+    service->stop(nullptr);
+    const auto elapsed = kStopClock.now() - stopStart;
+    CHECK(elapsed >= 6000 && elapsed < 8000 && pending == 1);
+    CHECK(service->power.draining.active() && gThreadRunning.active() && gActive.active());
+    service->release(); // only the callback and paused driver still own it
+    CHECK(!destroyed && !retired && !d.stop(io) && d.installed);
+    returnFromAck.count_down();
+    callback.join();
+    CHECK(pmElapsed >= 15000 && retired == 1 && !destroyed && !pending);
+    resumeOff.count_down();
+    driver.join();
+    CHECK(result == kIOPMAckImplied && destroyed == 1 && attempts == 2 && !pending);
+    CHECK(!d.stop(io) && d.installed && !d.releases && !Sm8750RpmhDrv2Owner());
+    m.completeLate();
+    CHECK(d.stop(io) && !d.installed && d.releases == 1);
+    std::printf("PM contention (%lld us/tick): ack %llu, stop %llu, PMstop %llu ticks\n",
+                (long long)tick.count(), (unsigned long long)(acceptedAt - start),
+                (unsigned long long)elapsed, (unsigned long long)pmElapsed);
+}
+} // namespace threaded
 
 void restartAndSuspend()
 {
@@ -539,6 +662,7 @@ int main()
     stopDeadlines();
     rejectedAcks();
     concurrentStopDeadlines();
+    threaded::contention();
     restartAndSuspend();
     std::printf("PianoCdsp RPMh host tests: %u checks, %u failures\n", checks, failures);
     return failures != 0;

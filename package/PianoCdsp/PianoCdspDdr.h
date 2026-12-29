@@ -43,7 +43,9 @@ struct PianoCdspPower {
     unsigned work = 0;
     uint64_t powerDeadline = 0, closeDeadline = 0;
     PianoCdspStopWait draining = {};
-    unsigned failures = 0; // serialized callback only
+    // Only the serialized callback updates the failure log throttle.
+    uint64_t failedDeadline = 0;
+    unsigned failures = 0;
 
     template <typename Port>
     bool submit(uint64_t deadline, Port &port) {
@@ -69,30 +71,40 @@ struct PianoCdspPower {
     bool run(PianoCdspStopWait &active, Clock &clock, Port &port) {
         const unsigned batch = __atomic_fetch_and(&work, Closing, __ATOMIC_ACQ_REL);
         const bool closing = batch & Closing;
-        const uint64_t due = __atomic_load_n(&powerDeadline, __ATOMIC_ACQUIRE);
-        if ((batch & Ack) && due) {
-            const uint64_t until = closing && closeDeadline < due ? closeDeadline : due;
-            const bool done = active.waitUntil(until, clock);
-            const auto result = port.acknowledgeSetPowerState();
-            if (result != 0) {
-                // No request was enqueued. Keep ownership, without blocking
-                // the call thread or giving the worker a fresh wait budget.
-                ++failures;
-                const bool retry = !closing || clock.now() < closeDeadline;
-                if (failures == 1 || !(failures % 100) || !retry) port.rejected(result, retry);
-                if (retry) {
-                    uint64_t next = clock.deadline(failures < 10 ? 50 : 250);
-                    if (closing && next > closeDeadline) next = closeDeadline;
-                    const unsigned old = __atomic_fetch_or(&work, Ack, __ATOMIC_ACQ_REL);
-                    if (!old || closing) port.queuePower(next);
-                    return false;
-                }
-            } else {
-                if (!done) port.expired();
-                failures = 0;
-            }
+        uint64_t due = __atomic_load_n(&powerDeadline, __ATOMIC_ACQUIRE);
+        if (!(batch & Ack) || !due) return closing;
+
+        const uint64_t until = closing && closeDeadline < due ? closeDeadline : due;
+        const bool done = active.waitUntil(until, clock);
+        if (due != __atomic_load_n(&powerDeadline, __ATOMIC_ACQUIRE)) return closing;
+        const auto result = port.acknowledgeSetPowerState();
+        if (result == 0) {
+            // XNU can already be dispatching another state change. Never
+            // erase a newer deadline when retiring this request.
+            __atomic_compare_exchange_n(&powerDeadline, &due, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (!done) port.expired();
+            return closing;
         }
-        return closing;
+
+        // No request was enqueued. Reuse the original absolute deadline.
+        // Even if the first failure coincides with close, allow one more
+        // submission without adding any sleep to the close budget.
+        if (failedDeadline != due) {
+            failedDeadline = due;
+            failures = 0;
+        }
+        ++failures;
+        const bool retry = !closing || failures == 1 || clock.now() < closeDeadline;
+        if (failures == 1 || !(failures % 100) || !retry) port.rejected(result, retry);
+        if (!retry) return true;
+
+        uint64_t next = clock.deadline(failures < 10 ? 50 : 250);
+        if (closing && next > closeDeadline) next = closeDeadline;
+        // If stop arrived during the attempt it already queued the final
+        // invocation. Otherwise this callback owns the delayed resubmission.
+        const unsigned old = __atomic_fetch_or(&work, Ack, __ATOMIC_ACQ_REL);
+        if (!old || closing) port.queuePower(next);
+        return false;
     }
 };
 
