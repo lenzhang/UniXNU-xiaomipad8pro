@@ -51,10 +51,11 @@ class UserPages(unittest.TestCase):
         self.assertEqual(len(found), 1, f'{name} in {path}')
         return found[0]
 
-    def run_c(self, test, header, text):
+    def run_c(self, test, headers):
         """True when the test passes; a compiler error is an error of the test itself."""
         with tempfile.TemporaryDirectory(prefix='user-pages-') as scratch:
-            (Path(scratch) / header).write_text(text)
+            for name, text in headers.items():
+                (Path(scratch) / name).write_text(text)
             binary = Path(scratch) / 'test'
             subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', f'-I{scratch}', HERE / 'user-pages' / test,
@@ -66,14 +67,14 @@ class UserPages(unittest.TestCase):
         lookup = lookup[lookup.index('\nvm_map_lookup_object_and_lock_entry('):]
         end = re.search(r'vm_map_range_sh_lock\(ctx, &tmp_map, vaddr,\s*(vaddr \+ [^,;]*), flags\);', lookup).group(1)
         text = 'static inline uint64_t lock_end(uint64_t vaddr, uint64_t fault_page_mask) { (void)fault_page_mask; return %s; }\n'
-        self.assertTrue(self.run_c('test_fault_range.c', 'range.h', text % end))
-        self.assertFalse(self.run_c('test_fault_range.c', 'range.h', text % 'vaddr + 16384'))
+        self.assertTrue(self.run_c('test_fault_range.c', {'range.h': text % end}))
+        self.assertFalse(self.run_c('test_fault_range.c', {'range.h': text % 'vaddr + 16384'}))
 
     def test_ends_of_objects_files_and_copies(self):
         fill = self.function('osfmk/vm/vm_map.c', 'vm_map_enter_fill_last_page')
         after = self.function('bsd/vm/vnode_pager.c', 'vnode_pagein_after_end')
         trim = self.function('osfmk/vm/vm_map.c', 'vm_map_copy_trim_to_target')
-        run = lambda *parts: self.run_c('test_page_ends.c', 'ends.h', '\n'.join(parts))
+        run = lambda *parts: self.run_c('test_page_ends.c', {'ends.h': '\n'.join(parts)})
         self.assertTrue(run(fill, after, trim))
         self.assertFalse(run(once(fill, 'vm_object_set_size(object, end, end);',
                                   'vm_object_set_size(object, object->vo_size, object->vo_size);'), after, trim))
@@ -90,7 +91,6 @@ class UserPages(unittest.TestCase):
         self.assertIn('object->vo_size + PAGE_MAX_SIZE - PAGE_SIZE;', self.source('osfmk/vm/vm_object.c'))
         self.assertIn('vm_map_trunc_page(copy->offset, VM_MAP_PAGE_MASK(map)) != copy->offset', self.source('osfmk/ipc/ipc_kmsg.c'))
         self.assertIn('total_size = vm_map_round_page(total_size, vm_map_page_mask(current_map()));', self.source('bsd/kern/sysv_shm.c'))
-        self.assertEqual(self.source('osfmk/vm/vm_fault.c').count('hdelta = vm_fault_block_to_object_end(hdelta,'), 1)
 
     def test_calls_of_a_process(self):
         param = self.source('osfmk/mach/vm_param.h')
@@ -98,17 +98,29 @@ class UserPages(unittest.TestCase):
                                                                               param.index('#define VM_USER_PAGES(count)'))]
         mman, fault = 'bsd/kern/kern_mman.c', 'osfmk/vm/vm_fault.c'
         advise, check, mincore = (self.function(mman, f) for f in ('madvise_sanitize', 'mincore_sanitize', 'mincore'))
-        block = self.function(fault, 'vm_fault_block_to_object_end')
-        run = lambda *parts: self.run_c('test_user_calls.c', 'calls.h', '\n'.join(parts))
-        self.assertTrue(run(macros, advise, check, mincore, block))
-        self.assertFalse(run(macros, once(advise, 'MIN(vm_map_page_mask(user_map), PAGE_MASK)', 'vm_map_page_mask(user_map)'),
-                             check, mincore, block))
+        end = self.function(fault, 'vm_fault_block_to_object_end')
+        found = re.findall(r'^\t\} else (\{\n\t\tvm_map_offset_t laddr, ldelta, hdelta;\n.*?^\t\}\n)', self.source(fault), re.M | re.S)
+        self.assertEqual(len(found), 1, 'the branch of vm_fault_internal() that maps a block')
+        block = found[0]
+        self.assertEqual(block.count('pmap_map_block_addr('), 1)
+
+        def run(advise=advise, mincore=mincore, end=end, block=block):
+            return self.run_c('test_user_calls.c', {'calls.h': '\n'.join((macros, advise, check, mincore, end)), 'block.h': block})
+        self.assertTrue(run())
+        self.assertFalse(run(advise=once(advise, 'MIN(vm_map_page_mask(user_map), PAGE_MASK)', 'vm_map_page_mask(user_map)')))
         kernel_pages = once(once(mincore, 'effective_page_shift = vm_map_page_shift(map);', 'effective_page_shift = PAGE_SHIFT;'),
                             'effective_page_size = vm_map_page_size(map);', 'effective_page_size = PAGE_SIZE;')
-        self.assertFalse(run(macros, advise, check, kernel_pages, block))
-        self.assertFalse(run(macros, advise, check, mincore,
-                             once(block, 'offset < object_size ? MIN(length, object_size - offset) : length',
-                                  'offset < object_size ? length : length')))
+        self.assertFalse(run(mincore=kernel_pages))
+        self.assertFalse(run(end=once(end, 'MIN(*length, object_size - offset)', '*length')))    # up to the entry's end
+        # Behind the object: its neighbour's memory mapped; nothing mapped and no error, a fault without end; the error not heard.
+        refused = 'return KERN_MEMORY_ERROR;'
+        self.assertFalse(run(end=once(end, refused, 'return KERN_SUCCESS;')))
+        self.assertFalse(run(end=once(end, refused, '{ *length = 0; return KERN_SUCCESS; }')))
+        self.assertFalse(run(block=once(block, """if (kr != KERN_SUCCESS) {
+			goto cleanup;
+		}
+
+		if (!object->pager_created &&""", 'if (!object->pager_created &&')))
 
     def test_the_page_sizes_given_out(self):
         loader = self.source('bsd/kern/mach_loader.c')

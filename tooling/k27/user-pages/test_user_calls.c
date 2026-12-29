@@ -29,7 +29,7 @@ typedef struct { int shift; } *vm_map_t;
 static __typeof__(*(vm_map_t)0) process = {14};
 #define current_map() (&process)
 
-enum { KERN_SUCCESS, EINVAL = 22, ENOMEM = 12, EFAULT = 14, Z_WAITOK = 1, Z_ZERO = 2 };
+enum { KERN_SUCCESS, KERN_MEMORY_ERROR = 10, EINVAL = 22, ENOMEM = 12, EFAULT = 14, Z_WAITOK = 1, Z_ZERO = 2 };
 enum { VM_SANITIZE_CALLER_MADVISE, VM_SANITIZE_CALLER_MINCORE, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, VM_SANITIZE_FLAGS_SIZE_ZERO_SUCCEEDS };
 #define vm_sanitize_get_kr(kr) (kr)
 #define kalloc_data(size, flags) calloc(1, size)
@@ -121,16 +121,80 @@ counts(void)
 	assert(VM_USER_PAGES_ROUND(0) == 0 && VM_USER_PAGES_ROUND(1) == 1 && VM_USER_PAGES_ROUND(4) == 1 && VM_USER_PAGES_ROUND(5) == 2);
 }
 
+// A program touches an address of an entry of whole 16 KiB pages over contiguous device memory. block.h is the branch of
+// vm_fault_internal() that maps such memory in one go; below it is a pmap that notes what physical memory the program got.
+typedef uint64_t addr64_t, pmap_paddr_t;
+typedef unsigned ppnum_t, vm_prot_t;
+typedef struct pmap { uint64_t va, pa, pages; int calls; } *pmap_t;
+typedef struct { uint64_t vo_size, vo_shadow_offset; bool pager_created, phys_contiguous; unsigned wimg_bits; } *vm_object_t;
+typedef struct { uint64_t vme_start, vme_end, offset; vm_object_t object; } *vm_map_entry_t;
+struct real_map { pmap_t pmap; };
+#define VM_OBJECT_NULL NULL
+#define VME_OBJECT(entry) ((entry)->object)
+#define VME_OFFSET(entry) ((entry)->offset)
+#define VM_MAP_PAGE_ALIGNED(address, mask) (!((address) & (mask)))
+#define vm_map_lock_ctx_from_parent_address(ctx, address) ((void)(ctx), (address))
+enum { VM_WIMG_MASK = 0xff, VM_MEM_SUPERPAGE = 0x100, ENTRY = 0x10000000, MEMORY = 0x80000000 };
+
+static kern_return_t
+pmap_map_block_addr(pmap_t pmap, addr64_t va, pmap_paddr_t pa, uint32_t pages, vm_prot_t prot, int attributes, unsigned flags)
+{
+	(void)prot; (void)attributes; (void)flags;
+	*pmap = (struct pmap){va, pa, pages, pmap->calls + 1};
+	return KERN_SUCCESS;
+}
+
+static kern_return_t
+block_fault(vm_map_entry_t entry, vm_object_t object, struct real_map *real_map, uint64_t vaddr, pmap_t caller_pmap,
+    uint64_t caller_pmap_addr, ppnum_t *physpage_p)
+{
+	const int fault_page_shift = PAGE_SHIFT;
+	const vm_prot_t prot = 3;
+	void *ctx = NULL;
+	kern_return_t kr;
+#include "block.h"
+	kr = KERN_SUCCESS;
+cleanup:
+	return kr;
+}
+
+static void
+touch(uint64_t object_pages, uint64_t entry_offset, uint64_t at)
+{
+	__typeof__(*(vm_object_t)0) object = {object_pages * PAGE_SIZE, MEMORY, false, true, 0};
+	const uint64_t whole = (object.vo_size + 16383) & ~16383ull;
+	__typeof__(*(vm_map_entry_t)0) entry = {ENTRY, ENTRY + whole, entry_offset, &object};
+	for (int caller = 0; caller < 2; caller++) {			// the program's own pmap, and one the caller names
+		struct pmap pmap = {0, 0, 0, 0};
+		struct real_map map = {&pmap};
+		ppnum_t physical = 0;
+		const kern_return_t kr = block_fault(&entry, &object, &map, ENTRY + at, caller ? &pmap : NULL, ENTRY + at, &physical);
+		if (entry_offset + at >= object.vo_size) {
+			// Nothing is mapped and the program gets an error: with KERN_SUCCESS it would touch the address again for ever.
+			assert(kr == KERN_MEMORY_ERROR && !pmap.calls && !physical);
+			continue;
+		}
+		assert(kr == KERN_SUCCESS && pmap.calls == 1);
+		assert(pmap.va == ENTRY && pmap.pa == MEMORY + entry_offset);
+		const uint64_t end = pmap.pages * PAGE_SIZE;
+		assert(at < end && end <= whole);				// the address touched is there, and nothing behind the entry
+		assert(pmap.pa + end == MEMORY + MIN(entry_offset + whole, object.vo_size));	// up to the end of the object
+	}
+}
+
 static void
 device(void)
 {
-	// An entry of whole 16 KiB pages over an object of any number of 4 KiB pages, touched at each page the object has.
-	for (uint64_t object = PAGE_SIZE; object <= 12 * PAGE_SIZE; object += PAGE_SIZE) {
-		const uint64_t entry = (object + 16383) & ~16383ull;
-		for (uint64_t at = 0; at < object; at += PAGE_SIZE) {
-			assert(at + vm_fault_block_to_object_end(entry - at, at, object) == object);
+	touch(3, 0, 0x3000);						// offset == size: 12 KiB in an entry of 16
+	touch(1, 0, 0x2000);						// offset > size
+	touch(4, 0, 0x3000);						// a whole page of the program, mapped as before
+	for (uint64_t object = 1; object <= 12; object++) {
+		const uint64_t whole = (object * PAGE_SIZE + 16383) & ~16383ull;
+		for (uint64_t offset = 0; offset <= whole; offset += 16384) {	// also entries that begin inside or behind the object
+			for (uint64_t at = 0; at < whole; at += PAGE_SIZE) {
+				touch(object, offset, at);
+			}
 		}
-		assert(vm_fault_block_to_object_end(PAGE_SIZE, 0, object) == PAGE_SIZE);	// never more than the entry
 	}
 }
 

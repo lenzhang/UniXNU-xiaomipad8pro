@@ -11,47 +11,57 @@ other owner's, became readable and writable for the program. A buffer object
 of the GPU that lies in one physical run is mapped that way. 0219 does not
 reach it, for the object is not internal: it cannot grow.
 
-Map to the object's end. A touch behind it asks the device pager, which
-refuses an offset past its size, so the program gets a memory error.
+Map to the object's end. A touch behind it is a memory error, given before
+anything is mapped: an object with a device pager is refused by the pager
+already, one without a pager came here with no check of its size.
 
 Piano's own.
 
 SPDX-License-Identifier: APSL-2.0
 ---
- osfmk/vm/vm_fault.c | 16 ++++++++++++++++
- 1 file changed, 16 insertions(+)
+ osfmk/vm/vm_fault.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
 
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 0f490a2..88e6c1c 100644
+index 0f490a2..90b36af 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -4931,6 +4931,20 @@ rollback:
+@@ -4931,6 +4931,26 @@ rollback:
  	return VM_PAGE_NULL;
  }
  
 +/*
 + * A block of contiguous memory is mapped in one go, to the end of the map
 + * entry.  The entry ends on a page of the map, which can lie behind the end
-+ * of the object; what memory follows there is somebody else's.
++ * of the object; what memory follows there is somebody else's.  A fault at or
++ * behind the end has nothing to map.  It must fail: with success and no
++ * mapping the thread would take the same fault again for ever.
 + */
-+static inline vm_map_offset_t
++static inline kern_return_t
 +vm_fault_block_to_object_end(
-+	vm_map_offset_t         length,
++	vm_map_offset_t         *length,
 +	vm_object_offset_t      offset,
 +	vm_object_size_t        object_size)
 +{
-+	return offset < object_size ? MIN(length, object_size - offset) : length;
++	if (offset >= object_size) {
++		return KERN_MEMORY_ERROR;
++	}
++	*length = MIN(*length, object_size - offset);
++	return KERN_SUCCESS;
 +}
 +
  kern_return_t
  vm_fault_internal(
  	vm_map_t           map,
-@@ -7236,6 +7250,8 @@ handle_copy_delay:
+@@ -7236,6 +7256,11 @@ handle_copy_delay:
  		}
  		assert(object != VM_OBJECT_NULL);
  		assert(VME_OBJECT(entry) == object);
-+		hdelta = vm_fault_block_to_object_end(hdelta,
++		kr = vm_fault_block_to_object_end(&hdelta,
 +		    VME_OFFSET(entry) + (laddr - entry->vme_start), object->vo_size);
++		if (kr != KERN_SUCCESS) {
++			goto cleanup;
++		}
  
  		if (!object->pager_created &&
  		    object->phys_contiguous &&
