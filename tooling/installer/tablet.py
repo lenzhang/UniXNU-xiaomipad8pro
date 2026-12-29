@@ -236,7 +236,7 @@ class TabletInstaller(Environment):
                     if (root / rel).is_file():
                         found[key] = fields(root / rel) or None
                 try:
-                    menu = (root / MENU).read_text()
+                    menu = menu_config.adopt((root / MENU).read_text())
                     found['menu'] = menu_config.parse(menu)
                     found['default'] = tomllib.loads(menu).get('boot', {}).get('default')
                     folder = menu_config.folder(found['menu'].get(menu_config.MACOS))
@@ -244,6 +244,7 @@ class TabletInstaller(Environment):
                     folder = None   # none, or one edited into something the boot menu does not read either
                 if folder and (root / folder / 'VERSION').is_file():
                     found['version'] = fields(root / folder / 'VERSION') or None
+                found['adopted'] = self.adopts(root, folder)
                 found['identity'] = self.installed_identity(root, folder) is not None
                 # An older environment without build metadata can still read the installed menu and identity.
                 try:
@@ -258,6 +259,12 @@ class TabletInstaller(Environment):
                 return found
         except RuntimeError:
             return {}
+
+    @staticmethod
+    def adopts(root, folder):
+        """Whether a computer installed the macOS that starts from FOLDER: the ESP has its boot files, and no record of its volumes."""
+        return bool(folder) and not (root / SCAN / 'disk.json').is_file() and \
+            all((root / folder / name).is_file() for name in (menu_config.KERNEL + '.adt', menu_config.KERNEL + '.trustcache', menu_config.SEED))
 
     def boot_choices(self, esp, systems):
         # The menu checks boot files too: a Linux partition alone can still be empty.
@@ -289,7 +296,7 @@ class TabletInstaller(Environment):
     def set_default_system(self, system):
         with self.maintenance_esp() as root:
             menu = root / MENU
-            updated = menu_config.set_default_system(menu.read_bytes().decode(), system)
+            updated = menu_config.set_default_system(menu_config.adopt(menu.read_bytes().decode()), system)
             # put_bytes verifies its destination. Keep the live menu until that check passes.
             candidate = MENU + '.tmp'
             self.put_bytes(root, candidate, updated.encode())
@@ -339,7 +346,7 @@ class TabletInstaller(Environment):
         esp = self.read_esp() if esp is None else esp
         installed = self.installed_layout()
         found = []
-        if installed and esp.get('version') and esp.get('identity') and self.table.has(SHARED_NAME):
+        if installed and (esp.get('version') or esp.get('adopted')) and esp.get('identity') and self.table.has(SHARED_NAME):
             found.append('update')
         if installed and esp.get('identity'):
             found.append('reinstall-macos')
@@ -546,7 +553,7 @@ class TabletInstaller(Environment):
         without a readable identity is an installation stopped before it wrote the identity back: refused."""
         with self.esp() as root:
             menu = (root / MENU).read_bytes() if (root / MENU).is_file() else b''
-            data = self.installed_identity(root, menu and menu_config.macos_folder(menu.decode()))
+            data = self.installed_identity(root, menu and menu_config.macos_folder(menu_config.adopt(menu.decode())))
         need(data is not None, 'The EFI volume holds no readable identity of this tablet, which a reinstallation of macOS keeps; nothing was '
              'written. Choose install')
         self.adopt_identity(data, True)
@@ -900,7 +907,9 @@ class TabletInstaller(Environment):
         of each of the two pieces it takes). Refused when there is no place for it."""
         self.finish_commit()
         with self.esp() as root:
-            folder = menu_config.macos_folder((root / MENU).read_text())
+            folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
+            if self.adopts(root, folder):
+                return None   # assembly.update() tells whether it is this version's macOS, before anything of it is written
             version = fields(root / (folder or '-') / 'VERSION')
             disk, inventory = (fields(root / SCAN / name) for name in ('disk.json', 'root-inventory.json'))
         assembly = self.assembly()
@@ -929,7 +938,7 @@ class TabletInstaller(Environment):
         need(self.table.has(SHARED_NAME), 'This tablet has no Shared volume, through which macOS gets its part of an update; choose '
              'reinstall-macos')
         with self.esp() as root:
-            folder = menu_config.macos_folder((root / MENU).read_text())
+            folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
             data = self.installed_identity(root, folder)
             has_pack = (root / sensors.PACK).is_file()
         need(data is not None, 'The EFI volume holds no readable identity of this tablet; nothing was written. Choose install')
@@ -945,7 +954,7 @@ class TabletInstaller(Environment):
         self.events.step('download')
         self.fetch_env(self.table)
         with self.esp() as root:
-            text = (root / MENU).read_text()
+            text = menu_config.adopt((root / MENU).read_text())
             shipped = fields(root / folder / 'VERSION').get('args', '')
         assembly = self.assembly()
         release = self.release(self.out(), self.menu_for(text, shipped))

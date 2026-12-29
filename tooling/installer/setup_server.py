@@ -158,7 +158,7 @@ class Server(tablet.Events, Network):
         return dict(screen='welcome', device=device, version=self.release.get('version'),
                     macos=self.release.get('macos'),
                     installed=installed, modes=modes,
-                    change=probe.macos_change(self.esp['version']) if 'update' in modes and
+                    change=probe.macos_change(self.esp['version']) if 'update' in modes and self.esp.get('version') and
                     self.esp['version'].get('macos') != self.release.get('macos') else None,
                     update_check=None)
 

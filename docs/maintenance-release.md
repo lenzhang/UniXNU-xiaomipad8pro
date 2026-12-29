@@ -37,6 +37,11 @@ The tablet also makes its own `EFI/UniXNU/identity.toml`, and keeps it at every 
 builds, and its `rom` is the Wi-Fi address. Boot partition and ESP are read back after they are written. The way back is to Android: no
 older macOS is kept.
 
+A macOS that a computer installed (`tooling/persist`, the pipeline) is updated too, with its Data
+([adopted.py](../tooling/installer/adopted.py)). Its kernel arguments, device tree, store seed and trusted code stay; the kernel collection,
+the programs and the boot partition become the release's. Apple's trust caches must all be in the installed one, which tells that it is the
+macOS of the release. Any other one is refused, with macOS unchanged. The entry of its boot menu becomes `macos`.
+
 ## Making one
 
 CI makes it in [build.yml](../.github/workflows/build.yml), in the jobs `fd`, `kernel-kexts` and `maint-release`. On one computer, after a

@@ -10,7 +10,9 @@ import types
 import unittest
 from unittest import mock
 
+import tablet_files
 from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
+from tooling.adt import boot_args
 import disks
 import menu_config
 
@@ -211,6 +213,65 @@ class Transactions(Case):
             folder = menu_config.macos_folder(esp[tablet.MENU].decode())
             self.assertIn(b'/p', esp[folder + '/kernel.macho.trustcache'])
         self.cuts(prepare, lambda t: self.app(t, 'update', release=Release(t, **NEW)), check)
+
+    def test_a_macos_a_computer_installed_is_updated_and_keeps_what_starts_it(self):
+        """Its entry has another name, and the ESP no record of its volumes."""
+        def prepare():
+            t = self.installed('android-macos')
+            esp = t.data('esp')
+            text = (esp / tablet.MENU).read_text()
+            entry = menu_config.parse(text)['macos']
+            words, tail = entry['args'].split(), 'piano-sleep=1 native-late=1'
+            words = [w for w in words if w.split('=')[0] not in ('piano-version', 'piano-userland', 'piano-boot-args')]
+            (esp / 'EFI/UniXNU/Payloads/k273').mkdir()
+            old, new = esp / menu_config.macos_folder(text), esp / 'EFI/UniXNU/Payloads/k273'
+            for name in ('kernel.macho', 'kernel.macho.adt', 'scratch-data.img'):
+                shutil.copyfile(old / name, new / name)
+            (new / 'scratch-data.img').write_bytes(b'the seed of its store')
+            (new / 'kernel.macho.adt').write_bytes(boot_args.with_set((old / 'kernel.macho.adt').read_bytes(), 'macos', tail.split()))
+            (new / 'kernel.macho.trustcache').write_bytes(trust or tablet_files.APPLE)
+            text = menu_config.set_entry(menu_config.drop_entry(text, 'macos'), dict(
+                id='macos-27.3', title='macOS 27.3', type='xnu', path='Payloads/k273/kernel.macho',
+                initrd='Payloads/k273/scratch-data.img', args=' '.join([*words, 'piano-boot-args=macos'])))
+            (esp / tablet.MENU).write_text(menu_config.set_default_system(text, 'macos-27.3'))
+            shutil.rmtree(old)
+            shutil.rmtree(esp / tablet.SCAN)
+            (esp / identity.FILE).unlink()
+            t.data('macos_data').write_bytes(b'the system')
+            return t
+
+        def check(t):
+            esp = t.files()
+            entry = menu_config.parse(esp[tablet.MENU].decode())['macos']
+            folder = menu_config.folder(entry)
+            self.assertTrue(folder.startswith('EFI/UniXNU/Payloads/v-0.3.0-'))
+            self.assertNotIn('macos-27.3', menu_config.parse(esp[tablet.MENU].decode()))
+            line, _ = boot_args.merged(entry['args'], esp[folder + '/kernel.macho.adt'])
+            for word in ('piano-sleep=1', 'native-late=1', 'piano-version=0.3.0-'):
+                self.assertIn(word, line)
+            self.assertEqual(line.split().count('piano-sleep=1'), 1)
+            self.assertEqual(esp[folder + '/scratch-data.img'], b'the seed of its store')
+            self.assertNotIn(tablet.SCAN + '/root-inventory.json', esp)
+            trusted = assembly.trust_gate.trusted(esp[folder + '/kernel.macho.trustcache'])
+            self.assertEqual(trusted, {('00' * 20, 0), ('22' * 20, 2)})
+            self.assertEqual(t.data('macos_data').read_bytes(), b'the system')
+            self.assertIsNotNone(identity.parse(esp[identity.FILE]))
+        trust = None
+        t = prepare()
+        app = self.app(t, 'update', release=Release(t, **NEW))
+        app.connect()
+        self.assertEqual(app.modes()[0], 'update')
+        app.run()
+        check(t)
+        self.app(t, 'update', release=Release(t, **NEW)).run()   # what it is stays as it is the next time
+        check(t)
+        # Another macOS: nothing of it changes.
+        trust = tablet_files.APPLE.replace(b'apple' * 3, b'other' * 3)
+        t = prepare()
+        before = t.files()
+        with self.assertRaisesRegex(ValueError, 'not the one this version carries'):
+            self.app(t, 'update', release=Release(t, **NEW)).run()
+        self.assertEqual({name: data for name, data in t.files().items() if name in before}, before)
 
     def test_at_each_cut_of_an_update_what_the_menu_starts_is_whole(self):
         reference = self.installed('android-macos')

@@ -88,6 +88,18 @@ def macos_folder(text):
     return folder(parse(text).get(MACOS))
 
 
+def adopt(text):
+    """TEXT with the macOS a computer installed (tooling/persist/build-esp.py names its entry after the version) as the entry the
+    installer updates. Unchanged when there is one already, or no macOS: Android's tools and diagnostics start XNU too."""
+    entries = parse(text)
+    default = tomllib.loads(text).get('boot', {}).get('default')
+    if MACOS in entries or not str(default).startswith(MACOS + '-') or default == ROLLBACK or \
+            entries.get(default, {}).get('type') != 'xnu' or not folder(entries[default]):
+        return text
+    renamed = set_entry(drop_entry(text, default), {**entries[default], 'id': MACOS}, first=True)
+    return set_default_system(renamed, MACOS)
+
+
 def relative(directory):
     return str(PurePosixPath(directory).relative_to('EFI/UniXNU'))
 

@@ -22,6 +22,7 @@ import subprocess
 import sys
 
 from board import REPO
+import adopted
 import device_tree
 import macos_release
 import menu_config
@@ -48,6 +49,7 @@ SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SH
 PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
 ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
 SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
+TRUST_CACHES = ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')   # Apple's, of one macOS
 BOOT_PARTS = dict(selector='selector.bin', uefi=release_files.UEFI)   # of the setup archive: what boot_a gets behind Android's kernel
 
 
@@ -154,7 +156,7 @@ def driver_files(kc, reader, known, tree):
 def apple_trust(images):
     """Apple's three trust caches of this macOS as one bundle."""
     trust = imported('make_trust', 'tooling/k273/make-trust.py')
-    parts = [trust.im4p_module(images[name]) for name in ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')]
+    parts = [trust.im4p_module(images[name]) for name in TRUST_CACHES]
     starts, at = [], 4 + 4 * len(parts)
     for part in parts:
         starts.append(at)
@@ -173,17 +175,18 @@ def programs(release, output, work):
     return files, trust_gate.inventory_records(stream)
 
 
-def kernel_arguments(window, known, package, version):
-    """The shipped arguments, and with them which version runs and which package of programs goes with it (piano-update.sh)."""
+def kernel_arguments(window, known):
+    """The shipped arguments. boot_tree adds which version runs and which package of programs goes with it (piano-update.sh)."""
     args = [*boot.arguments(window)]
     if known['short_name'] != 'os3':
         args.append('piano-fwset=' + known['short_name'])
-    return [*args, 'piano-version=' + version, 'piano-userland=' + userland_seed.digest(package)]
+    return args
 
 
-def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, before=()):
+def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, before=(), adopted=None):
     """The ESP files of this version in OUT/esp for the system disk RECORD (tooling/persist/volumes), whose code is ROOTS. BEFORE: the
-    records of the programs that run until macOS has installed this version's. Returns (the files, {ESP path: file}, the result)."""
+    records of the programs that run until macOS has installed this version's. ADOPTED (adopted.System): a macOS a computer installed, in
+    place of RECORD and ROOTS. Returns (the files, {ESP path: file}, the result)."""
     tree = release.out / 'esp'
     shutil.rmtree(tree, ignore_errors=True)
     setup = output / 'setup'
@@ -193,18 +196,24 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
         kc = collection(output, kernelcache, reader, known)
         driver_files(kc, reader, known, tree)
     apply = setup / userland_seed.APPLY
-    trust = trust_gate.make_trust([*roots, *records, *before], apple)
+    if adopted:
+        trust = adopted.trust(apple, [*records, *before])
+    else:
+        trust = trust_gate.make_trust([*roots, *records, *before], apple)
     parts = {'.trustcache': trust}
     # One name for one set of contents: what differs between two builds of a version gets a folder of its own.
     mark = userland_seed.digest(b''.join(userland_seed.digest(data).encode() for data in
                                          (kc.read_bytes(), trust, (setup / 'kernel.adt').read_bytes(), apply.read_bytes())))[:8]
     version = f'{release.version}-{mark}'
     folder = f'{menu_config.PAYLOADS}/v-{version}'
-    shipped = kernel_arguments(Window(**record['store']), known, apply.read_bytes(), version)
+    own = adopted.arguments if adopted else kernel_arguments(Window(**record['store']), known)
+    shipped = [*own, 'piano-version=' + version, 'piano-userland=' + userland_seed.digest(apply.read_bytes())]
     menu, line = release.menu(folder, ' '.join(shipped))
-    words, tail = boot_args.fit(line.split(), menu_config.MACOS)
-    shipped, _ = boot_args.fit(shipped, menu_config.MACOS)   # the line a menu nobody changed has
-    adt = device_tree.personalise((setup / 'kernel.adt').read_bytes(), release.identity, release.hw_serial, record['boot'])
+    keep = adopted.added if adopted else ()
+    words, tail = boot_args.fit(line.split(), menu_config.MACOS, extra_tail_keys=keep)
+    shipped, _ = boot_args.fit(shipped, menu_config.MACOS, extra_tail_keys=keep)   # the line a menu nobody changed has
+    adt = adopted.adt if adopted else device_tree.personalise((setup / 'kernel.adt').read_bytes(), release.identity, release.hw_serial,
+                                                              record['boot'])
     if tail:
         adt = boot_args.with_set(adt, menu_config.MACOS, tail)
     parts['.adt'] = adt
@@ -216,13 +225,14 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
         kernel.with_name(kernel.name + suffix).write_bytes(data)
     shutil.copyfile(seed, place / menu_config.SEED)
     (place / 'VERSION').write_text(json.dumps(macos_release.version_record(
-        release.version, roots, record['store']['pages'] * PAGE, ' '.join(shipped)), sort_keys=True) + '\n')
+        release.version, roots, record['store']['pages'] * PAGE if record else 0, ' '.join(shipped)), sort_keys=True) + '\n')
     (place / 'userland-inventory.json').write_text(json.dumps(dict(records=records)) + '\n')
     (tree / menu_config.MENU).write_bytes(menu(' '.join(words)))
-    scan = tree / SCAN
-    scan.mkdir(parents=True)
-    (scan / 'root-inventory.json').write_text(json.dumps(dict(records=roots)) + '\n')
-    (scan / 'apple.trustcache').write_bytes(apple)
+    if not adopted:
+        scan = tree / SCAN
+        scan.mkdir(parents=True)
+        (scan / 'root-inventory.json').write_text(json.dumps(dict(records=roots)) + '\n')
+        (scan / 'apple.trustcache').write_bytes(apple)
     outputs = {}
     for role in ('selector', 'uefi'):
         outputs[role] = shutil.copyfile(setup / BOOT_PARTS[role], release.out / BOOT_PARTS[role])
@@ -364,15 +374,27 @@ def update_bytes(archive_sizes=None):
 def update(esp, installed, downloads, release):
     """An update that keeps macOS: only Apple's kernel collection and the prebuilt archives are downloaded, into DOWNLOADS (memory); the
     trust cache is the installed system's scan with the new programs. The system disk is neither mounted nor read. ESP: the mounted
-    ESP, read only here. Returns what assemble() does."""
+    ESP, read only here. A macOS a computer installed has no scan: Apple's trust caches are downloaded too and tell whether it is this
+    version's macOS (adopted.py). Returns what assemble() does."""
     esp, downloads = Path(esp), Path(downloads)
     source, members = transfer.apple_members(macos_release.build())
     kernelcache = members['KernelCache']
-    fetched = transfer.started(release.progress, [kernelcache], release.source, release.names, release.archive_sizes)
+    system = None if (esp / SCAN / 'disk.json').is_file() else adopted.System.read(esp, installed)
+    caches = [members[name] for name in TRUST_CACHES] if system else []
+    fetched = transfer.started(release.progress, [kernelcache, *caches], release.source, release.names, release.archive_sizes)
     cache, work = downloads / 'prebuilt', downloads / 'work'
+    if system:   # first: nothing else is of use when it is another macOS
+        apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
+        system.trust(apple, ())
     transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
     archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
     output = unpacked(release, cache, work)
+    if system:
+        # Its Data store is bound to this seed.
+        result = boot_tree(release, output, work, None, esp / installed / menu_config.SEED, (), apple, archive,
+                           adopted=system)
+        shutil.rmtree(work)
+        return result
     record = json.loads((esp / SCAN / 'disk.json').read_text())
     roots = json.loads((esp / SCAN / 'root-inventory.json').read_text())['records']
     seed = work / 'seed.img'

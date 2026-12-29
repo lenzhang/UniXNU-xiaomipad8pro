@@ -38,6 +38,7 @@ ENV = {name: b'installer ' + name.encode() for name in ('Image', 'initramfs.img'
 SYSTEM, PREBOOT = 'A1F403C5-3F35-493E-9265-223E2549ECF9', 'E1E30F61-F6D6-4E1E-9F2D-1D3E5A0B9C11'
 NEXT_SYSTEM = 'B' * 8 + SYSTEM[8:]
 RECORDS = [dict(path='/image/OS/sbin/launchd', cpu=1, subtype=2, filetype=2, hash_type=2, cdhash='11')]
+APPLE = assembly.struct.pack('<2I', 1, 8) + assembly.struct.pack('<I16sI', 2, b'apple' * 3 + b'!', 1) + bytes(24)   # its trust cache
 COMMIT = 900   # the block of the macOS partition whose text names the System volume there
 BOOT_NUMBERS = {'boot_a': 12, 'boot_b': 48}
 SMALL_BOOT = 4096 * 4
@@ -328,7 +329,7 @@ class Release:
         self.t, self.version, self.macos, self.system, self.records = t, version, macos, system, records
         self.recipes, self.menus = [], []
 
-    def boot_tree(self, release, record, before=()):
+    def boot_tree(self, release, record, before=(), system=None, its_seed=None):
         release.version = self.version
         output, work = release.out / 'build', release.out / 'work'
         shutil.rmtree(output, ignore_errors=True)
@@ -349,11 +350,11 @@ class Release:
             yield reader
         files = {'SHA256SUMS': (b'sums ' + self.version.encode(), 0o644)}
         with mock.patch.multiple(assembly, collection=lambda *a: kernel, driver_files=self.driver_files,
-                                 programs=lambda *a: (files, [dict(self.records[0], path='/p', cdhash='22')])), \
+                                 programs=lambda *a: (files, [dict(self.records[0], path='/p', cdhash='22' * 20)])), \
                 mock.patch.multiple(assembly.stock_firmware, stock=stock, installed_set=lambda reader: dict(short_name='os3')), \
                 mock.patch.multiple(assembly.macos_release, release=lambda: self.macos), \
                 mock.patch.multiple(assembly.trust_gate, make_trust=lambda records, base: json.dumps(records).encode()):
-            return assembly.boot_tree(release, output, work, record, seed, self.records, b'apple', None, before)
+            return assembly.boot_tree(release, output, work, record, its_seed or seed, self.records, APPLE if system else b'apple', None, before, system)
 
     def driver_files(self, kc, reader, known, tree):
         path = tree / 'EFI/UniXNU/firmware/gpu.bin'
@@ -395,6 +396,9 @@ class Release:
         return result
 
     def update(self, esp, installed, downloads, release):
+        if not (esp / assembly.SCAN / 'disk.json').is_file():
+            return self.boot_tree(release, None, system=assembly.adopted.System.read(esp, installed),
+                                  its_seed=esp / installed / assembly.menu_config.SEED)
         record = json.loads((esp / assembly.SCAN / 'disk.json').read_text())
         self.records = json.loads((esp / assembly.SCAN / 'root-inventory.json').read_text())['records']
         result = self.boot_tree(release, record, assembly.program_records(esp, installed))
