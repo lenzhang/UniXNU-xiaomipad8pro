@@ -35,19 +35,24 @@ constexpr DpDscSinkCaps dpDscSinkCaps(const uint8_t (&dpcd)[kDpDscCapBytes])
   const bool rgb8 = dpcd[9] & 1 && dpcd[10] & 2;
   if (!(dpcd[0] & 1) || (dpcd[1] & 0xf) != 1 || (minor != 1 && minor != 2) || !rgb8) return {};
   // The depth is 9 to 16 bits by its code, or 8 at code 8. RGB of 8 bits needs no more than 9.
-  return {minor, dpcd[4], uint8_t((dpcd[5] & 0xf) == 8 ? 8 : 9), bool(dpcd[6] & 1), dpcd[12] * 320u,
+  const uint32_t maxSliceWidth = dpcd[12] ? dpcd[12] * 320u : 2560u;
+  return {minor, dpcd[4], uint8_t((dpcd[5] & 0xf) == 8 ? 8 : 9), bool(dpcd[6] & 1), maxSliceWidth,
           kSliceMhz[dpcd[11] & 0xf] * 1000u};
 }
 
-// Its slices are 0 when the sink or the encoders cannot do it: the two make one or two of a line each, at slice_per_line_tbl's 340 MHz.
+// Its slices are 0 when the sink or DPU 12.0's two DSC 1.2a encoders cannot do it: the pair makes one or two slices per line each,
+// up to kMdpKhz (575 MHz) and kMixerWidth (2560 pixels) per slice.
 constexpr DpDscConfig dpDscConfig(uint16_t width, uint16_t height, uint32_t pixelKhz, const DpDscSinkCaps &sink)
 {
   using Dsc = DpDscConfig;
   Dsc c{};
-  constexpr uint16_t kHeights[] = {108, 16, 12, 15};
-  const uint32_t sliceKhz = sink.sliceKhz < 340000 ? sink.sliceKhz : 340000;
+  constexpr uint16_t kHeights[] = {108, 72, 60, 54, 48, 40, 36, 32, 30, 24, 20, 16, 15, 12, 8};
+  const uint32_t sinkSliceKhz = sink.sliceKhz ? sink.sliceKhz : 340000u;
+  const uint32_t sliceKhz = sinkSliceKhz < pianodpu::external::kMdpKhz ? sinkSliceKhz : pianodpu::external::kMdpKhz;
+  const uint32_t sinkMaxWidth = sink.maxSliceWidth ? sink.maxSliceWidth : 2560u;
+  const uint32_t maxSliceWidth = sinkMaxWidth < pianodpu::external::kMixerWidth ? sinkMaxWidth : pianodpu::external::kMixerWidth;
   for (uint8_t n = 2; n <= 4 && !c.slices; n *= 2)
-    if (sink.slices >> (n - 1) & 1 && width % n == 0 && width / n <= sink.maxSliceWidth && pixelKhz <= n * sliceKhz) c.slices = n;
+    if (sink.slices >> (n - 1) & 1 && width % n == 0 && width / n <= maxSliceWidth && pixelKhz <= n * sliceKhz) c.slices = n;
   for (const uint16_t h : kHeights)
     if (!c.sliceHeight && height % h == 0) c.sliceHeight = h;
   if (!sink.versionMinor || !c.slices || !c.sliceHeight) return {};

@@ -148,14 +148,16 @@ static void testEdidTimings()
 
   const auto bytes = multiBlockEdid();
   CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok);
-  CHECK(info.extensionCount == 3 && info.modeCount == 6);
+  CHECK(info.extensionCount == 3 && info.modeCount == 7);
   CHECK(info.hasVic(16) && info.nativeVic(16) && info.hasVic(64) && info.nativeVic(64));
   CHECK(info.hasVic(193) && !info.nativeVic(193) && !info.hasVic(0) && !info.hasVic(255));
-  CHECK(!info.nativeVic(97) && info.modes[3].vic == 97 && info.modes[4].vic == 95 && info.modes[5].vic == 16);
+  CHECK(!info.nativeVic(97) && info.modes[3].vic == 97 && info.modes[4].vic == 95 &&
+        info.modes[5].vic == 16 && info.modes[6].vic == 64);
   CHECK(sameTiming(info.modes[0].timing, k4k60Rb) && sameTiming(info.modes[1].timing, k1440p60));
   CHECK(!info.modes[2].vic && sameTiming(info.modes[2].timing, k1080p60));
   CHECK(sameTiming(info.modes[3].timing, k4k60Cta) && sameTiming(info.modes[4].timing, k4k30));
-  CHECK(sameTiming(info.modes[5].timing, k1080p60));
+  CHECK(sameTiming(info.modes[5].timing, k1080p60) && info.modes[6].timing.pixelKhz == 297000 &&
+        info.modes[6].timing.hActive == 1920 && info.modes[6].timing.vActive == 1080);
 
   auto fullBase = baseBlock(k1080p60, 3);
   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
@@ -164,7 +166,49 @@ static void testEdidTimings()
   for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
-  CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
+  CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == 32);
+
+  // Gaming monitors advertising >= 64 valid timings across base + extensions fill EdidInfo::kMaxModes (64)
+  // and cleanly cap extra valid timings instead of failing the EDID parse.
+  {
+    static constexpr uint8_t kAllKnownVics[] = {
+      1, 4, 16, 19, 31, 32, 33, 34, 41, 47, 63, 64, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+      86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+      117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+    };
+    static_assert(std::size(kAllKnownVics) == 55);
+    auto base64 = baseBlock(k1080p60, 2);
+    for (size_t idx = 0; idx < 3; ++idx) {
+      auto t = k1440p60;
+      t.pixelKhz += uint32_t((idx + 1) * 10);
+      putDtd(base64, 72 + 18 * idx, t);
+    }
+    seal(base64.data());
+    Block ctaVics{2, 3, 61, 2};
+    ctaVics[4] = uint8_t(0x40 | 30);
+    std::copy_n(kAllKnownVics, 30, ctaVics.begin() + 5);
+    ctaVics[35] = uint8_t(0x40 | 25);
+    std::copy_n(kAllKnownVics + 30, 25, ctaVics.begin() + 36);
+    for (size_t idx = 0; idx < 3; ++idx) {
+      auto t = k4k30;
+      t.pixelKhz += uint32_t((idx + 1) * 10);
+      putDtd(ctaVics, 61 + 18 * idx, t);
+    }
+    seal(ctaVics.data());
+    for (size_t extraDtds : {2u, 6u}) {
+      Block ctaMore{2, 3, 4, 2};
+      for (size_t idx = 0; idx < extraDtds; ++idx) {
+        auto t = k4k60Rb;
+        t.pixelKhz += uint32_t((idx + 1) * 10);
+        putDtd(ctaMore, 4 + 18 * idx, t);
+      }
+      seal(ctaMore.data());
+      const auto large = wireEdid({base64, ctaVics, ctaMore});
+      CHECK(parseEdid(large.data(), large.size(), info) == Edid::Ok);
+      CHECK(info.modeCount == EdidInfo::kMaxModes && EdidInfo::kMaxModes == 64);
+      for (uint8_t vic : kAllKnownVics) CHECK(info.hasVic(vic) && validDpTiming(edid_detail::vicTiming(vic)));
+    }
+  }
 
   for (const uint8_t revision : {1, 2, 3}) {
     Block cta{2, revision, 4};
@@ -502,6 +546,61 @@ static void testDisplayId()
     sealDisplayId(version);
     CHECK(parse(version) == Edid::BadExtension);
   }
+
+  // Cross-version DisplayID support: DisplayID v1.3 Errata E9 Type VII (0x22) + tile (0x28),
+  // and DisplayID v2.0 Type I (0x03) + tile (0x12).
+  {
+    Block did13Type7 = displayIdTimingBlock(true);
+    did13Type7[5 + did13Type7[2]] = 0; // clear old checksum at byte 29 before shrinking payload 24 -> 23
+    did13Type7[1] = 0x13;
+    did13Type7[2] = 23;
+    did13Type7[6] = 0x01; // Type VII rev 1 (20-byte stride): bit 7 is still Preferred, not YCbCr 4:2:0
+    did13Type7[7] = 20;
+    did13Type7[11] = 0x80;
+    sealDisplayId(did13Type7);
+    CHECK(parse(did13Type7) == Edid::Ok && info.modeCount == 2);
+    CHECK(info.modes[1].rgb && info.modes[1].preferred && sameTiming(info.modes[1].timing, k1440p120));
+
+    Block did20Type1 = displayIdTimingBlock(false);
+    did20Type1[1] = 0x20;
+    did20Type1[11] = 0x80;
+    sealDisplayId(did20Type1);
+    CHECK(parse(did20Type1) == Edid::Ok && info.modeCount == 2);
+    CHECK(info.modes[1].rgb && info.modes[1].preferred && sameTiming(info.modes[1].timing, k1440p60));
+  }
+
+  // CTA-861-H Section 7.5.17 Extended Tag 0x22 (T7VTDB).
+  {
+    auto makeT7Cta = [](uint8_t revByte, uint8_t flags, uint8_t dbcLen = 22) {
+      Block cta{2, 3, uint8_t(5 + dbcLen), 0, uint8_t((7u << 5) | dbcLen), 0x22, revByte};
+      const uint32_t clock = k1440p120.pixelKhz - 1;
+      cta[7] = uint8_t(clock);
+      cta[8] = uint8_t(clock >> 8);
+      cta[9] = uint8_t(clock >> 16);
+      cta[10] = flags;
+      const uint8_t fields[] = {0xff, 9, 159, 0, 47, 0x80, 31, 0, 0x9f, 5, 84, 0, 2, 0, 4, 0};
+      std::copy(std::begin(fields), std::end(fields), cta.begin() + 11);
+      if (5u + dbcLen < 27u) std::fill(cta.begin() + 5 + dbcLen, cta.begin() + 27, 0);
+      seal(cta.data());
+      return cta;
+    };
+    const auto okRev1 = wireEdid({base, makeT7Cta(0x01, 0x80)});
+    CHECK(parseEdid(okRev1.data(), okRev1.size(), info) == Edid::Ok && info.modeCount == 2);
+    CHECK(!info.modes[1].vic && info.modes[1].rgb && info.modes[1].preferred &&
+          sameTiming(info.modes[1].timing, k1440p120));
+    const auto y420Rev2 = wireEdid({base, makeT7Cta(0x02, 0x80)});
+    CHECK(parseEdid(y420Rev2.data(), y420Rev2.size(), info) == Edid::Ok && info.modeCount == 2);
+    CHECK(!info.modes[1].rgb && !info.modes[1].preferred);
+    for (uint8_t badLen : {uint8_t(2), uint8_t(21), uint8_t(23)}) {
+      const auto bad = wireEdid({base, makeT7Cta(0x11, 0x00, badLen)});
+      CHECK(parseEdid(bad.data(), bad.size(), info) == Edid::BadExtension && !info.modeCount);
+    }
+    Block badTiming = makeT7Cta(0x01, 0x00);
+    badTiming[11] = badTiming[12] = 0xff; // hActive = 65536
+    seal(badTiming.data());
+    const auto badTimingWire = wireEdid({base, badTiming});
+    CHECK(parseEdid(badTimingWire.data(), badTimingWire.size(), info) == Edid::BadTiming && !info.modeCount);
+  }
 }
 
 static void testModeBudget()
@@ -514,7 +613,7 @@ static void testModeBudget()
     const bool fourLanes = pin == 3 || pin == 5;
     CHECK(edidModeFits(k4k60Rb, link) == fourLanes && edidModeFits(k4k60Cta, link) == fourLanes);
     for (const auto &mode : {k1440p60, k4k30, k1080p60}) CHECK(edidModeFits(mode, link));
-    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 4]); // 4K60 preferred, else 4K30
+    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 6]); // 4K60 preferred, else 1080p100 (higher refresh at 297 MHz)
   }
   CHECK(preferredFittingMode(info, {kDpRbrKhz, 4}) == &info.modes[2]);
   CHECK(edidModeFits(k1080p60, {kDpRbrKhz, 4}) && !edidModeFits(k1080p60, {kDpRbrKhz, 2}));
@@ -733,8 +832,8 @@ static void testDsc()
     0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
     0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xb6, 0x2a, 0xf4, 0x2a, 0xf4, 0x4b, 0x34, 0x63, 0x74};
   static constexpr uint8_t wide[] = {
-    0x11, 0x00, 0x00, 0x88, 0x10, 0x80, 0x0b, 0x40, 0x14, 0x00, 0x00, 0x10, 0x05, 0x00, 0x05, 0x00, 0x02, 0x00, 0x03, 0x81, 0x00, 0x20,
-    0x02, 0x1f, 0x00, 0x11, 0x00, 0x0c, 0x06, 0x67, 0x02, 0xa5, 0x18, 0x00, 0x10, 0xd0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
+    0x11, 0x00, 0x00, 0x88, 0x10, 0x80, 0x0b, 0x40, 0x14, 0x00, 0x00, 0x48, 0x05, 0x00, 0x05, 0x00, 0x02, 0x00, 0x03, 0x81, 0x00, 0x20,
+    0x09, 0xe9, 0x00, 0x11, 0x00, 0x0c, 0x01, 0x5b, 0x00, 0x99, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
     0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
     0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6, 0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4};
   uint8_t pps[kDpPpsBytes];
@@ -747,11 +846,35 @@ static void testDsc()
   caps[5] = 8;
   caps[6] = 0;
   dsc = dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps));
-  CHECK(dsc.slices == 4 && dsc.sliceHeight == 16 && dsc.lineBufDepth == 8 && !dsc.blockPred);
+  CHECK(dsc.slices == 4 && dsc.sliceHeight == 72 && dsc.lineBufDepth == 8 && !dsc.blockPred);
   dpDscPps(dsc, pps);
   CHECK(std::equal(std::begin(pps), std::end(pps), std::begin(wide), std::end(wide)));
-  // A sink that does not say it: no DSC, a later version, no RGB, not at 8 bits, no throughput, a line too wide.
-  for (const auto &[at, value] : {std::array<uint8_t, 2>{0, 0}, {1, 0x31}, {9, 2}, {10, 4}, {11, 0}, {12, 3}}) {
+  // Sinks leaving dpcd[11] (throughput) or dpcd[12] (max slice width) as 0 default to 340 MHz and 2560 px.
+  {
+    uint8_t defaulted[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 0, 0};
+    const auto defCaps = dpDscSinkCaps(defaulted);
+    CHECK(defCaps.maxSliceWidth == 2560 && defCaps.sliceKhz == 0);
+    const auto defCfg = dpDscConfig(5120, 2880, 967330, defCaps);
+    CHECK(defCfg.slices == 4 && defCfg.sliceWidth == 1280 && defCfg.sliceHeight == 72);
+    // SM8750 DPU 12.0 DSC 1.2a: 2-slice 600 MP/s sink uses DPU's 575 MHz per-slice cap (up to 1150 MHz across 2 slices)
+    // and bounds sliceWidth by kMixerWidth (2560).
+    uint8_t fast2Slice[16]{1, 0x21, 0, 0, 0x02, 0, 1, 0, 0, 1, 2, 6, 10}; // 600 MHz/slice, 3200 px sink maxSliceWidth
+    const auto fastCaps = dpDscSinkCaps(fast2Slice);
+    CHECK(fastCaps.sliceKhz == 600000 && fastCaps.maxSliceWidth == 3200);
+    const auto uhd120 = dpDscConfig(3840, 2160, 1096800, fastCaps);
+    CHECK(uhd120.slices == 2 && uhd120.sliceWidth == 1920 && uhd120.sliceHeight == 108);
+    CHECK(dpDscConfig(3840, 2160, 1150000, fastCaps).slices == 2);
+    CHECK(!dpDscConfig(3840, 2160, 1150001, fastCaps).slices);
+    CHECK(dpDscConfig(5120, 2880, 967330, fastCaps).slices == 2);
+    CHECK(!dpDscConfig(5124, 2880, 967330, fastCaps).slices); // 2562 > kMixerWidth (2560)
+    // Clean integer slice heights across standard panel heights.
+    CHECK(dpDscConfig(2560, 1440, 497750, fastCaps).sliceHeight == 72);
+    CHECK(dpDscConfig(2560, 1600, 540000, fastCaps).sliceHeight == 40);
+    CHECK(dpDscConfig(3840, 2560, 720000, fastCaps).sliceHeight == 40);
+    CHECK(dpDscConfig(1920, 1080, 297000, fastCaps).sliceHeight == 108);
+  }
+  // A sink that does not say it: no DSC, a later version, no RGB, not at 8 bits, 170 MHz insufficient throughput, a line too wide.
+  for (const auto &[at, value] : {std::array<uint8_t, 2>{0, 0}, {1, 0x31}, {9, 2}, {10, 4}, {11, 15}, {12, 3}}) {
     const uint8_t had = std::exchange(caps[at], value);
     CHECK(!dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps)).slices);
     caps[at] = had;
@@ -1072,28 +1195,32 @@ static void testExternalModes()
   CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::Ok);
   constexpr DpLink wide{kDpHbr2Khz, 4}, narrow{kDpHbr2Khz, 2};
   constexpr auto rgb8 = DpPixelFormat::Rgb8;
+  static_assert(DpExternalModes::kMaxModes == 32);
+  CHECK(std::strcmp(dpModeRefusalName(DpModeRefusal::TableFull), "mode table full (kMaxModes = 32), not evaluated") == 0);
   const auto full = buildDpExternalModes(edid, wide, rgb8);
-  CHECK(full.count == 5 && !full.timingId(5));
+  CHECK(full.count == 6 && !full.timingId(6));
   for (size_t i = 0; i < full.count; ++i) {
     CHECK(full.timingId(i) && full.timingId(i) != kFirstExternalTimingId);
     for (size_t j = 0; j < i; ++j) CHECK(full.timingId(i) != full.timingId(j));
   }
-  // The policy's default first, then the remaining fitting timings by descending pixel clock.
-  CHECK(full.modes[0].pixelHz == 594000000 && full.modes[1].pixelHz == 533250000 && full.modes[2].pixelHz == 297000000 &&
-        full.modes[3].pixelHz == 241500000 && full.modes[4].pixelHz == 148500000);
+  // The policy's default first, then the remaining fitting timings by descending pixel clock (higher refresh first at ties).
+  CHECK(full.modes[0].pixelHz == 594000000 && full.modes[1].pixelHz == 533250000 &&
+        full.modes[2].pixelHz == 297000000 && full.modes[2].horizontal.active == 1920 &&
+        full.modes[3].pixelHz == 297000000 && full.modes[3].horizontal.active == 3840 &&
+        full.modes[4].pixelHz == 241500000 && full.modes[5].pixelHz == 148500000);
   CHECK(full.nativeWidth == 3840 && full.nativeHeight == 2160 && full.nativeIndex == 1);
-  CHECK((full.modes[4] == DpExternalTiming{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true},
+  CHECK((full.modes[5] == DpExternalTiming{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true},
                                           148500000, 60u << 16}));
-  CHECK(full.modes[3].refresh16_16 == 3928919);  // 241.5 MHz / (2720 * 1481), rounded to 16.16
+  CHECK(full.modes[4].refresh16_16 == 3928919);  // 241.5 MHz / (2720 * 1481), rounded to 16.16
   const auto limited = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(limited.count == 3 && limited.modes[0] == full.modes[3] && limited.modes[1] == full.modes[2] &&
-        limited.modes[2] == full.modes[4]);
+  CHECK(limited.count == 4 && limited.modes[0] == full.modes[4] && limited.modes[1] == full.modes[2] &&
+        limited.modes[2] == full.modes[3] && limited.modes[3] == full.modes[5]);
   CHECK(limited.nativeWidth == 3840 && limited.nativeHeight == 2160);
-  CHECK(limited.timingId(0) == full.timingId(3) && limited.timingId(1) == full.timingId(2) &&
-        limited.timingId(2) == full.timingId(4));
+  CHECK(limited.timingId(0) == full.timingId(4) && limited.timingId(1) == full.timingId(2) &&
+        limited.timingId(2) == full.timingId(3) && limited.timingId(3) == full.timingId(5));
   const auto fallbackRate = buildDpExternalModes(edid, {kDpHbrKhz, 2}, rgb8);
-  CHECK(fallbackRate.count == 1 && fallbackRate.modes[0] == full.modes[4] &&
-        fallbackRate.timingId(0) == full.timingId(4));
+  CHECK(fallbackRate.count == 1 && fallbackRate.modes[0] == full.modes[5] &&
+        fallbackRate.timingId(0) == full.timingId(5));
   edid.preferredMode = 3;
   const auto reordered = buildDpExternalModes(edid, wide, rgb8);
   for (size_t i = 0; i < reordered.count; ++i)
@@ -1125,7 +1252,7 @@ static void testExternalModes()
   const auto fallback = wireEdid({base, cta});
   CHECK(parseEdid(fallback.data(), fallback.size(), edid) == Edid::Ok);
   const auto ctaModes = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[4] && ctaModes.modes[1] == full.modes[2]);
+  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[5] && ctaModes.modes[1] == full.modes[3]);
 
   edid = {};
   edid.modeCount = 1;
@@ -1377,7 +1504,7 @@ static void testHotplug()
   CHECK(sink.attempt == 4 && sink.starts == 1 && sink.streamOn && sink.edidReads == 34);
   CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
-  CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000); // preferred: 1440p60, then 4K30, 1080p
+  CHECK(port.modes().count == 4 && port.modes().modes[0].pixelHz == 241500000); // preferred: 1440p60, then 1080p100, 4K30, 1080p60
   CHECK(sink.runningMode == port.modes().modes[0]);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
   CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);
@@ -1442,7 +1569,7 @@ static void testHotplugErrors()
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::BadEdid && sink.edidReads == 16 && sink.reads == 2);
   checkParked(port, sink);
 
-  sink.edid = wireEdid({baseBlock(k4k60Cta)});
+  sink.edid = wireEdid({baseBlock(k1440p120)});
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && !sink.attempt);
   checkParked(port, sink);
   sink.edid = wireEdid({baseBlock(k1080p60)});
@@ -1553,14 +1680,16 @@ static void testCompressedModes()
   const auto all = buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8, kDpHbr3Khz);
   CHECK(all.count == 3 && all.modes[0].pixelHz == 967330000 && all.modes[0].horizontal.active == 5120 &&
         ((all.modes[0].refresh16_16 + 32768) >> 16) == 60 && !all.modes[0].dsc);
-  // Two HBR3 lanes carry only 4K60 CVT-RB uncompressed; 5K and 594 MHz are offered after it, compressed.
+  // Two HBR3 lanes carry 4K60 CVT-RB uncompressed, while DisplayID advertises true native 5120x2880@60:
+  // addCompressedModes promotes native 5K@60Hz DSC to modes[0] and keeps 4K60 uncompressed and 4K60 CTA DSC after it.
   auto modes = buildDpExternalModes(edid, {kDpHbr3Khz, 2}, rgb8, kDpHbr3Khz);
-  CHECK(modes.count == 1 && modes.modes[0].pixelHz == 533250000 && !modes.modes[0].dsc);
+  CHECK(modes.count == 1 && modes.modes[0].pixelHz == 533250000 && !modes.modes[0].dsc &&
+        modes.nativeWidth == 5120 && modes.nativeHeight == 2880);
   const uint8_t dscCaps[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
   addCompressedModes(modes, edid, {kDpHbr3Khz, 2}, dpDscSinkCaps(dscCaps));
-  CHECK(modes.count == 3 && modes.preferred == 0);
-  CHECK(modes.modes[0].pixelHz == 533250000 && !modes.modes[0].dsc);   // the uncompressed mode kept its place
-  CHECK(modes.modes[1].horizontal.active == 5120 && modes.modes[1].dsc && modes.modes[1].pixelHz == 967330000);
+  CHECK(modes.count == 3 && modes.preferred == 0 && modes.nativeIndex == 0);
+  CHECK(modes.modes[0].horizontal.active == 5120 && modes.modes[0].dsc && modes.modes[0].pixelHz == 967330000);
+  CHECK(modes.modes[1].pixelHz == 533250000 && !modes.modes[1].dsc);
   CHECK(modes.modes[2].pixelHz == 594000000 && modes.modes[2].dsc);
   for (size_t i = 0; i < modes.count; ++i) {
     CHECK(modes.timingId(i) && modes.timingId(i) != kFirstExternalTimingId);
@@ -1702,6 +1831,156 @@ static void testQmpTables()
   CHECK((clampDpDrive(UINT32_MAX, UINT32_MAX) == DpDrive{3, 0}));
 }
 
+static void putDisplayIdType7(Block &block, size_t offset, const DpTiming &t, bool preferred = false)
+{
+  const uint32_t clock = t.pixelKhz - 1;
+  block[offset + 0] = uint8_t(clock);
+  block[offset + 1] = uint8_t(clock >> 8);
+  block[offset + 2] = uint8_t(clock >> 16);
+  block[offset + 3] = uint8_t((preferred ? 0x80 : 0) | (t.interlaced ? 0x10 : 0));
+  const auto put16 = [&](size_t at, uint16_t v) {
+    block[offset + at] = uint8_t(v);
+    block[offset + at + 1] = uint8_t(v >> 8);
+  };
+  put16(4, uint16_t(t.hActive - 1));
+  put16(6, uint16_t(t.hBlank - 1));
+  put16(8, uint16_t((t.hSyncOffset - 1) | (t.hSyncPositive ? 0x8000 : 0)));
+  put16(10, uint16_t(t.hSyncWidth - 1));
+  put16(12, uint16_t(t.vActive - 1));
+  put16(14, uint16_t(t.vBlank - 1));
+  put16(16, uint16_t((t.vSyncOffset - 1) | (t.vSyncPositive ? 0x8000 : 0)));
+  put16(18, uint16_t(t.vSyncWidth - 1));
+}
+
+// SAC G7u Pro-style 4K + 160 Hz gaming monitor and DSC-only 4K/5K hotplug + step-down paths.
+static void testSacG7uProAndDscHotplug()
+{
+  constexpr DpTiming k4k160Did{1405440, 3840, 160, 48, 32, 2160, 36, 3, 5, true, false};
+  constexpr DpTiming k4k144Did{1264896, 3840, 160, 48, 32, 2160, 36, 3, 5, true, false};
+  constexpr DpTiming k4k120Did{1096800, 3840, 160, 48, 32, 2160, 125, 3, 5, true, false};
+  constexpr DpTiming k5k60Did{967330, 5120, 360, 48, 32, 2880, 62, 3, 5, true, false};
+
+  auto base = baseBlock(k4k60Cta, 2);
+  putDtd(base, 72, k1440p60);
+  seal(base.data());
+  Block cta{2, 3, 7, 0, 0x42, 97, 118};
+  seal(cta.data());
+  // DisplayID v1.3 (0x13) Errata E9 Type VII (0x22, rev 1) block advertising 4K160, 4K144 and 4K120.
+  Block did{0x70, 0x13, 63, 3, 0, 0x22, 0x01, 60};
+  putDisplayIdType7(did, 8, k4k160Did, false);
+  putDisplayIdType7(did, 28, k4k144Did, false);
+  putDisplayIdType7(did, 48, k4k120Did, false);
+  sealDisplayId(did);
+  const auto sacWire = wireEdid({base, cta, did});
+
+  EdidInfo sacEdid;
+  CHECK(parseEdid(sacWire.data(), sacWire.size(), sacEdid) == Edid::Ok && sacEdid.modeCount == 7);
+  // 2-slice 600 MP/s DSC 1.2a sink (dpcd[4] = 0x02, dpcd[11] = 6, dpcd[12] = 0 -> default 2560 px).
+  const std::array<uint8_t, 16> dsc2Slice600{1, 0x21, 0, 0, 0x02, 0, 1, 0, 0, 1, 2, 6, 0};
+  const std::array<uint8_t, 16> dsc4Slice600{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 6, 8};
+
+  // (a) 4-lane HBR3: 4K160 filtered by PixelKhzCap, 4K144 filtered by Mixers (on uncompressed bandwidth first, and
+  // rejected by mixers for DSC), 4K60 uncompressed default modes[0], 4K120 DSC admitted even on 2-slice 600 MP/s sink.
+  {
+    DpModeVerdict verdicts[EdidInfo::kMaxModes]{};
+    auto m4 = buildDpExternalModes(sacEdid, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8, kDpHbr3Khz, verdicts);
+    // Mode indices: 0=4K60 DTD, 1=1440p60 DTD, 2=VIC97, 3=VIC118, 4=4K160, 5=4K144, 6=4K120.
+    // Note: dpStreamFits checks DP link bandwidth before PixelKhzCap in buildDpExternalModes; verify dpCarried rejects both 4K160 & 4K144 even with DSC!
+    DpExternalTiming dummy{};
+    CHECK(!dpCarried(sacEdid.modes[4], {kDpHbr3Khz, 4}, true, dummy)); // 1405440 / 2 > 675000 (PixelKhzCap)
+    CHECK(!dpCarried(sacEdid.modes[5], {kDpHbr3Khz, 4}, true, dummy)); // mixerKhz 637507 > 575000 (Mixers)
+    CHECK(dpCarried(sacEdid.modes[6], {kDpHbr3Khz, 4}, true, dummy));  // 1096800: 2 slices @ <= 575 MHz
+    CHECK(m4.count == 2 && !m4.modes[0].dsc && m4.modes[0].pixelHz == 594000000 && m4.modes[1].pixelHz == 241500000);
+    uint8_t raw2[16];
+    std::copy(dsc2Slice600.begin(), dsc2Slice600.end(), raw2);
+    addCompressedModes(m4, sacEdid, {kDpHbr3Khz, 4}, dpDscSinkCaps(raw2));
+    CHECK(m4.count == 3 && !m4.modes[0].dsc && m4.modes[0].pixelHz == 594000000);
+    CHECK(m4.modes[2].dsc && m4.modes[2].horizontal.active == 3840 && m4.modes[2].pixelHz == 1096800000 &&
+          ((m4.modes[2].refresh16_16 + 32768) >> 16) == 120);
+
+    // On a 4-slice 600 MP/s sink, both 4K120 CTA (1188 MHz) and 4K120 DisplayID (1096.8 MHz) are admitted.
+    auto m4Four = buildDpExternalModes(sacEdid, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8, kDpHbr3Khz);
+    uint8_t raw4[16];
+    std::copy(dsc4Slice600.begin(), dsc4Slice600.end(), raw4);
+    addCompressedModes(m4Four, sacEdid, {kDpHbr3Khz, 4}, dpDscSinkCaps(raw4));
+    CHECK(m4Four.count == 4 && !m4Four.modes[0].dsc && m4Four.modes[2].dsc && m4Four.modes[3].dsc);
+  }
+
+  // (b) 2-lane HBR3 (Pin D USB 3.0 dock): 4K@60Hz (DSC) promoted to modes[0], 4K@120Hz (DSC) also admitted, 1440p60 retained.
+  DpExternalTiming sac4k120Dsc{};
+  {
+    uint8_t raw2[16];
+    std::copy(dsc2Slice600.begin(), dsc2Slice600.end(), raw2);
+    auto m2 = buildDpExternalModes(sacEdid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8, kDpHbr3Khz);
+    CHECK(m2.count == 1 && m2.modes[0].horizontal.active == 2560 && !m2.modes[0].dsc);
+    addCompressedModes(m2, sacEdid, {kDpHbr3Khz, 2}, dpDscSinkCaps(raw2));
+    CHECK(m2.count == 3 && m2.preferred == 0 && m2.nativeIndex == 0);
+    CHECK(m2.modes[0].dsc && m2.modes[0].horizontal.active == 3840 && m2.modes[0].pixelHz == 594000000);
+    CHECK(!m2.modes[1].dsc && m2.modes[1].horizontal.active == 2560 && m2.modes[1].pixelHz == 241500000);
+    CHECK(m2.modes[2].dsc && m2.modes[2].horizontal.active == 3840 && m2.modes[2].pixelHz == 1096800000);
+    sac4k120Dsc = m2.modes[2];
+  }
+
+  // (c) 2-lane HBR3 -> HBR2 link-training step-down when 4K@120Hz DSC is chosen: keeps DSC alive and lands on 4K@60Hz DSC.
+  {
+    const std::vector<StatusBytes> noLock(5, kCrPending);
+    HotplugSink sink{{{kDpHbr3Khz, 2}, noLock}, {{kDpHbr2Khz, 2}}};
+    sink.caps = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 1};
+    sink.fecCap = 1;
+    sink.dscCaps = dsc2Slice600;
+    sink.edid = sacWire;
+    DpHotplug port;
+    port.choose(sac4k120Dsc);
+    CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
+    CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
+    CHECK(sink.compressed && sink.runningMode.dsc && sink.runningMode.horizontal.active == 3840 &&
+          sink.runningMode.vertical.active == 2160 && sink.runningMode.pixelHz == 594000000);
+    CHECK(port.modes().count == 2 && port.modes().modes[0].dsc && port.modes().modes[0].pixelHz == 594000000 &&
+          !port.modes().modes[1].dsc && port.modes().modes[1].horizontal.active == 2560);
+  }
+
+  // (d) DSC-only 4K and 5K monitors on a 2-lane dock (0 uncompressed modes fit): probes DSC instead of bailing out at NoMode.
+  {
+    // 4K DSC-only (594 MHz + 1096.8 MHz, no QHD/1080p) on 2-lane HBR3 and 2-lane HBR2.
+    const auto base4kOnly = baseBlock(k4k60Cta, 1);
+    Block did4k120{0x70, 0x13, 23, 3, 0, 0x22, 0x01, 20};
+    putDisplayIdType7(did4k120, 8, k4k120Did, false);
+    sealDisplayId(did4k120);
+    const auto wire4kOnly = wireEdid({base4kOnly, did4k120});
+
+    HotplugSink sink4k{{{kDpHbr2Khz, 2}}};
+    sink4k.caps = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 1};
+    sink4k.fecCap = 1;
+    sink4k.dscCaps = dsc2Slice600;
+    sink4k.edid = wire4kOnly;
+    DpHotplug port4k;
+    CHECK(port4k.hpd(sink4k, true, false, 2) == Hotplug::Active);
+    CHECK(port4k.link().rateKhz == kDpHbr2Khz && port4k.link().lanes == 2);
+    CHECK(sink4k.runningMode.dsc && sink4k.runningMode.horizontal.active == 3840 && sink4k.runningMode.pixelHz == 594000000);
+    CHECK(port4k.modes().count == 2 && port4k.modes().modes[0].pixelHz == 594000000 &&
+          port4k.modes().modes[1].pixelHz == 1096800000);
+
+    // 5K DSC-only (Base DTD 4K60 CTA 594 MHz + DisplayID 5K60 967.33 MHz: 0 uncompressed modes fit 2-lane HBR3/HBR2).
+    Block did5k{0x70, 0x20, 23, 3, 0, 0x22, 0x01, 20};
+    putDisplayIdType7(did5k, 8, k5k60Did, true);
+    sealDisplayId(did5k);
+    const auto wire5kOnly = wireEdid({base4kOnly, did5k});
+
+    HotplugSink sink5k{{{kDpHbr2Khz, 2}}};
+    sink5k.caps = {0x14, 0x1e, 0xc4, 0x81, 0, 0, 1};
+    sink5k.fecCap = 1;
+    sink5k.dscCaps = dsc4Slice600;
+    sink5k.edid = wire5kOnly;
+    DpHotplug port5k;
+    CHECK(port5k.hpd(sink5k, true, false, 2) == Hotplug::Active);
+    CHECK(port5k.link().rateKhz == kDpHbr2Khz && port5k.link().lanes == 2);
+    CHECK(sink5k.runningMode.dsc && sink5k.runningMode.horizontal.active == 5120 &&
+          sink5k.runningMode.vertical.active == 2880 && sink5k.runningMode.pixelHz == 967330000);
+    CHECK(port5k.modes().count == 2 && port5k.modes().modes[0].horizontal.active == 5120 &&
+          port5k.modes().modes[1].horizontal.active == 3840);
+  }
+}
+
 int main()
 {
   testEdidTimings();
@@ -1725,6 +2004,7 @@ int main()
   testHpdIrq();
   testBranchHotplug();
   testCompressedModes();
+  testSacG7uProAndDscHotplug();
   testCachedEdidModeSwitch();
   testQmpTables();
   std::printf("PianoDp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");

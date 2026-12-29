@@ -224,44 +224,94 @@ class DpHotplug {
       const DpHotplugStatus read = readDisplay(io, edid);
       if (read != DpHotplugStatus::Active) return read;
     }
+    sm8750dp::DpDscSinkCaps sink{};
+    bool dscRead = false;
+    const auto buildModes = [&](DpLink budget) {
+      DpExternalModes table = buildDpExternalModes(edid, budget, DpPixelFormat::Rgb8);
+      if (compressed && caps.revision >= 0x14 && !edid.tile.multiTile() && edid.modeCount <= EdidInfo::kMaxModes) {
+        DpExternalTiming beyond;
+        for (size_t i = 0; i < edid.modeCount; ++i) {
+          if (!dpNeedsDsc(edid.modes[i], budget, beyond)) continue;
+          if (!dscRead) {
+            sink = readDsc(io);
+            dscRead = true;
+          }
+          addCompressedModes(table, edid, budget, sink);
+          break;
+        }
+      }
+      addFallback4k30Mode(table, edid, budget);
+      return table;
+    };
+
     // Offered is what the best link carries; the link runs as fast as the mode needs.
     const DpLink best = dp_train_detail::bestDpLink(pinLanes_, caps);
-    DpExternalModes modes = buildDpExternalModes(edid, best, DpPixelFormat::Rgb8);
+    DpExternalModes modes = buildModes(best);
     if (!modes.count) return DpHotplugStatus::NoMode;
-    sm8750dp::DpDscSinkCaps sink;
-    DpExternalTiming beyond;
-    for (size_t i = 0; compressed && caps.revision >= 0x14 && i < edid.modeCount; ++i) {
-      if (!dpNeedsDsc(edid.modes[i], best, beyond)) continue;
-      sink = readDsc(io);
-      addCompressedModes(modes, edid, best, sink);
-      break;
-    }
     size_t mode = pick(modes);
-    DpLink link;
+    DpLink link{};
     if (modes.modes[mode].dsc) {
-      const sm8750dp::DpDscConfig dsc = sm8750dp::dpDscConfig(modes.modes[mode].horizontal.active, modes.modes[mode].vertical.active,
-                                                              modes.modes[mode].pixelHz / 1000, sink);
+      sm8750dp::DpDscConfig dsc = sm8750dp::dpDscConfig(modes.modes[mode].horizontal.active, modes.modes[mode].vertical.active,
+                                                        modes.modes[mode].pixelHz / 1000, sink);
       const uint32_t khz = modes.modes[mode].pixelHz / 1000;
-      bool ok = dsc.slices && io.compress(dsc);
-      if (ok) {
-        const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, khz, true);
-        link = training.link;
-        ok = training.status == DpTrainStatus::Trained && dpCarries(link, khz, true) && io.startStream(link, modes.modes[mode]);
+      if (!dsc.slices || !io.compress(dsc)) {
+        io.teardown();
+        return activate(io, edid, false);
       }
-      if (!ok) {
+      const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, khz, true);
+      if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
+      link = training.link;
+      if (!dpCarries(link, khz, true)) {
+        modes = buildModes(link);
+        if (!modes.count) return DpHotplugStatus::NoMode;
+        mode = pick(modes);
+        if (!modes.modes[mode].dsc) {
+          io.teardown();
+          return activate(io, edid, false);
+        }
+        dsc = sm8750dp::dpDscConfig(modes.modes[mode].horizontal.active, modes.modes[mode].vertical.active,
+                                    modes.modes[mode].pixelHz / 1000, sink);
+        if (!dsc.slices || !io.compress(dsc)) {
+          io.teardown();
+          return activate(io, edid, false);
+        }
+      }
+      if (!io.startStream(link, modes.modes[mode])) {
         io.teardown();
         return activate(io, edid, false);
       }
     } else {
       const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
       if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
-      if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
-        modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+      link = training.link;
+      if (!dpCarries(link, modes.modes[mode].pixelHz / 1000)) {
+        modes = buildModes(link);
         if (!modes.count) return DpHotplugStatus::NoMode;
         mode = pick(modes);
+        if (modes.modes[mode].dsc) {
+          const uint32_t dscKhz = modes.modes[mode].pixelHz / 1000;
+          const sm8750dp::DpDscConfig dsc = sm8750dp::dpDscConfig(modes.modes[mode].horizontal.active,
+                                                                  modes.modes[mode].vertical.active, dscKhz, sink);
+          bool ok = dsc.slices && io.compress(dsc);
+          if (ok) {
+            const DpTrainResult dscTraining = dp_train_detail::trainWithCaps(io, link.lanes, caps, dscKhz, true, link.rateKhz);
+            link = dscTraining.link;
+            ok = dscTraining.status == DpTrainStatus::Trained && dpCarries(link, dscKhz, true) &&
+                 io.startStream(link, modes.modes[mode]);
+          }
+          if (!ok) {
+            io.teardown();
+            return activate(io, edid, false);
+          }
+          link_ = link;
+          modes_ = modes;
+          mode_ = mode;
+          edid_ = edid;
+          caps_ = caps;
+          return DpHotplugStatus::Active;
+        }
       }
-      if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
-      link = training.link;
+      if (!io.startStream(link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
     }
     link_ = link;
     modes_ = modes;

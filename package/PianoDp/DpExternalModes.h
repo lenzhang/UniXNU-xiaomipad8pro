@@ -24,6 +24,14 @@ struct DpExternalModes {
   uint16_t nativeWidth = 0, nativeHeight = 0;
   uint32_t nativeIndex = 0;
 
+  constexpr void clear()
+  {
+    count = preferred = 0;
+    for (auto &m : modes) m = {};
+    for (uint32_t &id : timingIds) id = 0;
+    nativeWidth = nativeHeight = 0;
+    nativeIndex = 0;
+  }
   constexpr uint32_t timingId(size_t index) const { return index < count ? timingIds[index] : 0; }
 };
 
@@ -57,7 +65,7 @@ constexpr const char *dpModeRefusalName(DpModeRefusal refusal, DpStreamRefusal s
     case DpModeRefusal::Refresh: return "refresh not representable in 16.16";
     case DpModeRefusal::Mixers: return "more than two mixers carry";
     case DpModeRefusal::Duplicate: return "duplicate of an earlier admitted timing";
-    case DpModeRefusal::TableFull: return "mode table full (kMaxModes = 16), not evaluated";
+    case DpModeRefusal::TableFull: return "mode table full (kMaxModes = 32), not evaluated";
     case DpModeRefusal::NoTrainedLink: return "no trained link";
   }
   return "?";
@@ -145,11 +153,10 @@ constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &t
 }
 
 // verdict, when given, receives one entry per parsed EDID mode (indexed like edid.modes).
-inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
-                                            uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz,
-                                            DpModeVerdict *verdict = nullptr)
+inline void buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format, DpExternalModes &table,
+                                 uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz, DpModeVerdict *verdict = nullptr)
 {
-  DpExternalModes table;
+  table.clear();
   const auto allModes = [&](DpModeRefusal refusal, DpStreamRefusal stream = DpStreamRefusal::None) {
     if (!verdict) return;
     for (size_t i = 0; i < EdidInfo::kMaxModes; ++i) {
@@ -158,13 +165,14 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
       verdict[i].stream = stream;
     }
   };
-  if (format != DpPixelFormat::Rgb8) { allModes(DpModeRefusal::Format); return table; }
-  if (!validDpLink(link)) { allModes(DpModeRefusal::InvalidLink); return table; }
-  if (link.rateKhz > sourceMaxRateKhz) { allModes(DpModeRefusal::LinkRateCap); return table; }
-  if (edid.modeCount > EdidInfo::kMaxModes) { allModes(DpModeRefusal::ModeCount); return table; }
-  if (edid.tile.multiTile()) { allModes(DpModeRefusal::Tile); return table; }
+  if (format != DpPixelFormat::Rgb8) { allModes(DpModeRefusal::Format); return; }
+  if (!validDpLink(link)) { allModes(DpModeRefusal::InvalidLink); return; }
+  if (link.rateKhz > sourceMaxRateKhz) { allModes(DpModeRefusal::LinkRateCap); return; }
+  if (edid.modeCount > EdidInfo::kMaxModes) { allModes(DpModeRefusal::ModeCount); return; }
+  if (edid.tile.multiTile()) { allModes(DpModeRefusal::Tile); return; }
 
-  // The largest detailed timing is the display's own size; a larger CTA mode is scaled down and is not the default.
+  // The largest detailed timing is the display's own size (e.g. 5K in DisplayID when Base DTD[0] is a 4K/QHD compatibility
+  // timing); a larger CTA VIC is scaled down and is not the default.
   uint32_t nativeArea = 0;
   for (size_t i = 0; i < edid.modeCount; ++i) {
     const DpTiming &t = edid.modes[i].timing;
@@ -172,8 +180,20 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     if (!edid.modes[i].vic && area > nativeArea) nativeArea = area;
   }
   size_t nativeSource = EdidInfo::kNoMode;
-  if (edid.preferredMode < edid.modeCount) nativeSource = edid.preferredMode;
-  else {
+  if (nativeArea) {
+    if (edid.preferredMode < edid.modeCount && !edid.modes[edid.preferredMode].vic &&
+        uint32_t(edid.modes[edid.preferredMode].timing.hActive) * edid.modes[edid.preferredMode].timing.vActive == nativeArea) {
+      nativeSource = edid.preferredMode;
+    } else {
+      for (size_t i = 0; i < edid.modeCount; ++i) {
+        if (edid.modes[i].vic) continue;
+        const uint32_t area = uint32_t(edid.modes[i].timing.hActive) * edid.modes[i].timing.vActive;
+        if (area != nativeArea) continue;
+        if (nativeSource == EdidInfo::kNoMode || (edid.modes[i].preferred && !edid.modes[nativeSource].preferred))
+          nativeSource = i;
+      }
+    }
+  } else {
     for (size_t i = 0; i < edid.modeCount; ++i)
       if (edid.modes[i].vic && edid.nativeVic(edid.modes[i].vic)) {
         nativeSource = i;
@@ -188,7 +208,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   // Order: the EDID preferred detailed timing first; then the other timings by descending pixel clock (best video
   // timing the link carries), higher refresh at equal clock, detailed timings before VICs, then EDID / advertisement order.
   bool used[EdidInfo::kMaxModes]{};
-  bool preferredMarked = false;
+  bool preferredMarked = false, nativeAdmitted = false;
   for (size_t pass = 0; pass < edid.modeCount; ++pass) {
     size_t i = EdidInfo::kNoMode;
     if (edid.preferredMode < edid.modeCount && !used[edid.preferredMode]) i = edid.preferredMode;
@@ -242,7 +262,10 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     }
     if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
     if (!v.admitted) continue;
-    if (i == nativeSource) table.nativeIndex = uint32_t(table.count);
+    if (i == nativeSource) {
+      table.nativeIndex = uint32_t(table.count);
+      nativeAdmitted = true;
+    }
     if (table.count == 0) {
       table.preferred = 0;
       preferredMarked = mode.preferred;
@@ -265,59 +288,109 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     }
     table.modes[0] = timing;
     table.timingIds[0] = id;
-    if (table.nativeIndex == from) table.nativeIndex = 0;
-    else if (table.nativeIndex < from) ++table.nativeIndex;
+    if (nativeAdmitted) {
+      if (table.nativeIndex == from) table.nativeIndex = 0;
+      else if (table.nativeIndex < from) ++table.nativeIndex;
+    }
     table.preferred = 0;
   }
+  if (!nativeAdmitted && table.nativeWidth && table.nativeHeight) {
+    for (size_t k = 0; k < table.count; ++k)
+      if (table.modes[k].horizontal.active == table.nativeWidth && table.modes[k].vertical.active == table.nativeHeight) {
+        table.nativeIndex = uint32_t(k);
+        break;
+      }
+  }
+}
+
+inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
+                                            uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz,
+                                            DpModeVerdict *verdict = nullptr)
+{
+  DpExternalModes table;
+  buildDpExternalModes(edid, link, format, table, sourceMaxRateKhz, verdict);
   return table;
 }
 
-// The modes only compression brings within the link, in the same order after the others. When uncompressed modes do not
-// reach the EDID's native resolution (e.g. a 2-lane dock carrying 2560x1440 uncompressed on a 4K DSC monitor), promote the
-// best native DSC mode (>= 50 Hz, preferring 50..65 Hz and EDID preferred within that band for reliable initial training)
-// to modes[0] as the default.
+// The modes only compression brings within the link, sorted by descending pixel area then descending refresh rate after the
+// uncompressed ones. When uncompressed modes do not reach the EDID's native resolution (e.g. a 2-lane dock carrying 2560x1440
+// uncompressed on a 4K/5K DSC monitor, or 0 uncompressed modes), promote the best native DSC mode (>= 50 Hz, preferring
+// 50..65 Hz and EDID preferred within that band for reliable initial training, else highest refresh >= 50 Hz) to modes[0].
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const sm8750dp::DpDscSinkCaps &sink)
 {
+  if (!validDpLink(link) || edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
   const size_t before = table.count;
+  uint8_t candIdx[EdidInfo::kMaxModes]{};
+  uint32_t candRefresh[EdidInfo::kMaxModes]{};
+  size_t candCount = 0;
   for (unsigned source = 0; source < 2; ++source) {
-    for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
+    for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
       const DpTiming &t = mode.timing;
       DpExternalTiming timing;
       if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link, timing) ||
           !sm8750dp::dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink).slices) continue;
-      size_t index = 0;
-      while (index < table.count && table.modes[index] != timing) ++index;
-      if (index == table.count) {
-        table.timingIds[table.count] = dpEdidTimingId(edid, t);
-        table.modes[table.count++] = timing;
+      bool dup = false;
+      for (size_t k = 0; k < before && !dup; ++k) dup = table.modes[k] == timing;
+      DpExternalTiming prev;
+      for (size_t k = 0; k < candCount && !dup; ++k)
+        dup = dpNeedsDsc(edid.modes[candIdx[k]], link, prev) && prev == timing;
+      if (!dup && candCount < EdidInfo::kMaxModes) {
+        candIdx[candCount] = uint8_t(i);
+        candRefresh[candCount] = timing.refresh16_16;
+        ++candCount;
       }
     }
   }
+  const auto areaOf = [](const DpExternalTiming &t) { return uint64_t(t.horizontal.active) * t.vertical.active; };
+  for (size_t i = 1; i < candCount; ++i) {
+    const uint8_t idx = candIdx[i];
+    const uint32_t ref = candRefresh[i];
+    const DpTiming &item = edid.modes[idx].timing;
+    const uint64_t itemArea = uint64_t(item.hActive) * item.vActive;
+    size_t j = i;
+    while (j > 0) {
+      const DpTiming &prev = edid.modes[candIdx[j - 1]].timing;
+      const uint64_t prevArea = uint64_t(prev.hActive) * prev.vActive;
+      const bool ahead = itemArea != prevArea ? itemArea > prevArea
+                       : ref != candRefresh[j - 1] ? ref > candRefresh[j - 1]
+                       : item.pixelKhz > prev.pixelKhz;
+      if (!ahead) break;
+      candIdx[j] = candIdx[j - 1];
+      candRefresh[j] = candRefresh[j - 1];
+      --j;
+    }
+    candIdx[j] = idx;
+    candRefresh[j] = ref;
+  }
+  bool candPreferred[DpExternalModes::kMaxModes]{};
+  for (size_t i = 0; i < candCount && table.count < DpExternalModes::kMaxModes; ++i) {
+    const size_t idx = candIdx[i];
+    DpExternalTiming timing;
+    if (!dpNeedsDsc(edid.modes[idx], link, timing)) continue;
+    candPreferred[table.count] = edid.modes[idx].preferred || idx == edid.preferredMode;
+    table.timingIds[table.count] = dpEdidTimingId(edid, edid.modes[idx].timing);
+    table.modes[table.count++] = timing;
+  }
   if (table.count > before && table.nativeWidth && table.nativeHeight) {
     const uint64_t nativeArea = uint64_t(table.nativeWidth) * table.nativeHeight;
-    const uint64_t defaultArea = before ? uint64_t(table.modes[0].horizontal.active) * table.modes[0].vertical.active : 0;
+    const uint64_t defaultArea = before ? areaOf(table.modes[0]) : 0;
     if (defaultArea < nativeArea) {
       const auto isSmooth = [](const DpExternalTiming &t) { return t.refresh16_16 >= (50u << 16); };
       const auto inInitialBand = [](const DpExternalTiming &t) {
         return t.refresh16_16 >= (50u << 16) && t.refresh16_16 <= (65u << 16);
       };
-      const auto isEdidPreferred = [&](const DpExternalTiming &t) {
-        if (edid.preferredMode >= edid.modeCount) return false;
-        const DpTiming &pt = edid.modes[edid.preferredMode].timing;
-        return t.horizontal.active == pt.hActive && t.vertical.active == pt.vActive && t.pixelHz == pt.pixelKhz * 1000u;
-      };
       size_t bestIdx = table.count;
       for (size_t i = before; i < table.count; ++i) {
         const DpExternalTiming &cand = table.modes[i];
-        if (uint64_t(cand.horizontal.active) * cand.vertical.active != nativeArea || !isSmooth(cand)) continue;
+        if (areaOf(cand) != nativeArea || !isSmooth(cand)) continue;
         if (bestIdx == table.count) {
           bestIdx = i;
           continue;
         }
         const DpExternalTiming &cur = table.modes[bestIdx];
         const bool candBand = inInitialBand(cand), curBand = inInitialBand(cur);
-        const bool candPref = isEdidPreferred(cand), curPref = isEdidPreferred(cur);
+        const bool candPref = candPreferred[i], curPref = candPreferred[bestIdx];
         if (candBand != curBand) {
           if (candBand) bestIdx = i;
         } else if (candBand && candPref != curPref) {

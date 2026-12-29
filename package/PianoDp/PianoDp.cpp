@@ -1147,7 +1147,8 @@ void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
   if (result.capsRetries)
     snprintf(caps, sizeof caps, "; receiver caps after %u retr%s", unsigned(result.capsRetries), result.capsRetries == 1 ? "y" : "ies");
   if (status == DpDiscoveryStatus::Trained) {
-    fModes = result.modes.count ? result.modes : buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
+    if (result.modes.count) fModes = result.modes;
+    else buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8, fModes);
     fDscSink = result.dscSink;
     const size_t defaultMode = result.modes.count && result.chosenMode < fModes.count ? result.chosenMode : 0;
     fPreferredTimingId = fModes.timingId(defaultMode);

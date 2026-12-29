@@ -282,7 +282,7 @@ inline void formatEdidModeLine(DpObsLine &out, const DpObsContext &ctx, size_t i
   if (verdict.admitted)
     out.addf(" admitted %ux%u@%u", unsigned(verdict.timing.horizontal.active), unsigned(verdict.timing.vertical.active),
              unsigned((verdict.timing.refresh16_16 + 32768) >> 16));
-  else if (!verdict.evaluated) out.add(" refused at dp-modes: mode table full (kMaxModes = 16), not evaluated");
+  else if (!verdict.evaluated) out.add(" refused at dp-modes: mode table full (kMaxModes = 32), not evaluated");
   else out.addf(" refused at dp-modes: %s", dpModeRefusalName(verdict.refusal, verdict.stream));
 }
 

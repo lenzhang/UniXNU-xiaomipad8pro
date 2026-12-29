@@ -862,7 +862,8 @@ void testTrainingDiscovery()
   }
 }
 
-// Discovery offers a mode that needs compression after the uncompressed ones; choosing it trains compressed and enables it.
+// Discovery promotes true native DisplayID 5K@60Hz DSC when 4-lane HBR2 cannot carry 5K uncompressed; preferring the
+// uncompressed 4K60 mode or retraining switches FEC/DSC cleanly.
 void testTrainingDsc()
 {
   Fake f;
@@ -894,10 +895,21 @@ void testTrainingDsc()
   const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
   DpDiscovery result;
   CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
-  CHECK(result.modes.count == 2 && !result.modes.modes[0].dsc && result.modes.modes[0].pixelHz == 594000000);
-  CHECK(result.modes.modes[1].dsc && result.modes.modes[1].horizontal.active == 5120 &&
-        result.modes.modes[1].pixelHz == 967330000);
-  const DpExternalTiming uncompressed = result.modes.modes[0], compressed = result.modes.modes[1];
+  CHECK(result.modes.count == 2 && result.chosenMode == 0 && result.modes.nativeWidth == 5120 &&
+        result.modes.nativeHeight == 2880);
+  CHECK(result.modes.modes[0].dsc && result.modes.modes[0].horizontal.active == 5120 &&
+        result.modes.modes[0].pixelHz == 967330000);
+  CHECK(!result.modes.modes[1].dsc && result.modes.modes[1].pixelHz == 594000000);
+  CHECK(result.dscConfig.slices == 4 && result.dscConfig.sliceHeight == 72);
+  CHECK(result.training.link.rateKhz == kDpHbrKhz && result.training.link.lanes == 4 && f.dpcd[0x120] == 1);
+  const DpExternalTiming compressed = result.modes.modes[0], uncompressed = result.modes.modes[1];
+  CHECK(engine.sendVideo(true) && f.dpcd[0x160] == 1);
+  // Back to the uncompressed mode on the standing link: the sink is told to stop correcting and decoding.
+  DpLink link{};
+  CHECK(engine.retrainFor(uncompressed, {}, link) && link.rateKhz == kDpHbr2Khz && link.lanes == 4);
+  CHECK(f.dpcd[0x160] == 0 && f.dpcd[0x120] == 0);
+  CHECK(engine.retrainFor(compressed, result.dscConfig, link) && link.rateKhz == kDpHbrKhz && link.lanes == 4);
+  CHECK(f.dpcd[0x120] == 1 && engine.sendVideo(true) && f.dpcd[0x160] == 1);
   CHECK(engine.close());
 
   DpComboPhy combo2(f.ops());
@@ -906,19 +918,103 @@ void testTrainingDsc()
   const auto plug2 = event(3, true);
   const DpTrainingTicket ticket2{hpd2, hpd2.observe(plug2)};
   DpDiscovery chosen;
-  engine2.preferTiming(compressed);
+  engine2.preferTiming(uncompressed);
   CHECK(engine2.trainingEvent(1, plug2, ticket2, chosen) == DpDiscoveryStatus::Trained);
-  CHECK(chosen.chosenMode == 1 && chosen.dscConfig.slices == 4 && chosen.dscConfig.sliceHeight == 16 &&
-        chosen.modes.modes[1].dsc);
-  CHECK(chosen.training.link.rateKhz == kDpHbrKhz && chosen.training.link.lanes == 4);   // 967.33 MHz at 8 bpp + FEC
-  CHECK(f.dpcd[0x120] == 1);   // FEC configuration before training
-  CHECK(engine2.sendVideo(true) && f.dpcd[0x160] == 1);
-  // Back to the uncompressed mode on the standing link: the sink is told to stop correcting and decoding.
-  DpLink link{};
-  CHECK(engine2.retrainFor(uncompressed, {}, link) && link.rateKhz == kDpHbr2Khz && link.lanes == 4);
-  CHECK(f.dpcd[0x160] == 0 && f.dpcd[0x120] == 0);
+  CHECK(chosen.chosenMode == 1 && !chosen.dscConfig.slices && !chosen.modes.modes[1].dsc);
+  CHECK(chosen.training.link.rateKhz == kDpHbr2Khz && chosen.training.link.lanes == 4);
+  CHECK(f.dpcd[0x120] == 0);
   CHECK(engine2.close());
   checkUsbRestored(f, combo2);
+}
+
+// DSC-only 4K/5K monitors on a 2-lane dock (0 uncompressed modes fit) and DSC->DSC HBR3->HBR2 link-training step-down.
+void testDscOnlyAndChosenStepDown()
+{
+  // (1) DSC-only 4K + 120/160 Hz monitor on Pin D (2 lanes): 0 uncompressed modes fit; DpAuxEngine still probes DSC
+  // and lights up 3840x2160@60 DSC while admitting 4K120 DSC on a 2-slice 600 MP/s sink.
+  Fake f;
+  prepareEdid(f, 1);
+  const uint8_t uhdCta[] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 176, 88, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e};
+  std::copy(std::begin(uhdCta), std::end(uhdCta), f.edid.begin() + 54);
+  // DisplayID v1.3 Type VII (0x22, rev 1) with 4K160 (1,405,440 kHz) and 4K120 (1,096,800 kHz).
+  uint8_t *const did = f.edid.data() + 128;
+  std::fill_n(did, 128, 0);
+  did[0] = 0x70;
+  did[1] = 0x13;
+  did[2] = 43;
+  did[3] = 3;
+  did[4] = 0;
+  did[5] = 0x22;
+  did[6] = 0x01;
+  did[7] = 40;
+  const auto putType7 = [&](size_t at, uint32_t pixelKhz, uint16_t vBlank) {
+    const uint32_t clk = pixelKhz - 1;
+    did[at + 0] = uint8_t(clk);
+    did[at + 1] = uint8_t(clk >> 8);
+    did[at + 2] = uint8_t(clk >> 16);
+    did[at + 3] = 0;
+    const uint8_t fields[] = {0xff, 14, 159, 0, 47, 0x80, 31, 0, 0x6f, 8, uint8_t(vBlank - 1), 0, 2, 0, 4, 0};
+    std::copy(std::begin(fields), std::end(fields), did + at + 4);
+  };
+  putType7(8, 1405440, 36);
+  putType7(28, 1096800, 125);
+  unsigned sum = 0;
+  for (unsigned i = 1; i < 48; ++i) sum += did[i];
+  did[48] = uint8_t(0 - sum);
+  sealEdid(did);
+  f.edid[126] = 1;
+  sealEdid(f.edid.data());
+
+  f.dpcd[0x000] = 0x14;
+  f.dpcd[0x001] = 0x1e;
+  f.dpcd[0x090] = 1;
+  const uint8_t dsc2Slice600[] = {1, 0x21, 0, 0, 0x02, 0, 1, 0, 0, 1, 2, 6, 0};
+  for (size_t i = 0; i < sizeof dsc2Slice600; ++i) f.dpcd[0x060 + i] = dsc2Slice600[i];
+  f.dpcd[0x280] = 1;
+
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  DpTrainingHpd hpd;
+  const auto plug = event(4, false); // Pin D: 2 lanes, 0 uncompressed modes fit (594 MHz > 540 MHz)
+  const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+  DpDiscovery result;
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+  CHECK(result.modes.count == 2 && result.chosenMode == 0);
+  CHECK(result.modes.modes[0].dsc && result.modes.modes[0].horizontal.active == 3840 &&
+        result.modes.modes[0].pixelHz == 594000000);
+  CHECK(result.modes.modes[1].dsc && result.modes.modes[1].horizontal.active == 3840 &&
+        result.modes.modes[1].pixelHz == 1096800000);
+  const DpExternalTiming mode4k120Dsc = result.modes.modes[1];
+  CHECK(result.dscConfig.slices == 2 && result.training.link.rateKhz == kDpHbr2Khz && result.training.link.lanes == 2);
+  CHECK(engine.sendVideo(true) && f.dpcd[0x160] == 1);
+  CHECK(engine.close());
+  checkUsbRestored(f, combo);
+
+  // (2) Add 2560x1440@60 DTD[1], prefer 4K@120Hz DSC on Pin D (2-lane HBR3), and fail HBR3 CR/EQ so link training steps
+  // down to 2-lane HBR2: DpAuxEngine preserves DSC and lands on 4K@60Hz DSC instead of dropping to 2560x1440@60!
+  const uint8_t qhdRb[] = {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0, 0, 0, 0, 0, 0x1a};
+  std::copy(std::begin(qhdRb), std::end(qhdRb), f.edid.begin() + 72);
+  sealEdid(f.edid.data());
+  f.trainingStatus.assign(6, {0, 0, 0, 0, 1}); // HBR3 fails CR
+  f.trainingStatus.push_back({0x11});          // HBR2 locks CR
+  f.trainingStatus.push_back({0x77, 0, 1});    // HBR2 locks EQ
+
+  DpComboPhy comboStep(f.ops());
+  DpAuxEngine engineStep(2, comboStep);
+  engineStep.preferTiming(mode4k120Dsc);
+  DpTrainingHpd hpdStep;
+  const auto plugStep = event(4, false);
+  DpDiscovery stepResult;
+  CHECK(engineStep.trainingEvent(1, plugStep, {hpdStep, hpdStep.observe(plugStep)}, stepResult) == DpDiscoveryStatus::Trained);
+  CHECK(stepResult.training.link.rateKhz == kDpHbr2Khz && stepResult.training.link.lanes == 2);
+  CHECK(stepResult.chosenMode == 0 && stepResult.modes.count == 2);
+  CHECK(stepResult.modes.modes[0].dsc && stepResult.modes.modes[0].horizontal.active == 3840 &&
+        stepResult.modes.modes[0].vertical.active == 2160 && stepResult.modes.modes[0].pixelHz == 594000000);
+  CHECK(!stepResult.modes.modes[1].dsc && stepResult.modes.modes[1].horizontal.active == 2560);
+  CHECK(stepResult.dscConfig.slices == 2 && f.dpcd[0x120] == 1);
+  CHECK(engineStep.sendVideo(true) && f.dpcd[0x160] == 1);
+  CHECK(engineStep.close());
+  checkUsbRestored(f, comboStep);
 }
 
 // (c) HBR3 -> HBR2 step-down on a 2-lane dock enables DSC on a 4K DSC monitor and promotes 3840x2160@60 DSC to modes[0].
@@ -2835,6 +2931,7 @@ int main()
   testDefaultOff();
   testTrainingDiscovery();
   testTrainingDsc();
+  testDscOnlyAndChosenStepDown();
   testHbr3ToHbr2DscStepDown();
   testTrainingFailures();
   testSinkCapsRetry();

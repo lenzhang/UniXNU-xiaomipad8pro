@@ -284,15 +284,25 @@ void testModeAdmission()
   h.sinkEdid = makeEdid(kUhd60, {displayId(1)});
   plug(h, 4);
   active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
+  CHECK(h.port.modes().count == 2 && h.port.modes().modes[1].horizontal.active == 3840 &&
+        h.port.modes().modes[1].pixelHz == 297000000);
+  unplug(h);
+
+  // 4K60-only non-DSC sink on 2-lane HBR2 gets the 3840x2160@30 fallback instead of failing with NoMode.
+  h.sinkEdid = makeEdid(kUhd60);
+  plug(h, 4);
+  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
   CHECK(h.port.modes().count == 1);
   unplug(h);
 
   const size_t notices = h.notices.size();
   const unsigned starts = h.streamStarts;
+  h.maxTrainedRate = kDpHbrKhz; // two HBR lanes carry 180 MHz < 4K30 (297 MHz)
   h.sinkEdid = makeEdid(kUhd60);
   plug(h, 4);
-  parked(h, Hotplug::NoMode); // preferred timing exceeds the actual budget, with no fallback
+  parked(h, Hotplug::NoMode); // neither preferred 4K60 nor 4K30 fallback fits 2-lane HBR
   unplug(h);
+  h.maxTrainedRate = kDpHbr2Khz;
   h.maxTrainedLanes = 4;
   h.sinkEdid = makeEdid(kHd60, {kCta, displayId(2)});
   plug(h);
