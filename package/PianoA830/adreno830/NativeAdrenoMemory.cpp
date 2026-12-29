@@ -65,6 +65,7 @@ volatile uint64_t native_adreno_ownership[4];
  * counting it done. */
 extern "C" {volatile uint32_t native_adreno_wire_workers;volatile uint64_t native_adreno_wire_stats[6];
 volatile uint32_t native_adreno_wire_priority=NativeAdrenoWirePriorityDefault;}
+NativeAdrenoMemoryPressure native_adreno_pressure{};
 /* perf lane B2b (NativeAdrenoMemory.h): the chunked backing's counts and the live bytes of its wiring, row 4 of
  * machdep.piano_gpu_pt. The live total is the bound on kernel-wired bytes memory policy A1 cannot charge to any task. */
 extern "C" {volatile uint64_t native_adreno_chunk_stats[5];volatile uint64_t native_adreno_chunk_live;}
@@ -1121,6 +1122,8 @@ IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *c
 {
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     if(wc)options|=kIOMapWriteCombineCache;
+    /* A large BO may outlast a pressure transition. Stop before the next
+     * descriptor, including a smaller retry or deferred scattered piece. */
     const auto take=[&](size_t bytes,size_t alignment) {
         return IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
             options|(alignment>4096?kIOMemoryPhysicallyContiguous:0),bytes,(limit-1)&~uint64_t(alignment-1));
@@ -1141,10 +1144,17 @@ IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *c
         const bool boundary=!(base&(NativeAdrenoBlockBytes-1));
         if(boundary)misses=0;
         size_t size=NativeAdrenoBlockBytes;
-        auto *d=boundary && left>=size?take(size,size):nullptr;
+        IOBufferMemoryDescriptor *d=nullptr;
+        if(boundary && left>=size) {
+            if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
+            d=take(size,size);
+        }
         if(!d) {
             size=left<NativeAdrenoChunkBytes?left:NativeAdrenoChunkBytes;
-            if(size==NativeAdrenoChunkBytes && misses<2)d=take(size,size);
+            if(size==NativeAdrenoChunkBytes && misses<2) {
+                if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
+                d=take(size,size);
+            }
         }
         auto &slot=chunks_[chunk_count_++];
         slot=nullptr;
@@ -1161,6 +1171,7 @@ IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *c
     for(unsigned i=0;i<chunk_count_;++i)if(!chunks_[i]) {
         if(wireCancelled(cancel))return kIOReturnAborted;
         const size_t size=i+1==chunk_count_ && tail?tail:NativeAdrenoChunkBytes;
+        if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
         auto *d=take(size,4096);
         if(!d)return kIOReturnNoMemory;
         if(const IOReturn status=prepare(d,size,chunks_[i]))return status;
@@ -1174,6 +1185,7 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,bool wc,
     failure_.stage="chunks";
     uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
     do {
+        if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
         if(live>NativeAdrenoChunkBudgetBytes || bytes>NativeAdrenoChunkBudgetBytes-live) {
             __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);
             return kIOReturnNoMemory;
@@ -1193,6 +1205,7 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,bool wc,
     write_combined_=wc;
     status=wireChunks(limit,wc,cancel);
     if(status)return status;
+    if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
     if(p0bClock)NativeAdrenoP0bTime(native_adreno_p0b_wire_us[0],NativeAdrenoP0bNow()-p0bClock);
     const uint64_t walkClock=NativeAdrenoP0bNow();
     failure_.stage="span-metadata";

@@ -38,6 +38,21 @@ extern "C" volatile uint64_t native_adreno_chunk_stats[5];
  * exactly once when the BO's chunks are given back or a failure unwinds them (NativeAdrenoMemory.cpp releaseChunks); a quarantined
  * BO's chunks stay retained and stay counted (still wired). */
 extern "C" volatile uint64_t native_adreno_chunk_live;
+/* Shared with the reclaim tick. A wired shortage can arrive even at Normal and
+ * stays pending until the tick consumes it. No allocation or lock in the callback. */
+struct NativeAdrenoMemoryPressure {
+    uint32_t level,shortagePending;
+    void note(uint32_t current,bool shortage) {
+        if(shortage)__atomic_store_n(&shortagePending,1u,__ATOMIC_RELAXED);
+        __atomic_store_n(&level,current,__ATOMIC_RELEASE);
+    }
+    bool takeShortage() {return __atomic_exchange_n(&shortagePending,0u,__ATOMIC_RELAXED)!=0;}
+    bool allowChunks() const {
+        return __atomic_load_n(&level,__ATOMIC_ACQUIRE)==NativeAdrenoPressureNormal &&
+            !__atomic_load_n(&shortagePending,__ATOMIC_RELAXED);
+    }
+};
+extern NativeAdrenoMemoryPressure native_adreno_pressure;
 /* UniXNU-piano (2026-12-08, memory policy A1): every CLIENT BO's named entries are charged to the client's task at BoAlloc with
  * IOMemoryDescriptor::setOwnership(task, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL), so their pages count in that task's
  * graphics ledger, its footprint and jetsam (until then 0.9-3 GiB per GPU app was invisible to all three). The kernel's own objects
