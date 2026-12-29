@@ -72,6 +72,7 @@ struct MemoryFixture {
     /* UniXNU-piano (GPU-PAGED P1b): prepare() of a pageable object spends this long per 4 KiB page (the tablet's wiring is 0.5-3 us per
      * page); prepare call number prepare_fail_at (1-based, all objects) fails. prepare() may run on several threads at once. */
     unsigned prepare_ns_per_page=0,prepare_fail_at=0,prepare_calls=0;
+    void (*release_hook)()=nullptr;
     IOReturn (*prepare_hook)(size_t bytes)=nullptr;
     unsigned multi_created=0,multi_live=0;
     IOReturn cpu_status=kIOReturnSuccess;
@@ -224,6 +225,7 @@ public:
     void release() {
         std::lock_guard<std::recursive_mutex> guard(lock());
         if(--references)return;
+        if(fixture.release_hook)fixture.release_hook();
         ++fixture.released;auto at=std::find(fixture.live.begin(),fixture.live.end(),this);
         if(at==fixture.live.end())std::abort();fixture.live.erase(at);if(!host_view)std::free(raw);delete this;
     }

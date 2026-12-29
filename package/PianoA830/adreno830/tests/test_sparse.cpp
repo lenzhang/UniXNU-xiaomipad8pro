@@ -328,6 +328,36 @@ void lifetimes()
     audit();
 }
 
+/* A recursive drain can finish on the host stack but overflow a kernel stack.
+ * Observe the range of real frame addresses even with ASan's fake stack. */
+void bulkUnbind()
+{
+    constexpr uint32_t count=1024;
+    Process p(3);
+    uint64_t sparse=0;
+    CHECK(!p.alloc(count,NativeAdrenoBoAllocSparse,&sparse) && !p.map(sparse,100));
+    const auto baseline=gpu->budget.inUse();
+    for(uint32_t i=0;i<count;++i) {
+        uint64_t memory=0;
+        CHECK(!p.alloc(1,0,&memory) && !p.bind(sparse,memory,{{i,0,1,0}}) && !p.free(memory));
+    }
+    CHECK(p.client.liveObjects()==count+1 && gpu->budget.inUse()==baseline+count*Page);
+    static uintptr_t low,high;
+    low=UINTPTR_MAX;high=0;
+    fixture.release_hook=[] {
+        const auto frame=reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        low=std::min(low,frame);high=std::max(high,frame);
+    };
+    const unsigned released=fixture.released;
+    CHECK(!p.bind(sparse,0,{{0,0,count,0}}));
+    fixture.release_hook=nullptr;
+    CHECK(fixture.released-released==count && low<=high && high-low<=2048);
+    CHECK(p.client.liveObjects()==1 && gpu->budget.inUse()==baseline);
+    for(uint32_t i=0;i<count;++i)CHECK(p.leaf(100+i)==zeros);
+    CHECK(!p.client.releaseAll(&ringClock,1000) && !gpu->budget.inUse());
+    audit();
+}
+
 /* Random steps against a model of what every page of the sparse objects holds. */
 void random(unsigned steps)
 {
@@ -414,7 +444,7 @@ int main()
     fixture.mode=ScatterUnlessContiguous;
     boot();
     gpu->budget.init(UINT64_C(8)<<30);
-    answers();binding();lifetimes();random(4000);
+    answers();binding();lifetimes();bulkUnbind();random(4000);
     CHECK(!gpu->vm.objectCount());
     std::puts("PASS: sparse objects: capability and refusals, bind/rebind/unbind awake, asleep and in a reset, memory kept by its last page, "
         "4000 random steps against a model");
