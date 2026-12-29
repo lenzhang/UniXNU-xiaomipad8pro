@@ -100,6 +100,7 @@ struct Bank {
     uint32_t smr[kMaxStreams] = {}, s2cr[kMaxStreams] = {}; // the group's words as plan() found them
     uint32_t words[kFoundWords] = {};                       // the bank's
     uint8_t existing[kMaxStreams] = {};
+    bool exhausted = false;
     const char *error = nullptr;
     uint32_t cb() const {return (pages + bank) * 4096;}
     uint32_t foundWord(unsigned i) const
@@ -207,7 +208,7 @@ __attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, c
         for (; next < p.groups; ++next) {
             if (!((p.smr[k] = io.rd(smrOffset(next))) & kValid)) break;
         }
-        if (next == p.groups) {p.error = "no free stream-match group"; return p;}
+        if (next == p.groups) {p.exhausted = true; p.error = "no free stream-match group"; return p;}
         p.s2cr[k] = io.rd(s2crOffset(next));
         p.group[k] = next++;
         p.match[k] = kValid | p.stream[k];
@@ -220,6 +221,7 @@ __attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, c
         if (p.words[kFoundWords - 1] & kSctlrM) continue;        // taken since the scan
         return p;
     }
+    p.exhausted = true;
     p.error = "no free context bank";
     return p;
 }

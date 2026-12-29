@@ -147,7 +147,7 @@ void returnBudget(uint64_t bytes, bool failed) {
 // One try to take a free context bank and route the CB's streams to it: nullptr, else what failed, with the SMMU as it
 // was found. Banks below index are already installed.
 __attribute__((noinline)) const char *takeBank(unsigned index, uint64_t rootPa, const uint16_t *streams, unsigned nstreams,
-                                               uint32_t *sctlr, uint32_t *actlr) {
+                                               uint32_t *sctlr, uint32_t *actlr, bool *retained) {
     SmmuIo io;
     IOLockLock(gLock);
     fastrpcsmmu::Bank p = fastrpcsmmu::plan(io, kSmmuBytes, pianoram::gate().top, streams, nstreams, gBanks, index);
@@ -156,7 +156,11 @@ __attribute__((noinline)) const char *takeBank(unsigned index, uint64_t rootPa, 
     if (!error) {
         *sctlr = io.rd(p.cb() + fastrpcsmmu::kSctlr);
         *actlr = io.rd(p.cb() + fastrpcsmmu::kActlr);
-    } else if (!p.error) fastrpcsmmu::withdraw(p, rootPa, io);
+    } else if (!p.error) {
+        fastrpcsmmu::withdraw(p, rootPa, io);
+        // A foreign stream may have taken this bank. Never reuse its still-live root on a retry.
+        *retained = fastrpcsmmu::bankOurs(p, rootPa, io) && (io.rd(p.cb() + fastrpcsmmu::kSctlr) & fastrpcsmmu::kSctlrM);
+    }
     IOLockUnlock(gLock);
     return error;
 }
@@ -169,11 +173,15 @@ bool pf_dma_init(uint64_t ram) {
         gRootMem[b] = nullptr;
         pf_iova_init(&gSpace[b]);
     }
-    gBanksUp = 0;
+    __atomic_store_n(&gBanksUp, 0u, __ATOMIC_RELEASE);
     gFacts = {};
     pf_dma_budget_init(&gBudget, ram);
     gLock = IOLockAlloc();                  // last: the state text can be read from here on
     return gLock != nullptr;
+}
+
+unsigned pf_dma_bank_count() {
+    return __atomic_load_n(&gBanksUp, __ATOMIC_ACQUIRE);
 }
 
 int pf_dma_start() {
@@ -204,18 +212,24 @@ int pf_dma_start() {
         const unsigned nstreams = pf_compute_cb_streams(cb, streams);
         uint32_t sctlr = 0, actlr = 0;
         const char *error = nullptr;
+        bool retained = false;
         // Several kexts program this SMMU in the same second and share no lock: a lost race is planned again.
         for (unsigned attempt = 0; attempt < 5; ++attempt) {
             if (attempt) IOSleep(50);
-            error = takeBank(b, gRootPa[b], streams, nstreams, &sctlr, &actlr);
+            error = takeBank(b, gRootPa[b], streams, nstreams, &sctlr, &actlr, &retained);
             if (!error) break;
             IOLog("PianoFastrpc: SMMU: cb %u bank %d: %s\n", cb->reg, (int)gBanks[b].bank, error);
+            if (retained) break;
         }
         if (!error) {
             IOLog("PianoFastrpc: SMMU: cb %u streams %u translate through bank %u (table %#llx, SCTLR %#x, ACTLR %#x)\n",
                   cb->reg, nstreams, gBanks[b].bank, (unsigned long long)gRootPa[b], sctlr, actlr);
             ++installed;
             continue;
+        }
+        if (installed && gBanks[b].exhausted) {
+            IOLog("PianoFastrpc: SMMU: keeping %u compute banks after resource exhaustion\n", installed);
+            break;
         }
         failed = -16;
         for (unsigned k = 0; k < installed; ++k) {
@@ -225,10 +239,10 @@ int pf_dma_start() {
             IOLockUnlock(gLock);
         }
     }
-    if (failed) {
+    if (installed < PF_CLIENTS) {
         // A bank a foreign stream still uses stays on over its root: keep that table, release the rest.
         SmmuIo io;
-        for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+        for (unsigned b = failed ? 0 : installed; b < PF_CLIENTS; ++b) {
             bool on = false;
             if (gRoots[b] && gBanks[b].bank != ~0u) {
                 IOLockLock(gLock);
@@ -240,10 +254,10 @@ int pf_dma_start() {
             gRootMem[b] = nullptr;
             gRoots[b] = nullptr;
         }
-        return failed;
+        if (failed) return failed;
     }
     IOLockLock(gLock);
-    gBanksUp = PF_CLIENTS;
+    __atomic_store_n(&gBanksUp, installed, __ATOMIC_RELEASE);
     gFacts.translating = 1;
     IOLockUnlock(gLock);
     return 0;
@@ -282,7 +296,7 @@ OSDefineMetaClassAndStructors(PfBufferMemory, IOBufferMemoryDescriptor)
 
 PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsigned bank) {
     const uint64_t bytes = pf_dma_allocation_bytes(requested);
-    if (bank >= PF_CLIENTS) return nullptr;
+    if (bank >= pf_dma_bank_count()) return nullptr;
     if (!chargeBudget(bytes)) return nullptr;
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {
@@ -326,7 +340,7 @@ bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
 
 PfBufferMemory *PfBufferMemory::import(task_t task, uint64_t address, uint64_t bytes, unsigned bank) {
     if (!bytes || (bytes & (kPage - 1)) || !address || (address & (kPage - 1)) || bytes > PF_IOVA_BYTES ||
-        bank >= PF_CLIENTS) return nullptr;
+        bank >= pf_dma_bank_count()) return nullptr;
     if (!chargeBudget(bytes)) return nullptr;
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {

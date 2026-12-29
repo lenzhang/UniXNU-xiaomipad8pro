@@ -629,6 +629,24 @@ static void importBuffers() {
 
 // Every client has its own id, thread ids, fds and handles; the DSP model refuses what two of them share.
 static void together() {
+    {
+        procshim::banks = 1;
+        Client only, extra;
+        const int module = only.open("libecho.so");
+        CHECK(module > 0);
+        CHECK_EQ(facts().limit, 1);
+        int32_t handle = 0;
+        CHECK_EQ(pf_uc_alloc_buffer(extra.uc, 4096, 0, &handle), EBUSY);
+        alignas(4096) uint8_t page[4096] = {};
+        CHECK_EQ(pf_uc_import_buffer(extra.uc, &extra.task, uintptr_t(page), sizeof page, &handle), EBUSY);
+        CHECK_EQ(extra.open("libecho.so"), -EBUSY);
+        CHECK_EQ(extra.uc->bank, -1);
+        CHECK_EQ(only.echo(module), 0);
+        only.close();
+        CHECK(extra.open("libecho.so") > 0);
+        CHECK_EQ(extra.uc->bank, 0);
+        procshim::banks = PF_CLIENTS;
+    }
     std::vector<std::unique_ptr<Client>> all;
     std::vector<int> modules;
     for (unsigned i = 0; i < PF_CLIENTS; ++i) {
@@ -860,6 +878,7 @@ static void unconfirmed() {
         Client next;
         CHECK(next.open("libone.so") > 0);
         CHECK_EQ(next.id(), 2);
+        CHECK_EQ(next.uc->bank, 1);  // bank zero still belongs to the stuck process
         cdsp->sync([] {cdsp->heldRelease();});
         CHECK(stuck(0));
         CHECK(eventually([] {return lines() == 1;}));

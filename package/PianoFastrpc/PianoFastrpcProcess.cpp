@@ -150,12 +150,16 @@ uint8_t gChannelStorage[2 * 4096];  // GLINK can still have a queued OPEN or CLO
 
 uint64_t dspAddress(const PfProcess *p, uint64_t iova) {return pf_dsp_addr(p->cb, iova);}
 uint64_t arenaDsp(const PfProcess *p, uint64_t offset) {return dspAddress(p, p->zones.payloads.base + offset);}
-// gBigLock is held. Gives the client the lowest free compute-cb bank; 0 or EBUSY when all PF_CLIENTS are held.
+// gBigLock is held. Gives the client the lowest free compute-cb bank; EBUSY when all installed banks are held.
 int bankForLocked(PfClient *client, unsigned *out) {
     if (client->bank < 0) {
         int found = -1;
-        for (unsigned b = 0; b < PF_CLIENTS; ++b)
-            if (!(gBankUsers & (1u << b))) {found = (int)b; gBankUsers |= 1u << b; break;}
+        // A closed client's process can still be waiting for INIT_RELEASE.
+        uint32_t busy = gBankUsers;
+        for (const PfProcess *p = gProcesses; p; p = p->next) busy |= 1u << p->bank;
+        const unsigned banks = pf_dma_bank_count();
+        for (unsigned b = 0; b < banks; ++b)
+            if (!(busy & (1u << b))) {found = (int)b; gBankUsers |= 1u << b; break;}
         if (found < 0) return EBUSY;
         client->bank = found;
     }
@@ -1332,6 +1336,7 @@ void pf_process_facts(PfProcessFacts *facts) {
     if (!__atomic_load_n(&gBigLock, __ATOMIC_ACQUIRE)) return;
     IOLockLock(gBigLock);
     *facts = gFacts;
+    facts->limit = pf_dma_bank_count();
     for (const PfProcess *p = gProcesses; p; p = p->next) {
         facts->live += p->ready && !p->error;
         facts->stuck += p->stuck;

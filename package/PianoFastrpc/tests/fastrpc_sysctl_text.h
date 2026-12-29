@@ -39,6 +39,7 @@ typedef struct {
 
 /* The driver's DSP processes and its calls since the boot (PianoFastrpcProcess.cpp). */
 typedef struct {
+    unsigned limit;                /* installed compute banks */
     unsigned live, most;           /* processes that serve now, and the most at once */
     unsigned created, failed;      /* starts that worked, and that did not */
     unsigned died, ended;          /* ended by themselves, and at a client's request */
@@ -79,7 +80,7 @@ static inline int pf_process_state_text(char *out, size_t capacity, const PfProc
              "user calls=%u calls_max=%u owner_ends=%u timeouts=%u dma_uncertain=%u\n"
              "forward samples=%llu invoke_us_last=%llu invoke_us_min=%llu invoke_us_max=%llu\n"
              "transfer copied_in=%llu copied_out=%llu mapped=%llu invoke_traces=%llu\n",
-             f->live, f->most, PF_CLIENTS, f->created, f->failed, f->died, f->ended, f->stuck, f->refused,
+             f->live, f->most, f->limit, f->created, f->failed, f->died, f->ended, f->stuck, f->refused,
              (unsigned long long)f->create_us_last, (unsigned long long)f->create_us_max, f->create_error, f->exit_notices,
              f->calls, f->calls_max, f->owner_ends, f->timeouts, f->dma_uncertain,
              (unsigned long long)f->times.samples, (unsigned long long)f->times.last, (unsigned long long)f->times.minimum,

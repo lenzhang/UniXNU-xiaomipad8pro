@@ -14,8 +14,10 @@
 
 // Before the first thread that uses any of this. ram: the managed memory, for the budget.
 bool pf_dma_init(uint64_t ram);
-// Route the compute streams of every CB through a context bank of its own. 0, or -errno with the SMMU as it was found.
+// Install a contiguous prefix of compute banks. Resource exhaustion after the first leaves that prefix usable.
 int pf_dma_start();
+// Published once at start. Safe to query under the process lock.
+unsigned pf_dma_bank_count();
 // Log and clear what the banks recorded: the first access the DSP made outside its buffers since the last look. A transport
 // error, an unmap and a read of the state look.
 void pf_dma_check_fault();

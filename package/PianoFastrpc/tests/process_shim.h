@@ -262,11 +262,13 @@ struct Memory {
     std::atomic<bool> unconfirmed{false};            // the SMMU does not confirm the next unmap
 };
 inline Memory memory;
+inline std::atomic<unsigned> banks{PF_CLIENTS};
 inline int bankOfSid(uint32_t sid) {
     for (unsigned b = 0; b < PF_CLIENTS; ++b) if (pf_compute_cb(b)->reg == sid) return (int)b;
     return -1;
 }
 }  // namespace procshim
+inline unsigned pf_dma_bank_count() {return procshim::banks;}
 void pf_dma_unconfirmed();
 class PfBufferMemory : public IOMemoryDescriptor {
     uint64_t size = 0;

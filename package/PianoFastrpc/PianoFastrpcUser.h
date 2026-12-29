@@ -5,7 +5,7 @@
 // INIT_CREATE from user space, the driver makes the process at the first call that needs it, so the shell stays the kernel's.
 // Every function takes the client's lock itself, may sleep, and returns 0 or a positive errno:
 //   ECONNRESET  the client's DSP process has ended; the client ends it (or closes) and its next open gets a new one
-//   EBUSY       PF_CLIENTS processes live already, too many calls are unanswered, or the buffer is still registered with the DSP
+//   EBUSY       all installed banks are in use, too many calls are unanswered, or the buffer is still registered with the DSP
 //   ENOMEM      no memory, no DSP addresses, or no room beside the calls that the DSP has not answered
 //   EPIPE       the DSP is not there; ENOTCONN: the client is closed; EINTR: the caller's process is exiting
 #ifndef PIANO_FASTRPC_USER_H
