@@ -66,6 +66,8 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
      'late-reap'),
     ('the late completion recorded at the proxy floor', PM,
      'p->count != 0u ? p->cmds[c].data :', '', 'proxy-late-kernel'),
+    ('a reused TCS mistaken for the retained ICC transfer', PM, 'p->generation++;', 'p->generation = 1u;', 'icc-kernel-reuse'),
+    ('the direct ICC reaper told to replay superseded words', PM, '*live = 0u;', '*live = UINT32_MAX;', 'icc-explicit-wake'),
     ('a later WAKE ignored at late completion', PM, 'state == PIANO_RPMH_STATE_WAKE) {',
      'false) {', 'late-explicit-wake'),
     ('the late completion IRQ not drained', PM, 'piano_rsc_wr32(irq_clr_off, bit);', '(void)irq_clr_off;', 'late-irq'),

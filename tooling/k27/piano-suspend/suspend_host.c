@@ -2019,7 +2019,7 @@ static void s_proxy_late_direct(void) { proxy_timeout(true); }
 
 /* A completed CPU bandwidth change is drained at suspend. The next ARC timeout uses exactly that slot. */
 static void
-s_icc_slot_reuse(void)
+icc_slot_reuse(bool direct)
 {
 	boot();
 	votes();
@@ -2038,7 +2038,13 @@ s_icc_slot_reuse(void)
 	check(!piano_rpmh_proxy_arc(ARC_CX, 10), "hold CX");
 	const Sm8750RpmhCmd cx = { ARC_CX, 3 };
 	defer_active = true;
-	check(Sm8750RpmhWriteActive(&io, &cx, 1, 1, &result) == Sm8750RpmhTimeout && result.tcs == 0, "CX reuses TCS 0");
+	if (direct) {
+		check(Sm8750RpmhWriteActive(&io, &cx, 1, 1, &result) == Sm8750RpmhTimeout && result.tcs == 0, "CX reuses TCS 0");
+	} else {
+		/* No direct call between suspend and reuse. A pending bit alone cannot identify this handoff. */
+		check(piano_rpmh_write(0, ARC_CX, 3) == KERN_OPERATION_TIMED_OUT &&
+		    rsc[CMD(0, 0, 0x38)] == ARC_CX, "kernel CX reuses TCS 0");
+	}
 	defer_active = false;
 	rsc_complete(0);
 	const unsigned before = active_sent;
@@ -2048,25 +2054,38 @@ s_icc_slot_reuse(void)
 	proxy_sleep(3);
 }
 
+static void s_icc_slot_reuse(void) { icc_slot_reuse(true); }
+static void s_icc_kernel_reuse(void) { icc_slot_reuse(false); }
+
 /* DPU cold suspend writes WAKE then SLEEP while an older direct ACTIVE may still be in flight. */
 static void
-s_late_explicit_wake(void)
+late_explicit_wake(bool icc)
 {
 	boot();
 	votes();
 	const Sm8750RpmhIo io = { NULL, direct_read, direct_write, direct_delay };
-	const Sm8750RpmhCmd cmds[] = { { ARC_MMCX, 3 }, { ARC_CX, 2 } };
+	const Sm8750RpmhCmd cmds[] = { { ARC_MMCX, 3 }, { ARC_CX, 2 }, { BCM_MC0, 0x60000001 } };
+	const Sm8750RpmhRequest cpu = { .cmd = { { BCM_MC0, 0x60000002 } }, .count = 1, .wait_mask = 1 };
 	Sm8750RpmhResult result;
+	if (icc) {
+		check(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result), "CPU joins before a mixed batch");
+	}
 	defer_active = true;
-	check(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &result) == Sm8750RpmhTimeout && result.tcs == 0, "older ACTIVE pending");
+	check(Sm8750RpmhWriteActive(&io, cmds, icc ? 3 : 2, icc ? 7 : 3, &result) == Sm8750RpmhTimeout &&
+	    result.tcs == 0, "older ACTIVE pending");
 	defer_active = false;
 	check(!piano_rpmh_write(1, ARC_MMCX, 7) && !piano_rpmh_write(2, ARC_MMCX, 0), "DPU sets explicit WAKE then SLEEP");
 	check(!piano_rpmh_write(2, ARC_CX, 0), "SLEEP alone preserves the outstanding CX update");
 	rsc_complete(0);
+	if (icc) {
+		check(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result) && !(rsc[0xd04 / 4] & 1), "direct ICC reaps first");
+	}
 	proxy_sleep(2);
-	check(cx_stays || mmcx_wake == 7,
-	    "older ACTIVE IRQ cannot replace the explicit MMCX wake value");
+	check(cx_stays || mmcx_wake == 7, "older ACTIVE IRQ cannot replace the explicit MMCX wake value");
 }
+
+static void s_late_explicit_wake(void) { late_explicit_wake(false); }
+static void s_icc_explicit_wake(void) { late_explicit_wake(true); }
 
 static void
 s_proxy_late_overlap(void)
@@ -2160,7 +2179,8 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 #ifndef PIANO_NO_RPMH
 	{ "proxy-late-kernel", s_proxy_late_kernel }, { "proxy-late-direct", s_proxy_late_direct },
 	{ "proxy-late-overlap", s_proxy_late_overlap },
-	{ "icc-slot-reuse", s_icc_slot_reuse }, { "late-explicit-wake", s_late_explicit_wake },
+	{ "icc-slot-reuse", s_icc_slot_reuse }, { "icc-kernel-reuse", s_icc_kernel_reuse },
+	{ "late-explicit-wake", s_late_explicit_wake }, { "icc-explicit-wake", s_icc_explicit_wake },
 #endif
 	{ "pdc-open-fail", s_pdc_open_fail },
 };

@@ -25,6 +25,16 @@ __attribute__((weak)) void piano_rpmh_retain_active_locked(uint32_t tcs, const s
     (void)count;
 }
 
+/* Without a kernel there is no competing reaper or WAKE writer. */
+uint64_t piano_rpmh_pending_active_locked(uint32_t tcs, uint32_t *live);
+__attribute__((weak)) uint64_t piano_rpmh_pending_active_locked(uint32_t tcs, uint32_t *live)
+{
+    (void)tcs;
+    if (live)
+        *live = UINT32_MAX;
+    return 1;
+}
+
 /* Piano's kernel and direct TCS writers share the same proxy votes under the DRV-2 lock. */
 uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
 __attribute__((weak)) uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own)
@@ -697,6 +707,7 @@ typedef struct {
 static IccState Icc;
 static int CpuIccQualified;    /* stays set once the opt-in CPU caller has joined */
 static struct {
+    uint64_t generation;
     unsigned count;
     uint32_t irq_only, read;
     Sm8750RpmhCmd cmds[Sm8750RpmhMaxCommands];
@@ -736,18 +747,31 @@ static uint32_t compose_word(const IccState *state, uint32_t addr, uint32_t base
 
 /* A late response must be consumed before another BCM write can supersede it.
  * The TCS stays reserved while other, non-BCM DRV-2 users can take the lock. */
-static int reap_icc(Ctx *c)
+static int reap_icc(Ctx *c, int poll)
 {
     if (!IccPending.count)
         return 0;
     const Sm8750RpmhResult transfer = IccPending.transfer;
+    uint32_t live;
+    if (piano_rpmh_pending_active_locked(transfer.tcs, &live) != IccPending.generation) {
+        /* Suspend or proxy release already recorded and drained this transfer. Commit its overlay
+         * before any direct reuse. The slot and IRQ may now belong to a different transaction. */
+        Icc = IccPending.next;
+        IccPending.count = 0;
+        return 0;
+    }
+    if (!poll)
+        return 0;
     const Layout l = active_layout(transfer.hardware);
     const uint32_t base = Sm8750RpmhTcsBase + transfer.tcs * Sm8750RpmhTcsStride, bit = 1u << transfer.tcs;
     if (!tcs_complete(c, l, base, bit, IccPending.count, IccPending.irq_only))
         return Sm8750RpmhBusy;
 
-    if (!IccPending.read)
-        record(IccPending.cmds, IccPending.count, transfer.tcs, 1);
+    if (!IccPending.read) {
+        for (unsigned i = 0; i < IccPending.count; i++)
+            if (live & (1u << i))
+                record(&IccPending.cmds[i], 1, transfer.tcs, 1);
+    }
     piano_rpmh_retain_active_locked(transfer.tcs, NULL, 0);
     Icc = IccPending.next;
     IccPending.count = 0;
@@ -772,6 +796,7 @@ static int transact_icc(Ctx *ctx, const Sm8750RpmhCmd *cmds, unsigned n, uint32_
 {
     const int rc = transact(ctx, cmds, n, wait_mask, response, max_polls);
     if (CpuIccQualified && rc == Sm8750RpmhTimeout) {
+        IccPending.generation = piano_rpmh_pending_active_locked(ctx->result->tcs, NULL);
         IccPending.count = n;
         IccPending.irq_only = ctx->irq_only;
         IccPending.read = response != NULL;
@@ -838,7 +863,7 @@ static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRe
 {
     enum { CpuIccPolls = 8 };    /* CPU's worker retries later without holding DRV-2 */
     const unsigned max_polls = cpu ? CpuIccPolls : Sm8750RpmhPolls;
-    int rc = reap_icc(ctx);
+    int rc = reap_icc(ctx, 1);
     if (rc)
         return rc;
     if (cpu && request && !Icc.cpu.vote.count) {
@@ -968,8 +993,7 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     int bcm = 0;
     for (unsigned i = 0; i < n; i++)
         bcm |= (cmds[i].addr >> 16) == Sm8750CmdDbSlaveBcm;
-    if (bcm)
-        rc = reap_icc(&ctx);
+    rc = reap_icc(&ctx, bcm);
     if (rc == Sm8750RpmhBusy && !overlaps_icc(cmds, n)) {
         /* A different resource can use a different TCS. Keep the retained
          * slot and its proposed overlay state unchanged. */

@@ -68,7 +68,7 @@ rm -f "$O"/*.o
 # for applying proxy votes and recording finished votes in the sleep and wake sets (k27 0205, 0215).
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
   --externalize sm8750_rpmh_drv2_owner --externalize piano_rpmh_record_active_locked --externalize piano_rpmh_active_word_locked \
-  --externalize piano_rpmh_retain_active_locked \
+  --externalize piano_rpmh_retain_active_locked --externalize piano_rpmh_pending_active_locked \
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed
 python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_gop_handoff_call --library-prefix _native_gop_handoff_memory --library-prefix _native_gop_handoff_closed \

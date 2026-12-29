@@ -22,6 +22,8 @@ uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
 void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
 // Under the same lock, hand off a timed-out TCS for late reap. NULL marks non-votes, count zero retires the handoff.
 void piano_rpmh_retain_active_locked(uint32_t tcs, const struct piano_rpmh_cmd *cmds, uint32_t count);
+/* Outstanding handoff generation (zero after drain) and optional bitmap of unsuperseded commands. */
+uint64_t piano_rpmh_pending_active_locked(uint32_t tcs, uint32_t *live);
 // A remote processor's proxy vote on an ARC while it starts: `level` at least, over the HLOS's own vote; UINT32_MAX takes it back.
 int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level);
 // Independent ARC votes. Voter zero is the legacy caller above. Level zero releases this voter's slot.
