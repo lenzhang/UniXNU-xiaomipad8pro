@@ -15,6 +15,7 @@ mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /dev/shm
 mkdir -p /run/piano
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || :
 exec </dev/console >/dev/console 2>&1
 . /etc/installer-board
 # The session ends once neither the host nor the on-screen installer has marked activity for SESSION_SECONDS,

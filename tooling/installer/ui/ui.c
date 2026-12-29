@@ -23,6 +23,7 @@
 #define H 2400
 #define W UNITS(PANEL_W)
 #define M 200
+#define MIN_BATTERY 30
 
 /* LVGL's setters below take these units. */
 #define lv_obj_set_pos(o, x, y) lv_obj_set_pos(o, PX(x), PX(y))
@@ -59,7 +60,7 @@
 enum {
     S_HEADER, S_FOOTER, S_RED, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
-    S_BATTERY, S_PLUGGED, S_UNFINISHED,
+    S_BATTERY, S_PLUGGED, S_USB, S_USB_UNPLUG_OK, S_USB_LOW_CHARGING, S_USB_LOW_NEED_PWR, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_OS_KEEP_HYPEROS, S_OS_RESERVE_WINDOWS,
     S_OS_RESERVE_UBUNTU, S_OS_REQUIRED_MACOS, S_OS_KEEP_HYPEROS_NOTE, S_OS_RESERVE_WINDOWS_NOTE,
     S_OS_RESERVE_UBUNTU_NOTE, S_OS_REQUIRED_MACOS_NOTE, S_OS_OFF, S_TOTAL_GB, S_RESIZE,
@@ -70,9 +71,9 @@ enum {
     S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP,
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
-    S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
+    S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
-    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_NOTE, S_COUNT
+    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -95,6 +96,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_NONE] = { "无", "None" },
     [S_BATTERY] = { "电量", "Battery" },
     [S_PLUGGED] = { "已接电源", "power connected" },
+    [S_USB] = { "电脑 USB", "Computer USB" },
+    [S_USB_UNPLUG_OK] = { "已可拔下（独立完成）", "Safe to unplug (standalone)" },
+    [S_USB_LOW_CHARGING] = { "可拔电脑，请保持充电", "Unplug PC OK; keep charging" },
+    [S_USB_LOW_NEED_PWR] = { "低于 30%，请接充电器", "Below 30% — plug in charger" },
     [S_MAINTAIN] = { "安装与更新", "Install and update" },
     [S_INSTALLED] = { "已安装 %s · %s", "Installed %s · %s" },
     [S_UNFINISHED] = { "上次没有装完 · %s", "Not finished last time · %s" },
@@ -171,7 +176,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_ETA_LESS] = { "剩余不到 1 分钟", "Less than a minute left" },
     [S_CHANGE_NETWORK] = { "更换网络或代理", "Change network or proxy" },
     [S_STOPPING_DOWNLOAD] = { "正在停止下载…", "Stopping download…" },
-    [S_CHARGER] = { "请接上充电器，完成前不要关机。", "Keep the charger connected and do not power off until it finishes." },
+    [S_PROGRESS_USB_OK] = { "电脑 USB 数据线已可拔下（平板独立完成）；完成前请勿关机。",
+                            "Safe to unplug the computer USB cable (runs standalone). Do not power off." },
+    [S_PROGRESS_USB_LOW] = { "无需连接电脑，但电量低于 30%，请保持接通充电器且不要关机。",
+                             "No computer needed, but battery is below 30%: keep a charger connected and do not power off." },
     [S_DONE] = { "安装完成", "Installation complete" },
     [S_RESTORED] = { "已恢复 Android", "Android restored" },
     [S_DONE_INSTALLER] = { "安装环境已更新", "Installer updated" },
@@ -199,8 +207,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
     [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
-    [S_HOST_BUSY_NOTE] = { "请在电脑上查看进度，完成前不要关机。",
-                           "Follow progress on the computer. Do not power off until it finishes." },
+    [S_HOST_BUSY_USB] = { "请勿拔下 USB 数据线，也不要关机或重启",
+                          "Do NOT unplug the USB cable, power off, or restart" },
+    [S_HOST_BUSY_NOTE] = { "电脑正通过 USB 操作这台平板，请在电脑上查看进度，完成后会自动继续。",
+                           "The computer is operating this tablet over USB. Follow progress on the computer until it finishes." },
 };
 
 struct name { const char *id, *zh, *en; };
@@ -540,6 +550,18 @@ static void battery_text(const cJSON *m, char *out, size_t size)
     snprintf(out, size, "%s%s%s", value, plugged ? " · " : "", plugged ? T(S_PLUGGED) : "");
 }
 
+static const char *usb_welcome_text(const cJSON *m, uint32_t *color)
+{
+    double battery = jnum(m, "battery", -1);
+    int plugged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "charging"));
+    if (battery < 0 || battery >= MIN_BATTERY) {
+        *color = 0x82DAA4;
+        return T(S_USB_UNPLUG_OK);
+    }
+    *color = C_AMBER;
+    return T(plugged ? S_USB_LOW_CHARGING : S_USB_LOW_NEED_PWR);
+}
+
 static void on_default_system(lv_event_t *e)
 {
     send_action("default_system", "value", lv_event_get_user_data(e), NULL, NULL);
@@ -637,6 +659,10 @@ static void build_welcome(const cJSON *m)
     hline(card, 1112);
     battery_text(dev, a, sizeof a);
     device_row(card, T(S_BATTERY), a, C_FG);
+    hline(card, 1112);
+    uint32_t usb_color = C_FG;
+    const char *usb = usb_welcome_text(dev, &usb_color);
+    device_row(card, T(S_USB), usb, usb_color);
 
     const cJSON *choices = cJSON_GetObjectItemCaseSensitive(boot, "systems");
     const char *current = jstr(boot, "default");
@@ -1720,7 +1746,7 @@ static void build_confirm(const cJSON *m)
 /* ---- progress ---- */
 
 static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_battery, *pg_network;
-static lv_obj_t *pg_stage, *pg_detail;
+static lv_obj_t *pg_stage, *pg_detail, *pg_hint_box, *pg_hint_label;
 static double pg_fraction;
 
 /* Older senders may omit either line or send a single string. */
@@ -1815,6 +1841,12 @@ static void update_progress(const cJSON *m)
     lv_label_set_text(pg_eta, a);
     battery_text(m, a, sizeof a);
     lv_label_set_text_fmt(pg_battery, "%s %s", T(S_BATTERY), a);
+    double bat = jnum(m, "battery", -1);
+    int low = (bat >= 0 && bat < MIN_BATTERY);
+    lv_obj_set_style_bg_color(pg_hint_box, lv_color_hex(low ? 0x261B12 : 0x14241C), 0);
+    lv_obj_set_style_border_color(pg_hint_box, lv_color_hex(low ? C_AMBER : 0x2B6B49), 0);
+    lv_obj_set_style_text_color(pg_hint_label, lv_color_hex(low ? C_AMBER : 0x86EFAC), 0);
+    lv_label_set_text(pg_hint_label, T(low ? S_PROGRESS_USB_LOW : S_PROGRESS_USB_OK));
     fill_steps(m);
 }
 
@@ -1849,9 +1881,9 @@ static void build_progress(const cJSON *m)
     lv_obj_set_pos(pg_detail, 0, 84);
     lv_obj_set_size(pg_detail, 1600, 126);
     lv_label_set_long_mode(pg_detail, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_t *hint = box(left, 0, 0, 1400, LV_SIZE_CONTENT, -1, C_AMBER, 2, 24);
-    lv_obj_set_style_pad_all(hint, 40, 0);
-    text(hint, T(S_CHARGER), F44, C_AMBER, 1316);
+    pg_hint_box = box(left, 0, 0, 1400, LV_SIZE_CONTENT, 0x14241C, 0x2B6B49, 2, 24);
+    lv_obj_set_style_pad_all(pg_hint_box, 40, 0);
+    pg_hint_label = text(pg_hint_box, "", F44, 0x86EFAC, 1316);
     pg_battery = text(left, "", F44, C_FG, 0);
 
     pg_network = button(root, 1000, 140, T(S_CHANGE_NETWORK), 0, on_change_network, NULL);
@@ -1953,7 +1985,10 @@ static void build_host_busy(void)
     lv_obj_set_style_pad_row(card, 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
     text(card, T(S_HOST_BUSY_TITLE), F96, C_FG, 2008);
-    text(card, T(S_HOST_BUSY_NOTE), F52, C_MUTED, 2008);
+    lv_obj_t *warn = box(card, 0, 0, 2008, LV_SIZE_CONTENT, 0x261B12, C_AMBER, 2, 24);
+    lv_obj_set_style_pad_all(warn, 36, 0);
+    text(warn, T(S_HOST_BUSY_USB), F52, C_AMBER, 1936);
+    text(card, T(S_HOST_BUSY_NOTE), F44, C_MUTED, 2008);
 }
 
 /* ---- dispatch ---- */
@@ -1972,6 +2007,7 @@ static void draw(const cJSON *m, int entering)
         lv_group_remove_all_objs(input_group);
     lv_obj_clean(root);
     pg_steps = NULL;
+    pg_hint_box = pg_hint_label = NULL;
     hold_fill = NULL;
     ta = proxy_ta = kb = focused_field = size_ta = NULL;
     username = password = repeat_password = NULL;
