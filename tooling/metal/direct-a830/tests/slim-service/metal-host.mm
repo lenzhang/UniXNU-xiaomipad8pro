@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The Direct driver's requests through Metal's own device code, as an app's pipelines make them: the shipped transport
 // (c179/direct/DirectCompilerService.inc), Metal's _MTLDevice, library, function and pipeline, and the shipped plugin,
-// which is loaded from the path the driver gives. Only MTLCompiler is replaced, where it is allocated, by one that calls
-// the plugin in this process and keeps replies as Metal's cache does. No compiler service starts. Driven by metal_host.py.
+// which is loaded from the path the driver gives. Only the service is replaced (metal-service.mm). Driven by metal_host.py.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -29,6 +28,7 @@
 #include <vector>
 #include "DirectWait.inc"
 #include "service/DirectTargetClient.h"
+#include "metal-service.h"
 
 namespace {
 #pragma clang diagnostic push
@@ -44,116 +44,6 @@ static void check(bool condition, const std::string& what)
     printf("%s %s\n", condition ? "ok  " : "FAIL", what.c_str());
     failures += !condition;
 }
-
-// ---- the stand-in for Metal's compiler client and its service
-
-using Build = int (*)(void*, const void*, size_t, uint32_t, const void*, size_t, const void**, size_t*, const void**, size_t*,
-                      const void**, size_t*, const char**);
-struct Metal {
-    std::mutex mutex;
-    std::map<std::string, NSData*> cache;       // identity and key -> reply; a file stands for Metal's on disk
-    std::atomic<unsigned> compilers{0}, pipelines{0}, builds{0}, foreignKeys{0};
-    std::atomic<bool> dies{false};              // the service ends during a request
-    std::string plugin;
-    NSUInteger flags = 0;
-    int bitcode = 0;
-    NSString* function = nil;
-};
-static Metal& metal() { static auto* value = new Metal; return *value; }
-
-@protocol DirectDeviceCallbacks
-- (void*)computeFunctionKeyWithComputePipelineDescriptor:(id)descriptor options:(NSUInteger)options keySize:(NSUInteger*)size;
-- (void)freeComputeFunctionKey:(void*)key keySize:(NSUInteger)size;
-- (id)newComputeVariantWithCompilerOutput:(id)output pipelineStatisticsOutput:(id)statistics;
-- (id)newComputePipelineWithDescriptor:(id)descriptor variant:(id)variant errorMessage:(NSString**)message;
-- (int)llvmVersion;
-- (id)compiler;
-@end
-
-@interface StandInCompiler : NSObject
-@end
-@implementation StandInCompiler {
-    std::array<uint8_t, 32> _identity;
-    void* _library;
-    __unsafe_unretained id<DirectDeviceCallbacks> _device;
-}
-- (instancetype)initWithTargetData:(dispatch_data_t)target cacheUUID:(const uint8_t*)uuid pluginPath:(NSString*)path
-                            device:(id)device compilerFlags:(NSUInteger)flags
-{
-    (void)target;
-    self = [super init];
-    memcpy(_identity.data(), uuid, 32);
-    _device = device;
-    _library = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
-    metal().plugin = path.UTF8String;
-    metal().flags = flags;
-    metal().compilers++;
-    return self;
-}
-- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)descriptor options:(NSUInteger)options
-                                 reflection:(void*)reflection error:(NSError**)error completionHandler:(id)handler
-{
-    (void)reflection, (void)handler;
-    auto& m = metal();
-    m.pipelines++;
-    m.function = descriptor.computeFunction.name;
-    m.bitcode = [_device llvmVersion];
-    const auto fail = [&](NSString* why) -> id {
-        if (error)
-            *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:2 userInfo:@{NSLocalizedDescriptionKey: why}];
-        return nil;
-    };
-    if (!_library)
-        return fail(@"no plugin");
-    NSUInteger size = 0;
-    void* key = [_device computeFunctionKeyWithComputePipelineDescriptor:descriptor options:options keySize:&size];
-    std::string name(reinterpret_cast<const char*>(_identity.data()), 32);
-    name.append(static_cast<const char*>(key), size);
-    NSData* reply = nil;
-    {
-        std::lock_guard lock(m.mutex);
-        if (const auto hit = m.cache.find(name); hit != m.cache.end())
-            reply = hit->second;
-    }
-    if (!reply) {
-        if (m.dies) {
-            [_device freeComputeFunctionKey:key keySize:size];
-            return fail(@"Compiler encountered XPC_ERROR_CONNECTION_INTERRUPTED (is the OS shutting down?)");
-        }
-        const auto create = (void* (*)(const void*, size_t))dlsym(_library, "MTLCompilerCreate");
-        const auto build = (Build)dlsym(_library, "MTLCompilerBuildRequestWithSerializedBitcode");
-        const auto release = (void (*)(void*))dlsym(_library, "MTLCompilerReleaseReply");
-        const auto destroy = (void (*)(void*))dlsym(_library, "MTLCompilerDelete");
-        void* plugin = create(_identity.data(), 32);
-        const void* outputs[3]{};
-        size_t sizes[3]{};
-        const char* why = nullptr;
-        m.builds++;
-        const int status = build(plugin, key, size, 0, nullptr, 0, &outputs[0], &sizes[0], &outputs[1], &sizes[1], &outputs[2],
-                                 &sizes[2], &why);
-        NSString* message = status ? @(why ?: "") : nil;
-        if (!status) {
-            reply = [NSData dataWithBytes:outputs[0] length:sizes[0]];
-            std::lock_guard lock(m.mutex);
-            m.cache[name] = reply;
-            release(plugin);
-        }
-        destroy(plugin);
-        if (status) {
-            [_device freeComputeFunctionKey:key keySize:size];
-            return fail(message);
-        }
-    }
-    [_device freeComputeFunctionKey:key keySize:size];
-    // Two pieces, as a reply that arrives over XPC may be.
-    dispatch_data_t first = dispatch_data_create(reply.bytes, reply.length / 2, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    dispatch_data_t second = dispatch_data_create((const char*)reply.bytes + reply.length / 2, reply.length - reply.length / 2, nil,
-                                                  DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    id variant = [_device newComputeVariantWithCompilerOutput:dispatch_data_create_concat(first, second) pipelineStatisticsOutput:nil];
-    NSString* message = nil;
-    return [_device newComputePipelineWithDescriptor:descriptor variant:variant errorMessage:&message];
-}
-@end
 
 // The Direct device, as far as Metal asks it: what it gets here is what its own class does not answer.
 @interface StandInDriver : NSObject
@@ -216,13 +106,7 @@ int main(int argc, char** argv)
         NSData* library = [NSData dataWithContentsOfFile:@(argv[1])];
         const char* entry = argv[2];
         const std::string plugin = argv[3];
-        auto& m = metal();
-        // Before anything of Metal's runs: no MTLCompiler can exist here.
-        Class compiler = objc_getClass("MTLCompiler");
-        class_replaceMethod(object_getClass(compiler), @selector(alloc), imp_implementationWithBlock(^id(id) {
-            return (__bridge id)CFBridgingRetain([StandInCompiler alloc]);
-        }), "@@:");
-
+        auto& m = directServiceStandIn();
         const auto unconnected = compile(library, entry);
         check(unconnected.status && unconnected.error == "no connection to the Direct compiler",
               "before the driver connects a compile fails and says so: " + unconnected.error);

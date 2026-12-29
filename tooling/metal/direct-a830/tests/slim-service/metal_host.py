@@ -10,7 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[5]
+here = Path(__file__).resolve().parent
+root = here.parents[4]
 direct, engine = root / "tooling/metal/c179/direct", root / "tooling/metal/direct-a830"
 build, work = Path(sys.argv[1]).resolve() / "src/piano-direct-a830", Path(sys.argv[2]).resolve()
 work.mkdir(parents=True)
@@ -22,7 +23,7 @@ subprocess.run([sys.executable, "-B", direct / "extract-source-compiler.py",
 sanitize = os.environ.get("SANITIZE")
 subprocess.run(["xcrun", "clang++", "-arch", "arm64", "-std=c++20", "-O1", "-g", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                 *([f"-fsanitize={sanitize}"] if sanitize else []),
-                "-I", work, "-I", direct, "-I", engine, Path(__file__).with_name("metal-host.mm"), "-o", work / "metal-host",
+                "-I", work, "-I", direct, "-I", engine, here / "metal-host.mm", here / "metal-service.mm", "-o", work / "metal-host",
                 work / "libpiano_a830_direct.dylib", "-Wl,-rpath,@loader_path", "-framework", "Foundation", "-framework", "Metal"],
                check=True)
 kernel = work / "kernel.metal"
