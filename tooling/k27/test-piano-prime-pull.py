@@ -207,6 +207,12 @@ def main():
         bsd.mkdir(parents=True)
         shutil.copyfile(xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
         apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
+        # Replay 0150 through 0181 with their original queue representation.
+        # test-n55-amp.py exercises the later group accounting and chooser.
+        if "piano_amp_interactivity.inc" in (kern / "sched_amp.c").read_text():
+            amp_patch, = PATCH.parent.glob("*-k27-n55-amp-interactivity.patch")
+            subprocess.run([*apply, "--reverse", "--include=osfmk/kern/sched_amp.c",
+                            "--include=osfmk/kern/priority.c", amp_patch], check=True)
         # Newest first: 0181 and 0180 sit on top of 0153.
         for marker, patch in (("k27 0181", FIXED), ("piano_oryon_ws_time", WS_TIME)):
             if marker in (kern / "sched_amp.c").read_text():
