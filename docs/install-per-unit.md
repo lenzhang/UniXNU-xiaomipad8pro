@@ -61,7 +61,7 @@ different schema and purpose. [Layout and maintenance checks](persistent-boot.md
 
 | Input | How to obtain it and where it goes |
 | --- | --- |
-| Mac identity | Run `python3 tooling/identity/gen-unit-identity.py "$unit/mac-identity.toml"` once. It creates a mode-0600 file and refuses to overwrite it. For a unit that already runs macOS and has no file, add `--installed`, or its keychain items become unreadable. The native-image builder discovers it under the lowercase hardware serial supplied via `PIANO_HW_SERIAL`. A direct ADT build takes `--unit-identity "$unit/mac-identity.toml"`. Keep this file for every rebuild of the same unit. |
+| Mac identity | The builds create this file once on the first build for the unit (mode 0600, never overwritten): `build-native-image.sh` with `PIANO_HW_SERIAL` uses `~/.config/piano/<hw-serial>/mac-identity.toml` (aligning ROM to `private/wifi-address` when present), Linux `build_linux.py` with `--hw-serial` uses `$PIANO_DEV_HOME/units/<hw-serial>/mac-identity.toml`, and the pipeline kit creates the pad's configured identity file if absent. To pre-provision it or for a unit that already runs macOS and has no file, run `python3 tooling/identity/gen-unit-identity.py "$unit/mac-identity.toml"` once (add `--installed` for an existing macOS store, or its keychain items become unreadable). A direct ADT build takes `--unit-identity "$unit/mac-identity.toml"`. Keep this file for every rebuild of the same unit. |
 | Hardware serial and radio addresses | Capture the ABL serial and collect the unit's Bluetooth address with the Ubuntu prerequisites. Keep the stock Android `wlan/wlan_mac.bin` from the `persist` backup for the factory Wi-Fi address. For [make-piano-adt.py](../tooling/adt/make-piano-adt.py), pass `--hw-serial`, `--wifi-address-file` and `--bt-address-file`, with each address in a separate file as one line of six colon-separated hex pairs. For an already built ADT, [set-wifi-address.py](../tooling/adt/set-wifi-address.py) takes the stock file directly with `--from-wlan-mac`. Its output includes an address suffix. Keep that output private. |
 | Touch calibration | Use the companion Ubuntu port's `extract-thp-calibration.py` on your panel's vendor configuration. Point `PIANO_TOUCH_CALIBRATION` at the resulting `inputs/thp-calibration.json` for the native touch kext build. |
 | Sensors | Use your backed-up sensor registry and matching stock ROM sensor configuration (including `source.json`). Run `python3 package/PianoSensors/tools/make-sensor-pack.py --registry-tar "<registry-tar>" --rom-config "<stock-config-dir>" --out out/per-unit/sensors.pack`. The tool requires a destination in the checkout's ignored `out/` or `private/`. Keep a copy under `inputs/`. Supply the pack as `PIANO_SENSOR_PACK` in the RAM build or `--sensor-pack` to the ESP builder. Keep calibration partitions read-only. |
@@ -70,10 +70,11 @@ different schema and purpose. [Layout and maintenance checks](persistent-boot.md
 | Boot signing and recovery | The Ubuntu prerequisite makes your AVB `boot-signing.pem`, `boot-profile.json` and Android boot set. Keep them and the AVB public half. Sign locally with your own key and verify with `avbtool verify_image` against the public half. Retain the original boot images and hashes for recovery. The private key stays separate from the build artifacts and from the common download. |
 | Data seed and trust | Use a clean local Data seed sized for your layout and the matching base trust bundle. The build takes `K273_SEED`, `K273_SEED_SHA256` and the base trust inputs. Keep the exact seed and trust cache used at first install. Updates that resume Data must preserve its binding and trust the files already on it. |
 
-The Mac identity file supplies the serial, MLB and ROM to the ADT and NVRAM path. The current XNU
-path derives the live `IOPlatformUUID` from the chip identity,
-which also affects keychain access. Leave the chip identity alone pending the documented per-unit
-decision. Verify the three applied values locally and report only pass/fail. [Identity and NVRAM](identity.md#10-the-per-unit-mac-identity-file-2026-12-13)
+The Mac identity file supplies the serial, MLB and ROM to the ADT and NVRAM path. A new unit's file also
+carries its own `unique-chip-id`, which the current XNU path hashes into the live `IOPlatformUUID` and
+uses for the version-2 UDID; it also affects keychain access. Units that already ran macOS before their
+identity file keep the chip identity their keychain was wrapped under (`--installed`). Verify the three
+applied values locally and report only pass/fail. [Identity and NVRAM](identity.md#10-the-per-unit-mac-identity-file-2026-12-13)
 
 Never share or commit this directory, raw captures, serials, addresses, calibration, keys, credentials,
 partition dumps, Apple or vendor payloads, or the derived ADT, KC, ESP, install records or Data backups.

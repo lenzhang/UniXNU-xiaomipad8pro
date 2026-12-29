@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tomllib
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import device_tree  # noqa: E402
@@ -67,6 +68,24 @@ class Identity(unittest.TestCase):
             for value in identity.load(data).values():
                 self.assertNotIn(value, str(refused.exception))
 
+    def test_generate_excludes_zero_and_the_shared_default_chip(self):
+        default = bytes.fromhex(identity.unit_identity.DEFAULT_ECID)
+        tokens = [bytes(8), default, default[::-1], b'\x11' * 8]
+        index = [0]
+
+        def token_bytes(n):
+            if n != 8:
+                return bytes([0x22]) * n
+            value = tokens[min(index[0], len(tokens) - 1)]
+            index[0] += 1
+            return value
+
+        with mock.patch.object(identity.secrets, 'token_bytes', side_effect=token_bytes):
+            values = identity.load(identity.generate())
+        self.assertEqual(values['unique-chip-id'], '11' * 8)
+        self.assertNotIn(int(values['unique-chip-id'], 16), (0, int(identity.unit_identity.DEFAULT_ECID, 16)))
+        self.assertEqual(index[0], len(tokens), 'zero and both byte orders of the shared default are refused')
+
 
 class DeviceTree(unittest.TestCase):
     def test_it_gets_the_tablets_values_and_the_volumes(self):
@@ -87,6 +106,35 @@ class DeviceTree(unittest.TestCase):
             device_tree.personalise(release_tree().replace(b'unique-chip-id', b'unique-chip-xx'), identity.load(identity.generate()),
                                     'x', BOOT)
         self.assertIsNone(device_tree.installed_identity(release_tree()))
+
+    def old_tree(self, chip):
+        values = {'serial-number': 'TESTSERIAL0', 'mlb-serial-number': 'TESTMLB000000000A',
+                  'platform-uuid': '00000000-0000-4000-8000-000000000001',
+                  'rom': '0c0d0e0f1000', 'unique-chip-id': chip,
+                  'wifi-address': '0e0d0e0f1000', 'bluetooth-address': '0e0d0e0f1002'}
+        return values, device_tree.personalise(release_tree(), identity.load(identity.render(values)), 'ab12', BOOT)
+
+    def test_an_old_shared_chip_identity_migrates_to_a_unique_chip_and_wifi_rom(self):
+        default = identity.unit_identity.DEFAULT_ECID
+        for chip in (bytes.fromhex(default).hex(), bytes.fromhex(default)[::-1].hex()):
+            with self.subTest(order=chip):
+                values, tree = self.old_tree(chip)
+                migrated = identity.load(device_tree.installed_identity(tree))
+                self.assertEqual(migrated['serial-number'], values['serial-number'])
+                self.assertEqual(migrated['mlb-serial-number'], values['mlb-serial-number'])
+                self.assertEqual(migrated['wifi-address'], values['wifi-address'])
+                self.assertEqual(migrated['bluetooth-address'], values['bluetooth-address'])
+                self.assertEqual(migrated['rom'], migrated['wifi-address'])
+                raw = bytes.fromhex(migrated['unique-chip-id'])
+                self.assertTrue(any(raw))
+                self.assertNotEqual(int.from_bytes(raw, 'big'), int(default, 16))
+                self.assertNotEqual(int.from_bytes(raw, 'little'), int(default, 16))
+
+    def test_an_installed_per_unit_chip_identity_keeps_its_rom(self):
+        values, tree = self.old_tree('0123456789abcdef')
+        again = identity.load(device_tree.installed_identity(tree))
+        self.assertEqual(again['unique-chip-id'], values['unique-chip-id'])
+        self.assertEqual(again['rom'], values['rom'])
 
 
 if __name__ == '__main__':

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -30,7 +31,7 @@ import trust_gate  # noqa: E402
 
 
 
-def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', trust_bundle=True):
+def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', trust_bundle=True, unit_identity=None):
     """A Settings against small fake input and output trees."""
     inputs = Path(tmp) / 'inputs'
     inputs.mkdir(parents=True, exist_ok=True)
@@ -43,7 +44,8 @@ def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', tru
         bundle = inputs / 'base.trustcache'
         bundle.write_bytes(b'')
     return build_linux.Settings(inputs=inputs, output=output, panel=panel, hw_serial=hw_serial,
-                                unique_chip_id=unique_chip_id, trust_bundle=bundle, collection=linked)
+                                unit_identity=unit_identity, unique_chip_id=unique_chip_id,
+                                trust_bundle=bundle, collection=linked)
 
 
 def write_apple_images(inputs, build='26C5035r', payloads=None):
@@ -119,7 +121,8 @@ class DryRunPlans(unittest.TestCase):
         for panel, serial, in (('boe', 'deadbeef'), ('csot', '')):
             tmp = self.enterContext(tempfile.TemporaryDirectory())
             s = settings(tmp, panel=panel, hw_serial=serial)
-            with mock.patch.dict(os.environ, {'UNIXNU_RESEARCH': '/sources'}):
+            env = {'UNIXNU_RESEARCH': '/sources', 'PIANO_DEV_HOME': str(Path(tmp) / 'dev')}
+            with mock.patch.dict(os.environ, env):
                 steps = self.plan('adt', s)
             text = self.argv_text(steps)
             self.assertIn('/sources:/research:ro', text)
@@ -128,8 +131,14 @@ class DryRunPlans(unittest.TestCase):
             self.assertIn(f'PIANO_PANEL={panel}', text)
             if serial:
                 self.assertIn('--hw-serial deadbeef', text)
+                self.assertIn('--unit-identity /unit-identity/mac-identity.toml', text)
+                identity = Path(tmp) / 'dev/units/deadbeef/mac-identity.toml'
+                self.assertTrue(identity.is_file())
+                self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o600)
+                self.assertIn(f'{identity.parent.resolve()}:/unit-identity:ro', text)
             else:
                 self.assertNotIn('--hw-serial', text)
+                self.assertNotIn('--unit-identity', text)
             self.assertIn('--unique-chip-id 47554e5941480001', text)
             self.assertIn('configs/k273-adt.toml', text)
 
@@ -171,6 +180,54 @@ class DryRunPlans(unittest.TestCase):
         self.assertIn('test -f', command)
         self.assertIn('layout.json', command)
         self.assertIn('manifest.bin', command)
+
+
+class UnitIdentity(unittest.TestCase):
+    def test_hw_serial_creates_identity_once_under_piano_dev_home(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dev = tmp / 'dev'
+        s = settings(tmp, panel='boe', hw_serial='deadbeef')
+        with mock.patch.dict(os.environ, {'UNIXNU_RESEARCH': '/sources', 'PIANO_DEV_HOME': str(dev)}):
+            steps = build_linux.BUILDERS['adt'](s)
+            text = '\n'.join(' '.join(str(a) for a in step.argv) for step in steps)
+            path = dev / 'units/deadbeef/mac-identity.toml'
+            self.assertTrue(path.is_file())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            values = build_linux.unit_identity.load(path)
+            self.assertEqual(set(values), set(build_linux.unit_identity.KEYS))
+            self.assertEqual(len(values['serial-number']), 10)
+            self.assertEqual(len(values['mlb-serial-number']), 17)
+            chip = int(values['unique-chip-id'], 16)
+            self.assertNotIn(chip, (0, int(build_linux.unit_identity.DEFAULT_ECID, 16)))
+            self.assertEqual(int(values['rom'][:2], 16) & 3, 2)
+            self.assertNotEqual(int(values['rom'], 16), 0)
+            self.assertIn('--unit-identity /unit-identity/mac-identity.toml', text)
+            self.assertIn(f'{path.parent.resolve()}:/unit-identity:ro', text)
+            self.assertFalse(any(value in text for value in values.values()))
+            before = path.read_bytes()
+            again = build_linux.BUILDERS['adt'](s)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertIn('--unit-identity /unit-identity/mac-identity.toml',
+                          '\n'.join(' '.join(str(a) for a in step.argv) for step in again))
+        other = settings(tmp, panel='boe', hw_serial='aa11bb22')
+        with mock.patch.dict(os.environ, {'UNIXNU_RESEARCH': '/sources', 'PIANO_DEV_HOME': str(dev)}):
+            build_linux.BUILDERS['adt'](other)
+        second = build_linux.unit_identity.load(dev / 'units/aa11bb22/mac-identity.toml')
+        self.assertTrue(all(second[key] != values[key] for key in build_linux.unit_identity.KEYS))
+
+    def test_unit_identity_setting_uses_the_named_file(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dev = tmp / 'dev'
+        custom = tmp / 'my-id.toml'
+        s = settings(tmp, panel='', hw_serial='deadbeef', unit_identity=custom)
+        with mock.patch.dict(os.environ, {'UNIXNU_RESEARCH': '/sources', 'PIANO_DEV_HOME': str(dev)}):
+            steps = build_linux.BUILDERS['adt'](s)
+        text = '\n'.join(' '.join(str(a) for a in step.argv) for step in steps)
+        self.assertTrue(custom.is_file())
+        self.assertEqual(stat.S_IMODE(custom.stat().st_mode), 0o600)
+        self.assertIn('--unit-identity /unit-identity/my-id.toml', text)
+        self.assertIn(f'{custom.parent.resolve()}:/unit-identity:ro', text)
+        self.assertFalse((dev / 'units/deadbeef/mac-identity.toml').exists())
 
 
 class SelectedImages(unittest.TestCase):
@@ -565,6 +622,7 @@ class StampFreshness(unittest.TestCase):
         self.assertIn('panel=csot', parts)
         self.assertIn('hw-serial=aa', parts)
         self.assertIn('unique-chip-id=47554e5941480001', parts)
+        self.assertTrue(any(part.startswith('unit-identity=') for part in parts))
         self.assertTrue(any(p.startswith('container=piano-build:') for p in parts))
         self.assertNotIn('panel=csot', build_linux.stamp_args(s, 'trust'))
 
@@ -596,6 +654,27 @@ class StampFreshness(unittest.TestCase):
             fresh, reasons = build_linux.is_fresh(s2, 'adt')
         self.assertFalse(fresh)
         self.assertTrue(any('unique-chip-id' in r for r in reasons), reasons)
+
+    def test_identity_file_digest_is_in_the_adt_stamp_and_stales_it(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = self.fake_repo(tmp)
+        identity = tmp / 'unit-identity.toml'
+        identity.write_text('one\n')
+        s = build_linux.Settings(inputs=tmp / 'inputs', output=tmp / 'out', panel='boe',
+                                 hw_serial='deadbeef', unit_identity=identity,
+                                 unique_chip_id='47554e5941480001')
+        (s.output / 'adt').mkdir(parents=True)
+        build_linux.stage_target(s, 'adt').write_bytes(b'adt')
+        digest = build_linux.content_hash.sha256_file(identity)
+        self.assertIn(f'unit-identity={digest}', build_linux.stamp_args(s, 'adt'))
+        with mock.patch.object(build_linux, 'REPO', repo):
+            build_linux.record_stamp(s, 'adt')
+            fresh, reasons = build_linux.is_fresh(s, 'adt')
+            self.assertTrue(fresh, reasons)
+            identity.write_text('two\n')
+            fresh, reasons = build_linux.is_fresh(s, 'adt')
+        self.assertFalse(fresh)
+        self.assertTrue(any('unit-identity' in r or 'args' in r for r in reasons), reasons)
 
     def test_effective_env_values_participate_in_freshness(self):
         """Regression (weekly review #9): the effective passed-through env values participate in every

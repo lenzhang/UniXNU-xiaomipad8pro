@@ -3,6 +3,7 @@
 (tooling/release: stage, compose, derive). The kit's rollback set is the installed kit, whole."""
 import importlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -18,6 +19,42 @@ MANIFEST = 'configs/userland.toml'
 
 def read(path):
     return json.loads(Path(path).read_text())
+
+
+def identity_path(tree, unit):
+    """The pad's Mac identity file path (docs/identity.md section 10), absolute."""
+    path = Path(unit['identity'])
+    return path if path.is_absolute() else tree / path
+
+
+def wifi_source(site, unit, common, tree):
+    """The unit's Wi-Fi address file when one is configured for the site or exists as repo private/wifi-address."""
+    for value in (unit.get('wifi_address_file'), unit.get('wifi_address'),
+                  common.get('wifi_address_file'), common.get('wifi_address'), os.environ.get('PIANO_WIFI_ADDRESS_FILE')):
+        if value:
+            path = Path(value)
+            return path if path.is_absolute() else tree / path
+    for folder in (getattr(site, 'repo', None), tree):
+        if folder is not None and (Path(folder) / 'private/wifi-address').is_file():
+            return Path(folder) / 'private/wifi-address'
+    return None
+
+
+def ensure_unit_identity(site, tree, pad, unit, common, env, logs):
+    """Create the pad's mac-identity.toml once (mode 0600) when the site names one that does not exist yet; align its ROM to
+    the unit's Wi-Fi address when a Wi-Fi source is configured, else it gets a fresh locally administered unicast ROM."""
+    path = identity_path(tree, unit)
+    if path.is_file():
+        return path
+    wifi = wifi_source(site, unit, common, tree)
+    command = ['python3', '-B', 'tooling/identity/gen-unit-identity.py']
+    if wifi is not None:
+        command += ['--align-rom-to-wifi', '--wifi-address-file', str(wifi)]
+    command.append(str(path))
+    run_logged(command, logs / 'identity.log', tree, env, f'{pad} unit identity')
+    if not path.is_file():
+        raise Red(f'{pad}: gen-unit-identity.py wrote no {path.name}')
+    return path
 
 
 def ledger(site, pad):
@@ -122,11 +159,12 @@ def make_kit(site, ready, pad, logs):
                 common['base_kit'], bundle, bundle / 'piano-direct-metal', kit], logs / 'stage.log', tree, env, f'{pad} userland')
     run_logged(['python3', '-B', 'tooling/release/check-kit-trunk-userland.py', kit, '--tip', head, '--repo', tree, '--source-head', head,
                 '--strict'], logs / 'userland-check.log', tree, env, f'{pad} userland check')
+    identity = ensure_unit_identity(site, tree, pad, unit, common, env, logs)
     shutil.copytree(installed / f'camera-{KIT}', kit / f'camera-{KIT}', symlinks=True)
     stage_sums = sha256(installed / f'ul-{KIT}/live/staging/SHA256SUMS')
     run_logged(['python3', '-B', 'tooling/release/compose-step36p16.py', '--step', STEP, '--installed-kit', installed,
                 '--installed-stage-sum', stage_sums, '--audited-kc-dir', collection, '--firmware-dir', collection / 'firmware',
-                '--mthp-mode', 1, '--cpuidle', 0, '--pads', pad, '--unit-identity', f"{pad}={unit['identity']}",
+                '--mthp-mode', 1, '--cpuidle', 0, '--pads', pad, '--unit-identity', f'{pad}={identity}',
                 '--selector-v2', f"{pad}={unit['selector']}", '--selector-key', f"{pad}={unit['selector_key']}",
                 '--boot-logo', f"{pad}={unit['boot_logo']}", '--firmware-volume', common['firmware_volume'],
                 common['base_kit'], kit, site.ledgers, common['avbtool'], unit['android_boot']],

@@ -140,10 +140,13 @@ if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; ex
 # PIANO_RAM_WINDOW=BYTES: XNU's RAM window request of this build's ADT (else the universal ADT's old-FD fallback request,
 # tooling/adt/ram_profiles.py OldFdFallback: 5114 MiB, the one line an FD before 0006 serves on every capacity). It moves the
 # request only: the DRAM range and /pram stay the ADT's, and a 0006 FD replaces all of it from the live probe.
-# The unit's Mac identity (docs/identity.md section 10): when the unit being built has
-# ~/.config/piano/<hw-serial>/mac-identity.toml, make-piano-adt.py gets it as --unit-identity; without the file there is no such
-# argument and the ADT is what it always was. The unit is PIANO_HW_SERIAL (the serial --hw-serial takes), or else PIANO_SERIAL
-# (the per-unit variable of ~/.config/piano/env). tooling/adt/test-adt-unit-identity.py runs this function.
+# The unit's Mac identity (docs/identity.md section 10): the unit being built has
+# ~/.config/piano/<hw-serial>/mac-identity.toml, made once on the first build for that serial by
+# tooling/identity/gen-unit-identity.py (mode 0600, fresh random values, its rom aligned to private/wifi-address when that
+# file exists) and reused on every later build; make-piano-adt.py gets it as --unit-identity. Calls without a unit serial
+# (host fixtures) add no argument and the ADT is what it always was. The unit is PIANO_HW_SERIAL (the serial --hw-serial
+# takes), or else PIANO_SERIAL (the per-unit variable of ~/.config/piano/env). tooling/adt/test-adt-unit-identity.py runs
+# this function.
 unit_identity_file() {
   local hw=${PIANO_HW_SERIAL:-${PIANO_SERIAL:-}}
   hw=$(printf '%s' "$hw" | tr -d '[:space:]' | tr 'A-F' 'a-f')
@@ -151,9 +154,17 @@ unit_identity_file() {
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *) return 0 ;;
   esac
-  if [ -f "${HOME:-}/.config/piano/$hw/mac-identity.toml" ]; then
-    printf '%s\n' "${HOME:-}/.config/piano/$hw/mac-identity.toml"
+  [ -n "${HOME:-}" ] || return 0
+  local file="$HOME/.config/piano/$hw/mac-identity.toml"
+  if [ ! -f "$file" ]; then
+    local repo=${D:-.}
+    if [ -f "$repo/private/wifi-address" ]; then
+      python3 "$repo/tooling/identity/gen-unit-identity.py" --align-rom-to-wifi "$file" > /dev/null
+    else
+      python3 "$repo/tooling/identity/gen-unit-identity.py" "$file" > /dev/null
+    fi
   fi
+  printf '%s\n' "$file"
 }
 UNIT_IDENTITY=$(unit_identity_file)
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \

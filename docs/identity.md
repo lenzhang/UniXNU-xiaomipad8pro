@@ -331,7 +331,8 @@ with it) and had no MLB: an incomplete device identity for Apple ID's SRP init.
 **The file** is `~/.config/piano/<hw-serial>/mac-identity.toml`, one per unit. `<hw-serial>` is the unit's 8-hex ABL serial, the
 `PIANO_SERIAL` of `~/.config/piano/env` (or `PIANO_HW_SERIAL`, when a build sets it). It lives outside the repository and is never
 committed, never printed and never overwritten (mode 0600): a unit keeps the identity it signed in with. Keep a copy with the
-unit's records; without the file the next image is built without the identity.
+unit's records; the build paths below create it once on the first build for a unit, and without a unit serial (host fixtures)
+the image is built without it.
 
     tooling/identity/gen-unit-identity.py ~/.config/piano/<hw-serial>/mac-identity.toml
 
@@ -342,6 +343,27 @@ updates an existing file's `rom` (Wi-Fi aligned) and `unique-chip-id` in place, 
 `mlb-serial-number` and `platform-uuid`, and warns that a new chip identity starts a fresh AppleKeyStore wrapping key on
 the next clean login. `make-piano-adt.py --unit-identity FILE --align-rom-to-wifi` makes `/chosen piano-unit-rom` equal
 `/chosen mac-address-wifi0` at build time.
+
+**Automatic creation and enforcement (2026-12-28).** Every build path now creates the unit's file once and the release path
+refuses an identity-free kit:
+
+- `tooling/k27/build-native-image.sh` (`unit_identity_file`): a valid 8-hex `PIANO_HW_SERIAL` (else `PIANO_SERIAL`) with no file
+  runs `gen-unit-identity.py` once (mode 0600; `--align-rom-to-wifi` when `private/wifi-address` exists, else a fresh locally
+  administered unicast ROM) and reuses that file on every later build for the unit. Calls without a unit serial (host fixtures)
+  pass no `--unit-identity` and build the ADT as before.
+- `tooling/linux-build/build_linux.py`: a non-empty `--hw-serial` creates and persists a mode-0600 per-unit identity on the first
+  build at `$PIANO_DEV_HOME/units/<hw-serial>/mac-identity.toml` (default `$HOME/.config/piano/units/<hw-serial>/mac-identity.toml`;
+  `--unit-identity FILE` overrides the path) with fresh random values and a `unique-chip-id` other than the shared default. The
+  `adt` stage passes it to `make-piano-adt.py` as `--unit-identity`, and the file's SHA-256 is part of the `adt` freshness stamp.
+- The installer's `identity.generate()` excludes `int(unit_identity.DEFAULT_ECID, 16)` as well as zero when generating the tablet's
+  chip identity. `device_tree.installed_identity()` migrates an installed ADT still on the old shared `unique-chip-id`
+  (`47554e5941480001`) to a fresh unique chip ID (not the default, not zero) and aligns its `rom` to its `wifi-address`.
+- `tooling/pipeline/kits.py` creates the pad's configured `identity` file once when it does not exist yet with
+  `gen-unit-identity.py` (mode 0600): it passes `--align-rom-to-wifi` when a Wi-Fi address source is configured (`wifi_address_file`
+  or `wifi_address` under `[pads.<pad>]` or `[kit]`, `PIANO_WIFI_ADDRESS_FILE`, or a `private/wifi-address` file present in the
+  repository), else a fresh locally administered unicast ROM. `tooling/pipeline/kit-gate.py` runs `check-unit-identity.py` on the
+  composed forward `kernel.macho.adt` and refuses the kit unless `udid_version_2`, `has_unique_ecid_not_default`, `has_serial_10`,
+  `has_mlb_17`, `rom_unicast_ok` and `rom_matches_wifi0` all report `PASS`; a shared-identity kit is not sealed.
 
 | Key | Value | In the ADT (`make-piano-adt.py --unit-identity`) |
 |---|---|---|
@@ -354,9 +376,10 @@ the next clean login. `make-piano-adt.py --unit-identity FILE --align-rom-to-wif
 The formats are in `tooling/identity/unit_identity.py`, shared by the generator, the ADT tool and the host test
 `tooling/adt/test-adt-unit-identity.py`. A malformed value is refused without being echoed.
 
-**The build:** `tooling/k27/build-native-image.sh` (through `tooling/k273/build-k273-image.sh`) hands the file to
-`tooling/adt/make-piano-adt.py` when it exists for the unit being built. Without it the ADT is byte for byte what it was. The
-per-unit `--serial-number` (`PIANO_MACOS_SERIAL`) takes 10 or 11 characters too, and two serials are refused: a unit whose env
+**The build:** `tooling/k27/build-native-image.sh` (through `tooling/k273/build-k273-image.sh`) creates the file once for a
+unit with a valid 8-hex hardware serial, then hands it to `tooling/adt/make-piano-adt.py` when it exists for the unit being
+built. A unit-less call has no `--unit-identity` argument and the ADT is byte for byte what it was. The per-unit
+`--serial-number` (`PIANO_MACOS_SERIAL`) takes 10 or 11 characters too, and two serials are refused: a unit whose env
 still carries `PIANO_MACOS_SERIAL` drops it when it adopts the file.
 
 **`unique-chip-id` decides IOPlatformUUID** (verified in the k27 XNU source) **and, in its version 2 form, the UDID** (section 9).

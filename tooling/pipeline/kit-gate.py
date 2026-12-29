@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""kit-gate.py KIT [--sealed]: the kit's kernel collection and its GPU userland belong together (host only).
+"""kit-gate.py KIT [--sealed]: the kit's unit identity, kernel collection and GPU userland belong together (host only).
 
-A collection refuses a GPU plugin of another submit ABI, and the pad then has no login window. So: the plugin the userland layer
-installs is the one in KIT/metal, and the binaries of the two sides name the same ABI. --sealed: the files read here are the sealed
-ones. The installer runs the kit's own copy before its first tablet command. Exit 3: they do not match."""
+The composed forward kernel.macho.adt must carry a per-unit identity: tooling/identity/check-unit-identity.py's
+udid_version_2, has_unique_ecid_not_default, has_serial_10, has_mlb_17, rom_unicast_ok and rom_matches_wifi0 all PASS (a
+shared-identity kit is refused). A collection refuses a GPU plugin of another submit ABI, and the pad then has no login window. So:
+the plugin the userland layer installs is the one in KIT/metal, and the binaries of the two sides name the same ABI. --sealed: the
+files read here are the sealed ones. The installer runs the kit's own copy before its first tablet command. Exit 3: they do not
+match."""
 import hashlib
 import json
 import subprocess
@@ -12,6 +15,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+IDENTITY_VERDICTS = ('udid_version_2', 'has_unique_ecid_not_default', 'has_serial_10', 'has_mlb_17',
+                     'rom_unicast_ok', 'rom_matches_wifi0')
 
 
 def sha256(path):
@@ -26,8 +31,37 @@ def one(kit, pattern):
     return found[0]
 
 
+def find_tool(name, relative):
+    """NAME beside the kit-gate copy (KIT/scripts) or in the tree's RELATIVE folder above it."""
+    for base in (HERE, *HERE.parents):
+        for candidate in (base / name, base / relative / name):
+            if candidate.is_file():
+                return candidate
+    sys.exit(f'kit gate: no {name} found')
+
+
+def identity_checker():
+    """check-unit-identity.py beside the kit-gate copy (KIT/scripts) or up to the tree's tooling/identity."""
+    return find_tool('check-unit-identity.py', 'tooling/identity')
+
+
+def unit_identity(kit):
+    """(forward ADT, verdicts, missing required verdicts) of the kit's composed forward kernel.macho.adt."""
+    adt = one(kit, 'esp/*/*/kernel.macho.adt')
+    done = subprocess.run([sys.executable, '-I', identity_checker(), adt], capture_output=True, text=True)
+    verdicts = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    missing = [name for name in IDENTITY_VERDICTS if verdicts.get(name) != 'PASS']
+    return adt, verdicts, missing
+
+
 def main():
     kit = Path(sys.argv[1]).resolve()
+    adt, verdicts, missing = unit_identity(kit)
+    details = ' '.join(f'{name}={verdicts.get(name, "MISSING")}' for name in IDENTITY_VERDICTS)
+    print(f'kit gate: unit identity {details}')
+    if missing:
+        print('kit gate: the forward ADT is not a per-unit identity: refusing a shared-identity kit')
+        return 3
     kc, trust = one(kit, 'KC-*.bin'), one(kit, 'K-*.macho.trustcache')
     bundle, live = one(kit, 'metal/*.bundle'), one(kit, 'ul-*/live/live.json')
     machos = [bundle / 'Contents/MacOS' / n for n in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib',
@@ -43,10 +77,11 @@ def main():
             sys.exit(f'kit gate: the userland installs another {macho.name} than {bundle.name} holds')
     if sys.argv[2:] == ['--sealed']:
         sums = dict(reversed(line.split('  ', 1)) for line in (kit / 'SHA256SUMS').read_text().splitlines())
-        for path in (kc, trust, live, *machos, *staged, *sorted((kit / 'scripts').glob('*.*'))):
+        for path in (kc, trust, live, adt, *machos, *staged, *sorted((kit / 'scripts').glob('*.*'))):
             if sums.get(path.relative_to(kit).as_posix()) != sha256(path):
                 sys.exit(f'kit gate: {path.relative_to(kit)} is not the sealed file')
-    done = subprocess.run([sys.executable, '-I', HERE / 'check-gpu-abi-match.py', '--kc', kc, '--nam', bundle, '--trust-cache', trust],
+    done = subprocess.run([sys.executable, '-I', find_tool('check-gpu-abi-match.py', 'tooling/k27'),
+                           '--kc', kc, '--nam', bundle, '--trust-cache', trust],
                           capture_output=True, text=True)
     print((done.stdout + done.stderr).strip())
     if done.returncode:

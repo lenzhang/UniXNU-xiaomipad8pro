@@ -405,16 +405,17 @@ def plumbing():
         file = home / '.config/piano' / HW_SERIAL / 'mac-identity.toml'
         file.parent.mkdir(parents=True)
         file.touch()
+        other = home / '.config/piano/a1b2c3d6/mac-identity.toml'
         # Canaries a lookup without the 8-hex gate would reach: one a "../" in the serial resolves to, one a 9-digit serial names.
         for name in ('.config/a1b2c3d5', '.config/piano/a1b2c3d45'):
             (home / name).mkdir(parents=True)
             (home / name / 'mac-identity.toml').touch()
 
-        def look(hw=None, unit=None, with_home=True):
-            """The function under PIANO_HW_SERIAL=HW and PIANO_SERIAL=UNIT (None: the variable absent)."""
-            env = {'PATH': os.environ['PATH']}
+        def look(hw=None, unit=None, with_home=True, d=DEVICE, base_home=None):
+            """The function under PIANO_HW_SERIAL=HW and PIANO_SERIAL=UNIT (None: the variable absent), repo root D."""
+            env = {'PATH': os.environ['PATH'], 'D': str(d)}
             if with_home:
-                env['HOME'] = str(home)
+                env['HOME'] = str(base_home or home)
             if hw is not None:
                 env['PIANO_HW_SERIAL'] = hw
             if unit is not None:
@@ -422,8 +423,8 @@ def plumbing():
             return subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', 'set -f\n' + function.group(0) + '\nunit_identity_file'],
                                   capture_output=True, text=True, env=env)
 
-        def found(r, what):
-            check(r.returncode == 0 and r.stdout == f'{file}\n', f'unit_identity_file: {what}')
+        def found(r, what, path=file):
+            check(r.returncode == 0 and r.stdout == f'{path}\n', f'unit_identity_file: {what}')
 
         def nothing(r, what):
             check(r.returncode == 0 and r.stdout == '', f'unit_identity_file: nothing for {what}')
@@ -433,11 +434,73 @@ def plumbing():
         found(look(unit=HW_SERIAL), 'the unit known as PIANO_SERIAL alone is found')
         found(look(hw='', unit=HW_SERIAL), 'an empty PIANO_HW_SERIAL falls back to PIANO_SERIAL')
         found(look(hw=HW_SERIAL, unit='a1b2c3d6'), 'PIANO_HW_SERIAL names the unit before PIANO_SERIAL')
-        nothing(look(hw='a1b2c3d6', unit=HW_SERIAL), 'PIANO_HW_SERIAL naming a unit without a file, whatever PIANO_SERIAL says')
+        found(look(hw='a1b2c3d6', unit=HW_SERIAL), 'a unit without a file is created once, whatever PIANO_SERIAL says', path=other)
+        check(other.is_file() and stat.S_IMODE(other.stat().st_mode) == 0o600,
+              'unit_identity_file: the auto-created unit file is mode 0600')
         for what, hw, unit, with_home in (('no serial variable', None, None, True), ('a serial that is not hex', 'a1b2c3g', None, True),
                                           ('a serial with a path in it', '../a1b2c3d5', None, True), ('a 9-digit serial', 'a1b2c3d45', None, True),
-                                          ('a unit without a file', 'a1b2c3d6', None, True), ('no HOME', HW_SERIAL, None, False)):
+                                          ('no HOME', HW_SERIAL, None, False)):
             nothing(look(hw, unit, with_home), what)
+
+        # Auto-creation on the first PIANO_HW_SERIAL run, persistence, and the Wi-Fi-aligned ROM.
+        fresh = Path(directory) / 'fresh'
+        fresh.mkdir()
+        created = fresh / '.config/piano' / HW_SERIAL / 'mac-identity.toml'
+        r = look(hw=HW_SERIAL, base_home=fresh)
+        check(r.returncode == 0 and r.stdout == f'{created}\n' and r.stderr == '' and created.is_file(),
+              'unit_identity_file: a valid serial with no file creates and returns it')
+        check(stat.S_IMODE(created.stat().st_mode) == 0o600, 'unit_identity_file: the created file is mode 0600')
+        try:
+            values = unit_identity.load(created)
+        except ValueError:
+            values = {}
+            check(False, 'unit_identity_file: the created file loads under the identity rules')
+        if values:
+            check(set(values) == set(unit_identity.KEYS) and len(values['serial-number']) == 10
+                  and len(values['mlb-serial-number']) == 17, 'unit_identity_file: the created file has the five generated values')
+            check(int(values['unique-chip-id'], 16) != 0 and values['unique-chip-id'] != unit_identity.DEFAULT_ECID,
+                  'unit_identity_file: the created unique-chip-id is not zero or the shared default')
+            check(int(values['rom'][:2], 16) & 3 == 2 and int(values['rom'], 16) != 0,
+                  'unit_identity_file: without a Wi-Fi file the created rom is a fresh locally administered unicast address')
+            check(not any(value in r.stdout + r.stderr for value in values.values()),
+                  'unit_identity_file: auto-creation prints no identity value')
+            before = created.read_bytes()
+            again = look(hw=HW_SERIAL.upper(), base_home=fresh)
+            check(again.returncode == 0 and again.stdout == f'{created}\n' and created.read_bytes() == before
+                  and not any(value in again.stdout + again.stderr for value in values.values()),
+                  'unit_identity_file: the created file persists and is reused unchanged on later builds')
+        second = fresh / '.config/piano/a1b2c3d5/mac-identity.toml'
+        r = look(hw='a1b2c3d5', base_home=fresh)
+        check(r.returncode == 0 and r.stdout == f'{second}\n' and second.is_file(),
+              'unit_identity_file: another valid serial creates its own file')
+        if second.is_file() and values:
+            try:
+                other_values = unit_identity.load(second)
+            except ValueError:
+                other_values = {}
+            check(other_values and all(other_values[key] != values[key] for key in unit_identity.KEYS),
+                  'unit_identity_file: two units get two identities (all five values differ)')
+        # D with private/wifi-address: the created file's rom is that address, aligned as --align-rom-to-wifi does.
+        fake = Path(directory) / 'fake-repo'
+        (fake / 'tooling/identity').mkdir(parents=True)
+        for name in ('gen-unit-identity.py', 'unit_identity.py'):
+            shutil.copy2(IDENTITY / name, fake / 'tooling/identity' / name)
+        (fake / 'private').mkdir()
+        (fake / 'private/wifi-address').write_text(colons(WIFI_HEX) + '\n')
+        aligned_home = Path(directory) / 'aligned'
+        aligned_home.mkdir()
+        aligned_file = aligned_home / '.config/piano/a1b2c3d7/mac-identity.toml'
+        r = look(hw='a1b2c3d7', base_home=aligned_home, d=fake)
+        check(r.returncode == 0 and r.stdout == f'{aligned_file}\n' and aligned_file.is_file(),
+              'unit_identity_file: with private/wifi-address the unit file is created')
+        try:
+            aligned_values = unit_identity.load(aligned_file) if aligned_file.is_file() else {}
+        except ValueError:
+            aligned_values = {}
+        check(aligned_values.get('rom') == WIFI_HEX and len(aligned_values.get('unique-chip-id', '')) == 16
+              and not any(value in r.stdout + r.stderr for value in aligned_values.values())
+              and colons(WIFI_HEX) not in r.stdout + r.stderr,
+              'unit_identity_file: with private/wifi-address the created rom is aligned to it, no value printed')
         # The call itself, python3 and date stubbed: today's arguments, plus --unit-identity FILE only with a file.
         call = command.group(0).replace('\\\n', ' ').replace('> /dev/null', '')
         stubs = 'python3() { printf "%s\\n" "$@"; }\ndate() { printf "0\\n"; }\n'

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """land, build, install and release on a scratch repository whose build scripts are stand-ins: no network, no tablet, no Apple input."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -675,6 +676,154 @@ class ParallelKexts(unittest.TestCase):
         self.assertEqual(list(record['files']), ['native-kexts/PianoOne/objects.json'])
         self.assertIn((found[0] / 'out/native-kexts/PianoOne/objects.json').read_text(), ('one\n', 'two\n'))
         self.assertEqual([e.name for e in (self.cache / 'PianoOne').iterdir() if e.name.endswith('.new')], [])
+
+
+def module(name, path):
+    """A file as a module (no package import side effects)."""
+    loader = SourceFileLoader(name, str(path))
+    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(loaded)
+    return loaded
+
+
+REPO = HERE.parents[1]
+WIFI_HEX = '0e0d0e0f1000'
+
+
+def colons(hex12):
+    return ':'.join(hex12[i:i + 2] for i in range(0, 12, 2))
+
+
+class KitUnitIdentity(unittest.TestCase):
+    """kits.ensure_unit_identity: auto-create a pad's identity once, aligned to a configured Wi-Fi source when present."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='kit-identity-')
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name)
+        self.tree = self.top / 'tree'
+        (self.tree / 'tooling/identity').mkdir(parents=True)
+        for name in ('gen-unit-identity.py', 'unit_identity.py'):
+            shutil.copy2(REPO / 'tooling/identity' / name, self.tree / 'tooling/identity' / name)
+        self.kits = tool('kits.py')
+        self.identity = module('test_unit_identity', REPO / 'tooling/identity/unit_identity.py')
+        self.logs = self.top / 'logs'
+        self.logs.mkdir()
+        self.env = {'PATH': os.environ['PATH'], 'PYTHONDONTWRITEBYTECODE': '1'}
+        self.site = type('Site', (), {'repo': self.top / 'repo'})()
+
+    def make(self, serial, extra=None, common=None):
+        unit = {'identity': str(self.top / 'home/.config/piano' / serial / 'mac-identity.toml'), **(extra or {})}
+        path = self.kits.ensure_unit_identity(self.site, self.tree, 'pad1', unit, common or {}, self.env, self.logs)
+        return Path(unit['identity']), path
+
+    def test_creates_mode_0600_identity_once_and_reuses_it(self):
+        path, returned = self.make('a1b2c3d4')
+        self.assertEqual(returned, path)
+        self.assertEqual(stat_mode(path), 0o600)
+        values = self.identity.load(path)
+        self.assertEqual(set(values), set(self.identity.KEYS))
+        self.assertEqual(len(values['serial-number']), 10)
+        self.assertEqual(len(values['mlb-serial-number']), 17)
+        self.assertNotIn(int(values['unique-chip-id'], 16), (0, int(self.identity.DEFAULT_ECID, 16)))
+        self.assertEqual(int(values['rom'][:2], 16) & 3, 2)
+        self.assertNotEqual(int(values['rom'], 16), 0)
+        before = path.read_bytes()
+        again, _ = self.make('a1b2c3d4')
+        self.assertEqual(again, path)
+        self.assertEqual(path.read_bytes(), before, 'an existing identity is reused unchanged')
+        other, _ = self.make('a1b2c3d5')
+        other_values = self.identity.load(other)
+        self.assertTrue(all(other_values[key] != values[key] for key in self.identity.KEYS))
+
+    def test_configured_wifi_source_aligns_the_rom(self):
+        wifi = self.top / 'wifi-address'
+        wifi.write_text(colons(WIFI_HEX) + '\n')
+        path, _ = self.make('a1b2c3d7', {'wifi_address_file': str(wifi)})
+        self.assertEqual(self.identity.load(path)['rom'], WIFI_HEX)
+        # [kit].wifi_address_file works too, and private/wifi-address in the repo is a source when present.
+        path, _ = self.make('a1b2c3d8', common={'wifi_address_file': str(wifi)})
+        self.assertEqual(self.identity.load(path)['rom'], WIFI_HEX)
+        path, _ = self.make('a1b2c3d9')
+        self.assertEqual(int(self.identity.load(path)['rom'][:2], 16) & 3, 2)
+        repo = self.site.repo
+        (repo / 'private').mkdir(parents=True)
+        (repo / 'private/wifi-address').write_text(colons(WIFI_HEX) + '\n')
+        path, _ = self.make('a1b2c3da')
+        self.assertEqual(self.identity.load(path)['rom'], WIFI_HEX)
+
+
+def stat_mode(path):
+    return Path(path).stat().st_mode & 0o777
+
+
+def adt_fixture(boot_args, serial='TESTSERIAL', mlb='TESTMLB000000000A', rom='0e0d0e0f1000',
+                wifi='0e0d0e0f1000', chip='0123456789abcdef', udid=2):
+    def node(name, props=(), children=()):
+        return [[['name', len(name) + 1, name.encode() + b'\0', None]]
+                + [[key, len(value), value, None] for key, value in props], list(children)]
+    root = node('device-tree', [('serial-number', serial.encode() + b'\0'), ('mlb-serial-number', mlb.encode() + b'\0')], [
+        node('chosen', [('piano-unit-rom', rom.encode() + b'\0'), ('mac-address-wifi0', bytes.fromhex(wifi)),
+                        ('unique-chip-id', int(chip, 16).to_bytes(8, 'little'))]),
+        node('product', [('udid-version', int(udid).to_bytes(4, 'little'))])])
+    return boot_args.serialize(root)
+
+
+class KitGateIdentity(unittest.TestCase):
+    """tooling/pipeline/kit-gate.py: the composed forward ADT carries a per-unit identity (default ECID / ROM mismatch refused)."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='kit-gate-')
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name)
+        self.tree = self.top / 'tree'
+        (self.tree / 'out').mkdir(parents=True)
+        (self.tree / 'tooling').symlink_to(REPO / 'tooling')
+        self.kit = self.tree / 'out/kit'
+        scripts = self.kit / 'scripts'
+        scripts.mkdir(parents=True)
+        for name in ('kit-gate.py',):
+            shutil.copy2(REPO / 'tooling/pipeline' / name, scripts / name)
+        for name in ('check-gpu-abi-match.py', 'plugin-name.py'):
+            shutil.copy2(REPO / 'tooling/k27' / name, scripts / name)
+        self.boot_args = module('test_boot_args', REPO / 'tooling/adt/boot_args.py')
+        self.check = module('test_check_gpu', REPO / 'tooling/k27/check-gpu-abi-match.py')
+        (self.kit / 'KC-test.bin').write_bytes(self.check.named_kc_bytes(6))
+        trust = (1).to_bytes(4, 'little') + (8).to_bytes(4, 'little') + (2).to_bytes(4, 'little') + b'\x0f' * 16 + bytes(4)
+        (self.kit / 'K-test.macho.trustcache').write_bytes(trust)
+        bundle = self.kit / 'metal/NativeAdrenoMetal6.bundle/Contents/MacOS'
+        bundle.mkdir(parents=True)
+        live = self.kit / 'ul-test/live'
+        staging = live / 'staging'
+        staging.mkdir(parents=True)
+        rows = []
+        content = b'\0' * 16 + b'piano-a830-uc-abi=6\0'
+        for name in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'):
+            (bundle / name).write_bytes(content)
+            (staging / name).write_bytes(content)
+            dest = f'/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/Contents/MacOS/{name}'
+            rows.append({'dest': dest, 'staged': name, 'sha256': hashlib.sha256(content).hexdigest()})
+        (live / 'live.json').write_text(json.dumps({'files': rows}))
+        self.adt = self.kit / 'esp/pad1/k12345678/kernel.macho.adt'
+        self.adt.parent.mkdir(parents=True)
+
+    def run_gate(self, adt):
+        self.adt.write_bytes(adt)
+        return subprocess.run([sys.executable, str(self.kit / 'scripts/kit-gate.py'), str(self.kit)],
+                              capture_output=True, text=True)
+
+    def test_a_per_unit_identity_passes(self):
+        result = self.run_gate(adt_fixture(self.boot_args))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for line in ('udid_version_2=PASS', 'has_unique_ecid_not_default=PASS', 'has_serial_10=PASS',
+                     'has_mlb_17=PASS', 'rom_unicast_ok=PASS', 'rom_matches_wifi0=PASS'):
+            self.assertIn(line, result.stdout)
+
+    def test_default_ecid_and_mismatched_rom_are_refused(self):
+        result = self.run_gate(adt_fixture(self.boot_args, chip='47554e5941480001'))
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('has_unique_ecid_not_default=FAIL', result.stdout)
+        result = self.run_gate(adt_fixture(self.boot_args, rom='0a0b0c0d0e0f'))
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('rom_matches_wifi0=FAIL', result.stdout)
 
 
 if __name__ == '__main__':

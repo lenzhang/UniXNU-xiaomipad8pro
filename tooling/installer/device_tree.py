@@ -100,16 +100,23 @@ def blank(data):
 
 def installed_identity(data):
     """The identity file for a tablet this repository's other tools installed, from the device tree DATA it starts macOS with: its
-    Apple state is tied to these values. None when the tree carries none of its own."""
+    Apple state is tied to these values. None when the tree carries none of its own. A tree still on the build's shared
+    default unique-chip-id is migrated: a fresh per-unit chip identity and the ROM aligned to its Wi-Fi address."""
     root, chosen = _load(data)
     text = lambda node, name: (get(node, name) or b'').rstrip(b'\0').decode('ascii', 'replace')  # noqa: E731
     arm_io = child(root, 'arm-io')
     radio = child(arm_io, 'piano-bt') if arm_io else None
+    chip = get(chosen, 'unique-chip-id') or b''
+    wifi = (get(chosen, 'mac-address-wifi0') or b'').hex()
     values = {'serial-number': text(root, 'serial-number'), 'mlb-serial-number': text(root, 'mlb-serial-number'),
-              'rom': text(chosen, 'piano-unit-rom'), identity.CHIP: (get(chosen, 'unique-chip-id') or b'').hex(),
-              identity.WIFI: (get(chosen, 'mac-address-wifi0') or b'').hex(),
+              'rom': text(chosen, 'piano-unit-rom'), identity.CHIP: chip.hex(), identity.WIFI: wifi,
               identity.BLUETOOTH: (get(radio, 'bt-address') or b'').hex() if radio else identity.random_address(),
               'platform-uuid': identity.unit_identity.generate()['platform-uuid']}   # read by nothing (docs/identity.md section 10)
+    default = int(identity.unit_identity.DEFAULT_ECID, 16)
+    if len(chip) == 8 and (int.from_bytes(chip, 'little') == default or int.from_bytes(chip, 'big') == default):
+        values[identity.CHIP] = identity.random_chip()
+        if identity._address_ok(wifi):
+            values['rom'] = wifi
     try:
         return identity.render(values)
     except ValueError:

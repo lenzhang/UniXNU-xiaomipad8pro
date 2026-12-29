@@ -60,12 +60,19 @@ def random_address():
     return raw.hex()
 
 
+def random_chip():
+    """A fresh chip identity: 8 bytes as 16 lowercase hex digits, neither zero nor the shared default in either byte order."""
+    default = int(unit_identity.DEFAULT_ECID, 16)
+    while True:
+        chip = secrets.token_bytes(8)
+        if any(chip) and int.from_bytes(chip, 'big') != default and int.from_bytes(chip, 'little') != default:
+            return chip.hex()
+
+
 def generate(wifi=None, bluetooth=None):
     """A new identity. WIFI, BLUETOOTH: the addresses the tablet left the factory with, where it has them. ROM is the
     Wi-Fi address, as /chosen piano-unit-rom equals /chosen mac-address-wifi0 (docs/identity.md section 10)."""
-    chip = bytes(8)
-    while not any(chip):
-        chip = secrets.token_bytes(8)
+    chip = random_chip()
     wifi = wifi or random_address()
-    return render(dict(unit_identity.generate(rom=wifi.lower()), **{CHIP: chip.hex(), WIFI: wifi,
+    return render(dict(unit_identity.generate(rom=wifi.lower()), **{CHIP: chip, WIFI: wifi,
                                                                     BLUETOOTH: bluetooth or random_address()}))

@@ -7,12 +7,12 @@ helper's lock-owner-name bug (its installed verify, cold GUI, userland, cameras,
 open items from the December 19/20 tablet work. A host test or targeted pre-package proof is not a two-unit Step 79 PASS. Evidence:
 [December 20 results](results-20261220.md).
 
-- **RELEASE BLOCKER — per-unit identity is not enforced.** `gen-unit-identity.py` privately generates a serial, MLB, ROM and
-  UUID, and the ADT/NVRAM path can install the serial/MLB/ROM. But generation is manual, the build and compose tools accept a
-  missing file, and omission retains the legacy shared serial. A new unit's file also carries its own `unique-chip-id`,
-  hence its own `IOPlatformUUID` and UDID; the two reference tablets still share theirs until the owner decides, because a change
-  makes their keychain items unreadable. Do not claim the owner's per-unit identity requirement is met until the release path
-  refuses a missing/mismatched identity and the UUID decision is resolved. No identity values belong in the repository.
+- **Per-unit identity is enforced (release blocker closed, 2026-12-28).** All four build paths now create one identity per unit
+  automatically and reuse it: `build-native-image.sh` (by `PIANO_HW_SERIAL`), Linux `build_linux.py` (by `--hw-serial`, digest in
+  its ADT stamp), the installer (unique chip ID; old shared-identity ADTs migrate with ROM aligned to Wi-Fi), and the pipeline kit
+  (auto-creation plus a `check-unit-identity.py` gate on the composed forward ADT requiring all six verdicts `PASS` before
+  sealing). The pipeline work is host-tested here; tablet proof of the first per-unit-keychain install remains with the owner.
+  No identity values belong in the repository. [Identity](identity.md#10-the-per-unit-mac-identity-file-2026-12-13)
 - **Apps grid and Weather still run hot; Step 79 measurements are now received.** Unit 1's 60-second grid row measured 168
   render-server jobs/s (down from 1,038 in the comparable Step 78 row), but GPU median stayed 1,100 MHz and CPU peaked at
   105.4 °C. Weather measured 181.1 % CPU and WindowServer 36.0 %, with CPU median 104.8 °C / peak 107.3 °C (versus 66.8 % in
