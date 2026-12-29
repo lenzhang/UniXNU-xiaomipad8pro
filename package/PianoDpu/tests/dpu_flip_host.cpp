@@ -27,6 +27,7 @@
 #include <thread>
 #include <vector>
 #include "DpuFlip.h"
+#include "DpuSliceArgs.h"
 #include "../../NativeGopDisplay/GopDirectScanout.h"
 #include "prepare_model.h"
 
@@ -1994,7 +1995,9 @@ static void testDirectScanout()
   CHECK(r.f.requestDirect(qa) == kPianoDpuFlipOff);
   CHECK(!r.f.directBusy() && !a.refs && r.dpu.writes.size() == bootWrites && r.smmu.writes.size() == bootMaps);
 
-  r.f.cfg.directScanout = true;
+  const auto startup = slices::readStartupArgs([](auto...) { return false; }, [](auto...) { return false; });
+  CHECK(startup.presentationRefresh && startup.directScanout);
+  r.f.cfg.directScanout = startup.directScanout;
   const auto reject = [&](PianoDpuDirectRequest invalid, uint32_t reason) {
     const auto dpuWrites = r.dpu.writes.size();
     CHECK(r.f.requestDirect(invalid) == reason && r.dpu.writes.size() == dpuWrites && !bad.refs);
@@ -2043,7 +2046,24 @@ static void testDirectScanout()
   layer.identityTransform = true;
   layer.color = gopdirect::Color::matchingSdr;
   layer.surface = {{1, a.seed}, kFourccBgra, 0, 4, kPanelWidth, kPanelHeight, 0, kSplashStride, bytes,
-                   gopdirect::Layout::linear, gopdirect::Fence::retired, {}};
+                   gopdirect::Layout::unknown, gopdirect::Fence::retired, {}};
+  // Round 5 had only format fallbacks on both pads. No request reached the flipper.
+  for (unsigned fallbacks : {5795u, 898u}) {
+    for (unsigned n = 0; n < fallbacks; ++n)
+      CHECK(gopdirect::compositorHandoff(true, qa.activeSlots, qa.changedSlots, layer) == gopdirect::Reason::format);
+    idle::Controller refresh;
+    refresh.configure(startup.idle);
+    if (!startup.idleRefusal(r.f.directBusy())) refresh.arm(100);
+    CHECK(refresh.armed() && refresh.bits() == idle::kBitDark && refresh.decide(1500).hz == 120);
+    CHECK(refresh.display(false, 1600) && refresh.decide(1600).hz == 30);
+    refresh.setDarkIdle(true);
+    CHECK(refresh.darkIdle() && refresh.decide(1600).hz == 30);
+    refresh.applied(30);
+    refresh.setDarkIdle(false);
+    CHECK(refresh.display(true, 1700) && refresh.decide(1700).hz == 120);
+  }
+
+  layer.surface.layout = gopdirect::Layout::linear;
   FakeSurface *shown = nullptr;
   for (unsigned n = 0; n < 12; ++n) {
     auto &next = n % 2 ? b : a;
@@ -2053,6 +2073,7 @@ static void testDirectScanout()
     CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown);
     r.hw.beforeFrame = {};
     CHECK(r.f.directBusy() && next.refs == 1 && (!shown || !shown->refs));
+    CHECK(startup.idleRefusal(r.f.directBusy()));
     CHECK(r.hw.liveCookies == 1 && !r.dpu.lastFetch.empty() && r.dpu.lastFetch.front() == next.pages.front());
     shown = &next;
   }
@@ -2079,6 +2100,7 @@ static void testDirectScanout()
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
     r.hw.beforeFrame = {};
     CHECK(!r.f.directBusy() && !b.refs && !r.hw.liveCookies && r.dpu.lastFetch.front() == kSplash);
+    CHECK(!startup.idleRefusal(r.f.directBusy()));
     CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown);
   }
 

@@ -30,13 +30,14 @@ struct SliceArgs {
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
   idle::Settings idle;    // piano-dpu-idle-refresh and its parameters (DpuIdle.h); the sysctls change them live
 
-  // A hardware pair owns the scanout rate. A presentation pair keeps the
-  // 120 Hz lit scanout and can still use the display-off downshift.
-  const char *idleRefusal() const
+  // The hardware pair owns the scanout rate. Under the presentation pair
+  // only a live direct handoff blocks the display-off downshift.
+  const char *idleRefusal(bool directOwnsFlip = false) const
   {
     if (!modesEnabled() || modeHz != modes::kInheritedModeHz) return "needs the M3 120 Hz profile (piano-dpu-modes=120)";
     if (dynamicRefresh) return "macOS owns the rate (piano-dpu-dyn-refresh=1)";
-    if (directScanout) return "direct scanout owns the flip path (piano-dpu-direct-scanout)";
+    if (directOwnsFlip || (directScanout && !presentationRefresh))
+      return "direct scanout owns the flip path (piano-dpu-direct-scanout)";
     if (panel) return "panel sleep owns display off (piano-dpu-panel)";
     return nullptr;
   }
@@ -132,8 +133,11 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.panelHs = argNumber("piano-dpu-panel-hs", 0, 0, 1);
   args.panelTest = argNumber("piano-dpu-panel-test", 0, 0, 1000);
   // The idle refresh: an invalid rate keeps the default (the sysctls refuse one with EINVAL).
-  args.idle.bits = argNumber("piano-dpu-idle-refresh", 0, 0, idle::kBitsAll);
-  if (args.presentationRefresh) args.idle.bits &= idle::kBitDark;
+  args.idle.bits = argNumber("piano-dpu-idle-refresh", args.presentationRefresh ? idle::kBitDark : 0u, 0, idle::kBitsAll);
+  if (args.presentationRefresh) {
+    args.idle.bits &= idle::kBitDark;
+    args.idle.darkIdleUsesConfiguredRate = true;
+  }
   const unsigned idleHz = argNumber("piano-dpu-idle-hz", args.idle.idleHz, 0, UINT32_MAX);
   if (idle::validRate(idleHz)) args.idle.idleHz = idleHz;
   const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);

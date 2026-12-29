@@ -839,7 +839,7 @@ void idleDisableLocked(const char *why)
 
 // rolledBack: the timing was touched, the switch failed its verification, and the old rate was restored and verified: the worker
 // retries it after kIdleRollbackBackoffMs, kIdleMaxRollbacks times in a row at most (each counted in fail_counts), then gives up.
-enum class IdleOutcome { switched, retry, rolledBack, failed };
+enum class IdleOutcome { switched, retry, directOwned, rolledBack, failed };
 constexpr unsigned kIdleMaxRollbacks = 3;
 constexpr uint32_t kIdleRollbackBackoffMs = 500;
 unsigned gIdleRollbacks;   // consecutive verified rollbacks (reset by a committed switch)
@@ -897,6 +897,17 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
   gS.idleInFlight = true;
   IOLockUnlock(gLock);
   IOLockLock(flipLock);
+  // A direct handoff can start after idle is armed. Check ownership under
+  // the same lock as the timing stores. The restore to 120 Hz can still run.
+  if (const char *ownerRefusal = hz < from ? gA.idleRefusal(flipDirectBusy()) : nullptr) {
+    IOLockUnlock(flipLock);
+    IOLockLock(gLock);
+    gS.idleInFlight = false;
+    gS.idleStats.lastWhy = ownerRefusal;
+    IOLockWakeup(gLock, &gS.idle, false);
+    IOLockUnlock(gLock);
+    return IdleOutcome::directOwned;
+  }
   if (flipPresentationQuarantined() || !flipClearCursor()) {
     IOLockUnlock(flipLock);
     IOLockLock(gLock);
@@ -1014,8 +1025,8 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
   return result;
 }
 
-// piano-dark-idle bit 0 (include/PianoDarkIdle.h): the slot's transitions, on the worker. Dark: the controller's display-off mode (10 Hz
-// while dark, input does not raise); lit: off again (the display-on call, PianoDpuIdleDisplay, reports it before its 120 Hz wait). With the
+// piano-dark-idle bit 0 (include/PianoDarkIdle.h): the slot's transitions, on the worker. Dark: the controller's display-off mode
+// (input does not raise); lit: off again (the display-on call, PianoDpuIdleDisplay, reports it before its 120 Hz wait). With the
 // idle refresh refused on this boot the slot stays lit and says why.
 bool gDarkIdleRefusedSaid;
 void darkIdleChanged(void *)
@@ -1052,6 +1063,7 @@ void darkIdleStep()
       IOLockLock(gLock);
       gS.idle.setDarkIdle(true);
       const unsigned hz = gS.idle.hz();
+      const unsigned darkHz = gS.idle.darkHz();
       const bool broken = gS.idle.broken(), armed = gS.idle.armed();
       IOLockUnlock(gLock);
       if (!gDarkIdle.enterEnd()) {
@@ -1062,9 +1074,9 @@ void darkIdleStep()
         gDarkIdle.did("dark entry undone: the display came back first");
         return;
       }
-      gDarkIdle.did("dark: %u Hz wanted (was %u Hz)%s", idle::kDarkIdleHz, hz,
+      gDarkIdle.did("dark: %u Hz wanted (was %u Hz)%s", darkHz, hz,
                     broken ? "; the idle refresh is off after a failure: stays at 120" : !armed ? "; not armed yet (no verified mode call): stays" : "");
-      note("idle: piano-dark-idle: display off -> %u Hz while dark (machdep.piano_dark_idle bit 0)", idle::kDarkIdleHz);
+      note("idle: piano-dark-idle: display off -> %u Hz while dark (machdep.piano_dark_idle bit 0)", darkHz);
       break;
     }
     case pianodark::Action::leave: {
@@ -1138,7 +1150,7 @@ uint64_t idleStep()
     note("idle: %u store-free refusals in a row; idle refresh off for this boot (now %u Hz)", gIdleRetries, gHz);
     gIdleRetryMs = now + 200;
     if (!broken && gHz != idle::kHighHz) gIdleRecover = 3;
-  } else if (o == IdleOutcome::retry) {
+  } else if (o == IdleOutcome::retry || o == IdleOutcome::directOwned) {
     gIdleRetryMs = now + 25;
   } else if ((o == IdleOutcome::failed || o == IdleOutcome::rolledBack) && gHz != idle::kHighHz && !flipPresentationQuarantined() &&
              gModeFailure == kIOReturnSuccess) {
@@ -1242,7 +1254,7 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gS.idle.displayOn() ? "on" : "off", unsigned(gS.idle.armed()));
     add(" initial_window_retries=%u", __atomic_load_n(&gInitialWindowRetries, __ATOMIC_RELAXED));
     add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (bit 3's measure, capped at 66)
-    add(" dark_idle=%u", unsigned(gS.idle.darkIdle()));   // piano-dark-idle bit 0 holds: 10 Hz while dark (machdep.piano_dark_idle_state)
+    add(" dark_idle=%u", unsigned(gS.idle.darkIdle()));   // piano-dark-idle bit 0 holds (machdep.piano_dark_idle_state)
     add(" transitions=%u downs=%u ups=%u failures=%u retries=%u last=%s last_us=%u last_up_us=%u max_up_us=%u last_down_us=%u",
         st.transitions, st.downs, st.ups, st.failures, st.retries, idle::reasonName(st.lastReason), st.lastUs, st.lastUpUs, st.maxUpUs,
         st.lastDownUs);

@@ -21,9 +21,9 @@
 // (synchronously, before the backlight), a mode call, or the bits cleared. A failed transaction turns the mechanism off for the boot.
 //
 // piano-dark-idle bit 0 (2026-11-29, include/PianoDarkIdle.h): while the display-off mode holds (setDarkIdle), the dark state runs as if
-// bit 0 were set, at the family's floor (10 Hz: kDarkIdleHz) instead of darkHz, and input while dark does not raise the rate: the display
-// coming on is the only way up while dark (NativeGopDisplay's pre-lit point raises the GPU's DDR vote first, then PianoDpu's display-on
-// call raises the rate). The user's bits and rates are untouched (the state line shows them; dark_idle=1 says the mode holds).
+// bit 0 were set, at the family's floor (10 Hz: kDarkIdleHz) or at darkHz under the built-in presentation pair. Input while dark
+// does not raise the rate: the display coming on raises the GPU's DDR vote first, then PianoDpu's display-on call raises the rate.
+// The state line keeps the user's bits and rates and reports dark_idle=1 when the mode holds.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -60,6 +60,7 @@ struct Settings {
   unsigned darkHz = 30;      // the display-off target (stock's lowest listed rate)
   uint32_t idleMs = 1100;    // Android's idle timer (debug.sf.set_idle_timer_ms)
   uint32_t deepMs = 0;       // 0: idleHz at once; else 60 Hz first, idleHz after this much more stillness
+  bool darkIdleUsesConfiguredRate = false;   // the built-in presentation pair uses darkHz in the coordinated dark state
 };
 constexpr bool validRate(unsigned hz) { return modes::vfpRate(hz); }
 constexpr bool validIdleMs(uint32_t ms) { return ms >= kMinIdleMs && ms <= kMaxIdleMs; }
@@ -104,7 +105,7 @@ class Controller {
   bool darkIdle() const { return darkIdle_; }
   // The bits and the dark rate in force (the user's, with the display-off mode's on top while it holds).
   unsigned bits() const { return s_.bits | (darkIdle_ ? kBitDark : 0u); }
-  unsigned darkHz() const { return darkIdle_ ? kDarkIdleHz : s_.darkHz; }
+  unsigned darkHz() const { return darkIdle_ && !s_.darkIdleUsesConfiguredRate ? kDarkIdleHz : s_.darkHz; }
   const Settings &settings() const { return s_; }
 
   // The macOS contract is established (the first verified mode call): before it nothing is lowered.

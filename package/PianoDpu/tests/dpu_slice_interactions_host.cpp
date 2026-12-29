@@ -176,11 +176,22 @@ void testFixedPanel()
 
 void testDynamicStartup()
 {
-  BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-idle-refresh", idle::kBitsAll}}};
+  BootArgs boot{{{"piano-dpu", 2}}};
   const auto panel = boot.slices();
   CHECK(panel.presentationRefresh && !panel.dynamicRefresh && panel.modesEnabled());
   CHECK(panel.fixedPanel() && panel.directScanout);
   CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitDark) && !panel.allowsIdleBits(idle::kBitContent));
+  CHECK(!panel.idleRefusal());
+
+  boot.numbers["piano-dpu-idle-refresh"] = idle::kBitsAll;
+  CHECK(boot.slices().idle.bits == idle::kBitDark);
+  boot.numbers["piano-dpu-idle-refresh"] = 0;
+  CHECK(boot.slices().idle.bits == 0);
+  boot.numbers.erase("piano-dpu-idle-refresh");
+  boot.numbers["piano-dpu-dyn-refresh"] = 0;
+  const auto fixed = boot.slices();
+  CHECK(fixed.idle.bits == 0 && fixed.idleRefusal());
+  boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dpu-direct-scanout"] = 0;
   CHECK(!boot.slices().idleRefusal());   // dark-idle can still run when the flip path permits it
   boot.numbers["native-gop-display-builtin"] = 0;

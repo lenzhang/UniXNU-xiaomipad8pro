@@ -36,6 +36,9 @@ for method, transaction in [('bool doSwitch(', 'refresh::switchTo('),
                             ('IdleOutcome doIdleSwitch(', 'modes::switchRuntime(')]:
     body = slices.split(method, 1)[1].split('\n}', 1)[0]
     assert body.index('IOLockLock(flipLock)') < body.index('!flipClearCursor()') < body.index(transaction)
+idle_switch = slices.split('IdleOutcome doIdleSwitch(', 1)[1].split('\n}', 1)[0]
+assert idle_switch.index('IOLockLock(flipLock)') < idle_switch.index('hz < from ? gA.idleRefusal(flipDirectBusy())')
+assert idle_switch.index('return IdleOutcome::directOwned;') < idle_switch.index('modes::switchRuntime(')
 gop = (package.parent / 'NativeGopDisplay' / 'NativeGopDisplay.cpp').read_text()
 power = gop.split('void NativeGopDisplay::publishDisplayPower(bool on)', 1)[1].split('\n}', 1)[0]
 assert power.index('PianoDpuCursorOp::displayOff') < power.index('darkIdleDark()')
