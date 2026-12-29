@@ -40,7 +40,10 @@ class MirrorTests(unittest.TestCase):
     def test_mirrors_match_piano_power(self):
         for package, names in MIRRORS.items():
             for name in names:
-                self.check_mirror(package, name, 'PianoPower')
+                with self.subTest(package=package, name=name):
+                    self.assertTrue((ROOT / 'package' / 'PianoPower' / name).is_file(), f'PianoPower/{name} missing')
+                    self.assertFalse((ROOT / 'package' / package / name).exists(),
+                                     f'{package}/{name} should be compiled from PianoPower, not duplicated')
 
     def test_renamed_mirrors_match(self):
         for (package, name), (owner, substitutions) in RENAMED_MIRRORS.items():

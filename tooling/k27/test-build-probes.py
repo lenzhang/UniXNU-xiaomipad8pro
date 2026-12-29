@@ -349,10 +349,8 @@ class Case(unittest.TestCase):
             results.append(('SmmuStream.h', 'sed', run()) if 'SmmuStream.h' in files else ('', '', None))
             undo()
             return name, healthy, results
-        volume = ('FatVolume.c', 'FatVolume.h')
-        kexts = (('PianoAudio', 'piano-audio', (*volume, 'SmmuStream.h')),
-                 ('PianoSensors', 'piano-sensors', (*volume, 'SmmuStream.h')),
-                 ('PianoVideo', 'piano-video', (*volume, 'QcomMdt.c', 'QcomMdt.h')), ('PianoWifi', 'piano-wifi', volume))
+        kexts = (('PianoAudio', 'piano-audio', ('SmmuStream.h',)),
+                 ('PianoSensors', 'piano-sensors', ('SmmuStream.h',)))
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             for name, healthy, results in pool.map(check, kexts):
                 self.assertNotIn('has drifted', healthy[1])

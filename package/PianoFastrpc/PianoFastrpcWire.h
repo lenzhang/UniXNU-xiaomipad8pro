@@ -62,6 +62,10 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
 #define PF_INVOKE_ARG_BYTES 24u
 #define PF_INVOKE_MAX_ARGS 32u
 #define PF_INVOKE_INDIRECT 0x494e4452u
+typedef struct PfDspInvokeIndirect {
+    uint32_t timeout_ms, flags;  /* PF_INVOKE_INDIRECT */
+    uint64_t handles;
+} PfDspInvokeIndirect;
 /* Read the 8-byte wait option or its 16-byte PF_INVOKE_INDIRECT extension with a handle mask.
  * Both follow the n args. Neither length matches the first port's fixed array of 32 args.
  * A prefix match would treat unused slots as flags and timeout (pad2 12-19, dspqueue wait_signal).

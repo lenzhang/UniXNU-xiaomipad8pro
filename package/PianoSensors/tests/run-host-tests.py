@@ -48,7 +48,6 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
 POWER = PKG.parent / 'PianoPower'
-POWER = PKG.parent / 'PianoPower'
 AUTO = PKG.parent / 'PianoAuto'   # AutoStream.c, AutoLight.c: the streams' off/on lifecycle and the light chain (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
             'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'SensorsStream.c', 'SensorsAddon.c', 'SensorsExtra.c')
@@ -401,16 +400,17 @@ def main():
         if 'load' in want:
             image = esp_image(out, pack)
             if image:
-                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c']), image)
+                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c'], ['-I', str(POWER)]), image)
         if 'addon' in want:
             addon = addon_checks(pack, scratch)
-            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c'], ['-lz']),
-                addon, pack)
+            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c'), POWER / 'FatVolume.c'],
+                      ['-lz', '-I', str(POWER)]), addon, pack)
         if 'kernel' in want:
             # the kernel's constraints: no C library, no floating point registers (AArch64 -mgeneral-regs-only)
             for name in PORTABLE:
                 subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-target', 'arm64-apple-macos13', '-ffreestanding', '-fno-builtin',
                                 '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO),
+                                '-I', str(POWER),
                                 '-c', str(PKG / name),
                                 '-o', str(out / 'k.o')], check=True)
             print(f'PASS kernel constraints: {len(PORTABLE)} portable files freestanding, general registers only')
