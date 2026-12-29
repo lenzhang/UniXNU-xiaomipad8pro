@@ -246,16 +246,24 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
     }
     return ArmSmmu4KSuccess;
 }
+/* Intermediate descriptors stay fixed during each pass of a serialized update.
+ * Start each pass with a fresh cursor so its first walk still validates the path. */
+struct leaf_cursor {
+    uint64_t block;
+    size_t page;
+    int valid;
+};
 static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
-    const ArmSmmu4KResult *shape,uint64_t va,size_t *index,ArmSmmu4KLiveResult *r);
+    const ArmSmmu4KResult *shape,uint64_t va,struct leaf_cursor *cursor,size_t *index,ArmSmmu4KLiveResult *r);
 /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
  * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. */
 static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
 {
+    struct leaf_cursor cursor={0};
     for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         const uint64_t va=changes[i].iova+offset;size_t index;
-        ArmSmmu4KStatus status=leaf_index(a,shape,va,&index,r);if(status!=ArmSmmu4KSuccess)return status;
+        ArmSmmu4KStatus status=leaf_index(a,shape,va,&cursor,&index,r);if(status!=ArmSmmu4KSuccess)return status;
         const uint64_t want=(map==after)?descriptor(&changes[i],va):0;
         ++r->descriptor_reads;
         if(a->mapping[index]!=want)return ArmSmmu4KStateMismatch;
@@ -306,18 +314,22 @@ ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLi
     r->complete=status==ArmSmmu4KSuccess;return status;
 }
 static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
-    const ArmSmmu4KResult *shape,uint64_t va,size_t *index,ArmSmmu4KLiveResult *r)
+    const ArmSmmu4KResult *shape,uint64_t va,struct leaf_cursor *cursor,size_t *index,ArmSmmu4KLiveResult *r)
 {
-    size_t page=0;
-    for(unsigned level=shape->start_level;level<3;++level) {
-        unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
-        uint64_t entry=a->mapping[page*512+((va>>shift)&((1u<<width)-1))];++r->descriptor_reads;
-        uint64_t physical=entry&PA_MASK;
-        if(entry!=(physical|3u) || physical<a->config.table_physical ||
-            physical-a->config.table_physical>=shape->table_pages*PAGE)return ArmSmmu4KStateMismatch;
-        page=(size_t)((physical-a->config.table_physical)/PAGE);
+    const uint64_t block=va>>21;   /* One leaf table covers 2 MiB. */
+    if(!cursor->valid || cursor->block!=block) {
+        size_t page=0;
+        for(unsigned level=shape->start_level;level<3;++level) {
+            unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
+            uint64_t entry=a->mapping[page*512+((va>>shift)&((1u<<width)-1))];++r->descriptor_reads;
+            uint64_t physical=entry&PA_MASK;
+            if(entry!=(physical|3u) || physical<a->config.table_physical ||
+                physical-a->config.table_physical>=shape->table_pages*PAGE)return ArmSmmu4KStateMismatch;
+            page=(size_t)((physical-a->config.table_physical)/PAGE);
+        }
+        *cursor=(struct leaf_cursor){block,page,1};
     }
-    *index=page*512+((va>>12)&511);
+    *index=cursor->page*512+((va>>12)&511);
     return ArmSmmu4KSuccess;
 }
 static int overlaps(uint64_t a,uint64_t abytes,uint64_t b,uint64_t bbytes)
@@ -467,16 +479,18 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     }
     /* All validation precedes the first store. Caller keeps every master
      * quiesced and retains both old/new object references through this call. */
+    struct leaf_cursor stores={0};
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         uint64_t va=changes[i].iova+offset;size_t index;
-        status=leaf_index(a,&shape,va,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=leaf_index(a,&shape,va,&stores,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         a->mapping[index]=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
     }
     /* Sorted changes reach leaf pages in order, so each changed page is published once. */
     size_t last_page=SIZE_MAX;
+    struct leaf_cursor publishes={0};
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         size_t index;
-        status=leaf_index(a,&shape,changes[i].iova+offset,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=leaf_index(a,&shape,changes[i].iova+offset,&publishes,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         size_t page=index/512;
         if(page!=last_page) {
             if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,4096)) {status=ArmSmmu4KIoError;goto poisoned;}

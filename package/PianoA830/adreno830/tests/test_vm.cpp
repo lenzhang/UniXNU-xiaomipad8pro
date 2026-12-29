@@ -670,8 +670,6 @@ static unsigned syncAfterMapCases()
     return checks;
 }
 
-/* The kit's own route state (the software peers of the older tests): proved once with ArmSmmu4KObserveStreams at attach, then
- * the same transactions; its unmap's TLBIVAL goes out as one 64-bit store. */
 static uint32_t peer[0x40000/4];
 static int pr32(void *,size_t at,uint32_t *v){*v=peer[at/4];return 0;}
 static int pr64(void *,size_t at,uint64_t *v){std::memcpy(v,peer+at/4,8);return 0;}
@@ -680,6 +678,37 @@ static unsigned peer64;
 static int pw64(void *,size_t at,uint64_t v){CHECK((at&0xFFF)==0x620 || (at&0xFFF)==0x20 || (at&0xFFF)==0x28);++peer64;
     if((at&0xFFF)!=0x620)std::memcpy(peer+at/4,&v,8);return 0;}
 static int pbar(void *){return 0;}
+static void leafWalksAcrossBoundary()
+{
+    Fixture s;
+    constexpr uint64_t start=0x9fe000, page=4096;
+    CHECK(exposed(s,32,16,start)==kIOReturnSuccess && s.state.generation==1);
+    const ArmSmmu4KRange ranges[]={
+        {start,0x20000000,page,ArmSmmu4KRead,1,3},
+        {start+page,0x30000000,3*page,ArmSmmu4KRead,1,3},
+    };
+    ArmSmmu4KLiveRegion region{&s.arena,&s.state,nullptr,0};
+    ArmSmmu4KLiveResult result;
+    const auto update=[&](unsigned map) {
+        return ArmSmmu4KLiveUpdateContextBatch(&tableIo,0,&s.context,&region,nullptr,0,
+            &s.visibility,ranges,2,map,1000,&result);
+    };
+    // Four passes walk two path descriptors per leaf. Pre- and post-write
+    // verification also read the four changed leaf entries themselves.
+    CHECK(update(1)==ArmSmmu4KSuccess && result.descriptor_reads==24 &&
+          result.descriptor_writes==4 && result.published_pages==2);
+    region.ranges=ranges;
+    region.count=2;
+    CHECK(ArmSmmu4KLiveAuditContext(&s.context,&region,nullptr,&result)==ArmSmmu4KSuccess);
+    CHECK(update(0)==ArmSmmu4KSuccess && result.descriptor_reads==24 &&
+          result.descriptor_writes==4 && result.published_pages==2 && result.translation_removed);
+    region.ranges=nullptr;
+    region.count=0;
+    CHECK(ArmSmmu4KLiveAuditContext(&s.context,&region,nullptr,&result)==ArmSmmu4KSuccess);
+    release(s);
+}
+
+/* The kit's own route state is proved once at attach. Its unmap's TLBIVAL goes out as one 64-bit store. */
 static void kitStreams()
 {
     std::memset(peer,0,sizeof peer);
@@ -769,6 +798,7 @@ int main()
     std::printf("PASS: VM with the annibale programmer's sync_after_map: %u checks (one TLBIASID + TLBSYNC per map, none for a "
         "refused map, unmap unchanged, a stuck sync poisons; none without the flag)\n",synced);
     kitStreams();
+    leafWalksAcrossBoundary();
     const unsigned threaded=concurrent();
 #ifdef ADRENO830_MACOS
     std::printf("PASS: VM refusal reasons (UniXNU-piano): %u checks (the aperture, the request, a reserved window, an overlap, table ranges "

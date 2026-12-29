@@ -174,7 +174,8 @@ ArmSmmu4K (github.com/UniXNU/ArmSmmu4K), 3ba92451bd44bb742d11758fbfcd3a446ecad68
 7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f). The revision Adreno830 1a13210 was built and tested against
 (its docs/PROGRESS.md: "ArmSmmu4K 3ba9245"); the local checkout's 83969cd (UniXNU's catalog pin) has a newer, incompatible
 ArmSmmu4KLiveArena (per-page table allocation) and the archive's 4d0d659 lacks ArmSmmu4KLiveMapContextBatchExclusive. Taken from
-GitHub's archive of that commit: the 8 sources and 8 headers, README.md and LICENSE unchanged; the kit's own tests left out.
+GitHub's archive of that commit. ArmSmmu4KLive.c also carries the per-leaf walk optimization from 9fcf406, adapted to the
+fixed table topology. The kit's own tests are left out.
 
 AdrenoPM4 (github.com/UniXNU/AdrenoPM4; local unixnu-research/AdrenoPM4), main 282606b528b2595bc4274ea7490b62b323f35a5f, MIT
 (kits/AdrenoPM4/LICENSE, sha256 199298ccf9aba4cfe9d364199ff19b9d0688b07d83b770b313cf80a6a3924c69): AdrenoPM4.c/.h (the PM4 packet
