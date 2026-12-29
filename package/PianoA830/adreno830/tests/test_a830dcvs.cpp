@@ -110,7 +110,7 @@ static void settle()
 {
     steps(100,0,false);
     CHECK(gDcvs.level()==1 && gDcvs.ceiling()==9);
-    steps(6,100);
+    steps(8,100);
     CHECK(gDcvs.level()==1);
 }
 
@@ -278,30 +278,41 @@ static void testCapReleaseKeepsDemandBound()
     }
 }
 
-/* The work's ask: the level that makes a window's busy share 75 %, of the last six windows the most; a full window asks for twice the
- * clock. */
+/* The work's ask: the level that makes a window's busy share 75 % while a display shows frames (45 % after 70 ms without one), of
+ * the last six windows the most; a full window asks for twice the clock. */
+static void stepShown(uint32_t busy)
+{
+    gDcvs.noteFrame(gEnv.now+WindowNs-1000000,gEnv.now+WindowNs,0,0);
+    step(busy);
+}
+static void stepsShown(unsigned n,uint32_t busy) {for(unsigned i=0;i<n;++i)stepShown(busy);}
+
 static void testWork()
 {
     boot();
     settle();
-    /* 160 MHz at 88 % asks for 187 MHz, 222 at 88 % for 260, and so on to the ACD-off ceiling. */
+    /* Displayed frames keep the 75 % target: 160 MHz at 88 % asks for 187 MHz, 222 at 88 % for 260, and so on to the ACD-off ceiling. */
     const uint8_t expected[]={2,3,5,6,8,9,9};
-    for(uint8_t want:expected) {step(880);CHECK(gDcvs.level()==want);}
+    for(uint8_t want:expected) {stepShown(880);CHECK(gDcvs.level()==want);}
     /* The vote: GX_BW_PERF_VOTE {level, bus | 0xFFFF0000}, sent only on a change. */
     CHECK(gOps.votes.back().first==9 && gOps.votes.back().second==(0xffff0000u|8));
     const size_t votes=gOps.votes.size();
-    steps(5,880);
+    stepsShown(5,880);
     CHECK(gOps.votes.size()==votes && gDcvs.stats().votes==votes);
     /* The work ends: its last window counts for five more, then the light one's ask at once. */
-    steps(5,200);
+    stepsShown(5,200);
     CHECK(gDcvs.level()==9);
-    step(200);
+    stepShown(200);
     CHECK(gDcvs.level()==2);   /* 734 MHz at 20 %: 196 MHz */
+    /* Without a frame on any display for 70 ms, waited work targets 45 % busy: 160 MHz at 88 % asks for 313 MHz (level 3), then 669 MHz (level 9). */
+    boot();settle();
+    const uint8_t alone[]={3,9,9};
+    for(uint8_t want:alone) {step(880);CHECK(gDcvs.level()==want);}
     /* A full window says only that there is more: twice the clock. */
     boot();settle();
-    step(900);
+    stepShown(900);
     CHECK(gDcvs.level()==3);
-    step(1000);
+    stepShown(1000);
     CHECK(gDcvs.level()==9);
     /* Idle: 64 ms without submission and nothing in flight -> the floor at once. */
     steps(10,950);
@@ -1547,7 +1558,8 @@ static void testGpuLoadOnPianoTable()
     bootPiano();
     steps(40,0,false);
     pianothermal::perf::GpuActiveFloor floor;
-    const auto tick=[&](uint32_t busy) {
+    const auto tick=[&](uint32_t busy,bool shown=false) {
+        if(shown)gDcvs.noteFrame(gEnv.now+WindowNs-1000000,gEnv.now+WindowNs,0,0);
         step(busy);
         const uint64_t nowMs=gEnv.now/1000000;
         const auto load=PianoGpuLoad::recent(adreno830_dcvs_load(),nowMs);
@@ -1559,9 +1571,9 @@ static void testGpuLoadOnPianoTable()
     };
     unsigned cpuPins=0,quietMhz=0;
     for(unsigned cycle=0;cycle<2;++cycle) {
-        for(unsigned i=0;i<150;++i) {tick(busyOf(715));cpuPins+=floor.on();}
+        for(unsigned i=0;i<150;++i) {tick(busyOf(715),true);cpuPins+=floor.on();}
         for(unsigned i=0;i<150;++i) {
-            tick(busyOf(198));
+            tick(busyOf(198),true);
             cpuPins+=floor.on();
             if(i>=30) {quietMhz=gDcvs.khz(gDcvs.level())/1000;CHECK(quietMhz==342);}
         }

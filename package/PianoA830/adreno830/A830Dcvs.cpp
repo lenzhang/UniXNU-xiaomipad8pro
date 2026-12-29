@@ -299,20 +299,23 @@ void A830Dcvs::takeFrames()
         const uint32_t hz=frame.period || !ops_.panelHz?0:ops_.panelHz(ops_.context);
         const uint64_t period=hz?NsPerS/hz:frame.period;
         uint64_t since=0,done=0;
-        if(period && ops_.ran && ops_.ran(ops_.context,frame.fence,&since,&done))noteFrame(since,done,frame.due,period);
+        if((!frame.due || period) && ops_.ran && ops_.ran(ops_.context,frame.fence,&since,&done))noteFrame(since,done,frame.due,period);
     }
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
+    governor_.shown(done);
+    if(!due)return;
     __atomic_fetch_add(&stats_.frames,1u,__ATOMIC_RELAXED);
     if(done>due)__atomic_fetch_add(&stats_.lateFrames,1u,__ATOMIC_RELAXED);
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
-    if(since<levelSince_)return;   /* worked on at two clocks */
-    A830_TRACE(kPianoTraceGpuFrame,khz(level_)/1000,done>since?uint32_t((done-since)/1000):0,due>since?uint32_t((due-since)/1000):0);
-    governor_.frame(khz(level_),khz(ceiling()),since,done,due,period);
+    const bool two=since<levelSince_;
+    const uint32_t ran=two?0:khz(level_);
+    if(ran)A830_TRACE(kPianoTraceGpuFrame,ran/1000,done>since?uint32_t((done-since)/1000):0,due>since?uint32_t((due-since)/1000):0);
+    governor_.frame(ran,khz(ceiling()),since,done,due,period);
 }
 
 uint32_t A830Dcvs::boostCap(uint64_t now) const

@@ -82,6 +82,15 @@ static void testDisplayedFrames()
             CHECK(d.fps()>59 && d.fps()<61 && d.mhz()<620 && d.high()==0);
         }
     }
+    {   // A video with a frame of the interface between two of its own, about three times a second.
+        GovernedDesk g;
+        const Desk::Load video={.kcycles=4100,.startMs=2.5,.everyRefresh=2},both={.kcycles=4100,.startMs=2.5};
+        const auto seconds=[&](unsigned n) {for(n*=3;n;--n)g.desk.run(&video,325),g.desk.run(&both,g.desk.period/1e6);};
+        seconds(1);
+        g.desk.count();
+        seconds(5);
+        CHECK(g.desk.fps()>59 && g.desk.mhz()<700 && g.desk.high()<0.15);
+    }
     {   // From a video to an animation: every refresh again at once.
         GovernedDesk g;
         const Desk::Load video={.kcycles=3700,.startMs=4.5,.everyRefresh=2},drag={.kcycles=2700};
@@ -95,6 +104,11 @@ static void testDisplayedFrames()
         const Desk &d=g.settled({.kcycles=4200,.startMs=4.5,.ahead=1});
         CHECK(d.fps()>59 && d.high()==0);
     }
+    {   // An animation begun on a quiet desktop, one frame at a time: a frame that misses its refresh does not make it a video.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=2700,.startMs=4.5,.ahead=1});
+        CHECK(d.fps()>119);
+    }
     {   // One heavy frame among light ones: forgotten after some windows, and the light ones never double on it.
         GovernedDesk g;
         const Desk::Load light={.kcycles=700},heavy={.kcycles=6000};
@@ -105,6 +119,30 @@ static void testDisplayedFrames()
         for(unsigned i=0;i<15;++i) {g.desk.run(&light,10);if(g.dcvs.level()>most)most=g.dcvs.level();}
         CHECK(most>before && g.dcvs.level()==before);
     }
+}
+
+static void testWaitedWork()
+{
+    // A third of a millisecond at the top clock, waited for by a CPU that then needs one for the next piece; nothing was shown yet, or a caret.
+    const Desk::Load caret={.kcycles=300,.everyRefresh=60};
+    for(const bool shown:{false,true}) {
+        GovernedDesk g;
+        if(shown)g.settled(caret);
+        g.desk.waited(330,1,500);
+        g.desk.count();
+        const double rate=g.desk.waited(330,1,3000);
+        CHECK(rate>550 && g.desk.mhz()<600);
+    }
+    // The same share of the time with frames of a display whose deadlines the clock does not follow, 15 a second.
+    A830Governor governor;
+    uint64_t now=1000000000;
+    const auto windows=[&](bool shown) {
+        for(unsigned i=0;i<24;++i,now+=16666667) {if(shown && i%4==0)governor.shown(now);governor.window(now,400000,450);}
+        return governor.khz();
+    };
+    CHECK(windows(true)==240000);
+    CHECK(windows(false)==400000);
+    CHECK(windows(true)==240000);
 }
 
 static void testIdleAndResume()
@@ -454,6 +492,7 @@ int main()
 {
     adreno830_profile_value=A830ProfileAnnibale;
     testDisplayedFrames();
+    testWaitedWork();
     testFirstDrag();
     testVideo();
     testRefreshChange();

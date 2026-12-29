@@ -1,10 +1,10 @@
 # The GPU clock that keeps up with the work and with the frames shown (job slim-clock-1227; first ported by full-clock-1227)
 
 Upstream  yzddmr6/onepluspad-2pro-macos, Copyright (c) 2026 yzddMr6 and contributors
-Tree      8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Tree      8ed68e31 (v1.1.0; originally ported at 8ba1bacd308cd8c9f370867ffa0f331450a854c4)
 
 Piano file                   Upstream path                                              Licence                Taken
-A830Governor.h               drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h         MIT                    verbatim
+A830Governor.h               drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h         MIT                    adapted (pause/khz non-doubling resume)
 A830Dcvs.h, A830Dcvs.cpp     drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.{h,cpp}       MIT                    adapted
 A830Fence.h, A830Fence.cpp   drivers/soc/gpu/Sm8750Gpu/core/GpuScheduler.cpp           MIT                    adapted: ran(), the run of a completion
 tests/GpuDesk.h              drivers/soc/gpu/tests/GpuDesk.h                            BSD-2-Clause-Patent    adapted
@@ -17,6 +17,8 @@ e549584470a97a0d7100e9b2779cfc7a92cb9da8  a video's frames do not hurry the cloc
 83c80ab8e9744316909870f40e8de4b69eb6038a  one display's deadlines set the GPU's clock
 fb8b4f713b2330165fc28669b2daf6ff75fc7105  the interface of the old driver is gone
 0af88f3fde76d6f56577e65a18ea61378c9b9cf6  the run a frame's time is measured in
+3b47a26e7951103e2ed6e8d33bb5f15270974c6d  a video keeps its low clock when the interface draws in between
+c457af4a146a926ff89837d91d87a1f9b753f421  the clock tells work, videos and animations apart
 
 Adapted in A830Dcvs: Piano's fused bin 2 table and its 222 MHz floor under work, the qualification, R3b, annibale and external (Low
 Power, pack, thermal) ceilings above every ask, PianoA830's touch boost, load clock and sysctl counters. Upstream's own ceilings,

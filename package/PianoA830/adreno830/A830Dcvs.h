@@ -222,8 +222,9 @@ public:
     void forceQualificationVote() {__atomic_store_n(&forceVote_,true,__ATOMIC_RELEASE);env_.wake(env_.context);}
     /* A display waits for fence to show a frame at the refresh due (ns), or else a period later; period 0: the panel's. */
     void noteFenceDeadline(uint32_t fence,uint64_t due,uint64_t period=0);
-    /* A frame the display wanted by due, or else a refresh period later: the GPU worked on it from since, when it began to work or
-     * finished the frame before, to done. From the display's thread (piano-gpu-frame). */
+    /* A frame the display wanted by due, or else a refresh period later (due 0: of a display whose deadlines the clock does not
+     * follow): the GPU worked on it from since, when it began to work or finished the frame before, to done. From the display's thread
+     * (piano-gpu-frame). */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
@@ -380,7 +381,8 @@ extern "C" {
 /* All are interrupt-safe and do nothing before S10. */
 /* A830Dcvs::noteFenceDeadline: the display's "piano-gpu-fence-deadline", in A830PowerEnv::nowNs's time. */
 void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns,uint64_t period_ns=0);
-/* A830Dcvs::noteFrame: the display's "piano-gpu-frame" ("PianoGpuFrame.h"), in A830PowerEnv::nowNs's time. */
+/* A830Dcvs::noteFrame: the display's "piano-gpu-frame" ("PianoGpuFrame.h"), in A830PowerEnv::nowNs's time; due 0: of a display whose
+ * deadlines the clock does not follow. From one thread at a time, any, except calls with due 0. */
 void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
 /* piano-gpu-boost (PianoGpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */

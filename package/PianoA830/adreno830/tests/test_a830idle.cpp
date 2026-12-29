@@ -144,7 +144,14 @@ static void testDcvsFloor()
     CHECK(above==100);
     boot(config);
     step(0,true);step(0,true);
-    for(int i=0;i<200;++i) {step(640,true);CHECK(gDcvs.level()==1);}
+    for(int i=0;i<200;++i) {
+        gDcvs.noteFrame(gEnv.now+WindowNs-1000000,gEnv.now+WindowNs,0,0);
+        step(640,true);
+        CHECK(gDcvs.level()==1);
+    }
+    /* Without display frames for 70 ms, the same 64 % busy work targets 45 % (BusyAlone) and leaves the floor. */
+    for(int i=0;i<6;++i)step(640,true);
+    CHECK(gDcvs.level()>1);
 }
 
 static void testIdleHook()
