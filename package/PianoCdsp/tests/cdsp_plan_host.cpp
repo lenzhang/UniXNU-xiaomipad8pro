@@ -1034,6 +1034,116 @@ static void gic_worst_case()
     }
 }
 
+// The active-session DDR bandwidth vote (Linux SM8750 CDSP interconnect: MC0 peak + ACV, 45/48/55 C thermal latch).
+static void ddr_vote()
+{
+    uint32_t unit = 0; uint16_t width = 0; uint8_t vcd = 0xff;
+    const uint8_t aux[8] = {0x40, 0x42, 0x0f, 0x00, 0x10, 0x00, 0x02, 0x00};   // unit 1000000, width 16, vcd 2
+    CHECK_EQ(piano_cdsp_bcm_aux(aux, sizeof aux, &unit, &width, &vcd), 0);
+    CHECK_EQ(unit, 1000000u); CHECK_EQ(width, 16); CHECK_EQ(vcd, 2);
+    CHECK_EQ(piano_cdsp_bcm_aux(aux, 7, &unit, &width, &vcd), -1);
+    CHECK_EQ(piano_cdsp_bcm_aux(nullptr, 8, &unit, &width, &vcd), -1);
+    CHECK_EQ(piano_cdsp_bcm_aux(aux, 8, nullptr, &width, &vcd), -1);
+    // Linux bcm_aggregate's field: x = avg*width/(buswidth*channels)*1000/unit, y = peak*width/buswidth*1000/unit.
+    CHECK_EQ(piano_cdsp_ddr_field(0, 4, 1000000, 4), 0);
+    CHECK_EQ(piano_cdsp_ddr_field(1, 4, 1000000, 4), 1);
+    CHECK_EQ(piano_cdsp_ddr_field(2136718, 16, 4800000, 4), 1780);   // 2136718*16/4*1000/4800000 = 1780.59
+    CHECK_EQ(piano_cdsp_ddr_field(UINT32_MAX, 4, 1000000, 4), 0x3fff);
+    CHECK_EQ(piano_cdsp_ddr_field(1000000, 0, 1000000, 4), 0);
+    CHECK_EQ(piano_cdsp_ddr_field(1000000, 4, 0, 4), 0);
+    // 45/48/55 C bands with hysteresis; an invalid reading holds the latch.
+    int hot = 0;
+    hot = piano_cdsp_ddr_hot(hot, 44000, 1); CHECK_EQ(hot, 0);
+    hot = piano_cdsp_ddr_hot(hot, 45000, 1); CHECK_EQ(hot, 0);
+    hot = piano_cdsp_ddr_hot(hot, 47999, 1); CHECK_EQ(hot, 0);
+    hot = piano_cdsp_ddr_hot(hot, 48000, 1); CHECK_EQ(hot, 1);
+    hot = piano_cdsp_ddr_hot(hot, 45000, 1); CHECK_EQ(hot, 1);
+    hot = piano_cdsp_ddr_hot(hot, 44999, 1); CHECK_EQ(hot, 0);
+    hot = piano_cdsp_ddr_hot(hot, 55000, 1); CHECK_EQ(hot, 1);
+    hot = piano_cdsp_ddr_hot(hot, -32768, 0); CHECK_EQ(hot, 1);
+    hot = piano_cdsp_ddr_hot(hot, 20000, 1); CHECK_EQ(hot, 0);
+    hot = piano_cdsp_ddr_hot(hot, 56000, 0); CHECK_EQ(hot, 0);
+    // Wanted: a session open, not suspended, cool.
+    CHECK(!piano_cdsp_ddr_wanted(0, 0, 0));
+    CHECK(piano_cdsp_ddr_wanted(1, 0, 0));
+    CHECK(piano_cdsp_ddr_wanted(3, 0, 0));
+    CHECK(!piano_cdsp_ddr_wanted(1, 1, 0));
+    CHECK(!piano_cdsp_ddr_wanted(1, 0, 1));
+    CHECK_EQ(piano_cdsp_ddr_wanted(1, 0, 0), 1);
+
+    PianoCdspDdrBcms b = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
+    PianoCdspDdrWords w = {};
+    // Active from no base: MC0 x=0 y=peak (0x3fff), ACV enable 1; equal VCDs commit the second (ACV).
+    CHECK_EQ(piano_cdsp_ddr_active_words(&b, 0, 0, 0, &w), 0);
+    CHECK_EQ(w.count, 2); CHECK_EQ(w.wait_mask, 2);
+    CHECK_EQ(w.cmd[0].addr, 0x50004); CHECK_EQ(w.cmd[0].data, 0x20003fffu);
+    CHECK_EQ(w.cmd[1].addr, 0x50000); CHECK_EQ(w.cmd[1].data, 0x60000001u);
+    // Merged with a standing host vote (x 10, y 200): x kept, peak max, ACV stays on.
+    CHECK_EQ(piano_cdsp_ddr_active_words(&b, 1, 0x200280c8u, 0x20000001u, &w), 0);
+    CHECK_EQ(w.cmd[0].addr, 0x50004); CHECK_EQ(w.cmd[0].data, 0x2002bfffu);
+    CHECK_EQ(w.cmd[1].addr, 0x50000); CHECK_EQ(w.cmd[1].data, 0x60000001u);
+    // VCD order: ACV (vcd 1) before MC0 (vcd 2), the last of each VCD commits.
+    PianoCdspDdrBcms ordered = b; ordered.mc0_vcd = 2; ordered.acv_vcd = 1;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&ordered, 1, 0x200280c8u, 0x20000001u, &w), 0);
+    CHECK_EQ(w.cmd[0].addr, 0x50000); CHECK_EQ(w.cmd[0].data, 0x60000001u);
+    CHECK_EQ(w.cmd[1].addr, 0x50004); CHECK_EQ(w.cmd[1].data, 0x6002bfffu);
+    CHECK_EQ(w.wait_mask, 3);
+    // Release restores the base (commit bits recomputed); no base releases both fields to 0 (valid clear).
+    CHECK_EQ(piano_cdsp_ddr_release_words(&b, 1, 0x200280c8u, 0x20000001u, &w), 0);
+    CHECK_EQ(w.count, 2); CHECK_EQ(w.wait_mask, 2);
+    CHECK_EQ(w.cmd[0].addr, 0x50004); CHECK_EQ(w.cmd[0].data, 0x200280c8u);
+    CHECK_EQ(w.cmd[1].addr, 0x50000); CHECK_EQ(w.cmd[1].data, 0x60000001u);
+    CHECK_EQ(piano_cdsp_ddr_release_words(&b, 0, 0, 0, &w), 0);
+    CHECK_EQ(w.cmd[0].data, 0x00000000u); CHECK_EQ(w.cmd[1].data, 0x40000000u);
+    // Bad BCM records.
+    PianoCdspDdrBcms bad = b; bad.valid = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, 0, 0, 0, &w), -1);
+    bad = b; bad.mc0_addr = 0;
+    CHECK_EQ(piano_cdsp_ddr_release_words(&bad, 0, 0, 0, &w), -1);
+    bad = b; bad.mc0_width = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, 0, 0, 0, &w), -1);
+    CHECK_EQ(piano_cdsp_ddr_active_words(nullptr, 0, 0, 0, &w), -1);
+
+    // Open/close/idle/suspend symmetry, retries after a failed send, heat drop and cool recovery.
+    int installed = 0;
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 0, 0, 0), (int)PIANO_CDSP_DDR_NOTHING);
+    int action = piano_cdsp_ddr_action(installed, 1, 0, 0);
+    CHECK_EQ(action, (int)PIANO_CDSP_DDR_APPLY);
+    installed = piano_cdsp_ddr_commit(installed, action, 0);          // a failed send is tried again
+    CHECK_EQ(installed, 0);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 1, 0, 0), (int)PIANO_CDSP_DDR_APPLY);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_APPLY, 1);
+    CHECK_EQ(installed, 1);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 2, 0, 0), (int)PIANO_CDSP_DDR_NOTHING);   // a second session: no re-vote
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 1, 0, 0), (int)PIANO_CDSP_DDR_NOTHING);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 0, 0, 0), (int)PIANO_CDSP_DDR_RELEASE);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_RELEASE, 0);             // failed release retries
+    CHECK_EQ(installed, 1);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_RELEASE, 1);
+    CHECK_EQ(installed, 0);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 0, 0, 0), (int)PIANO_CDSP_DDR_NOTHING);
+    // Suspend releases with sessions still open; a later session applies again.
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_APPLY, 1);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 3, 1, 0), (int)PIANO_CDSP_DDR_RELEASE);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_RELEASE, 1);
+    CHECK_EQ(installed, 0);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 3, 0, 0), (int)PIANO_CDSP_DDR_APPLY);
+    // Heat drops the vote and cooling brings it back.
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_APPLY, 1);
+    hot = piano_cdsp_ddr_hot(0, 48500, 1);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 3, 0, hot), (int)PIANO_CDSP_DDR_RELEASE);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_RELEASE, 1);
+    CHECK_EQ(installed, 0);
+    hot = piano_cdsp_ddr_hot(hot, 44000, 1);
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 3, 0, hot), (int)PIANO_CDSP_DDR_APPLY);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_APPLY, 1);
+    // Suspend while hot and installed still releases.
+    CHECK_EQ(piano_cdsp_ddr_action(installed, 3, 1, 1), (int)PIANO_CDSP_DDR_RELEASE);
+    installed = piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_RELEASE, 1);
+    CHECK_EQ(installed, 0);
+    CHECK_EQ(piano_cdsp_ddr_commit(installed, PIANO_CDSP_DDR_NOTHING, 1), 0);
+}
+
 static void gic_start_source()
 {
     std::string path = __FILE__;
@@ -1091,6 +1201,7 @@ int main()
     gic_worst_case();
     gic_start_source();
     already_running_guard();
+    ddr_vote();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

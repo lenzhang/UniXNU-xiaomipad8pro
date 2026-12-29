@@ -241,6 +241,54 @@ size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *lin
 size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGicLine *line,
                                       const PianoCdspGicSnapshot *s);
 
+/* ---- the active-session DDR bandwidth vote (Linux SM8750 CDSP interconnect) ----
+ * Linux's remoteproc q6v5 votes icc_set_bw(path, 0, UINT_MAX) while the remoteproc session is active and (0, 0) when it
+ * ends. On sm8750 the CDSP's path nsp_noc MASTER_CDSP_PROC -> mc_virt SLAVE_EBI1 includes two BCMs MC0 (mc_virt's
+ * DDR bandwidth: X average, Y peak) and ACV (its enable mask BIT(0)); the nsp_noc CO0 mask stays as before. The DDR
+ * vote is added while a compute session (a FastRPC GLINK channel) is open and the device is not suspended or hot, is
+ * merged with the standing host vote (x = base x + our 0; y = max(base y, peak)) and its base is restored on close,
+ * idle, suspend or heat. The thermal latch follows the 45/48/55 C bands: hot at >= 48 C, clear strictly below 45 C. */
+#define PIANO_CDSP_DDR_MC_NAME "MC0"
+#define PIANO_CDSP_DDR_ACV_NAME "ACV"
+#define PIANO_CDSP_DDR_PEAK_KBPS UINT32_MAX   /* Linux q6v5's peak UINT_MAX; the MC0 field clamps to 0x3fff */
+#define PIANO_CDSP_DDR_MC_BUSWIDTH 4u         /* ebi's buswidth in Linux sm8750.c (bcm_aggregate) */
+#define PIANO_CDSP_DDR_VOTE_MASK 0x3fffu
+#define PIANO_CDSP_THERMAL_WARM_MC 45000
+#define PIANO_CDSP_THERMAL_HOT_MC 48000
+#define PIANO_CDSP_THERMAL_CRIT_MC 55000
+typedef struct {
+    uint32_t mc0_addr, acv_addr;
+    uint32_t mc0_unit, mc0_vcd, acv_vcd;
+    uint16_t mc0_width;
+    uint8_t valid;
+} PianoCdspDdrBcms;
+typedef struct { uint32_t addr, data; } PianoCdspDdrCmd;
+typedef struct {
+    PianoCdspDdrCmd cmd[2];
+    uint32_t count, wait_mask;
+} PianoCdspDdrWords;
+/* One BCM aux record of cmd-db: le32 unit, le16 width, u8 vcd, u8 reserved (>= 8 bytes). 0 or -1. */
+int piano_cdsp_bcm_aux(const uint8_t *aux, uint32_t len, uint32_t *unit, uint16_t *width, uint8_t *vcd);
+/* Linux bcm_aggregate's field: floor(kbps * width / buswidth * 1000 / unit), clamped to [1, 0x3fff] (0 for 0). */
+uint32_t piano_cdsp_ddr_field(uint32_t kbps, uint16_t width, uint32_t unit, uint32_t buswidth);
+/* Thermal hysteresis: hot at >= 48 C (55 C critical included), clear strictly below 45 C, an invalid reading holds. */
+int piano_cdsp_ddr_hot(int hot, int32_t milli_c, int valid);
+/* 1 while a compute session is open, not suspended and not hot. */
+int piano_cdsp_ddr_wanted(uint32_t sessions, int suspended, int hot);
+/* Active words from the standing base (base_valid: the two base words were read; else start from 0 with ACV on):
+ * MC0 x = base x, y = max(base y, peak field); ACV enable BIT(0). VCD order and commits follow bcm-voter.c. */
+int piano_cdsp_ddr_active_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
+                                PianoCdspDdrWords *out);
+/* Release words: the base restored when valid (commit bits recomputed), else both BCMs released to 0 (valid clear,
+ * x = y = 0). */
+int piano_cdsp_ddr_release_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
+                                 PianoCdspDdrWords *out);
+/* Vote state machine: 1 send active words, 2 send release words, 0 nothing. */
+enum { PIANO_CDSP_DDR_NOTHING = 0, PIANO_CDSP_DDR_APPLY = 1, PIANO_CDSP_DDR_RELEASE = 2 };
+int piano_cdsp_ddr_action(int installed, uint32_t sessions, int suspended, int hot);
+/* installed after an action's send: ok keeps it as the action asked, a failure leaves it for retry. */
+int piano_cdsp_ddr_commit(int installed, int action, int ok);
+
 #ifdef __cplusplus
 }
 #endif

@@ -456,3 +456,102 @@ size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGic
 {
     return gic_format(buf, size, line, s, 1);
 }
+
+/* ---- the active-session DDR vote (PianoCdspPlan.h) ---- */
+int piano_cdsp_bcm_aux(const uint8_t *aux, uint32_t len, uint32_t *unit, uint16_t *width, uint8_t *vcd)
+{
+    if (!aux || len < 8 || !unit || !width || !vcd) return -1;
+    *unit = (uint32_t)aux[0] | (uint32_t)aux[1] << 8 | (uint32_t)aux[2] << 16 | (uint32_t)aux[3] << 24;
+    *width = (uint16_t)((uint32_t)aux[4] | (uint32_t)aux[5] << 8);
+    *vcd = aux[6];
+    return 0;
+}
+
+static uint64_t ddr_divide(uint64_t value, uint32_t divisor)
+{
+    return value && value < divisor ? 1 : value / divisor;
+}
+
+uint32_t piano_cdsp_ddr_field(uint32_t kbps, uint16_t width, uint32_t unit, uint32_t buswidth)
+{
+    if (!kbps || !width || !unit || !buswidth) return 0;
+    const uint64_t peak = ddr_divide((uint64_t)kbps * width, buswidth);
+    const uint64_t vote = ddr_divide(peak * 1000, unit);
+    return vote > PIANO_CDSP_DDR_VOTE_MASK ? PIANO_CDSP_DDR_VOTE_MASK : (uint32_t)vote;
+}
+
+int piano_cdsp_ddr_hot(int hot, int32_t milli_c, int valid)
+{
+    if (!valid) return hot != 0;
+    if (milli_c >= PIANO_CDSP_THERMAL_HOT_MC) return 1;
+    if (milli_c < PIANO_CDSP_THERMAL_WARM_MC) return 0;
+    return hot != 0;
+}
+
+int piano_cdsp_ddr_wanted(uint32_t sessions, int suspended, int hot)
+{
+    return sessions > 0 && !suspended && !hot;
+}
+
+/* Two BCM commands in Linux bcm-voter.c's order (ascending VCD, stable for equal VCDs) with a commit on the last of
+ * each VCD run. raw[0] is MC0's valid/x/y bits, raw[1] ACV's (without the commit bit). */
+static int ddr_words(const PianoCdspDdrBcms *b, const uint32_t raw[2], PianoCdspDdrWords *out)
+{
+    if (!b || !b->valid || !b->mc0_addr || !b->acv_addr || !out) return -1;
+    const uint32_t addr[2] = {b->mc0_addr, b->acv_addr};
+    const uint32_t vcd[2] = {b->mc0_vcd, b->acv_vcd};
+    const int first = vcd[0] <= vcd[1] ? 0 : 1, second = 1 - first;
+    const int order[2] = {first, second};
+    out->count = 2;
+    out->wait_mask = 0;
+    for (unsigned pos = 0; pos < 2; ++pos) {
+        const int i = order[pos];
+        const int commit = pos + 1 == 2 || vcd[order[pos]] != vcd[order[pos + 1]];
+        out->cmd[pos].addr = addr[i];
+        out->cmd[pos].data = (commit ? 1u << 30 : 0) | (raw[i] & 0x3fffffffu);
+        if (commit) out->wait_mask |= 1u << pos;
+    }
+    return 0;
+}
+
+int piano_cdsp_ddr_active_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
+                                PianoCdspDdrWords *out)
+{
+    if (!b || !b->mc0_unit || !b->mc0_width) return -1;
+    const uint32_t peak = piano_cdsp_ddr_field(PIANO_CDSP_DDR_PEAK_KBPS, b->mc0_width, b->mc0_unit,
+                                               PIANO_CDSP_DDR_MC_BUSWIDTH);
+    const uint32_t mask = PIANO_CDSP_DDR_VOTE_MASK;
+    const uint32_t mx = base_valid ? (base_mc0 >> 14) & mask : 0;
+    const uint32_t my = base_valid ? base_mc0 & mask : 0;
+    const uint32_t acv_y = base_valid ? ((base_acv & mask) | 1u) : 1u;   /* ACV enable_mask BIT(0) */
+    const uint32_t raw[2] = {
+        (1u << 29) | (mx & mask) << 14 | (my > peak ? my : peak),
+        (1u << 29) | (acv_y & mask),
+    };
+    return ddr_words(b, raw, out);
+}
+
+int piano_cdsp_ddr_release_words(const PianoCdspDdrBcms *b, int base_valid, uint32_t base_mc0, uint32_t base_acv,
+                                 PianoCdspDdrWords *out)
+{
+    const uint32_t raw[2] = {
+        base_valid ? (base_mc0 & 0x3fffffffu) : 0,
+        base_valid ? (base_acv & 0x3fffffffu) : 0,
+    };
+    return ddr_words(b, raw, out);
+}
+
+int piano_cdsp_ddr_action(int installed, uint32_t sessions, int suspended, int hot)
+{
+    const int want = piano_cdsp_ddr_wanted(sessions, suspended, hot);
+    if (want && !installed) return PIANO_CDSP_DDR_APPLY;
+    if (!want && installed) return PIANO_CDSP_DDR_RELEASE;
+    return PIANO_CDSP_DDR_NOTHING;
+}
+
+int piano_cdsp_ddr_commit(int installed, int action, int ok)
+{
+    if (action == PIANO_CDSP_DDR_APPLY) return ok ? 1 : installed;
+    if (action == PIANO_CDSP_DDR_RELEASE) return ok ? 0 : installed;
+    return installed;
+}
