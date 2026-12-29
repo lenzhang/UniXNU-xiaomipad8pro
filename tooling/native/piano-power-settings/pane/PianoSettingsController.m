@@ -113,7 +113,16 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color)
   [root addArrangedSubview:restartBox];
   _bootStatus = label(@"正在读取启动标志…", [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
   [root addArrangedSubview:_bootStatus];
-  root.frame = NSMakeRect(0, 0, 560, 760);
+  [root setCustomSpacing:18 afterView:_bootStatus];
+  [root addArrangedSubview:label(@"UniXNU-xiaomipad8pro · Copyright © 2026 lenzhang & contributors",
+                                 [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor)];
+  NSButton *repoLink = [NSButton buttonWithTitle:@"GitHub: github.com/lenzhang/UniXNU-xiaomipad8pro"
+                                          target:self action:@selector(openProjectGitHub:)];
+  repoLink.bordered = NO;
+  repoLink.contentTintColor = NSColor.linkColor;
+  repoLink.font = [NSFont systemFontOfSize:11];
+  [root addArrangedSubview:repoLink];
+  root.frame = NSMakeRect(0, 0, 560, 820);
   _view = root;
   return root;
 }
@@ -179,6 +188,12 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color)
 {
   (void)sender;
   [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"]];
+}
+
+- (void)openProjectGitHub:(id)sender
+{
+  (void)sender;
+  [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/lenzhang/UniXNU-xiaomipad8pro"]];
 }
 
 // A "Restart into" choice: confirm (a modal in System Settings; the host tests auto-confirm), write the boot-flag request through the

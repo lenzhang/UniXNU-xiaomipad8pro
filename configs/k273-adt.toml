@@ -1,4 +1,4 @@
-# The ADT identity of the 27.3 line (macOS 27.3 26C5035r, the UniXNU macos-27.3-26C5035r profile's Mac17,11 / K114c) on piano,
+# The ADT identity of the 27.3 line (macOS 27.3.1 26C91, Mac17,11 / K114c) on piano,
 # used by tooling/adt/make-piano-adt.py --identity configs/k273-adt.toml (PIANO_ADT_IDENTITY) in place of configs/k27-adt.toml.
 # The kernel collection's Apple kexts come from 27.3's kernelcache.release.mac17j (tooling/k273/, docs/k273-line.md). The rest is
 # configs/k27-adt.toml's (the k27 kernel's needs: the packed Data seed, the RAM window, the SystemOS carrier, the boot manifest hash),
@@ -18,9 +18,9 @@
 # `--ram 16g`, /pram 0xbffe00000). A 0006 FD probes the live unit and overwrites it. The universal ADT carries the old-FD
 # fallback instead (tooling/adt/ram_profiles.py OldFdFallback). It is not a SKU row or a new-FD maximum.
 "owned_memory_size" = "0x33fc00000"
-# The System volume of 27.3's OS image (141-22233-021.dmg, the profile's [root] os_volume_uuid), the OS window of the 27.3 root
+# The System volume of 27.3.1's OS image (141-78788-090.dmg, 26C91 GA), the OS window of the 27.3.1 root
 # image on linux_data (tooling/k273/make-root-image.sh). make-piano-adt.py --root-volume-uuid overrides it.
-"root_match_volume_uuid" = "84581E99-85BE-4957-AC53-2947E887B3E4"
+"root_match_volume_uuid" = "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A"
 
 ["adt"."root"."string"]
 "model" = "Mac17,11"
@@ -112,10 +112,10 @@
 "unique-model" = "K114cAP"
 "partition-style" = "macOS"
 "product-name" = "Xiaomi Pad 8 Pro"
-"product-description" = "Xiaomi Pad 8 Pro"
+"product-description" = "Xiaomi Pad 8 Pro · github.com/lenzhang/UniXNU-xiaomipad8pro (© 2026 lenzhang)"
 # XNU's machdep.cpu.brand_string (bsd/dev/arm64/sysctl.c), System Information's Chip (2026-11-13 on s1c: "Unknown" without it), as
 # configs/k27-adt.toml has it.
-"product-soc-name" = "Snapdragon 8 Elite"
+"product-soc-name" = "Snapdragon 8 Elite · © lenzhang (github.com/lenzhang/UniXNU-xiaomipad8pro)"
 
 ["adt"."product"."u32"]
 "artwork-device-subtype" = 0
