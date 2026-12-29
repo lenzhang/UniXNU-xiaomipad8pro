@@ -107,6 +107,8 @@ class Substeps(unittest.TestCase):
         import io
         import subprocess
         import tarfile
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
         from test_boot_image import v4
 
         blob = b'remote-dxe-driver-module'

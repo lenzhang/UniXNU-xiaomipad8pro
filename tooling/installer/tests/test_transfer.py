@@ -658,11 +658,25 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
         self.assertFalse(dest2.exists())
         self.assertFalse(dest2.with_name(dest2.name + '.part').exists())
 
-    def test_mirrors_disabled_with_proxy_or_without_sha256_or_on_404_or_interrupt(self):
+    def test_mirrors_fallback_when_proxy_broken_and_disabled_without_sha256_or_on_404_or_interrupt(self):
         url = 'https://github.com/org/repo/releases/download/v1.1.0/piano-prebuilt-setup.tar.zst'
-        # 1) Proxy configured -> only direct URL via user's proxy.
-        with mock.patch.dict(os.environ, {'https_proxy': 'http://127.0.0.1:7890'}):
-            self.assertEqual(transfer.mirror_urls(url, allow_mirrors=True), [url])
+        # 1) Proxy configured -> origin is tried via proxy first, and if proxy is broken, falls back directly (bypassing dead proxy) to domestic mirrors!
+        with mock.patch.dict(os.environ, {'https_proxy': 'http://127.0.0.1:9'}):
+            self.assertEqual(transfer.mirror_urls(url, allow_mirrors=True),
+                             [url, *(f'{p.rstrip("/")}/{url}' for p in transfer.GITHUB_MIRRORS)])
+            direct_calls = []
+
+            class FakeDirectOpener:
+                def open(self_inner, req, timeout=120):
+                    direct_calls.append(req.full_url)
+                    return self._reply(self.content)
+
+            with mock.patch.object(urllib.request, 'urlopen', side_effect=ConnectionRefusedError('dead proxy')), \
+                    mock.patch.object(urllib.request, 'build_opener', return_value=FakeDirectOpener()):
+                out = transfer.get(url, self.dir / 'from-mirror-after-dead-proxy.tar.zst',
+                                   transfer.Progress(None, 'download', len(self.content)), self.sha256)
+            self.assertEqual(out.read_bytes(), self.content)
+            self.assertEqual(direct_calls, [f'{transfer.GITHUB_MIRRORS[0]}/{url}'])
         # 2) Unpinned download (no sha256) -> never routed through third-party mirrors.
         self.assertEqual(transfer.mirror_urls(url, allow_mirrors=False), [url])
         # 3) Direct 404 Not Found -> fails immediately without asking mirrors.

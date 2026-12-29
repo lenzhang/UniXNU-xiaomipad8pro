@@ -122,10 +122,11 @@ def _has_proxy():
 
 
 def mirror_urls(url, allow_mirrors=False):
-    """Candidate URLs for URL: direct origin first, followed by zero-proxy GitHub accelerator mirrors ONLY when the
-    caller enforces cryptographic SHA-256 / self-image verification on the downloaded payload."""
+    """Candidate URLs for URL: origin first (via session proxy if configured), followed by built-in domestic GitHub
+    accelerator mirrors (connected directly, bypassing any broken proxy) ONLY when the caller enforces cryptographic
+    SHA-256 / self-image verification on the downloaded payload."""
     text = str(url)
-    if not allow_mirrors or _has_proxy() or not text.startswith(GITHUB_PREFIXES):
+    if not allow_mirrors or not text.startswith(GITHUB_PREFIXES):
         return [text]
     return [text, *(f'{prefix.rstrip("/")}/{text}' for prefix in GITHUB_MIRRORS)]
 
@@ -283,10 +284,11 @@ def usb_cached_file(filename, destination, progress, check):
 class Piece(threading.Thread):
     """URL's bytes from START, over a connection of its own. What a lost connection brought is kept."""
 
-    def __init__(self, url, start, fast_probe=False):
+    def __init__(self, url, start, fast_probe=False, bypass_proxy=False):
         super().__init__(daemon=True)
         self.url, self.first = str(url), start
         self.fast_probe = fast_probe
+        self.bypass_proxy = bypass_proxy
         self.stopped = False
         self.data, self.error = bytearray(), None
         self.end = self.size = None   # of this piece and of the file, once the server has answered
@@ -297,8 +299,10 @@ class Piece(threading.Thread):
             return
         at = self.first + len(self.data)
         request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
+        open_url = (urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                    if self.bypass_proxy else urllib.request.urlopen)
         try:
-            stream = urllib.request.urlopen(request, timeout=timeout)
+            stream = open_url(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             if error.code != 416:
                 raise
@@ -350,10 +354,10 @@ class Piece(threading.Thread):
                     return
 
 
-def _download_stream(candidate, destination, part, progress, told, fast_probe):
+def _download_stream(candidate, destination, part, progress, told, fast_probe, bypass_proxy=False):
     """Stream CANDIDATE into PART from PART's current byte length, advancing PROGRESS monotonically beyond TOLD."""
     done = part.stat().st_size if part.is_file() else 0   # DONE: what the part holds
-    pieces = [Piece(candidate, done, fast_probe=fast_probe)]
+    pieces = [Piece(candidate, done, fast_probe=fast_probe, bypass_proxy=bypass_proxy)]
     try:
         with open(part, 'ab', buffering=0) as out:
             while pieces:
@@ -373,7 +377,7 @@ def _download_stream(candidate, destination, part, progress, told, fast_probe):
                     raise InterruptedError('download interrupted')
                 told = max(told, arrived)
                 while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
-                    pieces.append(Piece(candidate, last.end, fast_probe=False))
+                    pieces.append(Piece(candidate, last.end, fast_probe=False, bypass_proxy=bypass_proxy))
                 if waiting:
                     continue
                 if error := first.error:
@@ -405,7 +409,8 @@ def download(url, destination, progress, check):
         candidate = candidates[index]
         has_fallback = index + 1 < len(candidates)
         try:
-            told = _download_stream(candidate, destination, part, progress, told, fast_probe=has_fallback)
+            told = _download_stream(candidate, destination, part, progress, told, fast_probe=has_fallback,
+                                    bypass_proxy=(index > 0 and _has_proxy()))
         except InterruptedError:
             raise
         except OSError as error:
