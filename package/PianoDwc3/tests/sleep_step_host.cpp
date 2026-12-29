@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Wake cancellation test adapted from usb_sleep_ask_host.cpp, see UPSTREAM.hardening-1228.
 // A system sleep on the USB thread's own code: test_sleep_step.py takes sleepStep() and sleepRestore() of PianoDwc3.cpp as they are, and
 // this file gives them the clock controller as registers and records what is done in which order.
 #include "Dwc3Regs.h"
@@ -44,10 +45,10 @@ template <class T> void wr32(T *p, uint32_t v)
 }
 static void dsb() {}
 static void IODelay(unsigned) {}
-static int *gSleepLock;
-static void IOLockLock(int *) {}
-static void IOLockUnlock(int *) {}
-static void IOLockWakeup(int *, uint32_t *, bool) {}
+static int lockStorage, *gSleepLock = &lockStorage;
+static void IOLockLock(int *l) { CHECK(!*l); *l = 1; }
+static void IOLockUnlock(int *l) { CHECK(*l); *l = 0; }
+static void IOLockWakeup(int *l, void *, bool) { CHECK(*l); }
 static struct { void note(const char *, ...) {} } gHal;
 static struct { uint32_t coldSteps = 1, smmu = 2, wedgeSim = 0; } gArgs;
 static UsbSleep gSleep;
@@ -98,6 +99,23 @@ static bool takeover(bool coldStart, bool prepared, bool restored)
 
 #include "step.inc"
 
+using IOReturn = int;
+struct IOService;
+struct PianoDwc3 { IOReturn setPowerState(unsigned long, IOService *); };
+namespace pianopower {
+enum { kOff, kOn, kAckNow };
+static void cancelSystemSleep(const char *, const char *) {}
+}
+enum { kMillisecondScale, THREAD_UNINT, THREAD_TIMED_OUT };
+static bool gRunning = true;
+static void coreInterrupt() {}
+static struct { void quiesce(void (*)()) {} } gCompletionLine;
+static void note(const char *, ...) {}
+static void usbKick() {}
+static void clock_interval_to_deadline(unsigned, int, uint64_t *) {}
+static int IOLockSleepDeadline(int *l, void *, uint64_t, int) { CHECK(*l); return THREAD_TIMED_OUT; }
+#include "power.inc"
+
 static void reset()
 {
   using namespace pianohw;
@@ -124,7 +142,16 @@ using Order = std::vector<std::string>;
 int main()
 {
   reset();
+  PianoDwc3 usb;
+  usb.setPowerState(pianopower::kOff, nullptr);   // worker still busy when the wait expires
+  CHECK(gSleepAsk == kAskOff && gSleepDone != gSleepSeq);
+  usb.setPowerState(pianopower::kOn, nullptr);
+  CHECK(gSleepAsk == kAskNone && gSleepDone == gSleepSeq && !lockStorage);
   CHECK(sleepStep() && did == Order{"awake"});
+  CHECK(!ask(kAskOff));   // a claimed off still needs the full restore
+  usb.setPowerState(pianopower::kOn, nullptr);
+  CHECK(gSleepAsk == kAskOn && sleepStep() && glueClocked());
+  reset();
   for (unsigned n = 1; n <= 2; ++n) {
     did.assign(1, "awake");
     CHECK(!ask(kAskOff) && gSleepDone == gSleepSeq && gSleepGated);
