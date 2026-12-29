@@ -246,6 +246,9 @@ struct Board {
   std::vector<uint32_t> aupFifo;   // the write master's latched addresses (address >> 8)
   bool rupPending = false;
   uint64_t nextFrameAt = 0;
+  struct PllTrace {
+    unsigned writes = 0, clears = 0;
+  } clocks[4]; // MCLK, CAMCC PLL0, TFE0 and TFE1
   unsigned framesWritten = 0, framesDropped = 0, smmuFaults = 0, allocs = 0, frees = 0, cleans = 0, invalidates = 0;
   unsigned rgb[8][4];              // the colour bars: each band's value per Bayer position (10 bits)
   // The scene: 0 the flat grey 300 + position (exposure and gain ignored); else a lit scene whose value above the black level (64)
@@ -253,9 +256,28 @@ struct Board {
   uint64_t scene[2] = {0, 0};      // rear, front
   uint64_t sceneEg[2] = {0, 0};    // exposure x gain / 1x as latched for the frame being written
   unsigned sceneEgSet[2] = {0, 0};
+  bool rejectLiveControl = false;
   bool sceneBlack = false;         // no light at all: the black level whatever the controls
   unsigned highlightColumns = 0;  // optional bright patch on the left, under the same controls
   uint64_t highlightScene = 0;
+  unsigned mains = 0, latchedLines = 0;
+  double modulation = 0;
+  // Independently integrate a full-amplitude sinusoid over the previous frame's shutter.
+  // The starting phase advances across the sensor rows and with simulated time.
+  void latchLamp(bool rear)
+  {
+    if (!mains) return;
+    const auto &regs = rear ? rearSlave.reg : frontSlave.reg;
+    const uint32_t e = rear ? (regs.at(0x0202) << 8 | regs.at(0x0203))
+                            : (regs.at(0x3500) << 16 | regs.at(0x3501) << 8 | regs.at(0x3502));
+    const double cycles = (latchedLines ? latchedLines : e) * double(kFrameUs) * 2 * mains / (1e6 * (rear ? 4288 : 2820));
+    modulation = std::sin(M_PI * cycles) / (M_PI * cycles);
+    latchedLines = e;
+  }
+  double light(bool rear, unsigned row) const
+  {
+    return 1 + modulation * std::cos(4 * M_PI * mains * (now + double(row) * kFrameUs / (rear ? 4288 : 2820)) / 1e6);
+  }
   uint64_t controlsEg(bool rear) const
   {
     const Slave &s = rear ? rearSlave : frontSlave;
@@ -546,6 +568,18 @@ struct Board {
     if (const char *g = gate(pa)) {
       violations.push_back(std::string("store stalled: ") + g);
       return;
+    }
+    // BSD-2-Clause-Patent, adapted from drivers/soc/camera/tests/camera_host.cpp (n61/NOTICE-full-antiband-1227.md).
+    const uint64_t bases[] = {kMclkCc + kMclkPll, kCamCc + kCcPll0, kCamCc + pix::kTfe[0].pll, kCamCc + pix::kTfe[1].pll};
+    for (unsigned n = 0; n < 4; ++n) {
+      const uint64_t p = bases[n];
+      if (pa == p && (v(p) & kPllResetN) && !(value & kPllResetN)) ++clocks[n].clears;
+      if (pa < p + 0x10 || pa > p + 0x28) continue;
+      if (!n && pa == p + kPllRivianUserCtl) continue;
+      if (n && pa == p + kTaycanUserCtl && !((value ^ v(pa)) & ~kPllOutputs) && ((value | v(pa)) & kPllOutputs))
+        continue;  // output gating, no divider change
+      ++clocks[n].writes;
+      if (v(p) & kPllResetN) violations.push_back("PLL configured while RESET_N high");
     }
     if (inRange(pa, kSmmu, kSmmuBytes)) return smmuStore(uint32_t(pa - kSmmu), value);
     if (wmStopStuck && pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable)) return;
@@ -953,6 +987,7 @@ struct Board {
     }
     const unsigned si = rear ? 0 : 1;
     const uint64_t eg = sceneEgSet[si] ? sceneEg[si] : controlsEg(rear);
+    latchLamp(rear);
     sceneEg[si] = controlsEg(rear);
     sceneEgSet[si] = 1;
     if (!pixArmed) {
@@ -963,7 +998,7 @@ struct Board {
     pixArmed = false;
     const uint32_t cfg0 = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg0), width = cfg0 & 0xffffu, height = cfg0 >> 16;
     const uint32_t stride = v(t.tfe + pix::wm(pix::kWmFdY) + pix::kWmImageCfg2);
-    const uint64_t raw = sceneBlack ? 0 : scene[si] ? std::min<uint64_t>(scene[si] * eg / 1000, 959) : 236;   // above black, 10 bits
+    const uint64_t raw = sceneBlack ? 0 : scene[si] ? std::min<uint64_t>(uint64_t(scene[si] * eg * light(rear, 0) / 1000), 959) : 236;   // above black, 10 bits
     const uint64_t green = raw * 1023 / 959;
     const int G = pixEncode(green * pixActiveGain[0] / 68), B = pixEncode(green * pixTint[1] / 1024 * pixActiveGain[1] / 68),
               R = pixEncode(green * pixTint[0] / 1024 * pixActiveGain[2] / 68);
@@ -1113,6 +1148,7 @@ struct Board {
     const bool bars = rear && rearSlave.reg.count(0x0601) && rearSlave.reg.at(0x0601) == 2;
     const unsigned si = rear ? 0 : 1;
     const uint64_t eg = sceneEgSet[si] ? sceneEg[si] : controlsEg(rear);   // the controls of the frame before
+    latchLamp(rear);
     sceneEg[si] = controlsEg(rear);
     sceneEgSet[si] = 1;
     const uint64_t lit = scene[si] * eg / 1000;
@@ -1132,11 +1168,21 @@ struct Board {
         }
       }
     }
-    for (unsigned y = 0; y < height; ++y) dmaWrite(base + uint64_t(y) * stride, rows[y & 1].data(), bpl);
+    for (unsigned y = 0; y < height; ++y) {
+      if (mains) {
+        // Flat RAW10 row, rounded to a multiple of four (low bits zero).
+        const unsigned v = std::min(1023u, 64u + unsigned(lit * light(rear, y)));
+        auto &row = rows[y & 1];
+        std::memset(row.data(), v >> 2, bpl);
+        for (unsigned j = 4; j < bpl; j += 5) row[j] = 0;
+      }
+      dmaWrite(base + uint64_t(y) * stride, rows[y & 1].data(), bpl);
+    }
     ++framesWritten;
     irqRaise(kCsidIrqLite, 0, kCsidBufRdi0, kRdiInputEof | kRdiCamifEof | (errorAt && framesWritten == errorAt ? errorBits : 0));
   }
-  static constexpr uint64_t kFrameUs = 33333, kReadoutUs = 24000;
+  uint64_t kFrameUs = 33333;
+  static constexpr uint64_t kReadoutUs = 24000;
   // What happened since the last call, each thing at its own time (an interrupt's time stamp is that of its cause).
   void tick()
   {
@@ -1269,6 +1315,12 @@ struct Board {
         }
         if (focusTraffic && focusFault != FocusFault::none && focusRecoveries) ++sensorAfterFocusFault;
         if (address != rearSlave.address || !sensorReady(true)) {
+          error = true;
+          status |= cciNack(m, q) | (1u << 13);
+          break;
+        }
+        if (rejectLiveControl && count > 2 && bytes[0] == 2 && (bytes[1] == 2 || bytes[1] == 4)) {
+          rejectLiveControl = false;
           error = true;
           status |= cciNack(m, q) | (1u << 13);
           break;
@@ -3087,13 +3139,13 @@ static void testLiveShutterGrid()
   const auto &front = *tableMode("ov32d40", 3264, 1836), &frontFull = *tableMode("ov32d40", 6528, 4896);
   CHECK(exposureMax(rear, true) == 4266 && exposureMax(rearFull, true) == 6356);
   CHECK(exposureMax(front, false) == 2808 && exposureMax(frontFull, false) == 2539);
-  const auto r = shutter50Hz(rear, true), f = shutter50Hz(front, false);
+  const auto r = shutterGrid(rear, true, 50), f = shutterGrid(front, false, 50);
   CHECK(r.lines(1) == 1287 && r.lines(2) == 2574 && r.lines(3) == 3860);
   CHECK(f.lines(1) == 846 && f.lines(2) == 1692 && f.lines(3) == 2538);
-  CHECK(shutter50Hz(frontFull, false).lines(1) == 255);
-  for (const auto *mode : {&rear, &rearFull, &front, &frontFull}) {
+  CHECK(shutterGrid(frontFull, false, 50).lines(1) == 255);
+  for (unsigned hz : {50u, 60u}) for (const auto *mode : {&rear, &rearFull, &front, &frontFull}) {
     const bool isRear = mode == &rear || mode == &rearFull;
-    const auto grid = shutter50Hz(*mode, isRear);
+    const auto grid = shutterGrid(*mode, isRear, hz);
     const auto &facts = isRear ? kRearExposure : kFrontExposure;
     const unsigned max = exposureMax(*mode, isRear);
     unsigned periods = 0;
@@ -3102,20 +3154,23 @@ static void testLiveShutterGrid()
       if (ideal == grid.lines(periods + 1)) ++periods;
       const uint64_t ev = uint64_t(ideal) * facts.gMin;
       uint32_t e, g;
-      aeLiveSplit(facts, max, &grid, ev, e, g);
-      CHECK(e == (periods ? grid.lines(periods) : ideal) && g >= facts.gMin && uint64_t(e) * g <= ev);
-      CHECK(ev - uint64_t(e) * g < e);
-      if (periods) {
-        const double cycles = double(e) * grid.pixelsPerLine / grid.pixelsPerPeriod;
-        CHECK(std::abs(std::sin(pi * cycles) / (pi * cycles)) < 0.001);
+      aeLiveSplit(facts, max, grid, ev, e, g);
+      const bool near = ideal * 6 >= grid.lines(1) * 5;
+      CHECK(e == (periods ? grid.lines(periods) : near ? grid.lines(1) : ideal));
+      CHECK(g >= facts.gMin && g <= facts.gMax);
+      if (ideal >= e) CHECK(std::abs(int64_t(ev) - int64_t(e) * g) * 2 <= e);
+      else CHECK(g == facts.gMin);
+      if (near) {
+        const double cycles = double(e) * grid.denominator / grid.numerator;
+        CHECK(std::abs(std::sin(pi * cycles) / (pi * cycles)) <= 0.5 / e);
       }
     }
     uint32_t e, g;
-    aeLiveSplit(facts, max, &grid, UINT64_MAX, e, g);
+    aeLiveSplit(facts, max, grid, UINT64_MAX, e, g);
     CHECK(e == grid.lines(periods) && e < max && g == facts.gMax);
-    aeLiveSplit(facts, max, nullptr, UINT64_MAX, e, g);
+    aeLiveSplit(facts, max, {}, UINT64_MAX, e, g);
     CHECK(e == max && g == facts.gMax);
-    aeLiveSplit(facts, max, &grid, 0, e, g);
+    aeLiveSplit(facts, max, grid, 0, e, g);
     CHECK(e == facts.eMin && g == facts.gMin);
   }
 }
@@ -3204,8 +3259,9 @@ static void testLiveExposureSteps()
       CHECK(result.exposure >= facts.eMin && result.exposure <= (si ? 2808u : 4266u));
       CHECK(result.gain >= facts.gMin && result.gain <= facts.gMax);
       const auto &mode = *tableMode(si ? "ov32d40" : "s5kjn1", result.width, result.height);
-      const auto grid = shutter50Hz(mode, !si);
-      CHECK(result.exposure == grid.atMost(result.exposure));
+      const auto startup = shutterGrid(mode, !si, 50), measured = measuredGrid(si ? mode.c : mode.b, 33333, 50);
+      CHECK(result.exposure == measured.atMost(result.exposure) ||
+            (result.bufDone <= 7 && result.exposure == startup.atMost(result.exposure)));
       // Publication precedes AE sampling. Observe only a new verdict, after the
       // new scene has reached at least two actual completed frames.
       if (result.aeCount == lastAe) return;
@@ -3234,9 +3290,10 @@ static void testLiveExposureSteps()
   r.ops.liveLimit = 18;
   StreamOptions opt;
   opt.live = true;
-  opt.ae50Hz = opt.pattern = false;
+  opt.antiBandingHz = 0;
+  opt.pattern = false;
   const auto res = r.run(Sensor::front, opt);
-  const auto grid = shutter50Hz(*tableMode("ov32d40", res.width, res.height), false);
+  const auto grid = shutterGrid(*tableMode("ov32d40", res.width, res.height), false, 50);
   CHECK(res.ok && res.cleanOff && res.readExposure == kFrontExposure.eDefault);
   CHECK(res.aeVerdict == AeVerdict::converged && res.exposure > grid.lines(1) && res.exposure != grid.atMost(res.exposure));
 }
@@ -4121,6 +4178,143 @@ static void testPixRingCopyFallback()
 // The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
 // with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
 // balance metered on the output, everything off and returned at the end.
+static void testPllStandbyReopen()
+{
+  for (const auto sensor : {Sensor::rear, Sensor::front}) {
+    L3Rig r;
+    r.ops.reserveDma();
+    const bool rear = sensor == Sensor::rear;
+    const uint64_t m = kMclkCc + kMclkPll, c = kCamCc + kCcPll0, t = kCamCc + pix::kTfe[rear ? 0 : 1].pll;
+    r.b.r[m + 0x18] = 0x12345678;
+    r.b.r[m + 0x28] = 0x87654321;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+      if (pass == 2) {  // mismatched standby needs reset before writes
+        r.b.r[m + kPllRivianL] = 0x20;
+        r.b.r[c + kTaycanL] = 0x20;
+        r.b.r[t + kTaycanAlpha] ^= 1;
+      }
+      for (auto &trace : r.b.clocks) trace = {};
+      r.ops.liveSequence = r.ops.liveSOF = 0;
+      r.ops.liveLimit = r.ops.liveFrames + 2;
+      const auto res = r.run(sensor, pixOptions());
+      CHECK(res.ok && res.cleanOff && r.b.violations.empty());
+      if (rear) {
+        CHECK((r.b.v(m) & 7u) == 6u && !r.b.v(m + 4) && !(r.b.v(m) & kPllLockDet));
+        CHECK(!r.b.v(m + 0x18) && !r.b.v(m + 0x28) && r.b.v(m + kPllRivianL) == 0x32);
+      }
+      for (auto p : {c, t}) {
+        CHECK((r.b.v(p) & (kPllResetN | kPllOutctrl | kPllLockDet)) == kPllResetN);
+        CHECK(!r.b.v(p + kPllOpmode));
+      }
+      for (unsigned n = 0; n < 4; ++n) {
+        const bool used = n == 0 ? rear : n == 1 || n == (rear ? 2u : 3u);
+        CHECK(r.b.clocks[n].writes == (used && pass != 1 ? n ? 7u : 6u : 0u));
+        CHECK(r.b.clocks[n].clears == unsigned(used && pass == 2));
+      }
+    }
+  }
+}
+
+static void testAntiBanding()
+{
+  CHECK(validAntiBandingHz(0) && validAntiBandingHz(50) && validAntiBandingHz(60));
+  CHECK(!validAntiBandingHz(45) && !validAntiBandingHz(100) && !validAntiBandingHz((1ull << 32) + 50));
+  CHECK(measuredGrid(2500, 31884, 50).lines(1) == 784 && measuredGrid(2500, 31884, 60).lines(1) == 653);
+  CHECK(measuredGrid(2500, 33333, 50).lines(1) == 750 && measuredGrid(2500, 33333, 60).lines(1) == 625);
+  CHECK(measuredGrid(3200, 33333, 50).lines(1) == 960 && measuredGrid(3200, 33333, 60).lines(1) == 800);
+  CHECK(!measuredGrid(2500, 31884, 0).lines(1) && !measuredGrid(2500, 31884, 55).lines(1));
+  const ShutterGrid grid{784, 1};
+  const auto &f = kFrontExposure;
+  uint32_t e, g;
+  for (unsigned x : {300u, 700u, 1100u, 1900u, 2352u}) {
+    aeLiveSplit(f, 2352, grid, uint64_t(x) * f.gMin, e, g);
+    CHECK(e == (x == 300 ? x : x <= 1100 ? 784u : x == 1900 ? 1568u : 2352u));
+    CHECK(g == std::max(f.gMin, (x * f.gMin + e / 2) / e));
+  }
+  aeLiveSplit(f, 500, grid, 300ull * f.gMin, e, g);
+  CHECK(e == 300 && g == f.gMin);
+}
+
+static void testLiveControlFailure()
+{
+  for (bool pixel : {false, true}) {
+    L3Rig r;
+    auto opt = pixOptions();
+    opt.pix = pixel;
+    r.ops.liveLimit = 12;
+    r.b.scene[0] = 20;
+    r.ops.stepHook = [&](int step) { if (step == kStepL3Stream) r.b.rejectLiveControl = true; };
+    const auto res = r.run(Sensor::rear, opt);
+    CHECK(!r.b.rejectLiveControl && res.sensor.sensorWriteFailures == 1);
+    CHECK(!res.ok && res.aeVerdict == AeVerdict::failed && res.failedStep == -kStepL3Stream && res.failure == StreamFailure::table);
+    CHECK(res.cleanOff && res.bufferFreed && r.b.violations.empty() && !r.b.smmuFaults);
+  }
+}
+
+static void testMainsReplay()
+{
+  for (unsigned hz : {50u, 60u}) for (const bool pixel : {false, true}) for (const bool rear : {false, true}) {
+    L3Rig r;
+    auto opt = pixOptions();
+    opt.pix = pixel;
+    opt.antiBandingHz = hz;
+    r.b.framePadded = true;
+    r.b.mains = hz;
+    r.b.kFrameUs = 31884; // donor off-nominal cadence
+    r.b.scene[rear ? 0 : 1] = 20;
+    r.ops.liveLimit = pixel ? 60 : 30;
+    const auto &facts = rear ? kRearExposure : kFrontExposure;
+    uint32_t before = 0;
+    double residual = 0;
+    auto observe = [&](const StreamResult &res) {
+      CHECK(res.exposure >= facts.eMin && res.exposure <= (rear ? 4266u : 2808u));
+      CHECK(res.gain >= facts.gMin && res.gain <= facts.gMax);
+      if (!before && res.bufDone >= 33) {
+        before = res.exposure * res.gain;
+        r.b.scene[rear ? 0 : 1] = 5;
+      }
+      if (res.bufDone >= 50) residual = std::max(residual, std::abs(r.b.modulation));
+    };
+    r.ops.liveHook = observe;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &res) { observe(res); };
+    const auto res = r.run(rear ? Sensor::rear : Sensor::front, opt);
+    CHECK(res.ok && res.cleanOff && r.b.violations.empty() && res.bufDone >= 50);
+    CHECK(before && res.exposure * res.gain > before);
+    CHECK(r.ops.logIndex("abi2 live anti-banding stage=1") >= 0);
+    CHECK(r.ops.logIndex("abi2 live anti-banding stage=2") > r.ops.logIndex("abi2 live anti-banding stage=1"));
+    CHECK(res.exposure >= (rear ? 4288u : 2820u) / 4 && residual < 0.001);
+    std::printf("lamp %uHz %s %s lines=%u gain=%u peak=%.6f\n", hz, rear ? "rear" : "front",
+                pixel ? "pix" : "raw", res.exposure, res.gain, residual);
+  }
+}
+
+static void testMeterInvalidation()
+{
+  for (bool live : {true, false}) {
+    L3Rig r;
+    r.b.framePadded = true;
+    r.b.scene[0] = 20;
+    r.ops.liveLimit = 8;
+    StreamOptions opt;
+    opt.pattern = false;
+    opt.live = live;
+    unsigned partial = 0, full = 0, last = 0;
+    r.ops.invalidateHook = [&](const void *p, uint64_t bytes) {
+      const auto offset = uintptr_t(p) - uintptr_t(r.b.mem.data());
+      if (offset >= 5104 * 3072 || r.ops.steps.back() != kStepL3Stream) return;
+      if (offset || bytes != 5104 * 3072) ++partial;
+      else {
+        CHECK(last != r.b.framesWritten);
+        last = r.b.framesWritten;
+        ++full;
+      }
+    };
+    const auto res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && res.aeCount && !partial);
+    CHECK(live ? full >= r.ops.liveFrames && full <= r.ops.liveFrames + res.aeCount : full == res.aeCount);
+  }
+}
+
 static void testPixStream()
 {
   for (const Sensor which : {Sensor::rear, Sensor::front}) {
@@ -4955,7 +5149,7 @@ int main(int argc, char **argv)
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
   T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testReservedLiveDma),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
-  T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
+  T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),
   };
 #undef T

@@ -88,4 +88,10 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
     luminance, steadiness, the short search, the backoff) is this repository's own; the reference relocks on sharpness alone.
   the same kernel's drivers/media/i2c/dw9768.c (its GT9764 branch; GPL-2.0), as a specification for Gt9764.h: the four init
     bytes, the 16-bit position write at 0x03, the rail order and waits, the park in steps of 16.
+
+yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent)
+  CameraPower.h, CameraStream.h, CameraLease.h, Sm8750Camera.cpp and tests/camera_host.cpp under drivers/soc/camera
+  provide the standby, live AE and sleep logic adapted here for Piano. See n61/NOTICE-full-antiband-1227.md
+  for the source revisions, destinations and adaptations, and n61/LICENSE.camera and n61/LICENSE.upstream for terms.
+
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.

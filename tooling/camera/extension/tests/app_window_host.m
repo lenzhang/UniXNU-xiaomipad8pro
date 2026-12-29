@@ -58,6 +58,18 @@ static TestApp *app;
 }
 @end
 
+@interface TestMains : NSObject
+@property NSInteger selectedSegment;
+@end
+@implementation TestMains
++ (instancetype)segmentedControlWithLabels:(NSArray *)labels trackingMode:(NSInteger)mode target:(id)target action:(SEL)action
+{
+  CHECK(labels.count == 4 && mode == NSSegmentSwitchTrackingSelectOne && target && action == @selector(chooseMains:));
+  return [self new];
+}
+@end
+#define NSSegmentedControl TestMains
+
 // Inert controls let the real launch delegate build its single window.
 @interface TestView : NSObject
 @property(strong) id font;
@@ -154,6 +166,8 @@ static const char *launcher;
 #define NSApplication TestApp
 #undef NSApp
 #define NSApp app
+#include <assert.h>
+#include "CameraPreferencesFixture.h"
 #define main pianoCameraMain
 #include "../PianoCameraApp.m"
 #undef main
@@ -161,6 +175,21 @@ static const char *launcher;
 int main(void)
 {
   @autoreleasepool {
+    fixtureCountry = @"US";
+    const char *setting[] = {"PianoCamera", "anti-banding", "60"};
+    CHECK(pianoCameraMain(3, setting) == 0 && [fixtureOverride isEqual:@60]);
+    setting[2] = "50";
+    CHECK(pianoCameraMain(3, setting) == 0 && [fixtureOverride isEqual:@50]);
+    setting[2] = "0";
+    CHECK(pianoCameraMain(3, setting) == 0 && [fixtureOverride isEqual:@0]);
+    setting[2] = "auto";
+    CHECK(pianoCameraMain(3, setting) == 0 && !fixtureOverride);
+    setting[2] = "50Hz";
+    CHECK(pianoCameraMain(3, setting) == 2 && fixtureWrites == 4);
+    fixtureWritable = NO;
+    setting[2] = "50";
+    CHECK(pianoCameraMain(3, setting) == 1 && !fixtureOverride && !app);
+    puts("PASS app anti-banding setting, region reset and write failure");
     app = [TestApp new];
     const char *args[] = { "PianoCamera", "window" };
     CHECK(pianoCameraMain(2, args) == 0 && app.running && app.regular && app.delegate);
@@ -175,6 +204,17 @@ int main(void)
     Panel *panel = app.delegate;
     NSNotification *note = [NSNotification notificationWithName:@"fixture" object:app];
     [panel applicationDidFinishLaunching:note];
+    CHECK(!panel.mains.selectedSegment);
+    panel.mains.selectedSegment = 3;
+    [panel chooseMains:panel.mains];
+    CHECK(panel.mains.selectedSegment == 0 && !fixtureOverride);
+    fixtureWritable = YES;
+    for (NSInteger i = 3; i >= 0; --i) {
+      panel.mains.selectedSegment = i;
+      [panel chooseMains:panel.mains];
+      CHECK((i ? [fixtureOverride isEqual:@[@0, @50, @60][i - 1]] : !fixtureOverride));
+    }
+    puts("PASS window selection and denied system preference write");
     TestWindow *window = panel.window;
     CHECK(window.delegate == panel && window.isVisible && submissions == 1);
     unsigned initial = window.orders, activations = app.activations;

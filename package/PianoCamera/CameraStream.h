@@ -52,6 +52,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "CameraPower.h"
+#include "CameraAntiBanding.h"
 #include "CameraSmmu.h"
 #include "Gt9764.h"
 #include "CameraAf.h"
@@ -81,7 +82,7 @@ struct StreamOptions {
   // at most, aeSettle frames after each change before its sample (the sensors apply a new exposure a frame or two later).
   bool ae = true;
   bool aeV2 = false;               // finite captures: piano-camera-ae-v2=1
-  bool ae50Hz = true;              // live: piano-camera-ae-mains=0 disables the shutter grid
+  unsigned antiBandingHz = 50;    // ABI 2 per connection: off, 50 or 60 Hz
   bool rearFocus = false;          // live rear scene, opted in at boot
   // The Spectra pixel path (piano-camera-pix=1; live application streams only): full CSID IPP -> TFE -> NV12 slots (CameraPix.h).
   bool pix = false, directRing = false;
@@ -454,7 +455,7 @@ inline bool pixelModeFailed(const StreamResult &r, bool produced)
 constexpr unsigned kPixBranchCount = 10, kPixBranchOwn = 8, kPixSlotsWanted = 5;
 
 struct StreamUndo {
-  bool mm1 = false, hfAxi = false, pll = false, pllConfigured = false;
+  bool mm1 = false, hfAxi = false, pll = false;
   bool pixGdsc = false, pixPll = false, pixRcg = false, pixCsidRcg = false, pixWm = false, pixCsid = false;
   uint32_t pixRcgCfg = 0, pixCsidRcgCfg = 0, pixGdscFound = 0;
   bool pixBranch[kPixBranchCount] = {};
@@ -563,41 +564,6 @@ inline uint32_t exposureMax(const CameraTableMode &mode, bool rear)
   const auto &f = rear ? kRearExposure : kFrontExposure;
   const uint32_t vts = rear ? mode.b : mode.c, margin = rear ? mode.d : f.eMargin;
   return vts >= margin + f.eMin ? vts - margin : f.eMin;
-}
-
-// Use the mode HTS and the pinned drivers' timing rates. OV32D40 exposes VTS
-// rows, each of which spans frame_length / sensor_frame_length output rows.
-// Keep this as a ratio so the rounding error never accumulates across periods.
-struct ShutterGrid {
-  uint32_t pixelsPerPeriod;
-  uint32_t pixelsPerLine;
-
-  uint32_t lines(unsigned periods) const
-  {
-    return (periods * pixelsPerPeriod + pixelsPerLine / 2) / pixelsPerLine;
-  }
-  uint32_t atMost(uint32_t limit) const
-  {
-    if (limit < lines(1)) return limit;
-    const unsigned periods = ((limit + 1) * pixelsPerLine - 1 - pixelsPerLine / 2) / pixelsPerPeriod;
-    return lines(periods);
-  }
-};
-inline ShutterGrid shutter50Hz(const CameraTableMode &mode, bool rear)
-{
-  // 10 ms is one optical cycle of a lamp modulated at twice 50 Hz.
-  return rear ? ShutterGrid{5600000, mode.a} : ShutterGrid{4000000, mode.a * (mode.b / mode.c)};
-}
-
-inline void aeLiveSplit(const ExposureFacts &f, uint32_t maxLines, const ShutterGrid *grid, uint64_t ev, uint32_t &e, uint32_t &g)
-{
-  // Use the longest permitted shutter for this EV, then fill the gap with
-  // analogue gain. Round gain down to preserve the highlight EV ceiling.
-  const uint64_t ideal = ev / f.gMin;
-  e = ideal < f.eMin ? f.eMin : ideal > maxLines ? maxLines : uint32_t(ideal);
-  if (grid) e = grid->atMost(e);
-  const uint64_t gain = ev / e;
-  g = gain < f.gMin ? f.gMin : gain > f.gMax ? f.gMax : uint32_t(gain);
 }
 
 inline uint64_t aeLiveTarget(const AeStep &s, unsigned target)
@@ -738,7 +704,6 @@ class Stream {
     wmEver_ = false;
     mode_ = nullptr;
     aeStride_ = 0;
-    aeRetryReg_ = 0;
     sofTicks_ = sequence_ = completedSequence_ = 0;
     liveGuardIntact_ = true;
     targetPending_ = quarantined_ = false;
@@ -1225,6 +1190,34 @@ class Stream {
     return true;
   }
 
+  // Standby logic from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, see n61/NOTICE-full-antiband-1227.md).
+  // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+  // Both the CAMCC root and Piano's per-TFE PLL are Taycan ELU. The output gates change on every open.
+  void configureTaycan(uint64_t p, uint32_t mode, uint32_t opmode, uint32_t l, uint32_t alpha, uint32_t user, uint32_t userU)
+  {
+    // Match Linux camcc-sm8750.c / clk_lucid_evo_pll_configure: configure once, never rewrite while RESET_N is high on standby reopen.
+    const bool configured = (mode & kPllResetN) && !(mode & kPllOutctrl) && !(opmode & 1u) &&
+                            ops.rd(p + kTaycanL) == l && ops.rd(p + kTaycanAlpha) == alpha &&
+                            ops.rd(p + kTaycanConfigCtl) == kPll0ConfigCtl &&
+                            ops.rd(p + kTaycanConfigCtlU) == kPll0ConfigCtlU &&
+                            ops.rd(p + kTaycanConfigCtlU1) == kPll0ConfigCtlU1 &&
+                            (ops.rd(p + kTaycanUserCtl) & ~kPllOutputs) == user &&
+                            ops.rd(p + kTaycanUserCtlU) == userU;
+    if (!configured) {
+      if (mode & (kPllResetN | kPllOutctrl)) put(p, mode & ~(kPllResetN | kPllOutctrl), "Taycan MODE: assert reset before configure");
+      put(p + kTaycanL, l, "Taycan L_VAL");
+      put(p + kTaycanAlpha, alpha, "Taycan ALPHA");
+      put(p + kTaycanConfigCtl, kPll0ConfigCtl, "Taycan CONFIG_CTL");
+      put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "Taycan CONFIG_CTL_U");
+      put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "Taycan CONFIG_CTL_U1");
+      put(p + kTaycanUserCtl, user, "Taycan USER_CTL");
+      put(p + kTaycanUserCtlU, userU, "Taycan USER_CTL_U");
+      put(p, ops.rd(p) & ~kPllOutctrl, "Taycan MODE: OUTCTRL off");
+      put(p + kPllOpmode, 0, "Taycan OPMODE: standby");
+      put(p, ops.rd(p) | kPllResetN, "Taycan MODE: RESET_N");
+    }
+  }
+
   bool pll0On()
   {
     const uint64_t p = kCamCc + kCcPll0;
@@ -1236,17 +1229,7 @@ class Stream {
       return true;
     }
     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "PLL0 in FSM vote mode");
-    put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
-    put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
-    put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
-    put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
-    put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
-    put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
-    put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
-    u_.pllConfigured = true;
+    configureTaycan(p, mode, opmode, kPll0LVal, kPll0Alpha, kPll0UserCtl, kPll0UserCtlU);
     u_.pll = true;
     put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
     put(p + kPllOpmode, 1, "PLL0 OPMODE: run");
@@ -1260,7 +1243,9 @@ class Stream {
     if (!u_.pll) return;
     const uint64_t p = kCamCc + kCcPll0;
     put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
-    put(p + kTaycanUserCtl, ops.rd(p + kTaycanUserCtl) & ~kPllOutputs, "PLL0 USER_CTL: outputs off");
+    // A lock timeout never enabled the outputs. Leave the parked divider untouched.
+    const uint32_t user = ops.rd(p + kTaycanUserCtl);
+    if (user & kPllOutputs) put(p + kTaycanUserCtl, user & ~kPllOutputs, "PLL0 USER_CTL: outputs off");
     put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
     u_.pll = false;
   }
@@ -1399,10 +1384,12 @@ class Stream {
     const ExposureFacts &f = xf();
     r_.exposure = rear_ ? m->c : f.eDefault;
     r_.gain = rear_ && !aeOn() ? opt.gain : f.gDefault;
-    if (opt.live && opt.ae50Hz && aeOn()) {
-      const auto grid = shutter50Hz(*m, rear_);
+    banding_ = {};
+    if (opt.live && opt.antiBandingHz && aeOn()) {
+      auto &grid = banding_.grid;
+      grid = shutterGrid(*m, rear_, opt.antiBandingHz);
       const uint64_t ev = uint64_t(r_.exposure) * r_.gain;
-      r_.exposure = grid.atMost(r_.exposure);
+      r_.exposure = grid.snap(r_.exposure, eMax());
       const uint64_t gain = ev / r_.exposure;
       r_.gain = gain > f.gMax ? f.gMax : uint32_t(gain);
     }
@@ -1467,11 +1454,10 @@ class Stream {
     ops.note("checkpoint step=320 sensor=%u event=irq-start line=%s intid=%u top=%08x mask=%08x buf=%08x mask=%08x rx=%08x path=%08x",
              rear_ ? 1 : 2, irq_->name, irq_->intid, ops.rd(c + irq_->topStatus), ops.rd(c + irq_->topMask), ops.rd(c + irq_->bufStatus),
              ops.rd(c + irq_->bufMask), ops.rd(c + irq_->rxStatus), ops.rd(c + irq_->pathStatus));
-    grid_ = shutter50Hz(*mode_, rear_);
     // One line takes mode a / the pixel rate; the frame has mode b lines, of which the image's height is read out.
-    const uint64_t perLine = uint64_t(mode_->a) * 10000;
-    periodUs_ = uint32_t(perLine * mode_->b / grid_.pixelsPerPeriod);
-    readoutUs_ = uint32_t(perLine * r_.height / grid_.pixelsPerPeriod);
+    const uint64_t perLine = uint64_t(mode_->a) * 1000000;
+    periodUs_ = uint32_t(perLine * mode_->b / sensorPixelRate(rear_));
+    readoutUs_ = uint32_t(perLine * r_.height / sensorPixelRate(rear_));
     t0_ = ops.nowUs();
     // the exposure loop's frames on top of the stream's own bound
     const uint64_t loopUs = !opt.live && aeOn() ? uint64_t(opt.aeSteps) * (opt.aeSettle + 1) * opt.frameMs * 1000 : 0;
@@ -1556,6 +1542,8 @@ class Stream {
     sequence_ += frames ? frames : 1;
     sofAtUs_ = captureUs_ = us;
     sofTicks_ = ticks;
+    if (opt.live && aeOn())
+      banding_.observe(ops, captureUs_, sequence_, rear_ ? mode_->b : mode_->c, opt.antiBandingHz);
   }
 
   // One interrupt event. True at a BUF_DONE of our path at least opt.staleUs after stream-on and after the previous frame.
@@ -1668,7 +1656,6 @@ class Stream {
     r_.wmStopped = false;
     slots_.disarm();
     focus_ = Gt9764{};
-    aeRetryReg_ = 0;
     rup_ = 0;
     if (!receiver() || !phyAndSensor()) return false;
     ops.note("stream restarted sensor=%u n=%u after %u frames", rear_ ? 1 : 2, r_.restarts, r_.bufDone);
@@ -1784,30 +1771,34 @@ class Stream {
     // stays unarmed during cache synchronization, copy and AE sampling.
     if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) return false;
     if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
-    if (opt.liveProbeFrames) {
-      if (r_.bufDone >= opt.liveProbeFrames) return false;
-    } else if (sofTicks_ && sequence_ > completedSequence_) {
+    if (opt.liveProbeFrames && r_.bufDone >= opt.liveProbeFrames) return false;
+    const bool deliver = !opt.liveProbeFrames && sofTicks_ && sequence_ > completedSequence_;
+    const bool publish = deliver && (!nextPublish_ || captureUs_ + 2000 >= nextPublish_);
+    if (s.opt.rearFocus) focusFrame();
+    const bool score = s.opt.rearFocus && focus_.needsScore(ops.nowUs(), r_.bufDone);
+    const bool sample = aeOn() && r_.bufDone >= nextAe_ && s.sensorBusReady() && !focus_.scanning();
+    // The one RAW target stays unarmed through publication, focus and AE.
+    if (publish || score || sample) ops.cacheInvalidate(d_.cpu, r_.frameBytes);
+    if (deliver) {
       const uint64_t missing = sequence_ - completedSequence_ - 1;
-      const uint64_t at = captureUs_;
-      const bool publish = !nextPublish_ || at + 2000 >= nextPublish_;
       if (publish) {
-        if (!nextPublish_ || at > nextPublish_ + 66667) nextPublish_ = at;
+        if (!nextPublish_ || captureUs_ > nextPublish_ + 66667) nextPublish_ = captureUs_;
         nextPublish_ += 66667;
-        ops.cacheInvalidate(d_.cpu, r_.frameBytes);
         ops.liveFrame(d_.cpu, r_, sequence_, sofTicks_, missing);
       } else {
         ops.livePaced(missing);
       }
       completedSequence_ = sequence_;
-    } else {
+    } else if (!opt.liveProbeFrames) {
       ops.livePaced(1);
     }
     sofTicks_ = 0;
-    if (s.opt.rearFocus) focusFrame();
+    if (score) focus_.score(focusContrast());
     if (!s.sensorBusReady() || focus_.scanning()) {
       meter_ = {};
-    } else if (aeOn() && r_.bufDone >= nextAe_ && liveExposure(opt.ae50Hz ? &grid_ : nullptr, meter_)) {
-      nextAe_ = r_.bufDone + (r_.aeVerdict == AeVerdict::failed ? 30 : 6);
+    } else if (sample && liveExposure(banding_.grid, meter_)) {
+      if (r_.aeVerdict == AeVerdict::failed) return false;
+      nextAe_ = r_.bufDone + 6;
     }
     if (ops.liveCancelled()) return false;
     if (opt.liveProbeFrames && ops.nowUs() >= deadline_)
@@ -1828,7 +1819,10 @@ class Stream {
       putQuiet(kCsidLite0 + kCsidRupAup, rup_);
     }
     if (metering_) {
-      if (!--aeWait_) metering_ = aeSampled();
+      if (!--aeWait_) {
+        ops.cacheInvalidate(d_.cpu, r_.frameBytes);
+        metering_ = aeSampled();
+      }
       return true;
     }
     return r_.bufDone < opt.frames;
@@ -1856,12 +1850,11 @@ class Stream {
         ops.focusStatus(focus_.state, focus_.position);
       }
     }
-    if (focus_.needsScore(ops.nowUs(), r_.bufDone)) focus_.score(focusContrast());
   }
 
   uint32_t focusContrast()
   {
-    const uint32_t stride = aeStride(), bpl = raw10Bytes(r_.width);
+    const uint32_t stride = aeStride();
     // Middle half in each dimension. GRBG, green on even x of even y.
     const unsigned left = (r_.width / 4 + 3) & ~3u, right = r_.width * 3 / 4;
     const unsigned top = (r_.height / 4 + 1) & ~1u, bottom = r_.height * 3 / 4;
@@ -1869,8 +1862,6 @@ class Stream {
     unsigned pairs = 0;
     for (unsigned y = top; y + 2 < bottom; y += 8) {
       const uint8_t *row = d_.cpu + uint64_t(y) * stride, *below = row + 2 * stride;
-      ops.cacheInvalidate(row, bpl);
-      ops.cacheInvalidate(below, bpl);
       for (unsigned x = left; x + 3 < right; x += 8) {
         const uint8_t *a = row + x / 4 * 5, *b = below + x / 4 * 5;
         const uint32_t green = uint32_t(a[0]) << 2 | (a[4] & 3u);
@@ -1920,7 +1911,6 @@ class Stream {
     if (padded == bpl || !aeStride_) {
       if (padded == bpl) return aeStride_ = bpl;
       const uint64_t from = r_.frameBytes > 65536 ? r_.frameBytes - 65536 : 0;
-      ops.cacheInvalidate(d_.cpu + from, r_.frameBytes - from);
       uint64_t last = 0;
       for (uint64_t i = r_.frameBytes; i-- > from;)
         if (d_.cpu[i]) {
@@ -1944,7 +1934,6 @@ class Stream {
         const unsigned y = y0 + dy;
         if (uint64_t(y) * stride + bpl > r_.frameBytes) break;
         const uint8_t *line = d_.cpu + uint64_t(y) * stride;
-        ops.cacheInvalidate(line, bpl);
         for (unsigned x = 0; x + 3 < r_.width; x += 4) {
           const uint8_t *g = line + x / 4 * 5;
           for (unsigned j = 0; j < 4; ++j) {
@@ -1980,45 +1969,33 @@ class Stream {
   bool liveWrite(uint16_t reg, unsigned bytes, uint32_t next, uint32_t &applied)
   {
     if (next == applied) return true;
-    if (!s.sensorWrite(reg, bytes, next)) {
-      aeRetryReg_ = reg;
-      return false;
-    }
+    if (!s.sensorWrite(reg, bytes, next))
+      return fail(kStepL3Stream, StreamFailure::table, "continuous exposure control failed");
     ++r_.aeWrites;
     applied = next;
     return true;
   }
 
-  bool liveExposure(const ShutterGrid *grid, LiveAeMeter &meter)
+  bool liveExposure(const ShutterGrid &grid, LiveAeMeter &meter)
   {
     const auto &f = xf();
-    if (aeRetryReg_) {
-      // A missing acknowledgement leaves the hardware setting uncertain.
-      // Restore the last known setting and let it reach the pixels before metering.
-      const bool exposure = aeRetryReg_ == f.eReg;
-      if (s.sensorWrite(aeRetryReg_, exposure ? f.eBytes : f.gBytes, exposure ? r_.exposure : r_.gain)) {
-        ++r_.aeWrites;
-        aeRetryReg_ = 0;
-        r_.aeVerdict = AeVerdict::none;
-      }
-      return true;
-    }
     AeStep sample;
     sample.exposure = r_.exposure;
     sample.gain = r_.gain;
     aeSample(sample);
     // At 30 fps, consecutive frames cover the three phases of 100 Hz light
     // that a shutter shorter than one full period can still see.
-    if (!meter.add(sample, grid && sample.exposure < grid->lines(1) ? 3 : 1)) return false;
+    if (!meter.add(sample, opt.antiBandingHz == 50 && sample.exposure < grid.lines(1) ? 3 : 1)) return false;
     ++r_.aeCount;
     const uint64_t ev = uint64_t(r_.exposure) * r_.gain, next = aeLiveTarget(sample, opt.aeTarget);
     uint32_t e = r_.exposure, g = r_.gain;
-    if (next != ev) aeLiveSplit(f, eMax(), grid, next, e, g);
+    const bool needSnap = grid.snap(e, eMax()) != e;
+    if (next != ev || needSnap) aeLiveSplit(f, eMax(), grid, next, e, g);
     r_.aeVerdict = AeVerdict::converged;
     // A sub-code error can quantize back to the same EV. Keep integrating at
     // the existing settings until the meter asks for a representable change.
     const uint64_t applied = uint64_t(e) * g;
-    if ((next > ev && applied <= ev) || (next < ev && applied >= ev) || next == ev) {
+    if (!needSnap && ((next > ev && applied <= ev) || (next < ev && applied >= ev) || next == ev)) {
       if (next > ev && r_.gain == f.gMax) r_.aeVerdict = sample.above < 4 ? AeVerdict::dark : AeVerdict::dim;
       if (next < ev && ev == uint64_t(f.eMin) * f.gMin) r_.aeVerdict = AeVerdict::bright;
       return true;
@@ -2313,16 +2290,7 @@ class Stream {
       return true;
     }
     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "pix: the TFE's PLL in FSM vote mode");
-    put(p + kTaycanL, pix::kTfePllL, "TFE PLL L_VAL: 0x25, CAL_L 0x44");
-    put(p + kTaycanAlpha, pix::kTfePllAlpha, "TFE PLL ALPHA: 0x8777 (720.56 MHz)");
-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "TFE PLL CONFIG_CTL");
-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "TFE PLL CONFIG_CTL_U");
-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "TFE PLL CONFIG_CTL_U1");
-    put(p + kTaycanUserCtl, pix::kTfePllUserCtl, "TFE PLL USER_CTL: even /2");
-    put(p + kTaycanUserCtlU, pix::kTfePllUserCtlU, "TFE PLL USER_CTL_U");
-    put(p, ops.rd(p) & ~kPllOutctrl, "TFE PLL MODE: OUTCTRL off");
-    put(p + kPllOpmode, 0, "TFE PLL OPMODE: standby");
-    put(p, ops.rd(p) | kPllResetN, "TFE PLL MODE: RESET_N");
+    configureTaycan(p, mode, opmode, pix::kTfePllL, pix::kTfePllAlpha, pix::kTfePllUserCtl, pix::kTfePllUserCtlU);
     u_.pixPll = true;
     put(p + kPllOpmode, 1, "TFE PLL OPMODE: run");
     if (!poll(p, kPllLockDet, kPllLockDet, kPllLockUs)) return fail(kStepL3Pll, StreamFailure::pll, "pix: the TFE's PLL: no LOCK_DET within 1.5 ms");
@@ -2402,7 +2370,9 @@ class Stream {
     if (u_.pixPll) {
       const uint64_t p = kCamCc + t_->pll;
       put(p, ops.rd(p) & ~kPllOutctrl, "TFE PLL MODE: OUTCTRL off");
-      put(p + kTaycanUserCtl, ops.rd(p + kTaycanUserCtl) & ~kPllOutputs, "TFE PLL USER_CTL: outputs off");
+      // A lock timeout never enabled the outputs. Leave the parked divider untouched.
+      const uint32_t user = ops.rd(p + kTaycanUserCtl);
+      if (user & kPllOutputs) put(p + kTaycanUserCtl, user & ~kPllOutputs, "TFE PLL USER_CTL: outputs off");
       put(p + kPllOpmode, 0, "TFE PLL OPMODE: standby");
       u_.pixPll = false;
     }
@@ -2559,18 +2529,9 @@ class Stream {
 
   // Exposure (the sensor, then the TFE's digital gain) and grey-world white balance from a sparse sample of the frame, with the RAW
   // path's exposure rule fed the linearised luma. False while the mains-phase average is still collecting.
-  bool pixControl(const uint8_t *frame, const ShutterGrid *grid, LiveAeMeter &meter)
+  bool pixControl(const uint8_t *frame, const ShutterGrid &grid, LiveAeMeter &meter)
   {
     const auto &f = xf();
-    if (aeRetryReg_) {
-      const bool exposure = aeRetryReg_ == f.eReg;
-      if (s.sensorWrite(aeRetryReg_, exposure ? f.eBytes : f.gBytes, exposure ? r_.exposure : r_.gain)) {
-        ++r_.aeWrites;
-        aeRetryReg_ = 0;
-        r_.aeVerdict = AeVerdict::none;
-      }
-      return true;
-    }
     pix::Meter m;
     pix::meter(frame, frame + g_.yBytes, g_.stride, g_.outW, g_.outH, lin_, m, opt.frontPortrait && !rear_);
     if (!m.samples) return true;
@@ -2583,12 +2544,13 @@ class Stream {
     sample.above = m.linearMean * (1023 - kRawBlack) / 1023;
     sample.p99 = kRawBlack + m.p99 * (1023 - kRawBlack) / 1023;
     sample.satPermille = m.brightPermille;
-    const bool metered = meter.add(sample, grid && sample.exposure < grid->lines(1) ? 3 : 1);
+    const bool metered = meter.add(sample, opt.antiBandingHz == 50 && sample.exposure < grid.lines(1) ? 3 : 1);
     if (metered) {
       ++r_.aeCount;
       const uint64_t ev = uint64_t(sample.exposure) * sample.gain, next = aeLiveTarget(sample, opt.aeTarget);
       r_.aeVerdict = AeVerdict::converged;
-      if (next != ev) {
+      const bool needSnap = grid.snap(sample.exposure, eMax()) != sample.exposure;
+      if (next != ev || needSnap) {
         uint32_t e = r_.exposure, g = r_.gain;
         aeLiveSplit(f, eMax(), grid, next, e, g);
         uint64_t digital = next * pix::kGainUnity / (uint64_t(e) * g);
@@ -2600,18 +2562,18 @@ class Stream {
         if (r_.exposure != e0 || r_.gain != g0) aeMovedFrame_ = r_.bufDone;
         if (!ok) {
           r_.aeVerdict = AeVerdict::failed;
-        } else {
-          if (uint32_t(digital) != ctl_.digitalGain) {
-            ctl_.digitalGain = uint32_t(digital);
-            aeMovedFrame_ = r_.bufDone;
-            update = true;
-          }
-          if (next > ev && g == f.gMax && digital == 8 * pix::kGainUnity) r_.aeVerdict = sample.above < 4 ? AeVerdict::dark : AeVerdict::dim;
-          if (next < ev && e == f.eMin && g == f.gMin) r_.aeVerdict = AeVerdict::bright;
+          return false;
         }
+        if (uint32_t(digital) != ctl_.digitalGain) {
+          ctl_.digitalGain = uint32_t(digital);
+          aeMovedFrame_ = r_.bufDone;
+          update = true;
+        }
+        if (next > ev && g == f.gMax && digital == 8 * pix::kGainUnity) r_.aeVerdict = sample.above < 4 ? AeVerdict::dark : AeVerdict::dim;
+        if (next < ev && e == f.eMin && g == f.gMin) r_.aeVerdict = AeVerdict::bright;
       }
       // What autofocus waits for: the meter asked for no change, or the controls are at an end of their range.
-      aeSettled_ = next == ev || r_.aeVerdict == AeVerdict::dark || r_.aeVerdict == AeVerdict::dim || r_.aeVerdict == AeVerdict::bright;
+      aeSettled_ = (next == ev && !needSnap) || r_.aeVerdict == AeVerdict::dark || r_.aeVerdict == AeVerdict::dim || r_.aeVerdict == AeVerdict::bright;
     }
     if (update) {
       pix::Write w[pix::kUpdateWrites];
@@ -2683,11 +2645,11 @@ class Stream {
       // A search compares sharpness between lens positions: exposure and white balance stay as they are until it ends.
       meter_ = {};
       nextAe_ = r_.bufDone + 1;
-    } else if (aeOn() && r_.bufDone >= nextAe_ && s.sensorBusReady() && pixControl(frame, opt.ae50Hz ? &grid_ : nullptr, meter_)) {
+    } else if (aeOn() && r_.bufDone >= nextAe_ && s.sensorBusReady() && pixControl(frame, banding_.grid, meter_)) {
       nextAe_ = r_.bufDone + 3;
     }
     if (!publishedDirect) slots_.release(done);
-    return !ops.liveCancelled();
+    return r_.aeVerdict != AeVerdict::failed && !ops.liveCancelled();
   }
 
   // ------------------------------------------------------------------------------- continuous autofocus (rear, pixel path)
@@ -2905,7 +2867,6 @@ class Stream {
   bool afOn_ = false, aeSettled_ = false;
   unsigned afWaitUntil_ = 0, afScanFrame_ = 0, afNotes_ = 0, aeMovedFrame_ = 0;
   const CameraTableMode *mode_ = nullptr;
-  uint16_t aeRetryReg_ = 0;
   uint32_t aeStride_ = 0;
   uint64_t sofTicks_ = 0, captureUs_ = 0, sequence_ = 0, completedSequence_ = 0;
   bool liveGuardIntact_ = true;
@@ -2927,7 +2888,7 @@ class Stream {
   unsigned aeWait_ = 0, aeStep_ = 0;
   AeV2State aeV2_;
   // live metering and pacing
-  ShutterGrid grid_{};
+  LiveBanding banding_{};
   LiveAeMeter meter_;
   unsigned nextAe_ = 1;
   uint64_t nextPublish_ = 0;

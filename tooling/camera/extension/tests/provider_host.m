@@ -22,13 +22,15 @@ static CVReturn heapPoolCreate(CFAllocatorRef a, CFDictionaryRef options, CFDict
 
 // Substitute the IOKit boundary. Provider start, conversion, lease release,
 // cancellation and close all run through their production entry points.
-typedef enum { noFault, waitFault, releaseFault } LiveFault;
+typedef enum { noFault, waitFault, releaseFault, sleepFault } LiveFault;
 static struct {
   dispatch_semaphore_t waiting, wake, stopping, finishStop, releasing, finishRelease;
   dispatch_semaphore_t firstWait, allowFirst, closed;
   PianoCameraLiveFrame frame;
   uint8_t *ring;
-  io_connect_t owner;
+  io_connect_t owner, configured;
+  unsigned hz, selected;
+  BOOL rejectProperty;
   unsigned opens, closes, maps, unmaps, waits, releases, stops, modes, modeAnswer;
   BOOL failStop;
   LiveFault fault;
@@ -105,7 +107,8 @@ static kern_return_t testMap(io_connect_t connection, uint32_t type, task_port_t
   uint8_t *raw = live.ring + (size_t)f->slot * kPianoCameraSlotBytes;
   // Four distinct gray quadrants expose either axis being flipped. Each
   // RAW10 group has four high bytes and a zero packed low byte.
-  for (uint32_t y = 0; y < f->height; ++y)
+  if (f->bayer == kPianoCameraNV12) memset(raw, 128, f->bytes);
+  else for (uint32_t y = 0; y < f->height; ++y)
     for (uint32_t x = 0; x < f->width; x += 4)
       memset(raw + (size_t)y * f->stride + x / 4 * 5,
              32 + 64 * (y >= f->height / 2) + 32 * (x >= f->width / 2), 4);
@@ -118,7 +121,7 @@ static kern_return_t testUnmap(io_connect_t connection, uint32_t type, task_port
 {
   assert(connection == live.owner && type == kPianoCameraMemoryRing && task == mach_task_self());
   assert(address == (mach_vm_address_t)(uintptr_t)live.ring && live.waits == (rawWorkers.entered ? 2 : 3));
-  assert(live.releases == live.waits - (live.fault == waitFault));
+  assert(live.releases == live.waits - (live.fault == waitFault || live.fault == sleepFault));
   free(live.ring);
   live.ring = NULL;
   ++live.unmaps;
@@ -144,6 +147,7 @@ static kern_return_t testCall(io_connect_t connection, uint32_t op, const void *
     assert(inSize == sizeof *args && !*outSize && args->version == kPianoCameraLiveVersion);
     if (live.owner) return kIOReturnBusy;
     assert(args->sensor == live.frame.sensor);
+    live.selected = live.configured == connection ? live.hz : UINT_MAX;
     live.owner = connection;
     return kIOReturnSuccess;
   }
@@ -158,6 +162,7 @@ static kern_return_t testCall(io_connect_t connection, uint32_t op, const void *
       dispatch_semaphore_signal(live.waiting);
       await(live.wake);
       // A successful Wait reply can already be in flight when Stop runs.
+      if (live.fault == sleepFault) return kIOReturnAborted;
       if (live.fault == waitFault) return kIOReturnNoDevice;
     }
     // The first descriptor is one byte short. Return the lease even though
@@ -190,7 +195,7 @@ static kern_return_t testCall(io_connect_t connection, uint32_t op, const void *
     ++live.stops;
     dispatch_semaphore_signal(live.stopping);
     await(live.finishStop);
-    if (live.fault) return kIOReturnNoDevice;
+    if (live.fault && live.fault != sleepFault) return kIOReturnNoDevice;
     dispatch_semaphore_signal(live.wake);
     if (live.failStop) return kIOReturnTimeout;
     const PianoCameraLiveStatus state = {.version = kPianoCameraLiveVersion, .sensor = live.frame.sensor,
@@ -212,6 +217,25 @@ static kern_return_t testCall(io_connect_t connection, uint32_t op, const void *
   }
 }
 
+#include "CameraPreferencesFixture.h"
+static kern_return_t testProperty(io_connect_t connection, CFStringRef key, CFTypeRef value)
+{
+  assert(live.owner != connection && CFEqual(key, CFSTR("AntiBandingHz")) && CFGetTypeID(value) == CFNumberGetTypeID());
+  live.configured = connection;
+  live.hz = [(__bridge NSNumber *)value unsignedIntValue];
+  return live.rejectProperty ? kIOReturnUnsupported : kIOReturnSuccess;
+}
+static dispatch_block_t pendingWake;
+static dispatch_semaphore_t scheduled;
+static void scheduleWake(dispatch_time_t time, dispatch_queue_t queue, dispatch_block_t block)
+{
+  assert(scheduled && !pendingWake);
+  pendingWake = [block copy];
+  dispatch_semaphore_signal(scheduled);
+}
+#define dispatch_after scheduleWake
+#define IOConnectSetCFProperty testProperty
+#define IOServiceMatching(name) CFDictionaryCreateMutable(NULL, 0, NULL, NULL)
 #define IOServiceGetMatchingService testMatchingService
 #define IOServiceOpen testOpen
 #define IOObjectRelease testReleaseService
@@ -222,6 +246,9 @@ static kern_return_t testCall(io_connect_t connection, uint32_t op, const void *
 #define main pianoCameraProviderMain
 #include "../PianoCameraExtension.m"
 #undef main
+#undef IOConnectSetCFProperty
+#undef dispatch_after
+#undef IOServiceMatching
 #undef IOServiceGetMatchingService
 #undef IOServiceOpen
 #undef IOObjectRelease
@@ -350,7 +377,7 @@ static NSDictionary *testPixelAttributes(void)
       pixel[0] = (uint8_t)sequence; pixel[1] = pixel[2] = 37; pixel[3] = 255;
     }
   CVPixelBufferUnlockBaseAddress(pb, 0);
-  [self acceptSource:pb sequence:sequence drops:drops sourceNs:self.now];
+  [self acceptSource:pb sequence:sequence drops:drops sof:1 sourceNs:self.now];
   CVPixelBufferRelease(pb);
 }
 @end
@@ -858,6 +885,110 @@ static void liveConnectionLoss(void)
   live.fault = noFault;
 }
 
+// Observe the real sender, without substituting a presentation clock.
+@interface ClockProbe : PianoStreamSource
+@property(nonatomic) CMTime pts, observedDuration;
+@end
+@implementation ClockProbe
+- (void)tick {}
+- (void)deliverSample:(CMSampleBufferRef)sample discontinuity:(CMIOExtensionStreamDiscontinuityFlags)flags hostTime:(uint64_t)ns
+{
+  self.pts = CMSampleBufferGetPresentationTimeStamp(sample);
+  self.observedDuration = CMSampleBufferGetDuration(sample);
+  assert((uint64_t)CMTimeConvertScale(self.pts, NSEC_PER_SEC, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value == ns);
+}
+@end
+
+// Park the reader at Wait, then interrupt it as PM does. Drive the
+// scheduled block explicitly, without sleeping or contacting any service.
+static void interruptCamera(ClockProbe *source)
+{
+  await(live.firstWait);
+  dispatch_semaphore_signal(live.allowFirst);
+  await(live.waiting);
+  const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (!gPix) [source hostTick:now]; // PIX is source-driven
+  const CMTime capture = CMClockMakeHostTimeFromSystemUnits(live.frame.sofTicks);
+  assert(!CMTimeCompare(source.pts, capture));
+  [source hostTick:now];
+  assert(fabs(CMTimeGetSeconds(CMTimeSubtract(source.pts, capture)) - CMTimeGetSeconds(source.observedDuration)) < 1e-6);
+  dispatch_semaphore_signal(live.wake);
+  await(live.stopping);
+  dispatch_semaphore_signal(live.finishStop);
+  await(live.closed);
+}
+
+static void antiBanding(void)
+{
+  fixtureCountry = @"us";
+  fixtureLocale = @"en_GB";
+  fixtureOverride = @55;
+  assert(pianoPreferredAntiBandingHz() == 60);
+  fixtureCountry = nil;
+  assert(pianoPreferredAntiBandingHz() == 50);
+  fixtureLocale = @"en_CA";
+  fixtureOverride = @"50";
+  assert(pianoPreferredAntiBandingHz() == 60);
+  fixtureOverride = @50.25;
+  assert(pianoPreferredAntiBandingHz() == 60);
+  ClockProbe *source = [[ClockProbe alloc] initWithWidth:1632 height:918 sensor:kPianoCameraFront];
+  live.closed = dispatch_semaphore_create(0);
+  scheduled = dispatch_semaphore_create(0);
+  live.fault = sleepFault;
+  live.failStop = NO;
+  for (NSNumber *choice in @[@60, @0, @50]) {
+    setupLiveFixture(NO);
+    live.frame.sofTicks = mach_absolute_time();
+    fixtureOverride = choice;
+    if (pendingWake) {
+      dispatch_block_t wake = pendingWake;
+      pendingWake = nil;
+      wake();
+    } else assert([source startStreamAndReturnError:NULL]);
+    assert(live.selected == choice.unsignedIntValue);
+    fixtureOverride = @0; // cannot change a running connection
+    interruptCamera(source);
+    await(scheduled);
+    assert(!live.owner && !live.ring && live.selected == choice.unsignedIntValue);
+  }
+  // A new app opens the other sensor during the old generation's wake delay.
+  gPix = YES;
+  live.modeAnswer = 2;
+  ClockProbe *rear = [[ClockProbe alloc] initWithWidth:2040 height:1536 sensor:kPianoCameraRear];
+  setupLiveFixture(YES);
+  live.frame.width = live.frame.stride = 1920;
+  live.frame.height = 1080;
+  live.frame.bytes = 1920 * 1080 * 3 / 2;
+  live.frame.bayer = kPianoCameraNV12;
+  live.frame.sofTicks = mach_absolute_time();
+  fixtureOverride = @60;
+  assert([rear startStreamAndReturnError:NULL] && live.selected == 60);
+  const unsigned opens = live.opens;
+  pendingWake();
+  pendingWake = nil;
+  assert(live.opens == opens);
+  interruptCamera(rear);
+  await(scheduled);
+  assert([rear stopStreamAndReturnError:NULL]);
+  pendingWake();
+  pendingWake = nil;
+  assert(live.opens == opens);
+  // The kernel default remains usable when the property is unsupported.
+  // An unconfirmed Stop must not schedule another Start.
+  gPix = NO;
+  live.modeAnswer = 0;
+  live.rejectProperty = live.failStop = YES;
+  setupLiveFixture(NO);
+  live.frame.sofTicks = mach_absolute_time();
+  assert([source startStreamAndReturnError:NULL]);
+  interruptCamera(source);
+  assert([source stopStreamAndReturnError:NULL] && !pendingWake && !live.owner);
+  live.rejectProperty = live.failStop = NO;
+  live.closed = scheduled = nil;
+  live.fault = noFault;
+  puts("PASS region, per-open property, shared SOF, clean wake, handover, Stop and unconfirmed teardown");
+}
+
 static void boundedPools(void)
 {
   CVPixelBufferPoolRef pools[2] = {NULL, NULL};
@@ -1265,7 +1396,7 @@ static void pixelPath(void)
     CVPixelBufferRef pb = [source hostCopyNv12:&frame];
     source.now = (i + 1) * 100 * NSEC_PER_MSEC;
     // At 30 fps the frame is published as it arrives, not on the timer.
-    [source acceptSource:pb sequence:frame.sequence drops:0 sourceNs:source.now];
+    [source acceptSource:pb sequence:frame.sequence drops:0 sof:frame.sofTicks sourceNs:source.now];
     assert(source.seen.count == i + 1);
     NSDictionary *got = source.seen.lastObject;
     assert([got[@"width"] intValue] == sizes[i][0] && [got[@"height"] intValue] == sizes[i][1]);
@@ -1278,7 +1409,7 @@ static void pixelPath(void)
   frame.sequence = 4;
   CVPixelBufferRef slow = [source hostCopyNv12:&frame];
   source.now = 400 * NSEC_PER_MSEC;
-  [source acceptSource:slow sequence:4 drops:0 sourceNs:source.now];
+  [source acceptSource:slow sequence:4 drops:0 sof:frame.sofTicks sourceNs:source.now];
   assert(source.seen.count == 3);
   [source hostTick:source.now];
   assert(source.seen.count == 4 && [source.seen.lastObject[@"buffer"] pointerValue] == slow);
@@ -1310,10 +1441,15 @@ static void pixelPath(void)
   gModeChanged = restartProvider;
 }
 
-int main(void)
+int main(int argc, const char **argv)
 {
   @autoreleasepool {
     gLog = os_log_create("com.unixnu.PianoCamera", "host-tests");
+    if (argc == 2 && !strcmp(argv[1], "--anti-banding")) {
+      antiBanding();
+      return 0;
+    }
+    fixtureCountry = @"GB";
     metadata();
     invalidFrames();
     lifecycle();
@@ -1327,7 +1463,8 @@ int main(void)
     encoderHold();
     poolMemory();
     pixelPath();
-    puts("PASS 13 camera provider scenarios (including 18 live samples across all four formats, and the kext's NV12 pixel path)");
+    antiBanding();
+    puts("PASS 14 camera provider scenarios (including 18 live samples across all four formats, and the kext's NV12 pixel path)");
   }
   return 0;
 }

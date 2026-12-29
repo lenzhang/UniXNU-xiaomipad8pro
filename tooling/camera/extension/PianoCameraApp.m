@@ -5,6 +5,7 @@
 //        result (default 60 s); "needs user approval" means Settings › General › Login Items & Extensions › Camera Extensions
 //   ... deactivate [SECONDS]                                                         the deactivation request
 //   ... properties                                                                   the extension's state as sysextd has it
+//   ... anti-banding [0|50|60|auto]                                                  system setting, read at next open
 //   ... window                                                                       the status window described below
 // Exit status: 0 completed (or the properties were read), 3 waiting for the user's approval, 1 failed, 2 usage.
 // Opened as an app (Finder, Launchpad, `open -a PianoCamera`: LaunchServices starts it with no command and names it in
@@ -12,6 +13,7 @@
 // state as sysextd has it, and buttons to activate it, to open the Camera Extensions settings and to open Photo Booth (the camera's
 // picture). That is what a camera extension's container app is for in Apple's design; a command still never opens a window.
 #import <AppKit/AppKit.h>
+#import "CameraAntiBanding.h"
 #import <Foundation/Foundation.h>
 #import <SystemExtensions/SystemExtensions.h>
 
@@ -66,12 +68,22 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
 }
 @end
 
+// Shared with the extension across users. A nil value restores the regional choice.
+static BOOL saveAntiBanding(NSNumber *number)
+{
+  CFPreferencesSetValue(CFSTR("AntiBandingHz"), (__bridge CFNumberRef)number, kPianoCameraDomain,
+                        kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+  return CFPreferencesSynchronize(kPianoCameraDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+}
+
 // The status window. PIANO_CAMERA_WINDOW_TEST=1 (the host check) prints the window's size and the first state line, then quits.
 @interface Panel : NSObject <NSApplicationDelegate, NSWindowDelegate, OSSystemExtensionRequestDelegate>
 @property(strong) NSWindow *window;
 @property BOOL reopenPending;
 @property(strong) NSTextField *state;
 @property(strong) NSButton *activate;
+@property(strong) NSSegmentedControl *mains;
+@property NSInteger savedSegment;
 @property(strong) OSSystemExtensionRequest *request;
 @end
 
@@ -124,6 +136,19 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
   return button;
 }
 
+- (void)chooseMains:(NSSegmentedControl *)sender
+{
+  NSInteger index = sender.selectedSegment;
+  if (index < 0) return;
+  if (!saveAntiBanding(index ? @[@0, @50, @60][index - 1] : nil)) {
+    sender.selectedSegment = self.savedSegment;
+    [self show:@"Could not save anti-banding. Changing the system setting requires write access to system preferences."];
+    return;
+  }
+  self.savedSegment = index;
+  [self show:@"Anti-banding saved. Reopen the camera to use it."];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note
 {
   NSTextField *title = [NSTextField labelWithString:@"Piano Camera"];
@@ -136,12 +161,19 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
     self.activate, [self button:@"Camera Extension Settings…" action:@selector(openSettings:)],
     [self button:@"Open Photo Booth" action:@selector(openPhotoBooth:)]
   ]];
-  NSStackView *column = [NSStackView stackViewWithViews:@[title, about, self.state, buttons]];
+  self.mains = [NSSegmentedControl segmentedControlWithLabels:@[@"Region", @"Off", @"50 Hz", @"60 Hz"]
+                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                           target:self action:@selector(chooseMains:)];
+  NSNumber *choice = pianoAntiBandingOverride();
+  self.savedSegment = !choice ? 0 : choice.intValue == 0 ? 1 : choice.intValue == 50 ? 2 : 3;
+  self.mains.selectedSegment = self.savedSegment;
+  NSStackView *lighting = [NSStackView stackViewWithViews:@[[NSTextField labelWithString:@"Anti-banding"], self.mains]];
+  NSStackView *column = [NSStackView stackViewWithViews:@[title, about, lighting, self.state, buttons]];
   column.orientation = NSUserInterfaceLayoutOrientationVertical;
   column.alignment = NSLayoutAttributeLeading;
   column.spacing = 14;
   column.edgeInsets = NSEdgeInsetsMake(20, 20, 20, 20);
-  self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 240)
+  self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 280)
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
@@ -149,7 +181,7 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
   self.window.title = @"Piano Camera";
   self.window.releasedWhenClosed = NO;
   self.window.contentView = column;
-  [self.window setContentSize:NSMakeSize(560, 240)];
+  [self.window setContentSize:NSMakeSize(560, 280)];
   [self.window center];
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activate];
@@ -280,12 +312,35 @@ static int runWindow(void)
   return 0;
 }
 
+// Like the extension's regional default this is system-wide. The host and the
+// camera extension run as different users. Never write a private app default.
+static int antiBanding(int argc, const char *argv[])
+{
+  if (argc > 2) {
+    const char *value = argv[2];
+    if (argc != 3 || (strcmp(value, "auto") && strcmp(value, "0") && strcmp(value, "50") && strcmp(value, "60"))) {
+      fprintf(stderr, "usage: PianoCamera anti-banding [0|50|60|auto]\n");
+      return 2;
+    }
+    NSNumber *number = !strcmp(value, "auto") ? nil : @(atoi(value));
+    if (!saveAntiBanding(number)) {
+      fprintf(stderr, "PianoCamera: cannot save system anti-banding preference. Check system preference write access.\n");
+      return 1;
+    }
+  }
+  const unsigned hz = pianoPreferredAntiBandingHz();
+  if (hz) printf("PianoCamera: anti-banding %u Hz on next open\n", hz);
+  else puts("PianoCamera: anti-banding off on next open");
+  return 0;
+}
+
 int main(int argc, const char *argv[])
 {
   @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (openedAsApp(argc) || (argc > 1 && !strcmp(argv[1], "window"))) return runWindow();
     const char *cmd = argc > 1 ? argv[1] : "properties";
+    if (!strcmp(cmd, "anti-banding")) return antiBanding(argc, argv);
     const double wait = argc > 2 ? atof(argv[2]) : 60;
     dispatch_queue_t q = dispatch_get_main_queue();
     OSSystemExtensionRequest *request = nil;
@@ -293,7 +348,7 @@ int main(int argc, const char *argv[])
     else if (!strcmp(cmd, "deactivate")) request = [OSSystemExtensionRequest deactivationRequestForExtension:kExtension queue:q];
     else if (!strcmp(cmd, "properties")) request = [OSSystemExtensionRequest propertiesRequestForExtension:kExtension queue:q];
     else {
-      fprintf(stderr, "usage: PianoCamera activate|deactivate [SECONDS] | properties | window\n");
+      fprintf(stderr, "usage: PianoCamera activate|deactivate [SECONDS] | properties | window | anti-banding [0|50|60|auto]\n");
       return 2;
     }
     printf("PianoCamera: %s %s from %s (uid %d)\n", cmd, kExtension.UTF8String, NSBundle.mainBundle.bundlePath.UTF8String, getuid());

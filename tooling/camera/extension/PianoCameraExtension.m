@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include "CameraLiveParallel.h"
 #import "Devices.h"
+#import "CameraAntiBanding.h"
 #include "CameraOutput.h"
 
 // Private CoreMediaIO exports (CoreMediaIO.tbd:21,51, no SDK header declares them). Weak-import so a future OS that drops
@@ -32,6 +33,9 @@ static const unsigned kPianoStreamFormats[kPianoOutputFormatCount] = {
 // the hardware writes) and two resized formats; there is no CPU ISP and no native BGRA format. Decided once, before the devices
 // are published; a kext that answers the other mode at stream start makes the provider exit, so it restarts with the right formats.
 static BOOL gPix;
+// Both sensors share one pipeline. A delayed wake must yield to a newer CMIO selection.
+// Guarded by the PianoStreamSource class lock across open and publication.
+static uint64_t gCameraSelection;
 static const unsigned kPianoPixFormats[] = {kPianoOutput1080p, kPianoOutput720p, kPianoOutputVga};
 enum { kPianoPixFormatCount = sizeof kPianoPixFormats / sizeof kPianoPixFormats[0] };
 static void restartProvider(void)
@@ -54,6 +58,8 @@ static void (*gModeChanged)(void) = restartProvider;
   dispatch_queue_t _outputQueue, _captureQueue;
   NSObject *_lifecycleLock;
   uint64_t _generation; // Written under the lifecycle lock, stable until the reader drains.
+  uint64_t _selection;
+  unsigned _reconnects;
   int32_t _nativeWidth, _nativeHeight;
   uint32_t _sensor;
   BOOL _pix, _modeLogged;                       // hardware NV12 source (gPix at init)
@@ -65,7 +71,7 @@ static void (*gModeChanged)(void) = restartProvider;
   NSUInteger _activeFormat;
   CMTime _duration, _maxDuration;
   CVPixelBufferRef _latest, _rendered;
-  uint64_t _latestSequence, _latestDrops, _latestSourceNs;
+  uint64_t _latestSequence, _latestDrops, _latestSourceNs, _latestSof;
   uint64_t _frame, _dropped, _repeated, _sourceFrames, _staleTicks, _discontinuities;
   uint64_t _lastPublishedSequence, _lastPresentationTicks, _lastPresentationNs, _lastDropCount, _firstDropCount;
   BOOL _configurationChanged, _stalled;
@@ -410,6 +416,7 @@ static void attachColorMatrix(CVPixelBufferRef pb, BOOL bt601)
         discontinuity:gap ? CMIOExtensionStreamDiscontinuityFlagSampleDropped : CMIOExtensionStreamDiscontinuityFlagNone
              hostTime:(uint64_t)ns.value];
   CFRelease(sample);
+  _reconnects = 0;
   if (++_frame == 1)
     os_log(gLog, "camera first sample sensor=%u index=%lu seq=%llu pts_ns=%lld pool=%u", _sensor,
            (unsigned long)_activeFormat, sequence, ns.value, (unsigned)kPianoDeliveryBuffers);
@@ -437,7 +444,7 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
   const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   if ([self sourceDriven] && _lastPresentationNs && _latestSequence == _lastPublishedSequence) {
     const uint64_t interval = (uint64_t)llround(CMTimeGetSeconds(_duration) * NSEC_PER_SEC);
-    if (now < _lastPresentationNs + interval + interval / 2) return;
+    if (now < MAX(_latestSourceNs, _lastPresentationNs) + interval + interval / 2) return;
   }
   [self tickAtSourceTime:now];
 }
@@ -534,7 +541,17 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
       os_log(gLog, "camera cpu420v-v1 sensor=%u size=%zux%zu Y=%zu UV=%zu complete-before-send", _sensor,
              CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb),
              CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
-    [self publish:pb ticks:mach_absolute_time() sequence:realCamera ? _latestSequence : _frame + 1
+    // First presentation uses exactly the CSID time used by exposure and the ring.
+    // A paced duplicate advances by one negotiated interval from that timeline.
+    uint64_t ticks = mach_absolute_time();
+    if (realCamera) {
+      ticks = _latestSof;
+      if (_lastPublishedSequence == _latestSequence)
+        ticks = _lastPresentationTicks + CMClockConvertHostTimeToSystemUnits(_duration);
+      else if (ticks <= _lastPresentationTicks)
+        ticks = _lastPresentationTicks + CMClockConvertHostTimeToSystemUnits(CMTimeMake(1, 1000000));
+    }
+    [self publish:pb ticks:ticks sequence:realCamera ? _latestSequence : _frame + 1
             drops:_latestDrops + atomic_load(&_captureDropped)];
   }
   if (!realCamera) CVPixelBufferRelease(pb);
@@ -610,7 +627,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
 }
 
 // Called only with a fully converted, immutable source after its RAW lease has been returned.
-- (void)acceptSource:(CVPixelBufferRef)pb sequence:(uint64_t)sequence drops:(uint64_t)drops sourceNs:(uint64_t)sourceNs
+- (void)acceptSource:(CVPixelBufferRef)pb sequence:(uint64_t)sequence drops:(uint64_t)drops sof:(uint64_t)sof sourceNs:(uint64_t)sourceNs
 {
   // Backpressure bounds this handoff to one frame instead of accumulating an async queue of sources.
   dispatch_sync(_outputQueue, ^{
@@ -621,6 +638,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
     self->_latestSequence = sequence;
     self->_latestDrops = drops;
     self->_latestSourceNs = sourceNs;
+    self->_latestSof = sof;
     ++self->_sourceFrames;
     if (self->_stalled) os_log(gLog, "camera source resumed sensor=%u seq=%llu", self->_sensor, sequence);
     self->_stalled = NO;
@@ -657,7 +675,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       if (valid && !result && atomic_load(&_running)) {
         _lastReadSequence = frame.sequence;
         // Detect stalls from the arrival of the last complete image so sensor readout and ISP latency do not break the timeline.
-        [self acceptSource:pb sequence:frame.sequence drops:frame.drops sourceNs:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
+        [self acceptSource:pb sequence:frame.sequence drops:frame.drops sof:frame.sofTicks sourceNs:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
       } else atomic_fetch_add(&_captureDropped, 1);
       if (pb) CVPixelBufferRelease(pb);
       if (result) {
@@ -672,7 +690,19 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
     // it before this block runs, so only close the failing generation.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       @synchronized (self->_lifecycleLock) {
-        if (self->_generation == generation) [self stopCurrentStreamAndReturnError:NULL];
+        if (self->_generation != generation) return;
+        const BOOL clean = [self stopCurrentStreamAndReturnError:NULL];
+        // Piano reports a sleep interruption as Aborted. NotOpen also means
+        // another app took over on Piano, so it must not start a reconnect.
+        // Donor bounds: 350 ms after teardown, at most three without delivery.
+        if (!clean || failure != kIOReturnAborted || self->_reconnects >= 3) return;
+        ++self->_reconnects;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          @synchronized (self->_lifecycleLock) {
+            if (self->_generation == generation) [self beginCurrentStream:NULL];
+          }
+        });
       }
     });
   }
@@ -710,6 +740,11 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       }
     }
     if (!result) {
+      // ErhaiCameraExtension.m (BSD-2-Clause-Patent). Every new ABI 2
+      // connection, including a wake, gets its own immutable Start choice.
+      const uint32_t hz = pianoPreferredAntiBandingHz();
+      IOReturn property = IOConnectSetCFProperty(_connection, CFSTR("AntiBandingHz"), (__bridge CFNumberRef)@(hz));
+      if (property) os_log(gLog, "AntiBandingHz=%u not applied (%#x), continuing with kernel default", hz, property);
       step = "abi2-start";
       PianoCameraLiveStartArgs req = {kPianoCameraLiveVersion, _sensor};
       result = liveCall(_connection, kPianoCameraLiveStart, &req, sizeof req, NULL, 0);
@@ -744,33 +779,44 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   @synchronized (_lifecycleLock) {
     if (atomic_load(&_running)) return YES;
     [self stopCurrentStreamAndReturnError:NULL];
-    _lastReadSequence = _ispTotal = _ispMax = _converted = 0;
-    atomic_store(&_captureDropped, 0);
-    dispatch_sync(_outputQueue, ^{
-      self->_frame = self->_dropped = self->_repeated = self->_sourceFrames = self->_staleTicks = self->_discontinuities = 0;
-      self->_lastPublishedSequence = self->_lastPresentationTicks = self->_lastPresentationNs = self->_lastDropCount = 0;
-      self->_firstDropCount = 0;
-      self->_latestSequence = self->_latestDrops = self->_latestSourceNs = 0;
-      self->_stalled = self->_configurationChanged = NO;
-    });
-    if (![self openLiveAndReturnError:outError]) return NO;
     ++_generation;
-    atomic_store(&_running, true);
-    dispatch_sync(_outputQueue, ^{
-      self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_outputQueue);
-      self->_timerCancelled = dispatch_semaphore_create(0);
-      dispatch_semaphore_t cancelled = self->_timerCancelled;
-      dispatch_source_set_cancel_handler(self->_timer, ^{ dispatch_semaphore_signal(cancelled); });
-      __weak PianoStreamSource *weakSelf = self;
-      dispatch_source_set_event_handler(self->_timer, ^{ [weakSelf tick]; });
-      [self retimeOutput];
-      dispatch_resume(self->_timer);
-      os_log(gLog, "camera stream start sensor=%u index=%lu duration=%lld/%d source_fps=%d", self->_sensor,
-             (unsigned long)self->_activeFormat, self->_duration.value, self->_duration.timescale, kPianoNativeFps);
-    });
-    if (_sensor) dispatch_async(_captureQueue, ^{ [self readLive]; });
-    return YES;
+    _reconnects = 0;
+    return [self beginCurrentStream:outError];
   }
+}
+
+// Under the lifecycle lock. Stop and a later Start retire any pending wake.
+- (BOOL)beginCurrentStream:(NSError **)outError
+{
+  _lastReadSequence = _ispTotal = _ispMax = _converted = 0;
+  atomic_store(&_captureDropped, 0);
+  dispatch_sync(_outputQueue, ^{
+    self->_frame = self->_dropped = self->_repeated = self->_sourceFrames = self->_staleTicks = self->_discontinuities = 0;
+    self->_lastPublishedSequence = self->_lastPresentationTicks = self->_lastPresentationNs = self->_lastDropCount = 0;
+    self->_firstDropCount = 0;
+    self->_latestSequence = self->_latestDrops = self->_latestSourceNs = self->_latestSof = 0;
+    self->_stalled = self->_configurationChanged = NO;
+  });
+  @synchronized (PianoStreamSource.class) {
+    if (_reconnects && _selection != gCameraSelection) return NO;
+    if (![self openLiveAndReturnError:outError]) return NO;
+    if (_sensor) _selection = ++gCameraSelection;
+  }
+  atomic_store(&_running, true);
+  dispatch_sync(_outputQueue, ^{
+    self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_outputQueue);
+    self->_timerCancelled = dispatch_semaphore_create(0);
+    dispatch_semaphore_t cancelled = self->_timerCancelled;
+    dispatch_source_set_cancel_handler(self->_timer, ^{ dispatch_semaphore_signal(cancelled); });
+    __weak PianoStreamSource *weakSelf = self;
+    dispatch_source_set_event_handler(self->_timer, ^{ [weakSelf tick]; });
+    [self retimeOutput];
+    dispatch_resume(self->_timer);
+    os_log(gLog, "camera stream start sensor=%u index=%lu duration=%lld/%d source_fps=%d", self->_sensor,
+           (unsigned long)self->_activeFormat, self->_duration.value, self->_duration.timescale, kPianoNativeFps);
+  });
+  if (_sensor) dispatch_async(_captureQueue, ^{ [self readLive]; });
+  return YES;
 }
 
 - (IOReturn)stopLive:(PianoCameraLiveStatus *)state
@@ -793,7 +839,9 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
 - (BOOL)stopStreamAndReturnError:(NSError **)outError
 {
   @synchronized (_lifecycleLock) {
-    return [self stopCurrentStreamAndReturnError:outError];
+    const BOOL clean = [self stopCurrentStreamAndReturnError:outError];
+    ++_generation;
+    return clean;
   }
 }
 
@@ -830,7 +878,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   os_log(gLog, "camera stream stop sensor=%u pix=%u result=%#x state=%u clean=%u guard=%u smmu=%#x capture_dropped=%llu kernel_drops=%llu converted=%llu isp_avg_ns=%llu isp_max_ns=%llu",
          _sensor, _pix, result, state.state, state.cleanOff, state.guardFault, state.smmuFault, (uint64_t)atomic_load(&_captureDropped),
          state.dropped, _converted, _converted ? _ispTotal / _converted : 0, _ispMax);
-  if (!result && _sensor && (state.state != kPianoCameraStopped || !state.cleanOff || state.guardFault || state.smmuFault))
+  if (!result && _sensor && (state.state != kPianoCameraStopped || state.failedStep || !state.cleanOff || state.guardFault || state.smmuFault))
     result = kIOReturnIOError;
   return ioResult(result, outError);
 }

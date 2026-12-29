@@ -106,8 +106,8 @@ def build_package(package, version, build):
     signing_hash = identity()
     env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
     frameworks = {
-        HOST: ("Foundation", "SystemExtensions", "AppKit"),   # AppKit: the status window when opened as an app
-        EXT: ("Foundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
+        HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit"),   # AppKit: the status window when opened as an app
+        EXT: ("Foundation", "CoreFoundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
         CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
     }
     with tempfile.TemporaryDirectory() as temp:

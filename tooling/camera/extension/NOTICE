@@ -1,2 +1,11 @@
 The activation host and CMIO pattern provider are based on UniXNU-piano
 commit 87bc68f2, BSD-2-Clause-Patent. Copyright holder Leo Zhang.
+
+The anti-banding preference, camera property, frame clock and standby
+reopen logic in CameraAntiBanding.h, PianoCameraApp.m and
+PianoCameraExtension.m adapt userland/camera-extension/ErhaiCameraExtension.m
+from yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+(revisions 0f170c4a59f52a4ba78203c4b9b8f229ec399751 and
+e90211e4680e0080334387d7ce6921540edc3aec). Copyright (c) 2026 yzddMr6
+and contributors. All rights reserved. BSD-2-Clause-Patent, see
+LICENSE.antibanding. Piano uses its existing extension and handover policy.
