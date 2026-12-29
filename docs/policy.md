@@ -162,13 +162,15 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 
 #### 4.1 The power state of background services (slim, 2026-11-22)
 
-The static list of services turned off on piano was the VM-era Data-seed trim (a 4 GiB 27.0.1 guest); natively only the labels with
-native evidence stay off (class A: watchdogd, xprotectd, mobileactivationd, cryptexd, AppSSODaemon,
-routined; fskitd until a retest of its own). The RAM boot slim-dyn1 (2026-11-22) measured them on 27.3: PerfPowerServices 100 % of a
-core before the enumeration fix (§12.2, now enabled for Battery history), xprotectd exit 1 in a respawn loop, AppSSODaemon SIGABRT every 10 s once the login window asks for it (the login did not
-complete), routined an on-demand respawn every ~10 s (exit 0). Siri.agent is Apple's: its override follows the Siri setting
-(disabled while Siri is off, as on any Mac). The other 33 user and 8 system services are enabled again by an install step, and the
-agent adds a power state on top:
+The static list of services turned off on piano was the VM-era Data-seed trim (a 4 GiB 27.0.1 guest). Those old VM-only exclusions
+are not the current policy: cryptexd, AppSSODaemon and fskitd are restored, with fskitd available for FSKit FAT/exFAT USB sticks.
+The current, receipt-backed list is `tooling/userland/services/disabled-jobs` (`docs/userland.md`, “Boot quiet policy”); it keeps
+only measured native failure/respawn hazards and the owner's explicit telemetry/privacy choices. The RAM boot slim-dyn1
+(2026-11-22) measured the old candidates on 27.3: PerfPowerServices 100 % of a core before the enumeration fix (§12.2, now enabled
+for Battery history), xprotectd exit 1 in a respawn loop, AppSSODaemon SIGABRT every 10 s once the login window asked for it
+(the login did not complete), routined an on-demand respawn every ~10 s (exit 0). Siri.agent is Apple's: its override follows the
+Siri setting (disabled while Siri is off, as on any Mac). The other 33 user and 8 system services are enabled again by an install
+step, and the agent adds a power state on top:
 - **States.** Normal: on power with Low Power Mode off, or High Power on battery. Save: Low Power Mode on, or on battery outside
   High Power. The power source is `com.apple.system.powersources.source` (read with `pmset -g ps`), the modes the two notify names
   above. Save is applied after 30 s of a stable wish (PD renegotiation, fast-charge flaps) and never before 120 s of uptime;

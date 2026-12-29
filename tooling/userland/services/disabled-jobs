@@ -17,11 +17,10 @@
 com.apple.watchdogd  # no IOWatchdog on this board: traps at every start, and the kernel panics when a running one is stopped
 com.apple.mobileactivationd  # crashes validating a factory identity (UIK, UCRT) only Apple hardware carries; lskdd and App Store hang on it
 com.apple.prngseedd  # seputil finds no Secure Enclave and exits; started again every 10 s
-com.apple.security.xprotectd EndpointSecurityDriver  # exits at once without the EndpointSecurity driver; started again every 10 s
-com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same driver: exits 35, started again every 30-70 s
+com.apple.security.xprotectd EndpointSecurityDriver  # EndpointSecurity is absent and its clients can panic the kernel; xprotectd also respawns every 10 s
+com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same absent driver and kernel-panic hazard; exits 35, started again every 30-70 s
 com.apple.fairplayd com_apple_driver_FairPlayIOKit  # exits without the FairPlay driver; started again every 10 s (360 an hour)
 com.apple.lskdd com_apple_driver_FairPlayIOKit  # same driver: exit 92 every 10 s
-gui/com.apple.mediaanalysisd  # stores what our Vision requests answer in the Photos library, and they are not right yet (W-223)
 
 # No harm of the kind above: telemetry, ads and search feedback that this tablet has had off since 2026-11-28. A privacy choice, the
 # owner's: taking a line out turns the job on again.
