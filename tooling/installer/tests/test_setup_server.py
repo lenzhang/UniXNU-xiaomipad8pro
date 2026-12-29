@@ -7,6 +7,7 @@ reads."""
 import json
 import os
 import threading
+import time
 from unittest import mock
 
 from tablet_files import Case, Fastboot, Release, Shell, tablet
@@ -254,6 +255,32 @@ class Protocol(Case):
         self.assertEqual(self.check(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))
         # The retry carried on: the table and the ESP were not made twice.
         self.assertEqual([entry[0] for entry in t.log if entry[0] in ('table', 'mkfs.fat')], ['table', 'mkfs.fat'])
+
+    def test_the_network_can_be_changed_before_a_check(self):
+        t = self.installed()
+        net = self.folder / 'piano-net'
+        net.write_text('#!/bin/sh\ncase "$1" in\nscan) echo \'{"ssid":"home","signal":3,"secure":true}\';;\n'
+                       'status) echo \'{"state":"COMPLETED","ip":"192.0.2.2"}\';;\nconnect) exit 0;;\nesac\n')
+        net.chmod(0o755)
+        server, sent = self.server(t, net)
+        server.online = lambda: True
+        calls, seen = [], threading.Event()
+        def latest():
+            calls.append(1)
+            seen.set()
+            return None
+        server.latest_release = latest
+        self.act(server, dict(action='change_network'))
+        self.assertEqual((json.loads(sent[-1])['screen'], server.mode, calls), ('wifi', 'check-update', []))
+        self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy=''))
+        self.assertTrue(seen.wait(5))
+        for _ in range(200):
+            if server.checking is None:
+                break
+            time.sleep(0.01)
+        self.assertEqual(calls, [1])
+        shown = [self.check(line) for line in sent if self.check(line)['screen'] == 'welcome'][-1]
+        self.assertEqual(shown['update_check']['state'], 'up_to_date')
 
     def test_a_low_battery_stops_before_anything_is_written(self):
         t = self.tablet()
