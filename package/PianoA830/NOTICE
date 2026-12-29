@@ -61,4 +61,5 @@ adreno830/LICENSE.
 
 Reader wakeups and the GX-off IRQ regression are adapted from onepluspad-2pro-macos
 5ad7e1b4 and 1817a656 (UPSTREAM). Copyright (c) 2026 NativeAdreno contributors.
-SPDX-License-Identifier: MIT. See adreno830/LICENSE.
+See adreno830/LICENSE.
+SPDX-License-Identifier: MIT
