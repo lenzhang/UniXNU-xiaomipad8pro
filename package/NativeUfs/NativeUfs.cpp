@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/NativeUfs.cpp
+// leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Native UFS transport and root/store publication. Without root enable, matching alone touches no MMIO.
 #include <IOKit/IOService.h>
 #include <IOKit/IOKitKeys.h>
@@ -1632,6 +1634,11 @@ static unsigned storeMode (void)
 
 extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
 
+extern "C" bool native_ufs_system_partition (void)
+{
+  return gPoolOnly && !strcmp (gStorePartition, "macos");
+}
+
 extern "C" unsigned native_ufs_store_gpt_check (void);
 
 // Returns 1 and the first absolute 4096-byte LBA of the window, 0 on refusal (reason in *why, may be null).
@@ -1651,13 +1658,14 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
                                   (gStoreGeometry.imageBytes + 4095) / 4096, &part, &imageBlocks, &reason)) {}
   else {
     uint64_t partition = part.blocks;
-    const uint64_t reserve = reserveBlocks ();
+    const bool system = native_ufs_system_partition ();
+    const uint64_t reserve = system ? 0 : reserveBlocks ();
     if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
-    else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
+    else if (!system && partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
     else {
       // The reserve at the end of the partition belongs to the diagnostic log (its last 32 MiB, with the export region below them);
       // the store ends just below it.
-      uint64_t first = storeWindowFirst (part, reserve, blocks);
+      uint64_t first = system ? part.first : storeWindowFirst (part, reserve, blocks);
       // UniXNU-piano: data-store-lba=N (a second store, docs/k273-line.md): the window only at LBA N. Another place (another
       // partition, seed size or reserve) is refused before anything is read or written there.
       uint64_t expected = 0;
@@ -1689,6 +1697,123 @@ extern "C" int native_ufs_store_ready (void)
 {
   if (gStoreGeometryValid && gHost.ready) return 1;
   return gHost.poisoned || __atomic_load_n (&native_ufs_root_failure, __ATOMIC_ACQUIRE) ? -1 : 0;
+}
+
+namespace {
+// UNMAP (RootUnmap.h) of `blocks` blocks at `lba` on LUN 0, one descriptor; hostIssue confines it to the store window's page area.
+// The timeout is Linux's for UNMAP (sd.c sd_setup_unmap_cmnd: SD_TIMEOUT, 30 s): a large unmap may take the device a while, and a
+// command that times out stops the controller for every LUN (hostAwait).
+static constexpr uint32_t kUnmapTimeoutUs = 30000000;
+static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
+{
+  *scsi = 0xffff;
+  if (!gHost.ready || !blocks) return kIOReturnBadArgument;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  gRootDiagnostic.lba = lba;
+  uint8_t cdb[10];
+  if (!hostClearUcd (slot)) { hostSlotGive (slot, pooled); return kIOReturnNotReady; }
+  ufsUnmapCommand (cdb, slot.data, lba, blocks);
+  IOReturn status;
+  bool live = false;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, 0, cdb, 10, 1, kUfsUnmapListBytes, kUnmapTimeoutUs, scsi, nullptr, 0, &live);
+    if (!hostRetryable (status, *scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+// A command that reads at most `bytes` (a multiple of 4, at most kDataMax) into dst on a pooled slot, taking a short answer:
+// *got the bytes received. For the run-time probes (READ CAPACITY(16), INQUIRY); BUSY is retried as for reads.
+static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, uint32_t bytes, void *dst, uint32_t *got,
+                                   uint32_t *scsi)
+{
+  *got = 0;
+  *scsi = 0xffff;
+  if (!gHost.ready || !dst || !bytes || bytes > kDataMax || (bytes & 3)) return kIOReturnBadArgument;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  IOReturn status;
+  bool live = false;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, lun, cdb, cdbLength, 2, bytes, 1000000, scsi, nullptr, 0, &live, got);
+    if (!hostRetryable (status, *scsi, attempt)) break;
+  }
+  if (status == kIOReturnSuccess) memcpy (dst, slot.data, *got);
+  else *got = 0;
+  hostSlotGive (slot, pooled);
+  return status;
+}
+}
+
+// Unmap of the store's freed pages (RootUnmap.h). native_ufs_store_unmap_open asks LUN 0, once the window is open read-write, what
+// Linux's sd asks it: READ CAPACITY(16), the Block Limits and the Logical Block Provisioning VPD pages. When the LU supports UNMAP
+// it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
+// on (the caller's page area; the window blocks below it, the store's header and bitmap, never). 0 with the reason in *why otherwise,
+// and nothing is ever unmapped.
+static uint32_t gStoreUnmapMax;
+static uint64_t gStoreUnmapFailures;   // the first four get a console line
+extern "C" int native_ufs_store_unmap_open (uint64_t floor, uint32_t *maxBlocks, const char **why)
+{
+  const char *reason = "";
+  *maxBlocks = 0;
+  if (storeMode () != 2) reason = "the store is not read-write";
+  else if (!gStoreGeometryValid || !gHost.ready) reason = "no store layout";
+  else if (!gStoreRegionBlocks) reason = "no store window";
+  else if (gStoreUnmapFloor) reason = "already open";
+  else if (floor < 2 || floor >= gStoreRegionBlocks) reason = "no page area in the window";
+  else {
+    uint8_t rc16[32] = {}, b0[64] = {}, b2[8] = {};
+    uint32_t rc16Bytes = 0, b0Bytes = 0, b2Bytes = 0, rcScsi = 0, b0Scsi = 0, b2Scsi = 0;
+    // READ CAPACITY(16) (SBC-4: 9Eh, service action 10h, allocation length in bytes 10..13); INQUIRY with EVPD (SPC-4: 12h, page
+    // code in byte 2, allocation length in bytes 3..4). An LU that refuses a page answers CHECK CONDITION: the page is absent.
+    const uint8_t readCapacity[16] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sizeof rc16, 0, 0 };
+    const uint8_t blockLimits[6] = { 0x12, 1, 0xb0, 0, sizeof b0, 0 };
+    const uint8_t provisioning[6] = { 0x12, 1, 0xb2, 0, sizeof b2, 0 };
+    const IOReturn rc = hostScsiReadShort (0, readCapacity, sizeof readCapacity, sizeof rc16, rc16, &rc16Bytes, &rcScsi);
+    if (rc == kIOReturnSuccess && hostScsiReadShort (0, blockLimits, sizeof blockLimits, sizeof b0, b0, &b0Bytes, &b0Scsi) != kIOReturnSuccess)
+      b0Bytes = 0;
+    if (rc == kIOReturnSuccess && hostScsiReadShort (0, provisioning, sizeof provisioning, sizeof b2, b2, &b2Bytes, &b2Scsi) != kIOReturnSuccess)
+      b2Bytes = 0;
+    UfsUnmapLimits limits;
+    const uint32_t max = ufsUnmapSupport (rc16, rc16Bytes, b0, b0Bytes, b2, b2Bytes, &limits, &reason);
+    IOLog ("NativeUfs: unmap probe: READ CAPACITY(16) %#x/%#x (%u bytes) LBPME %u LBPRZ %u; Block Limits VPD %#x (%u bytes): max %u "
+           "blocks, %u descriptors, granularity %u, alignment %u; Provisioning VPD %#x (%u bytes) LBPU %u\n", rc, rcScsi, rc16Bytes,
+           rc16[14] >> 7 & 1, rc16[14] >> 6 & 1, b0Scsi, b0Bytes, limits.deviceMaxBlocks, limits.maxDescriptors, limits.granularity,
+           limits.alignment, b2Scsi, b2Bytes, b2Bytes >= 8 ? b2[5] >> 7 : 0);
+    if (max) {
+      gStoreUnmapMax = max;
+      gStoreUnmapFloor = floor;
+      *maxBlocks = max;
+    }
+  }
+  if (why) *why = reason;
+  return *maxBlocks != 0;
+}
+
+// UNMAP of the window's blocks [rel, rel + blocks), in commands of at most the LU's limit. Only inside the page area that
+// native_ufs_store_unmap_open was given (and hostIssue checks every command again). 1 done, 0 refused or failed (the blocks then
+// hold what they held, or zeros where the device got to them).
+extern "C" int native_ufs_store_unmap (uint64_t rel, uint64_t blocks)
+{
+  uint64_t lba = 0;
+  if (!gStoreUnmapFloor || !ufsUnmapWindowRun (gStoreRegionFirst, gStoreRegionBlocks, gStoreUnmapFloor, rel, blocks, &lba)) return 0;
+  while (blocks) {
+    const uint32_t chunk = blocks > gStoreUnmapMax ? gStoreUnmapMax : static_cast<uint32_t> (blocks);
+    uint32_t scsi = 0;
+    const IOReturn status = hostUnmap4k (lba, chunk, &scsi);
+    if (status != kIOReturnSuccess) {
+      const uint64_t failures = __atomic_add_fetch (&gStoreUnmapFailures, 1, __ATOMIC_RELAXED);
+      if (failures <= 4)
+        IOLog ("NativeUfs: UNMAP of %u blocks at LBA %llu failed: %#x, SCSI status %#x, sense %05x%s\n", chunk, lba, status, scsi,
+               gRootDiagnostic.sense.load (), failures == 4 ? " (later failures are only counted by NativeRamBlock)" : "");
+      return 0;
+    }
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
 }
 
 extern "C" unsigned native_ufs_store_data_slots (void)
@@ -3470,9 +3595,14 @@ bool NativeUfs::start (IOService *provider)
   if (!PE_parse_boot_argn ("native-ufs-suspend-abort-test", &gAbortTest, sizeof (gAbortTest))) gAbortTest = 0;
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
-  if ((!rootMode && !poolArgs) || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
-    return false;
-  }
+  if (!OSDynamicCast (IOPlatformExpertDevice, provider)) return false;
+  // Both success and terminal failure wake the IOBSD publisher. The nub match does neither.
+  struct PublishLayout {
+    ~PublishLayout () {
+      IOService::publishResource ("NativeUfsRoot", gStoreGeometryValid ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+  } publishLayout;
+  if (!rootMode && !poolArgs) return false;
   // Leave room to detect truncation past the 31-character root name limit.
   char part[37] = {};
   char shared[37] = {};
@@ -3507,7 +3637,7 @@ bool NativeUfs::start (IOService *provider)
                                              store, bindLba, storeMode ()) ||
                     bootArgOccurrences ("native-ufs-root") != 1 || bootArgOccurrences ("data-store-part") > 1 ||
                     bootArgOccurrences ("data-store-lba") > 1 || bootArgOccurrences ("data-persist") != 1)))) {
-    rootDiagnosticFailure ("pool-only requires native-ufs-root=1, a macos_data or linux_data store and data-persist=2");
+    rootDiagnosticFailure ("pool-only requires native-ufs-root=1, a macos_data, linux_data or macos store and data-persist=2");
     gPowerJoin = -1;
     return false;
   }

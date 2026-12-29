@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/NativeRamBlock.cpp
+// leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -22,6 +24,7 @@
 #include <libkern/libkern.h>
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
+#include "DirectUnmap.h"
 #include "DirectAsync.h"
 #include "BatchPublish.h"
 #include "SplitDirect.h"
@@ -55,6 +58,9 @@ uint8_t native_ram_block_seed_sha256[32];
 // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
 // without the provider keeps the volatile disk.
 unsigned native_ufs_store_mode(void);
+bool native_ufs_system_partition(void);
+int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
+int native_ufs_store_unmap(uint64_t, uint64_t);
 int native_ufs_store_open(uint64_t, uint64_t *, const char **);
 int native_ufs_store_read(uint64_t, uint32_t, void *);
 int native_ufs_store_write(uint64_t, uint32_t, const void *);
@@ -232,6 +238,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
   DirectStagePool staging;
   uint32_t stageCap = kDirectStagePages;   // the longest staged command
   bool storeAttached = false;
+  bool storeUnmap = false;
+  void storeUnmapOpen();
   // UniXNU-piano: a system sleep: off syncs the store and holds new requests, on releases them (PowerHold.h).
   DataPowerHold power;
   bool powerJoined = false, powerSeenOn = false, powerViaUfs = false;
@@ -479,6 +487,12 @@ public:
     // Args governance 2026-12-01: data-store-lba may be absent (derived binding): the pool-only store must
     // still be read-write and clean, and PersistOverlay.h's ResumeOnly then requires the SHNGDATA header to be
     // bound to exactly the window native_ufs_store_open derives (an unbound or elsewhere-bound store is refused).
+    const bool systemSeed = resumeOnly && isBig && !big.capacity;
+    const bool dedicated = native_ufs_system_partition();
+    if (dedicated && !systemSeed) {
+      IOLockUnlock(gate);
+      return false;
+    }
     if (resumeOnly && (mode != 2 || discardRequested() || replaceRequested() || flattenRequested())) {
       IOLog("NativeRamBlock: pool-only requires a read-write store without reset, replace or flatten\n");
       native_data_persist_state = 4;
@@ -510,8 +524,8 @@ public:
         // The binding: an explicit data-store-lba wins; absent, the derived window itself binds the store
         // (ResumeOnly then refuses a store whose header is not bound to exactly this window).
         const uint64_t requested = bindRequested();
-        const uint64_t bind = requested ? requested : first;
-        const auto policy = resumeOnly ? persist::OpenPolicy::ResumeOnly : persist::OpenPolicy::Normal;
+        const uint64_t bind = dedicated ? 0 : (requested ? requested : first);
+        const auto policy = systemSeed ? persist::OpenPolicy::System : resumeOnly ? persist::OpenPolicy::ResumeOnly : persist::OpenPolicy::Normal;
         const auto result = overlayBits && setup.data
           ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, setup.data, discardRequested(), replaceRequested(),
                          bind, first, policy)
@@ -528,7 +542,7 @@ public:
         native_data_persist_flags = overlay.flags;
         native_data_persist_store_tag = persist::seedTag(overlay.storeSeed);
         if (overlay.header == 0 || overlay.header == 3) seedText(overlay.storeSeed, theirs);
-        if (result == persist::Open::Failed) {
+        if (result == persist::Open::Failed || result == persist::Open::Missing) {
           native_data_persist_state = 4;
           overlay.active = false;
         } else if (result == persist::Open::Blank) {
@@ -606,6 +620,7 @@ public:
       IOLockUnlock(gate);
       return false;
     }
+    if (direct && overlay.system) storeUnmapOpen();
     if (isBig && !direct) {
       // UniXNU-piano: a large seed without the store open read-write runs volatile (VolatileDisk.h) instead of refusing writes, its
       // pages from a budgeted pool that a refill thread fills (VolatilePool.h): the I/O path never allocates.
@@ -712,15 +727,12 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
     if (IOService *resources = IOService::waitForMatchingService(matching)) resources->release();
     matching->release();
   }
-  // UniXNU-piano: the store is part of NativeUfs's root layout: wait for it (60 s at most), open the store, then publish the disk,
-  // so APFS never reads Data before its changed pages are attached.
   if (native_ufs_store_mode()) {
-    storeTrace("IOBSD matched; waiting for NativeUfs's root layout (data-persist=%u)", native_ufs_store_mode());
-    unsigned waited = 0;
-    for (; waited < 600 && !native_ufs_store_ready(); ++waited) IOSleep(100);
-    storeTrace("root layout: ready %d after %u ms", native_ufs_store_ready(), waited * 100);
-  } else {
-    storeTrace("IOBSD matched; data-persist=0: no store to open");
+    if (OSDictionary *matching = IOService::resourceMatching("NativeUfsRoot")) {
+      if (IOService *resources = IOService::waitForMatchingService(matching)) resources->release();
+      matching->release();
+    }
+    storeTrace("NativeUfs root result %d", native_ufs_store_ready());
   }
   if (!ram->attachStore()) {
     IOLog("NativeRamBlock: disk publication refused\n");
@@ -2218,12 +2230,48 @@ void NativeRamBlock::volatileReserveShown()
   IOLockLock(gate);
 }
 
-// UniXNU-piano: unmap (TRIM, advertised only for the volatile disk): the pages APFS freed go back to the pool. Never allocates.
+// Direct mode (attachStore, the store open read-write): ask NativeUfs whether LUN 0 takes UNMAP for the store's page area, and
+// advertise unmap to APFS only if it does. Called with the gate held, before the disk is registered.
+void NativeRamBlock::storeUnmapOpen()
+{
+  uint32_t perCommand = 0;
+  const char *why = "";
+  const uint64_t floor = persist::pageBlock(overlay.pages, 0);
+  if (!native_ufs_store_unmap_open(floor, &perCommand, &why)) {
+    IOLog("NativeRamBlock: Data unmap off: %s; the disk does not advertise unmap\n", why);
+    return;
+  }
+  if (OSDictionary *features = OSDictionary::withCapacity(1)) {
+    features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
+    setProperty(kIOStorageFeaturesKey, features);
+    features->release();
+  }
+  storeUnmap = true;
+  IOLog("NativeRamBlock: Data unmap on: a freed page's block (window block %llu and up, %u blocks per UFS command) is unmapped on "
+        "the medium; the header, the bitmap and the bits are never touched\n", floor, perCommand);
+}
+
 IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
 {
   if (!gate) return kIOReturnNotReady;
   if (!extents && extentsCount) return kIOReturnBadArgument;
   IOLockLock(gate);
+  if (storeUnmap) {
+    DirectEnv env{*this};
+    while (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
+    if (!online || (commitGate && !admission.beginFence(env))) { env.unlock(); return kIOReturnNotReady; }
+    // No in-flight write can land after the discard. Keep all presence bits.
+    if (!directFailed && !writeState.failed() && overlay.active && !overlay.readOnly) {
+      for (UInt32 k = 0; k < extentsCount; ++k) {
+        DirectRun run;
+        if (directUnmapRun(capacity, overlay.pages, extents[k].blockStart, extents[k].blockCount, &run))
+          native_ufs_store_unmap(run.block, run.count);
+      }
+    }
+    if (commitGate) admission.endFence(env);
+    env.unlock();
+    return kIOReturnSuccess;
+  }
   if (!online || !isBig || direct || !vol.dir || !unmapOn) { IOLockUnlock(gate); return kIOReturnUnsupported; }
   struct Give { VolatilePool *pool; void operator()(uint8_t *page) { pool->give(page); } } give = { &pool };
   for (UInt32 k = 0; k < extentsCount; ++k) {

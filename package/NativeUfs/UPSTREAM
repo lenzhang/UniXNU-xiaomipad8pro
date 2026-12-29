@@ -31,3 +31,8 @@ System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f37086
 contributors. Commit bcd8c38c111635e1de8b797c643b2a3cbf01a1e3: drivers/soc/ufs/UfsSleepClocks.h -> UfsSleepClocks.h, its test -> tests/SleepClocks.cpp,
 the hooks in RootPower.h and NativeUfs.cpp. The GDSC collapse stays off, as there.
 Changed: NativeUfs always takes part in a system sleep and cancels one it cannot join (theirs keeps both behind arguments).
+
+N14, 2026-12-27, yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+drivers/soc/ufs/{NativeUfs.cpp,RootCommands.h,RootLayout.h,RootUnmap.h}. BSD-2-Clause-Patent.
+Adapt the root decision event, dedicated partition and SCSI discard to Piano's existing store window and command queue.
+RootUnmap.h is kept with its consumer in package/NativeRamBlock. Retain the blu-sharky licence in this directory.

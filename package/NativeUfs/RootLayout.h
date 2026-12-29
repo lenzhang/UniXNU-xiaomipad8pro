@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/RootLayout.h
+// leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #pragma once
 // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
@@ -13,7 +15,7 @@ struct GptPartition {
   uint64_t first, blocks;
 };
 
-static constexpr const char *kStorePartitionNames[] = { "linux_rootfs", "linux_data", "macos_data" };
+static constexpr const char *kStorePartitionNames[] = { "linux_rootfs", "linux_data", "macos_data", "macos" };
 static constexpr unsigned kStorePartitions = sizeof (kStorePartitionNames) / sizeof (*kStorePartitionNames);
 
 struct RootLayout {
@@ -67,7 +69,7 @@ static bool poolBootArgumentsValid (unsigned rootMode, unsigned probe, bool hasR
                                     uint64_t bindLba, unsigned persist)
 {
   return rootMode == 1 && !probe && !hasRoot && bindLba <= UINT32_MAX && persist == 2 && store &&
-         (!strcmp (store, "macos_data") || !strcmp (store, "linux_data"));
+         (!strcmp (store, "macos_data") || !strcmp (store, "linux_data") || !strcmp (store, "macos"));
 }
 
 static bool sharedPartitionNameValid (const char *name)
@@ -77,7 +79,8 @@ static bool sharedPartitionNameValid (const char *name)
 
 static bool partitionRolesValid (const char *root, const char *store, bool persist)
 {
-  if (!root) return store && (!strcmp (store, "macos_data") || !strcmp (store, "linux_data"));
+  if (!root) return store && (!strcmp (store, "macos_data") || !strcmp (store, "linux_data") || !strcmp (store, "macos"));
+  if (!strcmp (root, "macos") || (store && !strcmp (store, "macos"))) return false;
   if (!strcmp (root, "macos_data")) return false;
   if (store && !strcmp (store, "macos_data")) return !strcmp (root, "macos_root");
   if (!strcmp (root, "macos_root")) return !store && !persist;
@@ -104,7 +107,7 @@ static bool resolveStorePartition (const char *root, const char *name, const Gpt
                                    uint64_t *imageBlocks, const char **why)
 {
   if (!partitionRolesValid (root, name, true)) {
-    *why = root ? "macos_root and macos_data must be paired for persistence" : "pool-only requires macos_data or linux_data";
+    *why = root ? "macos_root and macos_data must be paired for persistence" : "pool-only requires macos_data, linux_data or macos";
     return false;
   }
   if (!name || (root && !strcmp (name, root))) {

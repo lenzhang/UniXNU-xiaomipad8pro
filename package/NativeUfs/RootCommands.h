@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/RootCommands.h
+// leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 // UniXNU-piano: timing of the command path for native-ufs-perf=1 (the port's hostPerfNow/hostPerfSpan/hostPerfDepth; hostPerfNow is 0
@@ -230,11 +232,17 @@ static void hostRing (const UfsSlot &slot, bool announced, uint32_t timeoutUs, u
   }
 }
 
+#include "../NativeRamBlock/RootUnmap.h"
+static uint64_t gStoreUnmapFloor;
+static bool storeUnmapAllowed (const UfsSlot &, unsigned, unsigned, unsigned);
+
 static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
 {
   *ocs = 15;
   if (prds > kMaxPrds || (prds && (!prd || !dataBytes))) return kIOReturnBadArgument;
+  if (slot.ucd[0] == 1 && slot.ucd[16] == 0x42 &&
+      !storeUnmapAllowed (slot, direction, dataBytes, prds)) return kIOReturnBadArgument;
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (!slot.bit || (gHost.poisoned && !hostRecoverOwn ())) return kIOReturnNotReady;
@@ -481,7 +489,7 @@ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *
 }
 
 static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBytes, uint64_t deadline, uint32_t *scsiStatus,
-                               bool *live = nullptr)
+                               bool *live = nullptr, uint32_t *got = nullptr)
 {
   *scsiStatus = 0xffff;
   uint32_t ocs = 0xf;
@@ -508,7 +516,9 @@ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBy
     else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73))
       gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
   }
-  if (!*scsiStatus && ((rsp[1] & 0x60) || residual)) return hostProtocolError (6);
+  const bool shortAnswer = got && (rsp[1] & 0x60) == 0x20 && residual && residual <= dataBytes;
+  if (!*scsiStatus && ((rsp[1] & 0x60) || residual) && !shortAnswer) return hostProtocolError (6);
+  if (got) *got = shortAnswer ? dataBytes - residual : dataBytes;
   IOReturn result = *scsiStatus == 0 ? kIOReturnSuccess : kIOReturnNotReady;
   gRootDiagnostic.result = static_cast<uint32_t> (result);
   return result;
@@ -516,11 +526,11 @@ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBy
 
 static IOReturn hostScsiDir (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
                              uint32_t dataBytes, uint32_t timeoutUs, uint32_t *scsiStatus,
-                             const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr)
+                             const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr, uint32_t *got = nullptr)
 {
   uint64_t deadline = 0;
   IOReturn status = hostScsiIssue (slot, lun, cdb, cdbLength, direction, dataBytes, timeoutUs, &deadline, scsiStatus, prd, prds);
-  return status != kIOReturnSuccess ? status : hostScsiAwait (slot, lun, dataBytes, deadline, scsiStatus, live);
+  return status != kIOReturnSuccess ? status : hostScsiAwait (slot, lun, dataBytes, deadline, scsiStatus, live, got);
 }
 
 // The original read-only entry point: data, when present, always flows device -> host.
@@ -1048,6 +1058,15 @@ static bool hostInWindow (uint64_t lba, uint32_t blocks, bool shared = false)
 #endif
   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
   return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+}
+
+static bool storeUnmapAllowed (const UfsSlot &slot, unsigned direction, unsigned bytes, unsigned prds)
+{
+  uint64_t lba = 0;
+  uint32_t blocks = 0;
+  return direction == 1 && slot.ucd[1] == 0x20 && !slot.ucd[2] && !prds && gStoreOpen &&
+         gStoreUnmapFloor && ufsUnmapAllowed (slot.ucd + 16, slot.data, bytes, gStoreFirst + gStoreUnmapFloor,
+            gStoreFirst + gStoreBlocks, &lba, &blocks) && hostInWindow (lba, blocks);
 }
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)

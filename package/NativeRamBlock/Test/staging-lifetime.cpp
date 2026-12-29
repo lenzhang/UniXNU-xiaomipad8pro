@@ -56,6 +56,9 @@ int native_ufs_store_open(uint64_t blocks, uint64_t *first, const char **) {
   return 1;
 }
 unsigned native_ufs_store_gpt_check(void) { return 0; }
+bool native_ufs_system_partition(void) { return false; }
+int native_ufs_store_unmap_open(uint64_t, uint32_t *max, const char **) { *max = 0; return 0; }
+int native_ufs_store_unmap(uint64_t, uint64_t) { return 1; }
 void native_ufs_nvram_attach(void) {}
 int native_ufs_store_read(uint64_t b, uint32_t n, void *p) { return finish(begin(b, n, p, false), nullptr); }
 int native_ufs_store_write(uint64_t b, uint32_t n, const void *p) { return finish(begin(b, n, const_cast<void *>(p), true), nullptr); }
