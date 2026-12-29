@@ -694,18 +694,19 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
 }
 
 /* DRV-2 holds one delivered word per BCM. Keep the underlying word (GPU or
- * boot) plus the temporary ADSP and CPU requests under the same owner lock. */
+ * boot) plus the temporary ADSP, CPU and CDSP requests under the same owner lock. */
 typedef struct {
     Sm8750RpmhRequest vote;
     uint32_t mask_votes, base[Sm8750RpmhMaxCommands];
 } IccOverlay;
 
+typedef enum { IccAdsp, IccCpu, IccCdsp, IccClients } IccClient;
 typedef struct {
-    IccOverlay adsp, cpu;
+    IccOverlay client[IccClients];
 } IccState;
 
 static IccState Icc;
-static int CpuIccQualified;    /* stays set once the opt-in CPU caller has joined */
+static int PeakIccQualified;    /* stays set once a peak client has joined */
 static struct {
     uint64_t generation;
     unsigned count;
@@ -728,7 +729,8 @@ static uint32_t overlay_word(const IccOverlay *overlay, uint32_t addr, uint32_t 
     const int at = overlay_index(overlay, addr);
     if (at < 0)
         return base;
-    const uint32_t vote = overlay->vote.cmd[at].data, commit = base & (1u << 30);
+    const uint32_t vote = overlay->vote.cmd[at].data;
+    const int commit = !!(base & (1u << 30));
     if (!(base & (1u << 29)))
         return Sm8750BcmCommand(commit, 1, vote >> 14, vote);
     if (overlay->mask_votes & (1u << at))
@@ -742,7 +744,9 @@ static uint32_t overlay_word(const IccOverlay *overlay, uint32_t addr, uint32_t 
 
 static uint32_t compose_word(const IccState *state, uint32_t addr, uint32_t base)
 {
-    return overlay_word(&state->cpu, addr, overlay_word(&state->adsp, addr, base));
+    for (unsigned j = 0; j < IccClients; ++j)
+        base = overlay_word(&state->client[j], addr, base);
+    return base;
 }
 
 /* A late response must be consumed before another BCM write can supersede it.
@@ -786,8 +790,9 @@ static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {
         const uint32_t addr = cmds[i].addr;
-        if (overlay_index(&Icc.adsp, addr) >= 0 || overlay_index(&Icc.cpu, addr) >= 0)
-            return 1;
+        for (unsigned j = 0; j < IccClients; ++j)
+            if (overlay_index(&Icc.client[j], addr) >= 0)
+                return 1;
         for (unsigned j = 0; j < IccPending.count; j++)
             if (addr == IccPending.cmds[j].addr)
                 return 1;
@@ -799,7 +804,7 @@ static int transact_icc(Ctx *ctx, const Sm8750RpmhCmd *cmds, unsigned n, uint32_
     const IccState *next, unsigned max_polls)
 {
     const int rc = transact(ctx, cmds, n, wait_mask, response, max_polls);
-    if (CpuIccQualified && rc == Sm8750RpmhTimeout) {
+    if (PeakIccQualified && rc == Sm8750RpmhTimeout) {
         IccPending.generation = piano_rpmh_pending_active_locked(ctx->result->tcs, NULL);
         IccPending.count = n;
         IccPending.irq_only = ctx->irq_only;
@@ -808,16 +813,16 @@ static int transact_icc(Ctx *ctx, const Sm8750RpmhCmd *cmds, unsigned n, uint32_
             IccPending.cmds[i] = cmds[i];
         IccPending.transfer = *ctx->result;
         IccPending.next = next ? *next : Icc;
-    } else if (next && (!rc || (CpuIccQualified && ctx->completed))) {
+    } else if (next && (!rc || (PeakIccQualified && ctx->completed))) {
         Icc = *next;
     }
     return rc;
 }
 
 /* A timed-out legacy BCM write can leave an untracked baseline even after
- * hardware responds. Establish CPU ownership only with no older retained
+ * hardware responds. Establish peak ownership only with no older retained
  * transaction touching this path. */
-static int check_cpu_path(Ctx *c, const Sm8750RpmhRequest *request)
+static int check_peak_path(Ctx *c, const Sm8750RpmhRequest *request)
 {
     const uint32_t hardware = rd(c, RscId), config = rd(c, RscConfig);
     const uint32_t major = (hardware >> 16) & 0xff, ntcs = (config >> (6 * RscDrvId)) & 0x3f;
@@ -840,7 +845,7 @@ static int check_cpu_path(Ctx *c, const Sm8750RpmhRequest *request)
     return 0;
 }
 
-static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
+static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int peak_only)
 {
     const unsigned n = request->count;
     if (!n || n > Sm8750RpmhMaxCommands || !request->wait_mask || ((mask_votes | request->wait_mask) >> n))
@@ -849,7 +854,7 @@ static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int 
         const Sm8750RpmhCmd *cmd = &request->cmd[i];
         if ((cmd->addr >> 16) != Sm8750CmdDbSlaveBcm || !command_ok(cmd))
             return 0;
-        if (cpu) {
+        if (peak_only) {
             const uint32_t field = cmd->data & Sm8750RpmhBcmVoteMask;
             if (!(cmd->data & (1u << 29)) || (cmd->data & (Sm8750RpmhBcmVoteMask << 14)) ||
                 !!(cmd->data & (1u << 30)) != !!(request->wait_mask & (1u << i)) ||
@@ -863,27 +868,26 @@ static int valid_icc(const Sm8750RpmhRequest *request, uint32_t mask_votes, int 
     return 1;
 }
 
-static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t mask_votes, int cpu)
+static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRequest *request, uint32_t mask_votes, IccClient client)
 {
-    enum { CpuIccPolls = 8 };    /* CPU's worker retries later without holding DRV-2 */
-    const unsigned max_polls = cpu ? CpuIccPolls : Sm8750RpmhPolls;
+    enum { PeakIccPolls = 8 };    /* CPU and CDSP workers retry later without holding DRV-2 */
+    const unsigned max_polls = client == IccAdsp ? Sm8750RpmhPolls : PeakIccPolls;
     int rc = reap_icc(ctx, 1);
     if (rc)
         return rc;
-    if (cpu && request && !Icc.cpu.vote.count) {
-        rc = check_cpu_path(ctx, request);
+    if (client != IccAdsp && request && !Icc.client[client].vote.count) {
+        rc = check_peak_path(ctx, request);
         if (rc)
             return rc;
-        CpuIccQualified = 1;
+        PeakIccQualified = 1;
     }
 
-    const IccOverlay *old = cpu ? &Icc.cpu : &Icc.adsp;
-    const IccOverlay *other = cpu ? &Icc.adsp : &Icc.cpu;
+    const IccOverlay *old = &Icc.client[client];
     static IccState next; /* protected by the DRV-2 owner */
     next = Icc;
-    IccOverlay *overlay = cpu ? &next.cpu : &next.adsp;
+    IccOverlay *overlay = &next.client[client];
     if (request && old->vote.count) {
-        if (!cpu)
+        if (client == IccAdsp)
             return Sm8750RpmhBusy;
         if (request->count != old->vote.count || request->wait_mask != old->vote.wait_mask || mask_votes != old->mask_votes)
             return Sm8750RpmhArgument;
@@ -898,11 +902,18 @@ static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRe
     } else if (request) {
         for (unsigned i = 0; i < request->count; i++) {
             const uint32_t addr = request->cmd[i].addr;
-            const int at = overlay_index(other, addr);
-            if (at >= 0) {
-                overlay->base[i] = other->base[at];
-                continue;
+            /* Never read another client's merged word back as the baseline. */
+            unsigned j;
+            for (j = 0; j < IccClients; ++j) {
+                const IccOverlay *other = &Icc.client[j];
+                const int at = overlay_index(other, addr);
+                if (at >= 0) {
+                    overlay->base[i] = other->base[at];
+                    break;
+                }
             }
+            if (j < IccClients)
+                continue;
             Sm8750RpmhResult result = {0};
             Ctx reader = {.io = ctx->io, .result = &result};
             rc = transact_icc(&reader, &request->cmd[i], 1, 1, &overlay->base[i], NULL, max_polls);
@@ -930,26 +941,27 @@ static __attribute__((noinline)) int update_overlay(Ctx *ctx, const Sm8750RpmhRe
         merged.cmd[i].data = compose_word(&next, merged.cmd[i].addr, base);
     }
     rc = transact_icc(ctx, merged.cmd, merged.count, merged.wait_mask, NULL, &next, max_polls);
-    /* Preserve legacy ADSP behaviour while the optional CPU client is absent. */
-    if (!CpuIccQualified && request && rc && ctx->result->step >= Sm8750RpmhStepTrigger)
+    /* Preserve legacy ADSP behaviour before any peak client joins. */
+    if (!PeakIccQualified && request && rc && ctx->result->step >= Sm8750RpmhStepTrigger)
         Icc = next;
     return rc;
 }
 
 static int set_icc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
-    uint32_t mask_votes, Sm8750RpmhResult *result, int cpu)
+    uint32_t mask_votes, Sm8750RpmhResult *result, IccClient client)
 {
     if (!result)
         return Sm8750RpmhArgument;
     *result = (Sm8750RpmhResult){0};
     result->tcs = UINT32_MAX;
-    if (!drv2 || !drv2->read || !drv2->write || !drv2->delay || (request && !valid_icc(request, mask_votes, cpu)))
+    if (!drv2 || !drv2->read || !drv2->write || !drv2->delay || (request && !valid_icc(request, mask_votes, client != IccAdsp)))
         return Sm8750RpmhArgument;
 
     result->step = Sm8750RpmhStepLock;
-    if (cpu) {
+    if (client != IccAdsp) {
+        const uint32_t owner = client == IccCpu ? Sm8750RpmhLockOwnerCpu : Sm8750RpmhLockOwnerCdsp;
         uint32_t free = 0;
-        if (!__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &free, Sm8750RpmhLockOwnerCpu, 0,
+        if (!__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &free, owner, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return Sm8750RpmhBusy;
     } else {
@@ -958,7 +970,7 @@ static int set_icc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
             return rc;
     }
     Ctx ctx = {.io = drv2, .result = result};
-    const int rc = update_overlay(&ctx, request, mask_votes, cpu);
+    const int rc = update_overlay(&ctx, request, mask_votes, client);
     Sm8750RpmhDrv2Release();
     return rc;
 }
@@ -966,13 +978,19 @@ static int set_icc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
 int Sm8750RpmhAdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
     uint32_t mask_votes, Sm8750RpmhResult *result)
 {
-    return set_icc(drv2, request, mask_votes, result, 0);
+    return set_icc(drv2, request, mask_votes, result, IccAdsp);
 }
 
 int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
     uint32_t mask_votes, Sm8750RpmhResult *result)
 {
-    return set_icc(drv2, request, mask_votes, result, 1);
+    return set_icc(drv2, request, mask_votes, result, IccCpu);
+}
+
+int Sm8750RpmhCdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result)
+{
+    return set_icc(drv2, request, mask_votes, result, IccCdsp);
 }
 
 static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
@@ -998,11 +1016,14 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         bcm |= (cmds[i].addr >> 16) == Sm8750CmdDbSlaveBcm;
     rc = reap_icc(&ctx, bcm);
+    unsigned active = 0;
+    for (unsigned j = 0; j < IccClients; ++j)
+        active |= Icc.client[j].vote.count;
     if (rc == Sm8750RpmhBusy && !overlaps_icc(cmds, n)) {
         /* A different resource can use a different TCS. Keep the retained
          * slot and its proposed overlay state unchanged. */
         rc = transact(&ctx, cmds, n, wait_mask, response, Sm8750RpmhPolls);
-    } else if (!rc && (!bcm || response || (!Icc.adsp.vote.count && !Icc.cpu.vote.count))) {
+    } else if (!rc && (!bcm || response || !active)) {
         if (bcm)
             rc = transact_icc(&ctx, cmds, n, wait_mask, response, NULL, Sm8750RpmhPolls);
         else
@@ -1014,10 +1035,10 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
         for (unsigned i = 0; i < n; i++) {
             merged[i] = cmds[i];
             merged[i].data = compose_word(&Icc, cmds[i].addr, cmds[i].data);
-            const int adsp = overlay_index(&Icc.adsp, cmds[i].addr);
-            const int cpu = overlay_index(&Icc.cpu, cmds[i].addr);
-            if (adsp >= 0) next.adsp.base[adsp] = cmds[i].data;
-            if (cpu >= 0) next.cpu.base[cpu] = cmds[i].data;
+            for (unsigned j = 0; j < IccClients; ++j) {
+                const int at = overlay_index(&Icc.client[j], cmds[i].addr);
+                if (at >= 0) next.client[j].base[at] = cmds[i].data;
+            }
         }
         rc = transact_icc(&ctx, merged, n, wait_mask, NULL, &next, Sm8750RpmhPolls);
     }

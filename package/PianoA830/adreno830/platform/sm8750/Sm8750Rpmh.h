@@ -77,6 +77,7 @@ enum {
     Sm8750RpmhLockStepUs = 10,
     Sm8750RpmhLockSteps = 200000,           /* 2 s */
     Sm8750RpmhLockOwnerGpu = 0x41383330,    /* 'A830' */
+    Sm8750RpmhLockOwnerCdsp = 0x43445350,   /* 'CDSP' */
     Sm8750RpmhLockOwnerCpu = 0x43505500,    /* 'CPU' */
 
     /* votes, ARCHITECTURE 4.3.2-4.3.3 */
@@ -325,6 +326,11 @@ int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, S
  * restores the other clients. Never wait for the owner lock. A retained
  * completion is reconciled, under that lock, before the next BCM request. */
 int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
+
+/* Independent CDSP peak request. Same bounded polling and late completion handling as CPU. A null
+ * request removes only CDSP demand, including an earlier timed-out request once it completes. */
+int Sm8750RpmhCdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
     uint32_t mask_votes, Sm8750RpmhResult *result);
 
 /* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, the kernel's (k27 0205): its own
