@@ -3,9 +3,15 @@
 `pins.txt` records the upstream base, the locally rebased fork tip, and the
 adapter and Mesa inputs. The fork tip is local until integrated in the fork.
 
+The tree holds the two fork patches the Direct line applies, 0010 and 0011.
+Fork patches 0001 to 0009 and the `nam2-r1` and `nam2-r4a` series are in git
+history. [HISTORY.md](HISTORY.md) has the command that restores them into a
+directory `$OLD`, which the steps below use.
+
 In a metal2vulkan checkout, start a branch at the `translator` commit in
-`pins.txt`, then run `git am /path/to/translator-rebase/fork/*.patch` in
-filename order. The resulting tree includes the runtime source digest and
+`pins.txt`, then run
+`git am "$OLD"/tooling/metal/translator-rebase/fork/*.patch` in filename
+order. The resulting tree includes the runtime source digest and
 the golden hashes for semantics 2426. Git commit IDs depend on the
 committer and timestamps.
 
@@ -31,10 +37,11 @@ handler QoS, and the compact descriptor floor's profile and golden hashes.
 
 ## NAM2 R4a candidate
 
-Apply `nam2-r4a/*.patch` in filename order on the R1-side checkpoint
-`4f7d10dbf5`. Patches 0001–0023 carry the reflected argument encoder and the
-R4a frontend. Patches 0024 onward carry the R3 inherited indexed ICB port,
-the bounded caller-image cache, the compiler routes, and the compact tables.
+Apply `"$OLD"/tooling/metal/translator-rebase/nam2-r4a/*.patch` in filename
+order on the R1-side checkpoint `4f7d10dbf5`. Patches 0001–0023 carry the
+reflected argument encoder and the R4a frontend. Patches 0024 onward carry
+the R3 inherited indexed ICB port, the bounded caller-image cache, the
+compiler routes, and the compact tables.
 
 From the candidate checkout, set `NAM2_GL_COMPILER_SOURCE` to the absolute
 path to `tooling/metal/nam-ssbo-range/host/glcoreir/nam-gl-compiler.mm` in
