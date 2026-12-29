@@ -184,6 +184,85 @@ class Files(unittest.TestCase):
             self.assertEqual(b''.join(store.window(0).read(range(256)).values()), disk.read_bytes())
         self.assertEqual(self.target.read_bytes()[-P:], b'K'*P)
 
+    def test_direct_beside(self):
+        # Shrink the two scratch runs and inner GPT prefix for this tiny allocation map.
+        with patch.object(sd, 'main_window', return_value=1), patch.multiple(direct, BESIDE=96*P, SCRATCH=80*P):
+            # Keep the live main container separate from the ISC at page 256.
+            self.main, self.start = 1, self.base+1
+            self.populate()
+            old, hashes = self.state()
+            runs = old.set_aside([96*P, 80*P])
+            downloads = self.root/'scratch'
+            def source(path, first, size, **kwargs):
+                self.assertEqual((first, size), (self.window.position(runs[0][0], 96*P), 96*P))
+                return first
+            def make(disk, size, grown, tmp, *unused):
+                self.assertIsNone(grown)
+                for i, block in self.new.items():
+                    os.pwrite(self.fd, block, disk+(1+i)*P)
+                return record(self.new)
+            @contextmanager
+            def scratch(path, start, size, directory, key):
+                self.assertEqual(start, self.window.position(runs[1][0], size))
+                self.assertEqual(key['checkpoint'], old.xid)
+                yield
+            def prepare(tools, disk, rec, seed):
+                self.assertEqual(struct.unpack_from('<Q', seed.read_bytes(), 16)[0], self.window.pages*P)
+                return self.files
+            with patch.object(direct, 'scratch_filesystem', scratch), patch.object(direct, 'zero') as zero, \
+                    patch.object(direct, 'loop', source), patch.object(direct, 'detach') as detach, \
+                    patch.object(direct, 'make_system', make):
+                plan = direct.assemble_beside(self.target, self.window, downloads, '27.3.1', 'apfs', self.root,
+                                              None, {}, prepare, self.esp)
+            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P)
+            detach.assert_called_once()
+            self.assertEqual(plan['xid'], (1, 2))
+            self.assertEqual(self.state()[1][1::2], hashes[1::2])
+            self.assertEqual((self.esp/'boot').read_bytes(), b'27.3.1')
+
+    def test_direct_install(self):
+        w = inst.Window('macos_data', P, (48 << 30)//P, 12345)
+        with self.target.open('wb') as out:
+            out.truncate(w.offset+w.size)
+        downloads = self.root/'scratch'
+        begin = w.offset+(1+sd.bitmap_blocks(w.pages))*P
+        received = []
+        def members(directory, disk, offset, length):
+            received.append((offset, length))
+            return {'OS': None}
+        def prepare(tools, disk, rec, seed):
+            with self.target.open('rb') as src:
+                self.assertEqual(os.pread(src.fileno(), 8, w.offset), bytes(8))
+            self.assertEqual(rec['boot']['boot-uuid'], build.UUID['Data'])
+        @contextmanager
+        def scratch(path, start, size, directory, key):
+            self.assertEqual((start, size), (begin+(24 << 30), 24 << 30))
+            yield
+        with patch.object(direct, 'scratch_filesystem', scratch), patch.object(direct, 'zero') as zero, \
+                patch.object(direct, 'loop', return_value='loop') as loop, patch.object(direct, 'detach') as detach, \
+                patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(build, 'check'), \
+                patch.object(sd, 'volumes', return_value=record(self.new)), patch.object(build, 'system') as system:
+            direct.assemble(self.target, w, downloads, '27.3.1', 'apfs', self.root, members, {}, prepare)
+            zero.assert_called_once_with(self.target, begin, 24 << 30)
+            loop.assert_called_once_with(self.target, begin, w.pages*P)
+            detach.assert_called_once_with('loop')
+            self.assertEqual(received, [(self.main*P, system.call_args.kwargs['grown'])])
+            with self.target.open('rb') as source:
+                store = sd.Store(lambda blocks: w.read(source.fileno(), blocks), w.pages)
+                self.assertTrue(store.has(w.pages-1))
+                self.assertFalse(store.has(w.pages//2))
+            with self.assertRaisesRegex(ValueError, '24 GiB'):
+                direct.assemble(self.target, self.window, downloads, 'old', 'apfs', self.root, members, {}, prepare)
+            zero.assert_called_once()
+
+    def test_staging_failure(self):
+        self.populate()
+        with patch.object(inst.json, 'dump', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        self.assertFalse(inst.resume(self.esp, self.window.installed(self.fd)))
+        self.assertEqual(self.window.installed(self.fd).xid, 1)
+        self.assertEqual((self.esp/'boot').read_bytes(), b'27.3')
+
     def test_pair_gpt(self):
         size = 24 << 30
         parts = dict(sd.gpt(size))

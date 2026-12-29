@@ -113,8 +113,8 @@ class Window:
                                 raise OSError('short sparse chunk')
                             if name == 'header.sparse':
                                 # Check the bitmap on the target while the store still has no valid header.
-                                blocks = self.read(fd, range(1, 1 + sd.bitmap_blocks(self.pages)))
-                                digest = hashlib.sha256(data + b''.join(blocks.values())).hexdigest()
+                                bitmap = self.read(fd, range(1, 1 + sd.bitmap_blocks(self.pages)))
+                                digest = hashlib.sha256(data + b''.join(bitmap.values())).hexdigest()
                                 if digest != record['header_bitmap_sha256']:
                                     raise OSError('header and bitmap readback failed before install')
                             self.write(fd, cursor + at, data)
