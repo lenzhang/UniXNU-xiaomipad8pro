@@ -106,11 +106,20 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 
 # 2. Restore the verified Mesa source before applying the local patch series.
 # The series is 0001-0019, then 0021 (device-generated commands on Darwin A830, DGC stays default off: TU_DARWIN_DGC=0),
-# 0022 (the device teardown frees the GPU VA holes with their tree links gone) 0023 (a pipeline command stream whose
-# device is NULL refuses to grow), and 0024 (native ABI v3 purgeable BOs). 0020 (the CB continuation) stays out. The glob applies them in numeric order; a missing
-# or duplicate number is a staged-series mistake, so check the count before applying.
+# 0022 (the device teardown frees the GPU VA holes with their tree links gone), 0023 (a pipeline command stream whose
+# device is NULL refuses to grow), 0024 (native ABI v3 purgeable BOs), 0025 (GMEM autotuning), 0026 (WAIT_ANY fence
+# watching) and 0027 (asynchronous BO-cache reclaim). 0020 (the CB continuation) stays out. The glob applies them in
+# numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 23 ]] || { echo "expected 23 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 26 ]] || { echo "expected 26 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+PATCH_NUMBERS=
+for p in "${PATCHES[@]}"; do
+  number=${p##*/}; number=${number%%-*}
+  case " $PATCH_NUMBERS " in
+    *" $number "*) echo "duplicate Mesa patch number: $number" >&2; exit 1 ;;
+  esac
+  PATCH_NUMBERS="$PATCH_NUMBERS $number"
+done
 MESA_ID=$( { echo "$MESA_DIGEST"; cat "${PATCHES[@]}"; } | shasum -a 256 | cut -d' ' -f1)
 if [ "$(cat "$O/mesa.stamp" 2>/dev/null)" != "$MESA_ID" ] || [ "$0" -nt "$O/mesa.stamp" ]; then
   rm -f "$O/mesa.stamp"

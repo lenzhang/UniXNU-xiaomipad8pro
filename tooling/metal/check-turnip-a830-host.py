@@ -76,6 +76,17 @@ def stale(out, *inputs):
     return not out.exists() or any(Path(i).stat().st_mtime > out.stat().st_mtime for i in inputs)
 
 
+def check_patch_series():
+    patches = sorted((D / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
+    numbers = [int(path.name[:4]) for path in patches]
+    duplicates = sorted({number for number in numbers if numbers.count(number) > 1})
+    if duplicates:
+        raise SystemExit(f'duplicate Mesa patch number(s): {duplicates}')
+    if numbers != list(range(1, 20)) + list(range(21, 28)):
+        raise SystemExit(f'unexpected Mesa series: {[path.name for path in patches]}')
+    print('PASS patch-series: 26 unique patches (0001-0019, 0021-0027)')
+
+
 def compile_one(source, obj, flags, extra=()):
     if stale(obj, source, *extra):
         compiler = 'clang' if source.suffix == '.c' else 'clang++'
@@ -157,6 +168,7 @@ def main():
     p.add_argument('--feedback-regressions', action='store_true',
                    help='check patch 0017 packet recording and device policy with the staged Mesa')
     a = p.parse_args()
+    check_patch_series()
     library = (a.library or a.stage / 'NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib').resolve()
     if not library.is_file():
         raise SystemExit(f'{library}: build it first (tooling/metal/build-turnip-a830.sh)')

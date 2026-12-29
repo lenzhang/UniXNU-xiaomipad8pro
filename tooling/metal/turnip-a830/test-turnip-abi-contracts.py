@@ -222,11 +222,11 @@ class TurnipContracts(unittest.TestCase):
     def test_patch_series(self):
         provenance = read(HERE.parent / "UPSTREAM")
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
-        # Staged series: Mesa is 0001-0019 plus 0021-0024 -- the builder keeps 0020 (the CB
-        # continuation) out of the lineage and counts 23 patches before applying. The frontend
+        # Staged series: Mesa is 0001-0019 plus 0021-0027 -- the builder keeps 0020 (the CB
+        # continuation) out of the lineage and counts 26 patches before applying. The frontend
         # series runs 0001-0023; the plugin keeps its single qualified 0012.
         for series, expected in (
-            ("mesa", list(range(1, 20)) + [21, 22, 23, 24]),
+            ("mesa", list(range(1, 20)) + list(range(21, 28))),
             ("frontend", list(range(1, 24))),
             ("plugin", [12]),
             ("frontend/runtime", [1]),
@@ -238,8 +238,10 @@ class TurnipContracts(unittest.TestCase):
                 else:
                     self.assertRegex(self.builder, rf'"\$P"/{series}/\*\.patch')
                 actual = [path.name for path in patches]
+                numbers = [int(name[:4]) for name in actual]
+                self.assertEqual(len(numbers), len(set(numbers)), f"duplicate {series} patch number")
                 self.assertEqual([name for name in names if name in actual], actual)
-                self.assertEqual([int(name[:4]) for name in actual], expected)
+                self.assertEqual(numbers, expected)
             for path in patches:
                 with self.subTest(patch=path.name):
                     self.assertRegex(path.name, r"^\d{4}-[a-z0-9-]+\.patch$")

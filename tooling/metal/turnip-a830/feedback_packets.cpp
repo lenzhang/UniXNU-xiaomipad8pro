@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Record the staged 0017 draw path against a small PM4 emitter double. */
+/* Record the staged 0017/0025 draw path against a small PM4 emitter double. */
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -64,7 +64,10 @@ struct tu_cmd_buffer {
       unsigned dirty = TU_CMD_DIRTY_FS;
       struct { unsigned flush_bits = CLEAR_OR_BARRIER; } renderpass_cache{};
       struct { unsigned retained = 0, skipped = 0; } fb_drain_pending{};
-      struct { bool fb_drain_after_clear = false; } rp{};
+      struct {
+         bool fb_drain_after_clear = false;
+         bool reads_own_attachments = false;
+      } rp{};
    } state;
    tu_device *device;
 };
@@ -250,8 +253,10 @@ int main()
          return !cs.executed.empty();
       };
       assert(draw() == after_clear);
+      assert(fixture.cmd.state.rp.reads_own_attachments);
       assert(!fixture.cmd.state.rp.fb_drain_after_clear);
       assert(!draw());
+      assert(fixture.cmd.state.rp.reads_own_attachments);
       const auto &counts = fixture.cmd.state.fb_drain_pending;
       assert(counts.retained == unsigned(after_clear));
       assert(counts.skipped == 2 - unsigned(after_clear));
