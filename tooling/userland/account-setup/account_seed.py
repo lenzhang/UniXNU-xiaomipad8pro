@@ -15,6 +15,7 @@ SETTINGS is the [settings] table of a private recipe (load()):
 The password goes into the account's record as macOS stores it, a salted PBKDF2 verifier. A recipe is private: keep it out of
 logs, the ESP and git. What runs at every boot for the accounts of an installed system is piano-setup-pages.sh.
 """
+import datetime
 import hashlib
 import io
 import os
@@ -22,9 +23,12 @@ from pathlib import Path
 import plistlib
 import re
 import shlex
+import struct
 import tarfile
 import tomllib
+from urllib.parse import quote
 import uuid
+import zlib
 
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
 USERS = 'private/var/db/dslocal/nodes/Default/users'
@@ -35,6 +39,14 @@ GLOBAL = 'Library/Preferences/.GlobalPreferences.plist'
 HITOOLBOX = 'Library/Preferences/com.apple.HIToolbox.plist'
 TEMPLATE = 'Library/User Template'
 DONE = 'private/var/db/.AppleSetupDone'
+SOFTWARE_UPDATE = 'Library/Preferences/com.apple.SoftwareUpdate.plist'
+WALLPAPER_DB = 'private/var/db/Wallpapers'
+WALLPAPER_STORE = 'Library/Application Support/com.apple.wallpaper/Store/Index.plist'
+WALLPAPER_STAMP = 'private/var/db/piano-userland/still-wallpaper-v100-static'
+WALLPAPER_STOCK = 'file://' + quote('/System/Library/CoreServices/DefaultDesktop.heic')
+WALLPAPER_WHEN = datetime.datetime(2026, 11, 12, 0, 0, 0)
+ASSISTANT_PREFS = 'Library/Preferences/com.apple.assistant.support.plist'
+SIRI_PREFS = 'Library/Preferences/com.apple.Siri.plist'
 # Shipped releases open into an empty desktop instead of relaunching previous sessions' windows via loginwindow TAL / Resume.
 CLEAN_DESKTOP_LOGIN = {'TALLogoutSavesState': False, 'LoginwindowLaunchesRelaunchApps': False}
 
@@ -111,6 +123,23 @@ def keyboard_types():
     return dict.fromkeys(keys.split(), int(kind))
 
 
+def still_wallpaper_assets():
+    """Pre-built static lock-screen and desktop wallpaper store files matching tooling/k27/still-wallpaper.py."""
+    row = b'\x00' + bytes((0x5A, 0x4A, 0x2E)) * 3200
+    chunk = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d) & 0xffffffff)
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 3200, 2136, 8, 2, 0, 0, 0)) +
+           chunk(b'IDAT', zlib.compress(row * 2136, 9)) + chunk(b'IEND', b''))
+    bplist = lambda v: plistlib.dumps(v, fmt=plistlib.FMT_BINARY, sort_keys=True)
+    choice = {'Configuration': bplist({'type': 'imageFile', 'url': {'relative': WALLPAPER_STOCK}}),
+              'Files': [{'relative': WALLPAPER_STOCK}], 'Provider': 'com.apple.wallpaper.choice.image'}
+    linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
+                         'LastSet': WALLPAPER_WHEN, 'LastUse': WALLPAPER_WHEN}, 'Type': 'linked'}
+    metadata = bplist({'Content': {'Choices': [choice], 'OptionValues': '$null', 'Shuffle': '$null',
+                                   'UseAsDesktopWallpaperAndScreenSaverWallpaper': False}})
+    index = bplist({'AllSpacesAndDisplays': linked, 'Displays': {}, 'Spaces': {}, 'SystemDefault': linked})
+    return png, metadata, index
+
+
 def files(settings, originals):
     """Yield (path, bytes, mode, uid, gid) for an optional local desktop account."""
     def updated(path, additions, mode=0o644, uid=0, gid=0):
@@ -128,6 +157,13 @@ def files(settings, originals):
                 raise ValueError(f'invalid time zone {zone!r}')
             yield 'private/etc/localtime', ('/var/db/timezone/zoneinfo/' + zone).encode(), SYMLINK, 0, 0
         yield updated('Library/Preferences/com.apple.keyboardtype.plist', {'keyboardtype': keyboard_types()})
+        yield updated(SOFTWARE_UPDATE, {
+            'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
+            'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
+        still_png, still_meta, still_index = still_wallpaper_assets()
+        for login_guid in ('FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000', 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C'):
+            yield f'{WALLPAPER_DB}/{login_guid}/Wallpaper.png', still_png, 0o644, 0, 0
+            yield f'{WALLPAPER_DB}/{login_guid}/Metadata.plist', still_meta, 0o644, 0, 0
     name = settings.get('user')
     if not name:
         if settings.get('auto_login'):
@@ -183,6 +219,14 @@ def files(settings, originals):
         sources = input_sources(settings.get('language', LANGUAGE))
         if sources:
             yield f'{home}/{HITOOLBOX}', plistlib.dumps(sources, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
+        yield f'{WALLPAPER_DB}/{record["generateduid"][0]}/Wallpaper.png', still_png, 0o644, 0, 0
+        yield f'{WALLPAPER_DB}/{record["generateduid"][0]}/Metadata.plist', still_meta, 0o644, 0, 0
+        yield f'{home}/{WALLPAPER_STORE}', still_index, 0o644, uid, 20
+        yield WALLPAPER_STAMP, b'', 0o644, 0, 0
+        # Keep Siri / Apple Intelligence background daemons idle on first boot until the user enables them in System Settings.
+        yield f'{home}/{ASSISTANT_PREFS}', plistlib.dumps({'Assistant Enabled': False}, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
+        yield f'{home}/{SIRI_PREFS}', plistlib.dumps({'StatusMenuVisible': False, 'VoiceTriggerUserEnabled': False},
+                                                     fmt=plistlib.FMT_BINARY), 0o600, uid, 20
         system_login.update(CLEAN_DESKTOP_LOGIN)
     if settings.get('auto_login'):
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')

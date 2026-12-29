@@ -55,6 +55,45 @@ def unpack(files, directory):
         path.chmod(mode)
 
 
+def gpu_driver_fingerprint(files):
+    """Pre-compute piano-iconcache-sync's Metal driver fingerprint so first boot keeps its freshly built IconServices cache."""
+    bundles = {
+        f'{prefix}/{name}.bundle/Contents/MacOS/{binary}'
+        for name in ('NativeAdrenoMetal', 'NativeAdrenoMetal6')
+        for prefix in (
+            '/System/Library/Extensions', '/Library/GPUBundles', '/Library/Application Support/MetalDrivers',
+            '/private/var/ngpu/app-library/Frameworks', '/private/var/ngpu/addons', '/private/var/piano/direct-pure',
+        )
+        for binary in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib')
+    }
+    entries = sorted({
+        f'{Path(destination).name}:{sha256}'
+        for _, kind, on, _, _, _, sha256, _, destination, _ in rows(files)
+        if on == '1' and kind == 'file' and destination in bundles
+    })
+    if not entries:
+        return None
+    return digest(('\n'.join(entries) + '\n').encode()) + '\n'
+
+
+def launchd_disabled_plist(files):
+    """Pre-seed unconditional system launchd disables from piano-disabled-jobs so first boot skips crashing SEP/SSO daemons."""
+    staged = next((s for _, kind, on, _, _, _, _, s, dest, _ in rows(files)
+                   if on == '1' and kind == 'file' and dest == '/usr/local/libexec/piano-disabled-jobs'), None)
+    if not staged or staged not in files:
+        return None
+    disabled = {}
+    for raw in files[staged][0].decode('utf-8', errors='ignore').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        # Only unconditional system-domain labels go into system disabled.plist; IOKit-conditional and gui/ rows run at boot.
+        if len(parts) == 1 and not parts[0].startswith('gui/'):
+            disabled[parts[0]] = True
+    return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY) if disabled else None
+
+
 def add(overlay, files):
     """Append the programs to the overlay tar of a new Data volume: the stage, what it puts in place already in place, so that launchd
     and the window server find it at the first start, and the job that runs install.sh --boot at every start."""
@@ -72,4 +111,8 @@ def add(overlay, files):
             # A link is left to install.sh: its row names a place, not a file of the stage.
             if on == '1' and kind != 'link' and {owner, group} <= owners.keys():
                 put(destination.lstrip('/'), files[staged][0], int(mode, 8), owners[owner], owners[group])
+        if fp := gpu_driver_fingerprint(files):
+            put('private/var/db/piano-userland/iconcache-sync/driver.sha256', fp.encode(), 0o644)
+        if disabled_bytes := launchd_disabled_plist(files):
+            put('private/var/db/com.apple.xpc.launchd/disabled.plist', disabled_bytes, 0o644)
         put(BOOTSTRAP, job, 0o644)

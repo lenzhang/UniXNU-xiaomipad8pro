@@ -113,6 +113,16 @@ class Account(unittest.TestCase):
         self.assertEqual(entries[seed.LOGIN], (seed.CLEAN_DESKTOP_LOGIN, 0o644, 0, 0))
         self.assertEqual(entries[f'{HOME}/{seed.LOGIN}'], (seed.CLEAN_DESKTOP_LOGIN, 0o600, 501, 20))
         self.assertIs(entries[USER_GLOBAL][0]['NSQuitAlwaysKeepsWindows'], False)
+        # First-boot pre-seeds: static lock-screen & desktop wallpaper (no 577 MB Aerial download), quiet Siri & SoftwareUpdate.
+        guid = entries[ACCOUNT][0]['generateduid'][0]
+        self.assertIn(f'{seed.WALLPAPER_DB}/{guid}/Wallpaper.png', entries)
+        self.assertIn(f'{seed.WALLPAPER_DB}/FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C/Wallpaper.png', entries)
+        wp_store, *wp_owner = entries[f'{HOME}/{seed.WALLPAPER_STORE}']
+        self.assertEqual(wp_owner, [0o644, 501, 20])
+        self.assertEqual(wp_store['SystemDefault']['Linked']['Content']['Choices'][0]['Provider'],
+                         'com.apple.wallpaper.choice.image')
+        self.assertIs(entries[f'{HOME}/{seed.ASSISTANT_PREFS}'][0]['Assistant Enabled'], False)
+        self.assertIs(entries[seed.SOFTWARE_UPDATE][0]['AutomaticDownload'], False)
 
     def test_the_tablets_keyboards_are_known_before_the_first_login_window(self):
         keyboards, *owner = seeded()['Library/Preferences/com.apple.keyboardtype.plist']

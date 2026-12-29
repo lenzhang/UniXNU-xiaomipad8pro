@@ -85,6 +85,16 @@ seed_clean_desktop_user() {   # uid, gid, home (relative to $R)
   /usr/bin/plutil -replace NSQuitAlwaysKeepsWindows -bool NO "$tmp" &&
     own_file "$tmp" "$1" "$2" 600 && mv -f "$tmp" "$gp" || { rm -f "$tmp"; return 1; }
 
+  # Keep Siri / Apple Intelligence background daemons idle unless the user explicitly enabled Siri.
+  ap="$prefs/com.apple.assistant.support.plist"
+  if [ ! -f "$ap" ]; then
+    tmp="$ap.piano-new"
+    rm -f "$tmp"
+    /usr/bin/plutil -create binary1 "$tmp" &&
+      /usr/bin/plutil -replace "Assistant Enabled" -bool NO "$tmp" &&
+      own_file "$tmp" "$1" "$2" 600 && mv -f "$tmp" "$ap" || rm -f "$tmp"
+  fi
+
   for bh in "$prefs"/ByHost/com.apple.loginwindow.*.plist; do
     [ -f "$bh" ] || continue
     case $bh in *.piano-new) continue ;; esac

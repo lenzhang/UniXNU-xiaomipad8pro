@@ -43,21 +43,30 @@ install -d $RO -m 755 "$W" || exit 0
 MIGRATE=0
 [ -e "$STAMP" ] || MIGRATE=1
 T="$W/.piano-still-wallpaper.$$.png"
-trap 'rm -f "$T"' 0 1 2 3 15
+NEED_FILE="$W/.piano-still-need.$$"
+trap 'rm -f "$T" "$NEED_FILE"' 0 1 2 3 15
+rm -f "$NEED_FILE"
 I="$S/still.png"
-if [ -f "$STOCK" ]; then
-  rm -f "$T"
-  # scaled to the panel's height, then the middle 3200 columns (the stock picture is 16:9, the panel 3:2: no stretching)
-  if sips -s format png --resampleHeight 2136 "$STOCK" --out "$T" >/dev/null 2>&1 && sips -c 2136 3200 "$T" >/dev/null 2>&1 &&
-      [ -s "$T" ]; then
-    I=$T
-    echo "still-wallpaper: picture from the system volume's stock $STOCK"
+CONVERTED=0
+CONVERT_TRIED=0
+ensure_stock_image() {
+  [ "$CONVERT_TRIED" = 0 ] || return 0
+  CONVERT_TRIED=1
+  if [ -f "$STOCK" ]; then
+    rm -f "$T"
+    # scaled to the panel's height, then the middle 3200 columns (the stock picture is 16:9, the panel 3:2: no stretching)
+    if sips -s format png --resampleHeight 2136 "$STOCK" --out "$T" >/dev/null 2>&1 && sips -c 2136 3200 "$T" >/dev/null 2>&1 &&
+        [ -s "$T" ]; then
+      I=$T
+      CONVERTED=1
+      echo "still-wallpaper: picture from the system volume's stock $STOCK"
+    else
+      echo "still-wallpaper: stock picture conversion failed; using the one-colour fallback"
+    fi
   else
-    echo "still-wallpaper: stock picture conversion failed; using the one-colour fallback"
+    echo "still-wallpaper: stock picture $STOCK missing; using the one-colour fallback"
   fi
-else
-  echo "still-wallpaper: stock picture $STOCK missing; using the one-colour fallback"
-fi
+}
 is_aerial_or_default() {
   grep -a -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.aerials' "$1" ||
     plutil -p "$1" 2>/dev/null | grep -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.aerials|"Provider" => "default"'
@@ -67,6 +76,8 @@ replaces_choice() {
   grep -a -Fq 'UniXNU Still' "$1" || cmp -s "$1" "$2" || { [ "$MIGRATE" = 1 ] && is_aerial_or_default "$1"; }
 }
 # The login window's picture of one GeneratedUID: absent and ours are written; a different existing choice is the user's.
+# Fast path: on first boot or migration, immediately stage still.png + Metadata.plist (<5 ms) before sips runs so SecurityAgent
+# never sees ENOENT (black flash + Aerial fallback); on later boots when Wallpaper.png is already converted from STOCK, skip sips.
 put() {
   d="$W/$1"
   m="$d/Metadata.plist"
@@ -75,13 +86,27 @@ put() {
   if [ -e "$m" ] || [ -e "$p" ]; then
     if replaces_choice "$m" "$S/Metadata.plist"; then
       state='replaced ours'
+      if [ -s "$p" ] && cmp -s "$m" "$S/Metadata.plist"; then
+        if [ -f "$STOCK" ] && cmp -s "$p" "$S/still.png"; then
+          printf '%s\n' "$1" >> "$NEED_FILE"
+        elif [ ! -f "$STOCK" ] && ! cmp -s "$p" "$S/still.png"; then
+          printf '%s\n' "$1" >> "$NEED_FILE"
+        fi
+        echo "$state"
+        return
+      fi
     else
       echo "kept the user's"
       return
     fi
   fi
-  install -d $RO -m 755 "$d" && install $RO -m 644 "$I" "$p" &&
-    install $RO -m 644 "$S/Metadata.plist" "$m" && echo "$state" || echo failed
+  if install -d $RO -m 755 "$d" && install $RO -m 644 "$S/still.png" "$p" &&
+      install $RO -m 644 "$S/Metadata.plist" "$m"; then
+    printf '%s\n' "$1" >> "$NEED_FILE"
+    echo "$state"
+  else
+    echo failed
+  fi
 }
 saw_store=0
 failed=0
@@ -122,7 +147,19 @@ for f in "$DSLOCAL"/*.plist; do
   fi
   echo "still-wallpaper: uid $u: login picture $login, store $store"
 done
+if [ -s "$NEED_FILE" ]; then
+  ensure_stock_image
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    install $RO -m 644 "$I" "$W/$id/Wallpaper.png" || failed=1
+  done < "$NEED_FILE"
+fi
 if [ "$MIGRATE" = 1 ] && [ "$saw_store" = 1 ] && [ "$failed" = 0 ]; then
   install -d $RO -m 755 "${STAMP%/*}" && install $RO -m 644 /dev/null "$STAMP" || true
+  if [ -z "${PIANO_WALLPAPER_NOCHOWN:-}" ]; then
+    for pid in $(ps -axo pid,comm 2>/dev/null | awk '/WallpaperAerialsExtension/ {print $1}'); do
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+  fi
 fi
 exit 0

@@ -74,6 +74,43 @@ class Programs(Scratch):
         with self.assertRaisesRegex(ValueError, 'differs from its SHA256SUMS'):
             seed.read(package(self.folder / 'package.tar', damage=True))
 
+    def test_first_boot_preseeds_gpu_iconcache_fingerprint_and_launchd_disables(self):
+        extra_files = {
+            **FILES,
+            'metal': (b'metal-bin', 0o755),
+            'direct': (b'direct-dylib', 0o755),
+            'disabled': (b'com.apple.AppSSODaemon # boot stall\ncom.apple.fairplayd FairPlayIOKit\ngui/com.apple.ap.adprivacyd\n', 0o644),
+        }
+        extra_rows = [
+            *ROWS,
+            ('gpu', 'file', '1', '0755', 'root', 'wheel', 'metal', '/Library/GPUBundles/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal'),
+            ('gpu', 'file', '1', '0755', 'root', 'wheel', 'direct', '/Library/GPUBundles/NativeAdrenoMetal6.bundle/Contents/MacOS/libpiano_a830_direct.dylib'),
+            ('jobs', 'file', '1', '0644', 'root', 'wheel', 'disabled', '/usr/local/libexec/piano-disabled-jobs'),
+        ]
+        manifest = '# unit kind\n' + ''.join('\t'.join([*r[:6], seed.digest(extra_files[r[6]][0]), *r[6:], 'label']) + '\n' for r in extra_rows)
+        files = {**extra_files, 'manifest.tsv': (manifest.encode(), 0o644)}
+        sums = ''.join(f'{seed.digest(d)}  {n}\n' for n, (d, _) in sorted(files.items()))
+        pkg = self.folder / 'first-boot.tar'
+        with tarfile.open(pkg, 'w') as tar:
+            for name, (data, mode) in {**files, seed.SUMS: (sums.encode(), 0o644)}.items():
+                entry = tarfile.TarInfo('userland/' + name)
+                entry.size, entry.mode = len(data), mode
+                tar.addfile(entry, io.BytesIO(data))
+        overlay = self.folder / 'overlay.tar'
+        with tarfile.open(overlay, 'w'):
+            pass
+        seed.add(overlay, seed.read(pkg))
+        with tarfile.open(overlay) as tar:
+            entries = {m.name: tar.extractfile(m).read() for m in tar}
+        expected_rows = sorted([
+            f'NativeAdrenoMetal:{seed.digest(b"metal-bin")}',
+            f'libpiano_a830_direct.dylib:{seed.digest(b"direct-dylib")}',
+        ])
+        self.assertEqual(entries['private/var/db/piano-userland/iconcache-sync/driver.sha256'].decode(),
+                         seed.digest(('\n'.join(expected_rows) + '\n').encode()) + '\n')
+        self.assertEqual(plistlib.loads(entries['private/var/db/com.apple.xpc.launchd/disabled.plist']),
+                         {'com.apple.AppSSODaemon': True})
+
 
 class ReleaseFiles(Scratch):
     def stage(self, **changes):
