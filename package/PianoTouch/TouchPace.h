@@ -122,8 +122,10 @@ struct StormDoze {
   }
 };
 
-// A duplicate cannot advance the tracker or its stall deadline. A stream of duplicates still counts toward transport recovery.
-inline bool interruptsContact(FrameResult result) { return result != FrameResult::usable && result != FrameResult::duplicate; }
+// A duplicate or unreadable frame is one dropped frame: it cannot advance the tracker or its stall deadline, and the tracker
+// holds a live contact through it. A stream of them still counts toward transport recovery. A handshake is the controller alive
+// with no frame. Only a watchdog block (the controller's frame stream itself failed) interrupts a live contact at once.
+inline bool interruptsContact(FrameResult result) { return result == FrameResult::watchdog; }
 constexpr unsigned kFrameFaultRun = 50;
 struct FrameRecovery {
   unsigned faults = 0, watchdog = 0;
@@ -132,7 +134,7 @@ struct FrameRecovery {
 
   void observed(FrameResult result)
   {
-    if (result == FrameResult::usable) {
+    if (result == FrameResult::usable || result == FrameResult::handshake) {
       faults = watchdog = 0;
       pending = false;
       return;

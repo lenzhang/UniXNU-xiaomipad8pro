@@ -709,35 +709,45 @@ void testCorruptedBursts()
   Burst bad = scene(8);
   bad[kTransportBytes + 64] ^= 1;
   const unsigned trackedFrames = r.tracker.frames, decodedFrames = r.matrix->frames;
+  const uint64_t lastDecoded = r.stall.lastDecodedMs;
   CHECK(r.poll(bad) == ReadResult::badChecksum);
-  checkCancelled(r, first);
-  auto expectIgnored = [&](const Burst &b, ReadResult result) {
-    CHECK(r.poll(b) == result && r.out.count == 0 && r.rearm.waiting);
-    CHECK(r.tracker.frames == trackedFrames && r.matrix->frames == decodedFrames && trackerLive(r.tracker) == 0);
+  auto expectDropped = [&](const Burst &b, ReadResult result) {
+    CHECK(r.poll(b) == result && r.out.count == 0 && !r.rearm.waiting);
+    CHECK(r.tracker.frames == trackedFrames && r.matrix->frames == decodedFrames && r.stall.lastDecodedMs == lastDecoded);
+    CHECK(trackerLive(r.tracker) == kFingers && nativeOpen(r.native) == kFingers && r.native.cancels == 0);
+    CHECK(slotIds(r.native) == ids);
   };
+  expectDropped(bad, ReadResult::badChecksum);
   bad.fill(0x00);
-  expectIgnored(bad, ReadResult::badChecksum);
+  expectDropped(bad, ReadResult::badChecksum);
   bad.fill(0xff);
-  expectIgnored(bad, ReadResult::badChecksum);
+  expectDropped(bad, ReadResult::badChecksum);
   bad = scene(8);
   std::fill(bad.begin() + kTransportBytes + 100, bad.end(), 0x5a);
-  expectIgnored(bad, ReadResult::badChecksum);
+  expectDropped(bad, ReadResult::badChecksum);
   bad = scene(8);
   bad[kTransportBytes + 48] = 255;
   bad[kTransportBytes + 49] = 255;
   seal(bad);
-  expectIgnored(bad, ReadResult::skipped);
-  expectIgnored(scene(7), ReadResult::duplicate);
-  expectIgnored(scene(6), ReadResult::stale);
-  CHECK(r.poll(scene(9, ten)) == ReadResult::decoded && r.rearm.waiting && r.out.count == 0);
-  CHECK(r.poll(scene(10)) == ReadResult::decoded && !r.rearm.waiting && r.out.count == 0);
-  CHECK(r.poll(scene(11, ten)) == ReadResult::decoded);
+  expectDropped(bad, ReadResult::skipped);
+  expectDropped(scene(7), ReadResult::duplicate);
+  expectDropped(scene(6), ReadResult::stale);
+  // One dropped frame is not a contact loss: the next decoded frames carry the same touches on.
+  CHECK(r.poll(scene(9, ten)) == ReadResult::decoded && r.out.count == 1);
+  CHECK(slotIds(r.native) == ids && r.native.cancels == 0 && r.native.ups == 0);
   checkFull(r);
-  const auto down = r.out;
+  for (unsigned i = 0; i < kScreenSlots; ++i) {
+    const ScreenSlot s = slotAt(r.out, 0, i), was = slotAt(first, 0, i);
+    CHECK(s.x == was.x && s.y == was.y && s.contact == was.contact);
+  }
+  CHECK(r.poll(scene(10)) == ReadResult::decoded && trackerLive(r.tracker) == kFingers);
+  CHECK(r.poll(scene(11, ten)) == ReadResult::decoded && r.out.count == 1);
+  checkFull(r);
   CHECK(r.poll(std::span(held).first(kTransportBytes + 100)) == ReadResult::transportError);
   CHECK(r.panel.result == GENI_ERR_TIMEOUT && r.panel.spi.snap_valid && r.panel.spi.snap_dma_rxin == kTransportBytes + 101);
   CHECK(r.panel.cancels == 1 && r.panel.aborts == 1 && r.panel.resets == 2);
-  checkCancelled(r, down);
+  CHECK(r.out.count == 0 && trackerLive(r.tracker) == kFingers && nativeOpen(r.native) == kFingers && r.native.cancels == 0);
+  CHECK(slotIds(r.native) == ids);
 
   r.panel.shortDone = true;
   for (unsigned i = 1; i < kFrameFaultRun; ++i)
@@ -751,9 +761,10 @@ void testCorruptedBursts()
   r.recovery.finished(r.now, true);
   r.sequence = {};
   r.panel.shortDone = false;
-  CHECK(r.poll(scene(0, ten)) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
-  CHECK(r.poll(scene(1)) == ReadResult::decoded && r.out.count == 0 && !r.rearm.waiting);
-  CHECK(r.poll(scene(2, ten)) == ReadResult::decoded);
+  CHECK(r.poll(scene(0, ten)) == ReadResult::decoded && r.out.count == 1 && !r.rearm.waiting);
+  checkFull(r);
+  CHECK(r.poll(scene(1)) == ReadResult::decoded && r.out.count == 1);
+  CHECK(r.poll(scene(2, ten)) == ReadResult::decoded && r.out.count == 1);
   checkFull(r);
 
   Burst watchdog = scene(3);
@@ -765,6 +776,49 @@ void testCorruptedBursts()
   for (unsigned i = 0; i < kWatchdogRun; ++i) CHECK(r.poll(watchdog) == ReadResult::watchdog);
   CHECK(r.recovery.pending && r.recovery.due(r.now, true));
   CHECK(r.recovery.due(r.now + kWatchdogRetryMs, true));
+}
+
+// A normal tap whose post-lift frames are torn by the controller's free-running scan: a bad checksum is one dropped frame, not
+// the end of the contact. The tracker keeps the touch through it and finishes the lift as an up; silence with no decoded frame
+// still cancels (the stall path).
+void testTornFramesAtLift()
+{
+  const std::array<Peak, 1> tap{{{20, 30}}};
+  for (bool tornBeforeClear : {false, true}) {
+    NativeRig r;
+    r.learn();
+    uint16_t seq = uint16_t(r.sequence.last + 1);
+    for (unsigned i = 0; i < 4; ++i) CHECK(r.poll(scene(seq++, tap)) == ReadResult::decoded);
+    CHECK(nativeOpen(r.native) == 1 && r.native.downs == 1 && r.native.ups == 0);
+    const auto ids = slotIds(r.native);
+    Burst torn = scene(seq++);
+    torn[kTransportBytes + 64] ^= 1;
+    if (!tornBeforeClear) {
+      CHECK(r.poll(scene(seq++)) == ReadResult::decoded && r.stall.clear && trackerLive(r.tracker));
+    }
+    CHECK(r.poll(torn) == ReadResult::badChecksum && nativeOpen(r.native) == 1 && r.native.cancels == 0);
+    CHECK(slotIds(r.native) == ids && !r.rearm.waiting && trackerLive(r.tracker));
+    // Clear frames finish the lift: three misses, then the slot lifts (ups +1, no cancel).
+    for (unsigned i = 0; i < 4 && trackerLive(r.tracker); ++i)
+      CHECK(r.poll(scene(seq++)) == ReadResult::decoded);
+    CHECK(!trackerLive(r.tracker) && nativeIdle(r.native) && r.native.ups == 1 && r.native.cancels == 0);
+    CHECK(nativeBalanced(r.native));
+  }
+
+  // Sustained torn frames with no decoded frame: the stall cancels the contact instead of lifting it.
+  NativeRig r;
+  r.learn();
+  uint16_t seq = uint16_t(r.sequence.last + 1);
+  for (unsigned i = 0; i < 4; ++i) CHECK(r.poll(scene(seq++, tap)) == ReadResult::decoded);
+  Burst torn = scene(seq++);
+  torn[kTransportBytes + 64] ^= 1;
+  for (unsigned i = 0; i < 4; ++i) CHECK(r.poll(torn) == ReadResult::badChecksum);
+  CHECK(nativeOpen(r.native) == 1 && r.native.cancels == 0 && !r.stall.clear);
+  const uint64_t lastDecoded = r.stall.lastDecodedMs;
+  CHECK(r.stall.action(true, lastDecoded + kStallMs - 1) == StallAction::none);
+  CHECK(r.stall.action(true, lastDecoded + kStallMs) == StallAction::cancel);
+  r.lose();
+  CHECK(nativeIdle(r.native) && r.native.cancels == 1 && r.native.ups == 0 && nativeBalanced(r.native));
 }
 
 }  // namespace
@@ -781,5 +835,6 @@ int main()
   testDuplicateFramesDuringGesture();
   testDuplicateAfterClear();
   testCorruptedBursts();
+  testTornFramesAtLift();
   std::puts("PASS: PianoTouch THP contact churn, native HID, sleep and GENI DMA recovery");
 }

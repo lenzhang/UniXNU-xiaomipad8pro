@@ -151,7 +151,7 @@ uint32_t PianoTouch::readAnnounced()
     }
     if (idle) fStorm.observed(result, now);
     if (result == FrameResult::usable && (liveContact() || fPen.near() || since >= StaleIrq::kDozeIdleMs)) fLastInteraction = now;
-    if (interruptsContact(result) && liveContact()) lost(nowMs());   // the pen rides over a bad frame (PenRange)
+    if (interruptsContact(result) && liveContact()) lost(nowMs());   // a watchdog block; the tracker holds through dropped frames
   }
   const uint32_t pause = fStorm.backoffMs();
   if (pause) {
