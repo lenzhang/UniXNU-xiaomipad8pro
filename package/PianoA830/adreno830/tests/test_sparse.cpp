@@ -241,12 +241,15 @@ void answers()
     CHECK(!p.client.releaseAll(&ringClock,1000) && !gpu->budget.inUse());
 }
 
-void binding()
+void binding(bool chunked)
 {
     Process p(3);
     uint64_t sparse=0,a=0,b=0,ib=0;
     CHECK(!p.alloc(2000,NativeAdrenoBoAllocSparse,&sparse) && !p.map(sparse,1000));
+    fixture.contiguous_limit=chunked?0:Page;
     CHECK(!p.alloc(1200,0,&a) && !p.alloc(8,0,&b) && !p.alloc(1,0,&ib) && !p.map(ib,0) && !p.map(b,10));
+    fixture.contiguous_limit=0;
+    CHECK(p.client.memoryOf(a)->chunked()==chunked);
     auto &model=gpu->model;
     /* A page at a time by address, more than 512 by ASID; one sync each. */
     size_t vals=model.tlbival.size();
@@ -282,7 +285,7 @@ void binding()
     CHECK(!p.bind(sparse,0,{{0,0,2000,0}}) && p.client.memoryOf(a)->deviceReferences()==0);
     CHECK(!p.bind(sparse,b,{{9,7,1,0}}));
     p.client.reclaim(false);
-    CHECK(p.client.memoryOf(a)->parked() && !p.client.memoryOf(b)->parked() && p.leaf(1009)==p.physical(b,7));
+    CHECK(p.client.memoryOf(a)->parked()==!chunked && !p.client.memoryOf(b)->parked() && p.leaf(1009)==p.physical(b,7));
     const NativeAdrenoAbiBoSetPurgeable give{b,NativeAdrenoPurgeableVolatile,0};NativeAdrenoAbiBoSetPurgeableReply state{};
     CHECK(p.client.dispatch(NativeAdrenoMethodBoSetPurgeable,&give,sizeof give,&state,sizeof state,&ringClock)==kIOReturnBusy);
     CHECK(!p.bind(sparse,a,{{0,0,1,0}}) && !p.client.memoryOf(a)->parked() && p.leaf(1000)==p.physical(a,0));
@@ -530,7 +533,7 @@ int main()
     fixture.mode=ScatterUnlessContiguous;
     boot();
     gpu->budget.init(UINT64_C(8)<<30);
-    answers();binding();lifetimes();inFlight();bulkUnbind();random(4000);
+    answers();binding(false);binding(true);lifetimes();inFlight();bulkUnbind();random(4000);
     CHECK(!gpu->vm.objectCount());
     std::puts("PASS: sparse objects: capability and refusals, bind/rebind/unbind awake, asleep and in a reset, memory kept by its last page, "
         "4000 random steps against a model");
