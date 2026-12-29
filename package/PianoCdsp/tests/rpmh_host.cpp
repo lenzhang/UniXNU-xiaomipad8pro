@@ -433,6 +433,22 @@ void rejectedAcks()
         CHECK(service.attempts == attempts);
         CHECK(!service.power.submit(end + 6000, service) && !service.queued);
     }
+
+    // Memory recovers after 16 failures, but the scheduler dispatches the
+    // next retry late. Retire the rejection without a stale submission.
+    PianoCdspStopWait active = {};
+    active.begin();
+    StopClock clock;
+    unsigned acks = 0;
+    Service service(acks);
+    service.reject = 16;
+    CHECK(service.power.submit(clock.deadline(6000), service));
+    for (unsigned i = 0; i < 16; ++i) service.fire(active, clock);
+    CHECK(service.queued && service.at <= 6000 && !acks);
+    clock.ms = 6001;
+    service.fire(active, clock);
+    CHECK(service.attempts == 16 && !acks && !service.queued && !service.closed);
+    CHECK(service.unacceptedLogs == 1 && !service.expiredLogs && !service.power.powerDeadline);
 }
 
 void concurrentStopDeadlines()
@@ -489,7 +505,7 @@ bool gServiceStopping;
 unsigned gStopRequested;
 PianoCdspStopWait gActive, gThreadRunning;
 using Steady = std::chrono::steady_clock;
-// Spend 6.8 s in ordinary builds. PIANO_CDSP_REALTIME=1 uses unscaled
+// Spend 6.5 s in ordinary builds. PIANO_CDSP_REALTIME=1 uses unscaled
 // 5 s cleanup, 6 s drain and 15 s XNU waits on the same monotonic clock.
 const auto tick = std::chrono::microseconds(std::getenv("PIANO_CDSP_REALTIME") ? 1000 : 250);
 struct Clock {
@@ -573,9 +589,18 @@ void contention()
             --pending;
             PianoCdsp::powerAck(service, nullptr);
         }
+        // A late dispatch can exhaust the budget before attempt two.
+        // Unblock the test so it reports that failure instead of hanging.
+        if (!acceptedAt) accepted.count_down();
     });
     accepted.wait();
     CHECK(attempts == 2 && acceptedAt >= start + 5000 && acceptedAt <= start + 6000);
+    if (!acceptedAt) {
+        callback.join();
+        thread_call_free(service->powerCall);
+        service->release();
+        return;
+    }
     CHECK(service->setPowerState(pianopower::kOn, nullptr) == kIOPMAckImplied);
     IOReturn result = -1;
     std::thread driver([&] { result = service->setPowerState(0, nullptr); });
