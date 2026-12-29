@@ -77,7 +77,7 @@ int main(void) {
 
 class PageoutBalanceTests(KernelSourceTest):
     def test_a_kernel_without_jetsam_has_the_macos_divisors(self):
-        """k27 0187 takes jetsam out of the port's options: XNU's own text then gives 27 and 36, not 70 and 40."""
+        """k27 0197 takes jetsam out of the port's options: XNU's own text then gives 27 and 36, not 70 and 40."""
         src = self.source('osfmk/vm/vm_pageout.c')
         start = src.index('#if CONFIG_JETSAM', src.rindex('vm_pageout_state.vm_page_filecache_min = 0;'))
         end = src.index('\n#endif', src.index('#else\n\tvm_pageout_state.vm_page_filecache_min_divisor', start))

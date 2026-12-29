@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sun, 27 Dec 2026 14:00:00 +0800
-Subject: [PATCH] k27 0187: the VM options of a Mac: swap is encrypted, jetsam and the freezer go
+Subject: [PATCH] k27 0197: the VM options of a Mac: swap is encrypted, jetsam and the freezer go
 
 What the tablet lost: this kernel swaps (vm_compressor_mode 4, the OSX default), but MASTER.arm64.bcm2837 kept the
 VM_BASE of MASTER.arm64.iPhoneOS, which has no encrypted_swap. vm_swap_encrypt() was not in the kernel, so the

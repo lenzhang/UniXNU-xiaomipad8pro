@@ -1,10 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sun, 27 Dec 2026 14:05:00 +0800
-Subject: [PATCH] k27 0188: a Mac's swap file budget, and a compressor pool fitted to the kernel VA
+Subject: [PATCH] k27 0198: a Mac's swap file budget, and a compressor pool fitted to the kernel VA
 
 What the tablet lost: swap stopped at 5 files of 1 GiB. The port had cut VM_MAX_SWAP_FILE_NUM from 100 because
-CONFIG_FREEZE added that many files to the compressor's kernel VA. k27 0187 takes CONFIG_FREEZE out, so the budget
+CONFIG_FREEZE added that many files to the compressor's kernel VA. k27 0197 takes CONFIG_FREEZE out, so the budget
 is Apple's 100 again and costs no VA. The three VM_*_SWAP_* stand-ins of the port had only CONFIG_JETSAM readers.
 
 The pool bounds the segments in memory and in swap together, so it is part of the budget. vm_compressor_set_size()

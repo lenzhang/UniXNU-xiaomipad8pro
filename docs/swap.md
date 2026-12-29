@@ -14,7 +14,7 @@ of 2026-12-07/08, not in this repository.
   (`vm_swapfile_should_create`, `vm_swapfile_creation_delay_ns`, `osfmk/vm/vm_compressor_backing_store.c:806-876`); a failure
   prints `low swap: failed to create swapfile`. So a volume mounted late in the boot is still used.
 - At most **100 files of at most 1 GiB**, as on a Mac (`VM_MAX_SWAP_FILE_NUM` 100, `MAX_SWAP_FILE_SIZE` 1 GiB, minimum
-  256 MiB; k27 0188, the port had 5). What bounds swap in practice is the compressor's pool, which counts the segments in
+  256 MiB; k27 0198, the port had 5). What bounds swap in practice is the compressor's pool, which counts the segments in
   memory and on the disk together: section 1a.
 - `dynamic_pager` runs once at boot and exits 0 (host: `launchctl print system/com.apple.dynamic_pager`: `runs = 1`,
   `last exit code = 0`). Started without `-F` it only reads the prefix and makes sure its directory exists: it does not undo
@@ -22,20 +22,20 @@ of 2026-12-07/08, not in this repository.
 - `/` is a read-only union (SystemOS over System). Until something is mounted at `/System/Volumes/VM`, the kernel's open fails
   and it retries: that is the whole of "the tablet has no swap".
 
-## 1a. The kernel's side (k27 0187 to 0190)
+## 1a. The kernel's side (k27 0197 to 0200)
 
-- **Encrypted (0187).** The kernel has the VM options of `MASTER.arm64.MacOSX`. Each 64 KiB segment is encrypted in memory
+- **Encrypted (0197).** The kernel has the VM options of `MASTER.arm64.MacOSX`. Each 64 KiB segment is encrypted in memory
   (AES-XTS from corecrypto) before `vm_swap_put()` gives it to the file, and decrypted after it is read back or when its
   write fails. The two 256-bit keys are random, made at the first swap-out of a boot and never stored, so what a swap file
   holds after a reset cannot be read. If the key or the cipher cannot be set up the kernel stops at an assertion before the
-  write; it never writes a segment as it is. Before 0187 the segments went out in plaintext, and `vm.swapusage` said
+  write; it never writes a segment as it is. Before 0197 the segments went out in plaintext, and `vm.swapusage` said
   `(encrypted)` all the same: that word is a constant of `macx_swapinfo()`, no proof.
 - **No jetsam, no freezer.** Both were options of the iOS kernel. Memory pressure is a Mac's: the compressor, then swap, then
   the pressure notifications and the "out of application memory" path. k27 0124's idle compressor needs swap inactive
   and so does nothing while swap is configured (`vm.compressor_mode` 4).
-- **The pool (0188).** Half of the kernel VA the other claims leave, and never less than the memory managed: 258,665 segments
+- **The pool (0198).** Half of the kernel VA the other claims leave, and never less than the memory managed: 258,665 segments
   of 64 KiB (15.8 GiB) on the 16 GB unit and 355,315 (21.7 GiB) on the 24 GB unit, in memory and on the disk together.
-- **The free-page reserve (0189)** has the bytes of a Mac with 16 KiB pages: 2 MiB for the compressor, not 512 KiB.
+- **The free-page reserve (0199)** has the bytes of a Mac with 16 KiB pages: 2 MiB for the compressor, not 512 KiB.
 
 Test: `python3 tooling/k27/test-piano-swap.py` runs the kernel's own swap-file, swap-out and swap-in code on the host with a
 stand-in disk and cipher.

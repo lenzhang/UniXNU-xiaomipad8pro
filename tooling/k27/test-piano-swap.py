@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test encrypted swap, its budget and the compressor's sizing (k27 0187 to 0190) with the kernel's own code.
+"""Test encrypted swap, its budget and the compressor's sizing (k27 0197 to 0200) with the kernel's own code.
 
 The options come from the tree's config/MASTER files as XNU's config tool reads them, and the C of the tree is built
 with them: osfmk/vm/vm_compressor_backing_store.c as a whole (piano-swap/test_swap_backing.c), the compressor's claim on
@@ -160,7 +160,7 @@ class OptionsTests(SwapTest):
         self.assertNotIn('piano-vm-4k-free-limits', pageout)
 
     def test_any_process_cannot_suspend_its_footprint(self):
-        """k27 0190: vm.footprint_suspend is in DEBUG kernels only."""
+        """k27 0200: vm.footprint_suspend is in DEBUG kernels only."""
         text = self.read('bsd/vm/vm_unix.c')
         guard = text.rindex('\n#if', 0, text.index('sysctl_vm_footprint_suspend SYSCTL_HANDLER_ARGS'))
         self.assertEqual(text[guard + 1:text.index('\n', guard + 1)], '#if __arm64__ && DEBUG')
@@ -275,7 +275,7 @@ class CompressorClaimTests(SwapTest):
 
 class ReserveTests(SwapTest):
     def test_the_reserves_have_the_bytes_of_a_16k_mac(self):
-        """k27 0189: the compressor's reserve is 2 MiB and the three limits 4x their page counts, on 4 KiB pages."""
+        """k27 0199: the compressor's reserve is 2 MiB and the three limits 4x their page counts, on 4 KiB pages."""
         pageout, header = self.read(VM + 'vm_pageout.c'), self.read(VM + 'vm_compressor_xnu.h')
         limits = header[header.index('#if !XNU_TARGET_OS_OSX\n#define COMPRESSOR_FREE_RESERVED_LIMIT'):]
         limits = limits[:limits.index('#endif /* !XNU_TARGET_OS_OSX */') + len('#endif')]

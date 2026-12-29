@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sun, 27 Dec 2026 14:15:00 +0800
-Subject: [PATCH] k27 0190: vm.footprint_suspend only in DEBUG kernels
+Subject: [PATCH] k27 0200: vm.footprint_suspend only in DEBUG kernels
 
 The speech synthesis audio unit writes vm.footprint_suspend at every load. A Mac's release kernel has no such
 sysctl; this DEVELOPMENT kernel registered it, refused the write and logged it each time. It and

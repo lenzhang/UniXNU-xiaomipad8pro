@@ -7,23 +7,23 @@ kernel/patches/xnu-12377.121.6/local/ unless they name another directory.
 The XNU patches are APSL-2.0 (their .patch.license files), the test is
 BSD-2-Clause-Patent.
 
-0187-k27-macos-vm-options-encrypted-swap.patch
+0197-k27-macos-vm-options-encrypted-swap.patch
   129356f7989673dd9fb6b5dd8068536587d4580c (snwct)
   config-adopt-macos-vm-options-and-encrypted-swap.patch: VM_BASE taken as it is.
   It retires vm-macos-pageout-balance.patch of
   613ffad7dee2a08f7fd848b87bbac38260ba89b7, which Piano had as k27 0122.
-0188-k27-macos-swap-budget-kva-compressor.patch
+0198-k27-macos-swap-budget-kva-compressor.patch
   25bd3709ea3b059f11671b68b1bc1d6c13299927 (snwct)
   39b76e8100ca1d1ad2550c09a141299c766e3121 (yzddmr6)
   vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch, in its last form.
   Piano adds vm_compressor_kva_fit_segments(): never less than the memory managed.
-0189-k27-free-reserve-4k-parity.patch
+0199-k27-free-reserve-4k-parity.patch
   62ecd36f740fd610535bebbc7d6dd2e15dec9c8c (snwct)
   vm-scale-compressor-free-reserved-limit-4k-parity.patch, unchanged.
   ea05de26ac7b14c9d0ed3940ce61e9c1f7581666 (yzddmr6)
   vm-scale-4-KiB-macOS-free-page-reserve-limits-to-16-KiB-pari.patch: k27 0123
   has its limits already; its argument goes, as upstream has none.
-0190-k27-footprint-suspend-debug-only.patch
+0200-k27-footprint-suspend-debug-only.patch
   d2bca96fff687ab6875790f2ed3b8900afb0db9e (yzddmr6)
   vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch, unchanged.
 tooling/k27/piano-swap/test_vm_compressor_kva.c

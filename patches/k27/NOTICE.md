@@ -19,6 +19,8 @@ policy in 0140 and the per-cluster level exception in 0182.
 
 Patch 0186 adapts [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) `fde0d6e4c4d823eb2d64a14861ae45dbe18c915d`, `kernel/patches/xnu-12377.121.6/local/arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch` (APSL-2.0, as this series): the arm step keeps whether the cover reads closed, and a cover that closes later counts too. Its interrupt part is not taken.
 
+Patches 0197 to 0200 import from [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (APSL-2.0, as this series; Copyright (c) 2026 yzddMr6 and contributors), `kernel/patches/xnu-12377.121.6/local/`: 0197 `config-adopt-macos-vm-options-and-encrypted-swap.patch` of `129356f7989673dd9fb6b5dd8068536587d4580c`; 0198 `vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch` of `25bd3709ea3b059f11671b68b1bc1d6c13299927` and `39b76e8100ca1d1ad2550c09a141299c766e3121`, with Piano's floor; 0199 `vm-scale-compressor-free-reserved-limit-4k-parity.patch` of `62ecd36f740fd610535bebbc7d6dd2e15dec9c8c`, after `ea05de26ac7b14c9d0ed3940ce61e9c1f7581666`; 0200 `vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch` of `d2bca96fff687ab6875790f2ed3b8900afb0db9e`. See `full-swap-1227.UPSTREAM`.
+
 Copyright (c) 2026, UniXNU contributors. All rights reserved.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent

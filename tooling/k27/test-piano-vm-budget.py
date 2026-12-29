@@ -5,7 +5,7 @@
 The patches' own code runs: the header vm/piano_vm_budget.h as the series leaves it, and k27 0124's idle compressor
 budget in vm_pageout.c taken from the patched source, applied either to a fixture or, with an XNU source tree, to copies
 of its files: a tree through k27 0136, or one that already carries the series. The compressor's pool, which k27 0146 had
-in the same header, is XNU's own again and fitted to the kernel VA (k27 0188): test-piano-swap.py.
+in the same header, is XNU's own again and fitted to the kernel VA (k27 0198): test-piano-swap.py.
 """
 
 import argparse
@@ -21,7 +21,7 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0137-k27-memory-budgets-shares-of-managed-memory.patch'
-HEADER_PATCHES = [next((REPO / 'patches/k27').glob(f'{n}-k27-*.patch')) for n in ('0146', '0188')]    # what follows in the header
+HEADER_PATCHES = [next((REPO / 'patches/k27').glob(f'{n}-k27-*.patch')) for n in ('0146', '0198')]    # what follows in the header
 HEADER = Path('osfmk/vm/piano_vm_budget.h')
 PAGEOUT = Path('osfmk/vm/vm_pageout.c')
 MIB = 1 << 20
