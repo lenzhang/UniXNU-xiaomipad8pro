@@ -6,3 +6,5 @@ e811cd70ecafd5bc9ebdade7ded7dadfff2ab4d1 Sm8750Dpu/DpuCold.h and tests/cold-path
 80c0c3d9c4af4ac156304e85d10517f5402c2cef Sm8750Dpu/{DpuNightShift.h,DpuPcc.h,DpuSlices.cpp,tests/dpu_pcc_host.cpp}
     -> package/PianoDpu, retaining local replay, firmware and profile composition.
     Includes the absolute location-9 input semantics from dbd03ea04aea885ebdcd928adf7d45d61f0a16e5.
+359ddc2d445e715b1c49091fbad2e48ef54ed5cd Sm8750Dpu/tests/dpu_flip_host.cpp
+    -> tests/dpu_flip_host.cpp. Piano already pins staged cursors and verifies removal separately.

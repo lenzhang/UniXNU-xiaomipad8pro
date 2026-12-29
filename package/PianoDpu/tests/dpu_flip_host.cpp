@@ -3532,6 +3532,31 @@ static void testRecoveryCursor()
 {
   using R = PianoDpuCursorResult;
   const uint64_t glyphs = testram::kWindowStretch + 0x6000000;
+  {   // A timed-out hide cannot retire the scanned window. Piano re-stages the shown cursor
+      // and requires a separate confirmed hide before returning to the boot framebuffer.
+    Rig r;
+    CHECK(readyCursor(r));
+    r.f.cfg.missStreak = 8;   // keep this case below the independent give-up threshold
+    FakeSurface glyph(glyphs, 65536), frame(0x8d0000000ull, 2136ull * 12800);
+    auto q = req(&frame);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    auto show = cursorReq(&glyph);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    const auto shown = r.dpu.act(8, kSrc0Addr);
+    r.dpu.latchNever = true;
+    CHECK(!r.f.clearCursor() && !r.f.clearCursor());
+    auto move = cursorReq(&glyph, 1800);
+    CHECK(r.f.requestCursor(move, true) != R::shown);
+    q = req(nullptr);
+    CHECK(r.f.request(q) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.cursorVisible() && r.dpu.act(8, kSrc0Addr) == shown && glyph.refs && frame.refs && r.dpu.pendingFlush);
+    checkCursorStage(r, true);
+    r.dpu.latchNever = false;
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && !r.dpu.pendingFlush && !r.f.cursorVisible());
+    checkCursorStage(r, false);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !frame.refs && !r.hw.liveCookies);
+  }
   {
     Rig r;
     CHECK(readyCursor(r));
