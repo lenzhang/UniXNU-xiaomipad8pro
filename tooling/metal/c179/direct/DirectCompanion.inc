@@ -677,12 +677,12 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
     return pass ?: descriptor;
 }
 
-// The matrix a texture converts with: the descriptor's, or the one the IOSurface asks for.
+// The matrix a texture converts with: the descriptor's, or the one the IOSurface asks for. 0: its planes hold components.
 static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surface)
 {
     static const SEL selector = sel_registerName("colorSpaceConversionMatrix");
     const NSUInteger chosen = [desc respondsToSelector:selector] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, selector) : 0;
-    if (chosen || !surface)
+    if (chosen || !surface || IOSurfaceGetPixelFormat(surface) == tex::render_box_planes)
         return uint8_t(std::min<NSUInteger>(chosen, 15));
     auto standard = tex::VideoStandard::bt601;
     id value = CFBridgingRelease(IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix")));

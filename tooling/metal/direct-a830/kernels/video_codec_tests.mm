@@ -35,11 +35,16 @@ void require(bool ok, const std::string& what)
 
 struct Image {
     CVPixelBufferRef pixels = nullptr;
+    IOSurfaceRef surface = nullptr;
     id<MTLBuffer> bytes;
     id<MTLTexture> native, planes[2];
     uint64_t offset[2]{};
     uint32_t pitch[2]{};
-    ~Image() { if (pixels) CVPixelBufferRelease(pixels); }
+    ~Image()
+    {
+        if (pixels) CVPixelBufferRelease(pixels);
+        else if (surface) CFRelease(surface);
+    }
 };
 
 id<MTLTexture> image2d(tex::Format format, uint32_t width, uint32_t height)
@@ -54,7 +59,7 @@ id<MTLTexture> image2d(tex::Format format, uint32_t width, uint32_t height)
 // Raw plane textures are ordinary private copies; the harness moves the bytes between them and the surface.
 void planes(Image& image, const tex::VideoCodec& codec, bool to_surface)
 {
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceRef surface = image.surface;
     IOSurfaceLock(surface, 0, nullptr);
     for (unsigned p = 0; p < codec.planes; ++p) {
         const auto width = codec.elements(p, W), height = codec.rows(p, H);
@@ -69,26 +74,46 @@ void planes(Image& image, const tex::VideoCodec& codec, bool to_surface)
     IOSurfaceUnlock(surface, 0, nullptr);
 }
 
+// The surface RenderBox gives an opaque layer, which CoreVideo does not know: green in one plane, blue and red in the other.
+IOSurfaceRef render_box_surface()
+{
+    const size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, W), pair = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, 2 * W);
+    const size_t second = IOSurfaceAlignProperty(kIOSurfacePlaneOffset, row * H);
+    const auto plane = [](size_t bytes, size_t pitch, size_t offset) {
+        return @{(id)kIOSurfacePlaneWidth: @(W), (id)kIOSurfacePlaneHeight: @(H), (id)kIOSurfacePlaneBytesPerElement: @(bytes),
+                 (id)kIOSurfacePlaneBytesPerRow: @(pitch), (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(pitch * H)};
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfacePixelFormat: @(uint32_t('_RB4')),
+        (id)kIOSurfaceAllocSize: @(second + pair * H), (id)kIOSurfacePlaneInfo: @[plane(1, row, 0), plane(2, pair, second)]});
+}
+
 void open(Image& image, uint32_t fourcc, MTLPixelFormat format, unsigned matrix, const char* location = nullptr)
 {
-    require(CVPixelBufferCreate(nullptr, W, H, fourcc, (__bridge CFDictionaryRef)@{
-        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES}, &image.pixels) == 0,
-        "create the surface");
+    if (fourcc == '_RB4') {
+        image.surface = render_box_surface();
+    } else {
+        require(CVPixelBufferCreate(nullptr, W, H, fourcc, (__bridge CFDictionaryRef)@{
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES}, &image.pixels) == 0,
+            "create the pixel buffer");
+        image.surface = CVPixelBufferGetIOSurface(image.pixels);
+    }
+    require(image.surface != nullptr, "create the surface");
     if (location)
-        IOSurfaceSetValue(CVPixelBufferGetIOSurface(image.pixels), CFSTR("IOSurfaceChromaLocationTopField"), (__bridge CFStringRef)@(location));
+        IOSurfaceSetValue(image.surface, CFSTR("IOSurfaceChromaLocationTopField"), (__bridge CFStringRef)@(location));
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
     desc.pixelFormat = format;
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     if (matrix)
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setColorSpaceConversionMatrix:"), matrix);
-    image.native = [device newTextureWithDescriptor:desc iosurface:CVPixelBufferGetIOSurface(image.pixels) plane:0];
+    image.native = [device newTextureWithDescriptor:desc iosurface:image.surface plane:0];
     require(image.native != nil, "Apple's device opens the format");
 }
 
 std::vector<uint8_t> surface_bytes(Image& image, const tex::VideoCodec& codec)
 {
     std::vector<uint8_t> out;
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceRef surface = image.surface;
     IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
     for (unsigned p = 0; p < codec.planes; ++p) {
         const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
@@ -178,7 +203,7 @@ void run(const Case& test)
 
     // Decode: random codes in every sample, the unused low bits of sixteen-bit samples clear.
     std::mt19937 random(test.format * 31 + test.matrix);
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceRef surface = image.surface;
     IOSurfaceLock(surface, 0, nullptr);
     auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
     for (size_t i = 0; i + 1 < IOSurfaceGetAllocSize(surface); i += 2) {
@@ -290,7 +315,7 @@ void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t 
     const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix) + " " + fragment.UTF8String;
     Image image;
     open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix, test.location);
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceRef surface = image.surface;
     IOSurfaceLock(surface, 0, nullptr);
     for (unsigned p = 0; p < codec.planes; ++p) {
         const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
@@ -615,6 +640,42 @@ void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat f
 
 } // namespace
 
+// Linear colours drawn over a RenderBox surface (523). Apple's GPU takes YCbCr for that pair, which RenderBox never asks of it: there
+// the surface is QuartzCore's own. What it must hold is what 542 reads, colours with sRGB's curve: the bytes of an sRGB texture.
+void run_render_box_linear()
+{
+    const auto codec = *tex::video_codec(tex::Format::ycbcr8_444_2p_srgb);
+    auto uniforms = tex::video_uniforms(codec, 0, {}, W, H);
+    const auto srgb = image2d(tex::Format::bgra8_srgb, W, H), drawn = image2d(codec.image, W, H);
+    const float seed[4]{};
+    for (id<MTLTexture> target : {srgb, drawn})
+        draw(probes, @"fill_vs", @"fill_fs", target, srgb, nil, seed, sizeof seed);
+    std::vector<uint8_t> apple(W * H * 4), green(W * H), pair(W * H * 2);
+    const id<MTLTexture> raw[]{image2d(codec.raw[0], W, H), image2d(codec.raw[1], W, H)};
+    for (unsigned p = 0; p < 2; ++p) {
+        uniforms.plane = p;
+        draw(codecs, @"video_codec_vs", @"video_encode_fs", raw[p], drawn, nil, &uniforms, sizeof uniforms);
+    }
+    const auto region = MTLRegionMake2D(0, 0, W, H);
+    [srgb getBytes:apple.data() bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+    [raw[0] getBytes:green.data() bytesPerRow:W fromRegion:region mipmapLevel:0];
+    [raw[1] getBytes:pair.data() bytesPerRow:W * 2 fromRegion:region mipmapLevel:0];
+    int difference = 0;
+    for (size_t i = 0; i < W * H; ++i)
+        for (const auto& [ours, theirs] : {std::pair{pair[2 * i], apple[4 * i]}, {green[i], apple[4 * i + 1]}, {pair[2 * i + 1], apple[4 * i + 2]}})
+            difference = std::max(difference, std::abs(int(ours) - int(theirs)));
+    // Back again for a pass that loads them.
+    const auto held = image2d(tex::Format::rgba32_float, W, H);
+    draw(codecs, @"video_codec_vs", @"video_decode_fs", held, raw[0], raw[1], &uniforms, sizeof uniforms);
+    const auto want = texels(srgb), got = texels(held);
+    float worst = 0;
+    for (size_t i = 0; i < want.size(); ++i)
+        if (i % 4 < 3) worst = std::max(worst, std::abs(want[i] - got[i]));
+    printf("RenderBox 523  worst %d code(s), loaded %.5f\n", difference, worst);
+    require(difference <= 1, "linear colours on a RenderBox surface are stored in 542's planes");
+    require(worst < .0095f, "and loaded from them"); // one code of eight bits at the curve's steepest
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -656,6 +717,7 @@ int main(int argc, char** argv)
                 // Apple's device renders sixteen-bit samples into the packed surfaces, which no decoder reads back.
                 {508, 'p420', 0, false}, {509, 'p422', 7, false}, {510, 'p444', 0, false},
                 {540, '420f', 0}, {542, '444f', 0},
+                {542, '_RB4', 0},
                 {550, 'b3a8', 0}, {551, 'b3a8', 0}, {552, 'w40a', 0}, {553, 'w40a', 0}, {554, 'w30r', 0}, {555, 'w30r', 0},
             };
             bool failed = false;
@@ -664,6 +726,8 @@ int main(int argc, char** argv)
                 try { run(test); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
+            try { run_render_box_linear(); }
+            catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             if (!getenv("FORMAT")) {
                 try { run_software_decoded_frames(); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }

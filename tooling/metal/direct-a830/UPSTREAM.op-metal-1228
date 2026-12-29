@@ -1,0 +1,32 @@
+Origin: yzddmr6/onepluspad-2pro-macos b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.op-metal-1228. The Mesa patch below is MIT, as Mesa is. Local MIT headers remain in place.
+
+b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9, userland/metal: the two planes of RenderBox's '_RB4' surfaces hold color components
+  -> tex/VideoFormats.hpp, ../c179/direct/DirectCompanion.inc, kernels/video_codec_tests.mm and
+     ../c179/direct/cases/188-video-and-extended-range-textures.inc.
+     Direct already drew and sampled pixel format 542; what it takes from the donor is that 523 over such a surface has no YCbCr
+     matrix. Compared with an Apple GPU.
+98cfb0562754f595298dd245e1140a726c332296, Mesa patch 0044: a draw that blends stops LRZ writes from itself on, not for the pass
+  -> render/DirectLrzPlan.hpp, render/DirectRenderEngine.cpp, DirectLrzPm4.hpp and render/DirectRenderTests.cpp.
+     The donor corrects Turnip's secondary command buffers. Direct has its own planner, which turned LRZ off for the whole pass;
+     the rule is that of Mesa's tu_lrz_disable_write_for_rp (MIT). No donor text.
+8deeb7b07586352d0614b7366157b4e4a3360a8d, userland/metal/driver/Texture.mm and tests/metal/conformance/cases/Textures.mm:
+  views of texture buffers in other pixel formats
+  -> tex/DirectTextureDescriptors.cpp, ../c179/direct/DirectMetal.inc and ../c179/direct/cases/244-texture-buffer-views.inc.
+     Direct's views also take a swizzle, as an Apple GPU's do.
+e5a391e738eb73117f4282daf35fcb89b33dca5e, userland/metal/driver/Compiler.mm: one thread for each process of Metal's compiler
+  service, and how many processes there are
+  -> ../c179/direct/DirectCompilerService.inc and tests/slim-service/metal-host.mm.
+da8ffdfff1355c124cb06be4386c889e25e6299f, userland/metal/mesa/0056 (MIT): sparse bitsets for liveness and next uses
+  -> mesa-ir3/0040-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch, unchanged.
+
+Read and not imported:
+41b16adc581bf272d0e9c192c7c6b86b4e23c20e, replaced in the donor by da8ffdff.
+9bf2fb5f, a queue's thread sleeps in the kernel: Direct's retirement queue already waits in the kernel and needs no submission to stop.
+d7d993a222077400d54272e0d6b91cb96057e616, Mesa patch 0027: no function of the system's libraries that was compiled changes, as
+  Direct's textures and samplers come from descriptor tables and not from handles that the shader loads.
+6179e75f, 3c940165 and 46c83a0d, limits of the precise functions: air/0081 has them for the functions that Metal has; pown, rootn
+  and hypot are OpenCL's.
+No donor binary, firmware, calibration or board data is included.

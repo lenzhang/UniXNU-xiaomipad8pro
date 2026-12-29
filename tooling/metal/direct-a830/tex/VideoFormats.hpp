@@ -130,6 +130,10 @@ constexpr unsigned video_matrix(VideoStandard standard, bool full_range)
     return 5 + 2 * unsigned(standard) + full_range;
 }
 
+// The surface of two planes RenderBox makes for an opaque layer: green in one, blue and red in the other. It draws there as
+// 542, or as 523 where it blends linear colours, and QuartzCore reads both as 542: no matrix belongs to it.
+constexpr uint32_t render_box_planes = 0x5f524234; // '_RB4'
+
 // Full-range IOSurface codes: '420f', '422f', '444f', the ten-bit 'xf..' and 'pf..' and 'yuvf'.
 constexpr bool video_full_range(uint32_t code)
 {
@@ -166,7 +170,7 @@ inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix
     out.site_y = site.y;
     float rows[3][4]{};
     bool converts = true;
-    if (codec.rgb) {
+    if (codec.rgb || (codec.planes == 2 && !matrix)) {
         rows[0][2] = rows[1][0] = rows[2][1] = 1; // R from the pair's second sample, G from plane 0, B from its first
     } else {
         converts = gfx_video_rows(matrix, codec.ten_bit, rows);

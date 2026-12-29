@@ -298,10 +298,14 @@ static void dm188(id<MTLDevice> device, char** argv)
              Code{'yuvs', 501, {{32, 32, 2}}, 1}, {'2vuy', 562, {{32, 32, 2}}, 1},
              {'b3a8', 550, {{32, 32, 4}, {32, 32, 1}}, 1}, {'b3a8', 551, {{32, 32, 4}, {32, 32, 1}}, 1},
              {'p420', 508, {{11, 32, 4}, {11, 16, 4}}, 1}, {'422v', 502, {{32, 32, 1}, {16, 32, 2}}, 1},
-             {'x444', 507, {{32, 32, 2}, {32, 32, 4}}, 1}, {'420v', 540, {{32, 32, 1}, {16, 16, 2}}, 1}}) {
+             {'x444', 507, {{32, 32, 2}, {32, 32, 4}}, 1}, {'420v', 540, {{32, 32, 1}, {16, 16, 2}}, 1},
+             {'_RB4', 542, {{32, 32, 1}, {32, 32, 2}}, 1}, {'_RB4', 523, {{32, 32, 1}, {32, 32, 2}}, 1}}) {
         Surface surface(code, 32, 32, planes);
         auto texture = [device newTextureWithDescriptor:describe(format, 32, 32) iosurface:surface.ref plane:0];
         require(texture, "dm188 video surface texture");
+        // RenderBox's opaque layer holds components whichever of its two formats draws them.
+        require(code != '_RB4' || !((NSUInteger (*)(id, SEL))objc_msgSend)(texture, sel_registerName("colorSpaceConversionMatrix")),
+                "dm188 a RenderBox surface has no matrix");
         draws = sampling(texture);
         expect(draws.size() == 1 + passes && draws[passes].sampled[0] == draws[0].target, "dm188 decoded surface", draws);
         auto state = pipeline(format);
