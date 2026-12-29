@@ -304,7 +304,7 @@ class Release(unittest.TestCase):
             data = next(files[name] for files in firmware.VENDOR.values() if name in files)
             self.assertEqual(maint.userland_seed.digest(data), digest)
             path.write_bytes(data)
-        release = types.SimpleNamespace(programs=folder, published=None)
+        release = types.SimpleNamespace(status=lambda *_: None, programs=folder, published=None)
         work = self.root / 'work'
         with mock.patch.object(assembly.transfer, 'get', get):
             output = assembly.unpacked(release, self.dist, work)

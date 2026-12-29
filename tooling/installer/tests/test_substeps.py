@@ -101,3 +101,7 @@ class Substeps(unittest.TestCase):
         making.copied(10)
         making.copied(3)
         self.assertEqual(self.events[-1], ('relocate', 13 * assembly.PAGE, None, 'bytes'))
+
+
+if __name__ == '__main__':
+    unittest.main()
