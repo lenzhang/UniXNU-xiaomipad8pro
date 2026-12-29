@@ -19,6 +19,7 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_ROOT = ROOT / 'patches/k273'
 COMPLETION = '0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch'
+CHECK_NP_BOUNDS = '0006-vm-copyout-shared-region-bounds-on-check-np-enomem.patch'
 sys.path.insert(0, str(ROOT / 'tooling/repro'))
 inputs = importlib.import_module('k27-inputs')
 
@@ -33,6 +34,19 @@ class Darwin26AbiTests(unittest.TestCase):
             self.assertEqual(lines[i0 + 2], 'k273/0003-k273-pipe2-clofork.patch')
             self.assertGreater(lines.index(f'k273/{COMPLETION}'), i0 + 2)
             self.assertEqual(lines.count(f'k273/{COMPLETION}'), 1)
+            self.assertGreater(lines.index(f'k273/{CHECK_NP_BOUNDS}'), lines.index(f'k273/{COMPLETION}'))
+            self.assertEqual(lines.count(f'k273/{CHECK_NP_BOUNDS}'), 1)
+
+    def test_check_np_enomem_bounds_patch(self):
+        patch = (PATCH_ROOT / CHECK_NP_BOUNDS).read_text()
+        self.assertIn('+vm_shared_region_get_bounds(', patch)
+        self.assertIn('+			} else if (error == ENOMEM && task_get_64bit_addr(task)) {', patch)
+        self.assertIn('+				uint64_t packed = ((uint64_t)sr_base << 17) |', patch)
+        self.assertIn('+				    (((uint64_t)sr_size >> 30) & UINT64_C(0x1ffff));', patch)
+        base, size = 0x180000000, 0x100000000
+        packed = ((base << 17) | ((size >> 30) & 0x1ffff)) & 0xffffffffffffffff
+        self.assertEqual(packed >> 17, base)
+        self.assertEqual((packed & 0x1ffff) << 30, size)
 
     def test_setfd_clofork_helper(self):
         with TemporaryDirectory(prefix='piano-fd-clofork-') as out:

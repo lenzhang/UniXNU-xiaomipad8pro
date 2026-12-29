@@ -78,7 +78,9 @@ class KernelTests(unittest.TestCase):
                             self.assertEqual(paths[relink + 3], 'k273/0004-amfi-launch-constraint-data.patch')
                             self.assertEqual(paths[relink + 4],
                                              'k273/0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch')
-                            self.assertTrue(paths[relink + 5].startswith('k27/0067-'))
+                            self.assertEqual(paths[relink + 5],
+                                             'k273/0006-vm-copyout-shared-region-bounds-on-check-np-enomem.patch')
+                            self.assertTrue(paths[relink + 6].startswith('k27/0067-'))
                         self.assertFalse(root.exists())
 
     def test_the_held_patches_are_part_of_both_plans_and_come_out_unless_opted_in(self):

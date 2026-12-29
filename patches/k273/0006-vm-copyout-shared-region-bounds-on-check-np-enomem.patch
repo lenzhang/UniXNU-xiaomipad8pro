@@ -1,0 +1,64 @@
+k273: copy out packed shared-region bounds on 64-bit shared_region_check_np ENOMEM
+
+Darwin 26 dyld passes an uninitialised stack slot to shared_region_check_np and, on ENOMEM, unpacks the shared region base (bits 63:17) and GiB size (bits 16:0, shifted by 30) from that slot before mapping the split cache. Once Preboot runs libignition before reuseExistingCache, the stack slot is no longer zero; supply the packed bounds on 64-bit ENOMEM as Darwin 26 XNU does while preserving the ENOMEM return.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index c24f6d3..bb6aef2 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1330,6 +1330,15 @@ shared_region_check_np(
+ 						(uint64_t)uap->start_address, (uint64_t)start_address,
+ 						error));
+ 				}
++			} else if (error == ENOMEM && task_get_64bit_addr(task)) {
++				mach_vm_offset_t sr_base = 0;
++				mach_vm_size_t sr_size = 0;
++				vm_shared_region_get_bounds(shared_region, &sr_base, &sr_size);
++				uint64_t packed = ((uint64_t)sr_base << 17) |
++				    (((uint64_t)sr_size >> 30) & UINT64_C(0x1ffff));
++				(void)copyout(&packed,
++				    (user_addr_t) uap->start_address,
++				    sizeof(packed));
+ 			}
+ 		}
+ 		vm_shared_region_deallocate(shared_region);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index a9b12f4..3602ddd 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -1099,6 +1099,18 @@ vm_shared_region_start_address(
+ 	return kr;
+ }
+ 
++void
++vm_shared_region_get_bounds(
++	vm_shared_region_t      shared_region,
++	mach_vm_offset_t        *base_address,
++	mach_vm_size_t          *size)
++{
++	assert(shared_region != NULL);
++	assert(shared_region->sr_ref_count > 0);
++	*base_address = shared_region->sr_base_address;
++	*size = shared_region->sr_size;
++}
++
+ kern_return_t
+ vm_shared_region_update_task(task_t task, vm_shared_region_t shared_region, mach_vm_offset_t start_address)
+ {
+diff --git a/osfmk/vm/vm_shared_region_internal.h b/osfmk/vm/vm_shared_region_internal.h
+index bfa7c4c..3f8777d 100644
+--- a/osfmk/vm/vm_shared_region_internal.h
++++ b/osfmk/vm/vm_shared_region_internal.h
+@@ -72,6 +72,10 @@ extern vm_shared_region_t vm_shared_region_lookup(
+ extern kern_return_t vm_shared_region_start_address(
+ 	struct vm_shared_region *shared_region,
+ 	mach_vm_offset_t        *start_address);
++extern void vm_shared_region_get_bounds(
++	struct vm_shared_region *shared_region,
++	mach_vm_offset_t        *base_address,
++	mach_vm_size_t          *size);
+ extern void vm_shared_region_undo_mappings(
+ 	struct vm_shared_region *shared_region,
+ 	vm_map_t sr_map,
