@@ -8,13 +8,12 @@ a Mac, skipping stages whose content-hash stamp is still fresh.
 
     build_linux.py build --stage preflight|adt|apfs|trust|esp|all
                          --inputs DIR --output DIR --collection FILE [--panel boe|csot] [--hw-serial 8HEX]
-                         [--unique-chip-id HEX] [--systemos-uuid UUID] [--root-volume-uuid UUID]
-                         [--trust-bundle FILE] [--data-seed FILE] [--dry-run] [--force] [--json]
+                         [--unit-identity FILE] [--unique-chip-id HEX] [--systemos-uuid UUID] [--root-volume-uuid UUID]
+                         [--trust-bundle FILE] [--account FILE]
+                         [--dry-run] [--force] [--json]
 
-    build_linux.py verify-file FILE SHA256            (step helper: refuse anything but the pinned digest)
     build_linux.py assemble-root MANIFEST_DIR OUT     (the SHNGROOT windows into OUT, OUT.json write plan)
     build_linux.py make-trust STREAM... --base FILE --out FILE   (the inventory streams' trust bundle + gate)
-    build_linux.py sign BUNDLE --key FILE [--entitlements PLIST] (rcodesign bundle signing, Linux codesign)
 
 Stage graph: preflight -> adt, apfs -> trust -> esp (adt is independent, esp takes the collection, the ADT and
 the trust cache). The kernel, the kexts and the collection come from tooling/pipeline/build-linux; --collection
@@ -40,8 +39,11 @@ REPO = TOOLING.parents[1]
 sys.path.insert(0, str(REPO / 'tooling' / 'build'))
 sys.path.insert(0, str(TOOLING))
 sys.path.insert(0, str(REPO / 'tooling/pipeline/linux'))
+sys.path.insert(0, str(REPO / 'tooling' / 'identity'))
 import apfs_vm  # noqa: E402
 import content_hash  # noqa: E402
+import preflight  # noqa: E402
+import unit_identity  # noqa: E402
 from image import image  # noqa: E402
 
 PIN = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
@@ -55,6 +57,7 @@ PANELS = ('boe', 'csot')
 # Environment prefixes passed through to every container (the pinned-input contract lives there).
 ENV_PASS = ('K27_', 'PIANO_', 'JOBS')
 MIB = 1 << 20
+ESP_SECTORS = 256 * MIB // 512   # the payload is about 85 MB (the collection), and FAT32 starts at 33 MiB
 
 
 class PlanError(Exception):
@@ -85,12 +88,13 @@ class Settings:
     output: Path
     panel: str = ''
     hw_serial: str = ''
+    unit_identity: Path = None
     unique_chip_id: str = ''
     systemos_uuid: str = ''
     root_volume_uuid: str = ''
     trust_bundle: Path = None
-    data_seed: Path = None
     collection: Path = None
+    account: Path = None
     force: bool = False
     jobs: str = ''
     dry_run: bool = False
@@ -141,11 +145,49 @@ def check_settings(args):
             problems.append('--output is required (the build tree)')
     if problems:
         raise PlanError('; '.join(problems))
+    unit_identity = getattr(args, 'unit_identity', None)
+    if not isinstance(unit_identity, (str, os.PathLike)) or not str(unit_identity):
+        unit_identity = None
     return Settings(inputs=inputs, output=output, panel=args.panel or '', hw_serial=args.hw_serial or '',
+                    unit_identity=Path(unit_identity) if unit_identity is not None else None,
                     unique_chip_id=args.unique_chip_id or '', systemos_uuid=args.systemos_uuid or '',
                     root_volume_uuid=args.root_volume_uuid or '', trust_bundle=args.trust_bundle,
-                    data_seed=args.data_seed, collection=args.collection, force=args.force, jobs=os.environ.get('JOBS', ''),
+                    collection=args.collection, account=args.account,
+                    force=args.force, jobs=os.environ.get('JOBS', ''),
                     dry_run=args.dry_run)
+
+
+def unit_identity_path(settings):
+    """The unit's Mac identity file: --unit-identity, else $PIANO_DEV_HOME/units/<hw-serial>/mac-identity.toml."""
+    if settings.unit_identity is not None:
+        return Path(settings.unit_identity)
+    if not settings.hw_serial:
+        return None
+    root = Path(os.environ.get('PIANO_DEV_HOME', Path.home() / '.config/piano'))
+    return root / 'units' / settings.hw_serial.lower() / 'mac-identity.toml'
+
+
+def ensure_unit_identity(settings):
+    """The unit's mac-identity.toml, created once (mode 0600, fresh random values) when a unit is named."""
+    path = unit_identity_path(settings)
+    if path is None or path.is_file():
+        return path
+    text = unit_identity.render(unit_identity.generate())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return path
+    except OSError as error:
+        raise PlanError(f'{path}: unit identity not written ({error.strerror or type(error).__name__})') from None
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(fd, 0o600)   # whatever the umask
+            stream.write(text)
+    except OSError as error:
+        path.unlink(missing_ok=True)
+        raise PlanError(f'{path}: unit identity not written ({error.strerror or type(error).__name__})') from None
+    return path
 
 
 def stamp_args(settings, stage):
@@ -157,6 +199,10 @@ def stamp_args(settings, stage):
     if stage == 'adt':
         parts += [f'unique-chip-id={settings.unique_chip_id}' if settings.unique_chip_id
                   else 'unique-chip-id=']
+        identity = unit_identity_path(settings)
+        if identity is not None:
+            digest = content_hash.sha256_file(identity) if identity.is_file() else 'missing'
+            parts.append(f'unit-identity={digest}')
     if stage in ('adt', 'apfs', 'esp'):
         parts += [f'systemos-uuid={settings.systemos_uuid}' if settings.systemos_uuid else 'systemos-uuid=',
                   f'root-uuid={settings.root_volume_uuid}' if settings.root_volume_uuid else 'root-uuid=']
@@ -166,8 +212,8 @@ def stamp_args(settings, stage):
 
 def stamp_env(settings, stage):
     """The passed-through environment values that participate in the stage's freshness: every effective
-    K27_*/PIANO_*/JOBS variable."""
-    return sorted(pass_env())
+    K27_*/PIANO_*/JOBS variable and the selected macOS build's K273_PINS."""
+    return sorted(set(pass_env()) | {'K273_PINS'})
 
 
 def stage_target(settings, stage):
@@ -182,31 +228,33 @@ def stage_target(settings, stage):
 
 STAMP_INPUTS = {
     'adt': lambda s: ['dts/piano.dts', 'configs/k273-adt.toml', 'tooling/adt/make-piano-adt.py'],
-    'apfs': lambda s: ['pins/linux-build.lock.toml', 'tooling/linux-build/apfs_vm.py',
+    'apfs': lambda s: ['pins/linux-build.lock.toml', 'tooling/linux-build/preflight.py', 'tooling/linux-build/apfs_vm.py',
+                       'tooling/userland/account-setup/account_seed.py', 'tooling/userland/piano-keyboard-type.sh',
                        'tooling/linux-build/patches', 'tooling/native/make-root-manifest.py',
-                       'tooling/k273/systemos-shims', *apfs_artifact_specs(s)],
-    'trust': lambda s: ['tooling/linux-build/trust_gate.py', 'tooling/linux-build/macho_inventory.c',
+                       'tooling/k273/systemos-shims', str(preflight.selected_pins_path()), *apfs_artifact_specs(s)],
+    'trust': lambda s: ['tooling/linux-build/preflight.py', 'tooling/linux-build/trust_gate.py',
+                        'tooling/linux-build/macho_inventory.c', str(preflight.selected_pins_path()),
                         *trust_artifact_specs(s)],
-    'esp': lambda s: ['tooling/bootimg', *esp_artifact_specs(s)],
+    'esp': lambda s: ['tooling/bootimg', str(preflight.selected_pins_path()), *esp_artifact_specs(s)],
 }
 
 
 def apfs_artifact_specs(settings):
-    """The apfs stage's consumed artifacts: the collection, the Apple images and the private Data seed
-    when one is given."""
+    """The apfs stage's consumed artifacts: the collection, the selected build's Apple images and the
+    private Data seed when one is given."""
     specs = [str(settings.collection)]
     for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
-        specs.append(str(settings.inputs / 'apple/26C5035r' / name))
-    if settings.data_seed is not None:
-        specs.append(str(settings.data_seed))
+        specs.append(str(settings.inputs / preflight.apple_dir() / name))
+    if settings.account is not None:
+        specs.append(str(settings.account))
     return specs
 
 
 def trust_artifact_specs(settings):
-    """The trust stage's consumed artifacts: the scanned images (the SystemOS window, the OS window and
-    the Data seed) and the private base bundle."""
+    """The trust stage's consumed artifacts: the scanned images (the SystemOS window, the selected build's
+    OS window and the Data seed) and the private base bundle."""
     specs = [str(settings.output / 'apfs' / 'systemos.img'),
-             str(settings.inputs / 'apple/26C5035r/OS.dmg'),
+             str(settings.inputs / preflight.apple_dir() / 'OS.dmg'),
              str(settings.output / 'apfs' / 'data.img')]
     if settings.trust_bundle is not None:
         specs.append(str(settings.trust_bundle))
@@ -248,54 +296,66 @@ def collection(settings):
     return settings.collection
 
 
+def verify_apple_images(settings):
+    """Check the selected build's three images against its member pins before APFS or trust planning."""
+    problems = [message for _, message in preflight.image_problems(settings.inputs)]
+    if problems:
+        raise PlanError('; '.join(problems))
+
+
 # ---- stage builders: each returns its steps; the target lives in stage_target() ----
 
 def stage_preflight(settings):
     argv = [sys.executable, REPO / 'tooling/linux-build/preflight.py', '--inputs', settings.inputs,
             '--output', settings.output, '--platform', 'linux']
-    for name, value in (('--trust-bundle', settings.trust_bundle), ('--data-seed', settings.data_seed)):
-        if value is not None:
-            argv += [name, value]
+    if settings.trust_bundle is not None:
+        argv += ['--trust-bundle', settings.trust_bundle]
     return [Step(argv, 'the one-pass host, Docker, KVM, disk and Apple-input check')]
 
 
-def container_run(step_args, settings, desc):
-    """A docker run of build-linux's image: the project at /project, the stage products at /build/out."""
-    argv = ['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+def container_run(step_args, settings, desc, mounts=(), env=None):
+    """A docker run of build-linux's image: the project at /project, the stage products at /build/out, MOUNTS
+    [(host folder, folder in the container)] read-only beside them."""
+    argv = ['docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
             '--memory', '14g', '--memory-swap', '20g', '-v', f'{REPO}:/project:ro', '-v', f'{settings.output}:/build/out']
-    for key, value in sorted(pass_env().items()):
+    for host, inside in mounts:
+        argv += ['-v', f'{host}:{inside}:ro']
+    for key, value in sorted({**pass_env(), **(env or {})}.items()):
         argv += ['-e', f'{key}={value}']
     argv += [image(), *step_args]
     return Step(argv, desc)
 
 
 def stage_adt(settings):
-    """The piano ADT for the k273 line: the repo's generator with the per-unit hw serial; the panel
-    variant (BOE or CSOT, the GPIO100 panel id) is recorded in the stamp and passed on in PIANO_PANEL."""
-    output = stage_target(settings, 'adt')
-    argv = [sys.executable, REPO / 'tooling/adt/make-piano-adt.py', output,
-            '--unique-chip-id', settings.unique_chip_id, '--identity', REPO / 'configs/k273-adt.toml',
+    """The piano ADT for the k273 line: the repo's generator with the per-unit hw serial, in the image (it has
+    dtc); the panel variant (BOE or CSOT, the GPIO100 panel id) is recorded in the stamp and passed on in
+    PIANO_PANEL. UNIXNU_RESEARCH names the folder of the pinned source checkouts, as for the other builders."""
+    research = os.environ.get('UNIXNU_RESEARCH')
+    if not research:
+        raise PlanError('UNIXNU_RESEARCH is required: the folder with UniXNU and UniXNU-sm8750-common '
+                        '(build-linux --setup keeps them in $PIANO_DEV_HOME/linux/sources)')
+    argv = ['python3', '-B', '/project/tooling/adt/make-piano-adt.py', Path('/build/out') / stage_target(settings, 'adt').relative_to(settings.output),
+            '--unique-chip-id', settings.unique_chip_id, '--identity', '/project/configs/k273-adt.toml',
             '--data', '--trust']
     if settings.hw_serial:
         argv += ['--hw-serial', settings.hw_serial]
+    mounts = [(research, '/research')]
+    identity = ensure_unit_identity(settings)
+    if identity is not None:
+        identity = identity.resolve()
+        mounts.append((identity.parent, '/unit-identity'))
+        argv += ['--unit-identity', f'/unit-identity/{identity.name}']
     if settings.systemos_uuid:
         argv += ['--systemos-uuid', settings.systemos_uuid]
     if settings.root_volume_uuid:
         argv += ['--root-volume-uuid', settings.root_volume_uuid]
-    env = {'PIANO_PANEL': settings.panel} if settings.panel else {}
-    return [Step(argv, 'the k114cap piano ADT (BOE/CSOT panel variant recorded)', env=env)]
+    env = {'UNIXNU_RESEARCH': '/research', **({'PIANO_PANEL': settings.panel} if settings.panel else {})}
+    return [Step(['mkdir', '-p', stage_target(settings, 'adt').parent], 'the stage folder'),
+            container_run(argv, settings, 'the k114cap piano ADT (BOE/CSOT panel variant recorded)',
+                          mounts=mounts, env=env)]
 
 
 # ---- step helper subcommands (the steps invoke build_linux.py itself) ----
-
-def cmd_verify_file(path, expected):
-    import hashlib as _hashlib
-    path = Path(path)
-    with path.open('rb') as stream:
-        digest = _hashlib.file_digest(stream, 'sha256').hexdigest()
-    if digest != expected:
-        sys.exit(f'{path}: sha256 {digest} is not the pinned {expected}')
-
 
 def cmd_assemble_root(manifest_dir, out):
     """The SHNGROOT root image: the 4096-byte manifest at byte 0, every window of the layout at its
@@ -356,21 +416,6 @@ def cmd_make_trust(streams, base, out):
         sys.exit(1)
 
 
-def cmd_sign(bundle, key, entitlements=None, rcodesign=None):
-    """rcodesign bundle signing (the Linux replacement of macOS codesign; the lock pins the release)."""
-    binary = rcodesign or shutil.which('rcodesign') or None
-    if binary is None:
-        staged = REPO / 'out' / 'sign' / 'rcodesign'
-        binary = staged if staged.is_file() else None
-    if binary is None:
-        sys.exit('rcodesign not found: run the esp stage (it stages the pinned release) or pass --rcodesign')
-    argv = [str(binary), 'sign', '--key', str(key)]
-    if entitlements:
-        argv += ['--entitlements-files', str(entitlements)]
-    argv += [str(bundle)]
-    subprocess.run(argv, check=True)
-
-
 def cmd_esp_record(esp, out, panel=''):
     """The ESP build record: the payload files read back through mtools (independent of the writer), their
     digests, and the ESP's own. No per-unit value is recorded."""
@@ -392,14 +437,16 @@ def stage_apfs(settings):
     """The single-pool APFS products: plan (any host), then the mkapfs host commands, the KVM helper jobs
     (SystemOS window, Data seed) and the SHNGROOT root manifest, all through tooling/linux-build/apfs_vm.py.
     The plan record is written beside the stage's steps; --dry-run regenerates it, nothing else runs."""
-    os_img = settings.inputs / 'apple/26C5035r/OS.dmg'
-    cryptex = settings.inputs / 'apple/26C5035r/SystemOS.cryptex.dmg'
-    app = settings.inputs / 'apple/26C5035r/App.cryptex.dmg'
+    apple = preflight.apple_dir()
+    os_img = settings.inputs / apple / 'OS.dmg'
+    cryptex = settings.inputs / apple / 'SystemOS.cryptex.dmg'
+    app = settings.inputs / apple / 'App.cryptex.dmg'
     collection(settings)
+    verify_apple_images(settings)
     work = settings.output / 'apfs'
     try:
         record = apfs_vm.plan(work, os_img, cryptex, app, REPO / 'tooling/k273/systemos-shims',
-                              size_mib=6144, data_size_mib=2048,
+                              account=settings.account,
                               systemos_uuid=settings.systemos_uuid or apfs_vm.SYSTEMOS_UUID,
                               premounted=[settings.root_volume_uuid, settings.systemos_uuid] if
                               (settings.root_volume_uuid and settings.systemos_uuid) else None)
@@ -438,7 +485,8 @@ def stage_trust(settings):
     (the expected /image/... path prefixes preserved; the raw image files are never directory-walked),
     then the own module prepended to the private base bundle and the coverage gate (any unsigned ARM64
     userspace slice fails the stage)."""
-    base = settings.inputs / 'apple/26C5035r/OS.dmg'
+    verify_apple_images(settings)
+    base = settings.inputs / preflight.apple_dir() / 'OS.dmg'
     images = [settings.output / 'apfs' / 'systemos.img', base, settings.output / 'apfs' / 'data.img']
     for path in images:
         if not path.is_file():
@@ -465,7 +513,7 @@ def stage_trust(settings):
                        'cc -O2 -static -std=c11 /project/tooling/linux-build/macho_inventory.c '
                        '-o /build/out/trust/macho_inventory'],
                       settings, 'the static Mach-O inventory scanner compiled in the kit container'),
-        Step([sys.executable, TOOLING / 'apfs_vm.py', 'run', plan_path, '--work', work / 'vm-work'],
+        Step([sys.executable, TOOLING / 'apfs_vm.py', 'run', plan_path, '--work', settings.output / 'apfs/vm-work'],
               'the KVM inventory job: the mounted SystemOS, OS and Data trees scanned in the helper VM'),
         Step([sys.executable, TOOLING / 'build_linux.py', 'make-trust', stream,
               '--base', settings.trust_bundle, '--out', stage_target(settings, 'trust')],
@@ -476,27 +524,20 @@ def stage_trust(settings):
 
 def stage_esp(settings):
     """The ESP payload: the collection, the panel-variant ADT and the trust cache into a FAT image
-    (mtools), the pinned rcodesign staged for bundle signing, a record with every digest."""
+    (mtools), a record with every digest."""
     adt = stage_target(settings, 'adt')
     for path in (collection(settings), settings.output / 'trust' / 'kernel.macho.trustcache', adt):
         if not path.is_file():
             raise PlanError(f'{path} missing: the adt and trust stages provide it')
     esp = stage_target(settings, 'esp')
-    signer_name = PIN['signer']['filename']
     payload = [('Payloads/k273/kernel.macho', settings.collection),
                ('Payloads/k273/kernel.macho.adt', adt),
                ('Payloads/k273/kernel.macho.trustcache', settings.output / 'trust' / 'kernel.macho.trustcache')]
     copy = ' && '.join(f'mcopy -i {shlex.quote(str(esp))} {shlex.quote(str(src))} ::{dest}'
                        for dest, src in payload)
     steps = [
-        Step(['curl', '-fL', '-o', settings.output / 'downloads' / signer_name, PIN['signer']['url']],
-             'download the pinned rcodesign (apple-platform-rs)'),
-        Step([sys.executable, TOOLING / 'build_linux.py', 'verify-file',
-              settings.output / 'downloads' / signer_name, PIN['signer']['sha256']],
-             'check rcodesign against the lock digest'),
-        Step(['tar', '-xzf', settings.output / 'downloads' / signer_name, '-C', settings.output / 'sign',
-              '--strip-components=1'], 'stage the rcodesign binary (build_linux.py sign uses it)'),
-        Step(['mformat', '-C', '-i', esp, '::'], 'the ESP FAT image'),
+        Step(['mkdir', '-p', esp.parent], 'the stage folder'),
+        Step(['mformat', '-C', '-F', '-T', ESP_SECTORS, '-i', esp, '::'], 'the ESP FAT32 image'),
         Step(['bash', '-c', f'mmd -i {shlex.quote(str(esp))} ::Payloads && '
                             f'mmd -i {shlex.quote(str(esp))} ::Payloads/k273 && ' + copy],
              'the entry payload: the collection, the ADT and the trust cache'),
@@ -580,10 +621,8 @@ def cmd_build(args):
 
 
 UTILITY = {
-    'verify-file': lambda a: cmd_verify_file(a.path, a.expected),
     'assemble-root': lambda a: cmd_assemble_root(a.manifest_dir, a.out),
     'make-trust': lambda a: cmd_make_trust(a.streams, a.base, a.out),
-    'sign': lambda a: cmd_sign(a.bundle, a.key, a.entitlements, a.rcodesign),
     'esp-record': lambda a: cmd_esp_record(a.esp, a.out, os.environ.get('PIANO_PANEL', '')),
 }
 
@@ -591,15 +630,10 @@ UTILITY = {
 def parse_utility(argv):
     name, rest = argv[0], argv[1:]
     ap = argparse.ArgumentParser(prog=f'build_linux.py {name}')
-    if name == 'verify-file':
-        ap.add_argument('path'); ap.add_argument('expected')
-    elif name == 'assemble-root':
+    if name == 'assemble-root':
         ap.add_argument('manifest_dir'); ap.add_argument('out')
     elif name == 'make-trust':
         ap.add_argument('streams', nargs='+'); ap.add_argument('--base', required=True); ap.add_argument('--out', required=True)
-    elif name == 'sign':
-        ap.add_argument('bundle'); ap.add_argument('--key', required=True)
-        ap.add_argument('--entitlements'); ap.add_argument('--rcodesign')
     elif name == 'esp-record':
         ap.add_argument('esp'); ap.add_argument('--out', required=True)
     return name, UTILITY[name](ap.parse_args(rest))
@@ -619,6 +653,9 @@ def main(argv=None):
     parser.add_argument('--output', help='build output directory')
     parser.add_argument('--panel', default='', help='BOE or CSOT (the GPIO100 panel id variant of the ADT)')
     parser.add_argument('--hw-serial', default='', help='the unit 8-hex ABL fastboot serial')
+    parser.add_argument('--unit-identity', type=Path,
+                        help="the unit's mac-identity.toml (created once for --hw-serial when absent; default "
+                             "$PIANO_DEV_HOME/units/<hw-serial>/mac-identity.toml)")
     parser.add_argument('--unique-chip-id', default=os.environ.get('PIANO_UNIQUE_CHIP_ID', ''),
                         help='the unit 16-hex unique chip id (the ADT requires one)')
     parser.add_argument('--systemos-uuid', default=os.environ.get('PIANO_SYSTEMOS_UUID', ''),
@@ -627,7 +664,8 @@ def main(argv=None):
                         help='the OS volume UUID the ADT root-matching names')
     parser.add_argument('--trust-bundle', type=Path, help='the private 27.0.1 base trust bundle')
     parser.add_argument('--collection', type=Path, help='the linked collection of tooling/pipeline/build-linux')
-    parser.add_argument('--data-seed', type=Path, help='the private Data seed (else the apfs stage makes one)')
+    parser.add_argument('--account', type=Path, help="the first account's private recipe for the made Data seed "
+                        '(docs/linux-build.md); without it Setup Assistant runs')
     parser.add_argument('--dry-run', action='store_true', help='print the plan, run nothing')
     parser.add_argument('--force', action='store_true', help='rebuild even when the stamp is fresh')
     parser.add_argument('--json', action='store_true', help='machine-readable plan of the requested stage')

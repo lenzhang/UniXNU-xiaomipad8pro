@@ -18,7 +18,8 @@ one shell script and powers off. A module crash ends the guest, not the host. mk
 the host: they only write or read a file.
 
     apfs_vm.py plan --systemos OUT/systemos.img --os OS.dmg --cryptex CX.dmg --app APP.dmg
-                    --shims SHIMS.tar [--overlay OVERLAY.tar] [--size-mib 6144] [--uuid HEX] [--json]
+                    --shims SHIMS.tar [--overlay OVERLAY.tar] [--account RECIPE.toml] [--size-mib 6144]
+                    [--uuid HEX] [--json]
     apfs_vm.py run  PLAN.json          (Linux host with /dev/kvm: every job of the plan, in order)
 
 `plan` needs no QEMU, no Docker and no Linux: it validates the inputs it can see, emits PLAN.json (the
@@ -39,6 +40,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PIN = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
 PATCHES = Path(__file__).resolve().parent / 'patches'
+sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
+import account_seed  # noqa: E402
 OK = 'APFS-JOB-OK'
 FAILED = 'APFS-JOB-FAILED'
 SYSTEMOS_UUID = '8846FE78-2910-4297-AF97-D59BB6F8FC16'
@@ -236,16 +239,19 @@ umount /m
 """
 
 
-def data_script(seed_user='', premounted_uuids='', overlay=False):
+def data_script(seed_user='', premounted_uuids='', overlay=False, account=False, seed_templates=()):
     """The Data seed guest job (the from-scratch counterpart of the installed system's compacted Data:
     tooling/k273/make-root-image.sh's scratch-data.img). Disk order: writable Data, read-only OS, then
-    the read-only overlay tar only when OVERLAY is attached."""
+    the read-only overlay tar only when OVERLAY is attached, then the account's only with ACCOUNT
+    (account_seed.overlay). SEED_USER's home starts from Apple's user templates."""
     overlay_extract = '/usr/bin/tar -C /m -xpf /dev/vdc' if overlay else ': no overlay attached'
-    return f"""# Disk order: writable Data, read-only OS, read-only overlay tar.
+    account_extract = f'/usr/bin/tar -C /m -xpf /dev/vd{"d" if overlay else "c"}' if account else ': no account seeded'
+    return f"""# Disk order: writable Data, read-only OS, read-only overlay tar, read-only account tar.
 set -eu
 set -o pipefail
 export TAR_OPTIONS={q(TAR_OPTIONS)}
 SEED_USER={q(seed_user)}
+SEED_TEMPLATES={q(' '.join(seed_templates))}
 PREMOUNTED_UUIDS={q(premounted_uuids)}
 mkdir /os
 mount -t apfs -o readwrite /dev/vda /m
@@ -281,21 +287,43 @@ if test -n "$PREMOUNTED_UUIDS" && ! test -e private/etc/fstab; then
     chmod 644 private/etc/fstab
 fi
 {overlay_extract}
+if test -n "$SEED_USER"; then
+    home="Users/$SEED_USER"
+    mkdir -p "$home/Library/Preferences"
+    # Apple's localized user template for the seeded language; English.lproj when there is none.
+    localized=English.lproj
+    for part in $SEED_TEMPLATES; do
+        if test -d "$template/Library/User Template/$part"; then localized=$part; break; fi
+    done
+    for part in Non_localized "$localized"; do
+        source="$template/Library/User Template/$part"
+        if test -d "$source"; then
+            /usr/bin/tar -C "$source" -cpf - . | /usr/bin/tar -C "$home" -xpf -
+        fi
+    done
+fi
+{account_extract}
+if test -n "$SEED_USER"; then
+    chown -R 501:20 "$home"
+    chmod 750 "$home"
+fi
 cd /
 umount /os
 umount /m
 """
 
 
-def data_verify_script(overlay=False):
-    """The Data seed's verification: the seed mounted read-only, plus the overlay tar only when it is
-    attached as the second disk (the script references only the disks its job attaches)."""
+def data_verify_script(overlay=False, account=False):
+    """The Data seed's verification: the seed mounted read-only, plus the overlay tar and the account's, each only
+    when it is attached (the script references only the disks its job attaches)."""
     overlay_check = '/usr/bin/tar -df /dev/vdb' if overlay else ': no overlay attached'
+    account_check = f'/usr/bin/tar -df /dev/vd{"c" if overlay else "b"}' if account else ': no account seeded'
     return f"""mount -t apfs -o ro /dev/vda /m
 cd /m
 test -d private/var/db/dslocal/nodes/Default
 ls -l Library/Apple System/Cryptexes
 {overlay_check}
+{account_check}
 cd /
 umount /m
 """
@@ -324,15 +352,19 @@ def _shims_tar(shims_dir, work):
 
 
 def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, data_size_mib=2048,
-         systemos_uuid=SYSTEMOS_UUID, data_uuid=DATA_UUID, seed_user='', root_uuid='', premounted=None):
+         systemos_uuid=SYSTEMOS_UUID, data_uuid=DATA_UUID, account=None, root_uuid='', premounted=None):
     """The single-pool root and Data seed plan, checkable on any host: mkapfs/apfsck host commands, the
     KVM guest jobs, and the SHNGROOT root-manifest command (tooling/native/make-root-manifest.py).
+    ACCOUNT: the private recipe of the first account (tooling/userland/account-setup/account_seed.py); the plan
+    names the file and never holds its password. Without one the seed has no account and Setup Assistant runs.
     The Data seed stays a separate file (NativeUfs/NativeRamBlock expand it at boot); it is never a
     manifest window."""
     output = Path(output).resolve()
     inputs = {'os': Path(os_image), 'cryptex': Path(cryptex), 'app': Path(app), 'shims': Path(shims)}
     if overlay:
         inputs['overlay'] = Path(overlay)
+    if account:
+        inputs['account'] = Path(account)
     problems = []
     for name, path in inputs.items():
         if name == 'shims' and not path.is_dir():
@@ -342,6 +374,13 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
     output.mkdir(parents=True, exist_ok=True)
     if problems:
         raise PlanError('; '.join(problems))
+    settings = {}
+    if account:
+        try:
+            settings = account_seed.load(account)
+        except ValueError as error:
+            raise PlanError(f'{account}: {error}') from None
+    seed_user = settings.get('user', '')
     systemos = output / 'systemos.img'
     data = output / 'data.img'
     shims_tar = output / 'shims.tar'
@@ -365,18 +404,29 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
     if has_overlay:
         systemos_disks.append([str(inputs['overlay']), False])
         data_disks.append([str(inputs['overlay']), False])
+    verify_disks = data_disks[:1] + data_disks[2:]
+    seeding = None
+    if account:
+        seeding = dict(recipe=str(inputs['account'].resolve()), originals=str(output / 'account-originals.tar'),
+                       overlay=str(output / 'account-overlay.tar'), data=str(data))
+        data_disks.append([seeding['overlay'], False])
+        verify_disks.append([seeding['overlay'], False])
     jobs = [
         dict(name='systemos', script=systemos_script(overlay=has_overlay),
              disks=systemos_disks, log=str(output / 'logs' / 'systemos.log')),
         dict(name='systemos-verify', script=systemos_verify_script(),
              disks=[[str(systemos), False], [str(inputs['os']), False]],
              log=str(output / 'logs' / 'systemos-verify.log')),
-        dict(name='data', script=data_script(seed_user, premounted_uuids, overlay=has_overlay),
+        dict(name='data', script=data_script(seed_user, premounted_uuids, overlay=has_overlay, account=bool(account),
+                                             seed_templates=account_seed.user_templates(settings) if seed_user else ()),
              disks=data_disks, log=str(output / 'logs' / 'data.log')),
-        dict(name='data-verify', script=data_verify_script(overlay=has_overlay),
-             disks=data_disks[:1] + ([[str(inputs['overlay']), False]] if has_overlay else []),
-             log=str(output / 'logs' / 'data-verify.log')),
+        dict(name='data-verify', script=data_verify_script(overlay=has_overlay, account=bool(account)),
+             disks=verify_disks, log=str(output / 'logs' / 'data-verify.log')),
     ]
+    if account:   # what the account's records are added to; run_plan makes the overlay from it
+        jobs.insert(2, dict(name='account-originals', script=account_seed.originals_script(),
+                            disks=[[str(inputs['os']), False], [seeding['originals'], True]],
+                            log=str(output / 'logs' / 'account-originals.log')))
     manifest = output / 'manifest'
     root_command = [sys.executable, str(REPO / 'tooling/native/make-root-manifest.py'), str(manifest),
                     f'OS={inputs["os"]}', f'SystemOS={systemos}']
@@ -385,7 +435,7 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
         windows=['OS', 'SystemOS'],
         data_seed=dict(image=str(data), note='the compacted Data seed: NativeUfs/NativeRamBlock expand it '
                        'at boot; it is never a window of the root manifest'),
-        host_commands=host_commands, jobs=jobs, root_command=root_command,
+        host_commands=host_commands, jobs=jobs, root_command=root_command, account=seeding,
         write=dict(partition='linux_data', lun=0, lba_bytes=4096, partition_first_lba=DATA_FIRST_LBA,
                    partition_blocks=DATA_BLOCKS_4K,
                    untouched=f'linux_data blocks beyond the image (the later Data store window at its end)'),
@@ -453,10 +503,24 @@ def run_plan(record, work, kernel=None, headers=None):
     kernel = kernel or next(guest.rglob(f'vmlinuz-{release}'), None)
     headers = headers or next((p for p in guest.rglob(f'linux-headers-{release}') if p.is_dir()), None)
     tools = Tools(work, release, kernel, headers)
-    for entry in record['jobs']:
-        disks = [(disk, writable) for disk, writable in entry['disks']]
-        extra = [Path(p) for p in entry.get('tools', ())]
-        job(tools, entry['name'], entry['script'], disks, entry['log'], extra=extra)
+    account = record.get('account')
+    private = [Path(account[key]) for key in ('originals', 'overlay')] if account else []
+    for path in private:
+        path.unlink(missing_ok=True)
+    try:
+        if account:
+            Path(account['data']).chmod(0o600)   # it will hold the account's password verifier
+            with open(account['originals'], 'xb') as raw:
+                raw.truncate(account_seed.ORIGINALS_SIZE)
+        for entry in record['jobs']:
+            disks = [(disk, writable) for disk, writable in entry['disks']]
+            extra = [Path(p) for p in entry.get('tools', ())]
+            job(tools, entry['name'], entry['script'], disks, entry['log'], extra=extra)
+            if entry['name'] == 'account-originals':
+                account_seed.overlay(account['overlay'], account_seed.load(account['recipe']), account['originals'])
+    finally:
+        for path in private:
+            path.unlink(missing_ok=True)
 
 
 def cmd_mkapfs(label, uuid, size_mib, path):
@@ -479,7 +543,8 @@ def main(argv=None):
     p_plan.add_argument('--data-size-mib', type=int, default=2048)
     p_plan.add_argument('--systemos-uuid', default=SYSTEMOS_UUID)
     p_plan.add_argument('--data-uuid', default=DATA_UUID)
-    p_plan.add_argument('--seed-user', default='')
+    p_plan.add_argument('--account', type=Path, help="the first account's private recipe ([settings] user, password, "
+                        'language, ...); without it Setup Assistant runs')
     p_plan.add_argument('--root-uuid', default='', help='the /chosen root-matching UUID (the ADT stage gets it)')
     p_plan.add_argument('--premounted', nargs='*', default=None,
                         help='volume UUIDs for the seed fstab (root and SystemOS)')
@@ -499,7 +564,7 @@ def main(argv=None):
         try:
             record = plan(args.output, args.os, args.cryptex, args.app, args.shims, args.overlay,
                           args.size_mib, args.data_size_mib, args.systemos_uuid, args.data_uuid,
-                          args.seed_user, args.root_uuid, args.premounted)
+                          args.account, args.root_uuid, args.premounted)
         except PlanError as error:
             print(f'apfs plan: {error}', file=sys.stderr)
             return 1
