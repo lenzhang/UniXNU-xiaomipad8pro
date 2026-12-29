@@ -148,6 +148,21 @@ ok $([ "$out" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "a 
 PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" once-ubuntu > /dev/null
 ok $([ "$(od -An -tu1 -j73 -N1 "$F1" | tr -d ' ')" = 227 ] && [ "$(cat "$R0/data")" = "7149: e3" ]; echo $?) "readable nvmem: once-ubuntu written through nvmem (0xe3)"
 
+# Linux 7.4 names the PMIC SDAM DT node nvram@7100 instead of sdam@7100.
+rm -rf "$T/sys74"
+N74=$T/sys74/firmware/devicetree/base/soc@0/spmi@c400000/pmic@0/nvram@7100
+D74=$T/sys74/devices/platform/soc@0/c400000.spmi/spmi-0/0-00/nvram@7100/spmi_sdam1
+mkdir -p "$N74" "$D74" "$T/sys74/bus/nvmem/devices"
+ln -s "$N74" "$D74/of_node"
+cp "$T/sdam128" "$D74/nvmem"
+ln -s "$D74" "$T/sys74/bus/nvmem/devices/spmi_sdam1"
+out=$(PIANO_BOOTFLAG_SYS=$T/sys74 $SH "$S" show)
+ok $([ "$out" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "nvram@7100 nvmem: show reads 0x00"
+PIANO_BOOTFLAG_SYS=$T/sys74 $SH "$S" once-android > /dev/null
+ok $([ "$(od -An -tu1 -j73 -N1 "$D74/nvmem" | tr -d ' ')" = 225 ]; echo $?) "nvram@7100 nvmem: once-android writes 0xe1"
+PIANO_BOOTFLAG_SYS=$T/sys74 $SH "$S" once-clear > /dev/null
+ok $([ "$(od -An -tu1 -j73 -N1 "$D74/nvmem" | tr -d ' ')" = 0 ]; echo $?) "nvram@7100 nvmem: once-clear restores 0x00"
+
 # describe() over every family: baseline, v2 one-shots and defaults, the reserved Windows default, the legacy family, foreign
 dshow() { $SH "$S" --dry-run --mock-byte "$1" show; }
 ok $([ "$(dshow 0)" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "describe baseline"

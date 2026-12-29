@@ -79,7 +79,7 @@ def main():
         {'tap': 'English'}, {'tap': 'Computer USB'}, {'tap': 'Safe to unplug (standalone)'},
         {'tap': '爸爸的魔法工坊 · RED ID: 947800577'}, {'tap': '中文'},
         dict(first['welcome'], device=dict(first['welcome']['device'], battery=18, charging=True)),
-        {'tap': '可拔电脑，请保持充电'},
+        {'tap': '可拔电脑，请保持充电'}, {'tap': '重启到 Android 充电'},
         dict(first['welcome'], device=dict(first['welcome']['device'], battery=18, charging=False)),
         {'tap': '低于 30%，请接充电器'},
         first['welcome'], {'tap': '开始'},
@@ -155,7 +155,7 @@ def main():
         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
           for step in (m, {'tap': label})), {'tap': '重启'},
         errors[0], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND}, {'tap': '重试'},
-        errors[1], {'tap': '关机'},
+        dict(errors[1], can_reboot_android=True), {'tap': '重启到 Android 充电'}, {'tap': '关机'},
         host_busy, {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         {'tap': '电脑正在操作这台平板'}, {'tap': '请勿拔下 USB 数据线，也不要关机或重启'},
         {'tap': '电脑正通过 USB 操作这台平板，请在电脑上查看进度，完成后会自动继续。'},
@@ -169,7 +169,7 @@ def main():
     run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
     got = [json.loads(line) for line in run.stdout.splitlines()]
     want = [
-        {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
+        {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'reboot_android'}, {'action': 'mode', 'value': 'install'},
         {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'}, {'action': 'reboot'},
         {'action': 'mode', 'value': 'install'}, {'action': 'change_network'}, {'action': 'check_update'},
         {'action': 'mode', 'value': 'reinstall-macos'},
@@ -186,7 +186,7 @@ def main():
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'},
-        {'action': 'back'}, {'action': 'poweroff'},
+        {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'},
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')

@@ -72,7 +72,7 @@ enum {
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+    S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
@@ -188,6 +188,7 @@ static const char *const STR[S_COUNT][2] = {
                                   "without a choice, the default system starts as usual." },
     [S_REBOOT] = { "重启进入 macOS", "Restart into macOS" },
     [S_REBOOT_ANDROID] = { "重启进入 Android", "Restart into Android" },
+    [S_REBOOT_CHARGE_ANDROID] = { "重启到 Android 充电", "Restart to Android to charge" },
     [S_REBOOT_MENU] = { "重启", "Restart" },
     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
@@ -359,6 +360,18 @@ static lv_obj_t *button(lv_obj_t *p, int w, int h, const char *s, int primary, l
     lv_obj_set_clickable(b, true);
     lv_obj_set_style_bg_color(b, lv_color_hex(primary ? C_PRESSED : C_SEL), LV_STATE_PRESSED);
     lv_obj_t *l = text(b, s, F52, primary ? C_BG : C_FG, 0);
+    lv_obj_center(l);
+    if (cb)
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+    return b;
+}
+
+static lv_obj_t *amber_button(lv_obj_t *p, int w, int h, const char *s, lv_event_cb_t cb, void *ud)
+{
+    lv_obj_t *b = box(p, 0, 0, w, h, 0x261B12, C_AMBER, 2, 24);
+    lv_obj_set_clickable(b, true);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x3B2A1A), LV_STATE_PRESSED);
+    lv_obj_t *l = text(b, s, F52, C_AMBER, 0);
     lv_obj_center(l);
     if (cb)
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
@@ -562,6 +575,21 @@ static const char *usb_welcome_text(const cJSON *m, uint32_t *color)
     return T(plugged ? S_USB_LOW_CHARGING : S_USB_LOW_NEED_PWR);
 }
 
+static int has_system(const cJSON *dev, const char *name)
+{
+    const cJSON *it;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(dev, "systems"))
+        if (cJSON_IsString(it) && !strcmp(it->valuestring, name))
+            return 1;
+    return 0;
+}
+
+static int low_battery_android(const cJSON *dev)
+{
+    double battery = jnum(dev, "battery", -1);
+    return has_system(dev, "android") && battery >= 0 && battery < MIN_BATTERY;
+}
+
 static void on_default_system(lv_event_t *e)
 {
     send_action("default_system", "value", lv_event_get_user_data(e), NULL, NULL);
@@ -593,6 +621,10 @@ static void build_welcome(const cJSON *m)
         button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
         button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
         button(row, 360, 150, T(S_REBOOT_MENU), 0, on_reboot, NULL);
+        if (low_battery_android(dev)) {
+            lv_obj_t *charge_row = stack(left, LV_FLEX_FLOW_ROW, 32);
+            amber_button(charge_row, 680, 140, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
+        }
     } else {
         text(left, T(S_MAINTAIN), F128, C_FG, 1560);
         layout_text(jstr(installed, "layout"), b, sizeof b);
@@ -627,8 +659,13 @@ static void build_welcome(const cJSON *m)
         if (finished)   /* an installation that stopped is carried on first */
             button(row, 480, 130, T(S_CHECK_UPDATE), 0, on_action, "check_update");
         button(row, 360, 130, T(saved ? S_RESTART_NOW : S_REBOOT_MENU), 0, on_reboot, NULL);
-        if (finished)   /* the row above is full: the release check's network is chosen from a row of its own */
-            button(stack(left, LV_FLEX_FLOW_ROW, 32), 700, 130, T(S_CHANGE_NETWORK), 0, on_action, "change_network");
+        if (finished || low_battery_android(dev)) {   /* the row above is full: release check network and/or low-battery Android charge */
+            lv_obj_t *extra = stack(left, LV_FLEX_FLOW_ROW, 32);
+            if (finished)
+                button(extra, low_battery_android(dev) ? 620 : 700, 130, T(S_CHANGE_NETWORK), 0, on_action, "change_network");
+            if (low_battery_android(dev))
+                amber_button(extra, 680, 130, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
+        }
         const cJSON *uc = cJSON_GetObjectItemCaseSensitive(m, "update_check");
         const char *st = jstr(uc, "state");
         if (st && !strcmp(st, "checking")) {
@@ -1972,6 +2009,8 @@ static void build_error(const cJSON *m)
     box(card, 0, 0, 1, 40, -1, -1, 0, 0);
     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 40);
     button(row, 480, 150, T(S_RETRY), 1, on_action, "back");
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_reboot_android")))
+        amber_button(row, 680, 150, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
     button(row, 400, 150, T(S_POWEROFF), 0, on_action, "poweroff");
 }
 

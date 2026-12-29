@@ -305,6 +305,15 @@ class TabletInstaller(Environment):
             self.put_bytes(root, candidate, updated.encode())
             (root / candidate).replace(menu)
 
+    def reboot_to_android(self):
+        """Boot into Android once to charge, without writing UFS partitions or requiring MIN_BATTERY."""
+        layout = self.installed_layout()
+        esp = self.read_esp()
+        need(layout is None or 'android' in LAYOUT_SYSTEMS.get(layout, ()) or 'android' in esp.get('menu', ()),
+             'Android is not installed on this tablet')
+        if layout is not None:
+            self.channel.run('installer-device set-next-boot android')
+
     @staticmethod
     def installed_identity(root, folder):
         """The identity macOS has here, for identity.adopt(): the installer's file or, on a tablet this repository's other tools installed,

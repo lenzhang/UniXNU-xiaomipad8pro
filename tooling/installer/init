@@ -79,6 +79,11 @@ stage-firmware >/run/piano/firmware.log 2>&1 || cat /run/piano/firmware.log
 # The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads.
 piano-wlan-region /run/piano/abl-cmdline
 while read -r module; do insmod "$module"; done </etc/piano-modules
+# Charging policy from xiaomipad-8pro-mainline piano-charging.service (MIT): enable PD/PPS/MiPPS/charge-pump charging.
+for p in hv_charge charge_current full_charge mipps_auth cp_charge charge_policy; do
+    [ -w "/sys/module/xiaomi_mca/parameters/$p" ] && echo 1 >"/sys/module/xiaomi_mca/parameters/$p" || :
+done
+[ -w /sys/module/pmic_glink_altmode/parameters/pan_ack ] && echo 1 >/sys/module/pmic_glink_altmode/parameters/pan_ack || :
 i=0
 until [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
@@ -104,7 +109,7 @@ echo "$serial" >"$g/strings/0x409/serialnumber"
 echo 'Piano RAM installer' >"$g/strings/0x409/product"
 echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
 echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
-echo 100 >"$g/configs/c.1/MaxPower"
+echo 500 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
 # Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,

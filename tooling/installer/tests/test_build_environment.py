@@ -28,6 +28,12 @@ class Environment(unittest.TestCase):
         manifest.write_text('{"archives":{"kernel":{"filename":"kernel.tar.zst","bytes":123,"extra":true}}}')
         self.assertEqual(BUILD['archive_sizes'](sums), {'kernel.tar.zst': 123})
 
+    def test_charging_policy_module_is_bundled(self):
+        self.assertIn('xiaomi_mca', BUILD['MODULES'])
+        init = (HERE.parent / 'init').read_text()
+        self.assertIn('xiaomi_mca/parameters/', init)
+        self.assertIn('echo 500 >"$g/configs/c.1/MaxPower"', init)
+
     def test_a_module_comes_after_what_it_needs(self):
         needs = dict(wifi='cfg,mhi', cfg='', mhi='bus', bus='', usb='bus')
         modules = {}

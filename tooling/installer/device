@@ -57,9 +57,12 @@ sensors)
     exit "$status"
     ;;
 set-next-boot)
-    # The boot menu, whatever starts by default: "once macOS" is the way to it (firmware/selector/bootflag.h).
-    [ "${2:-}" = menu ] || { echo "Unknown next-boot target: ${2:-}" >&2; exit 1; }
-    sh /opt/piano/src/tooling/switch/bootflag.sh once-macos
+    # The boot menu or Android once (firmware/selector/bootflag.h).
+    case "${2:-}" in
+        menu) sh /opt/piano/src/tooling/switch/bootflag.sh once-macos ;;
+        android) sh /opt/piano/src/tooling/switch/bootflag.sh once-android ;;
+        *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
+    esac
     ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;
 esac

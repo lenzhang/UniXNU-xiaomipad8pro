@@ -339,14 +339,12 @@ class Files(unittest.TestCase):
     def test_daily_boot_arguments_and_fit(self):
         args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
         names = {boot_args.name_of(w) for w in args}
-        for absent in ('-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
-                       'union-hide-lower', 'droidvm-utc', 'sheng-gpu-addon'):
+        for absent in ('-v', 'piano-reset-after', 'piano-reset-to', 'union-hide-lower', 'droidvm-utc',
+                       'vm_compression_limit', 'native-ufs-root-part'):
             self.assertNotIn(absent, names)
-        for present in ('panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1', 'piano-boot-guard=180',
-                        'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100', 'piano-sleep=1',
-                        'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1', 'native-ufs-pool-only=1',
-                        'data-persist=2', 'data-store-part=macos_data', 'data-store-lba=90472434',
-                        'sheng-smp=1', 'smp=1'):
+        for present in ('-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1', 'acm_fastsim=1',
+                        'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-pool-only=1', 'data-persist=2',
+                        'data-store-part=macos_data', 'data-store-lba=90472434', 'sheng-smp=1', 'smp=1'):
             self.assertIn(present, args)
         version = 'piano-version=1.0.0-rc-deadbeef'
         userland = 'piano-userland=' + 'a' * 64
@@ -418,14 +416,12 @@ class Files(unittest.TestCase):
     def test_daily_boot_arguments_and_fit(self):
         args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
         names = {boot_args.name_of(w) for w in args}
-        for absent in ('-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
-                       'union-hide-lower', 'droidvm-utc', 'sheng-gpu-addon'):
+        for absent in ('-v', 'piano-reset-after', 'piano-reset-to', 'union-hide-lower', 'droidvm-utc',
+                       'vm_compression_limit', 'native-ufs-root-part'):
             self.assertNotIn(absent, names)
-        for present in ('panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1', 'piano-boot-guard=180',
-                        'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100', 'piano-sleep=1',
-                        'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1', 'native-ufs-pool-only=1',
-                        'data-persist=2', 'data-store-part=macos_data', 'data-store-lba=90472434',
-                        'sheng-smp=1', 'smp=1'):
+        for present in ('-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1', 'acm_fastsim=1',
+                        'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-pool-only=1', 'data-persist=2',
+                        'data-store-part=macos_data', 'data-store-lba=90472434', 'sheng-smp=1', 'smp=1'):
             self.assertIn(present, args)
         version = 'piano-version=1.0.0-rc-deadbeef'
         userland = 'piano-userland=' + 'a' * 64

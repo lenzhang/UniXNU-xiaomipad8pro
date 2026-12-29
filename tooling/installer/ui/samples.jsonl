@@ -27,6 +27,6 @@
 {"screen":"confirm","mode":"update-installer","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":"0.15.0"}
 {"screen":"progress","battery":100,"charging":true,"mode":"update-installer","percent":46,"eta_s":20,"steps":[{"id":"check","state":"done"},{"id":"download","state":"active","done_bytes":40000000,"total_bytes":100663296,"rate_bps":5000000},{"id":"boot","state":"pending"}],"fraction":0.465,"stage":{"zh":"安装映像","en":"Installer image"},"detail":{"zh":"下载并校验安装映像","en":"Downloading and verifying the installer"}}
 {"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"unmarked":false}
-{"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/UniXNU/Installer/install.log"}
-{"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null}
+{"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":false}
+{"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null,"can_reboot_android":true}
 {"screen":"host_busy"}

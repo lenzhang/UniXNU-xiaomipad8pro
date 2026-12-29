@@ -35,7 +35,7 @@ class Protocol(Case):
         'host_busy': {},
         'progress': {'battery': (int, NONE), 'charging': bool, 'mode': str, 'percent': int, 'eta_s': (int, NONE), 'steps': list},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
-        'error': {'step': str, 'detail': str, 'log': (str, NONE)},
+        'error': {'step': str, 'detail': str, 'log': (str, NONE), 'can_reboot_android': bool},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, NONE), 'charging': bool, 'systems': list}
     DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'all'}
@@ -346,13 +346,18 @@ class Protocol(Case):
 
     def test_a_low_battery_stops_before_anything_is_written(self):
         t = self.tablet()
-        server, sent = self.server(t)
+        reboots = []
+        server, sent = self.server(t, reboot=reboots.append)
         server.online = lambda: True
         t.power(20, False)
         self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos'), dict(action='default_account'))
         t.changes = 0
         self.act(server, dict(action='confirm'))
-        self.assertEqual((self.check(sent[-1])['screen'], json.loads(sent[-1])['step'], t.changes), ('error', 'check', 0))
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step'], error['can_reboot_android'], t.changes), ('error', 'check', True, 0))
+        self.act(server, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual(t.changes, 0)
 
     def test_recovery_during_update_preview_restores_read_only_access(self):
         t = self.installed()

@@ -351,6 +351,15 @@ class Server(tablet.Events, Network):
         active = [n for n in self.progress.steps if self.progress.state[n] == 'active']
         return active[-1] if active else self.progress.steps[0]
 
+    def can_reboot_android(self):
+        if self.probe is None:
+            return False
+        try:
+            layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
+        except Exception:
+            return False
+        return layout is None or (isinstance(layout, str) and 'android' in LAYOUT_SYSTEMS.get(layout, ()))
+
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
         try:
@@ -359,7 +368,8 @@ class Server(tablet.Events, Network):
             self.report(f'Could not restore read-only access: {cleanup}')
             error = cleanup
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
-        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
+        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
+                       can_reboot_android=bool(self.can_reboot_android())))
 
     # Actions from the interface.
 
@@ -453,6 +463,11 @@ class Server(tablet.Events, Network):
             self.worker.start()
         elif kind in ('back', 'retry'):
             self.back()
+        elif kind == 'reboot_android' and not self.stopping:
+            with contextlib.redirect_stdout(self.log):
+                self.probe.reboot_to_android()
+            self.stopping = True
+            self.reboot_command('reboot')
         elif kind in ('reboot', 'poweroff') and not self.stopping:
             # The countdown and the button may both send it: the first one counts.
             self.stopping = True
