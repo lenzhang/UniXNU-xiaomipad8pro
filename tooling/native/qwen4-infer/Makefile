@@ -7,7 +7,7 @@ OUT := $(OUT)-$(SAN)
 CXXFLAGS += -O1 -fsanitize=$(SAN) -fno-sanitize-recover=all -fno-omit-frame-pointer
 endif
 export TMPDIR := $(abspath $(OUT))
-KV := $(OUT)/kv_pager/arena.o
+KV := $(OUT)/kv_pager/arena.o $(OUT)/kv_pager/index.o $(OUT)/kv_pager/pager.o
 .PHONY: all test sanitize clean
 all: $(OUT)/libkv_pager.a
 $(OUT)/libkv_pager.a: $(KV)
@@ -15,10 +15,11 @@ $(OUT)/libkv_pager.a: $(KV)
 $(OUT)/%.o: %.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
-$(OUT)/arena_test: $(OUT)/kv_pager/arena_test.o $(OUT)/libkv_pager.a
+$(OUT)/%_test: $(OUT)/kv_pager/%_test.o $(OUT)/libkv_pager.a
 	$(CXX) $(CXXFLAGS) $^ -o $@
-test: $(OUT)/arena_test
+test: $(OUT)/arena_test $(OUT)/pager_test
 	$(OUT)/arena_test
+	$(OUT)/pager_test
 sanitize:
 	$(MAKE) SAN=address test
 	$(MAKE) SAN=undefined test
