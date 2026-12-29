@@ -993,18 +993,22 @@ IOReturn callerBytes(task_t task, uint64_t address, uint64_t length, void *buffe
     return result;
 }
 
+// The page of the caller and of the helper: 16 KiB for a 64-bit process, whatever the kernel's own is (k27 0216). The
+// parts of a mapping start and end on it, or they could not lie next to each other in the helper.
+constexpr uint64_t kProcessPage = PAGE_MAX_SIZE;
+
 // A private, zero-filled page holding only `bytes` of the caller's memory at `offset` (an edge page, review F2).
 IOMemoryDescriptor *edgePage(task_t task, uint64_t address, uint64_t bytes, uint64_t offset, IOReturn *result)
 {
     IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared),
-        PAGE_SIZE, PAGE_SIZE);
+        kProcessPage, PAGE_SIZE);
     if (!page) {
         *result = kIOReturnNoMemory;
         return nullptr;
     }
     auto *data = static_cast<uint8_t *>(page->getBytesNoCopy());
-    bzero(data, PAGE_SIZE);
+    bzero(data, kProcessPage);
     *result = callerBytes(task, address, bytes, data + offset, false);
     if (*result != kIOReturnSuccess) {
         page->release();
@@ -1019,7 +1023,7 @@ IOMemoryDescriptor *edgePage(task_t task, uint64_t address, uint64_t bytes, uint
 IOMemoryDescriptor *callerMapMemory(task_t task, uint64_t address, uint64_t length, uint64_t *offset, IOReturn *result)
 {
     MapSplit split;
-    if (!splitCallerMap(address, length, PAGE_SIZE, split)) {
+    if (!splitCallerMap(address, length, kProcessPage, split)) {
         *result = kIOReturnBadArgument;
         return nullptr;
     }

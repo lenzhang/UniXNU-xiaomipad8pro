@@ -21,7 +21,7 @@
 
 namespace pianomem {
 
-constexpr uint64_t kPage = 4096;             // the kernel's page size (hw.pagesize 4096)
+constexpr uint64_t kPage = 4096;             // the kernel's page size (a 64-bit process has 16 KiB: k27 0216, hw.pagesize)
 constexpr uint64_t kLeaseFloor = 64 * 1024;  // smaller buffers are a driver's own business (rule M2)
 constexpr uint64_t kLateContiguousMax = 2ull << 20;   // contiguous memory above this is taken at start only (rule M9)
 
