@@ -7,7 +7,7 @@
 #   piano-update check                      is there a newer version on the home server?
 #   sudo piano-update install               restart, install the newest version, restart
 #   sudo piano-update install --from FILE|URL    the same from one package file (tooling/pipeline/publish --tar)
-#   sudo piano-update install --pack directmetal|directinfer [--from DIR]   apply a local or latest release pack without restarting
+#   sudo piano-update install --pack directmetal [--from DIR]   apply a local or latest DirectMetal pack without restarting
 #   sudo piano-update previous              go back to the version before
 #   sudo piano-update setup UNIT URL        once per tablet, the line tooling/pipeline/serve prints; asks for the Wi-Fi's name and password
 #   piano-update status                     what runs, and how the last update ended

@@ -258,10 +258,14 @@ def add(overlay, files):
             tar.addfile(entry)
         for name, (data, mode) in sorted(files.items()):
             put(f'{STAGE}/{name}', data, mode)
+        has_fastrpc = False
         for unit, kind, on, mode, owner, group, sha256, staged, destination, _ in rows(files):
-            # A link is left to install.sh: its row names a place, not a file of the stage.
+            if unit == 'piano-fastrpc-tools' and on == '1':
+                has_fastrpc = True
             if on == '1' and kind != 'link' and {owner, group} <= owners.keys():
                 put(destination.lstrip('/'), files[staged][0], int(mode, 8), owners[owner], owners[group])
+        if has_fastrpc:
+            put_dir('usr/local/lib/piano-dsp', 0o775, owners['root'], owners['admin'])
         sysext_dirs, sysext_files = camera_sysext_entries(files)
         for dname, dmode in sysext_dirs:
             put_dir(dname, dmode)

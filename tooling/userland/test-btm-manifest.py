@@ -117,7 +117,7 @@ class ManifestAudit(unittest.TestCase):
         dests = {f['dest'] for unit in plan['units'] if not unit['planned'] for f in unit['files']}
         for unit in plan['units']:
             for f in unit['files']:
-                if f['kind'] == 'file' and not stage.BUNDLED_AGENT.fullmatch(f['dest']) and not stage.view_job(f['dest']):
+                if f['kind'] in ('file', 'link') and not stage.BUNDLED_AGENT.fullmatch(f['dest']) and not stage.view_job(f['dest']):
                     continue
                 dest = PurePosixPath(f['dest'])
                 self.assertEqual(f['build'], 'copy', str(dest))
@@ -149,7 +149,7 @@ class ManifestAudit(unittest.TestCase):
             native.return_value.cdhash.return_value = bytes(20)
             built = stage.build_all(plan, None)
         staged = {PurePosixPath(f['dest']): plistlib.loads(data) for f, data in built
-                  if f['kind'] != 'file' or stage.BUNDLED_AGENT.fullmatch(f['dest']) or stage.view_job(f['dest'])}
+                  if f['kind'] in ('agent', 'daemon') or stage.BUNDLED_AGENT.fullmatch(f['dest']) or stage.view_job(f['dest'])}
         self.assertEqual(staged.keys(), expected.keys())
         for dest, job in staged.items():
             self.assertEqual(job, expected[dest], str(dest))

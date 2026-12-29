@@ -81,9 +81,12 @@ class Freshness(unittest.TestCase):
 
     def test_manifest_sources_cover_the_built_tools_without_tests(self):
         sources = G['unit_sources'](REPO / 'configs/userland.toml')
-        for unit in G['INFER_UNITS']:
-            self.assertIn('feeds.toml', sources[unit])
-            self.assertIn('package/PianoAne/PianoAneControl.h', sources[unit])
+        self.assertIn('package/PianoAne/PianoAneControl.h', sources['piano-ane-helper'])
+        self.assertIn('tooling/native/npu/anehelper/build-anehelper.sh', sources['piano-ane-helper'])
+        self.assertIn('package/PianoFastrpc/PianoFastrpcWire.h', sources['piano-fastrpc-tools'])
+        self.assertIn('tooling/native/fastrpc/build-fastrpc.sh', sources['piano-fastrpc-tools'])
+        self.assertNotIn('feeds.toml', sources['piano-ane-helper'])
+        self.assertNotIn('feeds.toml', sources['piano-fastrpc-tools'])
         self.assertIn('tooling/native/piano-top/piano-top.c', sources['piano-top'])
         self.assertIn('tooling/native/piano-top/monitor_parse.h', sources['piano-top'])
         self.assertIn('package/PianoMicNS/PianoMicNS.c', sources['audio-pianomicns'])

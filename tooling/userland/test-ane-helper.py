@@ -94,7 +94,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(sorted(self.files), sorted((PROGRAM, CPU, DSP, SKEL)))
         for dest, f in self.files.items():
             skel = dest == SKEL
-            self.assertEqual((f['kind'], f['mode'], f['owner'], f['build'], f['trust']), ('file', '0644' if skel else '0755', 'root:wheel', 'directinfer', not skel))
+            self.assertEqual((f['kind'], f['mode'], f['owner'], f['build'], f['trust']), ('file', '0644' if skel else '0755', 'root:wheel', 'script', not skel))
         # The helper looks for its children in its own folder, and the kext takes both files of the DSP's side from one directory.
         self.assertEqual({str(Path(d).parent) for d in (PROGRAM, CPU, DSP)}, {'/usr/local/libexec'})
         self.assertEqual((stage.NPU_SKEL, str(Path(SKEL).parent)), (SKEL, stage.NPU_ROOT))

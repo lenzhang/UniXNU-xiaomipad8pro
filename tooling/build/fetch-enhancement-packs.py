@@ -144,10 +144,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cache-dir', type=Path, default=ROOT / 'out/packs')
     parser.add_argument('--dist', type=Path, help='also copy the verified original archives and manifests here')
-    parser.add_argument('--pack', choices=package.PACK_ABI, action='append', help='repeatable, default both')
+    parser.add_argument('--pack', choices=package.PACK_ABI, action='append', help='repeatable, default pinned packs')
     args = parser.parse_args()
     feeds = pins()
-    for name in args.pack or package.PACK_ABI:
+    selected = args.pack or list(feeds)
+    for name in selected:
+        if name == 'directinfer' and name not in feeds:
+            raise ValueError('directinfer is retired from feeds.toml (OS NPU and FastRPC drivers build natively from UniXNU-piano)')
         print(fetch(feeds[name], args.cache_dir.resolve(), args.dist))
 
 

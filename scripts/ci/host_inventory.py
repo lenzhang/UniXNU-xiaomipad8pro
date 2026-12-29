@@ -59,6 +59,7 @@ NATIVE['userland/piano-thermald/tests/daemon_host.m'] = 'thermald-objc'
 SHELL = {}
 SHELL['tooling/camera/extension/tests/run-host.sh'] = None
 SHELL['package/PianoFastrpc/tests/run-fastrpc-host.sh'] = None
+SHELL['tooling/native/fastrpc/tests/sanitize.sh'] = None
 PYTHON = set()
 
 
@@ -95,6 +96,7 @@ SUITES['package/PianoDp/tests/dp_sm8750_host.cpp'] = ('package/PianoDp/tests/run
 fastrpc = 'package/PianoFastrpc/tests/run-fastrpc-host.sh'
 members(fastrpc, 'package/PianoFastrpc/tests', 'fastrpc_host.cpp')
 SUITES['package/PianoFastrpc/tests/process_host.cpp'] = (fastrpc, 'process-suite.sh')
+members('tooling/native/fastrpc/tests/sanitize.sh', 'tooling/native/fastrpc/tests', 'fastrpc_port_host.cpp dspqueue_host.cpp')
 for name in ('charge_parity', 'charge_state', 'chargerdata_acsync', 'loan_settle', 'xiaomi_orig_replay',
              'fwset_mca', 'mipps_mca', 'power_buck_health_stress', 'pps_buck_hv2_audit'):
     SUITES[f'package/PianoPower/tests/{name}_host.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', name + '_host')
@@ -125,6 +127,14 @@ CONSUMERS = {'tooling/persist/common.py': ['package/NativeRamBlock/Test/header-d
 
 COPIES = {}
 UNAVAILABLE = {
+    'tooling/native/npu/anegraph/tests/coreml_layers.m': 'Core ML runtime probe and private layer fixtures',
+    'tooling/native/npu/anegraph/tests/espresso_reference.c': 'Espresso network, input tensors and blob names',
+    'tooling/native/npu/anegraph/tests/live_text.m': 'Vision Live Text probe for interactive comparison',
+    'tooling/native/npu/anehelper/tests/ane_client_probe.m': 'ANE runtime, model and tensors',
+    'tooling/native/npu/anehelper/tests/ane_h16_sim.m': 'host h16 simulation helper built by build-h16-sim.sh',
+    'tooling/native/npu/anehelper/tests/ane_sweep.m': 'tablet/Mac Vision and Core ML sweep tool built by build-anehelper.sh tools',
+    'tooling/native/npu/anehelper/tests/anecut_tool.c': 'manual MIL graph cutting tool taking a model directory argument',
+    'tooling/native/npu/anehelper/tests/cpu_segment.m': 'manual CPU segmentation probe built by build-h16-sim.sh',
     'tooling/native/piano-remote/tests/engine_host.c': 'six irext binary fixtures for the mini IR library',
 }
 for name, needs in {

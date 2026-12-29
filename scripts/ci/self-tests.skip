@@ -208,3 +208,25 @@ tooling/metal/direct-a830/tests/mesh-functions/mesh_tests.cpp # INPUT: needs Dir
 tooling/native/piano-pen/tests/replay.c                   # ARGS: run by package/PianoDpu/penrate/tests/replay.py
 tooling/native/piano-vm/tests/devices_host.c              # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory
 tooling/native/piano-vm/tests/virtio_host.c               # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory
+tooling/native/npu/anehelper/proof/tests/anecore_sim.c    # SUITE: tooling/native/npu/anehelper/proof/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/proof/tests/test_anecore.py  # SUITE: tooling/native/npu/anehelper/proof/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/proof/tests/test_aneggml.py  # INPUT: needs ANEGGML_LLAMA_DIR pointing to a built llama.cpp tree
+tooling/native/npu/anehelper/proof/tests/test_anegraph_c.py # SUITE: tooling/native/npu/anehelper/proof/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anecache_cases.c       # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anechild_liar.c        # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anechild_timed.c       # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anecore_sim.c          # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anegraph_run.c         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anehwx_table.c         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/anenpu_cases.c         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anecache.py       # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anecore.py        # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anecpu.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anedsp.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anegraph_c.py     # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anehelper_main.py # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anehostile.py     # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_aneinstalled.py   # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anemil.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/npu/anehelper/tests/test_anemil_reference.py # INPUT: needs ANEMIL_REFERENCE_DIR with private compiled Core ML models
+tooling/native/npu/anehelper/tests/test_anenpu.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh

@@ -133,6 +133,8 @@ INSTALLER = D / 'tooling/userland/install.sh'
 # the installer (kind file: never bootstrapped live; launchd reads them at the next boot).
 VIEW_JOB_DIRS = {'/private/var/ngpu/app-library/LaunchDaemons': 'system', '/private/var/ngpu/app-library/LaunchAgents': 'session'}
 DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/usr/local/bin': 'file', '/usr/local/libexec': 'file',
+        '/usr/local/lib': 'file',
+        '/usr/local/include/piano-fastrpc': 'file',
         '/usr/local/libexec/piano-fastrpc': 'file',
         '/usr/local/libexec/piano-update': 'file',   # standalone pack installer and manifest reader
         '/private/etc/bluetool': 'file',   # what BlueTool looks for before it updates a controller's serial flash
@@ -156,7 +158,7 @@ NPU_ROOT = '/private/var/piano/npu-dsp'
 NPU_UNIT = 'piano-npu-dsp'
 NPU_FILES = ('fastrpc_shell_unsigned_3', 'libc++.so.1', 'libc++abi.so.1')
 NPU_DATA = frozenset(f'{NPU_ROOT}/{name}' for name in NPU_FILES)
-NPU_SKEL = f'{NPU_ROOT}/libpiano_npu_skel.so'   # ours, from DirectInfer (unit piano-ane-helper), in the same directory
+NPU_SKEL = f'{NPU_ROOT}/libpiano_npu_skel.so'   # ours, built from tooling/native/npu/dsp-skel (unit piano-ane-helper), in the same directory
 NPU_SOURCE = Path('xiaomipad-8pro-mainline/firmware/npu')   # the Ubuntu port's clone: source.json and the stock dsp_a files
 # piano-power-settings' settings UI (docs/policy.md section 13): the legacy preference pane (System Settings hosts it through
 # legacyLoader) and, if 27.3 does not host it, the same view as a small app. Contents/Info.plist, MacOS/<file>, Resources/<file>, and the
@@ -190,9 +192,12 @@ RECOGNIZEME_JOB = '/Library/LaunchAgents/ryo.RecognizeMe.agent.plist'
 RECOGNIZEME_FILE = re.compile(r'(?:/Applications/RecognizeMe\.app|/Library/PreferencePanes/RecognizeMe\.prefPane)/Contents'
                               r'(?:/[A-Za-z0-9_+-][A-Za-z0-9._+@-]*)+')
 # A framework's own links are relative; one stays inside its bundle because it has no '..' (install.sh bundle_link takes the same set).
+# Same-directory SONAME links in /usr/local/lib (e.g. libcdsprpc.so -> libcdsprpc.dylib) also carry no '/' or '..'.
 RECOGNIZEME_LINK = re.compile(r'/Applications/RecognizeMe\.app/Contents/Frameworks/[A-Za-z0-9_-]+\.framework'
                               r'(?:/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+')
 RELATIVE_TARGET = re.compile(r'[A-Za-z0-9_+][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+][A-Za-z0-9._+-]*)*')
+USR_LOCAL_LIB_LINK = re.compile(r'/usr/local/lib/[A-Za-z0-9_+-][A-Za-z0-9._+-]*')
+SIBLING_TARGET = re.compile(r'[A-Za-z0-9_+][A-Za-z0-9._+-]*')
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
 # With PianoHelper's unit these units of an installed kit are gone: the supervisor layout's three, the handover script of the 34-job
 # layout and the deleted tasks. A live update drops them from the carried staging by itself.
@@ -334,7 +339,7 @@ def load_manifest(path, on=(), off=()):
         if not UNIT.fullmatch(name) or name in names:
             problems.append(f'{where}: the name must be lower case letters, digits and dashes, and unique')
         names.add(name)
-        unknown = set(u) - {'name', 'about', 'default_on', 'status', 'file'}
+        unknown = set(u) - {'name', 'about', 'default_on', 'status', 'file', 'link'}
         if unknown:
             problems.append(f'{where}: unknown keys {sorted(unknown)}')
         if u.get('status', 'ready') not in ('ready', 'planned'):
@@ -342,7 +347,7 @@ def load_manifest(path, on=(), off=()):
         if not isinstance(u.get('default_on'), bool):
             problems.append(f'{where}: default_on must be true or false')
         unit = {'name': name, 'about': u.get('about', ''), 'on': bool(u.get('default_on')), 'default_on': bool(u.get('default_on')),
-                'planned': u.get('status') == 'planned', 'files': []}
+                'planned': u.get('status') == 'planned', 'files': [], 'links': []}
         for f in u.get('file', []):
             if str(f.get('dest', '')).startswith('@startup/'):
                 root = doc.get('startup_job_root')
@@ -351,7 +356,21 @@ def load_manifest(path, on=(), off=()):
                 else:
                     f = dict(f, dest=root + f['dest'][len('@startup'):])
             unit['files'].append(check_file(f, unit, problems))
-        if not unit['files'] and not unit['planned']:
+        file_dests = {f['dest'] for f in unit['files']}
+        for lnk in u.get('link', []):
+            lwhere = f'unit {name}, link {lnk.get("dest", "?")}'
+            lunknown = set(lnk) - {'dest', 'target'}
+            if lunknown:
+                problems.append(f'{lwhere}: unknown keys {sorted(lunknown)}')
+            ldest, ltarget = lnk.get('dest', ''), lnk.get('target', '')
+            if not (isinstance(ldest, str) and isinstance(ltarget, str)
+                    and USR_LOCAL_LIB_LINK.fullmatch(ldest) and SIBLING_TARGET.fullmatch(ltarget)
+                    and ldest.rpartition('/')[2] != ltarget):
+                problems.append(f'{lwhere}: link must map /usr/local/lib/<name> to a sibling filename')
+            elif not unit['planned'] and f'{ldest.rpartition("/")[0]}/{ltarget}' not in file_dests:
+                problems.append(f'{lwhere}: target {ltarget!r} is not staged beside {ldest}')
+            unit['links'].append((ldest, ltarget))
+        if not unit['files'] and not unit['links'] and not unit['planned']:
             problems.append(f'{where}: no files')
         jobs = [f for f in unit['files'] if f['kind'] != 'file']
         if len(jobs) > 1:
@@ -370,6 +389,18 @@ def load_manifest(path, on=(), off=()):
             if not isinstance(staged, str):
                 continue  # check_file has already diagnosed the invalid path.
             key = staged.casefold()  # The staging volume can be case-insensitive.
+            if any(p == key or p.startswith(key + '/') or key.startswith(p + '/') for p in staged_entries):
+                problems.append(f'{where}: staging path conflicts with another file: {staged}')
+            staged_entries.add(key)
+        for ldest, _ in unit['links']:
+            if not isinstance(ldest, str) or not USR_LOCAL_LIB_LINK.fullmatch(ldest):
+                continue
+            dest = ldest.casefold()
+            if dest in dests:
+                problems.append(f'{where}: {ldest} is also unit {dests[dest]}\'s')
+            dests[dest] = name
+            staged = f'files/{name}/links{ldest}'
+            key = staged.casefold()
             if any(p == key or p.startswith(key + '/') or key.startswith(p + '/') for p in staged_entries):
                 problems.append(f'{where}: staging path conflicts with another file: {staged}')
             staged_entries.add(key)
@@ -489,15 +520,11 @@ def check_file(f, unit, problems):
                     problems.append(f'{where}: no source {s}')
         if build == 'cc' and f.get('arch', 'arm64') not in ('arm64', 'arm64e', FAT_ARCH):
             problems.append(f'{where}: arch {f.get("arch")!r} (arm64, arm64e or {FAT_ARCH})')
-    elif build == 'directinfer':
-        group = 'fastrpc' if dest.startswith('/usr/local/libexec/piano-fastrpc/') else 'piano-ane'
-        if sources != [f'{group}/{base}'] or base in ('', '.', '..'):
-            problems.append(f'{where}: invalid DirectInfer member')
     elif build == 'script':
         if not f.get('command') or not isinstance(f.get('command'), list) or not f.get('output') or not f.get('inputs'):
             problems.append(f'{where}: build script needs command (a list), output and inputs')
     else:
-        problems.append(f'{where}: build {build!r} (copy, cc, directinfer or script)')
+        problems.append(f'{where}: build {build!r} (copy, cc or script)')
     staged = f.get('staged')
     prefix = f'files/{unit["name"]}/'
     if staged is not None and (
@@ -996,7 +1023,8 @@ def carry_units(a, plan, built):
         dests.add(dest.casefold())
         if kind == 'link':
             target = files[staged].decode('utf-8', 'replace')
-            own = RECOGNIZEME_LINK.fullmatch(dest) and RELATIVE_TARGET.fullmatch(target)
+            own = ((RECOGNIZEME_LINK.fullmatch(dest) and RELATIVE_TARGET.fullmatch(target))
+                   or (USR_LOCAL_LIB_LINK.fullmatch(dest) and SIBLING_TARGET.fullmatch(target)))
             if not own and (not CARRY_DEST.fullmatch(dest) or not target.startswith('/') or not WORD.fullmatch(target)):
                 problems.append(f'{unit}: link {dest} -> {target!r}: only a plugin bundle\'s link to an absolute plain path')
         # --carry-dest names an installed row on purpose (a hand-deployed file the plan has no recipe for): any plain absolute path
@@ -1234,14 +1262,6 @@ def unit_key(f, inputs):
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()
 
 
-@functools.lru_cache(maxsize=1)
-def directinfer():
-    """Read the verified files once per staging process. Planning needs no downloads."""
-    root = Path(subprocess.check_output([sys.executable, D / 'tooling/build/fetch-enhancement-packs.py',
-                                         '--pack', 'directinfer'], text=True).strip())
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-
-
 def build_file(f, build_dir):
     """The bytes FILE installs: its source (copy) or its build output, rebuilt only when its stamp changed or reused
     from PIANO_UNIT_CACHE (keyed on its sources' blob SHAs and SDK version). Returns a Path."""
@@ -1249,12 +1269,6 @@ def build_file(f, build_dir):
         return D / f['sources'][0]
     out = build_dir / f['unit'] / f['name']
     out.parent.mkdir(parents=True, exist_ok=True)
-    if f['build'] == 'directinfer':
-        member = f['sources'][0]
-        f['record_from'] = 'directinfer/' + member
-        out.write_bytes(directinfer()[member])
-        out.chmod(int(f['mode'], 8))
-        return out
     stamp_file = out.with_name(out.name + '.stamp')
     if f['build'] == 'cc':
         compiler = ccache_rule.wrap(['xcrun', 'clang'], os.environ)
@@ -1366,7 +1380,7 @@ def build_all(plan, build_dir):
                         f['slice_cdhashes'] = fat_cdhashes(f['dest'], data)
                 else:
                     cdhash = soft_metal().cdhash(path).hex()
-            elif f['build'] in ('cc', 'script', 'directinfer') and f['trust']:
+            elif f['build'] in ('cc', 'script') and f['trust']:
                 raise SystemExit(f'{f["dest"]}: built, but not a Mach-O ({rel(path)})')
             if 'verified_cdhash' in f and cdhash != f['verified_cdhash']:
                 raise SystemExit(f'{f["dest"]}: signing manifest and staged CodeDirectory differ')
@@ -2186,6 +2200,11 @@ def stage_seed(a, plan):
         if charge_default:
             seed_charge_limit(mount)
         early_files = seed_early_files(mount, staging, built)
+        if any(f.get('unit') == 'piano-fastrpc-tools' and f.get('on') for f, _ in built):
+            dsp_dir = mount / 'usr/local/lib/piano-dsp'
+            dsp_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(dsp_dir.parent, 0o755)
+            os.chmod(dsp_dir, 0o775)
         # A new install's launchd overrides, before launchd reads them. The lists are the staged ones, so the stamp has them.
         staged = {f['dest']: data for f, data in built}
         if job_seed.HELPER in staged:
@@ -2357,6 +2376,23 @@ else
     fi
     mv "$work/new" "$S"
     active=1
+fi
+# Ensure the application DSP skeleton directory exists with root:admin 0775 when piano-fastrpc-tools is active.
+if awk -F '\t' '!/^#/ && $1 == "piano-fastrpc-tools" && $3 == "1" {{found=1}} END {{exit !found}}' "$S/manifest.tsv"; then
+    dsp_root=${{PIANO_USERLAND_ROOT:-}}
+    if [ ! -L "$dsp_root/usr" ] && [ ! -L "$dsp_root/usr/local" ] && [ ! -L "$dsp_root/usr/local/lib" ] &&
+       [ ! -L "$dsp_root/usr/local/lib/piano-dsp" ]; then
+        if [ "${{PIANO_USERLAND_NOCHOWN:-0}}" = 1 ]; then
+            install -d -m 0755 "$dsp_root/usr" "$dsp_root/usr/local" "$dsp_root/usr/local/lib"
+            install -d -m 0775 "$dsp_root/usr/local/lib/piano-dsp"
+            chmod 0775 "$dsp_root/usr/local/lib/piano-dsp"
+        else
+            install -d -o root -g wheel -m 0755 "$dsp_root/usr" "$dsp_root/usr/local" "$dsp_root/usr/local/lib"
+            install -d -o root -g admin -m 0775 "$dsp_root/usr/local/lib/piano-dsp"
+            chown root:admin "$dsp_root/usr/local/lib/piano-dsp"
+            chmod 0775 "$dsp_root/usr/local/lib/piano-dsp"
+        fi
+    fi
 fi
 # The detached installer inherits the locked descriptor, including across HUP and parent exit.
 PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" nohup sh "$S/install.sh" --live \
@@ -2754,8 +2790,7 @@ def show_plan(plan):
         state = 'planned' if u['planned'] else ('on' if u['on'] else 'off')
         print(f'{u["name"]} [{state}]: {u["about"]}')
         for f in u['files']:
-            how = {'directinfer': f'verified DirectInfer {f["sources"]}',
-                   'copy': f'copy of {f["sources"][0] if f["sources"] else "?"}',
+            how = {'copy': f'copy of {f["sources"][0] if f["sources"] else "?"}',
                    'cc': f'cc {f["arch"]} {" ".join(f["sources"])}' + (f' -framework {" ".join(f["frameworks"])}' if f['frameworks']
                                                                        else ''),
                    'script': f'{" ".join(f["command"])} -> {f["output"]}'}[f['build']]

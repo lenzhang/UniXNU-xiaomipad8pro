@@ -32,8 +32,10 @@ while [ "$#" -gt 0 ]; do
 done
 case $name in
     directmetal) key=a830_user_client ;;
-    directinfer) key=piano_ane_control ;;
-    *) die 'expected --pack directmetal or directinfer' ;;
+    directinfer)
+        echo 'piano-update: directinfer is retired as a standalone pack (OS NPU and FastRPC drivers now ship in base userland); nothing changed'
+        exit 0 ;;
+    *) die 'expected --pack directmetal (directinfer is now built into base userland)' ;;
 esac
 remote=0 base_url='' selected=
 if [ -z "$place" ]; then

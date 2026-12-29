@@ -111,10 +111,7 @@ class ManifestContracts(unittest.TestCase):
                 with self.subTest(unit=unit['name'], dest=entry['dest']):
                     self.assertFalse('source' in entry and 'sources' in entry)
                     for name in [entry['source']] if 'source' in entry else entry.get('sources', []):
-                        if entry.get('build') == 'directinfer':
-                            self.relative_path(name)
-                        else:
-                            self.assertTrue(self.public_path(name).is_file(), name)
+                        self.assertTrue(self.public_path(name).is_file(), name)
                     for pattern in entry.get('inputs', []):
                         self.public_path(pattern)
                         if pattern.split('/')[0] == 'out':
@@ -138,6 +135,11 @@ class ManifestContracts(unittest.TestCase):
                             self.assertTrue(self.public_path(include).is_dir(), include)
                     if not entry['dest'].startswith(('/private/var/', '/private/etc/')):
                         self.assertNotIn('private', entry['dest'].casefold().split('/'))
+            for link in unit.get('link', []):
+                with self.subTest(unit=unit['name'], link=link['dest']):
+                    self.assertTrue(link['dest'].startswith('/usr/local/lib/'), link['dest'])
+                    self.assertNotIn('/', link['target'])
+                    self.assertNotIn('..', link['target'])
 
         plan = stage.load_manifest(USERLAND)
         destinations = set()
@@ -157,7 +159,7 @@ class ManifestContracts(unittest.TestCase):
                     data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
                                  or dest == LIBEXEC + 'piano-spotlight-plist.pl'
                                  or dest in (LIBEXEC + 'piano-disabled-jobs', LIBEXEC + 'piano-restored-jobs', stage.NPU_SKEL)
-                                 or dest.startswith((LIBEXEC + 'piano-update/', '/private/etc/', '/Library/Displays/'))
+                                 or dest.startswith((LIBEXEC + 'piano-update/', '/private/etc/', '/Library/Displays/', '/usr/local/include/'))
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
                                  or stage.view_job(dest)
                                  or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/'))
@@ -167,6 +169,11 @@ class ManifestContracts(unittest.TestCase):
                     if job and not unit['planned']:
                         self.assertEqual(entry['build'], 'copy')
                         jobs.append((entry, self.public_path(entry['sources'][0]).read_bytes()))
+            for dest, target in unit.get('links', []):
+                with self.subTest(link=dest):
+                    self.assertNotIn(dest.casefold(), destinations)
+                    destinations.add(dest.casefold())
+                    self.assertTrue(target)
         stage.check_jobs(plan, jobs)
 
     def test_native_kext_inventory(self):

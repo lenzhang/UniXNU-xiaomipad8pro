@@ -609,9 +609,6 @@ def unit_sources(manifest):
             continue
         paths = set()
         for f in unit.get('file', []):
-            if f.get('build') == 'directinfer':
-                paths.update(('feeds.toml', 'tooling/build/fetch-enhancement-packs.py', 'package/PianoAne/PianoAneControl.h'))
-                continue
             patterns = ([f['source']] if 'source' in f else []) + list(f.get('sources', [])) + list(f.get('inputs', []))
             for pattern in patterns:
                 matched = [Path(p).relative_to(REPO).as_posix() for p in sorted(REPO.glob(pattern))] or [pattern]
@@ -770,7 +767,9 @@ def unit_rows(unit, build_dir, option, check=False, recognizeme=None):
     built = []
     for f in match[0]['files']:
         f['on'] = match[0]['on']
-        built.append((f, stage.build_file(f, build_dir).read_bytes()))
+        path = stage.build_file(f, build_dir)
+        f['path'] = path
+        built.append((f, path.read_bytes()))
     if check:
         stage.check_jobs(plan, built)
     scripts = {f['dest']: data.partition(b'\n')[0] for f, data in built
@@ -1019,9 +1018,10 @@ def pinned_metal(directory, bench):
 
 
 def pinned_infer(build_dir):
-    """Use the same pack members, install paths and modes as a fresh userland stage."""
-    built = [item for unit in INFER_UNITS for item in unit_rows(unit, build_dir, 'DirectInfer')]
-    tools = {f['name']: identity(build_dir / FASTRPC_UNIT / f['name']) for f, _ in built if f['unit'] == FASTRPC_UNIT}
+    """Build the native NPU and FastRPC units with the same install paths, links and modes as a fresh userland stage."""
+    built = [item for unit in INFER_UNITS for item in unit_rows(unit, build_dir, 'native NPU/FastRPC')]
+    tools = {f['name']: identity(f['path']) for f, data in built
+             if f['unit'] == FASTRPC_UNIT and f['kind'] == 'file' and hashes(f['name'], data)}
     return new_rows(built), tools
 
 
@@ -1244,7 +1244,7 @@ def main():
     if args.step < 92 and (args.step >= FASTRPC_STEP) != (args.fastrpc_stage is not None):
         parser.error(f'--fastrpc-stage is required only from Step 3.6.{FASTRPC_STEP} on')
     if args.step >= 92 and args.fastrpc_stage:
-        parser.error('FastRPC comes from the pinned DirectInfer pack. Omit --fastrpc-stage.')
+        parser.error('FastRPC builds natively from configs/userland.toml. Omit --fastrpc-stage.')
     installed_step = INSTALLED_PREDECESSOR.get(args.step)
     installed_kit = getattr(args, f'step{installed_step}') if installed_step else None
     if args.userland_tip and not installed_kit:
@@ -1567,7 +1567,7 @@ def main():
         assert all(bytes.fromhex(entry['cdhash']) in installed for entry in fastrpc_tools.values() if 'cdhash' in entry)
         fastrpc_tools = {'destination': FASTRPC_DEST, 'unit': FASTRPC_UNIT, 'files': fastrpc_tools,
                          **({'stage_sums_sha256': digest(args.fastrpc_stage / 'SHA256SUMS')} if args.fastrpc_stage else
-                            {'pack': 'directinfer'})}
+                            {'source': 'in-tree'})}
     for path in (live / 'kernel.macho.trustcache', out / f'K-{release}.macho.trustcache'):
         path.write_bytes(trust)
 

@@ -102,9 +102,6 @@ def unit_paths(unit):
     """The repository paths a unit is built from (sources and declared inputs)."""
     paths = []
     for f in unit.get('file', []):
-        if f.get('build') == 'directinfer':
-            paths.extend(('feeds.toml', 'tooling/build/fetch-enhancement-packs.py', 'package/PianoAne/PianoAneControl.h'))
-            continue
         paths += ([f['source']] if 'source' in f else []) + list(f.get('sources', [])) + list(f.get('inputs', []))
     return sorted(set(paths))
 
@@ -148,6 +145,10 @@ def compare(repo, tip, by_dest, by_unit, source_head=None):
                 old = older_copy(repo, tip, f['source'], have)
                 findings.append(('STALE', name, f'{dest}: kit {have[:12]} is not the tip\'s {f["source"]} '
                                  f'{want[:12]}' + (f' (the kit holds the copy of {old})' if old else '')))
+        for link in unit.get('link', []):
+            dest = link.get('dest')
+            if dest and dest not in by_dest:
+                findings.append(('ABSENT', name, f'{dest}: no link row in the kit (-> {link.get("target")})'))
         if built and source_head:
             paths = unit_paths(unit)
             delta = git(repo, 'diff', '--name-only', source_head, tip, '--', *paths).stdout.split() if paths else []

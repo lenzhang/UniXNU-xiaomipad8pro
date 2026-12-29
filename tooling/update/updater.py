@@ -5,7 +5,7 @@ home server, or takes one from a file, writes it next to the running version and
 
   updater.py run                      what init starts: does what macOS asked for (request.json on Shared), else shows a menu
   updater.py install [--from FILE|URL] [--dry-run]
-  updater.py install --pack directmetal|directinfer --from DIR [--dry-run]  (in macOS)
+  updater.py install --pack directmetal --from DIR [--dry-run]  (in macOS)
   updater.py previous [--dry-run]     make the version kept as the rollback set the default again
 
 OS updates write the EFI volume (partition esp), boot_a, and the folder piano-update on shared_data. Packs write only macOS userland.
@@ -523,6 +523,9 @@ def healthy(tablet):
 
 def install_pack(name, place, *, dry=False, manifest_sha256=None):
     """Local, explicitly selected macOS pack. No tablet, maintenance state or boot devices are opened."""
+    if name == 'directinfer':
+        print('directinfer: retired as a standalone pack (OS NPU and FastRPC drivers now ship in base userland); nothing changed')
+        return
     import enhancement
     source = Path(place)
     selected = None
@@ -774,7 +777,7 @@ def main():
     p.add_argument('--key', default=str(Path(__file__).with_name('update-key.pub')), help='the owner\'s public key')
     args = p.parse_args()
     if args.pack:
-        if args.action != 'install' or not args.place:
+        if args.action != 'install' or (args.pack != 'directinfer' and not args.place):
             p.error('--pack requires install --from DIR, ARCHIVE or MANIFEST')
         try:
             return install_pack(args.pack, args.place, dry=args.dry_run, manifest_sha256=args.manifest_sha256)

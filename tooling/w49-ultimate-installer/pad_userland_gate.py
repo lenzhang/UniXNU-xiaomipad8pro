@@ -45,6 +45,8 @@ RECOGNIZEME_LINK = re.compile(
     r"/Applications/RecognizeMe\.app/Contents/Frameworks/[A-Za-z0-9_-]+\.framework"
     r"(?:/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
 RELATIVE_TARGET = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+][A-Za-z0-9._+-]*)*")
+USR_LOCAL_LIB_LINK = re.compile(r"/usr/local/lib/[A-Za-z0-9_+-][A-Za-z0-9._+-]*")
+SIBLING_TARGET = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._+-]*")
 MAX_LINK_DEPTH = 64
 
 
@@ -134,7 +136,9 @@ def recorded_untrusted(record):
 
 
 def relative_link_target(dest, target):
-    """A framework's own relative target inside RecognizeMe.app (stage.py and install.sh rule): no '..', stays inside."""
+    """A framework's own relative target inside RecognizeMe.app or a sibling SONAME link in /usr/local/lib."""
+    if USR_LOCAL_LIB_LINK.fullmatch(dest) and SIBLING_TARGET.fullmatch(target) and dest.rpartition("/")[2] != target:
+        return True
     if not RECOGNIZEME_LINK.fullmatch(dest) or not RELATIVE_TARGET.fullmatch(target) or ".." in target.split("/"):
         return False
     return posixpath.normpath(posixpath.join(posixpath.dirname(dest), target)).startswith(RECOGNIZEME_APP + "/")

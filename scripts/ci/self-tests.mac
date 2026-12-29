@@ -40,7 +40,12 @@ tooling/k27/test-still-wallpaper.py  # fails there; cause not looked into
 tooling/k27/tests/test-prepare-kext-sdk.py  # clang 19's warning names: the build machine has clang 18
 tooling/k273/test-esp-split.py  # Linux's mtools do not give the same image twice (cause not looked into)
 tooling/kernel/test-armcpu-self-ipi.py  # a kit from GitHub: the build machine has no way out
+tooling/native/fastrpc/tests/test_libcdsprpc_contract.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/gop-shot/tests/test_capture_ssh.py  # BSD's stat -f
+tooling/native/npu/anegraph/tests/test_graph.py  # package the build machine lacks: python3-numpy
+tooling/native/npu/anehelper/proof/tests/run-anehelper-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/npu/anehelper/proof/tests/test_anegraph_surfaces.py  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/npu/anehelper/tests/run-anehelper-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-bluetooth/tests/test-probe-util.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-bluetooth/tests/test-start-runtime.py  # BSD's tty constants (run-tty-host.py)
 tooling/native/piano-brightness-sync/tests/run-sync-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)

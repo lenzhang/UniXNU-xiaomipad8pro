@@ -138,11 +138,19 @@ def manifest_tests(tmp):
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
                          'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-job-lists', 'piano-keepawake',
                          'piano-swap-vm', 'piano-vm'}, 'configs/userland.toml: the expected units')
-    inferred = [f for unit in ('piano-ane-helper', 'piano-fastrpc-tools') for f in names[unit]['files']]
-    check(all(f['build'] == 'directinfer' for f in inferred) and
-          {f['sources'][0] for f in inferred} == {'piano-ane/piano-aned-helper', 'piano-ane/piano-ane-cpu',
-              'piano-ane/piano-ane-dsp', 'piano-ane/libpiano_npu_skel.so', 'fastrpc/libcdsprpc.dylib',
-              'fastrpc/piano-fastrpc-hello', 'fastrpc/piano-fastrpc-dspqueue'}, 'DirectInfer supplies both units')
+    ane_files = names['piano-ane-helper']['files']
+    rpc_files = names['piano-fastrpc-tools']['files']
+    rpc_links = names['piano-fastrpc-tools']['links']
+    rpc_headers = {f'/usr/local/include/piano-fastrpc/{h}' for h in (
+        'remote.h', 'remote64.h', 'rpcmem.h', 'dspqueue.h', 'AEEStdDef.h', 'AEEStdErr.h')}
+    check(all(f['build'] == 'script' for f in ane_files) and
+          {f['dest'] for f in ane_files} == {'/usr/local/libexec/piano-aned-helper', '/usr/local/libexec/piano-ane-cpu',
+              '/usr/local/libexec/piano-ane-dsp', '/private/var/piano/npu-dsp/libpiano_npu_skel.so'} and
+          {f['dest'] for f in rpc_files if f['build'] == 'script'} == {'/usr/local/lib/libcdsprpc.dylib',
+              '/usr/local/libexec/piano-fastrpc/piano-fastrpc-hello', '/usr/local/libexec/piano-fastrpc/piano-fastrpc-dspqueue'} and
+          {f['dest'] for f in rpc_files if f['build'] == 'copy'} == rpc_headers and
+          rpc_links == [('/usr/local/lib/libcdsprpc.so', 'libcdsprpc.dylib')],
+          'native source builds and public libcdsprpc contract for piano-ane-helper and piano-fastrpc-tools')
     vm = dict(plan, units=[names['piano-vm']])
     tree = stage.staging_tree(vm, stage.build_all(vm, tmp / 'vm'))
     rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines() if line and not line.startswith('#')]
@@ -1959,10 +1967,11 @@ def live_tests(tmp):
         check(set(machos) == {'/usr/local/libexec/pianousb-shell', '/usr/local/libexec/piano-rotated', '/usr/local/bin/piano-torch',
                               '/usr/local/bin/piano-ir',
                               '/usr/local/libexec/piano-wifi-join', '/usr/local/bin/piano-camera-grab',
+                              '/usr/local/libexec/piano-camera-activate',
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
                               '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe', '/usr/local/bin/vdec-probe',
                               '/usr/local/libexec/PianoHelper', '/usr/local/libexec/piano-brightness-sync',
-                              '/usr/local/libexec/piano-fastrpc/libcdsprpc.dylib',
+                              '/usr/local/lib/libcdsprpc.dylib',
                               '/usr/local/libexec/piano-fastrpc/piano-fastrpc-hello',
                               '/usr/local/libexec/piano-fastrpc/piano-fastrpc-dspqueue',
                               '/usr/local/libexec/piano-aned-helper',
@@ -2021,6 +2030,12 @@ def live_tests(tmp):
         want = set()   # the three startup jobs are view plists: launchd reads them at boot, an install loads nothing
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
+              rig.root('/usr/local/lib/libcdsprpc.dylib').is_file() and
+              rig.root('/usr/local/lib/libcdsprpc.so').is_symlink() and
+              os.readlink(rig.root('/usr/local/lib/libcdsprpc.so')) == 'libcdsprpc.dylib' and
+              rig.root('/usr/local/include/piano-fastrpc/remote64.h').is_file() and
+              rig.root('/usr/local/lib/piano-dsp').is_dir() and
+              rig.root('/usr/local/lib/piano-dsp').stat().st_mode & 0o777 == 0o775 and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane').stat().st_mode & 0o777 == 0o755 and
@@ -2223,7 +2238,7 @@ def npu_runtime_tests(tmp):
         'the staged directory takes the three files PianoFastrpc opens, and nothing else')
     check(stage.dest_kind(stage.NPU_SKEL) == 'file' and stage.NPU_SKEL == f'{stage.NPU_ROOT}/libpiano_npu_skel.so' and
           stage.NPU_SKEL not in stage.NPU_DATA and not stage.dest_kind(stage.NPU_SKEL + '.old'),
-          'and the library from DirectInfer, which is none of the stock files')
+          'and the built DSP skeleton, which is none of the stock files')
     plan = stage.add_npu_runtime(stage.load_manifest(test_manifest(tmp)), root)
     unit = plan['units'][-1]
     check(unit['name'] == stage.NPU_UNIT and unit['on'] and not unit['planned'] and [f['dest'] for f in unit['files']] == dests and

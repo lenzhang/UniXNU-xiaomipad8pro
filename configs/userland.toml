@@ -18,9 +18,9 @@
 #                "cc": xcrun clang for `arch` (arm64, or arm64e), macOS `min_os` (default 14.0), -O2 -Wall -Wextra -Werror, `cflags`,
 #                      `frameworks`; `source` (or `sources`) compiled and linked in one step, output named as dest (the linker's ad
 #                      hoc signature names the file, so the CDHash is the installed file's)
-#                "directinfer" reads source from the verified pack pinned in feeds.toml
 #                "script": `command` (an argv, run from the repository root) builds `output`; `inputs` (globs) are what the build
 #                      stamp covers: unchanged inputs, no rebuild, the same bytes and the same CDHash
+#   [[unit.link]] `dest` (under /usr/local/lib) and same-directory `target` (e.g. libcdsprpc.so -> libcdsprpc.dylib)
 #   trust        a Mach-O's CDHash goes into the trust cache (default true; a script or plist has none)
 
 format = 1
@@ -1103,52 +1103,117 @@ about = "The neural engine: answers PianoAne's clients (Live Text, Copy Subject,
 default_on = true
 
 [[unit.file]]
-build = "directinfer"
-source = "piano-ane/piano-aned-helper"
+build = "script"
+command = ["bash", "tooling/native/npu/anehelper/build-anehelper.sh", "out/piano-ane/piano-aned-helper", "helper"]
+output = "out/piano-ane/piano-aned-helper"
+inputs = ["tooling/native/npu/anehelper/build-anehelper.sh", "tooling/native/npu/anehelper/*.[ch]", "package/PianoAne/PianoAneControl.h"]
 dest = "/usr/local/libexec/piano-aned-helper"
 mode = "0755"
 
 [[unit.file]]
-build = "directinfer"
-source = "piano-ane/piano-ane-cpu"
+build = "script"
+command = ["bash", "tooling/native/npu/anehelper/build-anehelper.sh", "out/piano-ane/piano-ane-cpu", "cpu"]
+output = "out/piano-ane/piano-ane-cpu"
+inputs = ["tooling/native/npu/anehelper/build-anehelper.sh", "tooling/native/npu/anehelper/*.[ch]", "package/PianoAne/PianoAneControl.h"]
 dest = "/usr/local/libexec/piano-ane-cpu"
 mode = "0755"
 
 [[unit.file]]
-build = "directinfer"
-source = "piano-ane/piano-ane-dsp"
+build = "script"
+command = ["bash", "tooling/native/npu/anehelper/build-anehelper.sh", "out/piano-ane/piano-ane-dsp", "dsp"]
+output = "out/piano-ane/piano-ane-dsp"
+inputs = ["tooling/native/npu/anehelper/build-anehelper.sh", "tooling/native/npu/anehelper/*.[ch]", "tooling/native/npu/dsp-skel/npu_skel_abi.h",
+          "tooling/native/fastrpc/src/*.[ch]", "tooling/native/fastrpc/include/*.h", "package/PianoFastrpc/PianoFastrpcWire.h"]
 dest = "/usr/local/libexec/piano-ane-dsp"
 mode = "0755"
 
 # The DSP's side, beside the stock files of unit piano-npu-dsp (stage.py add_npu_runtime) where PianoFastrpc looks for libraries. Our own
-# code, from the DirectInfer pack; not a Mach-O, so nothing of it is in the trust cache.
+# code, built from source with LLVM's hexagon target; not a Mach-O, so nothing of it is in the trust cache.
 [[unit.file]]
-build = "directinfer"
-source = "piano-ane/libpiano_npu_skel.so"
+build = "script"
+command = ["bash", "tooling/native/npu/dsp-skel/build-skel.sh", "out/piano-ane/libpiano_npu_skel.so"]
+output = "out/piano-ane/libpiano_npu_skel.so"
+inputs = ["tooling/native/npu/dsp-skel/*.[ch]", "tooling/native/npu/dsp-skel/*.lds", "tooling/native/npu/dsp-skel/*.sh", "tooling/native/npu/dsp-skel/*.py"]
 dest = "/private/var/piano/npu-dsp/libpiano_npu_skel.so"
 mode = "0644"
 trust = false
 
 [[unit]]
 name = "piano-fastrpc-tools"
-about = "DirectInfer FastRPC library and diagnostics"
+about = "Darwin FastRPC runtime library (libcdsprpc.dylib / libcdsprpc.so), public headers and diagnostics"
 default_on = true
 
 [[unit.file]]
-build = "directinfer"
-source = "fastrpc/libcdsprpc.dylib"
-dest = "/usr/local/libexec/piano-fastrpc/libcdsprpc.dylib"
+build = "script"
+command = ["bash", "tooling/native/fastrpc/build-fastrpc.sh", "out/fastrpc-stage/libcdsprpc.dylib", "dylib"]
+output = "out/fastrpc-stage/libcdsprpc.dylib"
+inputs = ["tooling/native/fastrpc/build-fastrpc.sh", "tooling/native/fastrpc/src/*.[ch]", "tooling/native/fastrpc/include/*.h",
+          "package/PianoFastrpc/PianoFastrpcWire.h"]
+dest = "/usr/local/lib/libcdsprpc.dylib"
 mode = "0755"
 
+[[unit.link]]
+dest = "/usr/local/lib/libcdsprpc.so"
+target = "libcdsprpc.dylib"
+
 [[unit.file]]
-build = "directinfer"
-source = "fastrpc/piano-fastrpc-hello"
+source = "tooling/native/fastrpc/include/remote.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/remote.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/fastrpc/include/remote64.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/remote64.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/fastrpc/include/rpcmem.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/rpcmem.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/fastrpc/include/dspqueue.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/dspqueue.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/fastrpc/include/AEEStdDef.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/AEEStdDef.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/fastrpc/include/AEEStdErr.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/AEEStdErr.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/fastrpc/build-fastrpc.sh", "out/fastrpc-stage/piano-fastrpc-hello", "hello"]
+output = "out/fastrpc-stage/piano-fastrpc-hello"
+inputs = ["tooling/native/fastrpc/build-fastrpc.sh", "tooling/native/fastrpc/src/*.[ch]", "tooling/native/fastrpc/include/*.h",
+          "tooling/native/piano-fastrpc-hello/*.[ch]", "package/PianoFastrpc/PianoFastrpcWire.h"]
 dest = "/usr/local/libexec/piano-fastrpc/piano-fastrpc-hello"
 mode = "0755"
 
 [[unit.file]]
-build = "directinfer"
-source = "fastrpc/piano-fastrpc-dspqueue"
+build = "script"
+command = ["bash", "tooling/native/fastrpc/build-fastrpc.sh", "out/fastrpc-stage/piano-fastrpc-dspqueue", "dspqueue"]
+output = "out/fastrpc-stage/piano-fastrpc-dspqueue"
+inputs = ["tooling/native/fastrpc/build-fastrpc.sh", "tooling/native/fastrpc/src/*.[ch]", "tooling/native/fastrpc/include/*.h",
+          "tooling/native/fastrpc/llama-shim/htp_iface/*.[ch]", "tooling/native/piano-fastrpc-hello/hello_module.h",
+          "tooling/native/piano-fastrpc-dspqueue/*.[ch]", "package/PianoFastrpc/PianoFastrpcWire.h"]
 dest = "/usr/local/libexec/piano-fastrpc/piano-fastrpc-dspqueue"
 mode = "0755"
 

@@ -76,7 +76,8 @@ class StandaloneInputs(unittest.TestCase):
     def test_pack_pins_are_separate_from_kernel_sources(self):
         feeds = tomllib.loads((REPO / 'feeds.toml').read_text())
         packs = {p['name']: p for p in feeds['pack']}
-        for name in ('directinfer', 'directmetal'):
+        self.assertEqual(set(packs), {'directmetal'})
+        for name in ('directmetal',):
             self.assertTrue(packs[name]['archive_url'].endswith(f"{name}-{packs[name]['version']}-arm64e.tar.gz"))
             self.assertTrue(packs[name]['manifest_url'].endswith(f'{name}.manifest.json'))
             self.assertNotIn(name, {s['name'] for s in feeds['source']})

@@ -151,12 +151,17 @@ class Packs(unittest.TestCase):
             stage['pinned_metal'](out, bench)
 
         rows, tools = stage['pinned_infer'](self.root / 'build')
-        manifest = json.loads((REPO / 'out/packs/directinfer/directinfer.manifest.json').read_bytes())
-        expected = {Path(f['path']).name: f['sha256'] for f in manifest['files']}
-        actual = {Path(row['dest']).name: row['sha256'] for row, _ in rows}
-        required = {'piano-aned-helper', 'piano-ane-cpu', 'piano-ane-dsp', 'libpiano_npu_skel.so',
-                    'libcdsprpc.dylib', 'piano-fastrpc-hello', 'piano-fastrpc-dspqueue'}
-        self.assertEqual(actual, {name: expected[name] for name in required})
+        dests = {row['dest'] for row, _ in rows}
+        self.assertTrue({
+            '/usr/local/libexec/piano-aned-helper', '/usr/local/libexec/piano-ane-cpu',
+            '/usr/local/libexec/piano-ane-dsp', '/private/var/piano/npu-dsp/libpiano_npu_skel.so',
+            '/usr/local/lib/libcdsprpc.dylib', '/usr/local/lib/libcdsprpc.so',
+            '/usr/local/libexec/piano-fastrpc/piano-fastrpc-hello',
+            '/usr/local/libexec/piano-fastrpc/piano-fastrpc-dspqueue',
+            '/usr/local/include/piano-fastrpc/remote.h', '/usr/local/include/piano-fastrpc/remote64.h',
+            '/usr/local/include/piano-fastrpc/rpcmem.h', '/usr/local/include/piano-fastrpc/dspqueue.h',
+            '/usr/local/include/piano-fastrpc/AEEStdDef.h', '/usr/local/include/piano-fastrpc/AEEStdErr.h',
+        }.issubset(dests))
         self.assertEqual(set(tools), {'libcdsprpc.dylib', 'piano-fastrpc-hello', 'piano-fastrpc-dspqueue'})
 
     @unittest.skipUnless(os.getenv('PIANO_PACKS_DIR'), 'requires cached public release packs')
@@ -185,7 +190,7 @@ class Packs(unittest.TestCase):
                                  '--selector', built / 'selector.bin', '--adt', built / 'kernel.adt', '--live', built / 'live',
                                  '--uefi', built / 'uefi.img', '--uefi-sources', built / 'sources', '--enhancement-packs'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({p.name for p in self.dist.glob('*.manifest.json')}, {'directmetal.manifest.json', 'directinfer.manifest.json'})
+        self.assertEqual({p.name for p in self.dist.glob('*.manifest.json')}, {'directmetal.manifest.json'})
         self.assertEqual({p.name for p in self.dist.glob('piano-*')}, {'piano-prebuilt-setup.tar.zst', 'piano-prebuilt-userland.tar.zst'})
 
 

@@ -395,11 +395,19 @@ bundle_dirs() {
   done
 }
 
-# bundle_link DEST TARGET: a framework's own relative link inside the RecognizeMe add-on (Versions/Current -> B). Without '..' and
-# without a leading '/' it cannot leave the framework; every other link target is absolute.
+# bundle_link DEST TARGET: a framework's own relative link inside the RecognizeMe add-on (Versions/Current -> B), or a
+# sibling SONAME link in /usr/local/lib (libcdsprpc.so -> libcdsprpc.dylib). Without '..' and without a leading '/' it cannot
+# leave its directory or framework; every other link target is absolute.
 bundle_link() {
-  case "$1" in /Applications/RecognizeMe.app/Contents/Frameworks/*.framework/*) ;; *) return 1 ;; esac
-  case "/$2/" in *//*|*/./*|*/../*|/-*|*[!A-Za-z0-9._+/-]*) return 1 ;; esac
+  case "$1" in
+    /Applications/RecognizeMe.app/Contents/Frameworks/*.framework/*)
+      case "/$2/" in *//*|*/./*|*/../*|/-*|*[!A-Za-z0-9._+/-]*) return 1 ;; esac
+      return 0 ;;
+    /usr/local/lib/*)
+      case "$2" in ''|.*|*/*|*[!A-Za-z0-9._+-]*) return 1 ;; esac
+      return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # bundle_fix DEST: every directory of DEST's plugin bundle 0755 root:wheel (repaired and logged; --check: reported). 1 when one is not.
@@ -1027,7 +1035,7 @@ EOF
   # back the 12-02 copy of the retired piano-lw-quiet relaunched it at boot). Apple ships no com.unixnu.* job and nothing under
   # /usr/local. The snapshot in $STATE/prev stays.
   case "$dest" in
-    /Library/LaunchDaemons/com.unixnu.piano-*.plist|/Library/LaunchAgents/com.unixnu.piano-*.plist|/usr/local/libexec/piano-*|/usr/local/bin/piano-*)
+    /Library/LaunchDaemons/com.unixnu.piano-*.plist|/Library/LaunchAgents/com.unixnu.piano-*.plist|/usr/local/libexec/piano-*|/usr/local/bin/piano-*|/usr/local/lib/libcdsprpc.*|/usr/local/include/piano-fastrpc/*)
       if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
         drop "$dst" || return 1
         say "$dest: removed (no longer in the manifest; the copy it had replaced was an earlier Piano overlay's, kept in $STATE/prev)"
@@ -1429,6 +1437,52 @@ clean_applications_dir() {
 }
 
 clean_applications_dir
+
+# Application DSP skeleton directory (/usr/local/lib/piano-dsp, root:admin 0775): PianoFastrpc's fourth library directory
+# (PF_LIBDIR_APPS in PianoFastrpcPlan.h), writable by admin users for third-party / DirectInfer Hexagon skeletons.
+ensure_piano_dsp_dir() {
+  awk -F '\t' '!/^#/ && $1 == "piano-fastrpc-tools" && $3 == "1" {found=1} END {exit !found}' "$MANIFEST" || return 0
+  local dsp_rel=/usr/local/lib/piano-dsp dsp_dir=$R/usr/local/lib/piano-dsp now exp
+  if ! safe_parents "$dsp_rel" || [ -L "$dsp_dir" ]; then
+    say "$dsp_rel: symbolic link in path; refused"
+    FAILED=1
+    return 1
+  fi
+  if [ "$NOCHOWN" = 1 ]; then exp=0775; else exp='root:admin 0775'; fi
+  if [ "$MODE" = --check ]; then
+    if [ ! -d "$dsp_dir" ]; then
+      say "$dsp_rel: missing directory (piano-fastrpc-tools)"
+      FAILED=1
+      return 1
+    fi
+    if [ "$NOCHOWN" = 1 ]; then now=$(has "$dsp_dir" | cut -d' ' -f2); else now=$(has "$dsp_dir"); fi
+    if [ "$now" != "$exp" ]; then
+      say "$dsp_rel: $now, expected $exp (piano-fastrpc-tools)"
+      FAILED=1
+      return 1
+    fi
+    return 0
+  fi
+  if [ -e "$dsp_dir" ] && [ ! -d "$dsp_dir" ]; then
+    say "$dsp_rel: occupied by a non-directory; refused"
+    FAILED=1
+    return 1
+  fi
+  mkdirs "$R/usr/local/lib" || { say "$dsp_rel: parent directory could not be made"; FAILED=1; return 1; }
+  if [ ! -d "$dsp_dir" ]; then
+    if [ "$NOCHOWN" = 1 ]; then install -d -m 0775 "$dsp_dir"; else install -d -o root -g admin -m 0775 "$dsp_dir"; fi ||
+      { say "$dsp_rel: directory could not be created"; FAILED=1; return 1; }
+    say "$dsp_rel: directory created ($exp)"
+  fi
+  if [ "$NOCHOWN" = 1 ]; then now=$(has "$dsp_dir" | cut -d' ' -f2); else now=$(has "$dsp_dir"); fi
+  if [ "$now" != "$exp" ]; then
+    if [ "$NOCHOWN" = 1 ]; then chmod 0775 "$dsp_dir"; else chown root:admin "$dsp_dir" && chmod 0775 "$dsp_dir"; fi ||
+      { say "$dsp_rel: could not set $exp"; FAILED=1; return 1; }
+    say "$dsp_rel: directory $now -> $exp"
+  fi
+}
+
+ensure_piano_dsp_dir
 
 first_login_queued=0
 # A rollback has handed the registrations over already (startup_restore_choices).

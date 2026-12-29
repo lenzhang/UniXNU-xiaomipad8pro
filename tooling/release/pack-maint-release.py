@@ -156,7 +156,7 @@ def main():
     parser.add_argument('--stock-firmware', type=Path, default=uefi_recipe.default_tablet(),
                         help='folder with pinned stock touch firmware to strip out of uefi.own.bin')
     parser.add_argument('--no-installer', action='store_true', help='check the archives alone, before there is an installer.img')
-    parser.add_argument('--enhancement-packs', action='store_true', help='also copy both verified standalone packs')
+    parser.add_argument('--enhancement-packs', action='store_true', help='also copy the verified DirectMetal standalone pack')
     args = parser.parse_args()
     steps = args.steps or list(STEPS)
     if unknown := [step for step in steps if step not in STEPS]:
