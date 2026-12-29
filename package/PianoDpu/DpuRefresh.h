@@ -246,9 +246,10 @@ class Policy {
     unsigned hz;        // the rate wanted now
     uint64_t nextMs;    // decide again then (0: only at the next burst)
   };
-  Decision decide(uint64_t nowMs) const
+  Decision decide(uint64_t nowMs, bool steady = false) const
   {
     if (!enabled_) return {hz_, 0};
+    if (steady) return {120, 0};  // active rate of this 60/120 policy
     const uint64_t dwellEnd = lastSwitch_ + c_.dwellMs;
     if (hz_ == 120) {
       const uint64_t idleEnd = (burstSeen_ ? lastBurst_ : lastSwitch_) + c_.idleMs;

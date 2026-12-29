@@ -1924,7 +1924,7 @@ void serve()
     while (gS.owner == SliceOwner::modeCaller) IOLockSleep(gLock, &gS, THREAD_UNINT);
     uint64_t due = UINT64_MAX;
     const uint64_t now = nowMs();
-    const refresh::Policy::Decision d0 = gS.policy.decide(now);
+    const refresh::Policy::Decision d0 = gS.policy.decide(now, gS.idle.pen.steady());
     const bool autoRefresh = gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && !gPanelUnsafe && !gDisplayOff;
     const bool colorRetry = gA.nightShift && !gPccBroken && !gDisplayOff && !gAsleep && !gPanelUnsafe &&
                             !flipPresentationQuarantined();
@@ -1973,7 +1973,7 @@ void serve()
     const uint32_t gammaCalls = gS.gammaCalls, gammaWords = gS.gammaWords, gammaWorst = gS.gammaWorstMilli;
     const char *gammaWhy = gS.lastGammaWhy;
     gS.gammaLog = false;
-    const refresh::Policy::Decision d = gS.policy.decide(nowMs());
+    const refresh::Policy::Decision d = gS.policy.decide(nowMs(), gS.idle.pen.steady());
     IOLockUnlock(gLock);
 
     if (matrixLog && (calls <= 30 || !matrixOk))
@@ -2206,6 +2206,21 @@ bool pianodpu::voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
 // coordinate the shared clock and bandwidth after the panel is running.
 bool dpuSlicesFixedPanel() { return gA.fixedPanel(); }
 
+
+// PenClient.h. Reconsider both edges, including a request made during
+// an idle transaction. Never end a long front porch from this callback.
+// doIdleSwitch stages both shadows for the next frame start.
+bool dpuPenHold(bool &held, bool on)
+{
+  if (!gLock) return false;
+  IOLockLock(gLock);
+  if (gS.idle.pen.change(held, on)) {
+    gS.wake = true;
+    IOLockWakeup(gLock, &gS, false);
+  }
+  IOLockUnlock(gLock);
+  return true;
+}
 
 bool dpuSlicesWanted()
 {

@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "DpuModes.h"
+#include "penrate/PenDemand.h"
 
 namespace pianodpu {
 namespace idle {
@@ -70,10 +71,11 @@ constexpr bool valid(const Settings &s)
   return s.bits <= kBitsAll && validRate(s.idleHz) && validRate(s.darkHz) && validIdleMs(s.idleMs) && validDeepMs(s.deepMs);
 }
 
-enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting, content };
+enum class Reason : uint8_t { none, off, idle, deep, dark, frame, input, displayOn, mode, setting, content, pen };
 inline const char *reasonName(Reason r)
 {
   switch (r) {
+    case Reason::pen: return "pen";
     case Reason::off: return "off";
     case Reason::idle: return "idle";
     case Reason::deep: return "deep-idle";
@@ -92,6 +94,7 @@ inline const char *reasonName(Reason r)
 // The decision engine. Times in ms of a monotonic clock. Not thread safe: the kernel holds the slices' lock around every call.
 class Controller {
  public:
+  PenDemand pen;
   struct Decision {
     unsigned hz = kHighHz;   // the rate wanted now
     uint64_t nextMs = 0;     // decide again then (0: only at the next event)
@@ -173,6 +176,9 @@ class Controller {
         return {kHighHz, lastInput_ + s_.idleMs, Reason::input};
       return {darkHz(), 0, Reason::dark};
     }
+    // Only an armed mode can stretch. A fixed selection, even 144 Hz,
+    // has already returned above. Keep idle history intact for release.
+    if (displayOn_ && pen.steady()) return {kHighHz, 0, Reason::pen};
     const Decision st = staticDecision(nowMs);
     if (!(s_.bits & kBitContent)) return st;
     const Decision ct = contentDecision(nowMs);

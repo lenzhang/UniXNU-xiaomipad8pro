@@ -585,10 +585,13 @@ class PianoDpu : public IOService {
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(PianoDpu, IOService)
+
+#include "penrate/PenClient.h"
 
 IOService *PianoDpu::probe(IOService *provider, SInt32 *score)
 {
