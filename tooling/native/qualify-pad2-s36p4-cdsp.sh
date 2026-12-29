@@ -27,7 +27,8 @@ desk_login() {
     case "$state_rc" in
         0|3) wait_remote 30 "$aqua" ;;
         4)
-            timeout 65 /bin/bash "$login" --now --timeout 55 --uid 501 --secret "$secret" --ssh '/tmp/pssh.sh pad2' &&
+            (cd "$repo" && DESK_LOGIN_BRIGHTEN=18 timeout 120 /bin/bash "$login" --now --timeout 110 --uid 501 \
+                --device /dev/cu.usbmodemPIANOprivate:pad25 --secret "$secret" --ssh '/tmp/pssh.sh pad2') &&
                 wait_remote 30 "$aqua"
             ;;
         *)
