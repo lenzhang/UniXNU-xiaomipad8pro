@@ -21,6 +21,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k273/0004-amfi-launch-constraint-data.patch'
 XNU = None
@@ -218,7 +220,7 @@ class LaunchConstraintData(unittest.TestCase):
     def test_applies_to_the_source(self):
         if XNU is None:
             self.skipTest('no --xnu')
-        subprocess.run(['git', '-C', XNU, '--git-dir=/dev/null', 'apply', '--check', PATCH], check=True)
+        subprocess.run(['git', '-C', XNU, '--git-dir=/dev/null', 'apply', '--check', PATCH], check=True, env=GIT_ENV)
 
 
 if __name__ == '__main__':
