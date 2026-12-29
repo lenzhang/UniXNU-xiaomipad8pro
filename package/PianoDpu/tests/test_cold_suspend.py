@@ -27,9 +27,9 @@ functions = ''.join('bool ' + name + '()' + s.split('bool ' + name + '()')[1].sp
                     for name in ('panelSleep', 'panelWake'))
 readback = s[s.index('bool reread(const char *after)'):s.index('bool doSwitch(')]
 night = s[s.index('void nightShiftUpdateLocked('):s.index('IOReturn doModeSwitch(')]
-panel = g[g.index('void NativeGopDisplay::setPanelPower('):]
+panel = g[g.index('bool NativeGopDisplay::setPanelPower('):]
 panel = panel[:panel.index('\n}') + 2]
-worker = g.split('        if (fPanelPower.begin(on)) {')[1].split('            if (fPanelPower.wakeComplete)')[0]
+worker = g.split('        if (fPanelPower.begin(on)) {')[1].split('            if (fPanelPower.wakeComplete')[0]
 transition = s.split('    bool panelOk = true;')[1].split('    if (colorDirty')[0]
 colour = s.split('    if (colorDirty && gA.pcc)')[1].split('      if (nightMatrices !=')[0]
 cold = next((line for line in s.splitlines() if 'const bool coldWake = want' in line), '')

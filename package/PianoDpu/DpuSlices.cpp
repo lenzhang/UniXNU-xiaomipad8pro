@@ -76,6 +76,8 @@
 #include "DpuPcc.h"
 #include "DpuNightShift.h"
 #include "DpuPanel.h"
+#include "DpuSuspend.h"
+#include <PianoMmVotes.h>
 #include "DpuBandwidth.h"
 #include "DpuModeSwitch.h"
 #include "DpuFlipKernel.h"
@@ -87,6 +89,8 @@ using namespace pianodpu;
 using namespace pianodpu::slices;
 
 extern "C" {
+extern volatile uint32_t piano_mm_votes_owner;
+extern volatile uint32_t piano_mm_votes[PIANO_MM_WORDS];
 extern volatile int32_t piano_dpu_stage;          // PianoDpu.cpp's survey: 5 when done (B1b's steps 6..8 follow), negative when failed
 volatile int32_t piano_dpu_slices_stage = 0;      // this file's breadcrumb: the step reached, negative when it failed there
 }
@@ -429,7 +433,7 @@ bool premap()
 
 // --------------------------------------------------------------------------------------------- requests and state
 IOService *gService;
-enum class SliceOwner { idle, worker, modeCaller };
+enum class SliceOwner { idle, worker, modeCaller, platform };
 struct Shared {
   bool wake = false;
   refresh::Policy policy;
@@ -1806,6 +1810,8 @@ bool panelWake()
   return ok;
 }
 
+#include "DpuColdKernel.inc"
+
 // machdep.piano_dpu_panel (root, 0..15) and machdep.piano_dpu_panel_state (read only).
 int panelModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -1923,7 +1929,7 @@ void serve()
   uint32_t publishedMatrices = 0, publishedCorrections = 0;
   for (;;) {
     IOLockLock(gLock);
-    while (gS.owner == SliceOwner::modeCaller) IOLockSleep(gLock, &gS, THREAD_UNINT);
+    while (gS.owner == SliceOwner::platform || gS.owner == SliceOwner::modeCaller) IOLockSleep(gLock, &gS, THREAD_UNINT);
     uint64_t due = UINT64_MAX;
     const uint64_t now = nowMs();
     const refresh::Policy::Decision d0 = gS.policy.decide(now, gS.idle.pen.steady());
@@ -1953,7 +1959,7 @@ void serve()
         IOLockSleepDeadline(gLock, &gS, deadline, THREAD_UNINT);
       }
     }
-    while (gS.owner == SliceOwner::modeCaller || (gS.modeWaiters && gS.panelWant < 0 && gS.nightShiftPower < 0))
+    while (gS.owner == SliceOwner::platform || gS.owner == SliceOwner::modeCaller || (gS.modeWaiters && gS.panelWant < 0 && gS.nightShiftPower < 0))
       IOLockSleep(gLock, &gS, THREAD_UNINT);
     gS.owner = SliceOwner::worker;
     gS.wake = false;
@@ -1987,12 +1993,13 @@ void serve()
       note("pcc: gamma call %u: %u words: %s (worst deviation from scaled ramps %u/1000)", gammaCalls, gammaWords, gammaWhy, gammaWorst);
     // y12m merge (M4 + M5): the panel transition first (M5a), the colour after it (M4's Night Shift replay on a good wake, before the
     // synchronous caller is released, so the display comes back with its PCC), then the result handed to the waiting copy thread
+    const bool coldWake = want == 1 && gCold.phase == cold::Suspend::dark;
     bool panelOk = true;
     if (want >= 0 && gA.panel) {
       // Finish an eligible dark VFP change before sending sleep-in. The
       // sleeping panel keeps its timing until the synchronous wake.
       if (!want && !gA.panelEngines) idleStep();
-      panelOk = want ? panelWake() : gAsleep || (!panelSleepDecline() && panelSleep());
+      panelOk = want ? displayWake() : gAsleep || (!panelSleepDecline() && panelSleep());
     }
     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
     if (gA.nightShift) {
@@ -2000,6 +2007,19 @@ void serve()
       const bool wake = nightShiftPower == 1 || (want == 1 && panelOk);
       if ((want != 1 || panelOk) && (wake || modeSet || nightShiftDirty || colorDirty || (colorRetry && gNightShiftReplay.ready(nowMs()))))
         nightShiftUpdate(wake || modeSet, wake ? "display wake" : modeSet ? "display mode set" : "colour update");
+      if (coldWake && panelOk && (!gNightShiftVerified || gNightShiftReplay.pending)) {
+        // A newer off request deliberately suppresses replay. GOP cancels
+        // the outstanding wake under the copy lock. Keep the saved colour.
+        IOLockLock(gLock);
+        const bool blanking = gDisplayOff || gS.nightShiftPower == 0;
+        IOLockUnlock(gLock);
+        if (!blanking) {
+          panelOk = gCold.fail("colour replay failed");
+          gPanelBroken = gPanelUnsafe = true;
+          publish();
+        }
+      }
+      if (coldWake && panelOk) flipPanelEnd(false);
       if (nightMatrices != publishedMatrices) {
         gService->setProperty("piano-dpu-night-shift-matrix-calls", nightMatrices, 32);
         publishedMatrices = nightMatrices;
@@ -2253,6 +2273,7 @@ void dpuSlicesStart(IOService *dpu)
     return;
   }
   thread_deallocate(t);
+  coldInit(dpu);
   if (gA.level < 2) dpu->registerService();   // level 2 publishes the shared service in PianoDpu::start
 }
 
@@ -2263,6 +2284,11 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (!name) return false;
+  if (name->isEqualTo("IOPlatformSleepAction") || name->isEqualTo("IOPlatformWakeAction")) {
+    coldAction(name->isEqualTo("IOPlatformWakeAction"));
+    *result = kIOReturnSuccess;
+    return true;
+  }
   if ((gA.dynamicRefresh || gA.nativeRefresh) && name->isEqualTo(modes::kModeQuarantine)) {
     IOLock *lock = flipTransactionLock();
     if (!lock) {

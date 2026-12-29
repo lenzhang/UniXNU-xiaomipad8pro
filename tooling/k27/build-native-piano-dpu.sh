@@ -22,7 +22,7 @@ python3 "$D/tooling/panel/panel-tables.py" --self-test
 python3 "$D/tooling/panel/panel-tables.py" check "$D/data/panel" || { echo "Error: data/panel does not match its MANIFEST" >&2; exit 1; }
 python3 "$D/tooling/panel/panel-tables.py" header "$D/data/panel" "$G/PanelTables.h"
 # dpu_mode_switch_host exercises the runtime transaction on the register model.
-for test in "$P"/tests/*_host.cpp; do
+for test in "$P"/tests/*_host.cpp "$P"/tests/{cold-link,cold-path,sleep-scanout}.cpp; do
   name=$(basename "$test" .cpp)
   sources=("$test")
   if [ "$name" = dpu_dp_scanout_host ]; then sources+=("$P/DpuDpScanout.cpp"); fi
@@ -31,6 +31,7 @@ for test in "$P"/tests/*_host.cpp; do
     -I "$P" -I "$G" "${sources[@]}" -o "$O/host-tests/$name"
   "$O/host-tests/$name" || { echo "Error: PianoDpu $name failed" >&2; exit 1; }
 done
+python3 "$P/tests/test_cold_suspend.py" --build "$O/host-tests"
 # Bind the optional accessor only when the target IOSurface supplies a unique definition.
 IOSURFACE_CACHE_MODE=0
 if probe_input "IOSurface cache-mode accessor (KC_BASE)" "${KC_BASE:-$K27_BASE}"; then
@@ -46,6 +47,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/Dpu
   -D "PIANO_DPU_IOSURFACE_CACHE_MODE=$IOSURFACE_CACHE_MODE" --obj "${K27_OBJ:-k27-native-obj}"
 # The AHB lock and RPMh helpers come from PianoA830, a library of PianoDpu.json.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \
+  --library-prefix _Sm8750CmdDbVrm --library-prefix _Sm8750RpmhArcLevel --library-prefix _piano_mm_votes \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \
   --library-prefix _native_adreno_display_lease_current --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
   --library-prefix _adreno830_dcvs_display_bound --library-prefix _adreno830_dcvs_display_activity \

@@ -8,6 +8,7 @@
 #include "BitI2c.h"
 #include "HidDescriptors.h"
 #include "CoverPower.h"
+#include "CoverAttach.h"
 #include "HallSim.h"
 using namespace pianokeyboard;
 using event_t=uintptr_t;
@@ -65,7 +66,7 @@ struct {struct {uintptr_t va=80*4096;} page;uint32_t ctl=0;} gHall;
 #ifndef SHARED_SLOT
 struct {uint32_t intrCfg=0;} gPin[98];
 #endif
-struct {bool hall=true,hallTrace=false,hallActiveLow=true;} gArgs;
+struct {bool hall=true,hallTrace=false,hallActiveLow=true,mt=false;} gArgs;
 uintptr_t pinVa(unsigned gpio){return gpio*4096;}
 bool level(unsigned gpio){return test.gpio[gpio][1];}
 void trigger(unsigned gpio,bool high){
@@ -163,7 +164,7 @@ struct PianoKeyboard {
   bool hallChangedOnArm();
   void pollHall(uint64_t);
   void pollHall2(uint64_t){}
-  void hallOnly();
+  bool hallOnly();
   void serve();
   void acceptHall(int,uint64_t,const char*);
   void sleepPark();
@@ -182,6 +183,10 @@ struct PianoKeyboard {
     }
   }
   void backlight(int,const char*){}
+  struct {void disconnect(){}} fPointer;
+  bool fHid[2]={true,true}, fMtHid=false;   // published before the worker runs
+  bool publish(){return false;}
+  void stage(int,const char*){}
   bool sendAttachCommands(int,uint8_t,const char** = nullptr){++test.reports;return true;}
   bool sendCommand(uint8_t cmd,uint8_t,const char*){if(cmd==kCmdIndicator)++test.leds; if(cmd==kCmdKeyboardPower)++test.keepalives;return true;}
   template<class... A> void setProperty(A...){}

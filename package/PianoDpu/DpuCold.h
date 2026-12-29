@@ -614,7 +614,7 @@ struct Run {
     panel::Options o;
     o.rateHz = s.rateHz;
     o.b3First = s.b3First;
-    const panel::Replay replay = panel::sendOnCommand(io, o, true);
+    const panel::Replay replay = panel::sendOnCommand(io, o);
     r.stores += replay.stores;
     r.dcsSent += replay.sent;
     if (!replay.ok()) {

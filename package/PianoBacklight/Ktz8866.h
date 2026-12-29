@@ -317,6 +317,9 @@ class Controller {
     if (on) armed_ = true;
     displayOn_ = on;
     if (!on) {
+      // The synchronous panel blank can follow an asynchronous display
+      // notification. Its reply must describe the chips at this barrier.
+      for (auto &chip : ic_) chip.enableKnown = false;
       hbmClose();
       ambient_.invalidate();
     }
@@ -326,9 +329,12 @@ class Controller {
   // code stays); awake -> back to what the display and the lid want (the newest code first, then BL_EN). HWEN is never touched.
   void sleep(bool asleep)
   {
-    if (asleep == asleep_) return;
+    if (!asleep && !asleep_) return;
     asleep_ = asleep;
     if (asleep) {
+      // System sleep must confirm both BL_EN bits even when display blank
+      // was already acknowledged. Read both controllers in this transaction.
+      for (auto &chip : ic_) chip.enableKnown = false;
       hbmClose();
       ambient_.invalidate();
     }

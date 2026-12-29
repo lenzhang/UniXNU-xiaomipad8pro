@@ -16,7 +16,7 @@
 
 using namespace std::literals;
 using IOReturn = int;
-constexpr int kIOReturnSuccess = 0, kIOReturnIOError = -1, kIOReturnNotReady = -2, kIOReturnTimeout = -3;
+constexpr int kIOReturnSuccess = 0, kIOReturnIOError = -1, kIOReturnNotReady = -2, kIOReturnOffline = -4;
 constexpr unsigned kMmcxNomL1 = 0x140, testMmcx = 0x30010, testLdo = 0x40030;
 volatile uint32_t piano_mm_votes_owner, piano_mm_votes[PIANO_MM_WORDS];
 using boolean_t = bool;
@@ -229,7 +229,7 @@ struct NativeGopDisplay {
   IOLock *fCopyLock = &copyLock;
   gopcompose::PanelPower fPanelPower;
   IOService *dpuService(bool) { return &dpu; }
-  void setPanelPower(bool, uintptr_t, uintptr_t);
+  bool setPanelPower(bool, uintptr_t, uintptr_t);
   void copy();
 };
 
