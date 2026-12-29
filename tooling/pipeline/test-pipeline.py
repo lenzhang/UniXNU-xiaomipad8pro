@@ -796,7 +796,7 @@ class KitGateIdentity(unittest.TestCase):
         staging.mkdir(parents=True)
         rows = []
         content = b'\0' * 16 + b'piano-a830-uc-abi=6\0'
-        for name in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'):
+        for name in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libpiano_a830_compiler.dylib'):
             (bundle / name).write_bytes(content)
             (staging / name).write_bytes(content)
             dest = f'/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/Contents/MacOS/{name}'
