@@ -25,7 +25,7 @@ void PianoCdsp::stop(IOService *provider)
 void PianoCdsp::rejected(IOReturn result, bool retry)
 {
     say("suspend: acknowledgement rejected (0x%x), %s", static_cast<unsigned>(result),
-        retry ? "pending retry" : "closing PM with acknowledgement unaccepted");
+        retry ? "pending retry" : "deadline expired with acknowledgement unaccepted");
 }
 
 void PianoCdsp::expired()

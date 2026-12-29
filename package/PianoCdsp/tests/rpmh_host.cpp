@@ -231,6 +231,7 @@ struct StopClock {
     uint64_t ms = 0;
     std::function<void()> step;
     uint64_t now() const { return ms; }
+    uint64_t ticks(unsigned delay) const { return delay; }
     uint64_t deadline(unsigned delay) const { return ms + delay; }
     void sleepUntil(PianoCdspStopWait &, uint64_t deadline) {
         // Include spurious wakes. None may restart the budget.
@@ -245,7 +246,7 @@ constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 struct Service {
     unsigned &acks;
     PianoCdspPower power;
-    unsigned attempts = 0, reject = 0, expiredLogs = 0, rejectedLogs = 0, closingLogs = 0;
+    unsigned attempts = 0, reject = 0, expiredLogs = 0, rejectedLogs = 0, unacceptedLogs = 0;
     bool queued = false, closed = false;
     uint64_t at = 0;
     std::function<void()> duringAck;
@@ -267,7 +268,7 @@ struct Service {
     void rejected(int32_t result, bool retry) {
         CHECK(result == kIOReturnNoMemory && !acks);
         ++rejectedLogs;
-        if (!retry) ++closingLogs;
+        if (!retry) ++unacceptedLogs;
     }
     void fire(PianoCdspStopWait &active, StopClock &clock) {
         CHECK(!closed && queued);
@@ -303,6 +304,7 @@ struct RetryCall {
 void stopDeadlines()
 {
     constexpr auto budget = PianoCdspStopWait::budgetMs;
+    constexpr auto cleanup = budget - PianoCdspPower::retryReserveMs;
     static_assert(budget * 1000 < PianoCdspStopWait::estimateUs && PianoCdspStopWait::estimateUs <= 8000000);
     // Run every case with both an unconfirmed peak and an unconfirmed withdrawal.
     // The normal IRQ at 2.03 s must still precede the ack. Otherwise keep the
@@ -341,7 +343,7 @@ void stopDeadlines()
         CHECK(service->power.submit(budget, *service));
         service->fire(active, clock);
         CHECK(service->expiredLogs == (scenario != Normal) && !service->queued);
-        CHECK(acks == 1 && clock.ms == (scenario == Normal ? 2030 : budget));
+        CHECK(acks == 1 && clock.ms == (scenario == Normal ? 2030 : scenario == SlowWorker ? 5530 : cleanup));
         CHECK(clock.ms < 8000 && clock.ms < 30000);
         CHECK(active.active() == (scenario != Normal));
         if (scenario == Resume) {
@@ -396,37 +398,40 @@ void stopDeadlines()
 void rejectedAcks()
 {
     // Inject both after a confirmed stop and after a stalled withdrawal.
-    for (bool busy : {false, true}) for (unsigned reject : {1u, 7u, ~0u}) {
+    for (bool busy : {false, true}) for (unsigned reject : {1u, 7u, 16u, 64u, ~0u}) {
         PianoCdspStopWait active = {};
         if (busy) active.begin();
         StopClock clock;
         unsigned acks = 0;
         Service service(acks);
         service.reject = reject;
-        CHECK(service.power.submit(clock.deadline(6000), service));
+        clock.ms = 1234;
+        const auto due = clock.deadline(6000);
+        CHECK(service.power.submit(due, service));
         service.fire(active, clock);
         CHECK(!acks && !service.expiredLogs && service.rejectedLogs == 1);
-        CHECK(clock.ms == (busy ? 6000u : 0u));
-        while (service.queued && clock.ms < 31000) {
-            CHECK(!acks && service.at > clock.ms && service.at <= clock.ms + 250);
+        CHECK(clock.ms == (busy ? due - PianoCdspPower::retryReserveMs : 1234u));
+        while (service.queued && clock.ms < due) {
+            CHECK(!acks && service.at > clock.ms && service.at <= clock.ms + 250 && service.at <= due);
             service.fire(active, clock);
         }
-        if (reject != ~0u) {
-            CHECK(acks == 1 && service.attempts == reject + 1 && !service.queued);
-            CHECK(service.expiredLogs == busy && clock.ms < 8000);
+        // No kOn or close to cancel retries. Sixteen rejections recover,
+        // a longer finite burst and permanent OOM both exhaust the budget.
+        CHECK(!service.queued && !service.closed && !service.power.work && !service.power.powerDeadline);
+        if (reject <= 16) {
+            CHECK(acks == 1 && service.attempts == reject + 1 && clock.ms <= due);
+            CHECK(service.expiredLogs == busy && !service.unacceptedLogs);
         } else {
-            CHECK(!acks && !service.expiredLogs && service.queued && service.attempts > 100);
+            CHECK(!acks && !service.expiredLogs && service.attempts >= 16 && clock.ms == due);
+            CHECK(service.unacceptedLogs == 1 && service.rejectedLogs == 2);
         }
+        const auto attempts = service.attempts;
         const auto end = clock.deadline(6000);
         service.power.close(end, service);
-        while (service.queued && clock.ms <= end) service.fire(active, clock);
+        service.fire(active, clock);
         CHECK(service.closed && !service.queued && !service.power.draining.active());
+        CHECK(service.attempts == attempts);
         CHECK(!service.power.submit(end + 6000, service) && !service.queued);
-        if (reject == ~0u) {
-            CHECK(!acks && !service.expiredLogs && service.closingLogs == 1 && clock.ms == end);
-        } else {
-            CHECK(acks == 1 && !service.closingLogs);
-        }
     }
 }
 
@@ -434,7 +439,7 @@ void concurrentStopDeadlines()
 {
     // Stop before dispatch, while waiting, or inside the XNU call itself.
     // The latter two must leave closure to the next ONCE invocation.
-    for (unsigned stage : {0u, 1u, 2u, 3u}) for (unsigned reject : {0u, 1u, ~0u}) {
+    for (unsigned stage : {0u, 1u, 2u, 3u}) for (unsigned reject : {0u, 1u, 2u, ~0u}) {
         PianoCdspStopWait active = {}, running = {};
         active.begin();
         running.begin();
@@ -454,12 +459,19 @@ void concurrentStopDeadlines()
         if (stage == 1) clock.step = stop;
         if (stage == 2) service.duringAck = stop;
         service.fire(active, clock);
-        CHECK(clock.ms == 6000 && service.attempts == 1 && end);
+        CHECK(clock.ms == 6000 - PianoCdspPower::retryReserveMs && service.attempts == 1 && end);
         if (stage == 1 || stage == 2) CHECK(!service.closed && service.queued);
+        if (stage == 3 && reject == 2) {
+            // Coincident kOff and stop. PMstop must wait for attempt three.
+            service.fire(active, clock);
+            CHECK(!acks && service.attempts == 2 && service.queued && !service.closed && clock.ms < end);
+            service.fire(active, clock);
+            CHECK(acks == 1 && service.attempts == 3 && service.closed && clock.ms < end);
+        }
         while (service.queued && clock.ms <= end) service.fire(active, clock);
-        CHECK(service.closed && !service.queued && clock.ms <= end);
+        CHECK(service.closed && !service.queued && clock.ms <= end && clock.ms <= 6000);
         CHECK(acks == (reject != ~0u) && service.expiredLogs == acks);
-        CHECK(service.closingLogs == !acks);
+        CHECK(service.unacceptedLogs == !acks);
         if (acks) CHECK(clock.ms < 8000 && service.attempts == reject + 1);
         CHECK(!running.waitUntil(end, clock) && clock.ms == end);
         CHECK(active.active() && running.active());
@@ -478,11 +490,12 @@ unsigned gStopRequested;
 PianoCdspStopWait gActive, gThreadRunning;
 using Steady = std::chrono::steady_clock;
 // Spend 6.8 s in ordinary builds. PIANO_CDSP_REALTIME=1 uses unscaled
-// 6 s worker, 6 s drain and 15 s XNU waits on the same monotonic clock.
+// 5 s cleanup, 6 s drain and 15 s XNU waits on the same monotonic clock.
 const auto tick = std::chrono::microseconds(std::getenv("PIANO_CDSP_REALTIME") ? 1000 : 250);
 struct Clock {
     Steady::time_point origin = Steady::now();
     uint64_t now() const { return (Steady::now() - origin) / tick; }
+    uint64_t ticks(unsigned delay) const { return delay; }
     uint64_t deadline(unsigned delay) const { return now() + delay; }
     void sleepUntil(PianoCdspStopWait &, uint64_t at) const {
         std::this_thread::sleep_until(origin + tick * at);
@@ -562,7 +575,7 @@ void contention()
         }
     });
     accepted.wait();
-    CHECK(attempts == 2 && acceptedAt >= start + 6000 && acceptedAt < start + 8000);
+    CHECK(attempts == 2 && acceptedAt >= start + 5000 && acceptedAt <= start + 6000);
     CHECK(service->setPowerState(pianopower::kOn, nullptr) == kIOPMAckImplied);
     IOReturn result = -1;
     std::thread driver([&] { result = service->setPowerState(0, nullptr); });

@@ -133,6 +133,11 @@ PianoCdspStopWait gActive, gThreadRunning;
 
 struct StopClock {
     uint64_t now() const { return mach_absolute_time(); }
+    uint64_t ticks(unsigned ms) const {
+        uint64_t interval;
+        clock_interval_to_absolutetime_interval(ms, kMillisecondScale, &interval);
+        return interval;
+    }
     uint64_t deadline(unsigned ms) const {
         uint64_t at;
         clock_interval_to_deadline(ms, kMillisecondScale, &at);
