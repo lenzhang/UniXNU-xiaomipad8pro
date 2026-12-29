@@ -98,6 +98,9 @@ class AccessoryTests(unittest.TestCase):
         code, output = self.check(collection())
         self.assertEqual(code, 0, output)
 
+    def test_the_keep_list_names_them(self):
+        self.assertLessEqual({*ADDED}, {*(TOOLS / 'kc-keep.txt').read_text().split()})
+
     def test_each_kept_driver_is_needed(self):
         for name in ADDED:
             with self.subTest(driver=name):

@@ -174,6 +174,10 @@ is insufficient. Do not infer UAS support or filesystem success from the BOT/SCS
 personality and the scoped HID matches. The daily collection carries this stack (`PIANO_KEXT_PROFILE=usbhost-a2`); it must stay
 inert until the nub is published. USB Ethernet personalities cover specific protocols/chips, not all dongles. AppleUSBAudio is in
 this descriptor's library list since 2026-12-25, with IOAudioFamily and Apple's own AppleAudioClockLibs, and the check requires it.
+The keep list adds the drivers of accessories: Realtek RTL8153/8156 adapters (`realtek8153patcher` selects their CDC NCM
+configuration), CDC ACM serial ports, iPhones, USB cameras (the kernel half), and Magic Trackpad, Mouse and Keyboard over USB and
+Bluetooth. The matching rules of the last three are in AppleTopCaseDriverV2, a bundle without an executable. `check_accessories`
+holds one descriptor of each against the linked personalities. None of them has been plugged into the tablet yet.
 USB audio on the tablet is unproven until the 600 s playback row passes; the native internal speaker driver is not evidence for it.
 
 ## Path & Check Matrix

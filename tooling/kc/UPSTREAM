@@ -57,8 +57,12 @@ patch history are in patches/k27-tree/README.md.
   descriptor roots, and the check for unused top-level SPTM segments.
 - patches/k27-kc/0001 supplies the largest-first best-fit placement policy.
   patches/k27-kc/0002 supplies the relocation-free __const placement policy.
-- kc_prelink.py retains UniXNU-piano's codeless interface normalization,
-  originally in tooling/k27/normalize-bluetooth-codeless.py.
+- kc_prelink.py keeps every personality-only bundle whose libraries are kept,
+  as onepluspad-2pro-macos does. It began as the normalization of one such
+  bundle in tooling/k27/normalize-bluetooth-codeless.py.
+
+UPSTREAM.accessories-full-extras-1227 has the revisions of the accessory
+drivers in kc-keep.txt and of that rule.
 
 Format and ABI references
 

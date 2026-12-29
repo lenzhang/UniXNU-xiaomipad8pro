@@ -26,3 +26,11 @@ com.apple.filesystems.udf
 com.apple.filesystems.webdav
 com.apple.nke.l2tp
 com.apple.nke.pppoe
+com.apple.driver.usb.realtek8153patcher
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.driver.usb.cdc.acm
+com.apple.driver.AppleUSBTopCaseDriver
+com.apple.driver.AppleHIDKeyboard
+com.apple.driver.AppleActuatorDriver
+com.apple.driver.AppleBluetoothMultitouch
+com.apple.UVCService

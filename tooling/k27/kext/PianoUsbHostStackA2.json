@@ -6,8 +6,8 @@
     "Path A2's stack (docs/drivers/usb-host.md section 5.4): the libraries bring the collection's xHCI, host family, hub, composite,",
     "HID, mass-storage (+ the SCSI block-commands device: IOSCSIPeripheralDeviceType00, without which a stick stops at its",
     "IOSCSIPeripheralDeviceNub and no IOMedia appears), USB-Ethernet and USB-audio drivers. The kernel's IOUSBHostHIDDevice has only a",
-    "boot-keyboard personality (deferred until the IOKit daemon is up) and the generic IOHIDEventDriver personalities live in codeless",
-    "bundles this collection does not carry; stock macOS serves other HID interfaces with driver extensions, untested on this port.",
+    "boot-keyboard personality (deferred until the IOKit daemon is up); stock macOS serves other HID interfaces with driver",
+    "extensions, untested on this port. Apple's rules for the Magic accessories name vendor and product and win over these three.",
     "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
     "(the class our own HID devices use) for a USB keyboard, mouse or consumer control (Transport USB). All three matches require",
     "an ancestor of class PianoUsbHostNub. That waits for the host handoff and excludes PianoDwc3's USB-transport input devices."
