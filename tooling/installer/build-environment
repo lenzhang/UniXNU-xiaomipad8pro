@@ -25,7 +25,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path[:0] = [str(HERE), str(REPO / 'tooling/build/support'), str(REPO / 'tooling/persist/volumes')]
+sys.path[:0] = [str(REPO), str(HERE), str(REPO / 'tooling/build/support'), str(REPO / 'tooling/persist/volumes')]
 import board  # noqa: E402
 from deb_extract import extract  # noqa: E402
 import layout  # noqa: E402
@@ -614,7 +614,7 @@ def stage(work, inputs, args):
         archive = inputs / f'{name}-{VOLUMES[name]["commit"][:8]}.tar.gz'
         if archive.is_file():
             os.environ.setdefault(VOLUMES[name]['archive_env'], str(archive))
-    import apfs_vm
+    from tooling.persist.volumes import apfs_vm
     tools = apfs_vm.Tools(work.parent)
     for name in ('linux-apfs-rw', 'apfsprogs'):
         shutil.copytree(tools.source(name), work / name, ignore=shutil.ignore_patterns('.git', '.pinned'))

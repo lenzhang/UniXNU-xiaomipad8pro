@@ -95,5 +95,22 @@ class Environment(unittest.TestCase):
             BUILD['runnable'](root)
 
 
+    def test_apfs_vm_import_is_not_shadowed_by_build_inputs(self):
+        repo = BUILD['REPO']
+        code = (
+            f"import sys; sys.path[:0] = [{str(repo)!r}, {str(repo / 'tooling/installer')!r}, "
+            f"{str(repo / 'tooling/build/support')!r}, {str(repo / 'tooling/persist/volumes')!r}]; "
+            "import build_inputs; from tooling.persist.volumes import apfs_vm; "
+            "import tomllib; from pathlib import Path; "
+            f"assert Path(apfs_vm.__file__).resolve() == Path({str(repo / 'tooling/persist/volumes/apfs_vm.py')!r}).resolve(); "
+            f"assert Path(apfs_vm.LOCK).resolve() == Path({str(repo / 'tooling/persist/volumes/image-tools.lock.toml')!r}).resolve(); "
+            "lock = tomllib.loads(Path(apfs_vm.LOCK).read_text()); "
+            "assert len(lock['apfsprogs']['patches']) == 3; "
+            "assert len(lock['linux-apfs-rw']['patches']) == 2"
+        )
+        result = subprocess.run([sys.executable, '-B', '-I', '-c', code], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+
 if __name__ == '__main__':
     unittest.main()
