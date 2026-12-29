@@ -563,14 +563,19 @@ class Case(unittest.TestCase):
         load = ('import importlib.util, pathlib, sys; sys.path.insert(0, sys.argv[1]); '
                 's = importlib.util.spec_from_file_location("m", sys.argv[1] + "/" + sys.argv[2]); m = importlib.util.module_from_spec(s); '
                 's.loader.exec_module(m); print("answer", getattr(m, sys.argv[3])(pathlib.Path(sys.argv[4])))')
+        # TMPDIR can be inside a worktree. Stop Git before it discovers the enclosing checkout.
+        ceiling = str(fixture.root.resolve())
         for tool, function in (('k27_tree.py', 'find_sdk'), ('check-kext-imports.py', 'common_checkout'),
                                ('prepare-kext-sdk.py', 'private_destination')):
             with self.subTest(tool=tool):
                 checkout = fixture.root / f'checkout-{function}'
                 checkout.mkdir()
                 target = checkout / 'sdk.tar' if function == 'private_destination' else checkout
-                run = lambda: python('-c', load, k27, tool, function, target)
-                self.assertIn('answer None', run()[1])                       # no checkout: that is an answer
+                run = lambda path=target: python('-c', load, k27, tool, function, path, GIT_CEILING_DIRECTORIES=ceiling)
+                # Before git init, keep private_destination's own parent walk inside the fixture too.
+                code, text = run(target.relative_to(fixture.root))
+                self.assertEqual(code, 0, text)
+                self.assertIn('answer None', text)
                 subprocess.run(['git', 'init', '-q', checkout], env=fixture.env, check=True)
                 if function == 'private_destination':
                     self.assertIn('must be git-ignored', run()[1])
