@@ -306,6 +306,10 @@ static void testSleepPredicates()
   *back.theirs = 0;
   back.ours = back.entries - 1;
   *dp.reoExc.theirs = (*dp.reoExc.theirs + dp.reoExc.words) % (dp.reoExc.entries * dp.reoExc.words);
+  uint8_t *exception = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+  CHECK(dpTrafficPending(dp));   // a direct buffer needs no link return
+  httdetail::putBuffer(exception, dp.linkBus, kDpRbmIdleDescDev0, 0);
+  put32(exception + 28, kDpReoBufTypeLinkDesc);
   CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
   *back.theirs = back.words;   // the chip took one
   CHECK(dpTrafficPending(dp));
@@ -851,6 +855,65 @@ int main()
     *exc.theirs = 4 * exc.words;
     CHECK(dpPoll(dp, io, deliver) == 2 && got.size() == delivered);
     CHECK(dp.st.excBufRecycled == recycled + 3 && dp.st.excBufOther == other + 2 && rx.refillPosted == posted + 3);
+  }
+
+  // ---- an exception whose buffers fill two link descriptors: it waits until SW2WBM0 has room for both
+  {
+    const uint32_t idxA = 10, idxB = 11;
+    uint8_t *linkA = dp.linkVa + idxA * kDpLinkDescBytes;
+    uint8_t *linkB = dp.linkVa + idxB * kDpLinkDescBytes;
+    std::memset(linkA, 0, kDpLinkDescBytes);
+    std::memset(linkB, 0, kDpLinkDescBytes);
+    auto fillMsdu = [&](uint8_t *link, uint32_t slot, uint32_t cookie) {
+      uint8_t *info = link + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+      httdetail::putBuffer(info, rx.refillBus[cookie], kDpRbmSw1, httRefillCookie(rx, cookie));
+    };
+    for (unsigned m = 0; m < kDpMsdusPerLink; ++m) fillMsdu(linkA, m, 100 + m);
+    const uint64_t busA = dp.linkBus + idxA * kDpLinkDescBytes;
+    const uint64_t busB = dp.linkBus + idxB * kDpLinkDescBytes;
+    put32(linkA + kDpLinkNextAt + 0, uint32_t(busB));
+    put32(linkA + kDpLinkNextAt + 4, (uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12);
+    fillMsdu(linkB, 0, 106);
+
+    uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+    put32(e + 0, uint32_t(busA));
+    put32(e + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    put32(e + 28, kDpReoBufTypeLinkDesc | 2u << kDpReoPushShift | 7u << kDpReoErrShift);
+
+    // room for one of the two
+    const uint32_t excOursBefore = dp.reoExc.ours;
+    const uint32_t excEntriesBefore = dp.st.excEntries;
+    const uint32_t excLinksBefore = dp.st.excLinks;
+    const uint64_t excRetBefore = dp.exceptionLinksReturned;
+    const uint64_t excFullBefore = dp.exceptionReturnFull;
+    const uint32_t excBufBefore = dp.st.excBufRecycled;
+    const uint32_t postedBefore = rx.refillPosted;
+    dp.linkReturn.ours = dp.linkReturn.entries - 2;
+    *dp.linkReturn.theirs = 0;
+    const uint32_t retStart = dp.linkReturn.ours;
+    *dp.reoExc.theirs = ((excOursBefore + 1) % dp.reoExc.entries) * dp.reoExc.words;
+    CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == excOursBefore && dp.st.excEntries == excEntriesBefore);
+    CHECK(dp.exceptionReturnFull == excFullBefore + 1 && dp.exceptionLinksReturned == excRetBefore);
+    CHECK(dp.st.excBufRecycled == excBufBefore && rx.refillPosted == postedBefore);
+
+    // room for both
+    *dp.linkReturn.theirs = dp.linkReturn.words;
+    CHECK(dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+    CHECK(dp.reoExc.ours == (excOursBefore + 1) % dp.reoExc.entries);
+    CHECK(dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(dp.st.excLinks == excLinksBefore + 2 && dp.exceptionLinksReturned == excRetBefore + 2);
+    CHECK(dp.st.excBufRecycled == excBufBefore + 7 && rx.refillPosted == postedBefore + 7);
+    const uint8_t *cmdA = dp.linkReturn.va + retStart * dp.linkReturn.words * 4;
+    const uint8_t *cmdB = dp.linkReturn.va + ((retStart + 1) % dp.linkReturn.entries) * dp.linkReturn.words * 4;
+    CHECK(get32(cmdA + 0) == uint32_t(busA));
+    CHECK(get32(cmdA + 4) == ((uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12));
+    CHECK(get32(cmdB + 0) == uint32_t(busB));
+    CHECK(get32(cmdB + 4) == ((uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12));
+    *dp.linkReturn.theirs = 0;
   }
 
   // ---- the peer map's search entry (the second and third forms) and the first form's none
