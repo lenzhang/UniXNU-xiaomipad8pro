@@ -55,6 +55,9 @@ Approach (owner, 2026-11-12): migrate everything at once (every native kext of c
   0x549c000; since 2026-12-08 the planner starts it at 0x48fc000, the first page above the kept kexts, because main's
   0xad0000 outgrew the 0065 reference and its margin), `__KLDDATA`/`__DATA`/`__BOOTDATA` 0x58a8000-0x5b04000, `__LINKINFO`
   0x5d3c000 (`tooling/kc/kc_layout.py`).
+- smbfs, nfs and autofs (kept since 2026-12-27) bring com.apple.kext.triggers and com.apple.kec.Compression. nfs, smbfs and
+  triggers lie at 0x4920e20-0x4a54224; their code moves to gaps of dropped code (`tooling/kc/kc_move.py`). The planner reserves
+  0x20000 of growth for `__TEXT_EXEC`, so that nfs moves in the relink plan as well and the text still starts at 0x48fc000.
 - AMFI's PAGE_SHIFT_CONST slot (the k27 rebind to `_k27_amfi_page_shift`) is 0xfffffe00081d4630 in mac17j, now found by its
   target instead of a fixed address.
 - Family ABIs our kexts derive from (`tooling/k273/check-family-abi.py` 27.0.1 vma2 vs 27.3 mac17j): IOHIDDevice,
