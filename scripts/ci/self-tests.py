@@ -115,8 +115,8 @@ TEST_TIMEOUTS = {
     VIDEO_HOST_TESTS: 900,
     'package/NativeRamBlock/Test/run-tests.sh': 1500,
     'package/NativeUfs/tests/run-tests.sh': 1500,
-    # Measured standalone on 2026-12-10: 403.8 s; the shared 600 s limit expired under full-suite load.
-    'tooling/w49-ultimate-installer/tests/test_pad_install.py': 1200,
+    # Measured standalone on 2026-12-29: 505.7 s standalone, >1200 s under 12-job full-suite load; match checks.yml's 2400 s.
+    'tooling/w49-ultimate-installer/tests/test_pad_install.py': 2400,
     # Measured standalone on 2026-12-10: 467.6 s; the shared 600 s limit expired under full-suite load.
     CAMERA_HOST_TESTS: 1200,
     # 67 s standalone on the development Mac on 2026-12-10, where test-persist.py takes 118 s (708 s here): near the limit under load.

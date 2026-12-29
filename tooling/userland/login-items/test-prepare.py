@@ -33,9 +33,12 @@ class PrepareOverlay(unittest.TestCase):
         # The installed app of an earlier kit has two agents in its seal.
         archived_agents = app / 'Contents/Library/LaunchAgents'
         archived_agents.mkdir(parents=True)
+        rev = ('a0c924bea' if subprocess.run(['git', 'merge-base', '--is-ancestor', 'a0c924bea', 'HEAD'],
+                                             env=GIT_ENV, cwd=stage.D, stderr=subprocess.DEVNULL).returncode == 0
+               else '6f5d8bb68a88f37145ed5f65ef402e40719177f2')
         for name in ('osk-watch', 'passd-policy'):
             path = f'tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-{name}.plist'
-            (archived_agents / Path(path).name).write_bytes(subprocess.check_output(['git', 'show', 'a0c924bea:' + path],
+            (archived_agents / Path(path).name).write_bytes(subprocess.check_output(['git', 'show', f'{rev}:' + path],
                                                                                     env=GIT_ENV, cwd=stage.D, timeout=15))
         subprocess.run(['codesign', '--force', '--sign', '-', '-r-', app],
                        input='designated => identifier "com.unixnu.piano-monitor"\n',

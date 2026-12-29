@@ -25,8 +25,14 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 JOBS = HERE / 'startup-jobs'
-SUPERVISOR_KIT = 'a0c924bea'   # Step 3.6.94b, the installed line: three supervisors, seven more plists, two bundled agents
-VIEW_KIT = 'c08e816ea'         # the one-job-per-task layout: 34 view plists
+def _pick_kit(local, public):
+    return (local if subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', local, 'HEAD'],
+                                    env=GIT_ENV, stderr=subprocess.DEVNULL).returncode == 0
+            else public)
+
+
+SUPERVISOR_KIT = _pick_kit('a0c924bea', '6f5d8bb68a88f37145ed5f65ef402e40719177f2')   # Step 3.6.94b, the installed line
+VIEW_KIT = _pick_kit('c08e816ea', '1493f999f83c9658fda32f31fc4e73e70c8cf572')         # the one-job-per-task layout: 34 view plists
 CONFIG = 'configs/userland.toml'
 VIEW = '/private/var/ngpu/app-library'
 SYSTEM_JOB = f'{VIEW}/LaunchDaemons/com.unixnu.piano-system.plist'

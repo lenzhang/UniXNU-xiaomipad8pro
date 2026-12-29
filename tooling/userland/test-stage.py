@@ -606,7 +606,10 @@ def bundle_seal_tests(tmp):
 
 def historical_monitor_agent(name):
     """An agent an older Piano Monitor bundle carried (Step 3.6.92k and before; docs/startup-jobs.md)."""
-    return sh(['git', '-C', str(D), 'show', f'e1176c0aa:tooling/native/piano-monitor-app/LaunchAgents/{name}'], env=GIT_ENV, timeout=30,
+    rev = ('e1176c0aa' if sh(['git', '-C', str(D), 'merge-base', '--is-ancestor', 'e1176c0aa', 'HEAD'],
+                             env=GIT_ENV, stderr=subprocess.DEVNULL).returncode == 0
+           else 'db562eea9357a78ca910efbce6b253023163b22f')
+    return sh(['git', '-C', str(D), 'show', f'{rev}:tooling/native/piano-monitor-app/LaunchAgents/{name}'], env=GIT_ENV, timeout=30,
               check=True, capture_output=True).stdout
 
 

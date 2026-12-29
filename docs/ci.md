@@ -6,7 +6,7 @@ The official actions run on Node.js 24 (`checkout@v7`, `upload-artifact@v7`, `do
 
 | Workflow | When | Runner | What |
 | --- | --- | --- | --- |
-| [`checks.yml`](../.github/workflows/checks.yml) | every pull request, every push to `main`, by hand | ubuntu-24.04, macos-26 | privacy scan, pinned sources, self-tests |
+| [`checks.yml`](../.github/workflows/checks.yml) | every pull request, every push to `main`, by hand | ubuntu-24.04, macos-latest | privacy scan, pinned sources, self-tests |
 | `dependencies.yml` | monthly (1st, 05:23 UTC), by hand | ubuntu-24.04, macos-26 | pins still fetch, pins behind upstream (report), Apple OSS pins, the IPSW index, the runner's toolchain |
 | `build.yml` | by hand, or called by `release.yml` | macos-26, ubuntu-24.04 | the FD (hash and recipe), the k27 native kernel, our kexts, the [maintenance release](maintenance-release.md) |
 | `release.yml` | a pushed `v*` tag, or by hand with a tag | ubuntu-24.04 + `build.yml` | a **draft** release of our binaries, recipes, SHA-256 manifests and the install skill |
@@ -34,7 +34,7 @@ The workflow uses GitHub-hosted runners with read-only contents permission and c
 - **Pinned sources, `ubuntu-24.04`, 20 min.** `scripts/fetch-pins.py --verify` checks each source and submodule commit
   in `unixnu.lock`. The kernel build verifies the ordered baseline patch digests as it consumes them.
   [Source verifier](../scripts/fetch-pins.py) · [Lockfile](../unixnu.lock) · [Baseline pins](../tooling/repro/k27-baseline-patches.json)
-- **Host self-tests, `macos-26`, 60 min.** Homebrew installs `mtools` for FAT images, `llvm` for the freestanding selector
+- **Host self-tests, `macos-latest`, 90 min.** Homebrew installs `mtools` for FAT images, `llvm` for the freestanding selector
   build, and `ffmpeg` for the video host tests. The runner discovers tracked Python, shell and C/C++ host tests under
   `package/`, `tooling/`, `firmware/` and `scripts/`. It gives each command up to 1,500 seconds, an empty `HOME`, and an
   environment filtered of `PIANO_*`, `TURNIP_*`, `K27_*`, `K273_*` and `KC_*` variables. The log ends with up to ten slowest commands,

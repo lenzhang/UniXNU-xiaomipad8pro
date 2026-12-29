@@ -24,9 +24,16 @@ def build(text):
     return env['build']()
 
 
+def baseline_rev():
+    local = '70e96a37481e80142f6baa26d2529f3dd6167c09'
+    public = '3f36eecb2e04097f5576a1ce4fe41efefd507bd1'
+    r = subprocess.run(['git', 'merge-base', '--is-ancestor', local, 'HEAD'], cwd=root, env=GIT_ENV, stderr=subprocess.DEVNULL)
+    return local if r.returncode == 0 else public
+
+
 class Profile(unittest.TestCase):
     def test_mask(self):
-        before = build(subprocess.check_output(['git', 'show', '70e96a37481e80142f6baa26d2529f3dd6167c09:' + builder],
+        before = build(subprocess.check_output(['git', 'show', f'{baseline_rev()}:' + builder],
                                                cwd=root, text=True, env=GIT_ENV))
         after = build((root / builder).read_text())
         for a in (before, after):

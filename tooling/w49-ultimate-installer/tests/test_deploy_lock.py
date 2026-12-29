@@ -25,7 +25,7 @@ def digest(data):
 
 class DeployLockTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.stage = self.root / 'userland'
@@ -37,7 +37,7 @@ class DeployLockTests(unittest.TestCase):
         self.live.write_bytes(b'previous bytes')
         self.rel = 'files/unit/piano-test'
         owner = pwd.getpwuid(os.getuid()).pw_name
-        group = grp.getgrgid(os.getgid()).gr_name
+        group = grp.getgrgid(self.live.stat().st_gid).gr_name
         old_manifest = b'# boot-time manifest\n'
         new_manifest = b'# merged manifest\n'
         staged_install = '\n'.join((

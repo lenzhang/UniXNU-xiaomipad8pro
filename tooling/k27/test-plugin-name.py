@@ -29,8 +29,11 @@ abi_check = load('check_gpu_abi_match', HERE / 'check-gpu-abi-match.py')
 
 
 def abi5_header():
+    local, public = '8be477768', '0f3b3b417e489728cc3886bc46320d2cda191dd2'
+    rev = local if subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', local, 'HEAD'],
+                                  env=GIT_ENV, stderr=subprocess.DEVNULL).returncode == 0 else public
     return subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                    '8be477768:package/PianoA830/adreno830/NativeAdrenoABI.h'], env=GIT_ENV, text=True)
+                                    f'{rev}:package/PianoA830/adreno830/NativeAdrenoABI.h'], env=GIT_ENV, text=True)
 
 
 def kc_fixture(path, abi, name, plugin_class='NativeAdrenoMetalDevice', macho=False):

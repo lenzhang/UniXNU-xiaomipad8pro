@@ -18,7 +18,11 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-BARS = '0ee61e88c88d2d99decca9da04de58f524f3fe61'
+LOCAL_BARS = '0ee61e88c88d2d99decca9da04de58f524f3fe61'
+PUBLIC_BARS = 'd2da9e338944b78c91114a41287fa61407efdc9d'
+BARS = (LOCAL_BARS if subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', LOCAL_BARS, 'HEAD'],
+                                     env=GIT_ENV, stderr=subprocess.DEVNULL).returncode == 0
+        else PUBLIC_BARS)
 CURRENT = ROOT / 'firmware/patches'
 DRIVER = Path('DarwinBootPkg/Driver')
 MU = Path('Silicon/Silicium/SiliciumPkg')

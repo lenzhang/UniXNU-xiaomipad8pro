@@ -61,6 +61,12 @@ def setUpModule():
     unittest.addModuleCleanup(environment.stop)
 
 
+def pick_rev(local, public):
+    r = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', local, 'HEAD'],
+                       env=GIT_ENV, stderr=subprocess.DEVNULL)
+    return local if r.returncode == 0 else public
+
+
 class Freshness(unittest.TestCase):
     def test_classifies_every_carried_unit(self):
         sources = {'a': ['x.c'], 'b': ['y.c'], 'c': ['z.c'], 'd': ['w.c']}
@@ -88,7 +94,7 @@ class Freshness(unittest.TestCase):
     def test_merge_141_and_piano_top_are_stale_against_the_step_3_6_15_freeze(self):
         # The carried Step 3.6.15 bytes predate Merge #141 (PianoMicNS Fluence bypass) and ae9e917ed (piano-top's
         # 4096-byte CPU state buffer): the gate must name both.
-        freeze = '548937010ff148e0d0a4838e2ccc1e1ec74e349d'
+        freeze = pick_rev('548937010ff148e0d0a4838e2ccc1e1ec74e349d', '22847ceca944eecac57267b1c8382bbd20c497ac')
         sources = G['unit_sources'](REPO / 'configs/userland.toml')
         self.assertIn('package/PianoMicNS/PianoMicNS.c', G['changed_paths'](freeze, sources['audio-pianomicns']))
         self.assertEqual(G['changed_paths'](freeze, sources['piano-top']), ['tooling/native/piano-top/piano-top.c'])
@@ -414,7 +420,8 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][23], 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934')
         # DIRECT_SOURCE_23 is the Merge #154 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_23'], '4aacb16e59601ab27369d472a4bd1ba37bd69b54')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_23'], 'HEAD'], env=GIT_ENV)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor',
+                                 pick_rev(G['DIRECT_SOURCE_23'], '2f9164fde532983644386580b219439db15c0c94'), 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_24_needs_pinned_producers(self):
@@ -439,7 +446,8 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][24], '73d197f390ffbf3562f0b434d4e0f1bdd521f06ba866024283aed3415e4f658b')
         # DIRECT_SOURCE_24 is the Merge #158 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_24'], '0d747e02438c22232c37167b331817caed6bcc05')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_24'], 'HEAD'], env=GIT_ENV)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor',
+                                 pick_rev(G['DIRECT_SOURCE_24'], '68b054122147136aff455808ce0fed233e70546a'), 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_25_needs_pinned_producers(self):
@@ -464,7 +472,8 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][25], 'b70037ad452030078d937f974b178d9928739d70279d3987fe6dc845463ec7dc')
         # DIRECT_SOURCE_25 is the Merge #168 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_25'], '3e1b9ff2b56babf81f1d4e7292958c587e002f62')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_25'], 'HEAD'], env=GIT_ENV)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor',
+                                 pick_rev(G['DIRECT_SOURCE_25'], '560d5f3c4f272ec41f6b35834a439ea26063e3ea'), 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_25_takes_the_installed_step_3_6_23_not_step_3_6_24(self):
@@ -529,7 +538,8 @@ class Options(unittest.TestCase):
                       source)
         self.assertIn("    if 19 <= args.step < NO_VULKAN_STEP:\n        pure = out / 'metal/pure-direct' / BUNDLE", source)
         self.assertIn("provenance['turnip'] = {'icd': None, 'no_vulkan_step': NO_VULKAN_STEP}", source)
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_37'], 'HEAD'], env=GIT_ENV)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor',
+                                 pick_rev(G['DIRECT_SOURCE_37'], '319ec8dfa2d4bd8a702cfa46103a96ce822a40a8'), 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_38_is_pad1s_reroll_over_its_installed_step_37(self):
@@ -1026,7 +1036,8 @@ class Options(unittest.TestCase):
             'pure-direct': 'a674c3153fb2f5ffd35813efc47199c9e51c0a1b8a3953a423fd2d9bce87ddee'})
         self.assertEqual(G['DIRECT_DYLIBS'][26], '7a8dcbf30ade8711655badd621a4eca2067e94eb62cb1c5a37c5f12ff2910ddf')
         self.assertEqual(G['DIRECT_SOURCE_26'], '556ad9a3e91b1f0a95ee72b9e20c8af812057c03')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_26'], 'HEAD'], env=GIT_ENV)
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor',
+                                 pick_rev(G['DIRECT_SOURCE_26'], '2fc9192529499d220d5f9def5f4ff65ed0e8a976'), 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
         self.assertIn("26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,\n                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,\n"
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"

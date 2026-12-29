@@ -50,7 +50,7 @@ jobs:
 
   self-tests:
     name: self-tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
