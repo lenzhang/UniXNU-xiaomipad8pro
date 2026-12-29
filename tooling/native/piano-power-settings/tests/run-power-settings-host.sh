@@ -399,8 +399,10 @@ echo 0 > "$BLF"; client bootflag-set 7 > /dev/null || fail 'once-ubuntu refused'
 [ "$(bval)" = 8 ] || fail 'default-ubuntu: the byte'; echo 0 > "$BLF"; client bootflag-set 3 > /dev/null || fail 'once-clear refused'
 [ "$(bval)" = 3 ] || fail 'once-clear: the byte'; echo 0 > "$BLF"; client bootflag-set 6 > /dev/null || fail 'reset refused'
 [ "$(bval)" = 6 ] || fail 'reset: the byte'
-echo '  ok    the byte is ours and piano-bootflag-write=1: every request 1..8 reaches it (once, clear, default, reset)'
-# 9/10 reserved with the reserved note, the byte untouched; anything outside 1..10 refused
+echo 0 > "$BLF"; client bootflag-set 11 > /dev/null || fail 'once-maint refused'
+[ "$(bval)" = 11 ] || fail 'once-maint: the byte'
+echo '  ok    the byte is ours and piano-bootflag-write=1: every request 1..8 and 11 reaches it (once, clear, default, reset, maint)'
+# 9/10 reserved with the reserved note, the byte untouched; anything outside 1..8, 11 refused
 before=$(cat "$BLF")
 for r in 9 10; do
   res=$(client bootflag-set $r || true)
@@ -411,14 +413,14 @@ done
 logged 'reserved for the Windows tile' || fail 'no log line for a reserved request'
 echo '  ok    9 and 10 (once-/default-Windows) refused with the reserved note, the byte untouched'
 before=$(cat "$BLF")
-for bad in 'bootflag-set' 'bootflag-set junk' 'bootflag-set 0' 'bootflag-set 11' 'bootflag-set -1' 'bootflag-set 1x'; do
+for bad in 'bootflag-set' 'bootflag-set junk' 'bootflag-set 0' 'bootflag-set 12' 'bootflag-set -1' 'bootflag-set 1x'; do
   # shellcheck disable=SC2086
   res=$(client $bad || true)
   printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "accepted: $bad"; }
   printf '%s\n' "$res" | grep -q '^error=.' || fail "no error text: $bad"
 done
 [ "$(cat "$BLF")" = "$before" ] || fail 'a refused request changed the byte'
-echo '  ok    no request, a non-number, 0, 11, -1 and a trailing-junk number all refused; the byte untouched'
+echo '  ok    no request, a non-number, 0, 12, -1 and a trailing-junk number all refused; the byte untouched'
 # the kext refuses every write when piano-bootflag-write=1 is not set: the exact hint
 echo 0 > "$BLF"; echo 0 > "$BWR"
 res=$(client bootflag-set 1 || true)
@@ -470,8 +472,8 @@ wait_for 'on without PianoPower: logged, waits' logged 'ChargeLimit = on, but Pi
 n=$(chcalls)
 printf '0 80 75 3\n' > "$CH"   # PianoPower appears (the kext's boot default: limit off, rev 3)
 wait_for 'PianoPower appears: the retry sends the transaction once (rev 3, the stub stores revision+1)' \
-  bash -c "[ \"\$(cat $CH)\" = '1 80 75 4' ]"
-[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=0 inhibit=0 rev=3' "$CHC" || { cat "$CHC"; fail 'the on transaction'; }
+  bash -c "[ \"\$(cat $CH)\" = '1 80 75 1 4' ]"
+[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=1 inhibit=0 rev=3' "$CHC" || { cat "$CHC"; fail 'the on transaction'; }
 [ "$(/usr/libexec/PlistBuddy -c 'Print :ChargeLimit' "$PL")" = on ] || fail 'on: the plist value'
 logged 'retry: ChargeLimit = on: PianoCharge enabled 0 -> 1 (stop 80, resume 75, rev 3)' || fail 'no change line for on'
 sleep 0.6
@@ -479,16 +481,21 @@ sleep 0.6
 client set LidCloseOnBattery displayOff > /dev/null || fail 'set another key'
 sleep 0.5
 [ "$(chcalls)" = $((n + 1)) ] || fail 'another setting re-sent the charge transaction although PianoPower agreed'
-echo '  ok    on: one transaction (enabled=1 stop=80 resume=75 mode=0 inhibit=0), idempotent afterwards'
+echo '  ok    on: one transaction (enabled=1 stop=80 resume=75 mode=1 inhibit=0), idempotent afterwards'
 client set ChargeLimit off > /dev/null || fail 'set ChargeLimit off'
-wait_for 'off: the enabled=0 transaction once' bash -c "[ \"\$(cat $CH)\" = '0 80 75 5' ]"
-[ "$(chcalls)" = $((n + 2)) ] && grep -qxF 'enabled=0 stop=80 resume=75 mode=0 inhibit=0 rev=4' "$CHC" || { cat "$CHC"; fail 'the off transaction'; }
-echo '  ok    off: enabled=0 with the same full configuration (the thresholds stay usable), revision bumped'
+wait_for 'off: the enabled=0 transaction once' bash -c "[ \"\$(cat $CH)\" = '0 80 75 1 5' ]"
+[ "$(chcalls)" = $((n + 2)) ] && grep -qxF 'enabled=0 stop=80 resume=75 mode=1 inhibit=0 rev=4' "$CHC" || { cat "$CHC"; fail 'the off transaction'; }
+echo '  ok    off: enabled=0 with the same full configuration (mode=1 preserved), revision bumped'
+# stuck mode=0 repairs to mode=1 even when ChargeLimit is off
+printf '0 80 75 0 6\n' > "$CH"; n=$(chcalls)
+client set LidCloseOnBattery sleep > /dev/null || fail 'trigger apply for mode=0 repair'
+wait_for 'stuck mode=0 repaired to mode=1 with off' bash -c "[ \"\$(cat $CH)\" = '0 80 75 1 7' ]"
+[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=0 stop=80 resume=75 mode=1 inhibit=0 rev=6' "$CHC" || { cat "$CHC"; fail 'mode=0 repair transaction'; }
 # a kext boot default with other thresholds still matches off: no transaction for it
-printf '0 55 50 6\n' > "$CH"; n=$(chcalls); sleep 0.6
+printf '0 55 50 8\n' > "$CH"; n=$(chcalls); sleep 0.6
 [ "$(chcalls)" = "$n" ] || fail 'a boot default with other thresholds cost a transaction for off'
 PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check9" || { cat "$out/check9"; fail '--check: off against a foreign boot default'; }
-grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=55 resume=50 rev=6 wants off' "$out/check9" || { cat "$out/check9"; fail '--check: the chargelimit state line'; }
+grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=55 resume=50 rev=8 wants off' "$out/check9" || { cat "$out/check9"; fail '--check: the chargelimit state line'; }
 echo '  ok    off matches enabled=0 whatever the thresholds are (a boot default never costs a transaction)'
 # the kext loses the limit (a PianoPower reload or reboot) while the choice is on: --check says MISMATCH, a new daemon re-applies
 client set ChargeLimit on > /dev/null || fail 'set on again'
@@ -496,21 +503,21 @@ client set ChargeLimit on > /dev/null || fail 'set on again'
 # foreign boot default first, then it is quiet (PianoPower agreed), so nothing rewrites the file while
 # --check runs. Without this the daemon's own transaction (the revision bump) can land after the
 # overwrite below and --check sees the state it already applied: a race, not a --check bug.
-wait_for 'the on choice is re-applied against the boot default rev 6' \
-  bash -c "[ \"\$(cat $CH)\" = '1 80 75 7' ]"
+wait_for 'the on choice is re-applied against the boot default rev 8' \
+  bash -c "[ \"\$(cat $CH)\" = '1 80 75 1 9' ]"
 sleep 0.6
-printf '0 80 75 9\n' > "$CH"   # the kext back at its boot default, rev 9
+printf '0 80 75 1 11\n' > "$CH"   # the kext back at its boot default, rev 11
 if PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check10"; then fail '--check passed with the kext off and the choice on'; fi
-grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=80 resume=75 rev=9 wants on MISMATCH' "$out/check10" || { cat "$out/check10"; fail '--check: no charge MISMATCH'; }
+grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=80 resume=75 rev=11 wants on MISMATCH' "$out/check10" || { cat "$out/check10"; fail '--check: no charge MISMATCH'; }
 stop_daemon "$L10"
 wait_for 'the L10 daemon is gone' bash -c "! launchctl print gui/$UID_/$L10 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L10 > /dev/null 2>&1"
 : > "$LOG"; n=$(chcalls)
 L11=com.unixnu.test.pps11.$$
 start_daemon "$L11" "$SERVICE.cl2" 80 "$out/pmset"
 SERVICE=$SERVICE.cl2
-wait_for 'a new daemon (a boot): the start apply sends the transaction against rev 9' bash -c "[ \"\$(cat $CH)\" = '1 80 75 10' ]"
-[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=0 inhibit=0 rev=9' "$CHC" || { cat "$CHC"; fail 'the boot transaction'; }
-logged 'start: ChargeLimit = on: PianoCharge enabled 0 -> 1 (stop 80, resume 75, rev 9)' || fail 'no start line'
+wait_for 'a new daemon (a boot): the start apply sends the transaction against rev 11' bash -c "[ \"\$(cat $CH)\" = '1 80 75 1 12' ]"
+[ "$(chcalls)" = $((n + 1)) ] && grep -qxF 'enabled=1 stop=80 resume=75 mode=1 inhibit=0 rev=11' "$CHC" || { cat "$CHC"; fail 'the boot transaction'; }
+logged 'start: ChargeLimit = on: PianoCharge enabled 0 -> 1 (stop 80, resume 75, rev 11)' || fail 'no start line'
 sleep 0.6
 [ "$(chcalls)" = $((n + 1)) ] || fail 'the new daemon kept writing after PianoPower agreed'
 echo '  ok    a boot with the kext back at its default: the choice is applied once at start, then quiet'

@@ -69,20 +69,30 @@ int main(void)
   CHECK(ps_backlight_decide(PS_AUTO_ON, -1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, -1) == PS_BL_UNAVAILABLE);
   CHECK(!strcmp(PS_BACKLIGHT_AUTO, "piano-backlight-auto") && !strcmp(PS_BACKLIGHT_REQUESTED, "piano-backlight-auto-requested") &&
         !strcmp(PS_BACKLIGHT_CLASS, "AppleARMBacklight"));
-  // PianoPower's charge limit: off matches the limit off (whatever the thresholds: no transaction for a boot default), on matches the
-  // exact 80/75 hold, an unknown state only "off" can accept; the transaction always carries the full usable configuration
+  // PianoPower's charge limit: off matches the limit off (whatever the thresholds: no transaction for a boot default, except stuck
+  // mode == 0 which repairs to 1), on matches the exact 80/75 hold with mode != 0, an unknown state only "off" can accept; the
+  // transaction keeps a healthy mode >= 1 or defaults to PS_CHARGE_MODE (1, matching PianoPower's boot default gArgs.hv = 1).
   {
     CHECK(!strcmp(PS_CHARGE_CLASS, "PianoPower") && !strcmp(PS_CHARGE_DICT, "PianoCharge") && PS_CHARGE_STOP == 80 && PS_CHARGE_RESUME == 75 &&
-          PS_CHARGE_MODE == 0 && PS_CHARGE_INHIBIT == 0);
-    const struct ps_charge_state off = {0, 80, 75, 4}, hold = {1, 80, 75, 5}, other = {1, 90, 85, 6}, lost = {-1, -1, -1, -1};
-    CHECK(ps_charge_decide(PS_CHG_OFF, &off) == PS_CHG_NONE && ps_charge_decide(PS_CHG_OFF, &hold) == PS_CHG_TX_OFF);
-    CHECK(ps_charge_decide(PS_CHG_OFF, &other) == PS_CHG_TX_OFF && ps_charge_decide(PS_CHG_OFF, &lost) == PS_CHG_NONE);
-    CHECK(ps_charge_decide(PS_CHG_ON, &hold) == PS_CHG_NONE && ps_charge_decide(PS_CHG_ON, &off) == PS_CHG_TX_ON &&
+          PS_CHARGE_MODE == 1 && PS_CHARGE_INHIBIT == 0);
+    const struct ps_charge_state off = {0, 80, 75, -1, 4}, off_ok = {0, 80, 75, 1, 4}, off_m0 = {0, 80, 75, 0, 4};
+    const struct ps_charge_state hold = {1, 80, 75, 1, 5}, hold_legacy = {1, 80, 75, -1, 5}, hold_m0 = {1, 80, 75, 0, 5};
+    const struct ps_charge_state hold_m2 = {1, 80, 75, 2, 5}, other = {1, 90, 85, 2, 6}, lost = {-1, -1, -1, -1, -1};
+    CHECK(ps_charge_decide(PS_CHG_OFF, &off) == PS_CHG_NONE && ps_charge_decide(PS_CHG_OFF, &off_ok) == PS_CHG_NONE);
+    CHECK(ps_charge_decide(PS_CHG_OFF, &off_m0) == PS_CHG_TX_OFF);
+    CHECK(ps_charge_decide(PS_CHG_OFF, &hold) == PS_CHG_TX_OFF && ps_charge_decide(PS_CHG_OFF, &other) == PS_CHG_TX_OFF);
+    CHECK(ps_charge_decide(PS_CHG_OFF, &lost) == PS_CHG_NONE);
+    CHECK(ps_charge_decide(PS_CHG_ON, &hold) == PS_CHG_NONE && ps_charge_decide(PS_CHG_ON, &hold_legacy) == PS_CHG_NONE &&
+          ps_charge_decide(PS_CHG_ON, &hold_m2) == PS_CHG_NONE);
+    CHECK(ps_charge_decide(PS_CHG_ON, &hold_m0) == PS_CHG_TX_ON && ps_charge_decide(PS_CHG_ON, &off) == PS_CHG_TX_ON &&
           ps_charge_decide(PS_CHG_ON, &other) == PS_CHG_TX_ON && ps_charge_decide(PS_CHG_ON, &lost) == PS_CHG_UNAVAILABLE);
     struct ps_charge_tx t;
-    CHECK(ps_charge_tx_build(1, 7, &t) == 0 && t.enabled == 1 && t.stop == 80 && t.resume == 75 && t.mode == 0 && t.inhibit == 0 &&
+    CHECK(ps_charge_tx_build(1, 7, &t) == 0 && t.enabled == 1 && t.stop == 80 && t.resume == 75 && t.mode == 1 && t.inhibit == 0 &&
           t.revision == 7);
-    CHECK(ps_charge_tx_build(0, 7, &t) == 0 && t.enabled == 0 && t.stop == 80 && t.resume == 75 && t.revision == 7);
+    CHECK(ps_charge_tx_build(0, 7, &t) == 0 && t.enabled == 0 && t.stop == 80 && t.resume == 75 && t.mode == 1 && t.revision == 7);
+    CHECK(ps_charge_tx_build_mode(1, 2, 7, &t) == 0 && t.mode == 2);
+    CHECK(ps_charge_tx_build_mode(0, 0, 7, &t) == 0 && t.mode == 1);
+    CHECK(ps_charge_tx_build_mode(1, -1, 7, &t) == 0 && t.mode == 1);
     CHECK(ps_charge_tx_build(1, 0xffffffffu, &t) == -1);   // the revision the kext could not hold
   }
   // the sysctls: battery says "sleeps" with 1, the key says "display off" with 1; the defaults 1, 1
@@ -139,16 +149,18 @@ int main(void)
           ps_bootflag_parse("10") == 10 && ps_bootflag_parse(" 7 ") == 7 && ps_bootflag_parse("3\n") == 3);
     CHECK(ps_bootflag_parse("0") == 0 && ps_bootflag_parse("") == -1 && ps_bootflag_parse("  ") == -1 && ps_bootflag_parse(NULL) == -1 &&
           ps_bootflag_parse("x") == -1 && ps_bootflag_parse("1x") == -1 && ps_bootflag_parse("-5") == -1 && ps_bootflag_parse("1.5") == -1);
-    // the requests are bootflag.h's: 1..8 valid, 9/10 (once-/default-Windows) reserved, everything else refused
-    CHECK(PS_BF_REQ_ONCE_ANDROID == 1 && PS_BF_REQ_DEFAULT_UBUNTU == 8 && PS_BF_REQ_LAST == 10 &&
+    // the requests are bootflag.h's: 1..8 and 11 valid, 9/10 (once-/default-Windows) reserved, everything else refused
+    CHECK(PS_BF_REQ_ONCE_ANDROID == 1 && PS_BF_REQ_DEFAULT_UBUNTU == 8 && PS_BF_REQ_ONCE_MAINT == 11 && PS_BF_REQ_LAST == 11 &&
           !strcmp(PS_BF_SYSCTL, "machdep.piano_bootflag"));
     for (int r = 1; r <= 8; ++r) CHECK(ps_bootflag_request_check(r) == PS_BF_OK);
+    CHECK(ps_bootflag_request_check(11) == PS_BF_OK);
     CHECK(ps_bootflag_request_check(9) == PS_BF_RESERVED && ps_bootflag_request_check(10) == PS_BF_RESERVED);
-    CHECK(ps_bootflag_request_check(0) == PS_BF_BAD_REQUEST && ps_bootflag_request_check(11) == PS_BF_BAD_REQUEST &&
+    CHECK(ps_bootflag_request_check(0) == PS_BF_BAD_REQUEST && ps_bootflag_request_check(12) == PS_BF_BAD_REQUEST &&
           ps_bootflag_request_check(-1) == PS_BF_BAD_REQUEST && ps_bootflag_request_check(1000000) == PS_BF_BAD_REQUEST);
     CHECK(*ps_bootflag_status_text(PS_BF_OK) == 0);
     for (int s = PS_BF_RESERVED; s <= PS_BF_READ_FAILED; ++s) CHECK(*ps_bootflag_status_text((enum ps_bootflag_status)s));
     CHECK(strstr(ps_bootflag_status_text(PS_BF_RESERVED), "Windows") && strstr(ps_bootflag_status_text(PS_BF_RESERVED), "reserved") &&
+          strstr(ps_bootflag_status_text(PS_BF_BAD_REQUEST), "11") &&
           strstr(ps_bootflag_status_text(PS_BF_WRITE_REFUSED), "piano-bootflag-write"));
     // a boot-flag-set request the daemon refuses before it touches the sysctl
     struct ps_request bfr;
@@ -156,6 +168,7 @@ int main(void)
     CHECK(ps_request_parse("bootflag", "junk", "junk", &bfr) == PS_REQ_OK && bfr.op == PS_OP_BF_GET);
     CHECK(ps_request_parse("bootflag-set", NULL, "4", &bfr) == PS_REQ_OK && bfr.op == PS_OP_BF_SET && bfr.value == 4);
     CHECK(ps_request_parse("bootflag-set", NULL, "8", &bfr) == PS_REQ_OK && bfr.value == 8);
+    CHECK(ps_request_parse("bootflag-set", NULL, "11", &bfr) == PS_REQ_OK && bfr.value == 11);
     CHECK(ps_request_parse("bootflag-set", NULL, "9", &bfr) == PS_REQ_OK && bfr.value == 9);   // parse ok; the daemon calls it reserved
     CHECK(ps_request_parse("bootflag-set", NULL, "junk", &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("restart", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_RESTART);
@@ -163,9 +176,15 @@ int main(void)
     CHECK(ps_request_parse("update", NULL, NULL, &bfr) == PS_REQ_OK && bfr.op == PS_OP_UPDATE);
     CHECK(ps_request_parse("bootflag-set", NULL, NULL, &bfr) == PS_REQ_BAD_VALUE);
     CHECK(ps_request_parse("bootflag-set", NULL, "1x", &bfr) == PS_REQ_BAD_VALUE);
-    // the raw byte decodes into what starts next: bootflag.h's baseline, v2 family, the v1 family still honoured, and foreign bytes
+    // the raw byte decodes into what starts next: bootflag.h's baseline, v2 family, 0xB0 maint, the v1 family still honoured, and foreign bytes
     int once, def;
     CHECK(ps_bootflag_decode(0x00, &once, &def) == 0 && once == -1 && def == PS_BF_T_MACOS);   // baseline: nothing pending, default macOS
+    CHECK(ps_bootflag_decode(0xB0, &once, &def) == 0 && once == PS_BF_T_MAINT && def == PS_BF_T_MACOS);
+    CHECK(ps_bootflag_decode(0xB4, &once, &def) == 0 && once == PS_BF_T_MAINT && def == PS_BF_T_ANDROID);
+    CHECK(ps_bootflag_decode(0xB8, &once, &def) == 0 && once == PS_BF_T_MAINT && def == PS_BF_T_UBUNTU);
+    CHECK(ps_bootflag_decode(0xBC, &once, &def) == 0 && once == PS_BF_T_MAINT && def == PS_BF_T_MACOS);
+    CHECK(ps_bootflag_decode(0xB1, &once, &def) == -1 && ps_bootflag_decode(0xB2, &once, &def) == -1 &&
+          ps_bootflag_decode(0xB3, &once, &def) == -1 && ps_bootflag_decode(0xB5, &once, &def) == -1);
     CHECK(ps_bootflag_decode(0xE1, &once, &def) == 0 && once == PS_BF_T_ANDROID && def == PS_BF_T_MACOS);   // once Android, default macOS
     CHECK(ps_bootflag_decode(0xE4, &once, &def) == 0 && once == -1 && def == PS_BF_T_ANDROID);              // default Android, no once
     CHECK(ps_bootflag_decode(0xEA, &once, &def) == 0 && once == PS_BF_T_MACOS && def == PS_BF_T_UBUNTU);    // once macOS, default Ubuntu

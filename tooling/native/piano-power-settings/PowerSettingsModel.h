@@ -134,41 +134,49 @@ static inline int ps_peer_allowed(uid_t euid, int is_admin) { return euid == 0 |
 // The daemon issues PianoPower's ONE versioned 6-key setProperties transaction (PianoPower.cpp: ChargeLimitEnabled, ChargeLimitStop,
 // ChargeLimitResume, ChargeMode, ChargeTestInhibitSeconds, ChargeConfigRevision; the kext validates, applies on its worker and bumps
 // the revision itself, so the transaction carries the revision read just before). ChargeMode 0 (the 5 V contract) and an inhibit of
-// 0 seconds: the limit changes nothing else.
+// 0 seconds: the limit changes nothing else. ChargeMode 1 keeps the high-voltage PD contract (matching PianoPower's boot default
+// gArgs.hv = 1) so setting or clearing the charge limit never drops a 9V/PD charger to 5V.
 #define PS_CHARGE_CLASS "PianoPower"
 #define PS_CHARGE_DICT "PianoCharge"          // the PianoPower registry dictionary that publishes the state
 #define PS_CHARGE_STOP 80u
 #define PS_CHARGE_RESUME 75u
-#define PS_CHARGE_MODE 0u
+#define PS_CHARGE_MODE 1u
 #define PS_CHARGE_INHIBIT 0u
 
-// What PianoPower holds now (its PianoCharge dictionary's HealthEnabled, HealthStop, HealthResume, ConfigRevision; -1 = unknown:
-// no PianoPower, or a dictionary without the numbers).
-struct ps_charge_state { int enabled, stop, resume, revision; };
+// What PianoPower holds now (its PianoCharge dictionary's HealthEnabled, HealthStop, HealthResume, optional Mode, ConfigRevision;
+// -1 = unknown: no PianoPower, or a dictionary/file without the number).
+struct ps_charge_state { int enabled, stop, resume, mode, revision; };
 
 // What is still to do for the ChargeLimit choice against the published state. off matches enabled == 0 whatever the thresholds are
-// (the kext keeps 80/75 with the limit off, and a boot default must not cost a transaction); on matches the exact hold.
+// (the kext keeps 80/75 with the limit off, and a boot default must not cost a transaction), except a stuck mode == 0 which repairs to 1;
+// on matches the exact hold with mode != 0.
 enum ps_charge_action { PS_CHG_NONE, PS_CHG_TX_ON, PS_CHG_TX_OFF, PS_CHG_UNAVAILABLE };
 static inline enum ps_charge_action ps_charge_decide(int value, const struct ps_charge_state *cur)
 {
   if (cur->enabled < 0) return value == PS_CHG_OFF ? PS_CHG_NONE : PS_CHG_UNAVAILABLE;
-  if (value == PS_CHG_OFF) return cur->enabled != 0 ? PS_CHG_TX_OFF : PS_CHG_NONE;
-  return cur->enabled == 1 && cur->stop == (int)PS_CHARGE_STOP && cur->resume == (int)PS_CHARGE_RESUME ? PS_CHG_NONE : PS_CHG_TX_ON;
+  if (value == PS_CHG_OFF) return (cur->enabled != 0 || cur->mode == 0) ? PS_CHG_TX_OFF : PS_CHG_NONE;
+  return (cur->enabled == 1 && cur->stop == (int)PS_CHARGE_STOP && cur->resume == (int)PS_CHARGE_RESUME && cur->mode != 0)
+             ? PS_CHG_NONE
+             : PS_CHG_TX_ON;
 }
 
-// The transaction's six values: the choice, the hold, and the revision read before it (the kext expects the current one and
-// increments on apply; a caller with an unknown revision waits for the next read).
+// The transaction's six values: the choice, the hold, the mode (preserving cur_mode >= 1, else PS_CHARGE_MODE), and the revision
+// read before it (the kext expects the current one and increments on apply; a caller with an unknown revision waits for the next read).
 struct ps_charge_tx { uint32_t enabled, stop, resume, mode, inhibit, revision; };
-static inline int ps_charge_tx_build(int on, unsigned revision, struct ps_charge_tx *t)
+static inline int ps_charge_tx_build_mode(int on, int cur_mode, unsigned revision, struct ps_charge_tx *t)
 {
   if (revision > 0xfffffffeu) return -1;
   t->enabled = on ? 1u : 0u;
   t->stop = PS_CHARGE_STOP;
   t->resume = PS_CHARGE_RESUME;
-  t->mode = PS_CHARGE_MODE;
+  t->mode = cur_mode >= 1 ? (uint32_t)cur_mode : PS_CHARGE_MODE;
   t->inhibit = PS_CHARGE_INHIBIT;
   t->revision = revision;
   return 0;
+}
+static inline int ps_charge_tx_build(int on, unsigned revision, struct ps_charge_tx *t)
+{
+  return ps_charge_tx_build_mode(on, -1, revision, t);
 }
 
 // ---------------------------------------------------------------------------------- the OS switch's boot flag (T-16 / impl-os-switch)
@@ -176,22 +184,23 @@ static inline int ps_charge_tx_build(int on, unsigned revision, struct ps_charge
 // (HyperOS on this tablet) and Ubuntu. The daemon (piano-power-settings.c) writes it as root through the machine-only sysctl
 // machdep.piano_bootflag, which the PianoDwc3 kext owns and which refuses every write unless the boot argument piano-bootflag-write=1
 // is set; the byte itself is root-only to READ as well (kauth_cred_issuser), so the pane and the menu read it through the daemon.
-// The writer's requests (bootflag.h enum piano_bootflag_req): 1..8 are valid; 9/10 are once-/default-Windows, reserved for the coming
-// Windows tile and refused here until that consumer lands. Everything else is refused.
+// The writer's requests (bootflag.h enum piano_bootflag_req): 1..8 and 11 (once maintenance) are valid; 9/10 are once-/default-Windows,
+// reserved for the coming Windows tile and refused here until that consumer lands. Everything else is refused.
 enum ps_bootflag_req {
   PS_BF_REQ_ONCE_ANDROID = 1, PS_BF_REQ_ONCE_MACOS = 2, PS_BF_REQ_ONCE_CLEAR = 3,
   PS_BF_REQ_DEFAULT_ANDROID = 4, PS_BF_REQ_DEFAULT_MACOS = 5, PS_BF_REQ_RESET = 6,
   PS_BF_REQ_ONCE_UBUNTU = 7, PS_BF_REQ_DEFAULT_UBUNTU = 8,
-  PS_BF_REQ_ONCE_WINDOWS = 9, PS_BF_REQ_DEFAULT_WINDOWS = 10
+  PS_BF_REQ_ONCE_WINDOWS = 9, PS_BF_REQ_DEFAULT_WINDOWS = 10,
+  PS_BF_REQ_ONCE_MAINT = 11
 };
-#define PS_BF_REQ_LAST PS_BF_REQ_DEFAULT_WINDOWS
+#define PS_BF_REQ_LAST PS_BF_REQ_ONCE_MAINT
 #define PS_BF_SYSCTL "machdep.piano_bootflag"
 
 // What the daemon reports for a boot-flag request (its errno and the kext's refusal mapped to one of these; the UI localizes).
 enum ps_bootflag_status {
   PS_BF_OK,              // the request reached the flag (or the read succeeded)
   PS_BF_RESERVED,        // 9 or 10: the Windows one-shot/default is reserved, not applied
-  PS_BF_BAD_REQUEST,     // not a number, or outside 1..10
+  PS_BF_BAD_REQUEST,     // not a number, or outside 1..8, 11
   PS_BF_WRITE_REFUSED,   // EPERM: the boot argument piano-bootflag-write=1 is not set
   PS_BF_FOREIGN,         // the byte is owned by another writer, not ours to write
   PS_BF_WRITE_FAILED,    // the SDAM write (or its read-back) failed
@@ -214,10 +223,10 @@ static inline int ps_bootflag_parse(const char *text)
   return (int)v;
 }
 
-// The whitelist of a parsed request: 1..8 valid, 9/10 reserved, anything else refused. Pure (no sysctl): tests check every request.
+// The whitelist of a parsed request: 1..8 and 11 valid, 9/10 reserved, anything else refused. Pure (no sysctl): tests check every request.
 static inline enum ps_bootflag_status ps_bootflag_request_check(int req)
 {
-  if (req >= PS_BF_REQ_ONCE_ANDROID && req <= PS_BF_REQ_DEFAULT_UBUNTU) return PS_BF_OK;
+  if ((req >= PS_BF_REQ_ONCE_ANDROID && req <= PS_BF_REQ_DEFAULT_UBUNTU) || req == PS_BF_REQ_ONCE_MAINT) return PS_BF_OK;
   if (req == PS_BF_REQ_ONCE_WINDOWS || req == PS_BF_REQ_DEFAULT_WINDOWS) return PS_BF_RESERVED;
   return PS_BF_BAD_REQUEST;
 }
@@ -227,7 +236,7 @@ static inline const char *ps_bootflag_status_text(enum ps_bootflag_status s)
   switch (s) {
     case PS_BF_OK: return "";
     case PS_BF_RESERVED: return "reserved for the Windows tile (once-/default-Windows), not offered yet";
-    case PS_BF_BAD_REQUEST: return "unknown boot-flag request (a number 1..8)";
+    case PS_BF_BAD_REQUEST: return "unknown boot-flag request (a number 1..8, 11)";
     case PS_BF_WRITE_REFUSED: return "the boot-flag write is refused: the boot argument piano-bootflag-write=1 is not set";
     case PS_BF_FOREIGN: return "another writer owns the boot flag byte; it is not ours to change";
     case PS_BF_WRITE_FAILED: return "the boot-flag write failed";
@@ -236,10 +245,10 @@ static inline const char *ps_bootflag_status_text(enum ps_bootflag_status s)
   return "?";
 }
 
-// What starts next, decoded from the raw byte (machdep.piano_bootflag). Mirrors bootflag.h's v2 encode/decode (the v1 0xA0 family is
-// still honoured as input): ONCE is the pending one-shot (-1 none), DEF the persistent default. 0 when the byte is ours (the 0x00
-// baseline or a v1/v2 value), -1 when another writer owns it (the selector would boot macOS).
-enum ps_bootflag_target { PS_BF_T_MACOS, PS_BF_T_ANDROID, PS_BF_T_UBUNTU };
+// What starts next, decoded from the raw byte (machdep.piano_bootflag). Mirrors bootflag.h's v2/maint encode/decode (the v1 0xA0 family
+// is still honoured as input): ONCE is the pending one-shot (-1 none), DEF the persistent default. 0 when the byte is ours (the 0x00
+// baseline or a v1/v2/0xB0 value), -1 when another writer owns it (the selector would boot macOS).
+enum ps_bootflag_target { PS_BF_T_MACOS, PS_BF_T_ANDROID, PS_BF_T_UBUNTU, PS_BF_T_MAINT };
 static inline int ps_bootflag_target_of(unsigned once_f)
 {
   return once_f == 1 ? PS_BF_T_ANDROID : once_f == 2 ? PS_BF_T_MACOS : once_f == 3 ? PS_BF_T_UBUNTU : -1;
@@ -247,6 +256,12 @@ static inline int ps_bootflag_target_of(unsigned once_f)
 static inline int ps_bootflag_decode(int byte, int *once, int *def)
 {
   const unsigned v = (unsigned)byte;
+  if ((v & 0xF3u) == 0xB0u) {   // once maintenance: bits 3:2 DEFAULT, bits 1:0 must be 0
+    const unsigned df = (v >> 2) & 0x3u;
+    *once = PS_BF_T_MAINT;
+    *def = df == 1 ? PS_BF_T_ANDROID : df == 2 ? PS_BF_T_UBUNTU : PS_BF_T_MACOS;
+    return 0;
+  }
   if ((v & 0xF0) == 0xE0) {   // v2 family: bits 1:0 ONCE, bits 3:2 DEFAULT (0 default macOS, 3 Windows reserved)
     const unsigned of = v & 0x3, df = (v >> 2) & 0x3;
     *once = ps_bootflag_target_of(of);

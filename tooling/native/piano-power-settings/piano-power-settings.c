@@ -9,11 +9,11 @@
 //                                                                            the driver's own default, writes nothing); "off" is brought
 //                                                                            back after every boot (the driver keeps it for the boot)
 //   charge limit             on | off                ChargeLimit          -> PianoPower's 6-key setProperties transaction (enabled,
-//                                                                            stop 80, resume 75, mode 0, inhibit 0, the revision read
-//                                                                            before), issued only when the published PianoCharge state
-//                                                                            differs: on = the 80 % hold, the adapter powering the
-//                                                                            system (resume at 75); off = charge to 100 % (the default;
-//                                                                            a boot default never costs a transaction)
+//                                                                            stop 80, resume 75, mode preserved or 1, inhibit 0, the
+//                                                                            revision read before), issued only when the published
+//                                                                            PianoCharge state differs: on = the 80 % hold, the adapter
+//                                                                            powering the system (resume at 75); off = charge to 100 %
+//                                                                            (the default; a boot default never costs a transaction)
 // A root task of Piano's system service (com.unixnu.piano-power-settings in tooling/userland/startup-jobs/tasks.h: started at boot,
 // always restarted). launchd gives the Mach service com.unixnu.piano.power-settings to the service itself, which passes the requests on
 // (tooling/userland/startup-jobs/relay.h):
@@ -26,7 +26,7 @@
 //   2. serves the Mach service: "get" and "set" (key, value), from a peer whose euid is root or a member of admin. The plist is written
 //      here, atomically, the one key that was set (the UI never writes it, never touches a sysctl). "bootflag" reads the OS switch's byte (machdep.piano_bootflag is
 //      root-only both ways, so the pane and PianoMonitor read it here); "bootflag-set" <request> writes it: the request number is checked
-//      against the whitelist first (1..8 valid, 9/10 reserved for the Windows tile, anything else refused) and only then written as root by
+//      against the whitelist first (1..8 and 11 valid, 9/10 reserved for the Windows tile, anything else refused) and only then written as root by
 //      sysctlbyname; the PianoDwc3 kext refuses every write unless piano-bootflag-write=1 (EPERM), and the daemon maps that and the other
 //      errno/kext refusals to a ps_bootflag_status for the client. "restart" then runs shutdown -r now as root (a user's shutdown fails).
 //   3. serves the power key's display-off request: PianoPolicy bumps the property piano-policy-display-sleep-requests on its service and
@@ -194,7 +194,7 @@ static int bootflag_write_allowed(void)
 }
 #endif
 
-// Writes a whitelisted request (the caller already checked 1..8) and maps the outcome to a ps_bootflag_status. The byte is read first: if
+// Writes a whitelisted request (the caller already checked 1..8, 11) and maps the outcome to a ps_bootflag_status. The byte is read first: if
 // it is not ours the write is skipped (FOREIGN), so the EPERM that comes back after a byte that is ours is only the piano-bootflag-write=0
 // refusal. Host tests emulate the kext's piano-bootflag-write gate with the file DIR/piano-bootflag-write.
 static enum ps_bootflag_status bootflag_write(int req)
@@ -305,16 +305,37 @@ static void backlight_apply(const char *why, struct ps_settings *s)
 }
 
 // ------------------------------------------------------------------------------------------------------------- PianoPower charge limit
-// The PianoCharge dictionary's numbers (host tests: the file holds "enabled stop resume revision", -1 when the state is unknown).
+// The PianoCharge dictionary's numbers (host tests: the file holds "enabled stop resume revision" or
+// "enabled stop resume mode revision", -1 when a value is unknown).
 static int charge_state_read(struct ps_charge_state *st)
 {
-  st->enabled = st->stop = st->resume = st->revision = -1;
+  st->enabled = st->stop = st->resume = st->mode = st->revision = -1;
   if (gChargeFile) {
     FILE *f = fopen(gChargeFile, "r");
     if (!f) return ENOENT;
-    const int ok = fscanf(f, "%d %d %d %d", &st->enabled, &st->stop, &st->resume, &st->revision) == 4;
+    char line[128];
+    const int have = fgets(line, sizeof line, f) != NULL;
     fclose(f);
-    return ok ? 0 : EINVAL;
+    if (!have) return EINVAL;
+    int a, b, c, d, e;
+    const int n = sscanf(line, "%d %d %d %d %d", &a, &b, &c, &d, &e);
+    if (n == 5) {
+      st->enabled = a;
+      st->stop = b;
+      st->resume = c;
+      st->mode = d;
+      st->revision = e;
+      return 0;
+    }
+    if (n == 4) {
+      st->enabled = a;
+      st->stop = b;
+      st->resume = c;
+      st->mode = -1;
+      st->revision = d;
+      return 0;
+    }
+    return EINVAL;
   }
   const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PS_CHARGE_CLASS));
   if (!svc) return ENOENT;
@@ -337,6 +358,13 @@ static int charge_state_read(struct ps_charge_state *st)
       }
       if (k) CFRelease(k);
     }
+    CFStringRef mk = ps_cf("Mode");
+    CFNumberRef mn = mk ? (CFNumberRef)CFDictionaryGetValue(d, mk) : NULL;
+    if (mn && CFGetTypeID(mn) == CFNumberGetTypeID()) {
+      int64_t mv = 0;
+      if (CFNumberGetValue(mn, kCFNumberSInt64Type, &mv)) st->mode = (int)mv;
+    }
+    if (mk) CFRelease(mk);
     r = got == 4 ? 0 : ENOENT;
   }
   if (p) CFRelease(p);
@@ -350,7 +378,7 @@ static int charge_tx_send(const struct ps_charge_tx *t)
   if (gChargeFile) {
     FILE *f = fopen(gChargeFile, "w");
     if (!f) return errno;
-    fprintf(f, "%u %u %u %u\n", t->enabled, t->stop, t->resume, t->revision + 1u);
+    fprintf(f, "%u %u %u %u %u\n", t->enabled, t->stop, t->resume, t->mode, t->revision + 1u);
     if (fclose(f)) return errno;
     char calls[1100];
     snprintf(calls, sizeof calls, "%s.calls", gChargeFile);
@@ -391,7 +419,7 @@ static int charge_tx_send(const struct ps_charge_tx *t)
 static void charge_apply(const char *why, const struct ps_settings *s)
 {
   const int value = s->v[PS_CHARGE_LIMIT];
-  struct ps_charge_state cur = {-1, -1, -1, -1};
+  struct ps_charge_state cur = {-1, -1, -1, -1, -1};
   (void)charge_state_read(&cur);
   const enum ps_charge_action a = ps_charge_decide(value, &cur);
   const int was = gChargePending;
@@ -408,7 +436,7 @@ static void charge_apply(const char *why, const struct ps_settings *s)
     return;
   }
   struct ps_charge_tx t;
-  (void)ps_charge_tx_build(value == PS_CHG_ON, (unsigned)cur.revision, &t);
+  (void)ps_charge_tx_build_mode(value == PS_CHG_ON, cur.mode, (unsigned)cur.revision, &t);
   const int serr = charge_tx_send(&t);
   if (serr) {
     gChargePending = 1;
@@ -417,8 +445,8 @@ static void charge_apply(const char *why, const struct ps_settings *s)
     return;
   }
   gChargePending = 0;
-  say("%s: ChargeLimit = %s: PianoCharge enabled %d -> %d (stop %u, resume %u, rev %u)", why, ps_value_name(PS_CHARGE_LIMIT, value),
-      cur.enabled, t.enabled, t.stop, t.resume, t.revision);
+  say("%s: ChargeLimit = %s: PianoCharge enabled %d -> %d (stop %u, resume %u, rev %u) mode %d -> %u", why,
+      ps_value_name(PS_CHARGE_LIMIT, value), cur.enabled, t.enabled, t.stop, t.resume, t.revision, cur.mode, t.mode);
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the settings
@@ -916,7 +944,7 @@ static int cmd_check(void)
   {
     // PianoPower's charge limit: the published PianoCharge state against the choice (absent matches "off": the kext's boot default
     // is the limit off, so a boot without PianoPower never makes --check inconsistent)
-    struct ps_charge_state cs = {-1, -1, -1, -1};
+    struct ps_charge_state cs = {-1, -1, -1, -1, -1};
     const int ce = charge_state_read(&cs);
     const enum ps_charge_action a = ps_charge_decide(s.v[PS_CHARGE_LIMIT], &cs);
     const char *want = ps_value_name(PS_CHARGE_LIMIT, s.v[PS_CHARGE_LIMIT]);
@@ -948,7 +976,7 @@ static int cmd_check(void)
     printf("bootflag=%d%s\n", be ? -1 : byte, ours ? "" : be ? " (absent)" : " (foreign)");
     if (ours)
       printf("bootflag_next=%s\nbootflag_default=%s\n",
-             once < 0 ? "none" : once == PS_BF_T_ANDROID ? "HyperOS" : once == PS_BF_T_MACOS ? "macOS" : "Ubuntu",
+             once < 0 ? "none" : once == PS_BF_T_ANDROID ? "HyperOS" : once == PS_BF_T_MACOS ? "macOS" : once == PS_BF_T_MAINT ? "maint" : "Ubuntu",
              def == PS_BF_T_ANDROID ? "HyperOS" : def == PS_BF_T_UBUNTU ? "Ubuntu" : "macOS");
     char arg[64];
     if (!sysctl_text("kern.bootargs", arg, sizeof arg) && strstr(arg, "piano-bootflag-write=1"))
