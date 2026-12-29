@@ -55,8 +55,13 @@ uint64_t pf_dma_allocation_bytes(uint64_t bytes) {
 }
 
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
-    /* The whole managed RAM is the ceiling: a real physical-exhaustion guard, not a fraction of RAM. */
-    *budget = (PfDmaBudget){managed_bytes & ~(PF_POOL_ALIGN - 1), 0, 0};
+    /* Across all banks leave at least 4 GiB and at least a quarter of managed RAM to the OS and other
+     * clients. That still allows three full 3.5 GiB windows at 16 GiB and five at 24 GiB. Divide before
+     * multiplying and saturate the subtraction on small machines. */
+    const uint64_t reserve = 4ull << 30;
+    const uint64_t available = managed_bytes > reserve ? managed_bytes - reserve : 0;
+    const uint64_t cap = managed_bytes / 4 * 3;
+    *budget = (PfDmaBudget){(available < cap ? available : cap) & ~(PF_POOL_ALIGN - 1), 0, 0};
 }
 
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
