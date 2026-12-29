@@ -1971,6 +1971,12 @@ s_late_reap(void)
 #ifndef PIANO_NO_RPMH
 static uint32_t direct_read(void *ctx, uint32_t off) { (void)ctx; return rsc[off / 4]; }
 static void direct_write(void *ctx, uint32_t off, uint32_t data) { (void)ctx; rsc_store(off, data); }
+static void direct_stuck_enable(void *ctx, uint32_t off, uint32_t data)
+{
+	if (off != TCS(0, 0x2c) * 4u || data != 0) {
+		direct_write(ctx, off, data);
+	}
+}
 static void direct_delay(void *ctx, unsigned us) { (void)ctx; delay(us); }
 
 static void
@@ -2079,7 +2085,7 @@ static void s_icc_kernel_reuse(void) { icc_slot_reuse(false); }
 
 /* DPU cold suspend writes WAKE then SLEEP while an older direct ACTIVE may still be in flight. */
 static void
-late_explicit_wake(bool icc)
+late_explicit_wake(bool icc, bool stuck)
 {
 	boot();
 	votes();
@@ -2097,15 +2103,20 @@ late_explicit_wake(bool icc)
 	check(!piano_rpmh_write(1, ARC_MMCX, 7) && !piano_rpmh_write(2, ARC_MMCX, 0), "DPU sets explicit WAKE then SLEEP");
 	check(!piano_rpmh_write(2, ARC_CX, 0), "SLEEP alone preserves the outstanding CX update");
 	rsc_complete(0);
-	if (icc) {
+	if (stuck) {
+		const Sm8750RpmhIo fault = { NULL, direct_read, direct_stuck_enable, direct_delay };
+		check(Sm8750RpmhCpuIcc(&fault, &cpu, 0, &result) == Sm8750RpmhIoError && (rsc[0xd04 / 4] & 1),
+		    "ICC completed but cleanup left its IRQ and commands behind");
+	} else if (icc) {
 		check(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result) && !(rsc[0xd04 / 4] & 1), "direct ICC reaps first");
 	}
 	proxy_sleep(2);
 	check(cx_stays || mmcx_wake == 7, "older ACTIVE IRQ cannot replace the explicit MMCX wake value");
 }
 
-static void s_late_explicit_wake(void) { late_explicit_wake(false); }
-static void s_icc_explicit_wake(void) { late_explicit_wake(true); }
+static void s_late_explicit_wake(void) { late_explicit_wake(false, false); }
+static void s_icc_explicit_wake(void) { late_explicit_wake(true, false); }
+static void s_icc_cleanup_wake(void) { late_explicit_wake(true, true); }
 
 static void
 s_proxy_late_overlap(void)
@@ -2201,6 +2212,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "proxy-late-overlap", s_proxy_late_overlap }, { "proxy-release-retry", s_proxy_release_retry },
 	{ "icc-slot-reuse", s_icc_slot_reuse }, { "icc-kernel-reuse", s_icc_kernel_reuse },
 	{ "late-explicit-wake", s_late_explicit_wake }, { "icc-explicit-wake", s_icc_explicit_wake },
+	{ "icc-cleanup-wake", s_icc_cleanup_wake },
 #endif
 	{ "pdc-open-fail", s_pdc_open_fail },
 };

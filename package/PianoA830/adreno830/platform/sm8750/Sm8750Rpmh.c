@@ -772,10 +772,14 @@ static int reap_icc(Ctx *c, int poll)
             if (live & (1u << i))
                 record(&IccPending.cmds[i], 1, transfer.tcs, 1);
     }
-    piano_rpmh_retain_active_locked(transfer.tcs, NULL, 0);
+    const int rc = clean_tcs(c, l, base, bit, transfer.irq_enable);
+    /* A failed cleanup can leave a live IRQ. Its words have already been accounted for, including
+     * any superseded by WAKE. Do not let a second reaper import the old wire data. */
+    const int pending_irq = rc && (rd(c, RscIrqStatus) & bit);
+    piano_rpmh_retain_active_locked(transfer.tcs, NULL, pending_irq ? IccPending.count : 0);
     Icc = IccPending.next;
     IccPending.count = 0;
-    return clean_tcs(c, l, base, bit, transfer.irq_enable);
+    return rc;
 }
 
 static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
