@@ -9,7 +9,6 @@
 #   KC_BASE    the Apple fileset KC (defaults to the selected line's pinned input, K27_KC or K273_KC)
 #   KC_LINE    k27 (default, vma2) or k273 (mac17j)
 #   KC_BUILDER explicit Python builder override. Legacy wrappers use an explicit PIANO_K27_TREE.
-#   PIANO_XHCI_ABI  reviewed AppleUSBXHCI fixture for the k273 donor (same fixture as PianoXhciHost)
 #   NATIVE     whitespace-separated native descriptors when none are given on the command line
 #   KC_NATIVE_PLACEMENT  best-fit (default) or first-fit. KC_NATIVE_CONST_TO_TEXT=1 moves
 #              relocation-free constants to __TEXT (docs/kc-space.md).
@@ -77,8 +76,7 @@ scratch=$(mktemp -d)
 trap 'rm -f "$scratch/routed.bin" "$scratch/base.bin" "$scratch/base.bin.new"; rmdir "$scratch"' EXIT
 KC_LINK_INPUT=$scratch/routed.bin
 if [ "$KC_LINE" = k273 ]; then
-  python3 "$PIANO_REPO/tooling/k27/xhci-abi.py" route-ir0 "$KC_BASE" --out "$KC_LINK_INPUT" \
-    --abi "${PIANO_XHCI_ABI:-$PIANO_REPO/data/usb-xhci/abi-26C5035r-mac17j.json}"
+  python3 "$PIANO_REPO/tooling/k27/xhci-abi.py" route-ir0 "$KC_BASE" --out "$KC_LINK_INPUT"
 else
   cat "$KC_BASE" > "$KC_LINK_INPUT"
 fi
