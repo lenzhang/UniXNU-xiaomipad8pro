@@ -11,6 +11,7 @@ temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-audio-host.XXXXXX")
 trap 'rm -r -- "$temp_dir"' EXIT
 build_dir=${2:-$temp_dir}
 mkdir -p "$build_dir"
+TMPDIR="$temp_dir" nice -n 19 bash "$P/tests/n49-host.sh"
 
 # The known-set tables the amp verdict (AudioAmps.c) and the preset test consult, from the test fixtures
 # (tests/fixtures/fwsets: a "test" set pinning the synthetic preset and the os3 default as AudioSha256.c pins it).

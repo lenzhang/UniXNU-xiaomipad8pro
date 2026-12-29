@@ -1,11 +1,11 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
 //
 // piano's speaker and microphone as the built-in audio devices macOS's HAL takes: IOAudio2Devices (HALS_IOA2Manager in audiomxd /
 // coreaudiod matches IOServiceMatching("IOAudio2Device") + IOObjectConformsTo), opened through an IOAudio2DeviceUserClient.
 // Everything above is stock: the HAL's HALS_IOA2Device/Engine, VirtualAudio (routes, ports, volume).
 // The IOAudio2Device top half of the VM-era audio kext (provenance: UPSTREAM), its virtio-snd transport replaced by AudioPcm.h's
 // interface: the null transport at levels 3-7 (the devices run on their own clock into silence), the DSP's from level 8 (AudioDsp.cpp,
-// AudioLive.h: the Speaker's periods to the speakers, the Mic's from the DMICs at level 10; the devices' clock stays the host's). The ABI notes below
+// AudioLive.h: the Speaker's periods to the speakers, the Mic's from the DMICs at level 10; WRITE_DONE clocks the speaker). The ABI notes below
 // come with it.
 //
 // VirtualAudio's DeviceFactory picks the physical-device class by the device UID string, with a single-transducer class per kind. Two
@@ -49,7 +49,9 @@
 #include "AudioClientGate.h"
 #include "AudioDisplayHost.h"
 #include "AudioPcm.h"
+#include "AudioPeriod.h"
 #include "AudioControl.h"
+#include "AudioDataSource.h"
 #include "AudioControlNotification.h"
 #include "AudioCapture.h"
 #include "AudioLive.h"
@@ -99,7 +101,7 @@ static void registerPianoAudioTimingSysctl()
     gTimingModeOid.oid_name = "piano_audio_timing";
     gTimingModeOid.oid_handler = pianoAudioTimingSysctl;
     gTimingModeOid.oid_fmt = "I";
-    gTimingModeOid.oid_descr = "PianoAudio batching at next StartIO: 0 = 5 ms, 1 = 10 ms; fixed 7680-frame ring";
+    gTimingModeOid.oid_descr = "Capture and unpaced transport batching at next StartIO: 0 = 5 ms, 1 = 10 ms; fixed 7680-frame ring";
     gTimingModeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gTimingModeOid);
     gTimingModeRegistered = true;
@@ -125,7 +127,7 @@ enum : uint32_t {
     FlagsS24High = 0x4 | 0x10,                            // signed integer, at the top of its 32 bits (the external display)
     TerminalSpeaker = 0x73706b72, TerminalMicrophone = 0x6d696372,   // 'spkr', 'micr'
     StatusType = 0, StreamMemory = 0x10000000,
-    ControlVolume = 1, ControlMute = 2,
+    ControlVolume = 1, ControlMute = 2, ControlDataSource = 3,
     LevelBaseClass = PIANO_AUDIO_CONTROL_BASE_LEVEL,
     LevelClass = PIANO_AUDIO_CONTROL_CLASS_VOLUME,
     MuteBaseClass = PIANO_AUDIO_CONTROL_BASE_TOGGLE,
@@ -170,6 +172,14 @@ public:
     IOLock *lock;
     PianoAudioIoClients clients;
     bool running, stopping, engineExited, powerParked, reanchor, gone;
+    const uint32_t *outputEpoch = nullptr;
+    PianoAudioIoClient *starting = nullptr;
+    int startResult = 0;
+    PianoOutputClock paced{};
+    uint64_t wrapTicks = 0, stepTicks = 0;
+    void outputReady(uint32_t epoch, uint64_t host);
+    void outputStopped(uint32_t epoch);
+    uint32_t pullOutput(uint32_t epoch, int16_t *stereo, uint32_t count, uint64_t host);
     uint64_t startTime;
     uint32_t seed;
     int32_t hogOwner = -1;
@@ -217,6 +227,12 @@ extern "C" int piano_audio_devices_power(int sleep)
         auto *d=__atomic_load_n(&gPowerDevices[i],__ATOMIC_ACQUIRE);
         if (!d) continue;
         IOLockLock(d->lock);
+        if (d->outputEpoch) {
+            // This caller is the period owner. No separate thread to park.
+            // A rebuilt graph supplies a fresh seed from its first returns.
+            IOLockUnlock(d->lock);
+            continue;
+        }
         uint64_t deadline; clock_interval_to_deadline(250,kMillisecondScale,&deadline);
         while (sleep && ((d->running && !d->powerParked) || (d->stopping && !d->engineExited))) {
             if (IOLockSleepDeadline(d->lock,&d->powerParked,deadline,THREAD_UNINT)==THREAD_TIMED_OUT) {
@@ -283,8 +299,9 @@ OSDefineMetaClassAndStructors(PianoAudioDevice, IOService)
 OSDefineMetaClassAndStructors(PianoAudioUserClient, IOUserClient)
 
 namespace {
-void setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
-    if (OSNumber *n = OSNumber::withNumber(value, bits)) { d->setObject(key, n); n->release(); }
+bool setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
+    if (OSNumber *n = OSNumber::withNumber(value, bits)) { const bool ok = d->setObject(key, n); n->release(); return ok; }
+    return false;
 }
 void setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bits = 32) {
     if (OSNumber *n = OSNumber::withNumber(value, bits)) { e->setProperty(key, n); n->release(); }
@@ -448,7 +465,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
     e->setProperty("piano-audio-level-map-contract", mapContract);
     e->setProperty("piano-audio-notification-contract", "counted-cval64:raw-integer");
     e->setProperty("piano-audio-timing-contract", tp.contract);
-    e->setProperty("piano-audio-ring-contract", PIANO_AUDIO_RING_CONTRACT);
+    e->setProperty("piano-audio-ring-contract", outputEpoch ? "fixed-ring7680:write-done480:depth4" : PIANO_AUDIO_RING_CONTRACT);
     setNumber(e, piano_audio_level_key(isInput), volumePercent);
     e->setProperty(piano_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse);
     if (isInput) {
@@ -461,7 +478,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
 }
 
 OSArray *PianoAudioDevice::controls() const {
-    OSArray *a = OSArray::withCapacity(2);
+    OSArray *a = OSArray::withCapacity(3);
     if (!a) return a;
     /* One level/mute over every input channel: mic-dual1 keeps the single inpt control. */
     const uint32_t ch = channels();
@@ -469,12 +486,27 @@ OSArray *PianoAudioDevice::controls() const {
     OSDictionary *mute = makeControl(ControlMute, MuteBaseClass, MuteClass, masterMute ? 1 : 0, true, isInput, ch);
     if (level) { a->setObject(level); level->release(); }
     if (mute) { a->setObject(mute); mute->release(); }
+    piano_audio_add_data_source<OSDictionary, OSNumber, OSString>(a, ControlDataSource, isInput, kOSBooleanTrue,
+        [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
     return a;
 }
 
 bool PianoAudioDevice::start(IOService *provider) {
     if (!super::start(provider)) return false;
     latchInputChannels();
+    if (!isInput && transport->bind_output) {
+        wrapTicks = absolute(PIANO_AUDIO_ZERO_TIME_PERIOD);
+        nanoseconds_to_absolutetime(PIANO_OUTPUT_STEP_NS, &stepTicks);
+        const PianoOutputSink sink = {
+            this,
+            [](void *ctx, uint32_t e, uint64_t h) { static_cast<PianoAudioDevice *>(ctx)->outputReady(e, h); },
+            [](void *ctx, uint32_t e) { static_cast<PianoAudioDevice *>(ctx)->outputStopped(e); },
+            [](void *ctx, uint32_t e, int16_t *b, uint32_t n, uint64_t h) {
+                return static_cast<PianoAudioDevice *>(ctx)->pullOutput(e, b, n, h);
+            }
+        };
+        outputEpoch = transport->bind_output(transport->context, &sink);
+    }
     publish(this);
     setProperty("IOUserClientClass", "PianoAudioUserClient");
     if (!isDisplay) __atomic_store_n(&gPowerDevices[isInput?1:0],this,__ATOMIC_RELEASE);
@@ -486,9 +518,15 @@ bool PianoAudioDevice::start(IOService *provider) {
 void PianoAudioDevice::stop(IOService *provider) {
     IOLockLock(lock);
     gone = true;
+    if (starting) {
+        startResult = -1;
+        IOLockWakeup(lock, &startResult, false);
+        while (starting) IOLockSleep(lock, &starting, THREAD_UNINT);
+    }
     while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
     if (running) stopEngine();
     IOLockUnlock(lock);
+    if (outputEpoch) transport->bind_output(transport->context, nullptr);
     super::stop(provider);
 }
 
@@ -567,12 +605,89 @@ IOMemoryDescriptor *PianoAudioDevice::memory(uint32_t type) {
     return nullptr;
 }
 
+void PianoAudioDevice::outputReady(uint32_t epoch, uint64_t host)
+{
+    IOLockLock(lock);
+    if (!gone && !parked() && epoch == __atomic_load_n(outputEpoch, __ATOMIC_ACQUIRE) &&
+        (running || (starting && startResult == 0))) {
+        bzero(ring->getBytesNoCopy(), ring->getLength());
+        paced = {};
+        paced.anchor_host = host;
+        EngineStatus *s = status();
+        s->sampleTime = 0; s->hostTime = host; s->writeEnd = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        s->seed = ++seed;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        startResult = 1;
+        IOLockWakeup(lock, &startResult, false);
+    }
+    IOLockUnlock(lock);
+}
+
+void PianoAudioDevice::outputStopped(uint32_t epoch)
+{
+    IOLockLock(lock);
+    if (starting && !startResult && epoch == __atomic_load_n(outputEpoch, __ATOMIC_ACQUIRE)) {
+        startResult = -1;
+        IOLockWakeup(lock, &startResult, false);
+    }
+    IOLockUnlock(lock);
+}
+
+uint32_t PianoAudioDevice::pullOutput(uint32_t epoch, int16_t *stereo, uint32_t count, uint64_t host)
+{
+    IOLockLock(lock);
+    if ((!running && !(starting && startResult > 0)) || parked() ||
+        epoch != __atomic_load_n(outputEpoch, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(lock);
+        return 0;
+    }
+    const TimingProfile &tp = timingProfile(timingMode);
+    auto *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
+    piano_audio_copy_from_ring(stereo, buffer, tp.ringFrames, paced.done, count, OutputChannels);
+    piano_audio_zero_ring(buffer, tp.ringFrames, paced.done, count, OutputChannels);
+    if (piano_output_advance(&paced, count, host, tp.zeroTimePeriod, wrapTicks, stepTicks, absolute)) {
+        EngineStatus *s = status();
+        s->hostTime = paced.anchor_host;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        s->sampleTime = paced.anchor_sample;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    piano_audio_dev_periods = piano_audio_dev_periods + 1;
+    piano_audio_dev_played = piano_audio_dev_played + count;
+    IOLockUnlock(lock);
+    return count;
+}
+
 IOReturn PianoAudioDevice::startIO(PianoAudioIoClient &client) {
     IOLockLock(lock);
-    while (stopping && !client.closed) IOLockSleep(lock, &stopping, THREAD_UNINT);
+    while ((stopping || starting) && !client.closed && !gone) {
+        void *event = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
+        IOLockSleep(lock, event, THREAD_UNINT);
+    }
     if (client.closed || gone) {
         IOLockUnlock(lock);
         return client.closed ? kIOReturnNotOpen : kIOReturnNoDevice;
+    }
+    if (!running && outputEpoch) {
+        starting = &client;
+        startResult = 0;
+        timingMode = selectedTimingMode();
+        transportRun(true);
+        uint64_t deadline;
+        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+        while (!startResult && !client.closed && !gone)
+            if (IOLockSleepDeadline(lock, &startResult, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+        running = startResult > 0 && !client.closed && !gone;
+        starting = nullptr;
+        IOLockWakeup(lock, &starting, false);
+        if (!running) {
+            transportRun(false);
+            const IOReturn error = gone ? kIOReturnNoDevice : client.closed ? kIOReturnNotOpen : kIOReturnNotReady;
+            IOLockUnlock(lock);
+            return error;
+        }
+        setProperty("is running", kOSBooleanTrue);
     }
     if (!running) {
         reanchor = powerParked = engineExited = false;
@@ -612,6 +727,10 @@ IOReturn PianoAudioDevice::startIO(PianoAudioIoClient &client) {
 
 void PianoAudioDevice::stopIO(PianoAudioIoClient &client, bool close) {
     IOLockLock(lock);
+    if (starting == &client) {
+        startResult = -1;
+        IOLockWakeup(lock, &startResult, false);
+    }
     if (clients.release(client, close) && running) stopEngine();
     IOLockUnlock(lock);
 }
@@ -621,7 +740,7 @@ void PianoAudioDevice::stopEngine() {
     stopping = true;
     IOLockWakeup(lock, &gDeviceSleep, false);
     IOLockWakeup(lock, &powerParked, false);
-    while (!engineExited) IOLockSleep(lock, &engineExited, THREAD_UNINT);
+    while (!outputEpoch && !engineExited) IOLockSleep(lock, &engineExited, THREAD_UNINT);
     transportRun(false);
     setProperty("is running", kOSBooleanFalse);
     stopping = false;
