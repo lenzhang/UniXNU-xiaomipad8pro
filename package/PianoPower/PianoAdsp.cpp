@@ -1376,10 +1376,12 @@ const char *soccpDstateName(uint32_t v) {
 // vote on DRV-2 as it was.
 bool soccpProxy(bool on) {
     if (!on) {
-        if (!gCx.address) return true;
-        const kern_return_t cx = piano_rpmh_proxy_arc(gCx.address, 0xffffffffu), mx = piano_rpmh_proxy_arc(gMx.address, 0xffffffffu);
-        say("soccp: CX/MX proxy votes taken back (kr %d, %d)", cx, mx);
-        gCx = {}; gMx = {};
+        // A late ACTIVE IRQ can block just one rail. Keep its address until the restore succeeds.
+        const kern_return_t cx = gCx.address ? piano_rpmh_proxy_arc(gCx.address, UINT32_MAX) : 0;
+        const kern_return_t mx = gMx.address ? piano_rpmh_proxy_arc(gMx.address, UINT32_MAX) : 0;
+        if (!cx) gCx = {};
+        if (!mx) gMx = {};
+        if (!cx && !mx) say("soccp: CX/MX proxy votes taken back");
         return !cx && !mx;
     }
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
@@ -1498,7 +1500,19 @@ void adspThread(void *, wait_result_t) {
     }
     const bool dsp = start() && startGlink();
     startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
-    if (!dsp) return;
+    // Both PAS failure and normal handover try the release once. Do not depend on another doorbell
+    // (or a working DSP) to finish it. All waits are outside DRV-2, on the thread that owns gCx/gMx.
+    constexpr uint32_t retryMs = 1000;
+    bool releasing = gCx.address || gMx.address;
+    if (releasing) say("soccp: retrying proxy release for CX %#x MX %#x", gCx.address, gMx.address);
+    if (!dsp) {
+        while (releasing) {
+            IOSleep(retryMs);
+            releasing = !soccpProxy(false);
+        }
+        return;
+    }
+    uint64_t retryAt = releasing ? nowMs() + retryMs : 0;
     gSliceMs = kSteadySliceMs;
     gDarkAdsp.start(pianodark::kSlotAdsp, adspDarkChanged, nullptr);   // piano-dark-idle bit 3 (machdep.piano_dark_idle)
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
@@ -1507,7 +1521,17 @@ void adspThread(void *, wait_result_t) {
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         const uint32_t check = piano_power_offer_poll();
-        service(waitEvents(check ? check : pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        uint32_t wait = check ? check : pending ? 1000 : 3600u * 1000u;
+        if (releasing) {
+            uint64_t now = nowMs();
+            if (now >= retryAt) {
+                releasing = !soccpProxy(false);
+                now = nowMs();
+                retryAt = now + retryMs;
+            }
+            if (releasing && wait > retryAt - now) wait = (uint32_t)(retryAt - now);
+        }
+        service(waitEvents(wait) | (pending ? kEvSend : 0));
     }
 }
 

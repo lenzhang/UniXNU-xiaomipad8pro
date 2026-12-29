@@ -143,6 +143,7 @@ int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
 }
 
 void IOSleep(unsigned ms) { elapsed += ms; assert(elapsed <= 5000); }
+uint64_t nowMs() { return elapsed; }
 void startSoccp(bool);
 uint32_t gSliceMs, gClientCount;
 constexpr uint32_t kSteadySliceMs = 20, kEvSend = 1;
