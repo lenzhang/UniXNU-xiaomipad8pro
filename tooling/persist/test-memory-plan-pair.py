@@ -46,6 +46,7 @@ LZMA_GUID = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le   # the g
 FIVE = [name for name, _ in memory.PLACEHOLDERS[:5]]   # the universal memory-plan set (darwinboot/0006)
 SIXTH, WHY = memory.PLACEHOLDERS[5][0], memory.OPTIONAL_PLACEHOLDERS[0][0]
 HELD = memory.OPTIONAL_PLACEHOLDERS[1][0]   # darwinboot-memory-held: the held list 0006 publishes (STATUS-20261210 E4)
+DMA = 'piano-fastrpc-dma'
 ALL = sorted(FIVE + [SIXTH, WHY])   # the order the refusals and the ok lines list them in
 WINDOW = 5362417664       # 5114 MiB: the universal ADT's old-FD fallback request (the w49-step3 ESP records' ram_window)
 # boot_a stand-ins by what their DarwinBoot writes: the FDs of the step-3 round (w49-step3 RECORD.md 3.2 and gate G12)
@@ -53,8 +54,10 @@ FDS = {'old': FIVE,                 # fd-KC 4fe4ce23, step-2's v6: the plan, no 
        'g16': FIVE + [SIXTH],       # fd-G16 b199b75b: the count, no diagnostic record
        'new': FIVE + [SIXTH, WHY],  # fd-Guc 320b313a, step-3's v7: both
        'held': FIVE + [SIXTH, WHY, HELD],   # a DarwinBoot with the held list: both, and the list
+       'dma': FIVE + [SIXTH, WHY, HELD, DMA],
        'noplan': []}                # 8bdbd13d, pad1's v11: before firmware/patches/darwinboot/0006
-RECORDS = {'old': 'boot-v6.json', 'g16': 'boot-v7g.json', 'new': 'boot-v7.json', 'held': 'boot-v8h.json', 'noplan': 'boot-v11.json'}
+RECORDS = {'old': 'boot-v6.json', 'g16': 'boot-v7g.json', 'new': 'boot-v7.json', 'held': 'boot-v8h.json',
+           'dma': 'boot-v12.json', 'noplan': 'boot-v11.json'}
 
 
 def fake_fd(names):
@@ -117,17 +120,14 @@ def fixtures(out):
     step3 = memory.add_optional_placeholders(memory.add_memory_plan_placeholders(adt()), [WHY])
     rec = json.loads((out / 'esp-test.json').read_text())
     esps = {}
-    for name, adt_bytes in (('esp-step2', adt(*memory.PLACEHOLDERS[:5])), ('esp-step3', step3)):
+    held = memory.add_optional_placeholders(step3, [HELD])
+    dma = memory.add_optional_placeholders(held, [DMA])
+    for name, adt_bytes in (('esp-step2', adt(*memory.PLACEHOLDERS[:5])), ('esp-step3', step3),
+                            ('esp-held', held), ('esp-dma', dma)):
         make_esp(out / f'{name}.img', adt_bytes)
         common.write_json(out / f'{name}.json', {**rec, 'image': f'{name}.img', 'sha256': common.sha(out / f'{name}.img'),
                                                  'ram_window': WINDOW})
         esps[name] = json.loads((out / f'{name}.json').read_text())
-    # The ESP that asks for the held list too (an ESP built with every optional placeholder).
-    held = memory.add_optional_placeholders(memory.add_memory_plan_placeholders(adt()))
-    make_esp(out / 'esp-held.img', held)
-    common.write_json(out / 'esp-held.json', {**rec, 'image': 'esp-held.img', 'sha256': common.sha(out / 'esp-held.img'),
-                                               'ram_window': WINDOW})
-    esps['esp-held'] = json.loads((out / 'esp-held.json').read_text())
     return esps, boots
 
 
@@ -164,11 +164,11 @@ def rule(tmp, fixtures_dir, pins):
             patch.multiple(common, **pins):
         s = maint.Session(args)
         check({name: s.esp_markers(rec) for name, rec in esps.items()} == {'esp-step2': set(FIVE), 'esp-step3': set(ALL),
-              'esp-held': set(ALL + [HELD])} and s.esp_markers(legacy) == set() and s.esp_markers(None) == set(),
-              'esp_markers: five names in the step-2 ESP, seven in the step-3 ESP, eight (with the held list) in the fourth, '
-              'none in a legacy one')
-        check(maint.plan_names()[-len(memory.OPTIONAL_PLACEHOLDERS):] == [WHY, HELD],
-              'plan_names: the optional record and the held list are names an ESP placeholder needs its FD to write')
+              'esp-held': set(ALL + [HELD]), 'esp-dma': set(ALL + [HELD, DMA])}
+              and s.esp_markers(legacy) == set() and s.esp_markers(None) == set(),
+              'esp_markers: base properties, held list and FastRPC DMA are read from the ESP ADT')
+        check(set(maint.plan_names()) >= {WHY, HELD, DMA},
+              'plan_names: the optional diagnostics, held list and FastRPC DMA require a matching FD when present')
         check({kind: s.fd_writes(sha) for kind, sha in boots.items()} == {kind: set(names) for kind, names in FDS.items()},
               'fd_writes: each boot_a image names what its FD writes')
         check(s.fd_writes(unknown) is None and s.fd_writes('ab' * 32) is None,
@@ -193,6 +193,9 @@ def rule(tmp, fixtures_dir, pins):
             ('an FD before 0006 with a legacy ESP', 'noplan', 'esp-test', False, []),
             ('a stand-in without an FD with a legacy ESP', None, 'esp-test', False, []),
             ('an ESP with the held list and the DarwinBoot that writes it', 'held', 'esp-held', False, []),
+            ('FastRPC DMA and held list with the DarwinBoot that writes both', 'dma', 'esp-dma', False, []),
+            ('the held-list DarwinBoot with a FastRPC DMA ESP', 'held', 'esp-dma', True, [DMA]),
+            ('the FastRPC DMA DarwinBoot with an earlier held-list ESP', 'dma', 'esp-held', False, []),
             ('the step-3 boot_a with the ESP that asks for the held list', 'new', 'esp-held', True, [HELD]),
             ('the fd-G16 boot_a with the ESP that asks for the held list', 'g16', 'esp-held', True, sorted([WHY, HELD])),
             ('the step-2 boot_a with the ESP that asks for the held list', 'old', 'esp-held', True, sorted([SIXTH, WHY, HELD])),

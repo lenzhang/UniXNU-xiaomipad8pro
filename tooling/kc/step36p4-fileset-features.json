@@ -1,0 +1,62 @@
+{
+  "Prime-first scheduler counters": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": ["_piano_oryon_prime_first", "_sysctl__machdep_piano_prime_pset_picks", "_sysctl__machdep_piano_prime_spill_picks"]
+  },
+  "Prime cluster 4320 MHz default": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT_EXEC", "__text"],
+    "arm64_boot_arg_defaults": {"piano-cpufreq-hispeed1": 4320}
+  },
+  "CDSP remote-first channel diagnostics": {
+    "entry": "com.unixnu.driver.PianoCdsp",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["late_opens=%u", "SMEM item 432 (master-kernel outbound)"]
+  },
+  "FastRPC loader-owned low DMA": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-fastrpc-dma", "pool: %s low DMA at %#llx"]
+  },
+  "NVRAM Path B early-slot and commit receipts": {
+    "entry": "com.unixnu.driver.NativeUfs",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-nvram-path-b", "piano-nvram-qual", "PianoNvramBootQualification", "PianoNvramQualification"]
+  },
+  "Dynamic refresh and 144 Hz timing": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": ["__TEXT", "__const"],
+    "hex": ["e803000078000000e90300003c000000ea03000090000000"]
+  },
+  "DPU dynamic refresh boot control": {
+    "entry": "com.unixnu.driver.PianoDpu",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano-dpu-dyn-refresh", "Hz verified, both links"]
+  },
+  "USB-C DP Alt Mode and FastCharge coordination": {
+    "entry": "com.unixnu.driver.PianoPower",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN10PianoPower13publishDpUsbcEy", "_piano_usbc_dp_hold_for_sleep", "_piano_mipps_start"]
+  },
+  "Iris VideoToolbox decoder telemetry": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_video_vt_state", "piano-video-vt-guest-gate"]
+  },
+  "PianoMonitor CPU telemetry": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_cpufreq_state"]
+  },
+  "PianoMonitor GPU telemetry": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_gpu_state"]
+  },
+  "PianoMonitor policy telemetry": {
+    "entry": "com.unixnu.driver.PianoPolicy",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_policy"]
+  }
+}
