@@ -53,12 +53,14 @@ ordinary consent prompt. Take the pad's lock before running it; `pad1` is not ye
 (`security/mac_process.c`), and the static trust cache plus `amfi-only-platform-code=1` makes trust-cached code count as
 platform code, but sysextd checks the bundle's signature itself. With `csr_check(CSR_ALLOW_UNTRUSTED_KEXTS) == 0`
 it logs `code signing information: SIP is off, requirement string is "always"` and accepts ad-hoc; otherwise it uses
-the Apple-anchored requirement (`anchor apple or (anchor apple generic and ... certificate leaf[...])`). Our ADT sets
-`lp-sip0 = 2` (`CSR_ALLOW_UNRESTRICTED_FS`, bit 1) and `lp-sip1 = 1`, so `csr_config = 0x802` and bit 0 is clear: the
-current `validation_disables=0x800` + `mac-amfi-launch-permissive=1` + trust cache does **not** satisfy sysextd's
-certificate requirement for an ad-hoc extension, and `systemextensionsctl developer on` checks the same bit. The smallest
-fix is `lp-sip0 = 3` (bits 0 and 1) in the ADT (`configs/k27-adt.toml`, `configs/k273-adt.toml`) and a reburn; `0x7f`
-(`csrutil disable`) is not needed. The team-signed package still satisfies the Apple requirement without changing SIP.
+the Apple-anchored requirement (`anchor apple or (anchor apple generic and ... certificate leaf[...])`).
+
+Both ADTs (`configs/k27-adt.toml` and `configs/k273-adt.toml`) now default to `lp-sip0 = 3` and `lp-sip1 = 1`
+(`csr_config = 0x803`). This adds `CSR_ALLOW_UNTRUSTED_KEXTS` (bit 0) to `CSR_ALLOW_UNRESTRICTED_FS` (bit 1).
+Fresh installs therefore meet sysextd's signing requirement for the ad-hoc PianoCamera extension without a Team ID
+or manual SIP change. The relaxation applies system-wide. `systemextensionsctl developer on` checks the same bit.
+On older ADTs with bit 0 clear, the trust cache and AMFI launch settings alone cannot satisfy that requirement.
+The team-signed package still satisfies the Apple requirement.
 
 ## Host audit of RAW10 geometry and teardown
 
@@ -608,9 +610,9 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   (`stage-soft-metal.py`), and the ADT sets `amfi-only-platform-code = 1` (`configs/k27-adt.toml`): trust-cached code counts as
   platform code, so a restricted entitlement needs no provisioning profile (*inferred*). sysextd accepts an empty team id (its
   `systemextensionsctl` usage says so, documented); `systemextensionsctl developer on` (skips the /Applications and version checks)
-  needs `CSR_ALLOW_UNTRUSTED_KEXTS` (our ADT's `lp-sip0 = 2` leaves bit 0 clear; `lp-sip0 = 3` is the smallest change). Unknowns: whether sysextd activates an ad-hoc **camera** extension on
-  27 (reported to work self-signed on 26.2 with SIP partly off, and ad-hoc for a DriverKit extension on 27); every rebuild is a new
-  CDHash, so a new trust cache and a reboot: keep the extension thin and stable. A free personal team cannot get the capability
+  needs `CSR_ALLOW_UNTRUSTED_KEXTS`, now set by default. Fresh-install activation on 27 still needs verification.
+  Each rebuild changes the CDHash and requires a new trust cache and a reboot. Keep the extension thin and stable.
+  A free personal team cannot get the capability
   (reported); a paid account is the fallback route (Apple Development certificate + profile, still trust-cached).
 - **Kext ↔ extension.** One IOService per sensor (property `location` = front/back) with a user client: open/close (open powers the
   sensor up through L2's sequence and starts L3's stream; close stops and powers down: nothing stays on), formats, memory type 0 = the
@@ -669,7 +671,7 @@ the thumbnails of the console capture or the mailbox copy into PNGs on the Mac, 
 | Step | What | Verified by |
 |---|---|---|
 | 1 (built) | the user client, one capture per call; the CPU ISP and `piano-camera-grab` | `c5`: the console's result and ISP lines, the thumbnails as PNGs |
-| 2 | **C5**, the test-pattern camera extension (no kernel): `/Applications/PianoCamera.app` (LSUIElement, `com.apple.developer.system-extension.install`, an app group) with `Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension` (CMIOExtensionProvider/Device/Stream, a moving test pattern in BGRA and 420v at 1280x960, 30 fps), ad-hoc signed, both CDHashes in the trust cache (stage.py's units), `systemextensionsctl developer on` and sysextd's ad-hoc requirement (needs `CSR_ALLOW_UNTRUSTED_KEXTS`: `lp-sip0 = 3`) | `systemextensionsctl list` shows it activated; `CMIOExtension.<id>` runs in `user/262` without sandbox denials; Photo Booth shows the pattern. **One attended step**: the approval in Settings › Login Items & Extensions (unless sysextd skips it in developer mode: the log says) |
+| 2 | **C5**, the test-pattern camera extension (no kernel): `/Applications/PianoCamera.app` (LSUIElement, `com.apple.developer.system-extension.install`, an app group) with `Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension` (CMIOExtensionProvider/Device/Stream, a moving test pattern in BGRA and 420v at 1280x960, 30 fps), ad-hoc signed, both CDHashes in the trust cache (stage.py's units), `systemextensionsctl developer on` and sysextd's ad-hoc requirement (default `lp-sip0 = 3` sets `CSR_ALLOW_UNTRUSTED_KEXTS`) | `systemextensionsctl list` shows it activated; `CMIOExtension.<id>` runs in `user/262` without sandbox denials; Photo Booth shows the pattern. **One attended step**: the approval in Settings › Login Items & Extensions (unless sysextd skips it in developer mode: the log says) |
 | 3 | the kernel's stream for a client: `Stream` split into open / frames / close (today a bounded sequence), the write master cycling through a ring of 3 buffers in the SMMU window (one window, 3 x 16 MiB at consecutive IOVAs), a frame-ready notification (`IOConnectSetNotificationPort`, `sendAsyncResult64`), the exposure loop every 3 frames from the frame path, the ring as memory type 1 (slots with a sequence number, the SOF host time, exposure, gain); open powers up, close (or the client's death) powers down; the rear's 2x2-binned 4080x3072 at 30 fps, the front's 3264x1836 | a `piano-camera-grab --stream N` mode: N frames' times and sequence numbers on the console, no drop, the power-down complete after close |
 | 4 | the extension on the kernel's stream: the user client accepts a client with our entitlement instead of an administrator (`IOUserClient::copyClientEntitlement`; the extension runs as `_cmiodalassistants`, sandboxed, with `com.apple.security.temporary-exception.iokit-user-client-class` = `PianoCameraUserClient`); the ISP of step 1 on the CPU at 1020x768 (rear) and 816x612/816x459 (front) into an IOSurface-backed BGRA pool, scaled to the formats it publishes; "Front Camera" / "Rear Camera"; open/close follow the stream's start/stop | Photo Booth and FaceTime show both cameras; QuickTime records; closing the app powers the sensor down (the console's power-down lines) |
 | 5 | the ISP on the A830 (a Metal compute kernel) for full-resolution quads at 30 fps, 420v output, the colour matrix, the rear's orientation | frame times in the extension's log |

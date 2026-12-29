@@ -11,6 +11,11 @@ Since `4672e98a3` on `main`, the kernel mounts the APFS group's Preboot volume b
 [DirectMetal and DirectInfer](directmetal-directinfer.md) pack tools are also on `main`. Switching packs on a running tablet
 still needs verification.
 
+Fresh installs use `lp-sip0 = 3` (`csr_config = 0x803`) so `sysextd` accepts the [ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28)
+without a Team ID or manual SIP change. This enables `CSR_ALLOW_UNTRUSTED_KEXTS` system-wide, relaxing the signature
+requirement for other system extensions too. The [December 20 FairPlay playback failure](results-20261220.md)
+predates this change. No additional breakage has been verified.
+
 ## The files
 
 | File | Contents |
