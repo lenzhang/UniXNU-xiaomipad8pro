@@ -43,11 +43,14 @@ void pf_iova_free(PfIova *space, uint64_t base, uint64_t bytes);
 
 /* A request in whole pages, 0 when it is empty or wraps. */
 uint64_t pf_dma_allocation_bytes(uint64_t bytes);
+/* Whole-page payload plus one leaf per occupied block and the wired descriptor stub for imports.
+ * Zero for an empty payload or one that cannot fit in a bank. */
+uint64_t pf_dma_buffer_bytes(uint64_t payload, int imported);
 typedef struct {
     uint64_t limit, used, high_water;
 } PfDmaBudget;
-/* One budget for all wired DSP memory, including the arenas, the heaps and orphaned CPU mappings. Caller holds the lock of
- * PianoFastrpcDma.cpp. */
+/* One budget for all wired DSP memory, including bank roots, buffers with their leaf tables and orphaned CPU
+ * mappings. Caller holds the lock of PianoFastrpcDma.cpp. */
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes);
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes);
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes);

@@ -54,6 +54,11 @@ uint64_t pf_dma_allocation_bytes(uint64_t bytes) {
     return (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
 }
 
+uint64_t pf_dma_buffer_bytes(uint64_t payload, int imported) {
+    if (!payload || payload > PF_IOVA_BYTES) return 0;
+    return payload + (pf_iova_blocks(payload) + !!imported) * PF_POOL_ALIGN;
+}
+
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
     /* Across all banks leave at least 4 GiB and at least a quarter of managed RAM to the OS and other
      * clients. That still allows three full 3.5 GiB windows at 16 GiB and five at 24 GiB. Divide before

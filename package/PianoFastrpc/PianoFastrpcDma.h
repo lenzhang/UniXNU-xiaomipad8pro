@@ -33,14 +33,14 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     OSDeclareDefaultStructors(PfBufferMemory)
     IOBufferMemoryDescriptor *tables = nullptr;
     IOMemoryDescriptor *imported = nullptr;   // retained and prepared; complete()d only after the SMMU fence
-    uint64_t charged = 0;
+    uint64_t payload = 0;                  // mapped bytes only, excluding tables and any import stub
     bool wired = false;
     bool initDma(uint64_t bytes, bool kernelView);
     bool initImport(task_t task, uint64_t address, uint64_t bytes);
 public:
     uint64_t iova = 0;
     unsigned bank = 0;
-    uint64_t bytes() const {return charged;}
+    uint64_t bytes() const {return payload;}
     uint64_t dsp() const {return pf_dsp_addr(pf_compute_cb(bank)->reg, iova);}
     // The driver's own zero-filled write-combined pages in bank (default 0: compute-cb@1).
     static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0);

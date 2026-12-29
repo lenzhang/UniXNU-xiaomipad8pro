@@ -67,6 +67,8 @@ void cleanTable(const uint64_t *entries, uint64_t bytes) {
 #endif
 
 using fastrpcsmmu::kPage;
+static_assert(kPage == PF_POOL_ALIGN);
+constexpr uint64_t kRootBytes = fastrpcsmmu::kRootPages * kPage;
 // The caller may already have unmapped its VA. The immutable SMMU leaves name the prepared physical pages.
 // Use their permanent kernel aliases. Keep the CTR read, line operations and completing barrier on the same CPU,
 // re-enabling preemption every 64 pages even for a multi-GiB import. No DMA or process lock is needed.
@@ -159,12 +161,11 @@ bool unmapBlocks(unsigned bank, uint64_t iova, uint64_t bytes) {
     return synced;
 }
 
-bool chargeBudget(uint64_t bytes) {
+bool chargeBudget(uint64_t cost, uint64_t payload = 0) {
     IOLockLock(gLock);
-    const bool fits = bytes <= PF_IOVA_BYTES;           // else no page needs to be wired to know that no run is free
-    const bool charged = bytes && fits && pf_dma_budget_charge(&gBudget, bytes);
+    const bool charged = cost && pf_dma_budget_charge(&gBudget, cost);
     if (!charged) ++gFacts.failed;
-    if (!fits) ++gFacts.no_address;
+    if (payload > PF_IOVA_BYTES) ++gFacts.no_address;
     IOLockUnlock(gLock);
     return charged;
 }
@@ -173,6 +174,14 @@ void returnBudget(uint64_t bytes, bool failed) {
     pf_dma_budget_return(&gBudget, bytes);
     if (failed) ++gFacts.failed;
     IOLockUnlock(gLock);
+}
+
+// Each root stays charged as long as a bank can still walk it, even after a failed install.
+void releaseRoot(unsigned bank) {
+    gRootMem[bank]->release();
+    gRootMem[bank] = nullptr;
+    gRoots[bank] = nullptr;
+    returnBudget(kRootBytes, false);
 }
 
 // One try to take a free context bank and route the CB's streams to it: nullptr, else what failed, with the SMMU as it
@@ -218,9 +227,11 @@ unsigned pf_dma_bank_count() {
 int pf_dma_start() {
     using namespace fastrpcsmmu;
     for (unsigned b = 0; b < PF_CLIENTS; ++b) {
-        IOBufferMemoryDescriptor *root = tablePages(kRootPages);
+        const bool reserved = chargeBudget(kRootBytes);
+        IOBufferMemoryDescriptor *root = reserved ? tablePages(kRootPages) : nullptr;
         if (!root) {
-            for (unsigned k = 0; k < b; ++k) {gRootMem[k]->release(); gRootMem[k] = nullptr;}
+            if (reserved) returnBudget(kRootBytes, true);
+            for (unsigned k = 0; k < b; ++k) releaseRoot(k);
             return -12;
         }
         gRootMem[b] = root;
@@ -232,7 +243,7 @@ int pf_dma_start() {
         cleanTable(gRoots[b], kRootPages * kPage);
     }
     if (!mapSmmu(kSmmuBytes)) {
-        for (unsigned b = 0; b < PF_CLIENTS; ++b) {gRootMem[b]->release(); gRootMem[b] = nullptr;}
+        for (unsigned b = 0; b < PF_CLIENTS; ++b) releaseRoot(b);
         return -12;
     }
     unsigned installed = 0;
@@ -281,9 +292,7 @@ int pf_dma_start() {
                 IOLockUnlock(gLock);
             }
             if (on) continue;
-            gRootMem[b]->release();
-            gRootMem[b] = nullptr;
-            gRoots[b] = nullptr;
+            releaseRoot(b);
         }
         if (failed) return failed;
     }
@@ -328,14 +337,15 @@ OSDefineMetaClassAndStructors(PfBufferMemory, IOBufferMemoryDescriptor)
 PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsigned bank) {
     const uint64_t bytes = pf_dma_allocation_bytes(requested);
     if (bank >= pf_dma_bank_count()) return nullptr;
-    if (!chargeBudget(bytes)) return nullptr;
+    const uint64_t cost = pf_dma_buffer_bytes(bytes, false);
+    if (!chargeBudget(cost, bytes)) return nullptr;
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {
         memory->bank = bank;
         if (memory->initDma(bytes, kernelView)) return memory;
         memory->release();
     }
-    returnBudget(bytes, true);
+    returnBudget(cost, true);
     return nullptr;
 }
 
@@ -365,21 +375,22 @@ bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
     cleanTable(leaf, blocks * kPage);
     iova = mapBlocks(bank, bytes, tables);
     if (!iova) return false;
-    charged = bytes;                        // from here on free() returns the charge
+    payload = bytes;                        // from here on free() returns the charge
     return true;
 }
 
 PfBufferMemory *PfBufferMemory::import(task_t task, uint64_t address, uint64_t bytes, unsigned bank) {
     if (!bytes || (bytes & (kPage - 1)) || !address || (address & (kPage - 1)) || bytes > PF_IOVA_BYTES ||
         bank >= pf_dma_bank_count()) return nullptr;
-    if (!chargeBudget(bytes)) return nullptr;
+    const uint64_t cost = pf_dma_buffer_bytes(bytes, true);
+    if (!chargeBudget(cost, bytes)) return nullptr;
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {
         memory->bank = bank;
         if (memory->initImport(task, address, bytes)) return memory;
         memory->release();
     }
-    returnBudget(bytes, true);
+    returnBudget(cost, true);
     return nullptr;
 }
 
@@ -434,27 +445,27 @@ bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
         return false;
     }
     imported = source;                      // retained and prepared; free() completes it after the SMMU fence
-    charged = bytes;
+    payload = bytes;
     return true;
 }
 
 void PfBufferMemory::cleanForDsp() {
-    if (imported) maintainImport(tables, charged, PfCacheOp::Clean);
+    if (imported) maintainImport(tables, payload, PfCacheOp::Clean);
 }
 void PfBufferMemory::invalidateForCpu() {
-    if (imported) maintainImport(tables, charged, PfCacheOp::Invalidate);
+    if (imported) maintainImport(tables, payload, PfCacheOp::Invalidate);
 }
 
 IOByteCount PfBufferMemory::getLength() const {
-    return imported ? charged : IOBufferMemoryDescriptor::getLength();
+    return imported ? payload : IOBufferMemoryDescriptor::getLength();
 }
 addr64_t PfBufferMemory::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options) {
     if (!imported) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
-    if (offset >= charged) return 0;
+    if (offset >= payload) return 0;
     return imported->getPhysicalSegment(offset, length, options);
 }
 vm_size_t PfBufferMemory::getCapacity() const {
-    return imported ? charged : IOBufferMemoryDescriptor::getCapacity();
+    return imported ? payload : IOBufferMemoryDescriptor::getCapacity();
 }
 void *PfBufferMemory::getBytesNoCopy() {
     return imported ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
@@ -463,22 +474,22 @@ void *PfBufferMemory::getBytesNoCopy() {
 void PfBufferMemory::free() {
     // The translation goes first, and only once the SMMU confirmed it is gone may a caller's pages be unwired and
     // released (imported) or the driver's pages completed. An unconfirmed unmap keeps everything wired.
-    if (iova && !unmapBlocks(bank, iova, charged)) {
+    if (iova && !unmapBlocks(bank, iova, payload)) {
         IOLog("PianoFastrpc: buffer at %#llx (bank %u): the SMMU did not confirm the unmap, memory retained\n",
               (unsigned long long)iova, bank);
         pf_dma_unconfirmed();
         return;
     }
+    const uint64_t cost = pf_dma_buffer_bytes(payload, imported != nullptr);
     if (imported) {
         // A previous reply already returned ownership. Keep any subsequent CPU stores on this final invalidate.
-        maintainImport(tables, charged, PfCacheOp::CleanInvalidate);
+        maintainImport(tables, payload, PfCacheOp::CleanInvalidate);
         imported->complete(kIODirectionInOut);
         imported->release();
         imported = nullptr;
     }
     if (wired) complete();
     if (tables) tables->release();
-    const uint64_t bytes = charged;
     IOBufferMemoryDescriptor::free();
-    if (bytes) returnBudget(bytes, false);
+    if (cost) returnBudget(cost, false);
 }
