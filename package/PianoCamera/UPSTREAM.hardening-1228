@@ -1,0 +1,6 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Origin: onepluspad-2pro-macos fa0a98b5184eed7b10b5b081fe281895f523a3ed
+drivers/soc/camera/ -> package/PianoCamera/
+CciMaster.h,tests/camera_host.cpp
+Wait for halt and reset acknowledgements despite pending errors. Keep queue failures immediate and preserve the auxiliary IRQ mask and deadlines.
+The upstream portions retain the terms in LICENSE.hardening-1228.

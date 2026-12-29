@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+// Upstream portions and adaptations are recorded in UPSTREAM.hardening-1228.
 // CCI0 master 1 on piano: reset, timing, and polled command queues for the rear sensor and its focus actuator.
 // No interrupt is attached. tests/camera_host.cpp models queue execution, both slave addresses, and recovery.
 //
@@ -251,13 +252,13 @@ class CciMaster {
     io_.wr(io_.ctx, kCciIrqClear, bits, "CCI IRQ clear");
     io_.wr(io_.ctx, kCciIrqGlobalClear, 1, "CCI IRQ global clear");
   }
-  // Polls the IRQ status for any of `bits` (or master 1's errors). lastStatus gets the word.
+  // Only the requested bits finish a wait. A queue error can still be pending during HALT_ACK or RST_DONE.
   bool waitBits(uint32_t bits, Transfer transfer = Transfer::sensor)
   {
     const unsigned timeoutUs = transfer == Transfer::auxiliary ? kAuxPhaseUs : kCciTimeoutMs * 1000;
     for (unsigned waited = 0;; waited += 10) {
       lastStatus = transfer == Transfer::auxiliary ? auxIrq() : io_.rd(io_.ctx, kCciIrqStatus);
-      if (lastStatus & (bits | cciErrors(kCciMaster))) return (lastStatus & bits) && !(lastStatus & cciErrors(kCciMaster));
+      if (lastStatus & bits) return true;
       if (waited >= timeoutUs) return false;
       io_.udelay(io_.ctx, 10);
     }
@@ -271,7 +272,8 @@ class CciMaster {
   CciResult run(unsigned q, uint32_t doneBit, Transfer transfer)
   {
     startQueue(q);
-    const bool done = waitBits(doneBit, transfer);
+    const uint32_t errors = cciErrors(kCciMaster);
+    const bool done = waitBits(doneBit | errors, transfer) && !(lastStatus & errors);
     const uint32_t status = lastStatus;
     clearIrq(status);
     if (done) return CciResult::ok;
