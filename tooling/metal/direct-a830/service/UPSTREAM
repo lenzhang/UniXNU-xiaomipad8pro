@@ -1,0 +1,13 @@
+Origin: yzddmr6/onepluspad-2pro-macos
+Revision of all imported material: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Licence: BSD-2-Clause-Patent (LICENSE.DirectTargetPlugin). Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+
+userland/metal/compiler/plugin.cpp -> DirectTargetPlugin.cpp (the four functions Metal's compiler service calls, the
+    signature of the build function and when each output is freed; the compiler behind them is Direct's own)
+userland/metal/shader_abi.h -> ../../c179/direct/DirectCompilerService.inc (the values of three compiler flags)
+userland/metal/driver/Capabilities.mm -> ../../c179/direct/DirectCompilerService.inc (the feature profile of a Mac GPU)
+
+Read and not imported: 96a13357, "metal: implement newLibraryWithDAG with request-15 function specialization". Direct
+already specializes stitched functions with request 15 before request 14 (../../c179/direct/DirectStitch.inc);
+../tests/slim-service/dag_host.py tests that case, two exports of one function with their own constants.
+No donor binary, firmware, calibration or board data is included.
