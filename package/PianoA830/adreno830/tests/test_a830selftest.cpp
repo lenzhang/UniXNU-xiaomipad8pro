@@ -80,6 +80,7 @@ struct World {
     /* the coherence model */
     bool coherent_reads=true,coherent_writes=true,coherent_walk=true;
     bool hang_all=false,no_irq=false,corrupt_scratch=false,hang_coherent_blit=false,hang_coherent_write=false;
+    unsigned irq_after_us=0;   /* from the fence in memory to its interrupt */
     uint32_t pending_fsr=0;uint64_t pending_far=0;
     unsigned policies=0,recoveries=0,allocated=0,released=0,unmaps=0;
     A830CoherenceResult policy{};
@@ -173,6 +174,7 @@ void cpWork(World *w)
         std::this_thread::sleep_for(std::chrono::microseconds(500));
         if(w->execute(job.words)) {
             __atomic_store_n(&w->memptrs[1],job.seq,__ATOMIC_RELEASE);
+            if(w->irq_after_us)std::this_thread::sleep_for(std::chrono::microseconds(w->irq_after_us));
             if(!w->no_irq) {w->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);gGic.deliver(A830_IRQ_GPU);}
         }
         g.lock();
@@ -189,6 +191,15 @@ IOReturn submit(void *ring,const uint32_t *words,size_t count,uint32_t *fence)
     w->cp.cv.notify_all();
     *fence=seq;
     return kIOReturnSuccess;
+}
+
+/* As ringSubmit(): the CP is through with the fence before the submission returns. */
+IOReturn submitSlowly(void *ring,const uint32_t *words,size_t count,uint32_t *fence)
+{
+    World *w=static_cast<World *>(ring);
+    const IOReturn r=submit(ring,words,count,fence);
+    while(__atomic_load_n(&w->memptrs[1],__ATOMIC_ACQUIRE)!=*fence)std::this_thread::yield();
+    return r;
 }
 
 A830SelfTestVm vm(World *w)
@@ -439,6 +450,20 @@ void interruptNotWired()
     finish(refused);
 }
 
+void interruptBehindTheFence()
+{
+    /* the waiter finds the fence at its first look, the interrupt comes 2 ms later: the line works */
+    World *w=world();
+    w->irq_after_us=2000;
+    A830SelfTestEnv e=env(w);
+    e.submit=submitSlowly;
+    A830SelfTest test(e);
+    A830SelfTestReport r{};A830SelfTestFailure f{};
+    EXPECT(test.run(A830_IRQ_GPU,&r,&f)==kIOReturnSuccess);
+    EXPECT(r.scratch==A830SelfTestScratchValue && r.fence_irqs>=1);
+    finish(w);
+}
+
 void fenceAndReadbackFailures()
 {
     World *w=world();
@@ -577,6 +602,7 @@ int main()
     cohtestSequence();
     notCoherent();
     interruptNotWired();
+    interruptBehindTheFence();
     fenceAndReadbackFailures();
     cohtestHang();
     withoutVm();

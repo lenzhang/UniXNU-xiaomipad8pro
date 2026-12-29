@@ -37,6 +37,7 @@ uint32_t v9bNew(unsigned line) {return 0xB9B90000u|line;}
 uint32_t v4Pattern(unsigned word) {return 0x4F4F0000u|word*0x111u;}
 constexpr uint32_t kV9cValue=0xC9C9C9C9u;
 constexpr size_t kPageBytes=4096,kPageWords=kPageBytes/4;
+constexpr uint32_t kInterruptUs=10000,kInterruptStepUs=20;
 }
 
 A830SelfTest::A830SelfTest(const A830SelfTestEnv &env):env_(env) {}
@@ -155,7 +156,13 @@ IOReturn A830SelfTest::memWrite(uint64_t iova,volatile uint32_t *cpu,uint32_t va
     }
     barrier();
     const uint32_t readback=*cpu;
-    const uint64_t after=env_.irq->fenceIrqs();
+    /* The CP writes the number first and raises the interrupt after it. A waiter that finds the number at its first look (the submit
+     * hook gives the ring more words after the fence) is ahead of the interrupt, which is no sign of a line that does not work. */
+    uint64_t after=env_.irq->fenceIrqs();
+    for(uint32_t us=0;after<=before && us<kInterruptUs;us+=kInterruptStepUs) {
+        a830SleepUs(kInterruptStepUs);
+        after=env_.irq->fenceIrqs();
+    }
     if(report) {
         report->scratch=readback;report->fence_irqs=after;report->irq_count=env_.irq->count();
         report->readback=env_.irq->readback();report->router=env_.irq->router();
