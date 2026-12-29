@@ -424,9 +424,9 @@ struct VdevStart {
   bool passive = false, radar = false, pmf = false;
 };
 
-inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
+inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
 {
-  wmiBegin(w, buffer, capacity, kWmiCmdVdevStart);
+  wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
   if (cmd) {
     wmiPut(cmd, 0, start.vdevId);
@@ -464,6 +464,11 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
   }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
   return wmiEnd(w);
+}
+
+inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
+{
+  return assocBuildVdevStartEx(w, buffer, capacity, start, false);
 }
 
 struct VdevStartResp {
@@ -656,6 +661,20 @@ inline uint32_t assocBuildPeerDelete(WmiWriter &w, uint8_t *buffer, uint32_t cap
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
     for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
+  }
+  return wmiEnd(w);
+}
+
+// Frames the firmware still holds for a peer are dropped, for every traffic identifier in the bitmap.
+inline uint32_t assocBuildPeerFlushTids(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer,
+                                        uint32_t tidBitmap = 0xffffffffu)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdPeerFlushTids);
+  uint8_t *cmd = wmiStruct(w, kWmiTagPeerFlushTidsCmd, kWmiPeerFlushTidsWords);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId);
+    for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
+    wmiPut(cmd, 3, tidBitmap);
   }
   return wmiEnd(w);
 }
@@ -960,13 +979,6 @@ inline uint32_t assocBuildMgmtTx(WmiWriter &w, uint8_t *buffer, uint32_t capacit
   return assocBuildTxFrame(w, buffer, capacity, kWmiCmdMgmtTxSend, kWmiTagMgmtTxSendCmd, tx);
 }
 
-// Unicast off-channel 802.11 Data TX on a P2P_DEVICE vdev (AWDL M2): identical 8-word fixed TLV + up to 64 B inline bytes,
-// sent with WMI_OFFCHAN_DATA_TX_SEND_CMDID (0x07009) and WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD (0x283).
-inline uint32_t assocBuildOffchanDataTx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const MgmtTx &tx)
-{
-  return assocBuildTxFrame(w, buffer, capacity, kWmiCmdOffchanDataTxSend, kWmiTagOffchanDataTxSendCmd, tx);
-}
-
 struct MgmtTxComplete {
   bool seen = false;
   uint32_t descId = 0, status = 0, pdevId = 0;
@@ -989,11 +1001,6 @@ inline bool assocParseTxComplete(MgmtTxComplete &out, const uint8_t *payload, ui
 inline bool assocParseMgmtTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length)
 {
   return assocParseTxComplete(out, payload, length, kWmiTagMgmtTxComplEvent);
-}
-
-inline bool assocParseOffchanDataTxComplete(MgmtTxComplete &out, const uint8_t *payload, uint32_t length)
-{
-  return assocParseTxComplete(out, payload, length, kWmiTagOffchanDataTxComplEvent);
 }
 
 }  // namespace pianowifi

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "WifiAwdlBridge.h"
 #include "WifiBa.h"
 #include "WifiChannels.h"
 #include "WifiConnMonitor.h"
@@ -21,14 +22,8 @@ constexpr uint32_t packetIovaBytes(uint32_t level, uint32_t pre)
 struct DmaConfig {
   uint32_t level = 0;
   uint32_t imageSegments = 0, phyBytes = 0, auxBytes = 0;
-  bool crashDump = false, mode = false, rx = false, dp = false, reoPool = false, awdl = false;
+  bool crashDump = false, mode = false, rx = false, dp = false, reoPool = false;
 };
-
-// AWDL TX DMA slot pools (only allocated when piano-wifi-awdl=1):
-//   M1 management/action: 4 * 2 KiB = 8 KiB
-//   M2 off-channel / multicast data: 16 * 2 KiB = 32 KiB
-constexpr uint32_t kAwdlMgmtTxSlots = 4u, kAwdlMgmtTxSlotBytes = 2048u;
-constexpr uint32_t kAwdlDataTxSlots = 16u, kAwdlDataTxSlotBytes = 2048u;
 
 // Captured WLFW requests for WCN7860 (docs/drivers/wifi.md, seventh round).
 // Firmware chooses its regions after MHI starts. If they don't fit, WLFW can ask for smaller pieces or refuse startup.
@@ -105,10 +100,8 @@ inline uint32_t dmaWindowBytes(const DmaConfig &c)
     if (c.level >= 8) {
       charge(kConnProbeTries * kConnApProbeBytes);
       charge(kSaQuerySlotBytes);   // wifi-sa-query: the SA Query response's frame
-      if (c.awdl) {
-        charge(kAwdlMgmtTxSlotBytes, kAwdlMgmtTxSlots);   // piano-wifi-awdl=1: PSF/MIF/Action WMI_MGMT_TX pool
-        charge(kAwdlDataTxSlotBytes, kAwdlDataTxSlots);   // piano-wifi-awdl=1: M2 off-channel Data TX pool (32 KiB)
-      }
+      charge(kAwdlMgmtBufBytes, kAwdlMgmtBufCount);   // AWDL's frames and its peer's reorder queues, taken when AirDrop first asks
+      charge(kAwdlReoqBytes * kAwdlReoqSlots);
       if (c.rx && c.dp) {
         charge(9 * 4);
         charge(kDpTclEntries * kDpTclEntryWords * 4);

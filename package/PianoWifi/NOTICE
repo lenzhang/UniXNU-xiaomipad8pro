@@ -47,19 +47,12 @@ headers retained; PianoWifi.cpp (msixInterrupt, irqOpen, irqClose, workSleep,
 turnMark, turnMoves, turnSleep), WifiCe.h cePending and WifiDp.h
 dpTrafficPending follow the shape of its Sm8750Wifi.cpp, WifiCe.h and WifiDp.h.
 
-The AWDL (Apple Wireless Direct Link) software engine files are copied from two
-BSD-2-Clause-Patent repositories with their SPDX headers retained:
-package/PianoWifi/awdl/nw_awdl_proto.{h,c} and nw_p2p_awdl.{h,c} are verbatim
-copies of zus12873/Ath12kWifi commit 9f32a5e (include/ and src/);
-WifiAwdlIoucRing.h is a verbatim copy and WifiAwdlCore.h an adapted copy (its
-nw_abi.h/WifiScan.h includes replaced by PianoWifiAwdlAbi.h, our own ABI) of
-zus12873/UniXNU-sheng commit 25d8b33 (package/). Nothing from the GPL-2.0
-tools/patches of Ath12kWifi or from QcaBluetooth, and nothing from nw_abi.h
-(no SPDX header), was read into the code; only hardware facts were used.
-
-WifiAwdlEngine.h's data path (the data selection opened for a heard peer only,
-the retry by completion status, A-MSDU, +HTC and RFC 1042 wrapped receive, the
-128-frame queue) and WifiDp.h's reassembly of AWDL MSDUs over several buffers
-follow WifiAwdlBridge.h, WifiAwdlFrame.h and WifiDp.h of onepluspad-2pro-macos
-8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent), with its
-corrections 6c2cdadd and d39895bb. The code here is written for this driver.
+AWDL (Apple Wireless Direct Link) is adapted from yzddmr6/onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent, Copyright (c)
+2026 yzddMr6 and contributors, all rights reserved; SPDX headers retained):
+PianoAwdl/ (its UPSTREAM maps every file and revision), WifiAwdlBridge.h,
+WifiAwdlFrame.h, tests/awdl_bridge_host.cpp and tests/awdl_radio_host.cpp are
+adapted copies; PianoWifiAwdlGlue.h follows the AWDL part of Sm8750Wifi.cpp;
+WifiDp.h, WifiHtt.h, WifiHw.h, WifiWmi.h, WifiAssoc.h, WifiNet.h,
+WifiApple80211.h and PianoWifi80211.h carry its AWDL hunks, merged into this
+driver's receive path.

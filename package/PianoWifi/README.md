@@ -121,7 +121,8 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/reg11d_host.cpp` | `WifiReg11d.h`: the 11d scan-start/stop commands and the new-country event read back from their bytes, the decision sequence (service bit, mode 0, one change per association, no invalid or carried code), and the apply through the SET51 transaction (send once, the regulatory answer applies, the snapshot and its channel list follow, rejection and timeout refuse) |
 | `tests/rejoin_regdb_model_host.cpp` | standalone ASan/UBSan coverage of scan-first recovery and RX buffer accounting after involuntary loss, menu and wake join intent, firmware country and channel filtering, and scan/GET103 security fields |
 | `tests/irq_sleep_host.cpp`, `tests/msix_host.cpp` | `WifiIrq.h`: the masked receiver and the thread's sleep against a register model (an idle minute, a message during a turn, a lost interrupt against a late one, 1000 minutes of a settled association, a line that is off, power taken away, a time that falls due during the turn); `WifiMsix.h`: the route, the ring words, the counters and a storm of a vector nobody owns |
-| `tests/awdl_control_host.cpp` | `PianoWifiAwdlControl.h`: every AWDL request the ladder's thread has to see kicks it after the store; a refused one and a read do not |
+| `tests/awdl_bridge_host.cpp`, `tests/awdl_radio_host.cpp` | `WifiAwdlBridge.h`, `WifiAwdlFrame.h` and the receive path's AWDL half: bring-up, templates, data and its retry, A-MSDU, peers coming and going, en0 beside it, teardown |
+| `tests/awdl_transfer_host.cpp`, `tests/awdl_transfer_sources.py` | files in both directions with two devices beside a station transfer, across a sleep, through `PianoWifi.cpp`'s own receive turn |
 
 The offline rejoin suite uses synthetic firmware rules and an AP that changes channel across station generations. It models
 SET22 disassociate followed by SET19 OFF/ON and a fresh SET20 from the client's saved network after ON or wake. Multi-AP
