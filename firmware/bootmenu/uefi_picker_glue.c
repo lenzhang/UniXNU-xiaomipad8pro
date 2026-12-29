@@ -3,6 +3,8 @@
 #include "pogo_sm8750_backend.h"
 #include "pogo_uefi_kb.h"
 #include "piano_gh_wdt.h"
+#include "touch/pointer.h"
+#include "touch/confirm.h"
 
 #include <Protocol/AbsolutePointer.h>
 #include <Library/TimerLib.h>
@@ -88,7 +90,7 @@ struct contact {
     EFI_ABSOLUTE_POINTER_PROTOCOL *source;
     EFI_ABSOLUTE_POINTER_MODE axes;
     uint64_t pressed, quiet_until;
-    bool down, drained;
+    bool down, drained, owned;
     int target;
 };
 
@@ -112,9 +114,13 @@ static int pixel_index(uint64_t value, uint64_t low, uint64_t high, int size)
     return (int)left;
 }
 
-static void contact_start(struct contact *c)
+static void contact_start(struct contact *c, const struct picker_surface *surface, bool resume)
 {
     EFI_ABSOLUTE_POINTER_PROTOCOL *p = absolute_pointer();
+    if (!p) {
+        p = piano_pointer_open(surface->height > surface->width, resume);
+        c->owned = p != NULL;
+    }
     if (!p || !p->Mode || !p->GetState || !p->WaitForInput || !gBS->CheckEvent ||
         p->Mode->AbsoluteMaxX <= p->Mode->AbsoluteMinX || p->Mode->AbsoluteMaxY <= p->Mode->AbsoluteMinY)
         return;
@@ -129,7 +135,9 @@ static bool contact_poll(struct contact *c, EFI_ABSOLUTE_POINTER_STATE *sample)
     EFI_ABSOLUTE_POINTER_PROTOCOL *p = c->source;
     if (!p)
         return false;
-    if (absolute_pointer() != p || !p->WaitForInput)
+    if (c->owned && !piano_pointer_service())
+        goto detached;
+    if ((!c->owned && absolute_pointer() != p) || !p->WaitForInput)
         goto detached;
     EFI_STATUS status = gBS->CheckEvent(p->WaitForInput);
     if (status == EFI_NOT_READY) {
@@ -138,7 +146,7 @@ static bool contact_poll(struct contact *c, EFI_ABSOLUTE_POINTER_STATE *sample)
         c->drained = true;
         return false;
     }
-    if (status != EFI_SUCCESS || absolute_pointer() != p || !p->GetState || !p->Mode ||
+    if (status != EFI_SUCCESS || (!c->owned && absolute_pointer() != p) || !p->GetState || !p->Mode ||
         p->Mode->AbsoluteMinX != c->axes.AbsoluteMinX || p->Mode->AbsoluteMaxX != c->axes.AbsoluteMaxX ||
         p->Mode->AbsoluteMinY != c->axes.AbsoluteMinY || p->Mode->AbsoluteMaxY != c->axes.AbsoluteMaxY)
         goto detached;
@@ -146,6 +154,8 @@ static bool contact_poll(struct contact *c, EFI_ABSOLUTE_POINTER_STATE *sample)
     if (status == EFI_SUCCESS || status == EFI_NOT_READY)
         return status == EFI_SUCCESS;
 detached:
+    if (c->owned)
+        piano_pointer_close();
     c->source = NULL;
     return false;
 }
@@ -161,7 +171,8 @@ static int contact_update(struct contact *c, const EFI_ABSOLUTE_POINTER_STATE *s
 
     int x = pixel_index(sample->CurrentX, c->axes.AbsoluteMinX, c->axes.AbsoluteMaxX, surface->width);
     int y = pixel_index(sample->CurrentY, c->axes.AbsoluteMinY, c->axes.AbsoluteMaxY, surface->height);
-    int hit = picker_hit_test(surface, state, x, y);
+    int hit = state ? picker_hit_test(surface, state, x, y) :
+                      (y < 0 ? -1 : piano_confirm_zone(x, surface->width));
     if (sample->ActiveButtons) {
         if (!c->down) {
             c->down = true;
@@ -184,6 +195,69 @@ static int contact_update(struct contact *c, const EFI_ABSOLUTE_POINTER_STATE *s
     return hit;
 }
 
+/* A separate question must drain its own input. Reuse the card gesture
+ * rules, including drag cancellation and keyboard precedence. */
+static struct {
+    struct contact contact;
+    struct picker_surface surface;
+    uint64_t start, limit;
+} confirmation;
+
+void piano_confirm_begin(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, UINTN fallback_sec)
+{
+    if (!surface_from_gop(gop, &confirmation.surface))
+        return;
+    confirmation.contact = (struct contact){0};
+    confirmation.start = GetPerformanceCounter();
+    confirmation.limit = (uint64_t)(fallback_sec ? fallback_sec : 1) * 1000 * NS_PER_MS;
+    contact_start(&confirmation.contact, &confirmation.surface, true);
+}
+
+bool piano_confirm_active(void)
+{
+    return confirmation.contact.source != NULL;
+}
+
+bool piano_confirm_wait(EFI_INPUT_KEY *key, bool choices,
+                        BOOLEAN (*poll)(EFI_INPUT_KEY *, BOOLEAN *), BOOLEAN (*failed)(void))
+{
+    uint64_t idle = GetTimeInNanoSecond(GetPerformanceCounter() - confirmation.start);
+    while (!failed()) {
+        EFI_ABSOLUTE_POINTER_STATE sample;
+        bool received = contact_poll(&confirmation.contact, &sample);
+        bool keyed = poll(key, NULL);
+        uint64_t now = GetTimeInNanoSecond(GetPerformanceCounter() - confirmation.start);
+        int zone = contact_update(&confirmation.contact, received ? &sample : NULL,
+                                  &confirmation.surface, NULL, now, keyed);
+        if (keyed)
+            return true;
+        if (now - idle >= confirmation.limit)
+            return false;
+        if (zone >= 0) {
+            *key = (EFI_INPUT_KEY){0};
+            if (zone == 1)
+                key->UnicodeChar = '\r';
+            else if (choices)
+                key->ScanCode = zone == 0 ? SCAN_UP : SCAN_DOWN;
+            else
+                key->ScanCode = SCAN_ESC;
+            return true;
+        }
+        PianoGhWdtPing();
+        UINTN delay = piano_pointer_delay(POLL_US);
+        if (delay && gBS->Stall(delay) != EFI_SUCCESS)
+            return false;
+    }
+    return false;
+}
+
+void piano_confirm_end(void)
+{
+    if (confirmation.contact.owned)
+        piano_pointer_close();
+    confirmation.contact = (struct contact){0};
+}
+
 static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                              enum picker_item preferred, unsigned available_mask, unsigned option_actions,
                              uint32_t countdown_ms, enum picker_action *action,
@@ -194,7 +268,8 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input = gST->ConIn;
 
     *action = PICKER_NO_ACTION;
-    if ((!pogo && (!input || !input->ReadKeyStroke)) || !surface_from_gop(gop, &surface))
+    if ((!pogo && (!input || !input->ReadKeyStroke) && !gBS->SignalEvent) ||
+        !surface_from_gop(gop, &surface))
         return EFI_UNSUPPORTED;
     picker_init(&state, preferred, available_mask, option_actions, countdown_ms);
     if (!picker_render(&surface, &state, NULL))
@@ -208,28 +283,37 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     int confirm_guard = 0;
     bool pogo_first = false;
     struct contact contact = {0};
-    contact_start(&contact);
+    contact_start(&contact, &surface, false);
+    EFI_STATUS status;
+    const bool keys = pogo || (input && input->ReadKeyStroke);
     for (;;) {
         enum picker_event event = PICKER_IGNORE;
         bool from_pogo = false;
         EFI_ABSOLUTE_POINTER_STATE sample;
         bool received = contact_poll(&contact, &sample);
+        if (!keys && !contact.source) {
+            status = EFI_UNSUPPORTED;
+            break;
+        }
         EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
         if (pogo && pogo->state != POGO_UEFI_RUNNING) {
             gBS->RestoreTPL(tpl);
-            return EFI_ABORTED;
+            status = EFI_ABORTED;
+            break;
         }
         if (pogo)
             pogo_uefi_kb_poll(pogo, GetTimeInNanoSecond(GetPerformanceCounter() - start) / NS_PER_MS);
-        EFI_STATUS status = read_picker_event(input, pogo, &pogo_first, &from_pogo, &event);
+        status = read_picker_event(input, pogo, &pogo_first, &from_pogo, &event);
         gBS->RestoreTPL(tpl);
         if (status != EFI_SUCCESS)
-            return status;
+            break;
 
         uint64_t now = GetTimeInNanoSecond(GetPerformanceCounter() - start);
         struct picker_state before = state;
-        if (event == PICKER_BACK && !state.in_options)
-            return EFI_ABORTED;
+        if (event == PICKER_BACK && !state.in_options) {
+            status = EFI_ABORTED;
+            break;
+        }
 
         /* Mapped keys retain priority even at expiry. An unfinished tap
          * never changes focus or extends the deadline. Expiry beats lift. */
@@ -263,7 +347,7 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         }
 
         if (*action != PICKER_NO_ACTION)
-            return EFI_SUCCESS;
+            break;
 
         struct picker_rect dirty = picker_dirty(&surface, &before, &state);
         if (dirty.width)
@@ -273,10 +357,15 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
          * from a periodic timer event (that would keep a spinning DXE alive). */
         PianoGhWdtPing();
 
-        status = gBS->Stall(POLL_US);
+        UINTN delay = piano_pointer_delay(POLL_US);
+        if (delay)
+            status = gBS->Stall(delay);
         if (status != EFI_SUCCESS)
-            return status;
+            break;
     }
+    if (contact.owned)
+        piano_pointer_close();
+    return status;
 }
 
 EFI_STATUS uefi_picker_run_with_pogo(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,

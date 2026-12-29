@@ -70,23 +70,45 @@ all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-
 POINTER_OBJS = $(addprefix $(OUT)/pointer-,apple_picker.o uefi_picker_glue.o pogo_uefi_kb.o pogo_sm8750_backend.o)
 TOUCH_HEADERS = $(addprefix ../../package/PianoTouch/,TouchTrack.h TouchMatrix.h Nt36532.h)
 
+# The legacy EFI fixtures have no panel. The controller replay supplies
+# the chip-select bus and both synthetic images behind the real driver.
+PANEL_C = touch/pointer.c test/picker_no_panel.c
+PANEL_H = touch/pointer.h touch/controller.h touch/confirm.h
+GLUE_HEADERS += $(PANEL_H)
+
+$(OUT)/pointer-panel.o: touch/pointer.c $(PANEL_H) $(MOCK_HEADERS) | $(OUT)
+	$(CC) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
+
+$(OUT)/pointer-none.o: test/picker_no_panel.c touch/controller.h | $(OUT)
+	$(CC) -I. -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
+
+$(OUT)/panel-replay: test/picker_touch.cpp test/picker_controller.h touch/controller.cpp touch/panel.h $(PANEL_H) $(TOUCH_HEADERS) ../../package/PianoTouch/TouchPace.h ../../package/PianoTouch/Se2Bus.h $(POINTER_OBJS) $(OUT)/pointer-panel.o
+	$(CXX) $(MOCK) -I. -I../../package/PianoTouch -std=c++17 $(WARN) $(SANITIZE) $(filter %.cpp %.o,$^) -o $@
+
+$(OUT)/panel-spi: test/picker_spi_timing.cpp touch/TouchSpiTiming.h | $(OUT)
+	$(CXX) -Itouch -std=c++17 $(WARN) $(SANITIZE) $< -o $@
+
 $(OUT)/pointer-%.o: %.c $(HEADERS) $(GLUE_HEADERS) $(SM8750_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
 
-$(OUT)/piano-pointer-test: test/piano_pointer_test.cpp $(TOUCH_HEADERS) $(POINTER_OBJS)
-	$(CXX) $(CPPFLAGS) $(MOCK) -I. -std=c++17 $(WARN) $(SANITIZE) $< $(POINTER_OBJS) -o $@
+$(OUT)/piano-pointer-test: test/piano_pointer_test.cpp $(OUT)/pointer-panel.o $(OUT)/pointer-none.o $(TOUCH_HEADERS) $(POINTER_OBJS)
+	$(CXX) $(CPPFLAGS) $(MOCK) -I. -std=c++17 $(WARN) $(SANITIZE) $< $(filter %.o,$^) -o $@
 
 clean:
+	rm -f $(OUT)/pointer-panel.o $(OUT)/pointer-none.o $(OUT)/panel-replay $(OUT)/panel-spi
 	rm -f $(POINTER_OBJS) "$(OUT)/piano-pointer-test"
 	rm -f "$(SPRITE_STAMP)" $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
 	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
 
-test: all $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
+test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
 	$(OUT)/host-preview
 	$(OUT)/host-preview-sanitized
 	$(OUT)/uefi-picker-test
 	$(OUT)/piano-pointer-test
+	$(OUT)/panel-replay
+	$(OUT)/panel-spi
+	python3 -B test/picker_stage.py
 	$(OUT)/pogo-uefi-kb-test
 	$(OUT)/pogo-sm8750-test
 	$(OUT)/pogo-uefi-platform-test
@@ -181,16 +203,16 @@ $(OUT)/piano_tools_logic-aarch64.o: piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT
 $(OUT)/uefi_picker_record-aarch64.o: uefi_picker_record.c $(RECORD_HEADERS) | $(OUT)
 	$(CLANG) $(AARCH64) $(CPPFLAGS) $(FREESTANDING) -O2 -c $< -o $@
 
-$(OUT)/uefi-picker-test: test/uefi_picker_test.c apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_uefi_kb.c pogo_sm8750_backend.c uefi_picker_record.c $(HEADERS) $(GLUE_HEADERS) $(DISK_HEADERS) $(SM8750_HEADERS) $(RECORD_HEADERS) | $(OUT)
+$(OUT)/uefi-picker-test: $(PANEL_C) $(PANEL_H) test/uefi_picker_test.c apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_uefi_kb.c pogo_sm8750_backend.c uefi_picker_record.c $(HEADERS) $(GLUE_HEADERS) $(DISK_HEADERS) $(SM8750_HEADERS) $(RECORD_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
 
 $(OUT)/pogo-uefi-kb-test: test/pogo_uefi_kb_test.c pogo_uefi_kb.c apple_picker.c $(POGO_HEADERS) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
 
-$(OUT)/pogo-sm8750-test: test/pogo_sm8750_test.c pogo_sm8750_backend.c pogo_uefi_kb.c uefi_picker_glue.c apple_picker.c $(HEADERS) $(GLUE_HEADERS) $(SM8750_HEADERS) | $(OUT)
+$(OUT)/pogo-sm8750-test: $(PANEL_C) $(PANEL_H) test/pogo_sm8750_test.c pogo_sm8750_backend.c pogo_uefi_kb.c uefi_picker_glue.c apple_picker.c $(HEADERS) $(GLUE_HEADERS) $(SM8750_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
 
-$(OUT)/pogo-uefi-platform-test: test/pogo_uefi_platform_test.c pogo_uefi_platform.c pogo_sm8750_backend.c pogo_uefi_kb.c uefi_picker_glue.c apple_picker.c $(HEADERS) $(PLATFORM_HEADERS) | $(OUT)
+$(OUT)/pogo-uefi-platform-test: $(PANEL_C) $(PANEL_H) test/pogo_uefi_platform_test.c pogo_uefi_platform.c pogo_sm8750_backend.c pogo_uefi_kb.c uefi_picker_glue.c apple_picker.c $(HEADERS) $(PLATFORM_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
 
 $(OUT)/piano-tools-test: test/piano_tools_test.c piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT)

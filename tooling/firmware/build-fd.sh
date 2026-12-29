@@ -57,6 +57,14 @@ ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 build_args=(firmware --skip-preflight -j "${JOBS:-10}")
 picker_check=(--require-picker)
 cleanup_paths=()
+# Keep both panel images and any per-unit mapping in the disposable package.
+package_dir=$(mktemp -d "$D/out/fd/package.XXXXXX")
+cleanup_paths+=("$package_dir")
+trap 'rm -rf "${cleanup_paths[@]}"' EXIT
+cp -R "$R/UniXNU/package/." "$package_dir"
+lib=$package_dir/UniXNUPkg/Library/UniXNULib
+python3 firmware/bootmenu/touch/stage.py "$lib/PianoPicker"
+build_args+=(--local-module "package:main=$package_dir")
 if [ "$sprites" = private-v4 ]; then
   if [ -n "${PIANO_PRIVATE_FD_DIR:-}" ]; then
     mkdir -p "$PIANO_PRIVATE_FD_DIR"
@@ -66,19 +74,12 @@ if [ "$sprites" = private-v4 ]; then
     mkdir -p "$FD_DIR"
   fi
   FD_FILE=$FD_DIR/piano-uefi-A-bundled.fd
-  # Use a separate package overlay. The shared checkout receives only neutral sources.
-  package_dir=$(mktemp -d "$D/out/fd/package.XXXXXX")
-  cleanup_paths+=("$package_dir")
-  trap 'rm -rf "${cleanup_paths[@]}"' EXIT
-  cp -R "$R/UniXNU/package/." "$package_dir"
-  lib=$package_dir/UniXNUPkg/Library/UniXNULib
   cp "$PRIVATE_SPRITE_DIR/picker_private_sprites.h" "$lib/PianoPicker/"
   cat >> "$lib/UniXNULib.inf" <<'EOF'
 
 [BuildOptions]
   GCC:*_*_AARCH64_CC_FLAGS = -DPICKER_PRIVATE_SPRITES
 EOF
-  build_args+=(--local-module "package:main=$package_dir")
   picker_check=(--private-picker)
   if [ -n "${icon_dir:-}" ]; then picker_check+=(--icon-dir "$icon_dir"); fi
 fi

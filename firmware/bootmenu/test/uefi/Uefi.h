@@ -37,6 +37,8 @@ typedef uint16_t CHAR16;
 #define EFI_ABORTED EFIERR(21)
 #define EFI_COMPROMISED_DATA EFIERR(33)
 
+typedef UINT8 BOOLEAN;
+#define EVT_NOTIFY_WAIT 0x00000100u
 #define EVT_NOTIFY_SIGNAL 0x00000200u
 #define TPL_CALLBACK 8
 #define TPL_NOTIFY 16
@@ -85,6 +87,7 @@ typedef struct {
     EFI_STATUS (*CreateEventEx)(UINT32, EFI_TPL, EFI_EVENT_NOTIFY, const void *, const EFI_GUID *, EFI_EVENT *);
     EFI_STATUS (*CloseEvent)(EFI_EVENT);
     EFI_STATUS (*CheckEvent)(EFI_EVENT);
+    EFI_STATUS (*SignalEvent)(EFI_EVENT);
 } EFI_BOOT_SERVICES;
 
 static inline EFI_TPL mock_raise_tpl(EFI_TPL tpl)
