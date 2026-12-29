@@ -42,13 +42,26 @@ def _image_problems(image):
         return [f'{UEFI}: {error}']
 
 
+def recipe_rows(recipe):
+    """[(url, sha256, bytes)] of the published files RECIPE asks for, in order."""
+    return [(f'{recipe["sources"][row["source"]]}/{row["path"]}', row['sha256'], row['bytes']) for row in recipe['files']]
+
+
+def uefi_rows(directory):
+    """[(url, sha256, bytes)] of the published files DIRECTORY's UEFI recipe asks for, or [] when UEFI is already built."""
+    directory = Path(directory)
+    if (directory / UEFI).is_file() or not (directory / RECIPE[0]).is_file():
+        return []
+    return recipe_rows(json.loads((directory / RECIPE[0]).read_text()))
+
+
 def uefi(directory, encoder, fetch):
     """The UEFI image in DIRECTORY, made from a release's recipe where there is one. FETCH([(url, sha256, bytes)]) gives the published
     files as bytes, in that order."""
     directory = Path(directory)
     if not (directory / UEFI).is_file():
         recipe = json.loads((directory / RECIPE[0]).read_text())
-        files = fetch([(f'{recipe["sources"][row["source"]]}/{row["path"]}', row['sha256'], row['bytes']) for row in recipe['files']])
+        files = fetch(recipe_rows(recipe))
         image = uefi_recipe.rebuild(recipe, (directory / RECIPE[1]).read_bytes(), files, encoder)
         if found := _image_problems(image):
             raise ValueError('; '.join(found))

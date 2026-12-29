@@ -11,6 +11,7 @@ Every function returns or stages the same things: the ESP files of one version, 
 the parts of boot_a, and this repository's programs for macOS's own updater. RELEASE says what they are made for."""
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,6 +21,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import threading
 
 from board import REPO
 import adopted
@@ -95,8 +98,63 @@ def store_window(first, pages, part):
     return Window(part.name, (first - part.first) * PAGE, pages, first)
 
 
-def published(release, cache, rows):
+class _LockedProgress:
+    """Thread-safe wrapper over transfer.Progress for concurrent UEFI module fetches and network_change cancellation."""
+
+    def __init__(self, progress):
+        self.progress = progress
+        self.lock = threading.Lock()
+
+    def add(self, count):
+        with self.lock:
+            return self.progress.add(count)
+
+
+def setup_recipe_rows(cache):
+    """Remote [(url, sha256, bytes)] rows of the setup archive's UEFI recipe in CACHE, or [] when uefi.img is prebuilt."""
+    archive = Path(cache) / tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']['setup']
+    if not archive.is_file():
+        return []
+    recipe = None
+    has_image = False
+    proc = subprocess.Popen(['zstd', '-d', '-q', '-c', str(archive)], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue
+                if member.name == f'setup/{release_files.UEFI}':
+                    has_image = True
+                elif member.name == f'setup/{release_files.RECIPE[0]}':
+                    recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f'{archive.name}: zstd exited with {rc}')
+    if has_image or not recipe:
+        return []
+    return [row for row in release_files.recipe_rows(recipe) if not row[0].startswith('tablet://stock/')]
+
+
+def prefetch_uefi(release, cache, progress=None):
+    """Pre-fetch remote UEFI recipe modules into CACHE/uefi during the download step (while 'Change network or proxy'
+    is active), so unpacked() at 65% builds uefi.img completely offline."""
+    remote = setup_recipe_rows(cache)
+    if not remote:
+        return
+    unique = {}
+    for row in remote:
+        unique.setdefault(row[1], row)
+    if progress is not None:
+        progress.total += sum(size for *_, size in unique.values())
+    release.status('uefi')
+    published(release, Path(cache) / 'uefi', list(unique.values()), progress=progress)
+
+
+def published(release, cache, rows, progress=None):
     """The files ROWS, [(url, sha256, bytes)], from their publishers' repositories (or this tablet's Android for tablet://stock/)."""
+    cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
     tablet_prefix = 'tablet://stock/'
     tablet_wanted = [row[0].removeprefix(tablet_prefix) for row in rows if row[0].startswith(tablet_prefix)]
@@ -105,24 +163,39 @@ def published(release, cache, rows):
         with stock_firmware.stock(release.shell) as reader:
             known = stock_firmware.installed_set(reader)
             tablet_data = stock_firmware.collect(reader, known, tablet_wanted)
-    remote = [row for row in rows if not row[0].startswith(tablet_prefix)]
-    quiet = Progress(None, 'download', sum(size for *_, size in remote))
+    unique_remote = {}
+    for row in rows:
+        if not row[0].startswith(tablet_prefix):
+            unique_remote.setdefault(row[1], row)
+    base_progress = progress if progress is not None else Progress(
+        release.progress, 'download', sum(size for *_, size in unique_remote.values()))
+    track = _LockedProgress(base_progress)
 
-    def one(row):
+    def fetch_remote(row):
         url, digest, size = row
+        if release.published:
+            url = release.published + url.removeprefix('https://raw.githubusercontent.com')
+        path = cache / digest
+        if path.is_file() and transfer.digest(path) == digest:
+            if track.add(size) is False:
+                raise InterruptedError('download interrupted')
+            return
+        transfer.get(url, path, track, digest)
+
+    if unique_remote:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(fetch_remote, unique_remote.values()))
+
+    result = []
+    for url, digest, size in rows:
         if url.startswith(tablet_prefix):
             data = tablet_data[url.removeprefix(tablet_prefix)]
             if len(data) != size or userland_seed.digest(data) != digest:
                 raise ValueError(f'{url} does not match the UEFI recipe')
-            return data
-        if release.published:
-            url = release.published + url.removeprefix('https://raw.githubusercontent.com')
-        path = cache / digest
-        if not path.is_file() or transfer.digest(path) != digest:
-            transfer.get(url, path, quiet, digest)
-        return path.read_bytes()
-    with ThreadPoolExecutor(8) as pool:
-        return list(pool.map(one, rows))
+            result.append(data)
+        else:
+            result.append((cache / digest).read_bytes())
+    return result
 
 
 def unpacked(release, cache, work):
@@ -190,13 +263,24 @@ def collection(output, kernelcache, reader, known, status):
 
 def driver_files(kc, reader, known, tree):
     """The files the drivers read from the ESP at run time, those the collection's pins name. A pin of one unit's own data has no digest
-    a release could know: that file stays what the ESP has."""
-    pins = run_time_firmware.pins_in(Path(kc).read_bytes())
-    wanted = {pin['path']: pin['sha256'] for pin in pins if not pin['private']}
+    a release could know: that file stays what the ESP has. When this tablet's verified known-set binary differs from the build host's
+    pin (for example os4 vs os3 PianoVideo/vpu35_4v.mbn), rewrite the collection's PianoFw1 pin to match."""
+    kc = Path(kc)
+    raw_kc = kc.read_bytes()
+    pins = run_time_firmware.pins_in(raw_kc)
+    by_path = {pin['path']: pin for pin in pins if not pin['private']}
+    wanted = {path: pin['sha256'] for path, pin in by_path.items()}
+    updates = {}
     for name, data in stock_firmware.collect(reader, known, (), wanted).items():
         path = tree / run_time_firmware.ESP_DIR / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        sha = hashlib.sha256(data).hexdigest()
+        pin = by_path[name]
+        if (len(data), sha) != (pin['size'], pin['sha256']):
+            updates[name] = (len(data), sha)
+    if updates:
+        kc.write_bytes(run_time_firmware.repin_kc(raw_kc, updates))
 
 
 def apple_trust(images):
@@ -320,6 +404,7 @@ class Making:
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
         transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, release.status)
+        prefetch_uefi(release, cache, fetched)
         images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
 
         def report(step, done, total):
@@ -448,6 +533,7 @@ def update(esp, installed, downloads, release):
             apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
             system.trust(apple, ())
         transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        prefetch_uefi(release, cache, fetched)
         release.status('apple')
         archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
         output = unpacked(release, cache, work)

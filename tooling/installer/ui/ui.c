@@ -70,10 +70,11 @@ enum {
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
     S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP,
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
+    S_ETA_TOTAL_STAGE, S_ETA_TOTAL_ONLY, S_ETA_ESTIMATING_STAGE, S_STEP_EST_MIN, S_STEP_EST_LESS, S_STEP_ELAPSED, S_STEP_LEFT, S_STEP_DONE_TOOK,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
-    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
+    S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -147,7 +148,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_PASSWORD] = { "密码", "Password" },
     [S_SHOW] = { "显示", "Show" },
     [S_HIDE] = { "隐藏", "Hide" },
-    [S_PROXY] = { "HTTP 代理（可选）", "HTTP proxy (optional)" },
+    [S_PROXY] = { "HTTP 代理（可选，国内直连一般无需填写）", "HTTP proxy (optional)" },
     [S_PROXY_HINT] = { "主机:端口", "host:port" },
     [S_CONNECT] = { "连接", "Connect" },
     [S_CONNECTING] = { "正在连接 %s…", "Connecting to %s…" },
@@ -176,6 +177,14 @@ static const char *const STR[S_COUNT][2] = {
     [S_RESTORING] = { "正在恢复 Android", "Restoring Android" },
     [S_ETA_MIN] = { "剩余约 %d 分钟", "About %d min left" },
     [S_ETA_LESS] = { "剩余不到 1 分钟", "Less than a minute left" },
+    [S_ETA_TOTAL_STAGE] = { "总剩余约 %s  ·  当前环节已用 %s", "About %s left  ·  Stage %s" },
+    [S_ETA_TOTAL_ONLY] = { "总剩余约 %s", "About %s left" },
+    [S_ETA_ESTIMATING_STAGE] = { "正在估算剩余时间…  ·  当前环节已用 %s", "Estimating time left…  ·  Stage %s" },
+    [S_STEP_EST_MIN] = { "预计约 %d 分钟", "Est. ~%d min" },
+    [S_STEP_EST_LESS] = { "预计 < 1 分钟", "Est. < 1 min" },
+    [S_STEP_ELAPSED] = { "已用 %s", "Elapsed %s" },
+    [S_STEP_LEFT] = { "约剩 %s", "~%s left" },
+    [S_STEP_DONE_TOOK] = { "用时 %s", "Took %s" },
     [S_CHANGE_NETWORK] = { "更换网络或代理", "Change network or proxy" },
     [S_STOPPING_DOWNLOAD] = { "正在停止下载…", "Stopping download…" },
     [S_PROGRESS_USB_OK] = { "电脑 USB 数据线已可拔下（平板独立完成）；完成前请勿关机。",
@@ -207,10 +216,12 @@ static const char *const STR[S_COUNT][2] = {
                    "run on a computer:\nfastboot --set-active=b\nfastboot reboot" },
     [S_ERR_TITLE] = { "安装没有完成", "Installation did not finish" },
     [S_ERR_STEP] = { "停在：%s", "Stopped at: %s" },
-    [S_ERR_HELP_LOG] = { "请到 " REPO_URL "/issues 提 Issue，并附上 ESP 分区里的 %s。",
-                         "Please open an issue at " REPO_URL "/issues and attach %s from the ESP partition." },
-    [S_ERR_HELP] = { "请到 " REPO_URL "/issues 提 Issue，写上上面的原因。",
-                     "Please open an issue at " REPO_URL "/issues with the reason above." },
+    [S_ERR_HELP_LOG] = { "可点下方「查看日志」拍照，连同上方原因反馈到 " REPO_URL "/issues。",
+                         "Tap 'View log' below and include a photo at " REPO_URL "/issues." },
+    [S_ERR_HELP] = { "请拍照记录上方原因，反馈到 " REPO_URL "/issues。",
+                     "Please include a photo of the reason above at " REPO_URL "/issues." },
+    [S_VIEW_LOG] = { "查看日志", "View log" },
+    [S_HIDE_LOG] = { "收起日志", "Hide log" },
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
     [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
@@ -499,8 +510,8 @@ static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
 static lv_obj_t *ta, *proxy_ta, *kb, *focused_field, *size_ta;
 static lv_obj_t *username, *password, *repeat_password;
-static int countdown;
-static lv_timer_t *done_timer;
+static int countdown, err_log_shown;
+static lv_timer_t *done_timer, *progress_timer;
 static uint32_t hold_start;
 static int hold_fired;
 static lv_indev_t *hold_indev;
@@ -1844,8 +1855,94 @@ static void build_confirm(const cJSON *m)
 /* ---- progress ---- */
 
 static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_battery, *pg_network;
-static lv_obj_t *pg_stage, *pg_detail, *pg_hint_box, *pg_hint_label;
+static lv_obj_t *pg_stage, *pg_detail, *pg_hint_box, *pg_hint_label, *pg_active_sub;
 static double pg_fraction;
+static int pg_live_eta_s = -1, pg_live_step_elapsed_s = -1, pg_live_step_eta_s = -1, pg_live_step_est_s = -1;
+static char pg_active_id[32], pg_dl_prefix[128];
+
+static const char *fmt_clock(int sec, char *buf, size_t n)
+{
+    if (sec < 0)
+        sec = 0;
+    if (sec >= 3600)
+        snprintf(buf, n, "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60);
+    else
+        snprintf(buf, n, "%02d:%02d", sec / 60, sec % 60);
+    return buf;
+}
+
+static const char *fmt_step_est(int est_s, char *buf, size_t n)
+{
+    if (est_s < 60)
+        snprintf(buf, n, "%s", T(S_STEP_EST_LESS));
+    else
+        snprintf(buf, n, T(S_STEP_EST_MIN), (est_s + 30) / 60);
+    return buf;
+}
+
+static void refresh_progress_timers(void)
+{
+    char t1[32], t2[32], a[192];
+    if (pg_eta) {
+        if (pg_live_eta_s >= 0 && pg_live_step_elapsed_s >= 0)
+            snprintf(a, sizeof a, T(S_ETA_TOTAL_STAGE),
+                     fmt_clock(pg_live_eta_s, t1, sizeof t1),
+                     fmt_clock(pg_live_step_elapsed_s, t2, sizeof t2));
+        else if (pg_live_eta_s >= 0)
+            snprintf(a, sizeof a, T(S_ETA_TOTAL_ONLY), fmt_clock(pg_live_eta_s, t1, sizeof t1));
+        else if (pg_live_step_elapsed_s >= 0)
+            snprintf(a, sizeof a, T(S_ETA_ESTIMATING_STAGE), fmt_clock(pg_live_step_elapsed_s, t2, sizeof t2));
+        else
+            a[0] = 0;
+        lv_label_set_text(pg_eta, a);
+    }
+    if (pg_active_sub) {
+        if (pg_dl_prefix[0]) {
+            if (pg_live_step_eta_s >= 0) {
+                char left_buf[64];
+                snprintf(left_buf, sizeof left_buf, T(S_STEP_LEFT), fmt_clock(pg_live_step_eta_s, t1, sizeof t1));
+                snprintf(a, sizeof a, "%s  ·  %s", pg_dl_prefix, left_buf);
+            } else if (pg_live_step_elapsed_s >= 0) {
+                char el_buf[64];
+                snprintf(el_buf, sizeof el_buf, T(S_STEP_ELAPSED), fmt_clock(pg_live_step_elapsed_s, t1, sizeof t1));
+                snprintf(a, sizeof a, "%s  ·  %s", pg_dl_prefix, el_buf);
+            } else {
+                snprintf(a, sizeof a, "%s", pg_dl_prefix);
+            }
+        } else {
+            char est_buf[64] = "", el_buf[64] = "", left_buf[64] = "";
+            if (pg_live_step_est_s > 0)
+                fmt_step_est(pg_live_step_est_s, est_buf, sizeof est_buf);
+            if (pg_live_step_elapsed_s >= 0)
+                snprintf(el_buf, sizeof el_buf, T(S_STEP_ELAPSED), fmt_clock(pg_live_step_elapsed_s, t1, sizeof t1));
+            if (pg_live_step_eta_s >= 0)
+                snprintf(left_buf, sizeof left_buf, T(S_STEP_LEFT), fmt_clock(pg_live_step_eta_s, t2, sizeof t2));
+            a[0] = 0;
+            const char *parts[3] = { est_buf, el_buf, left_buf };
+            for (int i = 0; i < 3; i++) {
+                if (!parts[i][0])
+                    continue;
+                size_t len = strlen(a);
+                snprintf(a + len, sizeof a - len, "%s%s", len ? "  ·  " : "", parts[i]);
+            }
+        }
+        lv_label_set_text(pg_active_sub, a);
+    }
+}
+
+static void progress_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (strcmp(cur_screen, "progress") || !pg_eta)
+        return;
+    if (pg_live_eta_s > 1)
+        pg_live_eta_s--;
+    if (pg_live_step_elapsed_s >= 0)
+        pg_live_step_elapsed_s++;
+    if (pg_live_step_eta_s > 1)
+        pg_live_step_eta_s--;
+    refresh_progress_timers();
+}
 
 /* Older senders may omit either line or send a single string. */
 static const char *progress_text(const cJSON *m, const char *key)
@@ -1891,34 +1988,75 @@ static void step_icon(lv_obj_t *row, const char *state)
 
 static void fill_steps(const cJSON *m)
 {
-    int show_net = 0;
+    char sub[128], t1[32];
+    int show_net = 0, saw_active = 0;
+    pg_active_sub = NULL;
+    pg_dl_prefix[0] = 0;
     lv_obj_clean(pg_steps);
     lv_obj_set_hidden(pg_network, true);
     const cJSON *s;
     cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(m, "steps")) {
+        const char *id = jstr(s, "id");
         const char *state = jstr(s, "state") ? jstr(s, "state") : "pending";
         lv_obj_t *row = box(pg_steps, 0, 0, 1132, 156, -1, -1, 0, 0);
-        if (!strcmp(state, "active") && jstr(s, "id") && !strcmp(jstr(s, "id"), "download"))
+        if (!strcmp(state, "active") && id && !strcmp(id, "download"))
             show_net = 1;
         step_icon(row, state);
         int pending = strcmp(state, "done") && strcmp(state, "active");
-        lv_obj_t *l = text(row, name_of(STEP_NAMES, jstr(s, "id")), F52, pending ? C_MUTED : C_FG, 0);
-        double total = jnum(s, "total_bytes", -1);
-        if (!strcmp(state, "active") && total > 0) {
-            char a[128], r[48] = "";
-            double gib = 1024.0 * 1024 * 1024, rate = jnum(s, "rate_bps", -1);
-            if (rate >= 1e6)
-                snprintf(r, sizeof r, "  ·  %.0f MB/s", rate / 1e6);
-            else if (rate >= 0)
-                snprintf(r, sizeof r, "  ·  %.0f KB/s", rate / 1e3);
-            double unit = total < gib ? gib / 1024 : gib;
-            snprintf(a, sizeof a, "%.1f / %.1f %s%s", jnum(s, "done_bytes", 0) / unit, total / unit,
-                     total < gib ? "MiB" : "GiB", r);
-            lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, -30);
-            lv_obj_align(text(row, a, F44, C_MUTED, 0), LV_ALIGN_LEFT_MID, 120, 36);
+        lv_obj_t *l = text(row, name_of(STEP_NAMES, id), F52, pending ? C_MUTED : C_FG, 0);
+        if (!strcmp(state, "active")) {
+            saw_active = 1;
+            const char *want_id = id ? id : "?";
+            int step_changed = strcmp(pg_active_id, want_id) != 0;
+            snprintf(pg_active_id, sizeof pg_active_id, "%s", want_id);
+            const cJSON *el_item = cJSON_GetObjectItemCaseSensitive(s, "elapsed_s");
+            if (cJSON_IsNumber(el_item) && el_item->valuedouble >= 0)
+                pg_live_step_elapsed_s = (int)el_item->valuedouble;
+            else if (step_changed || pg_live_step_elapsed_s < 0)
+                pg_live_step_elapsed_s = 0;
+            const cJSON *se_item = cJSON_GetObjectItemCaseSensitive(s, "step_eta_s");
+            pg_live_step_eta_s = (cJSON_IsNumber(se_item) && se_item->valuedouble >= 0) ? (int)se_item->valuedouble : -1;
+            pg_live_step_est_s = (int)jnum(s, "est_s", -1);
+            double total = jnum(s, "total_bytes", -1);
+            if (total > 0) {
+                char r[48] = "";
+                double gib = 1024.0 * 1024 * 1024, rate = jnum(s, "rate_bps", -1);
+                if (rate >= 1e6)
+                    snprintf(r, sizeof r, "  ·  %.0f MB/s", rate / 1e6);
+                else if (rate >= 0)
+                    snprintf(r, sizeof r, "  ·  %.0f KB/s", rate / 1e3);
+                double unit = total < gib ? gib / 1024 : gib;
+                snprintf(pg_dl_prefix, sizeof pg_dl_prefix, "%.1f / %.1f %s%s",
+                         jnum(s, "done_bytes", 0) / unit, total / unit, total < gib ? "MiB" : "GiB", r);
+            }
+            lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, -28);
+            pg_active_sub = text(row, "", F36, C_MUTED, 0);
+            lv_obj_set_width(pg_active_sub, 1000);
+            lv_label_set_long_mode(pg_active_sub, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_align(pg_active_sub, LV_ALIGN_LEFT_MID, 120, 36);
+        } else if (!strcmp(state, "done")) {
+            const cJSON *el_item = cJSON_GetObjectItemCaseSensitive(s, "elapsed_s");
+            if (cJSON_IsNumber(el_item) && el_item->valuedouble >= 0) {
+                snprintf(sub, sizeof sub, T(S_STEP_DONE_TOOK), fmt_clock((int)el_item->valuedouble, t1, sizeof t1));
+                lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, -28);
+                lv_obj_align(text(row, sub, F36, C_MUTED, 0), LV_ALIGN_LEFT_MID, 120, 36);
+            } else {
+                lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, 0);
+            }
         } else {
-            lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, 0);
+            int est = (int)jnum(s, "est_s", -1);
+            if (est > 0) {
+                fmt_step_est(est, sub, sizeof sub);
+                lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, -28);
+                lv_obj_align(text(row, sub, F36, C_MUTED, 0), LV_ALIGN_LEFT_MID, 120, 36);
+            } else {
+                lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, 0);
+            }
         }
+    }
+    if (!saw_active) {
+        pg_active_id[0] = 0;
+        pg_live_step_elapsed_s = pg_live_step_eta_s = pg_live_step_est_s = -1;
     }
     lv_obj_set_hidden(pg_network, !show_net);
     if (input_group) {
@@ -1942,14 +2080,11 @@ static void update_progress(const cJSON *m)
     lv_bar_set_value(pg_bar, (int)(pg_fraction * 10000), LV_ANIM_ON);
     lv_label_set_text(pg_stage, progress_text(m, "stage"));
     lv_label_set_text(pg_detail, progress_text(m, "detail"));
-    double eta = jnum(m, "eta_s", -1);
-    if (eta < 0)
-        a[0] = 0;
-    else if (eta < 60)
-        snprintf(a, sizeof a, "%s", T(S_ETA_LESS));
+    const cJSON *eta_item = cJSON_GetObjectItemCaseSensitive(m, "eta_s");
+    if (cJSON_IsNumber(eta_item) && eta_item->valuedouble >= 0)
+        pg_live_eta_s = (int)eta_item->valuedouble;
     else
-        snprintf(a, sizeof a, T(S_ETA_MIN), (int)((eta + 59) / 60));
-    lv_label_set_text(pg_eta, a);
+        pg_live_eta_s = -1;
     battery_text(m, a, sizeof a);
     lv_label_set_text_fmt(pg_battery, "%s %s", T(S_BATTERY), a);
     double bat = jnum(m, "battery", -1);
@@ -1959,6 +2094,9 @@ static void update_progress(const cJSON *m)
     lv_obj_set_style_text_color(pg_hint_label, lv_color_hex(low ? C_AMBER : 0x86EFAC), 0);
     lv_label_set_text(pg_hint_label, T(low ? S_PROGRESS_USB_LOW : S_PROGRESS_USB_OK));
     fill_steps(m);
+    refresh_progress_timers();
+    if (progress_timer)
+        lv_timer_reset(progress_timer);
 }
 
 static void build_progress(const cJSON *m)
@@ -2061,35 +2199,52 @@ static void build_done(const cJSON *m)
 
 /* ---- error ---- */
 
+static void on_toggle_err_log(lv_event_t *e)
+{
+    (void)e;
+    err_log_shown ^= 1;
+    redraw();
+}
+
 static void build_error(const cJSON *m)
 {
     char a[512];
+    const char *log_tail = jstr(m, "log_tail");
+    int has_tail = log_tail && *log_tail;
+    int show_tail = has_tail && err_log_shown;
     lv_obj_t *card = box(root, 0, 0, 2200, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 40);
-    lv_obj_set_style_pad_all(card, 96, 0);
+    lv_obj_set_style_pad_all(card, show_tail ? 64 : 96, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(card, 28, 0);
+    lv_obj_set_style_pad_row(card, show_tail ? 20 : 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
+    int inner_w = show_tail ? 2072 : 2008;
     text(card, T(S_ERR_TITLE), F96, C_FG, 0);
     snprintf(a, sizeof a, T(S_ERR_STEP), name_of(STEP_NAMES, jstr(m, "step")));
     text(card, a, F52, C_AMBER, 0);
     const char *detail = jstr(m, "detail");
     if (detail && *detail) {
-        lv_obj_t *d = box(card, 0, 0, 2008, LV_SIZE_CONTENT, C_WELL, -1, 0, 24);
-        lv_obj_set_style_pad_all(d, 40, 0);
-        text(d, detail, F44, C_FG, 1928);
+        lv_obj_t *d = box(card, 0, 0, inner_w, LV_SIZE_CONTENT, C_WELL, -1, 0, 24);
+        lv_obj_set_style_pad_all(d, 36, 0);
+        text(d, detail, F44, C_FG, inner_w - 72);
     }
-    const char *log = jstr(m, "log");
-    if (log)
-        snprintf(a, sizeof a, T(S_ERR_HELP_LOG), log);
-    else
-        snprintf(a, sizeof a, "%s", T(S_ERR_HELP));
-    text(card, a, F44, C_MUTED, 2008);
-    box(card, 0, 0, 1, 40, -1, -1, 0, 0);
-    lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 40);
-    button(row, 480, 150, T(S_RETRY), 1, on_action, "back");
+    text(card, T(has_tail ? S_ERR_HELP_LOG : S_ERR_HELP), F44, C_MUTED, inner_w);
+    if (show_tail) {
+        lv_obj_t *log_box = box(card, 0, 0, inner_w, 560, C_WELL, C_BDR, 2, 24);
+        lv_obj_set_scrollable(log_box, true);
+        lv_obj_set_scroll_dir(log_box, LV_DIR_VER);
+        lv_obj_set_style_pad_all(log_box, 32, 0);
+        text(log_box, log_tail, F36, C_FG, inner_w - 64);
+        lv_obj_update_layout(log_box);
+        lv_obj_scroll_to_y(log_box, LV_COORD_MAX, LV_ANIM_OFF);
+    }
+    box(card, 0, 0, 1, show_tail ? 12 : 40, -1, -1, 0, 0);
+    lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 32);
+    button(row, 420, 150, T(S_RETRY), 1, on_action, "back");
+    if (has_tail)
+        button(row, 420, 150, T(show_tail ? S_HIDE_LOG : S_VIEW_LOG), 0, on_toggle_err_log, NULL);
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_reboot_android")))
-        amber_button(row, 680, 150, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
-    button(row, 400, 150, T(S_POWEROFF), 0, on_action, "poweroff");
+        amber_button(row, 640, 150, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
+    button(row, 380, 150, T(S_POWEROFF), 0, on_action, "poweroff");
 }
 
 /* ---- host busy ---- */
@@ -2129,9 +2284,11 @@ static void draw(const cJSON *m, int entering)
     }
     if (input_group)
         lv_group_remove_all_objs(input_group);
-    lv_obj_clean(root);
-    pg_steps = NULL;
+    pg_steps = pg_eta = pg_active_sub = NULL;
     pg_hint_box = pg_hint_label = NULL;
+    pg_live_eta_s = pg_live_step_elapsed_s = pg_live_step_eta_s = pg_live_step_est_s = -1;
+    pg_active_id[0] = pg_dl_prefix[0] = 0;
+    lv_obj_clean(root);
     hold_fill = NULL;
     ta = proxy_ta = kb = focused_field = size_ta = NULL;
     username = password = repeat_password = NULL;
@@ -2193,6 +2350,8 @@ void ui_show(cJSON *m)
             hold_start = 0;
         }
     }
+    if (!strcmp(s, "error"))
+        err_log_shown = 0;
     if (!strcmp(s, "done")) {
         countdown = (int)jnum(m, "reboot_in", 0);
         lv_timer_reset(done_timer);
@@ -2276,6 +2435,7 @@ int ui_init(lv_display_t *disp, const char *font_path, int english)
     lv_obj_set_style_text_color(root, lv_color_hex(C_FG), 0);
     lv_timer_create(hold_tick, 30, NULL);
     done_timer = lv_timer_create(done_tick, 1000, NULL);
+    progress_timer = lv_timer_create(progress_tick, 1000, NULL);
     input_group = lv_group_create();
     lv_group_set_default(input_group);
     frame(0);

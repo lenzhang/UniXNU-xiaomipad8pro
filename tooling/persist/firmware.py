@@ -88,6 +88,30 @@ def kc_pins(kc):
     return pins_in(Path(kc).read_bytes())
 
 
+def repin_kc(data, updates):
+    """Return KC bytes DATA with every non-private PianoFw1 pin whose path is in UPDATES ({path: (size, sha256_hex)})
+    rewritten to the verified size and SHA-256 of the tablet's known-set firmware."""
+    if not updates:
+        return bytes(data)
+    raw = bytes(data)
+    buf = bytearray(raw)
+    changed = False
+    at = raw.find(MAGIC)
+    while at >= 0:
+        if at + PIN.size <= len(buf):
+            pin = parse_pin(raw[at:at + PIN.size])
+            if pin and not pin['private'] and pin['path'] in updates:
+                new_size, new_sha = updates[pin['path']]
+                if not 0 < new_size <= MAX_BYTES or not re.fullmatch(r'[0-9a-f]{64}', new_sha):
+                    raise ValueError(f'{pin["path"]}: invalid firmware pin update ({new_size}, {new_sha})')
+                if (pin['size'], pin['sha256']) != (new_size, new_sha):
+                    raw_path = pin['path'].encode('ascii').ljust(PATH_BYTES, b'\0')
+                    buf[at:at + PIN.size] = PIN.pack(MAGIC, raw_path, new_size, pin['flags'], bytes.fromhex(new_sha))
+                    changed = True
+        at = raw.find(MAGIC, at + 1)
+    return bytes(buf) if changed else raw
+
+
 def staged(pins, directory):
     """(found [(pin, data)], problems [(pin, text)]) for the copies under DIRECTORY (out/firmware: DIRECTORY/<pin path>)."""
     found, problems = [], []

@@ -93,12 +93,15 @@ def get(url, destination, progress, sha256=None):
     if _same(url, destination):
         if sha256 and (found := digest(url)) != sha256:   # the only copy: it stays
             raise ValueError(f'{url}: SHA-256 {found}, expected {sha256}')
-        progress.add(os.path.getsize(url))
+        if progress.add(os.path.getsize(url)) is False:
+            raise InterruptedError('download interrupted')
         return destination
     with open(url, 'rb') as stream, open(destination, 'wb') as out:
         while block := stream.read(READ):
             out.write(block)
-            progress.add(len(block))
+            if progress.add(len(block)) is False:
+                Path(destination).unlink(missing_ok=True)
+                raise InterruptedError('download interrupted')
     _check(url, destination, sha256)
     return destination
 

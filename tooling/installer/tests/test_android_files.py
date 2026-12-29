@@ -140,6 +140,57 @@ class Android(unittest.TestCase):
         found = {path.relative_to(tree).as_posix(): path.read_bytes() for path in tree.rglob('*') if path.is_file()}
         self.assertEqual(found, {assembly.run_time_firmware.ESP_DIR + '/audio/amp.fsm': b'amp'})   # a file of this unit alone stays the ESP's
 
+    def test_os3_pinned_kc_on_os4_tablet_stages_os4_vpu_and_repins_kc(self):
+        try:
+            import assembly
+        except ImportError as error:
+            self.skipTest(str(error))
+        vpu_os3 = b'vpu35-os3-binary-payload'
+        vpu_os4 = b'vpu35-os4-newer-binary-payload-4096'
+        amp_shared = b'amp-shared'
+        os3_set = dict(id='os3.0.303', short_name='os3', files=[
+            row('vpu35_4v.mbn', 'vendor_a:/vendor/firmware/vpu35_4v.mbn', vpu_os3, pin='video-vpu'),
+            row('amp.fsm', 'odm_a:/odm/firmware/amp.fsm', amp_shared, pin='audio-preset'),
+        ])
+        os4_set = dict(id='os4.0.5', short_name='os4', files=[
+            row('vpu35_4v.mbn', 'vendor_a:/vendor/firmware/vpu35_4v.mbn', vpu_os4, pin='video-vpu'),
+            row('amp.fsm', 'odm_a:/odm/firmware/amp.fsm', amp_shared, pin='audio-preset'),
+        ])
+        # Tablet has HyperOS os4.0.5 firmware on vendor_a/odm_a, while prebuilt kext in KC was compiled against os3.0.303's pin.
+        self.put('vendor_a/firmware/vpu35_4v.mbn', vpu_os4)
+        self.put('odm_a/firmware/amp.fsm', amp_shared)
+        fw = assembly.run_time_firmware
+        kc, tree = self.root / 'kc-os3-pinned.bin', self.root / 'tree-os4'
+        kc.write_bytes(
+            b'HEAD'
+            + fw.PIN.pack(fw.MAGIC, b'PianoVideo/vpu35_4v.mbn\0'.ljust(fw.PATH_BYTES, b'\0'),
+                          len(vpu_os3), 0, hashlib.sha256(vpu_os3).digest())
+            + b'MID'
+            + fw.PIN.pack(fw.MAGIC, b'PianoAudio/amp.fsm\0'.ljust(fw.PATH_BYTES, b'\0'),
+                          len(amp_shared), 0, hashlib.sha256(amp_shared).digest())
+            + b' readable-private '
+            + fw.PIN.pack(fw.MAGIC, b'PianoPower/mine.bin\0'.ljust(fw.PATH_BYTES, b'\0'),
+                          4, 1, hashlib.sha256(b'mine').digest())
+            + b'TAIL'
+        )
+        orig_len = kc.stat().st_size
+        with mock.patch.object(stock_firmware, 'sets', lambda: [os3_set, os4_set]), \
+                stock_firmware.stock(self.shell) as reader:
+            known = stock_firmware.installed_set(reader)
+            self.assertEqual(known['id'], 'os4.0.5')
+            assembly.driver_files(kc, reader, known, tree)
+        self.assertEqual(kc.stat().st_size, orig_len)
+        self.assertEqual((tree / fw.ESP_DIR / 'PianoVideo/vpu35_4v.mbn').read_bytes(), vpu_os4)
+        self.assertEqual((tree / fw.ESP_DIR / 'PianoAudio/amp.fsm').read_bytes(), amp_shared)
+        pins = {p['path']: p for p in fw.kc_pins(kc)}
+        self.assertEqual((pins['PianoVideo/vpu35_4v.mbn']['size'], pins['PianoVideo/vpu35_4v.mbn']['sha256']),
+                         (len(vpu_os4), hashlib.sha256(vpu_os4).hexdigest()))
+        # Non-private staged check passes with 0 problems, and private pin was untouched.
+        public_pins = [p for p in pins.values() if not p['private']]
+        found, problems = fw.staged(public_pins, tree / fw.ESP_DIR)
+        self.assertEqual((len(found), problems), (2, []))
+        self.assertTrue(pins['PianoPower/mine.bin']['private'])
+
     def test_the_environments_firmware_comes_from_android(self):
         loader = importlib.machinery.SourceFileLoader('stage_firmware', str(Path(__file__).resolve().parents[1] / 'stage-firmware'))
         tool = importlib.util.module_from_spec(importlib.util.spec_from_loader('stage_firmware', loader))

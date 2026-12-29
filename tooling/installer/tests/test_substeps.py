@@ -102,6 +102,74 @@ class Substeps(unittest.TestCase):
         making.copied(3)
         self.assertEqual(self.events[-1], ('relocate', 13 * assembly.PAGE, None, 'bytes'))
 
+    def test_uefi_modules_are_prefetched_during_download_and_built_offline_with_cancel_support(self):
+        import hashlib
+        import io
+        import subprocess
+        import tarfile
+        from test_boot_image import v4
+
+        blob = b'remote-dxe-driver-module'
+        blob_sha = hashlib.sha256(blob).hexdigest()
+        stock_blob = b'stock-pmic'
+        stock_sha = hashlib.sha256(stock_blob).hexdigest()
+        recipe = dict(
+            sources={'gh': 'https://raw.githubusercontent.com/org/repo/commit', 'stock': 'tablet://stock'},
+            files=[
+                dict(source='gh', path='Drivers/Usb.efi', sha256=blob_sha, bytes=len(blob)),
+                dict(source='gh', path='Drivers/UsbCopy.efi', sha256=blob_sha, bytes=len(blob)),
+                dict(source='stock', path='pmic.bin', sha256=stock_sha, bytes=len(stock_blob)),
+            ],
+        )
+        cache = self.root / 'cache'
+        pub = self.root / 'published'
+        (pub / 'org/repo/commit/Drivers').mkdir(parents=True)
+        (pub / 'org/repo/commit/Drivers/Usb.efi').write_bytes(blob)
+        cache.mkdir()
+        raw_tar = self.root / 'setup.tar'
+        rec_name, own_name = assembly.release_files.RECIPE
+        with tarfile.open(raw_tar, 'w') as tar:
+            for rel, payload in ((f'setup/{rec_name}', json.dumps(recipe).encode()), (f'setup/{own_name}', b'own')):
+                info = tarfile.TarInfo(rel)
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+        setup_zst = cache / 'piano-prebuilt-setup.tar.zst'
+        subprocess.run(['zstd', '-q', '-f', raw_tar, '-o', setup_zst], check=True)
+
+        # 1) User tapping "Change network or proxy" during UEFI prefetch interrupts immediately.
+        cancel_rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=lambda *a: False)
+        with self.assertRaises(InterruptedError):
+            assembly.prefetch_uefi(cancel_rel, cache, assembly.transfer.Progress(lambda *a: False, 'download', 100))
+
+        # 2) Normal prefetch populates cache/uefi during download, then unpacked() at 65% runs 100% offline.
+        prog = assembly.transfer.Progress(None, 'download', 100)
+        rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=None, programs=self.root)
+        assembly.prefetch_uefi(rel, cache, prog)
+        self.assertEqual((prog.total, prog.done), (100 + len(blob), len(blob)))
+        self.assertEqual((cache / 'uefi' / blob_sha).read_bytes(), blob)
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_stock(_shell):
+            yield object()
+
+        def unpack_only(c, out, roles):
+            if 'setup' in roles:
+                (out / 'setup').mkdir(parents=True, exist_ok=True)
+                (out / 'setup' / rec_name).write_text(json.dumps(recipe))
+                (out / 'setup' / own_name).write_bytes(b'own')
+
+        with mock.patch.object(assembly.transfer, 'get', side_effect=AssertionError('network used during assemble!')), \
+                mock.patch.object(assembly, 'tool', return_value=dict(unpack=unpack_only, ARCHIVE_NAMES={'setup': setup_zst.name})), \
+                mock.patch.object(assembly.stock_firmware, 'stock', fake_stock), \
+                mock.patch.object(assembly.stock_firmware, 'installed_set', return_value={'short_name': 'os4'}), \
+                mock.patch.object(assembly.stock_firmware, 'collect', return_value={'pmic.bin': stock_blob}), \
+                mock.patch.object(assembly.release_files.uefi_recipe, 'rebuild',
+                                  lambda r, own, files, enc: v4(own + b''.join(files))):
+            out = assembly.unpacked(rel, cache, self.root / 'work')
+        self.assertEqual((out / 'setup' / assembly.release_files.UEFI).read_bytes(), v4(b'own' + blob + blob + stock_blob))
+
 
 if __name__ == '__main__':
     unittest.main()

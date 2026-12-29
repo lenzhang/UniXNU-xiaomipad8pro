@@ -280,7 +280,9 @@ def collect(reader, known, names, digests=()):
         return read_cache[path]
 
     wanted = [(name, [table.get(Path(name).name) for table in by_name_sets]) for name in names]
-    wanted += [(path, [table.get(digest) for table in by_digest_sets]) for path, digest in dict(digests).items()]
+    wanted += [(path, [table.get(digest) or name_table.get(Path(path).name)
+                       for table, name_table in zip(by_digest_sets, by_name_sets)])
+               for path, digest in dict(digests).items()]
     found, missing = {}, []
     scores = [0] * len(candidates)
     for key, candidate_rows in wanted:

@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -33,6 +34,16 @@ MARK = '/bin/installer-mark'
 # installer-server leaves this once a computer has run a command in this session.
 HOST = '/run/installer-host'
 REBOOT_SECONDS = 10
+SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
+
+
+def redact_log_tail(text, max_lines=20, max_chars=1600):
+    lines = [line.rstrip() for line in (text or '').splitlines() if line.strip()]
+    tail = '\n'.join(lines[-max_lines:])
+    tail = SERIAL_RE.sub(r'\1<redacted>', tail)
+    if len(tail) > max_chars:
+        tail = '…' + tail[-(max_chars - 1):]
+    return tail
 
 
 class Log(io.TextIOBase):
@@ -377,8 +388,9 @@ class Server(tablet.Events, Network):
             self.report(f'Could not restore read-only access: {cleanup}')
             error = cleanup
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
+        tail = redact_log_tail(self.log.text())
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
-                       can_reboot_android=bool(self.can_reboot_android())))
+                       can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None))
 
     # Actions from the interface.
 

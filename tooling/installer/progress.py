@@ -99,7 +99,9 @@ class Progress:
         self.state = {name: 'pending' for name in self.steps}
         self.done = {name: 0 for name in self.steps}
         self.total = {name: totals.get(name, NOMINAL_BYTES.get(name, 1 << 20)) for name in self.steps}
+        self.initial_total = dict(self.total)
         self.started = {}
+        self.finished = {}
         self.samples = {}
         self.shown = self.fraction = 0.0
         self.measured = False
@@ -121,11 +123,13 @@ class Progress:
     def activate(self, name):
         if name not in self.state:
             return
+        now = time.monotonic()
         index = self.steps.index(name)
         for earlier in self.steps[:index]:
             if self.state[earlier] != 'done':
                 self.state[earlier] = 'done'
                 self.done[earlier] = self.total[earlier]
+                self.finished.setdefault(earlier, now)
         if self.current != name:
             self.current = name
             self.fraction = 0.0
@@ -133,7 +137,7 @@ class Progress:
             self.status_key = self.stage = self.detail = None
         self.state[name] = 'active'
         if name not in self.started:
-            self.started[name] = (time.monotonic(), self.done[name])
+            self.started[name] = (now, self.done[name])
             self.samples[name] = [self.started[name]]
 
     def update(self, name, done, total):
@@ -172,12 +176,14 @@ class Progress:
             self.fraction = completed / len(phases)
 
     def finish(self):
+        now = time.monotonic()
         self.current = None
         self.fraction = 0.0
         self.status_key = self.stage = self.detail = None
         for name in self.steps:
             self.state[name] = 'done'
             self.done[name] = self.total[name]
+            self.finished.setdefault(name, now)
 
     def rate(self, name):
         """Bytes a second of a running step. The download's over the last RATE_WINDOW seconds up to now (or since it
@@ -198,20 +204,32 @@ class Progress:
 
     def message(self):
         # Steps have different units. Count completed steps plus the measured fraction of the active one.
+        now = time.monotonic()
         completed = sum(state == 'done' for state in self.state.values())
         self.shown = max(self.shown, (completed + self.fraction) / len(self.steps))
         eta = 0
         steps = []
         for name in self.steps:
             state = self.state[name]
-            step = dict(id=name, state=state)
-            if state != 'done':
+            est_s = max(5, int(self.initial_total[name] / nominal_rate(name)))
+            step = dict(id=name, state=state, est_s=est_s)
+            if state == 'done':
+                if name in self.started:
+                    end_at = self.finished.get(name, now)
+                    step['elapsed_s'] = max(0, int(end_at - self.started[name][0]))
+                else:
+                    step['elapsed_s'] = 0
+            else:
                 # The running step at its measured rate, those not started at their nominal ones.
                 rate = self.rate(name) if state == 'active' else nominal_rate(name)
                 remaining = self.total[name] - self.done[name]
                 if name == self.current and name != 'download' and not self.measured:
                     remaining *= 1 - self.fraction
-                eta = eta + remaining / rate if eta is not None and rate else None
+                step_rem = remaining / rate if rate else None
+                eta = eta + step_rem if eta is not None and step_rem is not None else None
+                if state == 'active':
+                    step['elapsed_s'] = max(0, int(now - self.started[name][0])) if name in self.started else 0
+                    step['step_eta_s'] = None if step_rem is None else int(step_rem)
             if name == 'download' and state == 'active':
                 step.update(done_bytes=self.done[name], total_bytes=self.total[name] if self.measured else None,
                             rate_bps=None if rate is None else int(rate))

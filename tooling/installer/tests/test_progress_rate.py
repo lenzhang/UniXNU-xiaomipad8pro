@@ -73,6 +73,36 @@ class ProgressRate(unittest.TestCase):
         want = (total - total // 8) / setup.ASSEMBLE_RATE + setup.NOMINAL_BYTES['boot'] / setup.WRITE_RATE
         self.assertEqual(eta, int(want))
 
+    def test_per_step_estimates_elapsed_durations_and_active_step_eta(self):
+        p = setup.Progress(setup.STEPS['install'], {}, 'install')
+        p.activate('check')
+        self.now += 7
+        p.activate('partition')
+        self.now += 19
+        p.activate('download')
+        self.done = 0
+        for _ in range(10):
+            self.now += 1
+            self.done += int(40e6)
+            p.update('download', self.done, self.TOTAL)
+        msg = p.message()
+        by_id = {s['id']: s for s in msg['steps']}
+        self.assertEqual((by_id['check']['state'], by_id['check']['elapsed_s']), ('done', 7))
+        self.assertEqual((by_id['partition']['state'], by_id['partition']['elapsed_s']), ('done', 19))
+        self.assertEqual(by_id['download']['elapsed_s'], 10)
+        self.assertAlmostEqual(by_id['download']['step_eta_s'], (self.TOTAL - self.done) / 40e6, delta=1)
+        self.assertGreaterEqual(by_id['assemble']['est_s'], 600)
+        self.assertEqual(by_id['boot']['est_s'], 5)
+
+        # Sub-phased assemble step updates step_eta_s and freezes download's elapsed_s.
+        p.status('decrypt', 1, 2, 'bytes')
+        self.now += 45
+        msg2 = p.message()
+        by_id2 = {s['id']: s for s in msg2['steps']}
+        self.assertEqual((by_id2['download']['state'], by_id2['download']['elapsed_s']), ('done', 10))
+        self.assertEqual((by_id2['assemble']['state'], by_id2['assemble']['elapsed_s']), ('active', 45))
+        self.assertLess(by_id2['assemble']['step_eta_s'], by_id2['assemble']['est_s'])
+
 
 if __name__ == '__main__':
     unittest.main()

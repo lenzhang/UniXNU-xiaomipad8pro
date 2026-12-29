@@ -54,6 +54,11 @@ class Protocol(Case):
                         self.assertTrue(message[key][lang])
             if 'fraction' in message:
                 self.assertEqual(message['percent'], int(message['fraction'] * 100))
+        elif screen == 'error':
+            allowed = {'screen', *self.SCREENS[screen], 'log_tail'}
+            self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
+            if 'log_tail' in message:
+                self.assertIsInstance(message['log_tail'], (str, NONE), 'error.log_tail')
         else:
             self.assertEqual(set(message), {'screen', *self.SCREENS[screen]}, line)
         for key, kind in self.SCREENS[screen].items():
@@ -85,10 +90,14 @@ class Protocol(Case):
             self.assertLessEqual(set(message['reserved']), {'windows', 'linux'})
         elif screen == 'progress':
             self.assertTrue(0 <= message['percent'] <= 100)
+            timing = {'est_s', 'elapsed_s', 'step_eta_s'}
             for step in message['steps']:
                 self.assertIn(step['id'], self.STEPS)
                 self.assertIn(step['state'], {'pending', 'active', 'done'})
-                self.assertIn(set(step) - {'id', 'state'}, (set(), {'done_bytes', 'total_bytes', 'rate_bps'}))
+                self.assertIn(set(step) - {'id', 'state'} - timing, (set(), {'done_bytes', 'total_bytes', 'rate_bps'}))
+                for key, kind in (('est_s', int), ('elapsed_s', int), ('step_eta_s', (int, NONE))):
+                    if key in step:
+                        self.assertIsInstance(step[key], kind, f'progress.step.{key}')
         elif screen == 'error':
             self.assertIn(message['step'], self.STEPS)
         return message
@@ -697,6 +706,18 @@ class Protocol(Case):
         done = self.check(sent[-1])
         self.assertEqual((done['screen'], done['mode']), ('done', 'install'))
         self.assertTrue(t.boot().startswith(b'standalone uefi0.2.0 '))
+
+    def test_error_screen_includes_redacted_log_tail_for_on_screen_view_log(self):
+        t = self.tablet()
+        server, sent = self.server(t)
+        fake_serial = 'deadbeef01234567'   # privacy-scan: ok (synthetic hex)
+        server.report(f'androidboot.serialno={fake_serial}')
+        server.fail('assemble', ValueError('Android partitions do not hold PianoVideo/vpu35_4v.mbn'))
+        err = self.check(sent[-1])
+        self.assertEqual((err['screen'], err['step']), ('error', 'assemble'))
+        self.assertIn('PianoVideo/vpu35_4v.mbn', err['log_tail'])
+        self.assertNotIn(fake_serial, err['log_tail'])
+        self.assertIn('serialno=<redacted>', err['log_tail'])
 
 
 if __name__ == '__main__':
