@@ -413,9 +413,10 @@ is not a manifest unit: the files are not redistributable and never enter this r
   receipt holds and the new manifest lacks. `--carry` refuses to do that silently: `--carry-unit piano-npu-dsp` carries the
   installed rows byte for byte, `--drop piano-npu-dsp` removes them on purpose.
 
-The `piano-ane-helper` unit installs the DSP skeleton `libpiano_npu_skel.so` in that directory.
-Both this unit and `piano-fastrpc-tools` come from the [verified DirectInfer pack](directmetal-directinfer.md).
-See [ANE](drivers/ane.md) for the service layout.
+The `piano-ane-helper` unit builds and installs the DSP skeleton `libpiano_npu_skel.so` in `/private/var/piano/npu-dsp`,
+while `piano-fastrpc-tools` builds `/usr/local/lib/libcdsprpc.dylib` (`libcdsprpc.so` symlink), the six Qualcomm BSD-3 headers in
+`/usr/local/include/piano-fastrpc/`, and diagnostics in `/usr/local/libexec/piano-fastrpc/`, alongside `/usr/local/lib/piano-dsp` (`root:admin 0775`) for third-party / [DirectInfer](directmetal-directinfer.md) DSP libraries.
+See [ANE](drivers/ane.md) and [CDSP](drivers/cdsp.md) for the service layout.
 
 Host tests: `test-stage.py` part 7c (a stand-in set made in the test's temporary directory; the real bytes are never read).
 

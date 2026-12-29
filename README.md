@@ -65,21 +65,20 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 [维护环境安装器](docs/maintenance-release.md)**不保留可供回退的旧版 macOS**。
 仍在用 Mac 提供更新包的旧开发套件，请按[该套件的更新流程](docs/tablet-update.md)操作。
 
-### 单独热更新 DirectMetal 或 DirectInfer
+### 单独热更新 DirectMetal
 
-本仓库使用 [DirectMetal](https://github.com/lenzhang/DirectMetal) 和 [DirectInfer](https://github.com/lenzhang/DirectInfer) 发布的预编译增强包，版本和摘要由 [feeds.toml](feeds.toml) 固定。
-把所选的 `<name>-<version>-arm64e.tar.gz` 和 `<name>.manifest.json` 放在同一个 `./packs` 目录中。
+本仓库使用 [DirectMetal](https://github.com/lenzhang/DirectMetal) 发布的预编译 GPU 增强包，版本和摘要由 [feeds.toml](feeds.toml) 固定；系统级 Hexagon NPU 与 FastRPC 用户态驱动已回归本仓库原生编译并随基础系统内置分发，同时导出 `/usr/local/lib/libcdsprpc.so`、`/usr/local/include/piano-fastrpc/` 与 `/usr/local/lib/piano-dsp` 供 [DirectInfer](https://github.com/lenzhang/DirectInfer) 及原版 `llama.cpp` 直接调用。
+把 `directmetal-<version>-arm64e.tar.gz` 和 `directmetal.manifest.json` 放在同一个 `./packs` 目录中。
 平板上支持增强包的 `piano-update` 使用 macOS 自带的 tar。**清单未签名。** 从可信的 `feeds.toml` 取出对应的
-`manifest_sha256`，赋给 `METAL_SHA256` 或 `INFER_SHA256`。按需选一条命令执行。追加 `--dry-run` 可只校验、不写入。
+`manifest_sha256`，赋给 `METAL_SHA256`。追加 `--dry-run` 可只校验、不写入。
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
-sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$INFER_SHA256"
 ```
 
 更新器核对文件摘要和当前驱动接口（ABI），兼容时只替换对应的用户空间文件，内核、信任缓存和 ESP 均保持不变。
 重新打开应用或重启相关服务即可加载新代码，无需重启平板。系统进程仍要求使用受信任的代码。
-完整系统更新后，可按需重新应用兼容的增强包。[增强包内容、构建与兼容性](docs/directmetal-directinfer.md)
+完整系统更新后，可按需重新应用兼容的增强包。[增强包内容、构建与 DirectInfer 接口约定](docs/directmetal-directinfer.md)
 
 ## 硬件与功能支持
 
@@ -133,7 +132,7 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 
 | 状态 | 功能 | 实测结果与限制 |
 | :---: | --- | --- |
-| ✅ | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | `PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持实况文本（Live Text）、照片主体抠图与显著性检测；DSP 自检 4/4 通过（0.12 秒），部分未覆盖 Core ML 算子自动回退 CPU。 |
+| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒；未覆盖 Core ML 算子自动回退 CPU），并为 [DirectInfer](https://github.com/lenzhang/DirectInfer) / `llama.cpp` 提供标准 FastRPC 接口。 |
 | 🟡 | MLX 大语言模型 · Adreno GPU | 主机分析一个 4 位预填充内核（`df4bef3b8`）时，每块的线程间交换从 160 次降至 0 次，静态周期数从 1,397 降至 763。Qwen3 0.6B 4 位量化的 **75 tokens/s** 是解码目标，平板端预填充与生成速度待实测。 |
 
 **应用限制。** 12 月 20 日测试时，Blender 视口仍是黑屏，地图快速缩放会漂移。

@@ -171,7 +171,7 @@ owned-script candidates and inputs that need independent verification.
    the native wrappers. [Standalone inputs and verification](#phase-3-standalone-kernel-build)
 4. **Remove the side dependencies and cut over — implementation complete.** Seed tools use the packer from the
    independent DarwinBoot pin. SystemOS installs the byte-identical local shims. The host fetcher verifies the
-   pinned DirectMetal and DirectInfer packs before staging.
+   pinned DirectMetal pack before staging, while NPU and FastRPC userland units build natively from source.
    [Phase 4 verification](#phase-4-host-verification) · [Enhancement inputs](directmetal-directinfer.md)
 
 ### Phase 4 host verification

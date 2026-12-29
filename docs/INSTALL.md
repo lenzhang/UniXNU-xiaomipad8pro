@@ -70,7 +70,7 @@ sysctl machdep.piano_boot_guard
 先核对当前和目标版本、可用空间、电量（不插电需 ≥ 30%）、网络和备份。`v1.0.0` 正式版（含从 `v1.0.0-rc` 直接无线升级）提供三种升级路径：
 
 1. **公开版平板端免电脑在线升级（推荐）。** 菜单栏 `Piano Monitor` 检测到 GitHub Release 新版后（右上角蓝点 / `有新版本…`），可直接点击 **`Piano Monitor → 安装与更新`**（或重启在多系统菜单选择 **`Options → Install and update`**）连接 Wi-Fi：维护系统会自动检测最新 Release、先更新自身安装环境，再选择 **`Update macOS`** 在线更新内核、驱动与用户态，保留全部用户数据与账号。`v0.2.x` 早期双卷预览版用户首次迁移时，请先备份文件，在电脑运行 `./install.sh`（或 `fastboot boot installer.img`）并选择 **「重装 macOS / Reinstall macOS」**（保留 Android 与分区表并将维护环境驻留进 ESP，此后即可完全免电脑在线升级）。
-2. **图形与推理增强包免重启切换（`DirectMetal` / `DirectInfer`）。** 从对应仓库发布页将 `.tar.gz` 与 `.manifest.json` 下载到同一目录，在 macOS 终端执行 `sudo /usr/local/bin/piano-update install --pack directmetal --from <目录>`（或 `directinfer`），校验内核 ABI 与 SHA-256 后直接安装，无需重启或进维护系统。
+2. **图形增强包免重启切换（`DirectMetal`）。** 从 `DirectMetal` 仓库发布页将 `.tar.gz` 与 `.manifest.json` 下载到同一目录，在 macOS 终端执行 `sudo /usr/local/bin/piano-update install --pack directmetal --from <目录>`，校验内核 ABI 与 SHA-256 后直接安装，无需重启或进维护系统（系统级 Hexagon NPU 与 FastRPC 驱动已随基础系统内置安装）。
 3. **局域网发布端一键「重启并更新」（`Restart and Update`）。** 若配合电脑端 `tooling/pipeline/serve` 完成一次 `sudo /usr/local/bin/piano-update setup <UNIT> <URL>` 配对，`Piano Monitor` 面板内会直接出现 **「重启并更新 / Restart and Update」** 按钮；点击确认即自动重启进维护系统下载验签并回桌面（含 180 秒桌面启动保护自动回退，详见[平板自更新](tablet-update.md)）。
 
 | 平板阶段 | 操作 |

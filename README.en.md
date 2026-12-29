@@ -72,22 +72,21 @@ and select **Update to …**. If the installer updates itself first, reopen **In
 The [maintenance installer](docs/maintenance-release.md) keeps **no previous macOS for rollback**.
 For an older Mac-served development kit, follow [its own update procedure](docs/tablet-update.md).
 
-### Hot-switch DirectMetal or DirectInfer
+### Hot-switch DirectMetal
 
-This repo uses verified prebuilt packs from [DirectMetal](https://github.com/lenzhang/DirectMetal) and [DirectInfer](https://github.com/lenzhang/DirectInfer). [feeds.toml](feeds.toml) pins both releases.
-Put the selected `<name>-<version>-arm64e.tar.gz` and `<name>.manifest.json` together in `./packs`.
-On macOS, a pack-aware `piano-update` uses the built-in tar. **Manifests are unsigned.** Set `METAL_SHA256` or
-`INFER_SHA256` to the corresponding `manifest_sha256` in the trusted feed. Choose one command. Add `--dry-run` to verify only.
+This repo uses a verified prebuilt GPU pack from [DirectMetal](https://github.com/lenzhang/DirectMetal), pinned in [feeds.toml](feeds.toml). OS-level Hexagon NPU and FastRPC drivers build natively from this repo and ship in base userland, exposing `/usr/local/lib/libcdsprpc.so`, `/usr/local/include/piano-fastrpc/` and `/usr/local/lib/piano-dsp` for [DirectInfer](https://github.com/lenzhang/DirectInfer) and unmodified `llama.cpp`.
+Put `directmetal-<version>-arm64e.tar.gz` and `directmetal.manifest.json` together in `./packs`.
+On macOS, a pack-aware `piano-update` uses the built-in tar. **Manifests are unsigned.** Set `METAL_SHA256` to
+`manifest_sha256` in the trusted feed. Add `--dry-run` to verify only.
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
-sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$INFER_SHA256"
 ```
 
 The updater checks file hashes and the running driver ABI. A compatible pack replaces only its userland files,
 leaving the kernel, trust cache and ESP untouched. Reopen apps or restart affected services to load the change
 without rebooting. System processes still need trusted code. Reapply compatible packs after a full update if needed.
-[Pack contents, build and compatibility](docs/directmetal-directinfer.md)
+[DirectMetal pack and DirectInfer OS contract](docs/directmetal-directinfer.md)
 
 ## Hardware and feature support
 
@@ -142,7 +141,7 @@ Results below come from different builds. The [December 6 baseline](docs/release
 
 | State | Feature | Evidence and limits |
 | :---: | --- | --- |
-| ✅ | [DirectInfer · Hexagon V79 NPU](docs/drivers/ane.md#8-tests) | `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s; unsupported Core ML ops fall back to CPU). |
+| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | Built-in NPU bridge and `libcdsprpc` runtime; `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s; unsupported Core ML ops fall back to CPU) and exposing the public FastRPC contract for [DirectInfer](https://github.com/lenzhang/DirectInfer) and `llama.cpp`. |
 | 🟡 | MLX LLM · Adreno GPU | Host analysis of one 4-bit prefill kernel (`df4bef3b8`) measured 160 → 0 lane exchanges per block and 1,397 → 763 static cycles. **75 tokens/s** for Qwen3 0.6B 4-bit is a decode target. Tablet prefill and generation rates remain unverified. |
 
 **App limits.** Blender’s viewport was black and Maps drifted on fast zoom in the December 20 tests.

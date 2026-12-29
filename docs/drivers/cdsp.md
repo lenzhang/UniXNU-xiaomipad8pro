@@ -53,9 +53,28 @@ uncompressed EROFS and FAT16/FAT32 over `NativeUfs`), so a fresh install or OTA
 update serves the tablet's own stock `dsp_a:/cdsp/` files out of the box without
 bundling vendor binaries. When a file is outside the `dsp_a` set (such as
 `libpiano_npu_skel.so` or an application DSP library), or if neither partition
-slot carries it, the driver searches VFS directories in order: the one
-`piano-fastrpc-libdir` names (default `/usr/lib/npu-dsp`),
-`/private/var/piano/npu-dsp`, and `/usr/local/lib/piano-dsp`.
+slot carries it, `PianoFastrpc` searches in four tiers:
+
+1. `dsp_a` / `dsp_b` via `DspVolume` (`cdsp/<name>` read-only from internal UFS);
+2. the directory `piano-fastrpc-libdir` names (default `/usr/lib/npu-dsp`);
+3. `/private/var/piano/npu-dsp` (system NPU skeletons such as `libpiano_npu_skel.so`, `root:wheel 0755`);
+4. `/usr/local/lib/piano-dsp` (`root:admin 0775`, created and maintained by userland staging in `apply-update.sh`,
+   `tooling/userland/install.sh`, and `tooling/installer/userland_seed.py` so unprivileged admin tools such as
+   [DirectInfer](https://github.com/lenzhang/DirectInfer) and `llama.cpp`'s Hexagon HTP backend can stage
+   `libggml-htp-v79.so` or custom Hexagon `.so` skeletons without modifying system directories).
+
+### Public `libcdsprpc` userland contract (`piano-fastrpc-tools`)
+
+The base userland unit `piano-fastrpc-tools` (`configs/userland.toml`, built natively from `tooling/native/fastrpc`)
+stages the public Darwin FastRPC runtime and headers out of the box:
+
+- `/usr/local/lib/libcdsprpc.dylib` (signed `arm64` Darwin FastRPC library, install name `@rpath/libcdsprpc.dylib`)
+- `/usr/local/lib/libcdsprpc.so -> libcdsprpc.dylib` (relative symlink in `/usr/local/lib` so unmodified Linux/Android
+  callers such as `llama.cpp` calling `dlopen("libcdsprpc.so", ...)` resolve via `dyld`'s default fallback search path)
+- `/usr/local/include/piano-fastrpc/{remote.h,remote64.h,rpcmem.h,dspqueue.h,AEEStdDef.h,AEEStdErr.h}` (the six
+  BSD-3-Clause Qualcomm FastRPC public headers)
+- `/usr/local/libexec/piano-fastrpc/{piano-fastrpc-hello,piano-fastrpc-dspqueue}` (on-device round-trip and packet-queue probes)
+- `/usr/local/lib/piano-dsp` (`root:admin`, mode `0775`, application DSP skeleton directory)
 
 That copy is installed after the driver has started. A shell that is still
 missing after the bring-up's 30 tries no longer ends the driver for the rest
@@ -100,9 +119,10 @@ The D1 kit is one RAM image and one pad check. What it needs:
   after the driver has started; with the shell present the stage-4 park turns into `up=1`.
 - The neural-engine helper's skeleton `libpiano_npu_skel.so` is installed in the same directory by the unit
   `piano-ane-helper` ([ane.md](ane.md) section 7).
-- The [DirectInfer pack](../directmetal-directinfer.md) supplies `libcdsprpc.dylib`, `piano-fastrpc-hello`
-  and `piano-fastrpc-dspqueue` through `piano-fastrpc-tools`. The earlier calculator skeleton and Core ML
-  probe were development fixtures and are absent from this release.
+- The built-in unit `piano-fastrpc-tools` (`tooling/native/fastrpc`, `tooling/native/piano-fastrpc-hello`,
+  `tooling/native/piano-fastrpc-dspqueue`) stages `/usr/local/lib/libcdsprpc.dylib` (`libcdsprpc.so` symlink),
+  the six public headers in `/usr/local/include/piano-fastrpc/`, and `piano-fastrpc-hello` + `piano-fastrpc-dspqueue`
+  in `/usr/local/libexec/piano-fastrpc/`. `tooling/native/npu-coreml-probe` builds the Core ML / Vision / MPS probe.
 - KC space: nothing to add. Both kexts are already linked in the current collection: the KC precheck's KC at
   claude/next 973383f8c (2026-12-16, 31 natives) lists PianoCdsp (DATA 17.1 KiB) and PianoFastrpc (DATA 24.2 KiB),
   with `__DATA` 397.5 KiB free and a largest gap of 228.5 KiB (`kc-space.py --brief`). The exclusion recorded in

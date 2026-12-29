@@ -227,7 +227,7 @@ architecture follow SetReady while ready.
 ## 7. The helper: what computes, and when an engine is offered
 
 `piano-aned-helper` (unit `piano-ane-helper`, on by default; a task of PianoHelper; log `/private/var/log/piano-aned-helper.log`)
-is the root helper behind this service. The [verified DirectInfer pack](../directmetal-directinfer.md) supplies four files for this unit.
+is the root helper behind this service, built natively from `tooling/native/npu/anehelper` and `tooling/native/npu/dsp-skel`.
 
 | File | What it is |
 |---|---|
@@ -295,7 +295,8 @@ By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the 
 
 ## 8. Tests
 
-The helper and skeleton operator tests live in [DirectInfer](https://github.com/lenzhang/DirectInfer).
+The helper and skeleton operator tests run on the host via `bash tooling/native/npu/anehelper/tests/run-anehelper-host.sh`,
+`python3 tooling/native/npu/anegraph/tests/test_graph.py` and `python3 tooling/native/npu/dsp-skel/tests/test_skel.py`.
 The skeleton's own operator code runs there on a model of the DSP's units; the model rounds as IEEE does where the vector unit has its
 own format (a sum of zeros included, `dsp-skel/UPSTREAM`), and says nothing about speed.
 
