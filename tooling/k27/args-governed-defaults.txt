@@ -193,7 +193,7 @@ piano-backlight|A|2|package/PianoBacklight/PianoBacklight.cpp:115|bootArg\("pian
 piano-backlight|A|2|package/PianoSensors/PianoSensors.cpp:143|bootArg\("piano-backlight", pianoboot::(kDefaultBacklightLevel)|driver level
 piano-touch|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1639|unsigned touch = pianoboot::(kDefaultTouchLevel);|driver level
 piano-touch|A|2|package/PianoTouch/PianoTouch.cpp:191|bootArg\("piano-touch", pianoboot::(kDefaultTouchLevel)|driver level
-piano-cpufreq|A|3|package/PianoThermal/PianoThermal.cpp:175|bootArg\("piano-cpufreq", pianoboot::(kDefaultCpuFreqLevel)|driver level
+piano-cpufreq|A|3|package/PianoThermal/PianoThermal.cpp:184|bootArg\("piano-cpufreq", pianoboot::(kDefaultCpuFreqLevel)|driver level
 piano-dpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1668|unsigned dpuLevel = pianoboot::(kDefaultDpuLevel), dpuFlip = 4;|driver level
 piano-dpu|A|2|package/PianoDpu/DpuSliceArgs.h:60|argNumber\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
 piano-dpu|A|2|package/PianoDpu/PianoDpu.cpp:79|bootArg\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
@@ -223,7 +223,7 @@ piano-camera|A|5|package/PianoCamera/PianoCamera.cpp:222|bootArg\("piano-camera"
 piano-input|A|2|package/PianoInput/PianoInput.cpp:131|bootArg\("piano-input", pianoboot::(kDefaultInputLevel)|driver level
 piano-smc|A|1|package/PianoPolicy/AppleSmc.cpp:58|smcBootArg\("piano-smc", pianoboot::(kDefaultSmcLevel)|driver level
 piano-thermal|A|2|package/PianoPolicy/PianoPolicy.cpp:155|bootArg\("piano-thermal", pianoboot::(kDefaultThermalLevel)|driver level
-piano-thermal|A|2|package/PianoThermal/PianoThermal.cpp:174|bootArg\("piano-thermal", pianoboot::(kDefaultThermalLevel)|driver level
+piano-thermal|A|2|package/PianoThermal/PianoThermal.cpp:183|bootArg\("piano-thermal", pianoboot::(kDefaultThermalLevel)|driver level
 piano-aks|A|1|package/AppleKeyStoreState/PianoKeyStore.cpp:28|unsigned value = pianoboot::(kDefaultAksLevel);|driver level
 piano-usbhost|A|4|package/PianoA830/board/PianoA830.cpp:2484|uint32_t usbHost = pianoboot::(kDefaultUsbHostLevel);|driver level
 piano-usbhost|A|4|package/PianoDwc3/PianoDwc3.cpp:1859|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level

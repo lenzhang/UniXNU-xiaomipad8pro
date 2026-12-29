@@ -19,7 +19,8 @@
 //   - the same SoC, same addresses and the same polled use, hardware-verified on the REDMI K90 (SM8750) XNU port
 //     (annibale_cpufreq.c: protocol 4.0, domains "NCC0" 16 levels 384-3532 MHz and "NCC1" 16 levels 1017-4320 MHz, level
 //     indexing): facts only, see UPSTREAM.
-// Every wait is bounded (Channel::freeWaitUs, replyWaitUs). No message other than the ones above is ever sent.
+//   - FastChannel discovery and payloads: Arm DEN0056 sections 4.5.2 and 4.5.3.13 (SCMI 3.2).
+// Every mailbox wait is bounded (Channel::freeWaitUs, replyWaitUs).
 #ifndef PIANO_THERMAL_SCMI_H
 #define PIANO_THERMAL_SCMI_H
 #include <stddef.h>
@@ -41,11 +42,14 @@ constexpr uint8_t kProtocolPerf = 0x13;
 enum : uint8_t {
   kVersion = 0x0,
   kAttributes = 0x1,
+  kMessageAttributes = 0x2,
   kDomainAttributes = 0x3,
   kDescribeLevels = 0x4,
   kLevelSet = 0x7,
   kLevelGet = 0x8,
+  kDescribeFastchannel = 0xb,
 };
+constexpr uint32_t kMsgFastChannel = 1u << 0, kFcDoorbell = 1u << 0;
 // PERFORMANCE_DOMAIN_ATTRIBUTES attributes
 constexpr uint32_t kDomSetLimits = 1u << 31, kDomSetLevel = 1u << 30, kDomFastChannel = 1u << 27, kDomLevelIndexing = 1u << 25;
 
@@ -333,6 +337,153 @@ inline int32_t levelSet(Channel &ch, const Domain &d, uint32_t domain, unsigned 
   const uint32_t in[2] = {domain, d.levels[index].key};
   unsigned n = 0;
   return ch.call(kLevelSet, in, 2, nullptr, &n, sleepAfterSpin);
+}
+
+inline void ioBarrier()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+struct FastChannelDesc {
+  bool valid = false;
+  bool hasDoorbell = false;
+  uint8_t dbWidth = 0;
+  uint32_t rateLimitUs = 0;
+  uint32_t chanSize = 0;
+  uint64_t chanAddr = 0;
+  uint64_t dbAddr = 0;
+  uint64_t dbSet = 0;
+  uint64_t dbPreserve = 0;
+};
+
+struct DomainFastChannels {
+  FastChannelDesc set;
+  FastChannelDesc get;
+  int32_t setStatus = -1;
+  int32_t getStatus = -1;
+};
+
+inline int32_t messageAttributes(Channel &ch, uint8_t messageId, uint32_t &attributes)
+{
+  attributes = 0;
+  const uint32_t in = messageId;
+  uint32_t out[1]{};
+  unsigned n = 1;
+  const int32_t r = ch.call(kMessageAttributes, &in, 1, out, &n);
+  if (r) return r;
+  if (n < 1) return kErrShort;
+  attributes = out[0];
+  return 0;
+}
+
+inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t messageId, uint32_t validSize,
+                                   bool forceFastAttribute, FastChannelDesc &fc)
+{
+  fc = {};
+  uint32_t msgAttr = 0;
+  int32_t r = messageAttributes(ch, messageId, msgAttr);
+  if (r) return r;
+  if (!(msgAttr & kMsgFastChannel) && !forceFastAttribute) return -1;
+
+  const uint32_t in[2] = {domain, messageId};
+  uint32_t out[11]{};
+  unsigned n = 11;
+  r = ch.call(kDescribeFastchannel, in, 2, out, &n);
+  if (r) return r;
+  if (n < 5) return kErrShort;
+
+  const uint32_t attr = out[0];
+  const uint64_t chanAddr = uint64_t(out[2]) | (uint64_t(out[3]) << 32);
+  const uint32_t chanSize = out[4];
+  if (chanSize != validSize || !chanAddr || chanAddr % alignof(uint32_t) || chanAddr > UINT64_MAX - chanSize) return -2;
+
+  FastChannelDesc desc{};
+  desc.rateLimitUs = out[1] & 0xfffffu;
+  desc.chanSize = chanSize;
+  desc.chanAddr = chanAddr;
+  if (attr & kFcDoorbell) {
+    if (messageId == kLevelGet) return -2;
+    if (n < 11) return kErrShort;
+    const uint64_t dbAddr = uint64_t(out[5]) | (uint64_t(out[6]) << 32);
+    const uint8_t width = uint8_t(1u << ((attr >> 1) & 3u));
+    if (!dbAddr || dbAddr % width || dbAddr > UINT64_MAX - width ||
+        (dbAddr < chanAddr + chanSize && chanAddr < dbAddr + width)) return -2;
+    desc.hasDoorbell = true;
+    desc.dbWidth = width;
+    desc.dbAddr = dbAddr;
+    desc.dbSet = uint64_t(out[7]) | (uint64_t(out[8]) << 32);
+    desc.dbPreserve = uint64_t(out[9]) | (uint64_t(out[10]) << 32);
+  }
+  desc.valid = true;
+  fc = desc;
+  return 0;
+}
+
+inline void describeDomainFastChannels(Channel &ch, const Domain &d, uint32_t domain, DomainFastChannels &out)
+{
+  out = {};
+  if (!(d.attributes & kDomFastChannel)) return;
+  out.getStatus = describeFastChannel(ch, domain, kLevelGet, 4, true, out.get);
+  if (d.canSet) out.setStatus = describeFastChannel(ch, domain, kLevelSet, 4, false, out.set);
+}
+
+template <typename T>
+inline void writeDoorbell(volatile void *db, uint64_t set, uint64_t preserve)
+{
+  auto *reg = static_cast<volatile T *>(db);
+  const T mask = T(preserve);
+  const T kept = mask ? T(*reg & mask) : 0;
+  *reg = T(set) | kept;
+}
+
+struct FastChannel {
+  volatile uint32_t *chan = nullptr;
+  volatile void *db = nullptr;
+  uint8_t dbWidth = 0;
+  uint64_t dbSet = 0;
+  uint64_t dbPreserve = 0;
+  uint32_t rateLimitUs = 0;
+  uint64_t lastWriteUs = 0;
+  bool wrote = false;
+
+  bool ready() const
+  {
+    if (!chan || reinterpret_cast<uintptr_t>(chan) % alignof(uint32_t)) return false;
+    if (!db) return dbWidth == 0;
+    return (dbWidth == 1 || dbWidth == 2 || dbWidth == 4 || dbWidth == 8) &&
+           reinterpret_cast<uintptr_t>(db) % dbWidth == 0;
+  }
+};
+
+inline bool fastLevelSet(FastChannel &fc, const Domain &d, unsigned index, uint64_t nowUs)
+{
+  if (!fc.ready() || !d.canSet || index >= d.count || index >= kMaxLevels) return false;
+  if (fc.wrote && nowUs >= fc.lastWriteUs && nowUs - fc.lastWriteUs < fc.rateLimitUs) return false;
+
+  *fc.chan = d.levels[index].key;
+  ioBarrier();
+  switch (fc.dbWidth) {
+    case 1: writeDoorbell<uint8_t>(fc.db, fc.dbSet, fc.dbPreserve); break;
+    case 2: writeDoorbell<uint16_t>(fc.db, fc.dbSet, fc.dbPreserve); break;
+    case 4: writeDoorbell<uint32_t>(fc.db, fc.dbSet, fc.dbPreserve); break;
+    case 8: writeDoorbell<uint64_t>(fc.db, fc.dbSet, fc.dbPreserve); break;
+  }
+  if (fc.db) ioBarrier();
+  fc.lastWriteUs = nowUs;
+  fc.wrote = true;
+  return true;
+}
+
+inline int32_t requestLevel(Channel &ch, FastChannel *fc, const Domain &d, uint32_t domain,
+                            unsigned index, bool sleepAfterSpin)
+{
+  if (!d.canSet || index >= d.count || index >= kMaxLevels) return -2;
+  if (fc && ch.io.nowUs && fastLevelSet(*fc, d, index, ch.io.nowUs(ch.io.context))) return 0;
+  return levelSet(ch, d, domain, index, sleepAfterSpin);
 }
 
 // The fastest level at or under khz (0 when even the slowest is faster), the slowest at or over khz (the fastest when none is).

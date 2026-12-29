@@ -54,7 +54,7 @@
 // Mode = Power Saver, else Balanced), no hard cap but piano-cpufreq-cap0/1 when given, the stock skin step table on the virtual skin
 // temperature (piano-cpufreq-skin, 1; the board thermistors of piano-thermal-adc), the onset burst (piano-cpufreq-burst0/1 MHz,
 // 2745 / 4089, -burst-ms 400 (c17.2), -burst-gap-ms 500; none from 48 C skin, -skin-boost-limit), a load decision every
-// machdep.piano_cpufreq_perf_tick_ms (piano-cpufreq-perf-tick-ms, 20) with downs held piano-cpufreq-perf-down-ms (100), the
+// machdep.piano_cpufreq_perf_tick_ms (piano-cpufreq-perf-tick-ms, 5) with downs held piano-cpufreq-perf-down-ms (100), the
 // sensors still read every 100 ms (5 ms near a trip). 0 = the policy before it: the caps by the measured power source, the hard
 // caps piano-cpufreq-legacy-cap0/1 (2400 / 2438: the v13.1x daily line's piano-cpufreq-cap0/1), the 100 ms tick, 3 ticks down.
 // 2 = beyond stock: as 1 without the skin table (the sustained levels 3532.8 / 4089.6 as ceilings) and the onset burst up to
@@ -157,10 +157,11 @@ pianopower::DarkIdle gDarkIdle;
 volatile uint32_t gCpuDark;
 static inline bool cpuDark() { return __atomic_load_n(&gCpuDark, __ATOMIC_ACQUIRE) != 0; }
 Args gArgs;
+constexpr uint32_t kPerfTickDefaultMs = 5, kPerfTickMinMs = 4, kPerfTickMaxMs = 1000;
 bool adaptiveGovernor() { return gArgs.adaptive && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
 bool releaseCpuFloor() { return cpuDark() || adaptiveGovernor(); }
 bool sensorIrqIdle() { return gArgs.sensorIrqIdle && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
-bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 2 && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
+bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 1 && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
 // the hardware safety envelope (Envelope.h, owner 2026-11-29 13:3x): the boot defaults of machdep.piano_cpufreq_skin_policy and
 // machdep.piano_cpufreq_battery_guard (piano-cpufreq-skin-policy, piano-cpufreq-battery-guard: 1 each)
 struct EnvArgs {
@@ -234,7 +235,7 @@ void readArgs()
   gArgs.hispeed[1] = bootArg("piano-cpufreq-hispeed1", 1800);
   gArgs.tickMs = clampU(bootArg("piano-cpufreq-tick-ms", 100), 20, 1000);
   gArgs.perf = clampU(bootArg("piano-cpufreq-perf", 1), 0, 2);   // c17.2 governance: absent = profile-based caps; =0 keeps the legacy source-based policy
-  gArgs.perfTickMs = clampU(bootArg("piano-cpufreq-perf-tick-ms", 20), 20, 1000);
+  gArgs.perfTickMs = clampU(bootArg("piano-cpufreq-perf-tick-ms", kPerfTickDefaultMs), kPerfTickMinMs, kPerfTickMaxMs);
   gArgs.perfDownMs = clampU(bootArg("piano-cpufreq-perf-down-ms", 100), 0, 5000);
   gArgs.legacyCap[0] = clampU(bootArg("piano-cpufreq-legacy-cap0", 2400), 300, 5000);
   gArgs.legacyCap[1] = clampU(bootArg("piano-cpufreq-legacy-cap1", 2438), 300, 5000);
@@ -429,6 +430,21 @@ bool mapWindow(Window &w, uint64_t pa, uint32_t bytes)
   }
   w = {map, uintptr_t(map->getVirtualAddress()), bytes};
   return true;
+}
+
+uintptr_t mapFastRegister(uint64_t pa, uint32_t bytes, IOMemoryMap *&map)
+{
+  constexpr uint64_t kWindowBytes = 0x1000;
+  const uint64_t offset = pa & (kWindowBytes - 1);
+  if (offset + bytes > kWindowBytes || pa - offset > UINT64_MAX - kWindowBytes) return 0;
+  auto *descriptor = IOMemoryDescriptor::withPhysicalAddress(pa - offset, kWindowBytes, kIODirectionInOut);
+  if (!descriptor) return 0;
+  map = descriptor->map(kIOMapAnywhere | kIOMapInhibitCache);
+  descriptor->release();
+  const uintptr_t base = map ? map->getVirtualAddress() : 0;
+  if (base && base <= UINTPTR_MAX - offset) return base + offset;
+  OSSafeReleaseNULL(map);
+  return 0;
 }
 
 uint32_t tsensRead(void *, unsigned c, uint32_t off)
@@ -645,7 +661,7 @@ void registerAndroidCpu()
 // ------------------------------------------------------------------------------------------------------------- perf (Perf.h)
 // machdep.piano_cpufreq_perf (0 the policy before 2026-11-22, 1 the stock-level one), machdep.piano_cpufreq_perf_tick_ms (the load
 // decision period in mode 1), machdep.piano_cpufreq_state (read only). The writes are root-only; the thread reads them each poll.
-uint32_t gPerf, gPerfTickMs = 20;
+uint32_t gPerf, gPerfTickMs = kPerfTickDefaultMs;
 volatile uint32_t gProfileNow;   // PianoPolicy's profile mode as last taken (machdep.piano_cpufreq_state profile=)
 struct PerfDomain {
   uint32_t count;
@@ -753,7 +769,7 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
   int value = int(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
   const int status = sysctl_handle_int(oid, &value, 0, req);
   if (status || !req->newptr) return status;
-  const bool bad = which == 1 ? (value < 20 || value > 1000)
+  const bool bad = which == 1 ? (value < int(kPerfTickMinMs) || value > int(kPerfTickMaxMs))
                  : which == 2 || which == 3 || which == 7 ? (value < 0 || value > 1)
                  : which == 4 || which == 5 ? (value < 0 || value > 5000)
                  : which == 6 ? value != 1
@@ -899,7 +915,7 @@ void registerPerf()
        "CPU policy: 0 before 2026-11-22 (v13.1x caps), 1 stock-level (profile caps, skin steps, burst, fast tick), 2 beyond stock "
        "(no skin table, burst to 4320); root writes");
   fill(gPerfTickOid, "piano_cpufreq_perf_tick_ms", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfInt, 1, "I",
-       "load decision period of piano_cpufreq_perf=1 (20..1000 ms); root writes");
+       "load decision period of piano_cpufreq_perf=1 (4..1000 ms); root writes");
   fill(gFulloppOid, "piano_cpufreq_fullopp", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfInt, 2, "I",
        "CPU full table (Android's 16 + 16 levels, its scenes by Energy Mode, battery limit, 95/87 C rule) under perf policy >= 1; "
        "root writes 0/1");
@@ -1224,6 +1240,9 @@ class PianoThermal : public IOService {
   scmi::Channel channel_;
   scmi::Protocol protocol_{};
   scmi::Domain domain_[kDomains];
+  scmi::FastChannel fcSet_[kDomains]{};
+  IOMemoryMap *fcChanMap_[kDomains]{};
+  IOMemoryMap *fcDbMap_[kDomains]{};
   Governor governor_[kDomains];
   bool domainOk_[kDomains] = {};
   int boot_[kDomains] = {-1, -1};
@@ -1319,6 +1338,7 @@ class PianoThermal : public IOService {
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
+  void free() override;
 };
 
 OSDefineMetaClassAndStructors(PianoThermal, IOService)
@@ -1527,7 +1547,13 @@ bool PianoThermal::start(IOService *provider)
   gDarkIdle.start(pianodark::kSlotCpu, [](void *) { kickThermal(); irq::hookKick(); }, nullptr);
   adc::hookStart(this, adc::hookLevel(), gArgs.delay);   // B6 (PianoThermalAdc.cpp): nothing without piano-thermal-adc=0
   thread_t t = nullptr;
-  if (!sleepLock_ || kernel_thread_start(&PianoThermal::thread, this, &t) != KERN_SUCCESS) {
+  if (!sleepLock_) {
+    note("FAILED: no thread");
+    return true;
+  }
+  retain();   // The boot-lifetime polling thread owns the service and its mappings.
+  if (kernel_thread_start(&PianoThermal::thread, this, &t) != KERN_SUCCESS) {
+    release();
     note("FAILED: no thread");
     return true;
   }
@@ -1539,10 +1565,21 @@ bool PianoThermal::start(IOService *provider)
   return true;
 }
 
+void PianoThermal::free()
+{
+  for (unsigned d = 0; d < kDomains; ++d) {
+    OSSafeReleaseNULL(fcDbMap_[d]);
+    OSSafeReleaseNULL(fcChanMap_[d]);
+  }
+  IOService::free();
+}
+
 void PianoThermal::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-thermal");
-  static_cast<PianoThermal *>(self)->run();
+  auto *service = static_cast<PianoThermal *>(self);
+  service->run();
+  service->release();
 }
 
 void PianoThermal::surveyControllers()
@@ -1794,6 +1831,26 @@ void PianoThermal::cpuStart()
     gPd[d].sinceNs = levelSinceNs_[d];
     gPd[d].step = -1;
     domainOk_[d] = true;
+    if (dom.canSet && (dom.attributes & scmi::kDomFastChannel) && (mode >= CpuMode::fixed || gArgs.boostS) &&
+        !gArgs.androidArmed && !gArgs.sweep) {
+      scmi::DomainFastChannels fcd{};
+      scmi::describeDomainFastChannels(channel_, dom, d, fcd);
+      const scmi::FastChannelDesc &desc = fcd.set;
+      if (desc.valid) {
+        const uintptr_t chan = mapFastRegister(desc.chanAddr, desc.chanSize, fcChanMap_[d]);
+        const uintptr_t db = chan && desc.hasDoorbell ? mapFastRegister(desc.dbAddr, desc.dbWidth, fcDbMap_[d]) : 0;
+        const scmi::FastChannel fc{reinterpret_cast<volatile uint32_t *>(chan), reinterpret_cast<volatile void *>(db),
+                                   desc.dbWidth, desc.dbSet, desc.dbPreserve, desc.rateLimitUs};
+        if (fc.ready()) {
+          fcSet_[d] = fc;
+          note("cpufreq: domain %u: SCMI fast-channel active (chan %#llx, db %#llx, rate %u us)",
+               d, (unsigned long long)desc.chanAddr, (unsigned long long)desc.dbAddr, desc.rateLimitUs);
+        } else {
+          OSSafeReleaseNULL(fcDbMap_[d]);
+          OSSafeReleaseNULL(fcChanMap_[d]);
+        }
+      }
+    }
     if (mode >= CpuMode::fixed) {
       if (!dom.canSet) note("cpufreq: domain %u: the firmware does not allow LEVEL_SET; reporting only", d);
       else if (mode == CpuMode::fixed)
@@ -1915,9 +1972,11 @@ void PianoThermal::cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ce
     g.setLevel(set_[d]);
     return;
   }
-  // Keep thermal and other ceiling corrections on the original lowest-latency path.
-  const bool maySleep = gArgs.scmiSleep && !retry.exceedsCeiling(set_[d], ceiling);
-  const int32_t r = scmi::levelSet(channel_, domain_[d], d, want, maySleep);
+  const bool ceilingCorrection = retry.exceedsCeiling(set_[d], ceiling);
+  // Ceiling corrections, uncertain requests and above-sustained requests need firmware status.
+  const bool allowFast = !ceilingCorrection && !retry.uncertain() && want <= domain_[d].sustained;
+  const bool maySleep = gArgs.scmiSleep && !ceilingCorrection;
+  const int32_t r = scmi::requestLevel(channel_, allowFast ? &fcSet_[d] : nullptr, domain_[d], d, want, maySleep);
   __atomic_store_n(&gScmiSetSpinUs, channel_.levelSetSpinUs, __ATOMIC_RELAXED);
   __atomic_store_n(&gScmiSetSleeps, channel_.levelSetSleeps, __ATOMIC_RELAXED);
   const bool transportFault = scmi::transportFailure(r);
@@ -2830,7 +2889,7 @@ void PianoThermal::run()
         if (passiveOf(sensor) < maxUpperDeci) maxUpperDeci = passiveOf(sensor);
       }
   }
-  // The poll period by tier (Cluster.h pollTier): base = the governor's tick (100 ms; the perf policy's tick, 20 ms) or 1 s; warm
+  // The poll period by tier (Cluster.h pollTier): base = the governor's tick (100 ms; the perf policy's tick, 5 ms) or 1 s; warm
   // (hottest >= 70 C) 250 ms; clock (a cluster above piano-thermal-fast-mhz, every sensor under piano-thermal-fast-temp) 100 ms; fast
   // (10 ms) within 10 C of a trip or of the ceiling, while a cluster is thermally limited, or above the fast-poll clock from the
   // fast-poll temperature up. With a tick under 100 ms the sensors are still read every 100 ms outside the fast tier (the perf
