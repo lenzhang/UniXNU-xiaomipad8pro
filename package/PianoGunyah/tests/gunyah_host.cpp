@@ -600,6 +600,14 @@ static void neverAnswered()
   CHECK(gRm.seen.size() == 1 && !rm.pending);
   Process p;
   CHECK(!gService->registered && p.open() == kIOReturnNotReady && !p.client);
+  // Deliver the late answer ahead of the next reply to the very same RPC. Only the new sequence may satisfy it.
+  {
+    std::lock_guard<std::recursive_mutex> held(gRm.lock);
+    gRm.skipReply = 0;
+    gRm.post(kTypeReply, rm.seq, kVmGetVmid, {0, 0, 0, 0, 99, 0, 0, 0});
+  }
+  uint32_t id = 0;
+  CHECK(rm.transact(kVmGetVmid, nullptr, 0, &id, sizeof id) == 0 && id == 3);
 }
 
 // Use the driver's real deadline. The process alarm also catches a regression to an indefinite wait.

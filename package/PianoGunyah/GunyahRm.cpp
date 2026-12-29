@@ -73,7 +73,7 @@ void Rm::received()
   const uint8_t *p = assembler->payload;
   IOLockLock(state);
   if (assembler->type() == kTypeReply) {
-    if (pending == assembler->first.message && seq == assembler->first.seq) {
+    if (pending && pending == assembler->first.message && seq == assembler->first.seq) {
       lost = assembler->bytes < sizeof error;
       if (!lost) {
         memcpy(&error, p, sizeof error);
@@ -102,7 +102,7 @@ void Rm::abandoned(uint64_t bytes)
 {
   IOLog("PianoGunyah: message out of order, %llu bytes\n", bytes);
   IOLockLock(state);
-  if (assembler->droppedReplyTo(pending, seq)) {
+  if (pending && assembler->droppedReplyTo(pending, seq)) {
     pending = 0;
     replied = lost = true;
     IOLockWakeup(state, &replied, true);
