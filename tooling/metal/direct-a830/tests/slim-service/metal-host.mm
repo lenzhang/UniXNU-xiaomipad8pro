@@ -114,6 +114,21 @@ int main(int argc, char** argv)
         directConnectTarget([StandInDriver new]);
         check(m.compilers == 0, "connecting starts nothing");
 
+        // One process for each core that compiles, with one thread each; every core when the program asks for it.
+        {
+            const NSUInteger cores = NSProcessInfo.processInfo.activeProcessorCount, usual = directTargetProcesses();
+            check(!directTargetMaximized() && usual > 1 && usual <= cores,
+                  "more than one pipeline compiles at once: " + std::to_string(usual) + " on " + std::to_string(cores) + " cores");
+            directMaximizeTarget(true);
+            check(directTargetMaximized() && directTargetProcesses() == cores, "and one for each core on request: " +
+                                                                                   std::to_string(directTargetProcesses()));
+            directMaximizeTarget(false);
+            check(!directTargetMaximized() && directTargetProcesses() == usual, "until the request is taken back");
+            typedef int (*Answer)(id, SEL);
+            check(reinterpret_cast<Answer>(objc_msgSend)(directTarget().device, sel_registerName("threadsPerCompilerProcess")) == 1,
+                  "a process compiles one");
+        }
+
         const auto first = compile(library, entry);
         check(!first.status && !first.code.empty(), "a kernel compiles through Metal's device: " + first.error);
         check(m.function && [m.function isEqualToString:@"piano_direct_compiler"], "Metal is given the carrier function");

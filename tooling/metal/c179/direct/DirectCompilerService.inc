@@ -29,6 +29,7 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <uuid/uuid.h>
 
 extern "C" char* sandbox_extension_issue_file(const char* extension_class, const char* path, uint32_t flags);
@@ -438,6 +439,22 @@ static Class directTargetDeviceClass()
         return compiler;
     });
     add("llvmVersion", "i@:", +[](id, SEL) -> int { return int(directCompiler().version); });
+    // Metal's class answers for Apple's GPUs: one process of the service, with a thread for each core. Only requests for
+    // those GPUs share a process; those of any other driver wait until it has nothing else to do, so all pipelines of a
+    // program compiled on one core. One thread for each process, then, and Metal starts the next process when those
+    // before it are busy. Until a program asks for the most, the cores of the faster kind are left to it.
+    // onepluspad-2pro-macos e5a391e7, userland/metal/driver/Compiler.mm.
+    add("threadsPerCompilerProcess", "i@:", +[](id, SEL) -> int { return 1; });
+    add("maximumCompilerProcessesCount", "i@:", +[](id, SEL) -> int {
+        return int(NSProcessInfo.processInfo.activeProcessorCount);
+    });
+    add("defaultCompilerProcessesCount", "i@:", +[](id, SEL) -> int {
+        int cores = 0;
+        size_t size = sizeof cores;
+        const bool kinds = !sysctlbyname("hw.perflevel1.logicalcpu", &cores, &size, nullptr, 0) && cores > 0;
+        const int all = int(NSProcessInfo.processInfo.activeProcessorCount);
+        return kinds ? std::min(cores, all) : all;
+    });
     add("featureProfile", "Q@:", +[](id, SEL) -> NSUInteger { return directTargetProfile; });
     add("targetDeviceArchitecture", "@@:", +[](id, SEL selector) -> id {
         return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(directTargetDriver, selector);
@@ -519,6 +536,11 @@ static bool directTargetSend(void*, const void* request, size_t bytes, piano_tar
         return true;
     }
 }
+
+// How many pipelines compile at once, and whether a program wants the most: Metal keeps both with its compiler.
+static NSUInteger directTargetProcesses() { return directTarget().device.maximumConcurrentCompilationTaskCount; }
+static bool directTargetMaximized() { return directTarget().device.shouldMaximizeConcurrentCompilation; }
+static void directMaximizeTarget(bool most) { directTarget().device.shouldMaximizeConcurrentCompilation = most; }
 
 // From here on the driver's compiles go through Metal. DRIVER is the process's one Direct device and is never freed.
 static void directConnectTarget(id driver)
