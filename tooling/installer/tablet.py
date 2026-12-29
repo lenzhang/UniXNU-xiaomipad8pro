@@ -45,6 +45,7 @@ from local import LocalFastboot, LocalSerial
 import macos_release
 import menu_config
 import sensors
+import slots
 import stock_firmware
 
 REPO = board.REPO
@@ -65,6 +66,24 @@ MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
 RELEASE = Path('/opt/piano/release.json')
 PAGE = 4096
+
+# setup_server.fail() shows up to 300 characters on the error screen.
+ON_B = (
+    'HyperOS 在 B 槽（未写入任何数据）：运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS，'
+    '在系统更新本地刷入完整包移至 A 槽后再装双系统；或仅装 macOS。 / '
+    'Android is in slot B (nothing written): run fastboot --set-active=b && fastboot reboot, '
+    'install the full ROM locally in Updater to move to slot A, or choose macOS.'
+)
+UPDATING = (
+    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请先回到 HyperOS（必要时 '
+    'fastboot --set-active=b && fastboot reboot），等更新完成后再试。 / '
+    'Android has not finished a system update on userdata (nothing written): '
+    'start Android, wait until the update finishes, then try again.'
+)
+UNFINISHED = (
+    'Android has not finished a system update, and this erases the part of it on userdata: '
+    'Android will not start again until its full package has been flashed'
+)
 
 
 def digest(path):
@@ -109,6 +128,8 @@ class Events:
 
 class TabletInstaller(Environment):
     boot_unmarked = False
+    android = 'a'
+    wanted = '-'
 
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
                  assembly=None, account=None, target_release=None, sizes=None):
@@ -140,6 +161,10 @@ class TabletInstaller(Environment):
         need(board.COMPATIBLE in re.search(r'^MODEL=(.*)$', raw, re.M)[1].split(), 'Wrong tablet model')
         mounts = raw.partition('\nMOUNTS\n')[2]
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
+        slots_match = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
+        need(slots_match, 'The installer environment did not report the slots')
+        active, self.android, self.wanted = slots_match.groups()
+        need(active == board.SLOT, 'Only active slot A is supported')
         self.raw = raw
         self.model = board.MODEL
         self.table = parse(raw)
@@ -363,7 +388,7 @@ class TabletInstaller(Environment):
         if installed and esp.get('identity'):
             found.append('reinstall-macos')
         found.append('install')
-        if esp.get('android'):
+        if esp.get('android') or (esp.get('backup') and self.android == 'b'):
             found.append('restore-android')
         state = esp.get('state')
         if state and state.get('mode') in MODES:
@@ -507,20 +532,63 @@ class TabletInstaller(Environment):
         changed = [name for name in ('init_boot_a', 'vendor_boot_a') if record['current'][name]['sha256'] != record['android'][name]['sha256']]
         need(not changed, f'{", ".join(changed)} differ from the original Android; restore Android first, or choose a layout without it')
 
+    def holds_android(self):
+        """Whether userdata belongs to an Android that starts: stock layout, or an installed layout that kept Android."""
+        installed = self.installed_layout()
+        return installed is None or 'android' in LAYOUT_SYSTEMS.get(installed, ())
+
+    def check_slot(self, android, keep):
+        """Whether the Android of a layout that includes ANDROID starts afterwards from slot A without userdata (unless KEEP).
+        Slot B's boot partitions are never written."""
+        if android and not keep:
+            need(self.android != 'b', ON_B)
+            need(self.android != 'updating', UPDATING)
+        if android and self.android == 'b':
+            print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
+        elif android and self.android == 'unknown':
+            print('Which slot Android is in could not be confirmed; slot A is assumed', flush=True)
+        elif not android and self.android == 'updating' and self.holds_android():
+            print(UNFINISHED, flush=True)
+
     def original_table(self, backup, record):
         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
-        already on the disk as it was saved, the stock one."""
+        already on the disk as it was saved, the stock one. The protected entries stay as they are, as an Android update
+        changes their types and flags."""
         need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid, 'Backup belongs to a different tablet or disk')
         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
         saved = parse((backup / 'table.txt').read_text())
         kind = validate(saved)
-        need(saved.parts[:len(board.PROTECTED)] == self.table.parts[:len(board.PROTECTED)], 'Protected partitions differ from backup')
-        need(record.get('android_source'), 'The backup holds no original Android boot')
-        for name in TRIPLET:
-            path = backup / 'android' / (name + '.img')
-            need(path.stat().st_size == record['android'][name]['bytes'] and
-                 digest(path) == record['android'][name]['sha256'], 'Original Android triplet backup differs')
+        kept = len(board.PROTECTED)
+        place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:kept]]  # noqa: E731
+        need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+        saved.parts[:kept] = self.table.parts[:kept]
         return stock(saved) if kind.endswith('macos') else saved
+
+    def restore_images(self, backup, record):
+        """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
+        if self.android == 'updating':
+            need(not self.holds_android(), UPDATING)
+            print(UNFINISHED, flush=True)
+        if self.android == 'b':
+            return None
+        images = self.args.android_backup or backup / 'android'
+        need(self.args.android_backup or record.get('android_source'), 'The backup holds no original Android boot')
+        for name in TRIPLET:
+            path = images / (name + '.img')
+            need(path.is_file() and path.stat().st_size == record['current'][name]['bytes'],
+                 f'{path} is not an image of the whole partition')
+            need(self.args.android_backup or digest(path) == record['android'][name]['sha256'],
+                 'Original Android triplet backup differs')
+        vendor = images / 'vendor_boot_a.img'
+        fits = self.wanted == '-' or slots.goes_with(vendor, self.wanted) or \
+            digest(vendor) == digest(self.path('/dev/disk/by-partlabel/vendor_boot_a'))
+        need(fits,
+             'Android was updated after this backup was made, and the boot images in the backup do not fit the updated system; '
+             'nothing was written')
+        if self.wanted == '-':
+            print('Verification is off, so whether these boot images fit the installed Android could not be checked. '
+                  'If it does not start, flash its full package', flush=True)
+        return images
 
     # What is this tablet's own.
 
@@ -781,6 +849,7 @@ class TabletInstaller(Environment):
             self.state['completed'] = [key for key in self.state['completed'] if key not in again]
             self.save_state()
         else:
+            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
             new = with_nvram(self.table) if keep else plan(self.table, self.args.layout, self.args.sizes)
             cmd = commands(self.table, new)
             pool(new.part(MACOS_NAME))   # room for a system, before anything is written
@@ -964,6 +1033,7 @@ class TabletInstaller(Environment):
         self.assembly()['preflight']()
         self.args.layout = self.installed_layout()
         need(self.args.layout is not None, 'macOS is not installed here')
+        self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep=True)
         need(self.table.has(SHARED_NAME), 'This tablet has no Shared volume, through which macOS gets its part of an update; choose '
              'reinstall-macos')
         with self.esp() as root:
@@ -1016,19 +1086,21 @@ class TabletInstaller(Environment):
         print(f'Updated to {self.assembled["version"]}.', flush=True)
 
     def restore_android(self):
-        """The original Android triplet first, while the ESP holding the backup is still there; then the original GPT
-        and the erase of userdata and metadata."""
+        """The original Android triplet first (when Android is in slot A), while the ESP holding the backup is still there;
+        then the original GPT and the erase of userdata and metadata."""
         self.events.step('check')
         self.events.status('power')
         self.check_power()
         self.events.status('layout')
         backup, record = self.load_backup()
         original = self.original_table(backup, record)
+        images = self.restore_images(backup, record)
         self.events.step('boot')
-        images = ('init_boot_a', 'vendor_boot_a', 'boot_a')
-        for index, name in enumerate(images):
-            self.events.status('restore', index, len(images))
-            self.fb.flash(name, backup / 'android' / (name + '.img'))
+        if images:
+            names = ('init_boot_a', 'vendor_boot_a', 'boot_a')
+            for index, name in enumerate(names):
+                self.events.status('restore', index, len(names))
+                self.fb.flash(name, images / (name + '.img'))
         self.events.step('partition')
         change = commands(self.table, original)
         erase = ('userdata', 'metadata')
@@ -1039,6 +1111,10 @@ class TabletInstaller(Environment):
         for index, name in enumerate(erase, int(bool(change))):
             self.events.status('erase', index, count, 'actions')
             self.fb.erase(name)
+        if self.android == 'b':
+            print('Original GPT restored. Android is in slot B: with the tablet in fastboot, run '
+                  'fastboot --set-active=b && fastboot reboot', flush=True)
+            return
         print('Original Android boot and GPT restored. Complete Android setup again.', flush=True)
 
     def run(self):

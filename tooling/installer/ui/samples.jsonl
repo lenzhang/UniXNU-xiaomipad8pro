@@ -16,17 +16,18 @@
 {"screen":"confirm","mode":"install","erase":["android_data","windows_data","linux_data"],"keep":["android_system"],"sizes":[["macos",65],["shared",136],["linux",128],["windows",64],["android",64]],"minutes":20,"reserved":["windows","linux"],"change":null,"target_version":null}
 {"screen":"progress","battery":74,"charging":false,"mode":"install","percent":48,"eta_s":720,"steps":[{"id":"check","state":"done"},{"id":"partition","state":"done"},{"id":"download","state":"active","done_bytes":6012954214,"total_bytes":13958643712,"rate_bps":48000000},{"id":"assemble","state":"pending"},{"id":"boot","state":"pending"}],"fraction":0.486,"stage":{"zh":"macOS 组件","en":"macOS components"},"detail":{"zh":"获取并校验系统文件","en":"Fetching and verifying system files"}}
 {"screen":"progress","battery":74,"charging":false,"mode":"install","percent":74,"eta_s":165,"steps":[{"id":"check","state":"done"},{"id":"partition","state":"done"},{"id":"download","state":"done"},{"id":"assemble","state":"active"},{"id":"boot","state":"pending"}],"fraction":0.742,"stage":{"zh":"内核扩展","en":"Kernel extensions"},"detail":{"zh":"链接内核扩展 · 17","en":"Linking kernel extensions · 17"}}
-{"screen":"done","mode":"install","reboot_in":10,"reserved":[],"unmarked":false}
-{"screen":"done","mode":"install","reboot_in":10,"reserved":["linux"],"unmarked":false}
-{"screen":"done","mode":"install","reboot_in":10,"reserved":["windows","linux"],"unmarked":false}
-{"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"unmarked":true}
+{"screen":"done","mode":"install","reboot_in":10,"reserved":[],"note":null}
+{"screen":"done","mode":"install","reboot_in":10,"reserved":["linux"],"note":null}
+{"screen":"done","mode":"install","reboot_in":10,"reserved":["windows","linux"],"note":null}
+{"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"note":"unmarked"}
 {"screen":"confirm","mode":"update","erase":[],"keep":["android_data","android_system","macos_data","shared_data"],"sizes":[["macos",389],["shared",4],["android",64]],"minutes":20,"reserved":[],"change":{"from":null,"to":"27.3.1 (26C91)","gib":24},"target_version":null}
 {"screen":"confirm","mode":"restore-android","erase":["all"],"keep":["android_system"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":null}
 {"screen":"progress","battery":null,"charging":true,"mode":"restore-android","percent":60,"eta_s":30,"steps":[{"id":"check","state":"done"},{"id":"boot","state":"active"},{"id":"partition","state":"pending"}]}
-{"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"unmarked":false}
+{"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"note":null}
+{"screen":"done","mode":"restore-android","reboot_in":0,"reserved":[],"note":"slot-b"}
 {"screen":"confirm","mode":"update-installer","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":"0.15.0"}
 {"screen":"progress","battery":100,"charging":true,"mode":"update-installer","percent":46,"eta_s":20,"steps":[{"id":"check","state":"done"},{"id":"download","state":"active","done_bytes":40000000,"total_bytes":100663296,"rate_bps":5000000},{"id":"boot","state":"pending"}],"fraction":0.465,"stage":{"zh":"安装映像","en":"Installer image"},"detail":{"zh":"下载并校验安装映像","en":"Downloading and verifying the installer"}}
-{"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"unmarked":false}
+{"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"note":null}
 {"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":false}
 {"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null,"can_reboot_android":true}
 {"screen":"host_busy"}

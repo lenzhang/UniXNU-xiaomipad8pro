@@ -60,7 +60,8 @@ class Server(tablet.Events, Network):
         self.options = installer_options or {}
         self.net = net or self.net
         self.release = release or {}
-        self.reboot_command = reboot or (lambda action: subprocess.run(['sh', '-c', f'sync; {action} -f']))
+        self.reboot_command = reboot or (lambda action: subprocess.run(
+            ['sh', '-c', 'sync; ' + ('reboot-bootloader' if action == 'reboot-bootloader' else f'{action} -f')]))
         self.latest_release = latest_release or self.latest_release
         self.log = Log()
         self.lock = threading.Lock()
@@ -339,11 +340,14 @@ class Server(tablet.Events, Network):
             return
         self.progress.finish()
         self.show_progress()
+        if self.mode == 'restore-android' and self.installer.android == 'b':
+            note = 'slot-b'
+        else:
+            note = 'unmarked' if self.installer.boot_unmarked else None
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
-        unmarked = self.installer.boot_unmarked
         self.send(dict(screen='done', mode=self.mode,
-                       reboot_in=0 if (unmarked or self.mode == 'update-installer') else REBOOT_SECONDS,
-                       reserved=self.reserved(self.installer.args.layout), unmarked=unmarked))
+                       reboot_in=0 if (note or self.mode == 'update-installer') else REBOOT_SECONDS,
+                       reserved=self.reserved(self.installer.args.layout), note=note))
 
     def active_step(self):
         if self.progress is None:
@@ -352,7 +356,7 @@ class Server(tablet.Events, Network):
         return active[-1] if active else self.progress.steps[0]
 
     def can_reboot_android(self):
-        if self.probe is None:
+        if self.probe is None or getattr(self.probe, 'android', 'a') in ('b', 'updating'):
             return False
         try:
             layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
@@ -471,7 +475,8 @@ class Server(tablet.Events, Network):
         elif kind in ('reboot', 'poweroff') and not self.stopping:
             # The countdown and the button may both send it: the first one counts.
             self.stopping = True
-            self.reboot_command(kind)
+            in_b = kind == 'reboot' and self.current() and self.current().get('note') == 'slot-b'
+            self.reboot_command('reboot-bootloader' if in_b else kind)
 
     def back(self):
         """From an error, the screen before it; elsewhere, the screen before this one."""

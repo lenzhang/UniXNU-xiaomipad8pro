@@ -34,7 +34,7 @@ class Protocol(Case):
                     'change': (dict, NONE), 'target_version': (str, NONE)},
         'host_busy': {},
         'progress': {'battery': (int, NONE), 'charging': bool, 'mode': str, 'percent': int, 'eta_s': (int, NONE), 'steps': list},
-        'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
+        'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'note': (str, NONE)},
         'error': {'step': str, 'detail': str, 'log': (str, NONE), 'can_reboot_android': bool},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, NONE), 'charging': bool, 'systems': list}
@@ -314,9 +314,33 @@ class Protocol(Case):
         self.assertEqual((self.check(sent[-1]), t.log), (dict(screen='host_busy'), before))
         driven.unlink()
         self.act(server, dict(action='confirm'))
-        self.assertEqual(self.check(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))
+        self.assertEqual(self.check(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], note=None))
         # The retry carried on: the table and the ESP were not made twice.
         self.assertEqual([entry[0] for entry in t.log if entry[0] in ('table', 'mkfs.fat')], ['table', 'mkfs.fat'])
+
+    def test_slot_b_refusal_and_restore_android_done_note_reboot_to_bootloader(self):
+        t = self.tablet()
+        t.slots = 'SLOTS active=a android=b vendor_boot_a=-'
+        reboots = []
+        server, sent = self.server(t, reboot=reboots.append)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos'),
+                 dict(action='default_account'), dict(action='confirm'))
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step'], error['can_reboot_android']), ('error', 'check', False))
+        self.assertIn('fastboot --set-active=b', error['detail'])
+        self.assertEqual(t.log, [])
+
+        # Restore Android on Slot B finishes with note='slot-b', reboot_in=0, and Reboot goes to reboot-bootloader.
+        t_inst = self.installed('android-macos')
+        t_inst.slots = 'SLOTS active=a android=b vendor_boot_a=-'
+        reboots.clear()
+        server2, sent2 = self.server(t_inst, reboot=reboots.append)
+        self.act(server2, dict(action='mode', value='restore-android'), dict(action='confirm'))
+        done = self.check(sent2[-1])
+        self.assertEqual(done, dict(screen='done', mode='restore-android', reboot_in=0, reserved=[], note='slot-b'))
+        self.act(server2, dict(action='reboot'))
+        self.assertEqual(reboots, ['reboot-bootloader'])
 
     def test_the_network_can_be_changed_before_a_check(self):
         t = self.installed()

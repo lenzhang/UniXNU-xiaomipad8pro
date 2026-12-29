@@ -66,7 +66,7 @@ echo.
 echo 选项:
 echo   -s, --serial SERIAL   指定目标 Fastboot 设备序列号（也支持环境变量 ANDROID_SERIAL）
 echo       --image PATH      指定 installer.img 路径（默认：脚本同目录下的 installer.img）
-echo       --fix-slot-a      若当前活动槽位为 B，自动执行 fastboot --set-active=a 切换到槽位 A
+echo       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
 echo       --skip-sha256     跳过 PREBUILT-SHA256SUMS 中的 installer.img SHA-256 校验
 echo   -h, --help            显示此帮助信息并退出
 echo.
@@ -240,22 +240,19 @@ if "%SLOT:~0,1%"=="_" set "SLOT=%SLOT:~1%"
 if /i "%SLOT%"=="a" goto :slot_ok
 if /i not "%SLOT%"=="b" goto :slot_invalid
 
-echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%）。
-echo        安装器要求在槽位 A 上启动；建议在切换后先确认 HyperOS 能在槽位 A 正常启动一次。
+echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%），说明 HyperOS OTA 系统当前安装在 B 槽。
+echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
 if "%FIX_SLOT_A%"=="1" goto :do_set_slot_a
-set "ANS="
-set /p "ANS=是否立即执行 fastboot --set-active=a 切换到槽位 A？[y/N]: "
-if /i "%ANS%"=="y" goto :do_set_slot_a
-if /i "%ANS%"=="yes" goto :do_set_slot_a
-echo [错误] 当前槽位仍为 B，已中止启动。
-echo        请运行: install.cmd --fix-slot-a
-echo        或手动执行: fastboot --set-active=a
-echo        切换后建议先在槽位 A 正常启动一次 HyperOS 再继续安装。
+echo [错误] 当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。
+echo        请根据你的安装需求选择以下方式之一：
+echo        ① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；
+echo        ② 仅安装独立单系统 macOS（不保留 HyperOS），或确认 HyperOS 已移至 A 槽：运行 install.cmd --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；
+echo        ③ 若此前误切过槽位想直接回到 Android / HyperOS：运行 fastboot --set-active=b ^&^& fastboot reboot
 set "EXIT_CODE=1"
 goto :cleanup
 
 :do_set_slot_a
-echo       正在切换到槽位 A ^(fastboot --set-active=a^)...
+echo       已指定 --fix-slot-a，正在切换到槽位 A ^(fastboot --set-active=a^)...
 if defined SELECTED_SERIAL (
     "%FASTBOOT%" -s "%SELECTED_SERIAL%" --set-active=a >"%TMP_OUT%" 2>&1
 ) else (

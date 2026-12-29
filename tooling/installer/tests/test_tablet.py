@@ -503,6 +503,49 @@ class Transactions(Case):
         self.assertFalse([name for name, data in t.files().items() if b'secret' in data])
         self.check(t, 'macos')
 
+    def test_slot_b_and_updating_refuse_keep_android_before_any_write_and_allow_other_modes(self):
+        self.assertLessEqual(max(len(tablet.ON_B), len(tablet.UPDATING)), 300)
+        for slot, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'), ('unknown', None)):
+            for mode, chosen in (('install', 'android-macos'), ('install', 'android-windows-macos'),
+                                 ('install', 'android-linux-macos'), ('install', 'macos'), ('install', 'linux-macos'),
+                                 ('reinstall-macos', None), ('update', None)):
+                with self.subTest(slot=slot, mode=mode, layout=chosen):
+                    t = self.tablet() if mode == 'install' else self.installed('android-macos')
+                    t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'], android=slot)
+                    t.changes, t.log, before_parts = 0, [], t.parts
+                    refused = reason if (mode == 'install' and 'android' in tablet.LAYOUT_SYSTEMS[chosen]) else None
+                    app = self.app(t, mode, chosen, release=Release(t, **NEW) if mode == 'update' else None)
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, refused):
+                            app.run()
+                        self.assertEqual((t.changes, t.log, t.parts, t.data('userdata').read_bytes()),
+                                         (0, [], before_parts, b'photos'))
+                    else:
+                        app.run()
+                        self.check(t, chosen or 'android-macos', '0.3.0' if mode == 'update' else '0.2.0')
+
+    def test_restore_android_on_slot_b_leaves_boot_partitions_and_refuses_stale_backup(self):
+        # 1) Slot B restore-android restores stock GPT and erases userdata/metadata without writing any boot_* partition.
+        t = self.installed('android-macos')
+        stock_parts = {n: (p['number'], p['first'], p['last'], p['kind']) for n, p in self.tablet().parts.items()}
+        hooked_boot = t.boot('boot_a')
+        t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'], android='b')
+        t.log.clear()
+        self.app(t, 'restore-android').run()
+        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata')])
+        self.assertEqual(t.boot('boot_a'), hooked_boot)
+        self.assertEqual({n: (p['number'], p['first'], p['last'], p['kind']) for n, p in t.parts.items()}, stock_parts)
+
+        # 2) Slot A restore-android refuses before any write if Android was updated after the backup was made.
+        t2 = self.installed('android-macos')
+        newer = b'newer vendor_boot_a '.ljust(len(t2.triplet['vendor_boot_a']), b'!')
+        (t2.root / 'dev/disk/by-partlabel/vendor_boot_a').write_bytes(newer)
+        t2.slots = tablet_files.slots_line(newer, android='a')
+        t2.log, before2, before_boot = [], t2.parts, t2.boot('boot_a')
+        with self.assertRaisesRegex(ValueError, 'Android was updated after this backup'):
+            self.app(t2, 'restore-android').run()
+        self.assertEqual((t2.log, t2.parts, t2.boot('boot_a')), ([], before2, before_boot))
+
 
 if __name__ == '__main__':
     unittest.main()

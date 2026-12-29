@@ -268,6 +268,7 @@ class HostInstallTest(unittest.TestCase):
         self.assertFalse(any('boot' in entry for entry in self.read_log()))
 
     def test_09_slot_b_refused_and_fix_slot_a(self):
+        import pty
         self.set_state({
             'devices': ['TESTDEV1'],
             'props': {'*': {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'b'}},
@@ -276,8 +277,31 @@ class HostInstallTest(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('./install.sh --fix-slot-a', refused.stderr)
         self.assertIn('fastboot --set-active=a', refused.stderr)
+        self.assertIn('fastboot --set-active=b && fastboot reboot', refused.stderr)
+        self.assertIn('fastboot reboot', refused.stderr)
+        self.assertNotIn('[y/N]', refused.stdout + refused.stderr)
         self.assertFalse(any(entry[-1] == '--set-active=a' for entry in self.read_log()))
         self.assertFalse(any('boot' in entry for entry in self.read_log()))
+
+        # Even on an interactive TTY sending "y\n", install.sh must NOT prompt [y/N] or switch slots without --fix-slot-a.
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b'y\n')
+            env = os.environ.copy()
+            env.pop('ANDROID_SERIAL', None)
+            env['MOCK_FB_STATE'] = str(self.state_path)
+            env['MOCK_FB_LOG'] = str(self.log_path)
+            env['PATH'] = f'{self.bin_dir}:{env.get("PATH", "")}'
+            tty_refused = subprocess.run(
+                ['sh', str(self.script)], env=env, stdin=slave,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertNotEqual(tty_refused.returncode, 0)
+        self.assertNotIn('[y/N]', tty_refused.stdout + tty_refused.stderr)
+        self.assertFalse(any(entry[-1] == '--set-active=a' for entry in self.read_log()))
 
         # Leading underscore `_b` with --fix-slot-a switches to `a`, re-verifies, and boots.
         self.set_state({

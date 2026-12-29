@@ -68,7 +68,7 @@ def main():
                  selected='android-macos')
     # A tap on a label that is not on the screen ends the run.
     restore = [step for m, labels in zip([m for m in samples if m.get('mode') == 'restore-android'],
-                                         [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android']])
+                                         [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android'], ['已恢复 Android', '重启']])
                for step in (m, *({'tap': label} for label in labels))]
     FOOTER = '© lenzhang · © yzddmr6 · github.com/lenzhang/UniXNU-xiaomipad8pro'
     BRAND = '爸爸的魔法工坊（小红书号：947800577）'
@@ -185,7 +185,7 @@ def main():
         {'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '1:2'},
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
-        {'action': 'reboot'},
+        {'action': 'reboot'}, {'action': 'reboot'},
         {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'},
     ]
     if run.returncode or got != want:

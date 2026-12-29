@@ -72,7 +72,7 @@ enum {
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+    S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
@@ -199,6 +199,10 @@ static const char *const STR[S_COUNT][2] = {
                      "fastboot --set-active=a\nfastboot reboot",
                      "Slot A could not be marked as started successfully. The tablet starts as usual; if it later stops "
                      "in fastboot, run on a computer:\nfastboot --set-active=a\nfastboot reboot" },
+    [S_SLOT_B] = { "Android 在 B 槽，要由引导程序切换。重启后平板停在 fastboot，在电脑上运行：\n"
+                   "fastboot --set-active=b\nfastboot reboot",
+                   "Android is in slot B, which only the bootloader can switch to. The tablet restarts into fastboot; "
+                   "run on a computer:\nfastboot --set-active=b\nfastboot reboot" },
     [S_ERR_TITLE] = { "安装没有完成", "Installation did not finish" },
     [S_ERR_STEP] = { "停在：%s", "Stopped at: %s" },
     [S_ERR_HELP_LOG] = { "请到 " REPO_URL "/issues 提 Issue，并附上 ESP 分区里的 %s。",
@@ -2040,12 +2044,16 @@ static void build_done(const cJSON *m)
         lv_obj_t *l = text(col, T(S_LINUX_LATER), F44, C_MUTED, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "unmarked"))) {
-        lv_obj_t *l = text(col, T(S_UNMARKED), F44, C_AMBER, 2400);
+    const char *note = jstr(m, "note");
+    if (!note && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "unmarked")))
+        note = "unmarked";
+    int slot_b = note && !strcmp(note, "slot-b");
+    if (note) {
+        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : S_UNMARKED), F44, C_AMBER, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
     box(col, 0, 0, 1, 60, -1, -1, 0, 0);
-    button(col, 720, 150, T(restored ? S_REBOOT_ANDROID : installer ? S_REBOOT_MENU : S_REBOOT), 1, on_reboot, NULL);
+    button(col, 720, 150, T(slot_b || installer ? S_REBOOT_MENU : restored ? S_REBOOT_ANDROID : S_REBOOT), 1, on_reboot, NULL);
 }
 
 /* ---- error ---- */

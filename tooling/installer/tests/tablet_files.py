@@ -53,6 +53,12 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def slots_line(vendor_boot, active='a', android='a'):
+    """What slots.py reports of a tablet whose vbmeta_a describes VENDOR_BOOT."""
+    size = min(4096, len(vendor_boot))
+    return f'SLOTS active={active} android={android} vendor_boot_a={size}:5a17:{sha(bytes.fromhex("5a17") + vendor_boot[:size])}'
+
+
 class Tablet:
     def __init__(self, root):
         self.root = Path(root)
@@ -67,6 +73,7 @@ class Tablet:
         self.triplet = {name: (name + ' android ').encode() * (SMALL_BOOT // len(name + ' android ')) for name in tablet.TRIPLET}
         for name, data in self.triplet.items():
             (self.root / 'dev/disk/by-partlabel' / name).write_bytes(data)
+        self.slots = slots_line(self.triplet['vendor_boot_a'])
         self.sysfs()
         (self.data('userdata')).write_bytes(b'photos')
 
@@ -172,7 +179,7 @@ class Shell(LocalSerial):
         t, name = self.t, words[0]
         if words[:2] == ['installer-device', 'inspect']:
             mounts = ''.join(f'/dev/sda35 /run/{p} vfat rw 0 0\n' for p in ('setup-esp', 'setup-shared') if (t.root / 'run' / p).is_symlink())
-            return 'MODEL=xiaomi,piano qcom,sm8750\nTABLE\n' + disks.report(t.disk) + '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounts
+            return f'MODEL=xiaomi,piano qcom,sm8750\n{t.slots}\nTABLE\n' + disks.report(t.disk) + '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounts
         if words == ['piano-net', 'address']:
             return FACTORY_WIFI
         if words[:2] == ['installer-device', 'boot-info']:
@@ -476,4 +483,4 @@ class Case(unittest.TestCase):
         return t
 
 
-__all__ = ['Case', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'tablet', 'assembly', 'sha']
+__all__ = ['Case', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']
