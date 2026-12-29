@@ -96,8 +96,11 @@ struct IOService {
   template<class... A> static IONotifier *addMatchingNotification(A...) { return nullptr; }
   int attached = -1;
   unsigned verdicts = 0;
+  uint64_t pauses = 0, pausesBusy = 0;
   void setProperty(const char *key, uint64_t value, int) {
     if (std::string_view(key) == "piano-keyboard-attached") { attached = int(value); ++verdicts; }
+    else if (std::string_view(key) == "TouchpadPauses") pauses = value;
+    else if (std::string_view(key) == "TouchpadPausesWorkerBusy") pausesBusy = value;
   }
   template<class... A> void setProperty(A...) {}
 };
@@ -436,7 +439,27 @@ int main() {
       if (stamp <= last) return false;
       last = stamp;
     }
-    return last != 0;
+    const uint32_t ms0 = (le32(d.fMtHid->reports[0].data()+8)>>8) >> 3;
+    const uint32_t ms1 = (le32(d.fMtHid->reports[1].data()+8)>>8) >> 3;
+    return last != 0 && ms1 - ms0 >= MtFrameClock::kMinScanMs;
+  });
+  runCase("coalesced frames after a mid-touch pause pace at 6 ms and count TouchpadPauses", [&](auto &d) {
+    attach(d);
+    input(d,{two});
+    now += 75;
+    d.fWaitedMs = 10;   // worker was busy (< half of the 75 ms gap)
+    input(d,{move,two});
+    auto &r = d.fMtHid->reports;
+    if (r.size() != 3) return false;
+    const uint32_t ms0 = (le32(r[0].data()+8)>>8) >> 3;
+    const uint32_t ms1 = (le32(r[1].data()+8)>>8) >> 3;
+    const uint32_t ms2 = (le32(r[2].data()+8)>>8) >> 3;
+    now += 80;
+    d.fWaitedMs = 70;   // worker slept for the gap: quiet on the line, not busy
+    input(d,{kLift});
+    now += 500;
+    input(d,{two});     // idle gap between touches is not a mid-touch pause
+    return ms1 - ms0 == 75 && ms2 - ms1 == MtFrameClock::kMinScanMs && d.pauses == 2 && d.pausesBusy == 1;
   });
   runCase("refused MT start resumes with a start", [&](auto &d) {
     attach(d);

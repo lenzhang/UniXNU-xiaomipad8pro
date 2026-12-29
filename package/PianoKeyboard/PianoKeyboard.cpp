@@ -549,7 +549,9 @@ class PianoKeyboard : public IOService {
 
   PianoKeyboardHID *fHid[2] = {nullptr, nullptr};
   PianoKeyboardMT *fMtHid = nullptr;   // the multitouch device (piano-keyboard-mt=1)
-  uint64_t fMtEpochMs = 0, fMtLastMs = 0;   // the frames' timestamp epoch (publish) and the last stamp sent
+  uint64_t fMtEpochMs = 0;             // the frames' timestamp epoch (publish)
+  MtFrameClock fMtClock{};             // paces coalesced frames at >= 6 ms (TrackpadMT.h FrameClock)
+  uint64_t mtElapsedMs(uint64_t now) const { return now > fMtEpochMs ? now - fMtEpochMs : 0; }
   uint32_t fMtSent = 0, fMtErrors = 0;
   IONotifier *fPublished = nullptr;
   BitI2c fBus;
@@ -572,7 +574,8 @@ class PianoKeyboard : public IOService {
   bool fAttachKnown = false, fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
   uint8_t fAttachByte = 0;
   bool fAndroidAttachTrace = false;
-  uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0;
+  uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0, fLastTouchMs = 0, fWaitedMs = 0;
+  uint32_t fTouchPauses = 0, fTouchPausesBusy = 0;
   uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
   uint32_t fKeys = 0, fConsumer = 0, fTouch = 0, fMouse = 0, fVendor = 0, fAccel = 0, fAuth = 0, fAttaches = 0, fSent = 0, fSendErrors = 0;
   uint32_t fKeyReports = 0;
@@ -1267,6 +1270,7 @@ bool PianoKeyboard::publish()
       if (mt->attach(this) && mt->start(this)) {
         fMtHid = mt;
         fMtEpochMs = nowMs();
+        fMtClock.reset();
         note("multitouch device published: vendor %#x product %#x version %#x, location %#x ('PKM'), %u-byte descriptor, "
              "surface %u x %u (0.01 mm), registry ID %#llx: AppleMultitouchDriver takes it (no KC rebuild)",
              pianotouch::kMtVendorId, pianotouch::kMtProductId, pianotouch::kMtVersion, kMtCoverLocationId,
@@ -1341,11 +1345,9 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, O
 void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin)
 {
   if (!fMtHid) return;
-  const uint64_t stamp = now + frame.dtMs;
-  // A lift sequence and the next start can share one WN8030 drain.
-  fMtLastMs = stamp > fMtLastMs ? stamp : fMtLastMs + 1;
+  const uint64_t stamp = fMtClock.next(mtElapsedMs(now) + frame.dtMs);
   uint8_t b[pianotouch::kMtMaxReport];
-  const unsigned len = pianotouch::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
+  const unsigned len = pianotouch::mtFrame(frame.f, frame.n, frame.button, uint32_t(stamp), b);
   gPerfInput.notify(pianoperf::kPointer);
   piano_dpu_display_input();
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(b, len, kIODirectionNone);
@@ -1404,6 +1406,7 @@ void PianoKeyboard::releaseTouch()
   send(Kind::touchpad, pointer, sizeof pointer, Origin::driver);
   releaseMt();
   fPointer.reset();
+  fLastTouchMs = 0;
 }
 
 void PianoKeyboard::releaseMt()
@@ -1413,6 +1416,7 @@ void PianoKeyboard::releaseMt()
   if (fDelivery.resync) fDelivery.release(&mo);
   else fPointer.mtRelease(&mo);
   const uint64_t now = nowMs();
+  if (mo.frameCount) fMtClock.paced(mtElapsedMs(now));
   for (unsigned i = 0; i < mo.frameCount; ++i) {
     sendMt(mo.frames[i], now, Origin::driver);
     if (fDelivery.resync) break;
@@ -1617,6 +1621,17 @@ void PianoKeyboard::dispatch(const Report &r)
     uint8_t out[2][kPointerBytes];
     CoverMtOut mo;
     const uint64_t now = nowMs();
+    // A pause within a touch is either quiet on the line or a worker that was away from it.
+    if (fLastTouchMs && fPointer.occupied()) {
+      const uint64_t gap = now - fLastTouchMs;
+      if (gap >= 40) {
+        ++fTouchPauses;
+        fTouchPausesBusy += 2 * fWaitedMs < gap;
+        setProperty("TouchpadPauses", uint64_t(fTouchPauses), 32);
+        setProperty("TouchpadPausesWorkerBusy", uint64_t(fTouchPausesBusy), 32);
+      }
+    }
+    fLastTouchMs = now;
     if (fDelivery.resync) {
       releaseMt();
       if (fDelivery.resync) return;
@@ -1629,6 +1644,7 @@ void PianoKeyboard::dispatch(const Report &r)
       if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");
     }
     // The claimed frames (two or more counted fingers, through the end sequences) to the multitouch device.
+    if (mo.frameCount) fMtClock.paced(mtElapsedMs(now));
     for (unsigned i = 0; i < mo.frameCount; ++i) {
       sendMt(mo.frames[i], now);
       if (fDelivery.resync) break;
@@ -1730,6 +1746,7 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
            (running && !recovering && fIrqWasLow && level(kIrq)) ||
            level(kStatus) != fStatusLevel || hallChangedOnArm();
   });
+  fWaitedMs = nowMs() - now;
 }
 
 void PianoKeyboard::serve()

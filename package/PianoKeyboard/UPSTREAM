@@ -88,7 +88,9 @@ connection evidence only when the MCU runs. A cold start failure therefore
 waits for the next accepted Hall opening. No UART, DMA or supply data imported.
 TrackpadDelivery.h adapts TrackpadFeatures.h's delivered snapshot and resync.
 Wn8030Piano.h and the service use its resting versus followed palm rule and
-TrackpadMT.h's FrameClock rule on the existing WN8030 and PianoTouch layouts.
+TrackpadMT.h's FrameClock rule (including paced coalesced frames and mid-touch
+pause counters from f5622223824700cae9069e023ca75560da193cf3, at Xiaomi Touch's
+6 ms shortest scan interval) on the existing WN8030 and PianoTouch layouts.
 PogoContacts.h's slot identities become the WN8030 contact IDs. No UART heartbeat
 exists here. There is no clean idle release. No MT2 feature tables, finger data
 or USB personality were copied. The donor's format references are VoodooInput

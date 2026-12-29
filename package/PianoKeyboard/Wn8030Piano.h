@@ -741,6 +741,34 @@ class CoverMt {
   unsigned gestures_ = 0, framesSent_ = 0;
 };
 
+// When the pad took a frame: macOS takes a finger's speed from these times (TrackpadMT.h FrameClock,
+// onepluspad-2pro-macos f5622223824700cae9069e023ca75560da193cf3). The WN8030 I2C link gives no scan time,
+// packs up to two 0x19 reports into one 68-byte frame, and serve() drains up to eight frames in one go;
+// Xiaomi Touch scans every 6 to 8 ms (mean 7.89 ms over 846 active intervals), so frames read together
+// after a pause keep 6 ms between them and the lead falls back to the time of reading within half a second.
+struct MtFrameClock {
+  static constexpr uint64_t kMinScanMs = 6;
+  bool started = false;
+  uint64_t lastMs = 0;
+  int64_t ahead = 0;   // of the time of reading, in 100 us
+
+  void reset() { *this = {}; }
+
+  void paced(uint64_t nowMs)
+  {
+    const uint64_t earliest = lastMs + kMinScanMs;
+    ahead = started && earliest > nowMs ? int64_t(10 * (earliest - nowMs)) : 0;
+  }
+
+  uint64_t next(uint64_t nowMs)
+  {
+    const uint64_t ms = uint64_t(int64_t(10 * nowMs) + ahead) / 10;
+    lastMs = started && ms <= lastMs ? lastMs + 1 : ms;
+    started = true;
+    return lastMs;
+  }
+};
+
 // ------------------------------------------------------------------------------------------------------- the pointer for macOS
 // macOS's HID event driver makes no pointer events of a touchpad's finger collections (UniXNU-sheng KeyboardCover.cpp: only Apple's
 // own trackpads have a driver), so the touchpad becomes a relative mouse (HidDescriptors.h makeTouchpadDescriptor, 7 bytes, no
@@ -842,6 +870,7 @@ class Pointer {
   void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; }
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
+  bool occupied() const { return fingers_ != 0 || pressing_ || second_ || mt_.active(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
   void keyTyped(uint64_t ms) { lastKeyMs_ = ms; typed_ = true; }
   // A touchpad report: up to two pointer reports (a tap: press, then release) into out; returns how many. A recognised

@@ -123,7 +123,9 @@ static pianokeyboard::PointerConfig pointerSettings()
 struct PianoKeyboard {
   PianoKeyboardHID *fHid[2] = {nullptr, nullptr};
   PianoKeyboardMT *fMtHid = nullptr;
-  uint64_t fMtEpochMs = 0, fMtLastMs = 0;
+  uint64_t fMtEpochMs = 0, fLastTouchMs = 0;
+  MtFrameClock fMtClock{};
+  uint64_t mtElapsedMs(uint64_t now) const { return now > fMtEpochMs ? now - fMtEpochMs : 0; }
   uint32_t fSent = 0, fSendErrors = 0, fMtSent = 0, fMtErrors = 0;
   // applyCover's and releaseAll's: the kext's own CoverPower, Pointer, Keys and KeyWatch. The MCU's blank and unblank are counted
   // here (no I2C in this model); an unblank drains what the test says the MCU had pending.

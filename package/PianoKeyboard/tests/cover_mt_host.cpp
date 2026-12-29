@@ -483,6 +483,40 @@ static void testMtFeatureAnswersAndFrameEncoding()
   CHECK(pianotouch::kMtMaxReport >= 39);
 }
 
+// Ten frames read together after a pause keep the pad's shortest scan interval (6 ms) between them, and the lead
+// falls back to the time of reading within half a second; multi-frame end sequences stay monotonic.
+static void testMtFrameClockPacedCoalescedAndDecay()
+{
+  MtFrameClock clk;
+  clk.paced(1000);
+  uint64_t time = clk.next(1000);
+  CHECK(time == 1000);
+  for (unsigned i = 0; i < 10; ++i) {
+    clk.paced(1075);
+    const uint64_t at = clk.next(1075);
+    CHECK(at == (i ? time + MtFrameClock::kMinScanMs : 1075));
+    time = at;
+  }
+  CHECK(time == 1075 + 9 * MtFrameClock::kMinScanMs);
+  for (unsigned i = 1; i <= 27; ++i) {
+    clk.paced(1075 + 8 * i);
+    const uint64_t at = clk.next(1075 + 8 * i);
+    CHECK(at - time >= MtFrameClock::kMinScanMs && at - time <= 8);
+    time = at;
+  }
+  CHECK(time == 1075 + 8 * 27);   // caught up in 216 ms (< 0.5 s)
+
+  // A claimed tap's four-frame end sequence (pulse dt=0, lift dt=0, gone dt=10, empty dt=20) under one paced() call.
+  clk.paced(1400);
+  CHECK(clk.next(1400 + 0) == 1400);
+  CHECK(clk.next(1400 + 0) == 1401);
+  CHECK(clk.next(1400 + 10) == 1410);
+  CHECK(clk.next(1400 + 20) == 1420);
+
+  clk.reset();
+  CHECK(clk.next(5) == 5);
+}
+
 int main()
 {
   testLegacyFallbackByteIdentical();
@@ -496,6 +530,7 @@ int main()
   testMtStaggeredTwoFingerTap();
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
+  testMtFrameClockPacedCoalescedAndDecay();
   std::puts("cover_mt_host: fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
-            "release, claim button hold, physical buttons during a claim, staggered tap, replacement start and feature answers passed");
+            "release, claim button hold, physical buttons during a claim, staggered tap, replacement start, feature answers and paced clock passed");
 }
