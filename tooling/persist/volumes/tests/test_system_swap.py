@@ -77,6 +77,9 @@ class Partition:
         return found
 
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
+
 def add_record(node, key, value):
     """Put a record into NODE, the only node of a B-tree with keys and values of any size, in its place in the order of the keys."""
     count, = struct.unpack_from('<I', node, 36)
@@ -134,7 +137,8 @@ class Replace(unittest.TestCase):
         pin = tomllib.loads((REPO / 'image-tools.lock.toml').read_text())['apfsprogs']
         source = cls.root / 'apfsprogs'
         source.mkdir()
-        archive = subprocess.run(['git', '-C', os.environ['APFSPROGS'], 'archive', pin['commit']], stdout=subprocess.PIPE, check=True)
+        archive = subprocess.run(['git', '-C', os.environ['APFSPROGS'], 'archive', pin['commit']], env=GIT_ENV, stdout=subprocess.PIPE,
+                                 check=True)
         subprocess.run(['tar', '-x', '-C', source], input=archive.stdout, check=True)
         for patch in pin['patches']:
             subprocess.run(['patch', '-s', '-p1', '-d', source, '-i', REPO / patch], check=True)
