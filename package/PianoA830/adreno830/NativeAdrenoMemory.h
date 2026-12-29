@@ -39,17 +39,24 @@ extern "C" volatile uint64_t native_adreno_chunk_stats[5];
  * BO's chunks stay retained and stay counted (still wired). */
 extern "C" volatile uint64_t native_adreno_chunk_live;
 /* Shared with the reclaim tick. A wired shortage can arrive even at Normal and
- * stays pending until the tick consumes it. No allocation or lock in the callback. */
+ * stays pending through the full pass. Count notifications so a successful tick
+ * cannot acknowledge a shortage that arrived during reclaim. */
 struct NativeAdrenoMemoryPressure {
-    uint32_t level,shortagePending;
+    uint32_t level;
+    uint64_t shortagePending;
     void note(uint32_t current,bool shortage) {
-        if(shortage)__atomic_store_n(&shortagePending,1u,__ATOMIC_RELAXED);
+        if(shortage)__atomic_fetch_add(&shortagePending,1u,__ATOMIC_RELAXED);
         __atomic_store_n(&level,current,__ATOMIC_RELEASE);
     }
-    bool takeShortage() {return __atomic_exchange_n(&shortagePending,0u,__ATOMIC_RELAXED)!=0;}
+    template<class Reclaim> void tick(Reclaim reclaim) {
+        const uint32_t current=__atomic_load_n(&level,__ATOMIC_ACQUIRE);
+        uint64_t pending=__atomic_load_n(&shortagePending,__ATOMIC_RELAXED);
+        if(reclaim(current,pending!=0)==kIOReturnSuccess && pending)
+            __atomic_compare_exchange_n(&shortagePending,&pending,0,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    }
     bool allowChunks() const {
         return __atomic_load_n(&level,__ATOMIC_ACQUIRE)==NativeAdrenoPressureNormal &&
-            !__atomic_load_n(&shortagePending,__ATOMIC_RELAXED);
+            !__atomic_load_n(&shortagePending,__ATOMIC_ACQUIRE);
     }
 };
 extern NativeAdrenoMemoryPressure native_adreno_pressure;
