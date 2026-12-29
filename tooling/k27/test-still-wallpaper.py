@@ -159,6 +159,7 @@ done
                          'Files': [], 'Provider': 'com.apple.wallpaper.choice.aerials'}
         ext_aerial_choice = {'Configuration': b'ext', 'Files': [], 'Provider': 'com.apple.WallpaperAerialsExtension'}
         default_choice = {'Configuration': b'', 'Files': [], 'Provider': 'default'}
+        sequoia_choice = {'Configuration': b'', 'Files': [], 'Provider': 'com.apple.wallpaper.choice.sequoia'}
         image_choice = {'Configuration': b'user image', 'Files': [{'relative': 'file:///Library/Desktop%20Pictures/my-default.jpg'}],
                         'Provider': 'com.apple.wallpaper.choice.image'}
 
@@ -170,6 +171,8 @@ done
         ext_aerial_metadata = plistlib.dumps({'Content': {'Choices': [ext_aerial_choice], 'Shuffle': '$null'}}, fmt=plistlib.FMT_XML)
         default_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
                                         'SystemDefault': linked(default_choice)}, fmt=plistlib.FMT_BINARY)
+        sequoia_index = plistlib.dumps({'AllSpacesAndDisplays': linked(sequoia_choice), 'Displays': {}, 'Spaces': {},
+                                        'SystemDefault': linked(sequoia_choice)}, fmt=plistlib.FMT_BINARY)
         aerial_index = plistlib.dumps({'AllSpacesAndDisplays': linked(aerial_choice), 'Displays': {}, 'Spaces': {},
                                        'SystemDefault': linked(aerial_choice)}, fmt=plistlib.FMT_BINARY)
         image_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
@@ -180,8 +183,8 @@ done
         pure_user_image_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
                                                 'SystemDefault': linked(image_choice)}, fmt=plistlib.FMT_BINARY)
 
-        for old_meta, old_idx in ((aerial_metadata, default_index), (aerial_metadata, aerial_index),
-                                  (ext_aerial_metadata, aerial_xml_index)):
+        for old_meta, old_idx in ((aerial_metadata, default_index), (aerial_metadata, sequoia_index),
+                                  (aerial_metadata, aerial_index), (ext_aerial_metadata, aerial_xml_index)):
             stamp.unlink(missing_ok=True)
             (account / 'Metadata.plist').write_bytes(old_meta)
             (account / 'Wallpaper.png').write_bytes(b'aerial export')

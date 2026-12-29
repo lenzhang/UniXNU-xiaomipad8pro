@@ -68,8 +68,8 @@ ensure_stock_image() {
   fi
 }
 is_aerial_or_default() {
-  grep -a -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.aerials' "$1" ||
-    plutil -p "$1" 2>/dev/null | grep -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.aerials|"Provider" => "default"'
+  grep -a -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh)' "$1" ||
+    plutil -p "$1" 2>/dev/null | grep -Eq 'WallpaperAerials|com\.apple\.wallpaper\.choice\.(aerials|sequoia|tahoe|sonoma|dynamic|macintosh)|"Provider" => "default"'
 }
 replaces_choice() {
   [ -f "$1" ] || return 1
@@ -157,7 +157,7 @@ fi
 if [ "$MIGRATE" = 1 ] && [ "$saw_store" = 1 ] && [ "$failed" = 0 ]; then
   install -d $RO -m 755 "${STAMP%/*}" && install $RO -m 644 /dev/null "$STAMP" || true
   if [ -z "${PIANO_WALLPAPER_NOCHOWN:-}" ]; then
-    for pid in $(ps -axo pid,comm 2>/dev/null | awk '/WallpaperAerialsExtension/ {print $1}'); do
+    for pid in $(ps -axo pid,comm 2>/dev/null | awk '/WallpaperAgent$/ {print $1}'); do
       kill -TERM "$pid" 2>/dev/null || true
     done
   fi
