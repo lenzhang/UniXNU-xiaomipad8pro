@@ -204,7 +204,7 @@ static const struct name DATA_NAMES[] = {
 };
 static const struct name STEP_NAMES[] = {
     { "check", "检查设备", "Check the tablet" }, { "partition", "分区", "Partition storage" },
-    { "download", "下载", "Download" }, { "assemble", "组装系统盘", "Assemble the system disk" },
+    { "download", "下载", "Download" }, { "assemble", "组装系统文件", "Assemble system files" },
     { "boot", "写入启动", "Install the boot files" },
     { NULL, NULL, NULL },
 };
@@ -1389,6 +1389,20 @@ static void build_confirm(const cJSON *m)
 /* ---- progress ---- */
 
 static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_battery, *pg_network;
+static lv_obj_t *pg_stage, *pg_detail;
+static double pg_fraction;
+
+/* Older senders may omit either line or send a single string. */
+static const char *progress_text(const cJSON *m, const char *key)
+{
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(m, key);
+    if (cJSON_IsString(value))
+        return value->valuestring;
+    const char *s = jstr(value, lang ? "en" : "zh");
+    if (!s)
+        s = jstr(value, lang ? "zh" : "en");
+    return s ? s : "";
+}
 
 static void on_change_network(lv_event_t *e)
 {
@@ -1450,10 +1464,16 @@ static void fill_steps(const cJSON *m)
 static void update_progress(const cJSON *m)
 {
     char a[128];
-    int pct = (int)jnum(m, "percent", 0);
-    snprintf(a, sizeof a, "%d%%", pct);
+    double fraction = jnum(m, "fraction", -1);
+    if (fraction < 0 || fraction > 1)
+        fraction = jnum(m, "percent", 0) / 100;
+    if (fraction > pg_fraction)
+        pg_fraction = fraction < 1 ? fraction : 1;
+    snprintf(a, sizeof a, "%d%%", (int)(pg_fraction * 100 + 1e-9));
     lv_label_set_text(pg_pct, a);
-    lv_bar_set_value(pg_bar, pct, LV_ANIM_OFF);
+    lv_bar_set_value(pg_bar, (int)(pg_fraction * 10000), LV_ANIM_ON);
+    lv_label_set_text(pg_stage, progress_text(m, "stage"));
+    lv_label_set_text(pg_detail, progress_text(m, "detail"));
     double eta = jnum(m, "eta_s", -1);
     if (eta < 0)
         a[0] = 0;
@@ -1479,14 +1499,25 @@ static void build_progress(const cJSON *m)
     box(left, 0, 0, 1, 40, -1, -1, 0, 0);
     pg_bar = lv_bar_create(left);
     lv_obj_set_size(pg_bar, 1400, 24);
-    lv_bar_set_range(pg_bar, 0, 100);
+    pg_fraction = 0;
+    lv_bar_set_range(pg_bar, 0, 10000);
+    lv_obj_set_style_anim_duration(pg_bar, 180, 0);
     lv_obj_set_style_radius(pg_bar, 12, 0);
     lv_obj_set_style_radius(pg_bar, 12, LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(pg_bar, lv_color_hex(C_WELL), 0);
     lv_obj_set_style_bg_opa(pg_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(pg_bar, lv_color_hex(C_FG), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(pg_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    box(left, 0, 0, 1, 60, -1, -1, 0, 0);
+    /* Reserve both lines so a missing field never shifts the bar or controls. */
+    lv_obj_t *status = box(left, 0, 0, 1600, 210, -1, -1, 0, 0);
+    pg_stage = text(status, "", F52, C_FG, 1600);
+    lv_obj_set_pos(pg_stage, 0, 10);
+    lv_obj_set_size(pg_stage, 1600, 76);
+    lv_label_set_long_mode(pg_stage, LV_LABEL_LONG_MODE_DOTS);
+    pg_detail = text(status, "", F44, C_MUTED, 1600);
+    lv_obj_set_pos(pg_detail, 0, 84);
+    lv_obj_set_size(pg_detail, 1600, 126);
+    lv_label_set_long_mode(pg_detail, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_t *hint = box(left, 0, 0, 1400, LV_SIZE_CONTENT, -1, C_AMBER, 2, 24);
     lv_obj_set_style_pad_all(hint, 40, 0);
     text(hint, T(S_CHARGER), F44, C_AMBER, 1316);
