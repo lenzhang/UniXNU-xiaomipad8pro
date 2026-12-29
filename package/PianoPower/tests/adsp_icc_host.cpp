@@ -2,6 +2,7 @@
 #include "../AdspIcc.h"
 #include "../PianoAdsp.h"
 #include "../QcomMdt.h"
+#include "../QcomRpmh.h"
 #include "../Sm8750Scm.h"
 #include <algorithm>
 #include <cassert>
@@ -125,7 +126,41 @@ void IOLog(const char *format, ...)
 
 void *IOMallocData(size_t bytes) { return std::malloc(bytes); }
 void IOFreeData(void *buffer, size_t) { std::free(buffer); }
-void IOSleep(unsigned) {}
+// Each proxy gets one release request at startup exit. One rail is still busy until the next timed wait.
+using kern_return_t = int;
+QcomRpmhResource gCx, gMx;
+constexpr uint32_t cxAddr = 0x30000, mxAddr = 0x30010;
+uint32_t busyRail, releases[2], elapsed;
+bool held[2];
+int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
+{
+    assert((addr == cxAddr || addr == mxAddr) && level == UINT32_MAX);
+    const unsigned i = addr == mxAddr;
+    ++releases[i]; assert(held[i] && releases[i] <= 2);
+    if (addr == busyRail && !elapsed) return 6; // KERN_RESOURCE_SHORTAGE
+    held[i] = false;
+    return 0;
+}
+
+void IOSleep(unsigned ms) { elapsed += ms; assert(elapsed <= 5000); }
+void startSoccp(bool);
+uint32_t gSliceMs, gClientCount;
+constexpr uint32_t kSteadySliceMs = 20, kEvSend = 1;
+namespace pianodark { constexpr unsigned kSlotAdsp = 0; }
+void adspDarkChanged() {}
+struct { void start(unsigned, void (*)(), void *) {} } gDarkAdsp;
+bool gGlinkStarted;
+struct { bool retry_pending; } gGlink;
+struct { unsigned count; } gClients[1];
+uint32_t piano_power_offer_poll() { return 0; }
+void service(uint32_t) {}
+struct SteadyWait {};
+uint32_t waitEvents(uint32_t ms)
+{
+    if (ms > 5000) throw SteadyWait{};
+    IOSleep(ms);
+    return 0;
+}
 void IODelay(unsigned) {}
 uint64_t nowUs(void *) { return 0; }
 void probeCarveout(const char *, uint64_t) {}
@@ -186,6 +221,30 @@ int smc(void *, uint64_t regs[8])
 }
 
 #include "AdspPasSource.inc"
+
+void startSoccp(bool)
+{
+    gCx.address = cxAddr;
+    gMx.address = mxAddr;
+    (void)soccpProxy(false);
+}
+
+void testSoccpRelease()
+{
+    for (bool dsp : {false, true}) {
+        for (uint32_t addr : {cxAddr, mxAddr}) {
+            Fixture state;
+            host = &state;
+            held[0] = held[1] = true;
+            busyRail = addr;
+            elapsed = releases[0] = releases[1] = 0;
+            try { runSoccpThread(dsp); } catch (SteadyWait &) { assert(dsp); }
+            assert(!held[0] && !held[1] && !gCx.address && !gMx.address);
+            assert(releases[0] == 1u + (addr == cxAddr) && releases[1] == 1u + (addr == mxAddr));
+        }
+    }
+    std::puts("PASS: SoCCP retries only the busy proxy after a one-shot release, with or without the DSP");
+}
 
 size_t position(std::string_view prefix)
 {
@@ -258,6 +317,7 @@ void testPas(const char *test, int bootArg, int stop, bool dtb, int voteError, b
 
 int main()
 {
+    testSoccpRelease();
     testVoteWords();
     testPas("default on", -1, 0, false, 0);
     testPas("explicit on", 1, 0, false, 0);
