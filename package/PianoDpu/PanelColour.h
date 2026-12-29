@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Each active mixer needs its own PCC. Compose the profile and relative white point
+// Each active mixer needs its own PCC. Compose the profile and requested white point
 // before staging either half, with the firmware words as the immutable base.
 #pragma once
 #include "DpuNightShift.h"

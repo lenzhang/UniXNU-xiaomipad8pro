@@ -71,7 +71,7 @@ void cycle(unsigned hz, bool stop)
   apply(false);
   for (unsigned d = 0; d < 2; ++d) {
     const unsigned full = d ? 0x7000 : 0x8000;
-    CHECK(io.pccActive[d][4] == full / 2 && io.pccActive[d][8] == full / 4 && io.pccActive[d][12] == full / 8);
+    CHECK(io.pccActive[d][4] == full / 2 && io.pccActive[d][8] == full / 4 && io.pccActive[d][12] == (d ? 5231u : 5978u));
   }
 
   const panel::Options opts{.engines = stop, .videoOnly = true, .rateHz = hz};
@@ -102,10 +102,10 @@ void cycle(unsigned hz, bool stop)
   const auto curve = fitGamma(lut, kGammaWords);
   CHECK(!curve.ok && replaceGamma(profile, curve, lut, kGammaWords));
   apply(false);
-  CHECK(io.pccActive[0][12] == 0x2000 && io.pccActive[1][12] == 0x1c00);
+  CHECK(io.pccActive[0][12] == 11956 && io.pccActive[1][12] == 10462);
   night.setCorrection(kOne);
   apply(false);
-  CHECK(io.pccActive[0][12] == 0x4000 && io.pccActive[0][8] == 0x4000);
+  CHECK(io.pccActive[0][12] == 0x5d68 && io.pccActive[0][8] == 0x4000);
   CHECK(night.setMatrix(ref) == NightShift::Input::accepted);
   CHECK(profile.setMatrix(15, identity()));
   apply(false);

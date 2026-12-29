@@ -15,7 +15,7 @@
 //   piano-dpu-refresh-idle=MS, -burst=N, -window=MS, -dwell=MS   the policy (1000, 2, 250, 200)
 //   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start, then ColorSync's
 //                                        ICC matrix and curve (NativeGopDisplay forwards set_block), fitted
-//   piano-dpu-pcc-encode=0               a diagonal as macOS sends it (default: from linear light to the encoded values)
+//   piano-dpu-pcc-encode=0               matrices as macOS sends them (default: from linear light to the encoded values)
 //   piano-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   piano-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
 //   native-gop-display-night-shift=1      the location-9 matrix and correction through DSPP0/1
@@ -770,7 +770,7 @@ void pccStart()
   gPccBase = found[first];
   note("pcc: piano-dpu-pcc=%u, dspp mask %x (LMs %02x), found %s%s; encode %s, negative %s; macOS's matrices go %s it",
        gA.pcc, gPath.dspps, gPath.lms, enabled[first] ? "on" : "off", enabled[first] && !pcc::isIdentity(gPccBase) ? " (not the identity: kept as the base)" : "",
-       gA.pccEncode ? "diagonals to the encoded space" : "as sent", gA.pccNegative ? "two's complement" : "clamped to 0",
+       gA.pccEncode ? "linear light to the encoded space" : "as sent", gA.pccNegative ? "two's complement" : "clamped to 0",
        pcc::isIdentity(gPccBase) ? "in place of" : "before");
   logMatrix("base", gPccBase);
   if (!pccApply(gPccBase, pcc::isIdentity(gPccBase) ? "the identity (no visible change)" : "the found matrix again (no visible change)"))
@@ -789,7 +789,7 @@ void pccUpdate(bool force, const char *why)
   bool approximate = false;
   const pcc::Matrix m = pccWanted(&approximate);
   if (!force && gPccLastValid && pcc::same(m, gPccLast)) return;
-  if (approximate) note("pcc: the matrix is not a diagonal: applied to the encoded values as sent (an approximation)");
+  if (approximate) note("pcc: %s", gA.pccEncode ? "non-diagonal matrix, exact for greys only" : "unencoded matrix (approximate)");
   logMatrix(why, m);
   pccApply(m, why);
 }

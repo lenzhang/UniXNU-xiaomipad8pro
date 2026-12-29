@@ -174,12 +174,12 @@ constexpr int32_t kBaseWords[2][3][3] = {
 constexpr uint32_t pccWord(int32_t q15) { return uint32_t(q15) & 0x3ffffu; }
 
 struct Color {
-    // Exact dyadic coefficients. The cold reference is diag(2, 1, 1/2).
+    // Absolute linear coefficients in eighths.
     unsigned green = 8, blue = 8, gain = 8;
     bool off() const { return green == 8 && blue == 8 && gain == 8; }
     std::array<uint64_t, 9> matrix() const
     {
-        return {2 * kS3132One, 0, 0, 0, green * kS3132One / 8, 0, 0, 0, blue * kS3132One / 16};
+        return {kS3132One, 0, 0, 0, green * kS3132One / 8, 0, 0, 0, blue * kS3132One / 8};
     }
     uint32_t expectedWord(unsigned d, unsigned out, unsigned in) const
     {
@@ -187,7 +187,11 @@ struct Color {
             return pccWord(kBaseWords[d][out][in]);
         const unsigned scale[] = {8, green, blue};
         const int32_t base = d == 0 ? kBaseWords[d][out][in] : (out == in ? kQ15One : 0);
-        return pccWord(base * int32_t(scale[in] * gain) / 64);
+        const int32_t encoded = pcc::encodeGain(int32_t(scale[in]) * (pcc::kOne / 8));
+        const int32_t mag = base < 0 ? -base : base;
+        const int32_t q16 = (int64_t(mag) * encoded + 16384) / 32768;
+        const int32_t word = ((q16 * int32_t(gain) + 4) / 8 + 1) / 2;
+        return pccWord(base < 0 ? -word : word);
     }
 };
 

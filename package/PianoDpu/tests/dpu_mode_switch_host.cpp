@@ -687,10 +687,6 @@ void nightShiftAndCleanEpochs()
   CHECK(pcc::capturePanelPcc(io, readPath(io), base));
   pcc::PanelPcc last = base;
   pcc::NightShift state;
-  // ns-base: the first location-9 matrix is the boot reference (cancelled); send an identity reference first so the
-  // white point below is applied as a relative change, as with Night Shift turned on after boot.
-  const uint64_t identityRef[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
-  CHECK(state.setMatrix(identityRef) == pcc::NightShift::Input::accepted);
   const uint64_t whitePoint[9] = {1ull << 32, 1ull << 29, 0, 0, 3ull << 30, 0, 0, 0, 1ull << 31};
   CHECK(state.setMatrix(whitePoint) == pcc::NightShift::Input::accepted);
   state.setCorrection(pcc::kOne / 2);
@@ -727,7 +723,7 @@ void nightShiftAndCleanEpochs()
   auto checkColor = [&] {
     for (unsigned d = 0; d < 2; ++d) {
       CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][4] == 0x4000);
-      CHECK(io.pccActive[d][7] == 0x0800 && io.pccActive[d][12] == 0x2000);
+      CHECK(io.pccActive[d][7] == 0x0800 && io.pccActive[d][12] == 0x2eb4);
     }
   };
   checkColor();
