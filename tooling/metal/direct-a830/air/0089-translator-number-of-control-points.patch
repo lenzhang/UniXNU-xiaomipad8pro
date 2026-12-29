@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0088.
+# Piano modification: patch_control_point<T>::size() that Metal's compiler left as a call (a function that is not inlined,
+# a library built without optimization) is the number the patch attribute states. The gap was found by
+# https://github.com/yzddmr6/onepluspad-2pro-macos f484163d; the code is Piano's own.
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -90,6 +90,7 @@
+ #[cfg(test)]
+ mod merged_loads_tests;
+ mod out;
++mod patch_points;
+ mod pieces;
+ mod prune;
+ mod rate_map;
+@@ -633,6 +634,8 @@
+     let body = async_copy::expand(body, &mut parts, ep, m)?;
+     // A wait on an atomic object is a loop, and a notification nothing.
+     let body = atomic_wait::expand(body, &mut parts, ep, m)?;
++    // The number of control points a patch function asks for is the one it states.
++    let body = patch_points::expand(body, &mut parts, ep, m)?;
+ 
+     // SCCP. The body it read is freed as soon as it has run.
+     let solved = {
+diff --git a/crates/metal2vulkan-air/src/canon/patch_points.rs b/crates/metal2vulkan-air/src/canon/patch_points.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/patch_points.rs
+@@ -0,0 +1,68 @@
++//! `patch_control_point<T>::size()` as the number the function states.
++//!
++//! `size()` is `air.get_num_patch_control_points`, `i16 ()`. Metal's compiler folds it where the call is in
++//! the body of a `[[patch(kind, n)]]` function it optimizes; in a function that is not inlined, and in a
++//! library built without optimization, the call stays. Its answer is `n`, so [`expand`] makes each call that
++//! constant before SCCP, which folds the loops it bounds. `[[patch(kind)]]` states no number: the call stays,
++//! and is refused by name as an unknown intrinsic.
++
++use crate::abi::{EntryPoint, Stage};
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{Body, Callee, Const, Constant, InstKind, ModuleParts, Value};
++
++use super::rewrite::{apply, scoped, BodyEdit};
++
++/// The intrinsic's name.
++const NAME: &[u8] = b"air.get_num_patch_control_points";
++
++/// Whether `kind` asks for the number of control points.
++fn asks(parts: &ModuleParts, kind: &InstKind) -> bool {
++    let InstKind::Call(call) = kind else {
++        return false;
++    };
++    let Callee::UnknownIntrinsic(f) = call.callee else {
++        return false;
++    };
++    let name = parts.funcs.get(f).and_then(|f| parts.symbols.get(f.name));
++    name == Some(NAME) && call.args.is_empty()
++}
++
++/// Make each `size()` in entry `ep`'s inlined `body` the number of control points `ep` states.
++pub(super) fn expand(
++    body: Body,
++    parts: &mut ModuleParts,
++    ep: &EntryPoint,
++    m: &mut Meter,
++) -> Result<Body, Error> {
++    let Stage::Vertex { patch: Some(patch) } = &ep.stage else {
++        return Ok(body);
++    };
++    let Some(count) = patch.control_points else {
++        return Ok(body);
++    };
++    let mut any = false;
++    for (_, inst) in body.insts.iter() {
++        m.tick(1)?;
++        any |= asks(parts, &inst.kind);
++    }
++    if !any {
++        return Ok(body);
++    }
++    let out = scoped(m, |m, held| {
++        let mut edit = BodyEdit::keep_all(&body, m, held)?;
++        for (i, inst) in body.insts.iter() {
++            m.tick(1)?;
++            if asks(parts, &inst.kind) {
++                let number = Constant {
++                    ty: inst.ty,
++                    value: Const::Int(u64::from(count)),
++                };
++                edit.replace(i, Value::Const(parts.consts.intern(number, m)?));
++            }
++        }
++        apply(&body, &edit, &|c| c, m)
++    })?;
++    body.release(m);
++    Ok(out)
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_tessellation.rs b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+--- a/crates/metal2vulkan/src/tests/engine_tessellation.rs
++++ b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+@@ -722,6 +722,56 @@
+         lowered > 1 && refused > 0,
+         "{lowered} lowered, {refused} refused"
+     );
++}
++
++/// `patch_control_point<T>::size()` where Metal's compiler did not fold it (a function that is not
++/// inlined, a library built without optimization) is the number the patch attribute states: the
++/// same module as the constant gives. A patch that states no number refuses the call by its name.
++#[test]
++fn the_number_of_control_points_is_the_one_the_function_states() {
++    let text = std::fs::read_to_string(engine_dir().join("tessellation.ll")).expect("fixture");
++    let instance = "  %25 = tail call fast float @air.convert.f.f32.u.i32(i32 %3) #6\n";
++    assert_eq!(text.matches(instance).count(), 1, "the fixture changed");
++    let reads = |number: &str| {
++        text.replace(
++            instance,
++            &format!(
++                "{number}  %wide = zext i16 %number to i32\n  \
++                 %25 = tail call fast float @air.convert.f.f32.u.i32(i32 %wide) #6\n"
++            ),
++        )
++    };
++    let asked = reads("  %number = tail call i16 @air.get_num_patch_control_points() #6\n")
++        + "\ndeclare i16 @air.get_num_patch_control_points() #1\n";
++    let stated = reads("  %number = add i16 0, 3\n");
++    let attribute = "!28 = !{!\"air.patch\", !\"triangle\", !\"air.patch_control_point\", i32 3}";
++    assert_eq!(text.matches(attribute).count(), 1, "the fixture changed");
++    let silent = asked.replace(attribute, "!28 = !{!\"air.patch\", !\"triangle\"}");
++    let (Some(asked), Some(stated), Some(silent)) = (
++        assemble_text("asked", &asked),
++        assemble_text("stated", &stated),
++        assemble_text("silent", &silent),
++    ) else {
++        return;
++    };
++    let (with, _) = profiles();
++    for (stem, p) in &with {
++        let words = |bc: &[u8]| {
++            let a = compile(bc, "tess_triangle_points", p, Some(projection()))
++                .unwrap_or_else(|e| panic!("{stem}: {e}"));
++            link_and_validate(&a, p)
++                .unwrap_or_else(|e| panic!("{stem}: {e}"))
++                .1
++        };
++        assert!(words(&asked) == words(&stated), "{stem}");
++        match compile(&silent, "tess_triangle_points", p, Some(projection())) {
++            Err(e) => assert!(
++                e.to_string().contains("air.get_num_patch_control_points"),
++                "{stem}: {e}"
++            ),
++            Ok(_) => panic!("{stem}: a number nobody stated"),
++        }
++    }
+ }
+ 
+ /// The tessellator emits only triangles, which no point size sizes, so a `[[point_size]]` output is
