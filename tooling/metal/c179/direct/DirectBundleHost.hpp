@@ -124,6 +124,8 @@ extern "C" void piano_phase3_host_gpu_timeline(uint32_t nsPerJob, uint32_t nsPer
 // What an allocation and a free of a BO over the kernel's chunk ceiling (NativeAdrenoChunkMaxBoBytes: its pages come one by one)
 // cost the calling thread, in CPU time. 0, 0: nothing.
 extern "C" void piano_phase3_host_large_bo_cost(uint32_t allocNsPerMiB, uint32_t freeNsPerMiB);
+// What each draw adds to the GPU's sample counter: 1 unless set.
+extern "C" void piano_phase3_host_samples_per_draw(uint64_t samples);
 // peakLiveBytes and peakTransientBytes start again from the present state.
 extern "C" void piano_phase3_host_reset_peaks();
 // Instructions the fake kernel itself has run so far: [0] on the main thread, [1] on every other one.

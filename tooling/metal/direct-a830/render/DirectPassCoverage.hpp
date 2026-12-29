@@ -21,7 +21,7 @@ class PassCoverage {
 public:
     static constexpr unsigned shapes = 64;
     static constexpr uint32_t refresh = 64;  // passes of a shape between two counts
-    static constexpr uint32_t spacing = 32;  // passes of any shape between two counts: a counted pass is a job of its own
+    static constexpr uint32_t spacing = 32;  // passes of any shape between two counts: a counted pass renders in memory
 
     struct Slot { // what an occlusion query writes
         uint64_t begin, result, end, pad;

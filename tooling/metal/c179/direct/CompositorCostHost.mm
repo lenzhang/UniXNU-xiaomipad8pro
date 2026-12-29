@@ -20,6 +20,9 @@
 // COMPOSITOR_COST_APPLE4=0|1 replaces the device's answer for MTLGPUFamilyApple4 alone: the fragment and the compute backdrop
 // blur in one and the same bundle.
 //
+// COMPOSITOR_COST_SAMPLES=N makes the fake GPU count N samples per draw instead of 1: with the pixels of a window, the passes
+// whose layers the driver has counted go to tiles, as they do on the tablet.
+//
 // COMPOSITOR_COST_STEADY=NAME:SECONDS runs a process that never stops drawing instead, as WindowServer does: SECONDS at
 // 60 frames per second (motion), 8 s with one frame per second (slow: a desktop at rest that still draws a blur now and then),
 // 6 s without any (rest), and prints at the end of each what the process holds: its GPU memory (_mib) and its own heap (_heap_mib).
@@ -279,6 +282,8 @@ int main(int argc, char** argv)
         host<void(uint32_t, uint32_t)>("piano_phase3_host_gpu_timeline")(20000, weather ? 60000 : 30000);
         // Tablet 1, u5-m, Weather: 6.9 ms and 3.7 ms for a 52 MiB BO (WindowServer's samples over its allocations).
         host<void(uint32_t, uint32_t)>("piano_phase3_host_large_bo_cost")(133000, 71000);
+        if (const char* samples = getenv("COMPOSITOR_COST_SAMPLES"))
+            host<decltype(piano_phase3_host_samples_per_draw)>("piano_phase3_host_samples_per_draw")(strtoull(samples, nullptr, 0));
         id<MTLCommandQueue> queue = [device newCommandQueue];
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
