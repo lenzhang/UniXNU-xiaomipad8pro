@@ -15,14 +15,18 @@ assert 'IOReturn get_displayed_surface(task *, unsigned int *, unsigned int) ove
 assert 'IOSurface *ioSurfaceRootCreateSurface(void *, task *, OSDictionary *)' in driver
 assert 'IOReturn ioSurfaceCopyPortNameForSurfaceInTask(void *, task *, IOSurface *, uint32_t *)' in driver
 
-getter = method('IOReturn NativeGopDisplay::get_displayed_surface(task *target, unsigned int *port, unsigned int layer)')
-assert 'layer == 0' in getter
+query = method('IOReturn NativeGopDisplay::get_displayed_surface(task *target, unsigned int *port, unsigned int layer)')
+assert 'layer == 0' in query
+# The first swap releases the surface on the work loop: the query touches it only there.
+assert 'fModeWorkLoop->runAction(' in query and '->bootDisplayedSurface_gated(' in query
+assert 'fSwapTimeline->' not in query and 'ioSurface' not in query
+getter = method('bool NativeGopDisplay::bootDisplayedSurface_gated(task *target, unsigned int *port, IOReturn *result)')
 assert 'createBootSurface()' in getter
 assert 'captureBootDisplayedSurface(' in getter
 assert 'armBootDisplayedLayer(surface)' in getter
 assert 'ioSurfaceCopyPortNameForSurfaceInTask(root, target, surface, port)' in getter
 # After the first real swap the boot surface is never recreated.
-assert '!fSwapTimeline->bootHandoff.started' in getter
+assert getter.index('state.bootHandoff.started || fModeClosing') < getter.index('createBootSurface()')
 
 create = method('IOSurface *NativeGopDisplay::createBootSurface()')
 for key in ('"IOSurfaceWidth"', '"IOSurfaceHeight"', '"IOSurfaceBytesPerElement"', '"IOSurfaceBytesPerRow"',
