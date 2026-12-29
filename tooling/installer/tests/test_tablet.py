@@ -5,10 +5,10 @@
 """The installer's four transactions on file-backed storage, with the power gone at every change of it."""
 import json
 import os
-import types
-from unittest import mock
 import shutil
+import types
 import unittest
+from unittest import mock
 
 from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
 import disks

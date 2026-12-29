@@ -124,6 +124,7 @@ class TabletInstaller(Environment):
         self.args = argparse.Namespace(serial=self.fb.variable('serialno'), layout=layout, sizes=dict(sizes or {}), android_backup=None)
         self.work = Path(work or tempfile.mkdtemp(prefix='piano-installer-', dir='/run'))
         self.work.mkdir(parents=True, exist_ok=True)
+        self.download_dir = self.work / 'downloads'
 
     # What the tablet holds now.
 
@@ -238,14 +239,19 @@ class TabletInstaller(Environment):
                     menu = (root / MENU).read_text()
                     found['menu'] = menu_config.parse(menu)
                     found['default'] = tomllib.loads(menu).get('boot', {}).get('default')
-                    folder = menu_config.macos_folder(menu)
+                    folder = menu_config.folder(found['menu'].get(menu_config.MACOS))
                 except (OSError, ValueError):
                     folder = None   # none, or one edited into something the boot menu does not read either
                 if folder and (root / folder / 'VERSION').is_file():
                     found['version'] = fields(root / folder / 'VERSION') or None
                 found['identity'] = self.installed_identity(root, folder) is not None
-                _, directory = self.own_env()
-                found['environment'] = all((root / directory / name).is_file() for name in environment.ENV)
+                # An older environment without build metadata can still read the installed menu and identity.
+                try:
+                    _, directory = self.own_env()
+                except (OSError, ValueError, KeyError, TypeError):
+                    found['environment'] = False
+                else:
+                    found['environment'] = all((root / directory / name).is_file() for name in environment.ENV)
                 if 'backup' in found:
                     android = root / BACKUP / 'android'
                     found['android'] = all((android / (name + '.img')).is_file() for name in TRIPLET)
@@ -267,21 +273,27 @@ class TabletInstaller(Environment):
         choices = [s for s in esp.get('menu', ()) if s in systems and mask & bits.get(s, 0)]
         if len(choices) > 1:
             # BootHandoff.h: boot_filter_installed_indices selects the first remaining entry.
-            return dict(systems=choices, default=esp['default'] if esp['default'] in choices else choices[0])
+            return dict(systems=choices, default=esp['default'] if esp.get('default') in choices else choices[0])
 
-    def set_default_system(self, system):
+    @contextmanager
+    def maintenance_esp(self):
+        """A menu action can write outside run(), which normally restores read-only access."""
         self.check_power()
         try:
             with self.esp(write=True) as root:
-                menu = root / MENU
-                updated = menu_config.set_default_system(menu.read_bytes().decode(), system)
-                # put_bytes verifies its destination. Keep the live menu until that check passes.
-                candidate = MENU + '.tmp'
-                self.put_bytes(root, candidate, updated.encode())
-                (root / candidate).replace(menu)
+                yield root
         finally:
             self.esp_checked = False
             self.channel.run('blockdev --setro ' + CFG['disk'])
+
+    def set_default_system(self, system):
+        with self.maintenance_esp() as root:
+            menu = root / MENU
+            updated = menu_config.set_default_system(menu.read_bytes().decode(), system)
+            # put_bytes verifies its destination. Keep the live menu until that check passes.
+            candidate = MENU + '.tmp'
+            self.put_bytes(root, candidate, updated.encode())
+            (root / candidate).replace(menu)
 
     @staticmethod
     def installed_identity(root, folder):
@@ -583,9 +595,8 @@ class TabletInstaller(Environment):
         return path
 
     def downloads(self):
-        path = self.work / 'downloads'
-        path.mkdir(exist_ok=True)
-        return path
+        self.download_dir.mkdir(exist_ok=True)
+        return self.download_dir
 
     def window(self, table=None):
         part = (table or self.table).part(MACOS_NAME)
@@ -878,7 +889,9 @@ class TabletInstaller(Environment):
         with self.esp() as root:
             staged = (root / SCAN / 'disk.json.NEW').is_file()
         if staged:
-            with self.installed_system() as (_, system), self.esp(write=True) as root:
+            # A probe on the maintenance screen also calls new_macos(), before there is an update transaction.
+            mount = self.esp(write=True) if self.mode == 'update' else self.maintenance_esp()
+            with self.installed_system() as (_, system), mount as root:
                 self.assembly()['resume'](root, system)
 
     def new_macos(self):
@@ -907,9 +920,9 @@ class TabletInstaller(Environment):
         return change
 
     def update(self):
-        change = self.new_macos()
         self.events.step('check')
         self.check_power()
+        change = self.new_macos()
         self.assembly()['preflight']()
         self.args.layout = self.installed_layout()
         need(self.args.layout is not None, 'macOS is not installed here')
@@ -987,5 +1000,9 @@ class TabletInstaller(Environment):
         try:
             getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
         finally:
-            # The installer's init keeps the disk read-only but while a transaction writes.
-            self.channel.run('blockdev --setro ' + CFG['disk'])
+            # If cleanup fails, even a diagnostic log must not reopen the disk.
+            try:
+                self.channel.run('blockdev --setro ' + CFG['disk'])
+            except Exception:
+                self.esp_checked = False
+                raise

@@ -265,6 +265,17 @@ class Protocol(Case):
         self.act(server, dict(action='confirm'))
         self.assertEqual((self.check(sent[-1])['screen'], json.loads(sent[-1])['step'], t.changes), ('error', 'check', 0))
 
+    def test_recovery_during_update_preview_restores_read_only_access(self):
+        t = self.installed()
+        server, sent = self.server(t)
+        staged = t.data('esp') / tablet.SCAN / 'disk.json.NEW'
+        staged.write_bytes(b'pending')
+        recover = mock.Mock(side_effect=RuntimeError('could not recover'))
+        server.options['assembly']['resume'] = recover
+        self.act(server, dict(action='mode', value='update'))
+        self.assertEqual(self.check(sent[-1])['detail'], 'could not recover')
+        self.assertFalse(server.probe.channel.writable)
+        self.assertFalse(server.probe.esp_checked)
 
     def test_progress_refreshes_battery_and_power(self):
         t = self.tablet()
@@ -368,6 +379,33 @@ class Protocol(Case):
         self.assertFalse(any(e[0] in ('table', 'mkfs.fat') for e in t.log[len(before):]))
         self.assertFalse(server.probe.channel.writable)
 
+    def test_same_system_update_reuses_only_the_download_directory(self):
+        t = self.installed()
+        release = Release(t, version='0.3.0')
+        update = release.update
+        attempts = []
+
+        def interrupted(**kwargs):
+            part = kwargs['downloads'] / 'kernel.part'
+            attempts.append(server.installer.work)
+            if len(attempts) == 1:
+                part.write_bytes(b'first range')
+                server.handle(dict(action='change_network'))
+                if kwargs['release'].progress('download', 1, 2) is False:
+                    raise InterruptedError('download interrupted')
+            self.assertEqual(part.read_bytes(), b'first range')
+            return update(**kwargs)
+
+        release.update = interrupted
+        server, sent = self.server(t, release=release)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='update'), dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'wifi')
+        with mock.patch.dict(os.environ):
+            self.act(server, dict(action='wifi_connect', ssid='other'), dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'done')
+        self.assertNotEqual(attempts[0], attempts[1])
+
     def test_change_network_does_not_hide_cleanup_failure(self):
         _, sent, _ = self.interrupt_download(cleanup_error=True)
         error = self.check(sent[-1])
@@ -399,6 +437,14 @@ class Protocol(Case):
             self.assertFalse(server.probe.channel.writable)
             self.act(server, dict(action='reboot'))
             self.assertEqual(reboots, ['reboot'])
+
+    def test_missing_download_metadata_preserves_menu_and_device_identity(self):
+        t = self.boot_tablet(6)
+        (t.root / 'etc/piano-installer.json').unlink()
+        server, sent = self.server(t)
+        self.assertTrue(server.esp['identity'])
+        self.assertFalse(server.esp['environment'])
+        self.assertEqual(self.check(sent[-1])['installed']['boot']['default'], 'macos')
 
     def test_default_choices_follow_boot_menu_inventory(self):
         for mask in (4, 6):

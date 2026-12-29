@@ -307,6 +307,9 @@ class Server(tablet.Events, Network):
                 if self.target_release:
                     options['target_release'] = self.target_release
                 self.installer = self.make(self.mode, **options)
+                if self.mode == 'update' and not self.change:
+                    # Same-system downloads live in RAM. Keep only that directory across attempts, never identity or account files.
+                    self.installer.download_dir = self.probe.download_dir
                 self.installer.run()
             self.flush_log()
         except InterruptedError as error:
@@ -314,6 +317,7 @@ class Server(tablet.Events, Network):
                 self.fail(self.active_step(), error)
                 return
             # The installer has released its mounts and restored read-only access. Require a new confirmation.
+            self.installer.esp_checked = False
             self.progress = None
             self.history.pop()
             if self.mode == 'update':

@@ -301,15 +301,19 @@ def decryption_key(member, archive, mirror=None):
     return apple_aea.archive_key(values, pem)
 
 
-def started(callback, members, source, names=(), archive_sizes=None):
-    """The Progress of a download of MEMBERS and of the archives NAMES from SOURCE."""
+def download_bytes(members, source, names, archive_sizes):
+    """Sizes of the requested archives and IPSW members, using local sizes or the release manifest when available."""
     if names and source and Path(source).is_dir():
         archives = sum((Path(source) / name).stat().st_size for name in names)
     elif names and archive_sizes and all(name in archive_sizes for name in names):
         archives = sum(archive_sizes[name] for name in names)
     else:
         archives = PREBUILT
-    return Progress(callback, 'download', archives + sum(m.get('compressed', m['bytes']) for m in members))
+    return archives + sum(m.get('compressed', m['bytes']) for m in members)
+
+
+def started(callback, members, source, names=(), archive_sizes=None):
+    return Progress(callback, 'download', download_bytes(members, source, names, archive_sizes))
 
 
 def apple_images(source, members, cache, progress, mirror=None):

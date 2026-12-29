@@ -358,7 +358,7 @@ def update_bytes(archive_sizes=None):
     """Same-system update, before the network is up. ZIP compression is known only once its directory arrives."""
     _, members = transfer.apple_members(macos_release.build())
     archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
-    return transfer.started(None, [members['KernelCache']], None, [archives[r] for r in ROLES], archive_sizes).total
+    return transfer.download_bytes([members['KernelCache']], None, [archives[r] for r in ROLES], archive_sizes)
 
 
 def update(esp, installed, downloads, release):
