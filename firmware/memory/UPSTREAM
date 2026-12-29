@@ -21,5 +21,12 @@ boot/darwin/DarwinBundle.c and DarwinBundle.h -> PianoMemoryAdt.inc
 tests/boot/{memory_oracle.py,test_dynamic_memory.c,test_dynamic_memory.py,test_memory_map.py}
     -> tests/bootram/ (Piano host inputs, real handoff and ADT encoder).
 
+The same repository at 490580ff615646c17072fccf57d9bae7520f336d (pull request 858, 729ccbda)
+boot/darwin/ErhaiMemoryFdt.{c,h} em_find_gunyah_rm -> PianoMemoryFdt.{c,h}, unchanged
+boot/darwin/DarwinLoader.c -> PianoGunyahAdt in PianoMemoryAdt.inc and ../patches/darwinboot/0016
+    The property is a slot of fixed size like the memory plan's, so the
+    tree's prepared size does not depend on it.
+tests/boot/test_dynamic_memory.py -> tests/bootram/test_dynamic_memory.py
+
 The local DarwinBoot portions come from firmware/patches/darwinboot/0006 and
 0009 at 63b5e6caed337eafe5394806cdf3e8f7bcd269dd. See ../LICENSE.

@@ -103,6 +103,11 @@ int em_parse_fdt(
     em_u64 fdt_address,
     struct em_memory_layout *out);
 
+// The message queues of the Gunyah resource manager, from the node that the hypervisor adds under /hypervisor: `reg` (the transmit
+// and receive capabilities) and `interrupts` (three cells each), as they are in the tree. 0 without such a node.
+#define EM_GUNYAH_RM_BYTES 40U
+int em_find_gunyah_rm(const void *fdt, em_size fdt_cap, em_u8 out[EM_GUNYAH_RM_BYTES]);
+
 // Apply the fd_map() policy (tests/bootram/memory_oracle.py) to a base UEFI descriptor table,
 // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
 // Returns 1 on success.

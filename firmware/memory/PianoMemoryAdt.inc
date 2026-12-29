@@ -107,7 +107,8 @@ static BOOLEAN PianoMemoryAdt(UINT8 *tree, UINTN *size, UINTN cap)
         {"darwinboot-memory-excluded", 16 * MEMORY_PLAN_MAX_EXCLUDED},
         {"darwinboot-memory-outside", 16 * MEMORY_PLAN_MAX_OUTSIDE},
         {"darwinboot-memory-outside-kept", 16 * MEMORY_PLAN_MAX_KEPT},
-        {"piano-memory-plan", MEMORY_PLAN_SUMMARY_BYTES}, {"piano-inherited-dma", 4}
+        {"piano-memory-plan", MEMORY_PLAN_SUMMARY_BYTES}, {"piano-inherited-dma", 4},
+        {"gunyah-resource-manager", EM_GUNYAH_RM_BYTES}
     };
     static const UINT8 zero[16 * MEMORY_PLAN_MAX_OUTSIDE] = {0};
     UINTN chosen, pram;
@@ -125,4 +126,14 @@ static BOOLEAN PianoMemoryAdt(UINT8 *tree, UINTN *size, UINTN cap)
         if (!darwin_adt_set_node_property(tree, size, cap, pram, "name", (const UINT8 *)"pram", 5)) return FALSE;
     }
     return darwin_adt_set_node_property(tree, size, cap, pram, "reg", zero, 16);
+}
+
+// PianoGunyah speaks to the hypervisor's resource manager over the queues that only the live tree names. Without them the slot stays
+// zero, and there are no virtual machines. (Unused in the installer, which only sizes the tree.)
+static VOID __attribute__((unused)) PianoGunyahAdt(UINT8 *tree, UINTN *size, UINTN cap, const VOID *fdt, UINTN fdt_bytes)
+{
+    UINT8 queues[EM_GUNYAH_RM_BYTES];
+    UINTN chosen;
+    if (fdt && em_find_gunyah_rm(fdt, fdt_bytes, queues) && piano_child(tree, *size, "chosen", 7, &chosen) && chosen != MAX_UINTN)
+        darwin_adt_set_node_property(tree, size, cap, chosen, "gunyah-resource-manager", queues, sizeof(queues));
 }

@@ -1,0 +1,11 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -1173,6 +1173,8 @@
+     if (!PianoMemoryAdt (Expanded, &TreeSize, TreeCapacity)) {
+       Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("memory ADT", Status); goto Fail;
+     }
++    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
++    PianoGunyahAdt (Expanded, &TreeSize, TreeCapacity, Fdt, Fdt ? (UINTN)FdtBytes : 0);
+   }
+   MemoryAdtOffsetsInit (&Memory);
+   WindowSize = 0;

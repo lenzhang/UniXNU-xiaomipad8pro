@@ -109,7 +109,7 @@ PA = 0xa8123ff8
 PIL = (0x89e00000, 0xa3500000)
 
 
-def blob(banks, grants, reserved=(), memreserve=(), compatible=b'xiaomi,piano\0qcom,sm8750\0'):
+def blob(banks, grants, reserved=(), memreserve=(), compatible=b'xiaomi,piano\0qcom,sm8750\0', extra=()):
     deep = ('leaf', [], [])
     for i in range(20):
         deep = (f'sub-{i}', [], [deep])
@@ -119,7 +119,7 @@ def blob(banks, grants, reserved=(), memreserve=(), compatible=b'xiaomi,piano\0q
         ('memory@880000000', [('status', b'ok\0'), ('device_type', b'memory\0'), ('reg', reg_pairs(*grants[1::2]))], []),
         ('reserved-memory', CELLS, [('held', [('reg', reg_pairs(*reserved))], []),
                                     ('unused', [('reg', reg_pairs(*banks)), ('status', b'disabled\0')], [])]),
-        deep]), mem_reserves=memreserve)
+        deep, *extra]), mem_reserves=memreserve)
 
 
 def compile_host(root):
@@ -231,6 +231,28 @@ class DynamicMemoryTest(unittest.TestCase):
                     self.assertEqual(encoded(chosen['darwinboot-memory-outside-kept']), kept)
                     self.assertEqual(encoded(chosen['darwinboot-memory-outside']), subtract(low, kept))
                     self.assertEqual(struct.unpack_from('<Q', chosen['piano-memory-plan'], 48)[0], pre.usable)
+
+    def test_gunyah_queues_reach_chosen(self):
+        """The hypervisor's node of the live tree, copied as it is; anything else leaves the slot zero."""
+        banks = ram_profiles.fixture('16g')['ddr_regions']
+        reg, interrupts = bytes(range(16)), bytes(range(16, 40))
+
+        def node(parent='hypervisor', name=b'gunyah-resource-manager\0qcom,resource-manager\0', reg=reg, extra=(('interrupts', interrupts),)):
+            return (parent, [], [('other@0', [('reg', bytes(16))], []), ('rm@1', [('reg', reg), ('compatible', name), *extra], [])])
+        cases = {
+            'found': (node(), reg + interrupts),
+            'elsewhere': (node(parent='soc'), bytes(40)),
+            'other node': (node(name=b'gunyah-message-queue\0'), bytes(40)),
+            'no interrupts': (node(extra=()), bytes(40)),
+            'short reg': (node(reg=bytes(8)), bytes(40)),
+            'none': (('chosen', [], []), bytes(40)),
+        }
+        for name, (extra, want) in cases.items():
+            with self.subTest(name):
+                rows, chosen = self.handoff(blob(banks, banks, extra=(extra,)))
+                self.assertTrue(rows)
+                self.assertEqual(chosen['gunyah-resource-manager'], want)
+                self.assertEqual(chosen['keep-me'], b'preserved\0')
 
     def test_short_and_missing_adsp_node(self):
         banks = ram_profiles.fixture('24g')['ddr_regions']

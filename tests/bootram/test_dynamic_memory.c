@@ -114,11 +114,14 @@ int main(int argc, char **argv)
     puts("]");
     MEMORY_PLAN plan;
     MemoryPlanBuild(&plan, fdt, n, pa, efi, count, 120 << 20, 0);
-    free(fdt);
     assert(plan.level == MEMORY_PLAN_LEVEL_L0);
     UINTN cap = size + DARWIN_ADT_EXTRA_BYTES;
     tree = realloc(tree, cap);
     assert(tree && PianoMemoryAdt(tree, &size, cap));
+    const size_t prepared = size;
+    PianoGunyahAdt(tree, &size, cap, fdt, n);
+    assert(size == prepared);
+    free(fdt);
     MEMORY_ADT_OFFSETS offsets = {0};
 #define SLOT(field,key,n) offsets.field = slot(tree, size, "chosen", key, n)
     SLOT(Window, "darwinboot-memory-size", 8);
