@@ -292,9 +292,11 @@ static uint64_t chunksAdjacent=0;
 static void seeChunkRequest(unsigned,size_t) {if(fixture.created && chunksAdjacent)fixture.next_physical=chunksAdjacent;}
 static void seeChunkMetadata(unsigned,size_t) {if(fixture.created==1)fixture.metadata_fail=true;}
 /* A quarantined chunked BO still holds its CPU view's reference on every chunk: one goes only after both releases. */
-static void discardChunksAfterQuarantine()
+static void discardChunksAfterQuarantine(const NativeAdrenoMemory &memory)
 {
-    while(!fixture.live.empty()) {auto *d=fixture.live.back();d->release();d->release();}
+    const_cast<IOMultiMemoryDescriptor *>(memory.partsView())->release();
+    CHECK(!fixture.multi_live);
+    while(!fixture.live.empty())fixture.live.back()->release();
     while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
     reset();
 }
@@ -377,8 +379,7 @@ static unsigned chunkedBacking()
     NativeAdrenoMemory fallen;
     CHECK(fallen.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnNoMemory);
     CHECK(!std::strcmp(fallen.lastFailure().stage,"chunks") && !fallen.backed() && !fallen.chunked() && !fallen.quarantined());
-    CHECK(fixture.completed==fixture.created && fixture.live.empty() && fixture.metadata.empty() && fixture.released==fixture.created);
-    reset();fixture.mode=Scattered;
+    CHECK(!fixture.created && fixture.live.empty() && fixture.metadata.empty() && fixture.released==fixture.created);
     CHECK(fallen.allocateUser(2*chunk,36,2*chunk,false)==kIOReturnSuccess && !fallen.chunked() && fallen.spanCount()==32);
     CHECK(fallen.release()==kIOReturnSuccess && fixture.completed==1 && fixture.released==1);
     ++controls;
@@ -424,7 +425,7 @@ static unsigned chunkedBacking()
     CHECK(fixture.completed==1 && !fixture.released && stuck.release()==kIOReturnBusy);
     CHECK(stuck.holdForDevice()==kIOReturnNotReady && stuck.publishForDevice(0,chunk,false)==kIOReturnNotReady);
     fixture.complete_fail=false;
-    discardChunksAfterQuarantine();
+    discardChunksAfterQuarantine(stuck);
     controls+=2;
     /* The bound (review P1): the live counter is what bounds kernel-wired bytes no ledger, footprint or jetsam can see, and a BO it
      * turns away goes to the page list (which memory policy A1 does charge) instead of being refused. */
@@ -505,6 +506,41 @@ static unsigned chunkedBacking()
         "fallback to the page list, argument refusals below 64 KiB, four failure stages, the quarantine, the live-byte bound and "
         "its fallback to the charged page list, the two no-op purgeable states on a chunked BO)\n",controls);
     return controls;
+}
+
+/* Abort after a successful prepare, fail the second prepare, fail the scattered
+ * allocation with a hole between two successes, or lose the CPU view at publication. */
+static void partialChunks()
+{
+    constexpr size_t block=NativeAdrenoBlockBytes,bytes=3*block;
+    static uint32_t cancel;
+    for(unsigned fault=0;fault<5;++fault) {
+        reset();
+        const auto live=native_adreno_chunk_live;
+        NativeAdrenoMemory memory;
+        cancel=0;
+        if(fault==0)fixture.prepare_hook=[](size_t) {
+            __atomic_store_n(&cancel,1u,__ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        };
+        if(fault==1)fixture.prepare_fail_at=2;
+        if(fault==2)fixture.allocation_hook=[](unsigned options,size_t size) {
+            if(!(options&kIOMemoryPhysicallyContiguous) || (fixture.created==1 && size==block) ||
+               (fixture.created==2 && size==NativeAdrenoChunkBytes))fixture.allocation_fail_count=1;
+        };
+        if(fault==3)fixture.null_mapping=true;
+        if(fault==4)fixture.prepare_hook=[](size_t) {
+            if(fixture.prepared==3)fixture.allocation_fail=true;
+            return kIOReturnSuccess;
+        };
+        const IOReturn status=memory.allocateChunked(bytes,36,bytes,false,&cancel);
+        CHECK(status==(fault==0?kIOReturnAborted:fault==1?kIOReturnIOError:fault==3?kIOReturnUnsupported:kIOReturnNoMemory));
+        CHECK(fixture.created && fixture.completed==fixture.prepared-(fault==1) && fixture.released==fixture.created);
+        CHECK(!memory.quarantined() && !memory.backed() && !memory.chunked() && !memory.release() &&
+              native_adreno_chunk_live==live && !fixture.multi_live && fixture.live.empty() && fixture.metadata.empty());
+    }
+    reset();
+    std::puts("PASS: five partial chunk failures balance prepares, views, descriptors and live bytes");
 }
 
 /* Review P1 (smmu-64k, NativeAdrenoMemory.cpp allocateChunks): the shared chunk budget is RESERVED with a
@@ -593,7 +629,7 @@ static unsigned chunkedBudgetReservation()
     CHECK(stuck.release()==kIOReturnIOError && stuck.quarantined() && native_adreno_chunk_live==L+2*chunk);
     CHECK(stuck.release()==kIOReturnBusy && native_adreno_chunk_live==L+2*chunk);
     fixture.complete_fail=false;
-    discardChunksAfterQuarantine();   /* the wired chunks go behind the BO's back; the reservation left with them */
+    discardChunksAfterQuarantine(stuck);   /* the wired chunks go behind the BO's back; the reservation left with them */
     native_adreno_chunk_live=L;
     controls+=3;
     /* (d) release subtracts the reservation exactly once. */
@@ -846,7 +882,7 @@ int main()
 {
     pageableLifecycle();importParkCycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
-    chunkedBacking();chunkedBudgetReservation();
+    chunkedBacking();partialChunks();chunkedBudgetReservation();
     const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
     importResumeWalkFailure();  // Run last because quarantine intentionally retains the driver's import accounting.
     std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);

@@ -1087,14 +1087,14 @@ void NativeAdrenoMemory::releaseChunks()
 IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t budget,bool wc,const uint32_t *cancel)
 {
     failure_={"validate",kIOReturnBadArgument};
-    if(descriptor_ || parts_ || chunks_ || spans_ || quarantined_)return kIOReturnBusy;
+    if(backed() || spans_ || quarantined_)return kIOReturnBusy;
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
         return kIOReturnBadArgument;
     if(bytes>budget || bytes<NativeAdrenoChunkBytes)return kIOReturnBadArgument;
     const IOReturn status=allocateChunks(bytes,UINT64_C(1)<<bits,wc,cancel);
     if(status) {
         failure_.status=status;
-        (void)release();   /* complete only the prepared prefix, or retain the entire quarantine */
+        (void)release();   /* complete only prepared descriptors, or retain the entire quarantine */
     }
     return status;
 }
@@ -1110,37 +1110,48 @@ IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *c
         return IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
             options|(alignment>4096?kIOMemoryPhysicallyContiguous:0),bytes,(limit-1)&~uint64_t(alignment-1));
     };
-    bool anyRun=false;
+    const auto prepare=[&](IOBufferMemoryDescriptor *d,size_t size,IOBufferMemoryDescriptor *&slot) -> IOReturn {
+        if(d->getLength()!=size) {d->release();return kIOReturnUnsupported;}
+        const IOReturn status=d->prepare();
+        if(status) {d->release();failure_.stage="prepare";return status;}
+        slot=d;
+        return kIOReturnSuccess;
+    };
+    /* Null slots denote one missed group (or the tail). Defer scattered backing so a
+     * fully fragmented allocation goes straight to the charged path without wiring twice. */
+    unsigned misses=0;
     for(size_t base=0;base<bytes_;) {
+        if(wireCancelled(cancel))return kIOReturnAborted;
         const size_t left=bytes_-base;
-        size_t remaining=left<NativeAdrenoBlockBytes?left:NativeAdrenoBlockBytes;
-        bool missed=false;
-        while(remaining) {
-            if(wireCancelled(cancel))return kIOReturnAborted;
-            size_t size=NativeAdrenoBlockBytes;
-            auto *d=remaining==size?take(size,size):nullptr;
-            if(!d && remaining>=NativeAdrenoChunkBytes) {
-                size=NativeAdrenoChunkBytes;
-                d=take(size,size);
-            }
-            const bool run=d!=nullptr;
-            if(!run) {
-                size=missed || remaining<NativeAdrenoChunkBytes?remaining:NativeAdrenoChunkBytes;
-                d=take(size,4096);
-                if(!d)return kIOReturnNoMemory;
-            }
-            missed=!run;
-            anyRun|=run;
-            if(d->getLength()!=size) {d->release();return kIOReturnUnsupported;}
-            const IOReturn status=d->prepare();
-            if(status) {d->release();failure_.stage="prepare";return status;}
-            chunks_[chunk_count_++]=d;
-            span_capacity_+=run?1:size/4096;
-            remaining-=size;
-            base+=size;
+        const bool boundary=!(base&(NativeAdrenoBlockBytes-1));
+        if(boundary)misses=0;
+        size_t size=NativeAdrenoBlockBytes;
+        auto *d=boundary && left>=size?take(size,size):nullptr;
+        if(!d) {
+            size=left<NativeAdrenoChunkBytes?left:NativeAdrenoChunkBytes;
+            if(size==NativeAdrenoChunkBytes && misses<2)d=take(size,size);
         }
+        auto &slot=chunks_[chunk_count_++];
+        slot=nullptr;
+        if(d) {
+            if(const IOReturn status=prepare(d,size,slot))return status;
+            ++span_capacity_;
+            misses=0;
+        } else ++misses;
+        base+=size;
     }
-    return anyRun?kIOReturnSuccess:kIOReturnNoMemory;
+    if(!span_capacity_)return kIOReturnNoMemory;
+    if(span_capacity_==chunk_count_)return kIOReturnSuccess;
+    const size_t tail=bytes_%NativeAdrenoChunkBytes;
+    for(unsigned i=0;i<chunk_count_;++i)if(!chunks_[i]) {
+        if(wireCancelled(cancel))return kIOReturnAborted;
+        const size_t size=i+1==chunk_count_ && tail?tail:NativeAdrenoChunkBytes;
+        auto *d=take(size,4096);
+        if(!d)return kIOReturnNoMemory;
+        if(const IOReturn status=prepare(d,size,chunks_[i]))return status;
+        span_capacity_+=size/4096;
+    }
+    return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,bool wc,const uint32_t *cancel)
 {

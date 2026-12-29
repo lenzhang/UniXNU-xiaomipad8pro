@@ -171,7 +171,7 @@ class NativeAdrenoMemory final {
     IOReturn completeUser();
     IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel,void *client);
     void releaseParts();
-    /* Only successfully prepared descriptors enter this prefix. multi_ retains the same prefix in BO order. */
+    /* Every non-null slot owns one prepared descriptor. multi_ retains the complete list in BO order. */
     IOBufferMemoryDescriptor **chunks_=nullptr;
     uint32_t chunk_count_=0;
     bool chunked_=false;
