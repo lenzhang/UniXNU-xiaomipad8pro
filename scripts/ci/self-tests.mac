@@ -31,6 +31,7 @@ tooling/camera/tests/run-live-isp-host.sh  # Apple's toolchain (xcrun, arm64 Mac
 tooling/camera/tests/run-still-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/k27/test-check-kext-imports.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/k27/test-coalesce-weak.py  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/k27/test-k27-osmemberfunctioncast.py  # Apple's toolchain (xcrun, arm64 Mach-O) and upstream clang++
 tooling/k27/test-desk-reports.py  # fails there; cause not looked into
 tooling/k27/test-plugin-name.py  # an old commit's file: the build machine has only the job's tree
 tooling/k27/test-stage-soft-metal.py  # xattr

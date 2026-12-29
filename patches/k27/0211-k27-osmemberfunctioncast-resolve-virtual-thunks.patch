@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 02:00:00 +0800
+Subject: [PATCH] k27 0211: resolve virtual member function thunks in OSMemberFunctionCast
+
+Under upstream clang, __has_builtin(__builtin_load_member_function_pointer) is false: a virtual member function pointer
+is the compiler's shared arm64e vfpthunk, the same address for every object. OSMetaClassBase::_ptmf2ptf returns it
+unchanged (the ptrauth_member_function_pointer_type_discrimination branch), so IOServicePM's fPCDFunctionOverride check
+of &IOService::powerChangeDone compares the thunk with itself and never calls an overridden powerChangeDone. The
+IOWorkLoop checkForWork comparison has the same problem; droidvm 0015 worked around it by treating every non-passive
+event source as active.
+
+Decode the vfpthunk (optional BTI hint, prologue, optional xpacd check, and the slot-address/load forms clang emits) to
+get the vtable slot offset, vtable-pointer discriminator and entity hash, then load and authenticate self's vtable entry
+and resign it as _ptf_t. With Apple clang the builtin is still used and the new code compiles out; the helper is only
+compiled when HAS_APPLE_PAC, the feature and the missing builtin hold. Drop the IOWorkLoop workaround.
+
+Adapted from yzddmr6/onepluspad-2pro-macos 5c7882b42bf1229ce285d9f3b685d128a2216b25
+kernel/patches/xnu-12377.121.6/local/libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch
+(APSL-2.0, as this series). The instruction pattern covers the sequences clang 21/23 emit with BTI and deep vtable slots.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/5c7882b42bf1229ce285d9f3b685d128a2216b25/kernel/patches/xnu-12377.121.6/local/libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch
+---
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index e8e8de3..45d5426 100644
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -707,14 +707,6 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
+ 	}
+-#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination)
+-	/*
+-	 * Not with this compiler: without Apple clang's __builtin_load_member_function_pointer, OSMemberFunctionCast of a
+-	 * virtual function is its virtual thunk, the same for every object, so every event source compared passive and an
+-	 * IOInterruptEventSource never ran (IOMobileFramebufferLegacy's power state changes). Polling a passive source is
+-	 * harmless (IOEventSource::checkForWork does nothing), so all are active unless marked kPassive.
+-	 */
+-#else
+ 	else if (controlG) {
+ 		void *  ptr1;
+ 		void *  ptr2;
+@@ -726,7 +718,6 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 			result = false;
+ 		}
+ 	}
+-#endif
+ 
+ 	return result;
+ }
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+index b7ce8ca..102353c 100644
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -195,9 +195,139 @@ OSMetaClassBase::_RESERVEDOSMetaClassBase6()
+  *  adj is zero.
+  */
+ 
++#if defined(HAS_APPLE_PAC) && \
++        __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++        !__has_builtin(__builtin_load_member_function_pointer)
++/*
++ * Without __builtin_load_member_function_pointer (upstream clang), a virtual
++ * member function pointer is the compiler's shared arm64e vfpthunk, the same
++ * address for every object, so IOServicePM's override check compares equal
++ * across subclasses. Match the vfpthunk (with or without BTI and xpacd checks,
++ * at any vtable slot offset) and decode its slot offset, vtable-pointer
++ * discriminator and entity hash so _ptmf2ptf can load self's entry.
++ */
++static bool
++ptmf_vfpthunk_slot(const uint32_t *insns, size_t *slot_off,
++    uint16_t *vptr_disc, uint16_t *entity_hash)
++{
++	size_t i = 0;
++	uint32_t addr_reg = 16;
++	int64_t addr_off = 0;
++	uint32_t base, rt;
++	int64_t imm, off;
++	bool preindex;
++	bool slot[32] = {
++		false
++	};
++
++	/* BTI c, as Apple's kernel flags (-mbranch-protection=bti) emit it. */
++	if (insns[i] == 0xd503245fu) {
++		i++;
++	}
++	/* ldr x16, [x0]; mov x17, x0; movk x17, #disc, lsl #48; autda x16, x17 */
++	if (insns[i] != 0xf9400010u ||
++	    insns[i + 1] != 0xaa0003f1u ||
++	    (insns[i + 2] & 0xffe0001fu) != 0xf2e00011u ||
++	    insns[i + 3] != 0xdac11a30u) {
++		return false;
++	}
++	*vptr_disc = (uint16_t)((insns[i + 2] >> 5) & 0xffffu);
++	i += 4;
++	/* Upstream clang's pointer authentication check. */
++	if (insns[i] == 0xaa1003f1u &&
++	    insns[i + 1] == 0xdac147f1u &&
++	    insns[i + 2] == 0xeb11021fu &&
++	    insns[i + 3] == 0x54000040u &&
++	    insns[i + 4] == 0xd4388e40u) {
++		i += 5;
++	}
++	/* add/mov reg, x16, #off */
++	if ((insns[i] & 0xff800000u) == 0x91000000u &&
++	    ((insns[i] >> 5) & 31u) == 16u) {
++		addr_reg = insns[i] & 31u;
++		addr_off = (int64_t)((insns[i] >> 10) & 0xfffu) <<
++		    (((insns[i] >> 22) & 1u) ? 12 : 0);
++		i++;
++	} else if ((insns[i] & 0xffe0ffe0u) == 0xaa0003e0u &&
++	    ((insns[i] >> 16) & 31u) == 16u) {
++		addr_reg = insns[i] & 31u;
++		i++;
++	} else if ((insns[i] & 0xff800000u) == 0x52800000u &&
++	    (insns[i] & 0x00600000u) == 0) {
++		/* mov wM, #off; add reg, x16, xM (offsets over an add immediate) */
++		uint32_t imm_reg = insns[i] & 31u;
++		uint32_t add = insns[i + 1];
++		if ((add & 0xffe00000u) == 0x8b000000u &&
++		    ((add >> 5) & 31u) == 16u &&
++		    ((add >> 16) & 31u) == imm_reg &&
++		    ((add >> 10) & 0x3fu) == 0) {
++			addr_reg = add & 31u;
++			addr_off = (int64_t)((insns[i] >> 5) & 0xffffu);
++			i += 2;
++		}
++	}
++	/* ldr rt, [base, #imm] or ldr rt, [base, #imm]! */
++	if ((insns[i] & 0xffc00000u) == 0xf9400000u) {
++		rt = insns[i] & 31u;
++		base = (insns[i] >> 5) & 31u;
++		imm = (int64_t)((insns[i] >> 10) & 0xfffu) * 8;
++		preindex = false;
++	} else if ((insns[i] & 0xffe00c00u) == 0xf8400c00u) {
++		rt = insns[i] & 31u;
++		base = (insns[i] >> 5) & 31u;
++		imm = (int64_t)((insns[i] >> 12) & 0x1ffu);
++		if (imm & 0x100) {
++			imm -= 0x200;
++		}
++		preindex = true;
++	} else {
++		return false;
++	}
++	if (base != 16 && base != addr_reg) {
++		return false;
++	}
++	off = (base == 16 ? 0 : addr_off) + imm;
++	if (preindex) {
++		slot[base] = true;
++	}
++	if (addr_off == off) {
++		slot[addr_reg] = true;
++	}
++	if (off == 0) {
++		slot[16] = true;
++	}
++	i++;
++	/* mov xM, <slot address> */
++	if ((insns[i] & 0xffe0ffe0u) == 0xaa0003e0u) {
++		uint32_t rd = insns[i] & 31u;
++		uint32_t rm = (insns[i] >> 16) & 31u;
++		if (slot[rm]) {
++			slot[rd] = true;
++			i++;
++		}
++	}
++	/* movk xM, #entity, lsl #48 */
++	if ((insns[i] & 0xffe00000u) != 0xf2e00000u ||
++	    !slot[insns[i] & 31u]) {
++		return false;
++	}
++	*entity_hash = (uint16_t)((insns[i] >> 5) & 0xffffu);
++	i++;
++	/* braa rt, xM */
++	if ((insns[i] & 0xfffff800u) != 0xd71f0800u ||
++	    ((insns[i] >> 5) & 31u) != rt ||
++	    !slot[insns[i] & 31u]) {
++		return false;
++	}
++	*slot_off = (size_t)off;
++	return true;
++}
++#endif
++
+ OSMetaClassBase::_ptf_t
+ #if defined(HAS_APPLE_PAC) && \
+-        __has_feature(ptrauth_member_function_pointer_type_discrimination)
++        __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++        __has_builtin(__builtin_load_member_function_pointer)
+ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self __attribute__((unused)),
+     void (OSMetaClassBase::*func)(void))
+ #else
+@@ -230,6 +360,34 @@ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self,
+ 		    ptrauth_key_function_pointer,
+ 		    ptrauth_function_pointer_type_discriminator(_ptf_t));
+ 	}
++#if !__has_builtin(__builtin_load_member_function_pointer)
++	/*
++	 * A virtual member function pointer from upstream clang is the shared
++	 * arm64e vfpthunk. Resolve self's vtable entry so override checks (such as
++	 * IOServicePM's powerChangeDone) see the per-object function.
++	 */
++	if (self && pfn) {
++		const uint32_t *insns = (const uint32_t *)ptrauth_strip(
++		    (const void *)pfn, ptrauth_key_function_pointer);
++		size_t slot_off;
++		uint16_t vptr_disc, entity_hash;
++		if (ptmf_vfpthunk_slot(insns, &slot_off, &vptr_disc,
++		    &entity_hash)) {
++			const void *raw_vptr = *(const void *const *)self;
++			const void *vtable = ptrauth_auth_data(raw_vptr,
++			    ptrauth_key_cxx_vtable_pointer,
++			    ptrauth_blend_discriminator(self, vptr_disc));
++			const _ptf_t *vtentryp =
++			    (const _ptf_t *)((uintptr_t)vtable + slot_off);
++			uintptr_t auth_data =
++			    ptrauth_blend_discriminator(vtentryp, entity_hash);
++			pfn = ptrauth_auth_and_resign(*vtentryp,
++			    ptrauth_key_function_pointer, auth_data,
++			    ptrauth_key_function_pointer,
++			    ptrauth_function_pointer_type_discriminator(_ptf_t));
++		}
++	}
++#endif
+ 	return pfn;
+ #else
+ 	if (map.pTMF.delta & 1) {
