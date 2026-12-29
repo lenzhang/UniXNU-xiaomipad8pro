@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 yzddmr6
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
-# pins/installer.lock.toml. Changed: this tablet's Linux; bash, dmsetup, hfsprogs and their libraries, which the assembly, Android's
-# partitions in super and the volume Shared need here.
+# pins/installer.lock.toml. Changed: this tablet's Linux; bash, dmsetup, hfsprogs, openssl and their libraries, which the assembly, Android's
+# partitions in super, the volume Shared and the owner's updater need here.
 # Inputs of tooling/installer/build-environment. [[linux]]: the Linux port's kernel, the firmware it loads and its programs for this
 # tablet's touch panel and Wi-Fi region.
 
@@ -411,6 +411,13 @@ version = "1.16.0-2build1"
 url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python-cffi/python3-cffi-backend_1.16.0-2build1_arm64.deb"
 filename = "python3-cffi-backend_1.16.0-2build1_arm64.deb"
 sha256 = "944e2018f6f893854ef013d2b4b99a8aa7bea1195918070fdf17d4d0211998ad"
+
+[[deb]]
+name = "openssl"
+version = "3.0.13-0ubuntu3"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/o/openssl/openssl_3.0.13-0ubuntu3_arm64.deb"
+filename = "openssl_3.0.13-0ubuntu3_arm64.deb"
+sha256 = "9b7136b1af32fbdefc2eac61bae86f8304c603c7b9a0297b20a1e31c522b024b"
 
 [[deb]]
 name = "python3-cryptography"

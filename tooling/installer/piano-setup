@@ -2,11 +2,46 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 yzddmr6
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/erhai-setup.
-"""The installer's main process on the tablet: starts the touch interface and runs what it asks for."""
+# Changed: an update macOS asked for goes first.
+"""The installer's main process on the tablet: does the update macOS asked for (tooling/update), else starts the touch interface and runs
+what it asks for."""
 from pathlib import Path
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local  # noqa: E402
 import setup_server  # noqa: E402
 
-setup_server.main()
+UPDATER = '/usr/lib/piano-update/updater.py'   # in an environment built with --update-key
+SHARED = '/dev/disk/by-partlabel/shared_data'
+REQUEST = 'piano-update/request.json'   # on Shared (tooling/update/piano-update.sh)
+
+
+def asked(shell, place='/run/piano/shared'):
+    """Whether macOS left a request for the updater. Shared is only read here: the updater mounts it itself."""
+    if not shell.path(UPDATER).is_file() or not shell.path(SHARED).exists():
+        return False
+    try:
+        shell.run(f'mkdir -p {place}; mount -t hfsplus -o ro {SHARED} {place}')
+    except RuntimeError:   # a Shared macOS has not made yet
+        return False
+    try:
+        return (shell.path(place) / REQUEST).is_file()
+    finally:
+        shell.run(f'umount {place}')
+
+
+def update(shell):
+    """The updater writes the ESP, its folder on Shared and boot_a, of which init keeps the disks read-only. It ends with a restart."""
+    disks = local.LocalFastboot(shell, None)
+    for name in ('esp', 'shared_data', 'boot_a'):
+        disks.writable(name)
+    subprocess.run([sys.executable, str(shell.path(UPDATER)), 'run'])
+
+
+if __name__ == '__main__':
+    tablet = local.LocalSerial()
+    if asked(tablet):
+        update(tablet)
+    setup_server.main()

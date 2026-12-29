@@ -38,6 +38,8 @@ SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'c
            'package/PianoSensors/tools', 'tooling/adt', 'tooling/build', 'tooling/firmware', 'tooling/identity', 'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
            'tooling/userland/account-setup')
+# The owner's updater, which macOS's Restart and Update starts: in an environment built with --update-key.
+UPDATER = ('updater.py', 'package.py', 'wifi.py')
 # The drivers' metadata and notices, as file name patterns under package/.
 DRIVER_FILES = ('*.json', 'Info.plist', 'UPSTREAM.md', 'UPSTREAM', 'LICENSE', 'NOTICE', 'NOTICE.md')
 LOCK = tomllib.loads((HERE / 'environment.lock.toml').read_text())
@@ -48,8 +50,8 @@ ESP_FILES = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')   # environment.p
 # (tooling/bootimg/build-ram-images.py V2).
 ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
 # The kernel's drivers this environment needs that are modules, in the order init loads them, each after what it depends on: Android's
-# partitions and the volume Shared; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
-MODULES = ('dm-mod', 'erofs', 'hfsplus', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
+# partitions, the volume Shared and a USB stick with an update; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
+MODULES = ('dm-mod', 'erofs', 'hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
            'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package.
@@ -67,7 +69,7 @@ PROGRAMS = {
     'usr/sbin/blkid': 'blkid', 'usr/sbin/wipefs': 'wipefs', 'usr/bin/lsblk': 'lsblk', 'usr/bin/mountpoint': 'mountpoint',
     'usr/bin/zstd': 'zstd', 'usr/bin/cpio': 'cpio',
     'usr/sbin/wpa_supplicant': 'wpa_supplicant', 'usr/bin/tar': 'tar',
-    'usr/bin/unshare': 'unshare', 'usr/bin/bash': 'bash', 'usr/sbin/dmsetup': 'dmsetup',
+    'usr/bin/unshare': 'unshare', 'usr/bin/bash': 'bash', 'usr/bin/openssl': 'openssl', 'usr/sbin/dmsetup': 'dmsetup',
     'sbin/mkfs.hfsplus': 'mkfs.hfsplus', 'sbin/fsck.hfsplus': 'fsck.hfsplus',
 }
 LINKS = {'mkfs.ext4': 'mke2fs', 'fsck.ext4': 'e2fsck', 'mkfs.vfat': 'mkfs.fat', 'unzstd': 'zstd',
@@ -94,7 +96,7 @@ PROBES = {
     'wpa_supplicant': (['-v'], 'wpa_supplicant v2'),
     'tar': (['--version'], 'GNU tar'), 'mkapfs': (['-v'], 'mkapfs '), 'apfsck': (['-v'], 'apfsck '),
     'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'piano-installer-ui': (['--help'], 'usage: piano-installer-ui'),
-    'bash': (['--version'], 'GNU bash'), 'dmsetup': (['--help'], 'Usage'), 'mkfs.hfsplus': ([], 'usage'),
+    'openssl': (['version'], 'OpenSSL 3.'), 'bash': (['--version'], 'GNU bash'), 'dmsetup': (['--help'], 'Usage'), 'mkfs.hfsplus': ([], 'usage'),
     'fsck.hfsplus': ([], 'usage'), 'piano-thp-live': ([], 'Usage'),
     'reboot-bootloader': None,   # it only restarts the machine it runs on
 }
@@ -439,6 +441,8 @@ def tree(work):
     # Retain distribution copyright/license notices in the resulting RAM image.
     for notice in sorted((*sysroot.glob('usr/share/doc/*/copyright'), *packages.glob('usr/share/doc/*/copyright'),
                           *packages.glob('usr/share/doc/*/NOTICE'))):
+        if not notice.exists():
+            continue   # openssl's is a link to that of libssl3, which is here as libssl3t64
         destination = root / 'usr/share/doc' / notice.parent.name
         destination.mkdir(exist_ok=True)
         shutil.copyfile(notice, destination / notice.name)
@@ -452,6 +456,11 @@ def tree(work):
     if marker not in identity.read_text():
         raise ValueError(f'{identity}: no {marker}')
     identity.write_text(identity.read_text().replace(marker, f"ARCHIVED = '{options['revision']}'"))
+    if (work / 'update-key.pub').is_file():
+        place = root / 'usr/lib/piano-update'
+        place.mkdir(parents=True)
+        for source in (*(REPO / 'tooling/update' / name for name in UPDATER), work / 'update-key.pub'):
+            shutil.copyfile(source, place / source.name)
     for name in ('mkapfs', 'apfsck', 'macho-inventory'):
         shutil.copy2(work / 'programs' / name, root / 'opt/piano/bin' / name)
     shutil.copy2(work / 'programs/reboot-bootloader', root / 'bin/reboot-bootloader')
@@ -545,7 +554,7 @@ def source_files():
     return sorted(set(files))
 
 
-def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
+def installer_version(session_seconds, prebuilt_sums=None, release_base=None, update_key=None):
     """Content key covering every pin and file that shapes installer.img. The commit the image records is left out: the files
     it is built from are hashed, so a documentation-only commit keeps a release's installer."""
     meta = {
@@ -555,9 +564,10 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
         'apfs': [VOLUMES['linux-apfs-rw'], VOLUMES['apfsprogs']],
         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
         'release_base': release_base,
+        'update_key': hashlib.sha256(update_key.read_bytes()).hexdigest() if update_key else None,
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    product_cache.hash_paths(state, REPO, [HERE, *source_files()])
+    product_cache.hash_paths(state, REPO, [HERE, *source_files(), *(REPO / 'tooling/update' / name for name in UPDATER if update_key)])
     return state.hexdigest()
 
 
@@ -581,6 +591,8 @@ def stage(work, inputs, args):
     (work / 'linux-apfs-rw/version.h').write_text(f'#define GIT_COMMIT "{VOLUMES["linux-apfs-rw"]["commit"][:8]}"\n')
     if args.prebuilt_sums:
         shutil.copyfile(args.prebuilt_sums, work / 'prebuilt.sha256')
+    if args.update_key:
+        shutil.copyfile(args.update_key, work / 'update-key.pub')
     (work / 'options.json').write_text(json.dumps(dict(
         session_seconds=args.session_seconds, jobs=int(build_inputs.jobs()),
         revision=subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip(),
@@ -599,13 +611,17 @@ def main():
     p.add_argument('--prebuilt-sums', type=Path, help="this release's PREBUILT-SHA256SUMS, for /opt/piano/prebuilt.sha256")
     p.add_argument('--release-base', metavar='URL', help='where the environment fetches this version\'s release assets '
                    '(URL/vVERSION/NAME) instead of the GitHub release, to try an unpublished version')
+    p.add_argument('--update-key', type=Path, metavar='PUBLIC.pem', help='the public half of the owner\'s publishing key: the '
+                   'environment then carries tooling/update/updater.py and does what macOS\'s Restart and Update asks for')
     args = p.parse_args()
+    if args.update_key and b'PRIVATE' in args.update_key.read_bytes():
+        p.error(f'{args.update_key} is a private key: give its public half')
     if args.session_seconds <= 0:
         p.error('RAM installer needs a finite positive recovery deadline')
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=True)
     inputs = args.inputs.resolve()
-    key = installer_version(args.session_seconds, args.prebuilt_sums, args.release_base)
+    key = installer_version(args.session_seconds, args.prebuilt_sums, args.release_base, args.update_key)
     stamp = work / '.installer-version'
     sealed = work / 'installer.img'
     if stamp.is_file() and stamp.read_text() == key and sealed.is_file():

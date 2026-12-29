@@ -2354,7 +2354,7 @@ index 0000000..f8ae2de
 +    EFI_INPUT_KEY         Key;
 +    enum piano_tools_key  TKey;
 +
-+    Items[0]   = MaintReady ? L"Launch Maintenance Linux (USB NCM 192.168.88.2:2323)"
++    Items[0]   = MaintReady ? L"Install, update or maintain (Linux on the ESP)"
 +                            : L"Launch Maintenance Linux (not staged on ESP)";
 +    Items[1]   = L"Enter ABL Fastboot (cold reboot)";
 +    Items[2]   = L"Back";
@@ -2380,7 +2380,7 @@ index 0000000..f8ae2de
 +      mCard,
 +      Width - Ch
 +      );
-+    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch * 2, L"Agent USB NCM: 192.168.88.2:2323 (telnetd root shell, maint-shell.py)", Scale, mText, mCard, Width - Ch);
++    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch * 2, L"A computer reaches it over its USB serial port (maint-session.py)", Scale, mText, mCard, Width - Ch);
 +    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch * 3 + Ch / 4, L"Safety: storage unmounted by default; 600 s idle watchdog -> fastboot", Scale, mDim, mCard, Width - Ch);
 +    Y += Ch * 5 + Ch / 2;
 +
@@ -2589,7 +2589,7 @@ index 0000000..f8ae2de
 +
 +    Labels[PIANO_MSD_OPT_CANCEL]   = L"Cancel (Return to Tools)";
 +    Labels[PIANO_MSD_OPT_ENABLE]   = L"CONFIRM: Enable USB Mass Storage (Raw UFS LUN 0)";
-+    Labels[PIANO_MSD_OPT_MAINT]    = L"Launch Maintenance Linux (USB Agent 192.168.88.2)";
++    Labels[PIANO_MSD_OPT_MAINT]    = L"Install, update or maintain (Linux on the ESP)";
 +    Labels[PIANO_MSD_OPT_FASTBOOT] = L"Enter ABL Fastboot (cold reboot)";
 +
 +    ToolsFill (Gop, Content, Content->X, Content->Y, Content->Width, Content->Height, mBg);
@@ -2599,7 +2599,7 @@ index 0000000..f8ae2de
 +
 +    ToolsFill (Gop, Content, Left, Y, Width, Ch * 5, mWarnBg);
 +    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch / 2, L"WARNING: Exposes RAW UFS LUN 0 (GPT, ESP, macOS, Android) over USB!", Scale, mWarnFg, mWarnBg, Width - Ch);
-+    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch * 2, L"Host writes can corrupt partitions. Prefer Maintenance Linux (192.168.88.2).", Scale, mText, mWarnBg, Width - Ch);
++    ToolsText (Gop, Content, Left + Ch / 2, Y + Ch * 2, L"Host writes can corrupt partitions. Prefer the installer or maintenance Linux.", Scale, mText, mWarnBg, Width - Ch);
 +    ToolsText (
 +      Gop,
 +      Content,
@@ -2788,7 +2788,7 @@ index 0000000..f8ae2de
 +  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"Default Boot OS (macOS / HyperOS / Ubuntu)", ToolDefaultOsRun },
 +  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"Recovery & Bootloop Guard (0x4A)",  ToolBootGuardRun },
 +  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"Hardware & Boot Health",            ToolHealthCardRun },
-+  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"Maintenance OS (USB 192.168.88.2)", ToolMaintOsRun },
++  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"Install, update and maintenance", ToolMaintOsRun },
 +  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"USB Mass Storage Mode",             ToolUsbMsdRun },
 +  { UNIXNU_MENU_PLUGIN_PROTOCOL_SIGNATURE, UNIXNU_MENU_PLUGIN_PROTOCOL_VERSION, L"UEFI Shell",                        ToolShellRun }
 +};

@@ -139,6 +139,19 @@ class Install(Case):
         self.assertEqual(entry['title'], 'Maintenance Linux')
         self.assertFalse((self.esp / 'EFI/UniXNU/Payloads/maint').exists())
 
+    def test_the_installation_environment_stays(self):
+        menu = self.esp / updater.MENU
+        old = Menu(self.esp).entry('maint-linux')
+        entry = {'id': 'maint-linux', 'title': 'Install and update', 'type': 'linux', 'path': 'Installer/1-a/Image',
+                 'initrd': 'Installer/1-a/initramfs.img', 'args': 'rdinit=/init piano.installer=1'}
+        text = menu.read_text()
+        blocks = updater.Menu(text).entries
+        menu.write_text(text.replace(next(b for e, b in blocks if e == old), updater.entry_text(entry)))
+        make_package(self.store, 'B', self.key, maint='2')
+        self.install()
+        self.assertEqual(Menu(self.esp).entry('maint-linux'), entry)
+        self.assertFalse(list((self.esp / 'EFI/UniXNU/Payloads').glob('maint-*')))
+
     def test_from_a_file(self):
         make_package(self.store, 'B', self.key)
         with tarfile.open(self.root / 'piano-update-B.tar', 'w') as tar:

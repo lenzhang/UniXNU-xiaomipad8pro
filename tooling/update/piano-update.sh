@@ -28,8 +28,16 @@ log() { echo "piano-update: $*"; logger -t piano-update "$*" 2>/dev/null || :; }
 root() { [ "$(id -u)" = 0 ] || die "run as root: sudo piano-update $1"; }
 get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }      # get FILE KEY.PATH
 
-running() {     # the version in the running system's boot line; nothing: installed from the Mac
-  sysctl -n kern.bootargs | tr ' ' '\n' | sed -n 's/^piano-version=//p' | tail -1
+argument() {    # argument NAME: its value in the running system's boot line
+  sysctl -n kern.bootargs | tr ' ' '\n' | sed -n "s/^$1=//p" | tail -1
+}
+
+running() {     # the running version; nothing: installed from the Mac
+  argument piano-version
+}
+
+released() {    # released VERSION: it runs, and the installer on the tablet put it there (tooling/installer/assembly.py), whose boot line
+  [ "$1" = "$(running)" ] && [ -n "$(argument piano-userland)" ]      # names the programs that belong to it. No key signs a release.
 }
 
 stage() {       # stage DIR: the userland stage's name, the hash of its own list
@@ -146,14 +154,18 @@ result() {      # result TEXT: for status and the menu-bar item
 
 apply() {       # apply VERSION: install the userland that came with it. Shared belongs to everybody, so nothing of it is trusted unseen.
   work=$(mktemp -d "$P/.piano-update.XXXXXXXX") || return 1
-  cp "$U/$1/package.json" "$U/$1/userland-update.tar" "$U/$1/apply-update.sh" "$work/" &&
-    get "$work/package.json" manifest > "$work/text" && printf '%s' "$(cat "$work/text")" > "$work/manifest" &&
-    get "$work/package.json" signature | base64 -D > "$work/signature" &&
-    openssl dgst -sha256 -verify "$KEY" -signature "$work/signature" "$work/manifest" >/dev/null &&
-    [ "$(get "$work/manifest" version)" = "$1" ] &&
-    [ "$(shasum -a 256 "$work/userland-update.tar" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.archive.sha256)" ] &&
-    [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.apply.sha256)" ] &&
-    sh "$work/apply-update.sh" "$work/userland-update.tar"
+  cp "$U/$1/userland-update.tar" "$U/$1/apply-update.sh" "$work/" && if released "$1"; then
+    # apply-update.sh holds the digest of the archive it takes
+    [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(argument piano-userland)" ]
+  else
+    cp "$U/$1/package.json" "$work/" &&
+      get "$work/package.json" manifest > "$work/text" && printf '%s' "$(cat "$work/text")" > "$work/manifest" &&
+      get "$work/package.json" signature | base64 -D > "$work/signature" &&
+      openssl dgst -sha256 -verify "$KEY" -signature "$work/signature" "$work/manifest" >/dev/null &&
+      [ "$(get "$work/manifest" version)" = "$1" ] &&
+      [ "$(shasum -a 256 "$work/userland-update.tar" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.archive.sha256)" ] &&
+      [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.apply.sha256)" ]
+  fi && sh "$work/apply-update.sh" "$work/userland-update.tar"
   done=$?
   rm -rf "$work"
   return $done

@@ -412,8 +412,8 @@ class Update:
         entry = self.old.entry('maint-linux')
         there = folder_of(entry) if entry else ''
         new = self.m.get('maint')
-        if not new or not entry:
-            return None, there
+        if not new or not entry or 'piano.installer=1' in entry.get('args', '').split():
+            return None, there      # the installation environment has this updater in it and updates itself (tooling/installer/environment.py)
         names = {'path': 'Image', 'initrd': 'initrd.gz', 'dtb': 'piano.dtb'}
         same = all(self.holds(self.payloads / there / name, new['files'][name]) for name in names.values())
         if same and entry.get('args') == new['args']:
@@ -569,6 +569,8 @@ def keepalive():
     state = Path('/run/piano-maint')
     if state.is_dir():
         (state / 'keepalive').touch()
+    if Path('/run/installer-active').exists():      # the installation environment's own mark (tooling/installer/init)
+        subprocess.run(['installer-mark'])
 
 
 def mount(name, kind, folder, options):

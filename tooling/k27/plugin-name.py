@@ -13,6 +13,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -57,6 +58,11 @@ def definition(header, clang=None):
     if '#define NATIVE_ADRENO_PLUGIN_NAME' not in text:
         return legacy_definition(text)
     clang = clang or os.environ.get('CLANG', 'clang')
+    if not shutil.which(clang):
+        # The installer on the tablet links the collection of a release without a compiler. The release's build ran the checks below on
+        # this header, so its version says the rest.
+        abi = int(re.search(r'^#define NATIVE_ADRENO_ABI_VERSION (\d+)$', text, re.M)[1])
+        return abi, name_for(abi), CLASS_NAME, f'piano-a830-uc-abi={abi}'
     probe = ('NATIVE_ADRENO_ABI_VERSION\n'
              'NATIVE_ADRENO_PLUGIN_NAME\n'
              'NATIVE_ADRENO_PLUGIN_CLASS_NAME\n'

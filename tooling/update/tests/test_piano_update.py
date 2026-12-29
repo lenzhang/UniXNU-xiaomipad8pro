@@ -204,6 +204,31 @@ class Round(unittest.TestCase):
         self.assertTrue(self.macos())
         self.assertEqual(self.installed(), 'stage B')
 
+    def test_the_programs_of_a_release_the_installer_put_in_place(self):
+        self.macos()
+        home = self.home / '0.3.0-1a2b3c4d'
+        home.mkdir()
+        (home / 'userland-update.tar').write_text('stage R')
+        (home / 'apply-update.sh').write_text(APPLY)
+        self.assertFalse((home / 'package.json').exists())      # nothing here is signed: the boot line names the programs
+        state = {'default': {'version': home.name, 'stage': sha(b'stage R')}}
+        (self.home / 'state.json').write_text(json.dumps(state))
+        args = f'data-persist=2 piano-version={home.name} piano-userland='
+
+        def start(digest):
+            (self.root / 'bootargs').write_text(args + digest)
+            before = self.restarts()
+            self.assertEqual(self.tool('boot')[0], 0)
+            while subprocess.run(['/usr/bin/pgrep', '-qf', 'piano-update.sh change']).returncode == 0:
+                time.sleep(0.05)
+            return self.restarts() > before
+        self.assertFalse(start(sha(b'another')))                # what is on Shared is not what the installer left
+        self.assertEqual(self.installed(), 'stage A')
+        self.assertTrue(start(sha(APPLY.encode())))
+        self.assertEqual(self.installed(), 'stage R')
+        self.assertFalse(start(sha(APPLY.encode())))
+        self.assertFalse(home.exists())
+
     def test_nothing_to_do_and_no_way_to_ask(self):
         self.publish('B')
         (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t29%; discharging;")
@@ -221,6 +246,7 @@ class Round(unittest.TestCase):
 class Serve(Round):
     test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
     test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
+    test_the_programs_of_a_release_the_installer_put_in_place = None
 
     def get(self, path):
         with socket.create_connection(self.server.server_address) as s:
