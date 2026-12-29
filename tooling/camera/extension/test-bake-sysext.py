@@ -84,6 +84,69 @@ def fixture(root):
     return capture, package, db, record
 
 
+def adhoc_fixture(root):
+    """A synthetic no-team approval capture and package (the ad-hoc prebuilt extension path)."""
+    capture, package = root / "adhoc-capture", root / "adhoc-package"
+    capture.mkdir(parents=True)
+    bundle = package / bake.ORIGIN.removeprefix("/Applications/")
+    (bundle / "Contents/MacOS").mkdir(parents=True)
+    info = {"CFBundleShortVersionString": "1.1", "CFBundleVersion": "2",
+            "CMIOExtension": {"CMIOExtensionMachServiceName": bake.EXT + ".service"}}
+    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    (bundle / "Contents/MacOS" / bake.EXT).write_bytes(b"synthetic ad-hoc executable")
+    old_hash = "a" * 40
+    old_id = "00000000-0000-4000-8000-000000000001"
+    old_path = bake.ROOT + "/" + old_id + "/" + bake.EXTNAME
+    db = {"version": 1, "developerMode": False, "extensionPolicies": [], "bootUUID": "old-test-boot", "extensions": [{
+        "uniqueID": old_id, "teamID": "", "identifier": bake.EXT,
+        "bundleVersion": {"CFBundleShortVersionString": "1.1", "CFBundleVersion": "1"},
+        "categories": ["com.apple.system_extension.cmio"], "originPath": bake.ORIGIN,
+        "container": {"bundlePath": bake.APP}, "stagedBundleURL": {"relative": "file://" + old_path + "/"},
+        "stagedCdhashes": {old_hash: {"cputype": 16777228, "cpusubtype": 0}}, "stagedCdhash": old_hash,
+        "state": "activated_enabled", "references": [{"appRef": "file:///.file/id=synthetic-old-volume/",
+                "teamID": "", "appIdentifier": bake.HOST}],
+        "additionalLaunchdPlistEntries": archive(bake.expected_extras(info, None))}]}
+    (capture / "sysext-db.xml").write_bytes(plistlib.dumps(db))
+    boot = "00000000-0000-4000-8000-000000000002"
+    lines = [boot, "CDHash=" + old_hash]
+    paths = {bake.ROOT: 0o755, bake.ROOT + "/.staging": 0o700, bake.ROOT + "/db.plist": 0o644,
+             bake.ROOT + "/" + old_id: 0o755, old_path: 0o755, old_path + "/Contents": 0o755,
+             old_path + "/Contents/MacOS": 0o755, old_path + "/Contents/Info.plist": 0o644,
+             old_path + "/Contents/MacOS/" + bake.EXT: 0o755}
+    for path, mode in paths.items():
+        lines.append(f"{path} | size=1 mode={mode:o} uid=0 gid=0 mtime=1")
+    for path in ("Contents/Info.plist", "Contents/MacOS/" + bake.EXT):
+        lines.append("0" * 64 + "  " + old_path + "/" + path)
+    lines.append("staged tree capture complete")
+    (capture / "sysext-staged-tree.txt").write_text("\n".join(lines))
+    for name, text in [("sysext-changed-files.txt", "post-approval changes capture complete"),
+                       ("sysext-marker.txt", "sysext marker ready"), ("sysext-before.txt", "SystemExtensions")]:
+        (capture / name).write_text((boot + "\n" if name != "sysext-before.txt" else "") + text)
+    record = {"executables": [{"identifier": bake.EXT, "team": None, "arch": "arm64", "cdhash": "b" * 40,
+                              "sha256": bake.digest((bundle / "Contents/MacOS" / bake.EXT).read_bytes())},
+                             {"identifier": bake.HOST, "team": None, "arch": "arm64", "cdhash": "c" * 40}]}
+    return capture, package, db, record
+
+
+def adhoc_test(root):
+    capture, package, db, record = adhoc_fixture(root)
+    prepared = bake.prepare(capture, package, record)
+    e = plistlib.loads(prepared["tree"][bake.ROOT + "/db.plist"][0])["extensions"][0]
+    assert e["stagedCdhash"] == record["executables"][0]["cdhash"]
+    assert list(e["stagedCdhashes"]) == [e["stagedCdhash"]]
+    assert e["teamID"] == "" and e["references"][0]["teamID"] == ""
+    bad = copy.deepcopy(db)
+    bad["extensions"][0]["teamID"] = "OTHERTEAM1"
+    (capture / "sysext-db.xml").write_bytes(plistlib.dumps(bad))
+    try:
+        bake.prepare(capture, package, record)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("accepted a team ID on an ad-hoc package")
+    print("PASS synthetic ad-hoc clone: no Team ID, Mach service without team prefix, staged CDHash, refusals")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--capture', type=Path)
@@ -172,6 +235,7 @@ def main():
             else:
                 raise AssertionError('accepted ' + label)
         print('PASS synthetic clone: sign/version rebasing, unchanged fields, deterministic output, modes, and malformed input refusals')
+        adhoc_test(root / 'adhoc')
 
 
 if __name__ == '__main__':

@@ -12,7 +12,10 @@ bytes, whatever folder the checkout is in. `mac-prebuilt.py status --in-repo` ch
 | `iig/` | our own `.iig` files; there are none today, so there is no such folder | |
 
 **The camera extension here cannot be installed as it is.** Its signature is ad hoc: no certificate, no team, and its group and Mach
-service have no team prefix. `sysextd` wants a developer's signature; the owner makes that package with `package-camera.py`.
+service have no team prefix. `package-camera.py --adhoc` wraps these exact bytes in `PianoCamera.app` and `PianoCameraCapture.app`,
+also ad hoc with no Team ID (with no `PIANO_CAMERA_TEAM`, plain `package-camera.py` does the same); `stage.py` trusts the host and
+extension CDHashes. `sysextd` accepts an ad-hoc extension when the ADT sets `CSR_ALLOW_UNTRUSTED_KEXTS` (`lp-sip0` bit 0; see
+`docs/drivers/camera.md`). A team-signed package is still what `PIANO_CAMERA_TEAM` and the owner's Apple Development identity make.
 
 ## What may not be here
 
@@ -29,5 +32,5 @@ service have no team prefix. `sysextd` wants a developer's signature; the owner 
 | --- | --- |
 | The kernel's `iig` outputs and the SDK headers | Apple's; packed once with `build-linux --pack` |
 | GPU userland: Metal bundle, Direct library | arm64e programs linked with Apple's frameworks, `codesign`, and a test on the Mac's GPU. Most of the code is Mesa's and the shader translator's, so it is not vendored; its shaders are here |
-| Camera package (`PianoCamera.app`, `PianoCameraCapture.app`) | a developer's signature with a team |
+| Camera package (`PianoCamera.app`, `PianoCameraCapture.app`) | the two apps compiled by `package-camera.py`; `--adhoc` needs no team, `PIANO_CAMERA_TEAM` signs with a developer's team |
 | Host tests that need Apple's frameworks | `tooling/pipeline/linux/mac-suites.sh` |

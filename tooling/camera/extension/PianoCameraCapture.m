@@ -204,6 +204,108 @@ static BOOL capture(AVCaptureDevice *device, int seconds, NSString *file)
 }
 @end
 
+// --frame [FILE]: one frame through the installed camera extension, then stop. Used by verify-adhoc.py (no magic here: it
+// asks for the camera's own native format at 30 fps and the same BGRA output as a capture; no file is written unless FILE is given).
+static BOOL captureFrame(AVCaptureDevice *device, NSString *file)
+{
+    if (!device) return NO;
+    AVCaptureDeviceFormat *native = nil;
+    for (AVCaptureDeviceFormat *format in device.formats) {
+        FourCharCode type = CMFormatDescriptionGetMediaSubType(format.formatDescription);
+        for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
+            if (!native && (type == kCVPixelFormatType_32BGRA || type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+                range.minFrameRate <= 30 && range.maxFrameRate >= 30) native = format;
+        }
+    }
+    NSError *error = nil;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+    AVCaptureSession *session = [AVCaptureSession new];
+    AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
+    output.alwaysDiscardsLateVideoFrames = YES;
+    output.videoSettings = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
+    FrameSink *sink = [FrameSink new];
+    sink.file = file;
+    dispatch_queue_t queue = dispatch_queue_create("com.unixnu.PianoCameraCapture.frame", DISPATCH_QUEUE_SERIAL);
+    [output setSampleBufferDelegate:sink queue:queue];
+    if (!native || !input || ![session canAddInput:input] || ![session canAddOutput:output]) {
+        printf("frame configuration failed for %s (%ld)\n", device.localizedName.UTF8String, (long)error.code);
+        return NO;
+    }
+    [session beginConfiguration];
+    [session addInput:input];
+    [session addOutput:output];
+    if (![device lockForConfiguration:&error]) {
+        [session commitConfiguration];
+        printf("frame format lock failed code=%ld\n", (long)error.code);
+        return NO;
+    }
+    device.activeFormat = native;
+    device.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+    device.activeVideoMaxFrameDuration = CMTimeMake(1, 30);
+    [device unlockForConfiguration];
+    [session commitConfiguration];
+    CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription);
+    printf("frame begin %s %dx%d duration=%.9f\n", device.localizedName.UTF8String, size.width, size.height,
+           CMTimeGetSeconds(device.activeVideoMinFrameDuration));
+    sink.expectedWidth = size.width;
+    sink.expectedHeight = size.height;
+    [session startRunning];
+    if (session.isRunning) {
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:10];
+        __block BOOL received = NO;
+        while (!received && [until timeIntervalSinceNow] > 0) {
+            dispatch_sync(queue, ^{ received = sink.frames > 0; });
+            if (!received) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+    }
+    [session stopRunning];
+    [output setSampleBufferDelegate:nil queue:NULL];
+    __block BOOL ok;
+    dispatch_sync(queue, ^{
+        ok = !sink.invalid && sink.frames >= 1 && (file ? sink.saved : YES);
+        printf("frame end %s frames=%lu invalid=%lu scene=%d png=%d result=%s\n",
+               device.localizedName.UTF8String, (unsigned long)sink.frames, (unsigned long)sink.invalid,
+               sink.scene, sink.saved, ok ? "PASS" : "FAIL");
+    });
+    return ok;
+}
+
+static int frameProbe(NSString *file)
+{
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    printf("frame client started uid=%u\n", geteuid());
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    printf("Camera authorization initial=%ld\n", (long)status);
+    if (status == AVAuthorizationStatusNotDetermined) {
+        __block BOOL answered = NO, granted = NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL value) {
+            dispatch_async(dispatch_get_main_queue(), ^{ granted = value; answered = YES; });
+        }];
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:100];
+        while (!answered && [until timeIntervalSinceNow] > 0)
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+        printf("Camera authorization answered=%d granted=%d\n", answered, granted);
+        if (!granted) { puts("FRAME CLIENT FAIL authorization"); return 1; }
+    } else if (status != AVAuthorizationStatusAuthorized) {
+        puts("FRAME CLIENT FAIL authorization");
+        return 1;
+    }
+    NSArray *types = @[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal];
+    NSArray *devices = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                        mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified].devices;
+    AVCaptureDevice *front = nil;
+    for (AVCaptureDevice *device in devices)
+        if ([device.uniqueID caseInsensitiveCompare:PIANO_FRONT_ID] == NSOrderedSame) front = device;
+    printf("frame device front=%s model=%s\n", front ? front.localizedName.UTF8String : "none",
+           front ? front.modelID.UTF8String : "none");
+    if (!front) { puts("FRAME CLIENT FAIL no front camera"); return 1; }
+    BOOL ok = captureFrame(front, file);
+    printf("FRAME CLIENT %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static void spin(NSTimeInterval seconds, BOOL (^done)(void))
 {
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -348,6 +450,10 @@ int main(int argc, const char **argv)
 {
     @autoreleasepool {
         if (geteuid() == 0) return 2;
+        if (argc >= 2 && !strcmp(argv[1], "--frame")) {
+            if (argc > 3) return 2;
+            return frameProbe(argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil);
+        }
         if (argc == 4 && !strcmp(argv[1], "--movie")) {
             int seconds = atoi(argv[3]);
             if (seconds < 2 || seconds > 60) return 2;

@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "input_digest": "5fd6b934ded05da551582c046b8565059b43283d8ec2b67d3157839541f66963",
+  "input_digest": "3209d825553054bd09b5bd53de0a560654aa750150eaf1909510418d51b81a23",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
@@ -87,11 +87,11 @@
         "tooling/camera/extension/CameraOutput.h": "fed9061407972707c084554eb08b517483c842e931b95480e229732be0c4b3d9",
         "tooling/camera/extension/Devices.h": "c20319e5e86e9ee51579514c07617dca51daabd6c899dd2da5a2ddbe9ea4a878",
         "tooling/camera/extension/PianoCameraApp.m": "d7092d005fdfa1cab63a4a5bddaf25fae60bf177ddc2d718c18d31884e82dd57",
-        "tooling/camera/extension/PianoCameraCapture.m": "14d62b97b8009cd177ed06c7995108f4ca69e629a8e211bc82d095b8c9c31e0b",
+        "tooling/camera/extension/PianoCameraCapture.m": "2f2553b7a2cc672ffb06b54730611d2240c819e58a95b3ac3a335dd1c5823a6c",
         "tooling/camera/extension/PianoCameraExtension.m": "c96ef1347641d33ca6c61561350deabcfef20500ceb2e5a7309cda214e2c58f1",
         "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
         "tooling/camera/extension/PianoPreview.m": "93b5f91488f78d63d793d86e7f7899e5534a8f385c14f1430697535244e89893",
-        "tooling/camera/extension/package-camera.py": "90083bf8c4077ecaeeed45187690eaaf5405184bfc5e0642be43c8ffbefae167"
+        "tooling/camera/extension/package-camera.py": "d81d73bb34130a85e961d9a76471a01be9cff33e3209d603202666c0c2bd5197"
       }
     },
     "iig": {

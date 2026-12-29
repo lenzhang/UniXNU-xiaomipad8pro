@@ -113,18 +113,29 @@ def unarchive(data):
     return resolve(top['root'])
 
 
-def expected_extras(info):
+_UNSET = object()
+
+
+def expected_extras(info, team=_UNSET):
     require(isinstance(info, dict) and isinstance(info.get('CMIOExtension'), dict), 'missing signed CMIO metadata')
+    if team is _UNSET:
+        team = team_id()
     service = info['CMIOExtension'].get('CMIOExtensionMachServiceName')
-    require(service == team_id() + '.' + EXT + '.service', 'signed Mach service differs')
+    expected = (team + '.' if team else '') + EXT + '.service'
+    require(service == expected, 'signed Mach service differs')
     return {'LaunchEvents': {'com.apple.cmio.registerassistantservice.system-extensions.matching': {
                 EXT: {'CMIOExtensionBundleIdentifier': EXT}}},
             'ProcessType': 'Interactive', 'MachServices': {service: True}}
 
 
-def load_capture(folder):
+def load_capture(folder, team=_UNSET):
     """Every key is retained; unfamiliar schema or incomplete capture fails closed."""
-    team = team_id()
+    if team is _UNSET:
+        team = team_id()
+    def same_team(value):
+        if team is None:
+            return value in ('', None)
+        return value == team
     folder = Path(folder)
     evidence = {}
     captured = {}
@@ -147,7 +158,7 @@ def load_capture(folder):
     required = {'uniqueID', 'teamID', 'identifier', 'bundleVersion', 'categories', 'originPath', 'state',
                 'references', 'stagedBundleURL', 'additionalLaunchdPlistEntries'}
     require(required <= set(e), 'incomplete extension record')
-    require(e['teamID'] == team and e['identifier'] == EXT and e['state'] == 'activated_enabled', 'capture is not approved B-TC')
+    require(same_team(e['teamID']) and e['identifier'] == EXT and e['state'] == 'activated_enabled', 'capture is not approved B-TC')
     require(e['categories'] == ['com.apple.system_extension.cmio'], 'unexpected category')
     require(e['originPath'] == ORIGIN, 'origin path differs')
     version = e['bundleVersion']
@@ -164,7 +175,7 @@ def load_capture(folder):
     ref = refs[0]
     require(isinstance(ref, dict) and set(ref) <= {'appRef', 'teamID', 'appIdentifier'} and
             {'teamID', 'appIdentifier'} <= set(ref), 'invalid reference fields')
-    require(ref['teamID'] == team and ref['appIdentifier'] == HOST, 'reference identity differs')
+    require(same_team(ref['teamID']) and ref['appIdentifier'] == HOST, 'reference identity differs')
     require('appRef' not in ref or isinstance(ref['appRef'], str) and ref['appRef'].startswith('file:///'), 'unknown app reference')
     require(isinstance(e['uniqueID'], str), 'invalid staged UUID')
     try:
@@ -234,16 +245,20 @@ def differences(before, after, path=''):
 
 
 def prepare(folder, package, package_record):
-    team = team_id()
-    db, old_path, metadata, sums, evidence = load_capture(folder)
+    db, old_path, metadata, sums, evidence = None, None, None, None, None
+    binaries = {e['identifier']: e for e in package_record['executables']}
+    teams = {binaries[EXT].get('team'), binaries[HOST].get('team')}
+    require(len(teams) == 1, 'final package signer differs')
+    team = next(iter(teams))
+    if team is not None:
+        require(team == team_id(), 'final package signer differs')
+    db, old_path, metadata, sums, evidence = load_capture(folder, team)
     bundle = Path(package) / ORIGIN.removeprefix('/Applications/')
     info = read_plist((bundle / 'Contents/Info.plist').read_bytes(), 'signed Info.plist')
-    extras = expected_extras(info)
+    extras = expected_extras(info, team)
     require(info.get('CFBundleExecutable', EXT) == EXT, 'unexpected signed executable name')
     version_keys = ('CFBundleShortVersionString', 'CFBundleVersion')
     require(all(isinstance(info.get(key), str) and info[key] for key in version_keys), 'invalid signed bundle version')
-    binaries = {e['identifier']: e for e in package_record['executables']}
-    require(binaries[EXT]['team'] == team and binaries[HOST]['team'] == team, 'final package signer differs')
     require(binaries[EXT]['arch'] == 'arm64', 'final extension architecture differs')
     cdhash = binaries[EXT]['cdhash']
     require(HEX.fullmatch(cdhash), 'invalid final CDHash')

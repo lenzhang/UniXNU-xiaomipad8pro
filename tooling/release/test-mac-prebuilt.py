@@ -69,9 +69,14 @@ elif 'metallib' in args:
 elif 'clang' in args:
     der = b'der'
     slot = (0xfade7172).to_bytes(4, 'big') + (8 + len(der)).to_bytes(4, 'big') + der
-    total = 20 + len(slot)
+    # A SHA-256 CodeDirectory stub: hash type 2 at byte 37, so package-camera.py reads its CDHash from the bytes.
+    code_directory = ((0xfade0c02).to_bytes(4, 'big') + (44).to_bytes(4, 'big') + b'\\0' * 29
+                      + bytes([2]) + b'\\0' * 6)
+    total = 20 + 8 + len(code_directory) + len(slot)
     superblob = ((0xfade0cc0).to_bytes(4, 'big') + total.to_bytes(4, 'big')
-                 + (1).to_bytes(4, 'big') + (7).to_bytes(4, 'big') + (20).to_bytes(4, 'big') + slot)
+                 + (2).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + (28).to_bytes(4, 'big')
+                 + (7).to_bytes(4, 'big') + (28 + len(code_directory)).to_bytes(4, 'big')
+                 + code_directory + slot)
     header = (b'\\xcf\\xfa\\xed\\xfe' + (0x0100000c).to_bytes(4, 'little') + b'\\0' * 4
               + (2).to_bytes(4, 'little') + (1).to_bytes(4, 'little') + (16).to_bytes(4, 'little')
               + b'\\0' * 8)
@@ -132,13 +137,18 @@ if '--verify' in args:
     sys.exit(0)
 if '-dvvv' in args:
     sys.stderr.write('Identifier=' + ident(args[-1]) + '\\nTeamIdentifier=@TEAM@\\n'
-                     + 'CDHash=' + 'a' * 40 + '\\nFormat=app bundle\\nHash type=sha256\\n')
+                     + 'CDHash=' + @CDHASH@ + '\\nFormat=app bundle\\nHash type=sha256\\n')
     sys.exit(0)
 if '-d' in args and '--entitlements' in args:
     sys.stdout.buffer.write(plistlib.dumps(ENTS[ident(args[-1])]))
     sys.exit(0)
 sys.exit(0)
 '''
+
+
+CODE_DIRECTORY = ((0xfade0c02).to_bytes(4, 'big') + (44).to_bytes(4, 'big') + b'\0' * 29
+                  + bytes([2]) + b'\0' * 6)
+TEST_CDHASH = repr(hashlib.sha256(CODE_DIRECTORY).hexdigest()[:40])
 
 
 def sha_file(path):
@@ -153,7 +163,7 @@ def make_stubs(root):
         'llvm-as': LLVM_AS_STUB,
         'security': SECURITY_STUB.replace('@HASH@', CERT_SHA1),
         'openssl': OPENSSL_STUB.replace('@DER@', repr(CERT_DER)).replace('@TEAM@', TEAM),
-        'codesign': CODESIGN_STUB.replace('@ENTS@', repr(ENTITLEMENTS)).replace('@TEAM@', TEAM),
+        'codesign': CODESIGN_STUB.replace('@ENTS@', repr(ENTITLEMENTS)).replace('@TEAM@', TEAM).replace('@CDHASH@', TEST_CDHASH),
     }
     for name, text in texts.items():
         path = binary / name

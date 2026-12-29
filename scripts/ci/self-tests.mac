@@ -25,6 +25,7 @@ tooling/benchmarks/test-oryon-tlb-lat-probe.py  # clang -arch arm64, runs the re
 tooling/camera/diagnostic/test-diagnostic-host.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/camera/extension/tests/run-app-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/camera/extension/tests/run-camera-provider-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/camera/extension/tests/test_package_camera.py  # Apple's toolchain (xcrun, arm64 Mach-O); build/stage ad-hoc package
 tooling/camera/extension/tests/run-default-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/camera/negotiate/run-neg-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/camera/tests/run-live-isp-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
