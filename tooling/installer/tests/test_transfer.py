@@ -595,5 +595,181 @@ class Preflight(unittest.TestCase):
             transfer.preflight()
 
 
+class ChinaMirrorAndUsbOffline(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        sleep = mock.patch.object(apple_aea, 'time', mock.Mock())
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        self.content = b'verified-prebuilt-archive-' * 2048
+        self.sha256 = hashlib.sha256(self.content).hexdigest()
+        env_patch = mock.patch.dict(os.environ, {k: '' for k in transfer.PROXY_ENVS}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for k in transfer.PROXY_ENVS:
+            os.environ.pop(k, None)
+
+    @staticmethod
+    def _reply(data, start=0, status=206):
+        end = len(data) - 1
+        resp = Response(data, start, end, len(data))
+        resp.status = status
+        return resp
+
+    def test_zero_proxy_github_falls_back_to_mirrors_and_rejects_corrupt_mirror_bytes(self):
+        seen = []
+        timeouts = []
+        corrupt = b'tampered-by-bad-mirror!' * 2048
+
+        def fake_urlopen(request, timeout=120):
+            url = request.full_url
+            seen.append(url)
+            timeouts.append(timeout)
+            asked = request.headers.get('Range') or request.headers.get('range') or 'bytes=0-1000000'
+            start = int(asked.removeprefix('bytes=').split('-')[0])
+            if url.startswith('https://github.com/'):
+                raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
+            if url.startswith('https://ghfast.top/'):
+                return self._reply(corrupt, start=start)
+            if url.startswith('https://gh-proxy.com/'):
+                return self._reply(self.content, start=start)
+            raise AssertionError(f'unexpected URL {url}')
+
+        progress = transfer.Progress(None, 'download', len(self.content))
+        dest = self.dir / 'piano-prebuilt-kernel.tar.zst'
+        url = 'https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.1.0/piano-prebuilt-kernel.tar.zst'
+        with mock.patch.object(urllib.request, 'urlopen', fake_urlopen):
+            out = transfer.get(url, dest, progress, self.sha256)
+        self.assertEqual(out.read_bytes(), self.content)
+        self.assertEqual(progress.done, len(self.content))
+        # Direct GitHub probed fast (2 tries at PROBE_TIMEOUT=15s), first mirror rejected on SHA-256 mismatch, second mirror succeeded.
+        self.assertEqual([u.split('/https://')[0] for u in seen],
+                         [url, url, 'https://ghfast.top', 'https://gh-proxy.com'])
+        self.assertEqual(timeouts[:2], [transfer.PROBE_TIMEOUT, transfer.PROBE_TIMEOUT])
+
+        # If every mirror serves corrupt bytes, SHA-256 check strictly rejects and leaves no destination file.
+        dest2 = self.dir / 'corrupt-all.tar.zst'
+        with mock.patch.object(urllib.request, 'urlopen', lambda req, timeout=120: self._reply(corrupt)), \
+                self.assertRaisesRegex(ValueError, 'SHA-256 .*, expected'):
+            transfer.get('https://raw.githubusercontent.com/org/repo/main/blob.bin', dest2,
+                         transfer.Progress(None, 'download', len(corrupt)), self.sha256)
+        self.assertFalse(dest2.exists())
+        self.assertFalse(dest2.with_name(dest2.name + '.part').exists())
+
+    def test_mirrors_disabled_with_proxy_or_without_sha256_or_on_404_or_interrupt(self):
+        url = 'https://github.com/org/repo/releases/download/v1.1.0/piano-prebuilt-setup.tar.zst'
+        # 1) Proxy configured -> only direct URL via user's proxy.
+        with mock.patch.dict(os.environ, {'https_proxy': 'http://127.0.0.1:7890'}):
+            self.assertEqual(transfer.mirror_urls(url, allow_mirrors=True), [url])
+        # 2) Unpinned download (no sha256) -> never routed through third-party mirrors.
+        self.assertEqual(transfer.mirror_urls(url, allow_mirrors=False), [url])
+        # 3) Direct 404 Not Found -> fails immediately without asking mirrors.
+        asked = []
+
+        def not_found(req, timeout=120):
+            asked.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 404, 'Not Found', {}, None)
+
+        with mock.patch.object(urllib.request, 'urlopen', not_found), self.assertRaisesRegex(OSError, 'Not Found'):
+            transfer.get(url, self.dir / 'missing.tar.zst', transfer.Progress(None, 'download', 100), self.sha256)
+        self.assertEqual(asked, [url])
+
+        # 4) User cancel (InterruptedError) stops immediately without trying mirrors.
+        asked.clear()
+        with mock.patch.object(urllib.request, 'urlopen', lambda req, timeout=120: (asked.append(req.full_url), self._reply(self.content))[1]), \
+                self.assertRaises(InterruptedError):
+            transfer.get(url, self.dir / 'cancel.tar.zst', transfer.Progress(lambda *a: False, 'download', len(self.content)), self.sha256)
+        self.assertEqual(asked, [url])
+
+    def test_usb_offline_cache_excludes_internal_ufs_mounts_ro_and_verifies_sha256(self):
+        sysfs = self.dir / 'sys_block'
+        dev_dir = self.dir / 'dev'
+        usb_store = self.dir / 'usb_fs'
+        devices_root = self.dir / 'devices'
+        sysfs.mkdir()
+        dev_dir.mkdir()
+        (usb_store / 'old-release').mkdir(parents=True)
+        (usb_store / 'v1.1.0').mkdir(parents=True)
+
+        # Internal UFS LUN 0 ($DISK -> sda, sda1) and LUN 4 (sde under ufshc) MUST be excluded; USB stick sdg -> sdg1 included.
+        ufs_lun0 = devices_root / 'platform/soc@0/1d84000.ufshc/host0/block/sda'
+        ufs_lun4 = devices_root / 'platform/soc@0/1d84000.ufshc/host0/block/sde'
+        usb_disk = devices_root / 'platform/soc@0/a600000.usb/usb1/1-1/block/sdg'
+        for path in (ufs_lun0 / 'sda1', ufs_lun4, usb_disk / 'sdg1'):
+            path.mkdir(parents=True)
+            (path / 'size').write_text('204800\n')
+        (ufs_lun0 / 'size').write_text('124552192\n')
+        (usb_disk / 'size').write_text('62914560\n')
+
+        (sysfs / 'sda').symlink_to(ufs_lun0)
+        (sysfs / 'sda1').symlink_to(ufs_lun0 / 'sda1')
+        (sysfs / 'sde').symlink_to(ufs_lun4)
+        (sysfs / 'sdg').symlink_to(usb_disk)
+        (sysfs / 'sdg1').symlink_to(usb_disk / 'sdg1')
+        for name in ('sda', 'sda1', 'sde', 'sdg', 'sdg1'):
+            (dev_dir / name).write_bytes(b'')
+        internal_link = self.dir / 'internal'
+        internal_link.symlink_to(dev_dir / 'sda')
+
+        name = 'piano-prebuilt-kernel.tar.zst'
+        wrong_bytes = b'old-release-kernel-archive'
+        (usb_store / 'old-release' / name).write_bytes(wrong_bytes)
+        (usb_store / 'old-release' / 'PREBUILT-SHA256SUMS').write_text(
+            f'{hashlib.sha256(wrong_bytes).hexdigest()}  {name}\n')
+        (usb_store / 'v1.1.0' / name).write_bytes(self.content)
+        (usb_store / 'v1.1.0' / 'PREBUILT-SHA256SUMS').write_text(f'{self.sha256}  {name}\n')
+
+        mounts, unmounts = [], []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == 'mount':
+                self.assertIn('ro', cmd[2])
+                dev, target = cmd[-2], Path(cmd[-1])
+                mounts.append(dev)
+                for child in usb_store.iterdir():
+                    (target / child.name).symlink_to(child)
+                return types.SimpleNamespace(returncode=0)
+            if cmd[0] == 'umount':
+                target = Path(cmd[1])
+                unmounts.append(str(target))
+                for child in list(target.iterdir()):
+                    child.unlink()
+                return types.SimpleNamespace(returncode=0)
+            raise AssertionError(f'unexpected subprocess {cmd}')
+
+        sums = self.dir / 'prebuilt.sha256'
+        sums.write_text(f'{self.sha256}  {name}\n')
+        cache = self.dir / 'cache'
+        progress = transfer.started(None, [], 'https://github.com/org/repo/releases/download/v1.1.0', [name])
+        with mock.patch.dict(os.environ, {'DISK': str(internal_link)}), \
+                mock.patch.multiple(transfer, USB_SYSFS=sysfs, USB_DEV=dev_dir), \
+                mock.patch.object(transfer.subprocess, 'run', fake_run), \
+                mock.patch.object(urllib.request, 'urlopen', side_effect=AssertionError('should not use Wi-Fi when USB matches')):
+            transfer.prebuilt('https://github.com/org/repo/releases/download/v1.1.0', sums, cache, [name], progress)
+
+        self.assertEqual(mounts, [str(dev_dir / 'sdg1')])
+        self.assertEqual(len(unmounts), 1)
+        self.assertFalse(Path(unmounts[0]).exists())
+        self.assertEqual((cache / name).read_bytes(), self.content)
+        self.assertEqual(progress.done, len(self.content))
+
+        # When USB only holds a file with the wrong SHA-256, it is skipped and download falls back to network cleanly.
+        (usb_store / 'v1.1.0' / name).write_bytes(b'corrupted-usb-copy')
+        (usb_store / 'v1.1.0' / 'PREBUILT-SHA256SUMS').unlink()
+        (cache / name).unlink()
+        net_calls = []
+        with mock.patch.dict(os.environ, {'DISK': str(internal_link)}), \
+                mock.patch.multiple(transfer, USB_SYSFS=sysfs, USB_DEV=dev_dir), \
+                mock.patch.object(transfer.subprocess, 'run', fake_run), \
+                mock.patch.object(urllib.request, 'urlopen',
+                                  lambda req, timeout=120: (net_calls.append(req.full_url), self._reply(self.content))[1]):
+            transfer.prebuilt('https://github.com/org/repo/releases/download/v1.1.0', sums, cache, [name],
+                              transfer.Progress(None, 'download', len(self.content)))
+        self.assertEqual(len(net_calls), 1)
+        self.assertEqual((cache / name).read_bytes(), self.content)
+
+
 if __name__ == '__main__':
     unittest.main()

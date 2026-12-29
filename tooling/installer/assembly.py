@@ -440,25 +440,26 @@ def update(esp, installed, downloads, release):
     caches = [members[name] for name in TRUST_CACHES] if system else []
     fetched = transfer.started(release.progress, [kernelcache, *caches], release.source, release.names, release.archive_sizes)
     cache, work = downloads / 'prebuilt', downloads / 'work'
-    if system:   # first: nothing else is of use when it is another macOS
-        apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
-        system.trust(apple, ())
-    transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
-    release.status('apple')
-    archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
-    output = unpacked(release, cache, work)
-    if system:
-        # Its Data store is bound to this seed.
-        result = boot_tree(release, output, work, None, esp / installed / menu_config.SEED, (), apple, archive,
-                           adopted=system)
-        shutil.rmtree(work)
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        if system:   # first: nothing else is of use when it is another macOS
+            apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
+            system.trust(apple, ())
+        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        release.status('apple')
+        archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
+        output = unpacked(release, cache, work)
+        if system:
+            # Its Data store is bound to this seed.
+            return boot_tree(release, output, work, None, esp / installed / menu_config.SEED, (), apple, archive,
+                             adopted=system)
+        record = json.loads((esp / SCAN / 'disk.json').read_text())
+        roots = json.loads((esp / SCAN / 'root-inventory.json').read_text())['records']
+        seed = work / 'seed.img'
+        system_disk.empty_seed(seed, record['store']['pages'] * PAGE)
+        result = boot_tree(release, output, work, record, seed, roots, (esp / SCAN / 'apple.trustcache').read_bytes(), archive,
+                           program_records(esp, installed))
+        shutil.rmtree(result['esp'] / SCAN)   # the system stays, and so does what was recorded of it
         return result
-    record = json.loads((esp / SCAN / 'disk.json').read_text())
-    roots = json.loads((esp / SCAN / 'root-inventory.json').read_text())['records']
-    seed = work / 'seed.img'
-    system_disk.empty_seed(seed, record['store']['pages'] * PAGE)
-    result = boot_tree(release, output, work, record, seed, roots, (esp / SCAN / 'apple.trustcache').read_bytes(), archive,
-                       program_records(esp, installed))
-    shutil.rmtree(result['esp'] / SCAN)   # the system stays, and so does what was recorded of it
-    shutil.rmtree(work)
-    return result
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

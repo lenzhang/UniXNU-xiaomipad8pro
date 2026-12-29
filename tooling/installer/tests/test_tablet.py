@@ -546,6 +546,69 @@ class Transactions(Case):
             self.app(t2, 'restore-android').run()
         self.assertEqual((t2.log, t2.parts, t2.boot('boot_a')), ([], before2, before_boot))
 
+    def test_owned_tmpfs_work_dir_and_update_downloads_are_cleaned_up(self):
+        t = self.installed('android-macos')
+        release = Release(t, **NEW)
+        shell = tablet_files.Shell(t)
+        fb = tablet_files.Fastboot(shell, tablet.CFG['disk'])
+        with mock.patch.object(tablet.macos_release, 'release', lambda: release.macos):
+            # 1) Owned tmpfs work dir in /run/piano-installer-* is removed even when a transaction fails.
+            bad = tablet.TabletInstaller('update', shell=shell, fastboot=fb, work=None, assembly=release.module())
+            owned_bad = bad.work
+            self.assertTrue(owned_bad.is_dir() and owned_bad.name.startswith('piano-installer-'))
+            t.power(10, False)
+            with self.assertRaisesRegex(ValueError, 'Battery'):
+                bad.run()
+            self.assertFalse(owned_bad.exists())
+            t.power(80, True)
+
+            # 2) Same-macOS update stages downloads in /run/piano/update-downloads and cleans both owned work and cache on finish.
+            good = tablet.TabletInstaller('update', shell=shell, fastboot=fb, work=None, assembly=release.module())
+            owned_good = good.work
+            (t.root / 'run/piano/update-downloads').mkdir(parents=True, exist_ok=True)
+            (t.root / 'run/piano/update-downloads/stale.part').write_bytes(b'cached')
+            good.run()
+            self.assertFalse(owned_good.exists())
+            self.assertFalse((t.root / 'run/piano/update-downloads').exists())
+            self.check(t, 'android-macos', '0.3.0')
+
+    def test_resumed_reinstall_keeps_its_own_saved_menu_without_stale_leak(self):
+        t = self.installed('android-linux-macos')
+        esp_dir = t.data('esp')
+        (esp_dir / 'EFI/UniXNU/Ubuntu').mkdir(parents=True)
+        (esp_dir / 'EFI/UniXNU/Ubuntu/Image').write_bytes(b'linux')
+        custom_entry = '[[entry]]\nid = "ubuntu"\ntitle = "Ubuntu"\ntype = "linux"\npath = "Ubuntu/Image"\n'
+        menu_path = esp_dir / tablet.MENU
+        menu_path.write_text(menu_config.set_default_system(menu_path.read_text() + custom_entry, 'android'))
+
+        # 1) Cut reinstall-macos before write_esp_files completes: resume restores its saved menu (default='android' + ubuntu entry)
+        #    even if live unixnu.toml was altered or lost before resume.
+        first = self.app(t, 'reinstall-macos')
+        first.write_esp_files = lambda table: (_ for _ in ()).throw(Stop('before-esp-files'))
+        with self.assertRaises(Stop):
+            first.run()
+        self.assertIn(tablet.SAVED + '/kept/unixnu.toml', t.files())
+        menu_path.unlink()
+        self.app(t, 'reinstall-macos').run()
+        esp = self.check(t, 'android-linux-macos')
+        resumed_menu = esp[tablet.MENU].decode()
+        self.assertIn('id = "ubuntu"', resumed_menu)
+        self.assertEqual(menu_config.tomllib.loads(resumed_menu)['boot']['default'], 'android')
+        self.assertFalse([k for k in esp if k.startswith(tablet.SAVED)])
+
+        # 2) A subsequent interrupted reinstall must overwrite stale SAVED/kept/unixnu.toml instead of inheriting an older default.
+        (esp_dir / tablet.SAVED / 'kept').mkdir(parents=True, exist_ok=True)
+        (esp_dir / tablet.SAVED / 'kept/unixnu.toml').write_text(resumed_menu)
+        menu_path.write_text(menu_config.set_default_system(resumed_menu.replace(custom_entry, ''), 'macos'))
+        second = self.app(t, 'reinstall-macos')
+        second.write_esp_files = lambda table: (_ for _ in ()).throw(Stop('before-esp-files-2'))
+        with self.assertRaises(Stop):
+            second.run()
+        self.app(t, 'reinstall-macos').run()
+        esp2 = self.check(t, 'android-linux-macos')
+        self.assertNotIn('id = "ubuntu"', esp2[tablet.MENU].decode())
+        self.assertEqual(menu_config.tomllib.loads(esp2[tablet.MENU].decode())['boot']['default'], 'macos')
+
 
 if __name__ == '__main__':
     unittest.main()

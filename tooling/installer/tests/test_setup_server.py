@@ -617,6 +617,69 @@ class Protocol(Case):
         server.esp = server.probe.read_esp()
         self.assertEqual(server.download_bytes(), size + tablet.board.BOOT_BYTES)
 
+    def test_the_network_can_be_changed_after_a_failed_check_and_probe_cleans_up(self):
+        t = self.installed()
+        net = self.folder / 'piano-net'
+        net.write_text('#!/bin/sh\ncase "$1" in\nscan) echo \'{"ssid":"home","signal":3,"secure":true}\';;\n'
+                       'status) echo \'{"state":"COMPLETED","ip":"192.0.2.2"}\';;\nconnect) exit 0;;\nesac\n')
+        net.chmod(0o755)
+        release = Release(t)
+        shell = Shell(t)
+        fb = Fastboot(shell, tablet.CFG['disk'])
+        sent = []
+        with mock.patch.object(tablet.macos_release, 'release', lambda: release.macos):
+            server = setup.Server(sent.append, installer=tablet.TabletInstaller, net=str(net),
+                                  release=dict(version='0.2.0', macos=release.macos),
+                                  installer_options=dict(shell=shell, fastboot=fb, assembly=release.module()),
+                                  reboot=lambda a: None, mark=lambda: None)
+            server.start()
+            first_probe_work = server.probe.work
+            self.assertTrue(first_probe_work.is_dir())
+            server.start()
+            self.assertFalse(first_probe_work.exists())
+            self.addCleanup(server.probe.cleanup)
+
+            # 1) First update check fails (e.g. GitHub blocked without proxy).
+            done = threading.Event()
+            attempts = []
+
+            def flaky_latest():
+                attempts.append(os.environ.get('https_proxy', ''))
+                try:
+                    if len(attempts) == 1:
+                        raise OSError('Network unreachable')
+                    return dict(version='1.1.0', tag='v1.1.0',
+                                sums_url='https://example.invalid/PREBUILT-SHA256SUMS',
+                                image_url='https://example.invalid/installer.img')
+                finally:
+                    done.set()
+
+            server.latest_release = flaky_latest
+            self.act(server, dict(action='check_update'))
+            self.assertTrue(done.wait(5))
+            for _ in range(200):
+                if server.checking is None:
+                    break
+                time.sleep(0.01)
+            err_welcome = self.check(sent[-1])
+            self.assertEqual((err_welcome['screen'], err_welcome['update_check']['state']), ('welcome', 'error'))
+
+            # 2) User taps "Change network or proxy" from that failed update check screen, sets proxy, and check reruns into confirm!
+            done.clear()
+            self.act(server, dict(action='change_network'))
+            self.assertEqual(self.check(sent[-1])['screen'], 'wifi')
+            with mock.patch.dict(os.environ), mock.patch('socket.create_connection'):
+                self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy='192.0.2.10:7890'))
+                self.assertTrue(done.wait(5))
+                for _ in range(200):
+                    if server.checking is None:
+                        break
+                    time.sleep(0.01)
+            self.assertEqual(attempts, ['', 'http://192.0.2.10:7890'])
+            confirm = self.check(sent[-1])
+            self.assertEqual((confirm['screen'], confirm['mode'], confirm['target_version']),
+                             ('confirm', 'update-installer', '1.1.0'))
+
 
 if __name__ == '__main__':
     import unittest

@@ -127,6 +127,9 @@ class Server(tablet.Events, Network):
             return
         with contextlib.redirect_stdout(self.log):
             try:
+                if self.probe:
+                    self.probe.cleanup()
+                    self.probe = None
                 self.probe = self.make('install', **self.options)
                 self.probe.connect()
                 self.esp = self.probe.read_esp()
@@ -318,9 +321,6 @@ class Server(tablet.Events, Network):
                 if self.target_release:
                     options['target_release'] = self.target_release
                 self.installer = self.make(self.mode, **options)
-                if self.mode == 'update' and not self.change:
-                    # Same-system downloads live in RAM. Keep only that directory across attempts, never identity or account files.
-                    self.installer.download_dir = self.probe.download_dir
                 self.installer.run()
             self.flush_log()
         except InterruptedError as error:

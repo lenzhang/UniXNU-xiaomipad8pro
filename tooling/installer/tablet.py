@@ -57,6 +57,7 @@ MENU = menu_config.MENU
 SCAN = 'EFI/UniXNU/scan'
 UPDATES = 'piano-update'   # on Shared: what macOS's side of an update reads (tooling/update/piano-update.sh)
 ESP_MOUNT, SHARED_MOUNT = '/run/setup-esp', '/run/setup-shared'
+UPDATE_DOWNLOADS = '/run/piano/update-downloads'
 HOOK_TOOL = Path(__file__).resolve().with_name('boot-hook.py')
 ASSEMBLY = Path(__file__).resolve().with_name('assembly.py')
 INSTALLER_MARK = b'piano.installer=1'   # on the installation environment's kernel command line
@@ -145,10 +146,26 @@ class TabletInstaller(Environment):
         self.state = {}
         self.resumed = False
         self.esp_checked = False
-        self.args = argparse.Namespace(serial=self.fb.variable('serialno'), layout=layout, sizes=dict(sizes or {}), android_backup=None)
-        self.work = Path(work or tempfile.mkdtemp(prefix='piano-installer-', dir='/run'))
-        self.work.mkdir(parents=True, exist_ok=True)
-        self.download_dir = self.work / 'downloads'
+        serial = self.fb.variable('serialno')
+        self._own_work = work is None
+        if work is None:
+            run_dir = self.channel.path('/run')
+            run_dir.mkdir(parents=True, exist_ok=True)
+            self.work = Path(tempfile.mkdtemp(prefix='piano-installer-', dir=run_dir))
+        else:
+            self.work = Path(work)
+        try:
+            self.args = argparse.Namespace(serial=serial, layout=layout, sizes=dict(sizes or {}), android_backup=None)
+            self.work.mkdir(parents=True, exist_ok=True)
+            self.download_dir = self.work / 'downloads'
+        except Exception:
+            if self._own_work:
+                shutil.rmtree(self.work, ignore_errors=True)
+            raise
+
+    def cleanup(self):
+        if self._own_work:
+            shutil.rmtree(self.work, ignore_errors=True)
 
     # What the tablet holds now.
 
@@ -415,10 +432,26 @@ class TabletInstaller(Environment):
         need(digest(target) == want, f'{rel} reads back differently')
 
     def put_bytes(self, root, rel, data):
-        source = self.work / 'staged'
-        source.write_bytes(data)
-        self.put(root, rel, source)
-        source.unlink()
+        if self.work.is_dir():
+            source = self.work / 'staged'
+            source.write_bytes(data)
+            try:
+                self.put(root, rel, source)
+            finally:
+                source.unlink(missing_ok=True)
+            return
+        target = root / rel
+        want = hashlib.sha256(data).hexdigest()
+        if target.is_file() and digest(target) == want:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(target.name + '.NEW')
+        with staged.open('wb') as dst:
+            dst.write(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+        staged.replace(target)
+        need(digest(target) == want, f'{rel} reads back differently')
 
     def put_state(self, root):
         self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
@@ -428,15 +461,26 @@ class TabletInstaller(Environment):
             with self.esp(write=True) as root:
                 self.put_state(root)
 
-    def saved_work(self, root):
-        """Put what this installation keeps in RAM-only work beside its state, or back into work when resuming."""
+    def save_work(self, root):
+        """Save this installation's RAM-only inputs on the ESP before publishing a new state; remove stale files from an
+        earlier reinstall so a previous boot default never leaks into a later resume."""
         for rel in SAVED_FILES:
-            here, there = self.work / rel, root / SAVED / rel
-            if here.is_file() and not there.is_file():
-                self.put(root, f'{SAVED}/{rel}', here)
-            elif there.is_file() and not here.is_file():
+            source = self.work / rel
+            if source.is_file():
+                self.put(root, f'{SAVED}/{rel}', source)
+            else:
+                (root / SAVED / rel).unlink(missing_ok=True)
+
+    def restore_work(self, root):
+        """Restore RAM-only inputs saved on the ESP when continuing an interrupted installation."""
+        if not self.resumed:
+            return
+        for rel in SAVED_FILES:
+            saved = root / SAVED / rel
+            here = self.work / rel
+            if saved.is_file() and not here.is_file():
                 here.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(there, here)
+                shutil.copyfile(saved, here)
 
     # The backup of the original Android.
 
@@ -682,8 +726,13 @@ class TabletInstaller(Environment):
         return path
 
     def downloads(self):
-        self.download_dir.mkdir(exist_ok=True)
+        self.download_dir.mkdir(parents=True, exist_ok=True)
         return self.download_dir
+
+    def update_downloads(self):
+        cache = self.path(UPDATE_DOWNLOADS)
+        cache.mkdir(parents=True, exist_ok=True)
+        return cache
 
     def window(self, table=None):
         part = (table or self.table).part(MACOS_NAME)
@@ -912,7 +961,7 @@ class TabletInstaller(Environment):
             (root / DIR).mkdir(parents=True, exist_ok=True)
             if not self.resumed:   # what an installation given up kept is not this one's
                 shutil.rmtree(root / SAVED, ignore_errors=True)
-            self.saved_work(root)
+                self.save_work(root)
             self.esp_backup(root)
             self.state['esp'] = True
             self.put_state(root)
@@ -929,8 +978,9 @@ class TabletInstaller(Environment):
         self.fb.flash(NVRAM_NAME, image)
 
     def assemble(self, table, keep):
-        with self.esp(table=table) as root:
-            self.saved_work(root)
+        if self.resumed:
+            with self.esp(table=table) as root:
+                self.restore_work(root)
         kept, shipped = self.work / 'kept/unixnu.toml', ''
         text = kept.read_text() if kept.is_file() else menu_config.generate(LAYOUT_SYSTEMS[self.args.layout])
         if kept.is_file():
@@ -952,7 +1002,7 @@ class TabletInstaller(Environment):
         if table.has(SHARED_NAME):   # a layout from before the installer may have none
             self.write_programs(table, False)
         with self.esp(write=True, table=table) as root:
-            self.saved_work(root)
+            self.restore_work(root)
             for role in ('selector', 'uefi'):
                 self.put(root, f'{DIR}/{role}', self.outputs[role])
             files = self.assembly()['esp_files'](self.assembled['esp'])
@@ -1070,7 +1120,7 @@ class TabletInstaller(Environment):
             self.events.step('boot')
         else:
             with self.esp() as root:
-                self.assembled = assembly['update'](esp=root, installed=folder, downloads=self.downloads(), release=release)
+                self.assembled = assembly['update'](esp=root, installed=folder, downloads=self.update_downloads(), release=release)
             self.events.step('boot')
         self.outputs.update(self.assembled['files'])
         self.write_programs(self.table, True)
@@ -1083,6 +1133,7 @@ class TabletInstaller(Environment):
             self.drop_payloads(root)
         self.write_boot(True)
         self.finish()
+        shutil.rmtree(self.path(UPDATE_DOWNLOADS), ignore_errors=True)
         print(f'Updated to {self.assembled["version"]}.', flush=True)
 
     def restore_android(self):
@@ -1118,14 +1169,17 @@ class TabletInstaller(Environment):
         print('Original Android boot and GPT restored. Complete Android setup again.', flush=True)
 
     def run(self):
-        self.connect()
         try:
-            getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
-            self.events.status('readonly')
-        finally:
-            # If cleanup fails, even a diagnostic log must not reopen the disk.
+            self.connect()
             try:
-                self.channel.run('blockdev --setro ' + CFG['disk'])
-            except Exception:
-                self.esp_checked = False
-                raise
+                getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
+                self.events.status('readonly')
+            finally:
+                # If cleanup fails, even a diagnostic log must not reopen the disk.
+                try:
+                    self.channel.run('blockdev --setro ' + CFG['disk'])
+                except Exception:
+                    self.esp_checked = False
+                    raise
+        finally:
+            self.cleanup()

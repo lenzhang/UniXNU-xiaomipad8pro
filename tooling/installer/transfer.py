@@ -12,7 +12,9 @@ import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -28,6 +30,14 @@ PREBUILT = 50 * MIB   # preflight estimate only, when a release has no archive s
 # The members an assembly takes, in the order they are fetched; the first is the macOS system image.
 ASSEMBLY = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache',
             'KernelCache')
+GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
+GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+PROXY_ENVS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
+PROBE_TIMEOUT, PROBE_TRIES = 15, 2
+USB_SYSFS = Path('/sys/class/block')
+USB_DEV = Path('/dev')
+INSTALLER_ENV_META = Path('/etc/piano-installer.json')
+BUILT_IN_SUMS = Path('/opt/piano/prebuilt.sha256')
 
 
 def _fetch_inputs():
@@ -75,7 +85,11 @@ def digest(path):
 def get(url, destination, progress, sha256=None):
     """URL (or a local path) into DESTINATION, checked against SHA256."""
     if re.match(r'https?://', str(url)):
-        return download(url, destination, progress, lambda part: _check(url, part, sha256))
+        def check(part):
+            _check(url, part, sha256)
+        check.verified = bool(sha256)
+        check.sha256 = sha256
+        return download(url, destination, progress, check)
     if _same(url, destination):
         if sha256 and (found := digest(url)) != sha256:   # the only copy: it stays
             raise ValueError(f'{url}: SHA-256 {found}, expected {sha256}')
@@ -100,24 +114,188 @@ def _check(url, path, sha256):
         raise ValueError(f'{url}: SHA-256 {found}, expected {sha256}')
 
 
+def _has_proxy():
+    return any(os.environ.get(name, '').strip() for name in PROXY_ENVS)
+
+
+def mirror_urls(url, allow_mirrors=False):
+    """Candidate URLs for URL: direct origin first, followed by zero-proxy GitHub accelerator mirrors ONLY when the
+    caller enforces cryptographic SHA-256 / self-image verification on the downloaded payload."""
+    text = str(url)
+    if not allow_mirrors or _has_proxy() or not text.startswith(GITHUB_PREFIXES):
+        return [text]
+    return [text, *(f'{prefix.rstrip("/")}/{text}' for prefix in GITHUB_MIRRORS)]
+
+
+def _usb_enabled():
+    return USB_SYSFS != Path('/sys/class/block') or (os.geteuid() == 0 and INSTALLER_ENV_META.is_file())
+
+
+def _internal_disks():
+    """Base sdX names belonging to internal UFS storage so USB scan never touches internal LUNs."""
+    names = set()
+    for raw in (os.environ.get('DISK'), '/dev/disk/internal', '/dev/disk/by-partlabel/super'):
+        if not raw:
+            continue
+        try:
+            resolved = Path(raw).resolve().name
+        except OSError:
+            continue
+        if re.fullmatch(r'sd[a-z]+\d*', resolved):
+            names.add(re.sub(r'\d+$', '', resolved))
+    return names
+
+
+def _usb_partitions():
+    """Candidate external USB block device nodes (/dev/sdX1 or superfloppy /dev/sdX), excluding internal UFS."""
+    if not _usb_enabled() or not USB_SYSFS.is_dir():
+        return []
+    internal = _internal_disks()
+    entries = sorted((p for p in USB_SYSFS.iterdir() if re.fullmatch(r'sd[a-z]+\d*', p.name)), key=lambda p: p.name)
+    by_name = {p.name: p for p in entries}
+    candidates = []
+    for entry in entries:
+        base = re.sub(r'\d+$', '', entry.name)
+        if base in internal:
+            continue
+        try:
+            real = str(entry.resolve())
+        except OSError:
+            real = str(entry)
+        if 'ufshc' in real.lower():
+            continue
+        if '/devices/' in real and '/usb' not in real.lower():
+            continue
+        # Skip whole-disk sdX when child partition nodes sdX1.. exist in sysfs or inside sdX/.
+        if entry.name == base and (any(n != base and n.startswith(base) and n[len(base):].isdigit() for n in by_name) or
+                                   any(p.is_dir() and p.name.startswith(base) and p.name[len(base):].isdigit()
+                                       for p in entry.iterdir() if p.exists())):
+            continue
+        size_file = entry / 'size'
+        if size_file.is_file():
+            try:
+                if int(size_file.read_text().strip()) <= 0:
+                    continue
+            except ValueError:
+                continue
+        dev = USB_DEV / entry.name
+        if dev.exists():
+            candidates.append(dev)
+    return candidates
+
+
+def _mount_usb_ro(dev, mount_dir):
+    for cmd in (['mount', '-o', 'ro', str(dev), str(mount_dir)],
+                ['mount', '-t', 'ext4', '-o', 'ro,noload', str(dev), str(mount_dir)]):
+        done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        if done.returncode == 0:
+            return True
+    return False
+
+
+def _umount_usb(mount_dir):
+    subprocess.run(['umount', str(mount_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+
+def usb_cached_file(filename, destination, progress, check):
+    """Look for pre-downloaded FILENAME on attached read-only USB partitions matching CHECK / expected SHA-256 before
+    downloading over Wi-Fi. Returns Path(destination) on a verified hit, or None."""
+    if not filename or not getattr(check, 'verified', False):
+        return None
+    sha256 = getattr(check, 'sha256', None)
+    if not sha256 and BUILT_IN_SUMS.is_file():
+        try:
+            sha256 = parse_sha256sums(BUILT_IN_SUMS.read_text()).get(filename)
+        except OSError:
+            sha256 = None
+    devices = _usb_partitions()
+    if not devices:
+        return None
+    destination = Path(destination)
+    usb_part = destination.with_name(destination.name + '.usb.part')
+    part = destination.with_name(destination.name + '.part')
+    parent_tmp = Path('/run/piano') if Path('/run/piano').is_dir() else None
+    for dev in devices:
+        mount_dir = Path(tempfile.mkdtemp(prefix='usb-cache-', dir=parent_tmp))
+        mounted = False
+        try:
+            mounted = _mount_usb_ro(dev, mount_dir)
+            if not mounted:
+                continue
+            try:
+                subdirs = [p for p in sorted(mount_dir.iterdir()) if p.is_dir() and not p.name.startswith('.')]
+            except OSError:
+                continue
+            for folder in (mount_dir, *subdirs):
+                candidate = folder / filename
+                try:
+                    if not candidate.is_file():
+                        continue
+                except OSError:
+                    continue
+                sums_path = folder / 'PREBUILT-SHA256SUMS'
+                if sha256 and sums_path.is_file():
+                    try:
+                        listed = parse_sha256sums(sums_path.read_text(errors='ignore')).get(filename)
+                    except OSError:
+                        listed = None
+                    if listed and listed != sha256:
+                        continue
+                try:
+                    if sha256 and digest(candidate) != sha256:
+                        continue
+                    copied = 0
+                    try:
+                        with open(candidate, 'rb') as stream, open(usb_part, 'wb') as out:
+                            while block := stream.read(READ):
+                                out.write(block)
+                                copied += len(block)
+                                if progress.add(len(block)) is False:
+                                    raise InterruptedError('download interrupted')
+                        check(usb_part)
+                    except InterruptedError:
+                        usb_part.unlink(missing_ok=True)
+                        raise
+                    except (OSError, ValueError, RuntimeError):
+                        usb_part.unlink(missing_ok=True)
+                        if copied:
+                            progress.add(-copied)
+                        continue
+                    os.replace(usb_part, destination)
+                    part.unlink(missing_ok=True)
+                    return destination
+                except OSError:
+                    usb_part.unlink(missing_ok=True)
+                    continue
+        finally:
+            if mounted:
+                _umount_usb(mount_dir)
+            try:
+                mount_dir.rmdir()
+            except OSError:
+                pass
+    return None
+
+
 class Piece(threading.Thread):
     """URL's bytes from START, over a connection of its own. What a lost connection brought is kept."""
 
-    def __init__(self, url, start):
+    def __init__(self, url, start, fast_probe=False):
         super().__init__(daemon=True)
         self.url, self.first = str(url), start
+        self.fast_probe = fast_probe
         self.stopped = False
         self.data, self.error = bytearray(), None
         self.end = self.size = None   # of this piece and of the file, once the server has answered
         self.start()
 
-    def take(self):
+    def take(self, timeout=120):
         if self.stopped:
             return
         at = self.first + len(self.data)
         request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
         try:
-            stream = urllib.request.urlopen(request, timeout=120)
+            stream = urllib.request.urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             if error.code != 416:
                 raise
@@ -142,6 +320,23 @@ class Piece(threading.Thread):
             raise ConnectionError(f'the connection closed after {self.first + len(self.data)} of {self.size} bytes')
 
     def run(self):
+        if self.fast_probe and not self.data:
+            for attempt in range(PROBE_TRIES):
+                try:
+                    self.take(timeout=PROBE_TIMEOUT)
+                    break
+                except OSError as error:
+                    if isinstance(error, urllib.error.HTTPError) and error.code not in (408, 429, 500, 502, 503, 504):
+                        self.error = error
+                        return
+                    if len(self.data) > 0:
+                        break
+                    if attempt + 1 >= PROBE_TRIES:
+                        self.error = error
+                        return
+                    apple_aea.time.sleep(min(attempt + 1, 2))
+            if self.end is not None and self.first + len(self.data) >= self.end:
+                return
         while True:
             before = len(self.data)
             try:
@@ -152,53 +347,86 @@ class Piece(threading.Thread):
                     return
 
 
+def _download_stream(candidate, destination, part, progress, told, fast_probe):
+    """Stream CANDIDATE into PART from PART's current byte length, advancing PROGRESS monotonically beyond TOLD."""
+    done = part.stat().st_size if part.is_file() else 0   # DONE: what the part holds
+    pieces = [Piece(candidate, done, fast_probe=fast_probe)]
+    try:
+        with open(part, 'ab', buffering=0) as out:
+            while pieces:
+                first = pieces[0]
+                first.join(1)
+                waiting = first.is_alive()
+                data = bytes(first.data[done - first.first:])
+                try:
+                    if out.write(data) != len(data):
+                        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                except OSError as error:
+                    raise RuntimeError(f'{destination.name}: {error}') from error   # asking again would not help
+                done += len(data)
+                arrived = done + sum(len(piece.data) for piece in pieces[1:])
+                step_delta = max(0, arrived - told)
+                if progress.add(step_delta) is False:   # called also without news: the session ends after a while without a sign
+                    raise InterruptedError('download interrupted')
+                told = max(told, arrived)
+                while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
+                    pieces.append(Piece(candidate, last.end, fast_probe=False))
+                if waiting:
+                    continue
+                if error := first.error:
+                    raise OSError(f'{destination.name}: the download keeps failing ({error}); check the network and try again, it '
+                                  f'goes on after {done / MIB:.0f} MiB') from error
+                pieces.pop(0)
+        return told
+    finally:
+        for piece in pieces:
+            piece.stopped = True   # memory only; the caller owns the file
+
+
 def download(url, destination, progress, check):
     """URL into DESTINATION once CHECK(file) raises nothing. It arrives in DESTINATION.part, in order, which a failed attempt or a
     reset leaves for the next request to take up. A part that was taken up and fails CHECK is another file's: it is fetched
-    once more, whole."""
+    once more, whole. When zero-proxy GitHub connections fail and CHECK verifies SHA-256, public mirror prefixes are tried."""
     destination = Path(destination)
+    filename = Path(str(url).split('?', 1)[0]).name
+    hit = usb_cached_file(filename, destination, progress, check)
+    if hit is not None:
+        return hit
     part = destination.with_name(destination.name + '.part')
-    start = done = part.stat().st_size if part.is_file() else 0   # DONE: what the part holds
-    told, pieces = 0, [Piece(url, start)]
-    with open(part, 'ab', buffering=0) as out:
-        while pieces:
-            first = pieces[0]
-            first.join(1)
-            waiting = first.is_alive()
-            data = bytes(first.data[done - first.first:])
-            try:
-                if out.write(data) != len(data):
-                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-            except OSError as error:
-                raise RuntimeError(f'{destination.name}: {error}') from error   # asking again would not help
-            done += len(data)
-            arrived = done + sum(len(piece.data) for piece in pieces[1:])
-            try:
-                if progress.add(arrived - told) is False:   # called also without news: the session ends after a while without a sign
-                    raise InterruptedError('download interrupted')
-            except BaseException:
-                for piece in pieces:
-                    piece.stopped = True   # memory only; the caller owns the file
-                raise
-            told = arrived
-            while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
-                pieces.append(Piece(url, last.end))
-            if waiting:
-                continue
-            if error := first.error:
-                raise OSError(f'{destination.name}: the download keeps failing ({error}); check the network and try again, it '
-                              f'goes on after {done / MIB:.0f} MiB') from error
-            pieces.pop(0)
-    try:
-        check(part)
-    except (ValueError, RuntimeError):
-        part.unlink(missing_ok=True)
-        progress.add(-done)
-        if not start:
+    candidates = mirror_urls(url, allow_mirrors=bool(getattr(check, 'verified', False)))
+    had_initial_part = part.is_file() and part.stat().st_size > 0
+    told = 0
+    last_error = None
+    index = 0
+    while index < len(candidates):
+        candidate = candidates[index]
+        has_fallback = index + 1 < len(candidates)
+        try:
+            told = _download_stream(candidate, destination, part, progress, told, fast_probe=has_fallback)
+        except InterruptedError:
             raise
-        return download(url, destination, progress, check)
-    os.replace(part, destination)
-    return destination
+        except OSError as error:
+            last_error = error
+            cause = error.__cause__
+            if index == 0 and isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
+                raise
+            index += 1
+            continue
+        try:
+            check(part)
+        except (ValueError, RuntimeError) as error:
+            part.unlink(missing_ok=True)
+            progress.add(-told)
+            told = 0
+            if had_initial_part:
+                had_initial_part = False
+                continue   # retry the same candidate once from byte 0
+            last_error = error
+            index += 1
+            continue
+        os.replace(part, destination)
+        return destination
+    raise last_error
 
 
 def parse_sha256sums(text):

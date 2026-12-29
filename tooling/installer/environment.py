@@ -103,6 +103,8 @@ class Environment:
             if sha256:
                 need(digest(part) == sha256, f'{url}: SHA-256 {digest(part)}, expected {sha256}')
             self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
+        check.verified = True
+        check.sha256 = sha256
         size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
         part = image.with_name(image.name + '.part')
         self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
