@@ -58,6 +58,7 @@
 // Other drivers can watch (IORegistry properties of this service, each change also a kIOMessageServicePropertyChange):
 //   piano-keyboard-attached  0/1 connected with a usable pogo link      piano-keyboard-hall    0 closed / 1 open (gpio80)
 //   piano-keyboard-link      ok / failed (pogo error) / detached (also while probing)
+//   piano-keyboard-retry-count  link-recovery cycles started (0x43 pogo error while the display is lit)
 //   piano-keyboard-status    0/1 gpio95 (the MCU's status / wake request line, both edges awake)
 //   piano-keyboard-changes   a counter of those changes
 // The panel's brightness keys: with piano-backlight-keys=1 the cover's consumer 0x6F/0x70 and Right Ctrl + 1 / 2 step PianoBacklight
@@ -850,6 +851,7 @@ void PianoKeyboard::surveyHall()
        p.ctl, (p.ctl >> 2) & 15, p.ctl & 3, p.ctl & kOe ? "output" : "input", p.io, p.intrCfg, p.io & 1,
        fHall ? "open" : "closed", fHall, gArgs.lid ? "" : "; macOS is not told (piano-keyboard-lid=0)");
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
+  fCover.setLidClosed(gArgs.lidDrop != 0 && fHall == 0);
   __atomic_store_n(&gHallPresent, 1u, __ATOMIC_RELEASE);
 }
 
@@ -991,6 +993,7 @@ void PianoKeyboard::acceptHall(int level, uint64_t now, const char *when)
        (unsigned long long)(fStartMs ? (now - fStartMs) / 1000 : 0));
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
   published("piano-keyboard-hall");
+  fCover.setLidClosed(gArgs.lidDrop != 0 && fHall == 0);
   lidNotify(!fHall);
   if (fGate.hall(fHall)) {
     releaseAll();
@@ -1219,6 +1222,7 @@ void PianoKeyboard::armIrq()
     note("serving: gpio97 interrupt unavailable (%s), checking the latch", why);
   setProperty("piano-keyboard-attached", 0ull, 32);
   setProperty("piano-keyboard-link", linkName(fCover.link()));
+  setProperty("piano-keyboard-retry-count", 0ull, 32);
 }
 
 // --------------------------------------------------------------------------------------------------------------- HID (level 2)
@@ -1793,8 +1797,14 @@ void PianoKeyboard::serve()
       // A panel change can arrive during the frame drain. Confirm the light at
       // each hardware deadline without an extra registry read on every poll.
       if (fCover.retryDue(retryNow) || (!fCover.enabled() && !fCover.deadline())) readDisplay(retryNow);
-      if (!__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
+      if (!__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {
+        const uint32_t retriesBefore = fCover.retries();
         applyCover(fCover.retryTick(retryNow), "pogo link retry");
+        if (fCover.retries() != retriesBefore) {
+          setProperty("piano-keyboard-retry-count", uint64_t(fCover.retries()), 32);
+          note("pogo link retry %u: 0x43 link %s, display lit", fCover.retries(), linkName(fCover.link()));
+        }
+      }
     }
     if (fIrq.status.latched()) fIrq.status.clear();
     const bool status = level(kStatus);
@@ -1978,7 +1988,9 @@ void PianoKeyboard::sleepPark()
 {
   const uint32_t n = ++fSleeps;
   pollHall(nowMs());
-  applyCover(fCover.sleep(true, nowMs()), "system sleep");
+  const CoverPower::Step sleepStep = fCover.sleep(true, nowMs());
+  applyCover(sleepStep, "system sleep");
+  if (sleepStep == CoverPower::Step::unblank) releaseAll();   // the low phase ended with the MCU awake, input still held
   if (fIrq.hall.ok) fIrq.hall.mask();
   fIrq.data.mask();
   fIrq.status.mask();

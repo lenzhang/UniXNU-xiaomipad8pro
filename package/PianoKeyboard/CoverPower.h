@@ -168,7 +168,7 @@ class CoverPower {
   {
     if (state == display_) return Step::none;
     display_ = state;
-    retryDue_ = 0;
+    resetRetrySchedule();
     if (state != 0) early_ = false;
     return settle(nowMs);
   }
@@ -177,9 +177,11 @@ class CoverPower {
   {
     if (asleep == asleep_) return Step::none;
     asleep_ = asleep;
-    retryDue_ = 0;
+    resetRetrySchedule();
     early_ = false;
     const Step step = settle(nowMs);
+    // If cancelling a retry's low phase had to wake the MCU, return the unblank (the caller releases input too).
+    if (step == Step::unblank && asleep) return Step::unblank;
     return asleep && running_ ? Step::release : step;
   }
   // gpio95 rose while blanked and awake; now: the display may wake now (wakeNow()).
@@ -219,12 +221,20 @@ class CoverPower {
     link_ = next;
     if (!connectedBit(state) || next == KeyboardLink::ok) {
       retry_ = false;
-      retryIndex_ = 0;
-      retryDue_ = 0;
+      resetRetrySchedule();
+      if (!running_) settle(0);   // a cancelled low phase leaves the MCU to run again
     } else if (state == 0x43) {
       retry_ = true;
     }
     return changed;
+  }
+  // With piano-keyboard-lid-drop=1 a closed cover pauses new cycles; opening restarts the 30 s delay.
+  void setLidClosed(bool closed)
+  {
+    if (closed == lidClosed_) return;
+    lidClosed_ = closed;
+    retryIndex_ = 0;
+    retryDue_ = 0;
   }
   bool retryPending() const { return retry_ || retryLowUntil_; }
   uint64_t deadline() const
@@ -246,20 +256,29 @@ class CoverPower {
       settle(now);
       return Step::retryUnblank;
     }
+    if (lidClosed_) return Step::none;
     constexpr unsigned waits[] = {30000, 60000, 120000, 300000};
     if (!retryDue_) retryDue_ = now + waits[retryIndex_];
     if (now < retryDue_) return Step::none;
     if (retryIndex_ < 3) ++retryIndex_;
     retryDue_ = now + waits[retryIndex_];
     retryLowUntil_ = now + 1000;
+    ++retries_;
     return settle(now);
   }
   uint32_t blanks() const { return blanks_; }
   uint32_t unblanks() const { return unblanks_; }
   uint32_t earlyWakes() const { return earlyWakes_; }
   uint32_t earlyTimeouts() const { return earlyTimeouts_; }
+  uint32_t retries() const { return retries_; }
 
  private:
+  void resetRetrySchedule()
+  {
+    retryIndex_ = 0;
+    retryDue_ = 0;
+    retryLowUntil_ = 0;
+  }
   bool want() const { return retryLowUntil_ || (enabled_ && (asleep_ || (display_ == 0 && !early_))); }
   Step settle(uint64_t)
   {
@@ -278,12 +297,12 @@ class CoverPower {
   }
   bool enabled_ = false, running_ = true, asleep_ = false, early_ = false;
   KeyboardLink link_ = KeyboardLink::detached;
-  bool retry_ = false;
+  bool retry_ = false, lidClosed_ = false;
   unsigned retryIndex_ = 0;
   uint64_t retryDue_ = 0, retryLowUntil_ = 0;
   int display_ = -1;
   uint64_t earlySince_ = 0;
-  uint32_t blanks_ = 0, unblanks_ = 0, earlyWakes_ = 0, earlyTimeouts_ = 0;
+  uint32_t blanks_ = 0, unblanks_ = 0, earlyWakes_ = 0, earlyTimeouts_ = 0, retries_ = 0;
 };
 
 // The unblank's wait for gpio97 (Ubuntu: polled every 1 ms for at most 100 ms, then 5 ms to settle only if it had to wait).
