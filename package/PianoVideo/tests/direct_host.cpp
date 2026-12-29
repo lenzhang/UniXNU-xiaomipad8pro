@@ -105,7 +105,8 @@ static void retargetTests()
   CHECK(slotPages == 6120);
   // A destination: scattered XNU frames (a surface is not contiguous), shorter than the slot by two frames.
   std::vector<uint64_t> foreign(slotPages - 2);
-  for (unsigned i = 0; i < foreign.size(); ++i) foreign[i] = 0xa00000000ull + 4096ull * ((i * 7919u) % 100003u);
+  for (unsigned i = 0; i < foreign.size(); ++i) foreign[i] = 0xc00000000ull + 4096ull * ((i * 7919u) % 100003u);
+  foreign.back() = 0xe00000000ull - 4096;
   unsigned first = 0, leaves = 0;
   CHECK(retargetRaw(tables, layout, slot, pages.data(), foreign.data(), unsigned(foreign.size()), &first, &leaves));
   CHECK(leaves == slotPages && first == vsmmu::kTablePages * 512 + slot.off / 4096);
@@ -122,7 +123,7 @@ static void retargetTests()
   CHECK(words == pristine);
   // Refusals change nothing: a frame outside XNU's RAM, an unaligned one, too many, not a RAW slot, no list.
   std::vector<uint64_t> bad = foreign;
-  bad[100] = 0x80000000ull;
+  bad[100] = kXnuDramBase - 4096;
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), bad.data(), unsigned(bad.size())) && words == pristine);
   bad = foreign; bad[5] |= 0x800;
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), bad.data(), unsigned(bad.size())) && words == pristine);

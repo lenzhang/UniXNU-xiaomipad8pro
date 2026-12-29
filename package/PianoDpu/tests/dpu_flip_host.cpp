@@ -730,10 +730,12 @@ static void testTables()
     sm::unmapSlot(t, 2, [&](const void *p, size_t n) { ram.clean(p, n); });
     CHECK(ram.coherent() && !sm::lookup(t, sm::slotIova(1)).ok);
     // Refusals: outside XNU's RAM, unaligned, too many, a bad guard.
-    uint64_t bad[2] = {0x80000000ull, 0x8d0000000ull};
-    CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
-    bad[0] = 0x8d0000800ull;
-    CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    uint64_t upper[] = {0xc00000000ull, 0xe00000000ull - 4096};
+    for (uint64_t bad : {kXnuDramBase - 4096, kXnuDramEnd, uint64_t(0x8d0000800ull)})
+      CHECK(!sm::mapSlot(t, 0, &bad, 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    CHECK(sm::mapSlot(t, 0, upper, 2, 0x8c2000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
+    CHECK(sm::lookup(t, sm::slotIova(0)).pa == upper[0]);
+    CHECK(sm::lookup(t, sm::slotIova(0) + 4096).pa == upper[1]);
     std::vector<uint64_t> many(sm::kSlotPages, 0x8d0000000ull);
     CHECK(!sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
@@ -775,7 +777,8 @@ static void testPlan()
     CHECK(p.ok && p.route == Route::bankOff && p.stage == sm::Stage::s1 && p.bank == 2 && p.group == 5 && p.cb == (128 + 2) * 4096u);
     CHECK(p.pasize == 5);
     CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00001005, false).ok);            // OAS 32 bits
-    CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001015, false).pasize == 1);    // OAS 36 bits: XNU's RAM ends at 48 GiB
+    const auto oas36 = sm::planBank(m, smmu.rd(0x20), 0x00001015, false);
+    CHECK(oas36.ok && oas36.pasize == 1);                                  // OAS 36 bits covers the 56 GiB ceiling
     CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001025, false).pasize == 2);    // OAS 40 bits
     CHECK(sm::planBank(m, smmu.rd(0x20), 0x00001075, false).pasize == 5);    // above 48: 48
     CHECK(!sm::planBank(m, smmu.rd(0x20), 0x00000055, false).ok);            // no 4 KiB AArch64 tables
