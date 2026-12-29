@@ -66,7 +66,8 @@ ArmCpu sends every external interrupt to the boot CPU. The origin also moves a v
 ## On the tablet
 
 Needs a kernel with ArmCpu 0013, a kernel collection with PianoGunyah and `IOUserEthernet`, a firmware with DarwinBoot 0016, and
-`piano-vm` in a trust cache. Neither the userland stage nor a release installs `piano-vm` yet.
+`piano-vm` in a trust cache. The userland stage installs it as unit `piano-vm` at `/usr/local/bin/piano-vm`, with its CDHash in
+the boot's trust cache.
 
 1. `ioreg -c PianoGunyah` shows the service, and the log has `PianoGunyah: the RM answers`. `sysctl machdep.armcpu_irq_lines` lists 992
    and 993.

@@ -136,7 +136,14 @@ def manifest_tests(tmp):
     names = {u['name']: u for u in plan['units']}
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
                          'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-job-lists', 'piano-keepawake',
-                         'piano-swap-vm'}, 'configs/userland.toml: the expected units')
+                         'piano-swap-vm', 'piano-vm'}, 'configs/userland.toml: the expected units')
+    vm = dict(plan, units=[names['piano-vm']])
+    tree = stage.staging_tree(vm, stage.build_all(vm, tmp / 'vm'))
+    rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines() if line and not line.startswith('#')]
+    check(len(rows) == 1 and rows[0][:4] == ['piano-vm', 'file', '1', '0755']
+          and rows[0][7:] == ['files/piano-vm/piano-vm', '/usr/local/bin/piano-vm', '-']
+          and tree['files/piano-vm/piano-vm'][0][:4] == b'\xcf\xfa\xed\xfe',
+          'piano-vm: unit stages one thin arm64 Mach-O at /usr/local/bin/piano-vm (root:wheel 0755)')
     quiet = dict(plan, units=[names['piano-boot-quiet'], names['piano-job-lists']])
     tree = stage.staging_tree(quiet, stage.build_all(quiet, tmp / 'quiet'))
     rows = [line.split('\t') for line in tree['manifest.tsv'][0].decode().splitlines() if line and not line.startswith('#')]
@@ -1851,7 +1858,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-ane-cpu', '/usr/local/libexec/piano-ane-dsp',
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-bt-probe', '/usr/local/libexec/piano-keepawake',
-                              '/usr/local/libexec/piano-power-settings', '/usr/local/libexec/piano-store-apps',
+                              '/usr/local/bin/piano-vm', '/usr/local/libexec/piano-power-settings', '/usr/local/libexec/piano-store-apps',
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
