@@ -351,6 +351,7 @@ class PianoThermal {
   void cpuSampleSoc(IOService *, bool) {}
   void reportDark(bool, uint32_t) {}
   void measureSweep() {}
+  void publishPressure() {}  // full registry and root-domain caller in pressure_host.cpp
   void haltIfCritical() { halted_ |= policy_.state() == State::critical; }
   void protect(const PolicyEvent &e);
   void publish(const Monitor &m, bool message);

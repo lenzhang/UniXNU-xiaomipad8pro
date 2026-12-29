@@ -132,7 +132,6 @@ static void churn()
   policy::Config config;
   config.act = true;               // piano-policy=2
   config.lid = true;
-  config.gpuNeeded = true;
   config.thermalOwnsGpu = true;    // exercise thermal protection on a shared GPU slot
   Engine engine(config);
   Inputs in;
@@ -216,7 +215,7 @@ static void churn()
     const bool reopened = i != 0 && expectedRoot.back() == kClamshellOpened;
     CHECK(userActive == unsigned(reopened));
     CHECK(engine.gpuHeld() == held);
-    if (!held) CHECK(engine.gpuWritten() == (p.profile == Profile::saver ? 342000u : 0u));
+    if (!held) CHECK(engine.gpuWritten() == (p.lpm ? 342000u : 0u));
     CHECK(engine.step(in, i).n == 0);
 
     // Reuse the previous reply as the next request, including an attempted write with a poisoned payload.

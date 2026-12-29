@@ -1,14 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# piano-policy-agent: the userland half of PianoPolicy (docs/policy.md section 4), for the native macOS on piano. Three things the
+# piano-policy-agent: the userland half of PianoPolicy (docs/policy.md section 4), for the native macOS on piano. Two things the
 # kernel cannot see or do on its own:
-#   1. powerd keeps the active Energy Mode in com.apple.system.lowpowermode and com.apple.system.highpowermode (0/1). The agent
-#      mirrors both flags into machdep.piano_policy_energy in one write (docs/policy.md section 12).
-#   2. No kernel call puts the display to sleep (k27 has no display wrangler: WindowServer owns display power). When the cover is
+#   piano-thermald owns the paired Energy Mode write. This task only reads the flags for background services.
+#   1. No kernel call puts the display to sleep (k27 has no display wrangler: WindowServer owns display power). When the cover is
 #      closed and closing does not sleep (PianoPolicy: on external power, or no system sleep), IOPMrootDomain says so
 #      (AppleClamshellState Yes, AppleClamshellCausesSleep No) and powerd posts com.apple.system.powermanagement.clamshellstate:
 #      then "pmset displaysleepnow" here, and the session locks (System Settings > Lock Screen: require the password immediately).
-#   3. The power state of background services (docs/policy.md section 4.1): Normal (on power with Low Power Mode off, or High Power
+#   2. The power state of background services (docs/policy.md section 4.1): Normal (on power with Low Power Mode off, or High Power
 #      on battery) or Save (Low Power Mode on, or on battery outside High Power). Save is applied after DEBOUNCE s of a stable
 #      wish and never before MIN_UP s of uptime; Normal at once. macOS's scheduler (dasd) already defers the background work of
 #      every re-enabled service on battery and in Low Power Mode (their tasks need external power or follow Low Power Mode), so the
@@ -39,9 +38,6 @@ SRC=com.apple.system.powersources.source
 SESSION=com.unixnu.piano.slim.session
 TICK=com.unixnu.piano.slim.tick
 ENERGY_SYNC=com.unixnu.piano.policy.energy.sync
-ENERGY_SYSCTL=machdep.piano_policy_energy
-energy_pending=1
-energy_warned=0
 power_pending=0
 lock_held=0
 notify_pid='' energy_timer='' slim_timer='' notify_dir=''
@@ -78,55 +74,6 @@ read_modes() {
   lpmv=unknown hpmv=unknown
   pair=$(mode_snapshot) || return 1
   lpmv=${pair% *} hpmv=${pair#* }
-}
-
-write_mode() {   # suffix, label, value
-  local current
-  current=$(sysctl -n "machdep.piano_policy_$1" 2>/dev/null) || return 1
-  [ "$current" != "$3" ] || return 0
-  if sysctl -w "machdep.piano_policy_$1=$3" > /dev/null 2>&1; then
-    say "$2 $3: machdep.piano_policy_$1=$3"
-  else
-    return 1
-  fi
-}
-
-mirror_energy() {
-  local first pair lpmv hpmv flags current
-  first=$(mode_snapshot) && pair=$(mode_snapshot) && [ "$first" = "$pair" ] || return 1
-  lpmv=${pair% *} hpmv=${pair#* }
-  flags=$((lpmv + 2 * hpmv))
-  if current=$(LC_ALL=C sysctl -n "$ENERGY_SYSCTL" 2>&1); then
-    if [ "$current" != "$flags" ]; then
-      sysctl -w "$ENERGY_SYSCTL=$flags" > /dev/null 2>&1 || return 1
-      say "Energy Mode Low Power $lpmv High Power $hpmv ($ENERGY_SYSCTL=$flags)"
-    fi
-    return 0
-  fi
-  # Older kexts expose only the individual flags. Transient errors on the paired OID must preserve the atomic write path.
-  [ "$current" = "sysctl: unknown oid '$ENERGY_SYSCTL'" ] || return 1
-  # Apply the first write before allowing the second to change the effective mode.
-  if [ "$lpmv" = 1 ]; then
-    write_mode lpm "Low Power Mode" "$lpmv" && write_mode hpm "High Power Mode" "$hpmv"
-  else
-    write_mode hpm "High Power Mode" "$hpmv" && write_mode lpm "Low Power Mode" "$lpmv"
-  fi
-}
-
-energy_modes() {
-  energy_pending=1
-  if ! mirror_energy; then
-    sleep 0.1
-    if ! mirror_energy; then
-      if [ "$energy_warned" = 0 ]; then
-        say "Energy Mode sync pending: could not mirror powerd state"
-        energy_warned=1
-      fi
-      return 0
-    fi
-  fi
-  energy_pending=0
-  energy_warned=0
 }
 
 lid() {
@@ -470,7 +417,7 @@ slim_start() {   # every boot starts Normal; after a restart of this agent its o
 }
 
 queue_retry() {
-  if [ "$energy_pending" = 0 ] && [ "$power_pending" = 0 ]; then
+  if [ "$power_pending" = 0 ]; then
     stop_child "$energy_timer"
     energy_timer=''
     retry_delay=5
@@ -506,7 +453,7 @@ case "${1:-}" in
   --start) slim_start; exit $? ;;
   --event)
     case "${2:-}" in
-      lpm|hpm|source) energy_modes; slim "$2" ;; lid) lid; exit 0 ;; session|tick) slim "$2" ;;
+      lpm|hpm|source) slim "$2" ;; lid) lid; exit 0 ;; session|tick) slim "$2" ;;
       *) echo 'usage: piano-policy-agent --event lpm|hpm|lid|source|session|tick' >&2; exit 2 ;;
     esac
     exit $? ;;
@@ -515,7 +462,7 @@ esac
 
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
-say "started (pid $$): Energy Mode -> $ENERGY_SYSCTL; a cover closed without sleep -> display sleep; the power state of background services (slim)"
+say "started (pid $$): a cover closed without sleep -> display sleep; the power state of background services (slim)"
 slim_start || exit 1
 # notifyutil processes these commands left to right. The initial sync comes after all subscriptions.
 notify_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-policy.XXXXXXXX") || exit 1
@@ -530,15 +477,14 @@ while read -r key _ <&3; do
     "$ENERGY_SYNC")
       stop_child "$energy_timer"
       energy_timer=''
-      energy_modes
       slim "$sync_event"
       sync_event=retry ;;
-    "$LPM") energy_modes; slim lpm ;;
-    "$HPM") energy_modes; slim hpm ;;
+    "$LPM") slim lpm ;;
+    "$HPM") slim hpm ;;
     "$LID") lid ;;
-    "$SRC") energy_modes; slim source ;;
-    "$SESSION") [ "$energy_pending" = 0 ] || energy_modes; slim session ;;
-    "$TICK") [ "$energy_pending" = 0 ] || energy_modes; slim tick ;;
+    "$SRC") slim source ;;
+    "$SESSION") slim session ;;
+    "$TICK") slim tick ;;
   esac
   queue_retry
 done

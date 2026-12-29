@@ -80,11 +80,11 @@ static void table()
             for (int sleep = 0; sleep < 3; ++sleep)
               for (int seen = 0; seen < 2; ++seen)
                 for (int attached = 0; attached < 2; ++attached)
-                  for (int gpuNeeded = 0; gpuNeeded < 2; ++gpuNeeded) {
+                  for (unsigned clients : {0u, 4u}) {
                     Config c = actLid();
                     c.lid = lidOn;
-                    c.gpuNeeded = gpuNeeded;
                     Inputs in;
+                    in.gpuClients = clients;
                     in.lid = lid;
                     in.power = power;
                     in.screen = screen;
@@ -101,7 +101,7 @@ static void table()
                     CHECK(*v.closeWhy);
                     // The profile: Power Saver with Low Power Mode or off external power, Balanced on it without.
                     CHECK(v.profile == ((lpm || power != Power::external) ? Profile::saver : Profile::balanced));
-                    CHECK(v.gpuKhz == (v.profile == Profile::saver && gpuNeeded ? 342000u : 0u));
+                    CHECK(v.gpuKhz == (lpm ? 342000u : 0u));
                     // gpio95: only with the display off, the cover open and attached; the latch for a suspend only with the cover
                     // open and attached, system sleep on and its bit 16.
                     CHECK(v.keyboardWake == (screen == Screen::off && lid == Lid::open && attached));
@@ -454,11 +454,11 @@ static void displayEventsTick()
   CHECK(f.tickMs(fi) == 0);
   // The GPU's shared-slot tick is not the display's: it stays with the display evented.
   Config g = actLid();
-  g.gpuNeeded = true;
   g.thermalOwnsGpu = true;
   Engine s(g);
   Inputs si = base();
   si.displayEvents = true;
+  si.lpm = true;
   run(s, si);
   CHECK(s.tickWhy(si) == Engine::Tick::gpuShared && s.tickMs(si) == Engine::kTickMs);
   si.gpuClients = 4;   // PianoA830 with slots: no tick at all
@@ -469,7 +469,6 @@ static void displayEventsTick()
 static void profile()
 {
   Config c = actLid();
-  c.gpuNeeded = true;
   Engine e(c);
   Inputs in = base();
   in.power = Power::external;
@@ -482,20 +481,13 @@ static void profile()
   // Off again: back to PianoThermal's own choice, no ceiling.
   in.lpm = false;
   CHECK(run(e, in) == "profile:0 gpu:0");
-  // On battery: PianoThermal's own choice already is Power Saver; the ceiling.
+  // The power source alone never votes for the GPU.
   in.power = Power::battery;
-  s = run(e, in);
-  CHECK(s.find("profile:") == std::string::npos && s.find("gpu:342000") != std::string::npos);
-  // Without gpuNeeded (PianoA830's own maximum is 342 MHz): no GPU call ever.
-  Engine q(actLid());
+  CHECK(run(e, in).find("gpu:") == std::string::npos);
   Inputs b = base();
-  CHECK(run(q, b).find("gpu:") == std::string::npos);
-  b.lpm = true;
-  CHECK(run(q, b).find("gpu:") == std::string::npos);
   // The profile part off: nothing.
   Config off = actLid();
   off.profile = false;
-  off.gpuNeeded = true;
   Engine o(off);
   b.lpm = true;
   s = run(o, b);
@@ -508,7 +500,6 @@ static void lpmOnly()
 {
   Config c = actLid();
   c.lpmOnly = true;
-  c.gpuNeeded = true;
   Engine e(c);
   Inputs in = base();   // on battery
   CHECK(view(c, in, true).profile == Profile::balanced);
@@ -542,14 +533,14 @@ static void highPowerMode()
       for (Power power : {Power::unknown, Power::battery, Power::external})
         for (int lpm = 0; lpm < 2; ++lpm)
           for (int hpm = 0; hpm < 2; ++hpm)
-            for (int gpuNeeded = 0; gpuNeeded < 2; ++gpuNeeded) {
+            for (unsigned clients : {0u, 4u}) {
               Config c = actLid();
               c.lpmOnly = rule == 1;
-              c.gpuNeeded = gpuNeeded;
               Inputs in = base();
               in.power = power;
               in.lpm = lpm;
               in.hpm = hpm;
+              in.gpuClients = clients;
               in.thermalProfiles = t3 ? kThermalPerformance : thermalProfiles(-1);
               const View v = view(c, in, true);
               Engine e(c);
@@ -564,7 +555,7 @@ static void highPowerMode()
                 }
               if (lpm) {
                 CHECK(v.profile == Profile::saver && sent && mode == kThermalSaver);
-                CHECK(v.gpuKhz == (gpuNeeded ? c.gpuKhz : 0));
+                CHECK(v.gpuKhz == kPowerSaverGpuKhz);
               } else if (hpm && t3) {
                 CHECK(v.profile == Profile::performance && sent && mode == kThermalPerformance);
                 CHECK(v.gpuKhz == 0);
@@ -596,7 +587,6 @@ static void highPowerMode()
   };
   Config c = actLid();
   c.lpmOnly = true;
-  c.gpuNeeded = true;
   Engine e(c);
   Inputs in = base();
   in.thermalProfiles = kThermalPerformance;
@@ -638,7 +628,6 @@ static void energySnapshotTransitions()
   Config c = actLid();
   c.lid = false;
   c.lpmOnly = true;
-  c.gpuNeeded = true;
   c.thermalOwnsGpu = true;
   for (Power power : {Power::battery, Power::external}) {
     for (Thermal thermal : {Thermal::normal, Thermal::warm, Thermal::passive, Thermal::critical, Thermal::unknown}) {
@@ -712,10 +701,10 @@ static void profileUnsupported()
 static void thermalSharedSlot()
 {
   Config c = actLid();
-  c.gpuNeeded = true;
   c.thermalOwnsGpu = true;
   Engine e(c);
   Inputs in = base();
+  in.lpm = true;
   CHECK(run(e, in).find("gpu:342000") != std::string::npos);
   CHECK(e.gpuWritten() == 342000);
   CHECK(e.tickMs(in) == Engine::kTickMs);
@@ -723,15 +712,16 @@ static void thermalSharedSlot()
   in.thermal = Thermal::passive;
   CHECK(run(e, in).find("gpu:") == std::string::npos);
   CHECK(e.gpuHeld());
-  in.power = Power::external;
+  in.lpm = false;
   CHECK(run(e, in).find("gpu:") == std::string::npos);
-  in.power = Power::battery;
+  in.lpm = true;
   // Back below passive (PianoThermal cleared the slot): ours again.
   in.thermal = Thermal::warm;
   CHECK(run(e, in).find("gpu:342000") != std::string::npos);
   // The race: passive came between the read and the write: PianoThermal's ceiling put back.
   Engine r(c);
   Inputs ri = base();
+  ri.lpm = true;
   Actions a = r.step(ri, 0);
   CHECK(str(a).find("gpu:342000") != std::string::npos);
   const Actions back = r.gpuDone(342000, Result::taken, Thermal::passive);
@@ -745,12 +735,14 @@ static void thermalSharedSlot()
   // The state a CPU-zone trip publishes today (warm, never PASSIVE: Policy.h skips cpu-* at the passive level): nothing put back.
   Engine w(c);
   Inputs wi = base();
+  wi.lpm = true;
   CHECK(str(w.step(wi, 0)).find("gpu:342000") != std::string::npos);
   const Actions warmBack = w.gpuDone(342000, Result::taken, Thermal::warm);
   CHECK(warmBack.n == 0 && !w.gpuHeld());
   // PianoA830 not there yet: asked again at the next step.
   Engine m(c);
   Inputs mi = base();
+  mi.lpm = true;
   Actions first = m.step(mi, 0);
   CHECK(str(first).find("gpu:342000") != std::string::npos);
   m.gpuDone(342000, Result::absent, Thermal::normal);
@@ -760,6 +752,7 @@ static void thermalSharedSlot()
   nk.keyboard = false;
   Engine t(nk);
   Inputs ti = base();
+  ti.lpm = true;
   run(t, ti);
   CHECK(t.tickMs(ti) == Engine::kTickMs);
   Config nt = nk;
@@ -773,26 +766,27 @@ static void ownGpuSlot()
 {
   // PianoA830 with its slots (piano-gpu-ceiling-clients = 4, docs/policy.md 5.3): client 1, nothing of the interim arbitration.
   Config c = actLid();
-  c.gpuNeeded = true;
   c.thermalOwnsGpu = true;
   c.keyboard = false;   // the keyboard's own tick out of the way
   Engine e(c);
   Inputs in = base();
+  in.lpm = true;
   in.gpuClients = 4;
-  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened gpu:342000@1");
+  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened profile:1 gpu:342000@1");
   CHECK(e.gpuOwnSlot() && e.gpuWritten() == 342000 && !e.gpuHeld());
   CHECK(e.tickMs(in) == 0);   // no 5 s tick for the GPU
   // PianoThermal passive (the shell no longer reads the breadcrumb; even a stale one is ignored): Balanced clears our slot, Power
   // Saver writes it again, never held.
   in.thermal = Thermal::passive;
-  in.power = Power::external;
+  in.lpm = false;
   CHECK(run(e, in).find("gpu:0@1") != std::string::npos && !e.gpuHeld());
-  in.power = Power::battery;
+  in.lpm = true;
   CHECK(run(e, in).find("gpu:342000@1") != std::string::npos && !e.gpuHeld());
   CHECK(e.tickMs(in) == 0);
   // No put-back after a write, whatever the breadcrumb says.
   Engine r(c);
   Inputs ri = base();
+  ri.lpm = true;
   ri.gpuClients = 4;
   Actions a = r.step(ri, 0);
   CHECK(str(a).find("gpu:342000@1") != std::string::npos);
@@ -802,6 +796,7 @@ static void ownGpuSlot()
   for (uint32_t clients : {0u, 1u}) {
     Engine o(c);
     Inputs oi = base();
+    oi.lpm = true;
     oi.gpuClients = clients;
     CHECK(run(o, oi).find("gpu:342000") != std::string::npos);
     CHECK(run(o, oi).find("@") == std::string::npos);
@@ -813,23 +808,26 @@ static void ownGpuSlot()
   // wrote client 1; from then on our own slot (no put-back now, no tick, client 1 for the next writes).
   Engine m(c);
   Inputs mi = base();
+  mi.lpm = true;
   Actions first = m.step(mi, 0);
   CHECK(str(first).find("gpu:342000") != std::string::npos && str(first).find("@") == std::string::npos);
   CHECK(m.gpuDone(342000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
   CHECK(m.gpuOwnSlot() && m.gpuWritten() == 342000 && !m.gpuHeld() && m.tickMs(mi) == 0);
-  mi.power = Power::external;
+  mi.lpm = false;
   CHECK(str(m.step(mi, 0)).find("gpu:0@1") != std::string::npos);
   // Seen once, for the boot: an input without the property later does not bring the shared path back.
   Engine l(c);
   Inputs li = base();
+  li.lpm = true;
   li.gpuClients = 4;
   run(l, li);
   li.gpuClients = 0;
-  li.power = Power::external;
+  li.lpm = false;
   CHECK(run(l, li).find("gpu:0@1") != std::string::npos && l.gpuOwnSlot());
   // Seen before any write (PianoA830 published first, the shared path had held for PianoThermal): the hold is dropped.
   Engine h(c);
   Inputs hi = base();
+  hi.lpm = true;
   hi.thermal = Thermal::passive;
   CHECK(run(h, hi).find("gpu:") == std::string::npos && h.gpuHeld());
   hi.gpuClients = 4;
@@ -839,6 +837,7 @@ static void ownGpuSlot()
   obs.act = false;
   Engine ob(obs);
   Inputs oi = base();
+  oi.lpm = true;
   oi.gpuClients = 4;
   CHECK(run(ob, oi).find("gpu:342000@1") != std::string::npos);
 }

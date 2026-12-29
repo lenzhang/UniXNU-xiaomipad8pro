@@ -87,9 +87,11 @@ void sceneLimits()
       EXPECT(ceiling(), normal);
       EXPECT(g.khz(g.floorLevel()) < launch, true);
     }
+    p.profile = Profile::saver;
     p.pstate = PowerState::lowPower;
     p.power = profilePower(gT->power_, Profile::saver);
-    EXPECT(ceiling(), d ? 1958400 : 1555200);
+    EXPECT(ceiling(), d ? 2246400 : 2400000);
+    p.profile = Profile::balanced;
     p.power = PowerSource::external;
     p.pstate = PowerState::acStrong;
     p.envOn = true;

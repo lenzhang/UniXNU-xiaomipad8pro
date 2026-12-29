@@ -8,6 +8,7 @@
  */
 import AppKit
 import SwiftUI
+import Combine
 import ServiceManagement
 
 @main
@@ -85,6 +86,19 @@ private struct PopoverVisibility: NSViewRepresentable {
 /* ---- the popover -------------------------------------------------------------------------------- */
 
 struct PopoverView: View {
+  @State private var pressure = ProcessInfo.processInfo.thermalState
+  @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+  private var pressureText: String {
+    switch pressure {
+    case .nominal: return "正常 / Nominal"
+    case .fair: return "轻度 / Fair"
+    case .serious: return "严重 / Serious"
+    case .critical: return "危急 / Critical"
+    @unknown default: return "未知 / Unknown"
+    }
+  }
+
   let model: MonitorModel
   @AppStorage("showCPU") private var showCPU = true
   @AppStorage("showGPU") private var showGPU = true
@@ -94,6 +108,16 @@ struct PopoverView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("PianoMonitor").font(.headline)
+      Text("热压力 / Thermal pressure  \(pressureText)" + (lowPower ? " · 低电量模式 / Low Power" : ""))
+        .font(.caption)
+        .onAppear {
+          pressure = ProcessInfo.processInfo.thermalState
+          lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+          .receive(on: RunLoop.main)) { _ in pressure = ProcessInfo.processInfo.thermalState }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+          .receive(on: RunLoop.main)) { _ in lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
       if model.sample.keyboardLinkFailed {
         Label("键盘连接失败 / keyboard link failed", systemImage: "exclamationmark.triangle")
       }

@@ -4,7 +4,7 @@
 // the actions; docs/policy.md is the page (signals, the table, what each driver adds).
 //
 // Inputs: the cover's hall sensor and attach bit (PianoKeyboard), the power source (PianoPower's AppleSmartBattery), the display
-// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.piano_policy_lpm, which a userland agent mirrors), whether system sleep
+// power (NativeGopDisplay, a message per change: no polling), Energy Mode (piano-thermald writes machdep.piano_policy_energy), whether system sleep
 // exists (k27 0062: machdep.piano_sleep "on") with its wake mask, PianoThermal's protection state.
 // Outputs: IOPMrootDomain power notifications (the clamshell, clamshell sleep allowed or not, the AC adaptor), user-active
 // requests (display wake), sleep now (the power key), PianoThermal's profile, PianoA830's GPU ceiling (client 1 of its slots).
@@ -27,10 +27,10 @@
 //                                       (2026-12-09: a press that begins within kWakeGraceMs of the display lighting by itself, motion
 //                                       with no cover (raise-to-wake), the cover, a key, is a wake key: it only wakes, never a display
 //                                       sleep; after that window a press with the display on is today's)
-//   Low Power Mode or not on AC      -> Power Saver (PianoThermal's battery caps, the GPU ceiling); on AC without it -> Balanced
+//   Low Power Mode                   -> Power Saver on either source. Only this user choice votes for the GPU ceiling.
 //   piano-policy-profile=2 (2026-11-22, the owner: Low Power Mode is the ONE performance switch): Low Power Mode -> Power Saver,
 //                                       without it Balanced on battery too (PianoThermal's profile 2; no GPU ceiling)
-//   macOS High Power Mode (2026-11-22, Energy Mode step E2: machdep.piano_policy_hpm, the agent mirrors
+//   macOS High Power Mode (2026-11-22, Energy Mode step E2: piano-thermald reads
 //   com.apple.system.highpowermode)     -> High Power (PianoThermal's profile 3, whatever the power source; no GPU ceiling) when
 //                                       PianoThermal says it takes mode 3 (its piano-thermal-profiles), else Balanced; Low Power
 //                                       Mode wins when both read 1 (powerd keeps them exclusive, a transient can show both)
@@ -90,6 +90,8 @@ constexpr uint32_t kDisplayFallbackMs = 2000;
 constexpr uint32_t kWakeGraceMs = 3000;
 constexpr const char *kWakeKeyWhy = "the display lit by itself a moment before the press began (motion, the cover, a key): a wake key only wakes";
 
+constexpr uint32_t kPowerSaverGpuKhz = 342000;   // Ubuntu power-saver OPP
+
 struct Config {
   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)
   bool lid = false;              // piano-policy-lid=1: act on the cover (only once the hall polarity is verified)
@@ -99,8 +101,6 @@ struct Config {
   bool lidConflict = false;      // piano-keyboard-lid != 0: PianoKeyboard already tells IOPMrootDomain the clamshell
   bool profile = true;           // piano-policy-profile (0: no PianoThermal profile, no GPU ceiling)
   bool lpmOnly = false;          // piano-policy-profile=2: Low Power Mode is the only switch (Balanced on battery without it)
-  uint32_t gpuKhz = 342000;      // piano-policy-gpu-mhz: Power Saver's GPU ceiling (Ubuntu's Power Saver: 342 MHz); 0 none
-  bool gpuNeeded = false;        // PianoA830's own maximum is above gpuKhz (piano-gpu-dcvs-max / -maxlevel given); else a no-op
   bool thermalOwnsGpu = false;   // PianoThermal at level 2: it writes the same single GPU ceiling slot at its passive trip
   uint32_t thermalGpuKhz = 160000;   // piano-thermal-gpu-mhz: the ceiling PianoThermal sets at passive (put back after a race)
   bool powerKey = true;          // piano-policy-powerkey
@@ -202,7 +202,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
     v.profile = Profile::saver;
     v.profileWhy = in.power == Power::battery ? "on battery" : "power source unknown";
   }
-  v.gpuKhz = c.profile && v.profile == Profile::saver && c.gpuNeeded ? c.gpuKhz : 0;
+  v.gpuKhz = c.profile && in.lpm ? kPowerSaverGpuKhz : 0;
   v.keyboardWake = c.keyboard && in.screen == Screen::off && in.lid == Lid::open && in.attached;
   v.keyboardLatch = in.lid == Lid::open && in.attached && in.sleepOn && (in.wakeMask & kWakeKeyboard);
   return v;

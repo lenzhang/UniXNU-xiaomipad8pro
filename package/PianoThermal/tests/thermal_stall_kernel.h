@@ -151,7 +151,8 @@ struct OSString : OSObject {
   bool isEqualTo(const char *t) const { return s == t; }
 };
 struct OSSymbol : OSString {
-  static const OSSymbol *withCStringNoCopy(const char *) { return new OSSymbol; }
+  static const OSSymbol *withCStringNoCopy(const char *name) { auto *key = new OSSymbol; key->s = name; return key; }
+  void release() const { const_cast<OSSymbol *>(this)->OSObject::release(); }
 };
 struct OSData : OSObject {
   static OSData *withBytes(const void *, size_t) { return new OSData; }
@@ -161,14 +162,16 @@ struct OSDictionary : OSObject {
   std::string service;
   static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
   ~OSDictionary() override { for (auto &i : items) i.second->release(); }
-  void setObject(const char *k, OSObject *o)
+  bool setObject(const char *k, OSObject *o)
   {
     o->retain();
     if (auto *&was = items[k]) was->release(), was = o;
     else was = o;
+    return true;
   }
   OSObject *getObject(const char *k) const { const auto i = items.find(k); return i == items.end() ? nullptr : i->second; }
 };
+#include "pressure_root.h"
 struct IOPMPowerState {};
 struct IOService : OSObject {
   std::string name;
@@ -186,8 +189,20 @@ struct IOService : OSObject {
   OSObject *copyProperty(const char *k) { hostTouch("registry", 1000); return property(k); }
   void setProperty(const char *, OSObject *) { hostTouch("registry", 1000); }
   void setProperty(const char *, const char *) { hostTouch("registry", 1000); }
-  void setProperty(const char *, uint64_t, unsigned) { hostTouch("registry", 1000); }
-  void messageClients(uint32_t, void *) { hostTouch("registry", 1000); }
+  bool setProperty(const char *key, uint64_t n, unsigned)
+  {
+    hostTouch("registry", 1000);
+    if (pressureRecord) pressureProperties[key] = unsigned(n);
+    return true;
+  }
+  bool setProperty(const char *key, bool b) { return setProperty(key, uint64_t(b), 1); }
+  void removeProperty(const char *key) { if (pressureRecord) pressureProperties.erase(key); }
+  void messageClients(uint32_t, void *arg)
+  {
+    hostTouch("registry", 1000);
+    if (pressureRecord && !std::strcmp(static_cast<char *>(arg), "thermal-state"))
+      pressureEvents.push_back(pressureProperties.count("thermal-state") ? int(pressureProperties.at("thermal-state")) : -1);
+  }
   bool isInactive() const { return false; }
   void registerService() {}
   IOService *getProvider() { return nullptr; }
@@ -198,7 +213,12 @@ struct IOService : OSObject {
   virtual void systemWillShutdown(IOOptionBits) {}
   virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
   virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
-  IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { hostTouch("registry", 2000); return kIOReturnSuccess; }
+  IOReturn callPlatformFunction(const char *key, bool, void *first, void *, void *, void *)
+  {
+    hostTouch("registry", 2000);
+    if (pressureRecord && !std::strcmp(key, "piano-gpu-power-state")) gpuReported = uint32_t(uintptr_t(first));
+    return kIOReturnSuccess;
+  }
 };
 struct IOPlatformExpertDevice : IOService {};
 #define OSDeclareDefaultStructors(name) public:

@@ -683,14 +683,9 @@ inline uint32_t perfFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, Pow
   return on ? (cluster ? pMhz : eMhz) * 1000u : 0;
 }
 
-// The Low Power cap (machdep.piano_cpufreq_lpm_cap: root, 0 = the Power Saver caps alone as before, else cpu6-7's cap in MHz;
-// boot default piano-cpufreq-lpm-cap, 1958; cpu0-5's piano-cpufreq-lpm-cap0, 1555), in low-power only, in MHz (the caller's capKhz
-// admits the whole MHz; 0 none), on top of the Power Saver caps (piano-cpufreq-bat0/1, 1785 / 1958). "Just usable": cpu6-7 1958.4
-// is the stock daily scene's cap at 37-39 C (Android's UI at a warm skin) and where a System Settings pane measured ~1.0 s
-// (w7: the 1958 MHz skin step); one level lower (1689.6) is -14 % clock on the main thread. cpu0-5 1555.2 is the stock daily
-// scene's cap at 41-44 C (background and system work; the UI threads run on cpu6-7). No launch pin can lift above it.
-// battery-low takes the same cap whatever the mode; with the switch 0 there it takes the Power Saver caps (saverP / saverE), which
-// Automatic and High Power do not otherwise apply (their profile's power is external).
+// The explicit user mode uses the highest OPP at or below 2.4 GHz and any
+// lower user caps. A zero runtime cap leaves the profile ceiling in force.
+// For battery-low the caller supplies Piano's independent guard limits.
 inline uint32_t lowPowerCapMhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s, uint32_t saverP = 0, uint32_t saverE = 0)
 {
   if (s == PowerState::batteryLow) return pMhz ? (cluster ? pMhz : eMhz) : (cluster ? saverP : saverE);

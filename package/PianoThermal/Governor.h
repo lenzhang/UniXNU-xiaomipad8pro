@@ -575,6 +575,7 @@ class Governor {
   }
   bool aboveSustained() const { return above_; }
   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
+  void setBatteryKhz(uint32_t khz) { config_.batteryKhz = khz; }
   void setHispeedKhz(uint32_t khz) { config_.hispeedKhz = khz; }
   void clampPerfKhz(uint32_t khz)
   {
