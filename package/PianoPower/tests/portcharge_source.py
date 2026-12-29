@@ -32,6 +32,7 @@ logged = re.search(r"^static bool panLogged.*$", source, re.M)
     function(n) for n in ("cancelPan", "requeuePan", "serviceMca", "pumpMca", "cpAnswered", "filterCpWrites", "relinkMca",
                           "sourceSettleView", "channelReceive")) +
     "".join(function(n, True) for n in ("panUnanswered", "pumpCharger")))
+(out / "portcharge_pen.inc").write_text(function("servicePen", True))
 votes = function("publishVotes", True)
 (out / "portcharge_votes.inc").write_text(
     "#define PORTCHARGE_VOTES 1\n" + between("static const char *iclVote(", "\n}\n") + votes if votes else "")

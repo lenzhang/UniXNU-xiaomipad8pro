@@ -68,6 +68,7 @@ static const struct {uint32_t property; const char *key;} kAllProps[] = {
     {PIANO_MCA_OTG_BOOST, "otg_boost"},
     {PIANO_MCA_OTG_GATE, "otg_gate"},
     {PIANO_MCA_PEN_BOOST, "pen_boost"},
+    {PIANO_MCA_PEN_VOLTAGE, "pen_boost_voltage"},
     {PIANO_MCA_QC_VOLT, "qc_volt"},
     {PIANO_MCA_AICL_ENABLE, "aicl_enable"},
     {PIANO_MCA_RERUN_AICL, "rerun_aicl"},
@@ -154,6 +155,22 @@ void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed)
     fwset_resolve();   /* the active firmware set's ids (piano-fwset; os3 resolves to the constants) */
 }
 
+/* A channel's request ends without an answer of the firmware's. */
+static void aux_end(PianoMcaAux *a, int32_t result)
+{
+    if (!a || !(a->wanted || a->in_flight)) return;
+    a->wanted = a->in_flight = 0;
+    a->result = result;
+    a->reply_len = 0;
+    a->done = 1;
+}
+
+/* The channel the request in flight belongs to; NULL: the cycle's or a policy write. */
+static PianoMcaAux *aux_sent(const PianoMca *m)
+{
+    return m->aux && m->aux->in_flight ? m->aux : m->pen && m->pen->in_flight ? m->pen : 0;
+}
+
 static void reset_attach(PianoMca *m)
 {
     m->hv = McaHvOff;
@@ -167,6 +184,7 @@ void piano_mca_link(PianoMca *m, int up)
     m->cursor = NO_CYCLE;
     m->in_flight = m->refresh_wanted = m->refresh_restarts = 0;
     m->queued = m->sent_write = 0;
+    aux_end(m->pen, -54);   /* its owner is told: the rail's state is its to settle */
     piano_mca_pan_cancel(m);
     m->pan_enabled = 0;
     m->ucsi = 0;
@@ -295,11 +313,25 @@ int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uin
     }
 }
 
-int piano_mca_aux_request(PianoMca *m, int write, uint32_t property, const uint8_t *data, uint32_t len)
+void piano_mca_allow_pen(PianoMca *m, PianoMcaAux *pen)
 {
-    PianoMcaAux *a = m->aux;
+    if (pen) zero(pen, sizeof *pen);
+    m->pen = pen;
+}
+
+int piano_mca_pen_allowed(int write, uint32_t property, uint32_t value)
+{
+    if (!write) return property == PIANO_MCA_BUS_VOLTAGE;
+    if (property == PIANO_MCA_PEN_BOOST) return value == PIANO_MCA_PEN_ON || value == PIANO_MCA_PEN_OFF;
+    return property == PIANO_MCA_PEN_VOLTAGE &&
+           (value == PIANO_MCA_PEN_MV(5000) || value == PIANO_MCA_PEN_MV(5200) || value == PIANO_MCA_PEN_MV(5500) ||
+            value == PIANO_MCA_PEN_MV(6000) || value == PIANO_MCA_PEN_MV(6500));
+}
+
+static int aux_queue(PianoMcaAux *a, int write, uint32_t property, const uint8_t *data, uint32_t len, int allowed)
+{
     if (!a) return -1;
-    if (a->wanted || a->in_flight || len > 16 || !piano_mca_aux_allowed(write, property, data, len)) {
+    if (a->wanted || a->in_flight || !allowed) {
         a->refused++;
         return -1;
     }
@@ -311,6 +343,28 @@ int piano_mca_aux_request(PianoMca *m, int write, uint32_t property, const uint8
     a->done = 0;
     a->wanted = 1;
     return 0;
+}
+
+int piano_mca_aux_request(PianoMca *m, int write, uint32_t property, const uint8_t *data, uint32_t len)
+{
+    return aux_queue(m->aux, write, property, data, len, len <= 16 && piano_mca_aux_allowed(write, property, data, len));
+}
+
+int piano_mca_pen_request(PianoMca *m, int write, uint32_t property, uint32_t value)
+{
+    uint8_t data[4];
+    put32(data, value);
+    return aux_queue(m->pen, write, property, data, sizeof data, piano_mca_pen_allowed(write, property, value));
+}
+
+int piano_mca_pen_take(PianoMca *m, int32_t *retcode, uint32_t *value)
+{
+    PianoMcaAux *a = m->pen;
+    if (!a || !a->done) return 0;
+    a->done = 0;
+    *retcode = a->result;
+    *value = a->reply_len == 4 ? le32(a->reply) : 0;
+    return 1;
 }
 
 int piano_mca_aux_take(PianoMca *m, int32_t *retcode, uint8_t *data, uint32_t *len)
@@ -385,11 +439,12 @@ int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t
 uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
 {
     if (m->in_flight) return 0;
-    if (m->aux && m->aux->wanted) {
-        PianoMcaAux *a = m->aux;
+    PianoMcaAux *const a = m->aux && m->aux->wanted ? m->aux : m->pen && m->pen->wanted ? m->pen : 0;
+    if (a) {
         const uint32_t wire = mca_wire(a->property);
         if (!wire) {   /* the set does not know this property (a set without MiPPS ids): never on the wire */
             a->refused++;
+            if (a == m->pen) aux_end(a, -19);
             a->wanted = 0;
             return 0;
         }
@@ -723,12 +778,11 @@ void piano_mca_timeout(PianoMca *m)
 {
     if (!m->in_flight) return;
     m->timeouts++;
-    if (m->aux && m->aux->in_flight) {
-        if (m->source_reads && m->aux->write) m->source_uncertain = 1;
-        m->in_flight = m->aux->in_flight = 0;
-        m->aux->result = -60;
-        m->aux->reply_len = 0;
-        m->aux->done = 1;
+    PianoMcaAux *const a = aux_sent(m);
+    if (a) {
+        if (a == m->aux && m->source_reads && a->write) m->source_uncertain = 1;   /* the pen's owner settles its own */
+        m->in_flight = 0;
+        aux_end(a, -60);
         return;
     }
     if (m->sent_write) {
@@ -757,10 +811,11 @@ void piano_mca_unsent(PianoMca *m, int drop)
     if (!m->in_flight) return;
     const int write = m->sent_write;
     m->in_flight = m->sent_write = 0;
-    if (m->aux && m->aux->in_flight) {
-        m->aux->in_flight = 0;
-        m->aux->wanted = 1;
-        m->aux->sent--;
+    PianoMcaAux *const a = aux_sent(m);
+    if (a) {
+        a->in_flight = 0;
+        a->wanted = 1;
+        a->sent--;
     }
     if (write && drop) drop_write(m);
 }
@@ -896,8 +951,8 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         if (!retcode) taken(m, property, m->late_value);
         return McaLateWritten;
     }
-    if (m->aux && m->aux->in_flight && m->in_flight && seq == m->seq && property == m->sent_property && opcode == m->sent_opcode) {
-        PianoMcaAux *a = m->aux;
+    PianoMcaAux *const a = aux_sent(m);
+    if (a && m->in_flight && seq == m->seq && property == m->sent_property && opcode == m->sent_opcode) {
         m->in_flight = a->in_flight = 0;
         a->result = (int32_t)retcode;
         a->reply_len = 0;

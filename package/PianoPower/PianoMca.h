@@ -66,7 +66,11 @@ extern "C" {
 #define PIANO_MCA_AICL_STATUS 0x2029u     /* 4 bytes */
 /* The firmware's own view of the port and the float voltage, read for the diag line (docs/ubuntu-history/device.md §3.1). */
 #define PIANO_MCA_OTG_BOOST 0x200du       /* OTG boost status */
-#define PIANO_MCA_PEN_BOOST 0x200fu       /* pen/wireless boost readback, source profile only */
+#define PIANO_MCA_PEN_BOOST 0x200fu       /* pen boost: read in the source profile's cycle, written by the pen's channel only */
+#define PIANO_MCA_PEN_ON 0x20101u         /* the only values it is ever written (linux-sm8750-piano 7f8d6bed, xiaomi_mca.c) */
+#define PIANO_MCA_PEN_OFF 0x20100u
+#define PIANO_MCA_PEN_VOLTAGE 0x2010u     /* pen boost voltage: bit 16 and millivolts, five values */
+#define PIANO_MCA_PEN_MV(mv) (0x10000u | (mv))
 #define PIANO_MCA_OTG_GATE 0x200eu        /* OTG gate status */
 #define PIANO_MCA_TYPEC_MODE 0x21015u
 #define PIANO_MCA_SNK_SRC 0x21022u        /* sink/source mode */
@@ -209,6 +213,8 @@ typedef struct {
     /* MiPPS (ChargeMipps.h): the auxiliary request channel, owned by the caller (piano_mca_allow_mipps); NULL: none. One request at
      * a time, sent before the cycle's next read, only to the properties piano_mca_aux_allowed names. A pointer: PianoPower's size cap. */
     struct PianoMcaAux *aux;
+    /* The pen transmitter's supply (PenCharger/PenSupply.h): a second auxiliary channel of the same kind with its own list. */
+    struct PianoMcaAux *pen;
 } PianoMca;
 
 /* Parallel input protection runs on the transport thread even when gauge I/O
@@ -329,6 +335,12 @@ void piano_mca_allow_mipps(PianoMca *m, PianoMcaAux *aux);   /* aux NULL: withdr
 int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uint32_t len);
 int piano_mca_aux_request(PianoMca *m, int write, uint32_t property, const uint8_t *data, uint32_t len);
 int piano_mca_aux_take(PianoMca *m, int32_t *retcode, uint8_t *data, uint32_t *len);
+/* The pen supply's channel, the same contract: VBUS is read, the boost is switched on or off, its voltage is one of five. Every
+ * request accepted is answered through piano_mca_pen_take, also when the link goes (-54) or the set lacks the property (-19). */
+void piano_mca_allow_pen(PianoMca *m, PianoMcaAux *pen);
+int piano_mca_pen_allowed(int write, uint32_t property, uint32_t value);
+int piano_mca_pen_request(PianoMca *m, int write, uint32_t property, uint32_t value);
+int piano_mca_pen_take(PianoMca *m, int32_t *retcode, uint32_t *value);
 uint32_t piano_mca_icl_for(int type, uint32_t pdo5v_ma);
 uint32_t piano_mca_fcc_for(int tbat_valid, int32_t tbat_c, int hv);
 int piano_mca_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);

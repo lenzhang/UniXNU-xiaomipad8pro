@@ -135,6 +135,9 @@ bash "$P/tests/run-battery-health-host.sh"
 # and the 10 s bound for a flapping cable.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/wake_on_plug_host.cpp" -o "$T/wake_on_plug_host"
 "$T/wake_on_plug_host" || { echo "Error: PianoPower wake-on-plug host tests failed" >&2; exit 1; }
+# The pen on its magnetic dock (PenCharger/): the SC96231's state machine over the wire, and Hall sensor to rail and back through
+# this driver's own worker code, the codec and the SC8541's gate.
+bash "$P/PenCharger/tests/run-pen-host.sh" || { echo "Error: PianoPower pen charger host tests failed" >&2; exit 1; }
 # The kernel's calendar uses the same arithmetic: k27 0060 adds PmicRtc.h unchanged as osfmk/arm64/piano_rtc.h.
 for p in "$D"/patches/k27/0060-*.patch; do
   [ -f "$p" ] || continue
@@ -182,7 +185,8 @@ else
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
   echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: eligible third-party PPS can still use the pump)" >&2
 fi
-python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
+python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$P/PenCharger/PenPower.cpp" \
+  "$P/PenCharger/PianoPenCharger.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
   "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$P/AcDebounce.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \

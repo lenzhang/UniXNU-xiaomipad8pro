@@ -50,6 +50,7 @@
       "otg_boost": "0x200d",
       "otg_gate": "0x200e",
       "pen_boost": "0x200f",
+      "pen_boost_voltage": "0x2010",
       "aicl_enable": "0x2012",
       "rerun_aicl": "0x2013",
       "restart_aicl": "0x2014",

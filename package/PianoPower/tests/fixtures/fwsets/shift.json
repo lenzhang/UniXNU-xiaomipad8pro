@@ -9,7 +9,7 @@
     "ids": {
       "status": "0x2001", "usb_type": "0x20001", "bus_voltage": "0x20002", "bus_current": "0x20004", "fcc": "0x2005",
       "term_current": "0x2006", "term_volt": "0x2007", "icl": "0x2008", "lpd_status": "0x2000a", "real_type": "0x2000c",
-      "otg_boost": "0x200d", "otg_gate": "0x200e", "pen_boost": "0x200f", "aicl_enable": "0x2012", "rerun_aicl": "0x2013",
+      "otg_boost": "0x200d", "otg_gate": "0x200e", "pen_boost": "0x200f", "pen_boost_voltage": "0x2010", "aicl_enable": "0x2012", "rerun_aicl": "0x2013",
       "restart_aicl": "0x2014", "input_suspend": "0x2019", "otg_cfg": "0x201a", "cid_cfg": "0x201b", "cp_state": "0x201c",
       "qc_pulse": "0x201d", "qc_volt": "0x2011", "aicl_status": "0x2029", "pack_voltage": "0x2026", "pack_current": "0x2027",
       "tbat": "0x202a", "charge_enable": "0x2003", "verify": "0x21002", "mipps_version": "0x21003", "mipps_vdm_base": "0x21003",

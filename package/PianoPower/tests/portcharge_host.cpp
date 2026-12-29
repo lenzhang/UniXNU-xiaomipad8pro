@@ -21,6 +21,7 @@
 #include "ReverseVbus.h"
 #undef private
 #include "FirmwareSource.h"
+#include "PenCharger/PenPower.h"
 #include "ChargePumpMca.h"
 #include "ChargeMipps.h"
 #include "ChargeLink.h"
@@ -213,6 +214,13 @@ class PianoPower {
   static void channelReceive(void *context, const uint8_t *data, uint32_t length);
 
   void serviceSource(uint64_t) {}
+#ifdef PORTCHARGE_PEN              // PenCharger/tests/pen_worker_host.cpp: the shipping servicePen with the pen's own code
+  uint32_t fShutdownAsk = 0;
+  void servicePen(uint64_t now);
+#else
+  void servicePen(uint64_t) {}
+#endif
+  bool portHeld() const {return fMca.source_blocks_writes || pianopen::penPowerDirty();}
   void stepPolicy(uint64_t now) {++decisions; if (onPolicy) onPolicy(now);}
   void stepQuiet(uint64_t) {}
   void publishDpUsbc(uint64_t = 0) {}
@@ -228,6 +236,9 @@ class PianoPower {
   bool cpMcaAuthCurrent() const {return authenticated;}
   bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false) const {return standard;}
 };
+#ifndef PORTCHARGE_PEN
+bool pianopen::penPowerDirty() {return false;}
+#endif
 #include "portcharge_code.inc"
 #include "portcharge_votes.inc"
 

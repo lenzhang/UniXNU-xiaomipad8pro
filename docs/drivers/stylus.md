@@ -463,16 +463,28 @@ starts a fresh session. [SC96231 telemetry][k-dock-telemetry];
 [state/deadline policy][k-dock-state];
 [sc96231_work, sc96231_prepare, sc96231_complete][k-dock-driver].
 
-### Darwin gaps and limits of the hardware evidence
+### Darwin driver and limits of the hardware evidence
 
-PianoPower already has the ADSP/GLINK/MCA transport and constrained property
-writes. Its property list and write allowlists do not contain the Linux pen
-boost properties, and there is no SC96231 client or pen-dock state machine in
-the inspected package. Existing battery/USB charger support does not enable
-this transmitter. The `IsWireless=false` adapter field describes the tablet's
-power-source presentation, not proof that a pen coil is absent.
-[PianoMca.h:properties][p-mca-h];
-[PianoMca.c:piano_mca_write_allowed, piano_mca_write_allowed_for][p-mca];
+`package/PianoPower/PenCharger/` is the client, on by default whenever PianoPower
+may write to the charger. `PianoPenCharger` owns I2C13 by bit-bang, the eight dock
+interrupts, GPIO14 and GPIO99, and runs the state machine. PianoPower's worker
+owns the rail: it reads VBUS, forces the SC8541's OVP gate off, raises the boost
+through properties `0x2010` and `0x200f`, and undoes both. USB power, a USB loan,
+the charge pump, sleep and shutdown come before the pen; charging policy, MiPPS and
+the pump wait until the rail is confirmed off and the gate is back. A protection
+stop is kept until the pen is seated again. The charger's MTP is never programmed
+and no thermal limit is set here: over-temperature and over-current are the
+SC96231's own, reported by its interrupts.
+
+The driver publishes a `PenCharger` dictionary on its IOService (`Phase`, `Docked`,
+`Attached`, `Charging`, `Full`, `StopReason`, `StopIrq`, `PenSOC`, `BleMacAddress`
+and error counts) and sends `kIOMessageServicePropertyChange` when a pen is attached
+or gone. `BleMacAddress` identifies a person's pen: keep it out of public evidence.
+**Host tests only so far; nothing here has run on a tablet.** Files and origins:
+[UPSTREAM](../../package/PianoPower/PenCharger/UPSTREAM).
+
+The `IsWireless=false` adapter field describes the tablet's power-source
+presentation, not proof that a pen coil is absent.
 [PianoBattery.cpp:adapter properties][p-battery].
 
 The board DTS and binding establish a wireless pen transmitter and magnetic
@@ -509,9 +521,9 @@ subject to the gates in the next section.
 | M80p encryption, bonding and persistent reconnect | unknown | Host route exists; owner HID checks pending; assist only detects protocol start. [BT status](bluetooth.md), [LeReadyAssist][b-h4]. | Successful security, input and reconnect, then a separate persistence check without publishing keys. |
 | Stylus HID descriptor/report and cross-stream state owner | ours-missing | Touch Screen/Finger is the panel's current output. [Screen][t-screen]. | Digitizer/Pen + Stylus fields and coherent timestamps with no duplicate cursor. |
 | 27.3 tablet/AppKit and Pencil-specific behavior | unknown | Current source documents finger publication; Apple defines tablet APIs and Pencil change-mode separately. [Driver][t-driver], [tablet API][apple-tablets], [Pencil API][apple-pencil]. | Observe range, tip, real pressure, tilt and supported buttons in an AppKit event probe and drawing app. |
-| Magnetic transmitter and Hall wiring in reference | ours-missing | DTS/binding specify SC96231 and six Hall/two keyboard inputs; PianoPower has no dock client. [DTS][k-dock-dt], [binding][k-dock-binding], [MCA header][p-mca-h]. | Separately reviewed attachment-only observation, then a dedicated transmitter implementation. |
-| Pen boost supply and charge-pump coordination | ours-missing | Linux `xiaomi_mca_pen_on/off` uses `0x200f/0x2010`; Darwin allowlists omit them. [Linux MCA][k-mca], [our MCA][p-mca]. | Guarded provider, rollback, wired-source priority and sleep/fault handover before power trials. |
-| Dock battery/full telemetry publication | ours-missing | Linux `sc96231_update_pen/get_property` supplies it; no corresponding Darwin client. [Telemetry][k-dock-telemetry], [driver][k-dock-driver], [our battery][p-battery]. | Valid/stale state and source reconciliation with any later BLE battery service. |
+| Magnetic transmitter and Hall wiring in reference | ours, host-tested | `PenCharger/PianoPenCharger.cpp`, `PenChargerSession.h`, `PenBoard.h`. [DTS][k-dock-dt], [binding][k-dock-binding]. | First seat on a tablet: pins, chip handshake, firmware version. |
+| Pen boost supply and charge-pump coordination | ours, host-tested | `PenCharger/PenSupply.h` and `PianoPower::servicePen` use `0x200f/0x2010` and SC8541 register `0x40`. [Linux MCA][k-mca], [our MCA][p-mca]. | On a tablet: rail up, a cable during a charge, sleep during a charge. |
+| Dock battery/full telemetry publication | ours, host-tested | `PenCharger` property: `PenSOC`, `Full`, `Charging`. [Telemetry][k-dock-telemetry], [driver][k-dock-driver]. | Source reconciliation with any later BLE battery service. |
 | Detached BLE battery source | unknown | No pen service inventory; dock capacity alone says nothing about detached GATT telemetry. [Telemetry][k-dock-telemetry], [HOGP][hogp]. | Inspect Battery Level or vendor report, including detached update behavior. |
 | Coil electrical design and safe measured charging envelope | unknown | DTS/binding stop at supply/controller/GPIO topology; firmware owns the wireless protocol. [DTS][k-dock-dt], [binding][k-dock-binding], [driver][k-dock-driver]. | Public schematic/datasheet evidence and a separately authorized attended power qualification. |
 

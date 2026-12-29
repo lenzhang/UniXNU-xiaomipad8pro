@@ -35,7 +35,7 @@ int main()
   for (unsigned i = 0; i < kPins; ++i) {
     s.gpio1[i] = gpio[i] + 1;
     s.masked[i] = 0x300;
-    s.lead[i] = i < kFirst ? i : kFirst;
+    s.wakeSlot[i] = i < kFirst ? i : kFirst;
   }
   for (unsigned i = 0; i < kPins; ++i) {
     uint32_t *page = &block[gpio[i] * kStride / 4];
