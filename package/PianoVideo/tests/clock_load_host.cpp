@@ -236,6 +236,7 @@ static void sequenceTests()
 
 int main()
 {
+  decodeQuiet = 0;
   ladderTests();
   auWindowTests();
   tableTests();

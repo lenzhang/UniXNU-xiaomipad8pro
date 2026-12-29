@@ -14,6 +14,7 @@ constexpr unsigned kIOPMSetACAdaptorConnected = PIANO_IOPM_SET_AC_ADAPTOR_CONNEC
 constexpr unsigned kIOPMFairValue = 0, kIOPMGoodValue = 1;
 constexpr auto kIOPMPSCycleCountKey = "CycleCount", kIOPMPSDesignCapacityKey = "DesignCapacity",
                kIOPMPSSerialKey = "Serial", kIOPMPSBatteryHealthKey = "BatteryHealth",
+               kIOPMPSAmperageKey = "Amperage", kIOPMPSVoltageKey = "Voltage", kBatteryHidKey = "BatteryHID",
                kIOPMPSAdapterDetailsKey = "Adapter", kIOPMPSAdapterDetailsFamilyKey = "Family",
                kIOPMPSAdapterDetailsWattsKey = "Watts", kIOPMPSAdapterDetailsVoltage = "Voltage",
                kIOPMPSAdapterDetailsAmperageKey = "Amperage", kIOPMPSAdapterDetailsIDKey = "ID",

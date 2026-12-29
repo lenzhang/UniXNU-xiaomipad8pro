@@ -170,6 +170,6 @@ int main()
 binary = build / 'arena_metadata_host'
 checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
     '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks, '-I', video, '-I', tests,
+subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks, '-I', video, '-I', video.parent / 'PianoPower', '-I', tests,
                 '-I', video.parent / 'include', '-I', build / 'gen', unit, '-o', binary], check=True)
 subprocess.run([binary], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})

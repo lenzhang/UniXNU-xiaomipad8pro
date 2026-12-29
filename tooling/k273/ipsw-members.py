@@ -29,8 +29,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
-URL = ('https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/'
-       'UniversalMac_27.3_26C5035r_Restore.ipsw')
+URL = ('https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/'
+       'UniversalMac_27.3.1_26C91_Restore.ipsw')
 STREAMS = 4
 # The components the line uses (UniXNU profile [ipsw].fetch + the userdata windows).
 DEFAULT = ['KernelCache', 'DeviceTree', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache',

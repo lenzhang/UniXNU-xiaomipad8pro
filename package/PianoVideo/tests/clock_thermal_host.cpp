@@ -482,6 +482,7 @@ static void schedulingTests()
 
 int main()
 {
+  decodeQuiet = 0;
   capTests();
   bandTests();
   sequenceTests();

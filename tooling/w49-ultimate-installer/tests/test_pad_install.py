@@ -154,6 +154,12 @@ class InstallTests(unittest.TestCase):
             path.chmod(0o700)
             self.env[key] = str(path)
         self.write("repo/tooling/persist/common.py", COMMON)
+        self.write("repo/tooling/adt/memory_plan.py", (HERE.parents[1] / "adt/memory_plan.py").read_text())
+        for item in (HERE.parents[2] / "firmware/memory").iterdir():
+            if item.is_file():
+                target = self.repo / "firmware/memory" / item.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(item.read_bytes())
         # The regress read-back after the final boot (tooling/regress/INTEGRATION.md): a stub that records its argv and answers
         # with the RESULT line run-regress.py prints; FAKE_REGRESS=FAIL makes it report one broken row (exit 1).
         self.write("repo/tooling/regress/run-regress.py", '''import json, os, pathlib, sys

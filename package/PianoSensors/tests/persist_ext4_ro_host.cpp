@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-// c++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ persist_ext4_ro_host.cpp ../SensorsPack.c -o /tmp/persist-ext4-ro-host && /tmp/persist-ext4-ro-host
+// c++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I../../PianoPower -x c++ persist_ext4_ro_host.cpp ../SensorsPack.c -o /tmp/persist-ext4-ro-host && /tmp/persist-ext4-ro-host
 #include "../PersistExt4Verify.h"
 
 #include <algorithm>

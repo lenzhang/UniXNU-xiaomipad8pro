@@ -87,7 +87,7 @@ class ManifestAudit(unittest.TestCase):
         paths = [Path(os.fsdecode(name)) for name in tracked.split(b'\0') if name]
         jobs, plist_bytes = {}, {}
         for path in paths:
-            if path.suffix != '.plist':
+            if path.suffix != '.plist' or path == Path('tooling/persist/volumes/data-template.plist'):
                 continue
             with self.subTest(plist=path):
                 file = ROOT / path

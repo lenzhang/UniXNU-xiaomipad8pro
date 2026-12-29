@@ -170,11 +170,11 @@ void streams() {
     {"hvc1 1080p Main10", hvc1, 1920, 1080, hevc(10, 1920, 1080, 120), true, true},
     {"hvc1 1088 rows, window 1080", hvc1, 1920, 1080, hevc(8, 1920, 1088, 120, 8), true, true},
     {"hev1 1088 rows, container 1080", hev1, 1920, 1080, hevc(10, 1920, 1088, 120), true, true},
-    {"hvc1 1080p level 4.1", hvc1, 1920, 1080, hevc(8, 1920, 1080, 123), false, true},
-    {"hvc1 2160p Main10", hvc1, 3840, 2160, hevc(10, 3840, 2160, 153), false, true},
-    {"hev1 2160p Main", hev1, 3840, 2160, hevc(8, 3840, 2160, 150), false, true},
+    {"hvc1 1080p level 4.1", hvc1, 1920, 1080, hevc(8, 1920, 1080, 123), true, true},
+    {"hvc1 2160p Main10", hvc1, 3840, 2160, hevc(10, 3840, 2160, 153), true, true},
+    {"hev1 2160p Main", hev1, 3840, 2160, hevc(8, 3840, 2160, 150), true, true},
     {"avc1 1080p", avc1, 1920, 1080, avcfixture::Stream(1920, 1080, 42).avcc, true, true},
-    {"avc1 2160p", avc1, 3840, 2160, avcfixture::Stream(3840, 2160, 52, 4, 4).avcc, false, true},
+    {"avc1 2160p", avc1, 3840, 2160, avcfixture::Stream(3840, 2160, 52, 4, 4).avcc, true, true},
   };
   unsigned starts = 0;
   for (bool wide : {false, true}) for (const auto &s : table) {

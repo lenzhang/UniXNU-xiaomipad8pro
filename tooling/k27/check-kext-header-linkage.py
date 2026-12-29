@@ -73,7 +73,7 @@ def parse_condition(directive, rest):
     negated = directive == 'ifndef' or (directive == 'if' and rest.lstrip().startswith('!'))
     idents = re.findall(r'[A-Za-z_]\w*', rest)
     if directive == 'if':
-        idents = [i for i in idents if i != 'defined']
+        idents = [i for i in idents if i not in ('defined', '__cplusplus')]
     kinds = {'KERNEL' if i == 'KERNEL' else 'HOST' for i in idents if i == 'KERNEL' or 'HOST_TEST' in i}
     kind = None
     if len(idents) == 1 and len(kinds) == 1:      # `#ifdef KERNEL`, `#if defined(X_HOST_TEST)`; anything compound is not trusted
@@ -192,7 +192,7 @@ def tracked_headers():
     out = subprocess.run(['git', '-C', str(ROOT), 'ls-files', 'package'], capture_output=True, text=True)
     names = out.stdout.split() if out.returncode == 0 else [str(p.relative_to(ROOT)) for p in (ROOT / 'package').rglob('*')]
     return [ROOT / n for n in sorted(names)
-            if n.endswith(('.h', '.hpp')) and '/tests/' not in n and (ROOT / n).is_file()]
+            if n.endswith(('.h', '.hpp')) and '/tests/' not in n.lower() and '/test/' not in n.lower() and (ROOT / n).is_file()]
 
 
 def lint(paths):

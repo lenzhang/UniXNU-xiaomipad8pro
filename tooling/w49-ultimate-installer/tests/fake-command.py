@@ -110,6 +110,55 @@ elif name == "maint-shell":
         print("MAINT_READY")
     elif state["mode"] != "maint":
         raise AssertionError(command)
+    elif command == "/bin/busybox base64 < /sys/firmware/fdt":
+        if state.get("fdt_error"):
+            sys.exit(1)
+        def _fdt_pad(b):
+            return b + bytes((-len(b)) % 4)
+        def _make_piano_fdt():
+            strings, st = bytearray(), bytearray()
+            def str_off(name):
+                key = name.encode() + b"\0"
+                at = strings.find(key)
+                if at < 0:
+                    at = len(strings)
+                    strings.extend(key)
+                return at
+            def begin(name):
+                st.extend(struct.pack(">I", 1) + _fdt_pad(name.encode() + b"\0"))
+            def end():
+                st.extend(struct.pack(">I", 2))
+            def prop(name, data):
+                st.extend(struct.pack(">III", 3, len(data), str_off(name)) + _fdt_pad(data))
+            def cells():
+                prop("#address-cells", struct.pack(">I", 2))
+                prop("#size-cells", struct.pack(">I", 2))
+            begin("")
+            prop("compatible", b"xiaomi,piano\0")
+            cells()
+            banks = [(0x80000000, 0x80000000), (0x100000000, 0x80000000),
+                     (0x880000000, 0x380000000)]
+            begin("ddr-regions")
+            for i, (base, size) in enumerate(banks):
+                prop(f"region{i}", struct.pack(">QQ", base, size))
+            end()
+            begin("memory")
+            prop("device_type", b"memory\0")
+            prop("reg", b"".join(struct.pack(">QQ", b, s) for b, s in banks))
+            end()
+            begin("reserved-memory")
+            cells()
+            end()
+            end()
+            st.extend(struct.pack(">I", 9))
+            reserves = bytes(16)
+            off_rsv = 40
+            off_struct = off_rsv + len(reserves)
+            off_strings = off_struct + len(st)
+            total = off_strings + len(strings)
+            hdr = struct.pack(">10I", 0xd00dfeed, total, off_struct, off_strings, off_rsv, 17, 16, 0, len(strings), len(st))
+            return hdr + reserves + bytes(st) + bytes(strings)
+        print(base64.b64encode(_make_piano_fdt()).decode())
     elif command.startswith("dd if=/dev/sda bs=4096 ") and command.endswith("| /bin/busybox sha256sum"):
         print(state["esp_sha"] + "  -")
     elif "SDAM_OK" in command:

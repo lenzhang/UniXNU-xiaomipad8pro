@@ -125,7 +125,9 @@ class Pins(unittest.TestCase):
                                  tuple(members['OS']['decrypted'][k] for k in ('file', 'size', 'sha256')))
                 self.assertEqual(str(uuid.UUID(window['volume_uuid'])).upper(), window['volume_uuid'])
         for value in (lambda p: p['ipsw']['build'], lambda p: p['kernelcache']['sha256'], lambda p: p['root']['os_window']['volume_uuid']):
-            self.assertEqual(len({value(p) for p in BUILDS.values()}), len(BUILDS), 'two builds share an identity')
+            distinct = {k: v for k, v in BUILDS.items() if k != 'pins.json'}
+            self.assertEqual(len({value(p) for p in distinct.values()}), len(distinct), 'two builds share an identity')
+            self.assertEqual(value(BUILDS['pins.json']), value(BUILDS['pins-26c91.json']))
 
     def test_root_layout_and_reference_manifest(self):
         mib = 1 << 20
@@ -354,8 +356,8 @@ class VerifyRoot(unittest.TestCase):
                 return out.getvalue()
 
             for part in (pins['root']['systemos'], pins['root']['image']):
-                part.pop('reference_build')
-            del pins['root']['systemos']['file_manifest']
+                part.pop('reference_build', None)
+            pins['root']['systemos'].pop('file_manifest', None)
             text = both()
             manifest = json.loads(made.read_text())
             self.assertEqual(text.count(manifest['digest']), 2, text)
@@ -513,8 +515,8 @@ class Scripts(unittest.TestCase):
             pins_path = fixture / 'pins.json'
             env = dict(os.environ, K273_KERNEL=str(kernel), K273_KC=str(kernel), K273_INPUTS=str(root.parent),
                        K273_ROOT='k273', PIANO_KC_ONLY='0', PIANO_EXTRA_ARGS='', K273_ROOT_PART='')
-            for name, expected in [('pins.json', 'linux_data'), ('pins-26c60.json', 'linux_rootfs'),
-                                   ('pins-26c91.json', 'linux_rootfs')]:
+            for name, expected in [('pins.json', 'linux_rootfs'), ('pins-26c5035r.json', 'linux_data'),
+                                   ('pins-26c60.json', 'linux_rootfs'), ('pins-26c91.json', 'linux_rootfs')]:
                 with self.subTest(pins=name):
                     pins_path.write_bytes((R / name).read_bytes())
                     pins = json.loads(pins_path.read_text())

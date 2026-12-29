@@ -97,3 +97,5 @@ tooling/w49-ultimate-installer/tests/test_pad_install.py  # lockf
 tooling/w49-ultimate-installer/tests/test_rollback_removals.py  # lockf
 tooling/w49-ultimate-installer/tests/test_unit_lock.py  # lockf
 tooling/w49-ultimate-installer/tests/test_userland_gate.py  # codesign
+tooling/benchmarks/tests/test_modes_host.c  # macOS headers and frameworks
+userland/piano-thermald/tests/daemon_host.m  # macOS headers and frameworks

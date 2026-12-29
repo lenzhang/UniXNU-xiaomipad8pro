@@ -81,7 +81,7 @@ def build_client(tmp):
 class History(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        work = tempfile.TemporaryDirectory(dir=ROOT / 'private')
+        work = tempfile.TemporaryDirectory()
         cls.addClassCleanup(work.cleanup)
         cls.tmp = Path(work.name)
         build_client(cls.tmp)

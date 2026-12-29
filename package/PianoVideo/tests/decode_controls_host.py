@@ -22,10 +22,13 @@ unit.write_text('''
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-struct sysctl_req { int *newptr; int output, error; };
+struct sysctl_req { int *newptr; int output, error; void *oldptr = (void *)1; };
 struct sysctl_oid { const char *name; int (*handler)(sysctl_oid *,void *,int,sysctl_req *); };
 static bool root = false;
+void *IOMallocData(size_t n){return std::malloc(n);}
+void IOFreeData(void *p,size_t){std::free(p);}
 int kauth_cred_get(){return 0;}
 bool kauth_cred_issuser(int){return root;}
 int sysctl_handle_int(sysctl_oid *,int *value,int,sysctl_req *req){
@@ -37,6 +40,7 @@ constexpr int CTLTYPE_INT=1, CTLFLAG_RW=2, CTLTYPE_STRING=4, CTLFLAG_RD=8;
 sysctl_oid gLatencyOid;
 void piano_video_latency_report(char *out,unsigned long size){std::snprintf(out,size,"timing");}
 int SYSCTL_OUT(sysctl_req *req,const char *out,unsigned long size){
+  if(!out)return req->error;
   assert(size==7 && !std::strcmp(out,"timing"));return req->error;
 }
 void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const char *,decltype(oid.handler) handler){

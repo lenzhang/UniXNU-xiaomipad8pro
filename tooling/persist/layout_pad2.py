@@ -53,7 +53,7 @@ MEASURED = {
 # The partition names the installed driver accepts (package/NativeUfs/RootLayout.h: the store partitions kStorePartitionNames,
 # the shared_data share, the ESP; userdata is Android's own). A table with another name builds unbootable: the A/B size rule's
 # macos_root_a/b, macos_store and linux_area are nowhere in the driver. test_sku_storage.py parses the header so this cannot drift.
-DRIVER_STORE_PARTS = ('linux_rootfs', 'linux_data', 'macos_data')
+DRIVER_STORE_PARTS = ('linux_rootfs', 'linux_data', 'macos_data', 'macos')
 DRIVER_NAMES = DRIVER_STORE_PARTS + ('shared_data', 'esp', 'userdata')
 ALIGN = 2048                       # 8 MiB, every new partition's start and size
 USERDATA_FIRST = 3632128           # stock start (kept; `super` #33 ends at 3632127)

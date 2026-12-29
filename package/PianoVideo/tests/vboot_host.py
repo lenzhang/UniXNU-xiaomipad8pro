@@ -23,7 +23,7 @@ checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
 def run(name, *objects):
     binary = build / name
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks,
-                    '-I', video, '-I', tests, '-I', video.parent / 'include', '-I', build, '-I', build / 'gen',
+                    '-I', video, '-I', video.parent / 'PianoPower', '-I', tests, '-I', video.parent / 'include', '-I', build, '-I', build / 'gen',
                     tests / (name + '.cpp'), build / 'PianoFwSets.o', *objects, '-o', binary], check=True)
     subprocess.run([binary], check=True)
 

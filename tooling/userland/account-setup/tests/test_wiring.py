@@ -129,7 +129,10 @@ class MadeDataVolume(unittest.TestCase):
         fixtures.write(template / f'{seed.TEMPLATE}/English.lproj/Wrong', '')
         inputs = self.tmp / 'inputs'
         for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
-            fixtures.write(inputs / 'apple/26C5035r' / name, b'')
+            fixtures.write(inputs / 'apple/26C91' / name, b'')
+        patcher = mock.patch.object(build_linux.preflight, 'image_problems', return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.recipe = fixtures.write(self.tmp / 'recipe.toml', '[settings]\nuser = "local"\npassword = "hidden-word"\n')
         self.settings = build_linux.Settings(inputs=inputs, output=self.tmp / 'out', collection=fixtures.write(inputs / 'kc-k27-native.bin', b'kc'))
 
@@ -221,7 +224,7 @@ class MadeDataVolume(unittest.TestCase):
         self.assertIn(str(self.recipe), build_linux.STAMP_INPUTS['apfs'](self.settings))
 
     def test_an_extra_overlay_keeps_its_own_disk(self):
-        apple = self.settings.inputs / 'apple/26C5035r'
+        apple = self.settings.inputs / 'apple/26C91'
         extra = fixtures.write(self.tmp / 'extra.tar', b'')
         record = apfs_vm.plan(self.tmp / 'both', *(apple / f'{n}.dmg' for n in ('OS', 'SystemOS.cryptex', 'App.cryptex')),
                               REPO / 'tooling/k273/systemos-shims', overlay=extra, account=self.recipe)

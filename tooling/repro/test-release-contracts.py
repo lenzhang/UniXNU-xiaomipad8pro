@@ -111,7 +111,10 @@ class ManifestContracts(unittest.TestCase):
                 with self.subTest(unit=unit['name'], dest=entry['dest']):
                     self.assertFalse('source' in entry and 'sources' in entry)
                     for name in [entry['source']] if 'source' in entry else entry.get('sources', []):
-                        self.assertTrue(self.public_path(name).is_file(), name)
+                        if entry.get('build') == 'directinfer':
+                            self.relative_path(name)
+                        else:
+                            self.assertTrue(self.public_path(name).is_file(), name)
                     for pattern in entry.get('inputs', []):
                         self.public_path(pattern)
                         if pattern.split('/')[0] == 'out':
@@ -133,7 +136,8 @@ class ManifestContracts(unittest.TestCase):
                         if flag.startswith('-I'):
                             include = flags[index + 1] if flag == '-I' else flag[2:]
                             self.assertTrue(self.public_path(include).is_dir(), include)
-                    self.assertNotIn('private', entry['dest'].casefold().split('/'))
+                    if not entry['dest'].startswith(('/private/var/', '/private/etc/')):
+                        self.assertNotIn('private', entry['dest'].casefold().split('/'))
 
         plan = stage.load_manifest(USERLAND)
         destinations = set()
@@ -152,8 +156,11 @@ class ManifestContracts(unittest.TestCase):
                     # (/usr/local/libexec, /usr/local/bin, Contents/MacOS) are 0755.
                     data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
                                  or dest == LIBEXEC + 'piano-spotlight-plist.pl'
+                                 or dest in (LIBEXEC + 'piano-disabled-jobs', LIBEXEC + 'piano-restored-jobs', stage.NPU_SKEL)
+                                 or dest.startswith((LIBEXEC + 'piano-update/', '/private/etc/', '/Library/Displays/'))
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
-                                 or (dest.startswith(('/Applications/', '/Library/PreferencePanes/'))
+                                 or stage.view_job(dest)
+                                 or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/'))
                                      and '/Contents/' in dest and '/Contents/MacOS/' not in dest))
                     job = entry['kind'] in ('agent', 'daemon')
                     self.assertEqual(entry['mode'], '0644' if job or data_file else '0755')
@@ -284,10 +291,18 @@ class FirmwareWrapper(unittest.TestCase):
             device = root / "device's recipe"
             for name in ('tooling/unixnu.sh', 'scripts/repo_manifest.py', LOCK.name, *nvram_headers):
                 write(device / name, (ROOT / name).read_bytes())
+            for folder in ('firmware/memory', 'firmware/bootmenu/guard'):
+                for item in (ROOT / folder).iterdir():
+                    if item.is_file():
+                        write(device / folder / item.name, item.read_bytes())
             research = root / 'sources'
             write(research / 'DarwinBoot/.git/HEAD', (commit + '\n').encode())
             write(research / 'DarwinBoot/example.txt', b'synthetic source')
             write(research / 'DarwinBoot/DarwinBootPkg/Driver/placeholder.txt', b'driver dir')
+            write(research / 'DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c',
+                  b'#include "PianoMemoryAdt.inc"\n'
+                  b'STATIC VOID AllocateWindowLegacy (VOID) {\n}\n'
+                  b'STATIC UINT64 RunEnd (VOID) {\n}\n')
             cli = write(research / 'UniXNU/unixnu', b'#!/bin/sh\nprintf "%s\\n" "$@"\n')
             cli.chmod(0o755)
             env = dict(child_env(root / 'bin'), UNIXNU_RESEARCH=str(research))
@@ -340,7 +355,7 @@ class ChecksumContracts(unittest.TestCase):
     def test_release_assets_are_repeatable_and_refuse_dirty_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(child_env(root / 'bin'), TAG='v-fixture', ALLOW_NO_SKILL='0',
+            env = dict(child_env(root / 'bin'), TAG='v-fixture', ALLOW_NO_SKILL='0', ALLOW_NO_INSTALLER='1',
                        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
 
             # Keep the job's Git alongside python3 on the fixture's minimal PATH.

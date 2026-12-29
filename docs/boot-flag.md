@@ -4,7 +4,7 @@ One byte selects the next or the persistent boot OS among macOS, Android (HyperO
 boot_a. The codec is `firmware/selector/bootflag.h` (read-only spec here); the shell CLI is
 [bootflag.sh](../tooling/switch/bootflag.sh) and the platform wrappers are
 [piano-boot (Android)](../tooling/android/piano-boot/piano-boot) and
-[piano-boot (Ubuntu)](../tooling/ubuntu/piano-boot/piano-boot). [Switcher UI](switch-apple-ui.md).
+`tooling/ubuntu/piano-boot/piano-boot` (Ubuntu). [Switcher UI](switch-apple-ui.md).
 
 ## The cell
 

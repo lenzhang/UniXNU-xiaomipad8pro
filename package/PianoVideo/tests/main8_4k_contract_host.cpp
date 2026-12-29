@@ -75,9 +75,8 @@ Bytes frameMessage(const Bytes &sample) {
 void admission(const hevcfixture::Fixture &fixture, codec::Config &cfg) {
   vtcontract::FormatReport report;
   const auto start = formatMessage(fixture.hvcc, cc("dsta"));
-  assert(!vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg));
-  assert(!strcmp(report.decision, "hevc-native-envelope"));
-  assert(!codec::nativeAdmitted(cfg) && codec::nativeAdmitted(cfg, true));
+  assert(vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg));
+  assert(codec::nativeAdmitted(cfg));
   assert(vtcontract::formatRequest(start.data(), uint32_t(start.size()), report, &cfg, true));
   assert(report.width == Width && report.height == Height && report.codec == cc("hvc1"));
   assert(cfg.isHevc() && cfg.depth == fixture.depth && cfg.s.profile == (fixture.depth == 8 ? 1u : 2u));

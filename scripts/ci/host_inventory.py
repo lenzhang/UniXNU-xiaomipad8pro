@@ -32,15 +32,29 @@ package('PianoIR', 'enc', 'c')
 package('PianoIR', 'ir gpi setpower')
 package('PianoPolicy', 'sched')
 package('PianoPower', 'critical wake_on_plug')
-package('PianoThermal', 'cpu_icc governor_delivery junction schedutil stall_watch stepwise')
+package('PianoThermal', 'cpu_icc governor_delivery junction schedutil stall_watch stepwise cluster_votes full_idle')
 package('PianoUsbHost', 'ucsi xhcihost')
-package('PianoWifi', 'addba_churn awdl_control awdl_core awdl_engine awdl_ring irq_sleep msix wifi_link_quality')
+package('PianoWifi', 'addba_churn awdl_control awdl_core awdl_engine awdl_ring irq_sleep msix wifi_link_quality datapath datapath_vht pcie_sleep')
 NATIVE['package/PianoA830/board/tests/test_gpu_gmu14_replay.cpp'] = 'board'
 NATIVE['package/NativeRamBlock/Test/header-dump.cpp'] = 'store'
 NATIVE['tooling/native/piano-wifi-supplicant/tests/managed_host.c'] = 'managed'
 NATIVE['tooling/native/gop-shot/tests/gop_cli_host.c'] = 'gop-cli'
 for stem in ('piano_tools', 'pogo_sm8750', 'pogo_uefi_kb', 'pogo_uefi_platform', 'uefi_picker'):
     NATIVE[f'firmware/bootmenu/test/{stem}_test.c'] = 'bootmenu'
+for name in ('inventory.cpp', 'mailbox.cpp', 'test_boot_guard.c', 'test_boot_manager.c',
+             'test_entries.c', 'test_session.c', 'test_stage0.c', 'test_store.c', 'test_wait.c'):
+    NATIVE[f'firmware/bootmenu/guard/tests/{name}'] = 'bootmenu-guard'
+for name in ('full_cursor_order.cpp', 'gop_scaled_cursor_host.cpp', 'gop_swap_timeline_host.cpp'):
+    NATIVE[f'package/NativeGopDisplay/tests/{name}'] = 'NativeGopDisplay'
+NATIVE['package/NativeRamBlock/tests/system-gpt.cpp'] = 'ramblock-gpt'
+for name in ('cold-link.cpp', 'cold-path.cpp', 'full_cursor_1227.cpp', 'panelcolour_idle.cpp',
+             'panelcolour_rates.cpp', 'panelcolour_wake.cpp', 'sleep-scanout.cpp'):
+    NATIVE[f'package/PianoDpu/tests/{name}'] = 'PianoDpu'
+NATIVE['package/PianoPower/tests/sleep/sleep_s2idle_coord_host.cpp'] = 'PianoSleep'
+NATIVE['tooling/benchmarks/tests/test_bench_host.c'] = 'benchmarks'
+NATIVE['tooling/benchmarks/tests/test_modes_host.c'] = 'benchmarks-modes'
+NATIVE['userland/piano-thermald/tests/thermal_notify_map.c'] = 'thermald'
+NATIVE['userland/piano-thermald/tests/daemon_host.m'] = 'thermald-objc'
 # Extra standalone scripts. The value names the wrapper's output directory variable.
 SHELL = {}
 SHELL['tooling/camera/extension/tests/run-host.sh'] = None
@@ -86,8 +100,20 @@ for name in ('charge_parity', 'charge_state', 'chargerdata_acsync', 'loan_settle
     SUITES[f'package/PianoPower/tests/{name}_host.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', name + '_host')
 for name in ('duplex_timing_model_host', 'audio_glink_spkprot_stress_host'):
     SUITES[f'package/PianoAudio/tests/{name}.cpp'] = ('package/PianoAudio/tests/run-audio-host.sh', name)
-for name in ('au_4m_host', 'full_capability_model', 'irq_mmio_host', 'native_slots_host', 'native_two_session_host'):
+for name in ('au_4m_host', 'full_capability_model', 'irq_mmio_host', 'core_restart_host', 'full_formats_hevc',
+             'full_log_core', 'full_session_geometry_host', 'full_session_queue_host', 'full_session_vt_host',
+             'jianying_avc_host', 'lifecycle_host', 'log_line', 'slices_av1_host', 'slices_host'):
     SUITES[f'package/PianoVideo/tests/{name}.cpp'] = ('package/PianoVideo/tests/run-bringup-host.sh', name)
+for stem in ('async-snapshot', 'batch', 'concurrent', 'daily', 'dataio', 'depth', 'direct', 'guard',
+             'log-quiet', 'persist', 'pipeline', 'power', 'seeddisk', 'serial-parity', 'sparse', 'split',
+             'stagepool', 'staging-lifetime', 'volatile-pool', 'volatile-stress', 'volatile'):
+    SUITES[f'package/NativeRamBlock/Test/{stem}.cpp'] = ('package/NativeRamBlock/Test/run-tests.sh', stem)
+for stem in ('pump_route_host', 'qc_buck_host', 'qc_direct_host', 'session-stock-buck', 'session-stock'):
+    SUITES[f'package/PianoPower/tests/{stem}.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', stem)
+for stem in ('data-unmap', 'persist_system', 'persist_writeback', 'unmap-suspend'):
+    SUITES[f'package/NativeRamBlock/tests/{stem}.cpp'] = ('tooling/persist/volumes/tests/test_driver.py', stem)
+SUITES['package/PianoUsbHost/tests/replay/port_replay_host.cpp'] = ('package/PianoUsbHost/tests/run-port-replay-host.sh', 'port_replay_host')
+SUITES['package/PianoBluetooth/tests/stock_h4_host.cpp'] = ('tooling/native/piano-bluetooth/tests/test-start-runtime.py', 'stock_h4_host')
 members('tooling/camera/extension/tests/run-host.sh', 'tooling/camera/extension/tests',
         'compat_frame_host.m movie_host.m output_host.c provider_host.m')
 members('tooling/native/piano-torch/test-cli.sh', 'tooling/native/piano-torch/tests', 'args_host.c')
@@ -133,10 +159,17 @@ def native(path, tmp):
         subprocess.run([sys.executable, 'tooling/panel/panel-tables.py', 'header', 'data/panel',
                         tmp / 'PanelTables.h'], check=True)
         includes.insert(0, tmp)
-        if suite == 'NativeGopDisplay':
-            includes.append('package/PianoDpu')
+        includes.extend(['package/NativeGopDisplay', 'package/PianoDpu', 'package/include'])
         if stem == 'dpu_dp_scanout_host':
             sources.append('package/PianoDpu/DpuDpScanout.cpp')
+    elif suite == 'bootmenu-guard':
+        includes.extend(['firmware/bootmenu/guard', 'package/include'])
+    elif suite in ('ramblock-gpt', 'PianoSleep'):
+        includes.append('package/include')
+    elif suite == 'benchmarks-modes':
+        flags.extend(['-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'IOKit'])
+    elif suite == 'thermald-objc':
+        flags.extend(['-fobjc-arc', '-framework', 'Foundation', '-framework', 'IOKit'])
     elif suite == 'PianoIR':
         includes.extend(['package/PianoTouch', 'package/PianoDwc3', 'package/include'])
         if stem in ('gpi_host', 'setpower_host'):
@@ -146,19 +179,20 @@ def native(path, tmp):
     elif suite == 'PianoCdsp':
         includes.extend([POWER, SOC, 'package/include', 'package/common'])
         sources.append(POWER + '/QcomRpmh.c')
+        sources.append('package/PianoCdsp/PianoCdspPlan.c')
         if stem == 'rpmh_host':
             sources.append(SOC + '/Sm8750Rpmh.c')
         else:
-            sources.append('package/PianoCdsp/PianoCdspPlan.c')
             sources.extend(POWER + '/' + name + '.c' for name in ('QcomGlink', 'QcomSmp2p', 'Sm8750Scm'))
     elif suite == 'PianoThermal':
         includes.extend(['package/include', SOC])
         if stem == 'cpu_icc_host':
+            includes.insert(0, source.parent / 'cpu_icc_kernel')
             sources.append(SOC + '/Sm8750Rpmh.c')
     elif suite == 'PianoUsbHost':
         includes.extend(['package/PianoDwc3', POWER])
     elif suite == 'PianoWifi':
-        includes.append('package/include')
+        includes.extend(['package/include', POWER, SOC])
         if stem in ('awdl_control_host', 'awdl_engine_host'):
             sources.extend([WIFI + '/awdl/nw_awdl_proto.c', WIFI + '/awdl/nw_p2p_awdl.c'])
     elif suite == 'board':
@@ -183,7 +217,7 @@ def native(path, tmp):
             objects.append(obj)
         else:
             objects.append(extra)
-    compiler = cc if source.suffix == '.c' else cxx
+    compiler = cc if source.suffix in ('.c', '.m') else cxx
     subprocess.run([*compiler, *flags, source, *objects, '-o', binary], check=True)
     if suite == 'store':
         # No image builder or UniXNU checkout is needed for the codec.

@@ -324,6 +324,17 @@ struct Backing {
   std::vector<uint8_t> cpu;
 };
 struct TwoHw {
+  void barrier() {}
+  uint64_t clock = 0;
+  volatile uint32_t mmWords_[PIANO_MM_WORDS] = {};
+  volatile uint32_t mmLock_ = 0;
+  volatile uint32_t *mmWords() { return mmWords_; }
+  volatile uint32_t *mmLock() { return &mmLock_; }
+  int rpmhVote(const piano_rpmh_cmd *, unsigned) { return 0; }
+  int scmRemoteState(uint32_t) { return 0; }
+  void stage(int, const char *) {}
+  void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
+  uint64_t nowUs() const { return clock; }
   std::map<uint64_t, uint32_t> registers;
   std::vector<uint64_t> cleanTable, deviceTable;
   uint64_t bank = 0;

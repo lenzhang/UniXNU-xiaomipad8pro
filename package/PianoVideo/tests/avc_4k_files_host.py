@@ -20,10 +20,9 @@ for name, clip in reference['clips'].items():
     movie = folder / (name + '.mp4')
     data = movie.read_bytes()
     assert len(data) == clip['file_bytes'] and hashlib.sha256(data).hexdigest() == clip['file_sha256']
-    # The 1080p envelope (no wide reservation) declines at admission, before any sample.
+    # Under full-formats the default envelope admits the 4K clips as well.
     narrow = subprocess.run([audit, '--all', str(movie.resolve())], capture_output=True, text=True)
-    assert narrow.returncode == 1, narrow.stdout
-    assert re.search(r'V8_AUDIT_REJECT stage=avc-native-envelope dimensions=%dx%d' % (clip['width'], clip['height']), narrow.stdout)
+    assert narrow.returncode == 0 and f"V8_AUDIT_PASS samples={clip['frames']}" in narrow.stdout, narrow.stdout
     untimed = subprocess.run([audit, '--all', '--wide', str(movie.resolve())], capture_output=True, text=True)
     assert untimed.returncode == 0 and f"V8_AUDIT_PASS samples={clip['frames']}" in untimed.stdout
     # Keep the original pixel references. Re-encode the same pattern with a declared fixed VUI.

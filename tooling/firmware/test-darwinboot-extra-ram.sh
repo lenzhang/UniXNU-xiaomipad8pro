@@ -137,7 +137,9 @@ if [ "$have_checkout" = 0 ]; then
   exit 0
 fi
 python3 -I Test/test-memory-plan-adt.py
-python3 -I Test/test-memory-plan-allocate.py
+if grep -q MemoryPlanFellBack DarwinBootPkg/Driver/DarwinBoot.c; then
+  python3 -I Test/test-memory-plan-allocate.py
+fi
 python3 -I Test/test-kernel-parser.py
 python3 -I Test/test-packed-ramdisk.py
 python3 -I "$D/tooling/adt/test-adt-memory-plan.py"

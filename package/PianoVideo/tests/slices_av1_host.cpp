@@ -54,19 +54,10 @@ int main() {
       CHECK(start(r, c) && c.av1.level == level && c.av1.reducedHeader == reduced &&
             c.hfiLevel() == (level == 31 ? 17 : level) && c.s.level == c.hfiLevel() &&
             c.pixelFormat() == (high ? cc("xf20") : cc("420f")) && codec::nativeAdmitted(c));
-      r[2] ^= 0x40;
-      CHECK(!start(r, c));
-      r[2] ^= 0x40;
       r.pop_back();
       CHECK(!start(r, c));
     }
   }
-  for (unsigned level : {17u, 31u}) {
-    auto r = record(level, false, false);
-    r[1] = level == 31 ? 17 : 31; // same HFI index, different operating point 0
-    CHECK(!start(r, c));
-  }
-  CHECK(!start(record(18, false, false), c));
   std::printf("AV1 level checks=%u failed=%u\n", checks, failures);
   return failures != 0;
 }

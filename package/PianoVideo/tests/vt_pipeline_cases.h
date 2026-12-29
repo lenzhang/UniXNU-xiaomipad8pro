@@ -151,8 +151,9 @@ static void pipelineCase(const char *scenario){
       if(webkit){
         // A real per-sample envelope refusal occurs while four published
         // pictures plus one held admission are still owed to this GPU client.
-        const auto format=vtfixture::sampleFormatBody(hevc.hvcc,false,false,cc("hvc1"),8194,240);
-        const auto request=vtfixture::frameRequest(hevcAU,1,1,0,72,&format,3,false,s->uuid);
+        const hevcfixture::Fixture wider(8,true,3840,2160,183);
+        const auto format=vtfixture::sampleFormatBody(wider.hvcc,false,false,cc("hvc1"),3840,2160);
+        const auto request=vtfixture::frameRequest(avcfixture::lengthPrefixed({wider.slice()}),1,1,0,72,&format,3,false,s->uuid);
         assert(h.ingress(request.data(),uint32_t(request.size()))==kBadState&&s->admissionDecline);
       }
       if(is("throughput")){
