@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* What the products of an unrolled tile rest on: the count of a loop only running it tells (tile_trips.h),
- * exchanges read once (tile_shuffle.h) and checks every thread agrees on (tile_lanes.h). */
+ * exchanges read once (tile_shuffle.h), checks every thread agrees on (tile_lanes.h), exchanges of what
+ * threadgroup memory holds (tile_rows.h) and private cells nobody reads (private_unread.h). */
 #include "tile_trips.h"
 #include "tile_shuffle.h"
 #include "tile_lanes.h"
+#include "tile_rows.h"
+#include "private_unread.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -240,6 +243,148 @@ check_place(enum place kind, unsigned threads, unsigned last, bool settles)
    ralloc_free(b.shader);
 }
 
+enum rows {
+   PLAIN,     /* barrier, loads, exchanges, barrier */
+   HALVES,    /* two halves a word, widened to floats after the exchange */
+   FAR,       /* past what the immediate of a load reaches */
+   BACKWARD,  /* the first thread has the last row */
+   WRITTEN,   /* a write between the loads and the exchanges */
+   BEFORE,    /* a write with no barrier before the loads */
+   AFTER,     /* a write with no barrier after the exchanges */
+   EARLIER,   /* a barrier between the loads and the exchanges */
+   ELSEWHERE, /* a write on one of the ways in */
+   UNKNOWN,   /* the address comes from memory */
+   SCATTERED, /* the row of a thread is no sum over the bits of its number */
+   TWO        /* only two words of the row are used */
+};
+
+static void
+wait_for_all(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+}
+
+/* Each of four lanes loads a word of a row and gets the others' by exchange, 128 threads and 32 rows. */
+static void
+check_rows(enum rows kind, bool reads)
+{
+   nir_builder b = fixture(128);
+   b.shader->info.shared_size = 8192;
+   const unsigned start = kind == FAR ? 4096 + 512 : 512;
+   nir_def *zero = nir_imm_int(&b, 0), *lane = nir_load_subgroup_invocation(&b), *column = nir_iand_imm(&b, lane, 3);
+   nir_def *thread = nir_iadd(&b, nir_imul_imm(&b, nir_load_subgroup_id(&b), 64), lane);
+   nir_def *row = nir_ushr_imm(&b, thread, 2);
+   if (kind == BACKWARD)
+      row = nir_isub_imm(&b, 31, row);
+   else if (kind == UNKNOWN)
+      row = nir_iadd(&b, row, nir_iand_imm(&b, nir_load_shared(&b, 1, 32, zero, .align_mul = 4), 1));
+   else if (kind == SCATTERED)
+      row = nir_umod_imm(&b, nir_imul_imm(&b, row, 5), 31);
+   nir_def *at = nir_iadd(&b, nir_ishl_imm(&b, row, 4), nir_ishl_imm(&b, column, 2));
+   if (kind != BEFORE)
+      wait_for_all(&b);
+   if (kind == ELSEWHERE) {
+      nir_if *some = nir_push_if(&b, nir_ieq_imm(&b, nir_load_shared(&b, 1, 32, zero, .align_mul = 4), 0));
+      nir_store_shared(&b, zero, zero, .align_mul = 4);
+      nir_pop_if(&b, some);
+   } else if (kind == BEFORE) {
+      nir_store_shared(&b, zero, zero, .align_mul = 4);
+   }
+   nir_def *own = nir_load_shared(&b, 1, 32, at, .base = start, .align_mul = 4), *lanes[4];
+   if (kind == WRITTEN)
+      nir_store_shared(&b, zero, zero, .align_mul = 4);
+   else if (kind == EARLIER)
+      wait_for_all(&b);
+   for (unsigned i = 0; i < 4; ++i)
+      lanes[i] = i ? nir_shuffle_xor(&b, own, nir_imm_int(&b, i)) : own;
+   nir_def *out[8];
+   const unsigned words = kind == TWO ? 2 : 4, parts = kind == HALVES ? 2 : 1;
+   for (unsigned i = 0; i < words * parts; ++i) {
+      nir_def *from[4], *away = nir_ixor(&b, column, nir_imm_int(&b, i / parts));
+      for (unsigned k = 0; k < 4; ++k)
+         from[k] = kind != HALVES ? lanes[k] :
+                   nir_f2f32(&b, i & 1 ? nir_unpack_32_2x16_split_y(&b, lanes[k]) : nir_unpack_32_2x16_split_x(&b, lanes[k]));
+      nir_def *word = nir_bcsel(&b, nir_ieq_imm(&b, away, 0), from[0],
+                                nir_bcsel(&b, nir_ieq_imm(&b, away, 1), from[1],
+                                          nir_bcsel(&b, nir_ieq_imm(&b, away, 2), from[2], from[3])));
+      out[i] = nir_fneg(&b, word);
+   }
+   if (kind != AFTER)
+      wait_for_all(&b);
+   for (unsigned i = 0; i < words * parts; ++i)
+      nir_store_shared(&b, out[i], zero, .base = 4 * i, .align_mul = 4);
+   CHECK(read_tile_rows(b.shader, 64) == reads);
+   nir_validate_shader(b.shader, "rows");
+   nir_opt_dce(b.shader);
+   CHECK(count(b.shader, nir_intrinsic_shuffle_xor) == (reads ? 0 : 3));
+   if (reads) {
+      /* One load, of the thread's own row, and each value from its place there. */
+      struct thread_lists lists;
+      nir_index_ssa_defs(b.impl);
+      CHECK(list_thread_values(b.shader, 64, &lists));
+      nir_intrinsic_instr *load = NULL;
+      nir_foreach_block(block, b.impl)
+         nir_foreach_instr(instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_shared) {
+               CHECK(!load);
+               load = nir_instr_as_intrinsic(instr);
+            }
+      CHECK(load && load->def.num_components == 4 && nir_intrinsic_base(load) < 4096);
+      const struct thread_list *list = &lists.of[load->src[0].ssa->index];
+      CHECK(list->order == THREAD_WAVE);
+      for (unsigned t = 0; t < 128; ++t)
+         CHECK(list->values[t].u32 + nir_intrinsic_base(load) == start + t / 4 * 16);
+      for (unsigned i = 0; i < words * parts; ++i) {
+         nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(out[i], 0), 0);
+         if (kind == HALVES) {
+            CHECK(nir_scalar_alu_op(s) == nir_op_f2f32);
+            s = nir_scalar_chase_alu_src(s, 0);
+            CHECK(nir_scalar_alu_op(s) == (i & 1 ? nir_op_unpack_32_2x16_split_y : nir_op_unpack_32_2x16_split_x));
+            s = nir_scalar_chase_alu_src(s, 0);
+         }
+         s = nir_scalar_chase_movs(s);
+         CHECK(s.def == &load->def && s.comp == i / parts);
+      }
+      ralloc_free(lists.of);
+   }
+   ralloc_free(b.shader);
+}
+
+enum unread {
+   ABOVE,  /* loads name element 8 and up */
+   ONE,    /* loads name element 3 alone */
+   WRAPPED, /* 8 + x may come round to any */
+   CASTS,  /* a cast sees the whole object */
+   COPIES  /* the object is loaded in one piece */
+};
+
+static void
+check_unread(enum unread kind, unsigned stores)
+{
+   nir_builder b = fixture(64);
+   nir_variable *var = nir_local_variable_create(b.impl, glsl_array_type(glsl_float_type(), 12, 0), "tiles");
+   nir_deref_instr *whole = nir_build_deref_var(&b, var);
+   for (unsigned i = 0; i < 12; ++i)
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, whole, i), nir_imm_float(&b, i), 1);
+   nir_def *x = nir_load_local_invocation_index(&b), *zero = nir_imm_int(&b, 0);
+   nir_def *index = kind == ONE ? nir_imm_int(&b, 3) : kind == WRAPPED ? nir_iadd_imm(&b, nir_ineg(&b, x), 8) :
+                                                                       nir_iadd_imm(&b, nir_iand_imm(&b, x, 3), 8);
+   nir_store_shared(&b, nir_load_deref(&b, nir_build_deref_array(&b, whole, index)), zero, .align_mul = 4);
+   if (kind == CASTS) {
+      nir_deref_instr *cast = nir_build_deref_cast(&b, &whole->def, nir_var_function_temp, glsl_float_type(), 4);
+      nir_store_shared(&b, nir_load_deref(&b, cast), zero, .align_mul = 4);
+   } else if (kind == COPIES) {
+      nir_variable *other = nir_local_variable_create(b.impl, var->type, "copy");
+      nir_copy_var(&b, other, var);
+   }
+   CHECK(drop_unread_elements(b.shader) == (stores < 12));
+   nir_validate_shader(b.shader, "unread");
+   CHECK(count(b.shader, nir_intrinsic_store_deref) == stores);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -277,7 +422,14 @@ main(void)
    check_place(LOADED, 128, end, false);
    check_place(VARIABLE, 128, end, false);
    check_place(LOCAL, 2048, UINT32_MAX, false);
+   for (enum rows kind = PLAIN; kind <= TWO; ++kind)
+      check_rows(kind, kind <= FAR);
+   check_unread(ABOVE, 4);
+   check_unread(ONE, 1);
+   check_unread(WRAPPED, 12);
+   check_unread(CASTS, 12);
+   check_unread(COPIES, 12);
    glsl_type_singleton_decref();
-   puts("Counted turns, shared exchanges and settled checks passed");
+   puts("Counted turns, shared exchanges, settled checks, tile rows and unread cells passed");
    return 0;
 }

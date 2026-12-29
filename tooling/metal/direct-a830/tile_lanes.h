@@ -126,46 +126,64 @@ list_thread_alu(struct thread_lists *lists, nir_alu_instr *alu, unsigned executi
    return true;
 }
 
-/* Replace each condition that comes out the same for every thread of the threadgroup. */
+/* Lists every value of the shader that depends on the thread's number alone. lists->of is the caller's to free. */
 static bool
-settle_thread_checks(nir_shader *nir, unsigned wave)
+list_thread_values(nir_shader *nir, unsigned wave, struct thread_lists *lists)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    const uint16_t *local = nir->info.workgroup_size;
    const unsigned threads = local[0] * local[1] * local[2];
    if (nir->info.workgroup_size_variable || !threads || threads > 1024)
       return false;
-   struct thread_lists lists = {
+   *lists = (struct thread_lists){
       .of = rzalloc_array(NULL, struct thread_list, impl->ssa_alloc),
       .defs = impl->ssa_alloc, .threads = ALIGN_POT(threads, wave), .wave = wave,
       .local = { local[0], local[1], local[2] }, .left = THREAD_VALUES,
    };
-   nir_builder b = nir_builder_create(impl);
-   bool progress = false;
    nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
+      nir_foreach_instr(instr, block) {
          nir_def *def = nir_instr_def(instr);
-         if (!def || def->index >= lists.defs)
+         if (!def || def->index >= lists->defs)
             continue;
          struct thread_list list = {0};
          if (instr->type == nir_instr_type_load_const) {
-            if (!start_thread_list(&lists, def, THREAD_ANY, &list))
+            if (!start_thread_list(lists, def, THREAD_ANY, &list))
                continue;
             memcpy(list.values, nir_instr_as_load_const(instr)->value, def->num_components * sizeof(*list.values));
          } else if (instr->type == nir_instr_type_intrinsic) {
-            if (!list_thread_place(&lists, nir_instr_as_intrinsic(instr), &list))
+            if (!list_thread_place(lists, nir_instr_as_intrinsic(instr), &list))
                continue;
          } else if (instr->type != nir_instr_type_alu ||
-                    !list_thread_alu(&lists, nir_instr_as_alu(instr),
+                    !list_thread_alu(lists, nir_instr_as_alu(instr),
                                      nir->info.float_controls_execution_mode, &list)) {
             continue;
          }
-         lists.of[def->index] = list;
-         if (instr->type != nir_instr_type_alu || def->bit_size != 1 || def->num_components != 1)
+         lists->of[def->index] = list;
+      }
+   }
+   return true;
+}
+
+/* Replace each condition that comes out the same for every thread of the threadgroup. */
+static bool
+settle_thread_checks(nir_shader *nir, unsigned wave)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct thread_lists lists;
+   if (!list_thread_values(nir, wave, &lists))
+      return false;
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (instr->type != nir_instr_type_alu || def->index >= lists.defs || def->bit_size != 1 ||
+             def->num_components != 1 || lists.of[def->index].order == THREAD_NONE)
             continue;
+         const struct thread_list *list = &lists.of[def->index];
          bool same = true;
-         for (unsigned t = 1; same && list.order != THREAD_ANY && t < lists.threads; ++t)
-            same = list.values[t].b == list.values[0].b;
+         for (unsigned t = 1; same && list->order != THREAD_ANY && t < lists.threads; ++t)
+            same = list->values[t].b == list->values[0].b;
          lists.of[def->index].same = same;
       }
    }
