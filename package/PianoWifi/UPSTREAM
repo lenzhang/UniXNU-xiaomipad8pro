@@ -340,3 +340,13 @@ unicast A-MSDU; the received checksum's conditions. No source excerpts. Ours: th
 stricter (EAPOL to this station passes, a subframe for another station takes only itself away, WBM2SW3 has the same rules).
 Facts of Linux ath12k and mac80211 (GPL-2.0-only and BSD-3-Clause-Clear files, read for layouts and rules only, no code):
 wifi7/hal_rx_desc.h, wifi7/hal_desc.h, wifi7/dp_tx.c, wifi7/dp_rx.c, net/mac80211/rx.c, net/wireless/util.c.
+
+Piano WCN7860 layout and board selection · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+BSD-2-Clause-Patent. Copyright (c) 2026, Leo Zhang. All rights reserved.
+Donor root LICENSE: Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+drivers/soc/wifi/Sm8750Wifi/{WifiHw.h,WifiWlfw.h,Sm8750Wifi.cpp,tests/qmi_host.cpp}
+75c8154c82aeff43d3efc27f21cd2e33bbb4d777 -> WifiHw.h, WifiWlfw.h, PianoWifi.cpp and tests/qmi_host.cpp.
+drivers/soc/wifi/{WifiFirmware.cpp,board-header.py,tests/model_firmware.py}, tools/build-support/wifi.py
+287b3318d7df6a496c9eca446c1bff7151edd5dc and 0abc9192d4300af94680d0034687f04a8b6ef63a
+-> tooling/persist/{board_profile,wifi_board_header}.py and WifiWlfw.h. The generated layout table selects stock
+FAT members. Only declared replacements carry pins. No second-foundry file is identified on Piano.

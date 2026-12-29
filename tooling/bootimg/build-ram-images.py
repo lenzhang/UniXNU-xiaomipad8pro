@@ -75,6 +75,8 @@ except ModuleNotFoundError:
 DEVICE = Path(__file__).resolve().parents[2]
 RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
 sys.path.insert(0, str(RESEARCH / 'UniXNU/scripts'))
+sys.path.insert(0, str(DEVICE / 'tooling/persist'))
+import board_fdt  # noqa: E402
 
 MU = RESEARCH / 'Mu-Silicium-piano'
 # UniXNU's BootShim (uefi-sheng 66421cb): image size covers shim + FD, the copied FD is cleaned to PoC and the I-cache
@@ -732,7 +734,7 @@ def main():
         raise SystemExit(f'{MKBOOTIMG} is not the Ubuntu RAM set\'s mkbootimg.py')
     a.out.mkdir(parents=True, exist_ok=True)
     report = {'status': 'OFFLINE_CANDIDATE_NOT_DEVICE_TESTED', 'scope': 'fastboot boot only; never flash',
-              'fd': {'file': a.fd.name, 'name': a.fd_name, 'sha256': sha(a.fd)}, 'dtb_sha256': sha(a.dtb),
+              'fd': {'file': a.fd.name, 'name': a.fd_name, 'sha256': sha(a.fd)},
               'mkbootimg_sha256': MKBOOTIMG_SHA256, 'images': {}}
     if a.kc and a.adt:
         # XNU's RAM window (configs/k27-adt.toml owned_memory_size): an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001
@@ -750,13 +752,15 @@ def main():
         report['ram_window'] = {'adt_bytes': window, 'fd_bound': bound, **common.ram_record(window)}
     with tempfile.TemporaryDirectory(prefix='piano-ram-') as scratch:
         work = Path(scratch)
+        dtb = board_fdt.prepare(a.dtb, work)
+        report['dtb_sha256'] = sha(dtb)
         ramdisk = uefi_payload(work)
-        image, info = pack(a.out, a.fd, a.dtb, ramdisk, work, f'boot-piano-uefi-ram-{a.fd_name}')
+        image, info = pack(a.out, a.fd, dtb, ramdisk, work, f'boot-piano-uefi-ram-{a.fd_name}')
         report['images'][image.name] = {**info, 'payload_sha256': sha(ramdisk), 'payload_bytes': ramdisk.stat().st_size,
                                         'sha256': sha(image), 'bytes': image.stat().st_size}
         if a.kc:
             ramdisk, extra = macos_payload(work, a.kc, a.trust, a.seed, a.adt, a.utc, a.extra_ram)
-            image, info = pack(a.out, a.fd, a.dtb, ramdisk, work, f'boot-piano-macos-ram-{a.fd_name}')
+            image, info = pack(a.out, a.fd, dtb, ramdisk, work, f'boot-piano-macos-ram-{a.fd_name}')
             report['images'][image.name] = {**info, **extra, 'payload_sha256': sha(ramdisk), 'payload_bytes': ramdisk.stat().st_size,
                                             'kc_sha256': sha(a.kc), 'trust_sha256': sha(a.trust),
                                             'seed_sha256': sha(a.seed), 'sha256': sha(image), 'bytes': image.stat().st_size}

@@ -41,6 +41,8 @@
 #include <stdint.h>
 #include "WifiHw.h"
 #include "WifiQmi.h"
+#include "WifiBoard.h"
+#include "WifiSha256.h"
 
 namespace pianowifi {
 
@@ -192,19 +194,6 @@ struct WlfwEvent {
   const char *file = nullptr;   // the file of that download
 };
 
-// The file the board-file step sends for a board identifier, and why (for the log). The stock image carries one board file for this
-// tablet's region and no board-2 container, so every identifier gets it; 0xff is the identifier of a chip whose OTP names no board,
-// for which the chip's own driver takes its API-1 default board file, which is this one.
-inline const char *wlfwBoardFile(uint32_t boardId, const char **why)
-{
-  if (why)
-    *why = boardId == kBoardIdDefault
-             ? "the chip names no board (0xff: its OTP carries no board identifier), so the stock API-1 default board file, as the "
-               "chip's own driver chooses with no board-2 container (the stock image has none)"
-             : "the stock image's only board file for this tablet's region (no board-2 container to choose a variant from)";
-  return kBoardName;
-}
-
 struct WlfwIo {
   void *ctx = nullptr;
   // A transport buffer to build the next message in, and its capacity; null when none is free.
@@ -222,6 +211,7 @@ struct WlfwIo {
   void (*step)(void *ctx, int step, const char *what) = nullptr;
   // Every response that belongs to the request outstanding, and every indication, as it arrives (optional).
   void (*event)(void *ctx, const WlfwEvent &event) = nullptr;
+  WifiBoardFiles files{};
 };
 
 struct WlfwClient {
@@ -257,6 +247,9 @@ struct WlfwClient {
   // The firmware does not have to wait for our answer before it speaks: an indication may arrive while the response of the step
   // before it is still outstanding. Each of the three is remembered, and the step that waits for it then finds it already there.
   bool pendingMemRequest = false, pendingMemReady = false, pendingFwReady = false;
+  // Resolved once before the board step, while the stock FAT volume is mounted.
+  const char *boardFile = nullptr, *boardReason = nullptr;
+  const char *badMember = nullptr;
   // the file being downloaded
   const char *fileName = nullptr;
   uint32_t fileBytes = 0, fileOffset = 0, segmentId = 0;
@@ -276,6 +269,21 @@ struct WlfwClient {
   uint32_t shadowRegisters[kShadowRegisters] = {};
 };
 
+// Origin: yzddmr6/onepluspad-2pro-macos, Sm8750Wifi/WifiWlfw.h (see UPSTREAM).
+// The chip capability supplies the file identifier. A PHY board ID is diagnostic only.
+inline const WifiMember &wlfwBoardFile(const WlfwClient &c, const char **why)
+{
+  const auto &other = c.io.files.second;
+  const bool second = (c.chipId & kChipIdSecondFoundry) && other.name && c.io.file_size &&
+                      c.io.file_size(c.io.ctx, other.name);
+  if (why)
+    *why = second ? "the chip is of the second foundry"
+           : c.boardId == kBoardIdDefault
+             ? "the chip names no board (0xff: its OTP carries no board identifier), so the default board file"
+             : "the stock board file for this layout (no board-2 container)";
+  return second ? other : c.io.files.board;
+}
+
 namespace wlfwdetail {
 
 inline int fail(WlfwClient &c, int error)
@@ -285,6 +293,28 @@ inline int fail(WlfwClient &c, int error)
   c.step = kWlfwStepStopped;
   c.waiting = false;
   return c.error;
+}
+
+// Only a replacement with a declared pin has a fixed identity. Stock modem members
+// remain name-based across OTAs. Check a pinned member before sending any of its bytes.
+inline bool pinned(WlfwClient &c, const WifiMember &file)
+{
+  if (!file.digest) return true;
+  Sha256 hash{};
+  uint8_t data[sizeof hash.block], digest[32];
+  bool ok = c.io.file_size && c.io.file_read && c.io.file_size(c.io.ctx, file.name) == file.bytes;
+  for (uint32_t offset = 0; ok && offset < file.bytes;) {
+    const uint32_t left = file.bytes - offset;
+    const uint32_t n = left < sizeof data ? left : sizeof data;
+    ok = !c.io.file_read(c.io.ctx, file.name, offset, data, n);
+    if (ok) sha256Update(hash, data, n);
+    offset += n;
+  }
+  sha256Final(hash, digest);
+  if (ok && sha256Same(digest, file.digest)) return true;
+  c.badMember = file.name;
+  fail(c, kWlfwErrFile);
+  return false;
 }
 
 // One request out of a claimed buffer. `build(writer)` fills the TLVs; the transaction is remembered, so that only its own answer
@@ -496,6 +526,12 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   using namespace wlfwdetail;
   c.step = step;
   c.waiting = false;
+  const auto &files = c.io.files;
+  const WifiMember *board = nullptr;
+  if (step == kWlfwStepBoard) {
+    board = &wlfwBoardFile(c, &c.boardReason);
+    c.boardFile = board->name;
+  }
   if (c.io.step) c.io.step(c.io.ctx, step, wlfwStepName(step));
   switch (step) {
   case kWlfwStepIndRegister:
@@ -524,11 +560,12 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepChipCap:
     return request(c, kWlfwCap, [](QmiWriter &) {});
   case kWlfwStepRegdb:
-    return startDownload(c, kRegdbName, kBdfTypeRegdb, 0);
+    return pinned(c, files.regdb) && startDownload(c, files.regdb.name, kBdfTypeRegdb, 0);
   case kWlfwStepBoard: {
     // The kind is the file's own: an ELF board file (the stock one is) is kind 1, anything else the binary kind 0, as the chip's
     // own driver tells them apart by the first four bytes.
-    const char *name = wlfwBoardFile(c.boardId, nullptr);
+    if (!pinned(c, *board)) return false;
+    const char *name = c.boardFile;
     uint8_t magic[4] = {};
     const bool elf = c.io.file_read && c.io.file_size && c.io.file_size(c.io.ctx, name) >= sizeof magic &&
                      !c.io.file_read(c.io.ctx, name, 0, magic, sizeof magic) && magic[0] == 0x7f && magic[1] == 'E' &&
@@ -536,15 +573,15 @@ inline bool wlfwEnter(WlfwClient &c, int step)
     return startDownload(c, name, elf ? kBdfTypeElf : kBdfTypeBin, kBoardFileLimit);
   }
   case kWlfwStepM3:
-    return byAddress(c, kWlfwM3Info, kM3Name);
+    return pinned(c, files.phy) && byAddress(c, kWlfwM3Info, files.phy.name);
   case kWlfwStepAuxUc:
-    return byAddress(c, kWlfwAuxUcInfo, kAuxUcName);
+    return pinned(c, files.aux) && byAddress(c, kWlfwAuxUcInfo, files.aux.name);
   case kWlfwStepQdss:
-    if (!c.io.file_size || !c.io.file_size(c.io.ctx, kQdssName)) {   // no trace configuration: the firmware starts without one
+    if (!c.io.file_size || !c.io.file_size(c.io.ctx, files.qdss.name)) {   // no trace configuration: the firmware starts without one
       c.qdssSkipped = true;
       return wlfwEnter(c, kWlfwStepFwReady);
     }
-    return startDownload(c, kQdssName, 0, 0);
+    return pinned(c, files.qdss) && startDownload(c, files.qdss.name, 0, 0);
   case kWlfwStepIni:
     return request(c, kWlfwWlanIni, [](QmiWriter &w) { qmiU8(w, 0x10, 1); });   // the firmware's own log on
   case kWlfwStepCfg:

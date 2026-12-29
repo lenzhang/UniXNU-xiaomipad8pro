@@ -41,6 +41,8 @@ ROOT_27_0_1 = b'C73696D4-CAC4-40A0-90CB-7D0463E4E3E6'   # configs/k27-adt.toml r
 ROOT_27_3 = b'84581E99-85BE-4957-AC53-2947E887B3E4'     # configs/k273-adt.toml
 IMAGE_MAX_BYTES = int(os.environ.get('PIANO_IMAGE_MAX_BYTES', '250000000'))   # build-ram-images.py's
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tooling/persist'))
+import board_fdt  # noqa: E402
 WARM_SEEDS = ROOT / 'out/warm-seeds.json'
 PAYLOADS = {
     'EFI/UniXNU/Payloads/kernel.macho': 'kc_sha256',
@@ -342,7 +344,7 @@ def verify(a):
     fd_hash = required_hash(fd_record, 'sha256')
     root = a.build_json.parent
     fd = (a.fd or ROOT / 'out/fd' / fd_name).read_bytes()
-    dtb_bytes = (a.dtb or ROOT / 'out/inputs/piano-boot.dtb').read_bytes()
+    dtb_bytes = board_fdt.boot_tree(a.dtb or ROOT / 'out/inputs/piano-boot.dtb')
     ref_data = a.reference.read_bytes()
     ref = header(ref_data)
     print(f'reference container: {a.reference.name} sha256 {hashlib.sha256(ref_data).hexdigest()}')

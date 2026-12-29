@@ -460,13 +460,8 @@ constexpr uint32_t kFirmwareModeNormal = 0, kFirmwareModeOff = 4;
 constexpr uint32_t kFirmwareModeCalibration = 7;
 constexpr const char *kHostVersionString = "WIN";   // the host version string the service expects
 constexpr uint32_t kWlfwTimeoutMs = 10000;          // the service's own request timeout
-// The firmware files level 5 reads from the same stock partition level 4 reads (never from this repository): the board file is the
-// China-region one of this unit's stock image, and the names are the stock ones (ath12k's own names in wifi.md section 2).
-constexpr const char *kBoardName = "bd_p81.elf";          // board data, an ELF: download type 1
-constexpr const char *kRegdbName = "regdb_xiaomi.bin";    // the regulatory database: download type 4
-constexpr const char *kM3Name = "phy_ucode20.elf";        // the PHY microcode, handed over by address
-constexpr const char *kAuxUcName = "aux_ucode20.elf";     // the auxiliary microcode, handed over by address
-constexpr const char *kQdssName = "qdss_trace_config_v2.cfg";   // the trace configuration, downloaded in segments
+// CNSS2 cnss_get_bdf_file_name, CHIP_ID_GF_MASK. The board supplies the optional filename.
+constexpr uint32_t kChipIdSecondFoundry = 0x10;
 
 // The copy engine configuration level 5 sends the firmware (the chip's own pipes, which the data path of level 6 then uses).
 // pipe direction: 1 into the host, 2 out of the host, 3 both ways, 4 host to host.

@@ -356,7 +356,7 @@ struct DeviceSide {
 constexpr uint32_t kFirmwareNode = 7, kFirmwarePort = 0x19;
 // The board identifiers the simulated firmware gives (its capability answers are built by capture-less builders): the radio's
 // capability's, and the chip capability's board information (absent when gSimCapBoard is false).
-static uint32_t gSimPhyBoard = 0x21, gSimBoard = 0x21;
+static uint32_t gSimPhyBoard = 0x21, gSimBoard = 0x21, gSimChip = 0x20;
 static bool gSimCapBoard = true;
 
 struct Firmware {
@@ -632,7 +632,7 @@ struct Firmware {
       CHECK(m.length == 0);
       respond(m.transaction, m.message, kQmiResultSuccess, 0, [](QmiWriter &w) {
         qmiTlvBegin(w, 0x10);          // chip
-        qmiLe(w, 0x20, 4);
+        qmiLe(w, gSimChip, 4);
         qmiLe(w, 0x4b, 4);
         qmiTlvEnd(w);
         if (gSimCapBoard) {
@@ -1020,6 +1020,7 @@ struct Host {
 static WlfwIo ioOf(Host &h)
 {
   WlfwIo io;
+  io.files = wifiBoardFiles(0);
   io.ctx = &h;
   io.claim = &Host::claim;
   io.send = &Host::sendMessage;
@@ -1460,7 +1461,7 @@ static void testClient()
     }
     ++responses;
     CHECK(e.hasResult && e.result == kQmiResultSuccess && e.error == 0);
-    if (e.message == kWlfwBdfDownload && e.file && std::strcmp(e.file, kRegdbName) == 0) {
+    if (e.message == kWlfwBdfDownload && e.file && std::strcmp(e.file, h.client.io.files.regdb.name) == 0) {
       CHECK(e.segment == int32_t(regdbSegments) && e.segments == 3 && e.last == (regdbSegments == 2));
       CHECK(e.bytes == (regdbSegments < 2 ? kWlfwMaxDataBytes : 13000 - 2 * kWlfwMaxDataBytes));
       ++regdbSegments;
@@ -1484,6 +1485,56 @@ static void stockFiles(Host &h)
   h.files["phy_ucode20.elf"] = std::string(290816, 'm');
   h.files["aux_ucode20.elf"] = std::string(61440, 'a');
   h.files["qdss_trace_config_v2.cfg"] = std::string(6241, 'q');  // 2 segments
+}
+
+// Origin: yzddmr6/onepluspad-2pro-macos Sm8750Wifi/tests/qmi_host.cpp (see UPSTREAM).
+static void testBoardFiles()
+{
+  for (const bool shipped : {true, false}) {
+    for (const uint32_t chip : {0x20u, 0x30u}) {
+      Host h;
+      h.bring();
+      stockFiles(h);
+      gSimChip = chip;
+      gSimCapBoard = false;  // a PHY ID must not become the download ID
+      WlfwIo io = ioOf(h);
+      io.files.second = {"other.elf"};
+      h.files["unrelated.elf"] = "never";
+      if (shipped) h.files["other.elf"] = "binary";
+      CHECK(wlfwStart(h.client, io, 0, 0));
+      CHECK(h.run(512) == kWlfwStepDone);
+      const bool other = chip == 0x30 && shipped;
+      const char *name = other ? "other.elf" : "bd_p81.elf";
+      CHECK(h.firmware.board == h.files[name]);
+      CHECK(h.firmware.boardType == (other ? kBdfTypeBin : kBdfTypeElf));
+      CHECK(h.firmware.lastFileId == kBoardIdDefault);
+      CHECK(h.client.boardFile && !std::strcmp(h.client.boardFile, name));
+      CHECK(h.client.boardReason && std::strstr(h.client.boardReason, other ? "second" : "0xff"));
+      gSimCapBoard = true;
+      gSimChip = 0x20;
+    }
+  }
+  for (const bool changed : {false, true}) {
+    Host h;
+    h.bring();
+    WlfwIo io = ioOf(h);
+    std::string &member = h.files["unit.elf"];
+    member = h.files["bd_p81.elf"] + "v";
+    Sha256 hash{};
+    uint8_t digest[32];
+    sha256Update(hash, member.data(), member.size());
+    sha256Final(hash, digest);
+    io.files.board = {"unit.elf", uint32_t(member.size()), digest};
+    if (changed) member.back() = 'x';
+    CHECK(wlfwStart(h.client, io, 0, 0));
+    if (changed) {
+      CHECK(h.run(512) == kWlfwStepStopped && h.client.failedStep == kWlfwStepBoard);
+      CHECK(h.client.error == kWlfwErrFile && h.firmware.boardSegments == 0);
+      CHECK(h.client.badMember && !std::strcmp(h.client.badMember, "unit.elf"));
+    } else {
+      CHECK(h.run(512) == kWlfwStepDone && h.firmware.board == member);
+    }
+  }
 }
 
 static void testFlowControl()
@@ -1554,7 +1605,7 @@ static void testFlowControl()
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.client.boardId == 0xff && h.firmware.lastFileId == 0xff && h.client.phyBoardId == 0xff);
     const char *why = nullptr;
-    CHECK(std::strcmp(wlfwBoardFile(h.client.boardId, &why), "bd_p81.elf") == 0 && why && std::strstr(why, "0xff"));
+    CHECK(std::strcmp(wlfwBoardFile(h.client, &why).name, "bd_p81.elf") == 0 && why && std::strstr(why, "0xff"));
     gSimPhyBoard = gSimBoard = 0x21;
   }
   {   // a chip capability without board information: 0xff, whatever the radio's capability said (it is only logged)
@@ -2530,6 +2581,7 @@ int main()
   testClient();
   testClientGate();
   testClientFaults();
+  testBoardFiles();
   testFlowControl();
   testCalibration();
   testCalDbRegion();

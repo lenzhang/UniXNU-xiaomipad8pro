@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import board_fdt  # noqa: E402
 sys.path.insert(0, str(common.DEVICE / 'tooling/bootmenu'))
 from picker_assets import sprite_flags, verify_firmware  # noqa: E402
 
@@ -109,11 +110,13 @@ def build(a):
     if common.sha(ram.MKBOOTIMG) != ram.MKBOOTIMG_SHA256:
         raise SystemExit(f'{ram.MKBOOTIMG} is not the pinned mkbootimg.py')
     a.out.mkdir(parents=True, exist_ok=True)
-    dtb = a.dtb.read_bytes()
     v2 = None
     with tempfile.TemporaryDirectory(prefix='piano-boot-') as scratch:
         work = Path(scratch)
-        kernel, info = ram.kernel_field(a.fd, a.dtb, work, 'persistent')
+        tree = board_fdt.prepare(a.dtb, work)
+        dtb = tree.read_bytes()
+        dtb_sha256 = common.sha(tree)
+        kernel, info = ram.kernel_field(a.fd, tree, work, 'persistent')
         field = kernel.read_bytes()
         sprites = verify_firmware(field, allow_neutral=a.allow_neutral_sprites)
         print(f"picker sprites: {sprites['sprites']}")
@@ -124,7 +127,7 @@ def build(a):
             zero = work / 'zero.ramdisk'
             zero.write_bytes(bytes(4096))
             v2 = a.out / f'{twin}.img'
-            subprocess.run(['python3', str(ram.MKBOOTIMG), *ram.V2, '--kernel', str(kernel), '--ramdisk', str(zero), '--dtb', str(a.dtb),
+            subprocess.run(['python3', str(ram.MKBOOTIMG), *ram.V2, '--kernel', str(kernel), '--ramdisk', str(zero), '--dtb', str(tree),
                             '--output', str(v2)], check=True)
     print(f'kernel field {len(field)} bytes sha256 {info["kernel_sha256"]} (shim {info["shim_bytes"]} + FD + DTB)')
     same = None
@@ -155,7 +158,7 @@ def build(a):
         fd.update(ram_payload_first=True, ram_window=int(stamps['ram-window'][1], 0))
         print(f'FD {fd["sha256"]}: RAM payload first, DarwinBoot window bound {fd["ram_window"]:#x} ({fd["ram_window"] >> 20} MiB)')
     record = {**sprites, 'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED', 'series': a.series, 'fd': fd,
-              'dtb_sha256': common.sha(a.dtb), 'kernel_field': {**info, 'file': field_name, 'same_as': same},
+              'dtb_sha256': dtb_sha256, 'kernel_field': {**info, 'file': field_name, 'same_as': same},
               'mkbootimg_sha256': ram.MKBOOTIMG_SHA256,
               'images': {p.name: {'bytes': p.stat().st_size, 'sha256': common.sha(p)} for p in (v4, v2) if p}}
     common.write_json(a.out / record_name, record)

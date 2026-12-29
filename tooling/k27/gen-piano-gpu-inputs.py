@@ -49,6 +49,15 @@ def fail(message):
     raise SystemExit('gen-piano-gpu-inputs: ' + message)
 
 
+def boot_soc(msm):
+    # The measured SMEM default stays 639 when the packaging tree lists both Piano parts.
+    for preferred in (639, 618):
+        for word in msm[::2]:
+            if word & 0xffff == preferred:
+                return word
+    return msm[0]
+
+
 class Node:
     def __init__(self, name, parent):
         self.name, self.parent, self.props, self.children = name, parent, {}, {}
@@ -260,10 +269,8 @@ def boot_values(boot):
     put('QFPROM_SPEEDBIN_OFFSET', fuse.reg()[0][0], 'boot DT qfprom gpu-speed-bin reg')
     put('SPEEDBIN_BITS', bits[1], 'boot DT qfprom gpu-speed-bin bits')
     msm = boot.u32s('qcom,msm-id')
-    socs = sorted({value & 0xffff for value in msm[0::2]})
-    if len(socs) != 1:
-        fail(f'boot DT qcom,msm-id names {socs}, not one SoC')
-    put('SOC_ID', socs[0], f'boot DT qcom,msm-id {msm[0]:#x} (the DT ABL picked for this unit)')
+    selected = boot_soc(msm)
+    put('SOC_ID', selected & 0xffff, f'boot DT qcom,msm-id {selected:#x} (the DT ABL picked for this unit)')
     # The OPP tables, for the cross-check with the KGSL levels.
     opps = []
     for opp in by_phandle(boot, gpu.u32('operating-points-v2')).children.values():
@@ -575,10 +582,13 @@ def main():
         live_pin = {'bytes': len(live_data), 'sha256': hashlib.sha256(live_data).hexdigest()}
         if pins.get('live_dtb') and pins['live_dtb'] != live_pin and not args.record:
             fail(f'{args.live_dtb} is not the pinned live DT ({pins["live_dtb"]["sha256"]})')
-        runtime = runtime_values(read_fdt(live_data))
+        live = read_fdt(live_data)
+        runtime = runtime_values(live)
         cross_check(boot, runtime)
         if args.record:
             pins['boot_dtb'], pins['live_dtb'] = boot_pin, live_pin
+            msm = live.u32s('qcom,msm-id')
+            pins['boot_socs'] = list(zip(msm[::2], msm[1::2]))
             pins['runtime_dt'] = {'comment': "KGSL policy values of piano's live DT (normalised; sha256 of this values object as "
                                              'compact sorted JSON)', 'sha256': digest_of(runtime), 'values': runtime}
             PINS.write_text(json.dumps(pins, indent=2, ensure_ascii=False) + '\n')
