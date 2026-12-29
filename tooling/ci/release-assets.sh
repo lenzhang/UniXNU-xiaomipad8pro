@@ -20,6 +20,7 @@ for f in "${binaries[@]}" BUILD-INFO.txt; do
 done
 # The upload step takes the whole assets directory. Admit the build inputs and the outputs of an earlier run.
 previous_packs=()
+launchers=()
 shopt -s dotglob
 for f in "$A"/*; do
   [ -f "$f" ] && [ ! -L "$f" ] || die "not a regular release asset: ${f##*/}"
@@ -28,6 +29,8 @@ for f in "$A"/*; do
       piano-recipes.tar.gz|install-piano-macos-skill.tar.gz|FD-SHA256.txt|RELEASE-NOTES.md|\
       installer.img|PREBUILT-SHA256SUMS|prebuilt-manifest.json|piano-prebuilt-kernel.tar.zst|piano-prebuilt-kexts.tar.zst|\
       piano-prebuilt-setup.tar.zst|piano-prebuilt-userland.tar.zst) ;;
+    install.sh|install.cmd)
+      launchers+=("${f##*/}") ;;
     directmetal-*.tar.gz|directinfer-*.tar.gz|directmetal.manifest.json|directinfer.manifest.json)
       previous_packs+=("${f##*/}") ;;
     *) die "unexpected release asset: ${f##*/}" ;;
@@ -128,6 +131,9 @@ fi
     echo "| \`piano-prebuilt-*.tar.zst\` | what it installs besides Apple's files: the kernel, the kext objects, our userland, and the selector, UEFI recipe and device tree |"
     echo "| \`prebuilt-manifest.json\`, \`PREBUILT-SHA256SUMS\` | what it checks them against |"
   fi
+  if [ "${#launchers[@]}" -gt 0 ]; then
+    echo "| \`install.sh\`, \`install.cmd\` | host preflight launchers (checks fastboot, SHA-256, piano, unlock, slot A) before \`fastboot boot installer.img\` |"
+  fi
   for f in ${packs[@]+"${packs[@]}"}; do echo "| \`$f\` | standalone userland pack or manifest (docs/directmetal-directinfer.md) |"; done
   echo "| \`SHA256SUMS\` | every asset's SHA-256 |"
   echo
@@ -136,7 +142,7 @@ fi
   echo
   sed 's/^/    /' "$A/BUILD-INFO.txt"
 } > "$stage/RELEASE-NOTES.md"
-outputs=(BUILD-SHA256SUMS BUILD-INFO.txt RELEASE-NOTES.md "${binaries[@]}" piano-recipes.tar.gz ${have[@]+"${have[@]}"})
+outputs=(BUILD-SHA256SUMS BUILD-INFO.txt RELEASE-NOTES.md "${binaries[@]}" piano-recipes.tar.gz ${have[@]+"${have[@]}"} ${launchers[@]+"${launchers[@]}"})
 if [ "${#packs[@]}" -gt 0 ]; then outputs+=("${packs[@]}"); fi
 for f in FD-SHA256.txt install-piano-macos-skill.tar.gz; do
   if [ -f "$stage/$f" ]; then outputs+=("$f"); else rm -f -- "$A/$f"; fi

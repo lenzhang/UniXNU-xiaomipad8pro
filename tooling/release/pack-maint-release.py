@@ -129,6 +129,10 @@ def setup(output, args):
         shutil.copyfile(args.live / name, place / name)
 
 
+HOST_INSTALL = REPO / 'tooling/release/host-install'
+HOST_LAUNCHERS = (('install.sh', 0o755), ('install.cmd', 0o644))
+
+
 def installer(dist, inputs, work, revision):
     """The manifest, and installer.img with the archives' digests in it."""
     (dist / prebuilt.INSTALLER_NAME).unlink(missing_ok=True)
@@ -137,6 +141,10 @@ def installer(dist, inputs, work, revision):
                     '--prebuilt-sums', sums], check=True)
     shutil.copyfile(work / prebuilt.INSTALLER_NAME, dist / prebuilt.INSTALLER_NAME)
     prebuilt.write_sums(dist)
+    for name, mode in HOST_LAUNCHERS:
+        target = dist / name
+        shutil.copyfile(HOST_INSTALL / name, target)
+        target.chmod(mode)
 
 
 def main():

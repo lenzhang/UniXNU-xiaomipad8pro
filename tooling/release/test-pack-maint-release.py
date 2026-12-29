@@ -178,7 +178,10 @@ class Release(unittest.TestCase):
 
     def test_the_files_of_a_release(self):
         self.assertEqual({path.name for path in self.dist.iterdir()},
-                         {*prebuilt.ARCHIVE_NAMES.values(), prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME})
+                         {*prebuilt.ARCHIVE_NAMES.values(), prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME,
+                          'install.sh', 'install.cmd'})
+        self.assertEqual((self.dist / 'install.sh').stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.dist / 'install.cmd').stat().st_mode & 0o777, 0o644)
         kexts = self.members('kexts')
         self.assertEqual(sum(name.endswith('/objects.json') for name in kexts), 33)
         self.assertEqual(set(self.members('setup')), {'setup/' + name for name in (*maint.release_files.NAMES, *maint.release_files.RECIPE)})

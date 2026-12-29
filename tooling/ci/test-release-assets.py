@@ -183,7 +183,8 @@ class ReleaseAssets(unittest.TestCase):
         spec.loader.exec_module(pack)
         pack.Built(self.root / 'built').pack(self.root / 'maintenance')
         made = {path.name: path for path in (self.root / 'maintenance').iterdir()}
-        self.assertEqual(len(made), 7)
+        self.assertEqual(len(made), 9)
+        self.assertTrue({'install.sh', 'install.cmd'} <= set(made))
         for name, path in made.items():
             if name != 'installer.img':
                 (self.assets / name).write_bytes(path.read_bytes())
