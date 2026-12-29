@@ -14,10 +14,6 @@ namespace idle {
 // Accept the old mask on the dark-control interface. Bits 1..3 no longer
 // select a lit policy. Activity goes to the panel IRQ gate unconditionally.
 constexpr unsigned kBitDark = 1u, kBitsAll = 15u;
-// Source layout for the shared argument and sysctl readers until the
-// companion patch removes their lit controls. No lit decision uses them.
-constexpr unsigned kBitStatic = 2u;
-constexpr uint32_t kMaxDeepMs = 600000;
 constexpr unsigned kHighHz = modes::kInheritedModeHz;   // published rate of the dark worker's 120 Hz profile
 constexpr unsigned kBurstFrames = 2;
 constexpr uint32_t kBurstWindowMs = 250;
@@ -37,8 +33,6 @@ constexpr uint32_t displayOnWaitMs(unsigned hz)
 
 struct Settings {
   unsigned bits = 0;
-  unsigned idleHz = kStillHz;
-  uint32_t deepMs = 0;
   unsigned darkHz = 30;      // the display-off target (stock's lowest listed rate)
   uint32_t idleMs = 1100;    // existing wake-key hold while dark (Android debug.sf.set_idle_timer_ms)
   bool darkIdleUsesConfiguredRate = false;   // the built-in presentation pair uses darkHz in the coordinated dark state

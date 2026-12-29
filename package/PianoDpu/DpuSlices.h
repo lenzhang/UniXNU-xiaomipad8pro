@@ -23,6 +23,7 @@
 #pragma once
 #include <stdint.h>
 #include "DpuSurvey.h"
+#include "DpuStillRegs.h"
 
 namespace pianodpu {
 namespace slices {
@@ -89,6 +90,8 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (pa == intfReg(i, kIntfVsyncPeriod)) return true;
     if (pa == intfReg(i, kIntfConfig) || pa == intfReg(i, kIntfProgFetch)) return true;
     if (modeTiming) {
+      if (pa == intfReg(i, kIntfAvrMode)) return v == 0;
+      if (pa == intfReg(i, kIntfAvrVtotal)) return v == idle::kStillClocks;
       const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd};
       for (uint32_t off : timing)
         if (pa == intfReg(i, off)) return v != 0;
@@ -103,6 +106,7 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
       if (pa == dsiReg(l, kDsiClkCtrl)) return true;
       if (pa == dsiReg(l, kDsiRdbkCtrl)) return v <= 1;   // the power-mode read's reply clear
     }
+    if (modeTiming && pa == dsiReg(l, kDsiVidCfg0)) return (v & kDsiVidAvr) != 0;
     const uint32_t at[] = {kDsiCtrl, kDsiTotal, kDsiCmdDmaCtrl, kDsiDmaLength, kDsiTrigDma, kDsiIntrCtrl, kDsiTpgCtrl, kDsiTpgFifo,
                            kDsiDmaCtrl1, kDsiShadow[0], kDsiShadow[1], kDsiShadow[2]};
     for (uint32_t off : at)

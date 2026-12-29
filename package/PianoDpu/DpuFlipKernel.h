@@ -31,6 +31,14 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
 // the enable on for it. Caller holds flipTransactionLock(). False: no live line — the caller keeps its spin.
 bool flipVsyncWait(uint32_t us);
 
+// Continuous AVR, internal panel only. Hold and resume under flipTransactionLock().
+bool flipStillHold();
+void flipStillResume(unsigned hz);
+bool prepareStillTiming(unsigned ctl, unsigned hz);
+void flipActivity();
+IOReturn steadyFunction(bool on);
+bool flipStillActive();
+
 // The MM0 bandwidth vote with the fullscreen video's fetch added (DpuSlices.cpp; the flip engine's Config::videoVote).
 bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps);
 

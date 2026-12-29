@@ -53,6 +53,7 @@
 #include "DpuLatchSchedule.h"
 #include "DpuBandwidth.h"
 #include "DpuModes.h"
+#include "DpuStill.h"
 #include "DpuOverlayPlan.h"
 #include "DpuScaler.h"
 #include "PianoDpuFlipClient.h"
@@ -563,6 +564,7 @@ class Flipper {
   // that surface is a flush, never a reshow of a frame that is not on the panel, and a settle writes the boot framebuffer's
   // program. Ends at the next latch through flushTo.
   bool bootPending = false;
+  idle::Still<Flipper> still{*this};
   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
@@ -627,20 +629,8 @@ class Flipper {
     hw.wr(kMdp + kTopIntrEn, v);
     hw.barrier();
   }
-  void vsyncOn()
-  {
-    hw.vsyncArm();   // first: an interrupt right after the enable already counts
-    hw.wr(kMdp + kTopIntrClear, kVsyncIntf1);
-    writeEn(intrEn | kVsyncIntf1);
-  }
-  void vsyncOff()
-  {
-    // A vsync client (NativeGopDisplay's ticks, PianoDpuVblankFunction) owns its bit while armed: the flip's
-    // enable-off does not take it (the handler triggers its source per edge, K11 #6).
-    writeEn((intrEn & ~kVsyncIntf1) | (hw.clientVsync() & kVsyncIntf1));
-    hw.wr(kMdp + kTopIntrClear, kVsyncIntf1);
-    hw.barrier();
-  }
+  void vsyncOn() { still.beginFlip(); }
+  void vsyncOff() { still.endFlip(); }
   // Underrun bits since the last call (the raw status, and what the handler cleared), cleared.
   uint32_t underruns()
   {
@@ -732,7 +722,9 @@ class Flipper {
     if (period != period2) return fail(period2, period);
     if (period % h) return fail(period, h);
     if (!(en & 1u)) return fail(en, 1);
-    const unsigned total = period / h;
+    // AVR leaves VSYNC_PERIOD_F0 at the selected timing. Its porch
+    // can carry both counters past that period during cursor admission.
+    const unsigned total = (still.longFrame() ? idle::kStillClocks : period) / h;
     // A line counter reads 0..total inclusive: at the frame boundary it reads total (live pad1 2026-12-13: "bond: read 00000906
     // expected 00000906", 316 cursor refusals, each a forced copy and a visible cursor flash). total is line 0 of the next frame.
     const unsigned ra = intf(1, kIntfLineCount), rb = intf(2, kIntfLineCount);
@@ -863,7 +855,7 @@ class Flipper {
   uint32_t latchIrqWaitUs()
   {
     if (!hw.irqLive()) return 0;
-    const uint32_t live = intfFramePeriodUs(intf(1, kIntfVsyncPeriod));
+    const uint32_t live = intfFramePeriodUs(still.longFrame() ? idle::kStillClocks : intf(1, kIntfVsyncPeriod));
     const uint32_t period = live ? live : framePeriodUs ? framePeriodUs : measuredFramePeriodUs;
     // Allow a full frame and time for interrupt delivery. The latch deadline
     // can still end this wait early, with no evidence against the IRQ.
@@ -944,7 +936,9 @@ class Flipper {
   uint64_t latchLimitUs() const
   {
     const uint64_t configured = uint64_t(cfg.latchMs) * 1000, frames = 2ull * framePeriodUs + 2000;
-    return framePeriodUs && frames > configured ? frames : configured;
+    const uint64_t limit = framePeriodUs && frames > configured ? frames : configured;
+    const uint64_t longLimit = 2ull * ((1000000u + idle::kStillHz - 1) / idle::kStillHz) + 2000;
+    return still.longFrame() && limit < longLimit ? longLimit : limit;
   }
   // A bonded drain can span another edge. Keep the interrupt of CTL
   // acceptance, and never reuse a previous frame's timestamp on a poll.
@@ -1148,6 +1142,7 @@ class Flipper {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     hw.wr(path.flushPa(), flush | cursorMask);
     hw.barrier();
+    still.afterFlush();
     // A second edge drains a replaced glyph before its IOVA can be recycled.
     Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
                                     : waitLatch(waitMask, beforeSeq);
@@ -2968,7 +2963,9 @@ class Flipper {
         w.quarantined = true;
       }
     }
-    writeEn(baseEn);
+    hw.withIntrLock([&] {
+      writeEn(baseEn | hw.clientVsync() | (still.vblank.enabled ? kVsyncIntf1 : 0u));
+    });
     rec.streak = 0;
     rec.probes = 0;
     rec.silentSinceUs = hw.nowUs();
@@ -3024,7 +3021,9 @@ class Flipper {
         w.quarantined = true;
       }
     }
-    writeEn(baseEn);
+    hw.withIntrLock([&] {
+      writeEn(baseEn | hw.clientVsync() | (still.vblank.enabled ? kVsyncIntf1 : 0u));
+    });
     hw.note("revert: done in %u us: the boot framebuffer on the panel, the translation %s, acknowledged windows released; copies from now on", l.us,
             restored ? "back as found" : "left on (identity)");
   }
@@ -3041,6 +3040,7 @@ class Flipper {
     hw.barrier();
     hw.wr(path.flushPa(), (1u << 17) | (1u << kLmFlushBit[0]) | (1u << kLmFlushBit[1]));
     hw.barrier();
+    still.afterFlush();
     const auto l = waitDirectLatch(scalerLatchLimitUs());
     vsyncOff();
     routeChanged();

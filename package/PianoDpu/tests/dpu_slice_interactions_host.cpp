@@ -176,7 +176,7 @@ void testDynamicStartup()
   boot.numbers["piano-dpu-direct-scanout"] = 1;
   CHECK(stream() == pianodpd::Stream::desktop && boot.slices().nativeRefresh && boot.slices().directScanout);
   boot.numbers.erase("piano-dpu-direct-scanout");
-  CHECK(panel.idle.bits == (idle::kBitDark | idle::kBitStatic) && panel.allowsIdleBits(idle::kBitsAll));
+  CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitsAll));
   CHECK(!panel.idleRefusal());
   boot.numbers["piano-dp-stream"] = 1;
   CHECK(!boot.slices().nativeRefresh && !boot.slices().directScanout && boot.slices().fixedPanel());
@@ -648,6 +648,8 @@ struct DailyFlipIo {
     }
   }
   void barrier() { events.push_back(FlipEvent::barrier); }
+  template <class Fn> void withIntrLock(Fn fn) { fn(); }
+  void sleepMs(uint32_t ms) { io.sleepMs(ms); }
   void vsyncArm() {}
   bool irqLive() { return false; }
   uint32_t clientVsync() const { return 0; }   // no PianoDpuVblank client in this model (K11 #6)

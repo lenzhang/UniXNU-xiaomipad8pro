@@ -210,6 +210,8 @@ bool listPages(IOMemoryDescriptor *md, uint64_t *pages, unsigned max, unsigned *
 }
 
 // ------------------------------------------------------------------------------------------------------------- the Hw
+void panelFrameStarted();
+
 class KernelHw {
  public:
   // The MDSS block (0xae00000) and the DPU behind it, one mapping: kMdss .. kMdp + kMdpBytes.
@@ -248,11 +250,11 @@ class KernelHw {
   void wr(uint64_t pa, uint32_t v)
   {
     if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4 || !clocksReady()) {
-      ++refusedStores;
+      pianoirq::bump(refusedStores);
       return;
     }
     wr32(mdss + uintptr_t(pa - kMdss), v);
-    ++stores;
+    pianoirq::bump(stores);
   }
   void barrier() { dsb(); }
   uint32_t smmuRd(uint32_t off)
@@ -266,7 +268,7 @@ class KernelHw {
   void smmuWr(uint32_t off, uint32_t v)
   {
     if (!bank || (off & 3u) || off < bankOff || off - bankOff >= 0x1000) {   // the route (SMR, S2CR, CBAR, CBA2R) and other banks: never
-      ++refusedStores;
+      pianoirq::bump(refusedStores);
       return;
     }
     wr32(bank + (off - bankOff), v);
@@ -276,7 +278,7 @@ class KernelHw {
   void smmuWr64(uint32_t off, uint64_t v)
   {
     if (!bank || (off != bankOff + smmu::kTlbival && off != bankOff + smmu::kTlbiipas2l)) {
-      ++refusedStores;
+      pianoirq::bump(refusedStores);
       return;
     }
     const uintptr_t reg = bank + off - bankOff;
@@ -286,6 +288,15 @@ class KernelHw {
   uint64_t nowUs() { return pianodpu::nowUs(); }
   void delayUs(uint32_t us) { IODelay(us); }
   void sleepMs(uint32_t ms) { IOSleep(ms); }
+
+  template <class Fn> void withIntrLock(Fn fn)
+  {
+    IOSimpleLock *gate = __atomic_load_n(&gVblankGate, __ATOMIC_ACQUIRE);
+    // With no gate there is no IRQ, still scheduler or registered client.
+    const IOInterruptState irq = gate ? IOSimpleLockLockDisableInterrupt(gate) : 0;
+    fn();
+    if (gate) IOSimpleLockUnlockEnableInterrupt(gate, irq);
+  }
 
   static void handler(void *context)
   {
@@ -299,43 +310,38 @@ class KernelHw {
       if (h->line.stray()) h->waiter.kick();
       return;
     }
-    const uint32_t bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
-                                           [h](uint64_t pa, uint32_t v) {
-                                             if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
-                                           });
-    dsb();
-    if (bits) {
+    uint32_t bits = 0;
+    h->withIntrLock([&] {
+      bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
+                              [h](uint64_t pa, uint32_t v) {
+                                if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
+                              });
+      dsb();
+      if (!bits) return;
       if (bits & flip::kVsyncIntf1) {
         __atomic_store_n(&h->vsyncAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_add_fetch(&h->vsyncSeq, 1ull, __ATOMIC_RELEASE);
       }
       __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
+      if (bits & flip::kVsyncIntf1) panelFrameStarted();
+      if (bits & vblankClientBits()) fireVblankClients(bits);
+    });
+    if (bits) {
       h->waiter.kick();
-      // K11 #6: an armed client's vsync bit triggers its source (its action runs on its work loop). Review 2026-12-02 F3: the
-      // gate covers the load of an entry and the trigger together, so a (dis)arm cannot tear a source down under this
-      // dispatch and waits for it to return; the gate is made on the first (dis)arm, in thread context, never allocated here.
-      // No gate (the alloc failed) cannot have clients: arms are refused without it (fail-closed, Codex review 2026-12-02
-      // P1 #4), so the table is empty here and there is no dispatch — the ungated fallback is gone.
-      if (bits & vblankClientBits()) {
-        if (IOSimpleLock *gate = __atomic_load_n(&gVblankGate, __ATOMIC_ACQUIRE)) {
-          const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gate);
-          fireVblankClients(bits);
-          IOSimpleLockUnlockEnableInterrupt(gate, irq);
-        }
-      }
       return;
     }
     if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
   }
   void attachIrq()
   {
+    if (!vblankGate()) return;
     const uint32_t id = pianoirq::intid(flip::kSpiMdss);
     const IOReturn r = line.attach(id, false, &KernelHw::handler, this);
     const uint32_t rb = line.readback;
     attached = r == kIOReturnSuccess;
     note("vsync: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
          flip::kSpiMdss, id, attached ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1, (rb >> 8) & 0xff,
-         (unsigned long long)line.router, attached ? "INTF1's vsync wakes a latch wait, enabled only while a flush is pending"
+         (unsigned long long)line.router, attached ? "INTF1 drives latches and still frames"
                                                    : "CTL_FLUSH polled instead");
   }
   bool irqLive() const { return attached && line.live() && !miss.dead; }
@@ -343,7 +349,9 @@ class KernelHw {
   void irqMiss()
   {
     if (miss.dead) return;
-    if (miss.miss())
+    bool dead = false;
+    withIntrLock([&] { dead = miss.miss(); });
+    if (dead)
       note("vsync: %u waits with an advancing frame counter and no interrupt (SPI 83 count %llu, %llu strays): polled from now on", miss.run,
            (unsigned long long)line.count(), (unsigned long long)line.strays);
   }
@@ -578,6 +586,8 @@ class KernelHw {
 
 constinit KernelHw gHw;
 constinit flip::Flipper<KernelHw> gFlipper(gHw);
+void panelFrameStarted() { gFlipper.still.frameStarted(); }
+
 IOLock *volatile gLock;
 const OSSymbol *volatile gSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
@@ -899,12 +909,37 @@ bool flipYieldDirectAndCursor(IOLock *lock, uint32_t pipes)
   return !gPanelPaused && gFlipper.yieldDpPipes(pipes);
 }
 
+void flipActivity()
+{
+  if (__atomic_load_n(&gServing, __ATOMIC_ACQUIRE))
+    gHw.withIntrLock([] { gFlipper.still.activity(); });
+}
+
+IOReturn steadyFunction(bool on)
+{
+  if (!vblankGate()) return kIOReturnNoMemory;
+  gFlipper.still.pen(on);
+  return kIOReturnSuccess;
+}
+
+bool flipStillActive() { return gFlipper.still.longFrame(); }
+bool flipStillHold() { return gFlipper.still.hold(); }
+
+void flipStillResume(unsigned hz)
+{
+  if (gFlipper.state == flip::State::ready) gFlipper.still.resume(hz, prepareStillTiming);
+}
+
 bool flipPanelBegin(bool requireShadow)
 {
   IOLock *lock = flipTransactionLock();
   if (!lock) return false;
   IOLockLock(lock);
   if (flipPresentationQuarantined() || gFlipper.needsNativeCopy() || (requireShadow && flipDirectBusy()) || !flipClearCursor()) {
+    IOLockUnlock(lock);
+    return false;
+  }
+  if (!gPanelPaused && !flipStillHold()) {
     IOLockUnlock(lock);
     return false;
   }
@@ -923,6 +958,10 @@ void flipPanelEnd(bool paused)
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     gPanelPaused = paused;
+    if (!paused && gFlipper.still.mode) {
+      gFlipper.still.prepared = false;   // replay the two hosts and both timing engines after panel reset
+      flipStillResume(gFlipper.still.mode);
+    }
     flipRouteChanged();
     IOLockUnlock(lock);
     gWatch.kick();
@@ -1166,6 +1205,7 @@ bool vblankFunction(void *p1, void *p2, void *p3, IOReturn *result)
     gVblankClients[slot].source = source;   // the source first: a bit enabled before it fires into nothing
     gVblankClients[slot].timestamp = static_cast<uint64_t *>(p3);
     __atomic_store_n(&gVblankClients[slot].bits, bits, __ATOMIC_RELEASE);
+    if (bits & kPianoDpuVsyncIntf1) gFlipper.still.activity();
     gFlipper.writeEn(gFlipper.intrEn | bits);
   } else {
     for (auto &c : gVblankClients)
@@ -1174,7 +1214,7 @@ bool vblankFunction(void *p1, void *p2, void *p3, IOReturn *result)
         c.timestamp = nullptr;
         __atomic_store_n(&c.bits, 0u, __ATOMIC_RELEASE);
       }
-    const uint32_t armed = vblankClientBits();
+    const uint32_t armed = vblankClientBits() | (gFlipper.still.vblank.enabled ? kPianoDpuVsyncIntf1 : 0u);
     gFlipper.writeEn((gFlipper.intrEn & ~(kPianoDpuVsyncIntf0 | kPianoDpuVsyncIntf1)) | armed);   // a remaining client keeps its own bit
   }
   if (gate) IOSimpleLockUnlockEnableInterrupt(gate, irq);

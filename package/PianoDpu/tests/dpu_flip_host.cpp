@@ -500,7 +500,10 @@ struct HostHw {
   uint64_t now = 0, nextFrame = 8333;
   uint32_t frameUs = 8333, extraLatchSleepUs = 0;
   std::vector<uint32_t> latchSleeps;
-  std::function<void()> beforeFrame{};
+  std::function<void()> beforeFrame{}, afterFrame{};
+  std::function<void(uint32_t)> delivered{};
+  std::function<void(uint64_t, uint32_t)> observeWrite{};
+  uint32_t clientBits = 0;
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
@@ -532,6 +535,7 @@ struct HostHw {
   }
   void wr(uint64_t pa, uint32_t v)
   {
+    if (observeWrite) observeWrite(pa, v);
     if (traceClean && v && pa == DpuModel::kFlush) cleanEvents.emplace_back("flush");
     dpu.wr(pa, v);
   }
@@ -562,12 +566,14 @@ struct HostHw {
       if (bits) {
         if (bits & kVsyncIntf1) { vsyncAbs = now; ++vsyncSeq; }
         sticky |= bits;
+        if (delivered) delivered(bits);
         ++handled;
         ++gen;
       } else {
         ++strays;
       }
     }
+    if (afterFrame) afterFrame();
   }
   void advance(uint64_t us)
   {
@@ -583,6 +589,7 @@ struct HostHw {
     advance(us + extraLatchSleepUs);
     extraLatchSleepUs = 0;
   }
+  template <class Fn> void withIntrLock(Fn fn) { fn(); }
   void vsyncArm() { armed = gen; }
   bool waitVsync(uint32_t us)
   {
@@ -605,7 +612,7 @@ struct HostHw {
   bool attached = false;
   void attachIrq() { attached = irq; }
   bool irqLive() const { return attached && !irqDead; }
-  uint32_t clientVsync() const { return 0; }   // no PianoDpuVblank client in the model (K11 #6)
+  uint32_t clientVsync() const { return clientBits; }
   void irqMiss()
   {
     if (++misses >= 3) irqDead = true;
@@ -2767,7 +2774,7 @@ static void testDirectScanout()
     idle::Controller refresh;
     refresh.configure(startup.idle);
     if (!startup.idleRefusal(r.f.directBusy())) refresh.arm(100);
-    CHECK(refresh.armed() && refresh.bits() == (idle::kBitDark | idle::kBitStatic) && refresh.decide(1500).hz == 60);
+    CHECK(refresh.armed() && refresh.bits() == idle::kBitDark && refresh.decide(1500).hz == 120);
     CHECK(refresh.display(false, 1600) && refresh.decide(1600).hz == 30);
     refresh.setDarkIdle(true);
     CHECK(refresh.darkIdle() && refresh.decide(1600).hz == 30);
@@ -5267,6 +5274,8 @@ static void testVideoFlip()
             "every refusal and exit restores the BGRA program in one flip with the vote down after");
 }
 
+#include "full_still_1227.h"
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -5290,6 +5299,7 @@ int main(int argc, char **argv)
   testRecovery();
   testRecoveryOwnership();
   testIrq();
+  testFullStill();
   testSlowVsyncIrq();
   testSharedPrepare();
   testCheckSurface();

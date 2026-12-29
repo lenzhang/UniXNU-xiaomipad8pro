@@ -86,6 +86,8 @@ void IOLockUnlock(IOLock *lock) { CHECK(lock->held); lock->held = false; }
 void IOLockWakeup(IOLock *lock, void *, bool) { CHECK(lock->held); ++wakeups; }
 IOLock *flipTransactionLock() { return &flip; }
 bool flipClearCursor() { return true; }
+bool flipStillHold() { CHECK(flip.held); return true; }
+void flipStillResume(unsigned) { CHECK(flip.held); }
 bool flipDirectBusy() { return false; }
 namespace idle {
 enum class Reason { wake };

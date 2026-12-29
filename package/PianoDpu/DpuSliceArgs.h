@@ -134,15 +134,12 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.panelHs = argNumber("piano-dpu-panel-hs", 0, 0, 1);
   args.panelTest = argNumber("piano-dpu-panel-test", 0, 0, 1000);
   // The idle refresh: an invalid rate keeps the default (the sysctls refuse one with EINVAL).
-  const unsigned idleDefault = args.presentationRefresh ? idle::kBitDark | idle::kBitStatic : 0u;
+  const unsigned idleDefault = args.presentationRefresh ? idle::kBitDark : 0u;
   args.idle.bits = argNumber("piano-dpu-idle-refresh", idleDefault, 0, UINT32_MAX) & idle::kBitsAll;
   args.idle.darkIdleUsesConfiguredRate = args.presentationRefresh;
-  const unsigned idleHz = argNumber("piano-dpu-idle-hz", args.idle.idleHz, 0, UINT32_MAX);
-  if (idle::validRate(idleHz)) args.idle.idleHz = idleHz;
   const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);
   if (idle::validRate(darkHz)) args.idle.darkHz = darkHz;
   args.idle.idleMs = argNumber("piano-dpu-idle-ms", args.idle.idleMs, idle::kMinIdleMs, idle::kMaxIdleMs);
-  args.idle.deepMs = argNumber("piano-dpu-idle-deep-ms", args.idle.deepMs, 0, idle::kMaxDeepMs);
   return args;
 }
 

@@ -30,14 +30,11 @@
 //                                        stopped command window; bit 3 0x29 again in video mode after the restart. Root changes it live;
 //                                        machdep.piano_dpu_panel_state reads the gate, the counts and the last transition
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
-//   piano-dpu-idle-refresh=N             idle refresh (DpuIdle.h) at boot: bit 0 display off -> dark Hz, bit 1 lit static -> idle Hz,
-//                                        bit 2 burst rule, bit 3 content rate (60 Hz while frames arrive at <= 60/s and no input
-//                                        for idle-ms; back to 120 at once on input or > 65 frames/s); default 0. machdep.piano_dpu_idle_refresh / _idle_hz / _idle_dark_hz /
-//                                        _idle_ms / _idle_deep_ms change them live (root), machdep.piano_dpu_idle_state reads them
-//   piano-dpu-idle-hz=HZ, -idle-dark-hz=HZ, -idle-ms=MS, -idle-deep-ms=MS   its parameters (60, 30, 1100, 0)
+//   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. Lit still frames are automatic (DpuStill.h).
+//   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown (also the idle refresh's frame event)
-//   "PianoDpuInput"         p1 = the source (PianoPerfInput.h): an input report; raises the idle refresh to 120 Hz
+//   "PianoDpuInput"         p1 = the source (PianoPerfInput.h): an input report requests the selected rate at the next frame start
 //   "PianoDpuIdleDisplay"   p1 = on (0 / 1): the display power for the idle refresh; on waits (150 ms, longer from a dark rate
 //                           below 30 Hz: idle::displayOnWaitMs) for 120 Hz, so the caller
 //                           lights the backlight only after the panel is back at the published rate
@@ -75,6 +72,7 @@
 #include <sys/sysctl.h>
 #include "DpuSliceArgs.h"
 #include "DpuIdle.h"
+#include "DpuStill.h"
 #include "DpuPcc.h"
 #include "DpuNightShift.h"
 #include "DpuPanel.h"
@@ -875,9 +873,14 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     IOLockUnlock(flipLock);
     return kIOReturnOffline;
   }
+  if (!flipStillHold()) {
+    IOLockUnlock(flipLock);
+    return kIOReturnNotReady;
+  }
   const uint64_t lockedAt = runtime ? nowUs() : 0;
   const unsigned from = gHz ? gHz : modes::kInheritedModeHz;
   if (!panelUnavailable && hz > from && voteScanoutDdr(hz) != kIOReturnSuccess) {
+    if (runtime) flipStillResume(from);
     IOLockUnlock(flipLock);
     return kIOReturnNotReady;
   }
@@ -914,6 +917,8 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     flipSetFramePeriodUs(gHz == modes::kInheritedModeHz ? 0 : (1000000u + gHz - 1) / gHz);
     gDarkIdle.value(gHz);
   }
+  if (!panelUnavailable && (outcome == modes::ModeOutcome::committed ||
+      outcome == modes::ModeOutcome::rolledBack || storeFreeRefusal)) flipStillResume(gHz);
   const uint64_t heldUs = runtime ? nowUs() - lockedAt : 0;
   IOLockUnlock(flipLock);
   // Restore the vote on verified rollback and store-free exits. With unknown timing, retain the larger request.
@@ -973,9 +978,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
 }
 
 // ------------------------------------------------------------------------------------------------------------- idle refresh
-// DpuIdle.h: the worker lowers the rate with M3's verified runtime transaction (vfpFamily) while the picture is static (bit 1) or
-// the display is off (bit 0), and raises it back to 120 Hz at a frame, an input report, display-on or a mode call. macOS keeps the
-// published 120 Hz timing; the flip latch timeout follows the stretched frame (flipSetFramePeriodUs).
+// Only the display-off transaction changes the selected 120 Hz profile.
 const char *gIdleRefusal = "the slices did not start";   // nullptr: the idle refresh can run on this boot
 uint64_t gIdleRetryMs;
 unsigned gIdleRecover;   // up-switch attempts left after a failure left the panel below 120 Hz
@@ -1064,12 +1067,13 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     IOLockUnlock(gLock);
     return IdleOutcome::directOwned;
   }
-  if (flipPresentationQuarantined() || !flipClearCursor()) {
+  const bool blocked = flipPresentationQuarantined() || !flipClearCursor();
+  if (blocked || !flipStillHold()) {
     IOLockUnlock(flipLock);
     IOLockLock(gLock);
     gS.idleInFlight = false;
     idle::Failure f;
-    f.why = "presentation quarantined";
+    f.why = !blocked ? "still frame did not end" : "presentation quarantined";
     f.outcome = idle::Outcome::refused;
     f.reason = why;
     f.from = from;
@@ -1081,6 +1085,7 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     return IdleOutcome::failed;
   }
   if (hz > from && voteScanoutDdr(hz) != kIOReturnSuccess) {
+    flipStillResume(from);
     IOLockUnlock(flipLock);
     IOLockLock(gLock);
     gS.idleInFlight = false;
@@ -1109,6 +1114,7 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     now = vt && modes::kFamilyLinesPerSecond % vt == 0 && modes::vfpRate(modes::kFamilyLinesPerSecond / vt)
               ? modes::kFamilyLinesPerSecond / vt : from;
   }
+  if (!flipPresentationQuarantined()) flipStillResume(now == idle::kHighHz ? now : 0);
   if (outcome != modes::ModeOutcome::unverified) flipSetFramePeriodUs(framePeriodUs(now));   // under the lock: the next latch waits
   IOLockUnlock(flipLock);
   const uint32_t us = uint32_t(nowUs() - t0);
@@ -1340,16 +1346,14 @@ void idleRestoreForModeCall()
       break;
 }
 
-// The sysctls: machdep.piano_dpu_idle_refresh (bits), _idle_hz, _idle_dark_hz, _idle_ms, _idle_deep_ms (root writes), _idle_state.
-enum IdleField : int { kIdleBits = 0, kIdleHz = 1, kIdleDarkHz = 2, kIdleMs = 3, kIdleDeepMs = 4 };
+enum IdleField : int { kIdleBits, kIdleDarkHz, kIdleMs };
 int idleSettingSysctl(struct sysctl_oid *oidp, void *, int field, struct sysctl_req *req)
 {
   if (!gLock) return ENODEV;
   IOLockLock(gLock);
   idle::Settings s = gS.idle.settings();
   IOLockUnlock(gLock);
-  int value = field == kIdleBits ? int(s.bits) : field == kIdleHz ? int(s.idleHz) : field == kIdleDarkHz ? int(s.darkHz)
-            : field == kIdleMs ? int(s.idleMs) : int(s.deepMs);
+  int value = field == kIdleBits ? int(s.bits) : field == kIdleDarkHz ? int(s.darkHz) : int(s.idleMs);
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
@@ -1358,10 +1362,8 @@ int idleSettingSysctl(struct sysctl_oid *oidp, void *, int field, struct sysctl_
   const unsigned v = unsigned(value);
   switch (field) {
     case kIdleBits: s.bits = v; break;
-    case kIdleHz: s.idleHz = v; break;
     case kIdleDarkHz: s.darkHz = v; break;
     case kIdleMs: s.idleMs = v; break;
-    default: s.deepMs = v; break;
   }
   if (!idle::valid(s)) return EINVAL;
   if (field == kIdleBits && !gA.allowsIdleBits(v)) return EBUSY;
@@ -1386,7 +1388,7 @@ int idleSettingSysctl(struct sysctl_oid *oidp, void *, int field, struct sysctl_
   const uint32_t rearms = gS.idleStats.rearms;
   IOLockUnlock(gLock);
   if (rearmed) note("idle: re-armed after a failure (%u)", rearms);
-  note("idle: settings bits %u idle %u Hz dark %u Hz idle-ms %u deep-ms %u (sysctl)%s", s.bits, s.idleHz, s.darkHz, s.idleMs, s.deepMs,
+  note("idle: bits %u dark %u Hz wake-key %u ms (sysctl)%s", s.bits, s.darkHz, s.idleMs,
        broken ? "; the idle refresh is off for this boot after a failure" : "");
   return 0;
 }
@@ -1416,11 +1418,13 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const idle::Settings s = gS.idle.settings();
     const idle::Controller::Decision d = gS.idle.decide(now);
     const idle::Stats st = gS.idleStats;
-    add("state=%s bits=%u hz=%u target=%u idle_hz=%u dark_hz=%u idle_ms=%u deep_ms=%u display=%s armed=%u", gIdleRefusal ? "refused"
-        : gS.idle.broken() ? "broken" : s.bits ? "on" : "off", s.bits, gS.idle.hz(), d.hz, s.idleHz, s.darkHz, s.idleMs, s.deepMs,
+    const bool still = flipStillActive();
+    add("state=%s bits=%u hz=%u target=%u selected_hz=%u still=%u idle_hz=%u dark_hz=%u idle_ms=%u display=%s armed=%u",
+        gIdleRefusal ? "refused" : gS.idle.broken() ? "broken" : still ? "still" : "lit", s.bits,
+        still ? idle::kStillHz : gS.idle.hz(), d.hz, gS.idle.hz(), unsigned(still), idle::kStillHz, s.darkHz, s.idleMs,
         gS.idle.displayOn() ? "on" : "off", unsigned(gS.idle.armed()));
     add(" initial_window_retries=%u", __atomic_load_n(&gInitialWindowRetries, __ATOMIC_RELAXED));
-    add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (bit 3's measure, capped at 66)
+    add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (capped at 66)
     add(" dark_idle=%u", unsigned(gS.idle.darkIdle()));   // piano-dark-idle bit 0 holds (machdep.piano_dark_idle_state)
     add(" transitions=%u downs=%u ups=%u failures=%u retries=%u last=%s last_us=%u last_up_us=%u max_up_us=%u last_down_us=%u",
         st.transitions, st.downs, st.ups, st.failures, st.retries, idle::reasonName(st.lastReason), st.lastUs, st.lastUpUs, st.maxUpUs,
@@ -1454,7 +1458,7 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 
 void registerIdleSysctls()
 {
-  static struct sysctl_oid oids[6];
+  static struct sysctl_oid oids[4];
   static bool registered = false;
   if (registered) return;
   registered = true;
@@ -1463,13 +1467,11 @@ void registerIdleSysctls()
     int field;
   };
   static const Row rows[] = {
-    {"piano_dpu_idle_refresh", "PianoDpu idle refresh bits: 1 display off, 2 lit static, 4 burst rule, 8 content rate (0 off)", kIdleBits},
-    {"piano_dpu_idle_hz", "PianoDpu idle refresh: the lit static rate (10..120, a 120 Hz VFP-family rate)", kIdleHz},
-    {"piano_dpu_idle_dark_hz", "PianoDpu idle refresh: the display-off rate (10..120, a 120 Hz VFP-family rate)", kIdleDarkHz},
-    {"piano_dpu_idle_ms", "PianoDpu idle refresh: ms without frames or input before the static rate (100..600000)", kIdleMs},
-    {"piano_dpu_idle_deep_ms", "PianoDpu idle refresh: 0, or ms at 60 Hz before a lower idle rate (0..600000)", kIdleDeepMs},
+    {"piano_dpu_idle_refresh", "PianoDpu display-off rate (bit 0)", kIdleBits},
+    {"piano_dpu_idle_dark_hz", "PianoDpu display-off rate (120 Hz VFP family)", kIdleDarkHz},
+    {"piano_dpu_idle_ms", "PianoDpu wake-key hold while dark (ms)", kIdleMs},
   };
-  for (unsigned i = 0; i < 5; ++i) {
+  for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; ++i) {
     struct sysctl_oid &o = oids[i];
     bzero(&o, sizeof o);
     o.oid_parent = &sysctl__machdep_children;
@@ -1483,7 +1485,7 @@ void registerIdleSysctls()
     o.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&o);
   }
-  struct sysctl_oid &o = oids[5];
+  struct sysctl_oid &o = oids[3];
   bzero(&o, sizeof o);
   o.oid_parent = &sysctl__machdep_children;
   o.oid_number = OID_AUTO;
@@ -2111,8 +2113,8 @@ void worker(void *, wait_result_t)
     IOLockUnlock(gLock);
     registerIdleSysctls();
     gDarkIdle.start(pianodark::kSlotDpu, darkIdleChanged, nullptr);   // piano-dark-idle bit 0 (machdep.piano_dark_idle)
-    note("idle: piano-dpu-idle-refresh=%u (idle %u Hz after %u ms, deep %u ms, dark %u Hz): %s; machdep.piano_dpu_idle_* registered",
-         gA.idle.bits, gA.idle.idleHz, gA.idle.idleMs, gA.idle.deepMs, gA.idle.darkHz,
+    note("idle: %u quiet frames to %u Hz, display-off mask %u, dark %u Hz: %s",
+         idle::kQuietFrames, idle::kStillHz, gA.idle.bits, gA.idle.darkHz,
          gIdleRefusal ? gIdleRefusal : "armed at the first verified 120 Hz mode call");
   }
   const bool refreshWrites = gA.refresh && gA.refresh != kRefreshPlan;
@@ -2175,6 +2177,13 @@ void worker(void *, wait_result_t)
 // ------------------------------------------------------------------------------------------------------------- the interface
 void dpuSlicesReadArgs() { readSliceArgs(); }
 
+bool pianodpu::prepareStillTiming(unsigned ctl, unsigned hz)
+{
+  const bool ok = idle::prepareStill(gIo, ctl, hz);
+  note("still: %u Hz mode, continuous AVR %s", hz, ok ? "ready" : "not latched");
+  return ok;
+}
+
 bool dp::dpMmcxAtNomL1() { return readMmcxAtNomL1(); }
 
 // The flip engine's MM0 vote while a fullscreen video is staged (piano-dpu-yuv, DpuFlip.h Config::videoVote): the base vote of the mode
@@ -2215,6 +2224,7 @@ bool dpuPenHold(bool &held, bool on)
   if (!gLock) return false;
   IOLockLock(gLock);
   if (gS.idle.pen.change(held, on)) {
+    steadyFunction(gS.idle.pen.steady());   // the lit panel leaves its long frame
     gS.wake = true;
     IOLockWakeup(gLock, &gS, false);
   }
@@ -2312,6 +2322,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (name->isEqualTo("PianoDpuInput")) {   // PianoPerfInput.h: an input report (p1 = its source)
+    flipActivity();
     if (gIdleRefusal) {
       *result = kIOReturnUnsupported;
       return true;
@@ -2329,6 +2340,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
   }
   if (name->isEqualTo("PianoDpuIdleDisplay")) {   // NativeGopDisplay: off after the backlight, on before it
     const bool on = p1 != nullptr;
+    if (on) flipActivity();
     if (gIdleRefusal) {
       *result = kIOReturnUnsupported;
       return true;
@@ -2352,7 +2364,6 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
       unsigned slow = gS.idle.hz();
       if (gS.idleInFlight) {
         if (cfg.darkHz < slow) slow = cfg.darkHz;
-        if (cfg.idleHz < slow) slow = cfg.idleHz;
       }
       const uint32_t waitMs = idle::displayOnWaitMs(slow) * (gS.idleInFlight ? 2 : 1);
       clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
@@ -2375,6 +2386,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (name->isEqualTo("PianoDpuSwap")) {
+    flipActivity();
     const bool cursorOnly = (uintptr_t(p1) & kPianoDpuSwapCursorOnly) != 0;
     IOLockLock(gLock);
     if (cursorOnly) ++gS.cursorSwapCalls;

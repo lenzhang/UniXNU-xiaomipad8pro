@@ -34,7 +34,7 @@ int main()
       CHECK(c.profileLevel == level && c.pcc == (night ? 0 : level) && c.nightShift == bool(night));
     }
   CHECK(a.nativeRefresh && a.presentationRefresh && !a.idleRefusal() && a.idleRefusal(true));
-  CHECK(a.idle.bits == (idle::kBitDark | idle::kBitStatic));
+  CHECK(a.idle.bits == idle::kBitDark);
   CHECK(!panel::panelSleepDecline(a.panelMode, 1, 30));
   CHECK(panel::panelSleepDecline(a.panelMode, 1, 20) && panel::panelSleepDecline(a.panelMode, 0, 120));
   for (unsigned bits = 0; bits <= idle::kBitsAll; ++bits) {
@@ -53,9 +53,8 @@ int main()
     idle::Controller c;
     c.configure(a.idle);
     c.arm(100);
-    CHECK(c.decide(1200).hz == 60);
-    c.applied(60);
-    CHECK(c.cursor(1201) && c.decide(1201).hz == 120);
+    CHECK(c.decide(1200).hz == 120 && !c.decide(1200).nextMs);
+    CHECK(!c.cursor(1201) && c.decide(1201).hz == 120);
     c.applied(120);
     c.display(false, 1300);
     c.setDarkIdle(true);
