@@ -417,10 +417,12 @@ class Slots {
 // sparse sample of the NV12 frame, as the Ubuntu port's daemon does. Integer only (kernel).
 struct Meter {
   uint32_t samples = 0;
-  uint32_t linearMean = 0;     // mean luma, linearised to the 10-bit scale the tone curve maps from (centre weighted x2)
+  uint32_t linearMean = 0;     // mean luma, linearised to 10 bits (portrait: top-15 % trimmed weighted subject mean)
+  uint32_t p50 = 0;            // median linearised luma of the metered exposure zone
+  uint32_t p85 = 0;            // 85th percentile linearised luma of the metered exposure zone
   uint32_t p99 = 0;            // upper edge of the 16-code bin holding the 99th percentile of the linearised luma
-  uint32_t brightPermille = 0; // samples with Y >= 250
-  uint64_t r = 0, g = 0, b = 0;   // linear sums over mid-tone samples
+  uint32_t brightPermille = 0; // samples with Y >= 250 in the metered exposure zone
+  uint64_t r = 0, g = 0, b = 0;   // weighted linear sums over unclipped mid-tone samples
   uint32_t rgbSamples = 0;
   // The same over the mid-tone samples that are already nearly grey (|Cb| + |Cr| at most a sixth of Y): what a white or grey
   // surface looks like once the gains are close, without the scene's coloured objects.
@@ -448,46 +450,49 @@ constexpr void linearTable(uint32_t contrast, Linear &t)
 inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 // 32 rows x 64 columns of the frame (full-range BT.601, as the colour transform's defaults produce).
-// `portrait` (the front camera, piano-camera-front-portrait): the subject is a face at arm's length. Exposure is metered on the
-// middle half of the width from 15 % to 75 % of the height alone (a head and shoulders, slightly above the centre: partial
-// metering, 30 % of the frame): its mean, its p99, its clipped share. A window or lamp behind the person then neither pulls the
-// mean up nor makes the highlight rule hold the exposure down (linear luma: a clipped background outweighs a face 16:1 in any
-// weighted mean). White balance still samples the whole frame. The front lens is fixed focus: exposure is what makes a close
-// face usable.
+// `portrait` (the front camera, piano-camera-front-portrait): on a desk-tilted tablet the top 0..30 % of the frame looks at the
+// ceiling and its lights, while a seated user's head and torso occupy 30..88 % of the height across the middle half of the width
+// (2x weight on the inner 38..78 % x 33..67 % face zone). Exposure uses the top-15 % trimmed weighted mean and p85 of that subject
+// zone so overhead fixtures or backlit window edges neither inflate the mean 16:1 nor trigger highlight cut on a dark face. White
+// balance samples mid-tones down to Y > 14, rejects single-channel saturated lamp halos (> 235), and weights the subject zone 2x..4x.
 inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t w, uint32_t h, const Linear &lin, Meter &m,
                   bool portrait = false)
 {
   m = Meter{};
   if (!y || !uv || w < 128 || h < 64) return;
   uint64_t sum = 0, weight = 0;
-  uint32_t hist[64] = {}, bright = 0, counted = 0;
+  uint32_t hist[64] = {}, binSum[64] = {}, bright = 0, counted = 0;
   for (uint32_t row = h / 32; row < h; row += h / 32)
     for (uint32_t col = w / 64; col < w; col += w / 64) {
       const uint32_t r = row & ~1u, c = col & ~1u;
       const int Y = y[size_t(r) * stride + c];
       const int U = int(uv[size_t(r / 2) * stride + c]) - 128, V = int(uv[size_t(r / 2) * stride + c + 1]) - 128;
-      const bool centre = portrait ? row > h * 3 / 20 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4
+      const bool centre = portrait ? row >= h * 3 / 10 && row < h * 22 / 25 && col > w / 4 && col < 3 * w / 4
                                    : row > h / 4 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4;
-      const uint32_t l = lin.of[Y], wt = portrait ? (centre ? 1 : 0) : centre ? 2 : 1;
+      const bool inner = portrait && row >= h * 19 / 50 && row < h * 39 / 50 && col >= w / 3 && col <= w * 2 / 3;
+      const uint32_t l = lin.of[Y], wt = portrait ? (inner ? 2 : centre ? 1 : 0) : (centre ? 2 : 1);
       sum += uint64_t(l) * wt;
       weight += wt;
       ++m.samples;
       if (!portrait || centre) {
-        ++hist[l >> 4];
-        ++counted;
-        bright += Y >= 250;
+        const uint32_t hw = portrait ? wt : 1;
+        hist[l >> 4] += hw;
+        binSum[l >> 4] += uint64_t(l) * hw;
+        counted += hw;
+        if (Y >= 250) bright += hw;
       }
-      if (Y > 24 && Y < 230) {
+      if (Y > 14 && Y < 230) {
         const int R = Y + (1436 * V) / 1024, G = Y - (352 * U + 731 * V) / 1024, B = Y + (1815 * U) / 1024;
-        if (R < 0 || R > 254 || G < 0 || G > 254 || B < 0 || B > 254) continue;
-        m.r += lin.of[R];
-        m.g += lin.of[G];
-        m.b += lin.of[B];
+        if (R < 4 || R > 235 || G < 4 || G > 235 || B < 4 || B > 235) continue;
+        const uint32_t awbWt = portrait ? (inner ? 4 : centre ? 2 : 1) : 1;
+        m.r += uint64_t(lin.of[R]) * awbWt;
+        m.g += uint64_t(lin.of[G]) * awbWt;
+        m.b += uint64_t(lin.of[B]) * awbWt;
         ++m.rgbSamples;
         if (((U < 0 ? -U : U) + (V < 0 ? -V : V)) * 6 <= Y) {
-          m.nr += lin.of[R];
-          m.ng += lin.of[G];
-          m.nb += lin.of[B];
+          m.nr += uint64_t(lin.of[R]) * awbWt;
+          m.ng += uint64_t(lin.of[G]) * awbWt;
+          m.nb += uint64_t(lin.of[B]) * awbWt;
           ++m.neutralSamples;
         }
       }
@@ -496,36 +501,80 @@ inline void meter(const uint8_t *y, const uint8_t *uv, uint32_t stride, uint32_t
   m.linearMean = uint32_t(sum / weight);
   if (!counted) return;
   m.brightPermille = bright * 1000u / counted;
-  const uint32_t rank = counted - counted / 100;
+  const uint32_t rank50 = (counted + 1) / 2;
+  const uint32_t rank85 = counted > counted * 15 / 100 ? counted - counted * 15 / 100 : 1;
+  const uint32_t rank99 = counted > counted / 100 ? counted - counted / 100 : 1;
   uint32_t cumulative = 0;
   for (unsigned i = 0; i < 64; ++i) {
-    if (cumulative < rank && cumulative + hist[i] >= rank) m.p99 = i * 16 + 15;
-    cumulative += hist[i];
+    const uint32_t next = cumulative + hist[i];
+    const uint32_t binMean = hist[i] ? uint32_t(binSum[i] / hist[i]) : i * 16 + 7;
+    if (cumulative < rank50 && next >= rank50) m.p50 = binMean;
+    if (cumulative < rank85 && next >= rank85) m.p85 = binMean;
+    if (cumulative < rank99 && next >= rank99) m.p99 = i * 16 + 15;
+    cumulative = next;
+  }
+  if (portrait && rank85) {
+    uint64_t trimSum = 0;
+    uint32_t trimLeft = rank85;
+    for (unsigned i = 0; i < 64 && trimLeft; ++i) {
+      if (!hist[i]) continue;
+      const uint32_t take = hist[i] < trimLeft ? hist[i] : trimLeft;
+      trimSum += take == hist[i] ? binSum[i] : binSum[i] * take / hist[i];
+      trimLeft -= take;
+    }
+    m.linearMean = uint32_t(trimSum / rank85);
   }
 }
 
+// Planckian illuminant gain bounds (Q10, 1024 = 1x) derived from Camera2 static calibration (OV32D40 media_camera.txt:6980-7021,
+// S5KJN1 media_camera.txt:726-767) over 2700 K..7500 K (D75) with sensor tolerance and unity (1024) included:
+//   OV32D40: 2700 K (R 0.94x, B 2.04x) .. 7500 K (R 1.64x, B 1.21x), R+B 2771..3051
+//   S5KJN1:  2700 K (R 1.00x, B 2.28x) .. 7500 K (R 1.78x, B 1.27x), R+B 3098..3361
+// Bounding R, B and R+B prevents a single coloured object or lamp halo from pushing R/B gains to unnatural pink/magenta/cyan.
+struct WbBounds {
+  uint32_t redMin, redMax, blueMin, blueMax, maxSum;
+};
+constexpr WbBounds kLegacyWbBounds = {kGainUnity / 2, 4 * kGainUnity, kGainUnity / 2, 4 * kGainUnity, 8 * kGainUnity};
+constexpr WbBounds kFrontWbBounds = {880, 1792, 960, 2150, 3200};
+constexpr WbBounds kRearWbBounds = {880, 1945, 960, 2400, 3500};
+
 // Grey-world white balance: move each gain 40 % of the way to the measured correction (the port's pow(ratio, 0.4), linearised and
-// bounded to +-25 % a step), within 0.5x..4x. A 2 % dead band. True when a gain changed.
+// bounded to +-25 % a step), within the active illuminant bounds. A 2 % dead band. True when a gain changed.
 // `neutral` (piano-camera-awb-neutral): when at least an eighth of the mid-tone samples are nearly grey, only they are balanced
-// (a large coloured object then no longer pulls the gains); otherwise the whole frame, as before, which brings a strong cast
-// close enough for the grey samples to qualify.
-inline bool whiteBalance(const Meter &m, Controls &c, bool neutral = false)
+// (a large coloured object then no longer pulls the gains); otherwise the whole frame, bounded to realistic Planckian gains, brings
+// a strong cast close enough for the grey samples to qualify.
+inline bool whiteBalance(const Meter &m, Controls &c, bool neutral = false, const WbBounds *bounds = nullptr)
 {
-  if (m.rgbSamples <= 200 || !m.r || !m.b || !m.g) return false;
-  const bool grey = neutral && m.neutralSamples > 100 && m.neutralSamples * 8 >= m.rgbSamples && m.nr && m.ng && m.nb;
+  if (m.rgbSamples <= 64 || !m.r || !m.b || !m.g) return false;
+  const WbBounds &lim = bounds ? *bounds : (neutral ? kFrontWbBounds : kLegacyWbBounds);
+  const bool grey = neutral && m.neutralSamples >= 24 && m.neutralSamples * 8 >= m.rgbSamples && m.nr && m.ng && m.nb;
   const uint64_t green = grey ? m.ng : m.g;
-  bool changed = false;
-  const auto step = [&](uint64_t channel, uint32_t &gain) {
+  uint32_t nextRed = c.redGain, nextBlue = c.blueGain;
+  const auto step = [&](uint64_t channel, uint32_t current, uint32_t lo, uint32_t hi, uint32_t &out) {
     uint64_t ratio = green * 1024 / channel;                // Q10: what the gain should be multiplied by
     if (ratio > 1003 && ratio < 1045) return;               // within 2 %
     ratio = ratio > 1280 ? 1280 : ratio < 800 ? 800 : ratio;
-    const int64_t next = int64_t(gain) + int64_t(gain) * (int64_t(ratio) - 1024) * 2 / (5 * 1024);
-    const uint32_t bounded = uint32_t(next < int64_t(kGainUnity / 2) ? kGainUnity / 2 : next > int64_t(4 * kGainUnity) ? 4 * kGainUnity : next);
-    changed = changed || bounded != gain;
-    gain = bounded;
+    const int64_t next = int64_t(current) + int64_t(current) * (int64_t(ratio) - 1024) * 2 / (5 * 1024);
+    out = uint32_t(next < int64_t(lo) ? lo : next > int64_t(hi) ? hi : next);
   };
-  step(grey ? m.nr : m.r, c.redGain);
-  step(grey ? m.nb : m.b, c.blueGain);
+  step(grey ? m.nr : m.r, c.redGain, lim.redMin, lim.redMax, nextRed);
+  step(grey ? m.nb : m.b, c.blueGain, lim.blueMin, lim.blueMax, nextBlue);
+  if (nextRed + nextBlue > lim.maxSum) {
+    const uint32_t total = nextRed + nextBlue;
+    nextRed = uint32_t(uint64_t(nextRed) * lim.maxSum / total);
+    nextBlue = lim.maxSum - nextRed;
+    if (nextRed < lim.redMin) {
+      nextRed = lim.redMin;
+      nextBlue = lim.maxSum > nextRed ? lim.maxSum - nextRed : lim.blueMin;
+    }
+    if (nextBlue < lim.blueMin) {
+      nextBlue = lim.blueMin;
+      nextRed = lim.maxSum > nextBlue ? lim.maxSum - nextBlue : lim.redMin;
+    }
+  }
+  const bool changed = nextRed != c.redGain || nextBlue != c.blueGain;
+  c.redGain = nextRed;
+  c.blueGain = nextBlue;
   return changed;
 }
 

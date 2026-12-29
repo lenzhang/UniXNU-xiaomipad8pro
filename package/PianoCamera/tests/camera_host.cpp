@@ -230,6 +230,7 @@ struct Board {
   // The pixel path (CameraPix.h): each sensor's full CSID and TFE, the TFE's power domain, PLL and clocks. The address update is
   // modelled as a shadow (one armed target, consumed by the next frame; a frame without one is not written).
   bool pixGdscStuck = false, pixPllNoLock = false, pixNoBufDone = false, pixCsidResetStuck = false, pixArmed = false, pixRupPending = false;
+  bool pixCeilingLamp = false;          // overlay a Y=255 ceiling LED disc + halo at (x=62%, y=22%, r=7%) on NV12 output
   uint32_t pixArmedY = 0, pixArmedC = 0, pixActiveGain[3] = {68, 68, 68};   // the gains latched by the last register update (G, B, R)
   unsigned pixFramesWritten = 0, pixFramesDropped = 0, pixRearmed = 0;
   uint64_t pixNextFrameAt = 0;
@@ -1027,6 +1028,26 @@ struct Board {
     else
       dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
     dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
+    if (pixCeilingLamp && width >= 128 && height >= 64) {
+      const uint64_t yBase = uint64_t(pixArmedY) << 8, cBase = uint64_t(pixArmedC) << 8;
+      // Round ceiling LED disc (Y=255) at (x=62%, y=22%, r=7% of width -> col ~ 55..69%, row ~ 10..34%) plus green-clipped halo.
+      const unsigned r0 = height * 2 / 100, r1 = height * 43 / 100;
+      const unsigned c0 = (width * 50 / 100) & ~1u, c1 = (width * 74 / 100) & ~1u;
+      const double cx = width * 0.62, cy = height * 0.22, rad = width * 0.07, halo = width * 0.11;
+      for (unsigned row = r0; row < r1 && row < height; row += 2) {
+        for (unsigned col = c0; col + 1 < c1 && col + 1 < width; col += 2) {
+          const double dx = double(col) - cx, dy = double(row) - cy, d2 = dx * dx + dy * dy;
+          if (d2 <= rad * rad) {
+            for (unsigned dr = 0; dr < 2; ++dr) dmaFill(yBase + uint64_t(row + dr) * stride + col, 2, 255, 255);
+            dmaFill(cBase + uint64_t(row / 2) * stride + col, 2, 128, 128);
+          } else if (d2 <= halo * halo) {
+            // Single-channel clipped halo (Y=212, Cb=112, Cr=104 -> G=242 > 235): rejected from AWB.
+            for (unsigned dr = 0; dr < 2; ++dr) dmaFill(yBase + uint64_t(row + dr) * stride + col, 2, 212, 212);
+            dmaFill(cBase + uint64_t(row / 2) * stride + col, 2, 112, 104);
+          }
+        }
+      }
+    }
     pixTargets.push_back(pixArmedY);
     ++pixFramesWritten;
     if (errorAt && pixFramesWritten == errorAt) path |= errorBits;
@@ -4470,6 +4491,48 @@ static void testPixStream()
   }
 }
 
+// Desk-tilted front selfie stream with an overhead ceiling LED lamp + green-saturated halo at (x=62%, y=22%, r=7%): portrait
+// metering excludes the 0..30 % ceiling strip and rejects the saturated halo from AWB, converging face luma to aeTarget and WB
+// to neutral instead of crushing the room dark.
+static void testPixFrontCeilingLamp()
+{
+  pix::Linear lin;
+  pix::linearTable(pix::kDefaultContrast, lin);
+
+  // Without portrait metering, the overhead ceiling lamp inflates luma and triggers highlight cuts, crushing the face/room dark.
+  L3Rig plainRig;
+  plainRig.b.scene[1] = 3;
+  plainRig.b.pixCeilingLamp = true;
+  plainRig.b.pixTint[0] = 819;   // OV32D40 4000 K indoor raw balance: R = 0.80 G, B = 0.69 G
+  plainRig.b.pixTint[1] = 706;
+  plainRig.ops.liveLimit = 120;
+  StreamOptions plainOpt = pixOptions();
+  plainOpt.frontPortrait = false;
+  plainOpt.awbNeutral = false;
+  const StreamResult plainRes = plainRig.run(Sensor::front, plainOpt);
+  CHECK(plainRes.ok && plainRes.cleanOff);
+  const unsigned crushedLuma = lin.of[plainRig.b.pixLast[0]] * 959u / 1023u;
+  CHECK(crushedLuma < 80);
+
+  // With frontPortrait + awbNeutral (the shipped governed defaults), the face/room converges cleanly to aeTarget (110..215)
+  // and neutral white balance (~1280 red, ~1450 blue).
+  L3Rig portRig;
+  portRig.b.scene[1] = 3;
+  portRig.b.pixCeilingLamp = true;
+  portRig.b.pixTint[0] = 819;
+  portRig.b.pixTint[1] = 706;
+  portRig.ops.liveLimit = 120;
+  StreamOptions portOpt = pixOptions();
+  portOpt.frontPortrait = true;
+  portOpt.awbNeutral = true;
+  const StreamResult portRes = portRig.run(Sensor::front, portOpt);
+  CHECK(portRes.ok && portRes.cleanOff && portRig.b.violations.empty() && portRig.b.smmuFaults == 0);
+  const unsigned faceLuma = lin.of[portRig.b.pixLast[0]] * 959u / 1023u;
+  CHECK(faceLuma >= 110 && faceLuma <= 215 && faceLuma > crushedLuma * 2);
+  CHECK(portRes.pixRed >= 1150 && portRes.pixRed <= 1420 && portRes.pixBlue >= 1320 && portRes.pixBlue <= 1600);
+  CHECK(std::abs(int(portRig.b.pixLast[1]) - 128) <= 4 && std::abs(int(portRig.b.pixLast[2]) - 128) <= 4);
+}
+
 // Continuous autofocus on the pixel path (piano-camera-af): the actuator's init and rails as on the RAW path, the first search
 // after exposure has settled, a lock at the lens model's in-focus code, exposure held during the search, no lens write while the
 // scene is static, a new search when the scene's distance changes, the lens parked in steps at the end. Off: no actuator traffic.
@@ -5196,7 +5259,7 @@ int main(int argc, char **argv)
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
   T(testNativeRawTargets), T(testNativeRawFence), T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testStreamDmaLifetime),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
-  T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
+  T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixFrontCeilingLamp), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),
   };
 #undef T

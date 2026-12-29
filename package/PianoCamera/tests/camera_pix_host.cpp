@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of CameraPix.h: the pixel path's geometry, buffer slots and register plan against values worked out by hand from
 // the register formats (the register plan of docs/drivers/camera.md section 4.6).
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "CameraPix.h"
+#include "CameraStream.h"
 
 using namespace pianocamera::pix;
 
@@ -161,30 +165,236 @@ static void streamParts()
   a = b = Controls{};
   assert(m.neutralSamples * 8 < m.rgbSamples && whiteBalance(m, a) && whiteBalance(m, b, true) && a.redGain == b.redGain);
 
-  // ---- portrait metering (the front camera): a dim face (Y 70) in the head-and-shoulders region in front of a blown-out
-  // window (Y 252 everywhere else). The plain meter sees a bright frame with a quarter of it clipped (exposure would go down);
-  // the portrait meter sees the face: a low mean, no highlight in its region (exposure goes up).
+  // ---- portrait metering (the front camera): a dim face (Y 70) in the seated subject region (30..88 % height, 25..75 % width)
+  // in front of a blown-out background and ceiling (Y 252 everywhere else, including the 0..30 % overhead ceiling band). The
+  // plain meter sees a bright frame with most of it clipped (exposure would go down); the portrait meter sees the face: a low
+  // mean, no highlight in its region (exposure goes up).
   memset(y, 252, sizeof y);
-  for (unsigned r = h * 3 / 20; r < h * 3 / 4; ++r) memset(y + r * w + w / 4, 70, w / 2);
+  for (unsigned r = h * 3 / 10; r < h * 22 / 25; ++r) memset(y + r * w + w / 4, 70, w / 2);
   for (unsigned i = 0; i < sizeof uv; ++i) uv[i] = 128;
   Meter plain, face;
   meter(y, uv, w, w, h, lin, plain);
   meter(y, uv, w, w, h, lin, face, true);
   assert(plain.samples == face.samples && plain.brightPermille > 600 && plain.p99 > 900);
-  assert(face.brightPermille == 0 && face.p99 < lin.of[70] + 16u && face.p99 >= lin.of[70]);
+  assert(face.brightPermille == 0 && face.p99 < lin.of[70] + 16u && face.p99 >= lin.of[70] && face.p85 == lin.of[70]);
   // The plain mean stays far above any exposure target (the clipped background outweighs the face); the portrait mean is the face.
-  assert(plain.linearMean > 400 && face.linearMean == lin.of[70]);
+  assert(plain.linearMean > 400 && face.linearMean == lin.of[70] && face.p50 == lin.of[70]);
   // The same face off to the left edge, a mid-grey wall in the region: the region is what is metered (the limit of a fixed region).
   memset(y, 118, sizeof y);
   for (unsigned r = 0; r < h; ++r) memset(y + r * w, 30, w / 5);
   meter(y, uv, w, w, h, lin, face, true);
   assert(face.linearMean == lin.of[118]);
-  memset(y, 252, sizeof y);
-  // A uniform frame meters the same either way; white balance sees the same samples in both.
+  // A uniform frame meters the same luma either way; portrait white balance weights the subject zone higher while staying neutral.
   fill(118, 128, 128);
   meter(y, uv, w, w, h, lin, plain);
   meter(y, uv, w, w, h, lin, face, true);
-  assert(plain.linearMean == face.linearMean && plain.p99 == face.p99 && plain.rgbSamples == face.rgbSamples && plain.g == face.g);
+  assert(plain.linearMean == face.linearMean && plain.p99 == face.p99 && plain.rgbSamples == face.rgbSamples);
+  assert(face.g > plain.g && face.r == face.g && face.b == face.g);
+}
+
+// Desk-tilted Photo Booth selfie regression (W-386): a bright round ceiling LED lamp + warm/green-saturated halo at
+// (x = 62 %, y = 22 %, r = 7 %) and a seated human face at (x = 50 %, y = 58 %). Proves the old 15..75 % untrimmed meter + 1 %
+// highlight cut + Y > 24 unbounded WB crushes the face dark and skews WB pinkish-red, while the new portrait meter + p85/trimmed
+// AE + Planckian-bounded AWB converges the face cleanly to target with neutral white balance.
+static void ceilingLampSelfie()
+{
+  constexpr unsigned w = 1920, h = 1080;
+  static uint8_t y[w * h], uv[w * h / 2];
+  static Linear lin;
+  linearTable(kDefaultContrast, lin);
+
+  const auto encodeTone = [](int64_t v) -> int {
+    const uint32_t cl = v <= 0 ? 0 : v >= 1023 ? 1023 : uint32_t(v);
+    const unsigned seg = cl >> 4 < 63 ? cl >> 4 : 63;
+    const uint32_t a = tone(seg, kDefaultContrast), b = tone(seg + 1, kDefaultContrast);
+    const uint32_t out10 = a + (b - a) * (cl - seg * 16) / 16;
+    return clamp255(int((out10 * 255 + 511) / 1023));
+  };
+
+  // Render the scene through OV32D40's 4000 K indoor response (raw R = 0.80 G, B = 0.69 G -> true neutral gains ~1280, ~1484),
+  // kFrontCcm, the TFE gamma LUT, and full-range BT.601 into NV12.
+  const auto renderScene = [&](double evScale, const Controls &ctl, bool extraWindowHighlight, int &outFaceY, int &outCardCb,
+                               int &outCardCr) {
+    // 64x32 coarse tiles expanded to 1920x1080 so every meter() grid sample sees the exact geometric feature at (col, row).
+    const auto evalPixel = [&](double fx, double fy, double reflR, double reflG, double reflB, double lux, int &Y, int &Cb,
+                               int &Cr) {
+      // Raw sensor channels before TFE WB (green clips at sensor full well 1023 first, creating green-clipped lamp halos!).
+      const double rawG = std::min(1023.0, lux * evScale * reflG * 1.00);
+      const double rawR = std::min(1023.0, lux * evScale * reflR * 0.80);
+      const double rawB = std::min(1023.0, lux * evScale * reflB * 0.69);
+      (void)fx;
+      (void)fy;
+      const int64_t wbR = std::min<int64_t>(1023, int64_t(rawR * ctl.redGain * ctl.digitalGain / (1024.0 * 1024.0)));
+      const int64_t wbG = std::min<int64_t>(1023, int64_t(rawG * ctl.digitalGain / 1024.0));
+      const int64_t wbB = std::min<int64_t>(1023, int64_t(rawB * ctl.blueGain * ctl.digitalGain / (1024.0 * 1024.0)));
+      const int64_t linR = (kFrontCcm[0] * wbR + kFrontCcm[1] * wbG + kFrontCcm[2] * wbB) / 1024;
+      const int64_t linG = (kFrontCcm[3] * wbR + kFrontCcm[4] * wbG + kFrontCcm[5] * wbB) / 1024;
+      const int64_t linB = (kFrontCcm[6] * wbR + kFrontCcm[7] * wbG + kFrontCcm[8] * wbB) / 1024;
+      const int R = encodeTone(linR), G = encodeTone(linG), B = encodeTone(linB);
+      Y = clamp255((306 * R + 601 * G + 117 * B + 512) / 1024);
+      Cb = clamp255(128 + (-173 * R - 339 * G + 512 * B) / 1024);
+      Cr = clamp255(128 + (512 * R - 429 * G - 83 * B) / 1024);
+    };
+
+    for (unsigned ty = 0; ty < 54; ++ty) {
+      const double fy = (ty + 0.5) / 54.0;
+      for (unsigned tx = 0; tx < 96; ++tx) {
+        const double fx = (tx + 0.5) / 96.0;
+        // Default: dim neutral 4000 K indoor background wall (lux = 22).
+        double lux = 22.0, rR = 1.0, rG = 1.0, rB = 1.0;
+        // Round ceiling LED lamp at (x = 62 %, y = 22 %, r = 7 % of width -> col ~ 55..69 %, row ~ 10..34 %) with ceiling halo
+        // out to 2.1 * r (cool-white 6500 K emitter + green-clipping inner ring, contrasting with 4000 K ambient room light).
+        const double dxPx = (fx - 0.62) * w, dyPx = (fy - 0.22) * h;
+        const double rLamp = 0.07 * w;
+        const double distPx = std::sqrt(dxPx * dxPx + dyPx * dyPx);
+        if (distPx <= rLamp) {
+          lux = 5200.0;   // clipped LED disc (Y = 255)
+          rR = 0.68;
+          rG = 1.00;
+          rB = 1.12;
+        } else if (distPx <= 2.1 * rLamp) {
+          // Ceiling bounce halo around the LED: stays in 24 < Y < 230 even when AE crushes the room below Y <= 24.
+          const double t = (distPx - rLamp) / (1.1 * rLamp);
+          lux = 1150.0 * std::exp(-2.1 * t);
+          rR = 0.68;
+          rG = 1.00;
+          rB = 1.12;
+        } else if (extraWindowHighlight && fy >= 0.31 && fy <= 0.39 && fx >= 0.62 && fx <= 0.73) {
+          // Optional secondary highlight inside the portrait zone (~7 % of the portrait zone).
+          lux = 3600.0;
+        } else {
+          // Seated human face at (x = 50 %, y = 58 %) and neutral grey collar/shirt below (y = 74..88 %).
+          const double dxFace = (fx - 0.50) / 0.11, dyFace = (fy - 0.56) / 0.17;
+          if (dxFace * dxFace + dyFace * dyFace <= 1.0) {
+            lux = 52.0;
+            rR = 1.18;
+            rG = 0.94;
+            rB = 0.76;
+          } else if (fy >= 0.72 && fy <= 0.88 && fx >= 0.32 && fx <= 0.68) {
+            lux = 46.0;   // neutral grey jacket/shirt
+          }
+        }
+        int Y = 0, Cb = 128, Cr = 128;
+        evalPixel(fx, fy, rR, rG, rB, lux, Y, Cb, Cr);
+        const unsigned y0 = ty * 20, x0 = tx * 20;
+        for (unsigned dy = 0; dy < 20 && y0 + dy < h; ++dy)
+          for (unsigned dx = 0; dx < 20 && x0 + dx < w; ++dx) y[(y0 + dy) * w + (x0 + dx)] = uint8_t(Y);
+        for (unsigned dy = 0; dy < 10 && (y0 / 2 + dy) < h / 2; ++dy)
+          for (unsigned dx = 0; dx < 20 && x0 + dx < w; dx += 2) {
+            uv[(y0 / 2 + dy) * w + x0 + dx] = uint8_t(Cb);
+            uv[(y0 / 2 + dy) * w + x0 + dx + 1] = uint8_t(Cr);
+          }
+      }
+    }
+    int dummyCb = 0, dummyCr = 0, cardY = 0;
+    evalPixel(0.50, 0.58, 1.18, 0.94, 0.76, 52.0, outFaceY, dummyCb, dummyCr);
+    // Measure white-balance chromaticity on a midtone neutral 4000 K grey patch (fixed midtone sensor level so crushed AE
+    // darkness does not hide a large R/B gain error near Y = 0).
+    evalPixel(0.50, 0.78, 1.00, 1.00, 1.00, 220.0 / evScale, cardY, outCardCb, outCardCr);
+  };
+
+  // 1. Prove the OLD algorithm (15..75 % portrait box, untrimmed linearMean, 10-permille highlight cut, Y > 24 & RGB <= 254 AWB)
+  // crushes the face into darkness and skews white balance toward red/pink from the green-clipped ceiling-lamp halo.
+  {
+    double ev = 3.5;   // initial default exposure before ceiling-lamp AE reacts
+    Controls oldCtl;
+    int faceY = 0, cardCb = 128, cardCr = 128;
+    for (unsigned step = 0; step < 30; ++step) {
+      renderScene(ev, oldCtl, false, faceY, cardCb, cardCr);
+      uint64_t sum = 0, weight = 0, mr = 0, mg = 0, mb = 0;
+      uint32_t hist[64] = {}, bright = 0, counted = 0, rgbN = 0;
+      for (uint32_t row = h / 32; row < h; row += h / 32)
+        for (uint32_t col = w / 64; col < w; col += w / 64) {
+          const uint32_t r = row & ~1u, c = col & ~1u;
+          const int Y = y[size_t(r) * w + c];
+          const int U = int(uv[size_t(r / 2) * w + c]) - 128, V = int(uv[size_t(r / 2) * w + c + 1]) - 128;
+          const bool oldCentre = row > h * 3 / 20 && row < 3 * h / 4 && col > w / 4 && col < 3 * w / 4;
+          const uint32_t l = lin.of[Y];
+          if (oldCentre) {
+            sum += l;
+            ++weight;
+            ++hist[l >> 4];
+            ++counted;
+            bright += Y >= 250;
+          }
+          if (Y > 24 && Y < 230) {
+            const int R = Y + (1436 * V) / 1024, G = Y - (352 * U + 731 * V) / 1024, B = Y + (1815 * U) / 1024;
+            if (R >= 0 && R <= 254 && G >= 0 && G <= 254 && B >= 0 && B <= 254) {
+              mr += lin.of[R];
+              mg += lin.of[G];
+              mb += lin.of[B];
+              ++rgbN;
+            }
+          }
+        }
+      uint32_t p99 = 0, cum = 0, rank = counted - counted / 100;
+      for (unsigned i = 0; i < 64; ++i) {
+        if (cum < rank && cum + hist[i] >= rank) p99 = i * 16 + 15;
+        cum += hist[i];
+      }
+      pianocamera::AeStep st;
+      st.exposure = uint32_t(ev * 1000);
+      st.gain = 100;
+      st.samples = 1953;
+      st.above = uint32_t(sum / weight) * (1023 - pianocamera::kRawBlack) / 1023;
+      st.p99 = pianocamera::kRawBlack + p99 * (1023 - pianocamera::kRawBlack) / 1023;
+      st.satPermille = bright * 1000u / counted;
+      const uint64_t curEv = uint64_t(st.exposure) * st.gain;
+      const uint64_t nextEv = pianocamera::aeLiveTarget(st, 160, false);
+      ev = std::clamp(ev * double(nextEv) / double(curEv), 0.1, 40.0);
+      if (rgbN > 64 && mr && mg && mb) {
+        Meter oldM;
+        oldM.rgbSamples = 300;
+        oldM.r = mr;
+        oldM.g = mg;
+        oldM.b = mb;
+        whiteBalance(oldM, oldCtl, false, &kLegacyWbBounds);
+      }
+    }
+    // Old code crushes the face dark (< 40 codes) and over-boosts redGain from the ceiling-lamp halo (pink/red cast: Cr >= 138).
+    assert(faceY < 40);
+    assert(oldCtl.redGain > 1500 && cardCr >= 138);
+  }
+
+  // 2. Prove the NEW algorithm converges the face brightly to aeTarget (Y ~ 105..155) with neutral white balance
+  // (|Cb - 128| <= 5, |Cr - 128| <= 5), BOTH for the ceiling lamp at (62 %, 22 %) AND with an extra highlight inside the zone.
+  for (bool extraHighlight : {false, true}) {
+    double ev = 0.5;   // even starting crushed dark, AE recovers cleanly!
+    Controls ctl;
+    int faceY = 0, cardCb = 128, cardCr = 128;
+    for (unsigned step = 0; step < 30; ++step) {
+      renderScene(ev, ctl, extraHighlight, faceY, cardCb, cardCr);
+      Meter m;
+      meter(y, uv, w, w, h, lin, m, true);
+      whiteBalance(m, ctl, true, &kFrontWbBounds);
+      pianocamera::AeStep st;
+      st.exposure = uint32_t(ev * 1000);
+      st.gain = 100;
+      st.samples = m.samples;
+      st.above = m.linearMean * (1023 - pianocamera::kRawBlack) / 1023;
+      st.p99 = pianocamera::kRawBlack + m.p85 * (1023 - pianocamera::kRawBlack) / 1023;
+      st.satPermille = m.brightPermille;
+      const uint64_t curEv = uint64_t(st.exposure) * st.gain;
+      const uint64_t nextEv = pianocamera::aeLiveTarget(st, 160, true);
+      ev = std::clamp(ev * double(nextEv) / double(curEv), 0.1, 40.0);
+    }
+    assert(faceY >= 105 && faceY <= 160);
+    assert(cardCb >= 123 && cardCb <= 133 && cardCr >= 123 && cardCr <= 133);
+    assert(ctl.redGain >= kFrontWbBounds.redMin && ctl.redGain <= kFrontWbBounds.redMax);
+    assert(ctl.blueGain >= kFrontWbBounds.blueMin && ctl.blueGain <= kFrontWbBounds.blueMax);
+    assert(ctl.redGain + ctl.blueGain <= kFrontWbBounds.maxSum);
+  }
+
+  // 3. Planckian diagonal & range bounds: a strongly green-dominated scene cannot push both R and B to pink/magenta extremes.
+  Controls bounded;
+  Meter greenScene;
+  greenScene.rgbSamples = 800;
+  greenScene.g = 800000;
+  greenScene.r = 200000;
+  greenScene.b = 200000;
+  for (unsigned i = 0; i < 60; ++i) whiteBalance(greenScene, bounded, true, &kFrontWbBounds);
+  assert(bounded.redGain <= kFrontWbBounds.redMax && bounded.blueGain <= kFrontWbBounds.blueMax);
+  assert(bounded.redGain + bounded.blueGain <= kFrontWbBounds.maxSum);
 }
 
 int main()
@@ -292,6 +502,7 @@ int main()
   // B 306*-40 + 601*-82 + 117*2106 = 184880 -> 181 (each / 1024, rounded).
   assert(find(u, kUpdateWrites, 0x6d68)->val == (181u << 16 | 472u) && find(u, kUpdateWrites, 0x6d6c)->val == 372);
   streamParts();
+  ceilingLampSelfie();
   puts("camera_pix_host: OK");
   return 0;
 }

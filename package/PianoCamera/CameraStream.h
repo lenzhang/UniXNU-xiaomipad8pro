@@ -525,15 +525,23 @@ inline uint32_t exposureMax(const CameraTableMode &mode, bool rear)
   return vts >= margin + f.eMin ? vts - margin : f.eMin;
 }
 
-inline uint64_t aeLiveTarget(const AeStep &s, unsigned target)
+inline uint64_t aeLiveTarget(const AeStep &s, unsigned target, bool portrait = false)
 {
   const uint64_t ev = uint64_t(s.exposure) * s.gain;
   if (!s.samples) return ev;
-  if (s.satPermille > 250) return ev / 4;
-  if (s.satPermille >= 10) return ev * 2 / 3;
+  if (!portrait) {
+    if (s.satPermille > 250) return ev / 4;
+    if (s.satPermille >= 10) return ev * 2 / 3;
+  } else {
+    // Portrait subject metering (front selfie camera): localized overhead lamps or backlit window edges up to 15 %
+    // (150 permille) of the portrait zone must not cut EV and starve a dark face. Only cut EV when a broad share of the
+    // subject zone is clipped, and never cut while subject midtones remain dark (< target / 2) unless > 35 % is clipped.
+    if (s.satPermille > 350) return ev / 4;
+    if (s.satPermille >= 150 && s.above >= target / 2) return ev * 3 / 4;
+  }
 
-  // Reserve headroom for the brightest 1% of RAW samples. Use a dead band
-  // between the increase ceiling and the point where recovery begins.
+  // Reserve headroom for the brightest 1 % of RAW samples (or 85th percentile skin highlights in portrait mode, where
+  // s.p99 carries the subject zone's p85). Use a dead band between the increase ceiling and the point where recovery begins.
   constexpr unsigned kHighlightTarget = 896, kHighlightRecover = 928;
   uint64_t desired = ev;
   if (s.above < target - target / 5 || s.above > target + target / 5)
@@ -2518,22 +2526,25 @@ class Stream {
   bool pixControl(const uint8_t *frame, const ShutterGrid &grid, LiveAeMeter &meter)
   {
     const auto &f = xf();
+    const bool portrait = opt.frontPortrait && !rear_;
     pix::Meter m;
-    pix::meter(frame, frame + g_.yBytes, g_.stride, g_.outW, g_.outH, lin_, m, opt.frontPortrait && !rear_);
+    pix::meter(frame, frame + g_.yBytes, g_.stride, g_.outW, g_.outH, lin_, m, portrait);
     if (!m.samples) return true;
-    bool update = pix::whiteBalance(m, ctl_, opt.awbNeutral);
+    const pix::WbBounds &wbBounds = opt.awbNeutral ? (rear_ ? pix::kRearWbBounds : pix::kFrontWbBounds) : pix::kLegacyWbBounds;
+    bool update = pix::whiteBalance(m, ctl_, opt.awbNeutral, &wbBounds);
     AeStep sample;
     const uint64_t effective = uint64_t(r_.gain) * ctl_.digitalGain / pix::kGainUnity;
     sample.exposure = r_.exposure;
     sample.gain = effective ? uint32_t(effective) : 1;
     sample.samples = m.samples;
     sample.above = m.linearMean * (1023 - kRawBlack) / 1023;
-    sample.p99 = kRawBlack + m.p99 * (1023 - kRawBlack) / 1023;
+    const uint32_t hi = portrait ? m.p85 : m.p99;
+    sample.p99 = kRawBlack + hi * (1023 - kRawBlack) / 1023;
     sample.satPermille = m.brightPermille;
     const bool metered = meter.add(sample, opt.antiBandingHz == 50 && sample.exposure < grid.lines(1) ? 3 : 1);
     if (metered) {
       ++r_.aeCount;
-      const uint64_t ev = uint64_t(sample.exposure) * sample.gain, next = aeLiveTarget(sample, opt.aeTarget);
+      const uint64_t ev = uint64_t(sample.exposure) * sample.gain, next = aeLiveTarget(sample, opt.aeTarget, portrait);
       r_.aeVerdict = AeVerdict::converged;
       const bool needSnap = grid.snap(sample.exposure, eMax()) != sample.exposure;
       if (next != ev || needSnap) {
