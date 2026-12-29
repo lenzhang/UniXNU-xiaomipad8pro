@@ -49,3 +49,11 @@ PianoInput ancestry. See `package/PianoInput/LICENSE.ErhaiButtons`,
   staged in `package/PianoInput/`). Piano already defines the driver lock
   word in the kernel. The RTC observer uses the same acquire and release
   as the existing SDAM path. No donor PMIC writes or RTC offset policy.
+- `99d2b9a1c38a434be5ad628b9edae93be050b299` supplied `drivers/soc/input/ErhaiButtons/KeyCombo.h`,
+  its integration in `ErhaiButtons.cpp`, and `testKeyCombo()` in
+  `drivers/soc/input/ErhaiButtons/tests/buttons_host.cpp` (BSD-2-Clause-Patent,
+  Copyright (c) 2026 yzddmr6 and contributors). Adapted in
+  `package/PianoInput/KeyCombo.h`, `PianoInput.cpp` and `tests/buttons_host.cpp`
+  with Xiaomi Pad 8 Pro's near volume key (`kKeyVolumeDown`, PMK8550 PON RESIN
+  bit 6), `"piano-input-screenshots"` property change messaging, and PON read
+  validity guarding alongside Piano's per-key `Debounce`.

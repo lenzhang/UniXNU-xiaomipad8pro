@@ -32,6 +32,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <libkern/c++/OSString.h>
@@ -48,8 +49,10 @@
 #include "SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
 #include "KeySim.h"
+#include <PianoDisplayFollow.h>
 #include <PianoPowerContract.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
@@ -332,8 +335,11 @@ class PianoInput : public IOService {
 
   PianoHIDDevice *fButtons = nullptr;
   IONotifier *fPublished = nullptr;
+  pianodisplay::Follow fDisplay{};
   int fPonApid = -1, fGpioApid = -1;
   Debounce fFilter;
+  KeyCombo fCombo;
+  uint32_t fScreenshots = 0;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
@@ -363,6 +369,8 @@ class PianoInput : public IOService {
   void send(uint8_t keys);
   IOService *policy();
   void askPolicy(uint32_t heldMs, uint8_t report);
+  bool displayDark() const;
+  void notifyScreenshot();
   bool park();
   void describe(uint64_t seconds);
   static void pollThread(void *self, wait_result_t);
@@ -396,6 +404,7 @@ bool PianoInput::start(IOService *provider)
   stage(5, "poll thread");
   fStartMs = nowMs();
   fLock = IOLockAlloc();
+  (void)fDisplay.start(nullptr, nullptr);
   thread_t thread = nullptr;
   if (!fLock || kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS) {
     stage(-5, "poll thread: kernel_thread_start");
@@ -643,6 +652,7 @@ void PianoInput::pollThread(void *self, wait_result_t)
   for (;;) {
     if (input->park()) {
       input->fFilter.resetAfterSleep();
+      input->fCombo.reset();
       input->fPower.reset();
       simReset();
       input->fIrqLive = input->attachIrq();
@@ -669,7 +679,7 @@ void PianoInput::pollThread(void *self, wait_result_t)
       nextDescribe = nextDescribe < 60000 ? 60000 : nextDescribe + 300000;
     }
     if (input->fIrqLive && armcpu_spi_mask(input->fLine.id, false) != kIOReturnSuccess) input->disarm();
-    const bool busy = __atomic_exchange_n(&gSimPending, 0u, __ATOMIC_ACQ_REL) || input->fFilter.busy();
+    const bool busy = __atomic_exchange_n(&gSimPending, 0u, __ATOMIC_ACQ_REL) || input->fFilter.busy() || input->fCombo.waiting();
     const uint32_t period = input->fFilter.nextSample(now, nextSampleMs(busy, again, input->fIrqLive));
     pianoirq::WakeStats::Window w;
     if (wakes.due(now, &w))
@@ -696,7 +706,8 @@ bool PianoInput::poll()
     which = "GPIO6 0x8d10";
   }
   const bool valid = result == ReadResult::ok;
-  const uint8_t sim = simHeld(nowMs());   // piano-input-sim's press (KeySim.h): added to a good sample only
+  const uint64_t at = nowMs();
+  const uint8_t sim = simHeld(at);   // piano-input-sim's press (KeySim.h): added to a good sample only
   ++fSamples;
   if (ponValid) fPon = pon;
   if (valid) fGpio = gpio;
@@ -704,7 +715,7 @@ bool PianoInput::poll()
     note("read error %u: %s %s (status %08x); unread keys counted as up", fReadErrors, which, resultName(result), status);
   }
   const uint8_t down = fFilter.updateKeys(valid ? kKeysAll : ponValid ? kKeyPower | kKeyVolumeDown : 0,
-                                         uint8_t(decodeKeys(pon, gpio) | sim), nowMs());
+                                         uint8_t(decodeKeys(pon, gpio) | sim), at);
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -714,18 +725,25 @@ bool PianoInput::poll()
            gArgs.mask & bit ? "" : ", masked: not reported", (down & bit) && (sim & bit) ? ", simulated (machdep.piano_input_sim)" : "");
     }
   }
+  // In the dark the power key turns the screen on, whatever is down with it.
+  const bool chordEnabled = (gArgs.mask & kScreenshotKeys) == kScreenshotKeys && !displayDark() && policy();
+  const ComboStep combo = fCombo.update(down, chordEnabled, at, ponValid);
+  if (combo.screenshot) {
+    fPower.reset();
+    notifyScreenshot();
+  }
   // The power key (PowerKey.h): with PianoPolicy there at the press it is held back; a short press is PianoPolicy's to take.
-  const bool power = down & kKeyPower;
+  const bool power = combo.keys & kKeyPower;
   const bool hold = fPower.starts(power) && (gArgs.mask & kKeyPower) && policy();
   if (hold) {
     fStartedDark = false;
     fPolicy->callPlatformFunction("piano-policy-power-key-start", false, &fStartedDark, nullptr, nullptr, nullptr);
   }
   uint32_t heldMs = 0;
-  const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs, ponValid);
-  const uint8_t report = fPower.report(down, uint8_t(gArgs.mask));
+  const uint8_t report = fPower.report(combo.keys, uint8_t(gArgs.mask));
+  if (combo.pulseNear) send(uint8_t(report | (kKeyNearVolume & gArgs.mask)));
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
@@ -760,6 +778,15 @@ void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
   note("power key: short press %u ms: macOS's (HID Power usage)", heldMs);
   send(uint8_t(report | kKeyPower));
   send(report);
+}
+
+bool PianoInput::displayDark() const { return fDisplay.dark(); }
+
+void PianoInput::notifyScreenshot()
+{
+  setProperty(kScreenshotsProperty, uint64_t(++fScreenshots), 32);
+  messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kScreenshotsProperty));
+  note("power and volume: screenshot %u", fScreenshots);
 }
 
 // setPowerState(kOff) asks the poll thread to stop; it parks here, between two samples, until kOn. True after a park (a wake).

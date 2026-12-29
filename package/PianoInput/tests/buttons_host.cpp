@@ -7,6 +7,7 @@
 #include "SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
 #include "KeySim.h"
 #include <cstdio>
@@ -262,19 +263,29 @@ struct KeyRun {
   struct Ask { uint64_t at; uint32_t heldMs; };
   std::vector<std::pair<uint64_t, uint8_t>> reports;   // (ms, report) at each change, a pulse as two entries
   std::vector<Ask> asks;
+  std::vector<uint64_t> screenshots;
   Debounce d;
+  KeyCombo c;
   PowerKey k;
   uint8_t sent = 0;
-  bool policyThere = true, policyTakes = true;
+  bool policyThere = true, policyTakes = true, lit = true;
   uint8_t mask = kKeysAll;
   void sample(uint8_t raw, uint64_t t, uint8_t valid = kKeysAll)
   {
     const uint8_t down = d.updateKeys(valid, raw, t);
-    const bool power = down & kKeyPower;
+    const bool ponValid = (valid & kKeyPower) != 0;
+    const bool chordEnabled = (mask & kScreenshotKeys) == kScreenshotKeys && lit && policyThere;
+    const ComboStep combo = c.update(down, chordEnabled, t, ponValid);
+    if (combo.screenshot) {
+      k.reset();
+      screenshots.push_back(t);
+    }
+    const bool power = combo.keys & kKeyPower;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
-    const PowerStep step = k.update(power, hold, t, &held, (valid & kKeyPower) != 0);
-    const uint8_t report = k.report(down, mask);
+    const PowerStep step = k.update(power, hold, t, &held, ponValid);
+    const uint8_t report = k.report(combo.keys, mask);
+    if (combo.pulseNear) reports.push_back({t, sent = uint8_t(report | (kKeyNearVolume & mask))});
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -325,6 +336,86 @@ static void testPowerHandoff()
   CHECK(longKey.k.reported() && longKey.k.longPresses() == 1);
   for (unsigned t = 1750; t <= 1800; t += 10) longKey.sample(0, t, 0);
   CHECK(!longKey.k.reported() && longKey.asks.empty() && longKey.reports.size() == 2 && longKey.reports.back().second == 0);
+}
+
+static void testKeyCombo()
+{
+  using Reports = std::vector<std::pair<uint64_t, uint8_t>>;
+  constexpr uint8_t kFar = uint8_t(kKeysAll & ~kScreenshotKeys);
+  constexpr uint64_t kLate = kDebounceMs + kPollMs - kDebounceMs % kPollMs;   // from an edge to its debounced sample
+  struct Span { uint64_t from, to; };
+  auto run = [](Span power, Span near, Span far = {0, 0}, void (*set)(KeyRun &) = nullptr) {
+    KeyRun r;
+    if (set) set(r);
+    for (uint64_t t = 0; t < 4000; t += kPollMs)
+      r.sample(uint8_t((t >= power.from && t < power.to ? kKeyPower : 0) | (t >= near.from && t < near.to ? kKeyNearVolume : 0) |
+                       (t >= far.from && t < far.to ? kFar : 0)), t);
+    return r;
+  };
+  // Either key first, up to the delay apart: one screenshot at the first release, and neither key's own work.
+  for (int delta : {-150, -60, 0, 60, 150}) {
+    const uint64_t near = uint64_t(1000 + delta);
+    for (uint64_t release : {1240, 1300, 1360}) {
+      const KeyRun r = run({1000, 1300}, {near, release});
+      CHECK(r.screenshots == std::vector<uint64_t>{(release < 1300 ? release : 1300) + kLate} && r.reports.empty() && r.asks.empty());
+    }
+  }
+  // Further apart each key does its own work. The near one is late by the delay only when it is the first.
+  KeyRun r = run({1160, 1360}, {1000, 1360});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1);
+  CHECK((r.reports == Reports{{1000 + kLate + kCombineKeyDelayMs, kKeyNearVolume}, {1360 + kLate, 0}}));
+  r = run({1000, 1360}, {1160, 1360});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1160 + kLate, kKeyNearVolume}, {1360 + kLate, 0}}));
+  // The near key alone, short and long; and short before a press of power.
+  r = run({0, 0}, {1000, 1090});
+  CHECK((r.reports == Reports{{1090 + kLate, kKeyNearVolume}, {1090 + kLate, 0}}));
+  r = run({0, 0}, {1000, 1800});
+  CHECK((r.reports == Reports{{1000 + kLate + kCombineKeyDelayMs, kKeyNearVolume}, {1800 + kLate, 0}}));
+  r = run({1140, 1320}, {1000, 1080});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1080 + kLate, kKeyNearVolume}, {1080 + kLate, 0}}));
+  // The far key is never late, is no part of a chord, and ends one.
+  r = run({0, 0}, {0, 0}, {1000, 1090});
+  CHECK((r.reports == Reports{{1000 + kLate, kFar}, {1090 + kLate, 0}}));
+  r = run({1000, 1220}, {0, 0}, {1020, 1220});
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && r.reports.front() == (std::pair<uint64_t, uint8_t>{1020 + kLate, kFar}));
+  for (Span near : {Span{1000, 1400}, Span{1030, 1400}, Span{1060, 1400}})
+    for (Span far : {Span{1000, 1400}, Span{1040, 1400}, Span{1200, 1400}}) CHECK(run({1030, 1400}, near, far).screenshots.empty());
+  // Held on, the chord is the power key's long press.
+  r = run({1000, 3200}, {1060, 3200});
+  CHECK(r.screenshots.empty() && r.asks.empty() && r.k.longPresses() == 1);
+  CHECK((r.reports == Reports{{1000 + kLate + kLongPressMs, kKeyPower}, {3200 + kLate, 0}}));
+  // One for each time both were up.
+  r = KeyRun();
+  for (uint64_t t = 0; t < 4000; t += kPollMs) {
+    const bool power = (t >= 500 && t < 1500) || (t >= 2000 && t < 2250);
+    const bool near = (t >= 520 && t < 750) || (t >= 950 && t < 1200) || (t >= 2020 && t < 2250);
+    r.sample(uint8_t((power ? kKeyPower : 0) | (near ? kKeyNearVolume : 0)), t);
+  }
+  CHECK(r.screenshots.size() == 2 && r.reports.empty() && r.asks.empty());
+  // In the dark the power key is the power key.
+  r = run({1060, 1260}, {1000, 1260}, {0, 0}, [](KeyRun &k) { k.lit = false; });
+  CHECK(r.screenshots.empty() && r.asks.size() == 1 && (r.reports == Reports{{1000 + kLate, kKeyNearVolume}, {1260 + kLate, 0}}));
+  // Without PianoPolicy both go to macOS as they are.
+  r = run({1060, 1260}, {1000, 1260}, {0, 0}, [](KeyRun &k) { k.policyThere = false; });
+  CHECK(r.screenshots.empty() && (r.reports == Reports{{1000 + kLate, kKeyNearVolume}, {1060 + kLate, kScreenshotKeys}, {1260 + kLate, 0}}));
+  // A system sleep forgets a chord, and a key that waits for one.
+  for (uint8_t keys : {kScreenshotKeys, kKeyNearVolume}) {
+    r = KeyRun();
+    for (uint64_t t = 0; t < 2000; t += kPollMs) {
+      if (t == 1100) r.d = Debounce(), r.c.reset(), r.k.reset();
+      r.sample(t >= 1000 && t < 1100 ? keys : 0, t);
+    }
+    CHECK(r.screenshots.empty() && r.reports.empty() && r.asks.empty());
+  }
+  // A sustained PON bus fault during a chord or a nearFirst hold never fires a spurious screenshot or volume pulse.
+  for (uint8_t keys : {kScreenshotKeys, kKeyNearVolume}) {
+    r = KeyRun();
+    for (uint64_t t = 0; t < 2000; t += kPollMs) {
+      const uint8_t valid = (t >= 1080 && t < 1160) ? kKeyVolumeUp : kKeysAll;
+      r.sample(t >= 1000 && t < 1200 ? keys : 0, t, valid);
+    }
+    CHECK(r.screenshots.empty() && r.reports.empty() && r.asks.empty());
+  }
 }
 
 static void testPowerKey()
@@ -592,6 +683,7 @@ int main()
   testDebounce();
   testIndependentDebounce();
   testVolumeReadRecovery();
+  testKeyCombo();
   testPowerKey();
   testPowerHandoff();
   testKeyBurstsAndResume();

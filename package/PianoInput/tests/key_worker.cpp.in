@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "Buttons.h"
+#include "KeyCombo.h"
 #include "SpmiObserver.h"
 #include "PowerKey.h"
 #include <atomic>
@@ -164,6 +165,8 @@ void PianoInput::send(uint8_t keys) {
 }
 IOService *PianoInput::policy(){return nullptr;}
 void PianoInput::askPolicy(uint32_t,uint8_t){assert(false);}
+bool PianoInput::displayDark() const { return false; }
+void PianoInput::notifyScreenshot() { ++fScreenshots; }
 @METHODS@
 bool pianoirq::Waiter::wait(uint32_t seen,uint32_t ms,bool) {
   if (seen!=gen) return true;

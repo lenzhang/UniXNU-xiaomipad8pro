@@ -2,6 +2,7 @@
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all input_buttons_safety_host.cpp -o /tmp/input_buttons_safety_host && /tmp/input_buttons_safety_host
 
 #include "../Buttons.h"
+#include "../KeyCombo.h"
 #include "../KeySim.h"
 #include "../PowerKey.h"
 #include "../../PianoPolicy/Policy.h"
@@ -31,6 +32,7 @@ constexpr Levels kDown{0x50, 0xff};     // pmic_resin, PMK8550 PON bit 6
 constexpr Levels kPower{0x90, 0xff};    // pon_pwrkey, PMK8550 PON bit 7
 constexpr Levels kBothVolumes{0x50, 0xfe};
 constexpr Levels kPowerAndDown{0xd0, 0xff};
+constexpr Levels kPowerAndUp{0x90, 0xfe};
 
 struct Report {
   uint64_t at;
@@ -92,6 +94,7 @@ class ButtonRun {
   pianopolicy::Inputs policyInputs;
   std::vector<Report> reports;
   std::vector<PolicyAsk> asks;
+  std::vector<uint64_t> screenshots;
   RepeatSink repeat;
 
   SimResult inject(int64_t value, bool enabled = true) { return sim.arm(enabled, value, nextPoll_); }
@@ -103,12 +106,19 @@ class ButtonRun {
       const uint8_t simulated = sim.held(nextPoll_);
       const uint8_t raw = levels.valid ? uint8_t(decodeKeys(levels.pon, levels.gpio) | simulated) : 0;
       const uint8_t down = filter_.update(levels.valid, raw, nextPoll_);
-      const bool power = down & kKeyPower;
+      const bool chordEnabled = policyPresent_ && policyInputs.screen == pianopolicy::Screen::on;
+      const ComboStep combo = combo_.update(down, chordEnabled, nextPoll_, levels.valid);
+      if (combo.screenshot) {
+        power_.reset();
+        screenshots.push_back(nextPoll_);
+      }
+      const bool power = combo.keys & kKeyPower;
       const bool hold = power_.starts(power) && policyPresent_;
       if (hold) startedDark_ = policyInputs.screen == pianopolicy::Screen::off;
       uint32_t duration = 0;
       const PowerStep step = power_.update(power, hold, nextPoll_, &duration, levels.valid);
-      const uint8_t report = power_.report(down, kKeysAll);
+      const uint8_t report = power_.report(combo.keys, kKeysAll);
+      if (combo.pulseNear) send(uint8_t(report | kKeyNearVolume));
       if (step == PowerStep::ask) {
         pianopolicy::Actions actions;
         const char *why = nullptr;
@@ -140,6 +150,7 @@ class ButtonRun {
   {
     parked_ = false;
     filter_.resetAfterSleep();
+    combo_.reset();
     power_.reset();
     sim.reset();
     // The last sent byte survives sleep so the next sample can release it.
@@ -157,6 +168,7 @@ class ButtonRun {
   const bool policyPresent_;
   const pianopolicy::Engine policy_{pianopolicy::Config{.act = true}};
   Debounce filter_;
+  KeyCombo combo_;
   PowerKey power_;
   piano_pm_wake wake_{};
   uint64_t nextPoll_ = 0;
@@ -253,32 +265,48 @@ void testHeldVolumeAndOpposingChord()
 
 void testPowerAndVolumeDownChord()
 {
+  // Short Power + Volume Down chord while lit: screenshot at the first release, neither key's own work.
+  for (bool powerReleasedFirst : {false, true}) {
+    ButtonRun chord(true);
+    chord.policyInputs.sleepOn = true;
+    chord.policyInputs.screen = pianopolicy::Screen::on;
+    chord.runUntil(100);
+    chord.runUntil(300, kPowerAndDown);
+    chord.runUntil(600, powerReleasedFirst ? kDown : kPower);
+    chord.runUntil(1000);
+    CHECK(chord.screenshots == std::vector<uint64_t>{340});
+    CHECK(chord.reports.empty() && chord.asks.empty() && chord.repeat.take() == 0);
+  }
+
+  // Held >= 1500 ms: Power + Volume Down becomes Power's long press (Volume Down suppressed throughout, no screenshot).
   for (bool powerReleasedFirst : {false, true}) {
     ButtonRun r(true);
     r.policyInputs.sleepOn = true;
     r.policyInputs.screen = pianopolicy::Screen::on;
     r.runUntil(100);
     r.runUntil(1640, kPowerAndDown);
-    CHECK(r.reports == std::vector<Report>{{140, 0x04}} && r.asks.empty());
+    CHECK(r.reports.empty() && r.asks.empty() && r.screenshots.empty());
     r.runUntil(1650, kPowerAndDown);
-    CHECK(r.reports == std::vector<Report>{{140, 0x04}, {1640, 0x05}} && r.repeat.take() == 0x04);
+    CHECK(r.reports == std::vector<Report>{{1640, 0x01}} && r.repeat.take() == 0);
     r.runUntil(2400, kPowerAndDown);
     r.runUntil(2800, powerReleasedFirst ? kDown : kPower);
-    CHECK(r.repeat.take() == (powerReleasedFirst ? 0x04 : 0x00) && r.repeat.take() == 0);
     r.runUntil(3400);
-    CHECK(r.reports == std::vector<Report>{{140, 0x04}, {1640, 0x05},
-                                          {2440, uint8_t(powerReleasedFirst ? 0x04 : 0x01)}, {2840, 0x00}});
-    CHECK(r.repeat.take() == 0 && r.asks.empty());
+    if (powerReleasedFirst) CHECK(r.reports == std::vector<Report>{{1640, 0x01}, {2440, 0x00}});
+    else CHECK(r.reports == std::vector<Report>{{1640, 0x01}, {2840, 0x00}});
+    CHECK(r.repeat.take() == 0 && r.asks.empty() && r.screenshots.empty());
   }
 
-  ButtonRun shortPress(true);   // Policy declines with system sleep disabled.
-  shortPress.runUntil(100);
-  shortPress.runUntil(300, kPowerAndDown);
-  shortPress.runUntil(600, kDown);
-  shortPress.runUntil(1000);
-  CHECK(shortPress.asks == std::vector<PolicyAsk>{{340, 200, pianopolicy::Key::passThrough, 0}});
-  CHECK(shortPress.reports == std::vector<Report>{{140, 0x04}, {340, 0x05}, {340, 0x04}, {640, 0x00}});
-  CHECK(shortPress.repeat.take() == 0);
+  // Power + Volume Up (the far volume key): Volume Up passes immediately, Power does its own work (no screenshot).
+  ButtonRun farShort(true);   // Policy declines with system sleep disabled.
+  farShort.policyInputs.screen = pianopolicy::Screen::on;
+  farShort.runUntil(100);
+  farShort.runUntil(300, kPowerAndUp);
+  farShort.runUntil(600, kUp);
+  farShort.runUntil(1000);
+  CHECK(farShort.screenshots.empty());
+  CHECK(farShort.asks == std::vector<PolicyAsk>{{340, 200, pianopolicy::Key::passThrough, 0}});
+  CHECK(farShort.reports == std::vector<Report>{{140, 0x02}, {340, 0x03}, {340, 0x02}, {640, 0x00}});
+  CHECK(farShort.repeat.take() == 0);
 
   ButtonRun settle(true);
   settle.policyInputs.sleepOn = true;
