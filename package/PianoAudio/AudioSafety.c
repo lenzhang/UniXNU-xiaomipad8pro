@@ -76,8 +76,10 @@ void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
     audio_dc_run(&c->dc, frames, count, c->channels);
     for (uint32_t i = 0; i < count; ++i) {
         for (unsigned ch = 0; ch < c->channels; ++ch) {
-            int64_t s = frames[i * c->channels + ch];
-            s = s * c->gain_q15 / AUDIO_Q15_ONE;
+            /* Round both signs to the nearest PCM step before the fade and safety clamp. */
+            const int32_t product = (int32_t)frames[i * c->channels + ch] * c->gain_q15;
+            const int32_t half = AUDIO_Q15_ONE / 2;
+            int64_t s = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
             s = s * (int64_t)c->fade_pos / (int64_t)c->fade_frames;
             if (s > c->ceiling) {s = c->ceiling; c->clamped++;}
             else if (s < -c->ceiling) {s = -c->ceiling; c->clamped++;}

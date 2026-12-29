@@ -69,6 +69,13 @@ static void testChain(void)
     CHECK(audio_chain_init(&c, 4) == 0 && c.ceiling == AUDIO_CEILING_TEST && c.fade == AudioFadeIn && c.fade_pos == 0);
     CHECK(audio_chain_set_ceiling(&c, 40000) == AUDIO_CEILING_MAX && audio_chain_set_ceiling(&c, -5) == 0);
     CHECK(audio_chain_set_gain(&c, 70000) == AUDIO_Q15_ONE && audio_chain_set_gain(&c, -1) == 0);
+    // First frame after DC reset, fade complete. 15 and 16 straddle half a step at this gain.
+    audio_chain_init(&c, 4);
+    c.fade_pos = c.fade_frames;
+    audio_chain_set_gain(&c, 1036);
+    int16_t quiet[] = {15, -15, 16, -16};
+    audio_chain_run(&c, quiet, 1);
+    CHECK(quiet[0] == 0 && quiet[1] == 0 && quiet[2] == 1 && quiet[3] == -1);
     // whatever comes in, nothing above the ceiling goes out (random full-scale noise, one second, at every ceiling tried)
     const int32_t ceilings[4] = {AUDIO_CEILING_TEST, 12000, AUDIO_CEILING_MAX, 99999};
     uint32_t seed = 12345;
