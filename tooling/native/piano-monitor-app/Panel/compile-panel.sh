@@ -23,7 +23,14 @@ xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"
-cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$root/VERSION" "$resources/"
+cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$resources/"
+ver=$(tr -d '\r\n' < "$root/VERSION")
+commit=$(git -C "$root" rev-parse --short=10 HEAD 2>/dev/null || true)
+if [ -n "$commit" ]; then
+  printf '%s\ncommit=%s\n' "$ver" "$commit" > "$resources/VERSION"
+else
+  printf '%s\n' "$ver" > "$resources/VERSION"
+fi
 for locale in en zh-Hans; do
   cp "$panel/$locale.lproj/Localizable.strings" "$resources/$locale.lproj/"
 done

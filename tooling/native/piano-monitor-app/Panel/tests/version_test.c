@@ -16,7 +16,14 @@ int main(void) {
     assert(erhai_version_compare_strings("v0.2.0-dp10", "0.2.0-dp2", &ok) > 0 && ok);
     assert(erhai_version_compare_strings("v0.2.0", "0.2.0-dp2", &ok) > 0 && ok);
     assert(erhai_version_compare_strings("v0.2.0-dp2", "0.3.0-dp1", &ok) < 0 && ok);
-    const char *bad[] = { NULL, "", "v0.6", "0.6.0-rc.1", "0.6.0.1", " 0.6.0", "999999999999.0.0" };
+    assert(erhai_version_compare_strings("1.0.0-rc", "v0.2.2", &ok) > 0 && ok);
+    assert(erhai_version_compare_strings("1.0.0-rc", "1.0.0-dp2", &ok) > 0 && ok);
+    assert(erhai_version_compare_strings("v1.0.0-rc", "1.0.0-rc", &ok) == 0 && ok);
+    assert(erhai_version_compare_strings("1.0.0-rc1", "v1.0.0-rc.1", &ok) == 0 && ok);
+    assert(erhai_version_compare_strings("1.0.0-rc2", "1.0.0-rc1", &ok) > 0 && ok);
+    assert(erhai_version_compare_strings("v1.0.0", "1.0.0-rc2", &ok) > 0 && ok);
+    assert(erhai_version_compare_strings("v1.0.0", "1.0.0-rc", &ok) > 0 && ok);
+    const char *bad[] = { NULL, "", "v0.6", "0.6.0-rc.", "0.6.0-alpha1", "0.6.0.1", " 0.6.0", "999999999999.0.0" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         assert(erhai_version_compare_strings(bad[i], "0.6.0", &ok) == 0 && !ok);
     }
