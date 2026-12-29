@@ -52,7 +52,7 @@ class Layouts(unittest.TestCase):
                 want_tail = ['userdata', 'esp', 'macos_data',
                              *(['windows_data'] if 'windows' in name else []),
                              *(['linux_rootfs'] if 'linux' in name else []),
-                             'shared_data', 'macos_nvram']
+                             'macos_nvram']
                 self.assertEqual([p.name for p in new.parts[33:]], want_tail)
                 if 'windows' in name:
                     self.assertEqual(new.part('windows_data').kind, 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7')
@@ -114,8 +114,17 @@ class Layouts(unittest.TestCase):
         self.assertEqual(layout.validate(table), 'macos')
         self.assertIs(layout.with_nvram(table), table)
 
-    def test_sizes_the_user_chose(self):
+    def test_sizes_the_user_chose_and_legacy_shared_table_compatibility(self):
+        # Fresh v1.2.0 layouts have no shared_data by default and give all reclaimed space to macOS.
+        fresh = self.apply('android-windows-linux-macos', dict(android=64, windows=48, linux=64))
+        fresh_made = layout.shares(fresh, 'android-windows-linux-macos')
+        self.assertNotIn('shared', fresh_made)
+        self.assertFalse(fresh.has(layout.SHARED_NAME))
+        self.assertEqual((fresh_made['android'], fresh_made['windows'], fresh_made['linux']), (64, 48, 64))
+
+        # Legacy v1.0.0 / v1.1.0 tables that already carry shared_data still validate and report 'shared' in shares().
         new = self.apply('android-windows-linux-macos', dict(android=64, windows=48, linux=64, shared=8))
+        self.assertEqual(layout.validate(new), 'windows-linux-macos')
         made = layout.shares(new, 'android-windows-linux-macos')
         self.assertEqual((made['android'], made['windows'], made['linux'], made['shared']), (64, 48, 64, 8))
         for sizes, message in ((dict(windows=16), 'windows needs at least'),
@@ -226,6 +235,44 @@ class Layouts(unittest.TestCase):
         for bad_last in (64167936 - 3, 64167936 - 11):
             with self.assertRaisesRegex(ValueError, 'UFS disk geometries'):
                 layout.validate(layout.replace(base, last=bad_last))
+
+    def test_plan_merge_shared_preserves_preceding_partition_lba_and_guid_across_layouts(self):
+        base = layout.parse(disks.report(self.disk))
+        for name, expected_target in (('macos', 'macos_data'),
+                                      ('android-macos', 'macos_data'),
+                                      ('android-linux-macos', 'linux_rootfs'),
+                                      ('android-windows-macos', 'windows_data')):
+            with self.subTest(layout=name):
+                legacy = layout.plan(base, name, sizes={'shared': 4})
+                self.assertTrue(legacy.has('shared_data'))
+                before_prev = legacy.part(expected_target)
+                before_shared = legacy.part('shared_data')
+                res = layout.plan_merge_shared(legacy)
+                self.assertTrue(res['can_merge'])
+                self.assertEqual(res['merge_into'], expected_target)
+                merged = res['table']
+                self.assertFalse(merged.has('shared_data'))
+                after_prev = merged.part(expected_target)
+                self.assertEqual((after_prev.number, after_prev.first, after_prev.kind, after_prev.guid, after_prev.flags),
+                                 (before_prev.number, before_prev.first, before_prev.kind, before_prev.guid, before_prev.flags))
+                self.assertEqual(after_prev.last, before_shared.last)
+                self.assertTrue(merged.has('macos_nvram'))
+
+        # Installed split Windows (windows_winre before shared_data) safely refuses in-place extension.
+        win_legacy = layout.plan(base, 'android-windows-macos', sizes={'shared': 4})
+        wpart = win_legacy.part('windows_data')
+        shpart = win_legacy.part('shared_data')
+        nvpart = win_legacy.part('macos_nvram')
+        msr = layout.made(win_legacy, wpart.number, wpart.first, 4096, layout.WINDOWS_MSR_NAME)
+        wc = layout.made(win_legacy, wpart.number + 1, msr.last + 1, (wpart.last - wpart.first + 1) - 8192, layout.WINDOWS_C_NAME)
+        winre = layout.made(win_legacy, wpart.number + 2, wc.last + 1, 4096, layout.WINDOWS_WINRE_NAME)
+        split_parts = [*win_legacy.parts[:wpart.number - 1], msr, wc, winre,
+                       layout.replace(shpart, number=wpart.number + 3),
+                       layout.replace(nvpart, number=wpart.number + 4)]
+        split_tbl = layout.replace(win_legacy, parts=split_parts)
+        self.assertEqual(layout.validate(split_tbl), 'windows-macos')
+        refused = layout.plan_merge_shared(split_tbl)
+        self.assertFalse(refused['can_merge'])
 
 
 if __name__ == '__main__':

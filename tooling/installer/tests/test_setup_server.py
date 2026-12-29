@@ -53,12 +53,22 @@ class Protocol(Case):
                     for lang in ('zh', 'en'):
                         self.assertTrue(message[key][lang])
             if 'fraction' in message:
-                self.assertEqual(message['percent'], int(message['fraction'] * 100))
+                self.assertEqual(message['percent'], int(message['fraction'] * 100 + 1e-9))
         elif screen == 'error':
             allowed = {'screen', *self.SCREENS[screen], 'log_tail'}
             self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
             if 'log_tail' in message:
                 self.assertIsInstance(message['log_tail'], (str, NONE), 'error.log_tail')
+        elif screen == 'welcome':
+            allowed = {'screen', *self.SCREENS[screen], 'host_cached'}
+            self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
+            if 'host_cached' in message:
+                self.assertIsInstance(message['host_cached'], bool, 'welcome.host_cached')
+        elif screen == 'confirm':
+            allowed = {'screen', *self.SCREENS[screen], 'shared_choice'}
+            self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
+            if 'shared_choice' in message:
+                self.assertIsInstance(message['shared_choice'], dict, 'confirm.shared_choice')
         else:
             self.assertEqual(set(message), {'screen', *self.SCREENS[screen]}, line)
         for key, kind in self.SCREENS[screen].items():
@@ -77,7 +87,8 @@ class Protocol(Case):
                 self.assertIn(message['update_check']['state'], {'checking', 'up_to_date', 'error'})
         elif screen == 'layouts':
             for option in message['options']:
-                self.assertEqual({name for name, *_ in option['parts']}, {*LAYOUT_SYSTEMS[option['id']], 'shared'})
+                names = {name for name, *_ in option['parts']}
+                self.assertEqual(names - {'shared'}, set(LAYOUT_SYSTEMS[option['id']]))
                 self.assertEqual(option['parts'][-1][0], 'macos')   # the interface gives it the rest
                 self.assertTrue(all(least is None or LEAST_GIB[name] == least <= gib for name, gib, least in option['parts']))
             self.assertEqual(message['regions'], list(account_recipe.REGIONS))
@@ -148,7 +159,7 @@ class Protocol(Case):
         server, sent = self.server(t, net, release, reboot=reboots.append, mark=lambda: marks.append(1))
         secret = 'quoted"\\value'   # privacy-scan: ok (made up)
         actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
-                   dict(action='layout', id='android-linux-macos', region='ja_JP', sizes=dict(android=100, linux=40, shared=8)),
+                   dict(action='layout', id='android-linux-macos', region='ja_JP', sizes=dict(android=100, linux=40)),
                    dict(action='account', user='Bad', password=secret, confirm=secret),
                    dict(action='account', user='local_1', password=secret, confirm='wrong'),
                    dict(action='account', user='local_1', password=secret, confirm=secret), dict(action='wifi_scan'),
@@ -163,10 +174,10 @@ class Protocol(Case):
         self.assertEqual([m['error'] for m in messages if m['screen'] == 'account'], [None, 'user', 'password'])
         self.assertEqual([m['reserved'] for m in messages if m['screen'] in ('confirm', 'done')], [['linux']] * 3)
         self.assertEqual([m['sizes'][1:] for m in messages if m['screen'] == 'confirm'],
-                         [[['shared', 8], ['linux', 40], ['android', 100]]] * 2)
+                         [[['linux', 40], ['android', 100]]] * 2)
         table = server.installer.table
         self.assertEqual({key: gib for key, gib in shares(table, 'android-linux-macos').items() if key != 'macos'},
-                         dict(android=100, linux=40, shared=8))
+                         dict(android=100, linux=40))
         progress = [m for m in messages if m['screen'] == 'progress']
         self.assertEqual([s['id'] for s in progress[0]['steps']], ['check', 'partition', 'download', 'assemble', 'boot'])
         fractions = [m['fraction'] for m in progress]
@@ -211,10 +222,10 @@ class Protocol(Case):
             message = self.check(sent[-1])
             said[mode] = sorted(message['erase']), sorted(message['keep'])
         self.assertEqual(said, {
-            'install': (['android_data', 'linux_data', 'macos_data', 'shared_data'], []),
-            'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data', 'shared_data']),
+            'install': (['android_data', 'linux_data', 'macos_data'], []),
+            'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data']),
             'restore-android': (['all'], ['android_system']),
-            'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data', 'shared_data'])})
+            'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data'])})
 
     def test_windows_layout_flow_and_erase_keep(self):
         t = self.tablet()
@@ -224,20 +235,20 @@ class Protocol(Case):
         layouts_msg = self.check(sent[-1])
         self.assertEqual([opt['id'] for opt in layouts_msg['options']], list(LAYOUT_SYSTEMS))
         full = next(opt for opt in layouts_msg['options'] if opt['id'] == 'android-windows-linux-macos')
-        self.assertEqual([name for name, *_ in full['parts']], ['android', 'windows', 'linux', 'shared', 'macos'])
+        self.assertEqual([name for name, *_ in full['parts']], ['android', 'windows', 'linux', 'macos'])
         self.assertEqual(full['parts'][1][2], 32)
         self.act(server,
                  dict(action='layout', id='android-windows-linux-macos', region='zh_CN',
-                      sizes=dict(android=64, windows=48, linux=48, shared=8)),
+                      sizes=dict(android=64, windows=48, linux=48)),
                  dict(action='default_account'))
         confirm = self.check(sent[-1])
         self.assertEqual(confirm['reserved'], ['windows', 'linux'])
-        self.assertEqual(confirm['sizes'][1:], [['shared', 8], ['linux', 48], ['windows', 48], ['android', 64]])
+        self.assertEqual(confirm['sizes'][1:], [['linux', 48], ['windows', 48], ['android', 64]])
         self.act(server, dict(action='confirm'))
         done = self.check(sent[-1])
         self.assertEqual((done['screen'], done['reserved']), ('done', ['windows', 'linux']))
         self.assertEqual({k: v for k, v in shares(server.installer.table, 'android-windows-linux-macos').items() if k != 'macos'},
-                         dict(android=64, windows=48, linux=48, shared=8))
+                         dict(android=64, windows=48, linux=48))
         self.assertIn(('erase', 'windows_data'), t.log)
         # Re-open on the installed 4-OS tablet and verify erase/keep lists + remembered sizes.
         again, sent2 = self.server(t)
@@ -253,10 +264,10 @@ class Protocol(Case):
             msg = self.check(sent2[-1])
             said[mode] = sorted(msg['erase']), sorted(msg['keep'])
         self.assertEqual(said, {
-            'install': (['android_data', 'linux_data', 'macos_data', 'shared_data', 'windows_data'], []),
-            'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data', 'shared_data', 'windows_data']),
+            'install': (['android_data', 'linux_data', 'macos_data', 'windows_data'], []),
+            'update': ([], ['android_data', 'android_system', 'linux_data', 'macos_data', 'windows_data']),
             'restore-android': (['all'], ['android_system']),
-            'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data', 'shared_data', 'windows_data'])})
+            'reinstall-macos': (['macos_data'], ['android_data', 'android_system', 'linux_data', 'windows_data'])})
 
     def test_the_account_is_asked_only_for_a_new_data_volume(self):
         server = setup.Server(lambda line: None, mark=lambda: None)
@@ -718,6 +729,123 @@ class Protocol(Case):
         self.assertIn('PianoVideo/vpu35_4v.mbn', err['log_tail'])
         self.assertNotIn(fake_serial, err['log_tail'])
         self.assertIn('serialno=<redacted>', err['log_tail'])
+
+    def test_offline_ready_skips_wifi_completely_for_update_and_install(self):
+        # 1) Offline update when Shared/RAM cache holds 100% of verified artifacts: no Wi-Fi prompt, no piano-net invocation!
+        t_inst = self.installed()
+        release = Release(t_inst, version='1.2.0')
+        mod = release.module()
+        mod['offline_ready'] = lambda mode, **kw: True
+        server, sent = self.server(t_inst, net='/nonexistent/piano-net', release=release)
+        server.options['assembly']['offline_ready'] = mod['offline_ready']
+        server.online = lambda: False
+        self.act(server, dict(action='mode', value='update'), dict(action='confirm'))
+        screens = collapse([self.check(line)['screen'] for line in sent])
+        self.assertEqual(screens, ['welcome', 'confirm', 'progress', 'done'])
+        self.assertNotIn('wifi', screens)
+
+        # 2) Offline clean install when USB / host RAM cache holds 100% of verified artifacts: skips Wi-Fi too!
+        t_clean = self.tablet()
+        release2 = Release(t_clean, version='1.2.0')
+        server2, sent2 = self.server(t_clean, net='/nonexistent/piano-net', release=release2)
+        server2.options['assembly']['offline_ready'] = lambda mode, **kw: mode == 'install'
+        server2.online = lambda: False
+        self.act(server2, dict(action='mode', value='install'),
+                 dict(action='layout', id='macos', region='zh_CN'),
+                 dict(action='default_account'), dict(action='confirm'))
+        screens2 = collapse([self.check(line)['screen'] for line in sent2])
+        self.assertEqual(screens2, ['welcome', 'layouts', 'account', 'confirm', 'progress', 'done'])
+
+    def test_host_usb_cache_handoff_releases_host_busy_and_sets_welcome_badge(self):
+        t = self.installed()
+        server, sent = self.server(t)
+        host_cache = t.root / 'run/piano/cache'
+        host_file = server.probe.path(setup.HOST)
+        done_file = server.probe.path(setup.HOST_CACHE_DONE)
+        host_file.parent.mkdir(parents=True, exist_ok=True)
+        done_file.parent.mkdir(parents=True, exist_ok=True)
+
+        self.assertNotIn('host_cached', self.check(sent[-1]))
+        host_file.touch()
+        server.watch_host()
+        self.assertEqual(self.check(sent[-1]), dict(screen='host_busy'))
+
+        host_cache.mkdir(parents=True, exist_ok=True)
+        (host_cache / 'CACHE-READY').write_text('ok\n')
+        host_file.unlink()
+        done_file.touch()
+        server.finish_host_handoff()
+        welcome = self.check(sent[-1])
+        self.assertEqual((welcome['screen'], welcome.get('host_cached')), ('welcome', True))
+
+    def test_single_flow_unattended_auto_update_consumes_intent_once_and_cleans_esp_cache(self):
+        # Simulate macOS pre-reboot staging on hidden ESP: EFI/UniXNU/Cache + EFI/UniXNU/Installer/work/auto-update.json.
+        t = self.installed('android-macos')
+        esp_root = t.data('esp')
+        (esp_root / 'EFI/UniXNU/Cache').mkdir(parents=True, exist_ok=True)
+        (esp_root / 'EFI/UniXNU/Cache/piano-prebuilt-kernel.tar.zst').write_bytes(b'staged-cache-to-delete')
+        auto_path = esp_root / 'EFI/UniXNU/Installer/work/auto-update.json'
+        auto_path.parent.mkdir(parents=True, exist_ok=True)
+        auto_path.write_text(json.dumps({
+            'mode': 'update',
+            'version': '1.2.0',
+            'source': 'macos-stage',
+        }))
+
+        release = Release(t, version='1.2.0')
+        mod = release.module()
+        mod['offline_ready'] = lambda mode, **kw: True
+
+        # Start Server: it must consume & delete auto-update.json immediately, skip welcome/wifi/confirm,
+        # run update straight to done, and delete EFI/UniXNU/Cache on completion!
+        t.reset()
+        shell = Shell(t)
+        sent = []
+        with mock.patch.object(tablet.macos_release, 'release', lambda: release.macos):
+            server = setup.Server(
+                sent.append,
+                installer=lambda mode, **kw: tablet.TabletInstaller(mode, work=self.folder / f'auto-{len(sent)}', **kw),
+                net='/nonexistent/piano-net',
+                release=dict(version='1.2.0', macos=release.macos),
+                installer_options=dict(shell=shell, fastboot=Fastboot(shell, tablet.CFG['disk']), assembly=mod),
+                reboot=lambda a: None,
+                mark=lambda: None,
+            )
+            server.online = lambda: False
+            server.start()
+            self.assertIsNotNone(server.worker)
+            server.worker.join(10)
+
+        screens = collapse([self.check(line)['screen'] for line in sent])
+        self.assertEqual(screens, ['progress', 'done'])
+        self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
+        self.assertFalse((esp_root / 'EFI/UniXNU/Cache').exists(), 'EFI/UniXNU/Cache must be deleted after update')
+
+    def test_v100_legacy_shared_partition_direct_upgrade_to_v120_bridges_both_esp_and_shared(self):
+        # Simulate a v1.0.0 installed tablet that carries legacy 4 GiB empty shared_data on GPT:
+        # 1) Default confirm offer merges empty 4 GiB shared_data ('shared_data' in erase, keep=False);
+        # 2) Toggling 'toggle_shared' flips keep=True ('shared_data' in keep) and preserves shared_data!
+        t = self.installed('android-macos', sizes=dict(android=64, shared=4))
+        self.assertIn('shared_data', t.parts)
+        release = Release(t, version='1.2.0')
+        server, sent = self.server(t, release=release)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='update'))
+        confirm = self.check(sent[-1])
+        self.assertEqual(confirm['shared_choice']['keep'], False)
+        self.assertIn('shared_data', confirm['erase'])
+        self.act(server, dict(action='toggle_shared'))
+        confirm_kept = self.check(sent[-1])
+        self.assertEqual(confirm_kept['shared_choice']['keep'], True)
+        self.assertIn('shared_data', confirm_kept['keep'])
+        self.act(server, dict(action='confirm'))
+        done = self.check(sent[-1])
+        self.assertEqual(done['screen'], 'done')
+        # Both hidden ESP EFI/UniXNU/Update and kept shared_data/piano-update bridge are populated!
+        esp_files = t.files()
+        shared_files = t.files('shared_data')
+        self.assertIn('EFI/UniXNU/Update/state.json', esp_files)
+        self.assertIn('piano-update/state.json', shared_files)
 
 
 if __name__ == '__main__':

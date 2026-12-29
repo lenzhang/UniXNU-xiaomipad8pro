@@ -33,7 +33,7 @@ import macos_release  # noqa: E402
 import product_cache  # noqa: E402
 
 # This repository's files the environment runs or reads, at their paths under /opt/piano/src.
-SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'configs', 'data/usb-xhci', 'firmware/known-sets',
+SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'feeds.toml', 'pins', 'boards', 'configs', 'data/usb-xhci', 'firmware/known-sets',
            'package/PianoA830/adreno830/NativeAdrenoABI.h', 'package/PianoSensors/tools', 'tooling/adt',
            'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/firmware', 'tooling/identity',
            'tooling/installer',

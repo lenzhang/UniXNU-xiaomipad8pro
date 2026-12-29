@@ -40,11 +40,13 @@ import device_tree
 import environment
 from environment import DIR, Environment
 import identity
-from layout import CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, NVRAM_NAME, SHARED_NAME, WINDOWS_NAME, Partition, \
-    Table, commands, mkfs_esp, need, parse, plan, pool, shares, show, stock, validate, with_nvram
+from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, MIB, NVRAM_NAME, SECTOR, SHARED_NAME, \
+    WINDOWS_NAME, Partition, Table, commands, mkfs_esp, need, parse, plan, plan_merge_shared, pool, shares, show, stock, \
+    validate, with_nvram
 from local import LocalFastboot, LocalSerial
 import macos_release
 import menu_config
+from network import parse_version
 import sensors
 import slots
 import stock_firmware
@@ -56,7 +58,9 @@ STATE = DIR + '/state.json'
 LOG = DIR + '/install.log'
 MENU = menu_config.MENU
 SCAN = 'EFI/UniXNU/scan'
-UPDATES = 'piano-update'   # on Shared: what macOS's side of an update reads (tooling/update/piano-update.sh)
+ESP_UPDATES = 'EFI/UniXNU/Update'   # on hidden ESP: primary userland update handoff (v1.2.0+)
+ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: temporary pre-reboot staged release cache, deleted after apply
+UPDATES = 'piano-update'            # legacy Shared bridge for v1.0.0 / v1.1.0 -> v1.2.0 direct upgrades
 ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
 LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
 UPDATE_DOWNLOADS = '/run/piano/update-downloads'
@@ -69,6 +73,14 @@ MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
 RELEASE = Path('/opt/piano/release.json')
 PAGE = 4096
+STOCK_SHARED_MAX_BYTES = 8 * GIB
+MAX_SHARED_MIGRATE_BYTES = 256 * MIB
+SHARED_MIGRATED_TAR = 'shared-migrated.tar'
+SYSTEM_SHARED_ENTRIES = frozenset({
+    'piano-update', 'piano-rc-stage', 'piano-cache', '.Spotlight-V100', '.fseventsd', '.Trashes',
+    '.TemporaryItems', '.DocumentRevisions-V100', '.PKInstallSandboxManager-SystemSoftware',
+    '.HFS+ Private Directory Data\r', '.journal', '.journal_info_block', '.DS_Store', '.kind',
+})
 
 # setup_server.fail() shows up to 300 characters on the error screen.
 ON_B = (
@@ -141,7 +153,7 @@ class TabletInstaller(Environment):
     wanted = '-'
 
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
-                 assembly=None, account=None, target_release=None, sizes=None):
+                 assembly=None, account=None, target_release=None, sizes=None, auto_continue=None, keep_shared=None):
         """SIZES: the GiB of the systems and Shared an installation makes, where they are not the default."""
         need(mode in MODES, f'Unknown mode {mode}')
         self.channel = shell or LocalSerial()
@@ -149,6 +161,9 @@ class TabletInstaller(Environment):
         self.fb = fastboot or LocalFastboot(self.channel, CFG['disk'], self.events.status)
         self.mode, self.region, self.account = mode, region, account or {}
         self.target_release = target_release
+        self.auto_continue = auto_continue
+        self.keep_shared = keep_shared
+        self._legacy_esp_shared_bridge = False
         self.assembly_module = assembly
         self.outputs = {}
         self.state = {}
@@ -277,6 +292,225 @@ class TabletInstaller(Environment):
         self.channel.run(f'fsck.hfsplus -p {device} || :')
         return self.mounted(device, SHARED_MOUNT, 'hfsplus', '-o rw,umask=022')
 
+    @contextmanager
+    def shared_ro(self, table=None):
+        """Read-only Shared mount without touching disk write flags or sync counts."""
+        device = self.device(SHARED_NAME, table)
+        mounted_kind = None
+        for kind in ('hfsplus', 'exfat', 'vfat'):
+            try:
+                self.channel.run(f'mkdir -p {SHARED_MOUNT}; mount -t {kind} -o ro {device} {SHARED_MOUNT}')
+                mounted_kind = kind
+                break
+            except Exception:
+                continue
+        if mounted_kind is None:
+            raise RuntimeError(f'Could not mount {device} read-only')
+        try:
+            yield self.path(SHARED_MOUNT)
+        finally:
+            self.channel.run(f'umount {SHARED_MOUNT}')
+
+    @staticmethod
+    def _collect_shared_user_files(sroot):
+        """Return [(rel_posix, path, size)] of non-system user files inside mounted Shared root SROOT."""
+        found = []
+        try:
+            top_entries = sorted(sroot.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return found
+        for entry in top_entries:
+            if entry.name in SYSTEM_SHARED_ENTRIES or entry.name.startswith('._'):
+                continue
+            if entry.is_symlink() or entry.is_file():
+                st = entry.lstat()
+                found.append((entry.name, entry, st.st_size))
+            elif entry.is_dir():
+                for sub in sorted(entry.rglob('*')):
+                    if sub.name == '.DS_Store' or sub.name.startswith('._'):
+                        continue
+                    if sub.is_symlink() or sub.is_file():
+                        st = sub.lstat()
+                        found.append((sub.relative_to(sroot).as_posix(), sub, st.st_size))
+        return found
+
+    def inspect_shared_policy(self, mode=None, table=None):
+        """Inspect existing shared_data and determine whether it can be merged and whether keep_shared defaults True/False:
+        - Empty stock <= 8 GiB shared_data on a mergeable layout defaults to keep_shared=False (reclaim & merge).
+        - Custom > 8 GiB shared_data (e.g. 165/275 GB), any user files, or custom/unmergeable layouts default to keep_shared=True."""
+        tbl = table or self.table
+        eff_mode = mode or self.mode
+        if not tbl.has(SHARED_NAME):
+            return dict(present=False, can_merge=False, default_keep=False, merge_into=None, gib=0,
+                        mount_ok=False, has_user_files=False, user_bytes=0, reason='shared_data is absent', plan=None)
+        shared_part = tbl.part(SHARED_NAME)
+        gib = shared_part.size // GIB
+        merge_plan = plan_merge_shared(tbl)
+        can_merge = bool(merge_plan['can_merge'])
+        reason = merge_plan['reason']
+        if can_merge and eff_mode == 'update' and merge_plan['merge_into'] == MACOS_NAME:
+            store_rec = None
+            if self.has_esp(tbl):
+                try:
+                    with self.esp(table=tbl) as root:
+                        store_rec = fields(root / SCAN / 'disk.json').get('store')
+                except Exception:
+                    store_rec = None
+            if not isinstance(store_rec, dict) or not store_rec.get('pages') or not store_rec.get('bound_lba'):
+                can_merge = False
+                reason = 'installed macOS has no expandable store record on ESP; keep Shared or reinstall macOS'
+            else:
+                sd = self.assembly()['system_disk']
+                old_pages = int(store_rec['pages'])
+                new_pages = old_pages + int(merge_plan['delta_blocks'])
+                d_bitmap = sd.bitmap_blocks(new_pages) - sd.bitmap_blocks(old_pages)
+                new_bound = int(store_rec['bound_lba']) - d_bitmap
+                if new_bound < merge_plan['old_prev'].first + 1024:
+                    can_merge = False
+                    reason = 'macos_data front slack is too small to shift the store bitmap safely'
+        mount_ok = False
+        user_files = []
+        try:
+            with self.shared_ro(tbl) as sroot:
+                mount_ok = True
+                user_files = self._collect_shared_user_files(sroot)
+        except Exception:
+            mount_ok = False
+        user_bytes = sum(sz for _, _, sz in user_files)
+        has_user_files = len(user_files) > 0
+        is_stock_small = shared_part.size <= STOCK_SHARED_MAX_BYTES
+        default_keep = not (can_merge and is_stock_small and mount_ok and not has_user_files)
+        return dict(
+            present=True,
+            can_merge=can_merge,
+            default_keep=default_keep,
+            merge_into=merge_plan['merge_into'] if can_merge else None,
+            gib=gib,
+            mount_ok=mount_ok,
+            has_user_files=has_user_files,
+            user_bytes=user_bytes,
+            reason=reason,
+            plan=merge_plan if can_merge else None,
+        )
+
+    def _prepare_shared_transition(self):
+        """Resolve keep_shared for update / reinstall-macos: archive <= 256 MiB user files if explicit merge was requested,
+        or leave shared_data 100% untouched when kept."""
+        if not self.table.has(SHARED_NAME):
+            return with_nvram(self.table), None
+        policy = self.inspect_shared_policy(self.mode, self.table)
+        want_keep = policy['default_keep'] if self.keep_shared is None else bool(self.keep_shared)
+        if want_keep:
+            return with_nvram(self.table), None
+        need(policy['can_merge'], policy['reason'] or 'shared_data cannot be merged safely on this partition layout')
+        need(policy['mount_ok'], 'shared_data could not be mounted read-only to check for user files; keep Shared or back it up')
+        need(policy['user_bytes'] <= MAX_SHARED_MIGRATE_BYTES,
+             f'Shared holds {policy["user_bytes"] >> 20} MiB of user files (> {MAX_SHARED_MIGRATE_BYTES >> 20} MiB safe migration '
+             'limit); move those files or choose Keep Shared')
+        migrated_tar = self.work / SHARED_MIGRATED_TAR
+        migrated_tar.unlink(missing_ok=True)
+        if policy['has_user_files']:
+            with self.shared_ro(self.table) as sroot:
+                items = self._collect_shared_user_files(sroot)
+                with tarfile.open(migrated_tar, 'w') as tar:
+                    for rel, path, _ in items:
+                        tar.add(path, arcname=rel, recursive=False)
+        return policy['plan']['table'], policy['plan']
+
+    def expand_macos_store_after_merge(self, merge_info):
+        """Expand PersistOverlay store header, bitmap, inner 512B GPT and ESP disk.json in place after merging shared_data
+        into macos_data, keeping physical page 0 at the exact same UFS LBA (zero APFS blocks moved)."""
+        if not merge_info or merge_info.get('merge_into') != MACOS_NAME:
+            return
+        assembly = self.assembly()
+        sd = assembly['system_disk']
+        with self.esp() as root:
+            disk_path = root / SCAN / 'disk.json'
+            if not disk_path.is_file():
+                return
+            record = json.loads(disk_path.read_text())
+        store_rec = record['store']
+        old_pages = int(store_rec['pages'])
+        old_bound = int(store_rec['bound_lba'])
+        delta_blocks = int(merge_info['delta_blocks'])
+        new_pages = old_pages + delta_blocks
+        b_old = sd.bitmap_blocks(old_pages)
+        b_new = sd.bitmap_blocks(new_pages)
+        d_bitmap = b_new - b_old
+        new_bound = old_bound - d_bitmap
+        new_part = self.table.part(MACOS_NAME)
+        need(new_bound >= new_part.first + 1024, 'Expanded macOS store overlaps front guard')
+        old_win = assembly['store_window'](old_bound, old_pages, merge_info['old_prev'])
+        new_win = assembly['store_window'](new_bound, new_pages, new_part)
+        # Physical LBA of page 0 must remain 100% invariant so zero APFS data pages move!
+        need(old_bound + 1 + b_old == new_bound + 1 + b_new, 'PersistOverlay page 0 LBA shifted unexpectedly')
+
+        self.channel.run('blockdev --setrw ' + CFG['disk'])
+        dev_path = self.path(self.device(MACOS_NAME))
+        with dev_path.open('r+b', buffering=0) as handle:
+            fd = handle.fileno()
+            end_bytes = os.lseek(fd, 0, os.SEEK_END)
+            if end_bytes >= old_win.offset + PAGE and os.pread(fd, 8, old_win.offset) == b'SHNGDATA':
+                live_store = sd.Store(lambda blocks: old_win.read(fd, blocks), old_pages)
+                need(live_store.bound_lba == old_bound, 'PersistOverlay store bound_lba mismatch')
+                new_bitmap = bytearray(b_new * PAGE)
+                new_bitmap[:len(live_store.bitmap)] = live_store.bitmap
+
+                # Clear old inner backup GPT pages at tail of old logical disk (outside old main APFS container).
+                old_tail_start = old_pages * PAGE - 64 * 512
+                for page in sd.gpt_pages(old_pages * PAGE, old_tail_start):
+                    if 0 <= page < old_pages:
+                        new_bitmap[page >> 3] &= ~(1 << (page & 7))
+                        new_win.write(fd, 1 + b_new + page, bytes(PAGE))
+
+                # Update inner primary GPT pages (0..4) preserving any non-GPT sectors in page 4.
+                primary_pages = {}
+                for offset, chunk in sd.gpt(new_pages * PAGE):
+                    if offset < 64 * 512:
+                        for at in range(offset, offset + len(chunk), 512):
+                            pno = at // PAGE
+                            if pno not in primary_pages:
+                                existing = new_win.read(fd, [1 + b_new + pno])[1 + b_new + pno] if live_store.has(pno) else bytes(PAGE)
+                                primary_pages[pno] = bytearray(existing)
+                            primary_pages[pno][at % PAGE:at % PAGE + 512] = chunk[at - offset:at - offset + 512]
+                for pno, pbytes in sorted(primary_pages.items()):
+                    new_win.write(fd, 1 + b_new + pno, bytes(pbytes))
+                    new_bitmap[pno >> 3] |= 1 << (pno & 7)
+
+                # Write new inner backup GPT pages at the expanded logical end.
+                new_tail_start = new_pages * PAGE - 64 * 512
+                for pno, pbytes in sorted(sd.gpt_pages(new_pages * PAGE, new_tail_start).items()):
+                    new_win.write(fd, 1 + b_new + pno, bytes(pbytes))
+                    new_bitmap[pno >> 3] |= 1 << (pno & 7)
+                os.fsync(fd)
+
+                # Crash-safe header transition: clear new block 0, write expanded bitmap, fsync, then write new header.
+                present = sum(b.bit_count() for b in new_bitmap)
+                new_win.write(fd, 0, bytes(PAGE))
+                os.fsync(fd)
+                new_win.write(fd, 1, bytes(new_bitmap))
+                os.fsync(fd)
+                new_win.write(fd, 0, sd.store_header(new_pages, present, bound_lba=new_bound))
+                os.fsync(fd)
+
+        _, main = sd.geometry(new_pages * PAGE)
+        record['store'] = vars(new_win)
+        if isinstance(record.get('main'), dict):
+            record['main'] = dict(record['main'], offset=main[0], size=main[1])
+        with self.esp(write=True) as root:
+            self.put_bytes(root, SCAN + '/disk.json', (json.dumps(record, indent=2) + '\n').encode())
+
+    def resize_linux_after_merge(self, merge_info):
+        """Grow ext4 linux_rootfs online/offline when shared_data was merged into linux_rootfs."""
+        if not merge_info or merge_info.get('merge_into') != LINUX_NAME:
+            return
+        dev = self.device(LINUX_NAME)
+        fs_type = self.channel.run(f'blkid -o value -s TYPE {dev}').strip()
+        if fs_type == 'ext4':
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.channel.run(f'e2fsck -pf {dev}')
+            self.channel.run(f'resize2fs {dev}')
+
     def read_esp(self):
         """The installer's state and backup record, the installed VERSION and whether the ESP has this tablet's identity: {} without an
         ESP or one that does not mount."""
@@ -285,7 +519,8 @@ class TabletInstaller(Environment):
         try:
             with self.esp() as root:
                 found = {}
-                for key, rel in (('state', STATE), ('backup', BACKUP + '/backup.json')):
+                for key, rel in (('state', STATE), ('backup', BACKUP + '/backup.json'),
+                                 ('auto_update', environment.AUTO_UPDATE)):
                     if (root / rel).is_file():
                         found[key] = fields(root / rel) or None
                 try:
@@ -355,6 +590,20 @@ class TabletInstaller(Environment):
             self.put_bytes(root, candidate, updated.encode())
             (root / candidate).replace(menu)
 
+    def consume_auto_update(self):
+        """Read and immediately delete EFI/UniXNU/Installer/work/auto-update.json so unattended continuation is strictly
+        one-shot (never boot-looping on failure and leaving no handoff credentials on disk)."""
+        if not self.has_esp():
+            return None
+        with self.maintenance_esp() as root:
+            target = root / environment.AUTO_UPDATE
+            if not target.is_file():
+                return None
+            record = fields(target) or None
+            target.unlink(missing_ok=True)
+            self.channel.run('sync')
+            return record
+
     def reboot_to_android(self):
         """Boot into Android once to charge, without writing UFS partitions or requiring MIN_BATTERY."""
         layout = self.installed_layout()
@@ -408,7 +657,7 @@ class TabletInstaller(Environment):
         esp = self.read_esp() if esp is None else esp
         installed = self.installed_layout()
         found = []
-        if installed and (esp.get('version') or esp.get('adopted')) and esp.get('identity') and self.table.has(SHARED_NAME):
+        if installed and (esp.get('version') or esp.get('adopted')) and esp.get('identity') and self.has_esp():
             found.append('update')
         if installed and esp.get('identity'):
             found.append('reinstall-macos')
@@ -885,28 +1134,49 @@ class TabletInstaller(Environment):
         self.put(root, MENU, menu)
         self.channel.run('sync')
 
-    def write_programs(self, table, whole):
-        """On Shared, what macOS's own updater reads: which version starts, and with WHOLE its programs, which it installs after the
-        restart. A new Data volume has them already."""
+    def _write_update_tree(self, root, rel_dir, whole):
         made = self.assembled
         version = made['version']
+        place = root / rel_dir
+        if whole:
+            self.room(root, [made['userland'][name] for name in ('package', 'apply')])
+            names = ('package', 'apply')
+            self.events.status('userland', 0, len(names))
+            for count, name in enumerate(names, 1):
+                self.put(root, f'{rel_dir}/{version}/{Path(made["userland"][name]).name}', made['userland'][name])
+                self.events.status('userland', count, len(names))
+        place.mkdir(parents=True, exist_ok=True)
+        state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']), rollback=None,
+                     result=dict(ok=True, text=''))
+        self.put_bytes(root, rel_dir + '/state.json', json.dumps(state, indent=1).encode() + b'\n')
+        for old in place.iterdir():   # the programs of the version before: there is no way back to it
+            if old.is_dir() and old.name != version and (old / Path(made['userland']['apply']).name).is_file():
+                shutil.rmtree(old)
+
+    def write_programs(self, table, whole, esp_root=None):
+        """Write userland update state & tarball to hidden ESP (EFI/UniXNU/Update), and mirror to legacy Shared only when
+        shared_data exists on v1.0.0/v1.1.0 GPT tables (or to ESP/piano-update when shared_data was just merged on a <1.2.0
+        update) so pre-1.2.0 piano-update boot bridges cleanly to v1.2.0."""
         self.events.status('shared')
-        with self.shared(table) as root:
-            place = root / UPDATES
-            if whole:
-                self.room(root, [made['userland'][name] for name in ('package', 'apply')])
-                names = ('package', 'apply')
-                self.events.status('userland', 0, len(names))
-                for count, name in enumerate(names, 1):
-                    self.put(root, f'{UPDATES}/{version}/{Path(made["userland"][name]).name}', made['userland'][name])
-                    self.events.status('userland', count, len(names))
-            place.mkdir(parents=True, exist_ok=True)
-            state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']), rollback=None,
-                         result=dict(ok=True, text=''))
-            self.put_bytes(root, UPDATES + '/state.json', json.dumps(state, indent=1).encode() + b'\n')
-            for old in place.iterdir():   # the programs of the version before: there is no way back to it
-                if old.is_dir() and old.name != version and (old / Path(made['userland']['apply']).name).is_file():
-                    shutil.rmtree(old)
+        migrated = self.work / SHARED_MIGRATED_TAR
+        if esp_root is not None:
+            self._write_update_tree(esp_root, ESP_UPDATES, whole)
+            if self._legacy_esp_shared_bridge:
+                self._write_update_tree(esp_root, UPDATES, whole)
+            if migrated.is_file():
+                self.put(esp_root, f'{ESP_UPDATES}/{SHARED_MIGRATED_TAR}', migrated)
+                migrated.unlink(missing_ok=True)
+        else:
+            with self.esp(write=True, table=table) as root:
+                self._write_update_tree(root, ESP_UPDATES, whole)
+                if self._legacy_esp_shared_bridge:
+                    self._write_update_tree(root, UPDATES, whole)
+                if migrated.is_file():
+                    self.put(root, f'{ESP_UPDATES}/{SHARED_MIGRATED_TAR}', migrated)
+                    migrated.unlink(missing_ok=True)
+        if table.has(SHARED_NAME):
+            with self.shared(table) as sroot:
+                self._write_update_tree(sroot, UPDATES, whole)
 
     # boot_a.
 
@@ -999,12 +1269,22 @@ class TabletInstaller(Environment):
 
     def finish(self):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
-        # it was first written.
+        # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
         self.events.status('finish')
         self.boot_unmarked = not boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
+            shutil.rmtree(root / ESP_CACHE, ignore_errors=True)
             (root / STATE).unlink(missing_ok=True)
+        if self.table.has(SHARED_NAME):
+            try:
+                with self.shared() as sroot:
+                    shutil.rmtree(sroot / 'piano-cache', ignore_errors=True)
+            except Exception:
+                pass
+        elif self._legacy_esp_shared_bridge:
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.channel.run(f'fatlabel {self.device(ESP_NAME)} Shared')
 
     # The transactions.
 
@@ -1067,7 +1347,11 @@ class TabletInstaller(Environment):
             self.save_state()
         else:
             self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
-            new = with_nvram(self.table) if keep else plan(self.table, self.args.layout, self.args.sizes)
+            merge_info = None
+            if keep:
+                new, merge_info = self._prepare_shared_transition()
+            else:
+                new = plan(self.table, self.args.layout, self.args.sizes)
             cmd = commands(self.table, new)
             pool(new.part(MACOS_NAME))   # room for a system, before anything is written
             if keep:
@@ -1081,9 +1365,13 @@ class TabletInstaller(Environment):
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                               account=bool(self.account), table=asdict(new), completed=[], esp=False)
         actions = [('partition', 'table', 'gpt')] if cmd else []
+        if not resumed and keep and merge_info and merge_info.get('merge_into') == LINUX_NAME:
+            actions.append(('partition', 'grow_linux', LINUX_NAME))
         actions.append(('partition', 'format', ESP_NAME))
         if not keep:
-            actions += [('partition', 'erase', 'userdata'), ('partition', 'erase', 'metadata'), ('partition', 'share', SHARED_NAME)]
+            actions += [('partition', 'erase', 'userdata'), ('partition', 'erase', 'metadata')]
+            if new.has(SHARED_NAME):
+                actions.append(('partition', 'share', SHARED_NAME))
             # Reserved for Windows / Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
             for system, part_name in (('windows', WINDOWS_NAME), ('linux', LINUX_NAME)):
                 if system in LAYOUT_SYSTEMS[self.args.layout]:
@@ -1095,6 +1383,7 @@ class TabletInstaller(Environment):
         original = self.table
         handlers = dict(
             table=lambda name: self.write_table(original, new, cmd),
+            grow_linux=lambda name: self.resize_linux_after_merge(merge_info if not resumed else None),
             format=lambda name: self.format_esp(new, keep),
             erase=self.fb.erase,
             share=lambda name: self.format_shared(new),
@@ -1171,9 +1460,15 @@ class TabletInstaller(Environment):
 
     def write_esp_files(self, table):
         """The ESP of this version. A reinstallation finds what else is on it, Ubuntu's kernels and the user's entries, as it was."""
-        if table.has(SHARED_NAME):   # a layout from before the installer may have none
+        if table.has(SHARED_NAME):
             self.write_programs(table, False)
         with self.esp(write=True, table=table) as root:
+            if not table.has(SHARED_NAME):
+                self._write_update_tree(root, ESP_UPDATES, False)
+                migrated = self.work / SHARED_MIGRATED_TAR
+                if migrated.is_file():
+                    self.put(root, f'{ESP_UPDATES}/{SHARED_MIGRATED_TAR}', migrated)
+                    migrated.unlink(missing_ok=True)
             self.restore_work(root)
             for role in ('selector', 'uefi'):
                 self.put(root, f'{DIR}/{role}', self.outputs[role])
@@ -1257,22 +1552,29 @@ class TabletInstaller(Environment):
         self.args.layout = self.installed_layout()
         need(self.args.layout is not None, 'macOS is not installed here')
         self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep=True)
-        need(self.table.has(SHARED_NAME), 'This tablet has no Shared volume, through which macOS gets its part of an update; choose '
-             'reinstall-macos')
         with self.esp() as root:
             folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
             data = self.installed_identity(root, folder)
             has_pack = (root / sensors.PACK).is_file()
+            old_ver_str = (fields(root / (folder or '-') / 'VERSION') or {}).get('version', '')
         need(data is not None, 'The EFI volume holds no readable identity of this tablet; nothing was written. Choose install')
         self.adopt_identity(data, False)
         if not has_pack:
             self.sensor_pack()
-        # A tablet from before the boot guard gets its partition, behind the last one.
-        new = with_nvram(self.table)
+        had_nvram = self.table.has(NVRAM_NAME)
+        new, merge_info = self._prepare_shared_transition()
+        if merge_info is not None:
+            parsed_old = parse_version(old_ver_str)
+            self._legacy_esp_shared_bridge = parsed_old is None or parsed_old < (1, 2, 0, 0, 0)
+        # A tablet from before the boot guard gets its partition, behind the last one; optional shared_data merge runs here too.
         if cmd := commands(self.table, new):
             self.write_table(self.table, new, cmd)
             self.table = new
-            self.flash_nvram(new)
+            if not had_nvram and new.has(NVRAM_NAME):
+                self.flash_nvram(new)
+            if merge_info:
+                self.expand_macos_store_after_merge(merge_info)
+                self.resize_linux_after_merge(merge_info)
         self.events.step('download')
         self.fetch_env(self.table)
         with self.esp() as root:

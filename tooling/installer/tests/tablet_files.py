@@ -235,6 +235,13 @@ class Shell(LocalSerial):
             t.change(name)
         elif name == 'fsck.hfsplus' or words == ['||', ':'] or name == ':':
             pass
+        elif name == 'blkid':
+            store = self.path(words[-1]).resolve()
+            kind = store / '.kind'
+            return kind.read_text().strip() if kind.is_file() else ''
+        elif name in ('e2fsck', 'resize2fs', 'fatlabel'):
+            assert self.writable
+            t.log.append((name, words))
         elif name == 'blkdiscard':
             partition = next(n for n, p in t.parts.items() if words[1] == f'/dev/sda{p["number"]}')
             t.change('erase')

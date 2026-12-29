@@ -166,7 +166,7 @@ class Tablet(environment.Environment):
                 return '' if done.returncode else 'present'
             if done.returncode:
                 raise RuntimeError(done.stderr.strip())
-        elif command not in ('sync', 'installer-device set-next-boot menu'):
+        elif command not in ('sync', 'installer-device set-next-boot maintenance'):
             raise AssertionError('Unexpected command: ' + command)
         return ''
 

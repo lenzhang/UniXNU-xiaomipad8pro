@@ -60,7 +60,7 @@
 enum {
     S_HEADER, S_FOOTER, S_RED, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
-    S_BATTERY, S_PLUGGED, S_USB, S_USB_UNPLUG_OK, S_USB_LOW_CHARGING, S_USB_LOW_NEED_PWR, S_UNFINISHED,
+    S_BATTERY, S_PLUGGED, S_USB, S_USB_UNPLUG_OK, S_USB_CACHED_OK, S_USB_LOW_CHARGING, S_USB_LOW_NEED_PWR, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_OS_KEEP_HYPEROS, S_OS_RESERVE_WINDOWS,
     S_OS_RESERVE_UBUNTU, S_OS_REQUIRED_MACOS, S_OS_KEEP_HYPEROS_NOTE, S_OS_NO_ANDROID_NOTE, S_OS_RESERVE_WINDOWS_NOTE,
     S_OS_RESERVE_UBUNTU_NOTE, S_OS_REQUIRED_MACOS_NOTE, S_OS_OFF, S_TOTAL_GB, S_RESIZE,
@@ -68,7 +68,7 @@ enum {
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_OPEN_WIFI_NOTE, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
-    S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP,
+    S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP, S_SHARED_KEEP_BTN, S_SHARED_MERGE_BTN,
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_ETA_TOTAL_STAGE, S_ETA_TOTAL_ONLY, S_ETA_ESTIMATING_STAGE, S_STEP_EST_MIN, S_STEP_EST_LESS, S_STEP_ELAPSED, S_STEP_LEFT, S_STEP_DONE_TOOK,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
@@ -99,6 +99,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_PLUGGED] = { "已接电源", "power connected" },
     [S_USB] = { "电脑 USB", "Computer USB" },
     [S_USB_UNPLUG_OK] = { "已可拔下（独立完成）", "Safe to unplug (standalone)" },
+    [S_USB_CACHED_OK] = { "依赖已导入 · 数据线已可拔下", "Cache imported · Safe to unplug" },
     [S_USB_LOW_CHARGING] = { "可拔电脑，请保持充电", "Unplug PC OK; keep charging" },
     [S_USB_LOW_NEED_PWR] = { "低于 30%，请接充电器", "Below 30% — plug in charger" },
     [S_MAINTAIN] = { "安装与更新", "Install and update" },
@@ -163,6 +164,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_CONFIRM_INSTALLER] = { "更新安装环境到 %s", "Update installer to %s" },
     [S_ERASE] = { "将清空", "Will be erased" },
     [S_KEEP] = { "保留", "Kept" },
+    [S_SHARED_KEEP_BTN] = { "共享分区（%d GB）：保留现有 Shared  ·  点此改为合并回系统盘",
+                            "Shared (%d GB): Keep Shared  ·  Tap to merge into OS" },
+    [S_SHARED_MERGE_BTN] = { "共享分区（%d GB）：删除并合并回系统盘  ·  点此改为保留",
+                             "Shared (%d GB): Delete & merge into OS  ·  Tap to keep Shared" },
     [S_SIZES] = { "分配：%s", "Sizes: %s" },
     [S_CHANGE] = { "macOS %s，需要两段各 %d GiB 的空闲空间", "macOS %s; needs two free pieces of %d GiB" },
     [S_WINDOWS_LATER] = { "Windows：预留分区（Microsoft Basic Data），后续可自行安装 ARM64 Windows",
@@ -194,9 +199,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_DONE] = { "安装完成", "Installation complete" },
     [S_RESTORED] = { "已恢复 Android", "Android restored" },
     [S_DONE_INSTALLER] = { "安装环境已更新", "Installer updated" },
-    [S_INSTALLER_REBOOT_NOTE] = { "重启后会打开启动菜单，请选择“安装与更新”继续。没有选择时，平板照常启动默认系统。",
-                                  "The boot menu opens after the restart. Choose \"Install and update\" to continue; "
-                                  "without a choice, the default system starts as usual." },
+    [S_INSTALLER_REBOOT_NOTE] = { "即将自动重启并进入新版安装与更新环境继续执行，无需手动操作。",
+                                  "Restarting automatically into the updated installer environment to continue." },
     [S_REBOOT] = { "重启进入 macOS", "Restart into macOS" },
     [S_REBOOT_ANDROID] = { "重启进入 Android", "Restart into Android" },
     [S_REBOOT_CHARGE_ANDROID] = { "重启到 Android 充电", "Restart to Android to charge" },
@@ -604,13 +608,13 @@ static void battery_text(const cJSON *m, char *out, size_t size)
     snprintf(out, size, "%s%s%s", value, plugged ? " · " : "", plugged ? T(S_PLUGGED) : "");
 }
 
-static const char *usb_welcome_text(const cJSON *m, uint32_t *color)
+static const char *usb_welcome_text(const cJSON *dev, int cached, uint32_t *color)
 {
-    double battery = jnum(m, "battery", -1);
-    int plugged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "charging"));
+    double battery = jnum(dev, "battery", -1);
+    int plugged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dev, "charging"));
     if (battery < 0 || battery >= MIN_BATTERY) {
         *color = 0x82DAA4;
-        return T(S_USB_UNPLUG_OK);
+        return T(cached ? S_USB_CACHED_OK : S_USB_UNPLUG_OK);
     }
     *color = C_AMBER;
     return T(plugged ? S_USB_LOW_CHARGING : S_USB_LOW_NEED_PWR);
@@ -740,7 +744,8 @@ static void build_welcome(const cJSON *m)
     device_row(card, T(S_BATTERY), a, C_FG);
     hline(card, 1112);
     uint32_t usb_color = C_FG;
-    const char *usb = usb_welcome_text(dev, &usb_color);
+    int host_cached = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "host_cached"));
+    const char *usb = usb_welcome_text(dev, host_cached, &usb_color);
     device_row(card, T(S_USB), usb, usb_color);
 
     const cJSON *choices = cJSON_GetObjectItemCaseSensitive(boot, "systems");
@@ -1831,6 +1836,14 @@ static void build_confirm(const cJSON *m)
         text(card, T(S_LINUX_LATER), F44, C_MUTED, 1748);
     snprintf(a, sizeof a, T(S_MINUTES), (int)jnum(m, "minutes", 0));
     text(card, a, F44, C_MUTED, 0);
+    const cJSON *sc = cJSON_GetObjectItemCaseSensitive(m, "shared_choice");
+    if (cJSON_IsObject(sc) && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sc, "can_merge"))) {
+        int keep_sh = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sc, "keep"));
+        int sh_gb = (int)jnum(sc, "gib", 0);
+        snprintf(a, sizeof a, T(keep_sh ? S_SHARED_KEEP_BTN : S_SHARED_MERGE_BTN), sh_gb);
+        box(card, 0, 0, 1, 8, -1, -1, 0, 0);
+        button(card, 1748, 120, a, 0, on_action, "toggle_shared");
+    }
     box(card, 0, 0, 1, 40, -1, -1, 0, 0);
 
     lv_obj_t *row = box(card, 0, 0, 1748, 150, -1, -1, 0, 0);

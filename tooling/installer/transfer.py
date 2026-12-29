@@ -34,8 +34,18 @@ GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
 GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
 PROXY_ENVS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 PROBE_TIMEOUT, PROBE_TRIES = 15, 2
+DIRECT_PROBE_TIMEOUT, DIRECT_PROBE_TRIES = 5, 1
 USB_SYSFS = Path('/sys/class/block')
 USB_DEV = Path('/dev')
+PARTLABEL_DIR = Path('/dev/disk/by-partlabel')
+PROC_MOUNTS = Path('/proc/mounts')
+HOST_CACHE_DIR = Path('/run/piano/cache')
+HOST_CACHE_DONE = Path('/run/piano/host-cache-done')
+SHARED_MOUNT_DIR = Path('/run/setup-shared')
+ESP_MOUNT_DIR = Path('/run/setup-esp')
+SHARED_CACHE_SUBDIR = 'piano-cache'
+ESP_CACHE_SUBDIR = 'EFI/UniXNU/Cache'
+FAST_VERIFY_MAX = 128 * MIB
 INSTALLER_ENV_META = Path('/etc/piano-installer.json')
 BUILT_IN_SUMS = Path('/opt/piano/prebuilt.sha256')
 
@@ -135,6 +145,39 @@ def _usb_enabled():
     return USB_SYSFS != Path('/sys/class/block') or (os.geteuid() == 0 and INSTALLER_ENV_META.is_file())
 
 
+def _internal_mounts_enabled():
+    return PARTLABEL_DIR != Path('/dev/disk/by-partlabel') or (os.geteuid() == 0 and INSTALLER_ENV_META.is_file())
+
+
+def _device_mounted(dev):
+    """True when DEV (or its resolved block node) already appears in /proc/mounts."""
+    if not PROC_MOUNTS.is_file():
+        return False
+    targets = {str(dev)}
+    try:
+        targets.add(str(Path(dev).resolve()))
+    except OSError:
+        pass
+    try:
+        lines = PROC_MOUNTS.read_text(errors='ignore').splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        src = parts[0]
+        if src in targets:
+            return True
+        if src.startswith('/dev/'):
+            try:
+                if str(Path(src).resolve()) in targets:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def _internal_disks():
     """Base sdX names belonging to internal UFS storage so USB scan never touches internal LUNs."""
     names = set()
@@ -188,22 +231,151 @@ def _usb_partitions():
     return candidates
 
 
-def _mount_usb_ro(dev, mount_dir):
-    for cmd in (['mount', '-o', 'ro', str(dev), str(mount_dir)],
-                ['mount', '-t', 'ext4', '-o', 'ro,noload', str(dev), str(mount_dir)]):
+def _mount_ro_fs(dev, mount_dir, fs_types=()):
+    cmds = [['mount', '-t', fs, '-o', 'ro', str(dev), str(mount_dir)] for fs in fs_types]
+    if not fs_types:
+        cmds = [['mount', '-o', 'ro', str(dev), str(mount_dir)],
+                ['mount', '-t', 'ext4', '-o', 'ro,noload', str(dev), str(mount_dir)]]
+    for cmd in cmds:
         done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         if done.returncode == 0:
             return True
     return False
 
 
+def _mount_usb_ro(dev, mount_dir):
+    return _mount_ro_fs(dev, mount_dir)
+
+
 def _umount_usb(mount_dir):
     subprocess.run(['umount', str(mount_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
 
 
-def usb_cached_file(filename, destination, progress, check):
-    """Look for pre-downloaded FILENAME on attached read-only USB partitions matching CHECK / expected SHA-256 before
-    downloading over Wi-Fi. Returns Path(destination) on a verified hit, or None."""
+def _expand_cache_folders(base, include_subdirs=True):
+    """Candidate cache folders inside a mounted root or cache directory."""
+    seen = set()
+    out = []
+
+    def add(path):
+        if path in seen:
+            return
+        try:
+            if path.is_dir():
+                seen.add(path)
+                out.append(path)
+        except OSError:
+            pass
+
+    add(base)
+    add(base / 'cache')
+    add(base / SHARED_CACHE_SUBDIR)
+    if include_subdirs:
+        try:
+            subdirs = [p for p in sorted(base.iterdir()) if p.is_dir() and not p.name.startswith('.')]
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            if sub.name in ('uefi', 'apple', 'keys'):
+                continue
+            add(sub)
+            add(sub / 'cache')
+            add(sub / SHARED_CACHE_SUBDIR)
+    return out
+
+
+def _iter_cache_folders(include_internal=True, include_usb=True):
+    """Yield local read-only cache folders in priority order:
+    1) /run/piano/cache (RAM cache pushed over USB by install.sh / install.cmd)
+    2) Hidden ESP partition EFI/UniXNU/Cache/ (staged privately with -o nobrowse by piano-update in macOS before reboot)
+    3) Legacy Shared partition piano-cache/
+    4) Attached external USB partitions (mounted read-only and unmounted immediately in finally)."""
+    if HOST_CACHE_DIR.is_dir():
+        for folder in _expand_cache_folders(HOST_CACHE_DIR):
+            yield folder
+
+    parent_tmp = Path('/run/piano') if Path('/run/piano').is_dir() else None
+
+    if include_internal:
+        esp_live = ESP_MOUNT_DIR / ESP_CACHE_SUBDIR
+        if esp_live.is_dir():
+            for folder in _expand_cache_folders(esp_live):
+                yield folder
+        elif _internal_mounts_enabled():
+            esp_dev = PARTLABEL_DIR / 'esp'
+            if esp_dev.exists() and not _device_mounted(esp_dev):
+                mount_dir = Path(tempfile.mkdtemp(prefix='esp-cache-', dir=parent_tmp))
+                mounted = False
+                try:
+                    mounted = _mount_ro_fs(esp_dev, mount_dir, ('vfat',))
+                    if mounted and (mount_dir / ESP_CACHE_SUBDIR).is_dir():
+                        for folder in _expand_cache_folders(mount_dir / ESP_CACHE_SUBDIR):
+                            yield folder
+                finally:
+                    if mounted:
+                        _umount_usb(mount_dir)
+                    try:
+                        mount_dir.rmdir()
+                    except OSError:
+                        pass
+
+        shared_live = SHARED_MOUNT_DIR / SHARED_CACHE_SUBDIR
+        if shared_live.is_dir():
+            for folder in _expand_cache_folders(shared_live):
+                yield folder
+        elif _internal_mounts_enabled():
+            shared_dev = PARTLABEL_DIR / 'shared_data'
+            if shared_dev.exists() and not _device_mounted(shared_dev):
+                mount_dir = Path(tempfile.mkdtemp(prefix='shared-cache-', dir=parent_tmp))
+                mounted = False
+                try:
+                    mounted = _mount_ro_fs(shared_dev, mount_dir, ('hfsplus', 'exfat', 'vfat'))
+                    if mounted and (mount_dir / SHARED_CACHE_SUBDIR).is_dir():
+                        for folder in _expand_cache_folders(mount_dir / SHARED_CACHE_SUBDIR):
+                            yield folder
+                finally:
+                    if mounted:
+                        _umount_usb(mount_dir)
+                    try:
+                        mount_dir.rmdir()
+                    except OSError:
+                        pass
+
+    if include_usb:
+        for dev in _usb_partitions():
+            mount_dir = Path(tempfile.mkdtemp(prefix='usb-cache-', dir=parent_tmp))
+            mounted = False
+            try:
+                mounted = _mount_usb_ro(dev, mount_dir)
+                if not mounted:
+                    continue
+                for folder in _expand_cache_folders(mount_dir):
+                    yield folder
+            finally:
+                if mounted:
+                    _umount_usb(mount_dir)
+                try:
+                    mount_dir.rmdir()
+                except OSError:
+                    pass
+
+
+def host_cache_present(cache_dir=None):
+    """True when the host USB launcher imported verified release assets into /run/piano/cache."""
+    root = Path(cache_dir) if cache_dir is not None else HOST_CACHE_DIR
+    if not root.is_dir():
+        return False
+    if (root / 'CACHE-READY').is_file() or (root / 'PREBUILT-SHA256SUMS').is_file():
+        return True
+    try:
+        return any(p.is_file() for p in root.iterdir())
+    except OSError:
+        return False
+
+
+def local_cached_file(filename, destination, progress, check, include_internal=True, include_usb=True):
+    """Look for pre-downloaded FILENAME (or content-addressed uefi/<sha256>) in /run/piano/cache, Shared piano-cache/,
+    ESP EFI/UniXNU/Cache/, or attached read-only USB partitions matching CHECK / expected SHA-256 before downloading
+    over Wi-Fi. Returns Path(destination) on a verified hit, or None."""
     if not filename or not getattr(check, 'verified', False):
         return None
     sha256 = getattr(check, 'sha256', None)
@@ -212,73 +384,238 @@ def usb_cached_file(filename, destination, progress, check):
             sha256 = parse_sha256sums(BUILT_IN_SUMS.read_text()).get(filename)
         except OSError:
             sha256 = None
-    devices = _usb_partitions()
-    if not devices:
-        return None
     destination = Path(destination)
     usb_part = destination.with_name(destination.name + '.usb.part')
     part = destination.with_name(destination.name + '.part')
-    parent_tmp = Path('/run/piano') if Path('/run/piano').is_dir() else None
-    for dev in devices:
-        mount_dir = Path(tempfile.mkdtemp(prefix='usb-cache-', dir=parent_tmp))
-        mounted = False
-        try:
-            mounted = _mount_usb_ro(dev, mount_dir)
-            if not mounted:
-                continue
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=include_usb):
+        candidates = [folder / filename]
+        if sha256:
+            uefi_candidate = folder / 'uefi' / sha256
+            if uefi_candidate != candidates[0]:
+                candidates.append(uefi_candidate)
+        for candidate in candidates:
             try:
-                subdirs = [p for p in sorted(mount_dir.iterdir()) if p.is_dir() and not p.name.startswith('.')]
+                if not candidate.is_file():
+                    continue
             except OSError:
                 continue
-            for folder in (mount_dir, *subdirs):
-                candidate = folder / filename
-                try:
-                    if not candidate.is_file():
-                        continue
-                except OSError:
+            if candidate.name == filename:
+                for sums_name in ('PREBUILT-SHA256SUMS', 'CACHE-SHA256SUMS'):
+                    sums_path = folder / sums_name
+                    if sha256 and sums_path.is_file():
+                        try:
+                            listed = parse_sha256sums(sums_path.read_text(errors='ignore')).get(filename)
+                        except OSError:
+                            listed = None
+                        if listed and listed != sha256:
+                            candidate = None
+                            break
+                if candidate is None:
                     continue
-                sums_path = folder / 'PREBUILT-SHA256SUMS'
-                if sha256 and sums_path.is_file():
-                    try:
-                        listed = parse_sha256sums(sums_path.read_text(errors='ignore')).get(filename)
-                    except OSError:
-                        listed = None
-                    if listed and listed != sha256:
-                        continue
+            try:
+                if sha256 and digest(candidate) != sha256:
+                    continue
+                copied = 0
                 try:
-                    if sha256 and digest(candidate) != sha256:
-                        continue
-                    copied = 0
-                    try:
-                        with open(candidate, 'rb') as stream, open(usb_part, 'wb') as out:
-                            while block := stream.read(READ):
-                                out.write(block)
-                                copied += len(block)
-                                if progress.add(len(block)) is False:
-                                    raise InterruptedError('download interrupted')
-                        check(usb_part)
-                    except InterruptedError:
-                        usb_part.unlink(missing_ok=True)
-                        raise
-                    except (OSError, ValueError, RuntimeError):
-                        usb_part.unlink(missing_ok=True)
-                        if copied:
-                            progress.add(-copied)
-                        continue
-                    os.replace(usb_part, destination)
-                    part.unlink(missing_ok=True)
-                    return destination
-                except OSError:
+                    with open(candidate, 'rb') as stream, open(usb_part, 'wb') as out:
+                        while block := stream.read(READ):
+                            out.write(block)
+                            copied += len(block)
+                            if progress.add(len(block)) is False:
+                                raise InterruptedError('download interrupted')
+                    check(usb_part)
+                except InterruptedError:
                     usb_part.unlink(missing_ok=True)
+                    raise
+                except (OSError, ValueError, RuntimeError):
+                    usb_part.unlink(missing_ok=True)
+                    if copied:
+                        progress.add(-copied)
                     continue
-        finally:
-            if mounted:
-                _umount_usb(mount_dir)
-            try:
-                mount_dir.rmdir()
+                os.replace(usb_part, destination)
+                part.unlink(missing_ok=True)
+                return destination
             except OSError:
-                pass
+                usb_part.unlink(missing_ok=True)
+                continue
     return None
+
+
+def usb_cached_file(filename, destination, progress, check):
+    return local_cached_file(filename, destination, progress, check)
+
+
+def _apple_member_candidates(folder, build, filename):
+    out = []
+    if build:
+        out.append(folder / 'apple' / build / filename)
+        out.append(folder / build / filename)
+    out.append(folder / filename)
+    return out
+
+
+def _fcs_key_candidates(folder, build, key_name):
+    out = []
+    if build:
+        out.append(folder / 'apple' / build / 'keys' / key_name)
+        out.append(folder / build / 'keys' / key_name)
+    out.append(folder / 'keys' / key_name)
+    out.append(folder / key_name)
+    return out
+
+
+def cached_apple_member(build, member, destination, progress, include_internal=True, include_usb=True):
+    """Copy and SHA-256-verify an Apple IPSW member from local cache (/run/piano/cache, Shared, ESP, or USB) in a single
+    streaming pass. Corrupt or truncated cache files are skipped cleanly so download_member falls back to network."""
+    destination = Path(destination)
+    expected_bytes = member['bytes']
+    expected_sha = member['sha256']
+    expected_progress = member.get('compressed', expected_bytes)
+    cache_part = destination.with_name(destination.name + '.cache.part')
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=include_usb):
+        for candidate in _apple_member_candidates(folder, build, member['file']):
+            try:
+                if not candidate.is_file() or candidate.stat().st_size != expected_bytes:
+                    continue
+            except OSError:
+                continue
+            copied = 0
+            reported = 0
+            hasher = hashlib.sha256()
+            try:
+                with open(candidate, 'rb') as stream, open(cache_part, 'wb') as out:
+                    while block := stream.read(READ):
+                        out.write(block)
+                        hasher.update(block)
+                        copied += len(block)
+                        target = copied * expected_progress // expected_bytes if expected_bytes else 0
+                        delta = max(0, target - reported)
+                        if progress.add(delta) is False:
+                            raise InterruptedError('download interrupted')
+                        reported += delta
+                if copied != expected_bytes or hasher.hexdigest() != expected_sha:
+                    raise ValueError('cached Apple member SHA-256 mismatch')
+                if reported < expected_progress:
+                    if progress.add(expected_progress - reported) is False:
+                        raise InterruptedError('download interrupted')
+                    reported = expected_progress
+            except InterruptedError:
+                cache_part.unlink(missing_ok=True)
+                raise
+            except (OSError, ValueError):
+                cache_part.unlink(missing_ok=True)
+                if reported:
+                    progress.add(-reported)
+                continue
+            os.replace(cache_part, destination)
+            return destination
+    return None
+
+
+def cached_fcs_key(member, values, build=None, include_internal=True, include_usb=True):
+    """Unwrap an AEA archive key using a pre-fetched WKMS .fcs.pem key from local cache, or return None on miss/bad key."""
+    key_name = member['file'] + '.fcs.pem'
+    build = build or member.get('source')
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=include_usb):
+        for candidate in _fcs_key_candidates(folder, build, key_name):
+            try:
+                if not candidate.is_file():
+                    continue
+                size = candidate.stat().st_size
+                if size <= 0 or size > (1 << 16):
+                    continue
+                pem = candidate.read_bytes()
+                return apple_aea.archive_key(values, pem)
+            except (OSError, ValueError, KeyError):
+                continue
+    return None
+
+
+def find_cached_file(filename, sha256=None, size=None, include_internal=True):
+    """Return a verified cached file bytes/presence check (True/False) for pre-transaction offline detection."""
+    if not filename:
+        return False
+    if not sha256 and BUILT_IN_SUMS.is_file():
+        try:
+            sha256 = parse_sha256sums(BUILT_IN_SUMS.read_text()).get(filename)
+        except OSError:
+            sha256 = None
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=True):
+        candidates = [folder / filename]
+        if sha256:
+            uefi_path = folder / 'uefi' / sha256
+            if uefi_path != candidates[0]:
+                candidates.append(uefi_path)
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                st = candidate.stat()
+                if size is not None and st.st_size != size:
+                    continue
+                if sha256:
+                    if digest(candidate) != sha256:
+                        continue
+                elif st.st_size <= 0:
+                    continue
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def read_cached_bytes(filename, sha256, include_internal=True):
+    """Read a verified small file (e.g. piano-prebuilt-setup.tar.zst) from local cache without modifying target disks."""
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=True):
+        for candidate in (folder / filename, *( [folder / 'uefi' / sha256] if sha256 else [] )):
+            try:
+                if not candidate.is_file():
+                    continue
+                data = candidate.read_bytes()
+                if hashlib.sha256(data).hexdigest() == sha256:
+                    return data
+            except OSError:
+                continue
+    return None
+
+
+def has_cached_apple_member(build, member, require_key=False, include_internal=True):
+    """Fast pre-transaction check whether MEMBER (and its FCS key when REQUIRE_KEY) is present and valid in local cache.
+    Files <= FAST_VERIFY_MAX are hashed in full immediately; multi-GiB AEA archives check exact size + valid sidecar or
+    authenticated AEA header + HPKE key unwrap (full-file SHA-256 is still enforced during the actual copy/decrypt)."""
+    expected_bytes = member['bytes']
+    expected_sha = member['sha256']
+    for folder in _iter_cache_folders(include_internal=include_internal, include_usb=True):
+        for candidate in _apple_member_candidates(folder, build, member['file']):
+            try:
+                if not candidate.is_file() or candidate.stat().st_size != expected_bytes:
+                    continue
+                if expected_bytes <= FAST_VERIFY_MAX:
+                    if digest(candidate) != expected_sha:
+                        continue
+                else:
+                    sidecar = candidate.with_name(candidate.name + '.sha256')
+                    if sidecar.is_file():
+                        try:
+                            meta = json.loads(sidecar.read_text())
+                            if meta.get('sha256') and meta.get('sha256') != expected_sha:
+                                continue
+                            if meta.get('bytes') and meta.get('bytes') != expected_bytes:
+                                continue
+                        except ValueError:
+                            pass
+                    if member['file'].endswith('.aea'):
+                        _, _, values = apple_aea.metadata(candidate)
+                        if require_key and cached_fcs_key(member, values, build=build, include_internal=include_internal) is None:
+                            continue
+                if require_key and member['file'].endswith('.aea') and expected_bytes <= FAST_VERIFY_MAX:
+                    _, _, values = apple_aea.metadata(candidate)
+                    if cached_fcs_key(member, values, build=build, include_internal=include_internal) is None:
+                        continue
+                return True
+            except (OSError, ValueError, KeyError):
+                continue
+    return False
 
 
 class Piece(threading.Thread):
@@ -328,9 +665,12 @@ class Piece(threading.Thread):
 
     def run(self):
         if self.fast_probe and not self.data:
-            for attempt in range(PROBE_TRIES):
+            has_proxy = _has_proxy()
+            tries = PROBE_TRIES if has_proxy else DIRECT_PROBE_TRIES
+            timeout = PROBE_TIMEOUT if has_proxy else DIRECT_PROBE_TIMEOUT
+            for attempt in range(tries):
                 try:
-                    self.take(timeout=PROBE_TIMEOUT)
+                    self.take(timeout=timeout)
                     break
                 except OSError as error:
                     if isinstance(error, urllib.error.HTTPError) and error.code not in (408, 429, 500, 502, 503, 504):
@@ -338,7 +678,7 @@ class Piece(threading.Thread):
                         return
                     if len(self.data) > 0:
                         break
-                    if attempt + 1 >= PROBE_TRIES:
+                    if attempt + 1 >= tries:
                         self.error = error
                         return
                     apple_aea.time.sleep(min(attempt + 1, 2))
@@ -396,7 +736,7 @@ def download(url, destination, progress, check):
     once more, whole. When zero-proxy GitHub connections fail and CHECK verifies SHA-256, public mirror prefixes are tried."""
     destination = Path(destination)
     filename = Path(str(url).split('?', 1)[0]).name
-    hit = usb_cached_file(filename, destination, progress, check)
+    hit = local_cached_file(filename, destination, progress, check)
     if hit is not None:
         return hit
     part = destination.with_name(destination.name + '.part')
@@ -426,6 +766,8 @@ def download(url, destination, progress, check):
             part.unlink(missing_ok=True)
             progress.add(-told)
             told = 0
+            if getattr(error, 'fatal_download', False):
+                raise
             if had_initial_part:
                 had_initial_part = False
                 continue   # retry the same candidate once from byte 0
@@ -490,6 +832,9 @@ def download_member(source, member, directory, progress, mirror=None):
     if mirror:
         get(Path(mirror) / member['file'], final, progress, member['sha256'])
         return final
+    hit = cached_apple_member(source.get('build'), member, final, progress)
+    if hit is not None:
+        return hit
     fetch = _fetch_inputs()
     # Piano's pins give the extracted size. The ZIP directory supplies the wire size on the first request.
     estimated = member.get('compressed', member['bytes'])
@@ -542,10 +887,15 @@ def download_member(source, member, directory, progress, mirror=None):
 
 
 def decryption_key(member, archive, mirror=None):
-    """The key of an Apple Encrypted Archive member, through the FCS key Apple's server (or MIRROR) holds for it."""
+    """The key of an Apple Encrypted Archive member, through the FCS key Apple's server (or local cache / MIRROR) holds for it."""
     _, _, values = apple_aea.metadata(archive)
     key_file = Path(mirror or '/nonexistent') / 'keys' / (member['file'] + '.fcs.pem')
-    pem = key_file.read_bytes() if key_file.is_file() else apple_aea.fcs_key_pem(values)
+    if key_file.is_file():
+        return apple_aea.archive_key(values, key_file.read_bytes())
+    cached = cached_fcs_key(member, values)
+    if cached is not None:
+        return cached
+    pem = apple_aea.fcs_key_pem(values)
     # No digest of the key is pinned: the archive authenticates the key that opens it, and the plain image has its own SHA-256.
     return apple_aea.archive_key(values, pem)
 

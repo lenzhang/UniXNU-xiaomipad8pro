@@ -19,7 +19,7 @@ import traceback
 
 from board import REPO
 import account_recipe
-from network import Network
+from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
 from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares
@@ -33,6 +33,8 @@ UI = '/bin/piano-installer-ui'
 MARK = '/bin/installer-mark'
 # installer-server leaves this once a computer has run a command in this session.
 HOST = '/run/installer-host'
+HOST_CACHE = '/run/piano/cache'
+HOST_CACHE_DONE = '/run/piano/host-cache-done'
 REBOOT_SECONDS = 10
 SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
 
@@ -81,6 +83,8 @@ class Server(tablet.Events, Network):
         self.mode = self.layout = None
         self.sizes = {}   # GiB by system, of the layout chosen
         self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
+        self.keep_shared = None
+        self.shared_policy = None
         self.region = 'zh_CN'
         self.account = {}
         self.lang = 'zh'
@@ -118,6 +122,18 @@ class Server(tablet.Events, Network):
         shell = self.options.get('shell')
         return (shell.path(HOST) if shell else Path(HOST)).exists()
 
+    def host_cache_present(self):
+        shell = self.options.get('shell')
+        root = shell.path(HOST_CACHE) if shell else Path(HOST_CACHE)
+        if not root.is_dir():
+            return False
+        if (root / 'CACHE-READY').is_file() or (root / 'PREBUILT-SHA256SUMS').is_file():
+            return True
+        try:
+            return any(p.is_file() for p in root.iterdir())
+        except OSError:
+            return False
+
     def yield_to_host(self):
         """Leave a running local transaction and its completion screen in control of their own restart."""
         if not self.host_present() or (self.worker and self.worker.is_alive()) or (self.current() or {}).get('screen') == 'done':
@@ -126,10 +142,31 @@ class Server(tablet.Events, Network):
         self.send(dict(screen='host_busy'), remember=False)
         return True
 
+    def finish_host_handoff(self):
+        """Return from host_busy to welcome once the host launcher finishes importing ./cache/ over USB."""
+        if self.host_present() or (self.worker and self.worker.is_alive()) or (self.current() or {}).get('screen') == 'done':
+            return False
+        if self.probe is not None:
+            self.send(self.welcome())
+        return True
+
     def watch_host(self):
         while not self.host_present():
             time.sleep(1)
         self.guarded(self.yield_to_host)
+
+    def watch_host_handoff(self):
+        shell = self.options.get('shell')
+        done_marker = shell.path(HOST_CACHE_DONE) if shell else Path(HOST_CACHE_DONE)
+        while not self.stopping:
+            if done_marker.exists() and not self.host_present():
+                try:
+                    done_marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.guarded(self.finish_host_handoff)
+                threading.Thread(target=self.watch_host, daemon=True).start()
+            time.sleep(0.5)
 
     # The tablet.
 
@@ -147,9 +184,63 @@ class Server(tablet.Events, Network):
                 self.esp_ready = bool(self.esp)
                 self.stopped = self.esp.get('state') or {}
                 self.region = self.stopped.get('region', self.region)
+                if self.esp.get('auto_update') and self._resume_auto_update():
+                    return
                 self.send(self.welcome())
             except Exception as error:
                 self.fail('check', error)
+
+    def _resume_auto_update(self):
+        """Consume one-shot EFI/UniXNU/Installer/work/auto-update.json and automatically continue the single-flow upgrade."""
+        auto = self.probe.consume_auto_update()
+        self.esp.pop('auto_update', None)
+        if not isinstance(auto, dict):
+            return False
+        want_ver = auto.get('version')
+        own_ver = self.release.get('version')
+        if want_ver and own_ver and parse_version(str(want_ver)) != parse_version(str(own_ver)):
+            self.report(f'Auto-update skipped: intent version {want_ver} != running {own_ver}')
+            return False
+        manifest_sha = auto.get('manifest_sha256')
+        if manifest_sha:
+            sums_file = self.probe.path('/opt/piano/prebuilt.sha256')
+            if sums_file.is_file():
+                try:
+                    parse_sums = self.probe.assembly()['parse_sha256sums']
+                    built_sha = parse_sums(sums_file.read_text()).get('prebuilt-manifest.json')
+                    if built_sha and built_sha != manifest_sha:
+                        self.report('Auto-update skipped: prebuilt-manifest.json SHA-256 differs from staged intent')
+                        return False
+                except Exception as error:
+                    self.report(f'Auto-update manifest check skipped: {error}')
+        saved_wifi = auto.get('wifi')
+        target_mode = auto.get('mode') or 'update'
+        if target_mode == 'welcome':
+            if saved_wifi:
+                self.reconnect_saved_wifi(saved_wifi)
+            return False
+        if target_mode != 'update' or 'update' not in self.probe.modes(self.esp):
+            if saved_wifi:
+                self.reconnect_saved_wifi(saved_wifi)
+            return False
+        self.mode = 'update'
+        self.change = self.probe.new_macos()
+        self.layout = self.probe.installed_layout()
+        self._refresh_shared_policy()
+        if isinstance(auto.get('keep_shared'), bool):
+            self.keep_shared = auto['keep_shared']
+        if self.needs_network() and not self.online():
+            if saved_wifi:
+                self.reconnect_saved_wifi(saved_wifi)
+        if self.needs_network() and not self.online():
+            self.send(self.welcome())
+            self.send(self.wifi(networks=self.scan()))
+            return True
+        self.history = [self.welcome(), self.confirm()]
+        self.network_change.clear()
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker.start()
+        return True
 
     def welcome(self, saved=False):
         probe = self.probe
@@ -170,12 +261,15 @@ class Server(tablet.Events, Network):
             installed['boot'] = probe.boot_choices(self.esp, systems)
             if saved and installed['boot']:
                 installed['boot']['saved'] = True
-        return dict(screen='welcome', device=device, version=self.release.get('version'),
-                    macos=self.release.get('macos'),
-                    installed=installed, modes=modes,
-                    change=probe.macos_change(self.esp['version']) if 'update' in modes and self.esp.get('version') and
-                    self.esp['version'].get('macos') != self.release.get('macos') else None,
-                    update_check=None)
+        msg = dict(screen='welcome', device=device, version=self.release.get('version'),
+                   macos=self.release.get('macos'),
+                   installed=installed, modes=modes,
+                   change=probe.macos_change(self.esp['version']) if 'update' in modes and self.esp.get('version') and
+                   self.esp['version'].get('macos') != self.release.get('macos') else None,
+                   update_check=None)
+        if self.host_cache_present():
+            msg['host_cached'] = True
+        return msg
 
     def present_layout(self):
         """The layout the tablet has, also when the menu does not say it yet."""
@@ -214,37 +308,66 @@ class Server(tablet.Events, Network):
         return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
                     region=self.region, regions=list(account_recipe.REGIONS))
 
+    def _refresh_shared_policy(self):
+        self.shared_policy = None
+        self.keep_shared = None
+        if self.mode not in ('update', 'reinstall-macos') or self.probe is None or self.probe.table.has(SHARED_NAME) is not True:
+            return
+        inspector = getattr(self.probe, 'inspect_shared_policy', None)
+        if callable(inspector):
+            res = inspector(self.mode)
+            if isinstance(res, dict) and 'default_keep' in res:
+                self.shared_policy = res
+                self.keep_shared = bool(res['default_keep'])
+                return
+        self.keep_shared = True
+
     def confirm(self):
         probe = self.probe
         installed = probe.installed_layout()
         had = set(LAYOUT_SYSTEMS[installed]) if installed else {'android'} | (
             {'linux'} if probe.existing == 'linux' else set())
         layout = self.layout or installed
-        shared = ['shared_data'] if probe.table.has(SHARED_NAME) else []
+        has_shared = probe.table.has(SHARED_NAME)
+        if self.mode in ('update', 'reinstall-macos') and has_shared and self.keep_shared is None:
+            self._refresh_shared_policy()
+        merging_shared = bool(self.mode in ('update', 'reinstall-macos') and has_shared and self.keep_shared is False and
+                              self.shared_policy and self.shared_policy.get('can_merge'))
+        shared_keep = ['shared_data'] if (has_shared and not merging_shared) else []
+        shared_erase = ['shared_data'] if (has_shared and merging_shared) else []
         keep, erase = [], []
         if self.mode == 'install':
-            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + shared
+            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else [])
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
         elif self.mode == 'reinstall-macos':
-            erase = ['macos_data']
+            erase = ['macos_data'] + shared_erase
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'),
                                    ('windows', 'windows_data'), ('linux', 'linux_data'))
-                    if s in had] + shared
-            table = probe.table
+                    if s in had] + shared_keep
+            table = self.shared_policy['plan']['table'] if merging_shared else probe.table
         elif self.mode in ('update', 'update-installer'):
+            erase = shared_erase if self.mode == 'update' else []
             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'),
                                    ('windows', 'windows_data'), ('linux', 'linux_data'),
-                                   ('macos', 'macos_data')) if s in had] + shared
-            table = probe.table if self.mode == 'update' else None
+                                   ('macos', 'macos_data')) if s in had] + (shared_keep if self.mode == 'update' else (['shared_data'] if has_shared else []))
+            table = (self.shared_policy['plan']['table'] if merging_shared else probe.table) if self.mode == 'update' else None
         else:
             erase, keep, layout, table = ['all'], ['android_system'], None, None
         sizes = [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())]
         progress = self.new_progress()
         seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
-        return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
-                    reserved=self.reserved(layout), change=self.shown_change(),
-                    target_version=self.target_release['version'] if self.target_release else None)
+        msg = dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
+                   reserved=self.reserved(layout), change=self.shown_change(),
+                   target_version=self.target_release['version'] if self.target_release else None)
+        if self.mode in ('update', 'reinstall-macos') and has_shared and self.shared_policy:
+            msg['shared_choice'] = dict(
+                keep=bool(self.keep_shared),
+                can_merge=bool(self.shared_policy.get('can_merge')),
+                gib=int(self.shared_policy.get('gib', 0)),
+                merge_into=self.shared_policy.get('merge_into'),
+            )
+        return msg
 
     def shown_change(self):
         return self.change and {key: self.change[key] for key in ('from', 'to', 'gib')}
@@ -329,10 +452,18 @@ class Server(tablet.Events, Network):
                 options['layout'] = self.layout
                 options['sizes'] = self.sizes
                 options['region'] = self.region
+                if self.keep_shared is not None and self.mode in ('update', 'reinstall-macos'):
+                    options['keep_shared'] = self.keep_shared
                 if self.account:
                     options['account'] = self.account
                 if self.target_release:
                     options['target_release'] = self.target_release
+                    if self.mode == 'update-installer':
+                        next_mode = 'update' if (self.probe and 'update' in self.probe.modes(self.esp)) else 'welcome'
+                        handoff = dict(mode=next_mode, version=self.target_release['version'], source='update-installer')
+                        if self.last_wifi:
+                            handoff['wifi'] = self.last_wifi
+                        options['auto_continue'] = handoff
                 self.installer = self.make(self.mode, **options)
                 self.installer.run()
             self.flush_log()
@@ -358,8 +489,8 @@ class Server(tablet.Events, Network):
         else:
             note = 'unmarked' if self.installer.boot_unmarked else None
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
-        self.send(dict(screen='done', mode=self.mode,
-                       reboot_in=0 if (note or self.mode == 'update-installer') else REBOOT_SECONDS,
+        reboot_delay = 0 if note else (3 if self.mode == 'update-installer' else REBOOT_SECONDS)
+        self.send(dict(screen='done', mode=self.mode, reboot_in=reboot_delay,
                        reserved=self.reserved(self.installer.args.layout), note=note))
 
     def active_step(self):
@@ -449,12 +580,13 @@ class Server(tablet.Events, Network):
             self.change = self.target_release = None
             self.account = {}
             self.layout, self.sizes = None, {}
+            self._refresh_shared_policy()
             if self.mode in ('install', 'reinstall-macos'):
                 self.send(self.layouts())
             elif self.mode == 'update':
                 self.change = self.probe.new_macos()
                 self.layout = self.probe.installed_layout()
-                self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
+                self.send(self.wifi(networks=self.scan()) if self.needs_network() and not self.online() else self.confirm())
             else:
                 self.send(self.confirm())
         elif kind == 'layout' and screen == 'layouts':
@@ -473,12 +605,18 @@ class Server(tablet.Events, Network):
                 self.account = dict(user=user, password=password)
             # Back from the next screen shows the fields, not a fault that has been corrected.
             self.history[-1] = dict(screen='account', error=None)
-            self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
+            self.send(self.wifi(networks=self.scan()) if self.needs_network() and not self.online() else self.confirm())
         elif kind == 'wifi_scan':
             self.send(self.wifi(networks=self.scan()))
         elif kind == 'wifi_connect':
             self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
+        elif kind == 'toggle_shared' and screen == 'confirm':
+            if self.shared_policy and self.shared_policy.get('can_merge'):
+                self.keep_shared = not bool(self.keep_shared)
+                self.send(self.confirm())
         elif kind == 'confirm' and screen == 'confirm':
+            if isinstance(action.get('keep_shared'), bool):
+                self.keep_shared = action['keep_shared']
             self.network_change.clear()
             self.worker = threading.Thread(target=self.run, daemon=True)
             self.worker.start()
@@ -514,8 +652,34 @@ class Server(tablet.Events, Network):
             self.history.pop()
         self.resend()
 
+    def offline_ready(self):
+        if self.probe is None:
+            return False
+        try:
+            module = self.probe.assembly()
+        except Exception:
+            return False
+        checker = module.get('offline_ready') if isinstance(module, dict) else getattr(module, 'offline_ready', None)
+        if not callable(checker):
+            return False
+        esp = getattr(self, 'esp', None) or {}
+        sums = self.probe.path('/opt/piano/prebuilt.sha256')
+        try:
+            return checker(
+                self.mode,
+                esp_has_env=bool(esp.get('environment')),
+                adopted_system=bool(esp.get('adopted')),
+                change=bool(self.change),
+                sums=sums,
+            ) is True
+        except Exception as error:
+            self.report(f'Offline cache probe skipped: {error}')
+            return False
+
     def needs_network(self):
-        return self.mode != 'restore-android'
+        if self.mode == 'restore-android':
+            return False
+        return not self.offline_ready()
 
 
 def main():
@@ -529,6 +693,7 @@ def main():
     server = Server(send, release=release)
     server.start()
     threading.Thread(target=server.watch_host, daemon=True).start()
+    threading.Thread(target=server.watch_host_handoff, daemon=True).start()
     for line in ui.stdout:
         try:
             action = json.loads(line)

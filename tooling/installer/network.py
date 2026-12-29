@@ -15,10 +15,17 @@ import threading
 import urllib.request
 
 import progress
+import transfer
 
-RELEASES_API = 'https://api.github.com/repos/lenzhang/UniXNU-xiaomipad8pro/releases'
+REPO_SLUG = 'lenzhang/UniXNU-xiaomipad8pro'
+RELEASES_API = f'https://api.github.com/repos/{REPO_SLUG}/releases'
+RELEASE_DOWNLOAD_BASE = f'https://github.com/{REPO_SLUG}/releases/download'
+RELEASES_LATEST_HTML = f'https://github.com/{REPO_SLUG}/releases/latest'
+RAW_MAIN_VERSION = f'https://raw.githubusercontent.com/{REPO_SLUG}/main/VERSION'
 # Linux sends a SYN at 0, 1, 3 and 7 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): four tries.
 RELEASE_TIMEOUT = 15
+DIRECT_API_TIMEOUT = 5
+MIRROR_PROBE_TIMEOUT = 10
 # host:port, the host a name, an IPv4 address or a bracketed IPv6 one.
 PROXY = re.compile(r'(?:http://)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})')
 # Linux sends a SYN at 0, 1 and 3 s (initial RTO 1 s, RFC 6298 2.1, doubled each time): three tries.
@@ -43,15 +50,103 @@ def parse_version(text):
     return None if n > 0xFFFF else (*core, 2, n)
 
 
+def _open_candidate(url, idx, timeout, headers=None, follow_redirects=True):
+    hdrs = {'User-Agent': 'piano-installer'}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    handlers = []
+    if idx > 0 and transfer._has_proxy():
+        handlers.append(urllib.request.ProxyHandler({}))
+    if not follow_redirects:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                return None
+        handlers.append(_NoRedirect())
+    opener = urllib.request.build_opener(*handlers) if handlers else None
+    return opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)
+
+
+def _fetch_text_with_mirrors(url):
+    has_proxy = transfer._has_proxy()
+    candidates = transfer.mirror_urls(url, allow_mirrors=True)
+    last_err = None
+    for idx, candidate in enumerate(candidates):
+        timeout = (RELEASE_TIMEOUT if has_proxy else DIRECT_API_TIMEOUT) if idx == 0 else MIRROR_PROBE_TIMEOUT
+        try:
+            with _open_candidate(candidate, idx, timeout) as resp:
+                return resp.read(256 << 10).decode('utf-8', 'replace')
+        except OSError as err:
+            last_err = err
+    if last_err is not None:
+        raise last_err
+    return None
+
+
+def _probe_redirect_tag():
+    """Probe /releases/latest HTTP 302 Location (direct + mirrors) for non-prerelease tags."""
+    has_proxy = transfer._has_proxy()
+    for idx, candidate in enumerate(transfer.mirror_urls(RELEASES_LATEST_HTML, allow_mirrors=True)):
+        timeout = (RELEASE_TIMEOUT if has_proxy else DIRECT_API_TIMEOUT) if idx == 0 else MIRROR_PROBE_TIMEOUT
+        location = ''
+        try:
+            with _open_candidate(candidate, idx, timeout, follow_redirects=False) as resp:
+                location = resp.headers.get('Location') or resp.geturl() or ''
+        except urllib.error.HTTPError as err:
+            if err.code in (301, 302, 303, 307, 308):
+                location = err.headers.get('Location') or ''
+        except OSError:
+            continue
+        match = re.search(r'/releases/tag/([vV]?\d+\.\d+\.\d+(?:-(?:dp\d+|rc(?:\.?\d+)?))?)\b', location)
+        if match and parse_version(match.group(1)):
+            return match.group(1).lstrip('vV')
+    return None
+
+
+def _latest_release_via_mirrors():
+    """Fallback release discovery when api.github.com is unreachable without a proxy in mainland China."""
+    discovered = []
+    redirect_ver = _probe_redirect_tag()
+    if redirect_ver:
+        discovered.append(redirect_ver)
+    try:
+        raw_ver = (_fetch_text_with_mirrors(RAW_MAIN_VERSION) or '').strip().lstrip('vV')
+        if parse_version(raw_ver) and raw_ver not in discovered:
+            discovered.append(raw_ver)
+    except OSError:
+        pass
+    discovered.sort(key=lambda v: parse_version(v) or (), reverse=True)
+    for ver in discovered:
+        sums_url = f'{RELEASE_DOWNLOAD_BASE}/v{ver}/PREBUILT-SHA256SUMS'
+        image_url = f'{RELEASE_DOWNLOAD_BASE}/v{ver}/installer.img'
+        try:
+            sums_text = _fetch_text_with_mirrors(sums_url) or ''
+        except OSError:
+            continue
+        parsed_sums = transfer.parse_sha256sums(sums_text)
+        if 'installer.img' in parsed_sums and 'prebuilt-manifest.json' in parsed_sums:
+            return dict(version=ver, tag=f'v{ver}', sums_url=sums_url, image_url=image_url)
+    return None
+
+
 def latest_release(releases_url=RELEASES_API):
     """Newest non-draft release from the GitHub Releases list (all releases are pre-releases, so /releases/latest
-    skips them) that publishes both PREBUILT-SHA256SUMS and installer.img, or None."""
+    skips them) that publishes both PREBUILT-SHA256SUMS and installer.img, or mirror-verified fallback when
+    api.github.com is unreachable without a proxy."""
+    api_timeout = RELEASE_TIMEOUT if (releases_url != RELEASES_API or transfer._has_proxy()) else DIRECT_API_TIMEOUT
     request = urllib.request.Request(
         releases_url,
         headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'piano-installer'},
     )
-    with urllib.request.urlopen(request, timeout=RELEASE_TIMEOUT) as response:
-        entries = json.loads(response.read().decode('utf-8'))
+    entries = None
+    api_error = None
+    try:
+        with urllib.request.urlopen(request, timeout=api_timeout) as response:
+            entries = json.loads(response.read().decode('utf-8'))
+    except (OSError, ValueError) as err:
+        if releases_url != RELEASES_API:
+            raise
+        api_error = err
     best = None
     for entry in entries if isinstance(entries, list) else ():
         if not isinstance(entry, dict) or entry.get('draft'):
@@ -72,7 +167,15 @@ def latest_release(releases_url=RELEASES_API):
         ))
         if best is None or candidate[0] > best[0]:
             best = candidate
-    return best[1] if best else None
+    if best:
+        return best[1]
+    if api_error is not None and releases_url == RELEASES_API:
+        fallback = _latest_release_via_mirrors()
+        if fallback is not None:
+            return fallback
+    if api_error is not None:
+        raise api_error
+    return None
 
 
 class Network:
@@ -80,6 +183,7 @@ class Network:
     latest_release = staticmethod(latest_release)
     checking = None   # the thread of the release check the welcome screen waits for
     target_release = None   # what that check found, once the user has asked for it
+    last_wifi = None   # {ssid, psk, proxy} connected in this session, for one-shot handoff across update-installer reboot
 
     def download_bytes(self):
         if self.mode in ('check-update', 'update-installer'):
@@ -142,12 +246,34 @@ class Network:
                 self.report(f'HTTP proxy: {error}')
                 self.send(self.wifi(error='proxy'))
                 return
+        self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
         if self.mode == 'check-update':
             self.check_for_update()
             return
         self.send(self.confirm())
+
+    def reconnect_saved_wifi(self, saved):
+        """Silently restore Wi-Fi and optional HTTP proxy from a one-shot update-installer handoff record."""
+        if not isinstance(saved, dict) or not saved.get('ssid'):
+            return False
+        ssid = str(saved['ssid'])
+        psk = str(saved.get('psk') or '')
+        typed = str(saved.get('proxy') or '').strip()
+        proxy = PROXY.fullmatch(typed)
+        if typed and not (proxy and 1 <= int(proxy[2]) <= 65535):
+            typed, proxy = '', None
+        self.use_proxy(f'http://{proxy[1]}:{int(proxy[2])}' if proxy else None)
+        try:
+            self.piano_net('connect', '--', ssid, psk)
+            if proxy:
+                socket.create_connection((proxy[1].strip('[]'), int(proxy[2])), timeout=PROXY_TIMEOUT).close()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            self.report(f'Auto-reconnect Wi-Fi failed: {error}')
+            return False
+        self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
+        return True
 
     def use_proxy(self, url):
         """Requests of this process and of the programs it starts go through URL, or straight out when it is None."""

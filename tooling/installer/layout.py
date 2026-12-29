@@ -176,15 +176,15 @@ def validate(table):
 
 
 def default_gib(table, layout):
-    """What each system but macOS gets unless told otherwise: tooling/persist/layout_pad2.py's default policy for this disk."""
+    """What each system but macOS gets unless told otherwise: tooling/persist/layout_pad2.py's default policy for this disk.
+    Fresh v1.2.0+ layouts do not allocate a separate visible Shared partition (updates stage through the hidden 2 GiB ESP)."""
     systems = LAYOUT_SYSTEMS[layout]
     spec = pad.default_spec(table.sectors, policy=pad.POLICY_TRIPLE_OS if 'linux' in systems else pad.POLICY_FULL_DISK_MACOS)
-    sizes = dict(android=spec['userdata_gib'] if 'android' in systems else LEAST_GIB['android'], shared=board.SHARED_GIB)
+    sizes = dict(android=spec['userdata_gib'] if 'android' in systems else LEAST_GIB['android'])
     if 'windows' in systems:
         sizes['windows'] = 64 if table.sectors * SECTOR >= 450 * GIB else 48
     if 'linux' in systems:
-        entries = {e['name']: e['blocks'] for e in pad.triple_os(spec)['entries']}
-        sizes.update(linux=spec['linux_rootfs_gib'], shared=entries[SHARED_NAME] // pad.GIB)
+        sizes['linux'] = spec['linux_rootfs_gib']
     return sizes
 
 
@@ -200,12 +200,50 @@ def with_nvram(table):
     return replace(table, parts=[*table.parts, made(table, table.parts[-1].number + 1, first, NVRAM_BLOCKS, NVRAM_NAME)])
 
 
+def plan_merge_shared(table):
+    """Plan non-destructive GPT deletion of shared_data and extension of its immediately preceding OS partition
+    (macos_data, linux_rootfs, or unformatted windows_data), keeping prev's exact number, first LBA, type GUID,
+    unique GUID, attributes and name."""
+    validate(table)
+    if not table.has(SHARED_NAME):
+        return dict(can_merge=False, reason='shared_data is absent', merge_into=None, table=with_nvram(table))
+    idx = next(i for i, p in enumerate(table.parts) if p.name == SHARED_NAME)
+    shared = table.parts[idx]
+    if idx <= KEPT + 1:
+        return dict(can_merge=False, reason='shared_data has no preceding OS partition to merge into',
+                    merge_into=None, table=with_nvram(table))
+    prev = table.parts[idx - 1]
+    if prev.name not in (MACOS_NAME, LINUX_NAME, WINDOWS_NAME):
+        return dict(can_merge=False,
+                    reason=f'shared_data follows {prev.name}, which cannot be extended safely in place',
+                    merge_into=None, table=with_nvram(table))
+    gap = shared.first - prev.last - 1
+    if not (0 <= gap < ALIGN):
+        return dict(can_merge=False,
+                    reason='shared_data is separated from the preceding partition by a custom gap',
+                    merge_into=None, table=with_nvram(table))
+    delta_blocks = shared.last - prev.last
+    if prev.name == MACOS_NAME:
+        mib_blocks = MIB // SECTOR
+        delta_blocks = (delta_blocks // mib_blocks) * mib_blocks
+        if delta_blocks < mib_blocks:
+            return dict(can_merge=False, reason='shared_data is too small to extend macos_data',
+                        merge_into=None, table=with_nvram(table))
+    new_prev = replace(prev, last=prev.last + delta_blocks)
+    trailing = [replace(p, number=p.number - 1) for p in table.parts[idx + 1:]]
+    merged = with_nvram(replace(table, parts=[*table.parts[:idx - 1], new_prev, *trailing]))
+    validate(merged)
+    return dict(can_merge=True, reason='', merge_into=prev.name, old_prev=prev, new_prev=new_prev,
+                shared=shared, delta_blocks=delta_blocks, table=merged)
+
+
 def plan(table, layout, sizes=None):
     """The table of LAYOUT on this disk, with SIZES, the GiB of its systems where they are not the default. macOS gets the rest."""
     validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     wanted, sizes = default_gib(table, layout), dict(sizes or {})
-    need(sizes.keys() <= wanted.keys(), f'Layout {layout} has no size for {", ".join(sorted(sizes.keys() - wanted.keys()))}')
+    allowed = set(wanted) | ({'shared'} if 'shared' in sizes else set())
+    need(sizes.keys() <= allowed, f'Layout {layout} has no size for {", ".join(sorted(sizes.keys() - allowed))}')
     wanted.update(sizes)
     for system, gib in wanted.items():
         need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} needs at least {LEAST_GIB[system]} GiB')
@@ -230,8 +268,9 @@ def plan(table, layout, sizes=None):
 
 
 def shares(table, layout):
-    """The whole GiB each part of LAYOUT has in TABLE, macOS last."""
-    systems = (*LAYOUT_SYSTEMS[layout], 'shared')
+    """The whole GiB each part of LAYOUT has in TABLE, macOS last. Legacy tables that carry shared_data report it."""
+    extra = ('shared',) if table.has(SHARED_NAME) else ()
+    systems = (*LAYOUT_SYSTEMS[layout], *extra)
     return {system: sum(p.size for p in table.parts if p.name in names) // GIB
             for system, names in PARTITIONS.items() if system in systems}
 

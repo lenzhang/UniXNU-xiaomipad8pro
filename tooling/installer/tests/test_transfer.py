@@ -644,10 +644,10 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
             out = transfer.get(url, dest, progress, self.sha256)
         self.assertEqual(out.read_bytes(), self.content)
         self.assertEqual(progress.done, len(self.content))
-        # Direct GitHub probed fast (2 tries at PROBE_TIMEOUT=15s), first mirror rejected on SHA-256 mismatch, second mirror succeeded.
+        # Direct GitHub probed fast (1 try at DIRECT_PROBE_TIMEOUT=5s when no proxy is set), first mirror rejected on SHA-256 mismatch, second mirror succeeded.
         self.assertEqual([u.split('/https://')[0] for u in seen],
-                         [url, url, 'https://ghfast.top', 'https://gh-proxy.com'])
-        self.assertEqual(timeouts[:2], [transfer.PROBE_TIMEOUT, transfer.PROBE_TIMEOUT])
+                         [url, 'https://ghfast.top', 'https://gh-proxy.com'])
+        self.assertEqual(timeouts[:1], [transfer.DIRECT_PROBE_TIMEOUT])
 
         # If every mirror serves corrupt bytes, SHA-256 check strictly rejects and leaves no destination file.
         dest2 = self.dir / 'corrupt-all.tar.zst'
@@ -783,6 +783,309 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
                               transfer.Progress(None, 'download', len(self.content)))
         self.assertEqual(len(net_calls), 1)
         self.assertEqual((cache / name).read_bytes(), self.content)
+
+    def test_host_ram_shared_and_esp_caches_hit_and_fallback_cleanly_on_corruption(self):
+        host_cache = self.dir / 'host_cache'
+        partlabels = self.dir / 'partlabels'
+        proc_mounts = self.dir / 'proc_mounts'
+        shared_store = self.dir / 'shared_fs'
+        esp_store = self.dir / 'esp_fs'
+        partlabels.mkdir()
+        (shared_store / 'piano-cache').mkdir(parents=True)
+        (esp_store / 'EFI/UniXNU/Cache').mkdir(parents=True)
+        (partlabels / 'shared_data').write_bytes(b'')
+        (partlabels / 'esp').write_bytes(b'')
+        proc_mounts.write_text('')
+
+        self.assertFalse(transfer.host_cache_present(host_cache))
+        host_cache.mkdir()
+        self.assertFalse(transfer.host_cache_present(host_cache))
+        (host_cache / 'CACHE-READY').write_text('ok\n')
+        self.assertTrue(transfer.host_cache_present(host_cache))
+
+        # 1) Content-addressed UEFI module in /run/piano/cache/uefi/<sha256> resolves by digest with zero network calls.
+        uefi_bytes = b'pinned-uefi-ffs-module-' * 64
+        uefi_sha = hashlib.sha256(uefi_bytes).hexdigest()
+        (host_cache / 'uefi').mkdir()
+        (host_cache / 'uefi' / uefi_sha).write_bytes(uefi_bytes)
+        out_uefi = self.dir / 'fetched_uefi.ffs'
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=host_cache, PARTLABEL_DIR=partlabels,
+                                 PROC_MOUNTS=proc_mounts, USB_SYSFS=self.dir / 'no_usb'), \
+                mock.patch.object(urllib.request, 'urlopen', side_effect=AssertionError('network should not be called')):
+            got = transfer.get('https://raw.githubusercontent.com/org/repo/commit/QcomPkg/Drivers/TestDxe.efi',
+                               out_uefi, transfer.Progress(None, 'download', len(uefi_bytes)), uefi_sha)
+        self.assertEqual(got.read_bytes(), uefi_bytes)
+
+        # 2) Shared piano-cache/ and ESP EFI/UniXNU/Cache/ mount read-only ephemerally, verify SHA-256, and unmount cleanly.
+        shared_name = 'piano-prebuilt-kexts.tar.zst'
+        esp_name = 'piano-prebuilt-userland.tar.zst'
+        esp_bytes = b'verified-esp-userland-' * 512
+        esp_sha = hashlib.sha256(esp_bytes).hexdigest()
+        (shared_store / 'piano-cache' / shared_name).write_bytes(self.content)
+        (esp_store / 'EFI/UniXNU/Cache' / esp_name).write_bytes(esp_bytes)
+
+        mounts, unmounts = [], []
+
+        def fake_internal_mount(cmd, **kwargs):
+            if cmd[0] == 'mount':
+                self.assertIn('ro', cmd)
+                dev, target = cmd[-2], Path(cmd[-1])
+                mounts.append(Path(dev).name)
+                src = shared_store if Path(dev).name == 'shared_data' else esp_store
+                for child in src.iterdir():
+                    (target / child.name).symlink_to(child)
+                return types.SimpleNamespace(returncode=0)
+            if cmd[0] == 'umount':
+                target = Path(cmd[1])
+                unmounts.append(target.name)
+                for child in list(target.iterdir()):
+                    child.unlink()
+                return types.SimpleNamespace(returncode=0)
+            raise AssertionError(f'unexpected subprocess {cmd}')
+
+        sums = self.dir / 'sums_internal'
+        sums.write_text(f'{self.sha256}  {shared_name}\n{esp_sha}  {esp_name}\n')
+        dest_dir = self.dir / 'dest_internal'
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=self.dir / 'empty_host',
+                                 SHARED_MOUNT_DIR=self.dir / 'no_shared_live',
+                                 ESP_MOUNT_DIR=self.dir / 'no_esp_live',
+                                 PARTLABEL_DIR=partlabels, PROC_MOUNTS=proc_mounts,
+                                 USB_SYSFS=self.dir / 'no_usb'), \
+                mock.patch.object(transfer.subprocess, 'run', fake_internal_mount), \
+                mock.patch.object(urllib.request, 'urlopen', side_effect=AssertionError('network should not be called')):
+            transfer.prebuilt('https://github.com/org/repo/releases/download/v1.2.0', sums, dest_dir,
+                              [shared_name, esp_name],
+                              transfer.Progress(None, 'download', len(self.content) + len(esp_bytes)))
+        self.assertEqual((dest_dir / shared_name).read_bytes(), self.content)
+        self.assertEqual((dest_dir / esp_name).read_bytes(), esp_bytes)
+        self.assertEqual(len(mounts), len(unmounts))
+
+        # 3) Cached Apple IPSW member + cached WKMS FCS key hit offline, and corrupt cached files fall back cleanly to network.
+        apple_bytes = b'apple-kernelcache-payload-' * 1024
+        apple_member = {
+            'component': 'KernelCache',
+            'file': 'kernelcache.release.mac17g',
+            'path': 'kernelcache.release.mac17g',
+            'bytes': len(apple_bytes),
+            'compressed': len(apple_bytes),
+            'crc32': f'{zlib.crc32(apple_bytes):08x}',
+            'sha256': hashlib.sha256(apple_bytes).hexdigest(),
+        }
+        apple_cache_file = host_cache / 'apple/26C91' / apple_member['file']
+        apple_cache_file.parent.mkdir(parents=True)
+        apple_cache_file.write_bytes(apple_bytes)
+        prog = transfer.Progress(None, 'download', len(apple_bytes))
+        apple_out = self.dir / 'apple_out'
+        apple_out.mkdir()
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=host_cache, PARTLABEL_DIR=self.dir / 'no_parts',
+                                 USB_SYSFS=self.dir / 'no_usb'), \
+                mock.patch.object(transfer, '_fetch_inputs', side_effect=AssertionError('should not invoke HTTP fetch-inputs')):
+            res = transfer.download_member({'url': 'https://updates.cdn-apple.com/test.ipsw', 'build': '26C91'},
+                                           apple_member, apple_out, prog)
+        self.assertEqual(res.read_bytes(), apple_bytes)
+        self.assertEqual(prog.done, len(apple_bytes))
+
+        # Corrupt 1 byte in cached Apple member -> cached_apple_member rolls back progress and returns None for clean fallback.
+        res.unlink()
+        apple_cache_file.write_bytes(b'X' + apple_bytes[1:])
+        prog_bad = transfer.Progress(None, 'download', len(apple_bytes))
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=host_cache, PARTLABEL_DIR=self.dir / 'no_parts',
+                                 USB_SYSFS=self.dir / 'no_usb'):
+            miss = transfer.cached_apple_member('26C91', apple_member, apple_out / apple_member['file'], prog_bad)
+        self.assertIsNone(miss)
+        self.assertEqual(prog_bad.done, 0)
+        self.assertFalse((apple_out / (apple_member['file'] + '.cache.part')).exists())
+
+        # Cached WKMS .fcs.pem key hits offline; corrupt .fcs.pem falls back cleanly to network apple_aea.fcs_key_pem.
+        aea_member = {'component': 'OS', 'file': '090-12345.dmg.aea', 'source': '26C91'}
+        key_file = host_cache / 'apple/26C91/keys/090-12345.dmg.aea.fcs.pem'
+        key_file.parent.mkdir(parents=True)
+        key_file.write_bytes(b'VALID-PEM')
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=host_cache, PARTLABEL_DIR=self.dir / 'no_parts',
+                                 USB_SYSFS=self.dir / 'no_usb'), \
+                mock.patch.object(apple_aea, 'archive_key',
+                                  side_effect=lambda vals, pem: b'RAW-KEY' if pem == b'VALID-PEM' else (_ for _ in ()).throw(ValueError('bad pem'))):
+            self.assertEqual(transfer.cached_fcs_key(aea_member, FCS_METADATA, build='26C91'), b'RAW-KEY')
+            key_file.write_bytes(b'CORRUPT-PEM')
+            self.assertIsNone(transfer.cached_fcs_key(aea_member, FCS_METADATA, build='26C91'))
+
+    def test_assembly_offline_ready_verifies_modes_and_excludes_formatted_partitions_on_clean_install(self):
+        import assembly
+        import macos_release
+        import subprocess as sp
+        import tarfile
+
+        shared_live = self.dir / 'shared_mount'
+        shared_cache = shared_live / 'piano-cache'
+        host_cache = self.dir / 'ram_cache'
+        shared_cache.mkdir(parents=True)
+        host_cache.mkdir(parents=True)
+
+        uefi_blob = b'remote-uefi-driver-binary'
+        uefi_sha = hashlib.sha256(uefi_blob).hexdigest()
+        recipe = {
+            'sources': {
+                'piano-uefi': 'https://raw.githubusercontent.com/org/piano-uefi/0123456789abcdef',
+                'stock': 'tablet://stock',
+            },
+            'files': [
+                {'source': 'piano-uefi', 'path': 'Drivers/Test.ffs', 'sha256': uefi_sha, 'bytes': len(uefi_blob)},
+                {'source': 'stock', 'path': 'abl.elf', 'sha256': 'a' * 64, 'bytes': 16},
+            ],
+        }
+        setup_tar = io.BytesIO()
+        recipe_bytes = json.dumps(recipe).encode('utf-8')
+        with tarfile.open(fileobj=setup_tar, mode='w') as tar:
+            ti = tarfile.TarInfo('setup/uefi.recipe.json')
+            ti.size = len(recipe_bytes)
+            tar.addfile(ti, io.BytesIO(recipe_bytes))
+        setup_zst = sp.check_output(['zstd', '-1', '-q', '-c'], input=setup_tar.getvalue())
+        kernel_zst = b'kernel-archive-zst'
+        kexts_zst = b'kexts-archive-zst'
+        userland_zst = b'userland-archive-zst'
+        installer_img = b'ANDROID!installer-v2'
+
+        files = {
+            'piano-prebuilt-kernel.tar.zst': kernel_zst,
+            'piano-prebuilt-kexts.tar.zst': kexts_zst,
+            'piano-prebuilt-setup.tar.zst': setup_zst,
+            'piano-prebuilt-userland.tar.zst': userland_zst,
+            'installer.img': installer_img,
+        }
+        sums_path = self.dir / 'prebuilt.sha256'
+        sums_path.write_text(''.join(f'{hashlib.sha256(v).hexdigest()}  {k}\n' for k, v in files.items()))
+
+        for k, v in files.items():
+            if k != 'installer.img':
+                (shared_cache / k).write_bytes(v)
+        (shared_cache / 'uefi').mkdir()
+        (shared_cache / 'uefi' / uefi_sha).write_bytes(uefi_blob)
+
+        build = macos_release.build()
+        _, real_members = transfer.apple_members(build)
+        fake_members = {}
+        for comp, m in real_members.items():
+            payload = f'apple-{comp}-payload'.encode('utf-8')
+            fake_members[comp] = {**m, 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest(), '_data': payload}
+
+        (shared_cache / 'apple' / build).mkdir(parents=True)
+        (shared_cache / 'apple' / build / fake_members['KernelCache']['file']).write_bytes(fake_members['KernelCache']['_data'])
+
+        with mock.patch.multiple(transfer, HOST_CACHE_DIR=host_cache, SHARED_MOUNT_DIR=shared_live,
+                                 ESP_MOUNT_DIR=self.dir / 'no_esp', PARTLABEL_DIR=self.dir / 'no_parts',
+                                 USB_SYSFS=self.dir / 'no_usb'), \
+                mock.patch.object(transfer, 'apple_members', return_value=({'build': build}, fake_members)), \
+                mock.patch.object(apple_aea, 'metadata', return_value=(0, 0, FCS_METADATA)), \
+                mock.patch.object(apple_aea, 'archive_key',
+                                  side_effect=lambda vals, pem: b'RAW-KEY' if pem == b'PEM' else (_ for _ in ()).throw(ValueError('bad pem'))):
+            # 1) Normal update with ESP env already present -> 100% offline ready!
+            self.assertTrue(assembly.offline_ready('update', esp_has_env=True, adopted_system=False, change=False, sums=sums_path))
+            # 2) If ESP lacks matching installer env and installer.img is not cached yet -> False; once cached -> True.
+            self.assertFalse(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
+            (shared_cache / 'installer.img').write_bytes(installer_img)
+            self.assertTrue(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
+            # 3) Adopted system requires the 3 TrustCaches too.
+            self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, change=False, sums=sums_path))
+            for tc in assembly.TRUST_CACHES:
+                (shared_cache / 'apple' / build / fake_members[tc]['file']).write_bytes(fake_members[tc]['_data'])
+            self.assertTrue(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, change=False, sums=sums_path))
+            # 4) Corrupting 1 byte in a cached archive causes offline_ready to return False (triggers Wi-Fi fallback).
+            (shared_cache / 'piano-prebuilt-kernel.tar.zst').write_bytes(b'corrupted')
+            self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=False, change=False, sums=sums_path))
+            (shared_cache / 'piano-prebuilt-kernel.tar.zst').write_bytes(kernel_zst)
+
+            # 5) Clean install formats ESP and Shared during partition, so Shared cache alone MUST NOT count as offline_ready!
+            for comp, m in fake_members.items():
+                (shared_cache / 'apple' / build / m['file']).write_bytes(m['_data'])
+                if comp == 'OS' or m.get('plain'):
+                    kdir = shared_cache / 'apple' / build / 'keys'
+                    kdir.mkdir(exist_ok=True)
+                    (kdir / (m['file'] + '.fcs.pem')).write_bytes(b'PEM')
+            self.assertFalse(assembly.offline_ready('install', esp_has_env=True, sums=sums_path))
+
+            # Once placed in HOST_CACHE_DIR (or external USB), clean install IS offline_ready!
+            for k, v in files.items():
+                (host_cache / k).write_bytes(v)
+            (host_cache / 'uefi').mkdir()
+            (host_cache / 'uefi' / uefi_sha).write_bytes(uefi_blob)
+            (host_cache / 'apple' / build / 'keys').mkdir(parents=True)
+            for comp, m in fake_members.items():
+                (host_cache / 'apple' / build / m['file']).write_bytes(m['_data'])
+                if comp == 'OS' or m.get('plain'):
+                    (host_cache / 'apple' / build / 'keys' / (m['file'] + '.fcs.pem')).write_bytes(b'PEM')
+            self.assertTrue(assembly.offline_ready('install', esp_has_env=False, sums=sums_path))
+            # Corrupting the WKMS .fcs.pem key causes offline_ready('install') to return False for Wi-Fi fallback.
+            (host_cache / 'apple' / build / 'keys' / (fake_members['OS']['file'] + '.fcs.pem')).write_bytes(b'BAD-PEM')
+            self.assertFalse(assembly.offline_ready('install', esp_has_env=False, sums=sums_path))
+
+    def test_zero_proxy_mirror_release_discovery_and_fatal_check_stops_mirror_loop(self):
+        import network
+        sums_body = (
+            f"{'a' * 64}  prebuilt-manifest.json\n"
+            f"{'b' * 64}  installer.img\n"
+        )
+
+        class _FakeResp:
+            def __init__(self, payload, headers=None, url=''):
+                self._payload = payload.encode('utf-8')
+                self.headers = headers or {}
+                self._url = url
+                self.status = 200
+
+            def read(self, *_):
+                return self._payload
+
+            def geturl(self):
+                return self._url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        called_urls = []
+
+        def fake_open(req, timeout=10):
+            url = req.full_url if hasattr(req, 'full_url') else str(req)
+            called_urls.append((url, timeout))
+            if 'api.github.com' in url or not any(url.startswith(m) for m in transfer.GITHUB_MIRRORS):
+                raise urllib.error.URLError('direct GitHub blocked without proxy')
+            if url.endswith('/main/VERSION'):
+                return _FakeResp('1.2.0\n', url=url)
+            if url.endswith('/v1.2.0/PREBUILT-SHA256SUMS'):
+                return _FakeResp(sums_body, url=url)
+            raise urllib.error.URLError(f'unexpected {url}')
+
+        with mock.patch.dict(os.environ, {k: '' for k in transfer.PROXY_ENVS}, clear=False), \
+                mock.patch.object(urllib.request, 'urlopen', side_effect=fake_open):
+            rel = network.latest_release()
+        self.assertEqual(rel['version'], '1.2.0')
+        self.assertIn('/v1.2.0/installer.img', rel['image_url'])
+        # Direct api.github.com probe used fast 5s timeout without proxy!
+        self.assertEqual(called_urls[0][1], network.DIRECT_API_TIMEOUT)
+
+        # Fatal check error (e.g. SHA-256 matched or self-image environment mismatch) stops immediately after 1 download
+        # instead of re-downloading 96 MiB across all 3 mirrors!
+        dl_calls = []
+
+        def fake_stream(candidate, destination, part, progress, told, fast_probe, bypass_proxy=False):
+            dl_calls.append(candidate)
+            part.write_bytes(b'96mib-image')
+            return len(b'96mib-image')
+
+        def fatal_check(part):
+            err = RuntimeError('downloaded installer.img: initramfs.img differs from the running environment')
+            err.fatal_download = True
+            raise err
+        fatal_check.verified = True
+
+        with mock.patch.object(transfer, '_download_stream', side_effect=fake_stream), \
+                mock.patch.object(transfer, 'local_cached_file', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'differs from the running environment'):
+                transfer.download('https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.0.0/installer.img',
+                                  self.dir / 'installer.img', transfer.Progress(None, 'download', 11), fatal_check)
+        self.assertEqual(len(dl_calls), 1, 'fatal check failure must not re-download across mirrors')
 
 
 if __name__ == '__main__':

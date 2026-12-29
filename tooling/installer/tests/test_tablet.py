@@ -64,9 +64,13 @@ class Transactions(Case):
         self.assertNotIn(tablet.STATE, esp)
         self.assertFalse([name for name in esp if name.endswith('.NEW') or name.startswith(tablet.SAVED)])
         self.assertIn(menu['maint-linux']['path'].removeprefix('Installer/').split('/')[0], ' '.join(esp))
-        shared = json.loads(t.files('shared_data')['piano-update/state.json'])
-        self.assertEqual(shared['default']['version'], folder.rsplit('/v-', 1)[1])
-        self.assertIn('piano-version=' + shared['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
+        esp_update = json.loads(esp[tablet.ESP_UPDATES + '/state.json'])
+        self.assertEqual(esp_update['default']['version'], folder.rsplit('/v-', 1)[1])
+        self.assertIn('piano-version=' + esp_update['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
+        self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')])
+        if 'shared_data' in t.parts:
+            shared = json.loads(t.files('shared_data')['piano-update/state.json'])
+            self.assertEqual(shared['default']['version'], esp_update['default']['version'])
         return esp
 
     def cuts(self, prepare, run, check, every=1):
@@ -312,13 +316,12 @@ class Transactions(Case):
             self.assertNotIn('macos-rollback', menu_config.parse(esp[tablet.MENU].decode()))
             self.assertFalse([name for name in esp if name.startswith(t.before + '/')])
             self.assertEqual((t.data('userdata').read_bytes(), esp[identity.FILE]), (b'photos', t.identity))
-            shared = t.files('shared_data')
-            state = json.loads(shared['piano-update/state.json'])
-            place = f'piano-update/{state["default"]["version"]}/'
+            state = json.loads(esp[tablet.ESP_UPDATES + '/state.json'])
+            place = f'{tablet.ESP_UPDATES}/{state["default"]["version"]}/'
             self.assertIsNone(state['rollback'])
-            self.assertEqual({name.split('/')[1] for name in shared if name.startswith('piano-update/') and name.count('/') > 1},
+            self.assertEqual({name.split('/')[3] for name in esp if name.startswith(tablet.ESP_UPDATES + '/') and name.count('/') > 3},
                              {state['default']['version']})
-            self.assertEqual((shared[place + 'apply-update.sh'], shared[place + 'userland-update.tar']), (b'apply 0.3.0', b'programs 0.3.0'))
+            self.assertEqual((esp[place + 'apply-update.sh'], esp[place + 'userland-update.tar']), (b'apply 0.3.0', b'programs 0.3.0'))
             self.assertIn(tablet.hashlib.sha256(b'apply 0.3.0').hexdigest(), esp[tablet.MENU].decode() + str(esp))
             # The programs of the version before are trusted until macOS has installed the new ones.
             folder = menu_config.macos_folder(esp[tablet.MENU].decode())
@@ -727,6 +730,73 @@ class Transactions(Case):
         self.assertTrue(t5b.boot().startswith(b'standalone uefi0.3.0 '))
         self.app(t5b, 'reinstall-macos').run()
         self.assertTrue(t5b.boot().startswith(b'standalone uefi0.2.0 '))
+
+    def test_shared_partition_policy_smart_defaults_and_non_destructive_merge(self):
+        # 1) Fresh v1.2.0 tablet with NO shared_data: update NEVER creates shared_data and stages via hidden ESP!
+        t_clean = self.installed('android-macos')
+        self.assertNotIn('shared_data', t_clean.parts)
+        self.app(t_clean, 'update', release=Release(t_clean, **NEW)).run()
+        self.assertNotIn('shared_data', t_clean.parts)
+        self.check(t_clean, 'android-macos', version='0.3.0')
+
+        # 2) Retail v1.0.0 4 GiB empty shared_data (only system piano-update / .Spotlight-V100):
+        #    defaults to keep_shared=False -> deleted & merged into macos_data (first LBA & GUID invariant!).
+        t_retail = self.tablet()
+        self.app(t_retail, 'install', 'android-macos', sizes={'shared': 4}).run()
+        self.assertIn('shared_data', t_retail.parts)
+        (t_retail.data('shared_data') / '.Spotlight-V100').mkdir(exist_ok=True)
+        (t_retail.data('shared_data') / '.DS_Store').write_bytes(b'ds')
+        macos_before = dict(t_retail.parts['macos_data'])
+        shared_before = dict(t_retail.parts['shared_data'])
+        probe_retail = self.app(t_retail, 'update', release=Release(t_retail, **NEW))
+        probe_retail.connect()
+        pol_retail = probe_retail.inspect_shared_policy('update')
+        self.assertTrue(pol_retail['can_merge'])
+        self.assertFalse(pol_retail['default_keep'])
+        probe_retail.cleanup()
+
+        self.app(t_retail, 'update', release=Release(t_retail, **NEW)).run()
+        self.assertNotIn('shared_data', t_retail.parts)
+        macos_after = t_retail.parts['macos_data']
+        self.assertEqual((macos_after['number'], macos_after['first'], macos_after['guid']),
+                         (macos_before['number'], macos_before['first'], macos_before['guid']))
+        self.assertEqual(macos_after['last'], shared_before['last'])
+        # Verify one-boot v1.0 -> v1.2 Shared label bridge ran fatlabel on ESP and mirrored piano-update onto ESP!
+        self.assertTrue(any(entry[0] == 'fatlabel' and entry[1][-1] == 'Shared' for entry in t_retail.log))
+        self.assertIn('piano-update/state.json', t_retail.files())
+
+        # 3) 4 GiB shared_data WITH a user file (notes.txt):
+        #    a) Smart default is keep_shared=True -> GPT & shared_data 100% untouched!
+        t_user = self.tablet()
+        self.app(t_user, 'install', 'macos', sizes={'shared': 4}).run()
+        (t_user.data('shared_data') / 'notes.txt').write_text('owner note\n')
+        gpt_before = dict(t_user.parts)
+        self.app(t_user, 'update', release=Release(t_user, **NEW)).run()
+        self.assertIn('shared_data', t_user.parts)
+        self.assertEqual(t_user.parts, gpt_before)
+        self.assertEqual((t_user.data('shared_data') / 'notes.txt').read_text(), 'owner note\n')
+        #    b) Explicit keep_shared=False archives <= 256 MiB user files into ESP/EFI/UniXNU/Update/shared-migrated.tar and merges!
+        self.app(t_user, 'update', release=Release(t_user, **NEW), keep_shared=False).run()
+        self.assertNotIn('shared_data', t_user.parts)
+        self.assertIn('EFI/UniXNU/Update/shared-migrated.tar', t_user.files())
+
+        # 4) Special large Shared layout (> 8 GiB, e.g. 32 GiB custom Shared alongside Ubuntu + macOS):
+        #    defaults to keep_shared=True -> GPT untouched; explicit keep_shared=False merges into linux_rootfs & runs resize2fs!
+        t_large = self.tablet()
+        self.app(t_large, 'install', 'android-linux-macos', sizes={'shared': 32}).run()
+        linux_store = t_large.data('linux_rootfs')
+        linux_store.unlink()
+        linux_store.mkdir()
+        (linux_store / '.kind').write_text('ext4')
+        large_gpt = dict(t_large.parts)
+        self.app(t_large, 'update', release=Release(t_large, **NEW)).run()
+        self.assertIn('shared_data', t_large.parts)
+        self.assertEqual(t_large.parts, large_gpt)
+
+        self.app(t_large, 'update', release=Release(t_large, **NEW), keep_shared=False).run()
+        self.assertNotIn('shared_data', t_large.parts)
+        self.assertEqual(t_large.parts['linux_rootfs']['last'], large_gpt['shared_data']['last'])
+        self.assertTrue(any(entry[0] == 'resize2fs' for entry in t_large.log))
 
 
 if __name__ == '__main__':

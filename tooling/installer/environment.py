@@ -8,6 +8,7 @@
 place ("update-installer"). environment.Environment is a base of the installer on the tablet (tablet.TabletInstaller), which has the
 disk (esp, put, put_bytes, path, channel, fb), the battery check, the events and the transfers (assembly: transfer.py's names)."""
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -19,6 +20,7 @@ from transfer import digest
 
 DIR = 'EFI/UniXNU/Installer'
 KEEP = (DIR + '/backup', DIR + '/work')   # beside the environments: the backup of the original system, a stopped installation's work
+AUTO_UPDATE = DIR + '/work/auto-update.json'
 MENU = 'EFI/UniXNU/unixnu.toml'
 # The installer environment the boot menu entry starts, in a directory of its own (env_directory).
 ENV = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
@@ -67,9 +69,40 @@ def set_installer(text, directory, cmdline):
     return updated
 
 
+def _cpio_extract(data, wanted_names):
+    """Extract {name: bytes} for WANTED_NAMES from a newc cpio archive (optionally LZMA/XZ-compressed), or None if not cpio."""
+    raw = data
+    if raw[:6] == b'\xfd7zXZ\x00' or raw[:3] == b']\x00\x00':
+        try:
+            raw = lzma.decompress(raw)
+        except lzma.LZMAError:
+            return None
+    if raw[:6] != b'070701':
+        return None
+    found = {}
+    at = 0
+    while at + 110 <= len(raw) and raw[at:at + 6] == b'070701':
+        try:
+            fields = [int(raw[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+        except ValueError:
+            return None
+        mode, size, namesize = fields[1], fields[6], fields[11]
+        name = raw[at + 110:at + 110 + namesize - 1].decode('utf-8', 'replace')
+        start = (at + 110 + namesize + 3) & ~3
+        if name == 'TRAILER!!!':
+            break
+        if (mode & 0o170000) == 0o100000 and name in wanted_names:
+            found[name] = raw[start:start + size]
+            if len(found) == len(wanted_names):
+                break
+        at = (start + size + 3) & ~3
+    return found
+
+
 class Environment:
     env_bytes = 0   # what fetch_env downloaded, for the step's count
     environment = None   # (directory, command line) of the environment the menu starts, for write_menu()
+    auto_continue = None   # one-shot handoff record written to AUTO_UPDATE for unattended continuation after update_installer
 
     def own_env(self):
         own = json.loads(self.path('/etc/piano-installer.json').read_text())
@@ -101,8 +134,14 @@ class Environment:
 
         def check(part):
             if sha256:
-                need(digest(part) == sha256, f'{url}: SHA-256 {digest(part)}, expected {sha256}')
-            self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
+                found_sha = digest(part)
+                need(found_sha == sha256, f'{url}: SHA-256 {found_sha}, expected {sha256}')
+            try:
+                self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
+            except (ValueError, RuntimeError) as err:
+                if sha256 or 'differs from the running environment' in str(err):
+                    err.fatal_download = True
+                raise
         check.verified = True
         check.sha256 = sha256
         size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
@@ -150,21 +189,42 @@ class Environment:
                 shutil.rmtree(path)
 
     def update_installer(self):
-        """Another release's installer environment in the place of this one, and the next start in the boot menu. The one-time
-        requests name the systems and the menu, not an entry of the menu."""
+        """Another release's installer environment in the place of this one, re-arming once-maintenance so the next start
+        re-enters the updated installer environment directly instead of dropping back into the old OS."""
         self.events.step('check')
         self.events.status('power')
         self.check_power()
         self.events.step('download')
         module, release, sums = self.assembly(), self.target_release, self.work / 'PREBUILT-SHA256SUMS'
         progress = module['Progress'](self.events.transferred, 'download', 0)
-        module['download'](release['sums_url'], sums, progress, lambda part: None)
-        sha256 = module['parse_sha256sums'](sums.read_text()).get('installer.img')
+
+        def check_sums(part):
+            parsed = module['parse_sha256sums'](Path(part).read_text(encoding='utf-8', errors='replace'))
+            need('installer.img' in parsed, 'PREBUILT-SHA256SUMS lists no installer.img')
+        check_sums.verified = True
+
+        module['download'](release['sums_url'], sums, progress, check_sums)
+        parsed_sums = module['parse_sha256sums'](sums.read_text())
+        sha256 = parsed_sums.get('installer.img')
         need(sha256, 'PREBUILT-SHA256SUMS lists no installer.img')
         with self.esp(write=True) as root:
             self.download_env(root, release['version'], release['image_url'], sha256)
+            initrd_file = self.work / 'installer-env/initramfs.img'
+            if initrd_file.is_file():
+                extracted = _cpio_extract(initrd_file.read_bytes(), {'etc/piano-installer.json', 'opt/piano/prebuilt.sha256'})
+                if extracted is not None:
+                    meta = json.loads(extracted.get('etc/piano-installer.json', b'{}').decode('utf-8', 'replace'))
+                    need(meta.get('version') == release['version'],
+                         f"Downloaded installer.img version {meta.get('version')!r} does not match {release['version']!r}")
+                    if 'opt/piano/prebuilt.sha256' in extracted:
+                        inner = module['parse_sha256sums'](extracted['opt/piano/prebuilt.sha256'].decode('utf-8', 'replace'))
+                        outer = {k: v for k, v in parsed_sums.items() if k != 'installer.img'}
+                        need(inner == outer, 'Downloaded installer.img prebuilt.sha256 differs from PREBUILT-SHA256SUMS')
+            if self.auto_continue:
+                self.put_bytes(root, AUTO_UPDATE, json.dumps(self.auto_continue, indent=2).encode() + b'\n')
+                self.channel.run('sync')
             self.events.status('finish')
-        self.channel.run('installer-device set-next-boot menu')
+        self.channel.run('installer-device set-next-boot maintenance')
         print(f'Installer environment updated to {release["version"]}.', flush=True)
 
     def transferred(self, name, done, total):

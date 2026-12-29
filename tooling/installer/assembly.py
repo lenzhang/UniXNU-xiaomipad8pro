@@ -110,31 +110,118 @@ class _LockedProgress:
             return self.progress.add(count)
 
 
+def _recipe_rows_from_stream(stream):
+    recipe = None
+    has_image = False
+    with tarfile.open(fileobj=stream, mode='r|') as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            if member.name == f'setup/{release_files.UEFI}':
+                has_image = True
+            elif member.name == f'setup/{release_files.RECIPE[0]}':
+                recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
+    if has_image or not recipe:
+        return []
+    return [row for row in release_files.recipe_rows(recipe) if not row[0].startswith('tablet://stock/')]
+
+
 def setup_recipe_rows(cache):
     """Remote [(url, sha256, bytes)] rows of the setup archive's UEFI recipe in CACHE, or [] when uefi.img is prebuilt."""
     archive = Path(cache) / tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']['setup']
     if not archive.is_file():
         return []
-    recipe = None
-    has_image = False
     proc = subprocess.Popen(['zstd', '-d', '-q', '-c', str(archive)], stdout=subprocess.PIPE)
     try:
-        with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
-            for member in tar:
-                if not member.isfile():
-                    continue
-                if member.name == f'setup/{release_files.UEFI}':
-                    has_image = True
-                elif member.name == f'setup/{release_files.RECIPE[0]}':
-                    recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
+        rows = _recipe_rows_from_stream(proc.stdout)
     finally:
         proc.stdout.close()
         rc = proc.wait()
     if rc != 0:
         raise RuntimeError(f'{archive.name}: zstd exited with {rc}')
-    if has_image or not recipe:
-        return []
-    return [row for row in release_files.recipe_rows(recipe) if not row[0].startswith('tablet://stock/')]
+    return rows
+
+
+def setup_recipe_rows_from_bytes(data):
+    """Remote [(url, sha256, bytes)] rows from raw .tar.zst bytes DATA of the setup archive."""
+    proc = subprocess.Popen(['zstd', '-d', '-q', '-c'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def feed():
+        try:
+            proc.stdin.write(data)
+        except BrokenPipeError:
+            pass
+        finally:
+            proc.stdin.close()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        rows = _recipe_rows_from_stream(proc.stdout)
+    finally:
+        proc.stdout.close()
+        writer.join(5)
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f'setup archive: zstd exited with {rc}')
+    return rows
+
+
+def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS):
+    """True when 100% of files required by MODE are already present and SHA-256-verified in local caches that survive
+    any partition step of MODE, allowing Maintenance Linux to skip Wi-Fi setup completely."""
+    if mode == 'restore-android':
+        return True
+    if mode not in ('update', 'reinstall-macos', 'install'):
+        return False
+    # Clean install formats ESP and Shared during the partition step before downloads run, so only RAM / external USB count.
+    include_internal = mode != 'install'
+    sums_path = Path(sums)
+    if not sums_path.is_file():
+        return False
+    try:
+        want = transfer.parse_sha256sums(sums_path.read_text())
+    except OSError:
+        return False
+    if not (include_internal and esp_has_env):
+        if not transfer.find_cached_file('installer.img', sha256=want.get('installer.img'), include_internal=include_internal):
+            return False
+    archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
+    setup_data = None
+    for role in ROLES:
+        name = archives[role]
+        expected_sha = want.get(name)
+        if not expected_sha:
+            return False
+        if role == 'setup':
+            setup_data = transfer.read_cached_bytes(name, expected_sha, include_internal=include_internal)
+            if setup_data is None:
+                return False
+        elif not transfer.find_cached_file(name, sha256=expected_sha, include_internal=include_internal):
+            return False
+    try:
+        remote_uefi = setup_recipe_rows_from_bytes(setup_data)
+    except (OSError, RuntimeError, tarfile.TarError, ValueError):
+        return False
+    unique_uefi = {}
+    for row in remote_uefi:
+        unique_uefi.setdefault(row[1], row)
+    for url, uefi_sha, uefi_size in unique_uefi.values():
+        filename = Path(str(url).split('?', 1)[0]).name
+        if not transfer.find_cached_file(filename, sha256=uefi_sha, size=uefi_size, include_internal=include_internal):
+            return False
+    build = macos_release.build()
+    _, members = transfer.apple_members(build)
+    if mode == 'update' and not change:
+        needed = ('KernelCache', *(TRUST_CACHES if adopted_system else ()))
+    else:
+        needed = transfer.ASSEMBLY
+    for comp in needed:
+        member = members[comp]
+        require_key = comp == 'OS' or bool(member.get('plain'))
+        if not transfer.has_cached_apple_member(build, member, require_key=require_key, include_internal=include_internal):
+            return False
+    return True
 
 
 def prefetch_uefi(release, cache, progress=None):
@@ -168,7 +255,7 @@ def published(release, cache, rows, progress=None):
         if not row[0].startswith(tablet_prefix):
             unique_remote.setdefault(row[1], row)
     base_progress = progress if progress is not None else Progress(
-        release.progress, 'download', sum(size for *_, size in unique_remote.values()))
+        getattr(release, 'progress', None), 'download', sum(size for *_, size in unique_remote.values()))
     track = _LockedProgress(base_progress)
 
     def fetch_remote(row):
