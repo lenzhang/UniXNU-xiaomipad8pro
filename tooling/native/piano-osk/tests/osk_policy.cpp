@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <vector>
 
 // The donor's #669 pen advertises Generic Desktop / Keyboard, with five slots for F21 alone.
 constexpr uint8_t kPen[] = {0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70,
@@ -33,6 +34,19 @@ static void testLetters() {
     assert(!types({0xfe, 3}));
     assert(!types({0xfe, 6, 1, 0x05, 7, 0x09, 4, 0x81, 2}));  // opaque payload
     assert(types({0xfe, 1, 1, 0xff, 0x05, 7, 0x09, 4, 0x81, 2}));
+    // Logitech's M585 mouse (#831): keys 0 to 164 and no light. With lights it is a keyboard that has a touchpad.
+    std::vector<uint8_t> m585 = {
+        5, 1, 9, 6, 0xa1, 1, 0x85, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1,
+        0x95, 8, 0x81, 2, 0x95, 6, 0x75, 8, 0x15, 0, 0x26, 0xa4, 0, 5, 7, 0x19, 0, 0x2a, 0xa4, 0,
+        0x81, 0, 0xc0, 5, 1, 9, 2, 0xa1, 1, 0x85, 2, 9, 1, 0xa1, 0, 0x95, 0x10, 0x75, 1, 0x15,
+        0, 0x25, 1, 5, 9, 0x19, 1, 0x29, 0x10, 0x81, 2, 5, 1, 0x16, 1, 0xf8, 0x26, 0xff, 7, 0x75,
+        0x0c, 0x95, 2, 9, 0x30, 9, 0x31, 0x81, 6, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 9, 0x38, 0x81,
+        6, 0x95, 1, 5, 0x0c, 0x0a, 0x38, 2, 0x81, 6, 0xc0, 0xc0, 6, 0x43, 0xff, 0x0a, 2, 2, 0xa1, 1,
+        0x85, 0x11, 0x75, 8, 0x95, 0x13, 0x15, 0, 0x26, 0xff, 0, 9, 2, 0x81, 0, 9, 2, 0x91, 0, 0xc0};
+    assert(!osk_types_letters(m585.data(), m585.size()));
+    for (const uint8_t b : {0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2}) m585.push_back(b);
+    assert(osk_types_letters(m585.data(), m585.size()));
+    assert(!types({0x0b, 2, 0, 1, 0, 0xa1, 1, 0xc0, 0x05, 7, 0x09, 4, 0x81, 2, 0x05, 8, 0x91, 1}));
 }
 
 static void testDeviceClassification() {
@@ -54,16 +68,18 @@ constexpr OskTouch kStates[] = {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_
 
 static void testRules() {
     // Every row of the rules, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 8; ++bits) {
+    for (unsigned bits = 0; bits < 16; ++bits) {
         for (const OskTouch touch : kStates) {
-            const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4;
+            const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4, unknown = bits & 8;
             OskTarget want;
-            if (switchControl) want = {OSK_LEAVE, OSK_LEAVE};
+            if (switchControl || (unknown && !keyboard)) want = {OSK_LEAVE, OSK_LEAVE};
             else if (keyboard) want = {OSK_OFF, OSK_OFF};
             else if (loginOrLocked) want = {OSK_LEAVE, OSK_ON};
             else if (touch == OSK_TOUCH_FAILED) want = {OSK_ON, OSK_ON};
             else want = {OSK_ON, OSK_OFF};
-            const OskTarget target = osk_target({switchControl, keyboard, loginOrLocked, touch});
+            const OskFacts facts = {switchControl, keyboard, unknown, loginOrLocked, touch};
+            assert(osk_wants_touch_app(facts) == (!switchControl && !loginOrLocked));
+            const OskTarget target = osk_target(facts);
             assert(target.touch == want.touch && target.system == want.system);
         }
     }
@@ -82,7 +98,7 @@ static void testTouchLife() {
         touch = state;
         assert(osk_touch_step(&touch, OSK_ON) == OSK_NO_STEP && touch == state);
     }
-    // Beside a physical keyboard it ends, and is over with its process, not with its device.
+    // Locked beside a physical keyboard it ends, and is over with its process, not with its device.
     touch = OSK_TOUCH_THERE;
     assert(osk_touch_step(&touch, OSK_OFF) == OSK_STOP && touch == OSK_TOUCH_STOPPING);
     osk_touch_gone(&touch);
@@ -198,7 +214,7 @@ static void testFocus() {
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
     const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", 1, 6) && osk_types_letters(kPen, sizeof(kPen));
-    OskFacts now = {false, pen, false, OSK_TOUCH_THERE};
+    OskFacts now = {false, pen, false, false, OSK_TOUCH_THERE};
     assert(osk_target(now).touch == OSK_ON && osk_target(now).system == OSK_OFF);
     int field = 0, next = 0;
     TouchFocus f = {};

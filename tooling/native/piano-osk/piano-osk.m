@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano-osk decides which on-screen keyboard there is, by the rules of OskPolicy.h: none beside the cover's or an external keyboard,
+// piano-osk decides which on-screen keyboard there is, by the rules of OskPolicy.h: manual opening beside a physical keyboard,
 // else PianoTouchKeyboard, and the system's Accessibility Keyboard at the login window, on the lock screen and when
 // PianoTouchKeyboard does not start or dies. The system starts an input method when a text first has the focus, so the daemon starts
 // it. From onepluspad-2pro-macos 99d7077f, userland/osk/erhai-osk.m (NOTICE).
@@ -97,7 +97,7 @@ static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
 static io_service_t gCoverService = 0;
 static io_object_t gCoverInterest = 0;
-static bool gCoverAttached = false;
+static bool gCoverAttached = false, gCoverKnown = false;
 
 static io_iterator_t gHidMatchIter = 0;
 static io_iterator_t gHidTermIter = 0;
@@ -296,6 +296,7 @@ static void refreshCoverAttached(void) {
     bool attached = false;
     if (gCoverService && readBoolProperty(gCoverService, CFSTR(COVER_ATTACH_KEY), &attached)) {
         gCoverAttached = attached;
+        gCoverKnown = true;
     } else {
         gCoverAttached = false;
     }
@@ -305,6 +306,7 @@ static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gUa.switchControlEnabled && gUa.switchControlEnabled(),
         .keyboard = gCoverAttached || gExternalCount > 0,
+        .coverUnknown = !gCoverKnown,
         .loginOrLocked = gLocked || atLoginWindow(),
         .touchKeyboard = gTouchKeyboard,
     };
@@ -427,9 +429,13 @@ static void tryAgain(void) {
 
 static void reconcile(const char *trigger) {
     if (!gUa.ready || !gActive) return;
-    const enum OskState touch = osk_target(facts()).touch;
+    const OskFacts before = facts();
+    const enum OskState touch = osk_target(before).touch;
     if (touch != OSK_LEAVE) setTouchKeyboard(touch == OSK_ON);
-    switch (osk_touch_step(&gTouchKeyboard, touch)) {
+    // Preserve the retry on detach after a failed launch, without looping on launch errors.
+    const bool retryOnDetach = touch == OSK_OFF && gTouchKeyboard == OSK_TOUCH_FAILED;
+    const enum OskState app = osk_wants_touch_app(before) && !retryOnDetach ? OSK_ON : touch;
+    switch (osk_touch_step(&gTouchKeyboard, app)) {
         case OSK_START: startTouchKeyboard(); break;
         case OSK_STOP: stopTouchKeyboard(); break;
         case OSK_NO_STEP: break;
@@ -438,6 +444,18 @@ static void reconcile(const char *trigger) {
     gTries = kTries;
     gUnconfirmed = !fitSystemKeyboard(trigger);
     tryAgain();
+}
+
+static void startPolicy(void) {
+    reconcile("startup");
+    if (gCoverKnown) return;
+    // A missing driver or silent MCU must not leave the login window without a way to type.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (gCoverKnown) return;
+        refreshCoverAttached();
+        gCoverKnown = true;
+        reconcile("cover-timeout");
+    });
 }
 
 // universalaccessd clears the keyboard's switch about 8 s after the login window starts, or WindowServer does again, and does not
@@ -477,6 +495,7 @@ static void coverInterestCallback(void *ctx, io_service_t service, natural_t mes
         if (gCoverService) IOObjectRelease(gCoverService);
         gCoverInterest = 0;
         gCoverService = 0;
+        gCoverKnown = true;
         gCoverAttached = false;
         if (gRunning) reconcile("cover-terminated");
         return;
@@ -620,6 +639,7 @@ static void sessionActive(bool active) {
 }
 
 static void probe(void) {
+    gCoverKnown = true;  // one-shot snapshot
     gTouchKeyboard = OSK_TOUCH_FAILED;
     readLocked();
     io_service_t cover = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(COVER_SERVICE));
@@ -728,9 +748,9 @@ int main(int argc, char **argv) {
 
         removeOldMarks();
         gRunning = true;
-        note("started (session=%s cover=%d ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
-             atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
-        reconcile("startup");
+        note("started (session=%s cover=%s ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
+             atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
+        startPolicy();
         if (atLoginWindow()) settle(15);
         // The distributed center delivers on the main run loop, which also drains the main queue.
         CFRunLoopRun();

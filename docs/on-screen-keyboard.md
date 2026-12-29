@@ -6,7 +6,7 @@ screen; a tap elsewhere, or a keyboard, sends it away. The code is `tooling/nati
 
 | Where | Keyboard |
 | --- | --- |
-| the cover attached, or a USB or Bluetooth keyboard | none |
+| the cover attached, or a USB or Bluetooth keyboard | menu bar toggle on the desktop, no automatic keyboard |
 | desktop | `PianoTouchKeyboard`, in `/Library/Input Methods` |
 | login window, lock screen | the system's Accessibility Keyboard: no input method runs there |
 | desktop, when `PianoTouchKeyboard` does not start or dies | the system's Accessibility Keyboard, until ours is back |
@@ -35,8 +35,10 @@ window server blurs what is behind the keyboard again when that changes.
 
 **`piano-osk`** decides which keyboard there is. It is a task of PianoHelper in the desktop session and at the login window
 ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
-`piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. Beside a physical keyboard
-the application's process ends. At the login window it also looks at the switch every 2 s for the first 30 s, because
+`piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. A mouse with programmable keys and no lock LED outputs
+does not suppress automatic typing. With a physical keyboard the desktop keeps the menu bar app running and deselects its input source.
+At startup the daemon waits for the first cover report before enabling a keyboard automatically. After five seconds without a report
+it proceeds as if the cover were absent. At the login window it also looks at the switch every 2 s for the first 30 s, because
 `universalaccessd` clears it there about 8 s after the start. After each write of the switch it reads it back from the preferences'
 server. One that did not take, or that the server did not confirm, is tried again four times, 2 s apart; after that a keyboard that
 should go waits for the next event, and one that is the only way to type is tried every 5 s until it is there. Once it is, no timer

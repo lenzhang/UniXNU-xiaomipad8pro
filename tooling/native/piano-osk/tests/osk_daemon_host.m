@@ -29,7 +29,7 @@
 static struct {
     __unsafe_unretained NSString *name;
     uid_t uid;
-    bool locked, switchControl, cover, launches, dies;
+    bool locked, switchControl, cover, probing, launches, dies;
     int opened, ending, panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
     bool lost, slow;  // a write the server never got; the last timer is one of the later ones
 } world;
@@ -131,7 +131,7 @@ static bool selected(void) { return [sources[@TOUCH_KEYBOARD_ID][(__bridge id)kT
 
 static id property(io_registry_entry_t entry, CFStringRef key) {
     if (entry != kCover) return devices[@(entry)][(__bridge id)key];
-    return [(__bridge NSString *)key isEqual:@"piano-keyboard-attached"] ? @(world.cover) : nil;
+    return !world.probing && [(__bridge NSString *)key isEqual:@"piano-keyboard-attached"] ? @(world.cover) : nil;
 }
 static CFTypeRef createProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
     (void)a, (void)o;
@@ -298,6 +298,7 @@ static void deviceGoes(io_service_t entry) {
     hidTerminatedCallback(NULL, 0);
 }
 static void setCover(bool on) {
+    world.probing = false;
     world.cover = on;
     coverInterestCallback(NULL, kCover, kIOMessageServicePropertyChange, NULL);
 }
@@ -332,7 +333,7 @@ static void endSession(void) {
 // The program starts in a session of this user, as its main does after it has set up its notifications.
 static void begin(uid_t uid) {
     world.uid = uid;
-    gRunning = gLocked = gCoverAttached = false;
+    gRunning = gLocked = gCoverAttached = gCoverKnown = false;
     gCoverService = 0;
     gExternalCount = 0;
     gTouchKeyboard = OSK_TOUCH_ABSENT;
@@ -348,7 +349,7 @@ static void begin(uid_t uid) {
     readLocked();
     removeOldMarks();
     gRunning = true;
-    reconcile("startup");
+    startPolicy();
     if (atLoginWindow()) settle(15);
     pump(0.1);
 }
@@ -400,9 +401,9 @@ static void testAccessories(void) {
     setCover(true), pump(0.15);
     deviceComes(202, bluetoothKeyboard());
     setCover(false), pump(0.1);
-    assert(gExternalCount == 1 && !selected() && !running.count && !systemKeyboard());
+    assert(gExternalCount == 1 && !selected() && running.count == 1 && !systemKeyboard());
     deviceGoes(202), pump(0.1);
-    assert(!gExternalCount && touchKeyboard() && world.opened == 2 && !later.count);
+    assert(!gExternalCount && touchKeyboard() && world.opened == 1 && !later.count);
     setLocked(true);
     assert(systemKeyboard() && !later.count);
     onlyOurs();
@@ -415,17 +416,17 @@ static void testDesktop(bool dwell) {
     assert(touchKeyboard() && !systemKeyboard() && world.opened == 1);
 
     setCover(true), pump(0.15);
-    assert(!selected() && !running.count && gTouchKeyboard == OSK_TOUCH_ABSENT && !systemKeyboard());
+    assert(!selected() && running.count == 1 && gTouchKeyboard == OSK_TOUCH_THERE && !systemKeyboard());
     setCover(false), pump(0.1);
-    assert(touchKeyboard() && !systemKeyboard() && world.opened == 2);
+    assert(touchKeyboard() && !systemKeyboard() && world.opened == 1);
 
-    // On and off again before the old process has ended.
+    // Rapid changes leave the menu app running.
     setCover(true), pump(0.01), setCover(false), pump(0.2);
-    assert(touchKeyboard() && !systemKeyboard() && world.opened == 3);
+    assert(touchKeyboard() && !systemKeyboard() && world.opened == 1);
 
     // An external keyboard; a stylus is none, the other keyboards of this tablet neither.
     deviceComes(200, bluetoothKeyboard()), pump(0.15);
-    assert(!selected() && !running.count);
+    assert(!selected() && running.count == 1);
     deviceGoes(200), pump(0.1);
     assert(touchKeyboard());
     deviceComes(201, @{@kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey],
@@ -445,9 +446,9 @@ static void testDesktop(bool dwell) {
     setCover(true), pump(0.15);
     assert(!systemKeyboard() && !running.count);
     setCover(false);
-    assert(systemKeyboard() && world.opened == 4);
+    assert(systemKeyboard() && world.opened == 1);
     setLocked(false), pump(0.1);
-    assert(!systemKeyboard() && touchKeyboard() && world.opened == 5);
+    assert(!systemKeyboard() && touchKeyboard() && world.opened == 2);
 
     // The user opens the system's keyboard beside ours: theirs to close.
     prefs[@UA "virtualKeyboardOnOff"] = @YES;
@@ -502,6 +503,36 @@ static void testLoginWindow(bool cover) {
     assert(systemKeyboard() == cover);
     assert([prefs[@UA "dwellEnabled"] boolValue]);
     onlyOurs();
+}
+
+static void testCoverProbe(void) {
+    fresh(@"attached before desktop startup");
+    world.cover = true;
+    begin(501);
+    assert(!selected() && running.count == 1 && world.opened == 1 && !systemKeyboard());
+    setCover(false);
+    assert(touchKeyboard() && world.opened == 1);
+    setLocked(true);
+    setCover(true), pump(0.01), setLocked(false), pump(0.2);
+    assert(!selected() && running.count == 1 && world.opened == 2);
+
+    for (int answer = 0; answer < 3; ++answer) {
+        fresh(@"waiting for first cover report");
+        world.probing = true;
+        begin(0);
+        assert(!gCoverKnown && !world.panelCalls && later.count == 2);
+        dispatch_block_t timeout = later.firstObject;
+        [later removeObjectAtIndex:0];
+        if (answer < 2) {
+            setCover(answer);
+            assert(gCoverKnown && systemKeyboard() == !answer);
+        }
+        timeout();
+        assert(gCoverKnown && systemKeyboard() == (answer != 1) && !world.opened);
+        if (answer == 1) assert(!world.panelCalls);
+        setCover(true);
+        assert(!systemKeyboard());
+    }
 }
 
 static void testFailures(void) {
@@ -713,9 +744,9 @@ static void testTwoUsers(void) {
     world.uid = 502;
     begin(502);
     assert(running.count == 2 && gExternalCount == 0 && touchKeyboard() && gTouchDevice != other.device);
-    // The first user's dies: not this session's matter. The cover ends this session's only.
+    // Both menu apps survive attachment. Loss of the other session's device is irrelevant.
     setCover(true), pump(0.15);
-    assert(running.count == 1 && running.firstObject == other);
+    assert(running.count == 2 && running.firstObject == other && !selected());
     setCover(false), pump(0.1);
     deviceGoes(other.device);
     assert(touchKeyboard() && !systemKeyboard());
@@ -756,6 +787,7 @@ int main(void) {
         testInputSources();
         testLoginWindow(false);
         testLoginWindow(true);
+        testCoverProbe();
         testFailures();
         testRefused();
         testLookAgain();

@@ -31,7 +31,9 @@ static inline bool osk_is_external_keyboard(bool builtIn, const char *transport,
 static inline bool osk_types_letters(const uint8_t *d, size_t length) {
     const uint32_t a = 0x00070004u;
     uint32_t page = 0, first = UINT32_MAX;
-    bool letter = false;
+    // A mouse can advertise a full set of keys for its programmable buttons. Look through all collections
+    // for a mouse and for lock LED outputs, including those that follow the letter input.
+    bool letter = false, mouseUsage = false, letters = false, mouse = false, lights = false;
     for (size_t i = 0; i < length;) {
         const uint8_t item = d[i++];
         if (item == 0xfe) {  // long item: length, tag, payload
@@ -47,19 +49,21 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
         const uint32_t usage = size == 4 ? value : (page << 16) | value;
         switch (item & 0xfcu) {
             case 0x04: page = value; break;
-            case 0x08: letter |= usage == a; break;
+            case 0x08: letter |= usage == a; mouseUsage |= usage == 0x00010002u; break;
             case 0x18: first = usage; break;
             case 0x28: letter |= first <= a && usage >= a && (first >> 16) == (usage >> 16); break;
-            case 0x80:  // Input (Data)
-                if (letter && !(value & 1u)) return true;
-                // fall through
-            case 0x90: case 0xa0: case 0xb0: case 0xc0:
-                letter = false;
-                first = UINT32_MAX;
-                break;
+            case 0x80: letters |= letter && !(value & 1u); break;
+            case 0x90: lights |= page == 8 && !(value & 1u); break;
+            case 0xa0: mouse |= mouseUsage; break;
+            case 0xb0: case 0xc0: break;
+            default: continue;
+        }
+        if ((item & 0x0c) == 0) {  // Each main item consumes its local usages.
+            letter = mouseUsage = false;
+            first = UINT32_MAX;
         }
     }
-    return false;
+    return letters && (!mouse || lights);
 }
 
 // PianoTouchKeyboard's application, as far as it has been heard of.
@@ -74,6 +78,7 @@ enum OskTouch {
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
     bool keyboard;       // the cover's or an external one
+    bool coverUnknown;   // waiting for the first WN8030 report
     bool loginOrLocked;  // no input method runs there, the system's keyboard does
     enum OskTouch touchKeyboard;
 } OskFacts;
@@ -87,7 +92,7 @@ typedef struct {
 
 static inline OskTarget osk_target(OskFacts now) {
     OskTarget target = {OSK_LEAVE, OSK_LEAVE};
-    if (now.switchControl) return target;
+    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
     if (now.keyboard) {
         target.touch = target.system = OSK_OFF;
     } else {
@@ -98,10 +103,14 @@ static inline OskTarget osk_target(OskFacts now) {
     return target;
 }
 
+// The menu bar belongs to the application. Input source selection controls automatic raising separately.
+static inline bool osk_wants_touch_app(OskFacts now) {
+    return !now.switchControl && !now.loginOrLocked;
+}
+
 enum OskTouchStep { OSK_NO_STEP, OSK_START, OSK_STOP };
 
-// Beside a physical keyboard the application ends, with its menu bar item, its touch monitor and whatever the user had raised; when
-// that keyboard goes it starts as it does at login.
+// On the lock screen with a physical keyboard, keep the existing orderly shutdown and wait for process exit.
 static inline enum OskTouchStep osk_touch_step(enum OskTouch *touch, enum OskState wanted) {
     if (wanted == OSK_ON && *touch == OSK_TOUCH_ABSENT) {
         *touch = OSK_TOUCH_STARTING;
