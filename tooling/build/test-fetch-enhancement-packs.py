@@ -39,12 +39,15 @@ class Packs(unittest.TestCase):
         self.files = {f'piano-ane/{name}': b'worker' for name in (*packs.package.ANE_PROGRAMS, packs.package.SKELETON)}
         self.files.update({f'fastrpc/{name}': b'tool' for name in packs.package.RPC_FILES})
 
-    def fixture(self, folder=None, extra=None, tamper=False, abi=2):
+    def fixture(self, folder=None, extra=None, tamper=False, abi=2, link=None):
         folder = folder or self.local
         folder.mkdir(exist_ok=True)
         archive = folder / Path(self.pin['archive_url']).name
         with tarfile.open(archive, 'w:gz') as tar:
             for name, data in self.files.items():
+                if link and name == link.name:
+                    tar.addfile(link)
+                    continue
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 info.mode = 0o755
@@ -76,16 +79,27 @@ class Packs(unittest.TestCase):
         self.fixture(self.local / 'directinfer')
         self.assertTrue((self.fetch() / 'piano-ane/piano-aned-helper').stat().st_mode & 0o111)
 
-    def bad_download(self, key):
+    def test_repairs_cache_and_exports_original_bytes(self):
+        self.fixture(self.cache)
+        archive = next(self.cache.glob('*.gz'))
+        good = archive.read_bytes()
+        archive.write_bytes(b'bad')
+        self.download.side_effect = lambda *a, **kw: io.BytesIO(good)
+        dist = self.root / 'dist'
+        packs.fetch(self.pin, self.cache, dist)
+        self.download.assert_called_once_with(self.pin['archive_url'], timeout=90)
+        self.assertEqual((dist / archive.name).read_bytes(), good)
+        self.assertEqual(sha((dist / 'directinfer.manifest.json').read_bytes()), self.pin['manifest_sha256'])
+        self.fetch()
+        self.download.assert_called_once()
+
+    def test_bad_manifest_sha(self):
         self.fixture()
-        self.pin[key] = '0' * 64
+        self.pin['manifest_sha256'] = '0' * 64
         self.download.side_effect = lambda *a, **kw: io.BytesIO(b'invalid')
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
             self.fetch()
         self.download.assert_called_once()
-
-    def test_bad_manifest_sha(self):
-        self.bad_download('manifest_sha256')
 
     def test_bad_pack_sha(self):
         self.fixture()
@@ -111,12 +125,7 @@ class Packs(unittest.TestCase):
         self.files['fastrpc/link'] = b''
         link = tarfile.TarInfo('fastrpc/link')
         link.type, link.linkname = tarfile.SYMTYPE, '../../escape'
-        # Replace the regular member, keeping its path in the manifest.
-        original = tarfile.TarFile.addfile
-        def addfile(tar, info, stream=None):
-            return original(tar, link if info.name == link.name else info, stream)
-        with patch.object(tarfile.TarFile, 'addfile', addfile):
-            self.fixture()
+        self.fixture(link=link)
         with self.assertRaisesRegex(ValueError, 'non-regular'):
             self.fetch()
 

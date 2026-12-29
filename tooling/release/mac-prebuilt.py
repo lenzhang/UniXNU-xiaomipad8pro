@@ -3,10 +3,8 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Minimal Mac-only prebuilt outputs for the Linux build lane (leopc).
 
-Only outputs that no Linux tool makes are cut here: the GPU userland's `.metallib` shaders (Apple's xcrun metal /
-metallib) and the signed camera extension package (Apple Development keychain + codesign). Everything else in the GPU
-and userland builds is cross-compilable with LLVM/clang 21, Rust, Meson and the MacOSX SDK and is not an input of the
-pin digest.
+This compatibility archive combines verified DirectMetal shaders and the signed camera package.
+Only the camera package needs the Mac toolchain here.
 
     mac-prebuilt.py status [--pin FILE]       UP-TO-DATE (exit 0) when the Mac-only inputs match the pin, else STALE (1)
     mac-prebuilt.py plan   [--pin FILE]       the digest, inputs, target commands and UP-TO-DATE/STALE; nothing runs
@@ -48,30 +46,12 @@ ARCHIVE_PREFIX = 'piano-mac-prebuilt'
 SHA256 = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'[0-9A-Za-z][0-9A-Za-z._+-]*')
 
-# The irreducible Mac-only shader outputs: (output name, source, assembler). The metal flags are the ones in
-# tooling/metal/direct-a830/meson.build and render/meson.build; generic_private.ll is assembled by llvm-as first.
-METAL_FLAGS = ('-std=metal3.1', '-mmacosx-version-min=14.0', '-fno-fast-math')
-SHADER_TARGETS = (
-    ('tiled_mipmaps', 'tooling/metal/direct-a830/kernels/tiled_mipmaps.metal', 'metal'),
-    ('video_codec', 'tooling/metal/direct-a830/kernels/video_codec.metal', 'metal'),
-    ('vector_add', 'tooling/metal/direct-a830/kernels/vector_add.metal', 'metal'),
-    ('matmul_tiled', 'tooling/metal/direct-a830/kernels/matmul_tiled.metal', 'metal'),
-    ('gaussian_blur', 'tooling/metal/direct-a830/kernels/gaussian_blur.metal', 'metal'),
-    ('parallel_reduce', 'tooling/metal/direct-a830/kernels/parallel_reduce.metal', 'metal'),
-    ('phase2_compute', 'tooling/metal/direct-a830/kernels/phase2_compute.metal', 'metal'),
-    ('phase2_textures', 'tooling/metal/direct-a830/kernels/phase2_textures.metal', 'metal'),
-    ('gb71_compute', 'tooling/metal/direct-a830/kernels/gb71_compute.metal', 'metal'),
-    ('generate_mipmaps', 'tooling/metal/direct-a830/kernels/generate_mipmaps.metal', 'metal'),
-    ('generic_private', 'tooling/metal/direct-a830/kernels/generic_private.ll', 'llvm'),
-    ('intersector', 'tooling/metal/direct-a830/rt/intersector.metal', 'metal'),
-    ('gpu_bvh', 'tooling/metal/direct-a830/rt/gpu_bvh_kernels.metal', 'metal'),
-    ('DirectScanoutKernels', 'tooling/metal/direct-a830/present/DirectScanoutKernels.metal', 'metal'),
-    ('DirectRenderTests', 'tooling/metal/direct-a830/render/DirectRenderTests.metal', 'metal'),
-)
-REQUIRED_METALLIBS = tuple(f'metallib/{name}.metallib' for name, _, _ in SHADER_TARGETS)
-SHADER_INPUTS = frozenset(
-    [source for _, source, _ in SHADER_TARGETS]
-    + ['tooling/metal/direct-a830/kernels/video_codec.h', 'tooling/metal/direct-a830/rt/gpu_bvh.hpp'])
+# The Linux compatibility archive retains the original shader paths.
+REQUIRED_METALLIBS = tuple(f'metallib/{name}.metallib' for name in (
+    'tiled_mipmaps', 'video_codec', 'vector_add', 'matmul_tiled', 'gaussian_blur', 'parallel_reduce',
+    'phase2_compute', 'phase2_textures', 'gb71_compute', 'generate_mipmaps', 'generic_private', 'intersector',
+    'gpu_bvh', 'DirectScanoutKernels', 'DirectRenderTests'))
+SHADER_INPUTS = frozenset(['feeds.toml'])
 CAMERA_INPUTS = frozenset([
     'tooling/camera/extension/package-camera.py',
     'tooling/camera/extension/PianoCameraExtension.m',
@@ -88,15 +68,7 @@ CAMERA_INPUTS = frozenset([
     'package/PianoCamera/CameraIsp.h',
     'package/PianoCamera/PianoCameraABI.h',
 ])
-BUILD_INPUTS = frozenset([
-    'tooling/metal/direct-a830/build.sh',
-    'tooling/metal/direct-a830/build-air.sh',
-    'tooling/metal/direct-a830/meson.build',
-    'tooling/metal/direct-a830/render/meson.build',
-    'tooling/metal/c179/relink-plugin.sh',
-    'tooling/metal/c179/direct/bundle-build.sh',
-])
-MAC_INPUTS = tuple(sorted(SHADER_INPUTS | CAMERA_INPUTS | BUILD_INPUTS))
+MAC_INPUTS = tuple(sorted(SHADER_INPUTS | CAMERA_INPUTS))
 
 
 def sha256_bytes(data):
@@ -151,30 +123,6 @@ def changed_inputs(pin, hashes):
     return sorted(rel for rel in set(old) | set(hashes) if old.get(rel) != hashes.get(rel))
 
 
-def llvm_as():
-    if os.environ.get('LLVM_AS'):
-        return os.environ['LLVM_AS']
-    found = shutil.which('llvm-as')
-    if found:
-        return found
-    for candidate in ('/opt/homebrew/opt/llvm/bin/llvm-as', '/usr/local/opt/llvm/bin/llvm-as'):
-        if os.access(candidate, os.X_OK):
-            return candidate
-    raise SystemExit('llvm-as not found (install LLVM or set LLVM_AS)')
-
-
-def shader_commands(name, source_rel, kind, air, metallib):
-    """The exact argv for one .metallib: Apple metal + metallib, or llvm-as + Apple metallib."""
-    source = str(REPO / source_rel)
-    if kind == 'metal':
-        return [['xcrun', '-sdk', 'macosx', 'metal', *METAL_FLAGS, '-c', source, '-o', str(air)],
-                ['xcrun', '-sdk', 'macosx', 'metallib', str(air), '-o', str(metallib)]]
-    if kind == 'llvm':
-        return [[llvm_as(), source, '-o', str(air)],
-                ['xcrun', '-sdk', 'macosx', 'metallib', str(air), '-o', str(metallib)]]
-    raise ValueError(f'{name}: unknown shader kind {kind!r}')
-
-
 def camera_command(package):
     return [sys.executable, str(REPO / 'tooling/camera/extension/package-camera.py'), str(package)]
 
@@ -227,11 +175,7 @@ def write_archive(items, archive_path, zstd):
 def planned_lines(targets, work_label=ARCHIVE_PREFIX + '-work'):
     lines = []
     if 'metallib' in targets:
-        for name, source_rel, kind in SHADER_TARGETS:
-            air = f'{work_label}/{name}.air'
-            lib = f'{work_label}/metallib/{name}.metallib'
-            lines.extend(shlex.join(argv) for argv in shader_commands(name, source_rel, kind, air, lib))
-            lines.append(f'out metallib/{name}.metallib')
+        lines.extend(f'out {name}' for name in REQUIRED_METALLIBS)
     if 'camera' in targets:
         lines.append(shlex.join(camera_command(f'{work_label}/camera-package')))
         lines.append('out camera/PianoCamera.app camera/PianoCameraCapture.app camera/cdhashes.json')
@@ -304,15 +248,10 @@ def command_cut(args):
     with tempfile.TemporaryDirectory(dir=out, prefix='.cut-') as tmp_name:
         tmp = Path(tmp_name)
         if 'metallib' in targets:
-            for name, source_rel, kind in SHADER_TARGETS:
-                air = tmp / f'{name}.air'
-                lib = tmp / 'metallib' / f'{name}.metallib'
-                lib.parent.mkdir(parents=True, exist_ok=True)
-                for argv in shader_commands(name, source_rel, kind, air, lib):
-                    run(argv)
-                if not lib.is_file() or lib.stat().st_size == 0:
-                    raise ValueError(f'{name}: metallib build made no {lib.name}')
-                items.append((f'metallib/{name}.metallib', lib))
+            manifest = vendored()
+            if not manifest or manifest['targets']['metallib']['inputs'] != {p: hashes[p] for p in SHADER_INPUTS}:
+                raise ValueError('refresh DirectMetal shaders with cut --in-repo')
+            items.extend((name, REPO / IN_REPO / name) for name in REQUIRED_METALLIBS)
         if 'camera' in targets:
             package = tmp / 'camera-package'
             run(camera_command(package))
@@ -607,7 +546,7 @@ def own_iig(repo):
 def in_repo_inputs(repo):
     def hashes(names):
         return {name: sha256_file(repo / name) if (repo / name).is_file() else 'missing' for name in sorted(names)}
-    return {'metallib': {'flags': list(METAL_FLAGS), 'inputs': hashes(SHADER_INPUTS)},
+    return {'metallib': {'inputs': hashes(SHADER_INPUTS)},
             'iig': {'inputs': hashes(own_iig(repo))},
             'camera': {'inputs': hashes(CAMERA_INPUTS)}}
 
@@ -673,17 +612,16 @@ def command_in_repo_status():
 def tool_versions():
     def first(*argv):
         return subprocess.run(argv, capture_output=True, text=True, check=True).stdout.splitlines()
-    return {'metal': first('xcrun', '-sdk', 'macosx', 'metal', '--version')[0],
-            'clang': first('xcrun', '-sdk', 'macosx', 'clang', '--version')[0],
-            'llvm-as': next(line.strip() for line in first(llvm_as(), '--version') if 'version' in line),
+    return {'clang': first('xcrun', '-sdk', 'macosx', 'clang', '--version')[0],
             'macosx-sdk': first('xcrun', '-sdk', 'macosx', '--show-sdk-version')[0],
             'xcode': ' '.join(first('xcodebuild', '-version'))}
 
 
 def make_metallibs(work, folder):
-    for name, source, kind in SHADER_TARGETS:
-        for argv in shader_commands(name, source, kind, work / f'{name}.air', folder / f'{name}.metallib'):
-            run(argv)
+    root = Path(subprocess.check_output([sys.executable, REPO / 'tooling/build/fetch-enhancement-packs.py',
+                                         '--pack', 'directmetal'], text=True).strip())
+    for name in REQUIRED_METALLIBS:
+        shutil.copyfile(root / name, folder / Path(name).name)
 
 
 def make_iig(repo, names, folder):

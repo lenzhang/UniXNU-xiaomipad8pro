@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "input_digest": "3209d825553054bd09b5bd53de0a560654aa750150eaf1909510418d51b81a23",
+  "input_digest": "415eeef10f87655e4306c5ceb57961b363c3e43d5ace2dbc72f7cb2e50901701",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
@@ -98,29 +98,8 @@
       "inputs": {}
     },
     "metallib": {
-      "flags": [
-        "-std=metal3.1",
-        "-mmacosx-version-min=14.0",
-        "-fno-fast-math"
-      ],
       "inputs": {
-        "tooling/metal/direct-a830/kernels/gaussian_blur.metal": "e51247e8c8990faffe346a3ad23bf4cdb689b48d24492f656efecb3150299154",
-        "tooling/metal/direct-a830/kernels/gb71_compute.metal": "5b4b4275ccd8594b23a735fffab8798efb413220fc5593d304e39070c71552bd",
-        "tooling/metal/direct-a830/kernels/generate_mipmaps.metal": "7d5560e7b094a919195a2f8d3077b70b9da2f5d637774964e490dd0f795143bb",
-        "tooling/metal/direct-a830/kernels/generic_private.ll": "a5d5048ec459a32ab7cf0681f7fba9d3cce9153567d14141343d66bf06ed9e13",
-        "tooling/metal/direct-a830/kernels/matmul_tiled.metal": "ca1391572227281d6d1e0c6e3eba3bff796ea9755e81af09efd9309af46bec49",
-        "tooling/metal/direct-a830/kernels/parallel_reduce.metal": "a103649403534d697f06d6029ce714e6cd21cf592e77fd8c8cf149339a91949f",
-        "tooling/metal/direct-a830/kernels/phase2_compute.metal": "31dcf1c58e2965214d7db71d32051f1d82d81694d622bcec557c63ce8ae811fa",
-        "tooling/metal/direct-a830/kernels/phase2_textures.metal": "f343363be0bced64f0dbde2bac1c4df2e8a585dd244c0cdb9fb7db85d7f411c6",
-        "tooling/metal/direct-a830/kernels/tiled_mipmaps.metal": "8892fe74da5c869cf091ec2eb4ea9dae470746060a21f50636affc06dc5f0779",
-        "tooling/metal/direct-a830/kernels/vector_add.metal": "4c1ccafb51aee4c518f6469c761c7868b265c48d67070c44f6cbe1ff4c3e72a2",
-        "tooling/metal/direct-a830/kernels/video_codec.h": "dd0e849d970d95bfe6ff6821e4d67e9fdb933a053b30cdccc9377eccff5deb04",
-        "tooling/metal/direct-a830/kernels/video_codec.metal": "87e95198a717038229b9cead2ae325e7e9350fafaf744072d0ee287c1a4fbc62",
-        "tooling/metal/direct-a830/present/DirectScanoutKernels.metal": "7f962d928772d95d201db0f886948e7661b29845be28720f3b4131ecf3572098",
-        "tooling/metal/direct-a830/render/DirectRenderTests.metal": "212643cf39288cfcfa182e73a028ce1313d5a163218187c3ed5fc82bbf42c7fe",
-        "tooling/metal/direct-a830/rt/gpu_bvh.hpp": "516aef63a56dfdbf7e3137aa06709dce0fec4f5a11d252a2ea110fbddbd1665a",
-        "tooling/metal/direct-a830/rt/gpu_bvh_kernels.metal": "80baf04c8b4431f541307c485d851cc5ace19bc5ae6c294498c22877d8b15873",
-        "tooling/metal/direct-a830/rt/intersector.metal": "a3b20286f615b9f8c384944443dd4cc9f8f50fed88996562fdd15a89ee0617fa"
+        "feeds.toml": "a71d60698ea9a5da2cb52407fbaadbdfd1bb56b5c6b6deb8ad4becbb3fc0db46"
       }
     }
   },

@@ -77,7 +77,7 @@ def unpack(archive, manifest, dest, gate):
         raise ValueError(f'missing member {next(iter(remaining))}')
 
 
-def fetch(pin, cache):
+def fetch(pin, cache, dist=None):
     name = pin['name']
     key = package.PACK_ABI[name]
     abi = kernel_abi(name)
@@ -88,21 +88,26 @@ def fetch(pin, cache):
     local = []
     if override := os.getenv('PIANO_PACKS_DIR'):
         local = [Path(override) / name, Path(override)]
+    local.extend((folder, cache))
     gate = guard.Guard()
     with (folder / '.lock').open('a') as lock, tempfile.TemporaryDirectory(dir=folder) as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)
         work = Path(tmp)
         meta = work / f'{name}.manifest.json'
-        obtain(pin['manifest_url'], pin['manifest_sha256'], meta, [*local, folder])
+        obtain(pin['manifest_url'], pin['manifest_sha256'], meta, local)
         manifest = json.loads(verify_file(meta, pin['manifest_sha256'], gate))
         filename = package.check_pack(manifest, name, {key: abi})
         if filename != package.pack_filename(name, pin['version'], 'tar.gz') or manifest['pack_sha256'] != pin['pack_sha256']:
             raise ValueError(f'{name}: manifest version, format or pack SHA-256 differs from feed')
         archive = work / filename
-        obtain(pin['archive_url'], pin['pack_sha256'], archive, [*local, folder])
+        obtain(pin['archive_url'], pin['pack_sha256'], archive, local)
         if package.file_sha(archive) != pin['pack_sha256']:
             raise ValueError(f'{name}: archive SHA-256 mismatch')
         unpack(archive, manifest, work / 'verified', gate)
+        if dist is not None:
+            dist.mkdir(parents=True, exist_ok=True)
+            for product in (archive, meta):
+                shutil.copyfile(product, dist / product.name)
         meta.replace(folder / meta.name)
         archive.replace(folder / filename)
         dest = folder / 'verified'
@@ -115,11 +120,12 @@ def fetch(pin, cache):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cache-dir', type=Path, default=ROOT / 'out/packs')
+    parser.add_argument('--dist', type=Path, help='also copy the verified original archives and manifests here')
     parser.add_argument('--pack', choices=package.PACK_ABI, action='append', help='repeatable, default both')
     args = parser.parse_args()
     feeds = pins()
     for name in args.pack or package.PACK_ABI:
-        print(fetch(feeds[name], args.cache_dir.resolve()))
+        print(fetch(feeds[name], args.cache_dir.resolve(), args.dist))
 
 
 if __name__ == '__main__':

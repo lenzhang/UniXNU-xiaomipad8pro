@@ -217,7 +217,8 @@ if [ "$A830_METAL" = 1 ]; then
   case "$SOFT_METAL $LIST ${PIANO_EXTRA_KEXTS:-} " in 1*|*NativeSoftGpu*)
     echo "NativeSoftGpu (or PIANO_SOFT_METAL=1) and PianoA830 together: Metal takes the first accelerator; leave NativeSoftGpu out" >&2
     exit 1 ;; esac
-  METAL_OUT=out/directmetal
+  # Keep the seed and trust cache paths shared with the desktop image and ESP recipes.
+  METAL_OUT=${TURNIP_BUILD_DIR:-out/turnip-a830}
   bash tooling/pipeline/bundle.sh "$METAL_OUT" > out/k27/directmetal.log
   A830_TU_DEBUG=${PIANO_A830_TU_DEBUG:-}
   # PIANO_A830_LOG=PREDICATE: the seed's boot job also prints the os_log errors and faults of the processes PREDICATE names

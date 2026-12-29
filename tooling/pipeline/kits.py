@@ -157,7 +157,7 @@ def make_kit(site, ready, pad, logs):
     say(f"{pad}: over {installed.parents[2].name if installed.is_relative_to(site.ready) else installed.name}: "
         + ', '.join(f"{len(v)} {k}" for k, v in units.items()))
     run_logged(['python3', '-B', 'tooling/release/stage-step36p16.py', '--step', STEP, '--installed-kit', installed,
-                '--fastrpc-stage', common['fastrpc_stage'], '--userland-tip', head, *recognizeme_options(common), *options,
+                '--userland-tip', head, *recognizeme_options(common), *options,
                 common['base_kit'], bundle, bundle / 'piano-direct-metal', kit], logs / 'stage.log', tree, env, f'{pad} userland')
     run_logged(['python3', '-B', 'tooling/release/check-kit-trunk-userland.py', kit, '--tip', head, '--repo', tree, '--source-head', head,
                 '--strict'], logs / 'userland-check.log', tree, env, f'{pad} userland check')

@@ -210,8 +210,8 @@ jobs:
         run: rm -rf "$WORK/inputs" "$K27_BUILD_ROOT" "$RUNNER_TEMP"/piano-kc.*
 
   maint-release:
-    # The archives and installer.img of docs/maintenance-release.md. macOS's userland package and the Metal driver bundle are signed on a
-    # Mac, so they come as one pinned archive; without PIANO_USERLAND_URL there is no such release and this job does not run.
+    # The archives and installer.img of docs/maintenance-release.md. The signed userland comes from a Mac. DirectMetal is pinned
+    # separately in feeds.toml. Without PIANO_USERLAND_URL there is no such release and this job does not run.
     name: Maintenance Linux release
     needs: [fd, kernel-kexts]
     if: vars.PIANO_USERLAND_URL != ''
@@ -240,7 +240,7 @@ jobs:
         with:
           name: uefi-recipe
           path: ${{ runner.temp }}/uefi-recipe
-      - name: Verified userland package and Metal bundle
+      - name: Verified live userland package
         env:
           BUILD_INPUTS_AUTH: ${{ secrets.PIANO_BUILD_INPUTS_AUTH }}
         run: |
@@ -255,7 +255,7 @@ jobs:
           LLVM: /usr/lib/llvm-18/bin
         run: |
           python3 -B tooling/release/pack-maint-release.py setup installer check --dist "$RUNNER_TEMP/maint" \
-            --uefi "$RUNNER_TEMP/uefi-recipe" --live "$RUNNER_TEMP/userland/live" --metal "$RUNNER_TEMP"/userland/NativeAdrenoMetal*.bundle \
+            --uefi "$RUNNER_TEMP/uefi-recipe" --live "$RUNNER_TEMP/userland/live" \
             --inputs "$RUNNER_TEMP/installer-inputs" --work "$RUNNER_TEMP/installer-work"
           echo made=true >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7

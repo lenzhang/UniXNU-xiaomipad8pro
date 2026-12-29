@@ -73,71 +73,13 @@ class StandaloneInputs(unittest.TestCase):
         self.assertEqual(result.returncode, 17)
         self.assertEqual(result.stdout.splitlines(), ['<-t>', '<apfs>', '<file with spaces>', '</Volumes/Data>'])
 
-    def test_metal_explicit_pins_and_legacy_path_shorthand(self):
-        driver = REPO / 'tooling/kernel/build-kernel.py'
-        builder = REPO / 'tooling/metal/build-turnip-a830.sh'
-        mesa, frontend = self.work / '.cache/mesa-work', self.work / 'drivers/AdrenoMetal'
-        mesa.mkdir(parents=True)
-        frontend.mkdir(parents=True)
-        (mesa / 'meson.build').write_bytes(b'synthetic mesa')
-        (frontend / 'NativeBridgeMetalFrontend.mm').write_bytes(b'synthetic frontend')
-        bridge, binder = self.work / 'bridge.a', self.work / 'scripts/macho-weak-self-binds.py'
-        binder.parent.mkdir()
-        binder.write_bytes(b'synthetic helper')
-        bridge.write_bytes(b'synthetic bridge without optional native purgeable runtime')
-        env = dict(TURNIP_BUILD_DIR=str(self.work / 'build'), PIANO_METAL_BRIDGE=str(bridge),
-                   PIANO_METAL_BRIDGE_SHA256=sha(bridge), TURNIP_BIND_HELPER_SHA256=sha(binder))
-        for name, path in (('TURNIP_MESA_DIR', mesa), ('TURNIP_FRONTEND_DIR', frontend)):
-            digest = self.command(sys.executable, driver, '--hash-tree', path)
-            self.assertEqual(digest.returncode, 0, digest.stderr)
-            env[name + '_SHA256'] = digest.stdout.strip()
-        explicit = dict(TURNIP_MESA_DIR=str(mesa), TURNIP_FRONTEND_DIR=str(frontend), TURNIP_BIND_HELPER=str(binder))
-        for paths in (explicit, {'TURNIP_TREE': str(self.work)}):
-            result = self.command('bash', builder, '--check-inputs', **env, **paths)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        files = [('PIANO_METAL_BRIDGE', bridge), ('TURNIP_BIND_HELPER', binder),
-                 ('TURNIP_MESA_DIR', mesa / 'meson.build'), ('TURNIP_FRONTEND_DIR', frontend / 'NativeBridgeMetalFrontend.mm')]
-        for name, path in files:
-            with self.subTest(name=name):
-                data = path.read_bytes()
-                path.write_bytes(data + b'!')
-                result = self.command('bash', builder, '--check-inputs', **env, **explicit)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(name + ' SHA-256 mismatch', result.stderr)
-                path.write_bytes(data)
-        self.assertFalse((self.work / 'build').exists())
-
-    def test_bridge_producer_verifies_ordered_recipe_inputs(self):
-        manifest = self.work / 'bridge.json'
-        builder = REPO / 'tooling/metal/build-metal-bridge.py'
-        driver = REPO / 'tooling/kernel/build-kernel.py'
-        data = {'schema': 1, 'translator_commit': '720ef1ce9ae2a2068999a8675717418b9416283e',
-                'rust_toolchain': 'nightly-2026-01-15'}
-        for name in ('translator', 'native_metal'):
-            path = self.work / name
-            path.mkdir()
-            (path / 'source').write_bytes(name.encode())
-            digest = self.command(sys.executable, driver, '--hash-tree', path)
-            self.assertEqual(digest.returncode, 0, digest.stderr)
-            data[name] = {'path': name, 'sha256': digest.stdout.strip()}
-        for name in ('target_spec', 'cargo_lock', 'first.patch', 'second.patch'):
-            path = self.work / name
-            if name == 'target_spec':
-                path.write_text(json.dumps({'llvm-target': 'arm64e-apple-macosx',
-                                            'abi': 'pauthtest', 'llvm-abiname': 'pauthtest'}))
-            else:
-                path.write_bytes(name.encode())
-            data[name] = {'path': name, 'sha256': sha(path)}
-        data['patches'] = [data.pop('first.patch'), data.pop('second.patch')]
-        manifest.write_text(json.dumps(data))
-        result = self.command(sys.executable, builder, manifest, '--check-inputs')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        runtime = hashlib.sha256((data['translator_commit'] + '\nfirst.patchsecond.patch').encode()).hexdigest()[:32]
-        self.assertIn(runtime, result.stdout)
-        (self.work / 'second.patch').write_bytes(b'changed bytes')
-        result = self.command(sys.executable, builder, manifest, '--check-inputs')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('bridge patch SHA-256 mismatch', result.stderr)
+    def test_pack_pins_are_separate_from_kernel_sources(self):
+        feeds = tomllib.loads((REPO / 'feeds.toml').read_text())
+        packs = {p['name']: p for p in feeds['pack']}
+        for name in ('directinfer', 'directmetal'):
+            self.assertTrue(packs[name]['archive_url'].endswith(f"{name}-{packs[name]['version']}-arm64e.tar.gz"))
+            self.assertTrue(packs[name]['manifest_url'].endswith(f'{name}.manifest.json'))
+            self.assertNotIn(name, {s['name'] for s in feeds['source']})
 
     def test_kdk_refuses_unverified_dmg_before_extracting(self):
         dmg, out = self.work / 'fixture.dmg', self.work / 'headers'

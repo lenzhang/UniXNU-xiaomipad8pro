@@ -178,7 +178,7 @@ def run_cli(*args, env=None):
 
 
 def required_metallibs():
-    return {f'metallib/{name}.metallib': b'MTLB' + name.encode() for name, _, _ in mac.SHADER_TARGETS}
+    return {name: b'MTLB' + name.encode() for name in mac.REQUIRED_METALLIBS}
 
 
 def env_for(stubs, include_zstd, zstd):
@@ -238,7 +238,7 @@ def write_store(directory, version, files, targets=('metallib',)):
             gz.write(tar_path.read_bytes())
     tar_path.unlink()
     archive = directory / archive_name
-    inputs = {'tooling/metal/direct-a830/kernels/vector_add.metal': '0' * 64}
+    inputs = {'feeds.toml': '0' * 64}
     record = {
         'format': 1,
         'version': version,
@@ -279,7 +279,7 @@ class MacPrebuilt(unittest.TestCase):
         data = json.loads(pin.read_text())
         self.assertEqual(data['targets'], ['metallib'])
         self.assertEqual(set(data['members']), set(mac.REQUIRED_METALLIBS))
-        self.assertIn('tooling/metal/direct-a830/kernels/vector_add.metal', data['inputs'])
+        self.assertIn('feeds.toml', data['inputs'])
         self.assertIn('tooling/camera/extension/package-camera.py', data['inputs'])
         self.assertEqual(list(out.glob('.cut-*')), [])
         self.assertTrue(any(out.glob('piano-mac-prebuilt-9.9.9.tar.*')))
@@ -295,21 +295,14 @@ class MacPrebuilt(unittest.TestCase):
         self.assertIn('metallib/vector_add.metallib', plan.stdout)
         self.assertIn(data['input_digest'], plan.stdout)
 
-    def test_changed_metal_input_is_stale_until_reverted(self):
-        pin = SHARED['pin']
-        metal = ROOT / 'tooling/metal/direct-a830/kernels/vector_add.metal'
-        original = metal.read_bytes()
-        try:
-            metal.write_bytes(original + b'\n// mac-prebuilt test change\n')
-            stale = run_cli('status', '--pin', pin)
-            self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
-            self.assertIn('STALE', stale.stdout)
-            self.assertIn('vector_add.metal', stale.stdout)
-        finally:
-            metal.write_bytes(original)
-        fresh = run_cli('status', '--pin', pin)
-        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
-        self.assertIn('UP-TO-DATE', fresh.stdout)
+    def test_changed_feed_is_stale(self):
+        pin = self.tmp / 'changed.json'
+        data = json.loads(SHARED['pin'].read_text())
+        data['inputs']['feeds.toml'] = '0' * 64
+        pin.write_text(json.dumps(data))
+        stale = run_cli('status', '--pin', pin)
+        self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+        self.assertIn('feeds.toml', stale.stdout)
 
     def test_cut_is_deterministic_and_falls_back_to_gzip(self):
         first, pin1 = SHARED['out'], SHARED['pin']
@@ -494,7 +487,7 @@ class InRepo(unittest.TestCase):
 
     def test_a_changed_shader_is_stale(self):
         self.assertEqual(self.stale(), {})
-        name = 'tooling/metal/direct-a830/kernels/vector_add.metal'
+        name = 'feeds.toml'
         with (self.repo / name).open('a') as stream:
             stream.write('// changed\n')
         self.assertEqual(self.stale(), {'metallib': [name]})
@@ -585,12 +578,6 @@ class InRepo(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ['PIANO_CAMERA_TEAM'] = saved
-
-    def test_the_shader_flags_are_mesons(self):
-        for name in ('tooling/metal/direct-a830/meson.build', 'tooling/metal/direct-a830/render/meson.build'):
-            text = ' '.join((ROOT / name).read_text().split())
-            self.assertIn(', '.join(f"'{flag}'" for flag in mac.METAL_FLAGS), text)
-
 
 if __name__ == '__main__':
     unittest.main()

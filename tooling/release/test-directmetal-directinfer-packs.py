@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -128,25 +129,30 @@ class Packs(unittest.TestCase):
         stray.symlink_to('../qwen4-infer')
         self.pack('--infer', self.infer, error='symlink')
 
+    @unittest.skipUnless(os.getenv('PIANO_PACKS_DIR'), 'requires cached public release packs')
     def test_release_assets_include_the_guarded_pair(self):
         assets = runpy.run_path(str(REPO / 'tooling/ci/test-release-assets.py'))
         case = assets['ReleaseAssets']()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        assets['GIT_ENV']['ENHANCEMENT_INPUTS'] = str(self.root / 'inputs')
+        assets['GIT_ENV']['INCLUDE_ENHANCEMENT_PACKS'] = '1'
         result = case.release()
         self.assertEqual(result.returncode, 0, result.stderr)
-        version = (REPO / 'VERSION').read_text().strip()
-        case.assert_packaged({'FD-SHA256.txt', 'install-piano-macos-skill.tar.gz',
-                              *(f'{n}{s}' for n in ('directmetal', 'directinfer') for s in ('.manifest.json', f'-{version}-arm64e.tar.gz'))})
+        expected = {'FD-SHA256.txt', 'install-piano-macos-skill.tar.gz'}
+        for pack in tomllib.loads((REPO / 'feeds.toml').read_text())['pack']:
+            for key, sha in [('archive_url', 'pack_sha256'), ('manifest_url', 'manifest_sha256')]:
+                name = Path(pack[key]).name
+                expected.add(name)
+                self.assertEqual(hashlib.sha256((case.assets / name).read_bytes()).hexdigest(), pack[sha])
+        case.assert_packaged(expected)
 
+    @unittest.skipUnless(os.getenv('PIANO_PACKS_DIR'), 'requires cached public release packs')
     def test_maintenance_setup_opt_in(self):
         built = self.root / 'built'
         runpy.run_path(str(HERE / 'test-pack-maint-release.py'))['Built'](built)
         result = subprocess.run([sys.executable, '-B', HERE / 'pack-maint-release.py', 'setup', '--dist', self.dist,
                                  '--selector', built / 'selector.bin', '--adt', built / 'kernel.adt', '--live', built / 'live',
-                                 '--uefi', built / 'uefi.img', '--uefi-sources', built / 'sources', '--metal', self.metal,
-                                 '--enhancement-packs', '--infer', self.infer], capture_output=True, text=True)
+                                 '--uefi', built / 'uefi.img', '--uefi-sources', built / 'sources', '--enhancement-packs'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({p.name for p in self.dist.glob('*.manifest.json')}, {'directmetal.manifest.json', 'directinfer.manifest.json'})
         self.assertEqual({p.name for p in self.dist.glob('piano-*')}, {'piano-prebuilt-setup.tar.zst', 'piano-prebuilt-userland.tar.zst'})

@@ -86,16 +86,10 @@ PY
 stage=$(mktemp -d "$A/.release-assets.XXXXXX")
 trap 'rm -rf -- "$stage" ${set_dir:+"$set_dir"}' EXIT
 cp -- "$A/$build_sums" "$stage/BUILD-SHA256SUMS"
-# Only the packer's guarded outputs enter the release, never the downloaded build directory.
+# Keep the upstream archive and manifest digests intact.
 packs=()
-if [ -n "${ENHANCEMENT_INPUTS:-}" ]; then
-  inputs=()
-  for bundle in "$ENHANCEMENT_INPUTS"/NativeAdrenoMetal*.bundle; do
-    [ ! -d "$bundle" ] || inputs+=(--metal "$bundle")
-  done
-  [ ! -d "$ENHANCEMENT_INPUTS/infer" ] || inputs+=(--infer "$ENHANCEMENT_INPUTS/infer")
-  [ "${#inputs[@]}" -gt 0 ] || die "no enhancement pack inputs"
-  python3 -B "$(dirname "$0")/../release/pack-enhancement-packs.py" --dist "$stage" "${inputs[@]}"
+if [ "${INCLUDE_ENHANCEMENT_PACKS:-0}" = 1 ]; then
+  python3 -B "$(dirname "$0")/../build/fetch-enhancement-packs.py" --dist "$stage"
   for f in "$stage"/direct*.tar.gz "$stage"/direct*.manifest.json; do packs+=("${f##*/}"); done
 fi
 # Take recipes and the skill from the release commit so local files and edits stay out of the archives.

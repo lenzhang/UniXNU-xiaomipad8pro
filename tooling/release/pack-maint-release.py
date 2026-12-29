@@ -5,8 +5,8 @@ manifest and PREBUILT-SHA256SUMS in DIST. Steps, all of them unless some are nam
 
   products   piano-prebuilt-kernel and -kexts, from --kernel (its kernel.build-record.json beside it, or --record) and --kexts
              (out/native-kexts of a build)
-  setup      piano-prebuilt-userland and -setup, from --uefi, --live and --metal; the selector (LLVM) and
-             the device tree (dtc, UNIXNU_RESEARCH) are made from this checkout unless --selector or --adt names one
+  setup      piano-prebuilt-userland and -setup, from --uefi, --live and the pinned Metal bundle (--metal checks a staged copy)
+             The selector (LLVM) and the device tree (dtc, UNIXNU_RESEARCH) are made from this checkout unless --selector or --adt names one
   installer  the manifest, then installer.img for exactly these archives (tooling/installer/build-environment, in Docker), from
              --inputs and in --work
   check      the gate every release passes (tooling/build/support/prebuilt.py, guard.py); without installer.img only with --no-installer
@@ -36,7 +36,7 @@ import userland_seed  # noqa: E402
 
 STEPS = {   # what each needs
     'products': ('kernel', 'kexts'),
-    'setup': ('uefi', 'live', 'metal'),
+    'setup': ('uefi', 'live'),
     'installer': ('inputs', 'work'),
     'check': (),
 }
@@ -97,6 +97,20 @@ def selector(work):
     return work / 'selector.bin'
 
 
+FETCH = REPO / 'tooling/build/fetch-enhancement-packs.py'
+
+
+def pinned_bundle(staged):
+    root = Path(subprocess.check_output([sys.executable, FETCH, '--pack', 'directmetal'], text=True).strip())
+    bundle, = root.glob('*.bundle')
+    if staged is not None:
+        def files(folder):
+            return {p.relative_to(folder): p.read_bytes() for p in folder.rglob('*') if p.is_file() and p.name != '.DS_Store'}
+        if staged.name != bundle.name or files(staged) != files(bundle):
+            raise ValueError('--metal differs from the pinned DirectMetal bundle')
+    return bundle
+
+
 def setup(output, args):
     """OUTPUT/setup and OUTPUT/userland."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -109,7 +123,8 @@ def setup(output, args):
         release_files.stage(output, args.selector or selector(Path(tmp)), args.uefi, args.adt or device_tree(Path(tmp)), args.live,
                             sources, encoder)
     place = output / prebuilt.FOLDERS['userland']
-    shutil.copytree(args.metal, place / args.metal.name, symlinks=True, ignore=shutil.ignore_patterns('.DS_Store'))
+    bundle = pinned_bundle(args.metal)
+    shutil.copytree(bundle, place / bundle.name)
     for name in (userland_seed.PACKAGE, userland_seed.APPLY):
         shutil.copyfile(args.live / name, place / name)
 
@@ -131,8 +146,7 @@ def main():
     for name in ('kernel', 'record', 'kexts', 'selector', 'uefi', 'adt', 'live', 'metal', 'uefi-sources', 'inputs', 'work'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--no-installer', action='store_true', help='check the archives alone, before there is an installer.img')
-    parser.add_argument('--enhancement-packs', action='store_true', help='also publish standalone packs for --metal and/or --infer')
-    parser.add_argument('--infer', type=Path, help='build products with piano-ane/ and fastrpc/')
+    parser.add_argument('--enhancement-packs', action='store_true', help='also copy both verified standalone packs')
     args = parser.parse_args()
     steps = args.steps or list(STEPS)
     if unknown := [step for step in steps if step not in STEPS]:
@@ -161,8 +175,7 @@ def main():
         prebuilt.verify_clean_prebuilt(dist, installer=not args.no_installer)
         print((dist / prebuilt.SUMS_NAME).read_text(), end='')
     if args.enhancement_packs:
-        inputs = [arg for key in ('metal', 'infer') if getattr(args, key) for arg in ('--' + key, getattr(args, key))]
-        subprocess.run([sys.executable, '-B', Path(__file__).with_name('pack-enhancement-packs.py'), '--dist', dist, *inputs], check=True)
+        subprocess.run([sys.executable, '-B', FETCH, '--dist', dist], check=True)
 
 
 if __name__ == '__main__':

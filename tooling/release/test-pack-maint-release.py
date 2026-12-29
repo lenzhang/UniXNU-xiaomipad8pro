@@ -132,7 +132,7 @@ class Built:
                 return (r / 'work/installer.img').write_bytes(image)
             return real(command, **options)
         real = subprocess.run
-        with mock.patch.object(maint.sys, 'argv', argv), mock.patch.object(maint, 'subprocess', types.SimpleNamespace(
+        with mock.patch.object(maint, 'pinned_bundle', return_value=r / BUNDLE), mock.patch.object(maint.sys, 'argv', argv), mock.patch.object(maint, 'subprocess', types.SimpleNamespace(
                 run=run, check_output=subprocess.check_output)), contextlib.redirect_stdout(io.StringIO()):
             maint.main()
 
