@@ -124,6 +124,7 @@ class TabletInstaller(Environment):
         self.outputs = {}
         self.state = {}
         self.resumed = False
+        self.esp_checked = False
         self.args = argparse.Namespace(serial=self.fb.variable('serialno'), layout=layout, sizes=dict(sizes or {}), android_backup=None)
         self.work = Path(work or tempfile.mkdtemp(prefix='piano-installer-', dir='/run'))
         self.work.mkdir(parents=True, exist_ok=True)
@@ -178,24 +179,53 @@ class TabletInstaller(Environment):
 
     @contextmanager
     def mounted(self, device, point, kind, options):
-        self.channel.run(f'mkdir -p {point}; mount -t {kind} -o {options} {device} {point}')
+        self.channel.run(f'mkdir -p {point}; mount -t {kind} {options} {device} {point}')
         try:
             yield self.path(point)
         finally:
             self.channel.run(f'sync; umount {point}')
 
+    def open_esp(self, device):
+        """Repair the FAT once, before the first writable mount. A power cut can leave damage that only shows up during a write."""
+        self.channel.run('blockdev --setrw ' + CFG['disk'])
+        if self.esp_checked:
+            return
+        # The kernel must see the planned ESP here. An exclusive open excludes mounted filesystems during repair.
+        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)), 'The kernel sees the ESP on another partition')
+        claim = os.open(self.path(device), os.O_RDONLY | os.O_EXCL)
+        try:
+            # fsck.fat returns 1 when it corrected errors.
+            print(self.channel.run(f'fsck.fat -a {device} || [ $? -eq 1 ]'), flush=True)
+        finally:
+            os.close(claim)
+        self.esp_checked = True
+
+    def need_writable(self, root):
+        if os.statvfs(root).f_flag & os.ST_RDONLY:
+            raise RuntimeError('ESP is read-only. The kernel logged: ' +
+                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3"))
+
+    @contextmanager
     def esp(self, write=False, table=None):
-        """The ESP mounted at ESP_MOUNT for the duration. dirsync: a directory entry is on the disk before what comes after it."""
+        """BusyBox can silently fall back to read-only with -o rw. Require -w and keep directory changes synchronous."""
+        device = self.device(ESP_NAME, table)
         if write:
-            self.channel.run('blockdev --setrw ' + CFG['disk'])
-        return self.mounted(self.device(ESP_NAME, table), ESP_MOUNT, 'vfat', 'rw,dirsync' if write else 'ro')
+            self.open_esp(device)
+        with self.mounted(device, ESP_MOUNT, 'vfat', '-w -o dirsync' if write else '-o ro') as root:
+            if write:
+                self.need_writable(root)
+            try:
+                yield root
+            finally:
+                if write:
+                    self.need_writable(root)   # include the kernel's reason if FAT turned read-only during use
 
     def shared(self, table=None):
         """Shared, writable: a volume macOS did not put away cleanly mounts read-only until it is checked."""
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         device = self.device(SHARED_NAME, table)
         self.channel.run(f'fsck.hfsplus -p {device} || :')
-        return self.mounted(device, SHARED_MOUNT, 'hfsplus', 'rw,umask=022')
+        return self.mounted(device, SHARED_MOUNT, 'hfsplus', '-o rw,umask=022')
 
     def read_esp(self):
         """The installer's state and backup record, the installed VERSION and whether the ESP has this tablet's identity: {} without an

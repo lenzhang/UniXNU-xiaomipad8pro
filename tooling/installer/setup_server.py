@@ -223,7 +223,7 @@ class Server(tablet.Events, Network):
         self.report('STEP ' + name)
         self.progress.activate(name)
         self.mark()
-        self.flush_log()
+        self.flush_log(in_transaction=True)
         self.show_progress()
 
     def transferred(self, name, done, total):
@@ -237,10 +237,11 @@ class Server(tablet.Events, Network):
             self.mark()
             self.show_progress()
 
-    def flush_log(self):
+    def flush_log(self, in_transaction=False):
         """Copy the log to the ESP once it holds the installer's directory."""
         installer = getattr(self, 'installer', None)
-        if installer is None or not installer.has_esp():
+        # Logging must never authorize the first write (before power checks or while replacing the partition table).
+        if installer is None or not installer.esp_checked:
             return
         state = getattr(installer, 'state', None) or {}
         if not (state.get('esp') or self.esp_ready):
@@ -252,6 +253,10 @@ class Server(tablet.Events, Network):
                     self.esp_ready = True
         except Exception as error:
             self.report(f'Log not copied to the ESP: {error}')
+        finally:
+            # A final log copy can run after TabletInstaller.run has restored the disk to read-only.
+            if not in_transaction:
+                installer.channel.run('blockdev --setro ' + tablet.CFG['disk'])
 
     # The transaction.
 

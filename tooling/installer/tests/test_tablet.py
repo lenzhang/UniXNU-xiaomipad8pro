@@ -4,6 +4,9 @@
 # Changed: the cuts are at every change of the storage, on tablet_files.py's tablet.
 """The installer's four transactions on file-backed storage, with the power gone at every change of it."""
 import json
+import os
+import types
+from unittest import mock
 import shutil
 import unittest
 
@@ -83,6 +86,37 @@ class Transactions(Case):
                 except AssertionError as error:
                     raise AssertionError(f'cut {cut} of {count} at {stopped.exception}: {error}') from error
         return count
+
+    def test_esp_repaired_once_before_writes_only(self):
+        t = self.installed()
+        app = self.app(t, 'update')
+        app.connect()
+        app.read_esp()
+        self.assertFalse(app.channel.checked)
+        app.run()
+        self.assertEqual(app.channel.checked, [app.device('esp')])
+        self.assertFalse(app.channel.writable)
+
+    def test_esp_repair_failure_does_not_mount_for_writing(self):
+        app = self.app(self.installed(), 'update')
+        app.connect()
+        with mock.patch.object(app.channel, 'run', side_effect=[None, RuntimeError('repair failed')]) as run:
+            with self.assertRaisesRegex(RuntimeError, 'repair failed'), app.esp(write=True):
+                self.fail('mounted')
+            self.assertIn('fsck.fat -a ', run.call_args.args[0])
+        self.assertFalse(app.esp_checked)
+
+    def test_esp_read_only_at_mount_or_during_write_shows_kernel_error(self):
+        app = self.app(self.installed(), 'update')
+        app.connect()
+        run = app.channel.run
+        flags = iter((os.ST_RDONLY, 0, os.ST_RDONLY))
+        with mock.patch.object(app.channel, 'run', lambda cmd: 'FAT-fs: invalid cluster' if cmd.startswith('dmesg') else run(cmd)), \
+                mock.patch.object(os, 'statvfs', lambda path: types.SimpleNamespace(f_flag=next(flags))):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, 'read-only.*invalid cluster'), app.esp(write=True):
+                    raise OSError('write failed')
+                self.assertFalse(app.path(tablet.ESP_MOUNT).is_symlink())
 
     def test_every_layout_is_installed(self):
         for layout in tablet.LAYOUT_SYSTEMS:

@@ -157,6 +157,7 @@ class Shell(LocalSerial):
         super().__init__(files.root)
         self.t = files
         self.writable = False
+        self.checked = []
 
     def run(self, command, timeout=600, quiet=False):
         env = re.fullmatch(r'if piano-self-image (\S+); then echo present; fi', command)
@@ -193,7 +194,14 @@ class Shell(LocalSerial):
             point = self.path(words[-1])
             if not point.is_symlink():
                 point.mkdir(parents=True, exist_ok=True)
+        elif name == 'fsck.fat':
+            assert self.writable and not self.path(tablet.ESP_MOUNT).is_symlink()
+            assert words[1] == '-a' and self.path(words[2]).samefile(t.data('esp'))
+            self.checked.append(words[2])
         elif name == 'mount':
+            if '-w' in words:
+                assert self.writable and self.checked[-1] == words[-2]
+                assert words[3:6] == ['-w', '-o', 'dirsync']
             store, point = self.path(words[-2]).resolve(), self.path(words[-1])
             kind = store / '.kind'
             if not kind.is_file() or kind.read_text() != words[2]:
