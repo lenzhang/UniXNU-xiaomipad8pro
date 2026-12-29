@@ -70,3 +70,8 @@ The volatile disk's budget (2026-12-27): adapted from the same repository, by yz
   drivers/common/ramblock/NativeRamBlock.cpp (volatileBudgetPages) -> VolatilePool.h (configureBudget), NativeRamBlock.cpp.
   Removed with it: data-volatile-mib. Kept from here: nothing is reserved at start (theirs takes a sixth of memory), so
   data-volatile-reserve-mib and data-volatile-unmap stay for diagnostics.
+
+N14, 2026-12-27, yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent).
+drivers/common/ramblock/{PersistOverlay.h,DirectUnmap.h,tests/{data-unmap,persist_system,persist_writeback}.cpp}
+and drivers/soc/ufs/RootUnmap.h. Keep the bound Piano store policies and use DirectBatch's sync + FUA to
+exercise the reset contract. See tooling/persist/volumes/NOTICE-full-volume-1227.md.

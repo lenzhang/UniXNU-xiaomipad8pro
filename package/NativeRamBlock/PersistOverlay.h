@@ -44,6 +44,7 @@ namespace persist {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
 constexpr uint32_t kSelfContained = 1;   // extension flag: every seed page is in the window; a clear bit reads as zero
+constexpr uint32_t kSystem = 4;          // self-contained GPT disk, installed header last at the partition start
 constexpr uint32_t kBound = 2;           // extension flag: the store belongs to the window at bytes 88..95's LBA
 
 // zlib's crc32: crc32(b, n, crc32(a, m)) is the CRC of a followed by b.
@@ -131,8 +132,8 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
 
 // Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank, damaged, or replaced on request).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
-enum class Open { Resumed, Fresh, Blank, Failed, Kept };
-enum class OpenPolicy { Normal, ResumeOnly };
+enum class Open { Resumed, Fresh, Blank, Failed, Kept, Missing };
+enum class OpenPolicy { Normal, ResumeOnly, System };
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
@@ -141,6 +142,7 @@ struct Overlay {
   int header = -1;                 // checkHeader result at open
   uint32_t flags = 0;              // the header's extension flags
   bool selfContained = false;      // a clear bit reads as zero, not as the seed's page
+  bool system = false;
   bool sameSeed = false;           // the header names this seed (and size)
   bool replaced = false;           // Fresh because a valid store of another seed (or this one) was replaced on request
   uint8_t storeSeed[32] = {};      // the seed digest in the header (zero when there is no valid header)
@@ -166,15 +168,21 @@ struct Overlay {
                                   OpenPolicy policy = OpenPolicy::Normal)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
-    flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
+    flags = 0; flattened = 0; system = selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
+    const bool systemSeed = policy == OpenPolicy::System;
     const bool resumeOnly = policy == OpenPolicy::ResumeOnly;
     if (!pages || (bindLba && windowLba && bindLba != windowLba) ||
         (resumeOnly && (!bindLba || bindLba != windowLba || discard || replace)) ||
         !ops.read (0, 1, block)) return Open::Failed;
     HeaderInfo info;
     header = parseHeader (block, &info);
+    // A cut between payload and header leaves no bootable disk. Never initialise it.
+    if (systemSeed && header) {
+      memset (bitmap, 0, bb * kBlock);
+      return Open::Missing;
+    }
     const bool claimsBinding = windowLba && !memcmp (block + 64, "SHNGEXT1", 8) &&
                                ((get32 (block + 72) & kBound) || get64 (block + 88));
     // A recognizable binding or a damaged header at a requested LBA cannot
@@ -193,11 +201,13 @@ struct Overlay {
         boundElsewhere = true;
         header = 3;
       }
+      system = flags & kSystem;
+      if (system != systemSeed || (system && (!sameSeed || !(flags & kSelfContained)))) header = 3;
       selfContained = header == 0 && (flags & kSelfContained);
     }
     if (resumeOnly && (header || !sameSeed)) return Open::Failed;
     const bool replaceIt = replace == 1 || (replace && replace == seedTag (storeSeed));
-    const bool startOver = !ro && !boundElsewhere && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
+    const bool startOver = !systemSeed && !system && !ro && !boundElsewhere && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
     if (header == 0 && !startOver) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
